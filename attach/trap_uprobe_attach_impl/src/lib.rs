@@ -5,13 +5,16 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
 use patch::{Code, Instruction};
+use state::Writer;
 
 #[cfg_attr(target_arch = "riscv64", path = "riscv64.rs")]
 #[cfg_attr(target_arch = "x86_64", path = "x86_64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "aarch64.rs")]
 mod arch;
+mod os;
 mod patch;
 mod signal;
+mod state;
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -41,28 +44,7 @@ extern "C" fn bpftime_trap_count(which: i32) -> u64 {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_trap_valid(addr: usize) -> bool {
-    addr != 0 && arch::decode(addr).is_some()
-}
-
-// Only control operations serialize. Handlers never touch the writer lock.
-// Published nodes live for the process lifetime, including after unlink:
-// another thread may already be in a slot or about to enter a callback.
-static WRITER: AtomicBool = AtomicBool::new(false);
-struct Writer;
-impl Writer {
-    fn lock() -> Self {
-        while WRITER.swap(true, Acquire) {
-            unsafe {
-                libc::sched_yield();
-            }
-        }
-        Self
-    }
-}
-impl Drop for Writer {
-    fn drop(&mut self) {
-        WRITER.store(false, Release);
-    }
+    addr != 0 && patch::decode(addr).is_some()
 }
 
 // Bump storage for permanent nodes. All callers hold Writer.
@@ -73,16 +55,16 @@ unsafe fn retain<T>(value: T) -> Result<&'static T, i32> {
     let mut addr = NEXT.next_multiple_of(layout.align());
     if addr + layout.size() > END {
         let size = layout.size().max(65536);
-        let p = libc::mmap(
+        let p = os::mmap(
             null_mut(),
             size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+            os::PROT_READ | os::PROT_WRITE,
+            os::MAP_ANONYMOUS | os::MAP_PRIVATE,
             -1,
             0,
         );
-        if p == libc::MAP_FAILED {
-            return Err(-libc::ENOMEM);
+        if p == os::MAP_FAILED {
+            return Err(-os::ENOMEM);
         }
         addr = p as usize;
         END = addr + size;
@@ -93,6 +75,8 @@ unsafe fn retain<T>(value: T) -> Result<&'static T, i32> {
     Ok(&*p)
 }
 
+// Published nodes live for the process lifetime, including after unlink:
+// another thread may already be in a slot or about to enter a callback.
 struct Entry {
     owner: usize,
     id: i32,
@@ -133,7 +117,7 @@ unsafe fn site_for(addr: usize) -> Result<&'static Site, i32> {
         let code = &site.code;
         code.repair()?;
         if code.armed.load(Relaxed)
-            || arch::decode(addr)
+            || patch::decode(addr)
                 .is_some_and(|i| i.orig == code.insn.orig && i.len == code.insn.len)
         {
             return Ok(site);
@@ -157,7 +141,7 @@ unsafe extern "C" fn bpftime_trap_attach(
     callback: *mut c_void,
 ) -> i32 {
     if addr == 0 || callback.is_null() || !matches!(kind, ENTRY | RETURN | OVERRIDE) {
-        return -libc::EINVAL;
+        return -os::EINVAL;
     }
     let _guard = Writer::lock();
     let result = (|| {
@@ -165,8 +149,8 @@ unsafe extern "C" fn bpftime_trap_attach(
         let site = site_for(addr)?;
         let mut tail = &site.first;
         for e in entries(site) {
-            if kind == OVERRIDE || e.kind == OVERRIDE {
-                return Err(-libc::EEXIST);
+            if e.enabled.load(Relaxed) && (kind == OVERRIDE || e.kind == OVERRIDE) {
+                return Err(-os::EEXIST);
             }
             tail = &e.next;
         }
@@ -175,7 +159,7 @@ unsafe extern "C" fn bpftime_trap_attach(
             id,
             kind,
             callback,
-            enabled: AtomicBool::new(true),
+            enabled: AtomicBool::new(false),
             active: AtomicU32::new(0),
             next: AtomicPtr::new(null_mut()),
         })?;
@@ -187,24 +171,97 @@ unsafe extern "C" fn bpftime_trap_attach(
                 let _ = code.write(false);
             }
             tail.store(null_mut(), Release);
-            entry.disable();
-            return Err(-libc::EIO);
+            return Err(-os::EIO);
         }
+        entry.enabled.store(true, SeqCst);
         Ok(id)
     })();
     result.unwrap_or_else(|e| e)
 }
 
-impl Entry {
-    fn disable(&self) {
-        // Pairs with increment-before-test in the signal path. A delayed
-        // reader cannot use the callback once its owner has reclaimed it.
-        self.enabled.store(false, SeqCst);
-        while self.active.load(SeqCst) != 0 {
-            unsafe {
-                libc::sched_yield();
-            }
+// A reader can hold the callback before the runtime counts it in Link.active.
+// Drain outside the writer lock before destroy lets the runtime unmap the link.
+#[no_mangle]
+extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_void) {
+    for e in sites()
+        .filter(|s| s.code.addr == addr)
+        .flat_map(entries)
+        .filter(|e| e.owner == owner)
+    {
+        e.enabled.store(false, SeqCst);
+        // The invoking callback cannot leave until its destructor returns.
+        let floor = if !self_cb.is_null() && core::ptr::eq(e.callback, self_cb) {
+            1
+        } else {
+            0
+        };
+        while e.active.load(SeqCst) > floor {
+            os::yield_now();
         }
+    }
+}
+
+#[test]
+fn busy_detach_keeps_probe_active() {
+    #[inline(never)]
+    extern "C" fn target(value: usize) -> usize {
+        let identity =
+            core::hint::black_box(core::convert::identity::<usize> as fn(usize) -> usize);
+        identity(value) + 1
+    }
+
+    static HITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    extern "C" fn callback() {
+        HITS.fetch_add(1, Relaxed);
+    }
+
+    // Count dispatches for this probe while preserving the normal test callback.
+    #[export_name = "busy_detach_test_invoke"]
+    unsafe extern "C" fn invoke(
+        cb: *mut c_void,
+        regs: *const arch::Regs,
+        ip: usize,
+        set_ret: Option<unsafe extern "C" fn(u64, u64)>,
+    ) -> i32 {
+        extern "C" {
+            fn bpftime_trap_invoke(
+                cb: *mut c_void,
+                regs: *const arch::Regs,
+                ip: usize,
+                set_ret: Option<unsafe extern "C" fn(u64, u64)>,
+            ) -> i32;
+        }
+        if cb == callback as *mut c_void {
+            callback();
+            return 0;
+        }
+        bpftime_trap_invoke(cb, regs, ip, set_ret)
+    }
+
+    unsafe {
+        let addr = target as *const () as usize;
+        let owner = addr;
+        let id = 42;
+        const UPROBE: i32 = 6;
+        assert_eq!(
+            bpftime_trap_attach(owner, id, addr, UPROBE, callback as *mut c_void),
+            id
+        );
+        let s = sites().find(|s| s.code.addr == addr).unwrap();
+        let entry = entries(s).find(|e| e.owner == owner && e.id == id).unwrap();
+        // Keep one invocation in flight until the detach exhausts its wait budget.
+        entry.active.fetch_add(1, SeqCst);
+        let mut removed = false;
+        let rc = bpftime_trap_detach(owner, addr, id, &mut removed);
+        entry.active.fetch_sub(1, SeqCst);
+        assert_eq!(rc, -os::EBUSY);
+        assert!(!removed);
+        assert!(entry.enabled.load(SeqCst));
+        assert!(s.code.armed.load(SeqCst));
+        assert_eq!(target(7), 8);
+        assert_eq!(bpftime_trap_detach(owner, addr, id, &mut removed), 0);
+        assert!(removed);
+        assert_eq!(HITS.load(Relaxed), 1);
     }
 }
 
@@ -215,30 +272,71 @@ unsafe extern "C" fn bpftime_trap_detach(
     id: i32,
     removed: *mut bool,
 ) -> i32 {
-    let _guard = Writer::lock();
+    let mut guard = Writer::lock();
     let Some(s) = sites().find(|s| s.code.addr == addr) else {
-        return -libc::ENOENT;
+        return -os::ENOENT;
     };
     let matches = |e: &Entry| e.owner == owner && (id == 0 || e.id == id);
-    if !entries(s).any(matches) {
-        return -libc::ENOENT;
+    let mut targets = entries(s).filter(|e| matches(e));
+    let Some(first) = targets.next() else {
+        return -os::ENOENT;
+    };
+    let was_enabled = first.enabled.load(Relaxed);
+    first.disable();
+    for e in targets {
+        e.disable();
     }
     let mut rc = 0;
-    if entries(s).all(matches) && s.code.write(false).is_err() {
-        // Detach by id remains retryable. Owner teardown must instead
-        // disarm callbacks even if the OS refused to restore the code.
+    if !entries(s).any(|e| e.enabled.load(Relaxed)) && s.code.write(false).is_err() {
+        // Keep a failed single-id detach retryable while the probe is armed.
         if id != 0 && s.code.armed.load(Relaxed) {
-            return -libc::EIO;
+            first.enabled.store(was_enabled, SeqCst);
+            return -os::EIO;
         }
-        rc = -libc::EIO;
+        rc = -os::EIO;
     }
-    let mut link = &s.first;
-    for e in entries(s) {
-        if matches(e) {
-            link.store(e.next.load(Relaxed), Release);
-            e.disable();
-        } else {
-            link = &e.next;
+
+    // Bound stack space and share one wait budget across all batches.
+    let mut pending = [first; 32];
+    let mut yields = 1_000_000;
+    loop {
+        let disabled = entries(s).filter(|e| matches(e) && !e.enabled.load(Relaxed));
+        let mut count = 0;
+        for (slot, e) in pending.iter_mut().zip(disabled) {
+            *slot = e;
+            count += 1;
+        }
+        let batch = pending.iter().take(count);
+        // A callback may itself need the writer lock.
+        drop(guard);
+        for e in batch.clone() {
+            if !e.quiesce(&mut yields) {
+                if id != 0 && was_enabled {
+                    let _guard = Writer::lock();
+                    // Another detach may have unlinked this entry while we waited.
+                    if entries(s).any(|entry| core::ptr::eq(entry, first)) {
+                        if !s.code.armed.load(Relaxed) && s.code.write(true).is_err() {
+                            first.enabled.store(s.code.armed.load(Relaxed), SeqCst);
+                            return -os::EIO;
+                        }
+                        first.enabled.store(true, SeqCst);
+                    }
+                }
+                return -os::EBUSY;
+            }
+        }
+        guard = Writer::lock();
+        // Concurrent attaches may have reused the owner or id.
+        let mut link = &s.first;
+        for e in entries(s) {
+            if batch.clone().any(|old| core::ptr::eq(*old, e)) {
+                link.store(e.next.load(Relaxed), Release);
+            } else {
+                link = &e.next;
+            }
+        }
+        if count < pending.len() {
+            break;
         }
     }
     removed.write(true);
@@ -246,6 +344,7 @@ unsafe extern "C" fn bpftime_trap_detach(
 }
 
 extern "C" {
+    #[cfg_attr(test, link_name = "busy_detach_test_invoke")]
     fn bpftime_trap_invoke(
         callback: *mut c_void,
         regs: *const arch::Regs,
@@ -260,6 +359,7 @@ mod tests {
     extern crate std;
     use super::*;
     use core::cell::Cell;
+    static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
     static HITS: AtomicUsize = AtomicUsize::new(0);
     std::thread_local! {
         static SLOT: Cell<*mut c_void> = const {Cell::new(null_mut())};
@@ -275,6 +375,26 @@ mod tests {
         _: usize,
         replace: Option<unsafe extern "C" fn(u64, u64)>,
     ) -> i32 {
+        if core::ptr::eq(tag, core::ptr::from_ref(&IN_CALLBACK).cast()) {
+            IN_CALLBACK.store(true, SeqCst);
+            // Stay in the handler until detach has disabled both callbacks.
+            for _ in 0..1_000_000 {
+                if sites()
+                    .filter(|s| s.code.addr == add_two as *const () as usize)
+                    .flat_map(entries)
+                    .filter(|e| e.owner == 2)
+                    .all(|e| !e.enabled.load(SeqCst))
+                {
+                    break;
+                }
+                os::yield_now();
+            }
+            for _ in 0..64 {
+                os::yield_now();
+            }
+            IN_CALLBACK.store(false, SeqCst);
+            return 0;
+        }
         if let Some(set) = replace {
             set(0, 123)
         }
@@ -299,6 +419,46 @@ mod tests {
         core::arch::naked_asm!("add x0,x0,1", "ret");
     }
 
+    #[unsafe(naked)]
+    unsafe extern "C" fn add_two(_: u64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::naked_asm!("mov rax, rdi", "add rax, 2", "ret");
+        #[cfg(target_arch = "riscv64")]
+        core::arch::naked_asm!(".balign 4", ".option norvc", "addi a0,a0,2", "ret");
+        #[cfg(target_arch = "aarch64")]
+        core::arch::naked_asm!("add x0,x0,2", "ret");
+    }
+
+    #[test]
+    fn detach_drains_active_callback_and_preserves_other_owner() {
+        let addr = add_two as *const () as usize;
+        let tag = core::ptr::from_ref(&IN_CALLBACK).cast_mut().cast();
+        let attach = |owner, id, cb| unsafe { bpftime_trap_attach(owner, id, addr, ENTRY, cb) };
+        assert_eq!(attach(2, 1, tag), 1);
+        assert_eq!(attach(2, 2, tag), 2);
+        assert_eq!(attach(3, 1, ENTRY as usize as *mut _), 1);
+        let site = sites().find(|s| s.code.addr == addr).unwrap();
+        let caller = std::thread::spawn(|| unsafe { add_two(40) });
+        while !IN_CALLBACK.load(SeqCst) && !caller.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(IN_CALLBACK.load(SeqCst));
+        let mut removed = false;
+        let rc = unsafe { bpftime_trap_detach(2, addr, 0, &mut removed) };
+        let drained = !IN_CALLBACK.load(SeqCst);
+        assert_eq!(caller.join().unwrap(), 42);
+        assert_eq!(rc, 0);
+        assert!(removed && drained);
+        assert!(site.code.armed.load(Relaxed));
+        assert_eq!(entries(site).count(), 1);
+        let remaining = entries(site).next().unwrap();
+        assert_eq!(remaining.owner, 3);
+        assert!(remaining.enabled.load(SeqCst));
+        assert_eq!(unsafe { bpftime_trap_detach(3, addr, 1, &mut false) }, 0);
+        assert!(!site.code.armed.load(Relaxed));
+        assert!(entries(site).next().is_none());
+    }
+
     #[test]
     fn entry_return_override_and_restore() {
         let addr = add_one as *const () as usize;
@@ -312,9 +472,14 @@ mod tests {
         let attach =
             |kind| unsafe { bpftime_trap_attach(1, kind, addr, kind, kind as usize as *mut _) };
         let detach = || unsafe { bpftime_trap_detach(1, addr, 0, &mut false) };
-        assert_eq!(attach(ENTRY), ENTRY);
+        std::thread::scope(|s| {
+            let writer = Writer::lock();
+            let pending = s.spawn(|| attach(ENTRY));
+            drop(writer);
+            assert_eq!(pending.join().unwrap(), ENTRY);
+        });
         assert_eq!(attach(RETURN), RETURN);
-        assert_eq!(attach(OVERRIDE), -libc::EEXIST);
+        assert_eq!(attach(OVERRIDE), -os::EEXIST);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {

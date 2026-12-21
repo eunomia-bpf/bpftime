@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
-use super::*;
+#![forbid(unsafe_code)]
+use super::Instruction;
 pub type Regs = [u64; 34];
-use libc::mcontext_t as Gprs;
+#[repr(C)]
+pub struct Gprs {
+    fault_address: u64,
+    regs: [u64; 31],
+    sp: u64,
+    pc: u64,
+    pstate: u64,
+}
 pub const BREAK: u32 = 0xd4200000;
 
-pub fn regs(uc: &mut libc::ucontext_t) -> &mut Gprs {
-    &mut uc.uc_mcontext
-}
 pub fn pc(r: &Gprs) -> usize {
     r.pc as usize
 }
@@ -16,7 +21,7 @@ pub fn set_pc(r: &mut Gprs, ip: usize) {
 pub fn sp(r: &Gprs) -> u64 {
     r.sp
 }
-pub fn ra(r: &mut Gprs) -> &mut u64 {
+pub fn ra(r: &mut Gprs) -> *mut u64 {
     &mut r.regs[30]
 }
 pub fn snapshot(r: &Gprs, ip: usize) -> Regs {
@@ -33,15 +38,11 @@ pub fn arg(r: &Regs, n: usize) -> Option<u64> {
 pub fn retval(r: &Regs) -> u64 {
     r[0]
 }
-pub fn finish(r: &mut Gprs, value: u64) {
+pub fn finish(r: &mut Gprs, value: u64, ret: u64) {
     r.regs[0] = value;
-    r.pc = r.regs[30];
+    r.pc = ret;
 }
-pub unsafe fn decode(addr: usize) -> Option<Instruction> {
-    if addr & 3 != 0 {
-        return None;
-    }
-    let orig = (addr as *const u32).read();
+pub fn decode(orig: u32) -> Option<Instruction> {
     // Exclude branches, system instructions, ADR/ADRP and literal loads.
     if orig & 0x1c000000 == 0x14000000
         || orig & 0x1f000000 == 0x10000000
@@ -55,14 +56,4 @@ pub unsafe fn decode(addr: usize) -> Option<Instruction> {
         trap: BREAK,
         emulate: false,
     })
-}
-pub unsafe fn flush(addr: usize, len: usize) {
-    extern "C" {
-        fn __clear_cache(begin: usize, end: usize);
-    }
-    __clear_cache(addr, addr + len);
-}
-pub unsafe fn patch(addr: usize, data: u32, len: usize) {
-    AtomicU32::from_ptr(addr as *mut u32).store(data, SeqCst);
-    flush(addr, len);
 }

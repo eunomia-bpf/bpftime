@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
-use super::*;
+#![forbid(unsafe_code)]
+use super::Instruction;
 
+pub type Gprs = Regs;
 pub type Regs = [u64; 32];
 pub const BREAK: u32 = 0x00100073;
-const COMPRESSED: u32 = 0x9002;
+pub const COMPRESSED: u32 = 0x9002;
 
-pub fn regs(uc: &mut libc::ucontext_t) -> &mut Regs {
-    &mut uc.uc_mcontext.__gregs
-}
 pub fn pc(r: &Regs) -> usize {
     r[0] as usize
 }
 pub fn sp(r: &Regs) -> u64 {
     r[2]
 }
-pub fn ra(r: &mut Regs) -> &mut u64 {
+pub fn ra(r: &mut Regs) -> *mut u64 {
     &mut r[1]
 }
 pub fn set_pc(r: &mut Regs, addr: usize) {
@@ -31,16 +30,13 @@ pub fn arg(r: &Regs, n: usize) -> Option<u64> {
 pub fn retval(r: &Regs) -> u64 {
     r[10]
 }
-pub fn finish(r: &mut Regs, value: u64) {
+pub fn finish(r: &mut Regs, value: u64, ret: u64) {
     r[10] = value;
-    r[0] = r[1];
+    r[0] = ret;
 }
 
-pub unsafe fn decode(addr: usize) -> Option<Instruction> {
-    if addr & 1 != 0 {
-        return None;
-    }
-    let half = (addr as *const u16).read() as u32;
+pub fn decode(orig: u32) -> Option<Instruction> {
+    let half = orig & 0xffff;
     if half & 3 != 3 {
         let branch = matches!(half & 0xe003, 0xa001 | 0xc001 | 0xe001);
         let jump = half & 0xe07f == 0x8002 && half & 0xf80 != 0;
@@ -51,39 +47,12 @@ pub unsafe fn decode(addr: usize) -> Option<Instruction> {
             emulate: branch || jump,
         });
     }
-    let orig = (addr as *const u32).read_unaligned();
     (orig != BREAK).then_some(Instruction {
         orig,
         len: 4,
         trap: BREAK,
         emulate: matches!(orig & 127, 0x17 | 0x6f | 0x67 | 0x63),
     })
-}
-
-pub unsafe fn flush(addr: usize, len: usize) {
-    extern "C" {
-        fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
-    }
-    __riscv_flush_icache(addr, addr + len, 0);
-}
-
-pub unsafe fn patch(addr: usize, data: u32, len: usize) {
-    let half = |p, v| {
-        AtomicU16::from_ptr(p as *mut u16).store(v, Release);
-        flush(addr, len);
-    };
-    if len == 2 {
-        half(addr, data as u16);
-    } else if addr & 3 == 0 {
-        AtomicU32::from_ptr(addr as *mut u32).store(data, SeqCst);
-        flush(addr, len);
-    } else {
-        // Every intermediate fetch must see a complete compressed trap.
-        SPLITS.fetch_add(1, Relaxed);
-        half(addr, COMPRESSED as u16);
-        half(addr + 2, (data >> 16) as u16);
-        half(addr, data as u16);
-    }
 }
 
 fn signed(v: u32, bits: u32) -> u64 {

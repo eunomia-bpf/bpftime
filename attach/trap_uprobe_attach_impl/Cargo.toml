@@ -7,9 +7,6 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
-[dependencies]
-libc = { version = "0.2", default-features = false }
-
 [profile.release]
 panic = "abort"
 lto = true
