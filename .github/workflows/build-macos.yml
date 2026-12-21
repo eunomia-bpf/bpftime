@@ -14,6 +14,7 @@ on:
     branches: [master, "ci/**"]
     paths:
       - ".github/workflows/build-macos.yml"
+      - "tools/**"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
@@ -28,6 +29,7 @@ on:
     branches: [master]
     paths:
       - ".github/workflows/build-macos.yml"
+      - "tools/**"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
@@ -63,6 +65,9 @@ jobs:
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
 
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test closed-peer IPC
+        working-directory: tools/cli
+        run: cargo test --locked --offline trace::tests::ipc_failures
       - name: Install build dependencies
         run: brew install cmake ninja boost
 
@@ -84,7 +89,7 @@ jobs:
       - name: Build runtime, examples, bpftimetool and Frida tests
         run: |
           cmake --build build --target \
-            bpftime_runtime_rs runtime_library macos_uprobe_demo bpftimetool \
+            bpftime_runtime_rs runtime_library macos_uprobe_demo bpftimetool bpftime-cli-cpp \
             bpftime_frida_uprobe_attach_tests \
             bpftime-agent macos_preload_driver macos_preload_victim
 
