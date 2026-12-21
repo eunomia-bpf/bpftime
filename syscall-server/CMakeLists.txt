@@ -4,24 +4,37 @@ project(
     LANGUAGES C CXX
 )
 
+get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
+get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
+set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
+set(archive ${dir}/${triple}/release/libbpftime_syscall_server.a)
+file(GLOB sources CONFIGURE_DEPENDS src/*.rs)
+add_custom_command(OUTPUT ${archive}
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CARGO_TARGET_DIR=${dir}
+          ${CARGO_EXECUTABLE} build --release --offline ${cargo_args}
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  DEPENDS Cargo.toml ${sources}
+  VERBATIM)
+add_custom_target(bpftime_syscall_rs DEPENDS ${archive})
+add_library(syscall_rs STATIC IMPORTED GLOBAL)
+set_property(TARGET syscall_rs PROPERTY IMPORTED_LOCATION ${archive})
+add_dependencies(syscall_rs bpftime_syscall_rs)
+
 # Rootless seccomp USER_NOTIF capture is built into this existing shared object.
 # The notifier and the rootless __libc_start_main entry are frida/capstone-free
 # and call only the local dispatch_syscall. The only attach/ dependency is the
 # Frida/Capstone-free perf_event_attach_impl (perf sampling + raw syscalls).
 add_library(bpftime-syscall-server SHARED
-    local_epoll.cpp
     syscall_context.cpp
     syscall_server_main.cpp
     syscall_server_utils.cpp
     seccomp_notifier.cpp
-    rootless_map_files.cpp
     rootless_agent_entry.cpp
 )
 
 # Per-TU compiler gates (#1315): SHM startup still handles exceptions.
 if(NOT MSVC)
-  set(_noexcept_sources rootless_agent_entry.cpp rootless_map_files.cpp
-      seccomp_notifier.cpp)
+  set(_noexcept_sources rootless_agent_entry.cpp seccomp_notifier.cpp)
   set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
@@ -29,7 +42,7 @@ if(NOT MSVC)
   endif()
 endif()
 
-target_link_libraries(bpftime-syscall-server PUBLIC
+target_link_libraries(bpftime-syscall-server PRIVATE syscall_rs PUBLIC
     runtime atomic
     bpftime_perf_event_attach_impl
     -lpthread
@@ -86,7 +99,7 @@ endif()
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64)$")
   add_executable(bpftime_seccomp_failure_tests
-      test/test_seccomp_failure.cpp rootless_map_files.cpp)
+      test/test_seccomp_failure.cpp)
   target_include_directories(bpftime_seccomp_failure_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     "../runtime/include"
@@ -94,7 +107,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
-    runtime Catch2::Catch2WithMain spdlog::spdlog)
+    syscall_rs runtime Catch2::Catch2WithMain spdlog::spdlog)
   target_link_options(bpftime_seccomp_failure_tests PRIVATE
     -Wl,--wrap=ioctl -Wl,--wrap=prctl -Wl,--wrap=syscall)
   add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
@@ -105,15 +118,14 @@ endif()
 # raw-syscall archive instead of the --wrap seams used above.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(bpftime_rootless_map_files_tests
-      test/test_rootless_map_files.cpp
-      rootless_map_files.cpp)
+      test/test_rootless_map_files.cpp)
   target_include_directories(bpftime_rootless_map_files_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     "../runtime/include"
     ${SPDLOG_INCLUDE}
   )
   target_link_libraries(bpftime_rootless_map_files_tests PRIVATE
-      runtime bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
+      syscall_rs runtime bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
   add_test(NAME bpftime_rootless_map_files_tests
            COMMAND bpftime_rootless_map_files_tests)
 endif()
@@ -204,10 +216,8 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       test/test_memfd_create.cpp
       test/test_tracepoint_id.cpp
       test/test_prog_test_run.cpp
-      local_epoll.cpp
       syscall_server_utils.cpp
-      syscall_context.cpp
-      rootless_map_files.cpp)
+      syscall_context.cpp)
 
   # These translation units moved from runtime/unit-test, which was configured
   # only for BPFTIME_BUILD_WITH_LIBBPF builds; keep that original gate.
@@ -253,7 +263,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(bpftime_syscall_server_tests PRIVATE
     -Wl,--wrap=dlsym)
   target_link_libraries(bpftime_syscall_server_tests PRIVATE
-    runtime atomic
+    syscall_rs runtime atomic
     bpftime_syscall_trace_attach_impl
     bpftime_perf_event_attach_impl
     Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})

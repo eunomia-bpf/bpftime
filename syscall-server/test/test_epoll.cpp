@@ -459,7 +459,7 @@ TEST_CASE("Signal close during epoll_ctl retires the old epoll generation",
 	require_child_exits_ok(child);
 }
 
-TEST_CASE("Kernel epolls keep working beyond the local table capacity",
+TEST_CASE("Local and kernel epolls work beyond 64 instances",
 	  "[epoll][syscall-server]")
 {
 	scoped_test_shm shm("EpollOverflow");
@@ -476,7 +476,7 @@ TEST_CASE("Kernel epolls keep working beyond the local table capacity",
 	}
 	CHECK(bpftime_is_epoll_handler(fds.front()));
 	const int epfd = fds.back();
-	CHECK_FALSE(bpftime_is_epoll_handler(epfd));
+	REQUIRE(bpftime_is_epoll_handler(epfd));
 	const int source = eventfd(1, EFD_CLOEXEC);
 	REQUIRE(source >= 0);
 	fds.push_back(source);

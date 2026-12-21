@@ -14,6 +14,7 @@
 
 #include "../rootless_map_files.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <string>
@@ -163,12 +164,10 @@ TEST_CASE("live unprivileged map_files range resolves and opens", "[rootless]")
 			     0);
 	REQUIRE(mapping != MAP_FAILED);
 	auto map_start = (unsigned long long)mapping;
-	// The resolver deliberately accepts numeric pids only (kernel and uprobe
-	// paths never use the "self" alias), so build the link from getpid();
-	// map_files names encode the range in hexadecimal.
+	const auto pid = GENERATE(false, true) ? std::to_string(getpid()) : "self";
 	char map_files_buf[128];
 	snprintf(map_files_buf, sizeof(map_files_buf),
-		 "/proc/%d/map_files/%llx-%llx", (int)getpid(), map_start,
+		 "/proc/%s/map_files/%llx-%llx", pid.c_str(), map_start,
 		 map_start + 4096);
 	std::string map_files(map_files_buf);
 
