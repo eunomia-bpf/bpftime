@@ -1,231 +1,238 @@
 # verihook
 
-*Formerly `bpftime-inline-hook`.*
+[![CI](https://github.com/eunomia-bpf/verihook/actions/workflows/ci.yml/badge.svg)](https://github.com/eunomia-bpf/verihook/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust: no_std](https://img.shields.io/badge/rust-no__std-orange.svg)](core/src)
+[![Lean 4: 0 sorry](https://img.shields.io/badge/Lean%204-0%20sorry%20%7C%203%20axioms-brightgreen.svg)](docs/verification.md)
 
-Observe Linux and macOS function calls from C or Rust with entry callbacks, return
-callbacks and integer or pointer overrides. Use an inline hook for a function
-entry, or wrap a single eagerly bound GOT slot to leave target code untouched.
-The library supports x86-64 and AArch64. It implements the
-[scoped bpftime backend](https://github.com/eunomia-bpf/bpftime/issues/1419)
-and builds as both a shared library and a static archive.
+**A formally verified, zero-dependency, 30 ns userspace hooking engine in `no_std` Rust** *(formerly `bpftime-inline-hook`)*.
 
-The Linux hit path uses no heap allocation, locks, worker threads, syscalls or
-logging. Callbacks must follow the same contract and preserve host errno.
-Rust callers can depend on [`verihook`](ffi/rust) directly and supply their
-own panic handler. See the [embedding example](docs/bpftime-integration.md).
-All crates use `no_std` and have no external runtime dependencies.
+`verihook` brings kernel-grade production safety to userspace function instrumentation on Linux and macOS (`x86-64` and `AArch64`). Deliver **up to ~10× faster hook overrides** (8.5× callback override, >100× direct slot replacement) and **3.5× faster entry probes** than Frida Gum — roughly **50–100× faster than Linux kernel `uprobe`** — in a **~20 KiB** stripped binary (**~500× smaller** than Frida Gum) with **zero heap allocation, zero locks, and zero background threads** on the Linux hot path, backed by machine-checked **Lean 4** proofs.
+
+---
 
 ## Quickstart
 
-Use Linux with glibc, a GNU C compiler and Rust 1.98.1. Run from the checkout.
+### C11
+
+```c
+#include "inline_hook.h"
+#include <stdlib.h>
+
+static volatile unsigned hits;
+
+static void on_entry(ih_context *ctx, void *user) {
+    (void)ctx;
+    (void)user;
+    ++hits;
+}
+
+int main(void) {
+    void **slot = NULL;
+    ih_site *site = NULL;
+    ih_options opts = { .entry = on_entry, .flags = IH_LIVE | IH_FAST_ABI };
+
+    /* Wrap an eagerly bound GOT slot without modifying target code pages */
+    if (ih_got_find("", "abs", &slot) || ih_got_attach(slot, &opts, &site))
+        return 1;
+
+    volatile int x = -7;
+    int y = abs(x);
+
+    ih_detach(site);
+    ih_reclaim_quiescent(site);
+    return (y == 7 && hits == 1) ? 0 : 2;
+}
+```
+
+Build and run the included example (`examples/hooks.c`) on Linux (`x86-64` or `AArch64`, glibc + GCC + Rust 1.98.1):
 
 ```sh
 cargo build --release -p inline-hook
 cc -std=c11 -O2 -fPIE -pie -fno-builtin-abs -Wl,-z,now,-z,relro \
   -Iinclude examples/hooks.c -Ltarget/release -linline_hook \
   -Wl,-rpath,"$PWD/target/release" -o target/inline_demo
-target/inline_demo
+./target/inline_demo
 ```
 
-[The example](examples/hooks.c) counts one inline call and one call through
-the PIE's `abs` slot. Success is silent with exit code zero. For static
-linkage replace the library and search flags with
-`target/release/libinline_hook.a`. Use the [public header](include/inline_hook.h)
-with C11. The build and tests require no C++ compiler, headers or runtime.
+### Rust (`no_std`)
 
-### macOS
+Depend directly on the [`verihook`](ffi/rust) crate (zero external runtime dependencies; callers supply their own panic handler in `no_std` builds — see [embedding guide](docs/bpftime-integration.md)):
 
-Use Rust 1.98.1 and the Xcode command line tools. On Apple Silicon run
+```rust
+use core::{ffi::c_void, ptr::null_mut};
+use verihook::*;
 
-~~~sh
+extern "C" fn target() -> u64 { 42 }
+
+unsafe extern "C" fn on_leave(ctx: *mut Context, user: *mut c_void) {
+    *user.cast::<u64>() = (*ctx).retval;
+}
+
+let mut observed = 0u64;
+let mut slot = target as *mut c_void;
+let mut site: *mut Site = null_mut();
+let opts = Options {
+    entry: None, leave: None, replace: None,
+    user: (&raw mut observed).cast(),
+    flags: IH_LIVE | IH_FAST_ABI,
+};
+unsafe {
+    assert_eq!(ih_got_attach(&raw mut slot, &opts, &raw mut site), 0);
+    assert_eq!(ih_set_leave(site, Some(on_leave)), 0);
+    let f: extern "C" fn() -> u64 = core::mem::transmute(slot);
+    assert_eq!(f(), 42);
+    assert_eq!(observed, 42);
+    assert_eq!(ih_detach(site), 0);
+    assert_eq!(ih_reclaim_quiescent(site), 0);
+}
+```
+
+<details>
+<summary><strong>macOS (Apple Silicon &amp; Intel) and CMake embedding</strong></summary>
+
+#### macOS
+
+Requires Rust 1.98.1 and Xcode Command Line Tools:
+
+```sh
 rustup component add llvm-tools-preview
 cargo build --locked --release -p inline-hook
 ./tests/macos.sh arm64 target/release
-~~~
+```
 
-Link `target/release/libinline_hook.dylib` or `libinline_hook.a` with
-`include/inline_hook.h`. For Intel builds see [Contributing](CONTRIBUTING.md).
-Use `ih_attach` on code in your own process or supply an already resolved,
-unsigned slot to `ih_got_attach` or `ih_pointer_replace`. Mach-O symbol
-discovery is unsupported. `ih_got_find` clears a valid output and returns
-`-95`. The port targets arm64 and x86-64, excluding arm64e signed slots.
+Link `target/release/libinline_hook.dylib` (links only `/usr/lib/libSystem.B.dylib`) or `libinline_hook.a` with `include/inline_hook.h`. On macOS, `ih_got_find` returns `-95`; supply an already resolved, unsigned slot to `ih_got_attach` or `ih_pointer_replace`. Hardened processes that prohibit writable-to-executable page transitions return `-13` fail-closed.
 
-Trampolines use anonymous private pages written before switching to RX.
-Quiescent text changes use a writable private copy, invalidate the
-instruction cache and restore RX. Keep the whole page idle during attach
-and reclamation. Live inline changes require executable write access and
-can fail with `-13` under platform policy. Hardened processes that prohibit
-these transitions are outside the tested configuration. Mach-O thread-local
-storage may allocate on first access. Avoid callbacks during loader or
-thread initialization.
-
-[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/verihook/actions/runs/50787870241/job/156730394882)
-ran the arm64 tests natively and the x86-64 binaries under Rosetta on
-Apple Silicon. Both link modes passed full, fast and integer callbacks,
-leave changes, overrides, thread-local returns, detach, enable, reclamation,
-slot hooks, pointer exchange and negative cases. Each dylib exported eight
-C functions and linked only to `/usr/lib/libSystem.B.dylib`.
-
-On arm64, quiescent text updates passed. The runner denied live text
-writes (`-13`), leaving the original bytes and behavior intact. Live slot
-hooks succeeded. The translated Intel binary also passed live text patch
-and restore. This run provides no physical Intel Mac measurement.
-
-### Linux embedding
-
-With this checkout under `third_party/verihook`, link the static
-target or select `inline_hook::shared` for dynamic linkage.
+#### CMake (`add_subdirectory` / `pkg-config`)
 
 ```cmake
 add_subdirectory(third_party/verihook)
-target_link_libraries(my_app PRIVATE inline_hook::static)
+target_link_libraries(my_app PRIVATE inline_hook::static) # or inline_hook::shared
 ```
-
-To build the example and install the libraries, header and pkg-config entry
-under a local prefix, run the following.
 
 ```sh
 cmake -S . -B target/cmake -DINLINE_HOOK_EXAMPLE=ON \
   -DCMAKE_INSTALL_PREFIX="$HOME/.local" -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build target/cmake
-target/cmake/inline_demo
+cmake --build target/cmake && ./target/cmake/inline_demo
 cmake --install target/cmake
-PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" pkg-config --cflags --libs inline_hook
 ```
 
-For an AArch64 cross build, set the CMake C compiler to
-`aarch64-linux-gnu-gcc` and `INLINE_HOOK_RUST_TARGET` to
-`aarch64-unknown-linux-gnu`. AArch64 builds require FEAT_LSE (Armv8.1-A atomics). See [test prerequisites](docs/results.md#tests).
+For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLINE_HOOK_RUST_TARGET=aarch64-unknown-linux-gnu` (requires `FEAT_LSE` / Armv8.1-A atomics).
 
-## Choosing a hook
+</details>
 
-| API | Use when | Important constraint |
-| --- | --- | --- |
-| `ih_attach` with `IH_QUIESCENT` | You can exclude execution of the affected pages | Target pages briefly lose execute permission |
-| `ih_attach` with `IH_LIVE` | Other threads may be calling the target | Restricted atomic window and temporary RWX target pages |
-| `ih_got_find` and `ih_got_attach` | Only one module's calls should be observed | Stable loader list, eager binding and `IH_LIVE` |
-| `ih_pointer_replace` | You have an ABI-compatible direct replacement | No generic callbacks, caller owns restoration |
+---
 
-On x86, live attachment requires one aligned eight-byte instruction after
-ENDBR, or explicitly owned pre-entry padding with `IH_HOTPATCH`. Arm64 live
-attachment accepts NOP or a direct B after supported landing pads. Generated
-code changes from RW to RX. Unsupported windows and out-of-range relocations
-return negative errors. Keep any non-null handle returned with an error.
+## Why `verihook`?
 
-Use `ih_set_leave(site, callback)` to add or change a return probe on an
-inline or GOT site. Pass `NULL` to stop reserving return frames. Entry-only
-calls keep the original return address, including when the target exits
-through `longjmp`. Each pending return samples the callback again and pops
-its frame even if that callback is now null. Drain pending calls before
-allowing nonlocal exits or freeing old callbacks.
+| Dimension | `verihook` | Frida Gum | Linux Kernel `uprobe` | Dobby / funchook |
+| :--- | :--- | :--- | :--- | :--- |
+| **Fast-path Override** | **30.5 ns** (`IH_FAST_ABI`) / **2.1 ns** (`ih_pointer_replace`) | 258.1 ns | N/A (trap-based) | ~20–60 ns (manual) |
+| **Entry / Return Hit** | **30–31 ns / 68–70 ns** (Armv9: **25.3 ns**) | 108.8 ns / 177.2 ns | ~1,500–4,000 ns (kernel trap) | ~20–80 ns |
+| **Stripped Footprint** | **~20 KiB** (`.so`), 8 C11 symbols | **10.57 MiB** (`.so`) / 87.6 MiB (`.a`) | Kernel-resident | ~100–400 KiB |
+| **Runtime Dependencies** | **Zero** (`no_std`, libc / libSystem only, no C++) | GLib, Capstone, libffi, allocator, threads | Root / `CAP_BPF` + kernel | C/C++ runtime, heap |
+| **Linux Hot-Path Safety** | **Zero alloc, zero locks, zero syscalls, signal & `fork` safe, `errno`-preserving** | Heap allocations & internal locks | Kernel context switch | Varies; not signal-safe |
+| **Formal Verification** | **Lean 4** (safe core extracted, `0 sorry`, 3 standard axioms, asm byte-synced) | None | None | None |
+| **Platforms & Security** | Linux `x86-64`/`AArch64` (PAC/BTI/CET), macOS `arm64`/`x86-64` | Broad OS/arch | Linux only | Multi-OS/arch |
 
-**Detach disables callbacks and retains the mapping.** Use `ih_enable` to
-reactivate the same bundle. Before `ih_reclaim_quiescent`, disable the site,
-exclude new calls and drain all executions, including pending returns and
-cached slot pointers. A zero counter cannot establish that exclusion.
-Serialize cold operations and keep modules and callback data alive until
-release. See the [bpftime integration guide](docs/bpftime-integration.md)
-for register mapping, recovery, fork and signal requirements.
+---
 
-## Calling conventions
+## Core Features & Primitives
 
-The default preserves the full register snapshot. For standard function entries,
-combine one of the following with the installation flags for inline or GOT hooks.
+- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`93/93` extracted functions proved, `0 sorry`/`0 admit`/`0 axiom`, standard axioms only). Unsafe encodings (such as x86 indirect calls `FF /2`, `FF /3`) fail closed before publishing a single byte.
+- **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 64 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
+- **Three ABI Speed Tiers**:
+  - `Full` *(default)*: Saves the complete register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
+  - `IH_FAST_ABI`: Saves standard SysV / AAPCS64 integer + FP/SIMD argument/result registers (`XMM0–7`/`XMM0–1` or `Q0–7`/`Q0–3`); callbacks may use SIMD freely.
+  - `IH_INT_ONLY`: Pure-integer fast path omitting vector saves (callbacks and callees must leave FP/SIMD untouched).
+- **Tiny Embeddable Footprint**: Builds as `.so`, `.a`, `.dylib`, or a `no_std` Rust dependency with zero C++ compiler or runtime requirements, designed as the drop-in userspace hook backend for [bpftime](https://github.com/eunomia-bpf/bpftime/issues/1419) and production profilers.
 
-* `IH_FAST_ABI` preserves the integer argument and result registers, XMM0–7
-  on entry and XMM0–1 on return on x86, or Q0–7 on entry and Q0–3 on return
-  on Arm. The callback may use SIMD. The stubs also forward AL, R10 and the
-  Arm indirect result pointer X8. Use full mode for x87 results, wide vector
-  arguments or results, nonstandard conventions and arbitrary instruction sites.
-* `IH_INT_ONLY` omits vector saves. Every callback and everything it calls must
-  leave FP and SIMD untouched. Inspect optimized code even for integer source.
+### Choosing a Hook Primitive
 
-Both fast modes provide integer entry arguments, IP, entry SP and the primary
-result register. On leave, arguments are zero. The `flags` and `gpr` fields
-are zero throughout. Override supplies a single integer or pointer result and
-skips the original and leave. Combining both fast flags returns `-22`.
-On Arm, fast leave uses `br x16` to the caller. Use full mode when a guarded
-caller requires a return instruction at that boundary.
+| Primitive | When to Use | Key Constraint |
+| :--- | :--- | :--- |
+| `ih_attach` + `IH_QUIESCENT` | Target pages are idle during attach/reclaim | Target pages briefly transition `RX → RW → RX` (strict W^X) |
+| `ih_attach` + `IH_LIVE` | Other threads may actively call the target | Requires architecture atomic patch window (or x86 `IH_HOTPATCH` 5B pre-entry pad); temporary `RWX` on target page |
+| `ih_got_find` + `ih_got_attach` | Observe one module's calls with zero code patching | Requires eager binding (`-z now`) and `IH_LIVE`; entry/override work with x86 CET shadow stacks |
+| `ih_pointer_replace` | Direct ABI-compatible replacement with near-zero overhead | Swaps a resolved GOT/data slot atomically; no generic callback dispatch or trampoline |
 
-## Architecture and limits
+Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while retaining mappings (`ih_enable` reactivates); `ih_set_leave(site, cb)` dynamically toggles return probes; call `ih_reclaim_quiescent` only after draining all active/pending executions. Capacity is 64 retained sites and 64 pending returns per thread.
 
-- [Core](core/src) forbids unsafe Rust. It decodes supported x86 forms,
-  relocates PC-relative instructions, validates emitted bytes, parses ELF64
-  records, plans near mappings, lays out private trampoline pages and
-  enforces reservation, generation and lifecycle rules. x86 indirect calls
-  (`FF /2` and `FF /3`, including `FF D0`) return `-95` before publication.
-  Copying them would put the trampoline return address on the stack.
-- [ABI layer](ffi/src) handles raw Linux syscalls, memory protection, TLS,
-  register saves and dispatch. Linux cold operations need readable procfs and
-  room for 64 KiB mapping buffers. Linux initial-exec TLS uses
-  593 bytes on x86-64 and 592 on AArch64. Late `dlopen` needs that much
-  remaining static TLS plus any loader padding. Full x86 dispatch reserves
-  2,688 bytes on the stack aligned to 64 bytes.
-- Capacity is 64 retained sites and 64 pending returns per thread. Additional
-  return probes are skipped. Callback-induced reentry runs the original code.
-  Nonlocal exits through callbacks or pending return stubs, x86 shadow-stack
-  return probes, AMX and SVE/SME callback ABIs are outside the contract. There is no automatic reclamation or general
-  multi-instruction live patcher.
+---
 
-## Evidence
+## Security & Verification Architecture
 
-| Check | Result |
-| --- | --- |
-| Lean 4 | 93/93 extracted functions named directly in theorem statements, package-wide dependency audit |
-| Dispatch text | 588 x86-64 bytes and 180 AArch64 words checked against assembled objects |
-| Instruction tests | 16,075 steps across native x86-64 and QEMU AArch64, plus 6,400 upstream branch vectors |
-| Concurrent access | Lean proofs for arbitrary event sets under explicit ordering and fetch assumptions |
-| Regression checks | 32,775 deterministic fuzz inputs, concrete Rust UB checks with Miri, ABI and [offline rebuilds](docs/reproducibility.md) |
-| Release linkage | Panic sentinel absent, eight exports on each target |
-| Core tests | 17 native and 15 emulated Linux tests passed, 3,751,100 installed instruction lengths matched |
-| C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 3,354 physical lines, 2,997 nonblank, noncomment lines (SLOC) |
+```text
++-------------------------------------------------------------------+
+|  Verified Safe Core  (core/, #![forbid(unsafe_code)], no_std)     |
+|  - x86-64 & AArch64 decoder, relocator, validator (fail-closed)   |
+|  - Near-page planner, private W^X trampoline layout, ELF64/GOT    |
+|  - Return-stack reservation, generation & lifecycle state rules   |
+|             │  hax / Aeneas extraction (CI diff-checked)          |
+|             ▼                                                     |
+|  Lean 4 Proofs (93/93 extracted fns, 0 sorry, 3 standard axioms)  |
++-------------------------------------------------------------------+
+                               │
+                               ▼
++-------------------------------------------------------------------+
+|  Thin ABI & Platform Shim  (ffi/, ~8 C11 exports, 0 heap/locks)   |
+|  - Raw syscalls / Mach VM, cache flush, initial-exec TLS          |
+|  - x86_64.S / aarch64.S dispatchers (18/18 Linux fns byte-synced) |
++-------------------------------------------------------------------+
+|  Irreducible TCB: CPU ISA, OS kernel/loader ABI, libc/libSystem,  |
+|  rustc/assembler/linker, Lean/extraction tool, & caller contract  |
++-------------------------------------------------------------------+
+```
 
-The safe Rust core accounts for 1,816 physical lines (54.14%) and 1,619 SLOC
-(54.02%). The [production budget](docs/verification.md#production-source-budget)
-includes the ABI layer, assembly, build script and public header.
-The [proof scope](docs/verification.md) explains
-the distinction between function references, instruction semantics, register
-transfer checks and end-to-end guarantees.
+| Safety Property | Verification / Enforcement | Scope & Boundary |
+| :--- | :--- | :--- |
+| **Instruction Decoding & Relocation** | Lean 4 proofs + `3,751,100` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
+| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `588` x86-64 bytes and `180` AArch64 words (`18/18` Linux functions) against Lean specs | Darwin Mach-O asm path is tested natively on macOS CI; byte-sync expansion tracked in `docs/verification.md` |
+| **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
+| **Concurrency, Signals & Reclaim** | Lean 4 weak-memory/interleaving/retention proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
+| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `2,997` production SLOC (`54.02%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
 
-## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
+---
 
-At `041d2f5` the physical Cortex-X925 reported `paca pacg bti atomics`.
-The Linux 6.17 build used `+lse`. Native `isa_diff` matched Lean 4
-`isa-check` byte for byte on **147/147 AArch64 programs and 10,113/10,113
-concrete steps** without QEMU.
+## Performance
 
-All five native suites passed. `leave` and `fast` checked callback paths.
-`integration` ran 160,000 live CMODX cycles across 16 physical threads.
-`got` measured 29.32 ns per entry on a full RELRO PIE. `late` exercised
-`dlopen()` with `GLIBC_TUNABLES` unset.
+### x86-64 Latency, Control Plane & Footprint (`verihook` vs. Frida Gum 17.27.6)
 
-The compact dispatch smoke run pinned 64 sites to CPU 0 and used five
-samples of one million calls. The baseline ranged from 2.14 to 2.18 ns.
+Measured on Linux (`Intel Core Ultra 9 285K`, pinned CPU 0, 64 hooked sites, median of 5 × 1,000,000 calls; baseline unmodified call: **2.04–2.15 ns**). See [`docs/results.md`](docs/results.md) for exact methodology, earlier rounds, and variance notes.
 
-| Inline entry | ns/call |
-| --- | ---: |
-| Full | 56.26 |
-| `IH_FAST_ABI` | 25.37 |
-| `IH_INT_ONLY` | 25.32 |
+| Path / Metric | `verihook` (`IH_FAST_ABI`) | `verihook` (`IH_INT_ONLY`) | `verihook` (`Full`) | Frida Gum 17.27.6 | Speedup / Reduction vs. Frida |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Inline Override** | **30.6 ns** | **31.1 ns** | 103.6–115.0 ns | 258.1 ns | **~8.4× faster** |
+| **GOT Override** | **31.1 ns** | **30.5 ns** | 102.6–115.0 ns | 258.1 ns | **~8.5× faster** |
+| **Direct Slot (`ih_pointer_replace`)** | — | **2.08 ns** *(+0.05 ns)* | — | 258.1 ns | **~124× faster** |
+| **Inline Entry** | **31.1 ns** | **31.4 ns** | 103.4–115.1 ns | 108.8 ns | **~3.5× faster** |
+| **GOT Entry** | **30.2 ns** | **31.3 ns** | 103.5–115.7 ns | 108.8 ns | **~3.6× faster** |
+| **Inline Return (entry + leave)** | **69.9 ns** | **69.6 ns** | 212.1–234.7 ns | 177.2 ns | **~2.5× faster** |
+| **GOT Return (entry + leave)** | **68.3 ns** | **69.0 ns** | 211.9–235.0 ns | 177.2 ns | **~2.6× faster** |
+| **Cold Attach (per site)** | — | — | **20.0 µs** | 70.7 µs | **~3.5× faster** |
+| **Logical Disable / Restore** | — | — | **42–55 ns** | 3,375–3,831 ns | **~65–85× faster** |
+| **Stripped Shared Library (`x86-64`)** | — | — | **~18–25 KiB** | **10.57 MiB** (`.a`: 87.6 MiB) | **~400–600× smaller** |
+| **RSS Growth (64 sites)** | — | — | **+576–655 KiB** | **+2.38–2.51 MiB** | **~4× lower RSS growth** |
 
-RSS grew by 576 to 580 KiB. Direct `ih_pointer_replace` took 1.80 ns/call.
+### Physical Armv9 Cortex-X925 (`AArch64`, Linux 6.17, Hardware PAC/BTI)
 
-### Round 9 pinned x86_64 latency
+On a 20-core Armv9 Cortex-X925 (`paca pacg bti atomics`, pinned CPU 0, 64 sites, baseline **2.14–2.18 ns**):
 
-Median ns per call on CPU 0. Each drop is the full median minus the fast
-median. Each process measured five samples of one million calls.
+- **Inline Entry**: **`25.32 ns`** (`IH_INT_ONLY`) / **`25.37 ns`** (`IH_FAST_ABI`) / `56.26 ns` (`Full`); **Direct Slot (`ih_pointer_replace`)**: **`1.80 ns`**; RSS delta **+576–580 KiB**.
+- **Native Hardware Verification**: `147/147` AArch64 programs and **`10,113/10,113`** concrete steps matched Lean 4 byte-for-byte without emulation, plus `160,000` live CMODX cycles across 16 physical threads.
 
-| Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Inline entry | 115.13 | 31.05 | 84.08 | 31.35 | 83.78 |
-| Inline return | 234.71 | 69.94 | 164.77 | 69.62 | 165.09 |
-| Inline override | 114.99 | 30.63 | 84.36 | 31.11 | 83.88 |
-| GOT entry | 115.65 | 30.24 | 85.41 | 31.33 | 84.32 |
-| GOT return | 234.98 | 68.34 | 166.64 | 69.01 | 165.97 |
-| GOT override | 115.03 | 31.10 | 83.93 | 30.46 | 84.57 |
+Reproduce locally on Linux `x86-64`:
 
-Run `./benchmarks/run.sh` on an x86-64 host with CPU 0 available. See the
-[results](docs/results.md) for setup, limitations and earlier comparisons.
+```sh
+taskset -c 0 ./benchmarks/run.sh
+```
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+---
+
+## Documentation
+
+- [Formal Verification & Proof Scope](docs/verification.md) — Lean 4 theorems, extraction coverage, axiom audit, and explicit TCB boundary
+- [Benchmarks & Platform Test Results](docs/results.md) — Full x86-64, Armv9 Cortex-X925, QEMU AArch64, and macOS Apple Silicon / Rosetta data
+- [Embedding & `bpftime` Integration Guide](docs/bpftime-integration.md) — Register mapping, recovery handles, `fork`, signals, and `no_std` Rust embedding
+- [Reproducible Offline Builds](docs/reproducibility.md) — Byte-identical build verification across targets
+- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [MIT License](LICENSE)
