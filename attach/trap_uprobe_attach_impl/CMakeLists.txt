@@ -1,22 +1,14 @@
-include(../uprobe.cmake)
 if(TARGET bpftime_frida_uprobe_attach_impl)
     # Both backends use the same resolver. Link it exactly once.
-    unset(uprobe_sources)
     set(resolver bpftime_frida_uprobe_attach_impl)
 else()
+    uprobe_resolver()
     target_compile_definitions(bpftime_base_attach_impl INTERFACE BPFTIME_HAVE_TRAP_ATTACH=1)
 endif()
-add_custom_command(OUTPUT ${dir}/trap.o
-    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-            ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}
-    COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,bpftime_trap_attach
-            -o ${dir}/trap.o ${dir}/${triple}/release/libbpftime_trap.a
-    COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trap_* ${dir}/trap.o
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS Cargo.toml Cargo.lock ../src/ops.rs ../src/helpers.rs src/lib.rs src/os.rs src/state.rs src/patch.rs src/signal.rs
-            src/riscv64.rs src/aarch64.rs src/x86_64.rs)
-
-add_library(bpftime_trap_uprobe_attach_impl STATIC ${uprobe_sources} ${dir}/trap.o)
+attach_object(trap bpftime_trap_attach . ${ops_sources})
+add_custom_command(OUTPUT ${obj} APPEND
+    COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trap_* ${obj})
+add_library(bpftime_trap_uprobe_attach_impl STATIC ${uprobe_sources} ${obj})
 set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
 add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_base_attach_impl spdlog::spdlog)
 

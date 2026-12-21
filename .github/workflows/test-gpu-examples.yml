@@ -22,6 +22,8 @@ on:
       - "cmake/**"
       - "third_party/**"
       - "**/CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
@@ -31,6 +33,8 @@ on:
       - ".github/script/run_gpu_examples.py"
       - "attach/nv_attach_impl/**"
       - "attach/CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "runtime/include/bpftime_shm.h"
       - "attach/base_attach_impl/**"
       - "runtime/src/shm/**"

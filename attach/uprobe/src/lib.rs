@@ -1,60 +1,16 @@
 // SPDX-License-Identifier: MIT
-include!("sys.rs");
-use super::{elf, Addr, Id, Str};
-use core::ffi::CStr;
-
-pub(super) unsafe fn open(path: Str, flags: i32) -> i32 {
-    linux!(257, 56, -100isize, path, flags, 0, 0, 0) as i32
-}
-pub(super) unsafe fn read(fd: i32, buf: Addr, n: usize) -> isize {
-    linux!(0, 63, fd, buf, n, 0, 0, 0)
-}
-pub(super) unsafe fn close(fd: i32) {
-    linux!(3, 57, fd, 0, 0, 0, 0, 0);
-}
-pub(super) unsafe fn map(len: usize, prot: usize, flags: usize, fd: isize) -> *mut u8 {
-    linux!(9, 222, 0, len, prot, flags, fd, 0).max(0) as *mut u8
-}
-pub(super) unsafe fn munmap(p: *mut u8, len: usize) {
-    linux!(11, 215, p, len, 0, 0, 0, 0);
-}
-// LP64 newfstatat: dev, ino and size are at byte offsets 0, 8 and 48.
-fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
-    let mut st = [0u64; 18];
-    let flags = if fd >= 0 { 0x1000 } else { 0 }; // AT_EMPTY_PATH
-    let rc = unsafe { linux!(262, 79, fd, path.as_ptr(), st.as_mut_ptr(), flags, 0, 0) };
-    (rc == 0).then_some(st)
-}
-pub(super) fn id(path: &CStr) -> Option<Id> {
-    let st = stat(-100, path)?;
-    let d = st[0];
-    let major = (d >> 8 & 0xfff) | (d >> 32 & 0xfffff000);
-    let minor = (d & 0xff) | (d >> 12 & 0xffffff00);
-    Some([st[1], major, minor])
-}
-
-pub(super) fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
-    unsafe {
-        let fd = open(path.as_ptr(), 0x80000);
-        if fd < 0 {
-            return None;
-        }
-        let n = stat(fd, c"").map_or(0, |st| st[6] as isize);
-        let mapping = (n >= 64).then(|| map(n as usize, 1, 2, fd as isize));
-        close(fd);
-        let p = mapping.filter(|p| !p.is_null())?;
-        let bytes = core::slice::from_raw_parts(p, n as usize);
-        let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
-        let pc = elf::symbol(bytes, name.to_bytes_with_nul()).and_then(|v| bias.checked_add(v));
-        munmap(p, n as usize);
-        pc
-    }
-}
-
-#[cfg(not(feature = "inline-hook"))]
+#![no_std]
+#![cfg(target_os = "linux")]
+include!("../../common/panic.rs");
+use bpftime_attach_common::{linux, LongPath};
+use bpftime_attach_common::{Addr, Str};
+const ALLOW_SELF: bool = false;
+include!("../../common/resolver.rs");
 mod loader {
     use super::*;
     use core::ptr;
+    #[cfg(test)]
+    use linux::{id, symbol};
     core::arch::global_asm!(".hidden find_module_export_by_name, bpftime_uprobe_path");
 
     #[repr(C)]
@@ -128,7 +84,18 @@ mod loader {
         let mut exe = 0;
         if skip == 0 {
             let src = c"/proc/self/exe".as_ptr();
-            let n = unsafe { linux!(267, 78, -100isize, src, path.as_mut_ptr(), path.len(), 0, 0) };
+            let n = unsafe {
+                bpftime_attach_common::linux!(
+                    267,
+                    78,
+                    -100isize,
+                    src,
+                    path.as_mut_ptr(),
+                    path.len(),
+                    0,
+                    0
+                )
+            };
             let Some(end) = path.get_mut(n.max(0) as usize) else {
                 return usize::MAX;
             };
@@ -179,52 +146,37 @@ mod loader {
         }
     }
 }
-use super::{cstr, maps, Path};
-use core::ptr;
-#[cfg(not(feature = "inline-hook"))]
-pub(super) use loader::modules;
-extern "C" {
-    fn getpid() -> i32;
-}
-fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
-    let path = core::str::from_utf8(name.to_bytes())
-        .ok()?
-        .strip_prefix("/proc/")?;
-    let (pid, rest) = path.split_once('/')?;
-    let range = rest.strip_prefix("map_files/")?;
-    let (lo, hi) = range.split_once('-')?;
-    let hex = |s: &str| {
-        let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
-        u64::from_str_radix(digits.unwrap_or(s), 16).ok()
-    };
-    let pid = if cfg!(feature = "inline-hook") && pid == "self" {
-        (unsafe { getpid() }) as u32
-    } else {
-        pid.parse().ok()?
-    };
-    Some((pid, hex(lo)?, hex(hi)?))
+fn lookup(name: &CStr, symbol: bool) -> usize {
+    let mut small = [0; 512];
+    let mut path = &mut small[..];
+    let mut large = LongPath::default();
+    let mut addrs = [0; 16];
+    let mut skip = 0;
+    loop {
+        let n = loader::modules(skip, path, &mut addrs, symbol);
+        if n == usize::MAX && path.len() < 4096 {
+            let Some(buf) = large.get() else { return 0 };
+            path = buf;
+            continue;
+        }
+        if n == 0 || n > addrs.len() {
+            return 0;
+        }
+        skip += n;
+        let names = path.split_inclusive(|&b| b == 0);
+        for (&base, bytes) in addrs.iter().take(n).zip(names) {
+            let p = CStr::from_bytes_with_nul(bytes).unwrap_or(c"");
+            if symbol {
+                if let Some(addr) = linux::symbol(p, base, name) {
+                    return addr;
+                }
+            } else if name.is_empty() || maps::matches(p, name) {
+                return base;
+            }
+        }
+    }
 }
 
-#[test]
-fn complete_map_file_names_only() {
-    assert_eq!(map_file(c"/proc/0/map_files/ab-FF"), Some((0, 171, 255)));
-    assert_eq!(map_file(c"/proc/0/map_files/ab-cd (deleted)"), None);
-    assert_eq!(map_file(c"/proc/0/map_files/ab-"), None);
-    assert_eq!(map_file(c"/proc/0/map_files/ab-10000000000000000"), None);
-}
-
-#[no_mangle]
-pub(crate) unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
-    if name.is_null() || buf.is_null() {
-        return ptr::null();
-    }
-    // The caller may pass the same storage for input and output.
-    let Some((pid, lo, hi)) = map_file(cstr(name)) else {
-        return name;
-    };
-    if pid == getpid() as u32 && lo < hi && maps::resolve(lo, hi, &mut *buf) {
-        buf.cast()
-    } else {
-        ptr::null()
-    }
+fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
+    None
 }

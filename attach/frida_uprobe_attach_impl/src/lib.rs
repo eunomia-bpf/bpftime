@@ -8,21 +8,14 @@ use core::ptr::{addr_of_mut, null_mut};
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
+include!("../../common/panic.rs");
 type Node = *mut Link;
 type Target = *mut Entry;
 type State = *mut Manager;
 type Ptr = *mut c_void;
 type Str = *const c_char;
 type Addr = Ptr;
-include!("../../src/ops.rs");
+include!("../../common/ops.rs");
 const OVERRIDE: u32 = 2;
 
 mod probe {

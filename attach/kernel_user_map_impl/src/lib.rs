@@ -11,14 +11,7 @@ mod btf;
 mod maps;
 mod perf;
 
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
+include!("../../common/panic.rs");
 
 type Ptr = *mut c_void;
 type Key = *const u8;

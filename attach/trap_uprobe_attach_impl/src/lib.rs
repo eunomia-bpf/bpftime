@@ -16,14 +16,7 @@ mod patch;
 mod signal;
 mod state;
 
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
+include!("../../common/panic.rs");
 
 const ENTRY: i32 = 6;
 const RETURN: i32 = 7;
@@ -147,7 +140,7 @@ unsafe extern "C" fn bpftime_trap_attach(
 type Ptr = *mut c_void;
 type Addr = Ptr;
 type Str = *const core::ffi::c_char;
-include!("../../src/ops.rs");
+include!("../../common/ops.rs");
 #[no_mangle]
 unsafe extern "C" fn bpftime_trap_uprobe_register(ctx: Ptr) -> i32 {
     extern "C" {

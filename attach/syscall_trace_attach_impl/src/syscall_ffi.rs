@@ -2,14 +2,15 @@
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
 use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, EXEC_EVENT, EXIT_EVENT};
-use super::{close, open, read, Addr, Override, Str};
+use super::{Addr, Override, Str};
+use bpftime_attach_common::linux;
 use core::ffi::{c_char, CStr};
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 
 type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
-include!("ops.rs");
+include!("../../common/ops.rs");
 
 pub fn begin() -> bool {
     unsafe { super::enter().is_some() }
@@ -115,7 +116,6 @@ extern "C" {
     fn syscall(nr: isize, ...) -> isize;
 }
 
-const O_CLOEXEC: i32 = 0x80000;
 // On Linux ARM, 0x10000 is O_DIRECT.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_DIRECTORY: i32 = 0x4000;
@@ -124,11 +124,7 @@ const O_DIRECTORY: i32 = 0x10000;
 
 pub fn tracefs_available() -> bool {
     let path = c"/sys/kernel/tracing/events/syscalls";
-    let fd = unsafe { open(path.as_ptr(), O_CLOEXEC | O_DIRECTORY) };
-    if fd >= 0 {
-        unsafe { close(fd) };
-    }
-    fd >= 0
+    linux::with_file(path, O_DIRECTORY, |_| ()).is_some()
 }
 
 pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
@@ -139,14 +135,9 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
         });
         return Some(1024 + (hash % 100_000_000) as i32);
     }
-    let fd = unsafe { open(path.as_ptr(), O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
     let mut buf = [0; 16];
-    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    unsafe { close(fd) };
-    let id = core::str::from_utf8(buf.get(..n as usize)?)
+    let n = linux::with_file(path, 0, |fd| linux::read(fd, &mut buf))?;
+    let id = core::str::from_utf8(buf.get(..n)?)
         .ok()?
         .trim_ascii()
         .parse()
@@ -276,7 +267,7 @@ extern "C" fn _bpftime__setup_syscall_hooker_callback(hook: Option<&mut Hook>) {
 
 #[test]
 fn linux_open_flags() {
-    assert_eq!(O_CLOEXEC, 0x80000);
+    assert_eq!(linux::O_CLOEXEC, 0x80000);
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     assert_eq!(O_DIRECTORY, 0x4000);
     #[cfg(any(

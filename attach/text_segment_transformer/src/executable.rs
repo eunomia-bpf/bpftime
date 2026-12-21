@@ -49,7 +49,6 @@ pub fn mappings<'a>(
     }
 }
 
-#[cfg(any(feature = "uprobe", feature = "text-segment"))]
 #[test]
 fn executable_mapping_across_windows() {
     const NEXT: &[u8] = b"5000-6000 --xp 0 08:01 3 /next\n";
@@ -66,7 +65,7 @@ fn executable_mapping_across_windows() {
     for (excluded, records) in [(&b"/other"[..], &expected[..]), (path, &expected[1..])] {
         let mut remaining = &input[..];
         let mut expected = records.iter().copied();
-        crate::lines::<8192>(
+        bpftime_attach_common::lines::<8192>(
             |buf| {
                 let n = buf.len().min(remaining.len()).min(317);
                 buf[..n].copy_from_slice(&remaining[..n]);

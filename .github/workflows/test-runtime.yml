@@ -14,9 +14,12 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
+      - "tools/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
@@ -30,9 +33,12 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
+      - "tools/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
@@ -175,23 +181,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Check syscall-server
-        working-directory: syscall-server
+      - name: Check Rust workspace
         run: |
-          cargo fmt --check
-          cargo test --locked --offline
-          cargo clippy --locked --offline --release -- -D warnings
-      - name: Test and lint no_std crates
-        run: |
-          set -e
-          cargo fetch --locked --manifest-path attach/trap_uprobe_attach_impl/Cargo.toml
-          for crate in runtime agent attach attach/kernel_user_map_impl \
-              attach/perf_event_attach_impl attach/simple_attach_impl \
-              attach/trap_uprobe_attach_impl vm/vm-core; do
-            cargo fmt --manifest-path "$crate/Cargo.toml" --check
-            cargo test --offline --manifest-path "$crate/Cargo.toml"
-            cargo clippy --offline --release --manifest-path "$crate/Cargo.toml" -- -D warnings
-          done
+          cargo fmt --all -- --check
+          cargo test --workspace --locked --offline
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo clippy --workspace --release --locked --offline -- -D warnings
 
       - name: Build runtime tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'

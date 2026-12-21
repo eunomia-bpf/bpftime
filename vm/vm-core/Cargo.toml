@@ -1,8 +1,8 @@
 [package]
 name = "bpftime_vm"
-version = "0.1.0"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [features]
 default = ["ubpf"]
@@ -11,9 +11,3 @@ llvm = []
 
 [lib]
 crate-type = ["staticlib"]
-
-[profile.release]
-# Drop the panic handler from the emitted object only when unreachable.
-lto = true
-panic = "abort"
-codegen-units = 1
