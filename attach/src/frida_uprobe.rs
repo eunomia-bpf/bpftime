@@ -51,6 +51,7 @@ struct Link {
     id: i32,
     kind: u32,
     invoke: unsafe extern "C" fn(Node, Ptr),
+    destroy: unsafe extern "C" fn(Node),
 }
 #[repr(C)]
 struct Entry {
@@ -67,6 +68,37 @@ struct Manager {
     targets: [Target; 127],
     links: [Node; 127],
 }
+
+// Keep these layout checks in sync with frida_entry.c.
+const PTR_SIZE: usize = core::mem::size_of::<Ptr>();
+const FRAME_OFFSET: usize =
+    core::mem::size_of::<usize>().next_multiple_of(core::mem::align_of::<u64>());
+
+const _: () = assert!(core::mem::size_of::<Entry>() == 8 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Entry, next) == 0);
+const _: () = assert!(core::mem::offset_of!(Entry, function) == PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Entry, listeners) == 2 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Entry, heads) == 4 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Entry, replaced) == 7 * PTR_SIZE);
+
+const _: () = assert!(core::mem::size_of::<Link>() == 5 * PTR_SIZE + 8);
+const _: () = assert!(core::mem::offset_of!(Link, next) == 0);
+const _: () = assert!(core::mem::offset_of!(Link, by_id) == PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Link, owner) == 2 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Link, id) == 3 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Link, kind) == 3 * PTR_SIZE + 4);
+const _: () = assert!(core::mem::offset_of!(Link, invoke) == 3 * PTR_SIZE + 8);
+const _: () = assert!(core::mem::offset_of!(Link, destroy) == 4 * PTR_SIZE + 8);
+
+const _: () = assert!(core::mem::size_of::<Manager>() == 256 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Manager, gum) == 0);
+const _: () = assert!(core::mem::offset_of!(Manager, tracer) == PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Manager, targets) == 2 * PTR_SIZE);
+const _: () = assert!(core::mem::offset_of!(Manager, links) == 129 * PTR_SIZE);
+
+const _: () = assert!(core::mem::size_of::<Walk>() == FRAME_OFFSET + 127 * 8);
+const _: () = assert!(core::mem::offset_of!(Walk, count) == 0);
+const _: () = assert!(core::mem::offset_of!(Walk, frames) == FRAME_OFFSET);
 
 extern "C" {
     fn frida_arm(m: State, slot: *mut Target, addr: Ptr, kind: u32) -> i32;
@@ -225,7 +257,7 @@ unsafe extern "C" fn frida_clear(m: State) {
 #[repr(C)]
 struct Walk {
     count: usize,
-    frames: [u64; 0],
+    frames: [u64; 127],
 }
 
 #[no_mangle]

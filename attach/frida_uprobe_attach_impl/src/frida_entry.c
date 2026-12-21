@@ -14,6 +14,51 @@ struct frida_entry {
 	bool replaced;
 };
 
+// Keep these layout checks in sync with attach/src/frida_uprobe.rs.
+enum {
+	PTR_SIZE = sizeof(void *),
+	FRAME_OFFSET = MAX(sizeof(size_t), _Alignof(uint64_t)),
+};
+
+_Static_assert(sizeof(frida_entry) == 8 * PTR_SIZE, "frida_entry size");
+_Static_assert(offsetof(frida_entry, next) == 0, "frida_entry.next");
+_Static_assert(offsetof(frida_entry, function) == PTR_SIZE,
+	       "frida_entry.function");
+_Static_assert(offsetof(frida_entry, listeners) == 2 * PTR_SIZE,
+	       "frida_entry.listeners");
+_Static_assert(offsetof(frida_entry, heads) == 4 * PTR_SIZE,
+	       "frida_entry.heads");
+_Static_assert(offsetof(frida_entry, replaced) == 7 * PTR_SIZE,
+	       "frida_entry.replaced");
+
+_Static_assert(sizeof(frida_link) == 5 * PTR_SIZE + 8, "frida_link size");
+_Static_assert(offsetof(frida_link, next) == 0, "frida_link.next");
+_Static_assert(offsetof(frida_link, by_id) == PTR_SIZE, "frida_link.by_id");
+_Static_assert(offsetof(frida_link, owner) == 2 * PTR_SIZE, "frida_link.owner");
+_Static_assert(offsetof(frida_link, id) == 3 * PTR_SIZE, "frida_link.id");
+_Static_assert(offsetof(frida_link, kind) == 3 * PTR_SIZE + 4,
+	       "frida_link.kind");
+_Static_assert(offsetof(frida_link, invoke) == 3 * PTR_SIZE + 8,
+	       "frida_link.invoke");
+_Static_assert(offsetof(frida_link, destroy) == 4 * PTR_SIZE + 8,
+	       "frida_link.destroy");
+
+_Static_assert(sizeof(frida_manager) == 256 * PTR_SIZE, "frida_manager size");
+_Static_assert(offsetof(frida_manager, gum) == 0, "frida_manager.gum");
+_Static_assert(offsetof(frida_manager, tracer) == PTR_SIZE,
+	       "frida_manager.tracer");
+_Static_assert(offsetof(frida_manager, targets) == 2 * PTR_SIZE,
+	       "frida_manager.targets");
+_Static_assert(offsetof(frida_manager, links) == 129 * PTR_SIZE,
+	       "frida_manager.links");
+
+_Static_assert(sizeof(frida_stack_walk_data) == FRAME_OFFSET + 127 * 8,
+	       "frida_stack_walk_data size");
+_Static_assert(offsetof(frida_stack_walk_data, count) == 0,
+	       "frida_stack_walk_data.count");
+_Static_assert(offsetof(frida_stack_walk_data, frames) == FRAME_OFFSET,
+	       "frida_stack_walk_data.frames");
+
 static BPFTIME_ATTACH_TLS_IE __thread GumCpuContext *cpu_context;
 static BPFTIME_ATTACH_TLS_IE __thread frida_link *next_callback;
 

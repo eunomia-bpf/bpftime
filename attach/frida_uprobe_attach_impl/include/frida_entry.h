@@ -24,6 +24,12 @@ typedef struct frida_manager {
 	frida_link *links[127];
 } frida_manager;
 
+// C view of the stack_walk_data buffer passed to frida_stack.
+typedef struct frida_stack_walk_data {
+	size_t count;
+	uint64_t frames[127];
+} frida_stack_walk_data;
+
 #pragma GCC visibility push(hidden)
 #ifdef __cplusplus
 extern "C" {
