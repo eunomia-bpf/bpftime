@@ -3,14 +3,10 @@
 // Copyright (c) 2022, eunomia-bpf org
 // All rights reserved.
 //
-// The only bpftime component that links libbpf. It provides the strong
-// definitions of the weak kernel-user entry points declared in
-// bpftime_shm.hpp: when this static library is part of the process the linker
-// binds these instead of the runtime's one-line fallbacks, so the core runtime
-// never names a libbpf symbol. There is no registration table and no explicit
-// initializer call; linking the library is the whole wiring.
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_safe.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
@@ -34,38 +30,21 @@ bool is_perf_event_array(int map_type) noexcept
 
 } // namespace
 
-void *bpftime_kernel_user_map_alloc(int id, const char *, bpf_map_attr attr,
-				    managed_shared_memory &memory,
-				    int *err_out) noexcept
+static size_t storage_size(bpf_map_attr a)
 {
-	const auto slot = static_cast<shm_map_slot>(id);
-	try {
-		if (is_perf_event_array(attr.type)) {
-			return shm_construct<perf_event_array_kernel_user_impl>(
-				memory, anonymous_instance,
-				shm_init_ctx(memory), slot, 4, 4,
-				sysconf(_SC_NPROCESSORS_ONLN),
-				attr.kernel_bpf_map_id);
-		}
-		return shm_construct<kernel_user_map_impl>(
-			memory, anonymous_instance, shm_init_ctx(memory), slot,
-			static_cast<bpf_map_type>(attr.type),
-			attr.kernel_bpf_map_id, attr.value_size, attr.max_ents);
-	} catch (const std::bad_alloc &) {
-		if (err_out)
-			*err_out = -ENOMEM;
-		return nullptr;
-	}
+ if(is_perf_event_array(a.type))return sizeof(perf_event_array_kernel_user_impl);
+ size_t n=a.type==1006?std::max(1,libbpf_num_possible_cpus()):a.type==1002&&!a.kernel_bpf_map_id?a.max_ents:1;
+ return sizeof(kernel_user_map_impl)+((size_t(a.value_size)+7)&~size_t(7))*n;
 }
-
-void bpftime_kernel_user_map_free(int map_type, void *impl,
-				  managed_shared_memory &memory) noexcept
+static void init(int id,bpf_map_attr a,void *p)
 {
-	if (is_perf_event_array(map_type))
-		memory.destroy_ptr(
-			static_cast<perf_event_array_kernel_user_impl *>(impl));
-	else
-		memory.destroy_ptr(static_cast<kernel_user_map_impl *>(impl));
+ if(is_perf_event_array(a.type))new(p) perf_event_array_kernel_user_impl(id,4,4,sysconf(_SC_NPROCESSORS_ONLN),a.kernel_bpf_map_id);
+ else new(p) kernel_user_map_impl(id,static_cast<bpf_map_type>(a.type),a.kernel_bpf_map_id,a.value_size,a.max_ents);
+}
+static void destroy(int type,void *p)
+{
+ if(is_perf_event_array(type))std::destroy_at(static_cast<perf_event_array_kernel_user_impl *>(p));
+ else std::destroy_at(static_cast<kernel_user_map_impl *>(p));
 }
 
 void *bpftime_kernel_user_map_lookup(int map_type, void *impl,
@@ -225,4 +204,20 @@ bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
 	return found;
 }
 
+__attribute__((constructor)) static void register_maps()
+{
+ static struct {
+ decltype(&storage_size) a;
+ decltype(&init) b;
+ decltype(&destroy) c;
+ decltype(&bpftime_kernel_user_map_lookup) d;
+ decltype(&bpftime_kernel_user_map_update) e;
+ decltype(&bpftime_kernel_user_map_delete) f;
+ decltype(&bpftime_kernel_user_map_next_key) g;
+ decltype(&bpftime_kernel_user_perf_output) h;
+ decltype(&bpftime_kernel_prog_test_run) i;
+ decltype(&bpftime_resolve_kernel_task_layout) j;
+ } hooks{storage_size,init,destroy,bpftime_kernel_user_map_lookup,bpftime_kernel_user_map_update,bpftime_kernel_user_map_delete,bpftime_kernel_user_map_next_key,bpftime_kernel_user_perf_output,bpftime_kernel_prog_test_run,bpftime_resolve_kernel_task_layout}; 
+ bpftime_set_hooks(1,&hooks);
+}
 } // namespace bpftime

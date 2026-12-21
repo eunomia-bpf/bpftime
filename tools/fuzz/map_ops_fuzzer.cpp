@@ -16,7 +16,9 @@
  * toolchain.
  */
 #include "bpftime_config.hpp"
-#include "bpftime_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpftime_shm.hpp"
 #include <algorithm>
 #include <cstddef>
@@ -28,10 +30,6 @@
 #include <unistd.h>
 #include <variant>
 #include <vector>
-
-using bpftime::bpf_map_handler;
-using bpftime::handler_manager;
-using bpftime::managed_shared_memory;
 
 namespace
 {
@@ -99,26 +97,20 @@ constexpr uint64_t map_create_flags[] = { 0, BPF_F_RDONLY, BPF_F_WRONLY };
 // runs leave no /dev/shm residue.
 struct fuzz_env {
 	std::string name;
-	std::unique_ptr<managed_shared_memory> segment;
-	handler_manager *manager = nullptr;
-
 	fuzz_env()
 		: name("bpftime_map_ops_fuzz_" + std::to_string(getpid()))
 	{
-		bpftime::managed_shared_memory::remove(name.c_str());
-		segment = std::make_unique<managed_shared_memory>(
-			bpftime::create_only, name.c_str(), fuzz_shm_size);
-		manager = segment->construct<handler_manager>(
-			bpftime::anonymous_instance)(*segment,
-						     MIN_MAX_FD_COUNT);
+		bpftime_rs_shm_remove(name.c_str());
+		setenv("BPFTIME_GLOBAL_SHM_NAME",name.c_str(),1);
+        bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
 	}
 	// Every input releases its map before returning, so only the segment
 	// itself is left. Nothing here logs: spdlog may already be torn down
 	// when static destructors run.
 	~fuzz_env()
 	{
-		segment.reset();
-		bpftime::managed_shared_memory::remove(name.c_str());
+		bpftime_destroy_global_shm();
+		bpftime_rs_shm_remove(name.c_str());
 	}
 };
 
@@ -128,7 +120,7 @@ fuzz_env &get_env()
 	return env;
 }
 
-void run_keyed_op(const bpf_map_handler &map, const map_shape &shape,
+void run_keyed_op(int map, const map_shape &shape,
 		  uint8_t op, input_reader &in, std::vector<uint8_t> &key,
 		  std::vector<uint8_t> &next_key, std::vector<uint8_t> &value,
 		  uint32_t value_size)
@@ -140,39 +132,35 @@ void run_keyed_op(const bpf_map_handler &map, const map_shape &shape,
 	switch (op & 0x7) {
 	case 0:
 		in.fill(value.data(), value.size());
-		map.map_update_elem(key.data(), value.data(), update_flags,
-				    from_syscall);
+		bpftime_map_update_elem_with_origin(map, key.data(), value.data(), update_flags, from_syscall);
 		break;
 	case 1:
 		if (const void *found =
-			    map.map_lookup_elem(key.data(), from_syscall)) {
+			    bpftime_map_lookup_elem_with_origin(map, key.data(), from_syscall)) {
 			// Touch the returned slot so a sanitizer sees an
 			// undersized or stale value.
 			memcpy(value.data(), found, value_size);
 		}
 		break;
 	case 2:
-		map.map_delete_elem(key.data(), from_syscall);
+		bpftime_map_delete_elem_with_origin(map, key.data(), from_syscall);
 		break;
 	case 3:
-		map.bpf_map_get_next_key(key.data(), next_key.data(),
-					 from_syscall);
+		bpftime_map_apply(map,4,key.data(),next_key.data(),0,from_syscall);
 		break;
 	case 4:
-		map.bpf_map_get_next_key(nullptr, next_key.data(),
-					 from_syscall);
+		bpftime_map_apply(map,4,nullptr,next_key.data(),0,from_syscall);
 		break;
 	case 5:
 		if (shape.lookup_and_delete)
-			map.map_lookup_and_delete_elem(key.data(), value.data(),
-						       from_syscall);
+			bpftime_map_apply(map,3,key.data(),value.data(),0,from_syscall);
 		break;
 	default:
 		break;
 	}
 }
 
-void run_keyless_op(const bpf_map_handler &map, uint8_t op, input_reader &in,
+void run_keyless_op(int map, uint8_t op, input_reader &in,
 		    std::vector<uint8_t> &value)
 {
 	const bool from_syscall = (op & 0x80) != 0;
@@ -180,17 +168,16 @@ void run_keyless_op(const bpf_map_handler &map, uint8_t op, input_reader &in,
 	switch (op & 0x3) {
 	case 0:
 		in.fill(value.data(), value.size());
-		map.map_push_elem(value.data(), push_flags, from_syscall);
+		bpftime_map_apply(map,5,nullptr,value.data(),push_flags,from_syscall);
 		break;
 	case 1:
-		map.map_pop_elem(value.data(), from_syscall);
+		bpftime_map_apply(map,7,nullptr,value.data(),0,from_syscall);
 		break;
 	case 2:
-		map.map_peek_elem(value.data(), from_syscall);
+		bpftime_map_apply(map,6,nullptr,value.data(),0,from_syscall);
 		break;
 	default:
-		map.map_lookup_and_delete_elem(nullptr, value.data(),
-					       from_syscall);
+		bpftime_map_apply(map,3,nullptr,value.data(),0,from_syscall);
 		break;
 	}
 }
@@ -227,37 +214,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	else if (shape.key == key_kind::no_key)
 		key_size = 0;
 
-	if (env.manager->set_handler(
-		    map_fd,
-		    bpf_map_handler(map_fd, (int)shape.type, key_size,
-				    value_size, max_entries, create_flags,
-				    "fuzz_map", *env.segment),
-		    *env.segment) != map_fd) {
-		return 0;
-	}
-	const auto *map = std::get_if<bpf_map_handler>(&(*env.manager)[map_fd]);
-	if (!map) {
-		env.manager->clear_id_at(map_fd, *env.segment);
-		return 0;
-	}
-
-	// Per-CPU maps exchange all CPU slots on the syscall path, so size the
+	if(bpftime_maps_create(map_fd,"fuzz_map",{.type=int(shape.type),.key_size=key_size,.value_size=value_size,.max_ents=max_entries,.flags=create_flags})!=map_fd)return 0;
+    // Per-CPU maps exchange all CPU slots on the syscall path, so size the
 	// value buffer for the larger of the two layouts.
 	std::vector<uint8_t> key(std::max<uint32_t>(key_size, 1));
 	std::vector<uint8_t> next_key(key.size());
-	std::vector<uint8_t> value(std::max(map->get_userspace_value_size(),
+	std::vector<uint8_t> value(std::max(bpftime_map_value_size_from_syscall(map_fd),
 					    value_size));
 	last_value_buffer_size = value.size();
 
 	for (size_t i = 0; i < max_ops_per_input && !in.empty(); i++) {
 		const uint8_t op = in.byte();
 		if (shape.key == key_kind::no_key)
-			run_keyless_op(*map, op, in, value);
+			run_keyless_op(map_fd, op, in, value);
 		else
-			run_keyed_op(*map, shape, op, in, key, next_key, value,
+			run_keyed_op(map_fd, shape, op, in, key, next_key, value,
 				     value_size);
 	}
 
-	env.manager->clear_id_at(map_fd, *env.segment);
+	bpftime_close(map_fd);
 	return 0;
 }

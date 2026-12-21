@@ -1,3 +1,4 @@
+#include <ebpf-vm.h>
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (c) 2022, eunomia-bpf org
@@ -14,7 +15,9 @@
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "syscall_context.hpp"
 #include "syscall_server_utils.hpp"
 #include <sys/ioctl.h>
@@ -208,8 +211,7 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		// Sections share one process, so an earlier section may have
 		// installed the syscall-server hooks. Standalone libruntime
 		// runs with both hooks null.
-		bpftime::set_handle_fd_reserve_hook(nullptr);
-		bpftime::set_handle_fd_release_hook(nullptr);
+		bpftime_fd_hooks(nullptr,nullptr,nullptr);
 		scope_exit restore_hooks(
 			[&] { ctx.install_handle_fd_hooks(); });
 		const auto shm_attr = make_test_array_map_attr(1);
@@ -242,9 +244,8 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 			int prog_fd = (int)ctx.handle_sysbpf(
 				BPF_PROG_LOAD, &attr, sizeof(attr));
 			require_reserved_handle(prog_fd);
-			const auto &program = std::get<bpftime::bpf_prog_handler>(
-				bpftime::shm_holder.global_shared_memory.get_handler(prog_fd));
-			REQUIRE(static_cast<uint32_t>(program.type) == attr.prog_type);
+			auto *program=bpftime_handler(prog_fd,3);REQUIRE(program);
+			REQUIRE(static_cast<uint32_t>(program->ty) == attr.prog_type);
 			REQUIRE(ctx.handle_close(prog_fd) == 0);
 		}
 	}
@@ -264,29 +265,23 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		attr.config1 = reinterpret_cast<uintptr_t>(path.c_str());
 		int fd = ctx.handle_perfevent(&attr, getpid(), -1, -1, 0);
 		require_reserved_handle(fd);
-		auto &shm = bpftime::shm_holder.global_shared_memory;
-		auto *mgr = shm.get_manager();
-		const auto *perf =
-			shm.find_handler<bpftime::bpf_perf_event_handler>(fd);
-		REQUIRE(perf);
-		const auto &u =
-			std::get<bpftime::uprobe_perf_event_data>(perf->data);
-		const int slot = u.long_name_idx;
-		REQUIRE(mgr->module_name(u) == path);
-		const auto before_attach = count_open_fds();
+		const auto *perf=bpftime_handler(fd,4);REQUIRE(perf);
+        REQUIRE(perf->spill>=0);
+        REQUIRE(bpftime_handler_name(fd)==path);
+        const auto before_attach = count_open_fds();
 		errno = EBUSY;
 		REQUIRE(ctx.handle_ioctl(fd, PERF_EVENT_IOC_SET_BPF, -1) == -1);
 		CHECK(errno == ENOENT);
 		CHECK(count_open_fds() == before_attach);
 		REQUIRE(ctx.handle_ioctl(fd, PERF_EVENT_IOC_SET_BPF, bpf) == 0);
 		CHECK(count_open_fds() == before_attach + 1);
-		int link = mgr->next_live();
+		int link = bpftime_next_live(0);
 		while (link >= 0 &&
-		       !shm.find_handler<bpftime::bpf_link_handler>(link))
-			link = mgr->next_live(link + 1);
+		       !bpftime_handler(link,2))
+			link = bpftime_next_live(link + 1);
 		REQUIRE(link >= 0);
 		require_reserved_handle(link);
-		CHECK(shm.is_exist_fake_fd(link));
+		CHECK(bpftime_handler(link,0));
 		// A caller-visible link on the same target still owns its fd.
 		union bpf_attr link_attr{};
 		link_attr.link_create.prog_fd = bpf;
@@ -300,8 +295,8 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(ctx.handle_close(visible) == 0);
 		CHECK(count_open_fds() == before_attach - 1);
 		CHECK(fcntl(link, F_GETFD) == -1);
-		CHECK_FALSE(mgr->is_allocated(link));
-		CHECK_FALSE(mgr->get_long_name(slot));
+		CHECK_FALSE(bpftime_handler(link,0));
+		CHECK_FALSE(bpftime_handler(fd,4));
 		REQUIRE(ctx.handle_close(bpf) == 0);
 
 		path += 'x';

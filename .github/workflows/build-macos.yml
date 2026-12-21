@@ -84,7 +84,7 @@ jobs:
       - name: Build runtime, examples, bpftimetool and Frida tests
         run: |
           cmake --build build --target \
-            runtime runtime_library macos_uprobe_demo bpftimetool \
+            bpftime_runtime_rs runtime_library macos_uprobe_demo bpftimetool \
             bpftime_frida_uprobe_attach_tests \
             bpftime-agent macos_preload_driver macos_preload_victim
 

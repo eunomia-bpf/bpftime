@@ -9,6 +9,7 @@ mod session;
 use session::*;
 type Args = *const c_char;
 type Ptr = *mut c_void;
+static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ACTIVE: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
 static injected_with_frida: AtomicBool = AtomicBool::new(true);
@@ -27,30 +28,29 @@ extern "C" {
     fn attach_handlers(ctx: Ptr) -> i32;
     fn delegate_to_resident(data: Args) -> bool;
     fn loader_depth(delta: i32);
-    static bpftime_preload_ctx: AtomicPtr<c_void>;
+
     fn bpftime_with_shm_lock(apply: unsafe extern "C" fn(Args) -> i32, data: Args) -> i32;
     fn bpftime_shm_open() -> Args;
     fn bpftime_destroy_global_shm();
     fn bpftime_global_shm_is_initialized() -> bool;
     fn bpftime_agent_pid(pid: i32, add: bool) -> bool;
-    fn bpftime_ctx_create() -> Ptr;
+    fn bpftime_attach_ctx_create() -> Ptr;
     fn bpftime_ctx_destroy(ctx: Ptr);
-    fn bpftime_ctx_register(ctx: Ptr, factory: *const u8) -> Ptr;
-    fn bpftime_ctx_attach(ctx: Ptr, late: bool) -> i32;
-    fn bpftime_ctx_detach(ctx: Ptr) -> i32;
+    fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32;
+    fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32;
     #[cfg(feature = "uprobe")]
-    static bpftime_uprobe_factory: u8;
+    static bpftime_uprobe_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     #[cfg(feature = "cuda")]
-    static bpftime_cuda_factory: u8;
+    static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     #[cfg(feature = "rocm")]
-    static bpftime_rocm_factory: u8;
+    static bpftime_rocm_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     #[cfg(target_os = "macos")]
-    fn shm_exists() -> bool;
+    fn preload_ready() -> bool;
 }
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    static bpftime_trace_factory: u8;
+    static bpftime_trace_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     fn bpftime_trace_publish(trace: Ptr);
     fn bpftime_trace_end();
     fn install_syscall_hook(hook: Ptr);
@@ -105,7 +105,7 @@ extern "C" fn bpftime_agent_exit() {
             process_attach_callbacks_suppressed.store(true, Release);
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
-            if !bpftime_preload_ctx.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
+            if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
                 bpftime_agent_pid(getpid(), false);
             }
         }
@@ -119,7 +119,7 @@ const LATE: i32 = 2;
 
 unsafe fn detach(ctx: Ptr) -> i32 {
     ACTIVE.store(0, Release);
-    let rc = bpftime_ctx_detach(ctx);
+    let rc = bpftime_attach_ctx_destroy_all(ctx);
     if rc == 0 {
         bpftime_agent_pid(getpid(), false);
     }
@@ -127,7 +127,7 @@ unsafe fn detach(ctx: Ptr) -> i32 {
 }
 
 unsafe extern "C" fn attach(data: Args) -> i32 {
-    let ctx = bpftime_preload_ctx.load(Acquire);
+    let ctx = PRELOAD_CTX.load(Acquire);
     if !ctx.is_null() {
         parse_injected_args(data, true);
         return match detach(ctx) {
@@ -141,13 +141,13 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     }
     configure_logger(sink);
     parse_injected_args(data, true);
-    let ctx = bpftime_ctx_create();
+    let ctx = bpftime_attach_ctx_create();
     if !ctx.is_null() {
-        bpftime_preload_ctx.store(ctx, Release);
+        PRELOAD_CTX.store(ctx, Release);
         if initialize(ctx) {
             return 0;
         }
-        bpftime_preload_ctx.store(null_mut(), Release);
+        PRELOAD_CTX.store(null_mut(), Release);
         bpftime_ctx_destroy(ctx);
     }
     bpftime_destroy_global_shm();
@@ -156,21 +156,20 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
 
 unsafe fn initialize(ctx: Ptr) -> bool {
     #[cfg(target_os = "linux")]
-    let trace = bpftime_ctx_register(ctx, &bpftime_trace_factory);
+    let trace = bpftime_trace_factory(ctx);
     #[cfg(target_os = "linux")]
     if trace.is_null() {
         return false;
     }
-    let factories: &[*const u8] = &[
+    let factories: &[unsafe extern "C" fn(Ptr) -> Ptr] = &[
         #[cfg(feature = "uprobe")]
-        &bpftime_uprobe_factory,
+        bpftime_uprobe_factory,
         #[cfg(feature = "cuda")]
-        &bpftime_cuda_factory,
+        bpftime_cuda_factory,
         #[cfg(feature = "rocm")]
-        &bpftime_rocm_factory,
+        bpftime_rocm_factory,
     ];
-    let add = |&f| !bpftime_ctx_register(ctx, f).is_null();
-    if !factories.iter().all(add) || arm(ctx) != 0 {
+    if !factories.iter().all(|f| !f(ctx).is_null()) || arm(ctx) != 0 {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -206,7 +205,7 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     let rc = attach_handlers(ctx);
     let pid = getpid();
     if rc < 0 || !bpftime_agent_pid(pid, true) {
-        bpftime_ctx_detach(ctx);
+        bpftime_attach_ctx_destroy_all(ctx);
         return if rc < 0 { rc } else { -11 };
     }
     ACTIVE.store(pid, Release);
@@ -221,11 +220,11 @@ unsafe extern "C" fn update_session(op: i32, data: Args) -> i32 {
     }
     update(pthread_self(), || {
         loader_depth(1);
-        let ctx = bpftime_preload_ctx.load(Acquire);
+        let ctx = PRELOAD_CTX.load(Acquire);
         let rc = match op {
             REFRESH => bpftime_with_shm_lock(attach, data),
             DETACH => detach(ctx),
-            LATE if active_here() => bpftime_ctx_attach(ctx, true),
+            LATE if active_here() => bpftime_attach_ctx_attach_uninstantiated(ctx),
             LATE => 0,
             _ => INVALID,
         };
@@ -312,7 +311,7 @@ static INIT: unsafe extern "C" fn() = start_preload;
 #[no_mangle]
 unsafe extern "C" fn start_preload() {
     #[cfg(target_os = "macos")]
-    if skip_agent(null()) || !shm_exists() {
+    if !preload_ready() {
         return;
     }
     injected_with_frida.store(false, Release);

@@ -4,7 +4,9 @@
  * All rights reserved.
  */
 #include <bpftime_runtime_rs.h>
-#include <handler/map_handler.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "robust_shm_mutex.hpp"
 #include <algorithm>
 #include <atomic>
@@ -18,7 +20,7 @@
 #include <unistd.h>
 #include <vector>
 
-using bpftime::lpm_trie_storage;
+
 
 namespace
 {
@@ -26,7 +28,7 @@ struct shm_guard {
 	std::string name;
 	~shm_guard()
 	{
-		bpftime::managed_shared_memory::remove(name.c_str());
+		bpftime_rs_shm_remove(name.c_str());
 	}
 };
 
@@ -72,34 +74,6 @@ static inline void put_be64(uint8_t *dst, uint64_t v)
 }
 // Benchmark forwards: writers take the recovering lock, lookups run lock-free
 // straight through the Rust C ABI.
-long bench_lpm_update(lpm_trie_storage *trie, const void *key,
-		      const void *value, uint64_t flags)
-{
-	return bpftime::with_robust_shm_lock(
-		true, true, trie->write_lock,
-		[&]() -> long {
-			return bpftime_runtime_rs_lpm_update(
-				trie->pool.data(), key, value, flags);
-		},
-		"lpm_trie");
-}
-
-long bench_lpm_delete(lpm_trie_storage *trie, const void *key)
-{
-	return bpftime::with_robust_shm_lock(
-		true, true, trie->write_lock,
-		[&]() -> long {
-			return bpftime_runtime_rs_lpm_delete(trie->pool.data(),
-							     key);
-		},
-		"lpm_trie");
-}
-
-void *bench_lpm_lookup(lpm_trie_storage *trie, const void *key)
-{
-	return bpftime_runtime_rs_lpm_lookup(trie->pool.data(), key, nullptr);
-}
-
 template <size_t DataBytes>
 void populate_and_bench(const char *label, uint32_t num_prefixes,
 			uint32_t num_threads, uint32_t lookups_per_thread,
@@ -108,20 +82,16 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	const std::string shm_name =
 		"bpftime_lpm_bench_" + std::string(label) + "_" +
 		std::to_string(getpid());
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
+	bpftime_rs_shm_remove(shm_name.c_str());
 	shm_guard guard{ shm_name };
 
 	const uint32_t max_entries = num_prefixes + 512;
-	const size_t shm_bytes =
-		std::max<size_t>(16ULL << 20, size_t(max_entries) * 512);
-	bpftime::managed_shared_memory shm(bpftime::create_only,
-					   shm_name.c_str(), shm_bytes);
-
-	constexpr uint32_t VAL_SIZE = 16;
-	auto *trie = shm.construct<lpm_trie_storage>("trie")(
-		bpftime::shm_init_ctx(shm),
-		static_cast<unsigned int>(sizeof(fixed_key<DataBytes>)),
-		VAL_SIZE, max_entries);
+	setenv("BPFTIME_GLOBAL_SHM_NAME",shm_name.c_str(),1);
+    bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+    constexpr uint32_t VAL_SIZE=16;
+    int trie=bpftime_maps_create(7,"lpm",{.type=11,.key_size=sizeof(fixed_key<DataBytes>),.value_size=VAL_SIZE,.max_ents=max_entries,.flags=1});
+    if(trie<0)std::abort();
+    
 
 	std::vector<fixed_key<DataBytes>> probes;
 	probes.reserve(num_prefixes);
@@ -154,7 +124,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			put_be64(k.data + 8, lo);
 			k.prefixlen = 64 + (i % 49);
 		}
-		if (bench_lpm_update(trie, &k, val, 0) != 0) {
+		if (bpftime_map_update_elem_with_origin(trie, &k, val, 0, false) != 0) {
 			std::fprintf(stderr, "insert failed at %u\n", i);
 			std::exit(1);
 		}
@@ -167,7 +137,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	// Warmup
 	uint64_t warmup_sink = 0;
 	for (uint32_t i = 0; i < 10000; ++i) {
-		const void *res = bench_lpm_lookup(trie, &probes[i % num_prefixes]);
+		const void *res = bpftime_map_lookup_elem_with_origin(trie, &probes[i % num_prefixes], false);
 		if (res) {
 			uint32_t v = 0;
 			std::memcpy(&v, res, sizeof(v));
@@ -200,8 +170,8 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 						k.prefixlen = 80;
 					}
 					std::memcpy(val, &seq, sizeof(seq));
-					bench_lpm_update(trie, &k, val, 0);
-					bench_lpm_delete(trie, &k);
+					bpftime_map_update_elem_with_origin(trie, &k, val, 0, false);
+					bpftime_map_delete_elem_with_origin(trie, &k, false);
 					++seq;
 				}
 			});
@@ -212,7 +182,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			uint64_t local_sum = 0;
 			uint64_t local_miss = 0;
 			for (uint32_t i = 0; i < lookups_per_thread; ++i) {
-				const void *res = bench_lpm_lookup(trie, &probes[i % num_prefixes]);
+				const void *res = bpftime_map_lookup_elem_with_origin(trie, &probes[i % num_prefixes], false);
 				if (res) {
 					uint32_t v = 0;
 					std::memcpy(&v, res, sizeof(v));
@@ -235,7 +205,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 					for (uint32_t i = 0;
 					     i < lookups_per_thread; ++i) {
 						const void *res =
-							bench_lpm_lookup(trie, &probes[idx]);
+							bpftime_map_lookup_elem_with_origin(trie, &probes[idx], false);
 						if (res) {
 							uint32_t v = 0;
 							std::memcpy(&v, res,
@@ -286,7 +256,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 		    static_cast<unsigned long long>(misses.load()),
 		    static_cast<unsigned long long>(checksum.load()));
 
-	shm.destroy_ptr(trie);
+	bpftime_destroy_global_shm();
 }
 } // namespace
 

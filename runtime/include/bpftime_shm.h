@@ -63,28 +63,18 @@ struct bpftime_map_ops {
 };
 
 #ifdef __cplusplus
-int bpftime_register_map_ops(int map_type, bpftime_map_ops *ops);
 } // namespace bpftime
 using bpftime_map_attr = bpftime::bpf_map_attr;
 using bpftime_shm_open_type = bpftime::shm_open_type;
 using bpftime_map_type_id = bpftime::bpf_map_type;
 extern "C" {
 #else
-int bpftime_register_map_ops(int map_type, struct bpftime_map_ops *ops);
 typedef struct bpf_map_attr bpftime_map_attr;
 typedef enum shm_open_type bpftime_shm_open_type;
 typedef int bpftime_map_type_id;
 #endif
 
 // On failure bpftime_global_shm_is_initialized() stays false.
-void bpftime_initialize_global_shm(bpftime_shm_open_type type);
-// Destroy unmaps the local segment. Only remove unlinks the shared name.
-void bpftime_destroy_global_shm(void);
-void bpftime_remove_global_shm(void);
-// The process-local flag remains readable after unmapping during teardown.
-bool bpftime_global_shm_is_initialized(void);
-
-// Kernel BPF_PERF_EVENT attach type on all supported platforms.
 #ifdef __cplusplus
 constexpr uint32_t BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41;
 #else
@@ -137,46 +127,8 @@ struct bpf_link_create_args {
 
 // Creation calls accept a caller-supplied fd or -1 to allocate a new slot.
 // Link and duplication errors are negative codes, independent of host errno.
-int bpftime_link_create(int fd, struct bpf_link_create_args *args);
-int bpftime_progs_create(int fd, const struct ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
-int bpftime_maps_create(int fd, const char *name, bpftime_map_attr attr);
-int bpftime_maps_dup(int oldfd, int newfd);
-int bpftime_map_get_info(int fd, bpftime_map_attr *out_attr,
-			 const char **out_name, bpftime_map_type_id *type);
-
-void *bpftime_get_array_map_raw_data(int fd);
-int bpftime_shared_perf_event_output(int fd, const void *buf, size_t size);
-uint32_t bpftime_map_value_size_from_syscall(int fd);
-
-// Lookup returns a borrowed value or NULL. Mutations and iteration return
-// zero or a negative error. Legacy backends may return -1 and set errno.
-int bpftime_map_get_next_key(int fd, const void *key, void *next_key);
-const void *bpftime_map_lookup_elem(int fd, const void *key);
-long bpftime_map_update_elem(int fd, const void *key, const void *value,
-			     uint64_t flags);
-long bpftime_map_delete_elem(int fd, const void *key);
-// Keyed for hash maps, keyless pop for queue and stack maps.
-long bpftime_map_lookup_and_delete_elem(int fd, const void *key, void *value);
-
-// Probe and tracepoint creation also accept -1 to allocate a new fd.
-int bpftime_uprobe_create(int fd, int pid, const char *name, uint64_t offset,
-			  bool retprobe, size_t ref_ctr_off);
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-int bpftime_rocm_attach_create(int fd, const char *func_name, bool retprobe);
-#endif
-int bpftime_kprobe_create(int fd, const char *func_name, uint64_t addr,
-			  bool retprobe, size_t ref_ctr_off);
-int bpftime_tracepoint_create(int fd, int pid, int32_t tp_id);
-
-int bpftime_perf_event_enable(int fd);
-int bpftime_perf_event_disable(int fd);
-int bpftime_attach_perf_to_bpf(int perf_fd, int bpf_fd);
-
-void bpftime_close(int fd);
-int bpftime_add_custom_perf_event(int type, const char *attach_argument);
-
 #ifdef __cplusplus
 }
 #endif
+#include <bpftime_runtime_rs.h>
 #endif

@@ -5,12 +5,18 @@
  */
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_ufunc.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "handler/handler_manager.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpftime_config.hpp"
-#include "handler/link_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
 #include <cstdlib>
 #include "bpftime_object.hpp"
@@ -26,7 +32,7 @@
 #include <unit-test/common_def.hpp>
 using namespace bpftime;
 using namespace bpftime::attach;
-static constexpr auto HANDLER_NAME = DEFAULT_GLOBAL_HANDLER_NAME;
+
 
 // This is the original function to hook.
 // optnone attribute may be needed to prevent LTO from optimizing the function
@@ -66,7 +72,7 @@ extern "C" uint64_t print_func(char *str)
 
 static const char *obj_path = TOSTRING(EBPF_PROGRAM_PATH_REPLACE);
 
-static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
+static void register_ufunc_for_print_and_add()
 {
 	ebpf_ufunc_func_info func2 = { "add_func",
 				       UFUNC_FN(add_func),
@@ -89,9 +95,7 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 					&attach::find_function_addr_by_name);
 }
 
-static int attach_uprobe(bpftime::handler_manager &manager_ref,
-			 managed_shared_memory &segment, bpftime_prog *prog,
-			 bpf_attach_ctx &ctx)
+static int attach_uprobe()
 {
 	std::uint64_t offset = 0;
 	void *module_base_self = attach::get_module_base_addr("");
@@ -102,43 +106,21 @@ static int attach_uprobe(bpftime::handler_manager &manager_ref,
 	SPDLOG_INFO("my_uprobe_function_addr: {:x}, offset: {}",
 		    (uintptr_t)my_uprobe_function_addr, offset);
 	// attach uprobe
-	bpf_perf_event_handler hd(false, offset, -1, "", 0, segment);
-	hd.enable();
-	manager_ref.set_handler(4, std::move(hd), segment);
-	auto &prog_handler = std::get<bpf_prog_handler>(manager_ref[0]);
-	// the attach fd is 3
-	return manager_ref.set_handler_at_empty_slot(bpf_link_handler(0, 4),
-						     segment);
+	REQUIRE(bpftime_uprobe_create(4,-1,"",offset,false,0)==4);
+    bpftime_perf_event_enable(4);
+    bpf_link_create_args args{.prog_fd=0,.target_fd=4};
+    return bpftime_link_create(6,&args);
 }
-
-static int attach_replace(bpftime::handler_manager &manager_ref,
-			  managed_shared_memory &segment, bpftime_prog *prog,
-			  bpf_attach_ctx &ctx)
-{
-	void *module_base_self = attach::get_module_base_addr("");
+static int attach_replace(bpftime_prog *prog){
+    void *module_base_self = attach::get_module_base_addr("");
 	void *my_function_addr =
 		(void *)_bpftime_test_shm_progs_attach_my_function;
 	std::uint64_t offset =
 		(uintptr_t)my_function_addr - (uintptr_t)module_base_self;
-	manager_ref.set_handler(
-		0,
-		bpf_prog_handler(
-			segment, prog->get_insns().data(),
-			prog->get_insns().size(), prog->prog_name(),
-			(int)bpftime::bpf_prog_type::BPF_PROG_TYPE_UNSPEC),
-		segment);
-	auto &prog_handler = std::get<bpf_prog_handler>(manager_ref[0]);
-
-	// attach replace
-	manager_ref.set_handler(
-		3,
-		bpf_perf_event_handler(bpf_event_type::BPF_TYPE_UREPLACE,
-				       offset, -1, "", segment, true),
-		segment);
-
-	// the attach fd is 3
-	return manager_ref.set_handler_at_empty_slot(bpf_link_handler(0, 3),
-						     segment);
+	REQUIRE(bpftime_progs_create(0,prog->get_insns().data(),prog->get_insns().size(),prog->prog_name(),0)==0);
+    REQUIRE(bpftime_add_ureplace_or_override(3,-1,"",offset,true)==3);
+    bpf_link_create_args args{.prog_fd=0,.target_fd=3};
+    return bpftime_link_create(5,&args);
 }
 
 static void handle_sub_process(const char *name)
@@ -149,30 +131,15 @@ static void handle_sub_process(const char *name)
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello aaa", 'c');
 	SPDLOG_INFO("origin func return: {}", res);
 	assert(res == 35);
-	bpftime_shm client(name, shm_open_type::SHM_OPEN_ONLY);
-	auto &segment = client.get_managed_segment();
-	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
-
+	bpftime_destroy_global_shm();bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	// init the attach ctx
-	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
-		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
-	register_ufunc_for_print_and_add(&ctx);
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
+	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
+		  ATTACH_UREPLACE >(ctx.get())!=nullptr));
+	register_ufunc_for_print_and_add();
 	runtime_config config;
-	config.enable_ufunc_helper_group = true;
-	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
+	bpftime_config()->enable_ufunc_helper_group=true;
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr) == 0);
 
 	// test for attach
 	res = _bpftime_test_shm_progs_attach_my_function(1, "hello replace",
@@ -183,8 +150,7 @@ static void handle_sub_process(const char *name)
 	_bpftime_test_shm_progs_attach_my_uprobe_function(2, "hello uprobe",
 							  'd');
 
-	manager->clear_all(segment);
-	segment.destroy_ptr(manager);
+	ctx.reset();bpftime_close(0);
 	SPDLOG_INFO("Subprocess exited");
 	_exit(0);
 }
@@ -195,39 +161,22 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	spdlog::set_level(spdlog::level::debug);
 	SPDLOG_INFO("parent process start");
 	test_shm_name name("my_shm_attach_test");
-	::shm_remove remover(name);
-	bpftime_shm server(name, shm_open_type::SHM_CREATE_ONLY);
-	auto &segment = server.get_managed_segment();
-	auto manager = segment.find<handler_manager>(HANDLER_NAME).first;
-	auto &manager_ref = *manager;
-
+	test_global_shm fixture(name);
 	// open the object file
 	bpftime_object *obj = bpftime_object_open(obj_path, std::move(config));
 	REQUIRE(obj != nullptr);
 	bpftime_prog *prog = bpftime_object__next_program(obj, NULL);
 	REQUIRE(prog != nullptr);
 	// init the attach ctx
-	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
-		  ATTACH_UREPLACE },
-		std::make_unique<attach::frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> priv_data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = priv_data->initialize_from_string(sv);
-			    e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return priv_data;
-		});
-	register_ufunc_for_print_and_add(&ctx);
-	int replace_link_id = attach_replace(manager_ref, segment, prog, ctx);
-	int uprobe_link_id = attach_uprobe(manager_ref, segment, prog, ctx);
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
+	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE, ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE,
+		  ATTACH_UREPLACE >(ctx.get())!=nullptr));
+	register_ufunc_for_print_and_add();
+	int replace_link_id = attach_replace(prog);
+	int uprobe_link_id = attach_uprobe();
 
-	config.enable_ufunc_helper_group = true;
-	ctx.init_attach_ctx_from_handlers(manager, config);
+	bpftime_config()->enable_ufunc_helper_group=true;
+	bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr);
 
 	// test for attach replace
 	int res = 0;
@@ -241,8 +190,8 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 	res = _bpftime_test_shm_progs_attach_my_uprobe_function(arg1, arg2,
 								arg3);
 	SPDLOG_INFO("Hooked func return: {}", res);
-	REQUIRE(ctx.destroy_instantiated_attach_link(replace_link_id) == 0);
-	REQUIRE(ctx.destroy_instantiated_attach_link(uprobe_link_id) == 0);
+	REQUIRE(bpftime_ctx_run(ctx.get(),3,replace_link_id) == 0);
+	REQUIRE(bpftime_ctx_run(ctx.get(),3,uprobe_link_id) == 0);
 
 	int pid = fork();
 	if (pid == 0) {
@@ -254,8 +203,7 @@ __attribute__((optnone)) TEST_CASE("Test shm progs attach")
 		REQUIRE(WIFEXITED(status));
 		REQUIRE(WEXITSTATUS(status) == 0);
 		SPDLOG_INFO("Subprocess exited, from server");
-		REQUIRE(segment.find<handler_manager>(HANDLER_NAME).first ==
-			nullptr);
+		REQUIRE(!bpftime_is_prog_fd(0));
 		SPDLOG_INFO("Server exiting..");
 		bpftime_object_close(obj);
 	}

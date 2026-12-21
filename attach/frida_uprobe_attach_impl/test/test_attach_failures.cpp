@@ -1,17 +1,28 @@
+#include <ebpf-vm.h>
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
 #include "bpftime_internal.h"
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "ebpf_inst.h"
-#include "handler/handler_manager.hpp"
-#include "handler/link_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "common_def.hpp"
-#include "handler/perf_event_handler.hpp"
-#include "handler/prog_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpftime_logger.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <string_view>
@@ -27,34 +38,25 @@ using namespace bpftime;
 TEST_CASE("Failed handler instantiation is reported, not swallowed")
 {
 	test_global_shm session("bpftime-attach-logs");
-	test_managed_shm fixture("bpftime_attach_failures", 1 << 20);
-	auto &segment = fixture.shm;
-	REQUIRE(segment.get_segment_manager() != nullptr);
-	auto *manager =
-		shm_construct<handler_manager>(segment, "manager", segment, 8);
-	REQUIRE(manager != nullptr);
-
+	test_global_shm fixture("bpftime_attach_failures");
 	const ebpf_inst code[] = {
 		{ .code = 0xb7, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
 		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
 	};
-	REQUIRE(manager->set_handler(0,
-				     bpf_prog_handler(segment, code, 2, "prog", 0),
-				     segment) == 0);
+	REQUIRE(bpftime_progs_create(0,code,2,"prog",0)==0);
 	// A uprobe perf event with no attach implementation registered on the
 	// context: instantiation fails with -ENOENT.
-	bpf_perf_event_handler event(false, 0, -1, "", 0, segment);
-	event.enable();
-	REQUIRE(manager->set_handler(1, std::move(event), segment) == 1);
-	REQUIRE(manager->set_handler(2, bpf_link_handler(0, 1), segment) == 2);
-
-	runtime_config config;
+	REQUIRE(bpftime_uprobe_create(1,-1,"",0,false,0)==1);
+    bpftime_perf_event_enable(1);
+    bpf_link_create_args args{.prog_fd=0,.target_fd=1};
+    REQUIRE(bpftime_link_create(2,&args)==2);
+    runtime_config config;
 	// bpftime_prog_load reads the VM name from the global runtime config,
 	// not from the config argument, so both have to name the VM.
 	config.set_vm_name(DEFAULT_VM_NAME);
 	runtime_config global_config;
 	global_config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+	bpftime::bpftime_set_runtime_config(
 		std::move(global_config));
 
 	constexpr std::string_view aggregate_warning =
@@ -74,37 +76,34 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 		return count;
 	};
 
-	bpf_attach_ctx ctx;
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
 	// 1) The optional output argument receives the distinct failed
 	// handler count, the good handler stays instantiated, and one
 	// aggregate warning carries both ids and their error codes.
 	int failed = -1;
-	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
-						  &failed) == 0);
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),&failed) == 0);
 	REQUIRE(failed == 2);
-	REQUIRE(ctx.find_instantiated_prog(0) != nullptr);
+	REQUIRE(bpftime_program(ctx.get(),0) != nullptr);
 	REQUIRE(count_aggregate_warnings() == 1);
 
 	// 2) After the failing handlers are removed and the context is
 	// reset, a fresh scan reports zero failures and emits no new
 	// aggregate warning.
-	manager->clear_id_at(1, segment);
-	manager->clear_id_at(2, segment);
-	ctx.reset_instantiated_state();
+	bpftime_close(1);
+	bpftime_close(2);
+	bpftime_ctx_run(ctx.get(),5,-1);
 	failed = -1;
-	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
-						  &failed) == 0);
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),&failed) == 0);
 	REQUIRE(failed == 0);
 	REQUIRE(count_aggregate_warnings() == 0);
 
 	// 3) The default nullptr output argument keeps the call working.
-	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr) == 0);
 	REQUIRE(count_aggregate_warnings() == 0);
 
-	ctx.destroy_all_attach_links();
-	ctx.reset_instantiated_state();
-	manager->clear_all(segment);
-	segment.destroy_ptr(manager);
+	bpftime_attach_ctx_detach_all(ctx.get());
+	bpftime_ctx_run(ctx.get(),5,-1);
+	bpftime_close(0);
 }
 
 // A program whose load fails (here: it calls a helper that was never
@@ -112,35 +111,26 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 // find_instantiated_prog() never hands out an unloaded program.
 TEST_CASE("Failed program load leaves no instantiated program")
 {
-	test_managed_shm fixture("bpftime_attach_failed_load", 1 << 20);
-	auto &segment = fixture.shm;
-	auto *manager =
-		shm_construct<handler_manager>(segment, "manager", segment, 4);
-	REQUIRE(manager != nullptr);
-
+	test_global_shm fixture("bpftime_attach_failed_load");
 	const ebpf_inst code[] = {
 		{ .code = 0x85, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 99999 },
 		{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
 	};
-	REQUIRE(manager->set_handler(0,
-				     bpf_prog_handler(segment, code, 2, "bad", 0),
-				     segment) == 0);
+	REQUIRE(bpftime_progs_create(0,code,2,"bad",0)==0);
 
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
 	runtime_config global_config;
 	global_config.set_vm_name(DEFAULT_VM_NAME);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(
+	bpftime::bpftime_set_runtime_config(
 		std::move(global_config));
 
-	bpf_attach_ctx ctx;
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
 	int failed = -1;
-	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
-						  &failed) == 0);
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),&failed) == 0);
 	REQUIRE(failed == 1);
-	REQUIRE(ctx.find_instantiated_prog(0) == nullptr);
+	REQUIRE(bpftime_program(ctx.get(),0) == nullptr);
 
-	ctx.reset_instantiated_state();
-	manager->clear_all(segment);
-	segment.destroy_ptr(manager);
+	bpftime_ctx_run(ctx.get(),5,-1);
+	bpftime_close(0);
 }

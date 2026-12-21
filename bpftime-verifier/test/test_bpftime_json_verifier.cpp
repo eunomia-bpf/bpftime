@@ -19,7 +19,6 @@
 #include <system_error>
 #include <unistd.h>
 
-using bpftime::bpftime_shm;
 using bpftime::verifier::BpftimeMapDescriptor;
 using descriptors = std::map<int, BpftimeMapDescriptor>;
 using json = nlohmann::json;
@@ -29,7 +28,6 @@ namespace
 enum class failure { none, snapshot, commit };
 
 struct observation {
-	bpftime_shm *shm = nullptr;
 	failure fault = failure::none;
 	bool file = false;
 	unsigned gets = 0, sets = 0, allocation_failures = 0;
@@ -80,10 +78,8 @@ descriptors wrapped_get()
 {
 	++observed.gets;
 	// Neither imported handler may be published before the snapshot.
-	observed.getter_saw_publication = observed.shm &&
-		(observed.shm->get_manager()->is_allocated(40) ||
-		 (observed.file &&
-		  observed.shm->get_manager()->is_allocated(41)));
+	observed.getter_saw_publication = bpftime_handler(40, 0) ||
+		(observed.file && bpftime_handler(41, 0));
 	allocation_fault fault(observed.fault == failure::snapshot);
 	return real_get();
 }
@@ -91,10 +87,8 @@ descriptors wrapped_get()
 void wrapped_set(const descriptors &maps)
 {
 	++observed.sets;
-	observed.setter_saw_publication = observed.shm &&
-		observed.shm->get_manager()->is_allocated(40) &&
-		(!observed.file ||
-		 observed.shm->get_manager()->is_allocated(41));
+	observed.setter_saw_publication = bpftime_handler(40, 1) &&
+		(!observed.file || bpftime_handler(41, 1));
 	allocation_fault fault(observed.fault == failure::commit);
 	real_set(maps);
 }
@@ -120,29 +114,15 @@ struct temporary_directory {
 	}
 };
 
-// Ownership is acquired exclusively. A collision throws without unlinking
-// somebody else's segment. This member is fully constructed before bpftime_shm
-// or any assertion, so fixture-construction exceptions also unlink our segment.
-struct owned_segment {
-	std::string name;
-	bpftime::managed_shared_memory view;
-
-	explicit owned_segment(const std::string &directory)
-		: name(std::filesystem::path(directory).filename().string()),
-		  view(bpftime::create_only, name.c_str(), 20U << 20)
-	{
-	}
-	~owned_segment()
-	{
-		bpftime::managed_shared_memory::remove(name.c_str());
-	}
-};
-
 struct observation_scope {
-	explicit observation_scope(bpftime_shm &shm)
+	explicit observation_scope(const std::string &directory)
 	{
 		observed = {};
-		observed.shm = &shm;
+		const auto name = std::filesystem::path(directory).filename();
+		REQUIRE(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0);
+		REQUIRE(setenv("BPFTIME_SHM_MEMORY_MB", "4", 1) == 0);
+		bpftime_initialize_global_shm(bpftime::shm_open_type::SHM_CREATE_ONLY);
+		REQUIRE(bpftime_global_shm_is_initialized());
 	}
 	~observation_scope()
 	{
@@ -151,6 +131,8 @@ struct observation_scope {
 		// This dedicated process owns its registry; an empty replacement does
 		// not allocate and cannot retain descriptors from a failed fixture.
 		real_set({});
+		bpftime_destroy_global_shm();
+		bpftime_remove_global_shm();
 	}
 };
 
@@ -174,10 +156,7 @@ json array_definition()
 
 struct fixture {
 	temporary_directory directory;
-	owned_segment segment{ directory.path };
-	bpftime_shm shm{ segment.name.c_str(),
-			bpftime::shm_open_type::SHM_CREATE_OR_OPEN };
-	observation_scope hooks{ shm };
+	observation_scope hooks{ directory.path };
 	const BpftimeMapDescriptor original{ 8, BPF_MAP_TYPE_ARRAY, 4, 8, 1,
 					    unsigned(-1) };
 	uint32_t key = 0;
@@ -186,37 +165,36 @@ struct fixture {
 	fixture()
 	{
 		spdlog::set_level(spdlog::level::off);
-		REQUIRE(shm.add_bpf_map(8, "existing",
+		REQUIRE(bpftime_maps_create(8, "existing",
 				       { .type = BPF_MAP_TYPE_ARRAY,
 					 .key_size = 4,
 					 .value_size = 8,
 					 .max_ents = 1 }) == 8);
-		REQUIRE(shm.bpf_map_update_elem(8, &key, &value, 0, false) == 0);
+		REQUIRE(bpftime_map_update_elem_with_origin(8, &key, &value, 0, false) == 0);
 		real_set({ { 8, original } });
 		// Seeding the pre-existing map also uses the descriptor APIs.
 		observed = {};
-		observed.shm = &shm;
 	}
 
 	int import(bool file)
 	{
 		const auto definition = array_definition();
 		if (!file)
-			return bpftime::bpftime_import_shm_handler_from_json(
-				shm, 40, definition.dump().c_str());
+			return bpftime_import_shm_handler_from_json(
+				40, definition.dump().c_str());
 		const auto path = directory.path + "/input.json";
 		std::ofstream output(path);
 		output << json{ { "40", definition }, { "41", definition } }.dump();
 		output.close();
 		REQUIRE(output.good());
-		return bpftime::bpftime_import_shm_from_json(shm, path.c_str());
+		return bpftime_import_global_shm_from_json(path.c_str());
 	}
 
 	void require_original_preserved()
 	{
-		REQUIRE(shm.get_manager()->is_allocated(8));
+		REQUIRE(bpftime_handler(8, 0));
 		const auto actual = static_cast<const uint64_t *>(
-			shm.bpf_map_lookup_elem(8, &key, false));
+			bpftime_map_lookup_elem_with_origin(8, &key, false));
 		REQUIRE(actual != nullptr);
 		REQUIRE(*actual == value);
 		const auto maps = real_get();
@@ -228,7 +206,23 @@ struct fixture {
 void check_transaction(bool file, failure fault)
 {
 	fixture f;
-	const auto free_before = f.segment.view.get_free_memory();
+	// A rolled-back import must leave both descriptor slots and their
+	// backing storage reusable at the same offsets.
+	auto probe = [file] {
+		std::pair<size_t, size_t> offsets{};
+		for (int fd = 40; fd <= (file ? 41 : 40); ++fd) {
+			REQUIRE(bpftime_maps_create(fd, "probe",
+				{ .type = BPF_MAP_TYPE_ARRAY, .key_size = 4,
+				  .value_size = 8, .max_ents = 2 }) == fd);
+			(fd == 40 ? offsets.first : offsets.second) =
+				bpftime_handler(fd, 1)->offset;
+		}
+		bpftime_unpublish(40);
+		if (file)
+			bpftime_unpublish(41);
+		return offsets;
+	};
+	const auto before = probe();
 	observed.file = file;
 	observed.fault = fault;
 
@@ -250,7 +244,7 @@ void check_transaction(bool file, failure fault)
 	if (fault == failure::none) {
 		REQUIRE(maps.size() == (file ? 3 : 2));
 		for (int fd = 40; fd <= (file ? 41 : 40); ++fd) {
-			REQUIRE(f.shm.get_manager()->is_allocated(fd));
+			REQUIRE(bpftime_handler(fd, 0));
 			REQUIRE(maps.count(fd) == 1);
 			REQUIRE(same(maps.at(fd),
 				     { fd, BPF_MAP_TYPE_ARRAY, 4, 8, 2,
@@ -258,9 +252,9 @@ void check_transaction(bool file, failure fault)
 		}
 	} else {
 		REQUIRE(maps.size() == 1);
-		REQUIRE_FALSE(f.shm.get_manager()->is_allocated(40));
-		REQUIRE_FALSE(f.shm.get_manager()->is_allocated(41));
-		REQUIRE(f.segment.view.get_free_memory() == free_before);
+		REQUIRE_FALSE(bpftime_handler(40, 0));
+		REQUIRE_FALSE(bpftime_handler(41, 0));
+		REQUIRE(probe() == before);
 	}
 	f.require_original_preserved();
 }

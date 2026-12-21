@@ -9,7 +9,8 @@
  * on map fds and perf-event ioctls are still delivered to the emulation
  * workers.
  *
- * The child sets BPFTIME_SHM_MEMORY_MB=2: the syscall server otherwise
+ * The child needs 3 MiB for the default handler table and both copies of the
+ * 256 KiB ring. The syscall server otherwise
  * creates its default 50 MiB global shared memory segment, which a small
  * /dev/shm (64 MiB in the CI containers, largely used by earlier tests in
  * the same binary) cannot always fit; the SIGBUS would then be charged to
@@ -58,7 +59,7 @@ run_helper(const char *mode = nullptr)
 				       unsetenv("BPFTIME_GO_SECCOMP")) != 0 ||
 		    setenv("BPFTIME_GLOBAL_SHM_NAME", shm_path.c_str() + 1,
 			   1) != 0 ||
-		    setenv("BPFTIME_SHM_MEMORY_MB", "2", 1) != 0 ||
+		    setenv("BPFTIME_SHM_MEMORY_MB", "3", 1) != 0 ||
 		    setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1) !=
 			    0)
 			_exit(126);
@@ -135,7 +136,7 @@ run_helper(const char *mode = nullptr)
 
 TEST_CASE("Rootless seccomp cBPF argument fast-path", "[seccomp]")
 {
-	// The helper's server creates its 2 MiB shared-memory segment before
+	// The helper's server creates its 3 MiB shared-memory segment before
 	// main() runs, so a SIGBUS from a nearly full /dev/shm surfaces as an
 	// opaque exit_status == -1. Skip when the mount cannot hold the
 	// segment: the whole-suite run leaves several static segments behind,

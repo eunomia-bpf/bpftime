@@ -61,14 +61,13 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	  "concurrent writers and lock-free readers",
 	  "[hash_table][concurrent]")
 {
-	test_managed_shm holder("bpftime_hmap_concurrent_", 1 << 20);
-	auto &segment = holder.shm;
+	test_global_shm holder("bpftime_hmap_concurrent_");
+	
 
 	constexpr uint32_t num_buckets = 64;
 	constexpr uint32_t key_size = sizeof(uint32_t);
 	constexpr uint32_t value_size = sizeof(uint64_t);
-	auto *map = segment.construct<hash_map_impl>(
-		"hmap")(segment, num_buckets, key_size, value_size);
+	const int map=bpftime_maps_create(7,"map",{.type=int(1),.key_size=uint32_t(key_size),.value_size=uint32_t(value_size),.max_ents=uint32_t(num_buckets),.flags=0}); REQUIRE(map==7);
 
 	constexpr int nr_writers = 4;
 	constexpr int nr_readers = 4;
@@ -105,7 +104,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 			std::mt19937 gen(0x1000 + r);
 			while (!stop_readers.load(std::memory_order_acquire)) {
 				uint32_t key = gen() % total_keys;
-				const void *p = map->elem_lookup(&key);
+				const void *p = bpftime_map_lookup_elem_with_origin(map, &key, false);
 				if (p != nullptr) {
 					uint64_t value;
 					std::memcpy(&value, p, sizeof(value));
@@ -133,7 +132,7 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 					uint64_t value = encode_value(key, phase);
 					// blocking=true so trylock skips
 					// cannot mask a dropped write.
-					if (map->elem_update(&key, &value, 0, true) != 0)
+					if (bpftime_map_update_elem_with_origin(map, &key, &value, 0, true) != 0)
 						writer_upsert_failures.fetch_add(
 							1,
 							std::memory_order_relaxed);
@@ -162,9 +161,9 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 
 	// Every writer owned a disjoint range, so exactly total_keys distinct
 	// elements must exist with no lost inserts and an exact count.
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == total_keys);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == total_keys);
 	for (uint32_t key = 0; key < total_keys; ++key) {
-		const void *p = map->elem_lookup(&key);
+		const void *p = bpftime_map_lookup_elem_with_origin(map, &key, false);
 		REQUIRE(p != nullptr);
 		uint64_t value;
 		std::memcpy(&value, p, sizeof(value));
@@ -178,32 +177,31 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	for (int w = 0; w < nr_writers; ++w)
 		writers.emplace_back([&, w] {
 			for (uint32_t key = w; key < total_keys; key += nr_writers)
-				if (map->elem_delete(&key) != 0)
+				if (bpftime_map_delete_elem_with_origin(map, &key, false) != 0)
 					erase_failures.fetch_add(1, std::memory_order_relaxed);
 		});
 	for (auto &t : writers)
 		t.join();
 	REQUIRE(erase_failures.load(std::memory_order_relaxed) == 0);
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 0);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 0);
 	for (uint32_t key = 0; key < total_keys; ++key)
-		REQUIRE(map->elem_lookup(&key) == nullptr);
+		REQUIRE(bpftime_map_lookup_elem_with_origin(map, &key, false) == nullptr);
 
 	// Recycled slots must be reusable: refill to the same capacity.
 	for (uint32_t key = 0; key < total_keys; ++key) {
 		uint64_t value = encode_value(key, 1);
-		REQUIRE(map->elem_update(&key, &value, 0, true) ==
+		REQUIRE(bpftime_map_update_elem_with_origin(map, &key, &value, 0, true) ==
 			0);
 	}
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == total_keys);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == total_keys);
 }
 
 TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 	  "[hash_table][concurrent]")
 {
-	test_managed_shm holder("bpftime_hmap_nonblock_", 1 << 20);
-	auto &segment = holder.shm;
-	auto *map = segment.construct<hash_map_impl>(
-		"hmap")(segment, 4, sizeof(uint64_t), sizeof(uint64_t));
+	test_global_shm holder("bpftime_hmap_nonblock_");
+	
+	const int map=bpftime_maps_create(7,"map",{.type=int(1),.key_size=uint32_t(sizeof(uint64_t)),.value_size=uint32_t(sizeof(uint64_t)),.max_ents=uint32_t(4),.flags=0}); REQUIRE(map==7);
 
 	// Two threads avoid oversubscribing 2-vCPU CI runners while contending
 	// on the same key/stripe on every call (single-shot trylock drops ~48%;
@@ -222,7 +220,7 @@ TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 			const uint64_t key = 1;
 			for (int i = 0; i < ops_per_thread; ++i) {
 				uint64_t val = (uint64_t)t * ops_per_thread + i;
-				if (map->elem_update(&key, &val, 0, false) != 0)
+				if (bpftime_map_update_elem_with_origin(map, &key, &val, 0, false) != 0)
 					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
 			}
 		});
@@ -251,13 +249,12 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 {
 	const std::string shm_name =
 		"bpftime_hmap_recover_" + std::to_string(getpid());
-	test_managed_shm segment(shm_name.c_str(), 1 << 20);
+	test_global_shm segment(shm_name.c_str());
 	const long page_sz = sysconf(_SC_PAGESIZE);
 	REQUIRE(page_sz >= 4096);
 	const size_t val_sz = static_cast<size_t>(page_sz) * 2;
-	auto *map = segment.shm.construct<hash_map_impl>("hmap")(
-		segment.shm, 4, sizeof(uint32_t), val_sz);
-	REQUIRE(map != nullptr);
+	const int map=bpftime_maps_create(7,"map",{.type=int(1),.key_size=uint32_t(sizeof(uint32_t)),.value_size=uint32_t(val_sz),.max_ents=uint32_t(4),.flags=0}); REQUIRE(map==7);
+	
 
 	auto make_half_guarded_buf = [&]() -> uint8_t * {
 		void *p = mmap(nullptr, val_sz, PROT_READ | PROT_WRITE,
@@ -277,7 +274,7 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 		std::signal(SIGSEGV, SIG_DFL);
 		uint8_t *bad_in = make_half_guarded_buf();
 		uint32_t k = 7;
-		(void)map->elem_update(&k, bad_in, 0, true);
+		(void)bpftime_map_update_elem_with_origin(map, &k, bad_in, 0, true);
 		_exit(0);
 	}
 	int st1 = 0;
@@ -286,9 +283,9 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 
 	std::vector<uint8_t> good_val(val_sz, 0x5a);
 	uint32_t k7 = 7;
-	REQUIRE(map->elem_lookup(&k7) == nullptr);
-	REQUIRE(map->elem_update(&k7, good_val.data(), 0, false) == 0);
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 2);
+	REQUIRE(bpftime_map_lookup_elem_with_origin(map, &k7, false) == nullptr);
+	REQUIRE(bpftime_map_update_elem_with_origin(map, &k7, good_val.data(), 0, false) == 0);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 2);
 
 	// 2. Child dies with SIGSEGV inside elem_delete() while holding the stripe lock,
 	//    while copying the value out, before unlinking. The element is intact;
@@ -299,36 +296,36 @@ TEST_CASE("hash_table recovers stripe after child dies mid-upsert or mid-erase",
 		std::signal(SIGSEGV, SIG_DFL);
 		uint8_t *bad_out = make_half_guarded_buf();
 		uint32_t k = 7;
-		(void)map->elem_delete(&k, true, bad_out);
+		(void)bpftime_map_apply(map,3,&k,bad_out,0,true);
 		_exit(0);
 	}
 	int st2 = 0;
 	REQUIRE(waitpid(c2, &st2, 0) == c2);
 	REQUIRE(WIFSIGNALED(st2));
 
-	REQUIRE(map->elem_lookup(&k7) != nullptr);
-	REQUIRE(map->elem_delete(&k7) == 0);
-	REQUIRE(map->elem_lookup(&k7) == nullptr);
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 1);
+	REQUIRE(bpftime_map_lookup_elem_with_origin(map, &k7, false) != nullptr);
+	REQUIRE(bpftime_map_delete_elem_with_origin(map, &k7, false) == 0);
+	REQUIRE(bpftime_map_lookup_elem_with_origin(map, &k7, false) == nullptr);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 1);
 
 	// Both stripes keep working. The one slot leaked by the dead inserter
 	// leaves this 4-slot map room for 3 elements.
 	for (uint32_t k = 0; k < 3; ++k)
-		REQUIRE(map->elem_update(&k, good_val.data(), 0, false) ==
+		REQUIRE(bpftime_map_update_elem_with_origin(map, &k, good_val.data(), 0, false) ==
 			0);
 	uint32_t k3 = 3;
-	REQUIRE(map->elem_update(&k3, good_val.data(), 0, false) ==
+	REQUIRE(bpftime_map_update_elem_with_origin(map, &k3, good_val.data(), 0, false) ==
 		-E2BIG);
-	REQUIRE(bpftime_rs_hash_count(map->data.get()) == 4);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 4);
 }
 #endif
 
 TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
           "[hash_table][concurrent][lru_hash]")
 {
-    test_managed_shm segment("LRUVictimContention", 8 << 20);
+    test_global_shm segment("LRUVictimContention");
     constexpr size_t size = 64 << 10;
-    hash_map_impl map(segment.shm, 64, sizeof(uint32_t), size, true);
+    const int map=bpftime_maps_create(7,"map",{.type=int(9),.key_size=uint32_t(sizeof(uint32_t)),.value_size=uint32_t(size),.max_ents=uint32_t(64),.flags=0}); REQUIRE(map==7);
     std::vector<uint8_t> value(size, 0x5a);
     uint32_t writer_key = 0, candidate = 0;
     // Put all initial victims on one stripe; insertions use another stripe.
@@ -336,16 +333,16 @@ TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
         while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 0)
             ++candidate;
         if (i == 0) writer_key = candidate;
-        REQUIRE(map.elem_update(&candidate, value.data(), BPF_ANY, true) == 0);
+        REQUIRE(bpftime_map_update_elem_with_origin(map, &candidate, value.data(), BPF_ANY, true) == 0);
         ++candidate;
     }
     while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 1)
         ++candidate;
-    REQUIRE(map.elem_update(&candidate, value.data(), BPF_ANY, true) == 0);
+    REQUIRE(bpftime_map_update_elem_with_origin(map, &candidate, value.data(), BPF_ANY, true) == 0);
     std::atomic<bool> stop{false}, started{false};
     std::thread writer([&] {
         while (!stop.load()) {
-            (void)map.elem_update(&writer_key, value.data(), BPF_EXIST, true);
+            (void)bpftime_map_update_elem_with_origin(map, &writer_key, value.data(), BPF_EXIST, true);
             started.store(true);
         }
     });
@@ -354,7 +351,7 @@ TEST_CASE("LRU eviction preserves busy errors under victim stripe contention",
     for (unsigned i = 0; i < 1000; ++i) {
         do { ++candidate; }
         while ((bpftime_rs_hash_hash(&candidate, sizeof(candidate)) & 63) != 1);
-        const long rc = map.elem_update(&candidate, value.data(), BPF_ANY, false);
+        const long rc = bpftime_map_update_elem_with_origin(map, &candidate, value.data(), BPF_ANY, false);
         valid &= rc == 0 || rc == -EBUSY;
     }
     stop.store(true);

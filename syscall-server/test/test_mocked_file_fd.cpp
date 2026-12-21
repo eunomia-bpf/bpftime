@@ -4,8 +4,12 @@
 
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
-#include "handler/handler_manager.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #if defined(__x86_64__) || defined(__aarch64__)
 #include "synthetic_kallsyms.hpp"
 #endif
@@ -315,14 +319,10 @@ TEST_CASE("uprobe proc fd paths retain their backing file after close",
 	REQUIRE(id >= 0);
 	REQUIRE(close(source_fd) == 0);
 	source_fd = -1;
-	const auto *manager = bpftime::shm_holder.global_shared_memory.get_manager();
-	REQUIRE(manager != nullptr);
-	const auto &perf = std::get<bpftime::bpf_perf_event_handler>(
-		manager->get_handler(id));
-	const auto &uprobe = std::get<bpftime::uprobe_perf_event_data>(perf.data);
-	REQUIRE(std::string(uprobe._module_name) == backing);
-	REQUIRE(uprobe.pid == getpid());
-	REQUIRE(uprobe.offset == attr.config2);
+	auto *uprobe=bpftime_handler(id,4); REQUIRE(uprobe);
+	REQUIRE(std::string(bpftime_handler_name(id)) == backing);
+	REQUIRE(uprobe->id == getpid());
+	REQUIRE(uprobe->value == attr.config2);
 }
 #endif
 
@@ -383,18 +383,7 @@ TEST_CASE("uprobe map_files EPERM fallback stores logical backing path",
 			int id = ctx.handle_perfevent(&attr, -1, 0, -1, 0);
 			if (id < 0)
 				_exit(3);
-			const auto *mgr = bpftime::shm_holder
-						  .global_shared_memory
-						  .get_manager();
-			if (!mgr || !mgr->is_allocated(id))
-				_exit(4);
-			const auto &perf =
-				std::get<bpftime::bpf_perf_event_handler>(
-					mgr->get_handler(id));
-			const auto &uprobe =
-				std::get<bpftime::uprobe_perf_event_data>(
-					perf.data);
-			const char *mod = uprobe._module_name;
+			const char *mod=bpftime_handler_name(id);if(!mod)_exit(4);
 			(void)write(pipefd[1], mod, strlen(mod));
 		}
 		close(pipefd[1]);

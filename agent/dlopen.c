@@ -49,9 +49,13 @@ int attach_handlers(bpftime_attach_ctx *ctx)
 }
 
 #ifdef __APPLE__
-bool shm_exists(void)
+bool preload_ready(void)
 {
-	return bpftime_rs_shm_exists(agent_config()->global_shm_name);
+	// Darwin can run this initializer before the runtime initializer.
+	// Snapshot the environment before checking filters or the SHM name.
+	BootstrapConfig *cfg = (BootstrapConfig *)agent_config();
+	bpftime_rs_bootstrap_config(cfg);
+	return !skip_agent(NULL) && bpftime_rs_shm_exists(cfg->global_shm_name);
 }
 #endif
 

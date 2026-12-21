@@ -12,7 +12,9 @@
 #include <unit-test/common_def.hpp>
 #include <cerrno>
 #include <unistd.h>
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 using namespace bpftime;
 
 static const test_shm_name SHM_NAME(

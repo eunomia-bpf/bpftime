@@ -1,7 +1,9 @@
 #include "nv_gpu_array_map.hpp"
 #include "bpftime_internal.h"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "nv_gpu_gdrcopy.hpp"
 #include "cuda.h"
 #include "linux/bpf.h"
@@ -62,7 +64,7 @@ nv_gpu_device_array_map_impl::nv_gpu_device_array_map_impl(
 {
 	// Record the CUDA context that owns the device memory on server side
 	if (mode == nv_gpu_array_mode::shared &&
-	    shm_holder.global_shared_memory.get_open_type() !=
+	    bpftime_shm_open_type(bpftime_mode()) !=
 		    shm_open_type::SHM_OPEN_ONLY) {
 		cuCtxGetCurrent(&owner_cuda_context);
 		if (!owner_cuda_context) {
@@ -105,7 +107,7 @@ CUdeviceptr nv_gpu_device_array_map_impl::
 {
 	if (server_gpu_shared_mem == 0)
 		return 0;
-	if (shm_holder.global_shared_memory.get_open_type() !=
+	if (bpftime_shm_open_type(bpftime_mode()) !=
 	    shm_open_type::SHM_OPEN_ONLY) {
 		return server_gpu_shared_mem;
 	}
@@ -244,7 +246,7 @@ void *nv_gpu_device_array_map_impl::elem_lookup(const void *key, int *err_out)
 		return nullptr;
 	}
 	auto base = try_initialize_for_agent_and_get_mapped_address();
-	bool agent_side = shm_holder.global_shared_memory.get_open_type() ==
+	bool agent_side = bpftime_shm_open_type(bpftime_mode()) ==
 			  shm_open_type::SHM_OPEN_ONLY;
 	if (base == 0 ||
 	    (mode == nv_gpu_array_mode::shared && agent_side &&
@@ -348,7 +350,7 @@ long nv_gpu_device_array_map_impl::elem_update(const void *key,
 	}
 
 	auto base = try_initialize_for_agent_and_get_mapped_address();
-	bool agent_side = shm_holder.global_shared_memory.get_open_type() ==
+	bool agent_side = bpftime_shm_open_type(bpftime_mode()) ==
 			  shm_open_type::SHM_OPEN_ONLY;
 	if (base == 0 || (agent_side && agent_cuda_context == nullptr))
 		return server_gpu_shared_mem == 0 ? -ENOMEM : -EINVAL;
@@ -396,7 +398,7 @@ nv_gpu_device_array_map_impl::~nv_gpu_device_array_map_impl()
 		this, gpu_array_type_name(mode), total_buffer_size);
 	if (mode == nv_gpu_array_mode::per_thread) {
 		if (server_gpu_shared_mem != 0 &&
-		    shm_holder.global_shared_memory.get_open_type() ==
+		    bpftime_shm_open_type(bpftime_mode()) ==
 			    shm_open_type::SHM_REMOVE_AND_CREATE) {
 			if (auto err = cuMemFree(server_gpu_shared_mem);
 			    err != CUDA_SUCCESS) {
@@ -407,7 +409,7 @@ nv_gpu_device_array_map_impl::~nv_gpu_device_array_map_impl()
 		}
 		return;
 	}
-	if (shm_holder.global_shared_memory.get_open_type() !=
+	if (bpftime_shm_open_type(bpftime_mode()) !=
 	    shm_open_type::SHM_OPEN_ONLY) {
 		if (server_gpu_shared_mem == 0)
 			return;
@@ -498,7 +500,7 @@ int nv_gpu_host_array_map_impl::map_get_next_key(const void *key,
 CUdeviceptr
 nv_gpu_host_array_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() !=
+	if (bpftime_shm_open_type(bpftime_mode()) !=
 	    shm_open_type::SHM_OPEN_ONLY) {
 		return (CUdeviceptr)data_buffer.data();
 	}

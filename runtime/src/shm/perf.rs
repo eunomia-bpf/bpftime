@@ -82,7 +82,7 @@ pub fn create(
     if module && ty >= 6 && !uprobe_offset_valid(offset) {
         return -EINVAL as i32;
     }
-    let capacity = if module { 160 } else { 128 };
+    let capacity = 72;
     let idx = if len < capacity {
         -1
     } else {

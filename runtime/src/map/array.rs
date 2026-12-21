@@ -17,6 +17,8 @@ const BPF_ANY: u64 = 0; // kernel update flags; only the low 32 bits are valid
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 const INVALID_ENTRY: i32 = -1;
+use crate::ffi::bump_generation;
+
 /// Kernel `check_update_flags`: high bits carry private bpftime operations.
 #[forbid(unsafe_code)]
 fn update_flags_valid(flags: u64) -> bool {
@@ -41,7 +43,7 @@ pub(crate) fn lookup(
     cpu: i32,
 ) -> Result<*mut u8, i64> {
     let index = key.ok_or(-ENOENT)?;
-    if cpu as u32 >= slots {
+    if stride == 0 || cpu as u32 >= slots {
         return Err(-EINVAL);
     }
     if data.is_null() || index >= n {
@@ -70,7 +72,7 @@ pub(crate) fn update(
         return if cpu.is_some() { -ENOENT } else { -EINVAL };
     };
     let c = cpu.unwrap_or(0) as u32;
-    if data.is_null() || c >= slots {
+    if stride == 0 || n == 0 || data.is_null() || c >= slots {
         return -EINVAL;
     }
     if i >= n {
@@ -200,7 +202,7 @@ pub(crate) unsafe fn fd_update(
         }
     };
     store_i32(slot, entry);
-    crate::ffi::bpftime_host_prog_changed();
+    bump_generation();
     0
 }
 pub(crate) unsafe fn delete(data: *mut u8, kind: u32, max_entries: u32, key: *const u8) -> i64 {
@@ -211,7 +213,7 @@ pub(crate) unsafe fn delete(data: *mut u8, kind: u32, max_entries: u32, key: *co
     }
     store_i32(slot, INVALID_ENTRY);
     if kind == 3 {
-        crate::ffi::bpftime_host_prog_changed();
+        bump_generation();
     }
     0
 }

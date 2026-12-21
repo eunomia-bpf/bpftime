@@ -10,7 +10,9 @@
 // this test pins the bpftime-specific helper-vs-syscall origin split.
 #include "catch2/catch_test_macros.hpp"
 #include "linux/bpf.h"
-#include "bpftime_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "unit-test/common_def.hpp"
 #include "bpftime_shm.hpp"
 #include <cerrno>
@@ -23,22 +25,12 @@ using namespace bpftime;
 TEST_CASE("bpf_map_handler separates helper and syscall origin for RDONLY/WRONLY",
 	  "[map_flags]")
 {
-	test_managed_shm holder("_MAP_FLAGS_ORIGIN_TEST_", 4 << 20);
-	auto &segment = holder.shm;
-	auto *manager = segment.construct<handler_manager>(
-		"_flags_origin_manager")(segment, MIN_MAX_FD_COUNT);
-
-	auto make = [&](int fd, bpftime::bpf_map_type t, uint32_t ksz,
-			uint64_t flags) -> const bpf_map_handler & {
-		REQUIRE(manager->set_handler(
-				fd,
-				bpf_map_handler(fd, (int)t, ksz, sizeof(uint64_t),
-						8, flags, "flag_map", segment),
-				segment) == fd);
-		return std::get<bpf_map_handler>((*manager)[fd]);
-	};
-
-	uint32_t k = 1, nk = 0;
+	test_global_shm holder("_MAP_FLAGS_ORIGIN_TEST_");
+	auto make=[](int fd,bpftime::bpf_map_type type,uint32_t key,uint64_t flags){
+        REQUIRE(bpftime_maps_create(fd,"flag_map",{.type=int(type),.key_size=key,.value_size=8,.max_ents=8,.flags=flags})==fd);
+        return fd;
+    };
+    uint32_t k = 1, nk = 0;
 	uint64_t v = 0x1234, out = 0;
 	const auto &h_ro = make(1, bpftime::bpf_map_type::BPF_MAP_TYPE_HASH, 4,
 				BPF_F_RDONLY);
@@ -50,39 +42,38 @@ TEST_CASE("bpf_map_handler separates helper and syscall origin for RDONLY/WRONLY
 				BPF_F_WRONLY);
 
 	// Keyed RDONLY/WRONLY: helper keeps full R/W; syscall gets EPERM on denied side.
-	REQUIRE(h_ro.map_update_elem(&k, &v, BPF_ANY, false) == 0);
-	REQUIRE(h_ro.map_lookup_elem(&k, true) != nullptr);
+	REQUIRE(bpftime_map_update_elem_with_origin(h_ro, &k, &v, BPF_ANY, false) == 0);
+	REQUIRE(bpftime_map_lookup_elem_with_origin(h_ro, &k, true) != nullptr);
 	errno = EDOM;
-	REQUIRE(h_ro.map_update_elem(&k, &v, BPF_ANY, true) == -EPERM);
-	REQUIRE(h_ro.map_delete_elem(&k, true) == -EPERM);
+	REQUIRE(bpftime_map_update_elem_with_origin(h_ro, &k, &v, BPF_ANY, true) == -EPERM);
+	REQUIRE(bpftime_map_delete_elem_with_origin(h_ro, &k, true) == -EPERM);
 	REQUIRE(errno == EDOM);
-	REQUIRE(h_ro.map_delete_elem(&k, false) == 0);
+	REQUIRE(bpftime_map_delete_elem_with_origin(h_ro, &k, false) == 0);
 
-	REQUIRE(h_wo.map_update_elem(&k, &v, BPF_ANY, true) == 0);
-	REQUIRE(h_wo.map_lookup_elem(&k, false) != nullptr);
+	REQUIRE(bpftime_map_update_elem_with_origin(h_wo, &k, &v, BPF_ANY, true) == 0);
+	REQUIRE(bpftime_map_lookup_elem_with_origin(h_wo, &k, false) != nullptr);
 	int err = 0;
 	errno = EDOM;
-	REQUIRE(h_wo.map_lookup_elem(&k, true, &err) == nullptr);
+	REQUIRE(bpftime_map_lookup(h_wo,&k,&err) == nullptr);
 	REQUIRE(err == -EPERM);
-	REQUIRE(h_wo.bpf_map_get_next_key(nullptr, &nk, true) == -EPERM);
+	REQUIRE(bpftime_map_get_next_key(h_wo,nullptr,&nk) == -EPERM);
 	REQUIRE(errno == EDOM);
 
 	// Keyless RDONLY/WRONLY: same origin split on push/peek/pop.
-	REQUIRE(q_ro.map_push_elem(&v, BPF_ANY, false) == 0);
+	REQUIRE(bpftime_map_apply(q_ro,5,nullptr,&v,BPF_ANY, false) == 0);
 	errno = EDOM;
-	REQUIRE(q_ro.map_push_elem(&v, BPF_ANY, true) == -EPERM);
+	REQUIRE(bpftime_map_apply(q_ro,5,nullptr,&v,BPF_ANY, true) == -EPERM);
 	REQUIRE(errno == EDOM);
-	REQUIRE(q_ro.map_peek_elem(&out, true) == 0);
-	REQUIRE(q_ro.map_pop_elem(&out, false) == 0);
+	REQUIRE(bpftime_map_apply(q_ro,6,nullptr,&out,0,true) == 0);
+	REQUIRE(bpftime_map_apply(q_ro,7,nullptr,&out,0,false) == 0);
 
-	REQUIRE(q_wo.map_push_elem(&v, BPF_ANY, true) == 0);
+	REQUIRE(bpftime_map_apply(q_wo,5,nullptr,&v,BPF_ANY, true) == 0);
 	errno = EDOM;
-	REQUIRE(q_wo.map_peek_elem(&out, true) == -EPERM);
+	REQUIRE(bpftime_map_apply(q_wo,6,nullptr,&out,0,true) == -EPERM);
 	REQUIRE(errno == EDOM);
-	REQUIRE(q_wo.map_pop_elem(&out, false) == 0);
+	REQUIRE(bpftime_map_apply(q_wo,7,nullptr,&out,0,false) == 0);
 
-	manager->clear_all(segment);
-	segment.destroy_ptr(manager);
+	
 }
 
 #if __linux__

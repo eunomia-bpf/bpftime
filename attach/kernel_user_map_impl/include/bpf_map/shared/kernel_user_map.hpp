@@ -5,7 +5,9 @@
  */
 #ifndef _BPFTIME_KERNEL_USER_MAP_HPP
 #define _BPFTIME_KERNEL_USER_MAP_HPP
-#include "bpftime_shm_safe.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <bpf_map/map_common_def.hpp>
 namespace bpftime
 {
@@ -19,12 +21,13 @@ enum class bpf_map_type : int;
 // .bss slot tables, never in shared memory.
 class kernel_user_map_impl {
 	bpf_map_type map_type;
-	bytes_vec value_data;
+	size_t bytes=0;
+ uint8_t *data(){return reinterpret_cast<uint8_t *>(this+1);}
 	uint32_t value_size = 0;
 	uint32_t max_entries = 0;
 	int kernel_map_id = -1;
 	int ncpu = 1;
-	shm_map_slot local_slot_;
+	uint32_t local_slot_;
 
 	// Resolved target of an array write: a mapped element, the kernel
 	// fd for the syscall fallback, or a negative errno.
@@ -39,8 +42,7 @@ class kernel_user_map_impl {
 
     public:
 	const static bool should_lock = false;
-	kernel_user_map_impl(const shm_init_ctx &ctx,
-			     shm_map_slot local_slot, bpf_map_type type,
+	kernel_user_map_impl(uint32_t local_slot, bpf_map_type type,
 			     int km_id, uint32_t value_size,
 			     uint32_t max_entries);
 	~kernel_user_map_impl();

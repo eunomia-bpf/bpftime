@@ -62,6 +62,10 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
             ENABLE_BPFTIME_VERIFIER)
         target_link_libraries(bpftime_json_verifier_tests PRIVATE
             runtime bpftime-verifier Catch2::Catch2WithMain)
+        # Keep --wrap calls visible to the linker, including coverage builds.
+        set_property(SOURCE test/test_bpftime_json_verifier.cpp
+            ${CMAKE_SOURCE_DIR}/tools/bpftimetool/bpftime_shm_json.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
         target_link_options(bpftime_json_verifier_tests PRIVATE
             "-Wl,--wrap=_ZN7bpftime8verifier19get_map_descriptorsEv"
             "-Wl,--wrap=_ZN7bpftime8verifier19set_map_descriptorsERKSt3mapIiNS0_20BpftimeMapDescriptorESt4lessIiESaISt4pairIKiS2_EEE")

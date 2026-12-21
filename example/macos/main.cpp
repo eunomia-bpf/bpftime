@@ -7,7 +7,9 @@
 #include "bpftime_shm.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
-#include "shm_segment.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -61,15 +63,11 @@ struct session {
 	int map_fd = -1, uprobe_prog_fd = -1, uret_prog_fd = -1,
 	    uprobe_event_fd = -1, uret_event_fd = -1,
 	    uprobe_link_fd = -1, uret_link_fd = -1;
-	std::optional<bpf_attach_ctx> ctx;
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx{nullptr,bpftime_ctx_destroy};
 
 	void close()
 	{
-		if (ctx) {
-			ctx->destroy_all_attach_links();
-			ctx->reset_instantiated_state();
-			ctx.reset();
-		}
+		ctx.reset();
 		for (int fd : { uret_link_fd, uprobe_link_fd, uret_event_fd,
 			       uprobe_event_fd, uret_prog_fd, uprobe_prog_fd,
 			       map_fd })
@@ -221,24 +219,10 @@ int main(int argc, char **argv)
 		require(s.uprobe_link_fd >= 0 && s.uret_link_fd >= 0,
 			"bpftime_link_create failed");
 
-		s.ctx.emplace();
-		s.ctx->register_attach_impl(
-			{ ATTACH_UPROBE, ATTACH_URETPROBE,
-			  ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE },
-			std::make_unique<frida_attach_impl>(false),
-			[](const std::string_view &spec, int &err)
-				-> std::unique_ptr<attach_private_data> {
-				auto priv =
-					std::make_unique<uprobe_attach_private_data>();
-				if (int e = priv->initialize_from_string(spec);
-				    e < 0) {
-					err = e;
-					return nullptr;
-				}
-				return priv;
-			});
-		require(s.ctx->init_attach_ctx_from_handlers(config) == 0,
-			"init_attach_ctx_from_handlers failed");
+		s.ctx.reset(bpftime_attach_ctx_create());
+        require(backend<frida_attach_impl,uprobe_attach_private_data,ATTACH_UPROBE,ATTACH_URETPROBE,ATTACH_UPROBE_OVERRIDE,ATTACH_UREPLACE>(s.ctx.get()),"registration failed");
+        require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(),nullptr)==0,
+            "init_attach_ctx_from_handlers failed");
 
 		uint64_t expected_arg_sum = 0, expected_ret_sum = 0;
 		for (uint64_t i = 1; i <= iterations; ++i) {
@@ -265,10 +249,10 @@ int main(int argc, char **argv)
 			  << " ret_sum=" << expected_ret_sum << "\n";
 
 		// Detach dynamically and prove the probes stop firing.
-		require(s.ctx->destroy_instantiated_attach_link(
+		require(bpftime_ctx_run(s.ctx.get(),3,
 				s.uprobe_link_fd) == 0,
 			"uprobe detach failed");
-		require(s.ctx->destroy_instantiated_attach_link(
+		require(bpftime_ctx_run(s.ctx.get(),3,
 				s.uret_link_fd) == 0,
 			"uretprobe detach failed");
 		for (uint64_t i = 1; i <= 20; ++i)

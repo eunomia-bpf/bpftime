@@ -1,3 +1,4 @@
+#include "bpftime_runtime_rs.h"
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (c) 2026, eunomia-bpf org
@@ -24,8 +25,7 @@
 #include <ucontext.h>
 #endif
 
-extern "C" uint64_t bpftime_get_current_comm(uint64_t buf, uint64_t size,
-					     uint64_t, uint64_t, uint64_t);
+
 
 static std::string current_exe_basename()
 {

@@ -10,8 +10,17 @@
 #if defined(__linux__)
 #include <sched.h>
 #endif
-#include <handler/map_handler.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <unistd.h>
+
+// A probe patches one address. Optimized callers must use that exact body.
+#if __has_attribute(noipa)
+#define BPFTIME_TEST_PROBE_TARGET __attribute__((noipa))
+#else
+#define BPFTIME_TEST_PROBE_TARGET __attribute__((noinline))
+#endif
 
 // Shared-memory name for a test segment: the base name plus this process's
 // pid. Two test processes running at once (two CI jobs on one runner, or
@@ -102,11 +111,11 @@ struct shm_remove {
 	std::string filename;
 	explicit shm_remove(const std::string &name) : filename(name)
 	{
-		managed_shared_memory::remove(filename.c_str());
+		bpftime_rs_shm_remove(filename.c_str());
 	}
 	~shm_remove()
 	{
-		managed_shared_memory::remove(filename.c_str());
+		bpftime_rs_shm_remove(filename.c_str());
 	}
 };
 } // namespace bpftime
@@ -153,91 +162,7 @@ struct test_global_shm {
 	}
 };
 
-// A create-only managed segment with a unique pid-suffixed name, removed both
-// before construction and on teardown. Replaces per-test name+remover+segment
-// boilerplate; the segment is exposed through the `shm` member.
-struct test_managed_shm {
-	test_shm_name name;
-	shm_remove remover;
-	bpftime::managed_shared_memory shm;
-	test_managed_shm(const char *base, size_t bytes)
-		: name(base), remover(name),
-		  shm(bpftime::create_only, name.c_str(), bytes)
-	{
-	}
-};
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
-
-// Thin drivers over the no_std Rust ringbuf C ABI for the ringbuf unit tests,
-// taking the same self-healing reserve lock as the production C API.
-namespace ringbuf_test
-{
-static inline void *reserve(bpftime::ringbuf_map_impl &m, size_t size, int fd,
-			    int *err = nullptr)
-{
-	bpftime::robust_shm_trylock_guard guard(m.reserve_lock, 16);
-	if (!guard.owns_lock())
-		return nullptr;
-	return bpftime_rs_ringbuf_reserve(m.data.get(), m.consumer_pos.get(),
-					  m.producer_pos.get(), m.max_ent, size,
-					  fd, err);
-}
-static inline void submit(bpftime::ringbuf_map_impl &m, void *sample, bool discard)
-{
-	(void)bpftime_rs_ringbuf_submit(m.data.get(), m.max_ent, sample,
-					 discard ? 1 : 0);
-}
-static inline int fetch(bpftime::ringbuf_map_impl &m,
-			int (*cb)(void *, void *, size_t), void *ctx)
-{
-	return bpftime_rs_ringbuf_fetch(m.data.get(), m.producer_pos.get(),
-					m.consumer_pos.get(), m.max_ent, cb, ctx);
-}
-static inline bool has_data(bpftime::ringbuf_map_impl &m)
-{
-	return bpftime_rs_ringbuf_has_data(m.data.get(), m.consumer_pos.get(),
-					   m.producer_pos.get(), m.max_ent) != 0;
-}
-} // namespace ringbuf_test
-// LPM trie tests exercise the no_std Rust C ABI directly. Writers take the
-// storage's recovering robust lock so a dead writer never poisons later
-// operations; lookups stay lock-free, exactly as production does.
-
-static inline long lpm_update(bpftime::lpm_trie_storage *trie, const void *key,
-			      const void *value, uint64_t flags,
-			      bool blocking = true)
-{
-	return bpftime::with_robust_shm_lock(
-		true, blocking, trie->write_lock,
-		[&]() -> long {
-			return bpftime_runtime_rs_lpm_update(
-				trie->pool.data(), key, value, flags);
-		},
-		"lpm_trie");
-}
-
-static inline long lpm_delete(bpftime::lpm_trie_storage *trie, const void *key,
-			      bool blocking = true)
-{
-	return bpftime::with_robust_shm_lock(
-		true, blocking, trie->write_lock,
-		[&]() -> long {
-			return bpftime_runtime_rs_lpm_delete(trie->pool.data(),
-							     key);
-		},
-		"lpm_trie");
-}
-
-static inline void *lpm_lookup(bpftime::lpm_trie_storage *trie, const void *key)
-{
-	return bpftime_runtime_rs_lpm_lookup(trie->pool.data(), key, nullptr);
-}
-
-static inline uint64_t lpm_entries(bpftime::lpm_trie_storage *trie)
-{
-	return bpftime_runtime_rs_lpm_entry_count(trie->pool.data());
-}
-
 #endif

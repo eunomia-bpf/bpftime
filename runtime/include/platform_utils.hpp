@@ -3,11 +3,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
-#include <bpftime_runtime_rs.h>
-
-inline bool bpftime_enter_bpf_exec() noexcept
-{
-	return bpftime_enter_bpf_exec(false);
+extern "C" {
+int32_t bpftime_possible_cpus() noexcept;
+int32_t bpftime_get_current_cpu() noexcept;
+int32_t my_sched_getcpu() noexcept;
+int32_t bpftime_get_perf_output_cpu() noexcept;
+int32_t bpftime_vcpu_slot_count() noexcept;
+bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
+void bpftime_leave_bpf_exec() noexcept;
+void bpftime_vcpu_override_enter(int32_t vcpu, int32_t *prev_cpu, bool *prev_leased) noexcept;
+void bpftime_vcpu_override_leave(int32_t prev_cpu, bool prev_leased) noexcept;
 }
 #if __linux__
 #include <sched.h>
@@ -37,12 +42,6 @@ struct scoped_async_vcpu_override {
 	explicit scoped_async_vcpu_override(int v) noexcept { bpftime_vcpu_override_enter(v, &prev_cpu, &prev_leased); }
 	~scoped_async_vcpu_override() noexcept { bpftime_vcpu_override_leave(prev_cpu, prev_leased); }
 	scoped_async_vcpu_override(const scoped_async_vcpu_override &) = delete; scoped_async_vcpu_override &operator=(const scoped_async_vcpu_override &) = delete;
-};
-struct scoped_async_tail_call_depth { // ctor/dtor in bpf_helper.cpp
-	uint32_t prev_depth;
-	explicit scoped_async_tail_call_depth(uint32_t d) noexcept;
-	~scoped_async_tail_call_depth() noexcept;
-	scoped_async_tail_call_depth(const scoped_async_tail_call_depth &) = delete; scoped_async_tail_call_depth &operator=(const scoped_async_tail_call_depth &) = delete;
 };
 namespace bpftime::rootless {
 // Stable synthetic tracepoint id; both tracefs mount aliases hash identically.
