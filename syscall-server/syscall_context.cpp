@@ -1981,30 +1981,7 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 	if (mocking_gate_blocks() || !try_startup())
 		return orig_epoll_wait_fn(epfd, evt, maxevents, timeout);
 	if (bpftime_is_epoll_handler(epfd)) {
-		// Block between polls, then atomically restore the caller's
-		// mask during pselect so the kernel handles pending signals and
-		// EINTR.
-		struct stop_signal_block {
-			bool active;
-			sigset_t host_mask;
-			explicit stop_signal_block(bool block) : active(block)
-			{
-				if (!active)
-					return;
-				sigset_t stop;
-				sigemptyset(&stop);
-				sigaddset(&stop, SIGINT);
-				sigaddset(&stop, SIGTERM);
-				active = pthread_sigmask(SIG_BLOCK, &stop,
-							 &host_mask) == 0;
-			}
-			~stop_signal_block()
-			{
-				if (!active)
-					return;
-				pthread_sigmask(SIG_SETMASK, &host_mask, nullptr);
-			}
-		} block_stop_signals(timeout != 0);
+		epoll_stop_signal_block block_stop_signals(timeout != 0);
 		using namespace std::chrono;
 		auto start = steady_clock::now();
 		for (;;) {
@@ -2038,9 +2015,7 @@ int syscall_context::handle_epoll_wait(int epfd, epoll_event *evt,
 			}
 			int userspace_result = bpftime_epoll_wait(
 				epfd, evt, maxevents, userspace_timeout,
-				block_stop_signals.active ?
-					&block_stop_signals.host_mask :
-					nullptr);
+				block_stop_signals.wait_mask());
 			if (userspace_result != 0)
 				return userspace_result;
 		}

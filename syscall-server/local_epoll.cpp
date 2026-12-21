@@ -247,6 +247,10 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		errno = EINVAL;
 		return -1;
 	}
+	// The syscall context already guards its whole kernel/userspace loop.
+	epoll_stop_signal_block block_stop_signals(timeout != 0 && !wait_mask);
+	if (!wait_mask)
+		wait_mask = block_stop_signals.wait_mask();
 	using namespace std::chrono;
 	auto start_time = steady_clock::now();
 	const auto owner = find_epfd(fd);
