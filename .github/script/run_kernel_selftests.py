@@ -231,6 +231,8 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     if refreshed is not None:
         result["refresh_ok"] = refreshed
         result["ok"] &= refreshed
+    if not result["ok"]:
+        result["stderr_tail"] = "\n".join(err.splitlines()[-20:])
     return result
 
 
@@ -252,6 +254,10 @@ def run_bench(a, ks):
             regs.append({"suite": name, "rc": bt["rc"]})
         fmt = lambda r: f"{r['hits_m_per_s']:.3f} M/s" if r and r["hits_m_per_s"] is not None else "FAIL"
         print(f"[bench]      {name:30s} bpftime={fmt(bt)}" + (f"  kernel={fmt(kn)}" if kn else ""), flush=True)
+        if not bt["ok"]:
+            print(f"[bench]      {name} rc={bt['rc']}", flush=True)
+            if bt.get("stderr_tail"):
+                print(bt["stderr_tail"], flush=True)
     mc = collections.Counter(st for st, _, _ in BENCH_MANIFEST.values())
     hdr = "| benchmark | bpftime (M/s) | host kernel (M/s) | status |" if a.compare_kernel else "| benchmark | bpftime (M/s) | status |"
     sep = "| --- | ---: | ---: | --- |" if a.compare_kernel else "| --- | ---: | --- |"
