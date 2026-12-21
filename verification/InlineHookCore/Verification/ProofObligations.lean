@@ -304,7 +304,7 @@ theorem instruction_length (i j : x86.Instruction) (p imm available : Usize) (ma
     subst j
     scalar_tac
 
-private theorem checked_read {α : Type} {b : Slice U8} {start n : Usize}
+theorem checked_read {α : Type} {b : Slice U8} {start n : Usize}
     {k : Slice U8 → RustM (core.result.Result α Error)} {v : α}
     (h : (do
       let r ← window b start n

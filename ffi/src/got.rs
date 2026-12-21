@@ -1,16 +1,6 @@
 //! Cold-plane loaded-image enumeration and callback GOT installation.
 use super::*;
-#[repr(C)]
-struct Phdr {
-    kind: u32,
-    flags: u32,
-    offset: u64,
-    vaddr: u64,
-    paddr: u64,
-    filesz: u64,
-    memsz: u64,
-    align: u64,
-}
+use engine::elf::Phdr;
 #[repr(C)]
 struct Link {
     base: usize,
@@ -37,10 +27,8 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     let mut count = 0;
     let mut dynamic = &[][..];
     for p in headers {
-        let address = base.checked_add(p.vaddr as usize)?;
-        address.checked_add(p.memsz as usize)?;
-        // Borrow immutable metadata only, never an entire writable data segment.
-        if (p.kind == 1 && p.flags & 6 == 4) || p.kind == 0x6474e552 {
+        let address = p.address(base)?;
+        if p.metadata() {
             let s = segments.get_mut(count)?;
             *s = engine::elf::Segment {
                 address: address as u64,
@@ -63,10 +51,7 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     };
     let slot = image.find(dynamic, symbol).ok()?;
     for p in headers {
-        if p.kind == 1
-            && p.flags & 4 != 0
-            && engine::got::contains((base as u64).checked_add(p.vaddr)?, p.memsz, slot)
-        {
+        if p.readable_slot(base, slot) {
             return Some(slot as usize);
         }
     }

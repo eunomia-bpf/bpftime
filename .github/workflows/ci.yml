@@ -12,17 +12,18 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+      - run: python3 tests/check_asm_proof_sync.py x86_64
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Production line count
         run: |
-          core=$(git ls-files 'core/src/*.rs' ':!core/src/proofs.rs')
+          core=$(git ls-files 'core/src/*.rs')
           shell=$(git ls-files 'ffi/src/*' ffi/build.rs include/inline_hook.h)
           wc -l $core $shell
           safe=$(cat $core | wc -l)
           rest=$(cat $shell | wc -l)
           test "$((safe + rest))" -le 3000
-          test "$safe" -ge "$rest"
+          test "$((100 * safe))" -ge "$((52 * (safe + rest)))"
       - run: cargo test -p inline-hook-core -- --nocapture
       - run: ./tests/run.sh
       - run: ./tests/artifacts.sh
@@ -39,35 +40,12 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - run: python3 tests/check_asm_proof_sync.py aarch64
       - run: cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu
       - run: ./tests/run.sh aarch64
       - run: ./tests/artifacts.sh aarch64
-
-  kani:
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [core, elf_relocations]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-      - run: rustup toolchain install 1.98.1 --profile minimal
-      - run: cargo install --locked kani-verifier --version 0.68.0
-      - run: cargo kani setup
-      - name: Verify all harnesses with the large ELF case on its own runner
-        working-directory: core
-        run: |
-          cargo kani list --format json -Z unstable-options
-          mapfile -t args < <(jq -r --arg suite "${{ matrix.suite }}" '
-            ."standard-harnesses"[][] |
-            select((. == "proofs::elf_relocations") == ($suite == "elf_relocations")) |
-            "--harness", .' kani-list.json)
-          test "${#args[@]}" -gt 0
-          bound=33
-          if [ "${{ matrix.suite }}" = elf_relocations ]; then bound=3; fi
-          cargo kani --exact "${args[@]}" --output-format terse -j 2 -Z unstable-options --cbmc-args --unwindset "memcmp.0:$bound"
 
   lean:
     runs-on: ubuntu-24.04
@@ -104,8 +82,13 @@ jobs:
           modules=$(grep -rhE '^(public )?import (all )?Mathlib' "$backend"/Aeneas* .lake/packages/hax/CoreModels* | grep -oE 'Mathlib[.a-zA-Z0-9_]*' | sort -u)
           lake build cache
           lake env bash -c 'cd .lake/packages/mathlib && .lake/build/bin/cache get "$@"' -- $modules
-      - name: Check extracted and standalone proofs
+      - name: Check proofs and audit dependencies
         working-directory: verification
         run: |
           lake build
-          for file in Bounds Relocation Retention; do lean -DwarningAsError=true "$file.lean"; done
+          lake build isa-check
+      - name: Compare execution with Linux and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+          python3 tests/isa_diff.py

@@ -1,93 +1,111 @@
 # Verification scope
 
-On 2026-12-20 the core passed all **27 Kani harnesses**, the Lean build of
-the extracted core and three standalone Lean files. These checks cover different layers. A successful relocation proof
-does not establish the semantics of an arbitrary instruction stream or the
-safety of changing a running process.
+The Lean 4.36 package contains 172 explicit theorems. This count includes
+private supporting lemmas and excludes generated equation theorems.
+The safe core has 1,508 of 2,872 production lines (52.51%). The balance is
+898 ABI Rust lines, 388 assembly lines, 22 build script lines and 56 header
+lines. The full [file counts and measurements](results.md) include comments
+and blank lines.
 
-## Production boundary
+| Group | Count | Counting rule |
+| --- | ---: | --- |
+| Core and planning | 117 | Verification modules, shared memory and builder validation |
+| x86-64 | 17 | X86 modules and Intel thunk results |
+| AArch64 | 38 | AArch64 and Arm modules plus Arm thunk results |
 
-The 2,849 production lines include 1,470 lines in the safe core (51.60%) and
-1,379 outside (48.40%). The latter includes 913 lines of Rust in the ABI
-layer, 388 lines of assembly, 22 in the Rust build script and 56 in the C
-header. Counts include comments and blank lines and exclude proof harnesses.
-This measures the scope of the verification effort. It does not imply a proof
-for every line or remove the dependency on compiler and OS behavior.
+## Reproduction
 
-## Bounded Rust verification
-
-Run from the repository root on Linux x86_64. The measured configuration used
-Kani 0.68.0, CBMC 6.11.0 and Rust nightly-2026-08-21. Setup is separate from
-verification.
+Use cargo-hax 0.5.1 with the pinned Aeneas backend. The extraction runs
+sequentially with a 3,900,000 KiB virtual memory limit. For the exact tool
+versions, caches and dependency sources see [CI](../.github/workflows/ci.yml).
 
 ```sh
-cargo install --locked kani-verifier --version 0.68.0
-cargo kani setup
-cargo kani -p inline-hook-core --output-format terse -j 2 -Z unstable-options --cbmc-args --unwindset memcmp.0:33
+./verification/extract.sh
+git diff --exit-code -- verification
+(cd verification && lake build && lake build isa-check)
+python3 tests/check_asm_proof_sync.py x86_64
+python3 tests/check_asm_proof_sync.py aarch64
+python3 tests/isa_diff.py
 ```
 
-The [CI workflow](../.github/workflows/ci.yml) enumerates the harnesses and
-runs the large ELF relocation fixture separately. All 26 remaining harnesses passed with three local workers.
-CI uses two workers for the core group. The comparison loop bound of
-33 covers the longest 32-byte thunk comparison and its exit test. The ELF
-fixture compares a one-byte symbol name and uses a bound of three.
-Single-instruction relocation fixtures exit on their first iteration.
-Unwinding assertions and default checks stay enabled in both groups.
+The [package root](../verification/InlineHookCore.lean) imports the generated
+files, both external templates and all proof modules. It rejects any
+declaration whose transitive dependencies include axioms other than
+`propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
+use Std. The extraction retains its pinned translation libraries.
 
-[Harnesses](../core/src/proofs.rs) call production core functions on Rust MIR
-under `cfg(kani)` without replacement implementations.
+The audit finds 70 of 82 functions in theorem statements and reaches all 82
+through dependencies. It counts extracted functions after filtering generated trait,
+match and loop helpers. It counts names in theorem types separately from
+functions reached through the extracted definitions they reference. It
+requires at least 80% direct references and complete transitive reach.
+A name can occur only in a hypothesis. These counts measure dependencies,
+not total correctness, termination or coverage of individual branches.
 
-| Harness | Inputs and checked property |
-| --- | --- |
-| decoder_bounds | All 16-byte buffers, no panic and accepted length 1–15 |
-| displacement_invariant | Any two u64 addresses, accepted signed 32-bit difference reconstructs target |
-| rip_load | RIP-relative MOV load with arbitrary disp32 |
-| near_call | E8 with arbitrary rel32 |
-| near_jump | E9 with arbitrary rel32 |
-| near_condition | 0F 80–8F with arbitrary rel32 |
-| short_expansion | EB with external rel8 expands to five bytes |
-| short_condition | 75 with external rel8 expands to six bytes |
-| validator_call | Fixed CALL, arbitrary destination and output displacement, lengths 0–5. Acceptance iff complete and mathematically on target |
-| validator_boundaries | Short JNE to self or its interior, arbitrary expanded displacement and declared length. Only the complete six-byte jump to the first boundary passes |
-| arm_relocation | All u32 words matching B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, literal loads, ADR or ADRP masks and arbitrary PCs. Exact fit and alignment, target equality, unchanged other bits, single-bit corruption rejection |
-| landing_pads | Arbitrary three-word prefix. Successful selection skips only BTI forms and at most one PACIASP, records signing and stops before patching a pad |
-| elf_bounds | Arbitrary 64-byte header and segment, any read offset and size, arbitrary two-record dynamic input |
-| elf_relocations | Six dynamic records selecting RELA or JMPREL, one symbol, two string bytes and one relocation. Both machines, arbitrary table size, symbol index, name offset and slot |
-| hotpatch_entry | All five-byte padding and two-byte entry values, alignment, short padding rejection and EB F9 destination |
-| x86_thunk | 80-byte construction and validation, arbitrary addresses, site and dispatch literals, indirect RIP slot |
-| arm_thunk | Arbitrary addresses, exact branch range and alignment, both literal addresses, tail destination, rejection at 79 bytes |
-| return_reservation | Every initial depth 0–64, index, increment, release and overflow rollback |
-| lifecycle_retention | Arbitrary encoded state, all events, all counts and both quiescence values. Only disabled, quiescent, zero-active reclamation succeeds |
-| registry_reuse | Full 64-slot scan, duplicate rejection, removal, second removal and stale handle after address reuse |
-| reservation_limit | All slot indices and generation values, capacity and exhaustion |
-| trampoline_slots | Arbitrary indices and page sizes, slot bounds and disjointness |
-| branch_range | All PCs and destinations against independent signed rel32 and scaled imm26 tests |
-| mapping_window | Checked start, length, page mask, coverage and minimal rounding |
-| nearest_page | Successful candidates fit the hole, are page aligned and reachable |
-| got_plan | Symbol index and stride, checked bias, eight-byte containment and reversed exchange |
-| backup_window | Decoded length, padding, capacity and exact atomic windows |
+## Instructions and control flow
 
-The x86 relocation fixtures start at 4 GiB and vary the destination over all
-u64 values. They exclude internal targets and compare success to the signed
-range check, then independently read back the final displacement. The validator
-re-decodes both streams using the same decoder. The two validator proofs do
-not quantify over all 32-instruction blocks. Differential and mutation tests
-extend coverage. The ELF proof exercises one JUMP_SLOT record with either
-table tag. It does not exhaust hash layouts, every relocation type or the
-million-record production maximum.
+The [instruction files](../verification/InlineHookCore/Isa) implement
+byte-addressed little-endian memory, decoding, single steps and repeated
+fetch and execution. Unsupported instructions set a fault flag. Memory
+accesses assume mapped, ordinary memory. Privilege faults, asynchronous
+exceptions and the concurrency of code publication are outside this semantics.
 
-Kani reports unsupported constructs during compilation and checks reachability
-during verification. No reachable unsupported operation failed this run.
-Atomics are sequential here. The stack result is a single-step invariant under
-balanced use, excluding concurrent interrupts and actual frame memory. The
-retention result checks the policy given the caller's quiescence assertion.
+* AArch64 branch relocation connects the extracted function to execution
+  for B and BL. For the 19-bit and 14-bit groups, the theorems take
+  classification hypotheses and reduce both steps to the same operation
+  and destination with their respective fallthrough addresses. These
+  groups include conditional, compare and test branches, literal loads
+  and prefetch. ADR and ADRP preserve the destination register and
+  reconstructed address, including page rounding. PACIASP takes a signing function, with identity as the
+  default. This leaves key handling and authentication outside the proof.
+* On x86-64, the last successful emitter produces the returned block.
+  The instruction lemmas cover relative conditions, RIP operands, calls
+  and the pre-entry jump. They do not establish that every emitted byte
+  stream meets the instruction lemmas' hypotheses. The length decoder
+  accepts more forms than the interpreter, including vector instructions.
+* CALL pushes the following instruction address. BL writes it to x30.
+  Relocation therefore changes these values. Branches inside an x86 block
+  can also transfer to remapped instruction boundaries. Unconditional
+  equality of all memory and register contents would be false.
+* Successful `thunk::build` passes the resulting array to the extracted
+  validator. The fixed-prefix proofs step the first three x86 instructions
+  and the seven Arm entry instructions from extracted constants. The Arm
+  literal loads read post-spill memory. The tail check decodes the three
+  extracted Arm restore instructions.
+  The 80-byte array and the inline body are separate. The x86 continuation
+  starts at byte 116 and the body at 128. On Arm the tail starts at byte
+  64. A universal execution proof of the composed entry, literals, relocated
+  prologue and continuation is still open.
 
-## Lean 4
+## Dispatchers
 
-The 80 theorem declarations include 22 in the original proof module, 33
-in [Planning](../verification/InlineHookCore/Verification/Planning.lean)
-and 25 standalone results. The first 55 use the imported Rust extraction
-and its models. The count includes supporting lemmas.
+The synchronization test assembles the same source through Rust
+`global_asm!`, compares unresolved text byte for byte and checks RELA
+offsets, kinds, names and addends. It covers ih_return, ih_override and
+ih_entry, excluding the preceding TLS helper. The kernel checks the
+decoded schedules, including both x86 save paths. The linker and its
+choice of final addresses remain trusted.
+
+The frame proofs track the origin of saved registers through typed slots.
+The Arm schedule places x0 through x30 at offsets 0 through 240, NZCV at
+248, Q registers at 256 through 752, FPCR at 792 and FPSR at 796.
+The original x16 and x17 reside at 768 and 776. The x86 check tracks
+push and pop order, red-zone clearance and the opaque extended state
+slot. It treats dispatch as a clobber and assumes saved slots survive.
+These are symbolic transfer and alignment proofs. They do not yet prove
+refinement to every memory write of the byte interpreter. A requested
+override changes RAX or X0. Return probes can replace the return address
+or LR. Exact preservation requires an unchanged frame and ABI-compliant
+callback behavior.
+
+The differential test links two small static programs at a known address
+and supplies their .text sections to the same Lean fetch loops. It compares
+selected registers, flags and the observation PC after native or emulated
+execution. SP is compared with its expected restored value in Lean.
+The tests sample instruction behavior and do not exercise every opcode,
+the extended save area or every dispatcher route.
+
+## Extracted core
 
 - A successful registry scan rules out a duplicate at every occupied index.
   Reservation advances the generation by one. Exhaustion fails closed.
@@ -136,53 +154,14 @@ equivalence to an ISA specification.
   Reclamation succeeds exactly for a disabled site, asserted quiescence
   and zero active calls.
 
-### Reproduction
-
-Use cargo-hax 0.5.1, Charon nightly-2026.12.03, Aeneas build-cfd79c8 and
-[Lean 4.36.0](../verification/lean-toolchain). From the repository root run
-
-```sh
-./verification/extract.sh
-git diff --exit-code -- verification
-cd verification
-lake build
-for file in Bounds Relocation Retention; do lean -DwarningAsError=true "$file.lean"; done
-```
-
-CI checks freshness before fetching compiled dependencies, then builds the
-proofs and checks for placeholders and new axioms. The theorem dependency
-audit reported only `propext`, `Classical.choice` and `Quot.sound`.
-The three standalone files below provide additional mathematical results.
-
-- [Relocation](../verification/Relocation.lean) proves field insertion,
-  sign extension, unchanged non-immediate bits and reconstruction for
-  representable imm26, imm19, imm14 and split imm21 displacements. ADRP works
-  in page units and requires an aligned target. The x86 lemmas cover rel32,
-  rel8, short expansion and the two-byte pre-entry jump. Addresses use
-  64-bit modular arithmetic. The fit predicate includes alignment.
-- [Retention](../verification/Retention.lean) proves the reclaim guard,
-  gives a zero-count counterexample with callers before increment and after
-  decrement, and proves the list of outstanding executions is empty when
-  new entries are excluded, all remaining executions are counted and the
-  count is zero. It also proves bounded push, overflow rejection and LIFO pop.
-- [Bounds](../verification/Bounds.lean) proves byte bounds under checked
-  segment and record hypotheses, name termination bounds, and the layout and
-  literal addresses of the two thunk formats.
-
-### Extraction boundary
-
-The initial translation exhausted 64 GiB while restructuring x86 decoder
-control flow. Omitting `x86::decode` isolated the expansion. Splitting the
-prefix, operand, addressing and length stages and evaluating opcode ranges
-independently avoids duplicating the remaining decode path at each branch.
-Sequential regeneration took 51.4 s locally with peak child RSS of 1,191,916 KiB under
-a 3,900,000 KiB virtual memory limit.
-
-The [extraction script](../verification/extract.sh) excludes debug formatting,
-the atomic return-stack wrappers, and the loaded-image adapter
-that traverses nested borrowed segment tables. The pure reservation policy
-and checked segment reader used by these wrappers are extracted. Kani and
-execution tests cover the wrappers within the limits described above.
+[Parsing](../verification/InlineHookCore/Verification/Parsing.lean) adds
+ELF read widths, header extent, relocation record arithmetic, load bias
+and segment bounds, mapping spans and auxiliary vector pairs. The loaded
+image adapter, debug formatting and the atomic stack wrappers remain
+outside extraction. The earlier 27 bounded checks have only partial
+unbounded replacements. In particular, full loaded-image search, all
+validator acceptance and corruption cases, landing-pad selection, exact
+mapping minimality and the entire registry reuse sequence are open.
 
 ## Release linkage and trusted boundary
 

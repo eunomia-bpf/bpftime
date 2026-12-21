@@ -9,5 +9,3 @@ keywords = ["instrumentation", "tracing", "linux", "no-std"]
 categories = ["no-std", "os::linux-apis"]
 [dev-dependencies]
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -4,16 +4,33 @@ Linux 7.3.0-070300rc3-generic on an Intel Core Ultra 9 285K, Rust 1.98.1,
 GCC 14.2 and QEMU user mode 10.0.13. The release profile uses size
 optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
-[proof scope and timings](verification.md).
+[proof scope](verification.md).
+
+## Round 7 verification
+
+Lean checked 172 explicit theorem declarations, including private helper
+lemmas. The breakdown is 117 core, planning and shared results, 17 x86-64
+and 38 AArch64. The [scope report](verification.md) distinguishes
+instruction semantics, extracted code and frame transfer checks.
+Both dispatcher objects matched the Lean tables. The linked instruction
+tests matched at the observation points after 19 x86-64 and 28 AArch64 steps.
+
+Compared with the release library saved before the ELF policy move at
+`aba88ae`, the median hit times in ns were as follows. The same executable
+loaded each library in alternating order, with five processes per build
+and path on CPU 0. Each process reported a median of five million-call samples.
+
+| Path | Entry | Return | Override |
+| --- | ---: | ---: | ---: |
+| Inline, before | 103.11 | 212.26 | 102.87 |
+| Inline, after | 103.09 | 211.95 | 103.16 |
+| GOT, before | 102.99 | 212.20 | 102.92 |
+| GOT, after | 102.86 | 212.06 | 102.84 |
+
+The largest increase was 0.29 ns for inline override. These measurements
+on a shared machine cannot establish an absence of regressions.
 
 ## Round 6 verification and performance
-
-All 27 Kani harnesses passed with unwinding assertions enabled. Lean checked
-55 theorems in the extraction proof modules and 25 standalone theorems, 80
-total. The axiom audit of all 80 found only `propext`, `Classical.choice`
-and `Quot.sound`. The production split is 1,470 safe core lines (51.60%)
-and 1,379 outside the core (48.40%), for 2,849 total. See the file counts
-below and the [precise proof scope](verification.md).
 
 The CMake project enables C only. The C11 header, tests, example and
 benchmark drivers need no C++ compiler. The release shared objects list
@@ -153,10 +170,10 @@ without establishing native arm64 performance or hardware race freedom.
 
 | Product | Bytes |
 | --- | ---: |
-| Stripped x86_64 shared library | 27248 |
-| Stripped AArch64 shared library | 18488 |
-| x86_64 static archive | 4486316 |
-| AArch64 static archive | 4701070 |
+| Stripped x86_64 shared library | 27200 |
+| Stripped AArch64 shared library | 18472 |
+| x86_64 static archive | 4486268 |
+| AArch64 static archive | 4701062 |
 | Stripped measurement DSO retaining Gum and benchmark code | 10570016 |
 | Gum devkit static archive | 87567514 |
 | Initial-exec TLS per thread, x86_64 / AArch64 | 4288 / 1552 |
@@ -165,17 +182,17 @@ Archives include unused members. Each retained callback site uses a code
 page and a metadata page. Production counts include comments and blank lines.
 
 ```sh
-git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xargs wc -l
+git ls-files 'core/src/*.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xargs wc -l
 ```
 
 | File | Lines |
 | --- | ---: |
 | core/src/aarch64.rs | 89 |
-| core/src/elf.rs | 132 |
+| core/src/elf.rs | 172 |
 | core/src/got.rs | 47 |
 | core/src/hotpatch.rs | 14 |
 | core/src/layout.rs | 82 |
-| core/src/lib.rs | 54 |
+| core/src/lib.rs | 52 |
 | core/src/lifecycle.rs | 42 |
 | core/src/maps.rs | 78 |
 | core/src/patch.rs | 208 |
@@ -185,10 +202,10 @@ git ls-files 'core/src/*.rs' ':!core/src/proofs.rs' 'ffi/src/*' ffi/build.rs inc
 | core/src/validator.rs | 95 |
 | core/src/x86.rs | 424 |
 | ffi/src/aarch64.S | 179 |
-| ffi/src/got.rs | 133 |
+| ffi/src/got.rs | 118 |
 | ffi/src/lib.rs | 644 |
 | ffi/src/linux.rs | 136 |
 | ffi/src/x86_64.S | 209 |
 | ffi/build.rs | 22 |
 | include/inline_hook.h | 56 |
-| total | 2849 |
+| total | 2872 |

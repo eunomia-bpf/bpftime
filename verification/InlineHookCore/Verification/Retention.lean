@@ -1,3 +1,4 @@
+namespace Retention
 -- A mathematical specification of the Rust retention and reservation boundary.
 -- This file is not generated from Rust and does not prove assembly behavior.
 inductive State where

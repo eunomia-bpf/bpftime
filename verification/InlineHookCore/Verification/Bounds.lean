@@ -1,4 +1,5 @@
 import Std
+namespace Bounds
 
 -- Segment offsets after checked subtraction and checked addition.
 def window (size start len : Nat) : Prop :=

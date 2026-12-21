@@ -706,6 +706,103 @@ def elf.headers
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         (Std.Usize × Std.U16) (core.convert.From.Blanket Error) residual
 
+/-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::address]:
+    Source: 'core/src/elf.rs', lines 147:4-151:5
+    Visibility: public -/
+def elf.Phdr.address
+  (self : elf.Phdr) (base : Std.Usize) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  let i ← lift (UScalar.cast .Usize self.vaddr)
+  let o ← core.num.Usize.checked_add base i
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i1 ← lift (UScalar.cast .Usize self.memsz)
+    let o1 ← core.num.Usize.checked_add val i1
+    let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.option.Option.Some val)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+        Std.Usize residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      Std.Usize residual
+
+/-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::metadata]:
+    Source: 'core/src/elf.rs', lines 153:4-155:5
+    Visibility: public -/
+def elf.Phdr.metadata (self : elf.Phdr) : RustM Bool := do
+  if self.kind = 1#u32
+  then
+    let i ← lift (self.flags &&& 6#u32)
+    if i = 4#u32
+    then ok true
+    else ok (self.kind = 1685382482#u32)
+  else ok (self.kind = 1685382482#u32)
+
+/-- [inline_hook_core::got::contains]:
+    Source: 'core/src/got.rs', lines 17:0-25:1
+    Visibility: public -/
+def got.contains
+  (start : Std.U64) (size : Std.U64) (ptr : Std.U64) : RustM Bool := do
+  let o ← core.num.U64.checked_add start size
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some «end» =>
+    let o1 ← core.num.U64.checked_add ptr 8#u64
+    match o1 with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some last =>
+      if start <= ptr
+      then ok (last <= «end»)
+      else ok false
+
+/-- [inline_hook_core::elf::{inline_hook_core::elf::Phdr}::readable_slot]:
+    Source: 'core/src/elf.rs', lines 156:4-164:5
+    Visibility: public -/
+def elf.Phdr.readable_slot
+  (self : elf.Phdr) (base : Std.Usize) (slot : Std.U64) : RustM Bool := do
+  if self.kind != 1#u32
+  then ok false
+  else
+    let i ← lift (self.flags &&& 4#u32)
+    if i = 0#u32
+    then ok false
+    else
+      let i1 ← lift (UScalar.cast .U64 base)
+      let o ← core.num.U64.checked_add i1 self.vaddr
+      match o with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some «at» => got.contains «at» self.memsz slot
+
+/-- [inline_hook_core::elf::table_size]:
+    Source: 'core/src/elf.rs', lines 167:0-169:1 -/
+def elf.table_size (size : Std.Usize) : RustM Bool := do
+  let i ← size % 24#usize
+  if i = 0#usize
+  then let i1 ← 24#usize * 1048576#usize
+       ok (size <= i1)
+  else ok false
+
+/-- [inline_hook_core::elf::pointer_kind]:
+    Source: 'core/src/elf.rs', lines 170:0-172:1 -/
+def elf.pointer_kind (machine : Std.U16) (kind : Std.U32) : RustM Bool := do
+  match machine with
+  | 62#uscalar =>
+    match kind with
+    | 6#uscalar => ok true
+    | 7#uscalar => ok true
+    | _ => ok false
+  | 183#uscalar =>
+    match kind with
+    | 1025#uscalar => ok true
+    | 1026#uscalar => ok true
+    | _ => ok false
+  | _ => ok false
+
 /-- [inline_hook_core::got::symbol]:
     Source: 'core/src/got.rs', lines 3:0-9:1
     Visibility: public -/
@@ -746,23 +843,6 @@ def got.slot
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       Std.U64 (core.convert.From.Blanket Error) residual
-
-/-- [inline_hook_core::got::contains]:
-    Source: 'core/src/got.rs', lines 17:0-25:1
-    Visibility: public -/
-def got.contains
-  (start : Std.U64) (size : Std.U64) (ptr : Std.U64) : RustM Bool := do
-  let o ← core.num.U64.checked_add start size
-  match o with
-  | core.option.Option.None => ok false
-  | core.option.Option.Some «end» =>
-    let o1 ← core.num.U64.checked_add ptr 8#u64
-    match o1 with
-    | core.option.Option.None => ok false
-    | core.option.Option.Some last =>
-      if start <= ptr
-      then ok (last <= «end»)
-      else ok false
 
 /-- [inline_hook_core::got::exchange]:
     Source: 'core/src/got.rs', lines 26:0-32:1

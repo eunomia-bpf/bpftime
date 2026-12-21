@@ -48,7 +48,5 @@ pub mod hotpatch;
 pub mod layout;
 pub mod maps;
 pub mod patch;
-#[cfg(kani)]
-mod proofs;
 pub mod registry;
 pub mod thunk;

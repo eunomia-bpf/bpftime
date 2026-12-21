@@ -86,6 +86,19 @@ def elf.headers.closure_1 := Unit
 @[reducible]
 def elf.headers.closure := Unit
 
+/-- [inline_hook_core::elf::Phdr]
+    Source: 'core/src/elf.rs', lines 136:0-145:1
+    Visibility: public -/
+structure elf.Phdr where
+  kind : Std.U32
+  flags : Std.U32
+  offset : Std.U64
+  vaddr : Std.U64
+  paddr : Std.U64
+  filesz : Std.U64
+  memsz : Std.U64
+  align : Std.U64
+
 /-- [inline_hook_core::x86::Relative]
     Source: 'core/src/x86.rs', lines 6:0-12:1
     Visibility: public -/

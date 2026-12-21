@@ -15,3 +15,7 @@ subDir = "backends/lean"
 name = "hax"
 git = "https://github.com/cryspen/hax-lean"
 rev = "v0.3.46"
+
+[[lean_exe]]
+name = "isa-check"
+root = "InlineHookCore.Isa.Check"

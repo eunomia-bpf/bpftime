@@ -96,13 +96,13 @@ mod loaded {
                 if size == 0 {
                     continue;
                 }
-                if size % 24 != 0 || size > 24 * 1048576 {
+                if !table_size(size) {
                     return Err(Error::Capacity);
                 }
                 for r in self.read(address, size)?.as_chunks::<24>().0 {
                     let info = u64at(r, 8)?;
                     let kind = info as u32;
-                    if !matches!((self.machine, kind), (62, 6 | 7) | (183, 1025 | 1026)) {
+                    if !pointer_kind(self.machine, kind) {
                         continue;
                     }
                     let index = info >> 32;
@@ -129,4 +129,44 @@ pub fn headers(h: &[u8]) -> Result<(usize, u16)> {
         return Err(Error::Capacity);
     }
     Ok((offset, count))
+}
+
+/// Native ELF64 program headers. Only the loader adapter constructs the slice.
+#[repr(C)]
+pub struct Phdr {
+    pub kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    paddr: u64,
+    filesz: u64,
+    pub memsz: u64,
+    align: u64,
+}
+impl Phdr {
+    pub fn address(&self, base: usize) -> Option<usize> {
+        let at = base.checked_add(self.vaddr as usize)?;
+        at.checked_add(self.memsz as usize)?;
+        Some(at)
+    }
+    /// Borrow only read-only loads and the region protected after relocation.
+    pub fn metadata(&self) -> bool {
+        (self.kind == 1 && self.flags & 6 == 4) || self.kind == 0x6474e552
+    }
+    pub fn readable_slot(&self, base: usize, slot: u64) -> bool {
+        if self.kind != 1 || self.flags & 4 == 0 {
+            return false;
+        }
+        match (base as u64).checked_add(self.vaddr) {
+            Some(at) => crate::got::contains(at, self.memsz, slot),
+            None => false,
+        }
+    }
+}
+#[allow(clippy::manual_is_multiple_of)] // Keep the remainder operation visible during extraction.
+fn table_size(size: usize) -> bool {
+    size % 24 == 0 && size <= 24 * 1048576
+}
+fn pointer_kind(machine: u16, kind: u32) -> bool {
+    matches!((machine, kind), (62, 6 | 7) | (183, 1025 | 1026))
 }

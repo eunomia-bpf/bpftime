@@ -132,4 +132,95 @@ theorem hotpatch (pc : Addr) :
     pair.extractLsb' 0 8 = 0xeb ∧
       pc + 2 + (pair.extractLsb' 8 8).signExtend 64 = pc - 5 := by bv_decide
 
+theorem signed26 (x : Word) :
+    ((((x &&& 67108863).zeroExtend 64) <<< 38).sshiftRight 38 <<< 2) =
+      branchOffset x 26 0 := by unfold branchOffset; by_bits
+
+theorem extend28 (x : Addr) : (x.setWidth 28).signExtend 64 = (x.signExtend 28).signExtend 64 := by
+  by_bits
+
+theorem scale28 (x : Addr) :
+    ((x <<< (64 - 26 - 2)).sshiftRight (64 - 26)) <<< 2 =
+      (x.setWidth 28).signExtend 64 &&& ~~~(3 : Addr) := by by_bits
+
+theorem branch_field (w : Word) (p d : Addr) (h : fits d 26 2) :
+    let z := (w &&& ~~~(67108863 : Word)) ||| (((d.sshiftRight 2).signExtend 32 <<< 0) &&& 67108863)
+    p + branchOffset z 26 0 = p + d ∧ z &&& 0xfc000000 = w &&& 0xfc000000 := by
+  dsimp only
+  constructor
+  · apply congrArg (fun x => p + x)
+    unfold branchOffset
+    unfold fits at h
+    exact Eq.trans (by by_bits) h
+  · by_bits
+
+theorem signed19 (x : Word) :
+    (((((x &&& 16777184) >>> 5).zeroExtend 64) <<< 45).sshiftRight 45 <<< 2) =
+      branchOffset x 19 5 := by unfold branchOffset; by_bits
+
+theorem extend21 (x : Addr) : (x.setWidth 21).signExtend 64 = (x.signExtend 21).signExtend 64 := by
+  by_bits
+
+theorem scale21 (x : Addr) :
+    ((x <<< (64 - 19 - 2)).sshiftRight (64 - 19)) <<< 2 =
+      (x.setWidth 21).signExtend 64 &&& ~~~(3 : Addr) := by by_bits
+
+theorem field19 (w : Word) (p d : Addr) (h : fits d 19 2) :
+    let z := (w &&& ~~~(16777184 : Word)) ||| (((d.sshiftRight 2).signExtend 32 <<< 5) &&& 16777184)
+    p + branchOffset z 19 5 = p + d ∧ z &&& 0xff00001f = w &&& 0xff00001f := by
+  dsimp only
+  constructor
+  · apply congrArg (fun x => p + x)
+    unfold branchOffset
+    unfold fits at h
+    exact Eq.trans (by by_bits) h
+  · by_bits
+
+theorem signed14 (x : Word) :
+    (((((x &&& 524256) >>> 5).zeroExtend 64) <<< 50).sshiftRight 50 <<< 2) =
+      branchOffset x 14 5 := by unfold branchOffset; by_bits
+
+theorem extend16 (x : Addr) : (x.setWidth 16).signExtend 64 = (x.signExtend 16).signExtend 64 := by
+  by_bits
+
+theorem scale16 (x : Addr) :
+    ((x <<< (64 - 14 - 2)).sshiftRight (64 - 14)) <<< 2 =
+      (x.setWidth 16).signExtend 64 &&& ~~~(3 : Addr) := by by_bits
+
+theorem field14 (w : Word) (p d : Addr) (h : fits d 14 2) :
+    let z := (w &&& ~~~(524256 : Word)) ||| (((d.sshiftRight 2).signExtend 32 <<< 5) &&& 524256)
+    p + branchOffset z 14 5 = p + d ∧ z &&& 0xfff8001f = w &&& 0xfff8001f := by
+  dsimp only
+  constructor
+  · apply congrArg (fun x => p + x)
+    unfold branchOffset
+    unfold fits at h
+    exact Eq.trans (by by_bits) h
+  · by_bits
+
+
+
+theorem split_sign (x : Word) :
+    ((((((x >>> 5) &&& 524287) <<< 2 ||| ((x >>> 29) &&& 3)).zeroExtend 64) <<< 43).sshiftRight 43) =
+      unpack21 x := by unfold unpack21; by_bits
+
+theorem address_field (w : Word) (d : Addr) :
+    ((w &&& ~~~(0x60ffffe0 : Word)) ||| ((d.signExtend 32 &&& 3) <<< 29) |||
+      (((d.signExtend 32 >>> 2) &&& 524287) <<< 5)) = pack21 w d := by
+  unfold pack21
+  by_bits
+
+theorem extend_signed21 (x : Addr) :
+    (x.signExtend 21).signExtend 64 = ((x <<< 43).sshiftRight 43) := by by_bits
+
+theorem page_units (pc d : Addr) :
+    (((pc &&& ~~~(4095 : Addr)) + (d <<< 12)) >>> 12) <<< 12 =
+      (pc &&& ~~~(4095 : Addr)) + (d <<< 12) := by
+  have align : (pc &&& ~~~(4095 : Addr)) = (pc >>> 12) <<< 12 := by by_bits
+  have add (a b : Addr) : (a <<< 12) + (b <<< 12) = (a+b) <<< 12 := by
+    simp only [BitVec.shiftLeft_eq_mul_twoPow,BitVec.add_mul]
+  rw [align,add]
+  generalize (pc >>> 12) + d = x
+  by_bits
+
 end Relocation

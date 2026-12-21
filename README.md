@@ -97,22 +97,22 @@ for register mapping, recovery, fork and signal requirements.
 
 | Check | Result |
 | --- | --- |
-| Kani | 27/27 bounded core MIR harnesses passed |
-| Lean 4 | 80 theorems, including 55 over the extraction and 25 standalone |
+| Lean 4 | 172 theorem declarations and a package-wide dependency audit |
+| Dispatch text | 247 x86-64 bytes and 93 AArch64 words checked against assembled objects |
+| Instruction tests | Native x86-64 and QEMU AArch64 compared with the Lean evaluators |
 | Release linkage | Panic sentinel absent, seven exports on each target |
 | Core tests | 12 native and 10 emulated tests passed, 3,757,646 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,849 lines including assembly, build script and header |
+| Production size | 2,872 lines including assembly, build script and header |
 
-The formally checked core accounts for 1,470 lines (51.60%). The remaining
-1,379 lines (48.40%) comprise 913 lines of ABI Rust, 388 of assembly, 22 of
+The safe Rust core accounts for 1,508 lines (52.51%). The remaining
+1,364 lines (47.49%) comprise 898 lines of ABI Rust, 388 of assembly, 22 of
 build script and 56 of C declarations and comments. This split measures the
 code boundary. Individual proofs establish specific properties within it.
 
-[Verification scope](docs/verification.md) lists the extracted functions, proved
-properties and separate mathematical specifications. The assembly, unsafe ABI and full concurrent
-execution remain outside the proofs. Upstream workload validation and native
-arm64 performance measurements remain open.
+[Verification scope](docs/verification.md) describes the extracted functions,
+proved properties and dispatcher checks. Full instruction coverage, callback
+behavior, concurrent execution and native Arm latency remain open.
 
 ### Pinned x86_64 latency
 
