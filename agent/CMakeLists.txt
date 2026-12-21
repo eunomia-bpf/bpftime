@@ -106,70 +106,54 @@ if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND TARGET bpftime_kernel_user_map_impl)
   target_link_libraries(bpftime-agent PRIVATE bpftime_kernel_user_map_impl)
 endif()
 
-# Agent integration tests. The dlopen/uprobe cases instantiate the frida
-# attach backend, whose compile definition and link dependency are guarded.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_executable(bpftime-agent-dlopen-helper
-    test/assets/agent_dlopen_helper.c)
-  target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
-  # Finds the target library next to it by bare name, as many plugins do.
-  set_target_properties(bpftime-agent-dlopen-helper PROPERTIES
-    BUILD_RPATH "$ORIGIN")
-  add_library(bpftime-agent-dlopen-target SHARED
-    test/assets/agent_dlopen_target.c)
-  set_property(TARGET bpftime-agent-dlopen-target PROPERTY
-    POSITION_INDEPENDENT_CODE ON)
-
-  if(TARGET bpftime_text_segment_transformer AND
-     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    add_executable(bpftime-transformer-pthread-key-helper
-      test/assets/transformer_pthread_key_helper.c)
-    target_link_libraries(bpftime-transformer-pthread-key-helper PRIVATE pthread)
-    set(_agent_transformer_expr "$<TARGET_FILE:bpftime_text_segment_transformer>")
-    set(_transformer_pthread_helper_expr "$<TARGET_FILE:bpftime-transformer-pthread-key-helper>")
+  # Give the test process its own runtime without exporting private symbols
+  # from the preload library or duplicating the native link list in Rust.
+  add_library(bpftime_test_runtime SHARED agent.version)
+  set_target_properties(bpftime_test_runtime PROPERTIES LINKER_LANGUAGE CXX)
+  target_link_libraries(bpftime_test_runtime PRIVATE runtime)
+  target_link_options(bpftime_test_runtime PRIVATE -Wl,-u,bpftime_initialize_global_shm)
+  set(features preload)
+  set(fixtures bpftime-agent bpftime_test_runtime)
+  if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
+    set(features uprobes)
+    target_link_libraries(bpftime_test_runtime PRIVATE bpftime_frida_uprobe_attach_impl)
+    target_link_options(bpftime_test_runtime PRIVATE -Wl,-u,bpftime_frida_uprobe_register)
+    add_executable(bpftime-agent-dlopen-helper test/assets/agent_dlopen_helper.c)
+    target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
+    set_target_properties(bpftime-agent-dlopen-helper PROPERTIES BUILD_RPATH "$ORIGIN")
+    add_library(bpftime-agent-dlopen-target SHARED test/assets/agent_dlopen_target.c)
+    list(APPEND fixtures bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
+    set(paths HELPER=$<TARGET_FILE:bpftime-agent-dlopen-helper>
+              TARGET_LIB=$<TARGET_FILE:bpftime-agent-dlopen-target>)
+    if(TARGET bpftime_text_segment_transformer AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      add_executable(bpftime-transformer-pthread-key-helper test/assets/transformer_pthread_key_helper.c)
+      target_link_libraries(bpftime-transformer-pthread-key-helper PRIVATE pthread)
+      list(APPEND fixtures bpftime_text_segment_transformer bpftime-transformer-pthread-key-helper)
+      list(APPEND paths TRANSFORMER=$<TARGET_FILE:bpftime_text_segment_transformer>
+                        PTHREAD_HELPER=$<TARGET_FILE:bpftime-transformer-pthread-key-helper>)
+    endif()
   endif()
 
-  add_executable(bpftime_agent_tests
-    test/test_agent_dlopen_uprobe.cpp test/test_process_filter.cpp)
-  # Keep the in-process probe function large enough for Frida in Release.
-  target_compile_options(bpftime_agent_tests PRIVATE -O0)
-  if(BPFTIME_LLVM_JIT)
-    target_link_options(bpftime_agent_tests PRIVATE -Wl,--export-dynamic)
+  set(filter process_filter)
+  if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+    # The emulated shell would execute on the build host.
+    set(filter process_filter_keeps_syscall_hook)
   endif()
-
-  # Match the closure of the former combined runtime test binary: the
-  # always-built Linux attach impls complete the static/LLVM link closure.
-  target_link_libraries(bpftime_agent_tests PRIVATE
-    runtime bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl
-    Catch2::Catch2WithMain ${CMAKE_DL_LIBS})
-  if(BPFTIME_ENABLE_FRIDA)
-    target_compile_definitions(bpftime_agent_tests PRIVATE
-      BPFTIME_HAVE_FRIDA_ATTACH=1)
-    target_link_libraries(bpftime_agent_tests PRIVATE
-      bpftime_frida_uprobe_attach_impl)
+  set(test_libs $<TARGET_FILE_DIR:bpftime_test_runtime>)
+  set(test_flags "-Lnative=${test_libs} -C linker=${CMAKE_C_COMPILER} -C link-arg=-Wl,-rpath,${test_libs}")
+  if(CMAKE_SYSROOT)
+    string(APPEND test_flags " -C link-arg=--sysroot=${CMAKE_SYSROOT}")
   endif()
-  if(TARGET bpftime-verifier)
-    target_link_libraries(bpftime_agent_tests PRIVATE bpftime-verifier)
-  endif()
-  if(TARGET bpftime_trap_uprobe_attach_impl)
-    target_link_libraries(bpftime_agent_tests PRIVATE
-      bpftime_trap_uprobe_attach_impl)
-  endif()
-  # The frida target keeps its own include tree PRIVATE, so the test that
-  # includes frida headers directly names it; runtime and the trap target
-  # propagate their include trees as PUBLIC usage requirements.
-  target_include_directories(bpftime_agent_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test
-    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR}
-    "${CMAKE_SOURCE_DIR}/third_party/libbpf/include")
-  add_dependencies(bpftime_agent_tests
-    bpftime-agent bpftime-agent-dlopen-helper bpftime-agent-dlopen-target)
-  if(TARGET bpftime_text_segment_transformer AND
-     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    add_dependencies(bpftime_agent_tests bpftime_text_segment_transformer
-      bpftime-transformer-pthread-key-helper)
-  endif()
-  file(GENERATE
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shm_allocation_test_paths.hpp"
-    CONTENT "#define BPFTIME_AGENT_TRANSFORMER_LIBRARY \"${_agent_transformer_expr}\"\n#define BPFTIME_TRANSFORMER_PTHREAD_HELPER \"${_transformer_pthread_helper_expr}\"\n#define BPFTIME_AGENT_LIBRARY \"$<TARGET_FILE:bpftime-agent>\"\n#define BPFTIME_AGENT_DLOPEN_HELPER \"$<TARGET_FILE:bpftime-agent-dlopen-helper>\"\n#define BPFTIME_AGENT_DLOPEN_TARGET_LIB \"$<TARGET_FILE:bpftime-agent-dlopen-target>\"\n")
-  add_test(NAME bpftime_agent_tests COMMAND bpftime_agent_tests)
+  set(test_command ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+      PRELOAD=$<TARGET_FILE:bpftime-agent> ${paths}
+      "RUSTFLAGS=${test_flags}"
+      ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_agent
+      --target-dir ${dir} --features ${features})
+  add_custom_target(bpftime_agent_tests ALL COMMAND ${test_command} --no-run
+                    DEPENDS ${fixtures} VERBATIM)
+  add_test(NAME bpftime_agent_tests COMMAND ${test_command} -- --test-threads=1)
+  add_custom_target(bpftime_process_filter_tests
+                    COMMAND ${test_command} --test preload ${filter} -- --test-threads=1
+                    DEPENDS ${fixtures} VERBATIM)
 endif()

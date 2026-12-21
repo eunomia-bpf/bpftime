@@ -15,12 +15,9 @@ typedef int (*target_fn_t)(int);
 
 int main(int argc, char **argv)
 {
-	if (argc != 3)
+	if (argc != 2)
 		return 64;
 	const char *lib_path = argv[1];
-	int pipe_fd = atoi(argv[2]);
-	if (pipe_fd <= 0)
-		return 65;
 	alarm(30);
 	/* Even with a uprobe registered in SHM before exec, the unmapped DSO must
 	 * not be force-loaded into /proc/self/maps at startup. */
@@ -40,7 +37,7 @@ int main(int argc, char **argv)
 
 	target_fn_t fn = NULL;
 	char step = 0;
-	while (read(pipe_fd, &step, 1) == 1 && step != 'q') {
+	while (read(STDIN_FILENO, &step, 1) == 1 && step != 'q') {
 		if (step == 'u') {
 			const char *used = getenv("BPFTIME_USED");
 			puts(used ? used : "unset");
