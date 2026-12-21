@@ -1993,3 +1993,7 @@ void nv_attach_impl::start_late_bootstrap_async()
 }
 
 } // namespace bpftime::attach
+
+extern "C" const auto bpftime_cuda_factory =
+	backend<nv_attach_impl, nv_attach_private_data, ATTACH_CUDA_PROBE,
+		ATTACH_CUDA_RETPROBE>;

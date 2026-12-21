@@ -3,6 +3,13 @@ set(entry bpftime_trace_dispatch)
 set(sources ../src/syscall_trace.rs ../src/syscall_table.rs ../src/syscall_ffi.rs
     ../../cmake/generate_syscall_id_table.sh)
 include(../uprobe.cmake)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_custom_command(OUTPUT ${dir}/syscall-trace.o APPEND
+        COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trace_*
+            --keep-global-symbol=_bpftime__* --keep-global-symbol=global_syscall_trace_attach_impl
+            --keep-global-symbol=global_orig_syscall --keep-global-symbol=install_syscall_hook
+            --keep-global-symbol=syscall_callback ${dir}/syscall-trace.o)
+endif()
 
 add_library(bpftime_syscall_trace_attach_impl STATIC ${dir}/syscall-trace.o)
 set_property(TARGET bpftime_syscall_trace_attach_impl PROPERTY LINKER_LANGUAGE CXX)

@@ -1292,3 +1292,7 @@ extern "C" uint64_t bpftime::attach::trap::bpftime_trap_get_retval(
 	}
 	return tl_slot->return_value;
 }
+
+extern "C" const auto bpftime_uprobe_factory =
+	backend<trap_attach_impl, uprobe_attach_private_data, ATTACH_UPROBE,
+		ATTACH_URETPROBE, ATTACH_UPROBE_OVERRIDE, ATTACH_UREPLACE>;

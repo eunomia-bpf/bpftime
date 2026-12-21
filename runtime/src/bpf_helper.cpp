@@ -145,11 +145,12 @@ scoped_test_run_prog_cache::~scoped_test_run_prog_cache()
 // Helpers are noexcept, so they reach the attach context through this weak
 // boundary: a process without an agent or syscall server links only this
 // fallback, and the helper sees nullptr instead.
+std::atomic<bpftime::bpf_attach_ctx *> bpftime_preload_ctx{};
 bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept;
 __attribute__((weak)) bpftime::bpf_attach_ctx *
 try_get_global_attach_ctx() noexcept
 {
-	return nullptr;
+	return bpftime_preload_ctx.load(std::memory_order_acquire);
 }
 
 extern "C" {
@@ -1324,6 +1325,40 @@ void bpftime_set_runtime_config(runtime_config &&cfg)
 {
 	session.set_runtime_config(std::move(cfg));
 }
+extern "C" {
+const BootstrapConfig *agent_config()
+{
+	return &get_agent_bootstrap_config();
+}
+
+bool read_agent_epoch(uint64_t *epoch)
+{
+	*epoch = session.read_epoch_seq();
+	return *epoch != BPFTIME_EPOCH_SEQ_MISSING;
+}
+
+bool bpftime_agent_pid(int pid, bool add)
+{
+	return add ? session.add_pid_into_alive_agent_set(pid) :
+		     session.remove_pid_from_alive_agent_set(pid);
+}
+
+int bpftime_with_shm_lock(int (*apply)(const char *), const char *data)
+{
+	shm_lifecycle_lock lock(get_global_shm_name(), true);
+	return lock.owns_lock() ? apply(data) : -EAGAIN;
+}
+
+const char *bpftime_shm_open() noexcept
+{
+	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (!bpftime_global_shm_is_initialized()) {
+		return nullptr;
+	}
+	return bpftime_get_runtime_config().get_logger_output_path();
+}
+}
+
 extern "C" bool bpftime_host_init(int mode) noexcept
 {
 	reload_agent_bootstrap_config_from_env();

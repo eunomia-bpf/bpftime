@@ -1,18 +1,70 @@
-add_library(bpftime-agent SHARED
-  agent.cpp
-  dlopen.c
-  "$<$<PLATFORM_ID:Linux>:ipc.c>"
-)
-
-set(AGENT_DEPS spdlog::spdlog)
-if(BPFTIME_ENABLE_FRIDA)
-  list(APPEND AGENT_DEPS FridaGum bpftime_frida_uprobe_attach_impl)
+get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
+get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
+if(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
+  list(APPEND cargo_args --features uprobe)
 endif()
-add_dependencies(bpftime-agent ${AGENT_DEPS})
+if(BPFTIME_ENABLE_CUDA_ATTACH)
+  list(APPEND cargo_args --features cuda)
+elseif(BPFTIME_ENABLE_ROCM_ATTACH)
+  list(APPEND cargo_args --features rocm)
+endif()
+set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
+set(raw_archive ${dir}/${triple}/release/libbpftime_agent.a)
+set(archive ${dir}/libbpftime_agent.a)
+set(obj ${dir}/agent.o)
 
-set_target_properties(bpftime-agent PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
+# Resolve compiler builtins within this archive before linking other Rust
+# backends. Keep only the loader entry points and the C shim's imports.
+set(exports bpftime_agent_main bpftime_agent_control injected_with_frida
+    start_preload session_idle active_here update_session)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND exports _bpftime__setup_syscall_trace_callback)
+endif()
+if(BPFTIME_ENABLE_CUDA_ATTACH)
+  list(APPEND exports __cudaRegisterFatBinary)
+elseif(BPFTIME_ENABLE_ROCM_ATTACH)
+  list(APPEND exports rocprofiler_configure)
+endif()
+
+if(APPLE)
+  set(arch ${CMAKE_OSX_ARCHITECTURES})
+  if(NOT arch)
+    set(arch ${CMAKE_SYSTEM_PROCESSOR})
+  endif()
+  foreach(symbol IN LISTS exports)
+    list(APPEND keep -exported_symbol _${symbol})
+  endforeach()
+  set(localize COMMAND ${CMAKE_LINKER} -r -arch ${arch} -u _bpftime_agent_main
+               ${keep} -o ${obj} ${raw_archive})
+else()
+  foreach(symbol IN LISTS exports)
+    list(APPEND keep --keep-global-symbol=${symbol})
+  endforeach()
+  set(localize COMMAND ${CMAKE_LINKER} -r -u bpftime_agent_main -o ${obj} ${raw_archive}
+               COMMAND ${CMAKE_OBJCOPY} ${keep} ${obj})
+endif()
+
+add_custom_command(OUTPUT ${archive}
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO_EXECUTABLE} build --release --offline ${cargo_args} --target-dir ${dir}
+  ${localize}
+  COMMAND ${CMAKE_AR} rcs ${archive} ${obj}
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  DEPENDS Cargo.toml src/lib.rs src/session.rs
+  VERBATIM)
+add_library(bpftime-agent SHARED dlopen.c
+  "$<$<PLATFORM_ID:Linux>:ipc.c>" ${archive})
+target_link_libraries(bpftime-agent PRIVATE ${archive})
+
+set_target_properties(bpftime-agent PROPERTIES LINKER_LANGUAGE CXX LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 
 if(UNIX AND NOT APPLE)
+  if(NOT BPFTIME_ENABLE_CUDA_ATTACH AND NOT BPFTIME_ENABLE_ROCM_ATTACH)
+    target_link_options(bpftime-agent PRIVATE LINKER:--gc-sections)
+    # Keep the local factory even when its only call is inlined into ebpf_create.
+    if(TARGET bpftime_ubpf_vm)
+      target_link_options(bpftime-agent PRIVATE LINKER:--undefined=create_ubpf_vm_instance)
+    endif()
+  endif()
   target_link_options(bpftime-agent PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 endif()
 
@@ -21,63 +73,23 @@ if(${TEST_LCOV})
   target_link_options(bpftime-agent PRIVATE -fprofile-arcs)
 endif()
 
-if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  add_dependencies(bpftime-agent bpftime_llvm_vm llvmbpf_vm bpftime_vm)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_nv_attach_impl>" "$<TARGET_FILE:bpftime_llvm_vm>" "$<TARGET_FILE:bpftime_vm>" "$<TARGET_FILE:llvmbpf_vm>" "-Wl,--no-whole-archive")
-  target_link_libraries(bpftime-agent PUBLIC bpftime_nv_attach_impl)
-  target_include_directories(bpftime-agent PUBLIC ${NV_ATTACH_IMPL_INCLUDE})
-  list(APPEND EXTRA_LINK_LIBS bpftime_llvm_vm
-    bpftime_vm
-    llvmbpf_vm)
+if(BPFTIME_ENABLE_CUDA_ATTACH)
+  target_link_options(bpftime-agent PRIVATE -Wl,--whole-archive
+    "$<TARGET_FILE:bpftime_nv_attach_impl>" -Wl,--no-whole-archive)
+  target_link_libraries(bpftime-agent PRIVATE bpftime_nv_attach_impl)
+elseif(BPFTIME_ENABLE_ROCM_ATTACH)
+  target_link_libraries(bpftime-agent PRIVATE bpftime_rocm_attach_impl)
+  target_link_options(bpftime-agent PRIVATE -Wl,-z,defs -Wl,-z,start-stop-visibility=hidden)
 endif()
 
-if(${BPFTIME_ENABLE_ROCM_ATTACH})
-  target_link_libraries(bpftime-agent PUBLIC bpftime_rocm_attach_impl)
-  target_include_directories(bpftime-agent PUBLIC ${ROCM_ATTACH_IMPL_INCLUDE})
-  # Diagnose missing static Luthier/LLVM dependencies during the link, rather
-  # than deferring them until the agent is loaded into an application.
-  # Also hide linker-generated Luthier section boundaries from other DSOs.
-  target_link_options(bpftime-agent PRIVATE -Wl,-z,defs
-    -Wl,-z,start-stop-visibility=hidden)
-endif()
-
-# Include directories
-target_include_directories(bpftime-agent
-  PRIVATE
-  ../runtime/include
-  ../third_party/
-  ${SPDLOG_INCLUDE}
-)
-if(BPFTIME_ENABLE_FRIDA)
-  target_include_directories(bpftime-agent PRIVATE
-    ${FRIDA_GUM_INSTALL_DIR}
-    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE}
-  )
-endif()
-
-# GNU defaults; Darwin folds pthread/dl into libSystem and uses -export_dynamic.
-set(AGENT_PLATFORM_LIBS -lpthread -lm -ldl)
-set(AGENT_EXPORT_DYNAMIC -Wl,-export-dynamic)
+target_link_libraries(bpftime-agent PRIVATE runtime ${CMAKE_DL_LIBS} m
+  bpftime_attach_factories
+  $<TARGET_NAME_IF_EXISTS:bpftime_trap_uprobe_attach_impl>)
 if(APPLE)
-  set(AGENT_PLATFORM_LIBS -lm)
-  set(AGENT_EXPORT_DYNAMIC -Wl,-export_dynamic)
-endif()
-target_link_libraries(bpftime-agent
-  PUBLIC
-  runtime
-  ${AGENT_PLATFORM_LIBS}
-  spdlog::spdlog
-  ${EXTRA_LINK_LIBS}
-)
-if(BPFTIME_ENABLE_FRIDA)
-  target_link_libraries(bpftime-agent PUBLIC
-    ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
-    bpftime_frida_uprobe_attach_impl
-  )
-  target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
-endif()
-if(TARGET bpftime_syscall_trace_attach_impl)
-  target_link_libraries(bpftime-agent PRIVATE bpftime_syscall_trace_attach_impl)
+  target_link_options(bpftime-agent PRIVATE -Wl,-export_dynamic)
+else()
+  target_link_libraries(bpftime-agent PRIVATE pthread)
+  target_link_options(bpftime-agent PRIVATE -Wl,-export-dynamic)
 endif()
 
 option(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP
@@ -85,14 +97,6 @@ option(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP
 if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND TARGET bpftime_kernel_user_map_impl)
   target_link_libraries(bpftime-agent PRIVATE bpftime_kernel_user_map_impl)
 endif()
-
-if(TARGET bpftime_trap_uprobe_attach_impl)
-  add_dependencies(bpftime-agent bpftime_trap_uprobe_attach_impl)
-  target_include_directories(bpftime-agent PRIVATE ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE})
-  target_link_libraries(bpftime-agent PUBLIC bpftime_trap_uprobe_attach_impl)
-  target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
-endif()
-target_link_options(bpftime-agent PUBLIC "${AGENT_EXPORT_DYNAMIC}")
 
 # Agent integration tests. The dlopen/uprobe cases instantiate the frida
 # attach backend, whose compile definition and link dependency are guarded.
@@ -129,7 +133,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # always-built Linux attach impls complete the static/LLVM link closure.
   target_link_libraries(bpftime_agent_tests PRIVATE
     runtime bpftime_syscall_trace_attach_impl bpftime_perf_event_attach_impl
-    Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
+    Catch2::Catch2WithMain ${CMAKE_DL_LIBS})
   if(BPFTIME_ENABLE_FRIDA)
     target_compile_definitions(bpftime_agent_tests PRIVATE
       BPFTIME_HAVE_FRIDA_ATTACH=1)

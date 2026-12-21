@@ -87,4 +87,7 @@ int rocm_attach_impl::create_attach_with_ebpf_callback(
 	r.active.store(true);
 	return id;
 }
+extern "C" const auto bpftime_rocm_factory =
+	backend<rocm_attach_impl, rocm_attach_private_data,
+		ATTACH_ROCM_PROBE_AND_RETPROBE>;
 } // namespace bpftime::attach

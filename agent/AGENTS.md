@@ -18,4 +18,4 @@ are the binding contract for this directory.
 - Keep the target's stdout/stderr silent unless console output was explicitly
   selected.
 - Build to a low glibc baseline (e.g. 2.17) with `-fvisibility=hidden`, so
-  internal C++/Boost/spdlog/Frida symbols never collide with host symbols.
+  internal C++/Boost/logging/Frida symbols never collide with host symbols.

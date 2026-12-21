@@ -355,7 +355,7 @@ void finalize(void *data) noexcept
 }
 } // namespace
 
-rocprofiler_tool_configure_result_t *
+extern "C" rocprofiler_tool_configure_result_t *
 configure_rocm_profiler(uint32_t version, rocprofiler_client_id_t *client,
 			bool (*initialize_agent)() noexcept,
 			void (*finalize_agent)() noexcept) noexcept

@@ -560,6 +560,65 @@ int bpf_attach_ctx::run(K action, const runtime_config *cfg,
 			rc, std::string_view(pass.errors, pass.used));
 	return rc;
 }
+
+extern "C" {
+bpf_attach_ctx *bpftime_ctx_create() noexcept
+{
+	alignas(bpf_attach_ctx) static unsigned char
+		storage[sizeof(bpf_attach_ctx)];
+	return new (storage) bpf_attach_ctx;
+}
+
+void bpftime_ctx_destroy(bpf_attach_ctx *ctx) noexcept
+{
+	ctx->~bpf_attach_ctx();
+}
+
+attach::base_attach_impl *
+bpftime_ctx_register(bpf_attach_ctx *ctx,
+		     const attach::attach_factory *factory) noexcept
+{
+	if (!ctx || !factory)
+		return nullptr;
+	auto *impl = factory->create(
+		bpftime_get_runtime_config().enable_frida_fuzzy_backtracer);
+	if (!impl)
+		return nullptr;
+	int rc = ctx->register_attach_impl(
+		std::initializer_list<int>(factory->types),
+		std::unique_ptr<attach::base_attach_impl>(impl),
+		[factory](std::string_view spec, int &err) {
+			std::unique_ptr<attach::attach_private_data> p(
+				factory->data());
+			err = p ? p->initialize_from_string(spec) : -ENOMEM;
+			return err < 0 ? nullptr : std::move(p);
+		});
+	return rc < 0 ? nullptr : impl;
+}
+
+int bpftime_ctx_attach(bpf_attach_ctx *ctx, bool late) noexcept
+{
+	if (!ctx)
+		return -EINVAL;
+	attach::attach_callback_suppression_scope suppress;
+	const auto &cfg = bpftime_get_runtime_config();
+	if (late)
+		return ctx->attach_uninstantiated_handlers(cfg);
+	bpftime_set_probe_read_window_config(cfg);
+	return ctx->init_attach_ctx_from_handlers(cfg);
+}
+
+int bpftime_ctx_detach(bpf_attach_ctx *ctx) noexcept
+{
+	if (!ctx)
+		return -EINVAL;
+	attach::attach_callback_suppression_scope suppress;
+	int rc = ctx->destroy_all_attach_links();
+	if (!rc)
+		rc = ctx->destroy_all();
+	return rc;
+}
+}
 } // namespace bpftime
 
 bpftime_attach_ctx *bpftime_attach_ctx_create(void) noexcept
