@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,9 +43,10 @@ int main(int argc, char **argv)
 	while (read(pipe_fd, &step, 1) == 1 && step != 'q') {
 		if (step == 'n') {
 			/* By bare name: found through this program's RUNPATH. */
+			errno = EDOM;
 			void *handle = dlopen(strrchr(lib_path, '/') + 1,
 					      RTLD_NOW | RTLD_LOCAL);
-			if (!handle)
+			if (!handle || errno != EDOM)
 				return 74;
 			fn = (target_fn_t)dlsym(handle,
 						"bpftime_dlopen_target_func");

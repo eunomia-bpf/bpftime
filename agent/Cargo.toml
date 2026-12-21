@@ -10,6 +10,7 @@ crate-type = ["staticlib"]
 [features]
 inline-hook = []
 uprobe = []
+gum = ["uprobe"]
 cuda = []
 rocm = []
 

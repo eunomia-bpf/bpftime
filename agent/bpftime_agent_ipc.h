@@ -3,50 +3,30 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <string.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { AGENT_IPC_REPLY_SIZE = 64, IPC_TIMEOUT_MS = 1000 };
+// Only the CLI uses this blocking client. The preload library owns its
+// nonblocking forwarding path and listener in Rust.
+enum { AGENT_IPC_REPLY_SIZE = 64 };
 
-static inline socklen_t agent_ipc_addr(pid_t pid, struct sockaddr_un *addr)
+static inline int agent_ipc_connect(pid_t pid, int ms)
 {
-	static const char prefix[] = "\0bpftime-agent-";
-	char digits[10]; // Linux pid_t fits in ten decimal digits.
-	char *end = digits + sizeof(digits), *p = end;
-	unsigned int id = (unsigned int)pid;
-	do {
-		*--p = (char)('0' + id % 10);
-		id /= 10;
-	} while (id);
-	addr->sun_family = AF_UNIX;
-	memcpy(addr->sun_path, prefix, sizeof(prefix) - 1);
-	size_t len = (size_t)(end - p);
-	memcpy(addr->sun_path + sizeof(prefix) - 1, p, len);
-	return (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
-			   sizeof(prefix) - 1 + len);
-}
-
-static inline bool agent_ipc_timeout(int fd, int ms)
-{
-	struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
-	return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0 &&
-	       setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
-}
-
-// Only the CLI waits for a reply. Preload forwarding never waits for space.
-static inline int agent_ipc_connect(pid_t pid, int timeout_ms)
-{
-	int flags = SOCK_STREAM | SOCK_CLOEXEC;
-	int fd = socket(AF_UNIX, timeout_ms ? flags : flags | SOCK_NONBLOCK, 0);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		return -1;
-	struct sockaddr_un addr;
-	socklen_t len = agent_ipc_addr(pid, &addr);
-	if ((!timeout_ms || agent_ipc_timeout(fd, timeout_ms)) &&
-	    connect(fd, (struct sockaddr *)&addr, len) == 0)
+	struct sockaddr_un addr = {};
+	addr.sun_family = AF_UNIX;
+	int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+			 "bpftime-agent-%d", pid);
+	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + n;
+	struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+	if (!setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) &&
+	    !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) &&
+	    !connect(fd, (struct sockaddr *)&addr, len))
 		return fd;
 	close(fd);
 	return -1;

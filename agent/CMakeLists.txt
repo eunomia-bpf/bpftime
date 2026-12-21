@@ -2,7 +2,9 @@ get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRI
 get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
 if(BPFTIME_ENABLE_INLINE_HOOK)
   list(APPEND cargo_args --features inline-hook)
-elseif(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
+elseif(BPFTIME_ENABLE_FRIDA)
+  list(APPEND cargo_args --features gum)
+elseif(TARGET bpftime_trap_uprobe_attach_impl)
   list(APPEND cargo_args --features uprobe)
 endif()
 if(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -16,11 +18,13 @@ set(archive ${dir}/libbpftime_agent.a)
 set(obj ${dir}/agent.o)
 
 # Resolve compiler builtins within this archive before linking other Rust
-# backends. Keep only the loader entry points and the C shim's imports.
-set(exports bpftime_agent_main bpftime_agent_control injected_with_frida
-    start_preload session_idle active_here update_session)
+# backends. Keep only entry points needed by the final link.
+set(exports bpftime_agent_main bpftime_agent_control injected_with_frida)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  list(APPEND exports _bpftime__setup_syscall_trace_callback)
+  list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback)
+  if(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
+    list(APPEND exports __wrap_bpftime_file_id)
+  endif()
 endif()
 if(BPFTIME_ENABLE_CUDA_ATTACH)
   list(APPEND exports __cudaRegisterFatBinary)
@@ -51,15 +55,18 @@ add_custom_command(OUTPUT ${archive}
   ${localize}
   COMMAND ${CMAKE_AR} rcs ${archive} ${obj}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS Cargo.toml src/lib.rs src/session.rs
+  DEPENDS Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs src/linux.rs
   VERBATIM)
-add_library(bpftime-agent SHARED dlopen.c
-  "$<$<PLATFORM_ID:Linux>:ipc.c>" ${archive})
+add_library(bpftime-agent SHARED ${archive})
+target_link_options(bpftime-agent PRIVATE "LINKER:-u,$<$<PLATFORM_ID:Darwin>:_>bpftime_agent_main")
 target_link_libraries(bpftime-agent PRIVATE ${archive})
 
 set_target_properties(bpftime-agent PROPERTIES LINKER_LANGUAGE CXX LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 
 if(UNIX AND NOT APPLE)
+  if("__wrap_bpftime_file_id" IN_LIST exports)
+    target_link_options(bpftime-agent PRIVATE LINKER:--wrap=bpftime_file_id)
+  endif()
   if(NOT BPFTIME_ENABLE_CUDA_ATTACH AND NOT BPFTIME_ENABLE_ROCM_ATTACH)
     target_link_options(bpftime-agent PRIVATE LINKER:--gc-sections)
     # Keep the local factory even when its only call is inlined into ebpf_create.

@@ -1,6 +1,4 @@
 #include <catch2/catch_test_macros.hpp>
-#include "../process_filter.h"
-#include "bpftime_config.hpp"
 #include <string>
 #if defined(__linux__)
 #include "shm_allocation_test_paths.hpp"
@@ -9,84 +7,7 @@
 #include <dlfcn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
-TEST_CASE("process filter defaults to allowing every process",
-	  "[agent][process_filter]")
-{
-	REQUIRE_FALSE(process_filter_skips(nullptr, nullptr, "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips("", "", "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips(nullptr, "", nullptr, nullptr));
-}
-TEST_CASE("deny list matches a basename and wins over allow",
-	  "[agent][process_filter]")
-{
-	REQUIRE(process_filter_skips("sh,bash", nullptr, "sh", "dash"));
-	REQUIRE_FALSE(process_filter_skips("sh,bash", nullptr, "cat", "cat"));
-	REQUIRE(process_filter_skips("bash", "bash", "bash", "bash"));
-}
-TEST_CASE("non-empty allow list requires a basename match",
-	  "[agent][process_filter]")
-{
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3,python3.11",
-					   "python3", "python3.11"));
-	REQUIRE(process_filter_skips(nullptr, "python3", "sed", "sed"));
-}
-TEST_CASE("list tokens trim whitespace and empty tokens are ignored",
-	  "[agent][process_filter]")
-{
-	const char *list = " python3 ,\tpython3.11, ,";
-	REQUIRE(process_name_in_list("python3", list));
-	REQUIRE(process_name_in_list("python3.11", list));
-	REQUIRE_FALSE(process_name_in_list("python", list));
-	REQUIRE_FALSE(process_name_in_list("python3", ""));
-	REQUIRE_FALSE(process_name_in_list(nullptr, list));
-}
-TEST_CASE("invoked name or resolved exe name can match (symlinked exe)",
-	  "[agent][process_filter]")
-{
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3", "python3",
-					   "python3.11"));
-	REQUIRE_FALSE(process_filter_skips(nullptr, "python3.11", "python3",
-					   "python3.11"));
-	REQUIRE(process_filter_skips(nullptr, "python3.10", "python3",
-				     "python3.11"));
-	REQUIRE(process_filter_skips("python3.11", "python3", "python3",
-				     "python3.11"));
-}
-TEST_CASE("deleted executable marker is stripped before basename matching",
-	  "[agent][process_filter]")
-{
-	for (const char *path :
-	     { "/usr/bin/python3.11 (deleted)", "/usr/bin/python3.11" }) {
-		char buf[64];
-		strcpy(buf, path);
-		REQUIRE(strcmp(process_exe_basename(buf), "python3.11") == 0);
-	}
-}
-#if defined(__linux__)
-// Snapshot/restore so a failure mid-case cannot leak admission env into the
-// runner.
-struct filter_env_guard {
-	const char *name;
-	bool had;
-	std::string old;
-	explicit filter_env_guard(const char *n)
-		: name(n), had(getenv(n) != nullptr), old(had ? getenv(n) : "")
-	{
-	}
-	~filter_env_guard()
-	{
-		had ? setenv(name, old.c_str(), 1) : unsetenv(name);
-		bpftime::reload_agent_bootstrap_config_from_env();
-	}
-};
-TEST_CASE("argv[0] override decides admission", "[agent][process_filter]")
-{
-	REQUIRE(skip_current_process("sh", "", "/bin/sh"));
-	REQUIRE_FALSE(skip_current_process("sh", "", "python3"));
-	REQUIRE_FALSE(skip_current_process("", "python3", "/usr/bin/python3"));
-	REQUIRE(skip_current_process("", "python3", "sed"));
-}
+
 TEST_CASE("filtered process skips agent init under real LD_PRELOAD",
 	  "[agent][process_filter]")
 {
@@ -154,15 +75,10 @@ TEST_CASE("syscall trace setup keeps the original hook when admission skips",
 	using hooker_fn =
 		int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t,
 			    int64_t, int64_t, int64_t, int64_t, int64_t);
-	filter_env_guard deny_guard("BPFTIME_AGENT_DENY_PROCESS"),
-		allow_guard("BPFTIME_AGENT_ALLOW_PROCESS");
-	char exe_buf[4096];
-	ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-	REQUIRE(n > 0);
-	exe_buf[n] = '\0';
-	setenv("BPFTIME_AGENT_DENY_PROCESS", process_exe_basename(exe_buf), 1);
-	unsetenv("BPFTIME_AGENT_ALLOW_PROCESS");
-	bpftime::reload_agent_bootstrap_config_from_env();
+	env_var_guard deny("BPFTIME_AGENT_DENY_PROCESS"),
+		allow("BPFTIME_AGENT_ALLOW_PROCESS");
+	deny.set(program_invocation_short_name);
+	unsetenv(allow.name);
 	void *handle = dlopen(BPFTIME_AGENT_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	REQUIRE(handle != nullptr);
 	auto setup = reinterpret_cast<void (*)(hooker_fn *)>(
