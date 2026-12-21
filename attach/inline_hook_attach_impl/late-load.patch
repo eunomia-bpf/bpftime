@@ -1,14 +1,16 @@
 --- a/ffi/src/lib.rs
 +++ b/ffi/src/lib.rs
-@@ -58,6 +58,7 @@
+@@ -58,26 +58,31 @@
      pac: bool,
      live: bool,
      hotpatch: bool,
 +    index: u8,
      entry: Option<Callback>,
-     leave: Option<Callback>,
+-    leave: Option<Callback>,
++    leave: AtomicPtr<()>,
      replace: Option<Callback>,
-@@ -66,18 +67,22 @@
+     user: *mut c_void,
+     patch: Option<patch::Patch>,
  }
  #[cfg(target_arch = "x86_64")]
  const _: () = assert!(core::mem::offset_of!(Site, original) == 40);
@@ -57,7 +59,54 @@
      let s = &*site;
      let enabled = transition(State::Prepared, Event::Publish).map_err(|e| e as i32)?;
      let (rc, installed) = if got != 0 {
-@@ -300,6 +310,7 @@
+@@ -243,11 +253,22 @@
+     linux::unmap(code, page);
+     linux::unmap(s as usize, page);
+ }
+-unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Site, i32> {
+-    #[cfg(target_arch = "x86_64")]
+-    initialize_vectors();
++// Reconfigure a live site without rewriting text or invalidating pending returns.
++#[no_mangle]
++pub unsafe extern "C" fn ih_set_leave(handle: *mut Site, leave: Option<Callback>) -> i32 {
++    let s = match find(handle) {
++        Ok(s) => s,
++        Err(e) => return e,
++    };
++    if let Err(e) = check_leave(leave) {
++        return e;
++    }
++    s.leave.store(leave.map_or(core::ptr::null_mut(), |f| f as *mut ()), Ordering::Release);
++    0
++}
++unsafe fn check_leave(_leave: Option<Callback>) -> Result<(), i32> {
+     #[cfg(target_arch = "x86_64")]
+-    if o.leave.is_some() {
++    if _leave.is_some() {
+         let mut status = 0usize;
+         let rc = linux::syscall(
+             158,
+@@ -260,6 +281,12 @@
+             return Err(rc as i32);
+         }
+     }
++    Ok(())
++}
++unsafe fn prepare(target: usize, o: &Options, got_slot: usize) -> Result<*mut Site, i32> {
++    #[cfg(target_arch = "x86_64")]
++    initialize_vectors();
++    check_leave(o.leave)?;
+     let mut maps = [0u8; 65536];
+     let n = linux::maps(&mut maps)?;
+     let lines = maps.get(..n).ok_or(-28)?;
+@@ -294,12 +321,13 @@
+                 },
+             page,
+             entry: o.entry,
+-            leave: o.leave,
++            leave: AtomicPtr::new(o.leave.map_or(core::ptr::null_mut(), |f| f as *mut ())),
+             replace: o.replace,
+             user: o.user,
              pac: false,
              live: o.flags & 2 != 0,
              hotpatch: o.flags == 6,
@@ -65,7 +114,7 @@
              got_slot,
          },
      );
-@@ -485,8 +496,15 @@
+@@ -485,15 +513,24 @@
          // Only stubs installed by a successful push reach this path.
          let f = &*tls.frames.get().cast::<Frame>().add(depth - 1);
          #[allow(unused_mut)]
@@ -83,7 +132,17 @@
          c.ip = s.target as u64;
          c.sp = sp as u64;
          #[cfg(target_arch = "aarch64")]
-@@ -504,6 +522,7 @@
+         if s.pac {
+             destination = authenticate(destination, sp);
+         }
+-        invoke(s, s.leave, c, tls);
++        // Only NULL or a Callback is published. Always pop an outstanding frame.
++        let leave = core::mem::transmute::<*mut (), Option<Callback>>(s.leave.load(Ordering::Acquire));
++        invoke(s, leave, c, tls);
+         engine::return_stack::release(&tls.depth);
+         s.active.fetch_sub(1, Ordering::Release);
+         return (destination, None);
+@@ -504,6 +541,7 @@
      }
      s.active.fetch_add(1, Ordering::Relaxed);
      c.ip = s.target as u64;
@@ -91,7 +150,14 @@
      let entry_sp = c.sp as usize;
      invoke(s, s.entry, c, tls);
      invoke(s, s.replace, c, tls);
-@@ -517,9 +536,8 @@
+@@ -511,15 +549,14 @@
+         s.active.fetch_sub(1, Ordering::Release);
+         return (ih_override as *const () as usize, Some(c.override_value));
+     }
+-    if s.leave.is_some() && tls.guard.load(Ordering::Relaxed) == 0 {
++    if !s.leave.load(Ordering::Acquire).is_null() && tls.guard.load(Ordering::Relaxed) == 0 {
+         if let Some(d) = engine::return_stack::reserve(&tls.depth) {
+             let frame = tls.frames.get().cast::<Frame>().add(d);
              core::ptr::write(
                  frame,
                  Frame {

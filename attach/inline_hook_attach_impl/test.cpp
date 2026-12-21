@@ -4,7 +4,9 @@
 #include <bpftime_pt_regs.h>
 #include <catch2/catch_test_macros.hpp>
 #include <atomic>
+#include <csetjmp>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -14,6 +16,7 @@
 namespace
 {
 // A real, aligned live patch window. Keep the whole page quiescent at reclaim.
+extern "C" void inline_invoke(void (*)());
 extern "C" long inline_nested(long);
 extern "C" long inline_sum(long, long, long, long, long, long);
 asm(".pushsection .text.inline_sum,\"ax\"\n"
@@ -36,7 +39,20 @@ asm(".pushsection .text.inline_sum,\"ax\"\n"
     "nop\nsubs x0,x0,#1\nb.eq 1f\nstr x30,[sp,#-16]!\n"
     "bl inline_nested\nldr x30,[sp],#16\n1: add x0,x0,#1\nret\n"
 #endif
-    ".size inline_nested,.-inline_nested\n.balign 65536\n.popsection");
+    ".size inline_nested,.-inline_nested\n"
+    ".balign 16\n.global inline_invoke\n.type inline_invoke,%function\n"
+    "inline_invoke:\n.cfi_startproc\n"
+#ifdef __x86_64__
+    ".byte 0x48,0x8d,0xa4,0x24,0,0,0,0\n"
+    "sub $8,%rsp\n.cfi_adjust_cfa_offset 8\ncall *%rdi\n"
+    "add $8,%rsp\n.cfi_adjust_cfa_offset -8\nret\n"
+#else
+    "nop\nstr x30,[sp,#-16]!\n.cfi_adjust_cfa_offset 16\n"
+    ".cfi_offset x30,-16\nblr x0\nldr x30,[sp],#16\n"
+    ".cfi_adjust_cfa_offset -16\n.cfi_restore x30\nret\n"
+#endif
+    ".cfi_endproc\n.size inline_invoke,.-inline_invoke\n"
+    ".balign 65536\n.popsection");
 
 long call()
 {
@@ -62,7 +78,6 @@ struct Probe {
 		if (p.override_zero)
 			bpftime_override_return(0, 0);
 		*ret = 42;
-		errno = ERANGE;
 		return 0;
 	}
 };
@@ -152,6 +167,69 @@ TEST_CASE("inline probes share a live site and quiesce before releasing data")
 	CHECK(call() == 21);
 	CHECK(busy.calls == 1);
 	ops->free_private_data(pc);
+}
+
+TEST_CASE("entry-only probes preserve exceptions and nonlocal jumps")
+{
+	auto ops = bpftime_inline_hook_ops();
+	auto pc = reinterpret_cast<void *>(inline_invoke);
+	Probe entry, leave;
+	int id = ops->create_attach_with_ebpf_callback(nullptr, Probe::run,
+						       &entry, pc, 6);
+	REQUIRE(id > 0);
+	CHECK_THROWS_AS(inline_invoke([] { throw 42; }), int);
+
+	int ret = ops->create_attach_with_ebpf_callback(nullptr, Probe::run,
+							&leave, pc, 7);
+	REQUIRE(ret > 0);
+	inline_invoke([] {});
+	CHECK(leave.calls == 1);
+	REQUIRE(ops->detach_by_id(nullptr, ret) == 0);
+	CHECK_THROWS_AS(inline_invoke([] { throw 42; }), int);
+	static std::jmp_buf env;
+	if (setjmp(env) == 0) {
+		inline_invoke([] { std::longjmp(env, 1); });
+		FAIL("longjmp returned");
+	}
+	CHECK(entry.calls == 4);
+	REQUIRE(ops->detach_by_id(nullptr, id) == 0);
+	CHECK(bpftime_inline_hook_reclaim_quiescent() == 0);
+}
+
+TEST_CASE("inline detach-all visits later sites while a reader is busy")
+{
+	auto ops = bpftime_inline_hook_ops();
+	auto pc = reinterpret_cast<void *>(inline_nested);
+	unsigned char original[8];
+	std::memcpy(original, pc, sizeof(original));
+	Probe busy, entry, leave, other;
+	auto during_call = [](void *ctx, void *mem, size_t size,
+			      uint64_t *ret) noexcept {
+		bpftime_inline_hook_ops()->destroy(ctx);
+		return Probe::run(ctx, mem, size, ret);
+	};
+	auto sum = reinterpret_cast<void *>(inline_sum);
+	REQUIRE(ops->create_attach_with_ebpf_callback(&busy, during_call, &busy,
+						      sum, 6) > 0);
+	REQUIRE(ops->create_attach_with_ebpf_callback(&busy, Probe::run, &entry,
+						      pc, 6) > 0);
+	REQUIRE(ops->create_attach_with_ebpf_callback(&busy, Probe::run, &leave,
+						      pc, 7) > 0);
+	int keep = ops->create_attach_with_ebpf_callback(&other, Probe::run,
+							 &other, sum, 6);
+	REQUIRE(keep > 0);
+	CHECK(call() == 21);
+	CHECK(call() == 21);
+	CHECK(other.calls == 2);
+	CHECK(busy.calls == 1);
+	CHECK(inline_nested(2) == 2);
+	CHECK(entry.calls == 0);
+	CHECK(leave.calls == 0);
+	// The first site is still attached. Restore the later one anyway.
+	CHECK(bpftime_inline_hook_reclaim_quiescent() == -EBUSY);
+	CHECK(std::memcmp(original, pc, sizeof(original)) == 0);
+	REQUIRE(ops->detach_by_id(&other, keep) == 0);
+	CHECK(bpftime_inline_hook_reclaim_quiescent() == 0);
 }
 
 TEST_CASE("inline probes accept self and numeric map_files paths")
