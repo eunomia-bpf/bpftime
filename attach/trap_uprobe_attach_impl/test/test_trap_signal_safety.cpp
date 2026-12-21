@@ -20,7 +20,7 @@ using namespace bpftime::attach;
 // Wraps malloc so the probe sits on our symbol, not libc's.
 extern "C" TRAP_TEST_TARGET void *__trap_ss_alloc(size_t n)
 {
-	asm("");
+	asm("nop"); // Keep the tail jump out of the probe slot.
 	return malloc(n);
 }
 extern "C" TRAP_TEST_TARGET void __trap_ss_free_wrap(void *p)

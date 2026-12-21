@@ -206,8 +206,8 @@ unsafe fn attach(
     if addr == 0 || callback.is_null() || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
         return -os::EINVAL;
     }
-    let _guard = Writer::lock();
     let result = (|| {
+        let _guard = Writer::try_lock().ok_or(-os::EBUSY)?;
         signal::install()?;
         let site = site_for(addr)?;
         let mut tail = &site.first;
@@ -270,8 +270,15 @@ extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_v
     }
 }
 
+// The contention checks deliberately hold the process-wide writer.
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn busy_detach_keeps_probe_active() {
+    let _registry = REGISTRY.lock().unwrap();
     #[inline(never)]
     extern "C" fn target(value: usize) -> usize {
         let identity =
@@ -342,7 +349,9 @@ unsafe extern "C" fn bpftime_trap_detach(
     id: i32,
     removed: *mut bool,
 ) -> i32 {
-    let mut guard = Writer::lock();
+    let Some(mut guard) = Writer::try_lock() else {
+        return -os::EBUSY;
+    };
     let Some(s) = sites().find(|s| s.code.addr == addr) else {
         return -os::ENOENT;
     };
@@ -382,7 +391,9 @@ unsafe extern "C" fn bpftime_trap_detach(
         for e in batch.clone() {
             if !e.quiesce(&mut yields) {
                 if id != 0 && was_enabled {
-                    let _guard = Writer::lock();
+                    let Some(_guard) = Writer::try_lock() else {
+                        return -os::EBUSY;
+                    };
                     // Another detach may have unlinked this entry while we waited.
                     if entries(s).any(|entry| core::ptr::eq(entry, first)) {
                         if !s.code.armed.load(Relaxed) && s.code.write(true).is_err() {
@@ -395,7 +406,11 @@ unsafe extern "C" fn bpftime_trap_detach(
                 return -os::EBUSY;
             }
         }
-        guard = Writer::lock();
+        // On contention the disabled nodes stay linked for a later retry.
+        let Some(next) = Writer::try_lock() else {
+            return -os::EBUSY;
+        };
+        guard = next;
         // Concurrent attaches may have reused the owner or id.
         let mut link = &s.first;
         for e in entries(s) {
@@ -427,7 +442,6 @@ extern "C" {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
     use super::*;
     use core::cell::Cell;
     static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
@@ -502,6 +516,7 @@ mod tests {
 
     #[test]
     fn detach_drains_active_callback_and_preserves_other_owner() {
+        let _registry = REGISTRY.lock().unwrap();
         let addr = add_two as *const () as usize;
         let tag = core::ptr::from_ref(&IN_CALLBACK).cast_mut().cast();
         let attach = |owner, id, cb| unsafe { bpftime_trap_attach(owner, id, addr, ENTRY, cb) };
@@ -532,6 +547,7 @@ mod tests {
 
     #[test]
     fn entry_return_override_and_restore() {
+        let _registry = REGISTRY.lock().unwrap();
         let addr = add_one as *const () as usize;
         #[cfg(target_arch = "riscv64")]
         let addr = {
@@ -543,12 +559,16 @@ mod tests {
         let attach =
             |kind| unsafe { bpftime_trap_attach(1, kind, addr, kind, kind as usize as *mut _) };
         let detach = || unsafe { bpftime_trap_detach(1, addr, 0, &mut false) };
-        std::thread::scope(|s| {
-            let writer = Writer::lock();
-            let pending = s.spawn(|| attach(ENTRY));
-            drop(writer);
-            assert_eq!(pending.join().unwrap(), ENTRY);
-        });
+        assert_eq!(attach(ENTRY), ENTRY);
+        let writer = Writer::try_lock().unwrap();
+        assert_eq!(attach(RETURN), -os::EBUSY);
+        let mut removed = false;
+        assert_eq!(
+            unsafe { bpftime_trap_detach(1, addr, ENTRY, &mut removed) },
+            -os::EBUSY
+        );
+        assert!(!removed);
+        drop(writer);
         assert_eq!(attach(RETURN), RETURN);
         assert_eq!(attach(OVERRIDE), -os::EEXIST);
         std::thread::scope(|s| {
