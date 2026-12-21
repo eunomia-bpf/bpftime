@@ -5,12 +5,10 @@
 #include "session.h"
 #include <stdio.h>
 #include <pthread.h>
-#include <stdlib.h>
 
 static const char refresh_prefix[] = "refresh ";
 enum { IPC_MAX_REQUEST = 16384, REFRESH_LEN = sizeof(refresh_prefix) - 1 };
-static int listener;
-static atomic_bool stopped;
+static atomic_int listener = -1;
 
 bool forward_refresh(const char *data)
 {
@@ -32,7 +30,9 @@ atomic_bool ipc_pending;
 
 static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 {
-	if (token_is(req, len, "status")) {
+	if (memchr(req, 0, len))
+		return "unknown\n";
+	if (!strcmp(req, "status")) {
 		uint64_t epoch;
 		if (!read_agent_epoch(&epoch))
 			return "epoch_seq=missing\n";
@@ -41,9 +41,9 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 		return buf;
 	}
 	bool refresh = !strncmp(req, refresh_prefix, REFRESH_LEN);
-	bool try_detach = token_is(req, len, "try_detach") ||
-			  token_is(req, len, "try detach");
-	if (!refresh && !try_detach && !token_is(req, len, "detach"))
+	bool try_detach =
+		!strcmp(req, "try_detach") || !strcmp(req, "try detach");
+	if (!refresh && !try_detach && strcmp(req, "detach"))
 		return "unknown\n";
 	// Give the single IPC worker priority over repeated dlopen scans.
 	// Detach waits for ownership. Only refresh has a retry deadline.
@@ -62,8 +62,6 @@ static const char *agent_ipc_reply(const char *req, size_t len, char *buf)
 	ipc_pending = false;
 	if (!rc)
 		return "ok\n";
-	if (rc == SESSION_EXCEPTION)
-		return "err exception\n";
 	snprintf(buf, AGENT_IPC_REPLY_SIZE, "err %s %d\n",
 		 refresh ? "refresh" : "detach",
 		 rc == SESSION_BUSY ? -EBUSY : rc);
@@ -102,22 +100,24 @@ static void serve_request(int fd)
 
 static void *ipc_worker(void *unused)
 {
-	while (!stopped) {
-		int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+	int sock;
+	while ((sock = atomic_load(&listener)) >= 0) {
+		int fd = accept4(sock, NULL, NULL, SOCK_CLOEXEC);
 		if (fd >= 0) {
 			serve_request(fd);
 			close(fd);
-		} else if (errno != EINTR && !stopped) {
+		} else if (errno != EINTR && listener >= 0) {
 			usleep(10000);
 		}
 	}
 	return NULL;
 }
 
-static void stop_ipc(void)
+void stop_agent_ipc(void)
 {
-	stopped = true;
-	close(listener);
+	int fd = atomic_exchange(&listener, -1);
+	if (fd >= 0)
+		close(fd);
 }
 
 void start_agent_ipc(void)
@@ -126,18 +126,19 @@ void start_agent_ipc(void)
 	if ((!injected_with_frida && !agent_config()->enable_agent_ipc) ||
 	    atomic_exchange(&started, true))
 		return;
-	listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (listener < 0)
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
 		return;
 	struct sockaddr_un addr;
 	socklen_t len = agent_ipc_addr(getpid(), &addr);
 	pthread_t tid;
-	if (bind(listener, (struct sockaddr *)&addr, len) ||
-	    listen(listener, 8) ||
-	    pthread_create(&tid, NULL, ipc_worker, NULL)) {
-		close(listener);
+	if (bind(fd, (struct sockaddr *)&addr, len) || listen(fd, 8)) {
+		close(fd);
 		return;
 	}
-	pthread_detach(tid);
-	atexit(stop_ipc);
+	listener = fd;
+	if (pthread_create(&tid, NULL, ipc_worker, NULL))
+		stop_agent_ipc();
+	else
+		pthread_detach(tid);
 }

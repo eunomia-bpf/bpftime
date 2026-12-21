@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cerrno>
 #include <functional>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include "attach_private_data.hpp"
@@ -153,6 +154,25 @@ class base_attach_impl {
 
     private:
 	int next_id = 1;
+};
+
+// A backend supplies its own concrete types. The runtime owns both objects.
+struct attach_factory {
+	std::initializer_list<int> types;
+	base_attach_impl *(*create)(bool fuzzy);
+	attach_private_data *(*data)();
+};
+
+template <class Impl, class Data, int... Types>
+inline constexpr attach_factory backend{
+	{ Types... },
+	[](bool fuzzy) -> base_attach_impl * {
+		if constexpr (std::is_constructible_v<Impl, bool>)
+			return new (std::nothrow) Impl(fuzzy);
+		else
+			return new (std::nothrow) Impl;
+	},
+	[]() -> attach_private_data * { return new (std::nothrow) Data; }
 };
 } // namespace attach
 } // namespace bpftime

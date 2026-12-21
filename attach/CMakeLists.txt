@@ -34,11 +34,22 @@ if(UNIX AND NOT APPLE)
   
 endif()
 
+# Only the preload library needs to instantiate the header-only adapters.
+add_library(bpftime_attach_factories STATIC base_attach_impl/factories.cpp)
+target_link_libraries(bpftime_attach_factories PRIVATE bpftime_base_attach_impl runtime
+    $<TARGET_NAME_IF_EXISTS:bpftime_syscall_trace_attach_impl>)
+if(BPFTIME_ENABLE_FRIDA)
+  target_compile_definitions(bpftime_attach_factories PRIVATE BPFTIME_HAVE_FRIDA_ATTACH=1)
+  target_include_directories(bpftime_attach_factories PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE})
+  target_link_libraries(bpftime_attach_factories PRIVATE bpftime_frida_uprobe_attach_impl)
+endif()
+
 if(NOT MSVC)
   # Target-wide -fno-exceptions; Clang also bans exit-time destructors on verified targets.
-  set(_exit_dtor_targets bpftime_frida_uprobe_attach_impl bpftime_simple_attach_impl
+  set(_exit_dtor_targets bpftime_attach_factories bpftime_frida_uprobe_attach_impl bpftime_simple_attach_impl
       bpftime_syscall_trace_attach_impl bpftime_text_segment_transformer)
   foreach(_target IN ITEMS
+      bpftime_attach_factories
       bpftime_frida_uprobe_attach_impl
       bpftime_trap_uprobe_attach_impl
       bpftime_simple_attach_impl
