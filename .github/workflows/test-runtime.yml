@@ -346,18 +346,29 @@ jobs:
         if: "matrix.container == 'ubuntu-2204'"
         run: |
           GCOV_BIN=$(command -v gcov-12 || command -v gcov-11 || command -v gcov || echo gcov)
-          lcov --capture --directory . --output-file coverage-runtime.info --gcov-tool "$GCOV_BIN"
-          lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
-          lcov --list coverage-runtime.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-runtime.info --gcov-tool "$GCOV_BIN"
+            lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
+            lcov --list coverage-runtime.info
+          else
+            rm -f coverage-runtime.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Generate runtime coverage (Fedora)
         if: "matrix.container == 'fedora-39'"
         run: |
-          lcov --capture --directory . --output-file coverage-runtime.info
-          lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
-          lcov --list coverage-runtime.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-runtime.info
+            lcov --remove coverage-runtime.info '/usr/*' --output-file coverage-runtime.info
+            lcov --list coverage-runtime.info
+          else
+            rm -f coverage-runtime.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Upload runtime coverage
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: ignore
           name: coverage-runtime-${{matrix.container}}
           include-hidden-files: false
           path: |

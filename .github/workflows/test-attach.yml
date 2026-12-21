@@ -103,18 +103,29 @@ jobs:
       - name: Generate frida uprobe attach test coverage (Fedora)
         if: "matrix.container == 'fedora-39'"
         run: |
-          lcov --capture --directory . --output-file coverage-uprobe.info
-          lcov --remove coverage-uprobe.info '/usr/*' --output-file coverage-uprobe.info
-          lcov --list coverage-uprobe.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-uprobe.info
+            lcov --remove coverage-uprobe.info '/usr/*' --output-file coverage-uprobe.info
+            lcov --list coverage-uprobe.info
+          else
+            rm -f coverage-uprobe.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Generate frida uprobe attach test coverage (Ubuntu)
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          lcov --capture --directory . --output-file coverage-uprobe.info --gcov-tool $(which gcov-12)
-          lcov --remove coverage-uprobe.info '/usr/*' --output-file coverage-uprobe.info
-          lcov --list coverage-uprobe.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-uprobe.info --gcov-tool $(which gcov-12)
+            lcov --remove coverage-uprobe.info '/usr/*' --output-file coverage-uprobe.info
+            lcov --list coverage-uprobe.info
+          else
+            rm -f coverage-uprobe.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Upload uprobe coverage
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: ignore
           name: coverage-uprobe-${{matrix.container}}
           include-hidden-files: false
           path: |
@@ -132,24 +143,35 @@ jobs:
       - name: Generate syscall trace uprobe attach coverage (Ubuntu)
         if: "matrix.container == 'ubuntu-2204'"
         run: |
-          lcov --capture --directory . --output-file coverage-syscall-trace.info --gcov-tool $(which gcov-12)
-          lcov --remove coverage-syscall-trace.info '/usr/*' --output-file coverage-syscall-trace.info
-          lcov --list coverage-syscall-trace.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-syscall-trace.info --gcov-tool $(which gcov-12)
+            lcov --remove coverage-syscall-trace.info '/usr/*' --output-file coverage-syscall-trace.info
+            lcov --list coverage-syscall-trace.info
+          else
+            rm -f coverage-syscall-trace.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Generate syscall trace uprobe attach coverage (Fedora)
         if: "matrix.container == 'fedora-39'"
         run: |
-          lcov --capture --directory . --output-file coverage-syscall-trace.info
-          lcov --remove coverage-syscall-trace.info '/usr/*' --output-file coverage-syscall-trace.info
-          lcov --list coverage-syscall-trace.info
+          if [ -n "$(find . -name '*.gcda' -print -quit 2>/dev/null)" ]; then
+            lcov --capture --directory . --output-file coverage-syscall-trace.info
+            lcov --remove coverage-syscall-trace.info '/usr/*' --output-file coverage-syscall-trace.info
+            lcov --list coverage-syscall-trace.info
+          else
+            rm -f coverage-syscall-trace.info
+            echo "No .gcda files found; skipping lcov"
+          fi
       - name: Upload uprobe coverage
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: ignore
           name: coverage-syscall-trace-${{matrix.container}}
           include-hidden-files: false
           path: |
             ./coverage-syscall-trace.info
       - uses: codecov/codecov-action@v4
-        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.repository == 'eunomia-bpf/bpftime' && github.event_name == 'push' && github.ref == 'refs/heads/master' && hashFiles('./coverage-syscall-trace.info', './coverage-uprobe.info') != ''
         with:
           fail_ci_if_error: true # optional (default = false)
           files: ./coverage-syscall-trace.info, ./coverage-uprobe.info # optional
