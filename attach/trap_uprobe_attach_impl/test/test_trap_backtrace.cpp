@@ -10,7 +10,7 @@ using namespace bpftime::attach::trap;
 
 extern "C" TRAP_TEST_TARGET uint64_t __trap_bt_leaf(uint64_t a)
 {
-	asm("");
+	asm("nop"); // Keep a relocatable entry in optimized builds.
 	return a * 7;
 }
 

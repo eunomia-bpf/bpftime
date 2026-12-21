@@ -177,7 +177,17 @@ TEST_CASE("entry-only probes preserve exceptions and nonlocal jumps")
 	int id = ops->create_attach_with_ebpf_callback(nullptr, Probe::run,
 						       &entry, pc, 6);
 	REQUIRE(id > 0);
-	CHECK_THROWS_AS(inline_invoke([] { throw 42; }), int);
+	// Keep the counters outside the frame restored by longjmp.
+	auto check_exits = [] {
+		CHECK_THROWS_AS(inline_invoke([] { throw 42; }), int);
+		static std::jmp_buf env;
+		if (setjmp(env) == 0) {
+			inline_invoke([] { std::longjmp(env, 1); });
+			FAIL("longjmp returned");
+		}
+	};
+	check_exits();
+	CHECK(entry.calls == 2);
 
 	int ret = ops->create_attach_with_ebpf_callback(nullptr, Probe::run,
 							&leave, pc, 7);
@@ -185,13 +195,9 @@ TEST_CASE("entry-only probes preserve exceptions and nonlocal jumps")
 	inline_invoke([] {});
 	CHECK(leave.calls == 1);
 	REQUIRE(ops->detach_by_id(nullptr, ret) == 0);
-	CHECK_THROWS_AS(inline_invoke([] { throw 42; }), int);
-	static std::jmp_buf env;
-	if (setjmp(env) == 0) {
-		inline_invoke([] { std::longjmp(env, 1); });
-		FAIL("longjmp returned");
-	}
-	CHECK(entry.calls == 4);
+	check_exits();
+	CHECK(entry.calls == 5);
+	CHECK(leave.calls == 1);
 	REQUIRE(ops->detach_by_id(nullptr, id) == 0);
 	CHECK(bpftime_inline_hook_reclaim_quiescent() == 0);
 }

@@ -7,11 +7,18 @@ use core::sync::atomic::{AtomicBool, Ordering::*};
 static WRITER: AtomicBool = AtomicBool::new(false);
 pub(super) struct Writer(());
 impl Writer {
-    pub fn lock() -> Self {
-        while WRITER.swap(true, Acquire) {
+    pub fn try_lock() -> Option<Self> {
+        // A fork can leave the writer held by a thread absent in the child.
+        for _ in 0..128 {
+            if WRITER
+                .compare_exchange(false, true, Acquire, Relaxed)
+                .is_ok()
+            {
+                return Some(Self(()));
+            }
             os::yield_now();
         }
-        Self(())
+        None
     }
 }
 impl Drop for Writer {
