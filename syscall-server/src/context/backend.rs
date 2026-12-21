@@ -22,13 +22,25 @@ unsafe fn provider(symbol: &CStr) -> Ptr {
     dlsym(handle, symbol.as_ptr())
 }
 #[cfg(feature = "llvm")]
-#[no_mangle]
-unsafe extern "C" fn register_llvm_vm_factory() -> Ptr {
-    let sym = provider(c"register_llvm_vm_factory");
-    if sym.is_null() {
-        return null_mut();
+pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
+    type Publish = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, *const u8, usize) -> i32;
+    type Compile = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, Publish) -> i32;
+    unsafe extern "C" {
+        fn bpftime_publish_prog(
+            fd: i32,
+            code: Ptr,
+            n: usize,
+            name: Name,
+            ty: i32,
+            object: *const u8,
+            len: usize,
+        ) -> i32;
     }
-    transmute::<Ptr, unsafe extern "C" fn() -> Ptr>(sym)()
+    let sym = provider(c"bpftime_compile_prog");
+    if sym.is_null() {
+        return -ENOSYS;
+    }
+    transmute::<Ptr, Compile>(sym)(fd, code, n, name, ty, bpftime_publish_prog)
 }
 
 #[cfg(feature = "verifier")]

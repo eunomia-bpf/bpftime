@@ -223,7 +223,7 @@ pub fn async_flags<
                     chain = false;
                     break;
                 };
-                let flags = audit::inspect(next.clone(), &[], false, false).1;
+                let flags = audit::inspect(next.clone(), &[], false).1;
                 if flags & 1 == 0
                     || (flags & 2 != 0 && !enqueue(next, &mut work, &mut tail, &entries))
                 {

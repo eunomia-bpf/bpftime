@@ -81,6 +81,11 @@ pub unsafe fn register(
         return -1;
     };
     let rc = ubpf_register(vm, slot, name, func);
+    if rc == 0 {
+        if let Some(p) = helpers.targets.get_mut(slot.wrapping_sub(1) as usize) {
+            *p = func as usize;
+        }
+    }
     if rc == 0 && CStr::from_ptr(name) == c"bpf_tail_call" {
         ubpf_set_unwind_function_index(vm, slot)
     } else {

@@ -38,6 +38,7 @@ static CREATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 pub fn created() -> bool {
     CREATED.load(Acquire)
 }
+static LENGTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 pub fn base() -> *mut u8 {
     BASE.load(Acquire)
@@ -58,16 +59,17 @@ pub unsafe fn slot(fd: i32) -> *mut Handler {
         .add(fd as usize)
 }
 pub unsafe fn bounds(addr: u64, n: u64) -> bool {
-    header().is_some_and(|h| {
-        addr.wrapping_sub(base() as u64)
+    let start = base();
+    !start.is_null()
+        && addr
+            .wrapping_sub(start as u64)
             .checked_add(n)
-            .is_some_and(|end| end <= h.size as u64)
-    })
+            .is_some_and(|end| end <= LENGTH.load(Acquire) as u64)
 }
 pub unsafe fn close_session() {
     let p = BASE.swap(ptr::null_mut(), AcqRel);
     if !p.is_null() {
-        munmap(p, (*p.cast::<Header>()).size);
+        munmap(p, LENGTH.load(Acquire));
     }
 }
 unsafe fn layout(n: usize) -> usize {
@@ -145,6 +147,7 @@ pub unsafe fn start(
         return fail();
     }
     CREATED.store(created, Release);
+    LENGTH.store(len, Release);
     BASE.store(p, Release);
     if created {
         if !init_async(&mut (*h).ring, &(*h).config, (*h).cpus) {

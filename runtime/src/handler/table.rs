@@ -78,7 +78,7 @@ export!(unsafe fn bpftime_config() -> *mut RuntimeConfig => header().map_or(&raw
 export!(unsafe fn bpftime_fuzzy_backtracer() -> bool => (*bpftime_config()).enable_frida_fuzzy_backtracer);
 pub(crate) unsafe fn defaults() {
     bpftime_rs_bootstrap_config(&raw mut BOOT);
-    LOCAL = crate::config::defaults(if cfg!(llvm) { b"llvm" } else { b"ubpf" }, b"");
+    LOCAL = crate::config::defaults(b"ubpf", b"");
     let ptr = &raw mut LOCAL;
     crate::config::apply(&mut *ptr);
 }
@@ -213,23 +213,24 @@ pub(crate) unsafe fn spill(name: Name, idx: i32) -> i32 {
     }
     -ENOSPC as i32
 }
-unsafe fn bp_aot(h: &Handler) -> *mut u8 {
-    let p = base().wrapping_add(h.value as usize);
-    if h.value != 0 && segment::bounds(p as u64, h.aot_len) {
-        p
-    } else {
-        core::ptr::null_mut()
-    }
+pub(crate) unsafe fn object(h: &Handler) -> Option<(*mut u8, usize)> {
+    let (off, n) = (h.value as usize, h.aot_len as usize);
+    let p = base().wrapping_add(off);
+    (off != 0 && n != 0 && segment::bounds(p as u64, n as u64)).then_some((p, n))
+}
+unsafe fn store_object(h: &mut Handler, src: *const u8, len: usize) -> Option<*mut u8> {
+    let p = segment::allocate(len, 8)?;
+    copy_nonoverlapping(src, p, len);
+    h.value = p as u64 - base() as u64;
+    h.aot_len = len as u64;
+    Some(p)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_aot(fd: i32, src: *const u8, len: usize) -> *mut u8 {
-    let h = some_or_return!(get(fd, 3), core::ptr::null_mut());
-    let old = bp_aot(h);
+    let h = some_or_return!(get(fd, 3), null_mut());
+    let old = object(h).map_or(null_mut(), |o| o.0);
     return_if!(src.is_null(), old);
-    let p = some_or_return!(segment::allocate(len, 8), core::ptr::null_mut());
-    copy_nonoverlapping(src, p, len);
-    (*slot(fd)).value = p as u64 - base() as u64;
-    (*slot(fd)).aot_len = len as u64;
+    let p = some_or_return!(store_object(&mut *slot(fd), src, len), null_mut());
     if !old.is_null() {
         segment::deallocate(old)
     }
@@ -247,8 +248,8 @@ unsafe fn dispose(h: &Handler) {
         1 => storage::drop_map(h),
         3 => {
             segment::deallocate(h.data());
-            if h.value != 0 {
-                segment::deallocate(bp_aot(h))
+            if let Some((p, _)) = object(h) {
+                segment::deallocate(p)
             }
         }
         4 => {
@@ -327,6 +328,10 @@ unsafe fn prepare(fd: i32, a: &HandlerInit) -> Result<Handler, i32> {
             let p = segment::allocate(h.len, 8).ok_or(-ENOMEM as i32)?;
             copy_nonoverlapping(a.payload, p, h.len);
             h.offset = p as usize - base() as usize;
+            if a.object_len != 0 && store_object(&mut h, a.object, a.object_len).is_none() {
+                segment::deallocate(p);
+                return Err(-ENOMEM as i32);
+            }
         }
         4 if h.ty == 1 && !h.custom => init_perf(&mut h)?,
         _ => {}

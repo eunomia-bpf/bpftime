@@ -120,6 +120,8 @@ cmake -S . -B build-inline -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRID
 ```
 
 The inline backend links the pinned `no_std` crate directly.
+Inline probes use the same uBPF host VM as the default build.
+`BPFTIME_LLVM_JIT` controls server-side compilation.
 
 Use preload at process startup. This build supports `load`, `start` and
 resident refresh. Remote injection, the static executable loader and the

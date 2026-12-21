@@ -8,6 +8,7 @@ while IFS= read -r -d '' file; do
     id=$(readelf -n "$file" | awk '/Build ID:/ {print $3}')
     profiles=(build/profraw/"$id"-*.profraw)
     [[ -n "$id" && -f ${profiles[0]} ]] || continue
+    readelf -SW "$file" | grep -F " __llvm_covmap " >/dev/null || continue
     "$llvm/llvm-profdata" merge -sparse "${profiles[@]}" -o "build/profraw/$id.profdata"
     "$llvm/llvm-cov" export --format=lcov --instr-profile="build/profraw/$id.profdata" \
         --ignore-filename-regex='(/\.cargo/|/rustc/|/third_party/|/tests/)' "$file"

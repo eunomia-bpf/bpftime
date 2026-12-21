@@ -9,19 +9,13 @@ add_library(bpftime_vm STATIC ${vm_object})
 set_target_properties(bpftime_vm PROPERTIES LINKER_LANGUAGE C
   ADDITIONAL_CLEAN_FILES "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
 target_include_directories(bpftime_vm PUBLIC include)
-target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat ${rust_profile})
-foreach(backend IN ITEMS ubpf llvm)
-  if(TARGET bpftime_${backend}_vm)
-    list(APPEND vm_features --features ${backend})
-    target_link_libraries(bpftime_vm PUBLIC bpftime_${backend}_vm)
-  endif()
-endforeach()
+target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat bpftime_ubpf_vm ${rust_profile})
 
 add_custom_command(
   OUTPUT ${vm_object}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS ${CARGO_EXECUTABLE} rustc ${cargo_options} --release -p bpftime_vm --no-default-features
-          ${vm_features} --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust-target
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS ${CARGO_EXECUTABLE} rustc ${cargo_options} --release -p bpftime_vm
+          --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust-target
           -- --emit=obj=${vm_object}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS ${rust_workspace} Cargo.toml src/lib.rs src/patch.rs src/ubpf.rs
+  DEPENDS ${rust_workspace} Cargo.toml src/aot.rs src/elf.rs src/lib.rs src/patch.rs src/ubpf.rs
   VERBATIM)

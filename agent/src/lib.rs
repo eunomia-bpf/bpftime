@@ -134,8 +134,6 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     if rc != 0 {
         return rc;
     }
-    #[cfg(feature = "linked")]
-    configure_logger(log_target(sink));
     parse_injected_args(data, true);
     let ctx = bpftime_attach_ctx_create();
     if !ctx.is_null() {
@@ -154,11 +152,7 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
 // The link selects direct ops registrations and the existing factory adapters.
 #[cfg(feature = "linked")]
 macro_rules! backends {
-    ($($register:ident),* ; $($factory:ident),* ; $($logger:ident)?) => {
-        unsafe fn configure_logger(_target: Args) {
-            $(extern "C" { fn $logger(p: Args, emit: unsafe extern "C" fn(i32, *const u8, usize)); }
-            $logger(_target, bpftime_log_emit);)?
-        }
+    ($($register:ident),* ; $($factory:ident),*) => {
         unsafe fn register(_ctx: Ptr) -> bool {
             extern "C" {
                 $(fn $register(ctx: Ptr) -> i32;)*

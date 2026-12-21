@@ -54,13 +54,36 @@ syscall_archive(syscall_preload_rs ${features})
 # startup dependency of the preload object. Package their existing archives
 # together behind their C entry points only for builds that need them.
 if(BPFTIME_LLVM_JIT OR ENABLE_EBPF_VERIFIER)
-  add_library(bpftime-syscall-backends MODULE syscall-server.version)
+  add_library(bpftime-syscall-backends MODULE backends.version)
   set_target_properties(bpftime-syscall-backends PROPERTIES LINKER_LANGUAGE CXX
-    CXX_VISIBILITY_PRESET default)
-  target_link_options(bpftime-syscall-backends PRIVATE -Wl,-z,defs)
+    CXX_VISIBILITY_PRESET default LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/backends.version)
+  # A loader may already use a different LLVM. Keep compiler symbols local.
+  target_link_options(bpftime-syscall-backends PRIVATE -Wl,-z,defs
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/backends.version)
   if(BPFTIME_LLVM_JIT)
-    target_link_options(bpftime-syscall-backends PRIVATE -Wl,-u,register_llvm_vm_factory)
-    target_link_libraries(bpftime-syscall-backends PRIVATE bpftime_llvm_vm)
+    set(aot_dir ${CMAKE_CURRENT_BINARY_DIR}/aot)
+    set(aot_lib ${aot_dir}/${rust_triple}/release/libbpftime_aot.a)
+    # llvmbpf_vm already links the target LLVM components. Override the
+    # crate's native link discovery so it never queries host libraries.
+    set(aot_target ${rust_triple})
+    if(NOT aot_target)
+      find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+      execute_process(COMMAND ${RUSTC_EXECUTABLE} --print host-tuple
+                      OUTPUT_VARIABLE aot_target OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    add_custom_command(OUTPUT ${aot_lib}
+      COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+              ${cargo_build} bpftime_aot --features llvmbpf
+              --config "target.${aot_target}.llvmbpf_vm.rustc-link-lib=[]"
+              --target-dir ${aot_dir}
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      DEPENDS aot/lib.rs aot/Cargo.toml ${rust_workspace} ../vm/vm-core/src/elf.rs
+              ../vm/llvm-jit/src/lib.rs ../vm/llvm-jit/src/ffi.rs
+      VERBATIM)
+    add_custom_target(syscall_aot DEPENDS ${aot_lib})
+    add_dependencies(bpftime-syscall-backends syscall_aot)
+    target_link_options(bpftime-syscall-backends PRIVATE -Wl,-u,bpftime_compile_prog)
+    target_link_libraries(bpftime-syscall-backends PRIVATE ${aot_lib} llvmbpf_vm)
   endif()
   if(ENABLE_EBPF_VERIFIER)
     target_link_options(bpftime-syscall-backends PRIVATE -Wl,-u,bpftime_verify_program)
@@ -190,7 +213,13 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       DEPENDS test/prog_load.rs VERBATIM)
     add_custom_target(bpftime_prog_load_test ALL DEPENDS ${load_test} bpftime-syscall-server)
     string(RANDOM LENGTH 12 load_id)
-    add_test(NAME bpftime_prog_load_errno COMMAND ${load_test})
+    if(BPFTIME_LLVM_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64|riscv64)$")
+      add_executable(bpftime_aot_host test/aot.c)
+      target_link_libraries(bpftime_aot_host PRIVATE runtime)
+      add_dependencies(bpftime_prog_load_test bpftime_aot_host)
+      set(load_host $<TARGET_FILE:bpftime_aot_host>)
+    endif()
+    add_test(NAME bpftime_prog_load_errno COMMAND ${load_test} ${load_host})
     set_tests_properties(bpftime_prog_load_errno PROPERTIES ENVIRONMENT
       "LD_PRELOAD=$<TARGET_FILE:bpftime-syscall-server>;BPFTIME_GLOBAL_SHM_NAME=bpftime-load-${load_id};BPFTIME_MAX_FD_COUNT=128")
   endif()
@@ -238,9 +267,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/assets/runtime_options_test_helper.c)
   set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
   add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
-  if(BPFTIME_LLVM_JIT)
-    target_link_options(bpftime_syscall_server_tests PRIVATE -Wl,--export-dynamic)
-  endif()
   target_link_options(bpftime_syscall_server_tests PRIVATE
     -Wl,--wrap=dlsym -Wl,--wrap=bpftime_perf_event_raw)
   target_link_libraries(bpftime_syscall_server_tests PRIVATE

@@ -76,6 +76,18 @@ unsafe fn matches_name(name: Name) -> bool {
     regfree(re);
     ok
 }
+unsafe fn publish(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
+    #[cfg(feature = "llvm")]
+    if n != 0 && (*bpftime_config()).jit_enabled {
+        let label = CStr::from_ptr(name).to_bytes();
+        if !(cfg!(feature = "cuda") && label.starts_with(b"cuda__")
+            || cfg!(feature = "rocm") && label.ends_with(b"__rocm"))
+        {
+            return backend::compile(fd, code, n, name, ty);
+        }
+    }
+    bpftime_progs_create(fd, code, n, name, ty)
+}
 unsafe fn kernel_load(a: &mut Load, original: Ptr, n: usize, size: usize, name: Name) -> i32 {
     let count = a.count as usize;
     let code = a.code;
@@ -109,7 +121,7 @@ unsafe fn kernel_load(a: &mut Load, original: Ptr, n: usize, size: usize, name: 
             }
             buf.0.cast::<Insn>().add(i).write(insn);
         }
-        bpftime_progs_create(fd, buf.0, count, name, a.ty)
+        publish(fd, buf.0, count, name, a.ty)
     })
 }
 pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32 {
@@ -139,7 +151,7 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
     if let Err(e) = backend::verify(a.ty, a.code as Ptr, a.count as usize) {
         return e;
     }
-    fd::with_fd(|fd| bpftime_progs_create(fd, a.code as Ptr, a.count as usize, name, a.ty))
+    fd::with_fd(|fd| publish(fd, a.code as Ptr, a.count as usize, name, a.ty))
 }
 
 pub(super) unsafe fn execute(

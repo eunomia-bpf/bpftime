@@ -15,11 +15,11 @@
     - [build options](#build-options)
     - [Build and install the complete runtime in release mode(With ubpf jit)](#build-and-install-the-complete-runtime-in-release-modewith-ubpf-jit)
     - [Build and install the complete runtime in debug mode(With ubpf jit)](#build-and-install-the-complete-runtime-in-debug-modewith-ubpf-jit)
-    - [Build and install the complete runtime in release mode(With llvm jit)](#build-and-install-the-complete-runtime-in-release-modewith-llvm-jit)
+    - [Build and install the complete runtime in release mode with server-side AOT](#build-and-install-the-complete-runtime-in-release-mode-with-server-side-aot)
     - [Compile with LTO enabled](#compile-with-lto-enabled)
     - [Compile with userspace verifier](#compile-with-userspace-verifier)
     - [Compile with libbpf disabled](#compile-with-libbpf-disabled)
-    - [Reduce the size of the agent](#reduce-the-size-of-the-agent)
+    - [Server-side AOT](#server-side-aot)
     - [Testing targets](#testing-targets)
   - [Compile only the vm (No runtime, No uprobe)](#compile-only-the-vm-no-runtime-no-uprobe)
   - [More compile options](#more-compile-options)
@@ -35,7 +35,7 @@ assets next to the release notes:
   submodule. GitHub's automatic "Source code" archives omit submodules and do
   not build; use this archive for source builds and package recipes.
 - `bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz`: the `~/.bpftime`
-  install directory from the release Docker image (`RelWithDebInfo`, LLVM JIT).
+  install directory from the release Docker image (`RelWithDebInfo`).
   It is built on Ubuntu 24.04 and links against its system libraries; on
   other distributions, build from the source archive instead.
 - `SHA256SUMS`: checksums of both archives.
@@ -162,7 +162,7 @@ You may be interested in the following cmake options:
 - Ccache is used automatically when it is found on the system; there is no build option to toggle it.
 - `BPFTIME_ENABLE_ASAN`: Enable Address Sanitizer to detect memory errors. Default to `OFF`.
 - `ENABLE_EBPF_VERIFIER`: Whether to enable userspace eBPF verifier. Default to `OFF`.
-- `BPFTIME_LLVM_JIT`: Whether to use LLVM JIT as the ebpf runtime. Requires LLVM >= 15. It's recommended to enable this, since the ubpf intepreter is no longer maintained. Default to `ON`.
+- `BPFTIME_LLVM_JIT` enables server-side AOT with LLVM 15 or newer. Defaults to `OFF`.
 - `BPFTIME_UBPF_JIT`: Whether to use uBPF JIT backend. Default to `ON`.
 - `LLVM_DIR`: Specify the installing directory of LLVM. CMake may not discover the LLVM installation by default. Set this option to the directory that contains `LLVMConfig.cmake`, such as `/usr/lib/llvm-15/cmake` on Ubuntu
 - `BPFTIME_BUILD_WITH_LIBBPF`: Build bpftime with libbpf. When disabled, it can only be run in userspace but can be easily ported to other platforms, e.g. macOS. Default to `ON`.
@@ -189,7 +189,7 @@ cmake -Bbuild -DCMAKE_BUILD_TYPE=Debug -DBPFTIME_ENABLE_LTO=NO
 cmake --build build --config Debug --target install
 ```
 
-### Build and install the complete runtime in release mode(With llvm jit)
+### Build and install the complete runtime in release mode with server-side AOT
 
 ```bash
 cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_LTO=NO -DBPFTIME_LLVM_JIT=YES
@@ -200,7 +200,7 @@ cmake --build build --config RelWithDebInfo --target install
 
 Just set `BPFTIME_ENABLE_LTO` to `YES`
 
-For example, build  the package, with llvm-jit and LTO enabled:
+Build with server-side AOT and LTO enabled.
 
 ```sh
 cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_LTO=YES -DBPFTIME_LLVM_JIT=YES
@@ -225,25 +225,13 @@ cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBB
 cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
 ```
 
-### Reduce the size of the agent
+### Server-side AOT
 
-Most of `libbpftime-agent.so` is the statically linked LLVM that `BPFTIME_LLVM_JIT=ON` (the default) brings in. Frida and the other dependencies add only a few MB. If you do not need the LLVM JIT or `bpftime-aot`, build without it; programs then run on the uBPF VM, which becomes the default VM:
-
-```sh
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=OFF
-cmake --build build --config Release --target install
-```
-
-Sizes of `libbpftime-agent.so` from the same `Release` build tree (x86-64, GCC 12, LLVM 15):
-
-| | `BPFTIME_LLVM_JIT=ON` | `BPFTIME_LLVM_JIT=OFF` |
-| --- | --- | --- |
-| file | 76.4 MB | 28.4 MB |
-| after `strip --strip-debug` | 61.5 MB | 13.5 MB |
-| `.text` | 30.9 MB | 3.1 MB |
-| resident agent pages in a process started with `LD_PRELOAD` | 27 MB | 4.6 MB |
-
-A smaller agent is read and mapped faster, which mainly shortens the first injection into a process (`bpftime attach` or `LD_PRELOAD`) when the file is not in the page cache. Running `strip --strip-debug` on the installed `libbpftime-agent.so` removes the debug sections as well, at the cost of symbolized backtraces.
+`BPFTIME_LLVM_JIT=ON` enables ahead-of-time compilation at program load.
+Install the backend module beside the syscall server. The non-GPU host
+uses uBPF in both configurations and does not link LLVM. See the
+[VM loading contract](vm/README.md#2-server-side-aot) for supported objects
+and the trust boundary.
 
 ### Compile with CUDA/GPU attach support
 
@@ -276,11 +264,10 @@ sudo ./build/syscall-server/test/bpftime_runtime_tests
 
 ## Compile only the vm (No runtime, No uprobe)
 
-For a lightweight build without the runtime (only vm library and LLVM JIT):
+For a lightweight build without the runtime (standalone VM):
 
 ```bash
 make build-vm # build the simple vm with a simple jit
-make build-llvm # build the vm with llvm jit
 ```
 
 ## More compile options

@@ -249,6 +249,15 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
             }
         }
     }
+    #[cfg(aot)]
+    if cfg.jit_enabled && !(*p).cuda && !(*p).rocm {
+        if let Some(h) = get((*p).fd, 3) {
+            if h.value != 0 || h.aot_len != 0 {
+                let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
+                return bpftime_rs_prog_aot(p, bytes, len);
+            }
+        }
+    }
     bpftime_rs_load(p, false, if cfg.jit_enabled { vm } else { null_mut() })
 }
 unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {

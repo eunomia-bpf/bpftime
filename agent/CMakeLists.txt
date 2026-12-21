@@ -22,12 +22,9 @@ if(callback)
   set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/${callback}.rs")
   set(module "#[path = \"${source}\"] mod ${callback};")
 endif()
-if(BPFTIME_LLVM_JIT)
-  set(logger bpftime_llvm_set_logger)
-endif()
 set(links ${dir}/links.rs)
 file(GENERATE OUTPUT ${links} CONTENT
-  "backends!(${attach_register};${attach_factory};${logger});
+  "backends!(${attach_register};${attach_factory});
 ${module}
 ")
 

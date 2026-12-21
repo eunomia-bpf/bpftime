@@ -48,9 +48,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  BPFTIME_VM_NAME: llvm
-
 jobs:
   # The trigger paths above decide whether this workflow runs at all, so the
   # GPU job starts directly on the self-hosted GPU runners.

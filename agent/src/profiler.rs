@@ -27,8 +27,5 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
     if flag.is_null() || CStr::from_ptr(flag) != c"1" {
         return null_mut();
     }
-    if state() == IDLE {
-        configure_logger(log_target(null()));
-    }
     configure_rocm_profiler(version, client, init, fini)
 }

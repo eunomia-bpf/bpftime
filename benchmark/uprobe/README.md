@@ -7,12 +7,10 @@ cd /path/to/bpftime
 make benchmark
 ```
 
-This is the build the CI benchmark workflow
-(`.github/workflows/benchmarks.yml`) and [example_results.md](example_results.md)
-use: `RelWithDebInfo`, LLVM JIT, LTO, and the `bpf_probe_read*`/`bpf_probe_write_user`
-checks disabled. A tree built with `make build` (Debug) or without
-`-DBPFTIME_LLVM_JIT=1` measures a slower runtime, so its numbers are not
-comparable with the published results.
+The benchmark build uses `RelWithDebInfo`, server-side AOT, LTO and disabled
+`bpf_probe_read*`/`bpf_probe_write_user` checks. Historical results in
+[example_results.md](example_results.md) used in-host LLVM JIT. Rerun the
+baseline with the same execution mode before comparing latency.
 
 The default build checks every `bpf_probe_read*`/`bpf_probe_write_user`
 access (`ENABLE_PROBE_READ_CHECK`/`ENABLE_PROBE_WRITE_CHECK` are `ON`). To

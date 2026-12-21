@@ -42,7 +42,6 @@ on:
       - "!**.md"
 
 env:
-  BPFTIME_VM_NAME: llvm
   SPDLOG_LEVEL: debug
   BPFTIME_LOG_OUTPUT: console
   BPFTIME_SHARED_MEMORY_PATH: /dev/shm

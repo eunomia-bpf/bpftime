@@ -1,11 +1,12 @@
 [package]
-name = "bpftime-aot"
+name = "bpftime_aot"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [lib]
+path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-bpftime-object = { path = "../object" }
+llvmbpf = { path = "../../vm/llvm-jit", optional = true }

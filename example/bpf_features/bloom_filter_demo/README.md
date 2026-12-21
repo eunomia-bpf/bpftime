@@ -30,8 +30,6 @@ BPFTIME_VM_NAME=ubpf LD_PRELOAD=../../build/syscall-server/libbpftime-syscall-se
 BPFTIME_VM_NAME=ubpf LD_PRELOAD=../../build/agent/libbpftime-agent.so ./target
 ```
 
-**Note**: This demo requires `BPFTIME_VM_NAME=ubpf` environment variable to use the ubpf VM instead of the default llvm VM for compatibility.
-
 ## Bloom Filter Behavior Verification
 
 ### Test Principle

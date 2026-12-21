@@ -22,7 +22,8 @@ pub struct Insn {
 // uBPF has 64 slots. Slot zero is reserved by the bpftime adapter.
 // Registration order determines the slot, including repeated public IDs.
 pub struct Helpers {
-    ids: [Option<u32>; 63],
+    pub ids: [Option<u32>; 63],
+    pub targets: [usize; 63],
     count: usize,
     pub lddw: Lddw,
 }
@@ -31,6 +32,7 @@ impl Helpers {
     pub fn new() -> Self {
         Self {
             ids: [None; 63],
+            targets: [0; 63],
             count: 0,
             lddw: Lddw::default(),
         }
@@ -45,6 +47,15 @@ impl Helpers {
         *self.ids.get_mut(self.count)? = Some(id);
         self.count += 1;
         Some(self.count as u32)
+    }
+
+    pub fn target(&self, id: u32) -> Option<(usize, usize)> {
+        let slot = self.ids.iter().position(|i| *i == Some(id))?;
+        self.targets
+            .get(slot)
+            .copied()
+            .filter(|p| *p != 0)
+            .map(|p| (slot, p))
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {

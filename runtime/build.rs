@@ -140,12 +140,11 @@ fn main() {
             println!("cargo:rerun-if-changed={}", path.join(archive).display());
         }
     }
-    println!("cargo:rustc-check-cfg=cfg(llvm)");
+    println!("cargo:rustc-check-cfg=cfg(aot)");
     println!("cargo:rerun-if-env-changed=BPFTIME_LLVM_JIT");
-    if env::var("BPFTIME_LLVM_JIT").as_deref() != Ok("0") {
-        println!("cargo:rustc-cfg=llvm");
+    if env::var("BPFTIME_LLVM_JIT").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=aot");
     }
-
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");
     // LP64 pthread_mutex_t, in 8-byte words. The C++ consumer checks its libc.

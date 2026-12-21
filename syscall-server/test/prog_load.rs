@@ -20,8 +20,8 @@ fn main() {
     const TOKEN_CREATE: i32 = 36;
     const PROG_LOAD: i32 = 5;
 
-    // Socket filter: r0 = 0; exit.
-    let code = [0xb7u64, 0x95];
+    // The native object must resolve get_current_pid_tgid in the consumer.
+    let code = [0x0000_000e_0000_0085u64, 0x95];
     let mut attr = [0u64; 18];
     attr[0] = 1 | (code.len() as u64) << 32;
     attr[1] = code.as_ptr() as u64;
@@ -34,6 +34,14 @@ fn main() {
         let load_error = *errno;
         assert_eq!((probe, probe_error), (-1, 22));
         assert!(fd >= 0, "load failed with errno {load_error}");
+        if let Some(host) = std::env::args_os().nth(1) {
+            assert!(std::process::Command::new(host)
+                .arg(fd.to_string())
+                .env_remove("LD_PRELOAD")
+                .status()
+                .unwrap()
+                .success());
+        }
         drop(OwnedFd::from_raw_fd(fd as i32));
         assert_eq!(load_error, 0, "successful load retained the probe error");
     }

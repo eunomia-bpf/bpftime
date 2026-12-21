@@ -7,13 +7,6 @@ name = "bpftime"
 version = "1.0.0"
 
 [[package]]
-name = "bpftime-aot"
-version = "0.1.0"
-dependencies = [
- "bpftime-object",
-]
-
-[[package]]
 name = "bpftime-object"
 version = "0.1.0"
 
@@ -22,6 +15,13 @@ name = "bpftime_agent"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
+]
+
+[[package]]
+name = "bpftime_aot"
+version = "0.1.0"
+dependencies = [
+ "llvmbpf",
 ]
 
 [[package]]
@@ -106,6 +106,10 @@ version = "1.0.0"
 
 [[package]]
 name = "inline-hook-core"
+version = "0.1.0"
+
+[[package]]
+name = "llvmbpf"
 version = "0.1.0"
 
 [[package]]

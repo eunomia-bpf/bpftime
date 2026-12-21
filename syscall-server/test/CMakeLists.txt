@@ -76,22 +76,17 @@ if(${TEST_LCOV})
 endif()
 
 set_property(TARGET bpftime_runtime_tests PROPERTY CXX_STANDARD 20)
-if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)
-    # ORC resolves its statically linked EH-frame registration wrappers via
-    # the process symbol table (also needed by existing x86 runtime tests).
-    target_link_options(bpftime_runtime_tests PRIVATE -Wl,--export-dynamic)
-    target_link_options(bpftime_attach_ops_test PRIVATE -Wl,--export-dynamic)
-    if(BPFTIME_ENABLE_ROCM_ATTACH)
-        # HIP also loads a shared LLVM. Exported copies from our static LLVM
-        # would interpose its globals and can double-free them during shutdown.
-        target_link_options(bpftime_runtime_tests PRIVATE -Wl,--exclude-libs,ALL)
-    endif()
+if(BPFTIME_ENABLE_ROCM_ATTACH)
+    target_link_options(bpftime_runtime_tests PRIVATE -Wl,--exclude-libs,ALL)
 endif()
 if(${TEST_LCOV})
     target_link_options(bpftime_runtime_tests PRIVATE -lgcov)
     target_link_libraries(bpftime_runtime_tests PRIVATE gcov)
 endif()
 target_link_libraries(bpftime_runtime_tests PRIVATE runtime Catch2::Catch2WithMain)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    target_link_libraries(bpftime_runtime_tests PRIVATE atomic)
+endif()
 
 if(${ENABLE_EBPF_VERIFIER})
     target_compile_definitions(bpftime_runtime_tests PRIVATE ENABLE_EBPF_VERIFIER=1 ENABLE_BPFTIME_VERIFIER)

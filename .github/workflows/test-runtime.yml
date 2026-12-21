@@ -49,8 +49,6 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
-env:
-  BPFTIME_VM_NAME: llvm
 
 jobs:
   pick-runner:
@@ -160,16 +158,6 @@ jobs:
             exit 1
           fi
           df -h /dev/shm
-      - name: Setup conda
-        if: matrix.container != 'openeuler-2403sp2'
-        uses: conda-incubator/setup-miniconda@v3
-        with:
-          channels: conda-forge,bioconda
-          channel-priority: strict
-          miniforge-version: latest
-      - name: Install absl and protobuf
-        if: matrix.container != 'openeuler-2403sp2'
-        run: conda install libabseil libprotobuf
       - name: Install lcov
         if: "matrix.container == 'ubuntu-2204'"
         run: |
@@ -202,7 +190,6 @@ jobs:
         if: matrix.container != 'openeuler-2403sp2'
         run: |
           set -e
-          export BPFTIME_VM_NAME=llvm
           LLVM_CONFIG=""
           for c in llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15 llvm-config; do
             if command -v "$c" >/dev/null 2>&1; then LLVM_CONFIG="$c"; break; fi
@@ -226,7 +213,6 @@ jobs:
       - name: Test Runtime (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
-          export BPFTIME_VM_NAME=llvm
           sh .github/script/run_with_backtrace.sh ./build/syscall-server/test/bpftime_runtime_tests
       - name: Run moved component tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
@@ -236,14 +222,12 @@ jobs:
       - name: Run relocated attach eBPF and tail-call tests (Ubuntu/Fedora)
         if: matrix.container != 'openeuler-2403sp2'
         run: |
-          export BPFTIME_VM_NAME=llvm
           if [ "${{ matrix.container }}" = ubuntu-2204 ]; then export BPFTIME_CI_REQUIRE_KERNEL_TAILCALL=1; fi
           ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(attach_ebpf|tailcall|perf_event)_tests$'
       - name: Build runtime libs for example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
           set -e
-          export BPFTIME_VM_NAME=llvm
           LLVM_CONFIG=""
           for c in llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15 llvm-config; do
             if command -v "$c" >/dev/null 2>&1; then LLVM_CONFIG="$c"; break; fi
@@ -270,11 +254,10 @@ jobs:
           export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
           make -C example/malloc -j
 
-      - name: 'Run malloc example via LD_PRELOAD (LLVM server & agent, openEuler)'
+      - name: 'Run malloc example via LD_PRELOAD (server AOT, openEuler)'
         if: "matrix.container == 'openeuler-2403sp2'"
         shell: bash
         env:
-          BPFTIME_VM_NAME: llvm
           BPFTIME_LOG_OUTPUT: console
           SPDLOG_LEVEL: debug
           BPFTIME_SHARED_MEMORY_PATH: /dev/shm
