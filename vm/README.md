@@ -25,12 +25,19 @@ Enable `BPFTIME_LLVM_JIT` to include the [LLVM backend](llvm-jit/README.md).
 
 ### 1. VM Core (`vm-core/`)
 
-The `#![no_std]` core preserves the C ABI. Callers destroy each handle once
-and free any returned error string. The uBPF adapter patches up to 4,096
-instructions in 32 KiB of stack scratch. Larger programs use temporary heap
-storage. Adapter diagnostics use a fixed buffer and need a heap copy only
-when the caller requests an owned string. The runtime passes null for that
-output. Native uBPF still allocates its own program storage and diagnostics.
+The core reserves one of 1,024 static handles per VM. `ebpf_create` returns
+null when all are in use. Destroy each handle once to release its slot.
+The uBPF adapter patches up to 256 instructions in 2 KiB of stack space.
+Larger loads borrow one of four static buffers until the backend copies the
+program. Loads fail without waiting if all four are busy or the program
+exceeds uBPF's limit of 65,535 instructions.
+
+Callers own each error returned by `ebpf_load` or `ebpf_compile` and must
+release it with `free`, even after destroying the VM. The core uses `strdup`
+only for requested adapter diagnostics. It passes backend errors through
+or frees them when discarded, including intermediate compilation failures.
+The runtime requests no diagnostics. Native backends still allocate their
+own storage and error strings.
 
 - `src/lib.rs` exposes the C entry points and selects the backend.
 - `src/ubpf.rs` binds the native uBPF API.

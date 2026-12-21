@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use super::{free, malloc, message, patch::*, with_error, Error, Jit, Ptr};
+use super::{free, message, patch::*, with_error, Error, Jit, Ptr, Slot};
 use core::ffi::{c_char, CStr};
 use core::mem::MaybeUninit;
 use core::ptr::{self, null_mut, NonNull};
@@ -88,6 +88,10 @@ pub unsafe fn register(
     }
 }
 
+// uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
+const MAX_INSNS: usize = 65_535;
+static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { Slot::empty() }; 4];
+
 pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error: Error) -> i32 {
     if len == 0 {
         message(error, c"Empty program");
@@ -100,16 +104,18 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
     // uBPF copies the patched program. Never mutate the caller's bytecode.
     let bytes = len as usize;
     let mut scratch = MaybeUninit::<[Insn; 256]>::uninit();
-    let large = bytes > size_of_val(&scratch);
-    let buf = if large {
-        let buf = malloc(bytes);
-        if buf.is_null() {
-            message(error, c"Unable to allocate bytecode");
+    if bytes > MAX_INSNS * size_of::<Insn>() {
+        message(error, c"Too many instructions (max 65535)");
+        return -1;
+    }
+    let (buf, slot): (Ptr, _) = if bytes > size_of_val(&scratch) {
+        let Some(slot) = Slot::claim(&LARGE) else {
+            message(error, c"No large program buffer available");
             return -1;
-        }
-        buf
+        };
+        (slot.storage.get().cast(), Some(slot))
     } else {
-        scratch.as_mut_ptr().cast()
+        (scratch.as_mut_ptr().cast(), None)
     };
     // The copy initializes every field of the aligned instruction prefix.
     ptr::copy_nonoverlapping(code, buf.cast(), bytes);
@@ -124,8 +130,8 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
             -22 // EINVAL
         }
     };
-    if large {
-        free(buf);
+    if let Some(slot) = slot {
+        slot.release();
     }
     rc
 }
