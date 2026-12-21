@@ -5,6 +5,34 @@ core. The core has 1,572 of 2,985 production lines (52.66%). The remainder is
 950 ABI Rust lines, 377 assembly lines, 22 build script lines and 64 header
 lines. The line count includes comments and blank lines.
 
+## Round 10 checks
+
+The differential suite runs 34 linked x86-64 programs (2,896 steps) and
+49 AArch64 programs (3,343 steps). It compares a final observation per
+program. It exercises both x86 condition widths, 32 flag combinations,
+all 16 Arm conditions for all 16 NZCV combinations, untaken displacement
+extremes, page-crossing references, spills, guard operations and an
+FXSAVE/FXRSTOR round trip. The x86 fixture initializes FS before the
+compared region. PAC authentication, XSAVE hardware variants and exhaustive
+opcode coverage remain outside this test. On Arm Linux, run
+`python3 tests/isa_diff.py aarch64` to use the native toolchain and CPU.
+
+The negative tests count rejected inputs separately from recovery checks.
+They cover instruction windows, relocation ranges, bounded ELF metadata
+and relocation tables, registry reuse, stack overflow, API flags, slot
+permissions, active reclamation, signals during a parked callback and
+concurrent forks. The Arm relocator consumes complete words. Short Arm
+inputs are checked at the byte-window boundary. Verbatim copying does
+not imply that an arbitrary AArch64 word is architecturally valid.
+These are finite test counts, with no universal rejection claim.
+
+The separate Miri job uses nightly-2026-11-25 for the core tests including
+atomic return-stack operations. It scales down generated corpora and keeps
+the exhaustive retention schedules. The external decoder and host tools
+remain in stable CI. A full Miri run reported a Stacked Borrows violation
+in iced-x86 1.22.0 at decoder/handlers/legacy.rs:58. The gate excludes
+that integration target and does not check assembly or the C ABI.
+
 ## Round 9 measurement
 
 Pinned x86-64 CPU 0 medians and differences from full mode, in ns per call.
@@ -57,8 +85,9 @@ accesses assume mapped, ordinary memory. Privilege faults, asynchronous
 exceptions and the concurrency of code publication are outside this semantics.
 
 * AArch64 branch relocation connects the extracted function to execution
-  for B and BL. For the 19-bit and 14-bit groups, the theorems take
-  classification hypotheses and reduce both steps to the same operation
+  for B and BL. The `arm_relocated_fetch` theorem derives the
+  classification from the word loaded in memory. For the 19-bit and
+  14-bit groups it reduces both steps to the same operation
   and destination with their respective fallthrough addresses. These
   groups include conditional, compare and test branches, literal loads
   and prefetch. ADR and ADRP preserve the destination register and
@@ -93,7 +122,11 @@ exceptions and the concurrency of code publication are outside this semantics.
   The inline body is separate from the 80-byte array. The full x86 continuation
   starts at byte 116 and the body at 128. On Arm the tail starts at byte
   64. Composition through the dispatcher, relocated prologue and continuation
-  is still open.
+  is still open. [Entry composition](../verification/InlineHookCore/Isa/EndToEnd.lean)
+  joins the patched transfer and extracted thunk on both architectures.
+  Arm uses the extracted branch encoder. Intel requires the loaded E9
+  opcode and the resolved rel32 destination. The final PC in these four
+  results is the dispatcher address.
 
 ## Dispatchers
 
@@ -120,6 +153,17 @@ offset 512. `guard_release` checks the store through R14. The ABI requires
 the dispatcher to preserve these callee-saved registers. Extended state
 is opaque and assumes compatible save and restore masks.
 
+Both `override_steps` results execute the synchronized override stubs
+from memory, preserving the result present on arrival. The Arm full and
+quick prefix proofs establish alignment immediately before the BL slot
+under per-instruction fetch hypotheses. Intel integer halves use equality
+of the current decoded instruction with the synchronized scan. The integer
+halves preserve the vector bank on either side of the external call.
+`saved_slice` handles arbitrary byte widths and `extended_roundtrip`
+instantiates it for 2,688 bytes, assuming preservation of R12 and the
+saved bytes. Establishing all dispatcher fetch and spill hypotheses
+from a single initial disjoint memory layout remains open.
+
 The frame proofs track the origin and lane of each saved stack byte.
 A partial overwrite or a reload at the wrong offset loses the source register.
 The kernel checks byte round trips and preservation outside the write range.
@@ -143,7 +187,7 @@ preserves the vector bank. Separate disassembly checks inspect the optimized
 archive for FP, SIMD and unexpected external calls. The shared objects have
 their local symbols stripped. Callbacks remain the caller's responsibility.
 
-The differential test links two small static programs at a known address
+The differential test links static programs at a known address
 and supplies their .text sections to the same Lean fetch loops. It compares
 selected registers, flags and the observation PC after native or emulated
 execution. SP is compared with its expected restored value in Lean.
@@ -250,10 +294,27 @@ equivalence to an ISA specification.
 ELF read widths, header extent, relocation record arithmetic, load bias
 and segment bounds, mapping spans and auxiliary vector pairs. The loaded
 image adapter, debug formatting and the atomic stack wrappers remain
-outside extraction. The earlier 27 bounded checks have only partial
-unbounded replacements. In particular, full loaded-image search, all
-validator acceptance and corruption cases, landing-pad selection, exact
-mapping minimality and the entire registry reuse sequence are open.
+outside extraction. New results cover the following extracted paths.
+
+- [Pages](../verification/InlineHookCore/Verification/Pages.lean) proves
+  that a successful `layout::pages` result covers the requested bytes and
+  lies within every other aligned cover. This implies uniqueness.
+- [Landing](../verification/InlineHookCore/Verification/Landing.lean)
+  derives an inductive description of the actual iterator prefix. BTI
+  preserves the signing state. PACIASP can only change false to true.
+  A successful stop excludes both PAC forms and all four BTI words.
+- [Registry](../verification/InlineHookCore/Verification/Registry.lean)
+  covers arbitrary serialized histories of successful mutations and
+  lookups from an empty generation array. A removed generation cannot
+  be found or removed again. Occupancy is bounded by 64 and conflicting
+  reservations cannot succeed. The conflict key is a target for inline
+  requests and a slot address for GOT requests.
+- `remap_checked` reconstructs a paired path of whole decoded instructions
+  from offset zero to the exact requested internal boundary. Internal
+  RIP-relative data references cannot pass this remapping check.
+
+Full loaded-image search and general validator corruption and truncation
+rejection through the extracted validation loop remain open.
 
 ## Release linkage and trusted boundary
 
@@ -288,5 +349,8 @@ with `GLIBC_TUNABLES` unset and exercises all six mode and hook combinations.
 Trusted components include the compiler, linker, kernel, raw mappings,
 syscalls, callback ABI, TLS implementation and cache maintenance. The
 AArch64 build disables outlined atomics and Rust warns about that unstable
-feature. There is no unwind bridge through generated code or pending returns.
+feature. With that flag removed on Rust 1.98.1, the optimized
+`ih_dispatch_fast` archive member contains calls to `__aarch64_ldadd8_relax`,
+`__aarch64_ldadd8_rel` and `__aarch64_swp8_relax`. The release build retains
+the flag to keep these calls out of the dispatcher. There is no unwind bridge through generated code or pending returns.
 See the [caller contract](bpftime-integration.md).

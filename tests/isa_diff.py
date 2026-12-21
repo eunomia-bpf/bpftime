@@ -1,5 +1,7 @@
 """Run the very same linked .text in Lean and Linux/QEMU."""
+import argparse
 import json
+import platform
 import struct
 import subprocess
 import tempfile
@@ -132,7 +134,8 @@ observe:
 
 def run(arch, asm, steps):
     arm = arch == "aarch64"
-    tool = "aarch64-linux-gnu-" if arm else ""
+    native = platform.machine() == arch
+    tool = "" if native else arch + "-linux-gnu-"
     with tempfile.TemporaryDirectory() as folder:
         elf = Path(folder) / "case"
         image = elf.with_suffix(".bin")
@@ -142,7 +145,7 @@ def run(arch, asm, steps):
         subprocess.run([tool + "objcopy", "-O", "binary", "-j", ".text", elf, image], check=True)
         symbols = subprocess.check_output([tool + "nm", elf], text=True)
         pc, = [int(line.split()[0], 16) for line in symbols.splitlines() if line.endswith(" observe")]
-        data = subprocess.check_output((["qemu-aarch64"] if arm else []) + [elf], timeout=10)
+        data = subprocess.check_output(([] if native else ["qemu-" + arch]) + [elf], timeout=10)
         if arm:
             a, b, c, d, lr, nzcv, lo, hi = struct.unpack("<8Q", data)
             expected = [pc, a, b, c, d, lr, lo + (hi << 64), nzcv, 65536, 0]
@@ -153,8 +156,138 @@ def run(arch, asm, steps):
             [ROOT / "verification/.lake/build/bin/isa-check", arch, image, str(steps)]))
         if actual != expected:
             raise SystemExit(f"{arch}: Lean {actual}, observed {expected}")
-        print(arch, steps, "steps matched")
+        return steps
 
 
-run("x86_64", X86, 29)
-run("aarch64", ARM, 31)
+def intel_frame():
+    # A private zero word supplies fs:0. The setup runs before the compared body.
+    setup = """
+.intel_syntax noprefix
+.text
+body:
+"""
+    init = """
+.global _start
+_start:
+ mov eax,158
+ mov edi,0x1002
+ lea rsi,[rip+tls]
+ syscall
+ test eax,eax
+ jnz fail
+ jmp body
+fail:
+ ud2
+tls: .quad 0
+"""
+    code = [
+        "endbr64", "mov rax,qword ptr fs:0", "test eax,eax", "jne fail_local",
+        "mov r12,qword ptr fs:0", "mov rbp,rsp", "sub rsp,2696", "and rsp,-64",
+        "mov r12,rsp", "mov r14,r12", "lea rdi,[r12+512]", "xor eax,eax",
+        "mov ecx,8", "cld", "rep stosq", "mov byte ptr [r14+592],0",
+        "cmp byte ptr [r12+592],0", "jne fail_local", "mov byte ptr [r12+592],1",
+        "cmp byte ptr [r12+592],0", "je fail_local", "mov byte ptr [r14+592],0",
+        "movabs r13,1", "test r13,r13", "je fail_local", "xor edx,edx",
+        "push rdx", "push rdx", "movabs rax,0x1122334455667788", "push rax", "push r13", "movaps xmm1,[rsp]",
+        "fxsave64 [r12]", "movaps xmm1,[rsp+16]", "fxrstor64 [r12]",
+        "movaps [rsp],xmm1", "pop rcx", "pop rax", "mov [rbp-8],rax",
+        "mov rsp,rbp", "lea rsp,[rsp-8]", "mov r11,[rsp]", "lea rsp,[rsp+8]",
+        "cmp rax,[rip+expected]", "jne fail_local", "lea r11,[rip+record]",
+        "mov rax,[r11+40]", "lea rsp,[rsp-120]", "push rax", "lea rsp,[rsp+128]",
+        "notrack jmp qword ptr [rsp-128]",
+    ]
+    return setup + "\n".join(code) + """
+fail_local:
+ ud2
+expected: .quad 0x1122334455667788
+record: .zero 40
+ .quad observe
+observe:""" + X86.split("observe:")[1] + init, len(code)
+
+
+def bounds(width):
+    return [-(1 << (width - 1)), -1, 0, 1, (1 << (width - 1)) - 1]
+
+
+def intel_case(bits):
+    # Force both Jcc widths. A wrong decision hits UD2 in one of the engines.
+    cf, pf, zf, sf, of = [bool(bits & (1 << i)) for i in range(5)]
+    flags = 2 | cf | pf << 2 | zf << 6 | sf << 7 | of << 11
+    even = (of, cf, zf, cf or zf, sf, pf, sf != of, zf or sf != of)
+    code = [f"movabs rax,{flags}", "push rax", "popfq"]
+    count = len(code)
+    for wide in (False, True):
+        for c in range(16):
+            take = even[c // 2] != bool(c % 2)
+            # Conditional branch to trap on a false prediction. Otherwise
+            # jump past the trap, checking the unconditional transfer too.
+            op = f".byte 15,{128+c}\n.long 1f-.-4" if wide else f".byte {112+c},1f-.-1"
+            code.extend([op, "ud2" if take else "jmp 2f", "1:", "nop" if take else "ud2", "2:"])
+            count += 2
+    # Untaken displacements can reach beyond the mapped text.
+    skip = 5 if zf else 4
+    for short, near in zip(bounds(8), bounds(32)):
+        code.extend([f".byte {112+skip},{short}", f".byte 15,{128+skip}\n.long {near}"])
+        count += 2
+    # Observe the effective address without dereferencing outside the image.
+    disp = bounds(32)[bits % 5]
+    value = (0x8000000000000001 * (bits + 1)) % (1 << 64)
+    tail = [f"movabs rax,{value}", "mov rcx,rax", "push rcx", "push rax",
+            "movaps xmm0,[rsp]", "lea rsp,[rsp-16]", "movaps [rsp],xmm0",
+            "pop rax", "pop rcx", "lea rsp,[rsp+16]", f"lea r11,[rip+{disp}]"]
+    asm = X86.split(" endbr64")[0] + "\n".join(code + tail)
+    return asm + "\nobserve:" + X86.split("observe:")[1], count + len(tail)
+
+
+def arm_case(bits, variant):
+    n, z, c, v = [bool(bits & (1 << i)) for i in (3, 2, 1, 0)]
+    even = (z, c, n, v, c and not z, n == v, not z and n == v, True)
+    code = ["mrs x5,tpidr_el0", "mov x6,sp", "ldr x0,flags", "msr nzcv,x0"]
+    count = len(code)
+    for cond in range(16):
+        take = cond == 15 or even[cond // 2] != bool(cond % 2)
+        code.extend([f".inst {0x54000040 | cond}", "brk #1" if take else "b 2f",
+                     "nop" if take else "brk #2", "2:"])
+        count += 2
+    for d14, d19 in zip(bounds(14), bounds(19)):
+        cc = 1 if z else 0
+        code.extend([f".inst {0x54000000 | ((d19 & 0x7ffff) << 5) | cc}",
+                     f".inst {0xb500001f | ((d19 & 0x7ffff) << 5)}",
+                     f".inst {0xb700001f | ((d14 & 0x3fff) << 5)}"])
+        count += 3
+    # Across a page boundary, retain both forms of 21-bit address in x1/x2.
+    imm = bounds(21)[(bits + variant) % 5] & 0x1fffff
+    field = ((imm & 3) << 29) | ((imm >> 2) << 5)
+    load = ["ldr w0,val", "ldr x0,val", "ldrsw x0,val"][variant]
+    vec = ["ldr s0,val", "ldr d0,val", "ldr q0,val"][variant]
+    tail = ["hint #34", "hint #36", "hint #38", load, vec, "sub sp,sp,#64", "stp q0,q0,[sp,#16]", "stp x0,x0,[sp]",
+            "ldp x3,x4,[sp]", "ldp q1,q0,[sp,#16]", "str w3,[sp]", "ldr w4,[sp]",
+            "add sp,sp,#64", "prfm pldl1keep,val",
+            f".inst {0x10000001 | field}",
+            f".inst {0x90000002 | field}", "adr x30,observe"]
+    asm = ARM.split(" hint")[0] + "\n".join(code) + f"""
+ b cross
+ .balign 8
+flags: .quad {bits << 28}
+ .balign 4096
+val: .quad {0x1234567880000000 + bits}, {variant + 1}
+ .balign 4096
+cross:
+""" + "\n".join(tail)
+    return asm + "\nobserve:" + ARM.split("observe:")[1], count + 1 + len(tail)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("arch", nargs="*", help="defaults to both architectures")
+    for arch in parser.parse_args().arch or ["x86_64", "aarch64"]:
+        if arch == "x86_64":
+            cases = [(X86, 29), intel_frame()] + [intel_case(i) for i in range(32)]
+        elif arch == "aarch64":
+            cases = [(ARM, 31)] + [arm_case(i, j) for i in range(16) for j in range(3)]
+        else:
+            parser.error(f"unsupported architecture {arch}")
+        steps = sum(run(arch, *case) for case in cases)
+        if steps < 2000:
+            raise SystemExit("insufficient execution coverage")
+        print(arch, len(cases), "programs,", steps, "steps matched")

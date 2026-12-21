@@ -335,3 +335,161 @@ theorem full_transfer (busy fx resume replace : Bool)
   cases busy <;> cases fx <;> cases resume <;> cases replace <;>
     first | contradiction | decide +kernel
 end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+
+-- The interpreter treats both extended-save encodings as an opaque region.
+-- The callback can change all memory outside the saved slice.
+theorem extended_roundtrip (s t : State) (next : Addr)
+    (base : t.gpr 12 = s.gpr 12)
+    (frame : ∀ i : Nat, i < 2688 → t.mem (s.gpr 12 + BitVec.ofNat 64 i) =
+      (execute s (.save false) next).mem (s.gpr 12 + BitVec.ofNat 64 i)) :
+    (execute t (.save true) next).xsave_state = s.xsave_state := by
+  change read t.mem (t.gpr 12) 2688 = s.xsave_state
+  rw [base]
+  exact saved_slice s.mem t.mem (s.gpr 12) 2688 s.xsave_state (by decide) frame
+
+end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+
+def imageAt (s : State) (code : List Byte) :=
+  ∀ i : Nat, i < code.length → s.mem (s.rip + BitVec.ofNat 64 i) = code[i]?.getD 0
+
+private def windowAt (s : State) (off : Nat) : Bytes :=
+  fun i => s.mem (s.rip + BitVec.ofNat 64 off + BitVec.ofNat 64 i)
+
+private theorem at_offset (s : State) (code : List Byte) (h : imageAt s code)
+    (off i : Nat) (fits : off + i < code.length) :
+    windowAt s off i = code[off+i]?.getD 0 := by
+  unfold windowAt
+  rw [BitVec.add_assoc,← BitVec.ofNat_add,h _ fits]
+
+theorem override_steps (s : State) (fast : Bool)
+    (ready : s.fault = false) (running : s.halted = false)
+    (image : imageAt s (if fast then fast_overrideCode else overrideCode)) :
+    let t := steps s (if fast then 2 else 3)
+    let sp := s.gpr 4 + (if fast then 0 else 136)
+    t.rip = read s.mem sp 8 ∧ t.gpr 4 = sp + 8 ∧ t.gpr 0 = s.gpr 0 ∧
+    t.mem = s.mem ∧ t.rflags = s.rflags ∧ t.xsave_state = s.xsave_state ∧ t.fault = false := by
+  have b := at_offset s _ image
+  have head : decode (windowAt s 0) = (4,.nop) := by
+    cases fast <;>
+      simp [decode,b 0 0 (by decide),b 0 1 (by decide),b 0 2 (by decide),b 0 3 (by decide),
+        overrideCode,fast_overrideCode]
+  unfold windowAt at head
+  rw [show s.rip + BitVec.ofNat 64 0 = s.rip from BitVec.add_zero _] at head
+  cases fast
+  · have adjust : decode (windowAt s 4) = (8,.adjust 136) := by
+      simp [decode,dword,b 4 0 (by decide),b 4 1 (by decide),b 4 2 (by decide),
+        b 4 3 (by decide),b 4 4 (by decide),b 4 5 (by decide),b 4 6 (by decide),
+        b 4 7 (by decide),overrideCode]
+    have ret : decode (windowAt s 12) = (1,.ret 0) := by
+      simp [decode,b 12 0 (by decide),overrideCode]
+    unfold windowAt at adjust ret
+    erw [steps,step,head]
+    simp only [ready,running,Bool.or_self,Bool.false_eq_true,ite_false,execute]
+    erw [steps,step,adjust]
+    simp only [Bool.or_self,Bool.false_eq_true,ite_false,execute,put,BitVec.add_assoc]
+    erw [steps,step,ret]
+    simp [steps,execute,put,BitVec.add_assoc]
+  · have ret : decode (windowAt s 4) = (1,.ret 0) := by
+      simp [decode,b 4 0 (by decide),fast_overrideCode]
+    unfold windowAt at ret
+    erw [steps,step,head]
+    simp only [ready,running,Bool.or_self,Bool.false_eq_true,ite_false,execute]
+    erw [steps,step,ret]
+    simp [steps,execute,put]
+end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+
+-- A trace records the length and opcode decoded at the current PC. Displacements
+-- in the external call are left to the linker, so split at its instruction.
+def fetched (s : State) : List (Nat × Op) → Prop
+  | [] => True
+  | i :: rest =>
+    let b := fun j => s.mem (s.rip + BitVec.ofNat 64 j)
+    decode b = i ∧ fetched (step s b) rest
+
+def integerOps : List Op :=
+  [.nop,.jump11,.adjust (-8),.adjust 8,.imm 11 0,.mov 7 11,.mov 6 4,.mov 11 0,
+   .push 10,.push 0,.push 9,.push 8,.push 1,.push 2,.push 6,.push 7,
+   .pop 10,.pop 0,.pop 9,.pop 8,.pop 1,.pop 2,.pop 6,.pop 7]
+
+def deltaSP : Op → Addr
+  | .push _ => -8
+  | .pop _ => 8
+  | .adjust n => n
+  | _ => 0
+
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+private def Effect (s : State) (op : Op) (next : Addr) : Prop :=
+    let t := execute s op next
+    t.gpr 4 = s.gpr 4 + deltaSP op ∧ t.xsave_state = s.xsave_state ∧
+    t.fault = s.fault ∧ t.halted = s.halted
+
+private theorem integer_effect (s : State) (op : Op) (next : Addr)
+    (allowed : integerOps.contains op) : Effect s op next := by
+  have h : op ∈ integerOps := by simpa using allowed
+  simp only [integerOps,List.mem_cons,List.not_mem_nil,or_false] at h
+  rcases h with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;>
+    simp [Effect,execute,put,push,deltaSP,BitVec.sub_eq_add_neg]
+
+theorem integer_steps (s : State) (code : List (Nat × Op))
+    (ready : s.fault = false) (running : s.halted = false)
+    (load : fetched s code) (ok : (code.map Prod.snd).all integerOps.contains) :
+    let t := steps s code.length
+    t.gpr 4 = s.gpr 4 + ((code.map Prod.snd).map deltaSP).sum ∧
+    t.xsave_state = s.xsave_state ∧ t.fault = false ∧ t.halted = false := by
+  induction code generalizing s with
+  | nil => simp [steps,ready,running]
+  | cons pair code ih =>
+    obtain ⟨n,op⟩ := pair
+    obtain ⟨dec,rest⟩ := load
+    simp only [List.map_cons,List.all_cons,Bool.and_eq_true] at ok
+    have head := integer_effect s op (s.rip + BitVec.ofNat 64 n) ok.1
+    unfold Effect at head
+    simp only [step,dec,ready,running,Bool.or_self,Bool.false_eq_true,ite_false] at rest
+    have tail := ih _ (head.2.2.1.trans ready) (head.2.2.2.trans running) rest ok.2
+    simp only [List.length_cons,steps,step,dec,ready,running,Bool.or_self,Bool.false_eq_true,
+      ite_false,List.map_cons,List.sum_cons,tail.1,tail.2.1,tail.2.2.1,tail.2.2.2,head.1,
+      head.2.1,BitVec.add_assoc,and_self]
+
+def intCall (leave : Bool) : Nat := if leave then 6 else 12
+
+theorem integer_halves (s t : State) (leave : Bool)
+    (ready : s.fault = false) (running : s.halted = false)
+    (returned : t.fault = false) (live : t.halted = false)
+    (aligned : s.gpr 4 &&& 15 = if leave then 0 else 8)
+    (pre : fetched s ((scan (quick leave true) 64).take (intCall leave)))
+    (post : fetched t ((scan (quick leave true) 64).drop (intCall leave + 1))) :
+    let a := steps s (intCall leave)
+    let b := steps t (if leave then 4 else 11)
+    a.gpr 4 &&& 15 = 0 ∧ a.xsave_state = s.xsave_state ∧
+    b.xsave_state = t.xsave_state ∧ b.gpr 4 = t.gpr 4 + (if leave then 16 else 72) ∧
+    (scan (quick leave true) 64)[intCall leave]? = some (5,.jump true false 0) := by
+  have before := integer_steps s _ ready running pre (by cases leave <;> decide +kernel)
+  have after := integer_steps t _ returned live post (by cases leave <;> decide +kernel)
+  have facts :
+      let ops := scan (quick leave true) 64
+      let a := ops.take (intCall leave)
+      let b := ops.drop (intCall leave + 1)
+      a.length = intCall leave ∧ b.length = (if leave then 4 else 11) ∧
+      ((a.map Prod.snd).map deltaSP).sum = -(if leave then 16 else 72) ∧
+      ((b.map Prod.snd).map deltaSP).sum = (if leave then 16 else 72) ∧
+      ops[intCall leave]? = some (5,.jump true false 0) := by
+    cases leave <;> decide +kernel
+  obtain ⟨la,lb,da,db,call⟩ := facts
+  rw [la,da] at before
+  rw [lb,db] at after
+  refine ⟨?_,before.2.1,after.2.1,after.1,call⟩
+  rw [before.1]
+  have a := CallFrame.aligned (s.gpr 4) false leave true (by simpa using aligned)
+  simpa [BitVec.sub_eq_add_neg] using a
+end X86Dispatcher

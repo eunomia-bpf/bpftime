@@ -46,7 +46,7 @@ fn total_boundaries() {
 fn elf_generated_invalid() {
     let mut bytes = [0u8; 512];
     let mut seed = 17u64;
-    for _ in 0..10000 {
+    for _ in 0..if cfg!(miri) { 64 } else { 10000 } {
         for b in &mut bytes {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             *b = (seed >> 32) as u8;

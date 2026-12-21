@@ -145,3 +145,39 @@ theorem disjoint_byte {α : Type} (m : Bytes α) (p n i : Nat) (src : α)
     omega
   · rfl
 end CallFrame
+namespace Isa
+theorem read_lane (m : Memory) (p : Addr) (n i : Nat) (lt : i < n*8) :
+    (read m p n).getLsbD i = (m (p + BitVec.ofNat 64 (i/8))).getLsbD (i%8) := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    rw [read,BitVec.getLsbD_setWidth,BitVec.getLsbD_append]
+    simp only [lt,decide_true,Bool.true_and]
+    split
+    · exact ih (by omega)
+    · rw [show i / 8 = n by omega,show i % 8 = i - n*8 by omega]
+
+theorem read_after_write (m : Memory) (p : Addr) (n : Nat) (v : BitVec (n*8))
+    (fits : n ≤ 2^64) : read (write m p n v) p n = v := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have cancel : p + BitVec.ofNat 64 (i/8) - p = BitVec.ofNat 64 (i/8) := by bv_decide
+  rw [read_lane _ _ _ _ hi,write,cancel,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega),
+      ite_eq_left (by omega),BitVec.getLsbD_extractLsb']
+  simp [show i / 8 * 8 + i % 8 = i by omega,show i % 8 < 8 by omega]
+
+theorem read_preserved (m m' : Memory) (p : Addr) (n : Nat)
+    (same : ∀ i : Nat, i < n → m' (p + BitVec.ofNat 64 i) = m (p + BitVec.ofNat 64 i)) :
+    read m' p n = read m p n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [read_lane _ _ _ _ hi,read_lane _ _ _ _ hi,same _ (by omega)]
+
+theorem saved_slice (m m' : Memory) (p : Addr) (n : Nat) (v : BitVec (n*8))
+    (fits : n ≤ 2^64)
+    (abi : ∀ i : Nat, i < n → m' (p + BitVec.ofNat 64 i) =
+      write m p n v (p + BitVec.ofNat 64 i)) :
+    read m' p n = v :=
+  (read_preserved _ _ _ _ abi).trans (read_after_write m p n v fits)
+
+end Isa

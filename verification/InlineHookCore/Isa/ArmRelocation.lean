@@ -617,3 +617,65 @@ theorem extracted_continuation (s : AArch64.State) (pc dest : U64) (word : U32)
   rw [eq,AArch64.step,ready,dec]
   simp [AArch64.execute,addr]
   exact addr _
+
+-- Derive the relocation class from the input word. Only memory loading,
+-- readiness and a successful extraction are supplied by the caller.
+set_option maxHeartbeats 2000000 in
+theorem arm_relocated_fetch (w z : U32) (p dst : U64) (s : AArch64.State)
+    (ready : s.fault = false)
+    (src : Isa.read s.mem p.bv 4 = w.bv) (out : Isa.read s.mem dst.bv 4 = z.bv)
+    (h : aarch64.relocate w p dst = ok (.Ok z)) :
+    let a := AArch64.steps {s with pc := p.bv} 1
+    let b := AArch64.steps {s with pc := dst.bv} 1
+    if w &&& 2080374784#u32 = 335544320#u32 then
+      a.pc = p.bv + Relocation.branchOffset w.bv 26 0 ∧
+      b = (if w.bv.getLsbD 31 then AArch64.put a 30 (dst.bv+4) else a)
+    else if w &&& 520093696#u32 = 268435456#u32 then b = {a with pc := dst.bv+4}
+    else if AArch64.is19 w.bv then
+      let op := AArch64.decode19 (w.bv &&& 0xff00001f)
+      let t := p.bv + Relocation.branchOffset w.bv 19 5
+      a = AArch64.execute {s with pc := p.bv} op t (p.bv+4) ∧
+      b = AArch64.execute {s with pc := dst.bv} op t (dst.bv+4)
+    else if AArch64.is14 w.bv then
+      let op := AArch64.decode14 (w.bv &&& 0xfff8001f)
+      let t := p.bv + Relocation.branchOffset w.bv 14 5
+      a = AArch64.execute {s with pc := p.bv} op t (p.bv+4) ∧
+      b = AArch64.execute {s with pc := dst.bv} op t (dst.bv+4)
+    else z = w ∧ b = AArch64.step {s with pc := dst.bv} w.bv := by
+  simp only [AArch64.steps,src,out]
+  split
+  · exact relocated_branch_step _ _ _ _ s ready ‹_› h
+  rename_i nb
+  split
+  · exact address_step _ _ _ _ s ready ‹_› h
+  rename_i na
+  have test19 : AArch64.is19 w.bv = true ↔
+      w &&& 4278190080#u32 = 1409286144#u32 ∨ w &&& 2113929216#u32 = 872415232#u32 ∨
+        w &&& 989855744#u32 = 402653184#u32 := by
+    simp only [AArch64.is19,Bool.or_eq_true,beq_iff_eq,or_assoc]
+    have eq (x y : U32) : x.bv = y.bv ↔ x = y := by
+      exact ⟨fun e => UScalar.eq_of_val_eq (congrArg BitVec.toNat e),congrArg UScalar.bv⟩
+    exact or_congr (eq _ _) (or_congr (eq _ _) (eq _ _))
+  have test14 : AArch64.is14 w.bv = true ↔ w &&& 2113929216#u32 = 905969664#u32 := by
+    simp only [AArch64.is14,beq_iff_eq]
+    exact ⟨fun e => UScalar.eq_of_val_eq (congrArg BitVec.toNat e), fun e => congrArg UScalar.bv e⟩
+  split
+  · rename_i f
+    apply step19 w z p dst s _ na f h ready
+    simp only [aarch64.class,lift,bind_ok,ite_eq_right nb]
+    rcases test19.mp f with e|e|e <;> simp [e]
+  rename_i nf
+  obtain ⟨nc,other⟩ := not_or.mp (mt test19.mpr nf)
+  obtain ⟨nr,nl⟩ := not_or.mp other
+  split
+  · rename_i f
+    apply step14 w z p dst s _ na f h ready
+    simp only [aarch64.class,lift,bind_ok,nb,nc,nr,nl,ite_false]
+    simp only [test14.mp f,ite_true]
+  rename_i nt
+  have none : aarch64.class w = ok .None := by
+    simp only [aarch64.class,lift,bind_ok,nb,nc,nr,nl,mt test14.mpr nt,ite_false]
+  have noTarget : aarch64.target w p = ok .None := by
+    simp only [aarch64.target,lift,bind_ok,na,ite_false,none,core.option.Option.map]
+  have same := ((arm_relocation _ _ _ _ h).2.2 noTarget).2
+  exact ⟨same,by rw [same]⟩

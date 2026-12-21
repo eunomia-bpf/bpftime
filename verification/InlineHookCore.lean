@@ -1,3 +1,7 @@
+import InlineHookCore.Verification.Registry
+import InlineHookCore.Isa.EndToEnd
+import InlineHookCore.Verification.Landing
+import InlineHookCore.Verification.Pages
 import InlineHookCore.Verification.ArmMemoryModel
 import InlineHookCore.Verification.Interleaving
 import InlineHookCore.Verification.Probes

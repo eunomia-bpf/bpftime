@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[test]
 fn validator_mutations() {
     let mut cases = 0;
-    for displacement in -128i32..128 {
+    let radius = if cfg!(miri) { 2i32 } else { 128 };
+    for displacement in -radius..radius {
         let mut input = vec![0x48, 0x8b, 0x05];
         input.extend_from_slice(&(displacement + 8192).to_le_bytes());
         input.extend_from_slice(&[0x75, 32, 0x90]);
@@ -28,7 +29,7 @@ fn validator_mutations() {
         0x14000000, 0x94000000, 0x54000000, 0xb4000000, 0x36000000, 0x10000000, 0x90000000,
         0x58000000,
     ] {
-        for displacement in 1..256 {
+        for displacement in 1..if cfg!(miri) { 3 } else { 256 } {
             let instruction = op | (displacement << 5);
             let rewritten = aarch64::relocate(instruction, 0x100000, 0x101000).unwrap();
             aarch64::validate(instruction, rewritten, 0x100000, 0x101000).unwrap();
@@ -50,7 +51,8 @@ fn return_stack_generated_sequences() {
     let mut reference = Vec::new();
     let mut state = 71u64;
     let mut dropped = 0;
-    for invocation in 0..1_000_000 {
+    let operations = if cfg!(miri) { 4096 } else { 1_000_000 };
+    for invocation in 0..operations {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -73,8 +75,8 @@ fn return_stack_generated_sequences() {
         }
         assert_eq!(depth.load(Ordering::Relaxed), reference.len());
     }
-    assert!(dropped > 100000);
-    eprintln!("return stack: 1000000 generated push/pop operations, {dropped} bounded overflow rejections");
+    assert!(dropped > operations / 10);
+    eprintln!("return stack: {operations} generated push/pop operations, {dropped} bounded overflow rejections");
 }
 // Exhaust every interleaving of two callers' six execution stages and one
 // detach operation. Exercise retention without automatic

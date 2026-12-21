@@ -283,3 +283,161 @@ theorem full_transfer (resume replace pending : Bool)
   rw [assembled_return,assembled_frame,assembled_override]
   cases resume <;> cases replace <;> cases pending <;> first | contradiction | decide +kernel
 end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+
+-- Each word is read from the memory current at that instruction, so stores
+-- overlapping a later instruction must also satisfy its byte equality.
+def fetched (s : State) : List Word → Prop
+  | [] => True
+  | w :: ws => read s.mem s.pc 4 = w ∧ fetched (step s w) ws
+
+theorem replay (s : State) (ws : List Word) (h : fetched s ws) :
+    steps s ws.length = ws.foldl step s := by
+  induction ws generalizing s with
+  | nil => rfl
+  | cons w ws ih =>
+    obtain ⟨hw,hrest⟩ := h
+    rw [List.length_cons,steps,hw,List.foldl_cons,ih _ hrest]
+
+set_option maxRecDepth 8192
+set_option maxHeartbeats 3000000
+
+theorem override_steps (s : State) (fast : Bool)
+    (ready : s.fault = false)
+    (load : fetched s (if fast then fast_overrideCode else overrideCode)) :
+    let t := steps s (if fast then 2 else 4)
+    t.pc = s.x 30 ∧ t.sp = s.sp + (if fast then 0 else 32) ∧
+    t.x 0 = s.x 0 ∧ t.mem = s.mem ∧ t.q = s.q ∧ t.fault = false := by
+  have bt : decode 0xd50324df = .hint := by decide +kernel
+  have ld : decode 0xa94047f0 = .pair true false 16 17 0 := by decide +kernel
+  have ad : decode 0x910083ff = .adjust 32 := by decide +kernel
+  have rt : decode 0xd65f03c0 = .indirect 30 := by decide +kernel
+  cases fast <;> erw [replay _ _ load] <;>
+    simp only [overrideCode,fast_overrideCode,List.foldl_cons,List.foldl_nil,step,bt,ld,ad,rt,execute,ready,Bool.false_eq_true,ite_false,ite_true,put,reg] <;> simp
+
+def quickCall (leave intOnly : Bool) : Nat :=
+  if leave then (if intOnly then 8 else 10) else (if intOnly then 9 else 13)
+
+-- The prefix contains only non-faulting frame operations.
+def frameOp : Op → Bool
+  | .hint | .adjust _ | .pair .. | .single .. | .fromSP _ | .mov .. | .sys .. => true
+  | _ => false
+
+private theorem frame_change (s : State) (op : Op) (dest next : Addr)
+    (ok : frameOp op = true) (ready : s.fault = false) :
+    let t := execute s op dest next
+    t.sp = s.sp + spDelta op ∧ t.fault = false := by
+  cases op <;> simp [frameOp] at ok
+  all_goals simp [execute,spDelta,put,putQ,ready]
+  all_goals repeat
+    first | split | simp
+
+theorem frame_steps (s : State) (ws : List Word) (ready : s.fault = false)
+    (load : fetched s ws) (ops : (ws.map decode).all frameOp = true) :
+    let t := steps s ws.length
+    t.sp = s.sp + ((ws.map decode).map spDelta).sum ∧ t.fault = false := by
+  induction ws generalizing s with
+  | nil => simp [steps,ready]
+  | cons w ws ih =>
+    obtain ⟨hw,rest⟩ := load
+    simp only [List.map_cons,List.all_cons,Bool.and_eq_true] at ops
+    have head : (step s w).sp = s.sp + spDelta (decode w) ∧ (step s w).fault = false := by
+      rw [step,ite_eq_right (by simp [ready])]
+      exact frame_change _ _ _ _ ops.1 ready
+    have tail := ih _ head.2 rest ops.2
+    simp only [List.length_cons,steps,hw,List.map_cons,List.sum_cons,tail.1,tail.2,head.1,
+      BitVec.add_assoc,and_self]
+
+theorem quick_call_steps (s : State) (leave intOnly : Bool) (ready : s.fault = false)
+    (aligned : s.sp &&& 15 = 0)
+    (load : fetched s ((quick leave intOnly).take (quickCall leave intOnly))) :
+    let t := steps s (quickCall leave intOnly)
+    t.sp &&& 15 = 0 ∧ t.fault = false ∧
+    (quick leave intOnly)[quickCall leave intOnly]? = some 0x94000000 := by
+  have facts :
+      let ws := (quick leave intOnly).take (quickCall leave intOnly)
+      ws.length = quickCall leave intOnly ∧ (ws.map decode).all frameOp = true ∧
+      ((ws.map decode).map spDelta).sum =
+        -(if leave then 64 else 80) + -(if intOnly then 0 else if leave then 64 else 128) ∧
+      (quick leave intOnly)[quickCall leave intOnly]? = some 0x94000000 := by
+    cases leave <;> cases intOnly <;> decide +kernel
+  obtain ⟨len,ops,delta,bl⟩ := facts
+  have h := frame_steps s _ ready load ops
+  rw [len,delta] at h
+  refine ⟨?_,h.2,bl⟩
+  rw [h.1,← BitVec.add_assoc]
+  have align := CallFrame.aligned s.sp true leave intOnly aligned
+  simpa only [ite_true,Bool.true_or,BitVec.sub_eq_add_neg] using align
+
+end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+
+theorem full_call_steps (s : State) (ready : s.fault = false)
+    (aligned : s.sp &&& 15 = 0) (load : fetched s (entryCode.take 42)) :
+    let t := steps s 42
+    t.sp = s.sp - 768 ∧ t.sp &&& 15 = 0 ∧ t.fault = false ∧
+    entryCode[42]? = some 0x94000000 := by
+  have facts : (entryCode.take 42).length = 42 ∧
+      ((entryCode.take 42).map decode).all frameOp = true ∧
+      (((entryCode.take 42).map decode).map spDelta).sum = -768 ∧
+      entryCode[42]? = some 0x94000000 := by decide +kernel
+  obtain ⟨len,ops,delta,bl⟩ := facts
+  have h := frame_steps s _ ready load ops
+  rw [len,delta] at h
+  refine ⟨h.1.trans (BitVec.sub_eq_add_neg _ _).symm,?_,h.2,bl⟩
+  rw [h.1]
+  have mask (x : Addr) : (x &&& 15).toNat = x.toNat % 16 := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod _ 4
+  apply BitVec.eq_of_toNat_eq
+  have h' := congrArg BitVec.toNat aligned
+  rw [mask] at h' ⊢
+  change s.sp.toNat % 16 = 0 at h'
+  rw [BitVec.toNat_add]
+  change (s.sp.toNat + 18446744073709550848) % 18446744073709551616 % 16 = 0
+  omega
+
+def integerOp : Op → Bool
+  | .hint | .adjust _ | .pair _ false .. | .mov .. | .fromSP _ | .indirect _ | .branch true => true
+  | _ => false
+
+private theorem banks (s : State) (op : Op) (dest next : Addr) (ok : integerOp op = true) :
+    let t := execute s op dest next
+    t.q = s.q ∧ t.fpcr = s.fpcr ∧ t.fpsr = s.fpsr := by
+  cases op <;> try solve | rfl | exact ⟨rfl,rfl,rfl⟩ | cases ok
+  case pair load vec a b off =>
+    cases vec <;> cases load <;> first | exact ⟨rfl,rfl,rfl⟩ | cases ok
+  case branch link => cases link <;> exact ⟨rfl,rfl,rfl⟩
+
+theorem integer_steps (s : State) (ws : List Word)
+    (load : fetched s ws) (ops : (ws.map decode).all integerOp = true) :
+    let t := steps s ws.length
+    t.q = s.q ∧ t.fpcr = s.fpcr ∧ t.fpsr = s.fpsr := by
+  induction ws generalizing s with
+  | nil => exact ⟨rfl,rfl,rfl⟩
+  | cons w ws ih =>
+    obtain ⟨hw,rest⟩ := load
+    simp only [List.map_cons,List.all_cons,Bool.and_eq_true] at ops
+    have head : (step s w).q = s.q ∧ (step s w).fpcr = s.fpcr ∧ (step s w).fpsr = s.fpsr := by
+      rw [step]
+      split
+      · exact ⟨rfl,rfl,rfl⟩
+      · exact banks _ _ _ _ ops.1
+    have tail := ih _ rest ops.2
+    simp only [List.length_cons,steps,hw,tail.1,tail.2.1,tail.2.2,head.1,head.2.1,head.2.2,and_self]
+
+theorem integer_halves (s t : State) (leave : Bool)
+    (pre : fetched s ((quick leave true).take (quickCall leave true)))
+    (post : fetched t ((quick leave true).drop (quickCall leave true + 1))) :
+    let before := steps s (quickCall leave true)
+    let after := steps t (if leave then 7 else 8)
+    before.q = s.q ∧ before.fpcr = s.fpcr ∧ before.fpsr = s.fpsr ∧
+    after.q = t.q ∧ after.fpcr = t.fpcr ∧ after.fpsr = t.fpsr := by
+  have a := integer_steps s _ pre (by cases leave <;> decide +kernel)
+  have b := integer_steps t _ post (by cases leave <;> decide +kernel)
+  cases leave <;> exact ⟨a.1,a.2.1,a.2.2,b⟩
+end AArch64Dispatcher

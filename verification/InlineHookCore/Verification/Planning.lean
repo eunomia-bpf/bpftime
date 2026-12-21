@@ -695,7 +695,7 @@ theorem protection_span (pc n page start len : Usize)
 
 theorem release_clears (r r' : registry.Registry) (id site : Usize)
     (h : registry.Registry.take r id = ok (.Ok site,r')) :
-    ∃ i : Usize, i.val < 64 ∧ r'.slots.val = r.slots.val.set i.val registry.EMPTY := by
+    ∃ (i : Usize) (e : registry.Entry), registry.Registry.find r id = ok (.Ok (i,e)) ∧ i.val < 64 ∧ r'.slots.val = r.slots.val.set i.val registry.EMPTY := by
   obtain ⟨_,i,e,hf,_⟩ := release_epoch _ _ _ _ h
   simp [registry.Registry.take,hf,
     core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
@@ -713,6 +713,6 @@ theorem release_clears (r r' : registry.Registry) (id site : Usize)
   subst pair
   simp at h
   obtain ⟨_,rfl⟩ := h
-  exact ⟨i,by scalar_tac,by simp [Array.from_slice]⟩
+  exact ⟨i,e,hf,by scalar_tac,by simp [Array.from_slice]⟩
 
 end inline_hook_core

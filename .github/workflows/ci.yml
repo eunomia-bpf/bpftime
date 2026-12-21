@@ -7,6 +7,15 @@ env:
   RUSTUP_TOOLCHAIN: 1.98.1
 
 jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install nightly-2026-11-25 --profile minimal --component miri,rust-src
+      - run: cargo +nightly-2026-11-25 miri setup
+      # The external decoder and host objdump corpus run in the stable job.
+      - run: cargo +nightly-2026-11-25 miri test -p inline-hook-core --lib --test relocation --test properties --test round3 --test negative_security -- --nocapture
+
   native:
     runs-on: ubuntu-24.04
     steps:

@@ -111,3 +111,91 @@ theorem internal_jump (s : State) (fromNext toNext oldTarget newTarget : Addr) (
 theorem continuation (s : State) (endPC resume : Addr) :
     execute s (.jump false false (resume-endPC)) endPC = {s with rip := resume} := by
   simp [execute]
+
+-- Each edge advances one whole instruction in both slices. The endpoint
+-- must equal the old address exactly, even after a short-branch expansion.
+inductive Remapped (src : Slice U8) (b : x86.Block) (pc dst old new : U64) :
+    Usize → Usize → Prop where
+  | stop {x y} :
+      core.num.U64.wrapping_add pc (UScalar.cast .U64 x) = ok old →
+      core.num.U64.wrapping_add dst (UScalar.cast .U64 y) = ok new →
+      Remapped src b pc dst old new x y
+  | advance {x y x' y' a z left right current} :
+      core.num.U64.wrapping_add pc (UScalar.cast .U64 x) = ok current → current < old →
+      core.slice.Slice.get
+        (core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8)
+        src { start := x } = ok (.Some left) →
+      core.slice.Slice.get
+        (core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8)
+        b.bytes.to_slice { start := y, «end» := b.len } = ok (.Some right) →
+      x86.decode left = ok (.Ok a) → x86.decode right = ok (.Ok z) →
+      x'.val = x.val + a.len.val → y'.val = y.val + z.len.val →
+      Remapped src b pc dst old new x' y' → Remapped src b pc dst old new x y
+
+theorem remap_boundaries (src : Slice U8) (b : x86.Block) (pc dst old new : U64)
+    (rip : Bool) (x y : Usize)
+    (h : validator.remap_loop src b pc dst old rip x y = ok (.Ok new)) :
+    rip = false ∧ Remapped src b pc dst old new x y := by
+  unfold validator.remap_loop at h
+  unfold loop at h
+  obtain ⟨step,hs,h⟩ := unbind h
+  simp only [validator.remap_loop.body,lift,bind_ok,core.array.Array.as_slice,
+    rust_primitives.slice.array_as_slice] at hs
+  obtain ⟨current,hcur,hs⟩ := unbind hs
+  split at hs
+  case isFalse =>
+    rw [hcur,bind_ok] at hs
+    split at hs
+    · simp at hs; subst step; simp at h
+    rename_i eq
+    have same : current = old := UScalar.eq_of_val_eq (by simpa using eq)
+    cases rip
+    case true => simp at hs; subst step; simp at h
+    simp only [Bool.false_eq_true,ite_false] at hs
+    obtain ⟨v,hv,hs⟩ := unbind hs
+    simp at hs
+    subst step
+    simp at h
+    subst v
+    exact ⟨rfl,.stop (same ▸ hcur) hv⟩
+  rename_i lt
+  obtain ⟨left,hleft,hs⟩ := unbind hs
+  cases left <;> simp [core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at hs
+  · subst step; simp at h
+  obtain ⟨instleft,hinstleft,hs⟩ := unbind hs
+  cases instleft <;> simp [
+    core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at hs
+  case Err => subst step; simp at h
+  obtain ⟨x',hx,hs⟩ := unbind hs
+  have eqx := value Usize.add_spec hx
+  obtain ⟨right,hright,hs⟩ := unbind hs
+  cases right <;> simp [
+    core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at hs
+  · subst step; simp at h
+  obtain ⟨instright,hinstright,hs⟩ := unbind hs
+  cases instright <;> simp [
+    core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from] at hs
+  case Err => subst step; simp at h
+  obtain ⟨y',hy,hs⟩ := unbind hs
+  have eqy := value Usize.add_spec hy
+  simp at hs
+  subst step
+  have size := decode_length _ _ hinstleft
+  obtain ⟨no,tail⟩ := remap_boundaries src b pc dst old new rip x' y' h
+  exact ⟨no,.advance hcur lt hleft hright hinstleft hinstright eqx eqy tail⟩
+termination_by Usize.max - x.val
+decreasing_by scalar_tac
+
+theorem remap_checked (src : Slice U8) (b : x86.Block) (pc dst old new : U64)
+    (rip : Bool) (h : validator.remap src b pc dst old rip = ok (.Ok new)) :
+    rip = false ∧ Remapped src b pc dst old new 0#usize 0#usize :=
+  remap_boundaries _ _ _ _ _ _ _ _ _ h
