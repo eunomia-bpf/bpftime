@@ -3,15 +3,7 @@
 // Copyright (c) 2022, eunomia-bpf org
 // All rights reserved.
 //
-// Direct linker boundary between the runtime and the NVIDIA GPU attach
-// backend under attach/nv_attach_impl. The runtime defines weak fallback
-// symbols for every hook, so a CPU-only process links without the backend and
-// sees null/no-op results; the backend supplies the strong definitions, which
-// the static linker selects when both are linked (the backend is pulled in
-// whole-archive under BPFTIME_ENABLE_CUDA_ATTACH). A weak definition is
-// honoured by both ELF and Mach-O, so no callback table, registry struct or
-// runtime registration constructor crosses this layer. The interface is plain
-// C linkage with scalar and opaque-pointer arguments only.
+// CPU builds use weak defaults for GPU state and host registration.
 #ifndef _BPFTIME_GPU_HOOKS_HPP
 #define _BPFTIME_GPU_HOOKS_HPP
 #include <cstddef>

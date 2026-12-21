@@ -67,3 +67,32 @@ pub fn output(
     perf::flush_lost(lost, report);
     perf::sample_result(lost, append())
 }
+
+// Native payloads have different inline capacities but share a spill pool.
+pub fn create(
+    ty: i32,
+    custom: bool,
+    len: usize,
+    offset: u64,
+    spill: impl FnOnce() -> i32,
+    install: impl FnOnce(i32) -> i32,
+    release: impl FnOnce(i32),
+) -> i32 {
+    let module = !custom && !matches!(ty, 8 | 9);
+    if module && ty >= 6 && !uprobe_offset_valid(offset) {
+        return -EINVAL as i32;
+    }
+    let capacity = if module { 160 } else { 128 };
+    if len < capacity {
+        return install(-1);
+    }
+    let idx = spill();
+    if idx < 0 {
+        return idx;
+    }
+    let rc = install(idx);
+    if rc < 0 {
+        release(idx);
+    }
+    rc
+}

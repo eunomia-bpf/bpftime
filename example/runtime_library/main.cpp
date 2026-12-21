@@ -66,6 +66,8 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	session s;
 	// Never open or remove an existing session, even on a name collision.
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	require(bpftime_global_shm_is_initialized(),
+		"SHM initialization failed");
 	s.owns_shm = true;
 	runtime_config config;
 	config.set_vm_name("ubpf");
@@ -206,8 +208,7 @@ int main(int argc, char **argv)
 		for (uint32_t i = 0; i < cycles; ++i) {
 			uint64_t count = run_lifecycle(events, mode == "jit");
 			require(open_fd_count() == fds, "file descriptors leaked");
-			require(!managed_shared_memory::exists(name.c_str()) &&
-					errno == ENOENT,
+			require(bpftime_rs_shm_status(name.c_str()) == -ENOENT,
 				"shared memory leaked");
 			std::cout << "cycle=" << i + 1 << " events=" << events
 				  << " count=" << count << " detached_count="

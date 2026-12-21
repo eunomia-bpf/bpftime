@@ -26,37 +26,16 @@
 using namespace std;
 using namespace bpftime;
 
-static bool open_existing_global_shm(const char *export_argv0 = nullptr)
+static bool open_existing_global_shm()
 {
-	try {
-		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (bpftime_global_shm_is_initialized())
 		return true;
-	} catch (const std::exception &e) {
-		const std::string shm_path =
-			std::string("/dev/shm/") + bpftime::get_global_shm_name();
-		cerr << "Error: Failed to access shared memory: " << e.what()
-		     << endl
-		     << "Hint: Shared memory may not exist, be corrupted, or permission denied."
-		     << endl
-		     << "Current shared memory: " << shm_path << endl;
-		if (std::string(e.what()).find("Permission denied") !=
-		    std::string::npos) {
-			cerr << "Try running with sudo or check if the shared memory was created by root."
-			     << endl;
-		} else if (export_argv0) {
-			cerr << "Try:" << endl
-			     << "  1. Remove corrupted shared memory: rm -f "
-			     << shm_path << endl
-			     << "  2. Restart bpftime server: bpftime load <your_ebpf_program>"
-			     << endl
-			     << "  3. Or use: " << export_argv0 << " remove"
-			     << endl;
-		} else {
-			cerr << "Hint: Shared memory does not exist. Please ensure bpftime server is running."
-			     << endl;
-		}
-		return false;
-	}
+	cerr << "Failed to access /dev/shm/" << get_global_shm_name()
+	     << ". Check permissions and ensure the server is running.\n"
+	     << "If the segment is corrupt, stop all users before running "
+		"bpftimetool remove and restarting the server." << endl;
+	return false;
 }
 
 // Load the whole input file, keeping the original per-step diagnostics.
@@ -221,6 +200,8 @@ int main(int argc, char *argv[])
 	if (args.program.is_subcommand_used(args.load)) {
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_CREATE_OR_OPEN);
+		if (!bpftime_global_shm_is_initialized())
+			return 1;
 		int fd = args.load.get<int>("fd");
 		auto json_str = args.load.get<std::string>("JSON");
 		return bpftime_import_shm_handler_from_json(fd,
@@ -239,13 +220,15 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 
-		if (!open_existing_global_shm(argv[0])) {
+		if (!open_existing_global_shm()) {
 			return 1;
 		}
 		return bpftime_export_global_shm_to_json(filename.c_str());
 	} else if (args.program.is_subcommand_used(args.import_cmd)) {
 		bpftime_initialize_global_shm(
 			shm_open_type::SHM_CREATE_OR_OPEN);
+		if (!bpftime_global_shm_is_initialized())
+			return 1;
 		// Opening an existing segment must not replace its runtime config.
 		auto filename = args.import_cmd.get<std::string>("filename");
 		return bpftime_import_global_shm_from_json(filename.c_str());

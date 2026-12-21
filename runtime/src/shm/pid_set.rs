@@ -36,3 +36,17 @@ pub fn remove(slots: &[AtomicI32], pid: i32) -> bool {
     }
     removed
 }
+
+// Only probe for stale PIDs on a full table. Never evict a reused slot.
+pub fn add(slots: &[AtomicI32], pid: i32) -> bool {
+    if insert(slots, pid) {
+        return true;
+    }
+    for slot in slots {
+        let old = slot.load(Acquire);
+        if old > 0 && crate::sys::shm::dead(old) {
+            let _ = slot.compare_exchange(old, 0, AcqRel, Acquire);
+        }
+    }
+    insert(slots, pid)
+}

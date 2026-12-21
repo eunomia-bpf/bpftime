@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bpftime_shm.hpp"
+#include "bpftime_gpu_hooks.hpp"
 #include <cerrno>
 
 namespace bpftime
@@ -61,3 +62,75 @@ bpftime_kernel_prog_test_run(int, const void *, unsigned long,
 	return -ENOTSUP;
 }
 } // namespace bpftime
+
+// Weak fallbacks for a CPU-only build without the NVIDIA GPU attach backend;
+// the backend's strong definitions override these when it is linked.
+extern "C" __attribute__((weak)) int
+bpftime_gpu_map_alloc(int, const char *, const bpftime::bpf_map_attr *)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_map_free(int)
+{
+}
+extern "C" __attribute__((weak)) void *bpftime_gpu_map_lookup(int, const void *,
+							      bool)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) long
+bpftime_gpu_map_update(int, const void *, const void *, uint64_t, bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) long bpftime_gpu_map_delete(int, const void *,
+							     bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) int bpftime_gpu_map_next_key(int, const void *,
+							      void *, bool)
+{
+	return -EOPNOTSUPP;
+}
+extern "C" __attribute__((weak)) uint64_t bpftime_gpu_map_thread_count(int)
+{
+	return 0;
+}
+
+extern "C" __attribute__((weak)) void *bpftime_gpu_create_attach_state(void)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_destroy_attach_state(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_start_watcher(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_stop_watcher(void *)
+{
+}
+extern "C" __attribute__((weak)) void *bpftime_gpu_comm_shared_mem(void *)
+{
+	return nullptr;
+}
+extern "C" __attribute__((weak)) bool bpftime_gpu_register_host_memory(void *,
+								       size_t)
+{
+	return false;
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_unregister_host_memory(void *)
+{
+}
+extern "C" __attribute__((weak)) void bpftime_gpu_before_shm_unmap(void)
+{
+}
+
+// Mach-O needs a definition when the local epoll companion is absent.
+#ifdef __APPLE__
+__attribute__((weak)) int bpftime_is_epoll_handler(int)
+{
+	return 0;
+}
+#endif

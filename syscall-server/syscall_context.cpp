@@ -1184,9 +1184,9 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		// unused.
 		auto &batch = attr->batch;
 		bpftime::bpf_map_attr map_attr{};
-		if (bpftime_map_get_info(batch.map_fd, &map_attr, nullptr,
-					 nullptr) < 0)
-			return -1;
+		if (int rc = bpftime_map_get_info(batch.map_fd, &map_attr,
+						  nullptr, nullptr); rc < 0)
+			return finish_syscall(rc);
 		const size_t key_size = map_attr.key_size;
 		const size_t value_size =
 			bpftime_map_value_size_from_syscall(batch.map_fd);
@@ -1456,15 +1456,14 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 				attach_type == BPF_PERF_EVENT;
 			if (!perf_fallback)
 				return link_id;
-			auto cookie =
+			uint64_t cookie =
 				attr->link_create.perf_event.bpf_cookie;
 			SPDLOG_DEBUG(
 				"Attaching perf event {} to prog {}, bpf cookie {:x}",
 				target_fd, prog_fd, cookie);
 			// Reuse the reserved descriptor for the fallback.
-			return bpftime::shm_holder.global_shared_memory
-				.attach_perf_to_bpf(reserved_fd, target_fd,
-						    prog_fd, cookie);
+			return bpftime_rs_attach_link(reserved_fd, target_fd,
+						 prog_fd, &cookie, 0);
 		});
 	}
 	case BPF_RAW_TRACEPOINT_OPEN: {
@@ -1511,11 +1510,8 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			int res = bpftime_map_get_info(attr->info.bpf_fd,
 						       &map_attr, &map_name,
 						       &map_type);
-			if (res < 0) {
-				// bpftime_map_get_info already set errno (ENOENT);
-				// don't overwrite it with the -1 return value.
-				return -1;
-			}
+			if (res < 0)
+				return finish_syscall(res);
 			auto ptr = (bpf_map_info *)((uintptr_t)attr->info.info);
 			ptr->btf_id = map_attr.btf_id;
 			ptr->btf_key_type_id = map_attr.btf_key_type_id;
@@ -1653,8 +1649,8 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 		if (run_with_kernel && !bpftime_is_perf_event_fd(target_fd))
 			return forward_bpf_to_kernel(cmd, attr, size);
 		int id = with_reserved_fd([&](int fd) {
-			return bpftime::shm_holder.global_shared_memory
-				.attach_perf_to_bpf(fd, target_fd, prog_fd, {});
+			return bpftime_rs_attach_link(fd, target_fd, prog_fd,
+						 nullptr, 0);
 		});
 		SPDLOG_DEBUG("Created attach {}", id);
 		return id;
@@ -1922,9 +1918,8 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 			return forward_ioctl("PERF_EVENT_IOC_SET_BPF");
 		// The link needs a real reservation, but ioctl returns only status.
 		res = with_reserved_fd([&](int link_fd) {
-			return bpftime::shm_holder.global_shared_memory
-				.attach_perf_to_bpf(link_fd, fd, data, {},
-						    bpftime_cached_tgid);
+			return bpftime_rs_attach_link(link_fd, fd, data, nullptr,
+						 bpftime_cached_tgid);
 		});
 		return res < 0 ? -1 : 0;
 	} else if (req == PERF_EVENT_IOC_ID &&
@@ -2118,7 +2113,7 @@ int syscall_context::handle_dup3(int oldfd, int newfd, int flags)
 	if (bpftime_is_map_fd(oldfd)) {
 		if (newfd >= 0 && oldfd != newfd)
 			bpftime_local_epoll_on_fd_close(newfd);
-		return bpftime_maps_dup(oldfd, newfd);
+		return finish_syscall(bpftime_maps_dup(oldfd, newfd));
 	}
 	int rc = orig_syscall_fn(__NR_dup3, (long)oldfd, (long)newfd,
 				 (long)flags);
@@ -2145,7 +2140,7 @@ long syscall_context::handle_fcntl(int fd, int cmd, unsigned long arg)
 		int newfd = (int)orig_syscall_fn(__NR_fcntl, fd, cmd, arg);
 		if (newfd < 0)
 			return newfd;
-		if (bpftime_maps_dup(fd, newfd) >= 0)
+		if (finish_syscall(bpftime_maps_dup(fd, newfd)) >= 0)
 			return newfd;
 		bool retry = (errno == EEXIST && newfd != INT_MAX);
 		orig_close_fn(newfd);
@@ -2197,6 +2192,6 @@ int syscall_context::poll_gpu_ringbuf_map(int mapfd, void *ctx,
 					  void (*fn)(const void *, uint64_t,
 						     void *))
 {
-	return bpftime_poll_gpu_ringbuf_map(mapfd, ctx, fn);
+	return bpftime_gpu_poll_ringbuf(mapfd, ctx, fn);
 }
 #endif

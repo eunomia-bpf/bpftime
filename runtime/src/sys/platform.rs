@@ -28,7 +28,7 @@ extern "C" {
     fn bpftime_host_vcpu_slot_count() -> i32;
     fn bpftime_host_try_lease_vcpu(cpu: i32) -> i32;
     fn bpftime_host_release_vcpu(vcpu: i32);
-    fn bpftime_host_ring_try_claim(hint: *mut u32, cpu: *mut i32) -> i32;
+    fn bpftime_host_slots() -> crate::ffi::AsyncSlots;
     fn bpftime_host_ring_unlock(slot: i32);
 }
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
@@ -127,10 +127,10 @@ impl Tls {
     }
     pub fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
-        let mut base = 0;
-        let i = unsafe { bpftime_host_ring_try_claim(self.hint.as_ptr(), &mut base) };
+        let slots = unsafe { bpftime_host_slots() };
+        let i = unsafe { crate::shm::segment::claim(&slots, &self.hint) };
         self.slot.set(i);
-        let cpu = base.wrapping_add(i);
+        let cpu = slots.base.wrapping_add(i);
         self.cpu.set(if i < 0 { fallback } else { cpu });
         i
     }

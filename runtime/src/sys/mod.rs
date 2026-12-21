@@ -32,9 +32,11 @@ pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const E2BIG: i64 = 7;
+pub const EBADF: i32 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EBUSY: i64 = 16;
+pub const ENAMETOOLONG: i32 = if cfg!(target_os = "macos") { 63 } else { 36 };
 pub const EEXIST: i64 = 17;
 pub const EINVAL: i64 = 22;
 pub const ENOSPC: i64 = 28;

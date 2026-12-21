@@ -32,9 +32,9 @@ TEST_CASE("dup3 of a map fd onto itself returns EINVAL and keeps the map",
 	uint64_t value = 0x1122334455667788ULL;
 	REQUIRE(bpftime_map_update_elem(fd, &key, &value, 0) == 0);
 
-	errno = 0;
-	REQUIRE(bpftime_maps_dup(fd, fd) == -1);
-	REQUIRE(errno == EINVAL);
+	errno = EDOM;
+	REQUIRE(bpftime_maps_dup(fd, fd) == -EINVAL);
+	REQUIRE(errno == EDOM);
 
 	// The original map must still be fully functional after the rejected
 	// call: same fd, same stored value, writable again.

@@ -159,8 +159,9 @@ TEST_CASE("SHM links validate perf targets and retain only LDDW map references")
 	link.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
 	link.prog_fd = 5;
 	link.target_fd = 4;
-	REQUIRE(bpftime_link_create(6, &link) == -1);
-	CHECK(errno == EBADF);
+	errno = EDOM;
+	REQUIRE(bpftime_link_create(6, &link) == -EBADF);
+	CHECK(errno == EDOM);
 	REQUIRE(bpftime_tracepoint_create(7, 0, 1) == 7);
 	link.target_fd = 7;
 	REQUIRE(bpftime_link_create(6, &link) == 6);

@@ -3,6 +3,7 @@
 //! Byte positions in a power-of-two ring. Callers publish only after writing.
 #![forbid(unsafe_code)]
 use crate::sys::{align_up, E2BIG, EINVAL, ENOSPC};
+use core::sync::atomic::{AtomicU64, Ordering::Acquire};
 
 pub(crate) struct Ring(usize);
 
@@ -67,5 +68,18 @@ impl Ring {
             padding,
             end,
         })
+    }
+}
+
+pub fn query(tail: &AtomicU64, head: &AtomicU64, capacity: u32, flags: u64) -> u64 {
+    match flags {
+        0 => {
+            let consumed = tail.load(Acquire);
+            head.load(Acquire).wrapping_sub(consumed)
+        }
+        1 => capacity as u64,
+        2 => tail.load(Acquire),
+        3 => head.load(Acquire),
+        _ => 0,
     }
 }

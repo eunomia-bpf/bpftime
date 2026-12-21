@@ -4,6 +4,9 @@
  * All rights reserved.
  */
 #include "bpf_attach_ctx.hpp"
+#ifdef ENABLE_BPFTIME_VERIFIER
+#include <bpftime-verifier.hpp>
+#endif
 #include "base_attach_impl.hpp"
 #include "handler/map_handler.hpp"
 #include "linux/bpf.h"
@@ -79,13 +82,14 @@ void bpftime_host_release_vcpu(int cpu) noexcept
 {
 	shm_holder.global_shared_memory.release_vcpu(cpu);
 }
-int bpftime_host_ring_try_claim(uint32_t *hint, int *base) noexcept
+AsyncSlots bpftime_host_slots() noexcept
 {
 	auto *r = async_ring();
 	if (!r)
-		return -1;
-	*base = r->real_ncpu;
-	return r->try_claim_slot(*hint);
+		return {};
+	auto &s = r->slots[0];
+	return { &s.lock,	   &s.ready,  &s.executing, &r->prod_seed,
+		 &r->dead_skipped, sizeof(s), r->capacity,  int(r->real_ncpu) };
 }
 void bpftime_host_ring_unlock(int slot) noexcept
 {
@@ -100,9 +104,13 @@ uint64_t bpftime_host_generation() noexcept
 	auto *r = async_ring();
 	return r ? r->prog_array_gen.load(std::memory_order_acquire) : 0;
 }
-uint8_t bpftime_host_flags(const bpftime_prog *p) noexcept
+const AsyncRule *bpftime_host_rules(uint32_t *n) noexcept
 {
-	return shm_holder.global_shared_memory.compute_prog_async_flags(*p);
+	auto *r = async_ring();
+	if (!r)
+		return nullptr;
+	*n = r->rule_count;
+	return r->rules;
 }
 void bpftime_host_log(const char *name, int64_t pc, int imm,
 		      bool rejected) noexcept
@@ -568,17 +576,9 @@ static bool offload_tail(bpftime_prog *prog, int idx, void *ctx,
 		ring->prog_array_gen.load(std::memory_order_acquire));
 	if (!(af & ASYNC_FLAG_CHAIN_OK))
 		return false;
-	bool trigger = false;
-	for (auto mask = ring->match_rule_mask(prog->prog_name(), idx); mask;
-	     mask &= mask - 1) {
-		auto r = __builtin_ctz(mask);
-		auto &hits = bpftime_async_tail_call_hit_slot(r);
-		if (hits < 255)
-			++hits;
-		trigger |= hits >= ring->rules[r].nth;
-	}
-	return trigger && bpftime_host_offload(prog, ctx, size,
-					       current_tail_call_depth, af);
+	return bpftime_rs_trigger(prog->prog_name(), idx) &&
+	       bpftime_host_offload(prog, ctx, size, current_tail_call_depth,
+				    af);
 #else
 	return false;
 #endif
@@ -1318,3 +1318,579 @@ std::map<int32_t, verifier::BpftimeHelperProrotype> get_ufunc_helper_protos()
 #endif
 
 } // namespace bpftime
+
+int bpftime_get_current_thread_cookie(uint64_t *out)
+{
+	auto cookie = bpf_attach_ctx::current_cookie();
+	if (cookie && out)
+		*out = *cookie;
+	return cookie.has_value();
+}
+
+namespace bpftime
+{
+constinit bpftime_shm_holder shm_holder;
+static auto &session = shm_holder.global_shared_memory;
+
+const runtime_config &bpftime_get_runtime_config()
+{
+	return session.get_runtime_config();
+}
+void bpftime_set_runtime_config(runtime_config &&cfg)
+{
+	session.set_runtime_config(std::move(cfg));
+}
+extern "C" bool bpftime_host_init(int mode) noexcept
+{
+	reload_agent_bootstrap_config_from_env();
+	std::destroy_at(&session);
+	std::construct_at(&session, get_global_shm_name(), shm_open_type(mode));
+	return session.local_generation() != 0;
+}
+extern "C" void bpftime_host_destroy() noexcept
+{
+	bpftime_gpu_before_shm_unmap();
+	std::destroy_at(&session);
+	std::construct_at(&session);
+}
+extern "C" const char *bpftime_host_shm_name()
+{
+	return get_global_shm_name();
+}
+
+// Default-priority callbacks still need the mapping during process exit.
+static __attribute__((destructor(101))) void detach_session()
+{
+	if (!bpftime_global_shm_is_initialized())
+		return;
+	if (session.get_open_type() != shm_open_type::SHM_OPEN_ONLY)
+		return bpftime_destroy_global_shm();
+	attach::process_attach_callbacks_suppressed.store(true);
+	session.remove_pid_from_alive_agent_set(getpid());
+}
+extern "C" const ebpf_inst *bpftime_host_code(int fd, size_t *n, int *type,
+					      const char **name)
+{
+	if (!session.is_exist_fake_fd(fd))
+		return nullptr;
+	auto *p = session.find_handler<bpf_prog_handler>(fd);
+	if (!p)
+		return nullptr;
+	*n = p->insns.size();
+	*type = int(p->type);
+	*name = p->name;
+	return p->insns.data();
+}
+extern "C" const int32_t *bpftime_host_entries(int fd, size_t *n)
+{
+	auto *m = session.is_exist_fake_fd(fd) ?
+			  session.try_get_map_handler(fd) :
+			  nullptr;
+	auto *array = m ? m->try_get_prog_array_impl() : nullptr;
+	if (!array)
+		return nullptr;
+	*n = array->entries;
+	return reinterpret_cast<const int32_t *>(array->data.get());
+}
+extern "C" int bpftime_host_next_live(int start)
+{
+	auto *m = session.get_manager();
+	return m ? m->next_live(start) : -1;
+}
+// Typed segment operations contain allocation failures before returning to
+// Rust.
+struct map_binding {
+	const bpf_map_handler &map;
+	managed_shared_memory &mem;
+	void *raw;
+	const MapPlan &p;
+	template <class T, class... Args> int storage(Args &&...args)
+	{
+		if (raw)
+			mem.destroy_ptr(static_cast<T *>(raw));
+		else {
+			auto *ptr =
+				shm_construct<T>(mem, anonymous_instance,
+						 std::forward<Args>(args)...);
+			if constexpr (std::is_same_v<T, array_map_impl> ||
+				      std::is_same_v<T, hash_map_impl>)
+				map.data = ptr->data;
+			map.install_external_map_impl(ptr, mem);
+		}
+		return 0;
+	}
+};
+extern "C" {
+#define MAP_STORAGE(name, T, ...)                                              \
+	int bpftime_host_##name(map_binding &b)                                \
+	try {                                                                  \
+		return b.storage<T>(__VA_ARGS__);                              \
+	} catch (const std::bad_alloc &) {                                     \
+		return -ENOMEM;                                                \
+	}
+MAP_STORAGE(array, array_map_impl, b.mem, b.p)
+MAP_STORAGE(hash, hash_map_impl, b.mem, b.p)
+MAP_STORAGE(queue, queue_stack_map_data, b.mem, b.p)
+MAP_STORAGE(ring, ringbuf_map_impl, b.p.entries, b.mem)
+MAP_STORAGE(bloom, bloom_filter_map_data, b.mem, b.p.size, b.p.entries,
+	    b.p.hashes, BloomHashAlgorithm::JHASH)
+MAP_STORAGE(trace, stack_trace_map_data, b.mem, b.p.key, b.p.size, b.p.entries)
+MAP_STORAGE(trie, lpm_trie_storage, shm_init_ctx(b.mem), b.p.key, b.p.size,
+	    b.p.entries)
+#undef MAP_STORAGE
+int bpftime_host_kernel(map_binding &b)
+try {
+	if (b.raw) {
+		bpftime_kernel_user_map_free(b.p.ty, b.raw, b.mem);
+		return 0;
+	}
+	int rc = 0;
+	auto *ptr = bpftime_kernel_user_map_alloc(b.p.id, b.map.name,
+						  b.map.attr, b.mem, &rc);
+	if (ptr)
+		b.map.install_external_map_impl(ptr, b.mem);
+	return ptr ? 0 : rc;
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+int bpftime_host_gpu(map_binding &b)
+try {
+	return bpftime_gpu_map_alloc(b.p.id, b.map.name, &b.map.attr);
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+int bpftime_host_extension(map_binding &b, const bpftime_map_ops *ops)
+try {
+	return ops->alloc_map(b.p.id, b.map.name, b.map.attr);
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+}
+bool bpftime_host_extensions_enabled()
+{
+	return bpftime_get_runtime_config().allow_non_buildin_map_types;
+}
+void bpftime_host_detach(map_binding &b, map_refs *last)
+{
+	b.mem.destroy_ptr(last);
+	b.map.map_impl_ptr = nullptr;
+	b.map.map_refcnt_ptr = nullptr;
+	b.map.data = nullptr;
+}
+}
+#ifdef BPFTIME_BUILD_WITH_LIBBPF
+static constexpr bool with_libbpf = true;
+#else
+static constexpr bool with_libbpf = false;
+#endif
+int bpf_map_handler::map_init(managed_shared_memory &mem)
+{
+	map_binding b{ *this, mem, map_impl_ptr.get(), plan };
+	return bpftime_rs_map_init(&b, &plan, b.raw, id, int(type),
+				   attr.key_size, attr.value_size,
+				   attr.max_ents, attr.flags, attr.map_extra,
+				   getpagesize(), with_libbpf);
+}
+void bpf_map_handler::map_free(managed_shared_memory &mem) const
+{
+	map_binding b{ *this, mem, map_impl_ptr.get(), plan };
+	bpftime_rs_map_free(&b, &plan, b.raw, map_refcnt_ptr.get());
+}
+int bpftime_register_map_ops(int type, bpftime_map_ops *ops)
+{
+	return bpftime_rs_register_map_ops(type, ops);
+}
+void bpf_map_handler::install_external_map_impl(
+	void *raw, managed_shared_memory &mem) const
+{
+	map_impl_ptr = raw;
+	if (!map_refcnt_ptr)
+		map_refcnt_ptr =
+			shm_construct<map_refs>(mem, anonymous_instance);
+}
+extern "C" {
+int32_t *bpftime_host_fd_slot()
+{
+	static thread_local int32_t slot;
+	return &slot;
+}
+void *bpftime_host_pool(lpm_trie_storage *s)
+{
+	return s->pool.data();
+}
+StackTraceMap bpftime_host_trace_view(stack_trace_map_data *s)
+{
+	return s->view();
+}
+BloomFilter bpftime_host_bloom_view(bloom_filter_map_data *b)
+{
+	return { b->_value_size,
+		 b->_nr_hashes,
+		 b->_hash_seed,
+		 b->_bit_array_mask,
+		 1,
+		 b->bit_array.data() };
+}
+QueueStackMap bpftime_host_queue_view(queue_stack_map_data *q, bool stack)
+{
+	return { uint8_t(stack), q->_value_size, q->_max_entries,
+		 q->data.data(), &q->state };
+}
+bpftime_shm_lock_t *bpftime_host_hash_locks(hash_map_impl *h)
+{
+	return h->locks;
+}
+bpftime_shm_lock_t *bpftime_host_queue_lock(queue_stack_map_data *q)
+{
+	return &q->lock;
+}
+bpftime_shm_lock_t *bpftime_host_trie_lock(lpm_trie_storage *s)
+{
+	return &s->write_lock;
+}
+
+void *bpftime_host_kernel_lookup(int type, void *raw, const void *key)
+{
+	return bpftime_kernel_user_map_lookup(type, raw, key);
+}
+long bpftime_host_kernel_update(int type, void *raw, const void *k,
+				const void *v, uint64_t f)
+{
+	return bpftime_kernel_user_map_update(type, raw, k, v, f);
+}
+long bpftime_host_kernel_delete(int type, void *raw, const void *k)
+{
+	return bpftime_kernel_user_map_delete(type, raw, k);
+}
+int bpftime_host_kernel_next(int type, void *raw, const void *k, void *v)
+{
+	return bpftime_kernel_user_map_next_key(type, raw, k, v);
+}
+}
+} // namespace bpftime
+// Keep the original C++ registration symbol for existing clients.
+extern "C" int bpftime_register_map_ops(int type, bpftime::bpftime_map_ops *ops)
+{
+	return bpftime::bpftime_register_map_ops(type, ops);
+}
+
+using namespace bpftime;
+// The public C entry points read only the three leading link fields.
+static_assert(offsetof(bpf_link_create_args, prog_fd) == 0 &&
+	      offsetof(bpf_link_create_args, target_fd) == 4 &&
+	      offsetof(bpf_link_create_args, attach_type) == 8);
+static_assert(sizeof(shm_open_type) == sizeof(int32_t));
+extern "C" int bpftime_host_is(int fd, int kind)
+{
+	auto *mgr = session.get_manager();
+	auto *v = mgr && mgr->is_allocated(fd) ? mgr->lookup(fd) : nullptr;
+	return v && v->index() == size_t(kind);
+}
+extern "C" int bpftime_host_map_type(int fd)
+{
+	auto *m = session.try_get_map_handler(fd);
+	return m ? int(m->type) : -1;
+}
+extern "C" uint32_t bpftime_map_value_size_from_syscall(int fd)
+{
+	auto *m = session.try_get_map_handler(fd);
+	return m ? m->get_userspace_value_size() : 0;
+}
+const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
+						bool from_syscall)
+{
+	return session.bpf_map_lookup_elem(fd, key, from_syscall);
+}
+
+long bpftime_map_update_elem_with_origin(int fd, const void *key,
+					 const void *value, uint64_t flags,
+					 bool from_syscall)
+{
+	return session.bpf_map_update_elem(fd, key, value, flags,
+					      from_syscall);
+}
+
+long bpftime_map_delete_elem_with_origin(int fd, const void *key,
+					 bool from_syscall)
+{
+	auto *map = session.try_get_map_handler(fd);
+	return map ? map->map_delete_elem(key, from_syscall) : -ENOENT;
+}
+
+extern "C" const void *bpftime_host_map_lookup_percpu(int fd, const void *key,
+						      uint32_t cpu) noexcept
+{
+	auto *map = session.try_get_map_handler(fd);
+	return map ? map->map_lookup_percpu_elem(key, cpu) : nullptr;
+}
+
+extern "C" long bpftime_host_queue_op(int fd, int op, void *value,
+				      uint64_t flags) noexcept
+{
+	auto *map = session.try_get_map_handler(fd);
+	if (!map)
+		return -ENOENT;
+	if (op == 2)
+		return map->map_push_elem(value, flags, false);
+	return op == 3 ? map->map_pop_elem(value) : map->map_peek_elem(value);
+}
+
+extern "C" long bpftime_map_lookup_and_delete_elem(int fd, const void *key,
+						   void *value)
+{
+	auto *handler = session.try_get_map_handler(fd);
+	return handler ? handler->map_lookup_and_delete_elem(key, value, true) :
+			 -ENOENT;
+}
+
+extern "C" int bpftime_map_get_next_key(int fd, const void *key, void *next_key)
+{
+	auto *handler = session.try_get_map_handler(fd);
+	return handler ? handler->bpf_map_get_next_key(key, next_key, true) :
+			 -ENOENT;
+}
+
+extern "C" int bpftime_map_get_info(int fd, bpftime::bpf_map_attr *out_attr,
+				    const char **out_name,
+				    bpftime::bpf_map_type *type)
+{
+	auto *handler = session.try_get_map_handler(fd);
+	if (handler == nullptr)
+		return -ENOENT;
+	if (out_attr)
+		*out_attr = handler->attr;
+	if (out_name)
+		*out_name = handler->name;
+	if (type)
+		*type = handler->type;
+	return 0;
+}
+
+extern "C" void bpftime_host_prog_changed()
+{
+	if (auto *ring = session.get_async_tail_call_ring())
+		ring->prog_array_gen.fetch_add(1, std::memory_order_release);
+}
+
+extern "C" void *bpftime_get_array_map_raw_data(int fd)
+{
+	auto *map = session.try_get_map_handler(fd);
+	auto *array =
+		map ? map->try_get_array_map_impl().value_or(nullptr) : nullptr;
+	return array ? array->get_raw_data() : nullptr;
+}
+ringbuf_map_impl *bpftime_shm::try_get_ringbuf_map_impl(int fd) const
+{
+	auto *map = find_map_handler(fd, bpf_map_type::BPF_MAP_TYPE_RINGBUF);
+	return map ? static_cast<ringbuf_map_impl *>(map->get_map_impl_raw()) :
+		     nullptr;
+}
+extern "C" RingView bpftime_host_ring_view(int fd)
+{
+	auto *r = session.try_get_ringbuf_map_impl(fd);
+	return r ? RingView{ r->data.get(), r->consumer_pos.get(),
+			     r->producer_pos.get(), r->max_ent,
+			     &r->reserve_lock } :
+		   RingView{};
+}
+extern "C" int bpftime_shared_perf_event_output(int fd, const void *buf,
+						size_t size)
+{
+	auto *map = session.try_get_map_handler(fd);
+	return map && map->type == bpftime::bpf_map_type::
+					       BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY ?
+		       bpftime_kernel_user_perf_output(map->get_map_impl_raw(),
+						       buf, size) :
+		       -EINVAL;
+}
+extern "C" uint32_t bpftime_host_key_size(int fd)
+{
+	auto *m = session.try_get_map_handler(fd);
+	return m ? m->attr.key_size : UINT32_MAX;
+}
+
+// Only the native variant owns payload construction and destruction.
+int bpftime_maps_create(int fd, const char *name, bpf_map_attr attr)
+{
+	return bpftime_rs_add_map(nullptr, fd, name, &attr);
+}
+extern "C" int bpftime_host_install(bpftime_shm *local, int fd,
+				    const HandlerInit *init) noexcept
+try {
+	const auto &a = *init;
+	auto &shm = local ? *local : session;
+	auto &mem = shm.get_managed_segment();
+	auto &mgr = *shm.get_manager();
+	auto put = [&](handler_variant h) {
+		return mgr.set_handler(fd, std::move(h), mem);
+	};
+	using enum bpf_event_type;
+	switch (a.kind) {
+	case 1: {
+		auto *src = a.payload ? nullptr : shm.try_get_map_handler(a.id);
+		if (!a.payload && (!src || fd == a.id))
+			return -EBADF;
+		auto &attr =
+			src ? src->attr :
+			      *static_cast<const bpf_map_attr *>(a.payload);
+#ifdef ENABLE_BPFTIME_VERIFIER
+		auto descriptors = verifier::get_map_descriptors();
+		if (!src || descriptors.contains(a.id)) {
+			auto &d = descriptors[fd];
+			d = src ? descriptors.at(a.id) :
+				  verifier::BpftimeMapDescriptor{
+					  .original_fd = fd,
+					  .type = uint32_t(attr.type),
+					  .key_size = attr.key_size,
+					  .value_size = attr.value_size,
+					  .max_entries = attr.max_ents,
+					  .inner_map_fd = UINT32_MAX
+				  };
+			d.original_fd = fd;
+			verifier::set_map_descriptors(descriptors);
+		}
+#endif
+		if (mgr.is_allocated(fd))
+			mgr.clear_id_at(fd, mem);
+		bpf_map_handler map(fd, src ? src->name : a.name, mem, attr);
+		if (src && src->can_share_map_impl()) {
+			map.share_map_impl_from(*src);
+			src->inc_map_refcount();
+		} else if (src &&
+			   shm_name_length(src->name) + 4 < sizeof(map.name)) {
+			std::memcpy(map.name, "dup_", 4);
+			std::memcpy(map.name + 4, src->name,
+				    shm_name_length(src->name) + 1);
+		}
+		return put(std::move(map));
+	}
+	case 2:
+		if (a.payload && a.slot < 0)
+			return put(bpf_link_handler(
+				*static_cast<const bpf_link_create_args *>(
+					a.payload)));
+		return put(bpf_link_handler(
+			a.ty, a.id,
+			a.payload ?
+				std::optional(*static_cast<const uint64_t *>(
+					a.payload)) :
+				std::nullopt,
+			a.slot));
+	case 3:
+		if (a.aux > mem.get_size() / sizeof(ebpf_inst))
+			return -ENOMEM;
+		return put(bpf_prog_handler(
+			mem, static_cast<const ebpf_inst *>(a.payload), a.aux,
+			a.name, a.ty));
+	case 5:
+		return put(bpf_perf_event_handler(a.ty, a.name, a.slot));
+	}
+	switch (bpf_event_type(a.ty)) {
+	case PERF_TYPE_SOFTWARE:
+		return put(bpf_perf_event_handler(a.id, int32_t(a.aux),
+						  int64_t(a.value), mem));
+	case PERF_TYPE_TRACEPOINT:
+		return put(bpf_perf_event_handler(a.id, int32_t(a.value), mem));
+	case BPF_TYPE_KPROBE:
+	case BPF_TYPE_KRETPROBE:
+		return put(
+			bpf_perf_event_handler(a.ty == int(BPF_TYPE_KRETPROBE),
+					       a.value, a.name, a.aux, a.slot));
+	default:
+		int rc = put(bpf_perf_event_handler(
+			bpf_event_type(a.ty), a.value, a.id, a.name, mem,
+			a.ty >= int(BPF_TYPE_UPROBE_OVERRIDE), a.aux, a.slot));
+		if (rc >= 0 && (a.ty == int(BPF_TYPE_UPROBE) ||
+				a.ty == int(BPF_TYPE_URETPROBE)))
+			SPDLOG_INFO(
+				"Created uprobe/uretprobe perf event handler, module name {}, offset {:x}",
+				a.name, a.value);
+		return rc;
+	}
+} catch (const std::bad_alloc &) {
+	return -ENOMEM;
+} catch (...) {
+	return -EINVAL;
+}
+
+extern "C" void *bpftime_host_perf_alloc(segment_header *mem, size_t bytes,
+					 size_t page) noexcept
+{
+	return mem ? mem->allocate_aligned(bytes, page, std::nothrow) : nullptr;
+}
+
+extern "C" bool *bpftime_host_enabled(int fd)
+{
+	auto *event = session.find_handler<bpf_perf_event_handler>(fd);
+	return event ? &event->enabled : nullptr;
+}
+int bpftime_is_software_perf_event(int fd)
+{
+	return session.try_get_software_perf_data(fd) != nullptr;
+}
+int bpftime_perf_event_output(int fd, const void *buf, size_t size)
+{
+	auto *event = session.find_handler<bpf_perf_event_handler>(fd);
+	if (!event)
+		return -EINVAL;
+	auto *sw = event->try_get_software_perf_data();
+	return sw ? sw->output_data(buf, size) : -ENOTSUP;
+}
+int bpftime_configure_software_perf_event(int fd, uint64_t period, bool freq,
+					  int pid, bool enabled)
+{
+	auto *event = session.try_get_software_perf_data(fd);
+	if (!event)
+		return -EINVAL;
+	event->sample_period_or_freq = period;
+	event->is_freq = freq;
+	event->target_pid = pid;
+	return bpftime_rs_perf_set_enabled(bpftime_host_enabled(fd), enabled);
+}
+void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t bytes, int *err)
+{
+	auto *event = session.try_get_software_perf_data(fd);
+	if (!event && err)
+		*err = -EINVAL;
+	return event ? event->ensure_mmap_buffer(bytes, err) : nullptr;
+}
+
+namespace bpftime
+{
+void segment_header::allocation_failed()
+{
+	throw std::bad_alloc();
+}
+void set_handle_fd_reserve_hook(handle_fd_reserve_hook h)
+{
+	reserve_fd = h;
+}
+void set_handle_fd_release_hook(handle_fd_release_hook h)
+{
+	release_fd = h;
+}
+} // namespace bpftime
+void bpftime_close(int fd)
+{
+	session.close_fd(fd);
+}
+extern "C" int bpftime_host_slot(bpftime_shm *p, int fd)
+{
+	auto &s = p ? *p : session;
+	if (!s.get_manager())
+		return -ENOENT;
+	return fd < 0 ? s.allocate_unused_slot() : fd;
+}
+extern "C" void bpftime_host_release(int fd)
+{
+	session.release_unused_slot(fd);
+}
+extern "C" int bpftime_host_name(bpftime_shm *p, const char *name, int idx)
+{
+	auto *mgr = (p ? *p : session).get_manager();
+	if (!mgr)
+		return -ENOENT;
+	if (name)
+		return mgr->store_long_name(name);
+	mgr->release_long_name(idx);
+	return 0;
+}

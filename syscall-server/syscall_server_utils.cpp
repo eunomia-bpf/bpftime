@@ -547,16 +547,10 @@ static void remove_syscall_server_global_shm() noexcept
 // 1 = created the segment, 0 = attached to an existing one, negative = error.
 static int initialize_global_shm_with_ownership()
 {
-	try {
-		bpftime_initialize_global_shm(
-			shm_open_type::SHM_CREATE_OR_OPEN);
-		return shm_holder.global_shared_memory.get_managed_segment()
-			.created();
-	} catch (const std::exception &error) {
-		SPDLOG_ERROR("Failed to initialize shared memory: {}",
-			     error.what());
+	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
+	if (!bpftime_global_shm_is_initialized())
 		return -EIO;
-	}
+	return shm_holder.global_shared_memory.get_managed_segment().created();
 }
 
 int start_up(syscall_context &ctx)

@@ -74,7 +74,7 @@ try:
                        BPFTIME_MAX_FD_COUNT="1048576")
     failed = subprocess.run([exe], env=failure_env, capture_output=True,
                             text=True, timeout=10)
-    assert failed.returncode != 0 and "bad_alloc" in failed.stderr, failed
+    assert failed.returncode != 0 and "SHM initialization failed" in failed.stderr, failed
     failed_name = re.search(r"^shm=(.+)$", failed.stdout, re.M).group(1)
     check_cleanup(failed_name)
     print(f"{mode}: zero events, repeated lifecycles, concurrent isolation, "

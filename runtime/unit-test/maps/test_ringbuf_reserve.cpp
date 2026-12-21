@@ -34,6 +34,19 @@ struct record_header {
 	uint64_t seq;
 };
 
+bpftime::ringbuf_map_impl *create_ring()
+{
+	REQUIRE(bpftime_maps_create(
+			MAP_FD, "ring",
+			{ .type = int(
+				  bpftime::bpf_map_type::BPF_MAP_TYPE_RINGBUF),
+			  .max_ents = RING_SIZE }) == MAP_FD);
+	auto *rb = bpftime::shm_holder.global_shared_memory
+			   .try_get_ringbuf_map_impl(MAP_FD);
+	REQUIRE(rb);
+	return rb;
+}
+
 void produce(bpftime::ringbuf_map_impl &m, uint64_t producer, uint64_t seq)
 {
 	size_t size =
@@ -158,38 +171,29 @@ TEST_CASE("Ringbuf reserve skips a live holder and preserves host errno",
 	  "[ringbuf_map][reserve]")
 {
 	test_global_shm session("RingbufReserveLiveHolderShm");
-	using enum bpftime::bpf_map_type;
-	int fd = bpftime_maps_create(-1, "ring",
-				     { .type = uint32_t(BPF_MAP_TYPE_RINGBUF),
-				       .max_ents = RING_SIZE });
-	REQUIRE(fd >= 0);
-	auto &shm = bpftime::shm_holder.global_shared_memory;
-	auto *rb = shm.try_get_ringbuf_map_impl(fd);
-	REQUIRE(rb);
+	auto *rb = create_ring();
 	{
 		bpftime::robust_shm_lock_guard held(rb->reserve_lock);
 		REQUIRE(held.owns_lock());
 		errno = EDOM;
-		void *miss = bpftime_ringbuf_reserve(fd, 32);
+		void *miss = bpftime_ringbuf_reserve(MAP_FD, 32);
 		REQUIRE(errno == EDOM);
 		REQUIRE_FALSE(miss);
 	}
-	void *sample = bpftime_ringbuf_reserve(fd, 32);
+	void *sample = bpftime_ringbuf_reserve(MAP_FD, 32);
 	REQUIRE(sample);
-	bpftime_ringbuf_submit(fd, sample, 1);
+	bpftime_ringbuf_submit(MAP_FD, sample, 1);
 }
 
 #if defined(__linux__)
-// A producer SIGKILLed while holding the lock leaves an unreaped zombie.
+// A producer SIGKILLed while holding the lock leaves an abandoned mutex.
 // Kernel PTHREAD_MUTEX_ROBUST marks the mutex on exit; lock_and_recover()
 // handles EOWNERDEAD via pthread_mutex_consistent() and reservation continues.
 TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	  "[ringbuf_map][reserve]")
 {
-	test_managed_shm fixture("RingbufReserveDeadHolderShm", 1 << 20);
-	auto &shm = fixture.shm;
-	bpftime::ringbuf_map_impl map(RING_SIZE, shm);
-	auto *rb = &map;
+	test_global_shm session("RingbufReserveDeadHolderShm");
+	auto *rb = create_ring();
 	int pipefd[2];
 	REQUIRE(pipe(pipefd) == 0);
 	pid_t child = fork();
@@ -208,11 +212,16 @@ TEST_CASE("Ringbuf reserve recovers a SIGKILLed lock holder",
 	char ready = 0;
 	REQUIRE(read(pipefd[0], &ready, 1) == 1);
 	close(pipefd[0]);
-	int status = 0; // recover while the child is still an unreaped zombie
+	int status = 0;
 	wait_until([&] { return waitpid(child, &status, WNOHANG) == child; });
 	REQUIRE(WIFSIGNALED(status));
 	REQUIRE(WTERMSIG(status) == SIGKILL);
-	for (uint64_t i = 1; i < 20; ++i)
+	auto *sample = bpftime_ringbuf_reserve(MAP_FD, sizeof(record_header));
+	REQUIRE(sample);
+	record_header first{ 0, 1 };
+	std::memcpy(sample, &first, sizeof(first));
+	bpftime_ringbuf_submit(MAP_FD, sample, false);
+	for (uint64_t i = 2; i < 20; ++i)
 		produce(*rb, 0, i);
 	std::vector<std::vector<uint64_t>> delivered(1);
 	uint64_t total = 0;

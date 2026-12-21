@@ -1,3 +1,4 @@
+#include <spdlog/spdlog.h>
 #include "catch2/catch_message.hpp"
 #include "../common_def.hpp"
 #include "bpftime_config.hpp"

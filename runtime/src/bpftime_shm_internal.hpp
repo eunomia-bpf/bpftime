@@ -10,14 +10,18 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <functional>
-#if defined(__unix__) || defined(__APPLE__)
-#include <signal.h>
-#endif
+#include <bpftime_gpu_hooks.hpp>
+#include <unistd.h>
 #include "bpftime_shm.hpp"
 #include <handler/handler_manager.hpp>
 #include <optional>
 #include <cstdint>
+
+#ifdef __APPLE__
+int bpftime_is_epoll_handler(int);
+#else
+__attribute__((weak)) int bpftime_is_epoll_handler(int);
+#endif
 
 namespace bpftime
 {
@@ -75,9 +79,19 @@ template <class T> class retained_map {
 class shm_lifecycle_lock {
     public:
 	explicit shm_lifecycle_lock(const char *shm_name,
-				    bool shared_non_blocking = false) noexcept;
-	~shm_lifecycle_lock();
-	bool owns_lock() const noexcept { return lock_fd >= 0; }
+				    bool shared_non_blocking = false) noexcept
+		: lock_fd(bpftime_rs_lifecycle_lock(shm_name,
+						    shared_non_blocking))
+	{
+	}
+	~shm_lifecycle_lock()
+	{
+		bpftime_rs_lifecycle_unlock(lock_fd);
+	}
+	bool owns_lock() const noexcept
+	{
+		return lock_fd >= 0;
+	}
 
 	shm_lifecycle_lock(const shm_lifecycle_lock &) = delete;
 	shm_lifecycle_lock &operator=(const shm_lifecycle_lock &) = delete;
@@ -113,12 +127,8 @@ struct bpftime_async_tail_call_ring {
 	static constexpr uint32_t MAX_CAPACITY = 512;
 	static constexpr uint32_t MAX_CTX_BYTES = 320;
 
-	struct rule {
-		bool is_index = false;
-		int32_t prog_index = -1;
-		uint8_t nth = 0; // 0 = entry offload; 1..32 = N-th tail_call
-		char pattern[32]{};
-	};
+	using rule = AsyncRule;
+	static constexpr auto &parse_rules = bpftime_rs_rules;
 
 	struct slot_t {
 		robust_shm_recovering_mutex lock;
@@ -150,76 +160,6 @@ struct bpftime_async_tail_call_ring {
 	slot_t slots[MAX_CAPACITY];
 	bytes_vec stack_storage;
 
-	static bool glob_match(const char *p, const char *s) noexcept
-	{
-		const char *star = nullptr, *ss = s;
-		while (*s) {
-			if (*p == '*') { star = p++; ss = s; }
-			else if (*p == *s) { ++p; ++s; }
-			else if (star) { p = star + 1; s = ++ss; }
-			else return false;
-		}
-		while (*p == '*') ++p;
-		return *p == '\0';
-	}
-
-	static uint32_t parse_rules(const char *spec, rule *out,
-				    uint32_t max_rules) noexcept
-	{
-		if (!spec || !*spec)
-			return 0;
-		uint32_t count = 0;
-		for (const char *p = spec; *p && count < max_rules;) {
-			while (*p == ',' || *p == ' ' || *p == '\t')
-				++p;
-			if (!*p)
-				break;
-			const char *end = p, *colon = nullptr;
-			for (; *end && *end != ','; ++end)
-				if (*end == ':')
-					colon = end;
-			const char *pe = colon ? colon : end;
-			while (pe > p && (pe[-1] == ' ' || pe[-1] == '\t'))
-				--pe;
-			bool has_nth = false;
-			unsigned long nth_val = 0;
-			if (colon && colon + 1 < end) {
-				for (const char *q = colon + 1; q < end; ++q)
-					if (*q >= '0' && *q <= '9') {
-						nth_val = nth_val * 10 + (unsigned)(*q - '0');
-						has_nth = true;
-					}
-			}
-			const size_t plen = static_cast<size_t>(pe - p);
-			if (plen > 0) {
-				rule &r = out[count] = {};
-				if (*p == '#' && plen > 1) {
-					int32_t idx = 0;
-					bool ok = true;
-					for (size_t i = 1; i < plen && ok; ++i)
-						ok = (p[i] >= '0' && p[i] <= '9') &&
-						     ((idx = idx * 10 + (p[i] - '0')), true);
-					if (ok) {
-						r.is_index = true;
-						r.prog_index = idx;
-						r.nth = has_nth ?
-							static_cast<uint8_t>(std::clamp(nth_val, 1UL, 32UL)) : 1;
-						++count;
-					}
-				} else {
-					const size_t n = std::min(plen, sizeof(r.pattern) - 1);
-					std::memcpy(r.pattern, p, n);
-					r.pattern[n] = '\0';
-					r.nth = has_nth ?
-						static_cast<uint8_t>(std::clamp(nth_val, 0UL, 32UL)) : 0;
-					++count;
-				}
-			}
-			p = end;
-		}
-		return count;
-	}
-
 	bpftime_async_tail_call_ring(managed_shared_memory &mem, uint32_t rncpu,
 				     uint32_t cap, uint32_t stack_bytes,
 				     const char *spec)
@@ -232,70 +172,11 @@ struct bpftime_async_tail_call_ring {
 			stack_storage.resize(size_t(capacity) * max_stack_bytes);
 	}
 
-	bool matches_entry(const char *prog_name) const noexcept
-	{
-		if (!prog_name)
-			return false;
-		for (uint32_t i = 0; i < rule_count; ++i)
-			if (!rules[i].is_index && rules[i].nth == 0 &&
-			    glob_match(rules[i].pattern, prog_name))
-				return true;
-		return false;
-	}
-
-	uint16_t match_rule_mask(const char *prog_name,
-				 int32_t idx) const noexcept
-	{
-		uint16_t m = 0;
-		for (uint32_t i = 0; i < rule_count; ++i) {
-			if (rules[i].nth == 0)
-				continue;
-			if (rules[i].is_index ? (rules[i].prog_index == idx) :
-			    (prog_name && glob_match(rules[i].pattern, prog_name)))
-				m |= static_cast<uint16_t>(1u << i);
-		}
-		return m;
-	}
-
 	uint8_t *stack_buf(uint32_t idx) noexcept
 	{
 		return max_stack_bytes ?
 			       stack_storage.data() + size_t(idx) * max_stack_bytes :
 			       nullptr;
-	}
-
-	// Claims an empty slot (pass 0) or reclaims a slot left behind by a
-	// collector that died mid-continuation (executing != 0, pass 1). Live
-	// queued slots are never dropped; full ring returns -1 for sync fallback.
-	int try_claim_slot(uint32_t &tls_hint) noexcept
-	{
-		if (tls_hint == 0)
-			tls_hint = prod_seed.fetch_add(1, std::memory_order_relaxed) + 1;
-		const uint32_t start = (tls_hint++) & mask;
-		for (int pass = 0; pass < 2; ++pass) {
-			for (uint32_t i = 0; i < capacity; ++i) {
-				const uint32_t idx = (start + i) & mask;
-				slot_t &s = slots[idx];
-				const uint8_t rdy = s.ready.load(std::memory_order_acquire);
-				if (rdy != 0 &&
-				    (pass == 0 ||
-				     s.executing.load(std::memory_order_relaxed) == 0))
-					continue;
-				if (!s.lock.try_lock())
-					continue;
-				if (s.ready.load(std::memory_order_acquire) == 0)
-					return static_cast<int>(idx);
-				if (pass == 1 &&
-				    s.executing.load(std::memory_order_relaxed) != 0) {
-					s.executing.store(0, std::memory_order_relaxed);
-					s.ready.store(0, std::memory_order_release);
-					dead_skipped.fetch_add(1, std::memory_order_relaxed);
-					return static_cast<int>(idx);
-				}
-				s.lock.unlock();
-			}
-		}
-		return -1;
 	}
 
 	void unlock_slot(int idx) noexcept
@@ -317,38 +198,7 @@ template <std::size_t Capacity> struct atomic_pid_set {
 
 	bool insert(int pid) noexcept
 	{
-		if (pid <= 0)
-			return false;
-		while (!bpftime_rs_pid_update(slots, Capacity, pid, true))
-			if (!reclaim_dead_slots())
-				return false;
-		return true;
-	}
-
-	// Runs only when no empty slot remains. Clears slots whose processes
-	// have exited, so admission cannot fail on stale entries left by
-	// processes that never ran their deregistration (e.g. SIGKILL).
-	// Mirrors the runtime pid_is_alive() convention: kill(pid, 0)
-	// succeeds or fails EPERM for live processes, ESRCH means gone.
-	// Zombies stay visible until reaped, as their parent can still
-	// observe them.
-	bool reclaim_dead_slots() noexcept
-	{
-		bool reclaimed = false;
-		for (auto &slot : slots) {
-			auto current = slot.load(std::memory_order_acquire);
-			if (current == 0)
-				continue;
-#if defined(__unix__) || defined(__APPLE__)
-			if (::kill(current, 0) == 0 || errno == EPERM)
-				continue;
-			if (slot.compare_exchange_strong(
-				    current, 0, std::memory_order_acq_rel,
-				    std::memory_order_acquire))
-				reclaimed = true;
-#endif
-		}
-		return reclaimed;
+		return bpftime_rs_pid_update(slots, Capacity, pid, true);
 	}
 
 	bool remove(int pid) noexcept
@@ -369,44 +219,27 @@ template <std::size_t Capacity> struct atomic_pid_set {
 using alive_agent_pids = atomic_pid_set<4096>;
 using alive_syscall_server_pid_set = atomic_pid_set<64>;
 
-// Syscall-server handle descriptor hooks. When a syscall server is active it
-// installs both hooks: every handle slot is then backed by a real kernel
-// descriptor (a cloexec /dev/null fd) held for the slot's whole lifetime, so
-// the kernel cannot return that number from automatic descriptor allocation
-// (open(2)/openat(2), socket(2), pipe(2), dup(2), fcntl(F_DUPFD)/
-// F_DUPFD_CLOEXEC), matching normal Linux BPF fd behavior. An explicit
-// dup2(2)/dup3(2) replacement onto an already-open number, or a raw syscall
-// bypassing the syscall server, follows the OS's normal fd replacement
-// semantics rather than an extra fd-tracking state machine. The reserve hook
-// returns a descriptor at a number >= its argument, or -1; the release hook
-// closes one. Both stay null in standalone libruntime processes, where
-// handles occupy shared-memory slots without touching OS descriptors.
+// The server reserves cloexec descriptors at or above min_fd. Without these
+// hooks the runtime only consumes shared table slots.
 using handle_fd_reserve_hook = int (*)(int min_fd);
 void set_handle_fd_reserve_hook(handle_fd_reserve_hook hook);
 using handle_fd_release_hook = void (*)(int fd);
 void set_handle_fd_release_hook(handle_fd_release_hook hook);
+
+inline handle_fd_reserve_hook reserve_fd;
+inline handle_fd_release_hook release_fd;
 
 // global bpftime share memory
 class bpftime_shm {
 	friend class shm_json_import;
 	std::atomic<bool> *mock_flag = nullptr;
 
-	bpftime::shm_open_type open_type;
-	// shared memory segment
+	shm_open_type open_type = shm_open_type::SHM_NO_CREATE;
 	managed_shared_memory segment;
-
-	// manage the bpf fds in the shared memory
-	bpftime::handler_manager *manager = nullptr;
-
-	// Configuration for the agent. e.g, which helpers are enabled
-	struct bpftime::runtime_config *runtime_config = nullptr;
-
-	// Record which pids are injected by agent
+	handler_manager *manager = nullptr;
+	struct runtime_config *runtime_config = nullptr;
 	alive_agent_pids *injected_pids = nullptr;
-
-	// Record which pids own or use the syscall-server side of this shm.
 	alive_syscall_server_pid_set *alive_syscall_server_pids = nullptr;
-
 	bpftime_global_epoch_state *epoch_state = nullptr;
 	bpftime_vcpu_locks *vcpu_locks = nullptr;
 	bpftime_async_tail_call_ring *async_tail_call_ring = nullptr;
@@ -451,31 +284,81 @@ class bpftime_shm {
 	{
 		mock_flag = flag;
 	}
-	// Get the configuration object
-	const struct runtime_config &get_runtime_config();
-	// Set the configuration object
-	void set_runtime_config(struct runtime_config &&config);
+	const struct runtime_config &get_runtime_config()
+	{
+		if (runtime_config)
+			return *runtime_config;
+		if (!local_runtime_config)
+			local_runtime_config =
+				construct_runtime_config_from_env();
+		return *local_runtime_config;
+	}
+	void set_runtime_config(struct runtime_config &&cfg)
+	{
+		bpftime_set_probe_read_window_config(cfg);
+		if (runtime_config)
+			*runtime_config = cfg;
+		else
+			local_runtime_config = cfg;
+	}
+	bool add_pid_into_alive_agent_set(int pid)
+	{
+		return !injected_pids || injected_pids->insert(pid);
+	}
+	bool remove_pid_from_alive_agent_set(int pid)
+	{
+		if (injected_pids)
+			injected_pids->remove(pid);
+		return true;
+	}
+	template <class Fn>
+	bool iterate_all_pids_in_alive_agent_set(Fn &&fn) const
+	{
+		if (injected_pids)
+			injected_pids->iterate(fn);
+		return true;
+	}
+	bool add_pid_into_alive_syscall_server_set(int pid)
+	{
+		return !alive_syscall_server_pids ||
+		       alive_syscall_server_pids->insert(pid);
+	}
+	bool remove_pid_from_alive_syscall_server_set(int pid)
+	{
+		if (alive_syscall_server_pids)
+			alive_syscall_server_pids->remove(pid);
+		return true;
+	}
+	template <class Fn>
+	bool iterate_all_pids_in_alive_syscall_server_set(Fn &&fn) const
+	{
+		if (alive_syscall_server_pids)
+			alive_syscall_server_pids->iterate(fn);
+		return true;
+	}
 
-	bool add_pid_into_alive_agent_set(int pid);
-	bool remove_pid_from_alive_agent_set(int pid);
-	bool iterate_all_pids_in_alive_agent_set(std::function<void(int)> &&cb);
-	bool add_pid_into_alive_syscall_server_set(int pid);
-	bool remove_pid_from_alive_syscall_server_set(int pid);
-	bool iterate_all_pids_in_alive_syscall_server_set(
-		std::function<void(int)> &&cb);
-
-	// Server-side: clear all existing handlers (maps/progs/links/events) and
-	// reset per-session bookkeeping stored in shm. This is used to allow
-	// repeated "bpftime trace" sessions without recreating the shm object, so
-	// already-injected agents keep the same mapping.
-	void reset_server_state();
-	// Server-side: start a new session (epoch++) and clear handlers. Returns
-	// the new monotonic epoch_seq.
-	std::uint64_t begin_new_session();
-	// Agent/observer: read the current session epoch_seq without sleeping.
-	// Returns BPFTIME_EPOCH_SEQ_MISSING if the epoch object isn't available.
-	std::uint64_t read_epoch_seq() const noexcept;
-	bool has_vcpu_locks() const noexcept { return vcpu_locks != nullptr; }
+	void reset_server_state()
+	{
+		shm_generation = bpftime_rs_generation();
+		if (manager)
+			manager->clear_all(segment);
+	}
+	uint64_t begin_new_session()
+	{
+		auto seq = bpftime_rs_epoch(
+			epoch_state ? &epoch_state->epoch_seq : nullptr, true);
+		reset_server_state();
+		return seq;
+	}
+	uint64_t read_epoch_seq() const noexcept
+	{
+		return bpftime_rs_epoch(
+			epoch_state ? &epoch_state->epoch_seq : nullptr, false);
+	}
+	bool has_vcpu_locks() const noexcept
+	{
+		return vcpu_locks != nullptr;
+	}
 	int vcpu_slot_count() const noexcept
 	{
 		if (!vcpu_locks || vcpu_locks->ncpu == 0)
@@ -489,7 +372,6 @@ class bpftime_shm {
 	{
 		return async_tail_call_ring;
 	}
-	uint8_t compute_prog_async_flags(const bpftime_prog &prog) const noexcept;
 	// The CPU's own slot first; if a preempted holder still has it, the
 	// next free slot after it, which belongs to another CPU.
 	int try_lease_vcpu(int cpu) noexcept
@@ -514,21 +396,24 @@ class bpftime_shm {
 		return shm_generation;
 	}
 
-	bool is_map_fd(int fd) const;
+	bool is_map_fd(int fd) const
+	{
+		return try_get_map_handler(fd) != nullptr;
+	}
 
 	template <typename T> const T *find_handler(int fd) const
 	{
-		return manager ? std::get_if<T>(&manager->get_handler(fd)) :
-				 nullptr;
+		return manager ? std::get_if<T>(manager->lookup(fd)) : nullptr;
 	}
 
-	// Invalid map fds report ENOENT to legacy map callers.
+	const bpf_map_handler *find_map_handler(int fd, bpf_map_type type) const
+	{
+		auto *map = try_get_map_handler(fd);
+		return map && map->type == type ? map : nullptr;
+	}
 	const bpf_map_handler *try_get_map_handler(int fd) const
 	{
-		auto *handler = find_handler<bpf_map_handler>(fd);
-		if (!handler)
-			errno = ENOENT;
-		return handler;
+		return find_handler<bpf_map_handler>(fd);
 	}
 
 	const void *bpf_map_lookup_elem(int fd, const void *key,
@@ -544,74 +429,88 @@ class bpftime_shm {
 		auto *map = try_get_map_handler(fd);
 		return map ? map->map_update_elem(key, value, flags,
 						  from_syscall) :
-			     -1;
+			     -ENOENT;
 	}
 
-	const bpf_map_handler *find_map_handler(int fd,
-						bpf_map_type type) const;
-	const bpf_perf_event_handler *software_event(int fd) const;
-	int set_perf_event_enabled(int fd, bool enabled) const;
-
-    private:
-	template <typename T> const T *live_handler(int fd) const;
-	void clear_map_slot(int slot);
-	template <typename T> int install(int fd, auto &&...args);
-	int install_named_event(int fd, const char *name, size_t inline_cap,
-				auto &&...args);
-	friend int ::bpftime_link_create(int, bpf_link_create_args *);
-	friend int ::bpftime_maps_dup(int, int);
-	friend int ::bpftime_tracepoint_create(int, int, int32_t);
-	friend int ::bpftime_add_software_perf_event_at(int, int, int32_t,
-							int64_t);
-	friend int ::bpftime_add_ureplace_or_override(int, int, const char *,
-						      uint64_t, bool);
-	friend int ::bpftime_add_custom_perf_event(int, const char *);
-#ifdef BPFTIME_ENABLE_ROCM_ATTACH
-	friend int ::bpftime_rocm_attach_create(int, const char *, bool);
-#endif
-	void init_async_tail_call();
-
-	template <typename Make> int install_new_handler(int fd, Make &&make);
-
-    public:
-	// Pick a free handler slot. With the syscall-server hooks installed
-	// the slot comes backed by a reserved kernel descriptor; standalone
-	// it is a pure shared-memory index, high end downward, never 0..2.
-	int allocate_unused_slot();
-	// Release a slot that never received a handler: close its reserved
-	// descriptor in syscall-server mode, otherwise a no-op.
-	void release_unused_slot(int fd);
+	int allocate_unused_slot()
+	{
+		return manager ? bpftime_rs_allocate(manager->occupancy(),
+						     manager->size(),
+						     reserve_fd, release_fd,
+						     bpftime_is_epoll_handler) :
+				 -1;
+	}
+	void release_unused_slot(int fd)
+	{
+		if (release_fd)
+			release_fd(fd);
+	}
 	ringbuf_map_impl *try_get_ringbuf_map_impl(int fd) const;
 
 	// handle bpf commands to load a bpf program
-	int add_bpf_prog(int fd, const ebpf_inst *insn, size_t insn_cnt,
-			 const char *prog_name, int prog_type);
-
-	// create a bpf map fd
-	int add_bpf_map(int fd, const char *name, bpftime::bpf_map_attr attr);
-
-	// create an uprobe fd
+	int add_bpf_prog(int fd, const ebpf_inst *code, size_t n,
+			 const char *name, int type)
+	{
+		return bpftime_rs_add_prog(this, fd, code, n, name, type);
+	}
+	int add_bpf_map(int fd, const char *name, bpf_map_attr attr)
+	{
+		return bpftime_rs_add_map(this, fd, name, &attr);
+	}
 	int add_uprobe(int fd, int pid, const char *name, uint64_t offset,
-		       bool retprobe, size_t ref_ctr_off);
-	// Create an kprobe
-	int add_kprobe(int fd, const char *func_name, uint64_t addr,
-		       bool retprobe, size_t ref_ctr_off);
-	// Attach a link to perf_fd. fd < 0 allocates a standalone slot;
-	// fd >= 0 installs at the caller-reserved slot (syscall server).
-	int attach_perf_to_bpf(int fd, int perf_fd, int bpf_fd,
-			       std::optional<uint64_t> cookie = {},
-			       int ioctl_owner_pid = 0);
+		       bool ret, size_t ref)
+	{
+		return bpftime_rs_probe(this, fd, pid, name, offset,
+					ret ? 7 : 6, ref);
+	}
+	int add_kprobe(int fd, const char *name, uint64_t addr, bool ret,
+		       size_t ref)
+	{
+		return bpftime_rs_probe(this, fd, 0, name, addr, ret ? 9 : 8,
+					ref);
+	}
+	software_perf_event_data *try_get_software_perf_data(int fd) const
+	{
+		auto *event = find_handler<bpf_perf_event_handler>(fd);
+		return event ? event->try_get_software_perf_data() : nullptr;
+	}
+	void close_fd(int fd)
+	{
+		if (manager)
+			manager->clear_id_at(fd, segment, release_fd);
+		release_unused_slot(fd);
+	}
+	handler_manager *get_manager()
+	{
+		return manager;
+	}
+	bool is_exist_fake_fd(int fd) const
+	{
+		return manager && manager->is_allocated(fd);
+	}
 
-	software_perf_event_data *try_get_software_perf_data(int fd) const;
-	// remove a fake fd from the manager.
-	// The fake fd should be closed by the caller.
-	void close_fd(int fd);
-	bool is_exist_fake_fd(int fd) const;
-
-	// initialize the shared memory globally
-	bpftime_shm(bpftime::shm_open_type type);
+	bpftime_shm() = default;
 	// initialize the shared memory with a given name
-	bpftime_shm(const char *shm_name, shm_open_type type);
+	bpftime_shm(const char *name, shm_open_type type) noexcept
+		: open_type(type),
+		  local_runtime_config(construct_runtime_config_from_env())
+	{
+		(void)bpftime_possible_cpus();
+		shm_generation = bpftime_rs_session(
+			&segment.mapping, int(type), name,
+			&*local_runtime_config, sizeof(segment_header),
+			[](void *p) {
+				std::construct_at(
+					static_cast<segment_header *>(p));
+			},
+			this, bind_root);
+		if (!shm_generation)
+			manager = nullptr;
+		bpftime_set_probe_read_window_config(get_runtime_config());
+		if (shm_generation && type == shm_open_type::SHM_OPEN_ONLY)
+			bpftime_gpu_register_host_memory(segment.get_address(),
+							 segment.get_size());
+	}
 
 	const handler_manager *get_manager() const { return manager; }
 
@@ -619,9 +518,6 @@ class bpftime_shm {
 	{
 		return open_type;
 	}
-	// Host base address and size of the shm segment. Map values returned by
-	// host-side lookups live inside this segment, so device-visible pointers
-	// must be derived from the segment base, not from a mailbox object.
 	uintptr_t get_segment_base() const
 	{
 		return reinterpret_cast<uintptr_t>(segment.get_address());
@@ -630,20 +526,71 @@ class bpftime_shm {
 	{
 		return segment.get_size();
 	}
-	// Segment used by attach-side map backends (e.g. the GPU maps under
-	// attach/nv_attach_impl) to construct their shared-memory objects.
 	managed_shared_memory &get_managed_segment()
 	{
 		return segment;
 	}
-	~bpftime_shm();
+	~bpftime_shm()
+	{
+		set_enable_mock(false);
+		if (segment.get_address())
+			bpftime_gpu_unregister_host_memory(
+				segment.get_address());
+	}
+
+    private:
+	// Placement construction depends on the native mutex and variant ABI.
+	static void *bind_root(void *p, uint32_t id, bool client,
+			       uint32_t capacity) noexcept
+	try {
+		auto &s = *static_cast<bpftime_shm *>(p);
+		auto &mem = s.segment;
+		auto bind = [&]<shm_safe_type T>(T *&dst, const char *name,
+						 auto &&...args) {
+			return dst = client ?
+					     mem.find<T>(name).first :
+					     shm_find_or_construct<T>(mem, name,
+								      args...);
+		};
+		auto &cfg = s.get_runtime_config();
+		switch (id) {
+		case 0:
+			return bind(s.manager, DEFAULT_GLOBAL_HANDLER_NAME, mem,
+				    cfg.max_fd_count) &&
+					       s.manager->abi_valid() ?
+				       s.manager :
+				       nullptr;
+		case 1:
+			return bind(s.runtime_config, DEFAULT_AGENT_CONFIG_NAME,
+				    cfg);
+		case 2:
+			return bind(s.injected_pids,
+				    DEFAULT_ALIVE_AGENT_PIDS_NAME);
+		case 3:
+			return bind(s.alive_syscall_server_pids,
+				    DEFAULT_ALIVE_SYSCALL_SERVER_PIDS_NAME);
+		case 4:
+			return bind(s.epoch_state,
+				    "bpftime_global_epoch_state");
+		case 5:
+			return bind(s.vcpu_locks, "bpftime_vcpu_locks");
+		default:
+			return bind(s.async_tail_call_ring,
+				    "bpftime_async_tail_call_ring_v2", mem,
+				    s.vcpu_locks ? s.vcpu_locks->ncpu : 0,
+				    capacity, cfg.async_tail_call_stack_size,
+				    cfg.async_tail_call_rules);
+		}
+	} catch (...) {
+		return nullptr;
+	}
 };
 
 // memory region for maps and prog info
 // Use union so that the destructor of bpftime_shm won't be called automatically
 union bpftime_shm_holder {
 	bpftime_shm global_shared_memory;
-	bpftime_shm_holder()
+	constexpr bpftime_shm_holder() : global_shared_memory()
 	{
 	}
 	~bpftime_shm_holder()

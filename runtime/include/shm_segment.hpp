@@ -79,6 +79,7 @@ struct segment_header {
 };
 
 class managed_shared_memory {
+	friend class bpftime_shm;
 	static constexpr size_t head = sizeof(segment_header);
 	ShmMapping mapping{};
 	int open_error = 0;

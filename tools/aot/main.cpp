@@ -143,6 +143,8 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 {
 	using namespace bpftime;
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (!bpftime_global_shm_is_initialized())
+		return 1;
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
 	std::set<std::string> names;
@@ -179,6 +181,8 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 	if (!read_file_bytes(elf, "ELF file", file_buf))
 		return 1;
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+	if (!bpftime_global_shm_is_initialized())
+		return 1;
 	const handler_manager *manager =
 		shm_holder.global_shared_memory.get_manager();
 	size_t handler_size = manager->size();
