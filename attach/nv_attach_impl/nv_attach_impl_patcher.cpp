@@ -37,23 +37,6 @@ void for_each_line(std::string_view input, Fn &&fn)
 }
 } // namespace
 
-std::string add_semicolon_for_variable_lines(std::string input)
-{
-	std::string result;
-	result.reserve(input.size() + 8);
-	for_each_line(input, [&](std::string_view line) {
-		result.append(line);
-		if ((line.starts_with(".align") ||
-		     line.starts_with(".global")) &&
-		    !line.ends_with(";") && line.ends_with("}")) {
-			result.push_back(';');
-			SPDLOG_DEBUG("Patching line: {}", line);
-		}
-		result.push_back('\n');
-	});
-	return result;
-}
-
 std::string filter_compiled_ptx_for_ebpf_program(std::string input,
 						 std::string new_func_name)
 {

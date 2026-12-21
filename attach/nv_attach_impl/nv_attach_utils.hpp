@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <cstddef>
 #include <cstdlib>
 #include <cxxabi.h>
@@ -14,6 +17,53 @@ namespace bpftime
 {
 namespace attach
 {
+// PTX plugins must run on one stable OS thread. Keep the single task slot
+// occupied until its callback completes.
+class ptx_worker_thread {
+    public:
+	void submit(std::function<void()> task)
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		cv_.wait(lock, [this] { return stopping_ || !task_; });
+		if (stopping_)
+			return;
+		task_ = std::move(task);
+		cv_.notify_all();
+		cv_.wait(lock, [this] { return stopping_ || !task_; });
+	}
+
+	~ptx_worker_thread()
+	{
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			stopping_ = true;
+			cv_.notify_all();
+		}
+		worker_.join();
+	}
+
+    private:
+	void run()
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		for (;;) {
+			cv_.wait(lock, [this] { return stopping_ || task_; });
+			if (stopping_)
+				return;
+			task_();
+			task_ = nullptr;
+			cv_.notify_all();
+		}
+	}
+
+	std::mutex mutex_;
+	std::condition_variable cv_;
+	std::function<void()> task_;
+	bool stopping_ = false;
+	// Start only after every object accessed by run() is initialized.
+	std::thread worker_{ [this] { run(); } };
+};
+
 inline std::string demangle_symbol(const char *name)
 {
 	if (name == nullptr)

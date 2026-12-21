@@ -48,6 +48,16 @@ G_DEFINE_TYPE_EXTENDED(
 	G_IMPLEMENT_INTERFACE(GUM_TYPE_INVOCATION_LISTENER,
 			      cuda_runtime_function_hooker_iface_init))
 
+// Replacement data Frida stores on each invocation; fall back to the
+// process-global hook state when an invocation has none.
+static nv_attach_hook_state *current_hook_state()
+{
+	auto *state = (nv_attach_hook_state *)
+		gum_invocation_context_get_replacement_data(
+			gum_interceptor_get_current_invocation());
+	return state ? state : &nv_attach_get_hook_state();
+}
+
 using cu_graph_add_kernel_node_v1_fn_t =
 	CUresult (*)(CUgraphNode *, CUgraph, const CUgraphNode *, size_t,
 		     const CUDA_KERNEL_NODE_PARAMS_v1 *);
@@ -70,6 +80,16 @@ using cu_launch_kernel_fn_t = CUresult (*)(CUfunction, unsigned int,
 					   unsigned int, unsigned int,
 					   unsigned int, unsigned int, CUstream,
 					   void **, void **);
+
+struct cuda_memcpy_to_symbol_invocation {
+	const void *symbol;
+	const void *src;
+	size_t count;
+	size_t offset;
+	cudaMemcpyKind kind;
+	cudaStream_t stream;
+	bool async;
+};
 
 static bool cuda_graph_stream_is_capturing(cudaStream_t stream)
 {
@@ -100,9 +120,24 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 	if (!impl->is_enabled())
 		return original(func, grid_dim, block_dim, args, shared_mem,
 				stream);
-	if (cuda_graph_stream_is_capturing(stream))
+	auto state_guard = impl->try_lock_patched_state();
+	if (!state_guard.owns_lock())
 		return original(func, grid_dim, block_dim, args, shared_mem,
 				stream);
+	const auto call_original = [&]() {
+		state_guard.unlock();
+		return original(func, grid_dim, block_dim, args, shared_mem,
+				stream);
+	};
+	if (!impl->is_enabled())
+		return call_original();
+	if (cuda_graph_stream_is_capturing(stream))
+		return call_original();
+	auto launch_patched = reinterpret_cast<cu_launch_kernel_fn_t>(
+		nv_attach_get_hook_state().orig_cu_launch_kernel.load(
+			std::memory_order_acquire));
+	if (!launch_patched)
+		return call_original();
 
 	// Ensure a CUDA context is current for this thread before calling
 	// driver APIs
@@ -156,17 +191,13 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 
 	if (auto itr1 = impl->symbol_address_to_fatbin.find((void *)func);
 	    itr1 != impl->symbol_address_to_fatbin.end()) {
-		const auto &fatbin = *itr1->second;
-		auto handle_itr =
-			fatbin.function_addr_to_symbol.find((void *)func);
-		if (handle_itr == fatbin.function_addr_to_symbol.end()) {
-			return original(func, grid_dim, block_dim, args,
-					shared_mem, stream);
-		}
-		const auto &handle = handle_itr->second;
+		auto &fatbin = *itr1->second;
+		auto handle = fatbin.find_function_info(*impl, (void *)func);
+		if (!handle)
+			return call_original();
 		SPDLOG_DEBUG("Launching kernel..");
-		if (auto err = cuLaunchKernel(
-			    handle.func, grid_dim.x, grid_dim.y, grid_dim.z,
+		if (auto err = launch_patched(
+			    *handle, grid_dim.x, grid_dim.y, grid_dim.z,
 			    block_dim.x, block_dim.y, block_dim.z, shared_mem,
 			    stream, args, nullptr);
 		    err != CUDA_SUCCESS) {
@@ -179,11 +210,10 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 				     error_string ? error_string :
 						    "No description");
 			SPDLOG_ERROR("Error code: {}", (int)err);
-			log_cufunc_attrs(handle.func);
+			log_cufunc_attrs(*handle);
 			// Preserve target semantics: fall back to the original
 			// runtime launch path if patched launch fails.
-			return original(func, grid_dim, block_dim, args,
-					shared_mem, stream);
+			return call_original();
 		}
 		impl->record_patched_launch(stream);
 		return cudaSuccess;
@@ -192,8 +222,7 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 	// Late attach: if bootstrap hasn't completed yet, fall back to the
 	// original launch path (bootstrap is kicked off during attach/refresh).
 	if (!impl->is_late_bootstrap_done())
-		return original(func, grid_dim, block_dim, args, shared_mem,
-				stream);
+		return call_original();
 
 	// Fallback path for late attach: resolve host stub symbol name to
 	// locate the patched CUfunction mapping.
@@ -204,7 +233,7 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 			SPDLOG_DEBUG(
 				"Late attach launch: resolved {} -> patched CUfunction",
 				name->c_str());
-			if (auto err = cuLaunchKernel(*patched, grid_dim.x,
+			if (auto err = launch_patched(*patched, grid_dim.x,
 						      grid_dim.y, grid_dim.z,
 						      block_dim.x, block_dim.y,
 						      block_dim.z, shared_mem,
@@ -224,8 +253,7 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 				// Preserve target semantics: fall back to
 				// original runtime launch path if patched
 				// launch fails.
-				return original(func, grid_dim, block_dim, args,
-						shared_mem, stream);
+				return call_original();
 			}
 			impl->record_patched_launch(stream);
 			return cudaSuccess;
@@ -239,7 +267,32 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 			(uintptr_t)func);
 	}
 
-	return original(func, grid_dim, block_dim, args, shared_mem, stream);
+	return call_original();
+}
+
+// Record a __cudaRegisterFunction/__cudaRegisterVar address-to-symbol mapping
+// on the current fatbin so late attach can resolve it under its own context.
+static void register_cuda_symbol(nv_attach_impl *impl,
+				 GumInvocationContext *gum_ctx,
+				 const char *kind, bool is_function)
+{
+	auto *record = impl->current_fatbin;
+	if (record == nullptr)
+		return;
+	auto *addr = gum_invocation_context_get_nth_argument(gum_ctx, 1);
+	auto *name = (const char *)gum_invocation_context_get_nth_argument(
+		gum_ctx, 3);
+	if (addr == nullptr || name == nullptr) {
+		SPDLOG_WARN("Unable to register {} info for symbol {}", kind,
+			    name);
+		return;
+	}
+	auto &addr_to_symbol = is_function ? record->function_addr_to_symbol :
+					     record->variable_addr_to_symbol;
+	addr_to_symbol[addr] = name;
+	impl->symbol_address_to_fatbin[addr] = record;
+	SPDLOG_DEBUG("Registered {} name {} addr {:x}", kind, name,
+		     (uintptr_t)addr);
 }
 
 static void example_listener_on_enter_impl(GumInvocationContext *ic)
@@ -282,7 +335,6 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 		SPDLOG_INFO("Patching PTXs");
 		auto fatbin_record = std::make_unique<struct fatbin_record>();
 		fatbin_record->original_ptx = extracted_ptx;
-		fatbin_record->module_pool = context->impl->module_pool;
 		fatbin_record->ptx_pool = context->impl->ptx_pool;
 
 		context->impl->fatbin_records.emplace_back(
@@ -293,67 +345,12 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 	} else if (context->to_function ==
 		   AttachedToFunction::RegisterFunction) {
 		SPDLOG_DEBUG("Entering __cudaRegisterFunction..");
-		auto &impl = *context->impl;
-		auto current_fatbin = context->impl->current_fatbin;
-		if (current_fatbin == nullptr)
-			return;
-		current_fatbin->try_loading_ptxs(*context->impl);
-
-		auto func_addr =
-			gum_invocation_context_get_nth_argument(gum_ctx, 1);
-		auto symbol_name =
-			(const char *)gum_invocation_context_get_nth_argument(
-				gum_ctx, 3);
-		if (auto ok = current_fatbin->find_and_fill_function_info(
-			    func_addr, symbol_name);
-		    !ok) {
-			SPDLOG_WARN(
-				"Unable to find_and_fill function info of symbol named {}, the PTX may not be compiled due to not modifying by nv_attach_impl",
-				symbol_name);
-		} else {
-			context->impl->symbol_address_to_fatbin[func_addr] =
-				current_fatbin;
-			if (auto itr = current_fatbin->function_addr_to_symbol
-					       .find(func_addr);
-			    itr !=
-			    current_fatbin->function_addr_to_symbol.end())
-				impl.record_patched_kernel_function(
-					std::string(symbol_name),
-					itr->second.func);
-			SPDLOG_DEBUG(
-				"Registered kernel function name {} addr {:x}",
-				symbol_name, (uintptr_t)func_addr);
-		}
+		register_cuda_symbol(context->impl, gum_ctx, "function", true);
 
 	} else if (context->to_function ==
 		   AttachedToFunction::RegisterVariable) {
 		SPDLOG_DEBUG("Entering __cudaRegisterVar");
-		auto current_fatbin = context->impl->current_fatbin;
-		if (current_fatbin == nullptr)
-			return;
-		current_fatbin->try_loading_ptxs(*context->impl);
-		auto fatbin_handle =
-			gum_invocation_context_get_nth_argument(gum_ctx, 0);
-		auto var_addr =
-			gum_invocation_context_get_nth_argument(gum_ctx, 1);
-		auto symbol_name =
-			(const char *)gum_invocation_context_get_nth_argument(
-				gum_ctx, 3);
-		SPDLOG_DEBUG("Registering variable named {}", symbol_name);
-
-		if (bool ok = current_fatbin->find_and_fill_variable_info(
-			    var_addr, symbol_name);
-		    !ok) {
-			SPDLOG_WARN(
-				"Unable to find_and_fill variable info of symbol names {}, the PTX may not be compiled due to not modifying by nv_attach_impl",
-				symbol_name);
-		} else {
-			context->impl->symbol_address_to_fatbin[var_addr] =
-				current_fatbin;
-			SPDLOG_DEBUG("Registered variable name {} addr {:x}",
-				     symbol_name, (uintptr_t)var_addr);
-		}
-
+		register_cuda_symbol(context->impl, gum_ctx, "variable", false);
 	} else if (context->to_function ==
 		   AttachedToFunction::RegisterFatbinEnd) {
 		SPDLOG_DEBUG("Entering __cudaRegisterFatBinaryEnd..");
@@ -386,8 +383,11 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 				gum_invocation_context_get_nth_argument(gum_ctx,
 									5);
 		}
-		context->impl->mirror_cuda_memcpy_to_symbol(
-			symbol, src, count, offset, kind, stream, async);
+		auto *invocation = GUM_IC_GET_INVOCATION_DATA(
+			gum_ctx, cuda_memcpy_to_symbol_invocation);
+		*invocation = {
+			symbol, src, count, offset, kind, stream, async
+		};
 	}
 }
 
@@ -421,6 +421,23 @@ static void example_listener_on_leave_impl(GumInvocationContext *ic)
 	} else if (context->to_function ==
 		   AttachedToFunction::RegisterFatbinEnd) {
 		SPDLOG_DEBUG("Leaving __cudaRegisterFatBinaryEnd..");
+	} else if (context->to_function ==
+			   AttachedToFunction::CudaMemcpyToSymbol ||
+		   context->to_function ==
+			   AttachedToFunction::CudaMemcpyToSymbolAsync) {
+		auto result =
+			static_cast<cudaError_t>(reinterpret_cast<uintptr_t>(
+				gum_invocation_context_get_return_value(
+					gum_ctx)));
+		if (result == cudaSuccess) {
+			auto *invocation = GUM_IC_GET_INVOCATION_DATA(
+				gum_ctx, cuda_memcpy_to_symbol_invocation);
+			context->impl->mirror_cuda_memcpy_to_symbol(
+				invocation->symbol, invocation->src,
+				invocation->count, invocation->offset,
+				invocation->kind, invocation->stream,
+				invocation->async);
+		}
 	}
 }
 
@@ -450,17 +467,12 @@ static void cuda_runtime_function_hooker_init(CUDARuntimeFunctionHooker *self)
 {
 }
 
-extern "C" cudaError_t
-cuda_runtime_function__cudaLaunchKernel(const void *func, dim3 grid_dim,
-					dim3 block_dim, void **args,
-					size_t shared_mem, cudaStream_t stream)
+static cudaError_t cuda_launch_kernel_entry(bool ptsz, const void *func,
+					    dim3 grid_dim, dim3 block_dim,
+					    void **args, size_t shared_mem,
+					    cudaStream_t stream)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
+	auto *state = current_hook_state();
 	auto *impl = state->active_impl.load(std::memory_order_acquire);
 	if (impl != nullptr) {
 		SPDLOG_DEBUG("grid_dim: {}, {}, {}", grid_dim.x, grid_dim.y,
@@ -468,10 +480,20 @@ cuda_runtime_function__cudaLaunchKernel(const void *func, dim3 grid_dim,
 		SPDLOG_DEBUG("block_dim: {}, {}, {}", block_dim.x, block_dim.y,
 			     block_dim.z);
 	}
-	void *original =
-		state->orig_cuda_launch_kernel.load(std::memory_order_acquire);
+	void *original = (ptsz ? state->orig_cuda_launch_kernel_ptsz :
+				 state->orig_cuda_launch_kernel)
+				 .load(std::memory_order_acquire);
 	return cuda_launch_kernel_common(impl, original, func, grid_dim,
 					 block_dim, args, shared_mem, stream);
+}
+
+extern "C" cudaError_t
+cuda_runtime_function__cudaLaunchKernel(const void *func, dim3 grid_dim,
+					dim3 block_dim, void **args,
+					size_t shared_mem, cudaStream_t stream)
+{
+	return cuda_launch_kernel_entry(false, func, grid_dim, block_dim, args,
+					shared_mem, stream);
 }
 
 static std::optional<std::string>
@@ -522,32 +544,33 @@ static CUresult cu_launch_kernel_common(
 		SPDLOG_ERROR("Original cuLaunchKernel function is null");
 		return CUDA_ERROR_UNKNOWN;
 	}
-	if (impl == nullptr)
+	const auto call_original = [&]() {
 		return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
 				block_dim_x, block_dim_y, block_dim_z,
 				shared_mem_bytes, stream, kernel_params, extra);
-	if (!impl->is_enabled())
-		return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
-				block_dim_x, block_dim_y, block_dim_z,
-				shared_mem_bytes, stream, kernel_params, extra);
-	if (!impl->is_late_bootstrap_done())
-		return original(func, grid_dim_x, grid_dim_y, grid_dim_z,
-				block_dim_x, block_dim_y, block_dim_z,
-				shared_mem_bytes, stream, kernel_params, extra);
+	};
+	if (impl == nullptr || !impl->is_enabled())
+		return call_original();
+	auto state_guard = impl->try_lock_patched_state();
+	if (!state_guard.owns_lock() || !impl->is_enabled() ||
+	    !impl->is_late_bootstrap_done())
+		return call_original();
 
+	bool patched_launch = false;
 	auto kernel_name = cuda_graph_maybe_get_kernel_name_from_cufunction(
 		*impl, func);
 	if (kernel_name) {
 		if (auto patched = impl->find_patched_kernel_function(*kernel_name);
 		    patched) {
 			func = *patched;
-			impl->record_patched_launch(
-				reinterpret_cast<cudaStream_t>(stream));
+			patched_launch = true;
 		}
 	}
-	return original(func, grid_dim_x, grid_dim_y, grid_dim_z, block_dim_x,
-			block_dim_y, block_dim_z, shared_mem_bytes, stream,
-			kernel_params, extra);
+	auto result = call_original();
+	if (result == CUDA_SUCCESS && patched_launch)
+		impl->record_patched_launch(
+			reinterpret_cast<cudaStream_t>(stream));
+	return result;
 }
 
 extern "C" CUresult cuda_driver_function__cuLaunchKernel(
@@ -556,12 +579,7 @@ extern "C" CUresult cuda_driver_function__cuLaunchKernel(
 	unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
 	void **kernelParams, void **extra)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
+	auto *state = current_hook_state();
 	auto *impl = state->active_impl.load(std::memory_order_acquire);
 	void *original =
 		state->orig_cu_launch_kernel.load(std::memory_order_acquire);
@@ -575,23 +593,8 @@ extern "C" cudaError_t cuda_runtime_function__cudaLaunchKernel_ptsz(
 	const void *func, dim3 grid_dim, dim3 block_dim, void **args,
 	size_t shared_mem, cudaStream_t stream)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	if (impl != nullptr) {
-		SPDLOG_DEBUG("grid_dim: {}, {}, {}", grid_dim.x, grid_dim.y,
-			     grid_dim.z);
-		SPDLOG_DEBUG("block_dim: {}, {}, {}", block_dim.x, block_dim.y,
-			     block_dim.z);
-	}
-	void *original = state->orig_cuda_launch_kernel_ptsz.load(
-		std::memory_order_acquire);
-	return cuda_launch_kernel_common(impl, original, func, grid_dim,
-					 block_dim, args, shared_mem, stream);
+	return cuda_launch_kernel_entry(true, func, grid_dim, block_dim, args,
+					shared_mem, stream);
 }
 
 static const CUDA_KERNEL_NODE_PARAMS_v1 *
@@ -646,31 +649,37 @@ cuda_graph_maybe_patch_kernel_node_params_v2(
 	return &patched_params;
 }
 
+// Shared body of the three graph-node hooks: load the original driver entry,
+// fail open when instrumentation is off, then forward the patched node
+// parameters. The extern "C" wrappers below keep each Frida-replaced symbol.
+template <typename Params, typename Fn, typename... Args>
+static CUresult graph_kernel_node_dispatch(
+	std::atomic<void *> &orig_slot, const Params *node_params,
+	const Params *(*patch)(nv_attach_impl &, const Params *, Params &),
+	Args... args)
+{
+	auto original =
+		reinterpret_cast<Fn>(orig_slot.load(std::memory_order_acquire));
+	if (!original)
+		return CUDA_ERROR_UNKNOWN;
+	auto *impl = current_hook_state()->active_impl.load(
+		std::memory_order_acquire);
+	if (impl == nullptr || !impl->is_enabled())
+		return original(args..., node_params);
+	Params patched_params;
+	return original(args..., patch(*impl, node_params, patched_params));
+}
+
 extern "C" CUresult cuda_driver_function__cuGraphAddKernelNode_v1(
 	CUgraphNode *phGraphNode, CUgraph hGraph,
 	const CUgraphNode *dependencies, size_t numDependencies,
 	const CUDA_KERNEL_NODE_PARAMS_v1 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original = reinterpret_cast<cu_graph_add_kernel_node_v1_fn_t>(
-		state->orig_cu_graph_add_kernel_node_v1.load(
-			std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(phGraphNode, hGraph, dependencies,
-				numDependencies, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v1 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v1(
-		*impl, nodeParams, patched_params);
-	return original(phGraphNode, hGraph, dependencies, numDependencies,
-			params_to_use);
+	return graph_kernel_node_dispatch<CUDA_KERNEL_NODE_PARAMS_v1,
+					  cu_graph_add_kernel_node_v1_fn_t>(
+		nv_attach_get_hook_state().orig_cu_graph_add_kernel_node_v1,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v1,
+		phGraphNode, hGraph, dependencies, numDependencies);
 }
 
 extern "C" CUresult cuda_driver_function__cuGraphAddKernelNode_v2(
@@ -678,124 +687,61 @@ extern "C" CUresult cuda_driver_function__cuGraphAddKernelNode_v2(
 	const CUgraphNode *dependencies, size_t numDependencies,
 	const CUDA_KERNEL_NODE_PARAMS_v2 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original = reinterpret_cast<cu_graph_add_kernel_node_v2_fn_t>(
-		state->orig_cu_graph_add_kernel_node_v2.load(
-			std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(phGraphNode, hGraph, dependencies,
-				numDependencies, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v2 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v2(
-		*impl, nodeParams, patched_params);
-	return original(phGraphNode, hGraph, dependencies, numDependencies,
-			params_to_use);
+	return graph_kernel_node_dispatch<CUDA_KERNEL_NODE_PARAMS_v2,
+					  cu_graph_add_kernel_node_v2_fn_t>(
+		nv_attach_get_hook_state().orig_cu_graph_add_kernel_node_v2,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v2,
+		phGraphNode, hGraph, dependencies, numDependencies);
 }
 
 extern "C" CUresult cuda_driver_function__cuGraphExecKernelNodeSetParams_v1(
 	CUgraphExec hGraphExec, CUgraphNode hNode,
 	const CUDA_KERNEL_NODE_PARAMS_v1 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original =
-		reinterpret_cast<cu_graph_exec_kernel_node_set_params_v1_fn_t>(
-			state->orig_cu_graph_exec_kernel_node_set_params_v1.load(
-				std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(hGraphExec, hNode, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v1 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v1(
-		*impl, nodeParams, patched_params);
-	return original(hGraphExec, hNode, params_to_use);
+	return graph_kernel_node_dispatch<
+		CUDA_KERNEL_NODE_PARAMS_v1,
+		cu_graph_exec_kernel_node_set_params_v1_fn_t>(
+		nv_attach_get_hook_state()
+			.orig_cu_graph_exec_kernel_node_set_params_v1,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v1,
+		hGraphExec, hNode);
 }
 
 extern "C" CUresult cuda_driver_function__cuGraphExecKernelNodeSetParams_v2(
 	CUgraphExec hGraphExec, CUgraphNode hNode,
 	const CUDA_KERNEL_NODE_PARAMS_v2 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original =
-		reinterpret_cast<cu_graph_exec_kernel_node_set_params_v2_fn_t>(
-			state->orig_cu_graph_exec_kernel_node_set_params_v2.load(
-				std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(hGraphExec, hNode, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v2 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v2(
-		*impl, nodeParams, patched_params);
-	return original(hGraphExec, hNode, params_to_use);
+	return graph_kernel_node_dispatch<
+		CUDA_KERNEL_NODE_PARAMS_v2,
+		cu_graph_exec_kernel_node_set_params_v2_fn_t>(
+		nv_attach_get_hook_state()
+			.orig_cu_graph_exec_kernel_node_set_params_v2,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v2,
+		hGraphExec, hNode);
 }
 
 extern "C" CUresult cuda_driver_function__cuGraphKernelNodeSetParams_v1(
 	CUgraphNode hNode, const CUDA_KERNEL_NODE_PARAMS_v1 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original =
-		reinterpret_cast<cu_graph_kernel_node_set_params_v1_fn_t>(
-			state->orig_cu_graph_kernel_node_set_params_v1.load(
-				std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(hNode, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v1 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v1(
-		*impl, nodeParams, patched_params);
-	return original(hNode, params_to_use);
+	return graph_kernel_node_dispatch<
+		CUDA_KERNEL_NODE_PARAMS_v1,
+		cu_graph_kernel_node_set_params_v1_fn_t>(
+		nv_attach_get_hook_state()
+			.orig_cu_graph_kernel_node_set_params_v1,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v1,
+		hNode);
 }
 
 extern "C" CUresult cuda_driver_function__cuGraphKernelNodeSetParams_v2(
 	CUgraphNode hNode, const CUDA_KERNEL_NODE_PARAMS_v2 *nodeParams)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original =
-		reinterpret_cast<cu_graph_kernel_node_set_params_v2_fn_t>(
-			state->orig_cu_graph_kernel_node_set_params_v2.load(
-				std::memory_order_acquire));
-	if (!original)
-		return CUDA_ERROR_UNKNOWN;
-	if (impl == nullptr || !impl->is_enabled())
-		return original(hNode, nodeParams);
-	CUDA_KERNEL_NODE_PARAMS_v2 patched_params;
-	auto params_to_use = cuda_graph_maybe_patch_kernel_node_params_v2(
-		*impl, nodeParams, patched_params);
-	return original(hNode, params_to_use);
+	return graph_kernel_node_dispatch<
+		CUDA_KERNEL_NODE_PARAMS_v2,
+		cu_graph_kernel_node_set_params_v2_fn_t>(
+		nv_attach_get_hook_state()
+			.orig_cu_graph_kernel_node_set_params_v2,
+		nodeParams, cuda_graph_maybe_patch_kernel_node_params_v2,
+		hNode);
 }
 
 static cudaError_t mirror_cuda_memcpy_from_symbol(
@@ -804,127 +750,30 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 	cuda_memcpy_from_symbol_fn_t original_sync,
 	cuda_memcpy_from_symbol_async_fn_t original_async)
 {
-	auto record_itr = impl->symbol_address_to_fatbin.find((void *)symbol);
-	if (record_itr == impl->symbol_address_to_fatbin.end()) {
-		impl->bootstrap_existing_fatbins_once();
-
-		// Late attach fallback: resolve host symbol name and read from
-		// a patched module global if present.
-		if (auto name =
-			    impl->resolve_host_function_symbol((void *)symbol);
-		    name) {
-			// Host stubs are name-mangled; also probe the demangled name.
-			std::string demangled =
-				demangle_symbol(name->c_str());
-			if (demangled.empty() || demangled == *name)
-				demangled.clear();
-			for (const auto &rec_uptr : impl->fatbin_records) {
-				auto *rec = rec_uptr.get();
-				if (rec == nullptr)
-					continue;
-				for (const auto &ptx : rec->ptxs) {
-					CUdeviceptr dptr;
-					size_t sz;
-					auto err = cuModuleGetGlobal(
-						&dptr, &sz, ptx->module_ptr,
-						name->c_str());
-					if (err != CUDA_SUCCESS && !demangled.empty()) {
-						err = cuModuleGetGlobal(
-							&dptr, &sz,
-							ptx->module_ptr,
-							demangled.c_str());
-					}
-					if (err != CUDA_SUCCESS)
-						continue;
-					if (offset >= sz) {
-						SPDLOG_WARN(
-							"mirror_cuda_memcpy_from_symbol: offset {} exceeds size {} for symbol {}",
-							offset, sz,
-							name->c_str());
-						return cudaErrorUnknown;
-					}
-					size_t writable = sz - offset;
-					size_t bytes_to_copy =
-						std::min(count, writable);
-					if (bytes_to_copy == 0)
-						return cudaErrorUnknown;
-					CUdeviceptr src = dptr + offset;
-					CUstream cu_stream =
-						reinterpret_cast<CUstream>(
-							stream);
-					CUresult status = CUDA_SUCCESS;
-
-					auto copy_device_ptr =
-						[](const void *ptr)
-						-> CUdeviceptr {
-						return static_cast<CUdeviceptr>(
-							reinterpret_cast<
-								uintptr_t>(
-								ptr));
-					};
-					switch (kind) {
-					case cudaMemcpyDeviceToHost:
-					case cudaMemcpyDefault:
-						status =
-							async ? cuMemcpyDtoHAsync(
-									dst,
-									src,
-									bytes_to_copy,
-									cu_stream) :
-								cuMemcpyDtoH(
-									dst,
-									src,
-									bytes_to_copy);
-						break;
-					case cudaMemcpyDeviceToDevice:
-						status =
-							async ? cuMemcpyDtoDAsync(
-									copy_device_ptr(
-										dst),
-									src,
-									bytes_to_copy,
-									cu_stream) :
-								cuMemcpyDtoD(
-									copy_device_ptr(
-										dst),
-									src,
-									bytes_to_copy);
-						break;
-					default:
-						return cudaErrorUnknown;
-					}
-					if (status != CUDA_SUCCESS)
-						return cudaErrorUnknown;
-					return cudaSuccess;
-				}
-			}
-		}
-
-		SPDLOG_DEBUG(
-			"In mirror_cuda_memcpy_from_symbol: calling original cudaMemcpyFromSymbol");
+	const auto call_original = [&]() {
 		if (async) {
-			if (!original_async) {
+			if (!original_async)
 				return cudaErrorUnknown;
-			}
 			return original_async(dst, symbol, count, offset, kind,
 					      stream);
-		} else {
-			if (!original_sync) {
-				return cudaErrorUnknown;
-			}
-			return original_sync(dst, symbol, count, offset, kind);
 		}
-		return cudaErrorUnknown;
-	}
-	auto &record = *record_itr->second;
-	auto var_itr = record.variable_addr_to_symbol.find((void *)symbol);
-	if (var_itr == record.variable_addr_to_symbol.end()) {
+		if (!original_sync)
+			return cudaErrorUnknown;
+		return original_sync(dst, symbol, count, offset, kind);
+	};
+	if (!impl->is_enabled())
+		return call_original();
+	auto state_guard = impl->try_lock_patched_state();
+	if (!state_guard.owns_lock() || !impl->is_enabled())
+		return call_original();
+
+	auto resolved_var = impl->resolve_patched_global_symbol(symbol);
+	if (!resolved_var) {
 		SPDLOG_DEBUG(
-			"mirror_cuda_memcpy_from_symbol: no variable info for symbol pointer {:x}",
-			(uintptr_t)symbol);
-		return cudaErrorUnknown;
+			"In mirror_cuda_memcpy_from_symbol: calling original cudaMemcpyFromSymbol");
+		return call_original();
 	}
-	auto &var_info = var_itr->second;
+	auto &var_info = *resolved_var;
 	if (offset >= var_info.size) {
 		SPDLOG_WARN(
 			"mirror_cuda_memcpy_from_symbol: offset {} exceeds size {} for symbol {}",
@@ -977,16 +826,13 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 	return cudaSuccess;
 }
 
-extern "C" cudaError_t cuda_runtime_function__cudaMemcpyFromSymbol(
-	void *dst, const void *symbol, size_t count, size_t offset = 0,
-	cudaMemcpyKind kind = cudaMemcpyDeviceToHost)
+static cudaError_t cuda_memcpy_from_symbol_entry(bool async,
+						 cudaStream_t stream, void *dst,
+						 const void *symbol,
+						 size_t count, size_t offset,
+						 cudaMemcpyKind kind)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
+	auto *state = current_hook_state();
 	auto *impl = state->active_impl.load(std::memory_order_acquire);
 	auto original_sync = reinterpret_cast<cuda_memcpy_from_symbol_fn_t>(
 		state->orig_cuda_memcpy_from_symbol.load(
@@ -996,46 +842,36 @@ extern "C" cudaError_t cuda_runtime_function__cudaMemcpyFromSymbol(
 			state->orig_cuda_memcpy_from_symbol_async.load(
 				std::memory_order_acquire));
 	if (impl == nullptr || !impl->is_enabled()) {
+		if (async) {
+			if (!original_async)
+				return cudaErrorUnknown;
+			return original_async(dst, symbol, count, offset, kind,
+					      stream);
+		}
 		if (!original_sync)
 			return cudaErrorUnknown;
 		return original_sync(dst, symbol, count, offset, kind);
 	}
-	SPDLOG_DEBUG(
-		"call cudaMemcpyFromSymbol with args: {:x}, {:x}, {}, {}, {}",
-		(uintptr_t)dst, (uintptr_t)symbol, count, offset, (int)kind);
-	return mirror_cuda_memcpy_from_symbol(impl, false, dst, symbol, count,
-					      offset, kind, 0, original_sync,
-					      original_async);
+	SPDLOG_DEBUG("call cudaMemcpyFromSymbol{} args: {:x}, {:x}, {}, {}, {}",
+		     async ? "Async" : "", (uintptr_t)dst, (uintptr_t)symbol,
+		     count, offset, (int)kind);
+	return mirror_cuda_memcpy_from_symbol(impl, async, dst, symbol, count,
+					      offset, kind, stream,
+					      original_sync, original_async);
+}
+
+extern "C" cudaError_t cuda_runtime_function__cudaMemcpyFromSymbol(
+	void *dst, const void *symbol, size_t count, size_t offset = 0,
+	cudaMemcpyKind kind = cudaMemcpyDeviceToHost)
+{
+	return cuda_memcpy_from_symbol_entry(false, 0, dst, symbol, count,
+					     offset, kind);
 }
 
 extern "C" cudaError_t cuda_runtime_function__cudaMemcpyFromSymbolAsync(
 	void *dst, const void *symbol, size_t count, size_t offset,
 	cudaMemcpyKind kind, cudaStream_t stream = 0)
 {
-	auto gum_ctx = gum_interceptor_get_current_invocation();
-	auto *state = (nv_attach_hook_state *)
-		gum_invocation_context_get_replacement_data(gum_ctx);
-	if (state == nullptr) {
-		state = &nv_attach_get_hook_state();
-	}
-	auto *impl = state->active_impl.load(std::memory_order_acquire);
-	auto original_sync = reinterpret_cast<cuda_memcpy_from_symbol_fn_t>(
-		state->orig_cuda_memcpy_from_symbol.load(
-			std::memory_order_acquire));
-	auto original_async =
-		reinterpret_cast<cuda_memcpy_from_symbol_async_fn_t>(
-			state->orig_cuda_memcpy_from_symbol_async.load(
-				std::memory_order_acquire));
-	if (impl == nullptr || !impl->is_enabled()) {
-		if (!original_async)
-			return cudaErrorUnknown;
-		return original_async(dst, symbol, count, offset, kind, stream);
-	}
-	SPDLOG_DEBUG(
-		"call cudaMemcpyFromSymbolAsync with args: {:x}, {:x}, {}, {}, {}, {:x}",
-		(uintptr_t)dst, (uintptr_t)symbol, count, offset, (int)kind,
-		(uintptr_t)stream);
-	return mirror_cuda_memcpy_from_symbol(impl, true, dst, symbol, count,
-					      offset, kind, stream,
-					      original_sync, original_async);
+	return cuda_memcpy_from_symbol_entry(true, stream, dst, symbol, count,
+					     offset, kind);
 }

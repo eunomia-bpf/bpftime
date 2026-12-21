@@ -153,6 +153,8 @@ read_function_symbols_impl(std::ifstream &ifs, std::uintptr_t base)
 			if (type != STT_FUNC && type != STT_OBJECT &&
 			    type != STT_NOTYPE)
 				continue;
+			if (type == STT_OBJECT && sym.st_size == 0)
+				continue;
 			if (sym.st_value == 0)
 				continue;
 			const char *name = "";

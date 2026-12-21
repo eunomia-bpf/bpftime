@@ -18,6 +18,7 @@ VICTIM_REL="${GPU_EXAMPLE_VICTIM}"
 EXPECTED="${GPU_EXAMPLE_EXPECTED}"
 EXAMPLE_NAME="${GPU_EXAMPLE_NAME}"
 EXAMPLE_MODE="${GPU_EXAMPLE_MODE}"
+CLIENT_ENV="${GPU_EXAMPLE_CLIENT_ENV:-}"
 CLIENT_TIMEOUT=30
 BPFTIME_CLI="$BUILD_DIR/tools/cli/bpftime"
 BPFTIMETOOL="$BUILD_DIR/tools/bpftimetool/bpftimetool"
@@ -219,9 +220,10 @@ else
   CLIENT_LOGS=(client.log client2.log)
   CLIENT_PIDS=()
   for ((i = 0; i < CLIENT_COUNT; ++i)); do
-    env SPDLOG_LEVEL="$CLIENT_LOG_LEVEL" BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/${CLIENT_LOGS[$i]}" 2>&1 &
+    env $CLIENT_ENV SPDLOG_LEVEL="$CLIENT_LOG_LEVEL" BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/${CLIENT_LOGS[$i]}" 2>&1 &
     CLIENT_PIDS+=("$!")
   done
+  CLIENT_KILLED_INTENTIONALLY=0
   for ((elapsed = 0; elapsed < CLIENT_TIMEOUT; ++elapsed)); do
     ALIVE=0
     for pid in "${CLIENT_PIDS[@]}"; do
@@ -339,6 +341,12 @@ else
   EXAMPLE_NAME="${GPU_EXAMPLE_NAME}"
   FOUND=1
   case "$EXAMPLE_NAME" in
+    atomizer)
+      # Victim accepts only patched values and confirms every visible GPU.
+      if grep -Fq "$EXPECTED" server.log client.log && grep -Fq "Validated all visible GPUs" client.log; then
+        FOUND=0
+      fi
+      ;;
     directly_run_on_gpu)
       # For GEMM, expect a non-zero fixed-point value after bpftimetool ran.
       if grep -Eq "GEMM C\\[0\\]=[1-9]" server.log; then

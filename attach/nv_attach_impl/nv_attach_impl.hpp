@@ -18,6 +18,7 @@
 #include <cuda.h>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <sys/ptrace.h>
@@ -43,10 +44,6 @@ std::string filter_compiled_ptx_for_ebpf_program(std::string input,
 
 constexpr int ATTACH_CUDA_PROBE = 8;
 constexpr int ATTACH_CUDA_RETPROBE = 9;
-
-struct nv_hooker_func_t {
-	void *func;
-};
 
 enum class AttachedToFunction {
 	RegisterFatbin,
@@ -158,110 +155,112 @@ class nv_attach_impl final : public base_attach_impl {
 	void record_patched_kernel_function(const std::string &kernel_name,
 					    CUfunction function);
 	std::optional<CUfunction>
-	find_patched_kernel_function(const std::string &kernel_name) const;
-	// Notify nv_attach_impl that a patched kernel launch was enqueued on a
-	// stream. Used to coordinate detach with in-flight patched kernels so we
-	// don't tear down loader-owned CUDA IPC buffers prematurely.
+	find_patched_kernel_function(const std::string &kernel_name);
+	std::optional<variable_info>
+	resolve_patched_global_symbol(const void *symbol);
 	void record_patched_launch(cudaStream_t stream);
 	void record_original_cufunction_name(CUfunction function,
 					     const std::string &kernel_name);
 	std::optional<std::string>
 	find_original_kernel_name(CUfunction function) const;
-			// Late attach support: attempt to discover already-loaded CUDA fatbins and
-		// prefill patched kernel mappings.
-		void bootstrap_existing_fatbins_once();
-		void start_late_bootstrap_async();
-		bool is_late_bootstrap_done() const noexcept
-		{
-			return late_bootstrap_done.load(std::memory_order_acquire);
-		}
-		// Resolve host-side kernel stub to symbol name. Uses dladdr first, then a
-		// cached ELF symbol table fallback.
-		std::optional<std::string> resolve_host_function_symbol(void *addr);
+	void bootstrap_existing_fatbins_once();
+	void start_late_bootstrap_async();
+	bool is_late_bootstrap_done() const noexcept
+	{
+		return late_bootstrap_done.load(std::memory_order_acquire);
+	}
+	std::optional<std::string> resolve_host_function_symbol(void *addr);
 	// Whether nv_attach is currently enabled (can be disabled by detach).
 	bool is_enabled() const noexcept;
+	std::shared_lock<std::shared_mutex> try_lock_patched_state() const
+	{
+		return std::shared_lock(patched_state_mutex, std::try_to_lock);
+	}
 	std::vector<std::unique_ptr<fatbin_record>> fatbin_records;
+	std::size_t late_bootstrap_generation = 0;
 	fatbin_record *current_fatbin = nullptr;
 	std::map<void *, fatbin_record *> symbol_address_to_fatbin;
 	uintptr_t shared_mem_ptr;
 	std::optional<std::vector<MapBasicInfo>> map_basic_info;
 	void *ptx_compiler_dl_handle = nullptr;
 	nv_attach_impl_ptx_compiler_handler ptx_compiler;
-	/// SHA256 of ELF -> PTX module
-	std::shared_ptr<std::map<std::string, std::shared_ptr<ptx_in_module>>>
-		module_pool;
 	/// SHA256 of PTX -> ELF
 	std::shared_ptr<std::map<std::string, std::vector<uint8_t>>> ptx_pool;
+	std::mutex ptx_cache_mutex;
 
-	// Original function pointers for Frida replace hooks (trampolines)
-	// They are set by gum_interceptor_replace(...) and must be used to call
-	// the original implementation (calling the symbol directly will
-	// recurse). Which is used for cudagraph hook.
-	void *original_cuda_launch_kernel = nullptr;
-	void *original_cuda_launch_kernel_ptsz = nullptr;
-	void *original_cu_launch_kernel = nullptr;
-	void *original_cu_graph_add_kernel_node_v1 = nullptr;
-	void *original_cu_graph_add_kernel_node_v2 = nullptr;
-	void *original_cu_graph_exec_kernel_node_set_params_v1 = nullptr;
-	void *original_cu_graph_exec_kernel_node_set_params_v2 = nullptr;
-	void *original_cu_graph_kernel_node_set_params_v1 = nullptr;
-	void *original_cu_graph_kernel_node_set_params_v2 = nullptr;
-	void *original_cuda_memcpy_from_symbol = nullptr;
-	void *original_cuda_memcpy_from_symbol_async = nullptr;
+    private:
+	struct exclusive_patched_state_lock final {
+		std::unique_lock<std::shared_mutex> state_guard;
+		explicit exclusive_patched_state_lock(nv_attach_impl &impl)
+			: state_guard(impl.patched_state_mutex, std::defer_lock)
+		{
+			const bool was_enabled = impl.is_enabled();
+			impl.enabled.store(false, std::memory_order_release);
+			state_guard.lock();
+			impl.enabled.store(was_enabled,
+					   std::memory_order_release);
+		}
+	};
+	std::optional<variable_info>
+	find_patched_global(const std::string &symbol_name);
+	template <typename T, typename LookupFn>
+	std::optional<T> resolve_unique_active_symbol(const std::string &name,
+						      const char *desc,
+						      LookupFn &&lookup);
+	void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
+	void clear_patched_state_for_next_session();
 
-	    private:
-		void record_patched_launch_event(CUstream stream);
-		void wait_for_patched_launch_events(std::chrono::milliseconds timeout);
-		void clear_patched_state_for_next_session();
-
-		bool bootstrap_existing_fatbins();
-		void reset_late_bootstrap_state_for_next_attach();
-		void build_host_symbol_cache_once();
-		void prefill_patched_kernel_functions_from_loaded_fatbins();
-		std::vector<std::string> collect_all_kernels_to_patch() const;
+	bool bootstrap_existing_fatbins();
+	std::vector<fatbin_record *> active_fatbin_records();
+	void reset_late_bootstrap_state_for_next_attach();
+	void build_host_symbol_cache_once();
 
 	void *frida_interceptor;
 	void *frida_listener;
 	std::vector<std::unique_ptr<CUDARuntimeFunctionHookerContext>>
 		hooker_contexts;
+	mutable std::shared_mutex patched_state_mutex;
+	mutable std::mutex hook_entries_mutex;
 	std::map<int, nv_attach_entry> hook_entries;
 	// discovered pass definitions
 	std::vector<std::unique_ptr<pass_cfg_with_exec_path>>
 		pass_configurations;
+	std::unique_ptr<ptx_worker_thread> ptx_pass_worker;
+	std::mutex worker_lifecycle_mutex;
 	std::map<std::string, ptxpass::runtime_response::RuntimeResponse>
 		patch_cache;
-	// Probe kernels that a PTX pass has modified in some ingested module.
-	// Written by hack_fatbin() together with its patched PTX output.
-	std::set<std::string> patched_probe_kernels;
+	std::mutex patch_cache_mutex;
 	mutable std::mutex cuda_symbol_map_mutex;
-	std::unordered_map<std::string, CUfunction> patched_kernel_by_name;
+	std::unordered_map<CUcontext,
+			   std::unordered_map<std::string, CUfunction>>
+		patched_kernel_by_context;
 	std::unordered_map<CUfunction, std::string> kernel_name_by_cufunction;
 
-			std::atomic<bool> enabled{ true };
-			// Late bootstrap is repeatable across trace sessions:
-			// late_bootstrap_mutex and late_bootstrap_done guard re-runs.
-			std::atomic<bool> late_bootstrap_started{ false };
-			std::atomic<bool> late_bootstrap_done{ false };
-			std::mutex late_bootstrap_mutex;
-			std::once_flag host_symbol_cache_once;
-	// Absolute address sorted list of host function symbols across loaded
-	// modules (best-effort).
+	std::atomic<bool> enabled{ true };
+	std::atomic<bool> late_bootstrap_started{ false };
+	std::atomic<bool> late_bootstrap_done{ false };
+	std::mutex late_bootstrap_mutex;
+	std::once_flag host_symbol_cache_once;
 	std::vector<elf_introspect::symbol_range> host_symbol_ranges;
 
 		mutable std::mutex patched_global_cache_mutex;
-		std::unordered_map<std::string, std::pair<CUdeviceptr, size_t>>
-			patched_global_by_name;
+		std::unordered_map<
+			CUcontext,
+			std::unordered_map<std::string,
+					   std::pair<CUdeviceptr, size_t>>>
+			patched_global_by_context;
 
 		mutable std::mutex launch_event_mutex;
-		std::unordered_map<CUstream, CUevent> pending_launch_events_by_stream;
+		std::map<std::pair<CUcontext, CUstream>, CUevent>
+			pending_launch_events;
 	};
 
-std::string add_semicolon_for_variable_lines(std::string input);
 // Returns (program name, kernel) for every kernel named by an attach entry
 // that is not in `patched_kernels`, i.e. no PTX pass instrumented it.
 std::vector<std::pair<std::string, std::string>>
 find_unpatched_probe_kernels(const std::map<int, nv_attach_entry> &entries,
 			     const std::set<std::string> &patched_kernels);
+
 } // namespace attach
 } // namespace bpftime
 #endif /* _BPFTIME_NV_ATTACH_IMPL_HPP */
