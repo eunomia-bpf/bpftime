@@ -34,18 +34,18 @@ help:
 
 build-unit-test:
 	cmake -Bbuild  -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1
-	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests -j$(JOBS)
+	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests bpftime_perf_event_tests -j$(JOBS)
 
 build-unit-test-without-probe-check:
 	cmake -Bbuild  -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug
-	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests -j$(JOBS)
+	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests bpftime_perf_event_tests -j$(JOBS)
 
 unit-test-runtime:
 	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$$'
 	export BPFTIME_VM_NAME=llvm
 	./build/syscall-server/test/bpftime_runtime_tests
 	./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests
-	./build/attach/base_attach_impl/test/bpftime_tailcall_tests
+	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(tailcall|perf_event)_tests$$'
 
 unit-test: unit-test-runtime ## run unit tests
 

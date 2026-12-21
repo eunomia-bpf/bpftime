@@ -98,7 +98,7 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test)
+target_include_directories(bpftime_runtime_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/common/test)
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME bpftime_runtime_rust_tests COMMAND ${runtime_test_command})

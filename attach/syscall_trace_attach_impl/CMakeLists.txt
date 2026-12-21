@@ -15,15 +15,8 @@ target_include_directories(bpftime_syscall_trace_attach_impl INTERFACE include .
 add_dependencies(bpftime_syscall_trace_attach_impl bpftime_runtime_rs)
 target_link_libraries(bpftime_syscall_trace_attach_impl INTERFACE bpftime_base_attach_impl)
 
-option(TEST_LCOV "option for lcov" OFF)
-add_executable(bpftime_syscall_trace_attach_tests
-    test/test_private_data_parsing.cpp test/test_syscall_dispatch.cpp)
-target_link_libraries(bpftime_syscall_trace_attach_tests PRIVATE
-    Catch2::Catch2WithMain bpftime_syscall_trace_attach_impl)
-set_property(TARGET bpftime_syscall_trace_attach_tests PROPERTY CXX_STANDARD 20)
-if(TEST_LCOV)
-    target_compile_options(bpftime_syscall_trace_attach_tests PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
-    target_link_libraries(bpftime_syscall_trace_attach_tests PRIVATE gcov)
+if(BPFTIME_ENABLE_UNIT_TESTING AND NOT CMAKE_CROSSCOMPILING)
+  set(cmd ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_syscall_trace --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
+  add_custom_target(bpftime_syscall_trace_attach_tests ALL COMMAND ${cmd} --no-run VERBATIM)
+  add_test(NAME bpftime_syscall_trace_attach_tests COMMAND ${cmd})
 endif()
-
-add_test(NAME bpftime_syscall_trace_attach_tests COMMAND bpftime_syscall_trace_attach_tests)

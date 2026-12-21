@@ -301,3 +301,7 @@ core::arch::global_asm!(
     ".globl syscall_callback",
     ".set syscall_callback, _bpftime__syscall_dispatcher"
 );
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

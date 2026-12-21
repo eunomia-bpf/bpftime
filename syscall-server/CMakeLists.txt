@@ -209,8 +209,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(BPFTIME_BUILD_WITH_LIBBPF)
     list(APPEND _syscall_server_test_sources
       test/test_synthetic_kallsyms.cc
-      test/test_system_analysis_ptregs.cc
-      ../attach/perf_event_attach_impl/test/test_software_perf_event.cpp)
+      test/test_system_analysis_ptregs.cc)
   endif()
 
   # The rootless USER_NOTIF entry and its cBPF fast path are x86_64-only;
@@ -256,9 +255,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
   endif()
   target_include_directories(bpftime_syscall_server_tests PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR}
-    ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test
-    ${CMAKE_SOURCE_DIR}/attach/syscall_trace_attach_impl/test)
+    ${CMAKE_CURRENT_BINARY_DIR})
   add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
     bpftime-runtime-options-test-helper)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")

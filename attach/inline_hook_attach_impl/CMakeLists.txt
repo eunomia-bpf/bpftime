@@ -41,9 +41,12 @@ add_library(bpftime_inline_hook_attach_impl STATIC ${obj} ${engine})
 set_target_properties(bpftime_inline_hook_attach_impl PROPERTIES LINKER_LANGUAGE C)
 target_include_directories(bpftime_inline_hook_attach_impl PUBLIC . ../../runtime/include)
 
-if(BPFTIME_ENABLE_UNIT_TESTING)
-  add_executable(bpftime_inline_hook_tests test.cpp)
-  target_link_libraries(bpftime_inline_hook_tests PRIVATE bpftime_inline_hook_attach_impl
-    bpftime_base_attach_impl runtime Catch2::Catch2WithMain)
-  add_test(NAME bpftime_inline_hook_tests COMMAND bpftime_inline_hook_tests)
+if(BPFTIME_ENABLE_UNIT_TESTING AND NOT CMAKE_CROSSCOMPILING)
+  set(cmd ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+    "RUSTFLAGS=-Ccodegen-units=1 -Clink-arg=${engine}"
+    ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_inline_hook
+    --features native-tests --lib --target-dir ${dir}/tests)
+  add_custom_target(bpftime_inline_hook_tests ALL COMMAND ${cmd} --no-run
+    DEPENDS bpftime_inline_hook_attach_impl VERBATIM)
+  add_test(NAME bpftime_inline_hook_tests COMMAND ${cmd} -- --test-threads=1)
 endif()

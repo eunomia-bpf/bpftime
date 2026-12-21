@@ -6,3 +6,11 @@ publish.workspace = true
 
 [lib]
 crate-type = ["staticlib"]
+
+[features]
+native-tests = []
+
+[[test]]
+name = "software"
+path = "software.rs"
+required-features = ["native-tests"]
