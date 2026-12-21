@@ -196,32 +196,54 @@ TEST_CASE("striped hash map keeps count and value invariants under "
 	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == total_keys);
 }
 
-TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
+TEST_CASE("non-blocking striped hash map preserves successful writes under contention",
 	  "[hash_table][concurrent]")
 {
 	test_global_shm holder("bpftime_hmap_nonblock_");
-	
-	const int map=bpftime_maps_create(7,"map",{.type=int(1),.key_size=uint32_t(sizeof(uint64_t)),.value_size=uint32_t(sizeof(uint64_t)),.max_ents=uint32_t(4),.flags=0}); REQUIRE(map==7);
 
-	// Two threads avoid oversubscribing 2-vCPU CI runners while contending
-	// on the same key/stripe on every call (single-shot trylock drops ~48%;
-	// 16 bounded non-blocking retries drop <1%).
+	const int map = bpftime_maps_create(
+		7, "map", { .type = BPF_MAP_TYPE_HASH,
+			    .key_size = sizeof(uint64_t),
+			    .value_size = sizeof(uint64_t),
+			    .max_ents = 1 });
+	REQUIRE(map == 7);
+
+	// One bucket puts the key on stripe zero. Hold it through the entire
+	// retry budget so this update must return busy without inserting.
+	const uint64_t key = 1;
+	auto update = [&](uint64_t value) {
+		return bpftime_map_update_elem_with_origin(map, &key, &value,
+							   BPF_ANY, false);
+	};
+	const auto *stripe = bpftime_map_lock(map, 0);
+	REQUIRE(stripe != nullptr);
+	REQUIRE(bpftime_shm_lock_try_acquire(stripe));
+	const auto rc = update(0);
+	bpftime_shm_lock_release(stripe);
+	REQUIRE(rc == -EBUSY);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 0);
+
+	// A preempted stripe owner can outlast every retry of its peer.
+	// Track successful writes per thread instead of assuming a drop rate.
 	constexpr int nr_threads = 2;
 	constexpr int ops_per_thread = 2000;
 	std::atomic<int> ready{ 0 };
 	std::atomic<bool> go{ false };
-	std::atomic<uint64_t> ebusy_drops{ 0 };
+	uint64_t last_written[nr_threads]{};
+	std::atomic<int64_t> unexpected_error{ 0 };
 	std::vector<std::thread> workers;
 	for (int t = 0; t < nr_threads; ++t) {
 		workers.emplace_back([&, t] {
 			ready.fetch_add(1, std::memory_order_acq_rel);
 			while (!go.load(std::memory_order_acquire))
 				std::this_thread::yield();
-			const uint64_t key = 1;
 			for (int i = 0; i < ops_per_thread; ++i) {
-				uint64_t val = (uint64_t)t * ops_per_thread + i;
-				if (bpftime_map_update_elem_with_origin(map, &key, &val, 0, false) != 0)
-					ebusy_drops.fetch_add(1, std::memory_order_relaxed);
+				const uint64_t value = encode_value(i, t);
+				const auto result = update(value);
+				if (result == 0)
+					last_written[t] = value;
+				else if (result != -EBUSY)
+					unexpected_error.store(result);
 			}
 		});
 	}
@@ -231,12 +253,15 @@ TEST_CASE("non-blocking striped hash map absorbs brief stripe contention",
 	for (auto &w : workers)
 		w.join();
 
-	// The drop rate depends on how the runner schedules the two threads:
-	// 0.14% on a 234-core x86_64 host, 7.5% (299 of 4000) on a 2-vCPU
-	// arm64 CI runner. A quarter of all operations still separates the
-	// bounded retries from the ~48% a single-shot trylock drops.
-	REQUIRE(ebusy_drops.load(std::memory_order_relaxed) <
-		nr_threads * ops_per_thread / 4);
+	REQUIRE(unexpected_error.load() == 0);
+	REQUIRE(bpftime_rs_hash_count(bpftime_map_storage(map)) == 1);
+	const void *p = bpftime_map_lookup_elem_with_origin(map, &key, false);
+	REQUIRE(p != nullptr);
+	uint64_t value;
+	std::memcpy(&value, p, sizeof(value));
+	// Both encodings are nonzero. A writer with no successes cannot win.
+	REQUIRE(value != 0);
+	REQUIRE((value == last_written[0] || value == last_written[1]));
 }
 
 #if defined(__linux__)
