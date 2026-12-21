@@ -9,6 +9,7 @@ default = ["uprobe", "syscall-trace"]
 uprobe = []
 syscall-trace = []
 frida = []
+text-segment = []
 
 [lib]
 crate-type = ["staticlib"]

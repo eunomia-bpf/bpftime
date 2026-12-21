@@ -71,7 +71,7 @@ fn scan(mut out: Option<&mut Path>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bo
     let mut large = LongPath(core::ptr::null_mut());
     let mut pending = None;
     let mut used = 0;
-    read_maps(|chunk| {
+    read_maps::<512>(|chunk| {
         let complete = chunk.last() == Some(&b'\n');
         let (v, bytes) = if let Some(v) = pending.take() {
             (v, chunk)
