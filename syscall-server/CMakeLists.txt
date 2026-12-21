@@ -6,19 +6,26 @@ project(
 
 get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
 get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
-set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
-set(archive ${dir}/${triple}/release/libbpftime_syscall_server.a)
 file(GLOB sources CONFIGURE_DEPENDS src/*.rs)
-add_custom_command(OUTPUT ${archive}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CARGO_TARGET_DIR=${dir}
-          ${CARGO_EXECUTABLE} build --release --offline ${cargo_args}
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS Cargo.toml ${sources}
-  VERBATIM)
-add_custom_target(bpftime_syscall_rs DEPENDS ${archive})
-add_library(syscall_rs STATIC IMPORTED GLOBAL)
-set_property(TARGET syscall_rs PROPERTY IMPORTED_LOCATION ${archive})
-add_dependencies(syscall_rs bpftime_syscall_rs)
+# Ordinary consumers must never acquire the preload constructor or override
+# libc startup. The failure suite links the notifier without the interposer.
+function(syscall_archive target)
+  set(dir ${CMAKE_CURRENT_BINARY_DIR}/${target})
+  set(archive ${dir}/${triple}/release/libbpftime_syscall_server_rs.a)
+  add_custom_command(OUTPUT ${archive}
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+            CARGO_TARGET_DIR=${dir} CC=${CMAKE_C_COMPILER}
+            ${CARGO_EXECUTABLE} build --release --locked --offline ${cargo_args} ${ARGN}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    DEPENDS Cargo.toml Cargo.lock build.rs ${sources} ../cmake/generate_syscall_id_table.sh
+    VERBATIM)
+  add_custom_target(bpftime_${target} DEPENDS ${archive})
+  add_library(${target} STATIC IMPORTED GLOBAL)
+  set_property(TARGET ${target} PROPERTY IMPORTED_LOCATION ${archive})
+  add_dependencies(${target} bpftime_${target})
+endfunction()
+syscall_archive(syscall_rs --no-default-features)
+syscall_archive(syscall_preload_rs)
 
 # Rootless seccomp USER_NOTIF capture is built into this existing shared object.
 # The notifier and the rootless __libc_start_main entry are frida/capstone-free
@@ -27,22 +34,9 @@ add_dependencies(syscall_rs bpftime_syscall_rs)
 add_library(bpftime-syscall-server SHARED
     syscall_context.cpp
     syscall_server_main.cpp
-    syscall_server_utils.cpp
-    seccomp_notifier.cpp
-    rootless_agent_entry.cpp
 )
 
-# Per-TU compiler gates (#1315): SHM startup still handles exceptions.
-if(NOT MSVC)
-  set(_noexcept_sources rootless_agent_entry.cpp seccomp_notifier.cpp)
-  set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-exceptions)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set_property(SOURCE ${_noexcept_sources} APPEND PROPERTY
-        COMPILE_OPTIONS -Werror=exit-time-destructors)
-  endif()
-endif()
-
-target_link_libraries(bpftime-syscall-server PRIVATE syscall_rs PUBLIC
+target_link_libraries(bpftime-syscall-server PRIVATE syscall_preload_rs PUBLIC
     runtime atomic
     bpftime_perf_event_attach_impl
     -lpthread
@@ -59,23 +53,6 @@ endif()
 # Frida/Capstone-bearing attach/ library or reference frida/capstone. The only
 # allowed attach dependencies are bpftime_perf_event_attach_impl and, in
 # libbpf-enabled builds, bpftime_kernel_user_map_impl (both frida/capstone-free).
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # The id table is generated and consumed inside this component: the
-    # runtime no longer hosts the generator script or its CMake target.
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-        COMMAND /bin/bash ${CMAKE_SOURCE_DIR}/cmake/generate_syscall_id_table.sh "${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h"
-        USES_TERMINAL
-    )
-    add_custom_target(
-        bpftime_syscall_server_syscall_id_table
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/syscall_id_list.h
-    )
-    add_dependencies(bpftime-syscall-server bpftime_syscall_server_syscall_id_table)
-    target_include_directories(bpftime-syscall-server PRIVATE
-        ${CMAKE_CURRENT_BINARY_DIR})
-endif()
-
 add_dependencies(bpftime-syscall-server spdlog::spdlog)
 
 target_include_directories(bpftime-syscall-server
@@ -92,12 +69,10 @@ target_include_directories(bpftime-syscall-server PUBLIC
 )
 endif()
 
-# Failure-path coverage for the in-object seccomp USER_NOTIF worker. Ported from
-# the deleted attach/seccomp_attach_impl test; it compiles seccomp_notifier.cpp
-# standalone with --wrap seams and mocks the object-local dispatch_syscall, so it
-# links neither the full syscall-server shared object nor any attach/ library.
+# Intercept raw kernel calls in the failure suite.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64)$")
+  syscall_archive(syscall_notifier_rs --no-default-features --features notifier)
   add_executable(bpftime_seccomp_failure_tests
       test/test_seccomp_failure.cpp)
   target_include_directories(bpftime_seccomp_failure_tests PRIVATE
@@ -107,9 +82,9 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
-    syscall_rs runtime Catch2::Catch2WithMain spdlog::spdlog)
+    syscall_notifier_rs runtime Catch2::Catch2WithMain spdlog::spdlog)
   target_link_options(bpftime_seccomp_failure_tests PRIVATE
-    -Wl,--wrap=ioctl -Wl,--wrap=prctl -Wl,--wrap=syscall)
+    -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach)
   add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
 endif()
 
@@ -133,7 +108,9 @@ endif()
 set_target_properties(bpftime-syscall-server PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
 
 if(UNIX AND NOT APPLE)
-target_link_options(bpftime-syscall-server PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
+# Keep the initial console probe off the caller's errno path.
+target_link_options(bpftime-syscall-server PRIVATE -Wl,--wrap=isatty
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
 endif()
 
 if(${ENABLE_EBPF_VERIFIER})
@@ -163,14 +140,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   file(GLOB _syscall_server_sources
        CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
-       "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp")
+       "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/*.h" ${sources})
   # Plain substrings checked with string(FIND), not regex: regex tokens such
   # as [^\n] get mangled when expanded out of a CMake list in foreach. These
   # are real code dependencies (include directives, CMake target names and
   # C symbols); documentation comments that only mention the words are fine.
-  # seccomp_tracer.hpp lives in this same syscall-server/ directory and is a
-  # legitimate local include, so it is NOT forbidden. Cross-directory
-  # includes into attach/, Frida/Capstone-bearing attach CMake targets and
+  # Cross-directory includes into attach/, Frida/Capstone-bearing targets and
   # frida/capstone C symbols are violations.
   set(_forbidden_substrings
       "bpftime_syscall_trace_attach_impl"
@@ -181,8 +157,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "capstone.h")
   foreach(_src ${_syscall_server_sources})
     file(READ "${_src}" _contents)
-    # Cross-directory include into the attach tree (a local same-dir header
-    # such as "seccomp_tracer.hpp" has no attach/ path segment and is fine).
     string(FIND "${_contents}" "#include \"../attach/" _attach_inc)
     string(FIND "${_contents}" "#include \"attach/" _attach_inc2)
     if(NOT _attach_inc EQUAL -1 OR NOT _attach_inc2 EQUAL -1)
@@ -216,7 +190,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       test/test_memfd_create.cpp
       test/test_tracepoint_id.cpp
       test/test_prog_test_run.cpp
-      syscall_server_utils.cpp
       syscall_context.cpp)
 
   # These translation units moved from runtime/unit-test, which was configured
@@ -261,7 +234,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(bpftime_syscall_server_tests PRIVATE -Wl,--export-dynamic)
   endif()
   target_link_options(bpftime_syscall_server_tests PRIVATE
-    -Wl,--wrap=dlsym)
+    -Wl,--wrap=dlsym -Wl,--wrap=bpftime_perf_event_raw)
   target_link_libraries(bpftime_syscall_server_tests PRIVATE
     syscall_rs runtime atomic
     bpftime_syscall_trace_attach_impl
@@ -276,7 +249,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_SOURCE_DIR}/runtime/unit-test)
   add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
-    bpftime_syscall_server_syscall_id_table
     bpftime-runtime-options-test-helper)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     add_dependencies(bpftime_syscall_server_tests bpftime-rootless-custom-start-helper bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)

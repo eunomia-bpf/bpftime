@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "bpftime_syscall_server"
+name = "bpftime_syscall_server_rs"
 version = "0.1.0"

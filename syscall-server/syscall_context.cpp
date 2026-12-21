@@ -3,7 +3,7 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "log_output.hpp"
+#include "log_output.h"
 #include "bpftime_shm.hpp"
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
@@ -14,6 +14,7 @@
 #include <bit>
 #ifdef ENABLE_BPFTIME_VERIFIER
 #include <bpftime-verifier.hpp>
+#include "bpftime_helper_group.hpp"
 #endif
 #include <cstdint>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
@@ -489,8 +490,7 @@ syscall_context::syscall_context()
 	if (!original_functions_resolved_)
 		return;
 	enable_mock.store(false, std::memory_order_relaxed);
-	log_output::setup(getenv("BPFTIME_LOG_OUTPUT"), orig_open_fn,
-			  orig_close_fn);
+	log_output::setup(getenv("BPFTIME_LOG_OUTPUT"));
 	SPDLOG_DEBUG("Resolved original libc function pointers");
 	// FIXME: merge this into the runtime config
 	load_config_from_env();
@@ -696,6 +696,34 @@ bool syscall_context::initialize_cuda()
 }
 #endif
 
+// The optional verifier consumes C++ helper groups. Keep its type
+// conversion on this side of the startup ABI.
+static void configure_runtime()
+{
+	auto runtime_config = bpftime::construct_runtime_config_from_env();
+#ifdef ENABLE_BPFTIME_VERIFIER
+	std::vector<int32_t> helper_ids;
+	const auto include = [&](bpftime_helper_group group) {
+		for (const auto &helper : group.entries())
+			helper_ids.push_back(helper.id);
+	};
+	if (runtime_config.enable_kernel_helper_group)
+		include(bpftime_helper_group::get_kernel_utils_helper_group());
+	if (runtime_config.enable_shm_maps_helper_group)
+		include(bpftime_helper_group::get_shm_maps_helper_group());
+	std::map<int32_t, verifier::BpftimeHelperProrotype> non_kernel_helpers;
+	if (runtime_config.enable_ufunc_helper_group) {
+		non_kernel_helpers = get_ufunc_helper_protos();
+		for (const auto &entry : non_kernel_helpers)
+			helper_ids.push_back(entry.first);
+	}
+	verifier::set_available_helpers(helper_ids);
+	SPDLOG_INFO("Enabling {} helpers", helper_ids.size());
+	verifier::set_non_kernel_helpers(non_kernel_helpers);
+#endif
+	bpftime_set_runtime_config(std::move(runtime_config));
+}
+
 bool syscall_context::try_startup()
 {
 	++mock_disable_depth;
@@ -705,7 +733,13 @@ bool syscall_context::try_startup()
 			--mock_disable_depth;
 		}
 	} guard;
-	if (start_up(*this) != 0) {
+	bool (*cuda)(void *) = nullptr;
+#if defined(BPFTIME_ENABLE_CUDA_ATTACH)
+	cuda = [](void *ctx) {
+		return static_cast<syscall_context *>(ctx)->initialize_cuda();
+	};
+#endif
+	if (bpftime_start_up(this, cuda, configure_runtime) != 0) {
 		enable_mock_after_initialized.store(false,
 						    std::memory_order_relaxed);
 		return false;
@@ -804,21 +838,11 @@ int syscall_context::handle_openat(int fd, const char *file, int oflag,
 {
 	if (!mock_active_for_current_thread() || !try_startup())
 		return openat_with_map_files_fallback(fd, file, oflag, mode);
-	auto path = resolve_filename_and_fd_to_full_path(fd, file);
-	if (!path) {
-		SPDLOG_WARN("Failed to resolve fd={}/file=`{}`", fd, file);
-		return openat_with_map_files_fallback(fd, file, oflag, mode);
-	}
-	// Synthetic files are cached real files on disk: open the materialized
-	// host path directly, so every later read/pread/mmap/stat uses the
-	// ordinary kernel file path with no per-open temp fd allocation.
-	if (auto real_path = resolve_redirected_path(
-		    *path, (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0); real_path) {
-		SPDLOG_DEBUG("Redirecting openat {} -> {}", file,
-			     *real_path);
-		return orig_openat_fn(AT_FDCWD, real_path->c_str(), oflag,
-				      mode);
-	}
+	char path[4096]{};
+	if (bpftime_redirect_at(fd, file,
+				 (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0,
+				 path))
+		return orig_openat_fn(AT_FDCWD, path, oflag, mode);
 	return openat_with_map_files_fallback(fd, file, oflag, mode);
 }
 
@@ -830,13 +854,10 @@ int syscall_context::handle_open(const char *file, int oflag,
 	SPDLOG_DEBUG("Calling mocked open");
 	if (!try_startup())
 		return open_with_map_files_fallback(file, oflag, mode);
-	if (auto real_path = resolve_redirected_path(
-		    std::filesystem::path(file),
-		    (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
-	    real_path) {
-		SPDLOG_DEBUG("Redirecting open {} -> {}", file, *real_path);
-		return orig_open_fn(real_path->c_str(), oflag, mode);
-	}
+	char path[4096]{};
+	if (bpftime_redirect(file, (oflag & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0,
+			      path))
+		return orig_open_fn(path, oflag, mode);
 	return open_with_map_files_fallback(file, oflag, mode);
 }
 int syscall_context::create_kernel_bpf_map(int map_fd, int bpftime_map_type)
@@ -2049,17 +2070,9 @@ FILE *syscall_context::handle_fopen(const char *pathname, const char *flags)
 	SPDLOG_DEBUG("Calling mocked fopen");
 	if (!try_startup())
 		return fopen_with_map_files_fallback(pathname, flags);
-	if (auto real_path =
-		    resolve_redirected_path(
-		    std::filesystem::path(pathname),
-		    flags != nullptr && strpbrk(flags, "wa+") != nullptr);
-	    real_path) {
-		SPDLOG_DEBUG("Redirecting fopen {} -> {}", pathname,
-			     *real_path);
-		// A genuine host FILE*: fileno/fseek/fread/fstat all work
-		// natively, including caller-supplied flags such as "re".
-		return orig_fopen_fn(real_path->c_str(), flags);
-	}
+	char path[4096]{};
+	if (bpftime_redirect(pathname, flags && strpbrk(flags, "wa+"), path))
+		return orig_fopen_fn(path, flags);
 	return fopen_with_map_files_fallback(pathname, flags);
 }
 

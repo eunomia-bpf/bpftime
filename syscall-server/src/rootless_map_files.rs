@@ -2,27 +2,16 @@
 use super::*;
 use maps::File;
 
-type Path = [u8; 4096];
-type Name = *const c_char;
 #[repr(C)]
-struct Resolution {
-    logical: Path,
-    accessible: Path,
+pub(super) struct Resolution {
+    pub logical: Path,
+    pub accessible: Path,
 }
 
 unsafe extern "C" {
-    #[link_name = "bpftime_perf_event_raw"]
-    fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
     fn fdopen(fd: i32, flags: Name) -> Ptr;
     fn snprintf(buf: *mut u8, len: usize, fmt: Name, ...) -> i32;
 }
-const X86: bool = cfg!(target_arch = "x86_64");
-const OPENAT: i64 = if X86 { 257 } else { 56 };
-const FSTATAT: i64 = if X86 { 262 } else { 79 };
-const READ: i64 = if X86 { 0 } else { 63 };
-const CLOSE: i64 = if X86 { 3 } else { 57 };
-const AT_FDCWD: i64 = -100;
-const CLOEXEC: i32 = 0o2000000;
 const EPERM: i32 = -1;
 const EACCES: i32 = -13;
 
@@ -79,7 +68,7 @@ unsafe extern "C" fn parse_map_files_path(
     true
 }
 
-fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> Option<()> {
+pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> Option<()> {
     let path = &mut out.accessible;
     let (dst, len) = (path.as_mut_ptr(), path.len());
     unsafe {

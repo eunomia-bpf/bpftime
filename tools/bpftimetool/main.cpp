@@ -13,7 +13,7 @@
 #include <vector>
 #include <spdlog/spdlog.h>
 #include <spdlog/cfg/env.h>
-#include "../../syscall-server/log_output.hpp"
+#include "../../syscall-server/log_output.h"
 #include <bpftime_shm.hpp>
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"

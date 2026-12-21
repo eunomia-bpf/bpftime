@@ -5,7 +5,24 @@ use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 mod local_epoll;
 mod maps;
+mod sys;
+use sys::*;
+mod log_output;
+#[cfg(all(
+    feature = "preload",
+    not(test),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod rootless_agent;
 mod rootless_map_files;
+#[cfg(all(
+    feature = "notifier",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod seccomp_notifier;
+mod utils;
 
 type Ptr = *mut c_void;
 const EBADF: i32 = 9;
@@ -126,4 +143,22 @@ unsafe extern "C" fn bpftime_wait_masked(
             return 0;
         }
     }
+}
+
+type Path = [u8; 4096];
+type Name = *const c_char;
+unsafe extern "C" {
+    fn getenv(name: Name) -> Name;
+    fn atexit(f: extern "C" fn()) -> i32;
+    safe fn bpftime_global_shm_is_initialized() -> bool;
+}
+
+// Environment pointers are borrowed only for the immediate operation.
+unsafe fn env<'a>(key: &CStr) -> Option<&'a [u8]> {
+    let p = getenv(key.as_ptr());
+    if p.is_null() {
+        return None;
+    }
+    let value = CStr::from_ptr(p).to_bytes();
+    (!value.is_empty()).then_some(value)
 }

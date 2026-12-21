@@ -33,8 +33,8 @@ mutually exclusive (selected at runtime):
   process entry path (Frida). It must run before the agent and therefore stays
   a standalone injected shared object. It contains no seccomp code.
 - The **seccomp user-notification tracer** lives in
-  `syscall-server/` (see `seccomp_notifier.cpp` and
-  `seccomp_tracer.hpp`). Gated by `BPFTIME_GO_SECCOMP`, it installs a kernel
+  `syscall-server/` (see `src/seccomp_notifier.rs` and
+  `src/rootless_agent.rs`). Gated by `BPFTIME_GO_SECCOMP`, it installs a kernel
   seccomp user-notification filter that also catches runtimes (e.g. Go) which
   issue raw syscall instructions and bypass libc. Its raw syscall helper lives
   in the Frida/Capstone-free `perf_event_attach_impl` backend

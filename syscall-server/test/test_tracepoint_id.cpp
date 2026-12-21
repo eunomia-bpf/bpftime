@@ -19,8 +19,8 @@
 #include <vector>
 #include <cstdarg>
 
-// Control only the real-id probe; the provider still uses RTLD_NEXT and
-// reads/closes a genuine descriptor. All other symbol lookups use libc.
+// Control only the real-id probe. The provider still
+// reads/closes a genuine descriptor. Other raw syscalls pass through.
 static bool test_tracepoint_probe = false;
 static int test_tracepoint_fd = -1;
 static void reset_tracepoint_probe()
@@ -29,29 +29,23 @@ static void reset_tracepoint_probe()
 	test_tracepoint_fd = -1;
 }
 extern "C" void *__real_dlsym(void *, const char *) noexcept;
-static int tracepoint_test_openat(int dirfd, const char *path, int flags, ...)
+extern "C" long __real_bpftime_perf_event_raw(long, long, long, long, long,
+					      long, long);
+extern "C" long __wrap_bpftime_perf_event_raw(long nr, long a, long b,
+					      long c, long d, long e, long f)
 {
-	if (test_tracepoint_probe) {
-		if (test_tracepoint_fd < 0) { errno = ENOENT; return -1; }
+	if (test_tracepoint_probe && nr == SYS_openat) {
+		if (test_tracepoint_fd < 0)
+			return -ENOENT;
 		lseek(test_tracepoint_fd, 0, SEEK_SET);
 		return dup(test_tracepoint_fd);
 	}
-	using fn = int (*)(int, const char *, int, ...);
-	mode_t mode = 0;
-	if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
-		va_list args;
-		va_start(args, flags);
-		mode = va_arg(args, int);
-		va_end(args);
-	}
-	return reinterpret_cast<fn>(__real_dlsym(RTLD_NEXT, "openat"))(dirfd, path, flags, mode);
+	return __real_bpftime_perf_event_raw(nr, a, b, c, d, e, f);
 }
 // Defined in test_epoll.cpp; passes through unless that test arms it.
 extern "C" int bpftime_test_epoll_wait(int, struct epoll_event *, int, int);
 extern "C" void *__wrap_dlsym(void *handle, const char *name) noexcept
 {
-	if (handle == RTLD_NEXT && strcmp(name, "openat") == 0)
-		return reinterpret_cast<void *>(tracepoint_test_openat);
 	if (handle == RTLD_NEXT && strcmp(name, "epoll_wait") == 0)
 		return reinterpret_cast<void *>(bpftime_test_epoll_wait);
 	return __real_dlsym(handle, name);

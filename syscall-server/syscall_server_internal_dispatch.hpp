@@ -28,5 +28,5 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3, long arg4,
 // startup path itself issues whitelisted syscalls (close/mmap/...) that the
 // not-yet-initialized workers cannot answer. Returns 0 on success. Internal to
 // this shared object; not exported.
-int bpftime_syscall_server_prewarm() noexcept;
+extern "C" int bpftime_syscall_server_prewarm() noexcept;
 #endif
