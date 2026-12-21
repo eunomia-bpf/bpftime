@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/eunomia-bpf/bpftime-inline-hook"
-description = "Linux inline and GOT callbacks with a C ABI"
+description = "Linux and macOS inline and slot callbacks with a C ABI"
 keywords = ["instrumentation", "tracing", "linux", "no-std"]
 categories = ["no-std", "os::linux-apis"]
 [lib]

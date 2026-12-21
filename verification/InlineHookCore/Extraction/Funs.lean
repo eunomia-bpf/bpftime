@@ -1659,7 +1659,7 @@ def x86.byte
       ok (r1, p)
 
 /-- [inline_hook_core::x86::addressing]:
-    Source: 'core/src/x86.rs', lines 364:0-417:1 -/
+    Source: 'core/src/x86.rs', lines 364:0-421:1 -/
 def x86.addressing
   (b : Slice Std.U8) (p : Std.Usize) (p1 : (Std.U8 × Std.U8))
   (p2 : (Std.Usize × Bool)) (i : x86.Instruction) (imm : Std.Usize) :
@@ -1711,66 +1711,81 @@ def x86.addressing
                     ok (p3, i4)
                   else ok (p3, imm)
                 else ok (p3, imm)
-            let i2 ←
-              if op = 255#u8
-              then
-                do
-                let i3 ← val >>> 3#i32
-                let i4 ← lift (i3 &&& 7#u8)
-                let b1 ←
-                  match i4 with
-                  | 4#uscalar => ok true
-                  | 5#uscalar => ok true
-                  | _ => ok false
-                if b1
-                then ok { i with terminal := true }
+            let i2 ← lift (val &&& 48#u8)
+            if (op = 255#u8) && (i2 = 16#u8)
+            then ok (core.result.Result.Err Error.Unsupported, p4)
+            else
+              let i3 ←
+                if op = 255#u8
+                then
+                  do
+                  let i4 ← val >>> 3#i32
+                  let i5 ← lift (i4 &&& 7#u8)
+                  let b1 ←
+                    match i5 with
+                    | 4#uscalar => ok true
+                    | 5#uscalar => ok true
+                    | _ => ok false
+                  if b1
+                  then ok { i with terminal := true }
+                  else ok i
                 else ok i
-              else ok i
-            let mode ← val >>> 6#i32
-            let rm ← lift (val &&& 7#u8)
-            if mode != 3#u8
-            then
-              if rm = 4#u8
+              let mode ← val >>> 6#i32
+              let rm ← lift (val &&& 7#u8)
+              if mode != 3#u8
               then
-                let (r1, p5) ← x86.byte b p4
-                let cf1 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  let (p6, disp) ←
+                if rm = 4#u8
+                then
+                  let (r1, p5) ← x86.byte b p4
+                  let cf1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    let (p6, disp) ←
+                      if mode = 0#u8
+                      then
+                        do
+                        let i4 ← lift (val1 &&& 7#u8)
+                        let i5 ← if i4 = 5#u8
+                                   then ok 4#usize
+                                   else ok 0#usize
+                        ok (p5, i5)
+                      else ok (p5, 0#usize)
                     if mode = 0#u8
                     then
-                      do
-                      let i3 ← lift (val1 &&& 7#u8)
-                      let i4 ← if i3 = 5#u8
-                                 then ok 4#usize
-                                 else ok 0#usize
-                      ok (p5, i4)
-                    else ok (p5, 0#usize)
-                  if mode = 0#u8
-                  then
-                    if rm = 5#u8
-                    then
-                      if addr32
-                      then ok (core.result.Result.Err Error.Unsupported, p6)
+                      if rm = 5#u8
+                      then
+                        if addr32
+                        then ok (core.result.Result.Err Error.Unsupported, p6)
+                        else
+                          let disp1 ←
+                            if mode = 1#u8
+                            then ok 1#usize
+                            else ok 4#usize
+                          let disp2 ←
+                            if mode = 2#u8
+                            then ok 4#usize
+                            else ok disp1
+                          let p7 ← p6 + disp2
+                          ok (core.result.Result.Ok
+                            ({
+                               i3
+                                 with
+                                 displacement := p6,
+                                 width := 4#usize,
+                                 relative := x86.Relative.Rip
+                             }, imm1), p7)
                       else
                         let disp1 ←
                           if mode = 1#u8
                           then ok 1#usize
-                          else ok 4#usize
+                          else ok disp
                         let disp2 ←
                           if mode = 2#u8
                           then ok 4#usize
                           else ok disp1
                         let p7 ← p6 + disp2
-                        ok (core.result.Result.Ok
-                          ({
-                             i2
-                               with
-                               displacement := p6,
-                               width := 4#usize,
-                               relative := x86.Relative.Rip
-                           }, imm1), p7)
+                        ok (core.result.Result.Ok (i3, imm1), p7)
                     else
                       let disp1 ← if mode = 1#u8
                                     then ok 1#usize
@@ -1780,22 +1795,57 @@ def x86.addressing
                         then ok 4#usize
                         else ok disp1
                       let p7 ← p6 + disp2
-                      ok (core.result.Result.Ok (i2, imm1), p7)
+                      ok (core.result.Result.Ok (i3, imm1), p7)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r2 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        (x86.Instruction × Std.Usize)
+                        (core.convert.From.Blanket Error) residual
+                    ok (r2, p5)
+                else
+                  if mode = 0#u8
+                  then
+                    if rm = 5#u8
+                    then
+                      if addr32
+                      then ok (core.result.Result.Err Error.Unsupported, p4)
+                      else
+                        let disp ←
+                          if mode = 1#u8
+                          then ok 1#usize
+                          else ok 4#usize
+                        let disp1 ←
+                          if mode = 2#u8
+                          then ok 4#usize
+                          else ok disp
+                        let p5 ← p4 + disp1
+                        ok (core.result.Result.Ok
+                          ({
+                             i3
+                               with
+                               displacement := p4,
+                               width := 4#usize,
+                               relative := x86.Relative.Rip
+                           }, imm1), p5)
+                    else
+                      let disp ←
+                        if mode = 1#u8
+                        then ok 1#usize
+                        else ok 0#usize
+                      let disp1 ← if mode = 2#u8
+                                    then ok 4#usize
+                                    else ok disp
+                      let p5 ← p4 + disp1
+                      ok (core.result.Result.Ok (i3, imm1), p5)
                   else
-                    let disp1 ← if mode = 1#u8
-                                  then ok 1#usize
-                                  else ok disp
-                    let disp2 ← if mode = 2#u8
+                    let disp ← if mode = 1#u8
+                                 then ok 1#usize
+                                 else ok 0#usize
+                    let disp1 ← if mode = 2#u8
                                   then ok 4#usize
-                                  else ok disp1
-                    let p7 ← p6 + disp2
-                    ok (core.result.Result.Ok (i2, imm1), p7)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r2 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      (x86.Instruction × Std.Usize) (core.convert.From.Blanket
-                      Error) residual
-                  ok (r2, p5)
+                                  else ok disp
+                    let p5 ← p4 + disp1
+                    ok (core.result.Result.Ok (i3, imm1), p5)
               else
                 if mode = 0#u8
                 then
@@ -1814,7 +1864,7 @@ def x86.addressing
                       let p5 ← p4 + disp1
                       ok (core.result.Result.Ok
                         ({
-                           i2
+                           i3
                              with
                              displacement := p4,
                              width := 4#usize,
@@ -1828,7 +1878,7 @@ def x86.addressing
                                   then ok 4#usize
                                   else ok disp
                     let p5 ← p4 + disp1
-                    ok (core.result.Result.Ok (i2, imm1), p5)
+                    ok (core.result.Result.Ok (i3, imm1), p5)
                 else
                   let disp ← if mode = 1#u8
                                then ok 1#usize
@@ -1837,48 +1887,7 @@ def x86.addressing
                                 then ok 4#usize
                                 else ok disp
                   let p5 ← p4 + disp1
-                  ok (core.result.Result.Ok (i2, imm1), p5)
-            else
-              if mode = 0#u8
-              then
-                if rm = 5#u8
-                then
-                  if addr32
-                  then ok (core.result.Result.Err Error.Unsupported, p4)
-                  else
-                    let disp ← if mode = 1#u8
-                                 then ok 1#usize
-                                 else ok 4#usize
-                    let disp1 ← if mode = 2#u8
-                                  then ok 4#usize
-                                  else ok disp
-                    let p5 ← p4 + disp1
-                    ok (core.result.Result.Ok
-                      ({
-                         i2
-                           with
-                           displacement := p4,
-                           width := 4#usize,
-                           relative := x86.Relative.Rip
-                       }, imm1), p5)
-                else
-                  let disp ← if mode = 1#u8
-                               then ok 1#usize
-                               else ok 0#usize
-                  let disp1 ← if mode = 2#u8
-                                then ok 4#usize
-                                else ok disp
-                  let p5 ← p4 + disp1
-                  ok (core.result.Result.Ok (i2, imm1), p5)
-              else
-                let disp ← if mode = 1#u8
-                             then ok 1#usize
-                             else ok 0#usize
-                let disp1 ← if mode = 2#u8
-                              then ok 4#usize
-                              else ok disp
-                let p5 ← p4 + disp1
-                ok (core.result.Result.Ok (i2, imm1), p5)
+                  ok (core.result.Result.Ok (i3, imm1), p5)
       else
         let mode ← val >>> 6#i32
         let rm ← lift (val &&& 7#u8)
@@ -2427,7 +2436,7 @@ def x86.prefixes
     ok (r1, p1)
 
 /-- [inline_hook_core::x86::extended]:
-    Source: 'core/src/x86.rs', lines 422:0-424:1 -/
+    Source: 'core/src/x86.rs', lines 426:0-428:1 -/
 def x86.extended (op : Std.U8) : RustM Bool := do
   let b ←
     if 16#u8 <= op
@@ -2480,7 +2489,7 @@ def x86.extended (op : Std.U8) : RustM Bool := do
   ok (((((((b || b1) || b2) || b3) || b4) || b5) || b6) || b7)
 
 /-- [inline_hook_core::x86::plain]:
-    Source: 'core/src/x86.rs', lines 419:0-421:1 -/
+    Source: 'core/src/x86.rs', lines 423:0-425:1 -/
 def x86.plain (op : Std.U8) : RustM Bool := do
   let b ←
     if 80#u8 <= op
@@ -9720,7 +9729,7 @@ def maps.hex
   maps.hex_loop b i sep 0#usize i
 
 /-- [inline_hook_core::maps::permissions]:
-    Source: 'core/src/maps.rs', lines 75:0-78:1 -/
+    Source: 'core/src/maps.rs', lines 80:0-83:1 -/
 def maps.permissions
   (b : Slice Std.U8) (pos : Std.Usize) :
   RustM (core.option.Option Std.Usize)
@@ -9869,17 +9878,17 @@ def maps.lookup
       Std.Usize (core.convert.From.Blanket Error) residual
 
 /-- [inline_hook_core::maps::distance]:
-    Source: 'core/src/maps.rs', lines 68:0-74:1 -/
+    Source: 'core/src/maps.rs', lines 73:0-79:1 -/
 def maps.distance (a : Std.Usize) (b : Std.Usize) : RustM Std.Usize := do
   if a >= b
   then a - b
   else b - a
 
-/-- [inline_hook_core::maps::candidates]: loop body 1:
-    Source: 'core/src/maps.rs', lines 49:12-54:13
+/-- [inline_hook_core::maps::rank]: loop body 0:
+    Source: 'core/src/maps.rs', lines 57:4-62:5
     Visibility: public -/
 @[rust_loop_body]
-def maps.candidates_loop0_loop0.body
+def maps.rank_loop.body
   (pc : Std.Usize) (v : Std.Usize) (out : Array Std.Usize 64#usize)
   (j : Std.Usize) :
   RustM (ControlFlow ((Array Std.Usize 64#usize) × Std.Usize) ((Array
@@ -9905,24 +9914,41 @@ def maps.candidates_loop0_loop0.body
     else ok (done (out, j))
   else ok (done (out, j))
 
-/-- [inline_hook_core::maps::candidates]: loop 1:
-    Source: 'core/src/maps.rs', lines 49:12-54:13
+/-- [inline_hook_core::maps::rank]: loop 0:
+    Source: 'core/src/maps.rs', lines 57:4-62:5
     Visibility: public -/
 @[rust_loop]
-def maps.candidates_loop0_loop0
-  (pc : Std.Usize) (out : Array Std.Usize 64#usize) (v : Std.Usize)
+def maps.rank_loop
+  (out : Array Std.Usize 64#usize) (pc : Std.Usize) (v : Std.Usize)
   (j : Std.Usize) :
   RustM ((Array Std.Usize 64#usize) × Std.Usize)
   := do
   loop
-    (fun (out1, j1) => maps.candidates_loop0_loop0.body pc v out1 j1)
+    (fun (out1, j1) => maps.rank_loop.body pc v out1 j1)
     (out, j)
 
+/-- [inline_hook_core::maps::rank]:
+    Source: 'core/src/maps.rs', lines 55:0-68:1
+    Visibility: public -/
+def maps.rank
+  (out : Array Std.Usize 64#usize) (n : Std.Usize) (pc : Std.Usize)
+  (v : Std.Usize) :
+  RustM (Std.Usize × (Array Std.Usize 64#usize))
+  := do
+  let (out1, j) ← maps.rank_loop out pc v n
+  if j < 64#usize
+  then
+    let out2 ← Array.update out1 j v
+    let i ← n + 1#usize
+    let n1 ← layout.smaller i 64#usize
+    ok (n1, out2)
+  else ok (n, out1)
+
 /-- [inline_hook_core::maps::candidates]: loop body 0:
-    Source: 'core/src/maps.rs', lines 46:4-61:5
+    Source: 'core/src/maps.rs', lines 46:4-51:5
     Visibility: public -/
 @[rust_loop_body]
-def maps.candidates_loop0.body
+def maps.candidates_loop.body
   (b : Slice Std.U8) (pc : Std.Usize) (page : Std.Usize) (arm : Bool)
   (i : Std.Usize) (out : Array Std.Usize 64#usize) (n : Std.Usize)
   (low : Std.Usize) :
@@ -9935,41 +9961,33 @@ def maps.candidates_loop0.body
   | core.option.Option.Some t =>
     let (a, z, _) := t
     let o1 ← layout.hole low a pc page arm
-    match o1 with
-    | core.option.Option.None =>
-      let low1 ← layout.larger low z
-      ok (cont (i1, out, n, low1))
-    | core.option.Option.Some v =>
-      let (out1, j) ← maps.candidates_loop0_loop0 pc out v n
-      let (out2, n1) ←
-        if j < 64#usize
-        then
-          do
-          let a1 ← Array.update out1 j v
-          let i2 ← n + 1#usize
-          let n2 ← layout.smaller i2 64#usize
-          ok (a1, n2)
-        else ok (out1, n)
-      let low1 ← layout.larger low z
-      ok (cont (i1, out2, n1, low1))
+    let (out1, n1) ←
+      match o1 with
+      | core.option.Option.None => ok (out, n)
+      | core.option.Option.Some v =>
+        do
+        let (n2, out2) ← maps.rank out n pc v
+        ok (out2, n2)
+    let low1 ← layout.larger low z
+    ok (cont (i1, out1, n1, low1))
 
 /-- [inline_hook_core::maps::candidates]: loop 0:
-    Source: 'core/src/maps.rs', lines 46:4-61:5
+    Source: 'core/src/maps.rs', lines 46:4-51:5
     Visibility: public -/
 @[rust_loop]
-def maps.candidates_loop0
+def maps.candidates_loop
   (i : Std.Usize) (b : Slice Std.U8) (pc : Std.Usize) (page : Std.Usize)
   (arm : Bool) (out : Array Std.Usize 64#usize) (n : Std.Usize)
   (low : Std.Usize) :
   RustM ((Array Std.Usize 64#usize) × Std.Usize)
   := do
   loop
-    (fun (i1, out1, n1, low1) => maps.candidates_loop0.body b pc page arm i1
+    (fun (i1, out1, n1, low1) => maps.candidates_loop.body b pc page arm i1
       out1 n1 low1)
     (i, out, n, low)
 
 /-- [inline_hook_core::maps::candidates]:
-    Source: 'core/src/maps.rs', lines 43:0-63:1
+    Source: 'core/src/maps.rs', lines 43:0-53:1
     Visibility: public -/
 def maps.candidates
   (b : Slice Std.U8) (pc : Std.Usize) (page : Std.Usize) (arm : Bool) :
@@ -9977,7 +9995,7 @@ def maps.candidates
   := do
   let out ←
     core.array.repeat 64#usize core.Usize.Insts.CoreCloneClone 0#usize
-  maps.candidates_loop0 0#usize b pc page arm out 0#usize 0#usize
+  maps.candidates_loop 0#usize b pc page arm out 0#usize 0#usize
 
 /-- [inline_hook_core::patch::length]:
     Source: 'core/src/patch.rs', lines 11:0-19:1

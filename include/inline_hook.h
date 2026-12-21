@@ -48,7 +48,8 @@ int ih_reclaim_quiescent(ih_site *);
  * function modules alive while any caller may use them. Restore using the same
  * operation with expected/replacement reversed. If permission restoration fails,
  * the swap may have succeeded: inspect the slot and repair permissions. */
-/* Exact loaded-module name, empty string for the main PIE.
+/* macOS: ih_got_find returns -95. Supply a resolved, unsigned slot directly.
+ * Linux: exact loaded-module name, empty string for the main PIE.
  * Bind eagerly (-z now / LD_BIND_NOW); keep the loader and modules stable during
  * control operations. No loader calls occur on the hook path. */
 int ih_got_find(const char *module, const char *symbol, void ***slot);

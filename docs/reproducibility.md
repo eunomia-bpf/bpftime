@@ -34,10 +34,10 @@ and the actual bytes of both outputs with cmp. Reference results follow.
 
 | Target | File | SHA-256 |
 | --- | --- | --- |
-| x86-64 | libinline_hook.so | 52e7014e275bfdccbdd35bdca0369e3bcb8d00563568552ac1b5392ac20cac90 |
-| x86-64 | libinline_hook.a | a5fdaab2d1bf323e061e219f59f2d95b186ff7522ab9fff71e0d2648d6dc1726 |
-| AArch64 | libinline_hook.so | 7371dbbe90ef3bb80762f3506e083a60922c58dce93d113d157367642b90176e |
-| AArch64 | libinline_hook.a | cd21412e2d44b8f3a75dc25865b220b3a37f079a3be0a3d25be4e7ca645d0e43 |
+| x86-64 | libinline_hook.so | 22ed81526ab500d7769bab5d346c9a8d256262006ca2a2e919f464c4e09af356 |
+| x86-64 | libinline_hook.a | db4b0df1a2b0aa8d0fff92d6f312670e87d9881528b81074f3211c3a3df376a2 |
+| AArch64 | libinline_hook.so | 79da703fe658bdef93658b0396c0262d3e3aab98704ac2b5cd6686cc301efc85 |
+| AArch64 | libinline_hook.a | 11c86a41c2e8099dc3c2838e31d77b0035865d1759460faca89ad61c65b57b71 |
 
 ## Verification inputs
 

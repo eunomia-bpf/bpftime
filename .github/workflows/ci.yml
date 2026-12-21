@@ -31,7 +31,7 @@ jobs:
           wc -l $core $shell
           safe=$(cat $core | wc -l)
           rest=$(cat $shell | wc -l)
-          test "$((safe + rest))" -le 2780
+          test "$((safe + rest))" -le 3000
           test "$((100 * safe))" -ge "$((54 * (safe + rest)))"
       - run: cargo test -p inline-hook-core -- --nocapture
       - run: ./tests/run.sh
@@ -60,6 +60,24 @@ jobs:
       - run: ./tests/artifacts.sh aarch64
       - run: ./tests/check_abi.sh aarch64
       - run: ./tests/repro.sh aarch64
+
+  macos:
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.98.1 --profile minimal --component llvm-tools-preview --target x86_64-apple-darwin
+          rustc -Vv
+      - run: cargo build --locked --release -p inline-hook
+      - run: cargo test --locked -p inline-hook-core
+      - run: ./tests/macos.sh arm64 target/release
+      - run: cargo build --locked --release -p inline-hook --target x86_64-apple-darwin
+      - run: ./tests/macos.sh x86_64 target/x86_64-apple-darwin/release
 
   lean:
     runs-on: ubuntu-24.04

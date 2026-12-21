@@ -383,6 +383,10 @@ fn addressing(
         if (op == 0xf6 || op == 0xf7) && (m >> 3) & 7 <= 1 {
             imm = if op == 0xf6 { 1 } else { os };
         }
+        // Copying FF /2 or /3 would push the trampoline PC as the return link.
+        if (op == 0xff) & (m & 0x30 == 0x10) {
+            return Err(Error::Unsupported);
+        }
         if op == 0xff && matches!((m >> 3) & 7, 4 | 5) {
             i.terminal = true;
         }

@@ -72,15 +72,3 @@ pub unsafe extern "C" fn ih_got_find(module: *const c_char, symbol: *const c_cha
     }
     -95
 }
-#[no_mangle]
-pub unsafe extern "C" fn ih_got_attach(slot: *mut Pointer, opts: *const Options, out: *mut *mut Site) -> i32 {
-    if slot.is_null() || opts.is_null() || out.is_null() || slot as usize & 7 != 0 {
-        return -22;
-    }
-    *out = null_mut();
-    if let Err(e) = linux::pointer_perms(slot as usize) {
-        return e;
-    }
-    let target = (*slot.cast::<AtomicPtr<c_void>>()).load(Acquire);
-    attach(target as usize, slot as usize, opts, out).unwrap_or_else(|e| e)
-}

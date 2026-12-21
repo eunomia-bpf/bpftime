@@ -16,9 +16,11 @@ unit = 4 if arm else 1
 with tempfile.TemporaryDirectory() as folder:
     obj = Path(folder) / "dispatcher.o"
     raw = obj.with_suffix(".bin")
+    asm = obj.with_suffix(".s")
+    subprocess.run(["cc", "-E", "-P", "-U__APPLE__", source, "-o", asm], check=True)
     subprocess.run(["rustc", "--crate-type=lib", "--emit=obj", "--target",
                     arch + "-unknown-linux-gnu", "-o", obj, "-"], check=True,
-                   input=f'#![no_std]\ncore::arch::global_asm!(include_str!("{source}"));',
+                   input=f'#![no_std]\ncore::arch::global_asm!(include_str!("{asm}"));',
                    text=True)
     tool = "aarch64-linux-gnu-" if arm else ""
     subprocess.run([tool + "objcopy", "-O", "binary", "-j", ".text", obj, raw], check=True)

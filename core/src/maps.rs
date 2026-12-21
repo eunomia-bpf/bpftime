@@ -1,4 +1,4 @@
-//! Linux procfs mapping boundaries and permissions.
+//! Linux mapping boundaries and shared near-page selection.
 use crate::{layout, Error, Result};
 fn hex(b: &[u8], i: &mut usize, sep: u8) -> Option<usize> {
     let mut n = 0usize;
@@ -45,21 +45,26 @@ pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], 
     let (mut i, mut n, mut low) = (0, 0, 0);
     while let Some((a, z, _)) = region(b, &mut i) {
         if let Some(v) = layout::hole(low, a, pc, page, arm) {
-            let mut j = n;
-            while j > 0 && j <= 64 && distance(out[j - 1], pc) > distance(v, pc) {
-                if j < 64 {
-                    out[j] = out[j - 1]
-                }
-                j -= 1;
-            }
-            if j < 64 {
-                out[j] = v;
-                n = layout::smaller(n + 1, 64)
-            }
+            n = rank(&mut out, n, pc, v);
         }
         low = layout::larger(low, z);
     }
     (out, n)
+}
+/// Keep the nearest 64 candidate pages in ascending distance order.
+pub fn rank(out: &mut [usize; 64], mut n: usize, pc: usize, v: usize) -> usize {
+    let mut j = n;
+    while j > 0 && j <= 64 && distance(out[j - 1], pc) > distance(v, pc) {
+        if j < 64 {
+            out[j] = out[j - 1]
+        }
+        j -= 1;
+    }
+    if j < 64 {
+        out[j] = v;
+        n = layout::smaller(n + 1, 64)
+    }
+    n
 }
 #[allow(
     clippy::manual_abs_diff,

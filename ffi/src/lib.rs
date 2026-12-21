@@ -3,16 +3,15 @@
 use core::{
     arch::global_asm,
     cell::UnsafeCell,
-    ffi::{c_void, CStr},
+    ffi::c_void,
     mem::MaybeUninit,
     ptr::{self, null_mut},
-    slice::from_raw_parts,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*},
 };
 use engine::{
     layout,
     lifecycle::{transition, Event, State},
-    maps, patch, registry, thunk,
+    patch, registry, thunk,
 };
 use inline_hook_core as engine;
 // Keep validation ahead of publication and preserve the original errno.
@@ -23,14 +22,23 @@ macro_rules! ensure {
         }
     };
 }
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use core::slice::from_raw_parts;
+#[cfg(target_os = "linux")]
+use core::{ffi::CStr, slice::from_raw_parts};
+#[cfg(target_os = "linux")]
 mod got;
-mod linux;
+#[cfg_attr(target_os = "macos", path = "darwin.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+mod os;
 const ARM: bool = cfg!(target_arch = "aarch64");
 const MACHINE: u16 = if ARM { 183 } else { 62 };
-#[cfg(target_arch = "x86_64")]
-global_asm!(include_str!("x86_64.S"));
-#[cfg(target_arch = "aarch64")]
-global_asm!(include_str!("aarch64.S"));
+#[cfg(target_os = "linux")]
+global_asm!(include_str!(concat!(env!("OUT_DIR"), "/dispatch.s")));
+#[cfg(target_os = "macos")]
+global_asm!(include_str!(concat!(env!("OUT_DIR"), "/dispatch.s")),
+    dispatch = sym ih_dispatch, fast_dispatch = sym ih_dispatch_fast,
+    #[cfg(target_arch = "x86_64")] mask = sym IH_XSAVE_MASK);
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe extern "C" {
@@ -108,7 +116,7 @@ unsafe extern "C" {
     fn ih_fast_override();
 }
 #[cfg(target_arch = "x86_64")]
-#[no_mangle]
+#[cfg_attr(target_os = "linux", no_mangle)]
 static IH_XSAVE_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(target_arch = "x86_64")]
 unsafe fn initialize_vectors() {
@@ -201,7 +209,7 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32, i32> {
     let p = s.patch.as_ref().ok_or(-22)?;
     let (start, len) = layout::pages(p.at, p.len, s.page).map_err(errno)?;
     let bytes = p.saved.get(..p.len).ok_or(-22)?;
-    checked(linux::protect(start, len, if !restore && s.live { 7 } else { 3 }))?;
+    checked(os::protect(start, len, if !restore && s.live { 7 } else { 3 }))?;
     if restore {
         // Volatile stores avoid calling a host memcpy on the page being patched.
         for (i, v) in bytes.iter().enumerate() {
@@ -210,8 +218,8 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32, i32> {
     } else {
         patch(s, p)
     }
-    linux::flush(p.at, p.at + p.len);
-    Ok(linux::protect(start, len, 5))
+    os::flush(p.at, p.at + p.len);
+    Ok(os::protect(start, len, 5))
 }
 #[no_mangle]
 pub unsafe extern "C" fn ih_reclaim_quiescent(handle: *mut Site) -> i32 {
@@ -219,8 +227,8 @@ pub unsafe extern "C" fn ih_reclaim_quiescent(handle: *mut Site) -> i32 {
 }
 unsafe fn release(s: *mut Site) {
     let (code, page) = ((*s).code, (*s).page);
-    linux::unmap(code, page);
-    linux::unmap(s as usize, page);
+    os::unmap(code, page);
+    os::unmap(s as usize, page);
 }
 fn errno(e: engine::Error) -> i32 {
     e as i32
@@ -242,11 +250,11 @@ pub unsafe extern "C" fn ih_set_leave(handle: *mut Site, leave: Option<Callback>
         .unwrap_or_else(|e| e)
 }
 unsafe fn check_leave(_leave: Option<Callback>) -> Result<(), i32> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if _leave.is_some() {
         let mut status = 0usize;
         let ptr = &raw mut status as usize;
-        let rc = linux::syscall(158, [0x5005, ptr, 0, 0, 0, 0]);
+        let rc = os::syscall(158, [0x5005, ptr, 0, 0, 0, 0]);
         ensure!(rc != 0 || status & 1 == 0, -95);
         ensure!(rc >= 0 || matches!(rc, -22 | -38), rc as i32);
     }
@@ -256,14 +264,11 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, mode: u64) -> Res
     #[cfg(target_arch = "x86_64")]
     initialize_vectors();
     check_leave(o.leave)?;
-    let mut buf = [0u8; 65536];
-    let lines = linux::maps(&mut buf)?;
     let pad = if o.flags & 7 == 6 { 5 } else { 0 };
     let start = target.checked_sub(pad).ok_or(-95)?;
-    ensure!(maps::lookup(lines, start, if got_slot == 0 { 32 + pad } else { 1 }) == Ok(5), -95);
-    let page = page_size()?;
-    let code = linux::near(lines, start, page)?;
-    let data = linux::map(0, page, false).inspect_err(|_| linux::unmap(code, page))?;
+    let page = os::page_size()?;
+    let code = os::near(start, if got_slot == 0 { 32 + pad } else { 1 }, page)?;
+    let data = os::map(0, page, false).inspect_err(|_| os::unmap(code, page))?;
     let s = data as *mut Site;
     let offset = if ARM { 64 } else { 116 };
     let site = Site {
@@ -286,18 +291,9 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, mode: u64) -> Res
         mode,
     };
     s.write(site);
-    synthesize(&mut *s).and_then(|_| checked(linux::protect(code, page, 5))).inspect_err(|_| release(s))?;
-    linux::flush(code, code + page);
+    synthesize(&mut *s).and_then(|_| checked(os::protect(code, page, 5))).inspect_err(|_| release(s))?;
+    os::flush(code, code + page);
     Ok(s)
-}
-unsafe fn aux_value(key: usize) -> Result<usize, i32> {
-    let mut data = [0usize; 128];
-    let r = linux::read_proc(c"/proc/self/auxv", data.as_mut_ptr().cast(), 1024, false)?;
-    layout::aux(data.get(..r / 8).ok_or(-28)?, key).map_err(errno)
-}
-unsafe fn page_size() -> Result<usize, i32> {
-    let p = aux_value(6)?;
-    layout::valid_page(p).then_some(p).ok_or(-95)
 }
 #[cfg(target_arch = "aarch64")]
 unsafe fn sign(mut address: usize, sp: usize) -> usize {
@@ -342,7 +338,7 @@ unsafe fn synthesize(s: &mut Site) -> Result<(), i32> {
     let p = {
         ensure!(s.target & 3 == 0, -22);
         let p = patch::arm64(*(s.target as *const [u32; 3]), s.target, s.live, base, body).map_err(errno)?;
-        s.pac = p.pac && aux_value(16)? & (1 << 30) != 0;
+        s.pac = p.pac && os::pac()?;
         p
     };
     s.patch = Some(p);
@@ -368,7 +364,7 @@ unsafe fn patch(s: &Site, p: &patch::Patch) {
     }
 }
 #[cfg(target_arch = "x86_64")]
-#[no_mangle]
+#[cfg_attr(target_os = "linux", no_mangle)]
 unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut [u64; 16]) -> usize {
     let sp = r as usize + 256;
     let [r15, r14, r13, r12, r10, r9, r8, di, si, bp, bx, dx, cx, ax, flags, r11] = *r;
@@ -394,7 +390,7 @@ unsafe fn context(storage: &mut MaybeUninit<Context>) -> &mut Context {
     }
     storage.assume_init_mut()
 }
-#[no_mangle]
+#[cfg_attr(target_os = "linux", no_mangle)]
 unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize) -> usize {
     let mut storage = MaybeUninit::uninit();
     let c = context(&mut storage);
@@ -503,7 +499,7 @@ struct Registers {
     flags: u64,
 }
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
+#[cfg_attr(target_os = "linux", no_mangle)]
 unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut Registers) -> usize {
     let sp = r as usize + 800;
     let regs = &mut *r;
@@ -537,6 +533,18 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut Registers) -> usize {
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ih_got_attach(slot: *mut Pointer, opts: *const Options, out: *mut *mut Site) -> i32 {
+    if slot.is_null() || opts.is_null() || out.is_null() || slot as usize & 7 != 0 {
+        return -22;
+    }
+    *out = null_mut();
+    if let Err(e) = os::pointer_perms(slot as usize) {
+        return e;
+    }
+    let target = (*slot.cast::<AtomicPtr<c_void>>()).load(Acquire);
+    attach(target as usize, slot as usize, opts, out).unwrap_or_else(|e| e)
+}
 /// Cold-plane pointer substitution for an embedding-resolved GOT/data slot.
 /// Replacement and original functions are owned by the embedding application.
 #[no_mangle]
@@ -546,17 +554,17 @@ pub unsafe extern "C" fn ih_pointer_replace(slot: *mut Pointer, expected: Pointe
 unsafe fn replace(slot: *mut Pointer, expected: Pointer, replacement: Pointer) -> Result<i32, i32> {
     let at = slot as usize;
     ensure!(!slot.is_null() && at & 7 == 0, -22);
-    let permissions = linux::pointer_perms(at)?;
+    let permissions = os::pointer_perms(at)?;
     let pointer = &*slot.cast::<AtomicPtr<c_void>>();
     ensure!(pointer.load(Acquire) == expected, -17);
-    let page = page_size()?;
+    let page = os::page_size()?;
     let (start, _) = layout::pages(at, 8, page).map_err(|_| -22)?;
     if permissions == 1 {
-        checked(linux::protect(start, page, 3))?;
+        checked(os::protect(start, page, 3))?;
     }
     let result = pointer.compare_exchange(expected, replacement, SeqCst, Acquire);
     if permissions == 1 {
-        checked(linux::protect(start, page, 1))?;
+        checked(os::protect(start, page, 1))?;
     }
     result.map(|_| 0).map_err(|_| -17)
 }

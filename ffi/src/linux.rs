@@ -1,3 +1,5 @@
+use super::{errno, layout};
+use crate::engine::maps;
 use core::arch::asm;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn syscall(n: usize, a: [usize; 6]) -> isize {
@@ -65,13 +67,16 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<&[u8], i32> {
 }
 pub unsafe fn pointer_perms(addr: usize) -> Result<usize, i32> {
     let mut buf = [0u8; 65536];
-    match super::maps::lookup(maps(&mut buf)?, addr, 8) {
+    match maps::lookup(maps(&mut buf)?, addr, 8) {
         Ok(p @ (1 | 3)) => Ok(p),
         _ => Err(-95),
     }
 }
-pub unsafe fn near(lines: &[u8], target: usize, page: usize) -> Result<usize, i32> {
-    let (candidates, n) = super::maps::candidates(lines, target, page, cfg!(target_arch = "aarch64"));
+pub unsafe fn near(target: usize, len: usize, page: usize) -> Result<usize, i32> {
+    let mut buf = [0u8; 65536];
+    let lines = maps(&mut buf)?;
+    ensure!(maps::lookup(lines, target, len) == Ok(5), -95);
+    let (candidates, n) = maps::candidates(lines, target, page, cfg!(target_arch = "aarch64"));
     candidates.get(..n).ok_or(-28)?.iter().find_map(|&p| map(p, page, true).ok()).ok_or(-12)
 }
 #[cfg(target_arch = "x86_64")]
@@ -97,4 +102,17 @@ pub unsafe fn flush(start: usize, end: usize) {
         p += iline;
     }
     asm!("dsb ish", "isb", options(nostack));
+}
+unsafe fn aux_value(key: usize) -> Result<usize, i32> {
+    let mut data = [0usize; 128];
+    let r = read_proc(c"/proc/self/auxv", data.as_mut_ptr().cast(), 1024, false)?;
+    layout::aux(data.get(..r / 8).ok_or(-28)?, key).map_err(errno)
+}
+pub unsafe fn page_size() -> Result<usize, i32> {
+    let p = aux_value(6)?;
+    layout::valid_page(p).then_some(p).ok_or(-95)
+}
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn pac() -> Result<bool, i32> {
+    Ok(aux_value(16)? & (1 << 30) != 0)
 }

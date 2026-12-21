@@ -6,7 +6,51 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
 [proof scope](verification.md).
 
+## macOS on Apple Silicon
+
+[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/bpftime-inline-hook/actions/runs/50787870241/job/156730394882)
+ran the arm64 tests natively and the x86-64 binaries under Rosetta on
+Apple Silicon. Both link modes passed full, fast and integer callbacks,
+leave changes, overrides, thread-local returns, detach, enable, reclamation,
+slot hooks, pointer exchange and negative cases. Each dylib exported eight
+C functions and linked only to `/usr/lib/libSystem.B.dylib`.
+
+On arm64, quiescent text updates passed. The runner denied live text
+writes (`-13`), leaving the original bytes and behavior intact. Live slot
+hooks succeeded. The translated Intel binary also passed live text patch
+and restore. This run provides no physical Intel Mac measurement.
+
+The `macos-latest` job at `3f5f9ee` used build 25G342 and Rust 1.98.1.
+All 15 native core tests passed. Both targets built a dylib and static
+archive. Anonymous private trampolines transitioned from RW to RX without
+MAP_JIT. The native run exercised instruction-cache invalidation during
+quiescent publication and restoration. It does not establish concurrent
+inline publication on Apple Silicon.
+
 ## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
+
+At `041d2f5` the physical Cortex-X925 reported `paca pacg bti atomics`.
+The Linux 6.17 build used `+lse`. Native `isa_diff` matched Lean 4
+`isa-check` byte for byte on **147/147 AArch64 programs and 10,113/10,113
+concrete steps** without QEMU.
+
+All five native suites passed. `leave` and `fast` checked callback paths.
+`integration` ran 160,000 live CMODX cycles across 16 physical threads.
+`got` measured 29.32 ns per entry on a full RELRO PIE. `late` exercised
+`dlopen()` with `GLIBC_TUNABLES` unset.
+
+The compact dispatch smoke run pinned 64 sites to CPU 0 and used five
+samples of one million calls. The baseline ranged from 2.14 to 2.18 ns.
+
+| Inline entry | ns/call |
+| --- | ---: |
+| Full | 56.26 |
+| `IH_FAST_ABI` | 25.37 |
+| `IH_INT_ONLY` | 25.32 |
+
+RSS grew by 576 to 580 KiB. Direct `ih_pointer_replace` took 1.80 ns/call.
+
+### Earlier Cortex-X925 measurements
 
 Physical hardware at `d045c0a` reported `paca pacg bti`. All five native
 test suites passed.
@@ -223,11 +267,11 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch6
 ./tests/artifacts.sh aarch64
 ```
 
-Formatting and Clippy passed. All 13 native and 11 cross-target core tests
-passed. The two extra native tests compared 3,757,646 instructions in eleven
-installed x86_64 ELF64 shared objects against iced-x86, with 42,597 explicit rejections,
-and matched 168,263 supported encodings from 500,000 generated inputs.
-Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,112 had
+Formatting and Clippy passed. All 17 native and 15 cross-target core tests
+passed. The two extra native tests compared 3,751,100 instructions in eleven
+installed x86_64 ELF64 shared objects against iced-x86, with 49,136 explicit rejections,
+and matched 168,068 supported encodings from 500,000 generated inputs.
+Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,102 had
 supported prologues and 14,945 allowed a validated eight-byte relocation.
 None of the exports qualified for the opt-in hotpatch layout. The dedicated
 fixture did. The property tests rejected 97,536 corruptions or truncations,
@@ -259,10 +303,10 @@ without establishing native arm64 performance or hardware race freedom.
 
 | Product | Bytes |
 | --- | ---: |
-| Stripped x86_64 shared library | 24856 |
-| Stripped AArch64 shared library | 20560 |
-| x86_64 static archive | 4489752 |
-| AArch64 static archive | 4705186 |
+| Stripped x86_64 shared library | 25928 |
+| Stripped AArch64 shared library | 21136 |
+| x86_64 static archive | 4492320 |
+| AArch64 static archive | 4707554 |
 | Stripped measurement DSO retaining Gum and benchmark code | 10570016 |
 | Gum devkit static archive | 87567514 |
 | Initial-exec TLS per thread, x86_64 / AArch64 | 593 / 592 |
@@ -277,24 +321,26 @@ git ls-files 'core/src/*.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xa
 | File | Lines |
 | --- | ---: |
 | core/src/aarch64.rs | 89 |
-| core/src/elf.rs | 172 |
+| core/src/elf.rs | 205 |
 | core/src/got.rs | 47 |
 | core/src/hotpatch.rs | 14 |
 | core/src/layout.rs | 82 |
 | core/src/lib.rs | 52 |
 | core/src/lifecycle.rs | 42 |
-| core/src/maps.rs | 78 |
+| core/src/maps.rs | 83 |
 | core/src/patch.rs | 208 |
 | core/src/registry.rs | 103 |
-| core/src/return_stack.rs | 24 |
+| core/src/return_stack.rs | 21 |
 | core/src/thunk.rs | 142 |
-| core/src/validator.rs | 95 |
-| core/src/x86.rs | 424 |
-| ffi/src/aarch64.S | 185 |
-| ffi/src/got.rs | 115 |
-| ffi/src/lib.rs | 708 |
-| ffi/src/linux.rs | 127 |
-| ffi/src/x86_64.S | 192 |
-| ffi/build.rs | 22 |
-| include/inline_hook.h | 64 |
-| total | 2985 |
+| core/src/validator.rs | 106 |
+| core/src/x86.rs | 428 |
+| ffi/build.rs | 23 |
+| ffi/src/aarch64.S | 164 |
+| ffi/src/darwin.h | 14 |
+| ffi/src/darwin.rs | 96 |
+| ffi/src/got.rs | 74 |
+| ffi/src/lib.rs | 570 |
+| ffi/src/linux.rs | 118 |
+| ffi/src/x86_64.S | 212 |
+| include/inline_hook.h | 65 |
+| total | 2958 |
