@@ -17,7 +17,7 @@
 #include "syscall_server_utils.hpp"
 #include "seccomp_bpf_compat.hpp"
 #include "test_fixtures.hpp"
-#include "log_output.hpp"
+#include "log_output.h"
 #include <cstddef>
 #include <cstring>
 #include <cerrno>
@@ -72,8 +72,8 @@ TEST_CASE("A full console pipe cannot block a log drain", "[syscall-server][log]
 			_exit(2);
 		bpftime::log_output::setup("console");
 		bpftime_log_emit(-1, "full", 4);
-		bpftime::log_output::drain();
-		if (!bpftime::log_output::enabled.load() ||
+		bpftime::log_output::bpftime_log_drain();
+		if (!bpftime::log_output::bpftime_log_enabled.load() ||
 		    fcntl(STDERR_FILENO, F_GETFL) != flags)
 			_exit(3);
 		_exit(0);
@@ -94,14 +94,14 @@ TEST_CASE("Server activity drains logs and shutdown flushes the rest",
 		sigset_t before, after;
 		if (pthread_sigmask(SIG_SETMASK, nullptr, &before))
 			_exit(2);
-		bpftime::log_output::drain();
+		bpftime::log_output::bpftime_log_drain();
 		if (pthread_sigmask(SIG_SETMASK, nullptr, &after) ||
 		    sigismember(&before, SIGPIPE) != sigismember(&after, SIGPIPE))
 			_exit(3);
 		if (write(STDOUT_FILENO, "/", 1) != 1)
 			_exit(1);
 		bpftime_log_emit(-1, "exit", 4);
-		bpftime::log_output::drain(true);
+		bpftime::log_output::bpftime_log_drain(true);
 		_exit(0);
 	}
 	scope_exit cleanup([&] { close(child.read_end); });
@@ -117,11 +117,11 @@ TEST_CASE("Startup logging skips a busy drain without losing staged records",
 		bpftime_destroy_global_shm();
 		bpftime::log_output::setup("console");
 		spdlog::info("first");
-		bpftime::log_output::busy.store(true);
+		bpftime::log_output::bpftime_log_busy.store(true);
 		spdlog::info("busy");
-		bpftime::log_output::busy.store(false);
+		bpftime::log_output::bpftime_log_busy.store(false);
 		spdlog::info("last");
-		bpftime::log_output::drain();
+		bpftime::log_output::bpftime_log_drain();
 		_exit(0);
 	}
 	scope_exit cleanup([&] { close(child.read_end); });
@@ -148,11 +148,12 @@ TEST_CASE("A disconnected console cannot signal the caller", "[syscall-server][l
 		    pthread_sigmask(SIG_UNBLOCK, &mask, nullptr))
 			_exit(2);
 		bpftime::log_output::setup("console");
-		if (!bpftime::log_output::enabled.load())
+		if (!bpftime::log_output::bpftime_log_enabled.load())
 			_exit(3);
 		bpftime_log_emit(-1, "closed", 6);
-		bpftime::log_output::drain();
-		_exit(0);
+		errno = EDOM;
+		bpftime::log_output::bpftime_log_drain();
+		_exit(errno == EDOM ? 0 : 4);
 	}
 	require_child_exits_ok(child);
 }
@@ -170,7 +171,7 @@ TEST_CASE("Failed log reopen during rotation preserves caller errno",
 		unlink(path);
 		unlink(backup.c_str());
 	});
-	REQUIRE(ftruncate(file, bpftime::log_output::cap) == 0);
+	REQUIRE(ftruncate(file, (5 << 20)) == 0);
 	const pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
@@ -181,8 +182,8 @@ TEST_CASE("Failed log reopen during rotation preserves caller errno",
 		if (setrlimit(RLIMIT_NOFILE, &limit))
 			_exit(1);
 		errno = EDOM;
-		bpftime::log_output::drain();
-		if (errno != EDOM || bpftime::log_output::enabled.load())
+		bpftime::log_output::bpftime_log_drain();
+		if (errno != EDOM || bpftime::log_output::bpftime_log_enabled.load())
 			_exit(2);
 		_exit(0);
 	}
@@ -215,13 +216,13 @@ TEST_CASE("Regular files receive live batches and the final log records",
 		for (size_t i = 0; i < expected.size(); ++i) {
 			bpftime_log_emit(-1, &expected[i], 1);
 			if ((i + 1) % 64 == 0) {
-				bpftime::log_output::drain();
+				bpftime::log_output::bpftime_log_drain();
 				struct stat st;
 				if (fstat(file, &st) || st.st_size != off_t(i + 1))
 					_exit(2);
 			}
 		}
-		bpftime::log_output::drain(true);
+		bpftime::log_output::bpftime_log_drain(true);
 		_exit(0);
 	}
 	require_child_exits_ok(child);

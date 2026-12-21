@@ -2,7 +2,7 @@ add_executable(bpftimetool
   main.cpp
   bpftime_shm_json.cpp
 )
-target_link_libraries(bpftimetool PRIVATE argparse -lpthread -lm -ldl runtime)
+target_link_libraries(bpftimetool PRIVATE argparse -lpthread -lm -ldl syscall_rs runtime bpftime_perf_event_attach_impl)
 target_include_directories(bpftimetool PUBLIC
   ../../third_party/
   ../../runtime/include

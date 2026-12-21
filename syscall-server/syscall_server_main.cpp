@@ -450,10 +450,7 @@ extern "C" FILE *_IO_new_fopen(const char *pathname, const char *flags)
 long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 		      long arg4, long arg5, long arg6) noexcept
 {
-	// Virtual synthetic paths and explicit overrides resolve to real host
-	// files before the fake kernel is touched. resolve_redirected_path()
-	// is context-free (env plus RTLD_NEXT syscalls), so it also works
-	// before one-time initialization. All redirected paths are absolute.
+	// Raw filesystem calls can resolve overrides even before startup.
 	if (sysno == __NR_openat || sysno == __NR_newfstatat ||
 	    sysno == __NR_statx || sysno == __NR_faccessat
 #ifdef __NR_faccessat2
@@ -461,17 +458,12 @@ long dispatch_syscall(long sysno, long arg1, long arg2, long arg3,
 #endif
 	) {
 		const auto *file = reinterpret_cast<const char *>(arg2);
-		if (file != nullptr) {
-			if (auto real_path = bpftime::resolve_redirected_path(
-				    std::filesystem::path(file),
-				    sysno == __NR_openat &&
-				    (arg3 & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0);
-			    real_path) {
-				return fallback_syscall(sysno, AT_FDCWD,
-							(long)real_path->c_str(),
-							arg3, arg4, arg5, arg6);
-			}
-		}
+		char path[4096]{};
+		const bool writable = sysno == __NR_openat &&
+			(arg3 & (O_ACCMODE | O_TRUNC | O_CREAT)) != 0;
+		if (bpftime::bpftime_redirect(file, writable, path))
+			return fallback_syscall(sysno, AT_FDCWD, (long)path,
+						arg3, arg4, arg5, arg6);
 	}
 	if (!initialize_ctx())
 		return fallback_syscall(sysno, arg1, arg2, arg3, arg4, arg5,
