@@ -2631,6 +2631,9 @@ mod synthetic_tests {
         unsafe {
             bpftime_rs_init_tasks();
             sys::task::prepare();
+            let mut stack = -1;
+            kernel_layout(&mut stack, &mut -1, &mut -1, &mut -1);
+            let stack = usize::try_from(stack).unwrap_or(4096);
             let check = || {
                 assert_eq!(current_task_addr(0, 0, 0, 0, 0), TASK as u64);
                 let base = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
@@ -2639,7 +2642,7 @@ mod synthetic_tests {
                 let dst = &raw mut word as usize;
                 for (pos, value) in [
                     (sys::task::tp_offset() as usize, sys::task::tp() as usize),
-                    (4096, STACK),
+                    (stack, STACK),
                 ] {
                     assert_eq!(bpftime_probe_read(dst, 8, TASK + pos, 0, 0), 0);
                     assert_eq!(word, value);
