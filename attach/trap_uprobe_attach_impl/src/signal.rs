@@ -66,10 +66,11 @@ unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
     }
 }
 
-use state::{Frame, State};
+use state::{ActiveStack, Frame, State};
 struct Slot {
     owned: AtomicBool,
     state: UnsafeCell<State>,
+    active: ActiveStack,
 }
 // Each slot is exclusively owned by the thread holding its initial-exec
 // pointer. Nested callbacks see a non-null regs and skip dispatch.
@@ -78,6 +79,7 @@ static SLOTS: [Slot; 1024] = [const {
     Slot {
         owned: AtomicBool::new(false),
         state: UnsafeCell::new(State::EMPTY),
+        active: ActiveStack::new(),
     }
 }; 1024];
 
@@ -112,6 +114,25 @@ unsafe extern "C" fn bpftime_trap_prepare() {
     let tls = bpftime_trap_tls(0).cast();
     claim(tls);
     release(tls);
+}
+
+pub(super) fn active_stack() -> Option<&'static ActiveStack> {
+    let current = unsafe { *bpftime_trap_tls(0).cast::<*mut Slot>() };
+    unsafe { current.as_ref() }.map(|slot| &slot.active)
+}
+
+pub(super) fn reset_slots() -> Option<&'static ActiveStack> {
+    let current = active_stack();
+    for slot in &SLOTS {
+        if current.is_some_and(|stack| core::ptr::eq(stack, &slot.active)) {
+            continue;
+        }
+        // The owner vanished at fork. Reinitialize before allowing reuse.
+        unsafe { slot.state.get().write(State::EMPTY) };
+        slot.active.clear();
+        slot.owned.store(false, Release);
+    }
+    current
 }
 
 unsafe fn current() -> Option<*mut State> {
@@ -159,7 +180,8 @@ unsafe extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
 
 // Do not hold an exclusive reference to the thread state across a callback:
 // helpers and nested traps can access it on the same stack.
-unsafe fn run(site: &Site, uc: &mut UContext, s: *mut State, ip: usize, returning: bool) {
+unsafe fn run(site: &Site, uc: &mut UContext, slot: &Slot, ip: usize, returning: bool) {
+    let s = slot.state.get();
     if !(*s).regs.is_null() {
         return;
     }
@@ -177,7 +199,9 @@ unsafe fn run(site: &Site, uc: &mut UContext, s: *mut State, ip: usize, returnin
         if returning && e.kind != RETURN {
             continue;
         }
-        e.active.fetch_add(1, SeqCst);
+        if !slot.active.enter(e) {
+            continue;
+        }
         if e.enabled.load(SeqCst) {
             let rc = if e.kind >= OVERRIDE {
                 bpftime_trap_invoke(e.callback, &regs, 0, Some(replace), e.kind == REPLACE)
@@ -188,7 +212,7 @@ unsafe fn run(site: &Site, uc: &mut UContext, s: *mut State, ip: usize, returnin
                 FAILURES.fetch_add(1, Relaxed);
             }
         }
-        e.active.fetch_sub(1, SeqCst);
+        slot.active.leave(e);
     }
     if watch_return
         && (*s).push(Frame {
@@ -209,7 +233,7 @@ unsafe fn returned(uc: &mut UContext, slot: *mut Slot) {
     if let Some(frame) = (*s).pop(arch::sp(r)) {
         arch::set_pc(r, frame.ret as usize);
         if let Some(site) = sites().find(|site| site.code.addr == frame.function) {
-            run(site, uc, s, frame.ret as usize, true);
+            run(site, uc, slot, frame.ret as usize, true);
         }
     }
 }
@@ -219,7 +243,7 @@ unsafe fn hit(site: &Site, uc: &mut UContext, tls: *mut *mut Slot) {
     if let Some(slot) = claim(tls).as_ref() {
         let s = slot.state.get();
         if (*s).regs.is_null() {
-            run(site, uc, s, code.addr, false);
+            run(site, uc, slot, code.addr, false);
             if let Some(value) = (*s).replacement {
                 let ret = *arch::ra(&mut uc.regs);
                 arch::finish(&mut uc.regs, value, ret);
@@ -258,4 +282,39 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
     }
     release(tls);
     bpftime_trap_tls(-1);
+}
+
+#[test]
+fn fork_reclaims_sibling_slots() {
+    use super::tests::{_exit, fork, wait_for_child};
+    let _registry = REGISTRY.lock().unwrap();
+    let addr = probes::add_one as *const () as usize;
+    probes::arm(addr, ENTRY, probes::count);
+    // Hold the whole pool on the parent thread without spawning 1024 threads.
+    let mut held = [null_mut(); SLOTS.len()];
+    for tls in &mut held {
+        assert!(!unsafe { claim(tls) }.is_null());
+    }
+    std::thread::spawn(|| unsafe {
+        let pid = fork();
+        if pid == 0 {
+            let hits = probes::HITS.load(Relaxed);
+            let exhausted = EXHAUSTED.load(Relaxed);
+            let value = probes::add_one(41);
+            let exhaustion_delta = EXHAUSTED.load(Relaxed) - exhausted;
+            let ok = value == 42
+                && probes::HITS.load(Relaxed) == hits + 1
+                && exhaustion_delta == 0
+                && SLOTS.iter().all(|slot| !slot.owned.load(Relaxed));
+            _exit(i32::from(!ok));
+        }
+        wait_for_child(pid);
+    })
+    .join()
+    .unwrap();
+    for tls in &mut held {
+        assert!(unsafe { (**tls).owned.load(Relaxed) });
+        unsafe { release(tls) };
+    }
+    probes::detach(addr, ENTRY);
 }
