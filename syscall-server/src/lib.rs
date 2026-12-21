@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+#![no_std]
+
+use core::ffi::{c_char, c_void, CStr};
+use core::ptr::null_mut;
+mod local_epoll;
+mod maps;
+mod rootless_map_files;
+
+type Ptr = *mut c_void;
+const EBADF: i32 = 9;
+const EINVAL: i32 = 22;
+const ENOSPC: i32 = 28;
+
+// The runtime accepts arbitrary descriptor numbers. Returned addresses
+// serve only as opaque identities, never as Rust references.
+unsafe extern "C" {
+    safe fn bpftime_capacity() -> usize;
+    safe fn bpftime_generation() -> u64;
+    safe fn bpftime_handler(fd: i32, kind: i32) -> Ptr;
+    safe fn bpftime_map_storage(fd: i32) -> Ptr;
+    safe fn bpftime_is_ringbuf_map(fd: i32) -> i32;
+    safe fn bpftime_perf_data(fd: i32) -> Ptr;
+    safe fn bpftime_ready(fd: i32) -> bool;
+    safe fn bpftime_epoll_hook(f: extern "C" fn(i32) -> i32);
+    safe fn bpftime_reserve_fd() -> i32;
+    safe fn bpftime_release_fd(fd: i32);
+    safe fn bpftime_rs_clock(id: i32) -> u64;
+    safe fn getpid() -> i32;
+    #[cfg_attr(target_os = "macos", link_name = "__error")]
+    fn __errno_location() -> *mut i32;
+    fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: *const [i64; 2], mask: *const c_void) -> i32;
+    fn __bpftime_nostd_panic_forbidden() -> !;
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { __bpftime_nostd_panic_forbidden() }
+}
+
+fn posix(rc: i32) -> i32 {
+    if rc < 0 {
+        unsafe { *__errno_location() = -rc };
+        return -1;
+    }
+    rc
+}
+
+#[no_mangle]
+extern "C" fn bpftime_epoll_create_at(fd: i32) -> i32 {
+    posix(local_epoll::create(fd))
+}
+#[no_mangle]
+extern "C" fn bpftime_epoll_create() -> i32 {
+    bpftime_epoll_hook(bpftime_is_epoll_handler);
+    let fd = bpftime_reserve_fd();
+    if fd < 0 {
+        return posix(if fd == -ENOSPC { fd } else { -EINVAL });
+    }
+    if local_epoll::create(fd) < 0 {
+        bpftime_release_fd(fd);
+        return posix(-ENOSPC);
+    }
+    fd
+}
+#[no_mangle]
+extern "C" fn bpftime_is_epoll_handler(fd: i32) -> i32 {
+    local_epoll::owner(fd).is_some().into()
+}
+#[no_mangle]
+extern "C" fn bpftime_local_epoll_close(fd: i32) -> bool {
+    local_epoll::close(fd)
+}
+#[no_mangle]
+extern "C" fn bpftime_local_epoll_on_fd_close(fd: i32) {
+    local_epoll::on_close(fd)
+}
+#[no_mangle]
+extern "C" fn bpftime_add_ringbuf_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
+    posix(local_epoll::add(fd, ep, data, true))
+}
+#[no_mangle]
+extern "C" fn bpftime_add_software_perf_event_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
+    posix(local_epoll::add(fd, ep, data, false))
+}
+
+#[repr(C)]
+#[cfg_attr(all(target_arch = "x86_64", target_os = "linux"), repr(packed))]
+struct Event {
+    events: u32,
+    data: u64,
+}
+
+// The caller owns the signal guard and supplies space for max events.
+#[no_mangle]
+unsafe extern "C" fn bpftime_wait_masked(
+    fd: i32,
+    out: *mut Event,
+    max: i32,
+    timeout: i32,
+    mask: *const c_void,
+) -> i32 {
+    if timeout < -1 || max <= 0 {
+        return posix(-EINVAL);
+    }
+    let Some(owner) = local_epoll::owner(fd) else {
+        return posix(-EBADF);
+    };
+    if out.is_null() {
+        return posix(-14);
+    }
+    let now = || bpftime_rs_clock(if cfg!(target_os = "macos") { 6 } else { 1 });
+    let start = if timeout > 0 { now() } else { 0 };
+    loop {
+        let count = local_epoll::poll(owner, max, |i, data| {
+            out.add(i).write(Event { events: 1, data })
+        });
+        if count != 0 || timeout == 0 {
+            return posix(count);
+        }
+        if pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) < 0 {
+            return -1;
+        }
+        if timeout > 0 && now().wrapping_sub(start) >= timeout as u64 * 1_000_000 {
+            return 0;
+        }
+    }
+}
