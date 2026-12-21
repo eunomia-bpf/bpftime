@@ -41,7 +41,7 @@ _bpftime_test_attach_replace__my_function(int parm1, const char *str, char c)
 	return ret;
 }
 
-static const char *obj_path = TOSTRING(EBPF_PROGRAM_PATH_REPLACE);
+static const char *obj_path = EBPF_PROGRAM_PATH_REPLACE;
 
 static void register_ufunc_for_print_and_add()
 {
