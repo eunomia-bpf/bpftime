@@ -1,58 +1,35 @@
-set(ATTACH_EBPF_TEST_SOURCES
-    test_attach_uprobe_with_ebpf_trap.cpp
-    test_ufunc_register.cpp
-)
+include(native.cmake)
 if(TARGET bpftime_frida_uprobe_attach_impl)
-    list(APPEND ATTACH_EBPF_TEST_SOURCES
-        test_attach_filter_with_ebpf.cpp
-        test_attach_uprobe_with_ebpf.cpp
-        test_shm_progs_attach.cpp
-        test_attach_replace.cpp
-    )
-endif()
-
-add_executable(bpftime_attach_ebpf_tests ${ATTACH_EBPF_TEST_SOURCES})
-add_dependencies(bpftime_attach_ebpf_tests Catch2 runtime bpftime-object
-    spdlog::spdlog)
-
-set(ATTACH_EBPF_PROGRAMS uprobe uprobe_trap replace filter ufunc)
-foreach(current ${ATTACH_EBPF_PROGRAMS})
-    set(curr_target_name bpftime_attach_ebpf_prog_${current})
-    set(source ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.c)
-    configure_file(ebpf/program.bpf.c.in ${source} @ONLY)
-    add_ebpf_program_target(${curr_target_name} ${source}
-        ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
-    add_dependencies(bpftime_attach_ebpf_tests ${curr_target_name})
-    string(TOUPPER ${current} current_name_upper)
-    target_compile_definitions(bpftime_attach_ebpf_tests PRIVATE
-        EBPF_PROGRAM_PATH_${current_name_upper}="${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o")
-endforeach()
-
-target_link_libraries(bpftime_attach_ebpf_tests PRIVATE
-    Catch2::Catch2WithMain runtime bpftime-object spdlog::spdlog)
-target_include_directories(bpftime_attach_ebpf_tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/attach/base_attach_impl/test ${BASE_ATTACH_IMPL_INCLUDE}
-    ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
-if(TARGET bpftime_frida_uprobe_attach_impl)
-    target_link_libraries(bpftime_attach_ebpf_tests PRIVATE
-        bpftime_frida_uprobe_attach_impl)
-    target_include_directories(bpftime_attach_ebpf_tests PRIVATE
-        ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE})
-    target_compile_definitions(bpftime_attach_ebpf_tests PRIVATE
-        BPFTIME_HAVE_FRIDA_ATTACH=1)
+  list(APPEND flags --cfg frida)
 endif()
 if(TARGET bpftime_trap_uprobe_attach_impl)
-    target_link_libraries(bpftime_attach_ebpf_tests PRIVATE
-        bpftime_trap_uprobe_attach_impl)
-    target_include_directories(bpftime_attach_ebpf_tests PRIVATE
-        ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE})
-    target_compile_definitions(bpftime_attach_ebpf_tests PRIVATE
-        BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
+  list(APPEND flags --cfg trap)
 endif()
-set_property(TARGET bpftime_attach_ebpf_tests PROPERTY CXX_STANDARD 20)
-if(UNIX AND NOT APPLE AND BPFTIME_LLVM_JIT)
-    # ORC resolves its statically linked EH-frame registration wrappers via
-    # the process symbol table, matching the runtime test executable.
-    target_link_options(bpftime_attach_ebpf_tests PRIVATE -Wl,--export-dynamic)
+if(BPFTIME_UBPF_JIT)
+  list(APPEND flags --cfg ubpf)
 endif()
-add_test(NAME bpftime_attach_ebpf_tests COMMAND bpftime_attach_ebpf_tests)
+if(BPFTIME_LLVM_JIT)
+  list(APPEND flags --cfg llvm)
+endif()
+attach_test(bpftime_attach_ebpf_tests ebpf ${flags})
+target_link_libraries(bpftime_attach_ebpf_tests PRIVATE bpftime-object)
+if(TARGET bpftime_trap_uprobe_attach_impl)
+  target_link_libraries(bpftime_attach_ebpf_tests PRIVATE bpftime_trap_uprobe_attach_impl)
+endif()
+foreach(current uprobe uprobe_trap replace filter ufunc)
+  set(source ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.c)
+  configure_file(ebpf/program.bpf.c.in ${source} @ONLY)
+  add_ebpf_program_target(bpftime_attach_ebpf_prog_${current} ${source}
+      ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
+  add_dependencies(bpftime_attach_ebpf_tests bpftime_attach_ebpf_prog_${current})
+endforeach()
+
+# Use the runtime's field definitions, including its native function pointer.
+set(ffi ${CMAKE_SOURCE_DIR}/runtime/src/ffi.rs)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ffi})
+file(READ ${ffi} definitions)
+foreach(record ProgState Ufunc)
+  string(REGEX MATCH "${record} [{][^}]+[}]" fields "${definitions}")
+  string(APPEND abi "#[repr(C)] struct ${fields}\n")
+endforeach()
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/abi.rs CONTENT "${abi}")
