@@ -41,13 +41,20 @@ unsafe extern "C" fn bpftime_trap_valid(addr: usize) -> bool {
     addr != 0 && patch::decode(addr).is_some()
 }
 
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+static END: AtomicUsize = AtomicUsize::new(0);
+
 // Bump storage for permanent nodes. All callers hold Writer.
 unsafe fn retain<T>(value: T) -> Result<&'static T, i32> {
-    static mut NEXT: usize = 0;
-    static mut END: usize = 0;
     let layout = core::alloc::Layout::new::<T>();
-    let mut addr = NEXT.next_multiple_of(layout.align());
-    if addr + layout.size() > END {
+    let mut end = END.load(Acquire);
+    let next = NEXT.load(Acquire);
+    let mut addr = next.checked_next_multiple_of(layout.align()).unwrap_or(0);
+    if addr == 0 || addr > end || layout.size() > end - addr {
+        // Invalidate the old limit first. Mappings need not grow upwards,
+        // so even a new cursor below the old limit must never use that limit.
+        END.store(0, Release);
+        NEXT.store(0, Release);
         let size = layout.size().max(65536);
         let p = os::mmap(
             null_mut(),
@@ -57,13 +64,15 @@ unsafe fn retain<T>(value: T) -> Result<&'static T, i32> {
             -1,
             0,
         );
-        if p == os::MAP_FAILED {
+        if p == os::MAP_FAILED || p.is_null() {
             return Err(-os::ENOMEM);
         }
         addr = p as usize;
-        END = addr + size;
+        end = addr + size;
     }
-    NEXT = addr + layout.size();
+    NEXT.store(addr + layout.size(), Release);
+    END.store(end, Release);
+    // The caller publishes the link with Release only after this write.
     let p = addr as *mut T;
     p.write(value);
     Ok(&*p)
@@ -77,7 +86,8 @@ struct Entry {
     kind: i32,
     callback: *mut c_void,
     enabled: AtomicBool,
-    active: AtomicU32,
+    // Low 32 bits count readers. The high bits distinguish child resets.
+    active: AtomicU64,
     next: AtomicPtr<Entry>,
 }
 
@@ -106,7 +116,7 @@ fn entries(site: &Site) -> impl Iterator<Item = &'static Entry> {
 }
 
 unsafe fn site_for(addr: usize) -> Result<&'static Site, i32> {
-    let head = SITES.load(Relaxed);
+    let head = SITES.load(Acquire);
     if let Some(site) = sites().find(|s| s.code.addr == addr) {
         let code = &site.code;
         code.repair()?;
@@ -188,6 +198,25 @@ unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
 unsafe extern "C" fn bpftime_trap_destroy(p: Ptr) {
     bpftime_trap_remove(p, 0);
 }
+// Register before the first writer can publish a probe. The child must reset
+// before it can start new readers, including when the backend is used directly.
+unsafe fn ensure_fork_reset() -> Result<(), i32> {
+    extern "C" {
+        fn pthread_once(once: *mut i32, init: unsafe extern "C" fn()) -> i32;
+        fn pthread_atfork(prepare: usize, parent: usize, child: extern "C" fn()) -> i32;
+    }
+    static mut ONCE: i32 = 0;
+    static mut ERROR: i32 = 0;
+    unsafe extern "C" fn register() {
+        ERROR = pthread_atfork(0, 0, state::after_fork);
+    }
+    pthread_once(&raw mut ONCE, register);
+    if ERROR != 0 {
+        return Err(-ERROR);
+    }
+    Ok(())
+}
+
 unsafe fn attach(
     owner: usize,
     id: i32,
@@ -200,6 +229,7 @@ unsafe fn attach(
         return -os::EINVAL;
     }
     let result = (|| {
+        ensure_fork_reset()?;
         let _guard = Writer::try_lock().ok_or(-os::EBUSY)?;
         signal::install()?;
         let site = site_for(addr)?;
@@ -222,7 +252,7 @@ unsafe fn attach(
             kind,
             callback,
             enabled: AtomicBool::new(false),
-            active: AtomicU32::new(0),
+            active: AtomicU64::new(0),
             next: AtomicPtr::new(null_mut()),
         })?;
         tail.store(core::ptr::from_ref(entry).cast_mut(), Release);
@@ -257,7 +287,7 @@ extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_v
         } else {
             0
         };
-        while e.active.load(SeqCst) > floor {
+        while e.readers() > floor {
             os::yield_now();
         }
     }
@@ -369,7 +399,7 @@ unsafe extern "C" fn bpftime_trap_detach(
         let mut link = &s.first;
         for e in entries(s) {
             if batch.clone().any(|old| core::ptr::eq(*old, e)) {
-                link.store(e.next.load(Relaxed), Release);
+                link.store(e.next.load(Acquire), Release);
             } else {
                 link = &e.next;
             }
@@ -399,6 +429,21 @@ mod tests {
     use core::cell::Cell;
     static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
     static HITS: AtomicUsize = AtomicUsize::new(0);
+    static FORK_PID: AtomicI32 = AtomicI32::new(-1);
+    extern "C" {
+        pub(super) fn fork() -> i32;
+        fn alarm(seconds: u32) -> u32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        pub(super) fn _exit(status: i32) -> !;
+    }
+
+    pub(super) unsafe fn wait_for_child(pid: i32) {
+        assert!(pid > 0);
+        let mut status = 0;
+        assert_eq!(waitpid(pid, &mut status, 0), pid);
+        assert_eq!(status, 0);
+    }
+
     std::thread_local! {
         static SLOT: Cell<*mut c_void> = const {Cell::new(null_mut())};
     }
@@ -414,6 +459,25 @@ mod tests {
         replace: Option<unsafe extern "C" fn(u64, u64)>,
         _: bool,
     ) -> i32 {
+        if core::ptr::eq(tag, core::ptr::from_ref(&FORK_PID).cast()) {
+            let entry = sites()
+                .flat_map(entries)
+                .find(|e| e.callback == tag)
+                .unwrap();
+            // Exercise repeated frames as well as the real dispatch frame.
+            let stack = signal::active_stack().unwrap();
+            assert!(stack.enter(entry));
+            let pid = fork();
+            if pid == 0 {
+                alarm(2);
+                if entry.readers() != 2 {
+                    _exit(1);
+                }
+            }
+            stack.leave(entry);
+            FORK_PID.store(pid, Relaxed);
+            return 0;
+        }
         if let Some(set) = replace {
             set(0, 123);
         }
@@ -473,6 +537,72 @@ mod tests {
     extern "C" fn add_two(x: u64) -> u64 {
         probes::common::probe_point();
         x + 2
+    }
+
+    #[test]
+    fn retire_after_fork_discards_inherited_readers_and_writer() {
+        let _registry = REGISTRY.lock().unwrap();
+        let addr = add_two as *const () as usize;
+        let tag = ENTRY as usize as *mut c_void;
+        assert_eq!(unsafe { bpftime_trap_attach(1, 1, addr, ENTRY, tag) }, 1);
+        let site = sites().find(|s| s.code.addr == addr).unwrap();
+        let entry = entries(site).next().unwrap();
+        entry.active.store(1, SeqCst);
+        let writer = Writer::try_lock().unwrap();
+        std::thread::spawn(move || unsafe {
+            let pid = fork();
+            if pid == 0 {
+                alarm(2);
+                bpftime_trap_retire(1, addr, null());
+                _exit(i32::from(Writer::try_lock().is_none()));
+            }
+            wait_for_child(pid);
+        })
+        .join()
+        .unwrap();
+        assert!(entry.enabled.load(SeqCst));
+        assert_eq!(entry.active.swap(0, SeqCst), 1);
+        assert!(Writer::try_lock().is_none());
+        drop(writer);
+        assert_eq!(unsafe { bpftime_trap_detach(1, addr, 1, &mut false) }, 0);
+    }
+
+    #[test]
+    fn fork_preserves_only_calling_thread_frames_until_unwind() {
+        let _registry = REGISTRY.lock().unwrap();
+        let addr = add_two as *const () as usize;
+        let tag = core::ptr::from_ref(&FORK_PID).cast_mut().cast();
+        unsafe {
+            assert_eq!(bpftime_trap_attach(1, 1, addr, ENTRY, tag), 1);
+            let entry = sites()
+                .flat_map(entries)
+                .find(|e| e.callback == tag)
+                .unwrap();
+            entry.active.store(1, SeqCst); // A reader on another thread.
+            let result = add_two(40);
+            let pid = FORK_PID.load(Relaxed);
+            if pid == 0 {
+                bpftime_trap_retire(1, addr, null());
+                _exit(i32::from(result != 42 || entry.readers() != 0));
+            }
+            wait_for_child(pid);
+            assert_eq!(entry.active.swap(0, SeqCst), 1);
+            assert_eq!(bpftime_trap_detach(1, addr, 1, &mut false), 0);
+        }
+    }
+
+    #[test]
+    fn retain_recovers_from_missing_arena_cursor() {
+        let _registry = REGISTRY.lock().unwrap();
+        let _writer = Writer::try_lock().unwrap();
+        NEXT.store(0, Release);
+        END.store(65536, Release);
+        let value = unsafe { retain(42_u64) }.unwrap();
+        assert_eq!(*value, 42);
+        let end = END.load(Acquire);
+        let next = NEXT.load(Acquire);
+        assert_eq!(next, core::ptr::from_ref(value) as usize + size_of::<u64>());
+        assert!(next != 0 && next <= end);
     }
 
     #[test]
