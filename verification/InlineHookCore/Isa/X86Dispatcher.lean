@@ -125,21 +125,21 @@ inductive Cell where
 
 structure Frame where
   live : Cell → Cell := id
-  stack : List Cell := []
+  stack : CallFrame.Bytes Cell := fun _ => (.other,0)
   tls : Cell := .other
   depth : Nat := 0
   writes : List Nat := []
-  target : Cell := .other
   pc : Cell := .other
 
 def changeReg (f : Frame) (r v : Cell) : Frame :=
   {f with live := fun i => if i = r then v else f.live i}
 
 def store (f : Frame) (c : Cell) :=
-  {f with stack := f.live c :: f.stack, depth := f.depth + 8, writes := (f.depth+8) :: f.writes}
+  {f with stack := CallFrame.store f.stack (512-f.depth-8) 8 (f.live c),
+          depth := f.depth + 8, writes := (f.depth+8) :: f.writes}
 
 def load (f : Frame) (c : Cell) :=
-  changeReg {f with stack := f.stack.tail, depth := f.depth - 8} c (f.stack.headD .other)
+  changeReg {f with depth := f.depth - 8} c (CallFrame.readAs .other f.stack (512-f.depth) 8)
 
 def trace (f : Frame) : Op → Frame
   | .push r => store f (.g r)
@@ -152,7 +152,7 @@ def trace (f : Frame) : Op → Frame
   | .adjust d => {f with depth := (f.depth - d.toInt).toNat}
   | .destination => {f with writes := (f.depth+8) :: f.writes}
   | .testSite | .guardTest | .testMask | .cld => changeReg f .flags .other
-  | .reload => changeReg f (.g 11) (f.stack.headD .other)
+  | .reload => changeReg f (.g 11) (CallFrame.readAs .other f.stack (512-f.depth) 8)
   | .mov d r => changeReg f (.g d) (f.live (.g r))
   | .tls d | .imm d _ | .rip _ d _ _ => changeReg f (.g d) .other
   | .clearDX => changeReg f (.g 2) .other
@@ -214,27 +214,28 @@ def quick (leave intOnly : Bool) :=
   if leave then (if intOnly then int_returnCode else fast_returnCode)
   else (if intOnly then int_entryCode else fast_entryCode)
 
-def runOp (intOnly replace : Bool) (s : CallFrame.State) : Op → CallFrame.State
+def runOp (leave intOnly replace pending : Bool) (s : CallFrame.State) : Op → CallFrame.State
   | .nop => s
-  | .imm d _ => {s with g := CallFrame.set s.g d.val .unknown}
+  | .imm d n => {s with g := CallFrame.set s.g d.val (if n == 0 then .zero else .unknown)}
   | .adjust n => {s with sp := (s.sp + n.toInt).toNat}
   | .push r => CallFrame.access {s with sp := s.sp-8} false false r.val (s.sp-8)
   | .pop r => CallFrame.access {s with sp := s.sp+8} true false r.val s.sp
-  | .mov d r => {s with g := CallFrame.set s.g d.val (s.g r.val)}
+  | .mov d r => {s with g := CallFrame.set s.g d.val (if r.val == 4 then .frame s.sp else s.g r.val)}
   | .movaps load r off =>
     let p := s.sp + off.toNat
     CallFrame.access {s with valid := s.valid && p%16 == 0 && !intOnly} load true r.val p
-  | .jump true false _ => CallFrame.dispatch s false intOnly replace 240
+  | .jump true false _ => CallFrame.dispatch s false leave intOnly replace pending
   | .jump11 => {s with pc := s.g 11}
   | _ => {s with valid := false}
 
-theorem quick_preservation (leave intOnly replace : Bool) (legal : (leave && replace) = false) :
+theorem quick_preservation (leave intOnly replace pending : Bool)
+    (legal : (leave && (replace || pending)) = false) (allowed : (pending && replace) = false) :
     let code := quick leave intOnly
     let ops := scan code 64
     (ops.map Prod.fst).sum = code.length ∧
-      CallFrame.preserved ((ops.map Prod.snd).foldl (runOp intOnly replace)
-        {sp := if leave then 256 else 264}) false leave intOnly replace = true := by
-  cases leave <;> cases intOnly <;> cases replace <;> first | contradiction | decide +kernel
+      CallFrame.preserved ((ops.map Prod.snd).foldl (runOp leave intOnly replace pending)
+        (CallFrame.initial false leave)) false leave intOnly replace pending = true := by
+  cases leave <;> cases intOnly <;> cases replace <;> cases pending <;> first | contradiction | decide +kernel
 
 def intStep (call : State → State) (s : State) (op : Op) :=
   match op with
@@ -259,11 +260,11 @@ set_option maxRecDepth 8192
 def fullStep (replace resume : Bool) (f : Frame) : Op → Frame
   | .jump true _ _ =>
     {f with live := fun c => if c = .g 0 then (if resume then .caller else .destination) else .other
-            stack := if replace then f.stack.set 13 .replacement else f.stack}
+            stack := if replace then CallFrame.store f.stack (512-f.depth+104) 8 .replacement else f.stack}
   | .original => changeReg f (.g 0) .fallback
-  | .destination => {f with target := f.live (.g 0)}
-  | .transfer => {f with pc := if f.depth + 128 = 264 then f.target else .other}
-  | .ret n => {f with pc := if f.depth = 264 then f.target else .other,
+  | .destination => {f with stack := CallFrame.store f.stack (512-f.depth-8) 8 (f.live (.g 0))}
+  | .transfer => {f with pc := CallFrame.readAs .other f.stack (512-f.depth-128) 8}
+  | .ret n => {f with pc := CallFrame.readAs .other f.stack (512-f.depth) 8,
                       depth := f.depth - (8+n.toNat)}
   | op => trace f op
 

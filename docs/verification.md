@@ -105,7 +105,9 @@ dedicated return stubs. The tables cover 562 Intel bytes and 180 Arm words. The 
 decoded schedules, including both x86 save paths. The linker and its
 choice of final addresses remain trusted.
 
-The frame proofs track the origin of saved registers through typed slots.
+The frame proofs track the origin and lane of each saved stack byte.
+A partial overwrite or a reload at the wrong offset loses the source register.
+The kernel checks byte round trips and preservation outside the write range.
 The Arm schedule places x0 through x30 at offsets 0 through 240, NZCV at
 248, Q registers at 256 through 752, FPCR at 792 and FPSR at 796.
 The original x16 and x17 reside at 768 and 776. The x86 check tracks
@@ -117,9 +119,11 @@ override changes RAX or X0. Return probes can replace the return address
 or LR. Exact preservation requires an unchanged frame and ABI-compliant
 callback behavior.
 
-Fast frame checks run over the decoded instructions and track register
-sources, offsets, the aligned call, permitted result replacement and the final
-indirect target. The integer-state results quantify over any dispatcher that
+Fast frame checks run over decoded instructions. They check the site or
+return sentinel, frame pointer, saved argument order, pending return slot,
+result replacement, callee-saved registers including the low halves of Arm
+V8–V15, and final indirect target. The alignment lemma applies to arbitrary
+64-bit incoming stack addresses with the ABI residue. The integer-state results quantify over any dispatcher that
 preserves the vector bank. Separate disassembly checks inspect the optimized
 archive for FP, SIMD and unexpected external calls. The shared objects have
 their local symbols stripped. Callbacks remain the caller's responsibility.

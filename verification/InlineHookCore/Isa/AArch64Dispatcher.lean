@@ -142,20 +142,21 @@ inductive Cell where
 
 structure Frame where
   live : Cell → Cell := id
-  slot : Nat → Cell := fun _ => .other
+  slot : CallFrame.Bytes Cell := fun _ => (.other,0)
   sp : Nat := 800
   pc : Cell := .other
 
-def move (f : Frame) (load : Bool) (r : Cell) (off : Nat) : Frame :=
-  if load then {f with live := fun c => if c = r then f.slot off else f.live c}
-  else {f with slot := fun i => if i = off then f.live r else f.slot i}
+def move (f : Frame) (load : Bool) (r : Cell) (off n : Nat) : Frame :=
+  if load then {f with live := fun c => if c = r then CallFrame.readAs .other f.slot off n else f.live c}
+  else {f with slot := CallFrame.store f.slot off n (f.live r)}
 
 def trace (f : Frame) : Op → Frame
   | .pair load vec a b off =>
     let bank := if vec then Cell.v else Cell.g
     let p := f.sp + off.toNat
-    move (move f load (bank a) p) load (bank b) (p + if vec then 16 else 8)
-  | .single load _ r off => move f load (.g r) (f.sp + off.toNat)
+    let n := if vec then 16 else 8
+    move (move f load (bank a) p n) load (bank b) (p+n) n
+  | .single load wide r off => move f load (.g r) (f.sp + off.toNat) (if wide then 8 else 4)
   | .sys load code r =>
     let sys := if code == 0xd51b4200 then Cell.nzcv else if code == 0xd51b4400 then .fpcr else .fpsr
     let (d,s) := if load then (Cell.g r, sys) else (sys, Cell.g r)
@@ -207,23 +208,24 @@ def quick (leave intOnly : Bool) :=
   if leave then (if intOnly then int_returnCode else fast_returnCode)
   else (if intOnly then int_entryCode else fast_entryCode)
 
-def runOp (intOnly replace : Bool) (s : CallFrame.State) : Op → CallFrame.State
+def runOp (leave intOnly replace pending : Bool) (s : CallFrame.State) : Op → CallFrame.State
   | .hint => s
   | .adjust n => {s with sp := (s.sp + n.toInt).toNat}
   | .pair load vec a b off =>
     let p := s.sp + off.toNat
     let t := {s with valid := s.valid && !(intOnly && vec)}
     CallFrame.access (CallFrame.access t load vec a p) load vec b (p + if vec then 16 else 8)
-  | .mov d r => {s with g := CallFrame.set s.g d (s.g r)}
-  | .fromSP d => {s with g := CallFrame.set s.g d .unknown}
-  | .branch true => CallFrame.dispatch s true intOnly replace s.sp
+  | .mov d r => {s with g := CallFrame.set s.g d (if r == 31 then .zero else s.g r)}
+  | .fromSP d => {s with g := CallFrame.set s.g d (.frame s.sp)}
+  | .branch true => CallFrame.dispatch s true leave intOnly replace pending
   | .indirect r => {s with pc := s.g r}
   | _ => {s with valid := false}
 
-theorem quick_preservation (leave intOnly replace : Bool) (legal : (leave && replace) = false) :
-    CallFrame.preserved (((quick leave intOnly).map decode).foldl (runOp intOnly replace) {})
-      true leave intOnly replace = true := by
-  cases leave <;> cases intOnly <;> cases replace <;> first | contradiction | decide +kernel
+theorem quick_preservation (leave intOnly replace pending : Bool)
+    (legal : (leave && (replace || pending)) = false) (allowed : (pending && replace) = false) :
+    CallFrame.preserved (((quick leave intOnly).map decode).foldl (runOp leave intOnly replace pending) (CallFrame.initial true leave))
+      true leave intOnly replace pending = true := by
+  cases leave <;> cases intOnly <;> cases replace <;> cases pending <;> first | contradiction | decide +kernel
 
 def intStep (call : State → State) (s : State) (op : Op) :=
   match op with
@@ -246,11 +248,10 @@ set_option maxRecDepth 8192
 def fullStep (resume replace pending : Bool) (f : Frame) : Op → Frame
   | .branch true =>
     {f with live := fun c => if c = .g 0 then .destination else .other
-            slot := fun i =>
-              if replace && i == 0 then .replacement
-              else if resume && i == 240 then .caller
-              else if pending && i == 240 then .pending
-              else f.slot i}
+            slot := if replace then CallFrame.store f.slot f.sp 8 .replacement
+              else if resume then CallFrame.store f.slot (f.sp+240) 8 .caller
+              else if pending then CallFrame.store f.slot (f.sp+240) 8 .pending
+              else f.slot}
   | .indirect r => {f with pc := f.live (.g r)}
   | op => trace f op
 

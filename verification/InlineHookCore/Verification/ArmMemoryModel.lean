@@ -83,6 +83,21 @@ theorem no_torn_fetch (old new : Word) (ops : List Maintenance)
       · exact h
       · exact ⟨h.1,h.2.1,h.2.2.1,h.2.2.1⟩
 
+theorem cmodx (pc : BitVec 64) (old new : Word) (aligned : pc &&& 3 = 0)
+    (before : patchable old) (after : patchable new) (ops : List Maintenance)
+    (writes : ∀ w, Maintenance.store w ∈ ops → w = old ∨ w = new) :
+    let observed := (ops.foldl step (initial old)).fetched
+    pc.toNat % 4 = 0 ∧ patchable observed ∧ (observed = old ∨ observed = new) ∧
+      (step ((publish new).foldl step (initial old)) .readerSync).fetched = new := by
+  have atomic := (no_torn_fetch old new ops writes).2.2.2
+  have mask : (pc &&& 3).toNat = pc.toNat % 4 := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod _ 2
+  refine ⟨by rw [← mask,aligned]; rfl,?_,atomic,synchronized_fetch _ _⟩
+  rcases atomic with a | b
+  · exact a.symm ▸ before
+  · exact b.symm ▸ after
+
 theorem tls_bounds (i : Nat) (hi : i < 64) :
     16+24*i+24 ≤ 1552 ∧ (16+24*i)%8 = 0 ∧
     1552 < (1600:Nat) ∧ 1600%64 = 0 ∧ 1600+2688 = (4288:Nat) := by omega
