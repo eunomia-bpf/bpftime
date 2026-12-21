@@ -51,7 +51,6 @@ endif()
 message(STATUS "Building for architecture: ${ARCH}")
 
 set(sources
-  src/attach/bpf_attach_ctx.cpp
   src/attach/attach_ops.cpp
 
   src/handler/map_handler.cpp

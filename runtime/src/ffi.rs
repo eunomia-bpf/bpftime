@@ -29,6 +29,80 @@ pub struct AttachRegistry {
     pub(crate) backends: [AtomicU32; 64],
 }
 
+#[repr(C)]
+#[derive(PartialEq, Copy, Clone)]
+#[expect(dead_code, reason = "constructed by the native facade")]
+pub enum AttachKind {
+    Empty,
+    Program,
+    Event,
+    Link,
+    Init,
+    Refresh,
+    Programs,
+    Detach,
+    DetachAll,
+    Reset,
+    Close,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct AttachSlot {
+    pub(crate) object: Ptr,
+    pub(crate) backend: Ptr,
+    pub(crate) kind: AttachKind,
+    pub(crate) value: i32,
+    pub(crate) error: i32,
+    pub(crate) device: bool,
+    pub(crate) signal: bool,
+}
+
+#[repr(C)]
+pub struct AttachNode {
+    pub(crate) kind: AttachKind,
+    pub(crate) program: i32,
+    pub(crate) target: i32,
+}
+
+#[repr(C)]
+pub struct AttachOps {
+    pub(crate) ctx: Ptr,
+    pub(crate) action: AttachKind,
+    pub(crate) fd: i32,
+    pub(crate) epoch: u64,
+    pub(crate) missing: bool,
+    pub(crate) gpu: bool,
+    pub(crate) next: extern "C" fn(Ptr, i32) -> i32,
+    pub(crate) node: extern "C" fn(Ptr, i32) -> AttachNode,
+    pub(crate) lock: extern "C" fn(Ptr, u64) -> bool,
+    pub(crate) mapped: extern "C" fn(Ptr, i32, bool) -> bool,
+    pub(crate) load: extern "C" fn(Ptr, i32, *mut AttachSlot) -> i32,
+    pub(crate) parse: extern "C" fn(Ptr, i32, *mut AttachSlot) -> i32,
+    pub(crate) prepare: extern "C" fn(Ptr) -> i32,
+    pub(crate) arm: extern "C" fn(Ptr, i32, Ptr, *mut AttachSlot) -> i32,
+    pub(crate) detach: extern "C" fn(AttachSlot) -> i32,
+    pub(crate) release: extern "C" fn(AttachSlot),
+    pub(crate) close: extern "C" fn(Ptr),
+    pub(crate) warn: extern "C" fn(Ptr, i32, i32),
+}
+
+// The caller lends the local slots and epoch exclusively for this pass.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_rs_attach(
+    ops: *const AttachOps,
+    slots: *mut AttachSlot,
+    len: usize,
+    epoch: *mut u64,
+) -> i32 {
+    let slots = if len == 0 {
+        &mut []
+    } else {
+        core::slice::from_raw_parts_mut(slots, len)
+    };
+    (*ops).run(slots, &mut *epoch).unwrap_or_else(|rc| rc)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_attach_lookup(table: *const AttachRegistry, ty: i32) -> i32 {
     table.as_ref().map_or(-1, |registry| registry.lookup(ty))

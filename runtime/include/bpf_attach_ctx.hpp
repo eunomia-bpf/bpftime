@@ -5,15 +5,11 @@
 #include "bpftime_attach_ops.h"
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
-#include "handler/link_handler.hpp"
-#include "handler/perf_event_handler.hpp"
-#include "handler/prog_handler.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
-#include <map>
 #include <memory>
 #include <optional>
 #include <mutex>
@@ -21,8 +17,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <type_traits>
-#include <utility>
-#include <vector>
 
 namespace bpftime
 {
@@ -63,51 +57,34 @@ class bpf_attach_ctx {
 		std::unique_ptr<Impl> impl;
 		private_data_factory factory;
 	};
-	struct Event {
-		std::unique_ptr<void, void (*)(void *)> data;
-		Backend *backend;
-		int type;
-	};
 	struct Link {
-		int id = 0;
-		Backend *backend = nullptr;
-		bpftime_prog *prog = nullptr;
+		Backend *backend;
+		bpftime_prog *prog;
 		std::optional<uint64_t> cookie;
 		static int run(void *, void *, size_t, uint64_t *) noexcept;
 		static int run_signal(void *, void *, size_t, uint64_t *) noexcept;
 	};
-	using Links = std::map<int, Link>;
 
     public:
 	bpf_attach_ctx();
 	~bpf_attach_ctx();
 
-	// Try every live handler. A failed handler does not abort the scan.
-	// Warn once and report distinct unresolved failures after all passes.
-	// On a missing manager return -1 and leave failed_count at zero.
+	// Report distinct failures after all passes. Missing manager returns -1.
 	int init_attach_ctx_from_handlers(const handler_manager *manager,
 					  const runtime_config &config,
 					  int *failed_count = nullptr);
-	// Same, using the handler manager of the global shared memory.
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
-	// Attach link handlers that are not yet instantiated without resetting
-	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is
-	// busy.
+	// Loader refresh skips a busy context or session switch.
 	int attach_uninstantiated_handlers(const runtime_config &config);
-	// Instantiate only bpf_prog_handler entries from global SHM without
-	// attaching any uprobes or tracepoints (used by out-of-process perf
-	// event sampling in the collector).
+	// Load programs without arming hooks for out-of-process sampling.
 	int instantiate_progs_from_handlers(const runtime_config &config);
-	// Take ownership of the backend and its private data factory.
 	int register_attach_impl(std::initializer_list<int> &&attach_types,
 				 std::unique_ptr<Impl> &&impl,
 				 private_data_factory private_data_creator);
 	int destroy_instantiated_attach_link(int link_id);
 	int destroy_all_attach_links();
-	// Clear all instantiated state (programs/perf events/link bookkeeping).
-	// Attach implementations stay registered, so the context can be reused
-	// for a new tracing session without destroying the whole object.
+	// Keep registrations across sessions.
 	void reset_instantiated_state()
 	{
 		(void)destroy_all();
@@ -124,23 +101,19 @@ class bpf_attach_ctx {
 	int destroy_all();
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
-	// The GPU helper mailbox of this context (used by tests), or null.
 	void *get_gpu_comm_shared_mem_ptr() const;
 
     private:
 	std::mutex ctx_mutex;
-	// Monotonic shm epoch_seq last seen. Used to detect session switch and
-	// rebind GPU resources/maps accordingly.
-	std::uint64_t last_epoch_seq_seen = 0;
-	int detach(Links::iterator link);
-	int destroy_all_attach_links_unlocked();
-	int reset_instantiated_state_unlocked();
+	uint64_t epoch = 0;
+	std::unique_ptr<AttachSlot[]> slots;
+	size_t capacity = 0;
+	struct Pass;
+	int run(AttachKind, const runtime_config * = nullptr,
+		const handler_manager * = nullptr, int fd = -1);
 
-	// Opaque per-process GPU attach state (mailbox and watcher thread)
-	// owned by the GPU attach backend under attach/nv_attach_impl.
 	void *gpu_attach_state = nullptr;
 
-	// Backend owners must outlive links, events and programs.
 	AttachRegistry registry{};
 	std::array<Backend, std::extent_v<decltype(AttachRegistry::types)>>
 		backends;
@@ -151,25 +124,6 @@ class bpf_attach_ctx {
 	{
 		return static_cast<const Link *>(bpftime_rs_current_link());
 	}
-
-	// Link addresses remain stable until the source revokes callback entry.
-	std::map<int, std::unique_ptr<bpftime_prog>> programs;
-	std::map<int, Event> events;
-	Links links;
-
-	bool instantiated(int id) const noexcept
-	{
-		return programs.contains(id) || links.contains(id) ||
-		       events.contains(id);
-	}
-
-	int instantiate(const handler_manager *manager, int id, int depth,
-			const runtime_config &config, bool gpu_pass);
-	int load_program(int id, const bpf_prog_handler &handler,
-			 const runtime_config &config);
-	int attach_link(int id, const bpf_link_handler &handler, bool gpu_pass);
-	int prepare_event(int id, const bpf_perf_event_handler &event,
-			  const handler_manager *manager);
 };
 
 int load_prog_and_helpers(bpftime_prog *prog, const runtime_config &config);
