@@ -130,11 +130,12 @@ The `no_std` backend registers all four probe types through
 `module:decimal_file_offset` or `module:symbol`. An empty module denotes
 the main executable. Both `self` and the current numeric PID work in
 `/proc/<pid>/map_files/<range>`. Keep modules mapped through reclamation.
-The backend shares one immutable entry, leave and replacement bundle per address
+The backend shares one patch per address
 (64 sites and 1024 links per process). Links run in registration order.
 An explicit override, including zero, skips the original and return probe.
 A successful replacement supplies its program result. Each callback sees
-a fresh register snapshot and preserves the caller's `errno`.
+a fresh register snapshot. The backend does not save or restore `errno`, so
+changes made by a callback are visible to the caller.
 
 First attachment tries `IH_LIVE`. After landing pads, x86-64 needs an aligned
 eight-byte instruction and AArch64 needs a NOP or direct branch. Only set
@@ -146,15 +147,21 @@ the existing malloc loader, then start its single-threaded client with
 Never infer quiescence from a failed live patch.
 
 Adding a link to an active site publishes it without waiting for readers.
-After fork, the child retains only the calling thread's active reader.
+After a successful fork preparation, the child retains only the calling
+thread's active reader. If preparation times out, the child skips callbacks.
 Active callbacks make detach return `-EBUSY` for retry. The last successful
 detach disables the site and reattachment reuses it. Only call
 `bpftime_inline_hook_reclaim_quiescent()` after detaching all links and
 excluding all target-page execution, parked calls, signal handlers and
 pending returns. Otherwise leave the sites resident. Final context destruction
-drains its callbacks without unmapping code. Even entry-only sites reserve
-return frames so later links can subscribe without repatching. This rules
-out active x86 shadow stacks and nonlocal unwinding through hooked calls.
+drains its callbacks without unmapping code. A callback can destroy its
+own context. Retired links become reusable once readers drain, without
+requiring page reclamation.
+
+Entry-only calls reserve no return frame. Adding a leave probe enables
+return tracking without repatching. Nonlocal unwinding through a pending
+return probe is unsupported. On x86, active shadow stacks prevent installing
+return probes.
 See the [integration limits](../third_party/bpftime-inline-hook/docs/bpftime-integration.md).
 
 ### 2. Syscall Trace Attach (`syscall_trace_attach_impl`)

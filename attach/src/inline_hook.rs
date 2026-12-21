@@ -239,6 +239,7 @@ const EMPTY: State = State {
 struct Site {
     gate: AtomicUsize,
     destroyers: AtomicUsize,
+    retired: AtomicBool,
     state: UnsafeCell<State>,
 }
 // CONTROL serializes writers. Append publishes one atomic next pointer;
@@ -248,10 +249,13 @@ static SITES: [Site; 64] = [const {
     Site {
         gate: AtomicUsize::new(0),
         destroyers: AtomicUsize::new(0),
+        retired: AtomicBool::new(false),
         state: UnsafeCell::new(EMPTY),
     }
 }; 64];
-static CONTROL: AtomicBool = AtomicBool::new(false);
+// 0 is free, 1 is held, 2 is held with a pending sweep.
+static CONTROL: AtomicUsize = AtomicUsize::new(0);
+const SWEEP: usize = 2;
 static FROZEN: AtomicBool = AtomicBool::new(false);
 const CAPACITY: usize = 1024;
 struct Slot {
@@ -290,8 +294,20 @@ fn retry(mut f: impl FnMut() -> i32) -> i32 {
     -16
 }
 
+fn try_control() -> i32 {
+    if CONTROL.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+        0
+    } else {
+        -16
+    }
+}
+
 fn release_control() {
-    CONTROL.store(false, Release);
+    // SWEEP -> held consumes the request without releasing the writer.
+    // Only held -> free lets another writer enter.
+    while CONTROL.fetch_sub(1, AcqRel) == SWEEP {
+        unsafe { remove(null_mut(), None, None) };
+    }
 }
 unsafe extern "C" fn register_fork() {
     FORK_ERROR = pthread_atfork(prepare_fork, parent_fork, after_fork);
@@ -306,7 +322,7 @@ fn control(f: impl FnOnce() -> i32) -> i32 {
             return -FORK_ERROR;
         }
     }
-    if CONTROL.swap(true, Acquire) {
+    if try_control() != 0 {
         return -16;
     }
     let rc = f();
@@ -336,6 +352,17 @@ impl Site {
                 return;
             }
             core::hint::spin_loop();
+        }
+    }
+
+    fn unpin(&self) {
+        // The last reader may differ from the destroyer. Hand off to the
+        // current writer, or perform the sweep ourselves if CONTROL was free.
+        if self.gate.fetch_sub(1, AcqRel) == 1
+            && self.retired.load(Acquire)
+            && CONTROL.swap(SWEEP, AcqRel) == 0
+        {
+            release_control();
         }
     }
 
@@ -445,6 +472,9 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
     let matches = |l: &Link| l.slot.owner.load(Acquire) == owner && id.is_none_or(|v| v == l.id);
     let mut error = 0;
     for site in &SITES {
+        if owner.is_null() && !site.retired.load(Relaxed) {
+            continue;
+        }
         let mut p = (*site.state.get()).head;
         let mut found = false;
         let mut keep = false;
@@ -479,6 +509,7 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
                 }
                 p = link.next.load(Relaxed);
             }
+            site.retired.store(true, Release);
             continue;
         }
         let rc = site.edit(|state| {
@@ -492,6 +523,7 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
             if rc < 0 && id.is_some() {
                 return rc;
             }
+            site.retired.store(rc < 0, Release);
             let mut at = &mut state.head;
             while let Some(l) = at.as_mut() {
                 if !matches(l) && !l.slot.owner.load(Acquire).is_null() {
@@ -574,7 +606,7 @@ core::arch::global_asm!(
 // A timed-out fork must neither unlock another writer in the parent nor
 // dispatch through a possibly incomplete snapshot in the child.
 extern "C" fn prepare_fork() {
-    let locked = retry(|| if CONTROL.swap(true, Acquire) { -16 } else { 0 }) == 0;
+    let locked = retry(try_control) == 0;
     unsafe { *tls!("inline_fork_locked", bool) = locked };
 }
 extern "C" fn parent_fork() {
@@ -584,7 +616,7 @@ extern "C" fn parent_fork() {
 }
 unsafe extern "C" fn after_fork() {
     if !*tls!("inline_fork_locked", bool) {
-        CONTROL.store(true, Release);
+        CONTROL.store(1, Release);
         for site in &SITES {
             site.gate.fetch_or(WRITER, Release);
         }
@@ -597,6 +629,8 @@ unsafe extern "C" fn after_fork() {
         site.gate
             .store(usize::from(core::ptr::eq(reader, site)), Release);
     }
+    // Other readers vanished without unpinning in the child.
+    CONTROL.store(SWEEP, Release);
     release_control();
 }
 
@@ -695,7 +729,7 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Sit
         *depth = 0;
     }
     *reader = core::ptr::null();
-    site.gate.fetch_sub(1, Release);
+    site.unpin();
 }
 
 unsafe extern "C" fn destroy(owner: Addr) {
@@ -821,7 +855,7 @@ mod tests {
         let other = core::ptr::dangling_mut();
         LINKS[0].owner.store(owner_key(null_mut()), Release);
         LINKS[1].owner.store(other, Release);
-        CONTROL.store(true, Release);
+        CONTROL.store(1, Release);
         prepare_fork();
         unsafe { after_fork() };
         let worker = thread::spawn(|| unsafe {
@@ -831,7 +865,7 @@ mod tests {
         worker.join().unwrap();
         assert!(LINKS[0].owner.load(Acquire).is_null());
         assert_eq!(LINKS[1].owner.swap(null_mut(), AcqRel), other);
-        assert!(CONTROL.load(Acquire));
+        assert_eq!(CONTROL.load(Acquire), 1);
         for site in &SITES {
             assert_eq!(site.gate.swap(0, AcqRel), WRITER);
         }
@@ -869,12 +903,18 @@ mod tests {
             worker.join().unwrap();
         }
         assert_eq!(site.destroyers.load(Acquire) >> 1, 0);
-        assert_eq!(site.gate.swap(0, AcqRel), WRITER | 2);
+        assert_eq!(site.gate.fetch_and(!WRITER, AcqRel), WRITER | 2);
         unsafe {
-            (*site.state.get()).head = null_mut();
+            site.unpin();
+            assert!(!(*site.state.get()).head.is_null());
+            assert_eq!(try_control(), 0);
+            site.unpin();
+            assert!(!(*site.state.get()).head.is_null());
+            release_control();
+            assert!((*site.state.get()).head.is_null());
             for slot in &LINKS[..2] {
                 assert!(slot.owner.load(Acquire).is_null());
-                slot.link.get().write(None);
+                assert!((*slot.link.get()).is_none());
             }
         }
     }

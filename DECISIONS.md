@@ -15,6 +15,13 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-21: drain inline hook readers and bound fork preparation (#1615)**
+
+  > `Site::destroyers`, parity-group reader draining, bounded fork acquisition, and `FROZEN` child teardown (`attach/src/inline_hook.rs:355-375,625-649`) changed the locking/teardown policy without recording an entry in `DECISIONS.md`.
+
+  - As requested in #1629, this records the policy from #1615. A callback destroying its own context retires its links while it still pins the list. The low bit of `Site::destroyers` identifies the current group and the upper bits count waiting destroyers. Once all other readers drain, a parity change releases the group together so callbacks cannot wait on one another's pins.
+  - Fork preparation makes a bounded attempt to acquire `CONTROL`. Only the acquiring thread releases it in the parent. On success, the child clears inherited waiters and retains only its own reader pin. On timeout, the child closes the gates and sets `FROZEN`. Destruction then clears matching atomic owners without traversing a possibly incomplete list.
+
 - **2026-12-20: bound SHM mutex waits and move host SHM lock policy to safe Rust in #1589**
 
   > lock 也要完整优先改成 safe rust

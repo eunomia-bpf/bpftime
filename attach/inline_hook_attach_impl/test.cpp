@@ -196,6 +196,27 @@ TEST_CASE("entry-only probes preserve exceptions and nonlocal jumps")
 	CHECK(bpftime_inline_hook_reclaim_quiescent() == 0);
 }
 
+TEST_CASE("inline callbacks reuse slots after self-destruction")
+{
+	auto ops = bpftime_inline_hook_ops();
+	auto pc = reinterpret_cast<void *>(inline_sum);
+	int calls = 0;
+	auto remove_self = [](void *ctx, void *, size_t, uint64_t *) noexcept {
+		++*static_cast<int *>(ctx);
+		bpftime_inline_hook_ops()->destroy(ctx);
+		return 0;
+	};
+	// Fill the link table twice without reclaiming the live patch.
+	for (int i = 0; i < 2048; ++i) {
+		CAPTURE(i);
+		REQUIRE(ops->create_attach_with_ebpf_callback(
+				&calls, remove_self, &calls, pc, 6) > 0);
+		REQUIRE(call() == 21);
+		REQUIRE(calls == i + 1);
+	}
+	CHECK(bpftime_inline_hook_reclaim_quiescent() == 0);
+}
+
 TEST_CASE("inline detach-all visits later sites while a reader is busy")
 {
 	auto ops = bpftime_inline_hook_ops();
