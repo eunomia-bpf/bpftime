@@ -40,6 +40,8 @@ extern "C" {
     fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32;
     #[cfg(feature = "uprobe")]
     static bpftime_uprobe_factory: unsafe extern "C" fn(Ptr) -> Ptr;
+    #[cfg(feature = "inline-hook")]
+    fn bpftime_inline_hook_register(ctx: Ptr) -> i32;
     #[cfg(feature = "cuda")]
     static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
     #[cfg(feature = "rocm")]
@@ -159,6 +161,10 @@ unsafe fn initialize(ctx: Ptr) -> bool {
     let trace = bpftime_trace_factory(ctx);
     #[cfg(target_os = "linux")]
     if trace.is_null() {
+        return false;
+    }
+    #[cfg(feature = "inline-hook")]
+    if bpftime_inline_hook_register(ctx) < 0 {
         return false;
     }
     let factories: &[unsafe extern "C" fn(Ptr) -> Ptr] = &[

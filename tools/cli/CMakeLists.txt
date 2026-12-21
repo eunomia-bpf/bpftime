@@ -21,7 +21,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_UNIT_TESTING AND
   add_test(NAME bpftime_cli_tool_tests COMMAND bpftime_cli_tool_tests)
 endif()
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # Embedded into the CLI; see frida_bootstrap.c.
   add_library(bpftime-frida-bootstrap SHARED frida_bootstrap.c)
   target_link_libraries(bpftime-frida-bootstrap PRIVATE ${CMAKE_DL_LIBS})
@@ -36,7 +36,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(SOURCE main.cpp APPEND PROPERTY
     OBJECT_DEPENDS "${BPFTIME_FRIDA_BOOTSTRAP}")
 endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   target_sources(bpftime-cli-cpp PRIVATE static_loader.cpp)
   target_link_libraries(bpftime-cli-cpp PRIVATE elf)
   target_link_options(bpftime-cli-cpp PRIVATE "-Wl,--wrap=ptrace")
@@ -55,11 +55,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
 endif()
 
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../agent ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
-target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a argparse spdlog::spdlog bpftime_vm_compat runtime)
+target_link_libraries(bpftime-cli-cpp PRIVATE argparse spdlog::spdlog bpftime_vm_compat runtime)
 set_property(TARGET bpftime-cli-cpp PROPERTY CXX_STANDARD 20)
 
 target_compile_definitions(bpftime-cli-cpp PRIVATE _GNU_SOURCE)
 
-add_dependencies(bpftime-cli-cpp spdlog::spdlog FridaCore argparse spdlog runtime bpftime_vm bpftime_vm_compat)
+if(BPFTIME_ENABLE_FRIDA)
+  target_compile_definitions(bpftime-cli-cpp PRIVATE BPFTIME_ENABLE_FRIDA)
+  target_link_libraries(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR}/libfrida-core.a)
+  add_dependencies(bpftime-cli-cpp FridaCore)
+  if(TARGET bpftime_cli_tool_tests)
+    target_compile_definitions(bpftime_cli_tool_tests PRIVATE BPFTIME_ENABLE_FRIDA)
+  endif()
+endif()
+add_dependencies(bpftime-cli-cpp spdlog::spdlog argparse spdlog runtime bpftime_vm bpftime_vm_compat)
 
 install(TARGETS bpftime-cli-cpp CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ~/.bpftime)

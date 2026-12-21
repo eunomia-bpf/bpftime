@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#ifdef BPFTIME_ENABLE_FRIDA
 #include <frida-core.h>
+#endif
 #include <argparse/argparse.hpp>
 #include <filesystem>
 #include <unistd.h>
@@ -31,7 +33,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #endif
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(BPFTIME_ENABLE_FRIDA) && defined(__linux__) && defined(__x86_64__)
 #include "static_loader.hpp"
 #endif
 #ifdef __APPLE__
@@ -242,6 +244,7 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 	return 1;
 }
 
+#ifdef BPFTIME_ENABLE_FRIDA
 #ifdef __linux__
 extern "C" const unsigned char bpftime_frida_bootstrap_start[],
 	bpftime_frida_bootstrap_end[];
@@ -333,6 +336,14 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 	frida_deinit();
 	return 0;
 }
+
+#else
+static int inject_by_frida(int, const char *, const char *)
+{
+	spdlog::error("This build supports preload and resident refresh only");
+	return 1;
+}
+#endif
 
 #if __linux__
 // Detaching patched CUDA kernels can take several seconds.
@@ -853,6 +864,7 @@ int main(int argc, const char **argv)
 		.remaining()
 		.help("Command to run");
 
+#ifdef BPFTIME_ENABLE_FRIDA
 	argparse::ArgumentParser attach_command("attach");
 	add_subcommand_meta(attach_command,
 			    "Inject bpftime-agent to a certain pid");
@@ -860,6 +872,7 @@ int main(int argc, const char **argv)
 		.help("Whether to enable syscall trace")
 		.flag();
 	attach_command.add_argument("PID").scan<'i', int>();
+#endif
 
 	argparse::ArgumentParser detach_command("detach");
 	add_subcommand_meta(detach_command, "Detach all attached agents");
@@ -881,7 +894,9 @@ int main(int argc, const char **argv)
 
 	program.add_subparser(load_command);
 	program.add_subparser(start_command);
+#ifdef BPFTIME_ENABLE_FRIDA
 	program.add_subparser(attach_command);
+#endif
 	program.add_subparser(detach_command);
 	program.add_subparser(trace_command);
 	try {
@@ -920,7 +935,7 @@ int main(int argc, const char **argv)
 	if (program.is_subcommand_used("load")) {
 		auto so_path = resolve_server();
 		auto spec = extract_path_and_args(load_command, true, true);
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(BPFTIME_ENABLE_FRIDA) && defined(__linux__) && defined(__x86_64__)
 		if (auto status = run_static_loader(
 			    spec.executable, spec.arguments, so_path.string(),
 			    spec.environment, subprocess_pid))
@@ -988,6 +1003,7 @@ int main(int argc, const char **argv)
 		return run_command(spec.executable.c_str(), spec.arguments,
 				   agent_path.c_str(), nullptr,
 				   spec.environment, true);
+#ifdef BPFTIME_ENABLE_FRIDA
 	} else if (program.is_subcommand_used("attach")) {
 		auto agent_path = resolve_agent();
 		auto pid = attach_command.get<int>("PID");
@@ -997,6 +1013,7 @@ int main(int argc, const char **argv)
 					       agent_path.c_str());
 		}
 		return inject_by_frida(pid, agent_path.c_str(), "");
+#endif
 	} else if (program.is_subcommand_used("trace")) {
 		auto pid = trace_command.get<int>("pid");
 		auto pidof_name = trace_command.get<std::string>("pidof");

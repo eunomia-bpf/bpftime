@@ -332,7 +332,7 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 	}
 }
 
-#if defined(BPFTIME_AGENT_LIBRARY)
+#if defined(BPFTIME_ENABLE_FRIDA) && defined(BPFTIME_AGENT_LIBRARY)
 TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 {
 	const fs::path log = fs::temp_directory_path() /
@@ -392,7 +392,6 @@ TEST_CASE("attach runs the agent entry in a running child", "[cli][attach]")
 	CHECK(output.find("Successfully injected") != std::string::npos);
 	CHECK(ran);
 }
-#endif
 
 // #860: attach picks a sleeping worker instead of deadlocking on malloc().
 TEST_CASE("attach completes while main thread churns malloc", "[cli][attach]")
@@ -428,6 +427,8 @@ TEST_CASE("attach completes while main thread churns malloc", "[cli][attach]")
 	CHECK(WIFEXITED(st));
 	CHECK(alive);
 }
+
+#endif
 
 #if defined(BPFTIME_STATIC_LOADER_CLIENT) && defined(BPFTIME_STATIC_LOADER_FAULT)
 TEST_CASE("static loader launch and fault recovery", "[cli][static-loader]")

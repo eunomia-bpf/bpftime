@@ -4,6 +4,8 @@
 mod elf;
 #[cfg(any(feature = "frida", test))]
 mod frida_uprobe;
+#[cfg(feature = "inline-hook")]
+mod inline_hook;
 #[cfg(feature = "uprobe")]
 mod maps;
 #[cfg(feature = "syscall-trace")]
@@ -44,7 +46,9 @@ extern "C" {
 
 #[cfg(feature = "uprobe")]
 extern "C" {
+    #[cfg(not(feature = "inline-hook"))]
     fn bpftime_file_id(path: Str, id: &mut Id) -> bool;
+    #[cfg(not(feature = "inline-hook"))]
     fn bpftime_modules(
         i: usize,
         p: *mut u8,
@@ -53,11 +57,14 @@ extern "C" {
         count: usize,
         symbols: bool,
     ) -> usize;
+    #[cfg(not(feature = "inline-hook"))]
     fn bpftime_map_elf(path: Str, size: &mut usize) -> *mut u8;
     fn munmap(p: *mut u8, size: usize) -> i32;
     fn mmap(p: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
 }
-#[cfg(feature = "uprobe")]
+#[cfg(feature = "inline-hook")]
+use inline_hook::{id, lookup};
+#[cfg(all(feature = "uprobe", not(feature = "inline-hook")))]
 fn id(path: &CStr) -> Option<Id> {
     let mut id = [0; 3];
     unsafe { bpftime_file_id(path.as_ptr(), &mut id) }.then_some(id)
@@ -136,7 +143,7 @@ impl Drop for LongPath {
     }
 }
 
-#[cfg(feature = "uprobe")]
+#[cfg(all(feature = "uprobe", not(feature = "inline-hook")))]
 fn lookup(name: &CStr, symbol: bool) -> usize {
     let mut small = [0; 512];
     let mut path = &mut small[..];

@@ -5,7 +5,7 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 
 add_subdirectory(bpftimetool)
-if(BPFTIME_ENABLE_FRIDA)
+if(BPFTIME_ENABLE_FRIDA OR BPFTIME_ENABLE_INLINE_HOOK)
   add_subdirectory(cli)
 endif()
 if(BPFTIME_LLVM_JIT AND BPFTIME_BUILD_WITH_LIBBPF)

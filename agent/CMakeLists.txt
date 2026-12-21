@@ -1,6 +1,8 @@
 get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
 get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
-if(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
+if(BPFTIME_ENABLE_INLINE_HOOK)
+  list(APPEND cargo_args --features inline-hook)
+elseif(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
   list(APPEND cargo_args --features uprobe)
 endif()
 if(BPFTIME_ENABLE_CUDA_ATTACH)
@@ -84,6 +86,7 @@ endif()
 
 target_link_libraries(bpftime-agent PRIVATE runtime ${CMAKE_DL_LIBS} m
   bpftime_attach_factories
+  $<TARGET_NAME_IF_EXISTS:bpftime_inline_hook_attach_impl>
   $<TARGET_NAME_IF_EXISTS:bpftime_trap_uprobe_attach_impl>)
 if(APPLE)
   target_link_options(bpftime-agent PRIVATE -Wl,-export_dynamic)
