@@ -25,7 +25,6 @@ macro_rules! linux {
 
 // Module scans also visit virtual paths (e.g. linux-vdso.so.1).
 // Keep failed stat calls out of the host's errno during late attachment.
-#[cfg(feature = "uprobe")]
 #[no_mangle]
 unsafe extern "C" fn __wrap_bpftime_file_id(path: super::Args, id: &mut [u64; 3]) -> bool {
     let mut st = [0u64; 18]; // LP64 newfstatat starts with st_dev and st_ino.

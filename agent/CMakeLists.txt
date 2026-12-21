@@ -1,17 +1,5 @@
 get_directory_property(triple DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_TRIPLE)
 get_directory_property(cargo_args DIRECTORY ../runtime DEFINITION RUST_RS_TARGET_FLAG)
-if(BPFTIME_ENABLE_INLINE_HOOK)
-  list(APPEND cargo_args --features inline-hook)
-elseif(BPFTIME_ENABLE_FRIDA)
-  list(APPEND cargo_args --features gum)
-elseif(TARGET bpftime_trap_uprobe_attach_impl)
-  list(APPEND cargo_args --features uprobe)
-endif()
-if(BPFTIME_ENABLE_CUDA_ATTACH)
-  list(APPEND cargo_args --features cuda)
-elseif(BPFTIME_ENABLE_ROCM_ATTACH)
-  list(APPEND cargo_args --features rocm)
-endif()
 set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
 set(raw_archive ${dir}/${triple}/release/libbpftime_agent.a)
 set(archive ${dir}/libbpftime_agent.a)
@@ -20,17 +8,39 @@ set(obj ${dir}/agent.o)
 # Resolve compiler builtins within this archive before linking other Rust
 # backends. Keep only entry points needed by the final link.
 set(exports bpftime_agent_main bpftime_agent_control injected_with_frida)
+if(TARGET bpftime_inline_hook_attach_impl)
+  set(register bpftime_inline_hook_register)
+elseif(TARGET bpftime_frida_uprobe_attach_impl OR TARGET bpftime_trap_uprobe_attach_impl)
+  list(APPEND factories bpftime_uprobe_factory)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback)
-  if(BPFTIME_ENABLE_FRIDA OR TARGET bpftime_trap_uprobe_attach_impl)
+  if(bpftime_uprobe_factory IN_LIST factories)
     list(APPEND exports __wrap_bpftime_file_id)
   endif()
 endif()
 if(BPFTIME_ENABLE_CUDA_ATTACH)
+  list(APPEND factories bpftime_cuda_factory)
+  set(callback fatbin)
   list(APPEND exports __cudaRegisterFatBinary)
 elseif(BPFTIME_ENABLE_ROCM_ATTACH)
+  list(APPEND factories bpftime_rocm_factory)
+  set(callback profiler)
   list(APPEND exports rocprofiler_configure)
 endif()
+
+if(callback)
+  set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/${callback}.rs")
+  set(module "#[path = \"${source}\"] mod ${callback};")
+endif()
+list(JOIN factories "," factories)
+set(links ${dir}/links.rs)
+file(GENERATE OUTPUT ${links} CONTENT
+  "backends!(${register};${factories});
+#[cfg(target_os = \"linux\")]
+const PROBE_MEMORY: bool = $<IF:$<TARGET_EXISTS:bpftime_frida_uprobe_attach_impl>,true,false>;
+${module}
+")
 
 if(APPLE)
   set(arch ${CMAKE_OSX_ARCHITECTURES})
@@ -51,11 +61,12 @@ else()
 endif()
 
 add_custom_command(OUTPUT ${archive}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO_EXECUTABLE} build --release --offline ${cargo_args} --target-dir ${dir}
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+          BPFTIME_LINKS=${links} ${CARGO_EXECUTABLE} build --release --offline --features linked ${cargo_args} --target-dir ${dir}
   ${localize}
   COMMAND ${CMAKE_AR} rcs ${archive} ${obj}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs src/linux.rs
+  DEPENDS ${links} ${source} Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs src/linux.rs
   VERBATIM)
 add_library(bpftime-agent SHARED ${archive})
 target_link_options(bpftime-agent PRIVATE "LINKER:-u,$<$<PLATFORM_ID:Darwin>:_>bpftime_agent_main")

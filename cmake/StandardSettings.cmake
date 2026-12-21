@@ -1,55 +1,40 @@
-#
-# Project settings
-#
-
-#
-# library options
-#
 option(BPFTIME_ENABLE_INLINE_HOOK "Build the Linux inline_hook uprobe backend" OFF)
-option(BPFTIME_UBPF_JIT "Use uBPF as jit backend." ON)
-# Static LLVM pulls compression libraries into the preload image. Keep
-# explicit VM selections, including LLVM-only builds, authoritative.
-set(llvm_default ON)
-if(BPFTIME_ENABLE_INLINE_HOOK AND BPFTIME_UBPF_JIT)
-    set(llvm_default OFF)
+set(trap_default OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    set(trap_default ON)
 endif()
-option(BPFTIME_LLVM_JIT "Use LLVM as jit backend." ${llvm_default})
+option(BPFTIME_ENABLE_TRAP_UPROBE "Build the trap (breakpoint + SIGTRAP) uprobe backend" ${trap_default})
+set(frida_default ON)
+if(BPFTIME_ENABLE_INLINE_HOOK OR BPFTIME_ENABLE_TRAP_UPROBE OR CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    set(frida_default OFF)
+endif()
+option(BPFTIME_ENABLE_FRIDA "Build the frida-gum based uprobe backend" ${frida_default})
 
-#
-# Compiler options
-#
-
-option(BPFTIME_WARNINGS_AS_ERRORS "Treat compiler warnings as errors." OFF)
-
-#
-#
-# CUDA options
-#
+if(BPFTIME_ENABLE_INLINE_HOOK AND (BPFTIME_ENABLE_FRIDA OR BPFTIME_ENABLE_TRAP_UPROBE))
+    message(FATAL_ERROR "BPFTIME_ENABLE_INLINE_HOOK requires BPFTIME_ENABLE_FRIDA=OFF and BPFTIME_ENABLE_TRAP_UPROBE=OFF")
+endif()
+if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    message(FATAL_ERROR "BPFTIME_ENABLE_FRIDA is unavailable on RISC-V. Use BPFTIME_ENABLE_TRAP_UPROBE instead.")
+endif()
+if(BPFTIME_ENABLE_TRAP_UPROBE AND (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64|riscv64)$"))
+    message(FATAL_ERROR "BPFTIME_ENABLE_TRAP_UPROBE requires Linux x86-64, AArch64 or RISC-V 64")
+endif()
 
 option(BPFTIME_CUDA_ROOT "Root for CUDA installation" "")
 option(BPFTIME_ENABLE_CUDA_ATTACH "Whether to enable CUDA attach" OFF)
-
-
-#
-#
-# ROCm options
-#
-
 set(BPFTIME_ROCM_ROOT "" CACHE PATH "Root for ROCm installation")
 option(BPFTIME_ENABLE_ROCM_ATTACH "Whether to enable ROCM attach" OFF)
 option(BPFTIME_BUILD_LUTHIER_EXAMPLES "Build the ROCm Luthier verification executable" OFF)
 
+option(BPFTIME_UBPF_JIT "Use uBPF as jit backend." ON)
+option(BPFTIME_LLVM_JIT "Use LLVM as jit backend." ON)
+if(BPFTIME_ENABLE_CUDA_ATTACH AND NOT BPFTIME_LLVM_JIT)
+    message(FATAL_ERROR "BPFTIME_ENABLE_CUDA_ATTACH requires BPFTIME_LLVM_JIT=ON for llvmbpf_vm")
+endif()
 
-#
-# Unit testing
-#
-# Currently supporting: GoogleTest, Catch2.
-
+option(BPFTIME_WARNINGS_AS_ERRORS "Treat compiler warnings as errors." OFF)
 option(BPFTIME_ENABLE_UNIT_TESTING "Enable unit tests for the projects (from the `test` subfolder)." OFF)
-
-#
-# Miscelanious options
-#
 
 # Generate compile_commands.json for clang based tools
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -92,14 +77,6 @@ if(BPFTIME_ENABLE_FUZZING)
     endif()
     add_compile_options(-fsanitize=fuzzer-no-link,address,undefined)
     add_link_options(-fsanitize=address,undefined)
-endif()
-
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
-    set(BPFTIME_ENABLE_TRAP_UPROBE ON CACHE BOOL "Build the trap (breakpoint + SIGTRAP) uprobe backend" FORCE)
-    set(BPFTIME_ENABLE_FRIDA OFF CACHE BOOL "Build the frida-gum based uprobe backend" FORCE)
-else()
-    set(BPFTIME_ENABLE_TRAP_UPROBE OFF CACHE BOOL "Build the trap (breakpoint + SIGTRAP) uprobe backend" FORCE)
-    option(BPFTIME_ENABLE_FRIDA "Build the frida-gum based uprobe backend" ON)
 endif()
 
 # whether to enable eBPF verifier in userspace

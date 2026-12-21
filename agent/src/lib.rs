@@ -46,23 +46,11 @@ extern "C" {
     fn bpftime_ctx_destroy(ctx: Ptr);
     fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32;
     fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32;
-    #[cfg(feature = "uprobe")]
-    static bpftime_uprobe_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-    #[cfg(feature = "inline-hook")]
-    fn bpftime_inline_hook_register(ctx: Ptr) -> i32;
-    #[cfg(feature = "cuda")]
-    static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-    #[cfg(feature = "rocm")]
-    static bpftime_rocm_factory: unsafe extern "C" fn(Ptr) -> Ptr;
 }
 
 #[cfg(target_os = "linux")]
 extern "C" {
     static bpftime_trace_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-    #[cfg(feature = "gum")]
-    fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
-    #[cfg(all(target_arch = "aarch64", feature = "gum"))]
-    fn gum_module_registry_obtain() -> Ptr;
     fn bpftime_trace_publish(trace: Ptr);
     fn bpftime_trace_end();
     fn install_syscall_hook(hook: Ptr);
@@ -163,6 +151,24 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     INVALID
 }
 
+// The link selects direct ops registrations and the existing factory adapters.
+#[cfg(feature = "linked")]
+macro_rules! backends {
+    ($($register:ident),* ; $($factory:ident),*) => {
+        unsafe fn register(_ctx: Ptr) -> bool {
+            extern "C" {
+                $(fn $register(ctx: Ptr) -> i32;)*
+                $(static $factory: unsafe extern "C" fn(Ptr) -> Ptr;)*
+            }
+            $(if $register(_ctx) < 0 { return false; })*
+            $(if $factory(_ctx).is_null() { return false; })*
+            true
+        }
+    };
+}
+#[cfg(feature = "linked")]
+include!(env!("BPFTIME_LINKS"));
+
 unsafe fn initialize(ctx: Ptr) -> bool {
     #[cfg(target_os = "linux")]
     let trace = bpftime_trace_factory(ctx);
@@ -170,24 +176,21 @@ unsafe fn initialize(ctx: Ptr) -> bool {
     if trace.is_null() {
         return false;
     }
-    #[cfg(feature = "inline-hook")]
-    if bpftime_inline_hook_register(ctx) < 0 {
+    #[cfg(feature = "linked")]
+    if !register(ctx) {
         return false;
     }
-    let factories: &[unsafe extern "C" fn(Ptr) -> Ptr] = &[
-        #[cfg(feature = "uprobe")]
-        bpftime_uprobe_factory,
-        #[cfg(feature = "cuda")]
-        bpftime_cuda_factory,
-        #[cfg(feature = "rocm")]
-        bpftime_rocm_factory,
-    ];
-    if !factories.iter().all(|f| !f(ctx).is_null()) || arm(ctx) != 0 {
+    if arm(ctx) != 0 {
         return false;
     }
-    // Probe PROCMAP_QUERY before late attachment can leak ENOTTY on older kernels.
-    #[cfg(all(target_os = "linux", feature = "gum"))]
-    {
+    #[cfg(all(target_os = "linux", feature = "linked"))]
+    if PROBE_MEMORY {
+        // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
+        extern "C" {
+            fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
+            #[cfg(target_arch = "aarch64")]
+            fn gum_module_registry_obtain() -> Ptr;
+        }
         gum_memory_query_protection(ctx, &mut 0);
         #[cfg(target_arch = "aarch64")]
         gum_module_registry_obtain();
@@ -321,7 +324,7 @@ unsafe fn start_agent(data: Args, resident: *mut i32) {
 #[link_section = "__DATA,__mod_init_func"]
 static INIT: unsafe extern "C" fn() = start_preload;
 
-#[cfg(any(not(test), feature = "rocm"))]
+#[cfg(not(test))]
 unsafe extern "C" fn start_preload() {
     #[cfg(target_os = "macos")]
     if !preload_ready() {
@@ -338,48 +341,4 @@ unsafe extern "C" fn _bpftime__setup_syscall_trace_callback(hook: *mut c_void) {
         install_syscall_hook(hook);
         start_agent(c"".as_ptr(), &mut 0);
     }
-}
-
-#[cfg(feature = "cuda")]
-#[no_mangle]
-unsafe extern "C" fn __cudaRegisterFatBinary(fatbin: Ptr) -> Ptr {
-    extern "C" {
-        fn dlsym(handle: Ptr, name: Args) -> Ptr;
-    }
-    let orig = dlsym(usize::MAX as Ptr, c"__cudaRegisterFatBinary".as_ptr());
-    if orig.is_null() {
-        return null_mut();
-    }
-    core::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> Ptr>(orig)(fatbin)
-}
-
-#[cfg(feature = "rocm")]
-#[no_mangle]
-unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client: Ptr) -> Ptr {
-    extern "C" {
-        fn getenv(key: Args) -> Args;
-        fn configure_rocm_profiler(
-            v: u32,
-            client: Ptr,
-            init: extern "C" fn() -> bool,
-            fini: extern "C" fn(),
-        ) -> Ptr;
-    }
-    extern "C" fn init() -> bool {
-        if state() == IDLE {
-            unsafe { start_preload() }
-        }
-        matches!(state(), READY | UPDATING)
-    }
-    extern "C" fn fini() {
-        unsafe {
-            update_session(DETACH, null());
-        }
-    }
-    let flag = getenv(c"BPFTIME_ROCM_ATTACH".as_ptr());
-    if flag.is_null() || CStr::from_ptr(flag) != c"1" {
-        return null_mut();
-    }
-    configure_logger(null());
-    configure_rocm_profiler(version, client, init, fini)
 }
