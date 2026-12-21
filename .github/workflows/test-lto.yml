@@ -72,7 +72,7 @@ jobs:
 
       - name: Confirm LTO is really on
         run: |
-          grep -q -- "-flto" build-lto/attach/text_segment_transformer/CMakeFiles/bpftime_lto_link_check.dir/flags.make
+          grep -q -- "-flto" build-lto/attach/text_segment_transformer/CMakeFiles/bpftime_lto_link_check.dir/link.txt
 
       - name: Build and run the trampoline link check
         run: |

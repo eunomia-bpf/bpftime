@@ -1,52 +1,32 @@
-add_library(bpftime_text_segment_transformer SHARED
-    agent-transformer.cpp
-    text_segment_transformer.cpp
-)
-add_dependencies(bpftime_text_segment_transformer spdlog::spdlog FridaGum)
-set_target_properties(bpftime_text_segment_transformer PROPERTIES CXX_STANDARD 20 OUTPUT_NAME "bpftime-agent-transformer")
+set(attach_rust_backend text-segment)
+set(entry bpftime_agent_main)
+set(sources src/lib.rs src/executable.rs src/trampoline.rs src/x86.rs)
+include(../uprobe.cmake)
+set(obj ${dir}/text-segment.o)
+add_custom_command(OUTPUT ${obj} APPEND
+    COMMAND ${CMAKE_OBJCOPY} --wildcard
+        --keep-global-symbol=__libc_start_main --keep-global-symbol=bpftime_*main
+        --keep-global-symbol=bpftime_vfork_return_ip --keep-global-symbol=bpftime_syscall_dispatch_active
+        --keep-global-symbol=call_orig_syscall --keep-global-symbol=syscall_hooker_*
+        --keep-global-symbol=_ZN7bpftime* ${obj})
 
-# This library is the frida/capstone text-segment backend for the in-process
-# uprobe path only. Rootless seccomp capture moved to syscall-server,
-# so it must not link any seccomp/attach capture component anymore.
+add_library(bpftime_text_segment_transformer SHARED ${obj})
+add_dependencies(bpftime_text_segment_transformer FridaGum)
+set_target_properties(bpftime_text_segment_transformer PROPERTIES
+    LINKER_LANGUAGE C OUTPUT_NAME bpftime-agent-transformer)
 target_link_options(bpftime_text_segment_transformer PRIVATE
     "LINKER:--gc-sections,--exclude-libs,libbpftime_runtime_rs.a")
-target_link_libraries(bpftime_text_segment_transformer
-    bpftime_rust_core
-    spdlog::spdlog
-    ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
-)
+target_link_libraries(bpftime_text_segment_transformer PRIVATE
+    bpftime_rust_core ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a ${CMAKE_DL_LIBS})
 
-target_include_directories(bpftime_text_segment_transformer
-    PRIVATE
-    ${FRIDA_GUM_INSTALL_DIR}
-    ${SPDLOG_INCLUDE}
-)
-
-# The trampoline defines its entry points from inline assembly only, so a
-# link-time-optimized build drops them unless they carry `used` (issue #83).
-# This target takes each of their addresses, so it fails to link when one of
-# them disappears.
-add_executable(bpftime_lto_link_check
-    lto_link_check.cpp
-    text_segment_transformer.cpp
-)
-add_dependencies(bpftime_lto_link_check spdlog::spdlog FridaGum)
-set_target_properties(bpftime_lto_link_check PROPERTIES CXX_STANDARD 20)
-
-target_link_libraries(bpftime_lto_link_check
-    spdlog::spdlog
-    ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a
-)
-
-target_include_directories(bpftime_lto_link_check
-    PRIVATE
-    ${FRIDA_GUM_INSTALL_DIR}
-    ${SPDLOG_INCLUDE}
-)
-
+# Check the actual shared library under LTO, including the assembly-only call (#83).
+find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+add_custom_command(OUTPUT link_check.o
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+        ${RUSTC_EXECUTABLE} ${arch} --crate-type=lib --emit=obj -O -C panic=abort
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/link_check.rs -o link_check.o
+    DEPENDS src/link_check.rs)
+add_executable(bpftime_lto_link_check link_check.o)
+set_property(TARGET bpftime_lto_link_check PROPERTY LINKER_LANGUAGE C)
+target_link_libraries(bpftime_lto_link_check PRIVATE bpftime_text_segment_transformer)
 add_test(NAME lto_link_check COMMAND bpftime_lto_link_check)
-
-if (${TEST_LCOV}) 
-    target_compile_options(bpftime_text_segment_transformer PRIVATE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
-    target_link_options(bpftime_text_segment_transformer PRIVATE -fprofile-arcs)
-endif()

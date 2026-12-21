@@ -2,6 +2,13 @@
 #![no_std]
 #[cfg(feature = "uprobe")]
 mod elf;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(feature = "text-segment", test)
+))]
+#[path = "../text_segment_transformer/src/executable.rs"]
+mod executable;
 #[cfg(any(feature = "frida", test))]
 mod frida_uprobe;
 #[cfg(feature = "uprobe")]
@@ -12,12 +19,20 @@ mod syscall_ffi;
 mod syscall_table;
 #[cfg(feature = "syscall-trace")]
 mod syscall_trace;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(feature = "text-segment", test)
+))]
+#[path = "../text_segment_transformer/src/trampoline.rs"]
+mod trampoline;
+#[cfg(all(target_os = "linux", feature = "text-segment", not(test)))]
+#[path = "../text_segment_transformer/src/lib.rs"]
+mod transformer;
 #[cfg(feature = "uprobe")]
 use core::ffi::CStr;
-#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
-use core::ffi::{c_char, c_void};
-#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
-type Addr = *mut c_void;
+pub type Addr = *mut core::ffi::c_void;
+pub type Str = *const core::ffi::c_char;
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -29,13 +44,15 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 type Path = [u8; 4096];
 #[cfg(feature = "uprobe")]
 type Id = [u64; 3];
-#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
-type Str = *const c_char;
 extern "C" {
     fn __bpftime_nostd_panic_forbidden() -> !;
 }
 
-#[cfg(any(feature = "uprobe", feature = "syscall-trace"))]
+#[cfg(any(
+    feature = "uprobe",
+    feature = "syscall-trace",
+    all(feature = "text-segment", target_arch = "x86_64")
+))]
 extern "C" {
     fn open(path: Str, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: Addr, len: usize) -> isize;
@@ -65,10 +82,16 @@ fn id(path: &CStr) -> Option<Id> {
 
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
-#[cfg(feature = "uprobe")]
+#[cfg(any(
+    feature = "uprobe",
+    all(feature = "text-segment", target_arch = "x86_64")
+))]
 #[inline(never)]
-fn lines(mut fill: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&mut [u8]) -> bool) {
-    let mut buf = [0; 512];
+fn lines<const N: usize>(
+    mut fill: impl FnMut(&mut [u8]) -> usize,
+    mut visit: impl FnMut(&mut [u8]) -> bool,
+) {
+    let mut buf = [0; N];
     let mut used = 0;
     while let Some(rest) = buf.get_mut(used..) {
         let n = fill(rest);
@@ -97,11 +120,14 @@ fn lines(mut fill: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&mut [u
     }
 }
 
-#[cfg(feature = "uprobe")]
-fn read_maps(visit: impl FnMut(&mut [u8]) -> bool) {
+#[cfg(any(
+    feature = "uprobe",
+    all(feature = "text-segment", target_arch = "x86_64")
+))]
+fn read_maps<const N: usize>(visit: impl FnMut(&mut [u8]) -> bool) {
     let fd = unsafe { open(c"/proc/self/maps".as_ptr(), 0x80000) };
     if fd >= 0 {
-        lines(
+        lines::<N>(
             |buf| unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()).max(0) as usize },
             visit,
         );
@@ -244,7 +270,7 @@ fn maps_window_handles_short_reads_and_long_paths() {
     let mut remaining = &input[..];
     let mut lengths = [0; 3];
     let mut line = 0;
-    lines(
+    lines::<512>(
         |dst| {
             let n = dst.len().min(remaining.len()).min(123);
             dst[..n].copy_from_slice(&remaining[..n]);
