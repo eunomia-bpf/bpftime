@@ -1,11 +1,11 @@
 
 #if __linux__
-#include "syscall_server_utils.hpp"
+#include "syscall_server_utils.hh"
 #include "syscall_trace_attach_private_data.hpp"
 #include "syscall_trace_attach_impl.hpp"
 #include "platform_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 #include <dlfcn.h>
 #include <sys/epoll.h>
 #include <fcntl.h>

@@ -77,6 +77,7 @@ if(UNIX AND NOT APPLE)
         assets/map_syscall_test_helper.c)
     set_property(TARGET bpftime-shm-allocation-test-helper PROPERTY C_STANDARD 99)
     target_link_libraries(bpftime-shm-allocation-test-helper PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(bpftime-map-syscall-test-helper PRIVATE pthread)
     set_property(TARGET bpftime-map-syscall-test-helper PROPERTY C_STANDARD 99)
     add_dependencies(bpftime_runtime_tests
         bpftime-agent
@@ -118,7 +119,7 @@ if(${ENABLE_EBPF_VERIFIER})
     target_link_libraries(bpftime_runtime_tests PRIVATE bpftime-verifier)
 endif()
 
-target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
+target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../integration")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
 if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME bpftime_runtime_rust_tests COMMAND ${runtime_test_command})

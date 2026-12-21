@@ -156,6 +156,9 @@ endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE YES)
 
+if(BPFTIME_ENABLE_VERIFIER)
+  set(ENABLE_EBPF_VERIFIER ON)
+endif()
 if(${ENABLE_EBPF_VERIFIER})
   # ebpf-verifier fetches its own Catch2 (v3.0.1), which then serves every
   # test target; use the pinned submodule instead so all tests build.
@@ -357,6 +360,9 @@ add_subdirectory(benchmark)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 set(DEST_DIR "$ENV{HOME}/.bpftime")
+if(TARGET bpftime-syscall-backends)
+  install(TARGETS bpftime-syscall-backends LIBRARY DESTINATION ${DEST_DIR})
+endif()
 
 if(${BPFTIME_BUILD_WITH_LIBBPF} AND BPFTIME_ENABLE_FRIDA)
   install(TARGETS bpftime-agent bpftime_text_segment_transformer bpftime-syscall-server CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})

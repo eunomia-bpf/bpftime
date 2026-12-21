@@ -14,6 +14,11 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+- **2026-12-21: serialize map-in-map descriptor ownership in #1639**
+
+  > same statically initialized blocking Linux futex mutex (`AtomicU32::new(0)` + `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`, reusing the helper in `syscall-server/src/`!)
+
+  - A process-local word protects lookup and replacement of owned descriptors and iteration on final close. Reusing the notifier's blocking algorithm with a separate word removes the first-use initialization race that could return `EBUSY` or interrupt cleanup. Shared-memory lock policy is unchanged.
 
 - **2026-12-21: drain inline hook readers and bound fork preparation (#1615)**
 

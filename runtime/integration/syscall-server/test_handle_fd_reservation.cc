@@ -18,10 +18,10 @@
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
-#include "syscall_context.hpp"
-#include "syscall_server_utils.hpp"
+#include "syscall_context.hh"
+#include "syscall_server_utils.hh"
 #include <sys/ioctl.h>
-#include "local_epoll.hpp"
+#include "local_epoll.h"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -34,7 +34,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 
 namespace
 {
@@ -537,6 +537,33 @@ TEST_CASE("reserved handle descriptors and host OS fds never collide",
 		require_slot_protected_from_host_fds(ctx, epfd, [](int fd) {
 			return bpftime_is_epoll_handler(fd) == 1;
 		});
+	}
+
+	SECTION("dup2 and dup3 retire epoll before installing a map alias")
+	{
+		const int ring = bpftime_maps_create(
+			-1, "dup_ring", { .type = BPF_MAP_TYPE_RINGBUF,
+					   .max_ents = (uint32_t)getpagesize() });
+		REQUIRE(ring >= 3);
+		for (long call : {
+#ifdef SYS_dup2
+			     SYS_dup2,
+#endif
+			     SYS_dup3 }) {
+			CAPTURE(call);
+			const int ep = ctx.handle_epoll_create1(0);
+			REQUIRE(ep >= 0);
+			REQUIRE(bpftime_add_ringbuf_fd_to_epoll(
+					ring, ep, { .u64 = 7 }) == 0);
+			REQUIRE(bpftime_posix(call, ring, ep, 0) == ep);
+			REQUIRE(bpftime_is_ringbuf_map(ep));
+			REQUIRE(ctx.handle_close(ep) == 0);
+			// A live map masks stale epoll state until its alias closes.
+			REQUIRE_FALSE(bpftime_is_epoll_handler(ep));
+			REQUIRE(bpftime_epoll_create_at(ep) == ep);
+			REQUIRE(bpftime_local_epoll_close(ep));
+		}
+		REQUIRE(ctx.handle_close(ring) == 0);
 	}
 
 	SECTION("a failed creation releases its reserved descriptor")

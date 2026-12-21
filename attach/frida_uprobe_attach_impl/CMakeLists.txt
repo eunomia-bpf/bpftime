@@ -46,6 +46,7 @@ endif()
 option(TEST_LCOV "option for lcov" OFF)
 add_library(bpftime_frida_stripped_backtrace_fixture SHARED
     test/stripped_back_trace_fixture.cpp)
+set_property(TARGET bpftime_frida_stripped_backtrace_fixture PROPERTY CXX_VISIBILITY_PRESET default)
 target_compile_options(bpftime_frida_stripped_backtrace_fixture PRIVATE
     -O2
     -g0

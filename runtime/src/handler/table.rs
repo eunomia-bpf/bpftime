@@ -377,6 +377,42 @@ unsafe fn prepare(fd: i32, a: &HandlerInit) -> Result<Handler, i32> {
     }
     Ok(h)
 }
+// Private to the preload boundary. Prepare the alias while the previous
+// handler still owns its resources. Nothing after a successful dup3 can fail.
+#[no_mangle]
+unsafe extern "C" fn bpftime_map_dup3(
+    fd: i32,
+    to: i32,
+    flags: i32,
+    dup: unsafe extern "C" fn(i32, i32, i32, Ptr) -> i32,
+) -> i32 {
+    let ring = if bpftime_is_ringbuf_map(to) != 0 {
+        bpftime_map_storage(to)
+    } else {
+        null_mut()
+    };
+    hm::replace(table(), to, |live| {
+        let init = HandlerInit {
+            id: fd,
+            slot: to,
+            ..HandlerInit::new(1)
+        };
+        let alias = match prepare(to, &init) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        let rc = dup(fd, to, flags, ring.cast());
+        if rc < 0 {
+            dispose(&alias);
+            return rc;
+        }
+        if live {
+            clear(to, true);
+        }
+        slot(to).write(alias);
+        rc
+    })
+}
 pub(crate) unsafe fn install(fd: i32, a: &HandlerInit) -> i32 {
     let t = table();
     if fd as usize >= t.len() {

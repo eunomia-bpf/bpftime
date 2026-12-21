@@ -16,7 +16,7 @@
 #include <cstring>
 #include <linux/bpf.h>
 #include <unistd.h>
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 
 TEST_CASE("dup3 of a map fd onto itself returns EINVAL and keeps the map",
 	  "[syscall][fd-lifecycle]")
