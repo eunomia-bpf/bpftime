@@ -207,3 +207,37 @@ fn linux_open_flags() {
     ))]
     assert_eq!(O_DIRECTORY, 0x10000);
 }
+
+#[no_mangle]
+extern "C" fn bpftime_trace_end() {
+    if let Some(t) = unsafe { CURRENT.swap(null_mut(), AcqRel).as_ref() } {
+        bpftime_trace_process(t, false);
+    }
+}
+
+// The preload hook may be installed before a session publishes its trace.
+#[no_mangle]
+extern "C" fn install_syscall_hook(hook: &mut Hook) {
+    let orig = hook.map_or(null_mut(), |f| f as *mut ());
+    ORIGINAL.store(orig, Release);
+    if let Some(t) = unsafe { CURRENT.load(Acquire).as_ref() } {
+        t.orig.store(orig, Release);
+    }
+    *hook = Some(syscall_callback);
+}
+
+#[no_mangle]
+extern "C" fn syscall_callback(
+    nr: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    ip: i64,
+    sp: i64,
+    bp: i64,
+) -> i64 {
+    _bpftime__syscall_dispatcher(nr, a, b, c, d, e, f, ip, sp, bp)
+}
