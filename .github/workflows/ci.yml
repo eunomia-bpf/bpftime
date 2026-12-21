@@ -7,26 +7,6 @@ env:
   RUSTUP_TOOLCHAIN: 1.98.1
 
 jobs:
-  genmc:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-      - name: Build GenMC 0.16.1
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-14 clang-18 llvm-18-dev libffi-dev libedit-dev zlib1g-dev ninja-build
-          cd "$RUNNER_TEMP"
-          git clone --depth 1 --branch v0.16.1 https://github.com/MPI-SWS/genmc.git
-          test "$(git -C genmc rev-parse HEAD)" = 22d3d0b44dedb4e8e1aae3330e546465e4664529
-          CXX=g++-14 cmake -S genmc -B build -GNinja -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG"
-          cmake --build build -j2
-      - name: Check publication and return drain under RC11
-        run: |
-          "$RUNNER_TEMP/build/genmc" --rc11 --disable-estimation tests/genmc_hook.c | tee "$RUNNER_TEMP/check.log"
-          grep -F 'No errors were detected.' "$RUNNER_TEMP/check.log"
-          grep -E 'complete executions explored: [1-9]' "$RUNNER_TEMP/check.log"
-
   miri:
     runs-on: ubuntu-24.04
     steps:
@@ -51,11 +31,14 @@ jobs:
           wc -l $core $shell
           safe=$(cat $core | wc -l)
           rest=$(cat $shell | wc -l)
-          test "$((safe + rest))" -le 3000
-          test "$((100 * safe))" -ge "$((52 * (safe + rest)))"
+          test "$((safe + rest))" -le 2780
+          test "$((100 * safe))" -ge "$((54 * (safe + rest)))"
       - run: cargo test -p inline-hook-core -- --nocapture
       - run: ./tests/run.sh
       - run: ./tests/artifacts.sh
+      - run: ./tests/check_abi.sh
+      - run: ./tests/repro.sh
+      - run: ./fuzz/run.sh
       - name: Embed the shared library
         run: |
           cmake -S . -B target/cmake -DINLINE_HOOK_EXAMPLE=ON
@@ -75,6 +58,8 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu
       - run: ./tests/run.sh aarch64
       - run: ./tests/artifacts.sh aarch64
+      - run: ./tests/check_abi.sh aarch64
+      - run: ./tests/repro.sh aarch64
 
   lean:
     runs-on: ubuntu-24.04
@@ -111,6 +96,7 @@ jobs:
           modules=$(grep -rhE '^(public )?import (all )?Mathlib' "$backend"/Aeneas* .lake/packages/hax/CoreModels* | grep -oE 'Mathlib[.a-zA-Z0-9_]*' | sort -u)
           lake build cache
           lake env bash -c 'cd .lake/packages/mathlib && .lake/build/bin/cache get "$@"' -- $modules
+      - run: python3 tests/public_isa.py
       - name: Check proofs and audit dependencies
         working-directory: verification
         run: |

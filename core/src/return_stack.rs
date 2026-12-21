@@ -11,13 +11,10 @@ pub fn reserve_next(index: usize) -> Option<usize> {
 /// Signals may interrupt between reservation and frame initialization. A nested
 /// invocation reserves a higher index and returns before the interrupted store.
 pub fn reserve(depth: &AtomicUsize) -> Option<usize> {
-    let index = depth.fetch_add(1, Ordering::Relaxed);
-    if reserve_next(index).is_some() {
-        Some(index)
-    } else {
-        depth.fetch_sub(1, Ordering::Relaxed);
-        None
-    }
+    // Never increment past capacity, even transiently during signal delivery.
+    depth
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, reserve_next)
+        .ok()
 }
 pub fn release(depth: &AtomicUsize) {
     depth.fetch_sub(1, Ordering::Relaxed);

@@ -46,6 +46,7 @@ inductive Op where
   | single (load wide : Bool) (r : Nat) (off : Addr)
   | adjust (offset : Addr)
   | mov (dst src : Nat)
+  | moveWide (keep : Bool) (dst : Nat) (hw : BitVec 2) (v : BitVec 16)
   | fromSP (dst : Nat)
   | indirect (src : Nat)
   | sys (load : Bool) (code : Word) (r : Nat)
@@ -94,6 +95,8 @@ def decode (w : Word) : Op :=
           w &&& 0xffffffe0 == 0xd53bd040 then .sys (w.getLsbD 21) (w &&& 0xffdfffe0) r
   else if w &&& 0xffc003ff == 0xf9400021 then .tlsLoad (imm <<< 3)
   else if w == 0x8b010000 then .tlsAdd
+  else if w &&& 0xdf800000 == 0xd2800000 then
+    .moveWide (w.getLsbD 29) r (w.extractLsb' 21 2) (w.extractLsb' 5 16)
   else .invalid
 
 def target (w : Word) (pc : Addr) : Addr :=
@@ -138,6 +141,10 @@ def execute (s : State) (op : Op) (dest next : Addr) : State :=
                          else write s.mem p 4 ((reg s r).setWidth 32)}
   | .adjust n => {t with sp := s.sp + n}
   | .mov d r => put t d (reg s r)
+  | .moveWide keep d hw v =>
+    let off := (hw ++ 0#4).toNat
+    let old := if keep then reg s d else 0
+    put t d ((old &&& ~~~((0xffff : Addr) <<< off)) ||| (v.zeroExtend 64 <<< off))
   | .fromSP d => put t d s.sp
   | .indirect r => {t with pc := reg s r}
   | .sys load code r =>

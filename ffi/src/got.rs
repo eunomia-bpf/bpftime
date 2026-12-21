@@ -1,10 +1,11 @@
 //! Cold-plane loaded-image enumeration and callback GOT installation.
 use super::*;
-use engine::elf::Phdr;
+use core::ffi::c_char;
+use engine::elf::{self, Image, Phdr, Segment};
 #[repr(C)]
 struct Link {
     base: usize,
-    name: *const core::ffi::c_char,
+    name: *const c_char,
     dynamic: *const c_void,
     next: *const Link,
     prev: *const Link,
@@ -20,69 +21,47 @@ unsafe extern "C" {
     static _r_debug: Debug;
 }
 unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
-    let mut segments = [engine::elf::Segment {
-        address: 0,
-        bytes: &[],
-    }; 32];
+    let mut segments = [Segment { address: 0, bytes: &[] }; 32];
     let mut count = 0;
     let mut dynamic = &[][..];
     for p in headers {
         let address = p.address(base)?;
         if p.metadata() {
             let s = segments.get_mut(count)?;
-            *s = engine::elf::Segment {
-                address: address as u64,
-                bytes: core::slice::from_raw_parts(address as *const u8, p.memsz as usize),
-            };
+            *s = Segment { address: address as u64, bytes: from_raw_parts(address as *const u8, p.memsz as usize) };
             count += 1;
         }
         if p.kind == 2 {
-            dynamic = core::slice::from_raw_parts(address as *const u8, p.memsz as usize);
+            dynamic = from_raw_parts(address as *const u8, p.memsz as usize);
         }
     }
-    let image = engine::elf::Image {
-        base: base as u64,
-        machine: MACHINE,
-        segments,
-    };
+    let image = Image { base: base as u64, machine: MACHINE, segments };
     let slot = image.find(dynamic, symbol).ok()?;
-    for p in headers {
-        if p.readable_slot(base, slot) {
-            return Some(slot as usize);
-        }
-    }
-    None
+    headers.iter().any(|p| p.readable_slot(base, slot)).then_some(slot as usize)
 }
 /// Exact dlpi_name filter; empty string selects the main executable.
 #[no_mangle]
-pub unsafe extern "C" fn ih_got_find(
-    module: *const core::ffi::c_char,
-    symbol: *const core::ffi::c_char,
-    out: *mut *mut *mut c_void,
-) -> i32 {
+pub unsafe extern "C" fn ih_got_find(module: *const c_char, symbol: *const c_char, out: *mut *mut Pointer) -> i32 {
     if module.is_null() || symbol.is_null() || out.is_null() {
         return -22;
     }
-    *out = core::ptr::null_mut();
-    let module = core::ffi::CStr::from_ptr(module).to_bytes();
-    let symbol = core::ffi::CStr::from_ptr(symbol).to_bytes();
+    *out = null_mut();
+    let module = CStr::from_ptr(module).to_bytes();
+    let symbol = CStr::from_ptr(symbol).to_bytes();
     // Caller serializes dlopen/dlclose. A stable loader list needs no loader lock.
-    if core::ptr::read_volatile(&_r_debug.state) != 0 {
+    if ptr::read_volatile(&_r_debug.state) != 0 {
         return -16;
     }
     let mut link = _r_debug.map;
     for _ in 0..1024 {
-        if link.is_null() {
-            break;
-        }
-        let l = &*link;
-        if l.base != 0 && core::ffi::CStr::from_ptr(l.name).to_bytes() == module {
-            let h = core::slice::from_raw_parts(l.base as *const u8, 64);
-            if let Ok((offset, count)) = engine::elf::headers(h) {
+        let Some(l) = link.as_ref() else { break };
+        if l.base != 0 && CStr::from_ptr(l.name).to_bytes() == module {
+            let h = from_raw_parts(l.base as *const u8, 64);
+            if let Ok((offset, count)) = elf::headers(h) {
                 let Some(at) = l.base.checked_add(offset) else {
                     return -34;
                 };
-                let headers = core::slice::from_raw_parts(at as *const Phdr, count as usize);
+                let headers = from_raw_parts(at as *const Phdr, count as usize);
                 if let Some(slot) = visit(l.base, headers, symbol) {
                     *out = slot as *mut _;
                     return 0;
@@ -94,15 +73,11 @@ pub unsafe extern "C" fn ih_got_find(
     -95
 }
 #[no_mangle]
-pub unsafe extern "C" fn ih_got_attach(
-    slot: *mut *mut c_void,
-    opts: *const Options,
-    out: *mut *mut Site,
-) -> i32 {
+pub unsafe extern "C" fn ih_got_attach(slot: *mut Pointer, opts: *const Options, out: *mut *mut Site) -> i32 {
     if slot.is_null() || opts.is_null() || out.is_null() || slot as usize & 7 != 0 {
         return -22;
     }
-    *out = core::ptr::null_mut();
+    *out = null_mut();
     if let Err(e) = linux::pointer_perms(slot as usize) {
         return e;
     }

@@ -130,14 +130,15 @@ caller requires a return instruction at that boundary.
 | Lean 4 | 92/92 extracted functions named directly in theorem statements, package-wide dependency audit |
 | Dispatch text | 588 x86-64 bytes and 180 AArch64 words checked against assembled objects |
 | Instruction tests | 16,075 steps across native x86-64 and QEMU AArch64, plus 6,400 upstream branch vectors |
-| GenMC RC11 | 23,136 complete executions with no errors in the bounded C11 test |
+| Concurrent access | Lean proofs for arbitrary event sets under explicit ordering and fetch assumptions |
+| Regression checks | 32,775 deterministic fuzz inputs, concrete Rust UB checks with Miri, ABI and [offline rebuilds](docs/reproducibility.md) |
 | Release linkage | Panic sentinel absent, eight exports on each target |
 | Core tests | 16 native and 14 emulated tests passed, 3,757,639 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 3,000 lines including assembly, build script and header |
+| Production size | 2,778 lines including assembly, build script and header |
 
-The safe Rust core contains 1,616 lines (53.87%). The other 1,384 lines
-include 921 lines of ABI Rust, 377 of assembly, 22 of build script and 64 of
+The safe Rust core contains 1,613 lines (58.06%). The other 1,165 lines
+include 748 lines of ABI Rust, 340 of assembly, 13 of build script and 64 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.

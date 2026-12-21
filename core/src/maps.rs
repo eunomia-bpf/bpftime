@@ -63,7 +63,7 @@ pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], 
 }
 #[allow(
     clippy::manual_abs_diff,
-    reason = "abs_diff is missing from the Lean core model"
+    reason = "abs_diff is missing from the Lean core library"
 )]
 fn distance(a: usize, b: usize) -> usize {
     if a >= b {

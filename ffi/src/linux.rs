@@ -33,56 +33,46 @@ pub unsafe fn unmap(addr: usize, size: usize) {
 pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
     syscall(NR[1], [addr, size, flags, 0, 0, 0]) as i32
 }
-pub unsafe fn open_proc(path: &core::ffi::CStr) -> Result<usize, i32> {
+pub unsafe fn read_proc(path: &super::CStr, buf: *mut u8, len: usize, all: bool) -> Result<usize, i32> {
     let name = path.as_ptr() as usize;
     let fd = syscall(NR[3], [(-100isize) as usize, name, 0x80000, 0, 0, 0]);
-    if fd < 0 {
-        return Err(fd as i32);
-    }
+    ensure!(fd >= 0, fd as i32);
     if fd < 3 {
         syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
         return Err(-9);
     }
-    Ok(fd as usize)
-}
-pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
-    let fd = open_proc(c"/proc/self/maps")?;
+    let fd = fd as usize;
     let mut n = 0;
     let result = loop {
-        if n == buf.len() {
+        if n >= len {
             break Err(-28);
         }
-        let rest = buf.get_mut(n..).ok_or(-28)?;
-        let ptr = rest.as_mut_ptr() as usize;
-        let r = syscall(NR[4], [fd, ptr, rest.len(), 0, 0, 0]);
+        let r = syscall(NR[4], [fd, buf.add(n) as usize, len - n, 0, 0, 0]);
         if r < 0 {
             break Err(r as i32);
         }
-        if r == 0 {
+        n += r as usize;
+        if r == 0 || !all {
             break Ok(n);
         }
-        n += r as usize;
     };
     syscall(NR[5], [fd, 0, 0, 0, 0, 0]);
     result
 }
+pub unsafe fn maps(buf: &mut [u8]) -> Result<&[u8], i32> {
+    let n = read_proc(c"/proc/self/maps", buf.as_mut_ptr(), buf.len(), true)?;
+    buf.get(..n).ok_or(-28)
+}
 pub unsafe fn pointer_perms(addr: usize) -> Result<usize, i32> {
     let mut buf = [0u8; 65536];
-    let n = maps(&mut buf)?;
-    match super::maps::lookup(buf.get(..n).ok_or(-28)?, addr, 8) {
+    match super::maps::lookup(maps(&mut buf)?, addr, 8) {
         Ok(p @ (1 | 3)) => Ok(p),
         _ => Err(-95),
     }
 }
 pub unsafe fn near(lines: &[u8], target: usize, page: usize) -> Result<usize, i32> {
-    let (candidates, n) =
-        super::maps::candidates(lines, target, page, cfg!(target_arch = "aarch64"));
-    for p in candidates.get(..n).ok_or(-28)? {
-        if let Ok(code) = map(*p, page, true) {
-            return Ok(code);
-        }
-    }
-    Err(-12)
+    let (candidates, n) = super::maps::candidates(lines, target, page, cfg!(target_arch = "aarch64"));
+    candidates.get(..n).ok_or(-28)?.iter().find_map(|&p| map(p, page, true).ok()).ok_or(-12)
 }
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn flush(_start: usize, _end: usize) {

@@ -224,7 +224,7 @@ rejected_fixture:
 #endif
 
 .text
-.p2align 12
+.p2align 16
 .globl live_fixture
 #ifdef __x86_64__
 .type live_fixture,@function
@@ -240,3 +240,5 @@ live_fixture:
   ret
 #endif
 .size live_fixture,.-live_fixture
+// Quiescent restore removes execute permission. Keep the static patcher off this page.
+.p2align 16

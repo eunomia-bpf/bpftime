@@ -1,11 +1,132 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. The core has 1,616 of 3,000 production lines (53.87%). The remainder is
-921 ABI Rust lines, 377 assembly lines, 22 build script lines and 64 header
-lines. The line count includes comments and blank lines.
+core. Production totals 2,778 lines, including comments and blank lines.
+The safe core accounts for 1,613 (58.06%), the ABI Rust for 748, assembly
+for 340, the build script for 13 and the public header for 64.
 
-## Round 11 checks
+## What the top-level theorem guarantees
+
+[MasterNonDestruction](../verification/InlineHookCore/Verification/MasterNonDestruction.lean)
+proves `universal_non_destruction : NonDestruction`. This is a conjunction of
+quantified statements. Each field retains the original hypotheses via
+`type_of%`. The package checks its transitive dependencies and prints its
+axioms. It does **not** prove unconditional safety of the Linux binary.
+
+* The byte projection covers pre-existing target or slot bytes. An installation
+  window starts at the patch PC, after any retained landing instructions,
+  or five bytes earlier for a caller-owned hotpatch pad. The window includes
+  that pad. The footprint proof covers both a completed write and recovery
+  after a write, at every 64-bit address outside a nonwrapping window.
+  The extracted backup, landing, page-minimality and boundary results are
+  separate fields. The projection assumes that the FFI writes the planned
+  window. New allocations, output handles, TLS, stack spills and access
+  permissions are separate effects. The trampoline page transition system
+  proves write exclusion while executable. Live target pages can be RWX.
+* The entry, frame, fast-path and resume results retain their ABI, fetch,
+  stack, relocation and callback conditions. A null leave at reservation
+  keeps the original link. Downgrading an already reserved probe still
+  drains the saved link. Nonlocal exits across pending probes or callbacks
+  are unsupported. The shadow-stack policy rejects a non-null leave when
+  the feature is active. The kernel query and consistency across threads
+  remain caller and platform obligations.
+* A rejected plan or first permission denial causes no target or GOT
+  write. The registry cannot plan a duplicate occupied key. Canonical
+  relocation rejects a changed emitted prefix. A negative return code
+  alone cannot prove memory equality. For example, successful pointer
+  exchange followed by failed RELRO restoration leaves the new pointer
+  installed. Inline attach can likewise return a recovery handle.
+* Validity of arbitrary machine code does not follow from length decoding.
+  The scope excludes a blanket claim that all malformed data, invalid
+  encodings or hostile loader pointers are rejected. The extracted parsers
+  operate on supplied slices and the raw loader must construct valid slices.
+
+## Publication, instruction fetch and nesting
+
+[WeakMemory](../verification/InlineHookCore/Verification/WeakMemory.lean)
+quantifies over an arbitrary event type with natural-number thread IDs.
+The RC11 fragment includes program order, reads-from, per-location write
+order, release/acquire synchronization, transitive happens-before,
+extended coherence, no thin air and RMW indivisibility. The Arm fragment
+uses external observation, STLR, LDAR and DMB ISH barrier order. These
+are the restrictions used in the proofs. They omit the full SC order,
+mixed sizes, speculative hardware execution and a compiler mapping.
+
+Publication rules out stale reads of initialized immutable metadata when
+the reader acquires the publishing release. The switch theorem handles
+whole values from release stores to enabled or leave. The return proof
+uses the callback observed at the acquire, including null, and keeps
+the owner and link through arbitrary control histories. Quiescence,
+serialized cold operations, no counter wrap, callback lifetime and
+balanced, normally returning signal handlers remain required. Fork
+copies just the surviving thread's TLS. The stack proof preserves every
+reserved outer slot, including interruptions before a frame is filled.
+Only depths below 64 can increment the atomic counter. Index 63 ends at
+byte 592. Overflow leaves both the stack and the host link unchanged.
+
+A fetch edge carries a whole atomic window. The old/new theorem requires
+only two possible source writes at that window. The trampoline theorem
+uses a coherent fetch order from DC CVAU, DSB ISH, IC IVAU, DSB ISH and
+ISB on each line through branch publication to the following fetch.
+Propagation across a taken branch is an explicit platform assumption.
+Arm restricts the active site to an aligned NOP or B. Intel requires the
+documented eight-byte window or aligned two-byte hotpatch entry with
+previously unreachable padding. A data-atomic store alone does not prove
+atomic instruction fetch. A remote reader can still execute a prefetched
+old instruction before synchronization. See also the constructive
+`remote_without_sync` example in [Arm ordering](../verification/InlineHookCore/Verification/ArmMemoryModel.lean).
+
+## Public instruction rules
+
+[PublicRules](../verification/InlineHookCore/Isa/PublicRules.lean) embeds
+Apache-2.0 definitions from pinned x86lean and LNSym sources. CI checks
+32 excerpts against 16 source file digests in [the source check](../tests/public_isa.py).
+See [the license](../verification/Apache-2.0.txt) and [rebuild inputs](reproducibility.md).
+The adapters supply types, operands, flat memory, registers, flags and
+fault representation. These are part of the trusted boundary.
+[PublicIsaRefinement](../verification/InlineHookCore/Isa/PublicIsaRefinement.lean)
+compares state transitions on arbitrary operands and states in these domains.
+Step composition requires a successful local decode to the compared operation.
+
+| Domain | Compared semantics | Conditions |
+| --- | --- | --- |
+| Intel control | Jcc, direct, register and RIP-indirect JMP/CALL, RET, NOP | Canonical targets, normalized offsets, near RET without extra pop |
+| Intel data | 64-bit register and immediate MOV, RIP MOV and LEA, register PUSH/POP, ADD/SUB immediate and arithmetic flags | Ordinary mapped memory, register-width operands |
+| Arm control | B/BL, B.cond, RET, NOP | RET uses a general register below 31 |
+| Arm data | MOV via ORR, MOVZ/MOVK, ADD/SUB SP, ADR/ADRP, LDR/STR and LDP/STP | 64-bit data, aligned SP, normalized offsets, no writeback, legal register combinations |
+
+The pinned LNSym register-branch rule explicitly returns an error for BR
+(`br_gap`). The local interpreter follows its register target. Extension
+boundaries include XSAVE64/XRSTOR64 masks and layout, FS-based TLS,
+ENDBR64 and CET enforcement, PACIASP/AUTIASP keys and authentication,
+BTI landing enforcement and DC CVAU/IC IVAU/ISB effects. The local proofs
+treat save state as opaque, assume suitable TLS and landing behavior,
+and separate cache ordering from the instruction interpreter. There is
+no whole-ISA equivalence claim for either upstream package.
+
+### Intel length and relocation audit
+
+| Rust path | Treatment and remaining limits |
+| --- | --- |
+| Prefixes | Repeated REX and legacy operand/address, segment, lock and repeat prefixes affect length. The local step handles selected combinations only. The length parser does not enforce every legal prefix combination. |
+| Map 0 | The allowlist spans ALU, immediate groups, MOV, LEA, stack, string, flag, shift and control instructions. The interpreter covers a subset. FF /2 and /4 register operands use the register target. FF /2 pushes the relocated link. |
+| 0F, 0F38, 0F3A | The Rust tables include system, conditional, bit, scalar and vector operations. Only the explicitly decoded operations have local step semantics. |
+| VEX2, VEX3, EVEX | Rust checks map and selected field restrictions. C5 F8 77 and C5 FC 77 clear the specified upper or full vector fields in the standard extended state. General SIMD and system behavior remains outside the proof. |
+| ModRM, SIB and displacements | RIP-relative references require target reconstruction. EIP-relative forms with address override are rejected. The paired proof requires matching decodes and a boundary map for internal control transfers. |
+| Emission and validation | Short branches expand, matching relative classes are re-decoded and the canonical emitted prefix is checked. This does not establish complete decoder agreement. |
+
+`stack_sub_decode` and `vzeroupper_decode` cover the previously missing
+48 83 EC 20 and C5 F8 77 forms with arbitrary trailing bytes. The
+`verbatim` theorem proves whole-state equality except RIP for arbitrary
+ready states and copies classified by `plainCopy`. The Rust relative
+classification alone is insufficient. In 90 90 90 FF D0 the last two bytes
+are CALL RAX. They are copied unchanged, yet the return word differs
+when the instruction moves. See `copied_call_differs`. A program can
+observe this word. A complete extraction-to-ISA refinement for all
+accepted streams remains open. For instance, the length parser also accepts
+F0 90 despite the illegal lock prefix on NOP.
+
+## Execution checks
 
 The differential suite runs 119 linked x86-64 programs (5,962 steps)
 and 147 AArch64 programs (10,113 steps). Each comparison checks one
@@ -48,7 +169,7 @@ inputs are checked at the byte-window boundary. Verbatim copying does
 not imply that an arbitrary AArch64 word is architecturally valid.
 These are finite test counts, with no universal rejection claim.
 
-The separate Miri job uses nightly-2026-11-25 for the core tests including
+Miri is a concrete Rust UB check. It uses nightly-2026-11-25 for the core tests including
 atomic return-stack operations. It scales down generated corpora and keeps
 the exhaustive retention schedules. The external decoder and host tools
 remain in stable CI. A full Miri run reported a Stacked Borrows violation
@@ -433,14 +554,3 @@ Stable Rust 1.98.1 emits inline LSE instructions with `+lse`. The release
 check rejects `getauxval` and out-of-line atomic calls in the integer path.
 There is no unwind bridge through generated code or pending returns.
 See the [caller contract](bpftime-integration.md).
-
-## Concurrent publication and drain
-
-The CI job builds GenMC 0.16.1 and runs `tests/genmc_hook.c` under RC11.
-One controller publishes a heap site through a release store and a GOT
-compare-exchange. Two callers can overlap upgrade, downgrade and toggles.
-The controller also parks a return at depth 63, checks overflow rollback
-and drains after downgrade. Threads must join before reclamation.
-The check covers the C11 translation, one slot and these finite histories.
-It assumes caller-provided quiescence. It does not check instruction patch
-visibility, asynchronous signals or arbitrary Rust executions.

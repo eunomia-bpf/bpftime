@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.MasterNonDestruction
 import InlineHookCore.Verification.Loaded
 import InlineHookCore.Verification.Registry
 import InlineHookCore.Isa.EndToEnd
@@ -22,6 +23,8 @@ import InlineHookCore.Verification.Retention
 import InlineHookCore.Extraction.FunsExternal_Template
 import InlineHookCore.Extraction.TypesExternal_Template
 import Lean
+
+#print axioms universal_non_destruction
 
 open Lean in
 run_cmd do

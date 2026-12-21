@@ -61,6 +61,9 @@ inductive Op where
   | imm (r : Reg) (v : Addr)
   | mov (d r : Reg)
   | adjust (n : Addr)
+  | arith (sub : Bool) (dst : Reg) (imm : Addr)
+  | vzero (all : Bool)
+  | indirectReg (link : Bool) (r : Reg)
   | jump (call indirect : Bool) (disp : Addr)
   | jcc (c : Nat) (disp : Addr)
   | rip (opc : Nat) (r : Reg) (disp : Addr) (wide : Bool)
@@ -138,7 +141,22 @@ def decode (b : Bytes) : Nat × Op :=
     let disp := d >= 64
     (if disp then 5 else 4,.movaps (c == 40) (Fin.ofNat 16 (d / 8 % 8))
       (if disp then (b 4).signExtend 64 else 0))
+  else if wide && (op == 0x81 || op == 0x83) && m >= 192 &&
+      (m / 8 % 8 == 0 || m / 8 % 8 == 5) then
+    (if op == 0x83 then 4 else 7, .arith (m / 8 % 8 == 5) rm
+      (if op == 0x83 then (b 3).signExtend 64 else dword b 3))
+  else if a == 0xc5 && (c == 0xf8 || c == 0xfc) && d == 0x77 then (3,.vzero (c == 0xfc))
+  else if op == 0xff && m >= 192 && (m / 8 % 8 == 2 || m / 8 % 8 == 4) then
+    (i+2,.indirectReg (m / 8 % 8 == 2) rm)
+  else if wide && op == 0x8b && m >= 192 then (3,.mov r rm)
   else (0,.invalid)
+
+-- Standard XSAVE layout for XMM0..15, YMM_Hi128 and ZMM_Hi256.
+def clearVectors (v : BitVec 21504) (all : Bool) : BitVec 21504 :=
+  let clear := fun (x : BitVec 21504) (start count : Nat) =>
+    x &&& ~~~((((1 : BitVec 21504) <<< (8*count)) - 1) <<< (8*start))
+  let u := clear (clear v 576 256) 1152 512
+  if all then clear u 160 256 else u
 
 def execute (s : State) (op : Op) (next : Addr) : State :=
   let t := {s with rip := next}
@@ -155,6 +173,14 @@ def execute (s : State) (op : Op) (next : Addr) : State :=
   | .imm r v => put t r v
   | .mov d r => put t d (s.gpr r)
   | .adjust n => put t 4 (sp+n)
+  | .arith sub dst imm =>
+    let x := s.gpr dst
+    let v := if sub then x-imm else x+imm
+    put {t with rflags := flags s.rflags x imm v 64 sub false} dst v
+  | .vzero all => {t with xsave_state := clearVectors s.xsave_state all}
+  | .indirectReg link r =>
+    let u := {t with rip := s.gpr r}
+    if link then push u next else u
   | .jump call indirect d =>
     let dest := if indirect then data (next+d) else next+d
     let u := {t with rip := dest}
@@ -250,4 +276,22 @@ theorem rip_equivalence (s : State) (src dst d e : Addr) (opcode : Nat) (r : Reg
   split <;> try rfl
   split <;> rfl
 
+theorem stack_sub_decode (b : Bytes)
+    (a : b 0 = 0x48) (c : b 1 = 0x83) (d : b 2 = 0xec) :
+    decode b = (4, .arith true 4 ((b 3).signExtend 64)) := by
+  unfold decode
+  simp [a,c,d] <;>
+    rfl
+
+theorem vzeroupper_decode (b : Bytes)
+    (a : b 0 = 0xc5) (c : b 1 = 0xf8) (d : b 2 = 0x77) :
+    decode b = (3,.vzero false) := by
+  unfold decode
+  simp [a,c,d] <;>
+    rfl
+
+theorem indirect_call_link (s : State) (r : Reg) (next : Addr) :
+    let t := execute s (.indirectReg true r) next
+    t.rip = s.gpr r ∧ read t.mem (t.gpr 4) 8 = next := by
+  exact ⟨rfl,roundtrip _ _ _⟩
 end X86_64

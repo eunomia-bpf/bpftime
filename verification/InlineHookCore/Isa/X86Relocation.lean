@@ -414,7 +414,7 @@ def rebaseOp (a z : Addr) (boundary : Addr → Addr) : Op → Op
   | op => op
 
 def sequential : Op → Bool
-  | .jump .. | .jcc .. | .ret .. | .jump11 | .transfer | .invalid
+  | .indirectReg .. | .jump .. | .jcc .. | .ret .. | .jump11 | .transfer | .invalid
   | .stosq | .movaps .. => false
   | _ => true
 
@@ -427,7 +427,7 @@ theorem sequential_effect (s : State) (old a z : Addr) (op : Op)
     (boundary : Addr → Addr) (ok : sequential op) :
     SeqEffect s (execute s (rebaseOp a z boundary op) z) (execute (withIP s old) op a) a z := by
   cases op
-  case jump | jcc | ret | jump11 | transfer | invalid | stosq | movaps => cases ok
+  case indirectReg | jump | jcc | ret | jump11 | transfer | invalid | stosq | movaps => cases ok
   all_goals unfold SeqEffect
   case save restore => cases restore <;> exact ⟨rfl,rfl,rfl,rfl⟩
   case rip oc r d w =>

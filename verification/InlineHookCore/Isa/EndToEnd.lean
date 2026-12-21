@@ -1001,7 +1001,7 @@ section Arm
 open AArch64 AArch64Dispatcher
 
 def armSequential : Op → Bool
-  | .pair .. | .single .. | .adjust .. | .mov .. | .fromSP .. | .sys ..
+  | .pair .. | .single .. | .adjust .. | .mov .. | .moveWide .. | .fromSP .. | .sys ..
   | .tlsLoad .. | .tlsAdd | .hint | .pac => true
   | _ => false
 
