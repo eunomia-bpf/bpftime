@@ -513,6 +513,7 @@ impl crate::ffi::StackBounds {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
     addr >= base && size <= len && addr - base <= len - size
 }

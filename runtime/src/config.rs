@@ -73,6 +73,11 @@ pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
     c.go_seccomp = present(c"BPFTIME_GO_SECCOMP");
 }
 pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {
+    let tp = if cfg!(target_arch = "x86_64") {
+        0x14d0
+    } else {
+        0x8c0
+    };
     let mut c = RuntimeConfig {
         probe_read_window_bytes: 512,
         probe_read_lookbehind_bytes: 64,
@@ -95,6 +100,8 @@ pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {
         async_tail_call_rules: [0; 256],
         async_tail_call_queue_size: 128,
         async_tail_call_stack_size: 16384,
+        // Standalone fallback. Unknown pid and tgid lie outside the image.
+        task_offsets: 0xffff_ffff_0000_1000 | (tp << 16),
     };
     copy(&mut c.vm_name, vm);
     copy(&mut c.logger_output_path, log);

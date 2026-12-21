@@ -65,6 +65,7 @@ record!(RuntimeConfig {
     async_tail_call_rules: [c_char; 256],
     async_tail_call_queue_size: u32,
     async_tail_call_stack_size: u32,
+    task_offsets: u64,
 });
 
 // Consume each value before the next getenv. As in C, callers must keep
@@ -299,10 +300,6 @@ pub(crate) mod procfs {
     extern "C" {
         pub(super) fn __errno_location() -> *const i32;
     }
-    pub(crate) unsafe fn probe_pid() -> i32 {
-        return_if!(FORK_STATUS == 0, CACHED_PID);
-        getpid()
-    }
     pub(super) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         const X86: bool = cfg!(target_arch = "x86_64");
@@ -496,7 +493,7 @@ unsafe fn probe_window(window: *mut ProbeWindow, dst: usize, src: usize, size: u
         let end = behind + size;
         let local = [[base, behind], [dst, size], [base + end, buf.len() - end]];
         let remote = [src - behind, buf.len()];
-        let got = transfer(procfs::probe_pid(), &local, remote, false);
+        let got = transfer((local_identity() >> 32) as i32, &local, remote, false);
         if got >= end {
             copy_nonoverlapping(dst as *const u8, (base + behind) as *mut u8, size);
         }
@@ -522,13 +519,11 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, exact: bool, checked
         |addr, buf| {
             let to = buf.as_mut_ptr() as usize;
             if synthetic(src) {
-                // The adjacent task and stack are separate objects.
-                !(src < sys::task::STACK && addr >= sys::task::STACK)
-                    && synthetic_read(to, buf.len(), addr, false) == 0
+                synthetic_read(to, buf.len(), addr, false) == 0
             } else if exact {
                 probe_copy(0, to, addr, buf.len(), false) == 0
             } else {
-                probe(to, buf.len(), addr, false) == 0
+                probe(to, buf.len(), addr) == 0
             }
         },
         |i, buf| {
@@ -728,20 +723,9 @@ unsafe fn cold_identity(t: *mut HelperTls) -> u64 {
 }
 #[no_mangle]
 pub extern "C" fn bpftime_get_current_task_tpbase_offset() -> i64 {
-    sys::task::prepare();
     sys::task::tp_offset()
 }
 export!(unsafe fn bpftime_get_current_task(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => sys::task::current());
-
-// Only helper 35 returns an opaque kernel address. Native callers and
-// helper 158 may load fields directly from the mapped task.
-unsafe extern "C" fn current_task_addr(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    if sys::task::current() == 0 {
-        0
-    } else {
-        sys::task::TASK as u64
-    }
-}
 
 // Publish a basename inside BSS once per image. The base itself means
 // "initializing": concurrent callers use their own stack without waiting.
@@ -818,28 +802,17 @@ fn synthetic(src: usize) -> bool {
 
 #[inline(never)]
 unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64 {
-    use sys::task::{tp_offset, SIZE, STACK, TASK};
-    if dst < 4096 || synthetic(dst) {
-        return -EFAULT;
-    }
-    let mut stub;
-    let task = (*sys::helpers::local()).task.load(Acquire);
-    let data = if helpers::contains(TASK, SIZE, src, n) && !task.is_null() {
-        task.add(src - TASK).cast_const()
-    } else if helpers::contains(STACK, SIZE, src, n) {
-        // Never written. Keep the zero source in BSS for checked native copies.
-        static mut ZERO: [u8; SIZE] = [0; SIZE];
-        (&raw const ZERO).cast()
-    } else if let Some((offset, bytes)) = algorithms::tp_stub(src, tp_offset() as u32) {
-        if n > algorithms::STUB_SIZE - offset {
-            return -EFAULT;
-        }
-        stub = [0u8; algorithms::STUB_SIZE];
-        stub[..8].copy_from_slice(&bytes);
-        stub.as_ptr().add(offset)
-    } else {
-        return -EFAULT;
-    };
+    let (offset, bytes) = some_or_return!(
+        algorithms::tp_stub(src, sys::task::tp_offset() as u32),
+        -EFAULT
+    );
+    return_if!(
+        dst < 4096 || synthetic(dst) || n > algorithms::STUB_SIZE - offset,
+        -EFAULT
+    );
+    let mut stub = [0u8; algorithms::STUB_SIZE];
+    stub[..8].copy_from_slice(&bytes);
+    let data = stub.as_ptr().add(offset);
     if checked {
         return probe_copy(0, dst, data as usize, n, false);
     }
@@ -850,7 +823,7 @@ unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64
 fn checked_read() -> bool {
     !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
 }
-unsafe fn probe(dst: usize, n: usize, src: usize, _task: bool) -> i64 {
+unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     return_if!(n == 0, 0);
     return_if!(
         !valid_buffer(dst as u64, n as u64) || !valid_buffer(src as u64, n as u64),
@@ -859,11 +832,17 @@ unsafe fn probe(dst: usize, n: usize, src: usize, _task: bool) -> i64 {
     if synthetic(src) {
         return synthetic_read(dst, n, src, check_destination());
     }
+    // Mapped task and stack bytes stay local even during remote replay.
+    #[cfg(target_os = "linux")]
+    if sys::task::contains(src, n) {
+        return_if!(check_destination(), probe_copy(0, dst, src, n, false));
+        copy(src as *const u8, dst as *mut u8, n);
+        return 0;
+    }
     #[cfg(target_os = "linux")]
     let (pid, src) = {
         let t = tls();
         match sample() {
-            Some(_) if _task && sys::task::contains(src, n) => (0, src),
             Some(s) if s.pid > 0 => {
                 if !s.stack_data.is_null() && helpers::contains(s.stack_rsp, s.stack_len, src, n) {
                     (0, s.stack_data as usize + (src - s.stack_rsp))
@@ -886,7 +865,7 @@ unsafe fn probe(dst: usize, n: usize, src: usize, _task: bool) -> i64 {
     copy(src as *const u8, dst as *mut u8, n);
     0
 }
-export!(unsafe fn bpftime_probe_read(dst: usize, n: isize, src: usize, _: u64, _: u64) -> i64 => probe(dst, n as usize, src, true));
+export!(unsafe fn bpftime_probe_read(dst: usize, n: isize, src: usize, _: u64, _: u64) -> i64 => probe(dst, n as usize, src));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_probe_write_user(
     dst: usize,
@@ -1069,7 +1048,7 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(get_current_cgroup_id, procfs::bpftime_get_current_cgroup_id),
         entry!(get_ns_current_pid_tgid, bpftime_get_ns_current_pid_tgid),
         entry!(get_current_uid_gid, bpf_get_current_uid_gid),
-        entry!(get_current_task, current_task_addr),
+        entry!(get_current_task, bpftime_get_current_task),
         entry!(get_current_task_btf, bpftime_get_current_task),
         entry!(get_current_comm, bpftime_get_current_comm),
         entry!(override_return, override_value),
@@ -1109,10 +1088,7 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(1000, __ebpf_call_ufunc_dispatcher),
     ];
     match group {
-        1 => {
-            sys::task::prepare();
-            KERNEL
-        }
+        1 => KERNEL,
         2 => MAPS,
         3 => UFUNC,
         _ => &[],
@@ -1886,7 +1862,6 @@ pub extern "C" fn bpftime_vcpu_override_leave(cpu: i32, leased: bool) {
 mod synthetic_tests {
     use super::*;
     use algorithms::{FSBASE, TLS_SET};
-    use sys::task::{STACK, TASK};
 
     #[test]
     fn stub_reads_are_bounded_and_leave_errno_unchanged() {
@@ -1923,10 +1898,13 @@ mod synthetic_tests {
             assert_eq!(bpftime_probe_write_user(FSBASE, dst, 1, 0, 0), -EFAULT);
             assert_eq!(read(-1, FSBASE), -EFAULT);
             assert_eq!(read(8, usize::MAX - 2), -EFAULT);
-            assert_eq!(bpftime_probe_read(0, 1, TASK, 0, 0), -EFAULT);
+            assert_eq!(bpftime_probe_read(0, 1, FSBASE, 0, 0), -EFAULT);
             if checked_read() {
                 assert_eq!(bpftime_probe_read(0x10000, 1, FSBASE, 0, 0), -EFAULT);
-                assert_eq!(bpf_probe_read_str(0x10000, 1, STACK as u64, 0, 0), -EFAULT);
+                assert_eq!(
+                    bpf_probe_read_str(0x10000, 1, TLS_SET as u64, 0, 0),
+                    -EFAULT
+                );
                 assert_eq!(read(1, 1), -EFAULT);
             }
             assert_eq!(err.read(), before);
@@ -2429,7 +2407,6 @@ record!(AsyncFrame {
     ctx_buf: [u8; 320],
 });
 unsafe extern "C" fn after_fork() {
-    CACHED_PID = getpid();
     sys::task::after_fork();
     if let Some(k) = kernel() {
         (k.after_fork)();
@@ -2460,7 +2437,6 @@ struct KernelHooks {
     next: unsafe extern "C" fn(i32, Ptr, *const u8, *mut u8) -> i32,
     output: unsafe extern "C" fn(Ptr, *const u8, usize) -> i64,
     run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    layout: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64, *mut i64) -> bool,
     after_fork: unsafe extern "C" fn(),
 }
 unsafe fn kernel() -> Option<&'static KernelHooks> {
@@ -2480,14 +2456,6 @@ pub unsafe extern "C" fn bpftime_shared_perf_event_output(
 pub(crate) unsafe fn kernel_run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
     kernel().map_or(-sys::ENOTSUP, |k| (k.run)(fd, ctx, len, out))
 }
-pub(crate) unsafe fn kernel_layout(
-    stack: *mut i64,
-    tp: *mut i64,
-    pid: *mut i64,
-    tgid: *mut i64,
-) -> bool {
-    kernel().is_some_and(|k| (k.layout)(stack, tp, pid, tgid))
-}
 unsafe extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
     segment::bounds(addr, n)
 }
@@ -2501,12 +2469,10 @@ unsafe extern "C" fn startup() {
     extern "C" {
         fn pthread_atfork(a: usize, b: usize, c: unsafe extern "C" fn()) -> i32;
     }
-    CACHED_PID = getpid();
     defaults();
     sys::task::init();
     FORK_STATUS = pthread_atfork(0, 0, after_fork);
 }
-static mut CACHED_PID: i32 = 0;
 export!(unsafe fn bpftime_tls_state() -> *mut HelperTls => tls());
 export!(unsafe fn bpftime_capacity() -> usize => segment::table().len());
 export!(unsafe fn bpftime_in_shm(p: Ptr) -> bool => p.cast() != segment::base() && segment::bounds(p as u64, 1));

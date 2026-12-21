@@ -22,67 +22,88 @@ unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
     assert_eq!(munmap(p, (count + 2) * n), 0);
 }
 
+#[test]
+fn full_task_pool_reuses_the_exiting_threads_slot() {
+    if !sys::task::SUPPORTED {
+        return;
+    }
+    isolated(|| {
+        let task = || unsafe { sys::task::current() };
+        thread::scope(|scope| {
+            let (ready, images) = std::sync::mpsc::channel();
+            let mut owners = core::array::from_fn::<_, 32, _>(|_| {
+                let (exit, wait) = std::sync::mpsc::channel::<()>();
+                let ready = ready.clone();
+                let worker = scope.spawn(move || {
+                    let image = task();
+                    ready.send(image).unwrap();
+                    drop(ready);
+                    let _ = wait.recv();
+                    image
+                });
+                (exit, worker)
+            })
+            .into_iter();
+            drop(ready);
+            for _ in 0..32 {
+                assert_ne!(images.recv().unwrap(), 0);
+            }
+            for _ in 0..128 {
+                assert_eq!(task(), 0);
+            }
+            let (exit, worker) = owners.next().unwrap();
+            drop(exit);
+            let released = worker.join().unwrap();
+            assert_eq!(task(), released);
+        });
+    });
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
 fn task_helpers_share_only_the_calling_threads_storage() {
-    use sys::task::{SIZE, STACK, TASK};
-    isolated(|| unsafe {
-        // Native fixtures register the host BTF layout. Without them the
-        // synthetic stack field uses the fallback offset.
-        let (mut stack, mut tp, mut pid, mut tgid) = (-1, -1, -1, -1);
-        kernel_layout(&mut stack, &mut tp, &mut pid, &mut tgid);
-        let stack = usize::try_from(stack)
-            .ok()
-            .filter(|&n| n <= SIZE - 8)
-            .unwrap_or(4096);
-        sys::task::prepare();
+    shared(|| unsafe {
+        (*bpftime_config()).task_offsets = 40 << 48 | 32 << 32 | 24 << 16 | 16;
+        let call = |id| {
+            let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
+            let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64 = core::mem::transmute(f);
+            f(0, 0, 0, 0, 0) as usize
+        };
+        let word = |addr| {
+            let mut v = u64::MAX;
+            assert_eq!(read(&raw mut v as usize, addr, 8), 0);
+            v
+        };
         let check = || {
-            assert_eq!(current_task_addr(0, 0, 0, 0, 0), TASK as u64);
-            let base = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
+            let base = call(35);
             assert_ne!(base, 0);
-            assert!(sys::task::contains(base, SIZE));
-            for (pos, value) in [
-                (sys::task::tp_offset() as usize, sys::task::tp() as usize),
-                (stack, STACK),
-            ] {
-                assert!(pos <= SIZE - 8);
-                for src in [TASK + pos, base + pos] {
-                    let mut word = !value;
-                    assert_eq!(read(&raw mut word as usize, src, 8), 0);
-                    assert_eq!(word, value);
-                }
-            }
+            assert_eq!(call(158), base);
+            assert!(sys::task::contains(base, sys::task::SIZE));
+            assert_eq!(word(base + 24), sys::task::tp());
+            assert_eq!(word(base + 32), identity() as u32 as u64);
+            assert_eq!(word(base + 40), identity() >> 32);
+            let stack = word(base + 16) as usize;
+            assert_eq!(stack, base + sys::task::SIZE);
+            assert_eq!(*((stack + 4096) as *const u64), 0);
+            assert_eq!(word(stack + sys::task::SIZE - 8), 0);
             base
         };
         let base = check();
-        std::thread::scope(|s| {
+        let tid = word(base + 32);
+        thread::scope(|s| {
             s.spawn(|| {
-                let mut byte = 0u8;
-                assert_eq!(
-                    bpftime_probe_read(&raw mut byte as usize, 1, TASK, 0, 0),
-                    -EFAULT
-                );
                 assert_ne!(base, check());
+                assert_eq!(word(base + 32), tid);
             });
         });
-        assert_eq!(bpftime_get_current_task(0, 0, 0, 0, 0) as usize, base);
-        let mut buf = [0xab_u8; 8];
-        let dst = buf.as_mut_ptr() as usize;
-        for end in [STACK, STACK + SIZE] {
-            assert_eq!(bpftime_probe_read(dst, 8, end - 7, 0, 0), -EFAULT);
-            assert_eq!(bpftime_probe_read(dst, 8, end - 8, 0, 0), 0);
-            assert_eq!(buf, [0; 8]);
-        }
-        assert_eq!(write(base + SIZE - 3, b"abc".as_ptr() as usize, 3), 0);
-        let read = |n| bpf_probe_read_str(dst, n, (STACK - 3) as u64, 0, 0);
-        assert_eq!(read(3), 3);
-        assert_eq!(&buf[..3], b"ab\0");
-        assert_eq!(read(8), -EFAULT);
-        assert_eq!(buf, [0; 8]);
-        assert_eq!(bpf_probe_read_str(dst, 8, STACK as u64, 0, 0), 1);
+        child(|| check() == call(35) && word(call(35) + 32) != tid);
+        // A partial final field must never spill into the mapped stack.
+        (*bpftime_config()).task_offsets = 0xffff_ffff_0018_fffc;
+        assert_eq!(call(35), base);
+        assert_eq!(word(base + sys::task::SIZE - 4), 0);
     });
 }
 
