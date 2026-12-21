@@ -8,11 +8,13 @@ typedef long (*operation)(long);
 extern long probe(long);
 /* Isolate the target from executing test and library code, including static links. */
 __asm__(".section __TEXT,__ihprobe,regular,pure_instructions\n"
-        ".p2align 14\n.globl _probe\n_probe:\n"
 #ifdef __arm64__
+        ".p2align 14\n.globl _probe\n_probe:\n"
         "nop\nadd x0,x0,#5\nret\n"
 #else
+        ".p2align 12\n.globl _probe\n_probe:\n"
         ".byte 0x0f,0x1f,0x84,0,0,0,0,0\nleaq 5(%rdi),%rax\nretq\n"
+        ".globl _call_window\n_call_window:\n.byte 0xff,0xd0,0x90,0x90,0x90\n"
 #endif
         ".space 16384\n.text\n");
 static long twice(long x) { return 2*x; }
@@ -45,6 +47,12 @@ int main(void) {
     ih_options o = {.entry = entry, .user = probe, .flags = IH_QUIESCENT | IH_FAST_ABI | IH_INT_ONLY};
     ih_site *s = NULL;
     assert(ih_attach(probe, &o, &s) == -22 && !s);
+#ifdef __x86_64__
+    extern const unsigned char call_window[];
+    o.flags = IH_QUIESCENT;
+    assert(ih_attach((void *)call_window, &o, &s) == -95 && !s);
+    assert(!memcmp(call_window, "\xff\xd0\x90\x90\x90", 5));
+#endif
     void *slot = probe;
     void **found = &slot;
     assert(ih_got_find("", "probe", &found) == -95 && !found);

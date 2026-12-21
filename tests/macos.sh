@@ -9,6 +9,8 @@ expected=$(grep -o 'ih_[a-z_]*' ffi/exports.map | LC_ALL=C sort)
 exports=$(nm -gUj "$lib.dylib" | sed 's/^_//' | LC_ALL=C sort)
 printf '%s\n' "$exports"
 test "$exports" = "$expected"
+archive=$(nm -gmU "$lib.a" | awk '/ external _ih_/ && !/private external/ {sub(/^_/, "", $NF); print $NF}' | LC_ALL=C sort)
+test "$archive" = "$expected"
 for ext in dylib a; do
     echo "Testing $arch $ext"
     clang -arch "$arch" -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/macos_test.c \

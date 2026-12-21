@@ -54,6 +54,18 @@ these transitions are outside the tested configuration. Mach-O thread-local
 storage may allocate on first access. Avoid callbacks during loader or
 thread initialization.
 
+[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/bpftime-inline-hook/actions/runs/50787870241/job/156730394882)
+ran the arm64 tests natively and the x86-64 binaries under Rosetta on
+Apple Silicon. Both link modes passed full, fast and integer callbacks,
+leave changes, overrides, thread-local returns, detach, enable, reclamation,
+slot hooks, pointer exchange and negative cases. Each dylib exported eight
+C functions and linked only to `/usr/lib/libSystem.B.dylib`.
+
+On arm64, quiescent text updates passed. The runner denied live text
+writes (`-13`), leaving the original bytes and behavior intact. Live slot
+hooks succeeded. The translated Intel binary also passed live text patch
+and restore. This run provides no physical Intel Mac measurement.
+
 ### Linux embedding
 
 With this checkout under `third_party/bpftime-inline-hook`, link the static
