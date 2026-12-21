@@ -9,7 +9,7 @@ add_library(bpftime_vm STATIC ${vm_object})
 set_target_properties(bpftime_vm PROPERTIES LINKER_LANGUAGE C
   ADDITIONAL_CLEAN_FILES "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
 target_include_directories(bpftime_vm PUBLIC include)
-target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat)
+target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat ${rust_profile})
 foreach(backend IN ITEMS ubpf llvm)
   if(TARGET bpftime_${backend}_vm)
     list(APPEND vm_features --features ${backend})
