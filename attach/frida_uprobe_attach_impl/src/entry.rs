@@ -64,40 +64,18 @@ extern "C" {
     pub(super) fn _frida_g_object_unref(object: Ptr);
 }
 
-// Stable no_std has no extern thread-local statics. Use the same TLS
-// relocations as the host callbacks (initial-exec on ELF, TLV on Darwin).
-#[repr(C)]
-struct Active {
-    cpu: *const u64,
-    next: Node,
-}
-
 #[cfg(target_os = "linux")]
-global_asm!(
-    ".hidden frida_init, frida_destroy, convert_gum_cpu_context_to_pt_regs",
-    ".pushsection .tbss,\"awT\",@nobits",
-    ".balign 8",
-    ".type bpftime_frida_active, @tls_object",
-    "bpftime_frida_active: .zero 16",
-    ".popsection",
-);
+global_asm!(".hidden frida_init, frida_destroy, convert_gum_cpu_context_to_pt_regs");
 
 #[cfg(target_os = "macos")]
-global_asm!(
-    ".private_extern _frida_init, _frida_destroy, _convert_gum_cpu_context_to_pt_regs",
-    ".tbss _bpftime_frida_active$tlv$init, 16, 3",
-    ".section __DATA,__thread_vars,thread_local_variables",
-    "_bpftime_frida_active:",
-    ".quad __tlv_bootstrap, 0, _bpftime_frida_active$tlv$init",
-    ".text",
-);
+global_asm!(".private_extern _frida_init, _frida_destroy, _convert_gum_cpu_context_to_pt_regs");
 
 include!("../../src/callback.rs");
 
 #[no_mangle]
 pub(super) unsafe extern "C" fn frida_stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {
     let bt = (*m.cast::<Manager>()).tracer;
-    let cpu = (*tls!("bpftime_frida_active", Active)).cpu;
+    let cpu = (*bpftime_callback_state()).cpu_context;
     let mut array = ReturnAddresses::default();
     if !cpu.is_null() && !bt.is_null() {
         gum_backtracer_generate(bt, cpu, &mut array);
@@ -133,20 +111,22 @@ unsafe extern "C" fn convert_gum_cpu_context_to_pt_regs(cpu: *const u64, out: *m
 }
 
 unsafe extern "C" fn dispatch<const KIND: u32>(ctx: *mut Invocation, entry: Target) {
-    if KIND != OVERRIDE && !enter() {
-        return;
+    if let Some(state) = enter() {
+        invoke(ctx, entry, KIND, state);
+        (*state).depth = 0;
     }
+}
+
+unsafe fn invoke(ctx: *mut Invocation, entry: Target, kind: u32, state: *mut Callbacks) {
     let cpu = (*ctx).cpu;
     let mut regs = registers(cpu);
-    let active = tls!("bpftime_frida_active", Active);
-    (*active).cpu = if KIND == LEAVE { ptr::null() } else { cpu };
-    let ip = tls!("current_thread_attach_func_ip", usize);
-    let saved = *ip;
-    let (mut cb, addr) = probe::route(&*entry, KIND);
+    (*state).cpu_context = if kind == LEAVE { ptr::null() } else { cpu };
+    let saved = (*state).ip;
+    let (mut cb, addr) = probe::route(&*entry, kind);
     while !cb.is_null() {
         // A callback can detach any link, including itself. Reload from TLS.
-        (*active).next = (*cb).next.load(Acquire);
-        *ip = addr;
+        (*state).next_callback = (*cb).next.load(Acquire).cast();
+        (*state).ip = addr;
         let mut value = 0;
         let replace = (*cb).kind == 3;
         if ((*cb).run)(
@@ -157,18 +137,15 @@ unsafe extern "C" fn dispatch<const KIND: u32>(ctx: *mut Invocation, entry: Targ
         ) >= 0
             && replace
         {
-            let slot = tls!("curr_thread_override_return_callback", Override);
+            let slot = &raw mut (*state).override_cb;
             if let Some(f) = (*slot).set {
                 f((*slot).data, 0, value)
             }
         }
-        cb = (*active).next;
+        cb = (*state).next_callback.cast();
     }
-    *ip = saved;
-    (*active).cpu = ptr::null();
-    if KIND != OVERRIDE {
-        *tls!("current_thread_attach_callback_depth", u32) = 0;
-    }
+    (*state).ip = saved;
+    (*state).cpu_context = ptr::null();
 }
 
 unsafe extern "C" fn set_result(data: Ptr, _: u64, value: u64) {
@@ -177,17 +154,17 @@ unsafe extern "C" fn set_result(data: Ptr, _: u64, value: u64) {
 
 unsafe extern "C" fn override_handler() -> Ptr {
     let ctx = gum_interceptor_get_current_invocation();
-    if enter() {
+    if let Some(state) = enter() {
         let entry = gum_invocation_context_get_replacement_data(ctx);
         let mut result: Option<u64> = None;
-        let slot = tls!("curr_thread_override_return_callback", Override);
+        let slot = &raw mut (*state).override_cb;
         let saved = slot.replace(Override {
             set: Some(set_result),
             data: (&raw mut result).cast(),
         });
-        dispatch::<OVERRIDE>(ctx.cast(), entry);
+        invoke(ctx.cast(), entry, OVERRIDE, state);
         slot.write(saved);
-        *tls!("current_thread_attach_callback_depth", u32) = 0;
+        (*state).depth = 0;
         if let Some(value) = result {
             return value as Ptr;
         }
@@ -258,9 +235,9 @@ pub(super) unsafe fn arm(m: State, slot: *mut Target, addr: Ptr, kind: u32) -> i
 
 pub(super) unsafe fn release(cb: Node) {
     // A callback can detach the next link while dispatch is iterating.
-    let active = tls!("bpftime_frida_active", Active);
-    if (*active).next == cb {
-        (*active).next = (*cb).next.load(Acquire);
+    let state = bpftime_callback_state();
+    if (*state).next_callback == cb.cast() {
+        (*state).next_callback = (*cb).next.load(Acquire).cast();
     }
     if let Some(drop) = (*cb).destroy {
         drop((*cb).data)

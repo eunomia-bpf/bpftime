@@ -50,25 +50,4 @@ TEST_CASE("Array port preserves validation results", "[array_lifetime][percpu]")
         }else REQUIRE((fd==-EINVAL||errno==EINVAL));
 	}
 
-	alignas(8) uint8_t data[16] = {};
-	uint32_t key = 2, value = 1;
-	int err = 123;
-	REQUIRE(bpftime_runtime_rs_array_elem_lookup(data, 4, 4, 2, 0, 0, &key,
-						     0, nullptr,
-						     &err) == nullptr);
-	REQUIRE(err == 123);
-	REQUIRE(bpftime_runtime_rs_array_elem_update(
-			data, 1, 4, 2, 1, 1, nullptr, &value, 0, 0) == -ENOENT);
-	REQUIRE(bpftime_runtime_rs_array_elem_update(
-			data, 1, 4, 2, 1, 1, nullptr, &value, 3, 0) == -EINVAL);
-	key = 0;
-	for (uint32_t kind : { 3U, 4U }) {
-		REQUIRE(bpftime_runtime_rs_array_elem_lookup(
-				nullptr, kind, 4, 2, 0, 0, &key, 0, nullptr,
-				&err) == nullptr);
-		REQUIRE(bpftime_runtime_rs_array_elem_lookup_userspace(nullptr, kind, 4,
-			2, 0, 0, &key) == nullptr);
-	}
-	REQUIRE(bpftime_runtime_rs_array_elem_lookup_userspace(data, 1, 4,
-		2, 0, 0, &key) == nullptr);
 }

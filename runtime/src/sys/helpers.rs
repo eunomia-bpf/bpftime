@@ -1,21 +1,37 @@
 // SPDX-License-Identifier: MIT
+use super::{platform, task::Callbacks};
 use crate::ffi::HelperTls;
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
+use core::sync::atomic::AtomicPtr;
 
-// One initial-exec block for the helper state and execution lease.
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(".pushsection .tbss,\"awT\",%nobits",".balign 16",".hidden bpftime_tls",".global bpftime_tls",".type bpftime_tls,%tls_object","bpftime_tls:",".zero {size}",".popsection",size=const size_of::<Local>());
+// Always available, including in a signal or before the task key exists.
+// Only the optional 64 KiB image needs a reservation in .bss.
 #[repr(C)]
-pub struct Local {
+pub struct PerThread {
     pub helper: HelperTls,
-    pub execution: super::platform::Tls,
+    pub execution: platform::Tls,
+    pub callbacks: Callbacks,
+    pub task: AtomicPtr<u8>,
 }
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(
+    ".pushsection .tbss,\"awT\",%nobits",
+    ".balign 8",
+    ".hidden bpftime_tls",
+    ".global bpftime_tls",
+    ".type bpftime_tls,%tls_object",
+    "bpftime_tls:",
+    ".zero {size}",
+    ".size bpftime_tls, {size}",
+    ".popsection",
+    size = const size_of::<PerThread>()
+);
 #[inline(always)]
-pub unsafe fn local() -> *mut Local {
+pub(crate) unsafe fn local() -> *mut PerThread {
     #[cfg(target_os = "linux")]
     {
-        let p: *mut Local;
+        let p: *mut PerThread;
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov {0}, [rip + bpftime_tls@GOTTPOFF]", "add {0}, fs:[0]",out(reg)p,options(readonly,nostack));
         #[cfg(target_arch = "aarch64")]
@@ -33,10 +49,18 @@ pub unsafe fn local() -> *mut Local {
     }
 }
 #[cfg(target_os = "macos")]
-core::arch::global_asm!(".tbss _bpftime_tls_data, {size}, 4",".section __DATA,__thread_vars,thread_local_variables",".p2align 3","_bpftime_tls:",".quad __tlv_bootstrap, 0, _bpftime_tls_data",".text",size=const size_of::<Local>());
+core::arch::global_asm!(
+    ".tbss _bpftime_tls_data, {size}, 3",
+    ".section __DATA,__thread_vars,thread_local_variables",
+    ".p2align 3",
+    "_bpftime_tls:",
+    ".quad __tlv_bootstrap, 0, _bpftime_tls_data",
+    ".text",
+    size = const size_of::<PerThread>()
+);
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 core::arch::global_asm!(
-    ".globl _bpftime_local",
+    ".private_extern _bpftime_local",
     "_bpftime_local:",
     "adrp x0, _bpftime_tls@TLVPPAGE",
     "ldr x0, [x0, _bpftime_tls@TLVPPAGEOFF]",
@@ -45,22 +69,20 @@ core::arch::global_asm!(
 );
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 core::arch::global_asm!(
-    ".globl _bpftime_local",
+    ".private_extern _bpftime_local",
     "_bpftime_local:",
     "mov rdi, [rip+_bpftime_tls@TLVP]",
     "jmp [rdi]"
 );
 #[inline(always)]
 pub unsafe fn tls() -> *mut HelperTls {
-    local().cast()
+    &raw mut (*local()).helper
 }
 pub unsafe fn active() -> bool {
     crate::ffi::callback_active()
 }
-
 #[cfg(target_os = "linux")]
 const X86: bool = cfg!(target_arch = "x86_64");
-
 #[cfg(target_os = "linux")]
 pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
     let dir = (-100isize) as usize;
@@ -73,9 +95,7 @@ pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
     let mut st = [0u64; 18];
     let stat = if X86 { 262 } else { 79 };
     let rc = unsafe { at(stat, path, st.as_mut_ptr() as usize, 0) };
-    if rc != 0 {
-        return 0;
-    }
+    return_if!(rc != 0, 0);
     if let Some(d) = dev {
         *d = st[0]
     } else if st[if X86 { 3 } else { 2 }] & 0o170000 != 0o040000 {
@@ -107,11 +127,6 @@ pub extern "C" fn node() -> u64 {
     n as u64
 }
 #[cfg(target_os = "linux")]
-pub unsafe fn close(fd: i32) {
-    super::raw(if X86 { 3 } else { 57 }, [fd as usize, 0, 0, 0, 0, 0]);
-}
-
-#[cfg(target_os = "linux")]
 pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
     // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
     let readv = if X86 { 310 } else { 270 };
@@ -128,12 +143,12 @@ pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write
     );
     rc.max(0) as usize
 }
-
 #[inline(always)]
 pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: bool) -> i64 {
-    if dst == 0 || src == 0 || (write && pid != 0) {
-        return -crate::prog::helpers::algorithms::EFAULT;
-    }
+    return_if!(
+        dst == 0 || src == 0 || (write && pid != 0),
+        -crate::prog::helpers::algorithms::EFAULT
+    );
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -147,13 +162,12 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
             ) -> i32;
         }
         let mut copied = 0;
-        if mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) == 0
-            && copied == size
-        {
+        return_if!(
+            mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) == 0
+                && copied == size,
             0
-        } else {
-            -crate::prog::helpers::algorithms::EFAULT
-        }
+        );
+        -crate::prog::helpers::algorithms::EFAULT
     }
     #[cfg(target_os = "linux")]
     {
@@ -163,11 +177,11 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
             pid
         };
         let (local, remote) = if write { (src, dst) } else { (dst, src) };
-        if transfer(pid, &[[local, size]], [remote, size], write) == size {
+        return_if!(
+            transfer(pid, &[[local, size]], [remote, size], write) == size,
             0
-        } else {
-            -crate::prog::helpers::algorithms::EFAULT
-        }
+        );
+        -crate::prog::helpers::algorithms::EFAULT
     }
 }
 

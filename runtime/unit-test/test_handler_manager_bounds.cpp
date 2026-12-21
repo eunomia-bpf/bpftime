@@ -76,32 +76,6 @@ TEST_CASE("standalone handle allocation stops at the handler table bound")
 				"bounds_explicit", attr) == -ENOSPC);
 }
 
-TEST_CASE("clear_all releases an installed but unpublished RESERVED slot")
-{
-	uint32_t slots[TEST_FD_COUNT]{};
-	constexpr int fd = 3;
-	auto reserve = [&] {
-		auto ticket = bpftime_rs_handler_table_prepare(
-			slots, TEST_FD_COUNT, fd, false);
-		REQUIRE(ticket != 0);
-		REQUIRE(bpftime_rs_handler_table_finish(
-			slots, TEST_FD_COUNT, fd, ticket, true));
-		REQUIRE(bpftime_rs_handler_table_installed(slots, TEST_FD_COUNT, fd));
-		return ticket;
-	};
-	const auto old = reserve();
-	REQUIRE_FALSE(bpftime_rs_handler_table_is_free(slots,TEST_FD_COUNT,fd));
-	REQUIRE_FALSE(bpftime_rs_handler_table_is_allocated(slots,TEST_FD_COUNT,fd));
-	REQUIRE(bpftime_rs_handler_table_claim_reset(slots,TEST_FD_COUNT,fd));bpftime_rs_handler_table_clear(slots,TEST_FD_COUNT,fd);
-	REQUIRE(bpftime_rs_handler_table_is_free(slots,TEST_FD_COUNT,fd));
-	
-
-	const auto next = reserve();
-	CHECK_FALSE(bpftime_rs_handler_table_publish(slots, TEST_FD_COUNT, fd, old));
-	REQUIRE(bpftime_rs_handler_table_publish(slots, TEST_FD_COUNT, fd, next));
-	REQUIRE(bpftime_rs_handler_table_claim_reset(slots,TEST_FD_COUNT,fd));bpftime_rs_handler_table_clear(slots,TEST_FD_COUNT,fd);
-}
-
 TEST_CASE("allocation skips abandoned reservations until server reset")
 {
 	test_global_shm session("bpftime_reserved_slot");

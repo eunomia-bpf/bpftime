@@ -33,11 +33,8 @@ pub unsafe fn prog_id(fd: i32) -> Result<i32, i64> {
         ptr: info.as_mut_ptr() as u64,
     };
     let rc = bpf(15, core::ptr::addr_of_mut!(attr).cast(), 16);
-    if rc < 0 {
-        Err(rc)
-    } else {
-        Ok(info[1])
-    }
+    return_if!(rc < 0, Err(rc));
+    Ok(info[1])
 }
 
 /// BPF_PROG_GET_FD_BY_ID: prog_id @0, next_id @4, open_flags @8.
@@ -46,9 +43,7 @@ pub unsafe fn prog_fd(id: u32) -> i64 {
     for _ in 0..5 {
         // Retry transient EAGAIN at the kernel fd table.
         let fd = bpf(13, attr.as_mut_ptr().cast(), 12);
-        if fd != -super::EAGAIN {
-            return fd;
-        }
+        return_if!(fd != -super::EAGAIN, fd);
     }
     -super::EAGAIN
 }

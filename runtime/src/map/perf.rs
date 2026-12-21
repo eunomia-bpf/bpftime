@@ -8,10 +8,8 @@
 #![forbid(unsafe_code)]
 use crate::sys::E2BIG;
 use core::sync::atomic::{AtomicU64, Ordering::*};
-
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)
 pub(crate) const PERF_RECORD_SAMPLE: u32 = 9;
-
 #[repr(C)]
 struct PerfHeader {
     typ: u32,
@@ -30,7 +28,6 @@ pub(crate) struct PerfSampleLost {
     lost: u64,
     sample_id: u64,
 }
-
 pub(crate) fn sample(size: u16) -> PerfSampleRaw {
     PerfSampleRaw {
         header: PerfHeader {
@@ -41,7 +38,6 @@ pub(crate) fn sample(size: u16) -> PerfSampleRaw {
         payload_size: u32::from(size).saturating_sub(core::mem::size_of::<PerfSampleRaw>() as u32),
     }
 }
-
 pub(crate) fn lost(size: u16, lost: u64) -> PerfSampleLost {
     PerfSampleLost {
         header: PerfHeader {
@@ -66,9 +62,7 @@ pub(crate) fn flush_lost(lost: &AtomicU64, report: impl FnOnce(u64) -> i32) {
 
 /// Oversize is a caller error. Other failures count as dropped samples.
 pub(crate) fn sample_result(lost: &AtomicU64, rc: i32) -> i32 {
-    if rc == -E2BIG as i32 {
-        return rc;
-    }
+    return_if!(rc == -E2BIG as i32, rc);
     if rc != 0 {
         lost.fetch_add(1, Relaxed);
     }

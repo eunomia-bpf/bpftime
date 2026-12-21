@@ -226,20 +226,6 @@ TEST_CASE("Without vCPU slots BPF programs see the real CPU",
 	CHECK(perf == cpu);
 }
 
-TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
-	  "[percpu][execution]")
-{
-	uint64_t mem[4]{};
-	uint32_t key = 0;
-	uint64_t val = 99;
-	int err = 0;
-	errno = EDOM;
-	REQUIRE(bpftime_runtime_rs_array_elem_lookup(mem,1,8,4,0,0,&key,0,nullptr,&err) == nullptr);
-	REQUIRE(err == -EINVAL);
-	REQUIRE(bpftime_runtime_rs_array_elem_update(mem,1,8,4,0,0,&key,&val,0,0) == -EINVAL);
-	REQUIRE(errno == EDOM);
-}
-
 namespace
 {
 

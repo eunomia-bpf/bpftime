@@ -27,9 +27,7 @@ unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
         left -= 12;
         key = key.add(12);
     }
-    if left == 0 {
-        return c;
-    }
+    return_if!(left == 0, c);
     for i in 0..left {
         let byte = (*key.add(i as usize) as u32) << ((i % 4) * 8);
         match i / 4 {
@@ -54,9 +52,10 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
 }
 impl BloomFilter {
     pub(crate) unsafe fn apply(&self, value: *const u8, push: bool) -> i64 {
-        if self.bits.is_null() || value.is_null() || self.value_size == 0 || self.nr_hashes == 0 {
-            return -EINVAL;
-        }
+        return_if!(
+            self.bits.is_null() || value.is_null() || self.value_size == 0 || self.nr_hashes == 0,
+            -EINVAL
+        );
         for i in 0..self.nr_hashes {
             let hash = if self.algo != 0 {
                 jhash(value, self.value_size, self.seed.wrapping_add(i))

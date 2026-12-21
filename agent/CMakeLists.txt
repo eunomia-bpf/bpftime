@@ -7,9 +7,7 @@ set(obj ${dir}/agent.o)
 # Resolve compiler builtins within this archive before linking other Rust
 # backends. Keep only entry points needed by the final link.
 set(exports bpftime_agent_main bpftime_agent_control injected_with_frida
-    process_attach_callbacks_suppressed current_thread_attach_callbacks_suppressed
-    current_thread_attach_callback_depth current_thread_attach_event_generation
-    current_thread_attach_func_ip curr_thread_override_return_callback)
+    process_attach_callbacks_suppressed)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback
        ${attach_exports})

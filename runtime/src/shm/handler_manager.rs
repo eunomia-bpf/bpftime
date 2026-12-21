@@ -17,7 +17,6 @@ const SLOT_LIVE: u32 = 2;
 const SLOT_BUSY: u32 = 3;
 const SLOT_PREPARING: u32 = 7;
 const STATE: u32 = 7;
-
 pub fn is_free(table: &[AtomicU32], fd: i32) -> bool {
     table
         .get(fd as usize)
@@ -51,15 +50,6 @@ pub fn next_live(table: &[AtomicU32], start: usize) -> i32 {
         .find(|(_, slot)| slot.load(Acquire) & STATE == SLOT_LIVE)
         .map_or(-1, |(fd, _)| fd as i32)
 }
-
-/// Lowest free (`0`) slot, or `-1` when no free slot remains.
-pub fn find_free(table: &[AtomicU32]) -> i32 {
-    table
-        .iter()
-        .position(|slot| slot.load(Acquire) & STATE == SLOT_FREE)
-        .map_or(-1, |fd| fd as i32)
-}
-
 // Hook-backed handles must own a kernel descriptor. Standalone handles
 // count down from the high end, skipping process-local epoll slots.
 pub fn allocate(
@@ -72,16 +62,12 @@ pub fn allocate(
         let mut floor = 3;
         loop {
             let fd = reserve(floor);
-            if fd < 0 {
-                return -1;
-            }
+            return_if!(fd < 0, -1);
             if (fd as usize) >= table.len() {
                 release(fd);
                 break;
             }
-            if is_free(table, fd) {
-                return fd;
-            }
+            return_if!(is_free(table, fd), fd);
             release(fd);
             floor = fd + 1;
         }
@@ -96,16 +82,13 @@ pub fn allocate(
     }
     -ENOSPC as i32
 }
-
 pub fn install(
     request: i32,
     slot: i32,
     make: impl FnOnce(i32) -> i32,
     release: impl FnOnce(i32),
 ) -> i32 {
-    if slot < 0 {
-        return slot;
-    }
+    return_if!(slot < 0, slot);
     let rc = make(slot);
     if rc < 0 && request < 0 {
         release(slot);
@@ -118,15 +101,12 @@ pub fn install(
 fn transition(table: &[AtomicU32], fd: i32, from: u32, to: u32) -> Option<u32> {
     let slot = table.get(fd as usize)?;
     let old = slot.load(Acquire);
-    if old & STATE != from {
-        return None;
-    }
+    return_if!(old & STATE != from, None);
     let next = (old & !STATE) | to;
     slot.compare_exchange(old, next, AcqRel, Acquire)
         .ok()
         .map(|_| next)
 }
-
 pub fn claim_live(table: &[AtomicU32], fd: i32) -> bool {
     transition(table, fd, SLOT_LIVE, SLOT_BUSY).is_some()
 }
@@ -158,9 +138,7 @@ pub fn prepare(table: &[AtomicU32], fd: i32, replacing: bool) -> u32 {
 
 /// Only a matching ticket can install the payload or abandon preparation.
 pub fn finish(table: &[AtomicU32], fd: i32, ticket: u32, install: bool) -> bool {
-    let Some(slot) = table.get(fd as usize) else {
-        return false;
-    };
+    let slot = some_or_return!(table.get(fd as usize), false);
     let next = if install {
         (ticket & !STATE) | SLOT_BUSY
     } else {
@@ -168,7 +146,6 @@ pub fn finish(table: &[AtomicU32], fd: i32, ticket: u32, install: bool) -> bool 
     };
     ticket & STATE == SLOT_PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
 }
-
 pub fn installed(table: &[AtomicU32], fd: i32) -> bool {
     transition(table, fd, SLOT_BUSY, SLOT_RESERVED).is_some()
 }
@@ -176,9 +153,7 @@ pub fn installed(table: &[AtomicU32], fd: i32) -> bool {
 /// Cancel private preparation or take exclusive ownership of a complete payload.
 /// Advance the generation so a delayed publisher cannot publish a reused fd.
 pub fn claim_reset(table: &[AtomicU32], fd: i32) -> bool {
-    let Some(slot) = table.get(fd as usize) else {
-        return false;
-    };
+    let slot = some_or_return!(table.get(fd as usize), false);
     let mut word = slot.load(Acquire);
     loop {
         let next = (word | STATE).wrapping_add(1);
@@ -207,9 +182,7 @@ pub fn async_flags<
     entries: impl Fn(i32) -> Option<E>,
 ) -> u8 {
     use crate::prog::audit;
-    let Some((code, ty, _)) = program(fd, -1) else {
-        return 0;
-    };
+    let (code, ty, _) = some_or_return!(program(fd, -1), 0);
     let mut work = [-1; 16];
     let mut matched = false;
     let mut chain = true;
@@ -225,9 +198,7 @@ pub fn async_flags<
                 if map < 0 || work.contains(&map) || entries(map).is_none() {
                     continue;
                 }
-                let Some(next) = work.get_mut(*tail) else {
-                    return false;
-                };
+                let next = some_or_return!(work.get_mut(*tail), false);
                 *next = map;
                 *tail += 1;
             }
@@ -269,15 +240,11 @@ pub fn async_flags<
         | (u8::from(ok) << 2)
         | (u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3)
 }
-
 pub fn clear(table: &[AtomicU32], fd: i32) {
     transition(table, fd, SLOT_BUSY, SLOT_FREE);
 }
-
 pub fn publish(table: &[AtomicU32], fd: i32, ticket: u32) -> bool {
-    let Some(slot) = table.get(fd as usize) else {
-        return false;
-    };
+    let slot = some_or_return!(table.get(fd as usize), false);
     let generation = ticket & !STATE;
     slot.compare_exchange(
         generation | SLOT_RESERVED,
@@ -287,7 +254,6 @@ pub fn publish(table: &[AtomicU32], fd: i32, ticket: u32) -> bool {
     )
     .is_ok()
 }
-
 #[test]
 fn cancelled_writer_cannot_install_over_a_new_reservation() {
     let table = [AtomicU32::new(0)];

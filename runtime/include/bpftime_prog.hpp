@@ -90,8 +90,10 @@ class bpftime_prog {
 	}
 	int bpftime_prog_exec(void *ctx, size_t len, uint64_t *out) const
 	{
+		const auto *callbacks = attach::bpftime_callback_state();
 		return bpftime_rs_exec(&state, ctx, len, out,
-				       attach::current_signal_callback != nullptr, nullptr);
+				       callbacks->signal != nullptr,
+				       nullptr);
 	}
 	int bpftime_prog_register_raw_helper(struct bpftime_helper_info h);
 	const std::vector<ebpf_inst> &get_insns() const
