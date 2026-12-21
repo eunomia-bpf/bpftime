@@ -9,6 +9,8 @@ mod local_epoll;
 mod maps;
 mod sys;
 use sys::*;
+#[cfg(all(target_os = "linux", any(feature = "context", test)))]
+mod btf;
 mod log_output;
 #[cfg(all(
     feature = "preload",

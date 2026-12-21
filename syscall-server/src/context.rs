@@ -151,7 +151,15 @@ unsafe fn setup() -> bool {
     true
 }
 unsafe extern "C" fn configure() {
-    bpftime_rs_config_from_env(bpftime_config());
+    let cfg = bpftime_config();
+    bpftime_rs_config_from_env(cfg);
+    // Startup holds the lifecycle lock. Later servers reuse this layout.
+    let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
+    if layout.load(Acquire) >> 32 == u32::MAX as u64 {
+        if let Some(offsets) = btf::task_offsets() {
+            layout.store(offsets, Release);
+        }
+    }
 }
 #[cfg(feature = "cuda")]
 unsafe extern "C" fn cuda(_: Ptr) -> bool {

@@ -49,7 +49,6 @@ struct Hooks {
     next: unsafe extern "C" fn(i32, Ptr, Key, *mut u8) -> i32,
     output: unsafe extern "C" fn(Ptr, Key, usize) -> i64,
     run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    layout: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64, *mut i64) -> bool,
     after_fork: unsafe extern "C" fn(),
 }
 
@@ -73,7 +72,6 @@ unsafe extern "C" fn bpftime_register_kernel_user_map_hooks() {
         next: maps::next,
         output: perf::output,
         run,
-        layout: btf::layout,
         after_fork: maps::after_fork,
     };
     bpftime_set_hooks(1, &HOOKS);

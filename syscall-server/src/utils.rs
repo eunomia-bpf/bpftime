@@ -152,12 +152,15 @@ fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
 }
 fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
     let fd = sys::open_cstr(path, 0, 0)?;
+    read_all(&fd, buf)
+}
+pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
     let mut len = 0;
     while let Some(rest) = buf.get_mut(len..) {
         if rest.is_empty() {
             break;
         }
-        let Some(n) = read(&fd, rest) else {
+        let Some(n) = read(fd, rest) else {
             return Err(-5);
         };
         if n == 0 {
