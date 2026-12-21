@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: MIT
+include!("common.rs");
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn probe_target(a: u64, b: u64) -> u64 {
+    std::hint::black_box(a) * 2 + b
+}
+
+fn call(a: u64, b: u64) -> u64 {
+    std::hint::black_box(probe_target as extern "C" fn(u64, u64) -> u64)(a, b)
+}
+const TARGET: Ptr = probe_target as Ptr;
+
+#[no_mangle]
+pub extern "C" fn main() -> i32 {
+    unsafe {
+        exit_with_workers();
+        observe();
+        overrides();
+        resolve();
+        #[cfg(target_os = "linux")]
+        {
+            mappings();
+            failures();
+        }
+        backtrace(std::env::args().any(|s| s == "~Test with backtrace"));
+        #[cfg(target_os = "linux")]
+        short_target();
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+const ARGS: [usize; 3] = [14, 13, 10];
+#[cfg(target_arch = "aarch64")]
+const ARGS: [usize; 3] = [0, 1, 0];
+
+#[derive(Default)]
+struct Capture {
+    hits: usize,
+    regs: [u64; 3],
+}
+
+unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
+    let c = &mut *p.cast::<Capture>();
+    c.hits += 1;
+    c.regs = ARGS.map(|i| *regs.cast::<u64>().add(i));
+    0
+}
+
+unsafe extern "C" fn detach(m: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+    frida_detach_address(m, TARGET)
+}
+
+unsafe fn observe() {
+    let m = Hooks::new(false);
+    assert_eq!(frida_detach_id(m.ptr(), 1234567), -2);
+    let mut a = Capture::default();
+    let mut b = Capture::default();
+    let state = bpftime_callback_state();
+    for kind in [6, 7] {
+        a.hits = 0;
+        b.hits = 0;
+        m.add(TARGET, kind, 1, capture, (&raw mut a).cast());
+        assert_eq!(call(1, 2), 4);
+        m.add(TARGET, kind, 2, capture, (&raw mut b).cast());
+        assert_eq!(call(2333, 6666), 11332);
+        assert_eq!((a.hits, b.hits), (2, 1));
+        for c in [&a, &b] {
+            if kind == 6 {
+                assert_eq!(c.regs[..2], [2333, 6666]);
+            } else {
+                assert_eq!(c.regs[2], 11332);
+            }
+        }
+        assert_eq!(
+            frida_attach(m.ptr(), TARGET, 1008, false, 3, detach, m.ptr(), null_mut()),
+            -17
+        );
+        m.remove(1);
+        m.remove(2);
+        assert_eq!(call(1, 2), 4);
+        assert_eq!((a.hits, b.hits), (2, 1));
+    }
+    m.add(TARGET, 6, 1, capture, (&raw mut a).cast());
+    m.add(TARGET, 7, 2, capture, (&raw mut b).cast());
+    let generation = (*state).generation;
+    for i in 0..100 {
+        let j = 100 - i;
+        assert_eq!(call(i, j), 2 * i + j);
+        assert_eq!(a.regs[..2], [i, j]);
+        assert_eq!(b.regs[2], 2 * i + j);
+    }
+    assert_eq!((*state).generation, generation + 200);
+    assert!(enter().is_some());
+    assert_eq!(call(1, 2), 4);
+    (*state).depth = 0;
+    suppress();
+    assert!(enter().is_none());
+    assert_eq!(call(3, 4), 10);
+    process_attach_callbacks_suppressed.store(false, Relaxed);
+    assert_eq!((a.hits, b.hits), (102, 101));
+    m.add(TARGET, 6, 3, detach, m.ptr());
+    m.add(TARGET, 6, 4, capture, (&raw mut a).cast());
+    assert_eq!(call(1, 2), 4);
+    assert_eq!(call(2, 3), 7);
+    assert_eq!(a.hits, 103);
+    assert_eq!(frida_detach_id(m.ptr(), 1), -2);
+}
+
+extern "C" fn suppress() {
+    unsafe { process_attach_callbacks_suppressed.store(true, std::sync::atomic::Ordering::Release) }
+}
+
+unsafe fn exit_with_workers() {
+    use std::sync::atomic::AtomicUsize;
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn count(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+        HITS.fetch_add(1, Relaxed);
+        0
+    }
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    child(|| {
+        let m = Hooks::new(false);
+        for k in [6, 7] {
+            m.add(TARGET, k, k, count, null_mut());
+        }
+        assert_eq!(atexit(suppress), 0);
+        for i in 0..4 {
+            std::thread::spawn(move || loop {
+                call(i, 2);
+            });
+        }
+        while HITS.load(Relaxed) < 500 {
+            std::thread::yield_now();
+        }
+        std::process::exit(0);
+    });
+}
+
+extern "C" {
+    #[cfg_attr(target_os = "macos", link_name = "__error")]
+    fn __errno_location() -> *mut i32;
+}
+
+unsafe fn overrides() {
+    type Set = unsafe extern "C" fn(u64) -> u64;
+    type Replace = unsafe extern "C" fn(u64, u64) -> u64;
+    let helper = |id| helpers(1).iter().find(|h| h.id == id).unwrap().func;
+    let set: Set = std::mem::transmute(helper(187));
+    let replace: Replace = std::mem::transmute(helper(58));
+    assert_eq!(set(1) as i64, -22);
+    assert_eq!(replace(0, 1) as i64, -22);
+    unsafe extern "C" fn filter(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
+        let [a, b, _] = ARGS.map(|i| *regs.cast::<u64>().add(i));
+        let (set, replace) = *p.cast::<(Set, Replace)>();
+        if a == 1 && b == 2 {
+            return 0;
+        }
+        if b == 3 {
+            replace(0, a + b);
+            *__errno_location() = 14;
+        } else {
+            set(a + b);
+        }
+        0
+    }
+    let m = Hooks::new(false);
+    let callbacks = (set, replace);
+    for by_id in [false, true] {
+        m.add(
+            TARGET,
+            1008,
+            1,
+            filter,
+            (&raw const callbacks).cast_mut().cast(),
+        );
+        assert_eq!(call(1, 2), 4);
+        *__errno_location() = 2;
+        assert_eq!(call(4, 5), 9);
+        assert_eq!(*__errno_location(), 2);
+        assert_eq!(call(4, 3), 7);
+        assert_eq!(*__errno_location(), 14);
+        assert_eq!(set(3) as i64, -22);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || {
+                    for i in 0..500 {
+                        let a = 1000 * t + i;
+                        assert_eq!(call(a, 7), a + 7);
+                    }
+                });
+            }
+        });
+        if by_id {
+            m.remove(1);
+        } else {
+            assert_eq!(frida_detach_address(m.ptr(), TARGET), 0);
+        }
+        assert_eq!(call(4, 5), 13);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+std::arch::global_asm!(
+    ".text",
+    ".balign 8",
+    "empty_marker:",
+    "ret",
+    ".fill 7,1,0x90",
+    "tiny:",
+    "lea rax,[rdi+1]",
+    "ret"
+);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+std::arch::global_asm!(".text", ".balign 4", "tiny:", "add x0,x0,#1", "ret");
+
+#[cfg(target_os = "linux")]
+unsafe fn short_target() {
+    extern "C" {
+        fn tiny();
+    }
+    let m = Hooks::new(false);
+    let mut a = Capture::default();
+    let data = (&raw mut a).cast();
+    m.add(TARGET, 6, 1, capture, data);
+    let attach = |p| frida_attach(m.ptr(), p, 6, true, 2, capture, data, null_mut());
+    #[cfg(target_arch = "x86_64")]
+    {
+        extern "C" {
+            fn empty_marker();
+        }
+        let addr = empty_marker as Ptr;
+        let original = addr.cast::<u64>().read_volatile();
+        assert_eq!(attach(addr), -22);
+        assert_eq!(addr.cast::<u64>().read_volatile(), original);
+        empty_marker();
+    }
+    match attach(tiny as Ptr) {
+        2 => m.remove(2),
+        rc => assert_eq!(rc, -22),
+    }
+    assert_eq!(call(1, 2), 4);
+    m.remove(1);
+    assert_eq!(call(1, 2), 4);
+    assert_eq!(a.hits, 1);
+}
+
+extern "C" {
+    fn bpftime_uprobe_parse(ctx: Ptr, spec: Str, out: *mut Ptr) -> i32;
+    fn module_mapped_extent(module: Str) -> usize;
+    fn resolve_function_addr_by_module_offset(module: Str, offset: usize) -> Ptr;
+    fn dlopen(name: Str, flags: i32) -> Ptr;
+    fn dlclose(handle: Ptr) -> i32;
+    fn dlsym(handle: Ptr, name: Str) -> Ptr;
+    fn malloc(n: usize) -> Ptr;
+    fn frida_stack(m: Ptr, frames: *mut usize, cap: usize) -> i32;
+    fn gum_symbol_name_from_address(address: Ptr) -> Str;
+    #[cfg_attr(target_os = "macos", link_name = "g_free")]
+    fn _frida_g_free(p: Str);
+}
+
+unsafe fn resolve() {
+    let manager = Hooks::new(false);
+    let mut addr = null_mut();
+    for s in [
+        c"aaa:",
+        c"not-a-number",
+        c"12abc",
+        c"",
+        c"99999999999999999999999999",
+    ] {
+        assert_eq!(bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr), -22);
+    }
+    let spec = CString::new((TARGET as usize).to_string()).unwrap();
+    assert_eq!(
+        bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
+        0
+    );
+    assert_eq!(addr, TARGET);
+    let mut hit = Capture::default();
+    manager.add(addr, 6, 1, capture, (&raw mut hit).cast());
+    assert_eq!(call(1, 2), 4);
+    assert_eq!(hit.regs[..2], [1, 2]);
+    manager.remove(1);
+    assert_eq!(find_function_addr_by_name(c"probe_target".as_ptr()), TARGET);
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn find_module_export_by_name(module: Str, name: Str) -> Ptr;
+        }
+        assert_eq!(
+            find_module_export_by_name(null(), c"malloc".as_ptr()),
+            malloc as Ptr
+        );
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        find_function_addr_by_name(c"malloc".as_ptr()),
+        malloc as Ptr
+    );
+    let exe = c"".as_ptr();
+    let base = get_module_base_addr(exe);
+    assert!(!base.is_null());
+    let offset = TARGET as usize - base as usize;
+    let end = module_mapped_extent(exe);
+    assert!(offset < end);
+    let resolve = resolve_function_addr_by_module_offset;
+    assert_eq!(resolve(exe, offset), TARGET);
+    assert!(!resolve(exe, end - 1).is_null());
+    assert!(resolve(exe, end).is_null());
+    assert!(resolve(exe, usize::MAX).is_null());
+    assert!(resolve(c"/missing.so".as_ptr(), 0).is_null());
+    #[cfg(target_os = "linux")]
+    {
+        let path = CString::new(
+            std::env::current_exe()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        for p in [c"/proc/self/exe", &path] {
+            assert_eq!(resolve(p.as_ptr(), offset), TARGET);
+            assert!(resolve(p.as_ptr(), usize::MAX).is_null());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn mappings() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn getpagesize() -> i32;
+        fn mmap(addr: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: usize) -> Ptr;
+        fn mprotect(p: Ptr, n: usize, prot: i32) -> i32;
+        fn munmap(p: Ptr, n: usize) -> i32;
+        fn module_contains_address(name: Str, addr: usize) -> bool;
+        fn bpftime_uprobe_path(name: Str, out: *mut u8) -> Str;
+    }
+    let n = getpagesize() as usize;
+    #[repr(align(65536))]
+    struct Pages([u8; 3 * 65536]);
+    static PAGES: Pages = Pages([1; 3 * 65536]);
+    let gap = PAGES.0.as_ptr().add(65536).cast_mut().cast();
+    assert!(module_contains_address(c"".as_ptr(), gap as usize));
+    assert_eq!(mprotect(gap, n, 0), 0);
+    let accepted = module_contains_address(c"".as_ptr(), gap as usize);
+    assert_eq!(mprotect(gap, n, 1), 0);
+    assert!(!accepted);
+    let path = format!("/tmp/attach-{}", std::process::id());
+    let file = std::fs::File::create_new(&path).unwrap();
+    file.set_len((2 * n) as u64).unwrap();
+    let name = CString::new(path.as_str()).unwrap();
+    let ro = mmap(null_mut(), 2 * n, 1, 2, file.as_raw_fd(), 0);
+    let rx = mmap(null_mut(), n, 5, 2, file.as_raw_fd(), n);
+    assert_ne!(ro as isize, -1);
+    assert_ne!(rx as isize, -1);
+    assert_eq!(
+        resolve_function_addr_by_module_offset(name.as_ptr(), n + 0x123),
+        rx.byte_add(0x123)
+    );
+    assert_eq!(mprotect(ro.byte_add(n), n, 0), 0);
+    let range = CString::new(format!(
+        "/proc/{}/map_files/{:x}-{:x}",
+        std::process::id(),
+        ro as usize,
+        ro as usize + 2 * n
+    ))
+    .unwrap();
+    let mut buf = [0; 4096];
+    let p = bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr());
+    assert!(!p.is_null());
+    assert_eq!(CStr::from_ptr(p), name.as_c_str());
+    assert_eq!(munmap(ro, 2 * n), 0);
+    assert_eq!(munmap(rx, n), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn trace_chain(n: u64) -> u64 {
+    if n == 1 {
+        call(1, 4)
+    } else {
+        trace_chain(std::hint::black_box(n - 1)) + std::hint::black_box(n)
+    }
+}
+
+unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, symbol: &str, fuzzy: bool) -> usize {
+    struct Walk {
+        m: Ptr,
+        frames: [usize; 16],
+        n: i32,
+    }
+    unsafe extern "C" fn walk(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+        let w = &mut *p.cast::<Walk>();
+        w.n = frida_stack(w.m, w.frames.as_mut_ptr(), w.frames.len());
+        0
+    }
+    let m = Hooks::new(fuzzy);
+    let mut w = Walk {
+        m: m.ptr(),
+        frames: [0; 16],
+        n: 0,
+    };
+    m.add(target, 6, 1, walk, (&raw mut w).cast());
+    assert_eq!(chain(5), 20);
+    assert!(w.n > 0);
+    w.frames[..w.n as usize]
+        .iter()
+        .filter(|&&pc| {
+            let name = gum_symbol_name_from_address(pc as Ptr);
+            if name.is_null() {
+                return false;
+            }
+            let found = CStr::from_ptr(name).to_bytes().split(|&b| b == b'+').next()
+                == Some(symbol.as_bytes());
+            _frida_g_free(name);
+            found
+        })
+        .count()
+}
+
+unsafe fn backtrace(skip_symbol_test: bool) {
+    #[cfg(target_os = "linux")]
+    let path = concat!(env!("TEST_DIR"), "/fixture.so");
+    #[cfg(target_os = "macos")]
+    let path = concat!(env!("TEST_DIR"), "/fixture.dylib");
+    let name = CString::new(path).unwrap();
+    #[cfg(target_os = "linux")]
+    let parse = || {
+        let spec = CString::new(format!("{path}:16")).unwrap();
+        bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut null_mut())
+    };
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            bpftime_uprobe_parse(null_mut(), c"/missing.so:16".as_ptr(), &mut null_mut()),
+            -2
+        );
+        assert_eq!(parse(), -2);
+        assert!(!std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .contains(path));
+    }
+    let h = dlopen(name.as_ptr(), 2);
+    assert!(!h.is_null());
+    #[cfg(target_os = "linux")]
+    assert_eq!(parse(), 0);
+    let leaf = dlsym(h, c"leaf".as_ptr());
+    let chain = dlsym(h, c"chain".as_ptr());
+    assert!(!chain.is_null() && !leaf.is_null());
+    let chain = std::mem::transmute::<Ptr, extern "C" fn(u64) -> u64>(chain);
+    if !skip_symbol_test {
+        assert!(trace(TARGET, trace_chain, "trace_chain", false) >= 4);
+        trace(TARGET, trace_chain, "trace_chain", true);
+    }
+    let accurate = trace(leaf, chain, "chain", false);
+    let fuzzy = trace(leaf, chain, "chain", true);
+    assert!(
+        fuzzy >= 3 && fuzzy > accurate,
+        "accurate {accurate}, fuzzy {fuzzy}"
+    );
+    assert_eq!(dlclose(h), 0);
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn failures() {
+    #[repr(C)]
+    struct Record {
+        level: i32,
+        len: u32,
+        data: [u8; 1008],
+    }
+    extern "C" {
+        fn bpftime_shm_log_ring_drain(records: *mut Record, n: usize) -> usize;
+    }
+    let warnings = || {
+        let mut records: [Record; 64] = std::mem::zeroed();
+        let n = bpftime_shm_log_ring_drain(records.as_mut_ptr(), records.len());
+        records[..n]
+            .iter()
+            .filter(|r| {
+                r.level == 3
+                    && &r.data[..r.len as usize]
+                        == b"bpftime: 2 handler(s) could not be instantiated: 1 (-2), 2 (-2)"
+            })
+            .count()
+    };
+    session(|ctx| {
+        assert_eq!(
+            bpftime_progs_create(0, [0xb7, 0x95].as_ptr(), 2, c"prog".as_ptr(), 0),
+            0
+        );
+        assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
+        link(1, 2);
+        scan(ctx, 2);
+        assert!(!bpftime_program(ctx, 0).is_null());
+        assert_eq!(warnings(), 1);
+        bpftime_close(1);
+        bpftime_close(2);
+        assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
+        scan(ctx, 0);
+        assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
+        assert_eq!(warnings(), 0);
+        bpftime_close(0);
+    });
+    session(|ctx| {
+        let bad = [99999 << 32 | 0x85, 0x95];
+        assert_eq!(
+            bpftime_progs_create(0, bad.as_ptr(), 2, c"bad".as_ptr(), 0),
+            0
+        );
+        scan(ctx, 1);
+        assert!(bpftime_program(ctx, 0).is_null());
+    });
+}
