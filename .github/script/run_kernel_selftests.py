@@ -215,10 +215,11 @@ def run_bench_one(bench, name, mode, a, kernel=False):
                    BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
     rm_quiet("/dev/shm/" + shm)
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    refreshed = None
     try:
         if not kernel and mode == "uprobe":
             time.sleep(0.6)
-            refresh_agent(proc.pid, time.monotonic() + max(a.warmup + a.duration, 5))
+            refreshed = refresh_agent(proc.pid, time.monotonic() + max(a.warmup + a.duration, 5))
         out, err = proc.communicate(timeout=a.warmup + a.duration + 30)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
@@ -226,7 +227,11 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     finally:
         rm_quiet("/dev/shm/" + shm)
     hits = parse_bench_hits(out + "\n" + err)
-    return {"rc": rc, "hits_m_per_s": hits, "ok": rc == 0 and hits is not None and hits > 0.0}
+    result = {"rc": rc, "hits_m_per_s": hits, "ok": rc == 0 and hits is not None and hits > 0.0}
+    if refreshed is not None:
+        result["refresh_ok"] = refreshed
+        result["ok"] &= refreshed
+    return result
 
 
 def run_bench(a, ks):

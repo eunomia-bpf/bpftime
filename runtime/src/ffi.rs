@@ -2690,14 +2690,20 @@ pub extern "C" fn bpftime_global_shm_is_initialized() -> bool {
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_initialize_global_shm(mode: i32) {
+    let _ = initialize_global_shm(mode);
+}
+
+unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     if !detach_global_shm() {
-        return;
+        return Err(-sys::EBUSY as i32);
     }
-    if init(mode) {
+    let result = init(mode);
+    if result.is_ok() {
         session::INITIALIZED.store(true, Release);
     } else {
         segment::close_session();
     }
+    result
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_destroy_global_shm() {

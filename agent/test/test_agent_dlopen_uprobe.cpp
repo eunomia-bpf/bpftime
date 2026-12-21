@@ -7,6 +7,7 @@
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
 	BPFTIME_HAVE_FRIDA_ATTACH
+#include "../bpftime_agent_ipc.h"
 #include "shm_allocation_test_paths.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
@@ -47,6 +48,10 @@ struct shm_fixture {
 	{
 		name = "bpftime-agent-dlopen-test-" + std::to_string(getpid());
 		setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1);
+		create();
+	}
+	void create()
+	{
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(
 			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
@@ -185,7 +190,7 @@ struct dlopen_child {
 
 	dlopen_child(const char *lib_path, bool clear_ld_library_path = false,
 		     const char *preload = BPFTIME_AGENT_LIBRARY,
-		     bool skip = false)
+		     bool skip = false, bool ipc = false)
 	{
 		int ctrl_pipe[2], out_pipe[2];
 		REQUIRE(pipe(ctrl_pipe) == 0);
@@ -198,9 +203,13 @@ struct dlopen_child {
 			dup2(out_pipe[1], STDOUT_FILENO);
 			close(out_pipe[1]);
 			setenv("LD_PRELOAD", preload, 1);
+			unsetenv("BPFTIME_USED");
 			if (clear_ld_library_path)
 				unsetenv("LD_LIBRARY_PATH");
-			unsetenv("BPFTIME_ENABLE_AGENT_IPC");
+			if (ipc)
+				setenv("BPFTIME_ENABLE_AGENT_IPC", "1", 1);
+			else
+				unsetenv("BPFTIME_ENABLE_AGENT_IPC");
 			if (skip)
 				setenv("BPFTIME_AGENT_DENY_PROCESS",
 				       "bpftime-agent-dlopen-helper", 1);
@@ -219,10 +228,10 @@ struct dlopen_child {
 		output = out_pipe[0];
 	}
 
-	void command(char cmd)
+	void command(char cmd, const char *expected = "done")
 	{
 		REQUIRE(write(input, &cmd, 1) == 1);
-		REQUIRE(read_line(output) == "done");
+		REQUIRE(read_line(output) == expected);
 	}
 
 	int wait_exit()
@@ -341,6 +350,57 @@ TEST_CASE("Low syscall trampoline traces non-memory syscalls",
 }
 
 #endif
+
+TEST_CASE("Preload attaches on refresh after missing shared memory appears",
+	  "[ipc][uprobe]")
+{
+	shm_fixture shm;
+	bpftime_destroy_global_shm();
+	bpftime_remove_global_shm();
+	dlopen_child child(BPFTIME_AGENT_DLOPEN_TARGET_LIB, false,
+			   BPFTIME_AGENT_LIBRARY, false, true);
+	REQUIRE(read_line(child.output) == "ready");
+	// Load before refresh so no later dlopen can attach the probe.
+	child.command('l');
+	const auto sym = dso_symbol_offset(
+		BPFTIME_AGENT_DLOPEN_TARGET_LIB, "bpftime_dlopen_target_func");
+	const auto request = [&](const char *cmd) {
+		int fd = agent_ipc_connect(child.pid, 2000);
+		REQUIRE(fd >= 0);
+		REQUIRE(agent_ipc_send(fd, cmd, strlen(cmd)));
+		REQUIRE(shutdown(fd, SHUT_WR) == 0);
+		REQUIRE(read_line(fd) == "ok");
+		close(fd);
+	};
+	request("detach");
+	child.command('u', "unset");
+
+	shm.create();
+	attach_dlopen_probe(MAP_A_FD, PROG_A_FD, "refresh_map", "refresh_prog",
+			   sym);
+	request("refresh ");
+	child.command('u', "1");
+	REQUIRE(read_map_value(MAP_A_FD) == 0);
+	child.command('c');
+	REQUIRE(read_map_value(MAP_A_FD) == 1);
+	REQUIRE(child.wait_exit() == 0);
+}
+
+TEST_CASE("Preload rejects a short segment without opening a refresh listener",
+	  "[ipc][uprobe]")
+{
+	shm_fixture shm;
+	bpftime_destroy_global_shm();
+	REQUIRE(truncate(("/dev/shm/" + shm.name).c_str(), 1) == 0);
+	dlopen_child child(BPFTIME_AGENT_DLOPEN_TARGET_LIB, false,
+			   BPFTIME_AGENT_LIBRARY, false, true);
+	REQUIRE(read_line(child.output) == "ready");
+	int fd = agent_ipc_connect(child.pid, 2000);
+	const int error = errno;
+	REQUIRE(fd == -1);
+	REQUIRE(error == ECONNREFUSED);
+	REQUIRE(child.wait_exit() == 0);
+}
 
 TEST_CASE(
 	"Preloaded agent skips unmapped DSOs at startup and attaches them on dlopen without resetting active links",
