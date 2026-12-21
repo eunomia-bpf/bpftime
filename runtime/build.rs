@@ -121,6 +121,14 @@ struct ebpf_ufunc_func_info;\n@UFUNCS@\n\
 #ifdef __cplusplus\n}\n#endif\n#undef BPFTIME_RS_NOEXCEPT\n#endif\n";
 
 fn main() {
+    // A binary can consume this same no_std source as an rlib. Only the
+    // standalone static archive supplies a panic handler and an ABI header.
+    println!("cargo:rustc-check-cfg=cfg(hosted)");
+    let root = std::path::Path::new(file!()).parent().unwrap();
+    let hosted = env!("CARGO_PKG_NAME") != "bpftime_runtime";
+    if hosted {
+        println!("cargo:rustc-cfg=hosted");
+    }
     println!("cargo:rustc-check-cfg=cfg(map_fixtures)");
     println!("cargo:rerun-if-env-changed=BPFTIME_MAP_BUILD");
     // Only the native test target supplies the fixture archives.
@@ -146,7 +154,7 @@ fn main() {
         println!("cargo:rustc-cfg=llvm");
     }
 
-    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed={}", root.join("src").display());
     println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");
     // LP64 pthread_mutex_t, in 8-byte words. The C++ consumer checks its libc.
     let words = match (
@@ -163,7 +171,11 @@ fn main() {
 
     // The pinned 6.1 UAPI table is identical on all targets, including Darwin.
     // #1404: DO NOT delete or trim entries from enum bpf_func_id.
-    println!("cargo:rerun-if-changed=../third_party/vmlinux/x86/vmlinux_601.h");
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("../third_party/vmlinux/x86/vmlinux_601.h")
+            .display()
+    );
     let uapi = include_str!("../third_party/vmlinux/x86/vmlinux_601.h");
     let start = uapi.find("enum bpf_func_id {").unwrap();
     let table = uapi[start..].split_once("};").unwrap().0;
@@ -184,6 +196,9 @@ fn main() {
         ids,
     )
     .unwrap();
+    if hosted {
+        return;
+    }
     let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
         return;
     };

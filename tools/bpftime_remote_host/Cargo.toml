@@ -1,0 +1,13 @@
+[package]
+name = "bpftime-remote-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+build = "../../runtime/build.rs"
+
+[lib]
+name = "bpftime_runtime_rs"
+path = "../../runtime/src/lib.rs"
+test = false
+doctest = false

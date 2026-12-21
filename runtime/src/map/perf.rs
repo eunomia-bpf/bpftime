@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)
 pub(crate) const PERF_RECORD_SAMPLE: u32 = 9;
 #[repr(C)]
-struct PerfHeader {
+pub(crate) struct PerfHeader {
     typ: u32,
     misc: u16,
-    size: u16,
+    pub(crate) size: u16,
 }
 #[repr(C)]
 pub(crate) struct PerfSampleRaw {
