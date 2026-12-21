@@ -334,69 +334,6 @@ pub(super) extern "C" fn drain(final_batch: bool) {
 extern "C" fn finish() {
     drain(true)
 }
-#[cfg(any(test, all(feature = "context", target_os = "linux")))]
-pub(super) fn level(spec: &[u8], target: &[u8]) -> i32 {
-    let logger: &[u8] = if target == b"console" {
-        b"stderr"
-    } else {
-        b"bpftime_logger"
-    };
-    let mut global = 2;
-    let mut named = None;
-    for entry in spec.split(|&b| b == b',') {
-        let mut parts = entry.splitn(2, |&b| b == b'=');
-        let first = parts.next().unwrap_or_default().trim_ascii();
-        let (name, value) = match parts.next() {
-            Some(value) => (first, value.trim_ascii()),
-            None => (&b""[..], first),
-        };
-        let Some((_, n)) = [
-            ("trace", 0),
-            ("debug", 1),
-            ("info", 2),
-            ("warn", 3),
-            ("warning", 3),
-            ("err", 4),
-            ("error", 4),
-            ("critical", 5),
-            ("off", 6),
-        ]
-        .into_iter()
-        .find(|(s, _)| value.eq_ignore_ascii_case(s.as_bytes())) else {
-            continue;
-        };
-        if name.is_empty() {
-            global = n;
-        } else if name.eq_ignore_ascii_case(logger) {
-            named = Some(n);
-        }
-    }
-    named.unwrap_or(global)
-}
-
-#[test]
-fn log_levels() {
-    for (spec, expected) in [
-        (" trace ", 0),
-        ("Debug", 1),
-        ("info", 2),
-        ("warn", 3),
-        (" WARNING ", 3),
-        ("err", 4),
-        ("error", 4),
-        ("Critical", 5),
-        ("OFF", 6),
-        ("stderr=debug", 1),
-        ("info, stderr=ERROR", 4),
-        (" STDERR = err , debug", 4),
-        ("other=off, warn", 3),
-        ("stderr=unknown", 2),
-    ] {
-        assert_eq!(level(spec.as_bytes(), b"console"), expected, "{spec}");
-    }
-    assert_eq!(level(b"stderr=off,bpftime_logger=trace", b"/tmp/log"), 0);
-}
-
 #[no_mangle]
 pub(super) unsafe extern "C" fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
     with_output(|out| {

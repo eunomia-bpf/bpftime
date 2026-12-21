@@ -186,7 +186,7 @@ Use the same name for the producer and the client.
 
 Logs are silent unless you set `BPFTIME_LOG_OUTPUT` to `console` (stderr)
 or a file path. Set `SPDLOG_LEVEL` to filter by minimum severity, for example
-`info` or `warn`.
+`info` or `warn`. If `SPDLOG_LEVEL` is unset or empty, `BPFTIME_LOG_LEVEL` applies.
 
 ## Troubleshooting
 

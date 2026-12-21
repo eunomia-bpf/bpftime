@@ -169,7 +169,11 @@ Note: legacy kernel daemon mode (`daemon/`) was archived at commit `f6b464f` and
 
 ### Control Log Level
 
-Set `SPDLOG_LEVEL` to control the log level dynamically, for example, when running the server:
+Set `SPDLOG_LEVEL` to control the log level. If it is unset or empty, bpftime
+uses `BPFTIME_LOG_LEVEL`. For example, `bpftime load --spdlog-level off`
+silences the server even if your shell exports `BPFTIME_LOG_LEVEL=debug`.
+
+To enable debug logging for the server:
 
 ```sh
 SPDLOG_LEVEL=debug LD_PRELOAD=~/.bpftime/libbpftime-syscall-server.so example/malloc/malloc

@@ -1917,6 +1917,18 @@ pub(crate) unsafe fn bind_log_ring(ring: *mut LogRing) -> bool {
     DRAINS.load(Ordering::SeqCst) == 0
 }
 #[no_mangle]
+pub extern "C" fn bpftime_log_level(console: bool) -> i32 {
+    for key in [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"] {
+        if let Some(level) = env(key, |v| {
+            v.filter(|s| !s.is_empty())
+                .map(|s| logger::level(s, console))
+        }) {
+            return level;
+        }
+    }
+    logger::level(b"", console)
+}
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_log_emit(level: i32, data: *const u8, len: usize) {
     return_if!(data.is_null());
     if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
