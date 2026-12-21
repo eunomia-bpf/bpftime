@@ -24,7 +24,11 @@ class nv_gpu_ringbuf_map_impl {
 	    */
 
 	// CUdeviceptr server_gpu_memory;
-	bytes_vec data_buffer;
+	size_t data_buffer_offset;
+	uint8_t *data_buffer()
+	{
+		return reinterpret_cast<uint8_t *>(this) + data_buffer_offset;
+	}
 	uint64_t value_size;
 	uint64_t max_entries;
 	uint64_t thread_count;
@@ -34,10 +38,8 @@ class nv_gpu_ringbuf_map_impl {
 
     public:
 	const static bool should_lock = true;
-	nv_gpu_ringbuf_map_impl(bpftime::managed_shared_memory &memory,
-
-				uint64_t value_size, uint64_t max_entries,
-				uint64_t thread_count);
+	nv_gpu_ringbuf_map_impl(uint8_t *buf, uint64_t value_size,
+				uint64_t max_entries, uint64_t thread_count);
 
 	void *elem_lookup(const void *key, int *err_out = nullptr);
 

@@ -13,15 +13,18 @@
 
 using namespace bpftime;
 
-nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(
-	bpftime::managed_shared_memory &memory, uint64_t max_entries,
-	uint64_t key_size, uint64_t value_size)
-	: array_map(memory, value_size, max_entries, nv_gpu_array_mode::shared),
+nv_gpu_shared_hash_map_impl::nv_gpu_shared_hash_map_impl(uint8_t *buf,
+							 uint32_t slot,
+							 uint64_t max_entries,
+							 uint64_t key_size,
+							 uint64_t value_size)
+	: array_map(buf, slot, value_size, max_entries,
+		    nv_gpu_array_mode::shared),
 	  _key_size(key_size),
 	  _num_buckets(bpftime_rs_hash_next_prime(max_entries)), _count(0),
-	  key_buffer(memory.get_segment_manager())
+	  key_buffer_offset(reinterpret_cast<uintptr_t>(buf + value_size) -
+			    reinterpret_cast<uintptr_t>(this))
 {
-	key_buffer.resize((key_size + 4) * _num_buckets);
 	SPDLOG_INFO(
 		"Initializing map type of BPF_MAP_TYPE_GPU_HASH_MAP (device), key_size={}, value_size={}, max_entries={}, num_buckets={}",
 		key_size, value_size, max_entries, _num_buckets);

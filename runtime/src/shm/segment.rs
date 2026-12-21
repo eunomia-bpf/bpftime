@@ -13,7 +13,7 @@ const MAGIC: u64 = 0x42504654494d4503;
 #[repr(C)]
 pub(crate) struct Header {
     magic: AtomicU64,
-    size: usize,
+    pub size: usize,
     first: usize,
     pub lock: ShmLock,
     pub epoch: AtomicU64,

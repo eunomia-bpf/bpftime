@@ -1,3 +1,4 @@
+#include "bpf_map/nv_gpu_array_map.hpp"
 // SPDX-License-Identifier: MIT
 //
 // Copyright (c) 2022, eunomia-bpf org
@@ -274,8 +275,17 @@ void bpftime_gpu_destroy_attach_state(void *state)
 	delete static_cast<cuda::CUDAContext *>(state);
 }
 
-bool bpftime_gpu_register_host_memory(void *base, size_t size)
+static std::atomic<uintptr_t> g_shm_host_base{ 0 };
+static std::atomic<size_t> g_shm_size{ 0 };
+
+bool bpftime_gpu_register_host_memory(void)
 {
+	if (g_shm_host_registered.load(std::memory_order_acquire))
+		return true;
+	size_t size = 0;
+	void *base = bpftime_state_mapping(&size);
+	if (!base)
+		return false;
 	const auto prefault_range = [](void *addr, std::size_t range_size) {
 		constexpr std::size_t kPageSize = 4096;
 		volatile unsigned char sink = 0;
@@ -308,7 +318,6 @@ bool bpftime_gpu_register_host_memory(void *base, size_t size)
 		return false;
 	}
 
-	g_shm_host_registered.store(true, std::memory_order_release);
 	void *device_ptr = nullptr;
 	err = cudaHostGetDevicePointer(&device_ptr, base, 0);
 	if (err != cudaSuccess) {
@@ -317,10 +326,13 @@ bool bpftime_gpu_register_host_memory(void *base, size_t size)
 			"cudaHostGetDevicePointer() for shm segment failed: {}",
 			cudaGetErrorString(err));
 	} else {
+		g_shm_host_base.store(reinterpret_cast<uintptr_t>(base));
+		g_shm_size.store(size);
 		g_shm_device_base.store(reinterpret_cast<uintptr_t>(device_ptr),
 					std::memory_order_release);
 	}
 
+	g_shm_host_registered.store(true, std::memory_order_release);
 	SPDLOG_INFO("Registered shared memory with CUDA: addr={} size={}", base,
 		    size);
 	return true;
@@ -331,6 +343,8 @@ void bpftime_gpu_unregister_host_memory(void *base)
 	if (!g_shm_host_registered.exchange(false, std::memory_order_acq_rel))
 		return;
 	g_shm_device_base.store(0, std::memory_order_release);
+	g_shm_host_base.store(0);
+	g_shm_size.store(0);
 	cudaError_t err = cudaHostUnregister(base);
 	if (err != cudaSuccess) {
 		// Suppress noisy teardown errors which are benign during
@@ -347,11 +361,9 @@ void bpftime_gpu_unregister_host_memory(void *base)
 	SPDLOG_INFO("bpftime: Unregistered host memory from CUDA");
 }
 
-bool bpftime_gpu_is_nv_attach_private_data(void *data)
+bool bpftime_gpu_is_nv_backend(void *impl)
 {
-	return dynamic_cast<attach::nv_attach_private_data *>(
-		       static_cast<attach::attach_private_data *>(data)) !=
-	       nullptr;
+	return impl && impl == attach::nv_attach_get_active_impl();
 }
 int bpftime_gpu_instantiate_link(void *state, void *data, void *impl,
 				 const void *insns, size_t insn_cnt,
@@ -403,13 +415,9 @@ void *bpftime_gpu_comm_shared_mem(void *state)
 void bpftime_gpu_before_shm_unmap(void)
 {
 	stop_cuda_watcher_thread_at_exit();
+	bpftime::nv_gpu_device_array_map_impl::release_all_local_views();
 }
 } // extern "C"
-
-uintptr_t nv_get_shm_device_base() noexcept
-{
-	return g_shm_device_base.load(std::memory_order_acquire);
-}
 
 namespace cuda
 {
@@ -467,10 +475,10 @@ CUDAContext::CUDAContext()
 	// A context can exist before the global segment does (unit tests keep
 	// one at namespace scope). There is no segment to record then, and
 	// reading it would dereference its null header.
-	if (bpftime_global_shm_is_initialized()) {
-		auto &shm = shm_holder.global_shared_memory;
-		shm_host_base = shm.get_segment_base();
-		shm_size = shm.get_segment_size();
+	if (bpftime_global_shm_is_initialized() &&
+	    bpftime_gpu_register_host_memory()) {
+		shm_host_base = g_shm_host_base.load();
+		shm_size = g_shm_size.load();
 		shm_device_base =
 			g_shm_device_base.load(std::memory_order_acquire);
 	}
