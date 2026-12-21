@@ -40,7 +40,10 @@ TEST_CASE("Test attaching replace programs and revert")
 					   PT_REGS_PARM2(&regs));
 		});
 	REQUIRE(id >= 0);
-	REQUIRE(call_replace_func(a, b) == a + b);
+	errno = ENOENT;
+	auto result = call_replace_func(a, b);
+	REQUIRE(errno == ENOENT);
+	REQUIRE(result == a + b);
 	REQUIRE(invoke_times == 1);
 	SECTION("Revert by id")
 	{
@@ -85,14 +88,15 @@ TEST_CASE("Override handler restores the thread return callback on exit")
 	curr_thread_override_return_callback.reset();
 	int id = man.create_uprobe_override_at(
 		func_addr, [&](const bpftime::pt_regs &regs) {
-			errno = EFAULT;
 			bpftime_set_retval(PT_REGS_PARM1(&regs) +
 					   PT_REGS_PARM2(&regs));
+			errno = EFAULT;
 		});
 	REQUIRE(id >= 0);
 	errno = ENOENT;
 	auto result = call_replace_func(0xabce, 0x1234);
-	REQUIRE(errno == ENOENT);
+	// Only the return callback is restored. Explicit errno writes propagate.
+	REQUIRE(errno == EFAULT);
 	REQUIRE(result == 0xabce + 0x1234);
 	// A retained per-thread callback would leak the hook into later calls.
 	REQUIRE_FALSE(curr_thread_override_return_callback.has_value());

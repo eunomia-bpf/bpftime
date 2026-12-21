@@ -1,6 +1,6 @@
 set(attach_rust_backend inline-hook)
 set(entry bpftime_inline_hook_register)
-set(sources ../src/inline_hook.rs ../src/elf.rs ../src/maps.rs)
+set(sources ../src/inline_hook.rs ../src/callback.rs ../src/elf.rs ../src/maps.rs)
 include(../uprobe.cmake)
 
 # Request only the static archive. The upstream default also links a cdylib,

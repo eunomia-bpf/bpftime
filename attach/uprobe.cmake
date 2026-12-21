@@ -1,7 +1,9 @@
 # Keep resolution inside the selected backend, including single-archive builds.
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
 if(APPLE)
-  set(entry _${entry})
+  # Darwin resolution lives entirely in the backend crate.
+  return()
 elseif(CMAKE_CROSSCOMPILING)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
     set(triple aarch64-unknown-linux-gnu)
@@ -12,27 +14,17 @@ elseif(CMAKE_CROSSCOMPILING)
     set(arch --target ${triple})
   endif()
 endif()
-set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
 if(NOT DEFINED attach_rust_backend)
   set(attach_rust_backend uprobe)
   set(uprobe_sources ${dir}/uprobe.o)
-  if(NOT entry)
-    set(entry get_module_base_addr)
-  endif()
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND features uprobe)
-    list(APPEND uprobe_sources ../src/linux.c)
-    list(APPEND sources ../src/elf.rs ../src/maps.rs)
-  endif()
-else()
-  set(features ${attach_rust_backend})
+  set(entry get_module_base_addr)
+  list(APPEND sources ../src/elf.rs ../src/maps.rs)
 endif()
-list(JOIN features "," features)
 add_custom_command(OUTPUT ${dir}/${attach_rust_backend}.o
   COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CC=${CMAKE_C_COMPILER}
-          ${CARGO_EXECUTABLE} build --release --offline ${arch} --target-dir ${dir}
-          --no-default-features --features ${features}
+          ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}
+          --no-default-features --features ${attach_rust_backend}
   COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,${entry} -o ${dir}/${attach_rust_backend}.o
           ${dir}/${triple}/release/libbpftime_attach.a
   WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-  DEPENDS ../Cargo.toml ../build.rs ../src/lib.rs ${sources})
+  DEPENDS ../Cargo.toml ../Cargo.lock ../build.rs ../src/lib.rs ../src/linux.rs ${sources})

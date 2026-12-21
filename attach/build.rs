@@ -2,7 +2,9 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_SYSCALL_TRACE").is_none() {
+    if env::var_os("CARGO_FEATURE_SYSCALL_TRACE").is_none()
+        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+    {
         return;
     }
     let generator = "../cmake/generate_syscall_id_table.sh";

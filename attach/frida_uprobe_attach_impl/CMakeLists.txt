@@ -1,13 +1,13 @@
-set(entry frida_prepare)
-set(sources ../src/frida_uprobe.rs)
-set(features frida)
 include(../uprobe.cmake)
-add_library(
-    bpftime_frida_uprobe_attach_impl STATIC
-    ${uprobe_sources}
-    src/frida_entry.c
-    $<$<PLATFORM_ID:Darwin>:src/frida_attach_utils.c>
-)
+add_custom_command(OUTPUT ${dir}/frida.o
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+          ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}/frida
+  COMMAND ${CMAKE_C_COMPILER} -r -nostdlib $<$<PLATFORM_ID:Darwin>:-Wl,-keep_private_externs> -Wl,-u,$<$<PLATFORM_ID:Darwin>:_>frida_prepare
+          -o ${dir}/frida.o ${dir}/frida/${triple}/release/libbpftime_frida.a
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  DEPENDS Cargo.toml Cargo.lock src/lib.rs src/entry.rs src/darwin.rs ../src/callback.rs)
+add_library(bpftime_frida_uprobe_attach_impl STATIC ${uprobe_sources} ${dir}/frida.o)
+set_property(TARGET bpftime_frida_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
 add_dependencies(bpftime_frida_uprobe_attach_impl FridaGum)
 
 set(FRIDA_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of frida uprobe impl")

@@ -10,11 +10,9 @@
 #include <uprobe_attach_private_data.hpp>
 namespace bpftime::attach
 {
-static_assert(sizeof(stack_walk_data) == sizeof(frida_stack_walk_data));
-static_assert(offsetof(stack_walk_data, count) ==
-	      offsetof(frida_stack_walk_data, count));
-static_assert(offsetof(stack_walk_data, frames) ==
-	      offsetof(frida_stack_walk_data, frames));
+static_assert(offsetof(stack_walk_data, count) == 0);
+static_assert(offsetof(stack_walk_data, frames) == sizeof(size_t));
+static_assert(sizeof(stack_walk_data) == sizeof(size_t) + 127 * sizeof(uint64_t));
 
 class frida_attach_impl final : public base_attach_impl {
 	frida_manager manager{};

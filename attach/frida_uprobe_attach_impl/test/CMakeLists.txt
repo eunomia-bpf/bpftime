@@ -18,12 +18,12 @@ add_executable(bpftime_attach_ebpf_tests ${ATTACH_EBPF_TEST_SOURCES})
 add_dependencies(bpftime_attach_ebpf_tests Catch2 runtime bpftime-object
     spdlog::spdlog)
 
-# The eBPF objects exercised by these tests live next to the sources.
 set(ATTACH_EBPF_PROGRAMS uprobe uprobe_trap replace filter ufunc)
 foreach(current ${ATTACH_EBPF_PROGRAMS})
     set(curr_target_name bpftime_attach_ebpf_prog_${current})
-    add_ebpf_program_target(${curr_target_name}
-        ${CMAKE_CURRENT_SOURCE_DIR}/ebpf/${current}.bpf.c
+    set(source ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.c)
+    configure_file(ebpf/program.bpf.c.in ${source} @ONLY)
+    add_ebpf_program_target(${curr_target_name} ${source}
         ${CMAKE_CURRENT_BINARY_DIR}/${current}.bpf.o)
     add_dependencies(bpftime_attach_ebpf_tests ${curr_target_name})
     string(TOUPPER ${current} current_name_upper)
