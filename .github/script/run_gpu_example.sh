@@ -155,8 +155,9 @@ elif [ "$EXAMPLE_MODE" = "dynamic-attach" ]; then
     kill -INT "$SERVER_PID" 2>/dev/null || true
     sleep 2
     kill -9 "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
   fi
+  wait "$SERVER_PID" 2>/dev/null || true
+  unset SERVER_PID
   # Only treat the victim's 137 as the intended teardown if it was
   # still alive when we killed it. A process that already died (for
   # example an OOM SIGKILL) must not be excused just because 137
@@ -210,10 +211,15 @@ else
     CLIENT_COUNT=2
     : > "$ROOT_DIR/client2.log"
   fi
+  CLIENT_LOG_LEVEL=$SPDLOG_LEVEL
+  if [ "$EXAMPLE_NAME" = "atomizer" ]; then
+    # Leave room for probe output in the 64-slot ring while the server sleeps.
+    CLIENT_LOG_LEVEL=warn
+  fi
   CLIENT_LOGS=(client.log client2.log)
   CLIENT_PIDS=()
   for ((i = 0; i < CLIENT_COUNT; ++i)); do
-    env BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/${CLIENT_LOGS[$i]}" 2>&1 &
+    env SPDLOG_LEVEL="$CLIENT_LOG_LEVEL" BPFTIME_LOG_OUTPUT=console bash -lc "LD_PRELOAD=\"$AGENT_SO\" exec $VICTIM_REL" > "$ROOT_DIR/${CLIENT_LOGS[$i]}" 2>&1 &
     CLIENT_PIDS+=("$!")
   done
   for ((elapsed = 0; elapsed < CLIENT_TIMEOUT; ++elapsed)); do
@@ -267,6 +273,18 @@ else
   fi
   set -e
   popd >/dev/null
+
+  # Idle servers such as atomizer drain pending shared logs on normal exit.
+  # Leave any server still running after two seconds to forced cleanup below.
+  kill -TERM "$SERVER_PID" 2>/dev/null || true
+  for ((i = 0; i < 20; ++i)); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      wait "$SERVER_PID" 2>/dev/null || true
+      unset SERVER_PID
+      break
+    fi
+    sleep 0.1
+  done
 fi
 echo "Checking expected output: $EXPECTED"
 # Aggregate failures into RESULT instead of aborting under set -e:
