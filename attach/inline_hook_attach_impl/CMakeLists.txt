@@ -10,8 +10,8 @@ if(NOT EXISTS "${hook}/Cargo.toml")
   message(FATAL_ERROR "Initialize the third_party/bpftime-inline-hook submodule")
 endif()
 file(GLOB_RECURSE hook_sources CONFIGURE_DEPENDS ${hook}/core/src/* ${hook}/ffi/src/*)
-# Apply the small static TLS layout change only to build inputs. Keep the
-# pinned source clean and use its capacity for both reservation and storage.
+# Keep the pinned source clean. The build copy needs compact static TLS
+# for late loading and a mutable leave callback for shared live sites.
 set(input ${dir}/hook-src)
 set(layout ${CMAKE_CURRENT_SOURCE_DIR}/late-load.patch)
 set(archive ${dir}/hook/${triple}/release/libinline_hook.a)
@@ -37,7 +37,8 @@ add_custom_command(OUTPUT ${adapter} APPEND
 add_custom_command(OUTPUT ${engine}
   COMMAND ${CMAKE_LINKER} -r -u ih_attach -o ${engine} ${archive}
   COMMAND ${CMAKE_OBJCOPY} --keep-global-symbol=ih_attach --keep-global-symbol=ih_enable
-          --keep-global-symbol=ih_detach --keep-global-symbol=ih_reclaim_quiescent ${engine}
+          --keep-global-symbol=ih_detach --keep-global-symbol=ih_set_leave
+          --keep-global-symbol=ih_reclaim_quiescent ${engine}
   DEPENDS ${archive} VERBATIM)
 add_library(bpftime_inline_hook_attach_impl STATIC ${adapter} ${engine})
 set_target_properties(bpftime_inline_hook_attach_impl PROPERTIES LINKER_LANGUAGE C)
