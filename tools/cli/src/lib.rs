@@ -386,6 +386,7 @@ fn launch(input: &[OsString]) -> Exit {
         install,
         comm,
     } = parse(input)?;
+    log::setup(&vars);
     if let Some(text) = output {
         let _ = io::stdout().write_all(text.as_bytes());
         return Ok(0);
@@ -469,7 +470,6 @@ fn launch(input: &[OsString]) -> Exit {
 
 #[cfg_attr(not(test), export_name = "main")]
 pub extern "C" fn entry() -> i32 {
-    log::setup();
     for sig in [INT, TERM, TSTP] {
         unsafe {
             signal(sig, forward as *const () as usize);

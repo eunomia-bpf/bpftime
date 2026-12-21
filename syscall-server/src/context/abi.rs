@@ -45,6 +45,7 @@ unsafe extern "C" {
         cookie: *const u64,
         pid: i32,
     ) -> i32;
+    pub fn bpftime_log_level(console: bool) -> i32;
     pub fn bpftime_config() -> *mut RuntimeConfig;
     pub fn bpftime_rs_config_from_env(cfg: *mut RuntimeConfig);
     pub fn bpftime_handler_data(fd: i32, kind: i32) -> Ptr;

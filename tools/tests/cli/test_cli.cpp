@@ -134,6 +134,20 @@ TEST_CASE("the launcher forwards SIGTERM and returns the child's result",
 	CHECK(code == (handles_term ? 37 : 128 + SIGTERM));
 }
 
+TEST_CASE("load silences launcher and server despite an inherited log level",
+	  "[cli][logging]")
+{
+	const Run run{ unique("cli-log") };
+	const auto pid = spawn(
+		{ cli, "-i", srv, "load", "--spdlog-level", "off", "/bin/true" },
+		run, [] {
+			unsetenv("SPDLOG_LEVEL");
+			setenv("BPFTIME_LOG_LEVEL", "debug", 1);
+		});
+	REQUIRE(finish(pid, run) == 0);
+	CHECK(read_file(run.log).empty());
+}
+
 TEST_CASE("load forwards runtime options into child env", "[cli][env]")
 {
 	const Run run{ unique("cli-env") };

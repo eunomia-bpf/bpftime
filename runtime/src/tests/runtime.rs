@@ -3,6 +3,60 @@ extern crate std;
 use super::*;
 use core::sync::atomic::Ordering::Relaxed;
 #[test]
+fn log_levels() {
+    for (spec, expected) in [
+        (" trace ", 0),
+        ("Debug", 1),
+        ("info", 2),
+        ("warn", 3),
+        (" WARNING ", 3),
+        ("err", 4),
+        ("error", 4),
+        ("Critical", 5),
+        ("OFF", 6),
+        ("stderr=debug", 1),
+        ("info, stderr=ERROR", 4),
+        (" STDERR = err , debug", 4),
+        ("other=off, warn", 3),
+        ("stderr=unknown", 2),
+    ] {
+        assert_eq!(logger::level(spec.as_bytes(), true), expected, "{spec}");
+    }
+    assert_eq!(logger::level(b"stderr=off,bpftime_logger=trace", false), 0);
+}
+
+#[test]
+fn log_level_precedence() -> std::io::Result<()> {
+    use std::{env, process::Command};
+    if let Ok(expected) = env::var("BPFTIME_TEST_LOG_LEVEL") {
+        assert_eq!(Ok(bpftime_log_level(true)), expected.parse());
+        return Ok(());
+    }
+    // Isolate the environment from parallel tests.
+    let spd = "SPDLOG_LEVEL";
+    let fallback = "BPFTIME_LOG_LEVEL";
+    for (vars, expected) in [
+        (&[(fallback, "OFF")][..], "6"),
+        (&[(spd, "trace")], "0"),
+        (&[(spd, "warn"), (fallback, "INFO")], "3"),
+        (&[(spd, ""), (fallback, "DEBUG")], "1"),
+    ] {
+        assert!(
+            Command::new(env::current_exe()?)
+                .args(["--exact", "ffi::tests::log_level_precedence"])
+                .env_remove(spd)
+                .env_remove(fallback)
+                .envs(vars.iter().copied())
+                .env("BPFTIME_TEST_LOG_LEVEL", expected)
+                .status()?
+                .success(),
+            "{vars:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn bounded_reentry_and_slot_exhaustion() {
     let slots = [ShmLock::default(), ShmLock::default()];
     let p = slots.as_ptr();

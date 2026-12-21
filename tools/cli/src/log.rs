@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 struct Output {
     path: PathBuf,
@@ -48,7 +48,19 @@ fn write(out: &mut Output, line: &str) -> Option<()> {
 
 static FILE: Mutex<Option<Output>> = Mutex::new(None);
 
-pub fn setup() -> Option<()> {
+static LEVEL: OnceLock<OsString> = OnceLock::new();
+
+pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
+    // Use the same override as the child without changing the process environment.
+    let spec = vars
+        .iter()
+        .find(|(key, _)| *key == "SPDLOG_LEVEL")
+        .map(|(_, level)| level.clone())
+        .or_else(|| var_os("SPDLOG_LEVEL"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| var_os("BPFTIME_LOG_LEVEL"))
+        .unwrap_or_default();
+    let _ = LEVEL.set(spec);
     let path = var_os("BPFTIME_LOG_OUTPUT")?;
     let path = match path.as_bytes() {
         b"" | b"console" => return None,
@@ -94,12 +106,12 @@ macro_rules! log {
     };
 }
 pub fn emit(level: &str, msg: impl std::fmt::Display) {
-    let spec = var_os("SPDLOG_LEVEL").unwrap_or_default();
+    let spec = LEVEL.get().map(OsString::as_os_str).unwrap_or_default();
     if var_os("BPFTIME_LOG_OUTPUT").is_some_and(|d| d == "console") {
-        if enabled(&spec, "stderr", level) {
+        if enabled(spec, "stderr", level) {
             let _ = writeln!(io::stderr(), "[{level}] {msg}");
         }
-    } else if enabled(&spec, "bpftime_logger", level) {
+    } else if enabled(spec, "bpftime_logger", level) {
         let mut slot = FILE.lock().unwrap_or_else(|e| e.into_inner());
         slot.take_if(|out| write(out, &format!("[{level}] {msg}\n")).is_none());
     }
