@@ -2,7 +2,7 @@
 // Exercise the actual notifier with unavailable kernel operations supplied
 // at the raw syscall boundary. Join detached workers between installations.
 #include <catch2/catch_test_macros.hpp>
-#include "../../tools/bpftimetool/log_output.hpp"
+#include "log_output.hpp"
 #include <atomic>
 #include <fcntl.h>
 #include <linux/audit.h>

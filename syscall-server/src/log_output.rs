@@ -28,6 +28,7 @@ const EMPTY: Record = Record {
 };
 unsafe extern "C" {
     fn bpftime_shm_log_ring_drain(out: *mut Record, count: usize) -> usize;
+    fn bpftime_log_level(console: bool) -> i32;
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
 }
 #[export_name = "bpftime_log_busy"]
@@ -334,6 +335,31 @@ pub(super) extern "C" fn drain(final_batch: bool) {
 extern "C" fn finish() {
     drain(true)
 }
+
+pub(super) unsafe fn setup_from_env(standalone: bool) -> i32 {
+    let target = getenv(c"BPFTIME_LOG_OUTPUT".as_ptr());
+    let target = if target.is_null() || *target == 0 {
+        concat!(env!("DEFAULT_LOGGER_OUTPUT_PATH"), "\0")
+            .as_ptr()
+            .cast()
+    } else {
+        target
+    };
+    let level = bpftime_log_level(CStr::from_ptr(target).to_bytes() == b"console");
+    bpftime_log_setup(target, level, standalone);
+    level
+}
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_setup_cli_logging() -> i32 {
+    let level = setup_from_env(true);
+    if ENABLED.load(Acquire) {
+        level
+    } else {
+        6
+    }
+}
+
 #[no_mangle]
 pub(super) unsafe extern "C" fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
     with_output(|out| {

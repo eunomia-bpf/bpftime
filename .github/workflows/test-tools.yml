@@ -95,7 +95,7 @@ jobs:
           cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime-aot-cli bpftimetool bpftime-agent -j$(nproc)
       - name: Test CLI
         run: |
-          ./build/tools/cli/bpftime_cli_tool_tests
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^bpftime_cli_tool_tests$'
       - name: Test AOT runner
         run: |
           python3 tools/aot/test_run.py build/tools/aot/bpftime-aot cc
