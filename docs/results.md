@@ -8,7 +8,7 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 
 ## macOS on Apple Silicon
 
-[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/bpftime-inline-hook/actions/runs/50787870241/job/156730394882)
+[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/verihook/actions/runs/50787870241/job/156730394882)
 ran the arm64 tests natively and the x86-64 binaries under Rosetta on
 Apple Silicon. Both link modes passed full, fast and integer callbacks,
 leave changes, overrides, thread-local returns, detach, enable, reclamation,

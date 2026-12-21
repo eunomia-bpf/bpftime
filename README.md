@@ -1,4 +1,6 @@
-# bpftime-inline-hook
+# verihook
+
+*Formerly `bpftime-inline-hook`.*
 
 Observe Linux and macOS function calls from C with entry callbacks, return
 callbacks and integer or pointer overrides. Use an inline hook for a function
@@ -55,7 +57,7 @@ these transitions are outside the tested configuration. Mach-O thread-local
 storage may allocate on first access. Avoid callbacks during loader or
 thread initialization.
 
-[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/bpftime-inline-hook/actions/runs/50787870241/job/156730394882)
+[GitHub Actions on macOS 26.7.3](https://github.com/eunomia-bpf/verihook/actions/runs/50787870241/job/156730394882)
 ran the arm64 tests natively and the x86-64 binaries under Rosetta on
 Apple Silicon. Both link modes passed full, fast and integer callbacks,
 leave changes, overrides, thread-local returns, detach, enable, reclamation,
@@ -69,11 +71,11 @@ and restore. This run provides no physical Intel Mac measurement.
 
 ### Linux embedding
 
-With this checkout under `third_party/bpftime-inline-hook`, link the static
+With this checkout under `third_party/verihook`, link the static
 target or select `inline_hook::shared` for dynamic linkage.
 
 ```cmake
-add_subdirectory(third_party/bpftime-inline-hook)
+add_subdirectory(third_party/verihook)
 target_link_libraries(my_app PRIVATE inline_hook::static)
 ```
 
