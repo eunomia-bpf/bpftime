@@ -38,7 +38,7 @@ extern "C" {
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
 
     fn bpftime_with_shm_lock(apply: unsafe extern "C" fn(Args) -> i32, data: Args) -> i32;
-    fn bpftime_shm_open() -> Args;
+    fn bpftime_shm_open_status(sink: *mut Args) -> i32;
     fn bpftime_destroy_global_shm();
     fn bpftime_global_shm_is_initialized() -> bool;
     fn bpftime_agent_pid(pid: i32, add: bool) -> bool;
@@ -115,12 +115,17 @@ extern "C" fn bpftime_agent_exit() {
     }
 }
 
+#[cfg(target_os = "linux")]
+const ENOENT: i32 = 2;
 const REFRESH: i32 = 0;
 const DETACH: i32 = 1;
 const LATE: i32 = 2;
 
 unsafe fn detach(ctx: Ptr) -> i32 {
     ACTIVE.store(0, Release);
+    if ctx.is_null() {
+        return 0;
+    }
     let rc = bpftime_attach_ctx_destroy_all(ctx);
     if rc == 0 {
         bpftime_agent_pid(getpid(), false);
@@ -137,9 +142,10 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
             rc => rc,
         };
     }
-    let sink = bpftime_shm_open();
-    if sink.is_null() {
-        return INVALID;
+    let mut sink = null();
+    let rc = bpftime_shm_open_status(&mut sink);
+    if rc != 0 {
+        return rc;
     }
     configure_logger(sink);
     parse_injected_args(data, true);
@@ -147,6 +153,7 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     if !ctx.is_null() {
         PRELOAD_CTX.store(ctx, Release);
         if initialize(ctx) {
+            setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
             return 0;
         }
         PRELOAD_CTX.store(null_mut(), Release);
@@ -280,11 +287,17 @@ unsafe fn start_agent(data: Args, resident: *mut i32) {
     loader_depth(1);
     if !delegate_to_resident(data) {
         match start(pid, || {
-            if bpftime_with_shm_lock(attach, data) != 0 {
+            let rc = bpftime_with_shm_lock(attach, data);
+            if rc != 0 {
+                // A co-preloaded server can create the segment on its first BPF call.
+                // Only an explicitly requested listener can defer attachment to refresh.
+                #[cfg(target_os = "linux")]
+                if rc == -ENOENT && !injected_with_frida.load(Acquire) {
+                    return start_agent_ipc();
+                }
                 return false;
             }
             start_agent_ipc();
-            setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
             true
         }) {
             Ok(ready) => *resident = ready.into(),
