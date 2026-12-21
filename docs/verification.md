@@ -13,13 +13,13 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 1,816 | 1,619 |
+| Safe core (`core/src/*.rs`) | 1,817 | 1,620 |
 | ABI Rust (`ffi/src/*.rs`) | 1,060 | 947 |
 | Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 376 | 366 |
 | Build script (`ffi/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 65 | 29 |
-| Total | 3,354 | 2,997 |
-| Safe core share | 54.14% | 54.02% |
+| Total | 3,355 | 2,998 |
+| Safe core share | 54.16% | 54.04% |
 
 The former 3,000 physical-line limit is now a **3,000 SLOC** limit.
 The safe core must account for at least 54% by both measures, before rounding.
@@ -105,13 +105,25 @@ old instruction before synchronization. See also the constructive
 
 [PublicRules](../verification/InlineHookCore/Isa/PublicRules.lean) embeds
 Apache-2.0 definitions from pinned x86lean and LNSym sources. CI checks
-32 excerpts against 16 source file digests in [the source check](../tests/public_isa.py).
+33 excerpts and 17 source file digests in [the source check](../tests/public_isa.py).
+It compares constructor signatures against x86lean syntax and the order and bit
+width of eight Arm records against the LNSym decoder. The x86 subset uses
+64-bit registers with high-byte selection disabled. The effective addresses
+in this subset use RIP or a base register with a displacement.
 See [the license](../verification/Apache-2.0.txt) and [rebuild inputs](reproducibility.md).
 The adapters supply types, operands, flat memory, registers, flags and
 fault representation. These are part of the trusted boundary.
 [PublicIsaRefinement](../verification/InlineHookCore/Isa/PublicIsaRefinement.lean)
 compares state transitions on arbitrary operands and states in these domains.
-Step composition requires a successful local decode to the compared operation.
+The two `stream` theorems follow instruction fetches from the changing PC and
+memory for any number of steps. The public interpreters return no result for
+unsupported operations. A successful run establishes equality of the final
+states without caller-supplied decode or instruction-equivalence proofs.
+The public interpreters accept a subset of the Rust relocation language.
+The Intel entry proofs start from successful extracted builds, loaded bytes
+and a canonical destination. They compare the complete fast and full entry
+states with three and five x86lean instructions respectively. The Arm
+branch proof covers both input and emitted words of extracted B/BL relocations.
 
 | Domain | Compared semantics | Conditions |
 | --- | --- | --- |
@@ -120,8 +132,16 @@ Step composition requires a successful local decode to the compared operation.
 | Arm control | B/BL, B.cond, RET, NOP | RET uses a general register below 31 |
 | Arm data | MOV via ORR, MOVZ/MOVK, ADD/SUB SP, ADR/ADRP, LDR/STR and LDP/STP | 64-bit data, aligned SP, normalized offsets, no writeback, legal register combinations |
 
-The pinned LNSym register-branch rule explicitly returns an error for BR
-(`br_gap`). The local interpreter follows its register target. Extension
+The [pinned LNSym rule](https://github.com/leanprover/LNSym/blob/9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e/Arm/Insts/BR/Uncond_branch_reg.lean#L21-L30)
+accepts RET only. `upstream_br_unimplemented` proves its error on BR.
+`br_agrees` proves the PC and register effects of the
+[Arm BR rule](https://www.scs.stanford.edu/~zyedidia/arm64/br.html)
+for every encoded Rn. The state omits BTYPE and guarded-page checks.
+[RET](https://www.scs.stanford.edu/~zyedidia/arm64/ret.html) has a different
+branch type and can consume a guarded control stack record. It cannot replace
+the thunk's indirect jump. The pinned decoder also lacks literal LDR and the
+hint rule accepts only NOP. The local Arm entry proof covers the literal
+loads and assumes successful BTI landing. Extension
 boundaries include XSAVE64/XRSTOR64 masks and layout, FS-based TLS,
 ENDBR64 and CET enforcement, PACIASP/AUTIASP keys and authentication,
 BTI landing enforcement and DC CVAU/IC IVAU/ISB effects. The local proofs
@@ -133,9 +153,9 @@ no whole-ISA equivalence claim for either upstream package.
 
 | Rust path | Treatment and remaining limits |
 | --- | --- |
-| Prefixes | Repeated REX and legacy operand/address, segment, lock and repeat prefixes affect length. The local step handles selected combinations only. The length parser does not enforce every legal prefix combination. |
-| Map 0 | The allowlist spans ALU, immediate groups, MOV, LEA, stack, string, flag, shift and control instructions. The interpreter covers a subset. The interpreter can execute FF /2. The Rust decoder rejects FF /2 and /3 before relocation and retains terminal handling for /4 and /5. |
-| 0F, 0F38, 0F3A | The Rust tables include system, conditional, bit, scalar and vector operations. Only the explicitly decoded operations have local step semantics. |
+| Prefixes | Reject LOCK even on valid atomic instructions, repeated groups (including F2/F3 or two segment overrides), repeated or misplaced REX, and 66/F2/F3/REX before VEX or EVEX. The length limit is 15 bytes per instruction. Mandatory SIMD prefixes are only partially checked. |
+| Map 0 | Reject register-source LEA, nonzero extensions on 8F/C6/C7 (including XBEGIN), FE above /1, FF /7 and register FF /5. The allowlist spans ALU, immediate groups, MOV, LEA, stack, string, flag, shift and control instructions. The interpreter covers a subset. The interpreter can execute FF /2. The Rust decoder rejects FF /2 and /3 before relocation and retains terminal handling for /4 and /5. |
+| 0F, 0F38, 0F3A | Reject 0F 1F outside /0, 0F 78/79 and unlisted maps and opcodes. The Rust tables include system, conditional, bit, scalar and vector operations. Only the explicitly decoded operations have local step semantics. |
 | VEX2, VEX3, EVEX | Rust checks map and selected field restrictions. C5 F8 77 and C5 FC 77 clear the specified upper or full vector fields in the standard extended state. General SIMD and system behavior remains outside the proof. |
 | ModRM, SIB and displacements | RIP-relative references require target reconstruction. EIP-relative forms with address override are rejected. The paired proof requires matching decodes and a boundary map for internal control transfers. |
 | Emission and validation | Short branches expand, matching relative classes are re-decoded and the canonical emitted prefix is checked. This does not establish complete decoder agreement. |
@@ -152,9 +172,17 @@ instruction would push a different return word, as shown by
 for any successfully read ModRM with the two high register bits equal to
 01. `rank_capacity` bounds the shared near-page candidate count.
 The dispatcher byte comparison covers Linux ELF. Darwin VM policy, Mach-O
-TLS and the platform-specific assembly are outside that comparison. A complete extraction-to-ISA refinement for all
-accepted streams remains open. For instance, the length parser also accepts
-F0 90 despite the illegal lock prefix on NOP.
+TLS and the platform-specific assembly are outside that comparison.
+
+`reject_lock` excludes F0 90 and every other leading LOCK. The extracted
+decoder proofs also cover repeated 66 and both unprefixed FF call groups
+for all ModR/M values. `reject_first` lifts decoder failure to nonempty
+relocations. `reject_call_window` follows three NOPs through layout before
+the rejected CALL. `accepted_nop` connects the extracted length, local
+decode and public transition. Full decoder inclusion remains open. For
+example, Rust accepts 91 (XCHG EAX, ECX) while the local decoder returns
+invalid. On Arm the relocation fallback copies many unclassified words
+unchanged. Public execution checks do not gate runtime acceptance.
 
 ## Execution checks
 
@@ -227,6 +255,8 @@ sequentially with a 3,900,000 KiB virtual memory limit. For the exact tool
 versions, caches and dependency sources see [CI](../.github/workflows/ci.yml).
 
 ```sh
+python3 tests/check_proofs.py
+python3 tests/public_isa.py
 ./verification/extract.sh
 git diff --exit-code -- verification
 (cd verification && lake build && lake build isa-check)
@@ -236,7 +266,10 @@ python3 tests/isa_diff.py
 python3 tests/isa_spec.py
 ```
 
-The [package root](../verification/InlineHookCore.lean) imports the generated
+[The source gate](../tests/check_proofs.py) scans the Lean package recursively
+before dependency installation. It skips line comments and nested block
+comments, including documentation. The separate dependency audit in the
+[package root](../verification/InlineHookCore.lean) covers the generated
 files, both external templates and all proof modules. It rejects any
 declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters

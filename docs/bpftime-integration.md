@@ -111,6 +111,10 @@ there is no fallback that removes execute permission from concurrent callers.
 Generated trampoline code remains W^X in both modes. Zero flags return `-95`.
 Unknown bits and mutually exclusive combinations return `-22`.
 
+The x86 relocator rejects LOCK (including valid atomic updates), repeated
+prefix groups, a prefix after REX, indirect calls, and instructions longer
+than 15 bytes. A longer window remains valid when each instruction fits.
+
 Live x86 patching preserves ENDBR, then requires an eight-byte-aligned patch
 address whose first instruction is exactly eight bytes. A single AtomicU64 store
 replaces that complete instruction with E9 rel32 plus NOP padding. Alignment also

@@ -8,6 +8,30 @@ open RustM
 
 set_option maxHeartbeats 2000000
 
+-- B and BL retain their opcode through the extracted relocation, so the
+-- public rule applies to both words, including the emitted return branch.
+theorem public_relocated_branch (w z : U32) (pc dst : U64) (s : AArch64.State)
+    (ready : s.fault = false) (kind : w &&& 2080374784#u32 = 335544320#u32)
+    (built : aarch64.relocate w pc dst = ok (.Ok z)) :
+    let upstream (v : U32) (p : U64) := PublicArm.exec_uncond_branch_imm
+      ⟨BitVec.ofBool (v.bv.getLsbD 31),v.bv.extractLsb' 0 26⟩ {s with pc := p.bv}
+    AArch64.step {s with pc := pc.bv} w.bv = upstream w pc ∧
+      AArch64.step {s with pc := dst.bv} z.bv = upstream z dst := by
+  have src : w.bv &&& 0x7c000000 = 0x14000000 := congrArg UScalar.bv kind
+  have dstKind := (submask _ _ _ 0x7c000000 (relocate_branch w z pc dst kind built).2
+    (by decide)).trans src
+  exact ⟨PublicIsa.Arm.branch_step _ _ ready (beq_iff_eq.mpr src),
+         PublicIsa.Arm.branch_step _ _ ready (beq_iff_eq.mpr dstKind)⟩
+
+theorem intel_public_jump (s : X86_64.State) (b : X86_64.Bytes)
+    (ready : s.halted = false ∧ s.fault = false) (opcode : b 0 = 0xe9)
+    (valid : PublicX86.canonical (s.rip + 5 + X86_64.dword b 1)) :
+    X86_64.step s b = PublicX86.eval s (s.rip+5) (.jmp (.rel (X86_64.dword b 1))) := by
+  have dec : X86_64.decode b = (5,.jump false false (X86_64.dword b 1)) := by
+    simp [X86_64.decode,opcode]
+  exact PublicIsa.Intel.step_agrees _ _ _ _ _ ready dec
+    (PublicIsa.Intel.transfer s (s.rip+5) _ valid).2
+
 -- A linked branch lands at the base of the extracted thunk. Fetch both
 -- from a single memory, including the literal addresses inside the thunk.
 theorem arm_patch_step (s : AArch64.State) (atPC base : U64) (word : U32)
@@ -73,7 +97,7 @@ theorem intel_full_entry (s : X86_64.State) (base site dispatch target : U64)
     t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 - 136 ∧
     Isa.read t.mem (t.gpr 4) 8 = s.gpr 11 ∧ t.rflags = s.rflags ∧ t.fault = false := by
   erw [X86_64.steps,intel_patch_step s base ready running op rel]
-  exact intel_built_steps _ _ _ _ _ _ built ready running rfl image saved
+  exact (intel_built_steps {s with rip := base.bv} _ _ _ _ _ built ready running rfl image saved).1
 
 theorem intel_fast_entry (s : X86_64.State) (base site dispatch target : U64)
     (bytes : Array U8 80#usize) (ready : s.fault = false) (running : s.halted = false)
@@ -85,7 +109,7 @@ theorem intel_fast_entry (s : X86_64.State) (base site dispatch target : U64)
     t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 ∧
     t.mem = s.mem ∧ t.rflags = s.rflags ∧ t.fault = false := by
   erw [X86_64.steps,intel_patch_step s base ready running op rel]
-  exact fast_intel_steps _ _ _ _ _ _ built ready running rfl image
+  exact (fast_intel_steps {s with rip := base.bv} _ _ _ _ _ built ready running rfl image).1
 
 end inline_hook_core
 

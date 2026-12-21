@@ -270,12 +270,12 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch6
 ./tests/artifacts.sh aarch64
 ```
 
-Formatting and Clippy passed. All 17 native and 15 cross-target core tests
-passed. The two extra native tests compared 3,751,100 instructions in eleven
-installed x86_64 ELF64 shared objects against iced-x86, with 49,136 explicit rejections,
-and matched 168,068 supported encodings from 500,000 generated inputs.
-Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,102 had
-supported prologues and 14,945 allowed a validated eight-byte relocation.
+Formatting and Clippy passed. All 19 native and 16 cross-target core tests
+passed. The Linux differential tests compared 3,731,090 instructions in eleven
+installed x86_64 ELF64 shared objects against iced-x86, with 69,099 explicit rejections,
+and matched 161,080 supported encodings from 500,000 generated inputs.
+Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,023 had
+supported prologues and 14,925 allowed a validated eight-byte relocation.
 None of the exports qualified for the opt-in hotpatch layout. The dedicated
 fixture did. The property tests rejected 97,536 corruptions or truncations,
 checked one million stack operations with 499,210 overflow rejections

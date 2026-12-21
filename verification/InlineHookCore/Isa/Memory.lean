@@ -17,12 +17,6 @@ theorem unchanged (m : Memory) (a p : Addr) (n : Nat) (v : BitVec (n*8))
     (h : n ≤ (a - p).toNat) : write m p n v a = m a := by
   exact ite_eq_right (Nat.not_lt.mpr h)
 
-theorem roundtrip (m : Memory) (p v : Addr) : read (write m p 8 v) p 8 = v := by
-  have cancel (x : Addr) : p + x - p = x := by bv_decide
-  simp only [read, write, cancel]
-  simp
-  bv_decide
-
 end Isa
 
 -- Register provenance at an external ABI call. Distinct constructors keep
@@ -161,10 +155,14 @@ theorem read_after_write (m : Memory) (p : Addr) (n : Nat) (v : BitVec (n*8))
     (fits : n ≤ 2^64) : read (write m p n v) p n = v := by
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
-  have cancel : p + BitVec.ofNat 64 (i/8) - p = BitVec.ofNat 64 (i/8) := by bv_decide
+  have cancel : p + BitVec.ofNat 64 (i/8) - p = BitVec.ofNat 64 (i/8) := by
+    rw [BitVec.add_comm, BitVec.add_sub_cancel]
   rw [read_lane _ _ _ _ hi,write,cancel,BitVec.toNat_ofNat,Nat.mod_eq_of_lt (by omega),
       ite_eq_left (by omega),BitVec.getLsbD_extractLsb']
   simp [show i / 8 * 8 + i % 8 = i by omega,show i % 8 < 8 by omega]
+
+theorem roundtrip (m : Memory) (p v : Addr) : read (write m p 8 v) p 8 = v :=
+  read_after_write m p 8 v (by decide)
 
 theorem read_preserved (m m' : Memory) (p : Addr) (n : Nat)
     (same : ∀ i : Nat, i < n → m' (p + BitVec.ofNat 64 i) = m (p + BitVec.ofNat 64 i)) :

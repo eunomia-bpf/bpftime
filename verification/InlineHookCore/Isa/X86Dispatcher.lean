@@ -258,7 +258,8 @@ theorem tls_result (s : State) (slot : Addr) :
     r.gpr 0 = read s.mem s.fs_base 8 + read s.mem slot 8 ∧
       r.rip = read s.mem (s.gpr 4) 8 ∧ r.gpr 4 = s.gpr 4 + 8 := by
   simp [execute,put]
-  bv_decide
+  have ones (x : Addr) : x &&& 18446744073709551615#64 = x := BitVec.and_allOnes
+  rw [ones, ones]
 
 theorem override_exit (s : State) (fast : Bool) :
     let a := if fast then s else execute s (.adjust 136) 0

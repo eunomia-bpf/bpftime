@@ -1,3 +1,4 @@
+import InlineHookCore.Isa.PublicIsaRefinement
 import InlineHookCore.Verification.Planning
 import InlineHookCore.Isa.X86Dispatcher
 import InlineHookCore.Isa.AArch64Dispatcher
@@ -416,8 +417,9 @@ theorem intel_built_steps (s : X86_64.State) (pc site dispatch target : U64)
     (load : Loaded s.mem pc.bv a.to_slice)
     (after : Loaded (Isa.write s.mem (s.gpr 4 - 136) 8 (s.gpr 11)) pc.bv a.to_slice) :
     let t := X86_64.steps s 5
-    t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 - 136 ∧
-    Isa.read t.mem (t.gpr 4) 8 = s.gpr 11 ∧ t.rflags = s.rflags ∧ t.fault = false := by
+    (t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 - 136 ∧
+    Isa.read t.mem (t.gpr 4) 8 = s.gpr 11 ∧ t.rflags = s.rflags ∧ t.fault = false) ∧
+    (PublicX86.canonical dispatch.bv → t = PublicIsa.Intel.entry s site.bv false) := by
   rw [← atPC] at load after
   obtain ⟨b,hb,hv⟩ := built_validated _ _ _ _ _ _ h
   change ok a.to_slice = ok b at hb
@@ -427,7 +429,9 @@ theorem intel_built_steps (s : X86_64.State) (pc site dispatch target : U64)
   obtain ⟨d0,d1,d2⟩ := intel_decode_head load m0
   obtain ⟨d3,d4⟩ := intel_transfer after m0 m1 hx m2
   have dest := built_literal after (by decide) m3 hy
-  have sp : s.gpr 4 + (-128) - 8 = s.gpr 4 - 136 := by bv_decide
+  have sp : s.gpr 4 + (-128) - 8 = s.gpr 4 - 136 := by
+    simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc]
+    rfl
   unfold fetch at d0 d1 d2 d3 d4
   erw [X86_64.steps,X86_64.step,d0]
   simp only [r,f,Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute]
@@ -442,7 +446,15 @@ theorem intel_built_steps (s : X86_64.State) (pc site dispatch target : U64)
   erw [X86_64.steps,X86_64.step,d4]
   simp only [Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute,BitVec.add_assoc]
   rw [X86_64.steps]
-  exact ⟨dest,rfl,rfl,Isa.roundtrip _ _ _,rfl,rfl⟩
+  refine ⟨⟨dest,rfl,rfl,Isa.roundtrip _ _ _,rfl,rfl⟩,?_⟩
+  intro valid
+  change Isa.read (Isa.write s.mem (s.gpr 4 - 136) 8 (s.gpr 11)) (s.rip+30) 8 = dispatch.bv at dest
+  simp [BitVec.sub_eq_add_neg] at dest
+  simp [PublicIsa.Intel.entry,PublicX86.eval,PublicX86.Cpu.setRipChecked,
+    PublicX86.Cpu.readOperand,PublicX86.Cpu.readMem,PublicX86.Ea.offset,
+    PublicX86.Cpu.setRip,PublicX86.wellFormed2,PublicX86.Cpu.writeOperand,
+    PublicX86.Cpu.setReg,X86_64.put,valid,dest,f,r,PublicX86.Cpu.push,
+    PublicX86.Cpu.regs,X86_64.Reg.rsp,PublicX86.Size.bytes,PublicX86.Cpu.writeMem,BitVec.sub_eq_add_neg,BitVec.add_assoc]
 
 theorem arm_fetch {p : Isa.Addr} {m : Isa.Memory} {b : Slice U8}
     (load : Loaded m p b) (hm : Matches b 0#usize thunk.ARM)
@@ -727,8 +739,9 @@ theorem fast_intel_steps (s : X86_64.State) (pc site dispatch target : U64)
     (load : Loaded s.mem pc.bv a.to_slice)
     :
     let t := X86_64.steps s 3
-    t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 ∧
-      t.mem = s.mem ∧ t.rflags = s.rflags ∧ t.fault = false := by
+    (t.rip = dispatch.bv ∧ t.gpr 11 = site.bv ∧ t.gpr 4 = s.gpr 4 ∧
+      t.mem = s.mem ∧ t.rflags = s.rflags ∧ t.fault = false) ∧
+    (PublicX86.canonical dispatch.bv → t = PublicIsa.Intel.entry s site.bv true) := by
   rw [← atPC] at load
   obtain ⟨b,hb,hv⟩ := fast_validated _ _ _ _ _ _ h
   change ok a.to_slice = ok b at hb
@@ -753,7 +766,14 @@ theorem fast_intel_steps (s : X86_64.State) (pc site dispatch target : U64)
   erw [X86_64.steps,X86_64.step,d4]
   simp only [Bool.or_self,Bool.false_eq_true,ite_false,X86_64.execute,BitVec.add_assoc]
   rw [X86_64.steps]
-  exact ⟨dest,rfl,rfl,rfl,rfl,rfl⟩
+  refine ⟨⟨dest,rfl,rfl,rfl,rfl,rfl⟩,?_⟩
+  intro valid
+  change Isa.read s.mem (s.rip+20) 8 = dispatch.bv at dest
+  simp at dest
+  simp [PublicIsa.Intel.entry,PublicX86.eval,PublicX86.Cpu.setRipChecked,
+    PublicX86.Cpu.readOperand,PublicX86.Cpu.readMem,PublicX86.Ea.offset,
+    PublicX86.Cpu.setRip,PublicX86.wellFormed2,PublicX86.Cpu.writeOperand,
+    PublicX86.Cpu.setReg,X86_64.put,valid,dest,f,r]
 
 theorem fast_arm_fetch {p : Isa.Addr} {m : Isa.Memory} {b : Slice U8}
     (load : Loaded m p b) (hm : Matches b 0#usize thunk.FAST_A)

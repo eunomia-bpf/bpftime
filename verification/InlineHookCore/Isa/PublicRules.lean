@@ -64,10 +64,12 @@ def Cpu.readMem (s : Cpu) (_ : Size) (p : Addr) := read s.mem p 8
 def Cpu.writeMem (s : Cpu) (_ : Size) (p v : Addr) : Cpu := {s with mem := write s.mem p 8 v}
 structure Ea where
   disp : Addr
-def Ea.offset (a : Ea) (_ : Cpu) (nr : Addr) := nr+a.disp
+  base : Option Reg
+def Ea.offset (a : Ea) (s : Cpu) (nr : Addr) :=
+  (match a.base with | none => nr | some r => s.gpr r) + a.disp
 inductive Operand where
   | reg (r : Reg)
-  | mem (a : Ea)
+  | mem (ea : Ea)
   | imm (v : Addr)
 def wellFormed2 : Operand → Operand → Bool
   | .mem _, .mem _ => false
@@ -174,7 +176,8 @@ inductive Instr where
   | pop (sz : Size) (dst : Operand)
   | jmp (t : Target)
   | jcc (c : Cc) (d : Addr)
-  | nop (n : Nat)
+  | nop (dst : Option Operand)
+  | endbr64
   | ret
   | call (t : Target)
 def eval (s : Cpu) (nr : Addr) : Instr → Cpu
@@ -221,6 +224,9 @@ def eval (s : Cpu) (nr : Addr) : Instr → Cpu
 -- end upstream
 -- upstream X86/Semantics.lean 4996 4996
   | .nop _ => s.setRip nr
+-- end upstream
+-- upstream X86/Semantics.lean 4998 4998
+  | .endbr64 => s.setRip nr
 -- end upstream
 -- upstream X86/Semantics.lean 5014 5019
   | .ret =>
@@ -277,6 +283,7 @@ def write_gpr (n : Nat) (r : R) (v : BitVec n) (s : State) :=
   if r = 31 then {s with sp := v.setWidth 64} else write_gpr_zr n r v s
 structure Cond_branch_imm_cls where
   imm19 : BitVec 19
+  o0 : BitVec 1
   cond : BitVec 4
 structure Uncond_branch_imm_cls where
   op : BitVec 1
@@ -285,8 +292,8 @@ structure Uncond_branch_reg_cls where
   opc : BitVec 4
   op2 : R
   op3 : BitVec 6
-  op4 : R
   Rn : R
+  op4 : R
   deriving Repr
 structure Hints_cls where
   CRm : BitVec 4
@@ -366,8 +373,8 @@ def exec_hints (inst : Hints_cls) (s : ArmState) : ArmState :=
 -- end upstream
 structure PC_rel_addressing_cls where
   op : BitVec 1
-  immhi : BitVec 19
   immlo : BitVec 2
+  immhi : BitVec 19
   Rd : R
 structure Move_wide_imm_cls where
   sf : BitVec 1
@@ -555,13 +562,13 @@ inductive LogicalShiftedRegType where
 def zero_flag_spec (x : BitVec n) : BitVec 1 := if x = 0 then 1 else 0
 structure Logical_shifted_reg_cls where
   sf : BitVec 1
+  opc : BitVec 2
+  shift : BitVec 2
+  N : BitVec 1
+  Rm : R
   imm6 : BitVec 6
   Rn : R
-  Rm : R
   Rd : R
-  shift : BitVec 2
-  opc : BitVec 2
-  N : BitVec 1
   deriving Repr
 instance : ToString Logical_shifted_reg_cls := ⟨reprStr⟩
 def decode_shift (a : BitVec 2) := a

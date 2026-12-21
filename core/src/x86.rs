@@ -388,29 +388,26 @@ fn layout(src: &[u8], minimum: usize, plan: &mut [Step; 32]) -> Result<(usize, u
 pub use crate::validator::x86 as validate;
 
 fn prefixes(b: &[u8], p: &mut usize) -> Result<(u8, bool, bool, bool)> {
-    let (mut op16, mut addr32, mut rexw) = (false, false, false);
-    let mut op = byte(b, p)?;
-    if (0x40..=0x4f).contains(&op) {
-        rexw = op & 8 != 0;
-        op = byte(b, p)?;
-    }
+    let mut seen = 0u8;
     loop {
-        match op {
-            0x66 => {
-                op16 = true;
-                rexw = false;
-            }
-            0x67 => {
-                addr32 = true;
-                rexw = false;
-            }
-            0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => rexw = false,
-            0x40..=0x4f => rexw = op & 8 != 0,
-            _ => break,
+        let op = byte(b, p)?;
+        let group = match op {
+            0xf0 => return Err(Error::Unsupported),
+            0xf2 | 0xf3 => 1,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => 2,
+            0x66 => 4,
+            0x67 => 8,
+            0x40..=0x47 => 16,
+            0x48..=0x4f => 32,
+            0xc4 | 0xc5 | 0x62 if seen & 0x35 != 0 => return Err(Error::Unsupported),
+            _ => return Ok((op, seen & 4 != 0, seen & 8 != 0, seen & 32 != 0)),
+        };
+        // A REX prefix must be last. Accept at most one prefix per group.
+        if seen >= 16 || seen & group != 0 {
+            return Err(Error::Unsupported);
         }
-        op = byte(b, p)?;
+        seen |= group;
     }
-    Ok((op, op16, addr32, rexw))
 }
 
 fn addressing(
@@ -425,22 +422,26 @@ fn addressing(
     if (map == 2) & (op == 0x7a) & (m < 0xc0) {
         return Err(Error::Unsupported);
     }
+    let ext = (m >> 3) & 7;
+    if (map == 1) & (op == 0x1f) & (ext != 0) {
+        return Err(Error::Unsupported);
+    }
     if map == 0 {
-        if (op == 0x8f) & (m & 0x38 != 0) {
-            return Err(Error::Unsupported);
-        }
-        // XBEGIN has a relative abort target, unlike ordinary C7 immediates.
-        if (op == 0xc7) & (m == 0xf8) {
-            return Err(Error::Unsupported);
-        }
-        if (op == 0xf6 || op == 0xf7) && (m >> 3) & 7 <= 1 {
-            imm = if op == 0xf6 { 1 } else { os };
-        }
         // Copying FF /2 or /3 would push the trampoline PC as the return link.
         if (op == 0xff) & (m & 0x30 == 0x10) {
             return Err(Error::Unsupported);
         }
-        if op == 0xff && matches!((m >> 3) & 7, 4 | 5) {
+        if (any_opcode!(op, 0x8f | 0xc6 | 0xc7) & (ext != 0))
+            | ((op == 0x8d) & (m >= 0xc0))
+            | ((op == 0xfe) & (ext > 1))
+            | ((op == 0xff) & ((ext == 7) | ((ext == 5) & (m >= 0xc0))))
+        {
+            return Err(Error::Unsupported);
+        }
+        if (op == 0xf6 || op == 0xf7) && ext <= 1 {
+            imm = if op == 0xf6 { 1 } else { os };
+        }
+        if op == 0xff && matches!(ext, 4 | 5) {
             i.terminal = true;
         }
     }

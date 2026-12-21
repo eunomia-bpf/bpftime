@@ -16,8 +16,8 @@ theorem step_agrees (s : Cpu) (b : Bytes) (n : Nat) (op : Op) (inst : Instr)
   rw [step,decoded,ready.1,ready.2]
   exact sem
 
-theorem scalar (s : Cpu) (p v : Addr) (r t : Reg) (len : Nat) :
-    Agrees .nop (.nop len) s p ∧
+theorem scalar (s : Cpu) (p v : Addr) (r t : Reg) (dst : Option Operand) :
+    Agrees .nop (.nop dst) s p ∧
     Agrees (.mov r t) (.mov .q (.reg r) (.reg t)) s p ∧
     Agrees (.imm r v) (.mov .q (.reg r) (.imm v)) s p ∧
     Agrees (.push r) (.push .q (.reg r)) s p ∧
@@ -25,10 +25,10 @@ theorem scalar (s : Cpu) (p v : Addr) (r t : Reg) (len : Nat) :
   exact ⟨rfl,rfl,rfl,rfl,rfl⟩
 
 theorem rip (s : Cpu) (p d : Addr) (r : Reg) :
-    Agrees (.rip 0x8b r d true) (.mov .q (.reg r) (.mem ⟨d⟩)) s p ∧
-    Agrees (.rip 0x89 r d true) (.mov .q (.mem ⟨d⟩) (.reg r)) s p ∧
-    Agrees (.rip 0x8d r d true) (.lea .q r ⟨d⟩) s p := by
-  have mask (x : Addr) : x &&& ~~~(0 : Addr) = x := by bv_decide
+    Agrees (.rip 0x8b r d true) (.mov .q (.reg r) (.mem ⟨d,none⟩)) s p ∧
+    Agrees (.rip 0x89 r d true) (.mov .q (.mem ⟨d,none⟩) (.reg r)) s p ∧
+    Agrees (.rip 0x8d r d true) (.lea .q r ⟨d,none⟩) s p := by
+  have mask (x : Addr) : x &&& ~~~(0 : Addr) = x := BitVec.and_allOnes
   refine ⟨rfl,?_,?_⟩ <;> unfold Agrees <;> simp only [execute,ite_true,mask] <;> rfl
 
 theorem transfer (s : Cpu) (p d : Addr) (valid : canonical (p+d)) :
@@ -45,11 +45,12 @@ theorem indirect (s : Cpu) (p : Addr) (r : Reg) (valid : canonical (s.gpr r)) :
 
 theorem ret (s : Cpu) (p : Addr) (valid : canonical (read s.mem (s.gpr 4) 8)) :
     Agrees (.ret 0) .ret s p := by
-  simp only [Agrees,eval,Cpu.readMem,Cpu.regs,Reg.rsp,valid,ite_true,execute,show s.gpr 4 + 8 + 0 = s.gpr 4 + 8 by bv_decide]
+  simp only [Agrees,eval,Cpu.readMem,Cpu.regs,Reg.rsp,valid,ite_true,execute,show s.gpr 4 + 8 + 0 = s.gpr 4 + 8 by simp]
   rfl
 
 theorem codes (s : Cpu) (c : Cc) : condition s.rflags c.ctorIdx = c.eval s.flags := by
-  cases c <;> simp [condition,Cc.ctorIdx,Cc.eval,Cpu.flags] <;> bv_decide
+  cases c <;> simp [condition,Cc.ctorIdx,Cc.eval,Cpu.flags] <;>
+    cases s.rflags[7] <;> cases s.rflags[11] <;> cases s.rflags[6] <;> cases s.rflags[0] <;> rfl
 
 theorem jcc (s : Cpu) (p d : Addr) (c : Cc) (valid : canonical (p+d)) :
     Agrees (.jcc c.ctorIdx d) (.jcc c d) s p := by
@@ -80,8 +81,8 @@ theorem arithmetic (s : Cpu) (p imm : Addr) (r : Reg) (sub : Bool) :
       Bool.not_true,Bool.not_false,Bool.true_and,parity,carry,sign,show 64 - 1 = (63 : Nat) by rfl] <;> rfl
 
 theorem ripTransfer (s : Cpu) (p d : Addr) (valid : canonical (read s.mem (p+d) 8)) :
-    Agrees (.jump true true d) (.call (.indirect (.mem ⟨d⟩))) s p ∧
-    Agrees (.jump false true d) (.jmp (.indirect (.mem ⟨d⟩))) s p := by
+    Agrees (.jump true true d) (.call (.indirect (.mem ⟨d,none⟩))) s p ∧
+    Agrees (.jump false true d) (.jmp (.indirect (.mem ⟨d,none⟩))) s p := by
   simp only [Agrees,eval,Cpu.readOperand,Cpu.readMem,Ea.offset,Cpu.setRipChecked,valid,ite_true]
   exact ⟨rfl,rfl⟩
 
@@ -96,6 +97,87 @@ theorem indirect_step (s : Cpu) (b : Bytes) (ready : s.halted = false ∧ s.faul
     step s b = eval s (s.rip+2) (.call (.indirect (.reg 0))) := by
   have decoded : decode b = (2,.indirectReg true 0) := by simp [decode,a,c] <;> rfl
   exact step_agrees _ _ _ _ _ ready decoded (indirect s (s.rip+2) 0 valid).1
+
+
+-- Translation either constructs a public instruction with its proof or fails.
+-- The caller supplies neither the local decode nor a semantic equivalence.
+def translate (s : Cpu) (p : Addr) (n : Nat) :
+    (op : Op) → Option {i : Instr // Agrees op i s p}
+  | .nop => if n == 4 then some ⟨.endbr64,rfl⟩ else some ⟨.nop none,rfl⟩
+  | .push r => some ⟨.push .q (.reg r),rfl⟩
+  | .pop r => some ⟨.pop .q (.reg r),rfl⟩
+  | .mov r t => some ⟨.mov .q (.reg r) (.reg t),rfl⟩
+  | .imm r v => some ⟨.mov .q (.reg r) (.imm v),rfl⟩
+  | .adjust d => some ⟨.lea .q 4 ⟨d,some 4⟩,rfl⟩
+  | .arith sub r v => some ⟨_,arithmetic s p v r sub⟩
+  | .rip 0x8b r d true => some ⟨_,(rip s p d r).1⟩
+  | .rip 0x89 r d true => some ⟨_,(rip s p d r).2.1⟩
+  | .rip 0x8d r d true => some ⟨_,(rip s p d r).2.2⟩
+  | .jump true false d => if h : canonical (p+d) then some ⟨_,(transfer s p d h).1⟩ else none
+  | .jump false false d => if h : canonical (p+d) then some ⟨_,(transfer s p d h).2⟩ else none
+  | .jump true true d =>
+    if h : canonical (read s.mem (p+d) 8) then some ⟨_,(ripTransfer s p d h).1⟩ else none
+  | .jump false true d =>
+    if h : canonical (read s.mem (p+d) 8) then some ⟨_,(ripTransfer s p d h).2⟩ else none
+  | .indirectReg true r => if h : canonical (s.gpr r) then some ⟨_,(indirect s p r h).1⟩ else none
+  | .indirectReg false r => if h : canonical (s.gpr r) then some ⟨_,(indirect s p r h).2⟩ else none
+  | .ret 0 => if h : canonical (read s.mem (s.gpr 4) 8) then some ⟨_,ret s p h⟩ else none
+  | .jcc k d =>
+    let codes : List Cc := [.o,.no,.b,.ae,.e,.ne,.be,.a,.s,.ns,.p,.np,.l,.ge,.le,.g]
+    let c := codes[k]?.getD .o
+    if eq : k = c.ctorIdx then
+      if h : canonical (p+d) then some ⟨.jcc c d,by rw [eq]; exact jcc s p d c h⟩ else none
+    else none
+  | _ => none
+
+private def applyRule (s : Cpu) (n : Nat) (op : Op) : Option Cpu :=
+  let p := s.rip + BitVec.ofNat 64 n
+  if s.halted || s.fault || n == 0 then none
+  else (translate s p n op).map fun i => eval s p i.val
+
+def publicStep (s : Cpu) (b : Bytes) : Option Cpu :=
+  let (n,op) := decode b
+  applyRule s n op
+
+theorem public_step (s t : Cpu) (b : Bytes) (ok : publicStep s b = some t) :
+    0 < (decode b).1 ∧ step s b = t := by
+  unfold publicStep at ok
+  cases dec : decode b with
+  | mk n op =>
+    rw [dec] at ok
+    change applyRule s n op = some t at ok
+    unfold applyRule at ok
+    split at ok
+    · contradiction
+    rename_i h
+    simp at h
+    cases ht : translate s (s.rip + BitVec.ofNat 64 n) n op with
+    | none => simp [ht] at ok
+    | some i =>
+      simp [ht] at ok
+      subst t
+      exact ⟨Nat.pos_of_ne_zero h.2,step_agrees _ _ _ _ _ h.1 dec i.property⟩
+
+def run (s : Cpu) : Nat → Option Cpu
+  | 0 => some s
+  | n+1 => (publicStep s fun i => s.mem (s.rip + BitVec.ofNat 64 i)).bind fun t => run t n
+
+theorem stream (n : Nat) (s t : Cpu) (ok : run s n = some t) : steps s n = t := by
+  induction n generalizing s with
+  | zero => exact Option.some.inj ok
+  | succ n ih =>
+    obtain ⟨u,one,more⟩ := Option.bind_eq_some_iff.mp ok
+    rw [steps,(public_step _ _ _ one).2]
+    exact ih u more
+
+-- Entry addresses are the ends of the five (fast path, three) instructions.
+def entry (s : Cpu) (site : Addr) (fast : Bool) : Cpu :=
+  let p := s.rip
+  let t := eval s (p+4) .endbr64
+  let u := if fast then t else
+    eval (eval t (p+12) (.lea .q 4 ⟨-128,some 4⟩)) (p+14) (.push .q (.reg 11))
+  let v := eval u (p + (if fast then 14 else 24)) (.mov .q (.reg 11) (.imm site))
+  eval v (p + (if fast then 20 else 30)) (.jmp (.indirect (.mem ⟨0,none⟩)))
 
 end Intel
 
@@ -112,7 +194,7 @@ theorem nop (s : State) (d : Addr) :
     execute s .hint d (s.pc+4) = exec_hints ⟨0,0⟩ s := rfl
 
 theorem ret (s : State) (r : R) (d p : Addr) (ordinary : r ≠ 31#5) :
-    execute s (.indirect r.toNat) d p = exec_uncond_branch_reg ⟨2,31,0,0,r⟩ s := by
+    execute s (.indirect r.toNat) d p = exec_uncond_branch_reg ⟨2,31,0,r,0⟩ s := by
   simp [exec_uncond_branch_reg,read_gpr,ordinary,read_gpr_zr,execute,write_pc]
 
 private theorem scaled (i : BitVec n) (k : Nat) (hn : 0 < n) :
@@ -138,7 +220,7 @@ theorem branch (s : State) (i : BitVec 26) (link : Bool) :
 theorem address (s : State) (r : R) (hi : BitVec 19) (lo : BitVec 2) (page : Bool) :
     let v := (hi ++ lo).signExtend 64
     let d := if page then (s.pc &&& ~~~(4095 : Addr)) + (v <<< 12) else s.pc + v
-    execute s (.address r.toNat) d (s.pc+4) = exec_pc_rel_addressing ⟨ofBool page,hi,lo,r⟩ s := by
+    execute s (.address r.toNat) d (s.pc+4) = exec_pc_rel_addressing ⟨ofBool page,lo,hi,r⟩ s := by
   have off : (hi ++ lo).signExtend 64 <<< 12 =
       signExtend 64 (hi ++ lo ++ BitVec.zero 12) := scaled (hi ++ lo) 12 (by decide)
   have mask : s.pc &&& ~~~(4095 : Addr) = partInstall 0 12 0#12 s.pc := by
@@ -183,7 +265,7 @@ theorem single (s : State) (r : R) (d off : Addr) (load : Bool)
 
 set_option maxHeartbeats 1800000 in
 theorem condition_eq (s : State) (i : BitVec 19) (c : BitVec 4) :
-    AArch64.cond s.nzcv c.toNat = Cond_branch_imm_inst.condition_holds ⟨i,c⟩ s := by
+    AArch64.cond s.nzcv c.toNat = Cond_branch_imm_inst.condition_holds ⟨i,0,c⟩ s := by
   have bit (n : Nat) : lsb s.nzcv n = BitVec.ofBool (s.nzcv.getLsbD n) := by
     apply BitVec.eq_of_getLsbD_eq
     intro j hj
@@ -199,7 +281,7 @@ theorem condition_eq (s : State) (i : BitVec 19) (c : BitVec 4) :
 
 theorem bcond (s : State) (i : BitVec 19) (c : BitVec 4) :
     execute s (.cc c.toNat) (s.pc + (i.signExtend 64 <<< 2)) (s.pc+4) =
-      exec_cond_branch_imm ⟨i,c⟩ s := by
+      exec_cond_branch_imm ⟨i,0,c⟩ s := by
   have off : i.signExtend 64 <<< 2 = signExtend 64 (i ++ 0#2) := scaled i 2 (by decide)
   simp only [execute,condition_eq s i c,off]
   rfl
@@ -260,7 +342,7 @@ theorem pair (s : State) (r t : R) (d off : Addr) (load : Bool)
 
 theorem mov (s : State) (r t : R) (d : Addr) :
     execute s (.mov r.toNat t.toNat) d (s.pc+4) =
-      exec_logical_shifted_reg ⟨1,0,31,t,r,0,1,0⟩ s := by
+      exec_logical_shifted_reg ⟨1,1,0,0,t,0,31,r⟩ s := by
   change _ = {put s r.toNat ((0 : Addr) ||| (reg s t.toNat <<< (0 : Nat))) with pc := s.pc+4}
   simp
   rfl
@@ -281,7 +363,78 @@ theorem branch_step (s : State) (w : Word) (ready : s.fault = false)
   simp only [decode,code,ite_true,target,other,Bool.false_eq_true,ite_false]
   exact branch s _ _
 
-theorem br_gap (s : State) (r : R) :
-    (exec_uncond_branch_reg ⟨0,31,0,0,r⟩ s).fault = true := rfl
+-- The public revision implements only RET. BR has a different branch type.
+theorem upstream_br_unimplemented (s : State) (r : R) :
+    (exec_uncond_branch_reg ⟨0,31,0,r,0⟩ s).fault = true := rfl
+
+-- Arm ARM BR Xn, projected to PC, GPRs, flags and flat memory.
+-- BranchTo(X[n], BranchType_INDIR) does not write a link register.
+def branchIndirect (s : State) (r : R) : State :=
+  write_pc (read_gpr_zr 64 r s) s
+
+theorem br_agrees (s : State) (r : R) (ready : s.fault = false) :
+    step s (0xd61f0000 ||| (r.zeroExtend 32 <<< 5)) = branchIndirect s r := by
+  have dec : ∀ n : R, decode (0xd61f0000 ||| (n.zeroExtend 32 <<< 5)) =
+      .indirect n.toNat := by decide +kernel
+  rw [step, ite_eq_right (by simp [ready]), dec]
+  simp [execute, branchIndirect, write_pc, read_gpr_zr]
+
+-- Read each field from the word. An unsupported form has no public execution.
+private def check (s : State) (w : Word) (ready : s.fault = false)
+    (op : Op) (dest : Addr) {t : State}
+    (proof : execute s op dest (s.pc+4) = t) : Option {u : State // step s w = u} :=
+  if h : decode w = op ∧ target w s.pc = dest then
+    some ⟨t,step_agrees s w op t ready h.1 (h.2.symm ▸ proof)⟩
+  else none
+
+def publicStep (s : State) (w : Word) : Option {t : State // step s w = t} :=
+  if ready : s.fault = false then
+    let r := w.extractLsb' 0 5
+    let rn := w.extractLsb' 5 5
+    let hi := w.extractLsb' 5 19
+    let lo := w.extractLsb' 29 2
+    let p := target w s.pc
+    let load := w.getLsbD 22
+    let imm := w.extractLsb' 10 12
+    let sub := w.getLsbD 30
+    if b : w &&& 0x7c000000 == 0x14000000 then
+      some ⟨_,branch_step s w ready b⟩
+    else if br : w = 0xd61f0000 ||| (rn.zeroExtend 32 <<< 5) then
+      some ⟨branchIndirect s rn, by exact (congrArg (step s) br).trans (br_agrees s rn ready)⟩
+    else if w &&& 0xfffffc1f == 0xd65f0000 then
+      if h : rn ≠ 31 then check s w ready _ _ (ret s rn p (s.pc+4) h) else none
+    else if w == 0xd503201f then check s w ready _ _ (nop s p)
+    else if w &&& 0xff000010 == 0x54000000 then
+      check s w ready _ _ (bcond s hi (w.extractLsb' 0 4))
+    else if w &&& 0x1f000000 == 0x10000000 then
+      check s w ready _ _ (address s r hi lo (w.getLsbD 31))
+    else if w &&& 0xdf800000 == 0xd2800000 then
+      check s w ready _ _ (moveWide s r (w.extractLsb' 21 2) (w.extractLsb' 5 16) (w.getLsbD 29) p)
+    else if w &&& 0xffe0ffe0 == 0xaa0003e0 then
+      check s w ready _ _ (mov s r (w.extractLsb' 16 5) p)
+    else if w &&& 0xbfc003ff == 0x910003ff then
+      check s w ready _ _ (stack s imm sub p)
+    else if h : CheckSPAlignment s then
+      if w &&& 0xff8003e0 == 0xf90003e0 then
+        check s w ready _ _ (single s r p (imm.zeroExtend 64 <<< 3) load h)
+      else if w &&& 0xff8003e0 == 0xa90003e0 && (!load || r != w.extractLsb' 10 5) then
+        check s w ready _ _ (pair s r (w.extractLsb' 10 5) p
+          ((w.extractLsb' 15 7).signExtend 64 <<< 3) load h)
+      else none
+    else none
+  else none
+
+def run (s : State) : Nat → Option State
+  | 0 => some s
+  | n+1 => (publicStep s (read s.mem s.pc 4)).bind fun t => run t.val n
+
+theorem stream (n : Nat) (s t : State) (ok : run s n = some t) : steps s n = t := by
+  induction n generalizing s with
+  | zero => exact Option.some.inj ok
+  | succ n ih =>
+    obtain ⟨u,_,more⟩ := Option.bind_eq_some_iff.mp ok
+    rw [steps,u.property]
+    exact ih u.val more
+
 end Arm
 end PublicIsa

@@ -1659,7 +1659,7 @@ def x86.byte
       ok (r1, p)
 
 /-- [inline_hook_core::x86::addressing]:
-    Source: 'core/src/x86.rs', lines 416:0-474:1 -/
+    Source: 'core/src/x86.rs', lines 413:0-475:1 -/
 def x86.addressing
   (b : Slice Std.U8) (p : Std.Usize) (p1 : (Std.U8 × Std.U8))
   (p2 : (Std.Usize × Bool)) (i : x86.Instruction) (imm : Std.Usize) :
@@ -1675,58 +1675,58 @@ def x86.addressing
     if ((map = 2#u8) && (op = 122#u8)) && (val < 192#u8)
     then ok (core.result.Result.Err Error.Unsupported, p3)
     else
-      if map = 0#u8
-      then
-        let i1 ← lift (val &&& 56#u8)
-        if (op = 143#u8) && (i1 != 0#u8)
-        then ok (core.result.Result.Err Error.Unsupported, p3)
-        else
-          if (op = 199#u8) && (val = 248#u8)
+      let i1 ← val >>> 3#i32
+      let ext ← lift (i1 &&& 7#u8)
+      if ((map = 1#u8) && (op = 31#u8)) && (ext != 0#u8)
+      then ok (core.result.Result.Err Error.Unsupported, p3)
+      else
+        if map = 0#u8
+        then
+          let i2 ← lift (val &&& 48#u8)
+          if (op = 255#u8) && (i2 = 16#u8)
           then ok (core.result.Result.Err Error.Unsupported, p3)
           else
-            let (p4, imm1) ←
-              if op = 246#u8
-              then
-                do
-                let i2 ← val >>> 3#i32
-                let i3 ← lift (i2 &&& 7#u8)
-                if i3 <= 1#u8
-                then
-                  let i4 ← if op = 246#u8
-                             then ok 1#usize
-                             else ok os
-                  ok (p3, i4)
-                else ok (p3, imm)
-              else
-                if op = 247#u8
-                then
-                  do
-                  let i2 ← val >>> 3#i32
-                  let i3 ← lift (i2 &&& 7#u8)
-                  if i3 <= 1#u8
-                  then
-                    let i4 ← if op = 246#u8
-                               then ok 1#usize
-                               else ok os
-                    ok (p3, i4)
-                  else ok (p3, imm)
-                else ok (p3, imm)
-            let i2 ← lift (val &&& 48#u8)
-            if (op = 255#u8) && (i2 = 16#u8)
-            then ok (core.result.Result.Err Error.Unsupported, p4)
+            let b1 ← match op with
+                       | 143#uscalar => ok true
+                       | _ => ok false
+            let b2 ← match op with
+                       | 198#uscalar => ok true
+                       | _ => ok false
+            let b3 ← match op with
+                       | 199#uscalar => ok true
+                       | _ => ok false
+            if (((((b1 || b2) || b3) && (ext != 0#u8)) || ((op = 141#u8) &&
+              (val >= 192#u8))) || ((op = 254#u8) && (ext > 1#u8))) || ((op =
+              255#u8) && ((ext = 7#u8) || ((ext = 5#u8) && (val >= 192#u8))))
+            then ok (core.result.Result.Err Error.Unsupported, p3)
             else
+              let imm1 ←
+                if op = 246#u8
+                then
+                  if ext <= 1#u8
+                  then if op = 246#u8
+                       then ok 1#usize
+                       else ok os
+                  else ok imm
+                else
+                  if op = 247#u8
+                  then
+                    if ext <= 1#u8
+                    then if op = 246#u8
+                         then ok 1#usize
+                         else ok os
+                    else ok imm
+                  else ok imm
               let i3 ←
                 if op = 255#u8
                 then
                   do
-                  let i4 ← val >>> 3#i32
-                  let i5 ← lift (i4 &&& 7#u8)
-                  let b1 ←
-                    match i5 with
+                  let b4 ←
+                    match ext with
                     | 4#uscalar => ok true
                     | 5#uscalar => ok true
                     | _ => ok false
-                  if b1
+                  if b4
                   then ok { i with terminal := true }
                   else ok i
                 else ok i
@@ -1736,12 +1736,12 @@ def x86.addressing
               then
                 if rm = 4#u8
                 then
-                  let (r1, p5) ← x86.byte b p4
+                  let (r1, p4) ← x86.byte b p3
                   let cf1 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
                   match cf1 with
                   | core.ops.control_flow.ControlFlow.Continue val1 =>
-                    let (p6, disp) ←
+                    let (p5, disp) ←
                       if mode = 0#u8
                       then
                         do
@@ -1749,14 +1749,14 @@ def x86.addressing
                         let i5 ← if i4 = 5#u8
                                    then ok 4#usize
                                    else ok 0#usize
-                        ok (p5, i5)
-                      else ok (p5, 0#usize)
+                        ok (p4, i5)
+                      else ok (p4, 0#usize)
                     if mode = 0#u8
                     then
                       if rm = 5#u8
                       then
                         if addr32
-                        then ok (core.result.Result.Err Error.Unsupported, p6)
+                        then ok (core.result.Result.Err Error.Unsupported, p5)
                         else
                           let disp1 ←
                             if mode = 1#u8
@@ -1766,15 +1766,15 @@ def x86.addressing
                             if mode = 2#u8
                             then ok 4#usize
                             else ok disp1
-                          let p7 ← p6 + disp2
+                          let p6 ← p5 + disp2
                           ok (core.result.Result.Ok
                             ({
                                i3
                                  with
-                                 displacement := p6,
+                                 displacement := p5,
                                  width := 4#usize,
                                  relative := x86.Relative.Rip
-                             }, imm1), p7)
+                             }, imm1), p6)
                       else
                         let disp1 ←
                           if mode = 1#u8
@@ -1784,8 +1784,8 @@ def x86.addressing
                           if mode = 2#u8
                           then ok 4#usize
                           else ok disp1
-                        let p7 ← p6 + disp2
-                        ok (core.result.Result.Ok (i3, imm1), p7)
+                        let p6 ← p5 + disp2
+                        ok (core.result.Result.Ok (i3, imm1), p6)
                     else
                       let disp1 ← if mode = 1#u8
                                     then ok 1#usize
@@ -1794,21 +1794,21 @@ def x86.addressing
                         if mode = 2#u8
                         then ok 4#usize
                         else ok disp1
-                      let p7 ← p6 + disp2
-                      ok (core.result.Result.Ok (i3, imm1), p7)
+                      let p6 ← p5 + disp2
+                      ok (core.result.Result.Ok (i3, imm1), p6)
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r2 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                         (x86.Instruction × Std.Usize)
                         (core.convert.From.Blanket Error) residual
-                    ok (r2, p5)
+                    ok (r2, p4)
                 else
                   if mode = 0#u8
                   then
                     if rm = 5#u8
                     then
                       if addr32
-                      then ok (core.result.Result.Err Error.Unsupported, p4)
+                      then ok (core.result.Result.Err Error.Unsupported, p3)
                       else
                         let disp ←
                           if mode = 1#u8
@@ -1818,15 +1818,15 @@ def x86.addressing
                           if mode = 2#u8
                           then ok 4#usize
                           else ok disp
-                        let p5 ← p4 + disp1
+                        let p4 ← p3 + disp1
                         ok (core.result.Result.Ok
                           ({
                              i3
                                with
-                               displacement := p4,
+                               displacement := p3,
                                width := 4#usize,
                                relative := x86.Relative.Rip
-                           }, imm1), p5)
+                           }, imm1), p4)
                     else
                       let disp ←
                         if mode = 1#u8
@@ -1835,8 +1835,8 @@ def x86.addressing
                       let disp1 ← if mode = 2#u8
                                     then ok 4#usize
                                     else ok disp
-                      let p5 ← p4 + disp1
-                      ok (core.result.Result.Ok (i3, imm1), p5)
+                      let p4 ← p3 + disp1
+                      ok (core.result.Result.Ok (i3, imm1), p4)
                   else
                     let disp ← if mode = 1#u8
                                  then ok 1#usize
@@ -1844,15 +1844,15 @@ def x86.addressing
                     let disp1 ← if mode = 2#u8
                                   then ok 4#usize
                                   else ok disp
-                    let p5 ← p4 + disp1
-                    ok (core.result.Result.Ok (i3, imm1), p5)
+                    let p4 ← p3 + disp1
+                    ok (core.result.Result.Ok (i3, imm1), p4)
               else
                 if mode = 0#u8
                 then
                   if rm = 5#u8
                   then
                     if addr32
-                    then ok (core.result.Result.Err Error.Unsupported, p4)
+                    then ok (core.result.Result.Err Error.Unsupported, p3)
                     else
                       let disp ←
                         if mode = 1#u8
@@ -1861,15 +1861,15 @@ def x86.addressing
                       let disp1 ← if mode = 2#u8
                                     then ok 4#usize
                                     else ok disp
-                      let p5 ← p4 + disp1
+                      let p4 ← p3 + disp1
                       ok (core.result.Result.Ok
                         ({
                            i3
                              with
-                             displacement := p4,
+                             displacement := p3,
                              width := 4#usize,
                              relative := x86.Relative.Rip
-                         }, imm1), p5)
+                         }, imm1), p4)
                   else
                     let disp ← if mode = 1#u8
                                  then ok 1#usize
@@ -1877,8 +1877,8 @@ def x86.addressing
                     let disp1 ← if mode = 2#u8
                                   then ok 4#usize
                                   else ok disp
-                    let p5 ← p4 + disp1
-                    ok (core.result.Result.Ok (i3, imm1), p5)
+                    let p4 ← p3 + disp1
+                    ok (core.result.Result.Ok (i3, imm1), p4)
                 else
                   let disp ← if mode = 1#u8
                                then ok 1#usize
@@ -1886,52 +1886,63 @@ def x86.addressing
                   let disp1 ← if mode = 2#u8
                                 then ok 4#usize
                                 else ok disp
-                  let p5 ← p4 + disp1
-                  ok (core.result.Result.Ok (i3, imm1), p5)
-      else
-        let mode ← val >>> 6#i32
-        let rm ← lift (val &&& 7#u8)
-        if mode != 3#u8
-        then
-          if rm = 4#u8
+                  let p4 ← p3 + disp1
+                  ok (core.result.Result.Ok (i3, imm1), p4)
+        else
+          let mode ← val >>> 6#i32
+          let rm ← lift (val &&& 7#u8)
+          if mode != 3#u8
           then
-            let (r1, p4) ← x86.byte b p3
-            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let (p5, disp) ←
+            if rm = 4#u8
+            then
+              let (r1, p4) ← x86.byte b p3
+              let cf1 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let (p5, disp) ←
+                  if mode = 0#u8
+                  then
+                    do
+                    let i2 ← lift (val1 &&& 7#u8)
+                    let i3 ← if i2 = 5#u8
+                               then ok 4#usize
+                               else ok 0#usize
+                    ok (p4, i3)
+                  else ok (p4, 0#usize)
                 if mode = 0#u8
                 then
-                  do
-                  let i1 ← lift (val1 &&& 7#u8)
-                  let i2 ← if i1 = 5#u8
-                             then ok 4#usize
-                             else ok 0#usize
-                  ok (p4, i2)
-                else ok (p4, 0#usize)
-              if mode = 0#u8
-              then
-                if rm = 5#u8
-                then
-                  if addr32
-                  then ok (core.result.Result.Err Error.Unsupported, p5)
+                  if rm = 5#u8
+                  then
+                    if addr32
+                    then ok (core.result.Result.Err Error.Unsupported, p5)
+                    else
+                      let disp1 ←
+                        if mode = 1#u8
+                        then ok 1#usize
+                        else ok 4#usize
+                      let disp2 ←
+                        if mode = 2#u8
+                        then ok 4#usize
+                        else ok disp1
+                      let p6 ← p5 + disp2
+                      ok (core.result.Result.Ok
+                        ({
+                           i
+                             with
+                             displacement := p5,
+                             width := 4#usize,
+                             relative := x86.Relative.Rip
+                         }, imm), p6)
                   else
-                    let disp1 ←
-                      if mode = 1#u8
-                      then ok 1#usize
-                      else ok 4#usize
+                    let disp1 ← if mode = 1#u8
+                                  then ok 1#usize
+                                  else ok disp
                     let disp2 ← if mode = 2#u8
                                   then ok 4#usize
                                   else ok disp1
                     let p6 ← p5 + disp2
-                    ok (core.result.Result.Ok
-                      ({
-                         i
-                           with
-                           displacement := p5,
-                           width := 4#usize,
-                           relative := x86.Relative.Rip
-                       }, imm), p6)
+                    ok (core.result.Result.Ok (i, imm), p6)
                 else
                   let disp1 ← if mode = 1#u8
                                 then ok 1#usize
@@ -1941,21 +1952,53 @@ def x86.addressing
                                 else ok disp1
                   let p6 ← p5 + disp2
                   ok (core.result.Result.Ok (i, imm), p6)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r2 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (x86.Instruction × Std.Usize) (core.convert.From.Blanket
+                    Error) residual
+                ok (r2, p4)
+            else
+              if mode = 0#u8
+              then
+                if rm = 5#u8
+                then
+                  if addr32
+                  then ok (core.result.Result.Err Error.Unsupported, p3)
+                  else
+                    let disp ← if mode = 1#u8
+                                 then ok 1#usize
+                                 else ok 4#usize
+                    let disp1 ← if mode = 2#u8
+                                  then ok 4#usize
+                                  else ok disp
+                    let p4 ← p3 + disp1
+                    ok (core.result.Result.Ok
+                      ({
+                         i
+                           with
+                           displacement := p3,
+                           width := 4#usize,
+                           relative := x86.Relative.Rip
+                       }, imm), p4)
+                else
+                  let disp ← if mode = 1#u8
+                               then ok 1#usize
+                               else ok 0#usize
+                  let disp1 ← if mode = 2#u8
+                                then ok 4#usize
+                                else ok disp
+                  let p4 ← p3 + disp1
+                  ok (core.result.Result.Ok (i, imm), p4)
               else
-                let disp1 ← if mode = 1#u8
-                              then ok 1#usize
-                              else ok disp
-                let disp2 ← if mode = 2#u8
+                let disp ← if mode = 1#u8
+                             then ok 1#usize
+                             else ok 0#usize
+                let disp1 ← if mode = 2#u8
                               then ok 4#usize
-                              else ok disp1
-                let p6 ← p5 + disp2
-                ok (core.result.Result.Ok (i, imm), p6)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r2 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (x86.Instruction × Std.Usize) (core.convert.From.Blanket
-                  Error) residual
-              ok (r2, p4)
+                              else ok disp
+                let p4 ← p3 + disp1
+                ok (core.result.Result.Ok (i, imm), p4)
           else
             if mode = 0#u8
             then
@@ -1997,47 +2040,6 @@ def x86.addressing
                             else ok disp
               let p4 ← p3 + disp1
               ok (core.result.Result.Ok (i, imm), p4)
-        else
-          if mode = 0#u8
-          then
-            if rm = 5#u8
-            then
-              if addr32
-              then ok (core.result.Result.Err Error.Unsupported, p3)
-              else
-                let disp ← if mode = 1#u8
-                             then ok 1#usize
-                             else ok 4#usize
-                let disp1 ← if mode = 2#u8
-                              then ok 4#usize
-                              else ok disp
-                let p4 ← p3 + disp1
-                ok (core.result.Result.Ok
-                  ({
-                     i
-                       with
-                       displacement := p3,
-                       width := 4#usize,
-                       relative := x86.Relative.Rip
-                   }, imm), p4)
-            else
-              let disp ← if mode = 1#u8
-                           then ok 1#usize
-                           else ok 0#usize
-              let disp1 ← if mode = 2#u8
-                            then ok 4#usize
-                            else ok disp
-              let p4 ← p3 + disp1
-              ok (core.result.Result.Ok (i, imm), p4)
-          else
-            let disp ← if mode = 1#u8
-                         then ok 1#usize
-                         else ok 0#usize
-            let disp1 ← if mode = 2#u8
-                          then ok 4#usize
-                          else ok disp
-            let p4 ← p3 + disp1
-            ok (core.result.Result.Ok (i, imm), p4)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -2046,397 +2048,233 @@ def x86.addressing
     ok (r1, p3)
 
 /-- [inline_hook_core::x86::prefixes]: loop body 0:
-    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
+    Source: 'core/src/x86.rs', lines 392:4-411:1 -/
 @[rust_loop_body]
-def x86.prefixes_loop0.body
-  (b : Slice Std.U8) (op : Std.U8) (p : Std.Usize) (op16 : Bool)
-  (addr32 : Bool) (rexw : Bool) :
-  RustM (ControlFlow (Std.U8 × Std.Usize × Bool × Bool × Bool)
-    ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) × Std.Usize))
-  := do
-  match op with
-  | 102#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, true, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 103#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, true, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 240#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 242#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 243#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 38#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 46#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 54#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 62#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 100#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 101#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | _ =>
-    if 64#u8 <= op
-    then
-      if op <= 79#u8
-      then
-        let i ← lift (op &&& 8#u8)
-        let (r, p1) ← x86.byte b p
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          ok (cont (val, p1, op16, addr32, i != 0#u8))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket
-              Error) residual
-          ok (done (r1, p1))
-      else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
-    else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
-
-/-- [inline_hook_core::x86::prefixes]: loop 0:
-    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
-@[rust_loop]
-def x86.prefixes_loop0
-  (op : Std.U8) (b : Slice Std.U8) (p : Std.Usize) (op16 : Bool)
-  (addr32 : Bool) (rexw : Bool) :
-  RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
-    Std.Usize)
-  := do
-  loop
-    (fun (op1, p1, op161, addr321, rexw1) => x86.prefixes_loop0.body b op1 p1
-      op161 addr321 rexw1)
-    (op, p, op16, addr32, rexw)
-
-/-- [inline_hook_core::x86::prefixes]: loop body 1:
-    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
-@[rust_loop_body]
-def x86.prefixes_loop1.body
-  (b : Slice Std.U8) (op : Std.U8) (p : Std.Usize) (op16 : Bool)
-  (addr32 : Bool) (rexw : Bool) :
-  RustM (ControlFlow (Std.U8 × Std.Usize × Bool × Bool × Bool)
-    ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) × Std.Usize))
-  := do
-  match op with
-  | 102#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, true, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 103#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, true, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 240#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 242#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 243#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 38#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 46#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 54#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 62#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 100#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | 101#uscalar =>
-    let (r, p1) ← x86.byte b p
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      ok (cont (val, p1, op16, addr32, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-          residual
-      ok (done (r1, p1))
-  | _ =>
-    if 64#u8 <= op
-    then
-      if op <= 79#u8
-      then
-        let i ← lift (op &&& 8#u8)
-        let (r, p1) ← x86.byte b p
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          ok (cont (val, p1, op16, addr32, i != 0#u8))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket
-              Error) residual
-          ok (done (r1, p1))
-      else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
-    else ok (done (core.result.Result.Ok (op, op16, addr32, rexw), p))
-
-/-- [inline_hook_core::x86::prefixes]: loop 1:
-    Source: 'core/src/x86.rs', lines 397:4-414:1 -/
-@[rust_loop]
-def x86.prefixes_loop1
-  (op : Std.U8) (b : Slice Std.U8) (p : Std.Usize) (op16 : Bool)
-  (addr32 : Bool) (rexw : Bool) :
-  RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
-    Std.Usize)
-  := do
-  loop
-    (fun (op1, p1, op161, addr321, rexw1) => x86.prefixes_loop1.body b op1 p1
-      op161 addr321 rexw1)
-    (op, p, op16, addr32, rexw)
-
-/-- [inline_hook_core::x86::prefixes]:
-    Source: 'core/src/x86.rs', lines 390:0-414:1 -/
-def x86.prefixes
-  (b : Slice Std.U8) (p : Std.Usize) :
-  RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
-    Std.Usize)
+def x86.prefixes_loop.body
+  (b : Slice Std.U8) (p : Std.Usize) (seen : Std.U8) :
+  RustM (ControlFlow (Std.Usize × Std.U8) ((core.result.Result (Std.U8 × Bool
+    × Bool × Bool) Error) × Std.Usize))
   := do
   let (r, p1) ← x86.byte b p
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let ri ← core.ops.range.RangeInclusive.new 64#u8 79#u8
-    let b1 ←
-      core.ops.range.RangeInclusive.contains core.U8.Insts.CoreCmpPartialOrdU8
-        core.U8.Insts.CoreCmpPartialOrdU8 core.U8.Insts.CoreCmpPartialOrdU8 ri
-        val
-    if b1
-    then
-      let i ← lift (val &&& 8#u8)
-      let (r1, p2) ← x86.byte b p1
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        x86.prefixes_loop0 val1 b p2 false false (i != 0#u8)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
-            residual
-        ok (r2, p2)
-    else x86.prefixes_loop1 val b p1 false false false
+    match val with
+    | 240#uscalar => ok (done (core.result.Result.Err Error.Unsupported, p1))
+    | 242#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 1#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 1#u8)
+             ok (cont (p1, seen1))
+    | 243#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 1#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 1#u8)
+             ok (cont (p1, seen1))
+    | 38#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 46#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 54#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 62#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 100#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 101#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 2#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 2#u8)
+             ok (cont (p1, seen1))
+    | 102#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 4#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 4#u8)
+             ok (cont (p1, seen1))
+    | 103#uscalar =>
+      if seen >= 16#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i ← lift (seen &&& 8#u8)
+        if i != 0#u8
+        then ok (done (core.result.Result.Err Error.Unsupported, p1))
+        else let seen1 ← lift (seen ||| 8#u8)
+             ok (cont (p1, seen1))
+    | 196#uscalar =>
+      let i ← lift (seen &&& 53#u8)
+      if i != 0#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i1 ← lift (seen &&& 4#u8)
+        let i2 ← lift (seen &&& 8#u8)
+        let i3 ← lift (seen &&& 32#u8)
+        ok (done (core.result.Result.Ok (val, i1 != 0#u8, i2 != 0#u8, i3 !=
+          0#u8), p1))
+    | 197#uscalar =>
+      let i ← lift (seen &&& 53#u8)
+      if i != 0#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i1 ← lift (seen &&& 4#u8)
+        let i2 ← lift (seen &&& 8#u8)
+        let i3 ← lift (seen &&& 32#u8)
+        ok (done (core.result.Result.Ok (val, i1 != 0#u8, i2 != 0#u8, i3 !=
+          0#u8), p1))
+    | 98#uscalar =>
+      let i ← lift (seen &&& 53#u8)
+      if i != 0#u8
+      then ok (done (core.result.Result.Err Error.Unsupported, p1))
+      else
+        let i1 ← lift (seen &&& 4#u8)
+        let i2 ← lift (seen &&& 8#u8)
+        let i3 ← lift (seen &&& 32#u8)
+        ok (done (core.result.Result.Ok (val, i1 != 0#u8, i2 != 0#u8, i3 !=
+          0#u8), p1))
+    | _ =>
+      if 64#u8 <= val
+      then
+        if val <= 71#u8
+        then
+          if seen >= 16#u8
+          then ok (done (core.result.Result.Err Error.Unsupported, p1))
+          else
+            let i ← lift (seen &&& 16#u8)
+            if i != 0#u8
+            then ok (done (core.result.Result.Err Error.Unsupported, p1))
+            else let seen1 ← lift (seen ||| 16#u8)
+                 ok (cont (p1, seen1))
+        else
+          if 72#u8 <= val
+          then
+            if val <= 79#u8
+            then
+              if seen >= 16#u8
+              then ok (done (core.result.Result.Err Error.Unsupported, p1))
+              else
+                let i ← lift (seen &&& 32#u8)
+                if i != 0#u8
+                then ok (done (core.result.Result.Err Error.Unsupported, p1))
+                else let seen1 ← lift (seen ||| 32#u8)
+                     ok (cont (p1, seen1))
+            else
+              let i ← lift (seen &&& 4#u8)
+              let i1 ← lift (seen &&& 8#u8)
+              let i2 ← lift (seen &&& 32#u8)
+              ok (done (core.result.Result.Ok (val, i != 0#u8, i1 != 0#u8, i2
+                != 0#u8), p1))
+          else
+            let i ← lift (seen &&& 4#u8)
+            let i1 ← lift (seen &&& 8#u8)
+            let i2 ← lift (seen &&& 32#u8)
+            ok (done (core.result.Result.Ok (val, i != 0#u8, i1 != 0#u8, i2 !=
+              0#u8), p1))
+      else
+        if 72#u8 <= val
+        then
+          if val <= 79#u8
+          then
+            if seen >= 16#u8
+            then ok (done (core.result.Result.Err Error.Unsupported, p1))
+            else
+              let i ← lift (seen &&& 32#u8)
+              if i != 0#u8
+              then ok (done (core.result.Result.Err Error.Unsupported, p1))
+              else let seen1 ← lift (seen ||| 32#u8)
+                   ok (cont (p1, seen1))
+          else
+            let i ← lift (seen &&& 4#u8)
+            let i1 ← lift (seen &&& 8#u8)
+            let i2 ← lift (seen &&& 32#u8)
+            ok (done (core.result.Result.Ok (val, i != 0#u8, i1 != 0#u8, i2 !=
+              0#u8), p1))
+        else
+          let i ← lift (seen &&& 4#u8)
+          let i1 ← lift (seen &&& 8#u8)
+          let i2 ← lift (seen &&& 32#u8)
+          ok (done (core.result.Result.Ok (val, i != 0#u8, i1 != 0#u8, i2 !=
+            0#u8), p1))
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         (Std.U8 × Bool × Bool × Bool) (core.convert.From.Blanket Error)
         residual
-    ok (r1, p1)
+    ok (done (r1, p1))
+
+/-- [inline_hook_core::x86::prefixes]: loop 0:
+    Source: 'core/src/x86.rs', lines 392:4-411:1 -/
+@[rust_loop]
+def x86.prefixes_loop
+  (b : Slice Std.U8) (p : Std.Usize) (seen : Std.U8) :
+  RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
+    Std.Usize)
+  := do
+  loop
+    (fun (p1, seen1) => x86.prefixes_loop.body b p1 seen1)
+    (p, seen)
+
+/-- [inline_hook_core::x86::prefixes]:
+    Source: 'core/src/x86.rs', lines 390:0-411:1 -/
+@[reducible]
+def x86.prefixes
+  (b : Slice Std.U8) (p : Std.Usize) :
+  RustM ((core.result.Result (Std.U8 × Bool × Bool × Bool) Error) ×
+    Std.Usize)
+  := do
+  x86.prefixes_loop b p 0#u8
 
 /-- [inline_hook_core::x86::extended]:
-    Source: 'core/src/x86.rs', lines 490:0-502:1 -/
+    Source: 'core/src/x86.rs', lines 491:0-503:1 -/
 def x86.extended (op : Std.U8) : RustM Bool := do
   let b ←
     if 16#u8 <= op
@@ -2489,7 +2327,7 @@ def x86.extended (op : Std.U8) : RustM Bool := do
   ok (((((((b || b1) || b2) || b3) || b4) || b5) || b6) || b7)
 
 /-- [inline_hook_core::x86::plain]:
-    Source: 'core/src/x86.rs', lines 476:0-488:1 -/
+    Source: 'core/src/x86.rs', lines 477:0-489:1 -/
 def x86.plain (op : Std.U8) : RustM Bool := do
   let b ←
     if 80#u8 <= op

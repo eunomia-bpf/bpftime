@@ -130,7 +130,10 @@ theorem expandShort (pc next : Addr) (imm : BitVec 8)
 theorem hotpatch (pc : Addr) :
     let pair : BitVec 16 := 0xf9eb
     pair.extractLsb' 0 8 = 0xeb ∧
-      pc + 2 + (pair.extractLsb' 8 8).signExtend 64 = pc - 5 := by bv_decide
+      pc + 2 + (pair.extractLsb' 8 8).signExtend 64 = pc - 5 := by
+  refine ⟨rfl, ?_⟩
+  rw [BitVec.add_assoc, BitVec.sub_eq_add_neg]
+  rfl
 
 theorem signed26 (x : Word) :
     ((((x &&& 67108863).zeroExtend 64) <<< 38).sshiftRight 38 <<< 2) =

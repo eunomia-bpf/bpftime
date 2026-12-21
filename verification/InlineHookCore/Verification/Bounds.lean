@@ -35,4 +35,6 @@ theorem thunkSlots :
 theorem literalTargets (pc : BitVec 64) :
     pc + 16 + (((0x58000090#32).extractLsb' 5 19).signExtend 64 <<< 2) = pc + 32 ∧
     pc + 20 + (((0x580000b1#32).extractLsb' 5 19).signExtend 64 <<< 2) = pc + 40 ∧
-    pc + 24 + 6 + (0#32).signExtend 64 = pc + 30 := by bv_decide
+    pc + 24 + 6 + (0#32).signExtend 64 = pc + 30 := by
+  simp only [BitVec.add_assoc]
+  exact ⟨rfl, rfl, rfl⟩

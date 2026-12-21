@@ -225,3 +225,47 @@ fn exported_prologues(path: &str) {
          {hotpatch} hotpatch candidates (ownership still required)"
     );
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn invalid_and_unsupported_x86() {
+    use iced_x86::{Decoder, DecoderOptions};
+    use inline_hook_core::x86;
+    let mut oversized = [0x66; 16];
+    oversized[15] = 0x90;
+    for code in [
+        &[0xf0, 0x90][..],
+        &[0xf0, 0x0f, 0x1f, 0],
+        &[0xf0, 0x89, 0],
+        &[0xf0, 0x01, 0xc0],
+        &[0x8d, 0xc0],
+        &[0xff, 0xd8],
+        &[0xff, 0xf8],
+        &[0xfe, 0xd0],
+        &oversized,
+    ] {
+        assert!(Decoder::new(64, code, DecoderOptions::NONE)
+            .decode()
+            .is_invalid());
+        assert!(x86::decode(code).is_err(), "{code:x?}");
+    }
+    // Valid hardware instructions can still be unsafe or ambiguous to relocate.
+    for code in [
+        &[0xff, 0xd0][..],
+        &[0xff, 0x18],
+        &[0x66, 0x66, 0x90],
+        &[0xf2, 0xf3, 0x90],
+    ] {
+        assert!(!Decoder::new(64, code, DecoderOptions::NONE)
+            .decode()
+            .is_invalid());
+        assert!(x86::decode(code).is_err());
+    }
+    let window = [0x90, 0x90, 0x90, 0xff, 0xd0];
+    let mut reference = Decoder::new(64, &window, DecoderOptions::NONE);
+    for _ in 0..3 {
+        assert_eq!(reference.decode().len(), 1);
+    }
+    assert_eq!(reference.decode().code(), iced_x86::Code::Call_rm64);
+    assert!(x86::relocate(&window, 0x1000, 0x2000, 5).is_err());
+}

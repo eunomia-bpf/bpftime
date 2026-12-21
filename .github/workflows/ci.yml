@@ -79,6 +79,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      - run: python3 tests/check_proofs.py
       - name: Install Lean
         working-directory: verification
         run: |
@@ -101,7 +102,6 @@ jobs:
           ./verification/extract.sh
           git diff --exit-code -- verification
           test -z "$(git ls-files --others --exclude-standard verification)"
-          if git grep -nwE 'sorry|admit|axiom' -- 'verification/*.lean'; then exit 1; fi
       - name: Fetch pinned dependencies and their compiled libraries
         working-directory: verification
         run: |
