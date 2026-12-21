@@ -18,3 +18,7 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
+
+# Run the full map contention workloads in the default test profile.
+[profile.test]
+opt-level = 2

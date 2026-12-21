@@ -15,29 +15,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BPFTIME_ENABLE_FRIDA
 endif()
 
 set(TEST_SOURCES
-    maps/test_per_cpu_hash.cpp
-    maps/test_shm_hash_maps.cpp
     maps/test_external_map_ops.cpp
-    maps/test_fix_hash_map.cpp
-    maps/test_bloom_filter_map.cpp
-    maps/test_hash_table_concurrent.cpp
-    maps/test_map_in_map_bounds.cpp
-    maps/test_stack_trace_map.cpp
-    maps/test_ringbuf_map.cpp
-    maps/test_ringbuf_reserve.cpp
-    maps/test_lpm_trie_inline_value.cpp
-    maps/test_lpm_trie_lockfree.cpp
     maps/test_map_lock_dead_owner.cpp
-
-    maps/test_lru_hash_map.cpp
-    maps/test_map_flags_enforcement.cpp
-    maps/test_map_helper_errno.cpp
     maps/test_map_syscall_semantics.cpp
-    maps/test_array_get_next_key.cpp
     maps/test_array_map_lifetime.cpp
-    maps/test_map_ops_fuzzer_replay.cpp
-    # The libFuzzer entry point, replayed by test_map_ops_fuzzer_replay.cpp.
-    ../../tools/fuzz/map_ops_fuzzer.cpp
 
     test_handler_manager_bounds.cpp
     test_probe.cpp
@@ -68,6 +49,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # its PUBLIC include tree (libbpf headers, bpf_map interface) propagates.
     if(BPFTIME_BUILD_WITH_LIBBPF)
         target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)
+        if(NOT CMAKE_CROSSCOMPILING)
+            add_library(bpftime_map_replay STATIC ../../tools/fuzz/map_ops_fuzzer.cpp)
+            target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_kernel_user_map_impl)
+            target_compile_features(bpftime_map_replay PRIVATE cxx_std_20)
+            set(runtime_test_command
+                ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+                BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR}
+                ${CARGO_EXECUTABLE} test --locked --offline --manifest-path ${RUST_RS_DIR}/Cargo.toml
+                --target-dir ${RUST_RS_TARGET_DIR})
+            add_test(NAME bpftime_runtime_rust_tests COMMAND ${runtime_test_command})
+            # Direct executable runs in CI also build this target.
+            add_custom_target(bpftime_map_tests
+                COMMAND ${runtime_test_command}
+                DEPENDS bpftime_map_replay
+                VERBATIM)
+            add_dependencies(bpftime_runtime_tests bpftime_map_tests)
+        endif()
     endif()
     target_sources(bpftime_runtime_tests PRIVATE
         test_get_current_comm.cpp)
