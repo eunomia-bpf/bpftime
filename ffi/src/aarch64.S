@@ -1,3 +1,12 @@
+#ifdef __APPLE__
+#include "darwin.h"
+func ih_tls_address
+  adrp x0,_ih_tls@TLVPPAGE
+  ldr x0,[x0,_ih_tls@TLVPPAGEOFF]
+  ldr x8,[x0]
+  br x8
+#else
+#define ENTRY ih_entry
 .section .tbss,"awT",%nobits
 .p2align 3
 .hidden ih_tls
@@ -20,6 +29,7 @@ func ih_tls_address
   ldr x1,[x1,#:gottprel_lo12:ih_tls]
   add x0,x0,x1
   ret
+#endif
   .cfi_endproc
 func ih_return
   .cfi_undefined x30
@@ -29,7 +39,7 @@ func ih_return
   stp x16,x17,[sp]
   str x30,[sp,#16]
   mov x16,xzr
-  b ih_entry
+  b ENTRY
   .cfi_endproc
 func ih_override
   .cfi_def_cfa sp,32
@@ -145,4 +155,6 @@ fast ih_fast_entry,0,1,208
 fast ih_fast_return,1,1,128
 fast ih_int_entry,0,0,80
 fast ih_int_return,1,0,64
+#ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits
+#endif

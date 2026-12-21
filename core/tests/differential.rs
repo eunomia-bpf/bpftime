@@ -1,4 +1,4 @@
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn installed_library_text_against_iced() {
     use iced_x86::{Decoder, DecoderOptions};
@@ -86,7 +86,7 @@ fn installed_library_text_against_iced() {
     eprintln!("TOTAL {accepted} matched, {rejected} rejected");
     assert!(accepted > 100_000);
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn deterministic_encoding_corpus() {
     use iced_x86::{Decoder, DecoderOptions};
@@ -136,7 +136,7 @@ fn deterministic_encoding_corpus() {
     assert!(compared > 50000);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn exported_prologues(path: &str) {
     use iced_x86::{Decoder, DecoderOptions};
     use inline_hook_core::x86;

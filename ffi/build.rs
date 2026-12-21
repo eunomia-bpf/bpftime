@@ -1,4 +1,14 @@
 fn main() {
+    let var = |name| std::env::var(name).unwrap();
+    let apple = var("CARGO_CFG_TARGET_OS") == "macos";
+    let src = format!("src/{}.S", var("CARGO_CFG_TARGET_ARCH"));
+    let out = format!("{}/dispatch.s", var("OUT_DIR"));
+    println!("cargo:rerun-if-changed=src");
+    let flag = if apple { "-D__APPLE__" } else { "-U__APPLE__" };
+    assert!(std::process::Command::new("cc").args(["-E", "-P", flag, &src, "-o", &out]).status().unwrap().success());
+    if apple {
+        return;
+    }
     let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("exports.map");
     // Use the bundled linker on both targets to combine the export maps.
     let sysroot =

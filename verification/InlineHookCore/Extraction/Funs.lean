@@ -1659,7 +1659,7 @@ def x86.byte
       ok (r1, p)
 
 /-- [inline_hook_core::x86::addressing]:
-    Source: 'core/src/x86.rs', lines 364:0-417:1 -/
+    Source: 'core/src/x86.rs', lines 364:0-421:1 -/
 def x86.addressing
   (b : Slice Std.U8) (p : Std.Usize) (p1 : (Std.U8 × Std.U8))
   (p2 : (Std.Usize × Bool)) (i : x86.Instruction) (imm : Std.Usize) :
@@ -1711,66 +1711,269 @@ def x86.addressing
                     ok (p3, i4)
                   else ok (p3, imm)
                 else ok (p3, imm)
-            let i2 ←
-              if op = 255#u8
-              then
-                do
-                let i3 ← val >>> 3#i32
-                let i4 ← lift (i3 &&& 7#u8)
-                let b1 ←
-                  match i4 with
-                  | 4#uscalar => ok true
-                  | 5#uscalar => ok true
-                  | _ => ok false
-                if b1
-                then ok { i with terminal := true }
-                else ok i
-              else ok i
-            let mode ← val >>> 6#i32
-            let rm ← lift (val &&& 7#u8)
-            if mode != 3#u8
+            if op = 255#u8
             then
-              if rm = 4#u8
-              then
-                let (r1, p5) ← x86.byte b p4
-                let cf1 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  let (p6, disp) ←
-                    if mode = 0#u8
-                    then
-                      do
-                      let i3 ← lift (val1 &&& 7#u8)
-                      let i4 ← if i3 = 5#u8
-                                 then ok 4#usize
-                                 else ok 0#usize
-                      ok (p5, i4)
-                    else ok (p5, 0#usize)
-                  if mode = 0#u8
+              let i2 ← val >>> 3#i32
+              let i3 ← lift (i2 &&& 7#u8)
+              let b1 ←
+                match i3 with
+                | 2#uscalar => ok true
+                | 3#uscalar => ok true
+                | _ => ok false
+              if b1
+              then ok (core.result.Result.Err Error.Unsupported, p4)
+              else
+                let i4 ←
+                  if op = 255#u8
                   then
-                    if rm = 5#u8
-                    then
-                      if addr32
-                      then ok (core.result.Result.Err Error.Unsupported, p6)
+                    do
+                    let i5 ← lift (i2 &&& 7#u8)
+                    let b2 ←
+                      match i5 with
+                      | 4#uscalar => ok true
+                      | 5#uscalar => ok true
+                      | _ => ok false
+                    if b2
+                    then ok { i with terminal := true }
+                    else ok i
+                  else ok i
+                let mode ← val >>> 6#i32
+                let rm ← lift (val &&& 7#u8)
+                if mode != 3#u8
+                then
+                  if rm = 4#u8
+                  then
+                    let (r1, p5) ← x86.byte b p4
+                    let cf1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                    match cf1 with
+                    | core.ops.control_flow.ControlFlow.Continue val1 =>
+                      let (p6, disp) ←
+                        if mode = 0#u8
+                        then
+                          do
+                          let i5 ← lift (val1 &&& 7#u8)
+                          let i6 ←
+                            if i5 = 5#u8
+                            then ok 4#usize
+                            else ok 0#usize
+                          ok (p5, i6)
+                        else ok (p5, 0#usize)
+                      if mode = 0#u8
+                      then
+                        if rm = 5#u8
+                        then
+                          if addr32
+                          then
+                            ok (core.result.Result.Err Error.Unsupported, p6)
+                          else
+                            let disp1 ←
+                              if mode = 1#u8
+                              then ok 1#usize
+                              else ok 4#usize
+                            let disp2 ←
+                              if mode = 2#u8
+                              then ok 4#usize
+                              else ok disp1
+                            let p7 ← p6 + disp2
+                            ok (core.result.Result.Ok
+                              ({
+                                 i4
+                                   with
+                                   displacement := p6,
+                                   width := 4#usize,
+                                   relative := x86.Relative.Rip
+                               }, imm1), p7)
+                        else
+                          let disp1 ←
+                            if mode = 1#u8
+                            then ok 1#usize
+                            else ok disp
+                          let disp2 ←
+                            if mode = 2#u8
+                            then ok 4#usize
+                            else ok disp1
+                          let p7 ← p6 + disp2
+                          ok (core.result.Result.Ok (i4, imm1), p7)
                       else
                         let disp1 ←
                           if mode = 1#u8
                           then ok 1#usize
-                          else ok 4#usize
+                          else ok disp
                         let disp2 ←
                           if mode = 2#u8
                           then ok 4#usize
                           else ok disp1
                         let p7 ← p6 + disp2
+                        ok (core.result.Result.Ok (i4, imm1), p7)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r2 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          (x86.Instruction × Std.Usize)
+                          (core.convert.From.Blanket Error) residual
+                      ok (r2, p5)
+                  else
+                    if mode = 0#u8
+                    then
+                      if rm = 5#u8
+                      then
+                        if addr32
+                        then ok (core.result.Result.Err Error.Unsupported, p4)
+                        else
+                          let disp ←
+                            if mode = 1#u8
+                            then ok 1#usize
+                            else ok 4#usize
+                          let disp1 ←
+                            if mode = 2#u8
+                            then ok 4#usize
+                            else ok disp
+                          let p5 ← p4 + disp1
+                          ok (core.result.Result.Ok
+                            ({
+                               i4
+                                 with
+                                 displacement := p4,
+                                 width := 4#usize,
+                                 relative := x86.Relative.Rip
+                             }, imm1), p5)
+                      else
+                        let disp ←
+                          if mode = 1#u8
+                          then ok 1#usize
+                          else ok 0#usize
+                        let disp1 ←
+                          if mode = 2#u8
+                          then ok 4#usize
+                          else ok disp
+                        let p5 ← p4 + disp1
+                        ok (core.result.Result.Ok (i4, imm1), p5)
+                    else
+                      let disp ←
+                        if mode = 1#u8
+                        then ok 1#usize
+                        else ok 0#usize
+                      let disp1 ← if mode = 2#u8
+                                    then ok 4#usize
+                                    else ok disp
+                      let p5 ← p4 + disp1
+                      ok (core.result.Result.Ok (i4, imm1), p5)
+                else
+                  if mode = 0#u8
+                  then
+                    if rm = 5#u8
+                    then
+                      if addr32
+                      then ok (core.result.Result.Err Error.Unsupported, p4)
+                      else
+                        let disp ←
+                          if mode = 1#u8
+                          then ok 1#usize
+                          else ok 4#usize
+                        let disp1 ←
+                          if mode = 2#u8
+                          then ok 4#usize
+                          else ok disp
+                        let p5 ← p4 + disp1
                         ok (core.result.Result.Ok
                           ({
-                             i2
+                             i4
                                with
-                               displacement := p6,
+                               displacement := p4,
                                width := 4#usize,
                                relative := x86.Relative.Rip
-                           }, imm1), p7)
+                           }, imm1), p5)
+                    else
+                      let disp ←
+                        if mode = 1#u8
+                        then ok 1#usize
+                        else ok 0#usize
+                      let disp1 ← if mode = 2#u8
+                                    then ok 4#usize
+                                    else ok disp
+                      let p5 ← p4 + disp1
+                      ok (core.result.Result.Ok (i4, imm1), p5)
+                  else
+                    let disp ← if mode = 1#u8
+                                 then ok 1#usize
+                                 else ok 0#usize
+                    let disp1 ← if mode = 2#u8
+                                  then ok 4#usize
+                                  else ok disp
+                    let p5 ← p4 + disp1
+                    ok (core.result.Result.Ok (i4, imm1), p5)
+            else
+              let i2 ←
+                if op = 255#u8
+                then
+                  do
+                  let i3 ← val >>> 3#i32
+                  let i4 ← lift (i3 &&& 7#u8)
+                  let b1 ←
+                    match i4 with
+                    | 4#uscalar => ok true
+                    | 5#uscalar => ok true
+                    | _ => ok false
+                  if b1
+                  then ok { i with terminal := true }
+                  else ok i
+                else ok i
+              let mode ← val >>> 6#i32
+              let rm ← lift (val &&& 7#u8)
+              if mode != 3#u8
+              then
+                if rm = 4#u8
+                then
+                  let (r1, p5) ← x86.byte b p4
+                  let cf1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    let (p6, disp) ←
+                      if mode = 0#u8
+                      then
+                        do
+                        let i3 ← lift (val1 &&& 7#u8)
+                        let i4 ← if i3 = 5#u8
+                                   then ok 4#usize
+                                   else ok 0#usize
+                        ok (p5, i4)
+                      else ok (p5, 0#usize)
+                    if mode = 0#u8
+                    then
+                      if rm = 5#u8
+                      then
+                        if addr32
+                        then ok (core.result.Result.Err Error.Unsupported, p6)
+                        else
+                          let disp1 ←
+                            if mode = 1#u8
+                            then ok 1#usize
+                            else ok 4#usize
+                          let disp2 ←
+                            if mode = 2#u8
+                            then ok 4#usize
+                            else ok disp1
+                          let p7 ← p6 + disp2
+                          ok (core.result.Result.Ok
+                            ({
+                               i2
+                                 with
+                                 displacement := p6,
+                                 width := 4#usize,
+                                 relative := x86.Relative.Rip
+                             }, imm1), p7)
+                      else
+                        let disp1 ←
+                          if mode = 1#u8
+                          then ok 1#usize
+                          else ok disp
+                        let disp2 ←
+                          if mode = 2#u8
+                          then ok 4#usize
+                          else ok disp1
+                        let p7 ← p6 + disp2
+                        ok (core.result.Result.Ok (i2, imm1), p7)
                     else
                       let disp1 ← if mode = 1#u8
                                     then ok 1#usize
@@ -1781,21 +1984,56 @@ def x86.addressing
                         else ok disp1
                       let p7 ← p6 + disp2
                       ok (core.result.Result.Ok (i2, imm1), p7)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r2 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        (x86.Instruction × Std.Usize)
+                        (core.convert.From.Blanket Error) residual
+                    ok (r2, p5)
+                else
+                  if mode = 0#u8
+                  then
+                    if rm = 5#u8
+                    then
+                      if addr32
+                      then ok (core.result.Result.Err Error.Unsupported, p4)
+                      else
+                        let disp ←
+                          if mode = 1#u8
+                          then ok 1#usize
+                          else ok 4#usize
+                        let disp1 ←
+                          if mode = 2#u8
+                          then ok 4#usize
+                          else ok disp
+                        let p5 ← p4 + disp1
+                        ok (core.result.Result.Ok
+                          ({
+                             i2
+                               with
+                               displacement := p4,
+                               width := 4#usize,
+                               relative := x86.Relative.Rip
+                           }, imm1), p5)
+                    else
+                      let disp ←
+                        if mode = 1#u8
+                        then ok 1#usize
+                        else ok 0#usize
+                      let disp1 ← if mode = 2#u8
+                                    then ok 4#usize
+                                    else ok disp
+                      let p5 ← p4 + disp1
+                      ok (core.result.Result.Ok (i2, imm1), p5)
                   else
-                    let disp1 ← if mode = 1#u8
-                                  then ok 1#usize
-                                  else ok disp
-                    let disp2 ← if mode = 2#u8
+                    let disp ← if mode = 1#u8
+                                 then ok 1#usize
+                                 else ok 0#usize
+                    let disp1 ← if mode = 2#u8
                                   then ok 4#usize
-                                  else ok disp1
-                    let p7 ← p6 + disp2
-                    ok (core.result.Result.Ok (i2, imm1), p7)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r2 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      (x86.Instruction × Std.Usize) (core.convert.From.Blanket
-                      Error) residual
-                  ok (r2, p5)
+                                  else ok disp
+                    let p5 ← p4 + disp1
+                    ok (core.result.Result.Ok (i2, imm1), p5)
               else
                 if mode = 0#u8
                 then
@@ -1838,47 +2076,6 @@ def x86.addressing
                                 else ok disp
                   let p5 ← p4 + disp1
                   ok (core.result.Result.Ok (i2, imm1), p5)
-            else
-              if mode = 0#u8
-              then
-                if rm = 5#u8
-                then
-                  if addr32
-                  then ok (core.result.Result.Err Error.Unsupported, p4)
-                  else
-                    let disp ← if mode = 1#u8
-                                 then ok 1#usize
-                                 else ok 4#usize
-                    let disp1 ← if mode = 2#u8
-                                  then ok 4#usize
-                                  else ok disp
-                    let p5 ← p4 + disp1
-                    ok (core.result.Result.Ok
-                      ({
-                         i2
-                           with
-                           displacement := p4,
-                           width := 4#usize,
-                           relative := x86.Relative.Rip
-                       }, imm1), p5)
-                else
-                  let disp ← if mode = 1#u8
-                               then ok 1#usize
-                               else ok 0#usize
-                  let disp1 ← if mode = 2#u8
-                                then ok 4#usize
-                                else ok disp
-                  let p5 ← p4 + disp1
-                  ok (core.result.Result.Ok (i2, imm1), p5)
-              else
-                let disp ← if mode = 1#u8
-                             then ok 1#usize
-                             else ok 0#usize
-                let disp1 ← if mode = 2#u8
-                              then ok 4#usize
-                              else ok disp
-                let p5 ← p4 + disp1
-                ok (core.result.Result.Ok (i2, imm1), p5)
       else
         let mode ← val >>> 6#i32
         let rm ← lift (val &&& 7#u8)
@@ -2427,7 +2624,7 @@ def x86.prefixes
     ok (r1, p1)
 
 /-- [inline_hook_core::x86::extended]:
-    Source: 'core/src/x86.rs', lines 422:0-424:1 -/
+    Source: 'core/src/x86.rs', lines 426:0-428:1 -/
 def x86.extended (op : Std.U8) : RustM Bool := do
   let b ←
     if 16#u8 <= op
@@ -2480,7 +2677,7 @@ def x86.extended (op : Std.U8) : RustM Bool := do
   ok (((((((b || b1) || b2) || b3) || b4) || b5) || b6) || b7)
 
 /-- [inline_hook_core::x86::plain]:
-    Source: 'core/src/x86.rs', lines 419:0-421:1 -/
+    Source: 'core/src/x86.rs', lines 423:0-425:1 -/
 def x86.plain (op : Std.U8) : RustM Bool := do
   let b ←
     if 80#u8 <= op

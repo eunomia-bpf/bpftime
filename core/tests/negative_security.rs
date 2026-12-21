@@ -157,3 +157,20 @@ fn reuse_and_rollback() {
     }
     eprintln!("registry negatives: 193/193, overflow rollbacks: 65/65");
 }
+
+#[test]
+fn indirect_calls_do_not_relocate() {
+    use inline_hook_core::{x86, Error};
+    for code in [
+        &[0xff, 0xd0][..],
+        &[0x90, 0x90, 0x90, 0xff, 0xd0],
+        &[0x41, 0xff, 0xd2],
+        &[0xff, 0x15, 0, 0, 0, 0],
+        &[0xff, 0x18],
+    ] {
+        assert!(matches!(
+            x86::relocate(code, 0x1000, 0x2000, code.len()),
+            Err(Error::Unsupported)
+        ));
+    }
+}
