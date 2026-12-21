@@ -448,17 +448,28 @@ fn wait(pid: i32, sig: i32) {
 }
 
 // A protected second page faults partway through the copy, with the write lock held.
-unsafe fn fault(k: *const u8, erase: bool) {
+unsafe fn kill_on_fault(run: impl FnOnce()) {
     let pid = child(|| {
         prctl(4, 0usize, 0usize, 0usize, 0usize); // PR_SET_DUMPABLE, this faulting child only
-        signal(11, 0);
+        extern "C" fn kill_writer(_: i32) {
+            unsafe {
+                raise(9);
+            }
+        }
+        signal(11, kill_writer as *const () as usize);
+        run();
+    });
+    wait(pid, 9);
+}
+
+unsafe fn fault(k: *const u8, erase: bool) {
+    kill_on_fault(|| {
         let page = getpagesize() as usize;
         let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
         assert_ne!(buf as isize, -1);
         assert_eq!(mprotect(buf.add(page), page, 0), 0);
         bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
     });
-    wait(pid, 11);
 }
 
 unsafe fn keys(fd: i32, n: usize) -> Vec<u32> {

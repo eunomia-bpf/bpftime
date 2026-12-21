@@ -9,7 +9,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
-const MAGIC: u64 = 0x42504654494d4503;
+const MAGIC: u64 = 0x42504654494d4504;
 #[repr(C)]
 pub(crate) struct Header {
     magic: AtomicU64,

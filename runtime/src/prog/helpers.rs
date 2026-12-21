@@ -242,7 +242,7 @@ pub(crate) mod identity {
         INO.store(0, Relaxed);
         STATE.store(0, Relaxed);
     }
-    pub fn own_namespace(dev: u64, ino: u64) -> bool {
+    pub fn pid_namespace() -> u64 {
         let mut cached = INO.load(Acquire);
         if cached == 0 {
             let mut device = 0;
@@ -254,6 +254,10 @@ pub(crate) mod identity {
             }
             INO.store(cached, Release);
         }
+        cached
+    }
+    pub fn own_namespace(dev: u64, ino: u64) -> bool {
+        let cached = pid_namespace();
         cached != u64::MAX && ino == cached && dev == DEV.load(Relaxed)
     }
     pub fn cgroup(cache: bool) -> u64 {

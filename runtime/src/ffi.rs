@@ -9,7 +9,7 @@ use crate::shm::ring::{Ring, Wrap};
 use crate::shm::{self, handler_manager, pid_set, segment, session};
 use crate::sys;
 use crate::sys::platform;
-use crate::sys::{fail, load32, load64, store32, store64, xchg32, EINVAL};
+use crate::sys::{fail, load32, load64, store32, store64, EINVAL};
 use crate::{
     map::{
         array, bloom_filter, dispatch, hash, lpm_trie, perf, queue,
@@ -1136,58 +1136,118 @@ unsafe fn ring_query(fd: i32, flags: u64) -> u64 {
     shm::ring::query(sys::atom64(r.tail), sys::atom64(r.head), r.cap, flags)
 }
 
-/// Whether the oldest published record is ready for a consumer.
+impl RingView {
+    unsafe fn claims(&self) -> &ringbuf::Claims {
+        &*self.head.add(1).cast()
+    }
+    // The second half is unused by padded records. Aligned tags are ready
+    // ends and odd words identify the writer of a nonempty record.
+    unsafe fn tag(&self, offset: usize) -> &AtomicU64 {
+        sys::atom64(self.data.add(self.cap as usize + offset).cast())
+    }
+    unsafe fn advance(&self, ring: &Ring) {
+        let head = sys::atom64(self.head);
+        // Pair each tag publication with all earlier advances. Otherwise
+        // two producers can both miss the other's store and strand a record.
+        let mut pos = head.fetch_add(0, AcqRel);
+        let claimed = self.claims().position();
+        while pos < claimed {
+            let end = self.tag(ring.offset(pos)).load(Acquire);
+            if end <= pos
+                || end & 7 != 0
+                || head.compare_exchange(pos, end, AcqRel, Acquire).is_err()
+            {
+                break;
+            }
+            pos = end;
+        }
+    }
+    pub(crate) unsafe fn claim(
+        &self,
+        size: usize,
+    ) -> Result<(Ring, shm::ring::Reservation, &ringbuf::Claim), i64> {
+        let ring = ringbuf::ring(self.data, self.tail, self.head, self.cap).ok_or(-EINVAL)?;
+        #[cfg(target_os = "linux")]
+        let owner = (helpers::identity::pid_namespace() << 32)
+            | ((local_identity() as u32 as u64) << 1)
+            | 1;
+        #[cfg(not(target_os = "linux"))]
+        let owner = 1;
+        self.claims()
+            .reserve(&ring, sys::atom64(self.tail), size, owner)
+            .map(|(slot, claim)| (ring, slot, claim))
+    }
+    unsafe fn record(&self, off: usize) -> u32 {
+        let header = self.data.add(off).cast();
+        let len = load32(header);
+        #[cfg(target_os = "linux")]
+        if len & BUSY != 0
+            && len != BUSY
+            && off + 2 * HEADER <= self.cap as usize
+            && ringbuf::abandoned(self.tag(off + HEADER).load(Acquire))
+        {
+            // A final submit may have raced the owner check.
+            let last = load32(header);
+            return if last == len {
+                (len & !BUSY) | DISCARD
+            } else {
+                last
+            };
+        }
+        len
+    }
+    // Only the consumer can skip an abandoned claim. Recheck the ready
+    // tag in case the writer finished publishing before it exited.
+    unsafe fn gap(&self, ring: &Ring, pos: u64) -> Option<(u64, Option<&ringbuf::Claim>)> {
+        let tag = self.tag(ring.offset(pos));
+        let ready = || {
+            let end = tag.load(Acquire);
+            end > pos && end & 7 == 0
+        };
+        return_if!(ready(), Some((pos, None)));
+        let (end, claim) = self.claims().gap(pos)?;
+        (!ready()).then_some((end, Some(claim)))
+    }
+}
 unsafe fn ringbuf_has_data(fd: i32) -> bool {
-    let RingView {
-        data,
-        tail,
-        head,
-        cap,
-        ..
-    } = ring_view(fd);
-    let ring = some_or_return!(ringbuf::ring(data, tail, head, cap), false);
-    let cons = load64(tail);
-    let off = ring.offset(cons);
-    cons.is_multiple_of(8) && cons < load64(head) && load32(data.add(off).cast()) & BUSY == 0
+    let r = ring_view(fd);
+    let ring = some_or_return!(ringbuf::ring(r.data, r.tail, r.head, r.cap), false);
+    let cons = load64(r.tail);
+    return_if!(!cons.is_multiple_of(8), false);
+    if cons < load64(r.head) {
+        r.record(ring.offset(cons)) & BUSY == 0
+    } else {
+        r.gap(&ring, cons).is_some()
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ring_reserve(fd: i32, size: u64, err_out: *mut i32) -> *mut u8 {
-    let RingView {
-        data,
-        tail,
-        head,
-        cap,
-        lock,
-    } = ring_view(fd);
-    let _guard = some_or_return!(
-        lock.as_ref().and_then(|m| m.try_lock_bounded(16)),
-        null_mut()
-    );
-    let size = size as usize;
+    let r = ring_view(fd);
     return_if!(!err_out.is_aligned(), null_mut());
-    let ring = some_or_return!(ringbuf::ring(data, tail, head, cap), fail(err_out, -EINVAL));
-    let tail = load64(tail);
-    let pos = load64(head);
-    return_if!(!pos.is_multiple_of(8), fail(err_out, -EINVAL));
-    let slot = ringbuf::record_size(size).and_then(|n| ring.reserve(pos, tail, n, Wrap::Pad));
-    let slot = match slot {
+    let size = size as usize;
+    let (ring, slot, claim) = match r.claim(size) {
         Ok(s) => s,
         Err(e) => return fail(err_out, e),
     };
-    // Publish the BUSY header before advancing the producer position so a
-    // producer killed mid-reserve leaves a recoverable ring.
+    let data = r.data;
     let publish = |off: usize, len| {
         let header = data.add(off).cast::<u32>();
         header.add(1).write(fd as u32);
         store32(header, len);
     };
-    let mut offset = slot.offset;
+    let offset = if slot.padding == 0 { slot.offset } else { 0 };
+    #[cfg(target_os = "linux")]
+    if size != 0 {
+        r.tag(offset + HEADER)
+            .store(claim.owner.load(Acquire), Release);
+    }
     if slot.padding != 0 {
-        publish(offset, (slot.padding - HEADER) as u32 | DISCARD);
-        offset = 0;
+        publish(slot.offset, (slot.padding - HEADER) as u32 | DISCARD);
     }
     publish(offset, size as u32 | BUSY);
-    store64(head, slot.end);
+    r.tag(slot.offset).store(slot.end, Release);
+    claim.release();
+    r.advance(&ring);
     data.add(offset + HEADER)
 }
 #[no_mangle]
@@ -1203,7 +1263,7 @@ pub unsafe extern "C" fn bpftime_ringbuf_submit(fd: i32, sample: *mut u8, discar
 }
 unsafe fn publish_record(header: *mut u32, discard: i32) {
     let len = load32(header) & !BUSY;
-    xchg32(header, len | if discard != 0 { DISCARD } else { 0 });
+    store32(header, len | if discard != 0 { DISCARD } else { 0 });
 }
 
 /// Drain committed records, invoking `cb` per payload; stops at a BUSY header
@@ -1214,20 +1274,33 @@ pub unsafe extern "C" fn bpftime_poll_from_ringbuf(
     ctx: Ptr,
     cb: Option<RingbufFetchCb>,
 ) -> i32 {
+    let r = ring_view(fd);
     let RingView {
         data,
         tail,
         head,
         cap,
-        ..
-    } = ring_view(fd);
+    } = r;
     let (ring, callback) =
         some_or_return!(ringbuf::ring(data, tail, head, cap).zip(cb), -EINVAL as i32);
     let mut cons = load64(tail);
     let mut count = 0i32;
-    while cons.is_multiple_of(8) && cons < load64(head) {
+    while cons.is_multiple_of(8) {
         let off = ring.offset(cons);
-        let len = load32(data.add(off).cast());
+        if cons >= load64(head) {
+            let Some((next, claim)) = r.gap(&ring, cons) else {
+                break;
+            };
+            if let Some(claim) = claim {
+                cons = next;
+                store64(head, cons);
+                claim.release();
+                store64(tail, cons);
+            }
+            r.advance(&ring);
+            continue;
+        }
+        let len = r.record(off);
         if len & BUSY != 0 {
             break;
         }
@@ -2244,7 +2317,6 @@ pub(crate) struct RingView {
     tail: *mut u64,
     head: *mut u64,
     cap: u32,
-    lock: *const ShmLock,
 }
 export!(unsafe fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8 => bpftime_ring_reserve(fd, size, null_mut()));
 export!(unsafe fn bpftime_get_ringbuf_consumer_page(fd: i32) -> *mut u8 => ring_view(fd).tail.cast());
