@@ -14,6 +14,7 @@ on:
       - "attach/**"
       - "benchmark/gpu/**"
       - "example/gpu/**"
+      - "tools/bpftimetool/**"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
@@ -25,23 +26,18 @@ on:
   pull_request:
     branches: ["master"]
     paths:
-      # GPU/CUDA scopes, the runtime, attach and VM code the GPU examples
-      # load (helpers, maps, handlers, the agent), and build inputs.
       - ".github/workflows/test-gpu-examples.yml"
-      - ".github/actions/ccache/**"
       - ".github/script/run_gpu_example.sh"
       - ".github/script/run_gpu_examples.py"
-      - "attach/**"
-      - "benchmark/gpu/**"
+      - "attach/nv_attach_impl/**"
+      - "attach/CMakeLists.txt"
+      - "runtime/include/bpftime_shm.h"
+      - "runtime/include/bpftime_shm.hpp"
+      - "runtime/include/bpftime_gpu_hooks.hpp"
+      - "runtime/src/shm/**"
+      - "runtime/src/map/**"
       - "example/gpu/**"
-      - "runtime/**"
-      - "syscall-server/**"
-      - "agent/**"
-      - "vm/**"
-      - "cmake/**"
-      - "third_party/**"
-      - "**/CMakeLists.txt"
-      - ".gitmodules"
+      - "tools/bpftimetool/**"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
 
@@ -63,6 +59,7 @@ jobs:
     # leaves the runner. One job per example spent about four minutes
     # downloading the build around about 40 seconds of build and test.
     runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
