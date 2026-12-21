@@ -110,6 +110,6 @@ pub unsafe extern "C" fn ih_got_attach(
     if let Err(e) = linux::pointer_perms(slot as usize) {
         return e;
     }
-    let target = (*slot.cast::<AtomicPtr<c_void>>()).load(Ordering::Acquire);
+    let target = (*slot.cast::<AtomicPtr<c_void>>()).load(Acquire);
     attach(target as usize, slot as usize, opts, out).unwrap_or_else(|e| e)
 }

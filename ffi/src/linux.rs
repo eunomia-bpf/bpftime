@@ -42,7 +42,9 @@ pub unsafe fn unmap(addr: usize, size: usize) {
 pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
     syscall(NR[1], [addr, size, flags, 0, 0, 0]) as i32
 }
-pub unsafe fn proc_fd(fd: isize) -> Result<isize, i32> {
+pub unsafe fn open_proc(path: &core::ffi::CStr) -> Result<usize, i32> {
+    let name = path.as_ptr() as usize;
+    let fd = syscall(NR[3], [(-100isize) as usize, name, 0x80000, 0, 0, 0]);
     if fd < 0 {
         return Err(fd as i32);
     }
@@ -50,21 +52,10 @@ pub unsafe fn proc_fd(fd: isize) -> Result<isize, i32> {
         syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
         return Err(-9);
     }
-    Ok(fd)
+    Ok(fd as usize)
 }
 pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
-    let fd = syscall(
-        NR[3],
-        [
-            (-100isize) as usize,
-            c"/proc/self/maps".as_ptr() as usize,
-            0x80000,
-            0,
-            0,
-            0,
-        ],
-    );
-    let fd = proc_fd(fd)?;
+    let fd = open_proc(c"/proc/self/maps")?;
     let mut n = 0;
     let result = loop {
         if n == buf.len() {
@@ -73,7 +64,7 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
         let r = syscall(
             NR[4],
             [
-                fd as usize,
+                fd,
                 buf.get_mut(n..).ok_or(-28)?.as_mut_ptr() as usize,
                 buf.len() - n,
                 0,
@@ -89,7 +80,7 @@ pub unsafe fn maps(buf: &mut [u8]) -> Result<usize, i32> {
         }
         n += r as usize;
     };
-    syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
+    syscall(NR[5], [fd, 0, 0, 0, 0, 0]);
     result
 }
 pub unsafe fn pointer_perms(addr: usize) -> Result<usize, i32> {

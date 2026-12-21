@@ -70,6 +70,13 @@ def int_returnCode : List (BitVec 32) := [
   0xa94217e4, 0xa9431fe6, 0x910103ff, 0xd61f0200]
 -- END TEXT
 
+-- Object .tbss extent, alignment and __tls_get_addr references.
+def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
+
+theorem pt_tls_bound :
+    tlsLayout.1 = 16 + 64 * (1 + 8) ∧ tlsLayout.1 ≤ 593 ∧
+    tlsLayout.2.1 = 2^3 ∧ tlsLayout.2.2 = 0 := by decide +kernel
+
 open Isa AArch64
 set_option maxRecDepth 8192
 set_option maxHeartbeats 8000000
@@ -196,6 +203,13 @@ theorem tls_result (s : State) (page offset : Addr) :
     let r := execute (execute c .tlsAdd 0 0) (.indirect 30) 0 0
     r.x 0 = s.tpidr_el0 + read s.mem (page + offset) 8 ∧ r.pc = s.x 30 ∧ r.sp = s.sp :=
   ⟨rfl,rfl,rfl⟩
+
+-- The same reconstructed SP is the PAC modifier for the saved caller LR.
+theorem return_modifier (p : Addr) (intOnly : Bool) :
+    p - 32 - 768 + 800 = p ∧
+    p - (if intOnly then 64 else 128) + 64 + (if intOnly then 0 else 64) = p := by
+  cases intOnly <;> simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc, ↓reduceIte, Bool.false_eq_true] <;>
+    exact ⟨BitVec.add_zero p, BitVec.add_zero p⟩
 
 theorem override_exit (s : State) (fast : Bool) :
     let a := if fast then s else execute (execute s (.pair true false 16 17 0) 0 0) (.adjust 32) 0 0

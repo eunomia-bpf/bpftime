@@ -25,7 +25,15 @@ with tempfile.TemporaryDirectory() as folder:
     code = raw.read_bytes()
     symbols = subprocess.check_output([tool + "readelf", "-Ws", obj], text=True)
     reloc = subprocess.check_output([tool + "readelf", "-Wr", obj], text=True)
+    sections = subprocess.check_output([tool + "readelf", "-WS", obj], text=True)
 
+tls = 592 if arm else 593
+tbss = re.search(r"\[\s*(\d+)\]\s+\.tbss\s+NOBITS\s+\w+\s+\w+\s+(\w+)\s+00\s+WAT\s+0\s+0\s+8\s*$", sections, re.M)
+assert tbss and int(tbss[2], 16) == tls
+assert re.search(rf"\s0+\s+{tls}\s+TLS\s+LOCAL\s+HIDDEN\s+{tbss[1]}\s+ih_tls$", symbols, re.M)
+refs = symbols.count("__tls_get_addr")
+assert refs == 0
+assert f"def tlsLayout : Nat × Nat × Nat := ({tls}, 8, {refs})" in proof.read_text()
 functions = sorted((int(off, 16), name) for off, name in re.findall(
     r"^\s*\d+:\s+(\w+)\s+\d+\s+FUNC\s+\w+\s+\w+\s+\d+\s+(\S+)", symbols, re.M))
 names = ["tls_address", "return", "override", "entry", "fast_override",
@@ -52,10 +60,10 @@ required = ([
     (12, "R_X86_64_GOTTPOFF", "ih_tls - 4"),
     (36, "R_X86_64_PLT32", "ih_entry - 4"),
     (97, "R_X86_64_GOTTPOFF", "ih_tls - 4"),
-    (134, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
-    (164, "R_X86_64_PLT32", "ih_dispatch - 4"),
-    (174, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
-    *((n, "R_X86_64_PLT32", "ih_dispatch_fast - 4") for n in (340, 448, 502, 549)),
+    (159, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
+    (188, "R_X86_64_PLT32", "ih_dispatch - 4"),
+    (198, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
+    *((n, "R_X86_64_PLT32", "ih_dispatch_fast - 4") for n in (366, 474, 528, 575)),
 ])
 if fixups != required:
     sys.exit(f"unexpected symbolic references: {fixups}")
@@ -71,4 +79,4 @@ for name, offset, end in zip(names, addresses, addresses[1:]):
 expected = "\n\n".join(tables)
 if proof.read_text().split("-- BEGIN TEXT\n")[1].split("\n-- END TEXT")[0] != expected:
     sys.exit(f"{proof.name} disagrees with assembled .text")
-print(arch, len(code), "bytes checked")
+print(arch, len(functions), "functions,", len(code), "text bytes,", tls, "TLS bytes checked")

@@ -18,17 +18,18 @@ def entryCode : List (BitVec 8) := [
   0xf3, 0x0f, 0x1e, 0xfa, 0x9c, 0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51,
   0x41, 0x52, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x4d, 0x89, 0xdd, 0x48, 0x89, 0xe5,
   0x64, 0x4c, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x03, 0x25, 0x00, 0x00, 0x00, 0x00,
-  0x41, 0x80, 0xbc, 0x24, 0x10, 0x06, 0x00, 0x00, 0x00, 0x75, 0x5c, 0x41, 0xc6, 0x84, 0x24, 0x10,
-  0x06, 0x00, 0x00, 0x01, 0x49, 0x81, 0xc4, 0x40, 0x06, 0x00, 0x00, 0x48, 0x83, 0xe4, 0xf0, 0x8b,
-  0x05, 0x00, 0x00, 0x00, 0x00, 0x85, 0xc0, 0x74, 0x09, 0x31, 0xd2, 0x49, 0x0f, 0xae, 0x24, 0x24,
-  0xeb, 0x05, 0x49, 0x0f, 0xae, 0x04, 0x24, 0x4c, 0x89, 0xdf, 0x48, 0x89, 0xee, 0xfc, 0xe8, 0x00,
-  0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0xf8, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0x85, 0xc0, 0x74,
-  0x09, 0x31, 0xd2, 0x49, 0x0f, 0xae, 0x2c, 0x24, 0xeb, 0x05, 0x49, 0x0f, 0xae, 0x0c, 0x24, 0x41,
-  0xc6, 0x44, 0x24, 0xd0, 0x00, 0xeb, 0x08, 0x49, 0x8b, 0x43, 0x28, 0x48, 0x89, 0x45, 0xf8, 0x48,
-  0x89, 0xec, 0x41, 0x5f, 0x41, 0x5e, 0x4d, 0x85, 0xed, 0x41, 0x5d, 0x41, 0x5c, 0x41, 0x5a, 0x41,
-  0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58, 0x74, 0x0a, 0x9d, 0x4c, 0x8b, 0x1c,
-  0x24, 0x3e, 0xff, 0x64, 0x24, 0x80, 0x9d, 0x4c, 0x8b, 0x1c, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x80,
-  0xc2, 0x00, 0x01]
+  0x41, 0x80, 0xbc, 0x24, 0x50, 0x02, 0x00, 0x00, 0x00, 0x75, 0x76, 0x41, 0xc6, 0x84, 0x24, 0x50,
+  0x02, 0x00, 0x00, 0x01, 0x4d, 0x89, 0xe6, 0x48, 0x81, 0xec, 0x88, 0x0a, 0x00, 0x00, 0x48, 0x83,
+  0xe4, 0xc0, 0x49, 0x89, 0xe4, 0x49, 0x8d, 0xbc, 0x24, 0x00, 0x02, 0x00, 0x00, 0x31, 0xc0, 0xb9,
+  0x08, 0x00, 0x00, 0x00, 0xfc, 0xf3, 0x48, 0xab, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0x85, 0xc0,
+  0x74, 0x09, 0x31, 0xd2, 0x49, 0x0f, 0xae, 0x24, 0x24, 0xeb, 0x05, 0x49, 0x0f, 0xae, 0x04, 0x24,
+  0x4c, 0x89, 0xdf, 0x48, 0x89, 0xee, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0xf8, 0x8b,
+  0x05, 0x00, 0x00, 0x00, 0x00, 0x85, 0xc0, 0x74, 0x09, 0x31, 0xd2, 0x49, 0x0f, 0xae, 0x2c, 0x24,
+  0xeb, 0x05, 0x49, 0x0f, 0xae, 0x0c, 0x24, 0x41, 0xc6, 0x86, 0x50, 0x02, 0x00, 0x00, 0x00, 0xeb,
+  0x08, 0x49, 0x8b, 0x43, 0x28, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x89, 0xec, 0x41, 0x5f, 0x41, 0x5e,
+  0x4d, 0x85, 0xed, 0x41, 0x5d, 0x41, 0x5c, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5d,
+  0x5b, 0x5a, 0x59, 0x58, 0x74, 0x0a, 0x9d, 0x4c, 0x8b, 0x1c, 0x24, 0x3e, 0xff, 0x64, 0x24, 0x80,
+  0x9d, 0x4c, 0x8b, 0x1c, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x80, 0xc2, 0x00, 0x01]
 
 def fast_overrideCode : List (BitVec 8) := [
   0xf3, 0x0f, 0x1e, 0xfa, 0xc3]
@@ -63,6 +64,13 @@ def int_returnCode : List (BitVec 8) := [
   0xe3]
 -- END TEXT
 
+-- Object .tbss extent, alignment and __tls_get_addr references.
+def tlsLayout : Nat × Nat × Nat := (593, 8, 0)
+
+theorem pt_tls_bound :
+    tlsLayout.1 = 16 + 64 * (1 + 8) + 1 ∧ tlsLayout.1 ≤ 593 ∧
+    tlsLayout.2.1 = 2^3 ∧ tlsLayout.2.2 = 0 := by decide +kernel
+
 open Isa X86_64
 set_option maxHeartbeats 16000000
 set_option maxRecDepth 8192
@@ -82,15 +90,16 @@ def width (r : Reg) := if r.val < 8 then 1 else 2
 def prologue : List (Nat × Op) :=
   [(4,.nop),(1,.pushf)] ++ order.map (fun r => (width r,.push r)) ++
   [(3,.mov 13 11),(3,.mov 5 4),(9,.tls 12),(7,.rip 3 12 0 true),
-   (9,.guardTest),(2,.jcc 5 92)]
+   (9,.guardTest),(2,.jcc 5 118)]
 
 def dispatch : List (Nat × Op) := [
-  (9,.guardSet true),(7,.addTLS),(4,.alignSP),(6,.rip 139 0 0 false),
+  (9,.guardSet true),(3,.mov 14 12),(7,.allocate),(4,.alignSP),(3,.mov 12 4),
+  (8,.header),(2,.clearAX),(5,.imm 1 8),(1,.cld),(3,.stosq),(6,.rip 139 0 0 false),
   (2,.testMask),(2,.jcc 4 9),(2,.clearDX),(5,.save false),(2,.jump false false 5),
-  (5,.save false),(3,.mov 7 11),(3,.mov 6 5),(1,.cld),(5,.jump true false 0),
+  (5,.save false),(3,.mov 7 11),(3,.mov 6 5),(5,.jump true false 0),
   (4,.destination),(6,.rip 139 0 0 false),(2,.testMask),(2,.jcc 4 9),
   (2,.clearDX),(5,.save true),(2,.jump false false 5),(5,.save true),
-  (6,.guardSet false),(2,.jump false false 8)]
+  (8,.guardSet false),(2,.jump false false 8)]
 
 def nested : List (Nat × Op) := [(4,.original),(4,.destination)]
 
@@ -101,8 +110,8 @@ def epilogue : List (Nat × Op) :=
    (1,.popf),(4,.reload),(5,.adjust (-128)),(3,.ret 256)]
 
 theorem entry_bytes :
-    scan entryCode 80 = prologue ++ dispatch ++ nested ++ epilogue ∧
-    ((scan entryCode 80).map Prod.fst).sum = entryCode.length := by decide +kernel
+    scan entryCode 96 = prologue ++ dispatch ++ nested ++ epilogue ∧
+    ((scan entryCode 96).map Prod.fst).sum = entryCode.length := by decide +kernel
 
 theorem return_bytes : scan returnCode 6 = [(4,.nop),(5,.adjust (-128)),(2,.push 11),
     (7,.imm 11 0),(5,.jump false false 0)] := by decide +kernel
@@ -110,13 +119,58 @@ theorem return_bytes : scan returnCode 6 = [(4,.nop),(5,.adjust (-128)),(2,.push
 theorem override_bytes : scan overrideCode 4 = [(4,.nop),(8,.adjust 136),(1,.ret 0)] := by
   decide +kernel
 
-def align (p : Addr) := p &&& ~~~(15 : Addr)
+def saveBase (p : Addr) := (p - 2696) &&& ~~~(63 : Addr)
 
-theorem call_alignment (p : Addr) :
-    (execute {gpr := fun _ => p} .alignSP 0).gpr 4 &&& 15 = 0 := by
-  change (p &&& ~~~(15 : Addr)) &&& 15 = 0
-  rw [BitVec.and_assoc, show ~~~(15 : Addr) &&& 15 = 0 from by decide]
-  exact BitVec.and_zero
+theorem call_alignment (p : Addr) (room : 2767 ≤ p.toNat) :
+    let q := (execute (execute {gpr := fun _ => p} .allocate 0) .alignSP 0).gpr 4
+    q = saveBase p ∧ q &&& 63 = 0 ∧ q &&& 15 = 0 ∧ 8 ≤ q.toNat ∧
+    q.toNat + 512 + 64 ≤ q.toNat + 2688 ∧ q.toNat + 2688 ≤ p.toNat - 8 ∧
+    p.toNat - q.toNat ≤ 2759 := by
+  let x := p - 2696
+  have low : saveBase p &&& 63 = 0 := by
+    rw [saveBase, BitVec.and_assoc, show ~~~(63 : Addr) &&& 63 = 0 by decide]
+    exact BitVec.and_zero
+  have call : saveBase p &&& 15 = 0 := by
+    rw [saveBase, BitVec.and_assoc, show ~~~(63 : Addr) &&& 15 = 0 by decide]
+    exact BitVec.and_zero
+  have disjoint : saveBase p &&& (x &&& 63) = 0 := by
+    rw [BitVec.and_comm x, ← BitVec.and_assoc, low]
+    exact BitVec.zero_and
+  have sum := BitVec.toNat_add_of_and_eq_zero disjoint
+  have join : saveBase p ||| (x &&& 63) = x := by
+    change (x &&& ~~~(63 : Addr)) ||| (x &&& 63) = x
+    rw [← BitVec.and_or_distrib_left, BitVec.not_or_self, BitVec.and_allOnes]
+  rw [BitVec.add_eq_or_of_and_eq_zero _ _ disjoint, join] at sum
+  have small : (x &&& 63).toNat = x.toNat % 64 := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_two_pow_sub_one_eq_mod _ 6
+  have bound : (2696 : Addr) ≤ p := by change 2696 ≤ p.toNat; omega
+  have hx : x.toNat = p.toNat - 2696 := BitVec.toNat_sub_of_le bound
+  refine ⟨rfl,low,call,?_⟩
+  change 8 ≤ (saveBase p).toNat ∧ (saveBase p).toNat + 512 + 64 ≤ (saveBase p).toNat + 2688 ∧
+    (saveBase p).toNat + 2688 ≤ p.toNat - 8 ∧ p.toNat - (saveBase p).toNat ≤ 2759
+  omega
+
+-- Execute the actual register setup for the header, including CLD.
+def setup (s : State) := ((dispatch.drop 1).take 9).foldl (fun t op => execute t op.2 0) s
+
+theorem header_setup (s : State) :
+    let t := setup s
+    let q := saveBase (s.gpr 4)
+    t.gpr 14 = s.gpr 12 ∧ t.gpr 12 = q ∧ t.gpr 4 = q ∧
+    t.gpr 5 = s.gpr 5 ∧ t.fault = s.fault ∧ t.mem = write s.mem (q + 512) 64 0 := by
+  have df (x : Addr) : (flag x 10 false)[10] = false := by simp [flag]
+  simp [setup, dispatch, execute, put, df, saveBase]
+
+theorem guard_release (s : State) :
+    (execute (setup s) (.guardSet false) 0).mem (s.gpr 12 + 592) = 0 := by
+  simp only [execute, (header_setup s).1]
+  simp [write]
+
+theorem return_sp (p : Addr) :
+    p + 8 - 136 - 120 + 248 = p ∧ p + 8 - 16 + 8 = p := by
+  simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc]
+  exact ⟨BitVec.add_zero p, BitVec.add_zero p⟩
 
 -- Frame slots contain register provenance, independent of the saved values.
 inductive Cell where
@@ -126,7 +180,7 @@ inductive Cell where
 structure Frame where
   live : Cell → Cell := id
   stack : CallFrame.Bytes Cell := fun _ => (.other,0)
-  tls : Cell := .other
+  savedState : Cell := .other
   depth : Nat := 0
   writes : List Nat := []
   pc : Cell := .other
@@ -146,8 +200,8 @@ def trace (f : Frame) : Op → Frame
   | .pop r => load f (.g r)
   | .pushf => store f .flags
   | .popf => load f .flags
-  | .save false => {f with tls := f.live .extended}
-  | .save true => changeReg f .extended f.tls
+  | .save false => {f with savedState := f.live .extended}
+  | .save true => changeReg f .extended f.savedState
   | .jump true _ _ => {f with live := fun _ => .other, writes := (f.depth+8) :: f.writes}
   | .adjust d => {f with depth := (f.depth - d.toInt).toNat}
   | .destination => {f with writes := (f.depth+8) :: f.writes}
@@ -155,15 +209,18 @@ def trace (f : Frame) : Op → Frame
   | .reload => changeReg f (.g 11) (CallFrame.readAs .other f.stack (512-f.depth) 8)
   | .mov d r => changeReg f (.g d) (f.live (.g r))
   | .tls d | .imm d _ | .rip _ d _ _ => changeReg f (.g d) .other
+  | .header => changeReg f (.g 7) .other
+  | .stosq => changeReg (changeReg f (.g 7) .other) (.g 1) .other
+  | .clearAX => changeReg f (.g 0) .other
   | .clearDX => changeReg f (.g 2) .other
   | .original => changeReg f (.g 0) .other
   | _ => f
 
 def route (busy fx resume : Bool) : List Op :=
-  let path := if busy then nested else dispatch.take 6 ++
-    (if fx then (dispatch.drop 9).take 1 else (dispatch.drop 6).take 3) ++
-    (dispatch.drop 10).take 8 ++
-    (if fx then (dispatch.drop 21).take 1 else (dispatch.drop 18).take 3) ++ dispatch.drop 22
+  let path := if busy then nested else dispatch.take 13 ++
+    (if fx then (dispatch.drop 16).take 1 else (dispatch.drop 13).take 3) ++
+    (dispatch.drop 17).take 7 ++
+    (if fx then (dispatch.drop 27).take 1 else (dispatch.drop 24).take 3) ++ dispatch.drop 28
   let exitOps := epilogue.take 17 ++ if resume then epilogue.drop 20 else (epilogue.drop 17).take 3
   ([Op.adjust (-128),.push 11,.imm 11 0] ++ (prologue ++ path ++ exitOps).map Prod.snd)
 

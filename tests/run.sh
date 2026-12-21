@@ -18,14 +18,18 @@ run_case() {
   shift
   "$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -Wl,-z,now,-z,relro "$@" \
     "-L$dir" "-l:libinline_hook.$link" -Wl,-rpath,"$PWD/$dir" -pthread -ldl -o "target/$name"
+  execute "target/$name"
+}
+execute() {
   if [ "$arch" = aarch64 ]; then
-    qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu "target/$name"
+    qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu "$@"
   else
-    "target/$name"
+    "$@"
   fi
 }
 for link in so a; do
   echo "Testing $arch .$link"
+  run_case leave tests/leave.c
   run_case fast tests/fast.c
   run_case integration tests/integration.c tests/fixture.S
   run_case got tests/got.c tests/got_call.S
@@ -33,3 +37,6 @@ for link in so a; do
     run_case hotpatch tests/hotpatch.c tests/hotpatch.S
   fi
 done
+"$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -DLATE_LOAD tests/leave.c -pthread -ldl -o target/late
+unset GLIBC_TUNABLES
+execute target/late "$dir/libinline_hook.so"

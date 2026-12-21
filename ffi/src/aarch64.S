@@ -2,8 +2,8 @@
 .p2align 3
 .hidden ih_tls
 .type ih_tls,%tls_object
-ih_tls: .zero 1552
-.size ih_tls,1552
+ih_tls: .zero 592
+.size ih_tls,592
 .text
 .hidden ih_dispatch
 .hidden ih_dispatch_fast

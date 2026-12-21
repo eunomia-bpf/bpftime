@@ -20,22 +20,23 @@ for file in "$lib.so" "$lib.a"; do
   if printf '%s\n' "$symbols" | grep -F ih_unreachable_panic; then exit 1; fi
 done
 tool=
-size=0x0010c0
-align=0x40
+size=593
 versions='GLIBC_2\.(2\.5|14)'
 if [ "$loader" = ld-linux-aarch64.so.1 ]; then
   tool=aarch64-linux-gnu-
-  size=0x000610
-  align=0x8
+  size=592
   versions='GLIBC_2\.17'
 fi
-test "$(readelf -lW "$lib.so" | awk '$1=="TLS"{print $5,$6,$NF}')" = "0x000000 $size $align"
+tls=$(readelf -lW "$lib.so" | awk '$1=="TLS"{print $5,$6,$NF}')
+test "$tls" = "$(printf '0x000000 0x%06x 0x8' "$size")"
+memsz=$(printf '%s\n' "$tls" | awk '{print $2}')
+test "$((memsz))" -le 600
 if readelf -Ws "$lib.so" | grep -F __tls_get_addr; then exit 1; fi
 if readelf -V "$lib.so" | awk '/Name:/{print $3}' | grep -Ev "^($versions)$"; then exit 1; fi
-test "$(printf '%s\n' "$exports" | wc -l)" -eq 7
+test "$(printf '%s\n' "$exports" | wc -l)" -eq 8
 # The stripped shared object has no local names. Inspect the release archive.
 body=$("$tool"objdump -dr --no-show-raw-insn --disassemble=ih_dispatch_fast "$lib.a" |
   sed -n '/<ih_dispatch_fast>:/,/^$/p')
 printf '%s\n' "$body" | grep -q ih_tls_address
 if printf '%s\n' "$body" | sed -E "s/^[^:]*:/:/; s/[[:xdigit:]]+ <[^>]+>//g" | grep -Ei '\b([xyz]mm|mm|[vqdsbhzp])[0-9]+\b|%st\b|\b(fpcr|fpsr|mxcsr)\b|:[[:space:]]+(f[a-z]+|v[a-z]+|emms|[fx]rstor|[fx]save)'; then exit 1; fi
-if printf '%s\n' "$body" | grep 'R_' | grep -Ev 'ih_(tls_address|fast_return|int_return|return|fast_override)'; then exit 1; fi
+if printf '%s\n' "$body" | grep 'R_' | grep -Ev 'ih_(tls_address|fast_return|int_return|return|fast_override)|\.bss\.[[:alnum:]_]*RETURN_SITES(-0x4)?$'; then exit 1; fi

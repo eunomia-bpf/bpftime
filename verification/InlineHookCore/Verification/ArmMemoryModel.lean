@@ -99,9 +99,9 @@ theorem cmodx (pc : BitVec 64) (old new : Word) (aligned : pc &&& 3 = 0)
   · exact b.symm ▸ after
 
 theorem tls_bounds (i : Nat) (hi : i < 64) :
-    16+24*i+24 ≤ 1552 ∧ (16+24*i)%8 = 0 ∧
-    1552 < (1600:Nat) ∧ 1600%64 = 0 ∧ 1600+2688 = (4288:Nat) := by omega
+    16 + 9*i + 1 + 8 ≤ 592 ∧ 16 + 9*i + 9 = 16 + 9*(i+1) ∧
+    16 + 9*64 = (592 : Nat) ∧ 592 + 1 = (593 : Nat) := by omega
 
-theorem tls_align (base : Nat) (h : base%64 = 0) :
-    (base+1600)%64 = 0 ∧ (base+16)%8 = 0 := by omega
+theorem tls_align (base : Nat) (h : base%8 = 0) :
+    (base+8)%8 = 0 ∧ (base+16)%8 = 0 := by omega
 end ArmMemory

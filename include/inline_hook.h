@@ -16,7 +16,7 @@ typedef struct ih_options {
     uint64_t flags;
 } ih_options;
 /* Initial patch: caller guarantees no execution of the entire target page(s).
- * Cold control-plane operations must be serialized. Callback configuration is immutable.
+ * Cold control-plane operations must be serialized.
  * IH_LIVE accepts only architecture-supported atomic replacement windows.
  * IH_LIVE keeps the target executable during a temporary RX -> RWX -> RX
  * transition; generated trampolines remain W^X. Permission denial fails closed. */
@@ -35,6 +35,9 @@ int ih_attach(void *target, const ih_options *, ih_site **out);
  * Keep callback/user/module lifetime until quiescent reclamation. */
 int ih_detach(ih_site *);
 int ih_enable(ih_site *);
+/* NULL stops new reservations. Pending returns sample leave again and always pop.
+ * Keep prior callbacks alive through quiescence. Active x86 SHSTK rejects non-NULL. */
+int ih_set_leave(ih_site *, ih_callback);
 /* Restore original bytes and unmap. Caller excludes all executions, including
  * pending return stubs and threads between a branch and the active increment. */
 int ih_reclaim_quiescent(ih_site *);

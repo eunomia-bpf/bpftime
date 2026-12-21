@@ -8,11 +8,11 @@ The upstream files reviewed are `attach/base_attach_impl/base_attach_impl.hpp`,
 [#1417](https://github.com/eunomia-bpf/bpftime/issues/1417) audits. No bpftime source
 is changed by this repository.
 
-An implementation of `base_attach_impl` can keep one `ih_site*` and one immutable
+An implementation of `base_attach_impl` can keep one `ih_site*` and one
 callback bundle per resolved function address. Continue resolving ELF file offsets,
 symbols and modules in bpftime; this library accepts process virtual addresses.
 Link the Rust static archive into the attach target, or load the shared library
-before creating threads. Include `include/inline_hook.h`. The only system ABI
+with enough static TLS available. Include `include/inline_hook.h`. The only system ABI
 requirements are Linux with glibc-compatible initial-exec TLS, loader metadata and C memory
 routines. The backend does not call an errno accessor. There are no Cargo runtime
 package dependencies and neither shipped crate links Rust std.
@@ -20,13 +20,25 @@ package dependencies and neither shipped crate links Rust std.
 | bpftime operation | Backend operation |
 | --- | --- |
 | `ATTACH_UPROBE` (6) | `ih_options.entry` |
-| `ATTACH_URETPROBE` (7) | `ih_options.leave` |
+| `ATTACH_URETPROBE` (7) | `ih_options.leave` or `ih_set_leave(site, callback)` |
 | `ATTACH_UPROBE_OVERRIDE` (1008) | `ih_options.replace`; set `overridden=1` only if the BPF helper requests it |
 | `ATTACH_UREPLACE` (1009) | `ih_options.replace`; always set `overridden=1` and `override_value` |
 | `detach_by_id` | Disable the corresponding listener in the embedding bundle; `ih_detach` when none remain |
 | Final destruction | Establish external quiescence, then `ih_reclaim_quiescent`; free the bundle afterwards |
 
-The ABI has one immutable callback per phase. If several BPF links share a
+Leave `ih_options.leave` null until the first return listener arrives. Publish
+that callback with `ih_set_leave` and clear it with `ih_set_leave(site, NULL)`
+when the last listener goes away. Serialize these calls with other control
+operations. The update can race with hits. Entry samples the callback after
+entry and replace, then a reserved return samples it again. A null observation
+on return suppresses the callback and still releases the frame. A callback
+already selected can run after the update. Keep its code and data alive
+until quiescence. The x86 shadow-stack check runs for every non-null update.
+
+Entry-only targets retain the caller's link and may exit nonlocally once
+dispatch has finished. Clearing leave cannot undo an existing return stub.
+Drain such invocations before permitting exceptions or nonlocal jumps.
+Entry, replace and the user pointer stay fixed. If several BPF links share a
 function, bpftime must implement their listener collection and its lifetime
 protocol. Do not mutate a vector that callbacks are traversing. Re-enable the
 same bundle with `ih_enable`. Changing the bundle requires quiescent reclamation
@@ -111,9 +123,12 @@ The backend has no PID cache or shared-memory owner to reset. It makes no
 PID query on a hit. Keep the host descriptor table stable during cold
 operations. A procfs open that obtains a descriptor below three closes it
 immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. Initial-exec TLS uses 4,288 bytes per x86 thread (including
-extended vector state) or 1,552 per arm64 thread, without lazy allocation, pthread keys or destructors; late
-`dlopen` may fail if the loader's static TLS surplus is exhausted.
+or change threads/stacks from a callback. Initial-exec TLS uses 593 bytes
+per x86 thread or 592 per arm64 thread. Late `dlopen` succeeds with glibc's
+default surplus in the integration tests. Other libraries can exhaust it.
+Full x86 dispatch uses up to 2,759 bytes below the saved register frame for
+alignment, destination and extended state. Budget additional stack space for
+dispatch, callbacks and signal handlers.
 
 Failures return negative Linux-style errors. Decoder/relocator/validator errors
 leave target bytes unchanged. If restoring RX permissions fails after patching,

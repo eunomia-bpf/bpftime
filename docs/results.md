@@ -6,6 +6,35 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 [earlier measurements](results-2026-12-19.md) and
 [proof scope](verification.md).
 
+## Round 9 late loading and live return probes
+
+The release libraries use 593 bytes of initial-exec TLS on x86-64 and 592
+on AArch64, both aligned to eight. Native Linux and AArch64 QEMU loaded
+the DSO with `GLIBC_TUNABLES` unset. Both also passed the shared and static
+tests for inline and GOT entry-only `longjmp`, live upgrade, downgrade,
+exact entry SP on return and stale handles. Each combination ran 65
+cross-thread downgrades with a pending return on the same calling thread,
+then delivered another return callback and reclaimed the site.
+
+CPU 0 medians in ns per call from `./benchmarks/run.sh` use the same
+64-site setup and five million-call samples as Round 8. Drop is the full
+median minus the corresponding fast median.
+
+| Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline entry | 115.13 | 31.05 | 84.08 | 31.35 | 83.78 |
+| Inline return | 234.71 | 69.94 | 164.77 | 69.62 | 165.09 |
+| Inline override | 114.99 | 30.63 | 84.36 | 31.11 | 83.88 |
+| GOT entry | 115.65 | 30.24 | 85.41 | 31.33 | 84.32 |
+| GOT return | 234.98 | 68.34 | 166.64 | 69.01 | 165.97 |
+| GOT override | 115.03 | 31.10 | 83.93 | 30.46 | 84.57 |
+
+Full inline entry and return increased by 11.41 and 21.98 ns from Round 8.
+Both fast modes skip the stack save area and header initialization.
+The Gum medians were 108.97, 177.28 and 257.85 ns. Direct replacement
+took 2.09 ns. Shared CPU scheduling affects these comparisons.
+The Lean differential tests matched 29 native and 31 emulated steps.
+
 ## Round 8 calling conventions
 
 `./benchmarks/run.sh` pins each measurement process to CPU 0. The callback
@@ -164,7 +193,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch6
 ./tests/artifacts.sh aarch64
 ```
 
-Formatting and Clippy passed. All 12 native and 10 cross-target core tests
+Formatting and Clippy passed. All 13 native and 11 cross-target core tests
 passed. The two extra native tests compared 3,757,646 instructions in eleven
 installed x86_64 ELF64 shared objects against iced-x86, with 42,597 explicit rejections,
 and matched 168,263 supported encodings from 500,000 generated inputs.
@@ -200,13 +229,13 @@ without establishing native arm64 performance or hardware race freedom.
 
 | Product | Bytes |
 | --- | ---: |
-| Stripped x86_64 shared library | 27200 |
-| Stripped AArch64 shared library | 18472 |
-| x86_64 static archive | 4486268 |
-| AArch64 static archive | 4701062 |
+| Stripped x86_64 shared library | 24856 |
+| Stripped AArch64 shared library | 20560 |
+| x86_64 static archive | 4489752 |
+| AArch64 static archive | 4705186 |
 | Stripped measurement DSO retaining Gum and benchmark code | 10570016 |
 | Gum devkit static archive | 87567514 |
-| Initial-exec TLS per thread, x86_64 / AArch64 | 4288 / 1552 |
+| Initial-exec TLS per thread, x86_64 / AArch64 | 593 / 592 |
 
 Archives include unused members. Each retained callback site uses a code
 page and a metadata page. Production counts include comments and blank lines.
@@ -228,14 +257,14 @@ git ls-files 'core/src/*.rs' 'ffi/src/*' ffi/build.rs include/inline_hook.h | xa
 | core/src/patch.rs | 208 |
 | core/src/registry.rs | 103 |
 | core/src/return_stack.rs | 24 |
-| core/src/thunk.rs | 78 |
+| core/src/thunk.rs | 142 |
 | core/src/validator.rs | 95 |
 | core/src/x86.rs | 424 |
-| ffi/src/aarch64.S | 179 |
-| ffi/src/got.rs | 118 |
-| ffi/src/lib.rs | 644 |
-| ffi/src/linux.rs | 136 |
-| ffi/src/x86_64.S | 209 |
+| ffi/src/aarch64.S | 185 |
+| ffi/src/got.rs | 115 |
+| ffi/src/lib.rs | 708 |
+| ffi/src/linux.rs | 127 |
+| ffi/src/x86_64.S | 192 |
 | ffi/build.rs | 22 |
-| include/inline_hook.h | 56 |
-| total | 2872 |
+| include/inline_hook.h | 64 |
+| total | 2985 |

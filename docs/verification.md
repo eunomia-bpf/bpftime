@@ -1,23 +1,23 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. The core has 1,572 of 2,998 production lines (52.43%). The remainder is
-967 ABI Rust lines, 376 assembly lines, 22 build script lines and 61 header
+core. The core has 1,572 of 2,985 production lines (52.66%). The remainder is
+950 ABI Rust lines, 377 assembly lines, 22 build script lines and 64 header
 lines. The line count includes comments and blank lines.
 
-## Round 8 measurement
+## Round 9 measurement
 
 Pinned x86-64 CPU 0 medians and differences from full mode, in ns per call.
-See [test conditions](results.md#round-8-calling-conventions).
+See [test conditions](results.md#round-9-late-loading-and-live-return-probes).
 
 | Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Inline entry | 103.72 | 31.73 | 71.99 | 30.52 | 73.20 |
-| Inline return | 212.73 | 67.53 | 145.20 | 67.93 | 144.80 |
-| Inline override | 103.49 | 31.20 | 72.29 | 31.07 | 72.42 |
-| GOT entry | 103.20 | 30.40 | 72.80 | 31.85 | 71.35 |
-| GOT return | 212.35 | 68.62 | 143.73 | 67.37 | 144.98 |
-| GOT override | 102.90 | 31.38 | 71.52 | 31.30 | 71.60 |
+| Inline entry | 115.13 | 31.05 | 84.08 | 31.35 | 83.78 |
+| Inline return | 234.71 | 69.94 | 164.77 | 69.62 | 165.09 |
+| Inline override | 114.99 | 30.63 | 84.36 | 31.11 | 83.88 |
+| GOT entry | 115.65 | 30.24 | 85.41 | 31.33 | 84.32 |
+| GOT return | 234.98 | 68.34 | 166.64 | 69.01 | 165.97 |
+| GOT override | 115.03 | 31.10 | 83.93 | 30.46 | 84.57 |
 
 ## Reproduction
 
@@ -101,9 +101,24 @@ The synchronization test assembles the same source through Rust
 `global_asm!`, compares unresolved text byte for byte and checks RELA
 offsets, kinds, names and addends. It enumerates all nine functions on each
 architecture including the TLS helper, full and fast overrides and both
-dedicated return stubs. The tables cover 562 Intel bytes and 180 Arm words. The kernel checks the
+dedicated return stubs. The tables cover 588 Intel bytes and 180 Arm words. The kernel checks the
 decoded schedules, including both x86 save paths. The linker and its
 choice of final addresses remain trusted.
+
+The object check reads the hidden TLS symbol, section alignment, extent
+and resolver references and compares them with each dispatcher's
+`tlsLayout`. The `pt_tls_bound` theorems compute the byte count from
+two words and 64 packed frames, plus the x86 guard. The linked program
+headers and dynamic symbols are checked separately by `tests/artifacts.sh`.
+
+On x86, `call_alignment` proves that rounding RBP minus 2,696 down to a
+64-byte boundary leaves room for the 2,688-byte state area below the
+destination at RBP minus eight. The call pushes its link below the area.
+`header_setup` executes the register moves, subtraction, mask, CLD and
+eight forward zero stores. It checks R12, R14, RBP and the 64 bytes at
+offset 512. `guard_release` checks the store through R14. The ABI requires
+the dispatcher to preserve these callee-saved registers. Extended state
+is opaque and assumes compatible save and restore masks.
 
 The frame proofs track the origin and lane of each saved stack byte.
 A partial overwrite or a reload at the wrong offset loses the source register.
@@ -134,6 +149,26 @@ selected registers, flags and the observation PC after native or emulated
 execution. SP is compared with its expected restored value in Lean.
 The tests sample instruction behavior and do not exercise every opcode,
 the extended save area or every dispatcher route.
+
+The return SP lemmas recover the caller's entry SP from the full and fast
+spill areas. On x86 the return stub starts eight bytes above entry SP.
+The saved integer frame therefore needs offsets 248 or 8. Arm uses 800,
+128 or 64 bytes for full, fast or integer returns respectively. This also
+recovers the modifier for authenticating the caller link.
+
+## Live return probes
+
+[Retention](../verification/InlineHookCore/Verification/Retention.lean)
+treats each successful release publication and each acquire observation
+as one whole callback value. `entry_only` preserves the caller link,
+stack and active count. `upgrade` installs the stub when space remains.
+`return_after_update` and `downgrade` restore the saved link, previous
+stack and active count with the observed callback, including null.
+`return_sites_pinned` proves that any sequence of callback updates and
+reclamation attempts preserves the owner of a slot with a positive count.
+These statements assume serialized control operations, valid handles,
+balanced returns and the caller's quiescence contract. The atomic FFI,
+CET query, loader and compiler are outside the extraction.
 
 ## Probe stubs, signals and publication
 
@@ -227,7 +262,7 @@ normal Cargo edge is the local core. The ABI panic handler references the
 deliberately undefined `ih_unreachable_panic`. Release LTO must eliminate
 every reachable path to it for the shared link with `--no-undefined` to
 succeed. An archive alone does not resolve references. The tests inspect
-the symbol tables and link the archive into real executables using all seven
+the symbol tables and link the archive into real executables using all eight
 APIs. This evidence applies to the optimized artifacts, not debug builds,
 undefined behavior, hardware faults or user callbacks.
 
@@ -240,14 +275,15 @@ readelf --debug-dump=frames target/release/libinline_hook.so
 readelf --debug-dump=frames target/aarch64-unknown-linux-gnu/release/libinline_hook.so
 ```
 
-Both shared objects export exactly the seven functions in
+Both shared objects export exactly the eight functions in
 [exports.map](../ffi/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains
-two words and 64 frames of 24 bytes. Arm uses 1,552 bytes aligned to 8.
-Intel uses 4,288 bytes aligned to 64, with a guard at 1,552 and extended
-state at 1,600. The layout arithmetic is checked in Lean and program headers
-are checked on the actual binaries.
+two words and 64 packed nine-byte frames. The slot index takes one byte
+and the unaligned return address takes eight. Arm uses 592 bytes and Intel
+adds a guard at offset 592 for a total of 593. Both align to eight bytes.
+The late-load test first verifies that the DSO is absent, then loads it
+with `GLIBC_TUNABLES` unset and exercises all six mode and hook combinations.
 
 Trusted components include the compiler, linker, kernel, raw mappings,
 syscalls, callback ABI, TLS implementation and cache maintenance. The

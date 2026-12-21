@@ -70,6 +70,13 @@ attachment accepts NOP or a direct B after supported landing pads. Generated
 code changes from RW to RX. Unsupported windows and out-of-range relocations
 return negative errors. Keep any non-null handle returned with an error.
 
+Use `ih_set_leave(site, callback)` to add or change a return probe on an
+inline or GOT site. Pass `NULL` to stop reserving return frames. Entry-only
+calls keep the original return address, including when the target exits
+through `longjmp`. Each pending return samples the callback again and pops
+its frame even if that callback is now null. Drain pending calls before
+allowing nonlocal exits or freeing old callbacks.
+
 **Detach disables callbacks and retains the mapping.** Use `ih_enable` to
 reactivate the same bundle. Before `ih_reclaim_quiescent`, disable the site,
 exclude new calls and drain all executions, including pending returns and
@@ -106,11 +113,14 @@ caller requires a return instruction at that boundary.
   enforces reservation, generation and lifecycle rules.
 - [ABI layer](ffi/src) handles raw Linux syscalls, memory protection, TLS,
   register saves and dispatch. Cold operations need readable procfs and
-  room for 64 KiB mapping buffers. Load at startup to reserve initial-exec TLS.
+  room for 64 KiB mapping buffers. Initial-exec TLS uses
+  593 bytes on x86-64 and 592 on AArch64. Late `dlopen` needs that much
+  remaining static TLS plus any loader padding. Full x86 dispatch reserves
+  2,688 bytes on the stack aligned to 64 bytes.
 - Capacity is 64 retained sites and 64 pending returns per thread. Additional
   return probes are skipped. Callback-induced reentry runs the original code.
-  Nonlocal unwinding, x86 shadow-stack return probes, AMX and SVE/SME callback
-  ABIs are outside the contract. There is no automatic reclamation or general
+  Nonlocal exits through callbacks or pending return stubs, x86 shadow-stack
+  return probes, AMX and SVE/SME callback ABIs are outside the contract. There is no automatic reclamation or general
   multi-instruction live patcher.
 
 ## Evidence
@@ -118,32 +128,32 @@ caller requires a return instruction at that boundary.
 | Check | Result |
 | --- | --- |
 | Lean 4 | 85/85 extracted functions named directly in theorem statements, package-wide dependency audit |
-| Dispatch text | 562 x86-64 bytes and 180 AArch64 words checked against assembled objects |
+| Dispatch text | 588 x86-64 bytes and 180 AArch64 words checked against assembled objects |
 | Instruction tests | Native x86-64 and QEMU AArch64 compared with the Lean evaluators |
-| Release linkage | Panic sentinel absent, seven exports on each target |
+| Release linkage | Panic sentinel absent, eight exports on each target |
 | Core tests | 13 native and 11 emulated tests passed, 3,757,646 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,998 lines including assembly, build script and header |
+| Production size | 2,985 lines including assembly, build script and header |
 
-The safe Rust core contains 1,572 lines (52.43%). The other 1,426 lines
-include 967 lines of ABI Rust, 376 of assembly, 22 of build script and 61 of
+The safe Rust core contains 1,572 lines (52.66%). The other 1,413 lines
+include 950 lines of ABI Rust, 377 of assembly, 22 of build script and 64 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.
 
-### Pinned x86_64 latency
+### Round 9 pinned x86_64 latency
 
 Median ns per call on CPU 0. Each drop is the full median minus the fast
 median. Each process measured five samples of one million calls.
 
 | Path | Full | IH_FAST_ABI | Drop | IH_INT_ONLY | Drop |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Inline entry | 103.72 | 31.73 | 71.99 | 30.52 | 73.20 |
-| Inline return | 212.73 | 67.53 | 145.20 | 67.93 | 144.80 |
-| Inline override | 103.49 | 31.20 | 72.29 | 31.07 | 72.42 |
-| GOT entry | 103.20 | 30.40 | 72.80 | 31.85 | 71.35 |
-| GOT return | 212.35 | 68.62 | 143.73 | 67.37 | 144.98 |
-| GOT override | 102.90 | 31.38 | 71.52 | 31.30 | 71.60 |
+| Inline entry | 115.13 | 31.05 | 84.08 | 31.35 | 83.78 |
+| Inline return | 234.71 | 69.94 | 164.77 | 69.62 | 165.09 |
+| Inline override | 114.99 | 30.63 | 84.36 | 31.11 | 83.88 |
+| GOT entry | 115.65 | 30.24 | 85.41 | 31.33 | 84.32 |
+| GOT return | 234.98 | 68.34 | 166.64 | 69.01 | 165.97 |
+| GOT override | 115.03 | 31.10 | 83.93 | 30.46 | 84.57 |
 
 Run `./benchmarks/run.sh` on an x86-64 host with CPU 0 available. See the
 [results](docs/results.md) for setup, limitations and earlier comparisons.

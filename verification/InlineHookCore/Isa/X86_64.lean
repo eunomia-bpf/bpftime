@@ -68,7 +68,7 @@ inductive Op where
   | tls (r : Reg)
   | save (restore : Bool)
   | guardTest | guardSet (locked : Bool)
-  | addTLS | alignSP | testMask | testSite | clearDX
+  | allocate | header | clearAX | stosq | alignSP | testMask | testSite | clearDX
   | movaps (load : Bool) (r : Reg) (offset : Addr) | jump11
   | destination | original | reload | transfer
   deriving DecidableEq, Repr
@@ -115,11 +115,15 @@ def decode (b : Bytes) : Nat × Op :=
   else if a == 0xfc then (1,.cld)
   else if a == 100 && (c == 76 || c == 72) && d == 139 && b 4 == 37 && dword b 5 == 0 &&
           b 3 == (if c == 76 then 36 else 4) then (9,.tls (if c == 76 then 12 else 0))
-  else if a == 65 && c == 128 && d == 188 && b 3 == 36 && dword b 4 == 1552 && b 8 == 0 then (9,.guardTest)
-  else if a == 65 && c == 198 && d == 132 && b 3 == 36 && dword b 4 == 1552 && b 8 == 1 then (9,.guardSet true)
-  else if a == 65 && c == 198 && d == 68 && b 3 == 36 && b 4 == 208 && b 5 == 0 then (6,.guardSet false)
-  else if a == 73 && c == 129 && d == 196 && dword b 3 == 1600 then (7,.addTLS)
-  else if a == 72 && c == 131 && d == 228 && b 3 == 240 then (4,.alignSP)
+  else if a == 65 && c == 128 && d == 188 && b 3 == 36 && dword b 4 == 592 && b 8 == 0 then (9,.guardTest)
+  else if a == 65 && c == 198 && d == 132 && b 3 == 36 && dword b 4 == 592 && b 8 == 1 then (9,.guardSet true)
+  else if a == 65 && c == 198 && d == 134 && dword b 3 == 592 && b 7 == 0 then (8,.guardSet false)
+  else if a == 72 && c == 129 && d == 236 && dword b 3 == 2696 then (7,.allocate)
+  else if a == 72 && c == 131 && d == 228 && b 3 == 192 then (4,.alignSP)
+  else if a == 73 && c == 141 && d == 188 && b 3 == 36 && dword b 4 == 512 then (8,.header)
+  else if a == 49 && c == 192 then (2,.clearAX)
+  else if a == 185 then (5,.imm 1 ((dword b 1).setWidth 32 |>.zeroExtend 64))
+  else if a == 243 && c == 72 && d == 171 then (3,.stosq)
   else if a == 133 && c == 192 then (2,.testMask)
   else if a == 77 && c == 133 && d == 237 then (3,.testSite)
   else if a == 49 && c == 210 then (2,.clearDX)
@@ -139,7 +143,7 @@ def decode (b : Bytes) : Nat × Op :=
 def execute (s : State) (op : Op) (next : Addr) : State :=
   let t := {s with rip := next}
   let sp := s.gpr 4
-  let tls := s.gpr 12
+  let base := s.gpr 12
   let data := fun (p : Addr) => read s.mem p 8
   match op with
   | .nop => t
@@ -175,18 +179,27 @@ def execute (s : State) (op : Op) (next : Addr) : State :=
       if sub then out else put out r x
   | .tls r => put t r (data s.fs_base)
   | .save restore =>
-    if restore then {t with xsave_state := read s.mem tls 2688}
-    else {t with mem := write s.mem tls 2688 s.xsave_state}
+    if restore then {t with xsave_state := read s.mem base 2688}
+    else {t with mem := write s.mem base 2688 s.xsave_state}
   | .guardTest =>
-    let v := (s.mem (tls+1552)).zeroExtend 64
+    let v := (s.mem (base+592)).zeroExtend 64
     {t with rflags := flags s.rflags v 0 v 8 true false}
   | .guardSet b =>
-    let p := if b then tls+1552 else tls-48
+    let p := (if b then base else s.gpr 14) + 592
     {t with mem := write s.mem p 1 (if b then 1 else 0)}
-  | .addTLS => put {t with rflags := flags s.rflags tls 1600 (tls+1600) 64 false false} 12 (tls+1600)
+  | .allocate =>
+    let v := sp - 2696
+    put {t with rflags := flags s.rflags sp 2696 v 64 true false} 4 v
   | .alignSP =>
-    let v := sp &&& ~~~(15 : Addr)
+    let v := sp &&& ~~~(63 : Addr)
     put {t with rflags := flags s.rflags sp 0 v 64 false true} 4 v
+  | .header => put t 7 (base + 512)
+  | .clearAX => put {t with rflags := flags s.rflags 0 0 0 32 false true} 0 0
+  | .stosq =>
+    -- Only the forward, eight-zero-word form used by the dispatcher.
+    if s.gpr 1 == 8 && s.gpr 0 == 0 && !s.rflags.getLsbD 10 then
+      put (put {t with mem := write s.mem (s.gpr 7) 64 0} 1 0) 7 (s.gpr 7 + 64)
+    else {s with fault := true}
   | .testMask => {t with rflags := flags s.rflags 0 0 (s.gpr 0 &&& 0xffffffff) 32 false true}
   | .testSite => {t with rflags := flags s.rflags 0 0 (s.gpr 13) 64 false true}
   | .clearDX => put {t with rflags := flags s.rflags 0 0 0 32 false true} 2 0

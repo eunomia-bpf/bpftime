@@ -1,12 +1,9 @@
 .section .tbss,"awT",@nobits
-.p2align 6
+.p2align 3
 .hidden ih_tls
 .type ih_tls,@tls_object
-ih_tls: .zero 1552
-// Per-thread dispatch guard and 64-byte-aligned extended state (through ZMM31).
-.zero 48
-.zero 2688
-.size ih_tls,4288
+ih_tls: .zero 593
+.size ih_tls,593
 .text
 .hidden ih_dispatch
 .hidden ih_dispatch_fast
@@ -61,17 +58,22 @@ func ih_entry
   mov r12,qword ptr fs:0
   add r12,qword ptr [rip+ih_tls@gottpoff]
   // A nested entry cannot reserve a return while the outer save is live.
-  cmp byte ptr [r12+1552],0
+  cmp byte ptr [r12+592],0
   jne .Lnested
-  mov byte ptr [r12+1552],1
-  add r12,1600
-  and rsp,-16
+  mov byte ptr [r12+592],1
+  mov r14,r12
+  sub rsp,2696
+  and rsp,-64
+  mov r12,rsp
+  lea rdi,[r12+512]
+  xor eax,eax
+  mov ecx,8
+  cld
+  rep stosq
   mov eax,[rip+IH_XSAVE_MASK]
   test eax,eax
   jz 1f
   xor edx,edx
-  // The standard-format header starts zeroed in .tbss. XSAVE maintains
-  // XSTATE_BV and no other format or component mask shares this area.
   xsave64 [r12]
   jmp 2f
 1:
@@ -79,7 +81,6 @@ func ih_entry
 2:
   mov rdi,r11
   mov rsi,rbp
-  cld
   call ih_dispatch
   // Destination lives below the saved register frame, outside the red zone.
   mov [rbp-8],rax
@@ -92,7 +93,7 @@ func ih_entry
 3:
   fxrstor64 [r12]
 4:
-  mov byte ptr [r12-48],0
+  mov byte ptr [r14+592],0
   jmp .Lrestore
 .Lnested:
   mov rax,[r11+40] // Site.original
