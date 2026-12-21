@@ -35,3 +35,64 @@ fn process_creation_errors() {
         assert_eq!(spawn_error(&Command::new("test"), kind.into()), 1);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_launch_state() {
+    // Isolate process-wide signal changes from parallel tests. Start this test
+    // again with duplicate entries that a key/value environment cannot express.
+    if env::args_os().next().unwrap() != "launch-state-child" {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.arg0("launch-state-child").args([
+            "--exact",
+            "tests::inherited_launch_state",
+            "--nocapture",
+        ]);
+        let entries = [
+            c"BPFTIME_TEST_DUP=first",
+            c"BPFTIME_DISABLE_JIT=old",
+            c"BPFTIME_TEST_DUP=second",
+            c"BPFTIME_DISABLE_JIT=older",
+        ];
+        child_env(&mut cmd, entries.map(CStr::to_owned).into(), &[]);
+        assert!(cmd.status().unwrap().success());
+        return;
+    }
+    assert_eq!(var_os("BPFTIME_TEST_DUP").unwrap(), "first");
+    extern "C" {
+        fn sigprocmask(how: i32, set: *const usize, old: *mut usize) -> i32;
+    }
+    let mut mask = [0usize; 128 / size_of::<usize>()];
+    mask[0] = 1 << (PIPE - 1);
+    assert_eq!(
+        unsafe { sigprocmask(0, mask.as_ptr(), std::ptr::null_mut()) },
+        0
+    );
+    let parent = fs::read_to_string("/proc/thread-self/status").unwrap();
+    let blocked = parent.lines().find(|s| s.starts_with("SigBlk:")).unwrap();
+    for disposition in [SIG_IGN, 0] {
+        assert_ne!(unsafe { signal(PIPE, disposition) }, usize::MAX);
+        let mut cmd = child_command("/bin/cat".as_ref()).unwrap();
+        cmd.args(["/proc/self/status", "/proc/self/environ"]);
+        child_env(
+            &mut cmd,
+            inherited(),
+            &[("BPFTIME_DISABLE_JIT", "true".into())],
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.ends_with(
+            "BPFTIME_TEST_DUP=first\0BPFTIME_DISABLE_JIT=true\0BPFTIME_TEST_DUP=second\0"
+        ));
+        let field = |name: &str| {
+            let bits = text
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap();
+            u64::from_str_radix(bits.trim(), 16).unwrap()
+        };
+        assert_eq!(field("SigIgn:") >> (PIPE - 1) & 1, disposition as u64);
+        assert!(text.lines().any(|line| line == blocked));
+    }
+}

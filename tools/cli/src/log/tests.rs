@@ -43,3 +43,16 @@ fn levels() {
     }
     assert!(enabled("info, stderr=ERROR", "bpftime_logger", "info"));
 }
+
+#[test]
+fn default_log_output() {
+    let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
+    for value in [None, Some(OsString::new())] {
+        assert_eq!(destination(value.clone(), "console"), "console");
+        let target = destination(value, path.to_str().unwrap());
+        writeln!(open(Path::new(&target)).unwrap(), "fallback").unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(destination(Some(path.clone().into()), "console"), path);
+}

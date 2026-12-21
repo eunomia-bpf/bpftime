@@ -70,7 +70,11 @@ pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
     let dir = prepare(pid, &mut cmd);
     log!("info", "trace: using syscall-server `{}`", server.display());
     log!("info", "trace: using agent `{}`", agent.display());
-    cmd.env("LD_PRELOAD", server).env("AGENT_SO", "");
+    child_env(
+        &mut cmd,
+        inherited(),
+        &[("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())],
+    );
     let child = cmd
         .spawn()
         .map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
