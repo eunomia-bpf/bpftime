@@ -12,3 +12,10 @@ bpftime_attach_base = { path = "../attach/base_attach_impl" }
 
 [features]
 linked = []
+preload = []
+uprobes = ["preload"]
+
+[[test]]
+name = "preload"
+path = "test/preload.rs"
+required-features = ["preload"]

@@ -152,5 +152,5 @@ jobs:
             build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests \
             'Test probing internal functions with the trap backend,Trap BPF*'
           # qemu-user execve reaches the host shell; native arm64 covers LD_PRELOAD.
-          qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
-            build/agent/bpftime_agent_tests "[process_filter]~filtered process skips agent init under real LD_PRELOAD"
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L $RUNNER_TEMP/riscv64-sysroot" \
+            cmake --build build --target bpftime_process_filter_tests

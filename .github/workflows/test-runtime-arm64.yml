@@ -101,7 +101,7 @@ jobs:
           cmake --build build --target bpftime_agent_tests bpftime_runtime_tests bpftime_tailcall_tests bpftime_attach_ebpf_tests -j2
       - name: Test runtime and tail calls
         run: |
-          ./build/agent/bpftime_agent_tests "[process_filter]"
+          cmake --build build --target bpftime_process_filter_tests
           ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$'
           ./build/syscall-server/test/bpftime_runtime_tests -# --durations yes
           ./build/attach/base_attach_impl/test/bpftime_tailcall_tests -# --durations yes \
