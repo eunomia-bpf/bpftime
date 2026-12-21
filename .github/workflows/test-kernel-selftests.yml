@@ -59,7 +59,7 @@ jobs:
           sudo apt-get install -y build-essential cmake make python3 binutils-dev \
             libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
             clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
-            bc bison flex dwarves
+            bc bison flex dwarves xz-utils curl tar
           sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
       - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime syscall-server and agent
@@ -78,8 +78,18 @@ jobs:
       - name: Fetch and build Linux v6.6 test_progs, test_maps, and bench
         if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch "$KERNEL_TAG" --filter=blob:none \
-            https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+          set -o pipefail
+          KERNEL_VER="${KERNEL_TAG#v}"
+          KERNEL_MAJOR="${KERNEL_VER%%.*}"
+          rm -rf "$RUNNER_TEMP/linux" && mkdir -p "$RUNNER_TEMP/linux"
+          if ! curl -fSL --retry 5 --retry-delay 5 \
+            "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VER}.tar.xz" | \
+            tar -xJ --strip-components=1 -C "$RUNNER_TEMP/linux"; then
+            rm -rf "$RUNNER_TEMP/linux" && mkdir -p "$RUNNER_TEMP/linux"
+            curl -fSL --retry 5 --retry-delay 5 \
+              "https://github.com/torvalds/linux/archive/refs/tags/${KERNEL_TAG}.tar.gz" | \
+              tar -xz --strip-components=1 -C "$RUNNER_TEMP/linux"
+          fi
           KS="$RUNNER_TEMP/linux/tools/testing/selftests/bpf"
           # v6.6 pyperf180 crashes clang 18's BPF backend ("Branch target out of
           # insn range"). Backport the upstream stable fix (torvalds/linux
@@ -128,8 +138,11 @@ jobs:
           make -C "$KS" bench CC="gcc -fpatchable-function-entry=5" "${MAKE_ARGS[@]}"
           # Cache only what the tests use: drop the kernel build and other sources.
           rm -rf "$KB"
-          git -C "$RUNNER_TEMP/linux" sparse-checkout set --no-cone \
-            '/Makefile' '/tools/' '/include/uapi/' '/scripts/' '/kernel/bpf/'
+          find "$RUNNER_TEMP/linux" -mindepth 1 -maxdepth 1 \
+            ! -name Makefile ! -name tools ! -name include ! -name scripts ! -name kernel \
+            -exec rm -rf {} +
+          find "$RUNNER_TEMP/linux/include" -mindepth 1 -maxdepth 1 ! -name uapi -exec rm -rf {} +
+          find "$RUNNER_TEMP/linux/kernel" -mindepth 1 -maxdepth 1 ! -name bpf -exec rm -rf {} +
       - name: Run kernel test_progs, test_maps, and bench on bpftime
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
