@@ -9,3 +9,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frida)", "cfg(rocm)"] }
 
 [lib]
 crate-type = ["staticlib"]
+
+[[test]]
+name = "cli"
+harness = false

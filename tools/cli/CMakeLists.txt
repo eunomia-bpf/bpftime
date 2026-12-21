@@ -47,20 +47,13 @@ if(NOT BPFTIME_ENABLE_UNIT_TESTING OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 set(suite bpftime_cli_tool_tests)
-function(fixture name target)
-  target_compile_definitions(${suite} PRIVATE BPFTIME_${name}="$<TARGET_FILE:${target}>")
-  add_dependencies(${suite} ${target})
-endfunction()
-
-add_executable(${suite} ../tests/cli/test_cli.cpp)
-target_link_libraries(${suite} PRIVATE Catch2::Catch2WithMain pthread)
-fixture(CLI_BINARY ${cli})
-fixture(SYSCALL_SERVER_LIBRARY bpftime-syscall-server)
-if(TARGET bpftime-agent)
-  fixture(AGENT_LIBRARY bpftime-agent)
-endif()
-if(BPFTIME_ENABLE_FRIDA)
-  target_compile_definitions(${suite} PRIVATE BPFTIME_ENABLE_FRIDA)
+add_custom_target(${suite})
+add_dependencies(${suite} ${cli} bpftime-syscall-server)
+set(fixtures BPFTIME_CLI_BINARY=$<TARGET_FILE:${cli}>
+    BPFTIME_SYSCALL_SERVER_LIBRARY=$<TARGET_FILE:bpftime-syscall-server>)
+if(BPFTIME_ENABLE_FRIDA AND TARGET bpftime-agent)
+  add_dependencies(${suite} bpftime-agent)
+  list(APPEND fixtures BPFTIME_AGENT_LIBRARY=$<TARGET_FILE:bpftime-agent>)
 endif()
 if(static_loader)
   add_subdirectory(static-loader-client)
@@ -69,7 +62,11 @@ if(static_loader)
   set_target_properties(${fault} PROPERTIES
     OUTPUT_NAME bpftime-syscall-server
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/static-loader-fault")
-  fixture(STATIC_LOADER_CLIENT bpftime-static-loader-client)
-  fixture(STATIC_LOADER_FAULT ${fault})
+  add_dependencies(${suite} bpftime-static-loader-client ${fault})
+  list(APPEND fixtures BPFTIME_STATIC_LOADER_CLIENT=$<TARGET_FILE:bpftime-static-loader-client>
+       BPFTIME_STATIC_LOADER_FAULT=$<TARGET_FILE_DIR:${fault}>)
 endif()
-add_test(NAME ${suite} COMMAND ${suite})
+add_test(NAME ${suite}
+  COMMAND ${CMAKE_COMMAND} -E env ${fixtures} ${CARGO_EXECUTABLE} test --locked --offline
+    --target-dir "${dir}" --test cli
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
