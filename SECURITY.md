@@ -2,7 +2,7 @@
 
 Please report suspected memory corruption, incorrect control flow, unsafe
 reclamation or disclosure of process data privately through
-[GitHub security advisories](https://github.com/eunomia-bpf/bpftime-inline-hook/security/advisories/new).
+[GitHub security advisories](https://github.com/eunomia-bpf/verihook/security/advisories/new).
 If private reporting is unavailable, open a public issue requesting a private
 contact without including technical details.
 
