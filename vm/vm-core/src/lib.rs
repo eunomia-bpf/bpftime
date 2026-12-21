@@ -4,8 +4,11 @@
 #![no_std]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
+use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -55,7 +58,6 @@ struct Llvm {
 }
 
 extern "C" {
-    fn malloc(size: usize) -> Ptr;
     fn free(p: Ptr);
     fn strdup(s: *const c_char) -> *mut c_char;
     #[cfg(feature = "llvm")]
@@ -66,7 +68,7 @@ mod registry {
     #![forbid(unsafe_code)]
     use super::*;
 
-    // Keep helper storage inline to avoid a second allocation.
+    // Keep helper storage inline with the handle.
     #[allow(clippy::large_enum_variant)]
     pub enum Backend {
         #[cfg(feature = "ubpf")]
@@ -101,6 +103,42 @@ mod registry {
 }
 use registry::Backend;
 
+// A slot stays reserved from before initialization until its last use.
+// The C owner publishes the handle and serializes destruction with all users.
+struct Slot<T> {
+    taken: AtomicBool,
+    storage: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: Only the successful claimant accesses storage. Release after the
+// last access pairs with the next claim, even when a backend fails to start.
+unsafe impl<T> Sync for Slot<T> {}
+
+impl<T> Slot<T> {
+    const fn empty() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            storage: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    fn claim(pool: &[Self]) -> Option<&Self> {
+        pool.iter().find(|s| {
+            !s.taken.load(Ordering::Relaxed)
+                && s.taken
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+        })
+    }
+
+    fn release(&self) {
+        self.taken.store(false, Ordering::Release);
+    }
+}
+
+const MAX_VMS: usize = 1024;
+static VMS: [Slot<Vm>; MAX_VMS] = [const { Slot::empty() }; MAX_VMS];
+
 // Keep dispatch data together ahead of the cold helper table.
 #[repr(C)]
 struct Vm {
@@ -108,6 +146,7 @@ struct Vm {
     #[cfg(feature = "llvm")]
     exec: Exec,
     backend: Backend,
+    slot: &'static Slot<Vm>,
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
@@ -143,10 +182,9 @@ unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
     ) else {
         return null_mut();
     };
-    let vm = malloc(size_of::<Vm>()).cast::<Vm>();
-    if vm.is_null() {
+    let Some(slot) = Slot::claim(&VMS) else {
         return null_mut();
-    }
+    };
     let raw = match &backend {
         #[cfg(feature = "ubpf")]
         Backend::Ubpf(_) => create_ubpf_vm_instance(),
@@ -154,10 +192,12 @@ unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
         Backend::Llvm(ops) => (ops.create)(),
     };
     if raw.is_null() {
-        free(vm.cast());
+        slot.release();
         return null_mut();
     }
+    let vm = slot.storage.get().cast::<Vm>();
     vm.write(Vm {
+        slot,
         raw,
         #[cfg(feature = "llvm")]
         exec: match &backend {
@@ -184,7 +224,7 @@ unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
         #[cfg(feature = "llvm")]
         Backend::Llvm(ops) => (ops.destroy)(v.raw),
     }
-    free(vm.cast());
+    v.slot.release();
 }
 
 #[no_mangle]
