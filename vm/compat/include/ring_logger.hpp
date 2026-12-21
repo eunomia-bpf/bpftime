@@ -3,6 +3,7 @@
 #include <spdlog/sinks/callback_sink.h>
 #include "spdlog/spdlog.h"
 #include "spdlog/cfg/env.h"
+#include <cstdlib>
 #include <string_view>
 
 namespace bpftime
@@ -19,7 +20,12 @@ inline void bpftime_set_logger(std::string_view target,
 	else
 		logger->sinks().push_back(std::make_shared<Sink>(callback));
 	spdlog::set_default_logger(logger);
-	if (!target.empty())
-		spdlog::cfg::load_env_levels();
+	if (!target.empty()) {
+		const char *level = std::getenv("SPDLOG_LEVEL");
+		if (level && *level)
+			spdlog::cfg::load_env_levels();
+		else
+			spdlog::cfg::load_env_levels("BPFTIME_LOG_LEVEL");
+	}
 }
 } // namespace bpftime

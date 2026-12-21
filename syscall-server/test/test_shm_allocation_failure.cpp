@@ -353,6 +353,35 @@ TEST_CASE("Syscall server respects the default output and silences failed sinks"
 	REQUIRE(rmdir(home) == 0);
 }
 
+TEST_CASE("Startup diagnostics honor the first nonempty log level",
+	  "[syscall_server][logging]")
+{
+	env_var_guard level("BPFTIME_LOG_LEVEL");
+	auto check = [](const char *spd, const char *fallback, bool silent) {
+		CAPTURE(spd, fallback);
+		REQUIRE((fallback ? setenv("BPFTIME_LOG_LEVEL", fallback, 1) :
+				   unsetenv("BPFTIME_LOG_LEVEL")) == 0);
+		auto result = run_allocation_helper("startup-ok", "4", "128",
+						    "console", spd);
+		REQUIRE(WIFEXITED(result.status));
+		REQUIRE(WEXITSTATUS(result.status) == 0);
+		if (silent)
+			CHECK(result.output.empty());
+		else
+			CHECK(count_occurrences(result.output,
+						"Starting syscall server") ==
+			      1);
+	};
+	check("Off", nullptr, true);
+	check(nullptr, "off", true);
+	check("warn", "INFO", true);
+	check("info", "off", false);
+	check("off", "debug", true);
+	check("", "stderr=off", true);
+	check("invalid", "off", false);
+	check("", "", false);
+}
+
 TEST_CASE("File logger rotates before syscall startup and exits safely",
 	  "[allocation][syscall_server][logging][cleanup]")
 {

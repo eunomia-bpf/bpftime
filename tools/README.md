@@ -362,7 +362,8 @@ bpftimetool run 0 input.bin repeat 10000 type JIT
 ## Environment Variables
 
 ### Common Variables
-- `SPDLOG_LEVEL`: Control logging level (trace, debug, info, warn, error, critical)
+- `SPDLOG_LEVEL` sets the log level (trace, debug, info, warn, error, critical, off).
+  If it is unset or empty, `BPFTIME_LOG_LEVEL` sets the level instead.
   ```bash
   SPDLOG_LEVEL=debug bpftimetool import program.json
   ```

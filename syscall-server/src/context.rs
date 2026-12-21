@@ -142,10 +142,7 @@ unsafe fn setup() -> bool {
     } else {
         target
     };
-    let levels = env(c"SPDLOG_LEVEL")
-        .or_else(|| env(c"BPFTIME_LOG_LEVEL"))
-        .unwrap_or_default();
-    let level = log_output::level(levels, CStr::from_ptr(target).to_bytes());
+    let level = bpftime_log_level(CStr::from_ptr(target).to_bytes() == b"console");
     log_output::bpftime_log_setup(target, level, false);
     fd::install();
     true
