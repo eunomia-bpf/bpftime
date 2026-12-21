@@ -41,6 +41,12 @@ int main(int argc, char **argv)
 	target_fn_t fn = NULL;
 	char step = 0;
 	while (read(pipe_fd, &step, 1) == 1 && step != 'q') {
+		if (step == 'u') {
+			const char *used = getenv("BPFTIME_USED");
+			puts(used ? used : "unset");
+			fflush(stdout);
+			continue;
+		}
 		if (step == 'n') {
 			/* By bare name: found through this program's RUNPATH. */
 			errno = EDOM;

@@ -155,22 +155,23 @@ unsafe extern "C" fn worker(_: Ptr) -> Ptr {
 pub(super) unsafe fn stop_agent_ipc() {
     close(LISTENER.swap(-1, SeqCst));
 }
-pub(super) unsafe fn start_agent_ipc() {
+pub(super) unsafe fn start_agent_ipc() -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if !injected_with_frida.load(SeqCst) && !(*agent_config()).enable_agent_ipc
         || STARTED.swap(true, SeqCst)
     {
-        return;
+        return false;
     }
     let fd = socket(true);
     if fd < 0 {
-        return;
+        return false;
     }
     LISTENER.store(fd, SeqCst);
     let mut tid = 0;
     if pthread_create(&mut tid, null_mut(), worker, null_mut()) != 0 {
         stop_agent_ipc();
-    } else {
-        pthread_detach(tid);
+        return false;
     }
+    pthread_detach(tid);
+    true
 }

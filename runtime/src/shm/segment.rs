@@ -73,9 +73,13 @@ pub unsafe fn close_session() {
 unsafe fn layout(n: usize) -> usize {
     size_of::<Header>() + n * (4 + size_of::<Handler>())
 }
-pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfig) -> bool {
+pub unsafe fn start(
+    mode: i32,
+    name: *const core::ffi::c_char,
+    cfg: RuntimeConfig,
+) -> Result<(), i32> {
     if mode == 2 {
-        return true;
+        return Ok(());
     }
     if mode == 0 {
         bpftime_rs_shm_remove(name);
@@ -89,7 +93,7 @@ pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfi
         },
     );
     if fd < 0 {
-        return false;
+        return Err(fd);
     }
     let bytes = if created {
         (cfg.shm_memory_size as usize) << 20
@@ -100,7 +104,8 @@ pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfi
         if created {
             bpftime_rs_shm_remove(name);
         }
-        return false;
+        // The mapper uses -2 for a short object, not a failed name lookup.
+        return Err(-crate::sys::EINVAL as i32);
     };
     let h = p.cast::<Header>();
     let fail = || {
@@ -108,7 +113,7 @@ pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfi
         if created {
             bpftime_rs_shm_remove(name);
         }
-        false
+        Err(-crate::sys::EINVAL as i32)
     };
     extern "C" {
         fn getpagesize() -> i32;
@@ -153,7 +158,7 @@ pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfi
         (*h).magic.store(MAGIC, Release);
     }
     bpftime_bind_log_ring(&raw mut (*h).log);
-    true
+    Ok(())
 }
 // Each span includes its length word. Merge free neighbours before splitting.
 // Publish the tail before setting the busy bit so owner death leaves a chain.

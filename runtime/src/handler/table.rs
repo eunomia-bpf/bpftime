@@ -90,7 +90,7 @@ pub(crate) unsafe fn defaults() {
     let ptr = &raw mut LOCAL;
     crate::config::apply(&mut *ptr);
 }
-pub(crate) unsafe fn init(mode: i32) -> bool {
+pub(crate) unsafe fn init(mode: i32) -> Result<(), i32> {
     defaults();
     MODE.store(mode, Release);
     GENERATION.store(session::generation(), Release);
@@ -147,8 +147,26 @@ pub unsafe extern "C" fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_shm_open() -> Name {
-    bpftime_initialize_global_shm(1);
-    header().map_or(core::ptr::null(), |h| h.config.logger_output_path.as_ptr())
+    let mut sink = core::ptr::null();
+    bpftime_shm_open_status(&mut sink);
+    sink
+}
+
+/// Only a missing object returns -ENOENT. On failure the log sink is null.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_shm_open_status(sink: *mut Name) -> i32 {
+    let Some(sink) = sink.as_mut() else {
+        return -EINVAL as i32;
+    };
+    *sink = core::ptr::null();
+    if let Err(rc) = initialize_global_shm(1) {
+        return rc;
+    }
+    let Some(h) = header() else {
+        return -EINVAL as i32;
+    };
+    *sink = h.config.logger_output_path.as_ptr();
+    0
 }
 pub(crate) type Apply = unsafe extern "C" fn(Name) -> i32;
 #[no_mangle]
