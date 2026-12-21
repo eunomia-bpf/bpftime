@@ -268,3 +268,104 @@ pub(super) unsafe extern "C" fn frida_destroy(m: Ptr) {
     }
     _frida_g_object_unref((*m).gum);
 }
+
+#[test]
+fn user_registers() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cpu = core::array::from_fn::<_, 17, _>(|i| i as u64 + 1);
+        let r = unsafe { registers(cpu.as_ptr()) };
+        assert_eq!([r[10], r[14], r[16], r[19]], [17, 10, 1, 13]);
+        assert_eq!([r[15], r[17], r[18], r[20]], [0, 0x33, 0, 0x2b]);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut cpu = core::array::from_fn::<_, 34, _>(|i| i as u64 + 1);
+        cpu[2] = 0xf000000f;
+        let r = unsafe { registers(cpu.as_ptr()) };
+        assert_eq!(
+            [r[0], r[30], r[31], r[32], r[33]],
+            [4, 34, 2, 1, 0xf0000000]
+        );
+    }
+}
+
+// Drive dispatch directly so the workspace tests also cover hosts without
+// the native interceptor or a JIT.
+#[cfg(test)]
+unsafe fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
+    struct Hit {
+        state: *mut Callbacks,
+        ip: usize,
+        has_cpu: bool,
+        status: i32,
+    }
+    unsafe extern "C" fn run(data: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
+        let hit = &mut *data.cast::<Hit>();
+        hit.ip = (*hit.state).ip;
+        hit.has_cpu = !(*hit.state).cpu_context.is_null();
+        *out = 42;
+        hit.status
+    }
+    let mut result: Option<u64> = None;
+    let mut state: Callbacks = core::mem::zeroed();
+    state.ip = 123;
+    state.override_cb = Override {
+        set: Some(set_result),
+        data: (&raw mut result).cast(),
+    };
+    let mut hit = Hit {
+        state: &raw mut state,
+        ip: 0,
+        has_cpu: false,
+        status,
+    };
+    let cpu = [0u64; 34];
+    let mut ctx = Invocation {
+        function: cpu.as_ptr().cast_mut().cast(),
+        cpu: cpu.as_ptr(),
+    };
+    let mut e: Entry = core::mem::zeroed();
+    e.function = ctx.function;
+    let kind = probe::kind(ty, true).unwrap();
+    let mut link = Link {
+        next: AtomicPtr::default(),
+        by_id: null_mut(),
+        owner: &raw mut e,
+        id: 1,
+        kind,
+        run,
+        data: (&raw mut hit).cast(),
+        destroy: None,
+    };
+    probe::head(&e, kind).store(&raw mut link, Release);
+    invoke(&raw mut ctx, &raw mut e, kind.min(OVERRIDE), &raw mut state);
+    assert_eq!(state.ip, 123);
+    assert!(state.cpu_context.is_null());
+    assert_eq!(
+        hit.ip,
+        if kind < OVERRIDE {
+            ctx.function as usize
+        } else {
+            0
+        }
+    );
+    (hit.has_cpu, result)
+}
+
+#[test]
+fn only_entry_exposes_a_stack_context_during_probes() {
+    unsafe {
+        assert!(dispatch_once(6, 0).0);
+        assert!(!dispatch_once(7, 0).0);
+    }
+}
+
+#[test]
+fn only_successful_replacement_commits_the_program_result() {
+    unsafe {
+        assert_eq!(dispatch_once(1008, 0).1, None);
+        assert_eq!(dispatch_once(1009, -1).1, None);
+        assert_eq!(dispatch_once(1009, 0).1, Some(42));
+    }
+}
