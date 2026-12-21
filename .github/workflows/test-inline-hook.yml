@@ -1,0 +1,30 @@
+name: Inline hook tests
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  inline-hook:
+    name: Inline hook (Linux x86-64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libelf-dev libncurses-dev zlib1g-dev
+          git submodule update --init --depth 1 third_party/bpftime-inline-hook \
+            third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+          cargo fetch --locked --manifest-path third_party/bpftime-inline-hook/Cargo.toml
+      - name: Build and run inline probes
+        run: |
+          cmake -S . -B build-inline -DCMAKE_BUILD_TYPE=Release \
+            -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF \
+            -DBPFTIME_ENABLE_UNIT_TESTING=ON
+          cmake --build build-inline --target bpftime_inline_hook_tests -j6
+          ctest --test-dir build-inline --output-on-failure --no-tests=error -R '^bpftime_inline_hook_tests$'

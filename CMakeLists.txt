@@ -7,10 +7,6 @@ endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-omit-frame-pointer")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")
 set(CMAKE_LINKER_FLAGS "${CMAKE_LINKER_FLAGS} -fno-omit-frame-pointer")
-# ncurses is only needed when LLVM JIT is enabled (LLVM pulls it in)
-if(NOT DEFINED BPFTIME_LLVM_JIT OR BPFTIME_LLVM_JIT)
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lncurses")
-endif()
 add_definitions(-DLLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING=1)
 
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
@@ -30,6 +26,11 @@ project(
 #
 include(cmake/CompilerWarnings.cmake)
 include(cmake/StandardSettings.cmake)
+
+# ncurses is only needed when LLVM JIT is enabled (LLVM pulls it in)
+if(BPFTIME_LLVM_JIT)
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lncurses")
+endif()
 
 if(BPFTIME_ENABLE_ROCM_ATTACH AND BPFTIME_ENABLE_CUDA_ATTACH)
   message(FATAL_ERROR "BPFTIME_ENABLE_ROCM_ATTACH and BPFTIME_ENABLE_CUDA_ATTACH cannot both be enabled: ROCm attach requires Luthier's LLVM toolchain. Configure separate build directories for ROCm and CUDA")
@@ -284,6 +285,8 @@ if(${BPFTIME_BUILD_STATIC_LIB})
     # On Linux this target already contains libbpftime_attach.a's exports
     # via uprobe.o (attach/uprobe.cmake). Don't add the definitions twice.
     bpftime_add_static_lib_component_command(bpftime_frida_uprobe_attach_impl)
+  elseif(BPFTIME_ENABLE_INLINE_HOOK)
+    bpftime_add_static_lib_component_command(bpftime_inline_hook_attach_impl)
   endif()
   if(TARGET bpftime_trap_uprobe_attach_impl)
     bpftime_add_static_lib_component_command(bpftime_trap_uprobe_attach_impl)

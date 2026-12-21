@@ -166,6 +166,18 @@ pub fn offset(name: &CStr, off: usize) -> Option<usize> {
     })
 }
 
+#[cfg(feature = "inline-hook")]
+pub fn image(name: &CStr, mut visit: impl FnMut(&CStr, usize) -> bool) {
+    scan(None, |v, bytes| {
+        if v.offset != 0 || v.perms[0] != b'r' {
+            return false;
+        }
+        decode(bytes).is_some_and(|path| {
+            (name.is_empty() || matches(path, name)) && visit(path, v.lo as usize)
+        })
+    });
+}
+
 #[test]
 fn text_vma() {
     let pc = text_vma as *const () as u64;

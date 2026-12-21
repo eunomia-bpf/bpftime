@@ -5,8 +5,15 @@
 #
 # library options
 #
-option(BPFTIME_LLVM_JIT "Use LLVM as jit backend." ON)
+option(BPFTIME_ENABLE_INLINE_HOOK "Build the Linux inline_hook uprobe backend" OFF)
 option(BPFTIME_UBPF_JIT "Use uBPF as jit backend." ON)
+# Static LLVM pulls compression libraries into the preload image. Keep
+# explicit VM selections, including LLVM-only builds, authoritative.
+set(llvm_default ON)
+if(BPFTIME_ENABLE_INLINE_HOOK AND BPFTIME_UBPF_JIT)
+    set(llvm_default OFF)
+endif()
+option(BPFTIME_LLVM_JIT "Use LLVM as jit backend." ${llvm_default})
 
 #
 # Compiler options

@@ -6,7 +6,7 @@ The attach system in bpftime provides a modular framework for attaching eBPF pro
 
 ### Core Design Principles
 
-1. **Modular Design**: Each attach type is implemented as a separate module inheriting from `base_attach_impl`
+1. **Modular Design**: A backend registers `bpftime_attach_ops` directly or through the `base_attach_impl` adapter.
 2. **Unified Interface**: All attach implementations follow the same interface pattern for consistency
 3. **Extensibility**: New attach types can be easily added by implementing the base interface
 4. **Cross-Process Support**: Attach points can be shared across processes using shared memory
@@ -17,6 +17,7 @@ The attach system in bpftime provides a modular framework for attaching eBPF pro
 attach/
 ├── base_attach_impl/           # Base interface and common functionality
 ├── frida_uprobe_attach_impl/   # Function instrumentation using Frida
+├── inline_hook_attach_impl/    # Linux inline probes using the native callback ABI
 ├── syscall_trace_attach_impl/  # System call tracing (Frida trampoline events)
 ├── trap_uprobe_attach_impl/    # Breakpoint + SIGTRAP based uprobe backend
 ├── nv_attach_impl/             # CUDA/GPU kernel instrumentation
@@ -99,6 +100,62 @@ Provides dynamic function instrumentation using Frida-gum framework.
 - Register state capture via `pt_regs`
 - Multiple callback types for different probe scenarios
 - Thread-local CPU context management
+
+### Optional Linux inline probes
+
+On Linux x86-64 and AArch64, prepare the pinned dependencies before the
+offline build and configure a fresh build directory.
+
+```sh
+git submodule update --init third_party/bpftime-inline-hook
+cargo fetch --locked --manifest-path third_party/bpftime-inline-hook/Cargo.toml
+cmake -S . -B build-inline -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF
+```
+
+The default build is unchanged. With inline probes, uBPF is the default
+VM to avoid the static LLVM compression
+dependencies. Explicit `BPFTIME_LLVM_JIT` selections still take precedence.
+
+Use preload at process startup. This build supports `load`, `start` and
+resident refresh. Remote injection, the static executable loader and the
+syscall transformer require the default build. The inline library can also load
+after startup with the default static TLS reservation. The build applies
+`late-load.patch` to the pinned dependency in the build directory. Each of
+the 64 thread-local return frames stores the return address and a site index.
+The pending return pins that site until the callback finishes. On x86-64
+the extended register save area uses 2688 bytes of aligned call stack.
+
+The `no_std` backend registers all four probe types through
+`bpftime_inline_hook_register`. Targets accept a decimal address,
+`module:decimal_file_offset` or `module:symbol`. An empty module denotes
+the main executable. Both `self` and the current numeric PID work in
+`/proc/<pid>/map_files/<range>`. Keep modules mapped through reclamation.
+The backend shares one immutable entry, leave and replacement bundle per address
+(64 sites and 1024 links per process). Links run in registration order.
+An explicit override, including zero, skips the original and return probe.
+A successful replacement supplies its program result. Each callback sees
+a fresh register snapshot and preserves the caller's `errno`.
+
+First attachment tries `IH_LIVE`. After landing pads, x86-64 needs an aligned
+eight-byte instruction and AArch64 needs a NOP or direct branch. Only set
+`BPFTIME_INLINE_HOOK_QUIESCENT=1` when **all** executions of each affected
+page are excluded during patching, including later attachments. This permits
+retrying an unsupported live window with `IH_QUIESCENT`. For example, run
+the existing malloc loader, then start its single-threaded client with
+`BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=build-inline/agent/libbpftime-agent.so example/malloc/victim`.
+Never infer quiescence from a failed live patch.
+
+Adding a link to an active site publishes it without waiting for readers.
+After fork, the child retains only the calling thread's active reader.
+Active callbacks make detach return `-EBUSY` for retry. The last successful
+detach disables the site and reattachment reuses it. Only call
+`bpftime_inline_hook_reclaim_quiescent()` after detaching all links and
+excluding all target-page execution, parked calls, signal handlers and
+pending returns. Otherwise leave the sites resident. Final context destruction
+drains its callbacks without unmapping code. Even entry-only sites reserve
+return frames so later links can subscribe without repatching. This rules
+out active x86 shadow stacks and nonlocal unwinding through hooked calls.
+See the [integration limits](../third_party/bpftime-inline-hook/docs/bpftime-integration.md).
 
 ### 2. Syscall Trace Attach (`syscall_trace_attach_impl`)
 

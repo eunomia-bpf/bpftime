@@ -1,5 +1,11 @@
 add_subdirectory(base_attach_impl)
-if(BPFTIME_ENABLE_FRIDA)
+if(BPFTIME_ENABLE_INLINE_HOOK)
+  if(BPFTIME_ENABLE_FRIDA OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+     NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
+    message(FATAL_ERROR "inline_hook requires Linux x86-64 or AArch64 and BPFTIME_ENABLE_FRIDA=OFF")
+  endif()
+  add_subdirectory(inline_hook_attach_impl)
+elseif(BPFTIME_ENABLE_FRIDA)
   add_subdirectory(frida_uprobe_attach_impl)
 endif()
 if(NOT DEFINED BPFTIME_TRAP_ATTACH_BUILD_TESTS)

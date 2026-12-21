@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [features]
+inline-hook = ["uprobe"]
 default = ["uprobe", "syscall-trace"]
 uprobe = []
 syscall-trace = []

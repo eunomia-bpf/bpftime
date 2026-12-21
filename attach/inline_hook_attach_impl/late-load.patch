@@ -1,0 +1,177 @@
+--- a/ffi/src/lib.rs
++++ b/ffi/src/lib.rs
+@@ -58,6 +58,7 @@
+     pac: bool,
+     live: bool,
+     hotpatch: bool,
++    index: u8,
+     entry: Option<Callback>,
+     leave: Option<Callback>,
+     replace: Option<Callback>,
+@@ -66,18 +67,22 @@
+ }
+ #[cfg(target_arch = "x86_64")]
+ const _: () = assert!(core::mem::offset_of!(Site, original) == 40);
+-const _: () = assert!(core::mem::size_of::<Tls>() == 1552);
+-#[repr(C)]
++// A pending return pins its site, so its registry index cannot be reused.
++// Keep all 64 frames without storing two extra pointers per call in TLS.
++static RETURN_SITES: [AtomicPtr<Site>; registry::CAPACITY] =
++    [const { AtomicPtr::new(core::ptr::null_mut()) }; registry::CAPACITY];
++const _: () = assert!(registry::CAPACITY <= 256);
++const _: () = assert!(core::mem::size_of::<Tls>() == 592);
++#[repr(C, packed)]
+ struct Frame {
+-    site: *mut Site,
++    index: u8,
+     ret: usize,
+-    sp: usize,
+ }
+ #[repr(C)]
+ struct Tls {
+     guard: AtomicUsize,
+     depth: AtomicUsize,
+-    frames: UnsafeCell<[Frame; 64]>,
++    frames: UnsafeCell<[Frame; engine::return_stack::CAPACITY]>,
+ }
+ #[link(name = "c")]
+ unsafe extern "C" {
+@@ -133,7 +138,7 @@
+         return Err(-95);
+     }
+     let slots = slots();
+-    slots.plan(target, got).map_err(|e| e as i32)?;
++    let (index, _) = slots.plan(target, got).map_err(|e| e as i32)?;
+     let site = prepare(target, o, got)?;
+     let id = match slots.reserve(site as usize, target, got) {
+         Ok(id) => id,
+@@ -142,6 +147,11 @@
+             return Err(e as i32);
+         }
+     };
++    // Serialized reservation uses the first vacant slot from plan().
++    (*site).index = index as u8;
++    RETURN_SITES
++        .get_unchecked(index)
++        .store(site, Ordering::Release);
+     let s = &*site;
+     let enabled = transition(State::Prepared, Event::Publish).map_err(|e| e as i32)?;
+     let (rc, installed) = if got != 0 {
+@@ -300,6 +310,7 @@
+             pac: false,
+             live: o.flags & 2 != 0,
+             hotpatch: o.flags == 6,
++            index: 0,
+             got_slot,
+         },
+     );
+@@ -485,8 +496,15 @@
+         // Only stubs installed by a successful push reach this path.
+         let f = &*tls.frames.get().cast::<Frame>().add(depth - 1);
+         #[allow(unused_mut)]
+-        let (s, mut destination, sp) = (f.site, f.ret, f.sp);
+-        let s = &*s;
++        let mut destination = f.ret;
++        let s = &*RETURN_SITES
++            .get_unchecked(f.index as usize)
++            .load(Ordering::Acquire);
++        // The SysV return popped one word. AAPCS64 restores SP unchanged.
++        #[cfg(target_arch = "x86_64")]
++        let sp = (c.sp as usize).wrapping_sub(8);
++        #[cfg(target_arch = "aarch64")]
++        let sp = c.sp as usize;
+         c.ip = s.target as u64;
+         c.sp = sp as u64;
+         #[cfg(target_arch = "aarch64")]
+@@ -504,6 +522,7 @@
+     }
+     s.active.fetch_add(1, Ordering::Relaxed);
+     c.ip = s.target as u64;
++    #[cfg(target_arch = "aarch64")]
+     let entry_sp = c.sp as usize;
+     invoke(s, s.entry, c, tls);
+     invoke(s, s.replace, c, tls);
+@@ -517,9 +536,8 @@
+             core::ptr::write(
+                 frame,
+                 Frame {
+-                    site,
++                    index: s.index,
+                     ret: *ret,
+-                    sp: entry_sp,
+                 },
+             );
+             #[allow(unused_mut)]
+--- a/ffi/src/aarch64.S
++++ b/ffi/src/aarch64.S
+@@ -2,8 +2,8 @@
+ .p2align 3
+ .hidden ih_tls
+ .type ih_tls,%tls_object
+-ih_tls: .zero 1552
+-.size ih_tls,1552
++ih_tls: .zero 592
++.size ih_tls,592
+ .text
+ .hidden ih_dispatch
+ .hidden ih_tls_address
+--- a/ffi/src/x86_64.S
++++ b/ffi/src/x86_64.S
+@@ -1,12 +1,11 @@
+ .section .tbss,"awT",@nobits
+-.p2align 6
++.p2align 3
+ .hidden ih_tls
+ .type ih_tls,@tls_object
+-ih_tls: .zero 1552
+-// Per-thread dispatch guard and 64-byte-aligned extended state (through ZMM31).
+-.zero 48
+-.zero 2688
+-.size ih_tls,4288
++ih_tls: .zero 592
++// Per-thread dispatch guard.
++.zero 1
++.size ih_tls,593
+ .text
+ .hidden ih_dispatch
+ .hidden ih_tls_address
+@@ -104,17 +103,24 @@
+   mov r12,qword ptr fs:0
+   add r12,qword ptr [rip+ih_tls@gottpoff]
+   // A nested entry cannot reserve a return while the outer save is live.
+-  cmp byte ptr [r12+1552],0
++  cmp byte ptr [r12+592],0
+   jne .Lnested
+-  mov byte ptr [r12+1552],1
+-  add r12,1600
+-  and rsp,-16
++  mov byte ptr [r12+592],1
++  mov r14,r12
++  // Keep [rbp-8] for the destination. XSAVE through ZMM31 needs 2688
++  // aligned bytes. Clear the entire header, including reserved bits.
++  sub rsp,2696
++  and rsp,-64
++  mov r12,rsp
++  lea rdi,[r12+512]
++  xor eax,eax
++  mov ecx,8
++  cld
++  rep stosq
+   mov eax,[rip+IH_XSAVE_MASK]
+   test eax,eax
+   jz 1f
+   xor edx,edx
+-  // The standard-format header starts zeroed in .tbss. XSAVE maintains
+-  // XSTATE_BV and no other format or component mask shares this area.
+   xsave64 [r12]
+   jmp 2f
+ 1:
+@@ -135,7 +141,7 @@
+ 3:
+   fxrstor64 [r12]
+ 4:
+-  mov byte ptr [r12-48],0
++  mov byte ptr [r14+592],0
+   jmp .Lrestore
+ .Lnested:
+   mov rax,[r11+40] // Site.original
