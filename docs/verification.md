@@ -1,6 +1,6 @@
 # Verification scope
 
-The Lean 4.36 package contains 172 explicit theorems. This count includes
+The Lean 4.36 package contains 186 explicit theorems. This count includes
 private supporting lemmas and excludes generated equation theorems.
 The safe core has 1,508 of 2,872 production lines (52.51%). The balance is
 898 ABI Rust lines, 388 assembly lines, 22 build script lines and 56 header
@@ -9,9 +9,9 @@ and blank lines.
 
 | Group | Count | Counting rule |
 | --- | ---: | --- |
-| Core and planning | 117 | Verification modules, shared memory and builder validation |
-| x86-64 | 17 | X86 modules and Intel thunk results |
-| AArch64 | 38 | AArch64 and Arm modules plus Arm thunk results |
+| Core and planning | 124 | Verification modules, shared memory and builder validation |
+| x86-64 | 21 | X86 modules and Intel thunk results |
+| AArch64 | 41 | AArch64 and Arm modules plus Arm thunk results |
 
 ## Reproduction
 
@@ -67,15 +67,23 @@ exceptions and the concurrency of code publication are outside this semantics.
   Relocation therefore changes these values. Branches inside an x86 block
   can also transfer to remapped instruction boundaries. Unconditional
   equality of all memory and register contents would be false.
-* Successful `thunk::build` passes the resulting array to the extracted
-  validator. The fixed-prefix proofs step the first three x86 instructions
-  and the seven Arm entry instructions from extracted constants. The Arm
-  literal loads read post-spill memory. The tail check decodes the three
-  extracted Arm restore instructions.
-  The 80-byte array and the inline body are separate. The x86 continuation
+* The [entry proofs](../verification/InlineHookCore/Isa/Thunks.lean)
+  start with a successful extracted `thunk::build`. They use the extracted
+  validator's slice comparisons to identify the bytes and reconstruct the
+  two 64-bit addresses. The hypotheses require that the returned 80-byte
+  array is loaded at its specified address and remains intact across
+  scratch register spills, and that execution starts without a fault or
+  halt. `intel_built_steps` fetches five instructions, saves R11 below
+  the red zone, installs the site pointer in R11 and reaches the dispatcher
+  with the original flags. `arm_built_steps` fetches seven instructions,
+  saves X16, X17 and X30, loads the site and dispatcher into X16 and X17
+  and branches to the dispatcher. Both results include the new stack pointer.
+  The Arm validator also checks the tail prefix. The decoder identifies
+  its three restore instructions.
+  The inline body is separate from the 80-byte array. The x86 continuation
   starts at byte 116 and the body at 128. On Arm the tail starts at byte
-  64. A universal execution proof of the composed entry, literals, relocated
-  prologue and continuation is still open.
+  64. Composition through the dispatcher, relocated prologue and continuation
+  is still open.
 
 ## Dispatchers
 

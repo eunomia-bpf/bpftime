@@ -97,7 +97,7 @@ for register mapping, recovery, fork and signal requirements.
 
 | Check | Result |
 | --- | --- |
-| Lean 4 | 172 theorem declarations and a package-wide dependency audit |
+| Lean 4 | 186 theorem declarations and a package-wide dependency audit |
 | Dispatch text | 247 x86-64 bytes and 93 AArch64 words checked against assembled objects |
 | Instruction tests | Native x86-64 and QEMU AArch64 compared with the Lean evaluators |
 | Release linkage | Panic sentinel absent, seven exports on each target |

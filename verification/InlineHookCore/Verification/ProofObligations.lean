@@ -176,9 +176,10 @@ theorem expansion (i : x86.Instruction) (short : i.width.val = 1) :
     simp [x86.expanded,h,short]
 
 
-theorem window_bounds (bytes out : Slice U8) (start len : Usize)
+theorem window_contents (bytes out : Slice U8) (start len : Usize)
     (h : window bytes start len = ok (.Ok out)) :
-    start.val + len.val ≤ bytes.length ∧ out.length = len.val := by
+    start.val + len.val ≤ bytes.length ∧ out.length = len.val ∧
+      out.val = (bytes.val.drop start.val).take len.val := by
   have hs := UScalar.overflowing_add_eq start len
   simp only [window, core.num.Usize.checked_add, core.num.Usize.overflowing_add,
     rust_primitives.arithmetic.overflowing_add_usize, bind_ok] at h
@@ -199,13 +200,22 @@ theorem window_bounds (bytes out : Slice U8) (start len : Usize)
       simp at h
       subst v
       have hb := value (Slice.subslice_spec bytes ⟨start,last⟩) sub
-      obtain ⟨_,_,hu,hl,_⟩ := hb
+      obtain ⟨he,_,hu,hl,_⟩ := hb
       change last.val ≤ bytes.length at hu
       change out.length = last.val - start.val at hl
       have : last.val = start.val + len.val := hs.1
-      omega
+      refine ⟨by omega,by omega,?_⟩
+      change out.val = (bytes.val.drop start.val).take (last.val - start.val) at he
+      rw [this,Nat.add_sub_cancel_left] at he
+      exact he
     · simp at h
   · simp at h
+
+theorem window_bounds (bytes out : Slice U8) (start len : Usize)
+    (h : window bytes start len = ok (.Ok out)) :
+    start.val + len.val ≤ bytes.length ∧ out.length = len.val := by
+  obtain ⟨fits,size,_⟩ := window_contents bytes out start len h
+  exact ⟨fits,size⟩
 
 theorem validator_bounds (src : Slice U8) (pc dst : U64) (b : x86.Block)
     (h : validator.x86 src pc dst b = ok (.Ok ())) :
@@ -304,6 +314,26 @@ theorem instruction_length (i j : x86.Instruction) (p imm available : Usize) (ma
     subst j
     scalar_tac
 
+theorem checked_window {α : Type} {b : Slice U8} {start n : Usize}
+    {k : Slice U8 → RustM (core.result.Result α Error)} {v : α}
+    (h : (do
+      let r ← window b start n
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | .Continue s => k s
+      | .Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          α (core.convert.From.Blanket Error) residual) = ok (.Ok v)) :
+    start.val + n.val ≤ b.length ∧ ∃ s, window b start n = ok (.Ok s) ∧ k s = ok (.Ok v) := by
+  obtain ⟨r,hr,h⟩ := unbind h
+  cases r with
+  | Err => simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+  | Ok s =>
+    simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch] at h
+    exact ⟨(window_bounds _ _ _ _ hr).1,s,hr,h⟩
+
 theorem checked_read {α : Type} {b : Slice U8} {start n : Usize}
     {k : Slice U8 → RustM (core.result.Result α Error)} {v : α}
     (h : (do
@@ -315,14 +345,8 @@ theorem checked_read {α : Type} {b : Slice U8} {start n : Usize}
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           α (core.convert.From.Blanket Error) residual) = ok (.Ok v)) :
     start.val + n.val ≤ b.length ∧ ∃ s, k s = ok (.Ok v) := by
-  obtain ⟨r,hr,h⟩ := unbind h
-  cases r with
-  | Err => simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
-      core.convert.From.Blanket.from] at h
-  | Ok s =>
-    simp [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch] at h
-    exact ⟨(window_bounds _ _ _ _ hr).1,s,h⟩
+  obtain ⟨fits,s,_,hk⟩ := checked_window h
+  exact ⟨fits,s,hk⟩
 
 theorem thunk_bounds (machine : U16) (pc site dispatch target : U64) (b : Slice U8)
     (h : thunk.validate machine pc site dispatch target b = ok (.Ok ())) :

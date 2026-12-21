@@ -8,9 +8,9 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 
 ## Round 7 verification
 
-Lean checked 172 explicit theorem declarations, including private helper
-lemmas. The breakdown is 117 core, planning and shared results, 17 x86-64
-and 38 AArch64. The [scope report](verification.md) distinguishes
+Lean checked 186 explicit theorem declarations, including private helper
+lemmas. The breakdown is 124 core, planning and shared results, 21 x86-64
+and 41 AArch64. The [scope report](verification.md) distinguishes
 instruction semantics, extracted code and frame transfer checks.
 Both dispatcher objects matched the Lean tables. The linked instruction
 tests matched at the observation points after 19 x86-64 and 28 AArch64 steps.
