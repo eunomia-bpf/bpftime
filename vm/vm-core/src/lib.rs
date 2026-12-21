@@ -61,7 +61,7 @@ extern "C" {
     fn free(p: Ptr);
     fn strdup(s: *const c_char) -> *mut c_char;
     #[cfg(feature = "llvm")]
-    fn register_llvm_vm_factory() -> &'static Llvm;
+    fn register_llvm_vm_factory() -> Option<&'static Llvm>;
 }
 
 mod registry {
@@ -89,13 +89,13 @@ mod registry {
 
         pub fn lookup(
             name: &CStr,
-            #[cfg(feature = "llvm")] llvm: impl FnOnce() -> &'static Llvm,
+            #[cfg(feature = "llvm")] llvm: impl FnOnce() -> Option<&'static Llvm>,
         ) -> Option<Self> {
             match name.to_bytes() {
                 #[cfg(feature = "ubpf")]
                 b"ubpf" => Some(Self::Ubpf(patch::Helpers::new())),
                 #[cfg(feature = "llvm")]
-                b"llvm" => Some(Self::Llvm(llvm())),
+                b"llvm" => llvm().map(Self::Llvm),
                 _ => None,
             }
         }

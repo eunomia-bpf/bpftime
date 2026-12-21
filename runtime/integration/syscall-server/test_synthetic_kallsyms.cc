@@ -5,7 +5,7 @@
 #include "catch2/catch_test_macros.hpp"
 
 #if __linux__
-#include "synthetic_kallsyms.hpp"
+#include "synthetic_kallsyms.hh"
 #include <string>
 #include <set>
 

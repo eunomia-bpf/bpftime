@@ -3,7 +3,7 @@
 
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
-#include "syscall_context.hpp"
+#include "syscall_context.hh"
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -15,7 +15,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 namespace
 {
 // True when the descriptor's /proc/self/fd link names a kernel memfd, never

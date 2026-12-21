@@ -1,6 +1,6 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_agent_ipc.h"
-#include "../../syscall-server/log_output.h"
+#include "log_output.h"
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"

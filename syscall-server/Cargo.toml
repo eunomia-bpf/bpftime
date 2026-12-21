@@ -1,6 +1,6 @@
 [package]
 name = "bpftime_syscall_server_rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -16,5 +16,10 @@ panic = "abort"
 
 [features]
 default = ["preload"]
-preload = ["notifier"]
+preload = ["notifier", "context"]
 notifier = []
+context = []
+llvm = []
+verifier = []
+cuda = []
+rocm = []

@@ -126,7 +126,31 @@ unsigned long long ufield(const std::map<std::string, std::string> &fields,
 	return strtoull(itr->second.c_str(), nullptr, 0);
 }
 
+child_result run_preload_case(const char *mode)
+{
+	const auto name = shm_name_for(mode);
+	auto result = run_map_helper(mode, name.c_str());
+	remove(("/dev/shm/" + name).c_str());
+	return result;
+}
 } // namespace
+
+TEST_CASE("only plain arrays expose array storage to mmap", "[map_syscall]")
+{
+	REQUIRE(run_preload_case("array-mmap").status == 0);
+}
+
+TEST_CASE("concurrent first updates release every owned inner fd", "[map_syscall]")
+{
+	auto result = run_preload_case("first-updates");
+	REQUIRE(field(result.fields, "busy") == 0);
+	REQUIRE(result.status == 0);
+}
+
+TEST_CASE("fcntl and fcntl64 preserve negative socket owners", "[map_syscall]")
+{
+	REQUIRE(run_preload_case("socket-owner").status == 0);
+}
 
 TEST_CASE("intercepted PERF_EVENT_IOC_SET_BPF returns zero on success",
 	  "[map_syscall]")

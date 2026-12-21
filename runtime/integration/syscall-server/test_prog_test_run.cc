@@ -5,14 +5,14 @@
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
-#include "syscall_context.hpp"
+#include "syscall_context.hh"
 #include <cerrno>
 #include <cstdint>
 #include <linux/bpf.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 
 // Loads a kprobe program through the emulated BPF_PROG_LOAD path.
 static int load_kprobe_prog(syscall_context &ctx,
