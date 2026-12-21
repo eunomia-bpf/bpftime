@@ -3,11 +3,8 @@ use super::*;
 use crate::map::ringbuf::HEADER;
 use core::ptr::NonNull;
 
-fn ring() -> *const crate::shm::lock::ShmLock {
+fn ring() {
     create(FD, attr(RINGBUF, 0, 0, get_page()));
-    let lock = unsafe { bpftime_map_lock(FD, 0) };
-    assert!(!lock.is_null());
-    lock
 }
 fn get_page() -> u32 {
     unsafe { getpagesize() as u32 }
@@ -110,7 +107,7 @@ fn produce(id: u64, seq: u64) {
             submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);
             break;
         }
-        assert!(err == 0 || err == -ENOSPC as i32);
+        assert_eq!(err, -ENOSPC as i32);
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
@@ -131,25 +128,52 @@ fn drain(n: usize) -> Vec<[u64; 2]> {
     got
 }
 #[test]
-fn live_holder_and_killed_holder() {
+fn exit_between_claim_and_busy_header() {
     in_shm(|| unsafe {
-        let lock = ring();
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
-        assert!(preserves_errno(|| bpftime_ringbuf_reserve(FD, 32)).is_null());
-        bpftime_shm_lock_release(lock);
-        reserve(32).discard();
+        ring();
         wait(
             child(|| {
-                assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+                assert_eq!(ring_view(FD).claim(13).map(|(_, slot, _)| slot.end), Ok(24));
+            }),
+            0,
+        );
+        let data = bpftime_get_ringbuf_producer_page(FD).add(get_page() as usize);
+        assert_eq!(load32(data.cast()), 0);
+        reserve(5).submit(b"later");
+        assert!(bpftime_ready(FD));
+        assert_eq!(poll(), [b"later".to_vec()]);
+        assert!(!bpftime_ready(FD));
+    });
+}
+#[test]
+fn nested_reservations_and_real_exhaustion() {
+    in_shm(|| unsafe {
+        create(FD, attr(RINGBUF, 0, 0, 4096));
+        assert!(bpftime_map_lock(FD, 0).is_null());
+        kill_on_fault(|| {
+            let page = get_page() as usize;
+            let data = bpftime_get_ringbuf_producer_page(FD).add(page);
+            assert_eq!(mprotect(data, page, 0), 0);
+            bpftime_ringbuf_reserve(FD, 80);
+        });
+        wait(
+            child(|| {
+                let _pending = reserve(80);
                 raise(9);
             }),
             9,
         );
-        submit_pair(reserve(16), 0, 1);
-        for seq in 2..20 {
-            produce(0, seq)
+        assert!(poll().is_empty());
+        let first = preserves_errno(|| reserve(80));
+        for _ in 1..46 {
+            reserve(80).discard();
         }
-        assert!(drain(19).into_iter().eq((1..20).map(|i| [0, i])));
+        let mut err = 0;
+        assert!(bpftime_ring_reserve(FD, 80, &mut err).is_null());
+        assert_eq!(err, -ENOSPC as i32);
+        assert!(poll().is_empty());
+        first.submit(&[42; 80]);
+        assert_eq!(poll(), [vec![42; 80]]);
     });
 }
 #[test]

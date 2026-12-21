@@ -169,8 +169,8 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result
     plan.id = fd;
     let n = plan.entries;
     let locks = match plan.backend {
-        HASH => hash::next_pow2(n as usize).clamp(1, 64),
-        LPM_TRIE | QUEUE | RINGBUF | GPU_HASH => 1,
+        HASH => hash::STRIPES,
+        LPM_TRIE | QUEUE | GPU_HASH => 1,
         _ => 0,
     };
     plan.bytes = match plan.backend {
@@ -533,7 +533,6 @@ pub(crate) unsafe fn ring_view(fd: i32) -> RingView {
         tail: p.cast(),
         head: p.add(page).cast(),
         cap: m.plan.entries,
-        lock: m.locks().as_ptr(),
     }
 }
 #[no_mangle]

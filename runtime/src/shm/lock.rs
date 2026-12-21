@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 pub use crate::sys::lock::{RawLock as ShmLock, ShmLockGuard};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 const NONBLOCKING_TRYLOCK_ATTEMPTS: u32 = 16;
 pub static SHM_TRYLOCK_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -9,6 +9,33 @@ pub fn skipped() {
     SHM_TRYLOCK_SKIPS.fetch_add(1, Relaxed);
 }
 impl ShmLock {
+    // Retry a contended stripe only while the bucket is changing. A stopped
+    // or reentrant owner exhausts a single batch of immediate attempts.
+    pub fn acquire_stripe(
+        &self,
+        blocking: bool,
+        generation: &AtomicU32,
+    ) -> Result<ShmLockGuard<'_>, i32> {
+        if blocking {
+            return self.acquire(true);
+        }
+        for _ in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
+            let before = generation.load(Relaxed);
+            for i in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
+                for _ in 0..i * 3 {
+                    core::hint::spin_loop();
+                }
+                if let Some(g) = self.take(false) {
+                    return Ok(g);
+                }
+            }
+            if generation.load(Relaxed) == before {
+                break;
+            }
+        }
+        skipped();
+        Err(-crate::sys::EBUSY as i32)
+    }
     pub fn try_lock_bounded(&self, attempts: u32) -> Option<ShmLockGuard<'_>> {
         for i in 0..attempts.max(1) {
             if i != 0 {

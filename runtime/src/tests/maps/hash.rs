@@ -149,37 +149,47 @@ fn nonblocking_stripe_keeps_a_successful_writers_last_value() {
 }
 
 #[test]
-fn faulting_insert_and_erase_recover_stripe_but_count_leaked_slots() {
+fn killed_writers_preserve_chains_values_and_capacity() {
     in_shm(|| unsafe {
         let size = getpagesize() as u32 * 2;
-        assert!(size >= 8192);
         let value = vec![0x5au8; size as usize];
-        let insert = |k: u32, sys| {
-            bpftime_map_update_elem_with_origin(FD, ptr(&k), value.as_ptr(), ANY, sys)
-        };
-        create(FD, attr(HASH, 4, size, 4));
-        fault(ptr(&7), false);
-        assert!(lookup(FD, &7, false).is_null());
-        assert_eq!(insert(7, false), 0);
-        assert_eq!(count(), 2);
-        fault(ptr(&7), true);
-        assert!(!lookup(FD, &7, false).is_null());
-        assert_eq!(delete(FD, &7, false), 0);
-        assert!(lookup(FD, &7, false).is_null());
-        assert_eq!(count(), 1);
-        for k in 0..3 {
-            assert_eq!(insert(k, false), 0)
-        }
-        assert_eq!(insert(3, false), -E2BIG);
-        assert_eq!(count(), 4);
-        for cap in [1, 65] {
-            bpftime_close(FD);
-            create(FD, attr(LRU_HASH, 4, size, cap));
-            for k in 0..cap {
-                fault(ptr(&k), false)
+        let insert =
+            |k: u32| bpftime_map_update_elem_with_origin(FD, ptr(&k), value.as_ptr(), ANY, false);
+        create(FD, attr(LRU_HASH, 4, size, 1));
+        assert_eq!(insert(0), 0);
+        fault(ptr(&1), false);
+        assert!(!lookup(FD, &0, false).is_null());
+        assert_eq!(insert(1), 0);
+        bpftime_close(FD);
+        for kind in [HASH, LRU_HASH] {
+            create(FD, attr(kind, 4, size, 65));
+            let mut collisions = (0..).filter(|&k| hash(k).is_multiple_of(128));
+            let first = collisions.next().unwrap_or_else(|| unreachable!());
+            let second = collisions.next().unwrap_or_else(|| unreachable!());
+            assert_eq!(insert(first), 0);
+            assert_eq!(insert(second), 0);
+            fault(ptr(&first), false);
+            let saved = lookup(FD, &first, false);
+            assert!(!saved.is_null());
+            assert_eq!(core::slice::from_raw_parts(saved, value.len()), value);
+            fault(ptr(&first), true);
+            for _ in 0..66 {
+                fault(
+                    ptr(&collisions.next().unwrap_or_else(|| unreachable!())),
+                    false,
+                );
             }
-            assert_eq!(count(), cap as u64);
-            assert_eq!(preserves_errno(|| insert(cap, true)), -ENOMEM);
+            assert_eq!(count(), 2);
+            assert_eq!(keys(FD, 2).len(), 2);
+            for k in (0..).filter(|&k| !hash(k).is_multiple_of(64)).take(63) {
+                assert_eq!(insert(k), 0);
+            }
+            assert_eq!(count(), 65);
+            assert_eq!(delete(FD, &first, false), 0);
+            assert_eq!(read::<u64>(lookup(FD, &second, false)), 0x5a5a5a5a5a5a5a5a);
+            assert_eq!(insert(first), 0);
+            assert_eq!(count(), 65);
+            bpftime_close(FD);
         }
     });
 }
