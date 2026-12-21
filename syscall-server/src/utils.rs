@@ -193,21 +193,52 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
     buf.get(start..).unwrap_or_default()
 }
-const PMUS: [(&CStr, i32, bool); 4] = [
-    (c"/sys/bus/event_source/devices/uprobe/type", 9, false),
+type Pmu = (&'static CStr, i32, bool, AtomicI32);
+static PMUS: [Pmu; 4] = [
+    (
+        c"/sys/bus/event_source/devices/uprobe/type",
+        9,
+        false,
+        AtomicI32::new(-1),
+    ),
     (
         c"/sys/bus/event_source/devices/uprobe/format/retprobe",
         0,
         true,
+        AtomicI32::new(-1),
     ),
-    (c"/sys/bus/event_source/devices/kprobe/type", 8, false),
+    (
+        c"/sys/bus/event_source/devices/kprobe/type",
+        8,
+        false,
+        AtomicI32::new(-1),
+    ),
     (
         c"/sys/bus/event_source/devices/kprobe/format/retprobe",
         0,
         true,
+        AtomicI32::new(-1),
     ),
 ];
-fn pmu((name, fallback, format): (&CStr, i32, bool)) -> i32 {
+// Redirected files are reused. Keep dispatch on the same first successful
+// value, even if sysfs becomes inaccessible after the loader reads it.
+fn pmu(&(name, fallback, format, ref cached): &Pmu) -> i32 {
+    let current = cached.load(Relaxed);
+    if current >= 0 {
+        return current;
+    }
+    #[cfg(test)]
+    let name = &pmu_tests::fixture(name);
+    let value = read_pmu(name, fallback, format);
+    if value < 0 {
+        return value;
+    }
+    match cached.compare_exchange(-1, value, Relaxed, Relaxed) {
+        Ok(_) => value,
+        Err(winner) => winner,
+    }
+}
+fn read_pmu(name: &CStr, fallback: i32, format: bool) -> i32 {
     let mut buf = [0; 32];
     if Stat::path(name.as_ptr() as i64, 0).is_none() {
         return fallback;
@@ -222,19 +253,19 @@ fn pmu((name, fallback, format): (&CStr, i32, bool)) -> i32 {
 }
 #[no_mangle]
 pub(super) extern "C" fn determine_uprobe_perf_type() -> i32 {
-    pmu(PMUS[0])
+    pmu(&PMUS[0])
 }
 #[no_mangle]
 pub(super) extern "C" fn determine_uprobe_retprobe_bit() -> i32 {
-    pmu(PMUS[1])
+    pmu(&PMUS[1])
 }
 #[no_mangle]
 pub(super) extern "C" fn determine_kprobe_perf_type() -> i32 {
-    pmu(PMUS[2])
+    pmu(&PMUS[2])
 }
 #[no_mangle]
 pub(super) extern "C" fn determine_kprobe_retprobe_bit() -> i32 {
-    pmu(PMUS[3])
+    pmu(&PMUS[3])
 }
 
 const TRACE: &[u8] = b"/sys/kernel/tracing/";
@@ -299,13 +330,14 @@ fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
         let end = append(out, 0, decimal(id, &mut [0; 10]))?;
         return append(out, end, b"\n");
     }
-    let (_, n, format) = PMUS.iter().find(|(name, _, _)| *name == path)?;
+    let entry @ (_, _, format, _) = PMUS.iter().find(|entry| entry.0 == path)?;
+    let n = u32::try_from(pmu(entry)).ok()?;
     let start = if *format {
         append(out, 0, b"config:")?
     } else {
         0
     };
-    append(out, start, decimal(*n as u32, &mut [0; 10]))
+    append(out, start, decimal(n, &mut [0; 10]))
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_synthetic_content(path: Name, out: &mut Path) -> bool {
@@ -651,4 +683,46 @@ pub(super) unsafe extern "C" fn bpftime_redirect(
     out: &mut Path,
 ) -> bool {
     !path.is_null() && redirect(CStr::from_ptr(path), writable, out).is_some()
+}
+
+#[cfg(test)]
+mod pmu_tests {
+    extern crate std;
+    use super::*;
+    use std::{ffi::CString, fs, io::Write, os::unix::ffi::OsStrExt};
+
+    pub(super) fn fixture(name: &CStr) -> CString {
+        let key = name.to_str().unwrap().replace('/', "_");
+        let path = std::env::temp_dir().join(std::format!("bpftime-{}{key}", std::process::id()));
+        CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn synthetic_pmus_match_dispatch() {
+        let cases = [
+            (determine_uprobe_perf_type as extern "C" fn() -> i32, 7, 9),
+            (determine_uprobe_retprobe_bit, 3, 0),
+            (determine_kprobe_perf_type, 6, 8),
+            (determine_kprobe_retprobe_bit, 3, 0),
+        ];
+        for ((path, _, format, cached), (read, host, fallback)) in PMUS.iter().zip(cases) {
+            let file = fixture(path);
+            let file = std::ffi::OsStr::from_bytes(file.to_bytes());
+            let prefix = if *format { "config:" } else { "" };
+            let check = |value| {
+                let mut out = [0xff; 4096];
+                assert!(unsafe { bpftime_synthetic_content(path.as_ptr(), &mut out) });
+                let text = CStr::from_bytes_until_nul(&out).unwrap();
+                assert_eq!(text.to_bytes(), std::format!("{prefix}{value}").as_bytes());
+                assert_eq!(read(), value);
+            };
+            writeln!(fs::File::create_new(file).unwrap(), "{prefix}{host}").unwrap();
+            check(host);
+            fs::remove_file(file).unwrap();
+            check(host);
+            cached.store(-1, Relaxed);
+            check(fallback);
+            cached.store(-1, Relaxed);
+        }
+    }
 }

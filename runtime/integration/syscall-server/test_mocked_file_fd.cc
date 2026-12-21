@@ -235,7 +235,7 @@ TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	const std::string expected =
-		std::to_string(MOCKED_UPROBE_TYPE_VALUE);
+		std::to_string(bpftime::determine_uprobe_perf_type());
 	int fd = ctx.handle_openat(
 		AT_FDCWD, UPROBE_TYPE_VIRTUAL_PATH, O_RDONLY, 0);
 	REQUIRE(fd >= 0);
@@ -305,7 +305,7 @@ TEST_CASE("synthetic files resolve to cached read-only real files",
 	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
 	const std::string expected =
-		std::to_string(MOCKED_UPROBE_TYPE_VALUE);
+		std::to_string(bpftime::determine_uprobe_perf_type());
 
 	// Resolution materializes the backing file once inside a private
 	// directory and keeps returning the same host path.
