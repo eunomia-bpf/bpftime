@@ -84,6 +84,10 @@ pub(crate) unsafe fn shm_name() -> Name {
 pub unsafe extern "C" fn bpftime_config() -> *mut RuntimeConfig {
     header().map_or(&raw mut LOCAL, |h| (&raw const h.config).cast_mut())
 }
+#[no_mangle]
+unsafe extern "C" fn bpftime_fuzzy_backtracer() -> bool {
+    (*bpftime_config()).enable_frida_fuzzy_backtracer
+}
 pub(crate) unsafe fn defaults() {
     bpftime_rs_bootstrap_config(&raw mut BOOT);
     LOCAL = crate::config::defaults(if cfg!(llvm) { b"llvm" } else { b"ubpf" }, b"");

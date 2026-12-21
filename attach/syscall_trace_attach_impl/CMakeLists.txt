@@ -1,6 +1,6 @@
 set(attach_rust_backend syscall-trace)
 set(entry bpftime_trace_dispatch)
-set(sources ../src/syscall_trace.rs ../src/syscall_table.rs ../src/syscall_ffi.rs
+set(sources ../src/callback.rs ../src/syscall_trace.rs ../src/syscall_table.rs ../src/syscall_ffi.rs
     ../../cmake/generate_syscall_id_table.sh)
 include(../uprobe.cmake)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "inline-hook", feature = "syscall-trace")
+))]
+include!("callback.rs");
 #[cfg(all(target_os = "linux", feature = "uprobe"))]
 mod elf;
 #[cfg(all(
@@ -247,4 +252,26 @@ fn maps_window_handles_short_reads_and_long_paths() {
         },
     );
     assert_eq!(lengths, [5, 1541, 64]);
+}
+
+#[cfg(all(target_os = "linux", feature = "uprobe"))]
+include!("uprobe.rs");
+#[cfg(all(target_os = "linux", feature = "uprobe"))]
+use linux::bpftime_uprobe_path;
+#[cfg(all(target_os = "linux", feature = "uprobe", not(feature = "inline-hook")))]
+fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
+    None
+}
+#[cfg(all(target_os = "linux", feature = "inline-hook"))]
+fn symbolic(module: &CStr, key: &CStr) -> Option<usize> {
+    let path = if module.is_empty() {
+        c"/proc/self/exe"
+    } else {
+        module
+    };
+    Some(inline_hook::find(path, Some(key)))
+}
+#[cfg(all(target_os = "linux", feature = "uprobe"))]
+unsafe fn is_module_mapped(p: Str) -> bool {
+    !get_module_base_addr(p).is_null()
 }

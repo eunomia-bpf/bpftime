@@ -21,7 +21,8 @@ type Target = *mut Entry;
 type State = *mut Manager;
 type Ptr = *mut c_void;
 type Str = *const c_char;
-type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+type Addr = Ptr;
+include!("../../src/ops.rs");
 const OVERRIDE: u32 = 2;
 
 mod probe {
@@ -50,7 +51,6 @@ mod probe {
     }
 }
 
-// The adapter owns the callback after the Link prefix. Only published links are reachable.
 #[repr(C)]
 struct Link {
     next: AtomicPtr<Link>,
@@ -58,8 +58,9 @@ struct Link {
     owner: Target,
     id: i32,
     kind: u32,
-    invoke: unsafe extern "C" fn(Node, Ptr),
-    destroy: unsafe extern "C" fn(Node),
+    run: Run,
+    data: Ptr,
+    destroy: Option<unsafe extern "C" fn(Ptr)>,
 }
 #[repr(C)]
 struct Entry {
@@ -79,24 +80,11 @@ struct Manager {
 
 // Shared layouts must match frida_entry.h.
 const PTR_SIZE: usize = core::mem::size_of::<Ptr>();
-const _: () = assert!(core::mem::size_of::<Link>() == 5 * PTR_SIZE + 8);
-const _: () = assert!(core::mem::offset_of!(Link, next) == 0);
-const _: () = assert!(core::mem::offset_of!(Link, by_id) == PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Link, owner) == 2 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Link, id) == 3 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Link, kind) == 3 * PTR_SIZE + 4);
-const _: () = assert!(core::mem::offset_of!(Link, invoke) == 3 * PTR_SIZE + 8);
-const _: () = assert!(core::mem::offset_of!(Link, destroy) == 4 * PTR_SIZE + 8);
-
 const _: () = assert!(core::mem::size_of::<Manager>() == 256 * PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, gum) == 0);
 const _: () = assert!(core::mem::offset_of!(Manager, tracer) == PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, targets) == 2 * PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, links) == 129 * PTR_SIZE);
-
-const _: () = assert!(core::mem::size_of::<Walk>() == PTR_SIZE + 127 * 8);
-const _: () = assert!(core::mem::offset_of!(Walk, count) == 0);
-const _: () = assert!(core::mem::offset_of!(Walk, frames) == PTR_SIZE);
 
 extern "C" {
     fn gum_interceptor_get_current_invocation() -> Ptr;
@@ -123,35 +111,102 @@ unsafe fn by_id(m: State, id: i32) -> *mut Node {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_prepare(m: State, addr: Ptr, ty: i32, unified: bool, cb: Node) -> i32 {
+unsafe extern "C" fn bpftime_frida_uprobe_register(ctx: Ptr) -> i32 {
+    extern "C" {
+        fn bpftime_fuzzy_backtracer() -> bool;
+        fn bpftime_uprobe_parse(p: Ptr, name: Str, out: *mut Ptr) -> i32;
+        fn bpftime_uprobe_mapped(p: Ptr, name: Str) -> bool;
+    }
+    static mut MANAGER: Manager = unsafe { core::mem::zeroed() };
+    let m = &raw mut MANAGER;
+    entry::frida_init(m, bpftime_fuzzy_backtracer());
+    #[cfg(target_os = "linux")]
+    {
+        // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
+        extern "C" {
+            fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
+            #[cfg(target_arch = "aarch64")]
+            fn gum_module_registry_obtain() -> Ptr;
+        }
+        gum_memory_query_protection(ctx, &mut 0);
+        #[cfg(target_arch = "aarch64")]
+        gum_module_registry_obtain();
+    }
+    let ops = Ops {
+        attach: frida_arm,
+        detach: frida_detach_id,
+        parse: bpftime_uprobe_parse,
+        free: release,
+        mapped: Some(bpftime_uprobe_mapped),
+        destroy: entry::frida_destroy,
+        signal: false,
+        helpers: Some(frida_helpers),
+        stack: Some(entry::frida_stack),
+    };
+    let rc = ops.register(ctx, &[6, 7, 1008, 1009], m.cast());
+    if rc < 0 {
+        entry::frida_destroy(m.cast());
+    }
+    rc
+}
+
+unsafe extern "C" fn frida_arm(m: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
+    static mut NEXT: i32 = 0;
+    if NEXT == i32::MAX {
+        return -12;
+    }
+    NEXT += 1;
+    frida_attach(m.cast(), addr, ty, true, NEXT, run, data, None)
+}
+
+#[no_mangle]
+unsafe extern "C" fn frida_attach(
+    m: State,
+    addr: Ptr,
+    ty: i32,
+    unified: bool,
+    id: i32,
+    run: Run,
+    data: Ptr,
+    destroy: Option<unsafe extern "C" fn(Ptr)>,
+) -> i32 {
     if addr.is_null() {
         return -22;
     }
     let Some(kind) = probe::kind(ty, unified) else {
         return if cfg!(target_os = "macos") { -45 } else { -95 };
     };
-    (*cb).kind = kind;
     let k = kind.min(OVERRIDE);
     let slot = target(m, addr);
-    match (*slot).as_ref() {
+    let armed = match (*slot).as_ref() {
         Some(e) if k == OVERRIDE || e.replaced => return -17,
-        Some(e) if e.listeners.get(k as usize).is_some_and(|l| !l.is_null()) => (),
-        _ => match entry::arm(m, slot, addr, k) {
-            0 => (),
-            err @ (-12 | -17) => return err,
-            _ => return -22,
-        },
+        Some(e) => e.listeners.get(k as usize).is_some_and(|l| !l.is_null()),
+        None => false,
+    };
+    let cb = entry::_frida_g_try_malloc0(core::mem::size_of::<Link>()).cast::<Link>();
+    if cb.is_null() {
+        return -12;
     }
-    (*cb).owner = *slot;
-    0
-}
-
-#[no_mangle]
-unsafe extern "C" fn frida_bind(m: State, cb: Node, id: i32) -> i32 {
+    if !armed {
+        let rc = entry::arm(m, slot, addr, k);
+        if rc != 0 {
+            entry::_frida_g_free(cb.cast());
+            return if matches!(rc, -12 | -17) { rc } else { -22 };
+        }
+    }
+    let slot_id = by_id(m, id);
+    cb.write(Link {
+        next: AtomicPtr::new(null_mut()),
+        by_id: *slot_id,
+        owner: *slot,
+        id,
+        kind,
+        run,
+        data,
+        destroy,
+    });
+    *slot_id = cb;
     let mut p = probe::head(&*(*cb).owner, (*cb).kind);
-    let slot = by_id(m, id);
-    (*cb).id = id;
-    *slot = cb;
     while let Some(link) = p.load(Acquire).as_ref() {
         p = &link.next;
     }
@@ -160,7 +215,8 @@ unsafe extern "C" fn frida_bind(m: State, cb: Node, id: i32) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_detach_id(m: State, id: i32) -> i32 {
+unsafe extern "C" fn frida_detach_id(m: Ptr, id: i32) -> i32 {
+    let m = m.cast::<Manager>();
     let slot = by_id(m, id);
     let Some(link) = (*slot).as_ref() else {
         return -2;
@@ -217,12 +273,6 @@ unsafe fn clear(m: State) {
     }
 }
 
-#[repr(C)]
-struct Walk {
-    count: usize,
-    frames: [u64; 127],
-}
-
 unsafe extern "C" fn arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
     let ctx = gum_interceptor_get_current_invocation();
     if ctx.is_null() {
@@ -247,10 +297,8 @@ unsafe extern "C" fn ret<const STORE: bool>(_: u64, out: u64, _: u64, _: u64, _:
 }
 
 #[no_mangle]
-extern "C" fn frida_helpers(ctx: Ptr, reg: extern "C" fn(Ptr, u32, Str, Helper)) {
-    reg(ctx, 183, c"bpf_get_func_arg".as_ptr(), arg);
-    reg(ctx, 184, c"bpf_get_func_ret_id".as_ptr(), ret::<true>);
-    reg(ctx, 186, c"bpf_get_retval".as_ptr(), ret::<false>);
+unsafe extern "C" fn frida_helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
+    register_helpers(reg, ctx, [arg, ret::<true>, ret::<false>])
 }
 
 #[test]

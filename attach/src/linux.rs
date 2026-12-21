@@ -1,28 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Return kernel errors directly without touching the host thread's errno.
-#[inline(always)]
-unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
-    let rc: isize;
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
-        in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
-        lateout("rcx") _, lateout("r11") _);
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a => rc,
-        in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f);
-    #[cfg(target_arch = "riscv64")]
-    core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a => rc,
-        in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f);
-    rc
-}
-
-// Linux syscall numbers on x86-64 and asm-generic (arm64, riscv64).
-macro_rules! linux {
-    ($x:literal, $a:literal, $($arg:expr),+) => {
-        crate::linux::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
-    };
-}
-
+include!("sys.rs");
 use super::{elf, Addr, Id, Str};
 use core::ffi::CStr;
 
@@ -77,7 +54,6 @@ pub(super) fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
 #[cfg(not(feature = "inline-hook"))]
 mod loader {
     use super::*;
-    use crate::{cstr, maps, Path};
     use core::ptr;
     core::arch::global_asm!(".hidden find_module_export_by_name, bpftime_uprobe_path");
 
@@ -94,7 +70,6 @@ mod loader {
         fn dlopen(path: Str, flags: i32) -> Addr;
         fn dlsym(handle: Addr, symbol: Str) -> Addr;
         fn dlclose(handle: Addr) -> i32;
-        fn getpid() -> i32;
     }
 
     // Copy names and load addresses only. Open the files outside the loader lock.
@@ -189,20 +164,6 @@ mod loader {
         p
     }
 
-    fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
-        let path = core::str::from_utf8(name.to_bytes())
-            .ok()?
-            .strip_prefix("/proc/")?;
-        let (pid, rest) = path.split_once('/')?;
-        let range = rest.strip_prefix("map_files/")?;
-        let (lo, hi) = range.split_once('-')?;
-        let hex = |s: &str| {
-            let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
-            u64::from_str_radix(digits.unwrap_or(s), 16).ok()
-        };
-        Some((pid.parse().ok()?, hex(lo)?, hex(hi)?))
-    }
-
     #[test]
     fn lookup_failures_preserve_errno() {
         extern "C" {
@@ -217,30 +178,53 @@ mod loader {
             assert_eq!(*__errno_location(), 123);
         }
     }
-
-    #[test]
-    fn complete_map_file_names_only() {
-        assert_eq!(map_file(c"/proc/0/map_files/ab-FF"), Some((0, 171, 255)));
-        assert_eq!(map_file(c"/proc/0/map_files/ab-cd (deleted)"), None);
-        assert_eq!(map_file(c"/proc/0/map_files/ab-"), None);
-        assert_eq!(map_file(c"/proc/0/map_files/ab-10000000000000000"), None);
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
-        if name.is_null() || buf.is_null() {
-            return ptr::null();
-        }
-        // The caller may pass the same storage for input and output.
-        let Some((pid, lo, hi)) = map_file(cstr(name)) else {
-            return name;
-        };
-        if pid == getpid() as u32 && lo < hi && maps::resolve(lo, hi, &mut *buf) {
-            buf.cast()
-        } else {
-            ptr::null()
-        }
-    }
 }
+use super::{cstr, maps, Path};
+use core::ptr;
 #[cfg(not(feature = "inline-hook"))]
 pub(super) use loader::modules;
+extern "C" {
+    fn getpid() -> i32;
+}
+fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
+    let path = core::str::from_utf8(name.to_bytes())
+        .ok()?
+        .strip_prefix("/proc/")?;
+    let (pid, rest) = path.split_once('/')?;
+    let range = rest.strip_prefix("map_files/")?;
+    let (lo, hi) = range.split_once('-')?;
+    let hex = |s: &str| {
+        let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
+        u64::from_str_radix(digits.unwrap_or(s), 16).ok()
+    };
+    let pid = if cfg!(feature = "inline-hook") && pid == "self" {
+        (unsafe { getpid() }) as u32
+    } else {
+        pid.parse().ok()?
+    };
+    Some((pid, hex(lo)?, hex(hi)?))
+}
+
+#[test]
+fn complete_map_file_names_only() {
+    assert_eq!(map_file(c"/proc/0/map_files/ab-FF"), Some((0, 171, 255)));
+    assert_eq!(map_file(c"/proc/0/map_files/ab-cd (deleted)"), None);
+    assert_eq!(map_file(c"/proc/0/map_files/ab-"), None);
+    assert_eq!(map_file(c"/proc/0/map_files/ab-10000000000000000"), None);
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
+    if name.is_null() || buf.is_null() {
+        return ptr::null();
+    }
+    // The caller may pass the same storage for input and output.
+    let Some((pid, lo, hi)) = map_file(cstr(name)) else {
+        return name;
+    };
+    if pid == getpid() as u32 && lo < hi && maps::resolve(lo, hi, &mut *buf) {
+        buf.cast()
+    } else {
+        ptr::null()
+    }
+}

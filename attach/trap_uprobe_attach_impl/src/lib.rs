@@ -28,6 +28,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 const ENTRY: i32 = 6;
 const RETURN: i32 = 7;
 const OVERRIDE: i32 = 1008;
+const REPLACE: i32 = 1009;
 static SPLITS: AtomicU64 = AtomicU64::new(0);
 static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -140,7 +141,69 @@ unsafe extern "C" fn bpftime_trap_attach(
     kind: i32,
     callback: *mut c_void,
 ) -> i32 {
-    if addr == 0 || callback.is_null() || !matches!(kind, ENTRY | RETURN | OVERRIDE) {
+    attach(owner, id, addr, kind, callback, None)
+}
+
+type Ptr = *mut c_void;
+type Addr = Ptr;
+type Str = *const core::ffi::c_char;
+include!("../../src/ops.rs");
+#[no_mangle]
+unsafe extern "C" fn bpftime_trap_uprobe_register(ctx: Ptr) -> i32 {
+    extern "C" {
+        fn bpftime_uprobe_parse(p: Ptr, name: Str, out: *mut Ptr) -> i32;
+    }
+    Ops {
+        attach: bpftime_trap_arm,
+        detach: bpftime_trap_remove,
+        parse: bpftime_uprobe_parse,
+        free: release,
+        mapped: None,
+        destroy: bpftime_trap_destroy,
+        signal: true,
+        helpers: Some(signal::helpers),
+        stack: None,
+    }
+    .register(ctx, &[ENTRY, RETURN, OVERRIDE, REPLACE], ctx)
+}
+#[repr(C)]
+struct Call(Run, Ptr, usize);
+
+unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
+    static NEXT: AtomicI32 = AtomicI32::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    if id <= 0 {
+        return -os::ENOMEM;
+    }
+    attach(owner as usize, id, addr as usize, ty, data, Some(run))
+}
+unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
+    let owner = p as usize;
+    for s in sites().filter(|s| entries(s).any(|e| e.owner == owner && (id == 0 || e.id == id))) {
+        let addr = s.code.addr;
+        let mut removed = false;
+        let rc = bpftime_trap_detach(owner, addr, id, &mut removed);
+        if id != 0 {
+            return rc;
+        }
+        if !removed {
+            bpftime_trap_retire(owner, addr, null())
+        }
+    }
+    -os::ENOENT
+}
+unsafe extern "C" fn bpftime_trap_destroy(p: Ptr) {
+    bpftime_trap_remove(p, 0);
+}
+unsafe fn attach(
+    owner: usize,
+    id: i32,
+    addr: usize,
+    kind: i32,
+    callback: Ptr,
+    run: Option<Run>,
+) -> i32 {
+    if addr == 0 || callback.is_null() || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
         return -os::EINVAL;
     }
     let _guard = Writer::lock();
@@ -149,11 +212,17 @@ unsafe extern "C" fn bpftime_trap_attach(
         let site = site_for(addr)?;
         let mut tail = &site.first;
         for e in entries(site) {
-            if e.enabled.load(Relaxed) && (kind == OVERRIDE || e.kind == OVERRIDE) {
+            if e.enabled.load(Relaxed) && (kind >= OVERRIDE || e.kind >= OVERRIDE) {
                 return Err(-os::EEXIST);
             }
             tail = &e.next;
         }
+        let callback = match run {
+            Some(f) => core::ptr::from_ref(retain(Call(f, callback, size_of::<arch::Regs>()))?)
+                .cast_mut()
+                .cast(),
+            None => callback,
+        };
         let entry = retain(Entry {
             owner,
             id,
@@ -222,6 +291,7 @@ fn busy_detach_keeps_probe_active() {
         regs: *const arch::Regs,
         ip: usize,
         set_ret: Option<unsafe extern "C" fn(u64, u64)>,
+        _use_result: bool,
     ) -> i32 {
         extern "C" {
             fn bpftime_trap_invoke(
@@ -350,6 +420,7 @@ extern "C" {
         regs: *const arch::Regs,
         ip: usize,
         override_fn: Option<unsafe extern "C" fn(u64, u64)>,
+        use_result: bool,
     ) -> i32;
     fn bpftime_trap_tls(depth_delta: i32) -> *mut *mut c_void;
 }

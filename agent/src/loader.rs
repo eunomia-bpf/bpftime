@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use core::arch::asm;
 
 // Read-only view of the BootstrapConfig ABI returned by agent_config.
 #[repr(C)]
@@ -19,7 +18,6 @@ pub(super) struct BootstrapConfig {
 }
 extern "C" {
     pub(super) fn agent_config() -> *const BootstrapConfig;
-    fn set_agent_logger(output: Args);
     fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: &mut i32) -> i32;
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
 }
@@ -35,19 +33,16 @@ pub(super) unsafe fn preload_ready() -> bool {
     !skip_agent(null()) && bpftime_rs_shm_exists((*cfg).global_shm_name.as_ptr())
 }
 
-pub(super) unsafe fn configure_logger(sink: Args) {
-    if sink.is_null() && state() != IDLE {
-        return;
-    }
+#[cfg(feature = "linked")]
+pub(super) unsafe fn log_target(sink: Args) -> Args {
     let c = &*agent_config();
-    let output = if c.has_log_output {
-        c.log_output.as_ptr()
-    } else {
-        null()
-    };
-    let explicit = !sink.is_null() && *sink != 0;
-    set_agent_logger(if explicit { sink } else { output });
+    match sink.as_ref() {
+        None | Some(0) if c.has_log_output => c.log_output.as_ptr(),
+        None | Some(0) => null(),
+        _ => sink,
+    }
 }
+
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
     p.as_ref().map_or(&[], |_| CStr::from_ptr(p).to_bytes())
 }
@@ -114,22 +109,6 @@ fn process_filter() {
     assert!(skip(b"", b"ash"));
 }
 
-// Address the existing callback flag and loader recursion depth with initial-exec TLS.
-#[cfg(target_os = "linux")]
-macro_rules! tls {
-    ($name:literal) => {{
-        let ptr: usize;
-        #[cfg(target_arch = "x86_64")]
-        asm!(concat!("mov {0}, [rip + ", $name, "@GOTTPOFF]"), "add {0}, fs:[0]", out(reg) ptr);
-        #[cfg(target_arch = "aarch64")]
-        asm!(concat!("adrp {0}, :gottprel:", $name),
-             concat!("ldr {0}, [{0}, :gottprel_lo12:", $name, "]"),
-             "mrs {1}, tpidr_el0", "add {0}, {0}, {1}", out(reg) ptr, out(reg) _);
-        #[cfg(target_arch = "riscv64")]
-        asm!(concat!("la.tls.ie {0}, ", $name), "add {0}, {0}, tp", out(reg) ptr);
-        ptr as *mut u8
-    }}
-}
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
@@ -141,7 +120,7 @@ core::arch::global_asm!(
 pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        let p = tls!("loader_nesting").cast::<i32>();
+        let p = tls!("loader_nesting", i32);
         p.replace((*p).wrapping_add(delta))
     }
     #[cfg(target_os = "macos")]
@@ -151,17 +130,7 @@ pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
     }
 }
 pub(super) unsafe fn attach_handlers(ctx: Ptr) -> i32 {
-    #[cfg(target_os = "linux")]
-    let flag = tls!("current_thread_attach_callbacks_suppressed");
-    #[cfg(target_os = "macos")]
-    let flag: *mut u8;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    asm!("adrp x0, _current_thread_attach_callbacks_suppressed@TLVPPAGE",
-         "ldr x0, [x0, _current_thread_attach_callbacks_suppressed@TLVPPAGEOFF]",
-         "ldr x8, [x0]", "blr x8", out("x0") flag, clobber_abi("C"));
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    asm!("mov rdi, [rip + _current_thread_attach_callbacks_suppressed@TLVP]",
-         "call [rdi]", out("rax") flag, clobber_abi("C"));
+    let flag = tls!("current_thread_attach_callbacks_suppressed", u8);
     let old = flag.replace(1);
     let mut failed = 0;
     let rc = bpftime_attach_ctx_init_from_handlers(ctx, &mut failed);
@@ -178,7 +147,6 @@ pub(super) unsafe fn delegate_to_resident(data: Args) -> bool {
     if forward_refresh(data) {
         return true;
     }
-    configure_logger(null());
     let other = |p: Ptr| !p.is_null() && p != bpftime_agent_control as Ptr;
     let control = dlsym(usize::MAX as Ptr, CONTROL);
     #[cfg(target_os = "linux")]

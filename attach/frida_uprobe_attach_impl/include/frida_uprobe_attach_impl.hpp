@@ -10,43 +10,27 @@
 #include <uprobe_attach_private_data.hpp>
 namespace bpftime::attach
 {
-static_assert(offsetof(stack_walk_data, count) == 0);
-static_assert(offsetof(stack_walk_data, frames) == sizeof(size_t));
-static_assert(sizeof(stack_walk_data) == sizeof(size_t) + 127 * sizeof(uint64_t));
-
 class frida_attach_impl final : public base_attach_impl {
 	frida_manager manager{};
 
 	template <class F>
 	int attach_at(void *addr, int type, F &&cb, bool unified = false)
 	{
-		struct link : frida_link {
-			F fn;
-		};
-		auto *node = new (std::nothrow) link{ {}, std::move(cb) };
-		if (!node)
+		auto *fn = new (std::nothrow) F(std::move(cb));
+		if (!fn)
 			return -ENOMEM;
-		node->destroy = [](frida_link *p) {
-			delete static_cast<link *>(p);
+		auto run = [](void *p, void *mem, size_t n, uint64_t *out) noexcept {
+			if constexpr (std::is_same_v<F, uprobe_callback>) {
+				(*static_cast<F *>(p))(*static_cast<pt_regs *>(mem));
+				return 0;
+			} else
+				return (*static_cast<F *>(p))(mem, n, out);
 		};
-		node->invoke = [](frida_link *p, bpftime_pt_regs *regs) {
-			auto &fn = static_cast<link *>(p)->fn;
-			if constexpr (std::is_same_v<F, uprobe_callback>)
-				fn(*regs);
-			else {
-				uint64_t ret = 0;
-				bool replace = p->kind == FRIDA_REPLACE;
-				if (fn(regs, sizeof(*regs), &ret) >= 0 &&
-				    replace)
-					bpftime_set_retval(ret);
-			}
-		};
-		int err = frida_prepare(&manager, addr, type, unified, node);
-		if (err) {
-			delete node;
-			return err;
-		}
-		return frida_bind(&manager, node, allocate_id());
+		int rc = frida_attach(&manager, addr, type, unified, allocate_id(),
+				      run, fn, [](void *p) { delete static_cast<F *>(p); });
+		if (rc < 0)
+			delete fn;
+		return rc;
 	}
 
     public:
@@ -96,17 +80,19 @@ class frida_attach_impl final : public base_attach_impl {
 	}
 	void register_custom_helpers(ebpf_helper_register_callback reg) override
 	{
-		frida_helpers(&reg, [](void *p, unsigned id, const char *name,
-				       frida_helper fn) {
-			(*static_cast<ebpf_helper_register_callback *>(p))(
-				id, name, fn);
-		});
+		frida_helpers(nullptr, [](void *p, unsigned id, const char *name,
+					 bpftime_attach_helper_fn fn) noexcept {
+			return (*static_cast<ebpf_helper_register_callback *>(p))(id, name, fn);
+		}, &reg);
 	}
 	void *call_attach_specific_function(const std::string &name,
 					    void *data) override
 	{
-		return frida_stack(manager.tracer, name.data(), name.size(),
-				   data, stack_walk_data::max_frames);
+		auto *walk = static_cast<stack_walk_data *>(data);
+		if (!walk || name != "generate_stack")
+			return nullptr;
+		walk->count = frida_stack(&manager, walk->frames, walk->max_frames);
+		return walk->count ? data : nullptr;
 	}
 	bool is_module_mapped(const char *name) const override
 	{

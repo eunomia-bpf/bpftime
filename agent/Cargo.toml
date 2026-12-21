@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[dependencies]
+bpftime_attach_base = { path = "../attach/base_attach_impl" }
+
 [features]
 linked = []
 

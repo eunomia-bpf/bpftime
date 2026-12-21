@@ -4,7 +4,6 @@ use core::{
     arch::global_asm,
     mem::{size_of, transmute},
     ptr,
-    sync::atomic::AtomicBool,
 };
 
 const LEAVE: u32 = 1;
@@ -32,7 +31,6 @@ struct ReturnAddresses {
 
 type Listener = unsafe extern "C" fn(*mut Invocation, Target);
 extern "C" {
-    static process_attach_callbacks_suppressed: AtomicBool;
     fn gum_init_embedded();
     fn gum_interceptor_obtain() -> Ptr;
     fn gum_backtracer_make_fuzzy() -> Ptr;
@@ -59,9 +57,9 @@ extern "C" {
     fn gum_interceptor_attach(gum: Ptr, addr: Ptr, listener: Ptr, options: Ptr) -> i32;
     fn gum_interceptor_detach(gum: Ptr, listener: Ptr);
     #[cfg_attr(target_os = "macos", link_name = "g_try_malloc0")]
-    fn _frida_g_try_malloc0(size: usize) -> Target;
+    pub(super) fn _frida_g_try_malloc0(size: usize) -> Target;
     #[cfg_attr(target_os = "macos", link_name = "g_free")]
-    fn _frida_g_free(entry: Target);
+    pub(super) fn _frida_g_free(entry: Target);
     #[cfg_attr(target_os = "macos", link_name = "g_object_unref")]
     pub(super) fn _frida_g_object_unref(object: Ptr);
 }
@@ -97,38 +95,16 @@ global_asm!(
 include!("../../src/callback.rs");
 
 #[no_mangle]
-unsafe extern "C" fn frida_stack(bt: Ptr, name: Str, len: usize, data: Ptr, cap: usize) -> Ptr {
-    let Some(walk) = data.cast::<Walk>().as_mut() else {
-        return null_mut();
-    };
-    if core::slice::from_raw_parts(name.cast::<u8>(), len) != b"generate_stack" {
-        return null_mut();
-    }
+pub(super) unsafe extern "C" fn frida_stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {
+    let bt = (*m.cast::<Manager>()).tracer;
     let cpu = (*tls!("bpftime_frida_active", Active)).cpu;
     let mut array = ReturnAddresses::default();
     if !cpu.is_null() && !bt.is_null() {
         gum_backtracer_generate(bt, cpu, &mut array);
     }
-    walk.count = cap.min(array.len as usize).min(array.items.len());
-    if walk.count == 0 {
-        return null_mut();
-    }
-    ptr::copy_nonoverlapping(array.items.as_ptr(), walk.frames.as_mut_ptr(), walk.count);
-    data
-}
-
-unsafe fn enter() -> bool {
-    let depth = tls!("current_thread_attach_callback_depth", u32);
-    if *depth != 0
-        || process_attach_callbacks_suppressed.load(Acquire)
-        || *tls!("current_thread_attach_callbacks_suppressed", bool)
-    {
-        return false;
-    }
-    *depth = 1;
-    let generation = tls!("current_thread_attach_event_generation", u64);
-    *generation = (*generation).wrapping_add(1);
-    true
+    let n = cap.min(array.len as usize).min(array.items.len());
+    ptr::copy_nonoverlapping(array.items.as_ptr(), frames, n);
+    n as i32
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -171,7 +147,21 @@ unsafe extern "C" fn dispatch<const KIND: u32>(ctx: *mut Invocation, entry: Targ
         // A callback can detach any link, including itself. Reload from TLS.
         (*active).next = (*cb).next.load(Acquire);
         *ip = addr;
-        ((*cb).invoke)(cb, regs.as_mut_ptr().cast());
+        let mut value = 0;
+        let replace = (*cb).kind == 3;
+        if ((*cb).run)(
+            (*cb).data,
+            regs.as_mut_ptr().cast(),
+            size_of_val(&regs),
+            &mut value,
+        ) >= 0
+            && replace
+        {
+            let slot = tls!("curr_thread_override_return_callback", Override);
+            if let Some(f) = (*slot).set {
+                f((*slot).data, 0, value)
+            }
+        }
         cb = (*active).next;
     }
     *ip = saved;
@@ -210,7 +200,7 @@ unsafe extern "C" fn override_handler() -> Ptr {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_init(m: State, fuzzy: bool) {
+pub(super) unsafe extern "C" fn frida_init(m: State, fuzzy: bool) {
     gum_init_embedded();
     (*m).gum = gum_interceptor_obtain();
     (*m).tracer = if fuzzy {
@@ -272,7 +262,10 @@ pub(super) unsafe fn release(cb: Node) {
     if (*active).next == cb {
         (*active).next = (*cb).next.load(Acquire);
     }
-    ((*cb).destroy)(cb);
+    if let Some(drop) = (*cb).destroy {
+        drop((*cb).data)
+    }
+    _frida_g_free(cb.cast());
 }
 
 pub(super) unsafe fn disarm(m: State, entry: Target) {
@@ -289,7 +282,8 @@ pub(super) unsafe fn disarm(m: State, entry: Target) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn frida_destroy(m: State) {
+pub(super) unsafe extern "C" fn frida_destroy(m: Ptr) {
+    let m = m.cast::<Manager>();
     clear(m);
     let tracer = ptr::replace(&raw mut (*m).tracer, null_mut());
     if !tracer.is_null() {

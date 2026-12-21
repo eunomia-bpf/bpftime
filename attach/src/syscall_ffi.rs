@@ -2,13 +2,21 @@
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
 use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, EXEC_EVENT, EXIT_EVENT};
-use super::{close, open, read, Addr};
+use super::{close, open, read, Addr, Override, Str};
 use core::ffi::{c_char, CStr};
+use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 
 type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
-type SetReturn = Option<extern "C" fn(Addr, u64, u64)>;
+include!("ops.rs");
+
+pub fn begin() -> bool {
+    unsafe { super::enter() }
+}
+pub fn leave() {
+    unsafe { *tls!("current_thread_attach_callback_depth", u32) = 0 }
+}
 
 #[repr(C)]
 pub struct Trace {
@@ -16,9 +24,6 @@ pub struct Trace {
     orig: AtomicPtr<()>,
     store: unsafe extern "C" fn(Addr, usize, Addr),
     run: unsafe extern "C" fn(Addr, usize, Addr, usize),
-    pub enter: extern "C" fn() -> bool,
-    pub leave: extern "C" fn(),
-    set_override: extern "C" fn(SetReturn, Addr),
     pub slots: Slots,
 }
 
@@ -33,6 +38,76 @@ static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(null_mut());
 unsafe extern "C" fn bpftime_trace_set_global(trace: *mut Trace) {
     ORIGINAL.store((*trace).orig.load(Acquire), Release);
     CURRENT.store(trace, Release);
+}
+
+static mut INSTANCE: MaybeUninit<Trace> = MaybeUninit::uninit();
+#[no_mangle]
+unsafe extern "C" fn bpftime_trace_start() {
+    let trace = (&raw mut INSTANCE).cast::<Trace>();
+    (*trace).orig.store(ORIGINAL.load(SeqCst), SeqCst);
+    bpftime_trace_set_global(trace);
+    bpftime_trace_process(&*trace, true);
+}
+
+// A preload has one context. Its link pointers live until successful detach.
+// The typed interface keeps its own Trace and callback storage.
+#[no_mangle]
+unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
+    extern "C" {
+        fn bpftime_backend(ctx: Addr, ty: i32) -> Addr;
+    }
+    type Link = (Run, Addr);
+    unsafe extern "C" fn run(p: Addr, i: usize, mem: Addr, len: usize) {
+        let (f, data) = p.cast::<Link>().add(i).read();
+        f(data, mem, len, &mut 0);
+    }
+    unsafe extern "C" fn store(p: Addr, i: usize, src: Addr) {
+        if !src.is_null() {
+            p.cast::<Link>().add(i).write(src.cast::<Link>().read());
+        }
+    }
+    static mut LINKS: MaybeUninit<[Link; 1024]> = MaybeUninit::uninit();
+    let t = (&raw mut INSTANCE).cast::<Trace>();
+    t.write(Trace {
+        callbacks: (&raw mut LINKS).cast(),
+        orig: AtomicPtr::new(null_mut()),
+        store,
+        run,
+        slots: core::mem::zeroed(),
+    });
+    let ops = Ops {
+        attach: bpftime_trace_arm,
+        detach: bpftime_trace_detach,
+        parse: bpftime_trace_event,
+        free: release,
+        mapped: None,
+        destroy: release,
+        signal: false,
+        helpers: None,
+        stack: None,
+    };
+    // A linked device factory can already own kprobe and kretprobe.
+    let free = bpftime_backend(ctx, 8).is_null();
+    let ids: &[i32] = if free { &[2, 8, 9] } else { &[2] };
+    ops.register(ctx, ids, t.cast())
+}
+
+// The private event is an opaque word, never dereferenced as a pointer.
+unsafe extern "C" fn bpftime_trace_event(_: Addr, s: *const c_char, out: *mut Addr) -> i32 {
+    let text = CStr::from_ptr(s).to_bytes();
+    let mut p = DEFAULT;
+    let rc = bpftime_trace_parse(s, text.len(), Some(&mut p));
+    let [a, b, c, d] = p.nr.to_ne_bytes();
+    let word = usize::from_ne_bytes([a, b, c, d, p.enter as u8, p.event, p.abi, 0]);
+    out.write(core::ptr::without_provenance_mut(word));
+    rc
+}
+unsafe extern "C" fn bpftime_trace_arm(t: Addr, f: Run, p: Addr, e: Addr, k: i32) -> i32 {
+    let mut link = (f, p);
+    let bytes = e.addr().to_ne_bytes();
+    // Read only the fields defined by bpftime_trace_event.
+    let probe = bytes.as_ptr().cast::<Probe>().read_unaligned();
+    bpftime_trace_attach(&*t.cast(), k, Some(&probe), (&raw mut link).cast())
 }
 
 extern "C" {
@@ -122,9 +197,15 @@ impl Trace {
             unsafe { *out.cast::<Option<i64>>() = Some(value as i64) };
         }
         let mut value = None;
-        (self.set_override)(Some(set), core::ptr::from_mut(&mut value).cast());
-        run();
-        (self.set_override)(None, null_mut());
+        unsafe {
+            let slot = tls!("curr_thread_override_return_callback", Override);
+            let old = slot.replace(Override {
+                set: Some(set),
+                data: (&raw mut value).cast(),
+            });
+            run();
+            slot.write(old);
+        }
         value
     }
 
@@ -140,7 +221,8 @@ extern "C" fn bpftime_trace_attach(t: &Trace, kind: i32, data: Option<&Probe>, c
 }
 
 #[no_mangle]
-extern "C" fn bpftime_trace_detach(t: &Trace, id: i32) -> i32 {
+unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
+    let t = &*t.cast::<Trace>();
     t.slots
         .detach(id, |i| unsafe { (t.store)(t.callbacks, i, null_mut()) })
 }
@@ -187,11 +269,8 @@ extern "C" fn _bpftime__syscall_dispatcher(
 #[no_mangle]
 extern "C" fn _bpftime__setup_syscall_hooker_callback(hook: Option<&mut Hook>) {
     let Some(hook) = hook else { return };
-    if let Some(t) = unsafe { CURRENT.load(Acquire).as_ref() } {
-        let orig = hook.map_or(null_mut(), |f| f as *mut ());
-        t.orig.store(orig, Release);
-        ORIGINAL.store(orig, Release);
-        *hook = Some(_bpftime__syscall_dispatcher);
+    if !CURRENT.load(Acquire).is_null() {
+        install_syscall_hook(hook);
     }
 }
 
@@ -223,21 +302,11 @@ extern "C" fn install_syscall_hook(hook: &mut Hook) {
     if let Some(t) = unsafe { CURRENT.load(Acquire).as_ref() } {
         t.orig.store(orig, Release);
     }
-    *hook = Some(syscall_callback);
+    *hook = Some(_bpftime__syscall_dispatcher);
 }
 
-#[no_mangle]
-extern "C" fn syscall_callback(
-    nr: i64,
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    e: i64,
-    f: i64,
-    ip: i64,
-    sp: i64,
-    bp: i64,
-) -> i64 {
-    _bpftime__syscall_dispatcher(nr, a, b, c, d, e, f, ip, sp, bp)
-}
+// Both entry points use the same signature and dispatch state.
+core::arch::global_asm!(
+    ".globl syscall_callback",
+    ".set syscall_callback, _bpftime__syscall_dispatcher"
+);

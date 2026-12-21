@@ -91,7 +91,7 @@ struct trap_invocation {
 
 extern "C" __attribute__((used)) inline int
 bpftime_trap_invoke(void *data, const pt_regs *regs, uintptr_t ip,
-		    void (*replace)(uint64_t, uint64_t) noexcept)
+		    void (*replace)(uint64_t, uint64_t) noexcept, bool use_result)
 {
 	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
 		return 0;
@@ -105,6 +105,8 @@ bpftime_trap_invoke(void *data, const pt_regs *regs, uintptr_t ip,
 		uint64_t ret = 0;
 		rc = std::get_if<ebpf_run_callback>(&cb)->operator()(
 			const_cast<pt_regs *>(regs), sizeof(*regs), &ret);
+		if (use_result && rc >= 0)
+			replace(0, ret);
 	}
 	return rc;
 }
@@ -126,6 +128,21 @@ class trap_attach_impl final : public base_attach_impl {
 					     (uintptr_t)addr, type, cb);
 		if (rc < 0)
 			attaches.erase(id);
+		return rc;
+	}
+
+	int detach(const void *addr, int id)
+	{
+		if (current_signal_callback)
+			return -EOPNOTSUPP;
+		bool removed = false;
+		int rc = bpftime_trap_detach((uintptr_t)this, (uintptr_t)addr, id, &removed);
+		if (removed) {
+			if (id)
+				attaches.erase(id);
+			else
+				std::erase_if(attaches, [addr](auto &it) { return it.second->addr == addr; });
+		}
 		return rc;
 	}
 
@@ -154,10 +171,7 @@ class trap_attach_impl final : public base_attach_impl {
 	{
 		bpftime_trap_prepare();
 	}
-	bool runs_in_signal_context() const override
-	{
-		return true;
-	}
+	bool runs_in_signal_context() const override { return true; }
 	int create_uprobe_at(void *addr, uprobe_callback &&cb)
 	{
 		return attach(addr, ATTACH_UPROBE, std::move(cb));
@@ -186,45 +200,23 @@ class trap_attach_impl final : public base_attach_impl {
 		auto *sub = check_uprobe_private_data(data, &err);
 		if (!sub)
 			return err;
-		return dispatch_uprobe_attach(
-			[this](void *addr, ebpf_callback_args &&args) {
-				return attach_at_with_ebpf_callback(
-					addr, std::move(args));
-			},
-			(void *)sub->addr, std::move(cb), type);
+		if (type != ATTACH_UPROBE && type != ATTACH_URETPROBE &&
+		    type != ATTACH_UPROBE_OVERRIDE && type != ATTACH_UREPLACE)
+			return -ENOTSUP;
+		return attach((void *)sub->addr, type, std::move(cb));
 	}
 	void iterate_attaches(attach_iterate_callback cb)
 	{
 		for (const auto &[id, e] : attaches)
 			cb(id, e->addr, e->type);
 	}
-	int detach_by_func_addr(const void *addr)
-	{
-		if (current_signal_callback)
-			return -EOPNOTSUPP;
-		bool removed = false;
-		int rc = bpftime_trap_detach((uintptr_t)this, (uintptr_t)addr,
-					     0, &removed);
-		if (removed)
-			std::erase_if(attaches, [addr](auto &it) {
-				return it.second->addr == addr;
-			});
-		return rc;
-	}
+	int detach_by_func_addr(const void *addr) { return detach(addr, 0); }
 	int detach_by_id(int id) override
 	{
 		if (current_signal_callback)
 			return -EOPNOTSUPP;
 		auto it = attaches.find(id);
-		if (it == attaches.end())
-			return -ENOENT;
-		bool removed = false;
-		int rc = bpftime_trap_detach((uintptr_t)this,
-					     (uintptr_t)it->second->addr, id,
-					     &removed);
-		if (removed)
-			attaches.erase(it);
-		return rc;
+		return it == attaches.end() ? -ENOENT : detach(it->second->addr, id);
 	}
 	void register_custom_helpers(ebpf_helper_register_callback add) override
 	{

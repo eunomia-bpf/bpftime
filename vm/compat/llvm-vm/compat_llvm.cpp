@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
-#include <spdlog/spdlog.h>
+#include "ring_logger.hpp"
 
 using VM = bpftime::llvmbpf_vm;
 using resolver = uint64_t (*)(uint32_t);
@@ -80,6 +80,21 @@ register_llvm_vm_factory()
 		},
 	};
 	return &ops;
+}
+
+// The preload supplies its ring writer. Standalone clients need no runtime.
+extern "C" void bpftime_llvm_set_logger(const char *target,
+					void (*emit)(int, const char *,
+						     size_t)) noexcept
+{
+#ifdef DEFAULT_LOGGER_OUTPUT_PATH
+	if (!target)
+		target = DEFAULT_LOGGER_OUTPUT_PATH;
+#endif
+	bpftime::bpftime_set_logger<spdlog::sinks::callback_sink_st>(
+		target ? target : "", [emit](const auto &msg) {
+			emit(msg.level, msg.payload.data(), msg.payload.size());
+		});
 }
 
 // Standalone clients can reserve stdout for results and emitted IR.

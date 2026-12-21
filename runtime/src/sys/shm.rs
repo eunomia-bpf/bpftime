@@ -68,31 +68,30 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
 }
 
 #[test]
-fn reject_unsized_shm_before_mapping() {
+fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
     extern "C" {
         fn dup(fd: i32) -> i32;
         fn getpid() -> i32;
     }
-    use core::ffi::CStr;
     let mut buf = *b"/bpftime-00000000\0";
     let pid = unsafe { getpid() };
     for i in 0..8 {
         buf[9 + i] = b"0123456789abcdef"[((pid >> (4 * i)) & 15) as usize];
     }
     unsafe {
-        let (fd, _) =
-            crate::shm::session::acquire(CStr::from_bytes_with_nul(&buf).unwrap().to_bytes(), 0);
+        let (fd, _) = crate::shm::session::acquire(&buf[..buf.len() - 1], 0);
         assert!(fd >= 0);
         assert!(crate::ffi::bpftime_rs_shm_remove(buf.as_ptr().cast()));
         assert_eq!(map(dup(fd), 0, 1, 3), Err(-2));
         assert_eq!(map(-1, 0, 1, 3), Err(-1));
-        let (p, len) = map(dup(fd), 4096, 1, 3).unwrap();
+        let (p, len) = map(dup(fd), 4096, 1, 3)?;
         assert!(len >= 4096);
         assert_eq!(map(fd, 0, len + 1, 3), Err(-2));
         p.add(4095).write_volatile(1);
         assert_eq!(p.add(4095).read_volatile(), 1);
         munmap(p, len);
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
