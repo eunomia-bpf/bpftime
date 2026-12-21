@@ -100,24 +100,6 @@ struct array_map_impl : fixed_map<false> {
 	{
 		return data.get();
 	}
-	// Prog-array inspection by the tail-call chain validator.
-	static constexpr int32_t INVALID_ENTRY = -1;
-	static bool is_userspace_prog_fd_entry(int32_t v)
-	{
-		return v < INVALID_ENTRY;
-	}
-	static int decode_userspace_prog_fd(int32_t v)
-	{
-		return -2 - v;
-	}
-	size_t prog_entry_count() const
-	{
-		return entries;
-	}
-	int32_t prog_entry_at(size_t i) const
-	{
-		return reinterpret_cast<const int32_t *>(data.get())[i];
-	}
 };
 
 struct ringbuf_map_impl {

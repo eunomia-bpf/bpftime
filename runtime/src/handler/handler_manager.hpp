@@ -7,7 +7,6 @@
 #define _HANDLER_MANAGER_HPP
 #include "bpftime_config.hpp"
 #include "bpftime_shm_safe.hpp"
-#include "spdlog/spdlog.h"
 #include <algorithm>
 #include <bpftime_runtime_rs.h>
 #include <bpftime_shm.hpp>
@@ -58,37 +57,45 @@ class handler_manager {
 		: handlers(n, mem.get_segment_manager()),
 		  table(n, mem.get_segment_manager())
 	{
-		bpftime_rs_handler_table_init(table.get(), capacity());
 	}
-	const handler_variant &get_handler(int fd) const {
+	const handler_variant *lookup(int fd) const
+	{
+		return size_t(fd) < size() ? &handlers[fd] : nullptr;
+	}
+	const handler_variant &get_handler(int fd) const
+	{
 		static const handler_variant oob = unused_handler{};
-		return (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) ? oob : handlers[fd];
+		auto *h = lookup(fd);
+		return h ? *h : oob;
 	}
 	const handler_variant &operator[](int idx) const { return get_handler(idx); }
 	std::size_t size() const { return handlers.size(); }
 	int set_handler_at_empty_slot(handler_variant &&handler, managed_shared_memory &memory) {
 		int id = bpftime_rs_handler_table_find_free(table.get(), capacity());
-		if (id < 0) { SPDLOG_ERROR("Unable to find empty slot"); return id; }
+		if (id < 0)
+			return id;
 		return set_handler(id, std::move(handler), memory);
 	}
 	int set_handler(int fd, handler_variant &&handler, managed_shared_memory &memory) {
-		if (fd < 0 || static_cast<size_t>(fd) >= handlers.size()) { SPDLOG_ERROR("set_handler: fd {} out of range [0, {})", fd, handlers.size()); return -ENOSPC; }
-		if (std::holds_alternative<unused_handler>(handler)) { SPDLOG_ERROR("Unable to set a handler to unused_handler with set_handler, please use clear_id_at"); return -ENOTSUP; }
-		// Atomically reserve (0 -> 1) before touching handlers[fd], so a losing
-		// writer never overwrites or tears down another writer's slot, and
-		// readers still see the slot as unallocated until publish (2).
-		if (int rc = bpftime_rs_handler_table_reserve(table.get(), capacity(), fd); rc < 0) {
-			if (rc == -EEXIST) SPDLOG_ERROR("set_handler failed for fd {} aleady exists", fd);
+		if (std::holds_alternative<unused_handler>(handler))
+			return -ENOTSUP;
+		if (int rc = bpftime_rs_handler_table_reserve(table.get(),
+							      capacity(), fd);
+		    rc < 0)
 			return rc;
-		}
-		SPDLOG_DEBUG("Handler at fd {} set to type {}", fd, handler.index());
 		handlers[fd] = std::move(handler);
 		if (auto *m = std::get_if<bpf_map_handler>(&handlers[fd]); m && !m->has_map_impl()) {
-			if (int rc = m->map_init(memory); rc != 0) {
+			int rc;
+			try {
+				rc = m->map_init(memory);
+			} catch (...) {
 				m->map_free(memory);
-				SPDLOG_ERROR("map_init failed for fd {}: {}", fd, rc);
-				handlers[fd] = unused_handler();
-				bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
+				release_slot(fd);
+				throw;
+			}
+			if (rc != 0) {
+				m->map_free(memory);
+				release_slot(fd);
 				return rc;
 			}
 		}
@@ -96,10 +103,9 @@ class handler_manager {
 		return fd;
 	}
 	bool is_allocated(int fd) const { return bpftime_rs_handler_table_is_allocated(table.get(), capacity(), fd) != 0; }
-	int standalone_slot(uint32_t limit) const noexcept
+	const uint8_t *occupancy() const
 	{
-		return bpftime_rs_standalone_slot(table.get(),
-						  std::min(capacity(), limit));
+		return table.get();
 	}
 	int next_live(int start = 0) const noexcept
 	{
@@ -114,15 +120,14 @@ class handler_manager {
 			m->map_free(memory);
 		} else if (auto *perf = std::get_if<bpf_perf_event_handler>(&handlers[fd])) {
 			release_event_name(*perf);
-			SPDLOG_DEBUG("Destroying perf event handler {}", fd);
 			cascade = by_target = true;
-		} else if (std::holds_alternative<bpf_prog_handler>(handlers[fd])) {
-			SPDLOG_DEBUG("Destroying prog ehandler {}", fd);
+		} else if (std::holds_alternative<bpf_prog_handler>(
+				   handlers[fd])) {
 			cascade = true;
-		} else if (auto *link = std::get_if<bpf_link_handler>(&handlers[fd])) {
+		} else if (auto *link = std::get_if<bpf_link_handler>(
+				   &handlers[fd])) {
 			int target = link->attach_target_id;
 			release_slot(fd);
-			SPDLOG_DEBUG("Destroying link handler {}, cascading to perf event {}", fd, target);
 			clear_id_at(target, memory, release_link);
 			return;
 		}
@@ -200,9 +205,10 @@ class handler_manager {
 		else if (auto *c = std::get_if<custom_perf_event_data>(data))
 			release_long_name(c->long_name_idx);
 	}
-	void release_slot(int fd) noexcept {
-		bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
+	void release_slot(int fd) noexcept
+	{
 		handlers[fd] = unused_handler();
+		bpftime_rs_handler_table_clear(table.get(), capacity(), fd);
 	}
 	// JSON import rollback: staged maps already ran map_init, so free and clear.
 	void import_rollback(int fd, managed_shared_memory &memory) {

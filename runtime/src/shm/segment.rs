@@ -2,9 +2,10 @@
 //! Layout 2. The caller supplies the size of the native header including its
 //! recovering mutex, and holds that mutex for allocation, free and publication.
 use crate::ffi::{
-    bpftime_strncmp, host_errno, SegmentInit, ShmAllocation as Allocation, ShmMapping,
+    bpftime_rs_shm_remove, bpftime_strncmp, name_bytes, SegmentInit, ShmAllocation as Allocation,
+    ShmMapping,
 };
-use crate::sys::{align_up, load64, shm::*, store64, EEXIST, EINVAL};
+use crate::sys::{align_up, load64, shm::*, store64};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
@@ -27,41 +28,6 @@ struct Root {
 }
 type Roots = [Root; 16];
 
-unsafe fn posix_name(name: *const c_char, buf: &mut [u8; 257]) -> Option<*const u8> {
-    if name.is_null() || *name == 0 {
-        return None;
-    }
-    if *name == b'/' as c_char {
-        return Some(name.cast());
-    }
-    buf[0] = b'/';
-    for (i, byte) in buf[1..].iter_mut().enumerate() {
-        *byte = *name.add(i) as u8;
-        if *byte == 0 {
-            return Some(buf.as_ptr());
-        }
-    }
-    None
-}
-
-pub unsafe fn remove(name: *const c_char) -> bool {
-    let mut buf = [0; 257];
-    posix_name(name, &mut buf).is_some_and(|n| shm_unlink(n) == 0)
-}
-
-pub unsafe fn exists(name: *const c_char) -> bool {
-    let mut buf = [0; 257];
-    let Some(n) = posix_name(name, &mut buf) else {
-        return false;
-    };
-    let fd = shm_open(n, CLOEXEC, 0u32);
-    if fd < 0 {
-        return false;
-    }
-    close(fd);
-    true
-}
-
 // Positive errno denotes shm_open failure. Distinguish unavailable (-1)
 // from incompatible (-2) mappings for the compatibility constructor.
 pub unsafe fn open(
@@ -72,31 +38,14 @@ pub unsafe fn open(
     head: usize,
     init: SegmentInit,
 ) -> i32 {
-    let mut buf = [0; 257];
-    let Some(n) = posix_name(name, &mut buf) else {
-        return EINVAL as i32;
-    };
-    const CREATE_ONLY: i32 = 0;
-    const OPEN_OR_CREATE: i32 = 1;
-    const READ_ONLY: i32 = 3;
-    m.readonly = mode == READ_ONLY;
+    let (fd, created) = super::session::acquire(name_bytes(name), mode);
+    if fd < 0 {
+        return -fd;
+    }
+    m.readonly = mode == 3;
     let first = head + size_of::<Roots>();
     let min = first + 8;
-    let mut fd = -1;
-    if matches!(mode, CREATE_ONLY | OPEN_OR_CREATE) {
-        fd = shm_open(n, CREATE, 0o600u32);
-        if fd < 0 {
-            let err = host_errno();
-            if mode != OPEN_OR_CREATE || err != EEXIST as i32 {
-                return err;
-            }
-        }
-    }
-    if fd < 0 {
-        fd = shm_open(n, CLOEXEC | if m.readonly { 0 } else { 2 }, 0u32);
-        if fd < 0 {
-            return host_errno();
-        }
+    if !created {
         match map(fd, 0, min, if m.readonly { 1 } else { 3 }) {
             Ok((base, len)) => {
                 let h = base.cast::<Header>();
@@ -116,7 +65,7 @@ pub unsafe fn open(
         return -2;
     }
     let Ok((base, len)) = map(fd, bytes, min, 3) else {
-        shm_unlink(n);
+        bpftime_rs_shm_remove(name);
         return -1;
     };
     let h = base.cast::<Header>();
@@ -300,4 +249,154 @@ fn root_alignment_depends_on_the_mapping_address() {
             assert_eq!(find_root(&m, head, name, 64, 64), valid.then_some(p));
         }
     }
+}
+
+// The native constructor only binds typed roots. Rust owns the transaction:
+// an existing mapping, including an incompatible one, is never rolled back.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn start(
+    m: *mut ShmMapping,
+    mode: i32,
+    name: *const c_char,
+    cfg: *const crate::ffi::RuntimeConfig,
+    head: usize,
+    init: SegmentInit,
+    owner: crate::ffi::Ptr,
+    bind: crate::ffi::BindRoot,
+) -> u64 {
+    use super::session;
+    if mode == 2 {
+        return session::generation();
+    }
+    if mode == 0 {
+        bpftime_rs_shm_remove(name);
+    }
+    let client = mode == 1;
+    let flags = match mode {
+        1 => 2,
+        3 => 1,
+        _ => 0,
+    };
+    if open(
+        &mut *m,
+        flags,
+        name,
+        ((*cfg).shm_memory_size as usize) << 20,
+        head,
+        init,
+    ) != 0
+    {
+        return 0;
+    }
+    let mut config = cfg;
+    for root in 0..=6 {
+        let capacity = if root == 6 && !client {
+            let rules = name_bytes((*config).async_tail_call_rules.as_ptr());
+            if session::rules(rules).next().is_none() {
+                break;
+            }
+            let n = (*config).async_tail_call_queue_size.clamp(16, 512);
+            1 << n.ilog2()
+        } else {
+            0
+        };
+        let p = bind(owner, root, client, capacity);
+        if p.is_null() && (root == 0 || !client) {
+            if (*m).owner {
+                bpftime_rs_shm_remove(name);
+            }
+            return 0;
+        }
+        if root == 1 && !p.is_null() {
+            config = p.cast();
+        }
+    }
+    session::generation()
+}
+
+// The two words retain the relative-pointer layout of the native buffer.
+// Publish the offset last, so a dead allocator never exposes a partial page.
+pub unsafe fn perf_mapping(
+    m: *mut crate::ffi::PerfMapping,
+    manager: crate::ffi::Ptr,
+    page: usize,
+    bytes: usize,
+    lock: *const super::lock::ShmLock,
+    ready: *const core::sync::atomic::AtomicBool,
+) -> Result<*mut u8, i64> {
+    use crate::ffi::*;
+    if page < 1056 {
+        return Err(-crate::sys::EINVAL);
+    }
+    let init = ready.as_ref().filter(|flag| !flag.load(Acquire));
+    let _guard = if init.is_some() {
+        Some((*lock).acquire(true).map_err(|_| -crate::sys::EBUSY)?)
+    } else {
+        None
+    };
+    let offset = (*m).offset;
+    let current = if offset == 1 {
+        ptr::null_mut()
+    } else {
+        ptr::with_exposed_provenance_mut((m as usize).wrapping_add(offset))
+    };
+    let result = super::perf::mapping(page, bytes, current, (*m).len, |capacity| {
+        let p = bpftime_host_perf_alloc(manager, bytes, page);
+        if !p.is_null() {
+            p.write_bytes(0, bytes);
+            p.add(1040).cast::<u64>().write(page as u64);
+            p.add(1048).cast::<u64>().write(capacity as u64);
+            (*m).len = bytes;
+            (*m).offset = (p as usize).wrapping_sub(m as usize);
+        }
+        p
+    });
+    if let Some(flag) = init {
+        if result.is_ok() {
+            flag.store(true, Release);
+        }
+    }
+    result
+}
+
+// Prefer vacant slots. Only a locked slot marked executing by a dead
+// collector may be reclaimed on the second pass. Queued work stays live.
+pub unsafe fn claim(s: &crate::ffi::AsyncSlots, hint: &core::cell::Cell<u32>) -> i32 {
+    use crate::ffi::{bpftime_shm_lock_release, bpftime_shm_lock_try_acquire};
+    use core::sync::atomic::AtomicU32;
+    if s.capacity == 0 || s.capacity > 512 {
+        return -1;
+    }
+    if hint.get() == 0 {
+        hint.set(
+            (*s.seed.cast::<AtomicU32>())
+                .fetch_add(1, Relaxed)
+                .wrapping_add(1),
+        );
+    }
+    let start = hint.replace(hint.get().wrapping_add(1));
+    for reclaim in [false, true] {
+        for i in 0..s.capacity {
+            let idx = start.wrapping_add(i) & (s.capacity - 1);
+            let off = idx as usize * s.stride;
+            let ready = crate::sys::atom8(s.ready.add(off).cast());
+            let executing = crate::sys::atom8(s.executing.add(off).cast());
+            let abandoned = || reclaim && executing.load(Relaxed) != 0;
+            let lock = s.lock.add(off).cast();
+            if ready.load(Acquire) != 0 && !abandoned() || !bpftime_shm_lock_try_acquire(lock) {
+                continue;
+            }
+            if ready.load(Acquire) == 0 {
+                return idx as i32;
+            }
+            if abandoned() {
+                executing.store(0, Relaxed);
+                ready.store(0, Release);
+                (*s.dead.cast::<AtomicU64>()).fetch_add(1, Relaxed);
+                return idx as i32;
+            }
+            bpftime_shm_lock_release(lock);
+        }
+    }
+    -1
 }

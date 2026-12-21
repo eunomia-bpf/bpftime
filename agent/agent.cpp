@@ -227,13 +227,12 @@ bool init_attach_session(const char *data)
 		if (!shm_lock.owns_lock())
 			return init_fail();
 
-		if (!managed_shared_memory::exists(get_global_shm_name())) {
-			SPDLOG_ERROR(
-				"Unable to initialize shared memory {}: errno {}",
-				get_global_shm_name(), errno);
+		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
+		if (!bpftime_global_shm_is_initialized()) {
+			SPDLOG_ERROR("Unable to initialize shared memory {}",
+				     get_global_shm_name());
 			return init_fail();
 		}
-		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 		auto &runtime_config = bpftime_get_runtime_config();
 		bpftime_set_probe_read_window_config(runtime_config);
 		configure_logger(runtime_config.get_logger_output_path());

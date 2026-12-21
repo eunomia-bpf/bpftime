@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string_view>
 #include "bpftime_shm.h"
+#include <bpftime_runtime_rs.h>
 #if __linux__
 #include <linux/types.h>
 #elif __APPLE__
@@ -180,11 +181,7 @@ int bpftime_export_global_shm_to_json(const char *filename);
 // import a hander to global shared memory from json string
 int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 
-// Explicit-access-origin variants of the map element shims. from_syscall
-// must be true for an intercepted bpf() syscall (subject to the
-// BPF_F_RDONLY/BPF_F_WRONLY fd-mode checks) and false for a BPF program
-// helper request, including GPU program requests relayed through
-// cuda_shared_mem, which are not restricted by those fd flags.
+// Only syscall callers are subject to the fd read/write flags.
 const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
 						bool from_syscall);
 long bpftime_map_update_elem_with_origin(int fd, const void *key,
@@ -192,53 +189,13 @@ long bpftime_map_update_elem_with_origin(int fd, const void *key,
 					 bool from_syscall);
 long bpftime_map_delete_elem_with_origin(int fd, const void *key,
 					 bool from_syscall);
-
-void *bpftime_get_ringbuf_consumer_page(int ringbuf_fd);
-void *bpftime_get_ringbuf_producer_page(int ringbuf_fd);
-
-int bpftime_poll_from_ringbuf(int rb_fd, void *ctx,
-			      int (*cb)(void *, void *, size_t));
-
-int bpftime_is_ringbuf_map(int fd);
-int bpftime_is_array_map(int fd);
-int bpftime_is_perf_event_fd(int fd);
-int bpftime_is_prog_fd(int fd);
-// Bump the async tail-call prog-array generation; called by the no_std Rust
-// array map after a PROG_ARRAY update/delete so stale tail calls are detected.
-void bpftime_bump_async_prog_array_gen(void);
-int bpftime_is_map_fd(int fd);
-int bpftime_is_map_referenced_by_prog(int fd);
-int bpftime_is_prog_array(int fd);
-
-void *bpftime_get_array_map_raw_data(int fd);
-
-void *bpftime_ringbuf_reserve(int fd, uint64_t size);
-void bpftime_ringbuf_submit(int fd, void *data, int discard);
-uint64_t bpftime_ringbuf_query(int fd, uint64_t flags);
-
-int bpftime_add_software_perf_event(int cpu, int32_t sample_type,
-				    int64_t config);
-int bpftime_add_software_perf_event_at(int fd, int cpu, int32_t sample_type,
-				       int64_t config);
-int bpftime_configure_software_perf_event(int fd,
-					  uint64_t sample_period_or_freq,
-					  bool is_freq, int target_pid,
-					  bool initially_enabled);
 int bpftime_is_software_perf_event(int fd);
-void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t expected_size,
-						 int *err_out = nullptr);
-int bpftime_perf_event_output(int fd, const void *buf, size_t sz);
-int bpftime_shared_perf_event_output(int map_fd, const void *buf, size_t sz);
-int bpftime_add_ureplace_or_override(int fd, int pid, const char *name,
-				     uint64_t offset, bool is_replace);
-
+int bpftime_perf_event_output(int fd, const void *buf, size_t size);
+void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t size,
+						 int *err = nullptr);
+int bpftime_configure_software_perf_event(int fd, uint64_t period, bool freq,
+					  int pid, bool enabled);
 int bpftime_get_current_thread_cookie(uint64_t *out);
-
-#ifdef BPFTIME_ENABLE_CUDA_ATTACH
-int bpftime_poll_gpu_ringbuf_map(int mapfd, void *ctx,
-				 void (*)(const void *, uint64_t, void *));
-#endif
-int bpftime_translate_shared_map_type_to_kernel_map_type(int ty);
 }
 
 #endif // BPFTIME_SHM_CPP_H

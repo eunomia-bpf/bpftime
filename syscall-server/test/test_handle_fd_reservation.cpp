@@ -185,6 +185,22 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(info.btf_id == 0);
 
 		REQUIRE(ctx.handle_close(map_fd) == 0);
+		for (auto cmd :
+		     { BPF_MAP_UPDATE_ELEM, BPF_MAP_DELETE_ELEM,
+		       BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
+		       BPF_MAP_UPDATE_BATCH }) {
+			union bpf_attr op {
+			};
+			if (cmd == BPF_MAP_UPDATE_BATCH)
+				op.batch.map_fd = map_fd;
+			else
+				op.map_fd = map_fd;
+			errno = EDOM;
+			const auto rc = ctx.handle_sysbpf(cmd, &op, sizeof(op));
+			const int error = errno;
+			CHECK(rc == -1);
+			CHECK(error == ENOENT);
+		}
 	}
 
 	SECTION("standalone fd == -1 reserves pure shm slots without OS fds")
