@@ -31,10 +31,6 @@ pub unsafe fn store32(p: *mut u32, v: u32) {
     (*p.cast::<AtomicU32>()).store(v, Ordering::Release)
 }
 #[inline(always)]
-pub unsafe fn xchg32(p: *mut u32, v: u32) -> u32 {
-    (*p.cast::<AtomicU32>()).swap(v, Ordering::AcqRel)
-}
-#[inline(always)]
 pub unsafe fn store_i32(slot: *mut i32, value: i32) {
     if !slot.is_null() {
         store32(slot.cast(), value as u32);
