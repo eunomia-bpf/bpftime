@@ -1,5 +1,7 @@
 #include "bpf_attach_ctx.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "linux/bpf.h"
 #include <catch2/catch_test_macros.hpp>
 #include "unit-test/common_def.hpp"
@@ -45,26 +47,7 @@ class mock_stack_attach_impl : public bpftime::attach::base_attach_impl {
 		return out->count > 0 ? out : nullptr;
 	}
 };
-bpftime::bpf_attach_ctx mock_attach_ctx;
 } // namespace
-bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
-{
-	static const bool initialized = [] {
-		mock_attach_ctx.register_attach_impl(
-			{ 6 }, std::make_unique<mock_stack_attach_impl>(),
-			[](const std::string_view &, int &) {
-				return std::unique_ptr<
-					bpftime::attach::attach_private_data>();
-			});
-		return true;
-	}();
-	(void)initialized;
-	return &mock_attach_ctx;
-}
-extern "C" int64_t bpftime_get_stack(uint64_t, uint64_t, uint64_t, uint64_t,
-				     uint64_t);
-extern "C" int64_t bpftime_get_stackid(uint64_t, uint64_t, uint64_t, uint64_t,
-				       uint64_t);
 // Runs the helper against a byte-sized buffer and returns the copied byte
 // count.
 static int64_t capture_stack(auto &buffer, size_t size, uint64_t flags)
@@ -74,12 +57,14 @@ static int64_t capture_stack(auto &buffer, size_t size, uint64_t flags)
 }
 TEST_CASE("get_stack rejects build IDs")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	REQUIRE(bpftime_get_stack(0, 0, 0,
 				  BPF_F_USER_STACK | BPF_F_USER_BUILD_ID,
 				  0) == -ENOTSUP);
 }
 TEST_CASE("get_stack uses byte-sized buffers and returns copied bytes")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	mock_stack = { 0x1111111111111111, 0x2222222222222222,
 		       0x3333333333333333 };
 	std::array<uint64_t, 4> buffer;
@@ -93,6 +78,7 @@ TEST_CASE("get_stack uses byte-sized buffers and returns copied bytes")
 }
 TEST_CASE("get_stack truncates only at complete frame boundaries")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	mock_stack = { 0x1111111111111111, 0x2222222222222222,
 		       0x3333333333333333 };
 	std::array<uint64_t, 3> buffer;
@@ -105,6 +91,7 @@ TEST_CASE("get_stack truncates only at complete frame boundaries")
 }
 TEST_CASE("get_stack rejects a partial frame buffer")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	mock_stack = { 0x1111111111111111, 0x2222222222222222 };
 	std::array<uint8_t, 15> buffer;
 	buffer.fill(0xff);
@@ -115,6 +102,7 @@ TEST_CASE("get_stack rejects a partial frame buffer")
 }
 TEST_CASE("get_stack applies frame skips before the byte limit")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	mock_stack = { 0x1111111111111111, 0x2222222222222222,
 		       0x3333333333333333 };
 	std::array<uint64_t, 3> buffer;
@@ -127,6 +115,7 @@ TEST_CASE("get_stack applies frame skips before the byte limit")
 }
 TEST_CASE("get_stack rejects skips beyond the available trace")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	mock_stack = { 0x1111111111111111, 0x2222222222222222 };
 	std::array<uint64_t, 2> buffer;
 	buffer.fill(UINT64_MAX);
@@ -137,6 +126,7 @@ TEST_CASE("get_stack rejects skips beyond the available trace")
 }
 TEST_CASE("get_stack outside a hook reports an empty stack without logging")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	// A syscall-trace/tracepoint probe has a synthesized pt_regs and no Gum
 	// invocation: the helper reports an empty stack, not an error, and
 	// never logs at error level for a probe that runs outside a hook by
@@ -156,6 +146,7 @@ TEST_CASE("get_stack outside a hook reports an empty stack without logging")
 }
 TEST_CASE("get_stack and get_stackid populate caller stack_walk_data in place")
 {
+std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);REQUIRE((bpftime::attach::backend<mock_stack_attach_impl,bpftime::attach::attach_private_data,6>(ctx.get())!=nullptr));
 	const std::string shm_name =
 		"bpftime_test_stackid_in_place_" + std::to_string(getpid());
 	const char *old_env = getenv("BPFTIME_GLOBAL_SHM_NAME");

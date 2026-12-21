@@ -10,5 +10,5 @@ target_include_directories(bpftime_base_attach_impl
 
 add_dependencies(bpftime_base_attach_impl spdlog::spdlog)
 
-target_link_libraries(bpftime_base_attach_impl INTERFACE spdlog::spdlog)
+target_link_libraries(bpftime_base_attach_impl INTERFACE spdlog::spdlog runtime)
 

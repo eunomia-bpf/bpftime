@@ -3,6 +3,7 @@
 use core::ptr;
 mod atomic;
 mod bpf;
+pub(crate) mod helpers;
 pub(crate) mod lock;
 pub(crate) mod platform;
 pub(crate) use atomic::*;
@@ -141,3 +142,5 @@ impl crate::shm::ring::Ring {
 }
 
 pub(crate) mod shm;
+pub(crate) mod tail;
+pub(crate) mod task;

@@ -5,7 +5,9 @@
  */
 #include "bpftime_config.hpp"
 #include "bpftime_helper_group.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 #include "cuda.h"
 #endif
@@ -499,17 +501,10 @@ static bool pid_is_alive(int pid)
 // snapshot fails (conservative: never wipe a potentially active session).
 static bool has_other_alive_syscall_server(pid_t skip_pid) noexcept
 {
-	bool has_alive = false;
-	const bool snapshot_ok =
-		shm_holder.global_shared_memory
-			.iterate_all_pids_in_alive_syscall_server_set(
-				[&](int pid) {
-					if (!has_alive && pid != skip_pid &&
-					    pid_is_alive(pid)) {
-						has_alive = true;
-					}
-				});
-	return !snapshot_ok || has_alive;
+	auto *slots=bpftime_pid_slots(true);
+	if(!slots)return true;
+	for(int i=0;i<1024;i++){int pid=__atomic_load_n(slots+i,__ATOMIC_ACQUIRE);if(pid>0 && pid!=skip_pid && pid_is_alive(pid))return true;}
+	return false;
 }
 
 static pthread_t log_thread;
@@ -582,22 +577,23 @@ static void remove_syscall_server_global_shm() noexcept
 			state.unlink_shm();
 		return;
 	}
-	auto &shm = shm_holder.global_shared_memory;
+
 	// Non-owners/non-creators only detach bookkeeping; the PID set is lock-free.
 	if (!owner) {
-		shm.remove_pid_from_alive_syscall_server_set(pid);
+		bpftime_rs_pid_update(bpftime_pid_slots(true),1024,pid,false);
 		return;
 	}
-	shm_lifecycle_lock lifecycle_lock(state.shm_name);
-	shm.remove_pid_from_alive_syscall_server_set(pid);
+	const int lock_fd=bpftime_rs_lifecycle_lock(state.shm_name,false);
+		auto unlock=[&](const int *fd){if(*fd>=0)bpftime_rs_lifecycle_unlock(*fd);};
+		std::unique_ptr<const int,decltype(unlock)> lifecycle_lock(&lock_fd,unlock);
+	bpftime_rs_pid_update(bpftime_pid_slots(true),1024,pid,false);
 	if (has_other_alive_syscall_server(-1))
 		return;
 
-	bool alive = false;
-	const bool snapshot_ok = shm.iterate_all_pids_in_alive_agent_set(
-		[&](int agent) { alive = alive || pid_is_alive(agent); });
-	if (snapshot_ok && !alive)
-		state.unlink_shm();
+	auto *slots=bpftime_pid_slots(false);
+	if(!slots)return;
+	for(int i=0;i<1024;i++){int pid=__atomic_load_n(slots+i,__ATOMIC_ACQUIRE);if(pid>0&&pid_is_alive(pid))return;}
+	state.unlink_shm();
 }
 
 // 1 = created the segment, 0 = attached to an existing one, negative = error.
@@ -606,7 +602,7 @@ static int initialize_global_shm_with_ownership()
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
 	if (!bpftime_global_shm_is_initialized())
 		return -EIO;
-	return shm_holder.global_shared_memory.get_managed_segment().created();
+	return bpftime_created();
 }
 
 int start_up(syscall_context &ctx)
@@ -620,7 +616,9 @@ int start_up(syscall_context &ctx)
 		const auto &name = get_agent_bootstrap_config().global_shm_name;
 		memcpy(state.shm_name, name, sizeof(name));
 		state.owner_pid = getpid();
-		shm_lifecycle_lock lifecycle_lock(state.shm_name);
+		const int lock_fd=bpftime_rs_lifecycle_lock(state.shm_name,false);
+		auto unlock=[&](const int *fd){if(*fd>=0)bpftime_rs_lifecycle_unlock(*fd);};
+		std::unique_ptr<const int,decltype(unlock)> lifecycle_lock(&lock_fd,unlock);
 		const int shm_ownership =
 			initialize_global_shm_with_ownership();
 		if (shm_ownership < 0) {
@@ -638,8 +636,7 @@ int start_up(syscall_context &ctx)
 			!has_other_alive_syscall_server(getpid());
 		state.owns_shm = shm_ownership == 1;
 		std::atexit(remove_syscall_server_global_shm);
-		if (!shm_holder.global_shared_memory
-			     .add_pid_into_alive_syscall_server_set(getpid())) {
+		if (!bpftime_rs_pid_update(bpftime_pid_slots(true),1024,getpid(),true)) {
 			SPDLOG_WARN(
 				"Unable to record alive syscall-server pid; disabling automatic shm removal");
 			state.owns_shm = false;
@@ -651,13 +648,12 @@ int start_up(syscall_context &ctx)
 		}
 #endif
 		if (owns_session) {
-			shm_holder.global_shared_memory.begin_new_session();
+			bpftime_epoch(true);
 		} else {
 			SPDLOG_DEBUG(
 				"start_up: attaching to active syscall-server session; preserving live handlers");
 		}
-		shm_holder.global_shared_memory.set_mock_flag(
-			&ctx.enable_mock_after_initialized);
+		
 #ifdef ENABLE_BPFTIME_VERIFIER
 		std::vector<int32_t> helper_ids;
 		std::map<int32_t, bpftime::verifier::BpftimeHelperProrotype>

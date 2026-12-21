@@ -4,6 +4,7 @@
 #include <bpftime_runtime_rs.h>
 #include <cstdlib>
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
@@ -49,20 +50,13 @@ enum bpftime_verifier_mode {
 // Process-local startup configuration captured once before SHM/logging.
 using agent_bootstrap_config = BootstrapConfig;
 static_assert(std::is_trivially_copyable_v<agent_bootstrap_config>);
-inline agent_bootstrap_config bootstrap_config{};
-inline bool bootstrap_initialized = false;
-
 inline void reload_agent_bootstrap_config_from_env() noexcept
 {
-	bpftime_rs_bootstrap_config(&bootstrap_config);
-	bootstrap_initialized = true;
+    bpftime_rs_bootstrap_config(const_cast<BootstrapConfig *>(agent_config()));
 }
-
-inline const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
+inline const BootstrapConfig &get_agent_bootstrap_config() noexcept
 {
-	if (!bootstrap_initialized)
-		reload_agent_bootstrap_config_from_env();
-	return bootstrap_config;
+    return *agent_config();
 }
 
 struct runtime_config : RuntimeConfig {
@@ -100,9 +94,8 @@ inline runtime_config construct_runtime_config_from_env() noexcept
 	return config;
 }
 
-// Packed process-local POD: low 13 bits hold window size + 1; zero means defaults.
-extern uint32_t probe_read_window_config_snapshot;
-void bpftime_set_probe_read_window_config(const runtime_config &config) noexcept;
-} // namespace bpftime
 
+inline const runtime_config &bpftime_get_runtime_config() {return *static_cast<runtime_config *>(bpftime_config());}
+inline void bpftime_set_runtime_config(runtime_config &&cfg) {*bpftime_config()=cfg;}
+} // namespace bpftime
 #endif

@@ -5,11 +5,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
-namespace bpftime
-{
-class bpf_attach_ctx;
-}
-typedef bpftime::bpf_attach_ctx bpftime_attach_ctx;
+typedef struct bpftime_attach_ctx bpftime_attach_ctx;
 #define BPFTIME_ATTACH_NOEXCEPT noexcept
 extern "C" {
 #else

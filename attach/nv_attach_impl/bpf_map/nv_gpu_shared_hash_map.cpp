@@ -1,6 +1,8 @@
 #include "nv_gpu_shared_hash_map.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <bpftime_runtime_rs.h>
 #include "cuda.h"
 #include "linux/bpf.h"

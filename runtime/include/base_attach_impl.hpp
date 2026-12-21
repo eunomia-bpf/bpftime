@@ -3,6 +3,9 @@
 
 #include "spdlog/spdlog.h"
 #include "attach_callback.h"
+#include "bpftime_attach_ops.h"
+#include "bpftime_runtime_rs.h"
+#include <memory>
 #include <cstdint>
 #include <cerrno>
 #include <functional>
@@ -156,23 +159,33 @@ class base_attach_impl {
 	int next_id = 1;
 };
 
-// A backend supplies its own concrete types. The runtime owns both objects.
-struct attach_factory {
-	std::initializer_list<int> types;
-	base_attach_impl *(*create)(bool fuzzy);
-	attach_private_data *(*data)();
-};
-
-template <class Impl, class Data, int... Types>
-inline constexpr attach_factory backend{
-	{ Types... },
-	[](bool fuzzy) -> base_attach_impl * {
-		if constexpr (std::is_constructible_v<Impl, bool>)
-			return new (std::nothrow) Impl(fuzzy);
-		else
-			return new (std::nothrow) Impl;
-	},
-	[]() -> attach_private_data * { return new (std::nothrow) Data; }
+// The factory exports a C registration function for each concrete backend.
+using attach_factory = base_attach_impl *(*)(bpftime_attach_ctx *);
+template<class Impl,class Data,int... Types>
+base_attach_impl *register_backend(bpftime_attach_ctx *ctx,std::unique_ptr<Impl> impl){
+ if(!impl)return nullptr;
+ constexpr int types[]={Types...};
+ bpftime_attach_ops ops{
+ .create_attach_with_ebpf_callback=[](void *p,bpftime_attach_run_fn run,void *user,const void *arg,int type){
+ return static_cast<base_attach_impl*>(p)->create_attach_with_ebpf_callback([run,user](void *mem,size_t n,uint64_t *out){return run(user,mem,n,out);},*static_cast<const Data*>(arg),type);},
+ .detach_by_id=[](void *p,int id){return static_cast<Impl*>(p)->detach_by_id(id);},
+ .parse_private_data=[](void*,const char *arg,void **out){auto d=std::make_unique<Data>();int rc=d->initialize_from_string(arg);if(rc>=0)*out=d.release();return rc;},
+ .free_private_data=[](void *d){delete static_cast<Data*>(d);},
+ .is_module_mapped=[](void *p,const char *path){return static_cast<base_attach_impl*>(p)->is_module_mapped(path);},
+ .destroy=[](void *p){delete static_cast<Impl*>(p);},
+ .runs_in_signal_context=impl->runs_in_signal_context(),
+ .register_custom_helpers=[](void *p,bpftime_helper_register_fn add,void *state){int rc=0;static_cast<base_attach_impl*>(p)->register_custom_helpers([&](unsigned id,const char *name,bpftime_helper_fn fn){if(!rc)rc=add(state,id,name,reinterpret_cast<bpftime_attach_helper_fn>(static_cast<void *>(fn)));return rc;});return rc;},
+ .generate_stack=[](void *p,uint64_t *out,size_t n){stack_walk_data walk{};if(!static_cast<base_attach_impl*>(p)->call_attach_specific_function("generate_stack",&walk))return 0;if(walk.count>n)return -EFAULT;std::copy_n(walk.frames,walk.count,out);return int(walk.count);}
+ };
+ if(bpftime_register_backend(ctx,types,std::size(types),&ops,impl.get())<0)return nullptr;
+ return impl.release();
+}
+template<class Impl,class Data,int... Types>
+inline constexpr attach_factory backend=+[](bpftime_attach_ctx *ctx)->base_attach_impl *{
+ std::unique_ptr<Impl> impl;
+ if constexpr(std::is_constructible_v<Impl,bool>)impl.reset(new(std::nothrow) Impl(bpftime_config()->enable_frida_fuzzy_backtracer));
+ else impl.reset(new(std::nothrow) Impl);
+ return register_backend<Impl,Data,Types...>(ctx,std::move(impl));
 };
 } // namespace attach
 } // namespace bpftime
@@ -180,38 +193,34 @@ inline constexpr attach_factory backend{
 // The use of extern "C" allows the function to be called from C code
 extern "C" {
 
-// Set the return value of the current context
-inline uint64_t bpftime_set_retval(uint64_t value) noexcept
-{
-	using namespace bpftime::attach;
-	if (auto *ctx = current_signal_callback) {
-		if (!ctx->override_return)
-			return (uint64_t)-EINVAL;
-		ctx->override_return(0, value);
-		return 0;
-	}
-	if (!curr_thread_override_return_callback)
-		return (uint64_t)-EINVAL;
-	curr_thread_override_return_callback(0, value);
-	return 0;
-}
-
-// Override the return value of the current context
 inline uint64_t bpftime_override_return(uint64_t ctx, uint64_t value) noexcept
 {
 	using namespace bpftime::attach;
-	if (auto *signal_ctx = current_signal_callback) {
-		if (!signal_ctx->override_return)
-			return (uint64_t)-EINVAL;
-		signal_ctx->override_return(ctx, value);
-		return 0;
-	}
-	if (!curr_thread_override_return_callback)
-		return (uint64_t)-EINVAL;
-	curr_thread_override_return_callback(ctx, value);
+	if (auto *signal = current_signal_callback) {
+		if (!signal->override_return)
+			return -EINVAL;
+		signal->override_return(ctx, value);
+	} else if (curr_thread_override_return_callback)
+		curr_thread_override_return_callback(ctx, value);
+	else
+		return -EINVAL;
 	return 0;
 }
 
-} // extern "C"
+inline uint64_t bpftime_set_retval(uint64_t value) noexcept
+{
+	return bpftime_override_return(0, value);
+}
 
+} // extern "C"
+namespace bpftime::attach {
+inline const bool published=[]{
+ static struct {bool (*active)();uint64_t (*generation)();uint64_t (*ip)(bool*);uint64_t (*set)(uint64_t,uint64_t);} callbacks{
+ []{return current_thread_attach_callback_depth!=0;},
+ []{return uint64_t(current_thread_attach_event_generation);},
+ [](bool *signal) -> uint64_t { *signal=current_signal_callback!=nullptr;return *signal?current_signal_callback->function_ip:current_thread_attach_func_ip;},
+ bpftime_override_return};
+ bpftime_set_hooks(3,&callbacks);return true;
+}();
+}
 #endif

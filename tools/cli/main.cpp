@@ -1,7 +1,9 @@
 #include "bpftime_shm.hpp"
 #include "bpftime_agent_ipc.h"
 #include "../../syscall-server/log_output.hpp"
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -1102,14 +1104,13 @@ int main(int argc, const char **argv)
 #if __linux__
 		// Wait for loader SHM; the preload agent itself never blocks.
 		const auto shm_file = std::string("/dev/shm/") +
-				      bpftime::get_global_shm_name();
+				      agent_config()->global_shm_name;
 		for (int i = 0, ws = 0;
 		     i < 60 && waitpid(child_pid, &ws, WNOHANG) == 0; i++) {
-			if (access(shm_file.c_str(), F_OK) == 0 &&
-			    bpftime::shm_lifecycle_lock(
-				    bpftime::get_global_shm_name(), true)
-				    .owns_lock())
-				break;
+			if(access(shm_file.c_str(),F_OK)==0){
+				int l=bpftime_rs_lifecycle_lock(agent_config()->global_shm_name,true);
+				if(l>=0){bpftime_rs_lifecycle_unlock(l);break;}
+			}
 			usleep(50000);
 		}
 		// Prefer IPC refresh if an agent is already present in the
@@ -1184,10 +1185,9 @@ int main(int argc, const char **argv)
 			return 0;
 #ifdef __linux__
 		std::vector<int> pids;
-		if (!bpftime::shm_holder.global_shared_memory
-			     .iterate_all_pids_in_alive_agent_set(
-				     [&](int pid) { pids.push_back(pid); }))
-			return 1;
+		const auto *slots=bpftime_pid_slots(false);
+		if(!slots)return 1;
+		for(int i=0;i<1024;i++){int pid=__atomic_load_n(slots+i,__ATOMIC_ACQUIRE);if(pid>0)pids.push_back(pid);}
 		bool failed = false;
 		for (int pid : pids) {
 			char response[AGENT_IPC_REPLY_SIZE] = {};

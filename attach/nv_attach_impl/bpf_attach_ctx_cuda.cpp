@@ -9,7 +9,9 @@
 // bpftime_gpu_hooks.hpp, so runtime/ stays free of CUDA source.
 #include "bpftime_runtime_rs.h"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "cuda_helper_abi.hpp"
 #include "cuda_runtime_api.h"
 #include "driver_types.h"

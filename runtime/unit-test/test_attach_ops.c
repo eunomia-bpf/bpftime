@@ -56,9 +56,8 @@ static void destroy(void *self)
 	((struct source *)self)->destroyed++;
 }
 
-extern int bpftime_get_current_thread_cookie(uint64_t *);
-extern int64_t bpftime_get_stack(uint64_t, uint64_t, uint64_t, uint64_t,
-				 uint64_t);
+
+
 static bpftime_attach_ctx *ctx;
 static bool checked;
 

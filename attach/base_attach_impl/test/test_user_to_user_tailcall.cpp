@@ -267,10 +267,10 @@ TEST_CASE(
 			const perf_sample_override *prev;
 			~ov_guard()
 			{
-				current_perf_sample_override = prev;
+				bpftime_tls_state()->sample = prev;
 			}
-		} guard{ current_perf_sample_override };
-		current_perf_sample_override = &ov;
+		} guard{ bpftime_tls_state()->sample };
+		bpftime_tls_state()->sample = &ov;
 		REQUIRE(run_chain(jit, 128, count) == 128);
 		REQUIRE(count == 128);
 		REQUIRE(static_cast<int64_t>(run_chain(jit, 129, count)) == -1);

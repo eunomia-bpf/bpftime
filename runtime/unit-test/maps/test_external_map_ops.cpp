@@ -3,7 +3,9 @@
 #include "../common_def.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <sched.h>
@@ -43,15 +45,7 @@ static long elem_update_static(int id, const void *key, const void *value,
 
 TEST_CASE("Test basic operations of external hash map ops")
 {
-	struct bpftime::shm_remove remover(SHM_NAME);
-	// The side that creates the mapping
-	managed_shared_memory segment(create_only, SHM_NAME, 1 << 21);
-	// Use default max_fd_count for tests
-	const size_t test_max_fd_count = DEFAULT_MAX_FD_COUNT;
-	auto manager =
-		segment.construct<handler_manager>(HANDLER_NAME)(segment, test_max_fd_count);
-	auto &manager_ref = *manager;
-
+	test_global_shm fixture(SHM_NAME);
 	// update the ops to use the external map
 	bpftime::runtime_config runtime_config;
 	runtime_config.allow_non_buildin_map_types = true;
@@ -64,26 +58,18 @@ TEST_CASE("Test basic operations of external hash map ops")
 		.elem_update = elem_update_static,
 	};
 
-	int res = manager_ref.set_handler(1,
-					  bpf_map_handler(1, test_map_type, 4,
-							  8, 1024, 0, "hash1",
-							  segment),
-					  segment);
-	REQUIRE(res == 1);
-
-	REQUIRE(bpftime_register_map_ops(test_map_type, &map_ops) == 0);
-	// test insert
-	auto &map_handler = std::get<bpf_map_handler>(manager_ref[1]);
+	REQUIRE(bpftime_register_map_ops(test_map_type,&map_ops)==0);
+    const int map_handler=bpftime_maps_create(7,"map_handler",{.type=int(test_map_type),.key_size=uint32_t(4),.value_size=uint32_t(8),.max_ents=uint32_t(1024),.flags=0}); REQUIRE(map_handler==7);
 	for (uint64_t i = 0; i < 100; i++) {
 		uint32_t key = i;
 		uint64_t value = i;
-		map_handler.map_update_elem(&key, &value, 0);
+		bpftime_map_update_elem_with_origin(map_handler, &key, &value, 0, false);
 	}
 
 	// test lookup
 	for (uint64_t i = 0; i < 100; i++) {
 		uint32_t key = i;
-		auto val = *(uint64_t *)(map_handler.map_lookup_elem(&key));
+		auto val = *(uint64_t *)(bpftime_map_lookup_elem_with_origin(map_handler, &key, false));
 		REQUIRE(val == i);
 	}
 }

@@ -5,9 +5,13 @@
  */
 #include "bpftime_shm_json.hpp"
 #include "bpftime_shm.hpp"
-#include "handler/perf_event_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "spdlog/spdlog.h"
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <ebpf-vm.h>
 #include <json.hpp>
 #ifdef ENABLE_BPFTIME_VERIFIER
@@ -478,7 +482,7 @@ bool decode_handler(const json &value, definition &out, json_reader &r)
 	return r.fail("unsupported handler type: " + type);
 }
 
-bool decode_document(const json &document, const handler_manager &manager,
+bool decode_document(const json &document, 
 		     import_plan &plan, parse_error &err)
 {
 	json_reader r{ err };
@@ -491,9 +495,9 @@ bool decode_document(const json &document, const handler_manager &manager,
 		int fd = -1;
 		if (!r.descriptor(key, fd))
 			return false;
-		if (static_cast<size_t>(fd) >= manager.size())
+		if (static_cast<size_t>(fd) >= bpftime_capacity())
 			return r.fail("handler fd exceeds registry capacity: " + key);
-		if (manager.is_allocated(fd))
+		if (bpftime_handler(fd,0))
 			return r.fail("handler fd is already occupied: " + key);
 		definition def;
 		if (!decode_handler(value, def, r)) {
@@ -513,22 +517,20 @@ bool decode_document(const json &document, const handler_manager &manager,
 				if (links.emplace(fd, target).second)
 					legacy_links.emplace_back(fd, target);
 	for (auto [prog, target] : legacy_links) {
-		while (static_cast<size_t>(next) < manager.size() &&
-		       (plan.count(next) || manager.is_allocated(next)))
+		while (static_cast<size_t>(next) < bpftime_capacity() &&
+		       (plan.count(next) || bpftime_handler(next,0)))
 			++next;
-		if (static_cast<size_t>(next) >= manager.size())
+		if (static_cast<size_t>(next) >= bpftime_capacity())
 			return r.fail("no free handler slot for legacy attachment");
 		plan.emplace(next++, link_definition{ prog, target });
 	}
 	auto is_type = [&](int fd, bool program) {
-		if (fd <= STDERR_FILENO || static_cast<size_t>(fd) >= manager.size())
+		if (fd <= STDERR_FILENO || static_cast<size_t>(fd) >= bpftime_capacity())
 			return false;
 		if (auto it = plan.find(fd); it != plan.end())
 			return program ? std::holds_alternative<program_definition>(it->second) :
 					 std::holds_alternative<perf_definition>(it->second);
-		const auto &existing = manager.get_handler(fd);
-		return program ? std::holds_alternative<bpf_prog_handler>(existing) :
-				 std::holds_alternative<bpf_perf_event_handler>(existing);
+		return bpftime_handler(fd,program ? 3 : 4)!=nullptr;
 	};
 	for (const auto &[fd, value] : plan)
 		if (const auto *l = std::get_if<link_definition>(&value))
@@ -567,21 +569,20 @@ int write_and_close(int fd, const std::string &payload)
 	return err;
 }
 
-bool export_handler(size_t i, const handler_manager &manager, json &out)
+bool export_handler(size_t i,  json &out)
 {
-	const auto &handler = manager.get_handler(i);
-	if (const auto *p = std::get_if<bpf_prog_handler>(&handler)) {
+	if (auto *p=bpftime_handler(i,3)) {
 		out = { { "type", "bpf_prog_handler" },
 			{ "name", p->name },
-			{ "attr", { { "type", p->type },
+			{ "attr", { { "type", p->ty },
 				    { "insns", buffer_to_hex_string(
-					      reinterpret_cast<const unsigned char *>(p->insns.data()),
-					      sizeof(ebpf_inst) * p->insns.size()) },
-				    { "cnt", p->insns.size() } } } };
+					      reinterpret_cast<const unsigned char *>(bpftime_handler_data(i,3)),
+					      sizeof(ebpf_inst) * p->aux) },
+				    { "cnt", p->aux } } } };
 		SPDLOG_INFO("find prog fd={} name={}", i, p->name);
 		return true;
 	}
-	if (const auto *m = std::get_if<bpf_map_handler>(&handler)) {
+	if (const auto *m = bpftime_handler(i,1)) {
 		SPDLOG_INFO("bpf_map_handler name={} found at {}", m->name, i);
 		json attr;
 		visit_map_attr(m->attr, [&](const char *k, const auto &v, bool) {
@@ -592,122 +593,58 @@ bool export_handler(size_t i, const handler_manager &manager, json &out)
 			{ "name", m->name }, { "attr", std::move(attr) } };
 		return true;
 	}
-	if (const auto *pe = std::get_if<bpf_perf_event_handler>(&handler)) {
-		// data_type names the stored variant, not handler.type: a uprobe-replace
-		// handler (BPF_TYPE_UREPLACE) also holds uprobe_perf_event_data.
-		json attr{ { "type", pe->type } };
-		if (const auto *d = std::get_if<uprobe_perf_event_data>(&pe->data)) {
-			const char *module = manager.module_name(*d);
-			if (!module)
-				return false;
-			attr.update({ { "data_type", "uprobe_perf_event_data" },
-				      { "offset", d->offset },
-				      { "pid", d->pid },
-				      { "ref_ctr_off", d->ref_ctr_off },
-				      { "_module_name", module } });
-		} else if (const auto *d =
-				   std::get_if<kprobe_perf_event_data>(&pe->data)) {
-			const char *name = d->long_name_idx < 0 ? d->func_name :
-				manager.get_long_name(d->long_name_idx);
-			if (!name)
-				return false;
-			attr.update({ { "data_type", "kprobe_perf_event_data" },
-				      { "addr", d->addr },
-				      { "ref_ctr_off", d->ref_ctr_off },
-				      { "func_name", name } });
-		} else if (const auto *d =
-				   std::get_if<tracepoint_perf_event_data>(&pe->data)) {
-			attr.update({ { "data_type", "tracepoint_perf_event_data" },
-				      { "pid", d->pid }, { "tracepoint_id", d->tracepoint_id } });
-		} else if (const auto *d = pe->try_get_software_perf_data()) {
-			attr.update({ { "data_type", "software_perf_event_shared_ptr" },
-				      { "cpu", d->cpu }, { "config", d->config },
-				      { "sample_type", d->sample_type } });
-		}
-		out = { { "type", "bpf_perf_event_handler" },
+	if (auto *pe=bpftime_handler(i,4)) {
+        auto type=static_cast<bpf_event_type>(pe->ty);
+        json attr{ { "type", pe->ty } };
+        if (is_uprobe_type(type) || is_kprobe_type(type)) {
+            auto name=bpftime_handler_name(i);
+            if(!name)return false;
+            attr.update({{"data_type",perf_data_type(type)},{"ref_ctr_off",pe->aux}});
+            if(is_uprobe_type(type))attr.update({{"pid",pe->id},{"offset",pe->value},{"_module_name",name}});
+            else attr.update({{"addr",pe->value},{"func_name",name}});
+        } else if(type==bpf_event_type::PERF_TYPE_TRACEPOINT)
+            attr.update({{"data_type","tracepoint_perf_event_data"},{"pid",pe->id},{"tracepoint_id",pe->value}});
+        else if(auto *d=bpftime_perf_data(i))
+            attr.update({{"data_type","software_perf_event_data"},{"cpu",d->cpu},{"config",d->config},{"sample_type",d->sample_type}});
+        out = { { "type", "bpf_perf_event_handler" },
 			{ "attr", std::move(attr) }, { "enabled", pe->enabled } };
 		SPDLOG_INFO("bpf_perf_event_handler found at {}", i);
 		return true;
 	}
-	if (const auto *l = std::get_if<bpf_link_handler>(&handler)) {
+	if (const auto *l = bpftime_handler(i,2)) {
 		out = { { "type", "bpf_link_handler" },
-			{ "attr", { { "prog_fd", l->prog_id }, { "target_fd", l->attach_target_id } } } };
-		SPDLOG_INFO("bpf_link_handler found at {}, link {} -> {}", i, l->prog_id, l->attach_target_id);
+			{ "attr", { { "prog_fd", l->ty }, { "target_fd", l->id } } } };
+		SPDLOG_INFO("bpf_link_handler found at {}, link {} -> {}", i, l->ty, l->id);
 		return true;
 	}
-	SPDLOG_ERROR("Unsupported handler type {}", handler.index());
+	SPDLOG_ERROR("Unsupported handler type {}", i);
 	return false;
 }
 
-template <typename Fn> int with_global_shm(Fn &&fn)
-{
-	if (!bpftime_global_shm_is_initialized()) {
-		SPDLOG_ERROR("Global shared memory is not initialized");
-		errno = ENODEV;
-		return -1;
-	}
-	return fn(shm_holder.global_shared_memory);
-}
 } // namespace
 
 namespace bpftime
 {
-// The only code touching the segment allocator runs inside this transaction.
-// Decoding/validation owns ordinary C++ values and cannot change shared state.
 class shm_json_import {
-	bpftime_shm &shm;
-	std::vector<std::pair<int, handler_variant>> staged;
-	size_t published_count = 0;
-	bool committed = false;
-
+    std::vector<int> staged;
 public:
-	explicit shm_json_import(bpftime_shm &shm) : shm(shm) {}
-	~shm_json_import()
-	{
-		// published_count is nonzero only after apply() found a manager.
-		if (!committed)
-			for (size_t i = 0; i < published_count; ++i) {
-				int fd = staged[i].first;
-				if (fd < 0 ||
-				    static_cast<size_t>(fd) >= shm.manager->size())
-					continue;
-				shm.manager->import_rollback(fd, shm.segment);
-			}
-		for (auto &[fd, handler] : staged) {
-			if (auto *m = std::get_if<bpf_map_handler>(&handler))
-				m->map_free(shm.segment);
-			// A moved probe retains its integer spill index.
-			if (auto *pe = std::get_if<bpf_perf_event_handler>(&handler);
-			    pe && !committed)
-				shm.manager->release_event_name(*pe);
-		}
-	}
-
-	bool apply(const json &document, parse_error &err)
+    ~shm_json_import(){
+        for(auto fd:staged)bpftime_unpublish(fd);
+    }
+    bool apply(const json &document, parse_error &err)
 	{
 		json_reader r{ err };
-		if (!shm.manager)
+		if (!bpftime_capacity())
 			return r.fail("no handler manager in shared memory");
 		import_plan plan;
-		if (!decode_document(document, *shm.manager, plan, err))
+		if (!decode_document(document,plan, err))
 			return false;
 		staged.reserve(plan.size());
-		auto name_too_long = [&](const std::string &n, std::size_t cap) {
-			return shm_name_length(n.c_str()) >= cap;
-		};
-#ifdef ENABLE_BPFTIME_VERIFIER
+		#ifdef ENABLE_BPFTIME_VERIFIER
 		std::optional<std::map<int, verifier::BpftimeMapDescriptor>> descriptors;
 #endif
 		for (const auto &[fd, value] : plan) {
 			if (const auto *d = std::get_if<map_definition>(&value)) {
-				if (name_too_long(d->name, BPFTIME_HANDLER_NAME_LEN))
-					return r.fail("map name too long for inline buffer",
-						      ENAMETOOLONG);
-				staged.emplace_back(fd, bpf_map_handler(fd, d->name.c_str(), shm.segment, d->attr));
-				// Register ownership before map_init so partial allocation rolls back on throw.
-				auto *m = std::get_if<bpf_map_handler>(&staged.back().second);
-				if (!m || m->map_init(shm.segment) < 0)
-					return r.fail("failed to initialize map at fd " + std::to_string(fd));
 #ifdef ENABLE_BPFTIME_VERIFIER
 				if (!descriptors)
 					descriptors.emplace(verifier::get_map_descriptors());
@@ -720,72 +657,47 @@ public:
 					.inner_map_fd = static_cast<unsigned int>(-1)
 				};
 #endif
+				if (bpftime_maps_create(fd, d->name.c_str(), d->attr) != fd)
+					return r.fail("failed to initialize map at fd " +
+						      std::to_string(fd), errno);
 			} else if (const auto *d = std::get_if<program_definition>(&value)) {
-				if (name_too_long(d->name, BPFTIME_HANDLER_NAME_LEN))
-					return r.fail("program name too long for inline buffer",
-						      ENAMETOOLONG);
-				staged.emplace_back(fd, bpf_prog_handler(shm.segment, d->insns.data(),
-									 d->insns.size(), d->name.c_str(), d->type));
-			} else if (const auto *d = std::get_if<perf_definition>(&value)) {
-				const auto t = static_cast<bpf_event_type>(d->type);
-				if (is_uprobe_type(t) || is_kprobe_type(t)) {
-					const char *name = d->name.c_str();
-					const auto cap = is_uprobe_type(t) ?
-						BPFTIME_MODULE_NAME_LEN : BPFTIME_FUNC_NAME_LEN;
-					int slot = d->name.size() < cap ? -1 :
-						shm.manager->store_long_name(name);
-					if (slot < -1)
-						return r.fail("cannot store probe name", -slot);
-					if (is_uprobe_type(t))
-						staged.emplace_back(fd, bpf_perf_event_handler(
-							t, d->offset, d->pid, name, shm.segment,
-							d->enabled, d->ref_ctr_off, slot));
-					else
-						staged.emplace_back(fd, bpf_perf_event_handler(
-							t == bpf_event_type::BPF_TYPE_KRETPROBE,
-							d->offset, name, d->ref_ctr_off, slot));
-				} else if (t == bpf_event_type::PERF_TYPE_TRACEPOINT)
-					staged.emplace_back(fd, bpf_perf_event_handler(d->pid, d->tracepoint_id, shm.segment));
-				else if (t == bpf_event_type::PERF_TYPE_SOFTWARE)
-					staged.emplace_back(fd, bpf_perf_event_handler(d->cpu, d->sample_type, d->config, shm.segment));
-				else
-					return r.fail("unsupported perf event type");
-				if (auto *h = std::get_if<bpf_perf_event_handler>(&staged.back().second))
-					h->enabled = d->enabled;
-			} else if (const auto *d = std::get_if<link_definition>(&value)) {
-				bpf_link_create_args args{};
-				args.prog_fd = d->prog_fd;
-				args.target_fd = d->target_fd;
-				staged.emplace_back(fd, bpf_link_handler(args));
-			}
-		}
-		for (const auto &[fd, handler] : staged)
-			if (fd < 0 ||
-			    static_cast<size_t>(fd) >= shm.manager->size() ||
-			    shm.manager->is_allocated(fd) ||
-			    std::holds_alternative<unused_handler>(handler))
-				return r.fail("handler slots changed before import commit");
-		for (auto &[fd, handler] : staged) {
-			if (shm.manager->set_handler(fd, std::move(handler),
-						     shm.segment) < 0)
-				return r.fail("handler slot publish changed before import commit");
-			++published_count;
-		}
+				if(bpftime_progs_create(fd,d->insns.data(),d->insns.size(),d->name.c_str(),d->type)!=fd)
+                    return r.fail("failed to load program",errno);
+            } else if(const auto *d=std::get_if<perf_definition>(&value)){
+                auto t=static_cast<bpf_event_type>(d->type);
+                int rc=t==bpf_event_type::PERF_TYPE_SOFTWARE ?
+                    bpftime_add_software_perf_event_at(fd,d->cpu,d->sample_type,d->config) :
+                    t==bpf_event_type::PERF_TYPE_TRACEPOINT ?
+                    bpftime_tracepoint_create(fd,d->pid,d->tracepoint_id) :
+                    bpftime_rs_probe(nullptr,fd,d->pid,d->name.c_str(),d->offset,d->type,d->ref_ctr_off);
+                if(rc!=fd)return r.fail("failed to load event",errno);
+                if(d->enabled)bpftime_perf_event_enable(fd);
+                else bpftime_perf_event_disable(fd);
+            } else continue;
+            staged.push_back(fd);
+        }
+        for(const auto &[fd,value]:plan)if(auto *d=std::get_if<link_definition>(&value)){
+            bpf_link_create_args args{};
+            args.prog_fd=d->prog_fd;
+            args.target_fd=d->target_fd;
+            if(bpftime_link_create(fd,&args)!=fd)return r.fail("failed to load link",errno);
+            staged.push_back(fd);
+        }
 #ifdef ENABLE_BPFTIME_VERIFIER
 		if (descriptors)
 			verifier::set_map_descriptors(*descriptors);
 #endif
-		committed = true;
+		staged.clear();
 		return true;
 	}
 };
 
-static int apply_json_import(bpftime_shm &shm, const char *operation,
+static int apply_json_import(const char *operation,
 			     const char *target, const json &document)
 {
 	parse_error err;
 	try {
-		shm_json_import transaction(shm);
+		shm_json_import transaction;
 		return transaction.apply(document, err) ? 0 : fail_import(operation, target, err);
 	} catch (const std::bad_alloc &) {
 		err.code = ENOMEM;
@@ -797,7 +709,7 @@ static int apply_json_import(bpftime_shm &shm, const char *operation,
 	return fail_import(operation, target, err);
 }
 
-int bpftime_import_shm_handler_from_json(bpftime_shm &shm, int fd,
+extern "C" int bpftime_import_shm_handler_from_json(int fd,
 					 const char *text)
 {
 	parse_error err;
@@ -806,11 +718,11 @@ int bpftime_import_shm_handler_from_json(bpftime_shm &shm, int fd,
 	json value;
 	if (!parse_document(text, value, err))
 		return fail_import("load", "handler", err);
-	return apply_json_import(shm, "load", "handler",
+	return apply_json_import( "load", "handler",
 				 json{ { std::to_string(fd), std::move(value) } });
 }
 
-int bpftime_import_shm_from_json(bpftime_shm &shm, const char *filename)
+extern "C" int bpftime_import_global_shm_from_json(const char *filename)
 {
 	parse_error err;
 	if (!filename)
@@ -824,26 +736,22 @@ int bpftime_import_shm_from_json(bpftime_shm &shm, const char *filename)
 			err = { errno ? errno : EIO, "read JSON import failed" };
 		return fail_import("import", filename, err);
 	}
-	return apply_json_import(shm, "import", filename, document);
+	return apply_json_import( "import", filename, document);
 }
 
-int bpftime_export_shm_to_json(const bpftime_shm &shm, const char *filename)
+extern "C" int bpftime_export_global_shm_to_json(const char *filename)
 {
 	if (!filename || !filename[0]) {
 		SPDLOG_ERROR("Invalid JSON export filename");
 		return -1;
 	}
-	const handler_manager *manager = shm.get_manager();
-	if (!manager) {
-		SPDLOG_ERROR("No manager found in the shared memory");
-		return -1;
-	}
+	if(!bpftime_capacity()) return -1;
 	json j;
-	for (std::size_t i = 0; i < manager->size(); ++i) {
-		if (!manager->is_allocated(i))
+	for (std::size_t i = 0; i < bpftime_capacity(); ++i) {
+		if (!bpftime_handler(i,0))
 			continue;
 		json entry;
-		if (!export_handler(i, *manager, entry))
+		if (!export_handler(i,entry))
 			return -1;
 		j[std::to_string(i)] = std::move(entry);
 	}
@@ -912,22 +820,3 @@ int bpftime_export_shm_to_json(const bpftime_shm &shm, const char *filename)
 	return -1;
 }
 } // namespace bpftime
-
-extern "C" int bpftime_import_global_shm_from_json(const char *filename)
-{
-	return with_global_shm([&](bpftime_shm &shm) {
-		return bpftime_import_shm_from_json(shm, filename);
-	});
-}
-
-extern "C" int bpftime_import_shm_handler_from_json(int fd, const char *text)
-{
-	return with_global_shm([&](bpftime_shm &shm) {
-		return bpftime_import_shm_handler_from_json(shm, fd, text);
-	});
-}
-
-extern "C" int bpftime_export_global_shm_to_json(const char *filename)
-{
-	return bpftime_export_shm_to_json(shm_holder.global_shared_memory, filename);
-}

@@ -1,3 +1,4 @@
+#include "bpftime_runtime_rs.h"
 /* SPDX-License-Identifier: MIT */
 #include "catch2/catch_test_macros.hpp"
 #include <cerrno>
@@ -15,8 +16,8 @@ struct xdp_md_userspace {
 	uint64_t buffer_start;
 	uint64_t buffer_end;
 };
-long bpftime_xdp_adjust_head(struct xdp_md_userspace *xdp, int offset);
-long bpftime_xdp_adjust_tail(xdp_md_userspace *, int);
+
+
 }
 // Packet with a ramp payload placed `headroom` bytes inside its buffer.
 struct fixture {

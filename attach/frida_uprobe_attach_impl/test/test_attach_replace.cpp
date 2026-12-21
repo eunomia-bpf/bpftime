@@ -33,7 +33,7 @@ extern "C" uint64_t _bpftime_test_attach_replace__print_func(char *str)
 }
 
 // This is the original function to hook.
-extern "C" __attribute__((optnone)) int
+extern "C" BPFTIME_TEST_PROBE_TARGET int
 _bpftime_test_attach_replace__my_function(int parm1, const char *str, char c)
 {
 	spdlog::info("origin func: Args: {}, {}, {}", parm1, str, c);
@@ -43,7 +43,7 @@ _bpftime_test_attach_replace__my_function(int parm1, const char *str, char c)
 
 static const char *obj_path = TOSTRING(EBPF_PROGRAM_PATH_REPLACE);
 
-static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
+static void register_ufunc_for_print_and_add()
 {
 	ebpf_ufunc_func_info func2 = {
 		"add_func",
@@ -69,7 +69,7 @@ static void register_ufunc_for_print_and_add(bpf_attach_ctx *probe_ctx)
 	bpftime_ufunc_resolve_from_info(func1,
 					&attach::find_function_addr_by_name);
 }
-__attribute__((optnone)) TEST_CASE("Test attach replace with ebpf")
+TEST_CASE("Test attach replace with ebpf")
 {
 	int res = 1;
 	bpftime::runtime_config config;
@@ -78,8 +78,8 @@ __attribute__((optnone)) TEST_CASE("Test attach replace with ebpf")
 	spdlog::info("origin func return: {}", res);
 	REQUIRE(res == 35);
 
-	bpf_attach_ctx probe_ctx;
-	register_ufunc_for_print_and_add(&probe_ctx);
+	
+	register_ufunc_for_print_and_add();
 	bpftime_object *obj = bpftime_object_open(obj_path, std::move(config));
 	REQUIRE(obj != nullptr);
 	// get the first program

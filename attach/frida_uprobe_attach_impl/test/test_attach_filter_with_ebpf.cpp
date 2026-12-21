@@ -1,5 +1,7 @@
 #include "bpftime_config.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "attach_ebpf_helper.hpp"
 #include <spdlog/spdlog.h>

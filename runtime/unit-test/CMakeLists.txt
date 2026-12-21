@@ -49,7 +49,6 @@ set(TEST_SOURCES
     test_get_stack.cpp
     test_shm_allocation_failure.cpp
     test_atomic_pid_set.cpp
-    test_shm_type_safety.cpp
     test_ringbuf_tail_wrap.cpp
     test_unregistered_helper.cpp
     test_xdp_adjust_head.cpp

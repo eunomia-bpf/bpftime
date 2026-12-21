@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MIT
-
-// Use the native Linux ABI on all supported architectures.
-unsafe fn bpf(cmd: i64, attr: *mut u8, size: usize) -> i64 {
+// Program-array lookups share the errno-neutral Linux syscall path.
+unsafe fn bpf(cmd: usize, attr: *mut u8, size: usize) -> i64 {
     #[cfg(target_os = "linux")]
-    {
-        let nr = if cfg!(target_arch = "x86_64") {
+    return super::raw(
+        if cfg!(target_arch = "x86_64") {
             321
         } else {
             280
-        };
-        super::raw(nr, [cmd as usize, attr as usize, size, 0, 0, 0]) as i64
-    }
-    #[cfg(not(target_os = "linux"))]
+        },
+        [cmd, attr as usize, size, 0, 0, 0],
+    ) as i64;
+    #[cfg(target_os = "macos")]
     {
         let _ = (cmd, attr, size);
         -9

@@ -1,78 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
-
-# C++ standard
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-# C standard
-set(CMAKE_C_STANDARD 99)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-
-#
-# Project details
-#
-project(
-  "runtime"
-  VERSION 0.9.0
-  LANGUAGES C CXX
-)
-
-#
-# Set project options
-#
-include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/StandardSettings.cmake)
-
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE "Debug")
-endif()
-
-message(STATUS "Started CMake for ${PROJECT_NAME} v${PROJECT_VERSION}...\n")
-
-if(UNIX)
-  add_compile_options("$<$<CONFIG:DEBUG>:-D_DEBUG>") # this will allow to use same _DEBUG macro available in both Linux as well as Windows - MSCV environment. Easy to put Debug specific code.
-endif(UNIX)
-
-#
-# Prevent building in the source directory
-#
-if(PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
-  message(FATAL_ERROR "In-source builds not allowed. Please make a new directory (called a build directory) and run CMake from there.\n")
-endif()
-
-#
-# Create library, setup header and source files
-#
-
-# Find all headers and implementation files
-if(NOT DEFINED ARCH)
-  set(ARCH ${CMAKE_SYSTEM_PROCESSOR})
-endif()
-
-message(STATUS "Building for architecture: ${ARCH}")
-
-set(sources
-  src/attach/attach_ops.cpp
-
-  src/bpf_helper.cpp
-  src/kernel_user_map_fallbacks.cpp
-
-)
-
-
-set(headers
-  include/
-)
-message(INFO " Headers: ${headers}")
-message(INFO " Found the following sources: ${sources}")
-
-# Keep constructor-based self-registration; do not add centralized registry
-
-add_library(
-  ${PROJECT_NAME}
-  ${sources}
-)
-set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)
-
+project(runtime)
+add_library(runtime INTERFACE)
 # --- Panic-free no_std Rust runtime core: zero external crates, offline ---
 # runtime/ is itself the Rust crate (Cargo.toml + src/); cargo emits the
 # static archive into the build dir and build.rs generates the C ABI header
@@ -100,8 +28,8 @@ file(GLOB_RECURSE RUST_RS_SOURCES CONFIGURE_DEPENDS ${RUST_RS_DIR}/src/*.rs)
 add_custom_command(
   OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
-  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
-          ${CARGO_EXECUTABLE} build --release --offline ${RUST_RS_TARGET_FLAG}
+  COMMAND ${CMAKE_COMMAND} -E env BPFTIME_LLVM_JIT=$<BOOL:${BPFTIME_LLVM_JIT}> BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+          ${CARGO_EXECUTABLE} build -j16 --release --offline ${RUST_RS_TARGET_FLAG}
           --manifest-path ${RUST_RS_DIR}/Cargo.toml --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${RUST_RS_DIR}/Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
@@ -111,17 +39,17 @@ if(BPFTIME_BUILD_STATIC_LIB)
   install(FILES ${RUST_RS_HEADER} DESTINATION ~/.bpftime/include)
 endif()
 if(${BPFTIME_LLVM_JIT})
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_LLVM_JIT=1)
+  target_compile_definitions(${PROJECT_NAME} INTERFACE BPFTIME_LLVM_JIT=1)
 else()
-  target_compile_definitions(${PROJECT_NAME} PUBLIC DEFAULT_VM_NAME="ubpf")
+  target_compile_definitions(${PROJECT_NAME} INTERFACE DEFAULT_VM_NAME="ubpf")
 endif()
 if(${BPFTIME_UBPF_JIT})
-  target_compile_definitions(${PROJECT_NAME} PUBLIC BPFTIME_UBPF_JIT=1)
+  target_compile_definitions(${PROJECT_NAME} INTERFACE BPFTIME_UBPF_JIT=1)
 endif()
 
 
 target_include_directories(${PROJECT_NAME}
-  PUBLIC
+  INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/../vm/include
   ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../third_party
@@ -132,56 +60,16 @@ target_include_directories(${PROJECT_NAME}
 # The runtime's Rust archive now calls the VM, so link it first.
 add_library(bpftime_rust_core INTERFACE)
 add_dependencies(bpftime_rust_core bpftime_runtime_rs)
-target_include_directories(bpftime_rust_core INTERFACE ${RUST_RS_GENERATED_DIR})
+target_include_directories(bpftime_rust_core INTERFACE ${RUST_RS_GENERATED_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(bpftime_rust_core INTERFACE ${RUST_RS_ARCHIVE})
-target_link_libraries(${PROJECT_NAME} PUBLIC bpftime_rust_core bpftime_vm spdlog::spdlog)
-# The Rust archive can introduce host-adapter references after the static
-# runtime archive was scanned. Pull their translation unit in on the first
-# scan, including for consumers that only call Rust map functions.
-if(APPLE)
-  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,_bpftime_host_tls")
-else()
-  target_link_options(${PROJECT_NAME} INTERFACE "LINKER:-u,bpftime_host_tls")
-endif()
-
-
-# Attach backends register through bpftime_attach_ops, so the
-# core links no concrete backend and sets no backend-availability macro.
-
+target_link_libraries(${PROJECT_NAME} INTERFACE bpftime_rust_core bpftime_vm)
 if(UNIX AND NOT APPLE)
-  target_link_libraries(${PROJECT_NAME} PUBLIC ${CMAKE_DL_LIBS})
+  target_link_libraries(${PROJECT_NAME} INTERFACE ${CMAKE_DL_LIBS})
   # glibc before 2.34 keeps shm_open/shm_unlink (used by the shared-memory
   # runtime) in librt; newer glibc and Darwin libSystem export them from libc.
-  target_link_libraries(${PROJECT_NAME} PUBLIC rt)
+  target_link_libraries(${PROJECT_NAME} INTERFACE rt)
 endif()
 
-
-if(${ENABLE_EBPF_VERIFIER})
-  target_include_directories(${PROJECT_NAME} PRIVATE ${BPFTIME_VERIFIER_INCLUDE})
-  target_link_libraries(${PROJECT_NAME} PRIVATE bpftime-verifier)
-  add_dependencies(${PROJECT_NAME} bpftime-verifier)
-  target_compile_definitions(${PROJECT_NAME} PRIVATE ENABLE_EBPF_VERIFIER ENABLE_BPFTIME_VERIFIER)
-endif()
-
-message(DEBUG "Found the following sources: ${sources}")
-
-message(DEBUG "Found the following headers: ${headers}")
-
-# set the -static flag for static linking
-if(NOT BPFTIME_ENABLE_ASAN)
-  # set the -static flag for static linking
-  # set_target_properties(${test_name}_Tests PROPERTIES LINK_FLAGS "-static")
-  # need on qemu-user
-endif()
-
-message(STATUS "Added all header and implementation files.\n")
-
-#
-# Set the project standard and warnings
-#
-set_project_warnings(runtime)
-
-message(DEBUG "Applied compiler warnings. Using standard ${CMAKE_CXX_STANDARD}.")
 
 if(APPLE)
   find_library(COCOA_LIBRARY Cocoa)
@@ -195,7 +83,7 @@ if(APPLE)
   # Darwin header. Provide them via the cross-platform compat shim; placed first
   # so "linux/bpf.h" resolves here instead of failing on Apple. Linux builds do
   # not add this path and keep using the genuine kernel header.
-  target_include_directories(${PROJECT_NAME} BEFORE PUBLIC
+  target_include_directories(${PROJECT_NAME} BEFORE INTERFACE
 			     ${CMAKE_CURRENT_SOURCE_DIR}/compat/darwin/include)
 endif()
 
@@ -213,19 +101,8 @@ set(RUNTIME_INCLUDE_DIRS
 # The core runtime links no libbpf; the kernel-user map library in
 # attach/kernel_user_map_impl is the only component that does.
 list(APPEND RUNTIME_LINK_LIBS -lz)
-target_link_libraries(${PROJECT_NAME} PUBLIC ${RUNTIME_LINK_LIBS})
-target_include_directories(${PROJECT_NAME} PUBLIC ${RUNTIME_INCLUDE_DIRS})
-
-# Lookup and helper paths run while libc may hold the allocator lock, so a
-# general-dynamic TLS access that reaches __tls_get_addr can re-enter malloc and
-# hang. The agent already places its PT_TLS segment in static TLS (its
-# attach-time variables are initial-exec), so compiling the runtime the same
-# way only removes __tls_get_addr calls and adds no static TLS.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
-  target_compile_options(${PROJECT_NAME} PRIVATE -ftls-model=initial-exec)
-endif()
-
-message(DEBUG "Successfully added all dependencies and linked against them.")
+target_link_libraries(${PROJECT_NAME} INTERFACE ${RUNTIME_LINK_LIBS})
+target_include_directories(${PROJECT_NAME} INTERFACE ${RUNTIME_INCLUDE_DIRS})
 
 set(BPFTIME_RUNTIME_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -239,6 +116,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 
 if(${TEST_LCOV})
-  target_compile_options(${PROJECT_NAME} PUBLIC -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
-  target_link_options(${PROJECT_NAME} PUBLIC -fprofile-arcs)
+  target_compile_options(${PROJECT_NAME} INTERFACE -fprofile-arcs -ftest-coverage -fprofile-update=atomic)
+  target_link_options(${PROJECT_NAME} INTERFACE -fprofile-arcs)
 endif()

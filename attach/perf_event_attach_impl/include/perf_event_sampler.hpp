@@ -10,9 +10,15 @@
 #include "bpftime_config.hpp"
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
-#include "handler/link_handler.hpp"
-#include "handler/perf_event_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "raw_syscall.hpp"
 
 #include <algorithm>
@@ -48,20 +54,19 @@ namespace bpftime
 
 class software_perf_event_sampler {
     public:
-	bpf_attach_ctx &attach_ctx() noexcept { return ctx_; }
+	bpftime_attach_ctx *attach_ctx() noexcept {return ctx_.get();}
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	~software_perf_event_sampler()
 	{
 		if (bpftime_global_shm_is_initialized()) {
-			if (auto *r = shm_holder.global_shared_memory
-					      .get_async_tail_call_ring()) {
-				const auto enq = r->enqueued.load(std::memory_order_relaxed);
-				const auto fb = r->sync_fallbacks.load(std::memory_order_relaxed);
-				const auto dead = r->dead_skipped.load(std::memory_order_relaxed);
+			if (auto *r = bpftime_async_ring()) {
+				const auto enq = std::atomic_ref(r->enqueued).load(std::memory_order_relaxed);
+				const auto fb = std::atomic_ref(r->sync_fallbacks).load(std::memory_order_relaxed);
+				const auto dead = std::atomic_ref(r->dead_skipped).load(std::memory_order_relaxed);
 				if (enq || fb || dead)
 					SPDLOG_INFO("Async exec summary: enqueued={}, consumed={}, sync_fallbacks={}, dead_skipped={}",
-						    enq, r->consumed.load(std::memory_order_relaxed), fb, dead);
+						    enq, std::atomic_ref(r->consumed).load(std::memory_order_relaxed), fb, dead);
 			}
 		}
 		close_all();
@@ -70,7 +75,7 @@ class software_perf_event_sampler {
 	size_t drain_async_tail_calls()
 	{
 		if (!bpftime_global_shm_is_initialized() ||
-		    !shm_holder.global_shared_memory.has_async_tail_call_ring())
+		    !bpftime_async_ring())
 			return 0;
 		if (busy_.test_and_set(std::memory_order_acquire))
 			return 0;
@@ -95,10 +100,6 @@ class software_perf_event_sampler {
 		has_polled_ = true;
 		last_poll_ = now;
 
-		const auto *mgr = shm_holder.global_shared_memory.get_manager();
-		if (!mgr)
-			return;
-
 		struct active_spec {
 			int prog_id;
 			int64_t config;
@@ -107,29 +108,22 @@ class software_perf_event_sampler {
 			bool is_freq;
 		};
 		std::vector<active_spec> specs;
-		for (size_t i = 0; i < mgr->size(); ++i) {
-			if (!mgr->is_allocated(i))
-				continue;
-			const auto *link = std::get_if<bpf_link_handler>(&mgr->get_handler(i));
-			if (!link || link->attach_target_id < 0 ||
-			    static_cast<size_t>(link->attach_target_id) >= mgr->size() ||
-			    !mgr->is_allocated(link->attach_target_id))
-				continue;
-			const auto *pe = std::get_if<bpf_perf_event_handler>(&mgr->get_handler(link->attach_target_id));
-			if (!pe || !pe->is_enabled() ||
-			    pe->type != static_cast<int>(bpf_event_type::PERF_TYPE_SOFTWARE))
-				continue;
-			const auto *sw_raw = pe->try_get_software_perf_data();
+		for(int i=bpftime_next_live(0);i>=0;i=bpftime_next_live(i+1)){
+			auto *link=bpftime_handler(i,2);
+			if(!link)continue;
+			auto *pe=bpftime_handler(link->id,4);
+			if(!pe||!__atomic_load_n(&pe->enabled,__ATOMIC_ACQUIRE))continue;
+			const auto *sw_raw=bpftime_perf_data(link->id);
 			if (!sw_raw)
 				continue;
 			const auto &sw = *sw_raw;
 			if (sw.config != PERF_COUNT_SW_CPU_CLOCK && sw.config != PERF_COUNT_SW_TASK_CLOCK)
 				continue;
 			if (std::none_of(specs.begin(), specs.end(), [&](const active_spec &s) {
-				    return s.prog_id == link->prog_id && s.config == sw.config &&
+				    return s.prog_id == link->ty && s.config == sw.config &&
 					   s.target_pid == sw.target_pid;
 			    })) {
-				specs.push_back({ link->prog_id, sw.config, sw.target_pid,
+				specs.push_back({ link->ty, sw.config, sw.target_pid,
 						  sw.sample_period_or_freq, sw.is_freq });
 			}
 		}
@@ -141,7 +135,7 @@ class software_perf_event_sampler {
 		if (!has_reconciled_ || now - last_reconcile_ >= std::chrono::milliseconds(500)) {
 			has_reconciled_ = true;
 			last_reconcile_ = now;
-			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+			(void)bpftime_ctx_run(ctx_.get(),2,-1);
 			reconcile_threads(specs);
 		}
 		drain_samples();
@@ -602,8 +596,7 @@ class software_perf_event_sampler {
 				collect_proc_tids(spec.target_pid, pid_tids);
 			} else {
 				std::unordered_set<int> pids;
-				shm_holder.global_shared_memory.iterate_all_pids_in_alive_agent_set(
-					[&](int pid) { if (pid > 0 && pid != self_pid) pids.insert(pid); });
+				if(auto *slots=bpftime_pid_slots(false))for(int i=0;i<1024;i++){int pid=__atomic_load_n(slots+i,__ATOMIC_ACQUIRE);if(pid>0&&pid!=self_pid)pids.insert(pid);}
 				collect_same_uid_pids(self_pid, pids);
 				for (int pid : pids) {
 					live_pids.insert(pid);
@@ -769,9 +762,7 @@ class software_perf_event_sampler {
 				    end)
 					agent_pids[agent_pid_count++] = pid;
 			};
-			shm_holder.global_shared_memory
-				.iterate_all_pids_in_alive_agent_set(
-					record_agent);
+			if(auto *slots=bpftime_pid_slots(false))for(int i=0;i<1024;i++)record_agent(__atomic_load_n(slots+i,__ATOMIC_ACQUIRE));
 			// Preserve each surviving target's schedule from the
 			// previous table before it is overwritten, so
 			// mixed-rate due times survive a reconcile. The table
@@ -895,10 +886,10 @@ class software_perf_event_sampler {
 			}
 		}
 
-		bpftime_prog *prog = ctx_.find_instantiated_prog(e.prog_id);
+		auto *prog = bpftime_program(ctx_.get(),e.prog_id);
 		if (!prog) {
-			(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
-			if (!(prog = ctx_.find_instantiated_prog(e.prog_id)))
+			(void)bpftime_ctx_run(ctx_.get(),2,-1);
+			if (!(prog = bpftime_program(ctx_.get(),e.prog_id)))
 				return;
 		}
 
@@ -912,11 +903,11 @@ class software_perf_event_sampler {
 		perf_sample_override ov{ pid, tid, fsbase, user_sp, stack_ptr, dyn_size,
 					 e.comm[0] ? e.comm : nullptr,
 					 e.has_monotonic_time ? sample_time : 0 };
-		const auto *prev_ov = current_perf_sample_override;
-		current_perf_sample_override = &ov;
+		const auto *prev_ov = bpftime_tls_state()->sample;
+		bpftime_tls_state()->sample = &ov;
 		uint64_t ret = 0;
-		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
-		current_perf_sample_override = prev_ov;
+		(void)bpftime_rs_exec(prog,&ctx, sizeof(ctx),&ret,false,nullptr);
+		bpftime_tls_state()->sample = prev_ov;
 	}
 
 	// Emit one wall-clock sample. The caller guarantees the target is due;
@@ -958,11 +949,10 @@ class software_perf_event_sampler {
 			}
 		}
 
-		bpftime_prog *prog = ctx_.find_instantiated_prog(t.prog_id);
+		auto *prog = bpftime_program(ctx_.get(),t.prog_id);
 		if (!prog) {
-			(void)ctx_.instantiate_progs_from_handlers(
-				bpftime_get_runtime_config());
-			if (!(prog = ctx_.find_instantiated_prog(t.prog_id)))
+			(void)bpftime_ctx_run(ctx_.get(),2,-1);
+			if (!(prog = bpftime_program(ctx_.get(),t.prog_id)))
 				return;
 		}
 
@@ -992,11 +982,11 @@ class software_perf_event_sampler {
 			t.pid, t.tid, resolve_thread_tls(t.pid, t.tid),
 			user_sp, stack_ptr, stack_len, comm_ptr, now_ns
 		};
-		const auto *prev_ov = current_perf_sample_override;
-		current_perf_sample_override = &ov;
+		const auto *prev_ov = bpftime_tls_state()->sample;
+		bpftime_tls_state()->sample = &ov;
 		uint64_t ret = 0;
-		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
-		current_perf_sample_override = prev_ov;
+		(void)bpftime_rs_exec(prog,&ctx, sizeof(ctx),&ret,false,nullptr);
+		bpftime_tls_state()->sample = prev_ov;
 	}
 
 	void sample_wall_clock_threads()
@@ -1053,39 +1043,40 @@ class software_perf_event_sampler {
 
 	size_t drain_async_tail_calls_locked() noexcept
 	{
-		auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+		auto *ring = bpftime_async_ring();
 		if (!ring)
 			return 0;
 		size_t drained = 0;
 		for (uint32_t i = 0; i < ring->capacity; ++i) {
 			const uint32_t idx = (atc_cursor_++) & ring->mask;
-			auto &slot = ring->slots[idx];
+			auto *entry=bpftime_async_slot(idx);
+			auto &slot=entry->frame;
 			if (slot.ready.load(std::memory_order_acquire) == 0 ||
-			    !slot.lock.try_lock())
+			    !bpftime_shm_lock_try_acquire(&entry->lock))
 				continue;
 			if (slot.ready.load(std::memory_order_acquire) == 0) {
-				slot.lock.unlock();
+				bpftime_shm_lock_release(&entry->lock);
 				continue;
 			}
 			if (slot.executing != 0) {
 				slot.executing = 0;
 				slot.ready.store(0, std::memory_order_release);
-				slot.lock.unlock();
-				ring->dead_skipped.fetch_add(1, std::memory_order_relaxed);
+				bpftime_shm_lock_release(&entry->lock);
+				std::atomic_ref(ring->dead_skipped).fetch_add(1, std::memory_order_relaxed);
 				continue;
 			}
 			slot.executing = 1;
-			bpftime_prog *prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+			auto *prog = bpftime_program(ctx_.get(),slot.target_prog_fd);
 			if (!prog) {
-				(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
-				prog = ctx_.find_instantiated_prog(slot.target_prog_fd);
+				(void)bpftime_ctx_run(ctx_.get(),2,-1);
+				prog = bpftime_program(ctx_.get(),slot.target_prog_fd);
 			}
 			if (prog && slot.ctx_len > 0) {
-				uint8_t ctx_copy[bpftime_async_tail_call_ring::MAX_CTX_BYTES];
+				uint8_t ctx_copy[sizeof(slot.ctx_buf)];
 				std::memcpy(ctx_copy, slot.ctx_buf, slot.ctx_len);
 				perf_sample_override ov{
 					slot.pid, slot.tid, slot.fsbase, slot.stack_rsp,
-					slot.stack_len ? ring->stack_buf(idx) : nullptr,
+					slot.stack_len ? bpftime_async_stack(idx) : nullptr,
 					slot.stack_len, slot.comm[0] ? slot.comm : nullptr,
 					slot.ktime_ns, slot.has_cookie != 0,
 					slot.attach_cookie, slot.func_ip
@@ -1093,21 +1084,21 @@ class software_perf_event_sampler {
 				struct ov_guard_t {
 					const perf_sample_override *prev;
 					explicit ov_guard_t(const perf_sample_override *c) noexcept
-						: prev(current_perf_sample_override)
-					{ current_perf_sample_override = c; }
-					~ov_guard_t() noexcept { current_perf_sample_override = prev; }
+						: prev(bpftime_tls_state()->sample)
+					{ bpftime_tls_state()->sample = c; }
+					~ov_guard_t() noexcept { bpftime_tls_state()->sample = prev; }
 				} ov_guard(&ov);
 				scoped_async_vcpu_override vcpu_guard(
 					slot.tail_call_depth > 0 ?
 						static_cast<int>(ring->real_ncpu + idx) : -1);
 				scoped_async_tail_call_depth depth_guard(slot.tail_call_depth);
 				uint64_t ret = 0;
-				(void)prog->bpftime_prog_exec(ctx_copy, slot.ctx_len, &ret);
+				(void)bpftime_rs_exec(prog,ctx_copy, slot.ctx_len,&ret,false,nullptr);
 			}
 			slot.executing = 0;
 			slot.ready.store(0, std::memory_order_release);
-			slot.lock.unlock();
-			ring->consumed.fetch_add(1, std::memory_order_relaxed);
+			bpftime_shm_lock_release(&entry->lock);
+			std::atomic_ref(ring->consumed).fetch_add(1, std::memory_order_relaxed);
 			++drained;
 		}
 		return drained;
@@ -1156,7 +1147,7 @@ class software_perf_event_sampler {
 	}
 
 	std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
-	bpf_attach_ctx ctx_;
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx_{bpftime_attach_ctx_create(),bpftime_ctx_destroy};
 	std::vector<perf_tid_entry> entries_;
 	std::vector<uint8_t> scratch_;
 	std::unordered_map<int, tid_activity> tid_activity_;
@@ -1179,7 +1170,7 @@ class software_perf_event_sampler {
 	size_t drain_async_tail_calls() { return 0; }
 
     private:
-	bpf_attach_ctx ctx_;
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx_{bpftime_attach_ctx_create(),bpftime_ctx_destroy};
 #endif
 };
 
