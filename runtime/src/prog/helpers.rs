@@ -71,6 +71,25 @@ pub(crate) mod algorithms {
 
     pub const EFAULT: i64 = 14;
 
+    // The rootless symbol table reserves 128 bytes at each function.
+    pub const FSBASE: usize = 0xffff_ffff_8120_0700;
+    pub const TLS_SET: usize = 0xffff_ffff_8120_0800;
+    pub const STUB_SIZE: usize = 128;
+
+    pub fn tp_stub(addr: usize, offset: u32) -> Option<(usize, [u8; 8])> {
+        if addr.wrapping_sub(FSBASE) < STUB_SIZE {
+            // mov %rsi, disp32(%rdi)
+            let [a, b, c, d] = offset.to_le_bytes();
+            Some((addr - FSBASE, [0x48, 0x89, 0xb7, a, b, c, d, 0]))
+        } else if addr.wrapping_sub(TLS_SET) < STUB_SIZE && offset & !0x7ff8 == 0 {
+            // ldr x0, [x0, #imm12 * 8]
+            let insn = 0xf940_0000_u64 | ((offset as u64 / 8) << 10);
+            Some((addr - TLS_SET, insn.to_le_bytes()))
+        } else {
+            None
+        }
+    }
+
     // Stack walks repeatedly read adjacent words. Only the current outer
     // callback (including nested tail calls) may reuse this snapshot. Stores
     // outside probe_write_user need not be visible until the next event.
@@ -534,7 +553,6 @@ impl crate::ffi::StackBounds {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
     addr >= base && size <= len && addr - base <= len - size
 }

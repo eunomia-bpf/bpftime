@@ -56,7 +56,7 @@ struct Hooks {
     next: unsafe extern "C" fn(i32, Ptr, Key, *mut u8) -> i32,
     output: unsafe extern "C" fn(Ptr, Key, usize) -> i64,
     run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    layout: unsafe extern "C" fn(*mut usize, *mut i64, *mut i64, *mut i64) -> bool,
+    layout: unsafe extern "C" fn(*mut i64, *mut i64, *mut i64, *mut i64) -> bool,
 }
 
 #[cfg(not(test))]
