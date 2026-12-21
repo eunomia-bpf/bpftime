@@ -84,10 +84,14 @@ static int trigger_startup(void)
 }
 static int trigger_startup_ok(void)
 {
+	// The first successful open includes the console capability probe.
+	errno = EDOM;
 	int fd = open("/dev/null", O_RDONLY, 0);
 	if (fd < 0)
 		return 101;
-	close(fd);
+	int open_errno = errno;
+	if (close(fd) != 0 || open_errno != EDOM || errno != EDOM)
+		return 106;
 	return (getenv("BPFTIME_USED") == NULL || !global_shm_exists()) ? 102 :
 									  0;
 }

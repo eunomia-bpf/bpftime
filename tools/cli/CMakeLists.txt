@@ -55,7 +55,7 @@ if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_
 endif()
 
 target_include_directories(bpftime-cli-cpp PRIVATE ${FRIDA_CORE_INSTALL_DIR} ${SPDLOG_INCLUDE} ${argparse_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/../../agent ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/include ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/vm-core/include)
-target_link_libraries(bpftime-cli-cpp PRIVATE argparse spdlog::spdlog bpftime_vm_compat runtime)
+target_link_libraries(bpftime-cli-cpp PRIVATE argparse spdlog::spdlog bpftime_vm_compat syscall_rs runtime bpftime_perf_event_attach_impl)
 set_property(TARGET bpftime-cli-cpp PROPERTY CXX_STANDARD 20)
 
 target_compile_definitions(bpftime-cli-cpp PRIVATE _GNU_SOURCE)

@@ -65,6 +65,16 @@ fn mapping(line: &[u8], wanted: Range, out: &mut [u8]) -> Option<File> {
     (name.starts_with(b"/") && !name.ends_with(b" (deleted)")).then_some(File { dev, ino })
 }
 
+// Move an incomplete line without a panicking slice range.
+pub(super) fn keep_tail(data: &mut [u8], offset: usize) -> Option<usize> {
+    let len = data.len().checked_sub(offset)?;
+    for i in 0..len {
+        let byte = *data.get(i + offset)?;
+        *data.get_mut(i)? = byte;
+    }
+    Some(len)
+}
+
 pub fn scan(wanted: Range, out: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i64) -> Option<File> {
     let mut buf = [0; 8192];
     let (mut used, mut dropping) = (0, false);
@@ -78,21 +88,17 @@ pub fn scan(wanted: Range, out: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i6
         }
         let data = buf.get_mut(..used)?;
         let mut offset = 0;
-        for line in data.split_inclusive(|&b| b == b'\n') {
-            let Some(text) = line.strip_suffix(b"\n") else {
-                break;
-            };
+        while let Some(len) = data.get(offset..)?.iter().position(|&b| b == b'\n') {
+            let text = data.get(offset..offset + len)?;
             if !dropping {
                 if let Some(file) = mapping(text, wanted, out) {
                     return Some(file);
                 }
             }
             dropping = false;
-            offset += line.len();
+            offset += len + 1;
         }
-        data.get(offset..)?;
-        data.copy_within(offset.., 0);
-        used -= offset;
+        used = keep_tail(data, offset)?;
         if used == buf.len() {
             dropping = true;
             used = 0;

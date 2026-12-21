@@ -1,5 +1,5 @@
 [package]
-name = "bpftime_syscall_server"
+name = "bpftime_syscall_server_rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -13,3 +13,8 @@ lto = true
 
 [profile.dev]
 panic = "abort"
+
+[features]
+default = ["preload"]
+preload = ["notifier"]
+notifier = []
