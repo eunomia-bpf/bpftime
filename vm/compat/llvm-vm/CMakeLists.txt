@@ -6,7 +6,7 @@ endif()
 
 add_library(bpftime_llvm_vm STATIC compat_llvm.cpp)
 target_include_directories(bpftime_llvm_vm PRIVATE ../../vm-core/include)
-target_link_libraries(bpftime_llvm_vm PUBLIC bpftime_vm_compat llvmbpf_vm)
+target_link_libraries(bpftime_llvm_vm PUBLIC bpftime_vm_compat llvmbpf_vm PRIVATE spdlog::spdlog)
 if(NOT MSVC)
   target_compile_options(bpftime_llvm_vm PRIVATE -fno-exceptions)
 endif()
