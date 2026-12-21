@@ -3,7 +3,7 @@ set(release "${dir}/${rust_triple}/release")
 function(cli_build output action)
   add_custom_command(OUTPUT "${output}"
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${env}
-      "${CARGO_EXECUTABLE}" ${action} ${cargo_options} --release
+      ${CARGO_EXECUTABLE} ${action} ${cargo_options} --release
       --target-dir "${dir}" ${ARGN}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS Cargo.toml ${rust_workspace} ${inputs} VERBATIM)
