@@ -67,26 +67,36 @@ fn decode(path: &mut [u8]) -> Option<&CStr> {
 // A full window can end in the pathname. Keep the parsed header and
 // stream the remaining chunks into the caller's buffer. Range and offset
 // queries only need extra space for a line larger than the window.
-fn scan(mut out: Option<&mut Path>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bool) {
+fn scan(mut out: Option<(u64, u64, &mut Path)>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bool) {
     let mut large = LongPath(core::ptr::null_mut());
     let mut pending = None;
     let mut used = 0;
     read_maps::<512>(|chunk| {
         let complete = chunk.last() == Some(&b'\n');
-        let (v, bytes) = if let Some(v) = pending.take() {
+        let (v, bytes) = if let Some(v) = pending.as_mut() {
             (v, chunk)
         } else {
-            used = 0;
             let Some((v, path)) = parse(chunk) else {
                 return false;
             };
             if complete && out.is_none() {
                 return visit(&v, path);
             }
-            (v, path)
+            used = 0;
+            (pending.insert(v), path)
         };
-        let Some(buf) = out.as_deref_mut().or_else(|| large.get()) else {
-            return true;
+        let buf = if let Some((lo, hi, buf)) = &mut out {
+            // Consume all continuations, but only copy the requested mapping.
+            if v.hi <= *lo || v.lo >= *hi {
+                if complete {
+                    pending = None;
+                }
+                return false;
+            }
+            &mut **buf
+        } else {
+            let Some(buf) = large.get() else { return true };
+            buf
         };
         let end = used + bytes.len();
         if let Some(dst) = buf.get_mut(used..end) {
@@ -94,19 +104,17 @@ fn scan(mut out: Option<&mut Path>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bo
         }
         used = end;
         if !complete {
-            pending = Some(v);
             return false;
         }
-        buf.get_mut(..used).is_some_and(|path| visit(&v, path))
+        let stop = buf.get_mut(..used).is_some_and(|path| visit(v, path));
+        pending = None;
+        stop
     })
 }
 
 pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
     let mut found = false;
-    scan(Some(out), |v, path| {
-        if v.hi <= lo || v.lo >= hi {
-            return false;
-        }
+    scan(Some((lo, hi, out)), |v, path| {
         if let Some([ino, major, minor]) = decode(path).and_then(id) {
             found = v.id == [ino, major, minor] || v.id == [0, major, minor];
         }

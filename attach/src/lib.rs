@@ -122,7 +122,9 @@ fn lines<const N: usize>(
             used = 0;
         } else if start <= end && end <= buf.len() {
             used = end - start;
-            buf.copy_within(start..end, 0);
+            if start != 0 && used != 0 {
+                buf.copy_within(start..end, 0);
+            }
         }
     }
 }

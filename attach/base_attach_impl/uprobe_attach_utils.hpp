@@ -16,18 +16,17 @@ namespace bpftime::attach
 inline std::optional<std::string>
 resolve_mapped_module_path(std::string_view name)
 {
-	std::string input(name);
 #ifdef __linux__
-	if (!name.starts_with("/proc/") || name.size() >= PATH_MAX)
-		return input;
-	// Parsing finishes before the resolver writes the mapped pathname.
-	input.resize(PATH_MAX);
-	if (!bpftime_uprobe_path(input.c_str(), input.data()))
-		return std::nullopt;
-	input.resize(std::char_traits<char>::length(input.c_str()));
-	return input;
-#else
-	return input;
+	if (name.starts_with("/proc/") && name.size() < PATH_MAX) {
+		// Parse and resolve in the same allocation, even for long names.
+		std::string path(PATH_MAX, '\0');
+		name.copy(path.data(), name.size());
+		if (!bpftime_uprobe_path(path.c_str(), path.data()))
+			return std::nullopt;
+		path.resize(std::char_traits<char>::length(path.c_str()));
+		return path;
+	}
 #endif
+	return std::string(name);
 }
 } // namespace bpftime::attach
