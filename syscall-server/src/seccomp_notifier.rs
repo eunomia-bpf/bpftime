@@ -5,21 +5,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 use rootless_map_files::Resolution;
 
 const TGKILL: i64 = if X86 { 234 } else { 131 };
-const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
-const MMAP: i64 = if X86 { 9 } else { 222 };
-const MUNMAP: i64 = if X86 { 11 } else { 215 };
-const DUP3: i64 = if X86 { 292 } else { 24 };
-const EPOLL_CREATE1: i64 = if X86 { 291 } else { 20 };
-const EPOLL_CTL: i64 = if X86 { 233 } else { 21 };
-const PRLIMIT64: i64 = if X86 { 302 } else { 261 };
-const SETRLIMIT: i64 = if X86 { 160 } else { 164 };
 const PRCTL: i64 = if X86 { 157 } else { 167 };
 const SECCOMP: i64 = if X86 { 317 } else { 277 };
-const BPF: i64 = if X86 { 321 } else { 280 };
 const STATFS: i64 = if X86 { 137 } else { 43 };
-const ACCESS: i64 = if X86 { 269 } else { 48 };
-const ACCESS2: i64 = 439;
-const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };
 const CONTINUE: u32 = 1;
 const RECV: i64 = 0xc0502100;
 const SEND: i64 = 0xc0182101;
@@ -45,10 +33,7 @@ struct Response {
 const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24);
 #[export_name = "bpftime_seccomp_listener"]
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
-const UNLOCKED: u32 = 0;
-const LOCKED: u32 = 1;
-const CONTENDED: u32 = 2;
-static DISPATCH: AtomicU32 = AtomicU32::new(UNLOCKED);
+static DISPATCH: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" {
     fn pthread_create(
         tid: *mut usize,
@@ -130,23 +115,12 @@ unsafe fn dispatch(nr: i64, args: [i64; 6]) -> i64 {
         return rc;
     }
     // Never hold the dispatch lock across an epoll wait.
-    let wait = nr == EPOLL_PWAIT || (X86 && nr == 232);
-    if !wait
-        && DISPATCH
-            .compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed)
-            .is_err()
-    {
-        // Keep CONTENDED when acquiring on the slow path so each owner
-        // wakes the next sleeper, even if a new worker acquired first.
-        while DISPATCH.swap(CONTENDED, Acquire) != UNLOCKED {
-            wait_word(DISPATCH.as_ptr(), CONTENDED);
-        }
+    let call = || bpftime_syscall_server__dispatch_raw_syscall(nr, a, b, c, d, e, f, 0, 0, 0);
+    if nr == EPOLL_PWAIT || (X86 && nr == 232) {
+        call()
+    } else {
+        with_lock(&DISPATCH, call)
     }
-    let rc = bpftime_syscall_server__dispatch_raw_syscall(nr, a, b, c, d, e, f, 0, 0, 0);
-    if !wait && DISPATCH.swap(UNLOCKED, Release) == CONTENDED {
-        wake_word(DISPATCH.as_ptr(), 1);
-    }
-    rc
 }
 unsafe fn send(fd: i64, mut resp: Response) {
     loop {

@@ -131,6 +131,26 @@ pub fn claim_live(table: &[AtomicU32], fd: i32) -> bool {
     transition(table, fd, SLOT_LIVE, SLOT_BUSY).is_some()
 }
 
+/// Keep the old payload intact and exclude reset until the host decides
+/// whether to replace the descriptor. BUSY cannot be cancelled.
+pub fn replace(table: &[AtomicU32], fd: i32, apply: impl FnOnce(bool) -> i32) -> i32 {
+    if fd as usize >= table.len() {
+        return -ENOSPC as i32;
+    }
+    let live = claim_live(table, fd);
+    if !live && transition(table, fd, SLOT_FREE, SLOT_BUSY).is_none() {
+        return -crate::sys::EBUSY as i32;
+    }
+    let rc = apply(live);
+    let state = if rc >= 0 || live {
+        SLOT_LIVE
+    } else {
+        SLOT_FREE
+    };
+    transition(table, fd, SLOT_BUSY, state);
+    rc
+}
+
 pub fn prepare(table: &[AtomicU32], fd: i32, replacing: bool) -> u32 {
     let from = if replacing { SLOT_BUSY } else { SLOT_FREE };
     transition(table, fd, from, SLOT_PREPARING).unwrap_or(0)

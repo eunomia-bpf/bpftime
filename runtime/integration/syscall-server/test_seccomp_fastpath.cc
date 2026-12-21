@@ -20,7 +20,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include "shm_allocation_test_paths.hpp"
-#include "test_fixtures.hpp"
+#include "test_fixtures.hh"
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <cstdio>

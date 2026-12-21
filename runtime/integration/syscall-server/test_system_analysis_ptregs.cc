@@ -14,8 +14,8 @@
 
 #if defined(__linux__)
 #include "bpftime_shm.hpp"
-#include "syscall_context.hpp"
-#include "test_fixtures.hpp"
+#include "syscall_context.hh"
+#include "test_fixtures.hh"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +25,6 @@
 
 namespace
 {
-// Mirrors the private layout in syscall_context.cpp.
 struct system_analysis_compat_value {
 	uint64_t address;
 	uint32_t pid;

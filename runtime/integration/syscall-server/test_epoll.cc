@@ -4,9 +4,9 @@
 
 #if __linux__
 #include "bpftime_shm.hpp"
-#include "local_epoll.hpp"
-#include "test_fixtures.hpp"
-#include "syscall_context.hpp"
+#include "local_epoll.h"
+#include "test_fixtures.hh"
+#include "syscall_context.hh"
 #include <array>
 #include <csignal>
 #include <cerrno>

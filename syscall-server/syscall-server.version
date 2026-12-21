@@ -1,4 +1,12 @@
 {
-    global: bpftime_syscall_server_main; __libc_start_main; epoll_wait; epoll_ctl; epoll_create1; ioctl; mmap64; mmap; close; syscall; munmap; open; open64; openat; openat64; fopen; fopen64; _IO_new_fopen; bpftime_syscall_server__poll_gpu_ringbuf_map; bpftime_syscall_server__dispatch_raw_syscall;
+    global:
+        bpftime_syscall_server_main; __libc_start_main;
+        bpftime_syscall_server__poll_gpu_ringbuf_map;
+        bpftime_syscall_server__dispatch_raw_syscall;
+        syscall; bpf; perf_event_open; ioctl; prctl; socket;
+        epoll_wait; epoll_ctl; epoll_create; epoll_create1;
+        mmap64; mmap; munmap; close; dup; dup2; dup3; fcntl; fcntl64;
+        open; open64; openat; openat64; fopen; fopen64; _IO_new_fopen;
+        read; write; fstat; stat;
     local: *;
 };

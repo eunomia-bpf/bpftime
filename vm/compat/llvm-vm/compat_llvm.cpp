@@ -46,7 +46,8 @@ static_assert(offsetof(llvm_ops, compile) == 6 * sizeof(resolver));
 static_assert(offsetof(llvm_ops, set_lddw) == 7 * sizeof(resolver));
 static_assert(offsetof(llvm_ops, load_aot) == 8 * sizeof(resolver));
 
-extern "C" const llvm_ops *register_llvm_vm_factory()
+extern "C" __attribute__((visibility("default"))) const llvm_ops *
+register_llvm_vm_factory()
 {
 	static constexpr llvm_ops ops = {
 		[]() { return new (std::nothrow) VM; },

@@ -12,7 +12,7 @@
 //      expected to fail with EPERM, and the helper must still resolve, open
 //      and read the backing file with no extra capability.
 
-#include "../rootless_map_files.hpp"
+#include "rootless_map_files.hh"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cerrno>

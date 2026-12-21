@@ -11,12 +11,11 @@
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"
 #if defined(__x86_64__) || defined(__aarch64__)
-#include "synthetic_kallsyms.hpp"
+#include "synthetic_kallsyms.hh"
 #endif
-#include "syscall_context.hpp"
-#include "syscall_server_utils.hpp"
-#include "seccomp_bpf_compat.hpp"
-#include "test_fixtures.hpp"
+#include "syscall_context.hh"
+#include "syscall_server_utils.hh"
+#include "test_fixtures.hh"
 #include "log_output.h"
 #include <cstddef>
 #include <cstring>
@@ -24,7 +23,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/bpf.h>
-#include <linux/filter.h>
+#include "filter.h"
 #include <linux/perf_event.h>
 #include <linux/seccomp.h>
 #include <linux/stat.h>

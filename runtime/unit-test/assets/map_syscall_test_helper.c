@@ -13,7 +13,10 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/perf_event.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -730,7 +733,6 @@ static int check_map_in_map_dup_close(void)
 	    map_update(outer, &outer_key, &inner, BPF_ANY) != 0)
 		return 3;
 	close(inner);
-	/* glibc fcntl() is not interposed; libbpf-style raw syscall is. */
 	int alias = (int)syscall(__NR_fcntl, outer, F_DUPFD_CLOEXEC, 0);
 	if (alias < 0)
 		return 4;
@@ -745,11 +747,110 @@ static int check_map_in_map_dup_close(void)
 	return 0;
 }
 
+static int check_array_mmap(void)
+{
+	const int types[] = { BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_PERCPU_ARRAY,
+			      BPF_MAP_TYPE_PROG_ARRAY, BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+			      BPF_MAP_TYPE_ARRAY_OF_MAPS };
+	for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+		int fd = map_create(types[i], 4, 4, 1, 0);
+		if (fd < 0)
+			return 2;
+		void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (types[i] == BPF_MAP_TYPE_ARRAY) {
+			if (p == MAP_FAILED || munmap(p, 4096))
+				return 3;
+		} else if (p != MAP_FAILED || errno != EACCES) {
+			printf("unexpected_type=%d\n", types[i]);
+			return 4;
+		}
+		close(fd);
+	}
+	return 0;
+}
+
+struct first_update {
+	pthread_barrier_t *start;
+	int outer, inner, key, error;
+};
+
+static void *update_outer(void *arg)
+{
+	struct first_update *u = arg;
+	pthread_barrier_wait(u->start);
+	if (map_update(u->outer, &u->key, &u->inner, BPF_ANY))
+		u->error = errno;
+	return NULL;
+}
+
+static int check_first_updates(void)
+{
+	enum { count = 8 };
+	pthread_barrier_t start;
+	pthread_t threads[count];
+	struct first_update updates[count];
+	int owned[count], busy = 0;
+	int inner = map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0);
+	int outer = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, count, 0);
+	if (inner < 0 || outer < 0 || pthread_barrier_init(&start, NULL, count))
+		return 2;
+	for (int i = 0; i < count; ++i) {
+		updates[i] = (struct first_update){ &start, outer, inner, i, 0 };
+		if (pthread_create(&threads[i], NULL, update_outer, &updates[i]))
+			return 3;
+	}
+	for (int i = 0; i < count; ++i) {
+		if (pthread_join(threads[i], NULL))
+			return 4;
+		busy += updates[i].error == EBUSY;
+	}
+	pthread_barrier_destroy(&start);
+	printf("busy=%d\n", busy);
+	for (int i = 0; i < count; ++i) {
+		if (updates[i].error || map_lookup(outer, &i, &owned[i]) ||
+		    owned[i] == inner || fcntl(owned[i], F_GETFD) < 0)
+			return 5;
+	}
+	if (close(outer))
+		return 6;
+	for (int i = 0; i < count; ++i) {
+		if (fcntl(owned[i], F_GETFD) != -1 || errno != EBADF)
+			return 7;
+	}
+	return close(inner);
+}
+
+static int check_socket_owner(void)
+{
+	int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (sock < 0)
+		return 2;
+	/* An inherited process group may be outside our PID namespace. */
+	if (getpgrp() == 0 && setpgid(0, 0))
+		return 3;
+	const int owner = -getpgrp();
+	if (fcntl(sock, F_SETOWN, owner))
+		return 4;
+	errno = 0;
+	if (fcntl(sock, F_GETOWN) != owner || errno)
+		return 5;
+	errno = 0;
+	if (fcntl64(sock, F_GETOWN) != owner || errno)
+		return 6;
+	return close(sock);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 2) {
 		return 64;
 	}
+	if (strcmp(argv[1], "array-mmap") == 0)
+		return check_array_mmap();
+	if (strcmp(argv[1], "first-updates") == 0)
+		return check_first_updates();
+	if (strcmp(argv[1], "socket-owner") == 0)
+		return check_socket_owner();
 	if (strcmp(argv[1], "perf-set-bpf") == 0) {
 		return check_perf_set_bpf();
 	}

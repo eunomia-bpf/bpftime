@@ -3,7 +3,8 @@ use super::{CStr, Path, EINVAL};
 
 #[cfg(not(target_os = "macos"))]
 unsafe extern "C" {
-    #[link_name = "bpftime_perf_event_raw"]
+    #[cfg_attr(not(test), link_name = "bpftime_perf_event_raw")]
+    #[cfg_attr(test, link_name = "syscall")]
     pub(super) fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
 }
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
@@ -47,6 +48,97 @@ pub(super) fn wake_word(word: *mut u32, count: i32) {
     }
 }
 
+// Only the winner runs setup. A failed attempt allows a later call to retry,
+// but callers already waiting for it must observe the published result.
+#[cfg(any(test, all(feature = "context", target_os = "linux")))]
+pub(super) fn init_once(
+    state: &core::sync::atomic::AtomicI32,
+    recursive: impl FnOnce() -> bool,
+    setup: impl FnOnce() -> bool,
+) -> bool {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    let mut current = state.load(Acquire);
+    if current == 0 {
+        match state.compare_exchange(0, 1, AcqRel, Acquire) {
+            Ok(_) => {
+                let ready = setup();
+                state.store(if ready { 2 } else { 0 }, Release);
+                wake_word(state.as_ptr().cast(), i32::MAX);
+                return ready;
+            }
+            Err(observed) => current = observed,
+        }
+    }
+    // A recursive call from setup cannot wait on itself.
+    if current == 1 && recursive() {
+        return false;
+    }
+    while current == 1 {
+        wait_word(state.as_ptr().cast(), 1);
+        current = state.load(Acquire);
+    }
+    current == 2
+}
+
+#[test]
+fn concurrent_init_waits_for_setup() {
+    extern crate std;
+    use std::{
+        sync::{atomic::AtomicI32, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    for ready in [true, false] {
+        let state = AtomicI32::new(0);
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let setup = || {
+                let state = &state;
+                scope.spawn(move || {
+                    let contended = || {
+                        tx.send(None).unwrap();
+                        false
+                    };
+                    let result = init_once(state, contended, || panic!("duplicate setup"));
+                    tx.send(Some(result)).unwrap();
+                });
+                assert_eq!(rx.recv().unwrap(), None);
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                ready
+            };
+            assert_eq!(init_once(&state, || false, setup), ready);
+            assert_eq!(rx.recv().unwrap(), Some(ready));
+        });
+    }
+}
+
+// Process-local mutex. Preserve the contended state on the slow path
+// so each owner wakes another sleeper even if a new caller acquired first.
+#[cfg(all(target_os = "linux", any(feature = "context", feature = "notifier")))]
+pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    const UNLOCKED: u32 = 0;
+    const LOCKED: u32 = 1;
+    const CONTENDED: u32 = 2;
+    if word
+        .compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed)
+        .is_err()
+    {
+        while word.swap(CONTENDED, Acquire) != UNLOCKED {
+            wait_word(word.as_ptr(), CONTENDED);
+        }
+    }
+    let result = f();
+    if word.swap(UNLOCKED, Release) == CONTENDED {
+        wake_word(word.as_ptr(), 1);
+    }
+    result
+}
+
 pub(super) const FLOCK: i64 = if X86 { 73 } else { 32 };
 pub(super) const RENAMEAT: i64 = if X86 { 264 } else { 38 };
 pub(super) const OPENAT: i64 = if X86 { 257 } else { 56 };
@@ -71,7 +163,7 @@ pub(super) const NOFOLLOW: i64 = if cfg!(target_arch = "aarch64") {
     0o400000
 };
 pub(super) const MKDIRAT: i64 = if X86 { 258 } else { 34 };
-#[cfg(all(target_os = "linux", feature = "notifier"))]
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
 pub(super) const STATX: i64 = if X86 { 332 } else { 291 };
 
 #[repr(C)]
@@ -174,3 +266,27 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
         rc
     }
 }
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const MMAP: i64 = if X86 { 9 } else { 222 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const MUNMAP: i64 = if X86 { 11 } else { 215 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const DUP3: i64 = if X86 { 292 } else { 24 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const EPOLL_CREATE1: i64 = if X86 { 291 } else { 20 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const EPOLL_CTL: i64 = if X86 { 233 } else { 21 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const PRLIMIT64: i64 = if X86 { 302 } else { 261 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const SETRLIMIT: i64 = if X86 { 160 } else { 164 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const BPF: i64 = if X86 { 321 } else { 280 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const ACCESS: i64 = if X86 { 269 } else { 48 };
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const ACCESS2: i64 = 439;
+#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+pub(super) const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };

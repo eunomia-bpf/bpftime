@@ -1,6 +1,14 @@
 add_library(bpftime-verifier STATIC src/bpftime-verifier.cpp src/platform-impl.cpp)
 add_subdirectory(ebpf-verifier)
 
+if(BUILD_SHARED_LIBS)
+  set_target_properties(ebpfverifier bpf_conformance PROPERTIES CXX_VISIBILITY_PRESET default)
+  # The conformance tests use the filesystem API directly. A shared
+  # bpf_conformance no longer propagates its private link dependencies.
+  find_package(Boost REQUIRED COMPONENTS filesystem)
+  target_link_libraries(tests PRIVATE Boost::filesystem)
+endif()
+
 set_property(TARGET bpftime-verifier PROPERTY CXX_STANDARD 20)
 
 target_include_directories(bpftime-verifier

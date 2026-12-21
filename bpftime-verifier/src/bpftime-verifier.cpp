@@ -181,3 +181,64 @@ std::map<int, BpftimeMapDescriptor> get_map_descriptors()
 }
 } // namespace verifier
 } // namespace bpftime
+
+// The platform registries are thread-local. Populate them on the calling
+// thread with borrowed descriptors from the preload runtime.
+extern "C" __attribute__((visibility("default"))) bool
+bpftime_verify_program(const uint64_t *code, size_t n, const char *section,
+		       const char *(*helper)(unsigned, size_t, int *),
+		       bool (*map)(int, unsigned *),
+		       void (*report)(const char *, size_t)) noexcept
+{
+	using namespace bpftime::verifier;
+	try {
+		std::vector<int32_t> ids;
+		std::map<int32_t, BpftimeHelperProrotype> helpers;
+		std::map<int, BpftimeMapDescriptor> maps;
+		for (unsigned group = 1; group <= 3; ++group) {
+			int id;
+			for (size_t i = 0; auto name = helper(group, i, &id);
+			     ++i) {
+				ids.push_back(id);
+				if (group != 3)
+					continue;
+				constexpr auto readable = bpftime::verifier::
+					EBPF_ARGUMENT_TYPE_PTR_TO_READABLE_MEM_OR_NULL;
+				auto &entry = helpers[id];
+				entry = { name,
+					  bpftime::verifier::
+						  EBPF_RETURN_TYPE_INTEGER,
+					  { readable } };
+				if (id == 1000) {
+					entry.argument_type
+						[0] = bpftime::verifier::
+						EBPF_ARGUMENT_TYPE_ANYTHING;
+					entry.argument_type[1] = readable;
+				}
+			}
+		}
+		for (size_t i = 0; i < n; ++i) {
+			ebpf_inst insn;
+			memcpy(&insn, code + i, sizeof(insn));
+			if (insn.opcode != 0x18 ||
+			    (insn.src != 1 && insn.src != 2))
+				continue;
+			unsigned attr[4];
+			if (map(insn.imm, attr))
+				maps[insn.imm] = {
+					insn.imm, attr[0], attr[1],
+					attr[2],  attr[3], UINT32_MAX
+				};
+		}
+		set_available_helpers(ids);
+		set_non_kernel_helpers(helpers);
+		set_map_descriptors(maps);
+		if (auto error = verify_ebpf_program(code, n, section)) {
+			report(error->data(), error->size());
+			return false;
+		}
+		return true;
+	} catch (...) {
+		return false;
+	}
+}

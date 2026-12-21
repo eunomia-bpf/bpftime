@@ -14,7 +14,7 @@
 #ifdef __linux__
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
-#include "seccomp_bpf_compat.hpp"
+#include "syscall-server/filter.h"
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <barrier>

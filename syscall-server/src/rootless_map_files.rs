@@ -110,20 +110,23 @@ unsafe extern "C" fn bpftime_resolve_file(path: Name, out: &mut Resolution) -> b
 }
 #[no_mangle]
 unsafe extern "C" fn open_map_files(path: Name, flags: i32, mode: u32) -> i32 {
+    posix(open_backing(path, flags, mode))
+}
+pub(super) unsafe fn open_backing(path: Name, flags: i32, mode: u32) -> i32 {
     if cfg!(target_os = "macos") {
-        return posix(-78);
+        return -78;
     }
     let mut out = Resolution {
         logical: [0; 4096],
         accessible: [0; 4096],
     };
     if !bpftime_resolve_file(path, &mut out) {
-        return posix(EACCES);
+        return EACCES;
     }
-    posix(open(&out.accessible, flags, mode))
+    open(&out.accessible, flags, mode)
 }
 #[no_mangle]
-unsafe extern "C" fn fopen_map_files(path: Name, flags: Name) -> Ptr {
+pub(super) unsafe extern "C" fn fopen_map_files(path: Name, flags: Name) -> Ptr {
     if flags.is_null() || cfg!(target_os = "macos") {
         posix(if cfg!(target_os = "macos") {
             -78

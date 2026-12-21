@@ -70,6 +70,8 @@ extern "C" fn detach() {
 }
 type Init = unsafe extern "C" fn(Ptr) -> bool;
 unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" fn()) -> i32 {
+    #[cfg(all(feature = "context", target_os = "linux", not(test)))]
+    let _guard = context::Starting::enter();
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
@@ -112,7 +114,7 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
 // Positive values denote startup in progress (owner PID) or not yet started.
 // A child may take over an incomplete initialization inherited across fork.
 #[no_mangle]
-unsafe extern "C" fn bpftime_start_up(
+pub(super) unsafe extern "C" fn bpftime_start_up(
     ctx: Ptr,
     cuda: Option<Init>,
     configure: unsafe extern "C" fn(),
@@ -219,19 +221,19 @@ fn pmu((name, fallback, format): (&CStr, i32, bool)) -> i32 {
         .map_or(-5, |n| n as i32)
 }
 #[no_mangle]
-extern "C" fn determine_uprobe_perf_type() -> i32 {
+pub(super) extern "C" fn determine_uprobe_perf_type() -> i32 {
     pmu(PMUS[0])
 }
 #[no_mangle]
-extern "C" fn determine_uprobe_retprobe_bit() -> i32 {
+pub(super) extern "C" fn determine_uprobe_retprobe_bit() -> i32 {
     pmu(PMUS[1])
 }
 #[no_mangle]
-extern "C" fn determine_kprobe_perf_type() -> i32 {
+pub(super) extern "C" fn determine_kprobe_perf_type() -> i32 {
     pmu(PMUS[2])
 }
 #[no_mangle]
-extern "C" fn determine_kprobe_retprobe_bit() -> i32 {
+pub(super) extern "C" fn determine_kprobe_retprobe_bit() -> i32 {
     pmu(PMUS[3])
 }
 
@@ -312,7 +314,7 @@ unsafe extern "C" fn bpftime_synthetic_content(path: Name, out: &mut Path) -> bo
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_redirect_at(
+pub(super) unsafe extern "C" fn bpftime_redirect_at(
     fd: i32,
     file: Name,
     writable: bool,
@@ -577,12 +579,20 @@ impl Directory {
     }
 }
 
+fn kallsyms(path: &[u8]) -> bool {
+    path == b"/proc/kallsyms"
+}
+#[no_mangle]
+unsafe extern "C" fn is_synthetic_kallsyms_path(path: Name) -> bool {
+    !path.is_null() && kallsyms(CStr::from_ptr(path).to_bytes())
+}
+
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
     if writable && event_list(p) {
         return None;
     }
-    let kall = p == b"/proc/kallsyms";
+    let kall = kallsyms(p);
     let mut data = [0; 32];
     let bytes = if kall {
         if let Some(value) = unsafe { env(c"BPFTIME_KALLSYMS_PATH") } {
@@ -635,6 +645,10 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
     })
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_redirect(path: Name, writable: bool, out: &mut Path) -> bool {
+pub(super) unsafe extern "C" fn bpftime_redirect(
+    path: Name,
+    writable: bool,
+    out: &mut Path,
+) -> bool {
     !path.is_null() && redirect(CStr::from_ptr(path), writable, out).is_some()
 }

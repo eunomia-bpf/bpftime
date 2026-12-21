@@ -2,6 +2,12 @@
 
 Use as a LD_PRELOAD to intercept bpf syscalls and mock them in userspace, or trace them and make kernel eBPF run with userspace eBPF.
 
+The Linux preload library implements the syscall context in dependency-free
+`no_std` Rust. Builds with the optional JIT compiler or verifier install
+`libbpftime-syscall-backends.so` beside `libbpftime-syscall-server.so`.
+Keep these files together when copying a build. The preload library opens
+the backend on first use. A missing verifier causes verification requests to fail.
+
 ## Run with userspace eBPF
 
 The default behavior is to run with userspace eBPF. Using userspace eBPF means using userspace eBPF maps in shared memory, using userspace eBPF verifier and userspace eBPF runtime.
@@ -25,6 +31,10 @@ Set the environment variable `BPFTIME_RUN_WITH_KERNEL` to `true` to make the ker
 ```sh
 BPFTIME_RUN_WITH_KERNEL=true
 ```
+
+In kernel mode, `BPFTIME_NOT_LOAD_PATTERN` matches the full program name
+using a POSIX extended regular expression. Rewrite any ECMAScript-only
+expressions before upgrading.
 
 example start tracing:
 
@@ -59,7 +69,7 @@ back to the mocked event and aborts during startup.
 
 Any change to the id encoding MUST update both ends in the same change and
 cover a rootless end-to-end attach for a non-syscall tracepoint; the
-regression tests live in `syscall-server/test/test_tracepoint_id.cpp` (#857).
+regression tests live in `runtime/integration/syscall-server/test_tracepoint_id.cc` (#857).
 Changing only one side silently turns the profiler startup into a fatal
 failure.
 

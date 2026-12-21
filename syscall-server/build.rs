@@ -2,14 +2,45 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=DEFAULT_LOGGER_OUTPUT_PATH");
+    println!(
+        "cargo:rustc-env=DEFAULT_LOGGER_OUTPUT_PATH={}",
+        env::var("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default()
+    );
     let script = "../cmake/generate_syscall_id_table.sh";
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-env-changed=CC");
     let table = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("syscalls");
     assert!(Command::new("bash")
         .arg(script)
-        .arg(table)
+        .arg(&table)
         .status()
         .unwrap()
         .success());
+
+    // Import the runtime's ABI records from their owner, as the perf backend does.
+    let mut types = String::new();
+    for (file, names) in [
+        ("handler/table", "MapAttr Handler"),
+        (
+            "ffi",
+            "RuntimeConfig ProgState HelperEntry HelperTls StackBounds ProbeWindow PerfSample",
+        ),
+    ] {
+        let path = format!("../runtime/src/{file}.rs");
+        println!("cargo:rerun-if-changed={path}");
+        let src = std::fs::read_to_string(path).unwrap();
+        for name in names.split_whitespace() {
+            if name == "HelperEntry" && env::var_os("CARGO_FEATURE_VERIFIER").is_none() {
+                continue;
+            }
+            let start = src.find(&format!("pub struct {name} {{")).unwrap();
+            let (record, _) = src[start..].split_once("\n}").unwrap();
+            if name == "MapAttr" {
+                types.push_str("#[derive(Clone, Copy)]\n");
+            }
+            types.push_str(&format!("#[repr(C)]\n{record}\n}}\n"));
+        }
+    }
+    std::fs::write(table.with_file_name("abi.rs"), types).unwrap();
 }

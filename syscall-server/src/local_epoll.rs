@@ -117,6 +117,12 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
 }
 
 pub fn on_close(fd: i32) {
+    on_replace(fd, null_mut())
+}
+
+// A busy replacement slot is hidden from lookup. Keep its old ring identity
+// so registrations can follow a surviving alias.
+pub fn on_replace(fd: i32, ring: Ptr) {
     if fd < 0 || close(fd) {
         return;
     }
@@ -136,18 +142,23 @@ pub fn on_close(fd: i32) {
             }
         }
         let other = alias.get_or_insert_with(|| {
-            let ptr = bpftime_map_storage(fd);
-            if ptr.is_null() || bpftime_is_ringbuf_map(fd) == 0 {
+            let ring = if ring.is_null() && bpftime_is_ringbuf_map(fd) != 0 {
+                bpftime_map_storage(fd)
+            } else {
+                ring
+            };
+            if ring.is_null() {
                 return EMPTY;
             }
             (0..bpftime_capacity() as i32)
-                .find(|&i| i != fd && bpftime_map_storage(i) == ptr)
+                .find(|&i| i != fd && bpftime_map_storage(i) == ring)
                 .unwrap_or(EMPTY)
         });
         replace(&e.source, old, pair(*other, next(old)));
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn poll(owner: u64, max: i32, mut emit: impl FnMut(usize, u64)) -> i32 {
     if !live(owner) {
         return -EBADF;
