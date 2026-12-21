@@ -1,9 +1,9 @@
 # Verification scope
 
 The Lean 4.36 package checks both instruction sets and the extracted safe
-core. Production totals 2,778 lines, including comments and blank lines.
-The safe core accounts for 1,613 (58.06%), the ABI Rust for 748, assembly
-for 340, the build script for 13 and the public header for 64.
+core. Production totals 2,958 lines, including comments and blank lines.
+The safe core accounts for 1,622 (54.83%), the ABI Rust for 858, assembly
+and its macros for 390, the build script for 23 and the public header for 65.
 
 ## What the top-level theorem guarantees
 
@@ -109,7 +109,7 @@ no whole-ISA equivalence claim for either upstream package.
 | Rust path | Treatment and remaining limits |
 | --- | --- |
 | Prefixes | Repeated REX and legacy operand/address, segment, lock and repeat prefixes affect length. The local step handles selected combinations only. The length parser does not enforce every legal prefix combination. |
-| Map 0 | The allowlist spans ALU, immediate groups, MOV, LEA, stack, string, flag, shift and control instructions. The interpreter covers a subset. FF /2 and /4 register operands use the register target. FF /2 pushes the relocated link. |
+| Map 0 | The allowlist spans ALU, immediate groups, MOV, LEA, stack, string, flag, shift and control instructions. The interpreter covers a subset. The interpreter can execute FF /2. The Rust decoder rejects FF /2 and /3 before relocation and retains terminal handling for /4 and /5. |
 | 0F, 0F38, 0F3A | The Rust tables include system, conditional, bit, scalar and vector operations. Only the explicitly decoded operations have local step semantics. |
 | VEX2, VEX3, EVEX | Rust checks map and selected field restrictions. C5 F8 77 and C5 FC 77 clear the specified upper or full vector fields in the standard extended state. General SIMD and system behavior remains outside the proof. |
 | ModRM, SIB and displacements | RIP-relative references require target reconstruction. EIP-relative forms with address override are rejected. The paired proof requires matching decodes and a boundary map for internal control transfers. |
@@ -120,9 +120,14 @@ no whole-ISA equivalence claim for either upstream package.
 `verbatim` theorem proves whole-state equality except RIP for arbitrary
 ready states and copies classified by `plainCopy`. The Rust relative
 classification alone is insufficient. In 90 90 90 FF D0 the last two bytes
-are CALL RAX. They are copied unchanged, yet the return word differs
-when the instruction moves. See `copied_call_differs`. A program can
-observe this word. A complete extraction-to-ISA refinement for all
+encode CALL RAX. The old decoder accepted a verbatim copy. The relocated
+instruction would push a different return word, as shown by
+`copied_call_differs`. The decoder now rejects this window.
+`reject_indirect_call` proves rejection by the extracted addressing step
+for any successfully read ModRM with the two high register bits equal to
+01. `rank_capacity` bounds the shared near-page candidate count.
+The dispatcher byte comparison covers Linux ELF. Darwin VM policy, Mach-O
+TLS and the platform-specific assembly are outside that comparison. A complete extraction-to-ISA refinement for all
 accepted streams remains open. For instance, the length parser also accepts
 F0 90 despite the illegal lock prefix on NOP.
 
@@ -212,7 +217,7 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 92 of 92 functions in theorem statements and reaches all 92
+The audit finds 93 of 93 functions in theorem statements and reaches all 93
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It

@@ -5,9 +5,17 @@ mode it exercises. Keep changes to relocation and validation in the safe core.
 Reserve raw pointers, mapped memory, syscalls and register handling for the ABI
 layer. Both crates ship without external runtime dependencies.
 
+## Pull requests
+
+Use the [pull request template](.github/pull_request_template.md). Start with
+the exact request and a public link when available. Give a reproducer with
+the observed result and explain why the proposed change is necessary. Report
+costs separately for installation, callback dispatch and reclamation. Mark
+missing measurements explicitly. Keep private details out of quotations.
+
 ## Local checks
 
-Run these commands from the repository root.
+On Linux, use Rust 1.98.1 and run from the repository root.
 
 ```sh
 cargo fmt --check
@@ -15,6 +23,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p inline-hook-core -- --nocapture
 ./tests/run.sh
 ./tests/artifacts.sh
+./tests/check_abi.sh
+./tests/repro.sh
 ```
 
 For the cross build, install the GNU AArch64 cross compiler, its libc headers,
@@ -22,12 +32,36 @@ QEMU user mode and the Rust target. Run the [cross tests](docs/results.md)
 and include the architecture in your results. The two integration runs share
 fixture paths, so run them sequentially in one checkout.
 
+On Apple Silicon run the following commands with the Xcode command line tools.
+The Intel test binary runs under Rosetta on this host.
+
+~~~sh
+cargo test --locked -p inline-hook-core
+cargo build --locked --release -p inline-hook
+./tests/macos.sh arm64 target/release
+rustup target add x86_64-apple-darwin
+cargo build --locked --release -p inline-hook --target x86_64-apple-darwin
+./tests/macos.sh x86_64 target/x86_64-apple-darwin/release
+~~~
+
+## Review gates
+
 For a new instruction form, include signed-range edges, malformed or truncated
 inputs, a changed output that validation rejects, and a native or emulated
 execution test where possible. Document updates to [proof coverage](docs/verification.md)
 and the [integration contract](docs/bpftime-integration.md). Count production
-Rust, assembly and public headers including comments and blank lines against
-the 3,000-line budget. Exclude only the proof harness file from the core count.
+files in `core/src/*.rs`, `ffi/src/*`, `ffi/build.rs` and `include/inline_hook.h`,
+including comments and blank lines. Keep the total at or below 3,000 lines
+and the safe core at or above 54%.
+
+After a core change, regenerate with `./verification/extract.sh` and commit
+the output. Repeat extraction and check for a clean diff. Run `lake build`
+and `lake build isa-check` in `verification/` with the pinned dependencies.
+Check direct theorem coverage and the package axiom audit. Run
+`python3 tests/isa_diff.py` from the root and verify both Linux dispatchers
+with `python3 tests/check_asm_proof_sync.py` followed by the architecture.
+Report native and translated runs separately. Check all five workflow jobs
+before merging.
 
 For performance changes, give the CPU, affinity, sample counts and both
 baselines. Separate logical disable from quiescent release. Keep machine-specific

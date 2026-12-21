@@ -1,13 +1,13 @@
 # bpftime-inline-hook
 
-Observe Linux function calls from C with entry callbacks, return
+Observe Linux and macOS function calls from C with entry callbacks, return
 callbacks and integer or pointer overrides. Use an inline hook for a function
 entry, or wrap a single eagerly bound GOT slot to leave target code untouched.
-The library supports x86_64 SysV and AArch64 AAPCS64. It implements the
+The library supports x86-64 and AArch64. It implements the
 [scoped bpftime backend](https://github.com/eunomia-bpf/bpftime/issues/1419)
 and builds as both a shared library and a static archive.
 
-The hit path uses no heap allocation, locks, worker threads, syscalls or
+The Linux hit path uses no heap allocation, locks, worker threads, syscalls or
 logging. Callbacks must follow the same contract and preserve host errno.
 Both Rust crates use `no_std` and have no external runtime Cargo dependencies.
 
@@ -29,7 +29,32 @@ linkage replace the library and search flags with
 `target/release/libinline_hook.a`. Use the [public header](include/inline_hook.h)
 with C11. The build and tests require no C++ compiler, headers or runtime.
 
-### Embedding
+### macOS
+
+Use Rust 1.98.1 and the Xcode command line tools. On Apple Silicon run
+
+~~~sh
+cargo build --locked --release -p inline-hook
+./tests/macos.sh arm64 target/release
+~~~
+
+Link `target/release/libinline_hook.dylib` or `libinline_hook.a` with
+`include/inline_hook.h`. For Intel builds see [Contributing](CONTRIBUTING.md).
+Use `ih_attach` on code in your own process or supply an already resolved,
+unsigned slot to `ih_got_attach` or `ih_pointer_replace`. Mach-O symbol
+discovery is unsupported. `ih_got_find` clears a valid output and returns
+`-95`. The port targets arm64 and x86-64, excluding arm64e signed slots.
+
+Trampolines use anonymous private pages written before switching to RX.
+Quiescent text changes use a writable private copy, invalidate the
+instruction cache and restore RX. Keep the whole page idle during attach
+and reclamation. Live inline changes require executable write access and
+can fail with `-13` under platform policy. Hardened processes that prohibit
+these transitions are outside the tested configuration. Mach-O thread-local
+storage may allocate on first access. Avoid callbacks during loader or
+thread initialization.
+
+### Linux embedding
 
 With this checkout under `third_party/bpftime-inline-hook`, link the static
 target or select `inline_hook::shared` for dynamic linkage.
@@ -110,10 +135,12 @@ caller requires a return instruction at that boundary.
 - [Core](core/src) forbids unsafe Rust. It decodes supported x86 forms,
   relocates PC-relative instructions, validates emitted bytes, parses ELF64
   records, plans near mappings, lays out private trampoline pages and
-  enforces reservation, generation and lifecycle rules.
+  enforces reservation, generation and lifecycle rules. x86 indirect calls
+  (`FF /2` and `FF /3`, including `FF D0`) return `-95` before publication.
+  Copying them would put the trampoline return address on the stack.
 - [ABI layer](ffi/src) handles raw Linux syscalls, memory protection, TLS,
-  register saves and dispatch. Cold operations need readable procfs and
-  room for 64 KiB mapping buffers. Initial-exec TLS uses
+  register saves and dispatch. Linux cold operations need readable procfs and
+  room for 64 KiB mapping buffers. Linux initial-exec TLS uses
   593 bytes on x86-64 and 592 on AArch64. Late `dlopen` needs that much
   remaining static TLS plus any loader padding. Full x86 dispatch reserves
   2,688 bytes on the stack aligned to 64 bytes.
@@ -127,51 +154,44 @@ caller requires a return instruction at that boundary.
 
 | Check | Result |
 | --- | --- |
-| Lean 4 | 92/92 extracted functions named directly in theorem statements, package-wide dependency audit |
+| Lean 4 | 93/93 extracted functions named directly in theorem statements, package-wide dependency audit |
 | Dispatch text | 588 x86-64 bytes and 180 AArch64 words checked against assembled objects |
 | Instruction tests | 16,075 steps across native x86-64 and QEMU AArch64, plus 6,400 upstream branch vectors |
 | Concurrent access | Lean proofs for arbitrary event sets under explicit ordering and fetch assumptions |
 | Regression checks | 32,775 deterministic fuzz inputs, concrete Rust UB checks with Miri, ABI and [offline rebuilds](docs/reproducibility.md) |
 | Release linkage | Panic sentinel absent, eight exports on each target |
-| Core tests | 16 native and 14 emulated tests passed, 3,757,639 installed instruction lengths matched |
+| Core tests | 17 native and 15 emulated Linux tests passed, 3,751,100 installed instruction lengths matched |
 | C integration | Shared and static on native x86_64 and AArch64 QEMU |
-| Production size | 2,778 lines including assembly, build script and header |
+| Production size | 2,958 lines including assembly, build script and header |
 
-The safe Rust core contains 1,613 lines (58.06%). The other 1,165 lines
-include 748 lines of ABI Rust, 340 of assembly, 13 of build script and 64 of
+The safe Rust core contains 1,622 lines (54.83%). The other 1,336 lines
+include 858 lines of ABI Rust, 390 of assembly and its macros, 23 of build script and 65 of
 C declarations and comments. The [proof scope](docs/verification.md) explains
 the distinction between function references, instruction semantics, register
 transfer checks and end-to-end guarantees.
 
 ## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
 
-Physical hardware at `d045c0a` reported `paca pacg bti`. All five native
-test suites passed.
+At `041d2f5` the physical Cortex-X925 reported `paca pacg bti atomics`.
+The Linux 6.17 build used `+lse`. Native `isa_diff` matched Lean 4
+`isa-check` byte for byte on **147/147 AArch64 programs and 10,113/10,113
+concrete steps** without QEMU.
 
-- `leave` covered inline and GOT live `ih_set_leave`, downgrade with a pending
-  return, SP and `longjmp`. The `fast` suite also passed.
-- `integration` ran 160,000 live detach/enable cycles across 16 physical
-  threads and eight rounds, plus eight-thread churn, fork, FP forwarding,
-  the 64-frame bound, signal reentry, a parked return, relocation and byte
-  restoration.
-- `got` exercised a full RELRO PIE, eight callers, 20,000 cycles and DSO
-  module filtering. Entry took 33.74 ns in that test.
-- `late` loaded the library with `dlopen` and `GLIBC_TUNABLES` unset.
+All five native suites passed. `leave` and `fast` checked callback paths.
+`integration` ran 160,000 live CMODX cycles across 16 physical threads.
+`got` measured 29.32 ns per entry on a full RELRO PIE. `late` exercised
+`dlopen()` with `GLIBC_TUNABLES` unset.
 
-CPU 0 latency medians in ns per call used three runs of five samples of
-1,000,000 calls each, with 64 sites. The baseline was 2.15 ns.
+The compact dispatch smoke run pinned 64 sites to CPU 0 and used five
+samples of one million calls. The baseline ranged from 2.14 to 2.18 ns.
 
-| Path | Full | IH_FAST_ABI | IH_INT_ONLY | RSS change |
-| --- | ---: | ---: | ---: | ---: |
-| Inline entry | 68.89 | 39.92 | 39.71 | +576 KiB |
-| Inline return | 147.04 | 84.54 | 83.44 | +576 KiB |
-| Inline override | 68.75 | 39.26 | 39.58 | — |
-| GOT entry | 68.18 | 39.14 | 38.84 | +640 KiB |
-| GOT return | 147.03 | 81.74 | 83.81 | — |
-| GOT override | 68.90 | 39.13 | 38.98 | — |
+| Inline entry | ns/call |
+| --- | ---: |
+| Full | 56.26 |
+| `IH_FAST_ABI` | 25.37 |
+| `IH_INT_ONLY` | 25.32 |
 
-Direct pointer replacement with `ih_pointer_replace` took 2.15 ns with
-+60 KiB RSS. A dash means no separate RSS figure was recorded.
+RSS grew by 576 to 580 KiB. Direct `ih_pointer_replace` took 1.80 ns/call.
 
 ### Round 9 pinned x86_64 latency
 

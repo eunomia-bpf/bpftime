@@ -100,7 +100,11 @@ func ih_entry
   ldr x2,[sp,#248]
   msr nzcv,x2
   pairs ldp,x,0,8,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+#ifdef __APPLE__
+  ldr x19,[sp,#152] // Darwin reserves x18.
+#else
   ldp x18,x19,[sp,#144]
+#endif
   .cfi_restore x19
   pairs ldp,x,0,8,20,21,22,23,24,25,26,27,28,29
   ldr x30,[sp,#240]

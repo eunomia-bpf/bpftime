@@ -8,6 +8,29 @@ optimization, one codegen unit, LTO and symbol stripping. See the
 
 ## Armv9 Cortex-X925 (20-core AArch64, Linux 6.17, hardware PAC/BTI)
 
+At `041d2f5` the physical Cortex-X925 reported `paca pacg bti atomics`.
+The Linux 6.17 build used `+lse`. Native `isa_diff` matched Lean 4
+`isa-check` byte for byte on **147/147 AArch64 programs and 10,113/10,113
+concrete steps** without QEMU.
+
+All five native suites passed. `leave` and `fast` checked callback paths.
+`integration` ran 160,000 live CMODX cycles across 16 physical threads.
+`got` measured 29.32 ns per entry on a full RELRO PIE. `late` exercised
+`dlopen()` with `GLIBC_TUNABLES` unset.
+
+The compact dispatch smoke run pinned 64 sites to CPU 0 and used five
+samples of one million calls. The baseline ranged from 2.14 to 2.18 ns.
+
+| Inline entry | ns/call |
+| --- | ---: |
+| Full | 56.26 |
+| `IH_FAST_ABI` | 25.37 |
+| `IH_INT_ONLY` | 25.32 |
+
+RSS grew by 576 to 580 KiB. Direct `ih_pointer_replace` took 1.80 ns/call.
+
+### Earlier Cortex-X925 measurements
+
 Physical hardware at `d045c0a` reported `paca pacg bti`. All five native
 test suites passed.
 
@@ -223,11 +246,11 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch6
 ./tests/artifacts.sh aarch64
 ```
 
-Formatting and Clippy passed. All 13 native and 11 cross-target core tests
-passed. The two extra native tests compared 3,757,646 instructions in eleven
-installed x86_64 ELF64 shared objects against iced-x86, with 42,597 explicit rejections,
-and matched 168,263 supported encodings from 500,000 generated inputs.
-Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,112 had
+Formatting and Clippy passed. All 17 native and 15 cross-target core tests
+passed. The two extra native tests compared 3,751,100 instructions in eleven
+installed x86_64 ELF64 shared objects against iced-x86, with 49,136 explicit rejections,
+and matched 168,068 supported encodings from 500,000 generated inputs.
+Of 15,550 exported FUNC/IFUNC symbols including aliases, 15,102 had
 supported prologues and 14,945 allowed a validated eight-byte relocation.
 None of the exports qualified for the opt-in hotpatch layout. The dedicated
 fixture did. The property tests rejected 97,536 corruptions or truncations,

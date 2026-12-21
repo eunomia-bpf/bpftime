@@ -61,18 +61,17 @@ pub unsafe fn pointer_perms(addr: usize) -> Result<usize, i32> {
 pub unsafe fn near(pc: usize, len: usize, page: usize) -> Result<usize, i32> {
     ensure!(perms(pc, len)? == 5, -95);
     let range = if ARM { 1 << 27 } else { 1 << 31 };
+    let (mut out, mut n) = ([0; 64], 0);
     let mut low = pc.saturating_sub(range);
     while low < pc.saturating_add(range) {
         let (high, next, _) = region(low)?;
         if let Some(at) = layout::hole(low, high, pc, page, ARM) {
-            if let Ok(p) = map(at, page, true) {
-                return Ok(p);
-            }
+            n = engine::maps::rank(&mut out, n, pc, at);
         }
         ensure!(next > low, -95);
         low = next;
     }
-    Err(-12)
+    out.get(..n).ok_or(-28)?.iter().find_map(|&at| map(at, page, true).ok()).ok_or(-12)
 }
 pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
     const VM_PROT_COPY: i32 = 16;

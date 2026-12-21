@@ -6,6 +6,14 @@ open Aeneas.Std hiding namespace core alloc
 open RustM
 set_option maxHeartbeats 1800000
 
+-- ModRM.reg is 010 or 011, independent of the addressing mode and operand.
+theorem reject_indirect_call (b : Slice U8) (p next os imm : Usize) (addr32 : Bool)
+    (i : x86.Instruction) (m : U8)
+    (read : x86.byte b p = ok (.Ok m, next)) (call : m &&& 48#u8 = 16#u8) :
+    x86.addressing b p (0#u8, 255#u8) (os, addr32) i imm = ok (.Err .Unsupported, next) := by
+  simp [x86.addressing, read, call, lift,
+    core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch]
+
 theorem emitted_block (src : Slice U8) (pc dst : U64) (n k : Usize)
     (plan : Slice x86.Step) (before result : x86.Block)
     (h : x86.relocate_loop src pc dst n before plan k = ok (.Ok result)) :

@@ -153,14 +153,30 @@ theorem aux_success (data : Slice Usize) (key res : Usize)
   obtain ⟨a,b,_,hs⟩ := aux_pair _ _ _ 0#usize h
   exact ⟨a,b,hs⟩
 
+theorem rank_capacity (out result : Array Usize 64#usize) (n pc v count : Usize)
+    (bound : n.val ≤ 64) (h : maps.rank out n pc v = ok (count,result)) :
+    count.val ≤ 64 := by
+  unfold maps.rank at h
+  obtain ⟨⟨a,j⟩,_,h⟩ := unbind h
+  by_cases small : j.val < 64
+  · simp [small] at h
+    obtain ⟨_,_,h⟩ := unbind h
+    obtain ⟨_,_,h⟩ := unbind h
+    obtain ⟨k,hk,h⟩ := unbind h
+    simp at h
+    unfold layout.smaller at hk
+    split at hk <;> simp at hk <;> scalar_tac
+  · simp [small] at h
+    scalar_tac
+
 theorem no_candidates (b : Slice U8) (pc page i : Usize) (arm : Bool)
     (h : maps.region b 0#usize = ok (.None,i)) :
     maps.candidates b pc page arm = (do
       let a ← core.array.repeat 64#usize core.Usize.Insts.CoreCloneClone 0#usize
       ok (a,0#usize)) := by
-  unfold maps.candidates maps.candidates_loop0
+  unfold maps.candidates maps.candidates_loop
   unfold loop
-  simp [maps.candidates_loop0.body,h]
+  simp [maps.candidates_loop.body,h]
 
 theorem indirect_extent (code out : Slice U8) (target : U64)
     (h : patch.indirect code target = ok (.Ok (), out)) : 14 ≤ out.length := by
