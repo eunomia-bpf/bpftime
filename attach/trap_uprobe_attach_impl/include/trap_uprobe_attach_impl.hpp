@@ -6,6 +6,7 @@
 #pragma once
 #include "uprobe_attach_types.hpp"
 #include "uprobe_attach_private_data.hpp"
+#include <memory>
 #include <unordered_map>
 
 namespace bpftime::attach::trap
@@ -14,6 +15,7 @@ using attach_iterate_callback = std::function<void(int, const void *, int)>;
 extern "C" {
 int bpftime_trap_attach(uintptr_t, int, uintptr_t, int, void *);
 int bpftime_trap_detach(uintptr_t, uintptr_t, int, bool *);
+void bpftime_trap_retire(uintptr_t, uintptr_t, const void *);
 void bpftime_trap_prepare();
 bool bpftime_trap_valid(uintptr_t);
 uint64_t bpftime_trap_count(int);
@@ -57,6 +59,36 @@ extern "C" __attribute__((used)) inline void **bpftime_trap_tls(int delta)
 }
 
 using callback = std::variant<uprobe_callback, ebpf_run_callback>;
+struct trap_entry {
+	const void *addr;
+	int type;
+	callback cb;
+};
+
+struct trap_invocation;
+inline thread_local trap_invocation *current_trap_callback
+	__attribute__((tls_model("initial-exec"))) = nullptr;
+
+struct trap_invocation {
+	const void *data;
+	trap_invocation *previous = current_trap_callback;
+	signal_callback_context *previous_context = current_signal_callback;
+	// Self-teardown keeps the callable in place until this invocation exits.
+	std::unique_ptr<trap_entry> deferred;
+
+	trap_invocation(const void *cb, signal_callback_context &context)
+		: data(cb)
+	{
+		current_signal_callback = &context;
+		current_trap_callback = this;
+	}
+	~trap_invocation()
+	{
+		current_trap_callback = previous;
+		current_signal_callback = previous_context;
+	}
+};
+
 extern "C" __attribute__((used)) inline int
 bpftime_trap_invoke(void *data, const pt_regs *regs, uintptr_t ip,
 		    void (*replace)(uint64_t, uint64_t) noexcept)
@@ -64,7 +96,7 @@ bpftime_trap_invoke(void *data, const pt_regs *regs, uintptr_t ip,
 	if (process_attach_callbacks_suppressed.load(std::memory_order_acquire))
 		return 0;
 	signal_callback_context context{ ip, std::nullopt, replace };
-	current_signal_callback = &context;
+	trap_invocation invocation(data, context);
 	auto &cb = *static_cast<callback *>(data);
 	int rc = 0;
 	if (auto *fn = std::get_if<uprobe_callback>(&cb))
@@ -74,18 +106,11 @@ bpftime_trap_invoke(void *data, const pt_regs *regs, uintptr_t ip,
 		rc = std::get_if<ebpf_run_callback>(&cb)->operator()(
 			const_cast<pt_regs *>(regs), sizeof(*regs), &ret);
 	}
-	current_signal_callback = nullptr;
 	return rc;
 }
 
 class trap_attach_impl final : public base_attach_impl {
-	struct entry {
-		const void *addr;
-		int type;
-		callback cb;
-	};
-	// Nodes stay at stable addresses until Rust drains active callbacks.
-	std::unordered_map<int, entry> attaches;
+	std::unordered_map<int, std::unique_ptr<trap_entry>> attaches;
 
 	template <class F> int attach(void *addr, int type, F &&fn)
 	{
@@ -94,11 +119,11 @@ class trap_attach_impl final : public base_attach_impl {
 		if (!addr || !fn)
 			return -EINVAL;
 		int id = allocate_id();
-		auto &e =
-			attaches.emplace(id, entry{ addr, type, std::move(fn) })
-				.first->second;
+		auto e = std::make_unique<trap_entry>(addr, type, std::move(fn));
+		auto *cb = &e->cb;
+		attaches.emplace(id, std::move(e));
 		int rc = bpftime_trap_attach((uintptr_t)this, id,
-					     (uintptr_t)addr, type, &e.cb);
+					     (uintptr_t)addr, type, cb);
 		if (rc < 0)
 			attaches.erase(id);
 		return rc;
@@ -110,8 +135,20 @@ class trap_attach_impl final : public base_attach_impl {
 	trap_attach_impl &operator=(const trap_attach_impl &) = delete;
 	~trap_attach_impl() override
 	{
-		while (!attaches.empty())
-			detach_by_func_addr(attaches.begin()->second.addr);
+		// Visit each record once, even if its site is already gone.
+		auto *active = current_trap_callback;
+		const void *self = active ? active->data : nullptr;
+		for (auto &[id, e] : attaches) {
+			auto addr = (uintptr_t)e->addr;
+			bool removed = false;
+			if (!current_signal_callback)
+				bpftime_trap_detach((uintptr_t)this, addr, 0,
+						    &removed);
+			if (!removed)
+				bpftime_trap_retire((uintptr_t)this, addr, self);
+			if (&e->cb == self)
+				active->deferred = std::move(e);
+		}
 	}
 	static void prepare_thread()
 	{
@@ -159,7 +196,7 @@ class trap_attach_impl final : public base_attach_impl {
 	void iterate_attaches(attach_iterate_callback cb)
 	{
 		for (const auto &[id, e] : attaches)
-			cb(id, e.addr, e.type);
+			cb(id, e->addr, e->type);
 	}
 	int detach_by_func_addr(const void *addr)
 	{
@@ -170,7 +207,7 @@ class trap_attach_impl final : public base_attach_impl {
 					     0, &removed);
 		if (removed)
 			std::erase_if(attaches, [addr](auto &it) {
-				return it.second.addr == addr;
+				return it.second->addr == addr;
 			});
 		return rc;
 	}
@@ -183,7 +220,7 @@ class trap_attach_impl final : public base_attach_impl {
 			return -ENOENT;
 		bool removed = false;
 		int rc = bpftime_trap_detach((uintptr_t)this,
-					     (uintptr_t)it->second.addr, id,
+					     (uintptr_t)it->second->addr, id,
 					     &removed);
 		if (removed)
 			attaches.erase(it);

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
-use super::*;
+#![forbid(unsafe_code)]
+use super::Instruction;
 pub type Regs = [u64; 21];
-type Gprs = [i64; 23];
+pub type Gprs = [i64; 23];
 pub const BREAK: u32 = 0xcc;
 
-pub fn regs(uc: &mut libc::ucontext_t) -> &mut Gprs {
-    &mut uc.uc_mcontext.gregs
-}
 pub fn pc(r: &Gprs) -> usize {
     (r[16] as usize).wrapping_sub(1)
 }
@@ -16,8 +14,8 @@ pub fn set_pc(r: &mut Gprs, ip: usize) {
 pub fn sp(r: &Gprs) -> u64 {
     r[15] as u64
 }
-pub fn ra(r: &mut Gprs) -> &mut u64 {
-    unsafe { &mut *(sp(r) as *mut u64) }
+pub fn ra(r: &mut Gprs) -> *mut u64 {
+    sp(r) as *mut u64
 }
 pub fn snapshot(r: &Gprs, ip: usize) -> Regs {
     let mut out = [0; 21];
@@ -42,44 +40,47 @@ pub fn arg(r: &Regs, n: usize) -> Option<u64> {
 pub fn retval(r: &Regs) -> u64 {
     r[10]
 }
-pub fn finish(r: &mut Gprs, value: u64) {
-    r[16] = *ra(r) as i64;
+pub fn finish(r: &mut Gprs, value: u64, ret: u64) {
+    r[16] = ret as i64;
     r[15] += 8;
     r[13] = value as i64;
 }
 
 // Only relocate complete, position-independent entry instructions.
-pub unsafe fn decode(addr: usize) -> Option<Instruction> {
-    let p = addr as *const u8;
-    let prefix = usize::from(matches!(*p, 0x40..=0x4f));
-    let op = p.add(prefix);
+pub fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
+    let first = byte(0)?;
+    let prefix = usize::from(matches!(first, 0x40..=0x4f));
+    let op = if prefix == 0 { first } else { byte(1)? };
     let len = prefix
-        + match *op {
+        + match op {
             0x50..=0x57 | 0x90 => 1,
             0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1 => {
-                let modrm = *op.add(1);
+                let modrm = byte(prefix + 1)?;
                 let mode = modrm >> 6;
                 let rm = modrm & 7;
                 let sib = mode != 3 && rm == 4;
                 let disp = match mode {
-                    0 if rm == 5 => return None,          // RIP-relative
-                    0 if sib && *op.add(2) & 7 == 5 => 4, // no base
+                    0 if rm == 5 => return None,                 // RIP-relative
+                    0 if sib && byte(prefix + 2)? & 7 == 5 => 4, // no base
                     1 => 1,
                     2 => 4,
-                    3 if *op == 0x8d => return None, // LEA requires memory
+                    3 if op == 0x8d => return None, // LEA requires memory
                     _ => 0,
                 };
-                2 + usize::from(sib) + disp + usize::from(matches!(*op, 0x83 | 0xc1))
+                2 + usize::from(sib) + disp + usize::from(matches!(op, 0x83 | 0xc1))
             }
-            0xf3 if prefix == 0 && p.cast::<u32>().read_unaligned() == 0xfa1e0ff3 => 4,
+            0xf3 if prefix == 0 && [byte(1)?, byte(2)?, byte(3)?] == [0x0f, 0x1e, 0xfa] => 4,
             _ => return None,
         };
     // The relocation slot stores one word. Never copy a partial instruction.
     if len > size_of::<u32>() {
         return None;
     }
-    let mut orig = 0u32;
-    core::ptr::copy_nonoverlapping(p, (&raw mut orig).cast(), len);
+    let mut bytes = [0; 4];
+    for (i, dst) in bytes.iter_mut().take(len).enumerate() {
+        *dst = byte(i)?;
+    }
+    let orig = u32::from_le_bytes(bytes);
     Some(Instruction {
         orig,
         len,
@@ -87,14 +88,9 @@ pub unsafe fn decode(addr: usize) -> Option<Instruction> {
         emulate: false,
     })
 }
-pub unsafe fn patch(addr: usize, data: u32, _: usize) {
-    AtomicU8::from_ptr(addr as *mut u8).store(data as u8, SeqCst);
-}
-pub fn flush(_: usize, _: usize) {}
-
 #[test]
 fn compiler_prologues() {
-    let decode_bytes = |bytes: &[u8]| unsafe { decode(bytes.as_ptr() as usize) };
+    let decode_bytes = |bytes: &[u8]| decode(|i| bytes.get(i).copied());
     for bytes in [
         &[0x48, 0x8d, 0x04, 0x7e][..], // simple_add: lea rax, [rsi+rdi*2]
         &[0x48, 0x8d, 0x47, 1],        // late target: lea rax, [rdi+1]

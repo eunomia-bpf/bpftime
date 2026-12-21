@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use core::cell::UnsafeCell;
-use libc::{sigaction, siginfo_t, ucontext_t, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
+use os::{sigaction, SigAction, SigInfo, UContext, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
 
-static PREVIOUS: AtomicPtr<sigaction> = AtomicPtr::new(null_mut());
+static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) unsafe fn install() -> Result<(), i32> {
     if TRAMPOLINE.load(Relaxed) == 0 {
         TRAMPOLINE.store(patch::slot(None)?, Release);
     }
-    let mut old: sigaction = core::mem::zeroed();
+    let mut old: SigAction = core::mem::zeroed();
     if sigaction(SIGTRAP, null(), &mut old) != 0 {
-        return Err(-libc::EIO);
+        return Err(-os::EIO);
     }
     let handler = on_trap as *const () as usize;
     if old.sa_sigaction == handler {
         return Ok(());
     }
-    let mut action: sigaction = core::mem::zeroed();
+    let mut action: SigAction = core::mem::zeroed();
     action.sa_sigaction = handler;
     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
     PREVIOUS.store(core::ptr::from_ref(retain(old)?).cast_mut(), Release);
     if sigaction(SIGTRAP, &action, null_mut()) != 0 {
-        return Err(-libc::EIO);
+        return Err(-os::EIO);
     }
     Ok(())
 }
@@ -36,7 +36,7 @@ static UNINSTALL: unsafe extern "C" fn() = uninstall;
 #[cfg(not(test))]
 unsafe extern "C" fn uninstall() {
     let prev = PREVIOUS.load(Acquire);
-    let mut current: sigaction = core::mem::zeroed();
+    let mut current: SigAction = core::mem::zeroed();
     if !prev.is_null()
         && sigaction(SIGTRAP, null(), &mut current) == 0
         && current.sa_sigaction == on_trap as *const () as usize
@@ -45,18 +45,18 @@ unsafe extern "C" fn uninstall() {
     }
 }
 
-unsafe fn forward(sig: i32, info: *mut siginfo_t, ctx: *mut c_void) {
+unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
     let Some(old) = PREVIOUS.load(Acquire).as_ref() else {
         return;
     };
     match old.sa_sigaction {
-        libc::SIG_IGN => (),
-        libc::SIG_DFL => {
+        os::SIG_IGN => (),
+        os::SIG_DFL => {
             sigaction(sig, old, null_mut());
-            libc::raise(sig);
+            os::raise(sig);
         }
         p if old.sa_flags & SA_SIGINFO != 0 => {
-            let f: extern "C" fn(i32, *mut siginfo_t, *mut c_void) = core::mem::transmute(p);
+            let f: extern "C" fn(i32, *mut SigInfo, *mut c_void) = core::mem::transmute(p);
             f(sig, info, ctx)
         }
         p => {
@@ -66,19 +66,7 @@ unsafe fn forward(sig: i32, info: *mut siginfo_t, ctx: *mut c_void) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Frame {
-    function: usize,
-    ret: u64,
-    sp: u64,
-}
-struct State {
-    stack: [Frame; 128],
-    depth: usize,
-    regs: *const arch::Regs,
-    returning: bool,
-    replacement: Option<u64>,
-}
+use state::{Frame, State};
 struct Slot {
     owned: AtomicBool,
     state: UnsafeCell<State>,
@@ -89,17 +77,7 @@ unsafe impl Sync for Slot {}
 static SLOTS: [Slot; 1024] = [const {
     Slot {
         owned: AtomicBool::new(false),
-        state: UnsafeCell::new(State {
-            stack: [Frame {
-                function: 0,
-                ret: 0,
-                sp: 0,
-            }; 128],
-            depth: 0,
-            regs: null(),
-            returning: false,
-            replacement: None,
-        }),
+        state: UnsafeCell::new(State::EMPTY),
     }
 }; 1024];
 
@@ -159,7 +137,7 @@ unsafe extern "C" fn bpftime_trap_get_func_arg(
         out.write(value);
         return 0;
     }
-    -libc::EINVAL as u64
+    -os::EINVAL as u64
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_trap_get_func_ret(
@@ -173,22 +151,22 @@ unsafe extern "C" fn bpftime_trap_get_func_ret(
         out.write(arch::retval(&*(*s).regs));
         return 0;
     }
-    -libc::EOPNOTSUPP as u64
+    -os::EOPNOTSUPP as u64
 }
 #[no_mangle]
 unsafe extern "C" fn bpftime_trap_get_retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     current()
         .filter(|&s| (*s).returning)
-        .map_or(-libc::EOPNOTSUPP as u64, |s| arch::retval(&*(*s).regs))
+        .map_or(-os::EOPNOTSUPP as u64, |s| arch::retval(&*(*s).regs))
 }
 
 // Do not hold an exclusive reference to the thread state across a callback:
 // helpers and nested traps can access it on the same stack.
-unsafe fn run(site: &Site, uc: &mut ucontext_t, s: *mut State, ip: usize, returning: bool) {
+unsafe fn run(site: &Site, uc: &mut UContext, s: *mut State, ip: usize, returning: bool) {
     if !(*s).regs.is_null() {
         return;
     }
-    let r = arch::regs(uc);
+    let r = &mut uc.regs;
     let regs = arch::snapshot(r, ip);
     (*s).regs = &regs;
     (*s).returning = returning;
@@ -196,7 +174,7 @@ unsafe fn run(site: &Site, uc: &mut ucontext_t, s: *mut State, ip: usize, return
     let mut watch_return = false;
     for e in entries(site) {
         if e.kind == RETURN && !returning {
-            watch_return = true;
+            watch_return |= e.enabled.load(SeqCst);
             continue;
         }
         if returning && e.kind != RETURN {
@@ -215,68 +193,56 @@ unsafe fn run(site: &Site, uc: &mut ucontext_t, s: *mut State, ip: usize, return
         }
         e.active.fetch_sub(1, SeqCst);
     }
-    if watch_return {
-        let depth = (*s).depth;
-        let stack = &mut (*s).stack;
-        if let Some(frame) = stack.get_mut(depth) {
-            *frame = Frame {
-                function: site.code.addr,
-                ret: *arch::ra(r),
-                sp: arch::sp(r),
-            };
-            (*s).depth = depth + 1;
-            *arch::ra(r) = TRAMPOLINE.load(Acquire) as u64;
-        }
+    if watch_return
+        && (*s).push(Frame {
+            function: site.code.addr,
+            ret: *arch::ra(r),
+            sp: arch::sp(r),
+        })
+    {
+        *arch::ra(r) = TRAMPOLINE.load(Acquire) as u64;
     }
     (*s).regs = null();
 }
 
-unsafe fn returned(uc: &mut ucontext_t, slot: *mut Slot) {
+unsafe fn returned(uc: &mut UContext, slot: *mut Slot) {
     let Some(slot) = slot.as_ref() else { return };
     let s = slot.state.get();
-    let r = arch::regs(uc);
-    while (*s).depth > 0 {
-        (*s).depth -= 1;
-        let stack = &(*s).stack;
-        let Some(frame) = stack.get((*s).depth).copied() else {
-            return;
-        };
-        if frame.sp + 8 < arch::sp(r) {
-            continue;
-        }
+    let r = &mut uc.regs;
+    if let Some(frame) = (*s).pop(arch::sp(r)) {
         arch::set_pc(r, frame.ret as usize);
         if let Some(site) = sites().find(|site| site.code.addr == frame.function) {
             run(site, uc, s, frame.ret as usize, true);
         }
-        return;
     }
 }
 
-unsafe fn hit(site: &Site, uc: &mut ucontext_t, tls: *mut *mut Slot) {
+unsafe fn hit(site: &Site, uc: &mut UContext, tls: *mut *mut Slot) {
     let code = &site.code;
     if let Some(slot) = claim(tls).as_ref() {
         let s = slot.state.get();
         if (*s).regs.is_null() {
             run(site, uc, s, code.addr, false);
             if let Some(value) = (*s).replacement {
-                arch::finish(arch::regs(uc), value);
+                let ret = *arch::ra(&mut uc.regs);
+                arch::finish(&mut uc.regs, value, ret);
                 return;
             }
         }
     }
     if code.slot != 0 {
-        arch::set_pc(arch::regs(uc), code.slot)
+        arch::set_pc(&mut uc.regs, code.slot)
     }
     #[cfg(target_arch = "riscv64")]
     if code.insn.emulate {
-        arch::emulate(arch::regs(uc), code.insn, code.addr)
+        arch::emulate(&mut uc.regs, code.insn, code.addr)
     }
 }
 
-unsafe extern "C" fn on_trap(sig: i32, info: *mut siginfo_t, ctx: *mut c_void) {
+unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
     let tls = bpftime_trap_tls(1).cast::<*mut Slot>();
-    let uc = &mut *ctx.cast::<ucontext_t>();
-    let pc = arch::pc(arch::regs(uc));
+    let uc = &mut *ctx.cast::<UContext>();
+    let pc = arch::pc(&uc.regs);
     if !info.is_null() && (*info).si_code <= 0 {
         forward(sig, info, ctx);
     } else if pc == TRAMPOLINE.load(Acquire) {
@@ -288,7 +254,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut siginfo_t, ctx: *mut c_void) {
         if site.code.addr == pc {
             hit(site, uc, tls)
         } else {
-            arch::set_pc(arch::regs(uc), site.code.addr + site.code.insn.len)
+            arch::set_pc(&mut uc.regs, site.code.addr + site.code.insn.len)
         }
     } else {
         forward(sig, info, ctx);

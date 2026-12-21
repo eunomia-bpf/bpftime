@@ -8,12 +8,12 @@ else()
 endif()
 add_custom_command(OUTPUT ${dir}/trap.o
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-            ${CARGO_EXECUTABLE} build --release --locked ${arch} --target-dir ${dir}
+            ${CARGO_EXECUTABLE} build --release --locked --offline ${arch} --target-dir ${dir}
     COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,-u,bpftime_trap_attach
             -o ${dir}/trap.o ${dir}/${triple}/release/libbpftime_trap.a
     COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trap_* ${dir}/trap.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS Cargo.toml Cargo.lock src/lib.rs src/patch.rs src/signal.rs
+    DEPENDS Cargo.toml Cargo.lock src/lib.rs src/os.rs src/state.rs src/patch.rs src/signal.rs
             src/riscv64.rs src/aarch64.rs src/x86_64.rs)
 
 add_library(bpftime_trap_uprobe_attach_impl STATIC ${uprobe_sources} ${dir}/trap.o)

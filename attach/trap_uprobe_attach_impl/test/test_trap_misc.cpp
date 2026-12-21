@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <memory>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 using namespace bpftime;
 using namespace bpftime::attach::trap;
@@ -20,6 +22,23 @@ extern "C" TRAP_TEST_TARGET int __trap_private_data_target(int x)
 {
 	asm("");
 	return x + 1;
+}
+
+TEST_CASE("Trap backend: teardown skips an already detached entry")
+{
+	auto addr = (uintptr_t)&__trap_private_data_target;
+	{
+		trap_attach_impl man;
+		int id = man.create_uprobe_at((void *)addr, [](const pt_regs &) {});
+		REQUIRE(id >= 0);
+		// Remove the backend entry while leaving the manager's record stale.
+		bool removed = false;
+		REQUIRE(bpftime_trap_detach((uintptr_t)&man, addr, id,
+					    &removed) == 0);
+		REQUIRE(removed);
+		REQUIRE(man.detach_by_func_addr((void *)addr) == -ENOENT);
+	}
+	REQUIRE(__trap_private_data_target(41) == 42);
 }
 
 TEST_CASE("Trap backend: empty callbacks are rejected before interception")
@@ -182,4 +201,35 @@ TEST_CASE("Trap backend: chains to a pre-existing SIGTRAP handler")
 	raise(SIGTRAP);
 	REQUIRE(host_handler_hits == 2);
 	REQUIRE(sigaction(SIGTRAP, &saved, nullptr) == 0);
+}
+
+__attribute__((noinline)) static int self_teardown_target(int value)
+{
+	asm volatile("" : "+r"(value));
+	return value + 1;
+}
+
+TEST_CASE("trap callback can destroy its own attachment")
+{
+	using bpftime::attach::trap::trap_attach_impl;
+	std::optional<trap_attach_impl> owner(std::in_place);
+	int hits = 0;
+	int observed = 0;
+	auto values = std::make_shared<std::vector<int>>(64, 42);
+	std::weak_ptr<std::vector<int>> lifetime = values;
+	auto target = &self_teardown_target;
+	REQUIRE(owner->create_uprobe_at(
+			(void *)target,
+			[&, values = std::move(values)](const auto &) {
+				++hits;
+				owner.reset();
+				if (!lifetime.expired())
+					observed = values->front();
+			}) >= 0);
+	REQUIRE(target(41) == 42);
+	REQUIRE_FALSE(owner.has_value());
+	REQUIRE(observed == 42);
+	REQUIRE(lifetime.expired());
+	REQUIRE(target(42) == 43);
+	REQUIRE(hits == 1);
 }
