@@ -112,12 +112,12 @@ jobs:
         run: |
           # A separate build tree keeps the frida build (and its ccache hits)
           # intact instead of deleting the build directory.
-          cmake -DTEST_LCOV=ON -B build-syscall -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
+          cmake -DTEST_LCOV=ON -DBPFTIME_ENABLE_UNIT_TESTING=ON -B build-syscall -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
           cmake --build build-syscall --config Debug --target bpftime_syscall_trace_attach_tests -j$(nproc)
 
       - name: Run syscall trace uprobe attach tests
         run: |
-          ./build-syscall/attach/syscall_trace_attach_impl/bpftime_syscall_trace_attach_tests
+          ctest --test-dir build-syscall --no-tests=error --output-on-failure -R '^bpftime_syscall_trace_attach_tests$'
       - name: Generate coverage
         run: bash cmake/coverage.sh build build-syscall
       - uses: actions/upload-artifact@v4

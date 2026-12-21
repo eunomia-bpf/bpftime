@@ -701,7 +701,7 @@ unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
     register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-tests")))]
 unsafe fn destroy_from_reader(owner: Addr) {
     let reader = tls!("inline_reader", *const Site);
     *reader = &SITES[0];
@@ -709,7 +709,11 @@ unsafe fn destroy_from_reader(owner: Addr) {
     *reader = core::ptr::null();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-tests"))]
+#[path = "../live.rs"]
+mod live;
+
+#[cfg(all(test, not(feature = "native-tests")))]
 mod tests {
     extern crate std;
     use super::*;

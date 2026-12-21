@@ -306,3 +306,52 @@ impl State {
         self.sample_wall(ctx);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn comm_and_cpu_ticks() {
+        let line = b"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0";
+        assert_eq!(ticks(line), Some(579));
+        assert_eq!(ticks(b"broken_stat_line"), None);
+    }
+    #[test]
+    fn stack_and_ring_sizes() {
+        let stack = "BPFTIME_PERF_STACK_BYTES";
+        let pages = "BPFTIME_PERF_RING_PAGES";
+        env::remove_var(stack);
+        env::remove_var(pages);
+        unsafe {
+            assert_eq!(bpftime_perf_event_stack(), 8192);
+            for (bytes, page, n) in [
+                (8192, 4096, 16),
+                (8192, 65536, 1),
+                (65528, 65536, 4),
+                (32768, 4096, 32),
+                (65528, 4096, 64),
+            ] {
+                assert_eq!(bpftime_perf_event_pages(bytes, page), n);
+            }
+            for (s, n) in [
+                ("24581", 24576),
+                ("128", 1024),
+                ("999999", 65528),
+                ("invalid", 8192),
+                (" -1", 8192),
+            ] {
+                env::set_var(stack, s);
+                assert_eq!(bpftime_perf_event_stack(), n);
+            }
+            for (s, n) in [("20", 32), ("999999", 1024), ("bogus", 16)] {
+                env::set_var(pages, s);
+                assert_eq!(bpftime_perf_event_pages(8192, 4096), n);
+            }
+        }
+        env::remove_var(stack);
+        env::remove_var(pages);
+    }
+}
