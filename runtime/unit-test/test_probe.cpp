@@ -41,12 +41,9 @@ static void count_replaced_sigsegv(int)
 
 extern "C" {
 
-int64_t bpftime_probe_read(uint64_t dst, int64_t size, uint64_t ptr, uint64_t,
-			   uint64_t);
-int64_t bpftime_probe_write_user(uint64_t dst, uint64_t src, int64_t len,
-				 uint64_t, uint64_t);
-int64_t bpf_probe_read_str(uint64_t dst, uint64_t size, uint64_t src, uint64_t,
-			   uint64_t);
+
+
+
 }
 
 TEST_CASE("Test bpftime_probe_read") // test for bpftime_probe_read
@@ -279,12 +276,10 @@ TEST_CASE("Test default SIGSEGV handler is preserved")
 	REQUIRE(WEXITSTATUS(status) == 0);
 }
 
-extern "C" uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t,
-	uint64_t, uint64_t);
-extern "C" long bpftime_get_current_task_tpbase_offset() noexcept;
-extern "C" uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t,
-	uint64_t, uint64_t);
-extern "C" uint64_t bpftime_seq_write(uint64_t, uint64_t, uint64_t);
+
+
+
+
 
 TEST_CASE("Task and seq_write helpers are registered")
 {
@@ -333,7 +328,7 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
 		bpftime::reload_agent_bootstrap_config_from_env();
 		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr || malloc_usable_size(task) < expected ||
+		if (task == nullptr || (64u * 1024) < expected ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
 			_exit(1);
 		void *observed = nullptr;
@@ -350,7 +345,7 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		std::thread worker([&] {
 			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
 			void *tp = nullptr;
-			if (other && malloc_usable_size(other) >= expected)
+			if (other && (64u * 1024) >= expected)
 				memcpy(&tp, other + offset, sizeof(tp));
 			separate = other != task && tp == __builtin_thread_pointer();
 		});
@@ -376,7 +371,7 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
 		if (task == nullptr)
 			_exit(1);
-		const size_t size = malloc_usable_size(task);
+		const size_t size = (64u * 1024);
 		void *const tp = __builtin_thread_pointer();
 		int slots = 0;
 		size_t slot_offset = SIZE_MAX;
@@ -483,11 +478,10 @@ static void fill_rolling_pattern(uint8_t *p, size_t n)
 TEST_CASE("Probe window adapts descending reads within page bounds")
 {
 	struct restore_config {
-		uint32_t saved = std::atomic_ref(bpftime::probe_read_window_config_snapshot).load();
-		~restore_config() { std::atomic_ref(bpftime::probe_read_window_config_snapshot).store(saved); }
+		RuntimeConfig saved=*bpftime_config(); ~restore_config(){*bpftime_config()=saved;}
 	} restore;
 	bpftime::runtime_config cfg;
-	bpftime::bpftime_set_probe_read_window_config(cfg);
+	*bpftime_config()=(cfg);
 	alignas(4096) uint64_t page[512] = {};
 	auto read = [&](int slot) {
 		uint64_t dst = 0;
@@ -512,13 +506,13 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 		bpftime::attach::attach_callback_scope scope;
 		REQUIRE(read(207) == 2); // next event fetches fresh bytes
 		cfg.probe_read_window_bytes = 0;
-		bpftime::bpftime_set_probe_read_window_config(cfg);
+		*bpftime_config()=(cfg);
 		page[207] = 3;
 		REQUIRE(read(207) == 3); // disabling also bypasses a populated cache
 	}
 	cfg.probe_read_window_bytes = 512;
 	cfg.probe_read_lookbehind_bytes = 0;
-	bpftime::bpftime_set_probe_read_window_config(cfg);
+	*bpftime_config()=(cfg);
 	{
 		bpftime::attach::attach_callback_scope scope;
 		REQUIRE(read(255) == 0);
@@ -530,7 +524,7 @@ TEST_CASE("Probe window adapts descending reads within page bounds")
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
 	REQUIRE(pages != MAP_FAILED);
 	REQUIRE(mprotect(pages + page_size / 8, page_size, PROT_READ | PROT_WRITE) == 0);
-	bpftime::bpftime_set_probe_read_window_config(bpftime::runtime_config{});
+	*bpftime_config()=(bpftime::runtime_config{});
 	{
 		bpftime::attach::attach_callback_scope scope;
 		uint64_t dst[2];

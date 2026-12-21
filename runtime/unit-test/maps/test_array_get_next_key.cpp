@@ -38,24 +38,21 @@ TEST_CASE("kernel mmapable array map indexes four-byte values by stride")
 	bpf_map_info info = {};
 	uint32_t info_len = sizeof(info);
 	REQUIRE(bpf_obj_get_info_by_fd(fd, &info, &info_len) == 0);
-	test_managed_shm mem("KArrayStride", 20 << 20);
+	test_global_shm mem("KArrayStride");
 	{
-		kernel_user_map_impl map(
-			shm_init_ctx(mem.shm), shm_map_slot{ 7 },
-			bpftime::bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_ARRAY, info.id,
-			vs, n);
+		REQUIRE(bpftime_maps_create(7,"stride",{.type=1002,.key_size=4,.value_size=vs,.max_ents=n,.kernel_bpf_map_id=info.id})==7);
 		for (uint32_t k = 0; k < n; ++k) {
 			uint32_t w = 0x9E3779B1u * (k + 1);
 			REQUIRE(bpf_map_update_elem(fd, &k, &w, BPF_ANY) == 0);
-			REQUIRE(*(uint32_t *)map.elem_lookup(&k) == w);
+			REQUIRE(*(uint32_t *)bpftime_map_lookup_elem(7,&k) == w);
 			uint32_t u = 0x85EBCA77u ^ (k * 0x01010101u);
-			REQUIRE(map.elem_update(&k, &u, BPF_ANY) == 0);
+			REQUIRE(bpftime_map_update_elem(7,&k, &u, BPF_ANY) == 0);
 			uint32_t got = 0;
 			REQUIRE(bpf_map_lookup_elem(fd, &k, &got) == 0);
 			REQUIRE(got == u);
 		}
 		uint32_t mid = n / 2;
-		REQUIRE(map.elem_delete(&mid) == 0);
+		REQUIRE(bpftime_map_delete_elem(7,&mid) == 0);
 		uint32_t zeroed = 1;
 		REQUIRE(bpf_map_lookup_elem(fd, &mid, &zeroed) == 0);
 		REQUIRE(zeroed == 0);

@@ -80,31 +80,8 @@ void operator delete[](void *p, std::size_t) noexcept
 // ---- real Frida attach context, overriding the weak mock in bpf_helper ---
 static attach::frida_attach_impl *g_frida = nullptr;
 
-bpftime::bpf_attach_ctx *try_get_global_attach_ctx() noexcept
-{
-	static bpf_attach_ctx ctx;
-	static const bool initialized = [] {
-		// Fuzzy (frame-pointer) backtracer: fault-tolerant when the walk
-		// crosses Frida's interceptor trampoline, unlike the libunwind
-		// accurate backtracer on aarch64. The #974 caching change is
-		// backtracer-agnostic, so either one exercises the same path.
-		auto impl = std::make_unique<attach::frida_attach_impl>(true);
-		g_frida = impl.get();
-		ctx.register_attach_impl(
-			{ attach::ATTACH_UPROBE }, std::move(impl),
-			[](const std::string_view &, int &) {
-				return std::unique_ptr<attach::attach_private_data>();
-			});
-		return true;
-	}();
-	(void)initialized;
-	return &ctx;
-}
 
-extern "C" int64_t bpftime_get_stackid(uint64_t, uint64_t, uint64_t, uint64_t,
-				       uint64_t);
-extern "C" int64_t bpftime_get_stack(uint64_t, uint64_t, uint64_t, uint64_t,
-				     uint64_t);
+
 
 // ---- deep noinline call chain so Gum walks several real frames ----------
 extern "C" __attribute__((noinline)) uint64_t bench_leaf(uint64_t x)
@@ -262,7 +239,7 @@ int main()
 		return 1;
 	}
 
-	(void)try_get_global_attach_ctx();
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);bpftime_config()->enable_frida_fuzzy_backtracer=true;g_frida=static_cast<attach::frida_attach_impl *>(attach::backend<attach::frida_attach_impl,attach::attach_private_data,attach::ATTACH_UPROBE>(ctx.get()));
 	if (g_frida->create_uprobe_at((void *)&bench_leaf, on_leaf) < 0) {
 		std::fprintf(stderr, "create_uprobe_at failed\n");
 		return 1;

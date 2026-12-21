@@ -197,14 +197,19 @@ pub fn dead(pid: i32) -> bool {
 #[cfg(target_os = "macos")]
 pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
     extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn shm_open(path: *const u8, flags: i32, ...) -> i32;
         fn __error() -> *const i32;
     }
     let flags = if create { 0xa02 } else { 2 * usize::from(!ro) };
     unsafe {
-        let fd = shm_open(path.as_ptr().cast(), flags as i32 | 0x1000000, 0o600u32);
+        let fd = shm_open(path.as_ptr().cast(), flags as i32, 0o600u32);
         if fd < 0 {
             -*__error()
+        } else if fcntl(fd, 2, 1i32) < 0 {
+            let e = -*__error();
+            close(fd);
+            e
         } else {
             fd
         }

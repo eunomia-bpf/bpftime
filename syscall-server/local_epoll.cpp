@@ -4,7 +4,9 @@
  * All rights reserved.
  */
 #include "local_epoll.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -53,8 +55,7 @@ constinit registration entries[MAX_LOCAL_EPOLL_ENTRIES];
 
 epoll_id find_epfd(int fd) noexcept
 {
-	const auto &shm = shm_holder.global_shared_memory;
-	const auto session = shm.local_generation();
+	const auto session = bpftime_generation();
 	if (fd < 0 || session == 0)
 		return { vacant, 0 };
 	for (size_t i = 0; i < MAX_LOCAL_EPOLL_INSTANCES; ++i) {
@@ -62,7 +63,7 @@ epoll_id find_epfd(int fd) noexcept
 		auto id = slot.id.load(std::memory_order_acquire);
 		if (id.fd == fd &&
 		    slot.session.load(std::memory_order_acquire) == session &&
-		    !shm.is_exist_fake_fd(fd))
+		    !bpftime_handler(fd,0))
 			return { static_cast<int>(i), id.generation };
 	}
 	return { vacant, 0 };
@@ -74,7 +75,7 @@ bool live(epoll_id owner) noexcept
 	const auto id = slot.id.load(std::memory_order_acquire);
 	return id.fd != vacant && id.generation == owner.generation &&
 	       slot.session.load(std::memory_order_acquire) ==
-		       shm_holder.global_shared_memory.local_generation();
+		       bpftime_generation();
 }
 
 int add_entry(int epfd, int fd, bool is_ringbuf, epoll_data_t data) noexcept
@@ -99,11 +100,10 @@ int add_entry(int epfd, int fd, bool is_ringbuf, epoll_data_t data) noexcept
 		if (!e.source.compare_exchange_strong(old, claim))
 			continue;
 		const auto gen = (old.generation + 1) & ~publishing;
-		const auto &shm = shm_holder.global_shared_memory;
 		const bool valid =
 			is_ringbuf ?
-				shm.try_get_ringbuf_map_impl(fd) != nullptr :
-				shm.try_get_software_perf_data(fd) != nullptr;
+				bpftime_is_ringbuf_map(fd) :
+				bpftime_perf_data(fd) != nullptr;
 		e.owner.store(owner, std::memory_order_release);
 		e.data.store(data, std::memory_order_release);
 		auto expected = claim;
@@ -117,15 +117,15 @@ int add_entry(int epfd, int fd, bool is_ringbuf, epoll_data_t data) noexcept
 	return errno = ENOSPC, -1;
 }
 
-int find_ringbuf_alias(const bpftime_shm &shm, int exclude_fd,
-		       ringbuf_map_impl *impl) noexcept
+int find_ringbuf_alias(int exclude_fd,
+		       void *impl) noexcept
 {
-	const auto *mgr = shm.get_manager();
-	const size_t n = mgr ? mgr->size() : 0;
+	const auto mgr = bpftime_capacity();
+	const size_t n = mgr ? mgr : 0;
 	for (size_t j = 0; j < n; ++j) {
 		const int cand = static_cast<int>(j);
 		if (cand != exclude_fd &&
-		    shm.try_get_ringbuf_map_impl(cand) == impl)
+		    bpftime_map_storage(cand) == impl)
 			return cand;
 	}
 	return -1;
@@ -134,13 +134,12 @@ int find_ringbuf_alias(const bpftime_shm &shm, int exclude_fd,
 
 int bpftime_epoll_create_at(int fd)
 {
-	auto &shm = shm_holder.global_shared_memory;
-	const auto *mgr = shm.get_manager();
-	const auto session = shm.local_generation();
-	if (fd < 0 || !mgr || static_cast<size_t>(fd) >= mgr->size() ||
+	const auto mgr = bpftime_capacity();
+	const auto session = bpftime_generation();
+	if (fd < 0 || !mgr || static_cast<size_t>(fd) >= mgr ||
 	    !session)
 		return errno = EINVAL, -1;
-	if (shm.is_exist_fake_fd(fd) || find_epfd(fd).index != vacant)
+	if (bpftime_handler(fd,0) || find_epfd(fd).index != vacant)
 		return errno = EEXIST, -1;
 	for (auto &slot : instances) {
 		auto old = slot.id.load(std::memory_order_acquire);
@@ -161,18 +160,18 @@ int bpftime_epoll_create_at(int fd)
 
 int bpftime_epoll_create()
 {
-	auto &shm = shm_holder.global_shared_memory;
 	// Syscall-server mode: allocate_unused_slot() reserves a real
 	// /dev/null descriptor through the handle fd hooks. Standalone: a
 	// pure high-end shared-memory index; the allocator skips live epoll
 	// numbers through its optional epoll predicate.
-	int fd = shm.allocate_unused_slot();
+	bpftime_epoll_hook(bpftime_is_epoll_handler);
+	int fd = bpftime_reserve_fd();
 	if (fd < 0) {
 		errno = fd == -ENOSPC ? ENOSPC : EINVAL;
 		return -1;
 	}
 	if (bpftime_epoll_create_at(fd) < 0) {
-		shm.release_unused_slot(fd);
+		bpftime_release_fd(fd);
 		errno = ENOSPC;
 		return -1;
 	}
@@ -187,8 +186,7 @@ int bpftime_is_epoll_handler(int fd)
 int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 				    epoll_data_t extra_data)
 {
-	auto &shm = shm_holder.global_shared_memory;
-	if (!shm.try_get_ringbuf_map_impl(ringbuf_fd)) {
+	if (!bpftime_is_ringbuf_map(ringbuf_fd)) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -198,7 +196,7 @@ int bpftime_add_ringbuf_fd_to_epoll(int ringbuf_fd, int epoll_fd,
 int bpftime_add_software_perf_event_fd_to_epoll(int swpe_fd, int epoll_fd,
 						epoll_data_t extra_data)
 {
-	if (!shm_holder.global_shared_memory.try_get_software_perf_data(
+	if (!bpftime_perf_data(
 		    swpe_fd)) {
 		errno = EINVAL;
 		return -1;
@@ -220,7 +218,6 @@ void bpftime_local_epoll_on_fd_close(int fd)
 {
 	if (fd < 0 || bpftime_local_epoll_close(fd))
 		return;
-	auto &shm = shm_holder.global_shared_memory;
 	int alias = vacant;
 	bool searched = false;
 	for (auto &e : entries) {
@@ -234,8 +231,8 @@ void bpftime_local_epoll_on_fd_close(int fd)
 				continue;
 		}
 		if (!searched) {
-			if (auto *impl = shm.try_get_ringbuf_map_impl(fd))
-				alias = find_ringbuf_alias(shm, fd, impl);
+			if (auto *impl = bpftime_is_ringbuf_map(fd)?bpftime_map_storage(fd):nullptr)
+				alias = find_ringbuf_alias(fd, impl);
 			searched = true;
 		}
 		e.source.compare_exchange_strong(
@@ -250,7 +247,6 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 		errno = EINVAL;
 		return -1;
 	}
-	auto &shm = shm_holder.global_shared_memory;
 	using namespace std::chrono;
 	auto start_time = steady_clock::now();
 	const auto owner = find_epfd(fd);
@@ -271,16 +267,7 @@ int bpftime_epoll_wait(int fd, struct epoll_event *out_evts, int max_evt,
 			    e.owner.load(std::memory_order_acquire) != owner)
 				continue;
 			auto data = e.data.load(std::memory_order_acquire);
-			bool ready = false;
-			if (auto *r = shm.try_get_ringbuf_map_impl(source.fd))
-				ready = bpftime_rs_ringbuf_has_data(
-						r->data.get(),
-						r->consumer_pos.get(),
-						r->producer_pos.get(),
-						r->max_ent) != 0;
-			else if (auto *sw = shm.try_get_software_perf_data(
-					 source.fd))
-				ready = sw->has_data();
+			bool ready=bpftime_ready(source.fd);
 			if (ready &&
 			    e.source.load(std::memory_order_acquire) ==
 				    source &&

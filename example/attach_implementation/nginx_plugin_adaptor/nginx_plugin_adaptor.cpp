@@ -20,7 +20,7 @@ struct request_filter_argument {
 	const char *accept_prefix;
 };
 
-static std::optional<bpf_attach_ctx> ctx_holder;
+static std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx_holder{nullptr,bpftime_ctx_destroy};
 
 extern "C" int nginx_plugin_example_run_filter(const char *url)
 {
@@ -31,12 +31,10 @@ extern "C" int nginx_plugin_example_initialize()
 {
 	spdlog::cfg::load_env_levels();
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-	ctx_holder.emplace();
+	ctx_holder.reset(bpftime_attach_ctx_create());
 	// Save the trigger function to a global variable, after that, we can
 	// call it when nginx received any requests.
-	trigger_event = simple_attach::add_simple_attach_impl_to_attach_ctx(
-		NGINX_REQUEST_FILTER_ATTACH_TYPE,
-		[&](const std::string &attach_argument,
+	auto *source=static_cast<simple_attach::simple_attach_impl *>(attach::register_backend<simple_attach::simple_attach_impl,simple_attach::simple_attach_private_data,NGINX_REQUEST_FILTER_ATTACH_TYPE>(ctx_holder.get(),std::make_unique<simple_attach::simple_attach_impl>([&](const std::string &attach_argument,
 		    const std::string &trigger_argument,
 		    const attach::ebpf_run_callback &run_ebpf_program) -> int {
 			uint64_t ret;
@@ -54,11 +52,11 @@ extern "C" int nginx_plugin_example_initialize()
 			}
 			return ret != 0;
 		},
-		*ctx_holder);
-
-	int res = ctx_holder->init_attach_ctx_from_handlers(
-		bpftime_get_runtime_config());
-	if (res != 0) {
+		NGINX_REQUEST_FILTER_ATTACH_TYPE)));
+    if(!source)return -EINVAL;
+    trigger_event=[source](const std::string &s){return source->trigger(s);};
+    int res=bpftime_attach_ctx_init_from_handlers(ctx_holder.get(),nullptr);
+    if (res != 0) {
 		SPDLOG_ERROR("Failed to initialize attach context: {}", res);
 		return res;
 	}

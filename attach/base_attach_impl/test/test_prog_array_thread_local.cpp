@@ -4,8 +4,12 @@
  * All rights reserved.
  */
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
-#include "handler/map_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linux/filter.h>
 
@@ -96,24 +100,22 @@ TEST_CASE("prog array lookup keeps a per-thread result slot",
 
 	// Out-of-range and empty entries report explicit errors via err_out
 	// without mutating errno.
-	auto *map_handler = std::get_if<bpf_map_handler>(
-		&shm_holder.global_shared_memory.get_handler(prog_array_fd));
-	REQUIRE(map_handler != nullptr);
+	REQUIRE(bpftime_is_prog_array(prog_array_fd));
 	int bad_key = 4, err = 0;
 	errno = EDOM;
-	REQUIRE(map_handler->map_lookup_elem(&bad_key, true, &err) == nullptr);
+	REQUIRE(bpftime_map_lookup(prog_array_fd,&bad_key, &err) == nullptr);
 	REQUIRE(err == -EINVAL);
 	int empty_key = 2;
 	err = 0;
-	REQUIRE(map_handler->map_lookup_elem(&empty_key, true, &err) == nullptr);
+	REQUIRE(bpftime_map_lookup(prog_array_fd,&empty_key, &err) == nullptr);
 	REQUIRE(err == -ENOENT);
 	REQUIRE(errno == EDOM);
 
 	bpftime_close(target_fd_a);
-	REQUIRE(map_handler->map_lookup_elem(&key0, true, &err) == nullptr);
+	REQUIRE(bpftime_map_lookup(prog_array_fd,&key0, &err) == nullptr);
 	REQUIRE(err == -ENOENT);
 	REQUIRE(bpftime_map_delete_elem(prog_array_fd, &key1) == 0);
-	REQUIRE(map_handler->map_lookup_elem(&key1, true, &err) == nullptr);
+	REQUIRE(bpftime_map_lookup(prog_array_fd,&key1, &err) == nullptr);
 	REQUIRE(err == -ENOENT);
 
 	bpftime_destroy_global_shm();

@@ -11,8 +11,7 @@
 #endif
 
 extern "C" {
-uint64_t bpftime_get_current_pid_tgid(uint64_t, uint64_t, uint64_t, uint64_t,
-				      uint64_t);
+
 }
 
 static uint64_t call_helper()

@@ -45,7 +45,7 @@ class simple_attach_impl : public attach::base_attach_impl {
 
 struct simple_attach_private_data : public attach::attach_private_data {
 	std::string data;
-	simple_attach_private_data(const std::string_view &data) : data(data)
+	simple_attach_private_data(const std::string_view &data={}) : data(data)
 	{
 	}
 	int initialize_from_string(const std::string_view &sv) override
@@ -54,26 +54,6 @@ struct simple_attach_private_data : public attach::attach_private_data {
 		return 0;
 	}
 };
-
-// The trigger borrows the implementation owned by the context.
-template <class Context>
-inline std::function<int(const std::string &)>
-add_simple_attach_impl_to_attach_ctx(int attach_type, callback_type &&callback,
-				     Context &attach_ctx)
-{
-	auto impl = std::make_unique<simple_attach_impl>(
-		std::move(callback), attach_type);
-	auto impl_ptr = impl.get();
-	int rc = attach_ctx.register_attach_impl(
-		{ attach_type }, std::move(impl),
-		[](std::string_view arg, int &err) {
-			err = 0;
-			return std::make_unique<simple_attach_private_data>(arg);
-		});
-	if (rc < 0)
-		return [rc](const std::string &) { return rc; };
-	return [impl_ptr](const std::string &s) { return impl_ptr->trigger(s); };
-}
 
 } // namespace bpftime::simple_attach
 

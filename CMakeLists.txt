@@ -217,23 +217,23 @@ add_subdirectory(runtime)
 # via whole-archive, its strong GPU hook definitions override the runtime's
 # weak fallback symbols.
 if(${BPFTIME_ENABLE_CUDA_ATTACH})
-  target_link_libraries(runtime PUBLIC bpftime_nv_attach_impl)
-  target_compile_definitions(runtime PUBLIC BPFTIME_ENABLE_CUDA_ATTACH=1)
+  target_link_libraries(runtime INTERFACE bpftime_nv_attach_impl)
+  target_compile_definitions(runtime INTERFACE BPFTIME_ENABLE_CUDA_ATTACH=1)
   add_dependencies(runtime bpftime_vm_compat llvmbpf_vm bpftime_nv_attach_impl)
-  target_link_libraries(runtime PUBLIC bpftime_vm_compat llvmbpf_vm)
-  target_include_directories(runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
+  target_link_libraries(runtime INTERFACE bpftime_vm_compat llvmbpf_vm)
+  target_include_directories(runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
 endif()
 if(${BPFTIME_ENABLE_ROCM_ATTACH})
   include(cmake/rocm.cmake)
   find_rocm()
   message(STATUS "runtime rocm libs= ${ROCM_LIBS}")
-  target_include_directories(runtime PUBLIC ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
-  target_link_directories(runtime PUBLIC ${ROCM_LIBRARY_PATH})
-  target_link_libraries(runtime PUBLIC ${ROCM_LIBS} bpftime_rocm_attach_impl)
-  target_compile_definitions(runtime PUBLIC BPFTIME_ENABLE_ROCM_ATTACH=1)
+  target_include_directories(runtime INTERFACE ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
+  target_link_directories(runtime INTERFACE ${ROCM_LIBRARY_PATH})
+  target_link_libraries(runtime INTERFACE ${ROCM_LIBS} bpftime_rocm_attach_impl)
+  target_compile_definitions(runtime INTERFACE BPFTIME_ENABLE_ROCM_ATTACH=1)
   add_dependencies(runtime bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_link_libraries(runtime PUBLIC bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_include_directories(runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
+  target_link_libraries(runtime INTERFACE bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
+  target_include_directories(runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
 endif()
 
 # The syscall server is a top-level component: it links the `runtime`
@@ -256,11 +256,11 @@ endif()
 
 # option to use probe read/write checks
 if(ENABLE_PROBE_READ_CHECK)
-  target_compile_definitions(runtime PRIVATE ENABLE_PROBE_READ_CHECK=1)
+  target_compile_definitions(runtime INTERFACE ENABLE_PROBE_READ_CHECK=1)
 endif()
 
 if(ENABLE_PROBE_WRITE_CHECK)
-  target_compile_definitions(runtime PRIVATE ENABLE_PROBE_WRITE_CHECK=1)
+  target_compile_definitions(runtime INTERFACE ENABLE_PROBE_WRITE_CHECK=1)
 endif()
 
 # add to single archive if option is enabled
@@ -296,12 +296,12 @@ if(${BPFTIME_BUILD_STATIC_LIB})
     bpftime_add_static_lib_component_command(bpftime_syscall_trace_attach_impl)
   endif()
 
-  bpftime_add_static_lib_component_command(runtime)
   get_directory_property(runtime_archive DIRECTORY runtime DEFINITION RUST_RS_ARCHIVE)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # As in attach/uprobe.cmake, pull the single release codegen unit and
     # its dependencies without repacking unrelated compiler builtins.
     list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
+      COMMAND ${CMAKE_COMMAND} -E make_directory objs/runtime
       COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive})
   else()
     bpftime_add_libs_component_command(${runtime_archive})
@@ -309,10 +309,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
   list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs ${runtime_archive})
   if(TARGET bpftime_kernel_user_map_impl)
     bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
-    # Keep only strong backend definitions in the aggregate; otherwise a
-    # runtime object can satisfy its own calls with weak fallbacks.
-    list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
-      COMMAND ${CMAKE_COMMAND} -E remove objs/runtime/kernel_user_map_fallbacks.cpp.o)
   endif()
   bpftime_add_static_lib_component_command(spdlog)
   add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)

@@ -6,7 +6,9 @@
 #include "attach_ebpf_helper.hpp"
 #include <memory>
 #include <cstdlib>
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 using namespace bpftime;
 
 extern "C" int
@@ -23,7 +25,7 @@ TEST_CASE("Test probing internal functions")
 	bpftime::runtime_config config;
 	REQUIRE(__bpftime_test_uprobe_with_ebpf__my_function(1, "hello aaa",
 							     'c') == 35);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(std::move(config));
+	bpftime::bpftime_set_runtime_config(std::move(config));
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(ebpf_prog_path),
 		bpftime_object_close);

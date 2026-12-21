@@ -14,11 +14,13 @@
 #include "attach_ebpf_helper.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "uprobe_attach_private_data.hpp"
-#include "handler/handler_manager.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cstring>
 #include <cstdlib>
 #include <memory>
-#include <bpftime_shm_internal.hpp>
+#include <string>
 using namespace bpftime;
 
 extern "C" __attribute__((noinline, noclone)) int
@@ -39,7 +41,7 @@ TEST_CASE("Test probing internal functions with the trap backend")
 	config.set_vm_name(DEFAULT_VM_NAME);
 	REQUIRE(__bpftime_test_uprobe_with_ebpf_trap__my_function(1, "hello aaa",
 							     'c') == 35);
-	bpftime::shm_holder.global_shared_memory.set_runtime_config(std::move(config));
+	bpftime::bpftime_set_runtime_config(std::move(config));
 	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
 		bpftime_object_open(ebpf_prog_path),
 		bpftime_object_close);
@@ -222,43 +224,37 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 {
 	for (int helper : { 6, 67, 173 }) {
 		CAPTURE(helper);
-		test_managed_shm fixture("bpftime_trap_admission", 1 << 20);
-		auto &segment = fixture.shm;
-		REQUIRE(segment.get_segment_manager() != nullptr);
-		auto *manager = shm_construct<handler_manager>(
-			segment, "manager", segment, 8);
-		REQUIRE(manager != nullptr);
+		test_global_shm fixture("bpftime_trap_admission");
+		runtime_config config;
+		config.set_vm_name(DEFAULT_VM_NAME);
+		config.jit_enabled = false;
+		config.enable_kernel_helper_group = true;
+		bpftime_set_runtime_config(std::move(config));
 		ebpf_inst code[] = {
 			{ .code = 0x85, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = helper },
 			{ .code = 0x95, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0 },
 		};
-		REQUIRE(manager->set_handler(0, bpf_prog_handler(segment, code, 2,
-			"admission", 0), segment) >= 0);
-		bpf_perf_event_handler event(false, 0, -1, "", 0, segment);
-		event.enable();
-		REQUIRE(manager->set_handler(1, std::move(event), segment) >= 0);
-		REQUIRE(manager->set_handler(2, bpf_link_handler(0, 1), segment) >= 0);
+		REQUIRE(bpftime_progs_create(0, code, 2, "admission", 0) == 0);
 		auto *target = (void *)__bpftime_test_uprobe_with_ebpf_trap__my_function;
+		auto addr = std::to_string(reinterpret_cast<uintptr_t>(target));
+		int event = bpftime_add_custom_perf_event(attach::ATTACH_UPROBE,
+							  addr.c_str());
+		REQUIRE(event >= 0);
+		REQUIRE(bpftime_perf_event_enable(event) == 0);
+		REQUIRE(bpftime_attach_perf_to_bpf(event, 0) >= 0);
 		uint8_t original[4];
 		memcpy(original, target, sizeof(original));
 		{
-			bpf_attach_ctx ctx;
-			auto impl = std::make_unique<attach::trap::trap_attach_impl>();
-			auto *trap = impl.get();
-			ctx.register_attach_impl({ attach::ATTACH_UPROBE }, std::move(impl),
-				[target](const std::string_view &, int &err)
-					-> std::unique_ptr<attach::attach_private_data> {
-					err = 0;
-					auto data = std::make_unique<attach::uprobe_attach_private_data>();
-					data->addr = (uintptr_t)target;
-					return data;
-				});
-			runtime_config config;
-			config.set_vm_name(DEFAULT_VM_NAME);
-			config.jit_enabled = false;
-			config.enable_kernel_helper_group = true;
-			REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
-			REQUIRE(ctx.find_instantiated_prog(0) != nullptr);
+			std::unique_ptr<bpftime_attach_ctx, decltype(&bpftime_ctx_destroy)>
+				ctx(bpftime_attach_ctx_create(), bpftime_ctx_destroy);
+			REQUIRE(ctx != nullptr);
+			auto *trap = static_cast<attach::trap::trap_attach_impl *>(
+				attach::backend<attach::trap::trap_attach_impl,
+						attach::uprobe_attach_private_data,
+						attach::ATTACH_UPROBE>(ctx.get()));
+			REQUIRE(trap != nullptr);
+			REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(), nullptr) == 0);
+			REQUIRE(bpftime_program(ctx.get(), 0) != nullptr);
 			int attached = 0;
 			trap->iterate_attaches([&](int, const void *, int) { ++attached; });
 			if (helper == 173) {
@@ -270,8 +266,6 @@ TEST_CASE("Trap runtime links reject unsafe programs before patching code")
 			REQUIRE(__bpftime_test_uprobe_with_ebpf_trap__my_function(1, "hello", 'c') == 35);
 		}
 		REQUIRE(memcmp(original, target, sizeof(original)) == 0);
-		manager->clear_all(segment);
-		segment.destroy_ptr(manager);
 	}
 }
 

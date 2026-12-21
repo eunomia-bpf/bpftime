@@ -83,8 +83,15 @@ class bpftime_prog {
 	{
 		return bpftime_rs_load(&state, true, nullptr);
 	}
-	int bpftime_prog_exec(void *ctx, size_t len, uint64_t *result) const;
-	int bpftime_prog_register_raw_helper(struct bpftime_helper_info info);
+	ProgState *program_state() noexcept
+	{
+		return &state;
+	}
+	int bpftime_prog_exec(void *ctx, size_t len, uint64_t *out) const
+	{
+		return bpftime_rs_exec(&state,ctx,len,out,false,nullptr);
+	}
+	int bpftime_prog_register_raw_helper(struct bpftime_helper_info h);
 	const std::vector<ebpf_inst> &get_insns() const
 	{
 		return insns;
@@ -107,9 +114,6 @@ class bpftime_prog {
 	}
 
     private:
-	friend class bpf_attach_ctx;
-	int exec_with_link(void *ctx, size_t len, uint64_t *result,
-			   const void *link) const noexcept;
 	std::string name;
 	std::vector<ebpf_inst> insns;
 	mutable ProgState state{};
@@ -122,6 +126,4 @@ constexpr uint8_t ASYNC_FLAG_TAIL_CALL = 1u, ASYNC_FLAG_ENTRY = 2u,
 		  ASYNC_FLAG_CHAIN_OK = 4u, ASYNC_FLAG_STACK_SNAP = 8u;
 
 using ::bpftime_audit_async_insns;
-extern "C" bool bpftime_host_offload(const bpftime_prog *, const void *, size_t,
-				     uint8_t depth, uint8_t flags) noexcept;
 } // namespace bpftime

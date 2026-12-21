@@ -15,7 +15,9 @@
 #include <spdlog/cfg/env.h>
 #include "../../syscall-server/log_output.hpp"
 #include <bpftime_shm.hpp>
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "bpf_attach_ctx.hpp"
@@ -31,10 +33,10 @@ static bool open_existing_global_shm()
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	if (bpftime_global_shm_is_initialized())
 		return true;
-	cerr << "Failed to access /dev/shm/" << get_global_shm_name()
+	cerr << "Failed to access /dev/shm/" << agent_config()->global_shm_name
 	     << ". Check permissions and ensure the server is running.\n"
 	     << "If the segment is corrupt, stop all users before running "
-		"bpftimetool remove and restarting the server." << endl;
+		"rm -f /dev/shm/" << agent_config()->global_shm_name << " and restarting the server." << endl;
 	return false;
 }
 
@@ -80,23 +82,14 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 	if (!open_existing_global_shm()) {
 		return 1;
 	}
-	const handler_manager *manager =
-		shm_holder.global_shared_memory.get_manager();
-	if (manager == nullptr) {
-		cerr << "Unable to access shared memory manager" << endl;
-		return 1;
-	}
-	size_t handler_size = manager->size();
+	size_t handler_size = bpftime_capacity();
 	if ((size_t)id >= handler_size || id < 0) {
 		cerr << "Invalid id " << id << " not exist" << endl;
 		return 1;
 	}
-	if (const auto *prog =
-		    std::get_if<bpf_prog_handler>(&manager->get_handler(id))) {
-		auto new_prog = bpftime_prog(prog->insns.data(),
-					     prog->insns.size(),
-					     prog->name);
-		bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
+	if (const auto *prog = bpftime_handler(id,3)) {
+        auto new_prog = bpftime_prog(static_cast<const ebpf_inst *>(bpftime_handler_data(id,3)),prog->aux,prog->name);
+        bpftime::bpftime_helper_group::get_kernel_utils_helper_group()
 			.add_helper_group_to_prog(&new_prog);
 		bpftime::bpftime_helper_group::get_shm_maps_helper_group()
 			.add_helper_group_to_prog(&new_prog);
@@ -104,13 +97,14 @@ int bpftime_run_ebpf_program(int id, const std::string &data_in_file,
 		if (run_type == "JIT") {
 			load_result = new_prog.bpftime_prog_load(true);
 		} else if (run_type == "AOT") {
-			if (prog->aot_insns.size() == 0) {
+			auto *bytes=static_cast<uint8_t *>(bpftime_aot(id,nullptr,0));
+			if (!bytes) {
 				cerr << "AOT instructions not found" << endl;
 				return 1;
 			}
 			load_result = new_prog.load_aot_object(
-				std::vector<uint8_t>(prog->aot_insns.begin(),
-						     prog->aot_insns.end()));
+				std::vector<uint8_t>(bytes,
+						     bytes+prog->aot_len));
 		} else if (run_type == "INTERPRET") {
 			load_result = new_prog.bpftime_prog_load(false);
 		} else {
@@ -156,12 +150,12 @@ static int remove_program(int id)
 		return 1;
 	}
 	bool loader_alive = false;
-	shm_holder.global_shared_memory
-		.iterate_all_pids_in_alive_syscall_server_set([&](int pid) {
-			if (kill(pid, 0) == 0 || errno == EPERM)
-				loader_alive = true;
-		});
-	if (loader_alive) {
+	const auto *pids=bpftime_pid_slots(true);
+    for(int i=0;pids && i<1024;i++){
+        int pid=__atomic_load_n(pids+i,__ATOMIC_ACQUIRE);
+        if(pid>0 && (!kill(pid,0)||errno==EPERM)) loader_alive=true;
+    }
+    if (loader_alive) {
 		cerr << "Error: a bpftime loader is still running; program ids are its file descriptors, so stop it first"
 		     << endl;
 		return 1;
@@ -206,7 +200,7 @@ int main(int argc, char *argv[])
 		auto filename = args.export_cmd.get<std::string>("filename");
 
 		// Check if output file is the current shared memory device
-		std::string shm_name = bpftime::get_global_shm_name();
+		std::string shm_name = agent_config()->global_shm_name;
 		std::string shm_path = "/dev/shm/" + shm_name;
 		if (filename == shm_path) {
 			cerr << "Error: Output file cannot be the shared memory device file." << endl

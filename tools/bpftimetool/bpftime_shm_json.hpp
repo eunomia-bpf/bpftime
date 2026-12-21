@@ -7,7 +7,9 @@
 #define BPFTIME_JSON_EXPORTER_HPP
 
 #include <string>
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 
 namespace bpftime
 {
@@ -45,9 +47,5 @@ static inline int hex_string_to_buffer(const std::string &hexString,
 	return 0;
 }
 
-int bpftime_export_shm_to_json(const bpftime_shm &shm, const char *filename);
-int bpftime_import_shm_from_json(bpftime_shm &shm, const char *filename);
-int bpftime_import_shm_handler_from_json(bpftime_shm &shm, int fd,
-					 const char *json_string);
 } // namespace bpftime
 #endif // BPFTIME_JSON_EXPORTER_HPP

@@ -3,7 +3,9 @@
 #include "bpftime_helper_group.hpp"
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
 #include <atomic>
@@ -187,7 +189,7 @@ TEST_CASE("Map-free local programs run without shared memory",
 {
 	bpftime_destroy_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_NO_CREATE);
-	REQUIRE(std::string(shm_holder.global_shared_memory.get_runtime_config()
+	REQUIRE(std::string(bpftime::bpftime_get_runtime_config()
 				    .get_vm_name()) ==
 		construct_runtime_config_from_env().get_vm_name());
 	const ebpf_inst insns[] = {
@@ -211,9 +213,9 @@ TEST_CASE("Without vCPU slots BPF programs see the real CPU",
 	// created one or a segment from an older version.
 	{
 		test_global_shm session("bpftime_no_vcpu_test");
-		REQUIRE(shm_holder.global_shared_memory.has_vcpu_locks());
+		REQUIRE(bpftime_capacity()!=0);
 	}
-	REQUIRE_FALSE(shm_holder.global_shared_memory.has_vcpu_locks());
+	REQUIRE_FALSE(bpftime_capacity()!=0);
 	REQUIRE(bpftime_enter_bpf_exec());
 	const int cpu = my_sched_getcpu();
 	const int real = bpftime_get_current_cpu();
@@ -227,23 +229,20 @@ TEST_CASE("Without vCPU slots BPF programs see the real CPU",
 TEST_CASE("PERCPU_ARRAY helper paths reject out-of-range CPU index safely",
 	  "[percpu][execution]")
 {
-	test_managed_shm fixture("bpftime_percpu_bounds", 1 << 20);
-	auto &mem = fixture.shm;
-	array_map_impl map(mem, array_map_kind::PER_CPU, sizeof(uint64_t), 4,
-			   0);
+	uint64_t mem[4]{};
 	uint32_t key = 0;
 	uint64_t val = 99;
 	int err = 0;
 	errno = EDOM;
-	REQUIRE(map.elem_lookup(&key, &err) == nullptr);
+	REQUIRE(bpftime_runtime_rs_array_elem_lookup(mem,1,8,4,0,0,&key,0,nullptr,&err) == nullptr);
 	REQUIRE(err == -EINVAL);
-	REQUIRE(map.elem_update(&key, &val, 0) == -EINVAL);
+	REQUIRE(bpftime_runtime_rs_array_elem_update(mem,1,8,4,0,0,&key,&val,0,0) == -EINVAL);
 	REQUIRE(errno == EDOM);
 }
 
 namespace
 {
-array_map_impl *g_scratch_map = nullptr;
+
 std::atomic<uint64_t> g_scratch_corruptions{ 0 };
 std::atomic<uint64_t> g_scratch_completed{ 0 };
 
@@ -252,7 +251,7 @@ uint64_t percpu_scratch_helper(uint64_t token, uint64_t, uint64_t, uint64_t,
 {
 	uint32_t key = 0;
 	auto *words =
-		static_cast<uint64_t *>(g_scratch_map->elem_lookup(&key));
+		static_cast<uint64_t *>(const_cast<void *>(bpftime_map_lookup_elem_with_origin(7,&key,false)));
 	if (!words)
 		return 0;
 	for (int w = 0; w < 64; ++w)
@@ -277,17 +276,7 @@ TEST_CASE("Preempted threads on one physical CPU get distinct slots without scra
 	const int workers = std::min<int>(4, ncpu);
 	// All workers share one CPU, so all but one borrow other CPUs' slots.
 	test_global_shm session("bpftime_vcpu_scratch");
-	test_managed_shm scratch("bpftime_vcpu_scratch_map", 2 << 20);
-	auto &map_mem = scratch.shm;
-	array_map_impl map(map_mem, array_map_kind::PER_CPU,
-			   64 * sizeof(uint64_t), 1, bpftime_possible_cpus());
-	g_scratch_map = &map;
-	struct reset {
-		~reset()
-		{
-			g_scratch_map = nullptr;
-		}
-	} reset;
+	REQUIRE(bpftime_maps_create(7,"scratch",{.type=6,.key_size=4,.value_size=512,.max_ents=1})==7);
 	g_scratch_corruptions = 0;
 	g_scratch_completed = 0;
 
@@ -349,12 +338,12 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 {
 	test_global_shm session("bpftime_vcpu_dead_owner");
 
-	auto &shm = shm_holder.global_shared_memory;
+	
 	pid_t pid = fork();
 	REQUIRE(pid >= 0);
 	if (pid == 0) {
 		// Die while holding CPU 0's slot.
-		if (shm.try_lease_vcpu(0) != 0)
+		if (bpftime_try_lease_vcpu(0) != 0)
 			_exit(2);
 		raise(SIGKILL);
 		_exit(0);
@@ -368,17 +357,17 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	const int slots = bpftime_possible_cpus();
 	// CPU 0's slot recovers from the dead holder; while it is held, CPU 0
 	// borrows the next slots in order, and with every slot held gets none.
-	std::vector<int> leased{ shm.try_lease_vcpu(0) };
+	std::vector<int> leased{ bpftime_try_lease_vcpu(0) };
 	REQUIRE(leased[0] == 0);
 	for (int i = 1; i < slots; ++i) {
-		leased.push_back(shm.try_lease_vcpu(0));
+		leased.push_back(bpftime_try_lease_vcpu(0));
 		REQUIRE(leased.back() == i);
 	}
 	uint64_t skips_before = get_shm_trylock_skip_count();
-	REQUIRE(shm.try_lease_vcpu(0) == -1);
+	REQUIRE(bpftime_try_lease_vcpu(0) == -1);
 	REQUIRE(get_shm_trylock_skip_count() == skips_before + 1);
 	for (int s : leased)
-		shm.release_vcpu(s);
+		bpftime_release_vcpu(s);
 
 	cpu_set_t saved, one;
 	REQUIRE(sched_getaffinity(0, sizeof(saved), &saved) == 0);
@@ -394,14 +383,14 @@ TEST_CASE("vCPU slot recovers after holder process dies mid-BPF execution",
 	bpftime_leave_bpf_exec();
 	// With its own slot taken it borrows the next one, and every CPU id it
 	// sees (per-CPU maps, bpf_get_smp_processor_id, perf output) is that slot.
-	REQUIRE(shm.try_lease_vcpu(cpu) == cpu);
+	REQUIRE(bpftime_try_lease_vcpu(cpu) == cpu);
 	REQUIRE(bpftime_enter_bpf_exec());
 	const int vcpu = my_sched_getcpu();
 	REQUIRE(vcpu == (slots > 1 ? (cpu + 1) % slots : -1));
 	REQUIRE(bpftime_get_perf_output_cpu() == (vcpu >= 0 ? vcpu : cpu));
 	REQUIRE(bpftime_get_current_cpu() == cpu);
 	bpftime_leave_bpf_exec();
-	shm.release_vcpu(cpu);
+	bpftime_release_vcpu(cpu);
 	REQUIRE(sched_setaffinity(0, sizeof(saved), &saved) == 0);
 }
 #endif

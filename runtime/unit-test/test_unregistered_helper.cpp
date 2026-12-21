@@ -124,9 +124,9 @@ SECTION("Clock helpers load and read the corresponding host clock")
 	REQUIRE(bpftime_helper_group::get_kernel_utils_helper_group()
 			.add_helper_group_to_prog(&prog) == 0);
 	REQUIRE(prog.bpftime_prog_load(false) == 0);
-	auto now_ns = [clock] {
+	auto now_ns = [id=clock] {
 		timespec ts{};
-		REQUIRE(clock_gettime(clock, &ts) == 0);
+		REQUIRE(clock_gettime(id, &ts) == 0);
 		return (uint64_t)ts.tv_sec * 1000000000ULL +
 		       (uint64_t)ts.tv_nsec;
 	};

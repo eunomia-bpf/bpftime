@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 //! Static host TLS. Cells allow nested execution without holding exclusive borrows.
+use crate::ffi::*;
 use core::{
     cell::Cell,
     ffi::c_void,
@@ -24,12 +25,6 @@ extern "C" {
     #[cfg(target_os = "macos")]
     fn pthread_cpu_number_np(cpu: *mut usize) -> i32;
     fn sysconf(name: i32) -> isize;
-    fn bpftime_host_tls() -> *mut c_void;
-    fn bpftime_host_vcpu_slot_count() -> i32;
-    fn bpftime_host_try_lease_vcpu(cpu: i32) -> i32;
-    fn bpftime_host_release_vcpu(vcpu: i32);
-    fn bpftime_host_slots() -> crate::ffi::AsyncSlots;
-    fn bpftime_host_ring_unlock(slot: i32);
 }
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
 pub(crate) struct Tls {
@@ -49,7 +44,7 @@ const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 #[inline]
 pub(crate) fn tls() -> &'static Tls {
     // The host supplies aligned zeroed storage valid for the current thread.
-    let t = unsafe { &*bpftime_host_tls().cast::<Tls>() };
+    let t = unsafe { &(*super::helpers::local()).execution };
     if !t.init.get() {
         t.cpu.set(OUTSIDE_EXEC);
         t.real.set(LAZY_UNSET);
@@ -96,7 +91,7 @@ pub(crate) fn my_sched_getcpu() -> i32 {
         _ => return current_cpu(t),
     }
     let cpu = current_cpu(t);
-    if unsafe { bpftime_host_vcpu_slot_count() } == 0 {
+    if unsafe { vcpu_slot_count() } == 0 {
         if cpu >= 0 {
             t.cpu.set(cpu);
         }
@@ -106,7 +101,7 @@ pub(crate) fn my_sched_getcpu() -> i32 {
         return t.cpu.get();
     }
     t.reserve();
-    let v = unsafe { bpftime_host_try_lease_vcpu(cpu) };
+    let v = unsafe { try_lease_vcpu(cpu) };
     if v >= 0 {
         t.leased.set(true);
         t.cpu.set(v);
@@ -114,7 +109,7 @@ pub(crate) fn my_sched_getcpu() -> i32 {
     v.max(-1)
 }
 pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
-    match unsafe { bpftime_host_vcpu_slot_count() } {
+    match unsafe { vcpu_slot_count() } {
         0 => bpftime_possible_cpus(),
         s => s,
     }
@@ -127,7 +122,7 @@ impl Tls {
     }
     pub fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
-        let slots = unsafe { bpftime_host_slots() };
+        let slots = unsafe { slots() };
         let i = unsafe { crate::shm::segment::claim(&slots, &self.hint) };
         self.slot.set(i);
         let cpu = slots.base.wrapping_add(i);
@@ -148,11 +143,11 @@ impl Tls {
     }
     pub fn leave(&self) {
         if let i @ 0.. = self.slot.get() {
-            unsafe { bpftime_host_ring_unlock(i) }
+            unsafe { ring_unlock(i) }
             self.slot.set(-1);
         }
         if self.leased.get() {
-            unsafe { bpftime_host_release_vcpu(self.cpu.get()) }
+            unsafe { release_vcpu(self.cpu.get()) }
             self.leased.set(false);
         }
         self.prefer_async.set(false);

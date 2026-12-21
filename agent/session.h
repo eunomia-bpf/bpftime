@@ -17,7 +17,7 @@ const BootstrapConfig *agent_config(void);
 void set_agent_logger(const char *sink);
 void start_preload(void);
 #ifdef __APPLE__
-bool shm_exists(void);
+bool preload_ready(void);
 #endif
 bool session_idle(void);
 bool active_here(void);

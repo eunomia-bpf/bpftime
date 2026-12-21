@@ -1,3 +1,4 @@
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <frida_uprobe_attach_impl.hpp>
 #include <spdlog/spdlog.h>
@@ -8,7 +9,7 @@
 #endif
 
 using namespace bpftime::attach;
-extern "C" __attribute__((__noinline__, noinline)) uint64_t
+extern "C" BPFTIME_TEST_PROBE_TARGET uint64_t
 __bpftime_func_to_replace(uint64_t a, uint64_t b)
 {
 	asm("");

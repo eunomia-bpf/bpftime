@@ -53,10 +53,8 @@ bool find_colliding_stacks(uint32_t max_entries, size_t size_a, size_t size_b,
 TEST_CASE("Stack trace map handles CRUD, collisions, reuse, and fast cmp",
 	  "[maps][stack_trace]")
 {
-	test_managed_shm mem("BPFTIME_TEST_STACK_TRACE_MAP", 20 << 20);
-	stack_trace_map_data impl(mem.shm, 4, 255 * 8, 1000);
-	StackTraceMap h{ impl.max_entries, impl.max_stack_entries, impl.pool_size, impl.max_stack_entries + 1,
-			 impl.buckets.data(), impl.slots.data(), &impl.free_head };
+	test_global_shm mem("BPFTIME_TEST_STACK_TRACE_MAP");
+	const int fd=bpftime_maps_create(7,"fd",{.type=int(7),.key_size=uint32_t(4),.value_size=uint32_t(255 * 8),.max_ents=uint32_t(1000),.flags=0}); REQUIRE(fd==7);auto h=bpftime_rs_trace_plan(4,255 * 8,1000);h.slots=static_cast<uint64_t *>(bpftime_map_storage(fd));
 
 	// Basic insert, lookup, delete.
 	std::vector<uint64_t> basic{ 1, 2, 3, 4, 5 };
@@ -97,10 +95,8 @@ TEST_CASE("Stack trace map concurrent fill, delete and slot recycling",
 	  "[maps][stack_trace]")
 {
 	constexpr uint32_t N = 128, T = 8, ROUNDS = 64;
-	test_managed_shm mem("BPFTIME_TEST_STACK_TRACE_MAP", 20 << 20);
-	stack_trace_map_data impl(mem.shm, 4, 64, N);
-	StackTraceMap h{ impl.max_entries, impl.max_stack_entries, impl.pool_size, impl.max_stack_entries + 1,
-			 impl.buckets.data(), impl.slots.data(), &impl.free_head };
+	test_global_shm mem("BPFTIME_TEST_STACK_TRACE_MAP");
+	const int fd=bpftime_maps_create(7,"fd",{.type=int(7),.key_size=uint32_t(4),.value_size=uint32_t(64),.max_ents=uint32_t(N),.flags=0}); REQUIRE(fd==7);auto h=bpftime_rs_trace_plan(4,64,N);h.slots=static_cast<uint64_t *>(bpftime_map_storage(fd));
 	uint64_t stacks[T][3], seed = 1;
 	uint32_t ids[T]{};
 	for (uint32_t t = 0; t < T; ++t) {

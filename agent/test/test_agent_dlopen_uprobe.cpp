@@ -10,7 +10,9 @@
 #include "shm_allocation_test_paths.hpp"
 #include "bpftime_config.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "uprobe_attach_private_data.hpp"
 #include "frida_uprobe_attach_impl.hpp"
@@ -50,7 +52,7 @@ struct shm_fixture {
 			bpftime::shm_open_type::SHM_REMOVE_AND_CREATE);
 		bpftime::runtime_config config;
 		config.set_vm_name(DEFAULT_VM_NAME);
-		bpftime::shm_holder.global_shared_memory.set_runtime_config(
+		bpftime::bpftime_set_runtime_config(
 			std::move(config));
 	}
 	~shm_fixture()
@@ -448,21 +450,11 @@ TEST_CASE(
 	REQUIRE(create_array_map(MAP_A_FD, "dlopen_main_map") >= 0);
 	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_main_prog") >= 0);
 
-	bpf_attach_ctx ctx;
-	ctx.register_attach_impl(
-		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
-		[](const std::string_view &sv, int &err) {
-			std::unique_ptr<attach_private_data> data =
-				std::make_unique<uprobe_attach_private_data>();
-			if (int e = data->initialize_from_string(sv); e < 0) {
-				err = e;
-				return std::unique_ptr<attach_private_data>();
-			}
-			return data;
-		});
+	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);
+	REQUIRE((attach::backend<attach::frida_attach_impl,uprobe_attach_private_data, ATTACH_UPROBE >(ctx.get())!=nullptr));
 	runtime_config config;
 	config.set_vm_name(DEFAULT_VM_NAME);
-	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
+	REQUIRE(bpftime_attach_ctx_init_from_handlers(ctx.get(),nullptr) == 0);
 
 	// "" names the main program; the link is pending until the next pass.
 	void *base = get_module_base_addr("");
@@ -471,12 +463,12 @@ TEST_CASE(
 		PROG_A_FD, "",
 		(uintptr_t)&bpftime_dlopen_test_main_program_func -
 			(uintptr_t)base);
-	REQUIRE(ctx.attach_uninstantiated_handlers(config) == 0);
+	REQUIRE(bpftime_attach_ctx_attach_uninstantiated(ctx.get()) == 0);
 	REQUIRE(bpftime_dlopen_test_main_program_func(1) == 2);
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 
-	ctx.destroy_all_attach_links();
-	ctx.reset_instantiated_state();
+	bpftime_attach_ctx_detach_all(ctx.get());
+	bpftime_ctx_run(ctx.get(),5,-1);
 }
 
 TEST_CASE("dlopen expands ORIGIN relative to the caller even when filtered",

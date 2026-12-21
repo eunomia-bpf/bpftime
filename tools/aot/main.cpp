@@ -16,7 +16,9 @@
 #include <set>
 #include <string>
 #include <bpf/libbpf.h>
-#include <bpftime_shm_internal.hpp>
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cstddef>
 #include <variant>
 #include <vector>
@@ -145,30 +147,21 @@ static int compile_ebpf_program(const std::filesystem::path &output)
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	if (!bpftime_global_shm_is_initialized())
 		return 1;
-	const handler_manager *manager =
-		shm_holder.global_shared_memory.get_manager();
 	std::set<std::string> names;
-	for (size_t i = 0; i < manager->size(); i++) {
-		if (const auto *prog_ptr = std::get_if<bpf_prog_handler>(
-			    &manager->get_handler(i))) {
-			auto &prog = const_cast<bpf_prog_handler &>(*prog_ptr);
-			auto new_prog = bpftime_prog(prog.insns.data(),
-						     prog.insns.size(),
-						     prog.name);
-			auto result = compile_aot(new_prog, prog.name);
+	for (size_t i = 0; i < bpftime_capacity(); i++) {
+		if (const auto *prog = bpftime_handler(i, 3)) {
+            auto new_prog = bpftime_prog(static_cast<const ebpf_inst *>(bpftime_handler_data(i, 3)), prog->aux, prog->name);
+            auto result = compile_aot(new_prog, prog->name);
 			if (result.empty())
 				return 1;
-			std::string name = prog.name;
+			std::string name = prog->name;
 			if (name.empty())
 				name = "prog-" + std::to_string(i);
 			while (!names.insert(name).second)
 				name += "-" + std::to_string(i);
 			if (!write_aot_object(output, name, result))
 				return 1;
-			// update the aot_insns in share memory
-			prog.aot_insns.resize(result.size());
-			std::copy(result.begin(), result.end(),
-				  prog.aot_insns.begin());
+			if (!bpftime_aot(i, result.data(), result.size())) return 1;
 		}
 	}
 	return 0;
@@ -183,22 +176,12 @@ static int load_ebpf_program(const std::filesystem::path &elf, int id)
 	bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
 	if (!bpftime_global_shm_is_initialized())
 		return 1;
-	const handler_manager *manager =
-		shm_holder.global_shared_memory.get_manager();
-	size_t handler_size = manager->size();
+	size_t handler_size = bpftime_capacity();
 	if (id >= (int)handler_size || id < 0) {
 		SPDLOG_ERROR("Invalid id {} not exist", id);
 		return 1;
 	}
-	if (const auto *prog_ptr =
-		    std::get_if<bpf_prog_handler>(&manager->get_handler(id))) {
-		auto &prog = const_cast<bpf_prog_handler &>(*prog_ptr);
-		// update the aot_insns in share memory
-		prog.aot_insns.resize(file_buf.size());
-		std::copy(file_buf.begin(), file_buf.end(),
-			  prog.aot_insns.begin());
-		return 0;
-	}
+	if (bpftime_handler(id, 3)) return bpftime_aot(id,file_buf.data(),file_buf.size()) ? 0 : 1;
 	SPDLOG_ERROR("Invalid id {} not a bpf program", id);
 	return 1;
 }

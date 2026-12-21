@@ -1,95 +1,172 @@
 // SPDX-License-Identifier: MIT
-//! Layout 2. The caller supplies the size of the native header including its
-//! recovering mutex, and holds that mutex for allocation, free and publication.
-use crate::ffi::{
-    bpftime_rs_shm_remove, bpftime_strncmp, name_bytes, SegmentInit, ShmAllocation as Allocation,
-    ShmMapping,
+//! Segment-relative addresses only. Publish magic after every fixed field is ready.
+use super::lock::ShmLock;
+use crate::{
+    ffi::*,
+    sys::{align_up, load64, shm::*, store64},
 };
-use crate::sys::{align_up, load64, shm::*, store64};
 use core::{
-    cell::UnsafeCell,
-    ffi::{c_char, CStr},
-    mem::size_of,
     ptr,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering::*},
+    sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
-
-const MAGIC: u64 = 0x42504654494d4502;
+const MAGIC: u64 = 0x42504654494d4503;
 #[repr(C)]
-struct Header {
+pub(crate) struct Header {
     magic: AtomicU64,
     size: usize,
-    available: AtomicUsize,
+    first: usize,
+    pub lock: ShmLock,
+    pub epoch: AtomicU64,
+    pub config: RuntimeConfig,
+    pub log: LogRing,
+    pub clients: [AtomicI32; 1024],
+    pub servers: [AtomicI32; 1024],
+    pub cpus: u32,
+    pub page: usize,
+    pub vcpu: [ShmLock; 1024],
+    pub names: [Spill; 32],
+    pub count: usize,
+    pub ring: usize,
+    // Followed by count status words and count Handler entries.
 }
 #[repr(C)]
-struct Root {
-    offset: AtomicUsize,
-    name: UnsafeCell<[u8; 64]>,
+pub struct Spill {
+    pub state: AtomicU32,
+    pub name: core::cell::UnsafeCell<[u8; 2048]>,
 }
-type Roots = [Root; 16];
-
-// Positive errno denotes shm_open failure. Distinguish unavailable (-1)
-// from incompatible (-2) mappings for the compatibility constructor.
-pub unsafe fn open(
-    m: &mut ShmMapping,
-    mode: i32,
-    name: *const c_char,
-    bytes: usize,
-    head: usize,
-    init: SegmentInit,
-) -> i32 {
-    let (fd, created) = super::session::acquire(name_bytes(name), mode);
-    if fd < 0 {
-        return -fd;
+static CREATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn created() -> bool {
+    CREATED.load(Acquire)
+}
+static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+pub fn base() -> *mut u8 {
+    BASE.load(Acquire)
+}
+pub unsafe fn header() -> Option<&'static Header> {
+    base().cast::<Header>().as_ref()
+}
+pub unsafe fn table() -> &'static [AtomicU32] {
+    header().map_or(&[], |h| {
+        core::slice::from_raw_parts(base().add(size_of::<Header>()).cast(), h.count)
+    })
+}
+pub unsafe fn slot(fd: i32) -> *mut Handler {
+    // Handler storage follows the status slice in the same mapping.
+    base()
+        .add(size_of::<Header>() + size_of_val(table()))
+        .cast::<Handler>()
+        .add(fd as usize)
+}
+pub unsafe fn bounds(addr: u64, n: u64) -> bool {
+    header().is_some_and(|h| {
+        addr.wrapping_sub(base() as u64)
+            .checked_add(n)
+            .is_some_and(|end| end <= h.size as u64)
+    })
+}
+pub unsafe fn close_session() {
+    let p = BASE.swap(ptr::null_mut(), AcqRel);
+    if !p.is_null() {
+        munmap(p, (*p.cast::<Header>()).size);
     }
-    m.readonly = mode == 3;
-    let first = head + size_of::<Roots>();
-    let min = first + 8;
-    if !created {
-        match map(fd, 0, min, if m.readonly { 1 } else { 3 }) {
-            Ok((base, len)) => {
-                let h = base.cast::<Header>();
-                if (*h).magic.load(Acquire) == MAGIC && (*h).size == len {
-                    m.base = base;
-                    m.len = len;
-                    m.owner = false;
-                    return 0;
-                }
-                munmap(base, len);
-            }
-            Err(-2) => {}
-            Err(err) => return err,
-        }
-        // An existing name may still be owned by a live creator or client.
-        // Return incompatibility without unlinking or replacing it.
-        return -2;
+}
+unsafe fn layout(n: usize) -> usize {
+    size_of::<Header>() + n * (4 + size_of::<Handler>())
+}
+pub unsafe fn start(mode: i32, name: *const core::ffi::c_char, cfg: RuntimeConfig) -> bool {
+    if mode == 2 {
+        return true;
     }
-    let Ok((base, len)) = map(fd, bytes, min, 3) else {
+    if mode == 0 {
         bpftime_rs_shm_remove(name);
-        return -1;
+    }
+    let (fd, created) = super::session::acquire(
+        name_bytes(name),
+        match mode {
+            1 => 2,
+            3 => 1,
+            _ => 0,
+        },
+    );
+    if fd < 0 {
+        return false;
+    }
+    let bytes = if created {
+        (cfg.shm_memory_size as usize) << 20
+    } else {
+        0
     };
-    let h = base.cast::<Header>();
-    init(base);
-    let space = (len - first) & !7;
-    (*h).size = len;
-    (*h).available.store(space, Relaxed);
-    store64(base.add(first).cast(), space as u64);
-    (*h).magic.store(MAGIC, Release);
-    m.base = base;
-    m.len = len;
-    m.owner = true;
-    0
+    let Ok((p, len)) = map(fd, bytes, size_of::<Header>() + 8, 3) else {
+        if created {
+            bpftime_rs_shm_remove(name);
+        }
+        return false;
+    };
+    let h = p.cast::<Header>();
+    let fail = || {
+        munmap(p, len);
+        if created {
+            bpftime_rs_shm_remove(name);
+        }
+        false
+    };
+    extern "C" {
+        fn getpagesize() -> i32;
+    }
+    let page = getpagesize() as usize;
+    if created {
+        let n = (cfg.max_fd_count + 1) & !1;
+        let first = layout(n);
+        if first + 8 > len || !(*h).lock.init() {
+            return fail();
+        }
+        (*h).count = n;
+        (*h).size = len;
+        (*h).first = first;
+        (*h).config = cfg;
+        (*h).page = page;
+        (*h).cpus = bpftime_possible_cpus() as u32;
+        for v in (*h).vcpu.iter().take((*h).cpus as usize) {
+            if !v.init() {
+                return fail();
+            }
+        }
+        store64(p.add(first).cast(), ((len - first) & !7) as u64);
+    } else if (*h).magic.load(Acquire) != MAGIC
+        || (*h).size != len
+        || (*h).page != page
+        || (*h).count > 1048576
+        || (*h).count & 1 != 0
+        || layout((*h).count) != (*h).first
+        || (*h).first + 8 > len
+        || (*h).cpus > 1024
+    {
+        return fail();
+    }
+    CREATED.store(created, Release);
+    BASE.store(p, Release);
+    if created {
+        if !init_async(&mut (*h).ring, &(*h).config, (*h).cpus) {
+            BASE.store(ptr::null_mut(), Release);
+            return fail();
+        }
+        (*h).magic.store(MAGIC, Release);
+    }
+    bpftime_bind_log_ring(&raw mut (*h).log);
+    true
 }
-
 // Each span includes its length word. Merge free neighbours before splitting.
 // Publish the tail before setting the busy bit so owner death leaves a chain.
-pub unsafe fn allocate(base: *mut u8, head: usize, bytes: usize, align: usize) -> Option<*mut u8> {
-    let h = &*base.cast::<Header>();
+pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
+    let h = header()?;
+    let _guard = h.lock.acquire(true).ok()?;
+    let base = base();
+
     let size = h.size;
     if bytes == 0 || bytes > size || !align.is_power_of_two() || align > size {
         return None;
     }
-    let mut i = head + size_of::<Roots>();
+    let mut i = h.first;
     while i + 8 <= size {
         let word = base.add(i).cast::<u64>();
         let mut span = load64(word) as usize;
@@ -108,24 +185,17 @@ pub unsafe fn allocate(base: *mut u8, head: usize, bytes: usize, align: usize) -
             span += next;
         }
         store64(word, span as u64);
-        let start = i + 8 + size_of::<Allocation>();
-        let off = align_up((base as usize).checked_add(start)?, align)? - base as usize;
+        let start = i + 8 + 8;
+        let off = align_up(start, align)?;
         if off <= i + span && bytes <= i + span - off {
             let used = align_up(off + bytes - i, 8)?;
-            if used > h.available.load(Relaxed) {
-                return None;
-            }
             if used < span {
                 store64(base.add(i + used).cast(), (span - used) as u64);
             }
             store64(word, (used | 1) as u64);
-            h.available.fetch_sub(used, Relaxed);
             let p = base.add(off);
-            p.cast::<Allocation>().sub(1).write(Allocation {
-                start: i,
-                count: 0,
-                slot: 0,
-            });
+            p.cast::<usize>().sub(1).write(i);
+            p.write_bytes(0, bytes);
             return Some(p);
         }
         i += span;
@@ -133,198 +203,34 @@ pub unsafe fn allocate(base: *mut u8, head: usize, bytes: usize, align: usize) -
     None
 }
 
-unsafe fn roots<'a>(base: *mut u8, head: usize) -> &'a Roots {
-    &*base.add(head).cast()
-}
-
-pub unsafe fn deallocate(base: *mut u8, head: usize, p: *mut u8) {
-    let h = &*base.cast::<Header>();
-    let roots = roots(base, head);
-    let a = &*p.cast::<Allocation>().sub(1);
-    let i = a.start;
-    if a.slot > roots.len() || i < head + size_of::<Roots>() || i > h.size - 8 || i & 7 != 0 {
+pub unsafe fn deallocate(p: *mut u8) {
+    let Some(h) = header() else { return };
+    let Ok(_guard) = h.lock.acquire(true) else {
+        return;
+    };
+    let base = base();
+    let off = p.addr().wrapping_sub(base.addr());
+    if off < h.first + 16 || off >= h.size || off & 7 != 0 {
         return;
     }
-    let word = base.add(i).cast::<u64>();
-    let span = (load64(word) as usize).wrapping_sub(1);
-    if span & 7 != 0 || span < 8 || span > h.size - i || h.available.load(Relaxed) > h.size - span {
+    // The back pointer precedes the allocation, so read it through the mapping.
+    let i = base.add(off - 8).cast::<usize>().read();
+    if i < h.first || i > h.size - 8 || i & 7 != 0 {
         return;
     }
-    if let Some(r) = roots.get(a.slot.wrapping_sub(1)) {
-        r.offset.store(0, Release);
-    }
-    store64(word, span as u64);
-    h.available.fetch_add(span, Relaxed);
+    let word = base.add(i).cast();
+    store64(word, load64(word) & !1);
 }
-
-// Readers acquire the offset before comparing the name. The session quiesces
-// readers before removal, so a live slot's name and element count are stable.
-impl Root {
-    unsafe fn matches(&self, name: *const c_char) -> bool {
-        bpftime_strncmp(self.name.get().cast(), 64, name.cast()) == 0
-    }
-}
-
-pub unsafe fn publish(base: *mut u8, head: usize, name: *const c_char, p: *mut u8) -> i32 {
-    let len = CStr::from_ptr(name).to_bytes_with_nul().len();
-    if len > 64 {
-        return -1;
-    }
-    let mut free = None;
-    for (i, r) in roots(base, head).iter().enumerate() {
-        if r.offset.load(Acquire) == 0 {
-            free = Some((i, r));
-        } else if r.matches(name) {
-            return 0;
-        }
-    }
-    let Some((i, r)) = free else {
-        return -1;
-    };
-    ptr::copy_nonoverlapping(name, r.name.get().cast(), len);
-    (*p.cast::<Allocation>().sub(1)).slot = i + 1;
-    r.offset.store(p as usize - base as usize, Release);
-    1
-}
-
-pub unsafe fn count(base: *mut u8, head: usize) -> usize {
-    if base.is_null() {
-        return 0;
-    }
-    roots(base, head)
-        .iter()
-        .filter(|r| r.offset.load(Acquire) != 0)
-        .count()
-}
-
-pub unsafe fn find_root(
-    m: &ShmMapping,
-    head: usize,
-    name: *const c_char,
-    size: usize,
-    align: usize,
-) -> Option<*mut u8> {
-    if m.base.is_null() || name.is_null() || size == 0 || !align.is_power_of_two() {
-        return None;
-    }
-    for r in roots(m.base, head) {
-        let off = r.offset.load(Acquire);
-        if off >= head + size_of::<Roots>() + size_of::<Allocation>()
-            && off <= m.len
-            && (m.base as usize)
-                .checked_add(off)
-                .is_some_and(|addr| addr & (align.max(8) - 1) == 0)
-            && size <= m.len - off
-            && r.matches(name)
-        {
-            let p = m.base.add(off);
-            let count = (*p.cast::<Allocation>().sub(1)).count;
-            if count > 0 && count <= (m.len - off) / size {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-#[test]
-fn root_alignment_depends_on_the_mapping_address() {
-    #[repr(align(64))]
-    struct Storage([u8; 2048]);
-    let name = c"root".as_ptr();
-    let head = size_of::<Header>();
-    for (off, valid) in [(1280, false), (1280 - 8, true)] {
-        let mut storage = Storage([0; 2048]);
-        unsafe {
-            let base = storage.0.as_mut_ptr().add(8);
-            let m = ShmMapping {
-                base,
-                len: 2048 - 8,
-                owner: true,
-                readonly: false,
-            };
-            let p = base.add(off);
-            (*p.cast::<Allocation>().sub(1)).count = 1;
-            assert_eq!(publish(base, head, name, p), 1);
-            assert_eq!(find_root(&m, head, name, 64, 64), valid.then_some(p));
-        }
-    }
-}
-
-// The native constructor only binds typed roots. Rust owns the transaction:
-// an existing mapping, including an incompatible one, is never rolled back.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn start(
-    m: *mut ShmMapping,
-    mode: i32,
-    name: *const c_char,
-    cfg: *const crate::ffi::RuntimeConfig,
-    head: usize,
-    init: SegmentInit,
-    owner: crate::ffi::Ptr,
-    bind: crate::ffi::BindRoot,
-) -> u64 {
-    use super::session;
-    if mode == 2 {
-        return session::generation();
-    }
-    if mode == 0 {
-        bpftime_rs_shm_remove(name);
-    }
-    let client = mode == 1;
-    let flags = match mode {
-        1 => 2,
-        3 => 1,
-        _ => 0,
-    };
-    if open(
-        &mut *m,
-        flags,
-        name,
-        ((*cfg).shm_memory_size as usize) << 20,
-        head,
-        init,
-    ) != 0
-    {
-        return 0;
-    }
-    let mut config = cfg;
-    for root in 0..=6 {
-        let capacity = if root == 6 && !client {
-            let rules = name_bytes((*config).async_tail_call_rules.as_ptr());
-            if session::rules(rules).next().is_none() {
-                break;
-            }
-            let n = (*config).async_tail_call_queue_size.clamp(16, 512);
-            1 << n.ilog2()
-        } else {
-            0
-        };
-        let p = bind(owner, root, client, capacity);
-        if p.is_null() && (root == 0 || !client) {
-            if (*m).owner {
-                bpftime_rs_shm_remove(name);
-            }
-            return 0;
-        }
-        if root == 1 && !p.is_null() {
-            config = p.cast();
-        }
-    }
-    session::generation()
-}
-
 // The two words retain the relative-pointer layout of the native buffer.
 // Publish the offset last, so a dead allocator never exposes a partial page.
 pub unsafe fn perf_mapping(
     m: *mut crate::ffi::PerfMapping,
-    manager: crate::ffi::Ptr,
+    _manager: crate::ffi::Ptr,
     page: usize,
     bytes: usize,
     lock: *const super::lock::ShmLock,
     ready: *const core::sync::atomic::AtomicBool,
 ) -> Result<*mut u8, i64> {
-    use crate::ffi::*;
     if page < 1056 {
         return Err(-crate::sys::EINVAL);
     }
@@ -338,16 +244,16 @@ pub unsafe fn perf_mapping(
     let current = if offset == 1 {
         ptr::null_mut()
     } else {
-        ptr::with_exposed_provenance_mut((m as usize).wrapping_add(offset))
+        base().wrapping_add(offset)
     };
     let result = super::perf::mapping(page, bytes, current, (*m).len, |capacity| {
-        let p = bpftime_host_perf_alloc(manager, bytes, page);
+        let p = allocate(bytes, page).unwrap_or(ptr::null_mut());
         if !p.is_null() {
             p.write_bytes(0, bytes);
             p.add(1040).cast::<u64>().write(page as u64);
             p.add(1048).cast::<u64>().write(capacity as u64);
             (*m).len = bytes;
-            (*m).offset = (p as usize).wrapping_sub(m as usize);
+            (*m).offset = p as usize - base() as usize;
         }
         p
     });

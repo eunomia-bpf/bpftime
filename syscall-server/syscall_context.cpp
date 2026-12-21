@@ -5,7 +5,9 @@
  */
 #include "log_output.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "bpf_attach_ctx.hpp"
 #include "platform_utils.hpp"
 #include <algorithm>
@@ -21,7 +23,9 @@
 #include <cstdio>
 #include <ebpf-vm.h>
 #include "syscall_context.hpp"
-#include "handler/map_handler.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cstring>
 #include <fcntl.h>
 #if __linux__
@@ -258,13 +262,11 @@ int syscall_context::reserve_handle_fd(int min_fd)
 	}
 #endif
 	// The fd doubles as the handler index; close it on pool overflow.
-	const auto *mgr =
-		bpftime::shm_holder.global_shared_memory.get_manager();
-	if (mgr == nullptr ||
-	    static_cast<std::size_t>(fd) >= mgr->size()) {
+	const auto capacity=bpftime_capacity();
+	if(static_cast<std::size_t>(fd)>=capacity){
 		SPDLOG_ERROR(
 			"reserve_handle_fd: fd {} exceeds handler pool size {}",
-			fd, mgr == nullptr ? 0 : mgr->size());
+			fd, capacity);
 		orig_close_fn(fd);
 		errno = ENOSPC;
 		return -1;
@@ -292,8 +294,7 @@ void release_handle_fd_trampoline(int fd)
 void syscall_context::install_handle_fd_hooks()
 {
 	handle_fd_hook_context = this;
-	bpftime::set_handle_fd_reserve_hook(reserve_handle_fd_trampoline);
-	bpftime::set_handle_fd_release_hook(release_handle_fd_trampoline);
+	bpftime_fd_hooks(reserve_handle_fd_trampoline,release_handle_fd_trampoline,bpftime_is_epoll_handler);
 }
 
 void syscall_context::load_config_from_env()
@@ -430,8 +431,7 @@ void maybe_complete_system_analysis(int map_fd, void *value)
 // ring; map-syscall entries consult it before touching shared map state.
 void drain_async_tail_calls_if_present()
 {
-	if (bpftime::shm_holder.global_shared_memory
-		    .has_async_tail_call_ring()) {
+	if (bpftime_async_ring()) {
 		bpftime::get_software_perf_sampler().drain_async_tail_calls();
 	}
 }
@@ -509,8 +509,7 @@ syscall_context::~syscall_context()
 	// destroyed context; a new context re-installs in its constructor.
 	if (handle_fd_hook_context == this) {
 		handle_fd_hook_context = nullptr;
-		bpftime::set_handle_fd_reserve_hook(nullptr);
-		bpftime::set_handle_fd_release_hook(nullptr);
+		bpftime_fd_hooks(nullptr,nullptr,bpftime_is_epoll_handler);
 	}
 }
 
@@ -540,20 +539,15 @@ static int owned_inner_fd(int outer_fd, const void *key)
 // owned inner fd outside map_in_map_mutex so seccomp close cannot deadlock.
 void syscall_context::release_map_in_map_refs(int outer_fd)
 {
-	const auto *mgr = bpftime::shm_holder.global_shared_memory.get_manager();
-	if (!mgr || !mgr->is_allocated(outer_fd))
-		return;
-	const auto *h = std::get_if<bpftime::bpf_map_handler>(
-		&mgr->get_handler(outer_fd));
-	if (!h || !is_map_in_map_type(h->type) ||
-	    h->shared_map_refcount() != 1)
+	const auto *h=bpftime_handler(outer_fd,1);
+	if(!h || !is_map_in_map_type(bpftime::bpf_map_type(h->ty)) ||bpftime_map_refs(outer_fd)!=1)
 		return;
 
 	// Both backends consume the previous key before writing the next one.
 	// Keep the stack bounded and avoid the host allocator for large keys.
 	uint8_t local[512];
 	void *key = local;
-	const size_t size = h->get_key_size();
+	const size_t size = h->attr.key_size;
 	if (size > sizeof(local)) {
 		key = orig_mmap_fn(nullptr, size, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -565,7 +559,7 @@ void syscall_context::release_map_in_map_refs(int outer_fd)
 		int owned_fd;
 		{
 			std::lock_guard lock(map_in_map_mutex);
-			if (h->bpf_map_get_next_key(prev, key, false) != 0)
+			if (bpftime_map_apply(outer_fd,4,prev,key,0,false) != 0)
 				break;
 			owned_fd = owned_inner_fd(outer_fd, key);
 			prev = key;
@@ -594,19 +588,8 @@ static inline const void *lookup_map_for_syscall(int fd,
 						 const void *key) noexcept
 {
 	errno = 0;
-	auto &shm = bpftime::shm_holder.global_shared_memory;
-	if (!shm.is_map_fd(fd)) {
-		errno = ENOENT;
-		return nullptr;
-	}
-	auto *handler =
-		std::get_if<bpftime::bpf_map_handler>(&shm.get_handler(fd));
-	if (!handler) {
-		errno = ENOENT;
-		return nullptr;
-	}
-	int err = 0;
-	const void *value_ptr = handler->map_lookup_elem(key, true, &err);
+	int err=0;
+	const void *value_ptr=bpftime_map_lookup(fd,key,&err);
 	if (value_ptr == nullptr) {
 		if (err < 0)
 			errno = -err;
@@ -758,7 +741,7 @@ int syscall_context::handle_close(int fd)
 	}
 	const bool closing_prog = bpftime_is_prog_fd(fd);
 	int result = 0;
-	if (bpftime::shm_holder.global_shared_memory.is_exist_fake_fd(fd)) {
+	if (bpftime_handler(fd,0)) {
 		release_map_in_map_refs(fd);
 		bpftime_local_epoll_on_fd_close(fd);
 		// Clears the handler slot and closes the backing kernel
@@ -1387,6 +1370,24 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			    verifier_mode != BPFTIME_NO_VERIFY) {
 				SPDLOG_DEBUG("Verifying program {}",
 					     attr->prog_name);
+				// Resolve live descriptors on the verifying thread. A loader
+				// can duplicate a map and close its original before load.
+				std::map<int, verifier::BpftimeMapDescriptor> maps;
+				const auto *insns = reinterpret_cast<const ebpf_inst *>(
+					(uintptr_t)attr->insns);
+				for (uint32_t i = 0; i < attr->insn_cnt; ++i) {
+					const auto &insn = insns[i];
+					if (insn.code != (BPF_LD | BPF_DW | BPF_IMM) ||
+					    (insn.src_reg != BPF_PSEUDO_MAP_FD &&
+					     insn.src_reg != BPF_PSEUDO_MAP_VALUE))
+						continue;
+					const int fd = insn.imm;
+					bpftime::bpf_map_attr m;
+					if (bpftime_map_get_info(fd, &m, nullptr, nullptr) == 0)
+						maps[fd] = { fd, uint32_t(m.type), m.key_size,
+							     m.value_size, m.max_ents, UINT32_MAX };
+				}
+				verifier::set_map_descriptors(maps);
 				auto result = verifier::verify_ebpf_program(
 					(uint64_t *)(uintptr_t)attr->insns,
 					(size_t)attr->insn_cnt,
@@ -1562,20 +1563,16 @@ long syscall_context::handle_sysbpf(int cmd, union bpf_attr *attr, size_t size)
 			return -1;
 		}
 		std::vector<uint8_t> mem(in, in + in_size);
-		const auto *handler =
-			std::get_if<bpftime::bpf_prog_handler>(
-				&bpftime::shm_holder.global_shared_memory
-					 .get_handler(prog_fd));
+		const auto *handler=bpftime_handler(prog_fd,3);
 		if (handler == nullptr) {
 			errno = EINVAL;
 			return -1;
 		}
-		bpftime::bpftime_prog prog(handler->insns.data(),
-					   handler->insns.size(),
+		bpftime::bpftime_prog prog(static_cast<ebpf_inst *>(bpftime_handler_data(prog_fd,3)),
+					   handler->aux,
 					   handler->name);
 		prog.set_prog_fd(prog_fd);
-		if (bpftime::load_prog_and_helpers(
-			    &prog, bpftime::bpftime_get_runtime_config()) < 0) {
+		if (bpftime_load_program(prog.program_state()) < 0) {
 			errno = EINVAL;
 			return -1;
 		}
@@ -1919,7 +1916,7 @@ int syscall_context::handle_ioctl(int fd, unsigned long req, unsigned long data)
 		// The link needs a real reservation, but ioctl returns only status.
 		res = with_reserved_fd([&](int link_fd) {
 			return bpftime_rs_attach_link(link_fd, fd, data, nullptr,
-						 bpftime_cached_tgid);
+						 getpid());
 		});
 		return res < 0 ? -1 : 0;
 	} else if (req == PERF_EVENT_IOC_ID &&
@@ -2055,21 +2052,7 @@ static bool is_interior_shm_mapping(void *addr, size_t size) noexcept
 {
 	if (addr == nullptr || size == 0 || !bpftime_global_shm_is_initialized())
 		return false;
-	const auto &shm = bpftime::shm_holder.global_shared_memory;
-	// SHM_NO_CREATE leaves the segment default-constructed: it has no
-	// header, so mapped_region() would dereference a null pointer.
-	if (shm.get_open_type() == bpftime::shm_open_type::SHM_NO_CREATE)
-		return false;
-	const auto [base_ptr, seg_size] = shm.mapped_region();
-	if (base_ptr == nullptr || seg_size == 0)
-		return false;
-	const auto a = reinterpret_cast<uintptr_t>(addr);
-	const auto base = reinterpret_cast<uintptr_t>(base_ptr);
-	// Every mocked mmap (ringbuf consumer/producer pages, array map data,
-	// software perf event buffer) returns an interior address inside the
-	// shared-memory segment. The segment's own destructor unmaps starting
-	// at base itself, which must pass through to orig_munmap_fn.
-	return a > base && (a - base) < seg_size;
+	return bpftime_in_shm(addr);
 }
 
 int syscall_context::handle_munmap(void *addr, size_t size)

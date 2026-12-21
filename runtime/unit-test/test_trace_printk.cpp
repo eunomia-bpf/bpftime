@@ -251,6 +251,16 @@ TEST_CASE("bpf_snprintf formats an argument array", "[helpers][trace_printk]")
 		REQUIRE(ret == sizeof(expected));
 	}
 
+	SECTION("octal, alternate hex and full-width size arguments")
+	{
+		char buf[32];
+		const uint64_t values[] = { 15, 42, 1ULL << 32 };
+		constexpr char text[] = "17 0x2a 4294967296";
+		REQUIRE(call(buf, sizeof(buf), "%o %#x %zu", values,
+			     sizeof(values)) == (int64_t)sizeof(text));
+		REQUIRE(std::strcmp(buf, text) == 0);
+	}
+
 	SECTION("truncation keeps the full length; bad arguments return -EINVAL")
 	{
 		char small[8];

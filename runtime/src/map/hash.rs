@@ -4,8 +4,8 @@
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::sys::{
-    align_up, atom64, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes,
-    offset, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
+    align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes, offset,
+    E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
 };
 const SLOT_FREE: u32 = 0;
 const SLOT_FILLED: u32 = 1;
@@ -14,7 +14,8 @@ const END_IDX: u32 = u32::MAX;
 
 const TAG_INC: u64 = 1u64 << 32;
 const TAG_MASK: u64 = !0xFFFF_FFFFu64;
-type Stripes = [crate::shm::lock::ShmLock; 64]; // hash_map_impl::locks
+type Stripes = [crate::shm::lock::ShmLock];
+const TOUCHED: u32 = 1 << 31;
 
 #[repr(C)]
 struct Bucket {
@@ -34,6 +35,7 @@ pub(crate) struct Map {
     num_buckets: u32,
     max_elements: u32,
     lru: u32,
+    clock: AtomicU64,
     slots_offset: usize,
     val_offset: usize,
     elem_stride: usize,
@@ -105,10 +107,6 @@ impl Map {
     fn value_of(&self, i: u32) -> *mut u8 {
         self.slot_raw(i).wrapping_add(self.val_offset)
     }
-
-    fn lru_meta(&self) -> *mut u64 {
-        self.slot_raw(self.max_elements).cast()
-    }
 }
 
 impl Map {
@@ -123,21 +121,18 @@ impl Map {
     }
 
     unsafe fn load_state(&self, i: u32) -> u32 {
-        self.slot(i).state.load(Acquire)
+        self.slot(i).state.load(Acquire) & !TOUCHED
     }
 
     unsafe fn store_state(&self, i: u32, s: u32) {
-        self.slot(i).state.store(s, Release);
+        self.slot(i).state.store(s & !TOUCHED, Release);
     }
 
     unsafe fn touch(&self, i: u32) {
         if self.lru == 0 {
             return;
         }
-        let r = self.lru_meta().wrapping_add(1 + i as usize);
-        if atom64(r).load(Relaxed) == 0 {
-            atom64(r).store(1, Relaxed);
-        }
+        self.slot(i).state.fetch_or(TOUCHED, Relaxed);
     }
 
     unsafe fn bucket_index(&self, key: *const u8) -> usize {
@@ -290,13 +285,7 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
     let val_offset = 8usize.checked_add(align_up(k, 8)?)?;
     let elem_stride = val_offset.checked_add(align_up(v, 8)?)?;
     let slots_offset = core::mem::size_of::<Map>().checked_add(buckets.checked_mul(8)?)?;
-    let total = slots_offset
-        .checked_add(n.checked_mul(elem_stride)?)?
-        .checked_add(if lru != 0 {
-            n.checked_add(1)?.checked_mul(8)?
-        } else {
-            0
-        })?;
+    let total = slots_offset.checked_add(n.checked_mul(elem_stride)?)?;
     Some((
         Map {
             key_size: k as u32,
@@ -304,6 +293,7 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
             num_buckets: buckets as u32,
             max_elements: n as u32,
             lru,
+            clock: AtomicU64::new(0),
             slots_offset,
             val_offset,
             elem_stride,
@@ -380,7 +370,7 @@ pub(crate) unsafe fn update(
         return -EINVAL;
     }
     let b = this.bucket_index(key);
-    let stripe = &locks[b % locks.len()];
+    let stripe = locks.get_unchecked(b & (locks.len() - 1));
     let mut retries = 3;
     loop {
         // Drop the insertion guard before selecting the LRU victim stripe.
@@ -444,9 +434,6 @@ unsafe fn upsert(
     atomic_store_bytes(this.key_of(claim), key, key_size);
     atomic_store_bytes(vp.wrapping_add(offset), value, size);
     this.slot(claim).next_idx.store(head, Relaxed);
-    if this.lru != 0 {
-        atom64(this.lru_meta().wrapping_add(1 + claim as usize)).store(0, Relaxed);
-    }
     this.store_state(claim, (gen.wrapping_add(1) << 2) | SLOT_FILLED);
     bh.head_idx.store(claim, Release);
     0
@@ -467,49 +454,53 @@ pub(crate) unsafe fn erase(
         return -ENOENT;
     }
     let b = this.bucket_index(key);
-    locks[b % locks.len()].with_lock(true, blocking, || {
-        let (prev, idx) = this.find_locked(b, key);
-        if idx >= this.max_elements {
-            return -ENOENT;
-        }
-        this.unlink_slot(b, prev, idx, out, bytes)
-    })
+    locks
+        .get_unchecked(b & (locks.len() - 1))
+        .with_lock(true, blocking, || {
+            let (prev, idx) = this.find_locked(b, key);
+            if idx >= this.max_elements {
+                return -ENOENT;
+            }
+            this.unlink_slot(b, prev, idx, out, bytes)
+        })
 }
 unsafe fn evict(this: &Map, locks: &Stripes, blocking: bool) -> i64 {
     let n = this.max_elements as usize;
-    let meta = this.lru_meta();
-    let start = atom64(meta).fetch_add(1, Relaxed);
+    let start = this.clock.fetch_add(1, Relaxed);
     for scanned in 0..2 * n {
         let i = (start as usize).wrapping_add(scanned) % n;
         let state = this.load_state(i as u32);
         if state & 3 != SLOT_FILLED {
             continue;
         }
-        let reference = atom64(meta.add(1 + i));
-        if scanned < n && reference.swap(0, Relaxed) != 0 {
+        let reference = &this.slot(i as u32).state;
+        if scanned < n && reference.fetch_and(!TOUCHED, Relaxed) & TOUCHED != 0 {
             continue;
         }
         let b = hash_bytes::<true>(this.key_of(i as u32), this.key_size as usize) as u32
             & (this.num_buckets - 1);
         if scanned > 0 {
-            atom64(meta).store(start.wrapping_add(scanned as u64 + 1), Relaxed);
+            this.clock
+                .store(start.wrapping_add(scanned as u64 + 1), Relaxed);
         }
         let b = b as usize;
-        return locks[b % locks.len()].with_lock(true, blocking, || {
-            if this.load_state(i as u32) != state {
-                return -EAGAIN;
-            }
-            let mut prev = END_IDX;
-            let mut idx = this.bucket(b).head_idx.load(Relaxed);
-            while idx < this.max_elements {
-                if idx == i as u32 {
-                    return this.unlink_slot(b, prev, idx, core::ptr::null_mut(), 0);
+        return locks
+            .get_unchecked(b & (locks.len() - 1))
+            .with_lock(true, blocking, || {
+                if this.load_state(i as u32) != state {
+                    return -EAGAIN;
                 }
-                prev = idx;
-                idx = this.slot(idx).next_idx.load(Relaxed);
-            }
-            -EAGAIN
-        });
+                let mut prev = END_IDX;
+                let mut idx = this.bucket(b).head_idx.load(Relaxed);
+                while idx < this.max_elements {
+                    if idx == i as u32 {
+                        return this.unlink_slot(b, prev, idx, core::ptr::null_mut(), 0);
+                    }
+                    prev = idx;
+                    idx = this.slot(idx).next_idx.load(Relaxed);
+                }
+                -EAGAIN
+            });
     }
     -ENOMEM
 }

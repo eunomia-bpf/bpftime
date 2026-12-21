@@ -5,7 +5,9 @@
  */
 #include "unit-test/common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <set>
 #include <string>
 #include <thread>
@@ -18,31 +20,31 @@
 
 namespace
 {
-std::set<int> snapshot(const bpftime::alive_agent_pids &pids)
+std::set<int> snapshot(const int (&pids)[1024])
 {
 	std::set<int> out;
-	pids.iterate([&](int pid) { out.insert(pid); });
+	for(int pid:pids)if(pid>0)out.insert(pid);
 	return out;
 }
 } // namespace
 
 TEST_CASE("atomic_pid_set keeps idempotent inserts and removals consistent")
 {
-	bpftime::alive_agent_pids pids;
-	REQUIRE(pids.insert(11));
-	REQUIRE(pids.insert(11)); // duplicate insert is a no-op
-	REQUIRE(pids.insert(22));
+	int pids[1024]{};
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),11,true));
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),11,true)); // duplicate insert is a no-op
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),22,true));
 	REQUIRE(snapshot(pids) == std::set<int>{ 11, 22 });
-	REQUIRE_FALSE(pids.insert(0));
-	REQUIRE_FALSE(pids.insert(-1));
-	REQUIRE(pids.remove(11));
-	REQUIRE_FALSE(pids.remove(11)); // removing twice is a no-op
+	REQUIRE_FALSE(bpftime_rs_pid_update(pids,std::size(pids),0,true));
+	REQUIRE_FALSE(bpftime_rs_pid_update(pids,std::size(pids),-1,true));
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),11,false));
+	REQUIRE_FALSE(bpftime_rs_pid_update(pids,std::size(pids),11,false)); // removing twice is a no-op
 	REQUIRE(snapshot(pids) == std::set<int>{ 22 });
 }
 
 TEST_CASE("atomic_pid_set survives concurrent insert and remove")
 {
-	bpftime::alive_agent_pids pids;
+	int pids[1024]{};
 	constexpr int kThreads = 8, kPerThread = 16;
 	std::vector<std::thread> threads;
 	for (int t = 0; t < kThreads; ++t) {
@@ -50,8 +52,8 @@ TEST_CASE("atomic_pid_set survives concurrent insert and remove")
 			int base = t * kPerThread + 1;
 			for (int round = 0; round < 200; ++round)
 				for (int i = 0; i < kPerThread; ++i) {
-					pids.insert(base + i);
-					pids.remove(base + i);
+					bpftime_rs_pid_update(pids,std::size(pids),base + i,true);
+					bpftime_rs_pid_update(pids,std::size(pids),base + i,false);
 				}
 		});
 	}
@@ -60,7 +62,7 @@ TEST_CASE("atomic_pid_set survives concurrent insert and remove")
 	REQUIRE(snapshot(pids).empty());
 	for (int t = 0; t < kThreads; ++t)
 		for (int i = 0; i < kPerThread; ++i)
-			REQUIRE(pids.insert(t * kPerThread + 1 + i));
+			REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),t * kPerThread + 1 + i,true));
 	REQUIRE(snapshot(pids).size() ==
 		static_cast<size_t>(kThreads * kPerThread));
 }
@@ -68,9 +70,8 @@ TEST_CASE("atomic_pid_set survives concurrent insert and remove")
 #if defined(__linux__)
 TEST_CASE("atomic_pid_set reclaims dead slots before reporting exhaustion")
 {
-	using table_t = bpftime::atomic_pid_set<4>;
-	table_t pids;
-	REQUIRE(pids.insert(getpid()));
+	int pids[4]{};
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),getpid(),true));
 	for (int i = 0; i < 3; ++i) {
 		pid_t child = fork();
 		REQUIRE(child >= 0);
@@ -78,32 +79,29 @@ TEST_CASE("atomic_pid_set reclaims dead slots before reporting exhaustion")
 			_exit(0);
 		int status;
 		REQUIRE(waitpid(child, &status, 0) == child);
-		REQUIRE(pids.insert(child)); // stale slot from a dead peer
+		REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),child,true)); // stale slot from a dead peer
 	}
 	// Table is full with three dead PIDs; the live parent PID must be
 	// admitted after the dead slots are reclaimed.
-	REQUIRE(pids.insert(getppid()));
+	REQUIRE(bpftime_rs_pid_update(pids,std::size(pids),getppid(),true));
 	std::set<int> left;
-	pids.iterate([&](int pid) { left.insert(pid); });
+	for(int pid:pids)if(pid>0)left.insert(pid);
 	REQUIRE(left == std::set<int>{ getpid(), getppid() });
 }
 #endif
 #if defined(__linux__)
 TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 {
-	using table_t = bpftime::atomic_pid_set<64>;
-	test_managed_shm fixture("bpftime-pid-set-kill-test", 1 << 20);
+	test_global_shm fixture("bpftime-pid-set-kill-test");
 	{
-		auto &segment = fixture.shm;
-		auto *pids = segment.find_or_construct<table_t>("pids")();
 		pid_t child = fork();
 		REQUIRE(child >= 0);
 		if (child == 0) {
 			// Mutate until killed; a lock-free table has no lock
 			// state the kill can leak to other processes.
 			for (;;) {
-				pids->insert(getpid());
-				pids->remove(getpid());
+				bpftime_agent_pid(getpid(),true);
+				bpftime_agent_pid(getpid(),false);
 			}
 			_exit(0);
 		}
@@ -111,15 +109,12 @@ TEST_CASE("atomic_pid_set stays usable after a peer process is SIGKILLed")
 		REQUIRE(kill(child, SIGKILL) == 0);
 		int status;
 		REQUIRE(waitpid(child, &status, 0) == child);
-		REQUIRE(pids->insert(getpid()));
-		REQUIRE(pids->insert(getpid()));
+		REQUIRE(bpftime_agent_pid(getpid(),true));
+		REQUIRE(bpftime_agent_pid(getpid(),true));
 		bool seen = false;
-		pids->iterate([&](int pid) {
-			if (pid == getpid())
-				seen = true;
-		});
+		for(int i=0;i<1024;i++)seen|=bpftime_pid_slots(false)[i]==getpid();
 		REQUIRE(seen);
-		REQUIRE(pids->remove(getpid()));
+		REQUIRE(bpftime_agent_pid(getpid(),false));
 	}
 }
 #endif

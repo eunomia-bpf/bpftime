@@ -1,3 +1,4 @@
+#include "common_def.hpp"
 #include <frida_uprobe_attach_impl.hpp>
 #include "catch2/catch_test_macros.hpp"
 #include <cstdint>
@@ -12,7 +13,7 @@
 using namespace bpftime;
 using namespace bpftime::attach;
 
-extern "C" __attribute__((__noinline__)) uint64_t
+extern "C" BPFTIME_TEST_PROBE_TARGET uint64_t
 __test_simple_add(uint64_t a, uint64_t b)
 {
 	asm("");

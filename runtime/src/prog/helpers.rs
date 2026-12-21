@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::sys::EINVAL;
+use crate::sys::{EINVAL, ENOSPC};
 
 pub(crate) mod algorithms {
     use crate::ffi::bpftime_rs_clock as clock;
@@ -178,6 +178,7 @@ pub(crate) mod algorithms {
         0
     }
 
+    #[cfg(target_os = "linux")]
     pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
         path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
     }
@@ -203,7 +204,7 @@ pub(crate) mod algorithms {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::ffi::procfs::{inode, proc_bytes};
+    use crate::{ffi::procfs::proc_bytes, sys::helpers::inode};
     use core::ffi::CStr;
     use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 
@@ -344,149 +345,264 @@ pub(crate) mod identity {
     }
 }
 
-fn field(fmt: &mut core::iter::Peekable<impl Iterator<Item = u8>>) -> Result<usize, i64> {
-    let mut n = 0;
-    while let Some(d) = fmt.next_if(u8::is_ascii_digit) {
-        n = n * 10 + usize::from(d - b'0');
-        if n > 256 {
-            return Err(-EINVAL);
-        }
-    }
-    Ok(n)
-}
-
-// Read the format once. BPF passes registers, not C variadic arguments.
-// The caller limits the destination while counting the untruncated length.
-pub fn format_output(
+// Parse only kernel bprintf conversions. Consume bytes lazily through the
+// first NUL, including when the bound extends past the readable mapping.
+pub fn render(
     bytes: impl Iterator<Item = u8>,
-    args: &[u64],
+    mut args: impl Iterator<Item = u64>,
     trace: bool,
     mut string: impl FnMut(u64, &mut [u8]) -> usize,
-    mut put: impl FnMut(u8),
+    mut emit: impl FnMut(u8, usize),
 ) -> Result<(), i64> {
     let mut fmt = bytes.peekable();
-    let mut values = args.iter();
+    let mut free = 512;
+    let mut scratch = [0; 512];
     while let Some(c) = fmt.next() {
         match c {
             0 => return Ok(()),
             1..=8 | 14..=31 | 127 => return Err(-EINVAL),
             b'%' if fmt.next_if_eq(&b'%').is_none() => (),
             _ => {
-                put(c);
+                emit(c, 1);
                 continue;
             }
         }
-        let &arg = values.next().ok_or(-EINVAL)?;
-        let (mut left, mut zero, mut alt) = (false, false, false);
-        let mut sign = b"".as_slice();
-        loop {
-            match fmt.peek() {
-                Some(b'-') => left = true,
-                Some(b'0') => zero = true,
-                Some(b'+') => sign = b"+",
-                Some(b' ') => {
-                    if sign.is_empty() {
-                        sign = b" ";
-                    }
-                }
-                Some(b'#') => alt = true,
-                _ => break,
+        let arg = args.next().ok_or(-EINVAL)?;
+        let mut alternate = false;
+        let (mut zero, mut left, mut sign) = (false, false, b"".as_slice());
+        while let Some(f) = fmt.next_if(|b| matches!(b, b'0' | b'+' | b'-' | b' ' | b'#')) {
+            match f {
+                b'#' => alternate = true,
+                b'0' => zero = true,
+                b'-' => left = true,
+                b'+' => sign = b"+",
+                _ if sign.is_empty() => sign = b" ",
+                _ => (),
             }
-            fmt.next();
         }
-        let width = field(&mut fmt)?;
-        let precision = if trace && fmt.next_if_eq(&b'.').is_some() {
-            Some(field(&mut fmt)?)
-        } else {
-            None
+        let mut number = |precision: bool| -> Result<Option<usize>, i64> {
+            if precision && !(trace && fmt.next_if_eq(&b'.').is_some()) {
+                return Ok(None);
+            }
+            let mut n = 0i32;
+            while let Some(d) = fmt.next_if(u8::is_ascii_digit) {
+                n = n
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((d - b'0') as i32))
+                    .ok_or(-EINVAL)?;
+            }
+            if trace && n > 256 {
+                return Err(-EINVAL);
+            }
+            Ok(Some(n as usize))
         };
-        let wide = if fmt.next_if_eq(&b'l').is_some() {
+        let width = number(false)?.unwrap_or(0);
+        let precision = number(true)?;
+        let long = if fmt.next_if_eq(&b'l').is_some() {
             fmt.next_if_eq(&b'l');
             true
         } else {
             fmt.next_if_eq(&b'z').is_some()
         };
-        let kind = fmt.next().ok_or(-EINVAL)?;
-        if alt && !matches!(kind, b'x' | b'X' | b'o') {
+        let spec = fmt.next().ok_or(-EINVAL)?;
+        if alternate && !matches!(spec, b'x' | b'X' | b'o') {
             return Err(-EINVAL);
         }
-        let mut buf = [0; 512];
-        let mut prefix = b"".as_slice();
+        let mut prefix: &[u8] = b"";
         let mut zeros = 0;
-        let ch = arg as u8;
-        let body: &[u8] = match kind {
-            b's' if !wide => {
-                let limit = precision.map_or(buf.len(), |p| p + 1);
-                let n = string(arg, buf.get_mut(..limit).ok_or(-EINVAL)?);
-                buf.get(..n).ok_or(-EINVAL)?
+        let value: &[u8] = match spec {
+            b's' if !long => {
+                if free == 0 {
+                    return Err(-ENOSPC);
+                }
+                let n = string(arg, scratch.get_mut(..free).ok_or(-EINVAL)?);
+                free = free.saturating_sub(n + 1);
+                zero = false;
+                scratch
+                    .get(..n.min(precision.unwrap_or(n)))
+                    .ok_or(-EINVAL)?
             }
-            b'c' if !wide => core::slice::from_ref(&ch),
-            b'p' if wide || (!trace && fmt.peek().is_some_and(u8::is_ascii_alphanumeric)) => {
+            b'c' if !long => {
+                zero = false;
+                scratch[0] = arg as u8;
+                &scratch[..1]
+            }
+            b'p' if long || (!trace && fmt.peek().is_some_and(u8::is_ascii_alphanumeric)) => {
                 return Err(-EINVAL)
             }
             b'p' if arg == 0 => b"(nil)",
-            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'p' => {
-                let mut v = if wide || kind == b'p' {
+            b'i' | b'd' | b'u' | b'x' | b'X' | b'o' | b'p' => {
+                let mut v = if long || spec == b'p' {
                     arg
                 } else {
                     arg as u32 as u64
                 };
-                if matches!(kind, b'd' | b'i') {
-                    let signed = if wide { arg as i64 } else { arg as i32 as i64 };
+                if matches!(spec, b'i' | b'd') {
+                    let signed = if long { v as i64 } else { v as i32 as i64 };
                     prefix = if signed < 0 { b"-" } else { sign };
                     v = signed.unsigned_abs();
-                } else if kind == b'p' || (alt && v != 0 && kind != b'o') {
-                    prefix = if kind == b'X' { b"0X" } else { b"0x" };
+                } else if spec == b'p' {
+                    prefix = b"0x";
                 }
-                let radix = match kind {
-                    b'o' => 8,
-                    b'x' | b'X' | b'p' => 16,
-                    _ => 10,
+                let alphabet = if spec == b'X' {
+                    b"0123456789ABCDEF"
+                } else {
+                    b"0123456789abcdef"
                 };
-                let octal_prefix = alt && kind == b'o' && (v != 0 || precision == Some(0));
-                let mut digits = 0;
-                if v != 0 || precision != Some(0) {
-                    for slot in buf.iter_mut().rev() {
-                        let d = (v % radix) as u8;
-                        *slot = match d {
-                            0..=9 => b'0' + d,
-                            _ if kind == b'X' => b'A' + d - 10,
-                            _ => b'a' + d - 10,
-                        };
-                        digits += 1;
-                        v /= radix;
-                        if v == 0 {
-                            break;
-                        }
-                    }
+                let hex = matches!(spec, b'x' | b'X' | b'p');
+                let radix = if hex {
+                    16
+                } else if spec == b'o' {
+                    8
+                } else {
+                    10
+                };
+                if alternate && v != 0 && hex {
+                    prefix = if spec == b'X' { b"0X" } else { b"0x" }
                 }
-                zeros = precision.unwrap_or(0).saturating_sub(digits);
-                if octal_prefix {
-                    zeros = zeros.max(1);
+                let mut n = 0;
+                while v != 0 || (n == 0 && precision != Some(0)) {
+                    let d = (v % radix) as usize;
+                    *scratch.get_mut(n).ok_or(-EINVAL)? = *alphabet.get(d).ok_or(-EINVAL)?;
+                    n += 1;
+                    v /= radix;
                 }
-                if zero && !left && precision.is_none() {
-                    zeros = zeros.max(width.saturating_sub(prefix.len() + digits));
+                let digits = scratch.get_mut(..n).ok_or(-EINVAL)?;
+                digits.reverse();
+                zeros = precision.unwrap_or(0).saturating_sub(n);
+                if alternate && spec == b'o' && zeros == 0 && digits.first() != Some(&b'0') {
+                    zeros = 1
                 }
-                buf.get(buf.len() - digits..).ok_or(-EINVAL)?
+                zero &= precision.is_none();
+                digits
             }
             _ => return Err(-EINVAL),
         };
-        let pad = width.saturating_sub(prefix.len() + zeros + body.len());
-        if !left {
-            for _ in 0..pad {
-                put(b' ');
-            }
+        let pad = width.saturating_sub(prefix.len() + zeros + value.len());
+        if !left && !zero {
+            emit(b' ', pad);
         }
-        prefix.iter().copied().for_each(&mut put);
-        for _ in 0..zeros {
-            put(b'0');
+        for &b in prefix {
+            emit(b, 1);
         }
-        body.iter().copied().for_each(&mut put);
+        emit(b'0', zeros + if zero && !left { pad } else { 0 });
+        for &b in value {
+            emit(b, 1);
+        }
         if left {
-            for _ in 0..pad {
-                put(b' ');
-            }
+            emit(b' ', pad);
         }
     }
     Err(-EINVAL)
+}
+
+// copied from kernel/include/uapi/linux/bpf.h
+// Maintainer decision (see DECISIONS.md, #1238 / #1244 / #1404): DO NOT delete or trim entries
+// from this table; keep the complete Linux UAPI bpf_func_id enum intact.
+// Rationale: helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
+include!(concat!(env!("OUT_DIR"), "/bpf_func_id.rs"));
+
+// A head before buffer_start relocates the whole packet there. Keep the
+// Ethernet header and the entire source and destination inside the buffer.
+pub fn head(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
+    let start = data.checked_add_signed(delta.into())?;
+    (lo <= data && data <= end && end <= hi && start <= end.checked_sub(14)?).then_some(start)
+}
+
+pub fn tail(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
+    end.checked_add_signed(delta.into())
+        .filter(|v| (data.max(lo)..=hi).contains(v))
+}
+
+pub fn valid_buffer(addr: u64, len: u64) -> bool {
+    len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
+}
+
+#[cfg(target_os = "linux")]
+impl crate::ffi::StackBounds {
+    pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
+        if sp == 0 {
+            return 0;
+        }
+        if !cache || !(self.lo..self.hi).contains(&sp) {
+            if cache && self.lo == usize::MAX {
+                return 0;
+            }
+            (self.lo, self.hi) = identity::stack_range(sp, tp).unwrap_or((usize::MAX, 0));
+        }
+        self.hi.saturating_sub(sp).min(max)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
+    addr >= base && size <= len && addr - base <= len - size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(fmt: &[u8], args: &[u64], trace: bool, expected: &[u8]) {
+        let mut rest = expected;
+        let result = render(
+            fmt.iter().copied(),
+            args.iter().copied(),
+            trace,
+            |addr, buf| {
+                assert_eq!(addr, 7);
+                buf[..5].copy_from_slice(b"hello");
+                5
+            },
+            |byte, count| {
+                let (part, tail) = rest.split_at(count);
+                assert!(part.iter().all(|&b| b == byte));
+                rest = tail;
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn snprintf_integer_width_and_signedness() {
+        check(
+            b"%+05d %u %04X %lld %%\0ignored",
+            &[u64::MAX, u64::MAX, 0xab, i64::MIN as u64],
+            false,
+            b"-0001 4294967295 00AB -9223372036854775808 %",
+        );
+    }
+
+    #[test]
+    fn trace_precision_padding_and_pointers() {
+        check(
+            b"%-5.3s|%06.3d|%p|%p\0",
+            &[7, 12, 0, 0xabc],
+            true,
+            b"hel  |   012|(nil)|0xabc",
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_formats_and_missing_arguments() {
+        for fmt in [
+            b"%d %u\0".as_slice(),
+            b"%n\0",
+            b"%.2d\0",
+            b"%2147483648d\0",
+            b"no nul",
+        ] {
+            assert_eq!(
+                render(
+                    fmt.iter().copied(),
+                    [1].into_iter(),
+                    false,
+                    |_, _| 0,
+                    |_, _| {}
+                ),
+                Err(-EINVAL)
+            );
+        }
+    }
 }

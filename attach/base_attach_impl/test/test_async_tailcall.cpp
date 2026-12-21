@@ -8,7 +8,9 @@
 #include "bpftime_config.hpp"
 #include "bpftime_prog.hpp"
 #include "bpftime_shm.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "perf_event_sampler.hpp"
 #include "platform_utils.hpp"
 #include <atomic>
@@ -84,7 +86,7 @@ struct shm_fixture {
 		bpftime_initialize_global_shm(shm_open_type::SHM_REMOVE_AND_CREATE);
 		runtime_config cfg = construct_runtime_config_from_env();
 		cfg.set_vm_name(DEFAULT_VM_NAME);
-		shm_holder.global_shared_memory.set_runtime_config(std::move(cfg));
+		bpftime::bpftime_set_runtime_config(std::move(cfg));
 	}
 	~shm_fixture()
 	{
@@ -179,16 +181,16 @@ TEST_CASE("async tail_call OFF preserves strict 1:1 vCPU layout",
 	  "[async_tailcall][tailcall]")
 {
 	shm_fixture fx(nullptr);
-	auto &shm = shm_holder.global_shared_memory;
-	REQUIRE(shm.get_async_tail_call_ring() == nullptr);
-	REQUIRE(shm.vcpu_slot_count() == bpftime_possible_cpus());
+	
+	REQUIRE(bpftime_async_ring() == nullptr);
+	REQUIRE(bpftime_vcpu_slot_count() == bpftime_possible_cpus());
 }
 
 TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
 	  "[async_tailcall][tailcall]")
 {
-	bpftime_async_tail_call_ring::rule rs[16];
-	REQUIRE(bpftime_async_tail_call_ring::parse_rules(
+	AsyncRule rs[16];
+	REQUIRE(bpftime_rs_rules(
 			"#4:2, unwind*:1, entry_prog", rs, 16) == 3);
 	REQUIRE(rs[0].is_index);
 	REQUIRE(rs[0].prog_index == 4);
@@ -231,13 +233,13 @@ TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
 	put_pa(pa, 2, fd2);
 
 	software_perf_event_sampler collector;
-	auto &ctx = collector.attach_ctx();
-	REQUIRE(ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config()) >= 0);
+	auto *ctx = collector.attach_ctx();
+	REQUIRE(bpftime_ctx_run(ctx,2,-1) >= 0);
 	uint64_t arg = 77, ret = 0;
-	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(&arg, sizeof(arg), &ret) == 0);
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd0),&arg, sizeof(arg),&ret,false,nullptr) == 0);
+	auto *ring = bpftime_async_ring();
 	uint32_t k0 = 0;
-	REQUIRE(ring->enqueued.load() == 1);
+	REQUIRE(std::atomic_ref(ring->enqueued).load() == 1);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 0);
 	REQUIRE(collector.drain_async_tail_calls() == 1);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 77);
@@ -245,8 +247,8 @@ TEST_CASE("async tail_call rule parsing, nth trigger, and eligibility audit",
 	int fd_bad = add_prog({ insn(0x85, 0, 0, 0, 36), insn(0xb7, 0, 0, 0, 0), insn(0x95, 0, 0, 0, 0) }, "bad");
 	put_pa(pa, 5, fd_bad);
 	arg = 23;
-	REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(&arg, sizeof(arg), &ret) == 0);
-	REQUIRE(ring->enqueued.load() == 1);
+	REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd0),&arg, sizeof(arg),&ret,false,nullptr) == 0);
+	REQUIRE(std::atomic_ref(ring->enqueued).load() == 1);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 100);
 }
 
@@ -254,7 +256,7 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	  "[async_tailcall][tailcall]")
 {
 	shm_fixture fx("*:1", "16", "4096");
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	auto *ring = bpftime_async_ring();
 	REQUIRE(ring != nullptr);
 
 	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
@@ -274,8 +276,8 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	put_pa(pa, 1, fd_m1);
 
 	software_perf_event_sampler collector;
-	auto &ctx = collector.attach_ctx();
-	REQUIRE(ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config()) >= 0);
+	auto *ctx = collector.attach_ctx();
+	REQUIRE(bpftime_ctx_run(ctx,2,-1) >= 0);
 
 	// 1. Stack snapshot + helper forwarding (ktime, func_ip).
 	volatile uint64_t marker = 0x1122334455667788ULL;
@@ -284,7 +286,7 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	std::memcpy(regs + kSpOff, &sp_val, 8);
 	attach::current_thread_attach_func_ip = 0xdeadbeefULL;
 	uint64_t ret = 0;
-	REQUIRE(ctx.find_instantiated_prog(fd_m0)->bpftime_prog_exec(regs, sizeof(regs), &ret) == 0);
+	REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd_m0),regs, sizeof(regs),&ret,false,nullptr) == 0);
 	attach::current_thread_attach_func_ip = 0;
 	REQUIRE(collector.drain_async_tail_calls() == 1);
 	uint32_t k0 = 0, k1 = 1, k2 = 2;
@@ -295,30 +297,30 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	// 2. Saturate all 16 slots -> non-tail-call PERCPU_ARRAY stays exact (100/100).
 	for (int i = 0; i < 16; ++i) {
 		uint64_t v = 1;
-		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(&v, sizeof(v), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd0),&v, sizeof(v),&ret,false,nullptr) == 0);
 	}
-	auto *p_inc = ctx.find_instantiated_prog(fd_inc);
+	auto *p_inc = bpftime_program(ctx,fd_inc);
 	for (int i = 0; i < 100; ++i) {
 		uint64_t dummy = 0;
-		REQUIRE(p_inc->bpftime_prog_exec(&dummy, sizeof(dummy), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(p_inc,&dummy, sizeof(dummy),&ret,false,nullptr) == 0);
 	}
 	REQUIRE(sum_percpu(sync_pc) == 100);
 
 	// 3. Slow collector preserves all 16 queued items; overflow falls back synchronously.
 	*(uint64_t *)bpftime_map_lookup_elem(out, &k0) = 0;
-	const uint64_t fb0 = ring->sync_fallbacks.load(), dead0 = ring->dead_skipped.load();
+	const uint64_t fb0 = std::atomic_ref(ring->sync_fallbacks).load(), dead0 = std::atomic_ref(ring->dead_skipped).load();
 	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	for (int i = 0; i < 5; ++i) {
 		uint64_t v = 5;
-		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(&v, sizeof(v), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd0),&v, sizeof(v),&ret,false,nullptr) == 0);
 	}
-	REQUIRE(ring->sync_fallbacks.load() >= fb0 + 5);
+	REQUIRE(std::atomic_ref(ring->sync_fallbacks).load() >= fb0 + 5);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 25);
 	size_t drained = 0;
 	while (size_t d = collector.drain_async_tail_calls())
 		drained += d;
 	REQUIRE(drained == 16);
-	REQUIRE(ring->dead_skipped.load() == dead0);
+	REQUIRE(std::atomic_ref(ring->dead_skipped).load() == dead0);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 41);
 
 	// 4. Multi-thread stress (bounded to real_ncpu).
@@ -334,10 +336,10 @@ TEST_CASE("async tail_call multithread handoff, stack snapshot, saturation PERCP
 	std::vector<std::thread> workers;
 	for (int t = 0; t < n_threads; ++t) {
 		workers.emplace_back([&] {
-			auto *p0 = ctx.find_instantiated_prog(fd0);
+			auto *p0 = bpftime_program(ctx,fd0);
 			uint64_t r = 0;
 			for (uint64_t i = 1; i <= 50; ++i)
-				(void)p0->bpftime_prog_exec(&i, sizeof(i), &r);
+				(void)bpftime_rs_exec(p0,&i, sizeof(i),&r,false,nullptr);
 		});
 	}
 	for (auto &w : workers)
@@ -364,12 +366,12 @@ TEST_CASE("async tail_call keeps unmatched tail-call PERCPU_ARRAY visible to use
 	int fd_u1 = add_prog({ insn(0xb7, 0, 0, 0, 7), insn(0x95, 0, 0, 0, 0) }, "other_leaf");
 	put_pa(pa, 0, fd_u1);
 	software_perf_event_sampler collector;
-	auto &ctx = collector.attach_ctx();
-	REQUIRE(ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config()) >= 0);
-	auto *pu0 = ctx.find_instantiated_prog(fd_u0);
+	auto *ctx = collector.attach_ctx();
+	REQUIRE(bpftime_ctx_run(ctx,2,-1) >= 0);
+	auto *pu0 = bpftime_program(ctx,fd_u0);
 	for (int i = 0; i < 100; ++i) {
 		uint64_t dummy = 0, uret = 0;
-		REQUIRE(pu0->bpftime_prog_exec(&dummy, sizeof(dummy), &uret) == 0);
+		REQUIRE(bpftime_rs_exec(pu0,&dummy, sizeof(dummy),&uret,false,nullptr) == 0);
 		REQUIRE(uret == 7);
 	}
 	REQUIRE(sum_percpu(pc) == 100);
@@ -380,7 +382,7 @@ TEST_CASE("async exec :0 entry offload, auto 0B stack skip, PERCPU visibility, a
 {
 	// Positive allowlist: offload async_* uprobes at :0; unlisted sync_counter stays sync.
 	shm_fixture fx("async_*", "16", "4096");
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	auto *ring = bpftime_async_ring();
 	REQUIRE(ring != nullptr);
 
 	int meta = make_map(bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 8, "m_ent");
@@ -399,8 +401,8 @@ TEST_CASE("async exec :0 entry offload, auto 0B stack skip, PERCPU visibility, a
 	int fd_sync = add_prog(mk_percpu_inc_prog(pc_sync), "sync_counter_prog");
 
 	software_perf_event_sampler collector;
-	auto &ctx = collector.attach_ctx();
-	REQUIRE(ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config()) >= 0);
+	auto *ctx = collector.attach_ctx();
+	REQUIRE(bpftime_ctx_run(ctx,2,-1) >= 0);
 
 	// 1. Standalone :0 uprobe with probe_read forwards stack + metadata.
 	volatile uint64_t marker = 0x55aa1234deadbeefULL;
@@ -409,7 +411,7 @@ TEST_CASE("async exec :0 entry offload, auto 0B stack skip, PERCPU visibility, a
 	std::memcpy(regs + kSpOff, &sp_val, 8);
 	attach::current_thread_attach_func_ip = 0xcafebabeULL;
 	uint64_t ret = 99;
-	REQUIRE(ctx.find_instantiated_prog(fd_meta)->bpftime_prog_exec(regs, sizeof(regs), &ret) == 0);
+	REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd_meta),regs, sizeof(regs),&ret,false,nullptr) == 0);
 	attach::current_thread_attach_func_ip = 0;
 	uint32_t k0 = 0, k1 = 1, k2 = 2;
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(meta, &k0) == 0);
@@ -419,31 +421,31 @@ TEST_CASE("async exec :0 entry offload, auto 0B stack skip, PERCPU visibility, a
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(meta, &k2) == 0xcafebabeULL);
 
 	// 2. Light :0 uprobe copies 0 stack bytes; :0 PERCPU_ARRAY runs on real vCPUs.
-	REQUIRE(ctx.find_instantiated_prog(fd_cnt)->bpftime_prog_exec(regs, sizeof(regs), &ret) == 0);
+	REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd_cnt),regs, sizeof(regs),&ret,false,nullptr) == 0);
 	uint32_t copied_stack = 999;
 	for (uint32_t i = 0; i < ring->capacity; ++i)
-		if (ring->slots[i].ready.load(std::memory_order_acquire))
-			copied_stack = ring->slots[i].stack_len;
+		if (bpftime_async_slot(i)->frame.ready.load(std::memory_order_acquire))
+			copied_stack = bpftime_async_slot(i)->frame.stack_len;
 	REQUIRE(copied_stack == 0);
 	REQUIRE(collector.drain_async_tail_calls() == 1);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(cnt, &k0) == 1);
 
-	auto *ppc_async = ctx.find_instantiated_prog(fd_pc_async);
+	auto *ppc_async = bpftime_program(ctx,fd_pc_async);
 	for (int i = 0; i < 12; ++i) {
 		uint64_t dummy = 0;
-		REQUIRE(ppc_async->bpftime_prog_exec(&dummy, sizeof(dummy), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(ppc_async,&dummy, sizeof(dummy),&ret,false,nullptr) == 0);
 	}
 	REQUIRE(collector.drain_async_tail_calls() == 12);
 	REQUIRE(sum_percpu(pc_async) == 12);
 
 	// 3. Unlisted prog stays strictly synchronous on real vCPUs (0 enqueued).
-	const uint64_t enq0 = ring->enqueued.load();
-	auto *psync = ctx.find_instantiated_prog(fd_sync);
+	const uint64_t enq0 = std::atomic_ref(ring->enqueued).load();
+	auto *psync = bpftime_program(ctx,fd_sync);
 	for (int i = 0; i < 100; ++i) {
 		uint64_t dummy = 0;
-		REQUIRE(psync->bpftime_prog_exec(&dummy, sizeof(dummy), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(psync,&dummy, sizeof(dummy),&ret,false,nullptr) == 0);
 	}
-	REQUIRE(ring->enqueued.load() == enq0);
+	REQUIRE(std::atomic_ref(ring->enqueued).load() == enq0);
 	REQUIRE(sum_percpu(pc_sync) == 100);
 }
 
@@ -451,7 +453,7 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 	  "[async_tailcall][tailcall]")
 {
 	shm_fixture fx("*:1", "16", "4096");
-	auto *ring = shm_holder.global_shared_memory.get_async_tail_call_ring();
+	auto *ring = bpftime_async_ring();
 	REQUIRE(ring != nullptr);
 
 	int pc = make_map(bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, "pc");
@@ -462,8 +464,8 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 	put_pa(pa, 0, fd1);
 
 	software_perf_event_sampler collector;
-	auto &ctx = collector.attach_ctx();
-	REQUIRE(ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config()) >= 0);
+	auto *ctx = collector.attach_ctx();
+	REQUIRE(bpftime_ctx_run(ctx,2,-1) >= 0);
 
 	auto fork_ready = [](auto &&child_fn) -> pid_t {
 		int pfd[2];
@@ -492,11 +494,11 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 	if (c1 == 0) {
 		bpftime_destroy_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_OPEN_ONLY);
-		bpf_attach_ctx child_ctx;
-		(void)child_ctx.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+		auto *child_ctx=bpftime_attach_ctx_create();
+		(void)bpftime_ctx_run(child_ctx,2,-1);
 		uint64_t val = 1234, ret = 0;
-		auto *p = child_ctx.find_instantiated_prog(fd0);
-		_exit((p && p->bpftime_prog_exec(&val, sizeof(val), &ret) == 0) ? 0 : 2);
+		auto *p = bpftime_program(child_ctx,fd0);
+		_exit((p && bpftime_rs_exec(p,&val, sizeof(val),&ret,false,nullptr) == 0) ? 0 : 2);
 	}
 	REQUIRE(::waitpid(c1, &st, 0) == c1);
 	REQUIRE(WIFEXITED(st));
@@ -506,32 +508,32 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 
 	// 2. Producer SIGKILL holding slot[0].lock.
 	pid_t c2 = fork_ready([&](int wfd) {
-		auto *r = shm_holder.global_shared_memory.get_async_tail_call_ring();
-		if (r && r->slots[0].lock.try_lock()) {
+		auto *r = bpftime_async_ring();
+		if (r && bpftime_shm_lock_try_acquire(&bpftime_async_slot(0)->lock)) {
 			(void)::write(wfd, "1", 1);
 			for (;;) ::pause();
 		}
 	});
 	REQUIRE(::kill(c2, SIGKILL) == 0);
 	REQUIRE(::waitpid(c2, &st, 0) == c2);
-	REQUIRE(ring->slots[0].lock.try_lock());
-	ring->slots[0].lock.unlock();
+	REQUIRE(bpftime_shm_lock_try_acquire(&bpftime_async_slot(0)->lock));
+	bpftime_shm_lock_release(&bpftime_async_slot(0)->lock);
 
 	// 3. Thread exits holding slot[1].lock.
 	std::thread([&] {
-		if (ring->slots[1].lock.try_lock())
+		if (bpftime_shm_lock_try_acquire(&bpftime_async_slot(1)->lock))
 			pthread_exit(nullptr);
 	}).join();
-	REQUIRE(ring->slots[1].lock.try_lock());
-	ring->slots[1].lock.unlock();
+	REQUIRE(bpftime_shm_lock_try_acquire(&bpftime_async_slot(1)->lock));
+	bpftime_shm_lock_release(&bpftime_async_slot(1)->lock);
 
 	// 4. Producer SIGSTOP mid-write (>250ms) + SIGCONT commits without collision.
 	pid_t c3 = fork_ready([&](int wfd) {
-		auto *r = shm_holder.global_shared_memory.get_async_tail_call_ring();
-		if (r && r->slots[0].lock.try_lock()) {
+		auto *r = bpftime_async_ring();
+		if (r && bpftime_shm_lock_try_acquire(&bpftime_async_slot(0)->lock)) {
 			(void)::write(wfd, "S", 1);
 			::usleep(50000);
-			auto &s = r->slots[0];
+			auto &s = bpftime_async_slot(0)->frame;
 			uint64_t val = 555;
 			std::memcpy(s.ctx_buf, &val, sizeof(val));
 			s.ctx_len = sizeof(val);
@@ -542,7 +544,7 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 				    bpftime_map_lookup_elem(pc, &k0))))
 				p[r->real_ncpu + 0] = 555;
 			s.ready.store(1, std::memory_order_release);
-			s.lock.unlock();
+			bpftime_shm_lock_release(&bpftime_async_slot(0)->lock);
 			_exit(0);
 		}
 	});
@@ -550,7 +552,7 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 	std::this_thread::sleep_for(std::chrono::milliseconds(250));
 	for (int i = 0; i < 32; ++i) {
 		uint64_t val = 10, ret = 0;
-		REQUIRE(ctx.find_instantiated_prog(fd0)->bpftime_prog_exec(&val, sizeof(val), &ret) == 0);
+		REQUIRE(bpftime_rs_exec(bpftime_program(ctx,fd0),&val, sizeof(val),&ret,false,nullptr) == 0);
 		collector.drain_async_tail_calls();
 	}
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == 1234 + 320);
@@ -563,23 +565,23 @@ TEST_CASE("async tail_call real fork cross-process, SIGKILL, dead thread, SIGSTO
 
 	// 5. Collector SIGKILL mid-continuation (executing == 1) skipped cleanly.
 	pid_t c4 = fork_ready([&](int wfd) {
-		auto *r = shm_holder.global_shared_memory.get_async_tail_call_ring();
-		if (r && r->slots[2].lock.try_lock()) {
-			r->slots[2].target_prog_fd = fd1;
-			r->slots[2].ctx_len = 8;
-			r->slots[2].executing = 1;
-			r->slots[2].ready.store(1, std::memory_order_release);
+		auto *r = bpftime_async_ring();
+		if (r && bpftime_shm_lock_try_acquire(&bpftime_async_slot(2)->lock)) {
+			bpftime_async_slot(2)->frame.target_prog_fd = fd1;
+			bpftime_async_slot(2)->frame.ctx_len = 8;
+			bpftime_async_slot(2)->frame.executing = 1;
+			bpftime_async_slot(2)->frame.ready.store(1, std::memory_order_release);
 			(void)::write(wfd, "C", 1);
 			for (;;) ::pause();
 		}
 	});
 	REQUIRE(::kill(c4, SIGKILL) == 0);
 	REQUIRE(::waitpid(c4, &st, 0) == c4);
-	const uint64_t dead0 = ring->dead_skipped.load();
+	const uint64_t dead0 = std::atomic_ref(ring->dead_skipped).load();
 	const uint64_t out0 = *(const uint64_t *)bpftime_map_lookup_elem(out, &k0);
 	REQUIRE(collector.drain_async_tail_calls() == 0);
-	REQUIRE(ring->dead_skipped.load() == dead0 + 1);
-	REQUIRE(ring->slots[2].ready.load() == 0);
+	REQUIRE(std::atomic_ref(ring->dead_skipped).load() == dead0 + 1);
+	REQUIRE(bpftime_async_slot(2)->frame.ready.load() == 0);
 	REQUIRE(*(const uint64_t *)bpftime_map_lookup_elem(out, &k0) == out0);
 }
 

@@ -1,3 +1,4 @@
+#include "common_def.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "frida-gum.h"
 #include "frida_uprobe_attach_impl.hpp"
@@ -13,7 +14,7 @@ using namespace attach;
 extern "C" uint64_t __bpftime_test_stripped_back_trace__func1(uint64_t x);
 extern "C" uint64_t __bpftime_test_stripped_back_trace__func5(uint64_t x);
 
-extern "C" __attribute__((__noinline__)) uint64_t
+extern "C" BPFTIME_TEST_PROBE_TARGET uint64_t
 __bpftime_test_attach_with_back_trace__func5(uint64_t x)
 {
 	asm("");

@@ -1,3 +1,4 @@
+#include "bpftime_runtime_rs.h"
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (c) 2026, bpftime contributors
@@ -9,7 +10,7 @@
 #include <cstring>
 #include <sys/wait.h>
 #include <unistd.h>
-extern "C" uint64_t bpftime_get_prandom_u32();
+
 // Two children inherit the same parent PRNG state: independent re-seeding after
 // fork must make their streams differ, while host rand() stays undisturbed.
 TEST_CASE(

@@ -1,5 +1,7 @@
 #include "nv_gpu_ringbuf_map.hpp"
-#include "bpftime_shm_internal.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "cuda.h"
 #include "spdlog/spdlog.h"
 #include <atomic>
@@ -21,7 +23,7 @@ nv_gpu_ringbuf_map_impl::nv_gpu_ringbuf_map_impl(
 CUdeviceptr
 nv_gpu_ringbuf_map_impl::try_initialize_for_agent_and_get_mapped_address()
 {
-	if (shm_holder.global_shared_memory.get_open_type() ==
+	if (bpftime_shm_open_type(bpftime_mode()) ==
 	    shm_open_type::SHM_REMOVE_AND_CREATE) {
 		return (CUdeviceptr)data_buffer.data();
 	}

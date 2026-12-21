@@ -5,7 +5,9 @@
  */
 #ifndef _MAP_COMMON_DEF_HPP
 #define _MAP_COMMON_DEF_HPP
-#include "bpftime_shm_safe.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include <cstdint>
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
 #include <atomic>
@@ -16,7 +18,7 @@
 namespace bpftime
 {
 
-using bytes_vec = shm_array<uint8_t>;
+using shm_map_slot=uint32_t;
 
 static inline bool check_update_flags(uint64_t flags)
 {

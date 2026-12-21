@@ -1,3 +1,4 @@
+#include "common_def.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <frida_uprobe_attach_impl.hpp>
@@ -9,7 +10,7 @@ using namespace bpftime::attach;
 using namespace bpftime;
 
 extern "C" uint64_t bpftime_set_retval(uint64_t retval) noexcept;
-extern "C" __attribute__((__noinline__)) uint64_t
+extern "C" BPFTIME_TEST_PROBE_TARGET uint64_t
 __bpftime_func_to_filter(uint64_t a, uint64_t b)
 {
 	asm("");

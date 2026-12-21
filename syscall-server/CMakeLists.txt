@@ -30,7 +30,7 @@ if(NOT MSVC)
 endif()
 
 target_link_libraries(bpftime-syscall-server PUBLIC
-    runtime
+    runtime atomic
     bpftime_perf_event_attach_impl
     -lpthread
     -lm
@@ -253,7 +253,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(bpftime_syscall_server_tests PRIVATE
     -Wl,--wrap=dlsym)
   target_link_libraries(bpftime_syscall_server_tests PRIVATE
-    runtime
+    runtime atomic
     bpftime_syscall_trace_attach_impl
     bpftime_perf_event_attach_impl
     Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})

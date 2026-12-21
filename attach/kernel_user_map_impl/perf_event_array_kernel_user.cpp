@@ -42,7 +42,7 @@ struct perf_daemon_local {
 	int prog_fd;
 	pid_t owner_pid;
 };
-constinit process_local_slot_table<perf_daemon_local> g_perf_daemon_local{};
+static perf_daemon_local daemons[65536]{};
 
 void cleanup_perf_daemon(perf_daemon_local &e) noexcept
 {
@@ -103,7 +103,7 @@ int perf_event_array_kernel_user_impl::output_data_into_kernel(const void *buf,
 // constructor of perf_event_array_kernel_user_impl Only one instance of map and
 // ebpf program is required, so just put them in the daemon
 perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
-	const shm_init_ctx &, shm_map_slot local_slot, uint32_t key_size,
+	uint32_t local_slot, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries, int kernel_perf_id)
 	: max_ent(max_entries), kernel_perf_id(kernel_perf_id),
 	  local_slot_(local_slot)
@@ -116,7 +116,7 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 	// Create corresponding user ringbuffer
 	LIBBPF_OPTS(bpf_map_create_opts, user_rb_opts);
 	std::string name = "ku_perf_id_" + std::to_string(kernel_perf_id);
-	int user_rb_fd = bpf_map_create(static_cast<enum bpf_map_type>(BPF_MAP_TYPE_USER_RINGBUF),
+	int user_rb_fd = bpf_map_create(static_cast<::bpf_map_type>(BPF_MAP_TYPE_USER_RINGBUF),
 					name.c_str(), 0, 0, 1024 * 1024,
 					&user_rb_opts);
 	if (user_rb_fd < 0) {
@@ -153,25 +153,20 @@ perf_event_array_kernel_user_impl::perf_event_array_kernel_user_impl(
 		return;
 	}
 	const pid_t pid = getpid();
-	if (!g_perf_daemon_local.get_or_init(
-		    local_slot_, static_cast<uint32_t>(kernel_perf_id),
-		    [pfd, bpf_fd, pid](perf_daemon_local &out) noexcept -> int {
-			    out = { pfd, bpf_fd, pid };
-			    return 0;
-		    })) {
+	if(local_slot_>=std::size(daemons)){
 		(void)ioctl(pfd, PERF_EVENT_IOC_DISABLE, 0);
 		detail::close_local_fd(bpf_fd);
 		detail::close_local_fd(pfd);
 		return;
 	}
-	user_rb_id = map_info.id;
+	daemons[local_slot_]={pfd,bpf_fd,pid};user_rb_id = map_info.id;
 	SPDLOG_DEBUG(
 		"Initialized perf_event_array_kernel_user_impl, kernel perf id {}, user ringbuffer id {}",
 		kernel_perf_id, user_rb_id);
 }
 perf_event_array_kernel_user_impl::~perf_event_array_kernel_user_impl()
 {
-	g_perf_daemon_local.evict(local_slot_, cleanup_perf_daemon);
+	if(local_slot_<std::size(daemons)&&daemons[local_slot_].owner_pid)cleanup_perf_daemon(daemons[local_slot_]);
 }
 
 void *perf_event_array_kernel_user_impl::elem_lookup(const void *key,

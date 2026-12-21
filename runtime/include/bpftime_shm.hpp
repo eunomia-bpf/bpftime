@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string_view>
 #include "bpftime_shm.h"
+#include "bpftime_config.hpp"
 #include <bpftime_runtime_rs.h>
 #if __linux__
 #include <linux/types.h>
@@ -17,7 +18,7 @@
 namespace bpftime
 {
 
-class managed_shared_memory;
+
 enum class bpf_event_type {
 	PERF_TYPE_SOFTWARE = 1,
 	PERF_TYPE_TRACEPOINT = 2,
@@ -92,11 +93,6 @@ enum class bpf_prog_type {
 	BPF_PROG_TYPE_PERF_EVENT = 7,
 };
 
-struct runtime_config;
-// Read the server's configuration after shared memory initialization.
-const runtime_config &bpftime_get_runtime_config();
-void bpftime_set_runtime_config(runtime_config &&cfg);
-
 // Fixed inline name capacities keep every handler relocatable and hold the
 // 6144-slot table at its base 216-byte/slot footprint. Longer kprobe/attach
 // names spill into the handler manager pool; past a hard limit the call
@@ -127,50 +123,9 @@ constexpr int shm_copy_name(char (&dst)[N], const char *src) noexcept
 	return 0;
 }
 
-// Weak entry points to the Linux-only attach/kernel_user_map_impl library,
-// the only component that links libbpf. The runtime defines a one-line
-// fallback for each; when the attach library is linked its strong definitions
-// win, and a libbpf-free or macOS build keeps the fallbacks with no extra
-// dependency, so libruntime.a never names a libbpf symbol.
-
-// Construct a kernel-user map of attr.type in the caller-provided shared
-// segment for handler slot id. Returns the SHM-resident implementation, or
-// nullptr with a negative errno in *err_out. The runtime publishes the pointer
-// itself, so no handler internals cross this boundary.
-void *bpftime_kernel_user_map_alloc(int id, const char *name, bpf_map_attr attr,
-				    managed_shared_memory &memory,
-				    int *err_out) noexcept;
-// map_type is the bpf_map_type value selecting the concrete implementation.
-void bpftime_kernel_user_map_free(int map_type, void *impl,
-				  managed_shared_memory &memory) noexcept;
-void *bpftime_kernel_user_map_lookup(int map_type, void *impl,
-				     const void *key) noexcept;
-long bpftime_kernel_user_map_update(int map_type, void *impl, const void *key,
-				    const void *value, uint64_t flags) noexcept;
-long bpftime_kernel_user_map_delete(int map_type, void *impl,
-				    const void *key) noexcept;
-int bpftime_kernel_user_map_next_key(int map_type, void *impl, const void *key,
-				     void *next_key) noexcept;
-// Push into a kernel-shared perf event array; 0 or a negative errno.
-long bpftime_kernel_user_perf_output(void *impl, const void *buf,
-				     unsigned long size) noexcept;
-// Run BPF_PROG_TEST_RUN against a kernel program fd for a tail call.
-long bpftime_kernel_prog_test_run(int prog_fd, const void *ctx_in,
-				  unsigned long ctx_size,
-				  unsigned long *retval) noexcept;
-// Resolve task_struct layout from kernel BTF. Returns false when BTF is
-// unavailable, leaving the caller on its conservative defaults.
-bool bpftime_resolve_kernel_task_layout(unsigned long *task_size,
-					long *tpbase_offset, long *pid_offset,
-					long *tgid_offset) noexcept;
-
 } // namespace bpftime
 
 extern "C" {
-// Cached byte offset of the thread-pointer slot in the synthetic
-// task_struct; fixed fallback when kernel BTF is unusable, -1 elsewhere.
-long bpftime_get_current_task_tpbase_offset() noexcept;
-
 // JSON import/load restore definitions, not map values or live queue state.
 // The caller must quiesce the registry (no concurrent readers or writers).
 // Occupied descriptors are rejected. On an operation error, the preexisting
@@ -181,21 +136,5 @@ int bpftime_export_global_shm_to_json(const char *filename);
 // import a hander to global shared memory from json string
 int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 
-// Only syscall callers are subject to the fd read/write flags.
-const void *bpftime_map_lookup_elem_with_origin(int fd, const void *key,
-						bool from_syscall);
-long bpftime_map_update_elem_with_origin(int fd, const void *key,
-					 const void *value, uint64_t flags,
-					 bool from_syscall);
-long bpftime_map_delete_elem_with_origin(int fd, const void *key,
-					 bool from_syscall);
-int bpftime_is_software_perf_event(int fd);
-int bpftime_perf_event_output(int fd, const void *buf, size_t size);
-void *bpftime_get_software_perf_event_raw_buffer(int fd, size_t size,
-						 int *err = nullptr);
-int bpftime_configure_software_perf_event(int fd, uint64_t period, bool freq,
-					  int pid, bool enabled);
-int bpftime_get_current_thread_cookie(uint64_t *out);
 }
-
-#endif // BPFTIME_SHM_CPP_H
+#endif

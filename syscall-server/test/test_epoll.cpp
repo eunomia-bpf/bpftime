@@ -98,7 +98,7 @@ TEST_CASE("Epoll returns each ready registration once and restores signals",
 			}
 		} else {
 			REQUIRE(bpftime_get_software_perf_event_raw_buffer(
-					fd, 2 * getpagesize()) != nullptr);
+					fd, 2 * getpagesize(),nullptr) != nullptr);
 			REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(
 					fd, epoll_fd, data) == 0);
 			if (i < test.ready) {
@@ -217,12 +217,12 @@ TEST_CASE("Epoll registrations follow dup, dup3 and close of map fds",
 
 		const int evt = bpftime_add_software_perf_event(0, 0, 0);
 		REQUIRE(evt >= 0);
-		REQUIRE(bpftime_get_software_perf_event_raw_buffer(evt, 2 * getpagesize()) != nullptr);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(evt, 2 * getpagesize(),nullptr) != nullptr);
 		REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt, epfd, { .u64 = 9 }) == 0);
 		close_tracked(evt);
 		const int reused = track(bpftime_add_software_perf_event(0, 0, 0));
 		REQUIRE(reused == evt);
-		REQUIRE(bpftime_get_software_perf_event_raw_buffer(reused, 2 * getpagesize()) != nullptr);
+		REQUIRE(bpftime_get_software_perf_event_raw_buffer(reused, 2 * getpagesize(),nullptr) != nullptr);
 		const uint64_t v = 42;
 		REQUIRE(bpftime_perf_event_output(reused, &v, sizeof(v)) == 0);
 		CHECK(bpftime_epoll_wait(epfd, events.data(), 4, 0) == 0);
@@ -298,7 +298,7 @@ TEST_CASE("Epoll respects blocked and unblocked signals", "[epoll]")
 	fds.push_back(evt_fd);
 	REQUIRE(evt_fd >= 0);
 	REQUIRE(bpftime_get_software_perf_event_raw_buffer(
-			evt_fd, 2 * getpagesize()) != nullptr);
+			evt_fd, 2 * getpagesize(),nullptr) != nullptr);
 	const epoll_data_t data{ .u64 = 1 };
 	REQUIRE(bpftime_add_software_perf_event_fd_to_epoll(evt_fd, epoll_fd,
 							    data) == 0);
@@ -411,7 +411,7 @@ TEST_CASE("Signal close during epoll_ctl retires the old epoll generation",
 	REQUIRE(source >= 0);
 	scope_exit cleanup([&] { ctx.handle_close(source); });
 	REQUIRE(bpftime_get_software_perf_event_raw_buffer(source,
-							   2 * getpagesize()));
+							   2 * getpagesize(),nullptr));
 	const uint64_t payload = 1;
 	REQUIRE(bpftime_perf_event_output(source, &payload, sizeof(payload)) ==
 		0);
@@ -503,7 +503,7 @@ TEST_CASE("Emulated epoll_wait reports a stop signal between its polls as EINTR"
 		drain_sigint_and_restore(original);
 		if (epfd >= 0) {
 			// The release hook closes the real kernel epoll fd.
-			bpftime_close(epfd);
+			if (bpftime_local_epoll_close(epfd)) bpftime_release_fd(epfd);
 		}
 	});
 

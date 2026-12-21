@@ -1,7 +1,11 @@
 #include "bpf_attach_ctx.hpp"
 #include "bpftime_helper_group.hpp"
-#include "bpftime_shm_internal.hpp"
-#include "bpftime_shm_safe.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
+#include "bpftime_shm.hpp"
+#include "robust_shm_mutex.hpp"
+#include "platform_utils.hpp"
 #include "cuda_helper_abi.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include <bpftime_prog.hpp>
@@ -121,7 +125,7 @@ TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
 				attr) >= 0);
 	REQUIRE(cuMemGetInfo(&free_after, &total) == CUDA_SUCCESS);
 	bpftime_destroy_global_shm();
-	bpftime::managed_shared_memory::remove(shm_name.c_str());
+	bpftime_rs_shm_remove(shm_name.c_str());
 	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	// A CUDA context costs on the order of 100 MiB of device memory; four
 	// tiny maps allocate a few MiB at most.
