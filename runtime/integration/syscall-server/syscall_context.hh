@@ -16,7 +16,6 @@ FILE *bpftime_fopen(const char *, const char *);
 void bpftime_context_hooks(bool);
 int bpftime_syscall_server_prewarm();
 }
-constexpr int MOCKED_UPROBE_TYPE_VALUE = 9;
 
 // Drive the same dispatch as preload, without interposing on the test runner.
 struct syscall_context {
