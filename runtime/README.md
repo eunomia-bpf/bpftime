@@ -131,11 +131,20 @@ without waiting and retains the descriptor until rotation or failure.
 The global segment contains a 64 KiB log ring. A producer reserves one
 1 KiB record using the common ring layout and publishes up to 1008 payload
 bytes. It drops on contention, missing storage or overflow. Logging uses
-no file descriptors in the target. An enabled server drains every 10 ms
-and attempts one final batch on normal exit, with a 100 ms wait limit.
-The server defers startup console messages to the first drain batch.
-Server diagnostics then use the same ring as trace output. A full console pipe can stall the drain worker.
-Output does not change stream flags or signal masks.
+no file descriptors in the target. On server activity the original process
+tries to drain up to 64 records. Concurrent calls skip a busy drain and logs
+can wait until the next call or normal exit. On normal exit the server
+flushes pending startup messages and drains until the ring is empty,
+up to one ring capacity even if producers keep writing.
+
+Console pipes and terminals use a private nonblocking descriptor per batch.
+The server checks for a writable pipe before holding a read reference for
+the batch so a reader disconnect cannot raise `SIGPIPE`. Sockets use
+nonblocking sends with `MSG_NOSIGNAL`. Draining never changes host descriptor
+flags or signal masks. A full or unavailable sink can lose the rest of a batch.
+Named files and regular-file stderr receive each batch during activity.
+Slow writes or rotation can delay the calling thread. Abrupt termination
+can lose records still in the ring or in a pending batch.
 
 Trace formatting reads at most 4096 format bytes and limits field widths and
 precisions to 256. Integer arguments use 32 bits by default and 64 bits for

@@ -50,11 +50,21 @@ dispatch_syscall(long, long, long, long, long, long, long) noexcept
 	return -ENOSYS;
 }
 
+extern "C" long __real_syscall(long, ...);
+
 namespace bpftime {
 int64_t
-raw_syscall(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) noexcept
+raw_syscall(int64_t nr, int64_t a, int64_t b, int64_t c, int64_t d,
+	    int64_t, int64_t) noexcept
 {
-	return -ENOSYS;
+	// Give the logger a real read-only file so its first write fails.
+	if (nr == SYS_openat && (c & O_CREAT))
+		c = O_RDONLY | O_CLOEXEC;
+	else if (nr != SYS_flock && nr != SYS_fstat && nr != SYS_newfstatat &&
+		 nr != SYS_write && nr != SYS_close)
+		return -ENOSYS;
+	const auto rc = __real_syscall(nr, a, b, c, d);
+	return rc < 0 ? -errno : rc;
 }
 // Standalone seam: the notifier is compiled without syscall_server_utils.cpp
 // in this harness. Failure paths do not redirect; the dedicated tracefs
@@ -224,11 +234,6 @@ __wrap_syscall(long number, ...)
 	return -1;
 }
 
-static int open_read_only_log(const char *path, int, ...)
-{
-	return open(path, O_RDONLY | O_CLOEXEC);
-}
-
 TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 {
 	REQUIRE(setenv("BPFTIME_GO_SECCOMP", "1", 1) == 0);
@@ -238,11 +243,13 @@ TEST_CASE("Post-install logging failure preserves the live seccomp listener")
 	int fd = mkstemp(path);
 	REQUIRE(fd >= 0);
 	close(fd);
-	bpftime::log_output::setup(path, open_read_only_log);
+	bpftime::log_output::setup(path);
+	REQUIRE(bpftime::log_output::enabled.load());
 	bpftime::seccomp::go_seccomp_listener.store(-1);
 	allow_install = true;
 	const bool installed = bpftime::seccomp::install_seccomp_tracer();
 	allow_install = false;
+	bpftime::log_output::drain(true);
 	unlink(path);
 	CHECK_FALSE(bpftime::log_output::enabled.load());
 	spdlog::set_default_logger(previous_logger);

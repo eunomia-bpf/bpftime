@@ -17,6 +17,7 @@
 #include "syscall_server_utils.hpp"
 #include "seccomp_bpf_compat.hpp"
 #include "test_fixtures.hpp"
+#include "log_output.hpp"
 #include <cstddef>
 #include <cstring>
 #include <cerrno>
@@ -27,9 +28,13 @@
 #include <linux/perf_event.h>
 #include <linux/seccomp.h>
 #include <linux/stat.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -51,6 +56,178 @@ constexpr const char *UPROBE_TYPE_VIRTUAL_PATH =
 constexpr const char *KPROBE_TYPE_VIRTUAL_PATH =
 	"/sys/bus/event_source/devices/kprobe/type";
 } // namespace
+
+TEST_CASE("A full console pipe cannot block a log drain", "[syscall-server][log]")
+{
+	scoped_test_shm fixture("bpftime-log-pipe");
+	const auto child = fork_with_captured_output();
+	if (child.pid == 0) {
+		alarm(2);
+		const int flags = fcntl(STDERR_FILENO, F_GETFL);
+		const int capacity = fcntl(STDERR_FILENO, F_GETPIPE_SZ);
+		if (flags < 0 || (flags & O_NONBLOCK) || capacity <= 0)
+			_exit(1);
+		std::string fill(capacity, 'x');
+		if (write(STDERR_FILENO, fill.data(), capacity) != capacity)
+			_exit(2);
+		bpftime::log_output::setup("console");
+		bpftime_log_emit(-1, "full", 4);
+		bpftime::log_output::drain();
+		if (!bpftime::log_output::enabled.load() ||
+		    fcntl(STDERR_FILENO, F_GETFL) != flags)
+			_exit(3);
+		_exit(0);
+	}
+	// Keep the reader open but consume nothing until the writer returns.
+	scope_exit cleanup([&] { close(child.read_end); });
+	require_child_exits_ok(child.pid);
+}
+
+TEST_CASE("Server activity drains logs and shutdown flushes the rest",
+	  "[syscall-server][log]")
+{
+	scoped_test_shm fixture("bpftime-log-delivery");
+	const auto child = fork_with_captured_output();
+	if (child.pid == 0) {
+		bpftime::log_output::setup("console");
+		bpftime_log_emit(-1, "active", 6);
+		sigset_t before, after;
+		if (pthread_sigmask(SIG_SETMASK, nullptr, &before))
+			_exit(2);
+		bpftime::log_output::drain();
+		if (pthread_sigmask(SIG_SETMASK, nullptr, &after) ||
+		    sigismember(&before, SIGPIPE) != sigismember(&after, SIGPIPE))
+			_exit(3);
+		if (write(STDOUT_FILENO, "/", 1) != 1)
+			_exit(1);
+		bpftime_log_emit(-1, "exit", 4);
+		bpftime::log_output::drain(true);
+		_exit(0);
+	}
+	scope_exit cleanup([&] { close(child.read_end); });
+	require_child_exits_ok(child.pid);
+	CHECK(read_pipe_until_eof(child.read_end) == "active/exit");
+}
+
+TEST_CASE("Startup logging skips a busy drain without losing staged records",
+	  "[syscall-server][log]")
+{
+	const auto child = fork_with_captured_output();
+	if (child.pid == 0) {
+		bpftime_destroy_global_shm();
+		bpftime::log_output::setup("console");
+		spdlog::info("first");
+		bpftime::log_output::busy.store(true);
+		spdlog::info("busy");
+		bpftime::log_output::busy.store(false);
+		spdlog::info("last");
+		bpftime::log_output::drain();
+		_exit(0);
+	}
+	scope_exit cleanup([&] { close(child.read_end); });
+	require_child_exits_ok(child.pid);
+	CHECK(read_pipe_until_eof(child.read_end) == "[info] first\n[info] last\n");
+}
+
+TEST_CASE("A disconnected console cannot signal the caller", "[syscall-server][log]")
+{
+	const bool socket = GENERATE(false, true);
+	scoped_test_shm fixture("bpftime-log-disconnect");
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		int pair[2];
+		if ((socket ? socketpair(AF_UNIX, SOCK_STREAM, 0, pair) : pipe(pair)) ||
+		    dup2(pair[1], STDERR_FILENO) < 0)
+			_exit(1);
+		close(pair[0]);
+		sigset_t mask;
+		sigemptyset(&mask);
+		sigaddset(&mask, SIGPIPE);
+		if (signal(SIGPIPE, SIG_DFL) == SIG_ERR ||
+		    pthread_sigmask(SIG_UNBLOCK, &mask, nullptr))
+			_exit(2);
+		bpftime::log_output::setup("console");
+		if (!bpftime::log_output::enabled.load())
+			_exit(3);
+		bpftime_log_emit(-1, "closed", 6);
+		bpftime::log_output::drain();
+		_exit(0);
+	}
+	require_child_exits_ok(child);
+}
+
+TEST_CASE("Failed log reopen during rotation preserves caller errno",
+	  "[syscall-server][log]")
+{
+	scoped_test_shm fixture("bpftime-log-rotate");
+	char path[] = "/tmp/bpftime-rotate-XXXXXX";
+	const int file = mkstemp(path);
+	REQUIRE(file >= 0);
+	const std::string backup = std::string(path) + ".1";
+	scope_exit cleanup([&] {
+		close(file);
+		unlink(path);
+		unlink(backup.c_str());
+	});
+	REQUIRE(ftruncate(file, bpftime::log_output::cap) == 0);
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		bpftime::log_output::setup(path);
+		bpftime_log_emit(-1, "x", 1);
+		// Renames can still succeed, but reopening must fail with EMFILE.
+		const rlimit limit{ 0, 0 };
+		if (setrlimit(RLIMIT_NOFILE, &limit))
+			_exit(1);
+		errno = EDOM;
+		bpftime::log_output::drain();
+		if (errno != EDOM || bpftime::log_output::enabled.load())
+			_exit(2);
+		_exit(0);
+	}
+	require_child_exits_ok(child);
+	CHECK(access(backup.c_str(), F_OK) == 0);
+}
+
+TEST_CASE("Regular files receive live batches and the final log records",
+	  "[syscall-server][log]")
+{
+	const bool redirect = GENERATE(false, true);
+	scoped_test_shm fixture("bpftime-log-file");
+	char path[] = "/tmp/bpftime-log-XXXXXX";
+	const int file = mkstemp(path);
+	REQUIRE(file >= 0);
+	scope_exit cleanup([&] {
+		close(file);
+		unlink(path);
+	});
+
+	std::string expected;
+	for (int i = 0; i < 200; ++i)
+		expected += char('A' + i % 26);
+	const pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		if (redirect && dup2(file, STDERR_FILENO) < 0)
+			_exit(1);
+		bpftime::log_output::setup(redirect ? "console" : path);
+		for (size_t i = 0; i < expected.size(); ++i) {
+			bpftime_log_emit(-1, &expected[i], 1);
+			if ((i + 1) % 64 == 0) {
+				bpftime::log_output::drain();
+				struct stat st;
+				if (fstat(file, &st) || st.st_size != off_t(i + 1))
+					_exit(2);
+			}
+		}
+		bpftime::log_output::drain(true);
+		_exit(0);
+	}
+	require_child_exits_ok(child);
+	REQUIRE(lseek(file, 0, SEEK_SET) == 0);
+	CHECK(read_pipe_until_eof(file) == expected);
+}
 
 TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 	  "[syscall-server][mock-file][system-analysis]")
