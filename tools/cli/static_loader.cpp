@@ -207,32 +207,48 @@ struct Launch {
 	user_regs_struct orig{};
 	std::vector<unsigned char> xstate;
 
-	bool restore() noexcept
+	void restore() noexcept
 	{
-		if (!stopped) return true;
-		bool ok = true;
-		if (code_addr)
-			ok &= pt(PTRACE_POKEDATA, pid, code_addr, (void *)code_word) == 0;
-		if (stack_addr)
-			ok &= pt(PTRACE_POKEDATA, pid, stack_addr, (void *)stack_word) == 0;
+		if (!stopped) return;
+		// Keep the first failure, but still attempt every restore step and detach.
+		const char *failure = nullptr;
+		int error = 0;
+		auto fail = [&](const char *step, int err = errno) {
+			if (!failure) {
+				failure = step;
+				error = err;
+			}
+		};
+		if (code_addr && pt(PTRACE_POKEDATA, pid, code_addr, (void *)code_word) != 0)
+			fail("PTRACE_POKEDATA (code)");
+		if (stack_addr && pt(PTRACE_POKEDATA, pid, stack_addr, (void *)stack_word) != 0)
+			fail("PTRACE_POKEDATA (stack)");
 		if (!xstate.empty()) {
 			iovec st{ xstate.data(), xstate.size() };
-			ok &= pt(PTRACE_SETREGSET, pid, NT_X86_XSTATE, &st) == 0;
+			if (pt(PTRACE_SETREGSET, pid, NT_X86_XSTATE, &st) != 0)
+				fail("PTRACE_SETREGSET (NT_X86_XSTATE)");
 			xstate.clear();
 		}
 		if (orig_valid) {
 			user_regs_struct r{};
-			ok &= pt(PTRACE_SETREGS, pid, 0, &orig) == 0 &&
-			      pt(PTRACE_GETREGS, pid, 0, &r) == 0;
-			// EFLAGS bit 1 is hardwired to 1 and the kernel sets
-			// it on PTRACE_SETREGS, so it does not round-trip.
-			constexpr unsigned long fixed = 1UL << 1;
-			r.eflags = (r.eflags & ~fixed) | (orig.eflags & fixed);
-			ok &= memcmp(&r, &orig, sizeof(orig)) == 0;
+			if (pt(PTRACE_SETREGS, pid, 0, &orig) != 0)
+				fail("PTRACE_SETREGS");
+			else if (pt(PTRACE_GETREGS, pid, 0, &r) != 0)
+				fail("PTRACE_GETREGS");
+			else {
+				// The fixed EFLAGS bit can differ from the exec stop.
+				constexpr unsigned long fixed = 1UL << 1;
+				r.eflags = (r.eflags & ~fixed) | (orig.eflags & fixed);
+				if (memcmp(&r, &orig, sizeof(orig)) != 0)
+					fail("register readback mismatch", 0);
+			}
 		}
-		ok &= pt(PTRACE_DETACH, pid, 0, (void *)(intptr_t)pending_sig) == 0;
+		if (pt(PTRACE_DETACH, pid, 0, (void *)(intptr_t)pending_sig) != 0)
+			fail("PTRACE_DETACH");
 		stopped = false;
-		return ok;
+		if (failure)
+			fprintf(stderr, "bpftime: could not restore static startup state: %s%s%s\n",
+				failure, error ? ": " : "", error ? strerror(error) : "");
 	}
 
 	// Point the injected libc's __environ at the prepared environment.
@@ -363,8 +379,7 @@ struct Launch {
 			if (err)
 				fprintf(stderr, "bpftime: static loader: %s; resuming application\n", err);
 			active_launch.store(nullptr, std::memory_order_release);
-			if (!restore())
-				fprintf(stderr, "bpftime: could not restore static startup state\n");
+			restore();
 			if (reaped)
 				status = *reaped;
 			else if (wait_child(pid, &status) != pid)
