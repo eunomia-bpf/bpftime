@@ -990,3 +990,228 @@ theorem arm_probe16 (u : AArch64.State) (pc dst tail resume : U64) (z w : U32)
   rw [b,a,c]
   simp [BitVec.add_assoc]
 end inline_hook_core
+
+namespace inline_hook_core
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM Isa
+set_option maxHeartbeats 4000000
+
+section Arm
+open AArch64 AArch64Dispatcher
+
+def armSequential : Op → Bool
+  | .pair .. | .single .. | .adjust .. | .mov .. | .fromSP .. | .sys ..
+  | .tlsLoad .. | .tlsAdd | .hint | .pac => true
+  | _ => false
+
+def withPC (s : State) (p : Addr) := {s with pc := p}
+
+def ArmEffect (u v o : State) (b d : Addr) :=
+  v.pc = b ∧ v.fault = u.fault ∧ withPC v d = o
+
+private theorem plain_arm_effect (u : State) (a b c d : Addr) (op : Op)
+    (ok : armSequential op) :
+    ArmEffect u (execute u op a b) (execute (withPC u (d-4)) op c d) b d := by
+  cases op
+  case branch | cc | cb | tb | address | literal | indirect | invalid => cases ok
+  case pair l v a b o => cases l <;> cases v <;> exact ⟨rfl,rfl,rfl⟩
+  case single l w a o => cases l <;> cases w <;> exact ⟨rfl,rfl,rfl⟩
+  case sys l code r =>
+    cases l
+    · simp only [ArmEffect,withPC,execute,Bool.false_eq_true,ite_false]
+      split <;> exact ⟨rfl,rfl,rfl⟩
+    · exact ⟨rfl,rfl,rfl⟩
+  all_goals exact ⟨rfl,rfl,rfl⟩
+
+theorem arm_resume {s t : State} {full intOnly : Bool}
+    {pc base site dispatcher dst : U64} {w : U32} {bytes : Array U8 80#usize} {bl : Word}
+    (h : ArmPath s t full intOnly pc base site dispatcher dst w bytes bl)
+    (branch : Word) (dest : t.x 0 = base.bv + 64)
+    (op : decode branch = .branch false)
+    (rel : target branch (base.bv + 64 + if full then 12 else 4) = dst.bv)
+    (tail : fetched (armAfter t full intOnly) (armTail full branch))
+    (old new : U32) (built : aarch64.relocate old pc dst = ok (.Ok new))
+    (load : Isa.read (armBody t full intOnly branch).mem dst.bv 4 = new.bv)
+    (plain : aarch64.target old pc = ok .None) (linear : armSequential (decode old.bv))
+    (resume atTail : U64) (j : U32)
+    (next : resume.bv = pc.bv + 4) (layout : atTail.bv = dst.bv + 4)
+    (jump : aarch64.branch atTail resume = ok (.Ok j))
+    (image : Isa.read (steps (armBody t full intOnly branch) 1).mem atTail.bv 4 = j.bv) :
+    let u := armBody t full intOnly branch
+    u.pc = dst.bv ∧ u.sp = s.sp ∧ (steps u 2).pc = pc.bv+4 ∧
+    steps u 2 = step {u with pc := pc.bv} old.bv := by
+  obtain ⟨p,sp,_,f⟩ := arm_body_path h branch dest op rel tail
+  let u := armBody t full intOnly branch
+  have pu : u.pc = dst.bv := p
+  have fu : u.fault = false := f
+  have copy : steps u 1 = execute u (decode old.bv) (target old.bv u.pc) (u.pc+4) := by
+    rw [steps,steps,pu,load,((arm_relocation _ _ _ _ built).2.2 plain).2,← pu,
+      step,ite_eq_right (by simp [fu])]
+  obtain ⟨advance,safe,eq⟩ := plain_arm_effect u (target old.bv u.pc) (u.pc+4)
+    (target old.bv pc.bv) (pc.bv+4) _ linear
+  have jmp := arm_fallthrough u pc dst resume atTail j next layout
+    (by rw [copy,safe,fu]) (by rw [copy,advance,pu]) jump image
+  refine ⟨pu,sp,by rw [jmp],?_⟩
+  rw [jmp,copy]
+  change withPC (execute u (decode old.bv) (target old.bv u.pc) (u.pc+4)) (pc.bv+4) = _
+  rw [eq,step]
+  simp only [withPC,BitVec.add_sub_cancel,fu]
+  simp [u] at fu ⊢
+  simp [fu]
+theorem arm_probe_path {s t : State} {full intOnly : Bool}
+    {pc base site dispatcher dst : U64} {w : U32} {bytes : Array U8 80#usize} {bl : Word}
+    (h : ArmPath s t full intOnly pc base site dispatcher dst w bytes bl)
+    (branch : Word) (dest : t.x 0 = base.bv + 64)
+    (op : decode branch = .branch false)
+    (rel : target branch (base.bv + 64 + if full then 12 else 4) = dst.bv)
+    (tail : fetched (armAfter t full intOnly) (armTail full branch))
+    (z j : U32) (resume atTail : U64)
+    (built : aarch64.relocate 3573751839#u32 pc dst = ok (.Ok z))
+    (load : Isa.read (armBody t full intOnly branch).mem dst.bv 4 = z.bv)
+    (next : resume.bv = pc.bv + 4) (layout : atTail.bv = dst.bv + 4)
+    (jump : aarch64.branch atTail resume = ok (.Ok j))
+    (image : Isa.read (armBody t full intOnly branch).mem atTail.bv 4 = j.bv)
+    (rest : fetched {armBody t full intOnly branch with pc := pc.bv+4}
+      (List.replicate 3 0xd503201f)) :
+    let u := armBody t full intOnly branch
+    u.pc = dst.bv ∧ u.sp = s.sp ∧ steps u 5 = {u with pc := pc.bv + 16} := by
+  obtain ⟨p,sp,_,f⟩ := arm_body_path h branch dest op rel tail
+  exact ⟨p,sp,arm_probe16 _ pc dst atTail resume z j p f built load next layout jump image rest⟩
+
+theorem arm_conditional_path {s t : State} {full intOnly : Bool}
+    {pc base site dispatcher dst : U64} {w : U32} {bytes : Array U8 80#usize} {bl : Word}
+    (h : ArmPath s t full intOnly pc base site dispatcher dst w bytes bl)
+    (branch : Word) (dest : t.x 0 = base.bv + 64)
+    (op : decode branch = .branch false)
+    (rel : target branch (base.bv + 64 + if full then 12 else 4) = dst.bv)
+    (tail : fetched (armAfter t full intOnly) (armTail full branch))
+    (old new : U32) (built : aarch64.relocate old pc dst = ok (.Ok new))
+    (load : Isa.read (armBody t full intOnly branch).mem dst.bv 4 = new.bv)
+    (c : Nat) (kind : aarch64.class old = ok (.Some (16777184#u32,5#u32,19#u32,2#u32)))
+    (na : old &&& 520093696#u32 ≠ 268435456#u32) (group : is19 old.bv)
+    (cc : decode19 (old.bv &&& 0xff00001f) = .cc c)
+    (resume atTail : U64) (j : U32)
+    (next : resume.bv = pc.bv + 4) (layout : atTail.bv = dst.bv + 4)
+    (jump : aarch64.branch atTail resume = ok (.Ok j))
+    (image : Isa.read (armBody t full intOnly branch).mem atTail.bv 4 = j.bv) :
+    let u := armBody t full intOnly branch
+    u.pc = dst.bv ∧ u.sp = s.sp ∧
+    steps u (if cond u.nzcv c then 1 else 2) = step {u with pc := pc.bv} old.bv := by
+  obtain ⟨p,sp,_,f⟩ := arm_body_path h branch dest op rel tail
+  let u := armBody t full intOnly branch
+  have pu : u.pc = dst.bv := p
+  obtain ⟨orig,out⟩ := step19 _ _ _ _ u kind na group built f
+  rw [cc] at orig out
+  have one : steps u 1 = step {u with pc := dst.bv} new.bv := by
+    rw [steps,steps,pu,load,← pu]
+  refine ⟨pu,sp,?_⟩
+  change steps u (if cond u.nzcv c then 1 else 2) = step {u with pc := pc.bv} old.bv
+  rw [orig]
+  split
+  · rename_i taken
+    rw [one,out]
+    simp [execute,taken]
+  · rename_i skip
+    have fall : steps u 1 = {u with pc := dst.bv + 4} := by rw [one,out]; simp [execute,skip]
+    rw [arm_fallthrough u pc dst resume atTail j next layout
+      (by rw [fall]; exact f) (by rw [fall]) jump (by rw [fall]; exact image),fall]
+    simp [execute,skip]
+
+end Arm
+end inline_hook_core
+
+namespace inline_hook_core
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM Isa
+set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
+
+section Intel
+open X86_64 X86Dispatcher
+
+variable {s t : State} {full intOnly : Bool} {k : Nat}
+    {base site dispatcher dst : U64} {bytes : Array U8 80#usize}
+
+theorem intel_resume
+    (h : IntelPath s t full intOnly k base site dispatcher dst bytes)
+    (live : (steps t k).halted = false)
+    (dest : t.gpr 0 = base.bv + (if full then 116 else 128))
+    (tail : fetched (steps t k) (intelTail full))
+    (src : Slice U8) (b e : x86.Block) (fuel : Nat)
+    (layout : dst.bv = base.bv + 132)
+    (built : x86.relocate src ⟨s.rip⟩ dst b.consumed = ok (.Ok e))
+    (checked : validator.x86 src ⟨s.rip⟩ dst b = ok (.Ok ()))
+    (trace : Straight src ⟨s.rip⟩ dst b e (intelBody t k full) 0 0 fuel)
+    (jump : fetch (steps (intelBody t k full) fuel).mem (dst.bv + BitVec.ofNat 64 b.len.val) 0 = 0xe9)
+    (rel : let p := dst.bv + BitVec.ofNat 64 b.len.val
+           p + 5 + dword (fetch (steps (intelBody t k full) fuel).mem p) 1 =
+             s.rip + BitVec.ofNat 64 b.consumed.val) :
+    let u := intelBody t k full
+    u.rip = dst.bv ∧ u.gpr 4 = s.gpr 4 ∧
+    (steps u (fuel+1)).rip = s.rip + BitVec.ofNat 64 b.consumed.val ∧
+    steps u (fuel+1) = sourceRun src ⟨s.rip⟩ u 0 fuel := by
+  obtain ⟨p,sp,f,l⟩ := intel_body_path h live dest tail
+  have entry : (intelBody t k full).rip = dst.bv := p.trans layout.symm
+  obtain ⟨eq,pc,safe,running⟩ := straight_steps src ⟨s.rip⟩ dst b e (intelBody t k full)
+    0 0 fuel built checked (by simpa using entry) f l trace
+  have endPC := congrArg State.rip eq
+  have jmp := intel_fallthrough _ ⟨s.rip⟩ b fuel safe running
+    (by rw [endPC]; exact jump) (by rw [endPC]; exact rel)
+  refine ⟨entry,sp,by rw [jmp],?_⟩
+  rw [jmp,eq,← pc]
+  rfl
+theorem intel_probe_path
+    (h : IntelPath s t full intOnly k base site dispatcher dst bytes)
+    (live : (steps t k).halted = false)
+    (dest : t.gpr 0 = base.bv + (if full then 116 else 128))
+    (tail : fetched (steps t k) (intelTail full))
+    (front : fetched (intelBody t k full) (List.replicate 5 (1,.nop)))
+    (jump : fetch (intelBody t k full).mem ((intelBody t k full).rip+5) 0 = 0xe9)
+    (rel : let u := intelBody t k full
+           u.rip + 5 + 5 + dword (fetch u.mem (u.rip+5)) 1 = s.rip + 5)
+    (rest : fetched {intelBody t k full with rip := s.rip+5} (List.replicate 11 (1,.nop))) :
+    let u := intelBody t k full
+    u.rip = base.bv + 132 ∧ u.gpr 4 = s.gpr 4 ∧ steps u 17 = {u with rip := s.rip + 16} := by
+  obtain ⟨p,sp,f,l⟩ := intel_body_path h live dest tail
+  exact ⟨p,sp,intel_probe16 _ ⟨s.rip⟩ f l front jump rel rest⟩
+
+theorem intel_transfer_path
+    (h : IntelPath s t full intOnly k base site dispatcher dst bytes)
+    (live : (steps t k).halted = false)
+    (dest : t.gpr 0 = base.bv + (if full then 116 else 128))
+    (tail : fetched (steps t k) (intelTail full))
+    (src : Slice U8) (b e : x86.Block) (n m : Nat) (link : Bool) (d : Addr)
+    (layout : dst.bv = base.bv + 132)
+    (built : x86.relocate src ⟨s.rip⟩ dst b.consumed = ok (.Ok e))
+    (checked : validator.x86 src ⟨s.rip⟩ dst b = ok (.Ok ()))
+    (load : BlockLoaded (intelBody t k full).mem dst.bv b)
+    (source : decode (sourceBytes src 0) = (n,.jump link false d))
+    (pair : decode (outputBytes (intelBody t k full) e 0) =
+      (m,rebaseOp (s.rip + BitVec.ofNat 64 n) (dst.bv + BitVec.ofNat 64 m) id (.jump link false d))) :
+    let u := intelBody t k full
+    let v := steps u 1
+    let a := s.rip + BitVec.ofNat 64 n
+    let z := dst.bv + BitVec.ofNat 64 m
+    u.rip = dst.bv ∧ u.gpr 4 = s.gpr 4 ∧ v.rip = a+d ∧
+    (link = true → v.gpr 4 = s.gpr 4-8 ∧ read v.mem (v.gpr 4) 8 = z ∧
+      read (execute u (.jump true false d) a).mem (s.gpr 4-8) 8 = a) := by
+  obtain ⟨p,sp,f,l⟩ := intel_body_path h live dest tail
+  have entry : (intelBody t k full).rip = dst.bv := p.trans layout.symm
+  have stack : (intelBody t k full).gpr 4 = s.gpr 4 := sp
+  have eq := paired_execution src ⟨s.rip⟩ dst b e (intelBody t k full) 0 0 n m
+    (.jump link false d) id built checked (by simpa using entry) load f l source
+    (by rw [entry,Nat.zero_add]; exact pair)
+  refine ⟨entry,stack,?_⟩
+  cases link
+  · simp only [source,Nat.zero_add] at eq
+    exact ⟨congrArg State.rip eq,fun impossible => by cases impossible⟩
+  · simp only [source,entry,Nat.zero_add] at eq
+    obtain ⟨target,regs,_,pushed,_⟩ := eq
+    refine ⟨target,fun _ => ⟨?_,pushed,?_⟩⟩
+    · rw [regs,← stack]; rfl
+    · rw [← stack]; exact (call_link _ _ _ _).2
+
+end Intel
+end inline_hook_core

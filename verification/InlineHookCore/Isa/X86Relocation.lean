@@ -404,3 +404,158 @@ theorem installed_hotpatch (s : State) (ready : !s.halted && !s.fault)
   have rel : fetch s.mem s.rip 1 = 0xf9 := d
   rw [rel]
   exact congrArg (fun p => {s with rip := p}) (Relocation.hotpatch s.rip).2
+
+-- Decode the source separately. A boundary map can move an internal
+-- target, but never the data address of a RIP-relative operand.
+def rebaseOp (a z : Addr) (boundary : Addr → Addr) : Op → Op
+  | .jump link false d => .jump link false (boundary (a+d) - z)
+  | .jcc c d => .jcc c (boundary (a+d) - z)
+  | .rip oc r d w => .rip oc r (a+d-z) w
+  | op => op
+
+def sequential : Op → Bool
+  | .jump .. | .jcc .. | .ret .. | .jump11 | .transfer | .invalid
+  | .stosq | .movaps .. => false
+  | _ => true
+
+def withIP (s : State) (p : Addr) := {s with rip := p}
+
+def SeqEffect (s v o : State) (a z : Addr) :=
+  v = withIP o z ∧ v.fault = s.fault ∧ v.halted = s.halted ∧ o.rip = a
+
+theorem sequential_effect (s : State) (old a z : Addr) (op : Op)
+    (boundary : Addr → Addr) (ok : sequential op) :
+    SeqEffect s (execute s (rebaseOp a z boundary op) z) (execute (withIP s old) op a) a z := by
+  cases op
+  case jump | jcc | ret | jump11 | transfer | invalid | stosq | movaps => cases ok
+  all_goals unfold SeqEffect
+  case save restore => cases restore <;> exact ⟨rfl,rfl,rfl,rfl⟩
+  case rip oc r d w =>
+    have add : z + (a+d-z) = a+d := by simp
+    simp only [rebaseOp,execute,add,withIP]
+    split
+    · exact ⟨rfl,rfl,rfl,rfl⟩
+    · exact ⟨rfl,rfl,rfl,rfl⟩
+    · exact ⟨rfl,rfl,rfl,rfl⟩
+    · split <;> exact ⟨rfl,rfl,rfl,rfl⟩
+  all_goals exact ⟨rfl,rfl,rfl,rfl⟩
+
+def sourceBytes (src : Slice U8) (i : Nat) : Bytes :=
+  fun j => (src.val[i+j]?.getD 0#u8).bv
+
+-- Compare each canonical output instruction with the source, using
+-- their own lengths. Thus EB and 7x can grow to E9 and 0F 8x.
+theorem paired_execution (src : Slice U8) (pc dst : U64) (b e : x86.Block)
+    (s : State) (i k n m : Nat) (op : Op) (boundary : Addr → Addr)
+    (built : x86.relocate src pc dst b.consumed = ok (.Ok e))
+    (accepted : validator.x86 src pc dst b = ok (.Ok ()))
+    (base : s.rip = dst.bv + BitVec.ofNat 64 k) (load : BlockLoaded s.mem dst.bv b)
+    (ready : s.fault = false) (live : s.halted = false)
+    (source : decode (sourceBytes src i) = (n,op))
+    (pair : decode (outputBytes s e k) = (m,rebaseOp
+      (pc.bv + BitVec.ofNat 64 (i+n)) (s.rip + BitVec.ofNat 64 m) boundary op)) :
+    let a := pc.bv + BitVec.ofNat 64 (i+n)
+    let z := s.rip + BitVec.ofNat 64 m
+    let original := execute (withIP s (pc.bv + BitVec.ofNat 64 i)) (decode (sourceBytes src i)).2 a
+    let out := steps s 1
+    match (generalizing := false) op with
+    | .jump true false _ =>
+      out.rip = boundary original.rip ∧ out.gpr = original.gpr ∧
+      read original.mem (original.gpr 4) 8 = a ∧ read out.mem (out.gpr 4) 8 = z ∧
+      out.mem = Isa.write s.mem (s.gpr 4-8) 8 z
+    | .jump false false _ => out = {original with rip := boundary original.rip}
+    | .jcc c _ => out = {original with rip := if condition s.rflags c then boundary original.rip else z}
+    | _ => sequential op → out = withIP original z ∧
+      out.fault = false ∧ out.halted = false ∧ original.rip = a := by
+  have eq := validated_execution _ _ _ _ _ _ _ built accepted base load ready live
+  rw [pair] at eq
+  dsimp only at eq ⊢
+  rw [eq]
+  rw [source]
+  dsimp only
+  have seq := sequential_effect s (pc.bv + BitVec.ofNat 64 i) (pc.bv + BitVec.ofNat 64 (i+n))
+    (s.rip + BitVec.ofNat 64 m) op boundary
+  simp only [SeqEffect,ready,live] at seq
+  cases op
+  all_goals try assumption
+  case jump call indirect d =>
+    cases indirect
+    · cases call <;> simp [withIP,rebaseOp,execute,push,put,Isa.roundtrip]
+    · cases call <;> assumption
+  case jcc c d =>
+    simp only [withIP,rebaseOp,execute]
+    split <;> simp [*]
+
+def advances (s : State) (op : Op) : Bool :=
+  sequential op || match op with
+    | .jcc c _ => !condition s.rflags c
+    | _ => false
+
+theorem advancing_effect (s : State) (old a z : Addr) (op : Op)
+    (boundary : Addr → Addr) (ok : advances s op) :
+    SeqEffect s (execute s (rebaseOp a z boundary op) z) (execute (withIP s old) op a) a z := by
+  unfold advances at ok
+  rcases Bool.or_eq_true_iff.mp ok with linear | branch
+  · exact sequential_effect _ _ _ _ _ _ linear
+  split at branch
+  · simp only [Bool.not_eq_true'] at branch
+    simp [SeqEffect,execute,rebaseOp,withIP,branch]
+  · contradiction
+
+-- A linear trace records only offsets and lengths, and reads all
+-- instructions from the source slice or the installed image.
+def sourceRun (src : Slice U8) (pc : U64) (s : State) (i : Nat) : Nat → State
+  | 0 => withIP s (pc.bv + BitVec.ofNat 64 i)
+  | fuel+1 =>
+    let (n,op) := decode (sourceBytes src i)
+    let t := execute (withIP s (pc.bv + BitVec.ofNat 64 i)) op
+      (pc.bv + BitVec.ofNat 64 (i+n))
+    sourceRun src pc t (i+n) fuel
+
+def Straight (src : Slice U8) (pc dst : U64) (b e : x86.Block)
+    (s : State) (i k : Nat) : Nat → Prop
+  | 0 => i = b.consumed.val ∧ k = b.len.val
+  | fuel+1 =>
+    ∃ n m op, decode (sourceBytes src i) = (n,op) ∧ advances s op ∧
+    BlockLoaded s.mem dst.bv b ∧
+    decode (outputBytes s e k) = (m,rebaseOp (pc.bv + BitVec.ofNat 64 (i+n))
+      (s.rip + BitVec.ofNat 64 m) id op) ∧
+    Straight src pc dst b e (steps s 1) (i+n) (k+m) fuel
+
+theorem source_ip (src : Slice U8) (pc : U64) (s : State) (i fuel : Nat) (p : Addr) :
+    sourceRun src pc (withIP s p) i fuel = sourceRun src pc s i fuel := by
+  cases fuel <;> rw [sourceRun,sourceRun] <;> rfl
+
+theorem straight_steps (src : Slice U8) (pc dst : U64) (b e : x86.Block)
+    (s : State) (i k fuel : Nat)
+    (built : x86.relocate src pc dst b.consumed = ok (.Ok e))
+    (accepted : validator.x86 src pc dst b = ok (.Ok ()))
+    (base : s.rip = dst.bv + BitVec.ofNat 64 k)
+    (ready : s.fault = false) (live : s.halted = false)
+    (trace : Straight src pc dst b e s i k fuel) :
+    let u := steps s fuel
+    let v := sourceRun src pc s i fuel
+    u = withIP v (dst.bv + BitVec.ofNat 64 b.len.val) ∧
+    v.rip = pc.bv + BitVec.ofNat 64 b.consumed.val ∧ u.fault = false ∧ u.halted = false := by
+  induction fuel generalizing s i k with
+  | zero =>
+    rw [Straight] at trace
+    obtain ⟨rfl,rfl⟩ := trace
+    rw [← base]
+    exact ⟨rfl,rfl,ready,live⟩
+  | succ fuel ih =>
+    rw [Straight] at trace
+    obtain ⟨n,m,op,source,linear,load,pair,more⟩ := trace
+    have eq := validated_execution _ _ _ _ _ _ _ built accepted base load ready live
+    rw [pair] at eq
+    obtain ⟨same,safe,running,_⟩ := advancing_effect s (pc.bv + BitVec.ofNat 64 i)
+      (pc.bv + BitVec.ofNat 64 (i+n)) (s.rip + BitVec.ofNat 64 m) op id linear
+    dsimp only at eq
+    have p : (steps s 1).rip = dst.bv + BitVec.ofNat 64 (k+m) := by
+      rw [eq,same]; simp [withIP,base,BitVec.ofNat_add,BitVec.add_assoc]
+    have h := ih (steps s 1) (i+n) (k+m) p (by rw [eq,safe,ready]) (by rw [eq,running,live]) more
+    dsimp only at h ⊢
+    rw [sourceRun,source]
+    rw [eq,same,source_ip] at h
+    rw [← same,← eq] at h
+    exact h

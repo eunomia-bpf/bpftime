@@ -168,8 +168,26 @@ For x86 the theorem uses the decoded canonical output and reports the
 pushed link at the end of a relocated CALL. For Arm the extracted
 relocator preserves the BL destination with a relocated X30, uses the
 original conditional target or relocated fallthrough, and copies words
-without a relocation target. Fallthrough lemmas require reaching the
-tail jump. The NOP iteration results apply to the 16-byte probe traces.
+without a relocation target.
+
+The two probe paths compose entry, dispatch and the continuation with
+the relocated NOPs and the original suffix through byte 16. For sequential
+Arm instructions, `arm_resume` establishes equality with the original
+instruction after the branch back. `arm_conditional_path` takes one step
+on the taken path and two on fallthrough. Both return the state produced
+by the original B.cond at its own PC.
+
+On Intel, `paired_execution` compares the decoded source with the installed
+copy through canonical emission and validation. It allows different
+instruction lengths and a supplied boundary map for internal transfers.
+The external jump and call path uses the identity map. `intel_resume`
+proves equality with sequential source execution at the resume address.
+Its `Straight` premise checks the two decodings and offsets at every
+instruction, including RIP operands and untaken conditional branches.
+The trace must consume the exact original and emitted lengths, the
+installed block must survive intervening writes and the final E9 must
+resolve to the first untouched byte. The source execution starts with
+the state at the prologue after dispatch.
 
 These are conditional results. They do not derive the per-step fetches
 from one initial disjoint layout, prove every x86 emission corresponds
