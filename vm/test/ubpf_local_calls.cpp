@@ -56,17 +56,22 @@ int main()
 		{ EBPF_OP_EXIT, 0, 0, 0, 0 },
 	};
 	char *error = nullptr;
-	check(ebpf_load(vm, call, sizeof(call), &error) < 0 && error &&
-		      std::strcmp(error,
-				  "call to nonexistent function 64 at PC 0") ==
-			      0,
-	      "missing helper diagnostic must include ID and PC");
-	std::free(error);
+	check(ebpf_load(vm, call, sizeof(call), &error) < 0 && error,
+	      "missing helper must return a diagnostic");
+	char *second = nullptr;
+	check(ebpf_load(vm, nullptr, 0, &second) < 0 && second,
+	      "null bytecode must return a diagnostic");
 	check(ebpf_register(vm, 64, "helper", (void *)helper) == 0 &&
 		      ebpf_load(vm, call, sizeof(call), nullptr) == 0 &&
 		      call[0].imm == 64,
 	      "retry must patch only the private copy");
 	ebpf_destroy(vm);
+	check(std::strcmp(error, "call to nonexistent function 64 at PC 0") ==
+			      0 &&
+		      std::strcmp(second, "Null bytecode") == 0,
+	      "diagnostics must survive retries and VM destruction");
+	std::free(error);
+	std::free(second);
 	for (int src : { 1, 2 }) {
 		auto *vm = ebpf_create("ubpf");
 		check(vm, "VM creation failed");
