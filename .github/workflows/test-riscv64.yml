@@ -22,6 +22,8 @@ on:
       - "cmake/StandardSettings.cmake"
       - "cmake/riscv64-toolchain.cmake"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
   pull_request:
     branches: [master]
     paths:
@@ -42,6 +44,8 @@ on:
       - "cmake/StandardSettings.cmake"
       - "cmake/riscv64-toolchain.cmake"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
 

@@ -153,4 +153,4 @@ fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
 fn bpftime_uprobe_path(p: Str, _: *mut [u8; 4096]) -> Str {
     p
 }
-include!("../../src/uprobe.rs");
+include!("../../common/uprobe.rs");

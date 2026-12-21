@@ -11,6 +11,8 @@ on:
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "Makefile"
       - ".gitmodules"
   pull_request:
@@ -22,6 +24,8 @@ on:
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "Makefile"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.

@@ -179,7 +179,7 @@ pub(super) unsafe fn setup(path: Str) -> bool {
         CStr::from_ptr(buf.as_ptr().cast())
     };
     let own = setup as Addr as usize;
-    crate::read_maps::<8192>(crate::executable::mappings(
+    bpftime_attach_common::read_maps::<8192>(crate::executable::mappings(
         excluded.to_bytes(),
         |lo, hi, perm| {
             if (lo..hi).contains(&own) || (base != 0 && lo < base + LOW_SIZE && hi > base) {

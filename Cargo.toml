@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "runtime",
+    "agent",
+    "syscall-server",
+    "vm/vm-core",
+    "tools/aot",
+    "tools/object",
+    "tools/cli",
+    "tools/cli/bootstrap",
+    "tools/bpftimetool",
+    "attach/common",
+    "attach/base_attach_impl",
+    "attach/uprobe",
+    "attach/frida_uprobe_attach_impl",
+    "attach/inline_hook_attach_impl",
+    "attach/trap_uprobe_attach_impl",
+    "attach/syscall_trace_attach_impl",
+    "attach/text_segment_transformer",
+    "attach/kernel_user_map_impl",
+    "attach/perf_event_attach_impl",
+    "attach/simple_attach_impl",
+]
+exclude = ["third_party", "example", "benchmark", "vm/llvm-jit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+# Exercise the full map contention workloads in the default test profile.
+[profile.test.package.bpftime_runtime]
+opt-level = 2

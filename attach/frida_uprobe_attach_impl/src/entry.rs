@@ -70,7 +70,7 @@ global_asm!(".hidden frida_init, frida_destroy, convert_gum_cpu_context_to_pt_re
 #[cfg(target_os = "macos")]
 global_asm!(".private_extern _frida_init, _frida_destroy, _convert_gum_cpu_context_to_pt_regs");
 
-include!("../../src/callback.rs");
+include!("../../common/callback.rs");
 
 #[no_mangle]
 pub(super) unsafe extern "C" fn frida_stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {

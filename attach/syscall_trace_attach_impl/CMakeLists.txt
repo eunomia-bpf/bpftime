@@ -1,17 +1,14 @@
-set(attach_rust_backend syscall-trace)
-set(entry bpftime_trace_dispatch)
-set(sources ../src/callback.rs ../src/syscall_trace.rs ../src/syscall_table.rs ../src/syscall_ffi.rs
-    ../../cmake/generate_syscall_id_table.sh)
-include(../uprobe.cmake)
+attach_object(syscall_trace bpftime_trace_dispatch . ${common_sources} ${ops_sources}
+    ../common/callback.rs ../../cmake/generate_syscall_id_table.sh)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_custom_command(OUTPUT ${dir}/syscall-trace.o APPEND
+    add_custom_command(OUTPUT ${obj} APPEND
         COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trace_*
             --keep-global-symbol=_bpftime__* --keep-global-symbol=global_syscall_trace_attach_impl
             --keep-global-symbol=global_orig_syscall --keep-global-symbol=install_syscall_hook
-            --keep-global-symbol=syscall_callback ${dir}/syscall-trace.o)
+            --keep-global-symbol=syscall_callback ${obj})
 endif()
 
-add_library(bpftime_syscall_trace_attach_impl STATIC ${dir}/syscall-trace.o)
+add_library(bpftime_syscall_trace_attach_impl STATIC ${obj})
 set_property(TARGET bpftime_syscall_trace_attach_impl PROPERTY LINKER_LANGUAGE CXX)
 target_include_directories(bpftime_syscall_trace_attach_impl INTERFACE include ../../runtime/include
     ${CMAKE_BINARY_DIR}/runtime/generated)

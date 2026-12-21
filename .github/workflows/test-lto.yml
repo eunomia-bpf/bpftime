@@ -13,6 +13,8 @@ on:
       - "attach/text_segment_transformer/**"
       - "cmake/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
@@ -21,6 +23,8 @@ on:
       - "attach/text_segment_transformer/**"
       - "cmake/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.
       - "!**.md"

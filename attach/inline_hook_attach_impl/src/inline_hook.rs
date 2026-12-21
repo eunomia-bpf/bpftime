@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
 use super::{
-    bpftime_callback_state, cstr, linux::symbol, maps, process_attach_callbacks_suppressed, Addr,
-    Override, Str,
+    bpftime_callback_state, cstr, maps, process_attach_callbacks_suppressed, Addr, Override, Str,
 };
+use bpftime_attach_common::linux::symbol;
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
 use core::mem::size_of_val;
@@ -41,7 +41,7 @@ struct Options {
     flags: u64,
 }
 
-include!("ops.rs");
+include!("../../common/ops.rs");
 extern "C" {
     fn ih_attach(target: Addr, options: &Options, handle: *mut Addr) -> i32;
     fn ih_detach(handle: Addr) -> i32;

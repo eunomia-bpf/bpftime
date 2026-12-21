@@ -1,12 +1,16 @@
-set(attach_base_sources ${CMAKE_CURRENT_SOURCE_DIR}/base_attach_impl/Cargo.toml
-    ${CMAKE_CURRENT_SOURCE_DIR}/base_attach_impl/lib.rs ${CMAKE_CURRENT_SOURCE_DIR}/src/sys.rs
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/callback.rs PARENT_SCOPE)
 add_subdirectory(base_attach_impl)
+file(GLOB common_sources CONFIGURE_DEPENDS common/src/*.rs common/Cargo.toml)
+set(attach_base_sources ${CMAKE_CURRENT_SOURCE_DIR}/base_attach_impl/Cargo.toml
+    ${CMAKE_CURRENT_SOURCE_DIR}/base_attach_impl/lib.rs ${CMAKE_CURRENT_SOURCE_DIR}/common/callback.rs
+    ${common_sources} PARENT_SCOPE)
+set(ops_sources ../common/ops.rs ../common/helpers.rs)
+set(resolver_sources ${common_sources} ../common/resolver.rs ../common/uprobe.rs)
+function(uprobe_resolver)
+  attach_object(uprobe get_module_base_addr ../uprobe ${resolver_sources})
+  set(uprobe_sources ${obj} PARENT_SCOPE)
+endfunction()
+
 if(BPFTIME_ENABLE_INLINE_HOOK)
-  if(BPFTIME_ENABLE_FRIDA OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-     NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
-    message(FATAL_ERROR "inline_hook requires Linux x86-64 or AArch64 and BPFTIME_ENABLE_FRIDA=OFF")
-  endif()
   add_subdirectory(inline_hook_attach_impl)
   set(probe inline_hook)
 elseif(BPFTIME_ENABLE_FRIDA)

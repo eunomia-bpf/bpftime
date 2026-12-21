@@ -1,8 +1,4 @@
-set(attach_rust_backend text-segment)
-set(entry bpftime_agent_main)
-set(sources src/lib.rs src/executable.rs src/trampoline.rs src/x86.rs)
-include(../uprobe.cmake)
-set(obj ${dir}/text-segment.o)
+attach_object(transformer bpftime_agent_main . ${common_sources})
 add_custom_command(OUTPUT ${obj} APPEND
     COMMAND ${CMAKE_OBJCOPY} --wildcard
         --keep-global-symbol=__libc_start_main --keep-global-symbol=bpftime_*main
@@ -23,7 +19,7 @@ target_link_libraries(bpftime_text_segment_transformer PRIVATE
 find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 add_custom_command(OUTPUT link_check.o
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-        ${RUSTC_EXECUTABLE} ${arch} --crate-type=lib --emit=obj -O -C panic=abort
+        ${RUSTC_EXECUTABLE} ${rust_target} --crate-type=lib --emit=obj -O -C panic=abort
         ${CMAKE_CURRENT_SOURCE_DIR}/src/link_check.rs -o link_check.o
     DEPENDS src/link_check.rs)
 add_executable(bpftime_lto_link_check link_check.o)

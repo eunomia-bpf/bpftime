@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{id, lookup, read_maps, CStr, Id, LongPath, Path};
+use super::{id, read_maps, CStr, Id, LongPath, Path};
 
 const EXE: &CStr = c"/proc/self/exe";
 
@@ -68,7 +68,7 @@ fn decode(path: &mut [u8]) -> Option<&CStr> {
 // stream the remaining chunks into the caller's buffer. Range and offset
 // queries only need extra space for a line larger than the window.
 fn scan(mut out: Option<(u64, u64, &mut Path)>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bool) {
-    let mut large = LongPath(core::ptr::null_mut());
+    let mut large = LongPath::default();
     let mut pending = None;
     let mut used = 0;
     read_maps::<512>(|chunk| {
@@ -147,7 +147,7 @@ pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
     end.saturating_sub(start) as usize
 }
 
-pub fn offset(name: &CStr, off: usize) -> Option<usize> {
+pub fn offset(name: &CStr, off: usize, lookup: fn(&CStr, bool) -> usize) -> Option<usize> {
     let target = if name.is_empty() { EXE } else { name };
     let wanted = id(target);
     let mut result = None;
@@ -174,7 +174,6 @@ pub fn offset(name: &CStr, off: usize) -> Option<usize> {
     })
 }
 
-#[cfg(feature = "inline-hook")]
 pub fn image(name: &CStr, mut visit: impl FnMut(&CStr, usize) -> bool) {
     scan(None, |v, bytes| {
         if v.offset != 0 || v.perms[0] != b'r' {

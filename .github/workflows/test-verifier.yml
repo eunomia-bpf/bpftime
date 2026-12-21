@@ -13,6 +13,8 @@ on:
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
   pull_request:
     branches: [master]
@@ -26,6 +28,8 @@ on:
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.
       - "!**.md"

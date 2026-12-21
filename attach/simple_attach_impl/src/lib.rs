@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
+include!("../../common/panic.rs");
 
 #[no_mangle]
 extern "C" fn bpftime_simple_check(id: i32, expected: i32, kind: i32, valid: bool) -> i32 {

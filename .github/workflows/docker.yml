@@ -18,12 +18,16 @@ on:
       - "vm/**"
       - "third_party/**"
       - "CMakeLists.txt"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
     paths:
       - ".github/workflows/docker.yml"
       - "Dockerfile"
+      - "Cargo.toml"
+      - "Cargo.lock"
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true

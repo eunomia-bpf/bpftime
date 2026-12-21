@@ -26,6 +26,7 @@ project(
 #
 include(cmake/CompilerWarnings.cmake)
 include(cmake/StandardSettings.cmake)
+include(cmake/Rust.cmake)
 
 # ncurses is only needed when LLVM JIT is enabled (LLVM pulls it in)
 if(BPFTIME_LLVM_JIT)
@@ -287,8 +288,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
 
   if(BPFTIME_ENABLE_FRIDA)
     bpftime_add_libs_component_command(${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
-    # On Linux this target already contains libbpftime_attach.a's exports
-    # via uprobe.o (attach/uprobe.cmake). Don't add the definitions twice.
     bpftime_add_static_lib_component_command(bpftime_frida_uprobe_attach_impl)
   elseif(BPFTIME_ENABLE_INLINE_HOOK)
     bpftime_add_static_lib_component_command(bpftime_inline_hook_attach_impl)
@@ -306,7 +305,7 @@ if(${BPFTIME_BUILD_STATIC_LIB})
 
   get_directory_property(runtime_archive DIRECTORY runtime DEFINITION RUST_RS_ARCHIVE)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # As in attach/uprobe.cmake, pull the single release codegen unit and
+    # Pull the single release codegen unit and
     # its dependencies without repacking unrelated compiler builtins.
     list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
       COMMAND ${CMAKE_COMMAND} -E make_directory objs/runtime

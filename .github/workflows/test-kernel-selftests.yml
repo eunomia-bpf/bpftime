@@ -16,6 +16,8 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/test-kernel-selftests.yml"
       - ".github/script/run_kernel_selftests.py"
       - "!**.md"
