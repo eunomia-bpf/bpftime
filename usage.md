@@ -260,7 +260,7 @@ General runtime:
 | `BPFTIME_GLOBAL_SHM_NAME` | `config.rs` | Name of the shared-memory segment. Default `bpftime_maps_shm`. |
 | `BPFTIME_SHM_MEMORY_MB` | `config.rs` | Size of the segment in MB, clamped to 1–10240. Default 50. |
 | `BPFTIME_MAX_FD_COUNT` | `config.rs` | Size of the handler (fd) table, clamped to 128–1048576. Default 6144. |
-| `BPFTIME_LOG_OUTPUT` | `config.rs`, `agent-transformer.cpp` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
+| `BPFTIME_LOG_OUTPUT` | `config.rs`, `attach/text_segment_transformer/src/lib.rs` | Log destination: a file path or `console`. See [Controlling the Log Path](#controlling-the-log-path). |
 | `BPFTIME_DISABLE_JIT` | `config.rs` | Set (any value) to run programs in the interpreter. |
 | `BPFTIME_VM_NAME` | `config.rs` | VM backend, `llvm` or `ubpf`. Default `llvm` when built with the LLVM JIT, otherwise `ubpf`. |
 | `BPFTIME_VERIFIER_LEVEL` | `config.rs` | Userspace verifier mode: `STRICT`, `WARNING` (default) or `NO_VERIFY`. See [Verifier](#verifier). |
@@ -297,7 +297,7 @@ Syscall server (loader):
 | `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` | `syscall_context.cpp` | With `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET`, the address that system-analysis requests read as the thread base (x86_64). |
 | `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` | `syscall_context.cpp` | `pt_regs` offset for userspace `sys_enter` emulation; `0` disables the emulation. |
 
-Text-segment transformer (`attach/text_segment_transformer/agent-transformer.cpp`):
+Text-segment transformer (`attach/text_segment_transformer/src/lib.rs`):
 
 | Variable | Effect |
 | --- | --- |
