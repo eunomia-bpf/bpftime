@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
-
 pub(crate) mod algorithms {
     use crate::ffi::bpftime_rs_clock as clock;
     use core::sync::atomic::{AtomicU64, Ordering};
-
     pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
-
     pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
         sec.wrapping_mul(1_000_000_000).wrapping_add(ns)
     }
-
     fn mix(mut z: u64) -> u64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         z ^ (z >> 31)
     }
-
     pub fn seed(counter: u64, stack: u64) -> u64 {
         let ns = clock(MONOTONIC);
         static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -27,21 +22,18 @@ pub(crate) mod algorithms {
             s => s,
         }
     }
-
     pub fn prandom(mut s: u64) -> (u64, u32) {
         s ^= s >> 12;
         s ^= s << 25;
         s ^= s >> 27;
         (s, s.wrapping_mul(0x2545F4914F6CDD1D) as u32)
     }
-
     pub fn checksum(seed: i32, words: impl Iterator<Item = u16>) -> i64 {
         match words.fold(seed, |sum, w| sum.wrapping_add(w as i32)) {
             n @ 0.. => n as i64,
             _ => -crate::sys::EINVAL,
         }
     }
-
     pub fn strncmp(size: usize, read: impl Fn(usize) -> (u8, u8)) -> i64 {
         // Amortize the length check without loading past a NUL at a page boundary.
         let compare = |i| {
@@ -68,7 +60,6 @@ pub(crate) mod algorithms {
             (_, n) => n.min(64),
         }
     }
-
     pub const EFAULT: i64 = 14;
 
     // The rootless symbol table reserves 128 bytes at each function.
@@ -97,9 +88,10 @@ pub(crate) mod algorithms {
     impl crate::ffi::ProbeWindow {
         pub fn hit(&mut self, generation: u64, src: usize, size: usize) -> Option<&[u8]> {
             let offset = src.checked_sub(self.base)?;
-            if self.generation != generation || size > self.len.checked_sub(offset)? {
-                return None;
-            }
+            return_if!(
+                self.generation != generation || size > self.len.checked_sub(offset)?,
+                None
+            );
             self.prev = src;
             self.storage.get(offset..offset + size)
         }
@@ -130,19 +122,14 @@ pub(crate) mod algorithms {
             let bias = if backward && pre != 0 { reverse } else { pre };
             let behind = bias.min(page).min(bytes.checked_sub(size)?);
             let fetch = bytes.min(4096 - page + behind);
-            if behind + size > fetch {
-                return None;
-            }
+            return_if!(behind + size > fetch, None);
             let n = fill(self.storage.get_mut(..fetch)?, behind);
-            if n < behind + size || n > fetch {
-                return Some(-EFAULT);
-            }
+            return_if!(n < behind + size || n > fetch, Some(-EFAULT));
             self.base = src - behind;
             self.len = n;
             Some(0)
         }
     }
-
     pub fn probe_string(
         size: usize,
         src: usize,
@@ -158,9 +145,7 @@ pub(crate) mod algorithms {
             let n = (size - copied)
                 .min(page - (addr & (page - 1)))
                 .min(scratch.len());
-            let Some(chunk) = scratch.get_mut(..n) else {
-                return -EFAULT;
-            };
+            let chunk = some_or_return!(scratch.get_mut(..n), -EFAULT);
             if addr < src || !read(addr, chunk) {
                 static ZEROS: [u8; 256] = [0; 256];
                 for i in (0..size).step_by(ZEROS.len()) {
@@ -175,9 +160,7 @@ pub(crate) mod algorithms {
             }
             let nul = core::ffi::CStr::from_bytes_until_nul(chunk);
             let out = nul.map_or(&*chunk, |s| s.to_bytes_with_nul());
-            if !write(copied, out) {
-                return -EFAULT;
-            }
+            return_if!(!write(copied, out), -EFAULT);
             copied += out.len();
             if nul.is_ok() {
                 break;
@@ -185,18 +168,14 @@ pub(crate) mod algorithms {
         }
         copied as i64
     }
-
     pub fn read_str(size: usize, read: impl Fn(usize) -> u8, write: impl Fn(usize, u8)) -> i64 {
         for i in 0..size {
             let byte = if i + 1 == size { 0 } else { read(i) };
             write(i, byte);
-            if byte == 0 {
-                return i as i64 + 1;
-            }
+            return_if!(byte == 0, i as i64 + 1);
         }
         0
     }
-
     #[cfg(target_os = "linux")]
     pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
         path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
@@ -220,7 +199,6 @@ pub(crate) mod algorithms {
         }
     }
 }
-
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
     use crate::{ffi::procfs::proc_bytes, sys::helpers::inode};
@@ -249,26 +227,21 @@ pub(crate) mod identity {
             let lo = hex(fields.next()?)?;
             let hi = hex(fields.next()?)?;
             if (lo..hi).contains(&sp) && fields.next()?.starts_with(b"r") {
-                if tp > sp && tp <= hi && tp - sp <= 64 << 20 {
-                    return Some((lo, tp));
-                }
+                return_if!(tp > sp && tp <= hi && tp - sp <= 64 << 20, Some((lo, tp)));
                 return line.ends_with(b"[stack]").then_some((lo, hi));
             }
         }
         None
     }
-
     static DEV: AtomicU64 = AtomicU64::new(0);
     static INO: AtomicU64 = AtomicU64::new(0);
     static CGROUP: AtomicU64 = AtomicU64::new(0);
     static STATE: AtomicU8 = AtomicU8::new(0);
-
     pub fn reset() {
         // A child may change PID namespace or cgroup at fork.
         INO.store(0, Relaxed);
         STATE.store(0, Relaxed);
     }
-
     pub fn own_namespace(dev: u64, ino: u64) -> bool {
         let mut cached = INO.load(Acquire);
         if cached == 0 {
@@ -283,11 +256,8 @@ pub(crate) mod identity {
         }
         cached != u64::MAX && ino == cached && dev == DEV.load(Relaxed)
     }
-
     pub fn cgroup(cache: bool) -> u64 {
-        if !cache {
-            return 0;
-        }
+        return_if!(!cache, 0);
         if STATE.load(Acquire) != 2 {
             let id = read_cgroup().unwrap_or(0);
             match STATE.compare_exchange(0, 1, AcqRel, Acquire) {
@@ -308,14 +278,11 @@ pub(crate) mod identity {
         let mut input = bytes.peekable();
         while input.peek().is_some() {
             let mut line = input.by_ref().take_while(|&b| b != b'\n');
-            if prefix.iter().all(|&b| line.next() == Some(b)) {
-                return Some(());
-            }
+            return_if!(prefix.iter().all(|&b| line.next() == Some(b)), Some(()));
             line.for_each(drop);
         }
         None
     }
-
     #[cold]
     #[inline(never)]
     fn read_cgroup() -> Option<u64> {
@@ -334,7 +301,6 @@ pub(crate) mod identity {
         let name = CStr::from_bytes_until_nul(&path).ok()?;
         (left > 0).then(|| inode(name, None))
     }
-
     fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
         let mut path = [0; 1024 + b"/thread-self/status".len()];
         for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
@@ -356,7 +322,6 @@ pub(crate) mod identity {
         }
         (pid > 0).then_some(pid as u32)
     }
-
     pub fn translate(root: &[u8], local: u64) -> u64 {
         let pid = nspid(root, b"/self/status").unwrap_or((local >> 32) as u32);
         let tid = nspid(root, b"/thread-self/status").unwrap_or(local as u32);
@@ -400,9 +365,10 @@ pub fn render(
             }
         }
         let mut number = |precision: bool| -> Result<Option<usize>, i64> {
-            if precision && !(trace && fmt.next_if_eq(&b'.').is_some()) {
-                return Ok(None);
-            }
+            return_if!(
+                precision && !(trace && fmt.next_if_eq(&b'.').is_some()),
+                Ok(None)
+            );
             let mut n = 0i32;
             while let Some(d) = fmt.next_if(u8::is_ascii_digit) {
                 n = n
@@ -410,9 +376,7 @@ pub fn render(
                     .and_then(|v| v.checked_add((d - b'0') as i32))
                     .ok_or(-EINVAL)?;
             }
-            if trace && n > 256 {
-                return Err(-EINVAL);
-            }
+            return_if!(trace && n > 256, Err(-EINVAL));
             Ok(Some(n as usize))
         };
         let width = number(false)?.unwrap_or(0);
@@ -424,16 +388,15 @@ pub fn render(
             fmt.next_if_eq(&b'z').is_some()
         };
         let spec = fmt.next().ok_or(-EINVAL)?;
-        if alternate && !matches!(spec, b'x' | b'X' | b'o') {
-            return Err(-EINVAL);
-        }
+        return_if!(
+            alternate && !matches!(spec, b'x' | b'X' | b'o'),
+            Err(-EINVAL)
+        );
         let mut prefix: &[u8] = b"";
         let mut zeros = 0;
         let value: &[u8] = match spec {
             b's' if !long => {
-                if free == 0 {
-                    return Err(-ENOSPC);
-                }
+                return_if!(free == 0, Err(-ENOSPC));
                 let n = string(arg, scratch.get_mut(..free).ok_or(-EINVAL)?);
                 free = free.saturating_sub(n + 1);
                 zero = false;
@@ -527,26 +490,19 @@ pub fn head(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
     let start = data.checked_add_signed(delta.into())?;
     (lo <= data && data <= end && end <= hi && start <= end.checked_sub(14)?).then_some(start)
 }
-
 pub fn tail(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
     end.checked_add_signed(delta.into())
         .filter(|v| (data.max(lo)..=hi).contains(v))
 }
-
 pub fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
-
 #[cfg(target_os = "linux")]
 impl crate::ffi::StackBounds {
     pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
-        if sp == 0 {
-            return 0;
-        }
+        return_if!(sp == 0, 0);
         if !cache || !(self.lo..self.hi).contains(&sp) {
-            if cache && self.lo == usize::MAX {
-                return 0;
-            }
+            return_if!(cache && self.lo == usize::MAX, 0);
             (self.lo, self.hi) = identity::stack_range(sp, tp).unwrap_or((usize::MAX, 0));
         }
         self.hi.saturating_sub(sp).min(max)
@@ -556,11 +512,9 @@ impl crate::ffi::StackBounds {
 pub fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
     addr >= base && size <= len && addr - base <= len - size
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn check(fmt: &[u8], args: &[u64], trace: bool, expected: &[u8]) {
         let mut rest = expected;
         let result = render(
@@ -581,7 +535,6 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(rest.is_empty());
     }
-
     #[test]
     fn snprintf_integer_width_and_signedness() {
         check(
@@ -591,7 +544,6 @@ mod tests {
             b"-0001 4294967295 00AB -9223372036854775808 %",
         );
     }
-
     #[test]
     fn trace_precision_padding_and_pointers() {
         check(
@@ -601,7 +553,6 @@ mod tests {
             b"hel  |   012|(nil)|0xabc",
         );
     }
-
     #[test]
     fn rejects_invalid_formats_and_missing_arguments() {
         for fmt in [

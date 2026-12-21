@@ -31,20 +31,35 @@ struct Override {
     data: *mut core::ffi::c_void,
 }
 
-unsafe fn suppressed() -> bool {
-    extern "C" { static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool; }
-    *tls!("current_thread_attach_callback_depth", u32) != 0
-        || process_attach_callbacks_suppressed.load(core::sync::atomic::Ordering::Acquire)
-        || *tls!("current_thread_attach_callbacks_suppressed", bool)
+// Shared with runtime/include/attach_callback.h. The runtime owns the storage.
+#[repr(C)]
+struct Callbacks {
+    override_cb: Override,
+    ip: usize,
+    depth: u32,
+    suppressed: bool,
+    generation: u64,
+    signal: *mut core::ffi::c_void,
+    signal_depth: u32,
+    cpu_context: *const u64,
+    next_callback: *mut core::ffi::c_void,
 }
+
+extern "C" {
+    pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
+    fn bpftime_callback_state() -> *mut Callbacks;
+}
+
 #[allow(dead_code)]
-unsafe extern "C" fn enter() -> bool {
-    if suppressed() {
-        return false;
+unsafe fn enter() -> Option<*mut Callbacks> {
+    if process_attach_callbacks_suppressed.load(core::sync::atomic::Ordering::Acquire) {
+        return None;
     }
-    let depth = tls!("current_thread_attach_callback_depth", u32);
-    *depth = 1;
-    let generation = tls!("current_thread_attach_event_generation", u64);
-    *generation = (*generation).wrapping_add(1);
-    true
+    let state = bpftime_callback_state();
+    if (*state).suppressed || (*state).depth != 0 {
+        return None;
+    }
+    (*state).depth = 1;
+    (*state).generation = (*state).generation.wrapping_add(1);
+    Some(state)
 }

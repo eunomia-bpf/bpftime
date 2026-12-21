@@ -122,9 +122,7 @@ pub unsafe fn start(
     if created {
         let n = (cfg.max_fd_count + 1) & !1;
         let first = layout(n);
-        if first + 8 > len || !(*h).lock.init() {
-            return fail();
-        }
+        return_if!(first + 8 > len || !(*h).lock.init(), fail());
         (*h).count = n;
         (*h).size = len;
         (*h).first = first;
@@ -132,9 +130,7 @@ pub unsafe fn start(
         (*h).page = page;
         (*h).cpus = bpftime_possible_cpus() as u32;
         for v in (*h).vcpu.iter().take((*h).cpus as usize) {
-            if !v.init() {
-                return fail();
-            }
+            return_if!(!v.init(), fail());
         }
         store64(p.add(first).cast(), ((len - first) & !7) as u64);
     } else if (*h).magic.load(Acquire) != MAGIC
@@ -157,7 +153,7 @@ pub unsafe fn start(
         }
         (*h).magic.store(MAGIC, Release);
     }
-    bpftime_bind_log_ring(&raw mut (*h).log);
+    bind_log_ring(&raw mut (*h).log);
     Ok(())
 }
 // Each span includes its length word. Merge free neighbours before splitting.
@@ -166,18 +162,16 @@ pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
     let h = header()?;
     let _guard = h.lock.acquire(true).ok()?;
     let base = base();
-
     let size = h.size;
-    if bytes == 0 || bytes > size || !align.is_power_of_two() || align > size {
-        return None;
-    }
+    return_if!(
+        bytes == 0 || bytes > size || !align.is_power_of_two() || align > size,
+        None
+    );
     let mut i = h.first;
     while i + 8 <= size {
         let word = base.add(i).cast::<u64>();
         let mut span = load64(word) as usize;
-        if span < 8 || span & 6 != 0 || span & !1 > size - i {
-            return None;
-        }
+        return_if!(span < 8 || span & 6 != 0 || span & !1 > size - i, None);
         if span & 1 != 0 {
             i += span - 1;
             continue;
@@ -207,7 +201,6 @@ pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
     }
     None
 }
-
 pub unsafe fn deallocate(p: *mut u8) {
     let Some(h) = header() else { return };
     let Ok(_guard) = h.lock.acquire(true) else {
@@ -215,14 +208,10 @@ pub unsafe fn deallocate(p: *mut u8) {
     };
     let base = base();
     let off = p.addr().wrapping_sub(base.addr());
-    if off < h.first + 16 || off >= h.size || off & 7 != 0 {
-        return;
-    }
+    return_if!(off < h.first + 16 || off >= h.size || off & 7 != 0);
     // The back pointer precedes the allocation, so read it through the mapping.
     let i = base.add(off - 8).cast::<usize>().read();
-    if i < h.first || i > h.size - 8 || i & 7 != 0 {
-        return;
-    }
+    return_if!(i < h.first || i > h.size - 8 || i & 7 != 0);
     let word = base.add(i).cast();
     store64(word, load64(word) & !1);
 }
@@ -230,15 +219,12 @@ pub unsafe fn deallocate(p: *mut u8) {
 // Publish the offset last, so a dead allocator never exposes a partial page.
 pub unsafe fn perf_mapping(
     m: *mut crate::ffi::PerfMapping,
-    _manager: crate::ffi::Ptr,
     page: usize,
     bytes: usize,
     lock: *const super::lock::ShmLock,
     ready: *const core::sync::atomic::AtomicBool,
 ) -> Result<*mut u8, i64> {
-    if page < 1056 {
-        return Err(-crate::sys::EINVAL);
-    }
+    return_if!(page < 1056, Err(-crate::sys::EINVAL));
     let init = ready.as_ref().filter(|flag| !flag.load(Acquire));
     let _guard = if init.is_some() {
         Some((*lock).acquire(true).map_err(|_| -crate::sys::EBUSY)?)
@@ -272,38 +258,28 @@ pub unsafe fn perf_mapping(
 
 // Prefer vacant slots. Only a locked slot marked executing by a dead
 // collector may be reclaimed on the second pass. Queued work stays live.
-pub unsafe fn claim(s: &crate::ffi::AsyncSlots, hint: &core::cell::Cell<u32>) -> i32 {
-    use crate::ffi::{bpftime_shm_lock_release, bpftime_shm_lock_try_acquire};
-    use core::sync::atomic::AtomicU32;
-    if s.capacity == 0 || s.capacity > 512 {
-        return -1;
-    }
+pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
+    let s = &*r;
+    return_if!(s.capacity == 0 || s.capacity > 512, -1);
     if hint.get() == 0 {
-        hint.set(
-            (*s.seed.cast::<AtomicU32>())
-                .fetch_add(1, Relaxed)
-                .wrapping_add(1),
-        );
+        hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));
     }
     let start = hint.replace(hint.get().wrapping_add(1));
     for reclaim in [false, true] {
         for i in 0..s.capacity {
             let idx = start.wrapping_add(i) & (s.capacity - 1);
-            let off = idx as usize * s.stride;
-            let ready = crate::sys::atom8(s.ready.add(off).cast());
-            let executing = crate::sys::atom8(s.executing.add(off).cast());
+            let slot = ring_slot(r, idx as i32);
+            let (ready, executing) = (&(*slot).frame.ready, &(*slot).frame.executing);
             let abandoned = || reclaim && executing.load(Relaxed) != 0;
-            let lock = s.lock.add(off).cast();
+            let lock = &(*slot).lock;
             if ready.load(Acquire) != 0 && !abandoned() || !bpftime_shm_lock_try_acquire(lock) {
                 continue;
             }
-            if ready.load(Acquire) == 0 {
-                return idx as i32;
-            }
+            return_if!(ready.load(Acquire) == 0, idx as i32);
             if abandoned() {
                 executing.store(0, Relaxed);
                 ready.store(0, Release);
-                (*s.dead.cast::<AtomicU64>()).fetch_add(1, Relaxed);
+                s.dead_skipped.fetch_add(1, Relaxed);
                 return idx as i32;
             }
             bpftime_shm_lock_release(lock);

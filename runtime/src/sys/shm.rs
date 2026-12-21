@@ -2,33 +2,16 @@
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
 #[cfg(target_os = "macos")]
 extern "C" {
-    #[cfg_attr(target_pointer_width = "32", link_name = "ftruncate64")]
     fn ftruncate(fd: i32, len: i64) -> i32;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     fn fstat(fd: i32, stat: *mut i64) -> i32;
     pub fn munmap(addr: *mut u8, len: usize) -> i32;
     pub fn close(fd: i32) -> i32;
-    #[cfg_attr(target_pointer_width = "32", link_name = "mmap64")]
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
 }
 
-// Only the known LP64 ABIs can use these native stat offsets. Other
-// Linux targets use the end offset of this private, soon-to-close fd.
+// The supported Linux and Darwin ABIs are all LP64.
 unsafe fn mapping_size(fd: i32) -> Option<usize> {
-    if !cfg!(all(
-        target_pointer_width = "64",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-        )
-    )) {
-        extern "C" {
-            #[cfg_attr(target_pointer_width = "32", link_name = "lseek64")]
-            fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
-        }
-        return usize::try_from(lseek(fd, 0, 2)).ok();
-    }
     let mut stat = [0i64; 18];
     let size = if cfg!(target_os = "macos") { 12 } else { 6 };
     if fstat(fd, stat.as_mut_ptr()) == 0 {
@@ -41,9 +24,7 @@ unsafe fn mapping_size(fd: i32) -> Option<usize> {
 /// Consume fd, including on failure. A name can become visible before
 /// ftruncate and mmap alone would allow SIGBUS on the first header access.
 pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut u8, usize), i32> {
-    if fd < 0 {
-        return Err(-1);
-    }
+    return_if!(fd < 0, Err(-1));
     let sized = create == 0 || (create >= min && ftruncate(fd, create as i64) == 0);
     // Only a confirmed bad size is stale. Never replace a live segment
     // because fstat or mmap failed (e.g. under memory pressure).
@@ -66,7 +47,6 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
     close(fd);
     result
 }
-
 #[test]
 fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
     extern "C" {
@@ -79,13 +59,30 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         buf[9 + i] = b"0123456789abcdef"[((pid >> (4 * i)) & 15) as usize];
     }
     unsafe {
-        let (fd, _) = crate::shm::session::acquire(&buf[..buf.len() - 1], 0);
+        let name = &buf[..buf.len() - 1];
+        let (fd, _) = crate::shm::session::acquire(name, 0);
         assert!(fd >= 0);
+        #[cfg(target_os = "linux")]
+        let (ro, _) = crate::shm::session::acquire(name, 3);
         assert!(crate::ffi::bpftime_rs_shm_remove(buf.as_ptr().cast()));
         assert_eq!(map(dup(fd), 0, 1, 3), Err(-2));
         assert_eq!(map(-1, 0, 1, 3), Err(-1));
         let (p, len) = map(dup(fd), 4096, 1, 3)?;
         assert!(len >= 4096);
+        #[cfg(target_os = "linux")]
+        {
+            // A writable shared mapping must fail on a read-only descriptor.
+            const FCNTL: usize = if cfg!(target_arch = "x86_64") { 72 } else { 25 };
+            const F_GETFD: usize = 1;
+            const F_DUPFD_CLOEXEC: usize = 1030;
+            let fcntl = |fd: i32, cmd, arg| super::raw(FCNTL, [fd as usize, cmd, arg, 0, 0, 0]);
+            // Avoid immediate reuse of the closed fd by parallel tests.
+            let high = fcntl(ro, F_DUPFD_CLOEXEC, 128) as i32;
+            close(ro);
+            assert_eq!(mapping_size(high), Some(len));
+            assert_eq!(map(high, 0, 1, 3), Err(-1));
+            assert_eq!(fcntl(high, F_GETFD, 0), -(super::EBADF as isize));
+        }
         assert_eq!(map(fd, 0, len + 1, 3), Err(-2));
         p.add(4095).write_volatile(1);
         assert_eq!(p.add(4095).read_volatile(), 1);
@@ -93,22 +90,15 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
     }
     Ok(())
 }
-
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::raw;
     use core::ffi::CStr;
     const X86: bool = cfg!(target_arch = "x86_64");
     pub fn open(path: &CStr, flags: usize, mode: usize) -> isize {
-        let args = [
-            (-100isize) as usize,
-            path.as_ptr() as usize,
-            flags | 0o2000000,
-            mode,
-            0,
-            0,
-        ];
-        unsafe { raw(if X86 { 257 } else { 56 }, args) }
+        unsafe {
+            super::super::helpers::at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode)
+        }
     }
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
         // O_NOFOLLOW matches shm_open. open() always supplies O_CLOEXEC.
@@ -121,8 +111,7 @@ mod linux {
         open(path, flags | nofollow, 0o600) as i32
     }
     pub fn unlink(path: &CStr) -> i32 {
-        let args = [(-100isize) as usize, path.as_ptr() as usize, 0, 0, 0, 0];
-        unsafe { raw(if X86 { 263 } else { 35 }, args) as i32 }
+        unsafe { super::super::helpers::at(if X86 { 263 } else { 35 }, path, 0, 0) as i32 }
     }
     // Raw calls return negative errors without changing the host TLS,
     // including when mapping a short or unavailable segment at startup.
@@ -155,9 +144,7 @@ mod linux {
                 return -1;
             };
             let fd = open(path, 0o102, 0o666);
-            if fd < 0 {
-                return -1;
-            }
+            return_if!(fd < 0, -1);
             raw(if X86 { 91 } else { 52 }, [fd as usize, 0o666, 0, 0, 0, 0]);
             // Readers never wait behind a server (LOCK_SH | LOCK_NB).
             let op = if reader { 1 | 4 } else { 2 };
@@ -192,7 +179,6 @@ pub fn dead(pid: i32) -> bool {
     }
     unsafe { kill(pid, 0) < 0 && *__error() == 3 }
 }
-
 #[cfg(target_os = "macos")]
 pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
     extern "C" {

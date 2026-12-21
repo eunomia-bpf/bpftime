@@ -1,4 +1,4 @@
-#include "bpftime_internal.h"
+#include "bpftime.hpp"
 #include "ebpf_inst.h"
 #if defined(__linux__) && BPFTIME_UBPF_JIT
 #include <catch2/catch_test_macros.hpp>

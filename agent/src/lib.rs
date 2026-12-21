@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
 
 #[cfg(target_os = "linux")]
 use bpftime_attach_base::linux;
-use bpftime_attach_base::{install_callbacks, process_attach_callbacks_suppressed, tls};
+use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks, tls};
 #[cfg(target_os = "linux")]
 mod dlopen;
 mod loader;
@@ -137,7 +137,6 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     #[cfg(feature = "linked")]
     configure_logger(log_target(sink));
     parse_injected_args(data, true);
-    install_callbacks();
     let ctx = bpftime_attach_ctx_create();
     if !ctx.is_null() {
         PRELOAD_CTX.store(ctx, Release);

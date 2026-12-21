@@ -16,9 +16,9 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         let src = fs::read_to_string(path).unwrap();
         for name in names.split_whitespace() {
-            let start = src.find(&format!("pub struct {name} {{")).unwrap();
-            let (record, _) = src[start..].split_once("\n}").unwrap();
-            types.push_str(&format!("#[repr(C)]\n{record}\n}}\n"));
+            let (_, fields) = src.split_once(&format!("{name} {{")).unwrap();
+            let (fields, _) = fields.split_once('}').unwrap();
+            types.push_str(&format!("#[repr(C)]\npub struct {name} {{{fields}}}\n"));
         }
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());

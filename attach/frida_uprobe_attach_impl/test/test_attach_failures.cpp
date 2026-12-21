@@ -4,7 +4,6 @@
  * Copyright (c) 2022, eunomia-bpf org
  * All rights reserved.
  */
-#include "bpftime_internal.h"
 #include "bpftime_shm.hpp"
 #include "robust_shm_mutex.hpp"
 #include "platform_utils.hpp"

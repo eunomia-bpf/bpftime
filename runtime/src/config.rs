@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-
 use crate::ffi::{env, BootstrapConfig, RuntimeConfig};
 use core::ffi::{c_char, CStr};
-
 fn present(key: &CStr) -> bool {
     env(key, |v| v.is_some())
 }
@@ -11,19 +9,15 @@ fn present(key: &CStr) -> bool {
 // Keep arbitrary path bytes. Reject oversized values instead of truncating.
 fn copy(out: &mut [c_char], value: &[u8]) -> bool {
     out.fill(0);
-    if value.len() >= out.len() {
-        return false;
-    }
+    return_if!(value.len() >= out.len(), false);
     for (dst, &src) in out.iter_mut().zip(value) {
         *dst = src as c_char;
     }
     true
 }
-
 fn read(key: &CStr, out: &mut [c_char]) -> bool {
     env(key, |v| copy(out, v.unwrap_or_default()))
 }
-
 fn override_string(key: &CStr, out: &mut [c_char]) -> bool {
     env(key, |v| {
         if let Some(s) = v {
@@ -32,7 +26,6 @@ fn override_string(key: &CStr, out: &mut [c_char]) -> bool {
         v.is_some()
     })
 }
-
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | 9..=13, rest @ ..] = s {
         s = rest;
@@ -52,9 +45,7 @@ fn offset(s: &[u8]) -> Option<u64> {
         [b'0', ..] => (8, digits),
         _ => (10, digits),
     };
-    if digits.starts_with(b"+") {
-        return None;
-    }
+    return_if!(digits.starts_with(b"+"), None);
     let n = u64::from_str_radix(core::str::from_utf8(digits).ok()?, base).ok()?;
     Some(if s.starts_with(b"-") {
         n.wrapping_neg()
@@ -62,7 +53,6 @@ fn offset(s: &[u8]) -> Option<u64> {
         n
     })
 }
-
 pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
     env(c"BPFTIME_GLOBAL_SHM_NAME", |v| {
         copy(&mut c.global_shm_name, v.unwrap_or(b"bpftime_maps_shm"))
@@ -82,7 +72,6 @@ pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
     });
     c.go_seccomp = present(c"BPFTIME_GO_SECCOMP");
 }
-
 pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {
     let mut c = RuntimeConfig {
         probe_read_window_bytes: 512,
@@ -126,18 +115,15 @@ fn decimal<T: core::str::FromStr>(value: &[u8]) -> Option<T> {
         .parse()
         .ok()
 }
-
 fn number<T: core::str::FromStr>(key: &CStr) -> Option<T> {
     env(key, |v| decimal(v?))
 }
-
 #[test]
 fn signed_decimal_prefix() {
     assert_eq!(decimal::<u64>(b"+42"), Some(42));
     assert_eq!(decimal::<i64>(b" +42bytes"), Some(42));
     assert_eq!(decimal::<i64>(b"+-42"), None);
 }
-
 pub(crate) fn apply(c: &mut RuntimeConfig) {
     env(c"BPFTIME_HELPER_GROUPS", |v| {
         let enabled = |name: &[u8]| v.is_none_or(|s| s.split(|&b| b == b',').any(|t| t == name));

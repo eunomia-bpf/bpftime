@@ -12,7 +12,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
-#include <bpf_map/map_common_def.hpp>
 #include "catch2/internal/catch_run_context.hpp"
 #include <algorithm>
 #include <random>

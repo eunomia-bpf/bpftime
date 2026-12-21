@@ -12,10 +12,10 @@ type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i6
 include!("ops.rs");
 
 pub fn begin() -> bool {
-    unsafe { super::enter() }
+    unsafe { super::enter().is_some() }
 }
 pub fn leave() {
-    unsafe { *tls!("current_thread_attach_callback_depth", u32) = 0 }
+    unsafe { (*super::bpftime_callback_state()).depth = 0 }
 }
 
 #[repr(C)]
@@ -198,7 +198,7 @@ impl Trace {
         }
         let mut value = None;
         unsafe {
-            let slot = tls!("curr_thread_override_return_callback", Override);
+            let slot = &raw mut (*super::bpftime_callback_state()).override_cb;
             let old = slot.replace(Override {
                 set: Some(set),
                 data: (&raw mut value).cast(),
