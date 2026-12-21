@@ -14,7 +14,7 @@
 #include <cstring>
 
 #ifndef DEFAULT_VM_NAME
-#define DEFAULT_VM_NAME "llvm"
+#define DEFAULT_VM_NAME "ubpf"
 #endif
 #ifndef DEFAULT_LOGGER_OUTPUT_PATH
 #define DEFAULT_LOGGER_OUTPUT_PATH ""
@@ -67,6 +67,10 @@ class bpftime_prog {
 			&state, false,
 			jit ? bpftime_config()->vm_name :
 			      nullptr);
+	}
+	int load_aot_object(std::span<const uint8_t> object)
+	{
+		return bpftime_rs_prog_aot(&state, object.data(), object.size());
 	}
 	int bpftime_prog_unload()
 	{

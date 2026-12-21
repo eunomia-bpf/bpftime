@@ -42,7 +42,6 @@ build-unit-test-without-probe-check:
 
 unit-test-runtime:
 	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$$'
-	export BPFTIME_VM_NAME=llvm
 	./build/syscall-server/test/bpftime_runtime_tests
 	./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests
 	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(tailcall|perf_event)_tests$$'
@@ -61,7 +60,7 @@ release: ## build the release version
 	cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
 	cmake --build build --config RelWithDebInfo --target install  -j$(JOBS)
 
-release-with-llvm-jit: ## build the package, with llvm-jit
+release-with-llvm-jit: ## build the package, with server-side AOT
 	cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
 				   -DBPFTIME_LLVM_JIT=1
 	cmake --build build --config RelWithDebInfo --target install -j$(JOBS)
@@ -105,7 +104,7 @@ run-all-benchmark: ## run all benchmarks
 build-vm: ## build only the core library
 	make -C vm build
 
-build-llvm: ## build with llvm as jit backend
+build-llvm: ## build with server-side AOT
 	cmake -Bbuild   -DBPFTIME_ENABLE_UNIT_TESTING=1 \
 					-DBPFTIME_LLVM_JIT=1 \
 					-DCMAKE_BUILD_TYPE:STRING=Debug

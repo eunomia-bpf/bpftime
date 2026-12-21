@@ -15,7 +15,6 @@ After installation, the following tools will be available in `~/.bpftime/`:
 
 - `bpftime` - Main CLI interface for running and managing eBPF programs
 - `bpftimetool` - Tool for inspecting and managing shared memory state
-- `bpftime-aot` - AOT (Ahead-of-Time) compilation tool for eBPF to native code
 
 ## Tools Overview
 
@@ -208,114 +207,9 @@ bpftimetool run 0 input.bin type AOT
 bpftimetool run 0 input.bin repeat 100 type JIT
 ```
 
-### 3. bpftime AOT Tool (`bpftime-aot`)
-
-**Purpose**: Ahead-of-Time (AOT) compilation tool that compiles eBPF bytecode to native machine code for maximum performance. Supports both ELF-based compilation and shared memory compilation.
-
-**Usage**:
-```bash
-bpftime-aot COMMAND [OPTIONS]
-```
-
-**Commands**:
-
-#### `build` - Compile eBPF ELF to native ELF
-Compiles eBPF programs from an ELF file to native machine code.
-
-```bash
-bpftime-aot build [OPTIONS] <EBPF_ELF>
-```
-
-**Options**:
-- `-o, --output <DIR>`: Output directory (default: current directory)
-- `-e, --emit_llvm`: Emit LLVM IR files alongside native code
-
-**Example**:
-```bash
-# Compile eBPF ELF to native code
-bpftime-aot build my_program.bpf.o -o ./output/
-
-# Emit LLVM IR for analysis
-bpftime-aot build my_program.bpf.o -e
-```
-
-#### `compile` - Compile programs from shared memory
-Compiles eBPF programs currently loaded in bpftime shared memory to native code.
-
-```bash
-bpftime-aot compile [OPTIONS]
-```
-
-**Options**:
-- `-o, --output <DIR>`: Output directory (default: current directory)
-- `-e, --emit_llvm`: Emit LLVM IR files alongside native code
-
-**Example**:
-```bash
-# Compile all programs in shared memory
-bpftime-aot compile -o ./compiled/
-
-# With LLVM IR emission
-bpftime-aot compile -e
-```
-
-#### `load` - Load AOT object into shared memory
-Loads a pre-compiled native ELF file into shared memory for a specific program ID.
-
-```bash
-bpftime-aot load <ELF_PATH> <PROGRAM_ID>
-```
-
-**Example**:
-```bash
-# Load compiled object for program ID 0
-bpftime-aot load do_count.o 0
-```
-
-#### `run` - Execute native eBPF program
-Directly executes a native eBPF program with optional input data.
-
-```bash
-bpftime-aot run <ELF_PATH> [MEMORY_FILE]
-```
-
-**Parameters**:
-- `<ELF_PATH>`: Path to native ELF file
-- `[MEMORY_FILE]`: Optional binary file with input memory
-
-**Example**:
-```bash
-# Run native program
-bpftime-aot run do_count.o
-
-# Run with input data
-bpftime-aot run do_count.o input_data.bin
-```
-
-### AOT Compilation Workflow
-
-The AOT tool supports two main workflows:
-
-#### 1. Direct ELF Compilation
-```bash
-# Compile eBPF ELF to native
-bpftime-aot build program.bpf.o -o output/
-
-# Link with your application
-clang -O2 main.c output/program.o -o final_app
-```
-
-#### 2. Shared Memory Compilation
-```bash
-# Load eBPF program (using syscall server)
-LD_PRELOAD=libbpftime-syscall-server.so ./ebpf_loader
-
-# Compile loaded programs
-bpftime-aot compile -o output/
-
-# Load back into shared memory
-bpftime-aot load output/program.o 0
-```
+With `BPFTIME_LLVM_JIT=ON` the syscall server compiles supported programs
+at `BPF_PROG_LOAD`. Use `type AOT` on the resulting program ID while the
+session is live.
 
 ## Development and Testing Tools
 
@@ -340,12 +234,7 @@ Multiple Dockerfiles for different environments:
    bpftimetool export program_state.json
    ```
 
-3. **Compile to native code**:
-   ```bash
-   bpftime-aot compile -o native_output/
-   ```
-
-4. **Benchmark different execution modes**:
+3. **Benchmark different execution modes**:
    ```bash
    bpftimetool run 0 test_data.bin repeat 1000 type INTERPRET
    bpftimetool run 0 test_data.bin repeat 1000 type JIT

@@ -8,9 +8,7 @@ project(
   LANGUAGES C CXX
 )
 
-if(NOT DEFINED BPFTIME_LLVM_JIT)
-  set(BPFTIME_LLVM_JIT ON CACHE BOOL "Use LLVM as jit backend.")
-endif()
+option(BPFTIME_LLVM_JIT "Build the server-side AOT compiler" OFF)
 
 if(NOT DEFINED BPFTIME_UBPF_JIT)
   set(BPFTIME_UBPF_JIT ON CACHE BOOL "Use uBPF as jit backend.")
@@ -34,8 +32,28 @@ if(${BPFTIME_BUILD_STANDALONE_VM})
   add_subdirectory(../third_party/argparse ${CMAKE_CURRENT_BINARY_DIR}/argparse)
 endif()
 
-if(NOT BPFTIME_LLVM_JIT AND NOT BPFTIME_UBPF_JIT)
-  message(FATAL_ERROR "Enable at least one of BPFTIME_LLVM_JIT or BPFTIME_UBPF_JIT.")
+if(NOT BPFTIME_UBPF_JIT)
+  message(FATAL_ERROR "The host VM requires uBPF.")
+endif()
+
+if(BPFTIME_LLVM_JIT)
+  # The Rust binding links the vendored archive by its unsuffixed name.
+  if(TARGET spdlog)
+    set_property(TARGET spdlog PROPERTY DEBUG_POSTFIX "")
+  endif()
+  # Keep the compiler archive private to server and device consumers.
+  function(add_llvmbpf)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BPFTIME_LLVM_JIT OFF) # Skip the upstream standalone CLI.
+    if(BPFTIME_ENABLE_UNIT_TESTING AND NOT TARGET Catch2)
+      add_subdirectory(../third_party/Catch2 Catch2)
+    endif()
+    add_subdirectory(llvm-jit)
+    if(TARGET llvm_jit_tests AND TARGET libbpf)
+      add_dependencies(llvm_jit_tests libbpf)
+    endif()
+  endfunction()
+  add_llvmbpf()
 endif()
 
 add_subdirectory(compat)

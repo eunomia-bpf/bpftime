@@ -991,7 +991,7 @@ pub unsafe extern "C" fn bpftime_xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -
 }
 
 // Backends own 183/184/186. Shared IDs also require a matching address.
-fn signal_safe(id: u32, p: *const c_void) -> bool {
+extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
     match id {
         183 | 184 | 186 => true,
         173 => p == bpftime_get_func_ip as _,
@@ -1412,7 +1412,7 @@ unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = 
     (0..len).map(move |i| p.cast::<Insn>().add(i).read_unaligned())
 }
 export!(unsafe fn bpftime_audit_async_insns(data: *const u8, count: usize) -> u8 =>
-    audit::inspect(instructions(data, count), &[], false, false).1);
+    audit::inspect(instructions(data, count), &[], false).1);
 record!(ProgState {
     owner: *const u8, next: *const u8, name: Name, data: *mut u8, count: usize, vm: *mut c_void, native: Native,
     loaded: bool, signal_ready: bool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
@@ -1433,6 +1433,7 @@ extern "C" {
     fn ebpf_register(vm: Ptr, id: u32, name: Name, func: Ptr) -> i32;
     fn ebpf_load(vm: Ptr, data: *const u8, len: u32, err: *mut *mut c_char) -> i32;
     fn ebpf_compile(vm: Ptr, err: *mut *mut c_char) -> Native;
+    fn ebpf_aot_signal_safe(vm: Ptr, check: extern "C" fn(u32, *const c_void) -> bool) -> bool;
     fn ebpf_load_aot_object(vm: Ptr, data: *const u8, len: usize) -> Native;
     fn ebpf_unload_code(vm: Ptr);
     fn ebpf_exec(vm: Ptr, ctx: Ptr, len: usize, out: *mut u64) -> i32;
@@ -1515,34 +1516,6 @@ pub unsafe extern "C" fn bpftime_prog_insns(fd: i32, count: *mut usize) -> *cons
     h.data()
 }
 
-// Native callers retain the private, writable instruction copy until the
-// returned VM is destroyed. AOT only needs the audited bytecode, not a JIT.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_aot_vm(code: *mut u8, count: usize) -> Ptr {
-    extern "C" fn placeholder() -> u64 {
-        0
-    }
-    if code.is_null() || count == 0 || count > u32::MAX as usize / 8 {
-        return null_mut();
-    }
-    let mut p: ProgState = core::mem::zeroed();
-    p.name = c"bpf_main".as_ptr();
-    p.data = code;
-    p.count = count;
-    bpftime_rs_prog_init(&mut p, c"llvm".as_ptr());
-    if p.vm.is_null() {
-        return null_mut();
-    }
-    for id in 0..1000 {
-        bpftime_rs_register(&mut p, id, c"empty_helper".as_ptr(), placeholder as Ptr);
-    }
-    if bpftime_rs_load(&mut p, false, core::ptr::null()) < 0 {
-        bpftime_rs_prog_unload(&mut p, true);
-        return null_mut();
-    }
-    p.vm
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_init_standalone(p: Program) -> Name {
     let vm = (*bpftime_config()).vm_name.as_ptr();
@@ -1554,39 +1527,24 @@ pub unsafe extern "C" fn bpftime_init_standalone(p: Program) -> Name {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_run_aot(
-    data: *const u8,
-    size: usize,
-    ctx: Ptr,
-    len: usize,
-    out: *mut u64,
-) -> i32 {
-    let mut p: ProgState = core::mem::zeroed();
-    p.name = c"bpf_main".as_ptr();
-    bpftime_init_standalone(&mut p);
-    let mut rc = bpftime_rs_prog_aot(&mut p, data, size);
-    if rc == 0 {
-        rc = bpftime_rs_exec(&p, ctx, len, out, false, core::ptr::null());
-    }
-    bpftime_rs_prog_unload(&mut p, true);
-    rc
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_prog_aot(p: Program, data: *const u8, len: usize) -> i32 {
     (*p).reset(true);
+    (*p).native = None;
+    (*p).loaded = false;
     let Some(f) = ebpf_load_aot_object((*p).vm, data, len) else {
         program_error(&*p, c"Program %s AOT load failed", -1, false);
         return -1;
     };
     (*p).native = Some(f);
+    (*p).loaded = true;
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i32 {
     (*p).signal_ready = false;
     (*p).loaded = false;
-    if destroy || (*p).native.is_none() {
+    if destroy || (*p).aot || (*p).native.is_none() {
+        (*p).native = None;
         ebpf_unload_code((*p).vm);
     }
     if destroy {
@@ -1596,6 +1554,7 @@ pub unsafe extern "C" fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i3
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: Name) -> i32 {
+    let device = (*p).cuda || (*p).rocm;
     let vm = (*p).vm;
     // Additional links must not write state visible to armed traps.
     match signal {
@@ -1605,18 +1564,22 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
         false => {
             (*p).reset(false);
             (*p).loaded = false;
-            let len = ((*p).count * size_of::<Insn>()) as u32;
-            let rc = ebpf_load(vm, (*p).data, len, null_mut());
-            if rc < 0 {
-                program_error(&*p, c"Program %s load failed (%d)", rc, false);
-                return rc;
+            // Device backends consume the original instructions and resolve their own helpers.
+            if !device {
+                let len = ((*p).count * size_of::<Insn>()) as u32;
+                let rc = ebpf_load(vm, (*p).data, len, null_mut());
+                if rc < 0 {
+                    program_error(&*p, c"Program %s load failed (%d)", rc, false);
+                    return rc;
+                }
             }
         }
     }
     let mut words = instructions((*p).data, (*p).count);
     let jit = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
-    let device = (*p).cuda || (*p).rocm;
-    let external = device || (*p).aot;
+    // A signal link requires both the bytecode audit and the actual
+    // relocated helper implementations to pass before it can be armed.
+    let external = device || ((*p).aot && (!signal || !ebpf_aot_signal_safe(vm, signal_safe)));
     let (pc, bits) = audit::validate(words.clone(), &(*p).helpers, signal, jit, external);
     let rejected = words.nth(pc as usize);
     if !signal {
@@ -2074,6 +2037,8 @@ pub(crate) struct HandlerInit {
     slot: i32,
     name: Name,
     payload: *const u8,
+    object: *const u8,
+    object_len: usize,
     value: u64,
     aux: usize,
 }
@@ -2108,6 +2073,18 @@ pub unsafe extern "C" fn bpftime_progs_create(
     name: Name,
     ty: i32,
 ) -> i32 {
+    bpftime_publish_prog(fd, code, n, name, ty, core::ptr::null(), 0)
+}
+#[no_mangle]
+unsafe extern "C" fn bpftime_publish_prog(
+    fd: i32,
+    code: *const u8,
+    n: usize,
+    name: Name,
+    ty: i32,
+    object: *const u8,
+    object_len: usize,
+) -> i32 {
     return_if!(
         n == 0 || crate::prog::instruction_bytes(code, n).is_none(),
         -EINVAL as i32
@@ -2116,6 +2093,8 @@ pub unsafe extern "C" fn bpftime_progs_create(
     HandlerInit {
         ty,
         payload: code,
+        object,
+        object_len,
         aux: n,
         name,
         ..HandlerInit::new(3)

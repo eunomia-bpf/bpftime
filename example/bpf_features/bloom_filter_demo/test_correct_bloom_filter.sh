@@ -4,13 +4,6 @@
 # Similar to queue_demo test approach: Server monitors, Client triggers events
 set -e
 
-# VM Configuration:
-# - Default VM (llvm): Works well, better performance
-# - ubpf VM: May have agent compatibility issues in some builds
-# - Choose based on your bpftime build configuration
-# export BPFTIME_VM_NAME=ubpf  # Uncomment if ubpf is available
-export BPFTIME_VM_NAME=llvm # Explicitly use LLVM VM (recommended)
-
 echo "=========================================="
 echo "  Correct Bloom Filter Test Demo"
 echo "=========================================="
@@ -44,7 +37,7 @@ echo "  Similar to queue_demo test approach:"
 echo "  1. Server: Monitor program runs, waiting for uprobe events"
 echo "  2. Client: Target program runs, triggering function calls"
 echo "  3. Verification: Server analyzes user access patterns through bloom filter"
-echo "  Using VM: ${BPFTIME_VM_NAME:-default (llvm)}"
+echo "  Using VM: ${BPFTIME_VM_NAME:-default (ubpf)}"
 echo ""
 
 # Cleanup function

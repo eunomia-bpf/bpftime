@@ -23,11 +23,7 @@ extern "C" {
     fn free(p: Ptr);
 }
 
-const VM: Str = if cfg!(llvm) {
-    c"llvm".as_ptr()
-} else {
-    c"ubpf".as_ptr()
-};
+const VM: Str = c"ubpf".as_ptr();
 
 fn program(file: &str, name: &CStr) -> Vec<u64> {
     let path = CString::new(format!("{}/{file}.bpf.o", env!("TEST_DIR"))).unwrap();
@@ -319,6 +315,45 @@ unsafe fn unhook(addr: Ptr, id: i32) {
     assert!(removed);
 }
 
+// Exercise the server compiler and the consumer without a shared session.
+#[cfg(all(trap, llvm))]
+unsafe fn load_aot(p: &mut ProgState) {
+    type Publish = unsafe extern "C" fn(i32, *const u8, usize, Str, i32, *const u8, usize) -> i32;
+    type Compile = unsafe extern "C" fn(i32, *const u8, usize, Str, i32, Publish) -> i32;
+    extern "C" {
+        fn dlopen(path: Str, flags: i32) -> Ptr;
+        fn dlsym(handle: Ptr, symbol: Str) -> Ptr;
+        fn bpftime_rs_prog_aot(p: *mut ProgState, data: *const u8, len: usize) -> i32;
+    }
+    thread_local! {
+        static ELF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn publish(
+        _: i32,
+        _: *const u8,
+        _: usize,
+        _: Str,
+        _: i32,
+        data: *const u8,
+        len: usize,
+    ) -> i32 {
+        ELF.set(std::slice::from_raw_parts(data, len).to_vec());
+        0
+    }
+    static COMPILE: std::sync::OnceLock<Compile> = std::sync::OnceLock::new();
+    let compile = COMPILE.get_or_init(|| {
+        let module = dlopen(AOT_MODULE.as_ptr(), 2);
+        assert!(!module.is_null());
+        let symbol = dlsym(module, c"bpftime_compile_prog".as_ptr());
+        assert!(!symbol.is_null());
+        std::mem::transmute::<Ptr, Compile>(symbol)
+    });
+    assert_eq!(compile(-1, p.data, p.count, p.name, 0, publish), 0);
+    let elf = ELF.take();
+    assert_eq!(bpftime_rs_prog_aot(p, elf.as_ptr(), elf.len()), 0);
+    assert!(p.aot && p.native.is_some());
+}
+
 #[cfg(any(frida, trap))]
 unsafe fn probes(signal: bool, libc: bool) {
     let file = if signal { "uprobe_trap" } else { "uprobe" };
@@ -334,6 +369,8 @@ unsafe fn probes(signal: bool, libc: bool) {
         p.group(1);
         assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
         if signal {
+            #[cfg(all(trap, llvm))]
+            load_aot(&mut p);
             assert_eq!(bpftime_rs_load(&mut *p, true, null()), 0);
         }
         p

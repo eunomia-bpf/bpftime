@@ -52,7 +52,6 @@ pub(crate) fn inspect(
     insns: impl ExactSizeIterator<Item = Insn>,
     flags: &[u8],
     signal: bool,
-    llvm: bool,
 ) -> (usize, u8) {
     const ELIGIBLE: u8 = 1;
     const TAIL_CALL: u8 = 2;
@@ -77,7 +76,6 @@ pub(crate) fn inspect(
             0 => flags
                 .get(call.imm as usize)
                 .is_some_and(|f| f & required != 0),
-            1 => !signal || llvm,
             _ => !signal,
         };
         if !allowed {
@@ -108,15 +106,10 @@ pub fn validate(
     external: bool,
 ) -> (i64, u8) {
     if external {
-        return (-1, 0); // AOT and device code cannot enter host JIT or traps.
+        return (-1, 0); // Unaudited native and device code cannot enter traps.
     }
-    // Only LLVM distinguishes local calls from helpers in signal programs.
-    let llvm = matches!(vm, Some(b"llvm"));
-    let (pc, bits) = inspect(words.clone(), helpers, signal, llvm);
-    let fallback = match vm {
-        Some(b"ubpf") => pc == words.len() && !ubpf_jit_safe(words),
-        _ => signal && !llvm,
-    };
+    let (pc, bits) = inspect(words.clone(), helpers, signal);
+    let fallback = vm.is_some() && pc == words.len() && !ubpf_jit_safe(words);
     (if fallback { -1 } else { pc as i64 }, bits)
 }
 
@@ -153,14 +146,14 @@ fn call_admission() {
     flags[7] = registered(false);
     for (id, pc) in [(109, 1), (7, 3)] {
         let code = [word(0xb7, 0), word(0x85, id), word(0x95, 0)];
-        assert_eq!(inspect(code.into_iter(), &flags, false, false).0, pc);
+        assert_eq!(inspect(code.into_iter(), &flags, false).0, pc);
     }
     let program = || [word(0x18, 0), word(0x8d, 0), word(0x85, 12)].into_iter();
-    assert_eq!(inspect(program(), &[1; 13], false, false), (3, 7));
-    assert_eq!(inspect(program(), &[1; 13], true, false), (2, 7));
+    assert_eq!(inspect(program(), &[1; 13], false), (3, 7));
+    assert_eq!(inspect(program(), &[1; 13], true), (2, 7));
     let indirect = || [word(0x8d, 0), word(0x85, -1)].into_iter();
-    assert_eq!(inspect(indirect(), &[], false, false), (2, 0));
-    assert_eq!(inspect(indirect(), &[], true, true), (0, 0));
+    assert_eq!(inspect(indirect(), &[], false), (2, 0));
+    assert_eq!(inspect(indirect(), &[], true), (0, 0));
 }
 #[test]
 #[cfg(target_arch = "x86_64")]

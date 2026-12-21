@@ -110,9 +110,7 @@ jobs:
             -DBPFTIME_ENABLE_UNIT_TESTING=OFF
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
           cmake --build build-no-libbpf --target install -j"$JOBS"
-          readelf -Ws build-no-libbpf/agent/libbpftime-agent.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
-          readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep register_llvm_vm_factory
           readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
 
       - name: List build outputs (first 200 lines)

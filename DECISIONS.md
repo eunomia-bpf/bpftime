@@ -28,6 +28,19 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   - **Exception to the 2026-12-15 top-level file rule** ([#1233](https://github.com/eunomia-bpf/bpftime/pull/1233)): the shared workspace requires `Cargo.toml` and `Cargo.lock` at the repository root. The exception covers only these two files. The rule still applies to every other top-level addition and to the root README.
 
+- **2026-12-21: compile CPU programs in the syscall server and keep uBPF in the host**
+
+  > Default in-host VM stays `ubpf`
+  >
+  > At `BPF_PROG_LOAD`, `syscall-server` AOT-compiles the BPF program to an AOT ELF/machine-code object and stores the raw AOT bytes in SHM (keeping main SHM strictly `PROT_READ | PROT_WRITE` NX — NEVER executable!).
+  >
+  > Traced host validates the untrusted SHM AOT payload bounds/headers, privately maps/relocates executable pages, and locks them `PROT_READ | PROT_EXEC` (W^X — never `PROT_WRITE | PROT_EXEC`).
+
+  - `BPFTIME_LLVM_JIT` defaults to `OFF` for CPU builds. Device builds retain their compiler dependency. For CPU programs, `ON` statically links the `llvmbpf` Rust crate into the existing on-demand syscall server backend. This supersedes the in-host LLVM selection. The standalone AOT command and LLVM VM adapter are retired. Device compilation stays separate.
+  - Publish bytecode and any native object together in the existing program slot. Programs without a supported object use uBPF. Disabling native execution keeps the interpreter path. A present but malformed object fails the load.
+  - Trap callbacks require native code and a signal-safe bytecode audit. For server objects, also check each relocated helper implementation before arming. Without an object, use the uBPF JIT where available.
+  - At load time the host checks a private snapshot, resolves only registered helpers and the map-value callback, and changes private code pages from RW to RX. Unload releases them. These checks protect the loader from malformed metadata. They do not authenticate native instructions. Only trusted producers may supply executable programs.
+
 - **2026-12-21: serialize map-in-map descriptor ownership in #1639**
 
   > same statically initialized blocking Linux futex mutex (`AtomicU32::new(0)` + `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`, reusing the helper in `syscall-server/src/`!)
