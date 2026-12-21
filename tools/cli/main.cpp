@@ -1182,14 +1182,10 @@ int main(int argc, const char **argv)
 		return rc;
 	} else if (program.is_subcommand_used("detach")) {
 		SPDLOG_DEBUG("Detaching..");
-		try {
-			bpftime_initialize_global_shm(
-				bpftime::shm_open_type::SHM_OPEN_ONLY);
-		} catch (const std::exception &) {
-			SPDLOG_WARN(
-				"Shared memory not created, seems syscall server is not running");
+		bpftime_initialize_global_shm(
+			bpftime::shm_open_type::SHM_OPEN_ONLY);
+		if (!bpftime_global_shm_is_initialized())
 			return 0;
-		}
 #ifdef __linux__
 		std::vector<int> pids;
 		if (!bpftime::shm_holder.global_shared_memory

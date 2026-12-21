@@ -76,6 +76,7 @@ typedef enum shm_open_type bpftime_shm_open_type;
 typedef int bpftime_map_type_id;
 #endif
 
+// On failure bpftime_global_shm_is_initialized() stays false.
 void bpftime_initialize_global_shm(bpftime_shm_open_type type);
 // Destroy unmaps the local segment. Only remove unlinks the shared name.
 void bpftime_destroy_global_shm(void);
@@ -135,6 +136,7 @@ struct bpf_link_create_args {
 };
 
 // Creation calls accept a caller-supplied fd or -1 to allocate a new slot.
+// Link and duplication errors are negative codes, independent of host errno.
 int bpftime_link_create(int fd, struct bpf_link_create_args *args);
 int bpftime_progs_create(int fd, const struct ebpf_inst *insn, size_t insn_cnt,
 			 const char *prog_name, int prog_type);
@@ -143,6 +145,8 @@ int bpftime_maps_dup(int oldfd, int newfd);
 int bpftime_map_get_info(int fd, bpftime_map_attr *out_attr,
 			 const char **out_name, bpftime_map_type_id *type);
 
+void *bpftime_get_array_map_raw_data(int fd);
+int bpftime_shared_perf_event_output(int fd, const void *buf, size_t size);
 uint32_t bpftime_map_value_size_from_syscall(int fd);
 
 // Lookup returns a borrowed value or NULL. Mutations and iteration return

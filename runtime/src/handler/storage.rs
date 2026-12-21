@@ -36,7 +36,6 @@ extern "C" {
     fn bpftime_host_bloom_view(raw: Ptr) -> BloomFilter;
     fn bpftime_host_pool(raw: Ptr) -> Ptr;
     fn bpftime_host_fd_slot() -> *mut i32;
-    fn bpftime_bump_async_prog_array_gen();
     fn bpftime_host_hash_locks(raw: Ptr) -> *const ShmLock;
     fn bpftime_host_queue_lock(raw: Ptr) -> *const ShmLock;
     fn bpftime_host_trie_lock(raw: Ptr) -> *const ShmLock;
@@ -98,22 +97,6 @@ pub(super) unsafe fn bind(ctx: Ptr, plan: &MapPlan, free: bool) -> i32 {
         _ => 0,
     }
 }
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
-const NATIVE: Option<BpfSyscall> = {
-    extern "C" {
-        fn bpftime_raw_bpf_syscall(cmd: i64, attr: Ptr, size: usize) -> i64;
-    }
-    Some(bpftime_raw_bpf_syscall)
-};
-#[cfg(not(all(
-    target_os = "linux",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-)))]
-const NATIVE: Option<BpfSyscall> = None;
-
 impl MapPlan {
     #[inline(always)]
     pub(super) unsafe fn lookup(&self, d: Ptr, r: Ptr, k: Key, sys: bool, err: *mut i32) -> Ptr {
@@ -123,8 +106,7 @@ impl MapPlan {
             Ok(ARRAY) => {
                 let shape = (self.array_kind as u32, self.size, self.entries, self.slots);
                 let cpu = if sys { -1 } else { i32::MIN };
-                let host = (Some(bpftime_is_prog_fd as _), NATIVE);
-                array_lookup(d, shape, k, cpu, || bpftime_host_fd_slot(), err, host)
+                array_lookup(d, shape, k, cpu, || bpftime_host_fd_slot(), err)
             }
             Ok(HASH) => {
                 bpftime_rs_hash_lookup_ptr(d, k, null_mut(), (self.slots == 0 && self.lru).into())
@@ -187,19 +169,17 @@ impl MapPlan {
         let id = self.id;
         let ty = self.ty;
         let kind = self.array_kind.into();
-        let notify: ProgArrayNotify = Some(bpftime_bump_async_prog_array_gen);
         let action = match self.route(op, sys, !v.is_null()) {
             Ok(a) => a,
             Err(rc) => return rc,
         };
         match action {
             ARRAY if op == 1 => {
-                let host = (Some(bpftime_is_prog_fd as _), notify, NATIVE);
                 let shape = (kind, self.size, self.entries, self.ncpu, self.slots);
-                array_update(d, shape, k, v, f, if sys { -1 } else { i32::MIN }, host)
+                array_update(d, shape, k, v, f, if sys { -1 } else { i32::MIN })
             }
             ARRAY if op == 4 => array::next_key(self.entries, k, v),
-            ARRAY => array::delete(d, kind, self.entries, k, notify),
+            ARRAY => array::delete(d, kind, self.entries, k),
             HASH if op == 4 => hash::next_key(d, k, v) as i64,
             HASH => {
                 let slice = match self.hash_slice(op, sys, f) {

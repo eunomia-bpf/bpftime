@@ -107,6 +107,8 @@ int main(int argc, char **argv)
 			"setting private SHM name failed");
 		bpftime_remove_global_shm();
 		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+		require(bpftime_global_shm_is_initialized(),
+			"SHM initialization failed");
 
 		session s;
 		s.owns_shm = true;
@@ -279,8 +281,7 @@ int main(int argc, char **argv)
 
 		s.close(); // deterministic cleanup before the leak checks
 		require(open_fd_count() == fds_before, "file descriptors leaked");
-		require(!managed_shared_memory::exists(name.c_str()) &&
-				errno == ENOENT,
+		require(bpftime_rs_shm_status(name.c_str()) == -ENOENT,
 			"shared memory leaked");
 		std::cout << "macos_uprobe_demo " << mode
 			  << ": PASSED (attach, exact maps, detach, cleanup)\n";

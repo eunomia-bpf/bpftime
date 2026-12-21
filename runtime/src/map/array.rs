@@ -8,21 +8,15 @@
 //! shared-memory byte slice: dense byte arrays (`ARRAY`, `ARRAY_OF_MAPS`), an
 //! 8-byte-strided `PERCPU_ARRAY`, and four-byte slot arrays (`PROG_ARRAY`,
 //! `PERF_EVENT_ARRAY`; invalid `-1`, empty `0`). Bounds are checked explicitly,
-//! nothing panics; host services arrive as callbacks from the caller.
+//! nothing panics.
 
-use crate::sys::{
-    fail, prog_fd, prog_id, read_key, store_i32, BpfSyscall, E2BIG, EEXIST, EINVAL, ENOENT,
-};
+use crate::sys::{fail, prog_fd, prog_id, read_key, store_i32, E2BIG, EEXIST, EINVAL, ENOENT};
 use core::ptr::null_mut;
 
 const BPF_ANY: u64 = 0; // kernel update flags; only the low 32 bits are valid
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 const INVALID_ENTRY: i32 = -1;
-// Host services are per-call callbacks, never stored in shared memory.
-pub(crate) type ProgFdValidate = Option<unsafe extern "C" fn(i32) -> i32>;
-pub(crate) type ProgArrayNotify = Option<unsafe extern "C" fn()>;
-
 /// Kernel `check_update_flags`: high bits carry private bpftime operations.
 #[forbid(unsafe_code)]
 fn update_flags_valid(flags: u64) -> bool {
@@ -127,7 +121,6 @@ pub(crate) unsafe fn fd_lookup(
     key: *const u8,
     fd_scratch: *mut i32,
     err_out: *mut i32,
-    (is_prog_fd, syscall): (ProgFdValidate, Option<BpfSyscall>),
 ) -> *mut u8 {
     // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
     if kind == 4 {
@@ -165,10 +158,10 @@ pub(crate) unsafe fn fd_lookup(
     }
     let fd = match slot.read_unaligned() {
         INVALID_ENTRY => return fail(err_out, -ENOENT),
-        id if id >= 0 => prog_fd(id as u32, syscall) as i32,
+        id if id >= 0 => prog_fd(id as u32) as i32,
         entry => {
             let fd = prog_entry(entry);
-            if !is_prog_fd.is_some_and(|check| check(fd) != 0) {
+            if crate::ffi::bpftime_is_prog_fd(fd) == 0 {
                 return fail(err_out, -ENOENT);
             }
             fd
@@ -187,7 +180,6 @@ pub(crate) unsafe fn fd_update(
     max_entries: u32,
     key: *const u8,
     value: *const u8,
-    (is_prog_fd, notify, syscall): (ProgFdValidate, ProgArrayNotify, Option<BpfSyscall>),
 ) -> i64 {
     let k = read_key(key) as i32;
     let slot = i32_slot(data, max_entries, k as i64);
@@ -199,36 +191,27 @@ pub(crate) unsafe fn fd_update(
         store_i32(slot, v);
         return 0;
     }
-    let (Some(check), Some(notify)) = (is_prog_fd, notify) else {
-        return -EINVAL;
-    };
-    let entry = if check(v) != 0 {
+    let entry = if crate::ffi::bpftime_is_prog_fd(v) != 0 {
         prog_entry(v)
     } else {
-        match prog_id(v, syscall) {
+        match prog_id(v) {
             Ok(id) => id,
             Err(err) => return err,
         }
     };
     store_i32(slot, entry);
-    notify();
+    crate::ffi::bpftime_host_prog_changed();
     0
 }
-pub(crate) unsafe fn delete(
-    data: *mut u8,
-    kind: u32,
-    max_entries: u32,
-    key: *const u8,
-    notify: ProgArrayNotify,
-) -> i64 {
+pub(crate) unsafe fn delete(data: *mut u8, kind: u32, max_entries: u32, key: *const u8) -> i64 {
     // Kernel tests say an element in an array map can't be deleted.
     let slot = i32_slot(data, max_entries, read_key(key) as i32 as i64);
-    if slot.is_null() || !matches!(kind, 2 | 3) || (kind == 3 && notify.is_none()) {
+    if slot.is_null() || !matches!(kind, 2 | 3) {
         return -EINVAL;
     }
     store_i32(slot, INVALID_ENTRY);
-    if let (3, Some(notify)) = (kind, notify) {
-        notify();
+    if kind == 3 {
+        crate::ffi::bpftime_host_prog_changed();
     }
     0
 }

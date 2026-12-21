@@ -19,16 +19,16 @@ impl Insn {
 
 // LDDW pseudo map fd (1) and map value (2) both retain the map.
 // Its second word is payload even when it resembles an instruction.
-pub fn references_map(mut words: impl Iterator<Item = Insn>, fd: i32) -> bool {
-    while let Some(i) = words.next() {
+pub fn map_fds(mut words: impl Iterator<Item = Insn>, values: bool) -> impl Iterator<Item = i32> {
+    core::iter::from_fn(move || loop {
+        let i = words.next()?;
         if i.code == 0x18 {
-            if matches!(i.src(), 1 | 2) && i.imm == fd {
-                return true;
-            }
             words.next();
+            if i.src() == 1 || (values && i.src() == 2) {
+                return Some(i.imm);
+            }
         }
-    }
-    false
+    })
 }
 
 // Only the program's private instruction copy is rewritten, before any audit.

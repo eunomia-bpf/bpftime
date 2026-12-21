@@ -10,7 +10,6 @@ int32_t my_sched_getcpu() noexcept;
 int32_t bpftime_get_perf_output_cpu() noexcept;
 int32_t bpftime_vcpu_slot_count() noexcept;
 int32_t bpftime_claim_or_get_async_slot() noexcept;
-void *bpftime_rs_async_tail_call_hit_slot(uint32_t rule_idx) noexcept;
 bool bpftime_enter_bpf_exec(bool prefer_async_slot = false) noexcept;
 void bpftime_leave_bpf_exec() noexcept;
 void bpftime_vcpu_override_enter(int32_t vcpu, int32_t *prev_cpu, bool *prev_leased) noexcept;
@@ -37,7 +36,6 @@ inline int sched_setaffinity(pid_t, size_t, const cpu_set_t *) { return 0; }
 #error "Unsupported platform"
 #endif
 // The BPF-visible CPU id is the leased vCPU slot; the Rust runtime owns it.
-inline uint8_t &bpftime_async_tail_call_hit_slot(uint32_t r) noexcept { return *static_cast<uint8_t *>(bpftime_rs_async_tail_call_hit_slot(r)); }
 // Save/restore the leased BPF CPU around an async tail-call continuation.
 struct scoped_async_vcpu_override {
 	int32_t prev_cpu = 0;
