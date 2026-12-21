@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT
+//! Linux userspace probes. The runtime borrows the callback until detach succeeds.
+use super::{close, cstr, elf, maps, mmap, munmap, open, Addr, Id, Str};
+use core::cell::UnsafeCell;
+use core::ffi::CStr;
+use core::mem::size_of_val;
+use core::ptr::{addr_of_mut, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
+
+const ENTRY: i32 = 6;
+const LEAVE: i32 = 7;
+const FILTER: i32 = 1008;
+const REPLACE: i32 = 1009;
+const TYPES: [i32; 4] = [ENTRY, LEAVE, FILTER, REPLACE];
+const LIVE: u64 = 2;
+const QUIESCENT: u64 = 1;
+
+// include/inline_hook.h
+#[repr(C)]
+struct Context {
+    args: [u64; 8],
+    retval: u64,
+    sp: u64,
+    ip: u64,
+    flags: u64,
+    override_value: u64,
+    overridden: u64,
+    gpr: [u64; 32],
+}
+
+type Callback = unsafe extern "C" fn(*mut Context, *const Site);
+#[repr(C)]
+struct Options {
+    entry: Callback,
+    leave: Callback,
+    replace: Callback,
+    user: *const Site,
+    flags: u64,
+}
+
+type Run = unsafe extern "C" fn(Addr, Addr, usize, *mut u64) -> i32;
+type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+type Register = unsafe extern "C" fn(Addr, u32, Str, Helper) -> i32;
+
+// runtime/include/bpftime_attach_ops.h
+#[repr(C)]
+struct Ops {
+    attach: unsafe extern "C" fn(Addr, Run, Addr, Addr, i32) -> i32,
+    detach: unsafe extern "C" fn(Addr, i32) -> i32,
+    parse: unsafe extern "C" fn(Addr, Str, *mut Addr) -> i32,
+    free: extern "C" fn(Addr),
+    mapped: unsafe extern "C" fn(Addr, Str) -> bool,
+    destroy: unsafe extern "C" fn(Addr),
+    signal: bool,
+    helpers: unsafe extern "C" fn(Addr, Register, Addr) -> i32,
+    stack: Option<extern "C" fn(Addr, *mut u64, usize) -> i32>,
+}
+
+extern "C" {
+    fn bpftime_attach_ctx_register_ops(
+        ctx: Addr,
+        types: *const i32,
+        n: usize,
+        ops: &Ops,
+        owner: Addr,
+    ) -> i32;
+    fn ih_attach(target: Addr, options: &Options, handle: *mut Addr) -> i32;
+    fn ih_detach(handle: Addr) -> i32;
+    fn ih_enable(handle: Addr) -> i32;
+    fn ih_reclaim_quiescent(handle: Addr) -> i32;
+    fn __errno_location() -> *mut i32;
+    fn getenv(name: Str) -> Str;
+    fn pthread_once(once: *mut i32, init: unsafe extern "C" fn()) -> i32;
+    fn pthread_atfork(
+        prepare: extern "C" fn(),
+        parent: extern "C" fn(),
+        child: unsafe extern "C" fn(),
+    ) -> i32;
+    fn getpid() -> i32;
+    fn statx(fd: i32, path: Str, flags: i32, mask: u32, buf: *mut u64) -> i32;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    static process_attach_callbacks_suppressed: AtomicBool;
+}
+
+#[no_mangle]
+extern "C" fn bpftime_inline_hook_ops() -> &'static Ops {
+    extern "C" fn release(_: Addr) {} // The resolved PC itself is the event data.
+    &Ops {
+        attach,
+        detach,
+        parse,
+        free: release,
+        mapped,
+        destroy,
+        signal: false,
+        helpers,
+        stack: None,
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_inline_hook_register(ctx: Addr) -> i32 {
+    bpftime_attach_ctx_register_ops(
+        ctx,
+        TYPES.as_ptr(),
+        TYPES.len(),
+        bpftime_inline_hook_ops(),
+        ctx,
+    )
+}
+
+// Linux statx has the same 256-byte layout on both supported architectures.
+pub(super) fn id(path: &CStr) -> Option<Id> {
+    let mut st = [0u64; 32];
+    if unsafe { statx(-100, path.as_ptr(), 0, 0x100, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some([st[4], st[17] as u32 as u64, st[17] >> 32])
+}
+
+fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
+    unsafe {
+        let fd = open(path.as_ptr(), 0x80000);
+        if fd < 0 {
+            return None;
+        }
+        let n = lseek(fd, 0, 2);
+        let p = if n < 64 {
+            null_mut()
+        } else {
+            mmap(null_mut(), n as usize, 1, 2, fd, 0)
+        };
+        close(fd);
+        if p.is_null() || p as isize == -1 {
+            return None;
+        }
+        let bytes = core::slice::from_raw_parts(p, n as usize);
+        let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
+        let pc = elf::symbol(bytes, name.to_bytes_with_nul()).and_then(|v| bias.checked_add(v));
+        munmap(p, n as usize);
+        pc
+    }
+}
+
+fn find(module: &CStr, sym: Option<&CStr>) -> usize {
+    let mut pc = 0;
+    maps::image(module, |path, base| {
+        pc = match sym {
+            Some(name) => symbol(path, base, name).unwrap_or(0),
+            None => base,
+        };
+        pc != 0
+    });
+    pc
+}
+
+pub(super) fn lookup(name: &CStr, sym: bool) -> usize {
+    if sym {
+        find(c"", Some(name))
+    } else if name.is_empty() {
+        find(c"/proc/self/exe", None)
+    } else {
+        find(name, None)
+    }
+}
+
+fn module_path<'a>(name: &'a CStr, buf: &'a mut super::Path) -> Option<&'a CStr> {
+    let Some(rest) = name.to_bytes().strip_prefix(b"/proc/") else {
+        return Some(name);
+    };
+    let text = core::str::from_utf8(rest).ok()?;
+    let Some((pid, range)) = text
+        .split_once('/')
+        .and_then(|(pid, tail)| tail.strip_prefix("map_files/").map(|r| (pid, r)))
+    else {
+        return Some(name);
+    };
+    if pid != "self" && pid.parse::<i32>().ok()? != unsafe { getpid() } {
+        return None;
+    }
+    let (lo, hi) = range.split_once('-')?;
+    maps::resolve(
+        u64::from_str_radix(lo, 16).ok()?,
+        u64::from_str_radix(hi, 16).ok()?,
+        buf,
+    )
+    .then(|| CStr::from_bytes_until_nul(buf).ok())
+    .flatten()
+}
+
+unsafe extern "C" fn mapped(_: Addr, name: Str) -> bool {
+    module_path(cstr(name), &mut [0; 4096]).is_some_and(|m| m.is_empty() || find(m, None) != 0)
+}
+
+fn decimal(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
+    let Some(out) = out.as_mut() else { return -22 };
+    *out = null_mut();
+    let bytes = cstr(arg).to_bytes();
+    let addr = if let Some(i) = bytes.iter().rposition(|&b| b == b':') {
+        let mut path = [0; 4096];
+        let Some(dst) = path.get_mut(..i) else {
+            return -22;
+        };
+        if i == 4096 {
+            return -22;
+        }
+        dst.copy_from_slice(bytes.get(..i).unwrap_or_default());
+        let mut resolved = [0; 4096];
+        let Some(module) = module_path(
+            CStr::from_bytes_until_nul(&path).unwrap_or(c""),
+            &mut resolved,
+        ) else {
+            return -2;
+        };
+        let key = CStr::from_ptr(arg.add(i + 1));
+        if key.is_empty() {
+            return -22;
+        }
+        if let Some(offset) = decimal(key.to_bytes()) {
+            maps::offset(module, offset).unwrap_or(0)
+        } else if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return -22;
+        } else {
+            find(
+                if module.is_empty() {
+                    c"/proc/self/exe"
+                } else {
+                    module
+                },
+                Some(key),
+            )
+        }
+    } else {
+        let Some(pc) = decimal(bytes) else { return -22 };
+        pc
+    };
+    if addr == 0 {
+        return -2;
+    }
+    *out = addr as Addr;
+    0
+}
+
+// The engine owns 64 process-wide sites. Keep each user pointer stable even
+// after logical detach. Only the cold path edits lists and calls the engine.
+struct Link {
+    owner: Addr,
+    slot: *mut Option<Link>,
+    id: i32,
+    kind: i32,
+    run: Run,
+    ctx: Addr,
+    next: AtomicPtr<Link>,
+}
+struct State {
+    pc: Addr,
+    handle: Addr,
+    head: *mut Link,
+    fault: i32,
+}
+const EMPTY: State = State {
+    pc: null_mut(),
+    handle: null_mut(),
+    head: null_mut(),
+    fault: 0,
+};
+
+struct Site {
+    gate: AtomicUsize,
+    state: UnsafeCell<State>,
+}
+// CONTROL serializes writers. Append publishes one atomic next pointer;
+// removal and changes to State require exclusive access through the gate.
+unsafe impl Sync for Site {}
+static SITES: [Site; 64] = [const {
+    Site {
+        gate: AtomicUsize::new(0),
+        state: UnsafeCell::new(EMPTY),
+    }
+}; 64];
+static CONTROL: AtomicBool = AtomicBool::new(false);
+const CAPACITY: usize = 1024;
+static mut LINKS: [Option<Link>; CAPACITY] = [const { None }; CAPACITY];
+static mut NEXT_ID: i32 = 0;
+const WRITER: usize = 1 << (usize::BITS - 1);
+
+// Fork must snapshot a complete edit, but must not wait for callbacks on
+// other threads. Only the thread calling fork can return from dispatch.
+extern "C" fn prepare_fork() {
+    while CONTROL.swap(true, Acquire) {
+        core::hint::spin_loop();
+    }
+}
+extern "C" fn release_control() {
+    CONTROL.store(false, Release);
+}
+unsafe extern "C" fn register_fork() {
+    FORK_ERROR = pthread_atfork(prepare_fork, release_control, after_fork);
+}
+static mut FORK_ONCE: i32 = 0;
+static mut FORK_ERROR: i32 = 0;
+
+fn control(f: impl FnOnce() -> i32) -> i32 {
+    unsafe {
+        pthread_once(addr_of_mut!(FORK_ONCE), register_fork);
+        if FORK_ERROR != 0 {
+            return -FORK_ERROR;
+        }
+    }
+    if CONTROL.swap(true, Acquire) {
+        return -16;
+    }
+    let rc = f();
+    release_control();
+    rc
+}
+impl Site {
+    fn edit(&self, f: impl FnOnce(&mut State) -> i32) -> i32 {
+        if self
+            .gate
+            .compare_exchange(0, WRITER, Acquire, Relaxed)
+            .is_err()
+        {
+            return -16;
+        }
+        let rc = f(unsafe { &mut *self.state.get() });
+        self.gate.store(0, Release);
+        rc
+    }
+}
+
+unsafe fn arm(site: &Site, state: &mut State, pc: Addr) -> i32 {
+    if state.fault != 0 {
+        return state.fault;
+    }
+    if !state.handle.is_null() {
+        return ih_enable(state.handle);
+    }
+    let mut options = Options {
+        entry: dispatch::<ENTRY>,
+        leave: dispatch::<LEAVE>,
+        replace: dispatch::<FILTER>,
+        user: site,
+        flags: LIVE,
+    };
+    let mut rc = ih_attach(pc, &options, &mut state.handle);
+    // A failed live patch never implies permission to stop executing a page.
+    if rc == -95
+        && state.handle.is_null()
+        && cstr(getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())) == c"1"
+    {
+        options.flags = QUIESCENT;
+        rc = ih_attach(pc, &options, &mut state.handle);
+    }
+    if !state.handle.is_null() {
+        state.pc = pc;
+        state.fault = rc; // Retain failed RX restoration for explicit recovery.
+    }
+    rc
+}
+
+unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
+    if pc.is_null() || !TYPES.contains(&kind) {
+        return -22;
+    }
+    control(|| {
+        let by_pc = |addr| SITES.iter().find(|s| (*s.state.get()).pc == addr);
+        let Some(site) = by_pc(pc).or_else(|| by_pc(null_mut())) else {
+            return -28;
+        };
+        // No reference to the whole pool: other sites may be reading their links.
+        let Some(slot) = (0..CAPACITY)
+            .map(|i| addr_of_mut!(LINKS).cast::<Option<Link>>().add(i))
+            .find(|&p| (*p).is_none())
+        else {
+            return -28;
+        };
+        let Some(id) = NEXT_ID.checked_add(1) else {
+            return -28;
+        };
+        let publish = || {
+            NEXT_ID = id;
+            (*slot).insert(Link {
+                owner,
+                slot,
+                id,
+                kind,
+                run,
+                ctx,
+                next: AtomicPtr::new(null_mut()),
+            }) as *mut Link
+        };
+        // Existing callbacks may still be executing, including our caller.
+        // Never take an exclusive reference to a published link here.
+        let mut p = (*site.state.get()).head;
+        while let Some(link) = p.as_ref() {
+            p = link.next.load(Relaxed);
+            if p.is_null() {
+                link.next.store(publish(), Release);
+                return id;
+            }
+        }
+        site.edit(|state| {
+            let rc = arm(site, state, pc);
+            if rc < 0 {
+                return rc;
+            }
+            state.head = publish();
+            id
+        })
+    })
+}
+
+// Only final context destruction drains a busy site. Normal detach is
+// retryable and never waits for a running callback (including its caller).
+unsafe fn remove(owner: Addr, id: Option<i32>) -> i32 {
+    let matches = |l: &Link| l.owner == owner && id.is_none_or(|v| v == l.id);
+    for site in &SITES {
+        let mut p = (*site.state.get()).head;
+        while let Some(l) = p.as_ref() {
+            if matches(l) {
+                break;
+            }
+            p = l.next.load(Relaxed);
+        }
+        if p.is_null() {
+            continue;
+        }
+        let rc = site.edit(|state| {
+            let mut first = true;
+            let mut at = &mut state.head;
+            while let Some(l) = at.as_mut() {
+                if !matches(l) {
+                    first = false;
+                    at = l.next.get_mut();
+                    continue;
+                }
+                let (slot, next) = (l.slot, *l.next.get_mut());
+                if first && next.is_null() {
+                    let err = ih_detach(state.handle);
+                    if err < 0 && id.is_some() {
+                        return err;
+                    }
+                }
+                *at = next;
+                slot.write(None);
+            }
+            0
+        });
+        if rc < 0 || id.is_some() {
+            return rc;
+        }
+    }
+    if id.is_some() {
+        -2
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn detach(owner: Addr, id: i32) -> i32 {
+    control(|| remove(owner, Some(id)))
+}
+unsafe extern "C" fn destroy(owner: Addr) {
+    // Release CONTROL between retries so a reader can fork before it exits.
+    while control(|| remove(owner, None)) == -16 {
+        core::hint::spin_loop();
+    }
+}
+
+// Caller excludes all executions of affected pages, including pending returns.
+// Context destruction alone cannot prove this, so never reclaim implicitly.
+#[no_mangle]
+unsafe extern "C" fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
+    control(|| {
+        for site in &SITES {
+            let rc = site.edit(|state| {
+                if state.handle.is_null() {
+                    return 0;
+                }
+                if !state.head.is_null() {
+                    return -16;
+                }
+                let rc = ih_reclaim_quiescent(state.handle);
+                if rc == 0 {
+                    *state = EMPTY;
+                }
+                rc
+            });
+            if rc < 0 {
+                return rc;
+            }
+        }
+        0
+    })
+}
+
+// Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
+// accesses so the first callback never needs a dynamic TLS allocation.
+macro_rules! tls {
+    ($name:literal, $ty:ty) => {{
+        let ptr: *mut $ty;
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {p}, qword ptr fs:0", concat!("add {p}, qword ptr [rip + ", $name, "@gottpoff]"),
+            p=out(reg) ptr, options(nostack, readonly));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(concat!("adrp {p}, :gottprel:",$name),
+            concat!("ldr {p}, [{p}, #:gottprel_lo12:",$name,"]"),
+            "mrs {t}, tpidr_el0", "add {p}, {p}, {t}", p=out(reg) ptr, t=out(reg) _, options(nostack,readonly));
+        ptr
+    }}
+}
+core::arch::global_asm!(
+    ".pushsection .tbss,\"awT\",%nobits",
+    ".balign 8",
+    ".type inline_current,%tls_object",
+    "inline_current: .zero 8",
+    ".type inline_reader,%tls_object",
+    "inline_reader: .zero 8",
+    ".popsection"
+);
+unsafe extern "C" fn after_fork() {
+    let reader = *tls!("inline_reader", *const Site);
+    for site in &SITES {
+        site.gate
+            .store(usize::from(core::ptr::eq(reader, site)), Release);
+    }
+    release_control();
+}
+
+#[repr(C)]
+struct Override {
+    set: Option<unsafe extern "C" fn(Addr, u64, u64)>,
+    data: Addr,
+}
+unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
+    let c = data.cast::<Context>();
+    (*c).override_value = value;
+    (*c).overridden = 1;
+}
+
+// bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
+#[cfg(target_arch = "x86_64")]
+fn registers(c: &Context, _: bool) -> [u64; 21] {
+    let g = &c.gpr;
+    let a = &c.args;
+    [
+        g[15], g[14], g[13], g[12], g[6], g[1], g[11], g[10], a[5], a[4], c.retval, a[3], a[2],
+        a[1], a[0], 0, c.ip, 0x33, c.flags, c.sp, 0x2b,
+    ]
+}
+#[cfg(target_arch = "aarch64")]
+fn registers(c: &Context, leave: bool) -> [u64; 34] {
+    let mut r = [0; 34];
+    r[..31].copy_from_slice(&c.gpr[..31]);
+    r[..8].copy_from_slice(&c.args);
+    if leave {
+        r[0] = c.retval;
+    }
+    r[31] = c.sp;
+    r[32] = c.ip;
+    r[33] = c.flags & !0xf;
+    r
+}
+
+unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Site) {
+    let site = &*site;
+    if process_attach_callbacks_suppressed.load(Acquire)
+        || *tls!("current_thread_attach_callbacks_suppressed", bool)
+        || *tls!("current_thread_attach_callback_depth", u32) != 0
+        || site
+            .gate
+            .try_update(Acquire, Relaxed, |n| {
+                (n < WRITER - 1).then_some(n.wrapping_add(1))
+            })
+            .is_err()
+    {
+        return;
+    }
+    let reader = tls!("inline_reader", *const Site);
+    *reader = site;
+    let mut first = true;
+    let mut p = (*site.state.get()).head;
+    while let Some(link) = p.as_ref() {
+        p = link.next.load(Acquire);
+        if link.kind != KIND && !(KIND == FILTER && link.kind == REPLACE) {
+            continue;
+        }
+        let err = __errno_location();
+        let host = *err;
+        let depth = tls!("current_thread_attach_callback_depth", u32);
+        *depth = 1;
+        if first {
+            let generation = tls!("current_thread_attach_event_generation", u64);
+            *generation = (*generation).wrapping_add(1);
+            first = false;
+        }
+        let ip = tls!("current_thread_attach_func_ip", u64);
+        let old_ip = ip.replace((*c).ip);
+        let current = tls!("inline_current", *mut Context);
+        *current = c;
+        let setter = tls!("curr_thread_override_return_callback", Override);
+        let old = setter.replace(Override {
+            set: if KIND == FILTER {
+                Some(set_result)
+            } else {
+                None
+            },
+            data: c.cast(),
+        });
+        let mut regs = registers(&*c, KIND == LEAVE);
+        let mut result = 0;
+        let rc = (link.run)(
+            link.ctx,
+            regs.as_mut_ptr().cast(),
+            size_of_val(&regs),
+            &mut result,
+        );
+        if link.kind == REPLACE && rc >= 0 {
+            set_result(c.cast(), 0, result);
+        }
+        *setter = old;
+        *current = null_mut();
+        *ip = old_ip;
+        *depth = 0;
+        *err = host;
+    }
+    *reader = core::ptr::null();
+    site.gate.fetch_sub(1, Release);
+}
+
+unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
+    let Some(c) = (*tls!("inline_current", *mut Context)).as_ref() else {
+        return -22i64 as u64;
+    };
+    if ID == 186 {
+        return c.retval;
+    }
+    let (out, value) = if ID == 183 {
+        let count = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
+        let Some(&value) = c.args[..count].get(a as usize) else {
+            return -22i64 as u64;
+        };
+        (b, value)
+    } else {
+        (a, c.retval)
+    };
+    if out == 0 {
+        return -22i64 as u64;
+    }
+    (out as *mut u64).write_unaligned(value);
+    0
+}
+
+unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
+    for (id, name, f) in [
+        (183, c"bpf_get_func_arg", helper::<183> as Helper),
+        (184, c"bpf_get_func_ret_id", helper::<184> as Helper),
+        (186, c"bpf_get_retval", helper::<186> as Helper),
+    ] {
+        let rc = reg(ctx, id, name.as_ptr(), f);
+        if rc < 0 {
+            return rc;
+        }
+    }
+    0
+}
