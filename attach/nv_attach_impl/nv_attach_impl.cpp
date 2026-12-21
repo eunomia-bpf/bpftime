@@ -1992,3 +1992,26 @@ void nv_attach_impl::start_late_bootstrap_async()
 extern "C" const auto bpftime_cuda_factory =
 	backend<nv_attach_impl, nv_attach_private_data, ATTACH_CUDA_PROBE,
 		ATTACH_CUDA_RETPROBE>;
+
+extern "C" int bpftime_cuda_run(const char *name, const int *dims) noexcept
+{
+	std::unique_ptr<bpftime_attach_ctx, decltype(&bpftime_ctx_destroy)> ctx(
+		bpftime_attach_ctx_create(), bpftime_ctx_destroy);
+	if (!ctx)
+		return 1;
+	auto *impl = static_cast<nv_attach_impl *>(bpftime_cuda_factory(ctx.get()));
+	if (!impl || bpftime_attach_ctx_init_from_handlers(ctx.get(), nullptr) != 0) {
+		SPDLOG_ERROR("CUDA attach initialization failed");
+		return 1;
+	}
+	const int id = impl->find_attach_entry_by_program_name(name);
+	if (id < 0) {
+		SPDLOG_ERROR("Unable to find program: {}", name);
+		return 1;
+	}
+	const int err = impl->run_attach_entry_on_gpu(
+		id, dims[0], dims[1], dims[2], dims[3], dims[4], dims[5], dims[6]);
+	if (err)
+		SPDLOG_ERROR("Unable to run program: {}", err);
+	return err != 0;
+}

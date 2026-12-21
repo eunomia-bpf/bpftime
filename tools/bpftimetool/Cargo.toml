@@ -1,0 +1,21 @@
+[package]
+name = "bpftimetool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = ["cli", "libbpf"]
+cli = []
+libbpf = []
+cuda = []
+rocm = []
+verifier = []
+
+[profile.release]
+panic = "abort"
+# Internalize std dependencies before bundling with the no_std runtime.
+lto = true

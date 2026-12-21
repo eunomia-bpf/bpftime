@@ -142,18 +142,6 @@ pub struct StackTraceMap {
     pub(crate) slots: *mut u64,
 }
 
-// compiler_builtins in the staticlib keeps a weak DW.ref to the EH
-// personality routine. The crate is built with panic = "abort", so unwinding
-// never runs; define the symbol locally to keep the C++ link self-contained
-// (no libstd/libunwind dependency on the runtime link line).
-// A standalone Rust executable supplies the real personality through std.
-#[cfg(not(test))]
-extern "C" fn abort_personality() {}
-#[cfg(all(not(test), not(target_vendor = "apple")))]
-core::arch::global_asm!(".weak rust_eh_personality", ".set rust_eh_personality, {}", sym abort_personality);
-#[cfg(all(not(test), target_vendor = "apple"))]
-core::arch::global_asm!(".globl _rust_eh_personality", ".weak_definition _rust_eh_personality", ".set _rust_eh_personality, {}", sym abort_personality);
-
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct MapPlan {
@@ -2085,6 +2073,16 @@ pub unsafe extern "C" fn bpftime_aot_vm(code: *mut u8, count: usize) -> Ptr {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn bpftime_init_standalone(p: Program) -> Name {
+    let vm = (*bpftime_config()).vm_name.as_ptr();
+    bpftime_rs_prog_init(p, vm);
+    for h in helper_entries(1).iter().chain(helper_entries(2)) {
+        bpftime_rs_register(p, h.id, h.name, h.func as Ptr);
+    }
+    vm
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn bpftime_run_aot(
     data: *const u8,
     size: usize,
@@ -2094,10 +2092,7 @@ pub unsafe extern "C" fn bpftime_run_aot(
 ) -> i32 {
     let mut p: ProgState = core::mem::zeroed();
     p.name = c"bpf_main".as_ptr();
-    bpftime_rs_prog_init(&mut p, (*bpftime_config()).vm_name.as_ptr());
-    for h in helper_entries(1).iter().chain(helper_entries(2)) {
-        bpftime_rs_register(&mut p, h.id, h.name, h.func as Ptr);
-    }
+    bpftime_init_standalone(&mut p);
     let mut rc = bpftime_rs_prog_aot(&mut p, data, size);
     if rc == 0 {
         rc = bpftime_rs_exec(&p, ctx, len, out, false, core::ptr::null());

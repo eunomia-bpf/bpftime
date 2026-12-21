@@ -117,6 +117,20 @@ def main():
             result = run(cli, env, "load", "7", json.dumps(PROGRAM))
             assert result.returncode == 0, result.stdout
 
+            for args, status, message in (
+                (("run", "7", "input", "--repeat=2", "--help"), 0, "Usage: run "),
+                (("remove", "--prog=4", "--help"), 0, "Usage: remove "),
+                (("run", "7", "input", "repeat", "--help"), 1, "Error: Too few arguments"),
+                (("run", "-01.5", "input"), 1, "Error: invalid id '-01.5'"),
+                (("remove", "--prog", "-.5"), 1, "Error: invalid prog '-.5'"),
+                (("run", "-00", "input"), 1, "Error: Unknown argument: -00"),
+                (("run", "7", "-x"), 1, "Error: Unknown argument: -x"),
+                (("run", "7", "--", "--help"), 1, "Error: Unknown argument: --"),
+            ):
+                result = run(cli, env, *args)
+                assert result.returncode == status, (args, result.stdout)
+                assert result.stdout.startswith(message), (args, result.stdout)
+
             for value in ("0", "-0", "-1", "typo", "", " ", "\t", "+", "-",
                           "2x", "3 ", "2147483648",
                           "99999999999999999999999999999",

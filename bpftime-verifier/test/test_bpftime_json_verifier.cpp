@@ -3,7 +3,7 @@
 // GNU ld wrapping delegates to the real verifier registry; no descriptor stub
 // or production fault-injection hook is used.
 #include <bpftime-verifier.hpp>
-#include <bpftime_shm_json.hpp>
+#include <bpftime_shm.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <json.hpp>
 #include <linux/bpf.h>

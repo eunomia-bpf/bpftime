@@ -267,6 +267,8 @@ if(ENABLE_PROBE_WRITE_CHECK)
   target_compile_definitions(runtime INTERFACE ENABLE_PROBE_WRITE_CHECK=1)
 endif()
 
+add_subdirectory(tools)
+
 # add to single archive if option is enabled
 if(${BPFTIME_BUILD_STATIC_LIB})
   message(STATUS " Adding libraries to single static archive file")
@@ -308,31 +310,29 @@ if(${BPFTIME_BUILD_STATIC_LIB})
     # its dependencies without repacking unrelated compiler builtins.
     list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
       COMMAND ${CMAKE_COMMAND} -E make_directory objs/runtime
-      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive})
+      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive}
+      # Pull only the JSON entry points and their native dependencies.
+      COMMAND ${CMAKE_LINKER} -r -u bpftime_export_global_shm_to_json
+        -u bpftime_import_global_shm_from_json -u bpftime_import_shm_handler_from_json
+        -o objs/runtime/shm_json.o $<TARGET_FILE:bpftime_shm_json>)
+    list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_shm_json)
   else()
     bpftime_add_libs_component_command(${runtime_archive})
+    bpftime_add_static_lib_component_command(bpftime_shm_json)
   endif()
   list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs ${runtime_archive})
   if(TARGET bpftime_kernel_user_map_impl)
     bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
   endif()
   bpftime_add_static_lib_component_command(spdlog)
-  add_library(bpftime_shm_json_obj OBJECT tools/bpftimetool/bpftime_shm_json.cpp)
-  set_property(TARGET bpftime_shm_json_obj PROPERTY CXX_STANDARD 20)
-  set_property(TARGET bpftime_shm_json_obj PROPERTY POSITION_INDEPENDENT_CODE ON)
-  target_link_libraries(bpftime_shm_json_obj PRIVATE runtime)
-  if(${ENABLE_EBPF_VERIFIER})
-    target_compile_definitions(bpftime_shm_json_obj PRIVATE ENABLE_BPFTIME_VERIFIER)
-    target_link_libraries(bpftime_shm_json_obj PRIVATE bpftime-verifier)
-  endif()
   add_custom_command(OUTPUT "libbpftime.a"
     ${BPFTIME_STATIC_LIB_AR_CMDS}
     ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS}
     COMMAND ${CMAKE_COMMAND} -E remove libbpftime.a
-    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o $<TARGET_OBJECTS:bpftime_shm_json_obj>
+    COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o
     COMMAND ${CMAKE_COMMAND} -E remove_directory objs
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${BPFTIME_STATIC_LIB_DEPS} bpftime_shm_json_obj
+    DEPENDS ${BPFTIME_STATIC_LIB_DEPS}
   )
   add_custom_target(bpftime_static_target ALL DEPENDS "libbpftime.a")
   add_library(bpftime_static STATIC IMPORTED GLOBAL)
@@ -347,8 +347,6 @@ if(${BPFTIME_BUILD_STATIC_LIB})
     DESTINATION ~/.bpftime
   )
 endif()
-
-add_subdirectory(tools)
 
 if(${BUILD_ATTACH_IMPL_EXAMPLE})
   add_subdirectory(example/attach_implementation)
