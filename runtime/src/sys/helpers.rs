@@ -36,6 +36,7 @@ pub unsafe fn local() -> *mut Local {
 core::arch::global_asm!(".tbss _bpftime_tls_data, {size}, 4",".section __DATA,__thread_vars,thread_local_variables",".p2align 3","_bpftime_tls:",".quad __tlv_bootstrap, 0, _bpftime_tls_data",".text",size=const size_of::<Local>());
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 core::arch::global_asm!(
+    ".globl _bpftime_local",
     "_bpftime_local:",
     "adrp x0, _bpftime_tls@TLVPPAGE",
     "ldr x0, [x0, _bpftime_tls@TLVPPAGEOFF]",
@@ -44,6 +45,7 @@ core::arch::global_asm!(
 );
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 core::arch::global_asm!(
+    ".globl _bpftime_local",
     "_bpftime_local:",
     "mov rdi, [rip+_bpftime_tls@TLVP]",
     "jmp [rdi]"

@@ -40,19 +40,9 @@ set(TEST_SOURCES
     ../../tools/fuzz/map_ops_fuzzer.cpp
 
     test_handler_manager_bounds.cpp
-    test_probe.cpp
+    helpers/native.cpp
     test_cpu_execution.cpp
-    test_get_current_pid_tgid.cpp
-    test_get_current_cgroup_id.cpp
-    test_prandom_u32.cpp
-    test_trace_printk.cpp
-    test_get_stack.cpp
     test_shm_allocation_failure.cpp
-    test_atomic_pid_set.cpp
-    test_ringbuf_tail_wrap.cpp
-    test_unregistered_helper.cpp
-    test_xdp_adjust_head.cpp
-    test_robust_shm_mutex.cpp
 
 )
 option(TEST_LCOV "option for lcov" OFF)
@@ -69,8 +59,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(BPFTIME_BUILD_WITH_LIBBPF)
         target_link_libraries(bpftime_runtime_tests PRIVATE bpftime_kernel_user_map_impl)
     endif()
-    target_sources(bpftime_runtime_tests PRIVATE
-        test_get_current_comm.cpp)
     target_link_options(bpftime_runtime_tests PRIVATE
         # Runtime unit tests require BPFTIME_BUILD_WITH_LIBBPF.
         -Wl,--wrap=btf__parse_raw
@@ -135,4 +123,10 @@ endif()
 
 target_include_directories(bpftime_runtime_tests PRIVATE ${BPFTIME_RUNTIME_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS} ${Catch2_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/../../syscall-server")
 add_test(NAME bpftime_runtime_tests COMMAND bpftime_runtime_tests)
+if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME bpftime_runtime_rust_tests
+        COMMAND ${CARGO_EXECUTABLE} test --offline
+            --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml
+            --target-dir ${RUST_RS_TARGET_DIR})
+endif()
 

@@ -98,6 +98,7 @@ jobs:
       - name: Test runtime and tail calls
         run: |
           ./build/agent/bpftime_agent_tests "[process_filter]"
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$'
           ./build/runtime/unit-test/bpftime_runtime_tests -# --durations yes
           ./build/attach/base_attach_impl/test/bpftime_tailcall_tests -# --durations yes \
             "~[#test_user_to_kernel_tailcall]"
