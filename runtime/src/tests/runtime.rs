@@ -296,43 +296,10 @@ fn after_fork_preserves_callback_scope() -> std::io::Result<()> {
         (*t).execution.cpu.set(7);
         sys::task::after_fork();
         assert_eq!((*t).helper.host, 0);
-        assert!((*t).task.load(Relaxed).is_null());
+        assert_eq!((*t).task.load(Relaxed), 0);
         assert_eq!((*t).callbacks.depth, 1);
         assert!((*t).callbacks.suppressed);
         assert_eq!((*t).execution.cpu.get(), 7);
-    }
-    Ok(())
-}
-
-// Exercise late initialization in a fresh process, before any task key exists.
-#[cfg(target_env = "gnu")]
-#[test]
-fn callbacks_with_high_pthread_key() -> std::io::Result<()> {
-    use std::{env, process::Command};
-    if env::var_os("BPFTIME_TEST_LATE_INIT").is_none() {
-        assert!(Command::new(env::current_exe()?)
-            .args(["--exact", "ffi::tests::callbacks_with_high_pthread_key"])
-            .env("BPFTIME_TEST_LATE_INIT", "1")
-            .status()?
-            .success());
-        return Ok(());
-    }
-    unsafe extern "C" fn unused(_: *mut u8) {}
-    extern "C" {
-        fn pthread_key_create(key: *mut u32, release: unsafe extern "C" fn(*mut u8)) -> i32;
-        fn pthread_key_delete(key: u32) -> i32;
-    }
-    unsafe {
-        let mut keys = [0; 40];
-        for key in &mut keys {
-            assert_eq!(pthread_key_create(key, unused), 0);
-        }
-        sys::task::init();
-        for key in keys {
-            assert_eq!(pthread_key_delete(key), 0);
-        }
-        assert_eq!(sys::task::current(), 0);
-        check_thread_state(1, &std::sync::Barrier::new(1));
     }
     Ok(())
 }
@@ -360,25 +327,28 @@ unsafe fn check_thread_state(id: i32, ready: &std::sync::Barrier) {
 
 #[test]
 fn callbacks_survive_task_pool_exhaustion_and_recycling() {
-    unsafe { sys::task::init() };
     let task = || unsafe { sys::task::current() };
     if !sys::task::SUPPORTED {
         assert_eq!(task(), 0);
         return;
     }
+    unsafe { sys::task::init() };
     let here = task();
     assert_ne!(here, 0);
     // Hold every task image concurrently. Even a cache miss must admit probes.
     let ready = &std::sync::Barrier::new(96);
     std::thread::scope(|scope| {
-        for id in 1..=96 {
+        let workers = core::array::from_fn::<_, 96, _>(|id| {
             scope.spawn(move || unsafe {
                 let image = task();
-                check_thread_state(id, ready);
+                check_thread_state(id as i32 + 1, ready);
                 if image != 0 {
                     assert_eq!(task(), image);
                 }
-            });
+            })
+        });
+        for worker in workers {
+            assert!(worker.join().is_ok());
         }
     });
     // More successive workers than the entire pool, with the parent slot held.

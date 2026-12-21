@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use super::helpers::local;
-use crate::ffi::{agent_config, identity};
-use core::ptr::null_mut;
+use crate::ffi::{agent_config, bpftime_config, identity};
+use core::cell::Cell;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU64,
+    AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 pub const SUPPORTED: bool = cfg!(all(
@@ -24,12 +24,34 @@ pub unsafe fn tp() -> u64 {
 // BTF offsets can reach the last word of the image. Exhaustion affects
 // only get_current_task, never callback admission or execution.
 pub const SIZE: usize = 65536;
-pub const TASK: usize = 0xffff_c0de_0000_0000;
-pub const STACK: usize = TASK + SIZE;
-const SLOTS: usize = 32;
-#[repr(align(64))]
-struct Images([[u8; SIZE]; SLOTS]);
-static mut POOL: Images = Images([[0; SIZE]; SLOTS]);
+const SLOTS: usize = u32::BITS as usize;
+#[repr(C, align(64))]
+struct TaskSlot {
+    task_image: [Cell<u8>; SIZE],
+    stack: [Cell<u8>; SIZE],
+}
+// Only the thread holding the reservation writes its image. A pointer
+// returned to a program remains valid until that thread exits.
+unsafe impl Sync for TaskSlot {}
+static POOL: [TaskSlot; SLOTS] = [const {
+    TaskSlot {
+        task_image: [const { Cell::new(0) }; SIZE],
+        stack: [const { Cell::new(0) }; SIZE],
+    }
+}; SLOTS];
+impl TaskSlot {
+    fn put<const N: usize>(&self, offset: usize, bytes: [u8; N]) {
+        if let Some(field) = self
+            .task_image
+            .get(offset..)
+            .and_then(|s| s.first_chunk::<N>())
+        {
+            for (dst, byte) in field.iter().zip(bytes) {
+                dst.set(byte);
+            }
+        }
+    }
+}
 // C layout in attach_callback.h. Pointers are owned by the active callback.
 #[repr(C)]
 pub struct Callbacks {
@@ -44,21 +66,21 @@ pub struct Callbacks {
     pub cpu_context: *mut (),
     pub next_callback: *mut (),
 }
-static USED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+// One bit per slot. A full pool needs only a load, even on repeated misses.
+static USED: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "macos")]
 type Key = usize;
 #[cfg(target_os = "linux")]
 type Key = u32;
-static KEY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static KEY: AtomicUsize = AtomicUsize::new(usize::MAX);
 extern "C" {
     fn pthread_key_delete(key: Key) -> i32;
     fn pthread_key_create(key: *mut Key, release: unsafe extern "C" fn(*mut u8)) -> i32;
     fn pthread_setspecific(key: Key, p: *mut u8) -> i32;
 }
-unsafe extern "C" fn release(raw: *mut u8) {
-    (*local()).task.store(null_mut(), Release);
-    let i = raw.offset_from((&raw mut POOL.0).cast()) as usize / SIZE;
-    USED.get_unchecked(i).store(false, Release)
+unsafe extern "C" fn release(bit: *mut u8) {
+    (*local()).task.store(0, Release);
+    USED.fetch_and(!(bit.addr() as u32), Release);
 }
 pub unsafe fn init() {
     let mut key = 0;
@@ -74,124 +96,97 @@ pub unsafe fn init() {
     }
 }
 pub unsafe fn after_fork() {
-    let key = KEY.load(Acquire);
     let t = local();
-    if key != usize::MAX && !(*t).task.load(Acquire).is_null() {
-        pthread_setspecific(key as Key, null_mut());
+    let key = KEY.load(Acquire);
+    if key != usize::MAX {
+        pthread_setspecific(key as Key, core::ptr::null_mut());
     }
     (&raw mut (*t).helper).write_bytes(0, 1);
-    (*t).task.store(null_mut(), Release);
-    let _ = LAYOUT.compare_exchange(1, 0, Relaxed, Relaxed);
-    for used in &USED {
-        used.store(false, Relaxed)
-    }
+    (*t).task.store(0, Release);
+    USED.store(0, Relaxed);
 }
+
 #[cold]
-unsafe fn claim(slot: &AtomicPtr<u8>) -> *mut u8 {
+unsafe fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
+    let mut free = !USED.load(Relaxed);
     let key = KEY.load(Acquire);
-    return_if!(key == usize::MAX, null_mut());
-    for (i, used) in USED.iter().enumerate() {
-        if used.load(Relaxed) || used.swap(true, Acquire) {
+    return_if!(free == 0 || key == usize::MAX, None);
+    // A signal interrupting initialization must not publish a second slot.
+    index
+        .compare_exchange(0, usize::MAX, Acquire, Relaxed)
+        .ok()?;
+    while free != 0 {
+        let i = free.trailing_zeros() as usize;
+        let Some(slot) = POOL.get(i) else { break };
+        let bit = 1u32 << i;
+        free &= !bit;
+        if USED.fetch_or(bit, Acquire) & bit != 0 {
             continue;
         }
-        let p = (&raw mut POOL.0).cast::<u8>().add(i * SIZE);
-        p.write_bytes(0, SIZE);
-        // A signal may already have installed a slot while we were claiming.
-        if let Err(old) = slot.compare_exchange(null_mut(), p, Release, Acquire) {
-            used.store(false, Release);
-            return old;
+        // The destructor needs only the reserved bit, never an allocated record.
+        if pthread_setspecific(key as Key, core::ptr::without_provenance_mut(bit as usize)) != 0 {
+            USED.fetch_and(!bit, Release);
+            break;
         }
-        return_if!(pthread_setspecific(key as Key, p) == 0, p);
-        release(p);
-        break;
-    }
-    slot.load(Acquire)
-}
-// Resolve optional BTF at registration, never inside the task helper.
-// Unregistered and racing callers see the conservative layout.
-// Four 16-bit offsets. The stack field reserves 0 and 1 for cold/busy.
-const DEFAULT_STACK_OFFSET: usize = 4096;
-static LAYOUT: AtomicU64 = AtomicU64::new(0);
-pub fn prepare() {
-    if SUPPORTED && LAYOUT.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
-        let (mut stack, mut tp, mut pid, mut tgid) = (-1, -1, -1, -1);
-        unsafe {
-            crate::ffi::kernel_layout(&mut stack, &mut tp, &mut pid, &mut tgid);
+        for byte in slot.task_image.iter().chain(&slot.stack) {
+            byte.set(0);
         }
-        let field = |v: i64| u16::try_from(v).map_or(0, |n| n.saturating_add(1) as u64);
-        let stack = if (0..=SIZE as i64 - 8).contains(&stack) {
-            stack as u64
-        } else {
-            DEFAULT_STACK_OFFSET as u64
-        };
-        LAYOUT.store(
-            (field(tgid) << 48) | (field(pid) << 32) | (field(tp) << 16) | (stack + 2),
-            Release,
-        );
+        index.store(i + 1, Release);
+        return Some(slot);
     }
+    index.store(0, Release);
+    None
 }
-fn stack_offset(layout: u64) -> usize {
-    ((layout & 65535) as usize)
-        .checked_sub(2)
-        .unwrap_or(DEFAULT_STACK_OFFSET)
-}
-fn offset(layout: u64) -> i64 {
-    let cfg = unsafe { &*agent_config() };
-    match (layout >> 16) & 65535 {
-        _ if !SUPPORTED => -1,
-        _ if cfg.has_system_analysis_tpbase_offset
-            && cfg.system_analysis_tpbase_offset <= SIZE as u64 - 8 =>
-        {
-            cfg.system_analysis_tpbase_offset as i64
-        }
-        0 if cfg!(target_arch = "x86_64") => 0x14d0,
-        0 => 0x8c0,
-        n => n as i64 - 1,
+// One atomic snapshot of the four byte offsets shared by the server.
+unsafe fn offsets() -> [usize; 4] {
+    let word = super::load64(&raw const (*bpftime_config()).task_offsets);
+    let mut fields = [0, 16, 32, 48].map(|shift| (word >> shift) as u16 as usize);
+    let cfg = &*agent_config();
+    if cfg.has_system_analysis_tpbase_offset
+        && cfg.system_analysis_tpbase_offset <= (SIZE - 8) as u64
+    {
+        fields[1] = cfg.system_analysis_tpbase_offset as usize;
     }
+    fields
 }
 pub fn tp_offset() -> i64 {
-    offset(LAYOUT.load(Acquire))
+    return_if!(!SUPPORTED, -1);
+    unsafe { offsets()[1] as i64 }
 }
 #[cfg(target_os = "linux")]
-pub unsafe fn contains(src: usize, n: usize) -> bool {
-    let p = (*local()).task.load(Acquire);
-    !p.is_null() && crate::prog::helpers::contains(p as usize, SIZE, src, n)
+pub fn contains(src: usize, n: usize) -> bool {
+    crate::prog::helpers::contains(
+        (&raw const POOL) as usize,
+        size_of::<[TaskSlot; SLOTS]>(),
+        src,
+        n,
+    )
 }
 pub unsafe fn current() -> u64 {
     return_if!(!SUPPORTED, 0);
     let t = local();
-    let slot = &(*t).task;
-    let mut p = slot.load(Acquire);
-    if p.is_null() {
-        p = claim(slot);
-        return_if!(p.is_null(), 0);
-    }
-    let layout = LAYOUT.load(Acquire);
-    let off = offset(layout) as usize;
-    let stack = stack_offset(layout);
+    let index = &(*t).task;
+    let slot = some_or_return!(
+        POOL.get(index.load(Acquire).wrapping_sub(1))
+            .or_else(|| claim(index)),
+        0
+    );
+    let [stack, off, pid, tgid] = offsets();
     if stack.abs_diff(off) >= 8 {
-        p.add(stack).cast::<usize>().write_unaligned(STACK);
+        slot.put(stack, (slot.stack.as_ptr() as usize).to_ne_bytes());
     }
-    let fields = layout >> 32;
-    if fields != 0 {
+    if pid <= SIZE - 4 && tgid <= SIZE - 4 {
         let id = identity();
-        for (pos, v) in [(fields & 65535, id), (fields >> 16, id >> 32)] {
-            if (1..=65533).contains(&pos) {
-                p.add(pos as usize - 1)
-                    .cast::<u32>()
-                    .write_unaligned(v as u32)
-            }
-        }
+        slot.put(pid, (id as u32).to_ne_bytes());
+        slot.put(tgid, ((id >> 32) as u32).to_ne_bytes());
     }
-    if off <= SIZE - 8 {
-        p.add(off).cast::<u64>().write_unaligned(
-            (*t).helper
-                .sample
-                .as_ref()
-                .map_or_else(|| tp(), |s| s.fsbase),
-        );
-    }
-    p as u64
+    let base = (*t)
+        .helper
+        .sample
+        .as_ref()
+        .map_or_else(|| tp(), |s| s.fsbase);
+    slot.put(off, base.to_ne_bytes());
+    slot.task_image.as_ptr() as u64
 }
 #[no_mangle]
 pub(crate) unsafe extern "C" fn bpftime_callback_state() -> *mut Callbacks {

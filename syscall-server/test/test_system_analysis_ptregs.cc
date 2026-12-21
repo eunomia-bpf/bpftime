@@ -15,6 +15,7 @@
 #if defined(__linux__)
 #include "bpftime_shm.h"
 #include "syscall_context.hh"
+#include "shm_allocation_test_paths.hpp"
 #include "test_fixtures.hh"
 #include <cstdint>
 #include <cstdlib>
@@ -212,4 +213,39 @@ TEST_CASE("system_analysis lookup honors an explicit pt_regs offset",
 	REQUIRE(result.error == 0);
 	REQUIRE(result.address == STACK_BASE + 8192);
 }
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("Server publishes task offsets to a separate runtime", "[task-shm]")
+{
+	clear_analysis_env();
+	scoped_test_shm fixture("bpftime-task");
+	auto pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		setenv("LD_PRELOAD", BPFTIME_SYSCALL_SERVER_LIBRARY, 1);
+		execl(BPFTIME_TEST_LOADER, "loader", nullptr);
+		_exit(127);
+	}
+	int status;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(status == 0);
+	auto fields = bpftime_config()->task_offsets;
+	if ((fields >> 32) == UINT32_MAX)
+		SKIP("No host task layout available");
+	auto task = bpftime_get_current_task(0, 0, 0, 0, 0);
+	REQUIRE(task != 0);
+	auto read = [&](int shift, size_t width = 8) {
+		uint64_t value = 0;
+		REQUIRE(bpftime_probe_read((uintptr_t)&value, width,
+				task + uint16_t(fields >> shift), 0, 0) == 0);
+		return value;
+	};
+	REQUIRE(read(32, 4) == syscall(SYS_gettid));
+	REQUIRE(read(48, 4) == getpid());
+	REQUIRE(read(16) == (uintptr_t)__builtin_thread_pointer());
+	auto stack = read(0);
+	REQUIRE(stack != 0);
+	REQUIRE(*reinterpret_cast<uint64_t *>(stack + 4096) == 0);
+}
+#endif
 #endif

@@ -44,7 +44,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_dependencies(bpftime_runtime_tests bpftime_map_tests)
     endif()
     target_link_options(bpftime_runtime_tests PRIVATE
-        -Wl,--wrap=btf__parse_raw
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
 endif()
 

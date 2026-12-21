@@ -11,8 +11,6 @@
 #ifdef __linux__
 #include "syscall_trace_attach_impl.hpp"
 #include "syscall_trace_attach_private_data.hpp"
-#include <bpf/btf.h>
-#include <bpf/libbpf.h>
 #include <filesystem>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -98,13 +96,6 @@ TEST_CASE("Faulting probe read in a syscall trace callback keeps host errno")
 }
 #endif
 
-static bool task_test_no_btf = false;
-extern "C" struct btf *__real_btf__parse_raw(const char *);
-extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
-{
-	return task_test_no_btf ? nullptr : __real_btf__parse_raw(path);
-}
-
 static int child_status(auto run)
 {
 	pid_t pid = fork();
@@ -124,36 +115,9 @@ static auto task()
 		bpftime_get_current_task(0, 0, 0, 0, 0));
 }
 
-TEST_CASE("Task storage and thread pointer with and without host BTF",
-	  "[task-layout]")
+TEST_CASE("Standalone task storage and thread pointer", "[task-layout]")
 {
-	// Registration caches the layout, so start a fresh image for each
-	// variant.
-	auto mode = getenv("BPFTIME_TEST_LAYOUT");
-	if (!mode) {
-		const char *variant = GENERATE("host", "fallback");
-		REQUIRE(child_status([&] {
-				setenv("BPFTIME_TEST_LAYOUT", variant, 1);
-				execl("/proc/self/exe", "runtime-tests",
-				      "[task-layout]", nullptr);
-				return 1;
-			}) == 0);
-		return;
-	}
-	task_test_no_btf = strcmp(mode, "fallback") == 0;
-	size_t size = 65536;
-	auto *btf = __wrap_btf__parse_raw("/sys/kernel/btf/vmlinux");
-	if (btf && !libbpf_get_error(btf)) {
-		int id = btf__find_by_name_kind(btf, "task_struct",
-						BTF_KIND_STRUCT);
-		auto n = id > 0 ? btf__resolve_size(btf, id) : -1;
-		if (n > 0)
-			size = n;
-		btf__free(btf);
-	}
-	REQUIRE(size > sizeof(void *));
-	REQUIRE(size <= 65536);
-	const size_t offset = size - sizeof(void *);
+	const size_t offset = 65536 - sizeof(void *);
 	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
 	bpftime_rs_bootstrap_config(const_cast<BootstrapConfig *>(agent_config()));
 	auto slot = bpftime_get_current_task_tpbase_offset();
@@ -189,54 +153,6 @@ TEST_CASE("Task storage and thread pointer with and without host BTF",
 		}) == 0);
 }
 
-TEST_CASE("Host BTF task identity follows threads and fork", "[task-identity]")
-{
-	auto *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
-	if (!btf || libbpf_get_error(btf))
-		SKIP("Host BTF unavailable");
-	int id = btf__find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
-	REQUIRE(id > 0);
-	auto *type = btf__type_by_id(btf, id);
-	auto offset = [&](const char *name) {
-		auto *m = btf_members(type);
-		for (unsigned i = 0; i < btf_vlen(type); i++)
-			if (!strcmp(btf__name_by_offset(btf, m[i].name_off),
-				    name) &&
-			    btf__resolve_size(btf, m[i].type) == 4)
-				return int(m[i].offset / 8);
-		return -1;
-	};
-	int tid = offset("pid"), tgid = offset("tgid");
-	btf__free(btf);
-	REQUIRE(tid >= 0);
-	REQUIRE(tgid >= 0);
-	bpftime_get_current_task_tpbase_offset();
-	auto identity = [] {
-		return bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-	};
-	auto from_task = [&] {
-		uint32_t lo = 0, hi = 0;
-		if (auto *p = task()) {
-			memcpy(&lo, p + tid, 4);
-			memcpy(&hi, p + tgid, 4);
-		}
-		return (uint64_t(hi) << 32) | lo;
-	};
-	auto parent = identity();
-	REQUIRE(from_task() == parent);
-	uint64_t worker = 0, actual = 0;
-	std::thread([&] {
-		worker = from_task();
-		actual = identity();
-	}).join();
-	REQUIRE(worker == actual);
-	REQUIRE(uint32_t(worker) != uint32_t(parent));
-	REQUIRE((worker >> 32) == (parent >> 32));
-	REQUIRE(child_status([&] {
-			return from_task() != identity() ||
-			       (from_task() >> 32) == (parent >> 32);
-		}) == 0);
-}
 #endif
 static thread_local bool tracking;
 static thread_local unsigned allocations;

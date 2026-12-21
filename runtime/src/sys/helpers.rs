@@ -3,16 +3,16 @@ use super::{platform, task::Callbacks};
 use crate::ffi::HelperTls;
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
-use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::AtomicUsize;
 
-// Always available, including in a signal or before the task key exists.
-// Only the optional 64 KiB image needs a reservation in .bss.
+// Always available, including in a signal or when the task pool is full.
+// Only the task and stack pair needs a reservation in .bss.
 #[repr(C)]
 pub struct PerThread {
     pub helper: HelperTls,
     pub execution: platform::Tls,
     pub callbacks: Callbacks,
-    pub task: AtomicPtr<u8>,
+    pub task: AtomicUsize,
 }
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(
@@ -172,7 +172,7 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
     #[cfg(target_os = "linux")]
     {
         let pid = if pid == 0 {
-            crate::ffi::procfs::probe_pid()
+            (crate::ffi::local_identity() >> 32) as i32
         } else {
             pid
         };
