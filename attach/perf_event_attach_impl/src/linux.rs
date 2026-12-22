@@ -7,7 +7,7 @@ use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
     ptr::null,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*},
 };
 use os::*;
 use sample::*;
@@ -16,23 +16,28 @@ use tls::Tls;
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
 type Name = *const c_char;
+type Comm = [c_char; 16];
 use bpftime_runtime::*;
 extern "C" {
     fn getpagesize() -> i32;
     fn getenv(name: *const c_char) -> *const c_char;
 }
-unsafe fn env(name: &CStr, default: u64) -> u64 {
-    let p = getenv(name.as_ptr());
+fn env(name: &CStr, default: u64) -> u64 {
+    let p = unsafe { getenv(name.as_ptr()) };
     if p.is_null() {
         return default;
     }
-    let n = number(CStr::from_ptr(p).to_bytes(), 10);
-    n.filter(|v| *v != 0).unwrap_or(default)
+    let text = unsafe { CStr::from_ptr(p) };
+    number(text.to_bytes(), 10)
+        .filter(|&v| v != 0)
+        .unwrap_or(default)
 }
-unsafe fn bpftime_perf_event_stack() -> u32 {
+#[forbid(unsafe_code)]
+fn bpftime_perf_event_stack() -> u32 {
     env(c"BPFTIME_PERF_STACK_BYTES", 8192).clamp(1024, 65528) as u32 & !7
 }
-unsafe fn bpftime_perf_event_pages(stack: u32, page: usize) -> usize {
+#[forbid(unsafe_code)]
+fn bpftime_perf_event_pages(stack: u32, page: usize) -> usize {
     let ps = if page == 0 { 4096 } else { page };
     let n = env(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(ps) as u64);
     (n as usize)
@@ -40,20 +45,22 @@ unsafe fn bpftime_perf_event_pages(stack: u32, page: usize) -> usize {
         .min(1024)
         .next_power_of_two()
 }
-fn comm_ptr(name: &[c_char; 16]) -> Name {
+#[forbid(unsafe_code)]
+fn comm_ptr(name: &Comm) -> Name {
     match name[0] {
         0 => null(),
         _ => name.as_ptr(),
     }
 }
-unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, len: usize) {
+unsafe fn exec<T>(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
     let tls = helper_tls();
     if tls.is_null() {
         return;
     }
     let slot = &raw mut (*tls).sample;
     let old = slot.replace(sample);
-    bpftime_exec_sample(ctx.cast(), fd, ticket, data.cast(), len);
+    let len = size_of_val(data);
+    bpftime_exec_sample(ctx.cast(), fd, ticket, data.as_mut_ptr().cast(), len);
     slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr) -> usize {
@@ -85,8 +92,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                     let depth = &raw mut (*tls).depth;
                     let prev = depth.replace(s.tail_call_depth.into());
                     let vcpu = ring.real_ncpu as i32 + i;
-                    let cpu = if s.tail_call_depth > 0 { vcpu } else { -1 };
-                    let saved = override_vcpu(cpu);
+                    let saved = override_vcpu(if s.tail_call_depth > 0 { vcpu } else { -1 });
                     let sample = PerfSample {
                         pid: s.pid,
                         tid: s.tid,
@@ -103,14 +109,8 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                         attach_cookie: s.attach_cookie,
                         func_ip: s.func_ip,
                     };
-                    exec(
-                        ctx,
-                        s.target_prog_fd,
-                        s.target_ticket,
-                        &sample,
-                        data.as_mut_ptr(),
-                        n,
-                    );
+                    let ticket = s.target_ticket;
+                    exec(ctx, s.target_prog_fd, ticket, &sample, &mut data[..n]);
                     depth.write(prev);
                     restore_vcpu(saved);
                 }
@@ -188,11 +188,12 @@ pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
     }
 }
 impl Sampler {
-    unsafe fn with<T: Default>(s: *const Self, f: impl FnOnce(&mut State) -> T) -> T {
-        let Some(s) = s.as_ref().filter(|s| !s.busy.swap(true, Acquire)) else {
+    fn with<T: Default>(s: Option<&Self>, f: impl FnOnce(&mut State) -> T) -> T {
+        let Some(s) = s.filter(|s| !s.busy.swap(true, Acquire)) else {
             return T::default();
         };
-        let result = f(&mut *s.state.get());
+        // Only the thread that acquired busy may borrow the state.
+        let result = f(unsafe { &mut *s.state.get() });
         s.busy.store(false, Release);
         result
     }
@@ -200,34 +201,50 @@ impl Sampler {
 /// # Safety
 /// The sampler must be null or live throughout the call.
 pub unsafe fn bpftime_perf_event_count(s: *const Sampler, idle: bool) -> usize {
+    let s = s.as_ref();
     Sampler::with(s, |v| if idle { v.activity.len } else { v.entries.len })
 }
 /// # Safety
 /// The sampler must be null or live throughout the call.
 pub unsafe fn bpftime_perf_event_tls(s: *mut Sampler, pid: i32, tid: i32) -> u64 {
-    Sampler::with(s, |v| v.tls.resolve(pid, tid))
+    Sampler::with(s.as_ref(), |v| v.tls.resolve(pid, tid))
 }
 /// # Safety
 /// Keep the sampler and the attachment context live during dispatch.
 pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
-    Sampler::with(s, |v| {
+    Sampler::with(s.as_ref(), |v| {
         let count = drain_async(ctx);
-        if !only_async {
-            v.poll(ctx)
+        if only_async {
+            return count;
         }
-        count
-    })
-}
-
-impl State {
-    unsafe fn poll(&mut self, ctx: Ptr) {
-        self.drain(ctx);
+        let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {
+            let Task { pid, tid, spec, .. } = task;
+            let mut data = registers(regs, if spec.freq { 0 } else { spec.rate });
+            let sample = PerfSample {
+                pid,
+                tid,
+                fsbase: tls.resolve(pid, tid),
+                stack_rsp: regs[SP] as usize,
+                stack_data: match stack {
+                    [] => null(),
+                    _ => stack.as_ptr(),
+                },
+                stack_len: stack.len(),
+                comm: comm_ptr(name),
+                ktime_ns: time,
+                has_cookie: false,
+                attach_cookie: 0,
+                func_ip: 0,
+            };
+            exec(ctx, spec.prog, 0, &sample, &mut data);
+        };
+        v.drain(emit);
         let now = clock(1);
-        if now.wrapping_sub(self.last) < 5_000_000 {
-            return;
+        if now.wrapping_sub(v.last) < 5_000_000 {
+            return count;
         }
-        self.last = now;
-        self.specs.len = 0;
+        v.last = now;
+        v.specs.len = 0;
         let mut i = bpftime_next_live(0);
         while i >= 0 {
             let link = bpftime_handler(i, 2).as_ref();
@@ -244,8 +261,8 @@ impl State {
             };
             let same =
                 |s: &Spec| s.prog == l.ty && s.config == sw.config && s.target == sw.target_pid;
-            if matches!(sw.config, 0 | 1) && !self.specs.iter().any(same) {
-                self.specs.push(Spec {
+            if matches!(sw.config, 0 | 1) && !v.specs.iter().any(same) {
+                v.specs.push(Spec {
                     prog: l.ty,
                     config: sw.config,
                     target: sw.target_pid,
@@ -254,25 +271,26 @@ impl State {
                 });
             }
         }
-        if self.specs.len == 0 {
-            if self.entries.len + self.wall.len != 0 {
-                for e in self.entries.iter() {
+        if v.specs.len == 0 {
+            if v.entries.len + v.wall.len != 0 {
+                for e in v.entries.iter() {
                     e.close()
                 }
-                (self.entries.len, self.wall.len, self.activity.len) = (0, 0, 0);
-                (self.tls.cache.len, self.tls.scans.len) = (0, 0);
-                (self.cursor, self.wall_cursor, self.reconciled) = (0, 0, 0);
+                (v.entries.len, v.wall.len, v.activity.len) = (0, 0, 0);
+                (v.tls.cache.len, v.tls.scans.len) = (0, 0);
+                (v.cursor, v.wall_cursor, v.reconciled) = (0, 0, 0);
             }
-            return;
+            return count;
         }
-        if self.reconciled == 0 || now.wrapping_sub(self.reconciled) >= SECOND / 2 {
-            self.reconciled = now;
+        if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
+            v.reconciled = now;
             bpftime_ctx_run(ctx.cast(), 2, -1);
-            self.reconcile(now);
+            v.reconcile(now, || pid_slots(false));
         }
-        self.drain(ctx);
-        self.sample_wall(ctx);
-    }
+        v.drain(emit);
+        v.sample_wall(emit);
+        count
+    })
 }
 
 #[cfg(test)]
@@ -293,31 +311,29 @@ mod tests {
         let pages = "BPFTIME_PERF_RING_PAGES";
         env::remove_var(stack);
         env::remove_var(pages);
-        unsafe {
-            assert_eq!(bpftime_perf_event_stack(), 8192);
-            for (bytes, page, n) in [
-                (8192, 4096, 16),
-                (8192, 65536, 1),
-                (65528, 65536, 4),
-                (32768, 4096, 32),
-                (65528, 4096, 64),
-            ] {
-                assert_eq!(bpftime_perf_event_pages(bytes, page), n);
-            }
-            for (s, n) in [
-                ("24581", 24576),
-                ("128", 1024),
-                ("999999", 65528),
-                ("invalid", 8192),
-                (" -1", 8192),
-            ] {
-                env::set_var(stack, s);
-                assert_eq!(bpftime_perf_event_stack(), n);
-            }
-            for (s, n) in [("20", 32), ("999999", 1024), ("bogus", 16)] {
-                env::set_var(pages, s);
-                assert_eq!(bpftime_perf_event_pages(8192, 4096), n);
-            }
+        assert_eq!(bpftime_perf_event_stack(), 8192);
+        for (bytes, page, n) in [
+            (8192, 4096, 16),
+            (8192, 65536, 1),
+            (65528, 65536, 4),
+            (32768, 4096, 32),
+            (65528, 4096, 64),
+        ] {
+            assert_eq!(bpftime_perf_event_pages(bytes, page), n);
+        }
+        for (s, n) in [
+            ("24581", 24576),
+            ("128", 1024),
+            ("999999", 65528),
+            ("invalid", 8192),
+            (" -1", 8192),
+        ] {
+            env::set_var(stack, s);
+            assert_eq!(bpftime_perf_event_stack(), n);
+        }
+        for (s, n) in [("20", 32), ("999999", 1024), ("bogus", 16)] {
+            env::set_var(pages, s);
+            assert_eq!(bpftime_perf_event_pages(8192, 4096), n);
         }
         env::remove_var(stack);
         env::remove_var(pages);

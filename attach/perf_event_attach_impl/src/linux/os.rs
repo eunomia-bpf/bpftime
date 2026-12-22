@@ -11,8 +11,8 @@ pub(super) unsafe fn unmap<T>(p: *mut T, len: usize) {
         linux!(11, 215, p, len, 0, 0, 0, 0);
     }
 }
-pub(super) unsafe fn close(fd: isize) {
-    linux!(3, 57, fd, 0, 0, 0, 0, 0);
+pub(super) fn close(fd: isize) {
+    unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
 }
 
 // Private collector tables retain capacity between scans. Mapping failure
@@ -56,12 +56,17 @@ impl<T: Copy> Table<T> {
         self.len += 1;
         self.last_mut()
     }
+    pub fn find_or_push(&mut self, matches: impl Fn(&T) -> bool, value: T) -> Option<&mut T> {
+        match self.iter().position(matches) {
+            Some(i) => self.get_mut(i),
+            None => self.push(value),
+        }
+    }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut n = 0;
         for i in 0..self.len {
             if let Some(item) = self.get(i).copied().filter(&mut keep) {
-                let Some(dst) = self.get_mut(n) else { break };
-                *dst = item;
+                self[n] = item;
                 n += 1;
             }
         }
@@ -69,14 +74,16 @@ impl<T: Copy> Table<T> {
     }
 }
 
-pub(super) fn number(s: &[u8], base: u64) -> Option<u64> {
+#[forbid(unsafe_code)]
+pub(super) fn number(s: &[u8], base: u32) -> Option<u64> {
     s.first()?;
     s.iter().try_fold(0u64, |v, &b| {
-        v.checked_mul(base)?
-            .checked_add((b as char).to_digit(base as u32)? as u64)
+        v.checked_mul(base as u64)?
+            .checked_add((b as char).to_digit(base)? as u64)
     })
 }
 
+#[forbid(unsafe_code)]
 pub(super) fn ticks(s: &[u8]) -> Option<u64> {
     let mut fields = s
         .get(s.iter().rposition(|&b| b == b')')? + 1..)?
@@ -103,7 +110,7 @@ fn path(pid: i32, tid: i32, file: &CStr) -> [c_char; 64] {
 pub(super) struct File(isize);
 impl Drop for File {
     fn drop(&mut self) {
-        unsafe { close(self.0) }
+        close(self.0)
     }
 }
 impl File {
