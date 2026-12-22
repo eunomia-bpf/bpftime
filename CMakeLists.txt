@@ -207,7 +207,11 @@ add_subdirectory(vm)
 
 add_subdirectory(attach)
 
+# Native consumers need staticlib-only LTO to discard the panic handler.
+set(saved_cargo_build ${cargo_build})
+set(cargo_build ${CARGO_EXECUTABLE} rustc ${cargo_options} --release --crate-type staticlib -p)
 add_subdirectory(runtime)
+set(cargo_build ${saved_cargo_build})
 
 # The GPU map and CUDA attach sources live under attach/nv_attach_impl.
 # Linking that backend pulls in its CUDA includes/libraries transitively and,
@@ -290,23 +294,18 @@ if(${BPFTIME_BUILD_STATIC_LIB})
     bpftime_add_static_lib_component_command(bpftime_syscall_trace_attach_impl)
   endif()
 
-  get_directory_property(runtime_archive DIRECTORY runtime DEFINITION RUST_RS_ARCHIVE)
+  # The JSON archive already contains the runtime.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Pull the single release codegen unit and
-    # its dependencies without repacking unrelated compiler builtins.
     list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
       COMMAND ${CMAKE_COMMAND} -E make_directory objs/runtime
-      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive}
-      # Pull only the JSON entry points and their native dependencies.
-      COMMAND ${CMAKE_LINKER} -r -u bpftime_export_global_shm_to_json
+      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -u bpftime_export_global_shm_to_json
         -u bpftime_import_global_shm_from_json -u bpftime_import_shm_handler_from_json
         -o objs/runtime/shm_json.o $<TARGET_FILE:bpftime_shm_json>)
     list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_shm_json)
   else()
-    bpftime_add_libs_component_command(${runtime_archive})
     bpftime_add_static_lib_component_command(bpftime_shm_json)
   endif()
-  list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs ${runtime_archive})
+  list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs)
   if(TARGET bpftime_kernel_user_map_impl)
     bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
   endif()

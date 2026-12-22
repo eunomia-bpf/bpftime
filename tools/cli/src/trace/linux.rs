@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs as rt;
 use std::{os::unix::fs::chown, time::Duration};
 
 fn shm_name() -> OsString {
@@ -20,9 +21,6 @@ unsafe extern "C" {
     safe fn geteuid() -> u32;
     fn mkdtemp(template: *mut c_char) -> *mut c_char;
     fn umask(mode: u32) -> u32;
-    fn bpftime_pid_slots(server: bool) -> *const [AtomicI32; 1024];
-    fn bpftime_rs_lifecycle_lock(name: *const c_char, reader: bool) -> i32;
-    fn bpftime_rs_lifecycle_unlock(fd: i32);
 }
 
 pub(super) fn ipc_socket() -> io::Result<UnixStream> {
@@ -99,32 +97,17 @@ fn owner(pid: i32, cmd: &mut Command) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
-fn ready() -> bool {
-    let name = CString::new(shm_name().into_vec()).unwrap();
-    unsafe {
-        let fd = bpftime_rs_lifecycle_lock(name.as_ptr(), true);
-        if fd >= 0 {
-            bpftime_rs_lifecycle_unlock(fd);
-        }
-        fd >= 0
-    }
-}
-
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Relaxed)
 }
 
 pub fn detach_all() -> i32 {
-    let Some(slots) = (unsafe { bpftime_pid_slots(false).as_ref() }) else {
+    let Some(pids) = (unsafe { rt::pids(false) }) else {
         return 1;
     };
     // Snapshot the runtime's client table before sending any requests.
-    let pids: Vec<_> = slots
-        .iter()
-        .map(|slot| slot.load(Acquire))
-        .filter(|&pid| pid > 0)
-        .collect();
+    let pids: Vec<_> = pids.collect();
     if pids.is_empty() {
         log!("info", "No attached process found.")
     }
@@ -139,7 +122,7 @@ pub fn follow(pid: i32, agent: &Path, mut child: Child, dir: Option<Directory>) 
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
     handle(&[INT, TERM], interrupt);
     for _ in 0..60 {
-        if !running() || shm_path().exists() && ready() {
+        if !running() || shm_path().exists() && rt::lifecycle_ready(shm_name().as_bytes()) {
             break;
         }
         sleep(50);

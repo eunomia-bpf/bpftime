@@ -3,10 +3,11 @@ function(build_archive name)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/${name})
   set(archive ${dir}/${rust_triple}/release/libbpftimetool.a)
   add_custom_command(OUTPUT ${archive}
-    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_build} bpftimetool
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+      BPFTIME_LLVM_JIT=$<BOOL:${BPFTIME_LLVM_JIT}> ${cargo_build} bpftimetool
       --no-default-features --features "$<JOIN:${ARGN},,>" --target-dir ${dir}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS Cargo.toml ${rust_workspace} ${sources} build.rs ../../runtime/src/ffi.rs ../../runtime/src/handler/table.rs
+    DEPENDS Cargo.toml ${rust_workspace} ${sources} ${runtime_sources}
     VERBATIM)
   set(${name}_archive ${archive} PARENT_SCOPE)
 endfunction()
@@ -16,9 +17,10 @@ build_archive(bpftime_tool_rs cli ${features} $<$<BOOL:${BPFTIME_ENABLE_CUDA_ATT
 set_source_files_properties(${bpftime_tool_rs_archive} PROPERTIES EXTERNAL_OBJECT TRUE)
 add_executable(bpftimetool ${bpftime_tool_rs_archive})
 set_property(TARGET bpftimetool PROPERTY LINKER_LANGUAGE CXX)
-target_link_libraries(bpftimetool PRIVATE syscall_rs runtime)
-if(BPFTIME_ENABLE_CUDA_ATTACH)
-  target_link_libraries(bpftimetool PRIVATE bpftime_nv_attach_impl)
+target_link_libraries(bpftimetool PRIVATE syscall_rs ${tool_libs})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_dependencies(bpftimetool bpftime_perf_event_attach_impl)
+  target_link_libraries(bpftimetool PRIVATE $<TARGET_FILE:bpftime_perf_event_attach_impl>)
 endif()
 if(ENABLE_EBPF_VERIFIER)
   target_link_libraries(bpftimetool PRIVATE bpftime-verifier)

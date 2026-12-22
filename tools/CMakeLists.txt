@@ -4,16 +4,15 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
   add_subdirectory(object)
 endif()
 
+# Both executables already contain the runtime. Link only its native dependencies.
+get_directory_property(runtime_sources DIRECTORY ../runtime DEFINITION RUST_RS_SOURCES)
+list(APPEND runtime_sources ${rust_root}/runtime/Cargo.toml ${rust_root}/runtime/build.rs)
+get_target_property(tool_libs runtime INTERFACE_LINK_LIBRARIES)
+list(REMOVE_ITEM tool_libs bpftime_rust_core)
+
 add_subdirectory(bpftimetool)
 if(BPFTIME_ENABLE_FRIDA OR BPFTIME_ENABLE_INLINE_HOOK)
   add_subdirectory(cli)
-endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  foreach(cli bpftimetool bpftime-cli-cpp)
-    if(TARGET ${cli})
-      target_link_libraries(${cli} PRIVATE bpftime_perf_event_attach_impl)
-    endif()
-  endforeach()
 endif()
 
 # libFuzzer harnesses live under tools/fuzz/, outside runtime/, and are only

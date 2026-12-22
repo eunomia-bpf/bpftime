@@ -7,6 +7,9 @@ publish.workspace = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frida)", "cfg(rocm)"] }
 
+[dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
 [lib]
 crate-type = ["staticlib"]
 

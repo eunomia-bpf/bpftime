@@ -8,4 +8,7 @@ build = "build.rs"
 [lib]
 name = "bpftime_runtime_rs"
 path = "src/lib.rs"
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+std = []

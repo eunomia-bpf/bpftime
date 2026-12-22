@@ -8,15 +8,8 @@ mod linux;
 use linux::*;
 
 pub fn detach() -> i32 {
-    extern "C" {
-        fn bpftime_initialize_global_shm(mode: i32);
-        fn bpftime_global_shm_is_initialized() -> bool;
-    }
-    unsafe {
-        bpftime_initialize_global_shm(1); // SHM_OPEN_ONLY
-        if !bpftime_global_shm_is_initialized() {
-            return 0;
-        }
+    if !unsafe { bpftime_runtime_rs::open(false) } {
+        return 0;
     }
     #[cfg(target_os = "linux")]
     return detach_all();

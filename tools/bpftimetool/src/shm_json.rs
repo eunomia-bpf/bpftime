@@ -2,7 +2,8 @@
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
 #![forbid(unsafe_code)]
-use crate::{abi::MapAttr, ffi, json::Json, Result};
+use crate::{ffi, json::Json, Result};
+use bpftime_runtime_rs::MapAttr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
@@ -23,10 +24,10 @@ use Definition::*;
 pub type Plan = BTreeMap<i32, Definition>;
 
 fn validate(a: MapAttr) -> Result<MapAttr> {
-    let (k, v, n) = (a.key_size, a.value_size, a.max_ents);
-    let cpus = || ffi::cpus().checked_mul(v);
+    let (k, v, n) = (a.key_size(), a.value_size(), a.max_ents());
+    let cpus = || (bpftime_runtime_rs::bpftime_possible_cpus() as u32).checked_mul(v);
     let stride = 4 + k as u64 + v as u64;
-    let valid = match a.ty {
+    let valid = match a.ty() {
         1 => k > 0 && n <= u32::MAX - 4 && (2 * n as u64).checked_mul(stride).is_some(),
         2 => k == 4 && n.checked_mul(v).is_some(),
         3 => cfg!(feature = "libbpf") && k == 4 && v == 4,
@@ -42,7 +43,7 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
         30 => k == 0,
         _ => false,
     };
-    if !valid || n == 0 || (a.ty != 27 && v == 0) {
+    if !valid || n == 0 || (a.ty() != 27 && v == 0) {
         return Err("unsupported map type or invalid dimensions".into());
     }
     Ok(a)
@@ -62,17 +63,17 @@ fn perf_type(ty: i32) -> Result<(&'static str, Option<&'static str>)> {
 macro_rules! map_fields {
     ($($key:ident),*) => {
         fn map_attr(a: &Json) -> Result<MapAttr> {
-            validate(MapAttr {
-                ty: a.num("map_type")?, max_ents: a.num("max_entries")?,
-                key_size: a.num("key_size")?, value_size: a.num("value_size")?,
-                $($key: a.optional(stringify!($key))?,)*
-                gpu_thread_count: 1024,
-            })
+            validate(MapAttr::from_fields((
+                a.num("map_type")?, a.num("max_entries")?,
+                a.num("key_size")?, a.num("value_size")?,
+                $(a.optional(stringify!($key))?,)*
+                1024,
+            )))
         }
         fn map_json(a: MapAttr) -> BTreeMap<String,Json> {
-            object![ "map_type" => a.ty, "max_entries" => a.max_ents,
-                "key_size" => a.key_size, "value_size" => a.value_size,
-                $(stringify!($key) => a.$key),* ]
+            object![ "map_type" => a.ty(), "max_entries" => a.max_ents(),
+                "key_size" => a.key_size(), "value_size" => a.value_size(),
+                $(stringify!($key) => a.$key()),* ]
         }
     };
 }
