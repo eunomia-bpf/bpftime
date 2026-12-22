@@ -12,4 +12,5 @@ crate-type = ["staticlib"]
 
 [[test]]
 name = "cli"
+path = "tests/cli_test.rs"
 harness = false

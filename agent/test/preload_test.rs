@@ -5,6 +5,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::{self, Command};
 
 #[cfg(feature = "uprobes")]
+#[path = "dlopen_test.rs"]
 mod dlopen;
 
 const PRELOAD: &str = env!("PRELOAD");

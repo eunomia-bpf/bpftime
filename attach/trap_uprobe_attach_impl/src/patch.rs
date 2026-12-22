@@ -7,6 +7,7 @@ use faults::mprotect;
 #[cfg(not(test))]
 use os::mprotect;
 #[cfg(test)]
+#[path = "../tests/unit/faults_test.rs"]
 mod faults;
 
 #[derive(Clone, Copy, PartialEq)]

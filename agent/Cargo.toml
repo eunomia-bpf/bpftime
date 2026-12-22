@@ -17,5 +17,5 @@ uprobes = ["preload"]
 
 [[test]]
 name = "preload"
-path = "test/preload.rs"
+path = "test/preload_test.rs"
 required-features = ["preload"]

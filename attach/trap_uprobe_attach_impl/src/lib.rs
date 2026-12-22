@@ -259,6 +259,7 @@ extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_v
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
+#[path = "../tests/unit/probes_test.rs"]
 mod probes;
 #[cfg(test)]
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());

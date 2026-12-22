@@ -16,5 +16,5 @@ native-tests = []
 
 [[test]]
 name = "tailcall"
-path = "tailcall.rs"
+path = "test/tailcall_test.rs"
 required-features = ["native-tests"]

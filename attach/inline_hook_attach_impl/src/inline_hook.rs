@@ -632,7 +632,7 @@ unsafe fn destroy_from_reader(owner: Addr) {
 }
 
 #[cfg(all(test, feature = "native-tests"))]
-#[path = "../live.rs"]
+#[path = "../tests/live_test.rs"]
 mod live;
 
 #[cfg(all(test, not(feature = "native-tests")))]
