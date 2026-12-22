@@ -1,4 +1,4 @@
-#include "catch2/catch_test_macros.hpp"
+#include "test.hpp"
 #include "ptxpass/core.hpp"
 #include <memory>
 #include <optional>
@@ -56,11 +56,12 @@ static const std::string KERNEL_WITH_BODY = R"(.version 7.0
 
 TEST_CASE("read_all_from_stdin reads from standard input", "[ptxpass_core]")
 {
-	SECTION("Empty input is handled")
+	// Empty input is handled
 	{
 		std::istringstream empty_input("");
-		std::cin.rdbuf(empty_input.rdbuf());
+		auto *old = std::cin.rdbuf(empty_input.rdbuf());
 		std::string result = read_all_from_stdin();
+		std::cin.rdbuf(old);
 		REQUIRE(result.empty());
 	}
 }
@@ -88,7 +89,7 @@ TEST_CASE("get_env retrieves environment variables", "[ptxpass_core]")
 
 TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
 {
-	SECTION("Valid JSON with full_ptx and to_patch_kernel")
+	// Valid JSON with full_ptx and to_patch_kernel
 	{
 		std::string json_input = R"({
   "full_ptx": ".version 7.0\n.target sm_60\n",
@@ -100,7 +101,7 @@ TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
 		REQUIRE(input->to_patch_kernel == "test_kernel");
 	}
 
-	SECTION("Invalid JSON returns false")
+	// Invalid JSON returns false
 	{
 		std::string invalid_json = "not json at all";
 		REQUIRE_FALSE(
@@ -113,7 +114,7 @@ TEST_CASE("parse_runtime_input parses JSON input", "[ptxpass_core]")
 TEST_CASE("parse_runtime_request parses full request with ebpf_instructions",
 	  "[ptxpass_core]")
 {
-	SECTION("Valid request with ebpf_instructions")
+	// Valid request with ebpf_instructions
 	{
 		std::string json_request = R"({
 			"input":{
@@ -304,7 +305,7 @@ TEST_CASE("PTX passes skip eBPF compilation for missing kernels", "[ptxpass]")
 {
 	for (const char *path :
 	     { BPFTIME_KPROBE_ENTRY_PASS, BPFTIME_KRETPROBE_PASS }) {
-		CAPTURE(path);
+		std::cerr << path << '\n';
 		int status = run_pass_in_child(
 			path, MINIMAL_PTX, "missing_kernel", { UINT64_MAX });
 		REQUIRE(WIFEXITED(status));
@@ -394,7 +395,7 @@ TEST_CASE("log_transform_stats emits stats through spdlog",
 TEST_CASE("PassConfig default includes and excludes work correctly",
 	  "[ptxpass_core][integration]")
 {
-	SECTION("kprobe_entry default config")
+	// kprobe_entry default config
 	{
 		pass_config::PassConfig cfg;
 		cfg.attach_points.includes = { "^kprobe/.*$" };
@@ -408,7 +409,7 @@ TEST_CASE("PassConfig default includes and excludes work correctly",
 		REQUIRE_FALSE(matcher.matches("kretprobe/test"));
 	}
 
-	SECTION("kretprobe default config")
+	// kretprobe default config
 	{
 		pass_config::PassConfig cfg;
 		cfg.attach_points.includes = { "^kretprobe/.*$" };
@@ -420,7 +421,7 @@ TEST_CASE("PassConfig default includes and excludes work correctly",
 		REQUIRE_FALSE(matcher.matches("kprobe/test"));
 	}
 
-	SECTION("memcapture default config")
+	// memcapture default config
 	{
 		pass_config::PassConfig cfg;
 		cfg.attach_points.includes = { "^kprobe/__memcapture$" };
@@ -442,7 +443,7 @@ TEST_CASE("End-to-end JSON workflow with empty eBPF",
   "ebpf_instructions": []
 })";
 
-	SECTION("parse_runtime_request handles minimal JSON")
+	// parse_runtime_request handles minimal JSON
 	{
 		auto request = pass_runtime_request_from_string(json_input);
 		REQUIRE(request.has_value());
@@ -452,7 +453,7 @@ TEST_CASE("End-to-end JSON workflow with empty eBPF",
 		REQUIRE(request->ebpf_instructions.empty());
 	}
 
-	SECTION("validation passes for minimal valid PTX")
+	// validation passes for minimal valid PTX
 	{
 		nlohmann::json validation = { { "require_entry", true },
 					      { "require_ret", true } };
@@ -626,14 +627,14 @@ TEST_CASE(
 		return out.find("st.u64") != std::string::npos ||
 		       out.find("st.local.u64") != std::string::npos;
 	};
-	SECTION("a program that never reads r1 gets no text stores")
+	// a program that never reads r1 gets no text stores
 	{
 		auto out = run_memcapture_pass(
 			{ 0x00000000000000b7ULL, 0x0000000000000095ULL });
 		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
 		REQUIRE_FALSE(stores_text(out));
 	}
-	SECTION("a program that reads r1 still sees the instruction text")
+	// a program that reads r1 still sees the instruction text
 	{
 		auto out = run_memcapture_pass(
 			{ 0x0000000000001071ULL, 0x0000000000000095ULL });
@@ -642,3 +643,17 @@ TEST_CASE(
 	}
 }
 #endif
+
+int main(int argc, char **argv)
+{
+	int passed = 0;
+	for (const auto &[name, run] : nv_tests) {
+		if (argc > 1 && name != argv[1])
+			continue;
+		std::cerr << name << '\n';
+		run();
+		++passed;
+	}
+	std::cerr << passed << " tests passed\n";
+	return passed ? EXIT_SUCCESS : EXIT_FAILURE;
+}

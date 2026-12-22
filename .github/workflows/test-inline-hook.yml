@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libelf-dev libncurses-dev zlib1g-dev
           git submodule update --init --depth 1 third_party/bpftime-inline-hook \
-            third_party/bpftool third_party/spdlog third_party/Catch2 third_party/ubpf vm/llvm-jit
+            third_party/bpftool third_party/spdlog third_party/ubpf vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Build and run inline probes

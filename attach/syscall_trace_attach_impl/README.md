@@ -27,38 +27,9 @@ leaves. Keep the instance alive until dispatchers have returned.
 ## How It Works
 
 1. **Syscall Mapping**: System calls are mapped from their IDs to names and tracepoints using `/sys/kernel/tracing/events/syscalls/*`
-2. **Attachment**: eBPF programs can be attached to specific syscall entry/exit points through the `syscall_trace_attach_impl` class
+2. **Attachment**: `bpftime_trace_register` registers the callbacks for attaching and detaching programs at syscall entry and exit
 3. **Dispatch**: When a syscall is intercepted, the implementation dispatches the call to the appropriate registered callbacks
 4. **Callbacks**: Registered callbacks receive context information including syscall arguments and can optionally override return values
-
-## Usage Example
-
-To attach an eBPF program to the `read` syscall entry:
-
-```cpp
-// Create the attach implementation
-syscall_trace_attach_impl attacher;
-
-// Create private data for the "read" syscall entry
-syscall_trace_attach_private_data data;
-data.initialize_from_string("..."); // Tracepoint ID string for sys_enter_read
-
-// Attach an eBPF callback
-int attach_id = attacher.create_attach_with_ebpf_callback(
-    [](const void *ctx, size_t size, uint64_t *ret) -> int {
-        // Access syscall context
-        auto &enter_ctx = *(trace_event_raw_sys_enter *)ctx;
-        // Process syscall arguments
-        // enter_ctx.args[0], enter_ctx.args[1], etc.
-        return 0;
-    },
-    data,
-    ATTACH_SYSCALL_TRACE
-);
-
-// Later, detach by ID
-attacher.detach_by_id(attach_id);
-```
 
 ## Integration with Text Segment Transformer
 
