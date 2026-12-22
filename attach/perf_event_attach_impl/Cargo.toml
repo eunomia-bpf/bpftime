@@ -1,5 +1,6 @@
 [package]
 name = "bpftime_perf_event"
+build = "../../tools/build/native_tests.rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "bpftime_attach_base"
-build = "../perf_event_attach_impl/build.rs"
+build = "../../tools/build/native_tests.rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
