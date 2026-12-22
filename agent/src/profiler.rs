@@ -14,7 +14,7 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
     }
     extern "C" fn init() -> bool {
         if state() == IDLE {
-            unsafe { start_preload() }
+            start_preload()
         }
         matches!(state(), READY | UPDATING)
     }

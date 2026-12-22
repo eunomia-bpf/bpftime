@@ -3,64 +3,60 @@ use super::*;
 
 extern "C" {
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
+    #[cfg(target_os = "linux")]
+    static program_invocation_short_name: Args;
+    #[cfg(target_os = "macos")]
+    fn getprogname() -> Args;
+}
+pub(super) fn next(symbol: &CStr) -> Ptr {
+    unsafe { dlsym(usize::MAX as Ptr, symbol.as_ptr()) }
 }
 // The Darwin initializer can run before the runtime snapshots the environment.
 #[cfg(target_os = "macos")]
-pub(super) unsafe fn preload_ready() -> bool {
+pub(super) fn preload_ready() -> bool {
     let cfg = agent_config();
-    bootstrap(&mut *cfg.cast_mut());
-    !skip_agent(null()) && bpftime_rs_shm_status((*cfg).global_shm_name.as_ptr()) == 0
+    unsafe {
+        bootstrap(&mut *cfg.cast_mut());
+        !skip_agent(None) && bpftime_rs_shm_status((*cfg).global_shm_name.as_ptr()) == 0
+    }
 }
 
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
     p.as_ref().map_or(&[], |_| CStr::from_ptr(p).to_bytes())
 }
-pub(super) unsafe fn skip_agent(argv: Args) -> bool {
-    let cfg = &*agent_config();
-    let allow = bytes(cfg.allow_process.as_ptr());
-    let deny = bytes(cfg.deny_process.as_ptr());
+pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
+    let cfg = unsafe { &*agent_config() };
+    let [allow, deny] =
+        [cfg.allow_process.as_ptr(), cfg.deny_process.as_ptr()].map(|p| unsafe { bytes(p) });
     if cfg.invalid_process_filter || (allow.is_empty() && deny.is_empty()) {
         return cfg.invalid_process_filter;
     }
-
     #[cfg(target_os = "linux")]
     let mut path = [0u8; 4096];
     #[cfg(target_os = "linux")]
-    let (argv, exe) = {
-        extern "C" {
-            static program_invocation_short_name: Args;
-        }
-        let n = read_exe(path.as_mut_ptr());
-        let default = program_invocation_short_name;
-        let argv = if argv.is_null() { default } else { argv };
-        (argv, path.get(..n).unwrap_or_default())
-    };
+    let exe = read_exe(&mut path);
     #[cfg(target_os = "macos")]
-    let (argv, exe) = {
-        extern "C" {
-            fn getprogname() -> Args;
-        }
-        (if argv.is_null() { getprogname() } else { argv }, &[][..])
-    };
-    filtered(deny, allow, bytes(argv), exe)
+    let exe = &[];
+    #[cfg(target_os = "linux")]
+    let default = || unsafe { bytes(program_invocation_short_name) };
+    #[cfg(target_os = "macos")]
+    let default = || unsafe { bytes(getprogname()) };
+    let name = argv.map_or_else(default, CStr::to_bytes);
+    filtered(deny, allow, name, exe)
 }
 
-pub(super) fn basename(path: &[u8]) -> &[u8] {
-    path.rsplit(|&b| b == b'/').next().unwrap_or_default()
-}
-
+#[forbid(unsafe_code)]
 fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
     let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
-    let names = [basename(argv), basename(exe)];
+    let names = [argv, exe].map(|s| s.rsplit(|&b| b == b'/').next().unwrap_or_default());
     let matches = |list: &[u8]| {
-        list.split(|&b| b == b',').any(|mut token| {
-            while let [b' ' | b'\t', rest @ ..] = token {
-                token = rest;
-            }
-            while let [rest @ .., b' ' | b'\t'] = token {
-                token = rest;
-            }
-            !token.is_empty() && names.contains(&token)
+        list.split(|&b| b == b',').any(|token| {
+            let nonblank = |b: &u8| !matches!(b, b' ' | b'\t');
+            let Some(start) = token.iter().position(nonblank) else {
+                return false;
+            };
+            let end = token.iter().rposition(nonblank).unwrap_or(start);
+            names.contains(&&token[start..=end])
         })
     };
     matches(deny) || !allow.is_empty() && !matches(allow)
@@ -86,9 +82,9 @@ core::arch::global_asm!(
     ".popsection"
 );
 
-pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
+pub(super) fn loader_depth(delta: i32) -> i32 {
     #[cfg(target_os = "linux")]
-    {
+    unsafe {
         let p = tls!("loader_nesting", i32);
         p.replace((*p).wrapping_add(delta))
     }
@@ -98,30 +94,13 @@ pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
         0
     }
 }
-pub(super) unsafe fn attach_handlers(ctx: Ptr) -> i32 {
-    let old = suppress_callbacks(true);
-    let mut failed = 0;
-    let rc = bpftime_attach_ctx_init_from_handlers(ctx, &mut failed);
-    suppress_callbacks(old);
-    match rc {
-        ..0 => rc,
-        _ => failed,
-    }
-}
-
-pub(super) const CONTROL: Args = c"bpftime_agent_control".as_ptr();
-pub(super) unsafe fn delegate_to_resident(data: Args) -> bool {
-    #[cfg(target_os = "linux")]
-    if forward_refresh(data) {
-        return true;
-    }
+pub(super) const CONTROL: &CStr = c"bpftime_agent_control";
+type Control = unsafe extern "C" fn(Args);
+pub(super) fn resident_control() -> Option<Control> {
     let other = |p: Ptr| !p.is_null() && p != bpftime_agent_control as Ptr;
-    let control = dlsym(usize::MAX as Ptr, CONTROL);
+    let control = next(CONTROL);
     #[cfg(target_os = "linux")]
     let control = if other(control) { control } else { resident() };
-    if !other(control) {
-        return false;
-    }
-    core::mem::transmute::<Ptr, unsafe extern "C" fn(Args)>(control)(data);
-    true
+    // Only the matching control symbol from another loaded object is callable.
+    other(control).then(|| unsafe { core::mem::transmute::<Ptr, Control>(control) })
 }
