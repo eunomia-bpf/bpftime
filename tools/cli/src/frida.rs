@@ -97,8 +97,8 @@ fn wait_thread(pid: i32) -> i32 {
         .find_map(|e| {
             let line = fs::read_to_string(e.path().join("syscall")).ok()?;
             let call = line.split_whitespace().next()?.parse().ok()?;
-            wait.contains(&call)
-                .then(|| e.file_name().to_str()?.parse().ok())?
+            wait.contains(&call).then_some(())?;
+            e.file_name().to_str()?.parse().ok()
         })
         .unwrap_or(pid)
 }
@@ -110,21 +110,20 @@ pub fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
     let path = path.as_os_str().as_bytes();
     #[cfg(target_os = "linux")]
     let result = {
-        let request =
-            CString::new([format!("{}:", path.len()).as_bytes(), path, arg.as_bytes()].concat())
-                .unwrap();
+        let len = format!("{}:", path.len());
+        let request = CString::new([len.as_bytes(), path, arg.as_bytes()].concat()).unwrap();
         let start = |tid| unsafe { call(&injector, tid, c"bpftime_frida_bootstrap", &request) };
         let tid = wait_thread(pid);
         match start(tid) {
-            Err(_) if tid != pid && unsafe { kill(pid, 0) } == 0 => start(pid),
+            Err(_) if tid != pid && kill(pid, 0) == 0 => start(pid),
             result => result,
         }
     };
     #[cfg(target_os = "macos")]
-    let result = unsafe {
+    let result = {
         let path = CString::new(path).unwrap();
         let data = CString::new(arg.as_bytes()).unwrap();
-        call(&injector, pid, c"bpftime_agent_main", &data, &path)
+        unsafe { call(&injector, pid, c"bpftime_agent_main", &data, &path) }
     };
     drop(injector);
     unsafe { frida_deinit() }
