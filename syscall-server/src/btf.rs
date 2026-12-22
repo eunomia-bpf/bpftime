@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 
+#[forbid(unsafe_code)]
 fn word(b: &[u8], i: usize) -> Option<usize> {
     Some(u32::from_ne_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
 }
 
+#[forbid(unsafe_code)]
 fn layout(b: &[u8]) -> Option<u64> {
     if word(b, 0)? & 0xffffff != 0x01eb9f {
         return None;

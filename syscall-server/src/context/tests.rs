@@ -63,7 +63,7 @@ pub(crate) fn isolated(modes: &[&str], run: impl FnOnce(&str)) {
 }
 pub(crate) fn session(run: impl FnOnce()) {
     isolated(&["server"], |_| {
-        assert!(unsafe { active() });
+        assert!(active());
         run()
     })
 }
@@ -125,7 +125,7 @@ pub(crate) fn reserved(fd: i32) {
 }
 pub(crate) fn uprobe(path: &CStr, pid: i32) -> i32 {
     let mut event = [0u64; 16];
-    event[0] = utils::determine_uprobe_perf_type() as u64;
+    event[0] = utils::UPROBE.read() as u64;
     event[7] = path.as_ptr() as u64;
     event[8] = 16;
     let attr = event.as_mut_ptr() as i64;

@@ -281,7 +281,7 @@ fn stop_signals() {
 fn signal_close_during_ctl() {
     static TARGET: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn retire(_: i32) {
-        let rc = unsafe { fd::close_handle(TARGET.load(Relaxed)) };
+        let rc = fd::close_handle(TARGET.load(Relaxed));
         TARGET.store(if rc == 0 { -1 } else { -2 }, Release);
     }
     session(|| unsafe {

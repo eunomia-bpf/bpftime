@@ -2,7 +2,7 @@
 //! Optional providers live beside the preload library. Resolve them
 //! only when a request actually needs a compiler or a verifier.
 use super::*;
-unsafe fn provider(symbol: &CStr) -> Ptr {
+fn provider(symbol: &CStr) -> Ptr {
     unsafe extern "C" {
         fn dlopen(name: Name, flags: i32) -> Ptr;
         fn dlclose(handle: Ptr) -> i32;
@@ -10,16 +10,16 @@ unsafe fn provider(symbol: &CStr) -> Ptr {
     static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     let mut handle = MODULE.load(Acquire);
     if handle.is_null() {
-        handle = dlopen(c"$ORIGIN/libbpftime-syscall-backends.so".as_ptr(), 2);
+        handle = unsafe { dlopen(c"$ORIGIN/libbpftime-syscall-backends.so".as_ptr(), 2) };
         if handle.is_null() {
             return null_mut();
         }
         if let Err(old) = MODULE.compare_exchange(null_mut(), handle, AcqRel, Acquire) {
-            dlclose(handle);
+            unsafe { dlclose(handle) };
             handle = old;
         }
     }
-    dlsym(handle, symbol.as_ptr())
+    unsafe { dlsym(handle, symbol.as_ptr()) }
 }
 #[cfg(feature = "llvm-aot")]
 pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
@@ -73,11 +73,8 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         true
     }
     unsafe extern "C" fn report(p: *const u8, n: usize) {
-        let level = if (*bpftime_config()).verifier_mode == 1 {
-            4
-        } else {
-            3
-        };
+        let strict = (*bpftime_config()).verifier_mode == 1;
+        let level = if strict { 4 } else { 3 };
         log_output::message(level, core::slice::from_raw_parts(p, n))
     }
     let p = provider(c"bpftime_verify_program");

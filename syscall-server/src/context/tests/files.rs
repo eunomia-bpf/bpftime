@@ -202,7 +202,7 @@ fn synthetic_files() {
         let st = fs::metadata(&first).unwrap();
         assert!(st.is_file());
         assert_eq!(st.mode() & 0o777, 0o400);
-        let expected = utils::determine_uprobe_perf_type().to_string();
+        let expected = utils::UPROBE.read().to_string();
         let data = expected.as_bytes();
         assert_eq!(fs::read(&first).unwrap(), data);
         let mut file = open_at(path);
@@ -331,7 +331,8 @@ fn backing_paths() {
             }
             let path = CString::new(path).unwrap();
             let mut out = zeroed();
-            rootless_map_files::resolve(maps::parse(path.as_bytes()).unwrap(), &mut out).unwrap();
+            let link = maps::parse(path.as_bytes()).unwrap();
+            rootless_map_files::resolve(link, &mut out).unwrap();
             let text = |s: &Path| {
                 CStr::from_bytes_until_nul(s)
                     .unwrap()
@@ -343,14 +344,11 @@ fn backing_paths() {
             let a = fs::metadata(text(&out.accessible)).unwrap();
             let b = f.metadata().unwrap();
             assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
-            let fd = check(rootless_map_files::open_backing(path.as_ptr(), 0, 0));
+            let fd = check(rootless_map_files::open_backing(link, 0, 0));
             let mut buf = Vec::new();
             File::from_raw_fd(fd).read_to_end(&mut buf).unwrap();
             assert_eq!(buf, data);
-            stream(
-                rootless_map_files::fopen_map_files(path.as_ptr(), c"re".as_ptr()),
-                data,
-            );
+            stream(rootless_map_files::fopen_map_files(link, Some(c"re")), data);
             if pid == "self" {
                 continue;
             }
@@ -373,7 +371,8 @@ fn backing_paths() {
             release(id);
         }
         for bad in [c"/etc/hostname", c"/proc/999999/map_files/1-2"] {
-            assert!(rootless_map_files::open_backing(bad.as_ptr(), 0, 0) < 0)
+            assert!(maps::parse(bad.to_bytes())
+                .is_none_or(|link| rootless_map_files::open_backing(link, 0, 0) < 0))
         }
         assert_eq!(munmap::call(p, page), 0);
         fs::remove_file(name).unwrap();
