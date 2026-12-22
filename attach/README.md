@@ -45,7 +45,7 @@ mutually exclusive (selected at runtime):
   seccomp user-notification filter that also catches runtimes (e.g. Go) which
   issue raw syscall instructions and bypass libc. Its raw syscall helper lives
   in the Frida/Capstone-free `perf_event_attach_impl` backend
-  (`raw_syscall.hpp`), which `syscall-server/` links.
+  (`src/lib.rs`), which `syscall-server/` links.
 
 The syscall server (`syscall-server/`) owns this seccomp hook and uses
 the same tracer for its no-agent rootless path. The software perf-event
@@ -110,25 +110,22 @@ Provides dynamic function instrumentation using Frida-gum framework.
 
 ### Optional Linux inline probes
 
-On Linux x86-64 and AArch64, prepare the pinned dependencies before the
-offline build and configure a fresh build directory.
+The workspace resolves the local `verihook` crate even when inline probes
+are disabled. Initialize its submodule before any offline workspace build.
+To enable inline probes on Linux x86-64 or AArch64, use a fresh build directory.
 
 ```sh
 git submodule update --init third_party/bpftime-inline-hook
-cargo fetch --locked --manifest-path third_party/bpftime-inline-hook/Cargo.toml
 cmake -S . -B build-inline -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF
 ```
 
-The default build is unchanged. With inline probes, uBPF is the default
-VM to avoid the static LLVM compression
-dependencies. Explicit `BPFTIME_LLVM_JIT` selections still take precedence.
+The inline backend links the pinned `no_std` crate directly.
 
 Use preload at process startup. This build supports `load`, `start` and
 resident refresh. Remote injection, the static executable loader and the
 syscall transformer require the default build. The inline library can also load
-after startup with the default static TLS reservation. The build applies
-`late-load.patch` to the pinned dependency in the build directory. Each of
-the 64 thread-local return frames stores the return address and a site index.
+after startup with the default static TLS reservation. Each of the 64
+thread-local return frames stores the return address and a site index.
 The pending return pins that site until the callback finishes. On x86-64
 the extended register save area uses 2688 bytes of aligned call stack.
 

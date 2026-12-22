@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-#![cfg(target_os = "linux")]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 include!("../../common/panic.rs");
 use bpftime_attach_common::{Addr, Str};
 include!("../../common/callback.rs");

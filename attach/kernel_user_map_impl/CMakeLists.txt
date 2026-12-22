@@ -22,7 +22,7 @@ add_library(bpftime_kernel_user_map_impl STATIC ${out}/kernel_user_map.o)
 set_target_properties(bpftime_kernel_user_map_impl PROPERTIES LINKER_LANGUAGE C)
 add_dependencies(bpftime_kernel_user_map_impl libbpf copy_headers bpftime_runtime_rs)
 target_include_directories(bpftime_kernel_user_map_impl PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
+  ${LIBBPF_INCLUDE_DIRS}/uapi ${LIBBPF_INCLUDE_DIRS})
 target_link_libraries(bpftime_kernel_user_map_impl PUBLIC bpftime_vm ${LIBBPF_LIBRARIES} -lelf -lz)
 target_link_options(bpftime_kernel_user_map_impl INTERFACE
   "SHELL:-Wl,--whole-archive $<TARGET_FILE:bpftime_kernel_user_map_impl> -Wl,--no-whole-archive")
