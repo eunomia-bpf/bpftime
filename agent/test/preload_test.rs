@@ -13,20 +13,8 @@ const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
 type Ptr = *mut c_void;
 
-#[repr(C)]
-struct LogRecord {
-    level: i32,
-    len: u32,
-    data: [u8; 1008],
-}
-
-#[link(name = "bpftime_test_runtime")]
+use bpftime_runtime_rs::*;
 extern "C" {
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_global_shm_is_initialized() -> bool;
-    fn bpftime_destroy_global_shm();
-    fn bpftime_remove_global_shm();
-    fn bpftime_shm_log_ring_drain(out: *mut LogRecord, capacity: usize) -> usize;
     fn dlopen(path: *const c_char, flags: i32) -> Ptr;
     fn dlsym(handle: Ptr, name: *const c_char) -> Ptr;
     fn dlclose(handle: Ptr) -> i32;
@@ -89,7 +77,7 @@ fn process_filter_shell() {
                 data: [0; 1008],
             }
         }; 64];
-        unsafe { bpftime_shm_log_ring_drain(logs.as_mut_ptr(), logs.len()) }
+        unsafe { drain_logs(&mut logs) }
     }
     let _session = Session::new();
     drain();

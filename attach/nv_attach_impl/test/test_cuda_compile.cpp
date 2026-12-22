@@ -2,7 +2,7 @@
 #include "bpf_map/nv_gpu_array_map.hpp"
 #include "base_attach_impl.hpp"
 #include "bpftime_shm.h"
-#include "program.hpp"
+#include <ebpf_inst.h>
 #include "cuda_helper_abi.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include <cuda.h>
@@ -34,7 +34,7 @@ using namespace bpftime;
  *     return 0;
  * }
  */
-static const struct ebpf_inst test_prog[] = {
+static struct ebpf_inst test_prog[] = {
 	// r6 = r1
 	{ EBPF_OP_MOV64_REG, 6, 1, 0, 0 },
 	// r1 = 111
@@ -76,13 +76,19 @@ static uint64_t placeholder_helper(uint64_t, uint64_t, uint64_t, uint64_t,
 
 TEST_CASE("Test cuda compile")
 {
-	bpftime_prog prog(test_prog, std::size(test_prog),
-			  "test_cuda_prog__cuda");
-	prog.bpftime_prog_register_raw_helper(
-		bpftime_helper_info{ .index = 1,
-				     .name = "bpf_map_lookup",
-				     .fn = &placeholder_helper });
-	REQUIRE(prog.bpftime_prog_load(true) == 0);
+	ProgState prog{};
+	prog.name = "test_cuda_prog__cuda";
+	prog.data = test_prog;
+	prog.count = std::size(test_prog);
+	prog.cuda = true;
+	auto *vm = bpftime_config()->vm_name;
+	bpftime_rs_prog_init(&prog, vm);
+	int rc = bpftime_rs_register(&prog, 1, "bpf_map_lookup",
+				     reinterpret_cast<void *>(&placeholder_helper));
+	if (rc == 0)
+		rc = bpftime_rs_load(&prog, false, vm);
+	bpftime_rs_prog_unload(&prog, true);
+	REQUIRE(rc == 0);
 }
 
 TEST_CASE("CUDA watcher stops before shared-memory teardown")

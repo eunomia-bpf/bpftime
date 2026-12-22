@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: MIT
 include!("common.rs");
-use std::sync::atomic::{AtomicU32, AtomicU64};
-type Name = Str;
-type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+
 include!(concat!(env!("TEST_DIR"), "/abi.rs"));
 
 extern "C" {
-    fn bpftime_rs_prog_init(p: *mut ProgState, vm: Str);
-    fn bpftime_rs_register(p: *mut ProgState, id: u32, name: Str, f: Ptr) -> i32;
-    fn bpftime_rs_load(p: *mut ProgState, signal: bool, vm: Str) -> i32;
-    fn bpftime_rs_exec(
-        p: *const ProgState,
-        mem: Ptr,
-        n: usize,
-        out: *mut u64,
-        signal: bool,
-        link: Ptr,
-    ) -> i32;
-    fn bpftime_rs_prog_unload(p: *mut ProgState, destroy: bool) -> i32;
-    fn bpftime_ufunc_register_ufunc(id: u64, func: Ufunc);
     fn strdup(s: Str) -> *mut c_char;
     fn free(p: Ptr);
 }
@@ -35,26 +20,29 @@ fn program(file: &str, name: &CStr) -> Vec<u64> {
     code.iter().copied().map(u64::from_ne_bytes).collect()
 }
 
-impl ProgState {
-    unsafe fn new(code: &mut [u64], vm: Str) -> Box<Self> {
-        let mut p: Box<Self> = Box::new(std::mem::zeroed());
+struct Program(Box<ProgState>);
+impl std::ops::Deref for Program {type Target=ProgState;fn deref(&self)->&ProgState{&self.0}}
+impl std::ops::DerefMut for Program {fn deref_mut(&mut self)->&mut ProgState{&mut self.0}}
+impl Program {
+    unsafe fn new(code: &mut [u64], vm: Str) -> Self {
+        let mut p: Box<ProgState> = Box::new(std::mem::zeroed());
         p.name = c"probe".as_ptr();
         p.data = code.as_mut_ptr().cast();
         p.count = code.len();
         p.owner = (&raw const *p).cast();
         bpftime_rs_prog_init(&mut *p, vm);
-        p
+        Self(p)
     }
     unsafe fn group(&mut self, id: u32) {
         for h in helpers(id) {
-            assert_eq!(bpftime_rs_register(self, h.id, h.name, h.func), 0);
+            assert_eq!(bpftime_rs_register(&mut **self, h.id, h.name, h.func as Ptr), 0);
         }
     }
     unsafe fn exec<T>(&self, context: &mut T) -> u64 {
         let mut out = u64::MAX;
         assert_eq!(
             bpftime_rs_exec(
-                self,
+                &**self,
                 (context as *mut T).cast(),
                 size_of::<T>(),
                 &mut out,
@@ -67,10 +55,10 @@ impl ProgState {
     }
 }
 
-impl Drop for ProgState {
+impl Drop for Program {
     fn drop(&mut self) {
         unsafe {
-            bpftime_rs_prog_unload(self, true);
+            bpftime_rs_prog_unload(&mut **self, true);
         }
     }
 }
@@ -105,15 +93,9 @@ unsafe fn register(mut install: impl FnMut(u64, Ufunc)) {
 
 #[cfg(frida)]
 unsafe fn resolve_ufuncs() {
-    extern "C" {
-        fn bpftime_ufunc_resolve_from_info(
-            info: Ufunc,
-            resolve: unsafe extern "C" fn(Str) -> Ptr,
-        ) -> i32;
-    }
     register(|_, info| {
         assert_eq!(
-            bpftime_ufunc_resolve_from_info(info, find_function_addr_by_name),
+            bpftime_ufunc_resolve_from_info(info, Some(find_function_addr_by_name)),
             0
         )
     });
@@ -122,7 +104,7 @@ unsafe fn resolve_ufuncs() {
 unsafe fn ufunc() {
     register(|id, info| bpftime_ufunc_register_ufunc(id, info));
     let mut code = program("ufunc", c"");
-    let mut p = ProgState::new(&mut code, VM);
+    let mut p = Program::new(&mut code, VM);
     p.group(3);
     for vm in [null(), VM] {
         assert_eq!(bpftime_rs_load(&mut *p, false, vm), 0);
@@ -190,7 +172,7 @@ unsafe fn filter() {
     }
     let m = Hooks::new(false);
     let mut code = program("filter", c"");
-    let mut p = ProgState::new(&mut code, VM);
+    let mut p = Program::new(&mut code, VM);
     p.group(1);
     assert_eq!(
         bpftime_rs_register(&mut *p, 40, c"check".as_ptr(), check as Ptr),
@@ -215,7 +197,7 @@ unsafe fn replace() {
     let m = Hooks::new(false);
     resolve_ufuncs();
     let mut code = program("replace", c"");
-    let mut p = ProgState::new(&mut code, VM);
+    let mut p = Program::new(&mut code, VM);
     p.group(3);
     assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, false);
@@ -228,24 +210,13 @@ unsafe fn replace() {
 
 #[cfg(frida)]
 unsafe fn shm() {
-    extern "C" {
-        fn bpftime_frida_uprobe_register(ctx: Ptr) -> i32;
-        fn bpftime_add_ureplace_or_override(
-            fd: i32,
-            pid: i32,
-            name: Str,
-            off: usize,
-            replace: bool,
-        ) -> i32;
-        fn bpftime_is_prog_fd(fd: i32) -> i32;
-    }
     #[inline(never)]
     extern "C" fn observed(x: u64, s: Str, ch: u64) -> u64 {
         std::hint::black_box((x, s, ch));
         36
     }
     let init = |ctx| {
-        assert_eq!(bpftime_frida_uprobe_register(ctx), 0);
+        assert_eq!(bpftime_frida::register(ctx), 0);
         scan(ctx, 0);
         assert_eq!(call(), 100);
         assert!(!bpftime_program(ctx, 0).is_null());
@@ -260,15 +231,15 @@ unsafe fn shm() {
         let base = get_module_base_addr(c"".as_ptr()) as usize;
         let offset = |p: Ptr| p as usize - base;
         assert_eq!(
-            bpftime_progs_create(0, code.as_ptr(), code.len(), c"replace".as_ptr(), 0),
+            bpftime_progs_create(0, code.as_ptr().cast(), code.len(), c"replace".as_ptr(), 0),
             0
         );
         assert_eq!(
-            bpftime_add_ureplace_or_override(3, -1, c"".as_ptr(), offset(target as Ptr), true),
+            bpftime_add_ureplace_or_override(3, -1, c"".as_ptr(), offset(target as Ptr) as u64, true),
             3
         );
         assert_eq!(
-            bpftime_uprobe_create(4, -1, c"".as_ptr(), offset(observed as Ptr), false, 0),
+            bpftime_uprobe_create(4, -1, c"".as_ptr(), offset(observed as Ptr) as u64, false, 0),
             4
         );
         link(3, 5);
@@ -288,7 +259,7 @@ unsafe fn shm() {
             bpftime_ctx_destroy(ctx);
             bpftime_close(0);
         });
-        assert_eq!(bpftime_is_prog_fd(0), 0);
+        assert!(!is_program(0));
     });
 }
 
@@ -297,22 +268,17 @@ unsafe fn shm() {
 struct Call(Run, Ptr, usize);
 
 #[cfg(trap)]
-extern "C" {
-    fn bpftime_trap_attach(owner: usize, id: i32, addr: Ptr, kind: i32, cb: *mut Call) -> i32;
-    fn bpftime_trap_detach(owner: usize, addr: Ptr, id: i32, removed: *mut bool) -> i32;
-    fn bpftime_trap_uprobe_register(ctx: Ptr) -> i32;
-    fn bpftime_add_custom_perf_event(kind: i32, arg: Str) -> i32;
-}
+use bpftime_trap::bpftime_trap_detach;
 
 #[cfg(trap)]
 unsafe fn trap_hook(addr: Ptr, id: i32, kind: i32, cb: &mut Call) {
-    assert_eq!(bpftime_trap_attach(1, id, addr, kind, cb), id);
+    assert_eq!(bpftime_trap::bpftime_trap_attach(1, id, addr as usize, kind, (&raw mut *cb).cast()), id);
 }
 
 #[cfg(trap)]
 unsafe fn unhook(addr: Ptr, id: i32) {
     let mut removed = false;
-    assert_eq!(bpftime_trap_detach(1, addr, id, &mut removed), 0);
+    assert_eq!(bpftime_trap_detach(1, addr as usize, id, &mut removed), 0);
     assert!(removed);
 }
 
@@ -323,7 +289,6 @@ unsafe fn load_aot(p: &mut ProgState) {
     type Compile = unsafe extern "C" fn(i32, *const u8, usize, Str, i32, Publish) -> i32;
     extern "C" {
         fn dlopen(path: Str, flags: i32) -> Ptr;
-        fn bpftime_rs_prog_aot(p: *mut ProgState, data: *const u8, len: usize) -> i32;
     }
     thread_local! {
         static ELF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
@@ -365,7 +330,7 @@ unsafe fn probes(signal: bool, libc: bool) {
     };
     let mut code = names.map(|s| program(file, s));
     let mut programs = code.each_mut().map(|c| {
-        let mut p = ProgState::new(c, VM);
+        let mut p = Program::new(c, VM);
         p.group(1);
         assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
         if signal {
@@ -448,7 +413,7 @@ unsafe fn admission() {
     }
     for id in [1, 2, 6, 12, 27, 67, 173, 174, 999] {
         let mut code = [(id as u64) << 32 | 0x85, 0x95];
-        let mut p = ProgState::new(&mut code, VM);
+        let mut p = Program::new(&mut code, VM);
         assert_eq!(
             bpftime_rs_register(&mut *p, id, c"unaudited".as_ptr(), unaudited as Ptr),
             0
@@ -458,7 +423,7 @@ unsafe fn admission() {
         assert_eq!(p.exec(&mut [0u64; 34]), 123);
     }
     let mut code = [123 << 32 | 0xb7, 0x95];
-    let mut p = ProgState::new(&mut code, VM);
+    let mut p = Program::new(&mut code, VM);
     assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, true);
     let mut cb = Call(run, (&raw mut probe).cast(), 0);
@@ -479,20 +444,20 @@ unsafe fn trap_links() {
         session(|ctx| {
             let code = [id << 32 | 0x85, 0x95];
             assert_eq!(
-                bpftime_progs_create(0, code.as_ptr(), 2, c"admission".as_ptr(), 0),
+                bpftime_progs_create(0, code.as_ptr().cast(), 2, c"admission".as_ptr(), 0),
                 0
             );
             let event = bpftime_add_custom_perf_event(6, spec.as_ptr());
             assert!(event >= 0);
             link(event, 2);
-            assert_eq!(bpftime_trap_uprobe_register(ctx), 0);
+            assert_eq!(bpftime_trap::register(ctx), 0);
             scan(ctx, i32::from(id != 173));
             assert!(!bpftime_program(ctx, 0).is_null());
             assert_eq!(text() != before, id == 173);
             assert_eq!(call(), 35);
             // Remove the one admitted link, then check the manager for any stray entries.
             assert_eq!(bpftime_ctx_run(ctx, 3, 2), if id == 173 { 0 } else { -2 });
-            assert_eq!(bpftime_trap_detach(ctx as usize, addr, 0, &mut false), -2);
+            assert_eq!(bpftime_trap_detach(ctx as usize, addr as usize, 0, &mut false), -2);
         });
         assert_eq!(text(), before);
     }
@@ -504,7 +469,7 @@ unsafe fn bounded_execution() {
     // Backward JA uses off, JA32 uses imm.
     for jump in [0xfffe0005, 0xfffffffe00000006] {
         let mut code = [1 << 32 | 0x07, jump, 0x95];
-        let mut p = ProgState::new(&mut code, vm);
+        let mut p = Program::new(&mut code, vm);
         assert_eq!(bpftime_rs_load(&mut *p, false, vm), 0);
         assert_eq!(bpftime_rs_load(&mut *p, true, null()), -95);
         child(|| {
@@ -525,7 +490,7 @@ unsafe fn bounded_execution() {
             0x20bf,
             0x95,
         ];
-        let mut p = ProgState::new(&mut code[dst as usize..], vm);
+        let mut p = Program::new(&mut code[dst as usize..], vm);
         assert_eq!(
             bpftime_rs_load(&mut *p, false, if r0 { vm } else { null() }),
             0

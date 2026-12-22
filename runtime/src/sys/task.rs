@@ -54,17 +54,21 @@ impl TaskSlot {
 }
 // C layout in attach_callback.h. Pointers are owned by the active callback.
 #[repr(C)]
+pub struct Override {
+    pub set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
+    pub data: *mut core::ffi::c_void,
+}
+#[repr(C)]
 pub struct Callbacks {
-    pub function: Option<unsafe extern "C" fn(*mut (), u64, u64)>,
-    pub context: *mut (),
+    pub override_cb: Override,
     pub ip: usize,
     pub depth: u32,
     pub suppressed: bool,
     pub generation: u64,
-    pub signal: *mut (),
+    pub signal: *mut core::ffi::c_void,
     pub signal_depth: u32,
-    pub cpu_context: *mut (),
-    pub next_callback: *mut (),
+    pub cpu_context: *const u64,
+    pub next_callback: *mut core::ffi::c_void,
 }
 // One bit per slot. A full pool needs only a load, even on repeated misses.
 static USED: AtomicU32 = AtomicU32::new(0);
@@ -181,7 +185,9 @@ pub unsafe fn current() -> u64 {
     slot.put(off, base.to_ne_bytes());
     slot.task_image.as_ptr() as u64
 }
+/// # Safety
+/// Only the calling thread may access its callback state.
 #[no_mangle]
-pub(crate) unsafe extern "C" fn bpftime_callback_state() -> *mut Callbacks {
+pub unsafe extern "C" fn bpftime_callback_state() -> *mut Callbacks {
     &raw mut (*local()).callbacks
 }

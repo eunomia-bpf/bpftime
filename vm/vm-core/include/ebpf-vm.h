@@ -74,14 +74,6 @@ struct ebpf_vm *ebpf_create(const char *vm_name);
 void ebpf_destroy(struct ebpf_vm *vm);
 
 /**
- * @brief Get the name of the VM.
- *
- * @param[in] vm The VM to get the name of.
- * @return The name of the VM.
- */
-const char *ebpf_get_vm_name(struct ebpf_vm *vm);
-
-/**
  * @brief Enable / disable bounds_check. Bounds check is enabled by default, but
  * it may be too restrictive.
  *
@@ -90,40 +82,6 @@ const char *ebpf_get_vm_name(struct ebpf_vm *vm);
  * @retval true Bounds check was previously enabled.
  */
 bool ebpf_toggle_bounds_check(struct ebpf_vm *vm, bool enable);
-
-/**
- * @brief Set the function to be invoked if the program hits a fatal error.
- *
- * @param[in] vm The VM to set the error function on.
- * @param[in] error_printf The function to be invoked on fatal error.
- */
-void ebpf_set_error_print(struct ebpf_vm *vm,
-			  int (*error_printf)(FILE *stream, const char *format,
-					      ...));
-
-/**
- * @brief Register an external function.
- * The immediate field of a CALL instruction is an index into an array of
- * functions registered by the user. This API associates a function with
- * an index.
- *
- * @param[in] vm The VM to register the function on.
- * @param[in] index The index to register the function at.
- * @param[in] name The human readable name of the function.
- * @param[in] fn The function to register.
- * @retval 0 Success.
- * @retval -1 Failure.
- */
-int ebpf_register(struct ebpf_vm *vm, unsigned int index, const char *name,
-		  void *fn);
-
-/**
- * @brief Register a host memory bounds-check predicate (uBPF runtime safety).
- * @return 0 success; -1 backends without runtime bounds checking.
- */
-int ebpf_register_data_bounds_check(
-	struct ebpf_vm *vm,
-	bool (*fn)(void *context, uint64_t addr, uint64_t size), void *context);
 
 /**
  * @brief Load code into a VM.
@@ -143,17 +101,6 @@ int ebpf_register_data_bounds_check(
  */
 int ebpf_load(struct ebpf_vm *vm, const void *code, uint32_t code_len,
 	      char **errmsg);
-
-/**
- * @brief Unload code from a VM.
- *
- * This must be done before calling ebpf_load or ebpf_load_elf, except for the
- * first time those functions are called. It clears the VM instructions to
- * allow for new code to be loaded.
- *
- * @param[in] vm The VM to unload the code from.
- */
-void ebpf_unload_code(struct ebpf_vm *vm);
 
 /**
  * @brief Execute a BPF program in the VM using the interpreter.
@@ -184,64 +131,6 @@ int ebpf_exec(const struct ebpf_vm *vm, void *mem, size_t mem_len,
  * @return ebpf_jit_fn A pointer to the compiled program, or NULL on failure.
  */
 ebpf_jit_fn ebpf_compile(struct ebpf_vm *vm, char **errmsg);
-
-/**
- * @brief Instruct the ebpf runtime to apply unwind-on-success semantics to a
- * helper function. If the function returns 0, the ebpf runtime will end
- * execution of the eBPF program and immediately return control to the caller.
- * This is used for implementing function like the "bpf_tail_call" helper.
- *
- * @param[in] vm The VM to set the unwind helper in.
- * @param[in] idx Index of the helper function to unwind on success.
- * @retval 0 Success.
- * @retval -1 Failure.
- */
-int ebpf_set_unwind_function_index(struct ebpf_vm *vm, unsigned int idx);
-
-/**
- * @brief Optional secret to improve ROP protection.
- *
- * @param[in] vm The VM to set the secret for.
- * @param[in] secret Optional secret to improve ROP protection.
- * Returns 0 on success, -1 on error (e.g. if the secret is set after
- * the instructions are loaded).
- */
-int ebpf_set_pointer_secret(struct ebpf_vm *vm, uint64_t secret);
-
-/**
- * @brief Register helper functions using the lddw instruction. See
- * https://docs.kernel.org/bpf/instruction-set.html#id15 for details.
- * All functions could be null.
- *
- * @param[in] vm The VM to set the helpers for.
- * @param[in] map_by_fd A helper to convert a 32-bit file descriptor into an
- * address of a map
- * @param[in] map_by_idx A helper to to convert a 32-bit index into an address
- * of a map
- * @param[in] map_val Helper to get the address of the first value in a given
- * map
- * @param[in] var_addr Helper to get the address of a platform variable with a
- * given id
- * @param[in] code_addr Helper to get the address of the instruction at a
- * specified relative offset in number of (64-bit) instructions
- */
-void ebpf_set_lddw_helpers(struct ebpf_vm *vm, uint64_t (*map_by_fd)(uint32_t),
-			   uint64_t (*map_by_idx)(uint32_t),
-			   uint64_t (*map_val)(uint64_t),
-			   uint64_t (*var_addr)(uint32_t),
-			   uint64_t (*code_addr)(uint32_t));
-
-
-/**
- * @brief Load an eBPF AOT object file into a VM.
- * The AOT object file should contain native code for the target architecture.
- * 
- * @param[in] vm The VM to load the AOT object into.
- * @param[in] buf The buffer containing the AOT object file.
- * @param[in] buf_len The length of the buffer.
- * @return ebpf_jit_fn A pointer to the compiled program, or NULL on failure.
- */
-ebpf_jit_fn ebpf_load_aot_object(struct ebpf_vm *vm, const void *buf, size_t buf_len);
 
 #ifdef __cplusplus
 }

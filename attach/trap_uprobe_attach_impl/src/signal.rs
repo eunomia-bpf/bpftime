@@ -135,7 +135,7 @@ unsafe extern "C" fn ret(ctx: u64, out: u64, a: u64, b: u64, c: u64) -> u64 {
     get_ret(ctx, out as *mut u64, a, b, c)
 }
 #[export_name = "bpftime_trap_get_func_arg"]
-unsafe extern "C" fn get_arg(_: u64, n: u32, out: *mut u64, _: u64, _: u64) -> u64 {
+pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u32, out: *mut u64, _: u64, _: u64) -> u64 {
     if let Some(value) = current().and_then(|s| arch::arg(&*(*s).regs, n as usize)) {
         out.write(value);
         return 0;

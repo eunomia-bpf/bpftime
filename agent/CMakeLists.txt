@@ -1,80 +1,39 @@
 set(dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
 set(raw_archive ${dir}/${rust_triple}/release/libbpftime_agent.a)
-set(obj ${dir}/agent.o)
-
-# Resolve compiler builtins within this archive before linking other Rust
-# backends. Keep only entry points needed by the final link.
-set(exports bpftime_agent_main bpftime_agent_control injected_with_frida
-    process_attach_callbacks_suppressed)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  list(APPEND exports __libc_start_main bpftime_hooked_main dlopen _bpftime__setup_syscall_trace_callback
-       ${attach_exports})
+file(GLOB sources CONFIGURE_DEPENDS src/*.rs)
+option(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP "Enable kernel-user shared maps in the preload library (requires libbpf)" OFF)
+set(features ${attach_probe} $<$<BOOL:${BPFTIME_ENABLE_CUDA_ATTACH}>:cuda> ${attach_feature})
+if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND BPFTIME_BUILD_WITH_LIBBPF)
+  list(APPEND features bpftime_kernel_user_map)
 endif()
-if(BPFTIME_ENABLE_CUDA_ATTACH)
-  set(attach_callback fatbin)
-  list(APPEND exports __cudaRegisterFatBinary)
-endif()
-
-if(attach_callback)
-  set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/${attach_callback}.rs")
-  set(module "#[path = \"${source}\"] mod ${attach_callback};")
-endif()
-list(JOIN attach_register "," attach_register)
-set(links ${dir}/links.rs)
-file(GENERATE OUTPUT ${links} CONTENT
-  "backends!(${attach_register};${attach_factory});
-${module}
-")
-
-if(APPLE)
-  set(arch ${CMAKE_OSX_ARCHITECTURES})
-  if(NOT arch)
-    set(arch ${CMAKE_SYSTEM_PROCESSOR})
-  endif()
-  if(CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(min_version ${CMAKE_OSX_DEPLOYMENT_TARGET})
-  elseif(arch STREQUAL "arm64")
-    set(min_version 11.0)
-  else()
-    set(min_version 10.15)
-  endif()
-  execute_process(COMMAND xcrun --sdk macosx --show-sdk-version
-                  OUTPUT_VARIABLE sdk_version OUTPUT_STRIP_TRAILING_WHITESPACE
-                  RESULT_VARIABLE sdk_result ERROR_QUIET)
-  if(NOT sdk_result STREQUAL "0" OR NOT sdk_version)
-    set(sdk_version ${min_version})
-  endif()
-  foreach(symbol IN LISTS exports)
-    list(APPEND keep -exported_symbol _${symbol})
-  endforeach()
-  set(localize COMMAND ${CMAKE_LINKER} -r -arch ${arch} -u _bpftime_agent_main
-               -platform_version macos ${min_version} ${sdk_version}
-               ${keep} -o ${obj} ${raw_archive})
-else()
-  list(TRANSFORM exports PREPEND "--keep-global-symbol=" OUTPUT_VARIABLE keep)
-  set(localize COMMAND ${CMAKE_LINKER} -r -u bpftime_agent_main -o ${obj} ${raw_archive}
-               COMMAND ${CMAKE_OBJCOPY} ${keep} ${obj})
-endif()
-
-add_custom_command(OUTPUT ${obj}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-          BPFTIME_LINKS=${links} ${cargo_build} bpftime_agent --features linked --target-dir ${dir}
-  ${localize}
+add_custom_command(OUTPUT ${raw_archive}
+  COMMAND ${cargo_build} bpftime_agent --features "$<JOIN:${features},,>" --target-dir ${dir}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  DEPENDS ${links} ${source} ${rust_workspace} Cargo.toml src/lib.rs src/session.rs src/loader.rs src/dlopen.rs src/ipc.rs
-          ${attach_base_sources}
+  DEPENDS ${rust_workspace} Cargo.toml ${sources} ${attach_sources}
   VERBATIM)
-add_library(bpftime-agent SHARED ${obj})
+set_source_files_properties(${raw_archive} PROPERTIES EXTERNAL_OBJECT TRUE)
+add_library(bpftime-agent SHARED ${raw_archive})
+if(APPLE)
+  target_link_options(bpftime-agent PRIVATE LINKER:-u,_bpftime_agent_main)
+  foreach(symbol bpftime_agent_main bpftime_agent_control injected_with_frida process_attach_callbacks_suppressed)
+    target_link_options(bpftime-agent PRIVATE LINKER:-exported_symbol,_${symbol})
+  endforeach()
+else()
+  target_link_options(bpftime-agent PRIVATE LINKER:--undefined=bpftime_agent_main)
+endif()
 set_target_properties(bpftime-agent PROPERTIES LINKER_LANGUAGE CXX LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 
 if(UNIX AND NOT APPLE)
-  if(NOT attach_callback)
+  if(NOT BPFTIME_ENABLE_CUDA_ATTACH AND NOT attach_feature)
     target_link_options(bpftime-agent PRIVATE LINKER:--gc-sections)
     # Keep the local factory even when its only call is inlined into ebpf_create.
     if(TARGET bpftime_ubpf_vm)
       target_link_options(bpftime-agent PRIVATE LINKER:--undefined=create_ubpf_vm_instance)
     endif()
   endif()
+  foreach(symbol IN LISTS attach_exports)
+    target_link_options(bpftime-agent PRIVATE LINKER:--undefined=${symbol})
+  endforeach()
   target_link_options(bpftime-agent PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
 endif()
 
@@ -84,7 +43,7 @@ if(BPFTIME_ENABLE_CUDA_ATTACH)
   target_link_libraries(bpftime-agent PRIVATE bpftime_nv_attach_impl)
 endif()
 
-target_link_libraries(bpftime-agent PRIVATE bpftime_base_attach_impl ${attach_backends} ${CMAKE_DL_LIBS} m)
+target_link_libraries(bpftime-agent PRIVATE ${attach_backends} bpftime_ubpf_vm bpftime_abort_personality ${rust_profile} ${CMAKE_DL_LIBS} m)
 if(APPLE)
   target_link_options(bpftime-agent PRIVATE -Wl,-export_dynamic)
 else()
@@ -92,10 +51,13 @@ else()
   target_link_options(bpftime-agent PRIVATE -Wl,-export-dynamic)
 endif()
 
-option(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP
-  "Enable kernel-user shared maps in the preload library (requires libbpf)" OFF)
-if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND TARGET bpftime_kernel_user_map_impl)
-  target_link_libraries(bpftime-agent PRIVATE bpftime_kernel_user_map_impl)
+if(BPFTIME_ENABLE_FRIDA)
+  add_dependencies(bpftime-agent FridaGum)
+  target_link_libraries(bpftime-agent PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
+endif()
+if(BPFTIME_AGENT_ENABLE_KERNEL_USER_MAP AND BPFTIME_BUILD_WITH_LIBBPF)
+  add_dependencies(bpftime-agent libbpf copy_headers)
+  target_link_libraries(bpftime-agent PRIVATE ${LIBBPF_LIBRARIES} elf z)
 endif()
 
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -109,8 +71,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(fixtures bpftime-agent bpftime_test_runtime)
   if(BPFTIME_ENABLE_FRIDA AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
     set(features uprobes)
-    target_link_libraries(bpftime_test_runtime PRIVATE bpftime_frida_uprobe_attach_impl)
-    target_link_options(bpftime_test_runtime PRIVATE -Wl,-u,bpftime_frida_uprobe_register)
+    set(test_gum "-C link-arg=${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a")
     add_executable(bpftime-agent-dlopen-helper test/assets/agent_dlopen_helper.c)
     target_link_libraries(bpftime-agent-dlopen-helper PRIVATE ${CMAKE_DL_LIBS})
     set_target_properties(bpftime-agent-dlopen-helper PROPERTIES BUILD_RPATH "$ORIGIN")
@@ -132,8 +93,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The emulated shell would execute on the build host.
     set(filter process_filter_keeps_syscall_hook)
   endif()
-  set(test_libs $<TARGET_FILE_DIR:bpftime_test_runtime>)
-  set(test_flags "-Lnative=${test_libs} -C linker=${CMAKE_C_COMPILER} -C link-arg=-Wl,-rpath,${test_libs}")
+  set(test_flags "-C linker=${CMAKE_C_COMPILER} -C link-arg=$<TARGET_FILE:bpftime_ubpf_vm> ${test_gum} -C link-arg=-lgcc -C link-arg=-lc")
   if(CMAKE_SYSROOT)
     string(APPEND test_flags " -C link-arg=--sysroot=${CMAKE_SYSROOT}")
   endif()

@@ -48,7 +48,7 @@ fn inline_values_are_distinct_stable_and_shared() {
             child(|| {
                 alarm(2);
                 bpftime_initialize_global_shm(1);
-                assert_ne!(bpftime_is_map_fd(FD), 0);
+                assert!(is_map(FD));
                 let k = ip(24, [192, 168, 1, 0]);
                 let v = core::array::from_fn::<_, 32, _>(|i| 17 + i as u8);
                 assert_eq!(put(FD, &k, &v, ANY, false), 0);

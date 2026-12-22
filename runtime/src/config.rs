@@ -18,7 +18,7 @@ fn copy(out: &mut [c_char], value: &[u8]) -> bool {
 fn read(key: &CStr, out: &mut [c_char]) -> bool {
     env(key, |v| copy(out, v.unwrap_or_default()))
 }
-pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
+pub fn bootstrap(c: &mut BootstrapConfig) {
     env(c"BPFTIME_GLOBAL_SHM_NAME", |v| {
         copy(&mut c.global_shm_name, v.unwrap_or(b"bpftime_maps_shm"))
     });
@@ -90,7 +90,7 @@ fn signed_decimal_prefix() {
     assert_eq!(decimal::<i64>(b" +42bytes"), Some(42));
     assert_eq!(decimal::<i64>(b"+-42"), None);
 }
-pub(crate) fn apply(c: &mut RuntimeConfig) {
+pub fn apply(c: &mut RuntimeConfig) {
     env(c"BPFTIME_HELPER_GROUPS", |v| {
         let enabled = |name: &[u8]| v.is_none_or(|s| s.split(|&b| b == b',').any(|t| t == name));
         c.enable_kernel_helper_group = enabled(b"kernel");

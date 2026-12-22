@@ -2,6 +2,10 @@
 //! C ABI for opaque VM handles. Callers own the handle until destruction,
 //! serialize mutations and keep callback targets alive while in use.
 #![no_std]
+#![allow(
+    clippy::missing_safety_doc,
+    reason = "The opaque handle contract applies to the complete native interface."
+)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use core::cell::UnsafeCell;
@@ -10,7 +14,9 @@ use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(test))]
+#[cfg(any(feature = "std", panic = "unwind"))]
+extern crate std;
+#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
@@ -83,7 +89,7 @@ static VMS: [Slot<Vm>; MAX_VMS] = [const { Slot::empty() }; MAX_VMS];
 
 // Keep dispatch data together ahead of the cold helper table.
 #[repr(C)]
-struct Vm {
+pub struct Vm {
     raw: Ptr,
     helpers: patch::Helpers,
     image: Option<(aot::Image, aot::Entry)>,
@@ -112,7 +118,7 @@ unsafe fn with_error<T>(out: Error, call: impl FnOnce(&mut *mut c_char) -> T) ->
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
+pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
     if name.is_null() || CStr::from_ptr(name) != c"ubpf" {
         return null_mut();
     }
@@ -134,21 +140,19 @@ unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
     vm
 }
 
-#[no_mangle]
-extern "C" fn ebpf_get_vm_name(vm: Option<&Vm>) -> *const c_char {
+pub fn ebpf_get_vm_name(vm: Option<&Vm>) -> *const c_char {
     vm.map_or(null(), |_| c"ubpf".as_ptr())
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
+pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
     let Some(v) = vm.as_mut() else { return };
     v.image = None;
     ubpf_destroy(v.raw);
     v.slot.release();
 }
 
-#[no_mangle]
-unsafe extern "C" fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr) -> i32 {
+pub unsafe fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr) -> i32 {
     let Some(v) = vm.as_mut() else { return -1 };
     if name.is_null() {
         return -1;
@@ -170,7 +174,7 @@ unsafe extern "C" fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, fu
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Error) -> i32 {
+pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Error) -> i32 {
     let Some(v) = vm.as_ref() else {
         message(error, c"VM instance is null");
         return -1;
@@ -182,15 +186,14 @@ unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Er
     load(v.raw, &v.helpers, code, len, error)
 }
 
-#[no_mangle]
-unsafe extern "C" fn ebpf_unload_code(vm: *mut Vm) {
+pub unsafe fn ebpf_unload_code(vm: *mut Vm) {
     let Some(v) = vm.as_mut() else { return };
     v.image = None;
     ubpf_unload_code(v.raw);
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
+pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
     let Some(v) = vm.as_ref() else { return -1 };
     if out.is_null() {
         return -1;
@@ -203,7 +206,7 @@ unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u6
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
+pub unsafe extern "C" fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
     let Some(v) = vm.as_ref() else {
         message(error, c"VM instance is null");
         return None;
@@ -211,8 +214,7 @@ unsafe extern "C" fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
     with_error(error, |e| compile(v.raw, e))
 }
 
-#[no_mangle]
-extern "C" fn ebpf_set_lddw_helpers(
+pub fn ebpf_set_lddw_helpers(
     vm: Option<&mut Vm>,
     fd: Resolve,
     idx: Resolve,
@@ -230,18 +232,16 @@ extern "C" fn ebpf_set_lddw_helpers(
     };
 }
 
-#[no_mangle]
-unsafe extern "C" fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usize) -> Jit {
+pub unsafe fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usize) -> Jit {
     let vm = vm.as_mut()?;
     vm.image = aot::load(buf, len, &vm.helpers);
     vm.image.as_ref().map(|(_, entry)| *entry)
 }
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
-#[no_mangle]
-extern "C" fn ebpf_aot_signal_safe(
+pub fn ebpf_aot_signal_safe(
     vm: Option<&Vm>,
-    check: extern "C" fn(u32, Ptr) -> bool,
+    check: extern "C" fn(u32, *const c_void) -> bool,
 ) -> bool {
     let Some(v) = vm else { return false };
     let Some((image, _)) = &v.image else {
@@ -260,25 +260,14 @@ extern "C" fn ebpf_aot_signal_safe(
 type PrintFn = Option<unsafe extern "C" fn(Ptr, *const c_char, ...) -> i32>;
 type BoundsFn = Option<unsafe extern "C" fn(Ptr, u64, u64) -> bool>;
 
-macro_rules! ubpf_only {
-    ($(
-        $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $fallback:expr, $call:ident($($pass:ident),*);
-    )*) => {
-        $(
-            #[no_mangle]
-            unsafe extern "C" fn $name(vm: *mut Vm, $($arg: $ty),*) -> $ret {
-                vm.as_ref().map_or($fallback, |v| $call(v.raw, $($pass),*))
-            }
-        )*
-    };
+#[no_mangle]
+pub unsafe extern "C" fn ebpf_toggle_bounds_check(vm: *mut Vm, enable: bool) -> bool {
+    vm.as_ref()
+        .is_some_and(|v| ubpf_toggle_bounds_check(v.raw, enable))
 }
-ubpf_only! {
-    ebpf_toggle_bounds_check(enable: bool) -> bool, false, ubpf_toggle_bounds_check(enable);
-    ebpf_set_error_print(print: PrintFn) -> (), (), ubpf_set_error_print(print);
-    ebpf_register_data_bounds_check(check: BoundsFn, ctx: Ptr) -> i32, -1,
-        ubpf_register_data_bounds_check(ctx, check);
-    ebpf_set_unwind_function_index(idx: u32) -> i32, -1, ubpf_set_unwind_function_index(idx);
-    ebpf_set_pointer_secret(secret: u64) -> i32, -1, ubpf_set_pointer_secret(secret);
+pub unsafe fn ebpf_register_data_bounds_check(vm: *mut Vm, check: BoundsFn, ctx: Ptr) -> i32 {
+    vm.as_ref()
+        .map_or(-1, |v| ubpf_register_data_bounds_check(v.raw, ctx, check))
 }
 
 #[cfg(all(test, feature = "native-tests"))]

@@ -12,7 +12,6 @@ extern "C" {
     pub fn ubpf_set_error_print(vm: Ptr, print: super::PrintFn);
     pub fn ubpf_register_data_bounds_check(vm: Ptr, ctx: Ptr, check: super::BoundsFn) -> i32;
     pub fn ubpf_set_unwind_function_index(vm: Ptr, idx: u32) -> i32;
-    pub fn ubpf_set_pointer_secret(vm: Ptr, secret: u64) -> i32;
     pub fn ubpf_exec(vm: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32;
     pub fn ubpf_unload_code(vm: Ptr);
     pub fn ubpf_register(vm: Ptr, id: u32, name: *const c_char, func: Ptr) -> i32;

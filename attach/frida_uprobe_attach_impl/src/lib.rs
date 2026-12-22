@@ -2,18 +2,23 @@
 #![no_std]
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "linux")]
+pub use bpftime_uprobe::{bpftime_local_symbol, bpftime_uprobe_parse, bpftime_uprobe_path};
+#[cfg(target_os = "macos")]
+pub use darwin::bpftime_uprobe_parse;
 mod entry;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
 type Node = *mut Link;
 type Target = *mut Entry;
 type State = *mut Manager;
 type Ptr = *mut c_void;
-type Str = *const c_char;
+#[cfg(target_os = "macos")]
+type Str = *const core::ffi::c_char;
 type Destroy = Option<unsafe extern "C" fn(Ptr)>;
 type Addr = Ptr;
 include!("../../common/ops.rs");
@@ -116,16 +121,16 @@ unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_frida_uprobe_register(ctx: Ptr) -> i32 {
-    extern "C" {
-        fn bpftime_fuzzy_backtracer() -> bool;
-        fn bpftime_uprobe_parse(p: Ptr, name: Str, out: *mut Ptr) -> i32;
-        fn bpftime_uprobe_mapped(p: Ptr, name: Str) -> bool;
-    }
+/// # Safety
+/// Register once with a live, exclusive attachment context.
+pub unsafe fn register(ctx: Ptr) -> i32 {
+    #[cfg(target_os = "linux")]
+    use bpftime_uprobe::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
+    #[cfg(target_os = "macos")]
+    use darwin::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
     static mut MANAGER: Manager = unsafe { core::mem::zeroed() };
     let m = &raw mut MANAGER;
-    entry::frida_init(m, bpftime_fuzzy_backtracer());
+    entry::frida_init(m, bpftime_runtime_rs::bpftime_fuzzy_backtracer());
     #[cfg(target_os = "linux")]
     {
         // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
@@ -139,12 +144,12 @@ unsafe extern "C" fn bpftime_frida_uprobe_register(ctx: Ptr) -> i32 {
         gum_module_registry_obtain();
     }
     let ops = Ops {
-        attach: frida_arm,
-        detach: frida_detach_id,
-        parse: bpftime_uprobe_parse,
-        free: release,
+        attach: Some(frida_arm),
+        detach: Some(frida_detach_id),
+        parse: Some(bpftime_uprobe_parse),
+        free: Some(release),
         mapped: Some(bpftime_uprobe_mapped),
-        destroy: entry::frida_destroy,
+        destroy: Some(entry::frida_destroy),
         signal: false,
         helpers: Some(frida_helpers),
         stack: Some(entry::frida_stack),

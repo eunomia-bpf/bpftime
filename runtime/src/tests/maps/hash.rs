@@ -126,7 +126,7 @@ fn nonblocking_stripe_keeps_a_successful_writers_last_value() {
         create(FD, attr(HASH, 8, 8, 1));
         let update = |v: u64| put(FD, &1u64, &v, ANY, false);
         let lock = bpftime_map_lock(FD, 0);
-        assert!(!lock.is_null() && bpftime_shm_lock_try_acquire(lock));
+        assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
         let rc = update(0);
         bpftime_shm_lock_release(lock);
         assert_eq!(rc, -EBUSY);
@@ -307,8 +307,7 @@ fn per_cpu_lru_preserves_slices_and_reuses_storage() {
         let update = |k: u32, f| bpftime_map_update_elem(FD, ptr(&k), buf.as_ptr().cast(), f);
         assert_eq!(update(1, NOEXIST), 0);
         assert_eq!(update(2, ANY), 0);
-        let (mut prev, mut leased) = (0, false);
-        bpftime_vcpu_override_enter(n as i32 - 1, &mut prev, &mut leased);
+        let saved = override_vcpu(n as i32 - 1);
         let cpu = my_sched_getcpu() as usize;
         assert!(cpu < n);
         let new = [4u8, 5, 6];
@@ -324,7 +323,7 @@ fn per_cpu_lru_preserves_slices_and_reuses_storage() {
                 if i == cpu { new } else { [0; 3] }
             )
         }
-        bpftime_vcpu_override_leave(prev, leased);
+        restore_vcpu(saved);
         let mut values = buf.clone();
         assert_eq!(
             bpftime_map_apply(FD, 3, ptr(&1), values.as_mut_ptr().cast(), 0, true),

@@ -9,12 +9,19 @@ publish.workspace = true
 path = "lib.rs"
 
 [dependencies]
+bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
+bpftime_runtime = { path = "../../runtime" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 bpftime_attach_common = { path = "../common" }
 
 [features]
-native-tests = []
+native-tests = ["dep:bpftime_kernel_user_map"]
 
 [[test]]
 name = "tailcall"
 path = "test/tailcall_test.rs"
 required-features = ["native-tests"]
+
+[dev-dependencies]
+bpftime_perf_event = { path = "../perf_event_attach_impl" }

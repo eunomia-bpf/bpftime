@@ -9,15 +9,6 @@ const GETRANDOM: i64 = if X86 { 318 } else { 278 };
 const FCHMOD: i64 = if X86 { 91 } else { 52 };
 
 unsafe extern "C" {
-    pub(super) fn agent_config() -> *const [c_char; 256];
-    fn bpftime_rs_lifecycle_lock(name: Name, reader: bool) -> i32;
-    safe fn bpftime_rs_lifecycle_unlock(fd: i32);
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_created() -> bool;
-    fn bpftime_pid_slots(server: bool) -> *const AtomicI32;
-    fn bpftime_rs_pid_update(slots: *const AtomicI32, count: usize, pid: i32, add: bool) -> bool;
-    fn bpftime_rs_shm_remove(name: Name) -> bool;
-    fn bpftime_epoch(advance: bool) -> u64;
     fn setenv(key: Name, value: Name, overwrite: i32) -> i32;
 }
 
@@ -34,19 +25,13 @@ impl Drop for Lifecycle {
     }
 }
 fn live(server: bool, skip: i32) -> bool {
-    let slots = unsafe { bpftime_pid_slots(server) };
-    if slots.is_null() {
+    let Some(slots) = (unsafe { pid_slots(server) }) else {
         return true;
-    }
-    // The runtime exposes 1024 atomic pid slots for each role.
-    unsafe { core::slice::from_raw_parts(slots, 1024) }
-        .iter()
-        .any(|slot| {
-            let pid = slot.load(Acquire);
-            pid > 0
-                && pid != skip
-                && matches!(unsafe { raw(KILL, pid.into(), 0, 0, 0, 0, 0) }, 0 | -1)
-        })
+    };
+    slots.iter().any(|slot| {
+        let pid = slot.load(Acquire);
+        pid > 0 && pid != skip && matches!(unsafe { raw(KILL, pid.into(), 0, 0, 0, 0, 0) }, 0 | -1)
+    })
 }
 extern "C" fn detach() {
     let pid = getpid();
@@ -59,7 +44,7 @@ extern "C" fn detach() {
         // Late teardown may have already unmapped both pid tables.
         if bpftime_global_shm_is_initialized() {
             let _lock = owner.then(|| Lifecycle(bpftime_rs_lifecycle_lock(NAME, false)));
-            bpftime_rs_pid_update(bpftime_pid_slots(true), 1024, pid, false);
+            let _ = pid_slots(true).is_some_and(|s| update_pid(s, pid, false));
             if owner && !live(true, -1) && !live(false, -1) {
                 bpftime_rs_shm_remove(NAME);
             }
@@ -70,12 +55,12 @@ extern "C" fn detach() {
 }
 type Init = unsafe extern "C" fn(Ptr) -> bool;
 unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" fn()) -> i32 {
-    #[cfg(all(feature = "context", target_os = "linux"))]
+    #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
     let _guard = context::Starting::enter();
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
-    SHM_NAME = *agent_config();
+    SHM_NAME = (*agent_config()).global_shm_name;
     OWNER.store(pid, Release);
     let _lock = Lifecycle(bpftime_rs_lifecycle_lock(NAME, false));
     bpftime_initialize_global_shm(3); // SHM_CREATE_OR_OPEN
@@ -84,7 +69,7 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
     }
     let created = bpftime_created();
     let reset = created || !live(true, pid);
-    let recorded = bpftime_rs_pid_update(bpftime_pid_slots(true), 1024, pid, true);
+    let recorded = pid_slots(true).is_some_and(|s| update_pid(s, pid, true));
     if !recorded {
         log_output::message(
             3,
@@ -258,10 +243,10 @@ const BASE: u32 = 0x40000000;
 const fn syscall_entry(nr: u32) -> u32 {
     BASE + 2 * (nr + 1)
 }
-#[cfg(feature = "context")]
+#[cfg(any(test, feature = "context"))]
 pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
 
-#[cfg(feature = "context")]
+#[cfg(any(test, feature = "context"))]
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
     // hosts with and without a readable tracing filesystem.
