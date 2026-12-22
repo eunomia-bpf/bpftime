@@ -35,7 +35,7 @@ fn ring_thread_bytes(stride: usize, entries: usize) -> Option<usize> {
 }
 
 #[repr(C)]
-struct Map {
+pub struct Map {
     kind: u32,
     creator: i32,
     token: u64,
@@ -66,13 +66,13 @@ impl Map {
             _ => Some(total),
         }
     }
-    fn view<T>(&self, agent: bool, f: impl FnOnce(&device::View) -> T) -> Option<T> {
+    fn view<T>(&self, imported: bool, f: impl FnOnce(&device::View) -> T) -> Option<T> {
         if !self.retired.load(Acquire) {
             let result = unsafe {
                 device::with_view(
                     self.slot,
                     self.token,
-                    agent,
+                    imported,
                     self.handle,
                     self.kind == PER_THREAD,
                     f,
@@ -118,7 +118,7 @@ impl Map {
         &self,
         data: *mut u8,
         i: usize,
-        agent: bool,
+        imported: bool,
         value: *const u8,
         limit: u64,
     ) -> Result<*mut u8, i32> {
@@ -137,7 +137,7 @@ impl Map {
         }
         let host = if write { value.cast_mut() } else { data };
         let ok = self
-            .view(agent, |v| {
+            .view(imported, |v| {
                 v.transfer(
                     off,
                     self.stride,
@@ -147,7 +147,7 @@ impl Map {
                     limit,
                 )
             })
-            .ok_or(if agent && self.kind != PER_THREAD {
+            .ok_or(if imported && self.kind != PER_THREAD {
                 EINVAL
             } else {
                 ENOMEM
@@ -160,20 +160,107 @@ impl Map {
 }
 // All pointers below are borrowed for the call. The runtime owns the slab
 // allocation and provides the same shared lock across descriptor aliases.
-type Reserve = unsafe extern "C" fn(*mut (), usize) -> *mut Map;
-#[no_mangle]
-unsafe extern "C" fn nv_map_create(
-    slot: usize,
+use crate::{
+    bpftime_rs_clock,
+    kernel::{Array, Op},
+    mailbox, Addr, Str,
+};
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Attr {
+    pub kind: u32,
+    pub key: u32,
+    pub size: u32,
+    pub count: u32,
+    flags: u64,
+    ifindex: u32,
+    btf: [u32; 4],
+    extra: u64,
+    kernel_id: u32,
+    pub threads: u64,
+}
+// Matches the device constant array, including both padding regions.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Info {
+    enabled: u32,
+    key: u32,
+    size: u32,
+    count: u32,
     kind: u32,
-    creator: i32,
-    token: u64,
-    entries: usize,
-    key_size: usize,
-    size: usize,
-    threads: usize,
-    ctx: *mut (),
+    pad: u32,
+    pub buffer: u64,
+    threads: u64,
+}
+const _: () = assert!(size_of::<Info>() * 1024 == 40960);
+
+extern "C" {
+    pub fn bpftime_map_storage(id: i32) -> *mut Map;
+    fn bpftime_map_get_info(id: i32, attr: *mut Attr, name: *mut Str, kind: *mut u32) -> i32;
+    fn bpftime_rs_map_is_gpu(kind: u32) -> bool;
+    fn bpftime_map_lock(id: i32, index: usize) -> Addr;
+    fn bpftime_shm_lock_acquire(lock: Addr, sys: bool) -> i32;
+    fn bpftime_shm_lock_release(lock: Addr);
+    fn bpftime_mode() -> i32;
+    fn bpftime_gpu_config(threads: *mut u64) -> u64;
+}
+const KERNEL: u32 = 1504;
+const EBADF: i32 = -9;
+type Reserve = unsafe extern "C" fn(Addr, usize) -> *mut Map;
+
+/// # Safety
+/// Use a free slot and valid attributes. `reserve(ctx, n)` must return null
+/// or exclusive, aligned storage of at least `n` bytes for the map's lifetime.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_create(
+    id: i32,
+    a: &Attr,
+    ctx: Addr,
     reserve: Reserve,
 ) -> i32 {
+    if id as usize >= device::SLOTS {
+        return EBADF;
+    }
+    let slot = id as usize;
+    let kind = a.kind;
+    let creator = std::process::id() as i32;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let token = (1 << 63) | ((bpftime_rs_clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
+    let entries = a.count as usize;
+    let size = a.size as usize;
+    let key_size = a.key as usize;
+    if !matches!(kind, HOST | PER_THREAD_HOST) {
+        device::map_context()
+    }
+    if kind == KERNEL {
+        let external = a.kernel_id != 0;
+        let len = if external { size } else { size * entries };
+        if len > isize::MAX as usize - size_of::<Array>() {
+            return E2BIG;
+        }
+        let p = reserve(ctx, size_of::<Array>() + len).cast::<Array>();
+        if p.is_null() {
+            return ENOMEM;
+        }
+        p.write(Array {
+            kind,
+            creator,
+            offset: size_of::<Array>() - 8,
+            size: a.size,
+            count: a.count,
+            slot: id as u32,
+            id: a.kernel_id,
+            external,
+            token,
+        });
+        return 0;
+    }
+    let mut threads = a.threads;
+    if kind != PER_THREAD_HOST {
+        bpftime_gpu_config(&mut threads);
+    }
+    let threads = threads as usize;
     let threads = match kind {
         HOST | DEVICE | HASH => 1,
         PER_THREAD | PER_THREAD_HOST | RING => threads.max(1),
@@ -225,12 +312,7 @@ unsafe extern "C" fn nv_map_create(
         map.threads /= 2;
     }
 }
-#[no_mangle]
-extern "C" fn nv_threads(map: &Map) -> usize {
-    map.threads
-}
-#[no_mangle]
-extern "C" fn nv_release(map: &Map, retire: bool) {
+pub fn release(map: &Map, retire: bool) {
     if map.device() {
         if retire {
             map.retired.store(true, Release);
@@ -238,17 +320,16 @@ extern "C" fn nv_release(map: &Map, retire: bool) {
         device::release(map.slot, map.token);
     }
 }
-#[no_mangle]
-unsafe extern "C" fn nv_address(p: *mut Map, agent: bool) -> u64 {
+pub unsafe fn address(p: *mut Map, imported: bool) -> u64 {
     let m = &*p;
     if m.device() {
-        return m.view(agent, |v| v.base).unwrap_or(0);
+        return m.view(imported, |v| v.base).unwrap_or(0);
     }
     let host = p.add(1).cast();
-    if !agent {
+    if !imported {
         return host as u64;
     }
-    if cfg!(test) {
+    if cfg!(all(test, not(native))) {
         unreachable!("unexpected host registration");
     }
     let mut ptr = 0;
@@ -258,25 +339,17 @@ unsafe extern "C" fn nv_address(p: *mut Map, agent: bool) -> u64 {
         0
     }
 }
-#[no_mangle]
-unsafe extern "C" fn nv_lookup(p: *mut Map, key: *const u8, agent: bool, limit: u64) -> *mut u8 {
+unsafe fn lookup(p: *mut Map, key: *const u8, imported: bool, limit: u64) -> *mut u8 {
     let m = &*p;
     if m.kind == RING {
         return null_mut();
     }
     let data = p.add(1).cast();
     m.index(data, key, false)
-        .and_then(|i| m.access(data, i, agent, ptr::null(), limit))
+        .and_then(|i| m.access(data, i, imported, ptr::null(), limit))
         .unwrap_or(null_mut())
 }
-#[no_mangle]
-unsafe extern "C" fn nv_update(
-    p: *mut Map,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-    agent: bool,
-) -> i32 {
+unsafe fn update(p: *mut Map, key: *const u8, value: *const u8, flags: u64, imported: bool) -> i32 {
     let m = &*p;
     if m.kind == RING {
         return ENOTSUP;
@@ -292,7 +365,7 @@ unsafe extern "C" fn nv_update(
     if i < m.entries && flags == 1 {
         return EEXIST;
     }
-    if let Err(e) = m.access(data, i, agent, value, 0) {
+    if let Err(e) = m.access(data, i, imported, value, 0) {
         return e;
     }
     if m.kind == HASH {
@@ -302,8 +375,7 @@ unsafe extern "C" fn nv_update(
     }
     0
 }
-#[no_mangle]
-unsafe extern "C" fn nv_delete(p: *mut Map, key: *const u8) -> i32 {
+unsafe fn delete(p: *mut Map, key: *const u8) -> i32 {
     let m = &*p;
     if m.kind != HASH {
         return if m.kind == RING { ENOTSUP } else { EINVAL };
@@ -317,8 +389,7 @@ unsafe extern "C" fn nv_delete(p: *mut Map, key: *const u8) -> i32 {
         Err(e) => e,
     }
 }
-#[no_mangle]
-unsafe extern "C" fn nv_next(p: *mut Map, key: *const u8, next: *mut u8) -> i32 {
+unsafe fn next(p: *mut Map, key: *const u8, next: *mut u8) -> i32 {
     let m = &*p;
     if m.kind == RING {
         return ENOTSUP;
@@ -381,12 +452,225 @@ unsafe fn drain(
         }
     }
 }
+// The first two fields are common to kernel arrays and ordinary maps. Do not
+// form a Map reference to the shorter kernel allocation.
+#[repr(C)]
+pub struct Header {
+    kind: u32,
+    creator: i32,
+}
+unsafe fn live(id: i32) -> Option<*mut Header> {
+    let mut kind = 0;
+    if bpftime_map_get_info(id, null_mut(), null_mut(), &mut kind) < 0
+        || !bpftime_rs_map_is_gpu(kind)
+    {
+        return None;
+    }
+    let p = bpftime_map_storage(id).cast::<Header>();
+    (p.as_ref()?.kind == kind).then_some(p)
+}
+unsafe fn locked<T>(id: i32, sys: bool, f: impl FnOnce(*mut Header) -> T) -> Result<T, i32> {
+    let map = live(id).ok_or(EBADF)?;
+    let lock = bpftime_map_lock(id, 0);
+    if lock.is_null() {
+        return Err(EBADF);
+    }
+    let rc = bpftime_shm_lock_acquire(lock, sys);
+    if rc != 0 {
+        return Err(rc);
+    }
+    let result = f(map);
+    bpftime_shm_lock_release(lock);
+    Ok(result)
+}
+/// # Safety
+/// Pass a live map allocation after local users have released their views.
 #[no_mangle]
-unsafe extern "C" fn nv_drain(p: *mut Map, ctx: *mut (), emit: Emit) {
-    let m = &*p;
-    drain(p.add(1).cast(), m.stride, m.entries, m.threads, ctx, emit)
+pub unsafe extern "C" fn bpftime_gpu_map_close(p: *mut Header) {
+    if (*p).creator == std::process::id() as i32 {
+        return;
+    }
+    match (*p).kind {
+        KERNEL => (*p.cast::<Array>()).close(),
+        HASH => release(&*p.cast(), false),
+        _ => (),
+    }
+}
+/// # Safety
+/// Pass a live map allocation once all users have stopped accessing it.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_destroy(p: *mut Header) {
+    let local = (*p).creator == std::process::id() as i32;
+    if (*p).kind == KERNEL {
+        if local {
+            (*p.cast::<Array>()).close()
+        }
+    } else if local || matches!((*p).kind, DEVICE | PER_THREAD) {
+        release(&*p.cast(), true)
+    }
 }
 
+/// # Safety
+/// Keep the map live and provide a readable key of the map's key size.
+/// Copy the borrowed result before its storage is reused or freed.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_lookup(id: i32, key: *const u8, sys: bool) -> *mut u8 {
+    locked(id, sys, |p| {
+        if key.is_null() {
+            return null_mut();
+        }
+        if (*p).kind == KERNEL {
+            return Array::access(p.cast(), key, Op::Lookup).unwrap_or(null_mut());
+        }
+        let limit = if option_env!("NV_GDRCOPY") == Some("1") {
+            bpftime_gpu_config(null_mut())
+        } else {
+            0
+        };
+        lookup(p.cast(), key, bpftime_mode() == 1, limit)
+    })
+    .unwrap_or(null_mut())
+}
+/// # Safety
+/// Keep the map live and provide a readable key and full value buffer,
+/// including all thread slots for per-thread maps.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_update(
+    id: i32,
+    key: *const u8,
+    value: *const u8,
+    flags: u64,
+    sys: bool,
+) -> i64 {
+    locked(id, sys, |p| {
+        if key.is_null() || value.is_null() {
+            return EINVAL;
+        }
+        if (*p).kind == KERNEL {
+            return Array::access(p.cast(), key, Op::Update(value, flags))
+                .err()
+                .unwrap_or(0);
+        }
+        update(p.cast(), key, value, flags, bpftime_mode() == 1)
+    })
+    .unwrap_or_else(|e| e)
+    .into()
+}
+/// # Safety
+/// Keep the map live and provide a readable key of the map's key size.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_delete(id: i32, key: *const u8, sys: bool) -> i64 {
+    locked(id, sys, |p| {
+        if key.is_null() {
+            return EINVAL;
+        }
+        if (*p).kind == KERNEL {
+            return Array::access(p.cast(), key, Op::Delete).err().unwrap_or(0);
+        }
+        delete(p.cast(), key)
+    })
+    .unwrap_or_else(|e| e)
+    .into()
+}
+/// # Safety
+/// Keep the map live. `key` must be null or readable for one key and `out`
+/// must be writable for one key.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_next_key(
+    id: i32,
+    key: *const u8,
+    out: *mut u8,
+    sys: bool,
+) -> i32 {
+    locked(id, sys, |p| {
+        if (*p).kind != KERNEL {
+            return next(p.cast(), key, out);
+        }
+        if out.is_null() {
+            return EINVAL;
+        }
+        let count = (*p.cast::<Array>()).count;
+        let i = if key.is_null() {
+            count
+        } else {
+            key.cast::<u32>().read_unaligned()
+        };
+        if i < count && i + 1 == count {
+            return ENOENT;
+        }
+        out.cast::<u32>()
+            .write_unaligned(if i < count { i + 1 } else { 0 });
+        0
+    })
+    .unwrap_or_else(|e| e)
+}
+/// # Safety
+/// Keep the map storage for `id` mapped and live throughout the call.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_map_thread_count(id: i32) -> u64 {
+    live(id)
+        .filter(|p| (**p).kind != KERNEL)
+        .map_or(0, |p| (*p.cast::<Map>()).threads as u64)
+}
+/// # Safety
+/// Keep the ring and `ctx` live while polling. `emit` may read each record
+/// only for the duration of the callback.
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
+    let Some(p) = live(id).filter(|p| (**p).kind == RING) else {
+        return EBADF;
+    };
+    let m = &*p.cast::<Map>();
+    drain(
+        p.cast::<Map>().add(1).cast(),
+        m.stride,
+        m.entries,
+        m.threads,
+        ctx.cast(),
+        emit,
+    );
+    0
+}
+
+pub unsafe fn descriptors() -> Vec<Info> {
+    let mut info = vec![Info::default(); 1024];
+    let imported = bpftime_mode() == 1;
+    for (i, out) in info.iter_mut().enumerate() {
+        let id = i as i32;
+        let mut a = Attr::default();
+        let mut kind = 0;
+        if bpftime_map_get_info(id, &mut a, null_mut(), &mut kind) < 0 {
+            continue;
+        }
+        let (mut buffer, mut threads) = (0, 0);
+        if bpftime_rs_map_is_gpu(a.kind) {
+            let Some(p) = live(id) else { continue };
+            if kind != (*p).kind || (imported && !mailbox::register()) {
+                continue;
+            }
+            if kind == KERNEL {
+                buffer = Array::address(p.cast());
+            } else {
+                buffer = address(p.cast(), imported);
+                threads = (*p.cast::<Map>()).threads as u64;
+            }
+            if buffer == 0 {
+                continue;
+            }
+        }
+        *out = Info {
+            enabled: 1,
+            key: a.key,
+            size: a.size,
+            count: a.count,
+            kind: a.kind,
+            pad: 0,
+            buffer,
+            threads,
+        };
+    }
+    info
+}
 #[test]
 fn ring_wrap_and_dirty_thread() {
     unsafe extern "C" fn emit(p: *const u8, n: u64, ctx: *mut ()) {
@@ -433,6 +717,7 @@ fn ring_drains_every_thread_with_one_four_byte_value() {
     assert_eq!(ring.map(|thread| thread[0]), [1, 1, 1]);
 }
 
+#[cfg(not(native))]
 #[test]
 fn address_during_transfer_and_retirement() {
     let map = Map {
@@ -449,10 +734,10 @@ fn address_during_transfer_and_retirement() {
         retired: AtomicBool::new(false),
     };
     device::publish_test_view(map.slot, map.token, 0x1000);
-    let address = || unsafe { nv_address((&raw const map).cast_mut(), true) };
+    let address = || unsafe { address((&raw const map).cast_mut(), true) };
     let result = map.view(false, |v| {
         std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
-        nv_release(&map, true);
+        release(&map, true);
         assert_eq!(address(), 0);
         assert!(!device::view_released(map.slot));
         assert_eq!(v.base, 0x1000);

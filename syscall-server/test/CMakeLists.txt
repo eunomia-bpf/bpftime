@@ -38,7 +38,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
         bpftime-shm-allocation-test-helper bpftime-map-syscall-test-helper)
     list(APPEND test_env BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR}
         SHM_HELPER=$<TARGET_FILE:bpftime-shm-allocation-test-helper>
-        MAP_HELPER=$<TARGET_FILE:bpftime-map-syscall-test-helper>
+        MAP_HELPER=$<TARGET_FILE:bpftime-map-syscall-test-helper> CUDA_ATTACH=$<BOOL:${BPFTIME_ENABLE_CUDA_ATTACH}>
         SERVER=$<TARGET_FILE:bpftime-syscall-server> AGENT=$<TARGET_FILE:bpftime-agent>
         DEFAULT_LOGGER_OUTPUT_PATH=${default_log} VERIFIER=$<BOOL:${ENABLE_EBPF_VERIFIER}>)
     list(APPEND test_link -C link-arg=$<TARGET_FILE:bpftime_ubpf_vm>

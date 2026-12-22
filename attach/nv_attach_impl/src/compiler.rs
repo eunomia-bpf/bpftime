@@ -41,13 +41,13 @@ impl Handle {
 }
 
 #[derive(Default)]
-struct Output {
+pub struct Output {
     error: Vec<u8>,
     info: Vec<u8>,
     elf: Vec<u8>,
 }
 #[no_mangle]
-extern "C" fn nv_attach_impl_create_compiler() -> *mut Output {
+pub extern "C" fn nv_attach_impl_create_compiler() -> *mut Output {
     const LC_ALL: i32 = 6; // Linux
     static INIT_LOCALE: std::sync::Once = std::sync::Once::new();
     // Early character classification can fault before locale initialization.
@@ -56,14 +56,20 @@ extern "C" fn nv_attach_impl_create_compiler() -> *mut Output {
     });
     Box::into_raw(Box::default())
 }
+/// # Safety
+/// Pass null or transfer sole ownership of a live handle from
+/// `nv_attach_impl_create_compiler`. Discard all borrowed outputs first.
 #[no_mangle]
-unsafe extern "C" fn nv_attach_impl_destroy_compiler(ptr: *mut Output) {
+pub unsafe extern "C" fn nv_attach_impl_destroy_compiler(ptr: *mut Output) {
     if !ptr.is_null() {
         drop(Box::from_raw(ptr))
     }
 }
+/// # Safety
+/// Use an exclusive live handle, NUL-terminated `ptx` and `count` pointers
+/// to NUL-terminated strings in `args`. This invalidates prior outputs.
 #[no_mangle]
-unsafe extern "C" fn nv_attach_impl_compile(
+pub unsafe extern "C" fn nv_attach_impl_compile(
     ptr: *mut Output,
     ptx: *const c_char,
     args: *const *const c_char,
@@ -99,16 +105,25 @@ fn log(bytes: Option<&Vec<u8>>) -> *const c_char {
         .filter(|b| !b.is_empty())
         .map_or(c"".as_ptr(), |b| b.as_ptr().cast())
 }
+/// # Safety
+/// Pass null or a live compiler handle. Read the borrowed log only until
+/// the next compile or destruction of the handle.
 #[no_mangle]
-unsafe extern "C" fn nv_attach_impl_get_info_log(p: *const Output) -> *const c_char {
+pub unsafe extern "C" fn nv_attach_impl_get_info_log(p: *const Output) -> *const c_char {
     log(p.as_ref().map(|out| &out.info))
 }
+/// # Safety
+/// Pass null or a live compiler handle. Read the borrowed log only until
+/// the next compile or destruction of the handle.
 #[no_mangle]
-unsafe extern "C" fn nv_attach_impl_get_error_log(p: *const Output) -> *const c_char {
+pub unsafe extern "C" fn nv_attach_impl_get_error_log(p: *const Output) -> *const c_char {
     log(p.as_ref().map(|out| &out.error))
 }
+/// # Safety
+/// Use an exclusive live handle and distinct writable `data` and `len` slots.
+/// The returned bytes are borrowed until the next compile or destruction.
 #[no_mangle]
-unsafe extern "C" fn nv_attach_impl_get_compiled_program(
+pub unsafe extern "C" fn nv_attach_impl_get_compiled_program(
     p: *mut Output,
     data: *mut *mut u8,
     len: *mut usize,

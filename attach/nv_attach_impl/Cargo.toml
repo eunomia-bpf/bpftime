@@ -1,9 +1,11 @@
 [package]
-name = "bpftime_nv_attach_rs"
+name = "bpftime-nv-attach-impl"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [lib]
-name = "bpftime_nv_attach_rs"
 crate-type = ["staticlib", "rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(native)'] }

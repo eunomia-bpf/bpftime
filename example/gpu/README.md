@@ -256,7 +256,7 @@ int kprobe_exec() {
 
 ### Attachment Types
 
-bpftime supports three attachment types for GPU kernels (defined in `attach/nv_attach_impl/nv_attach_impl.hpp:33-34`):
+The CUDA backend registers three GPU probe types in [the host runtime](../../attach/nv_attach_impl/src/runtime.rs).
 
 - **`ATTACH_CUDA_PROBE` (8)** - Executes eBPF code at kernel entry
 - **`ATTACH_CUDA_RETPROBE` (9)** - Executes eBPF code at kernel exit

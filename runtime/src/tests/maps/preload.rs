@@ -80,6 +80,7 @@ fn logging(out: String, msg: &str, visible: bool) {
 
 fixture!(session, map_syscall, || {
     for mode in [
+        "gpu-maps",
         "array-mmap",
         "first-updates",
         "socket-owner",
@@ -98,7 +99,13 @@ fixture!(session, map_syscall, || {
         if mode == "kprobe-verifier" && env!("VERIFIER") != "1" {
             continue;
         }
+        if mode == "gpu-maps" && env!("CUDA_ATTACH") != "1" {
+            continue;
+        }
         let mut cmd = helper(env!("MAP_HELPER"), mode, env!("SERVER"));
+        if mode == "gpu-maps" {
+            cmd.env("BPFTIME_MAP_GPU_THREAD_COUNT", "2");
+        }
         cmd.env("BPFTIME_SHM_MEMORY_MB", "16").env(LOG, "/dev/null");
         if mode == "kprobe-verifier" {
             cmd.env("BPFTIME_VERIFIER_LEVEL", "STRICT");
