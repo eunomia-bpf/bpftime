@@ -220,18 +220,6 @@ unsafe fn info(q: &Query) -> i32 {
     }
     0
 }
-unsafe fn lookup(fd: i32, key: Ptr, out: Ptr, len: usize) -> i32 {
-    let mut err = 0;
-    let src = bpftime_map_lookup(fd, key.cast(), &mut err);
-    if src.is_null() {
-        return if err < 0 { err } else { -ENOENT };
-    }
-    if out.is_null() {
-        return -EFAULT;
-    }
-    core::ptr::copy(src, out.cast(), len);
-    0
-}
 unsafe fn single(cmd: i32, a: &Element) -> i32 {
     let Element {
         fd,
@@ -243,10 +231,10 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
         perf::poll(true)
     }
     match cmd {
-        LOOKUP => lookup(
+        LOOKUP => map_lookup_copy(
             fd,
-            key,
-            value,
+            key.cast(),
+            value.cast(),
             bpftime_map_value_size_from_syscall(fd) as usize,
         ),
         UPDATE => fd::change(fd, key, Some(value), flags),
@@ -314,7 +302,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
                     if rc != 0 {
                         break rc;
                     }
-                    let rc = lookup(fd, k, value(i), vs);
+                    let rc = map_lookup_copy(fd, k.cast(), value(i).cast(), vs);
                     if rc != -ENOENT {
                         if rc < 0 {
                             b.count = 0;

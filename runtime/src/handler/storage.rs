@@ -76,7 +76,7 @@ pub unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
 pub(crate) struct Slab {
     refs: AtomicU32,
     seed: u32,
-    state: u64,
+    state: AtomicU64,
     offset: usize,
     locks: usize,
     plan: MapPlan,
@@ -101,15 +101,11 @@ impl Slab {
             is_stack: self.plan.ty == STACK,
             max_entries: self.plan.entries,
             value_size: self.plan.size,
-            state: (&raw const self.state).cast_mut(),
+            state: self.state.as_ptr(),
         }
     }
-    fn trace(&self) -> StackTraceMap {
-        StackTraceMap {
-            slots: self.data().cast(),
-            max_entries: self.plan.entries,
-            depth: (self.plan.size / 8) as usize,
-        }
+    unsafe fn trace(&self) -> Option<StackTraceMap<'_>> {
+        sys::View::new(self.base()).map(StackTraceMap)
     }
     fn bloom(&self) -> BloomFilter {
         BloomFilter {
@@ -330,13 +326,14 @@ impl Slab {
             Ok(QUEUE) => {
                 let mut v = null_mut();
                 self.locks().get_unchecked(0).with_lock(true, sys, || {
-                    v = queue::lookup(&mut self.queue());
+                    v = self.queue().front(self.state.load(Acquire));
                     0
                 });
                 v
             }
             Ok(STACK_TRACE) if !k.is_null() => {
-                stack_trace::lookup(&self.trace(), sys::read_key(k)).cast()
+                let h = some_or_return!(self.trace(), null_mut());
+                stack_trace::lookup(&h, sys::read_key(k)).cast()
             }
             Ok(KERNEL_USER_ARRAY) => kernel().map_or(null_mut(), |o| (o.lookup)(p.ty, d.cast(), k)),
             Ok(GPU_HASH) => bpftime_gpu_map_lookup(id, k, sys),
@@ -378,7 +375,7 @@ impl Slab {
                 })
             }
             STACK_TRACE => {
-                let h = &self.trace();
+                let h = &some_or_return!(self.trace(), -EINVAL);
                 if op == 4 {
                     stack_trace::next_key(h, k.cast(), v.cast())
                 } else if k.is_null() {
@@ -422,10 +419,23 @@ impl Slab {
 export!(fn bpftime_map_storage(fd: i32) -> Ptr => unsafe { map_slab(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), Slab::data)});
 export!(unsafe fn bpftime_map_lock(fd: i32, index: usize) -> *const ShmLock =>
     map_slab(fd).and_then(|m| m.locks().get(index)).map_or(null_mut(), core::ptr::from_ref));
-pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap> {
+pub(crate) struct StackTraceMap<'a>(sys::View<'a, Slab>);
+impl StackTraceMap<'_> {
+    pub(crate) fn entries(&self) -> u32 {
+        self.0.plan.entries
+    }
+    pub(crate) fn slot(&self, key: u32) -> Option<(&AtomicU64, &[AtomicU64])> {
+        return_if!(key >= self.entries(), None);
+        // SAFETY: each allocated row contains the state followed by depth frames.
+        let bytes = self.0.plan.size as usize + 8;
+        let offset = self.0.offset + key as usize * bytes;
+        unsafe { self.0.slice(offset, bytes / 8) }.split_first()
+    }
+}
+pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
     map_slab(fd)
         .filter(|m| m.plan.ty == STACK_TRACE)
-        .map(|m| m.trace())
+        .and_then(|m| m.trace())
 }
 pub unsafe fn ring_view(fd: i32) -> RingView {
     let m = some_or_return!(
@@ -494,4 +504,25 @@ pub unsafe fn bpftime_map_refs(fd: i32) -> u32 {
 }
 pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: *mut i32) -> Key {
     map_slab(fd).map_or_else(|| fail(err, -sys::ENOENT), |m| m.lookup(fd, k, true, err))
+}
+
+/// Copy a syscall result while matching the shared slot's atomic widths.
+pub unsafe fn map_lookup_copy(fd: i32, k: Key, out: Ptr, len: usize) -> i32 {
+    let m = some_or_return!(map_slab(fd), -sys::ENOENT as i32);
+    let mut err = 0;
+    let src = m.lookup(fd, k, true, &mut err);
+    if src.is_null() {
+        return if err < 0 { err } else { -sys::ENOENT as i32 };
+    }
+    return_if!(out.is_null(), -EFAULT as i32);
+    let p = &m.plan;
+    match p.backend {
+        ARRAY if p.array_kind == 1 => {
+            return_if!(len != array::stride(p.size) * p.ncpu as usize, INVALID);
+            p.cpu_parts(move |off, n| sys::atomic_load_bytes(src.add(off), out.add(off), n))
+        }
+        ARRAY | QUEUE | STACK_TRACE => sys::atomic_load_bytes(src, out, len),
+        _ => core::ptr::copy(src, out, len),
+    }
+    0
 }
