@@ -7,32 +7,6 @@ use std::{
 };
 
 extern "C" {
-    fn bpftime_add_software_perf_event(cpu: i32, ty: i32, config: i64) -> i32;
-    fn bpftime_configure_software_perf_event(
-        fd: i32,
-        rate: u64,
-        freq: bool,
-        target: i32,
-        enabled: bool,
-    ) -> i32;
-    fn bpftime_attach_perf_to_bpf(fd: i32, prog: i32) -> i32;
-    fn bpftime_perf_event_disable(fd: i32) -> i32;
-    fn bpftime_perf_data(fd: i32) -> *mut PerfData;
-    fn bpftime_perf_event_output(fd: i32, p: *const u8, n: usize) -> i32;
-    fn bpftime_shared_perf_event_output(fd: i32, p: *const u8, n: usize) -> i32;
-    fn bpf_perf_event_output(ctx: u64, map: u64, flags: u64, data: u64, n: u64) -> u64;
-    fn bpftime_get_software_perf_event_raw_buffer(fd: i32, len: usize, err: &mut i32) -> Ptr;
-    fn bpftime_ready(fd: i32) -> bool;
-    fn bpftime_shm_lock_acquire(lock: *const ShmLock, blocking: bool) -> i32;
-    fn bpftime_shm_lock_trylock_skips() -> u64;
-    fn bpftime_perf_event_count(s: Ptr, idle: bool) -> usize;
-    #[cfg(target_arch = "x86_64")]
-    fn bpftime_perf_event_tls(s: Ptr, pid: i32, tid: i32) -> u64;
-    fn bpftime_rs_clock(id: i32) -> u64;
-    fn bpftime_get_current_task(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
-    fn bpftime_get_current_task_tpbase_offset() -> i64;
-    fn bpftime_probe_read(dst: usize, n: isize, src: usize, d: u64, e: u64) -> i64;
-    fn bpf_probe_read_str(dst: usize, n: usize, src: u64, d: u64, e: u64) -> i64;
     fn bpf_obj_get_info_by_fd(fd: i32, info: Ptr, n: &mut u32) -> i32;
     fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
     fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
@@ -44,8 +18,8 @@ extern "C" {
 }
 
 fn event(cpu: i32) -> i32 {
-    let fd = unsafe { bpftime_add_software_perf_event(cpu, 0, 0) };
-    assert!(fd >= 0 && !unsafe { bpftime_perf_data(fd) }.is_null());
+    let fd = unsafe { bpftime_add_software_perf_event_at(-1, cpu, 0, 0) };
+    assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
     fd
 }
 fn page() -> usize {
@@ -105,7 +79,7 @@ fn concurrent_nonblocking_producers_and_size_limit() {
     let fd = event(0);
     let p = buffer(fd, 1 << 20, 0);
     let start = std::sync::Barrier::new(4);
-    let before = unsafe { bpftime_shm_lock_trylock_skips() };
+    let before = bpftime_shm_lock_trylock_skips();
     let accepted = thread::scope(|s| {
         let produce = |i| {
             start.wait();
@@ -520,7 +494,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
     let c = Collector::new();
     ticks(&c, 25, 10);
     assert!(get(old, 0) >= 5);
-    assert_eq!(unsafe { bpftime_perf_event_disable(fd) }, 0);
+    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
     ticks(&c, 1, 10);
     let frozen = get(old, 0);
     let (replacement, p) = counting(false);
@@ -528,7 +502,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
     ticks(&c, 10, 10);
     assert_eq!(get(old, 0), frozen);
     assert!(get(replacement, 0) >= 1);
-    assert_eq!(unsafe { bpftime_perf_event_disable(fd) }, 0);
+    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
     let (slow, p) = counting(false);
     let (fast, q) = counting(false);
     subscribe(&a, 1, p, 0);
@@ -586,7 +560,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         if workers == 0 && cpus == 1 {
             c.poll(false);
             pause_ms(150);
-            let before = unsafe { bpftime_rs_clock(1) };
+            let before = bpftime_rs_clock(1);
             c.poll(false);
             assert!(get(out, 0) >= 4);
             let (first, last) = (get(out, 2), get(out, 3));
@@ -609,7 +583,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             assert_eq!((count(false), count(true)), (0, 0));
         } else {
             for fd in fds {
-                assert_eq!(unsafe { bpftime_perf_event_disable(fd) }, 0);
+                assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
             }
             ticks(&c, 1, 10);
             let frozen = get(out, 0);
@@ -634,7 +608,71 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         c.poll(false);
         get(out, 0) > before
     }));
-    assert_eq!(unsafe { bpftime_perf_event_disable(fd) }, 0);
+    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
     env::remove_var("BPFTIME_PERF_STACK_BYTES");
     env::remove_var("BPFTIME_PERF_RING_PAGES");
+}
+
+#[test]
+fn mmapable_array_uses_kernel_stride() {
+    extern "C" {
+        fn bpf_map_update_elem(fd: i32, k: &u32, v: &u32, flags: u64) -> i32;
+        fn bpf_map_lookup_elem(fd: i32, k: &u32, v: &mut u32) -> i32;
+    }
+    let _session = Session::new("");
+    unsafe {
+        // The extensible options prefix ends with map_flags at offset 28.
+        let opts = [32u64, 0, 0, (1 << 10) << 32]; // BPF_F_MMAPABLE
+        let fd = bpf_map_create(
+            2,
+            c"stride_array".as_ptr(),
+            4,
+            4,
+            8,
+            (&raw const opts).cast_mut().cast(),
+        );
+        if fd < 0 && matches!(*__errno_location(), 1 | 13 | 19 | 38) {
+            std::eprintln!("privileged BPF map creation unavailable");
+            return;
+        }
+        assert!(fd >= 0);
+        let _owner = OwnedFd::from_raw_fd(fd);
+        // BPF_OBJ_GET_INFO_BY_FD has the same leading type/id words for maps.
+        let mut info = [0u32; 64];
+        assert_eq!(
+            bpf_obj_get_info_by_fd(fd, info.as_mut_ptr().cast(), &mut 256),
+            0
+        );
+        let attr = MapAttr {
+            ty: 1002,
+            key_size: 4,
+            value_size: 4,
+            max_ents: 8,
+            kernel_bpf_map_id: info[1],
+            ..Default::default()
+        };
+        let map = bpftime_maps_create(-1, c"stride".as_ptr(), attr);
+        assert!(map >= 0);
+        let mut got = 0;
+        for k in 0..8 {
+            let w = 0x9e3779b1u32.wrapping_mul(k + 1);
+            assert_eq!(bpf_map_update_elem(fd, &k, &w, 0), 0);
+            let ptr = bpftime_map_lookup_elem(map, (&raw const k).cast()).cast::<u32>();
+            assert_eq!(ptr.as_ref(), Some(&w));
+            let u = 0x85ebca77u32 ^ (k * 0x01010101);
+            assert_eq!(
+                bpftime_map_update_elem(map, (&raw const k).cast(), (&raw const u).cast(), 0),
+                0
+            );
+            assert_eq!(bpf_map_lookup_elem(fd, &k, &mut got), 0);
+            assert_eq!(got, u);
+        }
+        assert_eq!(
+            bpftime_map_delete_elem(map, std::ptr::from_ref(&4).cast()),
+            0
+        );
+        assert_eq!(bpf_map_lookup_elem(fd, &4, &mut got), 0);
+        assert_eq!(got, 0);
+        bpftime_close(map);
+    }
 }

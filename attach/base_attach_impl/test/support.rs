@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: MIT
 use std::{
-    cell::UnsafeCell,
     env,
     ffi::{c_char, CStr, CString},
     mem::zeroed,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, AtomicU64},
     thread,
     time::Duration,
 };
 
 type Ptr = *mut u8;
 type Name = *const c_char;
-type ShmLock =
-    UnsafeCell<[u64; 6 + cfg!(all(target_arch = "aarch64", target_env = "gnu")) as usize]>;
-include!(concat!(std::env!("OUT_DIR"), "/abi.rs"));
+use bpftime_perf_event::*;
+use bpftime_runtime_rs::*;
+use bpftime_kernel_user_map as _;
 
 extern "C" {
     fn __errno_location() -> *mut i32;
@@ -22,30 +20,6 @@ extern "C" {
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_destroy_global_shm();
-    fn bpftime_rs_shm_remove(name: Name) -> bool;
-    fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32;
-    fn bpftime_progs_create(fd: i32, code: *const u64, n: usize, name: Name, kind: i32) -> i32;
-    fn bpftime_map_update_elem(fd: i32, key: &i32, val: &i32, flags: u64) -> i64;
-    fn bpftime_map_lookup_elem(fd: i32, key: &i32) -> Ptr;
-    fn bpftime_attach_ctx_create() -> Ptr;
-    fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
-    fn bpftime_ctx_destroy(ctx: Ptr);
-    fn bpftime_program(ctx: Ptr, fd: i32) -> Ptr;
-    fn bpftime_rs_exec(
-        prog: Ptr,
-        data: Ptr,
-        n: usize,
-        out: &mut u64,
-        signal: bool,
-        link: Ptr,
-    ) -> i32;
-    fn bpftime_tls_state() -> *mut HelperTls;
-    fn bpftime_perf_event_new() -> Ptr;
-    fn bpftime_perf_event_poll(s: Ptr, ctx: Ptr, only_async: bool) -> usize;
-    fn bpftime_perf_event_drop(s: Ptr);
-    fn bpftime_shm_lock_release(lock: *const ShmLock);
     fn bpf_map_create(kind: i32, name: Name, key: u32, val: u32, n: u32, opts: Ptr) -> i32;
 }
 
@@ -73,8 +47,8 @@ impl Drop for Session {
 }
 
 struct Collector {
-    sampler: Ptr,
-    ctx: Ptr,
+    sampler: *mut Sampler,
+    ctx: *mut std::ffi::c_void,
 }
 // Only one thread polls. Workers execute already-loaded programs through the shared context.
 unsafe impl Sync for Collector {}
@@ -89,7 +63,7 @@ impl Collector {
         }
     }
     fn poll(&self, only_async: bool) -> usize {
-        unsafe { bpftime_perf_event_poll(self.sampler, self.ctx, only_async) }
+        unsafe { bpftime_perf_event_poll(self.sampler, self.ctx.cast(), only_async) }
     }
     fn run<T>(&self, fd: i32, ctx: &mut T) -> u64 {
         unsafe {
@@ -129,16 +103,16 @@ fn map_with_id(kind: i32, n: u32, id: u32) -> i32 {
     fd
 }
 fn put(fd: i32, key: i32, value: i32) {
-    assert_eq!(unsafe { bpftime_map_update_elem(fd, &key, &value, 0) }, 0);
+    assert_eq!(unsafe { bpftime_map_update_elem(fd, (&raw const key).cast(), (&raw const value).cast(), 0) }, 0);
 }
 fn get(fd: i32, key: i32) -> u64 {
     unsafe {
-        let value = bpftime_map_lookup_elem(fd, &key).cast::<u64>();
+        let value = bpftime_map_lookup_elem(fd, (&raw const key).cast()).cast::<u64>();
         *value.as_ref().unwrap()
     }
 }
 fn prog(name: &CStr, kind: i32, code: &[u64]) -> i32 {
-    let fd = unsafe { bpftime_progs_create(-1, code.as_ptr(), code.len(), name.as_ptr(), kind) };
+    let fd = unsafe { bpftime_progs_create(-1, code.as_ptr().cast(), code.len(), name.as_ptr(), kind) };
     assert!(fd >= 0, "{name:?}: {fd}");
     fd
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
+#[cfg(not(all(test, native_tests)))]
+use crate::context::hooks::bpftime_syscall_server__dispatch_raw_syscall;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 use rootless_map_files::Resolution;
 
@@ -49,18 +51,6 @@ unsafe extern "C" {
         arg: Ptr,
     ) -> i32;
     fn pthread_detach(tid: usize) -> i32;
-    fn bpftime_syscall_server__dispatch_raw_syscall(
-        nr: i64,
-        a: i64,
-        b: i64,
-        c: i64,
-        d: i64,
-        e: i64,
-        f: i64,
-        g: i64,
-        h: i64,
-        i: i64,
-    ) -> i64;
 }
 
 unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {

@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 fn update(slots: &[AtomicI32], pid: i32, add: bool) -> bool {
-    unsafe { bpftime_rs_pid_update(slots.as_ptr().cast(), slots.len(), pid, add) }
+    update_pid(slots, pid, add)
 }
 fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
     slots
@@ -163,7 +163,10 @@ mod linux {
             for _ in 0..2 {
                 assert!(bpftime_agent_pid(getpid(), true));
             }
-            assert!(core::slice::from_raw_parts(bpftime_pid_slots(false), 1024).contains(&getpid()));
+            assert!(pid_slots(false)
+                .unwrap()
+                .iter()
+                .any(|slot| slot.load(Acquire) == getpid()));
             assert!(bpftime_agent_pid(getpid(), false));
         });
     }

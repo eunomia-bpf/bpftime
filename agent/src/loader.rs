@@ -1,33 +1,14 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 
-// Read-only view of the BootstrapConfig ABI returned by agent_config.
-#[repr(C)]
-pub(super) struct BootstrapConfig {
-    global_shm_name: [c_char; 256],
-    allow_process: [c_char; 1024],
-    deny_process: [c_char; 1024],
-    log_output: [c_char; 1024],
-    host_procfs: [c_char; 1024],
-    has_log_output: bool,
-    pub(super) enable_agent_ipc: bool,
-    go_seccomp: bool,
-    invalid_process_filter: bool,
-}
 extern "C" {
-    pub(super) fn agent_config() -> *const BootstrapConfig;
-    fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: &mut i32) -> i32;
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
 }
 // The Darwin initializer can run before the runtime snapshots the environment.
 #[cfg(target_os = "macos")]
 pub(super) unsafe fn preload_ready() -> bool {
-    extern "C" {
-        fn bpftime_rs_bootstrap_config(cfg: *mut BootstrapConfig);
-        fn bpftime_rs_shm_exists(name: Args) -> bool;
-    }
     let cfg = agent_config();
-    bpftime_rs_bootstrap_config(cfg.cast_mut());
+    bootstrap(&mut *cfg.cast_mut());
     !skip_agent(null()) && bpftime_rs_shm_exists((*cfg).global_shm_name.as_ptr())
 }
 

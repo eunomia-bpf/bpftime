@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "bpftime"
 version = "1.0.0"
+dependencies = [
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime-object"
@@ -15,6 +18,12 @@ name = "bpftime_agent"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
+ "bpftime_frida",
+ "bpftime_inline_hook",
+ "bpftime_kernel_user_map",
+ "bpftime_runtime",
+ "bpftime_syscall_trace",
+ "bpftime_trap",
 ]
 
 [[package]]
@@ -29,27 +38,41 @@ name = "bpftime_attach_base"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_kernel_user_map",
+ "bpftime_perf_event",
+ "bpftime_runtime",
 ]
 
 [[package]]
 name = "bpftime_attach_common"
 version = "0.1.0"
+dependencies = [
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime_frida"
 version = "0.1.0"
+dependencies = [
+ "bpftime_runtime",
+ "bpftime_uprobe",
+]
 
 [[package]]
 name = "bpftime_inline_hook"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_runtime",
  "verihook",
 ]
 
 [[package]]
 name = "bpftime_kernel_user_map"
 version = "0.1.0"
+dependencies = [
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime_nv_attach_rs"
@@ -58,24 +81,41 @@ version = "0.1.0"
 [[package]]
 name = "bpftime_perf_event"
 version = "0.1.0"
+dependencies = [
+ "bpftime_kernel_user_map",
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime_runtime"
 version = "0.1.0"
+dependencies = [
+ "bpftime_vm",
+]
 
 [[package]]
 name = "bpftime_simple"
 version = "0.1.0"
+dependencies = [
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime_syscall_server_rs"
 version = "0.2.0"
+dependencies = [
+ "bpftime_kernel_user_map",
+ "bpftime_perf_event",
+ "bpftime_runtime",
+ "bpftime_syscall_trace",
+]
 
 [[package]]
 name = "bpftime_syscall_trace"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_runtime",
 ]
 
 [[package]]
@@ -83,17 +123,24 @@ name = "bpftime_transformer"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_runtime",
 ]
 
 [[package]]
 name = "bpftime_trap"
 version = "0.1.0"
+dependencies = [
+ "bpftime_attach_base",
+ "bpftime_runtime",
+ "bpftime_uprobe",
+]
 
 [[package]]
 name = "bpftime_uprobe"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_runtime",
 ]
 
 [[package]]
@@ -103,6 +150,13 @@ version = "0.1.0"
 [[package]]
 name = "bpftimetool"
 version = "0.1.0"
+dependencies = [
+ "bpftime_frida",
+ "bpftime_kernel_user_map",
+ "bpftime_runtime",
+ "bpftime_syscall_server_rs",
+ "bpftime_trap",
+]
 
 [[package]]
 name = "frida_bootstrap"

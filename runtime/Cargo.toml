@@ -5,7 +5,13 @@ edition.workspace = true
 publish.workspace = true
 build = "build.rs"
 
+[features]
+std = ["bpftime_vm/std"]
+
 [lib]
 name = "bpftime_runtime_rs"
 path = "src/lib.rs"
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+bpftime_vm = { path = "../vm/vm-core" }

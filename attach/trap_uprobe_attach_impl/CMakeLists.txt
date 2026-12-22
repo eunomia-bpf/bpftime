@@ -1,24 +1,14 @@
-if(TARGET bpftime_frida_uprobe_attach_impl)
-    # Both backends use the same resolver. Link it exactly once.
-    set(resolver bpftime_frida_uprobe_attach_impl)
-else()
-    uprobe_resolver()
+if(NOT TARGET bpftime_frida_uprobe_attach_impl)
     target_compile_definitions(bpftime_base_attach_impl INTERFACE BPFTIME_HAVE_TRAP_ATTACH=1)
 endif()
-attach_object(trap bpftime_trap_attach . ${ops_sources})
-add_custom_command(OUTPUT ${obj} APPEND
-    COMMAND ${CMAKE_OBJCOPY} --wildcard --keep-global-symbol=bpftime_trap_* ${obj})
-add_library(bpftime_trap_uprobe_attach_impl STATIC ${uprobe_sources} ${obj})
-set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
-add_dependencies(bpftime_trap_uprobe_attach_impl bpftime_base_attach_impl spdlog::spdlog)
-
+attach_archive(trap bpftime_trap_attach bpftime_trap_uprobe_attach_impl ${ops_sources} ${resolver_sources})
 set(TRAP_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of trap uprobe impl")
 
 target_include_directories(bpftime_trap_uprobe_attach_impl
     PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src
     PUBLIC ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE} ${BASE_ATTACH_IMPL_INCLUDE})
 
-target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC ${resolver} bpftime_base_attach_impl spdlog::spdlog dl pthread)
+target_link_libraries(bpftime_trap_uprobe_attach_impl PUBLIC dl pthread)
 # Resolve PLT entries before the first signal, including in late-loaded DSOs.
 target_link_options(bpftime_trap_uprobe_attach_impl INTERFACE -Wl,-z,now)
 

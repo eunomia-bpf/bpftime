@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! C ABI boundary for the runtime.
+//! Runtime operations and the subset exported to native callers.
+//!
+//! # Safety
+//! For unsafe operations, keep the shared session mapped and the referenced
+//! handles live. Pointers must cover the specified sizes, strings must be
+//! terminated, and output buffers must be writable. Registered callbacks and
+//! their contexts must remain valid until deregistration and quiescence.
 use crate::logger;
 use crate::map::lpm_trie::Header as Trie;
 use crate::prog::audit::{self, Insn};
 use crate::prog::ufunc;
-use crate::shm::lock::{self, ShmLock, ShmLockGuard};
+use crate::shm::lock::{self, ShmLock};
 use crate::shm::ring::{Ring, Wrap};
 use crate::shm::{self, handler_manager, pid_set, segment, session};
 use crate::sys;
@@ -29,7 +35,7 @@ pub(crate) struct AttachRegistry {
 }
 #[path = "attach/owner.rs"]
 mod owner;
-pub(crate) use owner::*;
+pub use owner::*;
 record!(BootstrapConfig {
     global_shm_name: [c_char; 256],
     allow_process: [c_char; 1024],
@@ -75,12 +81,9 @@ pub(crate) fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
     let p = unsafe { getenv(key.as_ptr()) };
     read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
 }
-export!(unsafe fn bpftime_rs_bootstrap_config(config: *mut BootstrapConfig) =>
-    config.as_mut().into_iter().for_each(crate::config::bootstrap));
+pub use crate::config::{apply as apply_config, bootstrap};
 export!(unsafe fn bpftime_rs_config_defaults(vm: Name, log: Name) -> RuntimeConfig =>
     crate::config::defaults(name_bytes(vm), name_bytes(log)));
-export!(unsafe fn bpftime_rs_config_from_env(config: *mut RuntimeConfig) =>
-    config.as_mut().into_iter().for_each(crate::config::apply));
 record!(QueueStackMap {
     is_stack: u8, value_size: u32, max_entries: u32, data: *mut u8, state: *mut u64,
 });
@@ -110,7 +113,9 @@ pub(crate) struct MapPlan {
     pub(crate) non_linux_libbpf: bool,
 }
 export!(fn bpftime_rs_map_is_gpu(t: i32) -> bool => dispatch::is_gpu(t));
-export!(unsafe fn bpftime_register_map_ops(ty: i32, ops: *const u8) -> i32 => storage::register(ty, ops));
+pub unsafe fn bpftime_register_map_ops(ty: i32, ops: *const u8) -> i32 {
+    storage::register(ty, ops)
+}
 unsafe fn map_init_data(p: &MapPlan, data: *mut u8) {
     if p.backend == dispatch::HASH {
         hash::init(data, p);
@@ -125,9 +130,9 @@ mod async_ring;
 mod storage;
 #[path = "handler/table.rs"]
 mod table;
-pub(crate) use async_ring::*;
-pub(crate) use storage::*;
-pub(crate) use table::*;
+pub use async_ring::*;
+pub use storage::*;
+pub use table::*;
 unsafe fn map_cpu(p: &MapPlan, data: *mut u8, key: *const u8, cpu: u32) -> *mut u8 {
     return_if!(cpu >= p.ncpu, null_mut());
     match p.backend {
@@ -328,7 +333,9 @@ extern "C" {
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
-export!(fn bpftime_rs_clock(id: i32) -> u64 => sys::helpers::clock(id).unwrap_or(0));
+pub fn bpftime_rs_clock(id: i32) -> u64 {
+    sys::helpers::clock(id).unwrap_or(0)
+}
 fn monotonic() -> u64 {
     bpftime_rs_clock(algorithms::MONOTONIC)
 }
@@ -540,7 +547,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         }
         if trace {
             return_if!(used > logger::MAX, -sys::ENOSPC);
-            bpftime_log_emit(-1, buf.as_ptr(), used);
+            log_emit(-1, buf.get(..used).unwrap_or_default());
             return used as i64;
         }
         if size != 0 {
@@ -634,7 +641,15 @@ pub(crate) unsafe fn local_identity() -> u64 {
     }
     (*t).local
 }
-export!(unsafe fn bpftime_get_current_pid_tgid(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => identity());
+pub unsafe extern "C" fn bpftime_get_current_pid_tgid(
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    identity()
+}
 #[inline(always)]
 pub(crate) unsafe fn identity() -> u64 {
     let t = tls();
@@ -658,8 +673,12 @@ unsafe fn cold_identity(t: *mut HelperTls) -> u64 {
     }
     id
 }
-export!(fn bpftime_get_current_task_tpbase_offset() -> i64 => sys::task::tp_offset());
-export!(unsafe fn bpftime_get_current_task(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => sys::task::current());
+pub fn bpftime_get_current_task_tpbase_offset() -> i64 {
+    sys::task::tp_offset()
+}
+pub unsafe extern "C" fn bpftime_get_current_task(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    sys::task::current()
+}
 
 // Publish a basename inside BSS once per image. The base itself means
 // "initializing": concurrent callers use their own stack without waiting.
@@ -715,8 +734,9 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
     dst.add(n).write_bytes(0, size - n);
     0
 }
-export!(unsafe fn bpftime_get_current_comm(dst: u64, n: u64, _: u64, _: u64, _: u64) -> u64 =>
-    comm(dst as *mut c_char, n as usize) as u64);
+pub unsafe extern "C" fn bpftime_get_current_comm(dst: u64, n: u64, _: u64, _: u64, _: u64) -> u64 {
+    comm(dst as *mut c_char, n as usize) as u64
+}
 unsafe fn write_out<T>(out: *mut T, value: T) {
     if !out.is_null() {
         out.write(value)
@@ -799,7 +819,15 @@ unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     copy(src as *const u8, dst as *mut u8, n);
     0
 }
-export!(unsafe fn bpftime_probe_read(dst: usize, n: isize, src: usize, _: u64, _: u64) -> i64 => probe(dst, n as usize, src));
+pub unsafe extern "C" fn bpftime_probe_read(
+    dst: usize,
+    n: isize,
+    src: usize,
+    _: u64,
+    _: u64,
+) -> i64 {
+    probe(dst, n as usize, src)
+}
 unsafe extern "C" fn bpftime_probe_write_user(
     dst: usize,
     src: usize,
@@ -822,7 +850,6 @@ unsafe extern "C" fn bpftime_probe_write_user(
     }
     probe_copy(0, dst, src, n as usize, true)
 }
-#[no_mangle]
 pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u64, _: u64) -> i64 {
     return_if!(n == 0, 0);
     if synthetic(src as usize) {
@@ -926,7 +953,7 @@ record!(HelperEntry {
     name: Name,
     func: Address
 });
-pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
+pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     macro_rules! entry {
         ($id:ident, $f:path) => {entry!($id, $id, $f)};
         ($id:ident, $name:ident, $f:path) => {
@@ -1007,12 +1034,6 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         3 => UFUNC,
         _ => &[],
     }
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_helpers(group: u32, count: *mut usize) -> *const HelperEntry {
-    let entries = helper_entries(group);
-    *count = entries.len();
-    entries.as_ptr()
 }
 
 /// Consumer callback for [`bpftime_poll_from_ringbuf`]; negative stops draining.
@@ -1136,8 +1157,7 @@ pub(crate) unsafe fn bpftime_ring_reserve(fd: i32, size: u64, err_out: *mut i32)
     r.advance(&ring);
     data.add(offset + HEADER)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ringbuf_submit(fd: i32, sample: *mut u8, discard: i32) {
+pub unsafe fn bpftime_ringbuf_submit(fd: i32, sample: *mut u8, discard: i32) {
     let RingView { data, cap, .. } = ring_view(fd);
     let offset = (sample as usize).saturating_sub(data as usize);
     return_if!(
@@ -1228,7 +1248,6 @@ fn perf_output_result(rc: i32) -> u64 {
 
 // Consumers poll every slot, so migration after the CPU lookup is harmless.
 // Never pin the caller or change its affinity to emulate per-CPU delivery.
-#[no_mangle]
 pub unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, sz: u64) -> u64 {
     let fd = algorithms::map_fd(m);
     return_if!(!valid_buffer(d, sz), u64::MAX);
@@ -1286,8 +1305,14 @@ unsafe fn instructions(p: *const u8, n: usize) -> impl ExactSizeIterator<Item = 
     let len = crate::prog::instruction_bytes(p, n).map_or(0, |_| n);
     (0..len).map(move |i| p.cast::<Insn>().add(i).read_unaligned())
 }
-export!(unsafe fn bpftime_audit_async_insns(data: *const u8, count: usize) -> u8 =>
-    audit::inspect(instructions(data, count), &[], false).1);
+pub fn audit_async(words: &[u64]) -> u8 {
+    audit::inspect(
+        unsafe { instructions(words.as_ptr().cast(), words.len()) },
+        &[],
+        false,
+    )
+    .1
+}
 record!(ProgState {
     owner: *const u8, next: *const u8, name: Name, data: *mut u8, count: usize, vm: *mut c_void, native: Native,
     loaded: bool, signal_ready: bool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
@@ -1295,24 +1320,8 @@ record!(ProgState {
 });
 type Program = *mut ProgState;
 type Name = *const c_char;
-type Bounds = unsafe extern "C" fn(Ptr, u64, u64) -> bool;
-type Value = unsafe extern "C" fn(u64) -> u64;
 type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-type ById = Option<unsafe extern "C" fn(u32) -> u64>;
-extern "C" {
-    fn ebpf_create(name: Name) -> Ptr;
-    fn ebpf_get_vm_name(vm: Ptr) -> Name;
-    fn ebpf_destroy(vm: Ptr);
-    fn ebpf_register_data_bounds_check(vm: Ptr, check: Bounds, ctx: Ptr) -> i32;
-    fn ebpf_set_lddw_helpers(vm: Ptr, fd: ById, idx: ById, val: Value, var: ById, code: ById);
-    fn ebpf_register(vm: Ptr, id: u32, name: Name, func: Ptr) -> i32;
-    fn ebpf_load(vm: Ptr, data: *const u8, len: u32, err: *mut *mut c_char) -> i32;
-    fn ebpf_compile(vm: Ptr, err: *mut *mut c_char) -> Native;
-    fn ebpf_aot_signal_safe(vm: Ptr, check: extern "C" fn(u32, *const c_void) -> bool) -> bool;
-    fn ebpf_load_aot_object(vm: Ptr, data: *const u8, len: usize) -> Native;
-    fn ebpf_unload_code(vm: Ptr);
-    fn ebpf_exec(vm: Ptr, ctx: Ptr, len: usize, out: *mut u64) -> i32;
-}
+use bpftime_vm::*;
 
 // The nonmoving owner retains the name and private instruction copy until destruction.
 #[no_mangle]
@@ -1327,16 +1336,23 @@ pub unsafe extern "C" fn bpftime_rs_prog_init(p: Program, backend: Name) {
         let code = core::slice::from_raw_parts_mut(p.data.cast(), p.count);
         audit::neutralize(code);
     }
-    p.vm = ebpf_create(backend);
-    ebpf_register_data_bounds_check(p.vm, in_segment, null_mut());
-    ebpf_set_lddw_helpers(p.vm, Some(map_ptr_by_fd), None, map_val, None, None);
+    p.vm = ebpf_create(backend).cast();
+    ebpf_register_data_bounds_check(p.vm.cast(), Some(in_segment), null_mut());
+    ebpf_set_lddw_helpers(
+        p.vm.cast::<Vm>().as_mut(),
+        Some(map_ptr_by_fd),
+        None,
+        Some(map_val),
+        None,
+        None,
+    );
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_register(p: Program, id: u32, name: Name, func: Ptr) -> i32 {
     let p = &mut *p;
     let slot = some_or_return!(p.helpers.get_mut(id as usize), -EINVAL as i32);
     let label = if name.is_null() { c"".as_ptr() } else { name };
-    let rc = ebpf_register(p.vm, id, label, func);
+    let rc = ebpf_register(p.vm.cast(), id, label, func);
     if rc == 0 {
         p.signal_ready = false;
         *slot = audit::registered(signal_safe(id, func.cast()));
@@ -1376,20 +1392,7 @@ fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: &[u8], value: u64) {
     }
 }
 
-// Return the validated instruction extent without exposing the handler layout.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_prog_insns(fd: i32, count: *mut usize) -> *const u8 {
-    let h = some_or_return!(get(fd, 3), null_mut());
-    return_if!(
-        count.is_null() || h.aux == 0 || h.aux.checked_mul(8) != Some(h.len),
-        null_mut()
-    );
-    *count = h.aux;
-    h.data()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_init_standalone(p: Program) -> Name {
+pub unsafe fn bpftime_init_standalone(p: Program) -> Name {
     let vm = (*bpftime_config()).vm_name.as_ptr();
     bpftime_rs_prog_init(p, vm);
     register_group(p, 1);
@@ -1402,12 +1405,11 @@ unsafe fn register_group(p: Program, id: u32) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_prog_aot(p: Program, data: *const u8, len: usize) -> i32 {
+pub unsafe fn bpftime_rs_prog_aot(p: Program, data: *const u8, len: usize) -> i32 {
     (*p).reset(true);
     (*p).native = None;
     (*p).loaded = false;
-    let Some(f) = ebpf_load_aot_object((*p).vm, data, len) else {
+    let Some(f) = ebpf_load_aot_object((*p).vm.cast(), data, len) else {
         program_error(&*p, c"Program %s AOT load failed", -1, false);
         return -1;
     };
@@ -1421,22 +1423,22 @@ pub unsafe extern "C" fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i3
     (*p).loaded = false;
     if destroy || (*p).aot || (*p).native.is_none() {
         (*p).native = None;
-        ebpf_unload_code((*p).vm);
+        ebpf_unload_code((*p).vm.cast());
     }
     if destroy {
-        ebpf_destroy((*p).vm);
+        ebpf_destroy((*p).vm.cast());
     }
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: Name) -> i32 {
     let device = (*p).cuda || (*p).rocm;
-    let vm = (*p).vm;
+    let vm = (*p).vm.cast::<Vm>();
     // Additional links must not write state visible to armed traps.
     match signal {
         true if (*p).signal_ready => return 0,
         true if !(*p).loaded => return -EINVAL as i32,
-        true => backend = ebpf_get_vm_name(vm),
+        true => backend = ebpf_get_vm_name(vm.as_ref()),
         false => {
             (*p).reset(false);
             (*p).loaded = false;
@@ -1455,7 +1457,8 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     let jit = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
     // A signal link requires both the bytecode audit and the actual
     // relocated helper implementations to pass before it can be armed.
-    let external = device || ((*p).aot && (!signal || !ebpf_aot_signal_safe(vm, signal_safe)));
+    let external =
+        device || ((*p).aot && (!signal || !ebpf_aot_signal_safe(vm.as_ref(), signal_safe)));
     let (pc, bits) = audit::validate(words.clone(), &(*p).helpers, signal, jit, external);
     let rejected = words.nth(pc as usize);
     if !signal {
@@ -1464,7 +1467,7 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     }
     if rejected.is_some() {
         let name = name_bytes((*p).name);
-        bpftime_log_emit(4, name.as_ptr(), name.len());
+        log_emit(4, name);
         return -(if signal { sys::ENOTSUP } else { EINVAL }) as i32;
     }
     if !signal || (*p).native.is_none() {
@@ -1518,7 +1521,7 @@ pub unsafe extern "C" fn bpftime_rs_exec(
                 *val = f(ctx, len);
                 0
             }
-            None => ebpf_exec((*p).vm, ctx, len, val),
+            None => ebpf_exec((*p).vm.cast(), ctx, len, val),
         },
         |val| *out = val,
     );
@@ -1589,31 +1592,19 @@ unsafe fn perf_ring_output(
     )
 }
 // The caller supplies capacity initialized, lock-free atomic int32 slots.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_pid_update(
-    table: *const u8,
-    capacity: usize,
-    pid: i32,
-    insert: bool,
-) -> bool {
-    use core::sync::atomic::AtomicI32;
-    let slots = table.cast::<AtomicI32>();
-    return_if!(
-        slots.is_null()
-            || !slots.is_aligned()
-            || capacity > isize::MAX as usize / size_of::<AtomicI32>()
-            || pid <= 0,
-        false
-    );
-    let slots = core::slice::from_raw_parts(slots, capacity);
-    return_if!(insert, pid_set::add(slots, pid));
-    pid_set::remove(slots, pid)
+pub fn update_pid(slots: &[core::sync::atomic::AtomicI32], pid: i32, insert: bool) -> bool {
+    return_if!(pid <= 0, false);
+    if insert {
+        pid_set::add(slots, pid)
+    } else {
+        pid_set::remove(slots, pid)
+    }
 }
-export!(fn bpftime_possible_cpus() -> i32 => platform::bpftime_possible_cpus());
-export!(fn bpftime_get_current_cpu() -> i32 => platform::current_cpu(platform::tls()));
-export!(fn my_sched_getcpu() -> i32 => platform::my_sched_getcpu());
-#[no_mangle]
-pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 {
+pub use platform::{bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu};
+pub fn bpftime_get_current_cpu() -> i32 {
+    platform::current_cpu(platform::tls())
+}
+pub fn bpftime_get_perf_output_cpu() -> i32 {
     let n = bpftime_possible_cpus();
     let t = platform::tls();
     let b = t.cpu.get();
@@ -1622,7 +1613,6 @@ pub extern "C" fn bpftime_get_perf_output_cpu() -> i32 {
     return_if!((0..n).contains(&cpu), cpu);
     b.max(0) % n
 }
-export!(fn bpftime_vcpu_slot_count() -> i32 => platform::bpftime_vcpu_slot_count());
 pub(crate) fn claim_or_get_async_slot() -> i32 {
     let t = platform::tls();
     return_if!(
@@ -1653,20 +1643,22 @@ pub(crate) unsafe fn trigger(name: Name, index: i32) -> bool {
     }
     trigger
 }
-export!(fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool => platform::tls().enter(prefer_async_slot));
-export!(fn bpftime_leave_bpf_exec() => platform::tls().leave());
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_vcpu_override_enter(vcpu: i32, cpu: *mut i32, leased: *mut bool) {
+pub fn bpftime_enter_bpf_exec(prefer_async_slot: bool) -> bool {
+    platform::tls().enter(prefer_async_slot)
+}
+pub fn bpftime_leave_bpf_exec() {
+    platform::tls().leave()
+}
+pub fn override_vcpu(vcpu: i32) -> (i32, bool) {
     let t = platform::tls();
-    write_out(cpu, t.cpu.get());
-    write_out(leased, t.leased.get());
+    let old = (t.cpu.get(), t.leased.get());
     if vcpu >= 0 {
         t.cpu.set(vcpu);
         t.leased.set(false);
     }
+    old
 }
-#[no_mangle]
-pub extern "C" fn bpftime_vcpu_override_leave(cpu: i32, leased: bool) {
+pub fn restore_vcpu((cpu, leased): (i32, bool)) {
     let t = platform::tls();
     t.cpu.set(cpu);
     t.leased.set(leased);
@@ -1731,7 +1723,7 @@ mod synthetic_tests {
 
 // By-value ebpf_ufunc_func_info with integer type tags.
 #[repr(C)]
-pub(crate) struct Ufunc {
+pub struct Ufunc {
     pub name: [u8; 64],
     pub func: Ptr,
     pub ret: u32,
@@ -1743,10 +1735,11 @@ pub(crate) struct Ufunc {
 type Resolver = Option<unsafe extern "C" fn(Name) -> Ptr>;
 pub(crate) type Ptr = *mut c_void;
 type Callback = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
-export!(fn bpftime_ufunc_value(tag: u32, bits: u64) -> u64 => ufunc::value(tag, bits));
-export!(fn bpftime_ufunc_register_ufunc(id: u64, info: Ufunc) => ufunc::register(id, info));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ufunc_resolve_from_info(f: Ufunc, resolve: Resolver) -> i32 {
+
+pub fn bpftime_ufunc_register_ufunc(id: u64, info: Ufunc) {
+    ufunc::register(id, info)
+}
+pub unsafe fn bpftime_ufunc_resolve_from_info(f: Ufunc, resolve: Resolver) -> i32 {
     let Some(resolve) = resolve else { return -1 };
     ufunc::resolve(f, |name| resolve(name.as_ptr()))
 }
@@ -1770,11 +1763,15 @@ record!(LogRing {
 });
 
 // Caller-owned copy. Negative levels denote raw trace text.
-record!(LogRecord {
-    level: i32,
-    len: u32,
-    data: [u8; 1008]
-});
+record!(
+    LogRecord {
+        level: i32,
+        len: u32,
+        data: [u8; 1008]
+    },
+    Clone,
+    Copy
+);
 static LOG_RING: AtomicPtr<LogRing> = AtomicPtr::new(null_mut());
 // Pair unbind and the reader check with drain entry in a single total order.
 static DRAINS: AtomicU64 = AtomicU64::new(0);
@@ -1782,8 +1779,7 @@ pub(crate) unsafe fn bind_log_ring(ring: *mut LogRing) -> bool {
     LOG_RING.store(ring, Ordering::SeqCst);
     DRAINS.load(Ordering::SeqCst) == 0
 }
-#[no_mangle]
-pub extern "C" fn bpftime_log_level(console: bool) -> i32 {
+pub fn bpftime_log_level(console: bool) -> i32 {
     for key in [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"] {
         if let Some(level) = env(key, |v| {
             v.filter(|s| !s.is_empty())
@@ -1794,22 +1790,17 @@ pub extern "C" fn bpftime_log_level(console: bool) -> i32 {
     }
     logger::level(b"", console)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_log_emit(level: i32, data: *const u8, len: usize) {
-    return_if!(data.is_null());
+pub unsafe fn log_emit(level: i32, data: &[u8]) {
     if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
-        ring.push(
-            level,
-            core::slice::from_raw_parts(data, len.min(logger::MAX)),
-        );
+        ring.push(level, data);
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_shm_log_ring_drain(out: *mut LogRecord, capacity: usize) -> usize {
-    return_if!(out.is_null() || capacity == 0, 0);
+pub unsafe fn drain_logs(out: &mut [LogRecord]) -> usize {
+    return_if!(out.is_empty(), 0);
     DRAINS.fetch_add(1, Ordering::SeqCst);
     let n = LOG_RING.load(Ordering::SeqCst).as_ref().map_or(0, |ring| {
-        let records = core::slice::from_raw_parts_mut(out.cast(), capacity.min(ring.slots()));
+        let records =
+            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len().min(ring.slots()));
         ring.drain(records)
     });
     DRAINS.fetch_sub(1, Ordering::SeqCst);
@@ -1822,7 +1813,9 @@ pub unsafe extern "C" fn bpftime_rs_shm_status(name: Name) -> i32 {
     return_if!(fd < 0, fd);
     sys::shm::close(fd)
 }
-export!(unsafe fn bpftime_rs_shm_exists(name: Name) -> bool => bpftime_rs_shm_status(name) == 0);
+pub unsafe fn bpftime_rs_shm_exists(name: Name) -> bool {
+    bpftime_rs_shm_status(name) == 0
+}
 export!(fn bpftime_global_shm_is_initialized() -> bool => session::INITIALIZED.load(Acquire));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_initialize_global_shm(mode: i32) {
@@ -1850,8 +1843,7 @@ pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
     CStr::from_ptr(p).to_bytes()
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_lifecycle_lock(name: Name, reader: bool) -> i32 {
+pub unsafe fn bpftime_rs_lifecycle_lock(name: Name, reader: bool) -> i32 {
     #[cfg(target_os = "linux")]
     return sys::shm::lock(&session::lock_path(name_bytes(name)), reader);
     #[cfg(target_os = "macos")]
@@ -1860,15 +1852,14 @@ pub unsafe extern "C" fn bpftime_rs_lifecycle_lock(name: Name, reader: bool) -> 
         0
     }
 }
-#[no_mangle]
-pub extern "C" fn bpftime_rs_lifecycle_unlock(fd: i32) {
+pub fn bpftime_rs_lifecycle_unlock(fd: i32) {
     #[cfg(target_os = "linux")]
     sys::shm::unlock(fd);
     #[cfg(target_os = "macos")]
     let _ = fd;
 }
-type Reserve = extern "C" fn(i32) -> i32;
-type ReleaseFd = extern "C" fn(i32);
+type Reserve = fn(i32) -> i32;
+type ReleaseFd = fn(i32);
 
 // The native variant is constructed once, after validation and fd reservation.
 #[derive(Default)]
@@ -1921,8 +1912,7 @@ impl HandlerInit {
 }
 export!(unsafe fn bpftime_progs_create(fd: i32, code: *const u8, n: usize, name: Name, ty: i32) -> i32 =>
     bpftime_publish_prog(fd, code, n, name, ty, core::ptr::null(), 0));
-#[no_mangle]
-unsafe extern "C" fn bpftime_publish_prog(
+pub unsafe extern "C" fn bpftime_publish_prog(
     fd: i32,
     code: *const u8,
     n: usize,
@@ -1950,7 +1940,7 @@ unsafe extern "C" fn bpftime_publish_prog(
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_maps_dup(old: i32, new: i32) -> i32 {
     return_if!(old == new && new >= 0, -EINVAL as i32);
-    return_if!(bpftime_is_map_fd(old) == 0, -sys::EBADF);
+    return_if!(!is_map(old), -sys::EBADF);
     HandlerInit::alias(old, new).install(new)
 }
 #[no_mangle]
@@ -1967,8 +1957,7 @@ pub unsafe extern "C" fn bpftime_link_create(fd: i32, args: *mut c_void) -> i32 
     };
     HandlerInit::link(prog as i32, target as i32, 0, cookie).install(fd)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_attach_link(
+pub unsafe fn bpftime_rs_attach_link(
     fd: i32,
     perf: i32,
     prog: i32,
@@ -2010,8 +1999,7 @@ unsafe fn event(
         },
     )
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_probe(
+pub unsafe fn bpftime_rs_probe(
     _p: *mut u8,
     fd: i32,
     pid: i32,
@@ -2038,12 +2026,17 @@ export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u6
     bpftime_rs_probe(null_mut(), fd, pid, name, value, 6 + ret as i32, aux));
 export!(unsafe fn bpftime_kprobe_create(fd: i32, name: Name, value: u64, ret: bool, aux: usize) -> i32 =>
     bpftime_rs_probe(null_mut(), fd, 0, name, value, 8 + ret as i32, aux));
-export!(unsafe fn bpftime_add_ureplace_or_override(fd: i32, pid: i32, name: Name,
-    offset: u64, replace: bool) -> i32 =>
-    bpftime_rs_probe(null_mut(), fd, pid, name, offset, 1008 + replace as i32, 0));
+pub unsafe fn bpftime_add_ureplace_or_override(
+    fd: i32,
+    pid: i32,
+    name: Name,
+    offset: u64,
+    replace: bool,
+) -> i32 {
+    bpftime_rs_probe(null_mut(), fd, pid, name, offset, 1008 + replace as i32, 0)
+}
 export!(unsafe fn bpftime_add_custom_perf_event(ty: i32, name: Name) -> i32 => event(-1, (ty, 0), name, 0, 0, true));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rocm_attach_create(fd: i32, name: Name, ret: bool) -> i32 {
+pub unsafe fn bpftime_rocm_attach_create(fd: i32, name: Name, ret: bool) -> i32 {
     let mut buf = [0u8; 2048];
     let prefix: &[u8] = if ret { b"rocm:exit:" } else { b"rocm:entry:" };
     let name = name_bytes(name);
@@ -2053,43 +2046,76 @@ pub unsafe extern "C" fn bpftime_rocm_attach_create(fd: i32, name: Name, ret: bo
     }
     event(fd, (1018, 0), buf.as_ptr().cast(), 0, 0, true)
 }
-export!(unsafe fn bpftime_tracepoint_create(fd: i32, pid: i32, id: i32) -> i32 =>
-    event(fd, (2, pid), null_mut(), id as u64, 0, false));
-export!(unsafe fn bpftime_add_software_perf_event_at(fd: i32, cpu: i32, sample: i32, config: i64) -> i32 =>
-    event(fd, (1, cpu), null_mut(), config as u64, sample as usize, false));
-export!(unsafe fn bpftime_add_software_perf_event(cpu: i32, sample: i32, config: i64) -> i32 =>
-    bpftime_add_software_perf_event_at(-1, cpu, sample, config));
-export!(unsafe fn bpftime_is_map_fd(fd: i32) -> i32 => get(fd, 1).is_some() as i32);
-export!(unsafe fn bpftime_is_prog_fd(fd: i32) -> i32 => get(fd, 3).is_some() as i32);
-export!(unsafe fn bpftime_is_perf_event_fd(fd: i32) -> i32 => get(fd, 4).is_some() as i32);
+pub unsafe fn bpftime_tracepoint_create(fd: i32, pid: i32, id: i32) -> i32 {
+    event(fd, (2, pid), null_mut(), id as u64, 0, false)
+}
+pub unsafe fn bpftime_add_software_perf_event_at(
+    fd: i32,
+    cpu: i32,
+    sample: i32,
+    config: i64,
+) -> i32 {
+    event(
+        fd,
+        (1, cpu),
+        null_mut(),
+        config as u64,
+        sample as usize,
+        false,
+    )
+}
+pub fn is_map(fd: i32) -> bool {
+    !bpftime_handler(fd, 1).is_null()
+}
+pub fn is_program(fd: i32) -> bool {
+    !bpftime_handler(fd, 3).is_null()
+}
+pub fn is_perf_event(fd: i32) -> bool {
+    !bpftime_handler(fd, 4).is_null()
+}
 unsafe fn map_type(fd: i32) -> i32 {
     get(fd, 1).map_or(-1, |h| h.ty)
 }
-export!(unsafe fn bpftime_is_ringbuf_map(fd: i32) -> i32 => (map_type(fd) == 27) as i32);
-export!(unsafe fn bpftime_is_array_map(fd: i32) -> i32 => (map_type(fd) == 2) as i32);
-export!(unsafe fn bpftime_is_prog_array(fd: i32) -> i32 => (map_type(fd) == 3) as i32);
-export!(fn bpftime_translate_shared_map_type_to_kernel_map_type(ty: i32) -> i32 =>
-    if ty == 1504 { 2 } else { ty });
+pub fn bpftime_is_ringbuf_map(fd: i32) -> i32 {
+    unsafe { (map_type(fd) == 27) as i32 }
+}
+pub unsafe fn bpftime_is_array_map(fd: i32) -> i32 {
+    (map_type(fd) == 2) as i32
+}
+pub unsafe fn bpftime_is_prog_array(fd: i32) -> i32 {
+    (map_type(fd) == 3) as i32
+}
+pub fn bpftime_translate_shared_map_type_to_kernel_map_type(ty: i32) -> i32 {
+    if ty == 1504 {
+        2
+    } else {
+        ty
+    }
+}
 export!(unsafe fn bpftime_map_lookup_elem(fd: i32, k: *const u8) -> *const u8 => bpftime_map_lookup_elem_with_origin(fd, k, true));
 export!(unsafe fn bpftime_map_update_elem(fd: i32, k: *const u8, v: *const u8, flags: u64) -> i64 =>
     bpftime_map_update_elem_with_origin(fd, k, v, flags, true));
-export!(unsafe fn bpftime_map_delete_elem(fd: i32, k: *const u8) -> i64 => bpftime_map_delete_elem_with_origin(fd, k, true));
-unsafe extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
-    get(fd as i32, 1).map_or(u64::MAX, |_| fd as u64)
+pub unsafe fn bpftime_map_delete_elem(fd: i32, k: *const u8) -> i64 {
+    bpftime_map_delete_elem_with_origin(fd, k, true)
 }
-unsafe extern "C" fn map_val(map: u64) -> u64 {
-    // Keep the large relocation scratch off the common stack frame.
-    #[inline(never)]
-    unsafe fn first<const N: usize>(fd: i32) -> u64 {
-        let mut key = [0u64; N];
-        let p = key.as_mut_ptr().cast();
-        return_if!(bpftime_map_get_next_key(fd, core::ptr::null(), p) < 0, 0);
-        bpftime_map_lookup_elem_with_origin(fd, p, false) as u64
-    }
-    match get(map as i32, 1).map_or(0, |h| h.attr.key_size) {
-        0..=512 => first::<64>(map as i32),
-        513..=4096 => first::<512>(map as i32),
-        _ => 0,
+extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
+    unsafe { get(fd as i32, 1).map_or(u64::MAX, |_| fd as u64) }
+}
+extern "C" fn map_val(map: u64) -> u64 {
+    unsafe {
+        // Keep the large relocation scratch off the common stack frame.
+        #[inline(never)]
+        unsafe fn first<const N: usize>(fd: i32) -> u64 {
+            let mut key = [0u64; N];
+            let p = key.as_mut_ptr().cast();
+            return_if!(bpftime_map_get_next_key(fd, core::ptr::null(), p) < 0, 0);
+            bpftime_map_lookup_elem_with_origin(fd, p, false) as u64
+        }
+        match get(map as i32, 1).map_or(0, |h| h.attr.key_size) {
+            0..=512 => first::<64>(map as i32),
+            513..=4096 => first::<512>(map as i32),
+            _ => 0,
+        }
     }
 }
 #[repr(C)]
@@ -2099,15 +2125,19 @@ pub(crate) struct RingView {
     head: *mut u64,
     cap: u32,
 }
-export!(unsafe fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8 => bpftime_ring_reserve(fd, size, null_mut()));
-export!(unsafe fn bpftime_get_ringbuf_consumer_page(fd: i32) -> *mut u8 => ring_view(fd).tail.cast());
-export!(unsafe fn bpftime_get_ringbuf_producer_page(fd: i32) -> *mut u8 => ring_view(fd).head.cast());
-unsafe fn set_enabled(fd: i32, value: bool) -> i32 {
+pub unsafe fn bpftime_ringbuf_reserve(fd: i32, size: u64) -> *mut u8 {
+    bpftime_ring_reserve(fd, size, null_mut())
+}
+pub unsafe fn bpftime_get_ringbuf_consumer_page(fd: i32) -> *mut u8 {
+    ring_view(fd).tail.cast()
+}
+pub unsafe fn bpftime_get_ringbuf_producer_page(fd: i32) -> *mut u8 {
+    ring_view(fd).head.cast()
+}
+pub unsafe fn set_event_enabled(fd: i32, value: bool) -> i32 {
     let h = some_or_return!(get(fd, 4), -sys::ENOENT as i32);
     perf_set_enabled((&raw const h.enabled).cast_mut(), value)
 }
-export!(unsafe fn bpftime_perf_event_enable(fd: i32) -> i32 => set_enabled(fd, true));
-export!(unsafe fn bpftime_perf_event_disable(fd: i32) -> i32 => set_enabled(fd, false));
 unsafe fn program(
     fd: i32,
     idx: i32,
@@ -2132,9 +2162,8 @@ unsafe fn chain_flags(p: &ProgState) -> u8 {
         },
     )
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
-    return_if!(bpftime_is_map_fd(fd) == 0, 0);
+pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
+    return_if!(!is_map(fd), 0);
     live_fds()
         .any(|i| {
             program(i, -1)
@@ -2142,23 +2171,23 @@ pub unsafe extern "C" fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
         })
         .into()
 }
-fn handoff(guard: Option<ShmLockGuard<'_>>) -> bool {
-    guard.map(core::mem::forget).is_some()
-}
 export!(unsafe fn bpftime_shm_lock_acquire(m: *const ShmLock, blocking: bool) -> i32 =>
     (*m).acquire(blocking) .map(core::mem::forget) .err() .unwrap_or(0));
-export!(unsafe fn bpftime_shm_lock_try_acquire(m: *const ShmLock) -> bool => handoff((*m).take(false)));
+pub fn bpftime_shm_lock_try_acquire(m: &ShmLock) -> bool {
+    m.take(false).map(core::mem::forget).is_some()
+}
 export!(unsafe fn bpftime_shm_lock_release(m: *const ShmLock) => (*m).release());
-export!(fn bpftime_shm_lock_trylock_skips() -> u64 => lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed));
+pub fn bpftime_shm_lock_trylock_skips() -> u64 {
+    lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed)
+}
 record!(AsyncRule {
     is_index: bool,
     prog_index: i32,
     nth: u8,
     pattern: [c_char; 32]
 });
-export!(unsafe fn bpftime_rs_rules(spec: Name, out: *mut AsyncRule, n: u32) -> u32 =>
-    session::rules(name_bytes(spec)) .take(n as usize) .enumerate() .map(|(i, r)| out.add(i).write(r)) .count() as u32);
-export!(unsafe fn bpftime_rs_drop_targets(head: *const u8) => sys::tail::drop_targets(head.cast()));
+pub use session::rules as async_rules;
+pub use sys::tail::drop_targets;
 record!(AsyncFrame {
     ready: core::sync::atomic::AtomicU8,
     executing: core::sync::atomic::AtomicU8,
@@ -2188,39 +2217,33 @@ unsafe extern "C" fn after_fork() {
     #[cfg(target_os = "linux")]
     helpers::identity::reset()
 }
-static KERNEL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static KERNEL: AtomicPtr<KernelHooks> = AtomicPtr::new(null_mut());
 static ATTACH: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 #[no_mangle]
 pub extern "C" fn bpftime_set_hooks(kind: i32, hooks: Ptr) {
-    match kind {
-        1 => &KERNEL,
-        3 => &ATTACH,
-        _ => return,
+    if kind == 3 {
+        ATTACH.store(hooks, Release)
     }
-    .store(hooks, Release)
 }
-#[repr(C)]
-struct KernelHooks {
-    size: unsafe extern "C" fn(MapAttr) -> usize,
-    init: unsafe extern "C" fn(i32, MapAttr, Ptr),
-    drop: unsafe extern "C" fn(i32, Ptr),
-    lookup: unsafe extern "C" fn(i32, Ptr, *const u8) -> *mut u8,
-    update: unsafe extern "C" fn(i32, Ptr, *const u8, *const u8, u64) -> i64,
-    delete: unsafe extern "C" fn(i32, Ptr, *const u8) -> i64,
-    next: unsafe extern "C" fn(i32, Ptr, *const u8, *mut u8) -> i32,
-    output: unsafe extern "C" fn(Ptr, *const u8, usize) -> i64,
-    run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    after_fork: unsafe extern "C" fn(),
+pub fn install_kernel_hooks(hooks: &'static KernelHooks) {
+    KERNEL.store(core::ptr::from_ref(hooks).cast_mut(), Release)
+}
+pub struct KernelHooks {
+    pub size: unsafe fn(MapAttr) -> usize,
+    pub init: unsafe fn(i32, MapAttr, Ptr),
+    pub drop: unsafe fn(i32, Ptr),
+    pub lookup: unsafe fn(i32, Ptr, *const u8) -> *mut u8,
+    pub update: unsafe fn(i32, Ptr, *const u8, *const u8, u64) -> i64,
+    pub delete: unsafe fn(i32, Ptr, *const u8) -> i64,
+    pub next: unsafe fn(i32, Ptr, *const u8, *mut u8) -> i32,
+    pub output: unsafe fn(Ptr, *const u8, usize) -> i64,
+    pub run: unsafe fn(i32, Ptr, usize, *mut u64) -> i64,
+    pub after_fork: unsafe fn(),
 }
 unsafe fn kernel() -> Option<&'static KernelHooks> {
-    KERNEL.load(Acquire).cast::<KernelHooks>().as_ref()
+    KERNEL.load(Acquire).as_ref()
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_shared_perf_event_output(
-    fd: i32,
-    data: *const u8,
-    len: usize,
-) -> i32 {
+pub unsafe fn bpftime_shared_perf_event_output(fd: i32, data: *const u8, len: usize) -> i32 {
     return_if!(map_type(fd) != 1004, -EINVAL as i32);
     kernel().map_or(-sys::ENOTSUP as i32, |k| {
         (k.output)(bpftime_map_storage(fd).cast(), data, len) as i32
@@ -2248,8 +2271,13 @@ unsafe extern "C" fn startup() {
     sys::task::init();
     FORK_STATUS = pthread_atfork(0, 0, after_fork);
 }
-export!(unsafe fn bpftime_tls_state() -> *mut HelperTls => tls());
-export!(unsafe fn bpftime_capacity() -> usize => segment::table().len());
+pub unsafe fn bpftime_tls_state() -> *mut HelperTls {
+    tls()
+}
+pub use segment::created as bpftime_created;
+pub fn bpftime_capacity() -> usize {
+    unsafe { segment::table().len() }
+}
 export!(fn bpftime_in_shm(p: Ptr) -> bool => p.cast() != segment::base() && segment::bounds(p as u64, 1));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_state_mapping(size: *mut usize) -> Ptr {
@@ -2257,28 +2285,28 @@ pub unsafe extern "C" fn bpftime_state_mapping(size: *mut usize) -> Ptr {
     *size = h.size;
     segment::base().cast()
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ready(fd: i32) -> bool {
-    let sw = bpftime_perf_data(fd);
-    if !sw.is_null() {
-        return_if!(!perf_ready(sw), false);
-        let b = segment::base().wrapping_add((*sw).mapping.offset);
-        return shm::perf::has_data(
-            sys::atom64(b.add(1024).cast()),
-            sys::atom64(b.add(1032).cast()),
-        );
-    }
-    let r = ring_view(fd);
-    let ring = some_or_return!(r.ring(), false);
-    let cons = load64(r.tail);
-    return_if!(!cons.is_multiple_of(8), false);
-    if cons < load64(r.head) {
-        r.record(ring.offset(cons)) & BUSY == 0
-    } else {
-        r.gap(&ring, cons).is_some()
+pub fn bpftime_ready(fd: i32) -> bool {
+    unsafe {
+        let sw = bpftime_perf_data(fd);
+        if !sw.is_null() {
+            return_if!(!perf_ready(sw), false);
+            let b = segment::base().wrapping_add((*sw).mapping.offset);
+            return shm::perf::has_data(
+                sys::atom64(b.add(1024).cast()),
+                sys::atom64(b.add(1032).cast()),
+            );
+        }
+        let r = ring_view(fd);
+        let ring = some_or_return!(r.ring(), false);
+        let cons = load64(r.tail);
+        return_if!(!cons.is_multiple_of(8), false);
+        if cons < load64(r.head) {
+            r.record(ring.offset(cons)) & BUSY == 0
+        } else {
+            r.gap(&ring, cons).is_some()
+        }
     }
 }
-export!(fn bpftime_created() -> bool => segment::created());
 
 #[cfg(test)]
 #[path = "tests/runtime.rs"]

@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT
-#[no_mangle]
-unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
+/// # Safety
+/// A non-null name must be a valid C string.
+pub unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
     name.is_null() || *name == 0 || is_module_mapped(name)
 }
 fn decimal(bytes: &[u8]) -> Option<usize> {
     bytes.first()?.is_ascii_digit().then_some(())?;
     core::str::from_utf8(bytes).ok()?.parse().ok()
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
+/// # Safety
+/// Supply a valid C string and writable address slot.
+pub unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
     bpftime_uprobe_target(arg, &mut [0; 4096], out)
 }
+/// # Safety
+/// The string and writable address slot must not overlap the path buffer.
 #[no_mangle]
-unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: &mut [u8; 4096], out: *mut Addr) -> i32 {
+pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: &mut [u8; 4096], out: *mut Addr) -> i32 {
     if arg.is_null() || out.is_null() {
         return -22;
     }

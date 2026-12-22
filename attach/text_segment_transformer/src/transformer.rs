@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::{Addr, Str};
+use bpftime_runtime_rs::*;
 use core::mem::transmute;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
@@ -17,7 +18,6 @@ extern "C" {
     fn dlsym(handle: Addr, name: Str) -> Addr;
     fn dlopen(name: Str, flags: i32) -> Addr;
     fn dlmopen(ns: isize, name: Str, flags: i32) -> Addr;
-    fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
     #[cfg(target_arch = "x86_64")]
     fn call_orig_syscall();
 }
@@ -117,7 +117,7 @@ unsafe fn log(level: i32, message: &[u8]) {
         .as_ref()
         .is_some_and(|&b| b != 0)
     {
-        bpftime_log_emit(level, message.as_ptr(), message.len());
+        log_emit(level, message);
     }
 }
 

@@ -766,10 +766,10 @@ fn abandoned_reservations_and_external_callbacks() {
     extern "C" fn abandon(_: i32, _: *const core::ffi::c_char, _: MapAttr) -> i32 {
         unsafe { _exit(0) }
     }
-    extern "C" fn floor(fd: i32) -> i32 {
+    fn floor(fd: i32) -> i32 {
         fd
     }
-    extern "C" fn release(_: i32) {}
+    fn release(_: i32) {}
     static VALUES: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
     unsafe extern "C" fn get(_: i32, k: *const u8, _: bool) -> *mut u8 {
         VALUES[k.cast::<u32>().read_unaligned() as usize]
@@ -956,11 +956,11 @@ fn cpu_identity_across_migration() {
 fn dead_vcpu_owner_and_borrowed_slot() {
     in_shm(|| unsafe {
         run_child(9, || {
-            assert_eq!(bpftime_try_lease_vcpu(0), 0);
+            assert_eq!(try_lease_vcpu(0), 0);
             raise(9);
         });
-        assert_eq!(bpftime_try_lease_vcpu(0), 0);
-        bpftime_release_vcpu(0);
+        assert_eq!(try_lease_vcpu(0), 0);
+        release_vcpu(0);
         let cpu = bpftime_get_current_cpu();
         let slots = bpftime_possible_cpus();
         pin(cpu);
@@ -968,7 +968,7 @@ fn dead_vcpu_owner_and_borrowed_slot() {
         assert_eq!(my_sched_getcpu(), cpu);
         assert_eq!(bpftime_get_perf_output_cpu(), cpu);
         bpftime_leave_bpf_exec();
-        assert_eq!(bpftime_try_lease_vcpu(cpu), cpu);
+        assert_eq!(try_lease_vcpu(cpu), cpu);
         assert!(bpftime_enter_bpf_exec(false));
         let borrowed = if slots > 1 { (cpu + 1) % slots } else { -1 };
         assert_eq!(my_sched_getcpu(), borrowed);
@@ -978,7 +978,7 @@ fn dead_vcpu_owner_and_borrowed_slot() {
         );
         assert_eq!(bpftime_get_current_cpu(), cpu);
         bpftime_leave_bpf_exec();
-        bpftime_release_vcpu(cpu);
+        release_vcpu(cpu);
     });
 }
 

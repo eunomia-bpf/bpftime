@@ -4,7 +4,7 @@ use std::{format, string::String};
 
 unsafe fn drain() -> String {
     let mut records: [LogRecord; 64] = core::mem::zeroed();
-    let n = bpftime_shm_log_ring_drain(records.as_mut_ptr(), 64);
+    let n = drain_logs(&mut records);
     records[..n]
         .iter()
         .filter(|r| r.level < 0)

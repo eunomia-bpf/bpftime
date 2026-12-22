@@ -343,9 +343,9 @@ fn map_files_and_self_resolution() {
             }
             let mut addr = null_mut();
             let spec = CString::new(format!("{module}:inline_sum")).unwrap();
-            assert_eq!((ops.parse)(null_mut(), spec.as_ptr(), &mut addr), 0);
+            assert_eq!(ops.parse.unwrap()(null_mut(), spec.as_ptr(), &mut addr), 0);
             assert_eq!(addr, pc);
-            (ops.free)(addr);
+            ops.free.unwrap()(addr);
         }
     }
 }

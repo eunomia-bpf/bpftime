@@ -1,16 +1,11 @@
-if(NOT APPLE)
-  uprobe_resolver()
-endif()
-attach_object(frida frida_attach . ${ops_sources} ../common/callback.rs ../common/uprobe.rs)
-add_library(bpftime_frida_uprobe_attach_impl STATIC ${uprobe_sources} ${obj})
-set_property(TARGET bpftime_frida_uprobe_attach_impl PROPERTY LINKER_LANGUAGE CXX)
+attach_archive(frida frida_attach bpftime_frida_uprobe_attach_impl ${ops_sources} ../common/callback.rs ../common/uprobe.rs)
 add_dependencies(bpftime_frida_uprobe_attach_impl FridaGum)
 
 set(FRIDA_UPROBE_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE STRING "Include path of frida uprobe impl")
 
 target_include_directories(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE} PUBLIC ${FRIDA_GUM_INSTALL_DIR} ${BASE_ATTACH_IMPL_INCLUDE})
 
-target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_base_attach_impl dl)
+target_link_libraries(bpftime_frida_uprobe_attach_impl PRIVATE ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC dl)
 
 if(APPLE)
   # Frida's documented Darwin link set for the static gum library:
@@ -22,6 +17,10 @@ endif()
 
 include(test/native.cmake)
 attach_test(bpftime_frida_uprobe_attach_tests attach --cfg frida)
+if(APPLE)
+  # Darwin symbol lookup checks for an already loaded CoreFoundation with RTLD_NOLOAD.
+  target_link_options(bpftime_frida_uprobe_attach_tests PRIVATE -Wl,-needed_framework,CoreFoundation)
+endif()
 set(fixture ${CMAKE_CURRENT_BINARY_DIR}/fixture${CMAKE_SHARED_LIBRARY_SUFFIX})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # Exclude unwind sections added by the linker as well as startup objects.

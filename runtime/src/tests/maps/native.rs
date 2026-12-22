@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Integration cases that require the native fixtures from the unit-test build.
 use super::*;
-use crate::prog::helpers::algorithms::EFAULT;
-use std::sync::atomic::AtomicUsize;
 
 #[link(name = "bpftime_map_replay", kind = "static")]
 #[link(name = "stdc++")]
@@ -10,126 +8,6 @@ extern "C" {
     fn LLVMFuzzerTestOneInput(data: *const u8, n: usize) -> i32;
     fn bpftime_map_ops_fuzzer_last_value_buffer_size() -> usize;
 }
-#[link(name = "bpftime_kernel_user_map_impl", kind = "static")]
-extern "C" {
-    fn bpftime_ringbuf_get(
-        registry: *mut u8,
-        k: i32,
-        ctx: *mut u8,
-        make: extern "C" fn(*mut u8, *mut i32) -> *mut u8,
-        release: extern "C" fn(*mut u8, *mut u8),
-        err: *mut i32,
-    ) -> *mut u8;
-}
-#[link(name = "bpf", kind = "static")]
-#[link(name = "elf")]
-#[link(name = "z")]
-extern "C" {
-    fn bpf_map_create(
-        ty: i32,
-        name: *const core::ffi::c_char,
-        k: u32,
-        v: u32,
-        n: u32,
-        opts: *const u8,
-    ) -> i32;
-    fn bpf_map_update_elem(fd: i32, k: &u32, v: &u32, flags: u64) -> i32;
-    fn bpf_map_lookup_elem(fd: i32, k: &u32, v: &mut u32) -> i32;
-}
-
-#[test]
-fn mmapable_array_uses_kernel_stride() {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    in_shm(|| unsafe {
-        // The extensible options prefix ends with map_flags at offset 28.
-        let opts = [32u64, 0, 0, (1 << 10) << 32]; // BPF_F_MMAPABLE
-        let fd = bpf_map_create(ARRAY, c"stride_array".as_ptr(), 4, 4, 8, ptr(&opts));
-        if fd < 0 && matches!(*errno(), 1 | 13 | 19 | 38) {
-            std::eprintln!("privileged BPF map creation unavailable");
-            return;
-        }
-        assert!(fd >= 0);
-        let _owner = OwnedFd::from_raw_fd(fd);
-        // BPF_OBJ_GET_INFO_BY_FD has the same leading type/id words for maps.
-        let id = prog_id(fd).unwrap_or_else(|e| panic!("{e:?}")) as u32;
-        create(
-            FD,
-            MapAttr {
-                kernel_bpf_map_id: id,
-                ..attr(KERNEL_USER_ARRAY, 4, 4, 8)
-            },
-        );
-        let mut got = 0;
-        for k in 0..8 {
-            let w = 0x9e3779b1u32.wrapping_mul(k + 1);
-            assert_eq!(bpf_map_update_elem(fd, &k, &w, 0), 0);
-            assert_eq!(read::<u32>(bpftime_map_lookup_elem(FD, ptr(&k))), w);
-            let u = 0x85ebca77u32 ^ (k * 0x01010101);
-            assert_eq!(put(FD, &k, &u, ANY, true), 0);
-            assert_eq!(bpf_map_lookup_elem(fd, &k, &mut got), 0);
-            assert_eq!(got, u);
-        }
-        assert_eq!(bpftime_map_delete_elem(FD, ptr(&4)), 0);
-        assert_eq!(bpf_map_lookup_elem(fd, &4, &mut got), 0);
-        assert_eq!(got, 0);
-        bpftime_close(FD);
-    });
-}
-
-#[test]
-fn cold_registry_converges_and_releases_losers() {
-    static MADE: AtomicUsize = AtomicUsize::new(0);
-    static FREED: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn make(_: *mut u8, _: *mut i32) -> *mut u8 {
-        MADE.fetch_add(1, Relaxed);
-        std::boxed::Box::into_raw(std::boxed::Box::new(0))
-    }
-    extern "C" fn release(_: *mut u8, p: *mut u8) {
-        FREED.fetch_add(1, Relaxed);
-        drop(unsafe { std::boxed::Box::from_raw(p) });
-    }
-    extern "C" fn fail(_: *mut u8, err: *mut i32) -> *mut u8 {
-        unsafe { *err = -ENOMEM as i32 };
-        null_mut()
-    }
-    let get = |registry: &[AtomicUsize; 128], k, f, err| unsafe {
-        bpftime_ringbuf_get(ptr(registry).cast_mut(), k, null_mut(), f, release, err)
-    };
-    let registry = [const { AtomicUsize::new(0) }; 128];
-    let winner = AtomicUsize::new(0);
-    parallel(16, |_| {
-        for _ in 0..2000 {
-            let p = get(&registry, 42, make, null_mut()) as usize;
-            assert_ne!(p, 0);
-            let prev = winner.swap(p, Relaxed);
-            assert!(prev == 0 || prev == p);
-        }
-    });
-    assert_eq!(MADE.load(Relaxed), FREED.load(Relaxed) + 1);
-    release(null_mut(), winner.load(Relaxed) as _);
-    let registry = [const { AtomicUsize::new(0) }; 128];
-    let mut err = 0;
-    unsafe { *errno().cast_mut() = EAGAIN as i32 };
-    for k in [0, -1] {
-        assert!(get(&registry, k, make, &mut err).is_null());
-        assert_eq!(err, -EPERM as i32);
-    }
-    assert!(get(&registry, 7, fail, &mut err).is_null());
-    assert_eq!(err, -ENOMEM as i32);
-    for k in [7].into_iter().chain(1001..1064) {
-        assert!(!get(&registry, k, make, &mut err).is_null());
-    }
-    err = 0;
-    unsafe { *errno().cast_mut() = EAGAIN as i32 };
-    assert!(get(&registry, 9999, make, &mut err).is_null());
-    assert_eq!(err, -ENOMEM as i32);
-    for p in registry.iter().skip(1).step_by(2) {
-        assert_ne!(p.load(Relaxed), 0);
-        release(null_mut(), p.load(Relaxed) as _)
-    }
-    assert_eq!(MADE.load(Relaxed), FREED.load(Relaxed));
-}
-
 #[test]
 fn replay_map_operations() {
     in_shm(|| unsafe {
@@ -286,62 +164,5 @@ fn device_helpers_bypass_host_registration() {
             assert_eq!(rc, -EINVAL as i32);
             bpftime_rs_prog_unload(&mut p, true);
         }
-    });
-}
-
-#[test]
-fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
-    type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
-    extern "C" {
-        fn bpftime_trace_register(ctx: Ptr) -> i32;
-        fn bpftime_trace_attach(t: Ptr, kind: i32, probe: *const u8, cb: Ptr) -> i32;
-        fn bpftime_trace_dispatch(t: Ptr, call: *const i64) -> i64;
-        fn bpftime_trace_start();
-        static global_orig_syscall: core::sync::atomic::AtomicPtr<()>;
-    }
-    extern "C" fn success(
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-    ) -> i64 {
-        0
-    }
-    unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let src = data.cast::<u64>();
-        let mut dst = 0u64;
-        let addr = out(&mut dst) as usize;
-        let read = |p| bpftime_probe_read(addr, 8, p, 0, 0);
-        if read(src as usize) == 0 && dst == *src && read(1) == -EFAULT {
-            *src += 1;
-        }
-        0
-    }
-    if option_env!("BPFTIME_CHECK_READ") == Some("0") {
-        return;
-    }
-    in_shm(|| unsafe {
-        let ctx = bpftime_attach_ctx_create();
-        assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_backend(ctx, 2);
-        global_orig_syscall.store(success as *mut (), Relaxed);
-        bpftime_trace_start();
-        let mut value = 1u64;
-        let mut cb = (probe as Run, out(&mut value).cast::<c_void>());
-        for enter in [1, 0] {
-            // Native syscall probe: number, entry flag, event and ABI.
-            let spec = [0u32, enter];
-            assert!(bpftime_trace_attach(t, 2, ptr(&spec), out(&mut cb).cast()) >= 0);
-        }
-        let dispatch = || bpftime_trace_dispatch(t, [0; 10].as_ptr());
-        assert_eq!(preserves_errno(dispatch), 0);
-        assert_eq!(value, 3);
-        bpftime_ctx_destroy(ctx);
     });
 }

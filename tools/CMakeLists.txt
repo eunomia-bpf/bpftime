@@ -8,14 +8,6 @@ add_subdirectory(bpftimetool)
 if(BPFTIME_ENABLE_FRIDA OR BPFTIME_ENABLE_INLINE_HOOK)
   add_subdirectory(cli)
 endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  foreach(cli bpftimetool bpftime-cli-cpp)
-    if(TARGET ${cli})
-      target_link_libraries(${cli} PRIVATE bpftime_perf_event_attach_impl)
-    endif()
-  endforeach()
-endif()
-
 # libFuzzer harnesses live under tools/fuzz/, outside runtime/, and are only
 # configured with BPFTIME_ENABLE_FUZZING=ON (requires clang, see
 # cmake/StandardSettings.cmake).

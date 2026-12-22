@@ -18,10 +18,6 @@ use std::{
 };
 
 unsafe extern "C" {
-    pub(crate) fn bpftime_initialize_global_shm(mode: i32);
-    pub(crate) fn bpftime_destroy_global_shm();
-    pub(crate) fn bpftime_remove_global_shm();
-    pub(crate) fn bpftime_handler_name(fd: i32) -> Name;
     fn getpagesize() -> i32;
     pub(crate) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     pub(crate) fn dup2(old: i32, new: i32) -> i32;
@@ -29,8 +25,6 @@ unsafe extern "C" {
     pub(crate) fn pthread_sigmask(how: i32, mask: *const Mask, old: *mut Mask) -> i32;
     pub(crate) fn setrlimit(resource: i32, limit: &[u64; 2]) -> i32;
     fn __real_dlsym(h: Ptr, s: Name) -> Ptr;
-    fn __real_bpftime_perf_event_raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
-        -> i64;
 }
 
 // Re-exec just this test for process-wide effects (startup, signals, stdio,
@@ -140,16 +134,7 @@ pub(crate) fn uprobe(path: &CStr, pid: i32) -> i32 {
 }
 
 pub(crate) static PROBE: AtomicI32 = AtomicI32::new(-2);
-#[no_mangle]
-unsafe extern "C" fn __wrap_bpftime_perf_event_raw(
-    n: i64,
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    e: i64,
-    f: i64,
-) -> i64 {
+pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     let fd = PROBE.load(Relaxed);
     if fd != -2
         && n == OPENAT
@@ -160,10 +145,10 @@ unsafe extern "C" fn __wrap_bpftime_perf_event_raw(
         return if fd < 0 {
             -2
         } else {
-            __real_bpftime_perf_event_raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0)
+            bpftime_perf_event::raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0)
         };
     }
-    __real_bpftime_perf_event_raw(n, a, b, c, d, e, f)
+    bpftime_perf_event::raw(n, a, b, c, d, e, f)
 }
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
@@ -195,7 +180,7 @@ fn handle_slots() {
             reserved(slot);
             let live = || {
                 if slot == fd {
-                    bpftime_is_map_fd(slot)
+                    is_map(slot) as i32
                 } else {
                     bpftime_is_epoll_handler(slot)
                 }

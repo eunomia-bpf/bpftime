@@ -86,7 +86,7 @@ unsafe fn publish(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
             return backend::compile(fd, code, n, name, ty);
         }
     }
-    bpftime_progs_create(fd, code, n, name, ty)
+    bpftime_progs_create(fd, code.cast(), n, name, ty)
 }
 unsafe fn kernel_load(a: &mut Load, original: Ptr, n: usize, size: usize, name: Name) -> i32 {
     let count = a.count as usize;
@@ -170,7 +170,7 @@ pub(super) unsafe fn execute(
     }
     // The VM may relocate instructions. Never modify the shared handler.
     let code = Buffer::new(h.len)?;
-    copy_nonoverlapping(insns, code.0, h.len);
+    copy_nonoverlapping(insns, code.0.cast(), h.len);
     let mut prog: ProgState = zeroed();
     prog.owner = (&raw const prog).cast();
     prog.name = h.name.as_ptr();
@@ -201,7 +201,7 @@ pub(super) unsafe fn execute(
             .checked_div(repeat.into())
             .unwrap_or(0);
         (*tls).cache = prev;
-        bpftime_rs_drop_targets(head);
+        drop_targets(head.cast());
         if outer {
             bpftime_leave_bpf_exec()
         }
@@ -216,7 +216,7 @@ pub(super) unsafe fn execute(
 }
 pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     let a = &*arg.cast::<Run>();
-    if bpftime_is_prog_fd(a.fd) == 0 {
+    if !is_program(a.fd) {
         return None;
     }
     let ctx = a.ctx_len != 0;

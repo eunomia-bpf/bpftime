@@ -14,24 +14,12 @@ const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Record {
-    level: i32,
-    len: u32,
-    data: [u8; 1008],
-}
+use bpftime_runtime_rs::LogRecord as Record;
 const EMPTY: Record = Record {
     level: 0,
     len: 0,
     data: [0; 1008],
 };
-unsafe extern "C" {
-    fn bpftime_shm_log_ring_drain(out: *mut Record, count: usize) -> usize;
-    safe fn bpftime_log_level(console: bool) -> i32;
-    #[cfg(any(test, feature = "context", feature = "notifier"))]
-    fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
-}
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -243,7 +231,7 @@ pub(super) fn message(level: i32, bytes: &[u8]) {
         return;
     }
     if bpftime_global_shm_is_initialized() {
-        unsafe { bpftime_log_emit(level, bytes.as_ptr(), bytes.len()) }
+        unsafe { log_emit(level, bytes) }
         return;
     }
     with_output(|out| {
@@ -270,7 +258,8 @@ pub(super) fn drain(final_batch: bool) {
             let Some(dst) = out.batch.get_mut(staged..) else {
                 break;
             };
-            let n = unsafe { bpftime_shm_log_ring_drain(dst.as_mut_ptr(), left.min(dst.len())) };
+            let limit = left.min(dst.len());
+            let n = unsafe { drain_logs(&mut dst[..limit]) };
             if staged + n == 0 {
                 break;
             }
@@ -295,8 +284,7 @@ pub(super) fn setup_from_env(standalone: bool) -> i32 {
     })
 }
 
-#[no_mangle]
-extern "C" fn bpftime_setup_cli_logging() -> i32 {
+pub fn bpftime_setup_cli_logging() -> i32 {
     let level = setup_from_env(true);
     if ENABLED.load(Acquire) {
         level

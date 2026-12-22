@@ -12,7 +12,6 @@ extern "C" {
     fn pthread_detach(t: usize) -> i32;
     fn usleep(us: u32) -> i32;
     fn geteuid() -> u32;
-    fn read_agent_epoch(epoch: &mut u64) -> bool;
     fn strnlen(p: Args, limit: usize) -> usize;
 }
 unsafe fn close(fd: i32) {
@@ -69,10 +68,9 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
 unsafe fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
     let p = buf.as_mut_ptr();
     if req == b"status" {
-        let mut epoch = 0;
-        if !read_agent_epoch(&mut epoch) {
+        let Some(epoch) = read_agent_epoch() else {
             return b"epoch_seq=missing\n";
-        }
+        };
         snprintf(p, 64, c"epoch_seq=%llu\n".as_ptr(), epoch);
         return bytes(p.cast());
     }

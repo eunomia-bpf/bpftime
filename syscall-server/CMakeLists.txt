@@ -4,7 +4,6 @@ project(
     LANGUAGES C CXX
 )
 
-get_directory_property(runtime_archive DIRECTORY ../runtime DEFINITION RUST_RS_ARCHIVE)
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS src/*.rs)
 # Accept the cache variable and the quoted C++ definition used by existing builds.
 set(default_log "${DEFAULT_LOGGER_OUTPUT_PATH}")
@@ -28,7 +27,7 @@ function(syscall_archive target)
             CARGO_TARGET_DIR=${dir} CC=${CMAKE_C_COMPILER}
             ${cargo_build} bpftime_syscall_server_rs ${ARGN}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS ../runtime/src/ffi.rs ../runtime/src/handler/table.rs Cargo.toml ${rust_workspace} build.rs ${sources} ../cmake/generate_syscall_id_table.sh
+    DEPENDS ${attach_sources} Cargo.toml ${rust_workspace} build.rs ${sources} ../cmake/generate_syscall_id_table.sh
     VERBATIM)
   add_custom_target(bpftime_${target} DEPENDS ${archive})
   add_library(${target} STATIC IMPORTED GLOBAL)
@@ -48,7 +47,10 @@ endif()
 if(attach_feature)
   list(APPEND features --features ${attach_feature})
 endif()
-syscall_archive(syscall_preload_rs ${features})
+if(BPFTIME_BUILD_WITH_LIBBPF)
+  list(APPEND features --features bpftime_kernel_user_map)
+endif()
+syscall_archive(syscall_preload_rs --features preload ${features})
 
 # Neither the C++ compiler backend nor the optional verifier may become a
 # startup dependency of the preload object. Package their existing archives
@@ -92,7 +94,6 @@ if(BPFTIME_LLVM_JIT OR ENABLE_EBPF_VERIFIER)
 endif()
 
 add_library(bpftime-syscall-server SHARED syscall-server.version)
-add_dependencies(bpftime-syscall-server bpftime_perf_event_attach_impl bpftime_vm bpftime_runtime_rs)
 set_target_properties(bpftime-syscall-server PROPERTIES LINKER_LANGUAGE C
   LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
 if(TARGET bpftime-syscall-backends)
@@ -102,20 +103,18 @@ endif()
 target_link_options(bpftime-syscall-server PRIVATE
   -Wl,-u,bpftime_syscall_server__dispatch_raw_syscall -Wl,-z,defs
   -Wl,--wrap=isatty -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/syscall-server.version)
-target_link_libraries(bpftime-syscall-server PRIVATE syscall_preload_rs
-  $<TARGET_FILE:bpftime_perf_event_attach_impl> ${runtime_archive} ${rust_profile}
-  $<TARGET_FILE:bpftime_vm> atomic pthread m dl rt)
+target_link_libraries(bpftime-syscall-server PRIVATE syscall_preload_rs bpftime_abort_personality
+  ${rust_profile} atomic pthread m dl rt)
 if(BPFTIME_ENABLE_CUDA_ATTACH)
-  target_link_libraries(bpftime-syscall-server PRIVATE runtime)
+  target_link_libraries(bpftime-syscall-server PRIVATE bpftime_nv_attach_impl)
   set_property(TARGET bpftime-syscall-server PROPERTY LINKER_LANGUAGE CXX)
 endif()
 if(BPFTIME_UBPF_JIT)
   target_link_libraries(bpftime-syscall-server PRIVATE bpftime_ubpf_vm)
 endif()
 if(BPFTIME_BUILD_WITH_LIBBPF)
-  add_dependencies(bpftime-syscall-server bpftime_kernel_user_map_impl)
+  add_dependencies(bpftime-syscall-server libbpf copy_headers)
   target_link_libraries(bpftime-syscall-server PRIVATE
-    -Wl,--whole-archive $<TARGET_FILE:bpftime_kernel_user_map_impl> -Wl,--no-whole-archive
     ${LIBBPF_LIBRARIES} elf z)
 endif()
 
@@ -123,53 +122,22 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
   add_subdirectory(test)
 endif()
 
-# ---------------------------------------------------------------------------
-# Architecture guard: fail configure if the syscall server regains a
-# Frida/Capstone-bearing attach/ dependency. It greps the actual sources.
-# The perf event backend exposes a C ABI and requires no attach headers.
-# ---------------------------------------------------------------------------
+# Keep the preload server independent of native probe backends.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  file(GLOB _syscall_server_sources
-       CONFIGURE_DEPENDS
-       "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
-       "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp"
-       "${CMAKE_CURRENT_SOURCE_DIR}/*.h" ${sources})
-  # Plain substrings checked with string(FIND), not regex: regex tokens such
-  # as [^\n] get mangled when expanded out of a CMake list in foreach. These
-  # are real code dependencies (include directives, CMake target names and
-  # C symbols); documentation comments that only mention the words are fine.
-  # Cross-directory includes into attach/, Frida/Capstone-bearing targets and
-  # frida/capstone C symbols are violations.
-  set(_forbidden_substrings
-      "bpftime_syscall_trace_attach_impl"
-      "bpftime_frida_uprobe_attach_impl"
-      "bpftime_base_attach_impl"
-      "frida_gum"
-      "gum_interceptor"
-      "capstone.h")
-  foreach(_src ${_syscall_server_sources})
-    file(READ "${_src}" _contents)
-    string(FIND "${_contents}" "#include \"../attach/" _attach_inc)
-    string(FIND "${_contents}" "#include \"attach/" _attach_inc2)
-    if(NOT _attach_inc EQUAL -1 OR NOT _attach_inc2 EQUAL -1)
-      message(FATAL_ERROR
-        "Architecture violation: ${_src} includes a header from attach/. "
-        "bpftime-syscall-server must stay self-contained.")
-    endif()
-    foreach(_needle ${_forbidden_substrings})
-      string(FIND "${_contents}" "${_needle}" _hit)
-      if(NOT _hit EQUAL -1)
-        message(FATAL_ERROR
-          "Architecture violation: ${_src} contains forbidden dependency "
-          "'${_needle}'. bpftime-syscall-server must stay self-contained with "
-          "zero attach/frida/capstone dependency. See the invariant comment "
-          "at the top of this CMakeLists.txt.")
+  file(GLOB native_sources CONFIGURE_DEPENDS *.cpp *.hpp *.h)
+  foreach(src IN LISTS native_sources sources)
+    file(READ "${src}" contents)
+    foreach(needle "#include \"../attach/" "#include \"attach/"
+            bpftime_syscall_trace_attach_impl bpftime_frida_uprobe_attach_impl
+            bpftime_base_attach_impl frida_gum gum_interceptor capstone.h)
+      string(FIND "${contents}" "${needle}" hit)
+      if(NOT hit EQUAL -1)
+        message(FATAL_ERROR "Forbidden syscall server dependency '${needle}' in ${src}")
       endif()
     endforeach()
   endforeach()
 endif()
 
-# ---------------------------------------------------------------------------
 # Test syscall emulation, local epoll and rootless seccomp.
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND NOT CMAKE_CROSSCOMPILING)
@@ -213,14 +181,14 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
 
   # Exercise dispatch in-process without interposing on the test harness.
-  set(libs bpftime_perf_event_attach_impl bpftime_syscall_trace_attach_impl bpftime_vm)
+  set(libs)
   if(BPFTIME_UBPF_JIT)
     list(APPEND libs bpftime_ubpf_vm)
   endif()
   if(BPFTIME_LLVM_JIT)
     list(APPEND libs bpftime-syscall-backends)
   endif()
-  set(args "-Wl,--wrap=bpftime_perf_event_raw,--wrap=dlsym,--start-group ${runtime_archive}")
+  set(args "-Wl,--wrap=dlsym,--start-group")
   foreach(lib IN LISTS libs)
     string(APPEND args " $<TARGET_FILE:${lib}>")
   endforeach()

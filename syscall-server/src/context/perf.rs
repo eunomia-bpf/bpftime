@@ -17,7 +17,7 @@ pub(super) unsafe fn poll(only_async: bool) {
         let sampler = SAMPLER.swap(MAP_FAILED, AcqRel);
         if sampler != MAP_FAILED && !sampler.is_null() {
             unsafe {
-                bpftime_perf_event_drop(sampler);
+                bpftime_perf_event_drop(sampler.cast());
                 bpftime_ctx_destroy(CTX.load(Acquire))
             }
         }
@@ -34,9 +34,9 @@ pub(super) unsafe fn poll(only_async: bool) {
             .is_ok()
     {
         let ctx = bpftime_attach_ctx_create();
-        sampler = bpftime_perf_event_new();
+        sampler = bpftime_perf_event_new().cast();
         if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
-            bpftime_perf_event_drop(sampler);
+            bpftime_perf_event_drop(sampler.cast());
             bpftime_ctx_destroy(ctx);
             SAMPLER.store(null_mut(), Release);
             return;
@@ -45,7 +45,7 @@ pub(super) unsafe fn poll(only_async: bool) {
         SAMPLER.store(sampler, Release);
     }
     if !sampler.is_null() && sampler != MAP_FAILED {
-        bpftime_perf_event_poll(sampler, CTX.load(Acquire), only_async);
+        bpftime_perf_event_poll(sampler.cast(), CTX.load(Acquire).cast(), only_async);
     }
 }
 
@@ -147,7 +147,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             let id = utils::tracepoint_id(a.config as u32);
             let rc = bpftime_tracepoint_create(fd, pid, id as i32);
             if rc >= 0 && id == utils::BPF_ENTRY && enabled {
-                bpftime_perf_event_enable(fd);
+                set_event_enabled(fd, true);
             }
             rc
         }),
@@ -175,14 +175,10 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
 }
 pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
     if active() {
-        let perf = bpftime_is_perf_event_fd(fd) != 0;
+        let perf = is_perf_event(fd);
         match request {
             0x2400 | 0x2401 if !kernel() || perf => {
-                let rc = if request == 0x2400 {
-                    bpftime_perf_event_enable(fd)
-                } else {
-                    bpftime_perf_event_disable(fd)
-                };
+                let rc = set_event_enabled(fd, request == 0x2400);
                 if rc >= 0 {
                     return rc;
                 }
@@ -191,7 +187,7 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
                 let attach = |link| bpftime_rs_attach_link(link, fd, arg as i32, null(), getpid());
                 return bpf::attach(attach).min(0);
             }
-            0x80082407 if bpftime_is_software_perf_event(fd) != 0 => {
+            0x80082407 if !bpftime_perf_data(fd).is_null() => {
                 if arg == 0 {
                     return -EFAULT;
                 }

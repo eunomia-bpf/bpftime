@@ -58,7 +58,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
                 1 => bpftime_get_ringbuf_producer_page(fd),
                 _ => null_mut(),
             }
-        } else if bpftime_is_software_perf_event(fd) != 0 {
+        } else if !bpftime_perf_data(fd).is_null() {
             let mut err = 0;
             let p = bpftime_get_software_perf_event_raw_buffer(fd, len, &mut err);
             if p.is_null() {
@@ -104,7 +104,7 @@ unsafe fn create(flags: i32) -> i32 {
 unsafe fn ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 {
     if active() && !kernel() && op == 1 && !ev.is_null() {
         let ring = bpftime_is_ringbuf_map(fd) != 0;
-        if (ring || bpftime_is_software_perf_event(fd) != 0)
+        if (ring || !bpftime_perf_data(fd).is_null())
             && local_epoll::add(fd, ep, (*ev).data, ring) == 0
         {
             return 0;
@@ -177,7 +177,7 @@ pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     }
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_syscall_server__dispatch_raw_syscall(
+pub(crate) unsafe extern "C" fn bpftime_syscall_server__dispatch_raw_syscall(
     n: i64,
     a: i64,
     b: i64,
@@ -253,7 +253,7 @@ mod exports {
         fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = fd::map_dup(fd, cmd, arg);
         fcntl64(fd: i32, cmd: i32, arg: i64) -> i32 = fd::map_dup(fd, cmd, arg);
         read(fd: i32, buf: Ptr, n: usize) -> isize;
-        write(fd: i32, buf: Ptr, n: usize) -> isize;
+        write(fd: i32, buf: *const c_void, n: usize) -> isize;
         socket(domain: i32, ty: i32, protocol: i32) -> i32;
         prctl(op: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
         fstat(fd: i32, out: Ptr) -> i32;

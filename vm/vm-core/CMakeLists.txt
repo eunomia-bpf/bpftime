@@ -13,7 +13,7 @@ target_link_libraries(bpftime_vm PUBLIC bpftime_vm_compat bpftime_ubpf_vm ${rust
 
 add_custom_command(
   OUTPUT ${vm_object}
-  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS ${CARGO_EXECUTABLE} rustc ${cargo_options} --release -p bpftime_vm
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS ${CARGO_EXECUTABLE} rustc ${cargo_options} --release --crate-type staticlib -p bpftime_vm
           --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust-target
           -- --emit=obj=${vm_object}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -22,7 +22,7 @@ add_custom_command(
 
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(flags "-C linker=${CMAKE_C_COMPILER} -C link-arg=$<TARGET_FILE:bpftime_ubpf_vm>")
-  string(APPEND flags " -C link-arg=-Wl,--wrap=ubpf_create,--wrap=ubpf_destroy")
+  string(APPEND flags " -C link-arg=-Wl,--wrap=ubpf_create,--wrap=ubpf_destroy -C link-arg=-lgcc -C link-arg=-lc")
   if(CMAKE_SYSROOT)
     string(APPEND flags " -C link-arg=--sysroot=${CMAKE_SYSROOT}")
   endif()

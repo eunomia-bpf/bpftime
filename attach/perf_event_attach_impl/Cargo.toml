@@ -5,12 +5,16 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
 
 [features]
-native-tests = []
+native-tests = ["dep:bpftime_kernel_user_map"]
 
 [[test]]
 name = "software"
 path = "tests/software_test.rs"
 required-features = ["native-tests"]
+
+[dependencies]
+bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
+bpftime_runtime = { path = "../../runtime" }

@@ -121,11 +121,8 @@ fn concurrent_three_phase_patch() {
     let before = bpftime_trap_count(0);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {
-        extern "C" {
-            fn bpftime_trap_get_func_arg(ctx: u64, n: u32, out: &mut u64, a: u64, b: u64) -> u64;
-        }
         let mut arg = 0;
-        let rc = unsafe { bpftime_trap_get_func_arg(0, 0, &mut arg, 0, 0) };
+        let rc = unsafe { crate::signal::get_arg(0, 0, &mut arg, 0, 0) };
         // Reserve bit four for any unexpected argument or helper failure.
         let bit = if rc == 0 && (42..46).contains(&arg) {
             arg - 42

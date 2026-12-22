@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::{ffi, shm_json, Result};
+use crate::{executable, shm_json, Result};
 use std::io::{self, Write};
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
 
@@ -201,28 +201,28 @@ fn run(id: i32, path: &Path, repeat: i32, mode: &str) -> Result<()> {
     }
     ensure!(!path.is_dir(), "Data in file is a directory");
     let mut data = fs::read(path).map_err(|_| "Unable to open data in file")?;
-    ffi::open(false)?;
-    let (ns, value) = ffi::run(id, mode, &mut data, repeat)?;
+    executable::open(false)?;
+    let (ns, value) = executable::run(id, mode, &mut data, repeat)?;
     println!("Time taken: {ns} ns\nReturn value: {value}");
     Ok(())
 }
 
 fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
-    let error = |msg: std::fmt::Arguments| ffi::log(minimum, 4, msg);
+    let error = |msg: std::fmt::Arguments| executable::log(minimum, 4, msg);
     let result = match cmd {
         Command::Help(name) => {
             print!("{}", usage(program, name));
             return Ok(0);
         }
         Command::Load(fd, json) => {
-            ffi::open(true)?;
+            executable::open(true)?;
             json.to_str()
                 .ok_or_else(|| "invalid JSON".into())
                 .and_then(|text| shm_json::import(text, Some(fd)))
                 .inspect_err(|e| error(format_args!("JSON load handler failed: {e}")))
         }
         Command::Export(path) => {
-            let device = ffi::shm_path();
+            let device = executable::shm_path();
             if path.as_os_str() == device {
                 let device = device.to_string_lossy();
                 let program = program.to_string_lossy();
@@ -233,12 +233,12 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
                 )
                 .into());
             }
-            ffi::open(false)?;
-            shm_json::export(path, |msg| ffi::log(minimum, 2, msg))
+            executable::open(false)?;
+            shm_json::export(path, |msg| executable::log(minimum, 2, msg))
                 .inspect_err(|e| error(format_args!("Export to {} failed: {e}", path.display())))
         }
         Command::Import(path) => {
-            ffi::open(true)?;
+            executable::open(true)?;
             shm_json::read(path).inspect_err(|e| {
                 let path = path.display();
                 let reason: &dyn std::fmt::Display = match e.is::<io::Error>() {
@@ -248,12 +248,12 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
                 error(format_args!("JSON import {path} failed: {reason}"));
             })
         }
-        Command::Remove(id) => return ffi::remove(id).map(|_| 0),
+        Command::Remove(id) => return executable::remove(id).map(|_| 0),
         Command::Run(id, path, repeat, mode) => return run(id, path, repeat, mode).map(|_| 0),
         #[cfg(feature = "cuda")]
         Command::Cuda(name, dims) => {
-            ffi::open(false)?;
-            return ffi::cuda(name, &dims);
+            executable::open(false)?;
+            return executable::cuda(name, &dims);
         }
     };
     Ok(if result.is_ok() { 0 } else { -1 })

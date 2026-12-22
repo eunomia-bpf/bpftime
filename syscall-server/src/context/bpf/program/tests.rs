@@ -103,9 +103,9 @@ fn reserved_handles() {
         }
         let count = fd_count();
         assert_eq!(link(-1, -1), -1);
-        bpftime_fd_hooks(None, None, bpftime_is_epoll_handler);
+        bpftime_fd_hooks(None, None, Some(bpftime_is_epoll_handler));
         let m = bpftime_maps_create(-1, c"slot".as_ptr(), array(1));
-        let p = bpftime_progs_create(-1, code.as_ptr() as Ptr, 2, c"prog".as_ptr(), 2);
+        let p = bpftime_progs_create(-1, code.as_ptr().cast(), 2, c"prog".as_ptr(), 2);
         assert!(m >= 3 && p >= 3 && m != p);
         assert_eq!(fd_count(), count);
         bpftime_close(m);
@@ -468,7 +468,10 @@ fn syscall_entry_layouts() {
                         value: ptr(v),
                         flags: 0,
                     };
-                    assert_eq!(bpftime_map_update_elem(fd, op.key, op.value, 0), 0);
+                    assert_eq!(
+                        bpftime_map_update_elem(fd, op.key.cast(), op.value.cast(), 0),
+                        0
+                    );
                     assert_eq!(bpf(LOOKUP, &mut op), 0);
                 };
                 lookup(&mut value);

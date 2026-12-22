@@ -7,7 +7,7 @@ use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
     ptr::null,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
 };
 use os::*;
 use sample::*;
@@ -16,26 +16,8 @@ use tls::Tls;
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
 type Name = *const c_char;
-// LP64 mutex plus state word, as in the runtime's generated header.
-type ShmLock =
-    UnsafeCell<[u64; 6 + cfg!(all(target_arch = "aarch64", target_env = "gnu")) as usize]>;
-include!(concat!(env!("OUT_DIR"), "/abi.rs"));
+use bpftime_runtime_rs::*;
 extern "C" {
-    fn bpftime_rs_clock(id: i32) -> u64;
-    fn bpftime_next_live(fd: i32) -> i32;
-    fn bpftime_handler(fd: i32, kind: i32) -> *const Handler;
-    fn bpftime_perf_data(fd: i32) -> *const PerfData;
-    fn bpftime_pid_slots(server: bool) -> *const [core::sync::atomic::AtomicI32; 1024];
-    fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
-    fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize);
-    fn bpftime_tls_state() -> *mut HelperTls;
-    fn bpftime_async_ring() -> *mut AsyncRing;
-    fn bpftime_async_slot(i: i32) -> *mut AsyncSlot;
-    fn bpftime_async_stack(i: i32) -> Ptr;
-    fn bpftime_shm_lock_try_acquire(lock: *const ShmLock) -> bool;
-    fn bpftime_shm_lock_release(lock: *const ShmLock);
-    fn bpftime_vcpu_override_enter(cpu: i32, prev: &mut i32, leased: &mut bool);
-    fn bpftime_vcpu_override_leave(cpu: i32, leased: bool);
     fn getpagesize() -> i32;
     fn getenv(name: *const c_char) -> *const c_char;
 }
@@ -47,23 +29,16 @@ unsafe fn env(name: &CStr, default: u64) -> u64 {
     let n = number(CStr::from_ptr(p).to_bytes(), 10);
     n.filter(|v| *v != 0).unwrap_or(default)
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_stack() -> u32 {
+unsafe fn bpftime_perf_event_stack() -> u32 {
     env(c"BPFTIME_PERF_STACK_BYTES", 8192).clamp(1024, 65528) as u32 & !7
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_pages(stack: u32, page: usize) -> usize {
+unsafe fn bpftime_perf_event_pages(stack: u32, page: usize) -> usize {
     let ps = if page == 0 { 4096 } else { page };
     let n = env(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(ps) as u64);
     (n as usize)
         .max(((stack as usize + 4096) * 2).div_ceil(ps))
         .min(1024)
         .next_power_of_two()
-}
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_ticks(p: *const c_char, out: &mut u64) -> bool {
-    let n = (!p.is_null()).then(|| CStr::from_ptr(p).to_bytes());
-    n.and_then(ticks).map(|v| *out = v).is_some()
 }
 fn comm_ptr(name: &[c_char; 16]) -> Name {
     match name[0] {
@@ -78,7 +53,7 @@ unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, l
     }
     let slot = &raw mut (*tls).sample;
     let old = slot.replace(sample);
-    bpftime_exec_sample(ctx, fd, ticket, data, len);
+    bpftime_exec_sample(ctx.cast(), fd, ticket, data.cast(), len);
     slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr) -> usize {
@@ -110,8 +85,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                     let prev = depth.replace(s.tail_call_depth.into());
                     let vcpu = ring.real_ncpu as i32 + i;
                     let cpu = if s.tail_call_depth > 0 { vcpu } else { -1 };
-                    let (mut old, mut leased) = (0, false);
-                    bpftime_vcpu_override_enter(cpu, &mut old, &mut leased);
+                    let saved = override_vcpu(cpu);
                     let sample = PerfSample {
                         pid: s.pid,
                         tid: s.tid,
@@ -137,7 +111,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                         n,
                     );
                     depth.write(prev);
-                    bpftime_vcpu_override_leave(old, leased);
+                    restore_vcpu(saved);
                 }
                 drained += 1;
                 ring.consumed.fetch_add(1, Relaxed);
@@ -193,17 +167,17 @@ struct State {
     cursor: usize,
     wall_cursor: usize,
 }
-struct Sampler {
+pub struct Sampler {
     busy: AtomicBool,
     state: UnsafeCell<State>,
 }
-#[no_mangle]
-extern "C" fn bpftime_perf_event_new() -> *mut Sampler {
+pub fn bpftime_perf_event_new() -> *mut Sampler {
     // Every field admits the zero-filled initial representation.
     map(size_of::<Sampler>(), -1).max(0) as *mut Sampler
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_drop(s: *mut Sampler) {
+/// # Safety
+/// The caller owns the sampler and has stopped all users.
+pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
     if !s.is_null() {
         for e in (*(*s).state.get()).entries.iter() {
             e.close()
@@ -222,16 +196,19 @@ impl Sampler {
         result
     }
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_count(s: *const Sampler, idle: bool) -> usize {
+/// # Safety
+/// The sampler must be null or live throughout the call.
+pub unsafe fn bpftime_perf_event_count(s: *const Sampler, idle: bool) -> usize {
     Sampler::with(s, |v| if idle { v.activity.len } else { v.entries.len })
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_tls(s: *mut Sampler, pid: i32, tid: i32) -> u64 {
+/// # Safety
+/// The sampler must be null or live throughout the call.
+pub unsafe fn bpftime_perf_event_tls(s: *mut Sampler, pid: i32, tid: i32) -> u64 {
     Sampler::with(s, |v| v.tls.resolve(pid, tid))
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
+/// # Safety
+/// Keep the sampler and the attachment context live during dispatch.
+pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
     Sampler::with(s, |v| {
         let count = drain_async(ctx);
         if !only_async {
@@ -289,7 +266,7 @@ impl State {
         }
         if self.reconciled == 0 || now.wrapping_sub(self.reconciled) >= SECOND / 2 {
             self.reconciled = now;
-            bpftime_ctx_run(ctx, 2, -1);
+            bpftime_ctx_run(ctx.cast(), 2, -1);
             self.reconcile(now);
         }
         self.drain(ctx);

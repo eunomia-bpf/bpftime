@@ -181,9 +181,9 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
 
 #[test]
 fn missing_storage_fails_before_access() {
-    use core::ptr::{null, null_mut};
+    use core::ptr::null_mut;
     unsafe {
-        assert!(!bpftime_rs_pid_update(null(), 1, 1, true));
+        assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
         assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
@@ -316,7 +316,7 @@ unsafe fn check_thread_state(id: i32, ready: &std::sync::Barrier) {
     (*c).depth = 1;
     assert!(callback_active());
     assert!(bpftime_enter_bpf_exec(false));
-    bpftime_vcpu_override_enter(id, null_mut(), null_mut());
+    override_vcpu(id);
     assert_eq!(my_sched_getcpu(), id);
     assert_eq!(scratch(), slot);
     assert_eq!(*slot, id);

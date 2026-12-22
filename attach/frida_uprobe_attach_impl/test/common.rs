@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 extern crate bpftime_attach_base;
+#[cfg(frida)] extern crate bpftime_frida;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 #[cfg(frida)]
@@ -10,55 +11,17 @@ type Str = *const c_char;
 type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 include!("../../common/callback.rs");
 
-#[repr(C)]
-struct Helper {
-    id: u32,
-    name: Str,
-    func: Ptr,
-}
+use bpftime_runtime_rs::*;
 extern "C" {
-    fn bpftime_rs_helpers(group: u32, n: *mut usize) -> *const Helper;
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_destroy_global_shm();
-    fn bpftime_rs_shm_remove(name: Str) -> bool;
-    fn bpftime_attach_ctx_create() -> Ptr;
-    fn bpftime_ctx_destroy(ctx: Ptr);
-    fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32;
     #[cfg(any(frida, all(trap, llvm)))]
     fn dlsym(handle: Ptr, name: Str) -> Ptr;
-    #[cfg(any(frida, trap))]
-    fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
-    fn bpftime_program(ctx: Ptr, fd: i32) -> Ptr;
-    fn bpftime_progs_create(fd: i32, code: *const u64, n: usize, name: Str, ty: i32) -> i32;
-    #[cfg(frida)]
-    fn bpftime_uprobe_create(
-        fd: i32,
-        pid: i32,
-        name: Str,
-        off: usize,
-        ret: bool,
-        ref_ctr: usize,
-    ) -> i32;
-    fn bpftime_perf_event_enable(fd: i32) -> i32;
-    fn bpftime_rs_attach_link(
-        fd: i32,
-        event: i32,
-        prog: i32,
-        cookie: *const u64,
-        owner: i32,
-    ) -> i32;
-    #[cfg(frida)]
-    fn bpftime_close(fd: i32);
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
     fn alarm(seconds: u32) -> u32;
     fn _exit(status: i32) -> !;
 }
 
-unsafe fn helpers(group: u32) -> &'static [Helper] {
-    let mut n = 0;
-    std::slice::from_raw_parts(bpftime_rs_helpers(group, &mut n), n)
-}
+use bpftime_runtime_rs::helper_entries as helpers;
 
 unsafe fn child(run: impl FnOnce()) {
     let pid = fork();
@@ -87,7 +50,7 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
 }
 
 unsafe fn link(event: i32, fd: i32) {
-    assert_eq!(bpftime_perf_event_enable(event), 0);
+    assert_eq!(set_event_enabled(event,true), 0);
     assert_eq!(bpftime_rs_attach_link(fd, event, 0, null(), 0), fd);
 }
 
@@ -120,16 +83,13 @@ extern "C" {
 
 #[cfg(all(frida, target_os = "linux"))]
 unsafe extern "C" fn find_function_addr_by_name(name: Str) -> Ptr {
-    extern "C" {
-        fn bpftime_local_symbol(name: Str) -> Ptr;
-    }
     // Match the static inline wrapper in uprobe.h on Linux.
     if name.is_null() {
         return null_mut();
     }
     let addr = dlsym(null_mut(), name); // RTLD_DEFAULT
     if addr.is_null() {
-        bpftime_local_symbol(name)
+        bpftime_frida::bpftime_local_symbol(name)
     } else {
         addr
     }

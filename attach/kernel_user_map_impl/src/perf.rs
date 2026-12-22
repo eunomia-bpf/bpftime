@@ -78,34 +78,56 @@ fn ring(
     Err(-ENOMEM)
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_ringbuf_get(
-    slots: &Registry,
-    key: i32,
-    ctx: Ptr,
-    make: unsafe extern "C" fn(Ptr, *mut i32) -> Ptr,
-    release: unsafe extern "C" fn(Ptr, Ptr),
-    err: *mut i32,
-) -> Ptr {
-    ring(
-        slots,
-        key,
-        || {
-            let p = make(ctx, err);
-            if p.is_null() {
-                Err(0)
-            } else {
-                Ok(p)
+#[test]
+fn cold_registry_converges_and_releases_losers() {
+    extern crate std;
+    use core::sync::atomic::AtomicUsize;
+    let made = AtomicUsize::new(0);
+    let freed = AtomicUsize::new(0);
+    let empty = || {
+        [const {
+            Slot {
+                id: AtomicI32::new(0),
+                handle: AtomicPtr::new(null_mut()),
             }
-        },
-        |p| release(ctx, p),
-    )
-    .unwrap_or_else(|e| {
-        if e != 0 && !err.is_null() {
-            *err = e;
+        }; 64]
+    };
+    let make = || Ok((made.fetch_add(1, Relaxed) + 1) as Ptr);
+    let free = |_| {
+        freed.fetch_add(1, Relaxed);
+    };
+    let registry = empty();
+    std::thread::scope(|scope| {
+        let mut workers = std::vec::Vec::new();
+        for _ in 0..16 {
+            workers.push(scope.spawn(|| {
+                let first = ring(&registry, 42, make, free).unwrap();
+                for _ in 0..2000 {
+                    assert_eq!(ring(&registry, 42, make, free), Ok(first));
+                }
+                first as usize
+            }));
         }
-        null_mut()
-    })
+        let mut values = workers.into_iter().map(|h| h.join().unwrap());
+        let first = values.next().unwrap();
+        assert!(values.all(|v| v == first));
+        free(first as Ptr);
+    });
+    let registry = empty();
+    for k in [0, -1] {
+        assert_eq!(ring(&registry, k, make, free), Err(-EPERM));
+    }
+    assert_eq!(ring(&registry, 7, || Err(-ENOMEM), free), Err(-ENOMEM));
+    for k in [7].into_iter().chain(1001..1064) {
+        assert!(ring(&registry, k, make, free).is_ok());
+    }
+    assert_eq!(ring(&registry, 9999, make, free), Err(-ENOMEM));
+    for s in &registry {
+        let p = s.handle.load(Relaxed);
+        assert!(!p.is_null());
+        free(p);
+    }
+    assert_eq!(made.load(Relaxed), freed.load(Relaxed));
 }
 
 #[repr(C)]
@@ -147,7 +169,7 @@ impl Perf {
 
 const E2BIG: i64 = 7;
 const PAYLOAD: i32 = 448;
-pub(super) unsafe extern "C" fn output(p: Ptr, buf: Key, size: usize) -> i64 {
+pub(super) unsafe fn output(p: Ptr, buf: Key, size: usize) -> i64 {
     if size > PAYLOAD as usize {
         return -E2BIG;
     }

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#[cfg(feature = "bpftime_kernel_user_map")]
+use bpftime_kernel_user_map as _;
 
+use bpftime_runtime_rs::*;
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
@@ -27,42 +30,19 @@ static ACTIVE: AtomicI32 = AtomicI32::new(0);
 static injected_with_frida: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
-    fn __bpftime_nostd_panic_forbidden() -> !;
     fn snprintf(buf: *mut u8, size: usize, fmt: Args, ...) -> i32;
     fn getpid() -> i32;
     fn pthread_self() -> usize;
     fn sched_yield() -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
-    fn bpftime_rs_clock(id: i32) -> u64;
-    fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
 
-    fn bpftime_with_shm_lock(apply: unsafe extern "C" fn(Args) -> i32, data: Args) -> i32;
-    fn bpftime_shm_open_status(sink: *mut Args) -> i32;
-    fn bpftime_destroy_global_shm();
-    fn bpftime_global_shm_is_initialized() -> bool;
-    fn bpftime_agent_pid(pid: i32, add: bool) -> bool;
-    fn bpftime_attach_ctx_create() -> Ptr;
-    fn bpftime_ctx_destroy(ctx: Ptr);
-    fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32;
-    fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32;
 }
 
 #[cfg(target_os = "linux")]
-extern "C" {
-    fn bpftime_trace_register(ctx: Ptr) -> i32;
-    fn bpftime_trace_start();
-    fn bpftime_trace_end();
-    fn install_syscall_hook(hook: Ptr);
-}
+use bpftime_syscall_trace::*;
 
 #[cfg(not(target_os = "linux"))]
 fn start_agent_ipc() {}
-
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
 
 fn active_here() -> bool {
     let pid = ACTIVE.load(Acquire);
@@ -120,7 +100,7 @@ unsafe fn detach(ctx: Ptr) -> i32 {
     rc
 }
 
-unsafe extern "C" fn attach(data: Args) -> i32 {
+unsafe fn attach(data: Args) -> i32 {
     let ctx = PRELOAD_CTX.load(Acquire);
     if !ctx.is_null() {
         parse_injected_args(data, true);
@@ -129,9 +109,7 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
             rc => rc,
         };
     }
-    let mut sink = null();
-    let rc = bpftime_shm_open_status(&mut sink);
-    if rc != 0 {
+    if let Err(rc) = open_shm() {
         return rc;
     }
     parse_injected_args(data, true);
@@ -149,28 +127,40 @@ unsafe extern "C" fn attach(data: Args) -> i32 {
     INVALID
 }
 
-// The link selects direct ops registrations and the existing factory adapters.
-#[cfg(feature = "linked")]
-macro_rules! backends {
-    ($($register:ident),* ; $($factory:ident),*) => {
-        unsafe fn register(_ctx: Ptr) -> bool {
-            extern "C" {
-                $(fn $register(ctx: Ptr) -> i32;)*
-                $(static $factory: unsafe extern "C" fn(Ptr) -> Ptr;)*
-            }
-            $(if $register(_ctx) < 0 { return false; })*
-            $(if $factory(_ctx).is_null() { return false; })*
-            true
-        }
-    };
-}
-#[cfg(feature = "linked")]
-include!(env!("BPFTIME_LINKS"));
-
+#[cfg(feature = "cuda")]
+mod fatbin;
+#[cfg(feature = "rocm")]
+mod profiler;
 unsafe fn initialize(ctx: Ptr) -> bool {
-    #[cfg(feature = "linked")]
-    if !register(ctx) {
+    #[cfg(feature = "bpftime_frida")]
+    if bpftime_frida::register(ctx) < 0 {
         return false;
+    }
+    #[cfg(feature = "bpftime_inline_hook")]
+    if bpftime_inline_hook::register(ctx) < 0 {
+        return false;
+    }
+    #[cfg(feature = "bpftime_trap")]
+    if bpftime_trap::register(ctx) < 0 {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
+        }
+        if bpftime_cuda_factory(ctx).is_null() {
+            return false;
+        }
+    }
+    #[cfg(feature = "rocm")]
+    {
+        extern "C" {
+            fn bpftime_rocm_register(ctx: Ptr) -> i32;
+        }
+        if bpftime_rocm_register(ctx) < 0 {
+            return false;
+        }
     }
     #[cfg(target_os = "linux")]
     if bpftime_trace_register(ctx) < 0 {
@@ -193,7 +183,7 @@ unsafe fn report_attach(failed: i32) {
         let n = snprintf(buf.as_mut_ptr(), buf.len(), fmt.as_ptr(), failed);
         (3, buf.get(..n as usize).unwrap_or_default())
     };
-    bpftime_log_emit(level, line.as_ptr(), line.len());
+    log_emit(level, line);
 }
 
 unsafe fn arm(ctx: Ptr) -> i32 {
@@ -216,7 +206,7 @@ unsafe fn update_session(op: i32, data: Args) -> i32 {
         loader_depth(1);
         let ctx = PRELOAD_CTX.load(Acquire);
         let rc = match op {
-            REFRESH => bpftime_with_shm_lock(attach, data),
+            REFRESH => with_shm_lock(|| attach(data)),
             DETACH => detach(ctx),
             LATE if active_here() => bpftime_attach_ctx_attach_uninstantiated(ctx),
             LATE => 0,
@@ -273,7 +263,7 @@ unsafe fn start_agent(data: Args, resident: *mut i32) {
     loader_depth(1);
     if !delegate_to_resident(data) {
         match start(pid, || {
-            let rc = bpftime_with_shm_lock(attach, data);
+            let rc = with_shm_lock(|| attach(data));
             if rc != 0 {
                 // A co-preloaded server can create the segment on its first BPF call.
                 // Only an explicitly requested listener can defer attachment to refresh.
@@ -321,7 +311,7 @@ unsafe extern "C" fn start_preload() {
 #[no_mangle]
 unsafe extern "C" fn _bpftime__setup_syscall_trace_callback(hook: *mut c_void) {
     if !hook.is_null() && !skip_agent(null()) {
-        install_syscall_hook(hook);
+        install_syscall_hook(&mut *hook.cast());
         start_agent(c"".as_ptr(), &mut 0);
     }
 }

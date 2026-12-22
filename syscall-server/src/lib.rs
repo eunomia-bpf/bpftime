@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#[cfg(feature = "bpftime_kernel_user_map")]
+use bpftime_kernel_user_map as _;
 
 #[cfg(test)]
 extern crate std;
 
+use bpftime_runtime_rs::*;
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
-#[cfg(all(feature = "context", target_os = "linux"))]
+#[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 mod context;
 mod local_epoll;
 #[cfg(any(test, feature = "context", feature = "notifier"))]
@@ -16,6 +19,7 @@ use sys::*;
 #[cfg(all(target_os = "linux", any(feature = "context", test)))]
 mod btf;
 mod log_output;
+pub use log_output::bpftime_setup_cli_logging;
 #[cfg(all(
     feature = "preload",
     not(test),
@@ -43,31 +47,11 @@ const ENOSPC: i32 = 28;
 // The runtime accepts arbitrary descriptor numbers. Returned addresses
 // serve only as opaque identities, never as Rust references.
 unsafe extern "C" {
-    safe fn bpftime_capacity() -> usize;
-    safe fn bpftime_generation() -> u64;
-    safe fn bpftime_handler(fd: i32, kind: i32) -> Ptr;
-    safe fn bpftime_map_storage(fd: i32) -> Ptr;
-    safe fn bpftime_is_ringbuf_map(fd: i32) -> i32;
-    safe fn bpftime_perf_data(fd: i32) -> Ptr;
-    #[cfg(target_os = "linux")]
-    safe fn bpftime_ready(fd: i32) -> bool;
-    safe fn bpftime_epoll_hook(f: extern "C" fn(i32) -> i32);
-    safe fn bpftime_reserve_fd() -> i32;
-    safe fn bpftime_release_fd(fd: i32);
-    #[cfg(target_os = "linux")]
-    safe fn bpftime_rs_clock(id: i32) -> u64;
     safe fn getpid() -> i32;
     #[cfg_attr(target_os = "macos", link_name = "__error")]
     fn __errno_location() -> *mut i32;
     #[cfg(target_os = "linux")]
     fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: *const [i64; 2], mask: *const c_void) -> i32;
-    fn __bpftime_nostd_panic_forbidden() -> !;
-}
-
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
 fn posix(rc: i32) -> i32 {
@@ -84,13 +68,13 @@ extern "C" fn bpftime_epoll_create_at(fd: i32) -> i32 {
 }
 #[no_mangle]
 extern "C" fn bpftime_epoll_create() -> i32 {
-    bpftime_epoll_hook(bpftime_is_epoll_handler);
-    let fd = bpftime_reserve_fd();
+    unsafe { bpftime_epoll_hook(Some(bpftime_is_epoll_handler)) };
+    let fd = unsafe { bpftime_reserve_fd() };
     if fd < 0 {
         return posix(if fd == -ENOSPC { fd } else { -EINVAL });
     }
     if local_epoll::create(fd) < 0 {
-        bpftime_release_fd(fd);
+        unsafe { bpftime_release_fd(fd) };
         return posix(-ENOSPC);
     }
     fd
@@ -165,8 +149,6 @@ type Name = *const c_char;
 unsafe extern "C" {
     fn getenv(name: Name) -> Name;
     safe fn atexit(f: extern "C" fn()) -> i32;
-    #[cfg(any(test, feature = "context", feature = "notifier"))]
-    safe fn bpftime_global_shm_is_initialized() -> bool;
 }
 
 // Environment pointers are borrowed only for the immediate operation.

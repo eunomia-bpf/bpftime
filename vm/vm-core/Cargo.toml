@@ -5,10 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+std = []
 default = ["ubpf"]
 ubpf = []
 llvm = []
 native-tests = []
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]

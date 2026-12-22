@@ -123,7 +123,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
                 Ok(q) => q,
                 Err(e) => return e,
             };
-            if bpftime_is_map_fd(info.id) != 0 {
+            if is_map(info.id) {
                 return 0;
             }
             if a.ty == map.ty {
@@ -180,7 +180,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
     }
 }
 unsafe fn info(q: &Query) -> i32 {
-    if bpftime_is_map_fd(q.fd) != 0 {
+    if is_map(q.fd) {
         let (a, name) = match fd::info(q.fd) {
             Ok(x) => x,
             Err(e) => return e,
@@ -210,7 +210,7 @@ unsafe fn info(q: &Query) -> i32 {
             q.data.cast(),
             size_of::<MapInfo>().min(q.size as usize),
         );
-    } else if bpftime_is_prog_fd(q.fd) != 0 && q.size >= 8 {
+    } else if is_program(q.fd) && q.size >= 8 {
         if q.data.is_null() {
             return -EFAULT;
         }
@@ -220,14 +220,14 @@ unsafe fn info(q: &Query) -> i32 {
 }
 unsafe fn lookup(fd: i32, key: Ptr, out: Ptr, len: usize) -> i32 {
     let mut err = 0;
-    let src = bpftime_map_lookup(fd, key, &mut err);
+    let src = bpftime_map_lookup(fd, key.cast(), &mut err);
     if src.is_null() {
         return if err < 0 { err } else { -ENOENT };
     }
     if out.is_null() {
         return -EFAULT;
     }
-    core::ptr::copy(src, out, len);
+    core::ptr::copy(src, out.cast(), len);
     0
 }
 unsafe fn single(cmd: i32, a: &Element) -> i32 {
@@ -249,8 +249,8 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
         ),
         UPDATE => fd::change(fd, key, Some(value), flags),
         DELETE => fd::change(fd, key, None, 0),
-        NEXT_KEY => bpftime_map_get_next_key(fd, key, value),
-        _ => bpftime_map_lookup_and_delete_elem(fd, key, value) as i32,
+        NEXT_KEY => bpftime_map_get_next_key(fd, key.cast(), value.cast()),
+        _ => bpftime_map_lookup_and_delete_elem(fd, key.cast(), value.cast()) as i32,
     }
 }
 unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
@@ -276,12 +276,13 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
         // Snapshot keys first. Deletion invalidates the iteration cursor.
         let mut prev = null_mut();
         let mut walked = 0;
-        while walked < want && bpftime_map_get_next_key(fd, prev, key(walked)) == 0 {
-            prev = key(walked);
+        while walked < want && bpftime_map_get_next_key(fd, prev, key(walked).cast()) == 0 {
+            prev = key(walked).cast();
             walked += 1;
         }
         for i in 0..walked {
-            let rc = bpftime_map_lookup_and_delete_elem(fd, key(i), value(b.count)) as i32;
+            let rc =
+                bpftime_map_lookup_and_delete_elem(fd, key(i).cast(), value(b.count).cast()) as i32;
             if rc == -ENOENT {
                 continue;
             }
@@ -306,7 +307,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
             _ => {
                 let mut retries = 3;
                 loop {
-                    let rc = bpftime_map_get_next_key(fd, prev, k);
+                    let rc = bpftime_map_get_next_key(fd, prev.cast(), k.cast());
                     if rc != 0 {
                         break rc;
                     }
@@ -511,7 +512,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             } else {
                 (l.prog, l.target)
             };
-            if kernel() && bpftime_is_perf_event_fd(target) == 0 {
+            if kernel() && !is_perf_event(target) {
                 return host();
             }
             attach(|fd| {
@@ -519,11 +520,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
                     return bpftime_rs_attach_link(fd, target, prog, null(), 0);
                 }
                 let rc = bpftime_link_create(fd, arg);
-                if rc < 0
-                    && l.kind == 41
-                    && bpftime_is_prog_fd(prog) != 0
-                    && bpftime_is_perf_event_fd(target) != 0
-                {
+                if rc < 0 && l.kind == 41 && is_program(prog) && is_perf_event(target) {
                     bpftime_rs_attach_link(fd, target, prog, &l.cookie, 0)
                 } else {
                     rc

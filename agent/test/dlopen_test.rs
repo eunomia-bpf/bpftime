@@ -19,51 +19,7 @@ const HELPER: &str = env!("HELPER");
 const TARGET: &str = env!("TARGET_LIB");
 const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
 
-#[repr(C)]
-#[derive(Default)]
-struct MapAttr {
-    kind: i32,
-    key_size: u32,
-    value_size: u32,
-    max_entries: u32,
-    flags: u64,
-    ifindex: u32,
-    btf_vmlinux_value_type_id: u32,
-    btf_id: u32,
-    btf_key_type_id: u32,
-    btf_value_type_id: u32,
-    map_extra: u64,
-    kernel_bpf_map_id: u32,
-    gpu_thread_count: u64,
-}
-
-extern "C" {
-    fn bpftime_maps_create(fd: i32, name: *const c_char, attr: MapAttr) -> i32;
-    fn bpftime_progs_create(
-        fd: i32,
-        code: *const u64,
-        len: usize,
-        name: *const c_char,
-        kind: i32,
-    ) -> i32;
-    fn bpftime_uprobe_create(
-        fd: i32,
-        pid: i32,
-        path: *const c_char,
-        offset: u64,
-        ret: bool,
-        counter: usize,
-    ) -> i32;
-    fn bpftime_link_create(fd: i32, args: *const u32) -> i32;
-    fn bpftime_map_lookup_elem(fd: i32, key: &u32) -> *const u64;
-    fn bpftime_attach_ctx_create() -> Ptr;
-    fn bpftime_frida_uprobe_register(ctx: Ptr) -> i32;
-    fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32;
-    fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32;
-    fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32;
-    fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32;
-    fn bpftime_ctx_destroy(ctx: Ptr);
-}
+extern "C" {}
 
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
@@ -91,10 +47,10 @@ const B: Counter = Counter(1202);
 impl Counter {
     fn create(self, kind: i32) {
         let attr = MapAttr {
-            kind: 2,
+            ty: 2,
             key_size: 4,
             value_size: 8,
-            max_entries: 1,
+            max_ents: 1,
             gpu_thread_count: 1024,
             ..Default::default()
         };
@@ -118,7 +74,7 @@ impl Counter {
         unsafe {
             assert_eq!(bpftime_maps_create(self.0, name.as_ptr(), attr), self.0);
             assert_eq!(
-                bpftime_progs_create(prog, code.as_ptr(), code.len(), name.as_ptr(), kind),
+                bpftime_progs_create(prog, code.as_ptr().cast(), code.len(), name.as_ptr(), kind),
                 prog
             );
         }
@@ -128,7 +84,7 @@ impl Counter {
         assert!(perf >= 0);
         // BPF_PERF_EVENT with zero flags and cookie.
         let args = [(self.0 + 1) as u32, perf as u32, 41, 0, 0, 0];
-        assert!(unsafe { bpftime_link_create(-1, args.as_ptr()) } >= 0);
+        assert!(unsafe { bpftime_link_create(-1, args.as_ptr().cast_mut().cast()) } >= 0);
     }
 
     fn probe(self, path: &CStr, offset: u64) {
@@ -148,7 +104,9 @@ impl Counter {
     }
 
     fn hits(self) -> u64 {
-        let value = unsafe { bpftime_map_lookup_elem(self.0, &0) };
+        let zero = 0u32;
+        let value =
+            unsafe { bpftime_map_lookup_elem(self.0, (&raw const zero).cast()).cast::<u64>() };
         assert!(!value.is_null());
         unsafe { value.read_volatile() }
     }
@@ -334,7 +292,7 @@ fn pending_main_program_probe() {
     unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
-        assert!(bpftime_frida_uprobe_register(ctx) >= 0);
+        assert!(bpftime_frida::register(ctx) >= 0);
         assert_eq!(
             bpftime_attach_ctx_init_from_handlers(ctx, std::ptr::null_mut()),
             0
@@ -407,7 +365,6 @@ mod transformer {
     #[test]
     fn low_trampoline_traces_getpgid() {
         extern "C" {
-            fn bpftime_tracepoint_create(fd: i32, pid: i32, id: i32) -> i32;
             fn prctl(option: i32, ...) -> i32;
         }
         let _session = Session::new();

@@ -33,8 +33,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(bpftime-map-syscall-test-helper PRIVATE pthread)
     set_property(TARGET bpftime-map-syscall-test-helper PROPERTY C_STANDARD 99)
     add_library(bpftime_map_replay STATIC ../../tools/fuzz/map_ops_fuzzer.c assets/runtime_fixture.c)
-    target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_kernel_user_map_impl
-        bpftime_syscall_trace_attach_impl)
+    target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_base_attach_impl)
     set(fixtures bpftime_map_replay bpftime_test_runtime bpftime-agent bpftime-syscall-server
         bpftime-shm-allocation-test-helper bpftime-map-syscall-test-helper)
     list(APPEND test_env BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR}
@@ -42,10 +41,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
         MAP_HELPER=$<TARGET_FILE:bpftime-map-syscall-test-helper>
         SERVER=$<TARGET_FILE:bpftime-syscall-server> AGENT=$<TARGET_FILE:bpftime-agent>
         DEFAULT_LOGGER_OUTPUT_PATH=${default_log} VERIFIER=$<BOOL:${ENABLE_EBPF_VERIFIER}>)
-    # Use the existing test library for VM entry points and the native trace backend.
-    set(vm_dir $<TARGET_FILE_DIR:bpftime_test_runtime>)
-    list(APPEND test_link -Lnative=${vm_dir} -l bpftime_test_runtime
-        -C link-arg=-Wl,-rpath,${vm_dir} -C link-arg=$<TARGET_FILE:bpftime_syscall_trace_attach_impl>
+    list(APPEND test_link -C link-arg=$<TARGET_FILE:bpftime_ubpf_vm>
         -C link-arg=-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc)
     if(TEST_LCOV)
         list(APPEND test_link -C link-arg=-lgcov)

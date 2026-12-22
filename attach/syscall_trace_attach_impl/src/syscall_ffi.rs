@@ -4,6 +4,7 @@ use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Override, Str};
 use bpftime_attach_common::linux;
+use bpftime_runtime_rs::bpftime_backend;
 use core::cell::Cell;
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
@@ -31,20 +32,18 @@ pub struct Trace {
 
 // The trampoline can outlive the instance. Clearing CURRENT on teardown
 // leaves the last original syscall available for subsequent calls.
-#[export_name = "global_syscall_trace_attach_impl"]
 static CURRENT: AtomicPtr<Trace> = AtomicPtr::new(null_mut());
-#[export_name = "global_orig_syscall"]
-static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(null_mut());
+pub static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(null_mut());
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_trace_set_global(trace: *mut Trace) {
+unsafe fn bpftime_trace_set_global(trace: *mut Trace) {
     ORIGINAL.store((*trace).orig.load(Acquire), Release);
     CURRENT.store(trace, Release);
 }
 
 static mut INSTANCE: MaybeUninit<Trace> = MaybeUninit::uninit();
-#[no_mangle]
-unsafe extern "C" fn bpftime_trace_start() {
+/// # Safety
+/// Serialize initialization and teardown of the process-wide trace.
+pub unsafe fn bpftime_trace_start() {
     let trace = (&raw mut INSTANCE).cast::<Trace>();
     (*trace).orig.store(ORIGINAL.load(SeqCst), SeqCst);
     bpftime_trace_set_global(trace);
@@ -53,11 +52,9 @@ unsafe extern "C" fn bpftime_trace_start() {
 
 // A preload has one context. Its link pointers live until successful detach.
 // The typed interface keeps its own Trace and callback storage.
-#[no_mangle]
-unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
-    extern "C" {
-        fn bpftime_backend(ctx: Addr, ty: i32) -> Addr;
-    }
+/// # Safety
+/// The context must be live and exclusively owned during registration.
+pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
     type Link = (Run, Addr);
     unsafe extern "C" fn run(p: Addr, i: usize, mem: Addr, len: usize) {
         let (f, data) = p.cast::<Link>().add(i).read();
@@ -78,12 +75,12 @@ unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
         slots: core::mem::zeroed(),
     });
     let ops = Ops {
-        attach: bpftime_trace_arm,
-        detach: bpftime_trace_detach,
-        parse: bpftime_trace_event,
-        free: release,
+        attach: Some(bpftime_trace_arm),
+        detach: Some(bpftime_trace_detach),
+        parse: Some(bpftime_trace_event),
+        free: Some(release),
         mapped: None,
-        destroy: release,
+        destroy: Some(release),
         signal: false,
         helpers: None,
         stack: None,
@@ -97,7 +94,7 @@ unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
 // The private event is an opaque word, never dereferenced as a pointer.
 unsafe extern "C" fn bpftime_trace_event(_: Addr, s: Str, out: *mut Addr) -> i32 {
     let mut p = DEFAULT;
-    let rc = bpftime_trace_parse(s, CStr::from_ptr(s).count_bytes(), Some(&mut p));
+    let rc = bpftime_trace_parse(CStr::from_ptr(s).to_str().unwrap_or(""), Some(&mut p));
     let [a, b, c, d] = p.nr.to_ne_bytes();
     let word = usize::from_ne_bytes([a, b, c, d, p.enter as u8, p.event, p.abi, 0]);
     out.write(core::ptr::without_provenance_mut(word));
@@ -146,14 +143,7 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     (id >= 0).then_some(id)
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_trace_parse(s: Str, len: usize, out: Option<&mut Probe>) -> i32 {
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(s.cast(), len)
-    };
-    let text = core::str::from_utf8(bytes).unwrap_or("");
+pub fn bpftime_trace_parse(text: &str, out: Option<&mut Probe>) -> i32 {
     let Some(out) = out else {
         return syscall_table::synthetic(text);
     };
@@ -200,26 +190,26 @@ impl Trace {
     }
 }
 
-#[no_mangle]
-extern "C" fn bpftime_trace_attach(t: &Trace, kind: i32, data: Option<&Probe>, cb: Addr) -> i32 {
+/// # Safety
+/// The link must match the trace store callback and outlive its registration.
+pub unsafe fn bpftime_trace_attach(t: &Trace, kind: i32, data: Option<&Probe>, cb: Addr) -> i32 {
     t.slots
-        .attach(kind, data, |i| unsafe { (t.store)(t.callbacks, i, cb) })
+        .attach(kind, data, |i| (t.store)(t.callbacks, i, cb))
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
+/// # Safety
+/// The backend must reference the live trace that issued this link.
+pub unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
     let t = &*t.cast::<Trace>();
     t.slots
         .detach(id, |i| (t.store)(t.callbacks, i, null_mut()))
 }
 
-#[no_mangle]
-extern "C" fn bpftime_trace_process(t: &Trace, exec: bool) {
+fn bpftime_trace_process(t: &Trace, exec: bool) {
     t.lifecycle(if exec { EXEC_EVENT } else { EXIT_EVENT });
 }
 
-#[no_mangle]
-extern "C" fn bpftime_trace_dispatch(t: &Trace, call: &[i64; 10]) -> i64 {
+pub fn bpftime_trace_dispatch(t: &Trace, call: &[i64; 10]) -> i64 {
     let orig = t.orig.load(Acquire);
     t.dispatch(call, || invoke(orig, call))
 }
@@ -269,16 +259,14 @@ fn linux_open_flags() {
     assert_eq!(O_DIRECTORY, if arm { 0x4000 } else { 0x10000 });
 }
 
-#[no_mangle]
-extern "C" fn bpftime_trace_end() {
+pub fn bpftime_trace_end() {
     if let Some(t) = unsafe { CURRENT.swap(null_mut(), AcqRel).as_ref() } {
         bpftime_trace_process(t, false);
     }
 }
 
 // The preload hook may be installed before a session publishes its trace.
-#[no_mangle]
-extern "C" fn install_syscall_hook(hook: &mut Hook) {
+pub fn install_syscall_hook(hook: &mut Hook) {
     let orig = hook.map_or(null_mut(), |f| f as *mut ());
     ORIGINAL.store(orig, Release);
     if let Some(t) = unsafe { CURRENT.load(Acquire).as_ref() } {

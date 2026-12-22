@@ -124,10 +124,7 @@ pub(crate) unsafe fn fd_lookup(
         id if id >= 0 => prog_fd(id as u32) as i32,
         entry => {
             let fd = prog_entry(entry);
-            return_if!(
-                crate::ffi::bpftime_is_prog_fd(fd) == 0,
-                fail(err_out, -ENOENT)
-            );
+            return_if!(!crate::ffi::is_program(fd), fail(err_out, -ENOENT));
             fd
         }
     };
@@ -150,7 +147,7 @@ pub(crate) unsafe fn fd_update(
         store_i32(slot, v);
         return 0;
     }
-    let entry = if crate::ffi::bpftime_is_prog_fd(v) != 0 {
+    let entry = if crate::ffi::is_program(v) {
         prog_entry(v)
     } else {
         match prog_id(v) {

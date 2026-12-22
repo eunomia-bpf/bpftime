@@ -153,9 +153,9 @@ fn stack_walk_and_collisions() {
         capture(16, 3, -EFAULT, &[0, 0]);
         frames.clear();
         let mut logs: [LogRecord; 64] = core::mem::zeroed();
-        bpftime_shm_log_ring_drain(logs.as_mut_ptr(), 64);
+        drain_logs(&mut logs);
         capture(16, 0, 0, &[0, 0]);
-        assert_eq!(bpftime_shm_log_ring_drain(logs.as_mut_ptr(), 64), 0);
+        assert_eq!(drain_logs(&mut logs), 0);
         let fd = map(dispatch::STACK_TRACE, 4, 64, 1);
         frames.extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
         capture(32, 1, 16, &frames[1..]);

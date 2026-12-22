@@ -74,7 +74,7 @@ fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Trace {
 }
 
 fn attach(t: &Trace, kind: i32, p: Probe) -> i32 {
-    let id = bpftime_trace_attach(t, kind, Some(&p), null_mut());
+    let id = unsafe { bpftime_trace_attach(t, kind, Some(&p), null_mut()) };
     assert!(id > 0);
     id
 }

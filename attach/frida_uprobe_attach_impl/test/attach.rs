@@ -264,7 +264,6 @@ unsafe fn short_target() {
 }
 
 extern "C" {
-    fn bpftime_uprobe_parse(ctx: Ptr, spec: Str, out: *mut Ptr) -> i32;
     fn module_mapped_extent(module: Str) -> usize;
     fn resolve_function_addr_by_module_offset(module: Str, offset: usize) -> Ptr;
     fn dlopen(name: Str, flags: i32) -> Ptr;
@@ -286,11 +285,11 @@ unsafe fn resolve() {
         c"",
         c"99999999999999999999999999",
     ] {
-        assert_eq!(bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr), -22);
+        assert_eq!(bpftime_frida::bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr), -22);
     }
     let spec = CString::new((TARGET as usize).to_string()).unwrap();
     assert_eq!(
-        bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
+        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
         0
     );
     assert_eq!(addr, TARGET);
@@ -351,7 +350,6 @@ unsafe fn mappings() {
         fn mprotect(p: Ptr, n: usize, prot: i32) -> i32;
         fn munmap(p: Ptr, n: usize) -> i32;
         fn module_contains_address(name: Str, addr: usize) -> bool;
-        fn bpftime_uprobe_path(name: Str, out: *mut u8) -> Str;
     }
     let n = getpagesize() as usize;
     #[repr(align(65536))]
@@ -384,7 +382,7 @@ unsafe fn mappings() {
     ))
     .unwrap();
     let mut buf = [0; 4096];
-    let p = bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr());
+    let p = bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast());
     assert!(!p.is_null());
     assert_eq!(CStr::from_ptr(p), name.as_c_str());
     assert_eq!(munmap(ro, 2 * n), 0);
@@ -466,12 +464,12 @@ unsafe fn backtrace(skip_symbol_test: bool) {
     #[cfg(target_os = "linux")]
     let parse = || {
         let spec = CString::new(format!("{path}:16")).unwrap();
-        bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut null_mut())
+        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut null_mut())
     };
     #[cfg(target_os = "linux")]
     {
         assert_eq!(
-            bpftime_uprobe_parse(null_mut(), c"/missing.so:16".as_ptr(), &mut null_mut()),
+            bpftime_frida::bpftime_uprobe_parse(null_mut(), c"/missing.so:16".as_ptr(), &mut null_mut()),
             -2
         );
         assert_eq!(parse(), -2);
@@ -502,18 +500,10 @@ unsafe fn backtrace(skip_symbol_test: bool) {
 
 #[cfg(target_os = "linux")]
 unsafe fn failures() {
-    #[repr(C)]
-    struct Record {
-        level: i32,
-        len: u32,
-        data: [u8; 1008],
-    }
-    extern "C" {
-        fn bpftime_shm_log_ring_drain(records: *mut Record, n: usize) -> usize;
-    }
+    use bpftime_runtime_rs::LogRecord as Record;
     let warnings = || {
         let mut records: [Record; 64] = std::mem::zeroed();
-        let n = bpftime_shm_log_ring_drain(records.as_mut_ptr(), records.len());
+        let n = drain_logs(&mut records);
         records[..n]
             .iter()
             .filter(|r| {
@@ -525,7 +515,7 @@ unsafe fn failures() {
     };
     session(|ctx| {
         assert_eq!(
-            bpftime_progs_create(0, [0xb7, 0x95].as_ptr(), 2, c"prog".as_ptr(), 0),
+            bpftime_progs_create(0, [0xb7u64, 0x95].as_ptr().cast(), 2, c"prog".as_ptr(), 0),
             0
         );
         assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
@@ -542,9 +532,9 @@ unsafe fn failures() {
         bpftime_close(0);
     });
     session(|ctx| {
-        let bad = [99999 << 32 | 0x85, 0x95];
+        let bad: [u64; 2] = [99999 << 32 | 0x85, 0x95];
         assert_eq!(
-            bpftime_progs_create(0, bad.as_ptr(), 2, c"bad".as_ptr(), 0),
+            bpftime_progs_create(0, bad.as_ptr().cast(), 2, c"bad".as_ptr(), 0),
             0
         );
         scan(ctx, 1);

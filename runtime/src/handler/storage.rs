@@ -450,18 +450,16 @@ impl MapPlan {
         }
     }
 }
-export!(unsafe fn bpftime_map_storage(fd: i32) -> Ptr => map(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), Slab::data));
+export!(fn bpftime_map_storage(fd: i32) -> Ptr => unsafe { map(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), Slab::data)});
 export!(unsafe fn bpftime_map_lock(fd: i32, index: usize) -> *const ShmLock =>
     map(fd).and_then(|m| m.locks().get(index)).map_or(null_mut(), core::ptr::from_ref));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_map_retain(fd: i32) -> Ptr {
+pub unsafe fn bpftime_map_retain(fd: i32) -> Ptr {
     map(fd).map_or(null_mut(), |m| {
         m.refs.fetch_add(1, AcqRel);
         m.base()
     })
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_map_release(p: Ptr) {
+pub unsafe fn bpftime_map_release(p: Ptr) {
     if segment::bounds(p as u64, size_of::<Slab>() as u64) {
         release_map(&*p.cast())
     }
@@ -528,12 +526,22 @@ pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Ptr {
     map(fd).map_or(null_mut(), |m| map_cpu(&m.plan, m.data(), k, cpu))
 }
 export!(unsafe fn bpftime_map_apply(fd: i32, op: u32, k: Key, v: Ptr, flags: u64, sys: bool) -> i64 => map(fd).map_or(-sys::ENOENT, |m| m.plan.apply((fd, m), op, k, v, flags, sys)));
-export!(unsafe fn bpftime_map_lookup_and_delete_elem(fd: i32, k: Key, v: Ptr) -> i64 => bpftime_map_apply(fd, 3, k, v, 0, true));
-export!(unsafe fn bpftime_map_get_next_key(fd: i32, k: Key, v: Ptr) -> i32 => bpftime_map_apply(fd, 4, k, v, 0, true) as i32);
+pub unsafe fn bpftime_map_lookup_and_delete_elem(fd: i32, k: Key, v: Ptr) -> i64 {
+    bpftime_map_apply(fd, 3, k, v, 0, true)
+}
+pub unsafe fn bpftime_map_get_next_key(fd: i32, k: Key, v: Ptr) -> i32 {
+    bpftime_map_apply(fd, 4, k, v, 0, true) as i32
+}
 export!(unsafe fn bpftime_map_update_elem_with_origin(fd: i32, k: Key, v: Key, f: u64, sys: bool) -> i64 =>
     bpftime_map_apply(fd, 1, k, v.cast_mut(), f, sys));
 export!(unsafe fn bpftime_map_delete_elem_with_origin(fd: i32, k: Key, sys: bool) -> i64 =>
     bpftime_map_apply(fd, 2, k, null_mut(), 0, sys));
-export!(unsafe fn bpftime_map_refs(fd: i32) -> u32 => map(fd).map_or(0, |m| m.refs.load(Acquire)));
-export!(unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: *mut i32) -> Key =>
-    map(fd).map_or_else(|| fail(err, -sys::ENOENT), |m| m.plan.lookup(fd, m, k, true, err)));
+pub unsafe fn bpftime_map_refs(fd: i32) -> u32 {
+    map(fd).map_or(0, |m| m.refs.load(Acquire))
+}
+pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: *mut i32) -> Key {
+    map(fd).map_or_else(
+        || fail(err, -sys::ENOENT),
+        |m| m.plan.lookup(fd, m, k, true, err),
+    )
+}

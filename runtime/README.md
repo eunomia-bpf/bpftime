@@ -4,12 +4,11 @@ The runtime supplies shared memory, userspace BPF maps, helpers and program
 execution primitives to the top-level `agent/` and `syscall-server/`.
 [`DECISIONS.md`](../DECISIONS.md) records the design decisions.
 
-## Architecture and migration direction
+## Linking the runtime
 
-The goal is **zero C++ in `runtime/`**: a safe `#![no_std]` Rust core with a
-minimal generated C API, `bpftime_runtime_rs.h`. The same direction extends to
-`agent/` and the uprobe components in `attach/`. Each Rust replacement deletes
-the replaced C++ implementation and reduces hand-written code.
+Rust consumers link the runtime directly. The runtime calls the VM, so the
+dependency runs from the runtime to the VM. The VM supplies the shared panic
+handler for injected libraries. Each final link owns one SHM base.
 
 Data structures use preallocated, fixed-layout shared memory, mapped at setup
 or map creation. Cross-process references use offsets or indices; OS fds,
@@ -30,8 +29,8 @@ reinterpret an incompatible segment.
 Use `runtime/include/bpftime_shm.h` from C11 for SHM lifecycle, map, program,
 link and probe operations. Initialize `bpftime_map_attr` with designated
 fields and set `gpu_thread_count` to 1024 for the standard GPU configuration.
-Register external map callbacks in each process with `bpftime_register_map_ops`.
-The generated `bpftime_runtime_rs.h` declares backend hooks and raw buffer access.
+Native clients use the generated declarations in `bpftime_runtime_rs.h`.
+External map registration is now a Rust operation.
 
 Paths below are relative to the repository root.
 
@@ -42,14 +41,8 @@ Paths below are relative to the repository root.
 | `runtime/src/config.rs` | Bootstrap and runtime defaults, bounded environment parsing and validation |
 | `runtime/src/map/` | `dispatch.rs` validates creation and selects backing storage. Each family has one implementation in `array.rs`, `hash.rs`, `lpm_trie.rs`, `ringbuf.rs`, `perf.rs`, `queue.rs`, `bloom_filter.rs`, `stack_trace.rs` |
 | `runtime/src/prog/` | BPF helpers, program admission audits and LDDW map reference checks |
-| `runtime/src/ffi.rs` | Sole Rust C ABI export surface and C descriptor layouts |
-| `runtime/build.rs` | Scans only `src/ffi.rs` to generate `bpftime_runtime_rs.h` in the build directory via `BPFTIME_RS_HEADER_OUT` |
-
-Internal module families and their submodules are `pub(crate)`; `ffi` is
-private to the crate. The ABI is converging on high-level control/BPF-call APIs
-and dynamic map/helper registration, rather than exposing map internals.
-Existing per-map C symbols remain as thin compatibility shims until Rust owns
-control state and dispatch. The generated header is not checked in.
+| `runtime/src/ffi.rs` | Runtime operations and shared descriptor layouts |
+| `runtime/build.rs` | Collects native entry points and shared records for `bpftime_runtime_rs.h` in the build directory via `BPFTIME_RS_HEADER_OUT` |
 
 Integration stays outside the core: event sources live in `attach/`, concrete
 VM backends in `vm/`, kernel-user maps in `attach/kernel_user_map_impl/`, GPU
@@ -63,7 +56,7 @@ Use compiler and linker guarantees rather than additional source/symbol
 scanners:
 
 - **No Rust heap:** `src/lib.rs` is `#![no_std]`, with no `extern crate alloc`
-  and no dependencies. Allocating Rust types are unavailable to the crate.
+  and only a local VM dependency.
   `no_std` alone does not prohibit foreign allocator calls.
 - **Safe algorithms:** the target is `#[forbid(unsafe_code)]` on algorithm
   and business modules, with unavoidable FFI/raw SHM views isolated in minimal
@@ -115,7 +108,7 @@ apply to attach contexts or lifecycle file locks. After a multithreaded
 ## Silent logging and `print` (`bpf_trace_printk`)
 
 The runtime has no log sink. It only writes diagnostics and BPF trace
-records into the shared log ring and exposes `bpftime_shm_log_ring_drain`
+records into the shared log ring and exposes `drain_logs`
 for syscall-server and CLI consumers. Producers never call output code,
 open files, write to host streams or modify host `errno`. Before the ring
 is bound, runtime messages are dropped. Output failures such as `ENOSPC`
@@ -149,11 +142,11 @@ Trace formatting reads at most 4096 format bytes and limits field widths and
 precisions to 256. Integer arguments use 32 bits by default and 64 bits for
 `l`, `ll` or `z`. A failed string probe produces an empty string.
 
-`bpftime_shm_log_ring_drain(records, capacity)` copies up to `capacity`
+`drain_logs(records)` copies up to `records.len()`
 records into the caller's `LogRecord` array and returns the count. Each
 record has a signed `level` (negative for raw trace text) and `len` valid
 bytes in `data`, without an implied terminator. Consumers can finish I/O
-after the call returns. A null buffer, zero capacity or an unbound ring
+after the call returns. An empty slice or an unbound ring
 returns zero. Quiesce producers before unmapping the global segment.
 
 ## Synthetic kernel reads

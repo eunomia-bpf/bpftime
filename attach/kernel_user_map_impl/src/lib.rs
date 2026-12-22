@@ -11,7 +11,7 @@ mod btf;
 mod maps;
 mod perf;
 
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
 
 type Ptr = *mut c_void;
 type Key = *const u8;
@@ -24,48 +24,17 @@ const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 
-// By-value bpf_map_attr and the kernel hook table in runtime/src/ffi.rs.
-#[repr(C)]
-struct Attr {
-    ty: i32,
-    key_size: u32,
-    size: u32,
-    count: u32,
-    flags: u64,
-    ifindex: u32,
-    btf: [u32; 4],
-    extra: u64,
-    id: i32,
-    gpu_threads: u64,
-}
-#[repr(C)]
-struct Hooks {
-    size: unsafe extern "C" fn(Attr) -> usize,
-    init: unsafe extern "C" fn(i32, Attr, Ptr),
-    destroy: unsafe extern "C" fn(i32, Ptr),
-    lookup: unsafe extern "C" fn(i32, Ptr, Key) -> *mut u8,
-    update: unsafe extern "C" fn(i32, Ptr, Key, Key, u64) -> i64,
-    delete: unsafe extern "C" fn(i32, Ptr, Key) -> i64,
-    next: unsafe extern "C" fn(i32, Ptr, Key, *mut u8) -> i32,
-    output: unsafe extern "C" fn(Ptr, Key, usize) -> i64,
-    run: unsafe extern "C" fn(i32, Ptr, usize, *mut u64) -> i64,
-    after_fork: unsafe extern "C" fn(),
-}
-
+use bpftime_runtime_rs::{KernelHooks as Hooks, MapAttr as Attr};
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
-static REGISTER: unsafe extern "C" fn() = bpftime_register_kernel_user_map_hooks;
+static REGISTER: extern "C" fn() = register;
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_register_kernel_user_map_hooks() {
-    extern "C" {
-        fn bpftime_set_hooks(kind: i32, hooks: *const Hooks);
-    }
+pub extern "C" fn register() {
     static HOOKS: Hooks = Hooks {
         size: maps::size,
         init: maps::init,
-        destroy: maps::destroy,
+        drop: maps::destroy,
         lookup: maps::lookup,
         update: maps::update,
         delete: maps::delete,
@@ -74,7 +43,7 @@ unsafe extern "C" fn bpftime_register_kernel_user_map_hooks() {
         run,
         after_fork: maps::after_fork,
     };
-    bpftime_set_hooks(1, &HOOKS);
+    bpftime_runtime_rs::install_kernel_hooks(&HOOKS);
 }
 
 extern "C" {
@@ -144,7 +113,7 @@ struct RunOpts {
     cpu: u32,
     batch_size: u32,
 }
-unsafe extern "C" fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
+unsafe fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
     let mut opts = RunOpts {
         sz: size_of::<RunOpts>(),
         ctx_in: ctx,

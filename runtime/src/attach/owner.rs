@@ -12,20 +12,20 @@ storage::weak_gpu! {
     bpftime_gpu_destroy_attach_state(Ptr) -> () = ();
     bpftime_gpu_instantiate_link(Ptr, Ptr, Ptr, *const u8, usize, Name, i32, *mut i32) -> i32 = -ENOTSUP as i32;
 }
-type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
-type Register = unsafe extern "C" fn(Ptr, u32, Name, Ptr) -> i32;
+pub type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
+pub type Register = unsafe extern "C" fn(Ptr, u32, Name, Ptr) -> i32;
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Ops {
-    arm: Option<unsafe extern "C" fn(Ptr, Run, Ptr, Ptr, i32) -> i32>,
-    detach: Option<unsafe extern "C" fn(Ptr, i32) -> i32>,
-    parse: Option<unsafe extern "C" fn(Ptr, Name, *mut Ptr) -> i32>,
-    free: Option<unsafe extern "C" fn(Ptr)>,
-    mapped: Option<unsafe extern "C" fn(Ptr, Name) -> bool>,
-    destroy: Option<unsafe extern "C" fn(Ptr)>,
-    signal: bool,
-    register: Option<unsafe extern "C" fn(Ptr, Register, Ptr) -> i32>,
-    stack: Option<unsafe extern "C" fn(Ptr, *mut u64, usize) -> i32>,
+pub struct Ops {
+    pub attach: Option<unsafe extern "C" fn(Ptr, Run, Ptr, Ptr, i32) -> i32>,
+    pub detach: Option<unsafe extern "C" fn(Ptr, i32) -> i32>,
+    pub parse: Option<unsafe extern "C" fn(Ptr, Name, *mut Ptr) -> i32>,
+    pub free: Option<unsafe extern "C" fn(Ptr)>,
+    pub mapped: Option<unsafe extern "C" fn(Ptr, Name) -> bool>,
+    pub destroy: Option<unsafe extern "C" fn(Ptr)>,
+    pub signal: bool,
+    pub helpers: Option<unsafe extern "C" fn(Ptr, Register, Ptr) -> i32>,
+    pub stack: Option<unsafe extern "C" fn(Ptr, *mut u64, usize) -> i32>,
 }
 struct Backend {
     ops: Ops,
@@ -108,8 +108,8 @@ pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
         !c.signal.is_null(),
         signal_hooks().map_or(-EINVAL as u64, |h| (h.set)(ctx, v))
     );
-    let set = some_or_return!(c.function, -EINVAL as u64);
-    set(c.context, ctx, v);
+    let set = some_or_return!(c.override_cb.set, -EINVAL as u64);
+    set(c.override_cb.data, ctx, v);
     0
 }
 unsafe fn link() -> Option<&'static Link> {
@@ -207,40 +207,49 @@ pub unsafe extern "C" fn bpftime_register_backend(
     ops: Ptr,
     obj: Ptr,
 ) -> i32 {
-    let (Some(c), Some(o)) = (ctx.cast::<Context>().as_mut(), ops.cast::<Ops>().as_ref()) else {
-        return -EINVAL as i32;
-    };
-    let complete = o.arm.is_some() && o.detach.is_some() && o.parse.is_some() && o.free.is_some();
-    return_if!(types.is_null() || n == 0 || !complete, -EINVAL as i32);
+    let ops = some_or_return!(ops.cast::<Ops>().as_ref(), -EINVAL as i32);
+    return_if!(types.is_null() || n == 0, -EINVAL as i32);
     return_if!(n > 64, -ENOMEM as i32);
-    return_if!(
-        !obj.is_null() && c.backends().any(|b| b.object == obj),
-        -sys::EEXIST as i32
-    );
-    let b = some_or_return!(
-        c.backends.get_mut(c.len),
-        if c.registry.lookup(*types) >= 0 {
-            -sys::EEXIST as i32
-        } else {
-            -ENOMEM as i32
-        }
-    );
-    *b = Backend {
-        ops: *o,
-        object: obj,
-    };
-    let rc = c
-        .registry
-        .publish(core::slice::from_raw_parts(types, n), c.len as u32);
-    if rc == 0 {
-        c.len += 1
-    }
-    rc
+    ops.register(ctx, core::slice::from_raw_parts(types, n), obj)
 }
-export!(unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr =>
-    backend(ctx.cast::<Context>().as_ref(), ty).map_or(null_mut(), |b| b.object));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
+impl Ops {
+    /// # Safety
+    /// The context must be exclusive. Keep the object and callbacks valid through detach.
+    pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
+        let c = some_or_return!(ctx.cast::<Context>().as_mut(), -EINVAL as i32);
+        let first = some_or_return!(types.first(), -EINVAL as i32);
+        let complete = self.attach.is_some()
+            && self.detach.is_some()
+            && self.parse.is_some()
+            && self.free.is_some();
+        return_if!(!complete, -EINVAL as i32);
+        return_if!(
+            !obj.is_null() && c.backends().any(|b| b.object == obj),
+            -sys::EEXIST as i32
+        );
+        let b = some_or_return!(
+            c.backends.get_mut(c.len),
+            if c.registry.lookup(*first) >= 0 {
+                -sys::EEXIST as i32
+            } else {
+                -ENOMEM as i32
+            }
+        );
+        *b = Backend {
+            ops: *self,
+            object: obj,
+        };
+        let rc = c.registry.publish(types, c.len as u32);
+        if rc == 0 {
+            c.len += 1
+        }
+        rc
+    }
+}
+pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
+    backend(ctx.cast::<Context>().as_ref(), ty).map_or(null_mut(), |b| b.object)
+}
+pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
     let c = ctx.cast::<Context>();
     return_if!(c.is_null() || fd as usize >= (*c).n, null_mut());
     let p = (*(*c).slots.add(fd as usize)).published.load(SeqCst);
@@ -312,7 +321,7 @@ pub(super) unsafe fn after_fork() {
     }
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize) {
+pub unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize) {
     return_if!(ctx.is_null());
     for retry in [false, true] {
         if retry {
@@ -399,7 +408,7 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     (*p).cuda = backend(c.as_ref(), 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
     bpftime_rs_prog_init(p, vm);
     (*p).fd = fd;
-    let register_backend = |b: &Backend| b.ops.register.map(|f| f(b.object, register, p.cast()));
+    let register_backend = |b: &Backend| b.ops.helpers.map(|f| f(b.object, register, p.cast()));
     let rc = c
         .as_ref()
         .into_iter()
@@ -525,7 +534,7 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             let rc = if cuda {
                 arm_cuda(c, b, event.event, &*p, e.ty)
             } else {
-                b.ops.arm.ok_or(err)?(b.object, run, l.cast(), event.event, e.ty)
+                b.ops.attach.ok_or(err)?(b.object, run, l.cast(), event.event, e.ty)
             };
             if rc < 0 {
                 unmap(l, size_of::<Link>());
@@ -697,7 +706,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
             }
         }
         let n = logger::MAX - text.0.len();
-        bpftime_log_emit(3, bytes.as_ptr(), n);
+        log_emit(3, bytes.get(..n).unwrap_or_default());
     }
     failures
 }

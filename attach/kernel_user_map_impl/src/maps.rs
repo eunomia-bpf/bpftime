@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const EBUSY: i32 = 16;
@@ -8,7 +9,6 @@ const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 
 extern "C" {
     fn libbpf_num_possible_cpus() -> i32;
-    fn bpftime_possible_cpus() -> i32;
     fn bpf_map_lookup_elem(fd: i32, key: Key, value: *mut u8) -> i32;
     fn bpf_map_update_elem(fd: i32, key: Key, value: Key, flags: u64) -> i32;
     fn bpf_map_delete_elem(fd: i32, key: Key) -> i32;
@@ -38,31 +38,34 @@ unsafe fn cpus() -> i32 {
         bpftime_possible_cpus().max(1)
     }
 }
-pub(super) unsafe extern "C" fn size(a: Attr) -> usize {
+pub(super) unsafe fn size(a: Attr) -> usize {
     let n = match a.ty {
         PERF => return size_of::<perf::Perf>(),
         PERCPU => cpus() as usize,
-        ARRAY if a.id <= 0 => a.count as usize,
+        ARRAY if (a.kernel_bpf_map_id as i32) <= 0 => a.max_ents as usize,
         _ => 1,
     };
-    size_of::<Map>().saturating_add(stride(a.size).saturating_mul(n))
+    size_of::<Map>().saturating_add(stride(a.value_size).saturating_mul(n))
 }
-pub(super) unsafe extern "C" fn init(slot: i32, a: Attr, p: Ptr) {
+pub(super) unsafe fn init(slot: i32, a: Attr, p: Ptr) {
     let slot = slot as u32;
     if a.ty == PERF {
-        return perf::init(slot, a.id, p);
+        return perf::init(slot, a.kernel_bpf_map_id as i32, p);
     }
     let mut m = Map {
         ty: a.ty,
         bytes: 0,
-        size: a.size,
-        count: a.count,
-        id: a.id,
+        size: a.value_size,
+        count: a.max_ents,
+        id: a.kernel_bpf_map_id as i32,
         cpus: 1,
         slot,
     };
-    if a.id > 0 && (a.ty != ARRAY || a.size == 0 || a.count == 0) {
-        if let Some(info) = Fd::open(a.id).ok().and_then(|fd| fd.info()) {
+    if (a.kernel_bpf_map_id as i32) > 0 && (a.ty != ARRAY || a.value_size == 0 || a.max_ents == 0) {
+        if let Some(info) = Fd::open(a.kernel_bpf_map_id as i32)
+            .ok()
+            .and_then(|fd| fd.info())
+        {
             m.size = info.size;
             if a.ty == ARRAY {
                 m.count = info.count;
@@ -71,12 +74,12 @@ pub(super) unsafe extern "C" fn init(slot: i32, a: Attr, p: Ptr) {
     }
     // Never let a probed value grow past the inline storage reservation.
     m.bytes = match a.ty {
-        ARRAY if a.id <= 0 => a.size as usize * a.count as usize,
+        ARRAY if (a.kernel_bpf_map_id as i32) <= 0 => a.value_size as usize * a.max_ents as usize,
         PERCPU => {
             m.cpus = cpus();
-            stride(m.size).min(stride(a.size)) * m.cpus as usize
+            stride(m.size).min(stride(a.value_size)) * m.cpus as usize
         }
-        _ => (m.size as usize).min(stride(a.size)),
+        _ => (m.size as usize).min(stride(a.value_size)),
     };
     p.cast::<Map>().write(m);
 }
@@ -119,7 +122,7 @@ fn local_slot(slot: u32) -> Option<&'static Local> {
 
 // Only the calling thread survives fork. Keep published descriptors and
 // mappings, but discard inherited pins, retirement and unfinished publication.
-pub(super) unsafe extern "C" fn after_fork() {
+pub(super) unsafe fn after_fork() {
     for slot in LOCAL.iter().take(LOCAL_END.load(Relaxed)) {
         if slot.users.load(Relaxed) != 0 {
             if matches!(slot.handle.load(Relaxed), 0 | BUSY) {
@@ -256,7 +259,7 @@ impl Map {
     }
 }
 
-pub(super) unsafe extern "C" fn destroy(ty: i32, p: Ptr) {
+pub(super) unsafe fn destroy(ty: i32, p: Ptr) {
     if ty == PERF {
         return perf::destroy(&*p.cast());
     }
@@ -312,7 +315,7 @@ unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> 
     ))
 }
 
-pub(super) unsafe extern "C" fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
+pub(super) unsafe fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
     if ty == PERF {
         return if (*p.cast::<perf::Perf>()).valid(k) {
             p.cast()
@@ -356,16 +359,16 @@ unsafe fn write(ty: i32, p: Ptr, k: Key, value: Option<Key>, flags: u64) -> i32 
         }
     }
 }
-pub(super) unsafe extern "C" fn update(ty: i32, p: Ptr, k: Key, v: Key, f: u64) -> i64 {
+pub(super) unsafe fn update(ty: i32, p: Ptr, k: Key, v: Key, f: u64) -> i64 {
     if v.is_null() && ty != PERF {
         return -i64::from(EINVAL);
     }
     write(ty, p, k, Some(v), f).into()
 }
-pub(super) unsafe extern "C" fn delete(ty: i32, p: Ptr, k: Key) -> i64 {
+pub(super) unsafe fn delete(ty: i32, p: Ptr, k: Key) -> i64 {
     write(ty, p, k, None, 0).into()
 }
-pub(super) unsafe extern "C" fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
+pub(super) unsafe fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
     let count = match ty {
         PERF => (*p.cast::<perf::Perf>()).count,
         ARRAY => (*p.cast::<Map>()).count,

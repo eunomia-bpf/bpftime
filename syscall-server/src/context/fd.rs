@@ -6,9 +6,9 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
 pub(super) unsafe fn install() {
-    bpftime_fd_hooks(Some(reserve), Some(release), bpftime_is_epoll_handler)
+    bpftime_fd_hooks(Some(reserve), Some(release), Some(bpftime_is_epoll_handler))
 }
-extern "C" fn release(fd: i32) {
+fn release(fd: i32) {
     unsafe { close::call(fd) };
 }
 fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
@@ -21,7 +21,7 @@ fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     release(fd);
     moved as i32
 }
-pub(super) extern "C" fn reserve(min: i32) -> i32 {
+pub(super) fn reserve(min: i32) -> i32 {
     let path = c"/dev/null".as_ptr();
     let fd = unsafe { native(openat::call(AT_FDCWD as i32, path, CLOEXEC, 0)) };
     let fd = relocate(fd, min, true);
@@ -53,7 +53,7 @@ fn dispose(fd: i32) {
 // Serialize replacement and retrieval of the previous owned inner fd.
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 unsafe fn owned(fd: i32, key: Ptr) -> i32 {
-    bpftime_map_lookup_elem_with_origin(fd, key, false) as i32
+    bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32
 }
 pub(super) fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
     let mut name = null();
@@ -69,9 +69,9 @@ fn outer(fd: i32) -> Option<MapAttr> {
     matches!(a.ty, 12 | 13).then_some(a)
 }
 pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
-    let apply = |value| match value {
-        Some(v) => bpftime_map_update_elem(fd, key, v, flags) as i32,
-        None => bpftime_map_delete_elem(fd, key) as i32,
+    let apply = |value: Option<Ptr>| match value {
+        Some(v) => bpftime_map_update_elem(fd, key.cast(), v.cast(), flags) as i32,
+        None => bpftime_map_delete_elem(fd, key.cast()) as i32,
     };
     let Some(attr) = outer(fd) else {
         return apply(value);
@@ -88,7 +88,7 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
             return -EFAULT;
         }
         let src = value.cast::<i32>().read_unaligned();
-        if bpftime_is_map_fd(src) == 0 {
+        if !is_map(src) {
             return -EBADF;
         }
         new = with_fd(|to| bpftime_maps_dup(src, to));
@@ -124,9 +124,9 @@ unsafe fn release_inner(fd: i32) {
     };
     let mut prev = null_mut();
     while let Some(old) = with_lock(&INNER_LOCK, || {
-        (bpftime_map_apply(fd, 4, prev, key, 0, false) == 0).then(|| owned(fd, key))
+        (bpftime_map_apply(fd, 4, prev, key.cast(), 0, false) == 0).then(|| owned(fd, key))
     }) {
-        prev = key;
+        prev = key.cast();
         if old > 0 {
             dispose(old)
         }
@@ -134,7 +134,7 @@ unsafe fn release_inner(fd: i32) {
 }
 unsafe fn referenced(fd: i32) -> bool {
     bpftime_is_map_referenced_by_prog(fd) != 0
-        || (bpftime_is_prog_fd(fd) != 0 && bpf::entries().any(|(prog, _)| prog == fd))
+        || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
 pub(super) unsafe fn close_handle(fd: i32) -> i32 {
     if (bpftime_global_shm_is_initialized() && local_epoll::close(fd)) || !active() {
@@ -159,9 +159,9 @@ pub(super) unsafe fn close_handle(fd: i32) -> i32 {
     if bpftime_handler(fd, 0).is_null() {
         return native(close::call(fd));
     }
-    let program = bpftime_is_prog_fd(fd) != 0;
+    let program = is_program(fd);
     let detach = bpf::entry(fd).is_some()
-        || (bpftime_is_perf_event_fd(fd) != 0 && bpf::entries().any(|(_, target)| target == fd));
+        || (is_perf_event(fd) && bpf::entries().any(|(_, target)| target == fd));
     release_inner(fd);
     dispose(fd);
     if detach || program {
@@ -179,10 +179,7 @@ unsafe fn reap(programs: bool) {
         while pending != 0 {
             let m = (i as i32) * 64 + pending.trailing_zeros() as i32;
             let bit = 1u64 << (m & 63);
-            if (bpftime_is_prog_fd(m) != 0) == programs
-                && !referenced(m)
-                && w.fetch_and(!bit, SeqCst) & bit != 0
-            {
+            if is_program(m) == programs && !referenced(m) && w.fetch_and(!bit, SeqCst) & bit != 0 {
                 release_inner(m);
                 dispose(m)
             }
@@ -197,7 +194,7 @@ pub(super) unsafe fn dup2(fd: i32, to: i32) -> i32 {
     }
     dup3(fd, to, 0)
 }
-extern "C" fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
+fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let args = [fd.into(), to.into(), flags.into(), 0, 0, 0];
     let rc = unsafe { original(DUP3, args) } as i32;
     if rc >= 0 {
@@ -207,7 +204,7 @@ extern "C" fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
 }
 pub(super) unsafe fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     let enabled = active() && !kernel();
-    if enabled && bpftime_is_map_fd(fd) != 0 {
+    if enabled && is_map(fd) {
         if fd == to || flags & !CLOEXEC != 0 {
             return -EINVAL;
         }
@@ -217,18 +214,13 @@ pub(super) unsafe fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
         return bpftime_map_dup3(fd, to, flags, host_dup3);
     }
     let rc = host_dup3(fd, to, flags, null_mut());
-    if rc >= 0 && enabled && bpftime_is_map_fd(to) != 0 {
+    if rc >= 0 && enabled && is_map(to) {
         bpftime_unpublish(to);
     }
     rc
 }
 pub(super) unsafe fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
-    if !matches!(cmd, 0 | DUP_CLOEXEC)
-        || !init()
-        || kernel()
-        || bpftime_is_map_fd(fd) == 0
-        || !active()
-    {
+    if !matches!(cmd, 0 | DUP_CLOEXEC) || !init() || kernel() || !is_map(fd) || !active() {
         return None;
     }
     loop {

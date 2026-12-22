@@ -2,10 +2,6 @@
 use super::*;
 use std::time::Duration;
 unsafe extern "C" {
-    fn bpftime_add_software_perf_event(cpu: i32, sample: i32, config: i64) -> i32;
-    fn bpftime_perf_event_output(fd: i32, data: *const u64, len: usize) -> i32;
-    fn bpftime_ringbuf_reserve(fd: i32, n: u64) -> Ptr;
-    fn bpftime_ringbuf_submit(fd: i32, data: Ptr, flags: i32);
     fn eventfd(init: u32, flags: i32) -> i32;
     fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
@@ -17,7 +13,7 @@ fn source(rb: bool) -> i32 {
         return ring();
     }
     unsafe {
-        let fd = check(bpftime_add_software_perf_event(0, 0, 0));
+        let fd = check(bpftime_add_software_perf_event_at(-1, 0, 0, 0));
         assert!(!bpftime_get_software_perf_event_raw_buffer(
             fd,
             2 * getpagesize() as usize,

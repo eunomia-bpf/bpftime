@@ -6,9 +6,12 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
 
-#[export_name = "bpftime_perf_event_raw"]
-unsafe extern "C" fn raw(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+/// # Safety
+/// The arguments must satisfy the kernel contract for the selected system call.
+pub unsafe fn raw(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     linux::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64
 }
 
@@ -25,4 +28,4 @@ mod linux {
         }
     }
 }
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
