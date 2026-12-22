@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 extern crate bpftime_attach_base;
-#[cfg(frida)] extern crate bpftime_frida;
+#[cfg(frida)]
+use bpftime_frida::Manager;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 #[cfg(frida)]
@@ -8,7 +9,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 type Ptr = *mut c_void;
 type Str = *const c_char;
-type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 include!("../../common/callback.rs");
 
 use bpftime_runtime::*;
@@ -60,69 +60,17 @@ unsafe fn scan(ctx: Ptr, expected: i32) {
     assert_eq!(failed, expected);
 }
 
-#[cfg(frida)]
+#[cfg(all(frida, target_os = "linux"))]
 extern "C" {
-    fn frida_init(m: Ptr, fuzzy: bool);
-    fn frida_destroy(m: Ptr);
-    fn frida_attach(
-        m: Ptr,
-        addr: Ptr,
-        kind: i32,
-        unified: bool,
-        id: i32,
-        run: Run,
-        data: Ptr,
-        destroy: Ptr,
-    ) -> i32;
-    fn frida_detach_id(m: Ptr, id: i32) -> i32;
-    fn frida_detach_address(m: Ptr, addr: Ptr) -> i32;
     fn get_module_base_addr(module: Str) -> Ptr;
-    #[cfg(not(target_os = "linux"))]
-    fn find_function_addr_by_name(name: Str) -> Ptr;
 }
 
 #[cfg(all(frida, target_os = "linux"))]
-unsafe extern "C" fn find_function_addr_by_name(name: Str) -> Ptr {
-    // Match the static inline wrapper in uprobe.h on Linux.
-    if name.is_null() {
-        return null_mut();
-    }
-    let addr = dlsym(null_mut(), name); // RTLD_DEFAULT
+unsafe fn find_function(name: &CStr) -> Ptr {
+    let addr = dlsym(null_mut(), name.as_ptr());
     if addr.is_null() {
-        bpftime_frida::bpftime_local_symbol(name)
+        bpftime_frida::bpftime_local_symbol(name.as_ptr())
     } else {
         addr
-    }
-}
-
-#[cfg(frida)]
-// Keep the opaque manager at a stable address through detach callbacks.
-struct Hooks(Box<std::cell::UnsafeCell<[usize; 256]>>);
-
-#[cfg(frida)]
-impl Hooks {
-    unsafe fn new(fuzzy: bool) -> Self {
-        let m = Self(Box::new(std::cell::UnsafeCell::new([0; 256])));
-        frida_init(m.ptr(), fuzzy);
-        m
-    }
-    fn ptr(&self) -> Ptr {
-        self.0.get().cast()
-    }
-    unsafe fn add(&self, addr: Ptr, kind: i32, id: i32, run: Run, data: Ptr) {
-        assert_eq!(
-            frida_attach(self.ptr(), addr, kind, true, id, run, data, null_mut()),
-            id
-        );
-    }
-    unsafe fn remove(&self, id: i32) {
-        assert_eq!(frida_detach_id(self.ptr(), id), 0);
-    }
-}
-
-#[cfg(frida)]
-impl Drop for Hooks {
-    fn drop(&mut self) {
-        unsafe { frida_destroy(self.ptr()) }
     }
 }
