@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use super::{log, Addr, Str};
 use crate::trampoline::{write_page, COUNT};
+use crate::x86_decode::{rewrite, SLOT};
 use core::{ffi::CStr, ptr, slice};
 
-const SLOT: usize = 16;
 const LOW_SIZE: usize = (COUNT * SLOT + 12).next_multiple_of(4096);
 
 extern "C" {
@@ -13,33 +13,6 @@ extern "C" {
     fn realpath(path: Str, buf: *mut u8) -> Str;
     fn syscall_hooker_asm();
     fn syscall_addr();
-
-    // Only the leading instruction ID is read directly. Query operands and
-    // register sets through the decoder API, independent of its detail layout.
-    fn _frida_cs_arch_register_x86();
-    fn _frida_cs_open(arch: i32, mode: i32, handle: &mut usize) -> i32;
-    fn _frida_cs_option(handle: usize, option: i32, value: usize) -> i32;
-    fn _frida_cs_malloc(handle: usize) -> *mut u32;
-    fn _frida_cs_free(insn: *mut u32, count: usize);
-    fn _frida_cs_close(handle: &mut usize) -> i32;
-    fn _frida_cs_disasm_iter(
-        h: usize,
-        code: &mut *mut u8,
-        size: &mut usize,
-        pc: &mut usize,
-        insn: *mut u32,
-    ) -> bool;
-    fn _frida_cs_insn_name(h: usize, id: u32) -> Str;
-    fn _frida_cs_op_index(h: usize, insn: *const u32, kind: u32, index: u32) -> i32;
-    fn _frida_cs_insn_group(h: usize, insn: *const u32, group: u32) -> bool;
-    fn _frida_cs_regs_access(
-        h: usize,
-        insn: *const u32,
-        reads: &mut [u16; 64],
-        nr: &mut u8,
-        writes: &mut [u16; 64],
-        nw: &mut u8,
-    ) -> i32;
 }
 
 unsafe fn trampoline() -> Option<usize> {
@@ -87,88 +60,14 @@ unsafe fn trampoline() -> Option<usize> {
     None
 }
 
-unsafe fn rewrite(h: usize, insn: *mut u32, mut pc: usize, mut len: usize, base: usize) {
-    let mut code = pc as *mut u8;
-    let mut candidate = None;
-    while len != 0 {
-        let start = code;
-        if !_frida_cs_disasm_iter(h, &mut code, &mut len, &mut pc, insn) {
-            break;
-        }
-        let name = _frida_cs_insn_name(h, *insn);
-        if name.is_null() {
-            break;
-        }
-        let op = CStr::from_ptr(name).to_bytes();
-        if matches!(op, b"syscall" | b"sysenter") {
-            let target = candidate.take();
-            if start == syscall_addr as *mut u8 {
-                continue;
-            }
-            if base != 0 {
-                let Some((imm, slot)) = target else { continue };
-                ptr::write_unaligned(imm, slot);
-            }
-            start.cast::<u16>().write_unaligned(0xd0ff); // call *%rax
-            continue;
-        }
-        if base == 0 || (candidate.is_none() && op != b"mov") {
-            continue;
-        }
-        let (mut reads, mut writes) = ([0; 64], [0; 64]);
-        let (mut nr, mut nw) = (0, 0);
-        if _frida_cs_regs_access(h, insn, &mut reads, &mut nr, &mut writes, &mut nw) != 0 {
-            candidate = None;
-            continue;
-        }
-        // AH, AL, AX, EAX, RAX or a branch through IRET invalidates the number.
-        if reads
-            .iter()
-            .take(nr as usize)
-            .chain(writes.iter().take(nw as usize))
-            .any(|r| matches!(r, 1..=3 | 19 | 35))
-            || (1..=5).any(|group| _frida_cs_insn_group(h, insn, group))
-        {
-            candidate = None;
-        }
-        // MOV into EAX/RAX ends in imm32 (the imm64 form is MOVABS).
-        if op == b"mov"
-            && nw == 1
-            && matches!(writes[0], 19 | 35)
-            && _frida_cs_op_index(h, insn, 1, 1) == 0
-            && _frida_cs_op_index(h, insn, 2, 1) == 1
-            && pc - start as usize >= 5
-        {
-            let imm = code.sub(4).cast::<u32>();
-            let n = imm.read_unaligned() as usize;
-            if n < COUNT {
-                candidate = u32::try_from(base + n * SLOT).ok().map(|slot| (imm, slot));
-            }
-        }
-    }
-}
-
 pub(super) unsafe fn setup(path: Str) -> bool {
-    _frida_cs_arch_register_x86();
-    let mut h = 0;
-    // CS_ARCH_X86, CS_MODE_64
-    if _frida_cs_open(3, 8, &mut h) != 0 {
-        return false;
-    }
     let Some(base) = trampoline() else {
-        _frida_cs_close(&mut h);
         return false;
     };
     if base != 0 {
-        _frida_cs_option(h, 2, 3); // CS_OPT_DETAIL, CS_OPT_ON
         log(2, b"Using rootless low syscall trampoline");
     } else {
         log(2, b"Page zero setted up..");
-    }
-    let insn = _frida_cs_malloc(h);
-    if insn.is_null() {
-        _frida_cs_close(&mut h);
-        return false;
     }
     let mut buf = [0; 4096];
     let excluded = if path.is_null() {
@@ -187,7 +86,7 @@ pub(super) unsafe fn setup(path: Str) -> bool {
             }
             let p = lo as *mut u8;
             if mprotect(p, hi - lo, 7) == 0 {
-                rewrite(h, insn, lo, hi - lo, base);
+                rewrite(p, hi - lo, base, syscall_addr as *const u8);
                 if mprotect(p, hi - lo, perm) != 0 {
                     log(4, b"Failed to restore executable segment permissions");
                 }
@@ -196,7 +95,5 @@ pub(super) unsafe fn setup(path: Str) -> bool {
             }
         },
     ));
-    _frida_cs_free(insn, 1);
-    _frida_cs_close(&mut h);
     true
 }

@@ -4,7 +4,7 @@ This component modifies the executable code (text segment) of a process to inter
 
 ## Overview
 
-The Text Segment Transformer rewrites all `syscall` instructions in the program's memory to redirect them to a custom handler. This allows for transparent interception of all system calls without requiring kernel modifications.
+On Linux, `make inline-hook` builds `libbpftime-agent-transformer.so` alongside `libbpftime-agent.so` without Frida or Capstone. On x86-64, if page zero is unavailable, only syscall sites with a known syscall number and no intervening use of the accumulator are rewritten.
 
 ## Core Components
 

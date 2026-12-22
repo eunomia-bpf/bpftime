@@ -115,7 +115,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bpftime_transformer"
+name = "bpftime_text_segment_transformer"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",

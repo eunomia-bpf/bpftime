@@ -155,7 +155,7 @@ pub(super) unsafe fn stop_agent_ipc() {
 }
 pub(super) unsafe fn start_agent_ipc() -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if !injected_with_frida.load(SeqCst) && !(*agent_config()).enable_agent_ipc
+    if !bpftime_agent_injected.load(SeqCst) && !(*agent_config()).enable_agent_ipc
         || STARTED.swap(true, SeqCst)
     {
         return false;

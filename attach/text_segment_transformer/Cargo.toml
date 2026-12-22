@@ -1,5 +1,5 @@
 [package]
-name = "bpftime_transformer"
+name = "bpftime_text_segment_transformer"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
