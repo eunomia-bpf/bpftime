@@ -131,7 +131,7 @@ jobs:
             make gcc gcc-c++ \
             clang llvm llvm-devel \
             zlib-devel elfutils-libelf-devel pkgconf-pkg-config libasan \
-            boost-devel openssl-devel curl
+            boost-devel openssl-devel curl xz
       - name: Install Python3 (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
@@ -163,7 +163,7 @@ jobs:
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov openssl-devel curl
+          dnf install -y lcov openssl-devel curl xz
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

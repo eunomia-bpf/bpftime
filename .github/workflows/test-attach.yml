@@ -94,7 +94,7 @@ jobs:
       - name: Install lcov
         if: "matrix.container == 'fedora-39'"
         run: |
-          dnf install -y lcov curl
+          dnf install -y lcov curl xz
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
