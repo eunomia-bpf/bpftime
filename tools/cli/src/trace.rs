@@ -14,9 +14,9 @@ pub fn detach() -> i32 {
         if !bpftime_global_shm_is_initialized() {
             return 0;
         }
+        #[cfg(target_os = "linux")]
+        return pid_slots(false).map_or(1, detach_all);
     }
-    #[cfg(target_os = "linux")]
-    return detach_all();
     #[cfg(target_os = "macos")]
     {
         log!("warning", "Agent IPC detach is supported on Linux only.");
@@ -24,6 +24,7 @@ pub fn detach() -> i32 {
     }
 }
 
+#[forbid(unsafe_code)]
 pub fn target(pid: i32, comm: &OsStr) -> Exit {
     if comm.is_empty() {
         return (pid > 0)
@@ -52,9 +53,9 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
             for p in many {
                 log!("error", "matched pid={p}")
             }
+            let count = many.len();
             Err(format!(
-                "trace: --pidof {name} matched {} processes, please specify --pid instead",
-                many.len()
+                "trace: --pidof {name} matched {count} processes, please specify --pid instead"
             ))
         }
     }
@@ -62,16 +63,14 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
 
 const DEFAULT: &str = "force_reinit=1;cuda_disable_cuobjdump=1";
 
+#[forbid(unsafe_code)]
 pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
     #[cfg(target_os = "linux")]
     let dir = prepare(pid, &mut cmd);
     log!("info", "trace: using syscall-server `{}`", server.display());
     log!("info", "trace: using agent `{}`", agent.display());
-    child_env(
-        &mut cmd,
-        inherited(),
-        &[("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())],
-    );
+    let vars = [("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())];
+    child_env(&mut cmd, inherited(), &vars);
     let child =
         spawn(&mut cmd).map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
     log!("info", "trace: loader pid={}", child.id());

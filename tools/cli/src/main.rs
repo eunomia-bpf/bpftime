@@ -41,12 +41,12 @@ unsafe extern "C" {
     fn environ() -> *mut *mut *mut c_char;
     fn signal(sig: i32, handler: usize) -> usize;
     safe fn kill(pid: i32, sig: i32) -> i32;
-    fn raise(sig: i32) -> i32;
+    safe fn raise(sig: i32) -> i32;
 }
 
-fn handle(signals: &[i32], handler: extern "C" fn(i32)) {
+fn handle(signals: &[i32], handler: Option<extern "C" fn(i32)>) {
     for &sig in signals {
-        unsafe { signal(sig, handler as *const () as usize) };
+        unsafe { signal(sig, handler.map_or(0, |f| f as *const () as usize)) };
     }
 }
 
@@ -55,13 +55,12 @@ extern "C" fn forward(sig: i32) {
     if pid > 0 {
         kill(pid, sig);
     } else if sig == TERM {
-        unsafe {
-            signal(TERM, 0);
-            raise(TERM);
-        }
+        handle(&[TERM], None);
+        raise(TERM);
     }
 }
 
+#[forbid(unsafe_code)]
 fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
     let file = |n: &str| format!("libbpftime-{n}{}", env::consts::DLL_SUFFIX);
     #[cfg(target_os = "linux")]
@@ -132,20 +131,16 @@ fn inherited() -> Vec<CString> {
 
 fn child_command(exe: &OsStr) -> io::Result<Command> {
     let mut cmd = Command::new(exe);
-    // This library exports main directly, bypassing the usual SIGPIPE startup
-    // change. Only Command resets it, just before running pre_exec callbacks.
+    // Command resets SIGPIPE before pre_exec. Preserve an inherited SIG_IGN.
     unsafe {
-        let saved = signal(PIPE, SIG_IGN);
-        if saved == usize::MAX || signal(PIPE, saved) == usize::MAX {
-            return Err(io::Error::last_os_error());
-        }
+        let set = |handler| match signal(PIPE, handler) {
+            usize::MAX => Err(io::Error::last_os_error()),
+            old => Ok(old),
+        };
+        let saved = set(SIG_IGN)?;
+        set(saved)?;
         if saved == SIG_IGN {
-            cmd.pre_exec(|| {
-                if signal(PIPE, SIG_IGN) == usize::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(move || set(SIG_IGN).map(drop));
         }
     }
     Ok(cmd)
@@ -154,18 +149,12 @@ fn child_command(exe: &OsStr) -> io::Result<Command> {
 fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> usize {
     for (key, value) in vars {
         let prefix = format!("{key}=");
-        let pair = [prefix.as_bytes(), value.as_bytes()].concat();
-        // Replace the first occurrence in place and drop later duplicates.
-        let mut replacement = Some(CString::new(pair).unwrap());
-        entries.retain_mut(|entry| {
-            if !entry.as_bytes().starts_with(prefix.as_bytes()) {
-                return true;
-            }
-            let Some(value) = replacement.take() else {
-                return false;
-            };
-            *entry = value;
-            true
+        let pair = CString::new([prefix.as_bytes(), value.as_bytes()].concat()).unwrap();
+        // Keep the first position, replacing that entry and dropping later copies.
+        let mut replacement = Some(pair);
+        entries.retain_mut(|e| match e.as_bytes().starts_with(prefix.as_bytes()) {
+            false => true,
+            true => replacement.take().map(|v| *e = v).is_some(),
         });
         entries.extend(replacement);
     }
@@ -188,18 +177,16 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
         .inspect(|child| CHILD.store(child.id() as i32, Relaxed))
 }
 
+#[forbid(unsafe_code)]
 fn exit_code(status: ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+    status.code().unwrap_or(128 + status.signal().unwrap_or(0))
 }
 
 fn run(mut cmd: Command) -> Exit {
-    let mut child = match spawn(&mut cmd) {
-        Ok(c) => c,
+    let result = match spawn(&mut cmd) {
+        Ok(mut child) => child.wait(),
         Err(e) => return Ok(spawn_error(&cmd, e)),
     };
-    let result = child.wait();
     CHILD.store(0, Relaxed);
     let status = result.map_err(|e| format!("wait: {e}"))?;
     match (status.signal(), status.code()) {
@@ -210,9 +197,9 @@ fn run(mut cmd: Command) -> Exit {
     Ok(exit_code(status))
 }
 
-fn default_install(mut home: OsString) -> PathBuf {
-    home.push("/.bpftime");
-    home.into()
+#[forbid(unsafe_code)]
+fn default_install(home: OsString) -> PathBuf {
+    OsString::from_iter([home.as_os_str(), OsStr::new("/.bpftime")]).into()
 }
 
 const LOAD: &[(&str, &str, bool, &str)] = &[
@@ -238,6 +225,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
+#[forbid(unsafe_code)]
 fn usage(sub: &str) -> OsString {
     let flags = "[--help] [--version]";
     let width = match sub {
@@ -254,13 +242,10 @@ fn usage(sub: &str) -> OsString {
     if sub.is_empty() {
         let mut text = OsString::from("Usage: ");
         text.push(env::args_os().next().unwrap_or_default());
-        let extra = if cfg!(any(test, frida)) {
-            "attach,"
-        } else {
-            ""
-        };
+        let names: Vec<_> = COMMANDS.iter().map(|row| row.0).collect();
+        let names = names.join(",");
         text.push(format!(
-            " {flags} --install-location VAR {{{extra}detach,load,start,trace}}\
+            " {flags} --install-location VAR {{{names}}}\
             {common}  -i, --install-location  Installing location of bpftime "
         ));
         if let Some(home) = var_os("HOME") {
@@ -309,10 +294,7 @@ fn usage(sub: &str) -> OsString {
     }.into()
 }
 
-fn parse_error(message: impl std::fmt::Display) -> String {
-    format!("{message}\n")
-}
-
+#[forbid(unsafe_code)]
 fn number(value: &OsStr) -> Exit {
     let s = value.to_string_lossy();
     let (radix, kind, digits) = match s.as_bytes() {
@@ -321,7 +303,7 @@ fn number(value: &OsStr) -> Exit {
         [b'0', ..] => (8, "octal", s.as_ref()),
         _ => (10, "decimal integer", s.as_ref()),
     };
-    let invalid = |reason| parse_error(format!("Failed to parse '{s}' as {kind}: {reason}"));
+    let invalid = |reason| format!("Failed to parse '{s}' as {kind}: {reason}\n");
     let first = digits.strip_prefix('-').unwrap_or(digits).chars().next();
     if !first.is_some_and(|c| c.is_digit(radix)) {
         return Err(invalid(format!("pattern '{digits}' not found")));
@@ -335,6 +317,7 @@ fn number(value: &OsStr) -> Exit {
     })
 }
 
+#[forbid(unsafe_code)]
 fn option(arg: &OsStr) -> bool {
     match arg.as_bytes() {
         [b'-', b'0', b'0'..=b'9', tail @ ..] if tail.iter().all(u8::is_ascii_digit) => true,
@@ -357,6 +340,7 @@ struct Options<'a> {
     output: Option<OsString>,
 }
 
+#[forbid(unsafe_code)]
 fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     let mut opts = Options::default();
     let mut seen = HashSet::new();
@@ -365,7 +349,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     while let Some(arg) = args.pop_front() {
         let text = arg.to_string_lossy();
         let sub = opts.sub;
-        let unknown = || parse_error(format!("Unknown argument: {text}"));
+        let unknown = || format!("Unknown argument: {text}\n");
         // Expand short flags and assignments only before COMMAND.
         let key = if text.starts_with("--") {
             let mut parts = arg.as_bytes().splitn(2, |&c| c == b'=');
@@ -390,17 +374,16 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
                 _ => return Err(unknown()),
             }
         } else if sub.is_empty() {
-            opts.sub = COMMANDS
-                .iter()
-                .map(|&(name, _)| name)
-                .find(|&name| arg == name)
-                .ok_or_else(|| parse_error(format!("Unknown command: {text}")))?;
+            let command = COMMANDS.iter().find(|row| arg == row.0);
+            opts.sub = command
+                .ok_or_else(|| format!("Unknown command: {text}\n"))?
+                .0;
             continue;
         } else if sub == "attach" {
             if opts.pid.is_some() {
-                return Err(parse_error(format!(
-                    "Maximum number of positional arguments exceeded, failed to parse '{text}'"
-                )));
+                return Err(format!(
+                    "Maximum number of positional arguments exceeded, failed to parse '{text}'\n"
+                ));
             }
             opts.pid = Some(number(arg)?);
             continue;
@@ -409,14 +392,14 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             break;
         };
         if !seen.insert(key) {
-            return Err(parse_error("Duplicate argument"));
+            return Err("Duplicate argument\n".to_owned());
         }
         let end = args.is_empty();
         let mut value = || args.pop_front_if(|arg| !option(arg));
         let mut required = |key: &str| match value() {
             Some(arg) => Ok(arg),
-            None if end => Err(parse_error(format!("Too few arguments for '{key}'."))),
-            None => Err(parse_error("Too few arguments")),
+            None if end => Err(format!("Too few arguments for '{key}'.\n")),
+            None => Err("Too few arguments\n".to_owned()),
         };
         match (sub, key) {
             (_, "--help") => opts.output = Some(usage(sub)),
@@ -425,7 +408,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
                 opts.install = Some(required(&text)?.into())
             }
             ("", "--install-location") if end => {
-                return Err(parse_error(format!("{text}: no value provided.")))
+                return Err(format!("{text}: no value provided.\n"))
             }
             ("", "--install-location") => opts.install = value().map(Into::into),
             ("start" | "attach", "--enable-syscall-trace") => opts.syscall = true,
@@ -452,6 +435,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     Ok(opts)
 }
 
+#[forbid(unsafe_code)]
 fn launch(input: &[OsString]) -> Exit {
     let mut opts = parse(input)?;
     let sub = opts.sub;
@@ -461,19 +445,17 @@ fn launch(input: &[OsString]) -> Exit {
         return Ok(0);
     }
     if sub == "attach" && opts.pid.is_none() {
-        return Err(parse_error("PID: 1 argument(s) expected. 0 provided."));
+        return Err("PID: 1 argument(s) expected. 0 provided.\n".to_owned());
     }
-    let install = opts
-        .install
-        .or_else(|| var_os("HOME").map(default_install))
-        .ok_or_else(|| parse_error("-i: required."))?;
+    let install = opts.install.or_else(|| var_os("HOME").map(default_install));
+    let install = install.ok_or("-i: required.\n")?;
     let lib = |name| library(&install, name);
     let mut target = opts.pid.unwrap_or(-1);
     let primary = match sub {
         "" if !input.is_empty() => return Ok(0),
         "" => PathBuf::new(),
         "detach" if opts.args.is_empty() => return Ok(trace::detach()),
-        "detach" => return Err(parse_error("Zero positional arguments expected")),
+        "detach" => return Err("Zero positional arguments expected\n".into()),
         "load" => lib("syscall-server")?,
         "trace" => {
             target = trace::target(target, &opts.comm)?;
@@ -544,7 +526,7 @@ fn main() {
     std::process::exit(entry());
 }
 pub extern "C" fn entry() -> i32 {
-    handle(&[INT, TERM, TSTP], forward);
+    handle(&[INT, TERM, TSTP], Some(forward));
     launch(&env::args_os().skip(1).collect::<Vec<_>>()).unwrap_or_else(|e| {
         if e.ends_with('\n') {
             eprint!("{e}");

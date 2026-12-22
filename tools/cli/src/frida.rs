@@ -12,9 +12,11 @@ struct Error {
 }
 
 extern "C" {
-    pub fn frida_init();
-    pub fn frida_deinit();
+    fn frida_init();
+    fn frida_deinit();
     fn frida_injector_new() -> Handle;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn frida_injector_new_inprocess() -> Handle;
     fn frida_injector_close_sync(injector: Handle, cancel: Handle, error: *mut *mut Error);
     fn frida_unref(obj: Handle);
     #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
@@ -42,7 +44,30 @@ extern "C" {
     ) -> u32;
 }
 
-pub struct Injector(pub Handle);
+pub fn with_frida<T>(run: impl FnOnce() -> T) -> T {
+    unsafe {
+        frida_init();
+        let result = run();
+        frida_deinit();
+        result
+    }
+}
+
+pub struct Injector(Handle);
+impl Injector {
+    pub fn handle(&self) -> Handle {
+        self.0
+    }
+}
+pub fn injector(_inprocess: bool) -> Injector {
+    unsafe {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if _inprocess {
+            return Injector(frida_injector_new_inprocess());
+        }
+        Injector(frida_injector_new())
+    }
+}
 impl Drop for Injector {
     fn drop(&mut self) {
         unsafe {
@@ -52,35 +77,37 @@ impl Drop for Injector {
     }
 }
 
-pub unsafe fn call(
+pub fn call(
     injector: &Injector,
     pid: i32,
     entry: &CStr,
     data: &CStr,
     #[cfg(target_os = "macos")] path: &CStr,
 ) -> CliResult<u32> {
-    #[cfg(target_os = "linux")]
-    let lib = {
-        let bytes = include_bytes!(env!("BPFTIME_FRIDA_BOOTSTRAP"));
-        _frida_g_bytes_new_static(bytes.as_ptr(), bytes.len())
-    };
-    #[cfg(target_os = "macos")]
-    let lib = path.as_ptr().cast_mut().cast();
-    let mut err = null_mut();
-    let (entry, data) = (entry.as_ptr(), data.as_ptr());
-    let id = inject(injector.0, pid, lib, entry, data, null_mut(), &mut err);
-    #[cfg(target_os = "linux")]
-    _frida_g_bytes_unref(lib);
-    let Some(error) = err.as_ref() else {
-        return Ok(id);
-    };
-    let msg = if error.message.is_null() {
-        "Frida injection failed".into()
-    } else {
-        CStr::from_ptr(error.message).to_string_lossy().into_owned()
-    };
-    g_error_free(err);
-    Err(msg)
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let lib = {
+            let bytes = include_bytes!(env!("BPFTIME_FRIDA_BOOTSTRAP"));
+            _frida_g_bytes_new_static(bytes.as_ptr(), bytes.len())
+        };
+        #[cfg(target_os = "macos")]
+        let lib = path.as_ptr().cast_mut().cast();
+        let mut err = null_mut();
+        let (entry, data) = (entry.as_ptr(), data.as_ptr());
+        let obj = injector.handle();
+        let id = inject(obj, pid, lib, entry, data, null_mut(), &mut err);
+        #[cfg(target_os = "linux")]
+        _frida_g_bytes_unref(lib);
+        let Some(error) = err.as_ref() else {
+            return Ok(id);
+        };
+        let msg = match error.message.is_null() {
+            true => "Frida injection failed".into(),
+            false => CStr::from_ptr(error.message).to_string_lossy().into_owned(),
+        };
+        g_error_free(err);
+        Err(msg)
+    }
 }
 
 // Prefer a worker in a blocking system call to avoid malloc contention (#860).
@@ -105,28 +132,27 @@ fn wait_thread(pid: i32) -> i32 {
 
 pub fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
     log!("info", "Injecting to {pid}");
-    unsafe { frida_init() }
-    let injector = Injector(unsafe { frida_injector_new() });
-    let path = path.as_os_str().as_bytes();
-    #[cfg(target_os = "linux")]
-    let result = {
-        let len = format!("{}:", path.len());
-        let request = CString::new([len.as_bytes(), path, arg.as_bytes()].concat()).unwrap();
-        let start = |tid| unsafe { call(&injector, tid, c"bpftime_frida_bootstrap", &request) };
-        let tid = wait_thread(pid);
-        match start(tid) {
-            Err(_) if tid != pid && kill(pid, 0) == 0 => start(pid),
-            result => result,
+    let result = with_frida(|| {
+        let injector = injector(false);
+        let path = path.as_os_str().as_bytes();
+        #[cfg(target_os = "linux")]
+        {
+            let len = format!("{}:", path.len());
+            let request = CString::new([len.as_bytes(), path, arg.as_bytes()].concat()).unwrap();
+            let start = |tid| call(&injector, tid, c"bpftime_frida_bootstrap", &request);
+            let tid = wait_thread(pid);
+            match start(tid) {
+                Err(_) if tid != pid && kill(pid, 0) == 0 => start(pid),
+                result => result,
+            }
         }
-    };
-    #[cfg(target_os = "macos")]
-    let result = {
-        let path = CString::new(path).unwrap();
-        let data = CString::new(arg.as_bytes()).unwrap();
-        unsafe { call(&injector, pid, c"bpftime_agent_main", &data, &path) }
-    };
-    drop(injector);
-    unsafe { frida_deinit() }
+        #[cfg(target_os = "macos")]
+        {
+            let path = CString::new(path).unwrap();
+            let data = CString::new(arg.as_bytes()).unwrap();
+            call(&injector, pid, c"bpftime_agent_main", &data, &path)
+        }
+    });
     let id = result.map_err(|e| format!("Failed to inject: {e}"))?;
     log!("info", "Successfully injected. ID: {id}");
     Ok(())

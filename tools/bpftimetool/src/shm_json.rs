@@ -3,7 +3,7 @@
 //! quiesces the registry for the duration of an import.
 #![forbid(unsafe_code)]
 use crate::{json::Json, Result};
-use bpftime_runtime::{bpftime_next_live, bpftime_possible_cpus, MapAttr};
+use bpftime_runtime::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
@@ -17,7 +17,7 @@ use Json::*;
 pub enum Definition {
     Map(CString, MapAttr),
     Program(CString, i32, Vec<u8>),
-    Event(i32, i32, CString, u64, usize, bool),
+    Event(i32, i32, Option<CString>, u64, usize, bool),
     Link(i32, i32),
 }
 use Definition::*;
@@ -43,9 +43,8 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
         30 => k == 0,
         _ => false,
     };
-    if !valid || n == 0 || (a.ty != 27 && v == 0) {
-        return Err("unsupported map type or invalid dimensions".into());
-    }
+    let valid = valid && n != 0 && (a.ty == 27 || v != 0);
+    ensure!(valid, "unsupported map type or invalid dimensions");
     Ok(a)
 }
 
@@ -61,18 +60,16 @@ fn perf_type(ty: i32) -> Result<(&'static str, Option<&'static str>)> {
 
 // Optional map fields use their ABI names in both directions.
 macro_rules! map_fields {
-    ($($key:ident),*) => {
+    ($($field:ident => $json:literal),*; $($key:ident),*) => {
         fn map_attr(a: &Json) -> Result<MapAttr> {
             validate(MapAttr {
-                ty: a.num("map_type")?, max_ents: a.num("max_entries")?,
-                key_size: a.num("key_size")?, value_size: a.num("value_size")?,
+                $($field: a.num($json)?,)*
                 $($key: a.optional(stringify!($key))?,)*
                 gpu_thread_count: 1024,
             })
         }
         fn map_json(a: MapAttr) -> BTreeMap<String,Json> {
-            object![ "map_type" => a.ty, "max_entries" => a.max_ents,
-                "key_size" => a.key_size, "value_size" => a.value_size,
+            object![$($json => a.$field,)*
                 $(stringify!($key) => a.$key),* ]
         }
     };
@@ -83,6 +80,7 @@ macro_rules! object {
     };
 }
 map_fields! {
+    ty => "map_type", max_ents => "max_entries", key_size => "key_size", value_size => "value_size";
     flags, ifindex, btf_vmlinux_value_type_id, btf_id,
     btf_key_type_id, btf_value_type_id, map_extra, kernel_bpf_map_id
 }
@@ -121,27 +119,27 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
                 let dt = a.text("data_type")?;
                 let alias =
                     ty == 1 && matches!(dt, "software_perf_event_data" | "software_perf_event");
-                if dt != expected && !alias {
-                    return Err("perf event type and data_type disagree".into());
-                }
+                let valid = dt == expected || alias;
+                ensure!(valid, "perf event type and data_type disagree");
             }
             let Bool(enabled) = v.field("enabled")? else {
                 return Err("expected enabled boolean".into());
             };
             let pid = || a.num::<i32>("pid");
-            let name = key.map_or(Ok(""), |k| a.text(k))?;
-            let (id, value) = match ty {
-                1 => (a.num("cpu")?, a.num::<i64>("config")? as u64),
-                2 => (pid()?, a.num::<i32>("tracepoint_id")? as u64),
-                8 | 9 => (0, a.num("addr")?),
-                _ => (pid()?, a.num::<i64>("offset")?.try_into()?),
+            let name = key.map(|k| a.text(k)).transpose()?;
+            let ref_ctr = || a.optional("ref_ctr_off");
+            let (id, value, aux) = match ty {
+                1 => (
+                    a.num("cpu")?,
+                    a.num::<i64>("config")? as u64,
+                    a.num::<i32>("sample_type")? as usize,
+                ),
+                2 => (pid()?, a.num::<i32>("tracepoint_id")? as u64, 0),
+                8 | 9 => (0, a.num("addr")?, ref_ctr()?),
+                _ => (pid()?, a.num::<i64>("offset")?.try_into()?, ref_ctr()?),
             };
-            let aux = match ty {
-                1 => a.num::<i32>("sample_type")? as usize,
-                2 => 0,
-                _ => a.optional("ref_ctr_off")?,
-            };
-            Event(ty, id, CString::new(name)?, value, aux, *enabled)
+            let name = name.map(CString::new).transpose()?;
+            Event(ty, id, name, value, aux, *enabled)
         }
         "bpf_link_handler" => Link(a.num("prog_fd")?, a.num("target_fd")?),
         _ => return Err("unsupported handler type".into()),
@@ -150,7 +148,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
 
 pub fn import(input: &str, single: Option<i32>) -> Result<()> {
     let doc = Json::parse(input)?;
-    let capacity = crate::capacity();
+    let capacity = bpftime_capacity() as i32;
     ensure!(capacity > 0, "no shared memory registry");
     let items = match (single, doc) {
         (Some(fd), v) => BTreeMap::from([(fd.to_string(), v)]),
@@ -158,14 +156,14 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         (None, Null) => return Ok(()),
         _ => return Err("expected an fd-keyed object".into()),
     };
+    let free = |fd| (3..capacity).contains(&fd) && bpftime_handler(fd, 0).is_null();
     let mut plan = Plan::new();
     let mut links = BTreeSet::new();
     let mut legacy = BTreeMap::new();
     for (key, v) in items {
         let fd = key.parse::<i32>()?;
-        if fd < 3 || fd >= capacity || key != fd.to_string() || crate::handler(fd).is_some() {
-            return Err(format!("invalid or occupied fd: {key}").into());
-        }
+        let valid = key == fd.to_string() && free(fd);
+        ensure!(valid, "invalid or occupied fd: {key}");
         let def = decode(&v, fd, &mut legacy)?;
         if let Link(p, t) = def {
             links.insert((p, t));
@@ -178,34 +176,29 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         for t in targets {
             if links.insert((p, t)) {
                 let fd = slots
-                    .find(|f| !plan.contains_key(f) && crate::handler(*f).is_none())
+                    .find(|f| !plan.contains_key(f) && free(*f))
                     .ok_or("no free link slot")?;
                 plan.insert(fd, Link(p, t));
             }
         }
     }
-    let kind = |fd: &i32| match plan.get(fd) {
-        Some(Program(..)) => 3,
-        Some(Event(..)) => 4,
-        Some(_) => 0,
-        None if *fd >= 3 && *fd < capacity => crate::handler(*fd).map_or(0, |h| h.kind),
-        _ => 0,
+    let matches = |fd: i32, kind| match plan.get(&fd) {
+        Some(def) => matches!((def, kind), (Program(..), 3) | (Event(..), 4)),
+        None => (3..capacity).contains(&fd) && !bpftime_handler(fd, kind).is_null(),
     };
     for (p, t) in links {
-        ensure!(
-            kind(&p) == 3 && kind(&t) == 4,
-            "link must reference a program and a perf event"
-        );
+        let valid = matches(p, 3) && matches(t, 4);
+        ensure!(valid, "link must reference a program and a perf event");
     }
     let mut staged = Vec::with_capacity(plan.len());
     let mut publish = || {
-        for link in [false, true] {
-            for (&fd, def) in &plan {
-                if matches!(def, Link(..)) == link {
-                    crate::create(fd, def)?;
-                    staged.push(fd);
-                }
-            }
+        let each = |link| {
+            plan.iter()
+                .filter(move |(_, d)| matches!(d, Link(..)) == link)
+        };
+        for (&fd, def) in each(false).chain(each(true)) {
+            crate::publish(fd, Some(def))?;
+            staged.push(fd);
         }
         Ok(())
     };
@@ -213,19 +206,23 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
     let result = crate::with_maps(&plan, &mut publish);
     #[cfg(not(feature = "verifier"))]
     let result = publish();
-    result.inspect_err(|_| staged.into_iter().for_each(crate::unpublish))
+    if result.is_err() {
+        for fd in staged {
+            crate::publish(fd, None)?;
+        }
+    }
+    result
 }
 
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
-    let h = crate::handler(fd).ok_or("handler disappeared")?;
+    let (h, words) = crate::snapshot(fd, 0, || "handler disappeared".into())?;
     let (ty, id) = (h.ty, h.id);
     let mut record = BTreeMap::new();
     let mut named = |kind| -> Result<_> {
         let name = crate::name(fd)?;
-        if h.kind == 1 {
-            info(format_args!("{kind} name={name} found at {fd}"));
-        } else {
-            info(format_args!("find prog fd={fd} name={name}"));
+        match h.kind {
+            1 => info(format_args!("{kind} name={name} found at {fd}")),
+            _ => info(format_args!("find prog fd={fd} name={name}")),
         }
         record.insert("name".into(), Text(name));
         Ok(kind)
@@ -241,7 +238,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         3 => {
             use std::fmt::Write;
             let mut hex = String::with_capacity(h.len * 2);
-            for byte in crate::code(&h)?.into_iter().flat_map(u64::to_ne_bytes) {
+            for byte in words.into_iter().flat_map(u64::to_ne_bytes) {
                 write!(hex, "{byte:02x}")?;
             }
             let mut a = object!["type"=>ty,"cnt"=>h.aux];
@@ -262,10 +259,10 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
                     a.insert(key.into(), Text(crate::name(fd)?));
                 }
                 a.insert("data_type".into(), Text(dt.into()));
-                a.insert("type".into(), Number(ty.to_string()));
             } else {
-                a = object!["type"=>ty];
+                a.clear();
             }
+            a.insert("type".into(), Number(ty.to_string()));
             ("bpf_perf_event_handler", a)
         }
         _ => return Err("unsupported handler".into()),
@@ -276,10 +273,8 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
 }
 
 pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
-    ensure!(
-        crate::capacity() > 0 && !path.as_os_str().is_empty(),
-        "invalid export"
-    );
+    let valid = bpftime_capacity() as i32 > 0 && !path.as_os_str().is_empty();
+    ensure!(valid, "invalid export");
     let mut records = BTreeMap::new();
     let mut fd = bpftime_next_live(0);
     while fd >= 0 {
@@ -295,27 +290,23 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
 }
 
 fn write_snapshot(path: &Path, out: &str) -> Result<()> {
-    let (target, dangling) = if path.is_symlink() {
-        match path.canonicalize() {
-            Ok(p) => (p, false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (path.to_owned(), true),
-            Err(e) => return Err(e.into()),
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    let write = |file| crate::write_and_close(file, out.as_bytes());
+    let target = match path.is_symlink().then(|| path.canonicalize()) {
+        None => path.to_owned(),
+        Some(Ok(p)) => p,
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(write(opts.create(true).open(path)?)?)
         }
-    } else {
-        (path.to_owned(), false)
+        Some(Err(e)) => return Err(e.into()),
     };
     let meta = target.metadata().ok();
-    if dangling || meta.as_ref().is_some_and(|m| !m.is_file()) {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(dangling)
-            .open(target)?;
-        return Ok(crate::write_and_close(file, out.as_bytes())?);
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Ok(write(opts.open(target)?)?);
     }
     // Replace regular files atomically without replacing the symlink itself.
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create_new(true)
+    opts.create_new(true)
         .mode(if meta.is_some() { 0o600 } else { 0o666 });
     for i in 0..64 {
         let temp = target.with_file_name(format!(".bpftime-export-{}-{i}", std::process::id()));
@@ -328,7 +319,7 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
             if let Some(m) = meta {
                 file.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o777))?;
             }
-            crate::write_and_close(file, out.as_bytes())?;
+            write(file)?;
             fs::rename(&temp, target)
         })();
         if result.is_err() {

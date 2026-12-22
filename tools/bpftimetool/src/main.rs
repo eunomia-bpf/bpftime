@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let args: Vec<_> = args.iter().map(|arg| arg.as_os_str()).collect();
