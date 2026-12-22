@@ -13,7 +13,6 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 
-// Map type IDs (from bpftime_gpu_hooks.hpp)
 // GPU_MAP_OFFSET = 1500, BPF_MAP_TYPE_ARRAY = 2
 // BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP = 1500 + 2 + 10 = 1512
 // BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP = 1500 + 2 + 11 = 1513

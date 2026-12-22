@@ -33,7 +33,8 @@ header paths.
 
 The verifier launches the workload in a child process with an isolated profiler
 environment, waits for tool finalization, and checks its output and reports.
-It uses bpftime's existing header-only JSON parser. The default run covers:
+It reads reports and writes summaries with the same LLVM JSON library used by
+the instrumentation library. The default run covers:
 
 | Mode | Check |
 | --- | --- |
