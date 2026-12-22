@@ -25,7 +25,11 @@ pub use runtime::{
     bpftime_cuda_factory, bpftime_cuda_run, bpftime_gpu_instantiate_link, bpftime_gpu_is_nv_backend,
 };
 
-use std::ffi::c_char;
+use std::{
+    ffi::{c_char, OsStr},
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+};
 type Str = *const c_char;
 type Addr = *mut std::ffi::c_void;
 
@@ -35,3 +39,14 @@ fn log(level: i32, s: &str) {
 
 #[cfg(all(test, native))]
 mod native;
+
+extern "C" {
+    fn mkdtemp(template: *mut u8) -> *mut u8;
+}
+fn temp() -> Option<PathBuf> {
+    let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";
+    if unsafe { mkdtemp(template.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    Some(OsStr::from_bytes(&template[..template.len() - 1]).into())
+}

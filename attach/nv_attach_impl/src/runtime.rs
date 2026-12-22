@@ -1,6 +1,6 @@
 //! Runtime backend registration and session-owned CUDA resources.
 use crate::{
-    device,
+    device::{self, output},
     elf::Images,
     hooks::Hooks,
     log,
@@ -27,11 +27,22 @@ use std::{
 extern "C" fn release(_: Addr) {}
 
 extern "C" {
+    fn cuModuleLoadDataEx(
+        module: *mut usize,
+        image: *const u8,
+        count: u32,
+        opts: *const i32,
+        vals: *mut usize,
+    ) -> i32;
+    #[cfg(any(not(test), native))]
+    fn cuModuleUnload(module: usize) -> i32;
+    fn cuModuleGetGlobal_v2(ptr: *mut u64, len: *mut usize, module: usize, name: Str) -> i32;
     fn cuModuleGetFunction(out: *mut usize, module: usize, name: Str) -> i32;
     fn cuCtxSynchronize() -> i32;
     fn cuEventCreate(event: *mut usize, flags: u32) -> i32;
     fn cuEventRecord(event: usize, stream: usize) -> i32;
     fn cuEventQuery(event: usize) -> i32;
+    #[cfg(any(not(test), native))]
     fn cuEventDestroy_v2(event: usize) -> i32;
     pub fn cuLaunchKernel(
         f: usize,
@@ -54,44 +65,49 @@ extern "C" {
     ) -> *mut std::ffi::c_char;
 }
 struct Module(usize);
+#[cfg(any(not(test), native))]
 impl Drop for Module {
     fn drop(&mut self) {
-        if cfg!(all(test, not(native))) {
-            return;
-        }
-        unsafe {
-            ptx::cuModuleUnload(self.0);
-        }
+        unsafe { cuModuleUnload(self.0) };
     }
 }
 impl Module {
-    unsafe fn load(image: &[u8], mailbox: usize, maps: &[Info]) -> Option<Self> {
-        let m = ptx::load_module(
-            image.as_ptr(),
-            mailbox,
-            maps.as_ptr().cast(),
-            size_of_val(maps),
-        );
-        (!m.is_null()).then(|| Self(m as usize))
+    // Only compiler-produced cubins reach this loader. The driver copies
+    // both globals synchronously while the slices are still borrowed.
+    fn load(image: &[u8], mailbox: usize, maps: &[Info]) -> Option<Self> {
+        if image.is_empty() {
+            return None;
+        }
+        let data = image.as_ptr();
+        let handle = output(|p| unsafe { cuModuleLoadDataEx(p, data, 0, null(), null_mut()) })?;
+        (handle != 0).then_some(())?;
+        let module = Self(handle);
+        if mailbox != 0 {
+            let copy = |name: &CStr, src, len| {
+                let (ptr, bytes) = module.global(name)?;
+                (bytes <= len && unsafe { device::cuMemcpyHtoD_v2(ptr, src, bytes) } == 0)
+                    .then_some(())
+            };
+            let data = mailbox.to_ne_bytes();
+            copy(c"constData", data.as_ptr(), data.len())?;
+            copy(c"map_info", maps.as_ptr().cast(), size_of_val(maps))?;
+        }
+        Some(module)
     }
-    unsafe fn function(&self, name: &CStr) -> Option<usize> {
-        let mut f = 0;
-        (cuModuleGetFunction(&mut f, self.0, name.as_ptr()) == 0 && f != 0).then_some(f)
+    fn function(&self, name: &CStr) -> Option<usize> {
+        output(|p| unsafe { cuModuleGetFunction(p, self.0, name.as_ptr()) }).filter(|&f| f != 0)
     }
-    unsafe fn global(&self, name: Str) -> Option<(u64, usize)> {
+    fn global(&self, name: &CStr) -> Option<(u64, usize)> {
         let (mut base, mut len) = (0, 0);
-        (ptx::cuModuleGetGlobal_v2(&mut base, &mut len, self.0, name) == 0).then_some((base, len))
+        (unsafe { cuModuleGetGlobal_v2(&mut base, &mut len, self.0, name.as_ptr()) } == 0)
+            .then_some((base, len))
     }
 }
 struct Event(usize);
+#[cfg(any(not(test), native))]
 impl Drop for Event {
     fn drop(&mut self) {
-        if cfg!(all(test, not(native))) {
-            return;
-        }
-        unsafe {
-            cuEventDestroy_v2(self.0);
-        }
+        unsafe { cuEventDestroy_v2(self.0) };
     }
 }
 #[derive(Default)]
@@ -170,25 +186,19 @@ fn active() -> Option<(Guard, Arc<Backend>)> {
     Some((guard, owner))
 }
 pub fn read<T>(f: impl FnOnce(&Runtime) -> Option<T>) -> Option<T> {
-    let (_guard, owner) = active()?;
-    with_runtime(&owner, f)
+    // Zero skips the loader lookup for callbacks without a host symbol.
+    read_symbol(0, |r, _| f(r))
 }
-pub unsafe fn read_symbol<T>(
+pub fn read_symbol<T>(
     addr: usize,
     f: impl FnOnce(&Runtime, Option<&CStr>) -> Option<T>,
 ) -> Option<T> {
     let (_guard, owner) = active()?;
     // Constructors can enter registration with the loader lock already held.
     let symbol = Images::dynamic_symbol(addr);
-    with_runtime(&owner, |r| f(r, symbol.as_deref()))
-}
-fn with_runtime<T>(owner: &Backend, f: impl FnOnce(&Runtime) -> Option<T>) -> Option<T> {
     let runtime = owner.read().ok()?;
-    let r = runtime.as_ref()?;
-    if r.pipeline.probes.is_empty() {
-        return None;
-    }
-    f(r)
+    let r = runtime.as_ref().filter(|r| !r.pipeline.probes.is_empty())?;
+    f(r, symbol.as_deref())
 }
 pub fn write(f: impl FnOnce(&mut Runtime)) {
     let Some((_guard, owner)) = active() else {
@@ -205,6 +215,7 @@ enum Origin {
     Fatbin(usize),
     Driver(usize),
 }
+#[forbid(unsafe_code)]
 fn missing<'a>(
     probes: &'a Probes,
     changed: &'a HashSet<String>,
@@ -219,22 +230,21 @@ fn missing<'a>(
 }
 impl Runtime {
     pub unsafe fn record(&self, stream: usize) {
-        let mut event = 0;
-        if cuEventCreate(&mut event, 2) != 0 || event == 0 {
+        let Some(event) = output(|p| unsafe { cuEventCreate(p, 2) }).filter(|&e| e != 0) else {
             return;
-        }
+        };
         let event = Event(event);
-        if cuEventRecord(event.0, stream) == 0 {
+        if unsafe { cuEventRecord(event.0, stream) } == 0 {
             self.session.events.lock().unwrap().insert(stream, event);
         }
     }
-    unsafe fn drain(&mut self) {
+    fn drain(&mut self) {
         let events = self.session.events.get_mut().unwrap();
         if !events.is_empty() {
             device::ensure_context();
             let start = Instant::now();
             loop {
-                events.retain(|_, e| cuEventQuery(e.0) == 600);
+                events.retain(|_, e| unsafe { cuEventQuery(e.0) == 600 });
                 if events.is_empty() {
                     break;
                 }
@@ -247,73 +257,60 @@ impl Runtime {
         }
         self.pipeline.cache = Default::default();
     }
-    unsafe fn clear(&mut self) {
+    fn clear(&mut self) {
         self.drain();
         self.session = Session::default();
     }
-    unsafe fn ingest(&mut self, sources: Sources, origin: Origin) -> bool {
+    #[forbid(unsafe_code)]
+    fn ingest(&mut self, sources: Sources, origin: Origin) -> Option<()> {
         if sources.is_empty() {
-            return true;
+            return Some(());
         }
-        let mut kernels: HashSet<_> = sources
-            .values()
-            .flat_map(|s| ptx::entries(s).map(str::to_owned))
-            .collect();
+        let names = sources.values().flat_map(|s| ptx::entries(s));
+        let mut kernels: HashSet<_> = names.map(str::to_owned).collect();
+        let probes = &self.pipeline.probes;
         if kernels.is_empty() {
-            kernels.extend(
-                self.pipeline
-                    .probes
-                    .values()
-                    .flat_map(|p| p.kernels.iter().cloned()),
-            )
+            kernels.extend(probes.values().flat_map(|p| p.kernels.iter().cloned()))
         }
         let s = &mut self.session;
-        let Some(images) = self.pipeline.compile(sources, &mut s.changed) else {
-            return false;
-        };
+        let images = self.pipeline.compile(sources, &mut s.changed)?;
         // Driver handles own their patched copies, including module globals.
         // Never reuse a module across independent dynamic loads.
+        let load = |image: &Arc<[u8]>| Module::load(image, self.mailbox, &self.maps);
         if let Origin::Driver(handle) = origin {
-            let Some(modules) = images
-                .iter()
-                .map(|image| Module::load(image, self.mailbox, &self.maps))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
+            let modules = images.iter().map(load).collect::<Option<_>>()?;
             s.driver_modules.insert(handle, modules);
-            return true;
+            return Some(());
         }
         let mut ids = Vec::new();
         for image in images {
-            if let Some(id) = s.pool.get(&image) {
-                ids.push(*id);
+            if let Some(&id) = s.pool.get(&image) {
+                ids.push(id);
                 continue;
             }
-            let Some(module) = Module::load(&image, self.mailbox, &self.maps) else {
+            let module = load(&image).or_else(|| {
                 log(4, "Cannot load patched CUDA module");
-                return false;
-            };
+                None
+            })?;
             let id = s.modules.len();
             s.modules.push(module);
             s.pool.insert(image, id);
             ids.push(id);
         }
-        for id in &ids {
-            for kernel in &kernels {
-                if let Ok(name) = CString::new(kernel.as_str()) {
-                    if let Some(f) = s.modules[*id].function(&name) {
-                        s.functions.insert(name.into_bytes(), f);
-                    }
-                }
-            }
+        for &id in &ids {
+            s.functions.extend(kernels.iter().filter_map(|kernel| {
+                let name = CString::new(kernel.as_str()).ok()?;
+                let f = s.modules[id].function(&name)?;
+                Some((name.into_bytes(), f))
+            }));
         }
         if let Origin::Fatbin(handle) = origin {
             s.registrations.insert(handle, ids);
         }
-        true
+        Some(())
     }
-    unsafe fn bootstrap(&mut self, mut images: Images) {
+    #[forbid(unsafe_code)]
+    fn bootstrap(&mut self, mut images: Images) {
         if self.session.loaded {
             return;
         }
@@ -323,7 +320,7 @@ impl Runtime {
         for bytes in images.bins.drain(..) {
             let sources = ptx::extract(&bytes);
             if !sources.is_empty() {
-                loaded &= self.ingest(sources, Origin::Existing);
+                loaded &= self.ingest(sources, Origin::Existing).is_some();
                 ingested = true;
             }
         }
@@ -331,7 +328,7 @@ impl Runtime {
         if !ingested {
             let sources = ptx::extract(&[]);
             ingested = !sources.is_empty();
-            loaded &= self.ingest(sources, Origin::Existing);
+            loaded &= self.ingest(sources, Origin::Existing).is_some();
         }
         self.session.loaded = loaded;
         if ingested {
@@ -347,44 +344,37 @@ impl Runtime {
         self.session.pending.remove(&handle);
         self.session.registrations.remove(&handle);
     }
-    pub unsafe fn register(&mut self, handle: usize, addr: usize, name: &CStr, variable: bool) {
+    pub fn register(&mut self, handle: usize, addr: usize, name: &CStr, variable: bool) {
         if let Some(sources) = self.session.pending.remove(&handle) {
-            self.ingest(sources, Origin::Fatbin(handle));
+            let _ = self.ingest(sources, Origin::Fatbin(handle));
         }
         let s = &mut self.session;
         let Some(ids) = s.registrations.get(&handle) else {
             return;
         };
-        for &id in ids {
-            let m = &s.modules[id];
-            if variable {
-                if let Some(info) = m.global(name.as_ptr()) {
-                    s.globals.insert(addr, info);
-                    break;
-                }
-            } else if let Some(f) = m.function(name) {
-                s.functions.insert(name.to_bytes().to_vec(), f);
-                s.registered.insert(addr, f);
-                break;
+        let mut modules = ids.iter().map(|&id| &s.modules[id]);
+        if variable {
+            if let Some(info) = modules.find_map(|m| m.global(name)) {
+                s.globals.insert(addr, info);
             }
+        } else if let Some(f) = modules.find_map(|m| m.function(name)) {
+            s.functions.insert(name.to_bytes().to_vec(), f);
+            s.registered.insert(addr, f);
         }
     }
+    #[forbid(unsafe_code)]
     pub fn host(&self, addr: usize, symbol: Option<&CStr>) -> Option<usize> {
         let s = &self.session;
-        if let Some(f) = s.registered.get(&addr) {
-            return Some(*f);
-        }
-        if !s.loaded {
-            return None;
-        }
-        s.functions
-            .get(s.images.resolve(addr, symbol)?.as_ref())
-            .copied()
+        s.registered.get(&addr).copied().or_else(|| {
+            s.loaded.then_some(())?;
+            let name = s.images.resolve(addr, symbol)?;
+            s.functions.get(name.as_ref()).copied()
+        })
     }
-    pub unsafe fn driver_load(&mut self, handle: usize, sources: Sources) {
+    pub fn driver_load(&mut self, handle: usize, sources: Sources) {
         self.driver_unload(handle);
         self.session.driver_modules.insert(handle, vec![]);
-        self.ingest(sources, Origin::Driver(handle));
+        let _ = self.ingest(sources, Origin::Driver(handle));
     }
     pub fn driver_unload(&mut self, module: usize) {
         self.session.driver_modules.remove(&module);
@@ -392,7 +382,7 @@ impl Runtime {
             .driver_functions
             .retain(|_, (owner, _)| *owner != module);
     }
-    pub unsafe fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
+    pub fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
         let s = &mut self.session;
         if let Some(modules) = s.driver_modules.get(&module) {
             let target = modules.iter().find_map(|m| m.function(name));
@@ -407,53 +397,43 @@ impl Runtime {
         if !s.loaded {
             return None;
         }
-        let (get, arg) = if func != 0 {
-            (self.hooks.function_name?, func)
-        } else if kern != 0 {
-            (self.hooks.kernel_name?, kern)
-        } else {
-            return None;
+        let (get, arg) = match (func, kern) {
+            (0, 0) => return None,
+            (0, k) => (self.hooks.kernel_name?, k),
+            (f, _) => (self.hooks.function_name?, f),
         };
-        let mut name = null();
-        if get(&mut name, arg) != 0 || name.is_null() {
-            return None;
-        }
+        let name = output(|p| get(p, arg)).filter(|p| !p.is_null())?;
         s.functions.get(CStr::from_ptr(name).to_bytes()).copied()
     }
-    pub unsafe fn retry_bootstrap() {
+    pub fn retry_bootstrap() {
         if read(|r| Some(!r.session.loaded)) == Some(true) {
             let images = Images::scan();
             write(|r| r.bootstrap(images))
         }
     }
-    pub unsafe fn global(&self, addr: usize, symbol: Option<&CStr>) -> Option<(u64, usize)> {
+    pub fn global(&self, addr: usize, symbol: Option<&CStr>) -> Option<(u64, usize)> {
         let s = &self.session;
         if let Some(pair) = s.globals.get(&addr) {
             return Some(*pair);
         }
         let name = CString::new(s.images.resolve(addr, symbol)?.as_ref()).ok()?;
         let find = |p| s.modules.iter().find_map(|m| m.global(p));
-        if let Some(pair) = find(name.as_ptr()) {
+        if let Some(pair) = find(&name) {
             return Some(pair);
         }
-        let raw = __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut());
-        if raw.is_null() {
-            return None;
-        }
-        let result = find(raw);
-        passes::free(raw.cast());
+        let raw = unsafe { __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut()) };
+        let raw = std::ptr::NonNull::new(raw)?.as_ptr();
+        let result = find(unsafe { CStr::from_ptr(raw) });
+        unsafe { passes::free(raw.cast()) };
         result
     }
-    unsafe fn run(&self, name: &CStr, dims: &[i32; 7]) -> Option<()> {
-        let probe = self
-            .pipeline
-            .probes
-            .values()
-            .find(|p| p.program.as_c_str() == name)?;
-        let [n, gx, gy, gz, bx, by, bz] = *dims;
-        if n < 1 {
+    fn run(&self, name: &CStr, dims: &[i32; 7]) -> Option<()> {
+        let mut probes = self.pipeline.probes.values();
+        let probe = probes.find(|p| p.program.as_c_str() == name)?;
+        if dims[0] < 1 {
             return None;
         }
+        let [n, gx, gy, gz, bx, by, bz] = dims.map(|i| i as u32);
         let arch = ptx::arch();
         let code = passes::direct(&probe.words, &arch)?;
         let elf = self.pipeline.compiler.build(&code, &arch, false)?;
@@ -461,11 +441,10 @@ impl Runtime {
         let m = Module::load(&elf, self.mailbox, &self.maps)?;
         let f = m.function(c"bpf_main")?;
         for _ in 0..n {
-            if cuLaunchKernel(
-                f, gx as _, gy as _, gz as _, bx as _, by as _, bz as _, 0, 0, 0, 0,
-            ) != 0
-                || cuCtxSynchronize() != 0
-            {
+            if unsafe {
+                cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) != 0
+                    || cuCtxSynchronize() != 0
+            } {
                 return None;
             }
         }
@@ -473,7 +452,7 @@ impl Runtime {
     }
 }
 
-unsafe extern "C" fn unavailable(_: Addr, _: Str, _: *mut Addr) -> i32 {
+extern "C" fn unavailable(_: Addr, _: Str, _: *mut Addr) -> i32 {
     -19
 }
 unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
@@ -483,11 +462,8 @@ unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
     let Ok(input) = CStr::from_ptr(arg).to_str() else {
         return -22;
     };
-    let names: Vec<_> = input
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let names = input.split(',').filter(|s| !s.is_empty());
+    let names: Vec<_> = names.map(str::to_owned).collect();
     *out = Box::into_raw(Box::new(names)).cast();
     0
 }
@@ -526,7 +502,7 @@ unsafe extern "C" fn destroy(obj: Addr) {
         r.clear()
     };
 }
-unsafe extern "C" fn arm(_: Addr, _: Run, _: Addr, _: Addr, _: i32) -> i32 {
+extern "C" fn arm(_: Addr, _: Run, _: Addr, _: Addr, _: i32) -> i32 {
     -22
 }
 fn publish_probes(obj: Addr, present: bool) {
@@ -645,8 +621,7 @@ unsafe extern "C" fn factory(ctx: Addr) -> Addr {
         stack: None,
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
-    let types = [8, 9];
-    if ops.register(ctx, &types, obj) != 0 {
+    if ops.register(ctx, &[8, 9], obj) != 0 {
         return null_mut();
     }
     let mut current = ACTIVE.lock().unwrap();

@@ -36,11 +36,11 @@ struct State {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 impl State {
-    unsafe fn new() -> Self {
+    fn new() -> Self {
         let guard = SHM.lock().unwrap_or_else(|e| e.into_inner());
         let name = format!("bpftime_nv_test_{}", std::process::id());
         std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
-        bpftime_initialize_global_shm(0);
+        unsafe { bpftime_initialize_global_shm(0) };
         assert!(bpftime_global_shm_is_initialized());
         Self {
             name: CString::new(name).unwrap(),
@@ -103,20 +103,18 @@ fn compile_map_lookup_program() {
         0xb7,
         0x95,
     ];
-    unsafe {
-        let code = passes::direct(&words, "sm_75").unwrap();
-        let ptx = std::str::from_utf8(&code).unwrap();
-        assert!(ptx.contains(".visible .entry bpf_main"));
-        assert!(!ptx.contains(".visible .func bpf_main"));
-        assert!(Compiler::load()
-            .unwrap()
-            .build(&code, "sm_75", false)
-            .is_some());
-    }
+    let code = passes::direct(&words, "sm_75").unwrap();
+    let ptx = std::str::from_utf8(&code).unwrap();
+    assert!(ptx.contains(".visible .entry bpf_main"));
+    assert!(!ptx.contains(".visible .func bpf_main"));
+    assert!(Compiler::load()
+        .unwrap()
+        .build(&code, "sm_75", false)
+        .is_some());
 }
 
-unsafe fn create(fd: i32, attr: MapAttr) -> i32 {
-    bpftime_maps_create(fd, c"nv_test".as_ptr(), attr)
+fn create(fd: i32, attr: MapAttr) -> i32 {
+    unsafe { bpftime_maps_create(fd, c"nv_test".as_ptr(), attr) }
 }
 unsafe fn update(key: &u32, value: &u64) -> i64 {
     bpftime_map_update_elem_with_origin(
@@ -147,11 +145,13 @@ fn host_array_reopen_and_reuse() {
         };
         let baseline = objects();
         assert!((1..=2).contains(&baseline));
-        let mut a = MapAttr::default();
-        a.ty = 1513;
-        a.key_size = 4;
-        a.value_size = 4;
-        a.max_ents = u32::MAX;
+        let mut a = MapAttr {
+            ty: 1513,
+            key_size: 4,
+            value_size: 4,
+            max_ents: u32::MAX,
+            ..Default::default()
+        };
         assert!(create(7, a) < 0);
         assert!(bpftime_map_storage(7).is_null());
         assert_eq!(objects(), baseline);
@@ -197,13 +197,14 @@ fn host_array_reopen_and_reuse() {
 }
 
 fn array() -> MapAttr {
-    let mut a = MapAttr::default();
-    a.ty = 1503;
-    a.key_size = 4;
-    a.value_size = 8;
-    a.max_ents = 16;
-    a.gpu_thread_count = 1024;
-    a
+    MapAttr {
+        ty: 1503,
+        key_size: 4,
+        value_size: 8,
+        max_ents: 16,
+        gpu_thread_count: 1024,
+        ..Default::default()
+    }
 }
 #[test]
 fn gpu_ring_polls_the_published_map() {
@@ -240,14 +241,14 @@ fn gpu_ring_polls_the_published_map() {
     }
 }
 
-unsafe fn available() -> usize {
+fn available() -> usize {
     let (mut free, mut total) = (0, 0);
-    assert_eq!(cuMemGetInfo_v2(&mut free, &mut total), 0);
+    assert_eq!(unsafe { cuMemGetInfo_v2(&mut free, &mut total) }, 0);
     free
 }
-unsafe fn live(p: u64) -> bool {
+fn live(p: u64) -> bool {
     let mut owner = 0usize;
-    cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0
+    unsafe { cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
 }
 #[test]
 fn gpu_watcher_stops_before_unmap() {
@@ -372,8 +373,8 @@ fn gpu_retirement_invalidates_cached_address() {
 fn bundled_passes_select_and_patch_only_matching_kernels() {
     use passes::{Pass, Pipeline, Probe};
     let mut pipeline = Pipeline {
-        passes: unsafe { Pass::discover() },
-        compiler: unsafe { Compiler::load().unwrap() },
+        passes: Pass::discover(),
+        compiler: Compiler::load().unwrap(),
         cache: Default::default(),
         probes: Default::default(),
     };
@@ -405,7 +406,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
                 pass,
             },
         );
-        unsafe { pipeline.patch(ptx.into()) }
+        pipeline.patch(ptx.into())
     };
     for (pass, function) in [(entry, "__probe_func__k"), (ret, "__retprobe_func__k")] {
         assert!(run(pass, "missing", vec![u64::MAX]).is_none());
