@@ -11,7 +11,10 @@
 //! nothing panics.
 use super::{Data, Key};
 use crate::ffi::{bump_generation, my_sched_getcpu, scratch, MapPlan};
-use crate::sys::{fail, prog_fd, prog_id, read_key, store_i32, E2BIG, EEXIST, EINVAL, ENOENT};
+use crate::sys::{
+    atomic_load_bytes, atomic_store_bytes, fail, load32, prog_fd, prog_id, read_key, store_i32,
+    E2BIG, EEXIST, EINVAL, ENOENT,
+};
 use core::ptr::null_mut;
 const BPF_NOEXIST: u32 = 1;
 const BPF_EXIST: u32 = 2;
@@ -26,45 +29,82 @@ const fn prog_entry(fd: i32) -> i32 {
 pub fn stride(value_size: u32) -> usize {
     (value_size as usize + 7) & !7
 }
-// Ordinary arrays are the single-slot case of the same checked geometry.
-#[forbid(unsafe_code)]
-fn lookup(
-    data: Data,
-    (stride, n, slots): (usize, u32, u32),
-    key: Option<u32>,
-    cpu: i32,
-) -> Result<Data, i64> {
-    let index = key.ok_or(-ENOENT)?;
-    return_if!(stride == 0 || cpu as u32 >= slots, Err(-EINVAL));
-    return_if!(data.is_null() || index >= n, Err(-ENOENT));
-    let pos = (index as usize)
-        .checked_mul(slots as usize)
-        .and_then(|i| i.checked_add(cpu as usize))
-        .and_then(|i| i.checked_mul(stride))
-        .ok_or(-EINVAL)?;
-    Ok(data.wrapping_add(pos))
-}
 impl MapPlan {
-    fn shape(&self) -> (usize, u32, u32) {
-        match self.array_kind {
-            1 => (stride(self.size), self.entries, self.slots),
-            _ => (self.size as usize, self.entries, 1),
-        }
+    #[forbid(unsafe_code)]
+    fn slot(&self, data: Data, key: u32, cpu: u32) -> Result<Data, i64> {
+        return_if!(self.size == 0, Err(-EINVAL));
+        return_if!(self.array_kind == 1 && cpu >= self.slots, Err(-EINVAL));
+        return_if!(data.is_null() || key >= self.entries, Err(-ENOENT));
+        let pos = if self.array_kind == 1 {
+            let i = key as usize * self.slots as usize + cpu as usize;
+            i.checked_mul(stride(self.size)).ok_or(-EINVAL)?
+        } else {
+            key as usize * self.size as usize
+        };
+        Ok(data.wrapping_add(pos))
     }
     pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: *mut i32) -> Data {
         let key = read_key(k);
-        match self.array_kind {
-            0 => lookup(data, self.shape(), Some(key), 0).unwrap_or(null_mut()),
-            1 => {
-                let (cpu, err) = match cpu {
-                    -1 => (0, null_mut()),
-                    i32::MIN => (my_sched_getcpu(), err),
-                    _ => (cpu, err),
-                };
-                let i = (!k.is_null()).then_some(key);
-                lookup(data, self.shape(), i, cpu).unwrap_or_else(|rc| fail(err, rc))
+        let kind = self.array_kind;
+        if kind == 0 {
+            return self.slot(data, key, 0).unwrap_or(null_mut());
+        }
+        if kind == 1 {
+            let (cpu, err) = match cpu {
+                -1 => (0, null_mut()),
+                i32::MIN => (my_sched_getcpu(), err),
+                _ => (cpu, err),
+            };
+            return_if!(k.is_null(), fail(err, -ENOENT));
+            return self
+                .slot(data, key, cpu as u32)
+                .unwrap_or_else(|rc| fail(err, rc));
+        }
+        // Map-of-maps uses unsigned keys and leaves err untouched on failure.
+        let err = if kind == 4 { null_mut() } else { err };
+        let slot = self.fd_slot(data, key);
+        return_if!(slot.is_null(), fail(err, -EINVAL));
+        return_if!(kind == 2, slot.cast());
+        let entry = if slot.is_aligned() {
+            load32(slot.cast()) as i32
+        } else {
+            let mut v = 0i32;
+            atomic_load_bytes(slot.cast(), (&raw mut v).cast(), 4);
+            v
+        };
+        let fd = match entry {
+            id if kind == 4 => {
+                return_if!(cpu != -1 || id == 0, id as isize as Data);
+                id
             }
-            _ => self.fd_lookup(data, key, cpu == -1, err),
+            INVALID_ENTRY => return fail(err, -ENOENT),
+            id if id >= 0 => prog_fd(id as u32) as i32,
+            entry => {
+                let fd = prog_entry(entry);
+                return_if!(!crate::ffi::is_program(fd), fail(err, -ENOENT));
+                fd
+            }
+        };
+        return_if!(kind == 3 && fd < 0, fail(err, -ENOENT));
+        let dst = scratch();
+        dst.write_unaligned(fd);
+        dst.cast()
+    }
+    #[forbid(unsafe_code)]
+    fn fd_slot(&self, data: Data, key: u32) -> *mut i32 {
+        return_if!(self.array_kind != 4 && key > i32::MAX as u32, null_mut());
+        self.slot(data, key, 0).unwrap_or(null_mut()).cast()
+    }
+    // A syscall includes padding. Keep its atomic widths identical to a
+    // helper accessing just the value in one CPU slot.
+    #[forbid(unsafe_code)]
+    pub(crate) fn cpu_parts(&self, mut copy: impl FnMut(usize, usize)) {
+        let size = self.size as usize;
+        let width = stride(self.size);
+        return_if!(width == size, copy(0, width * self.ncpu as usize));
+        for i in 0..self.ncpu as usize {
+            copy(i * width, size);
+            copy(i * width + size, width - size);
         }
     }
     pub(crate) unsafe fn array_update(&self, d: Data, k: Key, v: Key, f: u64, sys: bool) -> i64 {
@@ -82,32 +122,23 @@ impl MapPlan {
         let flags = f as u32;
         return_if!(flags > BPF_EXIST, -EINVAL);
         return_if!(k.is_null(), if per_cpu { -ENOENT } else { -EINVAL });
-        let shape @ (width, n, slots) = self.shape();
-        return_if!(width == 0 || n == 0 || cpu as u32 >= slots, -EINVAL);
-        return_if!(d.is_null() || v.is_null(), -EINVAL);
-        let i = read_key(k);
-        return_if!(i >= n, -E2BIG);
-        return_if!(flags == BPF_NOEXIST, -EEXIST);
-        let dst = some_or_return!(lookup(d, shape, Some(i), cpu).ok(), -E2BIG);
-        // Only real CPU slots are visible to syscalls.
-        let bytes = if all {
-            width * self.ncpu as usize
-        } else {
-            self.size as usize
+        return_if!(self.entries == 0 || d.is_null() || v.is_null(), -EINVAL);
+        let dst = match self.slot(d, read_key(k), cpu as u32) {
+            Ok(slot) => slot,
+            Err(rc) if rc == -ENOENT => return -E2BIG,
+            Err(rc) => return rc,
         };
-        match bytes {
-            8 => v.copy_to_nonoverlapping(dst, 8),
-            4 => v.copy_to_nonoverlapping(dst, 4),
-            _ => v.copy_to_nonoverlapping(dst, bytes),
+        return_if!(flags == BPF_NOEXIST, -EEXIST);
+        match self.size {
+            _ if all => {
+                self.cpu_parts(move |off, n| atomic_store_bytes(dst.add(off), v.add(off), n))
+            }
+            8 => atomic_store_bytes(dst, v, 8),
+            4 => atomic_store_bytes(dst, v, 4),
+            n => atomic_store_bytes(dst, v, n as usize),
         }
         0
     }
-}
-#[forbid(unsafe_code)]
-fn i32_slot(data: Data, n: u32, index: i64) -> *mut i32 {
-    lookup(data, (4, n, 1), u32::try_from(index).ok(), 0)
-        .unwrap_or(null_mut())
-        .cast()
 }
 pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64 {
     return_if!(next_key.is_null(), -EINVAL);
@@ -124,45 +155,9 @@ pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64
     0
 }
 impl MapPlan {
-    unsafe fn fd_lookup(&self, data: Data, key: u32, sys: bool, err_out: *mut i32) -> Data {
-        let (kind, max_entries) = (self.array_kind, self.entries);
-        // Map-of-maps uses unsigned keys and leaves err_out untouched on failure.
-        if kind == 4 {
-            let slot = i32_slot(data, max_entries, key as i64);
-            return_if!(slot.is_null(), null_mut());
-            let v = if slot.is_aligned() {
-                crate::sys::load32(slot.cast()) as i32
-            } else {
-                slot.read_unaligned()
-            };
-            return_if!(!sys || v == 0, v as isize as *mut u8);
-            let dst = scratch();
-            dst.write_unaligned(v);
-            return dst.cast();
-        }
-        // Four-byte fd/id slots: PERF_EVENT (2), PROG_ARRAY (3), MAP_OF_MAPS (4).
-        let slot = i32_slot(data, max_entries, key as i32 as i64);
-        return_if!(slot.is_null(), fail(err_out, -EINVAL));
-        return_if!(kind == 2, slot as *mut u8);
-        return_if!(kind != 3, null_mut());
-        let fd_scratch = scratch();
-        let fd = match slot.read_unaligned() {
-            INVALID_ENTRY => return fail(err_out, -ENOENT),
-            id if id >= 0 => prog_fd(id as u32) as i32,
-            entry => {
-                let fd = prog_entry(entry);
-                return_if!(!crate::ffi::is_program(fd), fail(err_out, -ENOENT));
-                fd
-            }
-        };
-        return_if!(fd < 0, fail(err_out, -ENOENT));
-        // Return the caller's stable per-thread slot, not shared memory.
-        fd_scratch.write_unaligned(fd);
-        fd_scratch.cast()
-    }
     pub(crate) unsafe fn fd_store(&self, d: Data, k: Key, value: Option<Key>) -> i64 {
         let kind = self.array_kind;
-        let slot = i32_slot(d, self.entries, read_key(k) as i32 as i64);
+        let slot = self.fd_slot(d, read_key(k));
         return_if!(slot.is_null() || !matches!(kind, 2 | 3), -EINVAL);
         let entry = if let Some(value) = value {
             return_if!(value.is_null(), -EINVAL);

@@ -1,6 +1,6 @@
 //! Queue/stack operations over caller-owned storage; callers hold the existing robust mutex.
 use crate::ffi::QueueStackMap;
-use crate::sys::{load64, store64, E2BIG, EINVAL, ENOENT};
+use crate::sys::{atomic_load_bytes, atomic_store_bytes, load64, store64, E2BIG, EINVAL, ENOENT};
 use core::ptr;
 #[forbid(unsafe_code)]
 impl QueueStackMap {
@@ -8,11 +8,16 @@ impl QueueStackMap {
         !self.data.is_null() && !self.state.is_null()
     }
     fn index(&self, head: u32, offset: u32) -> u32 {
-        (head as u64 + offset as u64)
-            .checked_rem(self.max_entries as u64)
-            .unwrap_or(0) as u32
+        // Both operands are at most one lap, and head is strictly below capacity.
+        let sum = head as u64 + offset as u64;
+        sum.checked_sub(self.max_entries as u64).unwrap_or(sum) as u32
     }
-    fn front(&self, head: u32, count: u32) -> *mut u8 {
+    pub(crate) fn front(&self, state: u64) -> *mut u8 {
+        let (head, count) = (state as u32, (state >> 32) as u32);
+        return_if!(
+            count == 0 || count > self.max_entries || head >= self.max_entries,
+            ptr::null_mut()
+        );
         return_if!(!self.is_stack, self.slot(head));
         self.slot(self.index(head, count - 1))
     }
@@ -27,35 +32,28 @@ pub(crate) unsafe fn push(h: *mut QueueStackMap, value: *const u8, flags: u64) -
     return_if!(m.value_size == 0 || m.max_entries == 0, -EINVAL);
     let s = load64(m.state);
     let (head, count) = (s as u32, (s >> 32) as u32);
+    return_if!(head >= m.max_entries || count > m.max_entries, -EINVAL);
     let (slot, next, size) = if count == m.max_entries {
         return_if!(flags != 2, -E2BIG);
         (head, m.index(head, 1), count)
     } else {
         (m.index(head, count), head, count + 1)
     };
-    ptr::copy_nonoverlapping(value, m.slot(slot), m.value_size as usize);
+    atomic_store_bytes(m.slot(slot), value, m.value_size as usize);
     store64(m.state, (size as u64) << 32 | next as u64);
     0
 }
-pub(crate) unsafe fn read(h: *mut QueueStackMap, value: *mut u8, pop: bool) -> i64 {
-    let m = some_or_return!(h.as_ref().filter(|m| m.valid()), -EINVAL);
-    return_if!(m.value_size == 0 || m.max_entries == 0, -ENOENT);
+pub(crate) unsafe fn read(m: &QueueStackMap, value: *mut u8, pop: bool) -> i64 {
     let s = load64(m.state);
-    let (head, count) = (s as u32, (s >> 32) as u32);
-    return_if!(count == 0, -ENOENT);
+    let src = m.front(s);
+    return_if!(src.is_null(), -ENOENT);
     if !value.is_null() {
-        ptr::copy_nonoverlapping(m.front(head, count), value, m.value_size as usize);
+        atomic_load_bytes(src, value, m.value_size as usize);
     }
     if pop {
+        let (head, count) = (s as u32, (s >> 32) as u32);
         let next = if !m.is_stack { m.index(head, 1) } else { head };
         store64(m.state, ((count - 1) as u64) << 32 | next as u64);
     }
     0
-}
-pub(crate) unsafe fn lookup(h: *mut QueueStackMap) -> *mut u8 {
-    let m = some_or_return!(h.as_ref().filter(|m| m.valid()), ptr::null_mut());
-    let s = load64(m.state);
-    let count = (s >> 32) as u32;
-    return_if!(count == 0 || m.max_entries == 0, ptr::null_mut());
-    m.front(s as u32, count)
 }
