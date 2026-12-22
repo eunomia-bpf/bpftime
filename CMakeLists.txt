@@ -202,9 +202,6 @@ if(BPFTIME_ENABLE_GDRCOPY)
   message(STATUS "Building with optional GDRCopy support (BPFTIME_ENABLE_GDRCOPY=1)")
 endif()
 
-# argparse
-add_subdirectory(third_party/argparse)
-
 # main library
 add_subdirectory(vm)
 
