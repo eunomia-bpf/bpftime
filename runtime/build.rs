@@ -110,22 +110,13 @@ fn main() {
     if let Some(root) = env::var_os("BPFTIME_MAP_BUILD") {
         let root = PathBuf::from(root);
         println!("cargo:rustc-cfg=map_fixtures");
-        for (dir, archive) in [
-            ("syscall-server/test", "libbpftime_map_replay.a"),
-            ("libbpf", "libbpf.a"),
-        ] {
-            let path = root.join(dir);
-            println!("cargo:rustc-link-search=native={}", path.display());
-            println!("cargo:rerun-if-changed={}", path.join(archive).display());
-        }
-    }
-    println!("cargo:rustc-check-cfg=cfg(aot)");
-    println!("cargo:rerun-if-env-changed=BPFTIME_LLVM_JIT");
-    if env::var("BPFTIME_LLVM_JIT").as_deref() == Ok("1") {
-        println!("cargo:rustc-cfg=aot");
+        println!("cargo:rustc-link-search=native={}", root.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join("libbpftime_map_replay.a").display()
+        );
     }
     println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-env-changed=BPFTIME_RS_HEADER_OUT");
     // LP64 pthread_mutex_t, in 8-byte words. The C++ consumer checks its libc.
     let words = match (
         env::var("CARGO_CFG_TARGET_OS").unwrap().as_str(),
@@ -162,9 +153,14 @@ fn main() {
         ids,
     )
     .unwrap();
-    let Ok(out) = env::var("BPFTIME_RS_HEADER_OUT") else {
-        return;
-    };
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let out = dir
+        .ancestors()
+        .find(|d| d.ends_with("build"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("include/bpftime_runtime_rs.h");
     let mut structs = format!(
         "typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n\
          typedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n"
@@ -200,7 +196,7 @@ fn main() {
         .collect();
     protos.sort();
     let api = TEMPLATE.replace("@PROTOS@", &(structs + &protos.join("\n")));
-    let path = PathBuf::from(out);
+    let path = out;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, api).unwrap();
 }

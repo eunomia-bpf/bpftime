@@ -16,7 +16,7 @@ use tls::Tls;
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
 type Name = *const c_char;
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 extern "C" {
     fn getpagesize() -> i32;
     fn getenv(name: *const c_char) -> *const c_char;

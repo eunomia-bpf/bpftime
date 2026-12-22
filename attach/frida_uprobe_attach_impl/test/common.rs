@@ -11,7 +11,7 @@ type Str = *const c_char;
 type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 include!("../../common/callback.rs");
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 extern "C" {
     #[cfg(any(frida, all(trap, llvm)))]
     fn dlsym(handle: Ptr, name: Str) -> Ptr;
@@ -21,7 +21,7 @@ extern "C" {
     fn _exit(status: i32) -> !;
 }
 
-use bpftime_runtime_rs::helper_entries as helpers;
+use bpftime_runtime::helper_entries as helpers;
 
 unsafe fn child(run: impl FnOnce()) {
     let pid = fork();

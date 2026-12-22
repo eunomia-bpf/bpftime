@@ -15,9 +15,8 @@ on:
       - "agent/**"
       - "vm/**"
       - "tools/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -34,9 +33,8 @@ on:
       - "agent/**"
       - "vm/**"
       - "tools/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -130,7 +128,7 @@ jobs:
             done
           }
           pm_retry "$PM" -y install \
-            cmake make gcc gcc-c++ \
+            make gcc gcc-c++ \
             clang llvm llvm-devel \
             zlib-devel elfutils-libelf-devel pkgconf-pkg-config libasan \
             boost-devel openssl-devel curl
@@ -169,6 +167,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Prepare native dependencies
+        run: |
+          git submodule update --init --recursive bpftime-verifier/ebpf-verifier
+          make deps
       - name: Check Rust workspace
         run: |
           cargo fmt --all -- --check
@@ -186,41 +188,15 @@ jobs:
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo clippy --workspace --release --locked --offline -- -D warnings
 
-      - name: Build runtime tests (Ubuntu/Fedora)
-        if: matrix.container != 'openeuler-2403sp2'
+      - name: Build runtime libraries and check dynamic linking
         run: |
-          set -e
-          cmake -DTEST_LCOV=ON -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_STATIC_LIB=ON -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -B build
-          if [ "${{ matrix.container }}" = 'ubuntu-2204' ]; then
-            cmake --build build --config Debug --target bpftime_static_target -j$(nproc)
-            test -s build/libbpftime.a
-          fi
-          cmake --build build --config Debug --target \
-            bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests bpftime_perf_event_tests \
-            bpftime_syscall_server_tests bpftime_agent_tests -j$(nproc)
-      - name: Test Runtime (Ubuntu/Fedora)
-        if: matrix.container != 'openeuler-2403sp2'
-        run: |
-          sh .github/script/run_with_backtrace.sh ./build/syscall-server/test/bpftime_runtime_tests
-      - name: Run moved component tests (Ubuntu/Fedora)
-        if: matrix.container != 'openeuler-2403sp2'
-        run: |
-          ctest --test-dir build --output-on-failure \
-            -R '^(bpftime_syscall_server_tests|bpftime_agent_tests)$'
-      - name: Run relocated attach eBPF and tail-call tests (Ubuntu/Fedora)
-        if: matrix.container != 'openeuler-2403sp2'
-        run: |
-          if [ "${{ matrix.container }}" = ubuntu-2204 ]; then export BPFTIME_CI_REQUIRE_KERNEL_TAILCALL=1; fi
-          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(attach_ebpf|tailcall|perf_event)_tests$'
-      - name: Build runtime libs for example (openEuler)
-        if: matrix.container == 'openeuler-2403sp2'
-        run: |
-          set -e
-          cmake -DTEST_LCOV=OFF -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -B build
-          cmake --build build --config Debug --target bpftime-agent bpftime-syscall-server libbpf bpftool -j$(nproc)
-      
-      # Remove unrelated smoke tests; focus on malloc example to validate VM switching
-
+          make release FEATURES=llvm-aot
+          bash syscall-server/test/runtime.sh
+          for file in target/release/bpftime target/release/bpftimetool target/release/libbpftime-*.so; do
+            ldd -r "$file" >link.log
+            if grep -E 'undefined symbol|not found' link.log; then exit 1; fi
+          done
+          cc syscall-server/test/assets/runtime_options_test_helper.c -o target/release/bpftime-runtime-options-test-helper
       - name: Build malloc example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'
         run: |
@@ -243,8 +219,8 @@ jobs:
         run: |
           set -euo pipefail
           ROOT=$(pwd)
-          SERVER_LIB="$ROOT/build/syscall-server/libbpftime-syscall-server.so"
-          AGENT_LIB="$ROOT/build/agent/libbpftime-agent.so"
+          SERVER_LIB="$ROOT/target/release/libbpftime-syscall-server.so"
+          AGENT_LIB="$ROOT/target/release/libbpftime-agent.so"
           test -f "$SERVER_LIB" && test -f "$AGENT_LIB"
           LOG="$ROOT/openeuler_runtime_malloc.log"
           :> "$LOG"
@@ -296,8 +272,8 @@ jobs:
           BPFTIME_LOG_OUTPUT: console
         run: |
           set -eu
-          SERVER="$PWD/build/syscall-server/libbpftime-syscall-server.so"
-          HELPER="$PWD/build/syscall-server/bpftime-runtime-options-test-helper"
+          SERVER="$PWD/target/release/libbpftime-syscall-server.so"
+          HELPER="$PWD/target/release/bpftime-runtime-options-test-helper"
 
           if BPFTIME_RUN_WITH_KERNEL=true \
              LD_PRELOAD="$SERVER" \
@@ -313,7 +289,7 @@ jobs:
 
       - name: Generate coverage
         if: matrix.container != 'openeuler-2403sp2'
-        run: bash cmake/coverage.sh build target/debug
+        run: bash .github/script/coverage.sh build target/debug
       - uses: actions/upload-artifact@v4
         if: matrix.container != 'openeuler-2403sp2'
         with:

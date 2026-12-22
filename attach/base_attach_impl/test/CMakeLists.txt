@@ -1,1 +1,0 @@
-attach_runtime_test(bpftime_tailcall_tests bpftime_attach_base tailcall)

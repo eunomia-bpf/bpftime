@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MIT
+#[path = "../tools/build/cuda.rs"]
+mod cuda;
+#[path = "../tools/build/output.rs"]
+mod output;
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    cuda::link();
+    output::library("bpftime-syscall-server");
+    println!("cargo:rustc-link-arg-cdylib=-Wl,--wrap=isatty");
     println!("cargo:rustc-check-cfg=cfg(native_tests)");
     println!("cargo:rerun-if-env-changed=BPFTIME_TEST_RSP");
     if let Ok(path) = env::var("BPFTIME_TEST_RSP") {
@@ -14,7 +21,7 @@ fn main() {
         "cargo:rustc-env=DEFAULT_LOGGER_OUTPUT_PATH={}",
         env::var("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default()
     );
-    let script = "../cmake/generate_syscall_id_table.sh";
+    let script = "generate_syscall_id_table.sh";
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-env-changed=CC");
     let table = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("syscalls");

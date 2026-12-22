@@ -28,17 +28,6 @@ else
 fi
 echo "hardware provenance must be supplied separately by the operator"
 
-cmake -S . -B "$build_dir" -G "Unix Makefiles" \
-    -DCMAKE_BUILD_TYPE="$build_type" \
-    -DBPFTIME_ENABLE_UNIT_TESTING=ON \
-    -DBPFTIME_ENABLE_FRIDA=OFF \
-    -DBPFTIME_ENABLE_TRAP_UPROBE=ON \
-    -DENABLE_EBPF_VERIFIER=OFF \
-    -DBPFTIME_LLVM_JIT=OFF \
-    -DBPFTIME_BUILD_WITH_LIBBPF=OFF
-
-cmake --build "$build_dir" \
-    --target bpftime_trap_uprobe_attach_tests \
-    -j"$(nproc)"
-
-ctest --test-dir "$build_dir" --no-tests=error --output-on-failure -R '^bpftime_trap_'
+flags=(--target-dir "$build_dir" --locked --offline)
+if [[ "$build_type" == Release ]]; then flags+=(--release); fi
+cargo test "${flags[@]}" -p bpftime_trap

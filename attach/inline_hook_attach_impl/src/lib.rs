@@ -4,7 +4,7 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 use bpftime_attach_common::{linux::symbol, Addr, Str};
 include!("../../common/callback.rs");
 mod inline_hook;

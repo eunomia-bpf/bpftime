@@ -5,18 +5,21 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 bpftime_kernel_user_map = { path = "../attach/kernel_user_map_impl", optional = true }
 bpftime_trap = { path = "../attach/trap_uprobe_attach_impl", optional = true, features = ["bpftime_attach_base"] }
-bpftime_inline_hook = { path = "../attach/inline_hook_attach_impl", optional = true }
 bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
-bpftime_runtime = { path = "../runtime" }
+bpftime_runtime = { path = "../runtime", features = ["std"] }
 bpftime_attach_base = { path = "../attach/base_attach_impl" }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bpftime_inline_hook"))'] }
+
 [features]
-cuda = []
+default = ["bpftime_frida"]
+cuda = ["bpftime_kernel_user_map"]
 rocm = []
 preload = []
 uprobes = ["preload", "bpftime_frida"]

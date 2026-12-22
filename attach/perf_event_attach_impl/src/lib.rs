@@ -28,4 +28,4 @@ mod linux {
         }
     }
 }
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;

@@ -21,12 +21,10 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "Makefile"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
@@ -41,12 +39,10 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "Makefile"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
@@ -90,7 +86,7 @@ jobs:
           wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 17
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            libelf1 libelf-dev zlib1g-dev libssl-dev make cmake git libboost-all-dev \
+            libelf1 libelf-dev zlib1g-dev libssl-dev make git libboost-all-dev \
             binutils-dev libyaml-cpp-dev ca-certificates clang llvm pkg-config llvm-dev
 
       - name: install additional dependencies for experiments
@@ -111,17 +107,20 @@ jobs:
       - name: build benchmarks
         env:
           PROBE_CHECK: ${{ inputs.probe_check || '0' }}
-        run: make benchmark BENCHMARK_PROBE_CHECK="$PROBE_CHECK"
+        run: |
+          LLVM_CONFIG=llvm-config-17 make install FEATURES=llvm-aot
+          make benchmark
+          make -C benchmark/syscall
 
       - name: run micro-benchmarks
         run: |
           # run micro-benchmarks
           python3 benchmark/uprobe/benchmark.py --iter 3
           # run remove to avoid conflict with the previous run
-          sudo build/tools/bpftimetool/bpftimetool remove
+          sudo target/release/bpftimetool remove
           # syscall/benchmark.py exits early unless it runs as root
           sudo python3 benchmark/syscall/benchmark.py
-          sudo build/tools/bpftimetool/bpftimetool remove
+          sudo target/release/bpftimetool remove
 
       # microsoft/bpf_performance times map and helper programs through
       # BPF_PROG_TEST_RUN. Its Linux suite runs once on the kernel and once
@@ -137,23 +136,22 @@ jobs:
           src="$RUNNER_TEMP/bpf_performance"
           git clone --filter=blob:none https://github.com/microsoft/bpf_performance "$src"
           git -C "$src" checkout --detach "$BPF_PERFORMANCE_COMMIT"
-          # Build the runner against the libbpf that bpftime builds.
-          inc="$RUNNER_TEMP/libbpf-include"
-          mkdir -p "$inc" "$RUNNER_TEMP/pkgconfig"
-          ln -sfn "$PWD/build/libbpf/bpf" "$inc/bpf"
-          printf '%s\n' "libdir=$PWD/build/libbpf" "includedir=$inc" \
-            'Name: libbpf' 'Description: BPF library' 'Version: 1.7.0' \
-            'Libs: -L${libdir} -lbpf' 'Cflags: -I${includedir}' \
-            > "$RUNNER_TEMP/pkgconfig/libbpf.pc"
-          PKG_CONFIG_PATH="$RUNNER_TEMP/pkgconfig" cmake -S "$src" -B "$src/build" \
-            -DCMAKE_BUILD_TYPE=Release
-          # clang -target bpf needs the multiarch asm/ headers and, through
-          # gnu/stubs.h, the 32-bit stubs from libc6-dev-i386.
-          C_INCLUDE_PATH="/usr/include/$(uname -m)-linux-gnu" \
-            cmake --build "$src/build" -j "$(nproc)"
+          bin="$src/build/bin"
+          inc="$PWD/benchmark/uprobe/.output"
+          mkdir -p "$bin"
+          c++ -std=c++20 -O2 -I"$inc" "$src"/runner/{runner,options}.cc \
+            "$inc/libbpf.a" -lyaml-cpp -lelf -lz -lpthread -o "$bin/bpf_performance_runner"
+          cp "$src/bpf/tests.yml" "$bin/"
+          export C_INCLUDE_PATH="/usr/include/$(uname -m)-linux-gnu"
+          # Read the pinned upstream test matrix without duplicating its cases here.
+          sed -n '/^set(test_cases/,/^)/s/^ *"\([^"]*\)".*/\1/p' "$src/bpf/CMakeLists.txt" |
+          while IFS=, read -r source name options; do
+            read -ra flags <<< "$options"
+            clang -g -O2 -target bpf -I"$inc" "${flags[@]}" -c "$src/bpf/$source.c" -o "$bin/$name.o"
+          done
           sudo python3 benchmark/bpf_performance/run.py --kernel \
             --bin-dir "$src/build/bin" \
-            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
+            --syscall-server target/release/libbpftime-syscall-server.so \
             --output "$RUNNER_TEMP/bpf_performance.csv" \
             --markdown benchmark/bpf_performance/results.md
 

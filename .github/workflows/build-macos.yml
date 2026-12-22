@@ -20,10 +20,9 @@ on:
       - "agent/**"
       - "attach/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
       - "example/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -37,10 +36,9 @@ on:
       - "agent/**"
       - "attach/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
       - "example/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -71,34 +69,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test closed-peer IPC
         working-directory: tools/cli
-        run: cargo test --locked --offline trace::tests::ipc_failures
+        run: make -C ../.. deps && cargo test --locked --offline trace::tests::ipc_failures
       - name: Install build dependencies
-        run: brew install cmake ninja boost
+        run: brew install ninja boost
 
-      - name: Configure (Darwin, uBPF JIT + Frida, no libbpf/LLVM/CUDA/verifier)
+      - name: Build and test Darwin components
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-            -DBPFTIME_LLVM_JIT=OFF \
-            -DBPFTIME_UBPF_JIT=ON \
-            -DBPFTIME_ENABLE_FRIDA=ON \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DBPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE=ON \
-            -DBPFTIME_BUILD_MACOS_EXAMPLE=ON \
-            -DBPFTIME_ENABLE_UNIT_TESTING=ON
-
-      # syscall-server still uses Linux-only headers and stays out; the agent
-      # dylib and the preload example now join the Darwin gate.
-      - name: Build runtime, examples, bpftimetool and Frida tests
-        run: |
-          cmake --build build --target \
-            bpftime_runtime_rs runtime_library macos_uprobe_demo bpftimetool bpftime-cli-cpp \
-            bpftime_frida_uprobe_attach_tests \
-            bpftime-agent macos_preload_driver macos_preload_victim
-
-      - name: Run examples and Frida uprobe tests
-        run: |
-          ctest --test-dir build \
-            -R '^(runtime_library_|macos_uprobe_demo_|macos_preload_constructor$|bpftime_frida_uprobe_attach_tests$)' \
-            --output-on-failure
+          make deps
+          cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple -p bpftime_frida -p bpftimetool -p bpftime_agent
+          cargo test --locked --offline -p bpftime_runtime -p bpftimetool
+          cargo test --locked --offline -p bpftime_frida --lib --test bpftime_frida_uprobe_attach_tests
+          make -C example/runtime_library test
+          make -C example/macos test

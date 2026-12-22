@@ -63,8 +63,13 @@ example/attach_implementation/benchmark/luajit_plugin/luajit-local/
 example/attach_implementation/benchmark/wasm-micro-runtime/
 
 build
+!/tools/build/
 target
 /.agents/skills/
 
 # Runtime BPF build output
 /runtime/test/bpf/.output/
+/example/runtime_library/runtime_library
+/benchmark/*-bench/*-bench
+/benchmark/trap-uprobe/trap-uprobe-bench
+/benchmark/simple-benchmark-with-embed-ebpf-calling

@@ -58,7 +58,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y build-essential cmake make python3 binutils-dev \
+          sudo apt-get install -y build-essential make python3 binutils-dev \
             libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
             clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
             bc bison flex dwarves xz-utils curl tar
@@ -66,8 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime syscall-server and agent
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBPFTIME_LLVM_JIT=NO
-          cmake --build build --target bpftime-syscall-server bpftime-agent
+          make release
       - name: Record runner kernel release
         id: host-kernel
         run: echo "rel=$(uname -r)" >> "$GITHUB_OUTPUT"
@@ -150,8 +149,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
-            --syscall-server build/syscall-server/libbpftime-syscall-server.so \
-            --agent build/agent/libbpftime-agent.so \
+            --syscall-server target/release/libbpftime-syscall-server.so \
+            --agent target/release/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()
         uses: actions/upload-artifact@v4

@@ -13,7 +13,7 @@ endif()
 
 include(luthier.cmake)
 if(BPFTIME_BUILD_LUTHIER_EXAMPLES)
-    add_subdirectory("${repo}/example/rocm-luthier" luthier-examples)
+    add_subdirectory(fixtures luthier-examples)
 endif()
 if(NOT BPFTIME_ENABLE_ROCM_ATTACH)
     return()
@@ -24,7 +24,6 @@ if(standalone)
     set(SPDLOG_NO_THREAD_ID ON)
     set(SPDLOG_INCLUDE "${repo}/third_party/spdlog/include")
     add_subdirectory("${repo}/third_party/spdlog" spdlog EXCLUDE_FROM_ALL)
-    include("${repo}/cmake/Rust.cmake")
 else()
     list(APPEND attach_register bpftime_rocm_register)
     set(attach_register ${attach_register} PARENT_SCOPE)
@@ -34,7 +33,29 @@ else()
     set(attach_callback profiler PARENT_SCOPE)
 endif()
 
-add_llvmbpf_compiler()
+set(llvmbpf_dir ${repo}/vm/llvm-jit)
+file(GLOB_RECURSE llvmbpf_sources CONFIGURE_DEPENDS
+  ${llvmbpf_dir}/compiler/*.rs ${llvmbpf_dir}/compiler/*.toml)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+set(dir ${CMAKE_CURRENT_BINARY_DIR}/compiler)
+set(obj ${dir}/compiler.o)
+# Keep the compiler's standard library private when a consumer also links Rust.
+add_custom_command(OUTPUT ${obj}
+  COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO_EXECUTABLE} rustc --manifest-path ${llvmbpf_dir}/compiler/Cargo.toml
+    --locked --offline --release --crate-type staticlib --target-dir ${dir}
+  COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,--gc-sections
+    -Wl,-u,llvmbpf_emit_with_options,-u,llvmbpf_compiler_free -o ${obj}
+    ${dir}/release/libllvmbpf_compiler.a
+  # A partial link concatenates embedded bitcode into an invalid module.
+  COMMAND ${CMAKE_OBJCOPY} --remove-section=.llvmbc --remove-section=.llvmcmd
+    --keep-global-symbol=llvmbpf_emit_with_options
+    --keep-global-symbol=llvmbpf_compiler_free ${obj}
+  DEPENDS ${llvmbpf_sources} ${llvmbpf_dir}/Cargo.toml ${llvmbpf_dir}/Cargo.lock
+  VERBATIM)
+add_library(llvmbpf_compiler STATIC ${obj})
+set_target_properties(llvmbpf_compiler PROPERTIES LINKER_LANGUAGE C)
+target_include_directories(llvmbpf_compiler INTERFACE ${llvmbpf_dir}/include)
 
 # Luthier is built by ExternalProject because its compiler plugins and HIP
 # sources require ROCm's compiler. Its LLVM libraries are the same imported

@@ -14,9 +14,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -32,9 +32,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -69,7 +69,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update -y
-          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git cmake gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests curl ca-certificates
+          apt-get install -y lcov libzstd-dev libboost-all-dev gpg nginx libelf-dev git gcc g++ make clang llvm-15 libpcre2-dev automake python3 python3-pip python3-requests curl ca-certificates
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
@@ -84,8 +84,8 @@ jobs:
           variant: debian12
       - name: Build
         run: |
-          cmake -DCMAKE_BUILD_TYPE:STRING=Release -DBUILD_ATTACH_IMPL_EXAMPLE=YES -DBPFTIME_LLVM_JIT=YES -DLLVM_DIR=/usr/lib/llvm-15/cmake -B build -S .
-          cmake --build build --config Release --target attach_impl_example_nginx -j$(nproc)
+          make release
+          make -C example/attach_implementation nginx
       - name: Display version of nginx
         run: |
           nginx -v

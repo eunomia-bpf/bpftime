@@ -177,30 +177,13 @@ descriptors through `/dev/fd` on macOS and `/proc/self/fd` on Linux.
 
 ## Quick start on macOS
 
-Prerequisites (Apple Silicon, macOS 11 or newer — tested on macOS 26.x with
-SIP enabled):
+From the repository root, prepare the dependencies and build the release archives.
 
 ```sh
-brew install cmake ninja
 git submodule update --init --recursive
-```
-
-Configure and build. The Frida macOS ARM64 devkit is downloaded automatically
-and checksum-verified by the build system:
-
-```sh
-cmake -S . -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-  -DBPFTIME_LLVM_JIT=OFF \
-  -DBPFTIME_UBPF_JIT=ON \
-  -DBPFTIME_ENABLE_FRIDA=ON \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-  -DBPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE=ON \
-  -DBPFTIME_BUILD_MACOS_EXAMPLE=ON \
-  -DBPFTIME_ENABLE_UNIT_TESTING=ON \
-  -DENABLE_EBPF_VERIFIER=OFF
-
-cmake --build build-macos --target macos_uprobe_demo
+make deps
+cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple -p bpftime_frida -p bpftime_agent
+make -C example/macos macos_uprobe_demo
 ```
 
 Run it directly (no `sudo`):
@@ -209,8 +192,8 @@ Illustrative output (the absolute module path and symbol offset vary with
 the build layout and toolchain):
 
 ```sh
-$ ./build-macos/example/macos/macos_uprobe_demo jit
-target module=/.../build-macos/example/macos/libbpftime_macos_demo_target.dylib symbol_offset=0xf76c mode=jit
+$ ./example/macos/macos_uprobe_demo jit
+target module=/.../example/macos/libbpftime_macos_demo_target.dylib symbol_offset=0xf76c mode=jit
 calls=100 arg_sum=5050 ret_sum=50800
 macos_uprobe_demo jit: PASSED (attach, exact maps, detach, cleanup)
 ```
@@ -219,21 +202,16 @@ macos_uprobe_demo jit: PASSED (attach, exact maps, detach, cleanup)
 `i*10+3` over the same range. The first argument selects `interpreter` or
 `jit` (default `jit`); the optional second argument sets the iteration count.
 
-Run the full gate through CTest — the same command the CI workflow uses:
+Run the attach and backtrace suite and both examples.
 
 ```sh
-ctest --test-dir build-macos \
-  -R '^(runtime_library_|macos_uprobe_demo_|bpftime_frida_uprobe_attach_tests$)' \
-  --output-on-failure
+cargo test --locked --offline -p bpftime_frida --test bpftime_frida_uprobe_attach_tests
+make -C example/runtime_library test
+make -C example/macos test
 ```
 
-Expected result on Apple Silicon: all suites pass, including the 17-case
-Frida uprobe attach suite (1067 assertions) and both `macos_uprobe_demo`
-modes.
-
-The identical CMake configuration and CTest command work on Linux x86-64 and
-aarch64, where the target is a `.so` and the bytecode uses the x86-64 or
-arm64 `pt_regs` offsets automatically.
+Both examples exercise the interpreter and JIT on macOS and Linux. On macOS
+the preload constructor check also verifies all 100 calls in a child process.
 
 ## File layout
 
@@ -241,7 +219,7 @@ arm64 `pt_regs` offsets automatically.
 | --- | --- |
 | `target.cpp` | The traced function, built as a standalone shared library; `noinline` and default-visible so the symbol always exists |
 | `main.cpp` | SHM/RAII session, map and eBPF program creation, `dladdr` resolution, uprobe/uretprobe attach, exact-value verification, dynamic detach and leak checks |
-| `CMakeLists.txt` | Shared-library + executable targets, uBPF object retention, build-tree rpath, two CTest registrations |
+| `Makefile` | Shared library, demo modes and macOS preload constructor test |
 
 ## Capabilities, SIP boundary and roadmap
 
@@ -251,9 +229,9 @@ arm64 `pt_regs` offsets automatically.
   with deterministic create/destroy semantics.
 - uBPF **interpreter and JIT** on ARM64 (Apple Silicon) and x86-64.
 - Frida-gum `uprobe`, `uretprobe`, `uprobe override` and `ureplace`, covered
-  by an in-tree 17-case test suite.
+  by the attach integration suite.
 - `bpftimetool`, the direct `runtime_library` embedding example and this
-  cross-platform dynamic uprobe demo, all verified by CTest on macOS and Linux.
+  cross-platform dynamic uprobe demo.
 
 ### SIP boundary
 
@@ -270,9 +248,6 @@ in-house build of a third-party component.
 
 Directional next steps, not current capabilities:
 
-- **`libbpftime-agent.dylib` injection**: package the runtime for
-  `DYLD_INSERT_LIBRARIES`, mirroring the Linux `LD_PRELOAD` agent so
-  unmodified applications can be traced without relinking.
 - **Mach-O USDT activation**: resolve User Statically Defined Trace probes in
   `__DATA,__dof` sections, the Mach-O counterpart of ELF USDT notes.
 - **Tooling parity**: run bpftrace-style scripts and libbpf-tools workloads

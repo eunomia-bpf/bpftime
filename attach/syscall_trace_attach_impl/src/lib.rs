@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 #![cfg(target_os = "linux")]
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 use bpftime_attach_common::{Addr, Str};
 include!("../../common/callback.rs");
 pub mod syscall_ffi;

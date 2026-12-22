@@ -10,15 +10,19 @@ This directory contains **host-side** microbenchmarks for bpftime CUDA-backed ma
 
 ## Build
 
-Set `GPU_LDLIBS` to the link flags for the GPU map backend and its
-dependencies. Set `BPFTIME_BUILD_DIR` to that runtime's build directory
-(default `build`). With the CUDA headers on the include path, run
-`make -C benchmark gpu-host` from the repository root.
+Build the CUDA runtime first. Link the benchmarks to the same library that
+owns the GPU map hooks and descriptor table. From the repository root, run
 
-## Binaries
+```bash
+export BPFTIME_CUDA_ROOT=/usr/local/cuda
+export BPFTIME_BUILD_DIR="$PWD/target"
+make cuda
+make -C benchmark gpu-host GPU_LDLIBS="$PWD/target/release/libbpftime_agent.so" \
+  CXXFLAGS="-I$BPFTIME_CUDA_ROOT/include" LDFLAGS="-L$BPFTIME_CUDA_ROOT/lib64"
+```
 
-- `build/benchmark/gpu/host/gpu_array_map_host_perf`
-- `build/benchmark/gpu/host/gpu_per_thread_array_map_host_perf`
+The Makefile places both binaries in `$(BPFTIME_BUILD_DIR)/benchmark/gpu/host`.
+It defaults to the repository's `build` directory if the variable is unset.
 
 ## gpu_array_map_host_perf
 
@@ -26,12 +30,12 @@ Benchmarks `BPF_MAP_TYPE_GPU_ARRAY_MAP` (per-key bytes = `value_size`).
 
 ```bash
 # baseline (cuMemcpyDtoH)
-./build/benchmark/gpu/host/gpu_array_map_host_perf \
+"$BPFTIME_BUILD_DIR/benchmark/gpu/host/gpu_array_map_host_perf" \
   --iters 50000 --max-entries 1024 --value-size 8 \
   --gdrcopy 0
 
 # enable GDRCopy (hybrid policy)
-./build/benchmark/gpu/host/gpu_array_map_host_perf \
+"$BPFTIME_BUILD_DIR/benchmark/gpu/host/gpu_array_map_host_perf" \
   --iters 50000 --max-entries 1024 --value-size 8 \
   --gdrcopy 1 --gdrcopy-max-per-key-bytes 4096
 ```
@@ -42,12 +46,12 @@ Benchmarks `BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP` (per-key bytes = `value_size * thre
 
 ```bash
 # baseline (cuMemcpyDtoH)
-./build/benchmark/gpu/host/gpu_per_thread_array_map_host_perf \
+"$BPFTIME_BUILD_DIR/benchmark/gpu/host/gpu_per_thread_array_map_host_perf" \
   --iters 50000 --max-entries 1024 --value-size 8 --thread-count 32 \
   --gdrcopy 0
 
 # enable GDRCopy (hybrid policy)
-./build/benchmark/gpu/host/gpu_per_thread_array_map_host_perf \
+"$BPFTIME_BUILD_DIR/benchmark/gpu/host/gpu_per_thread_array_map_host_perf" \
   --iters 50000 --max-entries 1024 --value-size 8 --thread-count 32 \
   --gdrcopy 1 --gdrcopy-max-per-key-bytes 4096
 ```
@@ -82,7 +86,7 @@ The repository now includes a reproducible measurement script:
 
 ```bash
 python3 benchmark/gpu/host/measure_gpu_array_vs_per_thread_overhead.py \
-  --build-dir build \
+  --build-dir "$BPFTIME_BUILD_DIR" \
   --output benchmark/gpu/host/gpu_array_vs_per_thread_overhead_rtx5090.md
 ```
 

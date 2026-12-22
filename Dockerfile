@@ -2,29 +2,13 @@ FROM ubuntu:24.04
 WORKDIR /bpftime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libelf1 libelf-dev libssl-dev zlib1g-dev make cmake git libboost1.74-all-dev \
-        binutils-dev libyaml-cpp-dev gcc g++ ca-certificates curl \
-        clang-16 llvm-16 llvm-16-dev
-
-# Panic-free no_std Rust runtime core (zero external crates, offline build).
+        build-essential git ca-certificates curl xz-utils pkg-config \
+        libelf-dev zlib1g-dev libboost-dev clang llvm python3
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
         sh -s -- -y --profile minimal --default-toolchain stable
-ENV PATH="/root/.cargo/bin:${PATH}"
+ENV PATH="/root/.cargo/bin:/root/.bpftime:${PATH}"
 
 COPY . .
-
-RUN git submodule update --init --recursive
-
-ENV LLVM_DIR=/usr/lib/llvm-16/lib/cmake/llvm
-ENV PATH="${PATH}:/usr/lib/llvm-16/bin"
-
-RUN rm -rf build && mkdir build && cmake -Bbuild \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DCMAKE_C_COMPILER=/usr/lib/llvm-16/bin/clang \
-    -DCMAKE_CXX_COMPILER=/usr/lib/llvm-16/bin/clang++ \
-    -DLLVM_CONFIG=/usr/lib/llvm-16/bin/llvm-config \
-    -DLLVM_DIR=/usr/lib/llvm-16/lib/cmake/llvm
-
-RUN cd build && make -j$(nproc)
-RUN cd build && make install
-ENV PATH="${PATH}:/root/.bpftime/"
+RUN git submodule update --init --recursive && make deps
+RUN cargo build --workspace --release --locked --offline && make install
+RUN cargo test --workspace --locked --offline && make -C example/runtime_library test

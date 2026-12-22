@@ -12,9 +12,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -28,9 +28,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -99,27 +99,16 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      - name: Build for frida uprobe attach tests
+      - name: Build and exercise attach implementations
         run: |
           mkdir -p build/profraw
-          echo "LLVM_PROFILE_FILE=$PWD/build/profraw/%b-%p-%m.profraw" >> "$GITHUB_ENV"
-          cmake -DCMAKE_BUILD_TYPE:STRING=Debug -DTEST_LCOV=ON -B build -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          cmake --build build --config Debug --target bpftime_frida_uprobe_attach_tests -j$(nproc)
-      - name: Run frida uprobe attach tests
-        run: |
-          ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests  "~Test with backtrace"
-      - name: Build syscall trace uprobe attach tests
-        run: |
-          # A separate build tree keeps the frida build (and its ccache hits)
-          # intact instead of deleting the build directory.
-          cmake -DTEST_LCOV=ON -DBPFTIME_ENABLE_UNIT_TESTING=ON -B build-syscall -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          cmake --build build-syscall --config Debug --target bpftime_syscall_trace_attach_tests -j$(nproc)
-
-      - name: Run syscall trace uprobe attach tests
-        run: |
-          ctest --test-dir build-syscall --no-tests=error --output-on-failure -R '^bpftime_syscall_trace_attach_tests$'
+          export LLVM_PROFILE_FILE="$PWD/build/profraw/%b-%p-%m.profraw"
+          export RUSTFLAGS="-C instrument-coverage"
+          make build
+          cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_base
+          cargo test --locked --offline -p bpftime_agent --features uprobes --test preload -- --test-threads=1
       - name: Generate coverage
-        run: bash cmake/coverage.sh build build-syscall
+        run: bash .github/script/coverage.sh build target/debug
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-attach-${{matrix.container}}

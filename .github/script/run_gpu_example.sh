@@ -5,22 +5,22 @@
 # run_gpu_examples.py for each example from the repository root, with
 # GPU_EXAMPLE_NAME, GPU_EXAMPLE_PATH, GPU_EXAMPLE_EXECUTABLE,
 # GPU_EXAMPLE_VICTIM, GPU_EXAMPLE_EXPECTED and GPU_EXAMPLE_MODE set and
-# bpftime built in build/. Writes server.log, client.log and tool.log in
+# bpftime built in target/release/. Writes server.log, client.log and tool.log in
 # the repository root.
 set -euo pipefail
 ROOT_DIR=$(pwd)
 EXAMPLE_DIR="$ROOT_DIR/example/gpu/${GPU_EXAMPLE_PATH}"
-BUILD_DIR="$ROOT_DIR/build"
-SERVER_SO="$BUILD_DIR/syscall-server/libbpftime-syscall-server.so"
-AGENT_SO="$BUILD_DIR/agent/libbpftime-agent.so"
+BUILD_DIR="$ROOT_DIR/target/release"
+SERVER_SO="$BUILD_DIR/libbpftime-syscall-server.so"
+AGENT_SO="$BUILD_DIR/libbpftime-agent.so"
 EXE_REL="${GPU_EXAMPLE_EXECUTABLE}"
 VICTIM_REL="${GPU_EXAMPLE_VICTIM}"
 EXPECTED="${GPU_EXAMPLE_EXPECTED}"
 EXAMPLE_NAME="${GPU_EXAMPLE_NAME}"
 EXAMPLE_MODE="${GPU_EXAMPLE_MODE}"
 CLIENT_TIMEOUT=30
-BPFTIME_CLI="$BUILD_DIR/tools/cli/bpftime"
-BPFTIMETOOL="$BUILD_DIR/tools/bpftimetool/bpftimetool"
+BPFTIME_CLI="$BUILD_DIR/bpftime"
+BPFTIMETOOL="$BUILD_DIR/bpftimetool"
 export SPDLOG_LEVEL=info
 export BPFTIME_LOG_LEVEL=INFO
 export CUDA_LAUNCH_BLOCKING=0
@@ -34,13 +34,10 @@ case "$EXAMPLE_NAME" in
   kernel_trace) GPU_THREAD_COUNT=4096 ;;       # kernel_trace vec_add launches 32*128=4096 threads
 esac
 export BPFTIME_MAP_GPU_THREAD_COUNT="$GPU_THREAD_COUNT"
-export LD_LIBRARY_PATH="$ROOT_DIR/build/attach/text_segment_transformer:${LD_LIBRARY_PATH:-}"
-# The PTX pass/compiler libraries are baked into ptx_pass_config.h with
-# the build runner's absolute workspace path, which does not exist on
-# the containerized test runners. Point both loaders at the artifacts
-# extracted under this job's workspace instead.
-export BPFTIME_PTXPASS_LIBRARIES="$BUILD_DIR/attach/nv_attach_impl/pass/ptxpass_kprobe_entry/libptxpass_kprobe_entry.so:$BUILD_DIR/attach/nv_attach_impl/pass/ptxpass_kretprobe/libptxpass_kretprobe.so:$BUILD_DIR/attach/nv_attach_impl/pass/ptxpass_kprobe_memcapture/libptxpass_kprobe_memcapture.so"
-export BPFTIME_PTX_COMPILER_LIB="$BUILD_DIR/attach/nv_attach_impl/ptx_compiler/libnv_attach_impl_ptx_compiler.so"
+export LD_LIBRARY_PATH="$BUILD_DIR:${LD_LIBRARY_PATH:-}"
+# Resolve the bundled passes relative to this checkout.
+export BPFTIME_PTXPASS_LIBRARIES="$BUILD_DIR/libptxpass_kprobe_entry.so:$BUILD_DIR/libptxpass_kretprobe.so:$BUILD_DIR/libptxpass_kprobe_memcapture.so"
+export BPFTIME_PTX_COMPILER_LIB="$BUILD_DIR/libnv_attach_impl_ptx_compiler.so"
 df -h /dev/shm || true
 # Best-effort cleanup in case a previous job was interrupted.
 # Note: `pkill -f` matches argv only (not environment variables),
@@ -123,8 +120,8 @@ if [ "$EXAMPLE_MODE" = "direct-run" ]; then
 elif [ "$EXAMPLE_MODE" = "dynamic-attach" ]; then
   if [ ! -x "$BPFTIME_CLI" ]; then
     echo "bpftime CLI not found at $BPFTIME_CLI"
-    echo "--- build/tools/cli (ls) ---"
-    ls -la "$BUILD_DIR/tools/cli" || true
+    echo "--- target/release (ls) ---"
+    ls -la "$BUILD_DIR" || true
     exit 1
   fi
   pushd "$EXAMPLE_DIR" >/dev/null

@@ -213,9 +213,9 @@ verification disabled, invalid non-null destinations can still fault the host
 
 ## Build and validation
 
-CMake integrates the Rust static library and generated header. From the
-repository root, `make build` builds the project and `make unit-test-runtime`
-runs Rust tests in `runtime/src/tests/` and native integration tests in `syscall-server/test/`.
+From the repository root, `make release` produces `target/release/libbpftime_runtime.a`
+and the generated header in `target/release/include`. Run `cargo test --locked --offline -p bpftime_runtime`
+for the Rust tests and `bash syscall-server/test/runtime.sh` for native integration tests.
 Attach and tail-call suites live under `attach/`. Fuzz harnesses live in `tools/fuzz/`.
 Prefer upstream kernel BPF selftests for general BPF semantics, and focused
 local tests for SHM layout, dead-owner recovery, fork behavior and host safety.

@@ -1,41 +1,19 @@
-# Example program
+# Shared memory import and export
 
-This is a sample program showcasing the use of libbpftime.
+Build the runtime and JSON archives from the repository root, then run the example.
 
-I am using headers from runtime and I am linking `libbpftime.a` which is installed in `~/.bpftime`
-
-## Prerequisites
-
-following command should have been run, so that `libbpftime.a` exists in `~/.bpftime` directory
-
-```shell
-cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=Release \
-           -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO -DBPFTIME_BUILD_STATIC_LIB=ON
-cmake --build build --config Release --target install
+```sh
+make release
+cd example/libbpftime_example
+make shm_example
+./shm_example
+cat example_shm.json
 ```
 
-## Build
-
-- Makefile
-
-You can make examples using makefile:
-
-> Using make to run examples is preferred
-
-run `make` and you will see the following output
-
-```shell
-Available targets:
- shm_example          build shared memory example
- clean                clean the build
-```
-
-command to execute the code:
-when not using llvm-jit
-
-```shell
-g++ -o example main.cpp -I../../build/runtime/generated -I../../runtime/include -I../../vm/compat/include/ -I../../third_party/spdlog/include -I../../vm/vm-core/include -L~/.bpftime -lbpftime -lrt -lbpf
-```
+The example reads `ebpf.json`, exports the program definition to
+`example_shm.json` and removes its shared memory segment. The output should
+contain the same instructions under descriptor 3. Run `make clean` to remove
+the executable and exported file.
 
 For a complete direct map/program/load/attach/read/detach/release lifecycle,
 see [runtime_library](../runtime_library/README.md).

@@ -1,15 +1,15 @@
 [package]
 name = "bpftime_inline_hook"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2021"
+publish = false
 autotests = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime" }
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
 bpftime_attach_common = { path = "../common" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
@@ -17,3 +17,26 @@ verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
 
 [features]
 native-tests = []
+bpftime_inline_hook = []
+
+# Compile the same entry point with the backend and runtime in one link.
+[[example]]
+name = "bpftime_agent"
+path = "../../agent/src/lib.rs"
+crate-type = ["cdylib"]
+required-features = ["bpftime_inline_hook"]
+
+[dev-dependencies]
+bpftime_attach_base = { path = "../base_attach_impl" }
+bpftime_syscall_trace = { path = "../syscall_trace_attach_impl" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bpftime_frida", "bpftime_trap", "bpftime_kernel_user_map", "cuda", "rocm"))'] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

@@ -37,18 +37,20 @@ Do not add a new shared object under `attach/` without explicit user approval.
 
 ## Optional Linux inline probes
 
-The workspace resolves the local `verihook` crate even when inline probes
-are disabled. Initialize its submodule before any offline workspace build.
-To enable inline probes on Linux x86-64 or AArch64, use a fresh build directory.
+The default build needs neither the inline hook submodule nor the LLVM
+compiler. To build inline probes without Frida on Linux x86-64 or AArch64,
+run these commands from the repository root.
 
 ```sh
 git submodule update --init third_party/bpftime-inline-hook
-cmake -S . -B build-inline -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF
+make inline-hook PROFILE=release
 ```
 
+The preload library is written to `target/inline-hook/release/libbpftime-agent.so`.
+Omit `PROFILE=release` for the debug build in `target/inline-hook/debug`.
 The inline backend links the pinned `no_std` crate directly.
 Inline probes use the same uBPF host VM as the default build.
-`BPFTIME_LLVM_JIT` controls server-side compilation.
+For optional server-side compilation, see the [AOT build](../vm/README.md#build).
 
 Use preload at process startup. This build supports `load`, `start` and
 resident refresh. Remote injection, the static executable loader and the
@@ -76,7 +78,7 @@ eight-byte instruction and AArch64 needs a NOP or direct branch. Only set
 page are excluded during patching, including later attachments. This permits
 retrying an unsupported live window with `IH_QUIESCENT`. For example, run
 the existing malloc loader, then start its single-threaded client with
-`BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=build-inline/agent/libbpftime-agent.so example/malloc/victim`.
+`BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=$PWD/target/inline-hook/release/libbpftime-agent.so example/malloc/victim`.
 Never infer quiescence from a failed live patch.
 
 Adding a link to an active site publishes it without waiting for readers.

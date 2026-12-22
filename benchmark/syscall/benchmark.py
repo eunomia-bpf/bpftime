@@ -14,9 +14,9 @@ from datetime import datetime
 NUM_RUNS = 10
 VICTIM_PATH = "benchmark/syscall/victim"
 SYSCALL_BPF_PATH = "benchmark/syscall/syscall"
-AGENT_PATH = "build/agent/libbpftime-agent.so"
-AGENT_TRANSFORMER_PATH = "build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
-SYSCALL_SERVER_PATH = "build/syscall-server/libbpftime-syscall-server.so"
+AGENT_PATH = "target/release/libbpftime-agent.so"
+AGENT_TRANSFORMER_PATH = "target/release/libbpftime-agent-transformer.so"
+SYSCALL_SERVER_PATH = "target/release/libbpftime-syscall-server.so"
 BPFTIME_PATH = os.path.expanduser("~/.bpftime/bpftime")
 
 # Result storage

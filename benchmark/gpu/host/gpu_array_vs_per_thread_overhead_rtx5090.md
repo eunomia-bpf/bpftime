@@ -34,23 +34,18 @@ This comparison does not directly isolate the runtime path named `shared_array_m
 
 ## Reproduction
 
-Build the benchmarks:
+Set up the CUDA backend and `GPU_LDLIBS` as described in the
+[host benchmark instructions](README.md#build).
 
 ```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda \
-  -DBPFTIME_ENABLE_GDRCOPY=ON
-
-cmake --build build -j --target gpu_array_map_host_perf gpu_per_thread_array_map_host_perf
+export BPFTIME_BUILD_DIR="$PWD/target"
+make -C benchmark gpu-host
 ```
 
 Generate this report:
 
 ```bash
 python3 benchmark/gpu/host/measure_gpu_array_vs_per_thread_overhead.py \
-  --build-dir build \
+  --build-dir "$BPFTIME_BUILD_DIR" \
   --output benchmark/gpu/host/gpu_array_vs_per_thread_overhead_rtx5090.md
 ```
-
