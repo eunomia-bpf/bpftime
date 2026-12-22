@@ -13,8 +13,20 @@ list(APPEND PTX_PASS_EXECUTABLE $<TARGET_FILE:ptxpass_kprobe_memcapture>)
 message("PTX_PASS_EXECUTABLE=${PTX_PASS_EXECUTABLE}")
 
 
-# Independent PTX compiler
-add_subdirectory(ptx_compiler)
+# Keep Rust internals local when several static libraries include std.
+# Drop embedded bitcode before archiving the native relocatable object.
+attach_object(nv_attach_rs nv_symbols_new .)
+add_custom_command(OUTPUT ${obj} APPEND COMMAND ${CMAKE_OBJCOPY}
+    --remove-section=.llvmbc --remove-section=.llvmcmd
+    --wildcard --keep-global-symbol=DW.ref.* --keep-global-symbol=nv_* ${obj})
+add_library(nv_attach_impl_ptx_compiler SHARED ${obj})
+set_target_properties(nv_attach_impl_ptx_compiler PROPERTIES LINKER_LANGUAGE CXX
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/ptx_compiler)
+# Keep the compiler plugin independent from the runtime and CUDA driver.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/compiler.map" CONTENT
+    "{ global: nv_attach_impl_*; local: *; };\n")
+target_link_options(nv_attach_impl_ptx_compiler PRIVATE
+    "LINKER:--gc-sections,--version-script=${CMAKE_CURRENT_BINARY_DIR}/compiler.map,-z,defs")
 
 list(APPEND PTX_COMPILER_SHARED_LIB $<TARGET_FILE:nv_attach_impl_ptx_compiler>)
 
@@ -24,22 +36,18 @@ message("PTX_COMPILER_SHARED_LIB=${PTX_COMPILER_SHARED_LIB}")
 set(NV_GPU_TUS
     bpf_attach_ctx_cuda.cpp
     gpu_map_ops.cpp
-    bpf_map/nv_gpu_gdrcopy.cpp
-    bpf_map/nv_gpu_array_map.cpp
-    bpf_map/nv_gpu_ringbuf_map.cpp
-    bpf_map/nv_gpu_shared_hash_map.cpp
     gpu_kernel_shared/array_map_kernel_gpu.cpp
 )
 
 add_library(
     bpftime_nv_attach_impl STATIC
+    ${obj}
     nv_attach_impl.cpp
     nv_attach_private_data.cpp
     nv_attach_impl_frida_setup.cpp
     nv_attach_impl_patcher.cpp
     nv_attach_utils.cpp
     nv_attach_fatbin_record.cpp
-    nv_elf_introspect.cpp
     ${NV_GPU_TUS}
 )
 set_source_files_properties(${NV_GPU_TUS} PROPERTIES COMPILE_OPTIONS
@@ -64,6 +72,7 @@ add_dependencies(
 )
 set(NV_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_cuda()
+target_link_libraries(nv_attach_impl_ptx_compiler PRIVATE ${NVPTXCOMPILER_LIB})
 
 target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR}/third_party PUBLIC ${CMAKE_SOURCE_DIR}/runtime/ ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src ${CMAKE_SOURCE_DIR}/vm/vm-core/include ${BASE_ATTACH_IMPL_INCLUDE} ${NV_ATTACH_IMPL_INCLUDE} ${CUDA_INCLUDE_PATH} ${FRIDA_GUM_INSTALL_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/llvm-jit/include ${CMAKE_CURRENT_SOURCE_DIR}/pass/ptxpass_core/include)
 

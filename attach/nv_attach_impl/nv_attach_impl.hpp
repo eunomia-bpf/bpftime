@@ -24,7 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include "nv_attach_fatbin_record.hpp"
-#include "nv_elf_introspect.hpp"
+#include "nv_bridge.hpp"
 #include <tuple>
 #include <variant>
 #include <vector>
@@ -187,11 +187,8 @@ class nv_attach_impl final : public base_attach_impl {
 	std::optional<std::vector<MapBasicInfo>> map_basic_info;
 	void *ptx_compiler_dl_handle = nullptr;
 	nv_attach_impl_ptx_compiler_handler ptx_compiler;
-	/// SHA256 of ELF -> PTX module
-	std::shared_ptr<std::map<std::string, std::shared_ptr<ptx_in_module>>>
-		module_pool;
-	/// SHA256 of PTX -> ELF
-	std::shared_ptr<std::map<std::string, std::vector<uint8_t>>> ptx_pool;
+	std::map<std::string, module_ptr> module_pool;
+	std::map<std::string, std::vector<uint8_t>> ptx_pool;
 
 	// Original function pointers for Frida replace hooks (trampolines)
 	// They are set by gum_interceptor_replace(...) and must be used to call
@@ -246,7 +243,8 @@ class nv_attach_impl final : public base_attach_impl {
 			std::once_flag host_symbol_cache_once;
 	// Absolute address sorted list of host function symbols across loaded
 	// modules (best-effort).
-	std::vector<elf_introspect::symbol_range> host_symbol_ranges;
+	std::unique_ptr<nv_symbols, decltype(&nv_symbols_free)> host_symbols{
+		nullptr, nv_symbols_free };
 
 		mutable std::mutex patched_global_cache_mutex;
 		std::unordered_map<std::string, std::pair<CUdeviceptr, size_t>>

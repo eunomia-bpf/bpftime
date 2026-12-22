@@ -8,6 +8,8 @@
 #include <spdlog/spdlog.h>
 struct nv_attach_impl_ptx_compiler;
 
+// Direct calls are internal. Only the separately loaded plugin exports this ABI.
+#pragma GCC visibility push(hidden)
 extern "C" {
 nv_attach_impl_ptx_compiler *nv_attach_impl_create_compiler();
 void nv_attach_impl_destroy_compiler(nv_attach_impl_ptx_compiler *);
@@ -21,6 +23,7 @@ const char *nv_attach_impl_get_info_log(nv_attach_impl_ptx_compiler *);
 int nv_attach_impl_get_compiled_program(nv_attach_impl_ptx_compiler *,
 					uint8_t **, size_t *);
 }
+#pragma GCC visibility pop
 
 namespace bpftime
 {
@@ -58,6 +61,12 @@ load_nv_attach_impl_ptx_compiler(const char *path, void *&dl_handle)
 	result.get_compiled_program =
 		(decltype(result.get_compiled_program))dlsym(
 			handle, "nv_attach_impl_get_compiled_program");
+	if (!result.compile || !result.create || !result.destroy ||
+	    !result.get_error_log || !result.get_info_log ||
+	    !result.get_compiled_program) {
+		dlclose(handle);
+		return {};
+	}
 	dl_handle = handle;
 	return result;
 }

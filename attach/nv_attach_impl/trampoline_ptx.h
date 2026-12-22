@@ -1375,7 +1375,8 @@ $L__BB8_5:
 	cvt.s64.s32 	%rd42, %r29;
 	add.s64 	%rd3, %rd42, 8;
 	mul.lo.s64 	%rd43, %rd3, %rd2;
-	add.s64 	%rd44, %rd43, 24;
+	add.s64 	%rd44, %rd43, 31;
+	and.b64  	%rd44, %rd44, -8;
 	mul.lo.s64 	%rd45, %rd44, %rd1;
 	ld.const.u64 	%rd46, [%rd22+24];
 	add.s64 	%rd4, %rd46, %rd45;

@@ -1,4 +1,4 @@
-#include "bpf_map/nv_gpu_array_map.hpp"
+#include "nv_bridge.hpp"
 // SPDX-License-Identifier: MIT
 //
 // Copyright (c) 2022, eunomia-bpf org
@@ -411,7 +411,7 @@ void *bpftime_gpu_comm_shared_mem(void *state)
 void bpftime_gpu_before_shm_unmap(void)
 {
 	stop_cuda_watcher_thread_at_exit();
-	bpftime::nv_gpu_device_array_map_impl::release_all_local_views();
+	nv_release_views();
 }
 } // extern "C"
 
