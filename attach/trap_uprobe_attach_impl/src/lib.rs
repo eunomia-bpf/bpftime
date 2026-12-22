@@ -16,6 +16,7 @@ mod patch;
 mod signal;
 mod state;
 
+extern crate bpftime_attach_base;
 extern crate bpftime_runtime;
 
 const ENTRY: i32 = 6;
@@ -371,32 +372,11 @@ pub unsafe extern "C" fn bpftime_trap_detach(
     detach().unwrap_or_else(|e| e)
 }
 
-#[cfg(all(not(test), feature = "bpftime_attach_base"))]
-use bpftime_attach_base::trap::{invoke as bpftime_trap_invoke, tls_slot as bpftime_trap_tls};
-#[cfg(test)]
-use tests::{bpftime_trap_invoke, bpftime_trap_tls};
-#[cfg(any(test, not(feature = "bpftime_attach_base")))]
-type Override = Option<unsafe extern "C" fn(u64, u64)>;
-// Standalone builds supply the callback dispatcher and TLS slot.
-#[cfg(all(not(test), not(feature = "bpftime_attach_base")))]
-extern "C" {
-    fn bpftime_trap_invoke(
-        callback: Ptr,
-        regs: *const arch::Regs,
-        ip: usize,
-        override_fn: Override,
-        use_result: bool,
-    ) -> i32;
-    fn bpftime_trap_tls(depth_delta: i32) -> *mut Ptr;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
     static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
     static HITS: AtomicUsize = AtomicUsize::new(0);
-    static FORK_PID: AtomicI32 = AtomicI32::new(-1);
     extern "C" {
         pub(super) fn fork() -> i32;
         fn alarm(seconds: u32) -> u32;
@@ -409,45 +389,6 @@ mod tests {
         let mut status = 0;
         assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
         assert_eq!(status, 0);
-    }
-
-    std::thread_local! {
-        static SLOT: Cell<*mut c_void> = const {Cell::new(null_mut())};
-    }
-    pub(super) fn bpftime_trap_tls(_: i32) -> *mut *mut c_void {
-        SLOT.with(Cell::as_ptr)
-    }
-    pub(super) unsafe fn bpftime_trap_invoke(
-        tag: Ptr,
-        regs: *const arch::Regs,
-        _: usize,
-        replace: Override,
-        _: bool,
-    ) -> i32 {
-        if core::ptr::eq(tag, core::ptr::from_ref(&FORK_PID).cast()) {
-            let entry = sites()
-                .flat_map(entries)
-                .find(|e| e.callback == tag)
-                .unwrap();
-            // Exercise repeated frames as well as the real dispatch frame.
-            let stack = signal::current().unwrap();
-            assert!(stack.enter(entry));
-            let pid = fork();
-            if pid == 0 {
-                alarm(2);
-                if entry.readers() != 2 {
-                    _exit(1);
-                }
-            }
-            stack.leave(entry);
-            FORK_PID.store(pid, Relaxed);
-            return 0;
-        }
-        if let Some(set) = replace {
-            set(0, 123);
-        }
-        let callback: probes::Callback = core::mem::transmute(tag);
-        callback(&*regs)
     }
 
     fn wait_for_detach(_: &arch::Regs) -> i32 {
@@ -536,13 +477,28 @@ mod tests {
     fn fork_preserves_only_calling_thread_frames_until_unwind() {
         let _registry = REGISTRY.lock().unwrap();
         let addr = add_two as *const () as usize;
-        let tag = core::ptr::from_ref(&FORK_PID).cast_mut().cast();
+        static FORK_PID: AtomicI32 = AtomicI32::new(-1);
         unsafe {
-            assert_eq!(bpftime_trap_attach(1, 1, addr, ENTRY, tag), 1);
-            let entry = sites()
-                .flat_map(entries)
-                .find(|e| e.callback == tag)
-                .unwrap();
+            let id = probes::try_attach(1, 1, addr, ENTRY, |_| {
+                let entry = entries(find_site(add_two as *const () as usize).unwrap())
+                    .next()
+                    .unwrap();
+                // Exercise repeated frames as well as the real dispatch frame.
+                let stack = signal::current().unwrap();
+                assert!(stack.enter(entry));
+                let pid = fork();
+                if pid == 0 {
+                    alarm(2);
+                    if entry.readers() != 2 {
+                        _exit(1);
+                    }
+                }
+                stack.leave(entry);
+                FORK_PID.store(pid, Relaxed);
+                0
+            });
+            assert_eq!(id, 1);
+            let entry = entries(find_site(addr).unwrap()).next().unwrap();
             entry.active.store(1, SeqCst); // A reader on another thread.
             let result = add_two(40);
             let pid = FORK_PID.load(Relaxed);

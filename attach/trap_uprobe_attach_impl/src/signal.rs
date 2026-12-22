@@ -72,6 +72,57 @@ struct Slots([Slot; 1024]);
 unsafe impl Sync for Slots {}
 static SLOTS: Slots = Slots([const { Slot::new() }; 1024]);
 
+include!("../../common/callback.rs");
+core::arch::global_asm!(
+    ".pushsection .tbss,\"awT\",%nobits",
+    ".balign 8",
+    "trap_slot: .zero 8",
+    ".popsection"
+);
+/// # Safety
+/// Balance depth changes on the same thread.
+unsafe fn tls_slot(delta: i32) -> *mut Ptr {
+    let state = bpftime_callback_state();
+    (*state).signal_depth = (*state).signal_depth.wrapping_add_signed(delta);
+    tls!("trap_slot", Ptr)
+}
+type Replace = unsafe extern "C" fn(u64, u64);
+/// # Safety
+/// Supply the live callback record and registers of the active trap.
+unsafe fn invoke(
+    cb: Ptr,
+    regs: *const arch::Regs,
+    ip: usize,
+    replace: Option<Replace>,
+    use_result: bool,
+) -> i32 {
+    unsafe extern "C" fn set(data: Ptr, ctx: u64, value: u64) {
+        (*data.cast::<Replace>())(ctx, value)
+    }
+    let Some(state) = enter() else {
+        return 0;
+    };
+    let cb = &*cb.cast::<Call>();
+    let addr = &raw mut (*state).ip;
+    let saved = addr.replace(ip);
+    let slot = &raw mut (*state).override_cb;
+    let old = slot.replace(Override {
+        set: replace.map(|_| set as _),
+        data: (&raw const replace).cast_mut().cast(),
+    });
+    let mut result = 0;
+    let rc = (cb.0)(cb.1, regs.cast_mut().cast(), cb.2, &mut result);
+    if use_result && rc >= 0 {
+        if let Some(f) = replace {
+            f(0, result);
+        }
+    }
+    slot.write(old);
+    *addr = saved;
+    (*state).depth = 0;
+    rc
+}
+
 // The initial-exec slot is one nullable pointer. Nested signals may
 // access it too, so never borrow its contents exclusively.
 type Tls = Cell<Option<&'static Slot>>;
@@ -100,13 +151,13 @@ fn release(tls: &Tls) {
 
 #[no_mangle]
 extern "C" fn bpftime_trap_prepare() {
-    let tls = unsafe { &*bpftime_trap_tls(0).cast::<Tls>() };
+    let tls = unsafe { &*tls_slot(0).cast::<Tls>() };
     claim(tls);
     release(tls);
 }
 
 pub(super) fn current() -> Option<&'static Slot> {
-    unsafe { (*bpftime_trap_tls(0).cast::<Tls>()).get() }
+    unsafe { (*tls_slot(0).cast::<Tls>()).get() }
 }
 
 pub(super) fn reset_slots() -> Option<&'static Slot> {
@@ -183,9 +234,9 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
         }
         if e.enabled.load(SeqCst) {
             let rc = if e.kind >= OVERRIDE {
-                bpftime_trap_invoke(e.callback, &regs, 0, Some(replace), e.kind == REPLACE)
+                invoke(e.callback, &regs, 0, Some(replace), e.kind == REPLACE)
             } else {
-                bpftime_trap_invoke(e.callback, &regs, site.code.addr, None, false)
+                invoke(e.callback, &regs, site.code.addr, None, false)
             };
             if rc < 0 {
                 FAILURES.fetch_add(1, Relaxed);
@@ -219,7 +270,7 @@ fn resume(code: &Code, r: &mut arch::Gprs) {
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
-    let tls = &*bpftime_trap_tls(1).cast::<Tls>();
+    let tls = &*tls_slot(1).cast::<Tls>();
     let r = &mut (*ctx.cast::<UContext>()).regs;
     let pc = arch::pc(r);
     if !info.is_null() && (*info).si_code <= 0 {
@@ -250,7 +301,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
         forward(sig, info, ctx);
     }
     release(tls);
-    bpftime_trap_tls(-1);
+    tls_slot(-1);
 }
 
 #[test]

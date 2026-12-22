@@ -7,4 +7,4 @@ include ../runtime.mk
 .PHONY: trap-backend
 build: trap-backend
 trap-backend:
-	+cargo build --release --locked --offline --target-dir $(TARGET) -p bpftime_trap --features bpftime_attach_base,bpftime_runtime/std
+	+cargo build --release --locked --offline --target-dir $(TARGET) -p bpftime_trap --features bpftime_runtime/std
