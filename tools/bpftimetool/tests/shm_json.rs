@@ -64,6 +64,7 @@ fn snapshot_commands() -> std::io::Result<()> {
     for bad in ["B", "B70", "zz", "1z", "-1", "+1", " 1"] {
         run(&["load", "20", &program.replace("B7", bad)], 255);
     }
+    assert_eq!(snapshot(), first);
     let input = dir.join("input");
     let map = r#"{"type":"bpf_map_handler","name":"m","attr":{"map_type":2,"key_size":4,"value_size":8,"max_entries":131072}}"#;
     fs::write(&input, format!(r#"{{"4":{map},"20":{program}}}"#))?;
@@ -78,16 +79,39 @@ fn snapshot_commands() -> std::io::Result<()> {
 
     run(&["load", "5", map], 255);
     assert_eq!(snapshot(), original);
+    // Stage a program and map before the last allocation fails. Its legacy
+    // link must never disturb the existing link to the same event.
+    let batch = |last: &str| format!(r#"{{"39":{program},"40":{map},"41":{last}}}"#);
     // A leaked 1 MiB staging map per failure would exhaust this 4 MiB segment.
     let oversized = map.replace("131072", "524289");
     for bad in ["{}", &oversized, &oversized, &oversized] {
-        fs::write(&input, format!(r#"{{"40":{map},"41":{bad}}}"#))?;
+        fs::write(&input, batch(bad))?;
         run(&["import", "input"], 255);
         assert_eq!(snapshot(), original);
     }
-    run(&["load", "40", map], 0);
-
+    // Retry the same descriptors with a final definition that fits.
+    fs::write(&input, batch(event))?;
+    run(&["import", "input"], 0);
     let updated = snapshot();
+    assert_eq!(updated.matches("bpf_link_handler").count(), 2);
+
+    // Force the temporary file write to fail before rename.
+    let target = dir.join("snapshot");
+    fs::write(&target, "old")?;
+    let before = target.metadata()?;
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"trap '' XFSZ && ulimit -f 0 && exec "$0" export "$1""#,
+        ])
+        .arg(EXE)
+        .arg(&target)
+        .env("BPFTIME_GLOBAL_SHM_NAME", &name)
+        .status()?;
+    assert_eq!(status.code(), Some(255));
+    assert_eq!(target.metadata()?.ino(), before.ino());
+    assert_eq!(fs::read_to_string(&target)?, "old");
+
     for (mask, mode) in [("077", 0o600), ("022", 0o644)] {
         let path = dir.join(mask);
         let status = Command::new("/bin/sh")
@@ -100,7 +124,9 @@ fn snapshot_commands() -> std::io::Result<()> {
         let before = path.metadata()?;
         assert_eq!(before.mode() & 0o777, mode);
         fs::write(&path, "old")?;
+        let reader = fs::File::open(&path)?;
         run(&["export", mask], 0);
+        assert_eq!(std::io::read_to_string(reader)?, "old");
         assert_eq!(fs::read_to_string(&path)?, updated);
         assert_ne!(path.metadata()?.ino(), before.ino());
         assert_eq!(path.metadata()?.mode() & 0o777, mode);
@@ -112,8 +138,19 @@ fn snapshot_commands() -> std::io::Result<()> {
         assert!(!name.as_bytes().starts_with(b".bpftime-export-"));
     }
     let null = Path::new("/dev/null");
-    let device = null.metadata()?.rdev();
+    let device = null.metadata()?;
     run(&["export", "/dev/null"], 0);
-    assert_eq!(null.metadata()?.rdev(), device);
+    assert_eq!(null.metadata()?.rdev(), device.rdev());
+    assert_eq!(null.metadata()?.ino(), device.ino());
+
+    // With no low descriptors occupied, the first legacy link belongs at 3.
+    run(&["remove"], 0);
+    let program = program.replace("[3,3]", "[30,30]");
+    fs::write(&input, format!(r#"{{"20":{program},"30":{event}}}"#))?;
+    run(&["import", "input"], 0);
+    let compact: String = snapshot().split_whitespace().collect();
+    assert!(
+        compact.contains(r#""3":{"attr":{"prog_fd":20,"target_fd":30},"type":"bpf_link_handler"}"#)
+    );
     Ok(())
 }
