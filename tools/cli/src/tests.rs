@@ -74,11 +74,10 @@ fn inherited_launch_state() {
         assert_ne!(unsafe { signal(PIPE, disposition) }, usize::MAX);
         let mut cmd = child_command("/bin/cat".as_ref()).unwrap();
         cmd.args(["/proc/self/status", "/proc/self/environ"]);
-        child_env(
-            &mut cmd,
-            inherited(),
-            &[("BPFTIME_DISABLE_JIT", "true".into())],
-        );
+        // Coverage startup can append its own variables after exec.
+        let mut entries = inherited();
+        entries.retain(|entry| entry.as_bytes().starts_with(b"BPFTIME_"));
+        child_env(&mut cmd, entries, &[("BPFTIME_DISABLE_JIT", "true".into())]);
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();

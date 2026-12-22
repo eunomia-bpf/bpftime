@@ -13,9 +13,9 @@ if(CMAKE_CROSSCOMPILING)
 endif()
 set(cargo_options --manifest-path ${rust_root}/Cargo.toml --locked --offline ${rust_target})
 if(TEST_LCOV)
-  # Keep unused VM entry points out of the standalone runtime test link.
-  list(PREPEND CARGO_EXECUTABLE ${CMAKE_COMMAND} -E env
-       "RUSTFLAGS=$ENV{RUSTFLAGS} -C instrument-coverage" CARGO_PROFILE_TEST_CODEGEN_UNITS=1)
+  # Append coverage after each target sets its link flags.
+  list(PREPEND CARGO_EXECUTABLE sh -c
+       [[RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C instrument-coverage" CARGO_PROFILE_TEST_CODEGEN_UNITS=1 exec "$@"]] --)
   # Native final links need the same profile runtime as the Rust test binaries.
   execute_process(COMMAND rustc --print target-libdir ${rust_target}
                   OUTPUT_VARIABLE rust_libdir OUTPUT_STRIP_TRAILING_WHITESPACE)
