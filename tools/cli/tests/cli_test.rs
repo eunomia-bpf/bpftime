@@ -177,7 +177,7 @@ fn attach(cli: &Path, server: &Path, library: &Path) {
         .arg("attach")
         .arg(target.id().to_string());
     run.check(&mut cmd, None, None);
-    assert!(target.try_wait().unwrap().is_none());
+    assert_eq!(target.try_wait().unwrap(), None, "churn target exited");
     target.kill().unwrap();
     target.wait().unwrap();
 }

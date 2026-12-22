@@ -47,10 +47,12 @@ fn levels() {
 #[test]
 fn default_log_output() {
     let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
+    // A concurrent fork can keep the lock alive until exec.
+    let mut file = open(&path).unwrap();
     for value in [None, Some(OsString::new())] {
         assert_eq!(destination(value.clone(), "console"), "console");
-        let target = destination(value, path.to_str().unwrap());
-        writeln!(open(Path::new(&target)).unwrap(), "fallback").unwrap();
+        assert_eq!(destination(value, path.to_str().unwrap()), path);
+        writeln!(file, "fallback").unwrap();
     }
     assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
     fs::remove_file(&path).unwrap();
