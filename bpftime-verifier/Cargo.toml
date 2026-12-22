@@ -1,0 +1,11 @@
+[package]
+name = "bpftime-verifier"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+# Default builds do not initialize the optional engine submodule.
+[workspace]
