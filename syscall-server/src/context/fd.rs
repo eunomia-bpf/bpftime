@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Each live handle reserves a host descriptor. Closing the last program
-//! referencing a deferred map transfers responsibility to the closer.
+//! Each live handle reserves a host descriptor. Links retain their
+//! programs, which in turn retain the maps used by their instructions.
 use super::*;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
@@ -134,6 +134,10 @@ unsafe fn release_inner(fd: i32) {
         }
     }
 }
+unsafe fn referenced(fd: i32) -> bool {
+    bpftime_is_map_referenced_by_prog(fd) != 0
+        || (bpftime_is_prog_fd(fd) != 0 && bpf::entries().any(|(prog, _)| prog == fd))
+}
 pub(super) unsafe fn close_handle(fd: i32) -> i32 {
     if bpftime_global_shm_is_initialized() && local_epoll::close(fd) {
         return native(close::call(fd));
@@ -146,14 +150,13 @@ pub(super) unsafe fn close_handle(fd: i32) -> i32 {
         if word.load(Acquire) & bit != 0 {
             return -EBADF;
         }
-        if bpftime_is_map_referenced_by_prog(fd) != 0 {
+        if referenced(fd) {
             local_epoll::on_close(fd);
             if word.fetch_or(bit, SeqCst) & bit != 0 {
                 return -EBADF;
             }
             fence(SeqCst);
-            if bpftime_is_map_referenced_by_prog(fd) != 0 || word.fetch_and(!bit, SeqCst) & bit == 0
-            {
+            if referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0 {
                 return 0;
             }
         }
@@ -162,25 +165,35 @@ pub(super) unsafe fn close_handle(fd: i32) -> i32 {
         return native(close::call(fd));
     }
     let program = bpftime_is_prog_fd(fd) != 0;
+    let detach = bpf::entry(fd).is_some()
+        || (bpftime_is_perf_event_fd(fd) != 0 && bpf::entries().any(|(_, target)| target == fd));
     release_inner(fd);
     dispose(fd);
-    if program {
+    if detach || program {
         fence(SeqCst);
-        for (i, w) in DEFERRED.iter().enumerate() {
-            let mut pending = w.load(Relaxed);
-            while pending != 0 {
-                let m = (i as i32) * 64 + pending.trailing_zeros() as i32;
-                let bit = 1u64 << (m & 63);
-                if bpftime_is_map_referenced_by_prog(m) == 0 && w.fetch_and(!bit, SeqCst) & bit != 0
-                {
-                    release_inner(m);
-                    dispose(m)
-                }
-                pending &= pending - 1;
-            }
+        if detach {
+            reap(true);
         }
+        reap(false);
     }
     0
+}
+unsafe fn reap(programs: bool) {
+    for (i, w) in DEFERRED.iter().enumerate() {
+        let mut pending = w.load(Relaxed);
+        while pending != 0 {
+            let m = (i as i32) * 64 + pending.trailing_zeros() as i32;
+            let bit = 1u64 << (m & 63);
+            if (bpftime_is_prog_fd(m) != 0) == programs
+                && !referenced(m)
+                && w.fetch_and(!bit, SeqCst) & bit != 0
+            {
+                release_inner(m);
+                dispose(m)
+            }
+            pending &= pending - 1;
+        }
+    }
 }
 pub(super) unsafe fn dup2(fd: i32, to: i32) -> i32 {
     if fd == to {

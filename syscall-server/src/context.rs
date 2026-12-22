@@ -14,10 +14,9 @@ include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 
 mod abi;
 use abi::*;
-mod analysis;
 #[cfg(any(feature = "llvm", feature = "verifier"))]
 mod backend;
-mod bpf;
+pub(super) mod bpf;
 mod fd;
 mod hooks;
 mod perf;

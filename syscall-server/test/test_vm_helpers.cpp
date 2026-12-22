@@ -117,9 +117,6 @@ static auto task()
 
 TEST_CASE("Standalone task storage and thread pointer", "[task-layout]")
 {
-	const size_t offset = 65536 - sizeof(void *);
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-	bpftime_rs_bootstrap_config(const_cast<BootstrapConfig *>(agent_config()));
 	auto slot = bpftime_get_current_task_tpbase_offset();
 	auto *base = task();
 	REQUIRE(base);
@@ -136,21 +133,14 @@ TEST_CASE("Standalone task storage and thread pointer", "[task-layout]")
 			++count;
 		}
 	REQUIRE(count == 1);
-	REQUIRE(child_status([&] {
-			setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET",
-			       std::to_string(offset).c_str(), 1);
-			bpftime_rs_bootstrap_config(const_cast<BootstrapConfig *>(agent_config()));
-			auto *p = task();
-			if (!p || uintptr_t(p) % 64 || p[offset - 1] ||
-			    !matches(p, offset) || task() != p)
-				return 1;
-			bool ok = false;
-			std::thread([&] {
-				auto *other = task();
-				ok = other != p && matches(other, offset);
-			}).join();
-			return ok ? 0 : 2;
-		}) == 0);
+	REQUIRE(uintptr_t(base) % 64 == 0);
+	REQUIRE(task() == base);
+	bool ok = false;
+	std::thread([&] {
+		auto *other = task();
+		ok = other != base && matches(other, slot);
+	}).join();
+	REQUIRE(ok);
 }
 
 #endif

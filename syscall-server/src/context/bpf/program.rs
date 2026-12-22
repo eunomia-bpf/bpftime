@@ -142,7 +142,12 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
     fd::with_fd(|fd| bpftime_progs_create(fd, a.code as Ptr, a.count as usize, name, a.ty))
 }
 
-unsafe fn execute(fd: i32, mem: &Buffer, repeat: u32) -> Result<(u32, u32), i32> {
+pub(super) unsafe fn execute(
+    fd: i32,
+    mem: Ptr,
+    len: usize,
+    repeat: u32,
+) -> Result<(u32, u32), i32> {
     let h = bpftime_handler(fd, 3)
         .cast::<Handler>()
         .as_ref()
@@ -174,7 +179,7 @@ unsafe fn execute(fd: i32, mem: &Buffer, repeat: u32) -> Result<(u32, u32), i32>
         let mut rc = 0;
         let start = bpftime_rs_clock(1);
         for _ in 0..repeat {
-            rc = bpftime_rs_exec(&prog, mem.0, mem.1, &mut retval, false, null_mut());
+            rc = bpftime_rs_exec(&prog, mem, len, &mut retval, false, null_mut());
             if rc < 0 {
                 break;
             }
@@ -221,7 +226,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     if len != 0 {
         copy_nonoverlapping(p, buf.0, buf.1)
     }
-    let (retval, time) = match execute(a.fd, &buf, a.repeat.max(1)) {
+    let (retval, time) = match execute(a.fd, buf.0, buf.1, a.repeat.max(1)) {
         Ok(v) => v,
         Err(e) => return Some(e),
     };

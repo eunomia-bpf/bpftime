@@ -9,7 +9,7 @@ namespace bpftime
 {
 
 // Synthetic addresses of the binary-analysis thread-pointer functions;
-// never dereferenced, only answered by system_analysis completion.
+// read through bpf_probe_read_kernel.
 constexpr uint64_t SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR =
 	0xffffffff81200700ULL;
 constexpr uint64_t SYNTHETIC_ARM64_TLS_SET_ADDR = 0xffffffff81200800ULL;

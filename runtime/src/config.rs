@@ -33,26 +33,6 @@ fn trim(mut s: &[u8]) -> &[u8] {
     s
 }
 
-// Like strtoull(base 0), including sign and full consumption, without errno.
-fn offset(s: &[u8]) -> Option<u64> {
-    let s = trim(s);
-    let digits = match s {
-        [b'+' | b'-', rest @ ..] => rest,
-        _ => s,
-    };
-    let (base, digits) = match digits {
-        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
-        [b'0', ..] => (8, digits),
-        _ => (10, digits),
-    };
-    return_if!(digits.starts_with(b"+"), None);
-    let n = u64::from_str_radix(core::str::from_utf8(digits).ok()?, base).ok()?;
-    Some(if s.starts_with(b"-") {
-        n.wrapping_neg()
-    } else {
-        n
-    })
-}
 pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
     env(c"BPFTIME_GLOBAL_SHM_NAME", |v| {
         copy(&mut c.global_shm_name, v.unwrap_or(b"bpftime_maps_shm"))
@@ -64,9 +44,6 @@ pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
         v.is_some()
     });
     read(c"BPFTIME_HOST_PROCFS", &mut c.host_procfs);
-    let tp = env(c"BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", |v| offset(v?));
-    c.system_analysis_tpbase_offset = tp.unwrap_or_default();
-    c.has_system_analysis_tpbase_offset = tp.is_some();
     c.enable_agent_ipc = env(c"BPFTIME_ENABLE_AGENT_IPC", |v| {
         !matches!(v, None | Some(b"" | b"0"))
     });

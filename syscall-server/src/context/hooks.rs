@@ -167,7 +167,7 @@ unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     }
     let fd = a as i32;
     match n {
-        BPF => bpf::handle(fd, b as Ptr, c as usize).into(),
+        BPF => bpf::handle(fd, b as Ptr, c as usize, 0).into(),
         PERF_EVENT_OPEN => perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64).into(),
         PRLIMIT64 => limit(a, b, c, d),
         SETRLIMIT => limit(0, a, b, 0),
@@ -245,7 +245,7 @@ mod exports {
         _IO_new_fopen(p: Name, m: Name) -> Ptr = bpftime_fopen(p, m);
         dup2(fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to));
         dup3(fd: i32, to: i32, f: i32) -> i32 = posix(fd::dup3(fd, to, f));
-        bpf(cmd: i32, p: Ptr, n: usize) -> i32 = posix(super::bpf::handle(cmd, p, n));
+        bpf(cmd: i32, p: Ptr, n: usize) -> i32 = posix(super::bpf::handle(cmd, p, n, 0));
         perf_event_open(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 =
             posix(perf::event(p, pid, cpu, group, flags));
     }

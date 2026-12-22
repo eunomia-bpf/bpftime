@@ -9,8 +9,6 @@ pub(super) struct BootstrapConfig {
     deny_process: [c_char; 1024],
     log_output: [c_char; 1024],
     host_procfs: [c_char; 1024],
-    system_analysis_tpbase_offset: u64,
-    has_system_analysis_tpbase_offset: bool,
     has_log_output: bool,
     pub(super) enable_agent_ipc: bool,
     go_seccomp: bool,
