@@ -5,13 +5,12 @@ use core::sync::atomic::{AtomicI32, Ordering::*};
 unsafe extern "C" {
     fn setenv(key: Name, value: Name, overwrite: i32) -> i32;
     #[cfg(feature = "cuda")]
-    fn cuInit(flags: u32) -> i32;
+    safe fn cuInit(flags: u32) -> i32;
 }
 
 pub(super) fn present(key: &CStr) -> bool {
-    !unsafe { getenv(key.as_ptr()) }.is_null()
+    with_env(key, |s| s.is_some())
 }
-
 static OWNER: AtomicI32 = AtomicI32::new(-1);
 struct Lifecycle(i32);
 impl Drop for Lifecycle {
@@ -33,9 +32,11 @@ fn initialize() -> i32 {
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
     OWNER.store(pid, Release);
+    // Startup owns the bootstrap configuration until the session is published.
     let name = unsafe {
-        bootstrap(&mut *agent_config().cast_mut());
-        CStr::from_ptr((*agent_config()).global_shm_name.as_ptr())
+        let cfg = &mut *agent_config().cast_mut();
+        bootstrap(cfg);
+        CStr::from_ptr(cfg.global_shm_name.as_ptr())
     };
     let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
     if lock.0 < 0 {
@@ -47,19 +48,21 @@ fn initialize() -> i32 {
     };
     atexit(detach);
     #[cfg(feature = "cuda")]
-    if unsafe { cuInit(0) } != 0 {
+    if cuInit(0) != 0 {
         return -5;
     }
-    if reset {
-        unsafe { bpftime_epoch(true) };
-    } else {
+    if !reset {
         log_output::message(
             1,
             b"start_up: attaching to active syscall-server session; preserving live handlers",
         );
     }
-    #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
+    // The lifecycle lock protects the new epoch and its initial configuration.
     unsafe {
+        if reset {
+            bpftime_epoch(true);
+        }
+        #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
         context::configure();
     }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
@@ -155,7 +158,7 @@ impl Pmu {
         #[cfg(all(test, not(native_tests)))]
         let name = &pmu_tests::fixture(name);
         let mut buf = [0; 32];
-        let value = match Stat::path(name.as_ptr() as i64, 0) {
+        let value = match Stat::path(name, 0) {
             Err(_) => *fallback,
             Ok(_) => match sample(name, &mut buf) {
                 Err(e) => return e as i32,
@@ -269,16 +272,14 @@ pub(super) fn writable(flags: i32) -> bool {
     flags & (3 | 0o100 | 0o1000) != 0
 }
 
-pub(super) unsafe fn redirect_at(
+#[forbid(unsafe_code)]
+pub(super) fn redirect_at(
     fd: i32,
-    file: Name,
+    file: Option<&CStr>,
     writable: bool,
     result: &mut Path,
 ) -> Option<()> {
-    if file.is_null() {
-        return None;
-    }
-    let path = CStr::from_ptr(file);
+    let path = file?;
     let name = path.to_bytes();
     if name.starts_with(b"/") || fd == AT_FDCWD as i32 {
         return redirect(path, writable, result);
@@ -287,16 +288,16 @@ pub(super) unsafe fn redirect_at(
     let mut link = [0; 64];
     join(&mut link, &[b"/proc/self/fd/", decimal(fd, &mut [0; 10])])?;
     let mut out = [0; 4096];
-    let dst = out.as_mut_ptr() as i64;
-    let n = raw(READLINKAT, AT_FDCWD, link.as_ptr() as i64, dst, 4096, 0, 0);
-    if !(1..4096).contains(&n) || Stat::path(dst, 0).ok()?.kind() != 0o040000 {
+    let link = cstr(&link)?;
+    let n = io(Io::Link(link, &mut out));
+    let n = usize::try_from(n).ok()?;
+    let dir = CStr::from_bytes_with_nul(out.get(..=n)?).ok()?;
+    if n == 0 || Stat::path(dir, 0).ok()?.kind() != 0o040000 {
         return None;
     }
-    // The zeroed buffer retains its terminator after a short readlink.
-    let n = n as usize;
     let sep: &[u8] = if out[n - 1] == b'/' { b"" } else { b"/" };
     join(&mut out[n..], &[sep, name])?;
-    redirect(CStr::from_bytes_until_nul(&out).ok()?, writable, result)
+    redirect(cstr(&out)?, writable, result)
 }
 
 const FALLBACK: &[u8] = b"ffffffff81000000 T _stext
@@ -355,14 +356,13 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         }
     }
 }
+#[forbid(unsafe_code)]
 fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
-        let ptr = bytes.as_ptr() as i64;
-        let n = unsafe { raw(WRITE, fd.0, ptr, bytes.len() as i64, 0, 0, 0) };
-        match n {
+        match io(Io::Write(fd.0, bytes)) {
             -4 => continue,
             ..=0 => return None,
-            _ => bytes = bytes.get(n as usize..)?,
+            n => bytes = bytes.get(n as usize..)?,
         }
     }
     Some(())
@@ -370,6 +370,7 @@ fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
 
 // Rewrite complete lines in bounded chunks. A partial read must never
 // publish a truncated symbol table.
+#[forbid(unsafe_code)]
 fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let Ok(src) = sys::open_cstr(path, 0, 0) else {
         return write(dst, FALLBACK);
@@ -380,9 +381,7 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let mut any = false;
     while left < buf.len() {
         let Some(n) = read(&src, buf.get_mut(left..)?) else {
-            if unsafe { raw(FTRUNCATE, dst.0, 0, 0, 0, 0, 0) } != 0
-                || unsafe { raw(LSEEK, dst.0, 0, 0, 0, 0, 0) } != 0
-            {
+            if io(Io::Truncate(dst.0)) != 0 || io(Io::Rewind(dst.0)) != 0 {
                 return None;
             }
             return write(dst, FALLBACK);
@@ -432,15 +431,17 @@ fn directory<T>(f: impl FnOnce(&mut Directory, i32) -> T) -> T {
     }
     result
 }
+#[forbid(unsafe_code)]
 extern "C" fn cleanup() {
     directory(|dir, pid| {
         if dir.pid != pid {
             return;
         }
-        if let Ok(fd) = sys::open(&dir.path, DIRECTORY | NOFOLLOW, 0) {
+        let Some(path) = cstr(&dir.path) else { return };
+        if let Ok(fd) = open_cstr(path, DIRECTORY | NOFOLLOW, 0) {
             let mut buf = [0u8; 4096];
             loop {
-                let n = unsafe { raw(GETDENTS64, fd.0, buf.as_mut_ptr() as i64, 4096, 0, 0, 0) };
+                let n = io(Io::Entries(fd.0, &mut buf));
                 let Some(mut data) = buf.get(..n as usize).filter(|s| !s.is_empty()) else {
                     break;
                 };
@@ -450,39 +451,36 @@ extern "C" fn cleanup() {
                     let Some((entry, tail)) = data.split_at_checked(size) else {
                         break;
                     };
-                    let Some(name) = entry.get(19..) else { break };
-                    if name.starts_with(b"_") {
-                        unsafe {
-                            raw(UNLINKAT, fd.0, name.as_ptr() as i64, 0, 0, 0, 0);
-                        }
+                    let Some(name) = entry.get(19..).and_then(cstr) else {
+                        break;
+                    };
+                    if name.to_bytes().starts_with(b"_") {
+                        io(Io::Unlink(fd.0, name, 0));
                     }
                     data = tail;
                 }
             }
         }
-        unsafe {
-            raw(UNLINKAT, AT_FDCWD, dir.path.as_ptr() as i64, 0x200, 0, 0, 0);
-        }
+        io(Io::Unlink(AT_FDCWD, path, 0x200));
         dir.pid = 0;
     })
 }
+#[forbid(unsafe_code)]
 impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
+        let mut digits = [0; 10];
+        let id = decimal(pid as u32, &mut digits);
         let n = env(c"TMPDIR", |tmp| {
             let root = tmp.unwrap_or(b"/tmp");
-            let mut digits = [0; 10];
-            let pid = decimal(pid as u32, &mut digits);
-            join(
-                &mut self.path,
-                &[root, b"/bpftime-synthetic-fs-", pid, b"-"],
-            )
+            join(&mut self.path, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
         })?;
         let mut rand = 0u32;
-        if unsafe { raw(GETRANDOM, &raw mut rand as i64, 4, 0, 0, 0, 0) } != 4 {
+        if io(Io::Random(&mut rand)) != 4 {
             return None;
         }
         self.len = append(&mut self.path, n, decimal(rand, &mut [0; 10]))?;
-        if unsafe { raw(MKDIRAT, AT_FDCWD, self.path.as_ptr() as i64, 0o700, 0, 0, 0) } != 0 {
+        let path = cstr(&self.path)?;
+        if io(Io::Mkdir(path, 0o700)) != 0 {
             return None;
         }
         if self.pid == 0 {
@@ -497,6 +495,7 @@ fn kallsyms(path: &[u8]) -> bool {
     path == b"/proc/kallsyms"
 }
 
+#[forbid(unsafe_code)]
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
     if writable && event_list(p) {
@@ -532,19 +531,18 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         // Only a completed, read-only file is reusable. The directory itself
         // is the cache index, so there is no second table to invalidate.
-        if Stat::path(out.as_ptr() as i64, 0x100).is_ok_and(|st| st.kind() == 0o100000) {
+        let name = cstr(out)?;
+        if Stat::path(name, 0x100).is_ok_and(|st| st.kind() == 0o100000) {
             return Some(());
         }
-        let fd = sys::open(out, 1 | 0o100 | 0o200, 0o600).ok()?;
+        let fd = sys::open_cstr(name, 1 | 0o100 | 0o200, 0o600).ok()?;
         let ok = if kall {
             symbols(path, &fd)
         } else {
             write(&fd, bytes)
         };
-        if ok.is_none() || unsafe { raw(FCHMOD, fd.0, 0o400, 0, 0, 0, 0) } != 0 {
-            unsafe {
-                raw(UNLINKAT, AT_FDCWD, out.as_ptr() as i64, 0, 0, 0, 0);
-            }
+        if ok.is_none() || io(Io::ReadOnly(fd.0)) != 0 {
+            io(Io::Unlink(AT_FDCWD, name, 0));
             return None;
         }
         Some(())

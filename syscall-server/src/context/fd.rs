@@ -6,17 +6,28 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
 pub(super) fn release(fd: i32) {
-    unsafe { close::call(fd) };
+    host_close(fd);
 }
-fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
+fn host_close(fd: i32) -> i32 {
+    unsafe { close::call(fd) }
+}
+// Only scalar commands are valid here. Other fcntl requests may use pointers.
+pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
+    match cmd {
+        0 | 1 | DUP_CLOEXEC => unsafe {
+            original(FCNTL, [fd.into(), cmd.into(), arg, 0, 0, 0]) as i32
+        },
+        _ => -EINVAL,
+    }
+}
+#[forbid(unsafe_code)]
+pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     if fd < 0 || fd >= min {
         return fd;
     }
-    let cmd = if cloexec { DUP_CLOEXEC } else { 0 };
-    let args = [fd.into(), cmd.into(), min.into(), 0, 0, 0];
-    let moved = unsafe { original(FCNTL, args) };
+    let moved = fcntl(fd, if cloexec { DUP_CLOEXEC } else { 0 }, min.into());
     release(fd);
-    moved as i32
+    moved
 }
 pub(super) fn reserve(min: i32) -> i32 {
     let path = c"/dev/null".as_ptr();
@@ -34,7 +45,7 @@ pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     }
     let rc = make(fd);
     if rc < 0 {
-        release(fd)
+        release(fd);
     }
     rc
 }
@@ -51,7 +62,7 @@ fn dispose(fd: i32) {
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 pub(super) fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
     let mut name = null();
-    let mut attr = unsafe { zeroed() };
+    let mut attr = MapAttr::default();
     let rc = unsafe { bpftime_map_get_info(fd, &mut attr, &mut name, null_mut()) };
     (rc >= 0).then_some((attr, name)).ok_or(rc)
 }
@@ -131,10 +142,10 @@ fn referenced(fd: i32) -> bool {
     (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
+#[forbid(unsafe_code)]
 pub(super) fn close_handle(fd: i32) -> i32 {
-    let host = || native(unsafe { close::call(fd) });
     if (bpftime_global_shm_is_initialized() && local_epoll::close(fd)) || !active() {
-        return host();
+        return native(host_close(fd));
     }
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);
@@ -153,7 +164,7 @@ pub(super) fn close_handle(fd: i32) -> i32 {
         }
     }
     if bpftime_handler(fd, 0).is_null() {
-        return host();
+        return native(host_close(fd));
     }
     let program = is_program(fd);
     let detach = bpf::entry(fd).is_some()
@@ -183,10 +194,11 @@ fn reap(programs: bool) {
         }
     }
 }
+#[forbid(unsafe_code)]
 pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     if fd == to {
-        let rc = unsafe { original(FCNTL, [fd.into(), 1, 0, 0, 0, 0]) };
-        return if rc < 0 { rc as i32 } else { fd };
+        let rc = fcntl(fd, 1, 0);
+        return if rc < 0 { rc } else { fd };
     }
     dup3(fd, to, 0)
 }
@@ -220,24 +232,12 @@ pub(super) fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
         return None;
     }
     loop {
-        let rc = unsafe { original(FCNTL, [fd.into(), cmd.into(), arg, 0, 0, 0]) };
-        if rc < 0 {
-            return Some(rc);
-        }
-        let result = create(rc as i32, |to| unsafe { maps_dup(fd, to) });
-        if result != -EEXIST || rc >= i32::MAX as i64 {
+        let rc = fcntl(fd, cmd, arg);
+        let result = create(rc, |to| unsafe { maps_dup(fd, to) });
+        if result != -EEXIST || rc < 0 || rc == i32::MAX {
             return Some(result.into());
         }
-        arg = rc + 1;
+        arg = i64::from(rc) + 1;
     }
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };
-pub(super) fn memfd(name: Name, flags: i32) -> i32 {
-    let enabled = active();
-    let fd = unsafe { original(MEMFD, [name as i64, flags.into(), 0, 0, 0, 0]) } as i32;
-    if enabled {
-        relocate(fd, 3, flags & 1 != 0)
-    } else {
-        fd
-    }
-}

@@ -52,20 +52,24 @@ fn matches_name(name: &CStr) -> bool {
         fn regexec(re: Ptr, text: Name, n: usize, m: *mut [i32; 2], flags: i32) -> i32;
         fn regfree(re: Ptr);
     }
-    let pattern = unsafe { getenv(c"BPFTIME_NOT_LOAD_PATTERN".as_ptr()) };
-    if pattern.is_null() || unsafe { *pattern } == 0 {
-        return false;
-    }
-    let mut storage = [0u64; 32];
-    let re = storage.as_mut_ptr().cast();
-    if unsafe { regcomp(re, pattern, 1) } != 0 {
-        return false;
-    }
-    let mut m = [0; 2];
-    let ok = unsafe { regexec(re, name.as_ptr(), 1, &mut m, 0) } == 0
-        && m == [0, name.count_bytes() as i32];
-    unsafe { regfree(re) };
-    ok
+    with_env(c"BPFTIME_NOT_LOAD_PATTERN", |pattern| {
+        let Some(pattern) = pattern.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let mut storage = [0u64; 32];
+        let re = storage.as_mut_ptr().cast();
+        // SAFETY: both strings outlive matching. The aligned regex storage
+        // is used and released exactly once after a successful compilation.
+        unsafe {
+            if regcomp(re, pattern.as_ptr(), 1) != 0 {
+                return false;
+            }
+            let mut m = [0; 2];
+            let rc = regexec(re, name.as_ptr(), 1, &mut m, 0);
+            regfree(re);
+            rc == 0 && m == [0, name.count_bytes() as i32]
+        }
+    })
 }
 unsafe fn publish(fd: i32, code: Ptr, n: usize, name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]

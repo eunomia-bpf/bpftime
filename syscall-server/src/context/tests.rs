@@ -18,11 +18,10 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn getpagesize() -> i32;
+    safe fn getpagesize() -> i32;
     pub(crate) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     pub(crate) fn dup2(old: i32, new: i32) -> i32;
     pub(crate) fn signal(sig: i32, handler: usize) -> usize;
-    pub(crate) fn pthread_sigmask(how: i32, mask: *const Mask, old: *mut Mask) -> i32;
     pub(crate) fn setrlimit(resource: i32, limit: &[u64; 2]) -> i32;
     fn __real_dlsym(h: Ptr, s: Name) -> Ptr;
 }
@@ -72,17 +71,15 @@ pub(crate) fn check(fd: i32) -> i32 {
     fd
 }
 pub(crate) fn fail(rc: i32, error: i32) {
-    assert_eq!((rc, unsafe { *__errno_location() }), (-1, error));
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!((rc, errno), (-1, Some(error)));
 }
 pub(super) unsafe fn call(n: i64, args: [i64; 6]) -> i32 {
     edge(hooks::dispatch(n, args)) as i32
 }
 pub(crate) fn release(fd: i32) {
-    assert_eq!(
-        unsafe { call(CLOSE, [fd.into(), 0, 0, 0, 0, 0]) },
-        0,
-        "fd {fd}"
-    )
+    let rc = unsafe { call(CLOSE, [fd.into(), 0, 0, 0, 0, 0]) };
+    assert_eq!(rc, 0, "fd {fd}")
 }
 pub(crate) fn array(n: u32) -> MapAttr {
     MapAttr {
@@ -90,7 +87,7 @@ pub(crate) fn array(n: u32) -> MapAttr {
         key_size: 4,
         value_size: 8,
         max_ents: n,
-        ..unsafe { zeroed() }
+        ..MapAttr::default()
     }
 }
 fn make_map(attr: MapAttr) -> i32 {
@@ -99,8 +96,8 @@ fn make_map(attr: MapAttr) -> i32 {
 pub(crate) fn ring() -> i32 {
     make_map(MapAttr {
         ty: 27,
-        max_ents: unsafe { getpagesize() } as u32,
-        ..unsafe { zeroed() }
+        max_ents: getpagesize() as u32,
+        ..MapAttr::default()
     })
 }
 pub(crate) fn fd_count() -> usize {
@@ -115,7 +112,7 @@ pub(super) fn backing(fd: i32) -> String {
 }
 pub(crate) fn reserved(fd: i32) {
     assert!(fd >= 3);
-    assert_eq!(unsafe { fcntl(fd, 1) }, 1);
+    assert_eq!(fd::fcntl(fd, 1, 0), 1);
     assert_eq!(backing(fd), "/dev/null");
     for f in fs::read_dir("/proc/self/fd").unwrap().flatten() {
         if let Ok(path) = fs::read_link(f.path()) {
@@ -205,6 +202,6 @@ fn handle_slots() {
     })
 }
 
-mod epoll;
+pub(crate) mod epoll;
 mod files;
 mod preload;

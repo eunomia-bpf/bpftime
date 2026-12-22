@@ -5,7 +5,7 @@ use std::os::unix::process::CommandExt;
 
 fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
     unsafe extern "C" {
-        fn geteuid() -> u32;
+        safe fn geteuid() -> u32;
     }
     let lib = env::var("BPFTIME_TEST_LIB").unwrap();
     let path = std::path::Path::new(&lib).with_file_name(format!("bpftime-{name}-helper"));
@@ -29,7 +29,7 @@ fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
     }
     if name == "seccomp-fastpath-test" {
         cmd.env("BPFTIME_SHM_MEMORY_MB", "3");
-        if unsafe { geteuid() } == 0 {
+        if geteuid() == 0 {
             cmd.gid(1001).uid(1001);
         }
     }
@@ -75,6 +75,7 @@ fn constructor() {
 fn seccomp_fastpath() {
     // Linux x86_64 statvfs layout, including the unused fields and padding.
     #[repr(C)]
+    #[derive(Default)]
     struct Statvfs {
         f_bsize: u64,
         f_frsize: u64,
@@ -86,7 +87,7 @@ fn seccomp_fastpath() {
     unsafe extern "C" {
         fn statvfs(path: *const c_char, stat: *mut Statvfs) -> i32;
     }
-    let mut stat: Statvfs = unsafe { zeroed() };
+    let mut stat = Statvfs::default();
     if unsafe { statvfs(c"/dev/shm".as_ptr(), &mut stat) } == 0
         && stat.f_bavail * stat.f_frsize < 8 * 1024 * 1024
     {

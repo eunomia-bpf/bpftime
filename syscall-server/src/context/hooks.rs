@@ -3,33 +3,33 @@ use super::*;
 const DUP: i64 = if X86 { 32 } else { 23 };
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
-unsafe fn denied(file: Name) -> Option<maps::Link> {
-    if file.is_null() || !matches!(*__errno_location(), 1 | 13) {
-        return None;
+#[forbid(unsafe_code)]
+fn denied<'a>(file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
+    match errno() {
+        1 | 13 => maps::parse(file()?.to_bytes()),
+        _ => None,
     }
-    maps::parse(CStr::from_ptr(file).to_bytes())
 }
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
+    let name = || (!file.is_null()).then(|| CStr::from_ptr(file));
     let cwd = AT_FDCWD as i32;
-    let redirected = active()
-        && utils::redirect_at(dir.unwrap_or(cwd), file, utils::writable(flags), &mut path)
-            .is_some();
+    let at = dir.unwrap_or(cwd);
+    let write = utils::writable(flags);
     let open = |dir, name| match dir {
         Some(d) => openat::call(d, name, flags, mode),
         None => open::call(name, flags, mode),
     };
-    if redirected {
+    if active() && utils::redirect_at(at, name(), write, &mut path).is_some() {
         return native(open(dir.map(|_| cwd), path.as_ptr().cast()));
     }
     let fd = open(dir, file);
-    if fd >= 0 {
-        return fd;
+    if fd < 0 {
+        if let Some(link) = denied(name) {
+            return rootless_map_files::open_backing(link, flags, mode);
+        }
     }
-    denied(file).map_or_else(
-        || native(fd),
-        |link| rootless_map_files::open_backing(link, flags, mode),
-    )
+    native(fd)
 }
 #[cfg_attr(
     all(test, not(native_tests)),
@@ -37,18 +37,19 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
 )]
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
+    let name = || (!file.is_null()).then(|| CStr::from_ptr(file));
     let mode = (!flags.is_null()).then(|| CStr::from_ptr(flags));
     let write = mode.is_some_and(|s| s.to_bytes().iter().any(|b| matches!(b, b'w' | b'a' | b'+')));
-    if active() && utils::redirect_at(AT_FDCWD as i32, file, write, &mut path).is_some() {
+    if active() && utils::redirect_at(AT_FDCWD as i32, name(), write, &mut path).is_some() {
         return fopen::call(path.as_ptr().cast(), flags);
     }
     let stream = fopen::call(file, flags);
-    if !stream.is_null() {
-        return stream;
+    if stream.is_null() {
+        if let Some(link) = denied(name) {
+            return rootless_map_files::fopen_map_files(link, mode);
+        }
     }
-    denied(file).map_or(stream, |link| {
-        rootless_map_files::fopen_map_files(link, mode)
-    })
+    stream
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
@@ -132,7 +133,8 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
         let write = n == OPENAT && utils::writable(c as i32);
-        if utils::redirect_at(AT_FDCWD as i32, b as Name, write, &mut path).is_some() {
+        let name = (b != 0).then(|| CStr::from_ptr(b as Name));
+        if utils::redirect_at(AT_FDCWD as i32, name, write, &mut path).is_some() {
             return original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]);
         }
     }
@@ -160,7 +162,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
         33 if X86 => fd::dup2(fd, b as i32).into(),
         DUP3 => fd::dup3(fd, b as i32, c as i32).into(),
         FCNTL => fd::map_dup(fd, b as i32, c).unwrap_or_else(host),
-        fd::MEMFD => fd::memfd(a as Name, b as i32).into(),
+        fd::MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0).into(),
         _ => host(),
     }
 }
@@ -206,15 +208,15 @@ mod exports {
     // negative F_GETOWN results) unless duplicating a map descriptor.
     macro_rules! passthrough {
         ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(= $emulate:expr)?;)*) => {
-            $(
-                #[no_mangle]
-                unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+            alias! { $(
+                $name($($arg: $ty),*) -> $ret = {
                     $(if let Some(rc) = $emulate { return edge(rc) as $ret; })?
-                    let p = address!($name);
-                    if p.is_null() { return posix(-ENOSYS) as $ret; }
-                    transmute::<Ptr, unsafe extern "C" fn($($ty),*) -> $ret>(p)($($arg),*)
-                }
-            )*
+                    match symbol!(address!($name), ($($ty),*) -> $ret) {
+                        Some(call) => call($($arg),*),
+                        None => posix(-ENOSYS) as $ret,
+                    }
+                };
+            )* }
         };
     }
     passthrough! {

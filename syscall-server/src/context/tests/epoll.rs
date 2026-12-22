@@ -2,7 +2,7 @@
 use super::*;
 use std::time::Duration;
 unsafe extern "C" {
-    fn eventfd(init: u32, flags: i32) -> i32;
+    safe fn eventfd(init: u32, flags: i32) -> i32;
     fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
     fn sigpending(mask: *mut Mask) -> i32;
@@ -31,26 +31,29 @@ fn submit(fd: i32) {
     }
 }
 fn add(ep: i32, fd: i32, id: u64) {
-    let register = if map_type(fd) == RINGBUF {
-        bpftime_add_ringbuf_fd_to_epoll
-    } else {
-        bpftime_add_software_perf_event_fd_to_epoll
+    let register = match map_type(fd) {
+        RINGBUF => bpftime_add_ringbuf_fd_to_epoll,
+        _ => bpftime_add_software_perf_event_fd_to_epoll,
     };
     assert_eq!(register(fd, ep, id), 0);
 }
-fn mask() -> Mask {
+pub(crate) fn mask() -> Mask {
     let mut m = [0; 16];
-    assert_eq!(unsafe { pthread_sigmask(2, null(), &mut m) }, 0);
+    assert_eq!(pthread_sigmask(2, None, Some(&mut m)), 0);
     m
 }
-fn set(how: i32, bits: u64) {
+pub(crate) fn set(how: i32, bits: u64) {
     let mut m = [0; 16];
     m[0] = bits;
-    assert_eq!(unsafe { pthread_sigmask(how, &m, null_mut()) }, 0)
+    assert_eq!(pthread_sigmask(how, Some(&m), None), 0)
 }
 #[test]
 fn ready_once_and_restore_mask() {
     session(|| unsafe {
+        const UNUSED: Event = Event {
+            events: 4,
+            data: 99,
+        };
         let old = mask();
         for rb in [false, true] {
             for (n, ready) in [(0, 0), (1, 0), (1, 1), (2, 2)] {
@@ -74,16 +77,11 @@ fn ready_once_and_restore_mask() {
                     };
                     for &(cap, t) in waits {
                         for _ in 0..2 {
-                            let mut events = [const {
-                                Event {
-                                    events: 4,
-                                    data: 99,
-                                }
-                            }; 5];
-                            assert_eq!(pthread_sigmask(2, &before, null_mut()), 0);
+                            let mut events = [UNUSED; 5];
+                            assert_eq!(pthread_sigmask(2, Some(&before), None), 0);
                             let count = bpftime_epoll_wait(ep, events.as_mut_ptr(), cap, t);
                             let mut after = [0; 16];
-                            assert_eq!(pthread_sigmask(2, &old, &mut after), 0);
+                            assert_eq!(pthread_sigmask(2, Some(&old), Some(&mut after)), 0);
                             assert_eq!(after, before);
                             assert_eq!(count, cap.min(ready as i32));
                             let mut seen = 0;
@@ -93,9 +91,7 @@ fn ready_once_and_restore_mask() {
                                 assert_eq!(seen & (1 << id), 0);
                                 seen |= 1 << id;
                             }
-                            assert!(events[cap as usize..]
-                                .iter()
-                                .all(|e| e.events == 4 && e.data == 99));
+                            assert!(events[cap as usize..].iter().all(|e| *e == UNUSED));
                         }
                     }
                 }
@@ -110,20 +106,12 @@ fn create() -> i32 {
     check(unsafe { call(EPOLL_CREATE1, [CLOEXEC.into(), 0, 0, 0, 0, 0]) })
 }
 fn ctl(ep: i32, fd: i32, ev: &mut Event) -> i32 {
-    unsafe {
-        call(
-            EPOLL_CTL,
-            [ep.into(), 1, fd.into(), ev as *mut Event as i64, 0, 0],
-        )
-    }
+    let p = core::ptr::from_mut(ev) as i64;
+    unsafe { call(EPOLL_CTL, [ep.into(), 1, fd.into(), p, 0, 0]) }
 }
 fn wait(ep: i32, ev: &mut Event, t: i32) -> i32 {
-    unsafe {
-        call(
-            EPOLL_PWAIT,
-            [ep.into(), ev as *mut Event as i64, 1, t.into(), 0, 0],
-        )
-    }
+    let p = core::ptr::from_mut(ev) as i64;
+    unsafe { call(EPOLL_PWAIT, [ep.into(), p, 1, t.into(), 0, 0]) }
 }
 
 #[test]
@@ -136,7 +124,7 @@ fn registration_lifetime() {
         let copy = check(maps_dup(fd, -1));
         release(fd);
         assert_eq!(bpftime_is_epoll_handler(ep), 1);
-        let mut ev: [Event; 4] = zeroed();
+        let mut ev = [Event::default(); 4];
         let poll = |out: &mut [Event; 4]| bpftime_epoll_wait(ep, out.as_mut_ptr(), 4, 0);
         submit(copy);
         assert_eq!(poll(&mut ev), 1);
@@ -160,13 +148,8 @@ fn registration_lifetime() {
         assert_eq!(poll(&mut ev), 0);
         bpftime_local_epoll_on_fd_close(ep);
         assert_eq!(maps_dup(other, ep), ep);
-        assert_eq!(
-            (
-                bpftime_is_epoll_handler(ep),
-                (map_type(ep) == RINGBUF) as i32
-            ),
-            (0, 1)
-        );
+        assert_eq!(bpftime_is_epoll_handler(ep), 0);
+        assert_eq!(map_type(ep), RINGBUF);
         for fd in [registered, ep] {
             release(fd)
         }
@@ -177,7 +160,7 @@ fn registration_lifetime() {
             let ep = create();
             add(ep, other, 7);
             assert_eq!(call(nr, [other.into(), ep.into(), 0, 0, 0, 0]), ep);
-            assert_eq!((map_type(ep) == RINGBUF) as i32, 1);
+            assert_eq!(map_type(ep), RINGBUF);
             release(ep);
             assert_eq!(bpftime_is_epoll_handler(ep), 0);
             assert_eq!(bpftime_epoll_create_at(ep), ep);
@@ -188,23 +171,18 @@ fn registration_lifetime() {
 }
 #[test]
 fn kernel_ready_after_64() {
-    session(|| unsafe {
+    session(|| {
         let eps: Vec<_> = (0..70).map(|_| create()).collect();
         let ep = eps[69];
-        assert_eq!(
-            (
-                bpftime_is_epoll_handler(eps[0]),
-                bpftime_is_epoll_handler(ep)
-            ),
-            (1, 1)
-        );
+        assert_eq!(bpftime_is_epoll_handler(eps[0]), 1);
+        assert_eq!(bpftime_is_epoll_handler(ep), 1);
         let fd = check(eventfd(1, CLOEXEC));
         let mut ev = Event {
             events: 1,
             data: fd as u64,
         };
         assert_eq!(ctl(ep, fd, &mut ev), 0);
-        ev = zeroed();
+        ev = Event::default();
         assert_eq!(wait(ep, &mut ev, 0), 1);
         assert_eq!({ ev.data }, fd as u64);
         release(fd);
@@ -226,7 +204,7 @@ fn stop_signals() {
             assert!(active());
             let ep = create();
             assert_eq!(bpftime_is_epoll_handler(ep), 1);
-            let mut ev = zeroed();
+            let mut ev = Event::default();
             if matches!(mode, "ignore" | "default-term") {
                 set(1, 1 << 14);
                 assert_ne!(signal(15, usize::from(mode == "ignore")), usize::MAX);
