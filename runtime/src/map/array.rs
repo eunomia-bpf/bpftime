@@ -46,13 +46,10 @@ impl MapPlan {
     pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: *mut i32) -> Data {
         let key = read_key(k);
         let kind = self.array_kind;
-        if kind == 0 {
-            return self.slot(data, key, 0).unwrap_or(null_mut());
-        }
-        if kind == 1 {
-            let (cpu, err) = match cpu {
-                -1 => (0, null_mut()),
-                i32::MIN => (my_sched_getcpu(), err),
+        if kind < 2 {
+            let (cpu, err) = match (kind, cpu) {
+                (0, _) | (_, -1) => (0, null_mut()),
+                (_, i32::MIN) => (my_sched_getcpu(), err),
                 _ => (cpu, err),
             };
             return_if!(k.is_null(), fail(err, -ENOENT));
@@ -62,8 +59,7 @@ impl MapPlan {
         }
         // Map-of-maps uses unsigned keys and leaves err untouched on failure.
         let err = if kind == 4 { null_mut() } else { err };
-        let slot = self.fd_slot(data, key);
-        return_if!(slot.is_null(), fail(err, -EINVAL));
+        let slot = some_or_return!(self.fd_slot(data, key), fail(err, -EINVAL));
         return_if!(kind == 2, slot.cast());
         let entry = if slot.is_aligned() {
             load32(slot.cast()) as i32
@@ -91,9 +87,9 @@ impl MapPlan {
         dst.cast()
     }
     #[forbid(unsafe_code)]
-    fn fd_slot(&self, data: Data, key: u32) -> *mut i32 {
-        return_if!(self.array_kind != 4 && key > i32::MAX as u32, null_mut());
-        self.slot(data, key, 0).unwrap_or(null_mut()).cast()
+    fn fd_slot(&self, data: Data, key: u32) -> Option<*mut i32> {
+        return_if!(self.array_kind != 4 && key > i32::MAX as u32, None);
+        Some(self.slot(data, key, 0).ok()?.cast())
     }
     // A syscall includes padding. Keep its atomic widths identical to a
     // helper accessing just the value in one CPU slot.
@@ -129,13 +125,12 @@ impl MapPlan {
             Err(rc) => return rc,
         };
         return_if!(flags == BPF_NOEXIST, -EEXIST);
+        let store = |off, n| atomic_store_bytes(dst.add(off), v.add(off), n);
         match self.size {
-            _ if all => {
-                self.cpu_parts(move |off, n| atomic_store_bytes(dst.add(off), v.add(off), n))
-            }
-            8 => atomic_store_bytes(dst, v, 8),
-            4 => atomic_store_bytes(dst, v, 4),
-            n => atomic_store_bytes(dst, v, n as usize),
+            _ if all => self.cpu_parts(store),
+            8 => store(0, 8),
+            4 => store(0, 4),
+            n => store(0, n as usize),
         }
         0
     }
@@ -157,11 +152,11 @@ pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64
 impl MapPlan {
     pub(crate) unsafe fn fd_store(&self, d: Data, k: Key, value: Option<Key>) -> i64 {
         let kind = self.array_kind;
-        let slot = self.fd_slot(d, read_key(k));
-        return_if!(slot.is_null() || !matches!(kind, 2 | 3), -EINVAL);
+        return_if!(!matches!(kind, 2 | 3), -EINVAL);
+        let slot = some_or_return!(self.fd_slot(d, read_key(k)), -EINVAL);
         let entry = if let Some(value) = value {
             return_if!(value.is_null(), -EINVAL);
-            let v = value.cast::<i32>().read_unaligned();
+            let v = read_key(value) as i32;
             match kind {
                 2 => v,
                 _ if crate::ffi::is_program(v) => prog_entry(v),

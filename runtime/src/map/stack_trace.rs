@@ -4,6 +4,7 @@ use crate::{
     sys::{EBUSY, EEXIST, EINVAL, ENOENT},
 };
 use core::{
+    mem::MaybeUninit,
     ptr,
     sync::atomic::{AtomicU64, Ordering::*},
 };
@@ -65,8 +66,10 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     return_if!(current == 0, -ENOENT);
     return_if!(!claim(state, current), -EBUSY);
     if !out.is_null() {
-        for (i, v) in slot.iter().enumerate() {
-            out.add(i).write_unaligned(v.load(Acquire));
+        // The caller's output may be unaligned and initially uninitialized.
+        let dst = core::slice::from_raw_parts_mut(out.cast::<MaybeUninit<[u8; 8]>>(), slot.len());
+        for (d, v) in dst.iter_mut().zip(slot) {
+            d.write(v.load(Acquire).to_ne_bytes());
         }
     }
     state.store(0, Release);
@@ -74,17 +77,10 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
 }
 pub(crate) unsafe fn next_key(m: &StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     return_if!(next.is_null(), -EINVAL);
-    let start = if key.is_null() {
-        0
-    } else {
-        let k = ptr::read_unaligned(key);
-        return_if!(k >= m.entries(), -ENOENT);
-        k + 1
-    };
-    let i = some_or_return!(
-        (start..m.entries()).find(|&i| !lookup(m, i).is_null()),
-        -ENOENT
-    );
-    next.write_unaligned(i);
+    let k = crate::sys::read_key(key.cast());
+    return_if!(!key.is_null() && k >= m.entries(), -ENOENT);
+    let start = k.wrapping_add(1); // A null key starts at zero.
+    let found = (start..m.entries()).find(|&i| !lookup(m, i).is_null());
+    next.write_unaligned(some_or_return!(found, -ENOENT));
     0
 }
