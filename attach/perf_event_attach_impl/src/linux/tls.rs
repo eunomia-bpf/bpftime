@@ -9,13 +9,17 @@ unsafe fn tid_offset() -> Option<usize> {
         let base: *const u8;
         core::arch::asm!("mov {}, fs:[0]",out(reg)base);
         if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
-            let id = call(186, 0, 0, 0) as i32;
+            let id = linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32;
             return core::iter::once(0x2d0)
                 .chain((0x100..=0x600).step_by(4))
                 .find(|&i| base.add(i).cast::<i32>().read() == id);
         }
     }
     None
+}
+fn is_tcb(bytes: &[u8], base: u64) -> bool {
+    let addr = base.to_ne_bytes();
+    bytes.starts_with(&addr) && bytes.get(16..24) == Some(&addr)
 }
 fn region(s: &[u8]) -> Option<(u64, usize)> {
     let mut fields = s.splitn(3, |&b| b == b'-' || b == b' ');
@@ -76,8 +80,8 @@ impl Tls {
             }
         }
     }
-    unsafe fn scan(&mut self, pid: i32, off: usize) {
-        let Some(file) = File::open(path(pid, 0, c"maps").as_ptr()) else {
+    fn scan(&mut self, pid: i32, off: usize) {
+        let Some(file) = File::open(pid, 0, c"maps") else {
             return;
         };
         let mut lines = [0; 8192];
@@ -87,18 +91,11 @@ impl Tls {
             if n == 0 {
                 break;
             }
-            let Some(chunk) = lines.get(..used + n) else {
-                break;
-            };
-            let mut parts = chunk.split(|&b| b == b'\n').peekable();
-            while let Some(line) = parts.next() {
-                if parts.peek().is_none() {
-                    used = line.len();
-                    break;
-                }
-                let Some((addr, len)) = region(line) else {
-                    continue;
-                };
+            let end = used + n;
+            let Some(chunk) = lines.get(..end) else { break };
+            let mut parts = chunk.split(|&b| b == b'\n');
+            used = parts.next_back().unwrap_or_default().len();
+            for (addr, len) in parts.filter_map(region) {
                 let Some(dst) = self.buf.get_mut(..len) else {
                     continue;
                 };
@@ -106,18 +103,18 @@ impl Tls {
                     continue;
                 }
                 for i in (0..=len - off - 4).step_by(16) {
-                    let ptr = self.buf.as_ptr().add(i);
                     let base = addr + i as u64;
-                    if ptr.cast::<u64>().read_unaligned() == base
-                        && ptr.add(16).cast::<u64>().read_unaligned() == base
-                    {
-                        self.record(pid, base, ptr.add(off).cast::<i32>().read_unaligned());
+                    let Some(tcb) = self.buf.get(i..) else { break };
+                    if is_tcb(tcb, base) {
+                        if let Some(id) = tcb.get(off..).and_then(|s| s.first_chunk()) {
+                            self.record(pid, base, i32::from_ne_bytes(*id));
+                        }
                     }
                 }
             }
-            let end = chunk.len();
-            let data = lines.as_mut_ptr();
-            data.add(end - used).copy_to(data, used);
+            if used <= end {
+                lines.copy_within(end - used..end, 0);
+            }
         }
         let list = off as u64 - 16;
         let mut i = 0;
@@ -138,8 +135,7 @@ impl Tls {
                 let mut hdr = [0; 24];
                 let mut id = [0; 4];
                 if copy(pid, next, &mut hdr)
-                    && hdr[..8] == next.to_ne_bytes()
-                    && hdr[16..] == next.to_ne_bytes()
+                    && is_tcb(&hdr, next)
                     && copy(pid, next.wrapping_add(off as u64), &mut id)
                 {
                     self.record(pid, next, i32::from_ne_bytes(id));
