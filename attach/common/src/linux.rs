@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 include!("sys.rs");
-use super::{elf, Id};
+use super::{elf, Id, Path};
 use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
@@ -20,12 +20,29 @@ pub fn read(fd: i32, buf: &mut [u8]) -> usize {
     unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
 }
 
-pub(super) unsafe fn map(len: usize, prot: usize, flags: usize, fd: isize) -> *mut u8 {
-    linux!(9, 222, 0, len, prot, flags, fd, 0).max(0) as *mut u8
+// Retry an unusually long module name outside the loader lock. Most
+// batches fit on the stack and need no mapping.
+#[derive(Default)]
+pub struct LongPath(*mut Path);
+impl LongPath {
+    pub fn get(&mut self) -> Option<&mut Path> {
+        // Private anonymous storage, borrowed only until the next mutable access.
+        unsafe {
+            if self.0.is_null() {
+                self.0 = linux!(9, 222, 0, 4096, 3, 0x22, -1isize, 0).max(0) as *mut Path;
+            }
+            self.0.as_mut()
+        }
+    }
 }
-pub(super) unsafe fn munmap(p: *mut u8, len: usize) {
-    linux!(11, 215, p, len, 0, 0, 0, 0);
+impl Drop for LongPath {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { linux!(11, 215, self.0, 4096, 0, 0, 0, 0) };
+        }
+    }
 }
+
 // LP64 newfstatat: dev, ino and size are at byte offsets 0, 8 and 48.
 fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
     let mut st = [0u64; 18];
@@ -44,14 +61,14 @@ pub fn id(path: &CStr) -> Option<Id> {
 pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
     unsafe {
         let (p, n) = with_file(path, 0, |fd| {
-            let n = stat(fd, c"").map_or(0, |st| st[6] as isize);
-            let p = (n >= 64).then(|| map(n as usize, 1, 2, fd as isize))?;
+            let n = stat(fd, c"")?[6] as isize;
+            let p = (n >= 64).then(|| linux!(9, 222, 0, n, 1, 2, fd, 0).max(0) as *mut u8)?;
             (!p.is_null()).then_some((p, n as usize))
         })??;
         let bytes = core::slice::from_raw_parts(p, n);
         let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
         let pc = elf::symbol(bytes, name.to_bytes_with_nul()).and_then(|v| bias.checked_add(v));
-        munmap(p, n);
+        linux!(11, 215, p, n, 0, 0, 0, 0);
         pc
     }
 }
