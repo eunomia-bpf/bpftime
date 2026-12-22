@@ -39,6 +39,16 @@ macro_rules! some_or_return {
     };
 }
 
+// Preserve the negative status when a fallible operation reaches an ABI callback.
+macro_rules! status {
+    ($result:expr) => {
+        match $result {
+            Ok(v) => v,
+            Err(code) => return code as _,
+        }
+    };
+}
+
 // Single-expression C entry points share the same export attributes.
 // The header generator reads each signature directly from the invocation.
 macro_rules! export {
@@ -52,10 +62,27 @@ macro_rules! export {
 
 // The header generator selects the records used by native callers.
 macro_rules! record {
+    ($name:ident { $($field:ident: $ty:ty = $default:expr),+ $(,)? }) => {
+        record!($name { $($field: $ty),+ });
+        impl Default for $name {
+            fn default() -> Self { Self { $($field: $default),+ } }
+        }
+    };
     ($name:ident { $($field:ident: $ty:ty),* $(,)? } $(, $derive:ident)*) => {
         #[repr(C)]
         #[derive($($derive),*)]
         pub struct $name { $(pub $field: $ty,)* }
+    };
+}
+// Run each case in its fixture. Keep a distinct test entry point so the
+// child process can select it by name, including for parallel test runs.
+#[cfg(test)]
+macro_rules! fixture {
+    ($setup:ident, $name:ident, $body:expr) => {
+        #[test]
+        fn $name() {
+            $setup($body)
+        }
     };
 }
 mod attach;

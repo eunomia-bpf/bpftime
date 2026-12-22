@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MIT
 #[cfg(target_os = "linux")]
-const SYS_BPF: usize = if cfg!(target_arch = "x86_64") {
-    321
-} else {
-    280
-};
+const SYS_BPF: usize = if crate::sys::helpers::X86 { 321 } else { 280 };
 
 /// BPF_OBJ_GET_INFO_BY_FD: fd @0, length @4, info pointer @8.
 /// Only the leading type/id words of bpf_prog_info are needed.

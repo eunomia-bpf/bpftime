@@ -2,10 +2,10 @@
 use super::*;
 
 unsafe fn read(dst: usize, src: usize, len: isize) -> i64 {
-    bpftime_probe_read(dst, len, src, 0, 0)
+    probe(dst, len as usize, src)
 }
-unsafe fn write(dst: usize, src: usize, len: isize) -> i64 {
-    bpftime_probe_write_user(dst, src, len, 0, 0)
+pub(super) unsafe fn write(dst: usize, src: usize, len: isize) -> i64 {
+    probe_write_user(dst, src, len, 0, 0)
 }
 
 unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
@@ -60,7 +60,7 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
             let base = task() as usize;
             assert_ne!(base, 0);
             assert_eq!(base % 64, 0);
-            let slot = bpftime_get_current_task_tpbase_offset() as usize;
+            let slot = tp_offset() as usize;
             let matches = (0..sys::task::SIZE)
                 .step_by(8)
                 .filter(|i| ((base + i) as *const u64).read() == sys::task::tp());
@@ -73,9 +73,10 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[test]
-fn task_helpers_share_only_the_calling_threads_storage() {
-    shared(|| unsafe {
+fixture!(
+    shared,
+    task_helpers_share_only_the_calling_threads_storage,
+    || unsafe {
         (*bpftime_config()).task_offsets = 40 << 48 | 32 << 32 | 24 << 16 | 16;
         let call = |id| {
             let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
@@ -114,8 +115,8 @@ fn task_helpers_share_only_the_calling_threads_storage() {
         (*bpftime_config()).task_offsets = 0xffff_ffff_0018_fffc;
         assert_eq!(call(35), base);
         assert_eq!(word(base + sys::task::SIZE - 4), 0);
-    });
-}
+    }
+);
 
 #[test]
 fn copy_and_faults() {
@@ -170,8 +171,8 @@ fn strings_at_guard_page() {
             assert_eq!(copy(d, 8, s as u64), 2);
             assert_eq!(&buf[..2], b"a\0");
             let a = c"a".as_ptr().cast();
-            assert_eq!(bpftime_strncmp(s, 8, a), 0);
-            assert_eq!(bpftime_strncmp(core::ptr::null(), 1, a), -EINVAL);
+            assert_eq!(strncmp(s, 8, a), 0);
+            assert_eq!(strncmp(core::ptr::null(), 1, a), -EINVAL);
             s.add(1).write(b'b');
             buf.fill(b'x');
             assert_eq!(copy(d, 8, s as u64), -EFAULT);
@@ -180,8 +181,7 @@ fn strings_at_guard_page() {
     }
 }
 
-#[test]
-fn preserves_sigsegv_handlers() {
+fixture!(isolated, preserves_sigsegv_handlers, || unsafe {
     const SEGV: i32 = 11;
     static COUNT: AtomicI32 = AtomicI32::new(0);
     extern "C" fn first(_: i32) {
@@ -194,23 +194,21 @@ fn preserves_sigsegv_handlers() {
         fn signal(sig: i32, handler: usize) -> usize;
         fn raise(sig: i32) -> i32;
     }
-    isolated(|| unsafe {
-        let probe = || {
-            let mut dst = 0i32;
-            read((&raw mut dst) as usize, (&1i32 as *const _) as usize, 4) == 0 && dst == 1
-        };
-        assert!(probe());
-        child(|| signal(SEGV, 0) != usize::MAX && probe() && signal(SEGV, 0) == 0);
-        assert_ne!(signal(SEGV, first as *const () as usize), usize::MAX);
-        assert!(probe());
-        assert_eq!(thread::spawn(|| raise(SEGV)).join().unwrap(), 0);
-        assert_eq!(COUNT.load(SeqCst), 1);
-        assert_ne!(signal(SEGV, second as *const () as usize), usize::MAX);
-        assert!(probe());
-        assert_eq!(raise(SEGV), 0);
-        assert_eq!(COUNT.load(SeqCst), 3);
-    })
-}
+    let probe = || {
+        let mut dst = 0i32;
+        read((&raw mut dst) as usize, (&1i32 as *const _) as usize, 4) == 0 && dst == 1
+    };
+    assert!(probe());
+    child(|| signal(SEGV, 0) != usize::MAX && probe() && signal(SEGV, 0) == 0);
+    assert_ne!(signal(SEGV, first as *const () as usize), usize::MAX);
+    assert!(probe());
+    assert_eq!(thread::spawn(|| raise(SEGV)).join().unwrap(), 0);
+    assert_eq!(COUNT.load(SeqCst), 1);
+    assert_ne!(signal(SEGV, second as *const () as usize), usize::MAX);
+    assert!(probe());
+    assert_eq!(raise(SEGV), 0);
+    assert_eq!(COUNT.load(SeqCst), 3);
+});
 
 #[cfg(all(
     target_os = "linux",
@@ -245,113 +243,106 @@ mod window {
         }
     }
 
-    #[test]
-    fn descending_reads_and_page_bounds() {
-        checked(|| unsafe {
-            pages(1, |p, n| {
-                let mut buf = [0u64; 128];
-                let d = buf.as_mut_ptr() as usize;
-                let slot = |i: usize| p + 8 * i;
-                let load = |i| {
-                    assert_eq!(read(d, slot(i), 8), 0);
-                    (d as *const u64).read()
-                };
-                let store = |i, v| (slot(i) as *mut u64).write(v);
-                let cfg = bpftime_config();
-                cfg.write(crate::config::defaults(b"", b""));
-                event(|| {
-                    assert_eq!(load(255), 0);
-                    for i in [254, 253, 256] {
-                        store(i, 1);
-                    }
-                    for i in [256, 254, 253, 231] {
-                        assert_eq!(load(i), 0);
-                    }
-                    store(207, 2);
-                    assert_eq!(load(207), 0);
-                    assert_eq!(read(d, slot(300), 1024), 0);
-                    assert_eq!(load(270), 0);
-                    store(246, 5);
-                    assert_eq!(load(246), 0);
-                });
-                event(|| {
-                    assert_eq!(load(207), 2);
-                    (*cfg).probe_read_window_bytes = 0;
-                    store(207, 3);
-                    assert_eq!(load(207), 3);
-                });
-                (*cfg).probe_read_window_bytes = 512;
-                (*cfg).probe_read_lookbehind_bytes = 0;
-                event(|| {
-                    assert_eq!(load(255), 0);
-                    store(254, 4);
-                    assert_eq!(load(254), 4);
-                });
-                cfg.write(crate::config::defaults(b"", b""));
-                let end = p + n;
-                for i in 0..n {
-                    ((p + i) as *mut u8).write((i * 31 + 7) as u8);
+    fixture!(checked, descending_reads_and_page_bounds, || unsafe {
+        pages(1, |p, n| {
+            let mut buf = [0u64; 128];
+            let d = buf.as_mut_ptr() as usize;
+            let slot = |i: usize| p + 8 * i;
+            let load = |i| {
+                assert_eq!(read(d, slot(i), 8), 0);
+                (d as *const u64).read()
+            };
+            let store = |i, v| (slot(i) as *mut u64).write(v);
+            let cfg = bpftime_config();
+            cfg.write(crate::config::defaults(b"", b""));
+            event(|| {
+                assert_eq!(load(255), 0);
+                for i in [254, 253, 256] {
+                    store(i, 1);
                 }
-                event(|| {
-                    for (off, len) in [(0, 16), (8, 16), (24, 8), (n - 16, 16), (n - 8, 8)] {
-                        (d as *mut u8).write_bytes(0, 32);
-                        assert_eq!(read(d, p + off, len), 0);
-                        let bytes = |a| core::slice::from_raw_parts(a as *const u8, len as usize);
-                        assert_eq!(bytes(d), bytes(p + off));
-                    }
-                    for (src, len) in [(end, 8), (end - 8, 16), (end - 16, 32), (0, 16), (4096, 16)]
-                    {
-                        assert_eq!(read(d, src, len), -EFAULT);
-                    }
-                });
-                *(p as *mut u8) ^= 0x5a;
-                assert_eq!(load(0) as u8, 7 ^ 0x5a);
-            })
+                for i in [256, 254, 253, 231] {
+                    assert_eq!(load(i), 0);
+                }
+                store(207, 2);
+                assert_eq!(load(207), 0);
+                assert_eq!(read(d, slot(300), 1024), 0);
+                assert_eq!(load(270), 0);
+                store(246, 5);
+                assert_eq!(load(246), 0);
+            });
+            event(|| {
+                assert_eq!(load(207), 2);
+                (*cfg).probe_read_window_bytes = 0;
+                store(207, 3);
+                assert_eq!(load(207), 3);
+            });
+            (*cfg).probe_read_window_bytes = 512;
+            (*cfg).probe_read_lookbehind_bytes = 0;
+            event(|| {
+                assert_eq!(load(255), 0);
+                store(254, 4);
+                assert_eq!(load(254), 4);
+            });
+            cfg.write(crate::config::defaults(b"", b""));
+            let end = p + n;
+            for i in 0..n {
+                ((p + i) as *mut u8).write((i * 31 + 7) as u8);
+            }
+            event(|| {
+                for (off, len) in [(0, 16), (8, 16), (24, 8), (n - 16, 16), (n - 8, 8)] {
+                    (d as *mut u8).write_bytes(0, 32);
+                    assert_eq!(read(d, p + off, len), 0);
+                    let bytes = |a| core::slice::from_raw_parts(a as *const u8, len as usize);
+                    assert_eq!(bytes(d), bytes(p + off));
+                }
+                for (src, len) in [(end, 8), (end - 8, 16), (end - 16, 32), (0, 16), (4096, 16)] {
+                    assert_eq!(read(d, src, len), -EFAULT);
+                }
+            });
+            *(p as *mut u8) ^= 0x5a;
+            assert_eq!(load(0) as u8, 7 ^ 0x5a);
         })
-    }
+    });
 
-    #[test]
-    fn snapshots_and_write_invalidation() {
-        checked(|| unsafe {
-            pages(1, |s, _| {
-                let mut dst = [0u64; 4];
-                let d = dst.as_mut_ptr() as usize;
-                let src = s as *mut [u64; 4];
-                src.write([7, 8, 0, 0]);
+    fixture!(checked, snapshots_and_write_invalidation, || unsafe {
+        pages(1, |s, _| {
+            let mut dst = [0u64; 4];
+            let d = dst.as_mut_ptr() as usize;
+            let src = s as *mut [u64; 4];
+            src.write([7, 8, 0, 0]);
+            assert_eq!(read(d, s, 16), 0);
+            assert_eq!(&dst[..2], &[7, 8]);
+            event(|| {
+                assert_eq!(preserves_errno(12345, || read(1, s, 16)), -EFAULT);
+                src.write([1, 2, 3, 4]);
                 assert_eq!(read(d, s, 16), 0);
-                assert_eq!(&dst[..2], &[7, 8]);
+                assert_eq!(&dst[..2], &[1, 2]);
+                assert_eq!(read(0, s, 16), -EFAULT);
+            });
+            for len in [16, 32] {
+                src.write([1, 2, 3, 4]);
                 event(|| {
-                    assert_eq!(preserves_errno(12345, || read(1, s, 16)), -EFAULT);
-                    src.write([1, 2, 3, 4]);
-                    assert_eq!(read(d, s, 16), 0);
-                    assert_eq!(&dst[..2], &[1, 2]);
-                    assert_eq!(read(0, s, 16), -EFAULT);
-                });
-                for len in [16, 32] {
-                    src.write([1, 2, 3, 4]);
-                    event(|| {
-                        assert_eq!(read(d, s, len), 0);
-                        assert_eq!(dst[0], 1);
-                        (*src)[0] = 99;
-                        dst.fill(0);
-                        assert_eq!(read(d, s, len), 0);
-                        assert_eq!(dst[0], 1);
-                    });
                     assert_eq!(read(d, s, len), 0);
-                    assert_eq!(dst[0], 99);
-                    (*src)[0] = 77;
-                    event(|| {
-                        assert_eq!(read(d, s, len), 0);
-                        assert_eq!(dst[0], 77);
-                        let next = [33u64, 44];
-                        assert_eq!(write(s, next.as_ptr() as usize, 16), 0);
-                        assert_eq!(read(d, s, 16), 0);
-                        assert_eq!(&dst[..2], &next);
-                    });
-                }
-            })
+                    assert_eq!(dst[0], 1);
+                    (*src)[0] = 99;
+                    dst.fill(0);
+                    assert_eq!(read(d, s, len), 0);
+                    assert_eq!(dst[0], 1);
+                });
+                assert_eq!(read(d, s, len), 0);
+                assert_eq!(dst[0], 99);
+                (*src)[0] = 77;
+                event(|| {
+                    assert_eq!(read(d, s, len), 0);
+                    assert_eq!(dst[0], 77);
+                    let next = [33u64, 44];
+                    assert_eq!(write(s, next.as_ptr() as usize, 16), 0);
+                    assert_eq!(read(d, s, 16), 0);
+                    assert_eq!(&dst[..2], &next);
+                });
+            }
         })
-    }
+    });
 
     #[inline(never)]
     unsafe fn dirty_stack() {
@@ -360,66 +351,54 @@ mod window {
             core::ptr::write_volatile(word, 0x7fffdead00000000);
         }
     }
-    #[test]
-    fn exact_copies_and_full_width_flags() {
-        checked(|| unsafe {
-            pages(2, |p, n| {
-                let mut dst = [0u8; 8192];
-                let d = dst.as_mut_ptr() as usize;
-                let src = core::slice::from_raw_parts_mut(p as *mut u8, 8192);
-                for (i, b) in src.iter_mut().enumerate() {
-                    *b = (i * 31 + 7) as u8;
+    fixture!(checked, exact_copies_and_full_width_flags, || unsafe {
+        pages(2, |p, n| {
+            let mut dst = [0u8; 8192];
+            let d = dst.as_mut_ptr() as usize;
+            let src = core::slice::from_raw_parts_mut(p as *mut u8, 8192);
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i * 31 + 7) as u8;
+            }
+            event(|| {
+                for len in [16, 8192, 16] {
+                    dst.fill(0);
+                    assert_eq!(read(d, p, len as isize), 0);
+                    assert_eq!(dst[..len], src[..len]);
                 }
+            });
+            let a = p + 64;
+            let b = a + n;
+            let check = |s, val| {
+                (s as *mut u64).write(val);
+                dirty_stack();
+                assert_eq!(read(d, s, 8), 0);
+                assert_eq!((d as *const u64).read_unaligned(), val);
+            };
+            check(a, 0x1122334455667788);
+            event(|| {
+                check(a, 0x1122334455667788);
+                check(b, 0x8877665544332211);
+            });
+            let v = 0xaabbccddeeff0011u64;
+            dirty_stack();
+            assert_eq!(write(a, (&raw const v) as usize, 8), 0);
+            assert_eq!((a as *const u64).read(), v);
+        })
+    });
+
+    fixture!(checked, independent_threads, || {
+        crate::ffi::tests::parallel(8, |t| unsafe {
+            let src: [u64; 64] = core::array::from_fn(|i| t as u64 * 1000 + i as u64);
+            let mut dst = [0u64; 2];
+            for _ in 0..2000 {
                 event(|| {
-                    for len in [16, 8192, 16] {
-                        dst.fill(0);
-                        assert_eq!(read(d, p, len as isize), 0);
-                        assert_eq!(dst[..len], src[..len]);
+                    for pair in src.as_chunks::<2>().0 {
+                        let to = dst.as_mut_ptr() as usize;
+                        assert_eq!(read(to, pair.as_ptr() as usize, 16), 0);
+                        assert_eq!(&dst, pair);
                     }
                 });
-                let a = p + 64;
-                let b = a + n;
-                let check = |s, val| {
-                    (s as *mut u64).write(val);
-                    dirty_stack();
-                    assert_eq!(read(d, s, 8), 0);
-                    assert_eq!((d as *const u64).read_unaligned(), val);
-                };
-                check(a, 0x1122334455667788);
-                event(|| {
-                    check(a, 0x1122334455667788);
-                    check(b, 0x8877665544332211);
-                });
-                let v = 0xaabbccddeeff0011u64;
-                dirty_stack();
-                assert_eq!(write(a, (&raw const v) as usize, 8), 0);
-                assert_eq!((a as *const u64).read(), v);
-            })
+            }
         })
-    }
-
-    #[test]
-    fn independent_threads() {
-        checked(|| {
-            thread::scope(|scope| {
-                for t in 0..8 {
-                    scope.spawn(move || unsafe {
-                        let src: [u64; 64] = core::array::from_fn(|i| t * 1000 + i as u64);
-                        let mut dst = [0u64; 2];
-                        for _ in 0..2000 {
-                            event(|| {
-                                for pair in src.as_chunks::<2>().0 {
-                                    assert_eq!(
-                                        read(dst.as_mut_ptr() as usize, pair.as_ptr() as usize, 16),
-                                        0
-                                    );
-                                    assert_eq!(&dst, pair);
-                                }
-                            });
-                        }
-                    });
-                }
-            })
-        })
-    }
+    });
 }

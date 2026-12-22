@@ -152,12 +152,9 @@ fn call_admission() {
 #[cfg(target_arch = "x86_64")]
 fn fetch_atomic_base() {
     let safe = |regs, imm| {
-        ubpf_jit_safe(core::iter::once(Insn {
-            code: 0xdb,
-            regs,
-            off: 0,
-            imm,
-        }))
+        let mut op = word(0xdb, imm);
+        op.regs = regs;
+        ubpf_jit_safe(core::iter::once(op))
     };
     assert!(!safe(0x10, 1));
     assert!(safe(0x11, 1) && safe(0x10, 0xe1) && safe(0x10, 0xf1));

@@ -41,7 +41,7 @@ unsafe fn target(
     (new, cache.is_null(), None)
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
-    return_if!(bpftime_is_prog_array(map) == 0, -1);
+    return_if!(map_type(map) != PROG_ARRAY, -1);
     let entry = bpftime_map_lookup_elem_with_origin(map, (&raw const index).cast(), true);
     return_if!(entry.is_null(), -1);
     let fd = entry.cast::<i32>().read_unaligned();
@@ -109,10 +109,16 @@ pub unsafe fn offload(
         false
     );
     return_if!(index.is_some_and(|idx| !trigger((*p).name, idx)), false);
-    let ring = some_or_return!(bpftime_async_ring().as_ref(), false);
+    let raw_ring = bpftime_async_ring();
+    let ring = some_or_return!(raw_ring.as_ref(), false);
     (*t).pushing = true;
-    let i = claim_or_get_async_slot();
-    let slot = bpftime_async_slot(i);
+    let cpu = execution_tls();
+    let mut i = cpu.slot.get();
+    if i < 0 && cpu.cpu.get() == super::platform::LAZY_UNSET {
+        i = cpu.claim(super::platform::LAZY_UNSET);
+    }
+
+    let slot = ring_slot(raw_ring, i);
     let ok = !slot.is_null() && (*slot).frame.ready.load(Acquire) == 0;
     let count = if ok {
         let s = &raw mut (*slot).frame;
@@ -137,7 +143,7 @@ pub unsafe fn offload(
         (*s).stack_rsp = 0;
         #[cfg(target_os = "linux")]
         if flags & 8 != 0 && ring.max_stack_bytes != 0 {
-            let stack = bpftime_async_stack(i);
+            let stack = ring_stack(raw_ring, i);
             let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
             let off = sp_index * 8;
             if n >= off + 8 {

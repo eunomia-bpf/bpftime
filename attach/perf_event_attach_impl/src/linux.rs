@@ -47,7 +47,7 @@ fn comm_ptr(name: &[c_char; 16]) -> Name {
     }
 }
 unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, len: usize) {
-    let tls = bpftime_tls_state();
+    let tls = helper_tls();
     if tls.is_null() {
         return;
     }
@@ -57,16 +57,17 @@ unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, l
     slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr) -> usize {
-    let Some(ring) = bpftime_async_ring().as_ref() else {
+    let raw_ring = bpftime_async_ring();
+    let Some(ring) = raw_ring.as_ref() else {
         return 0;
     };
-    let tls = bpftime_tls_state();
+    let tls = helper_tls();
     if tls.is_null() {
         return 0;
     }
     let mut drained = 0;
     for i in 0..ring.capacity as i32 {
-        let Some(slot) = bpftime_async_slot(i).as_ref() else {
+        let Some(slot) = ring_slot(raw_ring, i).as_ref() else {
             continue;
         };
         let s = &slot.frame;
@@ -93,7 +94,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                         stack_rsp: s.stack_rsp,
                         stack_data: match s.stack_len {
                             0 => null(),
-                            _ => bpftime_async_stack(i),
+                            _ => ring_stack(raw_ring, i),
                         },
                         stack_len: s.stack_len as usize,
                         comm: comm_ptr(&s.comm),

@@ -80,7 +80,7 @@ fn next(old: u64) -> u32 {
 
 pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
     let valid = || match ring {
-        true => bpftime_is_ringbuf_map(fd) != 0,
+        true => map_type(fd) == RINGBUF,
         false => !bpftime_perf_data(fd).is_null(),
     };
     let Some(owner) = owner(ep).filter(|_| valid()) else {
@@ -135,7 +135,7 @@ pub fn on_replace(fd: i32, ring: Ptr) {
             }
         }
         let other = alias.get_or_insert_with(|| {
-            let ring = if ring.is_null() && bpftime_is_ringbuf_map(fd) != 0 {
+            let ring = if ring.is_null() && map_type(fd) == RINGBUF {
                 bpftime_map_storage(fd).cast()
             } else {
                 ring

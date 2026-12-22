@@ -36,19 +36,6 @@ struct bpf_map_attr {
 	uint64_t gpu_thread_count;
 };
 
-// Register process-local callbacks for external map types. The server
-// must enable external maps before dispatching operations to these callbacks.
-struct bpftime_map_ops {
-	int (*alloc_map)(int id, const char *name, struct bpf_map_attr attr);
-	void (*map_free)(int id);
-	void *(*elem_lookup)(int id, const void *key, bool from_syscall);
-	long (*elem_update)(int id, const void *key, const void *value,
-			    uint64_t flags, bool from_syscall);
-	long (*elem_delete)(int id, const void *key, bool from_syscall);
-	int (*map_get_next_key)(int id, const void *key, void *next_key,
-				bool from_syscall);
-};
-
 typedef struct bpf_map_attr bpftime_map_attr;
 typedef enum shm_open_type bpftime_shm_open_type;
 typedef int bpftime_map_type_id;

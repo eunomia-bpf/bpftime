@@ -13,20 +13,15 @@ fn source(rb: bool) -> i32 {
         return ring();
     }
     unsafe {
-        let fd = check(bpftime_add_software_perf_event_at(-1, 0, 0, 0));
-        assert!(!bpftime_get_software_perf_event_raw_buffer(
-            fd,
-            2 * getpagesize() as usize,
-            null_mut()
-        )
-        .is_null());
+        let fd = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
+        assert!(perf_mapping(bpftime_perf_data(fd), 2 * getpagesize() as usize).is_ok());
         fd
     }
 }
 fn submit(fd: i32) {
     unsafe {
-        if bpftime_is_ringbuf_map(fd) != 0 {
-            let p = bpftime_ringbuf_reserve(fd, 8);
+        if map_type(fd) == RINGBUF {
+            let p = ring_reserve(fd, 8).unwrap();
             assert!(!p.is_null());
             p.cast::<u64>().write(42);
             bpftime_ringbuf_submit(fd, p, 0);
@@ -36,7 +31,7 @@ fn submit(fd: i32) {
     }
 }
 fn add(ep: i32, fd: i32, id: u64) {
-    let register = if bpftime_is_ringbuf_map(fd) != 0 {
+    let register = if map_type(fd) == RINGBUF {
         bpftime_add_ringbuf_fd_to_epoll
     } else {
         bpftime_add_software_perf_event_fd_to_epoll
@@ -164,7 +159,10 @@ fn registration_lifetime() {
         bpftime_local_epoll_on_fd_close(ep);
         assert_eq!(bpftime_maps_dup(other, ep), ep);
         assert_eq!(
-            (bpftime_is_epoll_handler(ep), bpftime_is_ringbuf_map(ep)),
+            (
+                bpftime_is_epoll_handler(ep),
+                (map_type(ep) == RINGBUF) as i32
+            ),
             (0, 1)
         );
         for fd in [registered, ep] {
@@ -177,7 +175,7 @@ fn registration_lifetime() {
             let ep = create();
             add(ep, other, 7);
             assert_eq!(call(nr, [other.into(), ep.into(), 0, 0, 0, 0]), ep);
-            assert_eq!(bpftime_is_ringbuf_map(ep), 1);
+            assert_eq!((map_type(ep) == RINGBUF) as i32, 1);
             release(ep);
             assert_eq!(bpftime_is_epoll_handler(ep), 0);
             assert_eq!(bpftime_epoll_create_at(ep), ep);

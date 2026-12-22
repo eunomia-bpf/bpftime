@@ -371,7 +371,7 @@ mod transformer {
         A.create(5); // BPF_PROG_TYPE_TRACEPOINT
         const SYS_GETPGID: i32 = 121;
         let enter = 0x40000000 + 2 * (SYS_GETPGID + 1);
-        A.link(unsafe { bpftime_tracepoint_create(-1, -1, enter) });
+        A.link(unsafe { probe_event(-1, -1, core::ptr::null(), enter as u64, 2, 0) });
         let mut cmd = transform(HELPER);
         cmd.env_remove("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
         unsafe {

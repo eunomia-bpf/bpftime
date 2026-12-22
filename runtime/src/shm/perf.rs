@@ -4,84 +4,19 @@
 use super::ring::Ring;
 use crate::{
     map::perf,
-    sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM},
+    sys::{E2BIG, EBUSY, ECANCELED},
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-pub fn set_enabled(enabled: &AtomicBool, value: bool) {
-    // Publish the sampling configuration to the sampler's acquire load.
-    enabled.store(value, Release);
-}
-
 /// Include the raw prefix and alignment slack in the 16-bit perf header size.
 pub fn record_size<T>(payload: usize) -> Option<u16> {
     u16::try_from(Ring::record_size(size_of::<T>(), payload)?).ok()
 }
 
-/// A live ring never moves. Smaller requests reuse the entire mapping.
-pub fn mapping(
-    page: usize,
-    requested: usize,
-    current: *mut u8,
-    mapped: usize,
-    allocate: impl FnOnce(usize) -> *mut u8,
-) -> Result<*mut u8, i64> {
-    return_if!(
-        !current.is_null(),
-        (requested <= mapped).then_some(current).ok_or(-EINVAL)
-    );
-    let capacity = requested.saturating_sub(page);
-    return_if!(
-        !capacity.is_power_of_two() || requested > isize::MAX as usize,
-        Err(-EINVAL)
-    );
-    let base = allocate(capacity);
-    (!base.is_null()).then_some(base).ok_or(-ENOMEM)
-}
 pub fn admit(size: usize, capacity: usize) -> i32 {
-    return_if!(
-        record_size::<perf::PerfSampleRaw>(size).is_none(),
-        -E2BIG as i32
-    );
+    let len = record_size::<perf::PerfSampleRaw>(size);
+    return_if!(len.is_none(), -E2BIG as i32);
     i32::from(capacity != 0)
 }
-pub fn has_data(head: &AtomicU64, tail: &AtomicU64) -> bool {
-    head.load(Acquire) != tail.load(Acquire)
-}
-pub fn output(
-    lost: &AtomicU64,
-    locked: bool,
-    report: impl FnOnce(u64) -> i32,
-    append: impl FnOnce() -> i32,
-) -> i32 {
-    if !locked {
-        lost.fetch_add(1, Relaxed);
-        return -EBUSY as i32;
-    }
-    perf::flush_lost(lost, report);
-    perf::sample_result(lost, append())
-}
-
-// Native payloads have different inline capacities but share a spill pool.
-pub fn create(
-    ty: i32,
-    custom: bool,
-    len: usize,
-    offset: u64,
-    spill: impl FnOnce() -> i32,
-    install: impl FnOnce(i32) -> i32,
-    release: impl FnOnce(i32),
-) -> i32 {
-    // File offsets are signed. Zero is valid, including for a module base.
-    let module = !custom && !matches!(ty, 8 | 9) && ty >= 6;
-    return_if!(module && i64::try_from(offset).is_err(), -EINVAL as i32);
-    let idx = if len < 72 {
-        -1
-    } else {
-        let idx = spill();
-        return_if!(idx < 0, idx);
-        idx
-    };
-    let rc = install(idx);
+pub fn finish(idx: i32, rc: i32, release: impl FnOnce(i32)) -> i32 {
     // After installation, reset owns the spill cell and may already
     // have handed it to another event. Only undo a private reservation.
     return_if!(rc == -ECANCELED, -EBUSY as i32);
@@ -97,18 +32,10 @@ fn spill_cleanup_depends_on_ownership_transfer() {
         (-EBUSY as i32, -EBUSY as i32, true),
     ] {
         let mut released = false;
-        let rc = create(
-            0,
-            true,
-            128,
-            0,
-            || 3,
-            |_| status,
-            |idx| {
-                assert_eq!(idx, 3);
-                released = true;
-            },
-        );
+        let rc = finish(3, status, |idx| {
+            assert_eq!(idx, 3);
+            released = true;
+        });
         assert_eq!((rc, released), (expected, cleanup));
     }
 }

@@ -19,6 +19,7 @@
 //!
 //! All state is caller-owned; no heap, globals or allocation. Checked offsets
 //! and indices keep every path panic-free.
+use super::{Data, Key};
 use crate::sys::{
     align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, EBUSY,
     EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
@@ -78,12 +79,11 @@ const _: () = assert!(NODE_HDR_SIZE.is_multiple_of(8));
 #[forbid(unsafe_code)]
 impl Header {
     /// Checked geometry and total size; malformed parameters return `None`.
-    fn layout(key_size: u32, value_size: u32, max_entries: u32) -> Option<(Self, usize)> {
+    pub(crate) fn layout(plan: &crate::ffi::MapPlan) -> Option<(Self, usize)> {
+        let (key_size, value_size, max_entries) = (plan.key, plan.size, plan.entries);
         // Mirrors map_init and the public LPM creation limits.
-        return_if!(
-            !(5..=260).contains(&key_size) || value_size == 0 || max_entries == 0,
-            None
-        );
+        return_if!(!(5..=260).contains(&key_size), None);
+        return_if!(value_size == 0 || max_entries == 0, None);
         let data_size = key_size - 4;
         let pool_size = max_entries.checked_mul(2)?;
         let nodes_off = align_up(size_of::<Header>(), 8)?;
@@ -111,19 +111,19 @@ impl Header {
         };
         Some((h, total))
     }
-    fn node_base(&self, idx: u32) -> *mut u8 {
+    fn node_base(&self, idx: u32) -> Data {
         offset(self, self.nodes_off + idx as usize * self.stride)
     }
-    fn data(&self, idx: u32) -> *mut u8 {
+    fn data(&self, idx: u32) -> Data {
         self.node_base(idx).wrapping_add(NODE_HDR_SIZE)
     }
-    fn value(&self, idx: u32) -> *mut u8 {
+    fn value(&self, idx: u32) -> Data {
         self.node_base(idx).wrapping_add(self.val_off)
     }
 }
 impl Header {
     /// # Safety: `base` is null or a mapped `Header` region.
-    pub(crate) unsafe fn at<'a>(base: *mut u8) -> Option<&'a Self> {
+    pub(crate) unsafe fn at<'a>(base: Data) -> Option<&'a Self> {
         base.cast::<Self>()
             .as_ref()
             .filter(|h| h.magic.load(Relaxed) == MAGIC)
@@ -145,7 +145,7 @@ impl Header {
         ((byte >> (7 - index % 8)) & 1) as usize
     }
     /// Compare the common prefix in big-endian bit order.
-    unsafe fn prefix_match(&self, idx: u32, key: *const u8, bits: u32) -> usize {
+    unsafe fn prefix_match(&self, idx: u32, key: Key, bits: u32) -> usize {
         let limit = bits.min(self.max_prefixlen) as usize;
         atomic_prefix(self.data(idx), key.add(4), self.data_size as usize, limit)
     }
@@ -173,7 +173,7 @@ impl Header {
         self.ring_tail.store(tail + 1, Release);
     }
     /// Build an unpublished node; null `value` creates a `FLAG_IM` node.
-    unsafe fn new_node(&self, key: *const u8, prefixlen: u32, value: *const u8) -> u32 {
+    unsafe fn new_node(&self, key: Key, prefixlen: u32, value: *const u8) -> u32 {
         let idx = self.alloc();
         return_if!(idx == NIL, NIL);
         let n = self.hdr(idx);
@@ -211,12 +211,7 @@ impl Header {
         Err(-EBUSY)
     }
 
-    pub(crate) unsafe fn lookup(
-        &self,
-        key: *const u8,
-        key_prefix: u32,
-        err_out: *mut i32,
-    ) -> *mut u8 {
+    pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: *mut i32) -> Data {
         let result = self.walk(|idx, found| {
             let n = self.hdr(idx);
             let plen = n.prefixlen.load(Acquire);
@@ -234,7 +229,7 @@ impl Header {
         result.map_or_else(|err| fail(err_out, err), |idx| self.value(idx))
     }
 
-    pub(crate) unsafe fn first_key(&self, out: *mut u8) -> i32 {
+    pub(crate) unsafe fn first_key(&self, out: Data) -> i32 {
         self.walk(|idx, found| {
             let n = self.hdr(idx);
             if n.flags.load(Acquire) & FLAG_IM != 0 {
@@ -251,7 +246,7 @@ impl Header {
     }
 
     // Writers hold the trie lock and supply a checked prefix.
-    unsafe fn search(&self, key: *const u8, prefix: u32) -> Path<'_> {
+    unsafe fn search(&self, key: Key, prefix: u32) -> Path<'_> {
         let mut slot = &self.root;
         let mut parent = None;
         let mut matched = 0;
@@ -279,13 +274,8 @@ impl Header {
     }
 
     /// Insert or update under the writer lock.
-    pub(crate) unsafe fn update(
-        &self,
-        key: *const u8,
-        key_prefix: u32,
-        value: *const u8,
-        flags: u64,
-    ) -> i64 {
+    pub(crate) unsafe fn update(&self, key: Key, value: Key, flags: u64) -> i64 {
+        let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
         return_if!(value.is_null() || flags > BPF_EXIST, -EINVAL);
         let path = self.search(key, key_prefix);
         let idx = path.idx;
@@ -331,7 +321,8 @@ impl Header {
     }
 
     /// Remove under the writer lock.
-    pub(crate) unsafe fn delete(&self, key: *const u8, key_prefix: u32) -> i64 {
+    pub(crate) unsafe fn delete(&self, key: Key) -> i64 {
+        let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
         let path = self.search(key, key_prefix);
         let idx = path.idx;
         return_if!(idx == NIL, -ENOENT);
@@ -368,24 +359,13 @@ impl Header {
         0
     }
 }
-#[forbid(unsafe_code)]
-pub(crate) fn checked_key(h: Option<&Header>, prefix: u32) -> Option<(&Header, u32)> {
-    h.filter(|h| prefix <= h.max_prefixlen).map(|h| (h, prefix))
-}
-#[forbid(unsafe_code)]
-pub(crate) fn required_bytes(k: u32, v: u32, n: u32) -> usize {
-    Header::layout(k, v, n).map_or(0, |(_, len)| len)
-}
-#[forbid(unsafe_code)]
-pub(crate) fn init((k, v, n): (u32, u32, u32), len: usize, install: impl FnOnce(Header)) -> i64 {
-    let (h, _) = some_or_return!(
-        Header::layout(k, v, n).filter(|(_, size)| *size <= len),
-        -EINVAL
-    );
-    install(h);
-    0
+impl Header {
+    pub(crate) unsafe fn prefix(&self, key: Key) -> Option<u32> {
+        let n = crate::sys::read_key(key);
+        (n <= self.max_prefixlen).then_some(n)
+    }
 }
 #[cfg(test)]
-pub(crate) unsafe fn entry_count(base: *mut u8) -> u64 {
+pub(crate) unsafe fn entry_count(base: Data) -> u64 {
     Header::at(base).map_or(0, |h| h.n_entries.load(Relaxed))
 }

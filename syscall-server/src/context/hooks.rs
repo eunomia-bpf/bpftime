@@ -52,20 +52,18 @@ pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
-        let ptr = if bpftime_is_ringbuf_map(fd) != 0 {
+        let ptr = if map_type(fd) == RINGBUF {
             match prot {
-                3 => bpftime_get_ringbuf_consumer_page(fd),
-                1 => bpftime_get_ringbuf_producer_page(fd),
+                3 => ring_view(fd).tail.cast::<u8>(),
+                1 => ring_view(fd).head.cast::<u8>(),
                 _ => null_mut(),
             }
-        } else if !bpftime_perf_data(fd).is_null() {
-            let mut err = 0;
-            let p = bpftime_get_software_perf_event_raw_buffer(fd, len, &mut err);
-            if p.is_null() {
-                return i64::from(if err == 0 { -ENOMEM } else { err });
+        } else if let Some(event) = core::ptr::NonNull::new(bpftime_perf_data(fd)) {
+            match perf_mapping(event.as_ptr(), len) {
+                Ok(p) => p,
+                Err(e) => return e,
             }
-            p
-        } else if bpftime_is_array_map(fd) != 0 {
+        } else if map_type(fd) == ARRAY_MAP {
             bpftime_get_array_map_raw_data(fd)
         } else {
             null_mut()
@@ -103,7 +101,7 @@ unsafe fn create(flags: i32) -> i32 {
 }
 unsafe fn ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 {
     if active() && !kernel() && op == 1 && !ev.is_null() {
-        let ring = bpftime_is_ringbuf_map(fd) != 0;
+        let ring = map_type(fd) == RINGBUF;
         if (ring || !bpftime_perf_data(fd).is_null())
             && local_epoll::add(fd, ep, (*ev).data, ring) == 0
         {

@@ -130,7 +130,10 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
     use darwin::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
     static mut MANAGER: Manager = unsafe { core::mem::zeroed() };
     let m = &raw mut MANAGER;
-    entry::frida_init(m, bpftime_runtime_rs::bpftime_fuzzy_backtracer());
+    entry::frida_init(
+        m,
+        (*bpftime_runtime_rs::bpftime_config()).enable_frida_fuzzy_backtracer,
+    );
     #[cfg(target_os = "linux")]
     {
         // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.

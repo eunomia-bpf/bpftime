@@ -71,7 +71,7 @@ fn outer(fd: i32) -> Option<MapAttr> {
 pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
     let apply = |value: Option<Ptr>| match value {
         Some(v) => bpftime_map_update_elem(fd, key.cast(), v.cast(), flags) as i32,
-        None => bpftime_map_delete_elem(fd, key.cast()) as i32,
+        None => bpftime_map_delete_elem_with_origin(fd, key.cast(), true) as i32,
     };
     let Some(attr) = outer(fd) else {
         return apply(value);

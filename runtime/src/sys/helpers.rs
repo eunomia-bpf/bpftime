@@ -80,11 +80,13 @@ core::arch::global_asm!(
     "jmp [rdi]"
 );
 #[inline(always)]
+/// # Safety
+/// Access only on the owning thread and coordinate nested callbacks before writing.
 pub unsafe fn tls() -> *mut HelperTls {
     &raw mut (*local()).helper
 }
 #[cfg(target_os = "linux")]
-pub(super) const X86: bool = cfg!(target_arch = "x86_64");
+pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(target_os = "linux")]
 pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
     let dir = (-100isize) as usize;

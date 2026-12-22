@@ -14,7 +14,6 @@ impl MapPlan {
             // mutations use the same striped table.
             HASH if op == 0 && self.ty == HASH_OF_MAPS => HASH_OF_MAPS,
             HASH if op == 0 && !sys && self.slots != 0 => PERCPU_HASH,
-            ARRAY if op == 4 && self.non_linux_libbpf && self.ty == PROG_ARRAY => self.ty,
             QUEUE if matches!(op, 2 | 4) => return Err(-EINVAL),
             BLOOM_FILTER if !matches!(op, 1 | 5 | 6) => return Err(-EOPNOTSUPP),
             STACK_TRACE if op == 1 => return Err(-ENOTSUP),
@@ -23,18 +22,10 @@ impl MapPlan {
     }
     // Private vCPU slots never cross the syscall boundary.
     #[inline(always)]
-    pub(crate) fn hash_slice(
-        &self,
-        op: u32,
-        sys: bool,
-        flags: u64,
-    ) -> Result<(u64, usize, usize), i64> {
-        return_if!(op != 1, Ok((0, 0, self.ncpu as usize * stride(self.size))));
-        let f = if self.slots == 0 {
-            flags
-        } else {
-            flags as u32 as u64
-        };
+    pub(crate) fn hash_slice(&self, sys: bool, mut f: u64) -> Result<(u64, usize, usize), i64> {
+        if self.slots != 0 {
+            f = f as u32 as u64;
+        }
         return_if!(f > 2, Err(-EINVAL));
         return_if!(self.slots == 0, Ok((f, 0, self.size as usize)));
         let width = stride(self.size);

@@ -215,7 +215,10 @@ pub unsafe fn deallocate(p: *mut u8) {
 }
 // The two words retain the relative-pointer layout of the native buffer.
 // Publish the offset last, so a dead allocator never exposes a partial page.
+/// # Safety
+/// Keep the event and its shared segment live for the lifetime of the returned mapping.
 pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8, i64> {
+    return_if!(event.is_null(), Err(-crate::sys::EINVAL));
     let page = (*event).pagesize;
     return_if!(page < 1056, Err(-crate::sys::EINVAL));
     let ready = AtomicBool::from_ptr(&raw mut (*event).ready);
@@ -225,20 +228,22 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8
         .map_err(|_| -crate::sys::EBUSY)?;
     let m = &raw mut (*event).mapping;
     let offset = (*m).offset;
-    let current = if offset == 1 {
-        ptr::null_mut()
-    } else {
+    let result = if offset != 1 {
+        return_if!(bytes > (*m).len, Err(-crate::sys::EINVAL));
         base().wrapping_add(offset)
-    };
-    let result = super::perf::mapping(page, bytes, current, (*m).len, |capacity| {
-        // allocate already clears the entire mapping.
-        let p = some_or_return!(allocate(bytes, page), ptr::null_mut());
+    } else {
+        let capacity = bytes.saturating_sub(page);
+        return_if!(
+            !capacity.is_power_of_two() || bytes > isize::MAX as usize,
+            Err(-crate::sys::EINVAL)
+        );
+        let p = allocate(bytes, page).ok_or(-crate::sys::ENOMEM)?;
         p.add(1040).cast::<u64>().write(page as u64);
         p.add(1048).cast::<u64>().write(capacity as u64);
         (*m).len = bytes;
         (*m).offset = p as usize - base() as usize;
         p
-    })?;
+    };
     if guard.is_some() {
         ready.store(true, Release);
     }
@@ -248,7 +253,7 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8
 // Prefer vacant slots. Only a locked slot marked executing by a dead
 // collector may be reclaimed on the second pass. Queued work stays live.
 pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
-    let s = &*r;
+    let s = some_or_return!(r.as_ref(), -1);
     return_if!(s.capacity == 0 || s.capacity > 512, -1);
     if hint.get() == 0 {
         hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));

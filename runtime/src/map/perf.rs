@@ -11,44 +11,17 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)
 pub(crate) const PERF_RECORD_SAMPLE: u32 = 9;
 #[repr(C)]
-struct PerfHeader {
-    typ: u32,
-    misc: u16,
-    size: u16,
-}
+struct Header(u32, u16, u16);
 #[repr(C)]
-pub(crate) struct PerfSampleRaw {
-    header: PerfHeader,
-    payload_size: u32,
-}
+pub(crate) struct PerfSampleRaw(Header, u32);
 #[repr(C)]
-pub(crate) struct PerfSampleLost {
-    header: PerfHeader,
-    id: u64,
-    lost: u64,
-    sample_id: u64,
-}
+pub(crate) struct Lost(Header, u64, u64, u64);
 pub(crate) fn sample(size: u16) -> PerfSampleRaw {
-    PerfSampleRaw {
-        header: PerfHeader {
-            typ: PERF_RECORD_SAMPLE,
-            misc: 0,
-            size,
-        },
-        payload_size: u32::from(size).saturating_sub(core::mem::size_of::<PerfSampleRaw>() as u32),
-    }
+    let payload = u32::from(size).saturating_sub(size_of::<PerfSampleRaw>() as u32);
+    PerfSampleRaw(Header(PERF_RECORD_SAMPLE, 0, size), payload)
 }
-pub(crate) fn lost(size: u16, lost: u64) -> PerfSampleLost {
-    PerfSampleLost {
-        header: PerfHeader {
-            typ: PERF_RECORD_LOST,
-            misc: 0,
-            size,
-        },
-        id: 0,
-        lost,
-        sample_id: 0,
-    }
+pub(crate) fn lost(size: u16, lost: u64) -> Lost {
+    Lost(Header(PERF_RECORD_LOST, 0, size), 0, lost, 0)
 }
 
 /// The producer holds the write lock, but competing producers can still

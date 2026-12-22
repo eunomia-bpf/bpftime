@@ -13,7 +13,7 @@ impl QueueStackMap {
             .unwrap_or(0) as u32
     }
     fn front(&self, head: u32, count: u32) -> *mut u8 {
-        return_if!(self.is_stack == 0, self.slot(head));
+        return_if!(!self.is_stack, self.slot(head));
         self.slot(self.index(head, count - 1))
     }
     fn slot(&self, index: u32) -> *mut u8 {
@@ -23,10 +23,8 @@ impl QueueStackMap {
 }
 pub(crate) unsafe fn push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
     let m = some_or_return!(h.as_ref().filter(|m| m.valid()), -EINVAL);
-    return_if!(
-        value.is_null() || m.value_size == 0 || m.max_entries == 0 || !matches!(flags, 0 | 2),
-        -EINVAL
-    );
+    return_if!(value.is_null() || !matches!(flags, 0 | 2), -EINVAL);
+    return_if!(m.value_size == 0 || m.max_entries == 0, -EINVAL);
     let s = load64(m.state);
     let (head, count) = (s as u32, (s >> 32) as u32);
     let (slot, next, size) = if count == m.max_entries {
@@ -39,7 +37,7 @@ pub(crate) unsafe fn push(h: *mut QueueStackMap, value: *const u8, flags: u64) -
     store64(m.state, (size as u64) << 32 | next as u64);
     0
 }
-pub(crate) unsafe fn read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64 {
+pub(crate) unsafe fn read(h: *mut QueueStackMap, value: *mut u8, pop: bool) -> i64 {
     let m = some_or_return!(h.as_ref().filter(|m| m.valid()), -EINVAL);
     return_if!(m.value_size == 0 || m.max_entries == 0, -ENOENT);
     let s = load64(m.state);
@@ -48,12 +46,8 @@ pub(crate) unsafe fn read(h: *mut QueueStackMap, value: *mut u8, pop: u8) -> i64
     if !value.is_null() {
         ptr::copy_nonoverlapping(m.front(head, count), value, m.value_size as usize);
     }
-    if pop != 0 {
-        let next = if m.is_stack == 0 {
-            m.index(head, 1)
-        } else {
-            head
-        };
+    if pop {
+        let next = if !m.is_stack { m.index(head, 1) } else { head };
         store64(m.state, ((count - 1) as u64) << 32 | next as u64);
     }
     0

@@ -3,7 +3,7 @@
 use super::*;
 use core::fmt::Write;
 use core::sync::atomic::Ordering::SeqCst;
-use sys::{EBUSY, ENOENT, ENOMEM, ENOTSUP};
+use sys::{EBUSY, ENOMEM, ENOTSUP};
 storage::weak_gpu! {
     bpftime_gpu_is_nv_backend(Ptr) -> bool = false;
     bpftime_gpu_create_attach_state() -> Ptr = null_mut();
@@ -195,7 +195,7 @@ pub unsafe extern "C" fn bpftime_attach_ctx_register_ops(
     ops: Ptr,
     obj: Ptr,
 ) -> i32 {
-    let o = some_or_return!(ops.cast::<Ops>().as_ref(), -EINVAL as i32);
+    let o = some_or_return!(ops.cast::<Ops>().as_ref(), INVALID);
     return_if!(o.signal, -ENOTSUP as i32);
     bpftime_register_backend(ctx, types, n, ops, obj)
 }
@@ -207,8 +207,8 @@ pub unsafe extern "C" fn bpftime_register_backend(
     ops: Ptr,
     obj: Ptr,
 ) -> i32 {
-    let ops = some_or_return!(ops.cast::<Ops>().as_ref(), -EINVAL as i32);
-    return_if!(types.is_null() || n == 0, -EINVAL as i32);
+    let ops = some_or_return!(ops.cast::<Ops>().as_ref(), INVALID);
+    return_if!(types.is_null() || n == 0, INVALID);
     return_if!(n > 64, -ENOMEM as i32);
     ops.register(ctx, core::slice::from_raw_parts(types, n), obj)
 }
@@ -216,17 +216,15 @@ impl Ops {
     /// # Safety
     /// The context must be exclusive. Keep the object and callbacks valid through detach.
     pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        let c = some_or_return!(ctx.cast::<Context>().as_mut(), -EINVAL as i32);
-        let first = some_or_return!(types.first(), -EINVAL as i32);
+        let c = some_or_return!(ctx.cast::<Context>().as_mut(), INVALID);
+        let first = some_or_return!(types.first(), INVALID);
         let complete = self.attach.is_some()
             && self.detach.is_some()
             && self.parse.is_some()
             && self.free.is_some();
-        return_if!(!complete, -EINVAL as i32);
-        return_if!(
-            !obj.is_null() && c.backends().any(|b| b.object == obj),
-            -sys::EEXIST as i32
-        );
+        return_if!(!complete, INVALID);
+        let duplicate = !obj.is_null() && c.backends().any(|b| b.object == obj);
+        return_if!(duplicate, -sys::EEXIST as i32);
         let b = some_or_return!(
             c.backends.get_mut(c.len),
             if c.registry.lookup(*first) >= 0 {
@@ -359,7 +357,7 @@ pub(crate) unsafe fn destroy_program(owner: *const u8) {
     unmap(p, size_of::<ProgState>() + 40 + (*p).count * 8)
 }
 unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
-    return_if!(name.is_null() || f.is_null(), -EINVAL as i32);
+    return_if!(name.is_null() || f.is_null(), INVALID);
     bpftime_rs_register(p.cast(), id, name, f)
 }
 #[no_mangle]
@@ -387,12 +385,10 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
 }
 unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     let ticket = fd_ticket(fd);
-    let h = get(fd, 3).ok_or(-ENOENT as i32)?;
+    let h = get(fd, 3).ok_or(MISSING)?;
     let data = h.data();
-    return_if!(
-        h.aux == 0 || h.len / 8 != h.aux || data.is_null(),
-        Err(-EINVAL as i32)
-    );
+    return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
+    return_if!(data.is_null(), Err(INVALID));
     let p = local::<ProgState>(size_of::<ProgState>() + 40 + h.len);
     return_if!(p.is_null(), Err(-ENOMEM as i32));
     let label = p.add(1).cast::<c_char>();
@@ -420,7 +416,7 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
         return Ok(p);
     }
     destroy_program(p.cast());
-    Err(if rc < 0 { rc } else { -ENOENT as i32 })
+    Err(if rc < 0 { rc } else { MISSING })
 }
 pub(crate) unsafe fn create_program(fd: i32) -> Program {
     load(current(), fd).unwrap_or(null_mut())
@@ -430,7 +426,7 @@ unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let t = platform::tls();
     let mut frame = None;
     let _lease = Execution::enter(&l.active, &mut frame);
-    return_if!(!l.valid(), -ENOENT as i32);
+    return_if!(!l.valid(), MISSING);
     let prev = t.entry.replace((mem as u64, n, data));
     let rc = bpftime_rs_exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
     t.entry.set(prev);
@@ -466,17 +462,15 @@ impl Write for Message<'_> {
     }
 }
 unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
-    let err = -ENOENT as i32;
+    let err = MISSING;
     let ticket = fd_ticket(fd);
     let h = get(fd, 0).ok_or(err)?;
     return_if!(fd as usize >= (*c).n, Err(err));
     return_if!(!matches!(h.kind, 2..=4), Ok(()));
     let slot = (*c).slots.add(fd as usize);
     let s = &raw mut (*slot).owner;
-    return_if!(
-        ticket == 0 || (*s).ticket != 0 && (*s).ticket != ticket,
-        Err(err)
-    );
+    let old = (*s).ticket;
+    return_if!(ticket == 0 || old != 0 && old != ticket, Err(err));
     (*s).ticket = ticket;
     match h.kind {
         3 if (*s).program.is_null() => {
@@ -516,7 +510,7 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             let event = &(*(*c).slots.add(h.id as usize)).owner;
             let b = event.backend.as_ref().ok_or(err)?;
             let cuda = matches!(e.ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
-            return_if!(cuda != (*p).cuda, Err(-EINVAL as i32));
+            return_if!(cuda != (*p).cuda, Err(INVALID));
             if b.ops.signal {
                 let rc = bpftime_rs_load(p, true, null_mut());
                 return_if!(rc < 0, Err(rc));
@@ -548,10 +542,10 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     Ok(())
 }
 unsafe fn detach(s: &mut Owner) -> i32 {
-    let l = some_or_return!(s.link.as_ref(), -ENOENT as i32);
+    let l = some_or_return!(s.link.as_ref(), MISSING);
     return_if!(l.active.busy(), -EBUSY as i32);
     let b = &*l.backend;
-    let rc = b.ops.detach.map_or(-EINVAL as i32, |f| f(b.object, s.id));
+    let rc = b.ops.detach.map_or(INVALID, |f| f(b.object, s.id));
     if rc >= 0 {
         unmap(s.link, size_of::<Link>());
         s.link = null_mut()
@@ -640,14 +634,14 @@ unsafe fn reset(c: *mut Context, action: i32) -> i32 {
 }
 unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     if action == 3 {
-        return_if!(fd as usize >= (*c).n, -ENOENT as i32);
+        return_if!(fd as usize >= (*c).n, MISSING);
         let owner = &mut (*(*c).slots.add(fd as usize)).owner;
-        return_if!(owner.ticket != fd_ticket(fd), -ENOENT as i32);
+        return_if!(owner.ticket != fd_ticket(fd), MISSING);
         return detach(owner);
     }
     return_if!(action >= 4, reset(c, action));
     let n = segment::table().len();
-    return_if!(n == 0, -ENOENT as i32);
+    return_if!(n == 0, MISSING);
     let epoch = bpftime_epoch(false);
     return_if!(action == 1 && epoch != (*c).epoch, 0);
     let rc = reset(c, if epoch == (*c).epoch { action } else { 5 });
@@ -664,9 +658,8 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
         (*c).n = n
     }
     let late = action == 1;
-    let lock = late.then(|| bpftime_rs_lifecycle_lock(shm_name(), true));
-    return_if!(lock.is_some_and(|fd| fd < 0), 0);
-    if !late || bpftime_epoch(false) == epoch {
+    let apply = || {
+        return_if!(late && bpftime_epoch(false) != epoch, 0);
         let kind = match action {
             0 => 0,
             1 => 2,
@@ -678,10 +671,10 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
                     instantiate(c, i, late).err().unwrap_or(0);
             }
         }
-    }
-    if let Some(fd) = lock {
-        bpftime_rs_lifecycle_unlock(fd);
-    }
+        0
+    };
+    return_if!(late, with_shm_lock(apply).max(0));
+    apply();
     return_if!(action != 0, 0);
     let slots = core::slice::from_raw_parts((*c).slots, n);
     let failures = slots
@@ -713,11 +706,9 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
     let c = ctx.cast::<Context>();
-    return_if!(c.is_null(), -EINVAL as i32);
-    return_if!(
-        (*c).busy.swap(true, AcqRel),
-        if action == 1 { 0 } else { -EBUSY as i32 }
-    );
+    return_if!(c.is_null(), INVALID);
+    let busy = if action == 1 { 0 } else { -EBUSY as i32 };
+    return_if!((*c).busy.swap(true, AcqRel), busy);
     let rc = pass(c, action, fd);
     (*c).busy.store(false, Release);
     rc

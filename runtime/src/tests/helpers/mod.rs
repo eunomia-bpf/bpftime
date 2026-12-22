@@ -41,12 +41,8 @@ unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
 // Each test touching process-wide callbacks, caches or SHM gets a fresh
 // image. Keep the parent's parallel tests out of the fork/atfork paths.
 fn isolated(body: impl FnOnce()) {
-    let thread = thread::current();
-    let name = thread.name().unwrap();
-    if env::var("BPFTIME_HELPER_CASE").as_deref() != Ok(name) {
-        let status = process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("BPFTIME_HELPER_CASE", name)
+    if let Some(mut cmd) = crate::ffi::tests::reexec() {
+        let status = cmd
             .env_remove("BPFTIME_HOST_PROCFS")
             .stdout(process::Stdio::null())
             .status()

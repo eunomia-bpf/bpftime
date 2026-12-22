@@ -2,6 +2,40 @@
 extern crate std;
 use super::*;
 use core::sync::atomic::Ordering::Relaxed;
+// Use the current test name so the subprocess cannot silently select zero cases after a rename.
+pub(crate) fn reexec() -> Option<std::process::Command> {
+    use std::{env, process::Command, thread};
+    let thread = thread::current();
+    let case = thread.name().unwrap_or_else(|| panic!("unnamed case"));
+    return_if!(env::var("BPFTIME_TEST_CHILD").as_deref() == Ok(case), None);
+    let mut cmd = Command::new(env::current_exe().unwrap_or_else(|e| panic!("{e}")));
+    cmd.args(["--exact", case, "--nocapture"])
+        .env("BPFTIME_TEST_CHILD", case);
+    Some(cmd)
+}
+pub(crate) fn parallel(n: u32, work: impl Fn(u32) + Sync) {
+    let start = std::sync::Barrier::new(n as usize);
+    std::thread::scope(|s| {
+        for i in 0..n {
+            let (work, start) = (&work, &start);
+            s.spawn(move || {
+                start.wait();
+                work(i);
+            });
+        }
+    });
+}
+
+pub(crate) fn attr(ty: i32, key_size: u32, value_size: u32, max_ents: u32) -> MapAttr {
+    MapAttr {
+        ty,
+        key_size,
+        value_size,
+        max_ents,
+        flags: (ty == dispatch::LPM_TRIE) as u64,
+        ..MapAttr::default()
+    }
+}
 #[test]
 fn log_levels() {
     for (spec, expected) in [
@@ -91,19 +125,13 @@ fn serialized_updates() {
     let lock = ShmLock::default();
     let count = AtomicU32::new(0);
     assert!(unsafe { lock.init() });
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for _ in 0..1000 {
-                    assert_eq!(
-                        lock.with_lock(true, true, || {
-                            count.store(count.load(Relaxed) + 1, Relaxed);
-                            0
-                        }),
-                        0
-                    );
-                }
-            });
+    parallel(4, |_| {
+        let increment = || {
+            count.store(count.load(Relaxed) + 1, Relaxed);
+            0
+        };
+        for _ in 0..1000 {
+            assert_eq!(lock.with_lock(true, true, increment), 0);
         }
     });
     assert_eq!(count.load(Relaxed), 4000);
@@ -154,8 +182,13 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     let (mut head, tail) = (24, 24);
     let buf = [1, 2, 3, 4];
     let base = data.as_mut_ptr();
-    let mut append =
-        || unsafe { perf_append(&mut head, &tail, base, 32, perf::sample, buf.as_ptr(), 4) };
+    let ring = PerfRing {
+        head: &raw mut head,
+        tail: &tail,
+        base,
+        capacity: 32,
+    };
+    let append = || unsafe { ring.append(perf::sample, buf.as_ptr(), 4) };
     assert_eq!(append(), 0);
     assert_eq!(append(), -sys::ENOSPC as i32);
     assert_eq!(head, 40);
@@ -164,19 +197,9 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     assert_eq!(data[4..8], buf);
 
     // A full ring keeps both the pending loss and the new drop.
-    let mut lost = 1;
-    let rc = unsafe {
-        perf_ring_output(
-            ((&raw mut head).cast(), (&raw const tail).cast()),
-            base,
-            32,
-            &mut lost,
-            true,
-            buf.as_ptr(),
-            4,
-        )
-    };
-    assert_eq!((rc, lost, head), (0, 2, 40));
+    let lost = AtomicU64::new(1);
+    let rc = unsafe { ring.output(&lost, buf.as_ptr(), 4) };
+    assert_eq!((rc, lost.into_inner(), head), (0, 2, 40));
 }
 
 #[test]
@@ -243,28 +266,28 @@ fn array_key_and_cpu_bounds_preserve_errno() {
     };
     unsafe {
         let before = host_errno();
-        assert!(array_lookup(&p, d, key(&2), 0, &mut err).is_null());
+        assert!(p.array_lookup(d, key(&2), 0, &mut err).is_null());
         assert_eq!(err, 123);
         for kind in [3, 4] {
             p.array_kind = kind;
             for cpu in [-1, 0] {
-                assert!(array_lookup(&p, null_mut(), key(&0), cpu, &mut err).is_null());
+                assert!(p.array_lookup(null_mut(), key(&0), cpu, &mut err).is_null());
             }
         }
         p.array_kind = 1;
         p.size = 8;
         p.entries = 4;
-        assert!(array_lookup(&p, d, key(&0), -1, &mut err).is_null());
-        assert!(array_lookup(&p, d, key(&0), 0, &mut err).is_null());
+        assert!(p.array_lookup(d, key(&0), -1, &mut err).is_null());
+        assert!(p.array_lookup(d, key(&0), 0, &mut err).is_null());
         assert_eq!(err, -EINVAL as i32);
-        assert_eq!(array_update(&p, d, key(&0), v, 0, 0), -EINVAL);
+        assert_eq!(p.array_update(d, key(&0), v, 0, false), -EINVAL);
         p.ncpu = 1;
         p.slots = 1;
         assert_eq!(
-            array_update(&p, d, core::ptr::null(), v, 0, 0),
+            p.array_update(d, core::ptr::null(), v, 0, false),
             -sys::ENOENT
         );
-        assert_eq!(array_update(&p, d, core::ptr::null(), v, 3, 0), -EINVAL);
+        assert_eq!(p.array_update(d, core::ptr::null(), v, 3, false), -EINVAL);
         assert_eq!(host_errno(), before);
     }
 }
@@ -276,13 +299,8 @@ fn array_key_and_cpu_bounds_preserve_errno() {
 ))]
 #[test]
 fn after_fork_preserves_callback_scope() -> std::io::Result<()> {
-    use std::{env, process::Command};
-    if env::var_os("BPFTIME_TEST_FORK_RESET").is_none() {
-        assert!(Command::new(env::current_exe()?)
-            .args(["--exact", "ffi::tests::after_fork_preserves_callback_scope"])
-            .env("BPFTIME_TEST_FORK_RESET", "1")
-            .status()?
-            .success());
+    if let Some(mut cmd) = reexec() {
+        assert!(cmd.status()?.success());
         return Ok(());
     }
     unsafe {
@@ -315,12 +333,12 @@ unsafe fn check_thread_state(id: i32, ready: &std::sync::Barrier) {
     assert_eq!((*c).depth, 0);
     (*c).depth = 1;
     assert!(callback_active());
-    assert!(bpftime_enter_bpf_exec(false));
+    assert!(execution_tls().enter(false));
     override_vcpu(id);
     assert_eq!(my_sched_getcpu(), id);
     assert_eq!(scratch(), slot);
     assert_eq!(*slot, id);
-    bpftime_leave_bpf_exec();
+    execution_tls().leave();
     (*c).depth = 0;
 }
 
@@ -337,31 +355,25 @@ fn callbacks_survive_task_pool_exhaustion_and_recycling() {
     // Hold every task image concurrently. Even a cache miss must admit probes.
     let ready = &std::sync::Barrier::new(96);
     std::thread::scope(|scope| {
-        let workers = core::array::from_fn::<_, 96, _>(|id| {
+        for id in 1..=96 {
             scope.spawn(move || unsafe {
                 let image = task();
-                check_thread_state(id as i32 + 1, ready);
+                check_thread_state(id, ready);
                 if image != 0 {
                     assert_eq!(task(), image);
                 }
-            })
-        });
-        for worker in workers {
-            assert!(worker.join().is_ok());
+            });
         }
     });
     // More successive workers than the entire pool, with the parent slot held.
     for _ in 0..70 {
         std::thread::scope(|s| {
-            assert!(s
-                .spawn(|| {
-                    let p = task();
-                    assert_ne!(p, 0);
-                    assert_ne!(p, here);
-                    assert_eq!(task(), p);
-                })
-                .join()
-                .is_ok());
+            s.spawn(|| {
+                let p = task();
+                assert_ne!(p, 0);
+                assert_ne!(p, here);
+                assert_eq!(task(), p);
+            });
         });
     }
     assert_eq!(task(), here);

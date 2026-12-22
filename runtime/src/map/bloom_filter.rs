@@ -54,10 +54,8 @@ impl BloomFilter {
     pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
         return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
         let push = flags.is_some();
-        return_if!(
-            self.bits.is_null() || value.is_null() || self.value_size == 0 || self.nr_hashes == 0,
-            -EINVAL
-        );
+        return_if!(self.bits.is_null() || value.is_null(), -EINVAL);
+        return_if!(self.value_size == 0 || self.nr_hashes == 0, -EINVAL);
         for i in 0..self.nr_hashes {
             let hash = if self.algo != 0 {
                 jhash(value, self.value_size, self.seed.wrapping_add(i))

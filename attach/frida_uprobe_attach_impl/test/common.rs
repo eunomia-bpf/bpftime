@@ -51,7 +51,7 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
 
 unsafe fn link(event: i32, fd: i32) {
     assert_eq!(set_event_enabled(event,true), 0);
-    assert_eq!(bpftime_rs_attach_link(fd, event, 0, null(), 0), fd);
+    assert_eq!(attach_link(fd, event, 0, None, 0), fd);
 }
 
 unsafe fn scan(ctx: Ptr, expected: i32) {
