@@ -11,7 +11,31 @@ use core::{
         AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*,
     },
 };
-const MAGIC: u64 = 0x42504654494d4506;
+// The table geometry alone cannot detect incompatible out-of-line payloads.
+// Bump the seed for format changes that preserve sizes and alignments.
+const MAGIC: u64 = {
+    use core::alloc::Layout;
+    let layouts = [
+        Layout::new::<Header>(),
+        Layout::new::<Handler>(),
+        Layout::new::<Slab>(),
+        Layout::new::<MapPlan>(),
+        Layout::new::<crate::map::hash::Map>(),
+        Layout::new::<crate::map::lpm_trie::Header>(),
+        Layout::new::<crate::map::ringbuf::Claims>(),
+        Layout::new::<PerfData>(),
+        Layout::new::<AsyncRing>(),
+        Layout::new::<AsyncSlot>(),
+    ];
+    let mut tag = 0x42504654494d4506_u64;
+    let mut i = 0;
+    while i < layouts.len() {
+        tag = (tag ^ layouts[i].size() as u64).wrapping_mul(0x100000001b3);
+        tag = (tag ^ layouts[i].align() as u64).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    tag
+};
 #[repr(C)]
 pub(crate) struct Header {
     magic: AtomicU64,
