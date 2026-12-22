@@ -3,8 +3,6 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
-const MSG_NOSIGNAL: i64 = 0x4000;
-const MSG_DONTWAIT: i64 = 0x40;
 const CAP: usize = 5 << 20;
 const NONBLOCK: i64 = 0o4000;
 const PIPE: u32 = 0o010000;
@@ -59,39 +57,31 @@ fn with_output(f: impl FnOnce(&mut Output)) {
 // own isatty, including normal errno reporting.
 #[export_name = "__wrap_isatty"]
 extern "C" fn terminal(fd: i32) -> i32 {
-    let mut termios = [0u64; 8];
-    let ptr = termios.as_mut_ptr() as i64;
-    let rc = unsafe { raw(IOCTL, fd.into(), 0x5401, ptr, 0, 0, 0) };
-    i32::from(rc == 0)
+    i32::from(io(Io::Terminal(fd, &mut [0; 8])) == 0)
 }
 
+#[forbid(unsafe_code)]
 fn writable(fd: i64) -> bool {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
     let mut p = PollFd {
         fd: fd as i32,
         events: 4,
         revents: 0,
     };
-    let mut zero = [0i64; 2];
-    let timeout = zero.as_mut_ptr() as i64;
-    let n = unsafe { raw(PPOLL, &raw mut p as i64, 1, timeout, 0, 0, 0) };
+    let n = io(Io::Poll(&mut p, &mut [0; 2]));
     n == 1 && p.revents & (4 | 8 | 16 | 32) == 4
 }
 
+#[forbid(unsafe_code)]
 impl Output {
     fn open_log(&mut self) -> Option<()> {
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
-        let fd = sys::open(&self.path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
-        if unsafe { raw(FLOCK, fd.0, 2 | 4, 0, 0, 0, 0) } != 0 {
+        let path = cstr(&self.path)?;
+        let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
+        if io(Io::Lock(fd.0)) != 0 {
             return None;
         }
         let st = Stat::fd(fd.0)?;
-        if st.kind() != REG || !st.same(&Stat::path(self.path.as_ptr() as i64, 0x100).ok()?) {
+        if st.kind() != REG || !st.same(&Stat::path(path, 0x100).ok()?) {
             return None;
         }
         self.remaining = CAP.saturating_sub(st.size());
@@ -99,12 +89,12 @@ impl Output {
         Some(())
     }
     fn rotate(&mut self) -> bool {
-        let rename = |a: &Path, b: &Path| {
-            let (from, to) = (a.as_ptr() as i64, b.as_ptr() as i64);
-            unsafe { raw(RENAMEAT, AT_FDCWD, from, AT_FDCWD, to, 0, 0) }
+        let ok = match [cstr(&self.path), cstr(&self.first), cstr(&self.second)] {
+            [Some(p), Some(a), Some(b)] => {
+                matches!(io(Io::Rename(a, b)), 0 | -2) && io(Io::Rename(p, a)) == 0
+            }
+            _ => false,
         };
-        let ok = matches!(rename(&self.first, &self.second), 0 | -2)
-            && rename(&self.path, &self.first) == 0;
         self.file = None;
         ok && self.open_log().is_some()
     }
@@ -134,14 +124,13 @@ impl Output {
         self.second = self.path;
         append(&mut self.first, n, b".1")?;
         append(&mut self.second, n, b".2")?;
-        let ptr = self.path.as_ptr() as i64;
-        for ch in self.path.iter_mut().take(n).skip(1) {
-            if *ch == b'/' {
-                *ch = 0;
-                unsafe {
-                    raw(MKDIRAT, AT_FDCWD, ptr, 0o755, 0, 0, 0);
+        for i in 1..n {
+            if self.path[i] == b'/' {
+                self.path[i] = 0;
+                if let Ok(dir) = CStr::from_bytes_with_nul(&self.path[..=i]) {
+                    io(Io::Mkdir(dir, 0o755));
                 }
-                *ch = b'/';
+                self.path[i] = b'/';
             }
         }
         self.open_log()
@@ -154,7 +143,7 @@ impl Output {
             return None;
         }
         let fd = if self.kind == REG {
-            let fd = unsafe { raw(FCNTL, 2, 1030, 3, 0, 0, 0) };
+            let fd = io(Io::Dup(2));
             (fd >= 0).then(|| Fd(fd))?
         } else {
             let access = if self.kind == PIPE { 2 } else { 1 };
@@ -183,13 +172,11 @@ impl Output {
             return false;
         }
         let fd = self.file.as_ref().map_or(console, |f| f.0);
-        let ptr = line.as_ptr() as i64;
-        let (op, flags) = match self.kind {
-            SOCKET => (SENDTO, MSG_NOSIGNAL | MSG_DONTWAIT),
+        let written = match self.kind {
+            SOCKET => io(Io::Send(fd, &line[..n])),
             PIPE | TTY if !writable(fd) => return false,
-            _ => (WRITE, 0),
+            _ => io(Io::Write(fd, &line[..n])),
         };
-        let written = unsafe { raw(op, fd, ptr, n as i64, flags, 0, 0) };
         if written == n as i64 {
             if self.file.is_some() {
                 self.remaining -= n;
@@ -354,15 +341,10 @@ mod tests {
                         assert_eq!(fcntl(2, 3), flags);
                     }
                     "active" => {
-                        let mask = || {
-                            let mut m = [0; 16];
-                            assert_eq!(pthread_sigmask(2, core::ptr::null(), &mut m), 0);
-                            m[0]
-                        };
-                        let before = mask();
+                        let before = epoll::mask();
                         message(-1, b"active");
                         drain(false);
-                        assert_eq!(mask(), before);
+                        assert_eq!(epoll::mask(), before);
                         writer.write_all(b"/").unwrap();
                         message(-1, b"exit");
                         drain(true);
@@ -378,9 +360,7 @@ mod tests {
                     _ => {
                         drop(reader);
                         signal(13, 0);
-                        let mut m = [0; 16];
-                        m[0] = 1 << 12;
-                        assert_eq!(pthread_sigmask(1, &m, null_mut()), 0);
+                        epoll::set(1, 1 << 12);
                         message(-1, b"closed");
                         *__errno_location() = 33;
                         drain(false);

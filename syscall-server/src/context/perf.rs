@@ -51,6 +51,7 @@ pub(super) fn poll(only_async: bool) {
     }
 }
 
+#[forbid(unsafe_code)]
 fn resolve(name: &CStr, out: &mut Resolution) -> Name {
     let bytes = name.to_bytes();
     let link = maps::parse(bytes);
@@ -58,9 +59,7 @@ fn resolve(name: &CStr, out: &mut Resolution) -> Name {
     if link.is_none() && !bytes.starts_with(b"/proc/self/fd/") {
         return path;
     }
-    let buf = out.logical.as_mut_ptr();
-    let len = out.logical.len() as i64 - 1;
-    let rc = unsafe { raw(READLINKAT, AT_FDCWD, path as i64, buf as i64, len, 0, 0) };
+    let rc = io(Io::Link(name, &mut out.logical[..4095]));
     if (rc > 0 && out.logical[0] == b'/')
         || (matches!(rc, -1 | -13)
             && link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()))

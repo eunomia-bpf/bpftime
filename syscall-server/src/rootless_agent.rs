@@ -19,7 +19,7 @@ fn arm(refresh: bool) {
         }
     }
     // Complete SHM startup before any worker can re-enter the dispatch path.
-    if context::bpftime_syscall_server_prewarm() == 0 {
+    if context::active() {
         seccomp_notifier::install();
     } else {
         log_output::message(
@@ -44,7 +44,6 @@ unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
     arm(true)
 }
 
-type Start = unsafe extern "C" fn(Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32;
 #[no_mangle]
 unsafe extern "C" fn __libc_start_main(
     main: Ptr,
@@ -56,9 +55,9 @@ unsafe extern "C" fn __libc_start_main(
     end: Ptr,
 ) -> i32 {
     let next = context::dlsym(context::NEXT, c"__libc_start_main".as_ptr());
-    if next.is_null() {
+    let Some(start) = symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32) else {
         return -1;
-    }
+    };
     arm(false);
-    core::mem::transmute::<Ptr, Start>(next)(main, argc, argv, init, fini, rtld_fini, end)
+    start(main, argc, argv, init, fini, rtld_fini, end)
 }

@@ -2,34 +2,37 @@
 //! Optional providers live beside the preload library. Resolve them
 //! only when a request actually needs a compiler or a verifier.
 use super::*;
-fn provider(symbol: &CStr) -> Ptr {
+fn provider(name: &CStr) -> Ptr {
     unsafe extern "C" {
         fn dlopen(name: Name, flags: i32) -> Ptr;
         fn dlclose(handle: Ptr) -> i32;
     }
     static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    let mut handle = MODULE.load(Acquire);
-    if handle.is_null() {
-        handle = unsafe { dlopen(c"$ORIGIN/libbpftime-syscall-backends.so".as_ptr(), 2) };
+    // SAFETY: the winning dlopen reference lives for the process. Only
+    // the redundant reference from a concurrent open is released.
+    unsafe {
+        let mut handle = MODULE.load(Acquire);
         if handle.is_null() {
-            return null_mut();
+            handle = dlopen(c"$ORIGIN/libbpftime-syscall-backends.so".as_ptr(), 2);
+            if handle.is_null() {
+                return null_mut();
+            }
+            if let Err(old) = MODULE.compare_exchange(null_mut(), handle, AcqRel, Acquire) {
+                dlclose(handle);
+                handle = old;
+            }
         }
-        if let Err(old) = MODULE.compare_exchange(null_mut(), handle, AcqRel, Acquire) {
-            unsafe { dlclose(handle) };
-            handle = old;
-        }
+        dlsym(handle, name.as_ptr())
     }
-    unsafe { dlsym(handle, symbol.as_ptr()) }
 }
 #[cfg(feature = "llvm-aot")]
 pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
     type Publish = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
-    type Compile = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, Publish) -> i32;
-    let sym = provider(c"bpftime_compile_prog");
-    if sym.is_null() {
+    let p = provider(c"bpftime_compile_prog");
+    let Some(compile) = symbol!(p, (i32, *const u8, usize, Name, i32, Publish) -> i32) else {
         return -ENOSYS;
-    }
-    transmute::<Ptr, Compile>(sym)(fd, code, n, name, ty, bpftime_publish_prog)
+    };
+    compile(fd, code.cast(), n, name, ty, bpftime_publish_prog)
 }
 
 #[cfg(feature = "verifier")]
@@ -45,9 +48,8 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         return Ok(());
     }
     type Helper = unsafe extern "C" fn(u32, usize, *mut i32) -> Name;
-    type Map = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
+    type Map = extern "C" fn(i32, &mut [u32; 4]) -> bool;
     type Report = unsafe extern "C" fn(*const u8, usize);
-    type Verify = unsafe extern "C" fn(Ptr, usize, Name, Helper, Map, Report) -> bool;
     unsafe extern "C" fn helper(group: u32, i: usize, id: *mut i32) -> Name {
         let cfg = &*bpftime_config();
         let enabled = match group {
@@ -65,7 +67,8 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         *id = h.id as i32;
         h.name
     }
-    unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
+    #[forbid(unsafe_code)]
+    extern "C" fn map(fd: i32, out: &mut [u32; 4]) -> bool {
         let Ok((a, _)) = fd::info(fd) else {
             return false;
         };
@@ -78,12 +81,11 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         log_output::message(level, core::slice::from_raw_parts(p, n))
     }
     let p = provider(c"bpftime_verify_program");
-    if p.is_null() {
+    let Some(verify) = symbol!(p, (*const u64, usize, Name, Helper, Map, Report) -> bool) else {
         log_output::message(4, b"Verifier unavailable");
         return Err(-ENOSYS);
-    }
-    if !transmute::<Ptr, Verify>(p)(code, count, section.as_ptr(), helper, map, report) && mode == 1
-    {
+    };
+    if !verify(code.cast(), count, section.as_ptr(), helper, map, report) && mode == 1 {
         return Err(-EINVAL);
     }
     Ok(())

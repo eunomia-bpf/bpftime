@@ -25,12 +25,18 @@ unsafe extern "C" {
     #[cfg_attr(target_os = "macos", link_name = "__error")]
     fn __errno_location() -> *mut i32;
     #[cfg(target_os = "linux")]
+    safe fn pthread_sigmask(how: i32, set: Option<&Mask>, old: Option<&mut Mask>) -> i32;
+    #[cfg(target_os = "linux")]
     fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: *const [i64; 2], mask: *const c_void) -> i32;
 }
 
 #[cfg(target_os = "linux")]
+fn errno() -> i32 {
+    unsafe { *__errno_location() }
+}
+#[cfg(target_os = "linux")]
 fn failure() -> i32 {
-    -(unsafe { *__errno_location() }).max(1)
+    -errno().max(1)
 }
 fn posix(rc: i32) -> i32 {
     if rc < 0 {
@@ -46,8 +52,11 @@ extern "C" fn bpftime_epoll_create_at(fd: i32) -> i32 {
 }
 #[no_mangle]
 extern "C" fn bpftime_epoll_create() -> i32 {
-    unsafe { bpftime_epoll_hook(Some(bpftime_is_epoll_handler)) };
-    let fd = unsafe { bpftime_reserve_fd() };
+    // The allocator must see the local epoll slots before choosing a descriptor.
+    let fd = unsafe {
+        bpftime_epoll_hook(Some(bpftime_is_epoll_handler));
+        bpftime_reserve_fd()
+    };
     if fd < 0 {
         return posix(if fd == -ENOSPC { fd } else { -EINVAL });
     }
@@ -79,6 +88,7 @@ extern "C" fn bpftime_add_software_perf_event_fd_to_epoll(fd: i32, ep: i32, data
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(test, derive(Default, Clone, Copy, PartialEq))]
 #[repr(C)]
 #[cfg_attr(target_arch = "x86_64", repr(packed))]
 struct Event {
@@ -129,32 +139,34 @@ unsafe extern "C" {
     safe fn atexit(f: extern "C" fn()) -> i32;
 }
 
-// Environment pointers are borrowed only for the immediate operation.
-fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
+fn with_env<T>(key: &CStr, read: impl FnOnce(Option<&CStr>) -> T) -> T {
+    // Borrow the environment string only for this callback, before any updates.
     let value = unsafe {
         let p = getenv(key.as_ptr());
-        (!p.is_null() && *p != 0).then(|| CStr::from_ptr(p).to_bytes())
+        (!p.is_null()).then(|| CStr::from_ptr(p))
     };
     read(value)
+}
+fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
+    with_env(key, |s| {
+        read(s.filter(|s| !s.is_empty()).map(CStr::to_bytes))
+    })
 }
 
 #[cfg(target_os = "linux")]
 type Mask = [u64; 16];
 #[cfg(target_os = "linux")]
 fn with_stop_mask(block: bool, f: impl FnOnce(Ptr) -> i32) -> i32 {
-    unsafe extern "C" {
-        fn pthread_sigmask(how: i32, set: *const Mask, old: *mut Mask) -> i32;
-    }
     // Block SIGINT and SIGTERM between scans. pselect temporarily restores
     // the original signal mask and reports a pending stop as EINTR.
     let mut stop = [0; 16];
     stop[0] = (1 << 1) | (1 << 14);
     let mut old = [0; 16];
-    if !block || unsafe { pthread_sigmask(0, &stop, &mut old) } != 0 {
+    if !block || pthread_sigmask(0, Some(&stop), Some(&mut old)) != 0 {
         return f(null_mut());
     }
     let rc = f((&raw mut old).cast());
-    unsafe { pthread_sigmask(2, &old, null_mut()) };
+    pthread_sigmask(2, Some(&old), None);
     rc
 }
 #[cfg(target_os = "linux")]

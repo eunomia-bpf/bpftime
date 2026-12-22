@@ -22,7 +22,7 @@ const EPERM: i32 = -1;
 const EACCES: i32 = -13;
 
 fn stat(path: &Path) -> Result<File, i32> {
-    let [dev, ino, ..] = Stat::path(path.as_ptr() as i64, 0)?.0;
+    let [dev, ino, ..] = Stat::path(cstr(path).ok_or(-EINVAL)?, 0)?.0;
     Ok(File { dev, ino })
 }
 
@@ -45,10 +45,10 @@ pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
     join(path, &[b"/proc/", pid, b"/maps"])?;
     let file = {
-        let fd = sys::open(path, 0, 0).ok()?;
+        let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
         maps::scan(range, &mut out.logical, |buf| fd.read(buf))?
     };
-    let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
+    let name = cstr(&out.logical)?;
     join(path, &[b"/proc/", pid, b"/root", name.to_bytes()])?;
     if pick_file(file, stat(path), || stat(&out.logical).ok())? {
         *path = out.logical;
@@ -56,13 +56,15 @@ pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<
     Some(())
 }
 
+#[forbid(unsafe_code)]
 pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     let mut out = Resolution::EMPTY;
     if resolve(link, &mut out).is_none() {
         return EACCES;
     }
-    let name = out.accessible.as_ptr() as i64;
-    unsafe { raw(OPENAT, AT_FDCWD, name, flags.into(), mode.into(), 0, 0) as i32 }
+    cstr(&out.accessible).map_or(-EINVAL, |name| {
+        io(Io::Open(name, flags.into(), mode.into())) as i32
+    })
 }
 pub(super) fn fopen_map_files(link: maps::Link, flags: Option<&CStr>) -> Ptr {
     let Some(flags) = flags else {

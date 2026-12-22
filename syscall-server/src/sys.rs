@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use super::{CStr, Path, EINVAL};
+use super::CStr;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
@@ -18,27 +18,28 @@ unsafe extern "C" {
 // their predicate after every return, including EINTR, EAGAIN and spurious wakes.
 #[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        raw(FUTEX, word as i64, 128, expected.into(), 0, 0, 0); // FUTEX_WAIT_PRIVATE
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        __ulock_wait(UL_COMPARE_AND_WAIT, word, expected.into(), 0);
-    }
+    signal_word(word, expected, false)
 }
-
 #[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) fn wake_word(word: *mut u32, count: i32) {
+    signal_word(word, count as u32, true)
+}
+#[cfg(any(test, feature = "context", feature = "notifier"))]
+fn signal_word(word: *mut u32, value: u32, wake: bool) {
     #[cfg(target_os = "linux")]
     unsafe {
-        raw(FUTEX, word as i64, 129, count.into(), 0, 0, 0); // FUTEX_WAKE_PRIVATE
+        // FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE
+        let op = if wake { 129 } else { 128 };
+        raw(FUTEX, word as i64, op, value.into(), 0, 0, 0);
     }
     #[cfg(target_os = "macos")]
-    {
-        const ULF_WAKE_ALL: u32 = 0x100;
-        let flags = if count == 1 { 0 } else { ULF_WAKE_ALL };
-        unsafe { __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0) };
+    unsafe {
+        if wake {
+            let flags = if value == 1 { 0 } else { 0x100 }; // ULF_WAKE_ALL
+            __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0);
+        } else {
+            __ulock_wait(UL_COMPARE_AND_WAIT, word, value.into(), 0);
+        }
     }
 }
 
@@ -147,9 +148,6 @@ numbers! {
     PPOLL: 271, 73; SENDTO: 44, 206;
     OPENAT: 257, 56; FSTATAT: 262, 79; FSTAT: 5, 80;
     CLOSE: 3, 57; WRITE: 1, 64; FCNTL: 72, 25; IOCTL: 16, 29;
-}
-#[cfg(any(test, feature = "context", feature = "notifier"))]
-numbers! {
     READ: 0, 63; READLINKAT: 267, 78; FTRUNCATE: 77, 46; LSEEK: 8, 62;
     GETDENTS64: 217, 61; GETRANDOM: 318, 278; FCHMOD: 91, 52; UNLINKAT: 263, 35;
 }
@@ -185,37 +183,74 @@ impl Stat {
     }
     pub fn fd(fd: i64) -> Option<Self> {
         let mut s = Self::default();
-        (unsafe { raw(FSTAT, fd, &raw mut s as i64, 0, 0, 0, 0) } == 0).then_some(s)
+        (io(Io::Stat(fd, &mut s)) == 0).then_some(s)
     }
-    pub fn path(name: i64, flags: i64) -> Result<Self, i32> {
+    pub fn path(name: &CStr, flags: i64) -> Result<Self, i32> {
         let mut s = Self::default();
-        let rc = unsafe { raw(FSTATAT, AT_FDCWD, name, &raw mut s as i64, flags, 0, 0) };
+        let rc = io(Io::StatAt(name, &mut s, flags));
         (rc == 0).then_some(s).ok_or(rc as i32)
     }
+}
+// Each row binds a typed file operation to its kernel arguments. In
+// particular the caller never supplies a separate buffer length.
+macro_rules! file_ops {
+    ($($op:ident($($arg:ident: $ty:ty),*) => $args:expr;)*) => {
+        #[cfg_attr(not(any(test, feature = "context", feature = "notifier")), allow(dead_code))]
+        pub(super) enum Io<'a> { $($op($($ty),*)),* }
+        #[inline]
+        pub(super) fn io(op: Io<'_>) -> i64 {
+            let [nr, a, b, c, d] = match op { $(Io::$op($($arg),*) => $args),* };
+            // SAFETY: all paths are terminated, output buffers are exclusive
+            // and the kernel consumes these borrows synchronously.
+            unsafe { raw(nr, a, b, c, d, 0, 0) }
+        }
+    };
+}
+file_ops! {
+    Open(p: &'a CStr, f: i64, m: i64) => [OPENAT, AT_FDCWD, p.as_ptr() as i64, f, m];
+    Close(fd: i64) => [CLOSE, fd, 0, 0, 0];
+    Stat(fd: i64, st: &'a mut Stat) => [FSTAT, fd, &raw mut *st as i64, 0, 0];
+    StatAt(p: &'a CStr, st: &'a mut Stat, f: i64) => [FSTATAT, AT_FDCWD, p.as_ptr() as i64, &raw mut *st as i64, f];
+    Read(fd: i64, s: &'a mut [u8]) => [READ, fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
+    Link(p: &'a CStr, s: &'a mut [u8]) => [READLINKAT, AT_FDCWD, p.as_ptr() as i64, s.as_mut_ptr() as i64, s.len() as i64];
+    Entries(fd: i64, s: &'a mut [u8]) => [GETDENTS64, fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
+    Random(n: &'a mut u32) => [GETRANDOM, &raw mut *n as i64, 4, 0, 0];
+    Write(fd: i64, s: &'a [u8]) => [WRITE, fd, s.as_ptr() as i64, s.len() as i64, 0];
+    Send(fd: i64, s: &'a [u8]) => [SENDTO, fd, s.as_ptr() as i64, s.len() as i64, 0x4000 | 0x40]; // NOSIGNAL | DONTWAIT
+    Mkdir(p: &'a CStr, m: i64) => [MKDIRAT, AT_FDCWD, p.as_ptr() as i64, m, 0];
+    Unlink(fd: i64, p: &'a CStr, f: i64) => [UNLINKAT, fd, p.as_ptr() as i64, f, 0];
+    Rename(p: &'a CStr, q: &'a CStr) => [RENAMEAT, AT_FDCWD, p.as_ptr() as i64, AT_FDCWD, q.as_ptr() as i64];
+    Lock(fd: i64) => [FLOCK, fd, 2 | 4, 0, 0];
+    Dup(fd: i64) => [FCNTL, fd, 1030, 3, 0];
+    Truncate(fd: i64) => [FTRUNCATE, fd, 0, 0, 0];
+    Rewind(fd: i64) => [LSEEK, fd, 0, 0, 0];
+    ReadOnly(fd: i64) => [FCHMOD, fd, 0o400, 0, 0];
+    Terminal(fd: i32, buf: &'a mut [u64; 8]) => [IOCTL, fd.into(), 0x5401, buf.as_mut_ptr() as i64, 0];
+    Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => [PPOLL, &raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
+}
+#[repr(C)]
+pub(super) struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
 }
 pub(super) struct Fd(pub i64);
 #[cfg(any(test, feature = "context", feature = "notifier"))]
 impl Fd {
     pub fn read(&self, buf: &mut [u8]) -> i64 {
-        let ptr = buf.as_mut_ptr() as i64;
-        unsafe { raw(READ, self.0, ptr, buf.len() as i64, 0, 0, 0) }
+        io(Io::Read(self.0, buf))
     }
 }
 impl Drop for Fd {
     fn drop(&mut self) {
-        unsafe {
-            raw(CLOSE, self.0, 0, 0, 0, 0, 0);
-        }
+        io(Io::Close(self.0));
     }
 }
-pub(super) fn open(path: &Path, flags: i64, mode: i64) -> Result<Fd, i64> {
-    let name = CStr::from_bytes_until_nul(path).map_err(|_| -i64::from(EINVAL))?;
-    open_cstr(name, flags, mode)
+pub(super) fn cstr(bytes: &[u8]) -> Option<&CStr> {
+    CStr::from_bytes_until_nul(bytes).ok()
 }
 pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
-    let path = path.as_ptr() as i64;
-    let flags = flags | i64::from(CLOEXEC);
-    let fd = unsafe { raw(OPENAT, AT_FDCWD, path, flags, mode, 0, 0) };
+    let fd = io(Io::Open(path, flags | i64::from(CLOEXEC), mode));
     (fd >= 0).then(|| Fd(fd)).ok_or(fd)
 }
 

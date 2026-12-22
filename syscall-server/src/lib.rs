@@ -6,6 +6,14 @@ use bpftime_kernel_user_map as _;
 #[cfg(test)]
 extern crate std;
 
+// POSIX dlsym returns a nullable code address. Only the caller knows the
+// symbol's ABI, so conversion still requires an unsafe context at the call.
+#[cfg(all(target_os = "linux", any(feature = "context", test)))]
+macro_rules! symbol {
+    ($p:expr, ($($ty:ty),*) -> $ret:ty) => {
+        core::mem::transmute::<Ptr, Option<unsafe extern "C" fn($($ty),*) -> $ret>>($p)
+    };
+}
 #[cfg(all(target_os = "linux", any(feature = "context", test)))]
 mod btf;
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
