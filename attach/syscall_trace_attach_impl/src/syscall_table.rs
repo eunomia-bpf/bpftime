@@ -17,7 +17,7 @@ const EVENTS: [&str; 5] = [
 ];
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Probe {
     pub nr: i32,
     pub enter: bool,

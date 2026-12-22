@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: MIT
-type Run = unsafe extern "C" fn(Addr, Addr, usize, *mut u64) -> i32;
-include!("helpers.rs");
-
-// runtime/include/bpftime_attach_ops.h
-#[repr(C)]
-struct Ops {
-    attach: unsafe extern "C" fn(Addr, Run, Addr, Addr, i32) -> i32,
-    detach: unsafe extern "C" fn(Addr, i32) -> i32,
-    parse: unsafe extern "C" fn(Addr, Str, *mut Addr) -> i32,
-    free: extern "C" fn(Addr),
-    mapped: Option<unsafe extern "C" fn(Addr, Str) -> bool>,
-    destroy: unsafe extern "C" fn(Addr),
-    signal: bool,
-    helpers: Option<unsafe extern "C" fn(Addr, Register, Addr) -> i32>,
-    stack: Option<unsafe extern "C" fn(Addr, *mut u64, usize) -> i32>,
-}
-
-extern "C" {
-    fn bpftime_register_backend(ctx: Addr, ids: *const i32, n: usize, ops: &Ops, obj: Addr) -> i32;
-}
+type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+use bpftime_runtime_rs::{Ops, Register, Run};
 extern "C" fn release(_: Addr) {}
-impl Ops {
-    unsafe fn register(&self, ctx: Addr, ids: &[i32], obj: Addr) -> i32 {
-        bpftime_register_backend(ctx, ids.as_ptr(), ids.len(), self, obj)
+
+#[allow(dead_code)]
+unsafe fn register_helpers(reg: Register, ctx: Addr, [arg, ret, value]: [Helper; 3]) -> i32 {
+    for (id, name, f) in [
+        (183, c"bpf_get_func_arg", arg),
+        (184, c"bpf_get_func_ret_id", ret),
+        (186, c"bpf_get_retval", value),
+    ] {
+        let rc = reg(ctx, id, name.as_ptr(), f as Addr);
+        if rc != 0 {
+            return rc;
+        }
     }
+    0
 }

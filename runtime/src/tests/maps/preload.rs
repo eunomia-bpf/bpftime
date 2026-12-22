@@ -267,7 +267,8 @@ fn dead_allocator_owner() {
         let epoch = bpftime_epoch(true);
         assert!(epoch > 0);
         run_child(9, || {
-            assert!(bpftime_shm_lock_try_acquire(bpftime_segment_lock()));
+            let lock = bpftime_segment_lock();
+            assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
             raise(9);
         });
         run_child(0, || {
@@ -311,10 +312,8 @@ fn release(srv: Child) {
 }
 fn live(server: bool, add: bool) {
     unsafe {
-        let slots = bpftime_pid_slots(server).cast();
-        assert!(bpftime_rs_pid_update(
-            slots,
-            1024,
+        assert!(update_pid(
+            pid_slots(server).unwrap(),
             process::id() as i32,
             add
         ));

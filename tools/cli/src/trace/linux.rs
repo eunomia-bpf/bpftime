@@ -20,9 +20,6 @@ unsafe extern "C" {
     safe fn geteuid() -> u32;
     fn mkdtemp(template: *mut c_char) -> *mut c_char;
     fn umask(mode: u32) -> u32;
-    fn bpftime_pid_slots(server: bool) -> *const [AtomicI32; 1024];
-    fn bpftime_rs_lifecycle_lock(name: *const c_char, reader: bool) -> i32;
-    fn bpftime_rs_lifecycle_unlock(fd: i32);
 }
 
 pub(super) fn ipc_socket() -> io::Result<UnixStream> {
@@ -116,7 +113,7 @@ extern "C" fn interrupt(_: i32) {
 }
 
 pub fn detach_all() -> i32 {
-    let Some(slots) = (unsafe { bpftime_pid_slots(false).as_ref() }) else {
+    let Some(slots) = (unsafe { pid_slots(false) }) else {
         return 1;
     };
     // Snapshot the runtime's client table before sending any requests.

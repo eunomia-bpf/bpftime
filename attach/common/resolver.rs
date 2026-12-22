@@ -30,8 +30,10 @@ fn complete_map_file_names_only() {
     assert_eq!(map_file(c"/proc/0/map_files/ab-10000000000000000"), None);
 }
 
+/// # Safety
+/// Supply a terminated name and a writable path buffer.
 #[no_mangle]
-pub(crate) unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
+pub unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
     if name.is_null() || buf.is_null() {
         return ptr::null();
     }
@@ -49,8 +51,10 @@ unsafe fn cstr<'a>(name: Str) -> &'a CStr {
     name.as_ref().map_or(c"", |_| CStr::from_ptr(name))
 }
 
+/// # Safety
+/// Non-null names must be valid C strings.
 #[no_mangle]
-unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
+pub unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
     name.as_ref()
         .map_or(ptr::null_mut(), |_| lookup(cstr(name), true) as Addr)
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 #![cfg(target_os = "linux")]
+extern crate bpftime_runtime_rs;
 mod elf;
 pub mod linux;
 pub mod maps;

@@ -5,6 +5,8 @@ use core::{
     ptr::copy_nonoverlapping,
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
+/// # Safety
+/// Supply the head of a live, exclusively owned program cache.
 pub unsafe fn drop_targets(mut p: *const ProgState) {
     while !p.is_null() {
         let next = (*p).next;
@@ -43,7 +45,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let entry = bpftime_map_lookup_elem_with_origin(map, (&raw const index).cast(), true);
     return_if!(entry.is_null(), -1);
     let fd = entry.cast::<i32>().read_unaligned();
-    let user = bpftime_is_prog_fd(fd) != 0;
+    let user = is_program(fd);
     let t = tls();
     let depth = (*t).depth;
     return_if!(

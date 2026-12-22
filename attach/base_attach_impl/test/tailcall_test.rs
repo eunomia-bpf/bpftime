@@ -3,21 +3,6 @@ include!("support.rs");
 use std::sync::atomic::Ordering::*;
 
 extern "C" {
-    fn bpftime_shm_lock_try_acquire(lock: *const ShmLock) -> bool;
-    fn bpftime_config() -> *mut RuntimeConfig;
-    fn bpftime_rs_prog_unload(p: Ptr, destroy: bool) -> i32;
-    fn bpftime_rs_load(p: Ptr, signal: bool, backend: Name) -> i32;
-    fn bpftime_close(fd: i32);
-    fn bpftime_map_lookup(fd: i32, key: &i32, err: &mut i32) -> Ptr;
-    fn bpftime_is_prog_array(fd: i32) -> i32;
-    fn bpftime_map_delete_elem(fd: i32, key: &i32) -> i64;
-    fn bpftime_async_ring() -> *mut AsyncRing;
-    fn bpftime_async_slot(i: i32) -> *mut AsyncSlot;
-    fn bpftime_possible_cpus() -> i32;
-    fn bpftime_vcpu_slot_count() -> i32;
-    fn bpftime_rs_rules(text: Name, out: *mut AsyncRule, n: u32) -> u32;
-    fn bpftime_audit_async_insns(code: *const u64, n: usize) -> u8;
-    fn bpftime_callback_state() -> *mut CallbackPrefix;
     fn bpf_prog_load(
         kind: i32,
         name: Name,
@@ -27,13 +12,6 @@ extern "C" {
         opts: Ptr,
     ) -> i32;
     fn bpf_map_lookup_elem(fd: i32, key: &i32, value: &mut i32) -> i32;
-}
-
-#[repr(C)]
-struct CallbackPrefix {
-    set: Ptr,
-    data: Ptr,
-    ip: usize,
 }
 
 fn caller(mut prefix: Vec<u64>, map: u64, key: i32) -> i32 {
@@ -73,27 +51,33 @@ fn user_tail_calls_and_thread_local_slots() {
                 let start = &start;
                 s.spawn(move || {
                     let key = i as i32;
-                    let slot = bpftime_map_lookup_elem(pa, &key);
+                    let slot = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&key).cast());
                     start.wait();
                     for _ in 0..1000 {
-                        assert_eq!(bpftime_map_lookup_elem(pa, &key), slot);
+                        assert_eq!(
+                            bpftime_map_lookup_elem(pa, std::ptr::from_ref(&key).cast()),
+                            slot
+                        );
                         assert_eq!(slot.cast::<i32>().as_ref(), Some(fd));
                     }
                 });
             }
         });
-        let missing = |key, expected| {
+        let missing = |key: i32, expected: i32| {
             let mut err = 0;
             *__errno_location() = 33;
-            assert!(bpftime_map_lookup(pa, &key, &mut err).is_null());
+            assert!(bpftime_map_lookup(pa, std::ptr::from_ref(&key).cast(), &mut err).is_null());
             assert_eq!((err, *__errno_location()), (expected, 33));
         };
         missing(4, -22);
         missing(2, -2);
         bpftime_close(targets[0]);
-        assert!(bpftime_map_lookup_elem(pa, &0).is_null());
+        assert!(bpftime_map_lookup_elem(pa, std::ptr::from_ref(&0).cast()).is_null());
         missing(0, -2);
-        assert_eq!(bpftime_map_delete_elem(pa, &1), 0);
+        assert_eq!(
+            bpftime_map_delete_elem(pa, std::ptr::from_ref(&1).cast()),
+            0
+        );
         missing(1, -2);
     }
 }
@@ -266,7 +250,7 @@ fn kernel_target() {
 
 fn sum(fd: i32) -> u64 {
     unsafe {
-        let p = bpftime_map_lookup_elem(fd, &0);
+        let p = bpftime_map_lookup_elem(fd, std::ptr::from_ref(&0).cast());
         assert!(!p.is_null());
         std::slice::from_raw_parts(p.cast::<u64>(), bpftime_possible_cpus() as usize)
             .iter()
@@ -303,9 +287,9 @@ unsafe fn queued_target(ring: &AsyncRing) -> (i32, u64) {
 #[test]
 fn rules_audit_second_hop_and_transitive_invalidation() {
     unsafe {
-        let mut rules: [AsyncRule; 16] = zeroed();
         let text = c"#4:2, unwind*:1, entry_prog";
-        assert_eq!(bpftime_rs_rules(text.as_ptr(), rules.as_mut_ptr(), 16), 3);
+        let rules: Vec<_> = async_rules(text.to_bytes()).collect();
+        assert_eq!(rules.len(), 3);
         assert!(rules[0].is_index);
         assert_eq!((rules[0].prog_index, rules[0].nth), (4, 2));
         for (i, name, nth) in [(1, c"unwind*", 1), (2, c"entry_prog", 0)] {
@@ -313,7 +297,7 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
             let pattern = CStr::from_ptr(rules[i].pattern.as_ptr());
             assert_eq!((pattern, rules[i].nth), (name, nth));
         }
-        let audit = |op| bpftime_audit_async_insns([op, EXIT].as_ptr(), 2);
+        let audit = |op| audit_async(&[op, EXIT]);
         assert_eq!(audit(call(12)) & 7, 7);
         assert_eq!(audit(mov(0, 42)), 1);
         assert_eq!(audit(0x8d), 0);
@@ -334,12 +318,19 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
         c.run(fd, &mut 77u64);
         assert_eq!(ring.enqueued.load(Acquire), 2);
         let (leaf, ticket) = queued_target(ring);
-        assert_eq!(leaf, *bpftime_map_lookup_elem(pa, &2).cast::<i32>());
+        let ptr = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&2).cast()).cast::<i32>();
+        assert_eq!(ptr.as_ref(), Some(&leaf));
         assert_ne!(ticket, 0);
         bpftime_close(leaf);
         let code = leaf_code(pc, out);
         assert_eq!(
-            bpftime_progs_create(leaf, code.as_ptr(), code.len(), c"replacement".as_ptr(), 2),
+            bpftime_progs_create(
+                leaf,
+                code.as_ptr().cast(),
+                code.len(),
+                c"replacement".as_ptr(),
+                2
+            ),
             leaf
         );
         assert_eq!(c.poll(true), 1);
@@ -483,7 +474,7 @@ fn saturation_and_concurrent_handoff() {
     assert_eq!(get(out, 0), 25);
     assert_eq!(c.poll(true), 16);
     assert_eq!((ring.dead_skipped.load(Acquire), get(out, 0)), (0, 41));
-    let workers = unsafe { bpftime_possible_cpus() }.clamp(1, 8);
+    let workers = bpftime_possible_cpus().clamp(1, 8);
     let done = std::sync::atomic::AtomicBool::new(false);
     thread::scope(|s| {
         s.spawn(|| {
@@ -526,7 +517,8 @@ fn fork_and_owner_death() {
         })
         .finish();
         let (leaf, ticket) = queued_target(ring);
-        assert_eq!(leaf, *bpftime_map_lookup_elem(pa, &0).cast::<i32>());
+        let ptr = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&0).cast()).cast::<i32>();
+        assert_eq!(ptr.as_ref(), Some(&leaf));
         assert_ne!(ticket, 0);
         assert_eq!(c.poll(true), 1);
         assert_eq!(get(out, 0), 1234);
@@ -559,7 +551,8 @@ fn fork_and_owner_death() {
             frame.target_ticket = ticket;
             frame.tail_call_depth = 1;
             frame.executing.store(0, Relaxed);
-            *bpftime_map_lookup_elem(pc, &0)
+            *bpftime_map_lookup_elem(pc, std::ptr::from_ref(&0).cast())
+                .cast_mut()
                 .cast::<u64>()
                 .add((*bpftime_async_ring()).real_ncpu as usize) = 555;
             frame.ready.store(1, Release);

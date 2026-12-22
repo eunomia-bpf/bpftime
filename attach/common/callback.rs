@@ -25,29 +25,10 @@ macro_rules! tls {
     }}
 }
 
-#[repr(C)]
-struct Override {
-    set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
-    data: *mut core::ffi::c_void,
-}
-
-// Shared with attach/base_attach_impl/attach_callback.h. The runtime owns the storage.
-#[repr(C)]
-struct Callbacks {
-    override_cb: Override,
-    ip: usize,
-    depth: u32,
-    suppressed: bool,
-    generation: u64,
-    signal: *mut core::ffi::c_void,
-    signal_depth: u32,
-    cpu_context: *const u64,
-    next_callback: *mut core::ffi::c_void,
-}
-
+#[allow(unused_imports)]
+use bpftime_runtime_rs::{bpftime_callback_state, Callbacks, Override};
 extern "C" {
     pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
-    fn bpftime_callback_state() -> *mut Callbacks;
 }
 
 #[allow(dead_code)]

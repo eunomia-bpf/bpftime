@@ -43,51 +43,12 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
-get_filename_component(CMAKE_AR_NAME "${CMAKE_AR}" NAME)
-function(bpftime_add_static_lib_component_command target)
-  if(APPLE)
-    if(CMAKE_AR_NAME STREQUAL "ar")
-      list(APPEND CMDS
-        COMMAND ${CMAKE_COMMAND} -E make_directory objs/${target}
-        COMMAND bash ${CMAKE_SOURCE_DIR}/cmake/extract_and_rename.sh $<TARGET_FILE:${target}> objs/${target}
-      )
-      set(BPFTIME_STATIC_LIB_AR_CMDS ${BPFTIME_STATIC_LIB_AR_CMDS} ${CMDS} PARENT_SCOPE)
-    else()
-      message(ERROR " CMAKE_AR is not `ar`. Only archiving with `ar` is supported.")
-    endif()
-  else()
-    list(APPEND CMDS
-      COMMAND ${CMAKE_COMMAND} -E make_directory objs/${target}
-      COMMAND bash ${CMAKE_SOURCE_DIR}/cmake/extract_and_rename.sh $<TARGET_FILE:${target}> objs/${target}
-    )
-    set(BPFTIME_STATIC_LIB_AR_CMDS ${BPFTIME_STATIC_LIB_AR_CMDS} ${CMDS} PARENT_SCOPE)
-  endif()
-
+function(bpftime_archive target path)
+  list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
+    COMMAND ${CMAKE_COMMAND} -E make_directory objs/${target}
+    COMMAND bash ${CMAKE_SOURCE_DIR}/cmake/extract_and_rename.sh ${path} ${CMAKE_BINARY_DIR}/objs/${target})
+  set(BPFTIME_STATIC_LIB_AR_CMDS ${BPFTIME_STATIC_LIB_AR_CMDS} PARENT_SCOPE)
   set(BPFTIME_STATIC_LIB_DEPS ${BPFTIME_STATIC_LIB_DEPS} ${target} PARENT_SCOPE)
-endfunction()
-
-function(bpftime_add_libs_component_command target_path)
-  get_filename_component(target_name ${target_path} NAME)
-  string(REGEX REPLACE "^lib" "" target_name ${target_name})
-  string(REGEX REPLACE "\.a$" "" target_name ${target_name})
-
-  if(APPLE)
-    if(CMAKE_AR_NAME STREQUAL "ar")
-      list(APPEND CMDS
-        COMMAND ${CMAKE_COMMAND} -E make_directory objs/${target_name}
-        COMMAND ${CMAKE_COMMAND} -E env bash ${CMAKE_SOURCE_DIR}/cmake/extract_and_rename.sh ${target_path} ${CMAKE_BINARY_DIR}/objs/${target_name}
-      )
-      set(BPFTIME_STATIC_LLVM_LIB_AR_CMDS ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS} ${CMDS} PARENT_SCOPE)
-    else()
-      message(ERROR " CMAKE_AR is not `ar`. Only archiving with `ar` is supported.")
-    endif()
-  else()
-    list(APPEND CMDS
-      COMMAND ${CMAKE_COMMAND} -E make_directory objs/${target_name}
-      COMMAND ${CMAKE_COMMAND} -E env bash ${CMAKE_SOURCE_DIR}/cmake/extract_and_rename.sh ${target_path} ${CMAKE_BINARY_DIR}/objs/${target_name}
-    )
-    set(BPFTIME_STATIC_LLVM_LIB_AR_CMDS ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS} ${CMDS} PARENT_SCOPE)
-  endif()
 endfunction()
 
 if(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
@@ -243,56 +204,28 @@ add_subdirectory(tools)
 
 # add to single archive if option is enabled
 if(${BPFTIME_BUILD_STATIC_LIB})
-  message(STATUS " Adding libraries to single static archive file")
-  bpftime_add_static_lib_component_command(bpftime_vm)
-
-  if(${BPFTIME_UBPF_JIT})
-    bpftime_add_static_lib_component_command(bpftime_ubpf_vm)
-    message(STATUS " Adding uBPF JIT to static archive")
+  if(BPFTIME_UBPF_JIT)
+    bpftime_archive(bpftime_ubpf_vm $<TARGET_FILE:bpftime_ubpf_vm>)
   endif()
-
-
   if(BPFTIME_ENABLE_FRIDA)
-    bpftime_add_libs_component_command(${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
-    bpftime_add_static_lib_component_command(bpftime_frida_uprobe_attach_impl)
-  elseif(BPFTIME_ENABLE_INLINE_HOOK)
-    bpftime_add_static_lib_component_command(bpftime_inline_hook_attach_impl)
+    bpftime_archive(FridaGum ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a)
   endif()
-  if(TARGET bpftime_trap_uprobe_attach_impl)
-    bpftime_add_static_lib_component_command(bpftime_trap_uprobe_attach_impl)
+  if(BPFTIME_BUILD_WITH_LIBBPF)
+    bpftime_archive(libbpf ${LIBBPF_LIBRARIES})
   endif()
-
-  if(${BPFTIME_BUILD_WITH_LIBBPF})
-    bpftime_add_libs_component_command(${CMAKE_CURRENT_BUILD_DIR}libbpf/libbpf/libbpf.a)
-  endif()
-  if(TARGET bpftime_syscall_trace_attach_impl)
-    bpftime_add_static_lib_component_command(bpftime_syscall_trace_attach_impl)
-  endif()
-
-  get_directory_property(runtime_archive DIRECTORY runtime DEFINITION RUST_RS_ARCHIVE)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Pull the single release codegen unit and
-    # its dependencies without repacking unrelated compiler builtins.
+  if(APPLE)
+    bpftime_archive(bpftime_shm_json $<TARGET_FILE:bpftime_shm_json>)
+  else()
+    # The JSON archive already owns the runtime, VM and selected backends.
     list(APPEND BPFTIME_STATIC_LIB_AR_CMDS
       COMMAND ${CMAKE_COMMAND} -E make_directory objs/runtime
-      COMMAND ${CMAKE_LINKER} -r -u bpftime_trace_printk -o objs/runtime/bpftime_runtime_rs.o ${runtime_archive}
-      # Pull only the JSON entry points and their native dependencies.
       COMMAND ${CMAKE_LINKER} -r -u bpftime_export_global_shm_to_json
-        -u bpftime_import_global_shm_from_json -u bpftime_import_shm_handler_from_json
         -o objs/runtime/shm_json.o $<TARGET_FILE:bpftime_shm_json>)
-    list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_shm_json)
-  else()
-    bpftime_add_libs_component_command(${runtime_archive})
-    bpftime_add_static_lib_component_command(bpftime_shm_json)
+    list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_shm_json $<TARGET_FILE:bpftime_shm_json>)
   endif()
-  list(APPEND BPFTIME_STATIC_LIB_DEPS bpftime_runtime_rs ${runtime_archive})
-  if(TARGET bpftime_kernel_user_map_impl)
-    bpftime_add_static_lib_component_command(bpftime_kernel_user_map_impl)
-  endif()
-  bpftime_add_static_lib_component_command(spdlog)
+  bpftime_archive(spdlog $<TARGET_FILE:spdlog>)
   add_custom_command(OUTPUT "libbpftime.a"
     ${BPFTIME_STATIC_LIB_AR_CMDS}
-    ${BPFTIME_STATIC_LLVM_LIB_AR_CMDS}
     COMMAND ${CMAKE_COMMAND} -E remove libbpftime.a
     COMMAND ${CMAKE_AR} -qcs libbpftime.a objs/*/*.o
     COMMAND ${CMAKE_COMMAND} -E remove_directory objs

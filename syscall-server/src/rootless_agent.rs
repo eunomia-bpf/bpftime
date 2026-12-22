@@ -5,8 +5,6 @@ use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 unsafe extern "C" {
-    fn bpftime_syscall_server_prewarm() -> i32;
-    fn bpftime_rs_bootstrap_config(config: Ptr);
     fn dlsym(handle: Ptr, symbol: Name) -> Ptr;
 }
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -19,14 +17,14 @@ unsafe fn arm(refresh: bool) {
         return;
     }
     if refresh {
-        bpftime_rs_bootstrap_config(utils::agent_config().cast_mut().cast());
+        bootstrap(&mut *agent_config().cast_mut());
         if getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
             ARMED.store(false, Release);
             return;
         }
     }
     // Complete SHM startup before any worker can re-enter the dispatch path.
-    if bpftime_syscall_server_prewarm() == 0 {
+    if context::bpftime_syscall_server_prewarm() == 0 {
         seccomp_notifier::install();
     } else {
         log_output::message(

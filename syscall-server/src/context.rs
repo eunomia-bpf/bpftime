@@ -2,23 +2,20 @@
 //! One context per process. Handler results use the kernel convention until
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use bpftime_perf_event::{
+    bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll,
+};
 use core::{
     mem::{transmute, zeroed},
     ptr::{copy_nonoverlapping, null},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering::*},
 };
-#[cfg(feature = "verifier")]
-type Address = unsafe extern "C" fn();
-type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-include!(concat!(env!("OUT_DIR"), "/abi.rs"));
-
-mod abi;
-use abi::*;
 #[cfg(any(feature = "llvm", feature = "verifier"))]
 mod backend;
 pub(super) mod bpf;
 mod fd;
-mod hooks;
+pub(super) mod hooks;
 mod perf;
 
 unsafe extern "C" {
@@ -140,7 +137,7 @@ unsafe fn setup() -> bool {
 }
 unsafe extern "C" fn configure() {
     let cfg = bpftime_config();
-    bpftime_rs_config_from_env(cfg);
+    apply_config(&mut *cfg);
     // Startup holds the lifecycle lock. Later servers reuse this layout.
     let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
     if layout.load(Acquire) >> 32 == u32::MAX as u64 {
@@ -187,7 +184,7 @@ unsafe fn active() -> bool {
     rc == 0
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
+pub(super) unsafe extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
     if active() {
         0
     } else {

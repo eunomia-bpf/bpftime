@@ -8,7 +8,7 @@ impl State {
         let mut registered = 0;
         if self.specs.iter().any(|s| s.target <= 0) {
             let me = linux!(39, 172, 0, 0, 0, 0, 0, 0) as i32;
-            if let Some(slots) = bpftime_pid_slots(false).as_ref() {
+            if let Some(slots) = pid_slots(false) {
                 for slot in slots {
                     let pid = slot.load(Acquire);
                     if pid > 0 && pid != me && !pids.contains(&pid) {

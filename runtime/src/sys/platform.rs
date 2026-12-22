@@ -48,7 +48,7 @@ pub(crate) fn tls() -> &'static Tls {
     }
     t
 }
-pub(crate) fn bpftime_possible_cpus() -> i32 {
+pub fn bpftime_possible_cpus() -> i32 {
     if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) {
         return n;
     }
@@ -84,7 +84,7 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
     }
     cpu
 }
-pub(crate) fn my_sched_getcpu() -> i32 {
+pub fn my_sched_getcpu() -> i32 {
     let t = tls();
     match t.cpu.get() {
         cpu @ 0.. => return cpu,
@@ -111,7 +111,7 @@ pub(crate) fn my_sched_getcpu() -> i32 {
     }
     v.max(-1)
 }
-pub(crate) fn bpftime_vcpu_slot_count() -> i32 {
+pub fn bpftime_vcpu_slot_count() -> i32 {
     match unsafe { vcpu_slot_count() } {
         0 => bpftime_possible_cpus(),
         s => s,

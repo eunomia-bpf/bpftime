@@ -31,23 +31,23 @@ extern "C" {
     fn pthread_atfork(prepare: ForkCallback, parent: ForkCallback, child: ForkCallback) -> i32;
 }
 
-#[no_mangle]
-extern "C" fn bpftime_inline_hook_ops() -> &'static Ops {
+fn bpftime_inline_hook_ops() -> &'static Ops {
     &Ops {
-        attach,
-        detach,
-        parse: super::bpftime_uprobe_parse,
-        free: release,
+        attach: Some(attach),
+        detach: Some(detach),
+        parse: Some(super::bpftime_uprobe_parse),
+        free: Some(release),
         mapped: Some(super::bpftime_uprobe_mapped),
-        destroy,
+        destroy: Some(destroy),
         signal: false,
         helpers: Some(helpers),
         stack: None,
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_inline_hook_register(ctx: Addr) -> i32 {
+/// # Safety
+/// Register once with a live, exclusive attachment context.
+pub unsafe fn register(ctx: Addr) -> i32 {
     bpftime_inline_hook_ops().register(ctx, &TYPES, ctx)
 }
 
@@ -405,10 +405,10 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
 unsafe extern "C" fn detach(owner: Addr, id: i32) -> i32 {
     retry(|| control(|| remove(owner_key(owner), Some(id), None)))
 }
-// Caller excludes all executions of affected pages, including pending returns.
-// Context destruction alone cannot prove this, so never reclaim implicitly.
-#[no_mangle]
-unsafe extern "C" fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
+/// # Safety
+/// Caller excludes all executions of affected pages, including pending returns.
+/// Context destruction alone cannot prove this, so never reclaim implicitly.
+pub unsafe fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
     control(|| {
         // Collect callbacks retired after an engine error first.
         let mut error = remove(null_mut(), None, None);

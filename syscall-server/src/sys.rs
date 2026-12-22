@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 use super::{CStr, Path, EINVAL};
 
-#[cfg(not(target_os = "macos"))]
-unsafe extern "C" {
-    #[cfg_attr(any(not(test), native_tests), link_name = "bpftime_perf_event_raw")]
-    #[cfg_attr(all(test, not(native_tests)), link_name = "syscall")]
-    pub(super) fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
-}
+#[cfg(native_tests)]
+pub(super) use crate::context::tests::probe_syscall as raw;
+#[cfg(all(not(target_os = "macos"), not(native_tests)))]
+pub(super) use bpftime_perf_event::raw;
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(all(
     target_os = "linux",
@@ -51,7 +49,7 @@ pub(super) fn wake_word(word: *mut u32, count: i32) {
 
 // Only the winner runs setup. A failed attempt allows a later call to retry,
 // but callers already waiting for it must observe the published result.
-#[cfg(any(test, all(feature = "context", target_os = "linux")))]
+#[cfg(any(test, all(any(test, feature = "context"), target_os = "linux")))]
 pub(super) fn init_once(
     state: &core::sync::atomic::AtomicI32,
     recursive: impl FnOnce() -> bool,
@@ -119,7 +117,10 @@ fn concurrent_init_waits_for_setup() {
 
 // Process-local mutex. Preserve the contended state on the slow path
 // so each owner wakes another sleeper even if a new caller acquired first.
-#[cfg(all(target_os = "linux", any(feature = "context", feature = "notifier")))]
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "context", feature = "notifier")
+))]
 pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     const UNLOCKED: u32 = 0;
@@ -167,7 +168,10 @@ pub(super) const NOFOLLOW: i64 = if cfg!(target_arch = "aarch64") {
     0o400000
 };
 pub(super) const MKDIRAT: i64 = if X86 { 258 } else { 34 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "notifier", feature = "context")
+))]
 pub(super) const STATX: i64 = if X86 { 332 } else { 291 };
 
 #[repr(C)]
@@ -277,7 +281,10 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
         rc
     }
 }
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "notifier", feature = "context")
+))]
 mod linux {
     use super::X86;
     pub const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
@@ -293,5 +300,8 @@ mod linux {
     pub const ACCESS2: i64 = 439;
     pub const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };
 }
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "notifier", feature = "context")
+))]
 pub(super) use linux::*;
