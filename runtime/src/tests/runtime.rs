@@ -59,30 +59,29 @@ fn log_level_precedence() -> std::io::Result<()> {
 #[test]
 fn bounded_reentry_and_slot_exhaustion() {
     let slots = [ShmLock::default(), ShmLock::default()];
-    let p = slots.as_ptr();
     // Stable storage until the last lease is returned.
     unsafe {
         for m in &slots {
-            assert!(!bpftime_shm_lock_is_ready(m));
-            assert!(bpftime_shm_lock_init(m));
+            assert!(!m.ready());
+            assert!(m.init());
         }
         let before = bpftime_shm_lock_trylock_skips();
         let guard = slots[1].try_lock_bounded(0);
         assert!(guard.is_some());
-        assert!(bpftime_shm_lock_init(&slots[1]));
+        assert!(slots[1].init());
         assert_eq!(slots[1].with_lock(false, false, || 7), 7);
         assert_eq!(slots[1].with_lock(true, false, || 7), -crate::sys::EBUSY);
-        assert_eq!(bpftime_shm_lock_try_lease_slot(p, 2, 3), 0);
-        bpftime_shm_lock_release_slot(p, 2, -1);
-        assert_eq!(bpftime_shm_lock_try_lease_slot(p, 2, 1), -1);
+        assert_eq!(lock::try_lease_slot(&slots, 3), 0);
+        lock::release_slot(&slots, -1, |m| m.release());
+        assert_eq!(lock::try_lease_slot(&slots, 1), -1);
         assert_eq!(bpftime_shm_lock_trylock_skips() - before, 2);
         drop(guard);
-        assert_eq!(bpftime_shm_lock_try_lease_slot(p, 2, 3), 1);
+        assert_eq!(lock::try_lease_slot(&slots, 3), 1);
         for i in 0..2 {
-            bpftime_shm_lock_release_slot(p, 2, i);
+            lock::release_slot(&slots, i, |m| m.release());
             let m = &slots[i as usize];
             assert!(m.try_lock_bounded(1).is_some());
-            bpftime_shm_lock_destroy(m);
+            m.destroy();
             assert!(!m.ready());
         }
     }
@@ -186,9 +185,9 @@ fn missing_storage_fails_before_access() {
     unsafe {
         assert!(!bpftime_rs_pid_update(null(), 1, 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
-        assert!(bpftime_rs_hash_lookup_ptr(null_mut(), &1, null_mut(), 0).is_null());
+        assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
         assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
-        assert!(stack_trace::valid(None).is_none());
+        assert!(stack_map(-1).is_none());
         assert_eq!(probe_read_str(null_mut(), 1, &0), -sys::EINVAL);
     }
 }
@@ -196,7 +195,7 @@ fn missing_storage_fails_before_access() {
 #[test]
 fn attach_scan_skips_reserved_slots() {
     use handler_manager::*;
-    let slots = &[0, 0, 2, 2].map(AtomicU32::new);
+    let slots = &[0, 0, 2, 2].map(AtomicU64::new);
     let ticket = prepare(slots, 1, false);
     assert!(finish(slots, 1, ticket, true) && installed(slots, 1));
     for (start, expected) in [(usize::MAX, -1), (0, 2), (3, 3), (4, -1)] {
@@ -209,7 +208,7 @@ fn attach_scan_skips_reserved_slots() {
 #[test]
 fn reset_invalidates_unpublished_ticket() {
     use handler_manager::*;
-    let slots = &[const { AtomicU32::new(0) }; 128];
+    let slots = &[const { AtomicU64::new(0) }; 128];
     let reserve = || {
         let t = prepare(slots, 3, false);
         assert_ne!(t, 0);
@@ -218,7 +217,7 @@ fn reset_invalidates_unpublished_ticket() {
     };
     let old = reserve();
     assert!(!is_free(slots, 3));
-    assert_eq!(is_allocated(slots, 3), 0);
+    assert_eq!(live(slots, 3), 0);
     assert!(claim_reset(slots, 3));
     clear(slots, 3);
     assert!(is_free(slots, 3));

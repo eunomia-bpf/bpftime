@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use super::{platform, task::Callbacks};
-use crate::ffi::HelperTls;
+use crate::ffi::{HelperTls, LeaseFrame};
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
 // Always available, including in a signal or when the task pool is full.
 // Only the task and stack pair needs a reservation in .bss.
@@ -13,6 +13,7 @@ pub struct PerThread {
     pub execution: platform::Tls,
     pub callbacks: Callbacks,
     pub task: AtomicUsize,
+    pub leases: AtomicPtr<LeaseFrame>,
 }
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(
@@ -121,9 +122,7 @@ pub unsafe fn tid() -> u32 {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub extern "C" fn node() -> u64 {
     let mut n = 0;
-    unsafe {
-        super::raw(309, [0, &raw mut n as usize, 0, 0, 0, 0]);
-    }
+    cpu(None, Some(&mut n));
     n as u64
 }
 #[cfg(target_os = "linux")]
@@ -172,7 +171,7 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
     #[cfg(target_os = "linux")]
     {
         let pid = if pid == 0 {
-            (crate::ffi::local_identity() >> 32) as i32
+            crate::ffi::local_pid()
         } else {
             pid
         };
@@ -185,15 +184,107 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
     }
 }
 
-// Optional Linux clocks can fail. Return kernel errors without touching errno.
+// Linux vDSO functions return negative errors directly. Resolve them once
+// from the kernel's native ELF64 image, outside callbacks and signal handlers.
 #[cfg(target_os = "linux")]
-pub fn optional_clock(id: i32) -> Option<u64> {
-    let mut t = [0u64; 2];
+mod vdso {
+    use super::*;
+    use core::sync::atomic::Ordering::Relaxed;
+    pub(super) static CLOCK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static CPU: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) unsafe fn init() {
+        extern "C" {
+            fn getauxval(key: usize) -> usize;
+        }
+        let base = getauxval(33) as *const u8; // AT_SYSINFO_EHDR
+        return_if!(base.is_null());
+        let phoff = base.add(32).cast::<usize>().read();
+        let phnum = base.add(56).cast::<u16>().read();
+        let headers =
+            core::slice::from_raw_parts(base.add(phoff).cast::<[usize; 7]>(), phnum as usize);
+        // The PT_LOAD covering the ELF header can already be relocated.
+        // Translate virtual addresses relative to it, including symbol values.
+        let load = headers.iter().find(|ph| ph[0] as u32 == 1 && ph[1] == 0);
+        let dynamic = headers.iter().find(|ph| ph[0] as u32 == 2);
+        let (Some(load), Some(ph)) = (load, dynamic) else {
+            return;
+        };
+        let address = |vaddr: usize| {
+            let offset = vaddr.wrapping_sub(load[2]);
+            (offset < load[4]).then(|| base.add(offset))
+        };
+        let dynamic = core::slice::from_raw_parts(base.add(ph[1]).cast::<[usize; 2]>(), ph[4] / 16);
+        let table = |tag| {
+            dynamic
+                .iter()
+                .find(|d| d[0] == tag)
+                .and_then(|d| address(d[1]))
+        };
+        // DT_HASH.nchain counts the entries in DT_SYMTAB.
+        let (Some(hash), Some(strings), Some(symbols)) = (table(4), table(5), table(6)) else {
+            return;
+        };
+        let count = hash.cast::<u32>().add(1).read() as usize;
+        for sym in core::slice::from_raw_parts(symbols.cast::<[usize; 3]>(), count) {
+            let name = CStr::from_ptr(strings.add(sym[0] as u32 as usize).cast());
+            let Some(addr) = address(sym[1]) else {
+                continue;
+            };
+            match name.to_bytes() {
+                b"__vdso_clock_gettime" | b"__kernel_clock_gettime" => {
+                    CLOCK.store(addr as usize, Relaxed)
+                }
+                b"__vdso_getcpu" | b"__kernel_getcpu" => CPU.store(addr as usize, Relaxed),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn init_vdso() {
+    vdso::init()
+}
+
+#[cfg(target_os = "linux")]
+pub fn cpu(cpu: Option<&mut u32>, node: Option<&mut u32>) -> bool {
+    let cpu = cpu.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    let node = node.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    unsafe {
+        let addr = vdso::CPU.load(core::sync::atomic::Ordering::Relaxed);
+        if addr == 0 {
+            return super::raw(
+                if X86 { 309 } else { 168 },
+                [cpu as usize, node as usize, 0, 0, 0, 0],
+            ) == 0;
+        }
+        let f: unsafe extern "C" fn(*mut u32, *mut u32, usize) -> i32 = core::mem::transmute(addr);
+        f(cpu, node, 0) == 0
+    }
+}
+
+pub fn clock(id: i32) -> Option<u64> {
+    let mut ts = [0; 2];
+    #[cfg(target_os = "linux")]
     let rc = unsafe {
-        super::raw(
-            if X86 { 228 } else { 113 },
-            [id as usize, t.as_mut_ptr() as usize, 0, 0, 0, 0],
-        )
+        let addr = vdso::CLOCK.load(core::sync::atomic::Ordering::Relaxed);
+        if addr == 0 {
+            super::raw(
+                if X86 { 228 } else { 113 },
+                [id as usize, &raw mut ts as usize, 0, 0, 0, 0],
+            ) as i32
+        } else {
+            let f: unsafe extern "C" fn(i32, *mut [u64; 2]) -> i32 = core::mem::transmute(addr);
+            f(id, &mut ts)
+        }
     };
-    (rc == 0).then(|| crate::prog::helpers::algorithms::nanos(t))
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        extern "C" {
+            fn clock_gettime(id: i32, ts: *mut [u64; 2]) -> i32;
+        }
+        clock_gettime(id, &mut ts)
+    };
+    (rc == 0).then(|| crate::prog::helpers::algorithms::nanos(ts))
 }

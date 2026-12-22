@@ -51,10 +51,9 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
 fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
     extern "C" {
         fn dup(fd: i32) -> i32;
-        fn getpid() -> i32;
     }
     let mut buf = *b"/bpftime-00000000\0";
-    let pid = unsafe { getpid() };
+    let pid = crate::ffi::local_pid();
     for i in 0..8 {
         buf[9 + i] = b"0123456789abcdef"[((pid >> (4 * i)) & 15) as usize];
     }
@@ -175,24 +174,22 @@ pub use linux::*;
 pub fn dead(pid: i32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
-        fn __error() -> *const i32;
     }
-    unsafe { kill(pid, 0) < 0 && *__error() == 3 }
+    unsafe { kill(pid, 0) < 0 && *super::errno() == 3 }
 }
 #[cfg(target_os = "macos")]
 pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
     extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn shm_open(path: *const u8, flags: i32, ...) -> i32;
-        fn __error() -> *const i32;
     }
     let flags = if create { 0xa02 } else { 2 * usize::from(!ro) };
     unsafe {
         let fd = shm_open(path.as_ptr().cast(), flags as i32, 0o600u32);
         if fd < 0 {
-            -*__error()
+            -*super::errno()
         } else if fcntl(fd, 2, 1i32) < 0 {
-            let e = -*__error();
+            let e = -*super::errno();
             close(fd);
             e
         } else {

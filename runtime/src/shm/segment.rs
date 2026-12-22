@@ -9,7 +9,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
-const MAGIC: u64 = 0x42504654494d4504;
+const MAGIC: u64 = 0x42504654494d4506;
 #[repr(C)]
 pub(crate) struct Header {
     magic: AtomicU64,
@@ -46,7 +46,7 @@ pub fn base() -> *mut u8 {
 pub unsafe fn header() -> Option<&'static Header> {
     base().cast::<Header>().as_ref()
 }
-pub unsafe fn table() -> &'static [AtomicU32] {
+pub unsafe fn table() -> &'static [AtomicU64] {
     header().map_or(&[], |h| {
         core::slice::from_raw_parts(base().add(size_of::<Header>()).cast(), h.count)
     })
@@ -73,7 +73,7 @@ pub unsafe fn close_session() {
     }
 }
 unsafe fn layout(n: usize) -> usize {
-    size_of::<Header>() + n * (4 + size_of::<Handler>())
+    size_of::<Header>() + n * (size_of::<AtomicU64>() + size_of::<Handler>())
 }
 pub unsafe fn start(
     mode: i32,

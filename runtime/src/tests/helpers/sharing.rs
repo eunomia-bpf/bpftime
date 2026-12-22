@@ -14,6 +14,73 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
 }
 
 #[test]
+fn reused_descriptor_and_abandoned_install() {
+    shared(|| unsafe {
+        let slots = segment::table();
+        let open = || bpftime_tracepoint_create(7, 1, 1);
+        assert_eq!(open(), 7);
+        let old = fd_ticket(7);
+        let mut link: Link = core::mem::zeroed();
+        link.bindings = [(7, old); 3];
+        assert!(link.valid());
+        bpftime_close(7);
+        assert!(!link.valid());
+        assert_eq!(open(), 7);
+        assert!(!link.valid());
+        child(|| handler_manager::claim_live(slots, 7));
+        bpftime_epoch(true);
+        assert_eq!(open(), 7);
+    })
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn queued_frame_expires_and_replay_keeps_sample() {
+    isolated(|| unsafe {
+        env::set_var("BPFTIME_ASYNC_EXEC", "*:1");
+        bpftime_initialize_global_shm(0);
+        bpftime_remove_global_shm();
+        let mut p: ProgState = core::mem::zeroed();
+        let mut code = 0x95u64;
+        let ctx = &raw mut code;
+        p.fd = bpftime_progs_create(7, ctx.cast(), 1, c"tail".as_ptr(), 2);
+        assert_eq!(p.fd, 7);
+        p.ticket = fd_ticket(7);
+        p.name = c"tail".as_ptr();
+        assert!(bpftime_enter_bpf_exec(true));
+        let enqueue = || sys::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
+        assert!(enqueue());
+        let frame = &bpftime_async_slot(platform::tls().slot.get())
+            .as_ref()
+            .unwrap()
+            .frame;
+        assert_eq!(frame.target_ticket, p.ticket);
+        bpftime_leave_bpf_exec();
+        assert_eq!(frame.ready.load(Acquire), 1);
+        let mut sample: PerfSample = core::mem::zeroed();
+        sample.pid = 42;
+        sample.tid = 77;
+        sample.has_cookie = true;
+        sample.attach_cookie = 123;
+        (*tls()).sample = &sample;
+        assert!(bpftime_enter_bpf_exec(true));
+        assert!(!enqueue());
+        assert_eq!(bpftime_get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
+        let mut value = 0;
+        assert_eq!(bpftime_get_current_thread_cookie(&mut value), 1);
+        assert_eq!(value, 123);
+        bpftime_leave_bpf_exec();
+        (*tls()).sample = core::ptr::null();
+        bpftime_epoch(true);
+        assert_eq!(frame.ready.load(Acquire), 0);
+        bpftime_destroy_global_shm();
+    })
+}
+
+#[test]
 fn pid_set() {
     let slots = [const { AtomicI32::new(0) }; 1024];
     for pid in [11, 11, 22, 0, -1] {
@@ -52,7 +119,7 @@ fn reentry_skips_once() {
         let before = bpftime_shm_lock_trylock_skips();
         preserves_errno(0, || {
             assert!(bpftime_shm_lock_try_acquire(&lock));
-            assert!(!bpftime_shm_lock_try_acquire_bounded(&lock, 1));
+            assert!(lock.try_lock_bounded(1).is_none());
         });
         assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
         bpftime_shm_lock_release(&lock);

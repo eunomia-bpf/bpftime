@@ -352,9 +352,7 @@ impl MapPlan {
         match self.route(0, sys, false) {
             Err(rc) => fail(err, rc),
             Ok(ARRAY) => array_lookup(self, d, k, if sys { -1 } else { i32::MIN }, err),
-            Ok(HASH) => {
-                bpftime_rs_hash_lookup_ptr(d, k, null_mut(), (self.slots == 0 && self.lru).into())
-            }
+            Ok(HASH) => hash::lookup(d, k, null_mut(), self.slots == 0 && self.lru),
             Ok(PERCPU_HASH) => {
                 self.cpu_lookup(d, k, platform::my_sched_getcpu() as u32, self.slots, err)
             }
@@ -362,7 +360,7 @@ impl MapPlan {
                 let mut inner = 0i32;
                 let out = core::ptr::from_mut(&mut inner).cast();
                 return_if!(
-                    bpftime_rs_hash_lookup_ptr(d, k, out, 0).is_null() || inner == 0,
+                    hash::lookup(d, k, out, false).is_null() || inner == 0,
                     null_mut()
                 );
                 return_if!(!sys, inner as usize as Ptr);
@@ -371,12 +369,12 @@ impl MapPlan {
                 slot.cast()
             }
             Ok(LPM_TRIE) => {
-                let mut e = 0;
-                let v = bpftime_runtime_rs_lpm_lookup(d, k, &mut e);
-                if !err.is_null() {
-                    err.write(e)
-                }
-                v
+                let (h, p) = some_or_return!(
+                    lpm_trie::checked_key(Trie::at(d), sys::read_key(k)),
+                    fail(err, -EINVAL)
+                );
+                write_out(err, 0);
+                h.lookup(k, p, err)
             }
             Ok(QUEUE) => {
                 let mut v = null_mut();
@@ -431,11 +429,15 @@ impl MapPlan {
                 hash::update(d, locks, sys, k, v, slice.0, (slice.1, slice.2))
             }
             LPM_TRIE => {
-                let pool = d;
-                return_if!(op == 4, bpftime_runtime_rs_lpm_next_key(pool, k, v) as i64);
+                let trie = some_or_return!(Trie::at(d), -EINVAL);
+                if op == 4 {
+                    return_if!(v.is_null(), -EINVAL);
+                    return_if!(!k.is_null(), -sys::ENOENT);
+                    return trie.first_key(v) as i64;
+                }
                 r.locks().get_unchecked(0).with_lock(true, sys, move || {
                     let (h, prefix) = some_or_return!(
-                        lpm_trie::checked_key(Trie::at(pool), sys::read_key(k)),
+                        lpm_trie::checked_key(Some(trie), sys::read_key(k)),
                         -EINVAL
                     );
                     if op == 1 {
@@ -446,7 +448,7 @@ impl MapPlan {
                 })
             }
             STACK_TRACE => {
-                let h = &mut r.trace();
+                let h = &r.trace();
                 if op == 4 {
                     stack_trace::next_key(h, k.cast(), v.cast())
                 } else if k.is_null() {
@@ -463,14 +465,7 @@ impl MapPlan {
                     queue::read(h, v, (op != 6).into())
                 }
             }),
-            BLOOM_FILTER => {
-                let h = &mut r.bloom();
-                if op == 6 {
-                    bpftime_rs_bloom_peek(h, v)
-                } else {
-                    bpftime_rs_bloom_push(h, v, f)
-                }
-            }
+            BLOOM_FILTER => r.bloom().apply(v, (op != 6).then_some(f)),
             KERNEL_USER_ARRAY => {
                 let o = some_or_return!(kernel(), -EOPNOTSUPP);
                 match op {
@@ -513,13 +508,10 @@ pub unsafe extern "C" fn bpftime_map_release(p: Ptr) {
         release_map(&*p.cast())
     }
 }
-pub(crate) unsafe fn stack_map(fd: i32, out: *mut StackTraceMap) -> bool {
-    if let Some(m) = map(fd).filter(|m| m.plan.ty == STACK_TRACE) {
-        out.write(m.trace());
-        true
-    } else {
-        false
-    }
+pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap> {
+    map(fd)
+        .filter(|m| m.plan.ty == STACK_TRACE)
+        .map(|m| m.trace())
 }
 pub(crate) unsafe fn ring_view(fd: i32) -> RingView {
     let m = some_or_return!(

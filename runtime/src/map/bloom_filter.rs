@@ -51,7 +51,9 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
         .next_power_of_two()
 }
 impl BloomFilter {
-    pub(crate) unsafe fn apply(&self, value: *const u8, push: bool) -> i64 {
+    pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
+        return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
+        let push = flags.is_some();
         return_if!(
             self.bits.is_null() || value.is_null() || self.value_size == 0 || self.nr_hashes == 0,
             -EINVAL
@@ -80,12 +82,4 @@ impl BloomFilter {
         }
         0
     }
-}
-#[forbid(unsafe_code)]
-pub(crate) fn access(
-    h: Option<&BloomFilter>,
-    flags: u64,
-    run: impl FnOnce(&BloomFilter) -> i64,
-) -> i64 {
-    h.filter(|_| flags == 0).map_or(-EINVAL, run)
 }

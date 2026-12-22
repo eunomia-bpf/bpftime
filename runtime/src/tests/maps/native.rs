@@ -43,7 +43,7 @@ fn mmapable_array_uses_kernel_stride() {
         // The extensible options prefix ends with map_flags at offset 28.
         let opts = [32u64, 0, 0, (1 << 10) << 32]; // BPF_F_MMAPABLE
         let fd = bpf_map_create(ARRAY, c"stride_array".as_ptr(), 4, 4, 8, ptr(&opts));
-        if fd < 0 && matches!(*__errno_location(), 1 | 13 | 19 | 38) {
+        if fd < 0 && matches!(*errno(), 1 | 13 | 19 | 38) {
             std::eprintln!("privileged BPF map creation unavailable");
             return;
         }
@@ -108,7 +108,7 @@ fn cold_registry_converges_and_releases_losers() {
     release(null_mut(), winner.load(Relaxed) as _);
     let registry = [const { AtomicUsize::new(0) }; 128];
     let mut err = 0;
-    unsafe { *__errno_location().cast_mut() = EAGAIN as i32 };
+    unsafe { *errno().cast_mut() = EAGAIN as i32 };
     for k in [0, -1] {
         assert!(get(&registry, k, make, &mut err).is_null());
         assert_eq!(err, -EPERM as i32);
@@ -119,7 +119,7 @@ fn cold_registry_converges_and_releases_losers() {
         assert!(!get(&registry, k, make, &mut err).is_null());
     }
     err = 0;
-    unsafe { *__errno_location().cast_mut() = EAGAIN as i32 };
+    unsafe { *errno().cast_mut() = EAGAIN as i32 };
     assert!(get(&registry, 9999, make, &mut err).is_null());
     assert_eq!(err, -ENOMEM as i32);
     for p in registry.iter().skip(1).step_by(2) {

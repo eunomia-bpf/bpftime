@@ -441,31 +441,22 @@ pub(crate) unsafe fn init(base: *mut u8, p: &crate::ffi::MapPlan) {
         map.available(w).store(u64::MAX >> (64 - n), Relaxed);
     }
 }
-pub(crate) unsafe fn count(map: Option<&Map>) -> u64 {
-    map.map_or(0, |m| {
-        (0..m.max_elements)
-            .filter(|&i| m.visible(i, m.load_state(i)))
-            .count() as u64
-    })
+#[cfg(test)]
+pub(crate) unsafe fn count(base: *mut u8) -> u64 {
+    let m = some_or_return!(base.cast::<Map>().as_ref(), 0);
+    (0..m.max_elements)
+        .filter(|&i| m.visible(i, m.load_state(i)))
+        .count() as u64
 }
-pub(crate) unsafe fn lookup(map: Option<&Map>, find: impl FnOnce(&Map) -> u32) -> *mut u8 {
-    let m = some_or_return!(map, core::ptr::null_mut());
-    let i = find(m);
-    if i < m.max_elements {
-        m.value_of(i, m.load_state(i))
-    } else {
-        core::ptr::null_mut()
+pub(crate) unsafe fn lookup(base: *mut u8, key: *const u8, out: *mut u8, mark: bool) -> *mut u8 {
+    let m = some_or_return!(base.cast::<Map>().as_ref(), core::ptr::null_mut());
+    return_if!(key.is_null(), core::ptr::null_mut());
+    let i = m.find_slot(key, out);
+    return_if!(i >= m.max_elements, core::ptr::null_mut());
+    if mark {
+        m.touch(i)
     }
-}
-impl Map {
-    pub(crate) unsafe fn find(&self, key: *const u8, out: *mut u8, mark: u32) -> u32 {
-        return_if!(key.is_null(), END_IDX);
-        let idx = self.find_slot(key, out);
-        if mark != 0 && idx < self.max_elements {
-            self.touch(idx)
-        }
-        idx
-    }
+    m.value_of(i, m.load_state(i))
 }
 pub(crate) unsafe fn update(
     base: *mut u8,

@@ -29,6 +29,14 @@ unsafe fn native() -> u64 {
     (getpid() as u64) << 32 | tid as u64
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn unsupported_clock_preserves_errno() {
+    isolated(|| unsafe {
+        assert_eq!(preserves_errno(33, || bpftime_rs_clock(12345)), 0);
+    });
+}
+
 #[test]
 fn identity_after_two_forks() {
     isolated(|| unsafe {
@@ -249,7 +257,7 @@ mod linux {
                 .find_map(|line| line.strip_prefix("0::/"))
                 .and_then(|p| fs::metadata(std::format!("/sys/fs/cgroup/{p}")).ok())
                 .map_or(0, |s| s.ino());
-            let id = || procfs::bpftime_get_current_cgroup_id(0, 0, 0, 0, 0);
+            let id = || procfs::cgroup_id(0, 0, 0, 0, 0);
             race(16, || assert_eq!(id(), inode));
             assert_eq!(id(), inode);
             if inode == 0 {

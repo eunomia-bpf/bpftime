@@ -77,10 +77,7 @@ fn shared(body: impl FnOnce()) {
 }
 
 unsafe fn preserves_errno<T>(value: i32, f: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "linux")]
-    let p = procfs::__errno_location().cast_mut();
-    #[cfg(target_os = "macos")]
-    let p = __error().cast_mut();
+    let p = sys::errno().cast_mut();
     *p = value;
     let result = f();
     assert_eq!(*p, value);

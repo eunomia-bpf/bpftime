@@ -3,6 +3,11 @@
 use core::ptr;
 mod atomic;
 mod bpf;
+extern "C" {
+    #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
+    #[cfg_attr(target_os = "macos", link_name = "__error")]
+    pub(crate) fn errno() -> *const i32;
+}
 pub(crate) mod helpers;
 pub(crate) mod lock;
 pub(crate) mod platform;

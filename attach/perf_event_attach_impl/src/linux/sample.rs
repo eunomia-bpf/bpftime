@@ -241,10 +241,6 @@ impl Task {
         stack: &[u8],
         name: &[c_char; 16],
     ) {
-        let p = program(ctx, self.spec.prog);
-        if p.is_null() {
-            return;
-        }
         let (pid, tid) = (self.pid, self.tid);
         let period = if self.spec.freq { 0 } else { self.spec.rate };
         // perf register order -> bpf_perf_event_data (pt_regs, period, addr).
@@ -287,7 +283,14 @@ impl Task {
             ktime_ns: time,
             ..core::mem::zeroed()
         };
-        exec(p, &sample, data.as_mut_ptr().cast(), size_of_val(&data));
+        exec(
+            ctx,
+            self.spec.prog,
+            0,
+            &sample,
+            data.as_mut_ptr().cast(),
+            size_of_val(&data),
+        );
     }
     unsafe fn wall(&self, ctx: Ptr, tls: &mut Tls, now: u64, buf: &mut [u8]) -> Option<()> {
         let (pid, tid) = (self.pid, self.tid);
