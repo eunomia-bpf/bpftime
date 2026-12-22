@@ -269,7 +269,6 @@ __attribute__((constructor)) static void install_host_signal(void)
 	if (getenv("BPFTIME_TEST_HOST_SIGNAL"))
 		signal(SIGUSR1, host_signal);
 }
-extern void bpftime_agent_main(const char *, int *) __attribute__((weak));
 static int agent_ipc(const char *req, char *resp, size_t cap)
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -296,9 +295,12 @@ static int check_agent_policy(void)
 {
 	if (getenv("BPFTIME_TEST_FRIDA")) {
 		int resident = 0;
-		if (!bpftime_agent_main)
+		void (*agent_main)(const char *, int *) =
+			(void (*)(const char *, int *))dlsym(
+				RTLD_DEFAULT, "bpftime_agent_main");
+		if (!agent_main)
 			return 8;
-		bpftime_agent_main("", &resident);
+		agent_main("", &resident);
 	}
 	struct sigaction action;
 	if (!getenv("BPFTIME_USED") || sigaction(SIGUSR1, NULL, &action) != 0 ||
