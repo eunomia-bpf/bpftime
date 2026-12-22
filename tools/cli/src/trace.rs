@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 #[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::UnixStream;
 #[cfg(target_os = "linux")]

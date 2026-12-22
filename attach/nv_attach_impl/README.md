@@ -40,32 +40,28 @@ The CUDA attachment implementation works through several mechanisms:
 - Frida-gum library
 - LLVM for eBPF compilation
 - C++20 compatible compiler
-- CMake 3.10+
+- Rust, Cargo and GNU Make
 
-### Build Steps
+### Build steps
+
+From the repository root, initialize the dependencies and build the CUDA
+libraries and PTX passes in `target/release`.
 
 ```bash
-# Clone the repository if you haven't already
-git clone https://github.com/eunomia-bpf/bpftime.git
-cd bpftime
-
-# Create and enter build directory
-mkdir -p build && cd build
-
-# Configure with CMake
-cmake -B build \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=1 \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.6  # Specify your CUDA installation path
-
-# Build
-make -j$(nproc) -C build
+git submodule update --init --recursive vm/llvm-jit third_party/ubpf third_party/bpftool
+make cuda BPFTIME_CUDA_ROOT=/usr/local/cuda-12.6
 ```
 
-### CMake Options
+The CUDA Makefile defaults to `BPFTIME_CUDA_ROOT=/usr/local/cuda` and
+`LLVM_CONFIG=llvm-config`. Set either on the Make command line to select
+a different installation. The root build fetches the Frida devkits if needed.
+Use `BPFTIME_ENABLE_GDRCOPY=1` to enable optional GDRCopy support.
+Run `make -C attach/nv_attach_impl test` for host and PTX tests, and
+`make -C attach/nv_attach_impl native-test` on a machine with a CUDA device.
 
-- `BPFTIME_ENABLE_CUDA_ATTACH`: Enable CUDA attachment support (default: OFF)
-- `BPFTIME_CUDA_ROOT`: Path to CUDA installation (required if CUDA_PATH environment variable isn't set)
-- `BPFTIME_ENABLE_GDRCOPY`: Enable optional GDRCopy support for faster host-side GPU map reads (default: OFF). Requires GDRCopy user library (`libgdrapi.so`) and the `gdrdrv` kernel module.
+The host object imports the runtime ABI. Each preload library owns one
+descriptor table shared by the CPU runtime and its GPU hooks. The Rust pass
+crate uses `pass/compiler.cpp` for LLVM code generation.
 
 ## Implementation Details
 
@@ -120,51 +116,6 @@ Future improvements planned for this module:
 
 ## Configuration Reference
 
-This section collects **all** GPU-related macro definitions, CMake options, compile-time macros, and runtime environment variables in one place.
-
-### CMake Build Options
-
-These options are passed to CMake at configure time (e.g., `-DBPFTIME_ENABLE_CUDA_ATTACH=ON`).
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `BPFTIME_ENABLE_CUDA_ATTACH` | `OFF` | Enable the CUDA attachment pipeline. Required to build and use any GPU eBPF features. |
-| `BPFTIME_CUDA_ROOT` | _(required if `CUDA_PATH` unset)_ | Absolute path to the CUDA installation root (e.g., `/usr/local/cuda-12.6`). **Required** when `BPFTIME_ENABLE_CUDA_ATTACH=ON` if the `CUDA_PATH` environment variable is not set. |
-| `BPFTIME_ENABLE_GDRCOPY` | `OFF` | Enable optional [GDRCopy](https://github.com/NVIDIA/gdrcopy) support for faster host-side reads from GPU maps. Requires the GDRCopy user library (`libgdrapi.so`) and the `gdrdrv` kernel module. Falls back to `cuMemcpyDtoH` automatically if unavailable at runtime. |
-
-**Example – minimal CUDA build:**
-
-```bash
-cmake -S . -B build \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.6
-cmake --build build -j$(nproc)
-```
-
-**Example – with GDRCopy:**
-
-```bash
-cmake -S . -B build \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.6 \
-  -DBPFTIME_ENABLE_GDRCOPY=ON
-cmake --build build -j$(nproc)
-```
-
----
-
-### Compile-time Preprocessor Macros
-
-These macros are automatically set by CMake when the corresponding option is enabled.  They guard GPU-specific code paths throughout the runtime.
-
-| Macro | Set by | Description |
-|-------|--------|-------------|
-| `BPFTIME_ENABLE_CUDA_ATTACH` | `-DBPFTIME_ENABLE_CUDA_ATTACH=ON` | Guards all CUDA-specific code in the runtime, agent, syscall-server, daemon, and tools. |
-| `BPFTIME_ENABLE_GDRCOPY` | `-DBPFTIME_ENABLE_GDRCOPY=ON` | Guards GDRCopy acceleration code paths in `attach/nv_attach_impl/src/gdr.rs`. |
-| `BPFTIME_HAVE_GDRAPI_H` | Auto-detected (presence of `<gdrapi.h>`) | Set automatically when the GDRCopy header is found during compilation. Enables native `gdr_t`/`gdr_mh_t` type usage instead of the bundled stub declarations. |
-
----
-
 ### Runtime Environment Variables
 
 These variables are read at process startup (no rebuild required).
@@ -180,22 +131,14 @@ These variables are read at process startup (no rebuild required).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `BPFTIME_SM_ARCH` | _(auto-detected via `cuCtxGetDevice`)_ | Override the CUDA SM (streaming-multiprocessor) architecture string used when recompiling patched PTX with `nvcc` (e.g., `sm_80`, `sm_90`). Useful when auto-detection fails or when cross-compiling for a different GPU. |
-| `BPFTIME_CUDA_ROOT` | _(from CMake `-DBPFTIME_CUDA_ROOT`)_ | When set as a shell environment variable, points `nvcc`/`cuobjdump` invocations at a specific CUDA installation directory at runtime. This is used by build scripts and the PTX recompilation path; it does **not** override the value baked in by CMake – set it if invoking bpftime tools outside of the normal CMake-built binary (e.g., in wrapper scripts). |
+| `BPFTIME_CUDA_ROOT` | auto-detected | Set this environment variable to locate `cuobjdump` in a specific CUDA installation at runtime. |
 
 #### PTX Pass Pipeline
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BPFTIME_PTXPASS_LIBRARIES` | _(bundled default paths)_ | Colon-separated list of PTX-pass shared library (`.so`) paths. When set, overrides the default bundled pass executables. Example: `BPFTIME_PTXPASS_LIBRARIES=/path/to/libptxpass_kprobe.so:/path/to/libptxpass_kretprobe.so`. |
+| `BPFTIME_PTXPASS_LIBRARIES` | _(bundled default paths)_ | Colon-separated list of PTX-pass shared library (`.so`) paths. When set, overrides the default pass libraries. Example: `BPFTIME_PTXPASS_LIBRARIES=/path/to/libptxpass_kprobe_entry.so:/path/to/libptxpass_kretprobe.so`. |
 | `BPFTIME_PTX_COMPILER_LIB` | _(bundled default path)_ | Path to the PTX compiler shared library (`libnv_attach_impl_ptx_compiler.so`). When set to a non-empty value, it fully overrides the default bundled path; unset or empty keeps the default. Use it together with `BPFTIME_PTXPASS_LIBRARIES` when the build-time absolute paths are not valid at runtime (for example, relocated or containerized deployments). |
-
-#### Internal Variables (for reference only)
-
-The following variables are set **internally** by the bpftime runtime and are documented here for completeness. They are not intended to be set by end users.
-
-| Variable | Description |
-|----------|-------------|
-| `PTX_ATTACH_POINT` | Set by the runtime when invoking an external PTX pass process to indicate the current attachment point being processed (`kprobe`, `kretprobe`, `memcapture`). |
 
 #### GDRCopy Tuning (host-side GPU map reads)
 
@@ -209,17 +152,11 @@ The following variables are set **internally** by the bpftime runtime and are do
 ### Quick Reference
 
 ```bash
-# Build with all GPU features
-cmake -S . -B build \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.6 \
-  -DBPFTIME_ENABLE_GDRCOPY=ON
-
 # Run with overrides at runtime
 BPFTIME_MAP_GPU_THREAD_COUNT=8192 \
 BPFTIME_SM_ARCH=sm_80 \
 BPFTIME_GPU_ARRAY_GDRCOPY=1 \
 BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES=8192 \
-LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
+LD_PRELOAD="$PWD/target/release/libbpftime-syscall-server.so" \
   ./my_cuda_probe
 ```

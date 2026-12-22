@@ -500,7 +500,7 @@ fn syscall_entry_layouts() {
 unsafe fn probe(addr: u64, n: isize) -> u64 {
     let mut out = 0u64;
     assert_eq!(
-        bpftime_runtime_rs::probe(&raw mut out as usize, n as usize, addr as usize),
+        bpftime_runtime::probe(&raw mut out as usize, n as usize, addr as usize),
         0
     );
     out

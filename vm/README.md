@@ -10,12 +10,10 @@ The core requires a current stable Rust compiler and has no crate dependencies.
 From the repository root, build the standalone uBPF configuration with
 
 ```sh
-cmake -S vm -B build-vm -DCMAKE_BUILD_TYPE=Release \
-  -DBPFTIME_UBPF_JIT=ON -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_UNIT_TESTING=ON
-cmake --build build-vm
+cargo build --locked --offline --release -p bpftime_vm --features std
 ```
 
-For server-side AOT, build the full project with `BPFTIME_LLVM_JIT=ON`.
+For server-side AOT, build the full project with `make release FEATURES=llvm-aot`.
 The [compiler](llvm-jit/README.md) runs in the syscall server. The non-GPU
 host VM has no LLVM dependency.
 
@@ -67,8 +65,7 @@ Use trusted programs and restrict write access to the session.
 From the repository root, run the patching tests and the standalone VM suite.
 
 ```sh
-cargo test --manifest-path vm/vm-core/Cargo.toml
-ctest --test-dir build-vm --output-on-failure
+cargo test --locked --offline -p bpftime_vm --features native-tests --lib -- --test-threads=1
 ```
 
 ### Debugging
@@ -79,5 +76,5 @@ Enable debug output:
 export BPFTIME_LOG_LEVEL=DEBUG
 
 # Run with debug symbols
-cmake -DCMAKE_BUILD_TYPE=Debug ..
+cargo build --locked --offline -p bpftime_vm --features std
 ```

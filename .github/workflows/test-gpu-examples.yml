@@ -19,9 +19,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "**/CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -32,7 +32,6 @@ on:
       - ".github/script/run_gpu_example.sh"
       - ".github/script/run_gpu_examples.py"
       - "attach/nv_attach_impl/**"
-      - "attach/CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - "runtime/include/bpftime_shm.h"
@@ -134,7 +133,7 @@ jobs:
           $SUDO apt-get "${APT_OPTS[@]}" update
           $SUDO apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             build-essential ca-certificates curl git pkg-config xz-utils \
-            cmake ninja-build \
+            ninja-build \
             libboost-all-dev libdw-dev libedit-dev libelf-dev libffi-dev libssl-dev libzstd-dev zlib1g-dev \
             libcurl4-openssl-dev
 
@@ -188,19 +187,19 @@ jobs:
             fi
           fi
 
-          echo "LLVM_DIR=$(llvm-config --cmakedir)" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$(command -v llvm-config)" >> "$GITHUB_ENV"
 
       - name: Check required tools
         shell: bash
         run: |
           set -euo pipefail
-          for cmd in cmake ninja clang llvm-config nvcc; do
+          for cmd in ninja clang llvm-config nvcc; do
             if ! command -v "$cmd" >/dev/null 2>&1; then
               echo "Missing required tool: $cmd"
               exit 1
             fi
           done
-          echo "LLVM_DIR=${LLVM_DIR:-unset}"
+          echo "LLVM_CONFIG=${LLVM_CONFIG:-unset}"
           llvm-config --version
           nvcc --version
           nvidia-smi -L
@@ -223,14 +222,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -B build -S . \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DBPFTIME_LLVM_JIT=YES \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-            -DBPFTIME_CUDA_ROOT="${BPFTIME_CUDA_ROOT:-/usr/local/cuda}" \
-            -DLLVM_DIR="${LLVM_DIR}" \
-            -G Ninja
-          cmake --build build --config Debug --target bpftime-agent bpftime-syscall-server bpftime-cli-cpp bpftimetool bpftime_text_segment_transformer nv_attach_impl_ptx_compiler ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture -j"$(nproc)"
+          make -j"$(nproc)" install FEATURES=cuda,llvm-aot
 
       - name: Run the GPU examples
         shell: bash

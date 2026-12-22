@@ -35,7 +35,8 @@ The benchmark consists of the following components:
 To build all components:
 
 ```bash
-make
+make release FEATURES=cuda,llvm-aot
+make -C benchmark/gpu
 ```
 
 This will build:
@@ -51,10 +52,10 @@ This will build:
 1. To run the benchmark with BPF probes attached:
 
 ```bash
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD="$PWD/target/release/libbpftime-syscall-server.so" \
   benchmark/gpu/micro/cuda_probe
 # in another terminal
-BPFTIME_LOG_OUTPUT=console LD_PRELOAD=build/agent/libbpftime-agent.so \
+BPFTIME_LOG_OUTPUT=console LD_PRELOAD="$PWD/target/release/libbpftime-agent.so" \
   benchmark/gpu/workload/vec_add
 ```
 

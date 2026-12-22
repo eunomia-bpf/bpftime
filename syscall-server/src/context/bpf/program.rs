@@ -77,7 +77,7 @@ unsafe fn matches_name(name: Name) -> bool {
     ok
 }
 unsafe fn publish(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
-    #[cfg(feature = "llvm")]
+    #[cfg(feature = "llvm-aot")]
     if n != 0 && (*bpftime_config()).jit_enabled {
         let label = CStr::from_ptr(name).to_bytes();
         if !(cfg!(feature = "cuda") && label.starts_with(b"cuda__")

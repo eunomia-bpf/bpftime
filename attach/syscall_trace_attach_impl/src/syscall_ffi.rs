@@ -4,7 +4,7 @@ use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Override, Str};
 use bpftime_attach_common::linux;
-use bpftime_runtime_rs::bpftime_backend;
+use bpftime_runtime::bpftime_backend;
 use core::cell::Cell;
 use core::ffi::CStr;
 use core::mem::MaybeUninit;

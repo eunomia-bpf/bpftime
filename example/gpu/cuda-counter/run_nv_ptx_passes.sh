@@ -11,14 +11,13 @@ echo "[info] Project root: ${PROJ_ROOT}"
 echo "[info] Using BPFTIME_CUDA_ROOT=${BPFTIME_CUDA_ROOT}"
 
 echo "[step] Configure & build bpftime (with CUDA attach)"
-cmake -S "${PROJ_ROOT}" -B "${PROJ_ROOT}/build" -DBPFTIME_ENABLE_CUDA_ATTACH=ON -DBPFTIME_CUDA_ROOT="${BPFTIME_CUDA_ROOT}" >/dev/null
-cmake --build "${PROJ_ROOT}/build" --target bpftime_nv_attach_impl -j"$(nproc)" >/dev/null
+make -C "${PROJ_ROOT}" release FEATURES=cuda,llvm-aot BPFTIME_CUDA_ROOT="${BPFTIME_CUDA_ROOT}" >/dev/null
 
 echo "[step] Build CUDA example (vec_add + cuda_probe)"
 make -C "${PROJ_ROOT}/example/gpu/cuda-counter" >/dev/null
 
-SERVER_PRELOAD="${PROJ_ROOT}/build/syscall-server/libbpftime-syscall-server.so"
-CLIENT_PRELOAD="${PROJ_ROOT}/build/agent/libbpftime-agent.so"
+SERVER_PRELOAD="${PROJ_ROOT}/target/release/libbpftime-syscall-server.so"
+CLIENT_PRELOAD="${PROJ_ROOT}/target/release/libbpftime-agent.so"
 
 echo "[step] Launch eBPF server (cuda_probe)"
 pushd "${PROJ_ROOT}" >/dev/null

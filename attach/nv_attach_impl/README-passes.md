@@ -17,7 +17,7 @@ bash example/gpu/cuda-counter/run_nv_ptx_passes.sh
 ```
 
 **Script Steps:**
-- Builds `bpftime` with the flags `-DBPFTIME_ENABLE_CUDA_ATTACH=ON` and `-DBPFTIME_CUDA_ROOT`.
+- Builds `bpftime` with `make release FEATURES=cuda,llvm-aot` and the selected CUDA root.
 - Builds the `cuda_probe` and `vec_add` examples located in `example/gpu/cuda-counter`.
 - Starts the server (with syscall-server preloaded).
 - Runs `vec_add` with the agent preloaded, which triggers the CUDA fatbin registration.
@@ -34,7 +34,7 @@ bash example/gpu/cuda-counter/run_nv_ptx_passes.sh
 
 ### Troubleshooting
 - If `/tmp/bpftime-recompile-nvcc/main.ptx` is not generated:
-  - Check the shared libraries under `build/attach/nv_attach_impl/pass/`. Each target has its own directory containing `lib<target>.so`.
+  - Check the shared libraries under `target/release/` for `lib<target>.so`.
   - The targets are `ptxpass_kprobe_entry`, `ptxpass_kretprobe` and `ptxpass_kprobe_memcapture`. Set `BPFTIME_PTXPASS_LIBRARIES` to a colon-separated list of library paths to override them.
 
 ### Pass interface

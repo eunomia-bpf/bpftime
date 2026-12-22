@@ -12,7 +12,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 type Node = *mut Link;
 type Target = *mut Entry;
 type State = *mut Manager;
@@ -132,7 +132,7 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
     let m = &raw mut MANAGER;
     entry::frida_init(
         m,
-        (*bpftime_runtime_rs::bpftime_config()).enable_frida_fuzzy_backtracer,
+        (*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer,
     );
     #[cfg(target_os = "linux")]
     {

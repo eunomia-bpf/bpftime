@@ -9,14 +9,8 @@ import sys
 import subprocess
 import argparse  # Add this import for argument parsing
 
-# Fix the path structure to avoid duplicate bpftime directory
-# Set up paths to work from project root
-PROJECT_ROOT = pathlib.Path(os.getcwd())
-# If we're already in the bpftime directory, don't add it again
-if PROJECT_ROOT.name == "bpftime":
-    BENCHMARK_DIR = PROJECT_ROOT / "benchmark"
-else:
-    BENCHMARK_DIR = PROJECT_ROOT / "bpftime" / "benchmark"
+BENCHMARK_DIR = pathlib.Path(__file__).resolve().parents[1]
+PROJECT_ROOT = BENCHMARK_DIR.parent
 UPROBE_DIR = BENCHMARK_DIR / "uprobe"
 
 # Set up logging
@@ -108,7 +102,7 @@ async def run_userspace_uprobe_test(num_runs=10):
     log_message(f"Launching uprobe server: {UPROBE_DIR / 'uprobe'}")
     # Add environment variable to enable detailed logging
     env = {
-        "LD_PRELOAD": str(PROJECT_ROOT / "build/syscall-server/libbpftime-syscall-server.so"),
+        "LD_PRELOAD": str(PROJECT_ROOT / "target/release/libbpftime-syscall-server.so"),
         "SPDLOG_LEVEL": "debug"  # Enable more detailed debug output
     }
     
@@ -153,7 +147,7 @@ async def run_userspace_uprobe_test(num_runs=10):
             cwd=PROJECT_ROOT,
             env={
                 "LD_PRELOAD": str(
-                    PROJECT_ROOT / "build/agent/libbpftime-agent.so"
+                    PROJECT_ROOT / "target/release/libbpftime-agent.so"
                 ),
                 "BPFTIME_LOG_OUTPUT": "console"
             },

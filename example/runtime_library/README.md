@@ -18,23 +18,13 @@ hijacking, LD_PRELOAD, bpftime CLI subprocess, Frida or injected agent.
 From the repository root, on Linux:
 
 ```sh
-# Ubuntu build prerequisites (or equivalent packages on other distributions):
-sudo apt-get install build-essential cmake ninja-build git zlib1g-dev python3
-git submodule update --init --depth 1 third_party/spdlog \
-  third_party/ubpf third_party/bpftime-inline-hook
-git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-cmake -S . -B build-library -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_UBPF_JIT=ON \
-  -DBPFTIME_ENABLE_FRIDA=OFF -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-  -DBPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE=ON -DBPFTIME_ENABLE_UNIT_TESTING=ON
-cmake --build build-library --target runtime_library -j2
-./build-library/example/runtime_library/runtime_library
-ctest --test-dir build-library -R '^runtime_library_' --output-on-failure
+git submodule update --init third_party/spdlog third_party/ubpf
+cargo build --locked --offline --release -p bpftime_runtime -p bpftime_simple --features std
+make -C example/runtime_library test
+./example/runtime_library/runtime_library
 ```
 
-On macOS (Apple Silicon), install prerequisites with
-`brew install cmake ninja` and use the same CMake commands above. The
+On macOS (Apple Silicon), use the same commands with the developer tools installed. The
 test driver checks POSIX shared memory by name with Python 3.8 or newer.
 The example counts open descriptors through `/dev/fd` on macOS. No root
 privileges or kernel eBPF support are required on either platform.
@@ -54,9 +44,6 @@ libraries.
 Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.
 
-uBPF's nested bpf_conformance sources are currently
-repository **configuration** dependencies; this executable does not link them
-and does not build the conformance runner. Python is used only by the test driver.
 The reduced build disables LLVM, Frida, libbpf, the verifier and CUDA.
 Other configurations may add their own link/build dependencies.
 
@@ -106,5 +93,3 @@ and preservation of an inherited SHM name. JIT compilation failure falls back to
 interpretation; the tests verify lifecycle results without asserting the internal
 JIT state. The driver launches the example executable; the example itself launches
 no subprocess.
-`ctest -R '^runtime_library_'` is deliberate: legacy runtime unit tests are
-excluded when libbpf is disabled.

@@ -14,7 +14,7 @@ const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-use bpftime_runtime_rs::LogRecord as Record;
+use bpftime_runtime::LogRecord as Record;
 const EMPTY: Record = Record {
     level: 0,
     len: 0,
@@ -277,7 +277,11 @@ extern "C" fn finish() {
 
 pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
-        let target = value.unwrap_or(env!("DEFAULT_LOGGER_OUTPUT_PATH").as_bytes());
+        let target = value.unwrap_or(
+            option_env!("DEFAULT_LOGGER_OUTPUT_PATH")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         let level = bpftime_log_level(target == b"console");
         setup(target, level, standalone);
         level

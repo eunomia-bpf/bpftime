@@ -8,7 +8,7 @@ use std::ffi::c_char;
 #[path = "../../vm/vm-core/src/elf.rs"]
 mod elf;
 
-fn compile(code: &[u8]) -> Option<Vec<u8>> {
+pub fn compile(code: &[u8]) -> Option<Vec<u8>> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => 1,
         "aarch64" => 2,

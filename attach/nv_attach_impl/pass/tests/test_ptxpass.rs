@@ -21,17 +21,15 @@ fn symbol(id: usize, name: &CStr) -> *mut c_void {
     static LIBS: OnceLock<[usize; 3]> = OnceLock::new();
     let libs = LIBS.get_or_init(|| {
         let dir = std::env::var("PTXPASS_DIR").unwrap_or_else(|_| {
-            let dir = "target/native";
-            for args in [
-                vec!["-S", ".", "-B", dir],
-                vec!["--build", dir, "--parallel", "4"],
-            ] {
-                assert!(Command::new("cmake").args(args).status().unwrap().success());
-            }
-            dir.into()
+            assert!(Command::new("make")
+                .args(["-C", "..", "plugins"])
+                .status()
+                .unwrap()
+                .success());
+            "../../../target/release".into()
         });
         ["kprobe_entry", "kretprobe", "kprobe_memcapture"].map(|pass| unsafe {
-            let file = CString::new(format!("{dir}/ptxpass_{pass}/libptxpass_{pass}.so")).unwrap();
+            let file = CString::new(format!("{dir}/libptxpass_{pass}.so")).unwrap();
             let handle = dlmopen(-1, file.as_ptr(), 2);
             assert!(!handle.is_null(), "{:?}", CStr::from_ptr(dlerror()));
             handle as usize

@@ -9,20 +9,9 @@
   - [Use release archives](#use-release-archives)
   - [Use docker image](#use-docker-image)
   - [Install Dependencies](#install-dependencies)
-    - [Build and install all things](#build-and-install-all-things)
-    - [Build on macOS (Apple Silicon)](#build-on-macos-apple-silicon)
-  - [Detailed things about building](#detailed-things-about-building)
-    - [build options](#build-options)
-    - [Build and install the complete runtime in release mode(With ubpf jit)](#build-and-install-the-complete-runtime-in-release-modewith-ubpf-jit)
-    - [Build and install the complete runtime in debug mode(With ubpf jit)](#build-and-install-the-complete-runtime-in-debug-modewith-ubpf-jit)
-    - [Build and install the complete runtime in release mode with server-side AOT](#build-and-install-the-complete-runtime-in-release-mode-with-server-side-aot)
-    - [Compile with LTO enabled](#compile-with-lto-enabled)
-    - [Compile with userspace verifier](#compile-with-userspace-verifier)
-    - [Compile with libbpf disabled](#compile-with-libbpf-disabled)
     - [Server-side AOT](#server-side-aot)
+    - [Compile with userspace verifier](#compile-with-userspace-verifier)
     - [Testing targets](#testing-targets)
-  - [Compile only the vm (No runtime, No uprobe)](#compile-only-the-vm-no-runtime-no-uprobe)
-  - [More compile options](#more-compile-options)
 
 <!-- /TOC -->
 
@@ -35,7 +24,7 @@ assets next to the release notes:
   submodule. GitHub's automatic "Source code" archives omit submodules and do
   not build; use this archive for source builds and package recipes.
 - `bpftime-<version>-linux-amd64-ubuntu24.04.tar.gz`: the `~/.bpftime`
-  install directory from the release Docker image (`RelWithDebInfo`).
+  install directory from the release Docker image (`release`).
   It is built on Ubuntu 24.04 and links against its system libraries; on
   other distributions, build from the source archive instead.
 - `SHA256SUMS`: checksums of both archives.
@@ -70,208 +59,63 @@ docker build .
 
 ## Install Dependencies
 
-Install the required packages:
+On Linux, install stable Rust and the native dependencies. For Ubuntu use
 
-```bash
-sudo apt-get update && sudo apt-get install \
-        libelf1 libelf-dev libssl-dev zlib1g-dev make cmake git libboost-all-dev \
-        binutils-dev libyaml-cpp-dev ca-certificates clang llvm pkg-config llvm-dev
+```sh
+sudo apt-get install build-essential git curl xz-utils pkg-config libelf-dev zlib1g-dev libssl-dev libboost-dev clang llvm llvm-dev
 git submodule update --init --recursive
+make deps
 ```
 
-We've tested on Ubuntu 23.04. The recommended `gcc` >= 12.0.0 `clang` >= 16.0.0. It's recommanded to use `libboost1.74-all-dev`.
-
-On Ubuntu 20.04, you may need to manually switch to gcc-12.
+`make deps` caches the two prebuilt Frida devkits in `third_party/frida`.
+Copy this directory and the initialized submodules when preparing an offline build.
+The lockfiles contain only local packages. The default build does not require
+`vm/llvm-jit` or `third_party/bpftime-inline-hook`.
 
 ### Build and install all things
 
-Install all things that could be installed to `~/.bpftime`, includes:
-
-- `bpftime`: A cli tool used for injecting agent & server to userspace programs
-- `bpftime-vm`: A cli tool used for compiling eBPF programs into native programs, or run the compiled program
-- `bpftimetool`: A cli tool used to manage things stored in shared memory, such as the data of maps or programs
-- `libbpftime-agent.so`, `libbpftime-agent-transformer.so`: Libraries needed by bpftime agent
-- `libbpftime-syscall-server.so`: Library needed by bpftime syscall server
-
-Build with makefile:
-
-```bash
-make release JOBS=$(nproc) # Build and install the runtime
-export PATH=$PATH:~/.bpftime
+```sh
+cargo build --release --locked --offline
+make install
+export PATH="$HOME/.bpftime:$PATH"
+bpftime --help
 ```
 
-Or you can also build with `cmake`(The Makefile is a wrapper of cmake commands):
+`make build` selects the debug profile. `make release` enables optimization and
+LTO. `make install PREFIX=/path/to/directory` installs the two commands and
+three preload libraries together. Use `bpftime -i /path/to/directory` for
+that installation. The default is `~/.bpftime`.
 
-```bash
-cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=Release \
-           -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO
-cmake --build build --config Release --target install
-export PATH=$PATH:~/.bpftime
-```
-
-Then you can run cli:
-
-```console
-$ bpftime
-Usage: bpftime [OPTIONS] <COMMAND>
-...
-```
-
-See the [Makefile](https://github.com/eunomia-bpf/bpftime/blob/master/Makefile) for some common commands.
+Use `runtime/include` and `target/release/include` with
+`target/release/libbpftime_runtime.a` for embedding. The
+[direct example](example/runtime_library/) demonstrates linkage and cleanup.
 
 ### Build on macOS (Apple Silicon)
 
-The cross-platform core of bpftime builds on macOS `arm64` (Apple Silicon), using the same configuration as the `Build on macOS` GitHub Actions workflow. Components that depend on the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf support and `bpftime-syscall-server` — are not available on macOS.
-
-Install the build tools and initialize the submodules:
-
-```bash
-brew install cmake ninja boost
-git submodule update --init --recursive
-```
-
-Configure and build the runtime with the uBPF interpreter and its ARM64 JIT:
-
-```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-  -DBPFTIME_LLVM_JIT=OFF \
-  -DBPFTIME_UBPF_JIT=ON \
-  -DBPFTIME_ENABLE_FRIDA=OFF \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-  -DENABLE_EBPF_VERIFIER=OFF
-cmake --build build --target runtime
-```
-
-`BPFTIME_ENABLE_FRIDA` defaults to `ON` on non-RISC-V platforms; the configuration above sets it `OFF` to match the CI gate and avoid any Frida devkit download. To build the Frida-based userspace uprobe backend, pass `-DBPFTIME_ENABLE_FRIDA=ON` instead: CMake then downloads the pinned Frida Core and Frida Gum `macos-arm64` devkits into `third_party/frida/` and builds the `bpftime_frida_uprobe_attach_impl` target together with the runtime.
-
-On macOS `arm64` the supported scope is the `runtime` library (shared-memory maps, helpers and handler management), the `ubpf` VM (interpreter and JIT) and the optional `bpftime_frida_uprobe_attach_impl` Frida backend. Everything requiring the Linux kernel UAPI, `seccomp` or `LD_PRELOAD` — libbpf and the syscall server — remains Linux-only.
-
-## Detailed things about building
-
-We use cmake as build system.
-
-### build options
-
-You may be interested in the following cmake options:
-
-- `CMAKE_BUILD_TYPE`: Specify the build type. It could be `Debug`, `Release`, `MinSizeRel` or `RelWithDebInfo`. If you are not going to debug bpftime, you just need to set it to `Release`. Default to `Debug`.
-- `BPFTIME_ENABLE_UNIT_TESTING`: Whether to build unit test targets. See `Testing targets` for details. Default to `NO`.
-- `BPFTIME_ENABLE_LTO`: Whether to enable Link Time Optimization. Enabling this may increase the compile time, but it may lead to a better performance. Default to `No`.
-- Ccache is used automatically when it is found on the system; there is no build option to toggle it.
-- `BPFTIME_ENABLE_ASAN`: Enable Address Sanitizer to detect memory errors. Default to `OFF`.
-- `ENABLE_EBPF_VERIFIER`: Whether to enable userspace eBPF verifier. Default to `OFF`.
-- `BPFTIME_LLVM_JIT` enables server-side AOT with `libLLVM` 15 or newer. Defaults to `OFF`.
-- `BPFTIME_UBPF_JIT`: Whether to use uBPF JIT backend. Default to `ON`.
-- `LLVM_DIR`: Select the LLVM installation for GPU code generation. CMake may not discover the LLVM installation by default. Set this option to the directory that contains `LLVMConfig.cmake`, such as `/usr/lib/llvm-15/cmake` on Ubuntu
-- `BPFTIME_BUILD_WITH_LIBBPF`: Build bpftime with libbpf. When disabled, it can only be run in userspace but can be easily ported to other platforms, e.g. macOS. Default to `ON`.
-- `BPFTIME_BUILD_STATIC_LIB`: Build bpftime runtime into a whole static libraries. It can be easily linked into other programs. Default to `OFF`.
-- `ENABLE_PROBE_WRITE_CHECK`: Enable the probe write check. It will check the bpf_probe_write_user operation and report the error if the probe write address is invalid. Default to `ON`.
-- `ENABLE_PROBE_READ_CHECK`: Enable the probe read check. It will check the bpf_probe_write operation and report the error if the probe read address is invalid. Default to `ON`.
-- `BPFTIME_ENABLE_CUDA_ATTACH`: Enable CUDA/GPU attach support. Requires `BPFTIME_CUDA_ROOT` to be set to the CUDA installation directory (e.g., `/usr/local/cuda-12.8`). Default to `OFF`.
-- `BPFTIME_CUDA_ROOT`: Specify the root directory of CUDA installation. Required when `BPFTIME_ENABLE_CUDA_ATTACH=1`.
-- `BPFTIME_WARNINGS_AS_ERRORS`: Treat compiler warnings as errors. Default to `OFF`.
-
-Please see <https://github.com/eunomia-bpf/bpftime/blob/master/cmake/StandardSettings.cmake> forall the build options.
-
-### Build and install the complete runtime in release mode(With ubpf jit)
-
-```bash
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_LTO=NO
-cmake --build build --config Release --target install
-```
-
-### Build and install the complete runtime in debug mode(With ubpf jit)
-
-```bash
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Debug -DBPFTIME_ENABLE_LTO=NO
-cmake --build build --config Debug --target install
-```
-
-### Build and install the complete runtime in release mode with server-side AOT
-
-```bash
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_LTO=NO -DBPFTIME_LLVM_JIT=YES
-cmake --build build --config RelWithDebInfo --target install
-```
-
-### Compile with LTO enabled
-
-Just set `BPFTIME_ENABLE_LTO` to `YES`
-
-Build with server-side AOT and LTO enabled.
-
-```sh
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_LTO=YES -DBPFTIME_LLVM_JIT=YES
-cmake --build build --config RelWithDebInfo --target install
-```
-
-### Compile with userspace verifier
-
-Note that we are using <https://github.com/vbpf/ebpf-verifier> as userspace verifier. It's not perfect, and may not support some features (such as ringbuf)
-
-```sh
-cmake -DBPFTIME_LLVM_JIT=NO -DENABLE_EBPF_VERIFIER=YES -DCMAKE_BUILD_TYPE=Release -B build
-cmake --build build --config Release --target install
-```
-
-### Compile with libbpf disabled
-
-This flag can be used to compile `bpftime` on macOS. It will disable all the libbpf related libraries and features that are used in bpftime.
-
-```sh
-cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBBPF=OFF
-cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
-```
+With the command line developer tools installed, build the portable components
+and run the example with `cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple --features std`
+and `make -C example/runtime_library test`.
 
 ### Server-side AOT
 
-`BPFTIME_LLVM_JIT=ON` enables ahead-of-time compilation at program load.
-Install the backend module beside the syscall server and make `libLLVM` 15
-or newer available to the server at runtime. The backend loads the shared
-library on demand. The non-GPU host uses uBPF in both configurations. See the
+Install LLVM 15 or later and run `make install FEATURES=llvm-aot`. Set
+`LLVM_CONFIG` to the desired llvm-config executable if several are installed.
+Install the backend module beside the syscall server. The non-GPU host
+uses uBPF in both configurations and does not link LLVM. See the
 [VM loading contract](vm/README.md#2-server-side-aot) for supported objects
 and the trust boundary.
 
-### Compile with CUDA/GPU attach support
+### Compile with userspace verifier
 
-To enable CUDA attach support, set `BPFTIME_ENABLE_CUDA_ATTACH=1` and specify the CUDA installation path:
-
-```sh
-# Example with CUDA 12.8
-cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DBPFTIME_ENABLE_CUDA_ATTACH=1 -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.8
-cmake --build build --config Release --target install
-```
-
-Note: Ensure that `BPFTIME_CUDA_ROOT` points to your CUDA installation directory (e.g., `/usr/local/cuda-12.8`, `/usr/local/cuda-12.6`, etc.).
+Run `make install FEATURES=verifier` or use `FEATURES=verifier,llvm-aot` for
+both providers. The verifier requires a C++20 compiler, Boost headers and the
+recursive verifier submodules.
 
 ### Testing targets
 
-We have some targets for unit testing, they are:
-
-- `bpftime_runtime_tests`
-- `bpftime_prog_load_test` (Linux)
-
-These targets will only be enabled when `BPFTIME_ENABLE_UNIT_TESTING` was set to `YES`.
-
-Build and run them to test, for example:
-
 ```sh
-cmake -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DCMAKE_BUILD_TYPE=Release -B build
-cmake --build build --config RelWithDebInfo --target bpftime_runtime_tests
-sudo ./build/syscall-server/test/bpftime_runtime_tests
+make test
+cargo test --locked --offline -p bpftime-verifier
+cargo test --locked --offline -p bpftime_vm
+make -C example/runtime_library test
 ```
-
-## Compile only the vm (No runtime, No uprobe)
-
-For a lightweight build without the runtime (standalone VM):
-
-```bash
-make build-vm # build the simple vm with a simple jit
-```
-
-## More compile options
-
-See <https://github.com/eunomia-bpf/bpftime/blob/master/cmake/StandardSettings.cmake> for all cmake build options.
-

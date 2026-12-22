@@ -16,14 +16,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libelf-dev libncurses-dev zlib1g-dev
-          git submodule update --init --depth 1 third_party/bpftime-inline-hook \
-            third_party/bpftool third_party/spdlog third_party/ubpf vm/llvm-jit
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+      - name: Build the runtime without optional backends
+        run: |
+          cargo build --locked --offline -p bpftime_runtime
+          make build
       - name: Build and run inline probes
         run: |
-          cmake -S . -B build-inline -DCMAKE_BUILD_TYPE=Release \
-            -DBPFTIME_ENABLE_INLINE_HOOK=ON -DBPFTIME_ENABLE_FRIDA=OFF \
-            -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_UNIT_TESTING=ON
-          cmake --build build-inline --target bpftime_inline_hook_tests -j6
-          ctest --test-dir build-inline --output-on-failure --no-tests=error -R '^bpftime_inline_hook_tests$'
+          git submodule update --init --depth 1 third_party/bpftime-inline-hook
+          make inline-hook
+          make inline-hook PROFILE=release
+          cargo test --locked --offline --manifest-path attach/inline_hook_attach_impl/Cargo.toml --features native-tests --lib -- --test-threads=1

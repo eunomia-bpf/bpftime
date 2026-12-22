@@ -165,7 +165,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 					}
 					std::memcpy(val, &seq, sizeof(seq));
 					bpftime_map_update_elem(trie, &k, val, 0);
-					bpftime_map_delete_elem(trie, &k);
+					bpftime_map_delete_elem_with_origin(trie, &k, true);
 					++seq;
 				}
 			});

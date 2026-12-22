@@ -8,14 +8,13 @@ on:
       - ".github/actions/ccache/**"
       - "attach/**"
       - "benchmark/**"
-      - "cmake/**"
+      - "Makefile"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
       - "tools/**"
       - "vm/**"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -26,14 +25,13 @@ on:
       - ".github/actions/ccache/**"
       - "attach/**"
       - "benchmark/**"
-      - "cmake/**"
+      - "Makefile"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
       - "tools/**"
       - "vm/**"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -76,44 +74,14 @@ jobs:
       - name: Install GCC 13 and dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-13 g++-13 cmake make libboost-dev libncurses-dev pkg-config libelf-dev zlib1g-dev libssl-dev flex bison clang llvm
+          sudo apt-get install -y gcc-13 g++-13 make libboost-dev libncurses-dev pkg-config libelf-dev zlib1g-dev libssl-dev flex bison clang llvm
           sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Configure (CMake with GCC 13)
+      - name: Build with GCC 13
         env:
           CC: gcc-13
           CXX: g++-13
         run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=gcc-13 \
-            -DCMAKE_CXX_COMPILER=g++-13 \
-            -DBPFTIME_LLVM_JIT=OFF \
-            -DBPFTIME_BUILD_WITH_LIBBPF=ON \
-            -DBPFTIME_ENABLE_UNIT_TESTING=OFF \
-            -DENABLE_EBPF_VERIFIER=OFF
-
-      - name: Build
-        run: |
-          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build -j"$JOBS"
-
-      - name: Build without libbpf
-        env:
-          CC: gcc-13
-          CXX: g++-13
-        run: |
-          cmake -S . -B build-no-libbpf \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-            -DBPFTIME_ENABLE_UNIT_TESTING=OFF
-          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build-no-libbpf --target install -j"$JOBS"
-          readelf -Ws build-no-libbpf/agent/libbpftime-agent.so | grep create_ubpf_vm_instance
-          readelf -Ws build-no-libbpf/syscall-server/libbpftime-syscall-server.so | grep create_ubpf_vm_instance
-
-      - name: List build outputs (first 200 lines)
-        if: always()
-        run: |
-          ls -R build | sed -n '1,200p'
+          make release
+          cargo build --release --locked --offline --no-default-features -p bpftime_syscall_server_rs --features preload

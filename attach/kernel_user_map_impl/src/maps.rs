@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const EBUSY: i32 = 16;
@@ -451,7 +451,7 @@ mod tests {
     }
 
     // Only the stand-in descriptors need synthetic metadata.
-    #[export_name = "bpf_obj_get_info_by_fd"]
+    #[export_name = "test_bpf_obj_get_info_by_fd"]
     unsafe extern "C" fn map_info(fd: i32, info: *mut Info, _: *mut u32) -> i32 {
         INFO_FD.set(Some(fd));
         let Ok(path) = std::fs::read_link(std::format!("/proc/self/fd/{fd}")) else {
@@ -475,7 +475,7 @@ mod tests {
     }
 
     // Exercise the hook without requiring permission to create kernel maps.
-    #[export_name = "bpf_map_get_fd_by_id"]
+    #[export_name = "test_bpf_map_get_fd_by_id"]
     extern "C" fn open_by_id(id: i32) -> i32 {
         match id {
             41 => open("/dev/null").unwrap().take(),

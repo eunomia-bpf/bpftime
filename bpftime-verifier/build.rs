@@ -1,23 +1,45 @@
-use std::{env, process::Command};
+// SPDX-License-Identifier: MIT
+#[path = "../tools/build/native.rs"]
+mod native;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(provider)");
     println!("cargo:rustc-check-cfg=cfg(runtime)");
-    let out = env::var("OUT_DIR").unwrap();
-    for path in ["native", "ebpf-verifier/src", "ebpf-verifier/external"] {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    for args in [
-        &["-S", "native", "-B", &out, "-DCMAKE_BUILD_TYPE=Release"][..],
-        &[
-            "--build",
-            &out,
-            "--parallel",
-            &env::var("NUM_JOBS").unwrap(),
-        ],
+    let mut sources = vec![
+        "native/bridge.cpp".into(),
+        "ebpf-verifier/src/linux/linux_platform.cpp".into(),
+    ];
+    for dir in [
+        "src",
+        "src/crab",
+        "src/crab_utils",
+        "src/linux/gpl",
+        "external/libbtf/libbtf",
     ] {
-        assert!(Command::new("cmake").args(args).status().unwrap().success());
+        let root = format!("ebpf-verifier/{dir}");
+        println!("cargo:rerun-if-changed={root}");
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "cpp") && !path.ends_with("ebpf_yaml.cpp") {
+                sources.push(path);
+            }
+        }
     }
-    println!("cargo:rustc-link-search=native={out}");
-    println!("cargo:rustc-link-lib=static=prevail");
+    sources.sort();
+    native::archive(
+        "prevail",
+        "CXX",
+        &[
+            "-std=c++20",
+            "-DSIZEOF_VOID_P=8",
+            "-DSIZEOF_LONG=8",
+            "-Iebpf-verifier/src",
+            "-Iebpf-verifier/external",
+            "-Iebpf-verifier/external/ELFIO",
+            "-Iebpf-verifier/external/libbtf",
+            "-Iebpf-verifier/external/libbtf/libbtf",
+        ],
+        &sources,
+    );
     println!("cargo:rustc-link-lib=stdc++");
 }

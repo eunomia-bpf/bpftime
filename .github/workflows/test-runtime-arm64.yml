@@ -12,9 +12,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -28,9 +28,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -77,7 +77,7 @@ jobs:
         run: |
           sudo apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 install -y \
-            build-essential cmake ninja-build pkg-config git python3 \
+            build-essential ninja-build pkg-config git python3 \
             llvm-18-dev clang-18 libelf-dev zlib1g-dev libzstd-dev \
             libboost-all-dev libssl-dev
       - name: Enlarge /dev/shm
@@ -88,54 +88,9 @@ jobs:
             sudo mount -o remount,size=1G /dev/shm
           fi
           df -h /dev/shm
-      - name: Build runtime tests
+      - name: Build and exercise the runtime and preload libraries
         run: |
-          cmake -G Ninja -B build \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
-          cmake --build build --target bpftime_agent_tests bpftime_runtime_tests bpftime_tailcall_tests bpftime_perf_event_tests bpftime_attach_ebpf_tests -j2
-      - name: Test runtime and tail calls
-        run: |
-          cmake --build build --target bpftime_process_filter_tests
-          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$'
-          ./build/syscall-server/test/bpftime_runtime_tests
-          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(tailcall|perf_event)_tests$'
-          ./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests -# --durations yes \
-            "Test ufunc register"
-      - name: Build and run syscall-server tests
-        run: |
-          cmake --build build --target bpftime_syscall_server_tests -j2
-          ctest --test-dir build --no-tests=error --output-on-failure \
-            -R '^bpftime_syscall_server_tests$'
-      - name: Test Frida uprobe attach
-        # The Frida attach tests patch code at run time, so the step above
-        # leaves them out for the gVisor sandbox. GitHub's hosted arm64
-        # runner is not sandboxed: run them there, that is, whenever
-        # BPFTIME_ARM64_RUNNER selects no other runner. The trap backend
-        # tests stay x86-64 only.
-        if: ${{ !vars.BPFTIME_ARM64_RUNNER }}
-        run: |
-          cmake --build build --target bpftime_frida_uprobe_attach_tests bpftime_agent_tests -j2
-          ctest --test-dir build --no-tests=error --output-on-failure \
-            -R '^bpftime_agent_tests$'
-          ./build/attach/frida_uprobe_attach_impl/bpftime_frida_uprobe_attach_tests \
-            --durations yes "~Test with backtrace"
-          ./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests -# --durations yes \
-            "[#test_attach_filter_with_ebpf],[#test_attach_replace],[#test_attach_uprobe_with_ebpf],[#test_shm_progs_attach]"
-      - name: Build and run seccomp failure tests
-        # The test links seccomp_notifier.cpp standalone with --wrap seams and
-        # mocks raw_syscall, so it needs no kernel seccomp support and is safe
-        # under the gVisor sandbox. Covers the aarch64 compile gate directly.
-        run: |
-          cmake --build build --target bpftime_seccomp_failure_tests -j2
-          ctest --test-dir build -R seccomp --output-on-failure
-      - name: Build and preload the text-segment transformer
-        # The syscall trampoline is x86_64 only. The library and its link
-        # check must still link here, or preloading it kills the host process.
-        run: |
-          cmake --build build --target bpftime_lto_link_check bpftime_text_segment_transformer -j2
-          lib="$PWD/build/attach/text_segment_transformer/libbpftime-agent-transformer.so"
-          test -f "$lib"
-          LD_PRELOAD="$lib" /bin/true
+          make build
+          cargo test --locked --offline --exclude bpftime-verifier --workspace
+          cargo test --locked --offline -p bpftime_agent --features preload --test preload -- --test-threads=1
+          LD_PRELOAD="$PWD/target/debug/libbpftime-agent-transformer.so" /bin/true

@@ -11,7 +11,7 @@ use std::{
 type Ptr = *mut u8;
 type Name = *const c_char;
 use bpftime_perf_event::*;
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 use bpftime_kernel_user_map as _;
 
 extern "C" {

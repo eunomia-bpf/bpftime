@@ -31,8 +31,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--build-dir",
-        default="build",
-        help="CMake build directory containing benchmark/gpu/host binaries",
+        default=os.environ.get("BPFTIME_BUILD_DIR", "build"),
+        help="BPFTIME_BUILD_DIR containing benchmark/gpu/host binaries",
     )
     parser.add_argument(
         "--iters",
@@ -211,6 +211,7 @@ def build_markdown(args: argparse.Namespace) -> str:
             "Build the benchmarks:",
             "",
             "```bash",
+            'export BPFTIME_BUILD_DIR="$PWD/target"',
             "make -C benchmark gpu-host",
             "```",
             "",
@@ -218,7 +219,7 @@ def build_markdown(args: argparse.Namespace) -> str:
             "",
             "```bash",
             "python3 benchmark/gpu/host/measure_gpu_array_vs_per_thread_overhead.py \\",
-            "  --build-dir build \\",
+            "  --build-dir \"$BPFTIME_BUILD_DIR\" \\",
             "  --output benchmark/gpu/host/gpu_array_vs_per_thread_overhead_rtx5090.md",
             "```",
             "",

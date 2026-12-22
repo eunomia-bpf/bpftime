@@ -509,7 +509,7 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         let src = data.cast::<u64>();
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
-        let read = |p| bpftime_runtime_rs::probe(addr, 8, p);
+        let read = |p| bpftime_runtime::probe(addr, 8, p);
         if read(src as usize) == 0 && dst == *src && read(1) == -i64::from(EFAULT) {
             *src += 1;
         }

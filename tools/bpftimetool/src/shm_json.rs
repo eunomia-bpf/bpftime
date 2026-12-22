@@ -3,7 +3,7 @@
 //! quiesces the registry for the duration of an import.
 #![forbid(unsafe_code)]
 use crate::{json::Json, Result};
-use bpftime_runtime_rs::{bpftime_next_live, bpftime_possible_cpus, MapAttr};
+use bpftime_runtime::{bpftime_next_live, bpftime_possible_cpus, MapAttr};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,

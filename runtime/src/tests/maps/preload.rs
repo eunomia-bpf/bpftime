@@ -99,7 +99,7 @@ fixture!(session, map_syscall, || {
         if mode == "kprobe-verifier" && env!("VERIFIER") != "1" {
             continue;
         }
-        if mode == "gpu-maps" && env!("CUDA_ATTACH") != "1" {
+        if mode == "gpu-maps" && option_env!("CUDA_ATTACH") != Some("1") {
             continue;
         }
         let mut cmd = helper(env!("MAP_HELPER"), mode, env!("SERVER"));

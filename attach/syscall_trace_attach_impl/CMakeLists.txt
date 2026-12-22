@@ -1,5 +1,0 @@
-if(BPFTIME_ENABLE_UNIT_TESTING AND NOT CMAKE_CROSSCOMPILING)
-  set(cmd ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_syscall_trace --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust)
-  add_custom_target(bpftime_syscall_trace_attach_tests ALL COMMAND ${cmd} --no-run VERBATIM)
-  add_test(NAME bpftime_syscall_trace_attach_tests COMMAND ${cmd})
-endif()

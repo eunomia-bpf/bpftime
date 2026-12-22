@@ -12,3 +12,12 @@ bpftime_runtime = { path = "../../runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bpftime_uprobe = { path = "../uprobe" }
+
+[dev-dependencies]
+bpftime_attach_base = { path = "../base_attach_impl" }
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
+[[test]]
+name = "bpftime_frida_uprobe_attach_tests"
+path = "test/attach.rs"
+harness = false

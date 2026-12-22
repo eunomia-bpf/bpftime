@@ -1,20 +1,29 @@
 [workspace]
+default-members = [
+    "agent",
+    "syscall-server",
+    "tools/cli",
+    "tools/bpftimetool",
+    "runtime",
+    "attach/text_segment_transformer",
+    "attach/simple_attach_impl",
+    "attach/trap_uprobe_attach_impl",
+]
 resolver = "2"
 members = [
+    "syscall-server/standalone",
+    "bpftime-verifier",
     "runtime",
     "agent",
     "syscall-server",
-    "syscall-server/aot",
     "vm/vm-core",
     "tools/object",
     "tools/cli",
-    "tools/cli/bootstrap",
     "tools/bpftimetool",
     "attach/common",
     "attach/base_attach_impl",
     "attach/uprobe",
     "attach/frida_uprobe_attach_impl",
-    "attach/inline_hook_attach_impl",
     "attach/trap_uprobe_attach_impl",
     "attach/syscall_trace_attach_impl",
     "attach/text_segment_transformer",
@@ -23,7 +32,14 @@ members = [
     "attach/simple_attach_impl",
     "attach/nv_attach_impl",
 ]
-exclude = ["third_party", "example", "benchmark", "vm/llvm-jit"]
+# Cargo resolves optional path dependencies even when their feature is off.
+exclude = [
+    "third_party", "example", "benchmark", "vm/llvm-jit",
+    "attach/inline_hook_attach_impl", "syscall-server/aot", "attach/nv_attach_impl/pass",
+]
+
+[workspace.metadata]
+release = "0.9.0"
 
 [workspace.package]
 version = "0.1.0"

@@ -11,7 +11,7 @@ use core::{
     ptr::{copy_nonoverlapping, null},
     sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering::*},
 };
-#[cfg(any(feature = "llvm", feature = "verifier"))]
+#[cfg(any(feature = "llvm-aot", feature = "verifier"))]
 mod backend;
 pub(super) mod bpf;
 mod fd;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#[cfg(feature = "verifier")]
+use bpftime_verifier as _;
 macro_rules! ensure {
     ($ok:expr, $($message:tt)+) => {
         if !$ok { return Err(format!($($message)+).into()); }
@@ -11,13 +13,13 @@ use bpftime_kernel_user_map as _;
 #[cfg(feature = "bpftime_trap")]
 use bpftime_trap as _;
 #[cfg(feature = "cli")]
-mod cli;
+pub mod cli;
 mod json;
 mod shm_json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 use shm_json::Definition::*;
 use std::ffi::{c_char, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -133,8 +135,6 @@ pub unsafe extern "C" fn bpftime_import_shm_handler_from_json(fd: i32, json: Nam
 }
 
 #[cfg(feature = "cli")]
-pub use executable::*;
-#[cfg(feature = "cli")]
 mod executable {
     use super::*;
     use std::ptr::null;
@@ -148,24 +148,6 @@ mod executable {
 
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
-    }
-
-    #[cfg_attr(not(test), no_mangle)]
-    /// # Safety
-    /// argv must contain argc valid NUL-terminated arguments.
-    pub unsafe extern "C" fn main(argc: i32, argv: *const Name) -> i32 {
-        if argc < 1 {
-            return 1;
-        }
-        let args: Vec<_> = std::slice::from_raw_parts(argv, argc as usize)
-            .iter()
-            .map(|&p| OsStr::from_bytes(CStr::from_ptr(p).to_bytes()))
-            .collect();
-        crate::cli::main(
-            args[0],
-            &args[1..],
-            bpftime_syscall_server_rs::bpftime_setup_cli_logging(),
-        )
     }
 
     pub(crate) fn log(minimum: i32, level: i32, msg: std::fmt::Arguments) {

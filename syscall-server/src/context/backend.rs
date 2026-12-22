@@ -21,7 +21,7 @@ unsafe fn provider(symbol: &CStr) -> Ptr {
     }
     dlsym(handle, symbol.as_ptr())
 }
-#[cfg(feature = "llvm")]
+#[cfg(feature = "llvm-aot")]
 pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
     type Publish = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
     type Compile = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, Publish) -> i32;
