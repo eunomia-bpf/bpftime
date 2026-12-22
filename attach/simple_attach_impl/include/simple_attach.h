@@ -1,13 +1,31 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <bpftime_attach_ops.h>
+#include <errno.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-int bpftime_simple_check(int id, int expected, int type, bool valid);
-int bpftime_simple_detach(int *active, int id);
-bool bpftime_simple_attached(int id);
+
+static inline int bpftime_simple_check(int id, int expected, int type, bool valid)
+{
+	if (id != -1 || type != expected)
+		return -1;
+	return valid ? 0 : -EINVAL;
+}
+
+static inline int bpftime_simple_detach(int *active, int id)
+{
+	if (id == -1 || *active != id)
+		return -1;
+	*active = -1;
+	return 0;
+}
+
+static inline bool bpftime_simple_attached(int id)
+{
+	return id != -1;
+}
 
 // One cooperative link. The caller supplies storage through context destruction
 // and serializes triggers with attach and detach. Event data belongs to the context.

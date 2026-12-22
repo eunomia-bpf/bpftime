@@ -76,7 +76,7 @@ jobs:
       - name: Build and test Darwin components
         run: |
           make deps
-          cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple -p bpftime_frida -p bpftimetool -p bpftime_agent
+          cargo build --release --locked --offline -p bpftime_runtime -p bpftime_frida -p bpftimetool -p bpftime_agent
           cargo test --locked --offline -p bpftime_runtime -p bpftimetool
           cargo test --locked --offline -p bpftime_frida --lib --test bpftime_frida_uprobe_attach_tests
           make -C example/runtime_library test

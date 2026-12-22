@@ -74,7 +74,7 @@ jobs:
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Build and test the direct runtime example
         run: |
-          cargo build --locked --offline --release -p bpftime_runtime -p bpftime_simple --features std
+          cargo build --locked --offline --release -p bpftime_runtime --features std
           make -C example/runtime_library test
   build-runtime:
     needs: pick-runner

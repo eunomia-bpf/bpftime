@@ -86,13 +86,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bpftime_simple"
-version = "0.1.0"
-dependencies = [
- "bpftime_runtime",
-]
-
-[[package]]
 name = "bpftime_standalone"
 version = "0.1.0"
 dependencies = [

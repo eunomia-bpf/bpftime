@@ -30,4 +30,4 @@ $(controller): controller/controller.cpp controller/request_filter.bpf.c
 
 $(adaptor): nginx_plugin_adaptor/nginx_plugin_adaptor.cpp controller/request_filter.h
 	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -shared $< $(out)/libbpftime_simple.a $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -shared $< $(out)/libbpftime_runtime.a $(LDLIBS) -o $@
