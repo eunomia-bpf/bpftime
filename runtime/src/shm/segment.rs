@@ -7,7 +7,9 @@ use crate::{
 };
 use core::{
     ptr,
-    sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+    sync::atomic::{
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*,
+    },
 };
 const MAGIC: u64 = 0x42504654494d4506;
 #[repr(C)]
@@ -34,11 +36,11 @@ pub struct Spill {
     pub state: AtomicU32,
     pub name: core::cell::UnsafeCell<[u8; 2048]>,
 }
-static CREATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CREATED: AtomicBool = AtomicBool::new(false);
 pub fn created() -> bool {
     CREATED.load(Acquire)
 }
-static LENGTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 pub fn base() -> *mut u8 {
     BASE.load(Acquire)
@@ -58,7 +60,7 @@ pub unsafe fn slot(fd: i32) -> *mut Handler {
         .cast::<Handler>()
         .add(fd as usize)
 }
-pub unsafe fn bounds(addr: u64, n: u64) -> bool {
+pub fn bounds(addr: u64, n: u64) -> bool {
     let start = base();
     !start.is_null()
         && addr
@@ -72,7 +74,7 @@ pub unsafe fn close_session() {
         munmap(p, LENGTH.load(Acquire));
     }
 }
-unsafe fn layout(n: usize) -> usize {
+fn layout(n: usize) -> usize {
     size_of::<Header>() + n * (size_of::<AtomicU64>() + size_of::<Handler>())
 }
 pub unsafe fn start(
@@ -80,9 +82,7 @@ pub unsafe fn start(
     name: *const core::ffi::c_char,
     cfg: RuntimeConfig,
 ) -> Result<(), i32> {
-    if mode == 2 {
-        return Ok(());
-    }
+    return_if!(mode == 2, Ok(()));
     if mode == 0 {
         bpftime_rs_shm_remove(name);
     }
@@ -94,28 +94,24 @@ pub unsafe fn start(
             _ => 0,
         },
     );
-    if fd < 0 {
-        return Err(fd);
-    }
+    return_if!(fd < 0, Err(fd));
+    let rollback = || {
+        if created {
+            bpftime_rs_shm_remove(name);
+        }
+        -crate::sys::EINVAL as i32
+    };
     let bytes = if created {
         (cfg.shm_memory_size as usize) << 20
     } else {
         0
     };
-    let Ok((p, len)) = map(fd, bytes, size_of::<Header>() + 8, 3) else {
-        if created {
-            bpftime_rs_shm_remove(name);
-        }
-        // The mapper uses -2 for a short object, not a failed name lookup.
-        return Err(-crate::sys::EINVAL as i32);
-    };
+    // The mapper uses -2 for a short object, not a failed name lookup.
+    let (p, len) = map(fd, bytes, size_of::<Header>() + 8, 3).map_err(|_| rollback())?;
     let h = p.cast::<Header>();
     let fail = || {
         munmap(p, len);
-        if created {
-            bpftime_rs_shm_remove(name);
-        }
-        Err(-crate::sys::EINVAL as i32)
+        Err(rollback())
     };
     extern "C" {
         fn getpagesize() -> i32;
@@ -187,8 +183,7 @@ pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
             span += next;
         }
         store64(word, span as u64);
-        let start = i + 8 + 8;
-        let off = align_up(start, align)?;
+        let off = align_up(i + 16, align)?;
         if off <= i + span && bytes <= i + span - off {
             let used = align_up(off + bytes - i, 8)?;
             if used < span {
@@ -220,20 +215,15 @@ pub unsafe fn deallocate(p: *mut u8) {
 }
 // The two words retain the relative-pointer layout of the native buffer.
 // Publish the offset last, so a dead allocator never exposes a partial page.
-pub unsafe fn perf_mapping(
-    m: *mut crate::ffi::PerfMapping,
-    page: usize,
-    bytes: usize,
-    lock: *const super::lock::ShmLock,
-    ready: *const core::sync::atomic::AtomicBool,
-) -> Result<*mut u8, i64> {
+pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8, i64> {
+    let page = (*event).pagesize;
     return_if!(page < 1056, Err(-crate::sys::EINVAL));
-    let init = ready.as_ref().filter(|flag| !flag.load(Acquire));
-    let _guard = if init.is_some() {
-        Some((*lock).acquire(true).map_err(|_| -crate::sys::EBUSY)?)
-    } else {
-        None
-    };
+    let ready = AtomicBool::from_ptr(&raw mut (*event).ready);
+    let guard = (!ready.load(Acquire))
+        .then(|| (*event).write_lock.acquire(true))
+        .transpose()
+        .map_err(|_| -crate::sys::EBUSY)?;
+    let m = &raw mut (*event).mapping;
     let offset = (*m).offset;
     let current = if offset == 1 {
         ptr::null_mut()
@@ -241,22 +231,18 @@ pub unsafe fn perf_mapping(
         base().wrapping_add(offset)
     };
     let result = super::perf::mapping(page, bytes, current, (*m).len, |capacity| {
-        let p = allocate(bytes, page).unwrap_or(ptr::null_mut());
-        if !p.is_null() {
-            p.write_bytes(0, bytes);
-            p.add(1040).cast::<u64>().write(page as u64);
-            p.add(1048).cast::<u64>().write(capacity as u64);
-            (*m).len = bytes;
-            (*m).offset = p as usize - base() as usize;
-        }
+        // allocate already clears the entire mapping.
+        let p = some_or_return!(allocate(bytes, page), ptr::null_mut());
+        p.add(1040).cast::<u64>().write(page as u64);
+        p.add(1048).cast::<u64>().write(capacity as u64);
+        (*m).len = bytes;
+        (*m).offset = p as usize - base() as usize;
         p
-    });
-    if let Some(flag) = init {
-        if result.is_ok() {
-            flag.store(true, Release);
-        }
+    })?;
+    if guard.is_some() {
+        ready.store(true, Release);
     }
-    result
+    Ok(result)
 }
 
 // Prefer vacant slots. Only a locked slot marked executing by a dead

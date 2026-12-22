@@ -39,13 +39,13 @@ record!(Handler {
     attr: MapAttr,
 });
 impl Handler {
-    pub(crate) unsafe fn data(&self) -> *mut u8 {
+    pub(crate) fn data(&self) -> *mut u8 {
+        let p = base().wrapping_add(self.offset);
         return_if!(
-            self.offset == 0
-                || !segment::bounds(base().wrapping_add(self.offset) as u64, self.len as u64),
+            self.offset == 0 || !segment::bounds(p as u64, self.len as u64),
             null_mut()
         );
-        base().add(self.offset)
+        p
     }
     pub(crate) unsafe fn label(&self) -> Name {
         header()
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn bpftime_fd_hooks(
     RELEASE = release;
     EPOLL = epoll
 }
-export!(unsafe fn agent_config() -> *const BootstrapConfig => &raw const BOOT);
+export!(fn agent_config() -> *const BootstrapConfig => &raw const BOOT);
 pub(crate) unsafe fn shm_name() -> Name {
     (&raw const BOOT.global_shm_name).cast()
 }
@@ -79,34 +79,39 @@ export!(unsafe fn bpftime_fuzzy_backtracer() -> bool => (*bpftime_config()).enab
 pub(crate) unsafe fn defaults() {
     bpftime_rs_bootstrap_config(&raw mut BOOT);
     LOCAL = crate::config::defaults(b"ubpf", b"");
-    let ptr = &raw mut LOCAL;
-    crate::config::apply(&mut *ptr);
+    bpftime_rs_config_from_env(&raw mut LOCAL);
 }
-pub(crate) unsafe fn init(mode: i32) -> Result<(), i32> {
+pub(super) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
+    return_if!(!detach_global_shm(), Err(-EBUSY as i32));
     defaults();
     MODE.store(mode, Release);
     GENERATION.store(session::generation(), Release);
-    segment::start(mode, shm_name(), core::ptr::read(&raw const LOCAL))
+    let result = segment::start(mode, shm_name(), core::ptr::read(&raw const LOCAL));
+    if result.is_ok() {
+        session::INITIALIZED.store(true, Release);
+    } else {
+        segment::close_session();
+    }
+    result
 }
 export!(fn bpftime_mode() -> i32 => MODE.load(Acquire));
 export!(fn bpftime_generation() -> u64 => GENERATION.load(Acquire));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_epoch(advance: bool) -> u64 {
     let n = session::epoch(header().map(|h| &h.epoch), advance);
-    if advance {
-        GENERATION.store(session::generation(), Release);
-        for i in 0..table().len() as i32 {
-            if hm::claim_reset(table(), i) {
-                clear(i, false);
-                hm::clear(table(), i)
-            }
+    return_if!(!advance, n);
+    GENERATION.store(session::generation(), Release);
+    for i in 0..table().len() as i32 {
+        if hm::claim_reset(table(), i) {
+            clear(i, false);
+            hm::clear(table(), i)
         }
-        if let Some(r) = bpftime_async_ring().as_ref() {
-            bump_generation();
-            for i in 0..r.capacity {
-                if let Some(slot) = bpftime_async_slot(i as i32).as_ref() {
-                    slot.frame.ready.swap(0, AcqRel);
-                }
+    }
+    if let Some(r) = bpftime_async_ring().as_ref() {
+        bump_generation();
+        for i in 0..r.capacity {
+            if let Some(slot) = bpftime_async_slot(i as i32).as_ref() {
+                slot.frame.ready.swap(0, AcqRel);
             }
         }
     }
@@ -119,25 +124,16 @@ pub unsafe extern "C" fn read_agent_epoch(out: *mut u64) -> bool {
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_pid_slots(server: bool) -> *const i32 {
-    header().map_or(core::ptr::null(), |h| {
-        if server {
-            h.servers.as_ptr()
-        } else {
-            h.clients.as_ptr()
-        }
-        .cast()
-    })
+    let h = some_or_return!(header(), core::ptr::null());
+    let slots = if server { &h.servers } else { &h.clients };
+    slots.as_ptr().cast()
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
-    header().is_none_or(|h| {
-        if add {
-            pid_set::add(&h.clients, pid)
-        } else {
-            pid_set::remove(&h.clients, pid);
-            true
-        }
-    })
+    let h = some_or_return!(header(), true);
+    return_if!(add, pid_set::add(&h.clients, pid));
+    pid_set::remove(&h.clients, pid);
+    true
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_shm_open() -> Name {
@@ -149,16 +145,12 @@ pub unsafe extern "C" fn bpftime_shm_open() -> Name {
 /// Only a missing object returns -ENOENT. On failure the log sink is null.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_shm_open_status(sink: *mut Name) -> i32 {
-    let Some(sink) = sink.as_mut() else {
-        return -EINVAL as i32;
-    };
+    let sink = some_or_return!(sink.as_mut(), -EINVAL as i32);
     *sink = core::ptr::null();
     if let Err(rc) = initialize_global_shm(1) {
         return rc;
     }
-    let Some(h) = header() else {
-        return -EINVAL as i32;
-    };
+    let h = some_or_return!(header(), -EINVAL as i32);
     *sink = h.config.logger_output_path.as_ptr();
     0
 }
@@ -172,35 +164,39 @@ pub unsafe extern "C" fn bpftime_with_shm_lock(apply: Apply, data: Name) -> i32 
     rc
 }
 export!(unsafe fn bpftime_next_live(start: i32) -> i32 => hm::next_live(table(), start as usize));
+// Reload the table after callbacks that can release descriptors.
+pub(super) unsafe fn live_fds() -> impl Iterator<Item = i32> {
+    let mut start = 0;
+    core::iter::from_fn(move || {
+        let fd = bpftime_next_live(start);
+        return_if!(fd < 0, None);
+        start = fd + 1;
+        Some(fd)
+    })
+}
 pub(crate) unsafe fn fd_ticket(fd: i32) -> u64 {
     hm::live(table(), fd)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_handler(fd: i32, kind: i32) -> *const Handler {
-    return_if!(fd_ticket(fd) == 0, null_mut());
-    let p = slot(fd);
-    if kind == 0 || (*p).kind == kind {
-        p
-    } else {
-        null_mut()
-    }
-}
 pub(crate) unsafe fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
-    bpftime_handler(fd, kind).as_ref()
+    return_if!(fd_ticket(fd) == 0, None);
+    slot(fd).as_ref().filter(|h| kind == 0 || h.kind == kind)
 }
+export!(unsafe fn bpftime_handler(fd: i32, kind: i32) -> *const Handler =>
+    get(fd, kind).map_or(core::ptr::null(), core::ptr::from_ref));
 export!(unsafe fn bpftime_handler_name(fd: i32) -> Name => get(fd, 0).map_or(null_mut(), |h| h.label()));
-export!(unsafe fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => get(fd, kind).map_or(null_mut(), |h| h.data()));
+export!(unsafe fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => get(fd, kind).map_or(null_mut(), Handler::data));
 export!(unsafe fn bpftime_epoll_hook(f: Option<Reserve>) => EPOLL = f);
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_reserve_fd() -> i32 {
     hm::allocate(
         table(),
         RESERVE.map(|f| move |fd| f(fd)),
-        |fd| release(fd),
+        |fd| bpftime_release_fd(fd),
         |fd| EPOLL.is_some_and(|f| f(fd) != 0),
     )
 }
-pub(crate) unsafe fn release(fd: i32) {
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_release_fd(fd: i32) {
     if let Some(f) = RELEASE {
         f(fd)
     }
@@ -224,7 +220,7 @@ pub(crate) unsafe fn spill(name: Name, idx: i32) -> i32 {
     }
     -ENOSPC as i32
 }
-pub(crate) unsafe fn object(h: &Handler) -> Option<(*mut u8, usize)> {
+pub(crate) fn object(h: &Handler) -> Option<(*mut u8, usize)> {
     let (off, n) = (h.value as usize, h.aot_len as usize);
     let p = base().wrapping_add(off);
     (off != 0 && n != 0 && segment::bounds(p as u64, n as u64)).then_some((p, n))
@@ -276,26 +272,23 @@ unsafe fn clear(fd: i32, cascade: bool) {
     let h = &*slot(fd);
     dispose(h);
     return_if!(!cascade);
-    if h.kind == 2 {
-        if get(h.id, 4).is_some() {
-            bpftime_close(h.id)
+    if h.kind == 2 && get(h.id, 4).is_some() {
+        bpftime_close(h.id)
+    }
+    return_if!(!matches!(h.kind, 3 | 4));
+    for i in live_fds() {
+        let Some(link) = get(i, 2) else { continue };
+        let target = if h.kind == 3 { link.ty } else { link.id };
+        if target != fd || !hm::claim_live(table(), i) {
+            continue;
         }
-    } else if matches!(h.kind, 3 | 4) {
-        let mut i = bpftime_next_live(0);
-        while i >= 0 {
-            if let Some(l) = get(i, 2) {
-                if (if h.kind == 3 { l.ty } else { l.id }) == fd && hm::claim_live(table(), i) {
-                    let own = l.owner != 0 && l.owner == local_pid();
-                    if h.kind == 3 {
-                        clear(i, true)
-                    }
-                    hm::clear(table(), i);
-                    if own {
-                        release(i)
-                    }
-                }
-            }
-            i = bpftime_next_live(i + 1)
+        let own = link.owner != 0 && link.owner == local_pid();
+        if h.kind == 3 {
+            clear(i, true)
+        }
+        hm::clear(table(), i);
+        if own {
+            bpftime_release_fd(i)
         }
     }
 }
@@ -304,7 +297,7 @@ pub unsafe extern "C" fn bpftime_close(fd: i32) {
     if hm::claim_live(table(), fd) {
         clear(fd, true);
         hm::clear(table(), fd);
-        release(fd)
+        bpftime_release_fd(fd)
     }
 }
 unsafe fn prepare(fd: i32, a: &HandlerInit) -> Result<Handler, i32> {
@@ -364,12 +357,7 @@ unsafe extern "C" fn bpftime_map_dup3(
         null_mut()
     };
     hm::replace(table(), to, |live| {
-        let init = HandlerInit {
-            id: fd,
-            slot: to,
-            ..HandlerInit::new(1)
-        };
-        let alias = match prepare(to, &init) {
+        let alias = match prepare(to, &HandlerInit::alias(fd, to)) {
             Ok(h) => h,
             Err(e) => return e,
         };
@@ -388,13 +376,9 @@ unsafe extern "C" fn bpftime_map_dup3(
 pub(crate) unsafe fn install(fd: i32, a: &HandlerInit) -> i32 {
     let t = table();
     return_if!(fd as usize >= t.len(), -ENOSPC as i32);
-    let program = if a.kind == 3 {
-        match prepare(fd, a) {
-            Ok(h) => Some(h),
-            Err(e) => return e,
-        }
-    } else {
-        None
+    let program = match (a.kind == 3).then(|| prepare(fd, a)).transpose() {
+        Ok(h) => h,
+        Err(e) => return e,
     };
     let replace = a.kind == 1 && a.slot >= 0 && hm::claim_live(t, fd);
     if replace {
@@ -444,6 +428,9 @@ record!(PerfData {
     lost_records: u64,
     write_lock: ShmLock,
 });
+pub(super) unsafe fn perf_ready(p: *mut PerfData) -> bool {
+    AtomicBool::from_ptr(&raw mut (*p).ready).load(Acquire)
+}
 unsafe fn init_perf(h: &mut Handler) -> Result<(), i32> {
     h.len = size_of::<PerfData>();
     let p = segment::allocate(h.len, 8)
@@ -472,7 +459,7 @@ unsafe fn drop_perf(h: &Handler) {
     segment::deallocate(p.cast())
 }
 export!(unsafe fn bpftime_perf_data(fd: i32) -> *mut PerfData =>
-    get(fd, 4) .filter(|h| h.ty == 1 && !h.custom) .map_or(null_mut(), |h| h.data().cast()));
+    get(fd, 4).filter(|h| h.ty == 1 && !h.custom).map_or(null_mut(), |h| h.data().cast()));
 export!(unsafe fn bpftime_is_software_perf_event(fd: i32) -> i32 => (!bpftime_perf_data(fd).is_null()).into());
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_configure_software_perf_event(
@@ -497,14 +484,7 @@ pub unsafe extern "C" fn bpftime_get_software_perf_event_raw_buffer(
 ) -> *mut u8 {
     let p = bpftime_perf_data(fd);
     return_if!(p.is_null(), fail(err, -EINVAL));
-    segment::perf_mapping(
-        &raw mut (*p).mapping,
-        (*p).pagesize,
-        bytes,
-        &raw const (*p).write_lock,
-        (&raw mut (*p).ready).cast(),
-    )
-    .unwrap_or_else(|e| fail(err, e))
+    segment::perf_mapping(p, bytes).unwrap_or_else(|e| fail(err, e))
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_perf_event_output(fd: i32, buf: *const u8, n: usize) -> i32 {
@@ -518,10 +498,10 @@ pub unsafe extern "C" fn bpftime_perf_event_output(fd: i32, buf: *const u8, n: u
         }
     );
     let page = (*p).pagesize;
-    let cap = if sys::atom8((&raw mut (*p).ready).cast()).load(Acquire) == 0 {
-        0
-    } else {
+    let cap = if perf_ready(p) {
         (*p).mapping.len.saturating_sub(page)
+    } else {
+        0
     };
     let rc = shm::perf::admit(n, cap);
     return_if!(rc <= 0, rc);
