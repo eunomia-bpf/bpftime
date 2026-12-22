@@ -55,9 +55,9 @@ For optional server-side compilation, see the [AOT build](../vm/README.md#build)
 Use preload at process startup. This build supports `load`, `start` and
 resident refresh. Remote injection, the static executable loader and the
 syscall transformer require the default build. The inline library can also load
-after startup with the default static TLS reservation. Each of the 64
-thread-local return frames stores the return address and a site index.
-The pending return pins that site until the callback finishes. On x86-64
+after startup with the default static TLS reservation. Each thread can track up
+to 22 pending returns. Deeper calls run without a new return callback.
+Each pending return pins its site until the callback finishes. On x86-64
 the extended register save area uses 2688 bytes of aligned call stack.
 
 The `no_std` backend registers all four probe types through
@@ -66,14 +66,19 @@ The `no_std` backend registers all four probe types through
 the main executable. Both `self` and the current numeric PID work in
 `/proc/<pid>/map_files/<range>`. Keep modules mapped through reclamation.
 The backend shares one patch per address
-(64 sites and 1024 links per process). Links run in registration order.
+(1024 retained sites and 1024 links per process). Links run in registration order.
 An explicit override, including zero, skips the original and return probe.
 A successful replacement supplies its program result. Each callback sees
 a fresh register snapshot. The backend does not save or restore `errno`, so
 changes made by a callback are visible to the caller.
 
-First attachment tries `IH_LIVE`. After landing pads, x86-64 needs an aligned
-eight-byte instruction and AArch64 needs a NOP or direct branch. Only set
+Attachments keep the full register frame because an offset can point inside
+a function. First attachment tries `IH_LIVE`. After landing pads, x86-64 can
+atomically patch a 5- to 8-byte instruction within one aligned eight-byte word.
+On single-threaded Linux x86-64, verihook can also mask signals while patching
+relocatable short instructions. This requires that no other task sharing the
+address space executes there and no suspended signal or fiber context resumes
+inside the patch window. AArch64 needs a NOP or direct branch. Only set
 `BPFTIME_INLINE_HOOK_QUIESCENT=1` when **all** executions of each affected
 page are excluded during patching, including later attachments. This permits
 retrying an unsupported live window with `IH_QUIESCENT`. For example, run
