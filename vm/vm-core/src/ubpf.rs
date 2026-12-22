@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use super::{free, message, patch::*, with_error, Error, Jit, Ptr, Slot};
+use super::{free, message, patch::*, with_error, Error, ErrorOut, Jit, Ptr, Slot, Vm};
 use core::ffi::{c_char, CStr};
 use core::fmt::NumBuffer;
 use core::mem::MaybeUninit;
@@ -60,22 +60,22 @@ pub unsafe extern "C" fn create_ubpf_vm_instance() -> Ptr {
 const MAX_INSNS: usize = 65_535;
 static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { Slot::empty() }; 4];
 
-pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error: Error) -> i32 {
-    if len == 0 {
-        message(error, c"Empty program");
-        return -22;
+#[forbid(unsafe_code)]
+pub fn program_len(len: u32) -> Result<usize, (i32, &'static CStr)> {
+    match len as usize {
+        0 => Err((-22, c"Empty program")),
+        n if !n.is_multiple_of(size_of::<Insn>()) => {
+            Err((-1, c"Length of code must be a multiple of 8"))
+        }
+        n if n > MAX_INSNS * size_of::<Insn>() => Err((-1, c"Too many instructions (max 65535)")),
+        n => Ok(n),
     }
-    if !len.is_multiple_of(8) {
-        message(error, c"Length of code must be a multiple of 8");
-        return -1;
-    }
-    // uBPF copies the patched program. Never mutate the caller's bytecode.
-    let bytes = len as usize;
+}
+
+// program_len bounds the copy into scratch or LARGE before we borrow code.
+pub unsafe fn load(vm: &Vm, code: &[u8], error: ErrorOut) -> i32 {
+    let bytes = code.len();
     let mut scratch = MaybeUninit::<[Insn; 256]>::uninit();
-    if bytes > MAX_INSNS * size_of::<Insn>() {
-        message(error, c"Too many instructions (max 65535)");
-        return -1;
-    }
     let (buf, slot): (Ptr, _) = if bytes > size_of_val(&scratch) {
         let Some(slot) = Slot::claim(&LARGE) else {
             message(error, c"No large program buffer available");
@@ -86,12 +86,12 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
         (scratch.as_mut_ptr().cast(), None)
     };
     // The copy initializes every field of the aligned instruction prefix.
-    ptr::copy_nonoverlapping(code, buf.cast(), bytes);
-    let words = core::slice::from_raw_parts_mut(buf.cast::<Insn>(), bytes / 8);
-    let rc = match helpers.patch(words) {
-        Ok(()) => with_error(error, |e| ubpf_load(vm, buf, len, e)),
+    ptr::copy_nonoverlapping(code.as_ptr(), buf.cast(), bytes);
+    let words = core::slice::from_raw_parts_mut(buf.cast::<Insn>(), bytes / size_of::<Insn>());
+    let rc = match vm.helpers.patch(words) {
+        Ok(()) => with_error(error, |e| ubpf_load(vm.raw, buf, bytes as u32, e)),
         Err(reason) => {
-            if !error.is_null() {
+            if error.is_some() {
                 if let Some(msg) = diagnostic(reason, &mut [0; 96]) {
                     message(error, msg);
                 }
@@ -105,11 +105,11 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
     rc
 }
 
-pub unsafe fn compile(vm: Ptr, error: &mut *mut c_char) -> Jit {
+pub unsafe fn compile(vm: &Vm, error: &mut *mut c_char) -> Jit {
     let mut size = 64 * 1024;
     loop {
-        ubpf_set_jit_code_size(vm, size);
-        let jit = ubpf_compile(vm, error);
+        ubpf_set_jit_code_size(vm.raw, size);
+        let jit = ubpf_compile(vm.raw, error);
         if jit.is_some() || size >= 4 * 1024 * 1024 {
             return jit;
         }

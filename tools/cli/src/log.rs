@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 use std::sync::{Mutex, OnceLock};
@@ -47,7 +48,6 @@ fn write(out: &mut Output, line: &str) -> Option<()> {
 }
 
 static FILE: Mutex<Option<Output>> = Mutex::new(None);
-
 static LEVEL: OnceLock<OsString> = OnceLock::new();
 
 fn destination(path: Option<OsString>, default: &str) -> OsString {
@@ -66,8 +66,7 @@ pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
     // Use the same override as the child without changing the process environment.
     let spec = vars
         .iter()
-        .find(|(key, _)| *key == "SPDLOG_LEVEL")
-        .map(|(_, level)| level.clone())
+        .find_map(|(key, value)| (*key == "SPDLOG_LEVEL").then(|| value.clone()))
         .or_else(|| var_os("SPDLOG_LEVEL"))
         .filter(|v| !v.is_empty())
         .or_else(|| var_os("BPFTIME_LOG_LEVEL"))
@@ -94,8 +93,7 @@ pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
 }
 
 fn enabled(spec: impl AsRef<OsStr>, logger: &str, level: &str) -> bool {
-    let mut global = "";
-    let mut local = None;
+    let (mut global, mut local) = ("", None);
     let spec = spec.as_ref().to_string_lossy();
     for item in spec.split(',') {
         match item.split_once('=') {
@@ -119,13 +117,14 @@ macro_rules! log {
 }
 pub fn emit(level: &str, msg: impl std::fmt::Display) {
     let spec = LEVEL.get().map(OsString::as_os_str).unwrap_or_default();
+    let line = format_args!("[{level}] {msg}\n");
     if output() == "console" {
         if enabled(spec, "stderr", level) {
-            let _ = writeln!(io::stderr(), "[{level}] {msg}");
+            let _ = io::stderr().write_fmt(line);
         }
     } else if enabled(spec, "bpftime_logger", level) {
         let mut slot = FILE.lock().unwrap_or_else(|e| e.into_inner());
-        slot.take_if(|out| write(out, &format!("[{level}] {msg}\n")).is_none());
+        slot.take_if(|out| write(out, &line.to_string()).is_none());
     }
 }
 
