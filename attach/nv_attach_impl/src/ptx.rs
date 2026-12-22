@@ -72,7 +72,6 @@ fn rewrites_ptx_with_non_utf8_line_info() {
 use std::{
     collections::BTreeMap,
     env, fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 pub type Sources = BTreeMap<String, Vec<u8>>;
@@ -91,46 +90,11 @@ pub fn setting(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn extractor() -> PathBuf {
-    if let Some(path) = setting("BPFTIME_CUOBJDUMP") {
-        if !path.contains('/') || Path::new(&path).exists() {
-            return path.into();
-        }
-    }
-    let roots = [
-        "BPFTIME_CUDA_ROOT",
-        "CUDA_HOME",
-        "CUDA_PATH",
-        "LLVMBPF_CUDA_PATH",
-        "CUDAToolkit_ROOT",
-    ]
-    .into_iter()
-    .filter_map(setting)
-    .map(PathBuf::from);
-    let local = fs::read_dir("/usr/local")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|d| d.file_name() == "cuda" || d.file_name().as_bytes().starts_with(b"cuda-"))
-        .map(|d| d.path());
-    roots
-        .chain(local)
-        .map(|p| p.join("bin/cuobjdump"))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| "cuobjdump".into())
-}
+#[path = "../../../tools/cli/src/trace/cuda/cuobjdump.rs"]
+mod cuobjdump;
 fn sources(dir: &Path) -> Sources {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|file| {
-            let name = file.file_name().into_string().ok()?;
-            if !name.ends_with(".ptx") || !file.path().is_file() {
-                return None;
-            }
-            Some((name, fs::read(file.path()).ok()?))
-        })
+    cuobjdump::files(dir)
+        .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))
         .collect()
 }
 pub fn debug() -> bool {
@@ -151,8 +115,9 @@ pub fn extract(bytes: &[u8]) -> Sources {
     let Some(dir) = temp() else {
         return Sources::new();
     };
+    let dump = || cuobjdump::extractor(|key| setting(key).map(Into::into), Path::is_file);
     let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
-        && std::process::Command::new(extractor())
+        && std::process::Command::new(dump())
             .args(["--extract-ptx", "all", "temp.fatbin"])
             .current_dir(&dir)
             .env_remove("LD_PRELOAD")
