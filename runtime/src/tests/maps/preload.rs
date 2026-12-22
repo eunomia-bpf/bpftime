@@ -4,6 +4,7 @@
 use super::*;
 use std::{
     env, fs,
+    io::{Read, Write},
     os::unix::prelude::*,
     path::PathBuf,
     process::Command,
@@ -315,6 +316,103 @@ fixture!(session, live_peers_keep_segment, || {
         live(server, false);
         assert!(exists());
     }
+});
+
+fn server_exits_first() -> Child {
+    clear();
+    let srv = waiting();
+    // An echoed byte proves the preloaded child has reached main. EOF lets it exit.
+    let mut peer = helper("/bin/cat", "-", AGENT)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    release_with_peer(srv, peer, &mut [0])
+}
+fn release_with_peer(srv: Child, mut peer: Child, ready: &mut [u8]) -> Child {
+    peer.stdout.as_mut().unwrap().read_exact(ready).unwrap();
+    assert!(unsafe { pid_slots(false) }
+        .unwrap()
+        .iter()
+        .any(|slot| slot.load(Relaxed) == peer.id() as i32));
+    release(srv);
+    assert!(exists());
+    peer
+}
+fixture!(session, last_peer_exit, || {
+    check(server_exits_first().wait_with_output().unwrap(), 0);
+    assert!(!exists());
+});
+fixture!(session, last_peer_preserves_replacement, || {
+    let peer = server_exits_first();
+    clear();
+    let replacement = waiting();
+    check(peer.wait_with_output().unwrap(), 0);
+    assert!(exists());
+    release(replacement);
+    assert!(!exists());
+});
+fn shm_path() -> String {
+    format!("/dev/shm/{}", env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap())
+}
+fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
+    clear();
+    let srv = waiting();
+    let peer = helper(env!("SHM_HELPER"), mode, AGENT)
+        .env(
+            "BPFTIME_ENABLE_AGENT_IPC",
+            if mode == "detach-wait" { "1" } else { "0" },
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    release_with_peer(srv, peer, ready)
+}
+fixture!(session, last_peer_detached, || {
+    for restart in [false, true] {
+        let mut peer = waiting_peer("detach-wait", &mut [0]);
+        let old = fs::File::open(shm_path()).unwrap();
+        let next = restart.then(waiting);
+        if restart {
+            peer.stdin.as_mut().unwrap().write_all(b"r").unwrap();
+        }
+        check(peer.wait_with_output().unwrap(), 0);
+        if let Some(srv) = next {
+            let same = old.metadata().unwrap().ino() == fs::metadata(shm_path()).unwrap().ino();
+            release(srv);
+            assert!(same);
+        }
+        assert!(!exists());
+    }
+});
+fixture!(session, last_peer_fork, || {
+    let mut pid = [0; 4];
+    let mut peer = waiting_peer("fork-wait", &mut pid);
+    let pid = i32::from_ne_bytes(pid);
+    let mut input = peer.stdin.take().unwrap();
+    input.write_all(b"p").unwrap();
+    assert!(peer.wait().unwrap().success());
+    // Check the child's mappings while it is still alive, then require its reply.
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    input.write_all(b"c").unwrap();
+    assert_eq!(check(peer.wait_with_output().unwrap(), 0), "c");
+    assert!(!maps.contains(&shm_path()));
+    assert!(!exists());
+});
+fixture!(session, last_peer_killed, || {
+    let mut peer = server_exits_first();
+    peer.kill().unwrap();
+    assert_eq!(peer.wait().unwrap().signal(), Some(9));
+    assert!(exists());
+    let path = shm_path();
+    let old = fs::File::open(&path).unwrap();
+    let srv = waiting();
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        fs::metadata(path).unwrap().ino()
+    );
+    release(srv);
+    assert!(!exists());
 });
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {

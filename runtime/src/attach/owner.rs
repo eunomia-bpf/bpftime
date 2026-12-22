@@ -330,6 +330,14 @@ impl Drop for Execution<'_> {
     }
 }
 pub(super) unsafe fn after_fork() {
+    // A fork child cannot use the inherited preload context. Drop only its
+    // mapping, without running backend teardown or touching the parent's PID.
+    #[cfg(target_os = "linux")]
+    if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
+        bind_log_ring(null_mut());
+        session::INITIALIZED.store(false, Release);
+        segment::close_session();
+    }
     ADMISSION.store(0, Ordering::Relaxed);
     FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
     // Only the caller's stack survives. Each guard keeps its frame borrowed

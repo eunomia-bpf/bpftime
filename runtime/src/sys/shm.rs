@@ -13,7 +13,7 @@ extern "C" {
 }
 
 // The supported Linux and Darwin ABIs are all LP64.
-unsafe fn mapping_size(fd: i32) -> Option<usize> {
+pub unsafe fn mapping_info(fd: i32) -> Option<(usize, u64, u64)> {
     let mut stat = [0i64; 18];
     #[cfg(target_os = "macos")]
     let (rc, size) = (fstat(fd, stat.as_mut_ptr()), 12);
@@ -23,20 +23,29 @@ unsafe fn mapping_size(fd: i32) -> Option<usize> {
         (raw(if X86 { 5 } else { 80 }, args), 6) // fstat
     };
     return_if!(rc != 0, None);
-    usize::try_from(stat[size]).ok()
+    Some((
+        usize::try_from(stat[size]).ok()?,
+        stat[0] as u64,
+        stat[1] as u64,
+    ))
 }
 
 /// Consume fd, including on failure. A name can become visible before
 /// ftruncate and mmap alone would allow SIGBUS on the first header access.
-pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut u8, usize), i32> {
+pub unsafe fn map(
+    fd: i32,
+    create: usize,
+    min: usize,
+    prot: i32,
+) -> Result<(*mut u8, usize, u64, u64), i32> {
     return_if!(fd < 0, Err(-1));
     let sized = create == 0 || (create >= min && ftruncate(fd, create as i64) == 0);
     // Only a confirmed bad size is stale. Never replace a live segment
     // because fstat or mmap failed (e.g. under memory pressure).
-    let result = match sized.then(|| mapping_size(fd)).flatten() {
+    let result = match sized.then(|| mapping_info(fd)).flatten() {
         None => Err(-1),
-        Some(bytes) if bytes == 0 || bytes < min.max(create) => Err(-2),
-        Some(bytes) => {
+        Some((bytes, ..)) if bytes == 0 || bytes < min.max(create) => Err(-2),
+        Some((bytes, dev, ino)) => {
             // Darwin may round a newly truncated segment up to a full page.
             #[cfg(target_os = "macos")]
             let p = mmap(core::ptr::null_mut(), bytes, prot, 1, fd, 0);
@@ -46,7 +55,7 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
                 raw(if X86 { 9 } else { 222 }, args) as *mut u8
             };
             (!p.is_null() && (p as usize) < (-4095isize) as usize)
-                .then_some((p, bytes))
+                .then_some((p, bytes, dev, ino))
                 .ok_or(-1)
         }
     };
@@ -72,7 +81,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         assert!(crate::ffi::bpftime_rs_shm_remove(buf.as_ptr().cast()));
         assert_eq!(map(dup(fd), 0, 1, 3), Err(-2));
         assert_eq!(map(-1, 0, 1, 3), Err(-1));
-        let (p, len) = map(dup(fd), 4096, 1, 3)?;
+        let (p, len, ..) = map(dup(fd), 4096, 1, 3)?;
         assert!(len >= 4096);
         #[cfg(target_os = "linux")]
         {
@@ -84,7 +93,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
             // Avoid immediate reuse of the closed fd by parallel tests.
             let high = fcntl(ro, F_DUPFD_CLOEXEC, 128) as i32;
             close(ro);
-            assert_eq!(mapping_size(high), Some(len));
+            assert_eq!(mapping_info(high).map(|m| m.0), Some(len));
             assert_eq!(map(high, 0, 1, 3), Err(-1));
             assert_eq!(fcntl(high, F_GETFD, 0), -(super::EBADF as isize));
         }
@@ -134,18 +143,20 @@ mod linux {
         unsafe { raw(if X86 { 62 } else { 129 }, [pid as usize, 0, 0, 0, 0, 0]) == -3 }
     }
     pub fn lock(name: &[u8], reader: bool) -> i32 {
-        let path = crate::shm::session::lock_path(name);
+        flock(name, if reader { 1 | 4 } else { 2 })
+    }
+    pub const TRY_EXCLUSIVE: usize = 2 | 4; // LOCK_EX | LOCK_NB
+    pub fn flock(name: &[u8], op: usize) -> i32 {
+        let path = crate::shm::session::lock_path(name.strip_prefix(b"/").unwrap_or(name));
         let path = some_or_return!(CStr::from_bytes_until_nul(&path).ok(), -1);
         let fd = open(path, 0o102, 0o666);
         return_if!(fd < 0, -1);
-        // Readers never wait behind a server (LOCK_SH | LOCK_NB).
-        let op = if reader { 1 | 4 } else { 2 };
         unsafe {
             raw(if X86 { 91 } else { 52 }, [fd as usize, 0o666, 0, 0, 0, 0]);
             loop {
                 match raw(FLOCK, [fd as usize, op, 0, 0, 0, 0]) {
                     0 => return fd as i32,
-                    -4 if !reader => continue,
+                    -4 if op == 2 => continue,
                     _ => break,
                 }
             }

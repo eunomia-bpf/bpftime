@@ -355,6 +355,39 @@ static int check_agent_policy(void)
 	}
 	return result;
 }
+static int detach_wait(void)
+{
+	char response[32], byte;
+	if (agent_ipc("detach", response, sizeof(response)) != 1 ||
+	    strcmp(response, "ok\n") || write(1, "x", 1) != 1)
+		return 1;
+	ssize_t n = read(0, &byte, 1);
+	if (n == 0)
+		return 0;
+	return n != 1 || agent_ipc("refresh ", response, sizeof(response)) != 1 ||
+	       strcmp(response, "ok\n");
+}
+static int fork_wait(void)
+{
+	// Only the parent reads stdin until it exits and closes the pipe.
+	int gate[2];
+	char byte;
+	if (pipe(gate))
+		return 1;
+	pid_t pid = fork();
+	if (pid < 0)
+		return 2;
+	if (pid) {
+		close(gate[0]);
+		return read(0, &byte, 1) != 1;
+	}
+	close(gate[1]);
+	pid = getpid();
+	if (write(1, &pid, sizeof(pid)) != sizeof(pid) ||
+	    read(gate[0], &byte, 1) != 0)
+		_exit(3);
+	_exit(read(0, &byte, 1) != 1 || write(1, &byte, 1) != 1);
+}
 struct subcmd {
 	const char *name;
 	int (*run)(void);
@@ -365,6 +398,8 @@ int main(int argc, char **argv)
 		return 64;
 	static const struct subcmd commands[] = {
 		{ "agent-policy", check_agent_policy },
+		{ "detach-wait", detach_wait },
+		{ "fork-wait", fork_wait },
 		{ "startup", trigger_startup },
 		{ "startup-ok", trigger_startup_ok },
 		{ "startup-wait", trigger_startup_wait },
