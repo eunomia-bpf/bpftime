@@ -4,6 +4,7 @@ build = "../perf_event_attach_impl/build.rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+autotests = false
 
 [lib]
 path = "lib.rs"
@@ -20,7 +21,7 @@ native-tests = ["dep:bpftime_kernel_user_map"]
 
 [[test]]
 name = "tailcall"
-path = "test/tailcall_test.rs"
+path = "tests/tailcall_test.rs"
 required-features = ["native-tests"]
 
 [dev-dependencies]
