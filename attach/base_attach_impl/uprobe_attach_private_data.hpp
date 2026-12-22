@@ -16,9 +16,23 @@ struct uprobe_attach_private_data final : public attach_private_data {
 
 	int initialize_from_string(const std::string_view &spec) override
 	{
-		char module[4096] = {};
+		// Keep the input and output disjoint in the same temporary.
+		char small[512] = {};
+		std::string large;
+		char *module = small;
+		size_t capacity = sizeof(small) / 2;
+		if (spec.size() >= capacity ||
+		    (spec.starts_with("/proc/") && spec.find("/map_files/") != spec.npos)) {
+			capacity = 4096;
+			if (spec.size() >= large.max_size() - capacity)
+				return -EINVAL;
+			large.resize(capacity + spec.size() + 1);
+			module = large.data();
+		}
+		char *input = module + capacity;
+		spec.copy(input, spec.size());
 		void *pc = nullptr;
-		int rc = bpftime_uprobe_target(std::string(spec).c_str(), module, &pc);
+		int rc = bpftime_uprobe_target(input, module, &pc);
 		if (!rc) {
 			addr = reinterpret_cast<uintptr_t>(pc);
 			module_name = module;

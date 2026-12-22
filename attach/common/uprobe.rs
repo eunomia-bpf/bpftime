@@ -11,13 +11,35 @@ fn decimal(bytes: &[u8]) -> Option<usize> {
 /// # Safety
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-    bpftime_uprobe_target(arg, &mut [0; 4096], out)
+    if arg.is_null() || out.is_null() {
+        return -22;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = cstr(arg).to_bytes();
+        let mut small = [0; 256];
+        // A map_files name can expand to a full pathname.
+        if bytes.len() < small.len() && !bytes.starts_with(b"/proc/") {
+            return bpftime_uprobe_target(arg, small.as_mut_ptr(), out);
+        }
+        let mut large = bpftime_attach_common::LongPath::default();
+        let Some(path) = large.get() else {
+            if !out.is_null() {
+                *out = core::ptr::null_mut();
+            }
+            return -12;
+        };
+        bpftime_uprobe_target(arg, path.as_mut_ptr(), out)
+    }
+    #[cfg(target_os = "macos")]
+    bpftime_uprobe_target(arg, [0; 4096].as_mut_ptr(), out)
 }
 /// # Safety
-/// The string and writable address slot must not overlap the path buffer.
+/// Supply disjoint input, address slot and space for the terminated module
+/// name (4096 bytes for map_files, which may expand during resolution).
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: &mut [u8; 4096], out: *mut Addr) -> i32 {
-    if arg.is_null() || out.is_null() {
+pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: *mut u8, out: *mut Addr) -> i32 {
+    if arg.is_null() || path.is_null() || out.is_null() {
         return -22;
     }
     *out = core::ptr::null_mut();
@@ -27,16 +49,14 @@ pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: &mut [u8; 4096], 
         *out = pc as Addr;
         return 0;
     };
-    let Some((dst, [nul, ..])) = path.split_at_mut_checked(i) else {
-        return -22;
-    };
-    if i + 1 == bytes.len() {
+    if i >= 4096 || i + 1 == bytes.len() {
         return -22;
     }
+    let module = core::slice::from_raw_parts_mut(path, i + 1);
+    let Some((nul, dst)) = module.split_last_mut() else { return -22 };
     dst.copy_from_slice(&bytes[..i]);
     *nul = 0;
-    let buf = path.as_mut_ptr();
-    let module = bpftime_uprobe_path(buf.cast(), buf.cast());
+    let module = bpftime_uprobe_path(path.cast(), path.cast());
     if module.is_null() {
         return -2;
     }
