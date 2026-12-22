@@ -1,4 +1,7 @@
 //! CUDA registration notifications and process-wide replacement trampolines.
+#[path = "../../common/src/maps.rs"]
+#[allow(dead_code)]
+mod maps;
 use crate::{
     device, elf,
     passes::{dlopen, symbol},
@@ -163,12 +166,8 @@ impl Drop for Hooks {
 
 #[forbid(unsafe_code)]
 fn readable_mapping_end(line: &[u8], addr: usize) -> Option<usize> {
-    let mut fields = line.split(|&b| b == b' ');
-    let (lo, hi) = str::from_utf8(fields.next()?).ok()?.split_once('-')?;
-    let perms = str::from_utf8(fields.next()?).ok()?;
-    let hi = usize::from_str_radix(hi, 16).ok()?;
-    (perms.starts_with('r') && usize::from_str_radix(lo, 16).ok()? <= addr && addr < hi)
-        .then_some(hi)
+    let (v, _) = maps::parse(line)?;
+    (v.perms[0] == b'r' && v.has(addr, 1)).then_some(v.hi as usize)
 }
 
 #[test]

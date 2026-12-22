@@ -6,6 +6,7 @@ version = 4
 name = "bpftime"
 version = "1.0.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_runtime",
 ]
 

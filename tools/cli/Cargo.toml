@@ -14,3 +14,6 @@ harness = false
 
 [dependencies]
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+bpftime_attach_common = { path = "../../attach/common" }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Linux x86-64 startup for the launcher's own static child.
 use super::*;
+use bpftime_attach_common::{elf, maps};
 use frida::*;
 use std::{io::Read, ptr::null_mut, sync::mpsc};
 
@@ -108,33 +109,6 @@ struct Image {
 }
 
 #[forbid(unsafe_code)]
-fn word(b: &[u8], i: usize) -> Option<usize> {
-    Some(usize::from_le_bytes(*b.get(i..)?.first_chunk()?))
-}
-
-// Only defined dynamic symbols, including libc's __environ data object.
-#[forbid(unsafe_code)]
-fn symbol(data: &[u8], name: &CStr) -> Option<usize> {
-    let index = |b: &[u8]| u32::from_le_bytes(*b.first_chunk().unwrap()) as usize;
-    let name = name.to_bytes_with_nul();
-    let count = u16::from_le_bytes(*data.get(60..)?.first_chunk()?) as usize;
-    let table = data.get(word(data, 40)?..)?.get(..count * 64)?;
-    let headers = table.as_chunks::<64>().0;
-    let section = |h: &[u8; 64]| data.get(word(h, 24)?..)?.get(..word(h, 32)?);
-    for h in headers.iter().filter(|h| index(&h[4..]) == 11) {
-        let link = headers.get(index(&h[40..]))?;
-        (word(h, 56)? == 24 && index(&link[4..]) == 3).then_some(())?;
-        let names = section(link)?;
-        for sym in section(h)?.as_chunks::<24>().0 {
-            if sym[6..8] != [0, 0] && names.get(index(sym)..)?.starts_with(name) {
-                return word(sym, 8);
-            }
-        }
-    }
-    None
-}
-
-#[forbid(unsafe_code)]
 fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     // O_NONBLOCK | O_NOCTTY: never stall on a special file.
     let mut opts = fs::File::options();
@@ -143,36 +117,32 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     file.is_file().then_some(())?;
     let mut h = [0; 64];
     f.read_exact_at(&mut h, 0).ok()?;
-    let half = |i| u16::from_le_bytes([h[i], h[i + 1]]) as usize;
-    h.strip_prefix(b"\x7fELF\x02\x01")?;
-    matches!((half(16), half(18), half(54)), (2 | 3, 62, 56)).then_some(())?;
-    let mut headers = vec![0; half(56) * 56];
-    f.read_exact_at(&mut headers, word(&h, 32)? as u64).ok()?;
+    let (entry, offset, count) = elf::executable(&h)?;
+    let mut headers = vec![[0; 56]; count];
+    f.read_exact_at(headers.as_flattened_mut(), offset).ok()?;
     let mut loads = Vec::new();
     let mut base = None;
-    for ph in headers.as_chunks::<56>().0 {
-        let (offset, size) = (word(ph, 8)?, word(ph, 32)?);
-        (offset.checked_add(size)? <= file.len() as usize).then_some(())?;
-        match u32::from_le_bytes(*ph.first_chunk()?) {
+    for ph in headers.iter().map(elf::program) {
+        (ph.offset.checked_add(ph.filesz)? <= file.len() as usize).then_some(())?;
+        match ph.kind {
             3 if name.is_none() => return None, // PT_INTERP uses ordinary preload.
             1 => (),
             _ => continue,
         }
-        let start = word(ph, 16)?;
-        let end = start.checked_add(size)?;
-        let bss = word(ph, 40)?.checked_sub(size)?;
-        loads.push((start, end, end.checked_add(bss)?));
-        if offset == 0 {
-            base = Some(start & !(getpagesize() as usize - 1))
+        (ph.filesz <= ph.memsz).then_some(())?;
+        let start = ph.vaddr;
+        let end = start.checked_add(ph.filesz)?;
+        loads.push((start, end, start.checked_add(ph.memsz)?));
+        if ph.offset == 0 {
+            base = Some(ph.vaddr & !(getpagesize() as usize - 1))
         }
     }
     let value = if let Some(name) = name {
-        (half(58) == 64).then_some(())?;
         let mut data = Vec::new();
         f.read_to_end(&mut data).ok()?;
-        symbol(&data, name)?
+        elf::lookup(&data, name.to_bytes_with_nul(), true)?
     } else {
-        word(&h, 24)?
+        entry
     };
     Some(Image {
         file,
@@ -183,42 +153,7 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     })
 }
 
-struct Region {
-    lo: usize,
-    hi: usize,
-    offset: usize,
-    perms: [u8; 4],
-    dev: u64,
-    ino: u64,
-    path: Vec<u8>,
-}
-impl Region {
-    fn has(&self, addr: usize, size: usize) -> bool {
-        (self.lo..self.hi).contains(&addr) && size <= self.hi - addr
-    }
-}
-#[forbid(unsafe_code)]
-fn region(line: &[u8]) -> Option<Region> {
-    let mut fields = line.splitn(6, |&b| b == b' ');
-    let hex = |v: &[u8]| usize::from_str_radix(std::str::from_utf8(v).ok()?, 16).ok();
-    let pair = |bytes: &[u8], sep| {
-        let mut parts = bytes.split(|&b| b == sep);
-        Some((hex(parts.next()?)?, hex(parts.next()?)?))
-    };
-    let (lo, hi) = pair(fields.next()?, b'-')?;
-    let perms = fields.next()?.try_into().ok()?;
-    let offset = hex(fields.next()?)?;
-    let (major, minor) = pair(fields.next()?, b':')?;
-    (lo < hi).then_some(Region {
-        lo,
-        hi,
-        perms,
-        offset,
-        dev: gnu_dev_makedev(major as u32, minor as u32),
-        ino: std::str::from_utf8(fields.next()?).ok()?.parse().ok()?,
-        path: fields.next()?.trim_ascii_start().to_vec(),
-    })
-}
+type Region = (maps::Vma, Vec<u8>);
 #[forbid(unsafe_code)]
 fn read_maps(pid: i32) -> Result<Vec<Region>> {
     let err = "cannot read child mappings";
@@ -226,37 +161,38 @@ fn read_maps(pid: i32) -> Result<Vec<Region>> {
     data.strip_suffix(b"\n")
         .ok_or(err)?
         .split(|&b| b == b'\n')
-        .map(|line| region(line).ok_or(err))
+        .map(|line| maps::parse(line).map(|(v, p)| (v, p.to_vec())).ok_or(err))
         .collect()
 }
 
 // Overlay mounts can disagree on device number. Require the canonical path then.
 #[forbid(unsafe_code)]
 fn resolve(maps: &[Region], img: &Image, size: usize, perm: usize) -> Result<Option<usize>> {
-    let same = |r: &Region| {
-        r.ino == img.file.ino()
-            && (r.dev == img.file.dev()
-                || !r.path.is_empty() && r.path == img.path.as_os_str().as_bytes())
+    let same = |(vma, path): &Region| {
+        let [ino, major, minor] = vma.id;
+        ino == img.file.ino()
+            && (gnu_dev_makedev(major as u32, minor as u32) == img.file.dev()
+                || !path.is_empty() && path == img.path.as_os_str().as_bytes())
     };
     let base = maps
         .iter()
-        .find(|r| r.offset == 0 && same(r) && r.lo >= img.base);
+        .find(|r| r.0.offset == 0 && same(r) && r.0.lo as usize >= img.base);
     let Some(base) = base else { return Ok(None) };
     let err = "injection address is outside its mapped extent";
-    let bias = base.lo - img.base;
+    let bias = base.0.lo as usize - img.base;
     let v = img.value;
     let addr = bias.checked_add(v).ok_or(err)?;
     let page = getpagesize() as usize;
     let valid = img.loads.iter().any(|&(start, file_end, end)| {
         (start..end).contains(&v)
             && size <= end - v
-            && maps.iter().any(|r| {
-                r.has(addr, size)
-                    && r.perms[perm] != b'-'
+            && maps.iter().any(|r @ (m, _)| {
+                m.has(addr, size)
+                    && m.perms[perm] != b'-'
                     && (same(r)
-                        || r.ino == 0
+                        || m.id[0] == 0
                             && v >= file_end
-                            && r.lo / page >= (bias + file_end).div_ceil(page))
+                            && m.lo as usize / page >= (bias + file_end).div_ceil(page))
             })
     });
     valid.then_some(Some(addr)).ok_or(err)
@@ -414,7 +350,7 @@ fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Result<()>
     let scratch = (rsp.checked_sub(144).ok_or(bad)? & !15) + 8;
     let valid = maps
         .iter()
-        .any(|r| r.perms.starts_with(b"rw") && r.has(scratch, 8) && r.has(rsp, words * 8));
+        .any(|(v, _)| v.perms.starts_with(b"rw") && v.has(scratch, 8) && v.has(rsp, words * 8));
     check(valid && pt(pid, Peek(rsp)) == Some(argc), bad)?;
     check(pt(pid, Peek(rsp + (words - 1) * 8)) == Some(0), bad)?;
     let code = entry & !7;
