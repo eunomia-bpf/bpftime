@@ -27,7 +27,12 @@ done
 if (( ${#dirs[@]} )); then
     gcc_version=$("${CC:-cc}" -dumpversion)
     gcov=$(command -v "gcov-${gcc_version%%.*}" || command -v gcov)
-    lcov --capture "${dirs[@]}" --gcov-tool "$gcov" --exclude '/usr/*' --output-file build/native.info
+    # lcov 2 fails on an --exclude pattern that matches nothing; lcov 1 has no
+    # `unused` error class and rejects it.
+    ignore=()
+    lcov --version | grep -q 'version 1\.' || ignore=(--ignore-errors unused)
+    lcov --capture "${dirs[@]}" --gcov-tool "$gcov" --exclude '/usr/*' "${ignore[@]}" \
+        --output-file build/native.info
     reports+=(-a build/native.info)
 fi
 lcov "${reports[@]}" -o lcov.info
