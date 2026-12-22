@@ -8,28 +8,30 @@ const DUP_CLOEXEC: i32 = 1030;
 pub(super) unsafe fn install() {
     bpftime_fd_hooks(Some(reserve), Some(release), bpftime_is_epoll_handler)
 }
-unsafe extern "C" fn release(fd: i32) {
-    close::call(fd);
+extern "C" fn release(fd: i32) {
+    unsafe { close::call(fd) };
 }
-pub(super) unsafe extern "C" fn reserve(min: i32) -> i32 {
-    let mut fd = native(openat::call(
-        AT_FDCWD as i32,
-        c"/dev/null".as_ptr(),
-        CLOEXEC,
-        0,
-    ));
-    if fd >= 0 && fd < min {
-        let moved = original(FCNTL, [fd.into(), DUP_CLOEXEC.into(), min.into(), 0, 0, 0]);
-        release(fd);
-        fd = moved as i32;
+fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
+    if fd < 0 || fd >= min {
+        return fd;
     }
+    let cmd = if cloexec { DUP_CLOEXEC } else { 0 };
+    let args = [fd.into(), cmd.into(), min.into(), 0, 0, 0];
+    let moved = unsafe { original(FCNTL, args) };
+    release(fd);
+    moved as i32
+}
+pub(super) extern "C" fn reserve(min: i32) -> i32 {
+    let path = c"/dev/null".as_ptr();
+    let fd = unsafe { native(openat::call(AT_FDCWD as i32, path, CLOEXEC, 0)) };
+    let fd = relocate(fd, min, true);
     if fd >= 0 && fd as usize >= bpftime_capacity() {
         release(fd);
         return -ENOSPC;
     }
     fd
 }
-pub(super) unsafe fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
+pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     if fd < 0 {
         return fd;
     }
@@ -39,13 +41,13 @@ pub(super) unsafe fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     }
     rc
 }
-pub(super) unsafe fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
+pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
     create(reserve(3), make)
 }
 
-unsafe fn dispose(fd: i32) {
+fn dispose(fd: i32) {
     local_epoll::on_close(fd);
-    bpftime_close(fd)
+    unsafe { bpftime_close(fd) }
 }
 
 // Serialize replacement and retrieval of the previous owned inner fd.
@@ -53,26 +55,26 @@ static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 unsafe fn owned(fd: i32, key: Ptr) -> i32 {
     bpftime_map_lookup_elem_with_origin(fd, key, false) as i32
 }
-pub(super) unsafe fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
-    let mut attr = zeroed();
+pub(super) fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
     let mut name = null();
-    let rc = bpftime_map_get_info(fd, &mut attr, &mut name, null_mut());
-    if rc < 0 {
-        Err(rc)
-    } else {
-        Ok((attr, name))
-    }
+    let mut attr;
+    let rc = unsafe {
+        attr = zeroed();
+        bpftime_map_get_info(fd, &mut attr, &mut name, null_mut())
+    };
+    (rc >= 0).then_some((attr, name)).ok_or(rc)
 }
-unsafe fn outer(fd: i32) -> Option<MapAttr> {
+fn outer(fd: i32) -> Option<MapAttr> {
     let (a, _) = info(fd).ok()?;
     matches!(a.ty, 12 | 13).then_some(a)
 }
 pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
+    let apply = |value| match value {
+        Some(v) => bpftime_map_update_elem(fd, key, v, flags) as i32,
+        None => bpftime_map_delete_elem(fd, key) as i32,
+    };
     let Some(attr) = outer(fd) else {
-        return match value {
-            Some(v) => bpftime_map_update_elem(fd, key, v, flags) as i32,
-            None => bpftime_map_delete_elem(fd, key) as i32,
-        };
+        return apply(value);
     };
     let mut new = 0;
     if let Some(value) = value {
@@ -96,12 +98,8 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
     }
     let (old, rc) = with_lock(&INNER_LOCK, || {
         let old = owned(fd, key);
-        let rc = if value.is_some() {
-            bpftime_map_update_elem(fd, key, (&raw mut new).cast(), flags)
-        } else {
-            bpftime_map_delete_elem(fd, key)
-        };
-        (old, rc as i32)
+        let replacement = value.map(|_| (&raw mut new).cast());
+        (old, apply(replacement))
     });
     let drop_fd = if rc < 0 { new } else { old };
     if drop_fd > 0 {
@@ -139,10 +137,7 @@ unsafe fn referenced(fd: i32) -> bool {
         || (bpftime_is_prog_fd(fd) != 0 && bpf::entries().any(|(prog, _)| prog == fd))
 }
 pub(super) unsafe fn close_handle(fd: i32) -> i32 {
-    if bpftime_global_shm_is_initialized() && local_epoll::close(fd) {
-        return native(close::call(fd));
-    }
-    if !active() {
+    if (bpftime_global_shm_is_initialized() && local_epoll::close(fd)) || !active() {
         return native(close::call(fd));
     }
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
@@ -202,8 +197,9 @@ pub(super) unsafe fn dup2(fd: i32, to: i32) -> i32 {
     }
     dup3(fd, to, 0)
 }
-unsafe extern "C" fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
-    let rc = original(DUP3, [fd.into(), to.into(), flags.into(), 0, 0, 0]) as i32;
+extern "C" fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
+    let args = [fd.into(), to.into(), flags.into(), 0, 0, 0];
+    let rc = unsafe { original(DUP3, args) } as i32;
     if rc >= 0 {
         local_epoll::on_replace(to, ring);
     }
@@ -250,25 +246,10 @@ pub(super) unsafe fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };
 pub(super) unsafe fn memfd(name: Name, flags: i32) -> i32 {
     let enabled = active();
-    let fd = original(MEMFD, [name as i64, flags.into(), 0, 0, 0, 0]);
-    if !enabled || !(0..=2).contains(&fd) {
-        return fd as i32;
+    let fd = original(MEMFD, [name as i64, flags.into(), 0, 0, 0, 0]) as i32;
+    if enabled {
+        relocate(fd, 3, flags & 1 != 0)
+    } else {
+        fd
     }
-    let moved = original(
-        FCNTL,
-        [
-            fd,
-            if flags & 1 != 0 {
-                DUP_CLOEXEC.into()
-            } else {
-                0
-            },
-            3,
-            0,
-            0,
-            0,
-        ],
-    );
-    release(fd as i32);
-    moved as i32
 }

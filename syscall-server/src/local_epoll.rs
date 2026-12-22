@@ -79,12 +79,9 @@ fn next(old: u64) -> u32 {
 }
 
 pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
-    let valid = || {
-        if ring {
-            bpftime_is_ringbuf_map(fd) != 0
-        } else {
-            !bpftime_perf_data(fd).is_null()
-        }
+    let valid = || match ring {
+        true => bpftime_is_ringbuf_map(fd) != 0,
+        false => !bpftime_perf_data(fd).is_null(),
     };
     let Some(owner) = owner(ep).filter(|_| valid()) else {
         return -EINVAL;
@@ -95,14 +92,12 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
     let claim = pair(fd, pid);
     for e in &ENTRIES {
         let old = e.source.load(Acquire);
-        if high(old) & PUBLISHING != 0 {
-            if high(old) == pid {
-                continue;
-            }
-        } else if old as i32 >= 0 && live(e.owner.load(Acquire)) {
-            continue;
-        }
-        if !replace(&e.source, old, claim) {
+        let busy = if high(old) & PUBLISHING != 0 {
+            high(old) == pid
+        } else {
+            old as i32 >= 0 && live(e.owner.load(Acquire))
+        };
+        if busy || !replace(&e.source, old, claim) {
             continue;
         }
         e.owner.store(owner, Release);
@@ -133,10 +128,8 @@ pub fn on_replace(fd: i32, ring: Ptr) {
             continue;
         }
         if high(old) & PUBLISHING != 0 {
-            match e
-                .source
-                .compare_exchange(old, pair(EMPTY, high(old)), AcqRel, Acquire)
-            {
+            let cancelled = pair(EMPTY, high(old));
+            match e.source.compare_exchange(old, cancelled, AcqRel, Acquire) {
                 Err(new) if new as i32 == fd => old = new,
                 _ => continue,
             }
