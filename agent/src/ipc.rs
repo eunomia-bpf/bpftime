@@ -14,9 +14,9 @@ extern "C" {
     fn geteuid() -> u32;
     fn strnlen(p: Args, limit: usize) -> usize;
 }
-unsafe fn close(fd: i32) {
+fn close(fd: i32) {
     if fd >= 0 {
-        linux!(3, 57, fd, 0, 0, 0, 0, 0);
+        unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
     }
 }
 unsafe fn socket(server: bool) -> i32 {
@@ -41,11 +41,11 @@ unsafe fn socket(server: bool) -> i32 {
     close(fd);
     -1
 }
-unsafe fn send(fd: i32, mut data: &[u8]) -> bool {
+fn send(fd: i32, mut data: &[u8]) -> bool {
     while !data.is_empty() {
-        match linux!(44, 206, fd, data.as_ptr(), data.len(), 0x4000, 0, 0) {
+        match unsafe { linux!(44, 206, fd, data.as_ptr(), data.len(), 0x4000, 0, 0) } {
             -4 => continue, // EINTR, MSG_NOSIGNAL
-            n if n > 0 => data = data.get_unchecked(n as usize..),
+            n if n > 0 => data = &data[n as usize..],
             _ => return false,
         }
     }
@@ -65,65 +65,71 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
     ok
 }
 
-unsafe fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
+fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
+    let req = request.to_bytes();
     let p = buf.as_mut_ptr();
     if req == b"status" {
-        let Some(epoch) = read_agent_epoch() else {
+        let Some(epoch) = (unsafe { read_agent_epoch() }) else {
             return b"epoch_seq=missing\n";
         };
-        snprintf(p, 64, c"epoch_seq=%llu\n".as_ptr(), epoch);
-        return bytes(p.cast());
+        let n = unsafe { snprintf(p, 64, c"epoch_seq=%llu\n".as_ptr(), epoch) };
+        return buf.get(..n as usize).unwrap_or_default();
     }
     let (op, args, fmt) = match req {
         b"detach" | b"try_detach" | b"try detach" => (DETACH, null(), c"err detach %d\n"),
-        _ if req.starts_with(REFRESH_PREFIX) && !req.contains(&0) => (
+        _ if req.starts_with(REFRESH_PREFIX) => (
             REFRESH,
-            req.as_ptr().add(REFRESH_PREFIX.len()).cast(),
+            request.as_ptr().wrapping_add(REFRESH_PREFIX.len()),
             c"err refresh %d\n",
         ),
         _ => return b"unknown\n",
     };
     PENDING.store(true, SeqCst);
-    let mut rc = update_session(op, args);
     // Only refresh has a deadline. Detach waits for ownership.
+    let update = || unsafe { update_session(op, args) };
+    let mut rc = update();
     let mut retries = 0..100;
     while rc == BUSY && !req.starts_with(b"try") && (op == DETACH || retries.next().is_some()) {
-        usleep(10000);
-        rc = update_session(op, args);
+        unsafe { usleep(10000) };
+        rc = update();
     }
     PENDING.store(false, SeqCst);
     if rc == 0 {
         return b"ok\n";
     }
-    snprintf(p, 64, fmt.as_ptr(), if rc == BUSY { -16 } else { rc });
-    bytes(p.cast())
+    let n = unsafe { snprintf(p, 64, fmt.as_ptr(), if rc == BUSY { -16 } else { rc }) };
+    buf.get(..n as usize).unwrap_or_default()
 }
-unsafe fn serve(fd: i32) {
+fn recv(fd: i32, buf: &mut [u8], flags: i32) -> isize {
+    let len = buf.len();
+    unsafe { linux!(45, 207, fd, buf.as_mut_ptr(), len, flags, 0, 0) }
+}
+fn serve(fd: i32) {
     let mut cred = [0u32; 3];
     let timeout = [1i64, 0];
     let mut len = core::mem::size_of_val(&cred) as u32;
     // SO_PEERCRED permits only root or the same effective uid.
     let peer = cred.as_mut_ptr();
-    if linux!(55, 209, fd, 1, 17, peer, &raw mut len, 0) != 0
-        || cred[1] != 0 && cred[1] != geteuid()
+    if unsafe { linux!(55, 209, fd, 1, 17, peer, &raw mut len, 0) } != 0
+        || cred[1] != 0 && cred[1] != unsafe { geteuid() }
         || [21, 20]
             .iter()
-            .any(|&opt| linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) != 0)
+            .any(|&opt| unsafe { linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) } != 0)
     {
         return;
     }
     let mut req = [0u8; MAX + 1];
-    let p = req.as_mut_ptr();
     let mut n = 0;
     while n <= MAX {
-        match linux!(45, 207, fd, p.add(n), req.len() - n, 0, 0, 0) {
+        match recv(fd, &mut req[n..], 0) {
             -4 => continue,
             0 => {
-                while n > 0 && matches!(*p.add(n - 1), 0 | 10 | 13) {
+                while n > 0 && matches!(req[n - 1], 0 | 10 | 13) {
                     n -= 1;
                 }
-                p.add(n).write(0);
-                send(fd, reply(req.get_unchecked(..n), &mut [0; 64]));
+                req[n] = 0;
+                let request = CStr::from_bytes_with_nul(&req[..=n]).unwrap_or(c"");
+                send(fd, reply(request, &mut [0; 64]));
                 return;
             }
             k if k > 0 => n += k as usize,
@@ -131,9 +137,9 @@ unsafe fn serve(fd: i32) {
         }
     }
     send(fd, b"err too_large\n");
-    linux!(48, 210, fd, 1, 0, 0, 0, 0);
+    unsafe { linux!(48, 210, fd, 1, 0, 0, 0, 0) };
     for _ in 0..16 {
-        if linux!(45, 207, fd, p, req.len(), 0x40, 0, 0) <= 0 {
+        if recv(fd, &mut req, 0x40) <= 0 {
             break;
         }
     }

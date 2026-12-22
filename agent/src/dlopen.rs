@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use core::{arch::naked_asm, mem::transmute, ptr::copy_nonoverlapping as copy};
+use core::{arch::naked_asm, mem::transmute};
 
 #[cfg(not(test))]
 mod startup {
@@ -24,8 +24,9 @@ mod startup {
         s: Ptr,
     ) -> i32 {
         MAIN.store(main as Ptr, Release);
-        let start: Start = transmute(dlsym(usize::MAX as Ptr, c"__libc_start_main".as_ptr()));
-        let skip = skip_agent(if n > 0 && !v.is_null() { *v } else { null() });
+        let start: Start = transmute(next(c"__libc_start_main"));
+        let argv = (n > 0 && !v.is_null() && !(*v).is_null()).then(|| CStr::from_ptr(*v));
+        let skip = skip_agent(argv);
         let entry = if skip { main } else { bpftime_hooked_main };
         start(entry, n, v, i, f, r, s)
     }
@@ -45,30 +46,15 @@ extern "C" {
         data: Ptr,
     ) -> i32;
 }
-pub(super) unsafe fn read_exe(buf: *mut u8) -> usize {
+pub(super) fn read_exe(buf: &mut [u8]) -> &[u8] {
     let path = c"/proc/self/exe".as_ptr();
-    linux!(267, 78, -100isize, path, buf, MAX, 0, 0) as usize
+    let len = buf.len();
+    let n = unsafe { linux!(267, 78, -100isize, path, buf.as_mut_ptr(), len, 0, 0) };
+    buf.get(..n as usize).unwrap_or_default()
 }
 
-unsafe fn expand(map: Ptr, name: Args, path: *mut u8) -> Args {
-    let dir = path.add(MAX);
-    let origin = if bytes(*map.cast::<Args>().add(1)).is_empty() {
-        let n = read_exe(dir);
-        if n >= MAX {
-            return name;
-        }
-        let exe = core::slice::from_raw_parts(dir, n);
-        let Some(parent) = exe.rsplitn(2, |&b| b == b'/').nth(1) else {
-            return name;
-        };
-        parent
-    } else {
-        if dlinfo(map, 6, dir.cast()) != 0 {
-            return name;
-        }
-        bytes(dir.cast())
-    };
-    let mut rest = bytes(name);
+#[forbid(unsafe_code)]
+fn expand(mut rest: &[u8], origin: &[u8], path: &mut [u8]) -> Option<Args> {
     let mut used = 0;
     while let Some((byte, tail)) = rest.split_first() {
         let token = rest.strip_prefix(b"${ORIGIN}").or_else(|| {
@@ -78,26 +64,18 @@ unsafe fn expand(map: Ptr, name: Args, path: *mut u8) -> Args {
             })
         });
         let part = token.map_or(core::slice::from_ref(byte), |_| origin);
-        if part.len() >= MAX - used {
-            return name;
-        }
-        copy(part.as_ptr(), path.add(used), part.len());
+        path.get_mut(used..used + part.len())?.copy_from_slice(part);
         used += part.len();
         rest = token.unwrap_or(tail);
     }
-    path.add(used).write(0);
-    path.cast()
+    *path.get_mut(used)? = 0;
+    Some(path.as_ptr().cast())
 }
 
 // Reject only confirmed ELF mismatches before calling the real loader.
-unsafe fn wrong_arch(path: Args) -> bool {
-    let fd = linux!(257, 56, -100isize, path, 0x80800, 0, 0, 0);
-    if fd < 0 {
-        return false;
-    }
+fn wrong_arch(path: &CStr) -> bool {
     let mut elf = [0u8; 64];
-    let n = linux!(0, 63, fd, elf.as_mut_ptr(), 64, 0, 0, 0);
-    linux!(3, 57, fd, 0, 0, 0, 0, 0);
+    let n = linux::with_file(path, 0x800, |fd| linux::read(fd, &mut elf)).unwrap_or(0);
     #[cfg(target_arch = "x86_64")]
     let machine = 62;
     #[cfg(target_arch = "aarch64")]
@@ -118,36 +96,55 @@ struct Entry {
     name: Args,
     flags: u32,
 }
-unsafe fn search(map: Ptr, dirs: Dirs, buf: *mut u8, name: Args) -> Args {
-    let path = buf.add(dirs.size);
-    let count = dirs.count as usize;
-    buf.cast::<Dirs>().write(dirs);
-    if dlinfo(map, 4, buf.cast()) != 0 {
-        return name;
+unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: bool) -> Option<Args> {
+    let (info, path) = buf.split_at_mut_checked(dirs.size)?;
+    let info_len = info.len();
+    let ptr = info.as_mut_ptr();
+    if origin {
+        let dir = if bytes(*map.cast::<Args>().add(1)).is_empty() {
+            let exe = read_exe(info);
+            (exe.len() < MAX).then_some(())?;
+            exe.rsplitn(2, |&b| b == b'/').nth(1)?
+        } else {
+            (dlinfo(map, 6, ptr.cast()) == 0).then_some(())?;
+            CStr::from_bytes_until_nul(info).ok()?.to_bytes()
+        };
+        return expand(name.to_bytes(), dir, path);
     }
-    let entries = buf.cast::<Dirs>().add(1).cast::<Entry>();
-    let file = CStr::from_ptr(name).to_bytes_with_nul();
+    let count = dirs.count as usize;
+    (count <= info_len.checked_sub(size_of::<Dirs>())? / size_of::<Entry>()).then_some(())?;
+    let header = ptr.cast::<Dirs>();
+    let entries = header.add(1).cast::<Entry>();
+    header.write(dirs);
+    (dlinfo(map, 4, ptr.cast()) == 0).then_some(())?;
+    let file = name.to_bytes_with_nul();
     for entry in core::slice::from_raw_parts(entries, count) {
         let dir = bytes(entry.name);
         if entry.name.is_null() || entry.flags & 0x40 != 0 || dir.len() + file.len() >= MAX {
             continue;
         }
-        copy(dir.as_ptr(), path, dir.len());
-        path.add(dir.len()).write(b'/');
-        copy(file.as_ptr(), path.add(dir.len() + 1), file.len());
-        if linux!(269, 48, -100isize, path, 0, 0, 0, 0) == 0 && !wrong_arch(path.cast()) {
-            return path.cast();
+        let (prefix, tail) = path.split_at_mut(dir.len());
+        prefix.copy_from_slice(dir);
+        tail[0] = b'/';
+        tail[1..=file.len()].copy_from_slice(file);
+        let p = path.as_ptr();
+        if linux!(269, 48, -100isize, p, 0, 0, 0, 0) == 0 && !wrong_arch(CStr::from_ptr(p.cast())) {
+            return Some(p.cast());
         }
     }
-    name
+    None
 }
 
 unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
-    let file = bytes(name);
+    if name.is_null() {
+        return open(name, flags);
+    }
+    let filename = CStr::from_ptr(name);
+    let file = filename.to_bytes();
     let origin =
         file.windows(7).any(|w| w == b"$ORIGIN") || file.windows(9).any(|w| w == b"${ORIGIN}");
     if !origin {
-        if name.is_null() || file.contains(&b'/') || flags & NOLOAD != 0 {
+        if file.contains(&b'/') || flags & NOLOAD != 0 {
             return open(name, flags);
         }
         // Only the loader knows every alias of a loaded object, including DT_SONAME.
@@ -178,12 +175,12 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
     if mem < 0 {
         return open(name, flags);
     }
-    let buf = mem as *mut u8;
-    let path = if origin {
-        expand(map, name, buf)
-    } else {
-        search(map, dirs, buf, name)
-    };
+    let path = core::ptr::NonNull::new(mem as *mut u8)
+        .and_then(|p| {
+            let buf = core::slice::from_raw_parts_mut(p.as_ptr(), len);
+            resolve(map, dirs, buf, filename, origin)
+        })
+        .unwrap_or(name);
     let h = open(path, flags);
     linux!(11, 215, mem, len, 0, 0, 0, 0);
     h
@@ -205,14 +202,11 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     let refresh = loader_depth(1) == 0 && !name.is_null() && flags & NOLOAD == 0 && active_here();
     let mut open = NEXT.load(Acquire);
     if open.is_null() {
-        open = dlsym(usize::MAX as Ptr, c"dlopen".as_ptr());
+        open = next(c"dlopen");
         NEXT.store(open, Release);
     }
-    let h = if open.is_null() {
-        null_mut()
-    } else {
-        open_by_name(transmute::<Ptr, Open>(open), name, flags, caller)
-    };
+    let open = transmute::<Ptr, Option<Open>>(open);
+    let h = open.map_or(null_mut(), |f| open_by_name(f, name, flags, caller));
     if refresh && !h.is_null() && !PENDING.load(SeqCst) {
         update_session(LATE, null());
     }
@@ -220,24 +214,25 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     h
 }
 
-pub(super) unsafe fn resident() -> Ptr {
+pub(super) fn resident() -> Ptr {
     unsafe extern "C" fn visit(info: *const Ptr, _: usize, data: Ptr) -> i32 {
         let (own, found) = &mut *data.cast::<(Args, Ptr)>();
         let name = (*info.add(1)).cast();
-        if bytes(name).is_empty() || bytes(name) == bytes(*own) {
+        let file = bytes(name);
+        if file.is_empty() || file == bytes(*own) {
             return 0;
         }
         let h = dlopen(name, NOLOAD | 2);
         if h.is_null() {
             return 0;
         }
-        *found = dlsym(h, CONTROL);
+        *found = dlsym(h, CONTROL.as_ptr());
         dlclose(h);
         (!found.is_null() && *found != bpftime_agent_control as Ptr).into()
     }
     let mut info = [null_mut(); 4];
-    dladdr(bpftime_agent_control as Ptr, &mut info);
+    unsafe { dladdr(bpftime_agent_control as Ptr, &mut info) };
     let mut search: (Args, Ptr) = (info[0].cast(), null_mut());
-    dl_iterate_phdr(visit, (&raw mut search).cast());
+    unsafe { dl_iterate_phdr(visit, (&raw mut search).cast()) };
     search.1
 }
