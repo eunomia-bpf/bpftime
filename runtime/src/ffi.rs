@@ -1121,19 +1121,23 @@ impl RingView {
     }
     unsafe fn advance(&self, ring: &Ring) {
         let head = sys::atom64(self.head);
-        // Pair each tag publication with all earlier advances. Otherwise
-        // two producers can both miss the other's store and strand a record.
-        let mut pos = head.fetch_add(0, AcqRel);
-        let claimed = self.claims().position();
-        while pos < claimed {
-            let end = self.tag(ring.offset(pos)).load(Acquire);
-            if end <= pos
-                || end & 7 != 0
-                || head.compare_exchange(pos, end, AcqRel, Acquire).is_err()
-            {
+        loop {
+            // Order a ready tag before checking head, and each head update
+            // before checking the next tag, so the two stores cannot both be missed.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let pos = head.load(Acquire);
+            let claimed = self.claims().position();
+            let mut end = pos;
+            while end < claimed {
+                let next = self.tag(ring.offset(end)).load(Acquire);
+                if next <= end || next & 7 != 0 {
+                    break;
+                }
+                end = next;
+            }
+            if end == pos || head.compare_exchange(pos, end, AcqRel, Acquire).is_err() {
                 break;
             }
-            pos = end;
         }
     }
     pub(crate) unsafe fn claim(
@@ -1170,9 +1174,10 @@ impl RingView {
         }
         len
     }
-    // Only the consumer can skip an abandoned claim. Recheck the ready
-    // tag in case the writer finished publishing before it exited.
+    // A dying writer may have published via either the head or a ready
+    // tag. Recheck both before skipping its claim.
     unsafe fn gap(&self, ring: &Ring, pos: u64) -> Option<(u64, Option<&ringbuf::Claim>)> {
+        return_if!(self.claims().position() <= pos, None);
         let tag = self.tag(ring.offset(pos));
         let ready = || {
             let end = tag.load(Acquire);
@@ -1180,7 +1185,7 @@ impl RingView {
         };
         return_if!(ready(), Some((pos, None)));
         let (end, claim) = self.claims().gap(pos)?;
-        (!ready()).then_some((end, Some(claim)))
+        (!ready() && load64(self.head) == pos).then_some((end, Some(claim)))
     }
 }
 unsafe fn ringbuf_has_data(fd: i32) -> bool {
@@ -1219,7 +1224,15 @@ pub unsafe extern "C" fn bpftime_ring_reserve(fd: i32, size: u64, err_out: *mut 
         publish(slot.offset, (slot.padding - HEADER) as u32 | DISCARD);
     }
     publish(offset, size as u32 | BUSY);
-    r.tag(slot.offset).store(slot.end, Release);
+    let head = sys::atom64(r.head);
+    let start = claim.start.load(Ordering::Relaxed);
+    // No other writer can advance past our start until we leave a ready
+    // tag. Publish directly when there is no gap.
+    if head.load(Acquire) == start {
+        head.store(slot.end, Release);
+    } else {
+        r.tag(slot.offset).store(slot.end, Release);
+    }
     claim.release();
     r.advance(&ring);
     data.add(offset + HEADER)
