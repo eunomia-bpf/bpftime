@@ -7,12 +7,10 @@ use bpftime_perf_event::{
     bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll,
 };
 use core::{
-    mem::{transmute, zeroed},
+    mem::zeroed,
     ptr::{copy_nonoverlapping, null},
     sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering::*},
 };
-#[cfg(any(feature = "llvm-aot", feature = "verifier"))]
-mod backend;
 // Preserve negative kernel error codes at the raw dispatch boundary.
 macro_rules! or_return {
     ($result:expr) => {
@@ -68,23 +66,28 @@ fn edge(rc: i64) -> i64 {
     }
 }
 
-// Cache only successful resolutions. Calls during initialization or late
-// teardown still use the next libc definition, without touching shared state.
+// Cache only successful resolutions. This macro accepts an identifier,
+// so the generated string cannot contain an interior NUL.
 macro_rules! address {
     ($name:ident) => {{
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
         let mut p = SLOT.load(Acquire);
         if p.is_null() {
             let name = concat!(stringify!($name), "\0");
-            p = unsafe { dlsym(NEXT, name.as_ptr().cast()) };
-            if p.is_null() && stringify!($name) == "fopen" {
-                p = unsafe { dlsym(NEXT, c"fopen64".as_ptr()) };
+            // SAFETY: both names are terminated, and RTLD_NEXT is valid.
+            unsafe {
+                p = dlsym(NEXT, name.as_ptr().cast());
+                if p.is_null() && stringify!($name) == "fopen" {
+                    p = dlsym(NEXT, c"fopen64".as_ptr());
+                }
             }
             SLOT.store(p, Release);
         }
         p
     }};
 }
+#[cfg(any(feature = "llvm-aot", feature = "verifier"))]
+mod backend;
 pub(super) mod hooks;
 macro_rules! originals {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $fail:expr;)*) => {
@@ -92,12 +95,10 @@ macro_rules! originals {
             use super::*;
             pub(super) fn address() -> Ptr { address!($name) }
             pub(super) unsafe fn call($($arg: $ty),*) -> $ret {
-                let p = address();
-                if p.is_null() {
-                    posix(-ENOSYS);
-                    return $fail;
+                match symbol!(address(), ($($ty),*) -> $ret) {
+                    Some(call) => call($($arg),*),
+                    None => { posix(-ENOSYS); $fail }
                 }
-                transmute::<Ptr, unsafe extern "C" fn($($ty),*) -> $ret>(p)($($arg),*)
             }
         })*
         fn resolve_all() -> bool {
@@ -142,11 +143,9 @@ fn init() -> bool {
 /// # Safety
 /// The caller must hold the lifecycle lock for exclusive access to the startup configuration.
 pub(super) unsafe fn configure() {
-    let layout = unsafe {
-        let cfg = bpftime_config();
-        apply_config(&mut *cfg);
-        AtomicU64::from_ptr(&raw mut (*cfg).task_offsets)
-    };
+    let cfg = bpftime_config();
+    apply_config(&mut *cfg);
+    let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
     if layout.load(Acquire) >> 32 == u32::MAX as u64 {
         if let Some(offsets) = btf::task_offsets() {
             layout.store(offsets, Release);
@@ -172,7 +171,7 @@ impl Drop for Starting {
         STARTER.store(null_mut(), Release)
     }
 }
-fn active() -> bool {
+pub(super) fn active() -> bool {
     if starting() || !init() {
         return false;
     }
@@ -181,10 +180,6 @@ fn active() -> bool {
         disable()
     }
     rc == 0
-}
-#[no_mangle]
-pub(super) extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
-    -i32::from(!active())
 }
 // Temporary private storage for variable-sized kernel ABI buffers. Never
 // re-enter the interposed mmap or munmap through these calls.

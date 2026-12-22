@@ -16,17 +16,15 @@ unsafe fn stream(file: Ptr, expected: &[u8]) {
 }
 fn update(fd: i32, key: u32, value: u64) {
     unsafe {
-        let k = (&raw const key).cast_mut().cast();
-        assert_eq!(
-            bpftime_map_update_elem(fd, k, (&raw const value).cast_mut().cast(), 0),
-            0
-        );
+        let k = (&raw const key).cast();
+        let v = (&raw const value).cast();
+        assert_eq!(bpftime_map_update_elem(fd, k, v, 0), 0);
         assert_eq!(lookup(fd, key), value);
     }
 }
 unsafe fn lookup(fd: i32, key: u32) -> u64 {
     assert!(is_map(fd));
-    let p = bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast_mut().cast(), true);
+    let p = bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast(), true);
     assert!(!p.is_null());
     p.cast::<u64>().read_unaligned()
 }
@@ -175,13 +173,7 @@ fn mappings() {
 fn redirected(path: &CStr) -> Option<String> {
     let mut out = [0; 4096];
     utils::redirect(path, false, &mut out)?;
-    Some(
-        CStr::from_bytes_until_nul(&out)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string(),
-    )
+    Some(cstr(&out).unwrap().to_str().unwrap().to_string())
 }
 unsafe fn open_at(path: &CStr) -> File {
     let fd = call(
@@ -274,15 +266,7 @@ fn tracefs_event_lists() {
                 assert_eq!(file.read(&mut [0]).unwrap(), 0);
                 assert_eq!(fcntl(file.as_raw_fd(), 1), 1);
                 stream(hooks::bpftime_fopen(name.as_ptr(), c"re".as_ptr()), b"");
-                let native = raw(
-                    OPENAT,
-                    AT_FDCWD,
-                    name.as_ptr() as i64,
-                    (CLOEXEC | 1).into(),
-                    0,
-                    0,
-                    0,
-                );
+                let native = io(Io::Open(&name, (CLOEXEC | 1).into(), 0));
                 let fd = hooks::open_file(None, name.as_ptr(), CLOEXEC | 1, 0);
                 if native < 0 {
                     fail(posix(fd), -native as i32)
@@ -385,7 +369,6 @@ fn tracepoint_ids() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
-        type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
         unsafe extern "C" fn count(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
             *p.cast::<i32>() += 1;
             0
@@ -411,7 +394,7 @@ fn tracepoint_ids() {
         bpftime_ctx_destroy(ctx);
     }
 
-    let parse = |s: &str, out: *mut Probe| unsafe { bpftime_trace_parse(s, out.as_mut()) };
+    let parse = bpftime_trace_parse;
     let base = 0x40000000;
     let read = base + 2 * (READ as i32 + 1);
     let start = std::sync::Barrier::new(16);
@@ -419,14 +402,14 @@ fn tracepoint_ids() {
         for _ in 0..16 {
             s.spawn(|| {
                 start.wait();
-                assert_eq!(parse("syscalls/sys_enter_read", null_mut()), read);
+                assert_eq!(parse("syscalls/sys_enter_read", None), read);
             });
         }
     });
     for (id, nr) in [(base, -1), (read, READ as i32)] {
         for exit in [0, 1] {
             let mut probe = Probe::default();
-            assert_eq!(parse(&(id + exit).to_string(), &mut probe), 0);
+            assert_eq!(parse(&(id + exit).to_string(), Some(&mut probe)), 0);
             assert_eq!((probe.nr, probe.enter), (nr, exit == 0));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if nr >= 0 {
@@ -441,7 +424,7 @@ fn tracepoint_ids() {
         "2147483648",
         "999999999999999999999999999999",
     ] {
-        assert_eq!(parse(bad, &mut Probe::default()), -EINVAL)
+        assert_eq!(parse(bad, Some(&mut Probe::default())), -EINVAL)
     }
     let id = |root: &str, event: &str| {
         let path = CString::new(format!("/sys/kernel/{root}tracing/events/{event}/id")).unwrap();
@@ -464,7 +447,7 @@ fn tracepoint_ids() {
         "sched/sched_process_exit",
         "syscalls/sys_enter_nonexistent_bpftime",
     ] {
-        let mut expected = parse(event, null_mut());
+        let mut expected = parse(event, None);
         if expected == 0 {
             let path = format!("/sys/kernel/tracing/events/{event}/id");
             expected = 1024
@@ -488,7 +471,6 @@ fn tracepoint_ids() {
 
 #[test]
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
-    type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     extern "C" fn success(
         _: i64,
