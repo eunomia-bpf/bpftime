@@ -12,7 +12,10 @@ pub use inline_hook::{bpftime_inline_hook_reclaim_quiescent as reclaim_quiescent
 const ALLOW_SELF: bool = true;
 include!("../../common/resolver.rs");
 
-fn find(module: &CStr, sym: Option<&CStr>) -> usize {
+// An unqualified symbol searches every image. An empty module names the executable.
+#[forbid(unsafe_code)]
+fn find(module: Option<&CStr>, sym: Option<&CStr>) -> usize {
+    let module = module.map_or(c"", |m| if m.is_empty() { c"/proc/self/exe" } else { m });
     let mut pc = 0;
     maps::image(module, |path, base| {
         pc = sym.map_or(base, |name| symbol(path, base, name).unwrap_or(0));
@@ -21,22 +24,12 @@ fn find(module: &CStr, sym: Option<&CStr>) -> usize {
     pc
 }
 
-fn module_path(name: &CStr) -> &CStr {
-    if name.is_empty() {
-        c"/proc/self/exe"
-    } else {
-        name
-    }
-}
-
+#[forbid(unsafe_code)]
 fn lookup(name: &CStr, sym: bool) -> usize {
-    if sym {
-        find(c"", Some(name))
-    } else {
-        find(module_path(name), None)
-    }
+    find((!sym).then_some(name), sym.then_some(name))
 }
 
+#[forbid(unsafe_code)]
 fn symbolic(module: &CStr, key: &CStr) -> Option<usize> {
-    Some(find(module_path(module), Some(key)))
+    Some(find(Some(module), Some(key)))
 }
