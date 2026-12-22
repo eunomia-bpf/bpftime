@@ -29,10 +29,29 @@ and clone repos from the GitHub. Make sure you have Network access.
 Run the experiments needs you have a Linux kernel with eBPF support, at lease 4 cores,
 and 16GB memory on x86_64 architecture.
 
-### Basic Usage
+### Build the native benchmarks
 
-Check out the [bpftime usage documentation](https://eunomia.dev/bpftime/documents/usage/)
-for basic usage instructions. For the detail usage, please refer to each experiment directory.
+Run `make -C benchmark` from the repository root on Linux with the submodules
+initialized. Pass `BPFTIME_BUILD_DIR=/absolute/path/to/build` to reuse an
+existing runtime build. Missing archives are built from the workspace sources.
+The trap executable links and registers the trap backend directly. The default
+project build leaves benchmarks out.
+
+```sh
+make -C benchmark
+build/benchmark/lpm-trie-bench/lpm-trie-bench
+build/benchmark/shm-handler-name-bench/shm-handler-name-bench
+build/benchmark/stackid-bench/stackid-bench 1000
+build/benchmark/trap-uprobe/trap-uprobe-bench 1000 2
+benchmark/syscall/victim
+benchmark/fuse/filebench open .
+benchmark/test 1 1000
+```
+
+The stack benchmark times eBPF helpers 27 and 67 through cooperative events
+with native stack unwinding. The trap benchmark calls the probed function
+directly. Both use the public `bpftime_shm.h` interface. The uprobe driver
+also runs the embedded program benchmark against the workload's BPF objects.
 
 ### Run All Experiments
 
@@ -54,7 +73,7 @@ make run-all-benchmark # run all benchmarks
 
 See the makefile for the details of the commands.
 
-You can also check the CI for how we build the experiments and run them in [.github/workflows/build-benchmarks.yml](https://github.com/eunomia-bpf/bpftime/tree/master/.github/workflows/benchmarks.yml).
+You can also check the CI for how we build the experiments and run them in [.github/workflows/benchmarks.yml](https://github.com/eunomia-bpf/bpftime/tree/master/.github/workflows/benchmarks.yml).
 
 ## Experiments Overview
 

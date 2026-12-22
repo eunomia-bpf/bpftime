@@ -54,8 +54,6 @@ Before building and running the benchmark, make sure you have the following inst
 > cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1 -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
 > cmake --build build --config RelWithDebInfo -j
 > ```
->
-> [`iouring_ext_helpers.cpp`](iouring_ext_helpers.cpp) keeps the helper code for reference only; no build compiles it.
 
 ### Building Redis
 

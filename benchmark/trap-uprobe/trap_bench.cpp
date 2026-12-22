@@ -1,180 +1,142 @@
-// Trap backend microbenchmark
-//
-// Measures per-hit latency of uprobe, uretprobe, and uprobe+uretprobe
-// through the trap_attach_impl API.  Runs natively on riscv64 and under
-// qemu-user for cross-compiled builds.
-#include <trap_uprobe_attach_impl.hpp>
-#include <cstdint>
+// SPDX-License-Identifier: MIT
+#include "bpftime_shm.h"
+#include <linux/bpf.h>
+#include <chrono>
 #include <cstdio>
-#include <cstring>
-#include <pthread.h>
-#include <time.h>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
-#if defined(__GNUC__) && !defined(__clang__)
-#define BENCH_TARGET __attribute__((noinline, noclone, used))
-#else
-#define BENCH_TARGET __attribute__((noinline, used))
-#endif
+extern "C" int bpftime_trap_uprobe_register(bpftime_attach_ctx *ctx);
 
-using namespace bpftime::attach::trap;
-using namespace bpftime::attach;
-
-static uprobe_callback make_noop()
+__attribute__((noinline)) static uint64_t target(const char *a, int b, uint64_t c)
 {
-	return [](const bpftime::pt_regs &) {};
-}
-
-// -----------------------------------------------------------------
-// Target functions — one per benchmark so attaches don't interfere.
-// -----------------------------------------------------------------
-extern "C" BENCH_TARGET uint64_t __trap_bench_baseline(char *a, int b,
-						       uint64_t c)
-{
-	asm("");
-	return a[b] + c;
-}
-extern "C" BENCH_TARGET uint64_t __trap_bench_uprobe(char *a, int b,
-						     uint64_t c)
-{
-	asm("");
-	return a[b] + c;
-}
-extern "C" BENCH_TARGET uint64_t __trap_bench_uretprobe(char *a, int b,
-							uint64_t c)
-{
-	asm("");
-	return a[b] + c;
-}
-extern "C" BENCH_TARGET uint64_t __trap_bench_both(char *a, int b,
-						   uint64_t c)
-{
-	asm("");
+	asm volatile("nop" : "+r"(c) : : "memory");
 	return a[b] + c;
 }
 
-// -----------------------------------------------------------------
-// Timing helpers
-// -----------------------------------------------------------------
-using bench_fn_t = uint64_t (*)(char *, int, uint64_t);
-
-static double measure_ns_per_call(bench_fn_t fn, int iter)
+static double measure(int count)
 {
-	char buf[20] = "hello world";
-	struct timespec t0, t1;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	for (int i = 0; i < iter; i++)
-		fn(buf, i % 4, i);
-	clock_gettime(CLOCK_MONOTONIC, &t1);
-	double elapsed = (t1.tv_sec - t0.tv_sec) * 1e9 +
-			 (t1.tv_nsec - t0.tv_nsec);
-	return elapsed / iter;
+	auto start = std::chrono::steady_clock::now();
+	for (int i = 0; i < count; ++i) {
+		auto result = target("hello", i % 4, i);
+		asm volatile("" : : "r"(result));
+	}
+	auto elapsed = std::chrono::steady_clock::now() - start;
+	return std::chrono::duration<double, std::nano>(elapsed).count() / count;
 }
 
-// -----------------------------------------------------------------
-// Multi-thread benchmark state
-// -----------------------------------------------------------------
-struct thread_ctx {
-	bench_fn_t fn;
-	int iter;
-	int id;
-	double ns_per_call;
+static void report(const char *name, int count)
+{
+	std::printf("Benchmarking %s in thread 1\n"
+		    "Average time usage %lf ns, iter %d times\n\n",
+		    name, measure(count), count);
+}
+
+struct probes {
+	bpftime_attach_ctx *ctx = nullptr;
+	std::vector<int> fds;
+
+	int keep(int fd)
+	{
+		if (fd >= 0)
+			fds.push_back(fd);
+		return fd;
+	}
+
+	bool attach(uintptr_t offset, bool entry, bool ret)
+	{
+		const bpf_insn code[] = {
+			{ BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0 },
+			{ BPF_JMP | BPF_EXIT },
+		};
+		int prog = keep(bpftime_progs_create(-1,
+			reinterpret_cast<const ebpf_inst *>(code), std::size(code),
+			"noop", BPF_PROG_TYPE_KPROBE));
+		if (prog < 0)
+			return false;
+		for (bool returning : { false, true }) {
+			if (!(returning ? ret : entry))
+				continue;
+			int event = keep(bpftime_uprobe_create(-1, getpid(),
+				"/proc/self/exe", offset, returning, 0));
+			if (event < 0)
+				return false;
+			bpf_link_create_args args{};
+			args.prog_fd = prog;
+			args.target_fd = event;
+			args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
+			if (keep(bpftime_link_create(-1, &args)) < 0)
+				return false;
+		}
+		ctx = bpftime_attach_ctx_create();
+		if (!ctx || bpftime_trap_uprobe_register(ctx) < 0)
+			return false;
+		int failed = 0;
+		return !bpftime_attach_ctx_init_from_handlers(ctx, &failed) &&
+		       failed == 0;
+	}
+
+	~probes()
+	{
+		bpftime_ctx_destroy(ctx);
+		for (auto it = fds.rbegin(); it != fds.rend(); ++it) {
+			bpftime_close(*it);
+			close(*it);
+		}
+	}
 };
 
-static void *thread_entry(void *arg)
+static bool run(int count, int threads)
 {
-	auto *ctx = (thread_ctx *)arg;
-	trap_attach_impl::prepare_thread();
-	ctx->ns_per_call = measure_ns_per_call(ctx->fn, ctx->iter);
-	return nullptr;
+	Dl_info info{};
+	if (!dladdr(reinterpret_cast<void *>(target), &info))
+		return false;
+	auto offset = reinterpret_cast<uintptr_t>(target) -
+		      reinterpret_cast<uintptr_t>(info.dli_fbase);
+	auto *site = reinterpret_cast<const volatile unsigned char *>(target);
+	const auto original = *site;
+	report("baseline", count);
+	for (int mode : { 1, 2, 3 }) {
+		probes active;
+		if (*site != original || !active.attach(offset, mode & 1, mode & 2) ||
+		    *site == original || target("hello", 0, 1) != 'h' + 1)
+			return false;
+		report(mode == 1 ? "__trap_bench_uprobe" :
+		       mode == 2 ? "__trap_bench_uretprobe" :
+				   "__trap_bench_uprobe_uretprobe", count);
+		if (mode == 3 && threads > 1) {
+			std::vector<std::thread> workers;
+			for (int i = 1; i <= threads; ++i)
+				workers.emplace_back([=] {
+					std::printf("Thread %d: Average time usage %lf ns, iter %d times\n",
+						    i, measure(count), count);
+				});
+			for (auto &worker : workers)
+				worker.join();
+		}
+	}
+	return *site == original;
 }
 
-// -----------------------------------------------------------------
-// main
-// -----------------------------------------------------------------
 int main(int argc, char **argv)
 {
-	int iter = 100000;
-	int nthreads = 1;
-	if (argc > 1)
-		iter = atoi(argv[1]);
-	if (argc > 2)
-		nthreads = atoi(argv[2]);
-
-	trap_attach_impl man;
-
-	// --- baseline (no probe) ---
-	double baseline = measure_ns_per_call(__trap_bench_baseline, iter);
-	printf("Benchmarking baseline (no probe) in thread 1\n");
-	printf("Average time usage %lf ns, iter %d times\n\n", baseline, iter);
-
-	// --- uprobe only ---
-	int uid = man.create_uprobe_at((void *)__trap_bench_uprobe,
-				       make_noop());
-	if (uid < 0) {
-		fprintf(stderr, "create_uprobe_at failed: %d\n", uid);
+	int count = argc > 1 ? std::atoi(argv[1]) : 100000;
+	int threads = argc > 2 ? std::atoi(argv[2]) : 1;
+	char name[64];
+	std::snprintf(name, sizeof(name), "bpftime-trap-%d", getpid());
+	if (count <= 0 || threads <= 0 || setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1))
 		return 1;
-	}
-	double uprobe_ns = measure_ns_per_call(__trap_bench_uprobe, iter);
-	printf("Benchmarking __trap_bench_uprobe in thread 1\n");
-	printf("Average time usage %lf ns, iter %d times\n\n", uprobe_ns,
-	       iter);
-
-	// --- uretprobe only ---
-	int rid = man.create_uretprobe_at((void *)__trap_bench_uretprobe,
-					  make_noop());
-	if (rid < 0) {
-		fprintf(stderr, "create_uretprobe_at failed: %d\n", rid);
+	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
+	if (!bpftime_global_shm_is_initialized())
 		return 1;
-	}
-	double uretprobe_ns =
-		measure_ns_per_call(__trap_bench_uretprobe, iter);
-	printf("Benchmarking __trap_bench_uretprobe in thread 1\n");
-	printf("Average time usage %lf ns, iter %d times\n\n", uretprobe_ns,
-	       iter);
-
-	// --- uprobe + uretprobe ---
-	int bid1 = man.create_uprobe_at((void *)__trap_bench_both,
-					make_noop());
-	int bid2 = man.create_uretprobe_at((void *)__trap_bench_both,
-					   make_noop());
-	if (bid1 < 0 || bid2 < 0) {
-		fprintf(stderr, "create uprobe+uretprobe failed\n");
-		return 1;
-	}
-	double both_ns = measure_ns_per_call(__trap_bench_both, iter);
-	printf("Benchmarking __trap_bench_uprobe_uretprobe in thread 1\n");
-	printf("Average time usage %lf ns, iter %d times\n\n", both_ns, iter);
-
-	// --- multi-thread (uprobe + uretprobe on __trap_bench_both) ---
-	if (nthreads > 1) {
-		printf("--- Multi-thread: %d threads, uprobe+uretprobe ---\n\n",
-		       nthreads);
-		pthread_t threads[nthreads];
-		thread_ctx ctxs[nthreads];
-		for (int i = 0; i < nthreads; i++) {
-			ctxs[i] = { __trap_bench_both, iter, i + 1, 0.0 };
-			pthread_create(&threads[i], nullptr, thread_entry,
-				       &ctxs[i]);
-		}
-		for (int i = 0; i < nthreads; i++) {
-			pthread_join(threads[i], nullptr);
-			printf("Thread %d: Average time usage %lf ns, iter %d times\n",
-			       ctxs[i].id, ctxs[i].ns_per_call, iter);
-		}
-		printf("\n");
-	}
-
-	// --- summary ---
-	printf("=== Summary (ns/call) ===\n");
-	printf("%-30s %12.2f\n", "Baseline (no probe)", baseline);
-	printf("%-30s %12.2f\n", "Uprobe only", uprobe_ns);
-	printf("%-30s %12.2f\n", "Uretprobe only", uretprobe_ns);
-	printf("%-30s %12.2f\n", "Uprobe + Uretprobe", both_ns);
-	printf("%-30s %12.2f\n", "Uprobe overhead",
-	       uprobe_ns - baseline);
-	printf("%-30s %12.2f\n", "Uretprobe overhead",
-	       uretprobe_ns - baseline);
-	printf("%-30s %12.2f\n", "Both overhead", both_ns - baseline);
-
-	return 0;
+	bpftime_config()->jit_enabled = true;
+	bool ok = run(count, threads);
+	bpftime_destroy_global_shm();
+	bpftime_remove_global_shm();
+	if (!ok)
+		std::fprintf(stderr, "Cannot verify trap attachment or removal\n");
+	return ok ? 0 : 1;
 }

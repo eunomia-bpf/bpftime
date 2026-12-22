@@ -1,287 +1,121 @@
-// Real-helper benchmark for bpf_get_stackid / bpf_get_stack on bpftime.
-//
-// It drives the public, ABI-stable bpftime_get_stackid()/bpftime_get_stack()
-// helpers from inside a REAL Frida uprobe callback, so every timed call runs
-// the full production path:
-//   frida GumBacktracer generate_stack() walk  ->
-//   stack_walk_data populated on the stack     ->
-//   stack-trace map fill_stack_trace() update.
-//
-// Two phases, each reported for master vs. this head on the same machine:
-//   1. single-thread: warmup excluded, precise ns/op of each helper plus the
-//      host-heap operator new count inside the timed region;
-//   2. multi-thread: 4 threads fire the uprobe concurrently (each firing does
-//      one get_stackid and one get_stack), reporting contended ns/op. This is
-//      the malloc-arena context the deadlock happened in.
-//
-// A global operator new/delete override counts host-heap allocations. On
-// master the helper allocates std::vector per call; the fix replaces it with
-// the stack-resident stack_walk_data (zero allocations).
-//
-// Built by the `stackid-bench` CMake target (BPFTIME_ENABLE_FRIDA=ON, the
-// default). Run the resulting binary; it prints RESULT lines.
-
+// SPDX-License-Identifier: MIT
 #include "bpftime_shm.h"
-#include "frida_uprobe_attach_impl.hpp"
-#include "base_attach_impl.hpp"
-
-#include "linux/bpf.h"
-
-#include <array>
-#include <atomic>
+#include "../event.h"
+#include <linux/bpf.h>
 #include <chrono>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <memory>
-#include <new>
-#include <string_view>
+#include <execinfo.h>
+#include <iterator>
 #include <thread>
-#include <vector>
 
-using namespace bpftime;
-
-// ---- host heap allocation counting -------------------------------------
-static std::atomic<unsigned long> g_new_calls{ 0 };
-
-void *operator new(std::size_t n)
+static int walk(void *, uint64_t *frames, size_t capacity)
 {
-	g_new_calls.fetch_add(1, std::memory_order_relaxed);
-	if (void *p = std::malloc(n))
-		return p;
-	throw std::bad_alloc();
-}
-void *operator new[](std::size_t n)
-{
-	g_new_calls.fetch_add(1, std::memory_order_relaxed);
-	if (void *p = std::malloc(n))
-		return p;
-	throw std::bad_alloc();
-}
-void operator delete(void *p) noexcept
-{
-	std::free(p);
-}
-void operator delete[](void *p) noexcept
-{
-	std::free(p);
-}
-void operator delete(void *p, std::size_t) noexcept
-{
-	std::free(p);
-}
-void operator delete[](void *p, std::size_t) noexcept
-{
-	std::free(p);
+	return backtrace(reinterpret_cast<void **>(frames), capacity);
 }
 
-// ---- real Frida attach context, overriding the weak mock in bpf_helper ---
-static attach::frida_attach_impl *g_frida = nullptr;
+static constexpr uint32_t entries = 4096;
 
-
-
-
-// ---- deep noinline call chain so Gum walks several real frames ----------
-extern "C" __attribute__((noinline)) uint64_t bench_leaf(uint64_t x)
+static bool measure(const char *name, const bench_event &src, int count,
+		    bool stack_id)
 {
-	asm("");
-	return x + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f11(uint64_t x)
-{
-	asm("");
-	return bench_leaf(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f10(uint64_t x)
-{
-	asm("");
-	return bench_f11(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f9(uint64_t x)
-{
-	asm("");
-	return bench_f10(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f8(uint64_t x)
-{
-	asm("");
-	return bench_f9(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f7(uint64_t x)
-{
-	asm("");
-	return bench_f8(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_f6(uint64_t x)
-{
-	asm("");
-	return bench_f7(x) + 1;
-}
-extern "C" __attribute__((noinline)) uint64_t bench_root(uint64_t x)
-{
-	asm("");
-	return bench_f6(x) + 1;
-}
-
-static constexpr int ST_ITERATIONS = 200000;
-static constexpr int MT_THREADS = 4;
-static constexpr int MT_PER_THREAD = 50000;
-static constexpr int SKIP = 2;
-
-static int g_map_fd = -1;
-static std::atomic<unsigned long> g_sink{ 0 };
-static std::atomic<unsigned long> g_mt_fires{ 0 };
-static std::atomic<bool> g_mt_mode{ false };
-static std::atomic<unsigned long> g_frames_seen{ 0 };
-
-static void run_single_thread_phase()
-{
-	std::array<uint64_t, 127> stack_buf{};
-
-	// Warm up: first call can run one-time cold setup; exclude it.
-	int64_t warm = bpftime_get_stackid(0, (uint64_t)g_map_fd,
-					   BPF_F_USER_STACK, 0, 0);
-	g_sink.fetch_add((unsigned long)(warm < 0 ? 0 : warm),
-			 std::memory_order_relaxed);
-
-	// ---- bpf_get_stackid: real Gum walk + map update, timed ----
-	const unsigned long new0 = g_new_calls.load(std::memory_order_relaxed);
-	auto t0 = std::chrono::steady_clock::now();
-	for (int i = 0; i < ST_ITERATIONS; ++i) {
-		int64_t sid = bpftime_get_stackid(
-			0, (uint64_t)g_map_fd, BPF_F_USER_STACK | SKIP, 0, 0);
-		g_sink.fetch_add((unsigned long)(sid < 0 ? 0 : sid),
-				 std::memory_order_relaxed);
+	const auto start = std::chrono::steady_clock::now();
+	uint64_t result = 0;
+	for (int i = 0; i < count; ++i) {
+		if (src.run(src.data, nullptr, 0, &result) ||
+		    (stack_id ? result >= entries : result == 0 || result > 256))
+			return false;
 	}
-	auto t1 = std::chrono::steady_clock::now();
-	const unsigned long new1 = g_new_calls.load(std::memory_order_relaxed);
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	std::printf("RESULT %s %.2f ns/op %s=%llu\n", name,
+		    std::chrono::duration<double, std::nano>(elapsed).count() / count,
+		    stack_id ? "stack_id" : "frames",
+		    (unsigned long long)(stack_id ? result : result / sizeof(uint64_t)));
+	return true;
+}
 
-	// ---- bpf_get_stack: real Gum walk + frame copy, timed ----
-	int64_t copied = bpftime_get_stack(
-		0, (uint64_t)stack_buf.data(),
-		stack_buf.size() * sizeof(uint64_t), BPF_F_USER_STACK, 0);
-	if (copied > 0)
-		g_frames_seen.store((unsigned long)copied / sizeof(uint64_t),
-				    std::memory_order_relaxed);
-
-	const unsigned long new2 = g_new_calls.load(std::memory_order_relaxed);
-	auto t2 = std::chrono::steady_clock::now();
-	for (int i = 0; i < ST_ITERATIONS; ++i) {
-		int64_t n = bpftime_get_stack(
-			0, (uint64_t)stack_buf.data(),
-			stack_buf.size() * sizeof(uint64_t),
-			BPF_F_USER_STACK | SKIP, 0);
-		g_sink.fetch_add((unsigned long)(n < 0 ? 0 : n),
-				 std::memory_order_relaxed);
-	}
-	auto t3 = std::chrono::steady_clock::now();
-	const unsigned long new3 = g_new_calls.load(std::memory_order_relaxed);
-
-	auto ns = [](auto a, auto b) {
-		return std::chrono::duration_cast<std::chrono::nanoseconds>(b - a)
-			.count();
+static bool run(int map, int count)
+{
+	const bpf_insn id_code[] = {
+		{ BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, map },
+		{},
+		{ BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, BPF_F_USER_STACK },
+		{ BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_stackid },
+		{ BPF_JMP | BPF_EXIT },
 	};
-	std::printf("RESULT ST get_stackid: %.2f ns/op  heap_new=%lu (over %d)\n",
-		    (double)ns(t0, t1) / ST_ITERATIONS, new1 - new0,
-		    ST_ITERATIONS);
-	std::printf("RESULT ST get_stack:   %.2f ns/op  heap_new=%lu (over %d)\n",
-		    (double)ns(t2, t3) / ST_ITERATIONS, new3 - new2,
-		    ST_ITERATIONS);
-	std::printf("RESULT frames_per_walk=%lu\n",
-		    g_frames_seen.load(std::memory_order_relaxed));
+	const bpf_insn stack_code[] = {
+		{ BPF_ALU64 | BPF_MOV | BPF_X, 2, 10 },
+		{ BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -256 },
+		{ BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 256 },
+		{ BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, BPF_F_USER_STACK },
+		{ BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_stack },
+		{ BPF_JMP | BPF_EXIT },
+	};
+	bench_event id{ nullptr, nullptr, -1, -1, -1 }, stack = id;
+	auto *ctx = bpftime_attach_ctx_create();
+	if (!ctx)
+		return false;
+	int failed = 0;
+	bool ok = bench_load(ctx, &id, 2001, "stack_id",
+			     reinterpret_cast<const ebpf_inst *>(id_code),
+			     std::size(id_code), walk) &&
+		  bench_load(ctx, &stack, 2002, "stack",
+			     reinterpret_cast<const ebpf_inst *>(stack_code),
+			     std::size(stack_code), walk) &&
+		  !bpftime_attach_ctx_init_from_handlers(ctx, &failed) &&
+		  !failed && id.run && stack.run;
+	uint64_t key = 0, bytes = 0;
+	ok = ok && !id.run(id.data, nullptr, 0, &key) &&
+	     key < entries && bpftime_map_lookup_elem(map, &key) &&
+	     !stack.run(stack.data, nullptr, 0, &bytes) && bytes > 0 && bytes <= 256 &&
+	     measure("get_stackid", id, count, true) &&
+	     measure("get_stack", stack, count, false);
+	if (ok) {
+		std::thread threads[4];
+		bool passed[4] = {};
+		for (int i = 0; i < 4; ++i)
+			threads[i] = std::thread([&, i] {
+				passed[i] = measure("MT get_stackid", id, count, true) &&
+					    measure("MT get_stack", stack, count, false);
+			});
+		for (auto &t : threads)
+			t.join();
+		for (bool result : passed)
+			ok &= result;
+	}
+	// Action 3 detaches one link before its event goes out of scope.
+	if (id.run && bpftime_ctx_run(ctx, 3, id.link))
+		ok = false;
+	if (stack.run && bpftime_ctx_run(ctx, 3, stack.link))
+		ok = false;
+	bpftime_ctx_destroy(ctx);
+	bench_close(&stack);
+	bench_close(&id);
+	return ok;
 }
 
-static void on_leaf(const pt_regs &)
+int main(int argc, char **argv)
 {
-	if (!g_mt_mode.load(std::memory_order_relaxed)) {
-		// The first, single-threaded firing runs the detailed phase
-		// exactly once.
-		static bool done = false;
-		if (!done) {
-			done = true;
-			run_single_thread_phase();
-		}
-		return;
-	}
-
-	// Multi-thread phase: one real helper call of each kind per firing.
-	thread_local std::array<uint64_t, 127> tls_buf{};
-	int64_t sid = bpftime_get_stackid(0, (uint64_t)g_map_fd,
-					  BPF_F_USER_STACK, 0, 0);
-	int64_t n = bpftime_get_stack(0, (uint64_t)tls_buf.data(),
-				      tls_buf.size() * sizeof(uint64_t),
-				      BPF_F_USER_STACK, 0);
-	g_sink.fetch_add((unsigned long)(sid < 0 ? 0 : sid) +
-				 (unsigned long)(n < 0 ? 0 : n),
-			 std::memory_order_relaxed);
-	g_mt_fires.fetch_add(1, std::memory_order_relaxed);
-}
-
-int main()
-{
-	const std::string shm_name =
-		"bpftime_bench_stackid_" + std::to_string(getpid());
-	setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1);
-	bpftime_destroy_global_shm();
-	bpftime_initialize_global_shm(
-		shm_open_type::SHM_REMOVE_AND_CREATE);
-
-	bpf_map_attr attr{};
-	attr.type = static_cast<int>(bpf_map_type::BPF_MAP_TYPE_STACK_TRACE);
-	attr.key_size = sizeof(uint32_t);
-	attr.value_size = 127 * sizeof(uint64_t);
-	attr.max_ents = 1024;
-	g_map_fd = bpftime_maps_create(-1, "bench_stack_trace", attr);
-	if (g_map_fd < 0) {
-		std::fprintf(stderr, "map creation failed: %d\n", g_map_fd);
+	int count = argc > 1 ? std::atoi(argv[1]) : 50000;
+	char name[64];
+	std::snprintf(name, sizeof(name), "bpftime-stack-%d", getpid());
+	if (count <= 0 || setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1))
 		return 1;
-	}
-
-	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx(bpftime_attach_ctx_create(),bpftime_ctx_destroy);bpftime_config()->enable_frida_fuzzy_backtracer=true;g_frida=static_cast<attach::frida_attach_impl *>(attach::backend<attach::frida_attach_impl,attach::attach_private_data,attach::ATTACH_UPROBE>(ctx.get()));
-	if (g_frida->create_uprobe_at((void *)&bench_leaf, on_leaf) < 0) {
-		std::fprintf(stderr, "create_uprobe_at failed\n");
+	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
+	if (!bpftime_global_shm_is_initialized())
 		return 1;
+	bpftime_config()->enable_kernel_helper_group = true;
+	int map = bpftime_maps_create(-1, "stacks",
+		{ .type = BPF_MAP_TYPE_STACK_TRACE, .key_size = 4,
+		  .value_size = 127 * sizeof(uint64_t), .max_ents = entries });
+	bool ok = map >= 0 && run(map, count);
+	if (map >= 0) {
+		bpftime_close(map);
+		close(map);
 	}
-
-	// Phase 1: one firing on the main thread runs the detailed timing.
-	volatile uint64_t r = bench_root(41);
-	(void)r;
-
-	// Phase 2: concurrent firings from several threads.
-	g_mt_mode.store(true, std::memory_order_relaxed);
-	const unsigned long new_before =
-		g_new_calls.load(std::memory_order_relaxed);
-	auto t0 = std::chrono::steady_clock::now();
-	std::vector<std::thread> workers;
-	for (int t = 0; t < MT_THREADS; ++t) {
-		workers.emplace_back([] {
-			volatile uint64_t acc = 0;
-			for (int i = 0; i < MT_PER_THREAD; ++i)
-				acc += bench_root((uint64_t)i);
-			g_sink.fetch_add((unsigned long)acc,
-					 std::memory_order_relaxed);
-		});
-	}
-	for (auto &th : workers)
-		th.join();
-	auto t1 = std::chrono::steady_clock::now();
-	const unsigned long new_after =
-		g_new_calls.load(std::memory_order_relaxed);
-
-	const unsigned long fires = g_mt_fires.load(std::memory_order_relaxed);
-	const double wall_ns =
-		(double)std::chrono::duration_cast<std::chrono::nanoseconds>(
-			t1 - t0)
-			.count();
-	std::printf("RESULT MT %d threads %lu fires: %.2f ns/op  heap_new=%lu\n",
-		    MT_THREADS, fires,
-		    fires ? wall_ns / (double)fires : 0.0,
-		    new_after - new_before);
-	std::printf("RESULT sink=%lu\n", g_sink.load(std::memory_order_relaxed));
-
-	bpftime_close(g_map_fd);
 	bpftime_destroy_global_shm();
 	bpftime_remove_global_shm();
-	return 0;
+	if (!ok)
+		std::fprintf(stderr, "Stack helper benchmark failed\n");
+	return ok ? 0 : 1;
 }

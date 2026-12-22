@@ -3,13 +3,13 @@
  * Copyright (c) 2026, bpftime contributors
  * All rights reserved.
  */
-#include <bpftime_runtime_rs.h>
 #include "bpftime_shm.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <string>
@@ -17,18 +17,7 @@
 #include <unistd.h>
 #include <vector>
 
-
-
-namespace
-{
-struct shm_guard {
-	std::string name;
-	~shm_guard()
-	{
-		bpftime_rs_shm_remove(name.c_str());
-	}
-};
-
+namespace {
 struct stats {
 	int samples = 0;
 	double mean_ns = 0.0;
@@ -69,8 +58,6 @@ static inline void put_be64(uint8_t *dst, uint64_t v)
 	put_be32(dst, static_cast<uint32_t>(v >> 32));
 	put_be32(dst + 4, static_cast<uint32_t>(v & 0xffffffffu));
 }
-// Benchmark forwards: writers take the recovering lock, lookups run lock-free
-// straight through the Rust C ABI.
 template <size_t DataBytes>
 void populate_and_bench(const char *label, uint32_t num_prefixes,
 			uint32_t num_threads, uint32_t lookups_per_thread,
@@ -79,16 +66,23 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	const std::string shm_name =
 		"bpftime_lpm_bench_" + std::string(label) + "_" +
 		std::to_string(getpid());
-	bpftime_rs_shm_remove(shm_name.c_str());
-	shm_guard guard{ shm_name };
+	if (setenv("BPFTIME_GLOBAL_SHM_NAME", shm_name.c_str(), 1))
+		std::exit(1);
+	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
+	if (!bpftime_global_shm_is_initialized())
+		std::exit(1);
 
-	const uint32_t max_entries = num_prefixes + 512;
-	setenv("BPFTIME_GLOBAL_SHM_NAME",shm_name.c_str(),1);
-    bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-    constexpr uint32_t VAL_SIZE=16;
-    int trie=bpftime_maps_create(7,"lpm",{.type=11,.key_size=sizeof(fixed_key<DataBytes>),.value_size=VAL_SIZE,.max_ents=max_entries,.flags=1});
-    if(trie<0)std::abort();
-    
+	constexpr uint32_t VAL_SIZE = 16;
+	int trie = bpftime_maps_create(7, "lpm",
+		{ .type = 11, .key_size = sizeof(fixed_key<DataBytes>),
+		  .value_size = VAL_SIZE, .max_ents = num_prefixes + 512,
+		  .flags = 1 });
+	if (trie < 0) {
+		std::perror("create trie");
+		bpftime_destroy_global_shm();
+		bpftime_remove_global_shm();
+		std::exit(1);
+	}
 
 	std::vector<fixed_key<DataBytes>> probes;
 	probes.reserve(num_prefixes);
@@ -121,8 +115,11 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			put_be64(k.data + 8, lo);
 			k.prefixlen = 64 + (i % 49);
 		}
-		if (bpftime_map_update_elem_with_origin(trie, &k, val, 0, false) != 0) {
+		if (bpftime_map_update_elem(trie, &k, val, 0) != 0) {
 			std::fprintf(stderr, "insert failed at %u\n", i);
+			bpftime_close(trie);
+			bpftime_destroy_global_shm();
+			bpftime_remove_global_shm();
 			std::exit(1);
 		}
 		fixed_key<DataBytes> p = k;
@@ -134,7 +131,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 	// Warmup
 	uint64_t warmup_sink = 0;
 	for (uint32_t i = 0; i < 10000; ++i) {
-		const void *res = bpftime_map_lookup_elem_with_origin(trie, &probes[i % num_prefixes], false);
+		const void *res = bpftime_map_lookup_elem(trie, &probes[i % num_prefixes]);
 		if (res) {
 			uint32_t v = 0;
 			std::memcpy(&v, res, sizeof(v));
@@ -167,8 +164,8 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 						k.prefixlen = 80;
 					}
 					std::memcpy(val, &seq, sizeof(seq));
-					bpftime_map_update_elem_with_origin(trie, &k, val, 0, false);
-					bpftime_map_delete_elem_with_origin(trie, &k, false);
+					bpftime_map_update_elem(trie, &k, val, 0);
+					bpftime_map_delete_elem(trie, &k);
 					++seq;
 				}
 			});
@@ -179,7 +176,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 			uint64_t local_sum = 0;
 			uint64_t local_miss = 0;
 			for (uint32_t i = 0; i < lookups_per_thread; ++i) {
-				const void *res = bpftime_map_lookup_elem_with_origin(trie, &probes[i % num_prefixes], false);
+				const void *res = bpftime_map_lookup_elem(trie, &probes[i % num_prefixes]);
 				if (res) {
 					uint32_t v = 0;
 					std::memcpy(&v, res, sizeof(v));
@@ -202,7 +199,7 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 					for (uint32_t i = 0;
 					     i < lookups_per_thread; ++i) {
 						const void *res =
-							bpftime_map_lookup_elem_with_origin(trie, &probes[idx], false);
+							bpftime_map_lookup_elem(trie, &probes[idx]);
 						if (res) {
 							uint32_t v = 0;
 							std::memcpy(&v, res,
@@ -253,7 +250,9 @@ void populate_and_bench(const char *label, uint32_t num_prefixes,
 		    static_cast<unsigned long long>(misses.load()),
 		    static_cast<unsigned long long>(checksum.load()));
 
+	bpftime_close(trie);
 	bpftime_destroy_global_shm();
+	bpftime_remove_global_shm();
 }
 } // namespace
 
