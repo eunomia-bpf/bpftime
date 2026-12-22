@@ -51,7 +51,7 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
 
 fn perf_type(ty: i32) -> Result<(&'static str, Option<&'static str>)> {
     Ok(match ty {
-        1 => ("software_perf_event_data", None),
+        1 => ("software_perf_event_shared_ptr", None),
         2 => ("tracepoint_perf_event_data", None),
         6 | 7 | 1008 | 1009 => ("uprobe_perf_event_data", Some("_module_name")),
         8 | 9 => ("kprobe_perf_event_data", Some("func_name")),
@@ -119,7 +119,9 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
             let (expected, key) = perf_type(ty)?;
             if a.get("data_type").is_some() {
                 let dt = a.text("data_type")?;
-                if dt != expected && !(ty == 1 && dt == "software_perf_event_shared_ptr") {
+                let alias =
+                    ty == 1 && matches!(dt, "software_perf_event_data" | "software_perf_event");
+                if dt != expected && !alias {
                     return Err("perf event type and data_type disagree".into());
                 }
             }
