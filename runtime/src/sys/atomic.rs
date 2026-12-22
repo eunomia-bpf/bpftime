@@ -1,4 +1,4 @@
-//! Atomic SHM copies preserve word-sized updates without forming byte slices.
+//! Atomic SHM views preserve word-sized updates.
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 #[forbid(unsafe_code)]
@@ -13,6 +13,18 @@ pub unsafe fn atom8<'a>(p: *const u8) -> &'a AtomicU8 {
 #[inline(always)]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
     AtomicU64::from_ptr(p.cast_mut())
+}
+impl crate::ffi::BloomFilter {
+    /// The mask covers the mapped bit array. The caller supplies one stable input value.
+    pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
+        use super::EINVAL;
+        return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
+        return_if!(self.bits.is_null() || value.is_null(), -EINVAL);
+        return_if!(self.value_size == 0 || self.nr_hashes == 0, -EINVAL);
+        let bits = core::slice::from_raw_parts(self.bits.cast(), (self.bit_mask >> 3) as usize + 1);
+        let key = core::slice::from_raw_parts(value, self.value_size as usize);
+        self.probe(bits, key, flags.is_some())
+    }
 }
 macro_rules! accessors {
     ($load:ident, $store:ident, $ty:ty, $atomic:ident) => {
