@@ -24,7 +24,7 @@ fn entries<'a, const N: usize>(file: &'a [u8], section: &[u8]) -> Option<&'a [[u
 }
 fn name<'a>(strings: &'a [u8], item: &[u8]) -> Option<&'a [u8]> {
     let s = strings.get(word(item, 0)?..)?;
-    s.get(..s.iter().position(|b| *b == 0)?)
+    Some(core::ffi::CStr::from_bytes_until_nul(s).ok()?.to_bytes())
 }
 
 pub struct Object<'a> {
@@ -37,18 +37,15 @@ pub struct Object<'a> {
 
 impl<'a> Object<'a> {
     pub fn parse(file: &'a [u8]) -> Option<Self> {
-        let machine = if cfg!(target_arch = "x86_64") {
-            62
-        } else if cfg!(target_arch = "aarch64") {
-            183
-        } else if cfg!(target_arch = "riscv64") {
-            243
-        } else {
-            return None;
+        let machine = half(file, 18)?;
+        let alignment = match machine {
+            62 if cfg!(target_arch = "x86_64") => 1,
+            183 if cfg!(target_arch = "aarch64") => 4,
+            243 if cfg!(target_arch = "riscv64") => 2,
+            _ => return None,
         };
         if !file.starts_with(b"\x7fELF\x02\x01\x01")
             || half(file, 16)? != 1
-            || half(file, 18)? != machine
             || word(file, 20)? != 1
             || half(file, 52)? != 64
             || half(file, 56)? != 0
@@ -119,9 +116,8 @@ impl<'a> Object<'a> {
                 if symbol[4] != 0x12
                     || half(symbol, 6)? != code
                     || size == 0
-                    || (machine == 183 && (offset | size) & 3 != 0)
+                    || !(offset | size).is_multiple_of(alignment)
                     || offset.checked_add(size)? > text.len()
-                    || (machine == 243 && (offset | size) & 1 != 0)
                     || entry.replace(offset).is_some()
                 {
                     return None;
@@ -153,40 +149,31 @@ impl<'a> Object<'a> {
         for r in self.relocs {
             let offset = wide(r, 0)?;
             let kind = word(r, 8)?;
-            let arm = cfg!(target_arch = "aarch64") && matches!(kind, 282 | 283);
-            let riscv = cfg!(target_arch = "riscv64") && matches!(kind, 18 | 19);
-            let absolute = (cfg!(target_arch = "x86_64") && kind == 1)
-                || (cfg!(target_arch = "aarch64") && kind == 257);
             let sym = self.symbols.get(word(r, 12)?)?;
-            if !(arm || riscv || absolute)
-                || wide(r, 16)? != 0
-                || half(sym, 6)? != 0
-                || offset < end
-            {
+            if wide(r, 16)? != 0 || half(sym, 6)? != 0 || offset < end {
                 return None;
             }
-            end = offset.checked_add(if arm { 4 } else { 8 })?;
-            if end > self.text.len() {
-                return None;
-            }
-            if riscv {
+            // Reading the complete operand also bounds the relocation in .text.
+            let (width, branch) = match kind {
+                1 if cfg!(target_arch = "x86_64") && wide(self.text, offset)? == 0 => (8, false),
+                257 if cfg!(target_arch = "aarch64") && wide(self.text, offset)? == 0 => (8, false),
+                282 | 283 if cfg!(target_arch = "aarch64") => {
+                    let op = if kind == 283 { 0x94000000 } else { 0x14000000 };
+                    if offset & 3 != 0 || word(self.text, offset)? != op {
+                        return None;
+                    }
+                    (4, true)
+                }
                 // CALL/CALL_PLT use AUIPC+JALR, with a separate tail-call form.
-                if offset & 1 != 0
-                    || !matches!(
-                        wide(self.text, offset)? as u64,
-                        0x0000_80e7_0000_0097 | 0x0003_0067_0000_0317
-                    )
-                {
-                    return None;
+                18 | 19 if cfg!(target_arch = "riscv64") && offset & 1 == 0 => {
+                    match wide(self.text, offset)? as u64 {
+                        0x0000_80e7_0000_0097 | 0x0003_0067_0000_0317 => (8, true),
+                        _ => return None,
+                    }
                 }
-            } else if arm {
-                let op = word(self.text, offset)?;
-                if offset & 3 != 0 || op != if kind == 283 { 0x94000000 } else { 0x14000000 } {
-                    return None;
-                }
-            } else if wide(self.text, offset)? != 0 {
-                return None;
-            }
+                _ => return None,
+            };
+            end = offset + width;
             let symbol = name(self.strings, sym)?;
             let id = if symbol == b"__lddw_helper_map_val" {
                 None
@@ -197,7 +184,7 @@ impl<'a> Object<'a> {
                 }
                 Some(digits.iter().fold(0u32, |n, b| n * 10 + (b - b'0') as u32))
             };
-            apply(offset, id, arm || riscv)?;
+            apply(offset, id, branch)?;
         }
         Some(self.entry)
     }
