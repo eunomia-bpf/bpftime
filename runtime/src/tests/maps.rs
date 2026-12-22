@@ -578,19 +578,17 @@ fixture!(in_shm, stack_collisions_reuse_and_recycling, || unsafe {
 #[path = "maps/native.rs"]
 mod native;
 
-fixture!(in_shm, retained_array_survives_fd_reuse, || unsafe {
-    for size in [0, 1] {
-        let a = attr(ARRAY, 4, size, 1 - size);
-        let rc = bpftime_maps_create(FD, c"empty".as_ptr(), a);
-        if rc < 0 {
-            assert_eq!(rc, -EINVAL as i32);
-        } else {
-            assert!(bpftime_get_array_map_raw_data(FD).is_null());
-            assert!(lookup(FD, &0, true).is_null());
-            assert_eq!(put(FD, &0, &0u64, ANY, true), -EINVAL);
-            bpftime_close(FD);
-        }
+fixture!(in_shm, empty_arrays_reject_access, || unsafe {
+    for (value_size, max_entries) in [(0, 1), (1, 0)] {
+        create(FD, attr(ARRAY, 4, value_size, max_entries));
+        assert!(bpftime_get_array_map_raw_data(FD).is_null());
+        assert!(lookup(FD, &0, true).is_null());
+        assert_eq!(put(FD, &0, &0u8, ANY, true), -EINVAL);
+        bpftime_close(FD);
     }
+});
+
+fixture!(in_shm, retained_array_survives_fd_reuse, || unsafe {
     let a = attr(ARRAY, 4, 8, 2);
     create(FD, a);
     let retained = map_slab(FD).unwrap_or_else(|| panic!("missing array"));
@@ -855,6 +853,49 @@ fn pin(cpu: i32) {
     set[cpu as usize / 64] = 1 << (cpu % 64);
     assert_eq!(unsafe { sched_setaffinity(0, 128, set.as_ptr()) }, 0);
 }
+
+fixture!(
+    in_shm,
+    map_free_local_program_runs_without_shared_memory,
+    || unsafe {
+        let vm_name = (*bpftime_config()).vm_name;
+        bpftime_remove_global_shm();
+        bpftime_initialize_global_shm(2); // SHM_NO_CREATE
+        assert!(bpftime_global_shm_is_initialized());
+        assert_eq!(bpftime_capacity(), 0);
+        assert_eq!((*bpftime_config()).vm_name, vm_name);
+
+        // MOV64 r0, 42 followed by EXIT
+        let mut code = [0xb7u64 | (42 << 32), 0x95];
+        let mut prog: ProgState = core::mem::zeroed();
+        prog.name = c"map_free_local".as_ptr();
+        prog.data = code.as_mut_ptr().cast();
+        prog.count = code.len();
+        let vm = bpftime_init_standalone(&mut prog);
+        assert!(!prog.vm.is_null());
+        assert_eq!(bpftime_rs_load(&mut prog, false, vm), 0);
+        let mut result = 0;
+        let rc = bpftime_rs_exec(&prog, null_mut(), 0, &mut result, false, null());
+        bpftime_rs_prog_unload(&mut prog, true);
+        assert_eq!(rc, 0);
+        assert_eq!(result, 42);
+    }
+);
+
+fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || unsafe {
+    assert!(vcpu_slot_count() > 0);
+    bpftime_destroy_global_shm();
+    assert_eq!(bpftime_capacity(), 0);
+    assert_eq!(vcpu_slot_count(), 0);
+    assert!(execution_tls().enter(false));
+    let cpu = my_sched_getcpu();
+    let host = platform::current_cpu(platform::tls());
+    let perf = bpftime_get_perf_output_cpu();
+    execution_tls().leave();
+    assert!(host >= 0);
+    assert_eq!(cpu, host);
+    assert_eq!(perf, host);
+});
 
 fixture!(in_shm, cpu_identity_across_migration, || unsafe {
     extern "C" {
