@@ -1,6 +1,10 @@
 //! Pass discovery, transformation and compilation. Each pass lives in its
 //! own link namespace. Keep the library alive as long as any entry uses it.
-use crate::{log, ptx, Str};
+use crate::{
+    log,
+    protocol::{self, Config},
+    ptx, Str,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{c_char, c_void, CStr, CString},
@@ -13,12 +17,7 @@ extern "C" {
     fn dlsym(handle: usize, name: Str) -> usize;
     fn dlclose(handle: usize) -> i32;
     pub fn free(p: *mut c_void);
-    fn ptx_parse(config: Str) -> *mut c_void;
-    fn ptx_matches(config: *const c_void, ty: i32, point: Str) -> bool;
-    fn ptx_drop(config: *mut c_void);
     fn ptx_free(s: *mut c_char);
-    fn ptx_request(ptx: Str, kernel: Str, words: *const u64, n: usize) -> *mut c_char;
-    fn ptx_response(text: Str, modified: *mut bool) -> *mut c_char;
     fn ptx_compile(
         words: *const u64,
         n: usize,
@@ -27,12 +26,6 @@ extern "C" {
         guard: bool,
         args: bool,
     ) -> *mut c_char;
-}
-unsafe fn take(p: *mut c_char) -> Option<String> {
-    let p = NonNull::new(p)?.as_ptr();
-    let s = CStr::from_ptr(p).to_str().ok().map(str::to_owned);
-    ptx_free(p);
-    s
 }
 pub struct Library(usize);
 impl Library {
@@ -58,17 +51,6 @@ impl Drop for Library {
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
 type Process = unsafe extern "C" fn(Str, i32, *mut u8) -> i32;
-struct Config(NonNull<c_void>);
-// SAFETY: ptx_parse owns the patterns and ptx_matches only borrows them
-// immutably. The last owner releases the configuration via ptx_drop.
-unsafe impl Send for Config {}
-unsafe impl Sync for Config {}
-impl Drop for Config {
-    fn drop(&mut self) {
-        unsafe { ptx_drop(self.0.as_ptr()) }
-    }
-}
-
 pub struct Pass {
     _lib: Library,
     config: Config,
@@ -77,14 +59,19 @@ pub struct Pass {
 impl Pass {
     fn load(path: &str) -> Option<Self> {
         let path = CString::new(path).ok()?;
-        let handle = unsafe { dlmopen(-1, path.as_ptr(), 2) };
-        let lib = (handle != 0).then(|| Library(handle))?;
-        let print: Print = unsafe { symbol(handle, c"print_config")? };
-        let process = unsafe { symbol(handle, c"process_input")? };
-        let mut buf = vec![0; 10 << 20];
-        unsafe { print(buf.len() as i32, buf.as_mut_ptr()) };
+        // The pass ABI writes at most the supplied capacity. Resolve both
+        // entry points while the library owns this isolated namespace.
+        let (lib, process, buf) = unsafe {
+            let handle = dlmopen(-1, path.as_ptr(), 2);
+            let lib = (handle != 0).then(|| Library(handle))?;
+            let print: Print = symbol(handle, c"print_config")?;
+            let process = symbol(handle, c"process_input")?;
+            let mut buf = vec![0; 10 << 20];
+            print(buf.len() as i32, buf.as_mut_ptr());
+            (lib, process, buf)
+        };
         let raw = CStr::from_bytes_until_nul(&buf).ok()?;
-        let config = Config(NonNull::new(unsafe { ptx_parse(raw.as_ptr()) })?);
+        let config = Config::parse(raw.to_str().ok()?)?;
         Some(Self {
             _lib: lib,
             config,
@@ -106,14 +93,14 @@ impl Pass {
             })
             .collect()
     }
+    #[forbid(unsafe_code)]
     pub fn matches(&self, ty: i32, kernel: &str) -> bool {
         let prefix = match ty {
             8 => "kprobe/",
             9 => "kretprobe/",
             _ => "",
         };
-        CString::new(format!("{prefix}{kernel}"))
-            .is_ok_and(|s| unsafe { ptx_matches(self.config.0.as_ptr(), ty, s.as_ptr()) })
+        CString::new(format!("{prefix}{kernel}")).is_ok_and(|s| self.config.matches(ty, &s))
     }
     fn apply(&self, input: &CStr) -> Option<(String, bool)> {
         for shift in 20..=26 {
@@ -121,11 +108,11 @@ impl Pass {
             if unsafe { (self.process)(input.as_ptr(), buf.len() as i32, buf.as_mut_ptr()) } != 0 {
                 return None;
             }
-            let mut modified = false;
-            if let Ok(s) = CStr::from_bytes_until_nul(&buf) {
-                if let Some(result) = unsafe { take(ptx_response(s.as_ptr(), &mut modified)) } {
-                    return Some((result, modified));
-                }
+            let text = CStr::from_bytes_until_nul(&buf)
+                .ok()
+                .and_then(|s| s.to_str().ok());
+            if let Some(response) = text.and_then(protocol::parse_response) {
+                return Some(response);
             }
         }
         None
@@ -138,7 +125,7 @@ pub struct Compiler {
     pub destroy: unsafe extern "C" fn(usize),
     pub compile: unsafe extern "C" fn(usize, Str, *const Str, i32) -> i32,
     pub error: unsafe extern "C" fn(usize) -> Str,
-    pub program: unsafe extern "C" fn(usize, *mut *const u8, *mut usize) -> i32,
+    pub program: unsafe extern "C" fn(usize, &mut *const u8, &mut usize) -> i32,
 }
 impl Compiler {
     pub fn load() -> Option<Self> {
@@ -146,7 +133,6 @@ impl Compiler {
         let path = CString::new(path.as_deref().or(option_env!("NV_COMPILER"))?).ok()?;
         let lib = Library::open(&path, 2)?;
         unsafe {
-            symbol::<usize>(lib.0, c"nv_attach_impl_get_info_log")?;
             Some(Self {
                 create: symbol(lib.0, c"nv_attach_impl_create_compiler")?,
                 destroy: symbol(lib.0, c"nv_attach_impl_destroy_compiler")?,
@@ -161,27 +147,31 @@ impl Compiler {
         let ptx = CString::new(source).ok()?;
         let arch = CString::new(format!("--gpu-name={sm}")).ok()?;
         let args = [arch.as_ptr(), c"--verbose".as_ptr(), c"-O3".as_ptr()];
-        let h = unsafe { (self.create)() };
-        if h == 0 {
-            return None;
-        }
-        let (mut p, mut n) = (ptr::null(), 0);
         let count = if opt { 3 } else { 2 };
-        let ok = unsafe {
-            (self.compile)(h, ptx.as_ptr(), args.as_ptr(), count) == 0
-                && (self.program)(h, &mut p, &mut n) == 0
-        };
-        let result = if ok && n != 0 && !p.is_null() {
-            Some(unsafe { std::slice::from_raw_parts(p, n) }.to_vec())
-        } else {
-            let error = unsafe { (self.error)(h) };
-            if !error.is_null() {
-                log(4, &unsafe { CStr::from_ptr(error) }.to_string_lossy());
+        // The loaded compiler owns both outputs. Copy or log the selected
+        // one before releasing the handle, including on compilation failure.
+        unsafe {
+            let h = (self.create)();
+            if h == 0 {
+                return None;
             }
-            None
-        };
-        unsafe { (self.destroy)(h) };
-        result
+            let (mut p, mut n) = (ptr::null(), 0);
+            let result = if (self.compile)(h, ptx.as_ptr(), args.as_ptr(), count) == 0
+                && (self.program)(h, &mut p, &mut n) == 0
+                && n != 0
+                && !p.is_null()
+            {
+                Some(std::slice::from_raw_parts(p, n).to_vec())
+            } else {
+                let error = (self.error)(h);
+                if !error.is_null() {
+                    log(4, &CStr::from_ptr(error).to_string_lossy());
+                }
+                None
+            };
+            (self.destroy)(h);
+            result
+        }
     }
 }
 pub struct Probe {
@@ -191,13 +181,12 @@ pub struct Probe {
     pub pass: usize,
 }
 impl Probe {
+    #[forbid(unsafe_code)]
     fn request(&self, input: String, kernel: &str) -> Option<CString> {
-        let text = CString::new(input).ok()?;
-        let name = CString::new(kernel).ok()?;
-        let (p, k) = (text.as_ptr(), name.as_ptr());
-        let words = &self.words;
-        let request = unsafe { take(ptx_request(p, k, words.as_ptr(), words.len())) }?;
-        CString::new(request).ok()
+        if input.contains('\0') || kernel.contains('\0') {
+            return None;
+        }
+        CString::new(protocol::request(input, kernel.into(), &self.words)).ok()
     }
 }
 pub type Probes = BTreeMap<i32, Probe>;
@@ -206,11 +195,19 @@ pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let name = CString::new(sm).ok()?;
     let entry = c"bpf_main".as_ptr();
     let (ptr, n) = (words.as_ptr(), words.len());
-    let body = unsafe { take(ptx_compile(ptr, n, name.as_ptr(), entry, false, false)) }?;
-    if body.is_empty() {
-        return None;
-    }
-    let text = ptx::trampoline(&format!(".visible .entry bpf_main {body}"));
+    // Only the LLVM compiler returns owned text across this boundary.
+    // Release it with the matching allocator even on invalid UTF-8.
+    let body = unsafe {
+        let p = NonNull::new(ptx_compile(ptr, n, name.as_ptr(), entry, false, false))?;
+        let text = CStr::from_ptr(p.as_ptr())
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(".visible .entry bpf_main {s}"));
+        ptx_free(p.as_ptr());
+        text?
+    };
+    let text = ptx::trampoline(&body);
     let code = ptx::rewrite(text.into_bytes(), sm.as_bytes());
     if ptx::debug() {
         let _ = std::fs::write("/tmp/directly-run.ptx", &code);

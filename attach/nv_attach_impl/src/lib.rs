@@ -8,6 +8,9 @@ mod kernel;
 mod mailbox;
 mod maps;
 mod passes;
+#[path = "../pass/src/protocol.rs"]
+mod protocol;
+use protocol::Result;
 mod ptx;
 mod runtime;
 
