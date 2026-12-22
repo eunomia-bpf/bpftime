@@ -18,21 +18,6 @@ fn copy(out: &mut [c_char], value: &[u8]) -> bool {
 fn read(key: &CStr, out: &mut [c_char]) -> bool {
     env(key, |v| copy(out, v.unwrap_or_default()))
 }
-fn override_string(key: &CStr, out: &mut [c_char]) -> bool {
-    env(key, |v| {
-        if let Some(s) = v {
-            copy(out, s);
-        }
-        v.is_some()
-    })
-}
-fn trim(mut s: &[u8]) -> &[u8] {
-    while let [b' ' | 9..=13, rest @ ..] = s {
-        s = rest;
-    }
-    s
-}
-
 pub(crate) fn bootstrap(c: &mut BootstrapConfig) {
     env(c"BPFTIME_GLOBAL_SHM_NAME", |v| {
         copy(&mut c.global_shm_name, v.unwrap_or(b"bpftime_maps_shm"))
@@ -86,18 +71,15 @@ pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {
 }
 
 // Parse the signed decimal prefix before clamping. Reject overflow.
-fn decimal<T: core::str::FromStr>(value: &[u8]) -> Option<T> {
-    let s = trim(value);
+fn decimal<T: core::str::FromStr>(mut s: &[u8]) -> Option<T> {
+    while let [b' ' | 9..=13, rest @ ..] = s {
+        s = rest;
+    }
     let sign = usize::from(matches!(s.first(), Some(b'+' | b'-')));
-    let digits = s
-        .get(sign..)?
-        .iter()
-        .take_while(|d| d.is_ascii_digit())
-        .count();
-    core::str::from_utf8(s.get(..sign + digits)?)
-        .ok()?
-        .parse()
-        .ok()
+    let tail = s.get(sign..)?;
+    let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+    let prefix = s.get(..sign + digits)?;
+    core::str::from_utf8(prefix).ok()?.parse().ok()
 }
 fn number<T: core::str::FromStr>(key: &CStr) -> Option<T> {
     env(key, |v| decimal(v?))
@@ -130,7 +112,7 @@ pub(crate) fn apply(c: &mut RuntimeConfig) {
     if let Some(n) = number::<u64>(c"BPFTIME_MAX_FD_COUNT") {
         c.max_fd_count = n.clamp(128, 1048576) as usize;
     }
-    override_string(c"BPFTIME_VM_NAME", &mut c.vm_name);
+    env(c"BPFTIME_VM_NAME", |v| v.map(|s| copy(&mut c.vm_name, s)));
     c.verifier_mode = env(c"BPFTIME_VERIFIER_LEVEL", |v| match v {
         Some(b"STRICT") => 1,
         Some(b"NO_VERIFY") => 2,
@@ -157,8 +139,7 @@ pub(crate) fn apply(c: &mut RuntimeConfig) {
         c.async_tail_call_stack_size = n.min(65536) as u32;
     }
     env(c"BPFTIME_LOG_OUTPUT", |v| {
-        if let Some(path) = v.filter(|s| !s.is_empty()) {
-            copy(&mut c.logger_output_path, path);
-        }
+        v.filter(|s| !s.is_empty())
+            .map(|s| copy(&mut c.logger_output_path, s))
     });
 }
