@@ -5,17 +5,37 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 include!("../../common/panic.rs");
-use bpftime_attach_common::{Addr, Str};
+use bpftime_attach_common::{linux::symbol, Addr, Str};
 include!("../../common/callback.rs");
 mod inline_hook;
-use inline_hook::lookup;
 const ALLOW_SELF: bool = true;
 include!("../../common/resolver.rs");
-fn symbolic(module: &CStr, key: &CStr) -> Option<usize> {
-    let path = if module.is_empty() {
+
+fn find(module: &CStr, sym: Option<&CStr>) -> usize {
+    let mut pc = 0;
+    maps::image(module, |path, base| {
+        pc = sym.map_or(base, |name| symbol(path, base, name).unwrap_or(0));
+        pc != 0
+    });
+    pc
+}
+
+fn module_path(name: &CStr) -> &CStr {
+    if name.is_empty() {
         c"/proc/self/exe"
     } else {
-        module
-    };
-    Some(inline_hook::find(path, Some(key)))
+        name
+    }
+}
+
+fn lookup(name: &CStr, sym: bool) -> usize {
+    if sym {
+        find(c"", Some(name))
+    } else {
+        find(module_path(name), None)
+    }
+}
+
+fn symbolic(module: &CStr, key: &CStr) -> Option<usize> {
+    Some(find(module_path(module), Some(key)))
 }
