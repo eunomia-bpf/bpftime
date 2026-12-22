@@ -1,17 +1,21 @@
 //! Bloom filter operations over caller-owned atomic bits.
+#![forbid(unsafe_code)]
 use crate::{
     ffi::BloomFilter,
-    sys::{atom8, EINVAL, ENOENT},
+    sys::{EINVAL, ENOENT},
 };
-use core::{ptr, sync::atomic::Ordering::*};
+use core::sync::atomic::{AtomicU8, Ordering::*};
 // Jenkins lookup3: assemble the tail once instead of duplicating all 12 cases.
-unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
+fn jhash(mut key: &[u8], seed: u32) -> u32 {
+    let len = key.len() as u32;
     let mut a = 0xdeadbeefu32.wrapping_add(len).wrapping_add(seed);
-    let (mut b, mut c, mut left) = (a, a, len);
-    while left > 12 {
-        a = a.wrapping_add(u32::from_le(ptr::read_unaligned(key.cast())));
-        b = b.wrapping_add(u32::from_le(ptr::read_unaligned(key.add(4).cast())));
-        c = c.wrapping_add(u32::from_le(ptr::read_unaligned(key.add(8).cast())));
+    let (mut b, mut c) = (a, a);
+    while key.len() > 12 {
+        let (block, rest) = key.split_at(12);
+        let words = block.as_chunks::<4>().0;
+        a = a.wrapping_add(u32::from_le_bytes(words[0]));
+        b = b.wrapping_add(u32::from_le_bytes(words[1]));
+        c = c.wrapping_add(u32::from_le_bytes(words[2]));
         a = a.wrapping_sub(c) ^ c.rotate_left(4);
         c = c.wrapping_add(b);
         b = b.wrapping_sub(a) ^ a.rotate_left(6);
@@ -24,17 +28,12 @@ unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
         a = a.wrapping_add(c);
         c = c.wrapping_sub(b) ^ b.rotate_left(4);
         b = b.wrapping_add(a);
-        left -= 12;
-        key = key.add(12);
+        key = rest;
     }
-    return_if!(left == 0, c);
-    for i in 0..left {
-        let byte = (*key.add(i as usize) as u32) << ((i % 4) * 8);
-        match i / 4 {
-            0 => a = a.wrapping_add(byte),
-            1 => b = b.wrapping_add(byte),
-            _ => c = c.wrapping_add(byte),
-        }
+    return_if!(key.is_empty(), c);
+    for (word, bytes) in [&mut a, &mut b, &mut c].into_iter().zip(key.chunks(4)) {
+        let v = bytes.iter().rev().fold(0, |v, &b| (v << 8) | u32::from(b));
+        *word = word.wrapping_add(v);
     }
     c = (c ^ b).wrapping_sub(b.rotate_left(14));
     a = (a ^ c).wrapping_sub(c.rotate_left(11));
@@ -44,33 +43,26 @@ unsafe fn jhash(mut key: *const u8, len: u32, seed: u32) -> u32 {
     b = (b ^ a).wrapping_sub(a.rotate_left(14));
     (c ^ b).wrapping_sub(b.rotate_left(24))
 }
-#[forbid(unsafe_code)]
 pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
     ((entries as u64 * hashes as u64).saturating_mul(7) / 5)
         .clamp(64, 1 << 31)
         .next_power_of_two()
 }
 impl BloomFilter {
-    pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
-        return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
-        let push = flags.is_some();
-        return_if!(self.bits.is_null() || value.is_null(), -EINVAL);
-        return_if!(self.value_size == 0 || self.nr_hashes == 0, -EINVAL);
+    pub(crate) fn probe(&self, bits: &[AtomicU8], value: &[u8], push: bool) -> i64 {
         for i in 0..self.nr_hashes {
             let hash = if self.algo != 0 {
-                jhash(value, self.value_size, self.seed.wrapping_add(i))
+                jhash(value, self.seed.wrapping_add(i))
             } else {
                 let mut h = self.seed.wrapping_add(i.wrapping_mul(0x9e3779b9));
-                for j in 0..self.value_size {
-                    h = h
-                        .wrapping_mul(33)
-                        .wrapping_add(*value.add(j as usize) as u32);
+                for &byte in value {
+                    h = h.wrapping_mul(33).wrapping_add(byte as u32);
                 }
                 h = (h ^ (h >> 16)).wrapping_mul(0x85ebca6b);
                 h = (h ^ (h >> 13)).wrapping_mul(0xc2b2ae35);
                 h ^ (h >> 16)
             } & self.bit_mask;
-            let byte = atom8(self.bits.add((hash >> 3) as usize));
+            let byte = some_or_return!(bits.get((hash >> 3) as usize), -EINVAL);
             let bit = 1 << (hash & 7);
             if push {
                 byte.fetch_or(bit, Release);
