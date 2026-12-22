@@ -1,28 +1,20 @@
 //! Read section tables on demand. Debug sections and embedded device images
 //! can dwarf the host symbol table, so never read the entire executable.
+#[path = "../../common/src/elf.rs"]
+#[allow(dead_code)]
+mod host;
+use host::word;
 use std::ffi::{c_char, CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-
-#[forbid(unsafe_code)]
-fn word(b: &[u8], off: usize, width: usize) -> usize {
-    b[off..off + width]
-        .iter()
-        .rev()
-        .fold(0, |n, &v| n << 8 | v as usize)
-}
-#[forbid(unsafe_code)]
-fn name(b: &[u8], off: usize) -> Option<&CStr> {
-    CStr::from_bytes_until_nul(b.get(off..)?).ok()
-}
 
 struct Symbol {
     start: usize,
     end: usize,
     name: CString,
 }
-type Symbols = Vec<Symbol>;
+type Block = Option<Vec<u8>>;
 
 #[forbid(unsafe_code)]
 fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
@@ -36,117 +28,34 @@ fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
         .map(|s| s.name.as_c_str())
 }
 
-struct Elf<F> {
-    file: F,
-    len: usize,
-    width: usize,
-    sections: Vec<u8>,
-    stride: usize,
-    names: usize,
-}
 #[forbid(unsafe_code)]
-impl<F: Read + Seek> Elf<F> {
-    fn open(mut file: F) -> Option<Self> {
-        let mut h = [0; 64];
-        file.read_exact(&mut h).ok()?;
-        if &h[..4] != b"\x7fELF" || h[5] != 1 {
-            return None;
-        }
-        let width = match h[4] {
-            1 => 4,
-            2 => 8,
-            _ => return None,
-        };
-        let off = word(&h, 24 + 2 * width, width);
-        let i = 34 + 3 * width;
-        let stride = word(&h, i, 2);
-        let count = word(&h, i + 2, 2);
-        let names = word(&h, i + 4, 2);
-        if off == 0 || count == 0 || stride < 16 + 6 * width {
-            return None;
-        }
-        let len = file.seek(SeekFrom::End(0)).ok()?.try_into().ok()?;
-        let mut elf = Self {
-            file,
-            len,
-            width,
-            sections: Vec::new(),
-            stride,
-            names,
-        };
-        elf.sections = elf.read(off, stride.checked_mul(count)?)?;
-        Some(elf)
-    }
-    fn read(&mut self, off: usize, len: usize) -> Option<Vec<u8>> {
-        if off.checked_add(len)? > self.len {
-            return None;
-        }
-        self.file.seek(SeekFrom::Start(off as u64)).ok()?;
+fn open(
+    mut file: impl Read + Seek,
+) -> Option<host::Sections<Vec<u8>, impl FnMut(usize, usize) -> Block>> {
+    let mut h = [0; 64];
+    file.read_exact(&mut h).ok()?;
+    let size = usize::try_from(file.seek(SeekFrom::End(0)).ok()?).ok()?;
+    host::Sections::open(&h, move |off, len| {
+        (off.checked_add(len)? <= size).then_some(())?;
+        file.seek(SeekFrom::Start(off as u64)).ok()?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(len).ok()?;
-        let mut section = self.file.by_ref().take(len as u64);
-        section.read_to_end(&mut buf).ok()?;
+        file.by_ref().take(len as u64).read_to_end(&mut buf).ok()?;
         (buf.len() == len).then_some(buf)
-    }
-    fn table(&mut self, index: usize) -> Option<Vec<u8>> {
-        let s = self.sections.chunks_exact(self.stride).nth(index)?;
-        let w = self.width;
-        let (off, len) = (word(s, 8 + 2 * w, w), word(s, 8 + 3 * w, w));
-        self.read(off, len)
-    }
-    fn symbols(&mut self, base: usize, out: &mut Symbols) {
-        let w = self.width;
-        for i in 0..self.sections.len() / self.stride {
-            let s = &self.sections[i * self.stride..];
-            if !matches!(word(s, 4, 4), 2 | 11) {
-                continue;
-            }
-            let stride = word(s, 16 + 5 * w, w);
-            let link = word(s, 8 + 4 * w, 4);
-            if stride < 8 + 2 * w {
-                continue;
-            }
-            let (Some(strings), Some(syms)) = (self.table(link), self.table(i)) else {
-                continue;
-            };
-            out.extend(syms.chunks_exact(stride).filter_map(|sym| {
-                // NOTYPE, OBJECT (CUDA globals), FUNC. Ignore ARM mapping symbols.
-                let value = word(sym, w, w);
-                if value == 0 || sym[if w == 8 { 4 } else { 12 }] & 15 > 2 {
-                    return None;
-                }
-                let n = name(&strings, word(sym, 0, 4))?;
-                if *n.to_bytes().first()? == b'$' {
-                    return None;
-                }
-                let start = base.checked_add(value)?;
-                let end = start.checked_add(word(sym, 2 * w, w))?;
-                Some(Symbol {
-                    start,
-                    end,
-                    name: n.to_owned(),
-                })
-            }));
-        }
-    }
-    fn fatbins(&mut self, mut visit: impl FnMut(usize, usize, bool)) {
-        let Some(names) = self.table(self.names) else {
-            return;
-        };
-        let w = self.width;
-        for s in self.sections.chunks_exact(self.stride) {
-            let wrappers = match name(&names, word(s, 0, 4)) {
-                Some(n) if n == c".nv_fatbin" => false,
-                Some(n) if n == c".nvFatBinSegment" => true,
-                _ => continue,
-            };
-            let addr = word(s, 8 + w, w);
-            let size = word(s, 8 + 3 * w, w);
-            if addr != 0 && size != 0 {
-                visit(addr, size, wrappers)
-            }
-        }
-    }
+    })
+}
+
+#[forbid(unsafe_code)]
+fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
+    // NOTYPE, OBJECT (CUDA globals), FUNC. Ignore ARM mapping symbols.
+    (s.value != 0 && s.kind <= 2 && !matches!(s.name.first()?, 0 | b'$')).then_some(())?;
+    let name = CStr::from_bytes_until_nul(s.name).ok()?;
+    let start = base.checked_add(s.value)?;
+    Some(Symbol {
+        start,
+        end: start.checked_add(s.size)?,
+        name: name.to_owned(),
+    })
 }
 
 #[forbid(unsafe_code)]
@@ -173,21 +82,10 @@ pub fn fatbin(bytes: &[u8]) -> &[u8] {
 }
 
 #[repr(C)]
-struct Phdr {
-    kind: u32,
-    flags: u32,
-    offset: usize,
-    vaddr: usize,
-    paddr: usize,
-    filesz: usize,
-    memsz: usize,
-    align: usize,
-}
-#[repr(C)]
 struct Module {
     base: usize,
     path: *const c_char,
-    headers: *const Phdr,
+    headers: *const host::Phdr,
     count: u16,
 }
 #[repr(C)]
@@ -208,7 +106,7 @@ extern "C" {
 #[derive(Default)]
 pub struct Images {
     pub bins: Vec<Vec<u8>>,
-    symbols: Symbols,
+    symbols: Vec<Symbol>,
 }
 impl Images {
     pub fn scan() -> Self {
@@ -257,10 +155,10 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
         m.path
     };
     let path = OsStr::from_bytes(CStr::from_ptr(path).to_bytes());
-    let Some(mut elf) = File::open(path).ok().and_then(Elf::open) else {
+    let Some(mut elf) = File::open(path).ok().and_then(open) else {
         return 0;
     };
-    elf.symbols(m.base, &mut images.symbols);
+    elf.symbols(|s| images.symbols.extend(symbol(m.base, s)));
     if m.count == 0 {
         return 0;
     }
@@ -269,6 +167,7 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
     let available = |addr: usize| {
         headers
             .iter()
+            .map(host::program)
             .filter(|h| h.kind == 1 && h.flags & 4 != 0)
             .find_map(|h| {
                 let start = m.base.checked_add(h.vaddr)?;
@@ -288,14 +187,17 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
             images.bins.push(bytes.to_vec())
         }
     };
-    elf.fatbins(|offset, len, wrappers| {
+    elf.named(|name, offset, len| {
+        if offset == 0 || len == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment") {
+            return;
+        }
         let Some(addr) = m.base.checked_add(offset) else {
             return;
         };
         if len > available(addr) || len > isize::MAX as usize {
             return;
         }
-        if !wrappers {
+        if name == c".nv_fatbin" {
             return send(addr, len);
         }
         let bytes = std::slice::from_raw_parts(addr as *const u8, len);
@@ -345,9 +247,9 @@ mod tests {
         }
         let mut syms = vec![];
         let base = 0x10000000;
-        Elf::open(std::io::Cursor::new(b))
+        open(std::io::Cursor::new(b))
             .unwrap()
-            .symbols(base, &mut syms);
+            .symbols(|s| syms.extend(symbol(base, s)));
         assert_eq!(syms.len(), 3);
         let at = |addr| lookup(&syms, base + addr);
         assert_eq!(at(0x1000), Some(c"_fini"));
