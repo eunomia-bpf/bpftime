@@ -1,59 +1,34 @@
-# `runtime/` guidance
+# Runtime contributor checklist
 
-Core userspace eBPF runtime: the shared-memory object registry, BPF maps and
-ringbufs, helpers and handlers shared by the top-level `agent/` and
-`syscall-server/`. Read the root `AGENTS.md` first; its `LD_PRELOAD` Production
-Safety Redlines and Host-process safety invariants are binding here.
+Read the [repository rules](../AGENTS.md) first. Use the
+[runtime design](README.md) for ownership, layering and host safety.
+Check [maintainer decisions](../DECISIONS.md) for the relevant history.
 
-- **Runtime five redlines (`DECISIONS.md` 2026-12-18)**:
-  - Zero C++ exceptions (`#1281`): `runtime/` and `attach/` must never use `throw`, `<stdexcept>`, or `try/catch` for error handling — return explicit negative `errno` / status values, replace bare `std::get` with `std::get_if`, and target `-fno-exceptions`. Temporary narrow `catch (...)` guards are allowed solely around legacy Boost allocation calls (zero allocations or throwing logs inside `catch`) until `boost::interprocess` is removed.
-  - Zero heap `std::` containers & zero runtime alloc/free (`#1280`) with compiler-enforced `-fno-exceptions` rollout (`#1315`): preallocate flat fixed storage mapped once at setup/map creation; forbid `std::` container data structures (`std::unordered_map`, `std::map`, `std::set`, `std::list`, `std::deque`, `std::vector`, heap `std::string`, `std::shared_ptr`, and `static` heap containers with `__cxa_atexit`) in `runtime/`; actively replace `boost::interprocess` dynamic containers and `managed_shared_memory` ASAP. Non-allocating, trivially destructible `std::` value/view primitives (`std::array`, `std::span`, `std::string_view`, lock-free `std::atomic`, trivial `std::optional`/`std::variant`, `<charconv>`) are allowed and preferred over raw C arrays and raw `(ptr, len)` pointer pairs; use explicit bounds checks with `[]`, `has_value()`/`*opt`, and `std::get_if` rather than `.at()`, `.value()`, or throwing `std::get`, with `-fno-exceptions` to be enforced in CMake under #1315.
-  - Minimal concurrency & zero lock poisoning (`#1282`, `#1289`): prefer process/thread-local flat storage and lock-free atomics; never add ad-hoc `std::mutex` in `runtime/`; only minimal unavoidable cross-process writes may use short, bounded non-blocking self-healing `robust_shm_recovering_mutex`; keep `runtime/` code as small as possible.
-  - Zero internal `errno` mutation, zero host `errno` save/restore wrappers, & **no unapproved active syscalls** (`write`, `read`, `socket`, `connect`, `sendmsg`, `recvmsg`, `open`, `mmap`, `eventfd`, etc.; only explicit exemptions in `DECISIONS.md` apply): `runtime/` and `attach/` must not write `errno = ...` (return negative error codes or explicit out-parameters instead) and must not add or keep `saved_errno` / `errno_guard` / `host_errno_guard` save/restore wrappers; set `errno = -rc` solely at the outermost `syscall-server/` POSIX syscall emulation boundary.
-- Prefer preallocated fixed-size lock-free atomics (L0). Per-CPU maps
-  (`PERCPU_ARRAY`, `PERCPU_HASH`), fixed-slot/atomic maps (`ARRAY`,
-  `PROG_ARRAY`, `PERF_EVENT_ARRAY`, `BLOOM_FILTER`, `RINGBUF`), `HASH` and
-  `LRU_HASH` must never take a global `bpf_map_handler::map_lock`
-  (`should_lock = false`; `HASH`, `LRU_HASH` and `PERCPU_HASH` share the
-  preallocated `hash_table` with lock-free `lookup` and sharded write
-  stripes). `LPM_TRIE` also keeps
-  `should_lock = false`: a preallocated node pool with lock-free `lookup` and
-  one recover-and-continue write lock. `HASH_OF_MAPS` stores its 4-byte inner
-  map ids in `hash_table` and also keeps `should_lock = false`.
-  `STACK_TRACE` is fully lock-free (L0): preallocated atomic buckets, a
-  fixed `max_entries + 64` slot pool and a tagged free list, zero mutexes.
-  `QUEUE` and `STACK` use `queue_stack_map_data::lock` without nesting
-  `map_lock`.
-- Follow the host SHM lock boundary in `DECISIONS.md` (#1589). Only
-  `runtime/src/sys/lock.rs` calls pthread mutex functions and handles Linux
-  `EOWNERDEAD` recovery, including for `map_lock`. Never poison a lock.
-  `runtime/src/shm/lock.rs` forbids unsafe code and owns timed acquisition,
-  bounded trylock (16 helper attempts, 128 for perf producers) and skip
-  accounting. Hash writers select a stripe in `runtime/src/map/hash.rs`.
-  Use the generated C ABI directly. Do not add host lock wrappers,
-  spinlocks or Boost interprocess mutexes. GPU/PTX device locks are separate.
-  New locks, callsites or policy changes require a recorded reason in
-  `DECISIONS.md` and prior maintainer approval.
-- Every internal fd (shared memory, eventfd, sockets) is `O_CLOEXEC`/
-  `SOCK_CLOEXEC`, and process-local locks stay safe after a multi-threaded
-  `fork()`.
-- Fail open: unavailable shared memory, a full ringbuf, or an
-  `ENOTRECOVERABLE` mutex skips tracing without blocking, aborting, or
-  changing the host exit status. Every BPF helper registered into
-  `bpftime_helper_info` or `ebpf_helper_register_callback` must be `noexcept`
-  (enforced at compile time by `bpftime::bpftime_helper_fn` and `-Werror=terminate`
-  / `-Werror=exceptions`; raw `void *` casts are deleted), replace execution-path
-  `throw` with error returns, and catch SHM `bad_alloc` only at actual allocation
-  boundaries before returning across uBPF/LLVM JIT frames.
-- Shared-memory objects are allocated via `bpftime::shm_construct` /
-  `bpftime::shm_find_or_construct` (`runtime/include/bpftime_shm_safe.hpp`),
-  enforcing `shm_safe_type<T>` (no `virtual` functions/`vptr`, raw/member
-  pointers, C++ references, or process-local STL heap containers/`std::mutex`)
-  and `shm_init_ctx` (never store `managed_shared_memory &` in SHM). Plain
-  `int` OS file descriptors are likewise forbidden in SHM by review rule; keep
-  per-process fds, `mmap` pointers, and CUDA handles in `.bss` tables.
-- Init and IPC paths never sleep/poll or take unbounded `flock(LOCK_EX)` or
-  untimed socket waits (`SO_SNDTIMEO`/`SO_RCVTIMEO` + `MSG_NOSIGNAL` required):
-  use non-blocking acquisition and leave startup ordering to the CLI.
+## Before editing
 
-- The libFuzzer harnesses for the map backends live in `tools/fuzz/`, not under `runtime/`; `syscall-server/test/` still compiles and replays the harness entry point (`tools/fuzz/map_ops_fuzzer.c`) with fixed inputs in every normal test run.
+- Identify the caller, the bytes it needs and their lifetime.
+- Look for state or work to delete before adding storage or synchronization.
+- Separate the design target from current behavior. Check actual callers
+  before changing an address, layout or failure sentinel.
+
+## During implementation
+
+- Keep imports directed toward lower layers. Use Rust calls internally
+  and keep the public C boundary in `src/ffi.rs`.
+- Keep backend-specific behavior in its backend.
+- Use checked views for shared storage. Explain bounds, alignment,
+  publication order and the point at which readers have quiesced.
+- Prefer lock-free operations. Follow the existing SHM acquisition policy
+  and trace the failure path for contention and owner death.
+- Check thread ownership, event lifetime, reentry and child reset together.
+- Keep callbacks allocation-free, panic-free and silent. Preserve host
+  `errno`, signals and the calling convention. Fail open on tracing errors.
+
+## Before submitting
+
+- Compare total `unsafe` use and raw pointers across all affected modules.
+  State which caller obligations disappeared.
+- Run the relevant [validation commands](README.md#build-and-validation).
+  Exercise the actual boundary changed and report observed results.
+- Update the design in `runtime/README.md` when the contract or baseline
+  changes. Keep this checklist short and link to the owning document.
