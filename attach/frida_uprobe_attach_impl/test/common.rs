@@ -24,7 +24,9 @@ extern "C" {
     fn bpftime_attach_ctx_create() -> Ptr;
     fn bpftime_ctx_destroy(ctx: Ptr);
     fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32;
-    #[cfg(frida)]
+    #[cfg(any(frida, all(trap, llvm)))]
+    fn dlsym(handle: Ptr, name: Str) -> Ptr;
+    #[cfg(any(frida, trap))]
     fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
     fn bpftime_program(ctx: Ptr, fd: i32) -> Ptr;
     fn bpftime_progs_create(fd: i32, code: *const u64, n: usize, name: Str, ty: i32) -> i32;
@@ -112,8 +114,25 @@ extern "C" {
     fn frida_detach_id(m: Ptr, id: i32) -> i32;
     fn frida_detach_address(m: Ptr, addr: Ptr) -> i32;
     fn get_module_base_addr(module: Str) -> Ptr;
-    #[cfg_attr(target_os = "linux", link_name = "bpftime_local_symbol")]
+    #[cfg(not(target_os = "linux"))]
     fn find_function_addr_by_name(name: Str) -> Ptr;
+}
+
+#[cfg(all(frida, target_os = "linux"))]
+unsafe extern "C" fn find_function_addr_by_name(name: Str) -> Ptr {
+    extern "C" {
+        fn bpftime_local_symbol(name: Str) -> Ptr;
+    }
+    // Match the static inline wrapper in uprobe.h on Linux.
+    if name.is_null() {
+        return null_mut();
+    }
+    let addr = dlsym(null_mut(), name); // RTLD_DEFAULT
+    if addr.is_null() {
+        bpftime_local_symbol(name)
+    } else {
+        addr
+    }
 }
 
 #[cfg(frida)]
