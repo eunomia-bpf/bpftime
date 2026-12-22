@@ -901,8 +901,8 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
 }
 vm_helper!(tail_call(ctx, array, index, _, _) =>
     sys::tail::run(ctx, algorithms::map_fd(array), index as i32) as u64);
-vm_helper!(get_func_ip(_, _, _, _, _) => callback(true));
-vm_helper!(get_attach_cookie(_, _, _, _, _) => callback(false));
+vm_helper!(get_func_ip(_, _, _, _, _) => callback(true).unwrap_or(0));
+vm_helper!(get_attach_cookie(_, _, _, _, _) => callback(false).unwrap_or(0));
 vm_helper!(set_retval(v, _, _, _, _) => override_value(0, v));
 pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);

@@ -74,7 +74,7 @@ fn proto(src: &str, at: usize) -> Option<String> {
         "bpftime_map_get_info" => "int32_t, bpftime_map_attr *, const char **, bpftime_map_type_id *".into(),
         "bpftime_link_create" => "int32_t, struct bpf_link_create_args *".into(),
         "bpftime_progs_create" => "int32_t, const struct ebpf_inst *, size_t, const char *, int32_t".into(),
-        "bpftime_attach_ctx_register_ops" | "bpftime_register_backend" => {
+        "bpftime_attach_ctx_register_ops" => {
             "bpftime_attach_ctx *, const int32_t *, size_t, const struct bpftime_attach_ops *, void *".into()
         }
         n if n.starts_with("bpftime_attach_ctx_") => args.replacen("void *", "bpftime_attach_ctx *", 1),

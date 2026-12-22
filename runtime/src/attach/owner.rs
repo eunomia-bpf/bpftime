@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Backend objects and private data remain live through the last detach.
 use super::*;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use core::fmt::Write;
+use core::ptr::NonNull;
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use sys::{EBUSY, ENOMEM, ENOTSUP};
@@ -29,95 +30,80 @@ struct Context {
     readers: ExecutionCount,
     epoch: Cell<u64>,
     gpu: Cell<Ptr>,
-    slots: AtomicPtr<Slot>,
+    slots: AtomicPtr<u8>,
     slot_len: AtomicUsize,
 }
-struct Slot {
+// Only the busy writer touches the cells. Readers see just published.
+// The mapping starts zeroed, including the Empty discriminant.
+struct Slot<'a> {
     published: AtomicPtr<ProgState>,
-    // Only the busy writer accesses owner. Callbacks read published independently.
-    owner: UnsafeCell<Owner>,
+    ticket: Cell<u64>,
+    owner: Cell<Owner<'a>>,
 }
-#[derive(Default)]
-struct Owner {
-    ticket: u64,
-    program: Program,
-    event: Ptr,
-    backend: *const Backend,
-    link: *mut Link,
-    id: i32,
-    error: i32,
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum Owner<'a> {
+    Empty(i32) = 0,
+    Program(Program),
+    Event(&'a Backend, Ptr),
+    Link(NonNull<Link<'a>>, i32),
 }
-struct Link {
+struct Link<'a> {
     bindings: [(i32, u64); 3],
     program: Program,
-    backend: *const Backend,
+    backend: &'a Backend,
     cookie: Option<u64>,
-    ctx: *const Context,
+    ctx: &'a Context,
     active: ExecutionCount,
 }
-impl Link {
-    fn valid(&self) -> bool {
-        self.bindings
-            .iter()
-            .all(|&(fd, ticket)| ticket == fd_ticket(fd))
-    }
+#[forbid(unsafe_code)]
+fn valid(bindings: &[(i32, u64); 3]) -> bool {
+    bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
 #[repr(C)]
 struct SignalHooks {
     ip: unsafe extern "C" fn(*mut bool) -> u64,
     set: unsafe extern "C" fn(u64, u64) -> u64,
 }
-fn signal_hooks() -> Option<&'static SignalHooks> {
-    // The installed hook table is immutable for the duration of callbacks.
-    unsafe { ATTACH.load(Acquire).cast::<SignalHooks>().as_ref() }
+// Only copy values out of the current thread's callback record.
+fn callbacks<T>(read: impl FnOnce(&sys::task::Callbacks) -> T) -> T {
+    unsafe { read(&*sys::task::bpftime_callback_state()) }
 }
+#[forbid(unsafe_code)]
 pub(crate) fn callback_active() -> bool {
-    unsafe { (*sys::task::bpftime_callback_state()).depth != 0 }
+    callbacks(|c| c.depth != 0)
 }
 #[cfg(target_os = "linux")]
 pub(super) fn event_generation(config: &mut u32) -> u64 {
     let c = unsafe { &*bpftime_config() };
     let bytes = c.probe_read_window_bytes.min(512);
     *config = (bytes + 1) | (c.probe_read_lookbehind_bytes.min(bytes) << 13);
-    unsafe { (*sys::task::bpftime_callback_state()).generation }
+    callbacks(|c| c.generation)
 }
 pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
-    let c = &*sys::task::bpftime_callback_state();
-    if !c.signal.is_null() {
-        return signal_hooks().map_or(-EINVAL as u64, |h| (h.set)(ctx, v));
+    let (signal, set, data) = callbacks(|c| (c.signal, c.override_cb.set, c.override_cb.data));
+    if !signal.is_null() {
+        let hooks = ATTACH.load(Acquire).cast::<SignalHooks>();
+        return hooks.as_ref().map_or(-EINVAL as u64, |h| (h.set)(ctx, v));
     }
-    let set = some_or_return!(c.override_cb.set, -EINVAL as u64);
-    set(c.override_cb.data, ctx, v);
+    some_or_return!(set, -EINVAL as u64)(data, ctx, v);
     0
 }
 fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
     // run pins the link for the TLS entry's lifetime. Never return a borrowed link.
     unsafe { current_link().cast::<Link>().as_ref() }.map(read)
 }
-fn replay() -> Option<(u64, Option<u64>)> {
-    let s = unsafe { sample()? };
-    let c = unsafe { &*sys::task::bpftime_callback_state() };
-    let replay = c.signal.is_null() && (c.signal_depth == 0 || c.depth == 0);
-    replay.then(|| (s.func_ip, s.has_cookie.then_some(s.attach_cookie)))
-}
-#[forbid(unsafe_code)]
-fn cookie() -> Option<u64> {
-    replay().map_or_else(|| link(|l| l.cookie)?, |(_, cookie)| cookie)
-}
-pub(crate) fn callback(ip: bool) -> u64 {
-    return_if!(!ip, cookie().unwrap_or(0));
-    if let Some((ip, _)) = replay() {
-        return ip;
+pub(crate) fn callback(want_ip: bool) -> Option<u64> {
+    let (signal, depth, ip) = callbacks(|c| (c.signal, c.signal_depth != 0 && c.depth != 0, c.ip));
+    if let Some(s) = unsafe { sample() }.filter(|_| signal.is_null() && !depth) {
+        return_if!(want_ip, Some(s.func_ip));
+        return s.has_cookie.then_some(s.attach_cookie);
     }
-    let c = unsafe { &*sys::task::bpftime_callback_state() };
-    return_if!(c.signal.is_null(), c.ip as u64);
-    signal_hooks().map_or(0, |h| unsafe { (h.ip)(&mut true) })
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_get_current_thread_cookie(out: *mut u64) -> i32 {
-    let v = some_or_return!(cookie(), 0);
-    write_out(out, v);
-    1
+    return_if!(!want_ip, link(|l| l.cookie)?);
+    return_if!(signal.is_null(), Some(ip as u64));
+    // The installed table remains live for this callback only.
+    let hooks = ATTACH.load(Acquire).cast::<SignalHooks>();
+    unsafe { Some((hooks.as_ref()?.ip)(&mut true)) }
 }
 // Local objects are mapped at setup. They must never alias shared payloads.
 pub(super) fn local<T>(n: usize) -> *mut T {
@@ -140,17 +126,16 @@ fn current<T>(
     frame: &mut Option<LeaseFrame>,
     use_ctx: impl FnOnce(Option<&Context>) -> T,
 ) -> (T, Option<Execution<'_>>) {
-    if let Some(ctx) = link(|l| l.ctx) {
-        let c = unsafe { ctx.as_ref() };
-        let lease = c.map(|c| Execution::enter(&c.readers, frame));
-        return (use_ctx(c), lease);
-    }
-    let open = ADMISSION.fetch_add(1, Acquire) & CLOSED == 0;
-    let c = open
-        .then(|| GLOBAL.load(Acquire))
-        .and_then(|p| unsafe { p.as_ref() });
+    let active = link(|l| core::ptr::from_ref(l.ctx));
+    let ptr = active.or_else(|| {
+        (ADMISSION.fetch_add(1, Acquire) & CLOSED == 0).then(|| GLOBAL.load(Acquire).cast_const())
+    });
+    // Admission or the active callback protects this handoff.
+    let c = ptr.and_then(|p| unsafe { p.as_ref() });
     let lease = c.map(|c| Execution::enter(&c.readers, frame));
-    ADMISSION.fetch_sub(1, Release);
+    if active.is_none() {
+        ADMISSION.fetch_sub(1, Release);
+    }
     (use_ctx(c), lease)
 }
 #[forbid(unsafe_code)]
@@ -161,7 +146,7 @@ fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
 pub(super) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
     current(&mut None, |ctx| {
-        let active = link(|l| unsafe { l.backend.as_ref() }.and_then(stack)).flatten();
+        let active = link(|l| stack(l.backend)).flatten();
         let provider = active.or_else(|| backend(ctx, 6).and_then(stack));
         let (walk, object) = some_or_return!(provider, -ENOTSUP as i32);
         let n = unsafe { walk(object, out.as_mut_ptr(), out.len()) };
@@ -173,18 +158,13 @@ pub(super) fn walk_stack(out: &mut [u64; 127]) -> i32 {
 #[no_mangle]
 pub extern "C" fn bpftime_attach_ctx_create() -> Ptr {
     let c = local::<Context>(size_of::<Context>());
-    if !c.is_null() {
-        GLOBAL.store(c, Release)
-    }
+    return_if!(c.is_null(), null_mut());
+    GLOBAL.store(c, Release);
     c.cast()
 }
 export!(unsafe fn bpftime_attach_ctx_register_ops(ctx: Ptr, types: *const i32, n: usize, ops: Ptr, obj: Ptr) -> i32 => {
-    let o = some_or_return!(ops.cast::<Ops>().as_ref(), INVALID);
-    return_if!(o.signal, -ENOTSUP as i32);
-    bpftime_register_backend(ctx, types, n, ops, obj)
-});
-export!(unsafe fn bpftime_register_backend(ctx: Ptr, types: *const i32, n: usize, ops: Ptr, obj: Ptr) -> i32 => {
     let ops = some_or_return!(ops.cast::<Ops>().as_ref(), INVALID);
+    return_if!(ops.signal, -ENOTSUP as i32);
     return_if!(types.is_null() || n == 0, INVALID);
     return_if!(n > 64, -ENOMEM as i32);
     ops.register(ctx, core::slice::from_raw_parts(types, n), obj)
@@ -202,8 +182,44 @@ impl Context {
     fn backends(&self) -> impl Iterator<Item = &Backend> {
         self.backends.iter().take(self.len)
     }
-    fn slot(&self, fd: i32) -> Option<&Slot> {
-        self.slots().get(fd as usize)
+    fn prepare(&self, fd: i32, desc: &(u64, Handler), late: bool) -> Result<Owner<'_>, i32> {
+        let (ticket, h) = desc;
+        let s = self.slots().get(fd as usize).ok_or(MISSING)?;
+        let (old, owner) = (s.ticket.get(), s.owner.get());
+        return_if!(old != 0 && old != *ticket, Err(MISSING));
+        s.ticket.set(*ticket);
+        return_if!(!matches!(owner, Owner::Empty(_)), Ok(owner));
+        let result = match h.kind {
+            3 => load(Some(self), fd, desc).map(Owner::Program),
+            4 if h.ty != 1 => backend(Some(self), h.ty)
+                .ok_or(MISSING)
+                .and_then(|b| b.parse(h, late)),
+            2 => self.attach(fd, *ticket, h, late),
+            _ => Ok(Owner::Empty(0)),
+        };
+        s.owner.set(result.unwrap_or_else(Owner::Empty));
+        if let Ok(Owner::Program(p)) = result {
+            s.published.store(p, Release);
+        }
+        result
+    }
+    fn attach(&self, fd: i32, ticket: u64, h: &Handler, late: bool) -> Result<Owner<'_>, i32> {
+        let (prog, event) = (handler(h.ty, 3)?, handler(h.id, 4)?);
+        self.prepare(h.ty, &prog, late)?;
+        let Owner::Event(backend, data) = self.prepare(h.id, &event, late)? else {
+            return Err(MISSING);
+        };
+        let program = self.program(h.ty);
+        return_if!(program.is_null(), Err(MISSING));
+        Link {
+            bindings: [(fd, ticket), (h.ty, prog.0), (h.id, event.0)],
+            ctx: self,
+            program,
+            backend,
+            cookie: h.has_cookie.then_some(h.value),
+            active: ExecutionCount::default(),
+        }
+        .attach(data, event.1.ty)
     }
     fn register(&mut self, ops: Ops, types: &[i32], obj: Ptr) -> i32 {
         let first = some_or_return!(types.first(), INVALID);
@@ -217,10 +233,9 @@ impl Context {
         };
         *b = Backend { ops, object: obj };
         let rc = self.registry.publish(types, self.len as u32);
-        if rc == 0 {
-            self.len += 1
-        }
-        rc
+        return_if!(rc != 0, rc);
+        self.len += 1;
+        0
     }
 }
 pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
@@ -233,16 +248,55 @@ pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
     c.program(fd)
 }
 impl Context {
-    fn slots(&self) -> &[Slot] {
+    fn shutdown(&self, close: bool) {
+        // Detach drains patched kernels before releasing their mailbox.
+        unsafe {
+            if close {
+                let destroy = |b: &Backend| b.ops.destroy.map_or((), |f| f(b.object));
+                self.backends().for_each(destroy);
+            }
+            let gpu = self.gpu.get();
+            return_if!(gpu.is_null());
+            bpftime_gpu_stop_watcher(gpu);
+            bpftime_gpu_destroy_attach_state(gpu);
+            self.gpu.set(null_mut());
+        }
+    }
+    fn grow(&self, n: usize) -> Result<(), i32> {
         let len = self.slot_len.load(Acquire);
+        return_if!(n <= len, Ok(()));
+        // Withdraw only the length. A reader pinned before this SC store
+        // keeps the mapping busy. Later readers see zero or the new length.
+        self.slot_len.store(0, SeqCst);
+        let busy = len != 0 && self.readers.busy();
+        let bytes = n * size_of::<Slot>();
+        let p = if busy { null_mut() } else { local::<u8>(bytes) };
+        if p.is_null() {
+            self.slot_len.store(len, Release);
+            return_if!(busy, Err(-EBUSY as i32));
+            return Err(-ENOMEM as i32);
+        }
+        if len != 0 {
+            let old = self.slots.load(Acquire);
+            let used = len * size_of::<Slot>();
+            unsafe {
+                copy_nonoverlapping(old, p, used);
+                sys::shm::munmap(old, used);
+            }
+        }
+        self.slots.store(p, Release);
+        self.slot_len.store(n, Release);
+        Ok(())
+    }
+    fn slots(&self) -> &[Slot<'_>] {
+        let len = self.slot_len.load(SeqCst);
         return_if!(len == 0, &[]);
         let ptr = self.slots.load(Acquire);
-        return_if!(ptr.is_null(), &[]);
         // The writer or a reader lease keeps this mapping live.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
+        unsafe { core::slice::from_raw_parts(ptr.cast(), len) }
     }
     fn program(&self, fd: i32) -> Program {
-        let slot = some_or_return!(self.slot(fd), null_mut());
+        let slot = some_or_return!(self.slots().get(fd as usize), null_mut());
         let p = slot.published.load(SeqCst);
         let prog = some_or_return!(unsafe { p.as_ref() }, null_mut());
         return_if!(prog.ticket != fd_ticket(fd), null_mut());
@@ -258,14 +312,12 @@ struct ExecutionCount(AtomicU64);
 #[forbid(unsafe_code)]
 impl ExecutionCount {
     fn pin(&self) {
-        if !self.acquire(false) {
-            self.0.fetch_add(1, SeqCst);
-        }
+        return_if!(self.acquire(false));
+        self.0.fetch_add(1, SeqCst);
     }
     fn acquire(&self, exclusive: bool) -> bool {
         let generation = u64::from(FORK_GENERATION.load(Relaxed));
         let old = self.0.load(Relaxed);
-        // Only the first entrant in a child replaces the inherited word.
         let inherited = old >> 32 != generation;
         return_if!(!inherited && (!exclusive || old as u32 != 0), false);
         let first = (generation << 32) | 1;
@@ -280,7 +332,7 @@ pub(crate) struct LeaseFrame {
     count: *const ExecutionCount,
     prev: *mut LeaseFrame,
 }
-pub(crate) struct Execution<'a>(&'a LeaseFrame);
+pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
 fn leases() -> &'static AtomicPtr<LeaseFrame> {
     // The lease stack lives in static TLS and is accessed only by this thread.
     unsafe { &(*sys::helpers::local()).leases }
@@ -296,19 +348,18 @@ impl<'a> Execution<'a> {
         let prev = head.load(Acquire);
         let frame = slot.insert(LeaseFrame { count, prev });
         head.store(frame, Release);
-        Self(frame)
+        Self(frame, &count.0)
     }
 }
+#[forbid(unsafe_code)]
 impl Drop for Execution<'_> {
     fn drop(&mut self) {
         leases().store(self.0.prev, Release);
-        // Execution borrows both the frame and its counter until this pop.
-        unsafe { &*self.0.count }.0.fetch_sub(1, AcqRel);
+        self.1.fetch_sub(1, AcqRel);
     }
 }
 pub(super) unsafe fn after_fork() {
-    // A fork child cannot use the inherited preload context. Drop only its
-    // mapping, without running backend teardown or touching the parent's PID.
+    // Drop the inherited mapping without touching parent backends or PID.
     #[cfg(target_os = "linux")]
     if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
         bind_log_ring(null_mut());
@@ -317,8 +368,7 @@ pub(super) unsafe fn after_fork() {
     }
     ADMISSION.store(0, Relaxed);
     FORK_GENERATION.fetch_add(1, Relaxed);
-    // Only the caller's stack survives. Each guard keeps its frame borrowed
-    // until it pops, including nested entries for the same counter.
+    // Re-pin each surviving frame, including nested leases on the same count.
     let mut p = leases().load(Acquire);
     while let Some(frame) = p.as_ref() {
         (*frame.count).pin();
@@ -336,11 +386,9 @@ pub unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, dat
         }
         let mut frame = None;
         let _lease = Execution::enter(&c.readers, &mut frame);
-        let p = c.program(fd);
-        if !p.is_null() {
-            if ticket == 0 || (*p).ticket == ticket {
-                bpftime_rs_exec(p, data, n, &mut 0, false, null_mut());
-            }
+        if let Some(p) = c.program(fd).as_ref() {
+            return_if!(ticket != 0 && p.ticket != ticket);
+            bpftime_rs_exec(p, data, n, &mut 0, false, null_mut());
             return;
         }
     }
@@ -384,12 +432,19 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
     let vm = cfg.vm_name.as_ptr();
     bpftime_rs_load(p, false, if cfg.jit_enabled { vm } else { null_mut() })
 }
-fn load(c: Option<&Context>, fd: i32) -> Result<Program, i32> {
-    let (ticket, h) = unsafe { (fd_ticket(fd), get(fd, 3).ok_or(MISSING)?) };
+// Snapshot the handler before callbacks can release or reuse its descriptor.
+fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
+    let ticket = fd_ticket(fd);
+    let h = *unsafe { get(fd, kind) }.ok_or(MISSING)?;
+    return_if!(!matches!(h.kind, 2..=4), Err(MISSING));
+    return_if!(ticket == 0 || ticket != fd_ticket(fd), Err(MISSING));
+    Ok((ticket, h))
+}
+fn load(c: Option<&Context>, fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
     let data = h.data();
     return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
     return_if!(data.is_null(), Err(INVALID));
-    unsafe { load_code(c, fd, Some(ticket), h.name.as_ptr(), 40, data, h.aux) }
+    unsafe { load_code(c, fd, Some(*ticket), h.name.as_ptr(), 40, data, h.aux) }
 }
 
 // The iterator validates its private bytes before publishing the descriptor.
@@ -424,57 +479,61 @@ unsafe fn load_code(
         .ok_or(INVALID)?;
     let p = local::<ProgState>(size_of::<ProgState>() + 40 + bytes);
     return_if!(p.is_null(), Err(-ENOMEM as i32));
-    // Private mapping holds ProgState, the fixed label and the validated bytecode.
+    // Set the private VM's GPU capability before it checks the cuda__ prefix.
     unsafe {
+        let prog = &mut *p;
         let label = p.add(1).cast::<c_char>();
         copy_nonoverlapping(name, label, name_len);
-        (*p).name = label;
-        (*p).owner = p.cast();
-        (*p).count = count;
-        (*p).data = label.add(40).cast();
-        copy_nonoverlapping(data, (*p).data, bytes);
-        // Set the local capability before prog_init checks the cuda__ prefix.
-        let vm = (*bpftime_config()).vm_name.as_ptr();
-        (*p).cuda = backend(c, 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
-        bpftime_rs_prog_init(p, vm);
+        prog.name = label;
+        prog.owner = p.cast();
+        prog.count = count;
+        prog.data = label.add(40).cast();
+        copy_nonoverlapping(data, prog.data, bytes);
+        prog.cuda = backend(c, 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
+        bpftime_rs_prog_init(p, (*bpftime_config()).vm_name.as_ptr());
         (*p).fd = fd;
     }
-    let mut backends = c.into_iter().flat_map(Context::backends);
-    let error = backends.find_map(|b| {
-        let rc = unsafe { b.ops.helpers?(b.object, register, p.cast()) };
-        (rc < 0).then_some(rc)
-    });
-    let rc = error.unwrap_or_else(|| unsafe { bpftime_load_program(p) });
-    if rc >= 0 && ticket.is_none_or(|t| t != 0 && t == fd_ticket(fd)) {
-        return Ok(p);
+    // Helpers borrow the unpublished VM synchronously.
+    unsafe {
+        let error = c.into_iter().flat_map(Context::backends).find_map(|b| {
+            let rc = b.ops.helpers?(b.object, register, p.cast());
+            (rc < 0).then_some(rc)
+        });
+        let rc = error.unwrap_or_else(|| bpftime_load_program(p));
+        return_if!(
+            rc >= 0 && ticket.is_none_or(|t| t != 0 && t == fd_ticket(fd)),
+            Ok(p)
+        );
+        destroy_program(p.cast());
+        Err(if rc < 0 { rc } else { MISSING })
     }
-    unsafe { destroy_program(p.cast()) };
-    Err(if rc < 0 { rc } else { MISSING })
 }
+#[forbid(unsafe_code)]
 pub(crate) fn create_program(fd: i32) -> Program {
-    current(&mut None, |c| load(c, fd)).0.unwrap_or(null_mut())
+    let h = some_or_return!(handler(fd, 3).ok(), null_mut());
+    current(&mut None, |c| load(c, fd, &h).unwrap_or(null_mut())).0
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
     let t = platform::tls();
     let mut frame = None;
     let _lease = Execution::enter(&l.active, &mut frame);
-    return_if!(!l.valid(), MISSING);
+    return_if!(!valid(&l.bindings), MISSING);
     let prev = t.entry.replace((mem as u64, n, data));
-    let rc = bpftime_rs_exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
+    let rc = bpftime_rs_exec(l.program, mem, n, out, l.backend.ops.signal, data);
     t.entry.set(prev);
     rc
 }
 fn arm_cuda(c: &Context, b: &Backend, event: Ptr, p: &ProgState, ty: i32) -> i32 {
-    if c.gpu.get().is_null() {
-        let state = unsafe { bpftime_gpu_create_attach_state() };
-        return_if!(state.is_null(), -ENOMEM as i32);
-        c.gpu.set(state);
-        unsafe { bpftime_gpu_start_watcher(state) };
-    }
     let mut id = -1;
-    let gpu = c.gpu.get();
     let rc = unsafe {
+        if c.gpu.get().is_null() {
+            let state = bpftime_gpu_create_attach_state();
+            return_if!(state.is_null(), -ENOMEM as i32);
+            c.gpu.set(state);
+            bpftime_gpu_start_watcher(state);
+        }
+        let gpu = c.gpu.get();
         bpftime_gpu_instantiate_link(gpu, event, b.object, p.data, p.count, p.name, ty, &mut id)
     };
     return_if!(rc < 0, rc);
@@ -497,124 +556,106 @@ impl Write for Message<'_> {
         self.append(s.as_bytes())
     }
 }
-fn instantiate(c: &Context, fd: i32, late: bool) -> Result<(), i32> {
-    let (ticket, h) = unsafe { (fd_ticket(fd), get(fd, 0).ok_or(MISSING)?) };
-    let slot = c.slot(fd).ok_or(MISSING)?;
-    return_if!(!matches!(h.kind, 2..=4), Ok(()));
-    // The writer owns this slot. End the borrow before visiting dependencies.
-    let s = unsafe { &mut *slot.owner.get() };
-    let old = s.ticket;
-    return_if!(ticket == 0 || old != 0 && old != ticket, Err(MISSING));
-    s.ticket = ticket;
-    match h.kind {
-        3 if s.program.is_null() => {
-            let program = load(Some(c), fd)?;
-            unsafe { (*slot.owner.get()).program = program };
-            slot.published.store(program, Release);
-        }
-        4 if s.backend.is_null() && h.ty != 1 => {
-            let b = backend(Some(c), h.ty).ok_or(MISSING)?;
-            let mut arg = h.label();
-            let mut buf = [0u8; 2070];
-            if !h.custom && !matches!(h.ty, 8 | 9) {
-                let mut text = Message(buf.iter_mut());
-                if h.ty != 2 {
-                    if late && b.ops.mapped.is_some_and(|f| unsafe { !f(b.object, arg) }) {
-                        return Err(MISSING);
-                    }
-                    let bytes = unsafe { name_bytes(arg) };
-                    return_if!(bytes.len() >= 2048, Err(MISSING));
-                    text.append(bytes).map_err(|_| MISSING)?;
-                    text.write_char(':').map_err(|_| MISSING)?;
-                }
-                write!(text, "{}", h.value).map_err(|_| MISSING)?;
-                arg = buf.as_ptr().cast()
+impl Backend {
+    fn parse(&self, h: &Handler, late: bool) -> Result<Owner<'_>, i32> {
+        let (obj, mut arg) = (self.object, h.label());
+        let mut buf = [0u8; 2070];
+        if !h.custom && !matches!(h.ty, 8 | 9) {
+            let mut text = Message(buf.iter_mut());
+            if h.ty != 2 {
+                // The handler owns the label, including spilled names.
+                let bytes = unsafe {
+                    let mapped = self.ops.mapped;
+                    return_if!(late && mapped.is_some_and(|f| !f(obj, arg)), Err(MISSING));
+                    name_bytes(arg)
+                };
+                return_if!(bytes.len() >= 2048, Err(MISSING));
+                text.append(bytes).map_err(|_| MISSING)?;
+                text.write_char(':').map_err(|_| MISSING)?;
             }
-            let rc = unsafe { b.ops.parse.ok_or(MISSING)?(b.object, arg, &mut s.event) };
-            return_if!(rc < 0, Err(rc));
-            s.backend = b;
+            write!(text, "{}", h.value).map_err(|_| MISSING)?;
+            arg = buf.as_ptr().cast()
         }
-        2 if s.link.is_null() => {
-            unsafe { get(h.ty, 3) }.ok_or(MISSING)?;
-            let e = unsafe { get(h.id, 4) }.ok_or(MISSING)?;
-            instantiate(c, h.ty, late)?;
-            instantiate(c, h.id, late)?;
-            let p = c.program(h.ty);
-            let prog = unsafe { p.as_ref() }.ok_or(MISSING)?;
-            let (is_cuda, program_ticket) = (prog.cuda, prog.ticket);
-            let event = unsafe { &*c.slot(h.id).ok_or(MISSING)?.owner.get() };
-            let b = unsafe { event.backend.as_ref() }.ok_or(MISSING)?;
-            let cuda = matches!(e.ty, 8 | 9) && unsafe { bpftime_gpu_is_nv_backend(b.object) };
-            return_if!(cuda != is_cuda, Err(INVALID));
+        let mut data = null_mut();
+        let rc = unsafe { self.ops.parse.ok_or(MISSING)?(obj, arg, &mut data) };
+        return_if!(rc < 0, Err(rc));
+        Ok(Owner::Event(self, data))
+    }
+}
+impl<'a> Link<'a> {
+    fn attach(self, event: Ptr, ty: i32) -> Result<Owner<'a>, i32> {
+        let (b, p, c) = (self.backend, self.program, self.ctx);
+        // Finish signal compilation before handing the link to the backend.
+        let cuda = unsafe {
+            let cuda = matches!(ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
+            return_if!(cuda != (*p).cuda, Err(INVALID));
             if b.ops.signal {
-                let rc = unsafe { bpftime_rs_load(p, true, null_mut()) };
+                let rc = bpftime_rs_load(p, true, null_mut());
                 return_if!(rc < 0, Err(rc));
             }
-            let l = local::<Link>(size_of::<Link>());
-            return_if!(l.is_null(), Err(-ENOMEM as i32));
-            let link = Link {
-                bindings: [(fd, ticket), (h.ty, program_ticket), (h.id, event.ticket)],
-                ctx: c,
-                program: p,
-                backend: b,
-                cookie: h.has_cookie.then_some(h.value),
-                active: ExecutionCount::default(),
-            };
-            unsafe { l.write(link) };
-            let rc = if cuda {
-                arm_cuda(c, b, event.event, unsafe { &*p }, e.ty)
+            cuda
+        };
+        let attach = b.ops.attach.ok_or(MISSING)?;
+        let ptr = NonNull::new(local::<Link>(size_of::<Link>())).ok_or(-ENOMEM as i32)?;
+        // Failed attach retains no callback. Success transfers ownership to the slot.
+        unsafe {
+            ptr.write(self);
+            let id = if cuda {
+                arm_cuda(c, b, event, &*p, ty)
             } else {
-                unsafe { b.ops.attach.ok_or(MISSING)?(b.object, run, l.cast(), event.event, e.ty) }
+                attach(b.object, run, ptr.as_ptr().cast(), event, ty)
             };
-            if rc < 0 {
-                unsafe { sys::shm::munmap(l.cast(), size_of::<Link>()) };
-                return Err(rc);
+            if id < 0 {
+                sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
+                return Err(id);
             }
-            let s = unsafe { &mut *slot.owner.get() };
-            s.link = l;
-            s.id = rc;
+            Ok(Owner::Link(ptr, id))
         }
-        _ => {}
     }
-    Ok(())
 }
-impl Owner {
+impl Slot<'_> {
     #[forbid(unsafe_code)]
-    fn empty(&self) -> bool {
-        self.program.is_null() && self.backend.is_null() && self.link.is_null()
-    }
-    #[forbid(unsafe_code)]
-    fn unpublish(&self, published: &AtomicPtr<ProgState>) -> bool {
-        return_if!(self.program.is_null(), false);
-        published.store(null_mut(), SeqCst);
+    fn unpublish(&self) -> bool {
+        return_if!(!matches!(self.owner.get(), Owner::Program(_)), false);
+        self.published.store(null_mut(), SeqCst);
+        self.ticket.set(0);
         true
     }
-    fn detach(&mut self) -> i32 {
-        let l = some_or_return!(unsafe { self.link.as_ref() }, MISSING);
-        return_if!(l.active.busy(), -EBUSY as i32);
-        let b = unsafe { &*l.backend };
-        let detach = some_or_return!(b.ops.detach, INVALID);
-        let rc = unsafe { detach(b.object, self.id) };
+    fn detach(&self, action: i32, retiring: bool) -> i32 {
+        let Owner::Link(ptr, id) = self.owner.get() else {
+            return if action == 3 { MISSING } else { 0 };
+        };
+        // Only a successful detach or final backend destruction drains the link.
+        let rc = unsafe {
+            let l = ptr.as_ref();
+            let remove = action != 0 || !valid(&l.bindings);
+            return_if!((remove || retiring) && l.active.busy(), -EBUSY as i32);
+            return_if!(!remove, 0);
+            some_or_return!(l.backend.ops.detach, INVALID)(l.backend.object, id)
+        };
         if rc >= 0 {
-            unsafe { sys::shm::munmap(self.link.cast(), size_of::<Link>()) };
-            self.link = null_mut()
+            self.clear();
         }
+        return_if!(action == 6, 0);
         rc
     }
-    fn clear(&mut self) {
-        if let Some(l) = unsafe { self.link.as_ref() } {
-            while l.active.busy() {
-                core::hint::spin_loop()
+    fn clear(&self) {
+        self.ticket.set(0);
+        // Detach or backend destruction has quiesced links. Programs
+        // are unpublished and all readers have drained before reclamation.
+        unsafe {
+            match self.owner.replace(Owner::Empty(0)) {
+                Owner::Link(ptr, _) => {
+                    while ptr.as_ref().active.busy() {
+                        core::hint::spin_loop()
+                    }
+                    sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
+                }
+                Owner::Event(b, data) => b.ops.free.map_or((), |free| free(data)),
+                Owner::Program(p) => destroy_program(p.cast()),
+                Owner::Empty(_) => {}
             }
-            unsafe { sys::shm::munmap(self.link.cast(), size_of::<Link>()) };
         }
-        if let Some(f) = unsafe { self.backend.as_ref() }.and_then(|b| b.ops.free) {
-            unsafe { f(self.event) }
-        }
-        if !self.program.is_null() {
-            unsafe { destroy_program(self.program.cast()) }
-        }
-        *self = Owner::default()
     }
 }
 #[forbid(unsafe_code)]
@@ -631,161 +672,94 @@ fn quiescent(c: &Context, close: bool) -> bool {
     ADMISSION.fetch_and(!CLOSED, Release);
     idle
 }
+#[forbid(unsafe_code)]
 fn reset(c: &Context, action: i32) -> i32 {
-    let close = action == 6;
-    let refresh = action < 4;
+    let (refresh, close) = (action == 0, action == 6);
     let slots = c.slots();
-    // A refresh retires only stale owners, before detaching dependent links.
-    let mut retiring = false;
+    let (mut retiring, mut changed) = (false, false);
     if refresh {
-        let mut changed = false;
-        for (i, slot) in slots.iter().enumerate() {
-            let s = unsafe { &mut *slot.owner.get() };
-            if s.ticket != 0 && s.ticket == fd_ticket(i as i32) {
-                continue;
+        for (i, s) in slots.iter().enumerate() {
+            let t = s.ticket.get();
+            if t == 0 || t != fd_ticket(i as i32) {
+                changed |= t != 0 || !matches!(s.owner.get(), Owner::Empty(_));
+                s.ticket.set(0);
+                retiring |= s.unpublish();
             }
-            changed |= s.ticket != 0 || !s.empty();
-            s.ticket = 0;
-            retiring |= s.unpublish(&slot.published);
         }
         return_if!(!changed, 0);
     }
-    // Unpublish before scanning readers. Either the reader pins the old
-    // mapping first, or its subsequent lookup sees the empty slot.
-    for slot in slots {
-        let s = unsafe { &mut *slot.owner.get() };
-        let Some(link) = (unsafe { s.link.as_ref() }) else {
-            continue;
-        };
-        return_if!((retiring || close) && link.active.busy(), -EBUSY as i32);
-        if !refresh || !link.valid() {
-            let rc = s.detach();
-            return_if!(rc < 0 && !close, rc);
-        }
+    for s in slots {
+        let rc = s.detach(action, retiring);
+        return_if!(rc < 0, rc);
     }
     return_if!(action == 4, 0);
-    if !refresh {
+    // A reader pins before withdrawal or sees the empty publication.
+    if refresh {
+        return_if!(retiring && c.readers.busy(), -EBUSY as i32);
+    } else {
         for slot in slots {
-            let s = unsafe { &mut *slot.owner.get() };
-            if s.unpublish(&slot.published) {
-                s.ticket = 0;
-            }
+            slot.unpublish();
         }
+        return_if!(!quiescent(c, close), -EBUSY as i32);
+        c.shutdown(close);
     }
-    let drain = retiring || !refresh;
-    return_if!(drain && !quiescent(c, close), -EBUSY as i32);
-    if close {
-        for b in c.backends() {
-            if let Some(f) = b.ops.destroy {
-                unsafe { f(b.object) }
-            }
-        }
-    }
-    // Detach drains patched kernels before releasing their mailbox.
-    if !refresh && !c.gpu.get().is_null() {
-        unsafe {
-            bpftime_gpu_stop_watcher(c.gpu.get());
-            bpftime_gpu_destroy_attach_state(c.gpu.get());
-        }
-        c.gpu.set(null_mut());
-    }
-    for slot in slots {
-        let s = unsafe { &mut *slot.owner.get() };
-        if !refresh || s.ticket == 0 {
-            s.clear()
-        }
-    }
+    let retired = slots.iter().filter(|s| !refresh || s.ticket.get() == 0);
+    retired.for_each(Slot::clear);
     0
 }
-fn refresh(c: &Context, kind: i32) -> i32 {
-    let n = unsafe { segment::table() }.len();
+#[forbid(unsafe_code)]
+fn pass(c: &Context, action: i32, fd: i32) -> i32 {
+    if action == 3 {
+        let s = some_or_return!(c.slots().get(fd as usize), MISSING);
+        return_if!(s.ticket.get() != fd_ticket(fd), MISSING);
+        return s.detach(action, false);
+    }
+    return_if!(action >= 4, reset(c, action));
+    let late = action == 1;
+    let kind = match action {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    let (n, epoch) = segment::with_mapped((0, 0), |_, h| (h.count, h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
-    let epoch = unsafe { bpftime_epoch(false) };
-    let late = kind == 2;
     let changed = epoch != c.epoch.get();
     return_if!(late && changed, 0);
     let rc = reset(c, if changed { 5 } else { 0 });
     return_if!(rc < 0, rc);
     c.epoch.set(epoch);
-    let old_len = c.slot_len.load(Acquire);
-    if n > old_len {
-        let p = local::<Slot>(n * size_of::<Slot>());
-        return_if!(p.is_null(), -ENOMEM as i32);
-        if old_len != 0 {
-            c.slot_len.store(0, Release);
-            let old = c.slots.swap(null_mut(), AcqRel);
-            // Claim an idle count so later reader pins acquire the withdrawal.
-            // A callback may itself hold a lease, so never wait for it here.
-            if !c.readers.acquire(true) {
-                c.slots.store(old, Release);
-                c.slot_len.store(old_len, Release);
-                unsafe { sys::shm::munmap(p.cast(), n * size_of::<Slot>()) };
-                return -EBUSY as i32;
-            }
-            let mut frame = None;
-            let _guard = Execution::push(&c.readers, &mut frame);
-            unsafe {
-                copy_nonoverlapping(old, p, old_len);
-                sys::shm::munmap(old.cast(), old_len * size_of::<Slot>());
-            }
-        }
-        c.slots.store(p, Release);
-        c.slot_len.store(n, Release);
-    }
+    status!(c.grow(n));
     let apply = || {
-        return_if!(late && unsafe { bpftime_epoch(false) } != epoch, 0);
-        for fd in live_fds().filter(|&fd| unsafe { get(fd, kind) }.is_some()) {
-            let error = instantiate(c, fd, late).err().unwrap_or(0);
-            if let Some(slot) = c.slot(fd) {
-                unsafe { (*slot.owner.get()).error = error };
-            }
+        return_if!(late && read_agent_epoch() != Some(epoch), 0);
+        for fd in live_fds() {
+            let _ = handler(fd, kind).and_then(|desc| c.prepare(fd, &desc, late));
         }
         0
     };
     return_if!(late, with_shm_lock(apply).max(0));
     apply();
     return_if!(kind != 0, 0);
-    let owners = c.slots().iter().take(n).map(|s| unsafe { &*s.owner.get() });
-    let failures = owners.clone().filter(|s| s.error < 0 && s.empty()).count() as i32;
-    if failures > 0 {
-        let mut bytes = [0u8; logger::MAX];
-        let n = report(owners, failures, &mut bytes);
-        unsafe { log_emit(3, bytes.get(..n).unwrap_or_default()) }
-    }
+    let slots = c.slots().iter().take(n);
+    let errors = slots.enumerate().filter_map(|(i, s)| match s.owner.get() {
+        Owner::Empty(rc) if rc < 0 => Some((i, rc)),
+        _ => None,
+    });
+    let failures = errors.clone().count() as i32;
+    return_if!(failures == 0, 0);
+    let mut bytes = [0u8; logger::MAX];
+    let mut text = Message(bytes.iter_mut());
+    let prefix = "handler(s) could not be instantiated: ";
+    let _ = write!(text, "bpftime: {failures} {prefix}");
+    let _ = errors.enumerate().try_for_each(|(index, (i, rc))| {
+        let sep = if index == 0 { "" } else { ", " };
+        write!(text, "{sep}{i} ({rc})")
+    });
+    let n = logger::MAX - text.0.len();
+    emit(bytes.get(..n).unwrap_or_default());
     failures
 }
-#[forbid(unsafe_code)]
-fn report<'a>(owners: impl Iterator<Item = &'a Owner>, failures: i32, bytes: &mut [u8]) -> usize {
-    let capacity = bytes.len();
-    let mut text = Message(bytes.iter_mut());
-    let _ = write!(
-        text,
-        "bpftime: {failures} handler(s) could not be instantiated: "
-    );
-    let mut sep = "";
-    for (i, s) in owners.enumerate().filter(|(_, s)| s.error < 0) {
-        if write!(text, "{sep}{i} ({})", s.error).is_err() {
-            break;
-        }
-        sep = ", ";
-    }
-    capacity - text.0.len()
-}
-fn detach(c: &Context, fd: i32) -> i32 {
-    let slot = some_or_return!(c.slot(fd), MISSING);
-    let owner = unsafe { &mut *slot.owner.get() };
-    return_if!(owner.ticket != fd_ticket(fd), MISSING);
-    owner.detach()
-}
-#[forbid(unsafe_code)]
-fn pass(c: &Context, action: i32, fd: i32) -> i32 {
-    match action {
-        0 => refresh(c, 0),
-        1 => refresh(c, 2),
-        3 => detach(c, fd),
-        4.. => reset(c, action),
-        _ => refresh(c, 3),
-    }
+fn emit(msg: &[u8]) {
+    unsafe { log_emit(3, msg) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
@@ -796,6 +770,17 @@ pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 
     let _guard = Execution::push(&c.busy, &mut frame);
     pass(c, action, fd)
 }
+unsafe fn close(ctx: Ptr) -> i32 {
+    let c = some_or_return!(ctx.cast::<Context>().as_ref(), 0);
+    let rc = bpftime_ctx_run(ctx, 6, -1);
+    return_if!(rc < 0, rc);
+    let len = c.slot_len.load(Acquire);
+    if len != 0 {
+        sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>());
+    }
+    sys::shm::munmap(ctx.cast(), size_of::<Context>());
+    0
+}
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 {
     let r = bpftime_ctx_run(ctx, 0, -1);
@@ -805,23 +790,30 @@ pub unsafe extern "C" fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed:
 export!(unsafe fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 1, -1));
 export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 4, -1));
 export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 5, -1));
-export!(unsafe fn bpftime_ctx_destroy(ctx: Ptr) => { destroy(ctx, false); });
-export!(unsafe fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => destroy(ctx, true));
-unsafe fn destroy(ctx: Ptr, destroy_all: bool) -> i32 {
+export!(unsafe fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => {
     return_if!(ctx.is_null(), 0);
-    let first = if destroy_all { 5 } else { 6 };
-    for action in first..=6 {
-        let rc = bpftime_ctx_run(ctx, action, -1);
-        return_if!(rc < 0, rc);
+    let rc = bpftime_attach_ctx_destroy_all(ctx);
+    return_if!(rc < 0, rc);
+    close(ctx)
+});
+export!(unsafe fn bpftime_ctx_destroy(ctx: Ptr) => { close(ctx); });
+
+#[test]
+fn uprobe_parser_receives_module_and_offset() {
+    unsafe extern "C" fn parse(_: Ptr, arg: Name, _: *mut Ptr) -> i32 {
+        return_if!(name_bytes(arg) != b"/proc/self/exe:123", INVALID);
+        0
     }
-    let c = ctx.cast::<Context>();
-    let ptr = (*c).slots.swap(null_mut(), AcqRel);
-    let len = (*c).slot_len.swap(0, AcqRel);
-    if !ptr.is_null() && len != 0 {
-        sys::shm::munmap(ptr.cast(), len * size_of::<Slot>());
+    // Empty ops and an inline handler with no spilled name.
+    let (mut backend, mut h): (Backend, Handler) = unsafe { core::mem::zeroed() };
+    backend.ops.parse = Some(parse);
+    h.ty = 6;
+    h.spill = -1;
+    h.value = 123;
+    for (dst, &b) in h.name.iter_mut().zip(b"/proc/self/exe") {
+        *dst = b as c_char;
     }
-    sys::shm::munmap(ctx.cast(), size_of::<Context>());
-    0
+    assert!(backend.parse(&h, false).is_ok());
 }
 
 #[cfg(test)]
