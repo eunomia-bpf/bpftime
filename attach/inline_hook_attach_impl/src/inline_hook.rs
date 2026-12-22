@@ -5,9 +5,9 @@ use super::{
 };
 use core::cell::UnsafeCell;
 use core::iter::successors;
-use core::mem::size_of_val;
-use core::ptr::{self, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
+use core::mem::{replace, size_of_val};
+use core::ptr::{self, null_mut, NonNull};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::*};
 
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
@@ -27,10 +27,10 @@ include!("../../common/ops.rs");
 type ForkCallback = unsafe extern "C" fn();
 extern "C" {
     fn getenv(name: Str) -> Str;
-    fn pthread_once(once: *mut i32, init: ForkCallback) -> i32;
     fn pthread_atfork(prepare: ForkCallback, parent: ForkCallback, child: ForkCallback) -> i32;
 }
 
+#[forbid(unsafe_code)]
 fn bpftime_inline_hook_ops() -> &'static Ops {
     &Ops {
         attach: Some(attach),
@@ -75,6 +75,14 @@ const EMPTY: State = State {
 };
 
 impl State {
+    #[forbid(unsafe_code)]
+    fn active(&self, kind: i32) -> impl Iterator<Item = &Link> {
+        self.links().filter(move |link| {
+            (link.kind == kind || (kind == FILTER && link.kind == REPLACE))
+                && !link.slot.owner.load(Acquire).is_null()
+        })
+    }
+
     // CONTROL or a reader pin keeps every link alive. Snapshot next before
     // yielding, so a callback appending at the tail cannot extend its own turn.
     fn links(&self) -> impl Iterator<Item = &Link> {
@@ -121,18 +129,16 @@ static LINKS: [Slot; CAPACITY] = [const {
     }
 }; CAPACITY];
 
+#[forbid(unsafe_code)]
 fn owner_key(owner: Addr) -> Addr {
-    if owner.is_null() {
-        LINKS.as_ptr().cast_mut().cast()
-    } else {
-        owner
-    }
+    NonNull::new(owner).map_or(LINKS.as_ptr().cast_mut().cast(), NonNull::as_ptr)
 }
 static mut NEXT_ID: i32 = 0;
 const WRITER: usize = 1 << (usize::BITS - 1);
 
 const RETRIES: usize = 128;
 
+#[forbid(unsafe_code)]
 fn retry(mut f: impl FnMut() -> i32) -> i32 {
     for _ in 0..RETRIES {
         let rc = f();
@@ -144,12 +150,14 @@ fn retry(mut f: impl FnMut() -> i32) -> i32 {
     -16
 }
 
+#[forbid(unsafe_code)]
 fn try_control() -> i32 {
     CONTROL
         .compare_exchange(0, 1, Acquire, Relaxed)
         .map_or(-16, |_| 0)
 }
 
+#[forbid(unsafe_code)]
 fn request_sweep() {
     if CONTROL.swap(SWEEP, AcqRel) == 0 {
         release_control();
@@ -168,18 +176,22 @@ fn release_control() {
     // A late request still has its site's retired bit set for reclamation.
     CONTROL.store(0, Release);
 }
-unsafe extern "C" fn register_fork() {
-    FORK_ERROR = pthread_atfork(prepare_fork, parent_fork, after_fork);
-}
-static mut FORK_ONCE: i32 = 0;
-static mut FORK_ERROR: i32 = 0;
-
 fn control(f: impl FnOnce() -> i32) -> i32 {
-    unsafe {
-        pthread_once(&raw mut FORK_ONCE, register_fork);
-        if FORK_ERROR != 0 {
-            return -FORK_ERROR;
-        }
+    // Linux pthread_once_t is a zero-initialized int. The static cell is
+    // shared for the life of the process and only pthread_once mutates it.
+    unsafe extern "C" {
+        safe fn pthread_once(once: &'static AtomicI32, init: extern "C" fn()) -> i32;
+    }
+    static ONCE: AtomicI32 = AtomicI32::new(0);
+    static ERROR: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn register_fork() {
+        let rc = unsafe { pthread_atfork(prepare_fork, parent_fork, after_fork) };
+        ERROR.store(rc, Relaxed);
+    }
+    pthread_once(&ONCE, register_fork);
+    let error = ERROR.load(Relaxed);
+    if error != 0 {
+        return -error;
     }
     if try_control() != 0 {
         return -16;
@@ -189,9 +201,21 @@ fn control(f: impl FnOnce() -> i32) -> i32 {
     rc
 }
 impl Site {
+    #[forbid(unsafe_code)]
+    fn pin(&self) -> bool {
+        let mut attempts = 0;
+        self.gate
+            .try_update(Acquire, Relaxed, |n| {
+                attempts += 1;
+                (attempts <= RETRIES && n < WRITER - 1).then_some(n.wrapping_add(1))
+            })
+            .is_ok()
+    }
+
     // The low bit identifies the current group, the upper bits count waiters.
     // Release the whole group together: the first callback to return from
     // destroy may still be pinned while it waits for another callback.
+    #[forbid(unsafe_code)]
     fn drain_readers(&self, pinned: bool) {
         // An external destructor cannot count itself as a reader. Its caller
         // may free the borrowed callback as soon as this void function returns.
@@ -220,6 +244,7 @@ impl Site {
         }
     }
 
+    #[forbid(unsafe_code)]
     fn unpin(&self) {
         // The last reader may differ from the destroyer. Hand off to the
         // current writer, or perform the sweep ourselves if CONTROL was free.
@@ -238,49 +263,15 @@ impl Site {
     }
 }
 
-unsafe fn arm(site: &Site, state: &mut State, pc: Addr, kind: i32) -> i32 {
-    if state.fault != 0 {
-        return state.fault;
-    }
-    let leave = (kind == LEAVE).then_some(dispatch::<LEAVE> as Callback);
-    if !state.handle.is_null() {
-        let rc = ih_set_leave(state.handle, leave);
-        return if rc < 0 { rc } else { ih_enable(state.handle) };
-    }
-    let mut options = Options {
-        entry: Some(dispatch::<ENTRY>),
-        leave,
-        replace: Some(dispatch::<FILTER>),
-        user: ptr::from_ref(site).cast_mut().cast(),
-        flags: IH_LIVE,
-    };
-    let mut rc = ih_attach(pc, &options, &mut state.handle);
-    // A failed live patch never implies permission to stop executing a page.
-    if rc == -95
-        && state.handle.is_null()
-        && cstr(getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())) == c"1"
-    {
-        options.flags = IH_QUIESCENT;
-        rc = ih_attach(pc, &options, &mut state.handle);
-    }
-    if !state.handle.is_null() {
-        state.pc = pc;
-        state.fault = rc; // Retain failed RX restoration for explicit recovery.
-    }
-    rc
-}
-
 unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
     if pc.is_null() || !TYPES.contains(&kind) {
         return -22;
     }
     control(|| {
         let by_pc = |addr| SITES.iter().find(|s| (*s.state.get()).pc == addr);
-        let Some(site) = by_pc(pc).or_else(|| by_pc(null_mut())) else {
-            return -28;
-        };
+        let site = by_pc(pc).or_else(|| by_pc(null_mut()));
         let slot = LINKS.iter().find(|s| (*s.link.get()).is_none());
-        let (Some(slot), Some(id)) = (slot, NEXT_ID.checked_add(1)) else {
+        let (Some(site), Some(slot), Some(id)) = (site, slot, NEXT_ID.checked_add(1)) else {
             return -28;
         };
         let publish = || {
@@ -299,18 +290,49 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
         // Existing callbacks may still be executing, including our caller.
         // Never take an exclusive reference to a published link here.
         let state = &*site.state.get();
+        let leave = (kind == LEAVE).then_some(dispatch::<LEAVE> as Callback);
         if let Some(tail) = state.links().last() {
-            if kind == LEAVE {
-                let rc = ih_set_leave(state.handle, Some(dispatch::<LEAVE>));
-                if rc < 0 {
-                    return rc;
-                }
+            let rc = leave.map_or(0, |_| ih_set_leave(state.handle, leave));
+            if rc < 0 {
+                return rc;
             }
             tail.next.store(publish(), Release);
             return id;
         }
         site.edit(|state| {
-            let rc = arm(site, state, pc, kind);
+            if state.fault != 0 {
+                return state.fault;
+            }
+            let rc = if state.handle.is_null() {
+                let mut options = Options {
+                    entry: Some(dispatch::<ENTRY>),
+                    leave,
+                    replace: Some(dispatch::<FILTER>),
+                    user: ptr::from_ref(site).cast_mut().cast(),
+                    flags: IH_LIVE,
+                };
+                let mut rc = ih_attach(pc, &options, &mut state.handle);
+                // Only explicit opt-in permits retrying a failed live patch.
+                if rc == -95
+                    && state.handle.is_null()
+                    && cstr(getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())) == c"1"
+                {
+                    options.flags = IH_QUIESCENT;
+                    rc = ih_attach(pc, &options, &mut state.handle);
+                }
+                if !state.handle.is_null() {
+                    state.pc = pc;
+                    state.fault = rc; // Retain failed RX restoration for explicit recovery.
+                }
+                rc
+            } else {
+                let rc = ih_set_leave(state.handle, leave);
+                if rc < 0 {
+                    rc
+                } else {
+                    ih_enable(state.handle)
+                }
+            };
             if rc < 0 {
                 return rc;
             }
@@ -330,9 +352,7 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
             continue;
         }
         let state = &*site.state.get();
-        let mut found = false;
-        let mut keep = false;
-        let mut keep_leave = false;
+        let (mut found, mut keep, mut keep_leave) = (false, false, false);
         for link in state.links() {
             if matches(link) {
                 found = true;
@@ -376,18 +396,16 @@ unsafe fn remove(owner: Addr, id: Option<i32>, reader: Option<&Site>) -> i32 {
             let mut at = &mut state.head;
             while let Some(l) = at.as_mut() {
                 let slot = l.slot;
-                if !matches(l) && !slot.owner.load(Acquire).is_null() {
-                    at = l.next.get_mut();
-                    continue;
+                if matches(l) || slot.owner.load(Acquire).is_null() {
+                    // Retain the revoked slot for reclamation on engine failure.
+                    slot.owner.store(null_mut(), Release);
+                    if rc >= 0 {
+                        *at = *l.next.get_mut();
+                        slot.link.get().write(None);
+                        continue;
+                    }
                 }
-                // Retain the revoked slot for reclamation on engine failure.
-                slot.owner.store(null_mut(), Release);
-                if rc < 0 {
-                    at = l.next.get_mut();
-                } else {
-                    *at = *l.next.get_mut();
-                    slot.link.get().write(None);
-                }
+                at = l.next.get_mut();
             }
             rc
         });
@@ -492,15 +510,16 @@ unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
 
 // bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
 #[cfg(target_arch = "x86_64")]
+#[forbid(unsafe_code)]
 fn registers(c: &Context, _: bool) -> [u64; 21] {
-    let g = &c.gpr;
-    let a = &c.args;
+    let (g, a) = (&c.gpr, &c.args);
     [
         g[15], g[14], g[13], g[12], g[6], g[1], g[11], g[10], a[5], a[4], c.retval, a[3], a[2],
         a[1], a[0], 0, c.ip, 0x33, c.flags, c.sp, 0x2b,
     ]
 }
 #[cfg(target_arch = "aarch64")]
+#[forbid(unsafe_code)]
 fn registers(c: &Context, leave: bool) -> [u64; 34] {
     let mut r = [0; 34];
     r[..31].copy_from_slice(&c.gpr[..31]);
@@ -508,9 +527,7 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
     if leave {
         r[0] = c.retval;
     }
-    r[31] = c.sp;
-    r[32] = c.ip;
-    r[33] = c.flags & !0xf;
+    r[31..].copy_from_slice(&[c.sp, c.ip, c.flags & !0xf]);
     r
 }
 
@@ -520,48 +537,33 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
         return;
     }
     let state = bpftime_callback_state();
-    if (*state).suppressed || (*state).depth != 0 {
-        return;
-    }
-    let mut attempts = 0;
-    let pin = site.gate.try_update(Acquire, Relaxed, |n| {
-        attempts += 1;
-        (attempts <= RETRIES && n < WRITER - 1).then_some(n.wrapping_add(1))
-    });
-    if pin.is_err() {
+    if (*state).suppressed || (*state).depth != 0 || !site.pin() {
         return;
     }
     let reader = tls!("inline_reader", *const Site);
     *reader = site;
-    let active = (*site.state.get()).links().filter(|link| {
-        (link.kind == KIND || (KIND == FILTER && link.kind == REPLACE))
-            && !link.slot.owner.load(Acquire).is_null()
-    });
-    let mut first = true;
-    for link in active {
+    for (index, link) in (*site.state.get()).active(KIND).enumerate() {
         (*state).depth = 1;
-        if first {
+        if index == 0 {
             (*state).generation = (*state).generation.wrapping_add(1);
-            first = false;
         }
-        let old_ip = core::mem::replace(&mut (*state).ip, (*c).ip as usize);
+        let old_ip = replace(&mut (*state).ip, (*c).ip as usize);
         let current = tls!("inline_current", *mut Context);
         *current = c;
         let callback = Override {
             set: (KIND == FILTER).then_some(set_result),
             data: c.cast(),
         };
-        let old = core::mem::replace(&mut (*state).override_cb, callback);
+        let old = replace(&mut (*state).override_cb, callback);
         let mut regs = registers(&*c, KIND == LEAVE);
         let mut result = 0;
-        let replace = link.kind == REPLACE;
         let rc = (link.run)(
             link.ctx,
             regs.as_mut_ptr().cast(),
             size_of_val(&regs),
             &mut result,
         );
-        if replace && rc >= 0 {
+        if link.kind == REPLACE && rc >= 0 {
             set_result(c.cast(), 0, result);
         }
         (*state).override_cb = old;
@@ -607,13 +609,6 @@ unsafe extern "C" fn destroy(owner: Addr) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-unsafe fn strip_pac(mut pc: u64) -> u64 {
-    // XPACLRI is a no-op on machines without pointer authentication.
-    core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
-    pc
-}
-
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let Some(c) = (*tls!("inline_current", *mut Context)).as_ref() else {
@@ -638,33 +633,32 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
                 addr as usize,
             ) == 0
     };
-    #[cfg(target_arch = "x86_64")]
-    let mut fp = c.gpr[6];
-    #[cfg(target_arch = "aarch64")]
-    let mut fp = c.gpr[29];
     // On leave the callee has already consumed its return address.
-    let saved = verihook::saved_return_pc();
-    let caller = if saved != 0 {
-        saved as u64
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut ret = [0];
-            if !c.sp.is_multiple_of(8) || !read(c.sp, &mut ret) {
-                return 1;
-            }
-            ret[0]
+    let saved = verihook::saved_return_pc() as u64;
+    #[cfg(target_arch = "x86_64")]
+    let (mut fp, caller) = {
+        let mut ret = [saved];
+        if saved == 0 && (!c.sp.is_multiple_of(8) || !read(c.sp, &mut ret)) {
+            return 1;
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            c.gpr[30]
-        }
+        (c.gpr[6], ret[0])
     };
+    #[cfg(target_arch = "aarch64")]
+    let (mut fp, caller) = (c.gpr[29], if saved == 0 { c.gpr[30] } else { saved });
     // A tail call can leave another pending return stub even in the saved PC.
     let mut cursor = usize::MAX;
-    let caller = verihook::resolve_return_pc(caller as usize, c.sp as usize, &mut cursor) as u64;
-    #[cfg(target_arch = "aarch64")]
-    let caller = strip_pac(caller);
+    let mut resolve = |pc: u64, min_sp| {
+        let pc = verihook::resolve_return_pc(pc as usize, min_sp, &mut cursor) as u64;
+        #[cfg(target_arch = "aarch64")]
+        // XPACLRI is a no-op on machines without pointer authentication.
+        let pc = {
+            let mut pc = pc;
+            core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
+            pc
+        };
+        pc
+    };
+    let caller = resolve(caller, c.sp as usize);
     if caller == 0 {
         return 1;
     }
@@ -676,14 +670,8 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
             break;
         }
         // The return slot belongs to a frame above this record's FP.
-        let pc = verihook::resolve_return_pc(
-            record[1] as usize,
-            (fp as usize).saturating_add(1),
-            &mut cursor,
-        ) as u64;
-        #[cfg(target_arch = "aarch64")]
-        let pc = strip_pac(pc);
-        frames.add(n).write(pc);
+        let min_sp = (fp as usize).saturating_add(1);
+        frames.add(n).write(resolve(record[1], min_sp));
         n += 1;
         if record[0] <= fp {
             break;
@@ -700,27 +688,16 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u6
     const ARGS: u64 = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
     let (out, value) = match ID {
         186 => return c.retval,
-        183 if a < ARGS => (b, c.args[a as usize]),
-        183 => return -22i64 as u64,
-        _ => (a, c.retval),
+        183 if a < ARGS && b != 0 => (b, c.args[a as usize]),
+        184 if a != 0 => (a, c.retval),
+        _ => return -22i64 as u64,
     };
-    if out == 0 {
-        return -22i64 as u64;
-    }
     (out as *mut u64).write_unaligned(value);
     0
 }
 
 unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
     register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
-}
-
-#[cfg(all(test, not(feature = "native-tests")))]
-unsafe fn destroy_from_reader(owner: Addr) {
-    let reader = tls!("inline_reader", *const Site);
-    *reader = &SITES[0];
-    destroy(owner);
-    *reader = core::ptr::null();
 }
 
 #[cfg(all(test, feature = "native-tests"))]
@@ -731,7 +708,7 @@ mod live;
 mod tests {
     extern crate std;
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -751,22 +728,52 @@ mod tests {
         0
     }
 
-    unsafe fn install(slot: &'static Slot, owner: Addr, kind: i32) {
-        unsafe extern "C" fn run(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
+    const OWNERS: [Addr; 2] = [null_mut(), ptr::dangling_mut()];
+
+    // Hold the registry exclusively from installation through the last join.
+    fn install(kind: i32, count: usize) -> MutexGuard<'static, ()> {
+        extern "C" fn run(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
             0
         }
-        let state = &mut *SITES[0].state.get();
-        slot.site
-            .store(core::ptr::from_ref(&SITES[0]).cast_mut(), Relaxed);
-        slot.owner.store(owner_key(owner), Release);
-        state.head = (*slot.link.get()).insert(Link {
-            slot,
-            id: 1,
-            kind,
-            run,
-            ctx: null_mut(),
-            next: AtomicPtr::new(state.head),
-        });
+        let guard = REGISTRY.lock().unwrap();
+        let site = &SITES[0];
+        for (i, slot) in LINKS[..count].iter().enumerate() {
+            unsafe {
+                let state = &mut *site.state.get();
+                slot.site.store(ptr::from_ref(site).cast_mut(), Relaxed);
+                slot.owner.store(owner_key(OWNERS[i]), Release);
+                state.head = (*slot.link.get()).insert(Link {
+                    slot,
+                    id: 1,
+                    kind,
+                    run,
+                    ctx: null_mut(),
+                    next: AtomicPtr::new(state.head),
+                });
+            }
+        }
+        guard
+    }
+
+    fn destroy_async(reader: bool, index: usize) -> thread::JoinHandle<()> {
+        thread::spawn(move || unsafe {
+            let current = tls!("inline_reader", *const Site);
+            if reader {
+                *current = &SITES[0];
+            }
+            destroy(OWNERS[index]);
+            *current = ptr::null();
+        })
+    }
+
+    // All destroyers have joined. Check both the list and the backing slots.
+    fn assert_links(count: usize) {
+        unsafe {
+            assert_eq!((*SITES[0].state.get()).links().count(), count);
+            for (i, slot) in LINKS[..2].iter().enumerate() {
+                assert_eq!((*slot.link.get()).is_some(), i < count);
+            }
+        }
     }
 
     fn wait_for(done: impl Fn() -> bool) {
@@ -780,15 +787,13 @@ mod tests {
     #[test]
     fn destroy_after_fork_timeout() {
         let _guard = REGISTRY.lock().unwrap();
-        let other = core::ptr::dangling_mut();
+        let other = OWNERS[1];
         LINKS[0].owner.store(owner_key(null_mut()), Release);
         LINKS[1].owner.store(other, Release);
         CONTROL.store(1, Release);
         prepare_fork();
         unsafe { after_fork() };
-        let worker = thread::spawn(|| unsafe {
-            destroy_from_reader(null_mut());
-        });
+        let worker = destroy_async(true, 0);
         wait_for(|| worker.is_finished());
         worker.join().unwrap();
         assert!(LINKS[0].owner.load(Acquire).is_null());
@@ -803,25 +808,13 @@ mod tests {
 
     #[test]
     fn concurrent_reentrant_destroy_drains_other_readers() {
-        let _guard = REGISTRY.lock().unwrap();
+        let _guard = install(LEAVE, 2);
         let site = &SITES[0];
         let start = ATTEMPTS.load(Acquire);
-        unsafe {
-            install(&LINKS[0], null_mut(), LEAVE);
-            install(&LINKS[1], core::ptr::dangling_mut(), LEAVE);
-        }
         // Two callbacks destroy their respective owners. Keep both pins
         // until both calls return, plus an ordinary reader that must drain.
         site.gate.store(WRITER | 3, Release);
-        let workers = [false, true].map(|second| {
-            thread::spawn(move || unsafe {
-                destroy_from_reader(if second {
-                    core::ptr::dangling_mut()
-                } else {
-                    null_mut()
-                });
-            })
-        });
+        let workers = [0, 1].map(|i| destroy_async(true, i));
         wait_for(|| site.destroyers.load(Acquire) >> 1 == 2);
         assert!(workers.iter().all(|w| !w.is_finished()));
         assert_eq!(ATTEMPTS.load(Acquire) - start, 1);
@@ -832,54 +825,46 @@ mod tests {
         }
         assert_eq!(site.destroyers.load(Acquire) >> 1, 0);
         assert_eq!(site.gate.fetch_and(!WRITER, AcqRel), WRITER | 2);
-        unsafe {
-            site.unpin();
-            assert!(!(*site.state.get()).head.is_null());
-            assert_eq!(try_control(), 0);
-            site.unpin();
-            assert!(!(*site.state.get()).head.is_null());
-            release_control();
-            assert!((*site.state.get()).head.is_null());
-            for slot in &LINKS[..2] {
-                assert!(slot.owner.load(Acquire).is_null());
-                assert!((*slot.link.get()).is_none());
-            }
-        }
+        site.unpin();
+        assert_links(2);
+        assert_eq!(try_control(), 0);
+        site.unpin();
+        assert_links(2);
+        release_control();
+        assert_links(0);
+        assert!(LINKS[..2].iter().all(|s| s.owner.load(Acquire).is_null()));
     }
 
     #[test]
     fn stalled_writer_does_not_block_detach_or_destroy() {
-        let _guard = REGISTRY.lock().unwrap();
+        let _guard = install(ENTRY, 1);
         let slot = &LINKS[0];
-        unsafe { install(slot, null_mut(), ENTRY) };
         assert_eq!(try_control(), 0);
         assert_eq!(unsafe { detach(null_mut(), 1) }, -16);
         assert!(!slot.owner.load(Acquire).is_null());
-        let worker = thread::spawn(|| unsafe { destroy(null_mut()) });
+        let worker = destroy_async(false, 0);
         wait_for(|| worker.is_finished());
         worker.join().unwrap();
         assert!(slot.owner.load(Acquire).is_null());
         assert_eq!(CONTROL.load(Acquire), SWEEP);
-        assert!(unsafe { (*slot.link.get()).is_some() });
+        assert_links(1);
         release_control();
-        assert!(unsafe { (*slot.link.get()).is_none() });
+        assert_links(0);
     }
 
     #[test]
     fn destroy_waits_for_all_readers() {
-        let _guard = REGISTRY.lock().unwrap();
+        let _guard = install(ENTRY, 1);
         let site = &SITES[0];
         let slot = &LINKS[0];
-        unsafe { install(slot, null_mut(), ENTRY) };
         site.gate.store(2, Release);
-        let worker = thread::spawn(|| unsafe { destroy(null_mut()) });
+        let worker = destroy_async(false, 0);
         wait_for(|| slot.owner.load(Acquire).is_null());
         for readers in [2, 1] {
             assert!(!worker.is_finished());
             assert_eq!(site.gate.fetch_sub(1, Release), readers);
         }
         worker.join().unwrap();
-        assert!(unsafe { (*site.state.get()).head.is_null() });
-        assert!(unsafe { (*slot.link.get()).is_none() });
+        assert_links(0);
     }
 }
