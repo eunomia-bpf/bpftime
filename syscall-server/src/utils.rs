@@ -70,7 +70,7 @@ extern "C" fn detach() {
 }
 type Init = unsafe extern "C" fn(Ptr) -> bool;
 unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" fn()) -> i32 {
-    #[cfg(all(feature = "context", target_os = "linux", not(test)))]
+    #[cfg(all(feature = "context", target_os = "linux"))]
     let _guard = context::Starting::enter();
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
@@ -113,8 +113,7 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
 
 // Positive values denote startup in progress (owner PID) or not yet started.
 // A child may take over an incomplete initialization inherited across fork.
-#[no_mangle]
-pub(super) unsafe extern "C" fn bpftime_start_up(
+pub(super) unsafe fn bpftime_start_up(
     ctx: Ptr,
     cuda: Option<Init>,
     configure: unsafe extern "C" fn(),
@@ -230,7 +229,7 @@ fn pmu(&(name, fallback, format, ref cached): &Pmu) -> i32 {
     if current >= 0 {
         return current;
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(native_tests)))]
     let name = &pmu_tests::fixture(name);
     let value = read_pmu(name, fallback, format);
     if value < 0 {
@@ -254,20 +253,16 @@ fn read_pmu(name: &CStr, fallback: i32, format: bool) -> i32 {
         .and_then(number)
         .map_or(-5, |n| n as i32)
 }
-#[no_mangle]
-pub(super) extern "C" fn determine_uprobe_perf_type() -> i32 {
+pub(super) fn determine_uprobe_perf_type() -> i32 {
     pmu(&PMUS[0])
 }
-#[no_mangle]
-pub(super) extern "C" fn determine_uprobe_retprobe_bit() -> i32 {
+pub(super) fn determine_uprobe_retprobe_bit() -> i32 {
     pmu(&PMUS[1])
 }
-#[no_mangle]
-pub(super) extern "C" fn determine_kprobe_perf_type() -> i32 {
+pub(super) fn determine_kprobe_perf_type() -> i32 {
     pmu(&PMUS[2])
 }
-#[no_mangle]
-pub(super) extern "C" fn determine_kprobe_retprobe_bit() -> i32 {
+pub(super) fn determine_kprobe_retprobe_bit() -> i32 {
     pmu(&PMUS[3])
 }
 
@@ -284,10 +279,10 @@ const BASE: u32 = 0x40000000;
 const fn syscall_entry(nr: u32) -> u32 {
     BASE + 2 * (nr + 1)
 }
-#[cfg(all(feature = "context", not(test)))]
+#[cfg(feature = "context")]
 pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
 
-#[cfg(all(feature = "context", not(test)))]
+#[cfg(feature = "context")]
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
     // hosts with and without a readable tracing filesystem.
@@ -335,7 +330,7 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
     }
     umount
 }
-fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
+pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
     if event_list(p) {
         return matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0);
@@ -365,14 +360,8 @@ fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     };
     append(out, start, decimal(n, &mut [0; 10]))
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_synthetic_content(path: Name, out: &mut Path) -> bool {
-    out[0] = 0;
-    content(CStr::from_ptr(path), out).is_some()
-}
 
-#[no_mangle]
-pub(super) unsafe extern "C" fn bpftime_redirect_at(
+pub(super) unsafe fn bpftime_redirect_at(
     fd: i32,
     file: Name,
     writable: bool,
@@ -437,21 +426,12 @@ ffffffff81200700 T x86_fsbase_write_task
 ffffffff81200800 T tls_set
 ffffffff82000000 T _etext
 ";
-#[no_mangle]
-extern "C" fn bpftime_kallsyms_fallback(len: &mut usize) -> *const u8 {
-    *len = FALLBACK.len();
-    FALLBACK.as_ptr()
-}
 fn hidden(data: &[u8]) -> bool {
     data.split(|&b| b == b'\n').all(|line| {
         line.iter()
             .position(|&b| b == b' ')
             .is_none_or(|i| line.iter().take(i).all(|&b| b == b'0'))
     })
-}
-#[no_mangle]
-unsafe extern "C" fn bpftime_kallsyms_hidden(data: *const u8, len: usize) -> bool {
-    len == 0 || hidden(core::slice::from_raw_parts(data, len))
 }
 fn rewrite(data: &mut [u8], next: &mut u64) {
     const FS: u64 = 0xffffffff81200700;
@@ -484,12 +464,6 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
             *b = b"0123456789abcdef"[(addr & 15) as usize];
             addr >>= 4;
         }
-    }
-}
-#[no_mangle]
-unsafe extern "C" fn bpftime_rewrite_kallsyms(data: *mut u8, len: usize, next: &mut u64) {
-    if len > 0 {
-        rewrite(core::slice::from_raw_parts_mut(data, len), next)
     }
 }
 fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
@@ -640,10 +614,6 @@ impl Directory {
 fn kallsyms(path: &[u8]) -> bool {
     path == b"/proc/kallsyms"
 }
-#[no_mangle]
-unsafe extern "C" fn is_synthetic_kallsyms_path(path: Name) -> bool {
-    !path.is_null() && kallsyms(CStr::from_ptr(path).to_bytes())
-}
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
@@ -702,16 +672,11 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         Some(())
     })
 }
-#[no_mangle]
-pub(super) unsafe extern "C" fn bpftime_redirect(
-    path: Name,
-    writable: bool,
-    out: &mut Path,
-) -> bool {
+pub(super) unsafe fn bpftime_redirect(path: Name, writable: bool, out: &mut Path) -> bool {
     !path.is_null() && redirect(CStr::from_ptr(path), writable, out).is_some()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(native_tests)))]
 mod pmu_tests {
     extern crate std;
     use super::*;
@@ -726,7 +691,7 @@ mod pmu_tests {
     #[test]
     fn synthetic_pmus_match_dispatch() {
         let cases = [
-            (determine_uprobe_perf_type as extern "C" fn() -> i32, 7, 9),
+            (determine_uprobe_perf_type as fn() -> i32, 7, 9),
             (determine_uprobe_retprobe_bit, 3, 0),
             (determine_kprobe_perf_type, 6, 8),
             (determine_kprobe_retprobe_bit, 3, 0),
@@ -737,7 +702,7 @@ mod pmu_tests {
             let prefix = if *format { "config:" } else { "" };
             let check = |value| {
                 let mut out = [0xff; 4096];
-                assert!(unsafe { bpftime_synthetic_content(path.as_ptr(), &mut out) });
+                content(path, &mut out).unwrap();
                 let text = CStr::from_bytes_until_nul(&out).unwrap();
                 assert_eq!(text.to_bytes(), std::format!("{prefix}{value}").as_bytes());
                 assert_eq!(read(), value);
@@ -751,4 +716,47 @@ mod pmu_tests {
             cached.store(-1, Relaxed);
         }
     }
+}
+
+#[test]
+fn synthetic_kallsyms() {
+    use std::{collections::HashSet, fmt::Write, string::String};
+    let fallback = core::str::from_utf8(FALLBACK).unwrap();
+    assert!(fallback.lines().count() >= 3 && fallback.contains(" T _stext"));
+    for row in fallback.lines() {
+        let mut fields = row.split_whitespace();
+        assert_ne!(u64::from_str_radix(fields.next().unwrap(), 16).unwrap(), 0);
+        assert!(fields.count() >= 2);
+    }
+    for name in [
+        "_etext",
+        "copy_from_user_nofault",
+        "nmi_uaccess_okay",
+        "finish_task_switch",
+    ] {
+        assert!(fallback.contains(name))
+    }
+    assert!(kallsyms(b"/proc/kallsyms"));
+    assert!(!kallsyms(b"/proc/self/status") && !kallsyms(b"/proc/kallsyms.bak"));
+    assert!(!hidden(FALLBACK));
+    assert!(!hidden(
+        b"0000000000000000 T _stext\nffffffffc0123456 t nf_conntrack_in\t[livepatch]\n"
+    ));
+    let mut text = String::new();
+    for name in ["__sys_connect", "x86_fsbase_write_task", "tls_set"] {
+        writeln!(text, "0000000000000000 T {name}").unwrap();
+    }
+    for i in 0..8000 {
+        writeln!(text, "0000000000000000 T symbol_{i}").unwrap()
+    }
+    let mut bytes = text.into_bytes();
+    assert!(hidden(&bytes));
+    rewrite(&mut bytes, &mut 0xffffffff81010000);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("__sys_connect"));
+    assert!(text.contains("ffffffff81200700 T x86_fsbase_write_task"));
+    assert!(text.contains("ffffffff81200800 T tls_set"));
+    let unique: HashSet<_> = text.lines().map(|s| &s[..16]).collect();
+    assert_eq!(unique.len(), 8003);
+    assert!(!unique.contains("0000000000000000"));
 }

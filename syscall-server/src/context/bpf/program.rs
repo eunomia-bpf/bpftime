@@ -254,3 +254,6 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     out(if ctx { 44 } else { 12 }, len);
     Some(if copied < len { -ENOSPC } else { 0 })
 }
+
+#[cfg(all(test, native_tests))]
+mod tests;

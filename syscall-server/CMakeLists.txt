@@ -18,7 +18,7 @@ if(NOT DEFINED DEFAULT_LOGGER_OUTPUT_PATH)
 endif()
 
 # Ordinary consumers must never acquire the preload constructor or override
-# libc startup. The failure suite links the notifier without the interposer.
+# libc startup.
 function(syscall_archive target)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/${target})
   set(archive ${dir}/${rust_triple}/release/libbpftime_syscall_server_rs.a)
@@ -123,39 +123,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
   add_subdirectory(test)
 endif()
 
-# Intercept raw kernel calls in the failure suite.
-if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64)$")
-  syscall_archive(syscall_notifier_rs --no-default-features --features notifier)
-  add_executable(bpftime_seccomp_failure_tests
-      test/test_seccomp_failure.cc)
-  target_include_directories(bpftime_seccomp_failure_tests PRIVATE
-    "../runtime/include"
-    ${SPDLOG_INCLUDE}
-  )
-  target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
-    syscall_notifier_rs runtime Catch2::Catch2WithMain spdlog::spdlog)
-  target_link_options(bpftime_seccomp_failure_tests PRIVATE
-    -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach)
-  add_test(NAME bpftime_seccomp_failure_tests COMMAND bpftime_seccomp_failure_tests)
-endif()
-
-# Rootless map_files resolution: fallback/validation logic plus a live
-# /proc/<pid>/map_files range exercised without CAP_SYS_ADMIN. Links the real
-# raw-syscall archive instead of the --wrap seams used above.
-if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_executable(bpftime_rootless_map_files_tests
-      test/test_rootless_map_files.cc)
-  target_include_directories(bpftime_rootless_map_files_tests PRIVATE
-    "../runtime/include"
-    ${SPDLOG_INCLUDE}
-  )
-  target_link_libraries(bpftime_rootless_map_files_tests PRIVATE
-      syscall_rs runtime bpftime_perf_event_attach_impl Catch2::Catch2WithMain spdlog::spdlog)
-  add_test(NAME bpftime_rootless_map_files_tests
-           COMMAND bpftime_rootless_map_files_tests)
-endif()
-
 # ---------------------------------------------------------------------------
 # Architecture guard: fail configure if the syscall server regains a
 # Frida/Capstone-bearing attach/ dependency. It greps the actual sources.
@@ -204,47 +171,27 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Test syscall emulation, local epoll and rootless seccomp.
-if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  if(NOT CMAKE_CROSSCOMPILING)
-    find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-    set(load_test ${CMAKE_CURRENT_BINARY_DIR}/prog_load)
-    add_custom_command(OUTPUT ${load_test}
-      COMMAND ${RUSTC_EXECUTABLE} --edition 2021 ${CMAKE_CURRENT_SOURCE_DIR}/test/prog_load.rs -o ${load_test}
-      DEPENDS test/prog_load.rs VERBATIM)
-    add_custom_target(bpftime_prog_load_test ALL DEPENDS ${load_test} bpftime-syscall-server)
-    string(RANDOM LENGTH 12 load_id)
-    if(BPFTIME_LLVM_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64|riscv64)$")
-      add_executable(bpftime_aot_host test/aot.c)
-      target_link_libraries(bpftime_aot_host PRIVATE runtime)
-      add_dependencies(bpftime_prog_load_test bpftime_aot_host)
-      set(load_host $<TARGET_FILE:bpftime_aot_host>)
-    endif()
-    add_test(NAME bpftime_prog_load_errno COMMAND ${load_test} ${load_host})
-    set_tests_properties(bpftime_prog_load_errno PROPERTIES ENVIRONMENT
-      "LD_PRELOAD=$<TARGET_FILE:bpftime-syscall-server>;BPFTIME_GLOBAL_SHM_NAME=bpftime-load-${load_id};BPFTIME_MAX_FD_COUNT=128")
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND NOT CMAKE_CROSSCOMPILING)
+  find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+  set(load_test ${CMAKE_CURRENT_BINARY_DIR}/prog_load)
+  add_custom_command(OUTPUT ${load_test}
+    COMMAND ${RUSTC_EXECUTABLE} --edition 2021 ${CMAKE_CURRENT_SOURCE_DIR}/test/prog_load.rs -o ${load_test}
+    DEPENDS test/prog_load.rs VERBATIM)
+  add_custom_target(bpftime_prog_load_test ALL DEPENDS ${load_test} bpftime-syscall-server)
+  string(RANDOM LENGTH 12 load_id)
+  if(BPFTIME_LLVM_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64|riscv64)$")
+    add_executable(bpftime_aot_host test/aot.c)
+    target_link_libraries(bpftime_aot_host PRIVATE runtime)
+    add_dependencies(bpftime_prog_load_test bpftime_aot_host)
+    set(load_host $<TARGET_FILE:bpftime_aot_host>)
   endif()
-  syscall_archive(syscall_context_rs --no-default-features --features context)
-  set(_syscall_server_test_sources
-      test/test_epoll.cc
-      test/test_mocked_file_fd.cc
-      test/test_handle_fd_reservation.cc
-      test/test_memfd_create.cc
-      test/test_tracepoint_id.cc
-      test/test_prog_test_run.cc)
+  add_test(NAME bpftime_prog_load_errno COMMAND ${load_test} ${load_host})
+  set_tests_properties(bpftime_prog_load_errno PROPERTIES ENVIRONMENT
+    "LD_PRELOAD=$<TARGET_FILE:bpftime-syscall-server>;BPFTIME_GLOBAL_SHM_NAME=bpftime-load-${load_id};BPFTIME_MAX_FD_COUNT=128")
 
-  if(BPFTIME_BUILD_WITH_LIBBPF)
-    list(APPEND _syscall_server_test_sources
-      test/test_synthetic_kallsyms.cc
-      test/test_system_analysis_ptregs.cc)
-  endif()
-
-  # The rootless USER_NOTIF entry and its cBPF fast path are x86_64-only;
-  # unset helper-path variables expand to empty strings in file(GENERATE).
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    list(APPEND _syscall_server_test_sources
-      test/test_rootless_seccomp_constructor.cc
-      test/test_seccomp_fastpath.cc
-      test/test_dup3_equal_fd.cc)
+  set(helpers bpftime-runtime-options-test-helper)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     add_executable(bpftime-rootless-custom-start-helper
       test/assets/rootless_start_helper.c)
     target_compile_definitions(bpftime-rootless-custom-start-helper PRIVATE BPFTIME_CUSTOM_START=1)
@@ -259,34 +206,40 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       test/assets/seccomp_fastpath_helper.c)
     set_property(TARGET bpftime-seccomp-fastpath-test-helper
                  PROPERTY C_STANDARD 11)
-    set(_rootless_custom_helper_expr "$<TARGET_FILE:bpftime-rootless-custom-start-helper>")
-    set(_rootless_normal_helper_expr "$<TARGET_FILE:bpftime-rootless-normal-start-helper>")
-    set(_seccomp_fastpath_helper_expr "$<TARGET_FILE:bpftime-seccomp-fastpath-test-helper>")
+    list(APPEND helpers bpftime-rootless-custom-start-helper
+      bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)
   endif()
-  add_executable(bpftime-runtime-options-test-helper
-    test/assets/runtime_options_test_helper.c)
+  add_executable(bpftime-runtime-options-test-helper test/assets/runtime_options_test_helper.c)
   set_property(TARGET bpftime-runtime-options-test-helper PROPERTY C_STANDARD 99)
-  add_executable(bpftime_syscall_server_tests ${_syscall_server_test_sources})
-  target_link_options(bpftime_syscall_server_tests PRIVATE
-    -Wl,--wrap=dlsym -Wl,--wrap=bpftime_perf_event_raw)
-  target_link_libraries(bpftime_syscall_server_tests PRIVATE
-    syscall_context_rs runtime atomic
-    bpftime_syscall_trace_attach_impl
-    bpftime_perf_event_attach_impl
-    Catch2::Catch2WithMain spdlog::spdlog ${CMAKE_DL_LIBS})
-  if(BPFTIME_BUILD_WITH_LIBBPF)
-    target_link_libraries(bpftime_syscall_server_tests PRIVATE bpftime_kernel_user_map_impl)
+
+  # Exercise dispatch in-process without interposing on the test harness.
+  set(libs bpftime_perf_event_attach_impl bpftime_syscall_trace_attach_impl bpftime_vm)
+  if(BPFTIME_UBPF_JIT)
+    list(APPEND libs bpftime_ubpf_vm)
   endif()
-  target_include_directories(bpftime_syscall_server_tests PRIVATE
-    ${CMAKE_CURRENT_BINARY_DIR})
-  add_dependencies(bpftime_syscall_server_tests bpftime-syscall-server
-    bpftime-runtime-options-test-helper)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    add_dependencies(bpftime_syscall_server_tests bpftime-rootless-custom-start-helper bpftime-rootless-normal-start-helper bpftime-seccomp-fastpath-test-helper)
+  if(BPFTIME_LLVM_JIT)
+    list(APPEND libs bpftime-syscall-backends)
   endif()
-  file(GENERATE
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shm_allocation_test_paths.hpp"
-    CONTENT "#define BPFTIME_TEST_LOADER \"$<TARGET_FILE:bpftime-runtime-options-test-helper>\"\n#define BPFTIME_SYSCALL_SERVER_LIBRARY \"$<TARGET_FILE:bpftime-syscall-server>\"\n#define BPFTIME_ROOTLESS_CUSTOM_START_HELPER \"${_rootless_custom_helper_expr}\"\n#define BPFTIME_ROOTLESS_NORMAL_START_HELPER \"${_rootless_normal_helper_expr}\"\n#define BPFTIME_SECCOMP_FASTPATH_TEST_HELPER \"${_seccomp_fastpath_helper_expr}\"\n")
-  add_test(NAME bpftime_syscall_server_tests
-           COMMAND bpftime_syscall_server_tests)
+  set(args "-Wl,--wrap=bpftime_perf_event_raw,--wrap=dlsym,--start-group ${runtime_archive}")
+  foreach(lib IN LISTS libs)
+    string(APPEND args " $<TARGET_FILE:${lib}>")
+  endforeach()
+  string(APPEND args " -Wl,--end-group -latomic -lrt -lgcc -lc")
+  if(TEST_LCOV)
+    string(APPEND args " -lgcov")
+  endif()
+  set(rsp ${CMAKE_CURRENT_BINARY_DIR}/syscall.rsp)
+  file(GENERATE OUTPUT ${rsp} CONTENT "${args}")
+  set(cmd ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
+      "BPFTIME_TEST_RSP=${rsp}" "BPFTIME_TEST_LIB=$<TARGET_FILE:bpftime-syscall-server>"
+      ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_syscall_server_rs
+      --no-default-features --features context,notifier --lib
+      --target-dir ${CMAKE_CURRENT_BINARY_DIR}/tests)
+  add_custom_target(bpftime_syscall_server_tests ALL COMMAND ${cmd} --no-run
+    DEPENDS bpftime-syscall-server ${helpers} ${libs} VERBATIM)
+  add_test(NAME bpftime_syscall_server_tests COMMAND ${cmd} -- --test-threads=1)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|ARM64|arm64)$")
+    add_custom_target(bpftime_seccomp_failure_tests DEPENDS bpftime_syscall_server_tests)
+    add_test(NAME bpftime_seccomp_failure_tests COMMAND ${cmd} seccomp_notifier::)
+  endif()
 endif()
