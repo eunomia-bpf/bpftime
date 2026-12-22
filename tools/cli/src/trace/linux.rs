@@ -14,17 +14,19 @@ fn shm_path() -> PathBuf {
     path.into()
 }
 
-extern "C" {
-    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+unsafe extern "C" {
+    safe fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
     fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
-    fn geteuid() -> u32;
-    fn bpftime_pid_slots(server: bool) -> *const AtomicI32;
+    safe fn geteuid() -> u32;
+    fn mkdtemp(template: *mut c_char) -> *mut c_char;
+    fn umask(mode: u32) -> u32;
+    fn bpftime_pid_slots(server: bool) -> *const [AtomicI32; 1024];
     fn bpftime_rs_lifecycle_lock(name: *const c_char, reader: bool) -> i32;
     fn bpftime_rs_lifecycle_unlock(fd: i32);
 }
 
 pub(super) fn ipc_socket() -> io::Result<UnixStream> {
-    let fd = unsafe { socket(1, 1 | 0x80000, 0) }; // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+    let fd = socket(1, 1 | 0x80000, 0); // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -59,17 +61,15 @@ fn request(pid: i32, message: &str) -> CliResult<()> {
 }
 
 fn detach_pid(pid: i32, context: &str) -> i32 {
-    match request(pid, "detach") {
-        Ok(()) => 0,
-        Err(e) => {
-            log!("warning", "{context}: {e}");
-            1
-        }
+    if let Err(e) = request(pid, "detach") {
+        log!("warning", "{context}: {e}");
+        return 1;
     }
+    0
 }
 
 fn owner(pid: i32, cmd: &mut Command) -> Option<(u32, u32)> {
-    if unsafe { geteuid() } != 0 {
+    if geteuid() != 0 {
         return None;
     }
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
@@ -100,8 +100,8 @@ fn owner(pid: i32, cmd: &mut Command) -> Option<(u32, u32)> {
 }
 
 fn ready() -> bool {
+    let name = CString::new(shm_name().into_vec()).unwrap();
     unsafe {
-        let name = CString::new(shm_name().as_bytes()).unwrap();
         let fd = bpftime_rs_lifecycle_lock(name.as_ptr(), true);
         if fd >= 0 {
             bpftime_rs_lifecycle_unlock(fd);
@@ -116,13 +116,13 @@ extern "C" fn interrupt(_: i32) {
 }
 
 pub fn detach_all() -> i32 {
-    let slots = unsafe { bpftime_pid_slots(false) };
-    if slots.is_null() {
+    let Some(slots) = (unsafe { bpftime_pid_slots(false).as_ref() }) else {
         return 1;
-    }
+    };
     // Snapshot the runtime's client table before sending any requests.
-    let pids: Vec<_> = (0..1024)
-        .map(|i| unsafe { (*slots.add(i)).load(Acquire) })
+    let pids: Vec<_> = slots
+        .iter()
+        .map(|slot| slot.load(Acquire))
         .filter(|&pid| pid > 0)
         .collect();
     if pids.is_empty() {
@@ -137,11 +137,7 @@ pub fn detach_all() -> i32 {
 pub fn follow(pid: i32, agent: &Path, mut child: Child, dir: Option<Directory>) -> Exit {
     let mut running = || matches!(child.try_wait(), Ok(None));
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
-    for sig in [INT, TERM] {
-        unsafe {
-            signal(sig, interrupt as *const () as usize);
-        }
-    }
+    handle(&[INT, TERM], interrupt);
     for _ in 0..60 {
         if !running() || shm_path().exists() && ready() {
             break;
@@ -164,9 +160,7 @@ pub fn follow(pid: i32, agent: &Path, mut child: Child, dir: Option<Directory>) 
     }
     let rc = attached.map(|_| detach_pid(pid, "trace: agent IPC detach failed"));
     if INTERRUPTED.load(Relaxed) && running() {
-        unsafe {
-            kill(child.id() as i32, INT);
-        }
+        kill(child.id() as i32, INT);
         let _ = child.wait();
     }
     rc
@@ -202,10 +196,6 @@ impl Drop for Directory {
 
 pub fn prepare(pid: i32, cmd: &mut Command) -> Option<Directory> {
     let ids = owner(pid, cmd);
-    extern "C" {
-        fn mkdtemp(template: *mut c_char) -> *mut c_char;
-        fn umask(mode: u32) -> u32;
-    }
     let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let candidates = argv

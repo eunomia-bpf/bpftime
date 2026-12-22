@@ -75,10 +75,8 @@ pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
         inherited(),
         &[("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())],
     );
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
-    CHILD.store(child.id() as i32, Relaxed);
+    let child =
+        spawn(&mut cmd).map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
     log!("info", "trace: loader pid={}", child.id());
     #[cfg(target_os = "macos")]
     let rc = {
