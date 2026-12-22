@@ -37,16 +37,15 @@ impl Helpers {
             lddw: Lddw::default(),
         }
     }
-    pub fn register(&mut self, id: u32) -> Option<u32> {
+    pub fn register(&mut self, id: u32) -> Option<(u32, &mut usize)> {
         // A failed re-registration at capacity must not reuse the old slot.
-        for old in &mut self.ids {
-            if *old == Some(id) {
-                *old = None;
-            }
+        if let Some(old) = self.slot(id) {
+            *self.ids.get_mut(old)? = None;
         }
+        let target = self.targets.get_mut(self.count)?;
         *self.ids.get_mut(self.count)? = Some(id);
         self.count += 1;
-        Some(self.count as u32)
+        Some((self.count as u32, target))
     }
 
     fn slot(&self, id: u32) -> Option<usize> {
@@ -125,7 +124,7 @@ mod tests {
     #[test]
     fn negative_call_does_not_alias_max_id() {
         let mut h = Helpers::new();
-        assert_eq!(h.register(u32::MAX), Some(1));
+        assert_eq!(h.register(u32::MAX).map(|(slot, _)| slot), Some(1));
         let mut call = [Insn {
             code: 0x85,
             imm: -1,
