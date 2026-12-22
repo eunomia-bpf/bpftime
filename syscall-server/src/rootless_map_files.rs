@@ -21,36 +21,25 @@ unsafe extern "C" {
 const EPERM: i32 = -1;
 const EACCES: i32 = -13;
 
-fn open(path: &Path, flags: i32, mode: u32) -> i32 {
-    let name = path.as_ptr() as i64;
-    unsafe { raw(OPENAT, AT_FDCWD, name, flags.into(), mode.into(), 0, 0) as i32 }
-}
-fn stat(path: &Path) -> (i32, File) {
-    // Both Linux ABIs start with st_dev and st_ino. Reserve the larger stat size.
-    let mut st = [0u64; 18];
-    let (name, buf) = (path.as_ptr() as i64, st.as_mut_ptr() as i64);
-    let rc = unsafe { raw(FSTATAT, AT_FDCWD, name, buf, 0, 0, 0) };
-    let [dev, ino, ..] = st;
-    (rc as i32, File { dev, ino })
+fn stat(path: &Path) -> Result<File, i32> {
+    let [dev, ino, ..] = Stat::path(path.as_ptr() as i64, 0)?.0;
+    Ok(File { dev, ino })
 }
 
-fn pick_file(rc: i32, root: Option<&File>, local: Option<&File>, file: File) -> i32 {
-    match rc {
-        _ if !cfg!(target_os = "linux") => 0,
-        0 if root.is_some_and(|s| file.matches(s)) => 1,
-        EPERM | EACCES if local.is_some_and(|s| file.matches(s)) => 2,
-        _ => 0,
+#[forbid(unsafe_code)]
+fn pick_file(
+    file: File,
+    root: Result<File, i32>,
+    local: impl FnOnce() -> Option<File>,
+) -> Option<bool> {
+    match root {
+        Ok(st) if file.matches(&st) => Some(false),
+        Err(EPERM | EACCES) => file.matches(&local()?).then_some(true),
+        _ => None,
     }
 }
 
-pub(super) unsafe fn parse(path: Name) -> Option<(i32, (u64, u64))> {
-    if !cfg!(target_os = "linux") || path.is_null() {
-        return None;
-    }
-    maps::parse(CStr::from_ptr(path).to_bytes())
-}
-
-pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> Option<()> {
+pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<()> {
     let path = &mut out.accessible;
     let mut digits = [0; 10];
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
@@ -61,42 +50,26 @@ pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> 
     };
     let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
     join(path, &[b"/proc/", pid, b"/root", name.to_bytes()])?;
-    let (rc, root) = stat(path);
-    let local = if matches!(rc, EPERM | EACCES) {
-        let (rc, st) = stat(&out.logical);
-        (rc == 0).then_some(st)
-    } else {
-        None
-    };
-    match pick_file(rc, Some(&root), local.as_ref(), file) {
-        1 => (),
-        2 => *path = out.logical,
-        _ => return None,
+    if pick_file(file, stat(path), || stat(&out.logical).ok())? {
+        *path = out.logical;
     }
     Some(())
 }
 
-pub(super) unsafe fn open_backing(path: Name, flags: i32, mode: u32) -> i32 {
-    if cfg!(target_os = "macos") {
-        return -78;
-    }
+pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     let mut out = Resolution::EMPTY;
-    let resolved = parse(path).and_then(|link| resolve(link, &mut out));
-    if resolved.is_none() {
+    if resolve(link, &mut out).is_none() {
         return EACCES;
     }
-    open(&out.accessible, flags, mode)
+    let name = out.accessible.as_ptr() as i64;
+    unsafe { raw(OPENAT, AT_FDCWD, name, flags.into(), mode.into(), 0, 0) as i32 }
 }
-pub(super) unsafe fn fopen_map_files(path: Name, flags: Name) -> Ptr {
-    if flags.is_null() || cfg!(target_os = "macos") {
-        posix(if cfg!(target_os = "macos") {
-            -78
-        } else {
-            -EINVAL
-        });
+pub(super) fn fopen_map_files(link: maps::Link, flags: Option<&CStr>) -> Ptr {
+    let Some(flags) = flags else {
+        posix(-EINVAL);
         return null_mut();
-    }
-    let mode = CStr::from_ptr(flags).to_bytes();
+    };
+    let mode = flags.to_bytes();
     let has = |c| mode.contains(&c);
     let create = match (has(b'w'), has(b'a')) {
         (true, _) => 0o1100, // O_CREAT | O_TRUNC
@@ -105,11 +78,11 @@ pub(super) unsafe fn fopen_map_files(path: Name, flags: Name) -> Ptr {
     };
     let access = if has(b'+') { 2 } else { i32::from(create != 0) };
     let oflag = create | access | if has(b'e') { CLOEXEC } else { 0 };
-    let fd = posix(open_backing(path, oflag, 0o666));
+    let fd = posix(open_backing(link, oflag, 0o666));
     if fd < 0 {
         return null_mut();
     }
-    let fp = fdopen(fd, flags);
+    let fp = unsafe { fdopen(fd, flags.as_ptr()) };
     if fp.is_null() {
         drop(Fd(fd.into()));
     }
@@ -124,7 +97,6 @@ fn exact_links_and_file_identity() {
         Some((1234, (0x7f0000, 0x7f1000)))
     );
     assert!(maps::parse(b"/proc/1/map_files/0-1").is_some());
-    assert!(unsafe { parse(core::ptr::null()) }.is_none());
     for s in [
         "",
         "/proc/0/map_files/1-2",
@@ -138,16 +110,17 @@ fn exact_links_and_file_identity() {
     }
     let choose = |rc, dev, ino, want| {
         let st = File { dev, ino };
-        pick_file(rc, Some(&st), Some(&st), File { dev: 1, ino: want })
+        let root = if rc == 0 { Ok(st) } else { Err(rc) };
+        pick_file(File { dev: 1, ino: want }, root, || Some(File { dev, ino }))
     };
     for dev in [1, 2] {
-        assert_eq!(choose(0, dev, 42, 42), 1);
+        assert_eq!(choose(0, dev, 42, 42), Some(false));
         for err in [EPERM, EACCES] {
-            assert_eq!(choose(err, dev, 42, 42), 2)
+            assert_eq!(choose(err, dev, 42, 42), Some(true))
         }
     }
-    assert_eq!(choose(EACCES, 1, 43, 42), 0);
-    assert_eq!(choose(-2, 1, 42, 42), 0);
-    assert_eq!(choose(0, 1, 99, 0), 1);
-    assert_eq!(choose(EPERM, 2, 99, 0), 0);
+    assert_eq!(choose(EACCES, 1, 43, 42), None);
+    assert_eq!(choose(-2, 1, 42, 42), None);
+    assert_eq!(choose(0, 1, 99, 0), Some(false));
+    assert_eq!(choose(EPERM, 2, 99, 0), None);
 }

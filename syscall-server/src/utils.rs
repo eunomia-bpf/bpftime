@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use core::sync::atomic::{AtomicI32, Ordering::*};
-const FTRUNCATE: i64 = if X86 { 77 } else { 46 };
-const LSEEK: i64 = if X86 { 8 } else { 62 };
-const GETDENTS64: i64 = if X86 { 217 } else { 61 };
-const GETRANDOM: i64 = if X86 { 318 } else { 278 };
-const FCHMOD: i64 = if X86 { 91 } else { 52 };
 
 unsafe extern "C" {
     fn setenv(key: Name, value: Name, overwrite: i32) -> i32;
+    #[cfg(feature = "cuda")]
+    fn cuInit(flags: u32) -> i32;
+}
+
+pub(super) fn present(key: &CStr) -> bool {
+    !unsafe { getenv(key.as_ptr()) }.is_null()
 }
 
 static OWNER: AtomicI32 = AtomicI32::new(-1);
@@ -25,38 +26,43 @@ extern "C" fn detach() {
         unsafe { leave_shm(pid, true) }
     }
 }
-type Init = unsafe extern "C" fn(Ptr) -> bool;
-unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" fn()) -> i32 {
+fn initialize() -> i32 {
     #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
     let _guard = context::Starting::enter();
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
     OWNER.store(pid, Release);
-    bootstrap(&mut *agent_config().cast_mut());
-    let name = core::ffi::CStr::from_ptr((*agent_config()).global_shm_name.as_ptr());
+    let name = unsafe {
+        bootstrap(&mut *agent_config().cast_mut());
+        CStr::from_ptr((*agent_config()).global_shm_name.as_ptr())
+    };
     let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
     if lock.0 < 0 {
         return -5;
     }
-    let reset = match open_server_shm(pid) {
+    let reset = match unsafe { open_server_shm(pid) } {
         Ok(reset) => reset,
         Err(rc) => return rc,
     };
     atexit(detach);
-    if cuda.is_some_and(|init| !init(ctx)) {
+    #[cfg(feature = "cuda")]
+    if unsafe { cuInit(0) } != 0 {
         return -5;
     }
     if reset {
-        bpftime_epoch(true);
+        unsafe { bpftime_epoch(true) };
     } else {
         log_output::message(
             1,
             b"start_up: attaching to active syscall-server session; preserving live handlers",
         );
     }
-    configure();
-    setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
+    #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
+    unsafe {
+        context::configure();
+    }
+    unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     log_output::message(1, b"Set environment variable BPFTIME_USED");
     log_output::message(2, b"bpftime-syscall-server started");
     0
@@ -64,11 +70,7 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
 
 // Positive values denote startup in progress (owner PID) or not yet started.
 // A child may take over an incomplete initialization inherited across fork.
-pub(super) unsafe fn bpftime_start_up(
-    ctx: Ptr,
-    cuda: Option<Init>,
-    configure: unsafe extern "C" fn(),
-) -> i32 {
+pub(super) fn bpftime_start_up() -> i32 {
     static STATE: AtomicI32 = AtomicI32::new(i32::MAX);
     let result = loop {
         let state = STATE.load(Acquire);
@@ -79,7 +81,7 @@ pub(super) unsafe fn bpftime_start_up(
         if state == pid {
             wait_word(STATE.as_ptr().cast(), pid as u32);
         } else if STATE.compare_exchange(state, pid, AcqRel, Acquire).is_ok() {
-            let rc = initialize(ctx, cuda, configure);
+            let rc = initialize();
             STATE.store(rc, Release);
             wake_word(STATE.as_ptr().cast(), i32::MAX);
             break rc;
@@ -100,13 +102,12 @@ fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
     }
 }
 fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
-    let fd = sys::open_cstr(path, 0, 0)?;
-    read_all(&fd, buf)
+    read_all(&sys::open_cstr(path, 0, 0)?, buf)
 }
 pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
     let mut len = 0;
-    while let Some(rest) = buf.get_mut(len..).filter(|s| !s.is_empty()) {
-        let n = read(fd, rest).ok_or(-5i64)?;
+    while len < buf.len() {
+        let n = read(fd, &mut buf[len..]).ok_or(-5i64)?;
         if n == 0 {
             break;
         }
@@ -115,6 +116,7 @@ pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
     Ok(len)
 }
 
+#[forbid(unsafe_code)]
 fn number(bytes: &[u8]) -> Option<u32> {
     let digits = bytes
         .trim_ascii_start()
@@ -122,79 +124,59 @@ fn number(bytes: &[u8]) -> Option<u32> {
         .next()?;
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
+#[forbid(unsafe_code)]
 pub(super) fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
-    let mut start = 10;
-    for b in buf.iter_mut().rev() {
+    let start = 9 - n.checked_ilog10().unwrap_or(0) as usize;
+    for b in buf[start..].iter_mut().rev() {
         *b = b'0' + (n % 10) as u8;
-        start -= 1;
         n /= 10;
-        if n == 0 {
-            break;
+    }
+    &buf[start..]
+}
+// Keep dispatch and synthetic files on the first successful sysfs value.
+pub(super) struct Pmu(&'static CStr, i32, AtomicI32);
+impl Pmu {
+    const fn new(path: &'static CStr, fallback: i32) -> Self {
+        Self(path, fallback, AtomicI32::new(-1))
+    }
+    fn prefix(&self) -> &'static [u8] {
+        if self.0.to_bytes().ends_with(b"/retprobe") {
+            b"config:"
+        } else {
+            b""
         }
     }
-    buf.get(start..).unwrap_or_default()
-}
-type Pmu = (&'static CStr, i32, bool, AtomicI32);
-const fn pmu_entry(path: &'static CStr, fallback: i32, format: bool) -> Pmu {
-    (path, fallback, format, AtomicI32::new(-1))
-}
-static PMUS: [Pmu; 4] = [
-    pmu_entry(c"/sys/bus/event_source/devices/uprobe/type", 9, false),
-    pmu_entry(
-        c"/sys/bus/event_source/devices/uprobe/format/retprobe",
-        0,
-        true,
-    ),
-    pmu_entry(c"/sys/bus/event_source/devices/kprobe/type", 8, false),
-    pmu_entry(
-        c"/sys/bus/event_source/devices/kprobe/format/retprobe",
-        0,
-        true,
-    ),
-];
-// Redirected files are reused. Keep dispatch on the same first successful
-// value, even if sysfs becomes inaccessible after the loader reads it.
-fn pmu(&(name, fallback, format, ref cached): &Pmu) -> i32 {
-    let current = cached.load(Relaxed);
-    if current >= 0 {
-        return current;
-    }
-    #[cfg(all(test, not(native_tests)))]
-    let name = &pmu_tests::fixture(name);
-    let value = read_pmu(name, fallback, format);
-    if value < 0 {
-        return value;
-    }
-    match cached.compare_exchange(-1, value, Relaxed, Relaxed) {
-        Ok(_) => value,
-        Err(winner) => winner,
+    pub(super) fn read(&self) -> i32 {
+        let Self(name, fallback, cached) = self;
+        let current = cached.load(Relaxed);
+        if current >= 0 {
+            return current;
+        }
+        #[cfg(all(test, not(native_tests)))]
+        let name = &pmu_tests::fixture(name);
+        let mut buf = [0; 32];
+        let value = match Stat::path(name.as_ptr() as i64, 0) {
+            Err(_) => *fallback,
+            Ok(_) => match sample(name, &mut buf) {
+                Err(e) => return e as i32,
+                Ok(_) => buf
+                    .strip_prefix(self.prefix())
+                    .and_then(number)
+                    .map_or(-5, |v| v as i32),
+            },
+        };
+        if value < 0 {
+            return value;
+        }
+        let result = cached.compare_exchange(-1, value, Relaxed, Relaxed);
+        result.err().unwrap_or(value)
     }
 }
-fn read_pmu(name: &CStr, fallback: i32, format: bool) -> i32 {
-    let mut buf = [0; 32];
-    if Stat::path(name.as_ptr() as i64, 0).is_none() {
-        return fallback;
-    }
-    if let Err(err) = sample(name, &mut buf) {
-        return err as i32;
-    }
-    let prefix: &[u8] = if format { b"config:" } else { b"" };
-    buf.strip_prefix(prefix)
-        .and_then(number)
-        .map_or(-5, |n| n as i32)
-}
-pub(super) fn determine_uprobe_perf_type() -> i32 {
-    pmu(&PMUS[0])
-}
-pub(super) fn determine_uprobe_retprobe_bit() -> i32 {
-    pmu(&PMUS[1])
-}
-pub(super) fn determine_kprobe_perf_type() -> i32 {
-    pmu(&PMUS[2])
-}
-pub(super) fn determine_kprobe_retprobe_bit() -> i32 {
-    pmu(&PMUS[3])
-}
+pub(super) static UPROBE: Pmu = Pmu::new(c"/sys/bus/event_source/devices/uprobe/type", 9);
+pub(super) static URET: Pmu = Pmu::new(c"/sys/bus/event_source/devices/uprobe/format/retprobe", 0);
+pub(super) static KPROBE: Pmu = Pmu::new(c"/sys/bus/event_source/devices/kprobe/type", 8);
+pub(super) static KRET: Pmu = Pmu::new(c"/sys/bus/event_source/devices/kprobe/format/retprobe", 0);
+const PMUS: [&Pmu; 4] = [&UPROBE, &URET, &KPROBE, &KRET];
 
 const TRACE: &[u8] = b"/sys/kernel/tracing/";
 const DEBUG: &[u8] = b"/sys/kernel/debug/tracing/";
@@ -229,17 +211,15 @@ pub(super) fn tracepoint_id(id: u32) -> u32 {
     }
     id
 }
+#[forbid(unsafe_code)]
 fn syscall_id(event: &[u8]) -> Option<u32> {
     let (name, exit) = match event {
         b"raw_syscalls/sys_enter" => return Some(BASE),
         b"raw_syscalls/sys_exit" => return Some(BASE + 1),
-        _ => {
-            if let Some(name) = event.strip_prefix(b"syscalls/sys_enter_") {
-                (name, 0)
-            } else {
-                (event.strip_prefix(b"syscalls/sys_exit_")?, 1)
-            }
-        }
+        _ => event
+            .strip_prefix(b"syscalls/sys_enter_")
+            .map(|s| (s, 0))
+            .or_else(|| event.strip_prefix(b"syscalls/sys_exit_").map(|s| (s, 1)))?,
     };
     let table = include_bytes!(concat!(env!("OUT_DIR"), "/syscalls"));
     let mut umount = None;
@@ -280,10 +260,9 @@ pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
         });
         return join(out, &[decimal(id, &mut [0; 10]), b"\n"]);
     }
-    let entry @ (_, _, format, _) = PMUS.iter().find(|entry| entry.0 == path)?;
-    let n = u32::try_from(pmu(entry)).ok()?;
-    let prefix: &[u8] = if *format { b"config:" } else { b"" };
-    join(out, &[prefix, decimal(n, &mut [0; 10])])
+    let entry = PMUS.into_iter().find(|entry| entry.0 == path)?;
+    let n = u32::try_from(entry.read()).ok()?;
+    join(out, &[entry.prefix(), decimal(n, &mut [0; 10])])
 }
 
 pub(super) fn writable(flags: i32) -> bool {
@@ -308,18 +287,15 @@ pub(super) unsafe fn redirect_at(
     let mut link = [0; 64];
     join(&mut link, &[b"/proc/self/fd/", decimal(fd, &mut [0; 10])])?;
     let mut out = [0; 4096];
-    let src = link.as_ptr() as i64;
     let dst = out.as_mut_ptr() as i64;
-    let n = raw(READLINKAT, AT_FDCWD, src, dst, 4096, 0, 0);
-    if !(1..4096).contains(&n) || Stat::path(dst, 0)?.kind() != 0o040000 {
+    let n = raw(READLINKAT, AT_FDCWD, link.as_ptr() as i64, dst, 4096, 0, 0);
+    if !(1..4096).contains(&n) || Stat::path(dst, 0).ok()?.kind() != 0o040000 {
         return None;
     }
     // The zeroed buffer retains its terminator after a short readlink.
-    let mut n = n as usize;
-    if out.get(n - 1) != Some(&b'/') {
-        n = append(&mut out, n, b"/")?;
-    }
-    append(&mut out, n, name)?;
+    let n = n as usize;
+    let sep: &[u8] = if out[n - 1] == b'/' { b"" } else { b"/" };
+    join(&mut out[n..], &[sep, name])?;
     redirect(CStr::from_bytes_until_nul(&out).ok()?, writable, result)
 }
 
@@ -337,6 +313,7 @@ ffffffff81200700 T x86_fsbase_write_task
 ffffffff81200800 T tls_set
 ffffffff82000000 T _etext
 ";
+#[forbid(unsafe_code)]
 fn hidden(data: &[u8]) -> bool {
     data.split(|&b| b == b'\n').all(|line| {
         line.iter()
@@ -344,6 +321,7 @@ fn hidden(data: &[u8]) -> bool {
             .is_none_or(|i| line.iter().take(i).all(|&b| b == b'0'))
     })
 }
+#[forbid(unsafe_code)]
 fn rewrite(data: &mut [u8], next: &mut u64) {
     const FS: u64 = 0xffffffff81200700;
     const TLS: u64 = 0xffffffff81200800;
@@ -351,10 +329,10 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         let Some((field, tail)) = line.split_at_mut_checked(16) else {
             continue;
         };
-        let Some(rest) = tail.strip_prefix(b" ") else {
-            continue;
-        };
-        let Some(name) = rest.splitn(2, |&b| b == b' ').nth(1) else {
+        let Some(name) = tail
+            .strip_prefix(b" ")
+            .and_then(|s| s.splitn(2, |&b| b == b' ').nth(1))
+        else {
             continue;
         };
         let mut addr = match name.split(|&b| matches!(b, b' ' | b'\t')).next() {
@@ -400,7 +378,7 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let mut buf = [0; 8192];
     let mut left = 0;
     let mut any = false;
-    loop {
+    while left < buf.len() {
         let Some(n) = read(&src, buf.get_mut(left..)?) else {
             if unsafe { raw(FTRUNCATE, dst.0, 0, 0, 0, 0, 0) } != 0
                 || unsafe { raw(LSEEK, dst.0, 0, 0, 0, 0, 0) } != 0
@@ -423,13 +401,10 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
             return if any { Some(()) } else { write(dst, FALLBACK) };
         }
         left = maps::keep_tail(data, end)?;
-        if left == 8192 {
-            return None;
-        }
     }
+    None
 }
 
-const UNLINKAT: i64 = if X86 { 263 } else { 35 };
 struct Directory {
     path: Path,
     len: usize,
@@ -466,17 +441,11 @@ extern "C" fn cleanup() {
             let mut buf = [0u8; 4096];
             loop {
                 let n = unsafe { raw(GETDENTS64, fd.0, buf.as_mut_ptr() as i64, 4096, 0, 0, 0) };
-                if n <= 0 {
-                    break;
-                }
-                let Some(mut data) = buf.get(..n as usize) else {
+                let Some(mut data) = buf.get(..n as usize).filter(|s| !s.is_empty()) else {
                     break;
                 };
                 // linux_dirent64: reclen at 16, d_name at 19.
-                while !data.is_empty() {
-                    let Some(&[lo, hi]) = data.get(16..18) else {
-                        break;
-                    };
+                while let Some(&[lo, hi]) = data.get(16..18) {
                     let size = u16::from_ne_bytes([lo, hi]) as usize;
                     let Some((entry, tail)) = data.split_at_checked(size) else {
                         break;
@@ -500,11 +469,14 @@ extern "C" fn cleanup() {
 impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
         let n = env(c"TMPDIR", |tmp| {
-            append(&mut self.path, 0, tmp.unwrap_or(b"/tmp"))
+            let root = tmp.unwrap_or(b"/tmp");
+            let mut digits = [0; 10];
+            let pid = decimal(pid as u32, &mut digits);
+            join(
+                &mut self.path,
+                &[root, b"/bpftime-synthetic-fs-", pid, b"-"],
+            )
         })?;
-        let n = append(&mut self.path, n, b"/bpftime-synthetic-fs-")?;
-        let n = append(&mut self.path, n, decimal(pid as u32, &mut [0; 10]))?;
-        let n = append(&mut self.path, n, b"-")?;
         let mut rand = 0u32;
         if unsafe { raw(GETRANDOM, &raw mut rand as i64, 4, 0, 0, 0, 0) } != 4 {
             return None;
@@ -552,16 +524,15 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         if dir.pid != pid {
             dir.create(pid)?
         }
-        let n = join(out, &[dir.path.get(..dir.len)?, b"/"])?;
-        let end = append(out, n, p)?;
-        for b in out.get_mut(n..end)? {
+        let end = join(out, &[dir.path.get(..dir.len)?, b"/", p])?;
+        for b in out.get_mut(dir.len + 1..end)? {
             if *b == b'/' {
                 *b = b'_'
             }
         }
         // Only a completed, read-only file is reusable. The directory itself
         // is the cache index, so there is no second table to invalidate.
-        if Stat::path(out.as_ptr() as i64, 0x100).is_some_and(|st| st.kind() == 0o100000) {
+        if Stat::path(out.as_ptr() as i64, 0x100).is_ok_and(|st| st.kind() == 0o100000) {
             return Some(());
         }
         let fd = sys::open(out, 1 | 0o100 | 0o200, 0o600).ok()?;
@@ -594,22 +565,21 @@ mod pmu_tests {
 
     #[test]
     fn synthetic_pmus_match_dispatch() {
-        let cases = [
-            (determine_uprobe_perf_type as fn() -> i32, 7, 9),
-            (determine_uprobe_retprobe_bit, 3, 0),
-            (determine_kprobe_perf_type, 6, 8),
-            (determine_kprobe_retprobe_bit, 3, 0),
-        ];
-        for ((path, _, format, cached), (read, host, fallback)) in PMUS.iter().zip(cases) {
+        for (pmu, (host, fallback)) in PMUS.into_iter().zip([(7, 9), (3, 0), (6, 8), (3, 0)]) {
+            let Pmu(path, _, cached) = pmu;
             let file = fixture(path);
             let file = std::ffi::OsStr::from_bytes(file.to_bytes());
-            let prefix = if *format { "config:" } else { "" };
+            let prefix = if path.to_bytes().ends_with(b"/type") {
+                ""
+            } else {
+                "config:"
+            };
             let check = |value| {
                 let mut out = [0xff; 4096];
                 content(path, &mut out).unwrap();
                 let text = CStr::from_bytes_until_nul(&out).unwrap();
                 assert_eq!(text.to_bytes(), std::format!("{prefix}{value}").as_bytes());
-                assert_eq!(read(), value);
+                assert_eq!(pmu.read(), value);
             };
             writeln!(fs::File::create_new(file).unwrap(), "{prefix}{host}").unwrap();
             check(host);

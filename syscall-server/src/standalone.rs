@@ -28,6 +28,10 @@ unsafe extern "C" {
     fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: *const [i64; 2], mask: *const c_void) -> i32;
 }
 
+#[cfg(target_os = "linux")]
+fn failure() -> i32 {
+    -(unsafe { *__errno_location() }).max(1)
+}
 fn posix(rc: i32) -> i32 {
     if rc < 0 {
         unsafe { *__errno_location() = rc.wrapping_neg() };
@@ -110,7 +114,7 @@ unsafe fn wait_masked(
             return count;
         }
         if pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) < 0 {
-            return -(*__errno_location()).max(1);
+            return failure();
         }
         if timeout > 0 && now().wrapping_sub(start) >= timeout as u64 * 1_000_000 {
             return 0;
@@ -137,7 +141,7 @@ fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
 #[cfg(target_os = "linux")]
 type Mask = [u64; 16];
 #[cfg(target_os = "linux")]
-unsafe fn with_stop_mask(block: bool, f: impl FnOnce(Ptr) -> i32) -> i32 {
+fn with_stop_mask(block: bool, f: impl FnOnce(Ptr) -> i32) -> i32 {
     unsafe extern "C" {
         fn pthread_sigmask(how: i32, set: *const Mask, old: *mut Mask) -> i32;
     }
@@ -146,11 +150,11 @@ unsafe fn with_stop_mask(block: bool, f: impl FnOnce(Ptr) -> i32) -> i32 {
     let mut stop = [0; 16];
     stop[0] = (1 << 1) | (1 << 14);
     let mut old = [0; 16];
-    if !block || pthread_sigmask(0, &stop, &mut old) != 0 {
+    if !block || unsafe { pthread_sigmask(0, &stop, &mut old) } != 0 {
         return f(null_mut());
     }
     let rc = f((&raw mut old).cast());
-    pthread_sigmask(2, &old, null_mut());
+    unsafe { pthread_sigmask(2, &old, null_mut()) };
     rc
 }
 #[cfg(target_os = "linux")]

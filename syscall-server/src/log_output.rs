@@ -3,8 +3,6 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
-const PPOLL: i64 = if X86 { 271 } else { 73 };
-const SENDTO: i64 = if X86 { 44 } else { 206 };
 const MSG_NOSIGNAL: i64 = 0x4000;
 const MSG_DONTWAIT: i64 = 0x40;
 const CAP: usize = 5 << 20;
@@ -93,7 +91,7 @@ impl Output {
             return None;
         }
         let st = Stat::fd(fd.0)?;
-        if st.kind() != REG || !st.same(&Stat::path(self.path.as_ptr() as i64, 0x100)?) {
+        if st.kind() != REG || !st.same(&Stat::path(self.path.as_ptr() as i64, 0x100).ok()?) {
             return None;
         }
         self.remaining = CAP.saturating_sub(st.size());
@@ -215,12 +213,12 @@ impl Output {
         let fd = private.as_ref().map_or(2, |f| f.0);
         for i in 0..count {
             let Some(&r) = self.batch.get(i) else { break };
-            if r.level < 0 || r.level >= self.minimum {
-                if let Some(data) = r.data.get(..r.len as usize) {
-                    if !self.emit(fd, r.level, data) {
-                        break;
-                    }
-                }
+            if (r.level < 0 || r.level >= self.minimum)
+                && r.data
+                    .get(..r.len as usize)
+                    .is_some_and(|data| !self.emit(fd, r.level, data))
+            {
+                break;
             }
         }
     }
@@ -277,11 +275,8 @@ extern "C" fn finish() {
 
 pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
-        let target = value.unwrap_or(
-            option_env!("DEFAULT_LOGGER_OUTPUT_PATH")
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        let default = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default();
+        let target = value.unwrap_or(default.as_bytes());
         let level = log_level(target == b"console");
         setup(target, level, standalone);
         level
@@ -297,12 +292,7 @@ pub fn bpftime_setup_cli_logging() -> i32 {
     }
 }
 
-#[cfg(all(test, native_tests))]
-pub(super) unsafe fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
-    setup(CStr::from_ptr(target).to_bytes(), minimum, standalone);
-}
-
-fn setup(target: &[u8], minimum: i32, standalone: bool) {
+pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         ENABLED.store(false, Release);
         out.file = None;
@@ -310,11 +300,10 @@ fn setup(target: &[u8], minimum: i32, standalone: bool) {
         out.kind = 0;
         out.standalone = standalone;
         out.minimum = minimum;
-        if out.setup(target).is_some() {
-            ENABLED.store(true, Release);
-            if standalone {
-                atexit(finish);
-            }
+        let enabled = out.setup(target).is_some();
+        ENABLED.store(enabled, Release);
+        if enabled && standalone {
+            atexit(finish);
         }
     });
 }
@@ -323,7 +312,6 @@ mod tests {
     use super::*;
     use crate::context::tests::*;
     use std::{
-        ffi::CString,
         format, fs,
         io::{Read, Write},
         os::unix::{io::AsRawFd, net::UnixStream},
@@ -351,7 +339,7 @@ mod tests {
                 } else {
                     bpftime_destroy_global_shm()
                 }
-                bpftime_log_setup(c"console".as_ptr(), 2, false);
+                setup(b"console", 2, false);
                 assert!(ENABLED.load(Acquire));
                 match case {
                     "full" => {
@@ -424,17 +412,16 @@ mod tests {
             bpftime_initialize_global_shm(0);
             let path = format!("/tmp/bpftime-log-{}", getpid());
             let file = fs::File::create_new(&path).unwrap();
-            let name = CString::new(path.as_str()).unwrap();
             if case == "rotate" {
                 file.set_len(CAP as u64).unwrap()
             }
             let target = if case == "redirect" {
                 assert_eq!(dup2(file.as_raw_fd(), 2), 2);
-                c"console"
+                b"console".as_slice()
             } else {
-                &name
+                path.as_bytes()
             };
-            bpftime_log_setup(target.as_ptr(), 2, false);
+            setup(target, 2, false);
             assert!(ENABLED.load(Acquire));
             if case == "rotate" {
                 message(-1, b"x");

@@ -10,7 +10,7 @@ pub(super) fn poll(_: bool) {}
 static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) unsafe fn poll(only_async: bool) {
+pub(super) fn poll(only_async: bool) {
     static SAMPLER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     extern "C" fn finish() {
@@ -24,7 +24,7 @@ pub(super) unsafe fn poll(only_async: bool) {
     }
 
     let only_async = only_async || !CLOCK.load(Acquire);
-    if only_async && bpftime_async_ring().is_null() {
+    if only_async && unsafe { bpftime_async_ring() }.is_null() {
         return;
     }
     let mut sampler = SAMPLER.load(Acquire);
@@ -36,8 +36,10 @@ pub(super) unsafe fn poll(only_async: bool) {
         let ctx = bpftime_attach_ctx_create();
         sampler = bpftime_perf_event_new().cast();
         if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
-            bpftime_perf_event_drop(sampler.cast());
-            bpftime_ctx_destroy(ctx);
+            unsafe {
+                bpftime_perf_event_drop(sampler.cast());
+                bpftime_ctx_destroy(ctx);
+            }
             SAMPLER.store(null_mut(), Release);
             return;
         }
@@ -45,7 +47,7 @@ pub(super) unsafe fn poll(only_async: bool) {
         SAMPLER.store(sampler, Release);
     }
     if !sampler.is_null() && sampler != MAP_FAILED {
-        bpftime_perf_event_poll(sampler.cast(), CTX.load(Acquire).cast(), only_async);
+        unsafe { bpftime_perf_event_poll(sampler.cast(), CTX.load(Acquire).cast(), only_async) };
     }
 }
 
@@ -93,34 +95,30 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
     }
     let mut a: Attr = zeroed();
     let size = p.cast::<u32>().add(1).read_unaligned() as usize;
-    let len = if size == 0 {
-        core::mem::offset_of!(Attr, tail)
-    } else {
-        size.min(size_of::<Attr>())
-    };
-    copy_nonoverlapping(p, (&raw mut a).cast(), len);
+    let base = core::mem::offset_of!(Attr, tail);
+    let len = if size == 0 { base } else { size };
+    copy_attr(p, len, &mut a);
     let counter = (a.config >> 32) as usize;
     let ret = |bit: i32| a.config & 1u64.wrapping_shl(bit as u32) != 0;
-    if a.ty == utils::determine_uprobe_perf_type() {
-        if kernel() {
-            return forward(p);
-        }
-        if a.name.is_null() {
-            return -EFAULT;
-        }
-        let mut path = zeroed();
-        let name = resolve(CStr::from_ptr(a.name), &mut path);
-        return fd::with_fd(|fd| {
-            let is_ret = ret(utils::determine_uprobe_retprobe_bit());
-            bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)
-        });
+    let uprobe = a.ty == utils::UPROBE.read();
+    if uprobe && kernel() {
+        return forward(p);
     }
-    if a.ty == utils::determine_kprobe_perf_type() {
+    if uprobe || a.ty == utils::KPROBE.read() {
         if a.name.is_null() {
             return -EFAULT;
         }
-        let is_ret = ret(utils::determine_kprobe_retprobe_bit());
-        let name = CStr::from_ptr(a.name).to_bytes();
+        let name = CStr::from_ptr(a.name);
+        if uprobe {
+            let mut path = Resolution::EMPTY;
+            let name = resolve(name, &mut path);
+            return fd::with_fd(|fd| {
+                let is_ret = ret(utils::URET.read());
+                bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)
+            });
+        }
+        let is_ret = ret(utils::KRET.read());
+        let name = name.to_bytes();
         #[cfg(feature = "rocm")]
         if name.starts_with(b"rocm__") {
             return fd::with_fd(|fd| bpftime_rocm_attach_create(fd, a.name.add(6), is_ret));

@@ -5,10 +5,7 @@ use super::*;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
-pub(super) unsafe fn install() {
-    bpftime_fd_hooks(Some(reserve), Some(release), Some(bpftime_is_epoll_handler))
-}
-fn release(fd: i32) {
+pub(super) fn release(fd: i32) {
     unsafe { close::call(fd) };
 }
 fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
@@ -52,16 +49,10 @@ fn dispose(fd: i32) {
 
 // Serialize replacement and retrieval of the previous owned inner fd.
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
-unsafe fn owned(fd: i32, key: Ptr) -> i32 {
-    bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32
-}
 pub(super) fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
     let mut name = null();
-    let mut attr;
-    let rc = unsafe {
-        attr = zeroed();
-        bpftime_map_get_info(fd, &mut attr, &mut name, null_mut())
-    };
+    let mut attr = unsafe { zeroed() };
+    let rc = unsafe { bpftime_map_get_info(fd, &mut attr, &mut name, null_mut()) };
     (rc >= 0).then_some((attr, name)).ok_or(rc)
 }
 fn outer(fd: i32) -> Option<MapAttr> {
@@ -97,7 +88,7 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
         }
     }
     let (old, rc) = with_lock(&INNER_LOCK, || {
-        let old = owned(fd, key);
+        let old = bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32;
         let replacement = value.map(|_| (&raw mut new).cast());
         (old, apply(replacement))
     });
@@ -107,9 +98,9 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
     }
     rc
 }
-unsafe fn release_inner(fd: i32) {
+fn release_inner(fd: i32) {
     let Some(attr) = outer(fd) else { return };
-    if bpftime_map_refs(fd) != 1 {
+    if unsafe { bpftime_map_refs(fd) } != 1 {
         return;
     }
     let mut stack = [0u8; 512];
@@ -124,7 +115,11 @@ unsafe fn release_inner(fd: i32) {
     };
     let mut prev = null_mut();
     while let Some(old) = with_lock(&INNER_LOCK, || {
-        (bpftime_map_apply(fd, 4, prev, key.cast(), 0, false) == 0).then(|| owned(fd, key))
+        // Both cursors use the key-sized storage above.
+        unsafe {
+            (bpftime_map_apply(fd, 4, prev, key.cast(), 0, false) == 0)
+                .then(|| bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32)
+        }
     }) {
         prev = key.cast();
         if old > 0 {
@@ -132,13 +127,14 @@ unsafe fn release_inner(fd: i32) {
         }
     }
 }
-unsafe fn referenced(fd: i32) -> bool {
-    bpftime_is_map_referenced_by_prog(fd) != 0
+fn referenced(fd: i32) -> bool {
+    (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
-pub(super) unsafe fn close_handle(fd: i32) -> i32 {
+pub(super) fn close_handle(fd: i32) -> i32 {
+    let host = || native(unsafe { close::call(fd) });
     if (bpftime_global_shm_is_initialized() && local_epoll::close(fd)) || !active() {
-        return native(close::call(fd));
+        return host();
     }
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);
@@ -157,7 +153,7 @@ pub(super) unsafe fn close_handle(fd: i32) -> i32 {
         }
     }
     if bpftime_handler(fd, 0).is_null() {
-        return native(close::call(fd));
+        return host();
     }
     let program = is_program(fd);
     let detach = bpf::entry(fd).is_some()
@@ -173,7 +169,7 @@ pub(super) unsafe fn close_handle(fd: i32) -> i32 {
     }
     0
 }
-unsafe fn reap(programs: bool) {
+fn reap(programs: bool) {
     for (i, w) in DEFERRED.iter().enumerate() {
         let mut pending = w.load(Relaxed);
         while pending != 0 {
@@ -187,9 +183,9 @@ unsafe fn reap(programs: bool) {
         }
     }
 }
-pub(super) unsafe fn dup2(fd: i32, to: i32) -> i32 {
+pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     if fd == to {
-        let rc = original(FCNTL, [fd.into(), 1, 0, 0, 0, 0]);
+        let rc = unsafe { original(FCNTL, [fd.into(), 1, 0, 0, 0, 0]) };
         return if rc < 0 { rc as i32 } else { fd };
     }
     dup3(fd, to, 0)
@@ -202,7 +198,7 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     }
     rc
 }
-pub(super) unsafe fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
+pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     let enabled = active() && !kernel();
     if enabled && is_map(fd) {
         if fd == to || flags & !CLOEXEC != 0 {
@@ -211,24 +207,24 @@ pub(super) unsafe fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
         if to < 0 {
             return -EBADF;
         }
-        return bpftime_map_dup3(fd, to, flags, host_dup3);
+        return unsafe { bpftime_map_dup3(fd, to, flags, host_dup3) };
     }
     let rc = host_dup3(fd, to, flags, null_mut());
     if rc >= 0 && enabled && is_map(to) {
-        bpftime_unpublish(to);
+        unsafe { bpftime_unpublish(to) };
     }
     rc
 }
-pub(super) unsafe fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
+pub(super) fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
     if !matches!(cmd, 0 | DUP_CLOEXEC) || !init() || kernel() || !is_map(fd) || !active() {
         return None;
     }
     loop {
-        let rc = original(FCNTL, [fd.into(), cmd.into(), arg, 0, 0, 0]);
+        let rc = unsafe { original(FCNTL, [fd.into(), cmd.into(), arg, 0, 0, 0]) };
         if rc < 0 {
             return Some(rc);
         }
-        let result = create(rc as i32, |to| maps_dup(fd, to));
+        let result = create(rc as i32, |to| unsafe { maps_dup(fd, to) });
         if result != -EEXIST || rc >= i32::MAX as i64 {
             return Some(result.into());
         }
@@ -236,9 +232,9 @@ pub(super) unsafe fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
     }
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };
-pub(super) unsafe fn memfd(name: Name, flags: i32) -> i32 {
+pub(super) fn memfd(name: Name, flags: i32) -> i32 {
     let enabled = active();
-    let fd = original(MEMFD, [name as i64, flags.into(), 0, 0, 0, 0]) as i32;
+    let fd = unsafe { original(MEMFD, [name as i64, flags.into(), 0, 0, 0, 0]) } as i32;
     if enabled {
         relocate(fd, 3, flags & 1 != 0)
     } else {

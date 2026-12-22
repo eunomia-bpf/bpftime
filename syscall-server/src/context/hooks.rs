@@ -3,29 +3,33 @@ use super::*;
 const DUP: i64 = if X86 { 32 } else { 23 };
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
+unsafe fn denied(file: Name) -> Option<maps::Link> {
+    if file.is_null() || !matches!(*__errno_location(), 1 | 13) {
+        return None;
+    }
+    maps::parse(CStr::from_ptr(file).to_bytes())
+}
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
     let cwd = AT_FDCWD as i32;
     let redirected = active()
         && utils::redirect_at(dir.unwrap_or(cwd), file, utils::writable(flags), &mut path)
             .is_some();
-    let name = if redirected {
-        path.as_ptr().cast()
-    } else {
-        file
-    };
-    let fd = match dir {
-        Some(d) => openat::call(if redirected { cwd } else { d }, name, flags, mode),
+    let open = |dir, name| match dir {
+        Some(d) => openat::call(d, name, flags, mode),
         None => open::call(name, flags, mode),
     };
-    if fd < 0
-        && !redirected
-        && matches!(*__errno_location(), 1 | 13)
-        && rootless_map_files::parse(file).is_some()
-    {
-        return rootless_map_files::open_backing(file, flags, mode);
+    if redirected {
+        return native(open(dir.map(|_| cwd), path.as_ptr().cast()));
     }
-    native(fd)
+    let fd = open(dir, file);
+    if fd >= 0 {
+        return fd;
+    }
+    denied(file).map_or_else(
+        || native(fd),
+        |link| rootless_map_files::open_backing(link, flags, mode),
+    )
 }
 #[cfg_attr(
     all(test, not(native_tests)),
@@ -33,37 +37,31 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
 )]
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
-    let write = !flags.is_null()
-        && CStr::from_ptr(flags)
-            .to_bytes()
-            .iter()
-            .any(|b| matches!(b, b'w' | b'a' | b'+'));
+    let mode = (!flags.is_null()).then(|| CStr::from_ptr(flags));
+    let write = mode.is_some_and(|s| s.to_bytes().iter().any(|b| matches!(b, b'w' | b'a' | b'+')));
     if active() && utils::redirect_at(AT_FDCWD as i32, file, write, &mut path).is_some() {
         return fopen::call(path.as_ptr().cast(), flags);
     }
     let stream = fopen::call(file, flags);
-    if stream.is_null()
-        && matches!(*__errno_location(), 1 | 13)
-        && rootless_map_files::parse(file).is_some()
-    {
-        return rootless_map_files::fopen_map_files(file, flags);
+    if !stream.is_null() {
+        return stream;
     }
-    stream
+    denied(file).map_or(stream, |link| {
+        rootless_map_files::fopen_map_files(link, mode)
+    })
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
-        let ptr = if map_type(fd) == RINGBUF {
+        let ty = map_type(fd);
+        let ptr = if ty == RINGBUF {
             match prot {
                 3 => ring_view(fd).tail.cast::<u8>(),
                 1 => ring_view(fd).head.cast::<u8>(),
                 _ => null_mut(),
             }
         } else if let Some(event) = core::ptr::NonNull::new(bpftime_perf_data(fd)) {
-            match perf_mapping(event.as_ptr(), len) {
-                Ok(p) => p,
-                Err(e) => return e,
-            }
-        } else if map_type(fd) == ARRAY_MAP {
+            or_return!(perf_mapping(event.as_ptr(), len))
+        } else if ty == ARRAY_MAP {
             bpftime_get_array_map_raw_data(fd)
         } else {
             null_mut()
@@ -72,12 +70,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
             return ptr as i64;
         }
     }
-    let p = mmap::call(addr, len, prot, flags, fd, offset);
-    if p == MAP_FAILED {
-        failure().into()
-    } else {
-        p as i64
-    }
+    native(mmap::call(addr, len, prot, flags, fd, offset) as i64)
 }
 unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
     if init() && !addr.is_null() && len != 0 && bpftime_global_shm_is_initialized() && in_shm(addr)
@@ -87,9 +80,9 @@ unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
         native(munmap::call(addr, len))
     }
 }
-unsafe fn create(flags: i32) -> i32 {
+fn create(flags: i32) -> i32 {
     let local = active() && !kernel();
-    let fd = native(epoll_create1::call(flags));
+    let fd = native(unsafe { epoll_create1::call(flags) });
     if local && fd >= 0 {
         local_epoll::create(fd);
     }
@@ -134,7 +127,7 @@ unsafe fn limit(pid: i64, resource: i64, new: i64, old: i64) -> i64 {
     }
     rc
 }
-pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
+pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     let [a, b, c, d, e, f] = args;
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
@@ -143,8 +136,9 @@ pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
             return original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]);
         }
     }
+    let host = || original(n, args);
     if !init() {
-        return original(n, args);
+        return host();
     }
     let fd = a as i32;
     match n {
@@ -162,47 +156,33 @@ pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
         }
         MMAP => mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f),
         MUNMAP => unmap(a as Ptr, b as usize).into(),
-        DUP => fd::map_dup(fd, 0, 0).unwrap_or_else(|| original(n, args)),
+        DUP => fd::map_dup(fd, 0, 0).unwrap_or_else(host),
         33 if X86 => fd::dup2(fd, b as i32).into(),
         DUP3 => fd::dup3(fd, b as i32, c as i32).into(),
-        FCNTL => fd::map_dup(fd, b as i32, c).unwrap_or_else(|| original(n, args)),
+        FCNTL => fd::map_dup(fd, b as i32, c).unwrap_or_else(host),
         fd::MEMFD => fd::memfd(a as Name, b as i32).into(),
-        _ => original(n, args),
+        _ => host(),
     }
 }
-#[no_mangle]
-pub(crate) unsafe extern "C" fn bpftime_syscall_server__dispatch_raw_syscall(
-    n: i64,
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    e: i64,
-    f: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-) -> i64 {
-    dispatch(n, [a, b, c, d, e, f])
+macro_rules! alias {
+    ($($name:ident($($arg:tt: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {
+        $(
+            #[no_mangle]
+            unsafe extern "C" fn $name($($arg: $ty),*) -> $ret { $body }
+        )*
+    };
+}
+alias! {
+    bpftime_syscall_server__dispatch_raw_syscall(n: i64, a: i64, b: i64, c: i64, d: i64,
+        e: i64, f: i64, _: i64, _: i64, _: i64) -> i64 = dispatch(n, [a, b, c, d, e, f]);
 }
 #[cfg(all(feature = "preload", not(test)))]
 mod exports {
     use super::*;
-    // Linux LP64 places integer varargs in the same slots as fixed arguments.
-    // Forward the six syscall words verbatim, including unused register slots.
-    #[no_mangle]
-    unsafe extern "C" fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-        edge(dispatch(n, [a, b, c, d, e, f]))
-    }
-    macro_rules! alias {
-        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {
-            $(
-                #[no_mangle]
-                unsafe extern "C" fn $name($($arg: $ty),*) -> $ret { $body }
-            )*
-        };
-    }
     alias! {
+        // Linux LP64 places integer varargs in the same slots as fixed arguments.
+        syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 =
+            edge(dispatch(n, [a, b, c, d, e, f]));
         close(fd: i32) -> i32 = posix(fd::close_handle(fd));
         epoll_create1(f: i32) -> i32 = posix(create(f));
         epoll_create(size: i32) -> i32 = posix(if size > 0 {create(0)} else {-EINVAL});
@@ -230,13 +210,8 @@ mod exports {
                 #[no_mangle]
                 unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
                     $(if let Some(rc) = $emulate { return edge(rc) as $ret; })?
-                    static NEXT_FN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-                    let mut p = NEXT_FN.load(Acquire);
-                    if p.is_null() {
-                        p = dlsym(NEXT, concat!(stringify!($name), "\0").as_ptr().cast());
-                        if p.is_null() { return posix(-ENOSYS) as $ret; }
-                        NEXT_FN.store(p, Release);
-                    }
+                    let p = address!($name);
+                    if p.is_null() { return posix(-ENOSYS) as $ret; }
                     transmute::<Ptr, unsafe extern "C" fn($($ty),*) -> $ret>(p)($($arg),*)
                 }
             )*
@@ -273,17 +248,11 @@ mod exports {
     open_hook!(openat, dir);
     open_hook!(openat64, dir);
     #[cfg(feature = "cuda")]
-    #[no_mangle]
-    unsafe extern "C" fn bpftime_syscall_server__poll_gpu_ringbuf_map(
-        fd: i32,
-        ctx: Ptr,
-        cb: unsafe extern "C" fn(*const u8, u64, *mut ()),
-    ) -> i32 {
-        if !init() {
-            return posix(-ENOSYS);
-        }
-        posix(bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(
-            fd, ctx, cb,
-        ))
+    alias! {
+        bpftime_syscall_server__poll_gpu_ringbuf_map(fd: i32, ctx: Ptr,
+            cb: unsafe extern "C" fn(*const u8, u64, *mut ())) -> i32 = {
+            if !init() { return posix(-ENOSYS); }
+            posix(bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(fd, ctx, cb))
+        };
     }
 }

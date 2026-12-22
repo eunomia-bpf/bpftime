@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 type Range = (u64, u64);
+pub type Link = (i32, Range);
 fn hex(s: &[u8]) -> Option<u64> {
     u64::from_str_radix(core::str::from_utf8(s).ok()?, 16).ok()
 }
@@ -11,7 +12,7 @@ fn range(s: &[u8]) -> Option<Range> {
     (a < b).then_some((a, b))
 }
 
-pub fn parse(path: &[u8]) -> Option<(i32, Range)> {
+pub fn parse(path: &[u8]) -> Option<Link> {
     let mut parts = path.strip_prefix(b"/proc/")?.splitn(2, |&b| b == b'/');
     let pid = match parts.next()? {
         b"self" => super::getpid(),
@@ -68,10 +69,7 @@ fn mapping(line: &[u8], wanted: Range, out: &mut [u8]) -> Option<File> {
 // Move an incomplete line without a panicking slice range.
 pub(super) fn keep_tail(data: &mut [u8], offset: usize) -> Option<usize> {
     let len = data.len().checked_sub(offset)?;
-    for i in 0..len {
-        let byte = *data.get(i + offset)?;
-        *data.get_mut(i)? = byte;
-    }
+    data.copy_within(offset.., 0);
     Some(len)
 }
 

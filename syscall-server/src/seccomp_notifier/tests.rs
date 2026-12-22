@@ -3,9 +3,7 @@ use super::*;
 use crate::context::tests::{isolated, setrlimit, signal, PROBE};
 use std::{
     cell::{Cell, RefCell},
-    env,
-    ffi::CString,
-    format, fs, thread,
+    env, format, fs, thread,
     vec::Vec,
 };
 std::thread_local! {
@@ -34,18 +32,7 @@ pub(super) unsafe fn pthread_create(
     })
 }
 pub(super) fn pthread_detach(_: usize) {}
-pub(super) extern "C" fn passthrough(
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-    _: i64,
-) -> i64 {
+pub(super) fn passthrough(_: i64, _: [i64; 6]) -> i64 {
     -38
 }
 
@@ -131,11 +118,7 @@ fn installation() {
             }
             _ => {
                 fs::File::create_new(&path).unwrap();
-                log_output::bpftime_log_setup(
-                    CString::new(path.as_str()).unwrap().as_ptr(),
-                    2,
-                    false,
-                );
+                log_output::setup(path.as_bytes(), 2, false);
                 assert!(log_output::ENABLED.load(Acquire));
                 signal(25, 1); // SIGXFSZ
                 assert_eq!(setrlimit(1, &[0, 0]), 0);
