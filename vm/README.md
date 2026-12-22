@@ -14,7 +14,7 @@ cargo build --locked --offline --release -p bpftime_vm --features std
 ```
 
 For server-side AOT, build the full project with `make release FEATURES=llvm-aot`.
-The [compiler](llvm-jit/README.md) runs in the syscall server. The non-GPU
+The [compiler README](https://github.com/eunomia-bpf/llvmbpf/blob/25e77ca8de0fc67d5b2098fde1fb737778e4ef4f/README.md) runs in the syscall server. The non-GPU
 host VM has no LLVM dependency.
 
 ## Components
