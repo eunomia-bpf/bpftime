@@ -18,6 +18,8 @@ struct Load {
     btf: u32,
     // Function and line info (record sizes, pointers and counts).
     debug_info: [u32; 8],
+    attach_btf_id: u32,
+    attach_btf_obj_fd: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -111,6 +113,18 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
             }
             publish(fd, buf.0, count, name, a.ty)
         });
+    }
+    #[cfg(all(
+        feature = "bpftime_kernel_user_map",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if a.ty == 26 && a.attach == 28 && a.attach_btf_id != 0 && a.attach_btf_obj_fd == 0 {
+        let rc = fd::with_fd(|fd| {
+            bpftime_bpf_iter::load(fd, a.attach_btf_id, a.code as u64, a.count, name)
+        });
+        if rc != -ENOSYS {
+            return rc;
+        }
     }
     for insn in insns {
         if insn.op == 0x85 && insn.regs >> 4 == 0 && insn.imm == 180 {

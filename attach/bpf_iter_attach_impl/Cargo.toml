@@ -1,0 +1,13 @@
+[package]
+name = "bpftime_bpf_iter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+bpftime_attach_common = { path = "../common" }
+bpftime_perf_event = { path = "../perf_event_attach_impl" }
+bpftime_runtime = { path = "../../runtime" }
+
+[dev-dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }

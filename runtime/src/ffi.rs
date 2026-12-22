@@ -451,12 +451,214 @@ record!(PerfSample {
 });
 record!(HelperTls {
     sample: *const PerfSample, host: u64, local: u64, random: u64, depth: u32, pushing: bool, cache: *mut *const u8,
-    window: ProbeWindow, stack: StackBounds, scratch: i32,
+    window: ProbeWindow, stack: StackBounds, scratch: i32, iter: *mut u8,
 });
 extern "C" {
     fn getpid() -> i32;
 }
-vm_helper!(seq_write(_, _, _, _, _) => -sys::EOPNOTSUPP as u64);
+#[cfg(target_os = "linux")]
+pub use crate::prog::iter::{Seq, CAP};
+#[cfg(target_os = "linux")]
+const EOVERFLOW: i64 = 75;
+
+#[cfg(target_os = "linux")]
+unsafe fn active_seq(seq: u64) -> Result<*mut Seq, i64> {
+    let p = (*tls()).iter;
+    if p.is_null() {
+        Err(-sys::EOPNOTSUPP)
+    } else if seq != p as u64 {
+        Err(-EINVAL)
+    } else {
+        Ok(p.cast())
+    }
+}
+
+unsafe extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let s = match active_seq(seq) {
+            Ok(p) => p,
+            Err(e) => return e as u64,
+        };
+        if len == 0 {
+            return 0;
+        }
+        if len as usize > CAP.saturating_sub((*s).used) {
+            return -EOVERFLOW as u64;
+        }
+        if !valid_buffer(data, len) {
+            return -EINVAL as u64;
+        }
+        if probe_copy(
+            0,
+            (*s).out.add((*s).used) as usize,
+            data as usize,
+            len as usize,
+            false,
+        ) != 0
+        {
+            return -EFAULT as u64;
+        }
+        (*s).used += len as usize;
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (seq, data, len);
+        -sys::EOPNOTSUPP as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: u64) -> i64 {
+    let s = match active_seq(seq) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    return_if!(
+        size == 0 || !valid_buffer(fmt, size) || len > 96 || !len.is_multiple_of(8),
+        -EINVAL
+    );
+    // Snapshot format and arguments before parsing, even for a mutable source.
+    let mut args = [0u64; 12];
+    if len != 0
+        && probe_copy(
+            0,
+            args.as_mut_ptr() as usize,
+            data as usize,
+            len as usize,
+            false,
+        ) != 0
+    {
+        return -EFAULT;
+    }
+    let mut short = [0u8; 1024];
+    let size = size as usize;
+    let large = size > short.len();
+    let text = if large {
+        owner::local::<u8>(size)
+    } else {
+        short.as_mut_ptr()
+    };
+    return_if!(text.is_null(), -sys::ENOMEM);
+    let remaining = CAP.saturating_sub((*s).used);
+    let n = if probe_copy(0, text as usize, fmt as usize, size, false) != 0 {
+        -EFAULT
+    } else if *text.add(size - 1) != 0 {
+        -EINVAL
+    } else {
+        format_output(
+            (*s).out.add((*s).used) as u64,
+            remaining as u64 + 1,
+            text as u64,
+            args.as_ptr() as u64,
+            len,
+            false,
+        )
+    };
+    if large {
+        sys::shm::munmap(text, size);
+    }
+    if n < 0 {
+        return n;
+    }
+    if n as usize > remaining + 1 {
+        return -EOVERFLOW;
+    }
+    (*s).used += (n as usize).saturating_sub(1);
+    0
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn copy_from_user_task(
+    dst: usize,
+    n: u32,
+    src: usize,
+    task: usize,
+    flags: u64,
+) -> i64 {
+    let n = n as usize;
+    let Some(s) = (*tls()).iter.cast::<Seq>().as_ref() else {
+        return -sys::EOPNOTSUPP;
+    };
+    if flags != 0 || task == 0 || task != s.task as usize || !valid_buffer(dst as u64, n as u64) {
+        return -EINVAL;
+    }
+    let tid = s.task.add(s.pid_offset).cast::<i32>().read_unaligned();
+    if tid <= 0 || tid != s.tid {
+        return -EINVAL;
+    }
+    if n == 0 {
+        return 0;
+    }
+    if probe_copy(tid, dst, src, n, false) != 0 {
+        // A failed read may also mean the destination is inaccessible.
+        let zeros = [0u8; 512];
+        for offset in (0..n).step_by(zeros.len()) {
+            let len = (n - offset).min(zeros.len());
+            if probe_copy(0, dst + offset, zeros.as_ptr() as usize, len, true) != 0 {
+                break;
+            }
+        }
+        return -EFAULT;
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn iter_helpers_require_the_active_record() {
+    unsafe {
+        let write = |seq, data, len| seq_write(seq, data, len, 0, 0);
+        let t = tls();
+        let mut task = getpid();
+        let mut buf = [0x55u8; 8];
+        let dst = buf.as_mut_ptr() as usize;
+        let mut s = Seq {
+            out: buf.as_mut_ptr(),
+            used: 0,
+            task: (&raw mut task).cast(),
+            tid: task,
+            pid_offset: 0,
+        };
+        let seq = &raw mut s as u64;
+        assert_eq!(write(seq, 0, 0) as i64, -sys::EOPNOTSUPP);
+        (*t).iter = seq as *mut u8;
+        let data = b"abc".as_ptr() as u64;
+        assert_eq!(write(1, data, 3) as i64, -EINVAL);
+        assert_eq!(write(seq, 0, 0), 0);
+        assert_eq!(write(seq, 1, 3) as i64, -EFAULT);
+        assert_eq!(seq_printf(seq, 1, 4, 0, 0), -EFAULT);
+        assert_eq!(write(seq, data, 3), 0);
+        assert_eq!(write(seq, data, CAP as u64) as i64, -EOVERFLOW);
+        assert_eq!(s.used, 3);
+        assert_eq!(&buf, b"abcUUUUU");
+        let ptr = s.task as usize;
+        assert_eq!(copy_from_user_task(dst, 8, 1, ptr + 1, 0), -EINVAL);
+        assert_eq!(copy_from_user_task(dst, 8, 1, ptr, 1), -EINVAL);
+        let before = *sys::errno();
+        assert_eq!(copy_from_user_task(dst, 8, 1, ptr, 0), -EFAULT);
+        assert_eq!(*sys::errno(), before);
+        assert_eq!(buf, [0; 8]);
+        (*t).iter = null_mut();
+    }
+}
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_release(p: *mut ProgState) {
+    destroy_program(p.cast())
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_exec(p: *mut ProgState, ctx: Ptr, seq: *mut Seq) -> i32 {
+    let t = tls();
+    let saved = ((*t).sample, (*t).iter);
+    // An iterator runs in the collector. Only copy_from_user_task reads the target.
+    (*t).sample = core::ptr::null();
+    (*t).iter = seq.cast();
+    let rc = bpftime_rs_exec(p, ctx, 16, &mut 0, false, null_mut());
+    ((*t).sample, (*t).iter) = saved;
+    rc
+}
 unsafe extern "C" fn get_prandom_u32() -> u64 {
     let state = &raw mut (*tls()).random;
     let seed = match *state {
@@ -615,6 +817,9 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     if synthetic(src) {
         return synthetic_read(dst, n, src, check_destination());
     }
+    if !(*tls()).iter.is_null() {
+        return probe_copy(0, dst, src, n, false);
+    }
     // Mapped task and stack bytes stay local even during remote replay.
     #[cfg(target_os = "linux")]
     if sys::task::contains(src, n) {
@@ -644,7 +849,7 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
 vm_helper!(probe_read(dst,n,src,_,_) => probe(dst as usize,n as usize,src as usize) as u64);
 unsafe extern "C" fn probe_write_user(dst: usize, src: usize, n: isize, _: u64, _: u64) -> i64 {
     let t = tls();
-    return_if!(!(*t).sample.is_null(), -sys::EPERM);
+    return_if!(!(*t).sample.is_null() || !(*t).iter.is_null(), -sys::EPERM);
     (*t).window.len = 0;
     (*t).window.generation = 0;
     return_if!(n == 0, 0);
@@ -664,6 +869,9 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
     return_if!(n == 0, 0);
     if synthetic(src as usize) {
         return probe_string(dst, n, src as usize, false, check_destination());
+    }
+    if !(*tls()).iter.is_null() {
+        return probe_string(dst, n, src as usize, true, true);
     }
     let sample = sample();
     if !checked_read() && sample.is_none_or(|s| s.pid <= 0) {
@@ -784,6 +992,10 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
         get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
         probe_read_kernel => probe_read, probe_read_user => probe_read,
         ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
+        #[cfg(target_os = "linux")]
+        seq_printf,
+        #[cfg(target_os = "linux")]
+        copy_from_user_task,
         seq_write, snprintf, trace_printk, trace_vprintk,
         get_prandom_u32, get_current_pid_tgid,
         #[cfg(target_os = "linux")]
@@ -1245,7 +1457,7 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     rc
 }
 pub(crate) unsafe fn async_flags(p: *const ProgState) -> u8 {
-    return_if!(sample().is_some(), 0);
+    return_if!(sample().is_some() || !(*tls()).iter.is_null(), 0);
     let gen = async_generation();
     return_if!(gen == 0, 0);
     (*p).flags(gen, || chain_flags(&*p))
