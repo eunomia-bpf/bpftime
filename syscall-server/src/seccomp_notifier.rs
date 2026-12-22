@@ -69,7 +69,7 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
     }
     let path = CStr::from_ptr(name as Name);
     if nr != READLINKAT {
-        let writable = nr == OPENAT && c & (3 | 0o1000 | 0o100) != 0;
+        let writable = nr == OPENAT && utils::writable(c as i32);
         let mut out = [0; 4096];
         if utils::redirect(path, writable, &mut out).is_some() {
             return Some(raw(nr, AT_FDCWD, out.as_ptr() as i64, c, d, e, f));
@@ -79,19 +79,13 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
         return None;
     }
     let link = maps::parse(path.to_bytes())?;
-    let mut out = Resolution {
-        logical: [0; 4096],
-        accessible: [0; 4096],
-    };
+    let mut out = Resolution::EMPTY;
     if rootless_map_files::resolve(link, &mut out).is_none() {
         return Some(-1);
     }
     if nr == READLINKAT {
-        let n = CStr::from_bytes_until_nul(&out.logical)
-            .ok()?
-            .to_bytes()
-            .len()
-            .min(d as usize);
+        let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
+        let n = name.count_bytes().min(d as usize);
         if c == 0 {
             return Some(-14);
         }
@@ -114,8 +108,9 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
         )
     {
         // Linux statfs on both supported LP64 targets.
-        (b as *mut [i64; 15]).write_unaligned([0; 15]);
-        (b as *mut i64).write_unaligned(0x74726163);
+        let mut stat = [0i64; 15];
+        stat[0] = 0x74726163;
+        (b as *mut [i64; 15]).write_unaligned(stat);
         return 0;
     }
     if let Some(rc) = redirected(nr, args) {
@@ -135,9 +130,9 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
         with_lock(&DISPATCH, call)
     }
 }
-unsafe fn send(fd: i64, mut resp: Response) {
+fn send(fd: i64, mut resp: Response) {
     loop {
-        match raw(IOCTL, fd, SEND, &raw mut resp as i64, 0, 0, 0) {
+        match unsafe { raw(IOCTL, fd, SEND, &raw mut resp as i64, 0, 0, 0) } {
             -4 => continue,
             // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
             -22 if resp.flags == CONTINUE => {

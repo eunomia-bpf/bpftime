@@ -164,19 +164,18 @@ type Path = [u8; 4096];
 type Name = *const c_char;
 unsafe extern "C" {
     fn getenv(name: Name) -> Name;
-    fn atexit(f: extern "C" fn()) -> i32;
+    safe fn atexit(f: extern "C" fn()) -> i32;
     #[cfg(any(test, feature = "context", feature = "notifier"))]
     safe fn bpftime_global_shm_is_initialized() -> bool;
 }
 
 // Environment pointers are borrowed only for the immediate operation.
-unsafe fn env<'a>(key: &CStr) -> Option<&'a [u8]> {
-    let p = getenv(key.as_ptr());
-    if p.is_null() {
-        return None;
-    }
-    let value = CStr::from_ptr(p).to_bytes();
-    (!value.is_empty()).then_some(value)
+fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
+    let value = unsafe {
+        let p = getenv(key.as_ptr());
+        (!p.is_null() && *p != 0).then(|| CStr::from_ptr(p).to_bytes())
+    };
+    read(value)
 }
 
 #[cfg(target_os = "linux")]
