@@ -10,7 +10,7 @@ const LEAVE: u32 = 1;
 const ENOMEM: i32 = -12;
 
 #[repr(C)]
-struct Invocation {
+pub(super) struct Invocation {
     function: Ptr,
     cpu: *const u64,
 }
@@ -36,7 +36,7 @@ extern "C" {
     fn gum_backtracer_make_fuzzy() -> Ptr;
     fn gum_backtracer_make_accurate() -> Ptr;
     fn gum_backtracer_generate(tracer: Ptr, cpu: *const u64, array: *mut ReturnAddresses);
-    fn gum_invocation_context_get_replacement_data(ctx: Ptr) -> Target;
+    fn gum_invocation_context_get_replacement_data(ctx: *const Invocation) -> Target;
     fn gum_interceptor_begin_transaction(gum: Ptr);
     fn gum_interceptor_end_transaction(gum: Ptr);
     fn gum_interceptor_replace(
@@ -86,60 +86,50 @@ pub(super) unsafe extern "C" fn frida_stack(m: Ptr, frames: *mut u64, cap: usize
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn registers(cpu: *const u64) -> [u64; 21] {
-    let [ip, r15, r14, r13, r12, r11, r10, r9, r8, di, si, bp, sp, bx, dx, cx, ax] =
-        *cpu.cast::<[u64; 17]>();
+fn registers(cpu: &[u64; 17]) -> [u64; 21] {
+    let [ip, r15, r14, r13, r12, r11, r10, r9, r8, di, si, bp, sp, bx, dx, cx, ax] = *cpu;
     [
         r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, 0x33, 0, sp, 0x2b,
     ]
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn registers(cpu: *const u64) -> [u64; 34] {
+fn registers(cpu: &[u64; 34]) -> [u64; 34] {
     // pc, sp, nzcv, x0..x28, fp, lr -> x0..x30, sp, pc, pstate.
     let mut regs = [0; 34];
-    ptr::copy_nonoverlapping(cpu.add(3), regs.as_mut_ptr().cast(), 31);
-    regs[31] = *cpu.add(1);
-    regs[32] = *cpu;
-    regs[33] = *cpu.add(2) & !15;
+    regs[..31].copy_from_slice(&cpu[3..]);
+    regs[31..].copy_from_slice(&[cpu[1], cpu[0], cpu[2] & !15]);
     regs
 }
 
 #[no_mangle]
 unsafe extern "C" fn convert_gum_cpu_context_to_pt_regs(cpu: *const u64, out: *mut u64) {
-    ptr::write(out.cast(), registers(cpu));
+    ptr::write(out.cast(), registers(&*cpu.cast()));
 }
 
 unsafe extern "C" fn dispatch<const KIND: u32>(ctx: *mut Invocation, entry: Target) {
     if let Some(state) = enter() {
-        invoke(ctx, entry, KIND, state);
+        invoke((*ctx).cpu, entry, KIND, state);
         (*state).depth = 0;
     }
 }
 
-unsafe fn invoke(ctx: *mut Invocation, entry: Target, kind: u32, state: *mut Callbacks) {
-    let cpu = (*ctx).cpu;
-    let mut regs = registers(cpu);
+unsafe fn invoke(cpu: *const u64, entry: Target, kind: u32, state: *mut Callbacks) {
+    let mut regs = registers(&*cpu.cast());
     (*state).cpu_context = if kind == LEAVE { ptr::null() } else { cpu };
     let saved = (*state).ip;
     let (mut cb, addr) = probe::route(&*entry, kind);
-    while !cb.is_null() {
+    while let Some(link) = cb.as_ref() {
         // A callback can detach any link, including itself. Reload from TLS.
-        (*state).next_callback = (*cb).next.load(Acquire).cast();
+        (*state).next_callback = link.next.load(Acquire).cast();
         (*state).ip = addr;
         let mut value = 0;
-        let replace = (*cb).kind == 3;
-        if ((*cb).run)(
-            (*cb).data,
-            regs.as_mut_ptr().cast(),
-            size_of_val(&regs),
-            &mut value,
-        ) >= 0
-            && replace
-        {
-            let slot = &raw mut (*state).override_cb;
-            if let Some(f) = (*slot).set {
-                f((*slot).data, 0, value)
+        let replace = link.kind == 3;
+        let regs_ptr = regs.as_mut_ptr().cast();
+        let status = (link.run)(link.data, regs_ptr, size_of_val(&regs), &mut value);
+        if replace && status >= 0 {
+            if let Override { set: Some(f), data } = (*state).override_cb {
+                f(data, 0, value)
             }
         }
         cb = (*state).next_callback.cast();
@@ -162,15 +152,14 @@ unsafe extern "C" fn override_handler() -> Ptr {
             set: Some(set_result),
             data: (&raw mut result).cast(),
         });
-        invoke(ctx.cast(), entry, OVERRIDE, state);
+        invoke((*ctx).cpu, entry, OVERRIDE, state);
         slot.write(saved);
         (*state).depth = 0;
         if let Some(value) = result {
             return value as Ptr;
         }
     }
-    let original: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr =
-        transmute((*ctx.cast::<Invocation>()).function);
+    let original: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr = transmute((*ctx).function);
     let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| gum_invocation_context_get_nth_argument(ctx, i));
 
     original(a, b, c, d, e)
@@ -261,8 +250,18 @@ pub(super) unsafe fn disarm(m: State, entry: Target) {
 #[no_mangle]
 pub(super) unsafe extern "C" fn frida_destroy(m: Ptr) {
     let m = m.cast::<Manager>();
-    clear(m);
-    let tracer = ptr::replace(&raw mut (*m).tracer, null_mut());
+    // Disarm every hook before invoking any callback destructor.
+    for slot in &mut (*m).targets {
+        while let Some(e) = slot.as_ref() {
+            disarm(m, core::mem::replace(slot, e.next));
+        }
+    }
+    for slot in &mut (*m).links {
+        while let Some(cb) = slot.as_ref() {
+            release(core::mem::replace(slot, cb.by_id));
+        }
+    }
+    let tracer = core::mem::take(&mut (*m).tracer);
     if !tracer.is_null() {
         _frida_g_object_unref(tracer);
     }
@@ -271,29 +270,24 @@ pub(super) unsafe extern "C" fn frida_destroy(m: Ptr) {
 
 #[test]
 fn user_registers() {
+    let cpu = core::array::from_fn(|i| if i == 2 { 0xf000000f } else { i as u64 + 1 });
+    let r = registers(&cpu);
     #[cfg(target_arch = "x86_64")]
     {
-        let cpu = core::array::from_fn::<_, 17, _>(|i| i as u64 + 1);
-        let r = unsafe { registers(cpu.as_ptr()) };
         assert_eq!([r[10], r[14], r[16], r[19]], [17, 10, 1, 13]);
         assert_eq!([r[15], r[17], r[18], r[20]], [0, 0x33, 0, 0x2b]);
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        let mut cpu = core::array::from_fn::<_, 34, _>(|i| i as u64 + 1);
-        cpu[2] = 0xf000000f;
-        let r = unsafe { registers(cpu.as_ptr()) };
-        assert_eq!(
-            [r[0], r[30], r[31], r[32], r[33]],
-            [4, 34, 2, 1, 0xf0000000]
-        );
-    }
+    assert_eq!(
+        [r[0], r[30], r[31], r[32], r[33]],
+        [4, 34, 2, 1, 0xf0000000]
+    );
 }
 
 // Drive dispatch directly so the workspace tests also cover hosts without
 // the native interceptor or a JIT.
 #[cfg(test)]
-unsafe fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
+fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
     struct Hit {
         state: *mut Callbacks,
         ip: usize,
@@ -308,7 +302,7 @@ unsafe fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
         hit.status
     }
     let mut result: Option<u64> = None;
-    let mut state: Callbacks = core::mem::zeroed();
+    let (mut state, mut e): (Callbacks, Entry) = unsafe { core::mem::zeroed() };
     state.ip = 123;
     state.override_cb = Override {
         set: Some(set_result),
@@ -321,12 +315,7 @@ unsafe fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
         status,
     };
     let cpu = [0u64; 34];
-    let mut ctx = Invocation {
-        function: cpu.as_ptr().cast_mut().cast(),
-        cpu: cpu.as_ptr(),
-    };
-    let mut e: Entry = core::mem::zeroed();
-    e.function = ctx.function;
+    e.function = cpu.as_ptr().cast_mut().cast();
     let kind = probe::kind(ty, true).unwrap();
     let mut link = Link {
         next: AtomicPtr::default(),
@@ -339,33 +328,23 @@ unsafe fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
         destroy: None,
     };
     probe::head(&e, kind).store(&raw mut link, Release);
-    invoke(&raw mut ctx, &raw mut e, kind.min(OVERRIDE), &raw mut state);
+    unsafe { invoke(cpu.as_ptr(), &raw mut e, kind.min(OVERRIDE), &raw mut state) };
     assert_eq!(state.ip, 123);
     assert!(state.cpu_context.is_null());
-    assert_eq!(
-        hit.ip,
-        if kind < OVERRIDE {
-            ctx.function as usize
-        } else {
-            0
-        }
-    );
+    let addr = e.function as usize;
+    assert_eq!(hit.ip, if kind < OVERRIDE { addr } else { 0 });
     (hit.has_cpu, result)
 }
 
 #[test]
 fn only_entry_exposes_a_stack_context_during_probes() {
-    unsafe {
-        assert!(dispatch_once(6, 0).0);
-        assert!(!dispatch_once(7, 0).0);
-    }
+    assert!(dispatch_once(6, 0).0);
+    assert!(!dispatch_once(7, 0).0);
 }
 
 #[test]
 fn only_successful_replacement_commits_the_program_result() {
-    unsafe {
-        assert_eq!(dispatch_once(1008, 0).1, None);
-        assert_eq!(dispatch_once(1009, -1).1, None);
-        assert_eq!(dispatch_once(1009, 0).1, Some(42));
-    }
+    assert_eq!(dispatch_once(1008, 0).1, None);
+    assert_eq!(dispatch_once(1009, -1).1, None);
+    assert_eq!(dispatch_once(1009, 0).1, Some(42));
 }
