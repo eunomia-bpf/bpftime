@@ -160,7 +160,7 @@ The old Frida HIP hooks and unused HIP communication allocation/watcher were
 removed. The agent now compiles supported eBPF payloads through llvmbpf and
 Luthier, including the device test helper. Maps and general helper wiring remain
 separate work; unsupported ROCm attach requests are reported explicitly.
-With `BPFTIME_ENABLE_UNIT_TESTING=ON`, the runtime `[agent]` tests check preload
+With `BPFTIME_ENABLE_UNIT_TESTING=ON`, the runtime tests check preload
 failure behavior and `dlopen(RTLD_NOW)` without host termination, unexpected
 stdio output, or changes to the default SIGUSR1 handler.
 
@@ -174,6 +174,6 @@ cmake --build build/rocm-agent --target \
   bpftime_rocm_profiler_tests -j8
 ctest --test-dir build/rocm-agent -R '^rocm_(profiler_lifecycle|cli_launch)$' --output-on-failure
 ctest --test-dir build/rocm-agent -R '^llvm_jit_(tests|dlopen_test)$' --output-on-failure
-./build/rocm-agent/syscall-server/test/bpftime_runtime_tests '[agent]'
+./build/rocm-agent/syscall-server/test/bpftime_runtime_tests map::tests::preload::
 ./build/rocm-agent/attach/rocm_attach_impl/luthier-examples/bpftime_luthier_probe
 ```

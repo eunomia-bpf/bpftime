@@ -100,7 +100,7 @@ jobs:
         run: |
           cmake --build build --target bpftime_process_filter_tests
           ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$'
-          ./build/syscall-server/test/bpftime_runtime_tests -# --durations yes
+          ./build/syscall-server/test/bpftime_runtime_tests
           ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(tailcall|perf_event)_tests$'
           ./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests -# --durations yes \
             "Test ufunc register"

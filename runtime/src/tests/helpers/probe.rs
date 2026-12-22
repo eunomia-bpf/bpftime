@@ -56,6 +56,16 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
             let released = worker.join().unwrap();
             assert_eq!(task(), released);
         });
+        unsafe {
+            let base = task() as usize;
+            assert_ne!(base, 0);
+            assert_eq!(base % 64, 0);
+            let slot = bpftime_get_current_task_tpbase_offset() as usize;
+            let matches = (0..sys::task::SIZE)
+                .step_by(8)
+                .filter(|i| ((base + i) as *const u64).read() == sys::task::tp());
+            assert!(matches.eq([slot]));
+        }
     });
 }
 
@@ -212,8 +222,18 @@ mod window {
     fn event(body: impl FnOnce()) {
         unsafe {
             let state = sys::task::bpftime_callback_state();
-            (*state).depth += 1;
-            (*state).generation += 1;
+            #[cfg(map_fixtures)]
+            {
+                extern "C" {
+                    fn enter_callback() -> bool;
+                }
+                assert!(enter_callback());
+            }
+            #[cfg(not(map_fixtures))]
+            {
+                (*state).depth += 1;
+                (*state).generation += 1;
+            }
             assert!(callback_active());
             body();
             (*state).depth -= 1;

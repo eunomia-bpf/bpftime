@@ -3,7 +3,7 @@ use super::*;
 use crate::map::ringbuf::HEADER;
 use core::ptr::NonNull;
 
-fn ring() {
+pub(super) fn ring() {
     create(FD, attr(RINGBUF, 0, 0, get_page()));
 }
 fn get_page() -> u32 {
@@ -11,7 +11,7 @@ fn get_page() -> u32 {
 }
 // A successful reservation owns one contiguous payload until submit/discard.
 // Keep the length with the pointer and consume the reservation on publication.
-struct Reservation {
+pub(super) struct Reservation {
     data: NonNull<u8>,
     len: usize,
 }
@@ -29,7 +29,7 @@ impl Reservation {
         Self { data, len }
     }
 
-    fn submit(self, bytes: &[u8]) {
+    pub(super) fn submit(self, bytes: &[u8]) {
         assert_eq!(bytes.len(), self.len);
         unsafe {
             atomic_store_bytes(self.data.as_ptr(), bytes.as_ptr(), self.len);
@@ -41,14 +41,14 @@ impl Reservation {
         unsafe { bpftime_ringbuf_submit(FD, self.data.as_ptr(), 1) }
     }
 }
-fn reserve(len: usize) -> Reservation {
+pub(super) fn reserve(len: usize) -> Reservation {
     unsafe {
         let data = NonNull::new(bpftime_ringbuf_reserve(FD, len as u64))
             .unwrap_or_else(|| panic!("failed to reserve {len} bytes"));
         Reservation::new(data, len)
     }
 }
-fn poll() -> Vec<Vec<u8>> {
+pub(super) fn poll() -> Vec<Vec<u8>> {
     extern "C" fn collect(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32 {
         unsafe {
             (*ctx.cast::<Vec<Vec<u8>>>())
