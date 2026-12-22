@@ -235,7 +235,8 @@ extern "C" {
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
-pub fn bpftime_rs_clock(id: i32) -> u64 {
+#[no_mangle]
+pub extern "C" fn bpftime_rs_clock(id: i32) -> u64 {
     sys::helpers::clock(id).unwrap_or(0)
 }
 fn monotonic() -> u64 {
@@ -1511,7 +1512,8 @@ pub(crate) unsafe fn bind_log_ring(ring: *mut LogRing) -> bool {
     LOG_RING.store(ring, Ordering::SeqCst);
     DRAINS.load(Ordering::SeqCst) == 0
 }
-pub fn bpftime_log_level(console: bool) -> i32 {
+#[no_mangle]
+pub extern "C" fn bpftime_log_level(console: bool) -> i32 {
     for key in [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"] {
         if let Some(level) = env(key, |v| {
             v.filter(|s| !s.is_empty())
@@ -1522,6 +1524,11 @@ pub fn bpftime_log_level(console: bool) -> i32 {
     }
     logger::level(b"", console)
 }
+export!(unsafe fn bpftime_log_emit(level: i32, data: *const u8, len: usize) => {
+    if !data.is_null() {
+        log_emit(level, core::slice::from_raw_parts(data, len));
+    }
+});
 pub unsafe fn log_emit(level: i32, data: &[u8]) {
     if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
         ring.push(level, data);

@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -90,6 +91,46 @@ static int map_get_next_key(int fd, const void *key, void *next_key)
 	attr.key = (unsigned long long)(unsigned long)key;
 	attr.next_key = (unsigned long long)(unsigned long)next_key;
 	return bpf_call(BPF_MAP_GET_NEXT_KEY, &attr);
+}
+
+/* Exercise the shipped preload library without exporting GPU hooks from
+ * the test executable. Only the CUDA build provides the poll entry point. */
+typedef void (*gpu_emit_fn)(const void *, uint64_t, void *);
+extern int bpftime_syscall_server__poll_gpu_ringbuf_map(int, void *, gpu_emit_fn)
+	__attribute__((weak));
+
+static void count_record(const void *data, uint64_t size, void *ctx)
+{
+	(void)data;
+	(void)size;
+	++*(int *)ctx;
+}
+
+static int check_gpu_maps(void)
+{
+	const uint64_t values[] = { 42, 43 };
+	const uint32_t key = 0;
+	for (int type = 1501; type <= 1504; ++type) {
+		uint64_t out[2] = { 0 };
+		uint32_t next = UINT32_MAX;
+		int fd = map_create(type, sizeof(key), sizeof(*values), 2, 0);
+		CHECK(fd >= 0);
+		CHECK(map_update(fd, &key, values, BPF_ANY) == 0);
+		CHECK(map_get_next_key(fd, NULL, &next) == 0 && next == key);
+		CHECK(map_lookup(fd, &next, out) == 0);
+		CHECK(out[0] == values[0]);
+		CHECK(out[1] == (type == 1502 ? values[1] : 0));
+		CHECK(close(fd) == 0);
+	}
+	int fd = map_create(1527, sizeof(key), sizeof(*values), 2, 0);
+	int seen = 0;
+	CHECK(fd >= 0 && bpftime_syscall_server__poll_gpu_ringbuf_map);
+	CHECK(bpftime_syscall_server__poll_gpu_ringbuf_map(fd, &seen, count_record) == 0);
+	CHECK(seen == 0);
+	CHECK(close(fd) == 0);
+	CHECK(bpftime_syscall_server__poll_gpu_ringbuf_map(fd, &seen, count_record) == -1);
+	CHECK(errno == EBADF);
+	return 0;
 }
 
 /* bpf(cmd, NULL, size): the kernel reads an all-zero attr when size is 0
@@ -691,6 +732,7 @@ int main(int argc, char **argv)
 		const char *mode;
 		int (*run)(void);
 	} cases[] = {
+		{ "gpu-maps", check_gpu_maps },
 		{ "array-mmap", check_array_mmap },
 		{ "first-updates", check_first_updates },
 		{ "socket-owner", check_socket_owner },

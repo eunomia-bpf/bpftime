@@ -80,6 +80,18 @@ pub(crate) unsafe fn shm_name() -> Name {
     (&raw const BOOT.global_shm_name).cast()
 }
 export!(unsafe fn bpftime_config() -> *mut RuntimeConfig => header().map_or(&raw mut LOCAL, |h| (&raw const h.config).cast_mut()));
+// Keep the runtime configuration layout private to the runtime.
+export!(unsafe fn bpftime_gpu_config(threads: *mut u64) -> u64 => {
+    let c = &*bpftime_config();
+    if c.has_map_gpu_thread_count && !threads.is_null() {
+        *threads = c.map_gpu_thread_count;
+    }
+    match (c.enable_gpu_gdrcopy, c.gpu_gdrcopy_max_per_key_bytes) {
+        (false, _) => 0,
+        (true, 0) => u64::MAX,
+        (true, limit) => limit,
+    }
+});
 pub(crate) unsafe fn defaults() {
     let boot = &raw mut BOOT;
     bootstrap(&mut *boot);
