@@ -9,8 +9,7 @@
  * The syscall server backs a handle slot with a cloexec /dev/null
  * descriptor >= 3 and never creates a temp file. Standalone libruntime
  * calls (fd == -1) only reserve a shared-memory slot and never open an
- * OS descriptor. BPF_RAW_TRACEPOINT_OPEN keeps a regular-file backing on
- * purpose; see the fstat() contract in test_system_analysis_ptregs.cpp.
+ * OS descriptor.
  */
 #include "catch2/catch_test_macros.hpp"
 #if defined(__linux__)
@@ -318,9 +317,6 @@ TEST_CASE("mocked bpf handles reserve cloexec /dev/null fds without temp files",
 		REQUIRE(ctx.handle_sysbpf(BPF_LINK_CREATE, &attr,
 					   sizeof(attr)) == -1);
 	}
-
-	// BPF_RAW_TRACEPOINT_OPEN keeps an unlinked regular-file backing so
-	// fstat() distinguishes it; see test_system_analysis_ptregs.cpp.
 
 	const auto after = snapshot_mock_tmp_entries();
 	for (const auto &name : after) {

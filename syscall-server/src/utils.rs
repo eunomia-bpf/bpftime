@@ -280,8 +280,31 @@ fn trace(path: &[u8]) -> Option<&[u8]> {
 fn event_list(path: &[u8]) -> bool {
     matches!(trace(path), Some(b"kprobe_events" | b"uprobe_events"))
 }
+const BASE: u32 = 0x40000000;
+const fn syscall_entry(nr: u32) -> u32 {
+    BASE + 2 * (nr + 1)
+}
+#[cfg(all(feature = "context", not(test)))]
+pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
+
+#[cfg(all(feature = "context", not(test)))]
+pub(super) fn tracepoint_id(id: u32) -> u32 {
+    // Resolve tracefs once at open. Dispatch uses the same syscall id on
+    // hosts with and without a readable tracing filesystem.
+    if id > 0 && id < BASE {
+        for path in [
+            c"/sys/kernel/tracing/events/syscalls/sys_enter_bpf/id",
+            c"/sys/kernel/debug/tracing/events/syscalls/sys_enter_bpf/id",
+        ] {
+            let mut buf = [0; 32];
+            if sample(path, &mut buf).is_ok() && number(&buf) == Some(id) {
+                return BPF_ENTRY;
+            }
+        }
+    }
+    id
+}
 fn syscall_id(event: &[u8]) -> Option<u32> {
-    const BASE: u32 = 0x40000000;
     let (name, exit) = match event {
         b"raw_syscalls/sys_enter" => return Some(BASE),
         b"raw_syscalls/sys_exit" => return Some(BASE + 1),
@@ -303,7 +326,7 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
             if nr >= (i32::MAX as u32 - BASE) / 2 - 1 {
                 return None;
             }
-            let id = BASE + 2 * (nr + 1) + exit;
+            let id = syscall_entry(nr) + exit;
             if key == name {
                 return Some(id);
             }

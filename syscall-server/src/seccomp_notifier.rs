@@ -93,7 +93,7 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
     }
     Some(raw(nr, fd, out.accessible.as_ptr() as i64, c, d, e, f))
 }
-unsafe fn dispatch(nr: i64, args: [i64; 6]) -> i64 {
+unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
     let [a, b, c, d, e, f] = args;
     if nr == BPF && a == 36 {
         return -22;
@@ -115,7 +115,13 @@ unsafe fn dispatch(nr: i64, args: [i64; 6]) -> i64 {
         return rc;
     }
     // Never hold the dispatch lock across an epoll wait.
-    let call = || bpftime_syscall_server__dispatch_raw_syscall(nr, a, b, c, d, e, f, 0, 0, 0);
+    let call = || {
+        #[cfg(all(feature = "context", not(test)))]
+        if nr == BPF {
+            return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into();
+        }
+        bpftime_syscall_server__dispatch_raw_syscall(nr, a, b, c, d, e, f, 0, 0, 0)
+    };
     if nr == EPOLL_PWAIT || (X86 && nr == 232) {
         call()
     } else {
@@ -164,7 +170,7 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
         if raw(TGKILL, owner as i64, req.pid.into(), 0, 0, 0, 0) != 0 {
             resp.flags = CONTINUE;
         } else {
-            let result = dispatch(req.nr.into(), req.args);
+            let result = dispatch(req.nr.into(), req.args, req.pid);
             if (-4095..0).contains(&result) {
                 resp.error = result as i32
             } else {

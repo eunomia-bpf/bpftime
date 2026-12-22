@@ -4,9 +4,6 @@
 
 #if defined(__linux__)
 #include "bpftime_shm.h"
-#if defined(__x86_64__) || defined(__aarch64__)
-#include "synthetic_kallsyms.hh"
-#endif
 #include "syscall_context.hh"
 #include "syscall_server_utils.hh"
 #include "test_fixtures.hh"
@@ -35,15 +32,6 @@
 
 namespace
 {
-#if defined(__x86_64__) || defined(__aarch64__)
-struct analysis_value {
-	uint64_t address;
-	uint32_t pid;
-	int32_t error;
-	uint8_t code[128];
-};
-#endif
-
 constexpr const char *UPROBE_TYPE_VIRTUAL_PATH =
 	"/sys/bus/event_source/devices/uprobe/type";
 constexpr const char *KPROBE_TYPE_VIRTUAL_PATH =
@@ -223,8 +211,8 @@ TEST_CASE("Regular files receive live batches and the final log records",
 	CHECK(read_pipe_until_eof(file) == expected);
 }
 
-TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
-	  "[syscall-server][mock-file][system-analysis]")
+TEST_CASE("synthetic files share the kernel file cursor",
+	  "[syscall-server][mock-file]")
 {
 	scoped_test_shm fixture("bpftime-mock-fd-test");
 	syscall_context ctx;
@@ -244,53 +232,6 @@ TEST_CASE("cached real-file synthetic files and synthetic tpbase completion",
 	REQUIRE(syscall(SYS_read, fd, raw, sizeof(raw)) ==
 		(long)expected.size());
 	REQUIRE(ctx.handle_close(fd) == 0);
-#if defined(__x86_64__) || defined(__aarch64__)
-	ctx.try_startup();
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS");
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET");
-	unsetenv("BPFTIME_RUN_WITH_KERNEL");
-	bpf_map_attr attr{
-		.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(uint32_t),
-		.value_size = sizeof(analysis_value), .max_ents = 1
-	};
-	int map_fd = bpftime_maps_create(-1, "system_analysis", attr);
-	REQUIRE(map_fd >= 0);
-#if defined(__x86_64__)
-	constexpr uint64_t addr =
-		bpftime::SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR;
-#elif defined(__aarch64__)
-	constexpr uint64_t addr = bpftime::SYNTHETIC_ARM64_TLS_SET_ADDR;
-#endif
-	analysis_value value{ .address = addr, .pid = 4321 };
-	uint32_t key = 0;
-	REQUIRE(bpftime_map_update_elem(map_fd, &key, &value, 0) == 0);
-	analysis_value result{};
-	union bpf_attr lookup{
-		.map_fd = (uint32_t)map_fd, .key = (uint64_t)&key,
-		.value = (uint64_t)&result
-	};
-	REQUIRE(ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &lookup,
-				  sizeof(lookup)) == 0);
-	REQUIRE(result.pid == 0);
-	REQUIRE(result.address == 0);
-	uint32_t off = 0;
-#if defined(__x86_64__)
-	REQUIRE(result.code[0] == 0x48);
-	REQUIRE(result.code[1] == 0x89);
-	REQUIRE(result.code[2] == 0xb7);
-	memcpy(&off, &result.code[3], sizeof(off));
-#elif defined(__aarch64__)
-	uint32_t insn = 0;
-	memcpy(&insn, result.code, sizeof(insn));
-	REQUIRE(insn == (0xf9400000U |
-			 (((bpftime_get_current_task_tpbase_offset() / 8U) &
-			   0xfffU)
-			  << 10)));
-	off = (uint32_t)bpftime_get_current_task_tpbase_offset();
-#endif
-	REQUIRE(off == (uint32_t)bpftime_get_current_task_tpbase_offset());
-#endif
 }
 
 TEST_CASE("synthetic files resolve to cached read-only real files",
