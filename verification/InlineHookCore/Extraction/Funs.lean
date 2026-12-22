@@ -16265,39 +16265,52 @@ def registry.Registry.take
     ok (r1, self)
 
 /-- [inline_hook_core::return_stack::CAPACITY]
-    Source: 'core/src/return_stack.rs', lines 3:0-3:31
+    Source: 'core/src/return_stack.rs', lines 2:0-2:31
     Visibility: public -/
 @[global_simps, irreducible] def return_stack.CAPACITY : Std.Usize := 64#usize
 
-/-- [inline_hook_core::return_stack::reserve_next]:
-    Source: 'core/src/return_stack.rs', lines 5:0-11:1
+/-- [inline_hook_core::return_stack::reserve_step]:
+    Source: 'core/src/return_stack.rs', lines 4:0-10:1
     Visibility: public -/
-def return_stack.reserve_next
+def return_stack.reserve_step
   (index : Std.Usize) : RustM (core.option.Option Std.Usize) := do
   if index < return_stack.CAPACITY
   then let i ← index + 1#usize
        ok (core.option.Option.Some i)
   else ok core.option.Option.None
 
+/-- [inline_hook_core::return_stack::release_step]:
+    Source: 'core/src/return_stack.rs', lines 13:0-19:1
+    Visibility: public -/
+def return_stack.release_step
+  (depth : Std.Usize) : RustM (core.option.Option Std.Usize) := do
+  if depth = 0#usize
+  then ok core.option.Option.None
+  else
+    if depth > return_stack.CAPACITY
+    then ok core.option.Option.None
+    else let i ← depth - 1#usize
+         ok (core.option.Option.Some i)
+
 /-- [inline_hook_core::return_stack::TLS_SIZE]
-    Source: 'core/src/return_stack.rs', lines 26:0-26:33
+    Source: 'core/src/return_stack.rs', lines 21:0-21:33
     Visibility: public -/
 @[global_simps, irreducible]
 def return_stack.TLS_SIZE : Std.Usize := 1624#usize
 
 /-- [inline_hook_core::return_stack::SAVE_GUARD]
-    Source: 'core/src/return_stack.rs', lines 27:0-27:34
+    Source: 'core/src/return_stack.rs', lines 22:0-22:34
     Visibility: public -/
 @[global_simps, irreducible]
 def return_stack.SAVE_GUARD : Std.Usize := 592#usize
 
 /-- [inline_hook_core::return_stack::PREVIOUS]
-    Source: 'core/src/return_stack.rs', lines 28:0-28:32
+    Source: 'core/src/return_stack.rs', lines 23:0-23:32
     Visibility: public -/
 @[global_simps, irreducible] def return_stack.PREVIOUS : Std.Usize := 584#usize
 
 /-- [inline_hook_core::return_stack::bypassed]:
-    Source: 'core/src/return_stack.rs', lines 32:0-34:1
+    Source: 'core/src/return_stack.rs', lines 27:0-29:1
     Visibility: public -/
 def return_stack.bypassed
   (saved : Std.Usize) (current : Std.Usize) (tail : Bool) : RustM Bool := do
@@ -16308,7 +16321,7 @@ def return_stack.bypassed
        else ok false
 
 /-- [inline_hook_core::return_stack::enter]:
-    Source: 'core/src/return_stack.rs', lines 37:0-39:1
+    Source: 'core/src/return_stack.rs', lines 32:0-34:1
     Visibility: public -/
 def return_stack.enter
   (enabled : Std.Usize) (guard : Std.Usize) : RustM Bool := do
@@ -16317,14 +16330,14 @@ def return_stack.enter
   else ok false
 
 /-- [inline_hook_core::return_stack::{impl core::clone::Clone for inline_hook_core::return_stack::Action}::clone]:
-    Source: 'core/src/return_stack.rs', lines 41:9-41:14
+    Source: 'core/src/return_stack.rs', lines 36:9-36:14
     Visibility: public -/
 def return_stack.Action.Insts.CoreCloneClone.clone
   (self : return_stack.Action) : RustM return_stack.Action := do
   ok self
 
 /-- Trait implementation: [inline_hook_core::return_stack::{impl core::clone::Clone for inline_hook_core::return_stack::Action}]
-    Source: 'core/src/return_stack.rs', lines 41:9-41:14 -/
+    Source: 'core/src/return_stack.rs', lines 36:9-36:14 -/
 @[reducible]
 impl_def return_stack.Action.Insts.CoreCloneClone : core.clone.Clone
   return_stack.Action := {
@@ -16334,7 +16347,7 @@ impl_def return_stack.Action.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [inline_hook_core::return_stack::{impl core::marker::Copy for inline_hook_core::return_stack::Action}]
-    Source: 'core/src/return_stack.rs', lines 41:16-41:20 -/
+    Source: 'core/src/return_stack.rs', lines 36:16-36:20 -/
 @[reducible]
 def return_stack.Action.Insts.CoreMarkerCopy : core.marker.Copy
   return_stack.Action := {
@@ -16342,7 +16355,7 @@ def return_stack.Action.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [inline_hook_core::return_stack::action]:
-    Source: 'core/src/return_stack.rs', lines 49:0-57:1
+    Source: 'core/src/return_stack.rs', lines 44:0-52:1
     Visibility: public -/
 def return_stack.action
   (saved : Std.Usize) (current : Std.Usize) (returning : Bool) (owns : Bool) :
@@ -16370,7 +16383,7 @@ def return_stack.action
       else ok return_stack.Action.Keep
 
 /-- [inline_hook_core::return_stack::{inline_hook_core::return_stack::Frames}::save]:
-    Source: 'core/src/return_stack.rs', lines 81:4-98:5
+    Source: 'core/src/return_stack.rs', lines 76:4-93:5
     Visibility: public -/
 def return_stack.Frames.save
   (self : return_stack.Frames) (index : Std.Usize) (site : Std.U8)
@@ -16389,7 +16402,7 @@ def return_stack.Frames.save
       { self with returns := a, indices := a2, previous := a1, stack := a3 })
 
 /-- [inline_hook_core::return_stack::{inline_hook_core::return_stack::Frames}::top]:
-    Source: 'core/src/return_stack.rs', lines 101:4-125:5
+    Source: 'core/src/return_stack.rs', lines 96:4-120:5
     Visibility: public -/
 def return_stack.Frames.top
   (self : return_stack.Frames) (depth : Std.Usize) (sp : Std.Usize)
@@ -16421,7 +16434,7 @@ def return_stack.Frames.top
           ({ site := i1, sp := saved, pc := i2, carrier := i3 }, true))
 
 /-- [inline_hook_core::return_stack::bias]:
-    Source: 'core/src/return_stack.rs', lines 130:0-136:1
+    Source: 'core/src/return_stack.rs', lines 125:0-131:1
     Visibility: public -/
 def return_stack.bias (offset : Std.Usize) : RustM Std.Usize := do
   if offset = 0#usize

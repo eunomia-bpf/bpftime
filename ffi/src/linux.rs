@@ -99,7 +99,9 @@ pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usi
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn flush(_start: usize, _end: usize) {
-    asm!("mfence", options(nostack));
+    // Serialize the writer. Other CPUs still need a synchronized restart.
+    asm!("mfence", "mov rsi, rbx", "cpuid", "mov rbx, rsi",
+        inout("eax") 0 => _, out("ecx") _, out("edx") _, out("rsi") _, options(nostack));
 }
 
 #[cfg(target_arch = "aarch64")]

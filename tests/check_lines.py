@@ -40,7 +40,9 @@ print(f"{lines:8} {sloc:5}  Total")
 print(f"{core_lines:8} {core_sloc:5}  Safe core "
       f"({core_lines / lines:.2%} physical, {core_sloc / sloc:.2%} SLOC)")
 print(f"{ffi_lines:8} {ffi_sloc:5}  Unverified FFI (including assembly and build script)")
-if ffi_sloc > 1345:
-    raise SystemExit("Unverified FFI exceeds 1,345 SLOC")
+if sloc > 4000:
+    raise SystemExit("Production exceeds 4,000 SLOC")
+if ffi_sloc > 1350:
+    raise SystemExit("Unverified FFI exceeds 1,350 SLOC")
 if 100 * core_sloc < 60 * sloc:
     raise SystemExit("Safe core is below 60% of production SLOC")

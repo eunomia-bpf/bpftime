@@ -4,7 +4,10 @@ use inline_hook_core::{
     registry::{Registry, INITIAL},
     return_stack, x86,
 };
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 
 #[test]
 fn invalid_windows_and_displacements() {
@@ -144,15 +147,29 @@ fn reuse_and_rollback() {
         assert_eq!(slots.find(new).unwrap().1.site, address);
     }
     let depth = AtomicUsize::new(0);
+    assert_eq!(return_stack::release_step(0), None);
+    assert_eq!(return_stack::release_step(65), None);
     for i in 0..64 {
-        assert_eq!(return_stack::reserve(&depth), Some(i));
+        assert_eq!(
+            depth
+                .try_update(AcqRel, Acquire, return_stack::reserve_step)
+                .ok(),
+            Some(i)
+        );
     }
     for _ in 0..65 {
-        assert_eq!(return_stack::reserve(&depth), None);
+        assert_eq!(
+            depth
+                .try_update(AcqRel, Acquire, return_stack::reserve_step)
+                .ok(),
+            None
+        );
         assert_eq!(depth.load(Relaxed), 64);
     }
     for i in (0..64).rev() {
-        return_stack::release(&depth);
+        depth
+            .try_update(AcqRel, Acquire, return_stack::release_step)
+            .unwrap();
         assert_eq!(depth.load(Relaxed), i);
     }
     eprintln!("registry negatives: 193/193, overflow rollbacks: 65/65");

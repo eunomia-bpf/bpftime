@@ -1,5 +1,8 @@
 use inline_hook_core::{aarch64, return_stack, x86};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 #[test]
 fn validator_mutations() {
     let mut cases = 0;
@@ -57,23 +60,25 @@ fn return_stack_generated_sequences() {
         state ^= state >> 7;
         state ^= state << 17;
         if state & 3 != 0 {
-            match return_stack::reserve(&depth) {
-                Some(index) => {
+            match depth.try_update(AcqRel, Acquire, return_stack::reserve_step) {
+                Ok(index) => {
                     assert_eq!(index, reference.len());
                     frames[index] = Some(invocation);
                     reference.push(invocation);
                 }
-                None => {
+                Err(_) => {
                     assert_eq!(reference.len(), 64);
                     dropped += 1;
                 }
             }
         } else if let Some(expected) = reference.pop() {
-            let index = depth.load(Ordering::Relaxed) - 1;
+            let index = depth.load(Relaxed) - 1;
             assert_eq!(frames[index].take(), Some(expected));
-            return_stack::release(&depth);
+            depth
+                .try_update(AcqRel, Acquire, return_stack::release_step)
+                .unwrap();
         }
-        assert_eq!(depth.load(Ordering::Relaxed), reference.len());
+        assert_eq!(depth.load(Relaxed), reference.len());
     }
     assert!(dropped > operations / 10);
     eprintln!(

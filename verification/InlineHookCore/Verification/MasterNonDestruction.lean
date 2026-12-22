@@ -6,83 +6,6 @@ import InlineHookCore.Verification.Landing
 import InlineHookCore.Isa.EndToEnd
 import InlineHookCore.Isa.PublicIsaRefinement
 
-namespace Installation
-open Isa
--- Projection onto pre-existing host code or data. Fresh allocations, the
--- out-parameter and permissions are separate from this byte projection.
-structure Window where
-  start : Addr
-  len : Nat
-  bytes : BitVec (len * 8)
-  fits : start.toNat + len ≤ 2^64
-
-inductive Outcome where
-  | rejected
-  | installed (w : Window)
-  | recovery (w : Window)
-
-def applyTo (m : Memory) : Outcome → Memory
-  | .rejected => m
-  | .installed w | .recovery w => write m w.start w.len w.bytes
-
-theorem footprint (m : Memory) (w : Window) (x : Addr)
-    (outside : x.toNat < w.start.toNat ∨ w.start.toNat+w.len ≤ x.toNat) :
-    applyTo m (.installed w) x = m x ∧ applyTo m (.recovery w) x = m x := by
-  have fit := w.fits
-  have a := w.start.isLt
-  have b := x.isLt
-  have h : w.len ≤ (x-w.start).toNat := by
-    rw [BitVec.toNat_sub]
-    omega
-  exact ⟨unchanged _ _ _ _ _ h,unchanged _ _ _ _ _ h⟩
-
--- A negative result after the commit point cannot be classified as rejection.
-def finish (plan : Option Window) (writable restored : Bool) : Outcome :=
-  match plan with
-  | none => .rejected
-  | some w => if writable then (if restored then .installed w else .recovery w) else .rejected
-
-theorem rejected (m : Memory) (plan : Option Window) (writable restored : Bool)
-    (failed : plan = none ∨ writable = false) :
-    applyTo m (finish plan writable restored) = m := by
-  rcases failed with h | h
-  · subst plan; rfl
-  · subst writable; cases plan <;> rfl
-
--- Fresh trampoline mappings only. Live target pages can require RWX.
-inductive Action where
-  | allocate | fill | seal | fetch | unmap
-structure Page where
-  w : Bool := false
-  x : Bool := false
-  bytes : Memory
-def change (data : Memory) (p : Page) : Action → Page
-  | .allocate => ⟨true,false,p.bytes⟩
-  | .fill => if p.w then {p with bytes := data} else p
-  | .seal => ⟨false,true,p.bytes⟩
-  | .fetch => p
-  | .unmap => ⟨false,false,p.bytes⟩
-
-theorem wx (m data : Memory) (ops : List Action) :
-    let p := ops.foldl (change data) ⟨false,false,m⟩
-    p.x = true → p.w = false ∧ change data p .fill = p := by
-  have safe (p : Page) (h : p.x = true → p.w = false) :
-      let q := ops.foldl (change data) p
-      q.x = true → q.w = false := by
-    induction ops generalizing p with
-    | nil => exact h
-    | cons op ops ih =>
-      apply ih
-      cases op <;> simp [change] <;> try exact h
-      split <;> exact h
-  intro p x
-  have w : p.w = false := safe _ (by simp) x
-  exact ⟨w,by simp [change,w]⟩
-
-theorem shadow_stack : type_of% inline_hook_core.shadow_status :=
-  inline_hook_core.shadow_status
-end Installation
-
 namespace inline_hook_core
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
@@ -134,125 +57,304 @@ theorem copied_call_differs (s : State) (a z : Addr) (different : a ≠ z) :
 
 end inline_hook_core
 
-open inline_hook_core
--- Each field retains the complete quantified statement, including all
--- execution, mapping, initial-state and callback premises.
-structure NonDestruction : Prop where
-  rejected : type_of% Installation.rejected
-  footprint : type_of% Installation.footprint
-  wx : type_of% Installation.wx
-  pages : type_of% minimal_pages
-  intelPlan : type_of% intel_backup
-  armPlan : type_of% arm_backup
-  liveWindow : type_of% x86_live
-  pad : type_of% hotpatch_shape
-  landing : type_of% landing_selection
-  shadow : type_of% Installation.shadow_stack
-  entryOnly : type_of% Retention.entry_only
-  intelResume : type_of% (@intel_resume)
-  armResume : type_of% (@arm_resume)
-  intelFrame : type_of% X86Dispatcher.frame_round_trip
-  armFrame : type_of% AArch64Dispatcher.frame_round_trip
-  intelFast : type_of% X86Dispatcher.quick_preservation
-  armFast : type_of% AArch64Dispatcher.quick_preservation
-  intelAlignment : type_of% X86Dispatcher.call_alignment
-  armAlignment : type_of% AArch64Dispatcher.call_alignment
-  publication : type_of% (@WeakMemory.publication)
-  armOrder : type_of% (@WeakMemory.arm_publication)
-  callbacks : type_of% (@WeakMemory.switch_value)
-  live : type_of% (@WeakMemory.live_target)
-  maintained : type_of% (@WeakMemory.maintained_target)
-  observed : type_of% (@WeakMemory.observed_return)
-  atomicCount : type_of% (@WeakMemory.adjacent)
-  copy : type_of% verbatim
-  drain : type_of% WeakMemory.drain
-  overflow : type_of% WeakMemory.overflow_safe
-  signal : type_of% (@WeakMemory.nested)
-  fork : type_of% Interleaving.clone_commutes
-  reclaim : type_of% reclaim_iff
-  duplicate : type_of% duplicate_refused
-  registryHistory : type_of% (@history_rejection)
-  corrupt : type_of% corruption_rejected
-  xstep : type_of% PublicIsa.Intel.step_agrees
-  xarith : type_of% PublicIsa.Intel.arithmetic
-  xscalar : type_of% PublicIsa.Intel.scalar
-  xrip : type_of% PublicIsa.Intel.rip
-  xbranch : type_of% PublicIsa.Intel.transfer
-  xindirect : type_of% PublicIsa.Intel.indirect
-  xripControl : type_of% PublicIsa.Intel.ripTransfer
-  xstackStep : type_of% PublicIsa.Intel.stack_sub_step
-  xindirectStep : type_of% PublicIsa.Intel.indirect_step
-  xret : type_of% PublicIsa.Intel.ret
-  xcc : type_of% PublicIsa.Intel.jcc
-  astep : type_of% PublicIsa.Arm.step_agrees
-  abranchStep : type_of% PublicIsa.Arm.branch_step
-  abranch : type_of% PublicIsa.Arm.branch
-  acc : type_of% PublicIsa.Arm.bcond
-  aret : type_of% PublicIsa.Arm.ret
-  anop : type_of% PublicIsa.Arm.nop
-  aaddress : type_of% PublicIsa.Arm.address
-  amove : type_of% PublicIsa.Arm.mov
-  awide : type_of% PublicIsa.Arm.moveWide
-  astack : type_of% PublicIsa.Arm.stack
-  asingle : type_of% PublicIsa.Arm.single
-  apair : type_of% PublicIsa.Arm.pair
+open inline_hook_core CoreModels Aeneas Isa WeakMemory
+open Aeneas.Std hiding namespace core alloc
+open RustM
 
-theorem universal_non_destruction : NonDestruction where
-  rejected := Installation.rejected
-  footprint := Installation.footprint
-  wx := Installation.wx
-  pages := minimal_pages
-  intelPlan := intel_backup
-  armPlan := arm_backup
-  liveWindow := x86_live
-  pad := hotpatch_shape
-  landing := landing_selection
-  shadow := Installation.shadow_stack
-  entryOnly := Retention.entry_only
-  intelResume := (@intel_resume)
-  armResume := (@arm_resume)
-  intelFrame := X86Dispatcher.frame_round_trip
-  armFrame := AArch64Dispatcher.frame_round_trip
-  intelFast := X86Dispatcher.quick_preservation
-  armFast := AArch64Dispatcher.quick_preservation
-  intelAlignment := X86Dispatcher.call_alignment
-  armAlignment := AArch64Dispatcher.call_alignment
-  publication := (@WeakMemory.publication)
-  armOrder := (@WeakMemory.arm_publication)
-  callbacks := (@WeakMemory.switch_value)
-  live := (@WeakMemory.live_target)
-  maintained := (@WeakMemory.maintained_target)
-  observed := (@WeakMemory.observed_return)
-  atomicCount := (@WeakMemory.adjacent)
-  copy := verbatim
-  drain := WeakMemory.drain
-  overflow := WeakMemory.overflow_safe
-  signal := (@WeakMemory.nested)
-  fork := Interleaving.clone_commutes
-  reclaim := reclaim_iff
-  duplicate := duplicate_refused
-  registryHistory := (@history_rejection)
-  corrupt := corruption_rejected
-  xstep := PublicIsa.Intel.step_agrees
-  xarith := PublicIsa.Intel.arithmetic
-  xscalar := PublicIsa.Intel.scalar
-  xrip := PublicIsa.Intel.rip
-  xbranch := PublicIsa.Intel.transfer
-  xindirect := PublicIsa.Intel.indirect
-  xripControl := PublicIsa.Intel.ripTransfer
-  xstackStep := PublicIsa.Intel.stack_sub_step
-  xindirectStep := PublicIsa.Intel.indirect_step
-  xret := PublicIsa.Intel.ret
-  xcc := PublicIsa.Intel.jcc
-  astep := PublicIsa.Arm.step_agrees
-  abranchStep := PublicIsa.Arm.branch_step
-  abranch := PublicIsa.Arm.branch
-  acc := PublicIsa.Arm.bcond
-  aret := PublicIsa.Arm.ret
-  anop := PublicIsa.Arm.nop
-  aaddress := PublicIsa.Arm.address
-  amove := PublicIsa.Arm.mov
-  awide := PublicIsa.Arm.moveWide
-  astack := PublicIsa.Arm.stack
-  asingle := PublicIsa.Arm.single
-  apair := PublicIsa.Arm.pair
+namespace Installation
+
+def Exact (m m' : Memory) (w : PatchWindow) (data : BitVec (w.len * 8)) :=
+  Isa.read m' w.start w.len = data ∧
+  ∀ x : Addr, x.toNat < w.start.toNat ∨ w.start.toNat+w.len ≤ x.toNat → m' x = m x
+
+theorem footprint (m : Memory) (w : PatchWindow) (data : BitVec (w.len * 8)) :
+    Exact m (Isa.write m w.start w.len data) w data := by
+  have fit := w.fits
+  refine ⟨read_after_write _ _ _ _ (by omega),?_⟩
+  intro x outside
+  apply unchanged
+  have a := w.start.isLt
+  have b := x.isLt
+  rw [BitVec.toNat_sub]
+  omega
+
+def Permissions (h : Hook) (restore : Bool) :=
+  abi.RW &&& 4#usize = 0#usize ∧ abi.RX &&& 2#usize = 0#usize ∧
+  (h.got = 0#usize → abi.text_write h.plan.live restore =
+    ok (if h.plan.live && !restore then 7#usize else 3#usize))
+
+theorem permissions (h : Hook) (restore : Bool) : Permissions h restore := by
+  obtain ⟨a,b,c⟩ := text_wx h.plan.live restore
+  exact ⟨b,c,fun _ => a⟩
+
+theorem shadow_gate {sys : SystemAssumptions} {h cb} (check : Allowed sys h cb) :
+    sys.shadow h.id.val → cb = 0 := by
+  intro active
+  rcases check with off|accepted
+  · exact off
+  obtain ⟨rc,bit⟩ := sys.kernel _ active
+  rw [rc,shadow_status _ bit] at accepted
+  simp at accepted
+
+theorem window_bound {h : Hook} (build : Built h) : h.window.len ≤ 32 := by
+  cases build with
+  | intel _ _ _ _ _ _ _ emit _ len => rw [len]; exact (intel_backup _ _ _ _ _ _ _ _ emit).1
+  | arm _ _ _ _ _ _ emit _ len => rw [len,(arm_backup _ _ _ _ _ _ _ emit).1]; decide
+  | slot _ _ len => rw [len]; decide
+
+-- Locate the actual write and last maintenance instruction in the
+-- execution log, allowing an arbitrary prefix and suffix.
+def Maintenance (l : Log) (h : Hook) (c : Cell) (a n value : Nat) :=
+  let ops := flush 0 c a (a+n) h.platform
+  Maintained 0 c a (a+n) ops h.platform ∧
+  ∃ pre post : Log, l = pre ++ [⟨0,.write,c,value⟩] ++ ops ++ post ∧
+    (graph l).icache (pre.length+1,c) (pre.length+1+ops.length,c)
+
+theorem maintenance {l : Log} (order : FetchOrder (graph l)) (h : Hook) (c : Cell)
+    (a n value : Nat) (pre post : Log)
+    (eq : l = pre ++ [⟨0,.write,c,value⟩] ++ flush 0 c a (a+n) h.platform ++ post) :
+    Maintenance l h c a n value := by
+  refine ⟨order.coverage _ _ _ _ _,pre,post,eq,?_⟩
+  have last : ∃ (es : Log) (k : Kind) (v : Nat),
+      flush 0 c a (a+n) h.platform = es ++ [⟨0,k,c,v⟩] ∧
+      (k = .isb ∨ k = .cpuid ∨ k = .invalidate) := by
+    cases h.platform with
+    | linuxIntel => exact ⟨[⟨0,.mfence,c,0⟩],_,_,rfl,.inr (.inl rfl)⟩
+    | darwin => exact ⟨[],_,_,rfl,.inr (.inr rfl)⟩
+    | linuxArm ctr d i stride dp ip =>
+      refine ⟨(lines a (a+n) d.val dp).map (fun q => ⟨0,.dcCvau,c,q⟩) ++
+        [⟨0,.dsbIsh,c,0⟩] ++ (lines a (a+n) i.val ip).map (fun q => ⟨0,.icIvau,c,q⟩) ++
+        [⟨0,.dsbIsh,c,0⟩],.isb,0,?_,.inl rfl⟩
+      simp [flush,List.append_assoc]
+  obtain ⟨es,k,v,fin,kind⟩ := last
+  rw [fin] at eq ⊢
+  let prior := pre ++ [Event.mk 0 .write c value] ++ es
+  have loc : event l (prior.length+1,c) = ⟨0,k,c,v⟩ := by
+    have e : l = prior ++ ⟨0,k,c,v⟩ :: post := by simp [eq,prior,List.append_assoc]
+    simp [e,event]
+  have lt : pre.length + 1 < prior.length+1 := by simp [prior]
+  rw [show pre.length+1+(es ++ [Event.mk 0 k c v]).length = prior.length+1 by
+    simp [prior,Nat.add_assoc]; omega]
+  refine ⟨lt,(prior.length+1,c),lt,le_rfl,?_⟩
+  rw [loc]
+  exact kind
+
+def Installed (sys : SystemAssumptions) (s u : World) (h : Hook) (cb : Nat) (restored : Bool) :=
+  Exact s.mem u.mem h.window h.window.bytes ∧
+  Isa.read s.mem h.window.start h.window.len = h.window.saved ∧ h.window.len ≤ 32 ∧
+  lifecycle.permitted (h.flags &&& 7#u64) (decide (h.got ≠ 0#usize)) h.arm = ok true ∧
+  lifecycle.published true restored = ok (.Some (if restored then .Enabled else .Disabled)) ∧
+  (sys.shadow h.id.val → cb = 0) ∧ Permissions h false ∧
+  Maintenance u.log h .code h.code.val h.page h.code.val ∧
+  (h.got = 0#usize → Maintenance u.log h .text h.window.start.toNat h.window.len h.window.bytes.toNat) ∧
+  h.idx.val < 64 ∧ h.id.val = s.reg.epoch.val+1 ∧
+  (∀ (k : Usize) e, k.val < 64 → Array.index_usize s.reg.slots k = ok e →
+    registry.conflicts e h.target h.got = ok false) ∧
+  (∃ i : Usize, u.reg.slots.val = s.reg.slots.val.set i.val ⟨h.ptr,h.target,h.got,h.id⟩) ∧
+  current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val
+
+def SavedLink (pc : Usize) (q : Saved pc) :=
+  q.n.val < 64 ∧ q.d.val = q.n.val + 1 ∧
+  return_stack.release_step q.d = ok (.Some q.n) ∧
+  q.after.saving = q.before.saving ∧
+  528 + q.n.val < return_stack.SAVE_GUARD.val ∧ 1112 + 8*q.n.val + 8 ≤ return_stack.TLS_SIZE.val ∧
+  ∀ now, ∃ stored,
+    q.after.top q.d now true true = ok (.Some (⟨q.site,q.sp,stored,q.carrier⟩,true)) ∧
+    core.num.Usize.wrapping_add stored q.bias = ok pc
+
+theorem saved_link (pc : Usize) (q : Saved pc) : SavedLink pc q := by
+  obtain ⟨small,inc,pop⟩ := Retention.drain _ _ q.push
+  have bound := save_bounds _ _ _ _ _ _ _ _ q.saved
+  refine ⟨small,inc,pop,bound.2,?_,?_,fun now =>
+    Retention.saved_return _ _ _ _ _ _ _ _ _ now q.push q.saved⟩
+  all_goals simp [return_stack.SAVE_GUARD,return_stack.TLS_SIZE]; omega
+
+open X86Dispatcher in
+def IntelFrame (sp : Addr) :=
+  (2767 ≤ sp.toNat → saveBase sp &&& 15 = 0) ∧
+  tlsLayout.1 = return_stack.TLS_SIZE.val ∧
+  (∀ busy fx resume, restored ((route busy fx resume).foldl trace {}) = true) ∧
+  ∀ leave intOnly replace pending, (leave && (replace || pending)) = false →
+    (pending && replace) = false →
+    let ops := scan (quick leave intOnly) 64
+    CallFrame.preserved ((ops.map Prod.snd).foldl (runOp leave intOnly replace pending)
+      (CallFrame.initial false leave)) false leave intOnly replace pending = true
+
+open AArch64Dispatcher in
+def ArmFrame (sp : Addr) :=
+  (sp &&& 15 = 0 → (sp - 800) &&& 15 = 0) ∧
+  tlsLayout.1 = return_stack.TLS_SIZE.val ∧
+  preserved (((returnCode.map AArch64.decode).take 4 ++ entryCode.map AArch64.decode ++
+    overrideCode.map AArch64.decode).foldl trace {}) = true ∧
+  ∀ leave intOnly replace pending, (leave && (replace || pending)) = false →
+    (pending && replace) = false →
+    CallFrame.preserved (((quick leave intOnly).map AArch64.decode).foldl
+      (runOp leave intOnly replace pending) (CallFrame.initial true leave))
+      true leave intOnly replace pending = true
+
+theorem intel_frame (sp : Addr) : IntelFrame sp := by
+  refine ⟨?_,by simp [X86Dispatcher.tlsLayout,return_stack.TLS_SIZE],X86Dispatcher.frame_round_trip,fun a b c d e f =>
+    (X86Dispatcher.quick_preservation a b c d e f).2⟩
+  intro room
+  obtain ⟨eq,_,aligned,_⟩ := X86Dispatcher.call_alignment sp room
+  rwa [←eq]
+
+theorem arm_frame (sp : Addr) : ArmFrame sp := by
+  refine ⟨?_,by simp [AArch64Dispatcher.tlsLayout,return_stack.TLS_SIZE],AArch64Dispatcher.frame_round_trip,AArch64Dispatcher.quick_preservation⟩
+  intro aligned
+  obtain ⟨eq,ok⟩ := AArch64Dispatcher.call_alignment sp aligned
+  rwa [←eq]
+
+end Installation
+
+open Installation
+
+-- Read events in an emitted block keep their source through every suffix.
+theorem sample (l pre post : Log) (e : Event) :
+    (graph (l ++ (pre ++ e::post))).input (l.length+pre.length+1,e.loc) =
+      replay e.loc (current l e.loc) pre := by
+  rw [← List.append_assoc,← List.length_append,observed,append_current]
+
+def SafeStep (sys : SystemAssumptions) (s u : World) : Action → Prop
+  | .install h cb restored => Installed sys s u h cb restored
+  | .rejected written restored => written = false ∧ u.mem = s.mem ∧ u.live = s.live ∧
+      lifecycle.published written restored = ok .None
+  | .toggle h cb => (sys.shadow h.id.val → cb = 0) ∧ current u.log .leave = cb ∧
+      u.pins = s.pins
+  | .enable => current u.log .enabled = 1 ∧ u.live = s.live ∧ u.pins = s.pins
+  | .disable => current u.log .enabled = 2 ∧ u.live = s.live ∧ u.pins = s.pins
+  | .enter t v g => v = 1#usize ∧ g = 0#usize ∧ current u.log (.guard t) = 1 ∧
+      current u.log .active = current s.log .active + 1
+  | .callback t _ => u.mem = s.mem ∧ current s.log (.guard t) = 1 ∧
+      ∀ v : Usize, return_stack.enter v 1#usize ≠ ok true
+  | .reserve pc q => SavedLink pc q ∧ u.pins.length = s.pins.length
+  | .overflow n => return_stack.reserve_step n = ok .None ∧ u.pins = s.pins
+  | .leave p q =>
+      u.mem = s.mem ∧ SavedLink p.link q ∧ p ∈ s.pins ∧ s.live ≠ none ∧
+      (graph u.log).input (s.log.length+3,.site) = p.ptr.val ∧
+      (graph u.log).input (s.log.length+4,.metadata) = current s.log .metadata ∧
+      (graph u.log).input (s.log.length+5,.leave) = current s.log .leave ∧
+      current u.log .active + 1 = current s.log .active
+  | .finish => current u.log .active + 1 = current s.log .active
+  | .reclaim h n =>
+      (∃ w, sw (graph u.log) w (s.log.length+2,.active) ∧ (graph u.log).val w = 0) ∧
+      n.val = 0 ∧ s.pins = [] ∧ sys.outsideCount h.id.val = 0 ∧ u.live = none ∧
+      Exact s.mem u.mem h.window h.window.saved ∧ Permissions h true ∧
+      (h.got = 0#usize → Maintenance u.log h .text h.window.start.toNat h.window.len h.window.saved.toNat)
+  | .signal a b => Interleaving.protects a b ∧ u.pins = s.pins
+  | .fork a => u.pins = s.pins ∧ ∀ ops : List Interleaving.Action,
+      ops.foldl Interleaving.step (Interleaving.ForkClone a) =
+        Interleaving.ForkClone (ops.foldl Interleaving.step a)
+  | .intel x y n => x.mem = s.mem ∧ X86_64.steps x n = y ∧ IntelFrame (x.gpr 4)
+  | .arm x y n => x.mem = s.mem ∧ AArch64.steps x n = y ∧ ArmFrame x.sp
+  | .lookup m dynamic sought => u.mem = s.mem ∧ ∀ slot,
+      (elf.loaded.Image.find m dynamic sought = ok (.Ok slot) → Found m dynamic sought slot) ∧
+      (¬ Found m dynamic sought slot → elf.loaded.Image.find m dynamic sought ≠ ok (.Ok slot))
+
+set_option maxHeartbeats 3000000 in
+theorem safe_step {sys xs s a u} (run : Trace sys xs s) (op : Step sys s a u) :
+    SafeStep sys s u a := by
+  have inv := return_sites_pinned run
+  have next := step_pinned inv op
+  have visible := switch_visibility (Trace.next run op)
+  have cache := (trace_to_graph (Trace.next run op)).2.2.2.2.2
+  cases op with
+  | attach h cb restored r free ptr plan build check slot reserve backup =>
+    obtain ⟨idx,id,unique⟩ := plan_sound _ _ _ _ _ slot
+    obtain ⟨site,metadata,_⟩ := next.2.1 h rfl
+    refine ⟨footprint _ _ _,backup,window_bound build,plan_allowed _ _ _ _ _ plan,?_,
+      shadow_gate check,permissions _ _,?_,?_,idx,id,unique,reserve_update _ _ _ _ _ _ reserve,site,metadata⟩
+    · cases restored <;> simp [lifecycle.published]
+    · apply maintenance cache _ _ _ _ _
+        (s.log ++ [⟨0,.write,.metadata,h.target.val⟩,⟨0,.stlr,.leave,cb⟩,⟨0,.stlr,.active,0⟩])
+        ([⟨0,.stlr,.site,h.ptr.val⟩] ++ (if h.got = 0#usize then [] else [⟨0,.stlr,.enabled,1⟩]) ++
+          WeakMemory.change h false ++ [⟨0,.stlr,.enabled,if restored then 1 else 2⟩])
+      simp [World.emit,publish,List.append_assoc]
+    · intro got
+      apply maintenance cache _ _ _ _ _
+        (s.log ++ [⟨0,.write,.metadata,h.target.val⟩,⟨0,.stlr,.leave,cb⟩,⟨0,.stlr,.active,0⟩,
+          ⟨0,.write,.code,h.code.val⟩] ++ flush 0 .code h.code.val (h.code.val+h.page) h.platform ++
+          [⟨0,.stlr,.site,h.ptr.val⟩]) [⟨0,.stlr,.enabled,if restored then 1 else 2⟩]
+      simp [World.emit,publish,WeakMemory.change,got,List.append_assoc]
+  | reject w written restored result =>
+    have noWrite : written = false := by
+      cases written <;> cases restored <;> simp_all [lifecycle.published]
+    exact ⟨noWrite,by simp [noWrite],rfl,result⟩
+  | switch h cb _ check =>
+    exact ⟨shadow_gate check,by simp [World.emit,commit,Writes],rfl⟩
+  | toggle_disable | toggle_enable =>
+    exact ⟨by simp [World.emit,append_current,replay,Writes],rfl,rfl⟩
+  | dispatch_enter p h v g live owner fresh en guard restart accept =>
+    obtain ⟨state,free⟩ := (no_reentry _ _).mp accept
+    refine ⟨state,free,?_,?_⟩ <;> simp [World.emit,append_current,replay,Writes]
+  | invoke_callback p cb _ _ guard contract =>
+    refine ⟨sys.abi _ _ _ contract,guard,?_⟩
+    intro v yes
+    have bad := ((no_reentry _ _).mp yes).2
+    simp at bad
+  | save p xs ys q pending pins =>
+    exact ⟨saved_link _ _,by simp [pins]⟩
+  | overflow p n held depth full => exact ⟨(Retention.overflow_safe n full).1,rfl⟩
+  | finish p xs ys pins =>
+    unfold SafeStep
+    rw [next.1,inv.1,pins]
+    simp [Nat.add_assoc]
+  | dispatch_leave p xs ys q pins _ _ _ contract =>
+    have hold : p ∈ s.pins := by simp [pins]
+    obtain ⟨site,live⟩ := inv.2.2 p hold
+    let pre : Log := [⟨p.tid,.rmw,.guard p.tid,1⟩,⟨p.tid,.ldar,.depth p.tid,0⟩]
+    let acq : Event := ⟨p.tid,.ldar,.site,0⟩
+    let rd : Event := ⟨p.tid,.read,.metadata,0⟩
+    let cb : Event := ⟨p.tid,.ldar,.leave,0⟩
+    let tail : Log := [⟨p.tid,.invoke,.leave,current s.log .leave⟩,⟨p.tid,.rmw,.depth p.tid,q.n.val⟩,
+      ⟨p.tid,.rmw,.active,current s.log .active-1⟩,⟨p.tid,.stlr,.guard p.tid,0⟩]
+    refine ⟨?_,saved_link _ _,hold,live,?_,?_,?_,?_⟩
+    · by_cases off : current s.log .leave = 0
+      · exact ite_eq_left off
+      · exact (ite_eq_right off).trans (sys.abi _ _ _ (contract off))
+    · exact (sample s.log pre (rd::cb::tail) acq).trans site.symm
+    · exact sample s.log (pre++[acq]) (cb::tail) rd
+    · exact sample s.log (pre++[acq,rd]) tail cb
+    · rw [next.1,inv.1,pins]
+      simp [Nat.add_assoc]
+  | reclaim_quiescent h n r live quiet disabled count check =>
+    have zero := Retention.reclaim_zero n check
+    refine ⟨?_,zero,inv.drained count check,sys.caller _ quiet,rfl,
+      footprint _ _ _,permissions _ _,?_⟩
+    · obtain ⟨w,sync,val,_⟩ := visible (s.log.length+2,.active) (.inr (.inr (.inr rfl)))
+        (by simp [graph,World.emit,event])
+      refine ⟨w,sync,val.symm.trans ?_⟩
+      exact (sample s.log [⟨0,.ldar,.enabled,0⟩] (WeakMemory.change h true ++ [⟨0,.stlr,.enabled,3⟩])
+        ⟨0,.ldar,.active,0⟩).trans (count.symm.trans zero)
+    · intro got
+      apply maintenance cache _ _ _ _ _
+        (s.log ++ [⟨0,.ldar,.enabled,0⟩,⟨0,.ldar,.active,0⟩]) [⟨0,.stlr,.enabled,3⟩]
+      simp [World.emit,WeakMemory.change,got,List.append_assoc]
+  | async_signal _ a b _ _ signal => exact ⟨Interleaving.signal_safe signal,rfl⟩
+  | fork_clone t a => exact ⟨rfl,Interleaving.clone_commutes a⟩
+  | intel h t n x u _ _ sync mem exec =>
+    exact ⟨mem.trans (sys.cpu _ _ _ sync),PublicIsa.Intel.stream n x u exec,intel_frame _⟩
+  | arm h t n x u _ _ sync mem exec =>
+    exact ⟨mem.trans (sys.cpu _ _ _ sync),PublicIsa.Arm.stream n x u exec,arm_frame _⟩
+  | lookup m dynamic sought =>
+    exact ⟨rfl,fun _ => ⟨loaded_find _ _ _ _,fun no yes => no (loaded_find _ _ _ _ yes)⟩⟩
+
+def NonDestruction (sys : SystemAssumptions) (xs : WeakMemory.History) (s : World) :=
+  Pinned s ∧ Visible s.log ∧ RC11 (graph s.log) ∧ ArmOrder (graph s.log) ∧
+  FetchOrder (graph s.log) ∧
+  ∀ b a u, (b,a,u) ∈ xs → Pinned b ∧ SafeStep sys b u a ∧ Pinned u ∧ Visible u.log
+
+theorem universal_non_destruction (sys : SystemAssumptions) {xs s} (run : Trace sys xs s) :
+    NonDestruction sys xs s := by
+  obtain ⟨pins,vis,coh,rc,arm,fetch⟩ := trace_to_graph run
+  refine ⟨pins,vis,rc,arm,fetch,?_⟩
+  clear pins vis coh rc arm fetch
+  induction run with
+  | start => simp
+  | next past op ih =>
+    intro b a u mem
+    rcases List.mem_cons.mp mem with eq|prior
+    · cases eq
+      exact ⟨return_sites_pinned past,safe_step past op,return_sites_pinned (.next past op),
+        switch_visibility (.next past op)⟩
+    exact ih b a u prior

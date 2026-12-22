@@ -22,7 +22,7 @@ use engine::{
     patch, registry, return_stack,
 };
 use inline_hook_core as engine;
-use return_stack::Frames;
+use return_stack::{release_step, reserve_step, Frames};
 
 // Keep validation ahead of publication and preserve the original errno.
 macro_rules! ensure {
@@ -152,7 +152,7 @@ unsafe fn initialize_vectors() {
     } else {
         0
     };
-    IH_XSAVE_MASK.store(abi::xsave_mask(c.ecx, xcr0), Relaxed);
+    IH_XSAVE_MASK.store(abi::xsave_mask(c.ecx, xcr0), Release);
 }
 
 // Only serialized control calls access the registry. Dispatch sees immutable site data
@@ -493,7 +493,7 @@ unsafe fn dispatch(
             self.0.store(0, Release);
         }
     }
-    let guard = tls.guard.swap(1, Acquire);
+    let guard = tls.guard.swap(1, AcqRel);
     let _reset = (guard == 0).then_some(&tls.guard).map(Reset);
     if !site.is_null() && !return_stack::enter((*site).enabled.load(Acquire), guard) {
         return ((*site).original, None);
@@ -501,7 +501,7 @@ unsafe fn dispatch(
     let frames = &mut *tls.frames.get();
     let entry_sp = c.sp as usize;
     let base = frames.returns.as_ptr() as usize;
-    let mut depth = tls.depth.load(Relaxed);
+    let mut depth = tls.depth.load(Acquire);
     while let Some((f, resume)) = frames.top(
         depth,
         entry_sp,
@@ -517,7 +517,7 @@ unsafe fn dispatch(
             invoke(s, leave, c);
         }
         let destination = f.pc.wrapping_add(s.bias);
-        return_stack::release(&tls.depth);
+        let _ = tls.depth.try_update(AcqRel, Acquire, release_step);
         s.active.fetch_sub(1, Release);
         if resume {
             return (destination, None);
@@ -525,7 +525,7 @@ unsafe fn dispatch(
         depth -= 1;
     }
     let s = &*site;
-    s.active.fetch_add(1, Relaxed);
+    s.active.fetch_add(1, AcqRel);
     c.ip = s.target as u64;
     invoke(s, s.entry, c);
     invoke(s, s.replace, c);
@@ -534,7 +534,7 @@ unsafe fn dispatch(
         return (0, Some(c.override_value));
     }
     if !s.leave.load(Acquire).is_null() {
-        if let Some(d) = engine::return_stack::reserve(&tls.depth) {
+        if let Ok(d) = tls.depth.try_update(AcqRel, Acquire, reserve_step) {
             #[cfg(target_arch = "aarch64")]
             let caller = if s.pac {
                 authenticate(*ret, entry_sp)

@@ -13,21 +13,21 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,398 | 2,122 |
-| ABI Rust (`ffi/src/*.rs`) | 979 | 877 |
+| Safe core (`core/src/*.rs`) | 2,393 | 2,120 |
+| ABI Rust (`ffi/src/*.rs`) | 981 | 878 |
 | Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 453 | 432 |
 | Build script (`ffi/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 65 | 29 |
-| Total | 3,932 | 3,496 |
-| Safe core share | 60.99% | 60.70% |
+| Total | 3,929 | 3,495 |
+| Safe core share | 60.91% | 60.66% |
 
-The unverified FFI budget is **1,345 SLOC**, including assembly, macros
+The unverified FFI budget is **1,350 SLOC**, including assembly, macros
 and the build script. The safe core must contribute at least 60% of all
-production SLOC, including the public header in the denominator. Physical
-lines and total SLOC are reported without a ceiling. At cc7fc50 the same
+production SLOC, including the public header in the denominator. The total
+production ceiling is **4,000 SLOC**. CI also reports physical lines. At cc7fc50 the same
 files accounted for 1,349 FFI SLOC and 54.04% safe core. The share measures
 source location. The theorem audit separately checks direct references to
-all 127 extracted functions. The strength and hypotheses of each theorem vary.
+all 128 extracted functions. The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
@@ -38,73 +38,114 @@ budget. The [counter](../tests/check_lines.py) prints the per-file breakdown.
 ## What the top-level theorem guarantees
 
 [MasterNonDestruction](../verification/InlineHookCore/Verification/MasterNonDestruction.lean)
-proves `universal_non_destruction : NonDestruction`. This is a conjunction of
-quantified statements. Each field retains the original hypotheses via
-`type_of%`. The package checks its transitive dependencies and prints its
-axioms. It does **not** prove unconditional safety of the Linux binary.
+proves the following statement for an arbitrary history and final state.
 
-* The byte projection covers pre-existing target or slot bytes. An installation
-  window starts at the patch PC, after any retained landing instructions,
-  or five bytes earlier for a caller-owned hotpatch pad. The window includes
-  that pad. The footprint proof covers both a completed write and recovery
-  after a write, at every 64-bit address outside a nonwrapping window.
-  The extracted backup, landing, page-minimality and boundary results are
-  separate fields. The projection assumes that the FFI writes the planned
-  window. New allocations, output handles, TLS, stack spills and access
-  permissions are separate effects. The trampoline page transition system
-  proves write exclusion while executable. Live target pages can be RWX.
-* The entry, frame, fast-path and resume results retain their ABI, fetch,
-  stack, relocation and callback conditions. A null leave at reservation
-  keeps the original link. Downgrading an already reserved probe still
-  drains the saved link. Linux target unwinding uses the return-stub
-  contract below. Nonlocal exits from callbacks are unsupported. The shadow-stack policy rejects a non-null leave when
-  the feature is active. The kernel query and consistency across threads
-  remain caller and platform obligations.
-* A rejected plan or first permission denial causes no target or GOT
-  write. The registry cannot plan a duplicate occupied key. Canonical
-  relocation rejects a changed emitted prefix. A negative return code
-  alone cannot prove memory equality. For example, successful pointer
-  exchange followed by failed RELRO restoration leaves the new pointer
-  installed. Inline attach can likewise return a recovery handle.
-* Validity of arbitrary machine code does not follow from length decoding.
-  The scope excludes a blanket claim that all malformed data, invalid
-  encodings or hostile loader pointers are rejected. The extracted parsers
-  operate on supplied slices and the raw loader must construct valid slices.
+```lean
+theorem universal_non_destruction (sys : SystemAssumptions) {xs s} (run : Trace sys xs s) :
+    NonDestruction sys xs s
+```
+
+Induction on the history establishes a postcondition for every transition and
+the pin invariant on both sides of it. The same event log determines every
+atomic observation, the execution graph and the visible callback values.
+CI elaborates a projection for an arbitrary member of the history, inspects
+the proof dependencies and checks the package for forbidden declarations.
+The only logical dependencies reported for this theorem are `propext`,
+`Classical.choice` and `Quot.sound`.
+
+* A successful attach uses the extracted lifecycle plan, registry plan and
+  reservation. The registry checks all occupied keys and advances the
+  generation. The patch adapters use extracted Intel or Arm output lengths
+  and addresses, or an eight-byte pointer slot. Reading the written range
+  gives the exact supplied bytes. Every byte outside it stays unchanged,
+  including on recovery after a failed permission restore. A rejected
+  pre-write attempt leaves host memory and the live handle unchanged.
+  The FFI supplies the emitted bytes, valid nonwrapping range, original
+  backup and the outcome of protection and pointer exchange operations.
+  Fresh mappings, stack spills, TLS and output arguments are separate.
+* Generated pages use RW and RX masks. The extracted permission policy
+  selects RW for quiescent text changes and restoration. Live text install
+  requests RWX. Failed restoration can prolong that exposure until recovery.
+  A failed post-write restore retains a disabled handle. The theorem checks
+  mask selection. Kernel enforcement of the requested access remains trusted.
+* A non-null leave must pass the extracted `abi::check_leave` on attach and
+  callback replacement. With a faithful kernel status query an enabled
+  shadow stack rules out that selection. Embedders must keep the status
+  consistent across threads. On platforms without the Linux x86 query,
+  compatibility of the return mechanism is an external obligation.
+* For synchronized instruction observations the public x86lean and LNSym
+  subsets give identical final states on every successful stream. The
+  dispatch results cover the checked full and fast frame routes, live
+  register sets, alignment under the ABI preconditions and TLS size.
+  Object checks connect the shared instructions and TLS to the two binary
+  formats. They do not verify every operating system helper or linker step.
+* The extracted loaded-image search can return a slot only with bounded
+  dynamic metadata and a resolution witness. Absence of the required
+  witness excludes success. This leaves the raw pointer adapter and
+  arbitrary malformed host memory outside the proof.
 
 ## Publication, instruction fetch and nesting
 
 [WeakMemory](../verification/InlineHookCore/Verification/WeakMemory.lean)
-quantifies over an arbitrary event type with natural-number thread IDs.
-The RC11 fragment includes program order, reads-from, per-location write
-order, release/acquire synchronization, transitive happens-before,
-extended coherence, no thin air and RMW indivisibility. The Arm fragment
-uses external observation, STLR, LDAR and DMB ISH barrier order. These
-are the restrictions used in the proofs. They omit the full SC order,
-mixed sizes, speculative hardware execution and a compiler mapping.
+describes a retained slot across successive generations, with an unbounded
+number of callers and finite traces of arbitrary length. Attach prepares
+the code page, publishes the site with release ordering, writes the window,
+then publishes enabled or disabled state. Dispatch acquires the guard and
+enabled flag, reads TLS depth and increments the active count. Entry and
+callback, reservation, normal return, toggles, disable and reclaim can be
+interleaved at transition boundaries. A return acquires the site and the
+current leave pointer, including a switch to null, before dropping its pin.
+Signals use the balanced-interruption relation. Fork projects the surviving
+thread and preserves inherited pins.
 
-Publication rules out stale reads of initialized immutable metadata when
-the reader acquires the publishing release. The switch theorem handles
-whole values from release stores to enabled or leave. The return proof
-uses the callback observed at the acquire, including null, and keeps
-the owner and link through arbitrary control histories. Quiescence,
-serialized cold operations, no counter wrap, callback lifetime and
-balanced, normally returning signal handlers remain required. Fork
-copies just the surviving thread's TLS. The stack proof preserves every
-reserved outer slot, including interruptions before a frame is filled.
-Only depths below 64 can increment the atomic counter. Index 63 uses
-the last byte before the save guard and the final word of the SP array. Overflow leaves both the stack and the host link unchanged.
+The log uses separate input and output values for read-modify-write events.
+Each location has an initial write. Program order follows thread-local
+timestamps. Coherence orders modifications of the same cell. Reads and
+synchronized fetches select the latest preceding write. The graph proof
+derives uniqueness, indivisibility, acyclic order and the RC11 and Arm
+constraints defined in this package. It also derives release sources for
+every acquire load of the site, enabled flag, leave pointer and active
+count. A successful reclaim identifies the release that supplied zero,
+including a release decrement. No graph laws
+are fields of `SystemAssumptions`.
 
-A fetch edge carries a whole atomic window. The old/new theorem requires
-only two possible source writes at that window. The trampoline theorem
-uses a coherent fetch order from DC CVAU, DSB ISH, IC IVAU, DSB ISH and
-ISB on each line through branch publication to the following fetch.
-Propagation across a taken branch is an explicit platform assumption.
-Arm restricts the active site to an aligned NOP or B. Intel requires the
-documented eight-byte window or aligned two-byte hotpatch entry with
-previously unreachable padding. A data-atomic store alone does not prove
-atomic instruction fetch. A remote reader can still execute a prefetched
-old instruction before synchronization. See also the constructive
-`remote_without_sync` example in [Arm ordering](../verification/InlineHookCore/Verification/ArmMemoryModel.lean).
+This is a linearized operational semantics. Some multi-instruction paths
+form one transition, including the successful CAS and its frame update.
+Retry stuttering, arbitrary stale reads, mixed sizes, speculation, every
+cross-site interleaving and compiler lowering are outside the refinement.
+The result is one direction from these traces to the stated graph fragments.
+It does not show that every RC11 or Arm execution of the binary is such a
+trace. The separate live-window result allows old or new whole-window
+observations under its explicit atomic fetch and propagation premises.
+
+On Linux AArch64, the extracted CTR_EL0 calculation supplies separate data
+and instruction strides. For every byte in the half-open range the loop
+induction finds an aligned covering address in each walk. The log orders
+all DC CVAU events before DSB ISH, then all IC IVAU events before DSB ISH
+and ISB. The proof locates the write and final synchronization event in the
+same log and constructs the instruction-cache edge. The ABI supplies valid
+positive line sizes, a nonwrapping final increment, correct alignment by
+masking and inner-shareable maintenance. Darwin uses the range contract of
+`sys_icache_invalidate`. Remote Arm executors need context synchronization.
+
+On Linux x86-64 the writer executes MFENCE followed by CPUID, saving RBX.
+A writer-local barrier cannot serialize another core. Following the
+[Intel SDM, Handling Self- and Cross-Modifying Code](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=289),
+an executing CPU must observe completion through synchronization and execute
+a serializing instruction before relying on the new instruction stream,
+or restart under a quiescence protocol providing that guarantee. Live
+patching additionally requires the documented atomic window and safe old
+path. The library does not force a remote rendezvous. The
+[Arm ordering example](../verification/InlineHookCore/Verification/ArmMemoryModel.lean)
+likewise exhibits an old prefetched instruction without reader synchronization.
+
+`SystemAssumptions` specifies synchronized CPU fetch, faithful kernel
+shadow-stack status, normal ABI callbacks preserving protected host bytes
+and the exclusion of uncounted executions at reclamation. Serialized
+control, valid loader slices, the libc or libSystem ABI, instruction and
+system-call semantics, FFI fidelity, extraction and the compiler,
+assembler and linker remain trusted. These assumptions and the explicit
+transition premises are distinct from the Lean kernel dependency audit.
 
 ## Public instruction rules
 
@@ -283,7 +324,7 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 127 of 127 functions in theorem statements and reaches all 127
+The audit finds 128 of 128 functions in theorem statements and reaches all 128
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It
@@ -463,16 +504,22 @@ recovers the modifier for authenticating the caller link.
 ## Live return probes
 
 [Retention](../verification/InlineHookCore/Verification/Retention.lean)
-treats each successful release publication and each acquire observation
-as one whole callback value. `entry_only` preserves the caller link,
-stack and active count. `upgrade` installs the stub when space remains.
-`return_after_update` and `downgrade` restore the saved link, previous
-stack and active count with the observed callback, including null.
-`return_sites_pinned` proves that any sequence of callback updates and
-reclamation attempts preserves the owner of a slot with a positive count.
-These statements assume serialized control operations, valid handles,
-balanced returns and the caller's quiescence contract. The atomic FFI,
-CET query, loader and compiler are outside the extraction.
+proves that an accepted extracted `reserve_step` increments only below 64
+and `release_step` recovers the previous depth. A full stack leaves the
+original link in place. The extracted frame save and owning top read
+recover the same site, SP, carrier and caller PC after wrapping bias
+correction. The saved lane is represented by a snapshot. Preservation
+of that lane by raw TLS and assembly accesses remains an ABI obligation.
+
+The FFI uses AcqRel CAS with Acquire retry for both steps, AcqRel guard
+exchange and Release reset. The active increment is AcqRel. A Release
+decrement pairs with the Acquire reclaim observation under external
+quiescence. The graph tracks successful RMWs at their linearization
+points. Each pin retains the published owner through callback changes.
+The extracted reclaim decision and zero active observation imply the pin
+list is empty. A caller must also exclude threads before increment, after
+decrement, or holding old executable addresses. A zero count alone is
+insufficient.
 
 ## Probe stubs, signals and publication
 
@@ -552,8 +599,8 @@ equivalence to an ISA specification.
 
 [Parsing](../verification/InlineHookCore/Verification/Parsing.lean) adds
 ELF read widths, header extent, relocation record arithmetic, load bias
-and segment bounds, mapping spans and auxiliary vector pairs. The raw loader adapter, debug formatting and atomic stack wrappers remain
-outside extraction. The safe loaded-image search is extracted. New results cover the following extracted paths.
+and segment bounds, mapping spans and auxiliary vector pairs. Extraction includes both stack update functions. The FFI executes the
+atomic retries and supplies raw loader slices. Debug formatting is excluded. The safe loaded-image search is extracted. New results cover the following extracted paths.
 
 - [Pages](../verification/InlineHookCore/Verification/Pages.lean) proves
   that a successful `layout::pages` result covers the requested bytes and

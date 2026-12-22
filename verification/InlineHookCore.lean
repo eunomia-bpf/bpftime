@@ -27,6 +27,36 @@ import Lean
 
 #print axioms universal_non_destruction
 
+-- Exercise the trace-indexed interface, including every intermediate step.
+example (sys : WeakMemory.SystemAssumptions) {xs s b a u}
+    (run : WeakMemory.Trace sys xs s) (mem : (b,a,u) ∈ xs) :
+    WeakMemory.Pinned b ∧ SafeStep sys b u a ∧ WeakMemory.Pinned u ∧ WeakMemory.Visible u.log :=
+  (universal_non_destruction sys run).2.2.2.2.2 b a u mem
+
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let mut seen : NameSet := {}
+  let mut pending := #[``universal_non_destruction]
+  while !pending.isEmpty do
+    let n := pending.back!
+    pending := pending.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    let some info := env.find? n | continue
+    if let some v := info.value? (allowOpaque := true) then
+      for c in v.getUsedConstants do
+        if c == ``safe_step || c == ``universal_non_destruction ||
+            #[`WeakMemory,`Installation,`Retention,`inline_hook_core,`PublicIsa,
+              `AArch64Dispatcher,`X86Dispatcher].any (·.isPrefixOf c) then
+          pending := pending.push c
+  for n in #[``safe_step,``WeakMemory.trace_to_graph,``WeakMemory.step_pinned,
+      ``WeakMemory.switch_visibility,``WeakMemory.covers,``Retention.saved_return,
+      ``Installation.maintenance,``Installation.footprint,``Installation.shadow_gate,``inline_hook_core.loaded_find,
+      ``PublicIsa.Intel.stream,``PublicIsa.Arm.stream,``inline_hook_core.plan_sound,
+      ``X86Dispatcher.frame_round_trip,``AArch64Dispatcher.frame_round_trip] do
+    unless seen.contains n do throwError "Missing trace proof dependency {n}"
+
 open Lean in
 run_cmd do
   let env ← getEnv
@@ -60,5 +90,5 @@ run_cmd do
   let indirect := functions.toArray.filter fun n => !mentioned.contains n
   let missing := functions.toArray.filter fun n => !reachable.contains n
   logInfo m!"Audited {count} declarations. Extraction: {functions.size - indirect.size}/{functions.size} named in theorem statements, {functions.size - missing.size}/{functions.size} reachable. Missing: {missing}. No direct reference: {indirect}"
-  unless functions.size ≥ 127 && missing.isEmpty && indirect.isEmpty do
+  unless functions.size ≥ 128 && missing.isEmpty && indirect.isEmpty do
     throwError "Extracted function coverage decreased"

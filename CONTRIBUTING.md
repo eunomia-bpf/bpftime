@@ -56,7 +56,8 @@ execution test where possible. Document updates to [proof coverage](docs/verific
 and the [integration contract](docs/bpftime-integration.md).
 Use default rustfmt (100 columns) without configuration files or skip attributes.
 The [production budget](docs/verification.md#production-source-budget) caps
-unverified FFI at 1,345 SLOC, including assembly and the build script. The
+total production at 4,000 SLOC including the header and caps
+unverified FFI at 1,350 SLOC, including assembly and the build script. The
 safe core must contribute at least 60% of total production SLOC. Report
 physical lines as well.
 

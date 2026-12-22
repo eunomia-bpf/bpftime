@@ -311,7 +311,7 @@ structure registry.Registry where
   epoch : Std.Usize
 
 /-- [inline_hook_core::return_stack::Action]
-    Source: 'core/src/return_stack.rs', lines 42:0-46:1
+    Source: 'core/src/return_stack.rs', lines 37:0-41:1
     Visibility: public -/
 @[discriminant isize]
 inductive return_stack.Action where
@@ -320,7 +320,7 @@ inductive return_stack.Action where
 | Return : return_stack.Action
 
 /-- [inline_hook_core::return_stack::Frames]
-    Source: 'core/src/return_stack.rs', lines 62:0-68:1
+    Source: 'core/src/return_stack.rs', lines 57:0-63:1
     Visibility: public -/
 structure return_stack.Frames where
   returns : Array Std.Usize 64#usize
@@ -330,7 +330,7 @@ structure return_stack.Frames where
   stack : Array Std.Usize 64#usize
 
 /-- [inline_hook_core::return_stack::Record]
-    Source: 'core/src/return_stack.rs', lines 70:0-75:1
+    Source: 'core/src/return_stack.rs', lines 65:0-70:1
     Visibility: public -/
 structure return_stack.Record where
   site : Std.U8

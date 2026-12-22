@@ -5,9 +5,9 @@
 [![Rust: no_std](https://img.shields.io/badge/rust-no__std-orange.svg)](core/src)
 [![Lean 4: 0 sorry](https://img.shields.io/badge/Lean%204-0%20sorry%20%7C%203%20axioms-brightgreen.svg)](docs/verification.md)
 
-**A formally verified, zero-dependency, 30 ns userspace hooking engine in `no_std` Rust** *(formerly `bpftime-inline-hook`)*.
+**A zero-dependency `no_std` Rust hooking engine for Linux and macOS, with Lean 4 proofs for the safe core and dispatcher paths.** Formerly `bpftime-inline-hook`.
 
-`verihook` brings kernel-grade production safety to userspace function instrumentation on Linux and macOS (`x86-64` and `AArch64`). Deliver **up to ~10× faster hook overrides** (8.5× callback override, >100× direct slot replacement) and **3.5× faster entry probes** than Frida Gum — roughly **50–100× faster than Linux kernel `uprobe`** — in a **~20 KiB** stripped binary (**~500× smaller** than Frida Gum) with **zero heap allocation, zero locks, and zero background threads** on the Linux hot path, backed by machine-checked **Lean 4** proofs.
+Instrument x86-64 and AArch64 functions at entry or return, override results, or replace a resolved slot. The Linux hot path uses no heap allocation, locks or background threads. Earlier [benchmarks](#performance) measured about 30 ns per fast callback override. See the [verification scope](docs/verification.md) for the supported instructions and platform obligations.
 
 ---
 
@@ -131,7 +131,7 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 | **Entry / Return Hit** | **30–31 ns / 68–70 ns** (Armv9: **25.3 ns**) | 108.8 ns / 177.2 ns | ~1,500–4,000 ns (kernel trap) | ~20–80 ns |
 | **Stripped Footprint** | **~20 KiB** (`.so`), 8 C11 symbols | **10.57 MiB** (`.so`) / 87.6 MiB (`.a`) | Kernel-resident | ~100–400 KiB |
 | **Runtime Dependencies** | **Zero** (`no_std`, libc / libSystem only, no C++) | GLib, Capstone, libffi, allocator, threads | Root / `CAP_BPF` + kernel | C/C++ runtime, heap |
-| **Linux Hot-Path Safety** | **Zero alloc, zero locks, zero syscalls, signal & `fork` safe, `errno`-preserving** | Heap allocations & internal locks | Kernel context switch | Varies; not signal-safe |
+| **Linux Hot-Path Safety** | **Zero alloc, zero locks, zero syscalls, balanced signals & `fork` under the caller contract, `errno`-preserving** | Heap allocations & internal locks | Kernel context switch | Varies; not signal-safe |
 | **Formal Verification** | **Lean 4** (safe core extracted, `0 sorry`, 3 standard axioms, asm byte-synced) | None | None | None |
 | **Platforms & Security** | Linux `x86-64`/`AArch64` (PAC/BTI/CET), macOS `arm64`/`x86-64` | Broad OS/arch | Linux only | Multi-OS/arch |
 
@@ -139,10 +139,10 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 
 ## Core Features & Primitives
 
-- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`127/127` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
+- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`128/128` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
 - **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 64 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
 - **Three ABI Speed Tiers**:
-  - `Full` *(default)*: Saves the complete register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
+  - `Full` *(default)*: Saves the documented register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
   - `IH_FAST_ABI`: Saves standard SysV / AAPCS64 integer + FP/SIMD argument/result registers (`XMM0–7`/`XMM0–1` or `Q0–7`/`Q0–3`); callbacks may use SIMD freely.
   - `IH_INT_ONLY`: Pure-integer fast path omitting vector saves (callbacks and callees must leave FP/SIMD untouched).
 - **Tiny Embeddable Footprint**: Builds as `.so`, `.a`, `.dylib`, or a `no_std` Rust dependency with zero C++ compiler or runtime requirements, designed as the drop-in userspace hook backend for [bpftime](https://github.com/eunomia-bpf/bpftime/issues/1419) and production profilers.
@@ -160,7 +160,11 @@ Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while re
 
 ---
 
-## Security & Verification Architecture
+## Security & Trusted Computing Base
+
+[`universal_non_destruction`](docs/verification.md#what-the-top-level-theorem-guarantees) covers each step of a retained-slot trace. It connects extracted Rust decisions to byte containment, saved return links, callback visibility and quiescent reclamation. The graph construction checks RC11 and Arm order constraints for linearized observations. Full binary refinement and arbitrary hardware reorderings remain open. Executing CPUs need [synchronization after code changes](docs/verification.md#publication-instruction-fetch-and-nesting).
+
+Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI modes on x86-64. QEMU AArch64 repeats the C++ unwind checks. Exceptions may leave observed functions. C callbacks must return normally. Darwin checks cover Mach-O text and TLS, with exception behavior outside that evidence.
 
 ```text
 +-------------------------------------------------------------------+
@@ -170,14 +174,14 @@ Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while re
 |  - Return-stack reservation, generation & lifecycle state rules   |
 |             │  hax / Aeneas extraction (CI diff-checked)          |
 |             ▼                                                     |
-|  Lean 4 Proofs (127/127 extracted fns, 0 sorry, 3 standard axioms)  |
+|  Lean 4 Proofs (128/128 extracted fns, 0 sorry, 3 standard axioms)  |
 +-------------------------------------------------------------------+
                                │
                                ▼
 +-------------------------------------------------------------------+
 |  Thin ABI & Platform Shim  (ffi/, ~8 C11 exports, 0 heap/locks)   |
 |  - Raw syscalls / Mach VM, cache flush, initial-exec TLS          |
-|  - x86_64.S / aarch64.S dispatchers (24/24 Linux fns byte-synced) |
+|  - x86_64.S / aarch64.S dispatchers (24 Linux FDE ranges checked) |
 +-------------------------------------------------------------------+
 |  Irreducible TCB: CPU ISA, OS kernel/loader ABI, libc/libSystem,  |
 |  rustc/assembler/linker, Lean/extraction tool, & caller contract  |
@@ -187,10 +191,10 @@ Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while re
 | Safety Property | Verification / Enforcement | Scope & Boundary |
 | :--- | :--- | :--- |
 | **Instruction Decoding & Relocation** | Lean 4 proofs + `3,731,090` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
-| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `649` x86-64 bytes and `186` AArch64 words (24 ELF functions), including return-stub CFI | Darwin Mach-O text and TLS checked on both platforms |
+| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `649` x86-64 bytes and `186` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text and TLS checked on both platforms |
 | **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
-| **Concurrency, Signals & Reclaim** | Lean 4 weak-memory/interleaving/retention proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
-| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,496` production SLOC (`60.70%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
+| **Concurrency, Signals & Reclaim** | Lean 4 linearized trace, graph and pinning proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
+| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,495` production SLOC (`60.66%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
 
 ---
 
@@ -198,7 +202,7 @@ Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while re
 
 ### x86-64 Latency, Control Plane & Footprint (`verihook` vs. Frida Gum 17.27.6)
 
-Measured on Linux (`Intel Core Ultra 9 285K`, pinned CPU 0, 64 hooked sites, median of 5 × 1,000,000 calls; baseline unmodified call: **2.04–2.15 ns**). See [`docs/results.md`](docs/results.md) for exact methodology, earlier rounds, and variance notes.
+Historical measurements before the ordering changes, on Linux (`Intel Core Ultra 9 285K`, pinned CPU 0, 64 hooked sites, median of 5 × 1,000,000 calls; baseline unmodified call: **2.04–2.15 ns**). See [`docs/results.md`](docs/results.md) for exact methodology, earlier rounds, and variance notes.
 
 | Path / Metric | `verihook` (`IH_FAST_ABI`) | `verihook` (`IH_INT_ONLY`) | `verihook` (`Full`) | Frida Gum 17.27.6 | Speedup / Reduction vs. Frida |
 | :--- | ---: | ---: | ---: | ---: | :--- |
