@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: MIT
-use super::{elf::Object, patch::Helpers, Ptr};
-use core::{ptr, slice};
+use super::{elf::Object, patch::Helpers, Jit, Ptr, Vm};
+use core::ptr::{self, NonNull};
 
 unsafe extern "C" {
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mmap(
+        addr: *mut u8,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> Option<NonNull<u8>>;
+    fn mprotect(addr: NonNull<u8>, len: usize, prot: i32) -> i32;
+    fn munmap(addr: NonNull<u8>, len: usize) -> i32;
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    fn __clear_cache(start: *mut u8, end: *mut u8);
+    fn __clear_cache(start: NonNull<u8>, end: NonNull<u8>);
 }
 
-pub struct Image(*mut u8, usize, pub u64);
+pub struct Image(NonNull<[u8]>, pub u64);
 const VENEER: usize = if cfg!(target_arch = "riscv64") {
     24
 } else {
@@ -22,14 +29,17 @@ impl Image {
         if !cfg!(target_os = "linux") || len == 0 || len > isize::MAX as usize {
             return None;
         }
-        let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }; // RW, private anonymous
-        (!p.is_null() && p as isize != -1).then(|| Self(p, len, 0))
+        let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }?; // RW, private anonymous
+        if p.as_ptr() as isize == -1 {
+            return None;
+        }
+        Some(Self(NonNull::slice_from_raw_parts(p, len), 0))
     }
 }
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
-            munmap(self.0, self.1);
+            munmap(self.0.cast(), self.0.len());
         }
     }
 }
@@ -84,14 +94,17 @@ fn relocate(
     })
 }
 
-pub unsafe fn load(src: *const u8, len: usize, helpers: &Helpers) -> Option<(Image, Entry)> {
+pub unsafe fn ebpf_load_aot_object(vm: *mut Vm, src: *const u8, len: usize) -> Jit {
+    let vm = vm.as_mut()?;
+    // Invalidate the entry on failure, but keep the old mapping alive through the copy.
+    let _previous = vm.image.take();
     if src.is_null() {
         return None;
     }
     // Never re-read shared bytes after checking their structure.
     let copy = Image::writable(len)?;
-    ptr::copy_nonoverlapping(src, copy.0, len);
-    let obj = Object::parse(slice::from_raw_parts(copy.0, len))?;
+    ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len);
+    let obj = Object::parse(copy.0.as_ref())?;
     #[forbid(unsafe_code)]
     let next = obj.text.len().checked_next_multiple_of(8)?;
     let mut size = next;
@@ -101,16 +114,17 @@ pub unsafe fn load(src: *const u8, len: usize, helpers: &Helpers) -> Option<(Ima
         Some(())
     })?;
     let mut image = Image::writable(size)?;
-    let bytes = slice::from_raw_parts_mut(image.0, size);
-    let offset = relocate(&obj, helpers, bytes, next, &mut image.2)?;
+    let offset = relocate(&obj, &vm.helpers, image.0.as_mut(), next, &mut image.1)?;
+    let start = image.0.cast::<u8>();
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    __clear_cache(image.0, image.0.add(size));
+    __clear_cache(start, start.add(size));
     // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
-    if mprotect(image.0, size, 5) != 0 {
+    if mprotect(start, size, 5) != 0 {
         return None;
     }
-    let entry = core::mem::transmute::<*mut u8, Entry>(image.0.add(offset));
-    Some((image, entry))
+    let entry = core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset));
+    vm.image = Some((image, entry));
+    Some(entry)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -153,14 +167,19 @@ fn load_text_and_large_text() {
     extern "C" fn helper(_: Ptr, n: usize) -> u64 {
         n as u64 + 1
     }
-    let mut helpers = Helpers::new();
-    helpers.register(14);
-    helpers.targets[0] = helper as *const () as usize;
-    let run = |bytes: &[u8]| unsafe {
-        let (_image, entry) = load(bytes.as_ptr(), bytes.len(), &helpers)?;
-        Some(entry(ptr::null_mut(), 41))
+    let run = |bytes: &[u8]| {
+        super::with_vm(|vm| unsafe {
+            assert_eq!(
+                super::ebpf_register(vm, 14, c"helper".as_ptr(), helper as Ptr),
+                0
+            );
+            let entry = ebpf_load_aot_object(vm, bytes.as_ptr(), bytes.len());
+            assert_eq!(entry.map(|f| f(ptr::null_mut(), 41)), Some(42));
+            assert!(ebpf_load_aot_object(vm, bytes.as_ptr(), 1).is_none());
+            assert!(vm.image.is_none());
+        });
     };
-    assert_eq!(run(&elf), Some(42));
+    run(&elf);
     const TEXT_SIZE: usize = 240 + 2 * 64 + 32;
     const RELA: usize = 240 + 5 * 64;
     // Two code sections, wrong relocation name, wrong target, wrong bpf_main section.
@@ -173,5 +192,5 @@ fn load_text_and_large_text() {
     (elf[RELA], elf[RELA + 44]) = (1, 2);
     assert!(Object::parse(&elf).is_none());
     (elf[TEXT_SIZE], elf[TEXT_SIZE + 64], elf[110]) = (12, 0, 2);
-    assert_eq!(run(&elf), Some(42));
+    run(&elf);
 }

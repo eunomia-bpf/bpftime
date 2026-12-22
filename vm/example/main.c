@@ -1,51 +1,33 @@
-#include <string.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <unistd.h>
+#include <inttypes.h>
 #include <stdio.h>
-#include <stdbool.h>
-#include <inttypes.h> 
+#include <stdlib.h>
 #include "bpf_progs.h"
 #include "ebpf-vm.h"
 
-struct ebpf_inst;
-
-#define JIT_TEST_UBPF 1
-
-#define TEST_BPF_CODE bpf_div64_code
-#define TEST_BPF_SIZE sizeof(bpf_div64_code) - 1
-
-typedef unsigned int (*kernel_fn)(const void *ctx, const struct ebpf_inst *insn);
-
-char *errmsg;
-struct mem {
-	uint64_t val;
-};
-
-int main()
+int main(void)
 {
-	struct mem m = { __LINE__ };
+	uint32_t input[] = { 19, 23 };
 	uint64_t res = 0;
-	// using ubpf jit for x86_64 and arm64
+	char *errmsg = NULL;
+	int status = EXIT_FAILURE;
 	struct ebpf_vm *vm = ebpf_create("ubpf");
-
-	ebpf_toggle_bounds_check(vm, false);
-
-	// remove 0, in the end
-	res = ebpf_load(vm, TEST_BPF_CODE, TEST_BPF_SIZE, &errmsg);
-	if (res != 0) {
-		fprintf(stderr, "Failed to load: %s\n", errmsg);
-		return 1;
+	if (!vm) {
+		fprintf(stderr, "Failed to create VM\n");
+		return EXIT_FAILURE;
 	}
 
-	// EBPF_OP_CALL
-	printf("code len: %zd\n", TEST_BPF_SIZE);
-
-	res = ebpf_exec(vm, &m, sizeof(m), &res);
-	if (res != 0) {
-		fprintf(stderr, "Failed to exec: %s\n", errmsg);
-		return 1;
+	ebpf_toggle_bounds_check(vm, true);
+	if (ebpf_load(vm, bpf_add_mem_64_bit, sizeof(bpf_add_mem_64_bit),
+		      &errmsg) != 0) {
+		fprintf(stderr, "Failed to load: %s\n", errmsg ? errmsg : "unknown error");
+		free(errmsg);
+	} else if (ebpf_exec(vm, input, sizeof(input), &res) != 0) {
+		fprintf(stderr, "Failed to execute program\n");
+	} else {
+		printf("res = %" PRIu64 "\n", res);
+		if (res == 42)
+			status = EXIT_SUCCESS;
 	}
-	printf("res = %" PRIu64 "\n", res);
-	return 0;
+	ebpf_destroy(vm);
+	return status;
 }
