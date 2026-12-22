@@ -150,6 +150,59 @@ pub unsafe fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
     pid_set::remove(&h.clients, pid);
     true
 }
+#[cfg(target_os = "linux")]
+impl segment::Header {
+    fn idle(&self) -> bool {
+        !self.servers.iter().chain(&self.clients).any(|slot| {
+            let pid = slot.load(Acquire);
+            pid > 0 && !sys::shm::dead(pid)
+        })
+    }
+}
+
+// The server holds the exclusive lifecycle guard through configuration.
+#[cfg(target_os = "linux")]
+pub unsafe fn open_server_shm(pid: i32) -> Result<bool, i32> {
+    initialize_global_shm(3)?; // SHM_CREATE_OR_OPEN
+    let mut h = header().ok_or(INVALID)?;
+    let created = segment::created();
+    let reset = created || h.idle();
+    if !created && reset && h.managed.load(Acquire) {
+        return_if!(
+            !segment::unlink_current(name_bytes(shm_name())),
+            Err(-EBUSY as i32)
+        );
+        initialize_global_shm(4)?; // SHM_CREATE_ONLY
+        h = header().ok_or(INVALID)?;
+    }
+    return_if!(!pid_set::add(&h.servers, pid), Err(-ENOSPC as i32));
+    if segment::created() {
+        h.managed.store(true, Release);
+    }
+    Ok(reset)
+}
+
+pub unsafe fn leave_shm(pid: i32, server: bool) {
+    let Some(h) = header() else { return };
+    let slots = if server { &h.servers } else { &h.clients };
+    return_if!(!pid_set::remove(slots, pid));
+    #[cfg(target_os = "linux")]
+    {
+        return_if!((!server && bpftime_mode() != 1) || !h.managed.load(Acquire));
+        // Simultaneous departures must not both observe the other PID.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        return_if!(!h.idle());
+        // Never wait in a destructor. Recheck membership and the mapped inode
+        // under the same name guard as startup, even after a concurrent restart.
+        let name = name_bytes(shm_name());
+        let fd = sys::shm::flock(name, sys::shm::TRY_EXCLUSIVE);
+        return_if!(fd < 0);
+        if h.idle() {
+            segment::unlink_current(name);
+        }
+        lifecycle_unlock(fd);
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_shm_open() -> Name {
     open_shm().unwrap_or(core::ptr::null())

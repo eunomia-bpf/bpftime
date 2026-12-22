@@ -76,7 +76,7 @@ extern "C" fn bpftime_agent_exit() {
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
             if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
-                bpftime_agent_pid(getpid(), false);
+                leave_shm(getpid(), false);
             }
         }
     }
@@ -93,11 +93,8 @@ unsafe fn detach(ctx: Ptr) -> i32 {
     if ctx.is_null() {
         return 0;
     }
-    let rc = bpftime_attach_ctx_destroy_all(ctx);
-    if rc == 0 {
-        bpftime_agent_pid(getpid(), false);
-    }
-    rc
+    // Refresh reuses this mapping. Keep its PID registered until exit.
+    bpftime_attach_ctx_destroy_all(ctx)
 }
 
 unsafe fn attach(data: Args) -> i32 {

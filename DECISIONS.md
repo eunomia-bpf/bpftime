@@ -1155,7 +1155,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
      - **L3 (control-plane / process-local):** `shm_lifecycle_lock`
        (`flock` around `/dev/shm` create/destroy) and process-local
        `std::mutex` (`ctx_mutex`, `g_cuda_watcher_mutex`, GDRCopy mapping
-       state).
+       state). On Linux, `leave_shm` in `runtime/src/handler/table.rs`
+       tries the same lifecycle lock with `TRY_EXCLUSIVE` on last server
+       or client exit (#701). Rechecking live PIDs and the mapped inode
+       under the lock prevents unlinking a replacement during restart.
+       Exit skips cleanup on contention so destructors never wait.
   4. **Explicit reason & approval gate:** adding any new lock, adding a new
      lock callsite outside the inventory above, or changing an existing
      lock's layer, granularity, or recovery policy requires an explicit reason
