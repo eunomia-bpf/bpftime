@@ -437,10 +437,16 @@ pub unsafe fn bpftime_inline_hook_reclaim_quiescent() -> i32 {
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     ".balign 8",
+    ".globl inline_current",
+    ".hidden inline_current",
     ".type inline_current,%tls_object",
     "inline_current: .zero 8",
+    ".globl inline_reader",
+    ".hidden inline_reader",
     ".type inline_reader,%tls_object",
     "inline_reader: .zero 8",
+    ".globl inline_fork_locked",
+    ".hidden inline_fork_locked",
     ".type inline_fork_locked,%tls_object",
     "inline_fork_locked: .zero 1",
     ".popsection"

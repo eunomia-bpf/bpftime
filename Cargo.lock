@@ -18,23 +18,19 @@ name = "bpftime-object"
 version = "0.1.0"
 
 [[package]]
+name = "bpftime-verifier"
+version = "0.1.0"
+
+[[package]]
 name = "bpftime_agent"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
  "bpftime_frida",
- "bpftime_inline_hook",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
  "bpftime_syscall_trace",
  "bpftime_trap",
-]
-
-[[package]]
-name = "bpftime_aot"
-version = "0.1.0"
-dependencies = [
- "llvmbpf-compiler",
 ]
 
 [[package]]
@@ -58,17 +54,9 @@ dependencies = [
 name = "bpftime_frida"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_base",
  "bpftime_runtime",
  "bpftime_uprobe",
-]
-
-[[package]]
-name = "bpftime_inline_hook"
-version = "0.1.0"
-dependencies = [
- "bpftime_attach_common",
- "bpftime_runtime",
- "verihook",
 ]
 
 [[package]]
@@ -97,6 +85,14 @@ dependencies = [
 name = "bpftime_simple"
 version = "0.1.0"
 dependencies = [
+ "bpftime_runtime",
+]
+
+[[package]]
+name = "bpftime_standalone"
+version = "0.1.0"
+dependencies = [
+ "bpftime_perf_event",
  "bpftime_runtime",
 ]
 
@@ -151,35 +147,10 @@ version = "0.1.0"
 name = "bpftimetool"
 version = "0.1.0"
 dependencies = [
+ "bpftime-verifier",
  "bpftime_frida",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
- "bpftime_syscall_server_rs",
+ "bpftime_standalone",
  "bpftime_trap",
-]
-
-[[package]]
-name = "frida_bootstrap"
-version = "1.0.0"
-
-[[package]]
-name = "inline-hook-core"
-version = "0.1.0"
-
-[[package]]
-name = "llvmbpf-compiler"
-version = "0.1.0"
-dependencies = [
- "llvmbpf-compiler-core",
-]
-
-[[package]]
-name = "llvmbpf-compiler-core"
-version = "0.1.0"
-
-[[package]]
-name = "verihook"
-version = "0.1.0"
-dependencies = [
- "inline-hook-core",
 ]

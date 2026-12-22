@@ -361,7 +361,7 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
             register_group(p, id);
         }
     }
-    #[cfg(aot)]
+    #[cfg(feature = "llvm-aot")]
     if cfg.jit_enabled && !(*p).cuda && !(*p).rocm {
         if let Some(h) = get((*p).fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {
             let (bytes, len) = object(h).unwrap_or((null_mut(), 0));

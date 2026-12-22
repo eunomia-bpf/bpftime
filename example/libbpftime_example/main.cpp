@@ -8,10 +8,11 @@ int main() {
     const char* importJsonName = "ebpf.json";
     SPDLOG_INFO("GLOBAL memory initialized ");
     // load json program to shm
-    bpftime_import_global_shm_from_json(importJsonName);
+    int rc = bpftime_import_global_shm_from_json(importJsonName);
     // export it to another json file
-    bpftime_export_global_shm_to_json(jsonFileName);
+    if (rc == 0)
+        rc = bpftime_export_global_shm_to_json(jsonFileName);
     // remove content from global shm
     bpftime_remove_global_shm();
-    return 0;
+    return rc != 0;
 }

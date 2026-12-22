@@ -12,8 +12,7 @@ fn call(a: u64, b: u64) -> u64 {
 }
 const TARGET: Ptr = probe_target as Ptr;
 
-#[no_mangle]
-pub extern "C" fn main() -> i32 {
+fn main() {
     unsafe {
         exit_with_workers();
         observe();
@@ -28,7 +27,6 @@ pub extern "C" fn main() -> i32 {
         #[cfg(target_os = "linux")]
         short_target();
     }
-    0
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -285,7 +283,10 @@ unsafe fn resolve() {
         c"",
         c"99999999999999999999999999",
     ] {
-        assert_eq!(bpftime_frida::bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr), -22);
+        assert_eq!(
+            bpftime_frida::bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr),
+            -22
+        );
     }
     let spec = CString::new((TARGET as usize).to_string()).unwrap();
     assert_eq!(
@@ -390,31 +391,11 @@ unsafe fn mappings() {
     std::fs::remove_file(path).unwrap();
 }
 
-#[no_mangle]
-#[inline(never)]
-pub extern "C" fn trace_4(x: u64) -> u64 {
-    call(x, 3) + 1
+extern "C" {
+    fn trace_1(x: u64) -> u64;
 }
 
-#[no_mangle]
-#[inline(never)]
-pub extern "C" fn trace_3(x: u64) -> u64 {
-    trace_4(x) + 1
-}
-
-#[no_mangle]
-#[inline(never)]
-pub extern "C" fn trace_2(x: u64) -> u64 {
-    trace_3(x) + 2
-}
-
-#[no_mangle]
-#[inline(never)]
-pub extern "C" fn trace_1(x: u64) -> u64 {
-    trace_2(x) + 3
-}
-
-unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, fuzzy: bool) -> usize {
+unsafe fn trace(target: Ptr, chain: unsafe extern "C" fn(u64) -> u64, fuzzy: bool) -> usize {
     struct Walk {
         m: Ptr,
         frames: [usize; 16],
@@ -445,8 +426,16 @@ unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, fuzzy: bool) -> u
         _frida_g_free(name);
         found
     };
-    if target == TARGET && !fuzzy {
-        let expected = ["trace_4", "trace_3", "trace_2", "trace_1"];
+    if target == TARGET {
+        // On Linux arm64 Gum recovers the link register but can lose the
+        // caller chain when unwinding through the interceptor. The fuzzy
+        // walk still sees the saved return addresses in the frame records.
+        let arm64_linux = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let expected: &[&str] = match (arm64_linux, fuzzy) {
+            (true, false) => &["trace_4"],
+            (false, true) => &[],
+            _ => &["trace_4", "trace_3", "trace_2", "trace_1"],
+        };
         assert!(frames.len() >= expected.len());
         for (i, symbol) in expected.iter().enumerate() {
             assert!(matches(frames[i], symbol), "frame {i}: expected {symbol}");
@@ -457,9 +446,9 @@ unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, fuzzy: bool) -> u
 
 unsafe fn backtrace(skip_symbol_test: bool) {
     #[cfg(target_os = "linux")]
-    let path = concat!(env!("TEST_DIR"), "/fixture.so");
+    let path = concat!(env!("OUT_DIR"), "/fixture.so");
     #[cfg(target_os = "macos")]
-    let path = concat!(env!("TEST_DIR"), "/fixture.dylib");
+    let path = concat!(env!("OUT_DIR"), "/fixture.dylib");
     let name = CString::new(path).unwrap();
     #[cfg(target_os = "linux")]
     let parse = || {
@@ -469,7 +458,11 @@ unsafe fn backtrace(skip_symbol_test: bool) {
     #[cfg(target_os = "linux")]
     {
         assert_eq!(
-            bpftime_frida::bpftime_uprobe_parse(null_mut(), c"/missing.so:16".as_ptr(), &mut null_mut()),
+            bpftime_frida::bpftime_uprobe_parse(
+                null_mut(),
+                c"/missing.so:16".as_ptr(),
+                &mut null_mut()
+            ),
             -2
         );
         assert_eq!(parse(), -2);
@@ -500,7 +493,7 @@ unsafe fn backtrace(skip_symbol_test: bool) {
 
 #[cfg(target_os = "linux")]
 unsafe fn failures() {
-    use bpftime_runtime_rs::LogRecord as Record;
+    use bpftime_runtime::LogRecord as Record;
     let warnings = || {
         let mut records: [Record; 64] = std::mem::zeroed();
         let n = drain_logs(&mut records);

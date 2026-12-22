@@ -16,9 +16,8 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -36,9 +35,8 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -74,16 +72,10 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/spdlog third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Build direct runtime-library example
+      - name: Build and test the direct runtime example
         run: |
-          cmake -S . -B build-library -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_UBPF_JIT=ON \
-            -DBPFTIME_ENABLE_FRIDA=OFF -DBPFTIME_BUILD_WITH_LIBBPF=OFF \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DBPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE=ON -DBPFTIME_ENABLE_UNIT_TESTING=ON
-          cmake --build build-library --target runtime_library -j2
-      - name: Test direct runtime-library lifecycle
-        run: ctest --test-dir build-library -R '^runtime_library_' --output-on-failure
+          cargo build --locked --offline --release -p bpftime_runtime -p bpftime_simple --features std
+          make -C example/runtime_library test
   build-runtime:
     needs: pick-runner
     strategy:
@@ -131,41 +123,16 @@ jobs:
         run: |
           dnf install -y lcov tree openssl-devel curl
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and install runtime (with llvm-jit)
-        if: ${{matrix.enable_jit}}
-        run: |
-          cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-            -DBPFTIME_LLVM_JIT=1 \
-            -DTEST_LCOV=YES \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build --config RelWithDebInfo --target install -j"$JOBS"
-      - name: Build and install runtime (without llvm-jit)
-        if: ${{!matrix.enable_jit}}
-        run: |
-          cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-            -DBPFTIME_LLVM_JIT=0 \
-            -DTEST_LCOV=YES \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          mkdir -p build/runtime/pos/include/proto/
-          mkdir -p build/runtime/pos/cuda_impl/proto/
-          ln -sf /usr/lib/llvm-*/include/clang-c/ /usr/include/ || true
-          ln -sf /usr/lib/llvm-*/lib/libclang.so /usr/lib || true
-          # Single authoritative install. The earlier tolerated warm-up build
-          # (and the now-removed sed workarounds below it) dated from #400 and
-          # masked real build failures; this build now succeeds on its own.
-          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          cmake --build build --config RelWithDebInfo --target install -j"$JOBS"
+      - name: Build and install runtime
+        env:
+          FEATURES: ${{ matrix.enable_jit && 'llvm-aot' || '' }}
+          DEFAULT_LOGGER_OUTPUT_PATH: console
+          RUSTFLAGS: -C instrument-coverage
+        run: make install
       - name: Build basic examples
         run: |
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          # Ensure libbpf is built and create symlink if needed
-          echo "Building libbpf and bpftool first..."
-          cmake --build build --target libbpf -j"$JOBS" || true
-          cmake --build build --target bpftool -j"$JOBS" || true
-
+          mkdir -p build
           # Fix clang BPF compilation issues for examples that use unsupported flags
           echo "Fixing clang BPF compilation flags..."
 
@@ -178,19 +145,7 @@ jobs:
           # Build examples with error handling
           echo "Building examples..."
 
-          # Special handling groups no longer needed; all examples build local libbpf now
-          GLOBAL_LIBBPF_EXAMPLES=""
           LOCAL_LIBBPF_EXAMPLES="bpf_features/bloom_filter_demo minimal malloc tracing/sslsniff bpf_features/tailcall_minimal minimal/usdt_minimal bpf_features/get_stack_id_example bpf_features/lpm_trie_demo bpf_features/queue_demo xdp-counter"
-
-          # Build examples that use global libbpf first (need build/libbpf/libbpf.a)
-          for example_name in $GLOBAL_LIBBPF_EXAMPLES; do
-            if [ -d "example/$example_name" ] && [ -f "example/$example_name/Makefile" ]; then
-              echo "Building $example_name (uses global libbpf)..."
-              if ! make -C "example/$example_name" -j"$JOBS"; then
-                echo "Warning: Failed to build $example_name, continuing..."
-              fi
-            fi
-          done
 
           # Build examples that build their own libbpf (use .output/libbpf.a)
           for example_name in $LOCAL_LIBBPF_EXAMPLES; do
@@ -207,7 +162,7 @@ jobs:
             if [ -f "$example_dir/Makefile" ]; then
               example_name=$(basename "$example_dir")
               # Skip if already built above
-              if [[ ! " $GLOBAL_LIBBPF_EXAMPLES $LOCAL_LIBBPF_EXAMPLES " =~ " $example_name " ]]; then
+              if [[ ! " $LOCAL_LIBBPF_EXAMPLES " =~ " $example_name " ]]; then
                 echo "Building $example_name (other)..."
                 if ! make -C "$example_dir" -j"$JOBS"; then
                   echo "Warning: Failed to build $example_name, continuing..."
@@ -334,7 +289,7 @@ jobs:
           PRIVILEGED: ${{ matrix.privilege_options.enable }}
         run: python3 .github/script/run_examples.py
       - name: Generate coverage
-        run: bash cmake/coverage.sh build "$HOME/.bpftime"
+        run: bash .github/script/coverage.sh build "$HOME/.bpftime"
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-example-${{matrix.container.name}}-${{matrix.enable_jit}}-all-${{matrix.privilege_options.enable}}

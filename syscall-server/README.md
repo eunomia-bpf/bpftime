@@ -8,11 +8,17 @@ The Linux preload library implements the syscall context in dependency-free
 Keep these files together when copying a build. The preload library opens
 the backend on first use. A missing backend fails the corresponding request.
 
-With `BPFTIME_LLVM_JIT=ON` the backend statically links the local
+Initialize `vm/llvm-jit` before enabling AOT. The default build leaves the
+backend out of the workspace so it can build without the compiler submodule.
+With `make release FEATURES=llvm-aot` the backend statically links the local
 `llvmbpf-compiler` crate. At program load, the backend uses `libLLVM` in
 process to emit a native ELF object alongside the original instructions.
 Unsupported objects leave only the bytecode for uBPF.
 See the [host loading contract](../vm/README.md#2-server-side-aot).
+
+Run `make release` from the repository root for the examples below.
+After `make install`, you can replace `$PWD/target/release` with
+`$HOME/.bpftime` (the default installation directory).
 
 ## Run with userspace eBPF
 
@@ -21,13 +27,13 @@ The default behavior is to run with userspace eBPF. Using userspace eBPF means u
 server
 
 ```sh
-LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+LD_PRELOAD="$PWD/target/release/libbpftime-syscall-server.so" example/malloc/malloc
 ```
 
 client
 
 ```sh
-LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
+LD_PRELOAD="$PWD/target/release/libbpftime-agent.so" example/malloc/victim
 ```
 
 ## run with kernel
@@ -45,13 +51,13 @@ expressions before upgrading.
 example start tracing:
 
 ```sh
-SPDLOG_LEVEL=Debug BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/malloc/malloc
+SPDLOG_LEVEL=Debug BPFTIME_RUN_WITH_KERNEL=true LD_PRELOAD="$PWD/target/release/libbpftime-syscall-server.so" example/malloc/malloc
 ```
 
 example run target program:
 
 ```sh
-SPDLOG_LEVEL=Debug LD_PRELOAD=build/agent/libbpftime-agent.so example/malloc/victim
+SPDLOG_LEVEL=Debug LD_PRELOAD="$PWD/target/release/libbpftime-agent.so" example/malloc/victim
 ```
 
 ## skip verification for some programs

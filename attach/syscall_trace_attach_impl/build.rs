@@ -5,7 +5,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
-    let generator = "../../cmake/generate_syscall_id_table.sh";
+    let generator = "../../syscall-server/generate_syscall_id_table.sh";
     println!("cargo:rerun-if-changed={generator}");
     println!("cargo:rerun-if-env-changed=CC");
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());

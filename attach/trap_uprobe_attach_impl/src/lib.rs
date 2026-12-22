@@ -16,7 +16,7 @@ mod patch;
 mod signal;
 mod state;
 
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 
 const ENTRY: i32 = 6;
 const RETURN: i32 = 7;

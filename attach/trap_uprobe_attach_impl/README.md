@@ -141,7 +141,7 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `tests/` | Rust integration tests for the inline manager and late injection |
 
 The tests run natively and under `qemu-user` for riscv64; see
-`cmake/riscv64-toolchain.cmake`.
+[the cross-build workflow](../../.github/workflows/test-riscv64.yml).
 The Rust late-injection test loads `libbpftime_trap_late_module.so` after creating
 its worker threads. The module counts handler-reachable allocation, mutex and
 dynamic-TLS calls. CTest registers it as `bpftime_trap_late_injection`.

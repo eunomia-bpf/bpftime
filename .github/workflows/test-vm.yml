@@ -9,12 +9,12 @@ on:
       - ".github/actions/ccache/**"
       - "vm/**"
       - "syscall-server/aot/**"
-      - "cmake/**"
+      - "syscall-server/backends.rs"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "Makefile"
       - ".gitmodules"
   pull_request:
     branches: [master]
@@ -23,12 +23,12 @@ on:
       - ".github/actions/ccache/**"
       - "vm/**"
       - "syscall-server/aot/**"
-      - "cmake/**"
+      - "syscall-server/backends.rs"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "Makefile"
       - ".gitmodules"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
@@ -79,24 +79,6 @@ jobs:
       if: startsWith(matrix.container,'ubuntu')
       with:
         python-version: '3.8'
-    - name: bpf_conformance (uBPF interpreter and JIT)
-      # Unmodified upstream instruction-semantics suite (#1216) against the
-      # vendored uBPF that the ubpf-vm backend links, through uBPF's own
-      # conformance plugin. The runner exits 0 when it finds no tests, so
-      # each mode also has a floor. Raise it when coverage grows.
-      shell: bash
-      run: |
-        cmake -S third_party/ubpf -B ubpf_conformance_build -DCMAKE_BUILD_TYPE=Release -DUBPF_ENABLE_TESTS=true -DUBPF_INSTALL_GIT_HOOKS=OFF
-        cmake --build ubpf_conformance_build --target ubpf_plugin -j"$(nproc)"
-        for mode in --interpret --jit; do
-          ubpf_conformance_build/external/bpf_conformance/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
-            --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
-            --plugin_path ubpf_conformance_build/bin/ubpf_plugin --plugin_options "$mode" \
-            | tee "ubpf_conformance${mode}.log"
-          passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' "ubpf_conformance${mode}.log")
-          echo "bpf_conformance uBPF ${mode#--} passed: ${passed:-0} (floor 308)"
-          test "${passed:-0}" -ge 308
-        done
     - name: Ensure curl is available for rustup
       run: |
         if ! command -v curl >/dev/null 2>&1; then
@@ -107,12 +89,36 @@ jobs:
           fi
         fi
     - uses: dtolnay/rust-toolchain@stable
-    - name: build
+    - name: bpf_conformance (uBPF interpreter and JIT)
+      # Unmodified upstream instruction-semantics suite (#1216) against the
+      # vendored uBPF that the ubpf-vm backend links, through uBPF's own
+      # conformance plugin. The runner exits 0 when it finds no tests, so
+      # each mode also has a floor. Raise it when coverage grows.
+      shell: bash
       run: |
-        cmake -S vm -B vm/build -DBPFTIME_ENABLE_UNIT_TESTING=ON -DBPFTIME_LLVM_JIT=ON
-        cmake --build vm/build -j"$(nproc)"
-    - name: test
-      run: ctest --test-dir vm/build --output-on-failure
+        cargo build --locked --offline --release -p bpftime_vm --features std
+        root=third_party/ubpf
+        suite=$root/external/bpf_conformance
+        c++ -std=c++20 -O2 -DBPF_CONFORMANCE_HAS_ELFIO -I"$suite/include" -I"$suite/lib/include" \
+          -I"$suite/external/elfio" "$suite"/lib/src/*.cc "$suite"/tools/{bpf_conformance,runner}.cc \
+          -lboost_program_options -lboost_filesystem -lpthread -o target/release/bpf_conformance_runner
+        config=$(find target/release -name ubpf_config.h -print -quit)
+        c++ -std=c++20 -O2 -I"$root/vm" -I"$root/vm/inc" -I"$(dirname "$config")" \
+          "$root/ubpf_plugin/ubpf_plugin.cc" target/release/libbpftime_vm.a -o target/release/ubpf_plugin
+        for mode in --interpret --jit; do
+          target/release/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
+            --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
+            --plugin_path target/release/ubpf_plugin --plugin_options "$mode" \
+            | tee "ubpf_conformance${mode}.log"
+          passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' "ubpf_conformance${mode}.log")
+          echo "bpf_conformance uBPF ${mode#--} passed: ${passed:-0} (floor 308)"
+          test "${passed:-0}" -ge 308
+        done
+    - name: Build and test VM backends
+      run: |
+        export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
+        cargo test --locked --offline -p bpftime_vm --features native-tests --lib -- --test-threads=1
+        cargo test --locked --offline --manifest-path syscall-server/aot/Cargo.toml --features llvmbpf-compiler --lib -- --test-threads=1
     - name: bpf_conformance (llvm-jit)
       # Unmodified upstream instruction-semantics suite (#1216). The runner
       # exits non-zero when a test fails; the floor also fails a run that
@@ -120,12 +126,10 @@ jobs:
       shell: bash
       run: |
         export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH:$(rustc --print target-libdir)/../bin/gcc-ld"
-        cargo build --manifest-path vm/llvm-jit/Cargo.toml --release --locked --offline -p llvmbpf-conformance-plugin --target-dir vm/build
-        cmake -S third_party/ubpf/external/bpf_conformance -B bpf_conformance_build -DCMAKE_BUILD_TYPE=Release
-        cmake --build bpf_conformance_build --target bpf_conformance_runner -j"$(nproc)"
-        bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
+        cargo build --manifest-path vm/llvm-jit/Cargo.toml --release --locked --offline -p llvmbpf-conformance-plugin --target-dir target
+        target/release/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
           --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
-          --plugin_path vm/build/release/llvmbpf-conformance-plugin \
+          --plugin_path target/release/llvmbpf-conformance-plugin \
           | tee bpf_conformance.log
         passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' bpf_conformance.log)
         echo "bpf_conformance passed: ${passed:-0} (floor 308)"
@@ -134,14 +138,11 @@ jobs:
       shell: bash
       run: |
         export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
-        cargo build --release --locked --offline -p bpftime_aot --features llvmbpf-compiler --target-dir vm/build
-        c++ -Ivm/vm-core/include -Ivm/compat/include vm/vm-core/aot_conformance.cpp \
-          vm/build/release/libbpftime_aot.a vm/build/vm-core/libbpftime_vm.a \
-          vm/build/compat/ubpf-vm/ubpf/lib/libubpf.a -ldl -lpthread -o vm/build/aot_conformance
+        cargo build --release --locked --offline --manifest-path syscall-server/aot/Cargo.toml --target-dir target --features llvmbpf-compiler --example aot_conformance
         # The object compiler rejects local calls. Keep them in the flat-image
         # run above and exercise all four exchange cases here.
-        bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex '^(rfc9669_)?call_local\.data$' \
+        target/release/bpf_conformance_runner --cpu_version v4 --exclude_regex '^(rfc9669_)?call_local\.data$' \
           --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
-          --plugin_path vm/build/aot_conformance | tee aot_conformance.log
+          --plugin_path target/release/examples/aot_conformance | tee aot_conformance.log
         passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' aot_conformance.log)
         test "${passed:-0}" -ge 310

@@ -7,9 +7,6 @@ publish.workspace = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frida)", "cfg(rocm)"] }
 
-[lib]
-crate-type = ["staticlib"]
-
 [[test]]
 name = "cli"
 path = "tests/cli_test.rs"

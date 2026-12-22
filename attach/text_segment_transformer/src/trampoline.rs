@@ -96,6 +96,8 @@ core::arch::global_asm!(
     movq %r8, %r10
     movq %r9, %r8
     movq 8(%rsp),%r9
+    .globl syscall_addr
+    .hidden syscall_addr
     syscall_addr:
     syscall
     ret

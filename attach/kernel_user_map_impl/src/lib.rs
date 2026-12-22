@@ -11,7 +11,7 @@ mod btf;
 mod maps;
 mod perf;
 
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 
 type Ptr = *mut c_void;
 type Key = *const u8;
@@ -24,7 +24,7 @@ const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 
-use bpftime_runtime_rs::{KernelHooks as Hooks, MapAttr as Attr};
+use bpftime_runtime::{KernelHooks as Hooks, MapAttr as Attr};
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
@@ -43,14 +43,16 @@ pub extern "C" fn register() {
         run,
         after_fork: maps::after_fork,
     };
-    bpftime_runtime_rs::install_kernel_hooks(&HOOKS);
+    bpftime_runtime::install_kernel_hooks(&HOOKS);
 }
 
 extern "C" {
     fn close(fd: i32) -> i32;
     fn sysconf(name: i32) -> i64;
     fn __errno_location() -> *const i32;
+    #[cfg_attr(test, link_name = "test_bpf_map_get_fd_by_id")]
     fn bpf_map_get_fd_by_id(id: i32) -> i32;
+    #[cfg_attr(test, link_name = "test_bpf_obj_get_info_by_fd")]
     fn bpf_obj_get_info_by_fd(fd: i32, info: *mut Info, size: *mut u32) -> i32;
     fn bpf_prog_test_run_opts(fd: i32, opts: *mut RunOpts) -> i32;
 }

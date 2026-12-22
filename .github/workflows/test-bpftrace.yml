@@ -14,9 +14,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -32,9 +32,9 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -65,7 +65,7 @@ jobs:
       jobs: ${{ github.event_name == 'pull_request' && 4 || 5 }}
 
   # Single compile job for the whole workflow. The three test jobs below
-  # previously ran the identical CMake configure/build independently; they
+  # previously ran the identical build independently; they
   # now download the artifacts produced here. RelWithDebInfo defaults to
   # SPDLOG_LEVEL_INFO, so the default build serves the syscall, malloc and
   # INFO one-liner jobs, while the TRACE build only differs by the explicitly
@@ -100,32 +100,18 @@ jobs:
           mkdir -p logs build
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build bpftime (default, SPDLOG_LEVEL_INFO via RelWithDebInfo)
+      - name: Build preload libraries
         shell: bash
+        env:
+          DEFAULT_LOGGER_OUTPUT_PATH: console
+          RUSTFLAGS: -C instrument-coverage
         run: |
-          set -euo pipefail
-          echo "Building bpftime with CMake (INFO)"
-          cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-            -DBPFTIME_LLVM_JIT=1 \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DTEST_LCOV=YES \
-            -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'"
-          cmake --build build --config RelWithDebInfo --target bpftime-agent bpftime-syscall-server bpftime_text_segment_transformer -j$(nproc)
-
-      - name: Build bpftime (SPDLOG_LEVEL_TRACE)
-        if: github.event_name != 'pull_request'
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Building bpftime with CMake (TRACE)"
-          cmake -Bbuild-trace -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-            -DBPFTIME_LLVM_JIT=1 \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DTEST_LCOV=YES \
-            -DCMAKE_CXX_FLAGS="-DDEFAULT_LOGGER_OUTPUT_PATH='\"console\"'" \
-            -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_TRACE
-          cmake --build build-trace --config RelWithDebInfo --target bpftime-agent bpftime-syscall-server bpftime_text_segment_transformer -j$(nproc)
-
+          make release FEATURES=llvm-aot
+          mkdir -p build/agent build/syscall-server build/attach/text_segment_transformer
+          cp target/release/libbpftime-agent.so build/agent/
+          cp target/release/libbpftime-syscall-*.so build/syscall-server/
+          cp target/release/libbpftime-agent-transformer.so build/attach/text_segment_transformer/
+          if [ "${{ github.event_name }}" != pull_request ]; then cp -r build build-trace; fi
       - name: Build malloc example
         shell: bash
         run: |

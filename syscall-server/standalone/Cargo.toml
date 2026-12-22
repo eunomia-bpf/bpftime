@@ -1,0 +1,19 @@
+[package]
+name = "bpftime_standalone"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# Share descriptor and logging code without unifying preload features into executables.
+[lib]
+path = "../src/standalone.rs"
+crate-type = ["rlib", "staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+bpftime_perf_event = { path = "../../attach/perf_event_attach_impl" }
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(native_tests)', 'cfg(feature, values("notifier","context"))'] }

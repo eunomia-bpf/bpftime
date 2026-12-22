@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 
 #[no_mangle]
 extern "C" fn bpftime_simple_check(id: i32, expected: i32, kind: i32, valid: bool) -> i32 {

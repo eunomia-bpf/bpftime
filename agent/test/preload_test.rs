@@ -13,7 +13,7 @@ const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
 type Ptr = *mut c_void;
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime::*;
 extern "C" {
     fn dlopen(path: *const c_char, flags: i32) -> Ptr;
     fn dlsym(handle: Ptr, name: *const c_char) -> Ptr;

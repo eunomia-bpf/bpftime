@@ -1,0 +1,40 @@
+ROOT := ../..
+OUT ?= $(ROOT)/target/release
+CPPFLAGS += -I$(ROOT)/runtime/include -I$(OUT)/include -I$(ROOT)/vm/vm-core/include \
+            -I$(ROOT)/vm/compat/include -I$(ROOT)/attach/base_attach_impl \
+            -I$(ROOT)/attach/frida_uprobe_attach_impl/include -I$(ROOT)/third_party/spdlog/include
+CXXFLAGS += -std=c++20
+LDLIBS += -ldl -lpthread -lm
+TARGET := libbpftime_macos_demo_target.so
+SHARED := -shared -fPIC
+RUN := python3 -c 'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=60)'
+
+.PHONY: test clean macos_uprobe_demo_interpreter macos_uprobe_demo_jit
+test: macos_uprobe_demo_interpreter macos_uprobe_demo_jit
+
+ifeq ($(shell uname),Darwin)
+CPPFLAGS += -I$(ROOT)/runtime/compat/darwin/include
+TARGET := libbpftime_macos_demo_target.dylib
+SHARED := -dynamiclib -install_name @loader_path/$(TARGET)
+macos_uprobe_demo: LDLIBS += -framework Foundation -framework CoreFoundation -lbsm -lresolv
+
+.PHONY: macos_preload_constructor
+test: macos_preload_constructor
+macos_preload_constructor: macos_preload_driver macos_preload_victim $(OUT)/libbpftime-agent.dylib
+	$(RUN) ./macos_preload_driver $(abspath $(OUT)/libbpftime-agent.dylib) $(CURDIR)/macos_preload_victim
+macos_preload_driver: preload_driver.cpp $(TARGET) $(OUT)/libbpftime_runtime.a
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDLIBS) -o $@
+macos_preload_victim: preload_victim.cpp $(TARGET)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+else
+macos_uprobe_demo: LDLIBS += -Wl,-rpath,'$$ORIGIN'
+endif
+
+$(TARGET): target.cpp
+	$(CXX) $(CXXFLAGS) $(SHARED) $< -o $@
+macos_uprobe_demo: main.cpp $(TARGET) $(OUT)/libbpftime_frida.a $(OUT)/libbpftime_runtime.a
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDLIBS) -o $@
+macos_uprobe_demo_interpreter macos_uprobe_demo_jit: macos_uprobe_demo
+	$(RUN) ./macos_uprobe_demo $(@:macos_uprobe_demo_%=%)
+clean:
+	rm -f $(TARGET) macos_uprobe_demo macos_preload_driver macos_preload_victim

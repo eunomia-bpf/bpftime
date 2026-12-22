@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 #![cfg(target_os = "linux")]
-extern crate bpftime_runtime_rs;
+extern crate bpftime_runtime;
 use bpftime_attach_common::{linux, Addr, LongPath, Str};
 const ALLOW_SELF: bool = false;
 include!("../../common/resolver.rs");

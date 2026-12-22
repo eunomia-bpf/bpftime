@@ -1,125 +1,48 @@
-.PHONY: install benchmark coverage test docs help build clean unit-test unit-test-runtime
-.DEFAULT_GOAL := help
+PREFIX ?= $(HOME)/.bpftime
+OUT := $(abspath $(or $(CARGO_TARGET_DIR),target))
+TARGET := $(OUT)/release
+FLAGS := --locked --offline $(if $(FEATURES),--features $(FEATURES))
+PROGRAMS := bpftime bpftimetool libbpftime-agent.so libbpftime-syscall-server.so libbpftime-agent-transformer.so
+comma := ,
+features := $(subst $(comma), ,$(FEATURES))
+backends := $(filter verifier llvm-aot,$(features))
+ifneq ($(backends),)
+PROGRAMS += libbpftime-syscall-backends.so
+endif
 
-define BROWSER_PYSCRIPT
-import os, webbrowser, sys
+.PHONY: build release test install clean deps
+release: mode := --release
+build release: deps
+	+cargo build $(mode) $(FLAGS)
+ifneq ($(backends),)
+	+cargo build $(mode) --manifest-path syscall-server/aot/Cargo.toml --target-dir $(OUT) --locked --offline --features "$(backends)"
+endif
+test: deps
+	+cargo test --workspace $(FLAGS)
+install: release
+	install -d $(DESTDIR)$(PREFIX)
+	install -m755 $(addprefix $(TARGET)/,$(PROGRAMS)) $(DESTDIR)$(PREFIX)/
+clean:
+	cargo clean
+deps:
+	@sh tools/build/frida.sh
 
-try:
-	from urllib import pathname2url
-except:
-	from urllib.request import pathname2url
+ifneq ($(filter cuda,$(features)),)
+build release: cuda-libs
+endif
 
-webbrowser.open("file://" + pathname2url(os.path.abspath(sys.argv[1])))
-endef
-export BROWSER_PYSCRIPT
+.PHONY: cuda cuda-libs benchmark inline-hook
+cuda:
+	$(MAKE) release FEATURES=cuda,llvm-aot
+cuda-libs: deps
+	$(MAKE) -C attach/nv_attach_impl CARGO_TARGET_DIR=$(OUT)
 
-define PRINT_HELP_PYSCRIPT
-import re, sys
+benchmark:
+	$(MAKE) -C benchmark check
 
-for line in sys.stdin:
-	match = re.match(r'^([a-zA-Z\d_-]+):.*?## (.*)$$', line)
-	if match:
-		target, help = match.groups()
-		print("%-20s %s" % (target, help))
-endef
-export PRINT_HELP_PYSCRIPT
-
-BROWSER := python3 -c "$$BROWSER_PYSCRIPT"
-INSTALL_LOCATION := ~/.local
-CXXFLAGS += -std=c++20
-JOBS := 1
-
-help:
-	@python3 -c "$$PRINT_HELP_PYSCRIPT" < $(MAKEFILE_LIST)
-
-build-unit-test:
-	cmake -Bbuild  -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1
-	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests bpftime_perf_event_tests -j$(JOBS)
-
-build-unit-test-without-probe-check:
-	cmake -Bbuild  -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug
-	cmake --build build --config Debug --target bpftime_runtime_tests bpftime_attach_ebpf_tests bpftime_tailcall_tests bpftime_perf_event_tests -j$(JOBS)
-
-unit-test-runtime:
-	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_runtime_rust_tests$$'
-	./build/syscall-server/test/bpftime_runtime_tests
-	./build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests
-	ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(tailcall|perf_event)_tests$$'
-
-unit-test: unit-test-runtime ## run unit tests
-
-build: ## build the package with test and all components
-	cmake -Bbuild -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug
-	cmake --build build --config Debug  -j$(JOBS)
-
-build-wo-libbpf: ## build the package without libbpf
-	cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo -DBPFTIME_BUILD_WITH_LIBBPF=OFF
-	cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
-
-release: ## build the release version
-	cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
-	cmake --build build --config RelWithDebInfo --target install  -j$(JOBS)
-
-release-with-llvm-jit: ## build the package, with server-side AOT
-	cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-				   -DBPFTIME_LLVM_JIT=1
-	cmake --build build --config RelWithDebInfo --target install -j$(JOBS)
-
-release-with-static-lib: ## build the release version with libbpftime archive
-	cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-				   -DBPFTIME_BUILD_STATIC_LIB=ON
-	cmake --build build --config RelWithDebInfo --target install  -j$(JOBS)
-
-# BENCHMARK_PROBE_CHECK=1 builds the probe read/write checks that a default
-# build has, to measure bpf_probe_read_user/bpf_probe_write_user as shipped.
-BENCHMARK_PROBE_CHECK ?= 0
-
-benchmark: ## build and run the benchmark
-	cmake -Bbuild -DLLVM_DIR=/usr/lib/llvm-15/cmake \
-		-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-		-DBPFTIME_LLVM_JIT=1 \
-		-DBPFTIME_ENABLE_LTO=1 \
-		-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO \
-		-DENABLE_PROBE_WRITE_CHECK=$(BENCHMARK_PROBE_CHECK) \
-		-DENABLE_PROBE_READ_CHECK=$(BENCHMARK_PROBE_CHECK) \
-		-DBUILD_ATTACH_IMPL_EXAMPLE=1
-	cmake --build build --config RelWithDebInfo --target install -j
-	cmake --build build --config RelWithDebInfo --target attach_impl_example_nginx -j
-	make -C benchmark
-
-run-all-benchmark: ## run all benchmarks
-	# run micro-benchmarks
-	python3 benchmark/uprobe/benchmark.py
-	# run remove to avoid conflict with the previous run
-	sudo build/tools/bpftimetool/bpftimetool remove
-	python3 benchmark/syscall/benchmark.py
-	sudo build/tools/bpftimetool/bpftimetool remove
-
-	# run system-benchmarks
-	sudo build/tools/bpftimetool/bpftimetool remove
-	python3 benchmark/syscount-nginx/benchmark.py
-	sudo build/tools/bpftimetool/bpftimetool remove
-	python3 benchmark/ssl-nginx/draw_figture.py
-
-build-vm: ## build only the core library
-	make -C vm build
-
-build-llvm: ## build with server-side AOT
-	cmake -Bbuild   -DBPFTIME_ENABLE_UNIT_TESTING=1 \
-					-DBPFTIME_LLVM_JIT=1 \
-					-DCMAKE_BUILD_TYPE:STRING=Debug
-	cmake --build build --config Debug -j$(JOBS)
-
-build-gpu: ## build with CUDA/GPU support
-	cmake -Bbuild -DBPFTIME_ENABLE_CUDA_ATTACH=1 \
-				  -DBPFTIME_CUDA_ROOT=/usr/local/cuda-12.9 \
-				  -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
-	cmake --build build --config RelWithDebInfo -j$(JOBS)
-
-clean: ## clean the project
-	rm -rf build
-	make -C runtime clean
-	make -C vm clean
-
-install: release ## Invoke cmake to install..
-
+PROFILE ?= debug
+inline-hook:
+	+cargo rustc $(if $(filter release,$(PROFILE)),--release) --locked --offline \
+		--manifest-path attach/inline_hook_attach_impl/Cargo.toml --target-dir $(OUT)/inline-hook \
+		--example bpftime_agent --features bpftime_inline_hook -- -C link-arg=-Wl,-Bsymbolic,-z,defs
+	ln -sf examples/libbpftime_agent.so $(OUT)/inline-hook/$(PROFILE)/libbpftime-agent.so

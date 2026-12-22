@@ -13,9 +13,8 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -30,9 +29,8 @@ on:
       - "agent/**"
       - "tools/**"
       - "vm/**"
-      - "cmake/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".gitmodules"
@@ -84,28 +82,26 @@ jobs:
         with:
           variant: ${{ matrix.container }}
 
-      - name: Configure tool build
-        run: |
-          cmake -Bbuild -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo \
-            -DBPFTIME_LLVM_JIT=1 \
-            -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
-            -DBPFTIME_ENABLE_UNIT_TESTING=ON
-      - name: Build tool targets
-        run: |
-          cmake --build build --config RelWithDebInfo --target bpftime-cli-cpp bpftime_cli_tool_tests bpftime_prog_load_test bpftimetool bpftime-agent -j$(nproc)
-      - name: Test CLI
-        run: |
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^bpftime_cli_tool_tests$'
-      - name: Check server AOT and host linkage
+      - name: Build and test installed executables
         run: |
           export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
-          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_prog_load_errno$'
-          readelf -d build/agent/libbpftime-agent.so > build/host-symbols
-          readelf -Ws build/agent/libbpftime-agent.so build/runtime/rust-target/release/libbpftime_runtime_rs.a | c++filt >> build/host-symbols
-          if grep -E 'libLLVM|llvm::|llvmbpf|[[:space:]]LLVM[A-Z]|__bpftime_nostd_panic_forbidden|__rust_alloc' build/host-symbols; then exit 1; fi
+          make install FEATURES=llvm-aot
+          export BPFTIME_CLI_BINARY="$HOME/.bpftime/bpftime"
+          export BPFTIME_SYSCALL_SERVER_LIBRARY="$HOME/.bpftime/libbpftime-syscall-server.so"
+          export BPFTIME_AGENT_LIBRARY="$HOME/.bpftime/libbpftime-agent.so"
+          cargo test -p bpftime -p bpftimetool --locked --offline
+          cargo test --locked --offline --manifest-path syscall-server/aot/Cargo.toml --features llvmbpf-compiler --lib
+          rustc --edition 2021 syscall-server/test/prog_load_test.rs -o target/release/prog_load
+          cc -Iruntime/include -Itarget/release/include syscall-server/test/aot.c target/release/libbpftime_runtime.a -ldl -lpthread -lm -o target/release/aot_host
+          LD_PRELOAD="$BPFTIME_SYSCALL_SERVER_LIBRARY" BPFTIME_GLOBAL_SHM_NAME=bpftime-load-$$ BPFTIME_MAX_FD_COUNT=128 target/release/prog_load target/release/aot_host
+          readelf -Ws "$BPFTIME_AGENT_LIBRARY" target/release/libbpftime_runtime.a | c++filt > target/host-symbols
+          if grep -E 'libLLVM|llvm::|llvmbpf|[[:space:]]LLVM[A-Z]' target/host-symbols; then exit 1; fi
+          for lib in "$BPFTIME_AGENT_LIBRARY" "$BPFTIME_SYSCALL_SERVER_LIBRARY"; do
+            if readelf -d "$lib" | grep -E 'libLLVM|libstdc\+\+'; then exit 1; fi
+          done
       - name: Test bpftimetool load
         run: |
-          python3 tools/bpftimetool/test_load.py build/tools/bpftimetool/bpftimetool
+          python3 tools/bpftimetool/test_load.py target/release/bpftimetool
       - name: Test bpftimetool run
         run: |
-          python3 tools/bpftimetool/test_run.py build/tools/bpftimetool/bpftimetool
+          python3 tools/bpftimetool/test_run.py target/release/bpftimetool

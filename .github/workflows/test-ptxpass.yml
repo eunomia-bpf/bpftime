@@ -9,16 +9,15 @@ on:
       - ".github/actions/ccache/**"
       - "attach/nv_attach_impl/**"
       - "tools/bpftimetool/src/json.rs"
-      - "attach/CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - "runtime/**"
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"
-      - "cmake/**"
+      - "tools/build/**"
+      - "Makefile"
       - "third_party/**"
-      - "CMakeLists.txt"
       - ".gitmodules"
   pull_request:
     branches: ["master"]
@@ -26,7 +25,6 @@ on:
       - ".github/workflows/test-ptxpass.yml"
       - "attach/nv_attach_impl/**"
       - "tools/bpftimetool/src/json.rs"
-      - "attach/CMakeLists.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - "runtime/include/bpftime_shm.h"
@@ -51,7 +49,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run standalone pass tests
         env:
-          LLVM_DIR: /usr/lib/llvm-16/lib/cmake/llvm
+          LLVM_CONFIG: llvm-config-16
         run: |
           git submodule update --init vm/llvm-jit
           sudo apt-get update
@@ -94,35 +92,14 @@ jobs:
           echo "Checking installed tools..."
           
           sudo -E apt-get "${APT_OPTS[@]}" update
-          sudo -E apt-get "${APT_OPTS[@]}" install -y build-essential llvm-dev llvm-18-dev cmake libboost-all-dev libzstd-dev pkg-config ninja-build
+          sudo -E apt-get "${APT_OPTS[@]}" install -y build-essential llvm-dev llvm-18-dev libelf-dev libssl-dev zlib1g-dev libbpf-dev libboost-all-dev libzstd-dev pkg-config ninja-build
 
           # Check CUDA
           nvcc --version || echo "nvcc not found (CUDA compiler)"
           echo $(which nvcc)
-      - name: Detect LLVM and configure CMake
-        shell: bash
+      - name: Build and test PTX passes
+        env:
+          LLVM_CONFIG: llvm-config-18
         run: |
-            cmake -B build -S . \
-              -DCMAKE_BUILD_TYPE=Debug \
-              -DBPFTIME_LLVM_JIT=YES \
-              -DBPFTIME_ENABLE_UNIT_TESTING=YES \
-              -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-              -DBPFTIME_CUDA_ROOT="${BPFTIME_CUDA_ROOT:-/usr/local/cuda}" \
-              -DLLVM_DIR="/usr/lib/llvm-18/lib/cmake/llvm/" \
-              -G Ninja
-          
-      - name: Build PTX pass targets
-        run: |
-          cmake --build build --config Debug --target \
-            ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture bpftime_nv_attach_rust_tests -j$(nproc)
-
-      - name: Run PTX pass and device tests
-        shell: bash
-        run: |
-          ctest --test-dir build -R '^test_ptxpass$' --no-tests=error --output-on-failure
-          ctest --test-dir build -R '^bpftime_nv_attach_rust_tests$' --no-tests=error --output-on-failure
-
-      - name: Build runtime unit tests with CUDA attach enabled
-        run: |
-          cmake --build build --config Debug --target bpftime_runtime_tests -j$(nproc)
-
+          make -j"$(nproc)" cuda
+          make -C attach/nv_attach_impl test native-test
