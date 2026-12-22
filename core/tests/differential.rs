@@ -1,3 +1,7 @@
+// Native reference decoding uses host tools and iced-x86 pointer optimizations.
+// Miri exercises the safe core through the remaining integration tests.
+#![cfg(not(miri))]
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn installed_library_text_against_iced() {

@@ -47,7 +47,7 @@ inductive Op where
   | adjust (offset : Addr)
   | mov (dst src : Nat)
   | moveWide (keep : Bool) (dst : Nat) (hw : BitVec 2) (v : BitVec 16)
-  | fromSP (dst : Nat)
+  | fromSP (dst : Nat) (offset : Addr)
   | indirect (src : Nat)
   | sys (load : Bool) (code : Word) (r : Nat)
   | tlsLoad (offset : Addr) | tlsAdd
@@ -86,7 +86,7 @@ def decode (w : Word) : Op :=
   else if w &&& 0xbf8003e0 == 0xb90003e0 then
     .single ld (w.getLsbD 30) r (imm <<< (if w.getLsbD 30 then 3 else 2 : Nat))
   else if w &&& 0xbfc003ff == 0x910003ff then .adjust (if w.getLsbD 30 then -imm else imm)
-  else if w &&& 0xffffffe0 == 0x910003e0 then .fromSP r
+  else if w &&& 0xffc003e0 == 0x910003e0 then .fromSP r imm
   else if w &&& 0xffe0ffe0 == 0xaa0003e0 then .mov r (w.extractLsb' 16 5).toNat
   else if w &&& 0xfffffc1f == 0xd61f0000 || w &&& 0xfffffc1f == 0xd65f0000 then .indirect rn
   else if w &&& 0xffffff3f == 0xd503241f || w == 0xd503201f then .hint
@@ -145,7 +145,7 @@ def execute (s : State) (op : Op) (dest next : Addr) : State :=
     let off := (hw ++ 0#4).toNat
     let old := if keep then reg s d else 0
     put t d ((old &&& ~~~((0xffff : Addr) <<< off)) ||| (v.zeroExtend 64 <<< off))
-  | .fromSP d => put t d s.sp
+  | .fromSP d off => put t d (s.sp + off)
   | .indirect r => {t with pc := reg s r}
   | .sys load code r =>
     if load then put t r (match code.toNat with

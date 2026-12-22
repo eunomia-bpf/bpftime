@@ -50,11 +50,11 @@ def fast_entryCode : List (BitVec 32) := [
   0x910343ff, 0xd61f0200]
 
 def fast_returnCode : List (BitVec 32) := [
-  0xd50324df, 0xd10203ff, 0xa90007e0, 0xa9010fe2,
-  0xa90217e4, 0xa9031fe6, 0xad0207e0, 0xad030fe2,
-  0xaa1f03e0, 0x910003e1, 0x94000000, 0xaa0003f0,
-  0xa94007e0, 0xa9410fe2, 0xa94217e4, 0xa9431fe6,
-  0xad4207e0, 0xad430fe2, 0x910203ff, 0xd61f0200]
+  0xd50324df, 0xd10203ff, 0xa90407e0, 0xa9050fe2,
+  0xa90617e4, 0xa9071fe6, 0xad0007e0, 0xad010fe2,
+  0xaa1f03e0, 0x910103e1, 0x94000000, 0xaa0003f0,
+  0xa94407e0, 0xa9450fe2, 0xa94617e4, 0xa9471fe6,
+  0xad4007e0, 0xad410fe2, 0x910203ff, 0xd61f0200]
 
 def int_entryCode : List (BitVec 32) := [
   0xd50324df, 0xd10143ff, 0xa90007e0, 0xa9010fe2,
@@ -70,8 +70,8 @@ def int_returnCode : List (BitVec 32) := [
   0xa94217e4, 0xa9431fe6, 0x910103ff, 0xd61f0200]
 
 def bridgeCode : List (BitVec 32) := [
-  0xf81f0ffe, 0xaa1c03e2, 0x94000000, 0xaa0103fc,
-  0xf84107fe, 0xd65f03c0]
+  0xf81f0ffe, 0xaa1c03e2, 0xaa1d03e3, 0x94000000,
+  0xaa0103fc, 0xf84107fe, 0xd65f03c0]
 -- END TEXT
 
 -- BEGIN MACH
@@ -107,11 +107,11 @@ def darwinCode : List (BitVec 32) := [
   0x94000000, 0xaa0003f0, 0xa94007e0, 0xa9410fe2,
   0xa94217e4, 0xa9431fe6, 0xa9447be8, 0xad4287e0,
   0xad438fe2, 0xad4497e4, 0xad459fe6, 0x910343ff,
-  0xd61f0200, 0xd50324df, 0xd10203ff, 0xa90007e0,
-  0xa9010fe2, 0xa90217e4, 0xa9031fe6, 0xad0207e0,
-  0xad030fe2, 0xaa1f03e0, 0x910003e1, 0x94000000,
-  0xaa0003f0, 0xa94007e0, 0xa9410fe2, 0xa94217e4,
-  0xa9431fe6, 0xad4207e0, 0xad430fe2, 0x910203ff,
+  0xd61f0200, 0xd50324df, 0xd10203ff, 0xa90407e0,
+  0xa9050fe2, 0xa90617e4, 0xa9071fe6, 0xad0007e0,
+  0xad010fe2, 0xaa1f03e0, 0x910103e1, 0x94000000,
+  0xaa0003f0, 0xa94407e0, 0xa9450fe2, 0xa94617e4,
+  0xa9471fe6, 0xad4007e0, 0xad410fe2, 0x910203ff,
   0xd61f0200, 0xd50324df, 0xd10143ff, 0xa90007e0,
   0xa9010fe2, 0xa90217e4, 0xa9031fe6, 0xa9047be8,
   0xaa1003e0, 0x910003e1, 0x94000000, 0xaa0003f0,
@@ -121,17 +121,17 @@ def darwinCode : List (BitVec 32) := [
   0xa9031fe6, 0xaa1f03e0, 0x910003e1, 0x94000000,
   0xaa0003f0, 0xa94007e0, 0xa9410fe2, 0xa94217e4,
   0xa9431fe6, 0x910103ff, 0xd61f0200, 0xf81f0ffe,
-  0xaa1c03e2, 0x94000000, 0xaa0103fc, 0xf84107fe,
-  0xd65f03c0]
+  0xaa1c03e2, 0xaa1d03e3, 0x94000000, 0xaa0103fc,
+  0xf84107fe, 0xd65f03c0]
 -- END MACH
 
 -- Object .tbss extent, alignment and __tls_get_addr references.
 -- SP, CFA offset, RA, carrier, saved PC offset, predecessor offset, stub PC.
-def unwindRow : List Nat := [31, 0, 30, 28, 0, 208, 4]
+def unwindRow : List Nat := [31, 0, 30, 28, 0, 224, 4]
 def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
 
 theorem pt_tls_bound :
-    tlsLayout.1 = 16 + 23 * (1 + 8) + 1 + 2 * 23 * 8 ∧ tlsLayout.1 ≤ 592 ∧
+    tlsLayout.1 = 16 + 22 * (2 + 8) + 4 + 2 * 22 * 8 ∧ tlsLayout.1 ≤ 592 ∧
     tlsLayout.2.1 = 2^3 ∧ tlsLayout.2.2 = 0 := by decide +kernel
 
 open Isa AArch64
@@ -148,7 +148,7 @@ def save : List Op :=
   [.single false true 30 240, .sys true 0xd51b4200 2, .single false true 2 248,
    .sys true 0xd51b4400 2, .single false false 2 792,
    .sys true 0xd51b4420 2, .single false false 2 796] ++
-  pairs false true (List.range 16) ++ [.mov 0 16, .fromSP 1]
+  pairs false true (List.range 16) ++ [.mov 0 16, .fromSP 1 0]
 
 def restore : List Op :=
   [.mov 16 0] ++ pairs true true (List.range 16) ++
@@ -227,7 +227,7 @@ def trace (f : Frame) : Op → Frame
     {f with live := fun c => if c = d then f.live s else f.live c}
   | .adjust n => {f with sp := (f.sp + n.toInt).toNat}
   | .mov d r => {f with live := fun c => if c = .g d then f.live (.g r) else f.live c}
-  | .fromSP d => {f with live := fun c => if c = .g d then .other else f.live c}
+  | .fromSP d _ => {f with live := fun c => if c = .g d then .other else f.live c}
   | .branch true => {f with live := fun _ => .other}
   | _ => f
 
@@ -287,7 +287,7 @@ def runOp (leave intOnly replace pending : Bool) (s : CallFrame.State) : Op → 
     let t := {s with valid := s.valid && !(intOnly && vec)}
     CallFrame.access (CallFrame.access t load vec a p) load vec b (p + if vec then 16 else 8)
   | .mov d r => {s with g := CallFrame.set s.g d (if r == 31 then .zero else s.g r)}
-  | .fromSP d => {s with g := CallFrame.set s.g d (.frame s.sp)}
+  | .fromSP d off => {s with g := CallFrame.set s.g d (.frame (s.sp + off.toNat))}
   | .branch true => CallFrame.dispatch s true leave intOnly replace pending
   | .indirect r => {s with pc := s.g r}
   | _ => {s with valid := false}
@@ -379,7 +379,7 @@ def quickCall (leave intOnly : Bool) : Nat :=
 
 -- The prefix contains only non-faulting frame operations.
 def frameOp : Op → Bool
-  | .hint | .adjust _ | .pair .. | .single .. | .fromSP _ | .mov .. | .sys .. => true
+  | .hint | .adjust _ | .pair .. | .single .. | .fromSP .. | .mov .. | .sys .. => true
   | _ => false
 
 private theorem frame_change (s : State) (op : Op) (dest next : Addr)
@@ -459,7 +459,7 @@ theorem full_call_steps (s : State) (ready : s.fault = false)
   omega
 
 def integerOp : Op → Bool
-  | .hint | .adjust _ | .pair _ false .. | .mov .. | .fromSP _ | .indirect _ | .branch true => true
+  | .hint | .adjust _ | .pair _ false .. | .mov .. | .fromSP .. | .indirect _ | .branch true => true
   | _ => false
 
 private theorem banks (s : State) (op : Op) (dest next : Addr) (ok : integerOp op = true) :
@@ -497,4 +497,23 @@ theorem integer_halves (s t : State) (leave : Bool)
   have a := integer_steps s _ pre (by cases leave <;> decide +kernel)
   have b := integer_steps t _ post (by cases leave <;> decide +kernel)
   cases leave <;> exact ⟨a.1,a.2.1,a.2.2,b⟩
+end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+
+theorem fast_frame_pointer (s : State) :
+    decode (bridgeCode[2]!) = .mov 3 29 ∧
+    (execute s (.mov 3 29) 0 0).x 3 = s.x 29 := by
+  constructor
+  · decide +kernel
+  · rfl
+
+theorem fast_return_stack (s : State) :
+    decode (fast_returnCode[9]!) = .fromSP 1 64 ∧
+    (execute s (.fromSP 1 64) 0 0).x 1 + 64 = s.sp + 128 := by
+  constructor
+  · decide +kernel
+  · change s.sp + 64 + 64 = s.sp + 128
+    simp [BitVec.add_assoc]
 end AArch64Dispatcher

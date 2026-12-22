@@ -1,6 +1,6 @@
 //! Serialized control plane. Public handles are generations, never mapping addresses.
 use crate::{Error, Result};
-pub const CAPACITY: usize = 64;
+pub const CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -22,6 +22,10 @@ pub struct Registry {
     epoch: usize,
 }
 
+#[allow(
+    clippy::large_const_arrays,
+    reason = "const initialization of the retained registry"
+)]
 pub const INITIAL: Registry = Registry {
     slots: [EMPTY; CAPACITY],
     epoch: 0,

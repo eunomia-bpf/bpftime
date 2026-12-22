@@ -61,12 +61,13 @@ def access (s : State) (load vec : Bool) (i p : Nat) : State :=
 
 def dispatch (s : State) (arm leave intOnly replace pending : Bool) : State :=
   let saved := if arm then List.range' 19 11 else [3,5,12,13,14,15]
-  let frame := if arm then s.sp else if leave then 240 else 192
+  let frame := if arm then s.sp + (if leave && !intOnly then 64 else 0)
+    else if leave then 240 else 192
   let resultSlot := if arm || leave then frame else frame+48
   -- Saved link is the tenth word. On Arm the vector bank follows it.
   let entrySP := frame + 72 + (if arm then 8 else 0) + (if arm && !intOnly then 128 else 0)
-  let returnSP := frame + (if arm then (if intOnly then 64 else 128) else 8)
-  let spOk := if leave then returnSP == (if arm then 256 else 248)
+  let returnSP := frame + (if arm then 64 else 16)
+  let spOk := if leave then returnSP == 256
               else entrySP == (if arm then 256 else 264)
   let site := if leave then Source.zero else .g (if arm then 16 else 11)
   let passed := s.g (if arm then 0 else 7)

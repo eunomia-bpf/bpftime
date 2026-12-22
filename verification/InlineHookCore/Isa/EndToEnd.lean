@@ -509,7 +509,7 @@ theorem full_dispatch_steps (s t : State) (leave fx : Bool) (tls mask mask' disp
     (live : (steps s (fullPrefix tls mask fx).length).halted = false)
     (returned : t.fault = false) (running : t.halted = false)
     (abi : t.gpr 5 = (steps s (fullPrefix tls mask fx).length).gpr 5)
-    (apart : ∀ i : Nat, i < 8 → 1 ≤ (t.gpr 5 - 8 + BitVec.ofNat 64 i - (t.gpr 14+223)).toNat)
+    (apart : ∀ i : Nat, i < 8 → 1 ≤ (t.gpr 5 - 8 + BitVec.ofNat 64 i - (t.gpr 14+236)).toNat)
     (post : fetched t (((4,.destination) :: (fullReload mask' fx ++
       [(8,.guardSet false),(2,.jump false false 8)])) ++ exitOps leave)) :
     let a := steps s (fullPrefix tls mask fx).length
@@ -541,14 +541,14 @@ theorem full_dispatch_steps (s t : State) (leave fx : Bool) (tls mask mask' disp
   have za : z.gpr 5 = t.gpr 5 := by
     simp [z,tick,uf,ul,execute]
     exact a.trans (by rw [h])
-  have zm : z.mem = write (write t.mem (t.gpr 5 - 8) 8 (t.gpr 0)) (t.gpr 14 + 223) 1 0 := by
+  have zm : z.mem = write (write t.mem (t.gpr 5 - 8) 8 (t.gpr 0)) (t.gpr 14 + 236) 1 0 := by
     have ub : u.gpr 14 = t.gpr 14 := b.trans (by rw [h])
     have um : u.mem = write t.mem (t.gpr 5-8) 8 (t.gpr 0) := m.trans (by rw [h])
     simp [z,tick,uf,ul,execute,ub,um]
   have dst : read z.mem (z.gpr 5 - 8) 8 = t.gpr 0 := by
     rw [zm,za]
     generalize hm : write t.mem (t.gpr 5 - 8) 8 (t.gpr 0) = mem
-    have eq : read (write mem (t.gpr 14 + 223) 1 0) (t.gpr 5 - 8) 8 =
+    have eq : read (write mem (t.gpr 14 + 236) 1 0) (t.gpr 5 - 8) 8 =
         read mem (t.gpr 5 - 8) 8 := by
       simp only [Isa.read,unchanged _ _ _ _ _ (apart 0 (by decide)),
         unchanged _ _ _ _ _ (apart 1 (by decide)),unchanged _ _ _ _ _ (apart 2 (by decide)),
@@ -743,7 +743,7 @@ inductive IntelCall (u t : State) : Bool → Bool → Nat → Prop where
     (abi : t.gpr 5 = (steps u (fullPrefix tls mask fx).length).gpr 5)
     (frame : t.gpr 5 = u.gpr 4 - 120)
     (link : t.rip = (steps u (fullPrefix tls mask fx).length).rip + 5)
-    (apart : ∀ i : Nat, i < 8 → 1 ≤ (t.gpr 5 - 8 + BitVec.ofNat 64 i - (t.gpr 14+223)).toNat)
+    (apart : ∀ i : Nat, i < 8 → 1 ≤ (t.gpr 5 - 8 + BitVec.ofNat 64 i - (t.gpr 14+236)).toNat)
     (post : fetched t (((4,.destination) :: (fullReload mask' fx ++
       [(8,.guardSet false),(2,.jump false false 8)])) ++ exitOps false)) :
     IntelCall u t true false (((4,Op.destination) :: (fullReload mask' fx ++

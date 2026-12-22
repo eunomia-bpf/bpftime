@@ -14,11 +14,11 @@ use core::{
     ffi::{c_char, c_void},
     mem::MaybeUninit,
     ptr::{self, null_mut},
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*},
+    sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
 };
 use engine::{
     abi, layout,
-    lifecycle::{self, Event, State},
+    lifecycle::{self, Event, Plan, State},
     patch, registry, return_stack,
 };
 use inline_hook_core as engine;
@@ -30,6 +30,12 @@ macro_rules! ensure {
         if !$ok {
             return Err($error);
         }
+    };
+}
+
+macro_rules! dispatcher {
+    ($mode:expr, $($f:ident),*) => {
+        abi::select($mode, $($f as *const () as usize),*)
     };
 }
 
@@ -64,10 +70,9 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { ih_unreachable_panic() }
 }
 
-pub use engine::{
-    abi::Context,
-    lifecycle::{IH_FAST_ABI, IH_HOTPATCH, IH_INT_ONLY, IH_LIVE, IH_QUIESCENT},
-};
+pub use engine::abi::Context;
+pub use engine::lifecycle::{IH_FAST_ABI, IH_HOTPATCH, IH_INT_ONLY, IH_LIVE, IH_QUIESCENT};
+pub use engine::x86;
 
 pub type Callback = unsafe extern "C" fn(*mut Context, Pointer);
 type Pointer = *mut c_void;
@@ -94,10 +99,10 @@ pub struct Site {
     stub: usize,
     bias: usize,
     pac: bool,
-    plan: lifecycle::Plan,
+    plan: Plan,
     entry: Option<Callback>,
     leave: AtomicPtr<()>,
-    index: u8,
+    index: u16,
     replace: Option<Callback>,
     user: Pointer,
     patch: Option<patch::Patch>,
@@ -115,7 +120,7 @@ const _: () = {
     assert!(size_of::<Tls>() == return_stack::TLS_SIZE);
     assert!(offset_of!(Tls, frames) + offset_of!(Frames, saving) == return_stack::SAVE_GUARD);
     assert!(offset_of!(Frames, previous) - offset_of!(Frames, returns) == return_stack::PREVIOUS);
-    assert!(registry::CAPACITY <= 256);
+    assert!(registry::CAPACITY <= 65535);
 };
 
 #[repr(C)]
@@ -142,18 +147,7 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_os = "linux", no_mangle)]
-static IH_XSAVE_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn initialize_vectors() {
-    let c = core::arch::x86_64::__cpuid(1);
-    let xcr0 = if abi::osxsave(c.ecx) {
-        core::arch::x86_64::_xgetbv(0) as u32
-    } else {
-        0
-    };
-    IH_XSAVE_MASK.store(abi::xsave_mask(c.ecx, xcr0), Release);
-}
+static IH_XSAVE_MASK: AtomicU32 = AtomicU32::new(0);
 
 // Only serialized control calls access the registry. Dispatch sees immutable site data
 // and atomics, never the registry or the external generation token.
@@ -189,7 +183,7 @@ unsafe fn attach(target: usize, got: usize, opts: *const Options, out: *mut Hand
         .inspect_err(|_| release(site))
         .map_err(errno)?;
     // Serialized reserve repeats the same plan. A pending return pins this slot.
-    (*site).index = index as u8;
+    (*site).index = index as u16;
     RETURN_SITES.get_unchecked(index).store(site, Release);
     let s = &*site;
     if got != 0 {
@@ -238,19 +232,56 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32> {
         return replace(s.got_slot, from, to, s.relro, restore);
     };
     let (start, len) = layout::pages(p.at, p.len, s.page).map_err(errno)?;
-    let bytes = p.saved.get(..p.len).ok_or(-22)?;
-    let permissions = abi::text_write(s.plan.live, restore);
-    checked(os::protect(start, len, permissions))?;
-    if restore {
-        // Volatile stores avoid calling a host memcpy on the page being patched.
-        for (i, v) in bytes.iter().enumerate() {
-            ptr::write_volatile((p.at + i) as *mut u8, *v)
-        }
+    let bytes = patch::replacement(p, restore, ARM);
+    let bytes = bytes
+        .get(
+            ..if !restore && s.plan.hotpatch {
+                5
+            } else {
+                p.len
+            },
+        )
+        .ok_or(-22)?;
+    let atomic = !ARM && p.len <= 8 && (p.at & 7) + p.len <= 8 && (!s.plan.hotpatch || restore);
+    let at = (p.at & !7) as *const AtomicU64;
+    let word = if atomic {
+        patch::qword(p, (*at).load(SeqCst), restore).map_err(errno)?
     } else {
-        patch(s, p)
+        0
+    };
+    let mut old = 0;
+    let masked = !ARM && !restore && s.plan.quiescent_live;
+    if masked {
+        os::mask_signals(&mut old)?;
     }
-    os::flush(p.at, p.at + p.len);
-    Ok(os::protect(start, len, abi::RX))
+    let result = (|| {
+        let quiet = !masked || lifecycle::live_quiescent(s.plan.live, os::single_threaded(), true);
+        ensure!(quiet, -95);
+        checked(os::protect(
+            start,
+            len,
+            abi::text_write(s.plan.live, restore),
+        ))?;
+        if atomic {
+            (*at).store(word, SeqCst);
+        } else if ARM && !restore {
+            (*(p.at as *const AtomicU32)).store(p.word, SeqCst);
+        } else {
+            for (i, v) in bytes.iter().enumerate() {
+                ptr::write_volatile((p.at + i) as *mut u8, *v);
+            }
+            if !restore && s.plan.hotpatch {
+                core::sync::atomic::fence(SeqCst);
+                (*(s.target as *const AtomicU16)).store(engine::hotpatch::JUMP, SeqCst);
+            }
+        }
+        os::flush(p.at, p.at + p.len);
+        Ok(os::protect(start, len, abi::RX))
+    })();
+    if masked {
+        os::restore_signals(old);
+    }
+    result
 }
 
 #[no_mangle]
@@ -304,33 +335,30 @@ unsafe fn page_size() -> Result<usize> {
     Ok(page)
 }
 
-unsafe fn prepare(
-    target: usize,
-    o: &Options,
-    got_slot: usize,
-    plan: lifecycle::Plan,
-) -> Result<*mut Site> {
+unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Result<*mut Site> {
     #[cfg(target_arch = "x86_64")]
-    initialize_vectors();
+    {
+        let c = core::arch::x86_64::__cpuid(1);
+        let xcr0 = if abi::osxsave(c.ecx) {
+            core::arch::x86_64::_xgetbv(0) as u32
+        } else {
+            0
+        };
+        IH_XSAVE_MASK.store(abi::xsave_mask(c.ecx, xcr0), Release);
+    }
     check_leave(o.leave)?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let offset = ih_return_offset();
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let offset = abi::RETURN_PC;
-    let stub = abi::select(
-        plan.mode,
-        ih_return as *const () as usize,
-        ih_fast_return as *const () as usize,
-        ih_int_return as *const () as usize,
-    ) + offset;
+    let stub = dispatcher!(plan.mode, ih_return, ih_fast_return, ih_int_return) + offset;
     let relro = got_slot != 0 && pointer_perms(got_slot)?;
     let page = page_size()?;
     let (candidates, count) = os::candidates(plan.start, plan.window, page)?;
     let code = candidates
-        .get(..count)
-        .ok_or(-28)?
-        .iter()
-        .find_map(|&addr| os::map(addr, page, true).ok())
+        .into_iter()
+        .take(count)
+        .find_map(|addr| os::map(addr, page, true).ok())
         .ok_or(-12)?;
     let data = os::map(0, page, false).inspect_err(|_| os::unmap(code, page))?;
     let s = data as *mut Site;
@@ -354,7 +382,12 @@ unsafe fn prepare(
         plan,
         got_slot,
     });
-    synthesize(&mut *s)
+    let mut result = synthesize(&mut *s);
+    if !ARM && result == Err(-95) && plan.live && !plan.hotpatch && os::single_threaded() {
+        (*s).plan.quiescent_live = true;
+        result = synthesize(&mut *s);
+    }
+    result
         .and_then(|_| checked(os::protect(code, page, abi::RX)))
         .inspect_err(|_| release(s))?;
     os::flush(code, code + page);
@@ -377,12 +410,7 @@ pac!(sign, "pacia");
 pac!(authenticate, "autia");
 
 unsafe fn synthesize(s: &mut Site) -> Result<()> {
-    let entry = abi::select(
-        s.plan.mode,
-        ih_entry as *const () as usize,
-        ih_fast_entry as *const () as usize,
-        ih_int_entry as *const () as usize,
-    );
+    let entry = dispatcher!(s.plan.mode, ih_entry, ih_fast_entry, ih_int_entry);
     let page = patch::Page {
         base: s.code,
         site: s as *mut Site as u64,
@@ -403,38 +431,16 @@ unsafe fn synthesize(s: &mut Site) -> Result<()> {
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn patch(s: &Site, p: &patch::Patch) {
-    let d = p.word as i32;
-    if s.plan.live && !s.plan.hotpatch {
-        let word = 0x90909000000000e9 | (u64::from(p.word) << 8);
-        (*(p.at as *const core::sync::atomic::AtomicU64)).store(word, SeqCst);
-        return;
-    }
-    ptr::write(p.at as *mut u8, 0xe9);
-    ptr::write_unaligned((p.at + 1) as *mut i32, d);
-    if s.plan.hotpatch {
-        core::sync::atomic::fence(SeqCst);
-        (*(s.target as *const core::sync::atomic::AtomicU16)).store(engine::hotpatch::JUMP, SeqCst);
-        return;
-    }
-    for i in 5..p.len {
-        ptr::write((p.at + i) as *mut u8, 0x90);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(target_os = "linux", no_mangle)]
 unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut [u64; 16]) -> usize {
     let sp = r as usize + abi::FRAME_X86;
     let mut storage = MaybeUninit::uninit();
     let c = context(&mut storage);
     abi::intel_context(c, *r, sp as u64, site.is_null());
-    let (dest, value) = dispatch(site, c, sp as *mut usize, &mut (*r)[abi::X86_CARRIER]);
-    if let Some(v) = value {
-        (*r)[abi::X86_RESULT] = v;
-        return ih_override as *const () as usize;
-    }
-    dest
+    route(site, c, sp as *mut usize, &mut (*r)[abi::X86_CARRIER]).unwrap_or_else(|| {
+        (*r)[abi::X86_RESULT] = c.override_value;
+        ih_override as *const () as usize
+    })
 }
 
 // Volatile writes keep the integer path independent of SIMD and host memset.
@@ -448,42 +454,36 @@ unsafe fn context(storage: &mut MaybeUninit<Context>) -> &mut Context {
 }
 
 #[cfg_attr(target_os = "linux", no_mangle)]
-unsafe extern "C" fn ih_dispatch_fast(site: *mut Site, r: *mut usize, mut saved: u64) -> Transfer {
+unsafe extern "C" fn ih_dispatch_fast(s: *mut Site, r: *mut u64, mut v: u64, fp: u64) -> Transfer {
     let mut storage = MaybeUninit::uninit();
     let c = context(&mut storage);
-    let entry = !site.is_null();
-    let vector = ARM && entry && (*site).plan.mode == IH_FAST_ABI;
+    let entry = !s.is_null();
+    let vector = ARM && entry && (*s).plan.mode == IH_FAST_ABI;
     let (n, index, offset) = abi::fast_frame(ARM, entry, vector);
-    let ret = r.wrapping_add(abi::FAST_LINK);
+    let ret = r.wrapping_add(abi::FAST_LINK).cast();
     let sp = r as usize + offset;
     for i in 0..n {
-        c.args.as_mut_ptr().add(i).write_volatile(*r.add(i) as u64);
+        c.args.as_mut_ptr().add(i).write_volatile(*r.add(i));
     }
     c.sp = sp as u64;
+    let (fp_reg, sp_reg) = abi::fast_gpr(ARM);
+    ptr::write_volatile(&mut c.gpr[fp_reg], fp);
+    ptr::write_volatile(&mut c.gpr[sp_reg], sp as u64);
     let result = r.add(index);
-    c.retval = *result as u64;
-    let (mut dest, value) = dispatch(site, c, ret, &mut saved);
-    if let Some(v) = value {
-        *result = v as usize;
+    c.retval = *result;
+    let dest = route(s, c, ret, &mut v).unwrap_or_else(|| {
+        *result = c.override_value;
         #[cfg(target_arch = "aarch64")]
-        if (*site).pac {
+        if (*s).pac {
             *ret = authenticate(*ret, sp);
         }
-        dest = ih_fast_override as *const () as usize;
-    }
-    Transfer {
-        dest,
-        carrier: saved,
-    }
+        ih_fast_override as *const () as usize
+    });
+    Transfer { dest, carrier: v }
 }
 
 #[inline(always)]
-unsafe fn dispatch(
-    site: *mut Site,
-    c: &mut Context,
-    ret: *mut usize,
-    carrier: &mut u64,
-) -> (usize, Option<u64>) {
+unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Option<usize> {
     let tls = &*ih_tls_address().cast::<Tls>();
     // Publish the guard before inspecting or reserving a TLS frame. An
     // interrupt must never inspect a partially initialized reservation.
@@ -495,8 +495,8 @@ unsafe fn dispatch(
     }
     let guard = tls.guard.swap(1, AcqRel);
     let _reset = (guard == 0).then_some(&tls.guard).map(Reset);
-    if !site.is_null() && !return_stack::enter((*site).enabled.load(Acquire), guard) {
-        return ((*site).original, None);
+    if !s.is_null() && !return_stack::enter((*s).enabled.load(Acquire), guard) {
+        return Some((*s).original);
     }
     let frames = &mut *tls.frames.get();
     let entry_sp = c.sp as usize;
@@ -505,14 +505,14 @@ unsafe fn dispatch(
     while let Some((f, resume)) = frames.top(
         depth,
         entry_sp,
-        site.is_null(),
-        base.wrapping_add(depth * 8).wrapping_sub(8) == *carrier as usize,
+        s.is_null(),
+        base.wrapping_add(depth * 8).wrapping_sub(8) == *p as usize,
     ) {
         let s = &*RETURN_SITES.get_unchecked(f.site as usize).load(Acquire);
         if resume {
             c.ip = s.target as u64;
             c.sp = f.sp as u64;
-            *carrier = f.carrier as u64;
+            *p = f.carrier as u64;
             let leave = core::mem::transmute::<*mut (), Option<Callback>>(s.leave.load(Acquire));
             invoke(s, leave, c);
         }
@@ -520,54 +520,49 @@ unsafe fn dispatch(
         let _ = tls.depth.try_update(AcqRel, Acquire, release_step);
         s.active.fetch_sub(1, Release);
         if resume {
-            return (destination, None);
+            return Some(destination);
         }
         depth -= 1;
     }
-    let s = &*site;
+    let s = &*s;
     s.active.fetch_add(1, AcqRel);
     c.ip = s.target as u64;
     invoke(s, s.entry, c);
     invoke(s, s.replace, c);
     if c.overridden != 0 {
         s.active.fetch_sub(1, Release);
-        return (0, Some(c.override_value));
+        return None;
     }
     if !s.leave.load(Acquire).is_null() {
         if let Ok(d) = tls.depth.try_update(AcqRel, Acquire, reserve_step) {
             #[cfg(target_arch = "aarch64")]
             let caller = if s.pac {
-                authenticate(*ret, entry_sp)
+                authenticate(*r, entry_sp)
             } else {
-                *ret
+                *r
             };
             #[cfg(target_arch = "x86_64")]
-            let caller = *ret;
-            frames.save(d, s.index, entry_sp, caller, *carrier as usize, s.bias);
-            *carrier = (base + d * 8) as u64;
+            let caller = *r;
+            frames.save(d, s.index, entry_sp, caller, *p as usize, s.bias);
+            *p = (base + d * 8) as u64;
             #[allow(unused_mut)]
             let mut stub = s.stub;
             #[cfg(target_arch = "aarch64")]
             if s.pac {
                 stub = sign(stub, entry_sp);
             }
-            *ret = stub;
-            return (s.original, None);
+            *r = stub;
+            return Some(s.original);
         }
     }
     s.active.fetch_sub(1, Release);
-    (s.original, None)
+    Some(s.original)
 }
 
 unsafe fn invoke(s: &Site, callback: Option<Callback>, c: &mut Context) {
     if let Some(cb) = callback {
         cb(c, s.user);
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-unsafe fn patch(_: &Site, p: &patch::Patch) {
-    (*(p.at as *const core::sync::atomic::AtomicU32)).store(p.word, SeqCst);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -590,19 +585,19 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut abi::Registers) -> usi
     c.gpr[16] = *((sp - 32) as *const u64);
     c.gpr[17] = *((sp - 24) as *const u64);
     c.gpr[31] = sp as u64;
-    let (dest, value) = dispatch(
+    let dest = route(
         site,
         c,
         regs.x.as_mut_ptr().add(abi::ARM_LINK).cast(),
         &mut regs.x[abi::ARM_CARRIER],
     );
-    if let Some(v) = value {
-        regs.x[0] = v;
+    let Some(dest) = dest else {
+        regs.x[0] = c.override_value;
         if (*site).pac {
             regs.x[30] = authenticate(regs.x[30] as usize, sp) as u64;
         }
         return ih_override as *const () as usize;
-    }
+    };
     if site.is_null() {
         regs.x[30] = dest as u64;
         ih_override as *const () as usize
@@ -613,17 +608,13 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut abi::Registers) -> usi
 
 /// Exact dlpi_name filter; empty string selects the main executable.
 #[no_mangle]
-pub unsafe extern "C" fn ih_got_find(
-    module: *const c_char,
-    symbol: *const c_char,
-    out: *mut Slot,
-) -> i32 {
-    if module.is_null() || symbol.is_null() || out.is_null() {
+pub unsafe extern "C" fn ih_got_find(m: *const c_char, name: *const c_char, out: *mut Slot) -> i32 {
+    if m.is_null() || name.is_null() || out.is_null() {
         return -22;
     }
     *out = null_mut();
     #[cfg(target_os = "linux")]
-    return got::find(module, symbol, out);
+    return got::find(m, name, out);
     #[cfg(target_os = "macos")]
     return engine::got::DARWIN_FIND;
 }
@@ -644,14 +635,10 @@ pub unsafe extern "C" fn ih_got_attach(slot: Slot, opts: *const Options, out: *m
 /// Cold-plane pointer substitution for an embedding-resolved GOT/data slot.
 /// Replacement and original functions are owned by the embedding application.
 #[no_mangle]
-pub unsafe extern "C" fn ih_pointer_replace(
-    slot: Slot,
-    expected: Pointer,
-    replacement: Pointer,
-) -> i32 {
+pub unsafe extern "C" fn ih_pointer_replace(slot: Slot, from: Pointer, to: Pointer) -> i32 {
     let at = slot as usize;
     pointer_perms(at)
-        .and_then(|ro| replace(at, expected as usize, replacement as usize, ro, false))
+        .and_then(|ro| replace(at, from as usize, to as usize, ro, false))
         .unwrap_or_else(|e| e)
 }
 

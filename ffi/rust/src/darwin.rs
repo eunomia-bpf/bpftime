@@ -84,9 +84,16 @@ pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
     if apply(flags) != 0 && (fallback == flags || apply(fallback) != 0) {
         return -13;
     }
-    if let Some(mask) = abi::revert(flags, perms(addr, size).unwrap_or(0)) {
+    abi::revert(flags, perms(addr, size).unwrap_or(0)).map_or(0, |mask| {
         apply(mask);
-        return -13;
-    }
-    0
+        -13
+    })
 }
+
+pub unsafe fn single_threaded() -> bool {
+    false
+}
+pub unsafe fn mask_signals(_: &mut u64) -> Result<()> {
+    Err(-95)
+}
+pub unsafe fn restore_signals(_: u64) {}

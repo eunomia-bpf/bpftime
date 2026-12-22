@@ -71,10 +71,14 @@ fn minimum(input: &[u8], before: &[u8], pc: usize, skip: usize, live: bool) -> R
         }
         2
     } else if live {
-        if pc & 7 != 0 || x86::decode(input)?.len != 8 {
+        let len = x86::decode(input)?.len;
+        if len < 5 {
             return Err(Error::Unsupported);
         }
-        8
+        if len > 8 || (pc & 7) + len > 8 {
+            return Err(Error::Unsupported);
+        }
+        len
     } else {
         5
     })
@@ -115,6 +119,9 @@ pub fn intel(
         return Err(Error::Range);
     }
     let word = delta(base as u64, (at + 5) as u64, 32)? as u32;
+    if live && pad == 0 && len != needed {
+        return Err(Error::Unsupported);
+    }
     Ok(Patch {
         at,
         len,
@@ -274,7 +281,14 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
         let pad = if page.plan.hotpatch { 5 } else { 0 };
         let before = window(source, 0, pad)?;
         let input = window(source, pad, 32)?;
-        intel(input, before, page.target, page.plan.live, page.base, body)?
+        intel(
+            input,
+            before,
+            page.target,
+            page.plan.live && !page.plan.quiescent_live,
+            page.base,
+            body,
+        )?
     } else {
         if page.target & 3 != 0 {
             return Err(Error::Invalid);
@@ -299,4 +313,49 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
         arm64(words, page.target, page.plan.live, page.base, body)?
     };
     Ok(Some(patch))
+}
+
+fn mask_qword(orig: u64, jump: u64, shift: usize, len: usize) -> Result<u64> {
+    if len < 5 {
+        return Err(Error::Unsupported);
+    }
+    if shift > 3 || len > 8 || shift + len > 8 {
+        return Err(Error::Unsupported);
+    }
+    let mask = u64::MAX >> (8 * (8 - len));
+    Ok((orig & !(mask << (8 * shift))) | ((jump & mask) << (8 * shift)))
+}
+
+/// Replace one complete instruction without touching adjacent qword bytes.
+pub fn atomic_qword(orig: u64, shift: usize, len: usize, rel32: u32) -> Result<u64> {
+    let jump = 0x90909000000000e9 | (u64::from(rel32) << 8);
+    mask_qword(orig, jump, shift, len)
+}
+
+/// Share qword containment and restoration with the executable-memory adapter.
+pub fn qword(p: &Patch, orig: u64, restore: bool) -> Result<u64> {
+    let shift = p.at & 7;
+    if !restore {
+        return atomic_qword(orig, shift, p.len, p.word);
+    }
+    let saved = p.saved[..8].try_into().map_err(|_| Error::Invalid)?;
+    mask_qword(orig, u64::from_le_bytes(saved), shift, p.len)
+}
+
+/// Bytes for quiescent publication or exact restoration; live x86 uses atomic_qword.
+pub fn replacement(p: &Patch, restore: bool, arm: bool) -> [u8; 32] {
+    if restore {
+        return p.saved;
+    }
+    let mut bytes = [0x90; 32];
+    let off = if arm { 0 } else { 1 };
+    let word = p.word.to_le_bytes();
+    if !arm {
+        bytes[0] = 0xe9;
+    }
+    bytes[off] = word[0];
+    bytes[off + 1] = word[1];
+    bytes[off + 2] = word[2];
+    bytes[off + 3] = word[3];
+    bytes
 }

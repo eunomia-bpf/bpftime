@@ -31,11 +31,13 @@ for link in so a; do
   echo "Testing $arch .$link"
   run_case leave tests/leave.c
   run_case fast tests/fast.c
+  run_case capacity tests/capacity.c
   run_case integration tests/integration.c tests/fixture.S
   run_case negative_security tests/negative_security.c tests/fixture.S
   run_case got tests/got.c tests/got_call.S
   if [ "$arch" = native ]; then
     run_case hotpatch tests/hotpatch.c tests/hotpatch.S
+    run_case live tests/live.c
   fi
 done
 "$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -DLATE_LOAD tests/leave.c -pthread -ldl -o target/late

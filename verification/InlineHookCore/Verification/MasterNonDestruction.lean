@@ -12,7 +12,7 @@ open Aeneas.Std hiding namespace core alloc
 open RustM
 
 theorem duplicate_refused (r : registry.Registry) (t g k : Usize) (e : registry.Entry)
-    (bound : k.val < 64) (occupied : Array.index_usize r.slots k = ok e)
+    (bound : k.val < 1024) (occupied : Array.index_usize r.slots k = ok e)
     (conflict : registry.conflicts e t g = ok true) (idx id : Usize) :
     registry.Registry.plan r t g ≠ ok (.Ok (idx,id)) := by
   intro success
@@ -98,9 +98,64 @@ theorem shadow_gate {sys : SystemAssumptions} {h cb} (check : Allowed sys h cb) 
 
 theorem window_bound {h : Hook} (build : Built h) : h.window.len ≤ 32 := by
   cases build with
-  | intel _ _ _ _ _ _ _ emit _ len => rw [len]; exact (intel_backup _ _ _ _ _ _ _ _ emit).1
+  | intel _ _ _ _ _ _ _ emit _ len _ _ => rw [len]; exact (intel_backup _ _ _ _ _ _ _ _ emit).1
   | arm _ _ _ _ _ _ emit _ len => rw [len,(arm_backup _ _ _ _ _ _ _ emit).1]; decide
   | slot _ _ len => rw [len]; decide
+
+-- Linux non-atomic single-threaded live publication combines runtime checks
+-- (Threads == 1 and all maskable signals blocked) with explicit caller
+-- obligations excluding foreign CLONE_VM executors and already-suspended
+-- signal/fiber continuations inside the patch window.
+def LiveSafe (sys : SystemAssumptions) (h : Hook) :=
+  h.arm = false → h.got = 0#usize → h.plan.live = true → h.quiescentLive = true →
+    h.singleThread = true ∧ h.signalsMasked = true ∧
+    sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h
+
+theorem live_safe {sys : SystemAssumptions} {h : Hook} (build : Built h)
+    (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h) :
+    LiveSafe sys h := by
+  intro intel text live quiet
+  cases build with
+  | intel input pad body out p arch got emit atPC len checked padding =>
+    have accepted := (live_quiescence _ _ _).mp (checked quiet)
+    simp [live] at accepted
+    exact ⟨accepted.1, accepted.2, quietCaller quiet⟩
+  | arm _ _ _ _ arch _ _ _ _ => simp_all
+  | slot nonzero _ _ => exact False.elim (nonzero text)
+
+-- The actual emitted atomic window contains one decoded instruction and fits
+-- a qword. Its containing store preserves every neighboring byte.
+def AtomicSafe (h : Hook) :=
+  h.arm = false → h.got = 0#usize → h.plan.live = true →
+  h.plan.hotpatch = false → h.quiescentLive = false →
+  ∃ atPC : Usize, h.window.start.toNat = atPC.val ∧
+  5 ≤ h.window.len ∧ h.window.len ≤ 8 ∧
+  (atPC &&& 7#usize).val + h.window.len ≤ 8 ∧
+  (∃ src skip input i, patch.landing src = ok (.Ok skip) ∧
+    window src skip 28#usize = ok (.Ok input) ∧ x86.decode input = ok (.Ok i) ∧
+    i.len.val = h.window.len) ∧
+  ∀ (orig out : U64) (rel : U32) (shift len : Usize),
+    shift = atPC &&& 7#usize → len.val = h.window.len →
+    patch.atomic_qword orig shift len rel = ok (.Ok out) →
+    ∀ j : Nat, j < 8 → j < shift.val ∨ shift.val + len.val ≤ j →
+      out.bv.extractLsb' (8*j) 8 = orig.bv.extractLsb' (8*j) 8
+
+theorem atomic_safe {h : Hook} (build : Built h) : AtomicSafe h := by
+  intro intel text live hot quiet
+  cases build with
+  | intel src pad body out p arch got emit atPC len checked padding =>
+    have empty : pad.length = 0 := by simpa [hot] using padding
+    have plan : patch.intel src pad h.target true h.code body = ok (.Ok p,out) := by
+      simpa [live,quiet] using emit
+    obtain ⟨skip,input,i,landing,bytes,decoded,_,size,lo,hi,fit⟩ :=
+      (intel_summary _ _ _ _ _ _ _ _ plan).2 rfl empty
+    refine ⟨p.at,atPC,by simpa [len] using lo,by simpa [len] using hi,?_,?_,?_⟩
+    · simpa [len] using fit
+    · exact ⟨src,skip,input,i,landing,bytes,decoded,by simp [len,size]⟩
+    · intro orig result rel shift length _ _ written j bound outside
+      exact AtomicQword.atomic_untouched_byte orig result rel shift length written j bound outside
+  | arm _ _ _ _ arch _ _ _ _ => simp_all
+  | slot nonzero _ _ => exact False.elim (nonzero text)
 
 -- Locate the actual write and last maintenance instruction in the
 -- execution log, allowing an arbitrary prefix and suffix.
@@ -147,17 +202,17 @@ def Installed (sys : SystemAssumptions) (s u : World) (h : Hook) (cb : Nat) (res
   (sys.shadow h.id.val → cb = 0) ∧ Permissions h false ∧
   Maintenance u.log h .code h.code.val h.page h.code.val ∧
   (h.got = 0#usize → Maintenance u.log h .text h.window.start.toNat h.window.len h.window.bytes.toNat) ∧
-  h.idx.val < 64 ∧ h.id.val = s.reg.epoch.val+1 ∧
-  (∀ (k : Usize) e, k.val < 64 → Array.index_usize s.reg.slots k = ok e →
+  h.idx.val < 1024 ∧ h.id.val = s.reg.epoch.val+1 ∧
+  (∀ (k : Usize) e, k.val < 1024 → Array.index_usize s.reg.slots k = ok e →
     registry.conflicts e h.target h.got = ok false) ∧
   (∃ i : Usize, u.reg.slots.val = s.reg.slots.val.set i.val ⟨h.ptr,h.target,h.got,h.id⟩) ∧
-  current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val
+  current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val ∧ LiveSafe sys h ∧ AtomicSafe h
 
 def SavedLink (pc : Usize) (q : Saved pc) :=
-  q.n.val < 23 ∧ q.d.val = q.n.val + 1 ∧
+  q.n.val < 22 ∧ q.d.val = q.n.val + 1 ∧
   return_stack.release_step q.d = ok (.Some q.n) ∧
   q.after.saving = q.before.saving ∧
-  200 + q.n.val < return_stack.SAVE_GUARD.val ∧ 408 + 8*q.n.val + 8 ≤ return_stack.TLS_SIZE.val ∧
+  192 + 2*q.n.val < return_stack.SAVE_GUARD.val ∧ 416 + 8*q.n.val + 8 ≤ return_stack.TLS_SIZE.val ∧
   ∀ now, ∃ stored,
     q.after.top q.d now true true = ok (.Some (⟨q.site,q.sp,stored,q.carrier⟩,true)) ∧
     core.num.Usize.wrapping_add stored q.bias = ok pc
@@ -259,11 +314,11 @@ theorem safe_step {sys xs s a u} (run : Trace sys xs s) (op : Step sys s a u) :
   have visible := switch_visibility (Trace.next run op)
   have cache := (trace_to_graph (Trace.next run op)).2.2.2.2.2
   cases op with
-  | attach h cb restored r free ptr plan build check slot reserve backup =>
+  | attach h cb restored r free ptr plan build check quietCaller slot reserve backup =>
     obtain ⟨idx,id,unique⟩ := plan_sound _ _ _ _ _ slot
     obtain ⟨site,metadata,_⟩ := next.2.1 h rfl
     refine ⟨footprint _ _ _,backup,window_bound build,plan_allowed _ _ _ _ _ plan,?_,
-      shadow_gate check,permissions _ _,?_,?_,idx,id,unique,reserve_update _ _ _ _ _ _ reserve,site,metadata⟩
+      shadow_gate check,permissions _ _,?_,?_,idx,id,unique,reserve_update _ _ _ _ _ _ reserve,site,metadata,live_safe build quietCaller,atomic_safe build⟩
     · cases restored <;> simp [lifecycle.published]
     · apply maintenance cache _ _ _ _ _
         (s.log ++ [⟨0,.write,.metadata,h.target.val⟩,⟨0,.stlr,.leave,cb⟩,⟨0,.stlr,.active,0⟩])

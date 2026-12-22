@@ -763,3 +763,24 @@ theorem straight_steps (src : Slice U8) (pc dst : U64) (b e : x86.Block)
     rw [eq,same,source_ip] at h
     rw [← same,← eq] at h
     exact h
+
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM
+
+-- The actual emitted live patch covers one instruction, so no later
+-- instruction boundary can lie inside its modified byte interval.
+theorem live_instruction_nonoverlap (src pad body out : Slice U8) (target base : Usize)
+    (p : patch.Patch) (empty : pad.length = 0)
+    (plan : patch.intel src pad target true base body = ok (.Ok p,out)) :
+    ∃ skip input i, patch.landing src = ok (.Ok skip) ∧
+      window src skip 28#usize = ok (.Ok input) ∧ x86.decode input = ok (.Ok i) ∧
+      p.len = i.len ∧ 5 ≤ p.len.val ∧ p.len.val ≤ 8 ∧
+      (p.at &&& 7#usize).val + p.len.val ≤ 8 ∧
+      ∀ next : Nat, next = 0 ∨ i.len.val ≤ next → next < p.len.val → next = 0 := by
+  obtain ⟨skip,input,i,landing,bytes,decoded,_,size,lo,hi,fit⟩ :=
+    (intel_summary _ _ _ _ _ _ _ _ plan).2 rfl empty
+  refine ⟨skip,input,i,landing,bytes,decoded,size,lo,hi,fit,?_⟩
+  intro next boundary inside
+  rw [size] at inside
+  omega

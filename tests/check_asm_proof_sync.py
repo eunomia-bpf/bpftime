@@ -81,7 +81,7 @@ for i, reg in enumerate(registers):
     assert f'{kind}("{reg}") a[{i}]' in block
 if not arm:
     assert block.count('lateout("rcx") _') == block.count('lateout("r11") _') == 1
-    assert source.read_text().count("+223]") == 3
+    assert source.read_text().count("+236]") == 3
 
 darwin()
 if sys.platform == "darwin":
@@ -95,7 +95,7 @@ lib = root / "target" / target / "release/libinline_hook.so"
 headers = subprocess.check_output(["readelf", "-lW", lib], text=True)
 memsz, = [int(line.split()[5], 16) for line in headers.splitlines()
           if line.lstrip().startswith("TLS ")]
-if memsz > tls_budget:
+if memsz != tls:
     sys.exit(f"{arch} PT_TLS p_memsz {memsz} exceeds {tls_budget} bytes")
 print(arch, "PT_TLS p_memsz", memsz)
 
@@ -150,7 +150,7 @@ required = ([
     (40, "R_AARCH64_JUMP26", "ih_entry + 0"),
     (228, "R_AARCH64_CALL26", "ih_dispatch + 0"),
     *((n, "R_AARCH64_CALL26", "ih_bridge + 0") for n in (452, 544, 620, 688)),
-    (728, "R_AARCH64_CALL26", "ih_dispatch_fast + 0"),
+    (732, "R_AARCH64_CALL26", "ih_dispatch_fast + 0"),
 ] if arm else [
     (12, "R_X86_64_GOTTPOFF", "ih_tls - 4"),
     (40, "R_X86_64_PLT32", "ih_entry - 4"),
@@ -159,9 +159,9 @@ required = ([
     (192, "R_X86_64_PLT32", "ih_dispatch - 4"),
     (202, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
     *((n, "R_X86_64_PLT32", "ih_bridge - 4") for n in (370, 482, 536, 587)),
-    (608, "R_X86_64_PLT32", "ih_dispatch_fast - 4"),
-    (628, "R_X86_64_GOTPCREL", "__libunwind_Unwind_RaiseException - 4"),
-    (640, "R_X86_64_GOTPCREL", "_Unwind_RaiseException - 4"),
+    (611, "R_X86_64_PLT32", "ih_dispatch_fast - 4"),
+    (631, "R_X86_64_GOTPCREL", "__libunwind_Unwind_RaiseException - 4"),
+    (643, "R_X86_64_GOTPCREL", "_Unwind_RaiseException - 4"),
 ])
 if fixups != required:
     sys.exit(f"unexpected symbolic references: {fixups}")
@@ -189,7 +189,7 @@ for block in unwind.split("\n\n"):
 sp, ra, carrier = (31, 30, 28) if arm else (7, 16, 15)
 assert len(frames) == len(names)
 assert not re.search(rf"DW_CFA_undefined: r{ra}\b", unwind)
-assert f"def unwindRow : List Nat := [{sp}, 0, {ra}, {carrier}, 0, 208, 4]" in proof.read_text()
+assert f"def unwindRow : List Nat := [{sp}, 0, {ra}, {carrier}, 0, 224, 4]" in proof.read_text()
 for name, start, end in zip(names, addresses, addresses[1:]):
     limit, ref, block = frames[start]
     assert limit == end
@@ -198,12 +198,12 @@ for name, start, end in zip(names, addresses, addresses[1:]):
         assert ("S" in cies[ref]) != ordinary
         if ordinary:
             assert limit == start + 4 == addresses[names.index(name[6:])]
-            assert "def ordinaryRow : List Nat := [7, 0, 16, 15, 0, 208, 0]" in proof.read_text()
+            assert "def ordinaryRow : List Nat := [7, 0, 16, 15, 0, 224, 0]" in proof.read_text()
         else:
             assert limit > start + 4
         row = block.split("DW_CFA_advance_loc")[0]
         assert re.search(rf"DW_CFA_def_cfa: r{sp} .*ofs 0\b", row), row
-        for reg, disp in [(ra, 0), (carrier, 208)]:
+        for reg, disp in [(ra, 0), (carrier, 224)]:
             assert re.search(rf"DW_CFA_expression: r{reg} .*DW_OP_breg{carrier} .*: {disp}\)", row), row
         advance = re.search(r"DW_CFA_advance_loc: (\d+)", block)
         assert (not advance) if ordinary else (advance and int(advance[1]) > 4)

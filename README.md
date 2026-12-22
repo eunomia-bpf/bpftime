@@ -170,8 +170,8 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 
 ## Core Features & Primitives
 
-- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`128/128` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
-- **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 23 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
+- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`140/140` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
+- **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 22 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
 - **Three ABI Speed Tiers**:
   - `Full` *(default)*: Saves the documented register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
   - `IH_FAST_ABI`: Saves standard SysV / AAPCS64 integer + FP/SIMD argument/result registers (`XMM0–7`/`XMM0–1` or `Q0–7`/`Q0–3`); callbacks may use SIMD freely.
@@ -183,11 +183,11 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 | Primitive | When to Use | Key Constraint |
 | :--- | :--- | :--- |
 | `ih_attach` + `IH_QUIESCENT` | Target pages are idle during attach/reclaim | Target pages briefly transition `RX → RW → RX` (strict W^X) |
-| `ih_attach` + `IH_LIVE` | Other threads may actively call the target | Requires architecture atomic patch window (or x86 `IH_HOTPATCH` 5B pre-entry pad); temporary `RWX` on target page |
+| `ih_attach` + `IH_LIVE` | Other threads may actively call the target | Requires an atomic patch window, x86 `IH_HOTPATCH` pad, or Linux x86 single-threaded signal-masked publication; temporary `RWX` on target page |
 | `ih_got_find` + `ih_got_attach` | Observe one module's calls with zero code patching | Requires eager binding (`-z now`) and `IH_LIVE`; entry/override work with x86 CET shadow stacks |
 | `ih_pointer_replace` | Direct ABI-compatible replacement with near-zero overhead | Swaps a resolved GOT/data slot atomically; no generic callback dispatch or trampoline |
 
-Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while retaining mappings (`ih_enable` reactivates); `ih_set_leave(site, cb)` dynamically toggles return probes; call `ih_reclaim_quiescent` only after draining all active/pending executions. Capacity is 64 retained sites and 23 pending returns per thread (592 bytes of TLS). Deeper calls run without a new return callback.
+Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while retaining mappings (`ih_enable` reactivates); `ih_set_leave(site, cb)` dynamically toggles return probes; call `ih_reclaim_quiescent` only after draining all active/pending executions. Capacity is 1024 retained sites and 22 pending returns per thread (592 bytes of TLS). Deeper calls run without a new return callback.
 
 ---
 
@@ -205,7 +205,7 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 |  - Return-stack reservation, generation & lifecycle state rules   |
 |             │  hax / Aeneas extraction (CI diff-checked)          |
 |             ▼                                                     |
-|  Lean 4 Proofs (128/128 extracted fns, 0 sorry, 3 standard axioms)  |
+|  Lean 4 Proofs (140/140 extracted fns, 0 sorry, 3 standard axioms)  |
 +-------------------------------------------------------------------+
                                │
                                ▼
@@ -222,10 +222,10 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 | Safety Property | Verification / Enforcement | Scope & Boundary |
 | :--- | :--- | :--- |
 | **Instruction Decoding & Relocation** | Lean 4 proofs + `3,731,090` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
-| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `649` x86-64 bytes and `186` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text and TLS checked on both platforms |
+| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `652` x86-64 bytes and `187` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text and TLS checked on both platforms |
 | **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
 | **Concurrency, Signals & Reclaim** | Lean 4 linearized trace, graph and pinning proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
-| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,495` production SLOC (`60.66%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
+| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,625` production SLOC (`61.96%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
 
 ---
 

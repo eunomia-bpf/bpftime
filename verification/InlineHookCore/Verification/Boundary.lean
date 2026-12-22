@@ -30,8 +30,8 @@ theorem no_reentry (state guard : Usize) :
   simp [return_stack.enter]
   split <;> simp_all
 
-theorem save_bounds (f g : return_stack.Frames) (i : Usize) (site : U8) (sp pc carrier bias : Usize)
-    (h : f.save i site sp pc carrier bias = ok (true,g)) : i.val < 23 ∧ g.saving = f.saving := by
+theorem save_bounds (f g : return_stack.Frames) (i : Usize) (site : U16) (sp pc carrier bias : Usize)
+    (h : f.save i site sp pc carrier bias = ok (true,g)) : i.val < 22 ∧ g.saving = f.saving := by
   unfold return_stack.Frames.save at h
   split at h
   · simp at h
@@ -46,7 +46,7 @@ theorem save_bounds (f g : return_stack.Frames) (i : Usize) (site : U8) (sp pc c
 theorem top_bounds (f : return_stack.Frames) (depth sp : Usize) (ret owner : Bool)
     (r : return_stack.Record) (resume : Bool)
     (h : f.top depth sp ret owner = ok (.Some (r,resume))) :
-    depth ≠ 0#usize ∧ depth.val ≤ 23 := by
+    depth ≠ 0#usize ∧ depth.val ≤ 22 := by
   unfold return_stack.Frames.top at h
   split at h
   · simp at h
@@ -54,13 +54,13 @@ theorem top_bounds (f : return_stack.Frames) (depth sp : Usize) (ret owner : Boo
   · simp at h
   simp_all [return_stack.CAPACITY]
 
-theorem cfi_layout (i : Nat) (hi : i < 23) (pc : BitVec 64) :
-    return_stack.SAVE_GUARD.val = 223 ∧ return_stack.PREVIOUS.val = 208 ∧
+theorem cfi_layout (i : Nat) (hi : i < 22) (pc : BitVec 64) :
+    return_stack.SAVE_GUARD.val = 236 ∧ return_stack.PREVIOUS.val = 224 ∧
     return_stack.TLS_SIZE.val = 592 ∧ abi.RETURN_PC.val = 4 ∧
-    X86Dispatcher.unwindRow = [7,0,16,15,0,208,4] ∧
-    AArch64Dispatcher.unwindRow = [31,0,30,28,0,208,4] ∧
-    16 + 8*i + 8 ≤ 200 ∧ 200+i < 223 ∧ 16+8*i+208 = 224+8*i ∧
-    224+8*i+8 ≤ 408 ∧ 408+8*i+8 ≤ 592 ∧ pc - 1 + 1 = pc := by
+    X86Dispatcher.unwindRow = [7,0,16,15,0,224,4] ∧
+    AArch64Dispatcher.unwindRow = [31,0,30,28,0,224,4] ∧
+    16 + 8*i + 8 ≤ 192 ∧ 192+2*i < 236 ∧ 16+8*i+224 = 240+8*i ∧
+    240+8*i+8 ≤ 416 ∧ 416+8*i+8 ≤ 592 ∧ pc - 1 + 1 = pc := by
   simp [return_stack.SAVE_GUARD,return_stack.PREVIOUS,return_stack.TLS_SIZE,
     abi.RETURN_PC,X86Dispatcher.unwindRow,AArch64Dispatcher.unwindRow]
   omega
@@ -140,6 +140,18 @@ theorem mapping_exact (p hint : Usize) (h : abi.accepted_address p hint true = o
     p ≠ 0#usize ∧ p = hint := by
   simp [abi.accepted_address] at h
   split at h <;> simp_all
+
+theorem signal_contract (set old : Usize) :
+    abi.INTEL_SIGPROCMASK.val = 14 ∧ abi.ARM_SIGPROCMASK.val = 135 ∧
+    abi.SIG_BLOCK.val = 0 ∧ abi.SIG_SETMASK.val = 2 ∧ abi.SIGSET_SIZE.val = 8 ∧
+    abi.ALL_SIGNALS.val = 18446744073709551615 ∧
+    abi.signal_args abi.SIG_BLOCK set old =
+      ok (Array.make 6#usize [0#usize,set,old,8#usize,0#usize,0#usize]) ∧
+    abi.signal_args abi.SIG_SETMASK set 0#usize =
+      ok (Array.make 6#usize [2#usize,set,0#usize,8#usize,0#usize,0#usize]) := by
+  simp [abi.INTEL_SIGPROCMASK,abi.ARM_SIGPROCMASK,abi.SIG_BLOCK,abi.SIG_SETMASK,
+    abi.SIGSET_SIZE,abi.ALL_SIGNALS,core.num.U64.MAX,abi.signal_args]
+  decide +kernel
 
 theorem map_private : abi.map_flags true = ok 1048610#usize ∧ abi.map_flags false = ok 34#usize := by
   simp [abi.map_flags]
@@ -313,7 +325,7 @@ open RustM
 
 theorem cfi_bias (offset : Usize) (pc : BitVec 64) :
     return_stack.bias offset = ok (if offset = 0#usize then 0#usize else 1#usize) ∧
-    X86Dispatcher.ordinaryRow = [7,0,16,15,0,208,0] ∧
+    X86Dispatcher.ordinaryRow = [7,0,16,15,0,224,0] ∧
     pc - (if offset = 0#usize then 0 else 1) + (if offset = 0#usize then 0 else 1) = pc := by
   unfold return_stack.bias
   split_ifs <;> simp [X86Dispatcher.ordinaryRow]
@@ -331,4 +343,30 @@ theorem loader_first (hs : Slice elf.Phdr) (base : Usize) (slot : U64) (p : elf.
   simp [elf.loaded_slot_loop.body,core.slice.Slice.len,rust_primitives.slice.slice_length,
     nonempty,got.PHDR_LIMIT,first,readable,lift]
 
+end inline_hook_core
+
+namespace inline_hook_core
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM
+
+theorem fast_gpr_indices : abi.fast_gpr false = ok (6#usize,7#usize) ∧
+    abi.fast_gpr true = ok (29#usize,31#usize) := ⟨rfl,rfl⟩
+end inline_hook_core
+
+namespace inline_hook_core
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM
+
+theorem signal_architecture : abi.sigprocmask false = ok 14#usize ∧
+    abi.sigprocmask true = ok 135#usize := by
+  simp [abi.sigprocmask,abi.INTEL_SIGPROCMASK,abi.ARM_SIGPROCMASK]
+
+theorem replacement_restores (p : patch.Patch) (arm : Bool) :
+    patch.replacement p true arm = ok p.saved := by simp [patch.replacement]
+
+theorem qword_publication (p : patch.Patch) (orig : U64) :
+    patch.qword p orig false = patch.atomic_qword orig (p.at &&& 7#usize) p.len p.word := by
+  simp [patch.qword,lift]
 end inline_hook_core

@@ -218,7 +218,7 @@ theorem live_target (ok : FetchOrder g) {old branch r stale code f : E}
   · exact .inr ⟨val,h.2⟩
 
 open Interleaving
-theorem nested {t u : Thread} (trace : AsyncSignal t u) (i j : Nat) (a : i < j) (b : j < 23) :
+theorem nested {t u : Thread} (trace : AsyncSignal t u) (i j : Nat) (a : i < j) (b : j < 22) :
     protects t u ∧ 16 + 9*i + 9 ≤ 16 + 9*j ∧ 16 + 9*j + 9 ≤ 223 := by
   exact ⟨signal_safe trace,by omega,by omega⟩
 
@@ -471,6 +471,9 @@ structure Hook where
   flags : U64
   arm : Bool
   plan : lifecycle.Plan
+  quiescentLive : Bool := false
+  singleThread : Bool := false
+  signalsMasked : Bool := false
   window : PatchWindow
   code : Usize
   page : Nat
@@ -480,8 +483,11 @@ structure Hook where
 -- the pre-existing host address space.
 inductive Built (h : Hook) : Prop
   | intel (input pad body out p) (arch : h.arm = false) (text : h.got = 0#usize)
-      (emit : patch.intel input pad h.target h.plan.live h.code body =
+      (emit : patch.intel input pad h.target (h.plan.live && !h.quiescentLive) h.code body =
         ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
+      (quiet : h.quiescentLive = true →
+        lifecycle.live_quiescent h.plan.live h.singleThread h.signalsMasked = ok true)
+      (padding : pad.length = if h.plan.hotpatch then 5 else 0)
   | arm (words body out p) (arch : h.arm = true) (text : h.got = 0#usize)
       (emit : patch.arm64 words h.target h.plan.live h.code body =
         ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
@@ -501,6 +507,12 @@ structure SystemAssumptions where
   abi : ∀ t cb m, permitted t cb → callback t cb m = m
   quiet : Nat → Prop
   outsideCount : Nat → Nat
+  -- Caller obligations for Linux non-atomic single-threaded live publication:
+  -- no foreign task (e.g. CLONE_VM without CLONE_THREAD) executes in the
+  -- address space during publication, and no already-suspended signal or
+  -- userspace fiber/coroutine context holds a saved PC inside the patch window.
+  noForeignExecutor : Hook → Prop
+  noSuspendedPatchPC : Hook → Prop
   caller : ∀ id, quiet id → outsideCount id = 0
 
 def Allowed (sys : SystemAssumptions) (h : Hook) (cb : Nat) :=
@@ -512,7 +524,7 @@ structure Saved (pc : Usize) where
   d : Usize
   before : return_stack.Frames
   after : return_stack.Frames
-  site : U8
+  site : U16
   sp : Usize
   carrier : Usize
   bias : Usize
@@ -572,6 +584,7 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
       (free : s.live = none) (ptr : h.ptr ≠ 0#usize)
       (plan : lifecycle.plan h.target h.flags (decide (h.got ≠ 0#usize)) h.arm = ok (.Ok h.plan))
       (build : Built h) (check : Allowed sys h cb)
+      (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h)
       (slot : s.reg.plan h.target h.got = ok (.Ok (h.idx,h.id)))
       (reserve : s.reg.reserve h.ptr h.target h.got = ok (.Ok h.id,r))
       (backup : Isa.read s.mem h.window.start h.window.len = h.window.saved) :
@@ -615,7 +628,7 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
         {s.emit [⟨p.tid,.ldar,.leave,0⟩,⟨p.tid,.rmw,.depth p.tid,q.d.val⟩,
           ⟨p.tid,.stlr,.guard p.tid,0⟩] with pins := xs ++ {p with slot := some q}::ys}
   | overflow (p : Ticket) (n : Usize) (held : p ∈ s.pins)
-      (depth : n.val = current s.log (.depth p.tid)) (full : 23 ≤ n.val) :
+      (depth : n.val = current s.log (.depth p.tid)) (full : 22 ≤ n.val) :
       Step sys s (.overflow n) (s.emit [⟨p.tid,.ldar,.depth p.tid,0⟩])
   | finish (p : Ticket) (xs ys : List Ticket) (held : s.pins = xs ++ p::ys)
       (entry : p.slot = none) :

@@ -34,6 +34,7 @@ pub unsafe fn syscall(n: usize, a: [usize; 6]) -> isize {
 }
 
 const NR: [usize; 6] = if ARM { abi::ARM_NR } else { abi::INTEL_NR };
+const SIGPROCMASK: usize = abi::sigprocmask(ARM);
 
 pub unsafe fn map(addr: usize, size: usize, fixed: bool) -> Result<usize> {
     let flags = abi::map_flags(fixed);
@@ -110,16 +111,12 @@ pub unsafe fn flush(start: usize, end: usize) {
     let ctr: usize;
     asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
     let (dline, iline) = abi::cache_lines(ctr);
-    let mut p = start & !(dline - 1);
-    while p < end {
+    for p in (start & !(dline - 1)..end).step_by(dline) {
         asm!("dc cvau, {}", in(reg) p, options(nostack));
-        p += dline;
     }
     asm!("dsb ish", options(nostack));
-    p = start & !(iline - 1);
-    while p < end {
+    for p in (start & !(iline - 1)..end).step_by(iline) {
         asm!("ic ivau, {}", in(reg) p, options(nostack));
-        p += iline;
     }
     asm!("dsb ish", "isb", options(nostack));
 }
@@ -137,4 +134,21 @@ pub unsafe fn page_size() -> Result<usize> {
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn pac() -> Result<bool> {
     Ok(aux_value(16)? & (1 << 30) != 0)
+}
+
+pub unsafe fn single_threaded() -> bool {
+    let mut buf = [0u8; 8192];
+    read_proc(c"/proc/self/status", buf.as_mut_ptr(), buf.len(), true)
+        .is_ok_and(|n| buf.get(..n).is_some_and(maps::single_threaded))
+}
+
+pub unsafe fn mask_signals(old: &mut u64) -> Result<()> {
+    let all = &abi::ALL_SIGNALS as *const u64 as usize;
+    let args = abi::signal_args(abi::SIG_BLOCK, all, old as *mut u64 as usize);
+    super::checked(syscall(SIGPROCMASK, args) as i32)
+}
+
+pub unsafe fn restore_signals(old: u64) {
+    let args = abi::signal_args(abi::SIG_SETMASK, &old as *const u64 as usize, 0);
+    syscall(SIGPROCMASK, args);
 }

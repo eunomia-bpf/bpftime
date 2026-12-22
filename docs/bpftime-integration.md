@@ -74,8 +74,10 @@ other uses of a handle during reclamation. A reclaimed handle is invalid.
 `ih_enable` and `ih_detach` can race with callers; they do not wait for callbacks.
 
 Use the default register contract for a complete snapshot. With either fast flag,
-only the entry argument registers, result, IP and SP have portable values. Return
-callbacks receive the result, IP and entry SP. The flags and GPR arrays are zero.
+the entry argument registers, result, IP and SP have portable values. Both modes
+also expose the live frame pointer in `gpr[6]` (x86) or `gpr[29]` (arm64), and
+live SP in `gpr[7]` or `gpr[31]`. Return callbacks retain the original entry SP
+in the separate `sp` field. Other GPR slots and flags remain zero.
 See [calling conventions](../README.md#calling-conventions) for restrictions.
 
 Convert the full callback snapshot into bpftime's existing `pt_regs` rather than
@@ -106,7 +108,7 @@ Restore the previous helper binding when the callback returns. Do not store this
 scratch on the shared function entry. Use the existing callback-depth scope for
 BPF helper state. The backend independently suppresses callback-induced reentry,
 including signals arriving while a callback runs. Suppressed calls execute the
-original and do not acquire a return frame. At depth 23, additional return probes
+original and do not acquire a return frame. At depth 22, additional return probes
 are skipped; their original calls still run. An override skips both the original
 function and that invocation's return callback. Return callbacks observe values;
 return-value replacement is currently an entry/replace operation only.
@@ -123,16 +125,20 @@ The x86 relocator rejects LOCK (including valid atomic updates), repeated
 prefix groups, a prefix after REX, indirect calls, and instructions longer
 than 15 bytes. A longer window remains valid when each instruction fits.
 
-Live x86 patching preserves ENDBR, then requires an eight-byte-aligned patch
-address whose first instruction is exactly eight bytes. A single AtomicU64 store
-replaces that complete instruction with E9 rel32 plus NOP padding. Alignment also
-prevents crossing a cache line. Several short instructions totaling eight bytes
-are rejected: a thread could already be executing an interior instruction.
+Live x86 patching preserves ENDBR, then accepts a supported first instruction
+of five through eight bytes when `(pc & 7) + len <= 8`. One aligned AtomicU64
+store replaces that complete instruction with E9 rel32 and NOP padding, preserving
+all neighboring bytes. Several short instructions cannot use this atomic path:
+a thread could already be executing an interior instruction. Linux additionally
+accepts such windows when `/proc/self/status` reports exactly one thread: mask
+all maskable signals, recheck the thread count, publish, then restore the previous
+signal mask on every outcome. Other multithreaded prologues fail with `-95`.
+Darwin conservatively retains the atomic-window requirement.
 Live arm64 preserves BTI/PACIASP, then accepts only a NOP or direct B; one aligned
 AtomicU32 store installs B rel26, followed by data/instruction cache maintenance.
 These restricted original instruction classes support concurrent replacement.
 Incoming branches into an instruction's interior are outside the function-entry
-contract. Other prologues require the quiescent mode. Attach/reclaim cold calls
+contract. Other prologues require the quiescent mode or the Linux x86 single-threaded path. Attach/reclaim cold calls
 remain serialized; the library sends no signals and suspends no threads.
 
 Detach retains executable code and callback state. Even zero active callbacks
@@ -154,7 +160,7 @@ The backend has no PID cache or shared-memory owner to reset. It makes no
 PID query on a hit. Keep the host descriptor table stable during cold
 operations. A procfs open that obtains a descriptor below three closes it
 immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. Initial-exec TLS uses 592 bytes
+or change threads/stacks from a callback. For x86-64 `IH_LIVE`, aligned 5–8 byte single-instruction windows commit with one hardware-atomic qword store and carry no quiescence obligation. On Linux, shorter or unaligned prologues fall back to signal-masked single-threaded patching (`Threads: 1`) under the explicit caller obligation that no foreign `CLONE_VM` task executes in the address space during publication and no already-suspended signal or userspace fiber context holds a saved PC inside the patch window. Initial-exec TLS uses 592 bytes
 per thread on both architectures. Late `dlopen` succeeds with glibc's
 default surplus after a 1,000-byte initial-exec TLS fixture loads in the
 integration tests. Other libraries can exhaust the remaining space.
@@ -196,7 +202,7 @@ and restoration. Only ELF64 little-endian RELA JUMP_SLOT and GLOB_DAT
 entries are searched. The first matching name wins without symbol version
 selection. `ih_got_attach` accepts `IH_LIVE` and installs the same callback
 bundle through a caller-owned slot. Other call paths are unaffected.
-The 64-site registry is shared with inline hooks. Before reclaiming a thunk, exclude
+The 1024-site registry is shared with inline hooks. Before reclaiming a thunk, exclude
 all readers that could still use a previously loaded slot pointer. A non-null error handle must be retained.
 
 The [verification notes](verification.md) describe the precise scope of

@@ -15,11 +15,11 @@ func ih_tls_address
   .cfi_endproc
 // Return PC is four bytes inside the FDE, so PC-1 selects this row.
 // Signal CFI distinguishes this zero-sized frame from its caller during
-// phase two. The carrier points at PC-1 and its predecessor is 208 bytes later.
+// phase two. The carrier points at PC-1 and its predecessor is 224 bytes later.
 .macro caller
   .cfi_def_cfa sp,0
   .cfi_escape 0x10,30,2,0x8c,0
-  .cfi_escape 0x10,28,3,0x8c,0xd0,0x01
+  .cfi_escape 0x10,28,3,0x8c,0xe0,0x01
 .endm
 func ih_return
   .cfi_signal_frame
@@ -111,13 +111,13 @@ func ih_fast_override
   .cfi_endproc
 
 .macro spill op,leave,vec
-  pairs \op,x,0,8,0,1,2,3,4,5,6,7
+  pairs \op,x,64*\leave*\vec,8,0,1,2,3,4,5,6,7
   .if !\leave
     \op x8,x30,[sp,#64]
   .endif
   .if \vec
-    \op q0,q1,[sp,#80-16*\leave]
-    \op q2,q3,[sp,#112-16*\leave]
+    \op q0,q1,[sp,#80*(1-\leave)]
+    \op q2,q3,[sp,#112-80*\leave]
     .if !\leave
       \op q4,q5,[sp,#144]
       \op q6,q7,[sp,#176]
@@ -140,7 +140,7 @@ func \name
     .cfi_offset x30,72-\size
     mov x0,x16
   .endif
-  mov x1,sp
+  add x1,sp,#64*\leave*\vec
   bl BRIDGE
   mov x16,x0
   spill ldp,\leave,\vec
@@ -158,6 +158,7 @@ func ih_bridge
   .cfi_def_cfa_offset 16
   .cfi_offset x30,-16
   mov x2,x28
+  mov x3,x29
   bl ih_dispatch_fast
   mov x28,x1
   ldr x30,[sp],#16

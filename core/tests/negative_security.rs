@@ -132,12 +132,16 @@ fn invalid_loaded_tables() {
 #[test]
 fn reuse_and_rollback() {
     let mut slots: Registry = INITIAL;
-    let mut ids = [0; 64];
+    let mut ids = [0; inline_hook_core::registry::CAPACITY];
     for (i, id) in ids.iter_mut().enumerate() {
         *id = slots.reserve(1 + i, 1 + i, 0).unwrap();
         assert!(slots.reserve(100, 1 + i, 0).is_err());
     }
-    assert!(slots.reserve(100, 100, 0).is_err());
+    let next = inline_hook_core::registry::CAPACITY + 1;
+    assert_eq!(
+        slots.reserve(next, next, 0),
+        Err(inline_hook_core::Error::Capacity)
+    );
     for (i, id) in ids.into_iter().enumerate() {
         let address = slots.take(id).unwrap();
         let new = slots.reserve(address, 1 + i, 0).unwrap();
@@ -227,4 +231,62 @@ fn unsupported_x86_windows() {
         x86::relocate(&window, 0x1000, 0x2000, 3).unwrap().consumed,
         3
     );
+}
+
+#[test]
+fn live_qword_and_status() {
+    use inline_hook_core::{lifecycle::live_quiescent, maps::single_threaded, patch::atomic_qword};
+    for orig in [0, u64::MAX, 0x8877665544332211] {
+        for rel in [0, u32::MAX, 0x44332211] {
+            for len in 5..=8 {
+                for shift in 0..=8 - len {
+                    let mut expected = orig.to_le_bytes();
+                    expected[shift] = 0xe9;
+                    expected[shift + 1..shift + 5].copy_from_slice(&rel.to_le_bytes());
+                    expected[shift + 5..shift + len].fill(0x90);
+                    assert_eq!(
+                        atomic_qword(orig, shift, len, rel).unwrap().to_le_bytes(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+    for (shift, len) in [(0, 0), (0, 4), (0, 9), (1, 8), (4, 5), (usize::MAX, 5)] {
+        assert!(atomic_qword(0, shift, len, 0).is_err());
+    }
+    for good in [
+        b"Threads:\t1\n".as_slice(),
+        b"Threads: 1",
+        b"Name:\ttest\nThreads: \t1\r\n",
+    ] {
+        assert!(single_threaded(good));
+    }
+    for bad in [
+        b"".as_slice(),
+        b"Threads:",
+        b"Threads:1",
+        b"Threads: ",
+        b"Threads: 0\n",
+        b"Threads: 2\n",
+        b"Threads: 10\n",
+        b"Threads: 01\n",
+        b"Threads: 1x\n",
+        b"Threads: 1 \n",
+        b"Threads: 1\rX",
+        b"Threads: 1\nThreads: 1\n",
+        b"XThreads: 1\n",
+    ] {
+        assert!(!single_threaded(bad), "{bad:?}");
+    }
+    for live in [false, true] {
+        for threads in [false, true] {
+            for masked in [false, true] {
+                assert_eq!(
+                    live_quiescent(live, threads, masked),
+                    !live || threads && masked
+                );
+            }
+        }
+    }
 }

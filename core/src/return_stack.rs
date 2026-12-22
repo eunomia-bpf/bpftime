@@ -1,5 +1,5 @@
 //! Shared reservation operations for the fixed TLS return stack.
-pub const CAPACITY: usize = 23;
+pub const CAPACITY: usize = 22;
 
 pub fn reserve_step(index: usize) -> Option<usize> {
     if index < CAPACITY {
@@ -19,8 +19,8 @@ pub fn release_step(depth: usize) -> Option<usize> {
 }
 
 pub const TLS_SIZE: usize = 592;
-pub const SAVE_GUARD: usize = 223;
-pub const PREVIOUS: usize = 208;
+pub const SAVE_GUARD: usize = 236;
+pub const PREVIOUS: usize = 224;
 
 /// Equal SP can also be a tail call, which inherits the installed return PC.
 #[inline(always)]
@@ -56,14 +56,14 @@ pub fn action(saved: usize, current: usize, returning: bool, owns: bool) -> Acti
 #[repr(C)]
 pub struct Frames {
     pub returns: [usize; CAPACITY],
-    indices: [u8; CAPACITY],
+    indices: [u16; CAPACITY],
     pub saving: u8,
     pub previous: [usize; CAPACITY],
     stack: [usize; CAPACITY],
 }
 
 pub struct Record {
-    pub site: u8,
+    pub site: u16,
     pub sp: usize,
     pub pc: usize,
     pub carrier: usize,
@@ -76,7 +76,7 @@ impl Frames {
     pub fn save(
         &mut self,
         index: usize,
-        site: u8,
+        site: u16,
         sp: usize,
         pc: usize,
         carrier: usize,

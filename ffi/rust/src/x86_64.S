@@ -12,11 +12,11 @@ func ih_tls_address
   .cfi_endproc
 // Return PC is four bytes inside the FDE, so PC-1 selects this row.
 // Signal CFI distinguishes this zero-sized frame from its caller during
-// phase two. The carrier points at PC-1 and its predecessor is 208 bytes later.
+// phase two. The carrier points at PC-1 and its predecessor is 224 bytes later.
 .macro caller
   .cfi_def_cfa rsp,0
   .cfi_escape 0x10,16,2,0x7f,0
-  .cfi_escape 0x10,15,3,0x7f,0xd0,0x01
+  .cfi_escape 0x10,15,3,0x7f,0xe0,0x01
 .endm
 
 // PC at the next symbol selects this ordinary FDE via PC-1. No extra
@@ -51,6 +51,17 @@ func ih_override
 #ifndef __APPLE__
 .hidden IH_XSAVE_MASK
 #endif
+.macro xstate op
+  mov eax,[rip+IH_XSAVE_MASK]
+  test eax,eax
+  jz 1f
+  xor edx,edx
+  \op\()64 [r12]
+  jmp 2f
+1:
+  f\op\()64 [r12]
+2:
+.endm
 func ih_entry
   .cfi_def_cfa rsp,144
   endbr64
@@ -79,9 +90,9 @@ func ih_entry
   add r12,qword ptr [rip+ih_tls@gottpoff]
 #endif
   // A nested entry cannot reserve a return while the outer save is live.
-  cmp byte ptr [r12+223],0
+  cmp byte ptr [r12+236],0
   jne 5f
-  mov byte ptr [r12+223],1
+  mov byte ptr [r12+236],1
   mov r14,r12
   sub rsp,2696
   and rsp,-64
@@ -91,30 +102,14 @@ func ih_entry
   mov ecx,8
   cld
   rep stosq
-  mov eax,[rip+IH_XSAVE_MASK]
-  test eax,eax
-  jz 1f
-  xor edx,edx
-  xsave64 [r12]
-  jmp 2f
-1:
-  fxsave64 [r12]
-2:
+  xstate xsave
   mov rdi,r11
   mov rsi,rbp
   call ih_dispatch
   // Destination lives below the saved register frame, outside the red zone.
   mov [rbp-8],rax
-  mov eax,[rip+IH_XSAVE_MASK]
-  test eax,eax
-  jz 3f
-  xor edx,edx
-  xrstor64 [r12]
-  jmp 4f
-3:
-  fxrstor64 [r12]
-4:
-  mov byte ptr [r14+223],0
+  xstate xrstor
+  mov byte ptr [r14+236],0
   jmp 6f
 5:
   mov rax,[r11+40] // Site.original
@@ -220,6 +215,7 @@ func ih_bridge
   sub rsp,8
   .cfi_adjust_cfa_offset 8
   mov rdx,r15
+  mov rcx,rbp
   call ih_dispatch_fast
   mov r15,rdx
   add rsp,8

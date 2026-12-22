@@ -6,7 +6,7 @@ open RustM registry
 set_option maxHeartbeats 2000000
 private theorem find_loop_sound (r r' : Registry) (id i j : Usize)
     (h : r.find_loop id i = ok (r',j)) :
-    r' = r ∧ (j.val < 64 →
+    r' = r ∧ (j.val < 1024 →
       ∃ e, Array.index_usize r.slots j = ok e ∧ e.generation = id) := by
   unfold Registry.find_loop at h
   unfold loop at h
@@ -32,12 +32,12 @@ private theorem find_loop_sound (r r' : Registry) (id i j : Usize)
   simp at hs
   subst step
   exact find_loop_sound r r' id k j h
-termination_by 64 - i.val
+termination_by 1024 - i.val
 decreasing_by scalar_tac
 
 theorem find_index (r : Registry) (id i : Usize) (e : Entry)
     (h : r.find id = ok (.Ok (i,e))) :
-    id ≠ 0#usize ∧ i.val < 64 ∧ ∃ f, Array.index_usize r.slots i = ok f ∧ f.generation = id := by
+    id ≠ 0#usize ∧ i.val < 1024 ∧ ∃ f, Array.index_usize r.slots i = ok f ∧ f.generation = id := by
   unfold Registry.find at h
   split at h
   · simp at h
@@ -214,11 +214,11 @@ theorem safe_history {r b : Registry} {ops : List RegistryOp}
 
 theorem history_rejection {r b : Registry} {ops : List RegistryOp}
     (empty : ∀ k id, Held r k id → id = 0#usize) (trace : History r ops b) :
-    (b.slots.val.filter (fun e => e.site != 0#usize)).length ≤ 64 ∧
+    (b.slots.val.filter (fun e => e.site != 0#usize)).length ≤ 1024 ∧
     (∀ id site, RegistryOp.remove id site ∈ ops →
       (∀ i e, b.find id ≠ ok (.Ok (i,e))) ∧
       (∀ addr next, b.take id ≠ ok (.Ok addr,next))) ∧
-    (∀ (k : Usize) e target got, k.val < 64 → Array.index_usize b.slots k = ok e →
+    (∀ (k : Usize) e target got, k.val < 1024 → Array.index_usize b.slots k = ok e →
       conflicts e target got = ok true →
       ∀ addr id next, b.reserve addr target got ≠ ok (.Ok id,next)) := by
   have safe := safe_history empty trace

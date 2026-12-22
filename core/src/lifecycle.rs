@@ -55,6 +55,7 @@ pub const IH_INT_ONLY: u64 = 16;
 pub struct Plan {
     pub live: bool,
     pub hotpatch: bool,
+    pub quiescent_live: bool,
     pub mode: u64,
     pub start: usize,
     pub window: usize,
@@ -80,6 +81,7 @@ pub fn plan(target: usize, flags: u64, got: bool, arm: bool) -> Result<Plan> {
     let start = target.checked_sub(pad).ok_or(Error::Unsupported)?;
     Ok(Plan {
         hotpatch,
+        quiescent_live: false,
         live: flags & IH_LIVE != 0,
         start,
         mode,
@@ -129,4 +131,9 @@ pub fn toggle(
             _ => Err(-22),
         },
     }
+}
+
+/// Live bytewise publication requires exclusive execution and masked signals.
+pub fn live_quiescent(live: bool, single_thread: bool, signals_masked: bool) -> bool {
+    !live || (single_thread && signals_masked)
 }

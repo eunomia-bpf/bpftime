@@ -6,19 +6,19 @@ open Aeneas.Std hiding namespace core alloc
 open RustM
 
 theorem drain (n d : Usize) (push : return_stack.reserve_step n = ok (.Some d)) :
-    n.val < 23 ∧ d.val = n.val + 1 ∧ return_stack.release_step d = ok (.Some n) := by
-  by_cases room : n.val < 23
+    n.val < 22 ∧ d.val = n.val + 1 ∧ return_stack.release_step d = ok (.Some n) := by
+  by_cases room : n.val < 22
   · obtain ⟨m,h,eq,b,sub⟩ := stack_round_trip n room
     rw [push] at h
     simp at h
     subst m
     have nz : d ≠ 0#usize := by scalar_tac
-    have le : ¬d > 23#usize := by scalar_tac
+    have le : ¬d > 22#usize := by scalar_tac
     exact ⟨room,eq,by simp [return_stack.release_step,return_stack.CAPACITY,nz,le,sub]⟩
   · rw [stack_full n (by omega)] at push
     simp at *
 
-theorem overflow_safe (n : Usize) (full : 23 ≤ n.val) :
+theorem overflow_safe (n : Usize) (full : 22 ≤ n.val) :
     return_stack.reserve_step n = ok .None ∧ return_stack.release_step 0#usize = ok .None :=
   ⟨stack_full n full,by simp [return_stack.release_step]⟩
 
@@ -49,7 +49,7 @@ private theorem written {α : Type} {n : Usize} {a b : Array α n} {i : Usize} {
   simp at lt
   simp [lt]
 
-theorem saved_return (f g : return_stack.Frames) (i d : Usize) (site : U8)
+theorem saved_return (f g : return_stack.Frames) (i d : Usize) (site : U16)
     (sp pc carrier bias now : Usize) (push : return_stack.reserve_step i = ok (.Some d))
     (save : f.save i site sp pc carrier bias = ok (true,g)) :
     ∃ stored, g.top d now true true = ok (.Some (⟨site,sp,stored,carrier⟩,true)) ∧

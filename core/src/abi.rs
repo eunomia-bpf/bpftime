@@ -3,6 +3,12 @@ use crate::{Error, Result};
 
 pub const INTEL_NR: [usize; 6] = [9, 10, 11, 257, 0, 3];
 pub const ARM_NR: [usize; 6] = [222, 226, 215, 56, 63, 57];
+pub const INTEL_SIGPROCMASK: usize = 14;
+pub const ARM_SIGPROCMASK: usize = 135;
+pub const SIG_BLOCK: usize = 0;
+pub const SIG_SETMASK: usize = 2;
+pub const SIGSET_SIZE: usize = 8;
+pub const ALL_SIGNALS: u64 = u64::MAX;
 pub const ARCH_PRCTL: usize = 158;
 pub const SHSTK_STATUS: usize = 0x5005;
 pub const CLOEXEC: usize = 0x80000;
@@ -128,7 +134,7 @@ pub fn fast_frame(arm: bool, entry: bool, vector: bool) -> (usize, usize, usize)
     } else if entry {
         72
     } else {
-        8
+        16
     };
     (args, result, sp)
 }
@@ -202,5 +208,27 @@ pub fn read_step(at: usize, capacity: usize, result: isize, all: bool) -> Read {
         Read::Done(end)
     } else {
         Read::More
+    }
+}
+
+/// Linux rt_sigprocmask uses an eight-byte kernel signal set on both machines.
+pub fn signal_args(how: usize, set: usize, old: usize) -> [usize; 6] {
+    [how, set, old, SIGSET_SIZE, 0, 0]
+}
+
+/// Observational register indices shared by both fast ABI modes.
+pub fn fast_gpr(arm: bool) -> (usize, usize) {
+    if arm {
+        (29, 31)
+    } else {
+        (6, 7)
+    }
+}
+
+pub const fn sigprocmask(arm: bool) -> usize {
+    if arm {
+        ARM_SIGPROCMASK
+    } else {
+        INTEL_SIGPROCMASK
     }
 }

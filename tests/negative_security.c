@@ -76,7 +76,7 @@ int main(void) {
     assert(ih_attach(target, &o, &other) == -17 && !other);
     for (unsigned n = 21; n <= 96; ++n) {
         returns = 0;
-        assert(recursive_fixture(n) == n && returns == (n < 23 ? n + 1 : 23));
+        assert(recursive_fixture(n) == n && returns == (n < 22 ? n + 1 : 22));
         returns = 0;
         assert(recursive_fixture(1) == 1 && returns == 2);
     }

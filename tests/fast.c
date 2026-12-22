@@ -23,10 +23,17 @@ static PROBE __int128 wide(uint64_t x) { return ((__int128)x<<64)|(x+1); }
 static PROBE uint64_t add(uint64_t x) { return x+5; }
 static volatile double noise=0.5;
 static unsigned hits;
-static uintptr_t expected_sp;
+static uintptr_t expected_sp, expected_fp;
 static void integer(ih_context *c,void *u) {
     (void)u;
-    assert(!c->flags && !c->gpr[0] && !c->gpr[31]);
+    assert(!c->flags && !c->gpr[0]);
+#ifdef __x86_64__
+    assert(c->gpr[7] == c->sp || c->gpr[7] == c->sp + 8);
+    if (expected_sp) assert(c->gpr[6] == expected_fp && c->gpr[7] == expected_sp);
+#else
+    assert(c->gpr[31] == c->sp);
+    if (expected_sp) assert(c->gpr[29] == expected_fp);
+#endif
     if (expected_sp) assert(c->sp==expected_sp);
     hits++;
 }
@@ -88,10 +95,10 @@ int main(void) {
         assert(!ih_attach(add,&o,&s));
         uintptr_t sp;
 #ifdef __x86_64__
-        __asm__ volatile("mov %%rsp,%0":"=r"(sp));
+        __asm__ volatile("mov %%rsp,%0; mov %%rbp,%1":"=r"(sp),"=r"(expected_fp));
         expected_sp=sp-8;
 #else
-        __asm__ volatile("mov %0,sp":"=r"(sp));
+        __asm__ volatile("mov %0,sp; mov %1,x29":"=r"(sp),"=r"(expected_fp));
         expected_sp=sp;
 #endif
         assert(add(5)==82 && hits==1);

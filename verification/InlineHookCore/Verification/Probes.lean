@@ -236,10 +236,11 @@ theorem intel_probe_policy (input pad : Slice U8) (pc skip : Usize) (i : x86.Ins
   constructor
   · simp [patch.minimum,core.slice.Slice.len,rust_primitives.slice.slice_length,empty]
   intro n h
-  obtain ⟨_,_,j,hj,len⟩ := x86_live _ _ _ _ _ empty h
+  obtain ⟨lo,_,_,j,hj,len⟩ := x86_live _ _ _ _ _ empty h
   rw [decoded] at hj
   simp at hj
   subst j
+  have := congrArg (fun x : Usize => x.val) len
   omega
 
 theorem intel_probe_window (src pad body out : Slice U8) (target base : Usize)

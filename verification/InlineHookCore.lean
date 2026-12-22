@@ -48,11 +48,12 @@ run_cmd do
       for c in v.getUsedConstants do
         if c == ``safe_step || c == ``universal_non_destruction ||
             #[`WeakMemory,`Installation,`Retention,`inline_hook_core,`PublicIsa,
-              `AArch64Dispatcher,`X86Dispatcher].any (·.isPrefixOf c) then
+              `AArch64Dispatcher,`X86Dispatcher,`AtomicQword].any (·.isPrefixOf c) then
           pending := pending.push c
   for n in #[``safe_step,``WeakMemory.trace_to_graph,``WeakMemory.step_pinned,
       ``WeakMemory.switch_visibility,``WeakMemory.covers,``Retention.saved_return,
-      ``Installation.maintenance,``Installation.footprint,``Installation.shadow_gate,``inline_hook_core.loaded_find,
+      ``Installation.maintenance,``Installation.footprint,``Installation.atomic_safe,
+      ``AtomicQword.atomic_qword_result,``inline_hook_core.intel_summary,``Installation.shadow_gate,``inline_hook_core.loaded_find,
       ``PublicIsa.Intel.stream,``PublicIsa.Arm.stream,``inline_hook_core.plan_sound,
       ``X86Dispatcher.frame_round_trip,``AArch64Dispatcher.frame_round_trip] do
     unless seen.contains n do throwError "Missing trace proof dependency {n}"

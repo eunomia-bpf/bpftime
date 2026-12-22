@@ -47,7 +47,7 @@ def aarch64.target.closure := Std.U64 × Std.U32
 def aarch64.validate.closure := Unit
 
 /-- [inline_hook_core::abi::Context]
-    Source: 'core/src/abi.rs', lines 88:0-97:1
+    Source: 'core/src/abi.rs', lines 94:0-103:1
     Visibility: public -/
 structure abi.Context where
   args : Array Std.U64 8#usize
@@ -60,21 +60,21 @@ structure abi.Context where
   gpr : Array Std.U64 32#usize
 
 /-- [inline_hook_core::abi::Transfer]
-    Source: 'core/src/abi.rs', lines 173:0-176:1
+    Source: 'core/src/abi.rs', lines 179:0-182:1
     Visibility: public -/
 structure abi.Transfer where
   dest : Std.Usize
   carrier : Std.U64
 
 /-- [inline_hook_core::abi::Registers]
-    Source: 'core/src/abi.rs', lines 179:0-182:1
+    Source: 'core/src/abi.rs', lines 185:0-188:1
     Visibility: public -/
 structure abi.Registers where
   x : Array Std.U64 31#usize
   flags : Std.U64
 
 /-- [inline_hook_core::abi::Read]
-    Source: 'core/src/abi.rs', lines 186:0-190:1
+    Source: 'core/src/abi.rs', lines 192:0-196:1
     Visibility: public -/
 @[discriminant isize]
 inductive abi.Read where
@@ -215,11 +215,12 @@ inductive lifecycle.Event where
 | Reclaim : Bool → Std.Usize → lifecycle.Event
 
 /-- [inline_hook_core::lifecycle::Plan]
-    Source: 'core/src/lifecycle.rs', lines 55:0-62:1
+    Source: 'core/src/lifecycle.rs', lines 55:0-63:1
     Visibility: public -/
 structure lifecycle.Plan where
   live : Bool
   hotpatch : Bool
+  quiescent_live : Bool
   mode : Std.U64
   start : Std.Usize
   window : Std.Usize
@@ -258,17 +259,17 @@ structure x86.Block where
 def x86.target.closure := Unit
 
 /-- [inline_hook_core::patch::emit_word::{closure}]
-    Source: 'core/src/patch.rs', lines 221:15-227:5 -/
+    Source: 'core/src/patch.rs', lines 228:15-234:5 -/
 @[reducible]
 def patch.emit_word.closure := Slice Std.U8
 
 /-- [inline_hook_core::patch::emit_word::{closure}::{closure}]
-    Source: 'core/src/patch.rs', lines 225:25-225:43 -/
+    Source: 'core/src/patch.rs', lines 232:25-232:43 -/
 @[reducible]
 def patch.emit_word.closure.closure := Unit
 
 /-- [inline_hook_core::patch::Page]
-    Source: 'core/src/patch.rs', lines 235:0-243:1
+    Source: 'core/src/patch.rs', lines 242:0-250:1
     Visibility: public -/
 structure patch.Page where
   base : Std.Usize
@@ -280,19 +281,24 @@ structure patch.Page where
   plan : lifecycle.Plan
 
 /-- [inline_hook_core::patch::synthesize::{closure#2}]
-    Source: 'core/src/patch.rs', lines 296:29-296:47 -/
+    Source: 'core/src/patch.rs', lines 310:29-310:47 -/
 @[reducible]
 def patch.synthesize.closure_2 := Unit
 
 /-- [inline_hook_core::patch::synthesize::{closure#1}]
-    Source: 'core/src/patch.rs', lines 291:29-291:47 -/
+    Source: 'core/src/patch.rs', lines 305:29-305:47 -/
 @[reducible]
 def patch.synthesize.closure_1 := Unit
 
 /-- [inline_hook_core::patch::synthesize::{closure}]
-    Source: 'core/src/patch.rs', lines 286:29-286:47 -/
+    Source: 'core/src/patch.rs', lines 300:29-300:47 -/
 @[reducible]
 def patch.synthesize.closure := Unit
+
+/-- [inline_hook_core::patch::qword::{closure}]
+    Source: 'core/src/patch.rs', lines 341:48-341:66 -/
+@[reducible]
+def patch.qword.closure := Unit
 
 /-- [inline_hook_core::registry::Entry]
     Source: 'core/src/registry.rs', lines 6:0-11:1
@@ -307,7 +313,7 @@ structure registry.Entry where
     Source: 'core/src/registry.rs', lines 20:0-23:1
     Visibility: public -/
 structure registry.Registry where
-  slots : Array registry.Entry 64#usize
+  slots : Array registry.Entry 1024#usize
   epoch : Std.Usize
 
 /-- [inline_hook_core::return_stack::Action]
@@ -323,17 +329,17 @@ inductive return_stack.Action where
     Source: 'core/src/return_stack.rs', lines 57:0-63:1
     Visibility: public -/
 structure return_stack.Frames where
-  returns : Array Std.Usize 23#usize
-  indices : Array Std.U8 23#usize
+  returns : Array Std.Usize 22#usize
+  indices : Array Std.U16 22#usize
   saving : Std.U8
-  previous : Array Std.Usize 23#usize
-  stack : Array Std.Usize 23#usize
+  previous : Array Std.Usize 22#usize
+  stack : Array Std.Usize 22#usize
 
 /-- [inline_hook_core::return_stack::Record]
     Source: 'core/src/return_stack.rs', lines 65:0-70:1
     Visibility: public -/
 structure return_stack.Record where
-  site : Std.U8
+  site : Std.U16
   sp : Std.Usize
   pc : Std.Usize
   carrier : Std.Usize

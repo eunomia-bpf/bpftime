@@ -17,7 +17,11 @@ typedef struct ih_options {
 } ih_options;
 /* Initial patch: caller guarantees no execution of the entire target page(s).
  * Cold control-plane operations must be serialized.
- * IH_LIVE accepts only architecture-supported atomic replacement windows.
+ * IH_LIVE accepts aligned 5-8B single-instruction atomic windows unconditionally,
+ * or on Linux x86 falls back to signal-masked single-threaded patching when
+ * Threads==1 under the caller obligation that no foreign CLONE_VM task executes
+ * in the address space and no suspended signal/fiber context resumes inside
+ * the patch window.
  * IH_LIVE keeps the target executable during a temporary RX -> RWX -> RX
  * transition; generated trampolines remain W^X. Permission denial fails closed. */
 #define IH_QUIESCENT UINT64_C(1)
@@ -25,8 +29,9 @@ typedef struct ih_options {
 /* x86 only, combine with IH_LIVE: caller owns unreachable five-byte NOP/INT3
  * padding before an aligned 66 90 entry. No incoming branches into padding. */
 #define IH_HOTPATCH UINT64_C(4)
-/* Fast modes require standard function entry. flags and gpr are zero,
- * leave exposes retval, ip and sp. No x87 or wide vector arguments/results.
+/* Fast modes require standard function entry. Expose live frame pointer
+ * gpr[6] (x86) / gpr[29] (arm64), and sp plus gpr[7] / gpr[31]. Other gpr
+ * slots and flags are zero. Leave exposes retval and ip. No x87 or wide vectors.
  * INT_ONLY requires the entire callback chain to leave FP/SIMD untouched. */
 #define IH_FAST_ABI UINT64_C(8)
 #define IH_INT_ONLY UINT64_C(16)
