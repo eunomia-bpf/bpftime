@@ -4,8 +4,9 @@ use crate::sys::{atomic_load_bytes, atomic_store_bytes, load64, store64, E2BIG, 
 use core::ptr;
 #[forbid(unsafe_code)]
 impl QueueStackMap {
-    fn valid(&self) -> bool {
-        !self.data.is_null() && !self.state.is_null()
+    fn positions(&self, state: u64) -> Option<(u32, u32)> {
+        let (head, count) = (state as u32, (state >> 32) as u32);
+        (head < self.max_entries && count <= self.max_entries).then_some((head, count))
     }
     fn index(&self, head: u32, offset: u32) -> u32 {
         // Both operands are at most one lap, and head is strictly below capacity.
@@ -13,11 +14,8 @@ impl QueueStackMap {
         sum.checked_sub(self.max_entries as u64).unwrap_or(sum) as u32
     }
     pub(crate) fn front(&self, state: u64) -> *mut u8 {
-        let (head, count) = (state as u32, (state >> 32) as u32);
-        return_if!(
-            count == 0 || count > self.max_entries || head >= self.max_entries,
-            ptr::null_mut()
-        );
+        let (head, count) = some_or_return!(self.positions(state), ptr::null_mut());
+        return_if!(count == 0, ptr::null_mut());
         return_if!(!self.is_stack, self.slot(head));
         self.slot(self.index(head, count - 1))
     }
@@ -27,12 +25,11 @@ impl QueueStackMap {
     }
 }
 pub(crate) unsafe fn push(h: *mut QueueStackMap, value: *const u8, flags: u64) -> i64 {
-    let m = some_or_return!(h.as_ref().filter(|m| m.valid()), -EINVAL);
+    let m = some_or_return!(h.as_ref(), -EINVAL);
     return_if!(value.is_null() || !matches!(flags, 0 | 2), -EINVAL);
+    return_if!(m.data.is_null() || m.state.is_null(), -EINVAL);
     return_if!(m.value_size == 0 || m.max_entries == 0, -EINVAL);
-    let s = load64(m.state);
-    let (head, count) = (s as u32, (s >> 32) as u32);
-    return_if!(head >= m.max_entries || count > m.max_entries, -EINVAL);
+    let (head, count) = some_or_return!(m.positions(load64(m.state)), -EINVAL);
     let (slot, next, size) = if count == m.max_entries {
         return_if!(flags != 2, -E2BIG);
         (head, m.index(head, 1), count)
