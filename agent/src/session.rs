@@ -70,6 +70,9 @@ pub fn exit(tid: usize, mut wait: impl FnMut() -> bool) -> bool {
 
 // The first force_reinit wins. Apply overrides only after admission.
 pub fn options(args: &[u8], apply: bool, mut set: impl FnMut(&core::ffi::CStr, &[u8])) -> bool {
+    if apply && !cfg!(feature = "cuda") {
+        return false;
+    }
     for arg in args.split(|b| matches!(b, b';' | b' ' | b'\t')) {
         if !apply {
             if let Some(v) = arg.strip_prefix(b"force_reinit=") {
