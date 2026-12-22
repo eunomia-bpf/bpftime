@@ -43,23 +43,19 @@ concurrency:
 jobs: 
   build-and-run-verifier-test-target:
     runs-on: ubuntu-22.04
+    env:
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
           git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
       - uses: dtolnay/rust-toolchain@stable
       - name: Enable ccache
         uses: ./.github/actions/ccache
-      - name: Setup conda
-        uses: conda-incubator/setup-miniconda@v3
-        with:
-          channels: conda-forge,bioconda
-          channel-priority: strict
-          miniforge-version: latest
       - name: Install dependencies
         run: | 
           sudo apt-get update -y
@@ -69,17 +65,16 @@ jobs:
           sudo apt install -y lcov libzstd-dev
       - name: Build test target
         run: |
-          cmake -DBUILD_SHARED_LIBS=OFF -DTEST_LCOV=ON -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_LLVM_JIT=NO -DENABLE_EBPF_VERIFIER=YES -DCMAKE_BUILD_TYPE:STRING=Release -S . -B build -G Ninja -Dabsl_DIR=~/miniconda3/lib/cmake/absl -DProtobuf_DIR=~/miniconda3/lib/cmake/protobuf -Dutf8_range_DIR=~/miniconda3/lib/cmake/utf8_range
-          cmake --build build --config Release --target bpftime_verifier_tests bpftime_json_verifier_tests
+          cmake -DBUILD_SHARED_LIBS=OFF -DTEST_LCOV=ON -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_LLVM_JIT=NO -DENABLE_EBPF_VERIFIER=YES -DCMAKE_BUILD_TYPE:STRING=Release -S . -B build -G Ninja
+          cmake --build build --config Release -j4 --target bpftime_verifier_tests bpftimetool
       - name: Run tests
         run: |
-          ./build/bpftime-verifier/bpftime_verifier_tests
-          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_json_verifier_tests$'
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_(json_)?verifier_tests$'
       # The syscall server verifies programs at BPF_PROG_LOAD only in
       # verifier builds; these runtime tests are compiled only there.
       - name: Build runtime tests with the verifier
         run: |
-          cmake --build build --config Release --target bpftime_runtime_tests
+          cmake --build build --config Release -j4 --target bpftime_runtime_tests
       - name: Run runtime tests that need the verifier
         run: |
           ./build/syscall-server/test/bpftime_runtime_tests map::tests::preload::map_syscall --exact
