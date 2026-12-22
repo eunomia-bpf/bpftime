@@ -5,6 +5,9 @@ extern crate bpftime_runtime;
 mod elf;
 pub mod linux;
 pub mod maps;
+// Inline hooks supply their own resolver with the same C symbols.
+#[cfg(feature = "uprobe")]
+pub mod uprobe;
 pub type Addr = *mut core::ffi::c_void;
 pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];

@@ -5,7 +5,7 @@ use super::*;
 use crate::syscall_table::*;
 use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
-include!("../../base_attach_impl/test/callbacks.rs");
+include!("../../base_attach_impl/tests/callbacks.rs");
 fn event(name: &str) -> Probe {
     let id = synthetic(name);
     assert!(id > 0);

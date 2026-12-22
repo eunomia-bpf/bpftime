@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+uprobe = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 bpftime_runtime = { path = "../../runtime" }

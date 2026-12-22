@@ -59,8 +59,8 @@ name = "bpftime_frida"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
+ "bpftime_attach_common",
  "bpftime_runtime",
- "bpftime_uprobe",
 ]
 
 [[package]]
@@ -132,14 +132,6 @@ name = "bpftime_trap"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
- "bpftime_runtime",
- "bpftime_uprobe",
-]
-
-[[package]]
-name = "bpftime_uprobe"
-version = "0.1.0"
-dependencies = [
  "bpftime_attach_common",
  "bpftime_runtime",
 ]

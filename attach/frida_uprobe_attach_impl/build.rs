@@ -12,12 +12,12 @@ fn main() {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
     println!("cargo:rustc-cfg=frida");
-    println!("cargo:rerun-if-changed=test/fixture.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Only the trace chain should have frame records. The stripped shared
     // object exercises the fallback when unwind information is unavailable.
-    println!("cargo:rerun-if-changed=test/trace.rs");
     for (name, frames) in [("trace", "yes"), ("fixture", "no")] {
+        let source = format!("tests/{name}.rs");
+        println!("cargo:rerun-if-changed={source}");
         assert!(Command::new(env::var_os("RUSTC").unwrap())
             .arg("--target")
             .arg(env::var_os("TARGET").unwrap())
@@ -30,7 +30,7 @@ fn main() {
             ])
             .arg(format!("-Cforce-unwind-tables={frames}"))
             .arg(format!("-Cforce-frame-pointers={frames}"))
-            .arg(format!("test/{name}.rs"))
+            .arg(source)
             .arg("-o")
             .arg(out.join(format!("{name}.o")))
             .status()

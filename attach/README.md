@@ -19,7 +19,7 @@ for native clients and device backends.
 | `nv_attach_impl` and `rocm_attach_impl` | Device instrumentation with the matching GPU and SDK |
 | `simple_attach_impl` | A single string-configured callback for custom event sources |
 
-The Linux loader resolver in `uprobe/` is shared by Frida and Trap.
+Frida and Trap share the Linux loader resolver in `common/src/uprobe.rs` (feature `uprobe`).
 Inline probes use the maps scanner in `common/` directly.
 
 ## Syscall interception
