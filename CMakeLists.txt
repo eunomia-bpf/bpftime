@@ -108,17 +108,9 @@ if(BPFTIME_ENABLE_VERIFIER)
   set(ENABLE_EBPF_VERIFIER ON)
 endif()
 if(${ENABLE_EBPF_VERIFIER})
-  # ebpf-verifier fetches its own Catch2 (v3.0.1), which then serves every
-  # test target; use the pinned submodule instead so all tests build.
-  set(FETCHCONTENT_SOURCE_DIR_CATCH2 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Catch2"
-    CACHE PATH "Catch2 source used by FetchContent")
   add_subdirectory(bpftime-verifier)
 else()
   message(STATUS "Skipping ebpf verifier")
-
-  # Catch2
-  message(STATUS "Adding Catch2 by subdirectory")
-  add_subdirectory(third_party/Catch2)
 endif()
 
 # spdlog: compile without C++ exceptions (exports SPDLOG_NO_EXCEPTIONS and FMT_EXCEPTIONS=0)

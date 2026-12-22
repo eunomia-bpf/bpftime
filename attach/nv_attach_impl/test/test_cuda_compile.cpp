@@ -6,10 +6,11 @@
 #include "bpftime_shm.h"
 #include <ebpf_inst.h>
 #include "cuda_helper_abi.hpp"
-#include "catch2/catch_test_macros.hpp"
+#include "test.hpp"
 #include <cuda.h>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <sys/mman.h>
@@ -114,12 +115,12 @@ TEST_CASE("Bundled PTX compiler recovers after invalid input")
 		if (source == ptx) {
 			REQUIRE(rc == 0);
 			REQUIRE(size >= 4);
-			CHECK(std::memcmp(data, "\177ELF", 4) == 0);
-			CHECK_FALSE(*api->get_error_log(compiler.get()));
+			REQUIRE(std::memcmp(data, "\177ELF", 4) == 0);
+			REQUIRE_FALSE(*api->get_error_log(compiler.get()));
 		} else {
-			CHECK(rc != 0);
-			CHECK(size == 0);
-			CHECK(*api->get_error_log(compiler.get()));
+			REQUIRE(rc != 0);
+			REQUIRE(size == 0);
+			REQUIRE(*api->get_error_log(compiler.get()));
 		}
 	}
 }
@@ -192,7 +193,7 @@ TEST_CASE("GPU maps share one CUDA context instead of creating one per map")
 	unsetenv("BPFTIME_GLOBAL_SHM_NAME");
 	// A CUDA context costs on the order of 100 MiB of device memory; four
 	// tiny maps allocate a few MiB at most.
-	CHECK((long long)free_before - (long long)free_after < 32LL << 20);
+	REQUIRE((long long)free_before - (long long)free_after < 32LL << 20);
 }
 
 TEST_CASE("Closing a GPU array map releases its device buffer")
@@ -213,7 +214,7 @@ TEST_CASE("Closing a GPU array map releases its device buffer")
 	REQUIRE(fd >= 0);
 	const size_t with_map = free_device_bytes();
 	bpftime_close(fd);
-	CHECK(free_device_bytes() >= with_map + (128u << 20));
+	REQUIRE(free_device_bytes() >= with_map + (128u << 20));
 	bpftime_destroy_global_shm();
 }
 

@@ -1,4 +1,4 @@
-#include "catch2/catch_test_macros.hpp"
+#include "test.hpp"
 #include "nv_attach_impl.hpp"
 
 using namespace bpftime;

@@ -20,7 +20,7 @@ From the repository root, on Linux:
 ```sh
 # Ubuntu build prerequisites (or equivalent packages on other distributions):
 sudo apt-get install build-essential cmake ninja-build git zlib1g-dev python3
-git submodule update --init --depth 1 third_party/Catch2 third_party/spdlog \
+git submodule update --init --depth 1 third_party/spdlog \
   third_party/ubpf third_party/bpftime-inline-hook
 git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
 cmake -S . -B build-library -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -54,7 +54,7 @@ libraries.
 Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.
 
-Catch2 and uBPF's nested bpf_conformance sources are currently
+uBPF's nested bpf_conformance sources are currently
 repository **configuration** dependencies; this executable does not link them
 and does not build the conformance runner. Python is used only by the test driver.
 The reduced build disables LLVM, Frida, libbpf, the verifier and CUDA.
