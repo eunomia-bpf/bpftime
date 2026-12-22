@@ -166,7 +166,14 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         });
     }
     match a.ty {
-        2 if !kernel() => fd::with_fd(|fd| bpftime_tracepoint_create(fd, pid, a.config as i32)),
+        2 if !kernel() => fd::with_fd(|fd| {
+            let id = utils::tracepoint_id(a.config as u32);
+            let rc = bpftime_tracepoint_create(fd, pid, id as i32);
+            if rc >= 0 && id == utils::BPF_ENTRY && a.bits & 1 == 0 {
+                bpftime_perf_event_enable(fd);
+            }
+            rc
+        }),
         1 if matches!(a.config, 0 | 1 | 10) => {
             const EVENTFD2: i64 = if X86 { 290 } else { 19 };
             let reserved = original(EVENTFD2, [0, (CLOEXEC | 0o4000).into(), 0, 0, 0, 0]);
@@ -209,7 +216,7 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
                 }
             }
             0x40042408 if perf => {
-                return fd::with_fd(|link| {
+                return bpf::attach(|link| {
                     bpftime_rs_attach_link(link, fd, arg as i32, null(), getpid())
                 })
                 .min(0)

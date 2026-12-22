@@ -1,15 +1,4 @@
-/* SPDX-License-Identifier: MIT
- *
- * Coverage for the zero-configuration sys_enter raw tracepoint emulation:
- *
- *  - in userspace mode BPF_RAW_TRACEPOINT_OPEN("sys_enter") is emulated by
- *    default, without requiring BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET;
- *  - an explicit positive offset overrides the default;
- *  - an explicit "0" and any non-sys_enter name keep passing the syscall
- *    through to the kernel instead of returning the emulated file fd;
- *  - a system_analysis BPF_MAP_LOOKUP_ELEM is completed with the effective
- *    pt_regs offset, including the built-in default when no env is set.
- */
+// SPDX-License-Identifier: MIT
 #include "catch2/catch_test_macros.hpp"
 
 #if defined(__linux__)
@@ -17,207 +6,131 @@
 #include "syscall_context.hh"
 #include "shm_allocation_test_paths.hpp"
 #include "test_fixtures.hh"
+#include "synthetic_kallsyms.hh"
+#include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <linux/bpf.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-namespace
-{
-struct system_analysis_compat_value {
-	uint64_t address;
-	uint32_t pid;
-	int32_t error;
-	uint8_t code[128];
-};
-
-constexpr unsigned long DEFAULT_PTREGS_OFFSET = 4096;
-constexpr uint64_t STACK_BASE = 1ULL << 20;
-
-void
-clear_analysis_env()
-{
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET");
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS");
-	unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-	unsetenv("BPFTIME_RUN_WITH_KERNEL");
-}
-
-int
-open_raw_tracepoint(syscall_context &ctx, const char *name)
-{
-	union bpf_attr attr {};
-	attr.raw_tracepoint.name = reinterpret_cast<uint64_t>(name);
-	return ctx.handle_sysbpf(BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
-}
-
-// The first userspace syscall triggers syscall-server startup, whose
-// begin_new_session() clears all pre-existing shm map handlers. Run one
-// benign emulated syscall before creating analysis maps so the map handler
-// survives, matching production ordering where collector startup precedes
-// any workload map creation.
-void
-prime_syscall_startup(syscall_context &ctx)
-{
-	int fd = open_raw_tracepoint(ctx, "sys_enter");
-	REQUIRE(fd >= 0);
-	close(fd);
-}
-
-// The emulated handle backs an unlinked regular file, while a kernel
-// bpf fd is an anonymous inode and a rejected syscall returns -1.
-void
-require_passthrough_not_emulated(int fd)
-{
-	if (fd >= 0) {
-		struct stat st {};
-		REQUIRE(fstat(fd, &st) == 0);
-		REQUIRE_FALSE(S_ISREG(st.st_mode));
-		close(fd);
-	} else {
-		// Unprivileged runners reject with EPERM; privileged CI
-		// containers reach prog_fd/name validation (EBADF/EINVAL/ENOENT).
-		REQUIRE((errno == EPERM || errno == EBADF ||
-			 errno == EINVAL || errno == ENOENT));
-	}
-}
-
-int
-create_analysis_map()
-{
-	bpf_map_attr attr{};
-	attr.type = BPF_MAP_TYPE_ARRAY;
-	attr.key_size = sizeof(uint32_t);
-	attr.value_size = sizeof(system_analysis_compat_value);
-	attr.max_ents = 1;
-	int fd = bpftime_maps_create(-1, "system_analysis", attr);
-	REQUIRE(fd >= 0);
-	return fd;
-}
-
-system_analysis_compat_value
-lookup_analysis(syscall_context &ctx, int map_fd)
-{
-	system_analysis_compat_value result{};
-	union bpf_attr attr {};
-	uint32_t key = 0;
-	attr.map_fd = static_cast<uint32_t>(map_fd);
-	attr.key = reinterpret_cast<uint64_t>(&key);
-	attr.value = reinterpret_cast<uint64_t>(&result);
-	REQUIRE(ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) ==
-		0);
-	return result;
-}
-} // namespace
-
-TEST_CASE("sys_enter raw tracepoint is emulated by default in userspace mode",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	syscall_context ctx;
-
-	int fd = open_raw_tracepoint(ctx, "sys_enter");
-	REQUIRE(fd >= 0);
-	struct stat st {};
-	REQUIRE(fstat(fd, &st) == 0);
-	REQUIRE(S_ISREG(st.st_mode));
-	close(fd);
-}
-
-TEST_CASE("explicit positive pt_regs offset stays honored",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "8192", 1) ==
-		0);
-	syscall_context ctx;
-
-	int fd = open_raw_tracepoint(ctx, "sys_enter");
-	REQUIRE(fd >= 0);
-	struct stat st {};
-	REQUIRE(fstat(fd, &st) == 0);
-	REQUIRE(S_ISREG(st.st_mode));
-	close(fd);
-}
-
-TEST_CASE("pt_regs offset zero disables the raw tracepoint emulation",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "0", 1) == 0);
-	syscall_context ctx;
-
-	errno = 0;
-	require_passthrough_not_emulated(open_raw_tracepoint(ctx, "sys_enter"));
-}
-
-TEST_CASE("non-sys_enter raw tracepoints always pass through",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	syscall_context ctx;
-
-	errno = 0;
-	require_passthrough_not_emulated(open_raw_tracepoint(ctx, "sys_exit"));
-}
-
-TEST_CASE("system_analysis lookup uses the default pt_regs offset without env",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	syscall_context ctx;
-	prime_syscall_startup(ctx);
-
-	int map_fd = create_analysis_map();
-	system_analysis_compat_value seed{};
-	seed.pid = 4321;
-	seed.address = 512;
-	uint32_t key = 0;
-	REQUIRE(bpftime_map_update_elem(map_fd, &key, &seed, 0) == 0);
-
-	system_analysis_compat_value result = lookup_analysis(ctx, map_fd);
-	REQUIRE(result.pid == 0);
-	REQUIRE(result.error == 0);
-	REQUIRE(result.address == STACK_BASE + DEFAULT_PTREGS_OFFSET);
-	uint64_t encoded_stack_base = 0;
-	memcpy(&encoded_stack_base, result.code, sizeof(encoded_stack_base));
-	REQUIRE(encoded_stack_base == STACK_BASE);
-}
-
-TEST_CASE("system_analysis lookup honors an explicit pt_regs offset",
-	  "[syscall-server][system-analysis]")
-{
-	scoped_test_shm fixture("bpftime-ptregs-test");
-	clear_analysis_env();
-	REQUIRE(setenv("BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET", "8192", 1) ==
-		0);
-	syscall_context ctx;
-	prime_syscall_startup(ctx);
-
-	int map_fd = create_analysis_map();
-	system_analysis_compat_value seed{};
-	seed.pid = 4321;
-	seed.address = 512;
-	uint32_t key = 0;
-	REQUIRE(bpftime_map_update_elem(map_fd, &key, &seed, 0) == 0);
-
-	system_analysis_compat_value result = lookup_analysis(ctx, map_fd);
-	REQUIRE(result.pid == 0);
-	REQUIRE(result.error == 0);
-	REQUIRE(result.address == STACK_BASE + 8192);
-}
-
 #if defined(__x86_64__) || defined(__aarch64__)
+TEST_CASE("syscall entry programs own the analysis map layout",
+	  "[syscall-server][system-analysis]")
+{
+	scoped_test_shm fixture("bpftime-ptregs-test");
+	syscall_context ctx;
+	REQUIRE(ctx.try_startup());
+	// The two 152-byte formats have distinct field order.
+	struct Layout {
+		int16_t bytes, addr, requester, error, code;
+	};
+	const auto [bytes, addr, requester, error, code] = GENERATE(
+		Layout{ 144, 0, 8, 12, 16 }, Layout{ 152, 0, 12, 16, 20 },
+		Layout{ 152, 16, 4, 12, 24 });
+	const bool raw = GENERATE(false, true);
+	CAPTURE(bytes, addr, raw);
+	auto attr = make_test_array_map_attr(1);
+	attr.value_size = bytes;
+	int map = bpftime_maps_create(-1, "system_analysis", attr);
+	REQUIRE(map >= 0);
+
+	// Look up key zero, read task->stack or kernel text, then acknowledge
+	// the request in the map. Only the raw hook returns the entry registers.
+	const bpf_insn insns[] = {
+		{ 0x79, 7, 1 }, // ctx->args[0]
+		{ 0x62, 10, 0, -4, 0 },
+		{ 0xbf, 2, 10 }, { 0x07, 2, 0, 0, -4 },
+		{ 0x18, 1, BPF_PSEUDO_MAP_FD, 0, map }, {},
+		{ 0x85, 0, 0, 0, BPF_FUNC_map_lookup_elem },
+		{ 0x15, 0, 0, 13, 0 },
+		{ 0xbf, 6, 0 },
+		raw ? bpf_insn{ 0x85, 0, 0, 0, BPF_FUNC_get_current_task } :
+		      bpf_insn{ 0xb7 }, // absolute address
+		{ 0x79, 3, 6, addr },
+		{ 0x15, 0, 0, 2, 0 },
+		{ 0x0f, 3, 0 }, // task + address
+		{ 0x7b, 6, 7, addr }, // address = regs
+		{ 0xbf, 1, 6 }, { 0x07, 1, 0, 0, code },
+		bytes == 144 ? bpf_insn{ 0xb7, 2, 0, 0, 128 } :
+			       bpf_insn{ 0x61, 2, 6, 8 },
+		{ 0x85, 0, 0, 0, BPF_FUNC_probe_read_kernel },
+		{ 0x63, 6, 0, error },
+		{ 0x62, 6, 0, requester, 0 },
+		{ 0xb7 }, { 0x95 },
+	};
+	union bpf_attr load {};
+	load.prog_type = raw ? BPF_PROG_TYPE_RAW_TRACEPOINT :
+			       BPF_PROG_TYPE_TRACEPOINT;
+	load.insn_cnt = std::size(insns);
+	load.insns = (uintptr_t)insns;
+	int prog = ctx.handle_sysbpf(BPF_PROG_LOAD, &load, sizeof(load));
+	REQUIRE(prog >= 0);
+	union bpf_attr attach {};
+	if (raw) {
+		attach.raw_tracepoint.name = (uintptr_t)"sys_enter";
+		attach.raw_tracepoint.prog_fd = prog;
+	} else {
+		perf_event_attr event{};
+		event.type = PERF_TYPE_TRACEPOINT;
+		event.config = 0x40000000 + 2 * (SYS_bpf + 1);
+		int fd = ctx.handle_perfevent(&event, -1, 0, -1, 0);
+		REQUIRE(fd >= 0);
+		attach.link_create.prog_fd = prog;
+		attach.link_create.target_fd = fd;
+		attach.link_create.attach_type = BPF_PERF_EVENT;
+	}
+	auto cmd = raw ? BPF_RAW_TRACEPOINT_OPEN : BPF_LINK_CREATE;
+	int link = ctx.handle_sysbpf(cmd, &attach, sizeof(attach));
+	REQUIRE(link >= 0);
+	// Newer loaders drop the program fd as soon as the link owns it.
+	if (addr != 0)
+		REQUIRE(ctx.handle_close(prog) == 0);
+#if defined(__x86_64__)
+	constexpr auto text = bpftime::SYNTHETIC_X86_FSBASE_WRITE_TASK_ADDR;
+#else
+	constexpr auto text = bpftime::SYNTHETIC_ARM64_TLS_SET_ADDR;
+#endif
+	uint32_t key = 0, value[152 / sizeof(uint32_t)]{};
+	uint64_t address = raw ? uint16_t(bpftime_config()->task_offsets) : text;
+	if (addr != 0)
+		value[0] = raw ? 2 : 1;
+	memcpy(value + addr / 4, &address, sizeof(address));
+	if (bytes == 152)
+		value[2] = 8;
+	value[requester / 4] = getpid();
+	value[error / 4] = -1;
+	REQUIRE(bpftime_map_update_elem(map, &key, value, 0) == 0);
+	union bpf_attr lookup {};
+	lookup.map_fd = map;
+	lookup.key = (uintptr_t)&key;
+	lookup.value = (uintptr_t)value;
+	REQUIRE(ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) == 0);
+	REQUIRE(value[requester / 4] == 0);
+	REQUIRE(value[error / 4] == 0);
+	uint64_t data, expected;
+	memcpy(&data, value + code / 4, 8);
+	memcpy(&address, value + addr / 4, 8);
+	REQUIRE(data != 0);
+	if (raw) {
+		REQUIRE(address == data + 4096);
+	} else {
+		REQUIRE(bpftime_probe_read((uintptr_t)&expected, 8, text, 0, 0) == 0);
+		REQUIRE(data == expected);
+	}
+	REQUIRE(ctx.handle_close(link) == 0);
+	value[requester / 4] = getpid();
+	REQUIRE(bpftime_map_update_elem(map, &key, value, 0) == 0);
+	REQUIRE(ctx.handle_sysbpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) == 0);
+	REQUIRE(value[requester / 4] == uint32_t(getpid()));
+	if (addr == 0)
+		REQUIRE(ctx.handle_close(prog) == 0);
+	REQUIRE_FALSE(bpftime_handler(prog, 3));
+	REQUIRE(ctx.handle_close(map) == 0);
+}
+
 TEST_CASE("Server publishes task offsets to a separate runtime", "[task-shm]")
 {
-	clear_analysis_env();
+	unsetenv("BPFTIME_RUN_WITH_KERNEL");
 	scoped_test_shm fixture("bpftime-task");
 	auto pid = fork();
 	REQUIRE(pid >= 0);

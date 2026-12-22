@@ -35,7 +35,9 @@ unsafe extern "C" {
     pub fn bpftime_map_update_elem(fd: i32, key: Ptr, value: Ptr, flags: u64) -> i64;
     pub fn bpftime_map_delete_elem(fd: i32, key: Ptr) -> i64;
     pub fn bpftime_translate_shared_map_type_to_kernel_map_type(ty: i32) -> i32;
-    pub fn bpftime_get_current_task_tpbase_offset() -> i64;
+    pub fn bpftime_get_current_pid_tgid(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    pub fn bpftime_get_current_task(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+    pub fn bpftime_probe_read(dst: usize, n: isize, src: usize, d: u64, e: u64) -> i64;
     pub fn bpftime_progs_create(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32;
     pub fn bpftime_link_create(fd: i32, args: Ptr) -> i32;
     pub fn bpftime_rs_attach_link(

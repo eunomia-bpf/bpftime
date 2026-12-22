@@ -286,7 +286,6 @@ Agent start-up (`runtime/src/config.rs`, read before the agent touches shared me
 | `BPFTIME_ENABLE_AGENT_IPC` | Non-empty and not `0`: start the agent's IPC socket even when the agent was not injected with `bpftime attach`. `bpftime` sets it when asked to. |
 | `BPFTIME_HOST_PROCFS` | Path of the host's procfs, used to translate container pids and tids to host ids. |
 | `BPFTIME_GO_SECCOMP` | Set to capture the loader's syscalls through seccomp user notification (rootless mode); also sends logs to the console when `BPFTIME_LOG_OUTPUT` is unset. |
-| `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` | Thread-pointer offset used to emulate the kernel's `task_struct` lookups for the system-analysis helpers (x86_64). |
 
 Syscall server (loader):
 
@@ -298,8 +297,6 @@ Syscall server (loader):
 | `BPFTIME_BTF_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/sys/kernel/btf/vmlinux`. |
 | `BPFTIME_PERF_STACK_BYTES` | `attach/perf_event_attach_impl/include/perf_event_sampler.hpp` | User stack bytes per software perf-event sample, 1024–65528. Default 8192. |
 | `BPFTIME_PERF_RING_PAGES` | `attach/perf_event_attach_impl/include/perf_event_sampler.hpp` | Data pages per thread of the software perf-event ring, up to 1024. Default 16. |
-| `BPFTIME_SYSTEM_ANALYSIS_TPBASE_ADDRESS` | `syscall_context.cpp` | With `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET`, the address that system-analysis requests read as the thread base (x86_64). |
-| `BPFTIME_SYSTEM_ANALYSIS_PTREGS_OFFSET` | `syscall_context.cpp` | `pt_regs` offset for userspace `sys_enter` emulation; `0` disables the emulation. |
 
 Text-segment transformer (`attach/text_segment_transformer/src/lib.rs`):
 

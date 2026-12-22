@@ -241,18 +241,12 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
         perf::poll(true)
     }
     match cmd {
-        LOOKUP => {
-            let rc = lookup(
-                fd,
-                key,
-                value,
-                bpftime_map_value_size_from_syscall(fd) as usize,
-            );
-            if rc == 0 {
-                analysis::complete(fd, value)
-            }
-            rc
-        }
+        LOOKUP => lookup(
+            fd,
+            key,
+            value,
+            bpftime_map_value_size_from_syscall(fd) as usize,
+        ),
         UPDATE => fd::change(fd, key, Some(value), flags),
         DELETE => fd::change(fd, key, None, 0),
         NEXT_KEY => bpftime_map_get_next_key(fd, key, value),
@@ -346,25 +340,121 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     }
     end
 }
-unsafe fn raw_trace(name: Name) -> Option<i32> {
-    if analysis::ptregs() == 0 || name.is_null() || CStr::from_ptr(name) != c"sys_enter" {
+// A raw tracepoint has no perf event fd. Keep the attachment in the
+// ordinary link table so close and program teardown both detach it.
+const SYS_ENTER: i32 = -1;
+const TRACEPOINT_PROG: i32 = 5;
+const RAW_TRACEPOINT_PROG: i32 = 17;
+
+// Bound the search by attachments made here, not the shared table capacity.
+// Always resolve the live link again, including after fd reuse.
+static LAST_ENTRY: AtomicI32 = AtomicI32::new(-1);
+pub(super) unsafe fn entry(fd: i32) -> Option<(i32, i32)> {
+    let link = bpftime_handler(fd, 2).cast::<Handler>().as_ref()?;
+    let (prog, target) = (link.ty, link.id);
+    let ty = bpftime_handler(prog, 3).cast::<Handler>().as_ref()?.ty;
+    match ty {
+        RAW_TRACEPOINT_PROG if target == SYS_ENTER => Some((prog, target)),
+        TRACEPOINT_PROG => {
+            let event = bpftime_handler(target, 4).cast::<Handler>().as_ref()?;
+            (event.ty == 2 && event.value == u64::from(utils::BPF_ENTRY)).then_some((prog, target))
+        }
+        _ => None,
+    }
+}
+pub(super) unsafe fn entries() -> impl Iterator<Item = (i32, i32)> {
+    (3..=LAST_ENTRY.load(Acquire)).filter_map(|fd| entry(fd))
+}
+pub(super) unsafe fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
+    let fd = fd::with_fd(make);
+    if fd >= 0 && entry(fd).is_some() {
+        LAST_ENTRY.fetch_max(fd, Release);
+    }
+    fd
+}
+
+unsafe fn raw_trace(arg: Ptr) -> Option<i32> {
+    let name = arg.cast::<Name>().read();
+    if name.is_null() || CStr::from_ptr(name) != c"sys_enter" {
         return None;
     }
-    unsafe extern "C" {
-        fn mkostemp(path: *mut u8, flags: i32) -> i32;
-        fn unlink(path: *const u8) -> i32;
+    let prog = arg.add(8).cast::<i32>().read();
+    if bpftime_handler(prog, 3)
+        .cast::<Handler>()
+        .as_ref()
+        .is_none_or(|p| p.ty != RAW_TRACEPOINT_PROG)
+    {
+        return Some(-EINVAL);
     }
-    let mut path = *b"/tmp/bpftime-mock.XXXXXX\0";
-    let fd = native(mkostemp(path.as_mut_ptr(), CLOEXEC));
-    if fd >= 0 {
-        unlink(path.as_ptr());
-    }
-    Some(fd)
+    let mut link = [prog, SYS_ENTER, 0];
+    Some(attach(|fd| {
+        bpftime_link_create(fd, link.as_mut_ptr().cast())
+    }))
 }
-pub(super) unsafe fn handle(cmd: i32, p: Ptr, n: usize) -> i32 {
+
+unsafe fn regs() -> u64 {
+    let task = bpftime_get_current_task(0, 0, 0, 0, 0);
+    let offset =
+        AtomicU64::from_ptr(&raw mut (*bpftime_config()).task_offsets).load(Acquire) as u16;
+    let mut stack = 0u64;
+    let dst = &raw mut stack as usize;
+    if task == 0
+        || bpftime_probe_read(dst, 8, task as usize + offset as usize, 0, 0) != 0
+        || stack == 0
+    {
+        return 0;
+    }
+    stack.wrapping_add(4096)
+}
+unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
+    let tls = bpftime_tls_state();
+    // An active execution already has a tail-call cache on this thread.
+    if !(*tls).cache.is_null() {
+        return;
+    }
+    for (prog, target) in entries() {
+        let raw = target == SYS_ENTER;
+        if !raw {
+            let event = bpftime_handler(target, 4).cast::<Handler>();
+            if event.is_null()
+                || !AtomicBool::from_ptr((&raw const (*event).enabled).cast_mut()).load(Acquire)
+            {
+                continue;
+            }
+            let caller = if tid == 0 {
+                bpftime_get_current_pid_tgid(0, 0, 0, 0, 0) as i32
+            } else {
+                tid as i32
+            };
+            if (*event).id > 0 && (*event).id != caller {
+                continue;
+            }
+        }
+        // A notification worker runs on behalf of the blocked syscall thread.
+        let saved = ((*tls).local, (*tls).host);
+        if tid != 0 {
+            let id = (getpid() as u64) << 32 | tid as u64;
+            (*tls).local = id;
+            (*tls).host = id;
+        }
+        let mut ctx = [0, BPF as u64, cmd as u64, p as u64, n as u64, 0, 0, 0];
+        let data = if raw {
+            ctx[0] = regs();
+            &mut ctx[..2]
+        } else {
+            &mut ctx[..]
+        };
+        let _ = program::execute(prog, data.as_mut_ptr().cast(), size_of_val(data), 1);
+        ((*tls).local, (*tls).host) = saved;
+    }
+}
+pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
     let host = || forward(cmd, p, n);
     if !active() {
         return host();
+    }
+    if !kernel() {
+        enter(cmd, p, n, tid);
     }
     // A failed feature probe must not leave its errno on the next BPF request.
     *__errno_location() = 0;
@@ -406,7 +496,7 @@ pub(super) unsafe fn handle(cmd: i32, p: Ptr, n: usize) -> i32 {
         FREEZE => 0,
         INFO => info(&*arg.cast()),
         TEST_RUN => program::test(arg, out).unwrap_or_else(host),
-        RAW_TRACE => raw_trace(arg.cast::<Name>().read()).unwrap_or_else(host),
+        RAW_TRACE => raw_trace(arg).unwrap_or_else(host),
         ATTACH | LINK => {
             let l = &*arg.cast::<Link>();
             let (prog, target) = if cmd == ATTACH {
@@ -417,7 +507,7 @@ pub(super) unsafe fn handle(cmd: i32, p: Ptr, n: usize) -> i32 {
             if kernel() && bpftime_is_perf_event_fd(target) == 0 {
                 return host();
             }
-            fd::with_fd(|fd| {
+            attach(|fd| {
                 if cmd == ATTACH {
                     return bpftime_rs_attach_link(fd, target, prog, null(), 0);
                 }

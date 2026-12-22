@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::helpers::local;
-use crate::ffi::{agent_config, bpftime_config, identity};
+use crate::ffi::{bpftime_config, identity};
 use core::cell::Cell;
 use core::sync::atomic::{
     AtomicU32, AtomicUsize,
@@ -140,14 +140,7 @@ unsafe fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
 // One atomic snapshot of the four byte offsets shared by the server.
 unsafe fn offsets() -> [usize; 4] {
     let word = super::load64(&raw const (*bpftime_config()).task_offsets);
-    let mut fields = [0, 16, 32, 48].map(|shift| (word >> shift) as u16 as usize);
-    let cfg = &*agent_config();
-    if cfg.has_system_analysis_tpbase_offset
-        && cfg.system_analysis_tpbase_offset <= (SIZE - 8) as u64
-    {
-        fields[1] = cfg.system_analysis_tpbase_offset as usize;
-    }
-    fields
+    [0, 16, 32, 48].map(|shift| (word >> shift) as u16 as usize)
 }
 pub fn tp_offset() -> i64 {
     return_if!(!SUPPORTED, -1);
