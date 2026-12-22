@@ -1,5 +1,3 @@
-# A fake SDK lets the agent's real exported entry point be exercised without
-# a GPU, including runtime/queue failures that are unsafe to induce on hardware.
 add_executable(bpftime_rocm_ebpf_tests ebpf_test.cpp)
 target_compile_features(bpftime_rocm_ebpf_tests PRIVATE cxx_std_23)
 target_link_libraries(bpftime_rocm_ebpf_tests PRIVATE bpftime_rocm_attach_impl)
@@ -21,6 +19,10 @@ add_custom_command(OUTPUT "${channel_test}"
     DEPENDS channel_test.hip ../device_helpers.hip ../rocm_channel_abi.hpp
     VERBATIM)
 add_custom_target(bpftime_rocm_channel_tests DEPENDS "${channel_test}")
+
+if(standalone)
+    return()
+endif()
 
 add_library(bpftime_rocm_test_sdk SHARED mock_sdk.cpp)
 set_target_properties(bpftime_rocm_test_sdk PROPERTIES OUTPUT_NAME rocprofiler-sdk

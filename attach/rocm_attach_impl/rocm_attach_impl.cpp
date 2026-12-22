@@ -1,6 +1,4 @@
 #include "rocm_attach_impl.hpp"
-#include "rocm_attach_private_data.hpp"
-#include "rocm_probe.hpp"
 #include <atomic>
 #include <climits>
 #include <map>
@@ -54,15 +52,9 @@ int rocm_attach_impl::detach_by_id(int id)
 	return 0;
 }
 
-int rocm_attach_impl::create_attach_with_ebpf_callback(
-	ebpf_run_callback &&, const attach_private_data &private_data,
-	int attach_type)
+int rocm_attach_impl::attach(const rocm_attach_data &data)
 {
-	if (attach_type != ATTACH_ROCM_PROBE_AND_RETPROBE)
-		return -ENOTSUP;
-	auto *data =
-		dynamic_cast<const rocm_attach_private_data *>(&private_data);
-	if (!data || data->func_name.empty())
+	if (data.func_name.empty())
 		return -EINVAL;
 	std::lock_guard lock(mutex);
 	auto &r = probes();
@@ -72,12 +64,11 @@ int rocm_attach_impl::create_attach_with_ebpf_callback(
 	const int id = r.next_id++;
 	auto probe = std::make_shared<rocm_probe>();
 	probe->id = id;
-	probe->kernel = data->func_name;
-	probe->at_return = data->is_ret_probe;
+	probe->kernel = data.func_name;
+	probe->at_return = data.is_ret_probe;
 	probe->entry = "bpftime_rocm_probe_" + std::to_string(id);
-	probe->maps = data->maps;
-	auto ir = compile_rocm_ebpf(data->instructions, probe->entry,
-				    probe->maps);
+	probe->maps = data.maps;
+	auto ir = compile_rocm_ebpf(data.instructions, probe->entry, probe->maps);
 	if (!ir)
 		return -EINVAL;
 	probe->ir = std::move(*ir);
@@ -87,7 +78,4 @@ int rocm_attach_impl::create_attach_with_ebpf_callback(
 	r.active.store(true);
 	return id;
 }
-extern "C" const auto bpftime_rocm_factory =
-	backend<rocm_attach_impl, rocm_attach_private_data,
-		ATTACH_ROCM_PROBE_AND_RETPROBE>;
 } // namespace bpftime::attach

@@ -26,6 +26,15 @@ cmake -S . -B build \
 cmake --build build --target bpftime-agent bpftime-syscall-server bpftime-cli-cpp -j6
 ```
 
+For the backend archive alone, configure its directory directly. This uses
+the same SDK and architecture without building the rest of bpftime.
+
+```sh
+cmake -S attach/rocm_attach_impl -B build-rocm \
+  -DBPFTIME_ROCM_ROOT=/opt/rocm/core-10.1 -DBPFTIME_LUTHIER_ARCH=gfx1201
+cmake --build build-rocm --target bpftime_rocm_attach_impl
+```
+
 Build this example separately with Make:
 
 ```sh
