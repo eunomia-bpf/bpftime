@@ -13,7 +13,7 @@ while IFS= read -r -d '' file; do
     "$llvm/llvm-cov" export --format=lcov --instr-profile="build/profraw/$id.profdata" \
         --ignore-filename-regex='(/\.cargo/|/rustc/|/third_party/|/tests/)' "$file"
 done < <(find "$@" -type f -executable \( -name 'bpftime*' -o -name 'libbpftime*.so' \) -print0) |
-    perl -MCwd=abs_path -pe 's/^SF:(.*)/"SF:".abs_path($1)/e' > build/rust.info
+    perl -MCwd=abs_path -pe 's{^SF:(.+)}{"SF:".(abs_path($1) // $1)}e' > build/rust.info
 
 grep -q '^SF:.*\.rs$' build/rust.info
 grep -Eq '^LH:[1-9]' build/rust.info
@@ -24,15 +24,18 @@ for dir in "$@"; do
         dirs+=(--directory "$dir")
     fi
 done
+capture_ignore=()
+merge_ignore=()
+if ! lcov --version | grep -q 'version 1\.'; then
+    # lcov 2 checks unmatched exclusions and malformed or empty Rust records.
+    capture_ignore=(--ignore-errors unused)
+    merge_ignore=(--ignore-errors format,empty)
+fi
 if (( ${#dirs[@]} )); then
     gcc_version=$("${CC:-cc}" -dumpversion)
     gcov=$(command -v "gcov-${gcc_version%%.*}" || command -v gcov)
-    # lcov 2 fails on an --exclude pattern that matches nothing; lcov 1 has no
-    # `unused` error class and rejects it.
-    ignore=()
-    lcov --version | grep -q 'version 1\.' || ignore=(--ignore-errors unused)
-    lcov --capture "${dirs[@]}" --gcov-tool "$gcov" --exclude '/usr/*' "${ignore[@]}" \
+    lcov --capture "${dirs[@]}" --gcov-tool "$gcov" --exclude '/usr/*' "${capture_ignore[@]}" \
         --output-file build/native.info
     reports+=(-a build/native.info)
 fi
-lcov "${reports[@]}" -o lcov.info
+lcov "${reports[@]}" "${merge_ignore[@]}" -o lcov.info
