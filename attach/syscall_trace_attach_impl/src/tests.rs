@@ -3,14 +3,7 @@ extern crate std;
 
 use super::*;
 use crate::syscall_table::*;
-use std::{
-    cell::{Cell, RefCell},
-    ffi::CString,
-    format,
-    string::ToString,
-    thread,
-    vec::Vec,
-};
+use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
 include!("../../base_attach_impl/test/callbacks.rs");
 fn event(name: &str) -> Probe {
@@ -21,15 +14,11 @@ fn event(name: &str) -> Probe {
 
 #[test]
 fn resolve_tracepoints_and_probes() {
+    let table = include_str!(concat!(env!("OUT_DIR"), "/syscall_id_list.h"));
     let number = |name: &str| {
-        include_str!(concat!(env!("OUT_DIR"), "/syscall_id_list.h"))
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .find(|(key, _)| *key == name)
-            .unwrap()
-            .1
-            .parse::<i32>()
-            .unwrap()
+        let mut calls = table.lines().filter_map(|s| s.split_once(' '));
+        let (_, nr) = calls.find(|&(key, _)| key == name).unwrap();
+        nr.parse::<i32>().unwrap()
     };
     let read = number("read");
     for (name, nr, enter, kind) in [
@@ -59,8 +48,7 @@ fn resolve_tracepoints_and_probes() {
     ] {
         let p = parse(name).unwrap();
         let call = name.rsplit('_').next().unwrap();
-        let nr = number(call);
-        assert_eq!((p.nr, p.abi), (nr, abi));
+        assert_eq!((p.nr, p.abi), (number(call), abi));
     }
     for bad in ["", "not-a-tracepoint", "123suffix"] {
         assert!(matches!(parse(bad), Err(-22)));
@@ -68,16 +56,14 @@ fn resolve_tracepoints_and_probes() {
 }
 
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Trace {
-    unsafe extern "C" fn run<R, F: Fn(usize, &[u8]) -> R>(
-        data: Addr,
-        i: usize,
-        ctx: Addr,
-        len: usize,
-    ) {
+    unsafe extern "C" fn run<R, F>(data: Addr, i: usize, ctx: Addr, len: usize)
+    where
+        F: Fn(usize, &[u8]) -> R,
+    {
         let f = &*data.cast::<F>();
         f(i, core::slice::from_raw_parts(ctx.cast(), len));
     }
-    unsafe extern "C" fn store(_: Addr, _: usize, _: Addr) {}
+    extern "C" fn store(_: Addr, _: usize, _: Addr) {}
     Trace {
         callbacks: core::ptr::from_ref(callback).cast_mut().cast(),
         orig: AtomicPtr::new(null_mut()),
@@ -99,12 +85,9 @@ fn detach(t: &Trace, id: i32) {
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
-    bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&b| i64::from_ne_bytes(b))
-        .collect()
+    let (words, rest) = bytes.as_chunks::<8>();
+    assert!(rest.is_empty());
+    words.iter().copied().map(i64::from_ne_bytes).collect()
 }
 
 fn call(nr: i32) -> [i64; 10] {
@@ -119,13 +102,9 @@ fn global_and_filtered_dispatch() {
     let t = trace(&record);
     let read = event("syscalls/sys_enter_read");
     let write = event("syscalls/sys_enter_write");
-    let [all, r, w, exit] = [
-        event("raw_syscalls/sys_enter"),
-        read,
-        write,
-        event("syscalls/sys_exit_read"),
-    ]
-    .map(|p| attach(&t, 2, p));
+    let all = event("raw_syscalls/sys_enter");
+    let exit = event("syscalls/sys_exit_read");
+    let [all, r, w, exit] = [all, read, write, exit].map(|p| attach(&t, 2, p));
     let check = |nr, expected: &[usize]| {
         assert_eq!(t.dispatch(&call(nr), || 42), 42);
         let entries = seen.take();
@@ -160,7 +139,7 @@ fn direct_arguments_and_accept_alias() {
     for name in ["do_mmap", "__sys_connect", "__sys_accept4"] {
         let p = parse(name).unwrap();
         let frames = RefCell::new(Vec::new());
-        let record = |i, b: &[u8]| frames.borrow_mut().push((i, b.len(), words(b)));
+        let record = |i, b: &[u8]| frames.borrow_mut().push((i, words(b)));
         let t = trace(&record);
         let ids = [8, 9].map(|kind| attach(&t, kind, p));
         let numbers = [p.nr, ACCEPT];
@@ -174,12 +153,10 @@ fn direct_arguments_and_accept_alias() {
             assert_eq!(result, i as i64 + 1);
             assert_eq!(originals, result);
             let frames = frames.take();
-            assert_eq!(frames.len(), 2);
-            for (i, (slot, size, _)) in frames.iter().enumerate() {
-                assert_eq!((*slot, *size), (i, len * 8));
-            }
-            let r = &frames[0].2;
-            assert_eq!(frames[1].2[rv], result);
+            let [(enter, r), (exit, ret)] = frames.as_array::<2>().unwrap();
+            assert_eq!((*enter, *exit), (0, 1));
+            assert_eq!((r.len(), ret.len()), (len, len));
+            assert_eq!(ret[rv], result);
             let values = args.map(|i| r[i]);
             if p.abi == 1 {
                 assert_eq!(values, [0, 7, 0x2000, 16, 0x80000]);
@@ -191,9 +168,7 @@ fn direct_arguments_and_accept_alias() {
                 assert_eq!(values[3], if flags { 0x80000 } else { 0 });
             }
         }
-        for id in ids {
-            detach(&t, id);
-        }
+        ids.into_iter().for_each(|id| detach(&t, id));
         for &nr in calls {
             t.dispatch(&call(nr), || 0);
         }
@@ -203,12 +178,11 @@ fn direct_arguments_and_accept_alias() {
 
 #[test]
 fn lifecycle_contexts_and_errno() {
+    let errno = unsafe { &*__errno_location() };
     let events = RefCell::new(Vec::new());
     let record = |i, b: &[u8]| {
         events.borrow_mut().push((i, b.to_vec()));
-        unsafe {
-            *__errno_location() = 5;
-        }
+        errno.set(5);
     };
     let t = trace(&record);
     let ids = [1, 2, 3].map(|event| attach(&t, 2, Probe { event, ..DEFAULT }));
@@ -216,11 +190,9 @@ fn lifecycle_contexts_and_errno() {
     bpftime_trace_process(&t, true);
     bpftime_trace_process(&t, false);
     for nr in [EXIT, EXIT_GROUP] {
-        unsafe {
-            *__errno_location() = 16;
-        }
+        errno.set(16);
         t.dispatch(&call(nr), || 0);
-        assert_eq!(unsafe { *__errno_location() }, 16);
+        assert_eq!(errno.get(), 16);
     }
     let events = events.take();
     let sizes: Vec<_> = events.iter().map(|(i, b)| (*i, b.len())).collect();
@@ -229,22 +201,23 @@ fn lifecycle_contexts_and_errno() {
     assert!(tid() > 0);
     assert_eq!(fork[24..28], tid().to_ne_bytes());
     assert_eq!(fork[44..48], 123i32.to_ne_bytes());
-    for id in ids {
-        detach(&t, id);
-    }
+    ids.into_iter().for_each(|id| detach(&t, id));
 }
 
 #[test]
 fn overrides_and_failed_exit_preserve_errno() {
+    let errno = unsafe { &*__errno_location() };
     for phase in [Some(true), Some(false), None] {
         let calls = RefCell::new(Vec::new());
-        let original = Cell::new(0);
-        let record = |index, _: &[u8]| unsafe {
+        let mut originals = 0;
+        let record = |index, _: &[u8]| {
             calls.borrow_mut().push(index);
-            *__errno_location() = 5;
+            errno.set(5);
             if phase.is_some() {
-                let cb = &(*state()).override_cb;
-                cb.set.unwrap()(cb.data, 0, 42);
+                unsafe {
+                    let cb = &(*state()).override_cb;
+                    cb.set.unwrap()(cb.data, 0, 42);
+                }
             } else if index == 0 {
                 return -5;
             }
@@ -257,16 +230,14 @@ fn overrides_and_failed_exit_preserve_errno() {
         if phase.is_none() {
             attach(&t, 2, event("raw_syscalls/sys_exit"));
         }
-        unsafe {
-            *__errno_location() = 16;
-        }
+        errno.set(16);
         let result = t.dispatch(&call(probe.nr), || {
-            original.set(original.get() + 1);
+            originals += 1;
             1
         });
-        assert_eq!(unsafe { *__errno_location() }, 16);
+        assert_eq!(errno.get(), 16);
         assert_eq!(result, phase.map_or(1, |_| 42));
-        assert_eq!(original.get(), i32::from(phase != Some(true)));
+        assert_eq!(originals, i32::from(phase != Some(true)));
         let expected: &[usize] = if phase.is_some() { &[0] } else { &[0, 1] };
         assert_eq!(calls.take(), expected);
         assert!(unsafe { (*state()).override_cb.set.is_none() });
@@ -308,9 +279,7 @@ fn reentry_detach_and_trampoline_teardown() {
     let mut t = trace(&record);
     id.set(attach(&t, 2, DEFAULT));
     t.orig.store(original as *mut (), Release);
-    unsafe {
-        bpftime_trace_set_global(&mut t);
-    }
+    unsafe { bpftime_trace_set_global(&mut t) };
     assert_eq!(CURRENT.load(Acquire), &raw mut t);
     assert_eq!(dispatch(), 2);
     assert_eq!(CALLS.load(Relaxed), 2);
