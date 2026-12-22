@@ -72,7 +72,7 @@ jobs:
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf vm/llvm-jit
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Enable ccache

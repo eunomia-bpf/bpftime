@@ -109,7 +109,6 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   target_include_directories(bpftime_seccomp_failure_tests PRIVATE
     "../runtime/include"
     ${SPDLOG_INCLUDE}
-    ${PERF_EVENT_ATTACH_IMPL_INCLUDE}
   )
   target_link_libraries(bpftime_seccomp_failure_tests PRIVATE
     syscall_notifier_rs runtime Catch2::Catch2WithMain spdlog::spdlog)
@@ -137,9 +136,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Architecture guard: fail configure if the syscall server regains a
 # Frida/Capstone-bearing attach/ dependency. It greps the actual sources.
-# bpftime_perf_event_attach_impl is the one allowed target and its headers are
-# bare-name includes, so any attach target name or attach/ include path in a
-# source is a violation.
+# The perf event backend exposes a C ABI and requires no attach headers.
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   file(GLOB _syscall_server_sources

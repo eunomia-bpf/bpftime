@@ -20,7 +20,6 @@ jobs:
             third_party/bpftool third_party/spdlog third_party/argparse third_party/Catch2 third_party/ubpf
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-          cargo fetch --locked --manifest-path third_party/bpftime-inline-hook/Cargo.toml
       - name: Build and run inline probes
         run: |
           cmake -S . -B build-inline -DCMAKE_BUILD_TYPE=Release \

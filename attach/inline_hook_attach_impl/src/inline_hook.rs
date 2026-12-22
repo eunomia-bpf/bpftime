@@ -15,39 +15,17 @@ const LEAVE: i32 = 7;
 const FILTER: i32 = 1008;
 const REPLACE: i32 = 1009;
 const TYPES: [i32; 4] = [ENTRY, LEAVE, FILTER, REPLACE];
-const LIVE: u64 = 2;
-const QUIESCENT: u64 = 1;
 
-// include/inline_hook.h
-#[repr(C)]
-struct Context {
-    args: [u64; 8],
-    retval: u64,
-    sp: u64,
-    ip: u64,
-    flags: u64,
-    override_value: u64,
-    overridden: u64,
-    gpr: [u64; 32],
-}
-
-type Callback = unsafe extern "C" fn(*mut Context, *const Site);
-#[repr(C)]
-struct Options {
-    entry: Callback,
-    leave: Option<Callback>,
-    replace: Callback,
-    user: *const Site,
-    flags: u64,
-}
+#[cfg(all(test, not(feature = "native-tests")))]
+use tests::{ih_detach, ih_set_leave};
+use verihook::{
+    ih_attach, ih_enable, ih_reclaim_quiescent, Callback, Context, Options, IH_LIVE, IH_QUIESCENT,
+};
+#[cfg(any(not(test), feature = "native-tests"))]
+use verihook::{ih_detach, ih_set_leave};
 
 include!("../../common/ops.rs");
 extern "C" {
-    fn ih_attach(target: Addr, options: &Options, handle: *mut Addr) -> i32;
-    fn ih_detach(handle: Addr) -> i32;
-    fn ih_enable(handle: Addr) -> i32;
-    fn ih_reclaim_quiescent(handle: Addr) -> i32;
-    fn ih_set_leave(handle: Addr, leave: Option<Callback>) -> i32;
     fn getenv(name: Str) -> Str;
     fn pthread_once(once: *mut i32, init: unsafe extern "C" fn()) -> i32;
     fn pthread_atfork(
@@ -111,7 +89,7 @@ struct Link {
 }
 struct State {
     pc: Addr,
-    handle: Addr,
+    handle: *mut verihook::Site,
     head: *mut Link,
     fault: i32,
 }
@@ -291,11 +269,11 @@ unsafe fn arm(site: &Site, state: &mut State, pc: Addr, kind: i32) -> i32 {
         return if rc < 0 { rc } else { ih_enable(state.handle) };
     }
     let mut options = Options {
-        entry: dispatch::<ENTRY>,
+        entry: Some(dispatch::<ENTRY>),
         leave,
-        replace: dispatch::<FILTER>,
-        user: site,
-        flags: LIVE,
+        replace: Some(dispatch::<FILTER>),
+        user: core::ptr::from_ref(site).cast_mut().cast(),
+        flags: IH_LIVE,
     };
     let mut rc = ih_attach(pc, &options, &mut state.handle);
     // A failed live patch never implies permission to stop executing a page.
@@ -303,7 +281,7 @@ unsafe fn arm(site: &Site, state: &mut State, pc: Addr, kind: i32) -> i32 {
         && state.handle.is_null()
         && cstr(getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())) == c"1"
     {
-        options.flags = QUIESCENT;
+        options.flags = IH_QUIESCENT;
         rc = ih_attach(pc, &options, &mut state.handle);
     }
     if !state.handle.is_null() {
@@ -566,8 +544,8 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
     r
 }
 
-unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: *const Site) {
-    let site = &*site;
+unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
+    let site = &*site.cast::<Site>();
     if process_attach_callbacks_suppressed.load(Acquire) {
         return;
     }
@@ -726,16 +704,14 @@ mod tests {
 
     static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
-    #[no_mangle]
-    extern "C" fn ih_set_leave(_: Addr, leave: Option<Callback>) -> i32 {
+    pub(super) fn ih_set_leave(_: *mut verihook::Site, leave: Option<Callback>) -> i32 {
         if leave.is_none() {
             ATTEMPTS.fetch_add(1, Release);
         }
         0
     }
 
-    #[no_mangle]
-    extern "C" fn ih_detach(_: Addr) -> i32 {
+    pub(super) fn ih_detach(_: *mut verihook::Site) -> i32 {
         0
     }
 

@@ -27,4 +27,4 @@
 	url = https://github.com/eunomia-bpf/Luthier.git
 [submodule "third_party/bpftime-inline-hook"]
 	path = third_party/bpftime-inline-hook
-	url = https://github.com/eunomia-bpf/bpftime-inline-hook
+	url = https://github.com/eunomia-bpf/verihook
