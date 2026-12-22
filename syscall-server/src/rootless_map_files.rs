@@ -33,13 +33,7 @@ fn stat(path: &Path) -> (i32, File) {
     (rc as i32, File { dev, ino })
 }
 
-#[no_mangle]
-extern "C" fn bpftime_pick_file(
-    rc: i32,
-    root: Option<&File>,
-    local: Option<&File>,
-    file: File,
-) -> i32 {
+fn pick_file(rc: i32, root: Option<&File>, local: Option<&File>, file: File) -> i32 {
     match rc {
         _ if !cfg!(target_os = "linux") => 0,
         0 if root.is_some_and(|s| file.matches(s)) => 1,
@@ -53,19 +47,6 @@ unsafe fn parse(path: Name) -> Option<(i32, (u64, u64))> {
         return None;
     }
     maps::parse(CStr::from_ptr(path).to_bytes())
-}
-#[no_mangle]
-unsafe extern "C" fn parse_map_files_path(
-    path: Name,
-    pid: &mut i32,
-    start: &mut u64,
-    end: &mut u64,
-) -> bool {
-    let Some(link) = parse(path) else {
-        return false;
-    };
-    (*pid, (*start, *end)) = link;
-    true
 }
 
 pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> Option<()> {
@@ -96,7 +77,7 @@ pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> 
     } else {
         None
     };
-    match bpftime_pick_file(rc, Some(&root), local.as_ref(), file) {
+    match pick_file(rc, Some(&root), local.as_ref(), file) {
         1 => (),
         2 => *path = out.logical,
         _ => return None,
@@ -104,13 +85,8 @@ pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> 
     Some(())
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_resolve_file(path: Name, out: &mut Resolution) -> bool {
+unsafe fn resolve_file(path: Name, out: &mut Resolution) -> bool {
     parse(path).and_then(|link| resolve(link, out)).is_some()
-}
-#[no_mangle]
-unsafe extern "C" fn open_map_files(path: Name, flags: i32, mode: u32) -> i32 {
-    posix(open_backing(path, flags, mode))
 }
 pub(super) unsafe fn open_backing(path: Name, flags: i32, mode: u32) -> i32 {
     if cfg!(target_os = "macos") {
@@ -120,13 +96,12 @@ pub(super) unsafe fn open_backing(path: Name, flags: i32, mode: u32) -> i32 {
         logical: [0; 4096],
         accessible: [0; 4096],
     };
-    if !bpftime_resolve_file(path, &mut out) {
+    if !resolve_file(path, &mut out) {
         return EACCES;
     }
     open(&out.accessible, flags, mode)
 }
-#[no_mangle]
-pub(super) unsafe extern "C" fn fopen_map_files(path: Name, flags: Name) -> Ptr {
+pub(super) unsafe fn fopen_map_files(path: Name, flags: Name) -> Ptr {
     if flags.is_null() || cfg!(target_os = "macos") {
         posix(if cfg!(target_os = "macos") {
             -78
@@ -144,7 +119,7 @@ pub(super) unsafe extern "C" fn fopen_map_files(path: Name, flags: Name) -> Ptr 
     };
     let access = if has(b'+') { 2 } else { i32::from(create != 0) };
     let oflag = create | access | if has(b'e') { CLOEXEC } else { 0 };
-    let fd = open_map_files(path, oflag, 0o666);
+    let fd = posix(open_backing(path, oflag, 0o666));
     if fd < 0 {
         return null_mut();
     }
@@ -153,4 +128,40 @@ pub(super) unsafe extern "C" fn fopen_map_files(path: Name, flags: Name) -> Ptr 
         close(fd);
     }
     fp
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exact_links_and_file_identity() {
+    assert_eq!(
+        maps::parse(b"/proc/1234/map_files/7f0000-7f1000"),
+        Some((1234, (0x7f0000, 0x7f1000)))
+    );
+    assert!(maps::parse(b"/proc/1/map_files/0-1").is_some());
+    assert!(unsafe { parse(core::ptr::null()) }.is_none());
+    for s in [
+        "",
+        "/proc/0/map_files/1-2",
+        "/proc/1/map_files/2-1",
+        "/proc/1/map_files/1-1",
+        "/proc/1/map_files/1-2/trailer",
+        "/proc/abc/map_files/1-2",
+        "/proc/1/maps/1-2",
+    ] {
+        assert!(maps::parse(s.as_bytes()).is_none());
+    }
+    let choose = |rc, dev, ino, want| {
+        let st = File { dev, ino };
+        pick_file(rc, Some(&st), Some(&st), File { dev: 1, ino: want })
+    };
+    for dev in [1, 2] {
+        assert_eq!(choose(0, dev, 42, 42), 1);
+        for err in [EPERM, EACCES] {
+            assert_eq!(choose(err, dev, 42, 42), 2)
+        }
+    }
+    assert_eq!(choose(EACCES, 1, 43, 42), 0);
+    assert_eq!(choose(-2, 1, 42, 42), 0);
+    assert_eq!(choose(0, 1, 99, 0), 1);
+    assert_eq!(choose(EPERM, 2, 99, 0), 0);
 }

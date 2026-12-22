@@ -31,9 +31,16 @@ struct Response {
     flags: u32,
 }
 const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24);
-#[export_name = "bpftime_seccomp_listener"]
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
 static DISPATCH: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(test, native_tests))]
+mod tests;
+#[cfg(all(test, native_tests))]
+use tests::{
+    passthrough as bpftime_syscall_server__dispatch_raw_syscall, pthread_create, pthread_detach,
+    raw,
+};
+#[cfg(not(all(test, native_tests)))]
 unsafe extern "C" {
     fn pthread_create(
         tid: *mut usize,
@@ -116,7 +123,7 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
     }
     // Never hold the dispatch lock across an epoll wait.
     let call = || {
-        #[cfg(all(feature = "context", not(test)))]
+        #[cfg(all(feature = "context", any(not(test), native_tests)))]
         if nr == BPF {
             return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into();
         }
@@ -303,8 +310,7 @@ unsafe fn listen() -> Option<i32> {
     let fd = raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0);
     (fd >= 0).then_some(fd as i32)
 }
-#[export_name = "bpftime_install_seccomp"]
-pub(super) unsafe extern "C" fn install() -> bool {
+pub(super) unsafe fn install() -> bool {
     if getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
         return false;
     }

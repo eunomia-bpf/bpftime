@@ -48,6 +48,7 @@ unsafe fn native(rc: i32) -> i32 {
         rc
     }
 }
+#[cfg(any(not(test), native_tests))]
 fn edge(rc: i64) -> i64 {
     if (-4095..0).contains(&rc) {
         posix(rc as i32) as i64
@@ -193,18 +194,6 @@ unsafe extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
         -1
     }
 }
-#[cfg(not(feature = "preload"))]
-#[no_mangle]
-unsafe extern "C" fn bpftime_context_hooks(enable: bool) {
-    if enable {
-        if init() {
-            fd::install()
-        }
-    } else {
-        bpftime_fd_hooks(None, None, bpftime_is_epoll_handler)
-    }
-}
-
 // Temporary private storage for variable-sized kernel ABI buffers. Never
 // re-enter the interposed mmap or munmap through these calls.
 struct Buffer(Ptr, usize);
@@ -230,3 +219,6 @@ impl Drop for Buffer {
         }
     }
 }
+
+#[cfg(all(test, native_tests))]
+pub(crate) mod tests;

@@ -3,12 +3,15 @@ use super::{CStr, Path, EINVAL};
 
 #[cfg(not(target_os = "macos"))]
 unsafe extern "C" {
-    #[cfg_attr(not(test), link_name = "bpftime_perf_event_raw")]
-    #[cfg_attr(test, link_name = "syscall")]
+    #[cfg_attr(any(not(test), native_tests), link_name = "bpftime_perf_event_raw")]
+    #[cfg_attr(all(test, not(native_tests)), link_name = "syscall")]
     pub(super) fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
 }
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "context", feature = "notifier")
+))]
 const FUTEX: i64 = if X86 { 202 } else { 98 };
 #[cfg(target_os = "macos")]
 const UL_COMPARE_AND_WAIT: u32 = 1 | 0x01000000; // ULF_NO_ERRNO
@@ -20,6 +23,7 @@ unsafe extern "C" {
 
 // The kernel checks the expected word before sleeping. Callers recheck
 // their predicate after every return, including EINTR, EAGAIN and spurious wakes.
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -33,6 +37,7 @@ pub(super) fn wait_word(word: *mut u32, expected: u32) {
     }
 }
 
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) fn wake_word(word: *mut u32, count: i32) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -143,6 +148,7 @@ pub(super) const FLOCK: i64 = if X86 { 73 } else { 32 };
 pub(super) const RENAMEAT: i64 = if X86 { 264 } else { 38 };
 pub(super) const OPENAT: i64 = if X86 { 257 } else { 56 };
 pub(super) const FSTATAT: i64 = if X86 { 262 } else { 79 };
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) const READ: i64 = if X86 { 0 } else { 63 };
 pub(super) const CLOSE: i64 = if X86 { 3 } else { 57 };
 pub(super) const AT_FDCWD: i64 = -100;
@@ -150,8 +156,10 @@ pub(super) const CLOEXEC: i32 = 0o2000000;
 pub(super) const WRITE: i64 = if X86 { 1 } else { 64 };
 pub(super) const FSTAT: i64 = if X86 { 5 } else { 80 };
 pub(super) const FCNTL: i64 = if X86 { 72 } else { 25 };
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) const READLINKAT: i64 = if X86 { 267 } else { 78 };
 pub(super) const IOCTL: i64 = if X86 { 16 } else { 29 };
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 pub(super) const DIRECTORY: i64 = if cfg!(target_arch = "aarch64") {
     0o40000
 } else {

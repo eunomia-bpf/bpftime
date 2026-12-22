@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
-#[cfg(all(feature = "context", target_os = "linux", not(test)))]
+#[cfg(all(feature = "context", target_os = "linux"))]
 mod context;
 mod local_epoll;
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 mod maps;
 mod sys;
 use sys::*;
@@ -19,13 +23,16 @@ mod log_output;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod rootless_agent;
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 mod rootless_map_files;
 #[cfg(all(
     feature = "notifier",
+    any(not(test), native_tests),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod seccomp_notifier;
+#[cfg(any(test, feature = "context", feature = "notifier"))]
 mod utils;
 
 type Ptr = *mut c_void;
@@ -158,6 +165,7 @@ type Name = *const c_char;
 unsafe extern "C" {
     fn getenv(name: Name) -> Name;
     fn atexit(f: extern "C" fn()) -> i32;
+    #[cfg(any(test, feature = "context", feature = "notifier"))]
     safe fn bpftime_global_shm_is_initialized() -> bool;
 }
 
