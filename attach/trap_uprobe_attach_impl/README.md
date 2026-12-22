@@ -137,7 +137,7 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `../base_attach_impl/uprobe_attach_types.hpp` | Shared attach type ids and callback signatures |
 | `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
-| `src/probes.rs`, `src/patch/faults.rs` | Workspace tests for probe dispatch and patch failures |
+| `tests/unit/` | Workspace tests for probe dispatch and patch failures |
 | `tests/` | Rust integration tests for the inline manager and late injection |
 
 The tests run natively and under `qemu-user` for riscv64; see

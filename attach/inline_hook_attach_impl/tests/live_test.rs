@@ -2,7 +2,7 @@
 extern crate std;
 use super::*;
 use std::{ffi::CString, format, thread};
-include!("../base_attach_impl/test/callbacks.rs");
+include!("../../base_attach_impl/test/callbacks.rs");
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
 // round trip stays entirely in assembly so no Rust frame is abandoned.

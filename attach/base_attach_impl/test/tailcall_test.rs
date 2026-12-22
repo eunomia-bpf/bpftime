@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-include!("test/support.rs");
+include!("support.rs");
 use std::sync::atomic::Ordering::*;
 
 extern "C" {
