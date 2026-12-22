@@ -65,10 +65,11 @@ if(BPFTIME_LLVM_JIT OR ENABLE_EBPF_VERIFIER)
     set(aot_lib ${aot_dir}/${rust_triple}/release/libbpftime_aot.a)
     add_custom_command(OUTPUT ${aot_lib}
       COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_linker}
-              ${cargo_build} bpftime_aot --features llvmbpf-compiler
-              --target-dir ${aot_dir}
+              ${CARGO_EXECUTABLE} rustc --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/aot/Cargo.toml
+              --locked --offline ${rust_target} --crate-type staticlib --release
+              -p bpftime_aot --features llvmbpf-compiler --target-dir ${aot_dir}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-      DEPENDS aot/lib.rs aot/Cargo.toml ${rust_workspace} ../vm/vm-core/src/elf.rs
+      DEPENDS aot/lib.rs aot/Cargo.toml aot/Cargo.lock ../vm/vm-core/src/elf.rs
               ${llvmbpf_sources}
       VERBATIM)
     add_custom_target(syscall_aot DEPENDS ${aot_lib})

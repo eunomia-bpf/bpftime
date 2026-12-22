@@ -12,8 +12,5 @@ crate-type = ["rlib", "staticlib"]
 bpftime_runtime = { path = "../../runtime" }
 bpftime_attach_common = { path = "../common" }
 
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
-
 [features]
 native-tests = []

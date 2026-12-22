@@ -15,6 +15,42 @@ const FILTER: i32 = 1008;
 const REPLACE: i32 = 1009;
 const TYPES: [i32; 4] = [ENTRY, LEAVE, FILTER, REPLACE];
 
+// Stable C ABI from third_party/bpftime-inline-hook/include/inline_hook.h.
+mod verihook {
+    use core::ffi::c_void;
+    pub enum Site {}
+    #[repr(C)]
+    pub struct Context {
+        pub args: [u64; 8],
+        pub retval: u64,
+        pub sp: u64,
+        pub ip: u64,
+        pub flags: u64,
+        pub override_value: u64,
+        pub overridden: u64,
+        pub gpr: [u64; 32],
+    }
+    pub type Callback = unsafe extern "C" fn(*mut Context, *mut c_void);
+    #[repr(C)]
+    pub struct Options {
+        pub entry: Option<Callback>,
+        pub leave: Option<Callback>,
+        pub replace: Option<Callback>,
+        pub user: *mut c_void,
+        pub flags: u64,
+    }
+    pub const IH_QUIESCENT: u64 = 1;
+    pub const IH_LIVE: u64 = 2;
+    extern "C" {
+        pub fn ih_attach(target: *mut c_void, opts: *const Options, out: *mut *mut Site) -> i32;
+        pub fn ih_enable(site: *mut Site) -> i32;
+        pub fn ih_reclaim_quiescent(site: *mut Site) -> i32;
+        #[cfg(any(not(test), feature = "native-tests"))]
+        pub fn ih_detach(site: *mut Site) -> i32;
+        #[cfg(any(not(test), feature = "native-tests"))]
+        pub fn ih_set_leave(site: *mut Site, leave: Option<Callback>) -> i32;
+    }
+}
 #[cfg(all(test, not(feature = "native-tests")))]
 use tests::{ih_detach, ih_set_leave};
 use verihook::{

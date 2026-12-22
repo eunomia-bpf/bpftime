@@ -4,7 +4,6 @@ members = [
     "runtime",
     "agent",
     "syscall-server",
-    "syscall-server/aot",
     "vm/vm-core",
     "tools/object",
     "tools/cli",
@@ -23,7 +22,7 @@ members = [
     "attach/simple_attach_impl",
     "attach/nv_attach_impl",
 ]
-exclude = ["third_party", "example", "benchmark", "vm/llvm-jit"]
+exclude = ["third_party", "example", "benchmark", "vm/llvm-jit", "syscall-server/aot"]
 
 [workspace.package]
 version = "0.1.0"

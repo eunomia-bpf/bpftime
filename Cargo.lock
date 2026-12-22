@@ -31,13 +31,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bpftime_aot"
-version = "0.1.0"
-dependencies = [
- "llvmbpf-compiler",
-]
-
-[[package]]
 name = "bpftime_attach_base"
 version = "0.1.0"
 dependencies = [
@@ -68,7 +61,6 @@ version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
  "bpftime_runtime",
- "verihook",
 ]
 
 [[package]]
@@ -161,25 +153,3 @@ dependencies = [
 [[package]]
 name = "frida_bootstrap"
 version = "1.0.0"
-
-[[package]]
-name = "inline-hook-core"
-version = "0.1.0"
-
-[[package]]
-name = "llvmbpf-compiler"
-version = "0.1.0"
-dependencies = [
- "llvmbpf-compiler-core",
-]
-
-[[package]]
-name = "llvmbpf-compiler-core"
-version = "0.1.0"
-
-[[package]]
-name = "verihook"
-version = "0.1.0"
-dependencies = [
- "inline-hook-core",
-]

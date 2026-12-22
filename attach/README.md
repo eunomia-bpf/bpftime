@@ -37,8 +37,9 @@ Do not add a new shared object under `attach/` without explicit user approval.
 
 ## Optional Linux inline probes
 
-The workspace resolves the local `verihook` crate even when inline probes
-are disabled. Initialize its submodule before any offline workspace build.
+Offline workspace builds do not require `third_party/bpftime-inline-hook`
+when inline probes are disabled; initialize it only when enabling
+`BPFTIME_ENABLE_INLINE_HOOK=ON`.
 To enable inline probes on Linux x86-64 or AArch64, use a fresh build directory.
 
 ```sh

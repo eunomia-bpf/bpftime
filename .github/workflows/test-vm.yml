@@ -134,7 +134,7 @@ jobs:
       shell: bash
       run: |
         export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
-        cargo build --release --locked --offline -p bpftime_aot --features llvmbpf-compiler --target-dir vm/build
+        cargo build --manifest-path syscall-server/aot/Cargo.toml --release --locked --offline -p bpftime_aot --features llvmbpf-compiler --target-dir vm/build
         c++ -Ivm/vm-core/include -Ivm/compat/include vm/vm-core/aot_conformance.cpp \
           vm/build/release/libbpftime_aot.a vm/build/vm-core/libbpftime_vm.a \
           vm/build/compat/ubpf-vm/ubpf/lib/libubpf.a -ldl -lpthread -o vm/build/aot_conformance

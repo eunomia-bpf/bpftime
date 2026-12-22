@@ -63,6 +63,9 @@ if(probe)
 endif()
 file(GLOB_RECURSE attach_sources CONFIGURE_DEPENDS */src/*.rs */Cargo.toml base_attach_impl/lib.rs common/*.rs)
 set(attach_sources ${attach_sources} PARENT_SCOPE)
+if(attach_backends)
+  set(attach_backends ${attach_backends} PARENT_SCOPE)
+endif()
 
 # Configure after the attach backends so their available tests stay enabled.
 if(BPFTIME_ENABLE_UNIT_TESTING AND BPFTIME_BUILD_WITH_LIBBPF)
