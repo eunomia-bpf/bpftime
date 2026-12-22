@@ -51,7 +51,7 @@ pub unsafe fn register(ctx: Addr) -> i32 {
     bpftime_inline_hook_ops().register(ctx, &TYPES, ctx)
 }
 
-// The engine owns 64 process-wide sites. Keep each user pointer stable even
+// The engine owns 1024 process-wide sites. Keep each user pointer stable even
 // after logical detach. Only the cold path edits lists and calls the engine.
 struct Link {
     slot: &'static Slot,
@@ -91,14 +91,14 @@ struct Site {
 // CONTROL serializes writers. Append publishes one atomic next pointer;
 // removal and changes to State require exclusive access through the gate.
 unsafe impl Sync for Site {}
-static SITES: [Site; 64] = [const {
+static SITES: [Site; CAPACITY] = [const {
     Site {
         gate: AtomicUsize::new(0),
         destroyers: AtomicUsize::new(0),
         retired: AtomicBool::new(false),
         state: UnsafeCell::new(EMPTY),
     }
-}; 64];
+}; CAPACITY];
 // 0 is free, 1 is held, 2 is held with a pending sweep.
 static CONTROL: AtomicUsize = AtomicUsize::new(0);
 const SWEEP: usize = 2;

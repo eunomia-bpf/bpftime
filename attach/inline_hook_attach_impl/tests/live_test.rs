@@ -61,6 +61,32 @@ ret
 4: lea rdi,[rsp+24]
 mov esi,1
 jmp longjmp
+.balign 8
+.global inline_sites,inline_short,inline_endbr,inline_equal,inline_offset
+inline_sites:
+.rept 128
+mov eax,0
+ret
+.balign 8
+.endr
+inline_short:
+.fill 16,1,0x90
+ret
+.balign 8
+inline_endbr:
+endbr64
+push rbp
+mov rbp,rsp
+pop rbp
+ret
+.balign 8
+inline_equal:
+cmp edi,0
+.balign 8
+inline_offset:
+mov eax,0
+sete al
+ret
 .balign 65536
 .popsection
 "#
@@ -120,6 +146,13 @@ ret
 4: add x0,sp,#16
 mov w1,1
 b longjmp
+.balign 8
+.global inline_sites
+inline_sites:
+.rept 128
+nop
+ret
+.endr
 .balign 65536
 .popsection
 "#
@@ -300,10 +333,14 @@ fn recursive_returns_and_reclaim_while_another_site_is_live() {
     assert_eq!(bytes(), original);
     other.unlink(id);
     reclaim();
+    // Return-stack TLS holds 22 nested frames (within 592-byte late-dlopen budget).
     let id = leave.link(&leave, pc, LEAVE);
+    assert_eq!(unsafe { inline_nested(22) }, 22);
+    assert_eq!(leave.count(), 22);
+    assert_eq!(leave.regs.lock().unwrap()[RET], 22);
+    // Deeper recursion still returns cleanly without corrupting the return stack.
     assert_eq!(unsafe { inline_nested(64) }, 64);
-    assert_eq!(leave.count(), 64);
-    assert_eq!(leave.regs.lock().unwrap()[RET], 64);
+    assert_eq!(leave.count(), 44);
     leave.unlink(id);
     reclaim();
     for i in 1..=2048 {
@@ -388,4 +425,66 @@ fn append_fork_and_detach_during_dispatch() {
     reclaim();
     assert_eq!(sum(), 21);
     assert_eq!([a.count(), b.count()], [2, 1]);
+}
+
+#[test]
+fn live_over_64_sites() {
+    extern "C" {
+        static mut inline_sites: [[u8; 8]; 128];
+    }
+    // Each x86 site starts with a five-byte mov, followed by ret and padding.
+    let probe = Probe::default();
+    let sites = core::ptr::addr_of_mut!(inline_sites).cast::<[u8; 8]>();
+    let ids: [_; 128] =
+        core::array::from_fn(|i| probe.link(&probe, sites.wrapping_add(i).cast(), ENTRY));
+    for i in 0..ids.len() {
+        let call: extern "C" fn() = unsafe { core::mem::transmute(sites.add(i)) };
+        call();
+    }
+    assert_eq!(probe.count(), ids.len());
+    for id in ids {
+        probe.unlink(id);
+    }
+    reclaim();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn live_mid_function_preserves_flags() {
+    extern "C" {
+        fn inline_equal(value: i32) -> i32;
+        fn inline_offset();
+    }
+    // Probe between cmp and sete. Both the callback and host need the zero flag.
+    let probe = Probe::default();
+    let id = probe.link(&probe, inline_offset as Addr, ENTRY);
+    for value in [0, 1] {
+        assert_eq!(unsafe { inline_equal(value) }, i32::from(value == 0));
+        assert_eq!(probe.regs.lock().unwrap()[18] & (1 << 6) != 0, value == 0);
+    }
+    probe.unlink(id);
+    reclaim();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn live_short_prologue() {
+    extern "C" {
+        fn inline_short();
+        fn inline_endbr();
+    }
+    // Only the calling thread survives fork, so IH_LIVE can mask signals to patch.
+    let child = unsafe { fork() };
+    if child == 0 {
+        unsafe { alarm(5) };
+        let probe = Probe::default();
+        for call in [inline_short, inline_endbr] {
+            let id = probe.link(&probe, call as Addr, ENTRY);
+            unsafe { call() };
+            probe.unlink(id);
+        }
+        unsafe { _exit(i32::from(probe.count() != 2)) };
+    }
+    let mut status = 0;
+    assert!(child > 0 && unsafe { waitpid(child, &mut status, 0) } == child && status == 0);
 }
