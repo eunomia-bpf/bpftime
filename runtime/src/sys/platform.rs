@@ -40,8 +40,9 @@ pub struct Tls {
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 #[inline]
+#[forbid(unsafe_code)]
 pub fn tls() -> &'static Tls {
-    let t = unsafe { &(*super::helpers::local()).execution };
+    let t = super::helpers::execution();
     if !t.initialized.get() {
         t.init();
         t.initialized.set(true);
@@ -78,6 +79,7 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
     }
     cpu
 }
+#[forbid(unsafe_code)]
 pub fn my_sched_getcpu() -> i32 {
     let t = tls();
     match t.cpu.get() {
@@ -87,7 +89,7 @@ pub fn my_sched_getcpu() -> i32 {
         _ => return current_cpu(t),
     }
     let cpu = current_cpu(t);
-    if unsafe { vcpu_slot_count() } == 0 {
+    if vcpu_slot_count() == 0 {
         if cpu >= 0 {
             t.cpu.set(cpu);
         }
@@ -98,19 +100,21 @@ pub fn my_sched_getcpu() -> i32 {
         t.cpu.get()
     );
     t.reserve();
-    let v = unsafe { try_lease_vcpu(cpu) };
+    let v = try_lease_vcpu(cpu);
     if v >= 0 {
         t.leased.set(true);
         t.cpu.set(v);
     }
     v.max(-1)
 }
+#[forbid(unsafe_code)]
 pub fn bpftime_vcpu_slot_count() -> i32 {
-    match unsafe { vcpu_slot_count() } {
+    match vcpu_slot_count() {
         0 => bpftime_possible_cpus(),
         s => s,
     }
 }
+#[forbid(unsafe_code)]
 impl Tls {
     fn init(&self) {
         self.cpu.set(OUTSIDE_EXEC);
@@ -124,12 +128,7 @@ impl Tls {
     }
     pub(crate) fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
-        let r = unsafe { bpftime_async_ring() };
-        let i = unsafe { crate::shm::segment::claim(r, &self.hint) };
-        let cpu = match unsafe { r.as_ref() } {
-            Some(ring) if i >= 0 => (ring.real_ncpu as i32).wrapping_add(i),
-            _ => fallback,
-        };
+        let (i, cpu) = crate::shm::segment::claim(&self.hint).unwrap_or((-1, fallback));
         self.slot.set(i);
         self.cpu.set(cpu);
         i
@@ -144,6 +143,8 @@ impl Tls {
         }
         true
     }
+}
+impl Tls {
     pub fn leave(&self) {
         if let i @ 0.. = self.slot.get() {
             unsafe { ring_unlock(i) }
