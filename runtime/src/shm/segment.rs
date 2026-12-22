@@ -24,6 +24,8 @@ pub(crate) struct Header {
     pub clients: [AtomicI32; 1024],
     pub servers: [AtomicI32; 1024],
     pub cpus: u32,
+    // In the padding before page. Only a server creating the segment opts in.
+    pub managed: AtomicBool,
     pub page: usize,
     pub vcpu: [ShmLock; 1024],
     pub names: [Spill; 32],
@@ -39,6 +41,17 @@ pub struct Spill {
 static CREATED: AtomicBool = AtomicBool::new(false);
 pub fn created() -> bool {
     CREATED.load(Acquire)
+}
+static DEVICE: AtomicU64 = AtomicU64::new(0);
+static INODE: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+pub unsafe fn unlink_current(name: &[u8]) -> bool {
+    let (fd, _) = super::session::acquire(name, 3);
+    return_if!(fd < 0, false);
+    let info = mapping_info(fd);
+    close(fd);
+    info.is_some_and(|(_, dev, ino)| dev == DEVICE.load(Acquire) && ino == INODE.load(Acquire))
+        && super::session::file(name, unlink) == 0
 }
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
@@ -107,7 +120,7 @@ pub unsafe fn start(
         0
     };
     // The mapper uses -2 for a short object, not a failed name lookup.
-    let (p, len) = map(fd, bytes, size_of::<Header>() + 8, 3).map_err(|_| rollback())?;
+    let (p, len, dev, ino) = map(fd, bytes, size_of::<Header>() + 8, 3).map_err(|_| rollback())?;
     let h = p.cast::<Header>();
     let fail = || {
         munmap(p, len);
@@ -143,6 +156,8 @@ pub unsafe fn start(
         return fail();
     }
     CREATED.store(created, Release);
+    DEVICE.store(dev, Release);
+    INODE.store(ino, Release);
     LENGTH.store(len, Release);
     BASE.store(p, Release);
     if created {

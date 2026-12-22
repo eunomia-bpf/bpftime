@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::*};
-const KILL: i64 = if X86 { 62 } else { 129 };
+use core::sync::atomic::{AtomicI32, Ordering::*};
 const FTRUNCATE: i64 = if X86 { 77 } else { 46 };
 const LSEEK: i64 = if X86 { 8 } else { 62 };
 const GETDENTS64: i64 = if X86 { 217 } else { 61 };
@@ -13,47 +12,17 @@ unsafe extern "C" {
 }
 
 static OWNER: AtomicI32 = AtomicI32::new(-1);
-static CREATED: AtomicBool = AtomicBool::new(false);
-static mut SHM_NAME: [c_char; 256] = [0; 256];
-const NAME: Name = (&raw const SHM_NAME).cast();
 struct Lifecycle(i32);
 impl Drop for Lifecycle {
     fn drop(&mut self) {
         lifecycle_unlock(self.0)
     }
 }
-fn live(server: bool, skip: i32) -> bool {
-    let Some(slots) = (unsafe { pid_slots(server) }) else {
-        return true;
-    };
-    slots.iter().any(|slot| {
-        let pid = slot.load(Acquire);
-        pid > 0 && pid != skip && matches!(unsafe { raw(KILL, pid.into(), 0, 0, 0, 0, 0) }, 0 | -1)
-    })
-}
 extern "C" fn detach() {
     let pid = getpid();
-    let local = pid == OWNER.load(Acquire);
-    if local {
-        log_output::drain(true)
-    }
-    let owner = local && CREATED.load(Acquire);
-    unsafe {
-        // Late teardown may have already unmapped both pid tables.
-        if bpftime_global_shm_is_initialized() {
-            let _lock = owner.then(|| {
-                Lifecycle(lifecycle_lock(
-                    core::ffi::CStr::from_ptr(NAME).to_bytes(),
-                    false,
-                ))
-            });
-            let _ = pid_slots(true).is_some_and(|s| update_pid(s, pid, false));
-            if owner && !live(true, -1) && !live(false, -1) {
-                bpftime_rs_shm_remove(NAME);
-            }
-        } else if owner {
-            bpftime_rs_shm_remove(NAME);
-        }
+    if pid == OWNER.load(Acquire) {
+        log_output::drain(true);
+        unsafe { leave_shm(pid, true) }
     }
 }
 type Init = unsafe extern "C" fn(Ptr) -> bool;
@@ -63,26 +32,17 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
-    SHM_NAME = (*agent_config()).global_shm_name;
     OWNER.store(pid, Release);
-    let _lock = Lifecycle(lifecycle_lock(
-        core::ffi::CStr::from_ptr(NAME).to_bytes(),
-        false,
-    ));
-    bpftime_initialize_global_shm(3); // SHM_CREATE_OR_OPEN
-    if !bpftime_global_shm_is_initialized() {
+    bootstrap(&mut *agent_config().cast_mut());
+    let name = core::ffi::CStr::from_ptr((*agent_config()).global_shm_name.as_ptr());
+    let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
+    if lock.0 < 0 {
         return -5;
     }
-    let created = bpftime_created();
-    let reset = created || !live(true, pid);
-    let recorded = pid_slots(true).is_some_and(|s| update_pid(s, pid, true));
-    if !recorded {
-        log_output::message(
-            3,
-            b"Unable to record alive syscall-server pid; disabling automatic shm removal",
-        );
-    }
-    CREATED.store(created && recorded, Release);
+    let reset = match open_server_shm(pid) {
+        Ok(reset) => reset,
+        Err(rc) => return rc,
+    };
     atexit(detach);
     if cuda.is_some_and(|init| !init(ctx)) {
         return -5;
