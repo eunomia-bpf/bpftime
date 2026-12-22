@@ -82,7 +82,7 @@ jobs:
           cmake --build build --config Release --target bpftime_runtime_tests
       - name: Run runtime tests that need the verifier
         run: |
-          ./build/syscall-server/test/bpftime_runtime_tests "[map_syscall]"
+          ./build/syscall-server/test/bpftime_runtime_tests map::tests::preload::map_syscall --exact
       - name: upload runtime coverage
         run: |
           lcov --capture --directory . --output-file coverage.info

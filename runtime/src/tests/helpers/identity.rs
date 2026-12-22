@@ -103,6 +103,33 @@ mod linux {
                 );
                 buf
             };
+            #[cfg(map_fixtures)]
+            {
+                extern "C" {
+                    fn allocation_count() -> u32;
+                }
+                let name = std::format!("bpftime-runtime-comm-reentry-probe-{}", process::id());
+                if expected.starts_with(b"bpftime-runtime-comm-") {
+                    let before = unsafe { allocation_count() };
+                    let buf = comm();
+                    assert_eq!(unsafe { allocation_count() }, before);
+                    assert_eq!(
+                        CStr::from_bytes_until_nul(&buf).unwrap().to_bytes(),
+                        expected
+                    );
+                    return;
+                }
+                let exe = path.with_file_name(name);
+                fs::hard_link(&path, &exe)
+                    .or_else(|_| fs::copy(&path, &exe).map(drop))
+                    .unwrap();
+                let result = process::Command::new(&exe)
+                    .args(["--exact", thread::current().name().unwrap()])
+                    .output();
+                fs::remove_file(exe).unwrap();
+                let output = result.unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
             race(8, || {
                 let mut published = false;
                 for _ in 0..200 {
@@ -268,4 +295,35 @@ mod linux {
             assert_eq!(id(), inode);
         })
     }
+}
+
+#[cfg(map_fixtures)]
+#[test]
+fn cold_and_cached_on_guarded_stack() {
+    extern "C" {
+        fn guarded_stack(run: unsafe extern "C" fn()) -> !;
+    }
+    unsafe extern "C" fn pid() {
+        let expected = native();
+        _exit(i32::from(identity() != expected || identity() != expected));
+    }
+    unsafe extern "C" fn comm() {
+        let mut buf = [0u8; 16];
+        let mut read = || bpftime_get_current_comm(buf.as_mut_ptr() as u64, 16, 0, 0, 0);
+        _exit(i32::from(read() != 0 || read() != 0));
+    }
+    isolated(|| unsafe {
+        for f in [pid as unsafe extern "C" fn(), comm] {
+            let child = fork();
+            if child == 0 {
+                guarded_stack(f);
+            }
+            let status = wait(child);
+            if status == 77 << 8 {
+                std::eprintln!("SKIP: guarded-stack setup unavailable (exit 77)");
+                return;
+            }
+            assert_eq!(status, 0);
+        }
+    });
 }
