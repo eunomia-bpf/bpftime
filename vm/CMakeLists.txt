@@ -29,7 +29,6 @@ endif()
 
 if(${BPFTIME_BUILD_STANDALONE_VM})
   include(../cmake/libbpf.cmake)
-  add_subdirectory(../third_party/argparse ${CMAKE_CURRENT_BINARY_DIR}/argparse)
 endif()
 
 if(NOT BPFTIME_UBPF_JIT)
