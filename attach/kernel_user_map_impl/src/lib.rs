@@ -46,14 +46,15 @@ pub extern "C" fn register() {
     bpftime_runtime::install_kernel_hooks(&HOOKS);
 }
 
-extern "C" {
+unsafe extern "C" {
     fn close(fd: i32) -> i32;
-    fn sysconf(name: i32) -> i64;
+    safe fn getpid() -> i32;
+    safe fn sysconf(name: i32) -> i64;
     fn __errno_location() -> *const i32;
     #[cfg_attr(test, link_name = "test_bpf_map_get_fd_by_id")]
-    fn bpf_map_get_fd_by_id(id: i32) -> i32;
+    safe fn bpf_map_get_fd_by_id(id: i32) -> i32;
     #[cfg_attr(test, link_name = "test_bpf_obj_get_info_by_fd")]
-    fn bpf_obj_get_info_by_fd(fd: i32, info: *mut Info, size: *mut u32) -> i32;
+    fn bpf_obj_get_info_by_fd(fd: i32, info: &mut Info, size: &mut u32) -> i32;
     fn bpf_prog_test_run_opts(fd: i32, opts: *mut RunOpts) -> i32;
 }
 
@@ -77,15 +78,12 @@ impl Drop for Fd {
     }
 }
 impl Fd {
+    #[forbid(unsafe_code)]
     fn new(fd: i32) -> Result<Self, i32> {
-        if fd < 0 {
-            Err(fd)
-        } else {
-            Ok(Self(fd))
-        }
+        (fd >= 0).then(|| Self(fd)).ok_or(fd)
     }
     fn open(id: i32) -> Result<Self, i32> {
-        Self::new(unsafe { bpf_map_get_fd_by_id(id) })
+        Self::new(bpf_map_get_fd_by_id(id))
     }
     fn info(&self) -> Option<Info> {
         let mut info = Info::default();
@@ -109,11 +107,12 @@ struct RunOpts {
     ctx_size_in: u32,
     ctx_size_out: u32,
     retval: u32,
-    repeat: i32,
-    duration: u32,
-    flags: u32,
-    cpu: u32,
-    batch_size: u32,
+    // repeat, duration, flags, cpu, batch_size
+    unused: [u32; 5],
+}
+fn errno() -> i32 {
+    // Read the calling thread's error before releasing any descriptors.
+    unsafe { *__errno_location() }
 }
 unsafe fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
     let mut opts = RunOpts {
@@ -123,7 +122,7 @@ unsafe fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
         ..Default::default()
     };
     if bpf_prog_test_run_opts(fd, &mut opts) < 0 {
-        return -i64::from(*__errno_location());
+        return -i64::from(errno());
     }
     *out = opts.retval.into();
     0

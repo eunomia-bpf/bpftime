@@ -14,27 +14,14 @@ extern "C" {
     fn btf__raw_data(b: Ptr, size: *mut u32) -> Ptr;
     fn bpf_btf_load(data: Ptr, size: u32, opts: *const c_void) -> i32;
 }
-struct Btf(Ptr);
-impl Drop for Btf {
-    fn drop(&mut self) {
-        unsafe { btf__free(self.0) }
-    }
-}
-impl Btf {
-    unsafe fn new(p: Ptr) -> Option<Self> {
-        if p.is_null() || libbpf_get_error(p) != 0 {
-            None
-        } else {
-            Some(Self(p))
-        }
-    }
-}
 
 // Return the BTF descriptor and (instruction offset, type id) records.
 pub(super) fn transport(callback: u32) -> Option<(Fd, [[u32; 2]; 2])> {
     unsafe {
-        let owner = Btf::new(btf__new_empty())?;
-        let b = owner.0;
+        let b = btf__new_empty();
+        if b.is_null() || libbpf_get_error(b) != 0 {
+            return None;
+        }
         let dynptr = btf__add_ptr(b, btf__add_struct(b, c"bpf_dynptr".as_ptr(), 0));
         let ptr = btf__add_ptr(b, 0);
         let long = btf__add_int(b, c"long".as_ptr(), 8, 1);
@@ -48,10 +35,11 @@ pub(super) fn transport(callback: u32) -> Option<(Fd, [[u32; 2]; 2])> {
         let main = btf__add_func(b, c"transporter".as_ptr(), 1, proto);
         let mut size = 0;
         let data = btf__raw_data(b, &mut size);
-        if data.is_null() || main < 0 || cb < 0 {
-            return None;
-        }
-        let fd = Fd::new(bpf_btf_load(data, size, null())).ok()?;
+        // The raw data belongs to b until the load completes.
+        let loaded =
+            (!data.is_null() && main >= 0 && cb >= 0).then(|| bpf_btf_load(data, size, null()));
+        btf__free(b);
+        let fd = Fd::new(loaded?).ok()?;
         Some((fd, [[0, main as u32], [callback, cb as u32]]))
     }
 }

@@ -22,7 +22,6 @@ extern "C" {
     fn user_ring_buffer__free(rb: Ptr);
     fn user_ring_buffer__reserve(rb: Ptr, size: u32) -> *mut u8;
     fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
-    fn getpid() -> i32;
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn syscall(number: i64, ...) -> i64;
 }
@@ -33,15 +32,20 @@ struct Slot {
     handle: AtomicPtr<c_void>,
 }
 type Registry = [Slot; 64];
-static RINGS: Registry = [const {
-    Slot {
-        id: AtomicI32::new(0),
-        handle: AtomicPtr::new(null_mut()),
-    }
-}; 64];
+static RINGS: Registry = empty();
+#[forbid(unsafe_code)]
+const fn empty() -> Registry {
+    [const {
+        Slot {
+            id: AtomicI32::new(0),
+            handle: AtomicPtr::new(null_mut()),
+        }
+    }; 64]
+}
 
 // Write-once keys. Failed creations can be retried in the same slot.
 // Only the winner keeps its handle, even on concurrent cold starts.
+#[forbid(unsafe_code)]
 fn ring(
     slots: &Registry,
     key: i32,
@@ -84,30 +88,21 @@ fn cold_registry_converges_and_releases_losers() {
     use core::sync::atomic::AtomicUsize;
     let made = AtomicUsize::new(0);
     let freed = AtomicUsize::new(0);
-    let empty = || {
-        [const {
-            Slot {
-                id: AtomicI32::new(0),
-                handle: AtomicPtr::new(null_mut()),
-            }
-        }; 64]
-    };
     let make = || Ok((made.fetch_add(1, Relaxed) + 1) as Ptr);
     let free = |_| {
         freed.fetch_add(1, Relaxed);
     };
     let registry = empty();
     std::thread::scope(|scope| {
-        let mut workers = std::vec::Vec::new();
-        for _ in 0..16 {
-            workers.push(scope.spawn(|| {
+        let workers = [(); 16].map(|_| {
+            scope.spawn(|| {
                 let first = ring(&registry, 42, make, free).unwrap();
                 for _ in 0..2000 {
                     assert_eq!(ring(&registry, 42, make, free), Ok(first));
                 }
                 first as usize
-            }));
-        }
+            })
+        });
         let mut values = workers.into_iter().map(|h| h.join().unwrap());
         let first = values.next().unwrap();
         assert!(values.all(|v| v == first));
@@ -139,31 +134,14 @@ pub(super) struct Perf {
     slot: u32,
 }
 impl Perf {
-    pub(super) unsafe fn valid(&self, key: Key) -> bool {
-        if key.is_null() {
-            return false;
+    pub(super) fn new(slot: u32, id: i32) -> Self {
+        Self {
+            dummy: u32::MAX,
+            ring_id: setup(slot, id).unwrap_or(-1),
+            count: sysconf(84) as u32, // _SC_NPROCESSORS_ONLN
+            id,
+            slot,
         }
-        let k = key.cast::<i32>().read_unaligned();
-        k >= 0 && (k as u32) < self.count
-    }
-    fn open(&self) -> Result<Ptr, i32> {
-        if self.ring_id <= 0 {
-            return Err(-EPERM);
-        }
-        ring(
-            &RINGS,
-            self.id,
-            || unsafe {
-                let fd = Fd::open(self.ring_id).map_err(|_| -(*__errno_location()).max(EPERM))?;
-                let rb = user_ring_buffer__new(fd.0, null_mut());
-                if rb.is_null() {
-                    let e = *__errno_location();
-                    return Err(if e == 0 { -ENOMEM } else { -e });
-                }
-                Ok(rb)
-            },
-            |p| unsafe { user_ring_buffer__free(p) },
-        )
     }
 }
 
@@ -176,13 +154,28 @@ pub(super) unsafe fn output(p: Ptr, buf: Key, size: usize) -> i64 {
     if size != 0 && buf.is_null() {
         return -i64::from(EINVAL);
     }
-    let rb = match (*p.cast::<Perf>()).open() {
+    let m = &*p.cast::<Perf>();
+    if m.ring_id <= 0 {
+        return -i64::from(EPERM);
+    }
+    let open = || {
+        let fd = Fd::open(m.ring_id).map_err(|_| -errno().max(EPERM))?;
+        let rb = user_ring_buffer__new(fd.0, null_mut());
+        if rb.is_null() {
+            return Err(match errno() {
+                0 => -ENOMEM,
+                e => -e,
+            });
+        }
+        Ok(rb)
+    };
+    let rb = match ring(&RINGS, m.id, open, |p| user_ring_buffer__free(p)) {
         Ok(rb) => rb,
         Err(e) => return e.into(),
     };
     let dst = user_ring_buffer__reserve(rb, (size + 8) as u32);
     if dst.is_null() {
-        return -i64::from(*__errno_location());
+        return -i64::from(errno());
     }
     dst.cast::<u64>().write_unaligned(size as u64);
     if size != 0 {
@@ -205,30 +198,23 @@ static DAEMONS: [Daemon; SLOTS] = [const {
     }
 }; SLOTS];
 
-pub(super) unsafe fn destroy(m: &Perf) {
-    if let Some(d) = DAEMONS.get(m.slot as usize) {
-        let owner = d.owner.swap(0, AcqRel);
-        if owner != 0 {
-            let event = Fd(d.event.load(Relaxed));
-            if owner == getpid() {
+pub(super) fn destroy(m: &Perf) {
+    let Some(d) = DAEMONS.get(m.slot as usize) else {
+        return;
+    };
+    let owner = d.owner.swap(0, AcqRel);
+    if owner != 0 {
+        let event = Fd(d.event.load(Relaxed));
+        if owner == getpid() {
+            unsafe {
                 ioctl(event.0, 0x2401, 0);
             } // PERF_EVENT_IOC_DISABLE
-            drop(Fd(d.prog.load(Relaxed)));
         }
+        drop(Fd(d.prog.load(Relaxed)));
     }
 }
-pub(super) unsafe fn init(slot: u32, id: i32, p: Ptr) {
-    let ring_id = setup(slot, id).unwrap_or(-1);
-    p.cast::<Perf>().write(Perf {
-        dummy: u32::MAX,
-        count: sysconf(84) as u32, // _SC_NPROCESSORS_ONLN
-        id,
-        ring_id,
-        slot,
-    });
-}
 
-unsafe fn setup(slot: u32, id: i32) -> Option<i32> {
+fn setup(slot: u32, id: i32) -> Option<i32> {
     let d = DAEMONS.get(slot as usize)?;
     let mut name = [0u8; 24];
     name[..11].copy_from_slice(b"ku_perf_id_");
@@ -238,17 +224,6 @@ unsafe fn setup(slot: u32, id: i32) -> Option<i32> {
         *c = b'0' + (n % 10) as u8;
         n /= 10;
     }
-    let rb = Fd::new(bpf_map_create(
-        31,
-        name.as_ptr().cast(),
-        0,
-        0,
-        1 << 20,
-        null_mut(),
-    ))
-    .ok()?;
-    let info = rb.info()?;
-    let perf = Fd::open(id).ok()?;
     // perf_event_open: software CPU clock, period 10,000, raw samples,
     // PERF_FLAG_FD_CLOEXEC. Only fields in PERF_ATTR_SIZE_VER0 are used.
     #[cfg(target_arch = "x86_64")]
@@ -256,16 +231,25 @@ unsafe fn setup(slot: u32, id: i32) -> Option<i32> {
     #[cfg(not(target_arch = "x86_64"))]
     const PERF_EVENT_OPEN: i64 = 241;
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
-    let event = Fd::new(syscall(PERF_EVENT_OPEN, attr.as_ptr(), 0, -1, -1, 8usize) as i32).ok()?;
-    let prog = load(rb.0, perf.0)?;
-    // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
-    if ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0 {
-        return None;
+    // The name and attr live through their respective calls. Keep all
+    // descriptors owned until both perf ioctls succeed.
+    let (rb, perf, ring_id, event, prog);
+    unsafe {
+        let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
+        rb = Fd::new(fd).ok()?;
+        ring_id = rb.info()?.id;
+        perf = Fd::open(id).ok()?;
+        event = Fd::new(syscall(PERF_EVENT_OPEN, attr.as_ptr(), 0, -1, -1, 8usize) as i32).ok()?;
+        prog = load(rb.0, perf.0)?;
+        // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
+        if ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0 {
+            return None;
+        }
     }
     d.event.store(event.take(), Relaxed);
     d.prog.store(prog.take(), Relaxed);
     d.owner.store(getpid(), Release);
-    Some(info.id)
+    Some(ring_id)
 }
 
 // bpf_prog_load_opts through func_info_rec_size. No verifier log buffer.
@@ -273,15 +257,11 @@ unsafe fn setup(slot: u32, id: i32) -> Option<i32> {
 #[derive(Default)]
 struct LoadOpts {
     sz: usize,
-    attempts: i32,
-    expected_attach_type: u32,
+    // attempts, expected_attach_type
+    attach: [u32; 2],
     btf_fd: i32,
-    flags: u32,
-    ifindex: u32,
-    version: u32,
-    attach_btf_id: u32,
-    attach_prog_fd: u32,
-    attach_btf_obj_fd: u32,
+    // flags, ifindex, kern_version, attach_btf_id, attach_prog_fd, attach_btf_obj_fd
+    unused: [u32; 6],
     fds: *const i32,
     func_info: *const [u32; 2],
     count: u32,
@@ -293,6 +273,7 @@ struct Insn(u8, u8, i16, i32);
 
 const BODY: usize = 2 + 1 + PAYLOAD as usize / 8;
 const CALLBACK: usize = BODY + 27;
+#[forbid(unsafe_code)]
 fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
     use Insn as I;
     // Clear the length and payload on the BPF stack before draining
@@ -357,7 +338,7 @@ fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
     ]);
     code
 }
-unsafe fn load(rb: i32, perf: i32) -> Option<Fd> {
+fn load(rb: i32, perf: i32) -> Option<Fd> {
     let (btf, info) = btf::transport(CALLBACK as u32)?;
     let code = program(rb, perf);
     let fds = [rb, perf];
@@ -366,17 +347,11 @@ unsafe fn load(rb: i32, perf: i32) -> Option<Fd> {
         btf_fd: btf.0,
         fds: fds.as_ptr(),
         func_info: info.as_ptr(),
-        count: 2,
-        record_size: 8,
+        count: info.len() as u32,
+        record_size: size_of::<[u32; 2]>() as u32,
         ..Default::default()
     };
-    Fd::new(bpf_prog_load(
-        7,
-        c"transporter".as_ptr(),
-        c"GPL".as_ptr(),
-        code.as_ptr(),
-        code.len(),
-        &mut opts,
-    ))
-    .ok()
+    let (name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
+    let fd = unsafe { bpf_prog_load(7, name, license, code.as_ptr(), code.len(), &mut opts) };
+    Fd::new(fd).ok()
 }
