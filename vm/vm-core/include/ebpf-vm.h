@@ -73,6 +73,11 @@ struct ebpf_vm *ebpf_create(const char *vm_name);
  */
 void ebpf_destroy(struct ebpf_vm *vm);
 
+int ebpf_register(struct ebpf_vm *vm, uint32_t id, const char *name, void *func);
+
+ebpf_jit_fn ebpf_load_aot_object(struct ebpf_vm *vm, const uint8_t *buf,
+				 size_t len);
+
 /**
  * @brief Enable / disable bounds_check. Bounds check is enabled by default, but
  * it may be too restrictive.

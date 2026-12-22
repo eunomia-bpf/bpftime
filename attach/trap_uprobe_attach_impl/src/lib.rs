@@ -138,7 +138,8 @@ type Str = *const core::ffi::c_char;
 include!("../../common/ops.rs");
 /// # Safety
 /// Register once with a live, exclusive attachment context.
-pub unsafe fn register(ctx: Ptr) -> i32 {
+#[export_name = "bpftime_trap_uprobe_register"]
+pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     use bpftime_uprobe::bpftime_uprobe_parse;
     Ops {
         attach: Some(bpftime_trap_arm),
