@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Integration cases that require the native fixtures from the unit-test build.
 use super::*;
+use crate::prog::helpers::algorithms::EFAULT;
 use std::sync::atomic::AtomicUsize;
 
 #[link(name = "bpftime_map_replay", kind = "static")]
@@ -200,5 +201,147 @@ fn replay_map_operations() {
             }
             replay([shape, 63, 255, 63, 0], &ops);
         }
+    });
+}
+
+#[test]
+fn preempted_scratch_and_helper_bounds() {
+    static ACTIVE: AtomicU32 = AtomicU32::new(0);
+    static OVERLAP: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn scratch(token: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        let p = lookup(FD, &0, false).cast::<AtomicU64>();
+        if p.is_null() {
+            return 0;
+        }
+        if ACTIVE.fetch_add(1, Relaxed) > 0 {
+            OVERLAP.store(true, Relaxed);
+        }
+        let words = core::slice::from_raw_parts(p, 64);
+        for (i, w) in words.iter().enumerate() {
+            w.store(token ^ i as u64, Relaxed);
+        }
+        thread::sleep(Duration::from_millis(5));
+        let ok = words
+            .iter()
+            .enumerate()
+            .all(|(i, w)| w.load(Relaxed) == token ^ i as u64);
+        ACTIVE.fetch_sub(1, Relaxed);
+        token * u64::from(ok)
+    }
+    in_shm(|| unsafe {
+        create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
+        let cpu = bpftime_get_current_cpu();
+        let workers = bpftime_possible_cpus().min(4) as u32;
+        let mut code = [0x1161u64, 502 << 32 | 0x85, 0x95];
+        let mut p: ProgState = core::mem::zeroed();
+        p.data = code.as_mut_ptr().cast();
+        p.count = code.len();
+        p.name = c"scratch".as_ptr();
+        let vm = (*bpftime_config()).vm_name.as_ptr();
+        bpftime_rs_prog_init(&mut p, vm);
+        let mut register =
+            |id| bpftime_rs_register(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
+        assert_eq!(register(1024), -EINVAL as i32);
+        assert_eq!(register(502), 0);
+        assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
+        let prog = ptr(&p) as usize;
+        parallel(workers, |t| {
+            pin(cpu);
+            for i in 0..16 {
+                let mut token = 0x10000 + t * 256 + i;
+                let mut result = 0;
+                let ctx = out(&mut token).cast();
+                let rc = bpftime_rs_exec(prog as _, ctx, 4, &mut result, false, null());
+                assert_eq!(rc, 0);
+                assert_eq!(result, u64::from(token));
+            }
+        });
+        assert!(workers == 1 || OVERLAP.load(Relaxed));
+        bpftime_rs_prog_unload(&mut p, true);
+    });
+}
+
+#[test]
+fn device_helpers_bypass_host_registration() {
+    in_shm(|| unsafe {
+        let vm = (*bpftime_config()).vm_name.as_ptr();
+        for (name, id, jit) in [
+            (c"cuda__unreg", 503, false),
+            (c"helper__rocm", 506, false),
+            (c"helper__rocm", 506, true),
+        ] {
+            let mut code = [0xb7u64, id << 32 | 0x85, 0x95];
+            let mut p: ProgState = core::mem::zeroed();
+            p.data = code.as_mut_ptr().cast();
+            p.count = code.len();
+            p.name = name.as_ptr();
+            p.cuda = id == 503;
+            p.rocm = id == 506;
+            bpftime_rs_prog_init(&mut p, vm);
+            assert_eq!(code[1] >> 32, id);
+            let backend = if jit { vm } else { null() };
+            assert_eq!(bpftime_rs_load(&mut p, false, backend), 0);
+            assert_eq!(bpftime_rs_load(&mut p, true, null()), -ENOTSUP as i32);
+            let rc = bpftime_rs_exec(&p, null_mut(), 0, &mut 0, false, null());
+            assert_eq!(rc, -EINVAL as i32);
+            bpftime_rs_prog_unload(&mut p, true);
+        }
+    });
+}
+
+#[test]
+fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
+    type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
+    extern "C" {
+        fn bpftime_trace_register(ctx: Ptr) -> i32;
+        fn bpftime_trace_attach(t: Ptr, kind: i32, probe: *const u8, cb: Ptr) -> i32;
+        fn bpftime_trace_dispatch(t: Ptr, call: *const i64) -> i64;
+        fn bpftime_trace_start();
+        static global_orig_syscall: core::sync::atomic::AtomicPtr<()>;
+    }
+    extern "C" fn success(
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> i64 {
+        0
+    }
+    unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+        let src = data.cast::<u64>();
+        let mut dst = 0u64;
+        let addr = out(&mut dst) as usize;
+        let read = |p| bpftime_probe_read(addr, 8, p, 0, 0);
+        if read(src as usize) == 0 && dst == *src && read(1) == -EFAULT {
+            *src += 1;
+        }
+        0
+    }
+    if option_env!("BPFTIME_CHECK_READ") == Some("0") {
+        return;
+    }
+    in_shm(|| unsafe {
+        let ctx = bpftime_attach_ctx_create();
+        assert_eq!(bpftime_trace_register(ctx), 0);
+        let t = bpftime_backend(ctx, 2);
+        global_orig_syscall.store(success as *mut (), Relaxed);
+        bpftime_trace_start();
+        let mut value = 1u64;
+        let mut cb = (probe as Run, out(&mut value).cast::<c_void>());
+        for enter in [1, 0] {
+            // Native syscall probe: number, entry flag, event and ABI.
+            let spec = [0u32, enter];
+            assert!(bpftime_trace_attach(t, 2, ptr(&spec), out(&mut cb).cast()) >= 0);
+        }
+        let dispatch = || bpftime_trace_dispatch(t, [0; 10].as_ptr());
+        assert_eq!(preserves_errno(dispatch), 0);
+        assert_eq!(value, 3);
+        bpftime_ctx_destroy(ctx);
     });
 }

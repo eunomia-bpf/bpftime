@@ -6,7 +6,7 @@ use crate::{ffi::*, sys::*};
 use core::{
     ffi::{c_void, CStr},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 use std::{
     env, format,
@@ -26,6 +26,10 @@ const ANY: u64 = 0;
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
 const FD: i32 = 7;
+const SMALL: &[(&str, &str)] = &[
+    ("BPFTIME_SHM_MEMORY_MB", "4"),
+    ("BPFTIME_MAX_FD_COUNT", "128"),
+];
 
 extern "C" {
     fn getpagesize() -> i32;
@@ -426,6 +430,9 @@ fn child(run: impl FnOnce()) -> i32 {
     }
     pid
 }
+fn run_child(sig: i32, run: impl FnOnce()) {
+    wait(child(run), sig);
+}
 fn wait(pid: i32, sig: i32) {
     let mut status = 0;
     loop {
@@ -753,3 +760,228 @@ fn handler_bounds() {
         }
     });
 }
+
+#[test]
+fn abandoned_reservations_and_external_callbacks() {
+    extern "C" fn abandon(_: i32, _: *const core::ffi::c_char, _: MapAttr) -> i32 {
+        unsafe { _exit(0) }
+    }
+    extern "C" fn floor(fd: i32) -> i32 {
+        fd
+    }
+    extern "C" fn release(_: i32) {}
+    static VALUES: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
+    unsafe extern "C" fn get(_: i32, k: *const u8, _: bool) -> *mut u8 {
+        VALUES[k.cast::<u32>().read_unaligned() as usize]
+            .as_ptr()
+            .cast()
+    }
+    unsafe extern "C" fn set(_: i32, k: *const u8, v: *const u8, _: u64, _: bool) -> i64 {
+        VALUES[k.cast::<u32>().read_unaligned() as usize]
+            .store(v.cast::<u64>().read_unaligned(), Relaxed);
+        0
+    }
+    in_shm(|| unsafe {
+        (*bpftime_config()).allow_non_buildin_map_types = true;
+        let high = bpftime_reserve_fd();
+        assert!(high > 5);
+        let array = attr(ARRAY, 4, 4, 1);
+        let external = attr(2000, 4, 8, 100);
+        create(5, array);
+        // Six function pointers in the public bpftime_map_ops order.
+        let mut ops = [null::<()>(); 6];
+        ops[0] = abandon as *const ();
+        for fd in [3, high] {
+            run_child(0, || {
+                assert_eq!(bpftime_register_map_ops(2000, ptr(&ops)), 0);
+                bpftime_maps_create(fd, c"abandoned".as_ptr(), external);
+                _exit(1);
+            });
+            let collision = || bpftime_maps_create(fd, c"taken".as_ptr(), array);
+            assert!(bpftime_handler(fd, 0).is_null());
+            assert_eq!(collision(), -EEXIST as i32);
+            assert_eq!(bpftime_maps_dup(5, fd), -EEXIST as i32);
+            assert_eq!(bpftime_map_refs(5), 1);
+            bpftime_close(fd);
+            assert!(bpftime_handler(fd, 0).is_null());
+            assert_eq!(collision(), -EEXIST as i32);
+        }
+        assert_eq!(bpftime_reserve_fd(), high - 1);
+        bpftime_fd_hooks(Some(floor), Some(release), None);
+        assert_eq!(bpftime_reserve_fd(), 4);
+        bpftime_fd_hooks(None, None, None);
+        create(4, array);
+        bpftime_epoch(true);
+        assert_eq!(bpftime_reserve_fd(), high);
+        for fd in [3, 4, high] {
+            create(fd, array);
+        }
+        ops[0] = null();
+        ops[2] = get as *const ();
+        ops[3] = set as *const ();
+        assert_eq!(bpftime_register_map_ops(2000, ptr(&ops)), 0);
+        create(FD, external);
+        for k in 0..100u32 {
+            assert_eq!(put(FD, &k, &!u64::from(k), 0, false), 0);
+        }
+        for k in 0..100u32 {
+            assert_eq!(read::<u64>(lookup(FD, &k, false)), !u64::from(k));
+        }
+        bpftime_close(FD);
+    });
+}
+
+#[test]
+fn handler_inputs_and_spill_reuse() {
+    in_shm(|| unsafe {
+        let name = |n| std::ffi::CString::new(vec![b'k'; n]).unwrap_or_else(|e| panic!("{e}"));
+        let limit = name(2048);
+        let map = bpftime_maps_create(10, name(72).as_ptr(), attr(ARRAY, 4, 4, 1));
+        assert_eq!(map, -ENAMETOOLONG);
+        let word = ptr(&0u64);
+        for (p, n) in [
+            (null(), 1),
+            (word, 0),
+            (word, usize::MAX),
+            ((usize::MAX - 7) as *const u8, 1),
+        ] {
+            let rc = preserves_errno(|| bpftime_progs_create(10, p, n, c"invalid".as_ptr(), 0));
+            assert_eq!(rc, -EINVAL as i32);
+        }
+        let probe = |s: &CStr, off| {
+            bpftime_uprobe_create(11, process::id() as i32, s.as_ptr(), off, false, 0)
+        };
+        assert_eq!(
+            preserves_errno(|| probe(c"libc.so.6", u64::MAX)),
+            -EINVAL as i32
+        );
+        assert_eq!(probe(&limit, 0), -ENAMETOOLONG);
+        assert!((10..=11).all(|fd| bpftime_handler(fd, 0).is_null()));
+        let kprobe = |s: &CStr| bpftime_kprobe_create(12, s.as_ptr(), 0, false, 0);
+        assert_eq!(kprobe(&limit), -ENAMETOOLONG);
+        let long = name(1456);
+        for _ in 0..2 {
+            assert_eq!(kprobe(&long), 12);
+            let handler = bpftime_handler(12, 4);
+            assert!(handler.as_ref().is_some_and(|h| h.spill >= 0));
+            assert_eq!(CStr::from_ptr(bpftime_handler_name(12)), long.as_c_str());
+            bpftime_close(12);
+        }
+    });
+}
+
+#[test]
+fn perf_link_ignores_lddw_payload() {
+    in_shm(|| unsafe {
+        for fd in [3, 4] {
+            create(fd, attr(ARRAY, 4, 4, 1));
+        }
+        // The LDDW payload looks like another map reference.
+        let code = [(3u64 << 32) | 0x2018, (4u64 << 32) | 0x1018];
+        assert_eq!(
+            bpftime_progs_create(5, ptr(&code), 2, c"read".as_ptr(), 2),
+            5
+        );
+        assert_eq!(bpftime_is_map_referenced_by_prog(3), 1);
+        assert_eq!(bpftime_is_map_referenced_by_prog(4), 0);
+        let link = |target| bpftime_link_create(6, out(&mut [5u32, target, 41, 0, 0, 0]).cast());
+        assert_eq!(preserves_errno(|| link(4)), -EBADF);
+        assert_eq!(bpftime_tracepoint_create(7, 0, 1), 7);
+        assert_eq!(link(7), 6);
+        bpftime_close(5);
+        assert_eq!(bpftime_is_map_referenced_by_prog(3), 0);
+        assert!(bpftime_handler(6, 0).is_null());
+    });
+}
+
+#[test]
+fn exhaustion_preserves_attached_maps() {
+    in_segment(SMALL, || unsafe {
+        create(5, attr(ARRAY, 4, 4, 10));
+        assert_eq!(put(5, &0, &42, 0, true), 0);
+        let big = attr(ARRAY, 4, 4096, 4096);
+        assert_eq!(bpftime_maps_create(6, c"big".as_ptr(), big), -ENOMEM as i32);
+        assert!(bpftime_handler(6, 0).is_null());
+        let code = vec![0u64; 600000];
+        let rc = bpftime_progs_create(5, code.as_ptr().cast(), code.len(), c"big".as_ptr(), 0);
+        assert_eq!(rc, -ENOMEM as i32);
+        let check = || assert_eq!(read::<u32>(lookup(5, &0, true)), 42);
+        check();
+        run_child(0, || {
+            bpftime_initialize_global_shm(1);
+            check();
+        });
+    });
+}
+
+fn pin(cpu: i32) {
+    extern "C" {
+        fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
+    }
+    let mut set = [0u64; 16];
+    set[cpu as usize / 64] = 1 << (cpu % 64);
+    assert_eq!(unsafe { sched_setaffinity(0, 128, set.as_ptr()) }, 0);
+}
+
+#[test]
+fn cpu_identity_across_migration() {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
+    }
+    in_shm(|| unsafe {
+        bpftime_initialize_global_shm(2);
+        let mut allowed = [0u64; 16];
+        assert_eq!(sched_getaffinity(0, 128, allowed.as_mut_ptr()), 0);
+        let first = bpftime_get_current_cpu();
+        let Some(next) =
+            (0..1024).find(|&i| i != first && allowed[i as usize / 64] & (1 << (i % 64)) != 0)
+        else {
+            std::eprintln!("SKIP: Migration requires two CPUs");
+            return;
+        };
+        pin(first);
+        assert!(bpftime_enter_bpf_exec(false));
+        assert_eq!(my_sched_getcpu(), first);
+        pin(next);
+        assert_eq!(my_sched_getcpu(), first);
+        bpftime_leave_bpf_exec();
+        assert!(bpftime_enter_bpf_exec(false));
+        assert_eq!(my_sched_getcpu(), next);
+        assert_eq!(bpftime_get_perf_output_cpu(), next);
+        bpftime_leave_bpf_exec();
+    });
+}
+
+#[test]
+fn dead_vcpu_owner_and_borrowed_slot() {
+    in_shm(|| unsafe {
+        run_child(9, || {
+            assert_eq!(bpftime_try_lease_vcpu(0), 0);
+            raise(9);
+        });
+        assert_eq!(bpftime_try_lease_vcpu(0), 0);
+        bpftime_release_vcpu(0);
+        let cpu = bpftime_get_current_cpu();
+        let slots = bpftime_possible_cpus();
+        pin(cpu);
+        assert!(bpftime_enter_bpf_exec(false));
+        assert_eq!(my_sched_getcpu(), cpu);
+        assert_eq!(bpftime_get_perf_output_cpu(), cpu);
+        bpftime_leave_bpf_exec();
+        assert_eq!(bpftime_try_lease_vcpu(cpu), cpu);
+        assert!(bpftime_enter_bpf_exec(false));
+        let borrowed = if slots > 1 { (cpu + 1) % slots } else { -1 };
+        assert_eq!(my_sched_getcpu(), borrowed);
+        assert_eq!(
+            bpftime_get_perf_output_cpu(),
+            if borrowed < 0 { cpu } else { borrowed }
+        );
+        assert_eq!(bpftime_get_current_cpu(), cpu);
+        bpftime_leave_bpf_exec();
+        bpftime_release_vcpu(cpu);
+    });
+}
+
+#[cfg(map_fixtures)]
+#[path = "maps/preload.rs"]
+mod preload;
