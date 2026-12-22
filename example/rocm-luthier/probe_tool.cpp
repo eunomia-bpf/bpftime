@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Command-line verifier for the separately compiled HIP workload and tool.
-#include <json.hpp>
+#include <llvm/Support/JSON.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +14,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -23,7 +24,7 @@
 
 extern char **environ;
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+namespace json = llvm::json;
 
 // Spawn the separately compiled HIP fixture with the tool configured before
 // HIP loads, then wait for tool finalization before validating its reports.
@@ -160,7 +161,26 @@ static void run_child(const fs::path &application, const fs::path &tool,
 					 output.string());
 }
 
-static json verify(const std::string &mode, const fs::path &output)
+static json::Object parse_object(const std::string &line)
+{
+	auto value = json::parse(line);
+	if (!value)
+		throw std::runtime_error(llvm::toString(value.takeError()));
+	if (auto *object = value->getAsObject())
+		return std::move(*object);
+	throw std::runtime_error("Expected a JSON object");
+}
+
+static uint64_t counter(const json::Object &object, llvm::StringRef key)
+{
+	if (const auto *value = object.get(key)) {
+		if (auto number = value->getAsUINT64())
+			return *number;
+	}
+	throw std::runtime_error("Missing or invalid counter: " + key.str());
+}
+
+static json::Value verify(const std::string &mode, const fs::path &output)
 {
 	auto require = [](bool condition, const std::string &message) {
 		if (!condition)
@@ -173,11 +193,12 @@ static json verify(const std::string &mode, const fs::path &output)
 	require(!std::getline(stdout_log, extra) &&
 			fs::file_size(output / "stderr.log") == 0,
 		"Unexpected host stdio output; see " + output.string());
-	const auto app = json::parse(line);
-	require(app.at("status") == "pass" && app.at("launches") == 12 &&
-			app.at("checksum") == 2349641562ULL,
+	auto app = parse_object(line);
+	require(app.getString("status") == "pass" &&
+			counter(app, "launches") == 12 &&
+			counter(app, "checksum") == 2349641562ULL,
 		"Incorrect workload result");
-	const auto wave_size = app.at("wave_size").get<uint64_t>();
+	const auto wave_size = counter(app, "wave_size");
 	require(wave_size == 32 || wave_size == 64, "Unexpected wave size");
 	const auto report_path = output / "probe.jsonl";
 	size_t events = 0;
@@ -211,12 +232,12 @@ static json verify(const std::string &mode, const fs::path &output)
 		bool initialized = false, finalized = false;
 		uint64_t dispatches = 0, total_waves = 0;
 		while (std::getline(report, line)) {
-			const auto event = json::parse(line);
-			const auto status =
-				event.at("status").get<std::string>();
+			const auto event = parse_object(line);
+			const auto status = event.getString("status");
 			++events;
 			if (status == "initialized") {
-				require(events == 1 && event.at("mode") == mode,
+				require(events == 1 &&
+						event.getString("mode") == mode,
 					"Unexpected initialization event");
 				initialized = true;
 			} else if (status == "finalized") {
@@ -226,10 +247,8 @@ static json verify(const std::string &mode, const fs::path &output)
 			} else if (status == "dispatch") {
 				require(initialized && !finalized,
 					"Dispatch outside tool lifetime");
-				const auto block =
-					event.at("block_x").get<uint64_t>();
-				const auto grid =
-					event.at("grid_x").get<uint64_t>();
+				const auto block = counter(event, "block_x");
+				const auto grid = counter(event, "grid_x");
 				require((block == 64 || block == 128) && grid &&
 						grid % block == 0,
 					"Unexpected launch dimensions");
@@ -240,30 +259,29 @@ static json verify(const std::string &mode, const fs::path &output)
 					mode == "roundtrip" ? 0 : waves * 7;
 				const uint64_t exit =
 					mode == "entry-exit" ? waves * 7 : 0;
-				require(event.at("entry") == entry &&
-						event.at("exit") == exit &&
-						event.at("weight") == 7,
-					"Incorrect device counters: " +
-						event.dump());
+				require(counter(event, "entry") == entry &&
+						counter(event, "exit") == exit &&
+						counter(event, "weight") == 7,
+					"Incorrect device counters: " + line);
 				total_waves += waves;
 				++dispatches;
 			} else {
 				throw std::runtime_error(
 					"Luthier error or unexpected event: " +
-					event.dump());
+					line);
 			}
 		}
 		require(report.eof(), "Cannot read probe report");
 		require(initialized && finalized,
 			"Missing initialization/finalization event");
-		require(dispatches == app.at("launches") &&
-				total_waves == app.at("waves"),
+		require(dispatches == counter(app, "launches") &&
+				total_waves == counter(app, "waves"),
 			"Observed dispatches do not match workload");
 	}
-	return { { "mode", mode },
-		 { "result", "pass" },
-		 { "application", app },
-		 { "probe_events", events } };
+	return json::Object{ { "mode", mode },
+			     { "result", "pass" },
+			     { "application", std::move(app) },
+			     { "probe_events", events } };
 }
 
 int main(int argc, char **argv)
@@ -352,9 +370,9 @@ int main(int argc, char **argv)
 			const auto summary = verify(current, directory);
 			std::ofstream result(directory / "summary.json");
 			result.exceptions(std::ios::failbit | std::ios::badbit);
-			result << summary.dump(2) << '\n';
+			result << llvm::formatv("{0:2}", summary).str() << '\n';
 			result.close();
-			std::cout << summary.dump() << '\n';
+			std::cout << llvm::formatv("{0}", summary).str() << '\n';
 		}
 		return 0;
 	} catch (const std::exception &error) {

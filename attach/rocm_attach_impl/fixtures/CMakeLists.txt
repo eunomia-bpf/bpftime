@@ -56,9 +56,14 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
     ALWAYS TRUE)
 endif()
 
+if(NOT TARGET LLVMSupport)
+  find_package(LLVM REQUIRED CONFIG
+    PATHS "${BPFTIME_ROCM_ROOT}/lib/llvm/lib/cmake/llvm" NO_DEFAULT_PATH)
+endif()
 add_executable(bpftime_luthier_probe "${fixtures}/probe_tool.cpp")
 target_compile_features(bpftime_luthier_probe PRIVATE cxx_std_17)
-target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE "${repo}/third_party")
+target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(bpftime_luthier_probe PRIVATE LLVMSupport)
 target_compile_definitions(bpftime_luthier_probe PRIVATE
   BPFTIME_LUTHIER_APPLICATION="${_examples}/luthier_vector_add"
   BPFTIME_LUTHIER_TOOL_LIBRARY="${_examples}/${CMAKE_SHARED_LIBRARY_PREFIX}bpftime_luthier_probe_tool${CMAKE_SHARED_LIBRARY_SUFFIX}"
