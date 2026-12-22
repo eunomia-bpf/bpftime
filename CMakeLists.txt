@@ -338,9 +338,6 @@ if(${BUILD_ATTACH_IMPL_EXAMPLE})
   add_subdirectory(example/attach_implementation)
 endif()
 
-# benchmarks — libbpf-dependent ones are gated inside benchmark/CMakeLists.txt
-add_subdirectory(benchmark)
-
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 set(DEST_DIR "$ENV{HOME}/.bpftime")

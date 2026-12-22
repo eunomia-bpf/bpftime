@@ -10,18 +10,10 @@ This directory contains **host-side** microbenchmarks for bpftime CUDA-backed ma
 
 ## Build
 
-From the repo root:
-
-```bash
-cmake -S . -B build -G Ninja \
-  -DBPFTIME_ENABLE_CUDA_ATTACH=ON \
-  -DBPFTIME_CUDA_ROOT=/usr/local/cuda \
-  -DBPFTIME_ENABLE_GDRCOPY=ON
-
-cmake --build build -j --target gpu_array_map_host_perf gpu_per_thread_array_map_host_perf
-```
-
-If you don’t want GDRCopy support, omit `-DBPFTIME_ENABLE_GDRCOPY=ON` (the binaries will still work, but `--gdrcopy 1` will always fall back to `cuMemcpyDtoH`).
+Set `GPU_LDLIBS` to the link flags for the GPU map backend and its
+dependencies. Set `BPFTIME_BUILD_DIR` to that runtime's build directory
+(default `build`). With the CUDA headers on the include path, run
+`make -C benchmark gpu-host` from the repository root.
 
 ## Binaries
 
