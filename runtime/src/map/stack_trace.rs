@@ -3,34 +3,30 @@ use crate::{
     ffi::StackTraceMap,
     sys::{atom64, EBUSY, EEXIST, EINVAL, ENOENT},
 };
-use core::{ptr, sync::atomic::Ordering::*};
+use core::{
+    ptr,
+    sync::atomic::{AtomicU64, Ordering::*},
+};
 const WRITING: u64 = u64::MAX;
 impl StackTraceMap {
     #[forbid(unsafe_code)]
     fn slot(&self, i: u32) -> *mut u64 {
         self.slots.wrapping_add(i as usize * self.stride as usize)
     }
-    unsafe fn equal(&self, i: u32, n: u32, frames: *const u64, by_hash: bool) -> bool {
-        return_if!(by_hash, true);
-        let slot = self.slot(i);
-        atom64(slot).load(Acquire) == n as u64 + 1
-            && (0..n as usize).all(|j| {
-                atom64(slot.add(j + 1)).load(Acquire) == ptr::read_unaligned(frames.add(j))
-            })
-    }
+}
+#[forbid(unsafe_code)]
+fn claim(state: &AtomicU64, current: u64) -> bool {
+    current != WRITING
+        && state
+            .compare_exchange(current, WRITING, AcqRel, Acquire)
+            .is_ok()
 }
 #[forbid(unsafe_code)]
 pub(crate) fn layout(n: u32, depth: u32) -> Option<(u32, u32, usize)> {
     return_if!(n == 0, None);
-    let pool = n;
     let stride = depth.checked_add(1)?;
-    Some((
-        pool,
-        stride,
-        (pool as usize)
-            .checked_mul(stride as usize)?
-            .checked_mul(8)?,
-    ))
+    let words = (n as usize).checked_mul(stride as usize)?;
+    Some((n, stride, words.checked_mul(8)?))
 }
 #[forbid(unsafe_code)]
 pub(crate) fn trace_plan(key: u32, size: u32, n: u32) -> StackTraceMap {
@@ -66,8 +62,9 @@ pub(crate) unsafe fn fill(
         m.max_entries == 0 || (frames.is_null() && count != 0),
         -EINVAL
     );
-    let n = count.min(m.max_stack_entries as usize) as u32;
-    let id = hash_frames(count, |i| frames.add(i).read_unaligned())
+    let n = count.min(m.max_stack_entries as usize);
+    let frame = |i| frames.add(i).read_unaligned();
+    let id = hash_frames(count, frame)
         .checked_rem(m.max_entries as u64)
         .unwrap_or(0) as u32;
     let slot = m.slot(id);
@@ -75,21 +72,16 @@ pub(crate) unsafe fn fill(
     let old = state.load(Acquire);
     return_if!(old == WRITING, -EBUSY);
     if old != 0 {
-        return_if!(m.equal(id, n, frames, fast != 0), id.into());
+        let equal = || {
+            state.load(Acquire) == n as u64 + 1
+                && (0..n).all(|i| atom64(slot.add(i + 1)).load(Acquire) == frame(i))
+        };
+        return_if!(fast != 0 || equal(), id.into());
         return_if!(reuse == 0, -EEXIST);
     }
-    return_if!(
-        state
-            .compare_exchange(old, WRITING, AcqRel, Acquire)
-            .is_err(),
-        -EBUSY
-    );
+    return_if!(!claim(state, old), -EBUSY);
     for i in 0..m.max_stack_entries as usize {
-        let value = if i < n as usize {
-            ptr::read_unaligned(frames.add(i))
-        } else {
-            0
-        };
+        let value = if i < n { frame(i) } else { 0 };
         atom64(slot.add(i + 1)).store(value, Relaxed);
     }
     state.store(n as u64 + 1, Release);
@@ -104,19 +96,14 @@ pub(crate) unsafe fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
 }
 pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     return_if!(key >= m.max_entries, -ENOENT);
-    let state = atom64(m.slot(key));
+    let slot = m.slot(key);
+    let state = atom64(slot);
     let current = state.load(Acquire);
     return_if!(current == 0, -ENOENT);
-    return_if!(
-        current == WRITING
-            || state
-                .compare_exchange(current, WRITING, AcqRel, Acquire)
-                .is_err(),
-        -EBUSY
-    );
+    return_if!(!claim(state, current), -EBUSY);
     if !out.is_null() {
         for i in 0..m.max_stack_entries as usize {
-            ptr::write_unaligned(out.add(i), atom64(m.slot(key).add(i + 1)).load(Acquire));
+            ptr::write_unaligned(out.add(i), atom64(slot.add(i + 1)).load(Acquire));
         }
     }
     state.store(0, Release);
@@ -131,11 +118,10 @@ pub(crate) unsafe fn next_key(m: &StackTraceMap, key: *const u32, next: *mut u32
         return_if!(k >= m.max_entries, -ENOENT);
         k + 1
     };
-    for i in start..m.max_entries {
-        if !lookup(m, i).is_null() {
-            ptr::write_unaligned(next, i);
-            return 0;
-        }
-    }
-    -ENOENT
+    let i = some_or_return!(
+        (start..m.max_entries).find(|&i| !lookup(m, i).is_null()),
+        -ENOENT
+    );
+    next.write_unaligned(i);
+    0
 }

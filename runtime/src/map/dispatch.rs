@@ -73,7 +73,6 @@ pub(crate) fn plan(
         _ => (0, 0),
     };
     let mut plan = MapPlan {
-        backend: t,
         ty: t,
         key,
         size,
@@ -181,19 +180,15 @@ pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out
         _ => return -EINVAL as i32,
     };
     return_if!(sys && flags & deny != 0, -EPERM as i32);
+    let require_out = if out { 0 } else { -EINVAL as i32 };
     match op {
         1 | 2 if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => -EINVAL as i32,
-        3 if (backend == HASH && t != HASH_OF_MAPS) || backend == QUEUE => {
-            return_if!(out, 0);
-            -EINVAL as i32
-        }
-        3 if backend != STACK_TRACE => -ENOTSUP as i32,
+        3 if backend == STACK_TRACE => 0,
         5 | 6 if backend == BLOOM_FILTER => 0,
-        5..=7 if backend == QUEUE => {
-            return_if!(op == 5 || out, 0);
-            -EINVAL as i32
-        }
-        5..=7 => -ENOTSUP as i32,
+        5 if backend == QUEUE => 0,
+        3 | 6 | 7 if backend == QUEUE => require_out,
+        3 if backend == HASH && t != HASH_OF_MAPS => require_out,
+        3 | 5..=7 => -ENOTSUP as i32,
         _ => 0,
     }
 }
