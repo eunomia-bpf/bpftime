@@ -137,10 +137,9 @@ impl Slots {
             return;
         }
         let stripe = (core::ptr::from_ref(&key) as usize >> 12) % STRIPES;
-        for (i, (slot, readers)) in self
-            .entries
+        let used = (self.used.load(Relaxed) as usize).min(CAPACITY);
+        for (i, (slot, readers)) in self.entries[..used]
             .iter()
-            .take(self.used.load(Relaxed) as usize)
             .zip(&self.readers[stripe])
             .enumerate()
         {
@@ -183,13 +182,14 @@ impl Trace {
         self.with_override(|| {
             for event in [key, GLOBAL + (key & 1)] {
                 self.slots.visit(event, |i, abi| {
-                    if abi == TRACE {
-                        let [nr, a, b, c, d, e, f, ..] = *call;
-                        let mut ctx = [0, nr, ret.unwrap_or(a), b, c, d, e, f];
-                        self.run(i, &mut ctx, if ret.is_some() { 24 } else { 64 });
-                    } else {
+                    if abi != TRACE {
                         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                         self.kprobe(i, abi, call, ret);
+                    } else if let Some(value) = ret {
+                        self.run(i, &mut [0, call[0], value], 24);
+                    } else {
+                        let [nr, a, b, c, d, e, f, ..] = *call;
+                        self.run(i, &mut [0, nr, a, b, c, d, e, f], 64);
                     }
                 });
             }
@@ -197,6 +197,7 @@ impl Trace {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(never)]
     fn kprobe(&self, i: usize, abi: u8, call: &[i64; 10], ret: Option<i64>) {
         let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
         // bpftime_pt_regs.h word offsets: function arguments, syscall argument

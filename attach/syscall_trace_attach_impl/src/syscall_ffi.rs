@@ -252,7 +252,10 @@ extern "C" fn _bpftime__syscall_dispatcher(
 ) -> i64 {
     let call = [nr, a, b, c, d, e, f, ip, sp, bp];
     match unsafe { CURRENT.load(Acquire).as_ref() } {
-        Some(t) => bpftime_trace_dispatch(t, &call),
+        Some(t) => {
+            let orig = t.orig.load(Acquire);
+            t.dispatch(&call, || invoke(orig, &call))
+        }
         None => invoke(ORIGINAL.load(Acquire), &call),
     }
 }
