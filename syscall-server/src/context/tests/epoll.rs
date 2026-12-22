@@ -51,7 +51,7 @@ fn set(how: i32, bits: u64) {
 #[test]
 fn ready_once_and_restore_mask() {
     session(|| unsafe {
-        let old = mask()[0];
+        let old = mask();
         for rb in [false, true] {
             for (n, ready) in [(0, 0), (1, 0), (1, 1), (2, 2)] {
                 let ep = check(bpftime_epoll_create());
@@ -65,7 +65,8 @@ fn ready_once_and_restore_mask() {
                     fds.push(fd);
                 }
                 for mixed in [0, 1 << 14 | 1 << 9] {
-                    let before = old & !(2 | 1 << 14) | mixed;
+                    let mut before = old;
+                    before[0] = old[0] & !(2 | 1 << 14) | mixed;
                     let waits: &[(i32, i32)] = match ready {
                         0 => &[(4, 0), (4, 1)],
                         1 => &[(4, 0), (4, 1000), (4, -1)],
@@ -79,10 +80,11 @@ fn ready_once_and_restore_mask() {
                                     data: 99,
                                 }
                             }; 5];
-                            set(2, before);
+                            assert_eq!(pthread_sigmask(2, &before, null_mut()), 0);
                             let count = bpftime_epoll_wait(ep, events.as_mut_ptr(), cap, t);
-                            assert_eq!(mask()[0], before);
-                            set(2, old);
+                            let mut after = [0; 16];
+                            assert_eq!(pthread_sigmask(2, &old, &mut after), 0);
+                            assert_eq!(after, before);
                             assert_eq!(count, cap.min(ready as i32));
                             let mut seen = 0;
                             for e in &events[..count as usize] {

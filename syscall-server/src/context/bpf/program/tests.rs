@@ -87,9 +87,12 @@ fn reserved_handles() {
         assert_eq!(bpf(INFO, &mut query), 0);
         assert_eq!(info.btf, 0);
         release(fd);
+        const EDOM: i32 = 33;
         for cmd in [UPDATE, DELETE, POP, NEXT_KEY] {
+            *__errno_location() = EDOM;
             fail(bpf(cmd, &mut Element { fd, ..zeroed() }), ENOENT);
         }
+        *__errno_location() = EDOM;
         fail(bpf(UPDATE_BATCH, &mut Batch { fd, ..zeroed() }), ENOENT);
         let code = [ins(0xb7, 0, 0, 0), EXIT];
         for ty in [2, 7, 5] {
