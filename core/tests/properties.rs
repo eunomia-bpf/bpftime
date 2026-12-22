@@ -129,18 +129,33 @@ fn bounded_retention_schedules() {
 
 #[test]
 fn pending_depth_and_peek_invariants() {
-    use return_stack::{pending_depth, Frames, Peek, CAPACITY};
+    use return_stack::{pending_depth, reserve_step, Frames, Peek, CAPACITY, ENTRY_GUARD};
 
     assert_eq!(pending_depth(0, 0), 0);
     assert_eq!(pending_depth(0, 5), 0);
     assert_eq!(pending_depth(1, 0), 0);
+    assert_eq!(pending_depth(1, 5), 0);
+    assert_eq!(pending_depth(ENTRY_GUARD, 0), 0);
     assert_eq!(pending_depth(0x4000, 0), 0);
-    assert_eq!(pending_depth(1, CAPACITY + 1), 0);
+    assert_eq!(pending_depth(ENTRY_GUARD, CAPACITY + 1), 0);
     assert_eq!(pending_depth(0x4000, CAPACITY + 1), 0);
     for d in 1..=CAPACITY {
-        assert_eq!(pending_depth(1, d), d);
+        assert_eq!(pending_depth(0, d), 0);
+        assert_eq!(pending_depth(1, d), 0);
+        assert_eq!(pending_depth(ENTRY_GUARD, d), d);
         assert_eq!(pending_depth(0x4000, d), d - 1);
     }
+    let mut seq: Frames = unsafe { core::mem::zeroed() };
+    let next = reserve_step(0).unwrap();
+    assert!(seq.save(0, 4, 0x3000, 0x409000, 0x5555, 1));
+    assert_eq!(pending_depth(1, 0), 0);
+    assert_eq!(pending_depth(1, next), 0);
+    let lim = pending_depth(ENTRY_GUARD, next);
+    assert_eq!(lim, 1);
+    assert!(matches!(
+        seq.peek(0, lim, 0x3000, None),
+        Peek::Frame(r) if r.site == 4 && r.pc.wrapping_add(1) == 0x409000
+    ));
 
     // All fields of Frames are plain integer arrays and a u8 byte.
     let mut frames: Frames = unsafe { core::mem::zeroed() };

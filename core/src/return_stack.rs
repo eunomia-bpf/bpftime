@@ -161,17 +161,23 @@ impl Frames {
     }
 }
 
-/// Count of outer pending return frames visible from a callback.
-/// Outside callbacks (`guard == 0`) or for invalid depths, returns 0.
-/// During a leave callback (`guard > 1`), excludes the returning top frame.
+/// Sentinel `Tls::guard` value held exclusively during `entry`/`replace` callbacks.
+/// `0` means idle, `1` means dispatcher bookkeeping (not in a callback), and any
+/// value in `2..ENTRY_GUARD` holds the saved caller PC during a `leave` callback.
+pub const ENTRY_GUARD: usize = usize::MAX;
+
+/// Count of outer pending return frames visible from an active callback.
+/// Returns 0 when idle (`guard == 0`), during dispatcher bookkeeping (`guard == 1`),
+/// or for invalid depths. Exposes `depth` during `entry`/`replace` (`ENTRY_GUARD`)
+/// and `depth - 1` during `leave` (`2 <= guard < ENTRY_GUARD`).
 #[inline(always)]
 pub fn pending_depth(guard: usize, depth: usize) -> usize {
-    if guard == 0 || depth == 0 || depth > CAPACITY {
+    if guard <= 1 || depth == 0 || depth > CAPACITY {
         0
-    } else if guard > 1 {
-        depth - 1
-    } else {
+    } else if guard == ENTRY_GUARD {
         depth
+    } else {
+        depth - 1
     }
 }
 

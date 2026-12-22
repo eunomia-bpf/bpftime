@@ -13,13 +13,13 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,593 | 2,292 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 996 | 884 |
+| Safe core (`core/src/*.rs`) | 2,599 | 2,293 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 998 | 885 |
 | Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 450 | 429 |
 | Build script (`ffi/rust/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 78 | 32 |
-| Total | 4,154 | 3,673 |
-| Safe core share | 62.42% | 62.40% |
+| Total | 4,162 | 3,675 |
+| Safe core share | 62.45% | 62.39% |
 
 The unverified FFI budget is **1,350 SLOC**, including assembly, macros
 and the build script. The safe core must contribute at least 60% of all

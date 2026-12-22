@@ -97,22 +97,39 @@ private theorem written_ne {α : Type} {n : Usize} {a b : Array α n} {i j : Usi
 
 theorem pending_depth_spec (guard depth : Usize) :
     ∃ n, return_stack.pending_depth guard depth = ok n ∧ n.val ≤ 22 ∧
-      (guard.val = 0 → n.val = 0) ∧
+      (guard.val ≤ 1 → n.val = 0) ∧
       (depth.val = 0 ∨ 22 < depth.val → n.val = 0) ∧
-      (guard.val = 1 → depth.val ≤ 22 → n.val = depth.val) ∧
-      (1 < guard.val → 0 < depth.val → depth.val ≤ 22 → n.val = depth.val - 1) := by
+      (guard = return_stack.ENTRY_GUARD → depth.val ≤ 22 → n.val = depth.val) ∧
+      (1 < guard.val → guard ≠ return_stack.ENTRY_GUARD →
+        0 < depth.val → depth.val ≤ 22 → n.val = depth.val - 1) := by
   unfold return_stack.pending_depth return_stack.CAPACITY
-  by_cases hg0 : guard = 0#usize
-  · refine ⟨0#usize, by simp [hg0], by decide, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
+  by_cases hg1 : guard ≤ 1#usize
+  · refine ⟨0#usize, by simp [hg1], by decide, ?_, ?_, ?_, ?_⟩
+    · intro _; rfl
+    · intro _; rfl
+    · intro h _; subst h
+      exfalso
+      have hge : 1 < return_stack.ENTRY_GUARD.val := by
+        unfold return_stack.ENTRY_GUARD core.num.Usize.MAX; scalar_tac
+      scalar_tac
+    · intro h _ _ _; scalar_tac
   · by_cases hd0 : depth = 0#usize
-    · refine ⟨0#usize, by simp [hg0, hd0], by decide, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
+    · refine ⟨0#usize, by simp [hg1, hd0], by decide, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
     · by_cases hcap : depth > 22#usize
-      · refine ⟨0#usize, by simp [hg0, hd0, hcap], by decide, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
-      · by_cases hg1 : guard > 1#usize
+      · refine ⟨0#usize, by simp [hg1, hd0, hcap], by decide, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
+      · by_cases he : guard = return_stack.ENTRY_GUARD
+        · refine ⟨depth, by rw [ite_eq_right hg1, ite_eq_right hd0, ite_eq_right hcap, ite_eq_left he], by scalar_tac, ?_, ?_, ?_, ?_⟩
+          · intro h; scalar_tac
+          · intro h; rcases h with h | h <;> scalar_tac
+          · intro _ _; rfl
+          · intro _ hne _ _; exact absurd he hne
         · have pos : (1#usize).val ≤ depth.val := by scalar_tac
           obtain ⟨r, hr, hval, _⟩ := WP.spec_imp_exists (Usize.sub_bv_spec pos)
-          refine ⟨r, by simp [hg0, hd0, hcap, hg1, hr], by scalar_tac, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
-        · refine ⟨depth, by simp [hg0, hd0, hcap, hg1], by scalar_tac, ?_, ?_, ?_, ?_⟩ <;> scalar_tac
+          refine ⟨r, by simp [hg1, hd0, hcap, he, hr], by scalar_tac, ?_, ?_, ?_, ?_⟩
+          · intro h; scalar_tac
+          · intro h; rcases h with h | h <;> scalar_tac
+          · intro h _; exact absurd h he
+          · intro _ _ _ _; exact hval
 
 theorem peek_bounds (f : return_stack.Frames) (index limit min_sp : Usize)
     (matched : core.option.Option Usize)
@@ -220,4 +237,32 @@ theorem peek_preserved_after_save (f g : return_stack.Frames) (i j limit min_sp 
   subst g
   unfold return_stack.Frames.peek
   simp only [written_ne s ne, written_ne k ne, written_ne r ne, written_ne c ne]
+theorem reserve_then_peek (f g : return_stack.Frames) (d next min_sp : Usize)
+    (site : U16) (sp pc carrier bias : Usize)
+    (push : return_stack.reserve_step d = ok (.Some next))
+    (save : f.save d site sp pc carrier bias = ok (true, g))
+    (ok_sp : min_sp.val ≤ sp.val) :
+    return_stack.pending_depth 1#usize d = ok 0#usize ∧
+    return_stack.pending_depth 1#usize next = ok 0#usize ∧
+    return_stack.pending_depth return_stack.ENTRY_GUARD next = ok next ∧
+    (∀ leave_guard : Usize, 1 < leave_guard.val → leave_guard ≠ return_stack.ENTRY_GUARD →
+      return_stack.pending_depth leave_guard next = ok d) ∧
+    ∃ stored, g.peek d next min_sp .None = ok (.Frame ⟨site, sp, stored, carrier⟩) ∧
+      core.num.Usize.wrapping_add stored bias = ok pc := by
+  obtain ⟨hd, hnext, _⟩ := drain d next push
+  obtain ⟨n1, h1, _, hg1, _, _, _⟩ := pending_depth_spec 1#usize d
+  obtain ⟨n2, h2, _, hg2, _, _, _⟩ := pending_depth_spec 1#usize next
+  obtain ⟨n3, h3, _, _, _, he3, _⟩ := pending_depth_spec return_stack.ENTRY_GUARD next
+  have hn1 : n1 = 0#usize := UScalar.eq_of_val_eq (hg1 (by decide))
+  have hn2 : n2 = 0#usize := UScalar.eq_of_val_eq (hg2 (by decide))
+  have hn3 : n3 = next := UScalar.eq_of_val_eq (he3 rfl (by omega))
+  refine ⟨hn1 ▸ h1, hn2 ▸ h2, hn3 ▸ h3, ?_, ?_⟩
+  · intro lg hlg hne
+    obtain ⟨n4, h4, _, _, _, _, hl4⟩ := pending_depth_spec lg next
+    have hn4 : n4 = d := UScalar.eq_of_val_eq (by
+      have := hl4 hlg hne (by omega) (by omega)
+      omega)
+    exact hn4 ▸ h4
+  · exact peek_saved_return f g d next min_sp site sp pc carrier bias .None
+      (by omega) (by omega) (Or.inl ⟨rfl, ok_sp⟩) save
 end Retention

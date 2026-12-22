@@ -160,7 +160,7 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 | :--- | :--- | :--- | :--- | :--- |
 | **Fast-path Override** | **30.5 ns** (`IH_FAST_ABI`) / **2.1 ns** (`ih_pointer_replace`) | 258.1 ns | N/A (trap-based) | ~20–60 ns (manual) |
 | **Entry / Return Hit** | **30–31 ns / 68–70 ns** (Armv9: **25.3 ns**) | 108.8 ns / 177.2 ns | ~1,500–4,000 ns (kernel trap) | ~20–80 ns |
-| **Stripped Footprint** | **~20 KiB** (`.so`), 8 C11 symbols | **10.57 MiB** (`.so`) / 87.6 MiB (`.a`) | Kernel-resident | ~100–400 KiB |
+| **Stripped Footprint** | **~20 KiB** (`.so`), 10 C11 symbols | **10.57 MiB** (`.so`) / 87.6 MiB (`.a`) | Kernel-resident | ~100–400 KiB |
 | **Runtime Dependencies** | **Zero** (`no_std`, libc / libSystem only, no C++) | GLib, Capstone, libffi, allocator, threads | Root / `CAP_BPF` + kernel | C/C++ runtime, heap |
 | **Linux Hot-Path Safety** | **Zero alloc, zero locks, zero syscalls, balanced signals & `fork` under the caller contract, `errno`-preserving** | Heap allocations & internal locks | Kernel context switch | Varies; not signal-safe |
 | **Formal Verification** | **Lean 4** (safe core extracted, `0 sorry`, 3 standard axioms, asm byte-synced) | None | None | None |
@@ -210,7 +210,7 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
                                │
                                ▼
 +-------------------------------------------------------------------+
-|  Thin ABI & Platform Shim  (ffi/, ~8 C11 exports, 0 heap/locks)   |
+|  Thin ABI & Platform Shim  (ffi/, 10 C11 exports, 0 heap/locks)   |
 |  - Raw syscalls / Mach VM, cache flush, initial-exec TLS          |
 |  - x86_64.S / aarch64.S dispatchers (24 Linux FDE ranges checked) |
 +-------------------------------------------------------------------+

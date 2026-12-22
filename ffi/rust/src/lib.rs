@@ -13,7 +13,7 @@ use core::{arch::global_asm, cell::UnsafeCell, ffi::*, mem::MaybeUninit, ptr, sl
 use engine::{abi, layout, lifecycle, patch, registry, return_stack};
 use inline_hook_core as engine;
 use lifecycle::{Event, Plan, State};
-use return_stack::{release_step, reserve_step, Frames, Peek};
+use return_stack::{release_step, reserve_step, Frames, Peek, ENTRY_GUARD};
 use slice::from_raw_parts;
 
 // Keep validation ahead of publication and preserve the original errno.
@@ -115,7 +115,7 @@ const _: () = {
 
 #[repr(C)]
 struct Tls {
-    // 0 when idle, 1 during dispatch, the actual return PC during leave.
+    // 0 idle, 1 dispatch bookkeeping, ENTRY_GUARD in entry/replace, caller PC in leave.
     guard: AtomicUsize,
     depth: AtomicUsize,
     frames: UnsafeCell<Frames>,
@@ -223,19 +223,16 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32> {
         return replace(s.got_slot, from, to, s.relro, restore);
     };
     let (start, len) = layout::pages(p.at, p.len, s.page).map_err(errno)?;
-    let bytes = patch::replacement(p, restore, ARM);
-    let mut n = p.len;
+    let (buf, mut n, mut word, mut old) = (patch::replacement(p, restore, ARM), p.len, 0, 0);
     if !restore && s.plan.hotpatch {
         n = 5;
     }
-    let bytes = bytes.get(..n).ok_or(-22)?;
+    let bytes = buf.get(..n).ok_or(-22)?;
     let atomic = !ARM && p.len <= 8 && (p.at & 7) + p.len <= 8 && (!s.plan.hotpatch || restore);
     let at = (p.at & !7) as *const AtomicU64;
-    let mut word = 0;
     if atomic {
         word = patch::qword(p, (*at).load(SeqCst), restore).map_err(errno)?;
     }
-    let mut old = 0;
     let masked = !ARM && !restore && s.plan.quiescent_live;
     if masked {
         os::mask_signals(&mut old)?;
@@ -293,7 +290,7 @@ fn callback_ptr(cb: Option<Callback>) -> *mut () {
 /// Saved caller return PC of the current leave callback, or zero outside one.
 pub fn saved_return_pc() -> usize {
     match unsafe { (*ih_tls_address().cast::<Tls>()).guard.load(Acquire) } {
-        1 => 0,
+        1 | ENTRY_GUARD => 0,
         pc => pc,
     }
 }
@@ -424,8 +421,9 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
         (*s).plan.quiescent_live = true;
         result = synthesize(&mut *s);
     }
-    let ok = result.and_then(|_| checked(os::protect(code, page, abi::RX)));
-    ok.inspect_err(|_| release(s))?;
+    result
+        .and_then(|_| checked(os::protect(code, page, abi::RX)))
+        .inspect_err(|_| release(s))?;
     os::flush(code, code + page);
     Ok(s)
 }
@@ -549,8 +547,9 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
             c.ip = s.target as u64;
             c.sp = f.sp as u64;
             *p = f.carrier as u64;
-            let leave: Option<Callback> = core::mem::transmute(s.leave.load(Acquire));
-            if let Some(cb) = leave {
+            if let Some(cb) =
+                core::mem::transmute::<*mut (), Option<Callback>>(s.leave.load(Acquire))
+            {
                 tls.guard.store(destination.max(1), Release);
                 cb(c, s.user);
                 tls.guard.store(1, Release);
@@ -567,7 +566,9 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
     s.active.fetch_add(1, AcqRel);
     c.ip = s.target as u64;
     for cb in [s.entry, s.replace].into_iter().flatten() {
+        tls.guard.store(ENTRY_GUARD, Release);
         cb(c, s.user);
+        tls.guard.store(1, Release);
     }
     let original = (c.overridden == 0).then_some(s.original);
     if original.is_some() && !s.leave.load(Acquire).is_null() {

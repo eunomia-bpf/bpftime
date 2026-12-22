@@ -138,6 +138,73 @@ static void resolve_leave(ih_context *c, void *user) {
     res_left++;
 }
 
+static _Atomic int res_sig_stop, res_sig_bad, res_sig_hits, res_sig_phase;
+static uintptr_t sig_callers[3];
+static unsigned sig_captured;
+static pthread_t res_main_tid;
+
+__attribute__((noinline))
+static uint64_t call_resolve_target_2(void) {
+    uint64_t r = resolve_target(2);
+    __asm__ volatile("" : "+r"(r) : : "memory");
+    return r;
+}
+
+static void res_sig_handler(int sig) {
+    (void)sig;
+    atomic_fetch_add(&res_sig_hits, 1);
+    size_t cur = SIZE_MAX;
+    uintptr_t resolved = ih_resolve_return_pc(res_stub, 0, &cur);
+    uintptr_t saved = ih_saved_return_pc();
+    if (atomic_load(&res_sig_phase) == 1) {
+        // Leave-only stress: whenever saved_return_pc() == 0 we are strictly outside
+        // any callback (idle or inside route() bookkeeping: prune/reserve/save/release),
+        // so ih_resolve_return_pc must never read frames or advance cursor.
+        if (saved == 0 && (resolved != res_stub || cur != SIZE_MAX)) {
+            atomic_store(&res_sig_bad, 1);
+        }
+    } else if (resolved != res_stub) {
+        if (resolved != sig_callers[0] && resolved != sig_callers[1] && resolved != sig_callers[2]) {
+            atomic_store(&res_sig_bad, 2);
+        }
+    }
+}
+
+static void *res_sig_sender(void *arg) {
+    (void)arg;
+    while (!atomic_load(&res_sig_stop)) {
+        pthread_kill(res_main_tid, SIGUSR2);
+        sched_yield();
+    }
+    return 0;
+}
+
+static void resolve_sig_leave_only(ih_context *c, void *user) {
+    (void)c;
+    (void)user;
+    if (ih_saved_return_pc() == 0) {
+        atomic_store(&res_sig_bad, 3);
+    }
+}
+
+static void resolve_sig_capture(ih_context *c, void *user) {
+    (void)user;
+    if (sig_captured < 3) {
+        sig_callers[sig_captured++] = caller_pc(c);
+    }
+}
+
+static void resolve_sig_entry(ih_context *c, void *user) {
+    (void)c;
+    (void)user;
+    size_t cur = SIZE_MAX;
+    uintptr_t resolved = ih_resolve_return_pc(res_stub, 0, &cur);
+    if (resolved != res_stub && resolved != sig_callers[0] && resolved != sig_callers[1] &&
+        resolved != sig_callers[2]) {
+        atomic_store(&res_sig_bad, 4);
+    }
+}
+
 static void resolve_return_pc_test(void) {
     const uint64_t modes[] = {0, IH_FAST_ABI, IH_INT_ONLY};
     size_t cur = SIZE_MAX;
@@ -154,6 +221,51 @@ static void resolve_return_pc_test(void) {
         assert(ih_resolve_return_pc(res_stub, 0, &cur) == res_stub && cur == SIZE_MAX);
         assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
     }
+    // Phase 1: leave-only signal preemption across route() prune/reserve/save/release windows.
+    ih_site *site = 0;
+    struct sigaction sa = {0}, old_sa = {0};
+    sa.sa_handler = res_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    assert(sigaction(SIGUSR2, &sa, &old_sa) == 0);
+    res_main_tid = pthread_self();
+
+    ih_options leave_only = {0, resolve_sig_leave_only, 0, 0, IH_QUIESCENT};
+    assert(ih_attach((void *)resolve_target, &leave_only, &site) == 0);
+    atomic_store(&res_sig_phase, 1);
+    atomic_store(&res_sig_stop, 0);
+    atomic_store(&res_sig_bad, 0);
+    atomic_store(&res_sig_hits, 0);
+    pthread_t sender;
+    assert(pthread_create(&sender, 0, res_sig_sender, 0) == 0);
+    for (unsigned i = 0; i < 4000; i++) {
+        assert(call_resolve_target_2() == 2);
+    }
+    atomic_store(&res_sig_stop, 1);
+    pthread_join(sender, 0);
+    assert(atomic_load(&res_sig_hits) > 0 && atomic_load(&res_sig_bad) == 0);
+    assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+
+    // Phase 2: paired entry+leave signal preemption verifying resolved PCs are always valid.
+    ih_options cap_opts = {resolve_sig_capture, 0, 0, 0, IH_QUIESCENT};
+    assert(ih_attach((void *)resolve_target, &cap_opts, &site) == 0);
+    assert(call_resolve_target_2() == 2 && sig_captured == 3);
+    assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+
+    ih_options sig_opts = {resolve_sig_entry, resolve_sig_leave_only, 0, 0, IH_QUIESCENT};
+    assert(ih_attach((void *)resolve_target, &sig_opts, &site) == 0);
+    atomic_store(&res_sig_phase, 2);
+    atomic_store(&res_sig_stop, 0);
+    atomic_store(&res_sig_bad, 0);
+    atomic_store(&res_sig_hits, 0);
+    assert(pthread_create(&sender, 0, res_sig_sender, 0) == 0);
+    for (unsigned i = 0; i < 4000; i++) {
+        assert(call_resolve_target_2() == 2);
+    }
+    atomic_store(&res_sig_stop, 1);
+    pthread_join(sender, 0);
+    assert(sigaction(SIGUSR2, &old_sa, 0) == 0);
+    assert(atomic_load(&res_sig_hits) > 0 && atomic_load(&res_sig_bad) == 0);
+    assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
 }
 
 static void count_return(ih_context*c,void*u){(void)c;(void)u;atomic_fetch_add(&nested_returns,1);}

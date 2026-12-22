@@ -16887,12 +16887,18 @@ def return_stack.Frames.peek
           ok (return_stack.Peek.Frame
             { site := i, sp, pc := i1, carrier := i2 })
 
+/-- [inline_hook_core::return_stack::ENTRY_GUARD]
+    Source: 'core/src/return_stack.rs', lines 167:0-167:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def return_stack.ENTRY_GUARD : Std.Usize := core.num.Usize.MAX
+
 /-- [inline_hook_core::return_stack::pending_depth]:
-    Source: 'core/src/return_stack.rs', lines 168:0-176:1
+    Source: 'core/src/return_stack.rs', lines 174:0-182:1
     Visibility: public -/
 def return_stack.pending_depth
   (guard : Std.Usize) (depth : Std.Usize) : RustM Std.Usize := do
-  if guard = 0#usize
+  if guard <= 1#usize
   then ok 0#usize
   else
     if depth = 0#usize
@@ -16900,12 +16906,13 @@ def return_stack.pending_depth
     else
       if depth > return_stack.CAPACITY
       then ok 0#usize
-      else if guard > 1#usize
-           then depth - 1#usize
-           else ok depth
+      else
+        if guard = return_stack.ENTRY_GUARD
+        then ok depth
+        else depth - 1#usize
 
 /-- [inline_hook_core::return_stack::bias]:
-    Source: 'core/src/return_stack.rs', lines 180:0-186:1
+    Source: 'core/src/return_stack.rs', lines 186:0-192:1
     Visibility: public -/
 def return_stack.bias (offset : Std.Usize) : RustM Std.Usize := do
   if offset = 0#usize
