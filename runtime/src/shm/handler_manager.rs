@@ -162,50 +162,41 @@ pub fn async_flags<
     use crate::prog::audit;
     let (code, ty, _) = some_or_return!(program(fd, -1), 0);
     let device = u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3;
+    let ok = bits & 1 != 0;
+    let result = device | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2);
+    return_if!(bits & 2 == 0, result);
     let mut matched = false;
-    if bits & 2 != 0 {
-        let mut work = [-1; 16];
-        let mut tail = 0;
-        fn enqueue<E>(
-            code: impl Iterator<Item = crate::prog::audit::Insn>,
-            work: &mut [i32],
-            tail: &mut usize,
-            entries: &impl Fn(i32) -> Option<E>,
-        ) -> bool {
-            for map in audit::map_fds(code, false) {
-                if map < 0 || work.contains(&map) || entries(map).is_none() {
-                    continue;
-                }
-                let next = some_or_return!(work.get_mut(*tail), false);
-                *next = map;
-                *tail += 1;
+    let mut work = [-1; 16];
+    let mut tail = 0;
+    let enqueue = |code: I, work: &mut [i32], tail: &mut usize| {
+        for map in audit::map_fds(code, false) {
+            if map < 0 || work.contains(&map) || entries(map).is_none() {
+                continue;
             }
-            true
+            let next = some_or_return!(work.get_mut(*tail), false);
+            *next = map;
+            *tail += 1;
         }
-        return_if!(
-            !enqueue(code, &mut work, &mut tail, &entries) || tail == 0,
-            device
-        );
-        let mut head = 0;
-        while head < tail {
-            let map = *some_or_return!(work.get(head), device);
-            head += 1;
-            let Some(array) = entries(map) else { continue };
-            for (i, item) in array.enumerate().filter(|&(_, item)| item != -1) {
-                let (next, _, hit) =
-                    some_or_return!(program((-2i32).wrapping_sub(item), i as i32), device);
-                let flags = audit::inspect(next.clone(), &[], false).1;
-                return_if!(
-                    flags & 1 == 0
-                        || (flags & 2 != 0 && !enqueue(next, &mut work, &mut tail, &entries)),
-                    device
-                );
-                matched |= hit;
-            }
+        true
+    };
+    return_if!(!enqueue(code, &mut work, &mut tail) || tail == 0, device);
+    let mut head = 0;
+    while head < tail {
+        let map = *some_or_return!(work.get(head), device);
+        head += 1;
+        let Some(array) = entries(map) else { continue };
+        for (i, item) in array.enumerate().filter(|&(_, item)| item != -1) {
+            let (next, _, hit) =
+                some_or_return!(program((-2i32).wrapping_sub(item), i as i32), device);
+            let flags = audit::inspect(next.clone(), &[], false).1;
+            return_if!(
+                flags & 1 == 0 || (flags & 2 != 0 && !enqueue(next, &mut work, &mut tail)),
+                device
+            );
+            matched |= hit;
         }
     }
-    let ok = bits & 1 != 0;
-    device | u8::from(matched) | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2)
+    result | u8::from(matched)
 }
 pub fn clear(table: &[AtomicU64], fd: i32) {
     transition(table, fd, SLOT_BUSY, SLOT_FREE);

@@ -145,7 +145,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
     match a.ty {
         2 if !kernel() => fd::with_fd(|fd| {
             let id = utils::tracepoint_id(a.config as u32);
-            let rc = bpftime_tracepoint_create(fd, pid, id as i32);
+            let rc = probe_event(fd, pid, core::ptr::null(), (id as i32) as u64, 2, 0);
             if rc >= 0 && id == utils::BPF_ENTRY && enabled {
                 set_event_enabled(fd, true);
             }
@@ -155,11 +155,11 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             const EVENTFD2: i64 = if X86 { 290 } else { 19 };
             let reserved = original(EVENTFD2, [0, (CLOEXEC | 0o4000).into(), 0, 0, 0, 0]);
             let fd = fd::create(reserved as i32, |fd| {
-                bpftime_add_software_perf_event_at(fd, cpu, a.sample as i32, a.config as i64)
+                probe_event(fd, cpu, null(), a.config, 1, a.sample as i32 as usize)
             });
             if fd >= 0 {
                 let freq = a.bits & (1 << 10) != 0;
-                bpftime_configure_software_perf_event(fd, a.rate, freq, pid, enabled);
+                configure_perf(fd, a.rate, freq, pid, enabled);
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if a.config <= 1 {
                     CLOCK.store(true, Release)
@@ -167,9 +167,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             }
             fd
         }
-        1008 | 1009 => fd::with_fd(|fd| {
-            bpftime_add_ureplace_or_override(fd, pid, a.name, a.offset, a.ty == 1009)
-        }),
+        1008 | 1009 => fd::with_fd(|fd| probe_event(fd, pid, a.name, a.offset, a.ty, 0)),
         _ => forward(p),
     }
 }
@@ -184,7 +182,7 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
                 }
             }
             0x40042408 if perf => {
-                let attach = |link| bpftime_rs_attach_link(link, fd, arg as i32, null(), getpid());
+                let attach = |link| attach_link(link, fd, arg as i32, None, getpid());
                 return bpf::attach(attach).min(0);
             }
             0x80082407 if !bpftime_perf_data(fd).is_null() => {

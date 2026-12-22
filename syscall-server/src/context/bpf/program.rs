@@ -183,8 +183,8 @@ pub(super) unsafe fn execute(
     let result = if bpftime_load_program(&mut prog) < 0 {
         Err(-EINVAL)
     } else {
-        let outer = bpftime_enter_bpf_exec(false);
-        let tls = bpftime_tls_state();
+        let outer = execution_tls().enter(false);
+        let tls = helper_tls();
         let mut head = null();
         let prev = core::ptr::replace(&raw mut (*tls).cache, &raw mut head);
         let mut retval = 0;
@@ -203,7 +203,7 @@ pub(super) unsafe fn execute(
         (*tls).cache = prev;
         drop_targets(head.cast());
         if outer {
-            bpftime_leave_bpf_exec()
+            execution_tls().leave()
         }
         if rc < 0 {
             Err(-EINVAL)

@@ -133,10 +133,9 @@ mod linux {
     pub fn dead(pid: i32) -> bool {
         unsafe { raw(if X86 { 62 } else { 129 }, [pid as usize, 0, 0, 0, 0, 0]) == -3 }
     }
-    pub fn lock(path: &[u8; 256], reader: bool) -> i32 {
-        let Ok(path) = CStr::from_bytes_until_nul(path) else {
-            return -1;
-        };
+    pub fn lock(name: &[u8], reader: bool) -> i32 {
+        let path = crate::shm::session::lock_path(name);
+        let path = some_or_return!(CStr::from_bytes_until_nul(&path).ok(), -1);
         let fd = open(path, 0o102, 0o666);
         return_if!(fd < 0, -1);
         // Readers never wait behind a server (LOCK_SH | LOCK_NB).

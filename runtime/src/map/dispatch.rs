@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
 #![forbid(unsafe_code)]
-use super::{array::stride, hash, lpm_trie};
-use crate::ffi::MapPlan;
+use super::{array::stride, hash};
+use crate::ffi::{MapAttr, MapPlan};
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 pub(crate) const HASH: i32 = 1;
-pub(crate) const ARRAY: i32 = 2;
-pub(crate) const PROG_ARRAY: i32 = 3;
+pub const ARRAY: i32 = 2;
+pub const PROG_ARRAY: i32 = 3;
 const PERF_EVENT_ARRAY: i32 = 4;
 pub(crate) const PERCPU_HASH: i32 = 5;
-const PERCPU_ARRAY: i32 = 6;
+pub(crate) const PERCPU_ARRAY: i32 = 6;
 pub(crate) const STACK_TRACE: i32 = 7;
-const LRU_HASH: i32 = 9;
-const LRU_PERCPU_HASH: i32 = 10;
+pub(crate) const LRU_HASH: i32 = 9;
+pub(crate) const LRU_PERCPU_HASH: i32 = 10;
 pub(crate) const LPM_TRIE: i32 = 11;
-const ARRAY_OF_MAPS: i32 = 12;
+pub(crate) const ARRAY_OF_MAPS: i32 = 12;
 pub(crate) const HASH_OF_MAPS: i32 = 13;
 pub(crate) const QUEUE: i32 = 22;
 pub(crate) const STACK: i32 = 23;
-pub(crate) const RINGBUF: i32 = 27;
+pub const RINGBUF: i32 = 27;
 pub(crate) const BLOOM_FILTER: i32 = 30;
 // Map type offsets for kernel-backed and GPU maps.
 const KERNEL_USER_HASH: i32 = 1001;
@@ -28,7 +28,7 @@ const KERNEL_USER_PERCPU_ARRAY: i32 = 1006;
 pub(crate) const GPU_HASH: i32 = 1501;
 const PERGPUTD_ARRAY_MAP: i32 = 1502;
 const GPU_ARRAY_MAP: i32 = 1503;
-pub(crate) const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
+pub const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
 const PERGPUTD_ARRAY_HOST_MAP: i32 = 1512;
 const GPU_ARRAY_HOST_MAP: i32 = 1513;
 const GPU_RINGBUF_MAP: i32 = 1527;
@@ -45,44 +45,33 @@ const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub(crate) fn is_gpu(t: i32) -> bool {
-    matches!(
-        t,
-        GPU_HASH
-            | PERGPUTD_ARRAY_MAP
-            | GPU_ARRAY_MAP
-            | GPU_KERNEL_SHARED_ARRAY_MAP
-            | PERGPUTD_ARRAY_HOST_MAP
-            | GPU_ARRAY_HOST_MAP
-            | GPU_RINGBUF_MAP
-    )
+    [
+        GPU_HASH,
+        PERGPUTD_ARRAY_MAP,
+        GPU_ARRAY_MAP,
+        GPU_KERNEL_SHARED_ARRAY_MAP,
+        PERGPUTD_ARRAY_HOST_MAP,
+        GPU_ARRAY_HOST_MAP,
+        GPU_RINGBUF_MAP,
+    ]
+    .contains(&t)
 }
-pub(crate) fn plan(
-    t: i32,
-    key: u32,
-    size: u32,
-    n: u32,
-    flags: u64,
-    extra: u64,
-    page: usize,
-) -> MapPlan {
-    let (ncpu, slots) = match t {
-        PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (
-            platform::bpftime_possible_cpus() as u32,
-            platform::bpftime_vcpu_slot_count() as u32,
-        ),
-        _ => (0, 0),
-    };
+pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
+    let (t, key, size, n) = (a.ty, a.key_size, a.value_size, a.max_ents);
+    let flags = a.flags;
     let mut plan = MapPlan {
         ty: t,
         key,
         size,
         entries: n,
         flags,
-        ncpu,
-        slots: slots.max(ncpu),
         lru: matches!(t, LRU_HASH | LRU_PERCPU_HASH),
         ..MapPlan::default()
     };
+    if matches!(t, PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH) {
+        plan.ncpu = platform::bpftime_possible_cpus() as u32;
+        plan.slots = (platform::bpftime_vcpu_slot_count() as u32).max(plan.ncpu);
+    }
     let invalid = -EINVAL as i32;
     let bad_access = |allowed: u64| {
         flags & !(NUMA | FD_ACCESS | PROG_ACCESS | allowed) != 0
@@ -114,7 +103,7 @@ pub(crate) fn plan(
             let width = stride(size);
             let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
             if width > limit
-                || width.checked_mul(ncpu as usize).map_or(0, |total| {
+                || width.checked_mul(plan.ncpu as usize).map_or(0, |total| {
                     hash::required_size(n as usize, key as usize, total, 1)
                 }) == 0
             {
@@ -127,14 +116,17 @@ pub(crate) fn plan(
         QUEUE | STACK | BLOOM_FILTER if key != 0 || empty => invalid,
         QUEUE | STACK if bad_access(0) => invalid,
         QUEUE | STACK => QUEUE,
-        BLOOM_FILTER if extra > 15 => invalid,
+        BLOOM_FILTER if a.map_extra > 15 => invalid,
         BLOOM_FILTER => {
-            plan.hashes = if extra == 0 { 5 } else { extra as u8 };
+            plan.hashes = if a.map_extra == 0 {
+                5
+            } else {
+                a.map_extra as u8
+            };
             BLOOM_FILTER
         }
         RINGBUF if !n.is_power_of_two() => invalid,
-        STACK_TRACE if super::stack_trace::trace_plan(key, size, n).pool_size == 0 => invalid,
-        LPM_TRIE if lpm_trie::required_bytes(key, size, n) == 0 => invalid,
+        STACK_TRACE if key != 4 || !size.is_multiple_of(8) || n == 0 => invalid,
         KERNEL_USER_HASH
         | KERNEL_USER_ARRAY
         | KERNEL_USER_PERF_EVENT_ARRAY
@@ -201,20 +193,15 @@ pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 
 }
 #[test]
 fn op_policy_and_value_sizing() {
-    assert_eq!(check_op(0, HASH, HASH, WRONLY, true, false), -EPERM as i32);
-    assert_eq!(
-        check_op(1, ARRAY_OF_MAPS, ARRAY, 0, false, true),
-        -EINVAL as i32
-    );
-    assert_eq!(
-        check_op(3, HASH_OF_MAPS, HASH, 0, true, true),
-        -ENOTSUP as i32
-    );
-    assert_eq!(check_op(3, HASH, HASH, 0, true, false), -EINVAL as i32);
-    assert_eq!(
-        check_op(7, BLOOM_FILTER, BLOOM_FILTER, 0, false, true),
-        -ENOTSUP as i32
-    );
+    for (op, ty, backend, flags, sys, out, error) in [
+        (0, HASH, HASH, WRONLY, true, false, EPERM),
+        (1, ARRAY_OF_MAPS, ARRAY, 0, false, true, EINVAL),
+        (3, HASH_OF_MAPS, HASH, 0, true, true, ENOTSUP),
+        (3, HASH, HASH, 0, true, false, EINVAL),
+        (7, BLOOM_FILTER, BLOOM_FILTER, 0, false, true, ENOTSUP),
+    ] {
+        assert_eq!(check_op(op, ty, backend, flags, sys, out), -error as i32);
+    }
     assert_eq!(value_size(PERCPU_ARRAY, 5, 4, 0), 32);
     assert_eq!(value_size(1502, 8, 0, 16), 128);
 }

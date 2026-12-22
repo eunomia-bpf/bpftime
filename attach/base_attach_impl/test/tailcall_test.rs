@@ -36,7 +36,7 @@ fn user_tail_calls_and_thread_local_slots() {
         assert!(bpftime_async_ring().is_null());
         assert_eq!(bpftime_vcpu_slot_count(), bpftime_possible_cpus());
         let pa = map(3, 4);
-        assert_ne!(bpftime_is_prog_array(pa), 0);
+        assert_eq!(map_type(pa), PROG_ARRAY);
         let targets = [0, 1].map(|i| {
             let fd = prog(c"target", 1, &[mov(0, 0x1234), EXIT]);
             put(pa, i, fd);
@@ -75,7 +75,7 @@ fn user_tail_calls_and_thread_local_slots() {
         assert!(bpftime_map_lookup_elem(pa, std::ptr::from_ref(&0).cast()).is_null());
         missing(0, -2);
         assert_eq!(
-            bpftime_map_delete_elem(pa, std::ptr::from_ref(&1).cast()),
+            bpftime_map_delete_elem_with_origin(pa, std::ptr::from_ref(&1).cast(), true),
             0
         );
         missing(1, -2);
@@ -177,12 +177,12 @@ fn foreground_and_collector_depth() {
                 let mut ctx = [0u64; 10];
                 ctx[0] = hops;
                 unsafe {
-                    (*bpftime_tls_state()).sample = ptr;
+                    (*helper_tls()).sample = ptr;
                 }
                 assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
             }
             unsafe {
-                (*bpftime_tls_state()).sample = null();
+                (*helper_tls()).sample = null();
             }
         }
     }
@@ -278,7 +278,7 @@ fn pipeline(pa: i32, pc: i32, out: i32, n: i32) -> i32 {
 
 unsafe fn queued_target(ring: &AsyncRing) -> (i32, u64) {
     (0..ring.capacity)
-        .map(|i| &(*bpftime_async_slot(i as i32)).frame)
+        .map(|i| &(*ring_slot(bpftime_async_ring(), i as i32)).frame)
         .find(|frame| frame.ready.load(Acquire) != 0)
         .map(|frame| (frame.target_prog_fd, frame.target_ticket))
         .expect("pending continuation")
@@ -376,7 +376,9 @@ fn entry_offload_and_unmatched_percpu_visibility() {
     let drain_stackless = |expected| {
         let mut ready = 0;
         for i in 0..ring.capacity {
-            let frame = unsafe { &(*bpftime_async_slot(i as i32)).frame };
+            let slot = unsafe { ring_slot(bpftime_async_ring(), i as i32).as_ref() }
+                .expect("async ring slot");
+            let frame = &slot.frame;
             if frame.ready.load(Acquire) != 0 {
                 assert_eq!(frame.stack_len, 0);
                 ready += 1;
@@ -523,7 +525,7 @@ fn fork_and_owner_death() {
         assert_eq!(c.poll(true), 1);
         assert_eq!(get(out, 0), 1234);
         let lock = |i| {
-            let slot = bpftime_async_slot(i);
+            let slot = ring_slot(bpftime_async_ring(), i);
             assert!(bpftime_shm_lock_try_acquire(&(*slot).lock));
             slot
         };
@@ -581,7 +583,10 @@ fn fork_and_owner_death() {
         let dead = ring.dead_skipped.load(Acquire);
         assert_eq!(c.poll(true), 0);
         assert_eq!(ring.dead_skipped.load(Acquire), dead + 1);
-        assert_eq!((*bpftime_async_slot(2)).frame.ready.load(Acquire), 0);
+        let slot = ring_slot(bpftime_async_ring(), 2)
+            .as_ref()
+            .expect("async ring slot");
+        assert_eq!(slot.frame.ready.load(Acquire), 0);
         assert_eq!(get(out, 0), 2109);
     }
 }

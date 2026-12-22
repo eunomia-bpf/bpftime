@@ -21,7 +21,8 @@ record!(AsyncRing {
 });
 pub(crate) unsafe fn init_async(offset: &mut usize, cfg: &RuntimeConfig, ncpu: u32) -> bool {
     let spec = cfg.async_tail_call_rules.as_ptr();
-    return_if!(session::rules(name_bytes(spec)).next().is_none(), true);
+    let mut rules = async_rules(name_bytes(spec)).peekable();
+    return_if!(rules.peek().is_none(), true);
     let n = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
     let bytes = cfg.async_tail_call_stack_size as usize;
     let size = size_of::<AsyncRing>() + n * (size_of::<AsyncSlot>() + bytes);
@@ -32,7 +33,7 @@ pub(crate) unsafe fn init_async(offset: &mut usize, cfg: &RuntimeConfig, ncpu: u
     r.mask = r.capacity - 1;
     r.max_stack_bytes = bytes as u32;
     r.rule_count = 0;
-    for (dst, rule) in r.rules.iter_mut().zip(async_rules(name_bytes(spec))) {
+    for (dst, rule) in r.rules.iter_mut().zip(rules) {
         *dst = rule;
         r.rule_count += 1;
     }
@@ -49,15 +50,11 @@ pub unsafe fn bpftime_async_ring() -> *mut AsyncRing {
         .filter(|h| h.ring != 0)
         .map_or(null_mut(), |h| base().add(h.ring).cast())
 }
-pub unsafe fn bpftime_async_slot(i: i32) -> *mut AsyncSlot {
-    ring_slot(bpftime_async_ring(), i)
-}
-pub(crate) unsafe fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
+pub unsafe fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
     return_if!(p.is_null() || i as u32 >= (*p).capacity, null_mut());
     p.add(1).cast::<AsyncSlot>().add(i as usize)
 }
-pub unsafe fn bpftime_async_stack(i: i32) -> *mut u8 {
-    let r = bpftime_async_ring();
+pub unsafe fn ring_stack(r: *mut AsyncRing, i: i32) -> *mut u8 {
     return_if!(
         ring_slot(r, i).is_null() || (*r).max_stack_bytes == 0,
         null_mut()
@@ -79,7 +76,7 @@ pub(crate) unsafe fn bump_generation() {
     }
 }
 pub(crate) unsafe fn ring_unlock(i: i32) {
-    if let Some(s) = bpftime_async_slot(i).as_ref() {
+    if let Some(s) = ring_slot(bpftime_async_ring(), i).as_ref() {
         s.lock.release()
     }
 }

@@ -25,22 +25,22 @@ extern "C" {
     fn sysconf(name: i32) -> isize;
 }
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
-pub(crate) struct Tls {
-    pub cpu: Cell<i32>,
+pub struct Tls {
+    pub(crate) cpu: Cell<i32>,
     real: Cell<i32>,
-    pub leased: Cell<bool>,
+    pub(crate) leased: Cell<bool>,
     prefer_async: Cell<bool>,
-    pub slot: Cell<i32>,
+    pub(crate) slot: Cell<i32>,
     hint: Cell<u32>,
-    pub hits: Cell<[u8; TC_HITS]>,
-    pub dirty: Cell<bool>,
+    pub(crate) hits: Cell<[u8; TC_HITS]>,
+    pub(crate) dirty: Cell<bool>,
     initialized: Cell<bool>,
-    pub entry: Cell<(u64, usize, *const c_void)>,
-    pub tail: Cell<(bool, u64)>,
+    pub(crate) entry: Cell<(u64, usize, *const c_void)>,
+    pub(crate) tail: Cell<(bool, u64)>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 #[inline]
-pub(crate) fn tls() -> &'static Tls {
+pub fn tls() -> &'static Tls {
     let t = unsafe { &(*super::helpers::local()).execution };
     if !t.initialized.get() {
         t.init();
@@ -64,20 +64,14 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
     #[cfg(target_os = "linux")]
     let cpu = {
         let mut id = 0;
-        if super::helpers::cpu(Some(&mut id), None) {
-            id as i32
-        } else {
-            -1
-        }
+        return_if!(!super::helpers::cpu(Some(&mut id), None), -1);
+        id as i32
     };
     #[cfg(target_os = "macos")] // XNU has no sched_getcpu(); this is the SDK query.
     let cpu = {
         let mut n = 0usize;
-        if unsafe { pthread_cpu_number_np(&mut n) } != 0 {
-            -1
-        } else {
-            n as i32
-        }
+        return_if!(unsafe { pthread_cpu_number_np(&mut n) } != 0, -1);
+        n as i32
     };
     if t.cpu.get() != OUTSIDE_EXEC && cpu >= 0 {
         t.real.set(cpu);
@@ -128,19 +122,16 @@ impl Tls {
         self.cpu.set(LEASE_EXHAUSTED);
         compiler_fence(Ordering::SeqCst);
     }
-    pub fn claim(&self, fallback: i32) -> i32 {
+    pub(crate) fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
         let r = unsafe { bpftime_async_ring() };
-        let (i, cpu) = unsafe {
-            if r.is_null() {
-                (-1, -1)
-            } else {
-                let i = crate::shm::segment::claim(r, &self.hint);
-                (i, ((*r).real_ncpu as i32).wrapping_add(i))
-            }
+        let i = unsafe { crate::shm::segment::claim(r, &self.hint) };
+        let cpu = match unsafe { r.as_ref() } {
+            Some(ring) if i >= 0 => (ring.real_ncpu as i32).wrapping_add(i),
+            _ => fallback,
         };
         self.slot.set(i);
-        self.cpu.set(if i < 0 { fallback } else { cpu });
+        self.cpu.set(cpu);
         i
     }
     pub fn enter(&self, prefer: bool) -> bool {

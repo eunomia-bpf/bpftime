@@ -68,9 +68,9 @@ pub(crate) fn create(fd: i32, d: &shm_json::Definition) -> Result<()> {
             }
             Event(ty, id, name, value, aux, enabled) => {
                 let r = match *ty {
-                    1 => bpftime_add_software_perf_event_at(fd, *id, *aux as i32, *value as i64),
-                    2 => bpftime_tracepoint_create(fd, *id, *value as i32),
-                    _ => bpftime_rs_probe(null_mut(), fd, *id, name.as_ptr(), *value, *ty, *aux),
+                    1 => probe_event(fd, *id, null_mut(), *value, 1, *aux as i32 as usize),
+                    2 => probe_event(fd, *id, null_mut(), *value as i32 as u64, 2, 0),
+                    _ => probe_event(fd, *id, name.as_ptr(), *value, *ty, *aux),
                 };
                 if r == fd {
                     set_event_enabled(fd, *enabled);
