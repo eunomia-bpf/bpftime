@@ -45,24 +45,25 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
   # ExternalProject sources are absent from the parent's compilation database.
   # Publish their actual ROCm compiler flags for clangd, including after CMake
   # regenerates the parent database without reconfiguring the fixtures.
+  set(_merge "${repo}/attach/rocm_attach_impl/cmake/merge_compile_commands.cmake")
   ExternalProject_Add_Step(bpftime_luthier_fixtures compile_commands
     COMMAND "${CMAKE_COMMAND}"
       "-DPRIMARY=${CMAKE_BINARY_DIR}/compile_commands.json"
       "-DSECONDARY=${_examples}/compile_commands.json"
-      -P "${CMAKE_SOURCE_DIR}/cmake/merge_compile_commands.cmake"
+      -P "${_merge}"
     DEPENDEES configure DEPENDERS build
-    DEPENDS "${CMAKE_SOURCE_DIR}/cmake/merge_compile_commands.cmake"
+    DEPENDS "${_merge}"
     ALWAYS TRUE)
 endif()
 
 add_executable(bpftime_luthier_probe probe_tool.cpp)
 target_compile_features(bpftime_luthier_probe PRIVATE cxx_std_17)
-target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party")
+target_include_directories(bpftime_luthier_probe SYSTEM PRIVATE "${repo}/third_party")
 target_compile_definitions(bpftime_luthier_probe PRIVATE
   BPFTIME_LUTHIER_APPLICATION="${_examples}/luthier_vector_add"
   BPFTIME_LUTHIER_TOOL_LIBRARY="${_examples}/${CMAKE_SHARED_LIBRARY_PREFIX}bpftime_luthier_probe_tool${CMAKE_SHARED_LIBRARY_SUFFIX}"
   BPFTIME_LUTHIER_RESULTS="${CMAKE_CURRENT_BINARY_DIR}/results")
-if(BPFTIME_ENABLE_ROCM_ATTACH)
+if(BPFTIME_ENABLE_ROCM_ATTACH AND NOT standalone)
   target_compile_definitions(bpftime_luthier_probe PRIVATE
     BPFTIME_LUTHIER_AGENT_LIBRARY="$<TARGET_FILE:bpftime-agent>")
   add_dependencies(bpftime_luthier_probe bpftime-agent)

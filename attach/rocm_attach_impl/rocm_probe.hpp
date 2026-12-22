@@ -6,14 +6,17 @@
 #include <string>
 #include <vector>
 #include <functional>
-#include "base_attach_impl.hpp"
 #include <ebpf_inst.h>
 namespace bpftime::attach
 {
 inline constexpr unsigned rocm_test_println_id = 506;
 struct rocm_map_binding {
 	int fd;
-	MapBasicInfo info{};
+	struct {
+		bool enabled;
+		int key_size, value_size, max_entries, map_type;
+		void *extra_buffer;
+	} info{};
 	void *segment_base;
 	size_t segment_size;
 	// Captures a retained map implementation, not a reusable fd. Lookup

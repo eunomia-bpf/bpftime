@@ -12,7 +12,7 @@ function(build_archive name)
 endfunction()
 
 set(features $<$<BOOL:${BPFTIME_BUILD_WITH_LIBBPF}>:libbpf> $<$<BOOL:${ENABLE_EBPF_VERIFIER}>:verifier>)
-build_archive(bpftime_tool_rs cli ${features} $<$<BOOL:${BPFTIME_ENABLE_CUDA_ATTACH}>:cuda> $<$<BOOL:${BPFTIME_ENABLE_ROCM_ATTACH}>:rocm>)
+build_archive(bpftime_tool_rs cli ${features} $<$<BOOL:${BPFTIME_ENABLE_CUDA_ATTACH}>:cuda> ${attach_feature})
 set_source_files_properties(${bpftime_tool_rs_archive} PROPERTIES EXTERNAL_OBJECT TRUE)
 add_executable(bpftimetool ${bpftime_tool_rs_archive})
 set_property(TARGET bpftimetool PROPERTY LINKER_LANGUAGE CXX)
