@@ -73,12 +73,14 @@ static mut OPS: [Ops; MAP_TYPE_MAX as usize] = [Ops {
     delete: None,
     next: None,
 }; MAP_TYPE_MAX as usize];
-unsafe fn slot(ty: i32) -> *mut Ops {
-    (&raw mut OPS).cast::<Ops>().add(ty as usize)
+fn slot(ty: i32) -> *mut Ops {
+    return_if!(!(0..MAP_TYPE_MAX).contains(&ty), null_mut());
+    (&raw mut OPS).cast::<Ops>().wrapping_add(ty as usize)
 }
 pub(super) unsafe fn register(ty: i32, ptr: Key) -> i32 {
-    return_if!(!(0..MAP_TYPE_MAX).contains(&ty) || ptr.is_null(), -1);
-    slot(ty).write(ptr.cast::<Ops>().read());
+    let dst = slot(ty);
+    return_if!(dst.is_null() || ptr.is_null(), -1);
+    dst.write(ptr.cast::<Ops>().read());
     0
 }
 #[repr(C)]
@@ -98,10 +100,10 @@ impl Slab {
     unsafe fn locks(&self) -> &[ShmLock] {
         core::slice::from_raw_parts(self.base().add(size_of::<Slab>()).cast(), self.locks)
     }
-    unsafe fn data(&self) -> Ptr {
-        self.base().add(self.offset)
+    fn data(&self) -> Ptr {
+        self.base().wrapping_add(self.offset)
     }
-    unsafe fn queue(&self) -> QueueStackMap {
+    fn queue(&self) -> QueueStackMap {
         QueueStackMap {
             data: self.data(),
             is_stack: (self.plan.ty == STACK).into(),
@@ -110,14 +112,14 @@ impl Slab {
             state: (&raw const self.state).cast_mut(),
         }
     }
-    unsafe fn trace(&self) -> StackTraceMap {
+    fn trace(&self) -> StackTraceMap {
         let p = &self.plan;
         StackTraceMap {
             slots: self.data().cast(),
             ..stack_trace::trace_plan(p.key, p.size, p.entries)
         }
     }
-    unsafe fn bloom(&self) -> BloomFilter {
+    fn bloom(&self) -> BloomFilter {
         BloomFilter {
             bits: self.data(),
             value_size: self.plan.size,
@@ -130,7 +132,7 @@ impl Slab {
 }
 unsafe fn ops(p: &MapPlan) -> Option<&'static Ops> {
     match p.backend {
-        EXTENSION | PROG_ARRAY if (0..MAP_TYPE_MAX).contains(&p.ty) => slot(p.ty).as_ref(),
+        EXTENSION | PROG_ARRAY => slot(p.ty).as_ref(),
         _ => None,
     }
 }
@@ -157,17 +159,9 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result
     }
     let a = h.attr;
     let page = segment::header().ok_or(-sys::ENOENT as i32)?.page;
-    let mut plan = dispatch::plan(
-        a.ty,
-        a.key_size,
-        a.value_size,
-        a.max_ents,
-        a.flags,
-        a.map_extra,
-        page,
-    );
+    let (key, size, n) = (a.key_size, a.value_size, a.max_ents);
+    let mut plan = dispatch::plan(a.ty, key, size, n, a.flags, a.map_extra, page);
     plan.id = fd;
-    let n = plan.entries;
     let locks = match plan.backend {
         HASH => hash::STRIPES,
         LPM_TRIE | QUEUE | GPU_HASH => 1,
@@ -175,12 +169,8 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result
     };
     plan.bytes = match plan.backend {
         e if e < 0 => return Err(e),
-        LPM_TRIE => lpm_trie::required_bytes(plan.key, plan.size, n),
-        STACK_TRACE => {
-            stack_trace::layout(n, plan.size / 8)
-                .ok_or(-EINVAL as i32)?
-                .2
-        }
+        LPM_TRIE => lpm_trie::required_bytes(key, size, n),
+        STACK_TRACE => stack_trace::layout(n, size / 8).ok_or(-EINVAL as i32)?.2,
         KERNEL_USER_ARRAY => (kernel().ok_or(-EOPNOTSUPP as i32)?.size)(a),
         RINGBUF => 2 * (page + n as usize),
         BLOOM_FILTER => (bloom_filter::bits_needed(n, plan.hashes.into()) / 8) as usize,
@@ -199,49 +189,39 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result
         page,
         mem: null_mut(),
     };
-    let rc = if plan.backend == GPU_HASH {
-        bpftime_gpu_map_create(fd, &a, (&raw mut request).cast(), reserve_gpu)
+    let ctx = (&raw mut request).cast();
+    let mut rc = if plan.backend == GPU_HASH {
+        bpftime_gpu_map_create(fd, &a, ctx, reserve)
     } else {
-        request.allocate(plan.bytes).ok_or(-sys::ENOMEM as i32)?;
+        reserve(ctx, plan.bytes);
         0
     };
-    let mem = request.mem;
-    if mem.is_null() {
-        return Err(if rc < 0 { rc } else { -sys::ENOMEM as i32 });
-    }
-    let m = &mut *mem.cast::<Slab>();
+    let m = request
+        .mem
+        .as_mut()
+        .ok_or(if rc < 0 { rc } else { -sys::ENOMEM as i32 })?;
     h.len = offset + m.plan.bytes;
-    h.offset = mem as usize - segment::base() as usize;
+    h.offset = request.mem.addr() - segment::base().addr();
     let d = m.data();
-    let rc = match plan.backend {
-        HASH | ARRAY => {
-            map_init_data(&plan, d);
-            0
+    match plan.backend {
+        HASH | ARRAY => map_init_data(&plan, d),
+        LPM_TRIE => {
+            rc = lpm_trie::init((key, size, n), plan.bytes, |h| d.cast::<Trie>().write(h)) as i32;
         }
-        LPM_TRIE => lpm_trie::init((plan.key, plan.size, n), plan.bytes, |h| {
-            d.cast::<Trie>().write(h)
-        }) as i32,
-        BLOOM_FILTER => {
-            if a.flags & 64 == 0 {
-                m.seed = sys::bloom_seed()
+        BLOOM_FILTER if a.flags & 64 == 0 => m.seed = sys::bloom_seed(),
+        KERNEL_USER_ARRAY => (kernel().ok_or(-EOPNOTSUPP as i32)?.init)(fd, a, d.cast()),
+        EXTENSION => {
+            if let Some(alloc) = ops(&plan).and_then(|o| o.alloc) {
+                rc = alloc(fd, h.name.as_ptr(), a);
             }
-            0
         }
-        KERNEL_USER_ARRAY => {
-            (kernel().ok_or(-EOPNOTSUPP as i32)?.init)(fd, a, d.cast());
-            0
-        }
-        GPU_HASH => rc,
-        EXTENSION => ops(&plan)
-            .and_then(|o| o.alloc)
-            .map_or(0, |f| f(fd, h.name.as_ptr(), a)),
-        _ => 0,
-    };
+        _ => {}
+    }
     if rc < 0 {
         for l in m.locks() {
             l.destroy()
         }
-        segment::deallocate(mem);
+        segment::deallocate(request.mem.cast());
         return Err(rc);
     }
     Ok(())
@@ -251,42 +231,24 @@ struct Reservation {
     offset: usize,
     locks: usize,
     page: usize,
-    mem: Ptr,
+    mem: *mut Slab,
 }
-impl Reservation {
-    unsafe fn allocate(&mut self, bytes: usize) -> Option<Ptr> {
-        if !self.mem.is_null() {
-            return None;
-        }
-        self.plan.bytes = bytes;
-        let Self {
-            plan,
-            offset,
-            locks,
-            page,
-            ..
-        } = *self;
-        let len = offset.checked_add(plan.bytes)?;
-        let mem = segment::allocate(len, page)?;
-        let m = &mut *mem.cast::<Slab>();
-        m.refs.store(1, Release);
-        m.offset = offset;
-        m.locks = locks;
-        m.plan = plan;
-        for l in m.locks() {
-            if !l.init() {
-                segment::deallocate(mem);
-                return None;
-            }
-        }
-        self.mem = mem;
-        Some(m.data())
+unsafe extern "C" fn reserve(ctx: Ptr, bytes: usize) -> Ptr {
+    let r = &mut *ctx.cast::<Reservation>();
+    return_if!(!r.mem.is_null(), null_mut());
+    let len = some_or_return!(r.offset.checked_add(bytes), null_mut());
+    let mem = some_or_return!(segment::allocate(len, r.page), null_mut());
+    let m = &mut *mem.cast::<Slab>();
+    m.refs.store(1, Release);
+    m.offset = r.offset;
+    m.locks = r.locks;
+    m.plan = MapPlan { bytes, ..r.plan };
+    if !m.locks().iter().all(|l| l.init()) {
+        segment::deallocate(mem);
+        return null_mut();
     }
-}
-unsafe extern "C" fn reserve_gpu(ctx: Ptr, bytes: usize) -> Ptr {
-    (*ctx.cast::<Reservation>())
-        .allocate(bytes)
-        .unwrap_or(null_mut())
+    r.mem = mem.cast();
+    m.data()
 }
 
 impl Handler {
@@ -301,7 +263,7 @@ pub(super) unsafe fn drop_map(h: &Handler) {
         release_map(m)
     }
 }
-fn release_ref(refs: &core::sync::atomic::AtomicU32, destroy: impl FnOnce()) {
+fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
     if refs.fetch_sub(1, AcqRel) == 1 {
         destroy()
     }
@@ -312,8 +274,7 @@ unsafe fn release_map(m: &Slab) {
             if let Some(k) = kernel() {
                 (k.drop)(m.plan.ty, m.data().cast())
             }
-        }
-        if m.plan.backend == GPU_HASH && m.plan.bytes != 0 {
+        } else if m.plan.backend == GPU_HASH && m.plan.bytes != 0 {
             // Descriptors and links share the same view until the last release.
             bpftime_gpu_map_close(m.data());
             bpftime_gpu_map_destroy(m.data())
@@ -328,16 +289,13 @@ unsafe fn release_map(m: &Slab) {
 }
 #[test]
 fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
-    use core::sync::atomic::AtomicU32;
     let refs = AtomicU32::new(3);
-    let releases = core::cell::Cell::new(0);
-    let drop_view = || releases.set(releases.get() + 1);
-    release_ref(&refs, drop_view); // Original descriptor
-    assert_eq!(releases.get(), 0);
-    release_ref(&refs, drop_view); // Duplicate descriptor
-    assert_eq!(releases.get(), 0);
-    release_ref(&refs, drop_view); // Retained link
-    assert_eq!(releases.get(), 1);
+    let mut releases = 0;
+    // Original descriptor, duplicate, then the retained link.
+    for expected in [0, 0, 1] {
+        release_ref(&refs, || releases += 1);
+        assert_eq!(releases, expected);
+    }
 }
 unsafe fn map(fd: i32) -> Option<&'static Slab> {
     get(fd, 1)?.slab()
@@ -492,9 +450,9 @@ impl MapPlan {
         }
     }
 }
-export!(unsafe fn bpftime_map_storage(fd: i32) -> Ptr => map(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), |m| m.data()));
+export!(unsafe fn bpftime_map_storage(fd: i32) -> Ptr => map(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), Slab::data));
 export!(unsafe fn bpftime_map_lock(fd: i32, index: usize) -> *const ShmLock =>
-    map(fd) .and_then(|m| m.locks().get(index)) .map_or(null_mut(), core::ptr::from_ref));
+    map(fd).and_then(|m| m.locks().get(index)).map_or(null_mut(), core::ptr::from_ref));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_map_retain(fd: i32) -> Ptr {
     map(fd).map_or(null_mut(), |m| {
@@ -553,20 +511,18 @@ pub unsafe extern "C" fn bpftime_map_get_info(
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 {
-    map(fd).map_or(0, |m| {
-        let threads = if m.plan.backend == GPU_HASH {
-            match bpftime_gpu_map_thread_count(fd) {
-                0 => get(fd, 1).map_or(0, |h| h.attr.gpu_thread_count),
-                count => count,
-            }
-        } else {
-            0
-        };
-        dispatch::value_size(m.plan.ty, m.plan.size, m.plan.ncpu, threads)
-    })
+    let p = &some_or_return!(map(fd), 0).plan;
+    let threads = match p.backend {
+        GPU_HASH => match bpftime_gpu_map_thread_count(fd) {
+            0 => get(fd, 1).map_or(0, |h| h.attr.gpu_thread_count),
+            count => count,
+        },
+        _ => 0,
+    };
+    dispatch::value_size(p.ty, p.size, p.ncpu, threads)
 }
 export!(unsafe fn bpftime_get_array_map_raw_data(fd: i32) -> Ptr =>
-    map(fd) .filter(|m| m.plan.backend == ARRAY && m.plan.bytes != 0) .map_or(null_mut(), |m| m.data()));
+    map(fd).filter(|m| m.plan.backend == ARRAY && m.plan.bytes != 0).map_or(null_mut(), Slab::data));
 export!(unsafe fn bpftime_map_lookup_elem_with_origin(fd: i32, k: Key, sys: bool) -> Key => map(fd).map_or(null_mut(), |m| m.plan.lookup(fd, m, k, sys, null_mut())));
 pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Ptr {
     map(fd).map_or(null_mut(), |m| map_cpu(&m.plan, m.data(), k, cpu))

@@ -58,7 +58,7 @@ pub(crate) fn inspect(
     const NEEDS_STACK: u8 = 4;
     let required = if signal { SIGNAL_SAFE } else { REGISTERED };
     let mut rejected = insns.len();
-    let mut bits = if insns.len() == 0 { 0 } else { ELIGIBLE };
+    let mut bits = if rejected == 0 { 0 } else { ELIGIBLE };
     let mut words = insns.enumerate();
     while let Some((pc, call)) = words.next() {
         match call.code {
@@ -68,21 +68,15 @@ pub(crate) fn inspect(
             }
             // CALLX ends the ordinary audit but cannot enter a signal callback.
             0x8d => return (if signal { rejected.min(pc) } else { rejected }, 0),
-            0x85 => (),
+            0x85 if call.src() == 0 => (),
+            0x85 if signal => {
+                rejected = rejected.min(pc);
+                continue;
+            }
             _ => continue,
         }
-        let src = call.src();
-        let allowed = match src {
-            0 => flags
-                .get(call.imm as usize)
-                .is_some_and(|f| f & required != 0),
-            _ => !signal,
-        };
-        if !allowed {
+        if flags.get(call.imm as usize).copied().unwrap_or(0) & required == 0 {
             rejected = rejected.min(pc);
-        }
-        if src != 0 {
-            continue;
         }
         match call.imm {
             12 => bits |= TAIL_CALL | NEEDS_STACK,
@@ -105,9 +99,8 @@ pub fn validate(
     vm: Option<&[u8]>,
     external: bool,
 ) -> (i64, u8) {
-    if external {
-        return (-1, 0); // Unaudited native and device code cannot enter traps.
-    }
+    // Unaudited native and device code cannot enter traps.
+    return_if!(external, (-1, 0));
     let (pc, bits) = inspect(words.clone(), helpers, signal);
     let fallback = vm.is_some() && pc == words.len() && !ubpf_jit_safe(words);
     (if fallback { -1 } else { pc as i64 }, bits)
