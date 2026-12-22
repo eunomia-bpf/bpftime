@@ -279,6 +279,7 @@ unsafe fn shm() {
         }
         assert_eq!(call(), 35);
         child(|| {
+            assert_eq!(call(), 35);
             bpftime_ctx_destroy(ctx);
             bpftime_destroy_global_shm();
             bpftime_initialize_global_shm(1);
@@ -322,7 +323,6 @@ unsafe fn load_aot(p: &mut ProgState) {
     type Compile = unsafe extern "C" fn(i32, *const u8, usize, Str, i32, Publish) -> i32;
     extern "C" {
         fn dlopen(path: Str, flags: i32) -> Ptr;
-        fn dlsym(handle: Ptr, symbol: Str) -> Ptr;
         fn bpftime_rs_prog_aot(p: *mut ProgState, data: *const u8, len: usize) -> i32;
     }
     thread_local! {
@@ -490,6 +490,9 @@ unsafe fn trap_links() {
             assert!(!bpftime_program(ctx, 0).is_null());
             assert_eq!(text() != before, id == 173);
             assert_eq!(call(), 35);
+            // Remove the one admitted link, then check the manager for any stray entries.
+            assert_eq!(bpftime_ctx_run(ctx, 3, 2), if id == 173 { 0 } else { -2 });
+            assert_eq!(bpftime_trap_detach(ctx as usize, addr, 0, &mut false), -2);
         });
         assert_eq!(text(), before);
     }
