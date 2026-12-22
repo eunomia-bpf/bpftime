@@ -3,26 +3,25 @@
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "linux")]
-pub use bpftime_attach_common::uprobe::{
-    bpftime_local_symbol, bpftime_uprobe_parse, bpftime_uprobe_path,
-};
+use bpftime_attach_common::uprobe as platform;
 #[cfg(target_os = "macos")]
-pub use darwin::bpftime_uprobe_parse;
+use darwin as platform;
+pub use platform::bpftime_uprobe_parse;
+#[cfg(target_os = "linux")]
+pub use platform::{bpftime_local_symbol, bpftime_uprobe_path};
 mod entry;
-use core::ffi::c_void;
-use core::ptr::null_mut;
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::Ordering::{Acquire, Release};
+use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::{
+    AtomicPtr,
+    Ordering::{Acquire, Release},
+};
 
 extern crate bpftime_attach_base;
-extern crate bpftime_runtime;
 type Node = *mut Link;
 type Target = *mut Entry;
-type State = *mut Manager;
-type Ptr = *mut c_void;
+type Ptr = *mut core::ffi::c_void;
 #[cfg(target_os = "macos")]
 type Str = *const core::ffi::c_char;
-type Destroy = Option<unsafe extern "C" fn(Ptr)>;
 type Addr = Ptr;
 include!("../../common/ops.rs");
 const OVERRIDE: u32 = 2;
@@ -31,13 +30,12 @@ mod probe {
     #![forbid(unsafe_code)]
     use super::{Acquire, AtomicPtr, Entry, Link, Node, OVERRIDE};
 
-    // Only the unified interface wraps UREPLACE.
-    pub fn kind(ty: i32, unified: bool) -> Option<u32> {
+    pub fn kind(ty: i32) -> Option<u32> {
         match ty {
             6 => Some(0),
             7 => Some(1),
             1008 => Some(OVERRIDE),
-            1009 if unified => Some(3),
+            1009 => Some(3),
             _ => None,
         }
     }
@@ -62,7 +60,6 @@ struct Link {
     kind: u32,
     run: Run,
     data: Ptr,
-    destroy: Destroy,
 }
 #[repr(C)]
 struct Entry {
@@ -72,44 +69,43 @@ struct Entry {
     heads: [AtomicPtr<Link>; 3],
     replaced: bool,
 }
-#[repr(C)]
-struct Manager {
+pub struct Manager {
     gum: Ptr,
     tracer: Ptr,
+    next_id: i32,
     targets: [Target; 127],
     links: [Node; 127],
 }
 
-// Shared layouts must match frida_entry.h.
-const PTR_SIZE: usize = core::mem::size_of::<Ptr>();
-const _: () = assert!(core::mem::size_of::<Manager>() == 256 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Manager, gum) == 0);
-const _: () = assert!(core::mem::offset_of!(Manager, tracer) == PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Manager, targets) == 2 * PTR_SIZE);
-const _: () = assert!(core::mem::offset_of!(Manager, links) == 129 * PTR_SIZE);
-
 extern "C" {
-    fn gum_interceptor_get_current_invocation() -> *const entry::Invocation;
-    fn gum_invocation_context_get_nth_argument(ctx: *const entry::Invocation, n: u32) -> Ptr;
-    fn gum_invocation_context_get_return_value(ctx: *const entry::Invocation) -> Ptr;
+    fn gum_interceptor_get_current_invocation() -> Option<NonNull<entry::Invocation>>;
+    #[link_name = "gum_invocation_context_get_nth_argument"]
+    fn nth(ctx: NonNull<entry::Invocation>, n: u32) -> Ptr;
+    fn gum_invocation_context_get_return_value(ctx: NonNull<entry::Invocation>) -> Ptr;
 }
 
-unsafe fn target(m: State, addr: Ptr) -> *mut Target {
-    let buckets = &mut (*m).targets;
-    let mut p: *mut Target = &mut buckets[addr as usize % buckets.len()];
-    while !(*p).is_null() && (**p).function != addr {
-        p = &raw mut (**p).next;
+// Writers are serialized by the owner. Borrow only the chain field, never
+// an entire node that dispatch may still be reading.
+impl Manager {
+    fn target(&mut self, addr: Ptr) -> &mut Target {
+        let mut slot = &mut self.targets[addr as usize % self.targets.len()];
+        unsafe {
+            while !slot.is_null() && (**slot).function != addr {
+                slot = &mut (**slot).next;
+            }
+        }
+        slot
     }
-    p
-}
 
-unsafe fn by_id(m: State, id: i32) -> *mut Node {
-    let buckets = &mut (*m).links;
-    let mut p: *mut Node = &mut buckets[id as usize % buckets.len()];
-    while !(*p).is_null() && (**p).id != id {
-        p = &raw mut (**p).by_id;
+    fn by_id(&mut self, id: i32) -> &mut Node {
+        let mut slot = &mut self.links[id as usize % self.links.len()];
+        unsafe {
+            while !slot.is_null() && (**slot).id != id {
+                slot = &mut (**slot).by_id;
+            }
+        }
+        slot
     }
-    p
 }
 
 // A non-null stop must belong to this list. Null selects the tail for insertion.
@@ -128,16 +124,11 @@ unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
 /// Register once with a live, exclusive attachment context.
 #[export_name = "bpftime_frida_uprobe_register"]
 pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
-    #[cfg(target_os = "linux")]
-    use bpftime_attach_common::uprobe::bpftime_uprobe_mapped;
-    #[cfg(target_os = "macos")]
-    use darwin::bpftime_uprobe_mapped;
-    static mut MANAGER: Manager = unsafe { core::mem::zeroed() };
-    let m = &raw mut MANAGER;
-    entry::frida_init(
-        m,
+    static mut MANAGER: core::mem::MaybeUninit<Manager> = core::mem::MaybeUninit::uninit();
+    let m = (&raw mut MANAGER).cast::<Manager>();
+    m.write(Manager::new(
         (*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer,
-    );
+    ));
     #[cfg(target_os = "linux")]
     {
         // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
@@ -151,149 +142,144 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         gum_module_registry_obtain();
     }
     let ops = Ops {
-        attach: Some(frida_arm),
-        detach: Some(frida_detach_id),
+        attach: Some(arm),
+        detach: Some(detach),
         parse: Some(bpftime_uprobe_parse),
         free: Some(release),
-        mapped: Some(bpftime_uprobe_mapped),
-        destroy: Some(entry::frida_destroy),
+        mapped: Some(platform::bpftime_uprobe_mapped),
+        destroy: Some(destroy),
         signal: false,
-        helpers: Some(frida_helpers),
-        stack: Some(entry::frida_stack),
+        helpers: Some(helpers),
+        stack: Some(entry::stack),
     };
     let rc = ops.register(ctx, &[6, 7, 1008, 1009], m.cast());
     if rc < 0 {
-        entry::frida_destroy(m.cast());
+        m.drop_in_place();
     }
     rc
 }
 
-unsafe extern "C" fn frida_arm(m: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    static mut NEXT: i32 = 0;
-    if NEXT == i32::MAX {
-        return -12;
-    }
-    NEXT += 1;
-    frida_attach(m.cast(), addr, ty, true, NEXT, run, data, None)
+unsafe extern "C" fn arm(m: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
+    (*m.cast::<Manager>())
+        .attach(addr, ty, run, data)
+        .unwrap_or_else(|e| e)
 }
 
-#[no_mangle]
-unsafe extern "C" fn frida_attach(
-    m: State,
-    addr: Ptr,
-    ty: i32,
-    unified: bool,
-    id: i32,
-    run: Run,
-    data: Ptr,
-    destroy: Destroy,
-) -> i32 {
-    if addr.is_null() {
-        return -22;
-    }
-    let Some(kind) = probe::kind(ty, unified) else {
-        return if cfg!(target_os = "macos") { -45 } else { -95 };
-    };
-    let k = kind.min(OVERRIDE);
-    let slot = target(m, addr);
-    let armed = match (*slot).as_ref() {
-        Some(e) if k == OVERRIDE || e.replaced => return -17,
-        Some(e) => !e.listeners[k as usize].is_null(),
-        None => false,
-    };
-    let cb = entry::_frida_g_try_malloc0(core::mem::size_of::<Link>()).cast::<Link>();
-    if cb.is_null() {
-        return -12;
-    }
-    if !armed {
-        let rc = entry::arm(m, slot, addr, k);
-        if rc != 0 {
-            entry::_frida_g_free(cb.cast());
-            return if matches!(rc, -12 | -17) { rc } else { -22 };
+unsafe extern "C" fn detach(m: Ptr, id: i32) -> i32 {
+    (*m.cast::<Manager>()).detach(id).err().unwrap_or(0)
+}
+
+unsafe extern "C" fn destroy(m: Ptr) {
+    m.cast::<Manager>().drop_in_place();
+}
+
+impl Manager {
+    /// # Safety
+    /// The address must be hookable. Keep the function, callback and data
+    /// valid through the last invocation and detach.
+    /// Serialize changes and quiesce racing callbacks before removal or drop.
+    pub unsafe fn attach(&mut self, addr: Ptr, ty: i32, run: Run, data: Ptr) -> Result<i32, i32> {
+        let id = self.next_id.checked_add(1).ok_or(-12)?;
+        self.next_id = id;
+        if addr.is_null() {
+            return Err(-22);
         }
+        let kind = probe::kind(ty).ok_or(if cfg!(target_os = "macos") { -45 } else { -95 })?;
+        let k = kind.min(OVERRIDE);
+        let gum = self.gum;
+        let slot = self.target(addr);
+        let armed = match slot.as_ref() {
+            Some(e) if k == OVERRIDE || e.replaced => return Err(-17),
+            Some(e) => !e.listeners[k as usize].is_null(),
+            None => false,
+        };
+        let cb = entry::alloc::<Link>()?.as_ptr();
+        if !armed {
+            let rc = entry::arm(gum, slot, addr, k);
+            if rc != 0 {
+                entry::_frida_g_free(cb.cast());
+                return Err(if matches!(rc, -12 | -17) { rc } else { -22 });
+            }
+        }
+        let owner = *slot;
+        // Fresh ids can be inserted directly at the bucket head.
+        let index = &mut self.links[id as usize % self.links.len()];
+        cb.write(Link {
+            next: AtomicPtr::default(),
+            by_id: *index,
+            owner,
+            id,
+            kind,
+            run,
+            data,
+        });
+        *index = cb;
+        link_slot(&*owner, kind, null_mut()).store(cb, Release);
+        Ok(id)
     }
-    let slot_id = by_id(m, id);
-    cb.write(Link {
-        next: AtomicPtr::new(null_mut()),
-        by_id: *slot_id,
-        owner: *slot,
-        id,
-        kind,
-        run,
-        data,
-        destroy,
-    });
-    *slot_id = cb;
-    link_slot(&**slot, kind, null_mut()).store(cb, Release);
-    id
-}
 
-#[no_mangle]
-unsafe extern "C" fn frida_detach_id(m: Ptr, id: i32) -> i32 {
-    let m = m.cast::<Manager>();
-    let slot = by_id(m, id);
-    let Some(link) = (*slot).as_ref() else {
-        return -2;
-    };
-    let e = link.owner;
-    let cb = slot.replace(link.by_id);
-    link_slot(&*e, link.kind, cb).store(link.next.load(Acquire), Release);
-    if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
-        let slot = target(m, (*e).function);
-        *slot = (*e).next;
-        entry::disarm(m, e);
-    }
-    entry::release(cb);
-    0
-}
-
-#[no_mangle]
-unsafe extern "C" fn frida_detach_address(m: State, addr: Ptr) -> i32 {
-    let slot = target(m, addr);
-    let Some(e) = (*slot).as_ref() else { return -2 };
-    let heads = e.heads.each_ref().map(|h| h.load(Acquire));
-    entry::disarm(m, slot.replace(e.next));
-    for mut cb in heads {
-        while let Some(link) = cb.as_ref() {
-            *by_id(m, link.id) = link.by_id;
-            let next = link.next.load(Acquire);
+    pub fn detach(&mut self, id: i32) -> Result<(), i32> {
+        let slot = self.by_id(id);
+        // Both indices own the same live links until unlink completes.
+        unsafe {
+            let link = slot.as_ref().ok_or(-2)?;
+            let e = link.owner;
+            let cb = core::mem::replace(slot, link.by_id);
+            link_slot(&*e, link.kind, cb).store(link.next.load(Acquire), Release);
+            if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
+                *self.target((*e).function) = (*e).next;
+                entry::disarm(self.gum, e);
+            }
             entry::release(cb);
-            cb = next;
         }
+        Ok(())
     }
+
+    pub fn detach_address(&mut self, addr: Ptr) -> Result<(), i32> {
+        let slot = self.target(addr);
+        // Remove the target before freeing any of its callback chains.
+        unsafe {
+            let e = slot.as_ref().ok_or(-2)?;
+            let heads = e.heads.each_ref().map(|h| h.load(Acquire));
+            let target = core::mem::replace(slot, e.next);
+            entry::disarm(self.gum, target);
+            for mut cb in heads {
+                while let Some(link) = cb.as_ref() {
+                    *self.by_id(link.id) = link.by_id;
+                    let next = link.next.load(Acquire);
+                    entry::release(cb);
+                    cb = next;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _: u64) -> u64 {
+    let Some(ctx) = gum_interceptor_get_current_invocation() else {
+        return match ID {
+            183 => -22,
+            _ if cfg!(target_os = "macos") => -102,
+            _ => -95,
+        } as u64;
+    };
+    let (dst, value) = match ID {
+        183 => (out, nth(ctx, arg as u32)),
+        184 => (arg, gum_invocation_context_get_return_value(ctx)),
+        _ => return gum_invocation_context_get_return_value(ctx) as u64,
+    };
+    (dst as *mut u64).write_unaligned(value as u64);
     0
 }
 
-unsafe extern "C" fn arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    let ctx = gum_interceptor_get_current_invocation();
-    if ctx.is_null() {
-        return -22i64 as u64;
-    }
-    *(out as *mut u64) = gum_invocation_context_get_nth_argument(ctx, n as u32) as u64;
-    0
-}
-
-unsafe extern "C" fn ret<const STORE: bool>(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
-    let ctx = gum_interceptor_get_current_invocation();
-    if ctx.is_null() {
-        let code = if cfg!(target_os = "macos") { -102 } else { -95 };
-        return code as u64;
-    }
-    let value = gum_invocation_context_get_return_value(ctx) as u64;
-    if !STORE {
-        return value;
-    }
-    *(out as *mut u64) = value;
-    0
-}
-
-#[no_mangle]
-unsafe extern "C" fn frida_helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
-    register_helpers(reg, ctx, [arg, ret::<true>, ret::<false>])
+unsafe extern "C" fn helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
+    register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
 #[test]
-fn replace_is_unified_only() {
-    assert_eq!(probe::kind(1009, false), None);
-    assert_eq!(probe::kind(1009, true), Some(3));
+fn replacement_uses_the_override_slot() {
+    let kind = probe::kind(1009).unwrap();
+    assert_ne!(kind, OVERRIDE);
+    assert_eq!(kind.min(OVERRIDE), probe::kind(1008).unwrap());
 }

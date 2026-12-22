@@ -48,21 +48,28 @@ unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
 }
 
 unsafe extern "C" fn detach(m: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-    frida_detach_address(m, TARGET)
+    (*m.cast::<Manager>())
+        .detach_address(TARGET)
+        .err()
+        .unwrap_or(0)
 }
 
 unsafe fn observe() {
-    let m = Hooks::new(false);
-    assert_eq!(frida_detach_id(m.ptr(), 1234567), -2);
+    let mut m = Manager::new(false);
+    assert_eq!(m.detach(1234567), Err(-2));
     let mut a = Capture::default();
     let mut b = Capture::default();
     let state = bpftime_callback_state();
     for (kind, by_id) in [(6, true), (7, true), (7, false)] {
         a.hits = 0;
         b.hits = 0;
-        m.add(TARGET, kind, 1, capture, (&raw mut a).cast());
+        let first = m
+            .attach(TARGET, kind, capture, (&raw mut a).cast())
+            .unwrap();
         assert_eq!(call(1, 2), 4);
-        m.add(TARGET, kind, 2, capture, (&raw mut b).cast());
+        let second = m
+            .attach(TARGET, kind, capture, (&raw mut b).cast())
+            .unwrap();
         assert_eq!(call(2333, 6666), 11332);
         assert_eq!((a.hits, b.hits), (2, 1));
         for c in [&a, &b] {
@@ -73,20 +80,20 @@ unsafe fn observe() {
             }
         }
         assert_eq!(
-            frida_attach(m.ptr(), TARGET, 1008, false, 3, detach, m.ptr(), null_mut()),
-            -17
+            m.attach(TARGET, 1008, capture, (&raw mut a).cast()),
+            Err(-17)
         );
         if by_id {
-            m.remove(1);
-            m.remove(2);
+            m.detach(first).unwrap();
+            m.detach(second).unwrap();
         } else {
-            assert_eq!(frida_detach_address(m.ptr(), TARGET), 0);
+            m.detach_address(TARGET).unwrap();
         }
         assert_eq!(call(1, 2), 4);
         assert_eq!((a.hits, b.hits), (2, 1));
     }
-    m.add(TARGET, 6, 1, capture, (&raw mut a).cast());
-    m.add(TARGET, 7, 2, capture, (&raw mut b).cast());
+    let id = m.attach(TARGET, 6, capture, (&raw mut a).cast()).unwrap();
+    m.attach(TARGET, 7, capture, (&raw mut b).cast()).unwrap();
     let generation = (*state).generation;
     for i in 0..100 {
         let j = 100 - i;
@@ -103,12 +110,16 @@ unsafe fn observe() {
     assert_eq!(call(3, 4), 10);
     process_attach_callbacks_suppressed.store(false, Relaxed);
     assert_eq!((a.hits, b.hits), (102, 101));
-    m.add(TARGET, 6, 3, detach, m.ptr());
-    m.add(TARGET, 6, 4, capture, (&raw mut a).cast());
+    // Keep a single pointer for the callback and setup reborrows.
+    let owner = &raw mut m;
+    (*owner).attach(TARGET, 6, detach, owner.cast()).unwrap();
+    (*owner)
+        .attach(TARGET, 6, capture, (&raw mut a).cast())
+        .unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(call(2, 3), 7);
     assert_eq!((a.hits, b.hits), (103, 101));
-    assert_eq!(frida_detach_id(m.ptr(), 1), -2);
+    assert_eq!(m.detach(id), Err(-2));
 }
 
 extern "C" fn suppress() {
@@ -126,9 +137,9 @@ unsafe fn exit_with_workers() {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     child(|| {
-        let m = Hooks::new(false);
+        let mut m = Manager::new(false);
         for k in [6, 7] {
-            m.add(TARGET, k, k, count, null_mut());
+            m.attach(TARGET, k, count, null_mut()).unwrap();
         }
         assert_eq!(atexit(suppress), 0);
         for i in 0..4 {
@@ -174,7 +185,7 @@ unsafe fn overrides() {
         }
         0
     }
-    let m = Hooks::new(false);
+    let mut m = Manager::new(false);
     let invoke = |a, b| {
         let result = call(a, b);
         assert_eq!(INVOKE_TIMES.replace(0), 1);
@@ -183,13 +194,14 @@ unsafe fn overrides() {
     };
     let callbacks = (set, replace);
     for by_id in [false, true] {
-        m.add(
-            TARGET,
-            1008,
-            1,
-            filter,
-            (&raw const callbacks).cast_mut().cast(),
-        );
+        let id = m
+            .attach(
+                TARGET,
+                1008,
+                filter,
+                (&raw const callbacks).cast_mut().cast(),
+            )
+            .unwrap();
         assert_eq!(invoke(1, 2), 4);
         *__errno_location() = 2;
         assert_eq!(invoke(4, 5), 9);
@@ -207,9 +219,9 @@ unsafe fn overrides() {
             }
         });
         if by_id {
-            m.remove(1);
+            m.detach(id).unwrap();
         } else {
-            assert_eq!(frida_detach_address(m.ptr(), TARGET), 0);
+            m.detach_address(TARGET).unwrap();
         }
         assert_eq!(set(3) as i64, -22);
         assert_eq!(call(4, 5), 13);
@@ -235,11 +247,11 @@ unsafe fn short_target() {
     extern "C" {
         fn tiny();
     }
-    let m = Hooks::new(false);
+    let mut m = Manager::new(false);
     let mut a = Capture::default();
     let data = (&raw mut a).cast();
-    m.add(TARGET, 6, 1, capture, data);
-    let attach = |p| frida_attach(m.ptr(), p, 6, true, 2, capture, data, null_mut());
+    let id = m.attach(TARGET, 6, capture, data).unwrap();
+    let mut attach = |p| m.attach(p, 6, capture, data);
     #[cfg(target_arch = "x86_64")]
     {
         extern "C" {
@@ -247,34 +259,35 @@ unsafe fn short_target() {
         }
         let addr = empty_marker as Ptr;
         let original = addr.cast::<u64>().read_volatile();
-        assert_eq!(attach(addr), -22);
+        assert_eq!(attach(addr), Err(-22));
         assert_eq!(addr.cast::<u64>().read_volatile(), original);
         empty_marker();
     }
     match attach(tiny as Ptr) {
-        2 => m.remove(2),
-        rc => assert_eq!(rc, -22),
+        Ok(other) => m.detach(other).unwrap(),
+        rc => assert_eq!(rc, Err(-22)),
     }
     assert_eq!(call(1, 2), 4);
-    m.remove(1);
+    m.detach(id).unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(a.hits, 1);
 }
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn module_mapped_extent(module: Str) -> usize;
+    #[cfg(target_os = "linux")]
     fn resolve_function_addr_by_module_offset(module: Str, offset: usize) -> Ptr;
     fn dlopen(name: Str, flags: i32) -> Ptr;
     fn dlclose(handle: Ptr) -> i32;
     fn malloc(n: usize) -> Ptr;
-    fn frida_stack(m: Ptr, frames: *mut usize, cap: usize) -> i32;
     fn gum_symbol_name_from_address(address: Ptr) -> Str;
     #[cfg_attr(target_os = "macos", link_name = "g_free")]
     fn _frida_g_free(p: Str);
 }
 
 unsafe fn resolve() {
-    let manager = Hooks::new(false);
+    let mut manager = Manager::new(false);
     let mut addr = null_mut();
     for s in [
         c"aaa:",
@@ -295,11 +308,15 @@ unsafe fn resolve() {
     );
     assert_eq!(addr, TARGET);
     let mut hit = Capture::default();
-    manager.add(addr, 6, 1, capture, (&raw mut hit).cast());
+    let id = manager
+        .attach(addr, 6, capture, (&raw mut hit).cast())
+        .unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(hit.regs[..2], [1, 2]);
-    manager.remove(1);
-    assert_eq!(find_function_addr_by_name(c"probe_target".as_ptr()), TARGET);
+    manager.detach(id).unwrap();
+    #[cfg(target_os = "macos")]
+    let find_function = |name| manager.find_function(name).unwrap().as_ptr();
+    assert_eq!(find_function(c"probe_target"), TARGET);
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -310,22 +327,29 @@ unsafe fn resolve() {
             malloc as Ptr
         );
     }
-    assert_eq!(
-        find_function_addr_by_name(c"malloc".as_ptr()),
-        malloc as Ptr
+    assert_eq!(find_function(c"malloc"), malloc as Ptr);
+
+    #[cfg(target_os = "linux")]
+    let (base, end) = (
+        get_module_base_addr(c"".as_ptr()) as usize,
+        module_mapped_extent(c"".as_ptr()),
     );
-    let exe = c"".as_ptr();
-    let base = get_module_base_addr(exe);
-    assert!(!base.is_null());
-    let offset = TARGET as usize - base as usize;
-    let end = module_mapped_extent(exe);
+    #[cfg(target_os = "macos")]
+    let (base, end) = manager.main_range().unwrap();
+    assert_ne!(base, 0);
+    let offset = TARGET as usize - base;
     assert!(offset < end);
-    let resolve = resolve_function_addr_by_module_offset;
-    assert_eq!(resolve(exe, offset), TARGET);
-    assert!(!resolve(exe, end - 1).is_null());
-    assert!(resolve(exe, end).is_null());
-    assert!(resolve(exe, usize::MAX).is_null());
-    assert!(resolve(c"/missing.so".as_ptr(), 0).is_null());
+    let resolve = |module: &CStr, n: usize| {
+        let spec = CString::new(format!("{}:{n}", module.to_str().unwrap())).unwrap();
+        let mut addr = null_mut();
+        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr);
+        addr
+    };
+    assert_eq!(resolve(c"", offset), TARGET);
+    assert!(!resolve(c"", end - 1).is_null());
+    assert!(resolve(c"", end).is_null());
+    assert!(resolve(c"", usize::MAX).is_null());
+    assert!(resolve(c"/missing.so", 0).is_null());
     #[cfg(target_os = "linux")]
     {
         let path = CString::new(
@@ -336,8 +360,8 @@ unsafe fn resolve() {
         )
         .unwrap();
         for p in [c"/proc/self/exe", &path] {
-            assert_eq!(resolve(p.as_ptr(), offset), TARGET);
-            assert!(resolve(p.as_ptr(), usize::MAX).is_null());
+            assert_eq!(resolve(p, offset), TARGET);
+            assert!(resolve(p, usize::MAX).is_null());
         }
     }
 }
@@ -417,26 +441,29 @@ extern "C" {
 
 unsafe fn trace(target: Ptr, chain: unsafe extern "C" fn(u64) -> u64, fuzzy: bool) -> usize {
     struct Walk {
-        m: Ptr,
-        frames: [usize; 16],
-        n: i32,
+        m: *const Manager,
+        frames: [u64; 16],
+        n: usize,
     }
     unsafe extern "C" fn walk(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
         let w = &mut *p.cast::<Walk>();
-        w.n = frida_stack(w.m, w.frames.as_mut_ptr(), w.frames.len());
+        w.n = (*w.m).stack(&mut w.frames);
         0
     }
-    let m = Hooks::new(fuzzy);
+    let mut m = Manager::new(fuzzy);
+    let owner = &raw mut m;
     let mut w = Walk {
-        m: m.ptr(),
+        m: owner,
         frames: [0; 16],
         n: 0,
     };
-    m.add(target, 6, 1, walk, (&raw mut w).cast());
+    (*owner)
+        .attach(target, 6, walk, (&raw mut w).cast())
+        .unwrap();
     assert_eq!(chain(5), 20);
     assert!(w.n > 0);
-    let frames = &w.frames[..w.n as usize];
-    let matches = |pc: usize, symbol: &str| {
+    let frames = &w.frames[..w.n];
+    let matches = |pc: u64, symbol: &str| {
         let name = gum_symbol_name_from_address(pc as Ptr);
         if name.is_null() {
             return false;
