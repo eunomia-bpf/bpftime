@@ -3,37 +3,32 @@ use super::*;
 
 impl State {
     pub(super) unsafe fn reconcile(&mut self, now: u64) {
-        let me = call(nr(39, 172), 0, 0, 0) as i32;
-        let slots = bpftime_pid_slots(false);
         let pids = &mut self.processes;
         pids.len = 0;
-        if !slots.is_null() {
-            for i in 0..1024 {
-                let pid = (*slots.add(i)).load(Acquire);
-                if pid > 0 && pid != me && !pids.contains(&pid) {
-                    pids.push(pid);
+        let mut registered = 0;
+        if self.specs.iter().any(|s| s.target <= 0) {
+            let me = linux!(39, 172, 0, 0, 0, 0, 0, 0) as i32;
+            if let Some(slots) = bpftime_pid_slots(false).as_ref() {
+                for slot in slots {
+                    let pid = slot.load(Acquire);
+                    if pid > 0 && pid != me && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
                 }
             }
-        }
-        let registered = pids.len;
-        if self.specs.iter().any(|s| s.target <= 0) {
-            let uid = call(nr(107, 175), 0, 0, 0) as u32;
+            registered = pids.len;
+            let uid = linux!(107, 175, 0, 0, 0, 0, 0, 0) as u32;
             ids(0, |pid| {
                 if pid != me && same_uid(pid, uid) && !pids.contains(&pid) {
                     pids.push(pid);
                 }
             });
-        } else {
-            pids.len = 0
         }
         let tasks = &mut self.tasks;
         tasks.len = 0;
         for &spec in self.specs.iter() {
-            let selected = if spec.target > 0 {
-                core::slice::from_ref(&spec.target)
-            } else {
-                &pids[..]
-            };
+            let target = core::slice::from_ref(&spec.target);
+            let selected = if spec.target > 0 { target } else { &pids[..] };
             for &pid in selected {
                 ids(pid, |tid| {
                     tasks.push(Task {
@@ -49,16 +44,14 @@ impl State {
         let act = &mut self.activity;
         for t in tasks.iter_mut() {
             let (pid, tid) = (t.pid, t.tid);
-            let index = act.iter().position(|a| a.tid == tid).unwrap_or(act.len);
-            if index == act.len {
-                act.push(Activity {
+            let a = match act.iter().position(|a| a.tid == tid) {
+                Some(i) => act.get_mut(i),
+                None => act.push(Activity {
                     tid,
-                    ..Default::default()
-                });
-            }
-            let Some(a) = act.get_mut(index) else {
-                continue;
+                    ..Activity::default()
+                }),
             };
+            let Some(a) = a else { continue };
             if a.gen != now {
                 a.delta = 0;
                 if let Some(n) = ticks(read(pid, tid, c"stat", &mut [0; 512])) {
@@ -95,10 +88,9 @@ impl State {
         });
         // Stable hot-first ordering without the generic sort's panic path.
         for i in 1..tasks.len {
-            let Some((prev, next)) = tasks.split_at_mut_checked(i) else {
+            let Some((prev, [item, ..])) = tasks.split_at_mut_checked(i) else {
                 break;
             };
-            let Some(item) = next.first_mut() else { break };
             let j = prev.partition_point(|a| a.delta >= item.delta);
             for prior in prev.iter_mut().skip(j) {
                 core::mem::swap(prior, item)
@@ -108,7 +100,7 @@ impl State {
         let stack = bpftime_perf_event_stack();
         let pages = bpftime_perf_event_pages(stack, page);
         let mut limit = [0u64; 2];
-        let max = if call(nr(97, 163), 7, limit.as_mut_ptr() as i64, 0) == 0 && limit[0] > 256 {
+        let max = if linux!(97, 163, 7, limit.as_mut_ptr(), 0, 0, 0, 0) == 0 && limit[0] > 256 {
             2048.min(limit[0] as usize / 2)
         } else {
             256
@@ -121,7 +113,7 @@ impl State {
                 continue;
             }
             match Entry::open(t, page, pages, stack) {
-                Ok(e) if !self.entries.push(e) => {
+                Ok(e) if self.entries.push(e).is_none() => {
                     e.close();
                     break;
                 }
@@ -130,14 +122,13 @@ impl State {
             }
         }
         self.wall.len = 0;
+        let clients = pids.get(..registered).unwrap_or_default();
         for main in [true, false] {
             for &t in tasks.iter() {
                 if self.wall.len == 2048 {
                     return;
                 }
-                if (t.pid == t.tid) == main
-                    && (t.spec.target > 0 || pids.iter().take(registered).any(|p| *p == t.pid))
-                {
+                if (t.pid == t.tid) == main && (t.spec.target > 0 || clients.contains(&t.pid)) {
                     self.wall.push(t);
                 }
             }
@@ -148,7 +139,7 @@ impl State {
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
     task: Task,
-    fd: i64,
+    fd: isize,
     base: Ptr,
     page: usize,
     size: usize,
@@ -165,23 +156,21 @@ impl Entry {
         unmap(self.base, self.page + self.size);
         close(self.fd);
     }
-    unsafe fn open(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Self, i64> {
+    unsafe fn open(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Self, i32> {
         let s = task.spec;
         // perf_event_attr v3 through clockid. IP, TID, TIME, REGS_USER, STACK_USER.
         let mut attr = [0u64; 12];
         attr[0] = 1 | (96 << 32);
         attr[1] = s.config as u64;
-        attr[2] = match (s.rate, s.freq) {
-            (0, true) => 20,
-            (0, false) => SECOND / 20,
-            (v, _) => v,
-        };
-        task.spec.rate = attr[2];
+        if s.rate == 0 {
+            task.spec.rate = if s.freq { 20 } else { SECOND / 20 };
+        }
+        attr[2] = task.spec.rate;
         attr[3] = 7 | (3 << 12);
         attr[5] = (1 << 5) | (1 << 6) | ((s.freq as u64) << 10) | (1 << 25);
         attr[10] = MASK;
         attr[11] = stack as u64 | (1 << 32);
-        let open = |p: *const u64| raw(nr(298, 241), p as i64, task.tid.into(), -1, -1, 8, 0);
+        let open = |p: *const u64| linux!(298, 241, p, task.tid, -1isize, -1isize, 8, 0);
         let mut fd = open(attr.as_ptr());
         let clock = fd != -22;
         if !clock {
@@ -210,7 +199,7 @@ impl Entry {
             }
             if base != -1 || pages <= min {
                 close(fd);
-                return Err(base);
+                return Err(base as i32);
             }
             pages /= 2;
         }
@@ -227,8 +216,11 @@ impl Entry {
 const REGS: usize = MASK.count_ones() as usize;
 const SP: usize = if cfg!(target_arch = "x86_64") { 7 } else { 31 };
 const PC: usize = SP + 1;
-fn word(bytes: &[u8]) -> Option<u64> {
-    Some(u64::from_ne_bytes(*bytes.first_chunk()?))
+fn words<const N: usize>(bytes: &mut &[u8]) -> Option<[u64; N]> {
+    let (head, tail) = bytes.split_at_checked(N * 8)?;
+    *bytes = tail;
+    let (words, _) = head.as_chunks();
+    Some(words.first_chunk()?.map(u64::from_ne_bytes))
 }
 
 impl Task {
@@ -246,20 +238,14 @@ impl Task {
         // perf register order -> bpf_perf_event_data (pt_regs, period, addr).
         #[cfg(target_arch = "x86_64")]
         let mut data = {
-            let mut out = [
-                19, 18, 17, 16, 6, 1, 15, 14, 13, 12, 0, 2, 3, 4, 5, 0, 8, 10, 9, 7, 11, 0, 0,
+            let [ax, bx, cx, dx, si, di, bp, sp, ip, flags, cs, ss, r8, r9, r10, r11, r12, r13, r14, r15] =
+                r;
+            let cs = if cs == 0 { 0x33 } else { cs };
+            let ss = if ss == 0 { 0x2b } else { ss };
+            [
+                r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, cs, flags,
+                sp, ss, period, 0,
             ]
-            .map(|i| r[i]);
-            out[15] = 0;
-            if out[17] == 0 {
-                out[17] = 0x33
-            }
-            if out[20] == 0 {
-                out[20] = 0x2b
-            }
-            out[21] = period;
-            out[22] = 0;
-            out
         };
         #[cfg(target_arch = "aarch64")]
         let mut data = {
@@ -273,10 +259,9 @@ impl Task {
             tid,
             fsbase: tls.resolve(pid, tid),
             stack_rsp: r[SP] as usize,
-            stack_data: if stack.is_empty() {
-                null()
-            } else {
-                stack.as_ptr()
+            stack_data: match stack {
+                [] => null(),
+                _ => stack.as_ptr(),
             },
             stack_len: stack.len(),
             comm: comm_ptr(name),
@@ -323,10 +308,9 @@ impl Task {
     }
 }
 impl Entry {
-    unsafe fn sample(&self, ctx: Ptr, tls: &mut Tls, rec: &[u8]) -> Option<()> {
-        let (head, mut rest) = rec.split_first_chunk::<40>()?;
+    unsafe fn sample(&self, ctx: Ptr, tls: &mut Tls, mut rest: &[u8]) -> Option<()> {
+        let [_, ip, ids, time, abi] = words(&mut rest)?;
         let mut task = self.task;
-        let ids = word(&head[16..])?;
         if ids as i32 != 0 {
             task.pid = ids as i32
         }
@@ -334,21 +318,20 @@ impl Entry {
             task.tid = (ids >> 32) as i32
         }
         let mut regs = [0; REGS];
-        if word(&head[32..])? != 0 {
-            let (src, s) = rest.split_at_checked(REGS * 8)?;
-            regs = src.as_ptr().cast::<[u64; REGS]>().read_unaligned();
-            rest = s;
+        if abi != 0 {
+            regs = words(&mut rest)?;
         }
         if regs[PC] == 0 {
-            regs[PC] = word(&head[8..])?
+            regs[PC] = ip;
         }
-        let stack = || {
-            let (n, bytes) = rest.split_first_chunk::<8>()?;
-            let (stack, end) = bytes.split_at_checked(u64::from_ne_bytes(*n) as usize)?;
-            stack.get(..stack.len().min(word(end)? as usize))
+        let mut stack = || {
+            let [len] = words(&mut rest)?;
+            let (data, mut tail) = rest.split_at_checked(len as usize)?;
+            let [used] = words(&mut tail)?;
+            data.get(..data.len().min(used as usize))
         };
-        let time = if self.clock { word(&head[24..])? } else { 0 };
         let bytes = stack().unwrap_or_default();
+        let time = if self.clock { time } else { 0 };
         task.emit(ctx, tls, regs, time, bytes, &self.name);
         Some(())
     }
@@ -404,40 +387,34 @@ impl State {
         }
         let mut stack = [0; 8192];
         let snap = (bpftime_perf_event_stack() as usize).min(8192);
-        let main = self.wall.iter().take_while(|t| t.pid == t.tid).count();
+        let main = self.wall.partition_point(|t| t.pid == t.tid);
         let (mut left, mut background) = (256, 16);
-        for i in 0..main + n {
-            if left == 0 || background == 0 {
-                break;
-            }
-            let index = if i < main {
+        let workers = (0..n)
+            .map(|_| {
+                let i = self.wall_cursor % n;
+                self.wall_cursor = (i + 1) % n;
                 i
-            } else {
-                let idx = self.wall_cursor % n;
-                self.wall_cursor = (idx + 1) % n;
-                if idx < main {
-                    continue;
-                }
-                idx
-            };
-            let Some(t) = self.wall.get_mut(index) else {
-                break;
-            };
-            if t.due > now {
+            })
+            .filter(|&i| i >= main);
+        for index in (0..main).chain(workers) {
+            let Some(t) = self.wall.get_mut(index).filter(|t| t.due <= now) else {
                 continue;
-            }
+            };
             let mut period = match (t.spec.rate, t.spec.freq) {
                 (0, _) => SECOND / 20,
                 (v, true) => SECOND / v,
                 (v, false) => v,
             };
-            if i >= main {
+            if index >= main {
                 background -= 1;
                 period = period.max((n - main) as u64 * (SECOND / 500));
             }
             t.due = now.wrapping_add(period.max(1_000_000));
             t.wall(ctx, &mut self.tls, now, &mut stack[..snap]);
             left -= 1;
+            if left == 0 || background == 0 {
+                break;
+            }
         }
     }
 }

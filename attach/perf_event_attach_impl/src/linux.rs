@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
+include!("../../common/src/sys.rs");
 mod os;
 mod sample;
 mod tls;
-use crate::raw;
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
@@ -25,7 +25,7 @@ extern "C" {
     fn bpftime_next_live(fd: i32) -> i32;
     fn bpftime_handler(fd: i32, kind: i32) -> *const Handler;
     fn bpftime_perf_data(fd: i32) -> *const PerfData;
-    fn bpftime_pid_slots(server: bool) -> *const core::sync::atomic::AtomicI32;
+    fn bpftime_pid_slots(server: bool) -> *const [core::sync::atomic::AtomicI32; 1024];
     fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
     fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize);
     fn bpftime_tls_state() -> *mut HelperTls;
@@ -65,12 +65,10 @@ unsafe extern "C" fn bpftime_perf_event_ticks(p: *const c_char, out: &mut u64) -
     let n = (!p.is_null()).then(|| CStr::from_ptr(p).to_bytes());
     n.and_then(ticks).map(|v| *out = v).is_some()
 }
-fn comm_ptr(name: &[c_char; 16]) -> *const c_char {
-    let p = name.as_ptr();
-    if name[0] == 0 {
-        null()
-    } else {
-        p
+fn comm_ptr(name: &[c_char; 16]) -> Name {
+    match name[0] {
+        0 => null(),
+        _ => name.as_ptr(),
     }
 }
 unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, len: usize) {
@@ -83,7 +81,7 @@ unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, l
     bpftime_exec_sample(ctx, fd, ticket, data, len);
     slot.write(old);
 }
-unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
+unsafe fn drain_async(ctx: Ptr) -> usize {
     let Some(ring) = bpftime_async_ring().as_ref() else {
         return 0;
     };
@@ -92,9 +90,7 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
         return 0;
     }
     let mut drained = 0;
-    for _ in 0..ring.capacity {
-        let i = (*cursor & ring.mask) as i32;
-        *cursor = cursor.wrapping_add(1);
+    for i in 0..ring.capacity as i32 {
         let Some(slot) = bpftime_async_slot(i).as_ref() else {
             continue;
         };
@@ -116,17 +112,15 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
                     let cpu = if s.tail_call_depth > 0 { vcpu } else { -1 };
                     let (mut old, mut leased) = (0, false);
                     bpftime_vcpu_override_enter(cpu, &mut old, &mut leased);
-                    let stack = if s.stack_len == 0 {
-                        null()
-                    } else {
-                        bpftime_async_stack(i)
-                    };
                     let sample = PerfSample {
                         pid: s.pid,
                         tid: s.tid,
                         fsbase: s.fsbase,
                         stack_rsp: s.stack_rsp,
-                        stack_data: stack,
+                        stack_data: match s.stack_len {
+                            0 => null(),
+                            _ => bpftime_async_stack(i),
+                        },
                         stack_len: s.stack_len as usize,
                         comm: comm_ptr(&s.comm),
                         ktime_ns: s.ktime_ns,
@@ -198,14 +192,13 @@ struct State {
     reconciled: u64,
     cursor: usize,
     wall_cursor: usize,
-    async_cursor: u32,
 }
 struct Sampler {
     busy: AtomicBool,
     state: UnsafeCell<State>,
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_perf_event_new() -> *mut Sampler {
+extern "C" fn bpftime_perf_event_new() -> *mut Sampler {
     // Every field admits the zero-filled initial representation.
     map(size_of::<Sampler>(), -1).max(0) as *mut Sampler
 }
@@ -240,7 +233,7 @@ unsafe extern "C" fn bpftime_perf_event_tls(s: *mut Sampler, pid: i32, tid: i32)
 #[no_mangle]
 unsafe extern "C" fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
     Sampler::with(s, |v| {
-        let count = drain_async(ctx, &mut v.async_cursor);
+        let count = drain_async(ctx);
         if !only_async {
             v.poll(ctx)
         }
