@@ -1206,6 +1206,8 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     match signal {
         true if (*p).signal_ready => return 0,
         true if !(*p).loaded => return INVALID,
+        // The VM still reports uBPF when the signal handler runs an AOT image.
+        true if (*p).aot && (*p).native.is_some() => backend = core::ptr::null(),
         true => backend = ebpf_get_vm_name(vm.as_ref()),
         false => {
             (*p).reset(false);
