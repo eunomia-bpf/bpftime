@@ -890,12 +890,16 @@ fn exhaustion_preserves_attached_maps() {
 }
 
 fn pin(cpu: i32) {
+    assert_eq!(set_affinity(cpu), 0);
+}
+
+fn set_affinity(cpu: i32) -> i32 {
     extern "C" {
         fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
     }
     let mut set = [0u64; 16];
     set[cpu as usize / 64] = 1 << (cpu % 64);
-    assert_eq!(unsafe { sched_setaffinity(0, 128, set.as_ptr()) }, 0);
+    unsafe { sched_setaffinity(0, 128, set.as_ptr()) }
 }
 
 fixture!(
@@ -941,6 +945,54 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || unsafe {
     assert_eq!(perf, host);
 });
 
+unsafe fn with_cpu_probe(helper: Ptr, test: impl FnOnce(&(dyn Fn(i32) -> u64 + Sync))) {
+    // Load the argument from the context, call the probe and return its result.
+    let mut code = [0x1161u64, 500 << 32 | 0x85, 0x95];
+    let mut p: ProgState = core::mem::zeroed();
+    p.name = c"cpu_probe".as_ptr();
+    p.data = code.as_mut_ptr().cast();
+    p.count = code.len();
+    let vm = (*bpftime_config()).vm_name.as_ptr();
+    bpftime_rs_prog_init(&mut p, vm);
+    assert_eq!(bpftime_rs_register(&mut p, 500, p.name, helper), 0);
+    assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
+    // The loaded program is shared until all scoped workers have joined.
+    let prog = ptr(&p) as usize;
+    test(&|mut arg| {
+        let mut result = 0;
+        let ctx = out(&mut arg).cast();
+        assert_eq!(
+            bpftime_rs_exec(prog as _, ctx, 4, &mut result, false, null()),
+            0
+        );
+        result
+    });
+    bpftime_rs_prog_unload(&mut p, true);
+}
+
+fixture!(in_shm, concurrent_executions_on_one_cpu, || unsafe {
+    extern "C" fn overlap(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        static ENTERED: AtomicU32 = AtomicU32::new(0);
+        ENTERED.fetch_add(1, Relaxed);
+        // A serialized execution must fail the test instead of hanging it.
+        let start = Instant::now();
+        while ENTERED.load(Relaxed) < 2 {
+            if start.elapsed() >= Duration::from_secs(2) {
+                return 0;
+            }
+            thread::yield_now();
+        }
+        1
+    }
+    let cpu = platform::current_cpu(platform::tls());
+    with_cpu_probe(overlap as Ptr, |run| {
+        parallel(2, |_| {
+            pin(cpu);
+            assert_eq!(run(0), 1, "BPF executions did not overlap");
+        });
+    });
+});
+
 fixture!(in_shm, cpu_identity_across_migration, || unsafe {
     extern "C" {
         fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
@@ -955,16 +1007,19 @@ fixture!(in_shm, cpu_identity_across_migration, || unsafe {
         std::eprintln!("SKIP: Migration requires two CPUs");
         return;
     };
+    extern "C" fn migrate(target: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        let cpu = my_sched_getcpu();
+        if set_affinity(target as i32) != 0 || bpftime_get_perf_output_cpu() != cpu {
+            return u64::MAX;
+        }
+        (cpu as u64) << 32 | my_sched_getcpu() as u64
+    }
     pin(first);
-    assert!(execution_tls().enter(false));
-    assert_eq!(my_sched_getcpu(), first);
-    pin(next);
-    assert_eq!(my_sched_getcpu(), first);
-    execution_tls().leave();
-    assert!(execution_tls().enter(false));
-    assert_eq!(my_sched_getcpu(), next);
-    assert_eq!(bpftime_get_perf_output_cpu(), next);
-    execution_tls().leave();
+    with_cpu_probe(migrate as Ptr, |run| {
+        let pair = |cpu: i32| (cpu as u64) << 32 | cpu as u64;
+        assert_eq!(run(next), pair(first));
+        assert_eq!(run(first), pair(next));
+    });
 });
 
 fixture!(in_shm, dead_vcpu_owner_and_borrowed_slot, || unsafe {
