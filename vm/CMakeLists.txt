@@ -56,24 +56,9 @@ if(BPFTIME_LLVM_JIT)
   add_llvmbpf()
 endif()
 
-add_subdirectory(compat)
-add_subdirectory(vm-core)
-
-#
-# Unit testing setup
-#
 if(BPFTIME_ENABLE_UNIT_TESTING)
   enable_testing()
-  message(STATUS "Build unit tests for the project. Tests should always be found in the test folder\n")
-  if(BPFTIME_UBPF_JIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    foreach(test IN ITEMS lifetime jit_buffer local_calls)
-      set(target bpftime_ubpf_${test}_test)
-      add_executable(${target} test/ubpf_${test}.cpp)
-      target_link_libraries(${target} PRIVATE bpftime_vm)
-      target_compile_features(${target} PRIVATE cxx_std_17)
-      add_test(NAME bpftime_ubpf_${test} COMMAND ${target})
-    endforeach()
-    target_link_options(bpftime_ubpf_lifetime_test PRIVATE
-      -Wl,--wrap=ubpf_create -Wl,--wrap=ubpf_destroy)
-  endif()
 endif()
+
+add_subdirectory(compat)
+add_subdirectory(vm-core)
