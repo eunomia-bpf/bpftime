@@ -1,9 +1,7 @@
 #include "nv_attach_impl.hpp"
-#include "ptxpass/core.hpp"
 #include "spdlog/spdlog.h"
 #include <string>
 #include <string_view>
-#include <utility>
 using namespace bpftime;
 using namespace attach;
 
@@ -42,13 +40,6 @@ std::string add_semicolon_for_variable_lines(std::string input)
 		result.push_back('\n');
 	});
 	return result;
-}
-
-std::string filter_compiled_ptx_for_ebpf_program(std::string input,
-						 std::string new_func_name)
-{
-	return ".func " + new_func_name + " " +
-	       ptxpass::filter_compiled_ptx_for_ebpf_program(std::move(input));
 }
 
 } // namespace bpftime::attach
