@@ -25,22 +25,13 @@ project(
 # Set project options
 #
 include(cmake/CompilerWarnings.cmake)
+# Backends that select a compiler must do so before VM discovery.
+file(GLOB backend_options CONFIGURE_DEPENDS "attach/*_attach_impl/options.cmake")
+foreach(options IN LISTS backend_options)
+  include("${options}")
+endforeach()
 include(cmake/StandardSettings.cmake)
 include(cmake/Rust.cmake)
-
-if(BPFTIME_ENABLE_ROCM_ATTACH AND BPFTIME_ENABLE_CUDA_ATTACH)
-  message(FATAL_ERROR "BPFTIME_ENABLE_ROCM_ATTACH and BPFTIME_ENABLE_CUDA_ATTACH cannot both be enabled: ROCm attach requires Luthier's LLVM toolchain. Configure separate build directories for ROCm and CUDA")
-endif()
-
-# Select LLVM before vm/ discovers it. Luthier uses private LLVM APIs.
-if(BPFTIME_ENABLE_ROCM_ATTACH)
-  include(cmake/rocm_llvm.cmake)
-  # Package ROCm libraries may live outside the loader's default search paths.
-  # Preserve the selected installation for the CLI and injected libraries;
-  # CMake otherwise strips their automatically generated build RPATH at install.
-  list(APPEND CMAKE_INSTALL_RPATH "${BPFTIME_ROCM_ROOT}/lib")
-  list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
-endif()
 
 if(BPFTIME_ENABLE_UNIT_TESTING OR
    (BPFTIME_ENABLE_TRAP_UPROBE AND
@@ -193,10 +184,6 @@ if(BPFTIME_ENABLE_CUDA_ATTACH)
   add_compile_definitions(BPFTIME_ENABLE_CUDA_ATTACH=1)
 endif()
 
-if(BPFTIME_ENABLE_ROCM_ATTACH)
-  add_compile_definitions(BPFTIME_ENABLE_ROCM_ATTACH=1)
-endif()
-
 if(BPFTIME_ENABLE_GDRCOPY)
   add_compile_definitions(BPFTIME_ENABLE_GDRCOPY=1)
   message(STATUS "Building with optional GDRCopy support (BPFTIME_ENABLE_GDRCOPY=1)")
@@ -220,18 +207,10 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
   target_link_libraries(runtime INTERFACE bpftime_vm_compat llvmbpf_vm)
   target_include_directories(runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
 endif()
-if(${BPFTIME_ENABLE_ROCM_ATTACH})
-  include(cmake/rocm.cmake)
-  find_rocm()
-  message(STATUS "runtime rocm libs= ${ROCM_LIBS}")
-  target_include_directories(runtime INTERFACE ${ROCM_INCLUDE_PATH} ${ROCM_ATTACH_IMPL_INCLUDE})
-  target_link_directories(runtime INTERFACE ${ROCM_LIBRARY_PATH})
-  target_link_libraries(runtime INTERFACE ${ROCM_LIBS} bpftime_rocm_attach_impl)
-  target_compile_definitions(runtime INTERFACE BPFTIME_ENABLE_ROCM_ATTACH=1)
-  add_dependencies(runtime bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_link_libraries(runtime INTERFACE bpftime_vm_compat llvmbpf_vm bpftime_rocm_attach_impl)
-  target_include_directories(runtime INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/vm/llvm-jit/include)
-endif()
+
+foreach(backend IN LISTS optional_backends)
+  add_subdirectory("${backend}")
+endforeach()
 
 # The syscall server is a top-level component: it links the `runtime`
 # target but stays outside runtime/ so the injected agent core remains
