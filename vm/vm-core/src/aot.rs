@@ -6,6 +6,8 @@ unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    fn __clear_cache(start: *mut u8, end: *mut u8);
 }
 
 pub struct Image(*mut u8, usize, pub u64);
@@ -16,11 +18,11 @@ const VENEER: usize = if cfg!(target_arch = "riscv64") {
 };
 
 impl Image {
-    unsafe fn writable(len: usize) -> Option<Self> {
+    fn writable(len: usize) -> Option<Self> {
         if !cfg!(target_os = "linux") || len == 0 || len > isize::MAX as usize {
             return None;
         }
-        let p = mmap(ptr::null_mut(), len, 3, 0x22, -1, 0); // RW, private anonymous
+        let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }; // RW, private anonymous
         (!p.is_null() && p as isize != -1).then(|| Self(p, len, 0))
     }
 }
@@ -34,6 +36,53 @@ impl Drop for Image {
 
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
+fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
+    bytes.get_mut(offset..)?.first_chunk_mut()
+}
+
+fn relocate(
+    obj: &Object,
+    helpers: &Helpers,
+    bytes: &mut [u8],
+    mut next: usize,
+    used: &mut u64,
+) -> Option<usize> {
+    #![forbid(unsafe_code)]
+    bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
+    obj.relocate(|off, id, branch| {
+        let (slot, addr) = helpers.target(id)?;
+        *used |= 1 << slot;
+        let dest = if branch {
+            let delta = next.checked_sub(off)?;
+            if cfg!(target_arch = "riscv64") {
+                if delta >= 0x7fff_f800 {
+                    return None;
+                }
+                let pair = at(bytes, off)?;
+                let high = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64 & 0xfff) << 52);
+                *pair = (u64::from_le_bytes(*pair) | high).to_le_bytes();
+                // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
+                *at(bytes, next)? = 0x0102_b283_0000_0297u64.to_le_bytes();
+                *at(bytes, next + 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
+            } else {
+                // AArch64 B/BL has a 26-bit word displacement.
+                if delta >= 1 << 27 {
+                    return None;
+                }
+                let insn = at(bytes, off)?;
+                *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
+                *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
+            }
+            next += VENEER;
+            next - 8
+        } else {
+            off
+        };
+        *at(bytes, dest)? = (addr as u64).to_le_bytes();
+        Some(())
+    })
+}
+
 pub unsafe fn load(src: *const u8, len: usize, helpers: &Helpers) -> Option<(Image, Entry)> {
     if src.is_null() {
         return None;
@@ -42,69 +91,17 @@ pub unsafe fn load(src: *const u8, len: usize, helpers: &Helpers) -> Option<(Ima
     let copy = Image::writable(len)?;
     ptr::copy_nonoverlapping(src, copy.0, len);
     let obj = Object::parse(slice::from_raw_parts(copy.0, len))?;
-    let mut next = obj.text.len().checked_add(7)? & !7;
+    let next = obj.text.len().checked_add(7)? & !7;
     let mut size = next;
     obj.relocate(|_, _, branch| {
-        if branch {
-            size = size.checked_add(VENEER)?;
-        }
+        size = size.checked_add(if branch { VENEER } else { 0 })?;
         Some(())
     })?;
     let mut image = Image::writable(size)?;
-    ptr::copy_nonoverlapping(obj.text.as_ptr(), image.0, obj.text.len());
     let bytes = slice::from_raw_parts_mut(image.0, size);
-    let offset = obj.relocate(|off, id, branch| {
-        let addr = match id {
-            Some(id) => {
-                let (slot, addr) = helpers.target(id)?;
-                image.2 |= 1 << slot;
-                addr
-            }
-            None => {
-                image.2 |= 1 << 63;
-                helpers.lddw.val? as usize
-            }
-        };
-        if branch && cfg!(target_arch = "riscv64") {
-            let delta = next.checked_sub(off)?;
-            if delta >= 0x7fff_f800 {
-                return None;
-            }
-            let pair = bytes.get_mut(off..)?.first_chunk_mut::<8>()?;
-            let high = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64 & 0xfff) << 52);
-            *pair = (u64::from_le_bytes(*pair) | high).to_le_bytes();
-            // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
-            *bytes.get_mut(next..)?.first_chunk_mut::<8>()? =
-                0x0102_b283_0000_0297u64.to_le_bytes();
-            *bytes.get_mut(next + 8..)?.first_chunk_mut::<8>()? =
-                0x0000_0013_0002_8067u64.to_le_bytes();
-            *bytes.get_mut(next + 16..)?.first_chunk_mut::<8>()? = (addr as u64).to_le_bytes();
-            next += VENEER;
-        } else if branch {
-            // AArch64 B/BL has a 26-bit word displacement. Keep an absolute
-            // branch veneer beside the code, even for distant helpers.
-            let insn = bytes.get_mut(off..)?.first_chunk_mut::<4>()?;
-            let op = u32::from_le_bytes(*insn);
-            let delta = next.checked_sub(off)?;
-            if delta >= 1 << 27 {
-                return None;
-            }
-            *insn = (op | (delta >> 2) as u32).to_le_bytes();
-            *bytes.get_mut(next..)?.first_chunk_mut::<8>()? = 0xd61f0200_58000050u64.to_le_bytes();
-            *bytes.get_mut(next + 8..)?.first_chunk_mut::<8>()? = (addr as u64).to_le_bytes();
-            next += 16;
-        } else {
-            *bytes.get_mut(off..)?.first_chunk_mut::<8>()? = (addr as u64).to_le_bytes();
-        }
-        Some(())
-    })?;
+    let offset = relocate(&obj, helpers, bytes, next, &mut image.2)?;
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    {
-        unsafe extern "C" {
-            fn __clear_cache(start: *mut u8, end: *mut u8);
-        }
-        __clear_cache(image.0, image.0.add(size));
-    }
+    __clear_cache(image.0, image.0.add(size));
     // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
     if mprotect(image.0, size, 5) != 0 {
         return None;
