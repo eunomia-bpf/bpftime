@@ -162,9 +162,7 @@ pub(crate) mod algorithms {
             let out = nul.map_or(&*chunk, |s| s.to_bytes_with_nul());
             return_if!(!write(copied, out), -EFAULT);
             copied += out.len();
-            if nul.is_ok() {
-                break;
-            }
+            return_if!(nul.is_ok(), copied as i64);
         }
         copied as i64
     }
@@ -342,6 +340,20 @@ pub fn render(
     mut string: impl FnMut(u64, &mut [u8]) -> usize,
     mut emit: impl FnMut(u8, usize),
 ) -> Result<(), i64> {
+    fn number(
+        fmt: &mut core::iter::Peekable<impl Iterator<Item = u8>>,
+        trace: bool,
+    ) -> Result<usize, i64> {
+        let mut n = 0i32;
+        while let Some(b) = fmt.next_if(u8::is_ascii_digit) {
+            n = n
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as i32))
+                .ok_or(-EINVAL)?;
+        }
+        return_if!(trace && n > 256, Err(-EINVAL));
+        Ok(n as usize)
+    }
     let mut fmt = bytes.peekable();
     let mut free = 512;
     let mut scratch = [0; 512];
@@ -368,23 +380,12 @@ pub fn render(
                 _ => (),
             }
         }
-        let mut number = |precision: bool| -> Result<Option<usize>, i64> {
-            return_if!(
-                precision && !(trace && fmt.next_if_eq(&b'.').is_some()),
-                Ok(None)
-            );
-            let mut n = 0i32;
-            while let Some(d) = fmt.next_if(u8::is_ascii_digit) {
-                n = n
-                    .checked_mul(10)
-                    .and_then(|v| v.checked_add((d - b'0') as i32))
-                    .ok_or(-EINVAL)?;
-            }
-            return_if!(trace && n > 256, Err(-EINVAL));
-            Ok(Some(n as usize))
+        let width = number(&mut fmt, trace)?;
+        let precision = if trace && fmt.next_if_eq(&b'.').is_some() {
+            Some(number(&mut fmt, trace)?)
+        } else {
+            None
         };
-        let width = number(false)?.unwrap_or(0);
-        let precision = number(true)?;
         let long = if fmt.next_if_eq(&b'l').is_some() {
             fmt.next_if_eq(&b'l');
             true
@@ -418,38 +419,28 @@ pub fn render(
             }
             b'p' if arg == 0 => b"(nil)",
             b'i' | b'd' | b'u' | b'x' | b'X' | b'o' | b'p' => {
-                let mut v = if long || spec == b'p' {
-                    arg
-                } else {
-                    arg as u32 as u64
+                let mut v = arg;
+                if !long && spec != b'p' {
+                    v = arg as u32 as u64;
+                }
+                let radix = match spec {
+                    b'x' | b'X' | b'p' => 16,
+                    b'o' => 8,
+                    _ => 10,
                 };
                 if matches!(spec, b'i' | b'd') {
                     let signed = if long { v as i64 } else { v as i32 as i64 };
                     prefix = if signed < 0 { b"-" } else { sign };
                     v = signed.unsigned_abs();
-                } else if spec == b'p' {
-                    prefix = b"0x";
+                } else if spec == b'p' || (alternate && radix == 16 && v != 0) {
+                    prefix = if spec == b'X' { b"0X" } else { b"0x" };
                 }
-                let alphabet = if spec == b'X' {
-                    b"0123456789ABCDEF"
-                } else {
-                    b"0123456789abcdef"
-                };
-                let hex = matches!(spec, b'x' | b'X' | b'p');
-                let radix = if hex {
-                    16
-                } else if spec == b'o' {
-                    8
-                } else {
-                    10
-                };
-                if alternate && v != 0 && hex {
-                    prefix = if spec == b'X' { b"0X" } else { b"0x" }
-                }
+                let letters = if spec == b'X' { b'A' } else { b'a' };
                 let mut n = 0;
                 while v != 0 || (n == 0 && precision != Some(0)) {
-                    let d = (v % radix) as usize;
-                    *scratch.get_mut(n).ok_or(-EINVAL)? = *alphabet.get(d).ok_or(-EINVAL)?;
+                    let d = (v % radix) as u8;
+                    *scratch.get_mut(n).ok_or(-EINVAL)? =
+                        if d < 10 { b'0' + d } else { letters + (d - 10) };
                     n += 1;
                     v /= radix;
                 }
