@@ -5,7 +5,7 @@ fn ip(bits: u32, bytes: [u8; 4]) -> [u32; 2] {
     [bits, u32::from_ne_bytes(bytes)]
 }
 fn count() -> u64 {
-    unsafe { bpftime_runtime_rs_lpm_entry_count(bpftime_map_storage(FD)) }
+    unsafe { crate::map::lpm_trie::entry_count(bpftime_map_storage(FD)) }
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn inline_values_are_distinct_stable_and_shared() {
                 let k = ip(24, [192, 168, 1, 0]);
                 let v = core::array::from_fn::<_, 32, _>(|i| 17 + i as u8);
                 assert_eq!(put(FD, &k, &v, ANY, false), 0);
-                let p = bpftime_runtime_rs_lpm_lookup(bpftime_map_storage(FD), ptr(&k), null_mut());
+                let p = lookup(FD, &k, false);
                 assert_eq!(read::<[u8; 32]>(p), v);
             }),
             0,
@@ -93,10 +93,7 @@ fn prefix_boundaries_and_first_key() {
                 assert_eq!(read::<u32>(lookup(FD, &probe, false)), want);
             }
             let mut first = [0u8; 36];
-            assert_eq!(
-                bpftime_runtime_rs_lpm_next_key(bpftime_map_storage(FD), null(), out(&mut first)),
-                0
-            );
+            assert_eq!(bpftime_map_get_next_key(FD, null(), out(&mut first)), 0);
             let n = width as usize + 4;
             assert_eq!(&first[..n], &root[..n]);
             bpftime_close(FD);
@@ -215,12 +212,7 @@ fn same_process_readers_and_wide_keys() {
                         assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
                         if i % 256 == 0 {
                             let mut next = [0u32; 4];
-                            if bpftime_runtime_rs_lpm_next_key(
-                                bpftime_map_storage(FD),
-                                null(),
-                                out(&mut next),
-                            ) == 0
-                            {
+                            if bpftime_map_get_next_key(FD, null(), out(&mut next)) == 0 {
                                 assert!(next[0] <= 96);
                             }
                         }

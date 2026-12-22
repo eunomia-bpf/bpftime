@@ -5,7 +5,7 @@ fn hash(k: u32) -> u64 {
     unsafe { bpftime_rs_hash_hash(ptr(&k), 4) }
 }
 fn count() -> u64 {
-    unsafe { bpftime_rs_hash_count(bpftime_map_storage(FD)) }
+    unsafe { crate::map::hash::count(bpftime_map_storage(FD)) }
 }
 fn encode(k: u32, phase: u32) -> u64 {
     let (hi, lo) = if phase == 0 {
@@ -19,7 +19,7 @@ fn encode(k: u32, phase: u32) -> u64 {
 #[test]
 fn fixed_capacity_flags_and_large_keys() {
     in_shm(|| unsafe {
-        let n = bpftime_rs_hash_next_pow2(10) as u64;
+        let n = crate::map::hash::next_pow2(10) as u64;
         assert!(n > 10);
         create(FD, attr(HASH, 4, 8, 10));
         let k = (0..)

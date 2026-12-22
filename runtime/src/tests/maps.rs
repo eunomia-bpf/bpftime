@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Map contracts through the runtime ABI. Each test owns its descriptor table.
 extern crate std;
-use super::dispatch::*;
+use super::{dispatch::*, stack_trace};
 use crate::{ffi::*, sys::*};
 use core::{
     ffi::{c_void, CStr},
@@ -28,7 +28,6 @@ const EXIST: u64 = 2;
 const FD: i32 = 7;
 
 extern "C" {
-    fn __errno_location() -> *const i32;
     fn getpagesize() -> i32;
 }
 
@@ -100,9 +99,9 @@ unsafe fn read<T: Copy + Default>(p: *const u8) -> T {
     value
 }
 fn preserves_errno<T>(f: impl FnOnce() -> T) -> T {
-    unsafe { *__errno_location().cast_mut() = 33 }; // EDOM
+    unsafe { *errno().cast_mut() = 33 }; // EDOM
     let result = f();
-    assert_eq!(unsafe { *__errno_location() }, 33);
+    assert_eq!(unsafe { *errno() }, 33);
     result
 }
 
@@ -112,16 +111,15 @@ fn helper_errors_and_fd_truncation() {
         create(1401, attr(LRU_HASH, 4, 8, 2));
         create(1404, attr(ARRAY, 4, 8, 1));
         let (key, absent, zero, value) = (7u32, 8u32, 0u32, 0x1122334455667788u64);
-        let update =
-            |m, k, f| bpftime_map_update_elem_helper(m, k, ptr(&value) as u64, f, 0) as i64;
-        let remove = |m, k| bpftime_map_delete_elem_helper(m, k, 0, 0, 0) as i64;
+        let update = |m, k, f| map_update_elem(m, k, ptr(&value) as u64, f, 0) as i64;
+        let remove = |m, k| map_delete_elem(m, k, 0, 0, 0) as i64;
         let (k, a, z) = (ptr(&key) as u64, ptr(&absent) as u64, ptr(&zero) as u64);
         assert_eq!(update(1401, k, ANY), 0);
         assert_eq!(update(1401, k, NOEXIST), -EEXIST);
         assert_eq!(update(1401, a, EXIST), -ENOENT);
         assert_eq!(remove(1401, a), -ENOENT);
         assert_eq!(remove(1401, k), 0);
-        let get = |m| bpftime_map_lookup_elem_helper(m, z, 0, 0, 0);
+        let get = |m| map_lookup_elem(m, z, 0, 0, 0);
         assert_eq!(update(1404, z, ANY), 0);
         assert_ne!(get(1404), 0);
         for hi in [1, u32::MAX as u64] {
@@ -147,9 +145,7 @@ fn per_cpu_helper_and_delete_bounds() {
                 bpftime_map_update_elem(FD, ptr(&key), values.as_ptr().cast(), ANY),
                 0
             );
-            let get = |k: &u32, i| {
-                bpftime_map_lookup_percpu_elem_helper(FD as u64, ptr(k) as u64, i, 0, 0)
-            };
+            let get = |k: &u32, i| map_lookup_percpu_elem(FD as u64, ptr(k) as u64, i, 0, 0);
             for (i, &v) in values.iter().enumerate() {
                 let p = get(&key, i as u64);
                 assert_eq!(p != 0, ty != ARRAY);
@@ -174,7 +170,8 @@ fn per_cpu_helper_and_delete_bounds() {
         assert_eq!(&buf[..n], values);
         assert_eq!(buf[n], 0xdeadbeefcafe);
         assert!(
-            bpftime_rs_hash_lookup_ptr(bpftime_map_storage(FD), ptr(&key), null_mut(), 0).is_null()
+            crate::map::hash::lookup(bpftime_map_storage(FD), ptr(&key), null_mut(), false)
+                .is_null()
         );
     });
 }
@@ -343,56 +340,50 @@ fn bloom_validation_flags_and_distribution() {
                 bpftime_close(FD)
             }
         }
-        let mut h = BloomFilter {
-            value_size: 4,
-            nr_hashes: 5,
-            ..core::mem::zeroed()
-        };
-        let mut bits = vec![0; bpftime_rs_bloom_init(100, 5, &mut h.seed, &mut h.bit_mask)];
-        h.bits = bits.as_mut_ptr();
-        assert_eq!(bpftime_rs_bloom_peek(&mut h, ptr(&42)), -ENOENT);
-        for x in [42, 123] {
-            assert_eq!(bpftime_rs_bloom_push(&mut h, ptr(&x), ANY), 0)
-        }
-        for x in [42, 123] {
-            assert_eq!(bpftime_rs_bloom_peek(&mut h, ptr(&x)), 0)
-        }
+        create(
+            FD,
+            MapAttr {
+                map_extra: 5,
+                ..attr(BLOOM_FILTER, 0, 4, 100)
+            },
+        );
         preserves_errno(|| {
-            assert_eq!(bpftime_rs_bloom_push(&mut h, ptr(&42), EXIST), -EINVAL);
-            assert_eq!(bpftime_rs_bloom_peek(&mut h, null()), -EINVAL);
-            create(
-                FD,
-                MapAttr {
-                    map_extra: 5,
-                    ..attr(BLOOM_FILTER, 0, 4, 100)
-                },
-            );
-            assert_eq!(
-                bpftime_map_apply(FD, 7, null(), out(&mut 42), 0, false),
-                -ENOTSUP
-            );
+            let op = |code, value, flags| bpftime_map_apply(FD, code, null(), value, flags, false);
+            assert_eq!(op(6, out(&mut 42), ANY), -ENOENT);
+            for mut x in [42, 123] {
+                assert_eq!(op(5, out(&mut x), ANY), 0);
+                assert_eq!(op(6, out(&mut x), ANY), 0);
+            }
+            assert_eq!(op(5, out(&mut 42), EXIST), -EINVAL);
+            assert_eq!(op(6, null_mut(), ANY), -EINVAL);
+            assert_eq!(op(7, out(&mut 42), ANY), -ENOTSUP);
             assert_eq!(
                 bpftime_map_delete_elem_with_origin(FD, null(), false),
                 -EOPNOTSUPP
             );
-            bpftime_close(FD);
         });
+        bpftime_close(FD);
         // An odd multiplier permutes the input space, so probes never overlap inserts.
         let sample = |i: u64| i.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(12345);
         for algo in [0, 1] {
-            h.algo = algo;
-            h.value_size = 8;
-            let mut bits = vec![0; bpftime_rs_bloom_init(5000, 5, &mut h.seed, &mut h.bit_mask)];
-            h.bits = bits.as_mut_ptr();
+            let mut bits = vec![0; 65536 / 8];
+            let h = BloomFilter {
+                value_size: 8,
+                nr_hashes: 5,
+                bit_mask: 65535,
+                seed: bloom_seed(),
+                algo,
+                bits: bits.as_mut_ptr(),
+            };
             for i in 0..4000 {
-                assert_eq!(bpftime_rs_bloom_push(&mut h, ptr(&sample(i)), ANY), 0)
+                assert_eq!(h.apply(ptr(&sample(i)), Some(ANY)), 0)
             }
             for i in 0..4000 {
-                assert_eq!(bpftime_rs_bloom_peek(&mut h, ptr(&sample(i))), 0)
+                assert_eq!(h.apply(ptr(&sample(i)), None), 0)
             }
             let mut hits = 0;
             for i in 4000..24000 {
-                match bpftime_rs_bloom_peek(&mut h, ptr(&sample(i))) {
+                match h.apply(ptr(&sample(i)), None) {
                     0 => hits += 1,
                     rc => assert_eq!(rc, -ENOENT),
                 }
@@ -566,47 +557,40 @@ fn colliding_names_and_duplicate_lifetime() {
 #[test]
 fn stack_collisions_reuse_and_recycling() {
     in_shm(|| unsafe {
-        let make = |n, depth: u32| {
-            let mut h = bpftime_rs_trace_plan(4, depth * 8, n);
-            h.slots = bpftime_map_storage(FD).cast();
-            h
+        let make = || stack_map(FD).unwrap_or_else(|| unreachable!());
+        let bucket = |a: &[u64], n| (stack_trace::hash_frames(a.len(), |i| a[i]) % n) as u32;
+        let fill = |h: &StackTraceMap, a: &[u64], reuse, fast| {
+            stack_trace::fill(h, a.as_ptr(), a.len(), (reuse, fast))
         };
-        let bucket = |a: &[u64], n| (bpftime_rs_hash_stack_frames(a.as_ptr(), a.len()) % n) as u32;
-        let fill = |h: *mut StackTraceMap, a: &[u64], reuse, fast| {
-            bpftime_rs_stacktrace_fill(h, a.as_ptr(), a.len(), reuse, fast)
-        };
-        let check = |h: *mut StackTraceMap, id, a: &[u64]| {
-            let p = bpftime_rs_stacktrace_lookup(h, id);
+        let check = |h: &StackTraceMap, id, a: &[u64]| {
+            let p = stack_trace::lookup(h, id);
             assert!(!p.is_null());
             assert_eq!(core::slice::from_raw_parts(p, a.len()), a);
         };
         create(FD, attr(STACK_TRACE, 4, 255 * 8, 1000));
-        let mut h = make(1000, 255);
+        let h = make();
         for a in [&[1, 2, 3, 4, 5][..], &[1, 2, 3]] {
             let id = bucket(a, 1000);
-            assert_eq!(fill(&mut h, a, 0, 0), id as i64);
-            check(&mut h, id, a);
+            assert_eq!(fill(&h, a, 0, 0), id as i64);
+            check(&h, id, a);
             for len in [3, 5] {
                 let mut b = vec![17; len];
                 assert!((1..=20000).any(|v| {
                     b[0] = v;
                     bucket(&b, 1000) == id
                 }));
-                assert_eq!(fill(&mut h, &b, 0, 0), -EEXIST);
-                check(&mut h, id, a);
-                assert_eq!(fill(&mut h, &b, 0, 1), id as i64);
-                check(&mut h, id, a);
-                assert_eq!(fill(&mut h, &b, 1, 0), id as i64);
-                check(&mut h, id, &b);
-                assert_eq!(fill(&mut h, &b, 0, 0), id as i64);
-                assert_eq!(fill(&mut h, a, 1, 0), id as i64);
+                assert_eq!(fill(&h, &b, 0, 0), -EEXIST);
+                check(&h, id, a);
+                assert_eq!(fill(&h, &b, 0, 1), id as i64);
+                check(&h, id, a);
+                assert_eq!(fill(&h, &b, 1, 0), id as i64);
+                check(&h, id, &b);
+                assert_eq!(fill(&h, &b, 0, 0), id as i64);
+                assert_eq!(fill(&h, a, 1, 0), id as i64);
             }
-            assert_eq!(bpftime_rs_stacktrace_remove(&mut h, id, null_mut()), 0);
-            assert!(bpftime_rs_stacktrace_lookup(&mut h, id).is_null());
-            assert_eq!(
-                bpftime_rs_stacktrace_remove(&mut h, id, null_mut()),
-                -ENOENT
-            );
+            assert_eq!(stack_trace::remove(&h, id, null_mut()), 0);
+            assert!(stack_trace::lookup(&h, id).is_null());
+            assert_eq!(stack_trace::remove(&h, id, null_mut()), -ENOENT);
         }
         bpftime_close(FD);
         create(FD, attr(STACK_TRACE, 4, 64, 128));
@@ -620,29 +604,23 @@ fn stack_collisions_reuse_and_recycling() {
             })
             .collect();
         parallel(8, |i| {
-            let mut h = make(128, 8);
+            let h = make();
             let a = &stacks[i as usize];
             let id = bucket(a, 128);
             for _ in 0..64 {
-                assert_eq!(fill(&mut h, a, 1, 0), id as i64);
-                check(&mut h, id, a);
+                assert_eq!(fill(&h, a, 1, 0), id as i64);
+                check(&h, id, a);
                 let mut buf = [u64::MAX; 8];
-                assert_eq!(
-                    bpftime_rs_stacktrace_remove(&mut h, id, buf.as_mut_ptr()),
-                    0
-                );
+                assert_eq!(stack_trace::remove(&h, id, buf.as_mut_ptr()), 0);
                 assert_eq!(&buf[..3], a);
                 assert_eq!(buf[3], 0);
             }
         });
-        let mut h = make(128, 8);
+        let h = make();
         for i in 0..=128 {
-            assert!(bpftime_rs_stacktrace_lookup(&mut h, i).is_null())
+            assert!(stack_trace::lookup(&h, i).is_null())
         }
-        assert_eq!(
-            bpftime_rs_stacktrace_remove(&mut h, 128, null_mut()),
-            -ENOENT
-        );
+        assert_eq!(stack_trace::remove(&h, 128, null_mut()), -ENOENT);
     });
 }
 

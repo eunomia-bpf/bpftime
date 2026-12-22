@@ -101,6 +101,14 @@ pub unsafe extern "C" fn bpftime_epoch(advance: bool) -> u64 {
                 hm::clear(table(), i)
             }
         }
+        if let Some(r) = bpftime_async_ring().as_ref() {
+            bump_generation();
+            for i in 0..r.capacity {
+                if let Some(slot) = bpftime_async_slot(i as i32).as_ref() {
+                    slot.frame.ready.swap(0, AcqRel);
+                }
+            }
+        }
     }
     n
 }
@@ -164,9 +172,12 @@ pub unsafe extern "C" fn bpftime_with_shm_lock(apply: Apply, data: Name) -> i32 
     rc
 }
 export!(unsafe fn bpftime_next_live(start: i32) -> i32 => hm::next_live(table(), start as usize));
+pub(crate) unsafe fn fd_ticket(fd: i32) -> u64 {
+    hm::live(table(), fd)
+}
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_handler(fd: i32, kind: i32) -> *const Handler {
-    return_if!(hm::is_allocated(table(), fd) == 0, null_mut());
+    return_if!(fd_ticket(fd) == 0, null_mut());
     let p = slot(fd);
     if kind == 0 || (*p).kind == kind {
         p
@@ -274,7 +285,7 @@ unsafe fn clear(fd: i32, cascade: bool) {
         while i >= 0 {
             if let Some(l) = get(i, 2) {
                 if (if h.kind == 3 { l.ty } else { l.id }) == fd && hm::claim_live(table(), i) {
-                    let own = l.owner != 0 && l.owner == getpid();
+                    let own = l.owner != 0 && l.owner == local_pid();
                     if h.kind == 3 {
                         clear(i, true)
                     }

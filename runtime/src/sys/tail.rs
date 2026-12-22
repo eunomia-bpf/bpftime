@@ -3,15 +3,8 @@ use super::helpers::{active, tls};
 use crate::{ffi::*, prog::helpers::algorithms};
 use core::{
     ptr::copy_nonoverlapping,
-    sync::atomic::Ordering::{Acquire, Relaxed, Release},
+    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-pub unsafe fn generation() -> u64 {
-    if (*tls()).sample.is_null() {
-        async_generation()
-    } else {
-        0
-    }
-}
 pub unsafe fn drop_targets(mut p: *const ProgState) {
     while !p.is_null() {
         let next = (*p).next;
@@ -20,23 +13,30 @@ pub unsafe fn drop_targets(mut p: *const ProgState) {
     }
 }
 // Only a test-run scope retains newly loaded targets, never a host callback.
-unsafe fn target(fd: i32, cache: *mut *const u8) -> (*const ProgState, bool) {
-    let mut p = if cache.is_null() {
-        attached_program(fd)
+unsafe fn target(
+    fd: i32,
+    cache: *mut *const u8,
+    frame: &mut Option<LeaseFrame>,
+) -> (*const ProgState, bool, Option<Execution<'_>>) {
+    let (mut p, lease) = if cache.is_null() {
+        attached_program(fd, frame)
     } else {
-        (*cache).cast()
+        ((*cache).cast(), None)
     };
     while let Some(prog) = p.as_ref() {
-        return_if!(prog.fd == fd, (p, false));
+        return_if!(
+            prog.fd == fd && prog.ticket == fd_ticket(fd),
+            (p, false, lease)
+        );
         p = prog.next.cast();
     }
-    return_if!(active(), (p, false));
+    return_if!(active(), (p, false, None));
     let new = create_program(fd);
     if !new.is_null() && !cache.is_null() {
         (*new).next = *cache;
         *cache = new.cast();
     }
-    (new, cache.is_null())
+    (new, cache.is_null(), None)
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     return_if!(bpftime_is_prog_array(map) == 0, -1);
@@ -63,11 +63,11 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     };
     let mut ret = 0;
     let rc = if user {
-        let (p, owned) = target(fd, (*t).cache);
+        let mut frame = None;
+        let (p, owned, _lease) = target(fd, (*t).cache, &mut frame);
         return_if!(p.is_null(), -1);
         (*t).depth = depth + 1;
-        let gen = generation();
-        let rc = if gen != 0 && offload(p, next, len, Some(index), bpftime_rs_async_flags(p, gen)) {
+        let rc = if offload(p, next, len, Some(index), async_flags(p)) {
             0
         } else {
             bpftime_rs_exec(p, next, len, &mut ret, false, link)
@@ -95,8 +95,10 @@ pub unsafe fn offload(
     flags: u8,
 ) -> bool {
     let t = tls();
+    // Replay owns the original sample and stack until the nested chain returns.
     return_if!(
-        !super::task::SUPPORTED
+        !(*t).sample.is_null()
+            || !super::task::SUPPORTED
             || flags & 4 == 0
             || (*t).pushing
             || (*p).fd < 0
@@ -119,6 +121,7 @@ pub unsafe fn offload(
         }
         (*s).ctx_len = n as u32;
         (*s).target_prog_fd = (*p).fd;
+        (*s).target_ticket = (*p).ticket;
         let id = local_identity();
         (*s).pid = (id >> 32) as i32;
         (*s).tid = id as i32;
@@ -128,7 +131,7 @@ pub unsafe fn offload(
         comm((&raw mut (*s).comm).cast(), 16);
         (*s).attach_cookie = 0;
         (*s).has_cookie = bpftime_get_current_thread_cookie(&raw mut (*s).attach_cookie) as u8;
-        (*s).func_ip = callback_value(true, &mut false);
+        (*s).func_ip = callback(true);
         (*s).fsbase = super::task::tp();
         (*s).stack_len = 0;
         (*s).stack_rsp = 0;
@@ -155,7 +158,12 @@ pub unsafe fn offload(
             }
         }
         (*s).executing.store(0, Relaxed);
-        (*s).ready.store(1, Release);
+        (*s).ready.swap(1, AcqRel);
+        // Still holding the lease. Either reset cleared ready or our swap
+        // acquired its invalidation and we must discard this old target.
+        if (*p).ticket != fd_ticket((*p).fd) {
+            (*s).ready.store(0, Release);
+        }
     }
     let count = if ok {
         &ring.enqueued

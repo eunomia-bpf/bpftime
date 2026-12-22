@@ -434,15 +434,7 @@ pub(crate) fn init((k, v, n): (u32, u32, u32), len: usize, install: impl FnOnce(
     install(h);
     0
 }
-#[forbid(unsafe_code)]
-pub(crate) fn first(h: Option<&Header>, start: bool, write: impl FnOnce(&Header) -> i32) -> i32 {
-    match h {
-        None => -EINVAL as i32,
-        Some(h) if start && h.root.load(Ordering::Acquire) != NIL => write(h),
-        _ => -ENOENT as i32,
-    }
-}
-#[forbid(unsafe_code)]
-pub(crate) fn entry_count(h: Option<&Header>) -> u64 {
-    h.map_or(0, |h| h.n_entries.load(Ordering::Relaxed))
+#[cfg(test)]
+pub(crate) unsafe fn entry_count(base: *mut u8) -> u64 {
+    Header::at(base).map_or(0, |h| h.n_entries.load(Ordering::Relaxed))
 }

@@ -20,8 +20,6 @@ const SC_NPROCESSORS_CONF: i32 = 83; // glibc.
 #[cfg(target_os = "macos")]
 const SC_NPROCESSORS_CONF: i32 = 57; // Darwin.
 extern "C" {
-    #[cfg(target_os = "linux")]
-    fn sched_getcpu() -> i32;
     #[cfg(target_os = "macos")]
     fn pthread_cpu_number_np(cpu: *mut usize) -> i32;
     fn sysconf(name: i32) -> isize;
@@ -64,7 +62,14 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
         return c;
     }
     #[cfg(target_os = "linux")]
-    let cpu = unsafe { sched_getcpu() };
+    let cpu = {
+        let mut id = 0;
+        if super::helpers::cpu(Some(&mut id), None) {
+            id as i32
+        } else {
+            -1
+        }
+    };
     #[cfg(target_os = "macos")] // XNU has no sched_getcpu(); this is the SDK query.
     let cpu = {
         let mut n = 0usize;

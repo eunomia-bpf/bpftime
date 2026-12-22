@@ -5,10 +5,6 @@ use crate::{
 };
 use core::{ptr, sync::atomic::Ordering::*};
 const WRITING: u64 = u64::MAX;
-#[forbid(unsafe_code)]
-pub(crate) fn valid(h: Option<&StackTraceMap>) -> Option<&StackTraceMap> {
-    h.filter(|m| !m.slots.is_null())
-}
 impl StackTraceMap {
     #[forbid(unsafe_code)]
     fn slot(&self, i: u32) -> *mut u64 {
@@ -57,8 +53,7 @@ fn combine(seed: u64, value: u64) -> u64 {
         .wrapping_add(seed >> 2)
 }
 #[forbid(unsafe_code)]
-pub(crate) fn hash_frames(count: usize, missing: bool, read: impl Fn(usize) -> u64) -> u64 {
-    return_if!(missing && count != 0, 0);
+pub(crate) fn hash_frames(count: usize, read: impl Fn(usize) -> u64) -> u64 {
     (0..count).fold(combine(0, count as u64), |seed, i| combine(seed, read(i)))
 }
 pub(crate) unsafe fn fill(
@@ -72,7 +67,7 @@ pub(crate) unsafe fn fill(
         -EINVAL
     );
     let n = count.min(m.max_stack_entries as usize) as u32;
-    let id = hash_frames(count, false, |i| frames.add(i).read_unaligned())
+    let id = hash_frames(count, |i| frames.add(i).read_unaligned())
         .checked_rem(m.max_entries as u64)
         .unwrap_or(0) as u32;
     let slot = m.slot(id);
@@ -127,8 +122,7 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     state.store(0, Release);
     0
 }
-pub(crate) unsafe fn next_key(h: *mut StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
-    let m = some_or_return!(valid(h.as_ref()), -EINVAL);
+pub(crate) unsafe fn next_key(m: &StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     return_if!(next.is_null(), -EINVAL);
     let start = if key.is_null() {
         0

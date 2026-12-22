@@ -93,11 +93,11 @@ pub(crate) unsafe fn vcpu_slot_count() -> i32 {
 }
 pub(crate) unsafe fn try_lease_vcpu(cpu: i32) -> i32 {
     header().map_or(-1, |h| {
-        bpftime_shm_lock_try_lease_slot(h.vcpu.as_ptr(), h.cpus as i32, cpu)
+        lock::try_lease_slot(h.vcpu.get(..h.cpus as usize).unwrap_or_default(), cpu)
     })
 }
 pub(crate) unsafe fn release_vcpu(cpu: i32) {
     if let Some(h) = header() {
-        bpftime_shm_lock_release_slot(h.vcpu.as_ptr(), h.cpus as i32, cpu)
+        lock::release_slot(&h.vcpu, cpu, |m| m.release())
     }
 }

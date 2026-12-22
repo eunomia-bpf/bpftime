@@ -111,19 +111,6 @@ pub(crate) struct MapPlan {
 }
 export!(fn bpftime_rs_map_is_gpu(t: i32) -> bool => dispatch::is_gpu(t));
 export!(unsafe fn bpftime_register_map_ops(ty: i32, ops: *const u8) -> i32 => storage::register(ty, ops));
-export!(fn bpftime_rs_trace_plan(key: u32, size: u32, n: u32) -> StackTraceMap => stack_trace::trace_plan(key, size, n));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_rs_bloom_init(
-    n: u32,
-    hashes: u32,
-    seed: *mut u32,
-    mask: *mut u32,
-) -> usize {
-    let bits = bloom_filter::bits_needed(n, hashes);
-    seed.write(sys::bloom_seed());
-    mask.write((bits - 1) as u32);
-    (bits / 8) as usize
-}
 unsafe fn map_init_data(p: &MapPlan, data: *mut u8) {
     if p.backend == dispatch::HASH {
         hash::init(data, p);
@@ -164,45 +151,6 @@ unsafe fn copy_value(src: *const u8, n: usize) -> impl FnOnce(*mut u8) {
         _ => src.copy_to_nonoverlapping(dst, n),
     }
 }
-export!(unsafe fn bpftime_rs_bloom_push(h: *mut BloomFilter, value: *const u8, flags: u64) -> i64 =>
-    bloom_filter::access(h.as_ref(), flags, |m| m.apply(value, true)));
-export!(unsafe fn bpftime_rs_bloom_peek(h: *mut BloomFilter, value: *const u8) -> i64 =>
-    bloom_filter::access(h.as_ref(), 0, |m| m.apply(value, false)));
-export!(unsafe fn bpftime_rs_hash_stack_frames(frames: *const u64, count: usize) -> u64 =>
-    stack_trace::hash_frames(count, frames.is_null(), |i| frames.add(i).read_unaligned()));
-export!(unsafe fn bpftime_rs_stacktrace_fill(h: *mut StackTraceMap, frames: *const u64,
-    count: usize, reuse: u8, fast: u8) -> i64 =>
-    stack_trace::valid(h.as_ref()).map_or(-EINVAL, |m| stack_trace::fill(m, frames, count, (reuse, fast))));
-export!(unsafe fn bpftime_rs_stacktrace_lookup(h: *mut StackTraceMap, key: u32) -> *mut u64 =>
-    stack_trace::valid(h.as_ref()).map_or(null_mut(), |m| stack_trace::lookup(m, key)));
-export!(unsafe fn bpftime_rs_stacktrace_remove(h: *mut StackTraceMap, key: u32, out: *mut u64) -> i64 =>
-    stack_trace::valid(h.as_ref()).map_or(-EINVAL, |m| stack_trace::remove(m, key, out)));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_lookup(
-    base: *mut u8,
-    key: *const u8,
-    err_out: *mut i32,
-) -> *mut u8 {
-    let (h, p) = some_or_return!(
-        lpm_trie::checked_key(Trie::at(base), sys::read_key(key)),
-        fail(err_out, -EINVAL)
-    );
-    h.lookup(key, p, err_out)
-}
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_runtime_rs_lpm_next_key(
-    base: *mut u8,
-    key: *const u8,
-    out_key: *mut u8,
-) -> i32 {
-    let trie = Trie::at(base).filter(|_| !out_key.is_null());
-    lpm_trie::first(trie, key.is_null(), |h| h.first_key(out_key))
-}
-export!(unsafe fn bpftime_runtime_rs_lpm_entry_count(base: *const u8) -> u64 => lpm_trie::entry_count(Trie::at(base.cast_mut())));
-export!(unsafe fn bpftime_rs_hash_count(base: *mut u8) -> u64 => hash::count(base.cast::<hash::Map>().as_ref()));
-export!(unsafe fn bpftime_rs_hash_lookup_ptr(base: *mut u8, key: *const u8, value_out: *mut u8,
-    mark_used: u32) -> *mut u8 =>
-    hash::lookup(base.cast::<hash::Map>().as_ref(), |m| m.find(key, value_out, mark_used)));
 export!(unsafe fn bpftime_rs_hash_hash(key: *const u8, key_size: usize) -> u64 => hash::hash(key_size, |n| hash::read(key, n)));
 fn resolve_cpu(cpu: i32) -> i32 {
     return_if!(cpu == i32::MIN, platform::my_sched_getcpu());
@@ -249,7 +197,7 @@ impl MapPlan {
     ) -> *mut u8 {
         return_if!(d.is_null() || k.is_null(), fail(err, -sys::ENOENT));
         return_if!(cpu >= limit, fail(err, -EINVAL));
-        let base = bpftime_rs_hash_lookup_ptr(d, k, null_mut(), 1);
+        let base = hash::lookup(d, k, null_mut(), true);
         return_if!(base.is_null(), fail(err, -sys::ENOENT));
         // Map creation checked the full slot count and stride product.
         base.wrapping_add(cpu as usize * array::stride(self.size))
@@ -286,7 +234,6 @@ unsafe fn array_update(
     array::update(dst, shape, index(k), cpu, f, copy_value(v, bytes))
 }
 export!(fn bpftime_rs_hash_next_prime(n: usize) -> usize => hash::next_prime(n));
-export!(fn bpftime_rs_hash_next_pow2(n: usize) -> usize => hash::next_pow2(n));
 record!(StackBounds {
     lo: usize,
     hi: usize
@@ -295,9 +242,6 @@ record!(StackBounds {
 pub(crate) mod procfs {
     use super::*;
     use helpers::identity;
-    extern "C" {
-        pub(super) fn __errno_location() -> *const i32;
-    }
     pub(super) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         const X86: bool = cfg!(target_arch = "x86_64");
@@ -341,9 +285,9 @@ pub(crate) mod procfs {
     }
     #[test]
     fn failed_proc_open_preserves_errno() {
-        let before = unsafe { *__errno_location() };
+        let before = unsafe { *sys::errno() };
         let missing = proc_bytes::<16>(c"/proc/self/status/missing");
-        let after = unsafe { *__errno_location() };
+        let after = unsafe { *sys::errno() };
         assert!(missing.is_none());
         assert_eq!(before, after);
     }
@@ -355,13 +299,11 @@ pub(crate) mod procfs {
             .filter(|p| !p.is_empty())
             .map_or(id, |p| identity::translate(p.to_bytes(), id))
     }
-    #[no_mangle]
-    pub extern "C" fn bpftime_get_current_cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    pub(super) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
         identity::cgroup(unsafe { FORK_STATUS } == 0)
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
+unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
     _dev: u64,
     _ino: u64,
     dst: u64,
@@ -385,38 +327,25 @@ pub unsafe extern "C" fn bpftime_get_ns_current_pid_tgid(
     -(if unsupported { 102 } else { sys::EINVAL }) as u64
 }
 extern "C" {
-    fn clock_gettime(id: i32, time: *mut [u64; 2]) -> i32;
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
-#[no_mangle]
-pub extern "C" fn bpftime_rs_clock(id: i32) -> u64 {
-    let mut ts = [0; 2];
-    unsafe { clock_gettime(id, &mut ts) };
-    algorithms::nanos(ts)
-}
-// Linux optional clocks have distinct fallbacks. Darwin uses the regular clocks.
-fn clock_or(id: i32, fallback: impl FnOnce() -> u64) -> u64 {
-    #[cfg(target_os = "linux")]
-    return sys::helpers::optional_clock(id).unwrap_or_else(fallback);
-    #[cfg(target_os = "macos")]
-    {
-        let _ = id;
-        fallback()
-    }
-}
+export!(fn bpftime_rs_clock(id: i32) -> u64 => sys::helpers::clock(id).unwrap_or(0));
 fn monotonic() -> u64 {
     bpftime_rs_clock(algorithms::MONOTONIC)
 }
-#[no_mangle]
-pub extern "C" fn bpftime_ktime_get_boot_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    clock_or(7, monotonic)
+extern "C" fn bpftime_ktime_get_boot_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    return sys::helpers::clock(7).unwrap_or_else(monotonic);
+    #[cfg(target_os = "macos")]
+    monotonic()
 }
-#[no_mangle]
-pub extern "C" fn bpf_get_current_uid_gid(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+extern "C" fn bpf_get_current_uid_gid(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     unsafe { (u64::from(getgid()) << 32) | u64::from(getuid()) }
 }
-export!(fn bpftime_get_smp_processor_id() -> u64 => platform::my_sched_getcpu().max(0) as u64);
+extern "C" fn bpftime_get_smp_processor_id() -> u64 {
+    platform::my_sched_getcpu().max(0) as u64
+}
 #[cold]
 unsafe fn prng_seed(state: *mut u64) -> u64 {
     // Mix clock, hardware counter, TLS and stack addresses.
@@ -433,8 +362,7 @@ unsafe fn prng_seed(state: *mut u64) -> u64 {
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
 // lazily, since the first NUL can precede the end of the supplied bound.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_csum_diff(
+unsafe extern "C" fn bpftime_csum_diff(
     from: *const u8,
     from_size: i32,
     to: *const u8,
@@ -451,8 +379,7 @@ pub unsafe extern "C" fn bpftime_csum_diff(
         words(from, from_size).map(|v| !v).chain(words(to, to_size)),
     )
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
+unsafe extern "C" fn bpftime_strncmp(a: *const u8, size: u64, b: *const u8) -> i64 {
     return_if!(a.is_null() || b.is_null(), -sys::EINVAL);
     algorithms::strncmp(size as usize, |i| (*a.add(i), *b.add(i)))
 }
@@ -491,7 +418,7 @@ unsafe fn probe_window(window: *mut ProbeWindow, dst: usize, src: usize, size: u
         let end = behind + size;
         let local = [[base, behind], [dst, size], [base + end, buf.len() - end]];
         let remote = [src - behind, buf.len()];
-        let got = transfer((local_identity() >> 32) as i32, &local, remote, false);
+        let got = transfer(local_pid(), &local, remote, false);
         if got >= end {
             copy_nonoverlapping(dst as *const u8, (base + behind) as *mut u8, size);
         }
@@ -578,47 +505,70 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         len > 96 || !len.is_multiple_of(8) || !valid_buffer(data, len),
         -sys::EINVAL
     );
-    let args = (0..len / 8).map(|i| (data as *const u64).add(i as usize).read_unaligned());
-    let bytes = (0..limit).map(|i| *((fmt + i) as *const u8));
-    let (out, cap) = if trace {
-        (buf.as_mut_ptr(), buf.len())
-    } else {
-        (dst as *mut u8, (size as usize).saturating_sub(1))
+    // Finish reading all inputs before touching a possibly overlapping destination.
+    // Only oversized, non-aliasing output needs a second pass.
+    let cap = (size as usize).saturating_sub(1);
+    let overlaps = |p: u64, n: u64| {
+        n != 0 && size != 0 && p < dst.saturating_add(size) && dst < p.saturating_add(n)
     };
-    let mut used = 0usize;
-    let emit = |b, n: usize| {
-        if used < cap {
-            out.add(used).write_bytes(b, n.min(cap - used));
-        }
-        used = used.saturating_add(n);
-    };
-    let string = |arg: u64, buf: &mut [u8]| {
-        // Trace arguments are local even during remote sample replay.
-        let p = buf.as_mut_ptr() as usize;
-        let n = if trace {
-            probe_string(p, buf.len(), arg as usize, true, false)
-        } else {
-            bpf_probe_read_str(p, buf.len(), arg, 0, 0)
+    let mut out = buf.as_mut_ptr();
+    let mut available = buf.len();
+    loop {
+        let mut used = 0usize;
+        let mut alias = overlaps(data, len);
+        let mut end = 0;
+        let bytes = (0..limit).map(|i| {
+            end = i + 1;
+            *((fmt + i) as *const u8)
+        });
+        let args = (0..len / 8).map(|i| (data as *const u64).add(i as usize).read_unaligned());
+        let string = |arg: u64, buf: &mut [u8]| {
+            let p = buf.as_mut_ptr() as usize;
+            let n = if trace {
+                probe_string(p, buf.len(), arg as usize, true, false)
+            } else {
+                bpf_probe_read_str(p, buf.len(), arg, 0, 0)
+            };
+            alias |= n > 0 && overlaps(arg, n as u64);
+            (n - 1).max(0) as usize
         };
-        (n - 1).max(0) as usize
-    };
-    if let Err(e) = helpers::render(bytes, args, trace, string, emit) {
-        return e;
+        if let Err(e) = helpers::render(bytes, args, trace, string, |b, n| {
+            if used < available {
+                out.add(used).write_bytes(b, n.min(available - used));
+            }
+            used = used.saturating_add(n);
+        }) {
+            return e;
+        }
+        if trace {
+            return_if!(used > logger::MAX, -sys::ENOSPC);
+            bpftime_log_emit(-1, buf.as_ptr(), used);
+            return used as i64;
+        }
+        if size != 0 {
+            let dst = dst as *mut u8;
+            if out != dst {
+                if used.min(cap) > available {
+                    return_if!(alias || overlaps(fmt, end), -EINVAL);
+                    out = dst;
+                    available = cap;
+                    continue;
+                }
+                copy_nonoverlapping(out, dst, used.min(cap));
+            }
+            dst.add(used.min(cap)).write(0);
+        }
+        return used as i64 + 1;
     }
-    if trace {
-        let msg = some_or_return!(buf.get(..used), -sys::ENOSPC);
-        bpftime_log_emit(-1, msg.as_ptr(), msg.len());
-    } else if size != 0 {
-        out.add(used.min(cap)).write(0);
-    }
-    used as i64 + i64::from(!trace)
 }
 export!(unsafe fn bpftime_trace_printk(fmt: u64, size: u64, a: u64, b: u64, c: u64) -> u64 =>
-    format_output(0, size, fmt, [a, b, c].as_ptr() as u64, 24, true).min(0) as u64);
-export!(unsafe fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 =>
-    format_output(0, size, fmt, data, len, true) as u64);
-export!(unsafe fn bpftime_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64) -> u64 =>
-    format_output(dst, size, fmt, data, len, false) as u64);
+    format_output(0, size, fmt, [a, b, c].as_ptr() as u64, 24, true) as u64);
+unsafe extern "C" fn bpftime_trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
+    format_output(0, size, fmt, data, len, true) as u64
+}
+unsafe extern "C" fn bpftime_snprintf(dst: u64, size: u64, fmt: u64, data: u64, len: u64) -> u64 {
+    format_output(dst, size, fmt, data, len, false) as u64
+}
 use algorithms::EFAULT;
 use helpers::valid_buffer;
 #[cfg(target_os = "linux")]
@@ -642,9 +592,10 @@ record!(HelperTls {
 extern "C" {
     fn getpid() -> i32;
 }
-export!(fn bpftime_seq_write(_: u64, _: u64, _: u64) -> u64 => -sys::EOPNOTSUPP as u64);
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_get_prandom_u32() -> u64 {
+extern "C" fn bpftime_seq_write(_: u64, _: u64, _: u64) -> u64 {
+    -sys::EOPNOTSUPP as u64
+}
+unsafe extern "C" fn bpftime_get_prandom_u32() -> u64 {
     let t = tls();
     let state = &raw mut (*t).random;
     let seed = if *state == 0 {
@@ -656,19 +607,11 @@ pub unsafe extern "C" fn bpftime_get_prandom_u32() -> u64 {
     *state = next;
     value as u64
 }
-export!(unsafe fn bpftime_ktime_get_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 =>
-    sample_clock(monotonic));
-#[no_mangle]
-pub unsafe extern "C" fn bpf_ktime_get_coarse_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    sample_clock(|| {
-        clock_or(6, || {
-            if cfg!(target_os = "linux") {
-                0
-            } else {
-                monotonic()
-            }
-        })
-    })
+unsafe extern "C" fn bpftime_ktime_get_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    sample_clock(monotonic)
+}
+unsafe extern "C" fn bpf_ktime_get_coarse_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    sample_clock(|| bpftime_rs_clock(6)) // MONOTONIC_COARSE on Linux, MONOTONIC on Darwin
 }
 unsafe fn sample() -> Option<&'static PerfSample> {
     (*tls()).sample.as_ref()
@@ -679,15 +622,11 @@ unsafe fn sample_clock(clock: impl FnOnce() -> u64) -> u64 {
         .filter(|&ns| ns != 0)
         .unwrap_or_else(clock)
 }
-#[no_mangle]
-pub extern "C" fn bpftime_ktime_get_tai_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    clock_or(11, || {
-        if cfg!(target_os = "linux") {
-            0
-        } else {
-            bpftime_rs_clock(0)
-        }
-    })
+extern "C" fn bpftime_ktime_get_tai_ns(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    bpftime_rs_clock(if cfg!(target_os = "linux") { 11 } else { 0 })
+}
+pub(crate) fn local_pid() -> i32 {
+    unsafe { (local_identity() >> 32) as i32 }
 }
 pub(crate) unsafe fn local_identity() -> u64 {
     let t = tls();
@@ -864,8 +803,7 @@ unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     0
 }
 export!(unsafe fn bpftime_probe_read(dst: usize, n: isize, src: usize, _: u64, _: u64) -> i64 => probe(dst, n as usize, src));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_probe_write_user(
+unsafe extern "C" fn bpftime_probe_write_user(
     dst: usize,
     src: usize,
     n: isize,
@@ -901,19 +839,15 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
     let exact = sample.is_none() && !sys::helpers::active();
     probe_string(dst, n, src as usize, exact, checked_read())
 }
-export!(unsafe fn bpftime_tail_call(ctx: u64, array: u64, index: u64) -> i64 =>
-    sys::tail::run(ctx, algorithms::map_fd(array), index as i32));
-unsafe fn callback(ip: bool) -> u64 {
-    let mut signal = false;
-    let value = callback_value(ip, &mut signal);
-    match sample() {
-        Some(s) if !signal && ip && s.func_ip != 0 => s.func_ip,
-        Some(s) if !signal && !ip && s.has_cookie => s.attach_cookie,
-        _ => value,
-    }
+unsafe extern "C" fn bpftime_tail_call(ctx: u64, array: u64, index: u64) -> i64 {
+    sys::tail::run(ctx, algorithms::map_fd(array), index as i32)
 }
-export!(unsafe fn bpftime_get_func_ip(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => callback(true));
-export!(unsafe fn bpftime_get_attach_cookie(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => callback(false));
+unsafe extern "C" fn bpftime_get_func_ip(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    callback(true)
+}
+unsafe extern "C" fn bpftime_get_attach_cookie(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    callback(false)
+}
 unsafe extern "C" fn set_retval(v: u64) -> u64 {
     override_value(0, v)
 }
@@ -923,15 +857,13 @@ pub unsafe extern "C" fn bpftime_get_stackid(_: u64, map: u64, flags: u64, _: u6
     let mut walk = core::mem::MaybeUninit::uninit();
     let n = walk_stack(walk.as_mut_ptr());
     return_if!(n < 0, n as i64);
-    let mut h = core::mem::MaybeUninit::uninit();
-    return_if!(!stack_map(algorithms::map_fd(map), h.as_mut_ptr()), -EINVAL);
+    let h = some_or_return!(stack_map(algorithms::map_fd(map)), -EINVAL);
     let skip = (flags as usize & 255).min(n as usize);
-    bpftime_rs_stacktrace_fill(
-        h.as_mut_ptr(),
+    stack_trace::fill(
+        &h,
         walk.assume_init_ref().frames.as_ptr().add(skip),
         n as usize - skip,
-        ((flags >> 10) & 1) as u8,
-        ((flags >> 9) & 1) as u8,
+        (((flags >> 10) & 1) as u8, ((flags >> 9) & 1) as u8),
     )
 }
 #[no_mangle]
@@ -969,8 +901,7 @@ pub unsafe extern "C" fn bpftime_get_stack(
 }
 
 // Six words as in example/xdp-counter/userspace_xdp.h, including metadata.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_xdp_adjust_head(p: *mut [u64; 6], delta: i32) -> i64 {
+unsafe extern "C" fn bpftime_xdp_adjust_head(p: *mut [u64; 6], delta: i32) -> i64 {
     let [data, end, _, _, lo, hi] = p.read_unaligned();
     let start = some_or_return!(helpers::head(data, end, lo, hi, delta), -EINVAL);
     if start < lo {
@@ -979,8 +910,7 @@ pub unsafe extern "C" fn bpftime_xdp_adjust_head(p: *mut [u64; 6], delta: i32) -
     p.cast::<u64>().write_unaligned(start.max(lo));
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -> i64 {
+unsafe extern "C" fn bpftime_xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -> i64 {
     let [data, end, _, _, lo, hi] = p.read_unaligned();
     let next = some_or_return!(helpers::tail(data, end, lo, hi, delta), -EINVAL);
     if delta > 0 {
@@ -1043,7 +973,7 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(get_prandom_u32, bpftime_get_prandom_u32),
         entry!(get_current_pid_tgid, bpftime_get_current_pid_tgid),
         #[cfg(target_os = "linux")]
-        entry!(get_current_cgroup_id, procfs::bpftime_get_current_cgroup_id),
+        entry!(get_current_cgroup_id, procfs::cgroup_id),
         entry!(get_ns_current_pid_tgid, bpftime_get_ns_current_pid_tgid),
         entry!(get_current_uid_gid, bpf_get_current_uid_gid),
         entry!(get_current_task, bpftime_get_current_task),
@@ -1070,16 +1000,13 @@ pub(crate) fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(get_func_ip, bpftime_get_func_ip),
     ];
     const MAPS: &[HelperEntry] = &[
-        entry!(map_lookup_elem, bpftime_map_lookup_elem_helper),
-        entry!(map_update_elem, bpftime_map_update_elem_helper),
-        entry!(map_delete_elem, bpftime_map_delete_elem_helper),
-        entry!(map_push_elem, bpftime_map_push_elem_helper),
-        entry!(map_pop_elem, bpftime_map_pop_elem_helper),
-        entry!(map_peek_elem, bpftime_map_peek_elem_helper),
-        entry!(
-            map_lookup_percpu_elem,
-            bpftime_map_lookup_percpu_elem_helper
-        ),
+        entry!(map_lookup_elem, map_lookup_elem),
+        entry!(map_update_elem, map_update_elem),
+        entry!(map_delete_elem, map_delete_elem),
+        entry!(map_push_elem, map_push_elem),
+        entry!(map_pop_elem, map_pop_elem),
+        entry!(map_peek_elem, map_peek_elem),
+        entry!(map_lookup_percpu_elem, map_lookup_percpu_elem),
     ];
     const UFUNC: &[HelperEntry] = &[
         entry!(1001, __ebpf_call_find_ufunc_id),
@@ -1199,8 +1126,7 @@ unsafe fn ringbuf_has_data(fd: i32) -> bool {
         r.gap(&ring, cons).is_some()
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ring_reserve(fd: i32, size: u64, err_out: *mut i32) -> *mut u8 {
+pub(crate) unsafe fn bpftime_ring_reserve(fd: i32, size: u64, err_out: *mut i32) -> *mut u8 {
     let r = ring_view(fd);
     return_if!(!err_out.is_aligned(), null_mut());
     let size = size as usize;
@@ -1310,45 +1236,40 @@ pub unsafe extern "C" fn bpftime_poll_from_ringbuf(
     }
     count
 }
-extern "C" {
-    #[cfg(target_os = "macos")]
-    fn __error() -> *const i32;
-}
 #[cold]
-unsafe fn host_errno() -> i32 {
-    #[cfg(target_os = "linux")]
-    return *procfs::__errno_location();
-    #[cfg(target_os = "macos")]
-    return *__error();
+fn host_errno() -> i32 {
+    unsafe { *sys::errno() }
 }
 #[inline]
 fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
     let rc =
         unsafe { bpftime_map_apply(algorithms::map_fd(map), op, k as _, v as _, flags, false) };
-    algorithms::map_result(rc, || unsafe { host_errno() })
+    algorithms::map_result(rc, host_errno)
 }
-#[no_mangle]
-pub extern "C" fn bpftime_map_lookup_elem_helper(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 {
+pub(crate) extern "C" fn map_lookup_elem(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 {
     unsafe {
         bpftime_map_lookup_elem_with_origin(algorithms::map_fd(m), k as *const u8, false) as u64
     }
 }
-#[no_mangle]
-pub extern "C" fn bpftime_map_lookup_percpu_elem_helper(
-    m: u64,
-    k: u64,
-    c: u64,
-    _: u64,
-    _: u64,
-) -> u64 {
+pub(crate) extern "C" fn map_lookup_percpu_elem(m: u64, k: u64, c: u64, _: u64, _: u64) -> u64 {
     let cpu = u32::try_from(c).unwrap_or(u32::MAX);
     unsafe { map_lookup_percpu(algorithms::map_fd(m), k as *const u8, cpu) as u64 }
 }
-export!(fn bpftime_map_update_elem_helper(m: u64, k: u64, v: u64, f: u64, _: u64) -> u64 => map_op(1, m, k, v, f));
-export!(fn bpftime_map_delete_elem_helper(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 => map_op(2, m, k, 0, 0));
-export!(fn bpftime_map_push_elem_helper(m: u64, v: u64, f: u64, _: u64, _: u64) -> u64 => map_op(5, m, v, v, f));
-export!(fn bpftime_map_pop_elem_helper(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 => map_op(7, m, v, v, 0));
-export!(fn bpftime_map_peek_elem_helper(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 => map_op(6, m, v, v, 0));
+pub(crate) extern "C" fn map_update_elem(m: u64, k: u64, v: u64, f: u64, _: u64) -> u64 {
+    map_op(1, m, k, v, f)
+}
+pub(crate) extern "C" fn map_delete_elem(m: u64, k: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(2, m, k, 0, 0)
+}
+extern "C" fn map_push_elem(m: u64, v: u64, f: u64, _: u64, _: u64) -> u64 {
+    map_op(5, m, v, v, f)
+}
+extern "C" fn map_pop_elem(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(7, m, v, v, 0)
+}
+extern "C" fn map_peek_elem(m: u64, v: u64, _: u64, _: u64, _: u64) -> u64 {
+    map_op(6, m, v, v, 0)
+}
 
 // The BPF helper exposes only success or -1, even for detailed runtime errors.
 fn perf_output_result(rc: i32) -> u64 {
@@ -1376,14 +1297,7 @@ pub unsafe extern "C" fn bpf_perf_event_output(_: u64, m: u64, _: u64, d: u64, s
     let event = (*slot).load(core::sync::atomic::Ordering::Acquire);
     perf_output_result(bpftime_perf_event_output(event, data, size))
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpf_ringbuf_output(
-    rb: u64,
-    data: u64,
-    size: u64,
-    flags: u64,
-    _: u64,
-) -> u64 {
+unsafe extern "C" fn bpf_ringbuf_output(rb: u64, data: u64, size: u64, flags: u64, _: u64) -> u64 {
     return_if!(
         flags & !3 != 0 || !valid_buffer(data, size),
         -sys::EINVAL as u64
@@ -1396,8 +1310,7 @@ pub unsafe extern "C" fn bpf_ringbuf_output(
     publish_record(buf.sub(HEADER).cast(), 0);
     0
 }
-#[no_mangle]
-pub extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64) -> u64 {
+extern "C" fn bpf_ringbuf_reserve(rb: u64, size: u64, _: u64, _: u64, _: u64) -> u64 {
     unsafe { bpftime_ringbuf_reserve(algorithms::map_fd(rb), size) as u64 }
 }
 // The verifier supplies a live reservation. Its last header word is the fd.
@@ -1410,10 +1323,13 @@ unsafe fn commit(data: u64, discard: i32) -> u64 {
     bpftime_ringbuf_submit(*((data - 4) as *const i32), data as *mut u8, discard);
     0
 }
-export!(unsafe fn bpf_ringbuf_submit(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => commit(data, 0));
-export!(unsafe fn bpf_ringbuf_discard(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 => commit(data, 1));
-#[no_mangle]
-pub extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64) -> u64 {
+unsafe extern "C" fn bpf_ringbuf_submit(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    commit(data, 0)
+}
+unsafe extern "C" fn bpf_ringbuf_discard(data: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    commit(data, 1)
+}
+extern "C" fn bpf_ringbuf_query(rb: u64, flags: u64, _: u64, _: u64, _: u64) -> u64 {
     unsafe { ring_query(algorithms::map_fd(rb), flags) }
 }
 
@@ -1429,7 +1345,7 @@ export!(unsafe fn bpftime_audit_async_insns(data: *const u8, count: usize) -> u8
 record!(ProgState {
     owner: *const u8, next: *const u8, name: Name, data: *mut u8, count: usize, vm: *mut c_void, native: Native,
     loaded: bool, signal_ready: bool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
-    exec_error_logged: AtomicU32, async_cache: AtomicU64, helpers: [u8; 1024],
+    exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64, helpers: [u8; 1024],
 });
 type Program = *mut ProgState;
 type Name = *const c_char;
@@ -1460,6 +1376,7 @@ pub unsafe extern "C" fn bpftime_rs_prog_init(p: Program, backend: Name) {
     p.cuda &= name.starts_with(b"cuda__");
     p.rocm &= name.ends_with(b"__rocm");
     p.fd = -1;
+    p.ticket = 0;
     if p.count != 0 {
         let code = core::slice::from_raw_parts_mut(p.data.cast(), p.count);
         audit::neutralize(code);
@@ -1624,7 +1541,12 @@ pub unsafe extern "C" fn bpftime_rs_load(p: Program, signal: bool, mut backend: 
     }
     0
 }
-export!(unsafe fn bpftime_rs_async_flags(p: *const ProgState, gen: u64) -> u8 => (*p).flags(gen, || chain_flags(&*p)));
+pub(crate) unsafe fn async_flags(p: *const ProgState) -> u8 {
+    return_if!(sample().is_some(), 0);
+    let gen = async_generation();
+    return_if!(gen == 0, 0);
+    (*p).flags(gen, || chain_flags(&*p))
+}
 fn current_link() -> *const c_void {
     platform::tls().entry.get().2
 }
@@ -1645,10 +1567,7 @@ pub unsafe extern "C" fn bpftime_rs_exec(
         return -sys::ENOTSUP as i32;
     }
     return_if!(out.is_null() || (*p).cuda || (*p).rocm, -EINVAL as i32);
-    let flags = match sys::tail::generation() {
-        0 => 0,
-        g => bpftime_rs_async_flags(p, g),
-    };
+    let flags = async_flags(p);
     // Tail calls inherit the link borrowed by the enclosing callback.
     let link = if link.is_null() { current_link() } else { link };
     let rc = crate::prog::execute(
@@ -1707,7 +1626,6 @@ unsafe fn perf_append<T>(
     sys::store64(head, slot.end);
     0
 }
-export!(fn bpftime_rs_uprobe_offset_valid(offset: u64) -> bool => shm::perf::uprobe_offset_valid(offset));
 record!(PerfMapping {
     offset: usize,
     len: usize
@@ -1841,7 +1759,7 @@ mod synthetic_tests {
     fn stub_reads_are_bounded_and_leave_errno_unchanged() {
         unsafe {
             let off = sys::task::tp_offset() as u32;
-            let err = procfs::__errno_location();
+            let err = sys::errno();
             let before = err.read();
             let mut buf = [0xab_u8; 129];
             let dst = buf.as_mut_ptr() as usize;
@@ -1907,13 +1825,11 @@ pub unsafe extern "C" fn bpftime_ufunc_resolve_from_info(f: Ufunc, resolve: Reso
     let Some(resolve) = resolve else { return -1 };
     ufunc::resolve(f, |name| resolve(name.as_ptr()))
 }
-#[no_mangle]
-pub unsafe extern "C" fn __ebpf_call_find_ufunc_id(name: Name) -> i64 {
+unsafe extern "C" fn __ebpf_call_find_ufunc_id(name: Name) -> i64 {
     return_if!(name.is_null(), -1);
     ufunc::find(|i| *name.add(i) as u8)
 }
-#[no_mangle]
-pub unsafe extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, args: u64) -> u64 {
+unsafe extern "C" fn __ebpf_call_ufunc_dispatcher(id: u64, args: u64) -> u64 {
     // Trusted BPF argument words and the registered five-register C ABI.
     ufunc::dispatch(
         id,
@@ -2275,8 +2191,7 @@ export!(unsafe fn bpftime_map_delete_elem(fd: i32, k: *const u8) -> i64 => bpfti
 unsafe extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     get(fd as i32, 1).map_or(u64::MAX, |_| fd as u64)
 }
-#[no_mangle]
-pub unsafe extern "C" fn map_val(map: u64) -> u64 {
+unsafe extern "C" fn map_val(map: u64) -> u64 {
     // Keep the large relocation scratch off the common stack frame.
     #[inline(never)]
     unsafe fn first<const N: usize>(fd: i32) -> u64 {
@@ -2349,25 +2264,10 @@ pub unsafe extern "C" fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
 fn handoff(guard: Option<ShmLockGuard<'_>>) -> bool {
     guard.map(core::mem::forget).is_some()
 }
-export!(unsafe fn bpftime_shm_lock_init(m: *const ShmLock) -> bool => (*m).init());
-export!(unsafe fn bpftime_shm_lock_destroy(m: *const ShmLock) => (*m).destroy());
-export!(unsafe fn bpftime_shm_lock_is_ready(m: *const ShmLock) -> bool => (*m).ready());
 export!(unsafe fn bpftime_shm_lock_acquire(m: *const ShmLock, blocking: bool) -> i32 =>
     (*m).acquire(blocking) .map(core::mem::forget) .err() .unwrap_or(0));
 export!(unsafe fn bpftime_shm_lock_try_acquire(m: *const ShmLock) -> bool => handoff((*m).take(false)));
-export!(unsafe fn bpftime_shm_lock_try_acquire_bounded(m: *const ShmLock, n: u32) -> bool => handoff((*m).try_lock_bounded(n)));
 export!(unsafe fn bpftime_shm_lock_release(m: *const ShmLock) => (*m).release());
-unsafe fn locks<'a>(p: *const ShmLock, n: i32) -> &'a [ShmLock] {
-    if p.is_null() || n <= 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(p, n as usize)
-    }
-}
-export!(unsafe fn bpftime_shm_lock_try_lease_slot(p: *const ShmLock, n: i32, cpu: i32) -> i32 =>
-    lock::try_lease_slot(locks(p, n), cpu));
-export!(unsafe fn bpftime_shm_lock_release_slot(p: *const ShmLock, n: i32, slot: i32) =>
-    lock::release_slot(locks(p, n), slot, |m| m.release()));
 export!(fn bpftime_shm_lock_trylock_skips() -> u64 => lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed));
 record!(AsyncRule {
     is_index: bool,
@@ -2384,6 +2284,7 @@ record!(AsyncFrame {
     tail_call_depth: u8,
     has_cookie: u8,
     target_prog_fd: i32,
+    target_ticket: u64,
     pid: i32,
     tid: i32,
     ctx_len: u32,
@@ -2397,6 +2298,7 @@ record!(AsyncFrame {
     ctx_buf: [u8; 320],
 });
 unsafe extern "C" fn after_fork() {
+    owner::after_fork();
     sys::task::after_fork();
     if let Some(k) = kernel() {
         (k.after_fork)();
@@ -2459,6 +2361,8 @@ unsafe extern "C" fn startup() {
     extern "C" {
         fn pthread_atfork(a: usize, b: usize, c: unsafe extern "C" fn()) -> i32;
     }
+    #[cfg(target_os = "linux")]
+    sys::helpers::init_vdso();
     defaults();
     sys::task::init();
     FORK_STATUS = pthread_atfork(0, 0, after_fork);

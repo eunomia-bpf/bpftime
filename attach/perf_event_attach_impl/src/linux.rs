@@ -6,7 +6,7 @@ use crate::raw;
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
-    ptr::{null, null_mut},
+    ptr::null,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
 use os::*;
@@ -27,9 +27,8 @@ extern "C" {
     fn bpftime_perf_data(fd: i32) -> *const PerfData;
     fn bpftime_pid_slots(server: bool) -> *const core::sync::atomic::AtomicI32;
     fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32;
-    fn bpftime_program(ctx: Ptr, fd: i32) -> Ptr;
+    fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize);
     fn bpftime_tls_state() -> *mut HelperTls;
-    fn bpftime_rs_exec(p: Ptr, d: Ptr, n: usize, out: &mut u64, signal: bool, link: Ptr) -> i32;
     fn bpftime_async_ring() -> *mut AsyncRing;
     fn bpftime_async_slot(i: i32) -> *mut AsyncSlot;
     fn bpftime_async_stack(i: i32) -> Ptr;
@@ -66,14 +65,6 @@ unsafe extern "C" fn bpftime_perf_event_ticks(p: *const c_char, out: &mut u64) -
     let n = (!p.is_null()).then(|| CStr::from_ptr(p).to_bytes());
     n.and_then(ticks).map(|v| *out = v).is_some()
 }
-unsafe fn program(ctx: Ptr, fd: i32) -> Ptr {
-    let p = bpftime_program(ctx, fd);
-    if !p.is_null() {
-        return p;
-    }
-    bpftime_ctx_run(ctx, 2, -1);
-    bpftime_program(ctx, fd)
-}
 fn comm_ptr(name: &[c_char; 16]) -> *const c_char {
     let p = name.as_ptr();
     if name[0] == 0 {
@@ -82,14 +73,14 @@ fn comm_ptr(name: &[c_char; 16]) -> *const c_char {
         p
     }
 }
-unsafe fn exec(p: Ptr, sample: &PerfSample, data: Ptr, len: usize) {
+unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, len: usize) {
     let tls = bpftime_tls_state();
     if tls.is_null() {
         return;
     }
     let slot = &raw mut (*tls).sample;
     let old = slot.replace(sample);
-    bpftime_rs_exec(p, data, len, &mut 0, false, null_mut());
+    bpftime_exec_sample(ctx, fd, ticket, data, len);
     slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
@@ -116,9 +107,8 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
                 ring.dead_skipped.fetch_add(1, Relaxed);
             } else {
                 s.executing.store(1, Relaxed);
-                let p = program(ctx, s.target_prog_fd);
                 let n = s.ctx_len as usize;
-                if !p.is_null() && n > 0 && n <= s.ctx_buf.len() {
+                if s.target_ticket != 0 && n > 0 && n <= s.ctx_buf.len() {
                     let mut data = s.ctx_buf;
                     let depth = &raw mut (*tls).depth;
                     let prev = depth.replace(s.tail_call_depth.into());
@@ -144,7 +134,14 @@ unsafe fn drain_async(ctx: Ptr, cursor: &mut u32) -> usize {
                         attach_cookie: s.attach_cookie,
                         func_ip: s.func_ip,
                     };
-                    exec(p, &sample, data.as_mut_ptr(), n);
+                    exec(
+                        ctx,
+                        s.target_prog_fd,
+                        s.target_ticket,
+                        &sample,
+                        data.as_mut_ptr(),
+                        n,
+                    );
                     depth.write(prev);
                     bpftime_vcpu_override_leave(old, leased);
                 }
