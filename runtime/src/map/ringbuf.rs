@@ -47,7 +47,7 @@ pub struct Claims {
 #[repr(C)]
 pub struct Claim {
     pub owner: AtomicU64,
-    start: AtomicU64,
+    pub start: AtomicU64,
     end: AtomicU64,
 }
 impl Claim {
@@ -72,8 +72,12 @@ impl Claims {
     fn confirm(&self) -> u64 {
         let cursor = self.cursor.load(Acquire);
         let last = &self.slots[cursor as usize % SLOTS];
-        if last.owner.load(Acquire) != 0 {
-            last.end.fetch_max(position(cursor), AcqRel);
+        if last.end.load(Acquire) < position(cursor) {
+            // Give the winner a chance to finish its store before helping.
+            core::hint::spin_loop();
+            if last.end.load(Acquire) < position(cursor) {
+                last.end.fetch_max(position(cursor), AcqRel);
+            }
         }
         cursor
     }
@@ -90,7 +94,8 @@ impl Claims {
         let n = record_size(size)?;
         let vacancy = || {
             (0..SLOTS).find_map(|i| {
-                let index = ((owner as usize >> 1) + i) % SLOTS;
+                // Spread consecutive thread IDs across cache lines.
+                let index = ((owner as usize >> 1) % SLOTS * 3 + i) % SLOTS;
                 let c = &self.slots[index];
                 (c.owner.load(Relaxed) == 0
                     && c.owner.compare_exchange(0, owner, AcqRel, Relaxed).is_ok())
@@ -116,7 +121,7 @@ impl Claims {
             .ok_or(-EBUSY)?;
         loop {
             let cons = tail.load(Acquire);
-            let cursor = self.confirm();
+            let cursor = self.cursor.load(Acquire);
             let pos = position(cursor);
             let slot = match ring.reserve(pos, cons, n, Wrap::Pad) {
                 Ok(slot) if slot.end <= u64::MAX >> SHIFT => slot,
@@ -126,18 +131,24 @@ impl Claims {
                 }
             };
             claim.start.store(pos, Relaxed);
+            if self.confirm() != cursor {
+                core::hint::spin_loop();
+                continue;
+            }
             let next = (slot.end << SHIFT) | index as u64;
             if self
                 .cursor
                 .compare_exchange_weak(cursor, next, AcqRel, Acquire)
                 .is_ok()
             {
+                // Helpers need an RMW only if we stop between the CAS and this store.
+                claim.end.store(slot.end, Release);
                 return Ok((slot, claim));
             }
         }
     }
     pub fn gap(&self, pos: u64) -> Option<(u64, &Claim)> {
-        return_if!(position(self.confirm()) <= pos, None);
+        self.confirm();
         self.slots.iter().find_map(|c| {
             let end = c.end.load(Acquire);
             let owner = c.owner.load(Acquire);
