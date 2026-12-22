@@ -19,3 +19,17 @@ add_custom_command(
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   DEPENDS ${rust_workspace} Cargo.toml src/aot.rs src/elf.rs src/lib.rs src/patch.rs src/ubpf.rs
   VERBATIM)
+
+if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(flags "-C linker=${CMAKE_C_COMPILER} -C link-arg=$<TARGET_FILE:bpftime_ubpf_vm>")
+  string(APPEND flags " -C link-arg=-Wl,--wrap=ubpf_create,--wrap=ubpf_destroy")
+  if(CMAKE_SYSROOT)
+    string(APPEND flags " -C link-arg=--sysroot=${CMAKE_SYSROOT}")
+  endif()
+  set(cmd ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS "RUSTFLAGS=${flags}"
+      ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_vm --release --lib --features native-tests
+      --target-dir ${CMAKE_CURRENT_BINARY_DIR}/rust-target)
+  add_custom_target(bpftime_ubpf_tests ALL COMMAND ${cmd} --no-run DEPENDS ubpf VERBATIM)
+  # Backend counts and stderr belong to the whole process.
+  add_test(NAME bpftime_ubpf_tests COMMAND ${cmd} -- --test-threads=1)
+endif()

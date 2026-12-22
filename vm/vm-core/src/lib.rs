@@ -284,3 +284,199 @@ ubpf_only!(
     -1,
     ubpf_set_pointer_secret(secret)
 );
+
+#[cfg(all(test, feature = "native-tests"))]
+mod tests {
+    extern crate std;
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::io::{self, Read};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    static CREATED: AtomicUsize = AtomicUsize::new(0);
+    static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" {
+        fn __real_ubpf_create() -> Ptr;
+        fn __real_ubpf_destroy(vm: Ptr);
+        fn dup2(old: i32, new: i32) -> i32;
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __wrap_ubpf_create() -> Ptr {
+        let vm = __real_ubpf_create();
+        if !vm.is_null() {
+            CREATED.fetch_add(1, Relaxed);
+        }
+        vm
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __wrap_ubpf_destroy(vm: Ptr) {
+        DESTROYED.fetch_add(1, Relaxed);
+        __real_ubpf_destroy(vm);
+    }
+
+    fn with_vm(run: impl FnOnce(*mut Vm)) {
+        unsafe {
+            let vm = ebpf_create(c"ubpf".as_ptr());
+            assert!(!vm.is_null());
+            assert_eq!(CREATED.swap(0, Relaxed), 1);
+            run(vm);
+            ebpf_destroy(vm);
+            assert_eq!(DESTROYED.swap(0, Relaxed), 1);
+        }
+    }
+
+    const EXIT: [u8; 8] = [0x95, 0, 0, 0, 0, 0, 0, 0];
+    fn insn(op: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+        let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
+        let mut bytes = [op, src << shift, 0, 0, 0, 0, 0, 0];
+        bytes[2..4].copy_from_slice(&off.to_ne_bytes());
+        bytes[4..].copy_from_slice(&imm.to_ne_bytes());
+        bytes
+    }
+
+    unsafe fn load(vm: *mut Vm, code: &[[u8; 8]], err: Error) -> i32 {
+        ebpf_load(vm, code.as_ptr().cast(), size_of_val(code) as u32, err)
+    }
+
+    unsafe fn check_interpreter(vm: *mut Vm) {
+        let mut result = 0;
+        assert_eq!(ebpf_exec(vm, null_mut(), 0, &mut result), 0);
+        assert_eq!(result, 42);
+    }
+
+    unsafe fn check_jit(vm: *mut Vm, expected: u64, error: Error) {
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            let jit = ebpf_compile(vm, error);
+            assert_eq!(jit.map(|run| run(null_mut(), 0)), Some(expected));
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn jit_buffer() {
+        // One MOV fits the default 64 KiB image. 16,000 force it to grow.
+        for range in [7..8, 0..16_000] {
+            let expected = range.end - 1;
+            let mut code: std::vec::Vec<_> = range.map(|n| insn(0xb7, 0, 0, n)).collect();
+            code.push(EXIT);
+            with_vm(|vm| unsafe {
+                assert_eq!(load(vm, &code, null_mut()), 0);
+                check_jit(vm, expected as u64, null_mut());
+            });
+        }
+    }
+
+    #[test]
+    fn lifetime() {
+        with_vm(|_| {});
+        with_vm(|vm| unsafe {
+            let mut error = null_mut();
+            assert!(load(vm, &[insn(0xff, 0, 0, 0)], &mut error) < 0);
+            free(error.cast());
+        });
+        let loaded = |vm| unsafe {
+            let mut error = null_mut();
+            assert_eq!(load(vm, &[insn(0xb7, 0, 0, 42), EXIT], &mut error), 0);
+            check_interpreter(vm);
+        };
+        with_vm(loaded);
+        with_vm(|vm| unsafe {
+            loaded(vm);
+            ebpf_unload_code(vm);
+        });
+        with_vm(|vm| unsafe {
+            loaded(vm);
+            check_jit(vm, 42, &mut null_mut());
+        });
+    }
+
+    #[test]
+    fn instruction_limit_is_silent() -> io::Result<()> {
+        // JA jumps by offset, JA32 by immediate.
+        for jump in [insn(0x05, 0, -2, 0), insn(0x06, 0, 0, -2)] {
+            let (mut reader, writer) = io::pipe()?;
+            let saved = io::stderr().as_fd().try_clone_to_owned()?;
+            unsafe {
+                assert_eq!(dup2(writer.as_raw_fd(), 2), 2);
+                let outcome = std::panic::catch_unwind(|| {
+                    with_vm(|vm| {
+                        assert_eq!(load(vm, &[insn(0x07, 0, 0, 1), jump, EXIT], null_mut()), 0);
+                        assert_ne!(ebpf_exec(vm, null_mut(), 0, &mut 0), 0);
+                    })
+                });
+                assert_eq!(dup2(saved.as_raw_fd(), 2), 2);
+                if let Err(err) = outcome {
+                    std::panic::resume_unwind(err)
+                }
+            }
+            drop(writer);
+            assert_eq!(reader.read(&mut [0])?, 0);
+        }
+        Ok(())
+    }
+
+    extern "C" fn helper(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        99
+    }
+
+    unsafe fn register_helper(vm: *mut Vm, id: u32) {
+        assert_eq!(ebpf_register(vm, id, c"helper".as_ptr(), helper as Ptr), 0);
+    }
+
+    #[test]
+    fn local_calls() {
+        let call = |src, imm| insn(0x85, src, 0, imm);
+        // PC 0 -> 4 -> 2, even when helper 3 overlaps the first offset.
+        let local = [
+            call(1, 3),
+            EXIT,
+            insn(0xb7, 0, 0, 40),
+            EXIT,
+            call(1, -3),
+            insn(0x07, 0, 0, 2),
+            EXIT,
+        ];
+        for register in [false, true] {
+            with_vm(|vm| unsafe {
+                if register {
+                    register_helper(vm, 3);
+                }
+                assert_eq!(load(vm, &local, null_mut()), 0);
+                check_interpreter(vm);
+                check_jit(vm, 42, null_mut());
+            });
+        }
+        for src in [1, 2] {
+            with_vm(|vm| unsafe {
+                assert!(load(vm, &[call(src, 99), EXIT], null_mut()) < 0);
+            });
+        }
+    }
+
+    #[test]
+    fn retry_preserves_bytecode_and_diagnostics() {
+        let (mut first, mut second) = (null_mut(), null_mut());
+        with_vm(|vm| unsafe {
+            let mut code = [insn(0x85, 0, 0, 64), EXIT];
+            let bytes = code.as_mut_ptr().cast();
+            let len = size_of_val(&code) as u32;
+            assert!(ebpf_load(vm, bytes, len, &mut first) < 0 && !first.is_null());
+            assert!(ebpf_load(vm, null(), 0, &mut second) < 0 && !second.is_null());
+            register_helper(vm, 64);
+            assert_eq!(ebpf_load(vm, bytes, len, null_mut()), 0);
+            assert_eq!(code[0], insn(0x85, 0, 0, 64));
+        });
+        unsafe {
+            assert_eq!(
+                CStr::from_ptr(first),
+                c"call to nonexistent function 64 at PC 0"
+            );
+            assert_eq!(CStr::from_ptr(second), c"Null bytecode");
+            free(first.cast());
+            free(second.cast());
+        }
+    }
+}
