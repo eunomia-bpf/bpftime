@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use os::{
-    mmap, mprotect, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE,
-};
+use os::{mmap, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE};
+
+#[cfg(test)]
+use faults::mprotect;
+#[cfg(not(test))]
+use os::mprotect;
+#[cfg(test)]
+mod faults;
 
 #[derive(Clone, Copy)]
 pub struct Instruction {

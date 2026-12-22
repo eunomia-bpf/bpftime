@@ -38,13 +38,7 @@ cmake -S . -B "$build_dir" -G "Unix Makefiles" \
     -DBPFTIME_BUILD_WITH_LIBBPF=OFF
 
 cmake --build "$build_dir" \
-    --target bpftime_trap_uprobe_attach_tests bpftime_trap_late_host \
+    --target bpftime_trap_uprobe_attach_tests \
     -j"$(nproc)"
 
-trap_tests="$build_dir/attach/trap_uprobe_attach_impl/bpftime_trap_uprobe_attach_tests"
-late_host="$build_dir/attach/trap_uprobe_attach_impl/bpftime_trap_late_host"
-late_module="$build_dir/attach/trap_uprobe_attach_impl/libbpftime_trap_late_module.so"
-
-"$trap_tests" "Trap backend: concurrent three-phase patch*"
-"$trap_tests" "Trap backend: handler signal-safety*,Trap backend: new threads*"
-"$late_host" "$late_module"
+ctest --test-dir "$build_dir" --no-tests=error --output-on-failure -R '^bpftime_trap_'

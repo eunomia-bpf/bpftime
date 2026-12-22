@@ -137,11 +137,12 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `../base_attach_impl/uprobe_attach_types.hpp` | Shared attach type ids and callback signatures |
 | `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
-| `test/` | Catch2 tests; `bpftime_trap_uprobe_attach_tests` |
+| `src/probes.rs`, `src/patch/faults.rs` | Workspace tests for probe dispatch and patch failures |
+| `tests/` | Rust integration tests for the inline manager and late injection |
 
 The tests run natively and under `qemu-user` for riscv64; see
 `cmake/riscv64-toolchain.cmake`.
-`bpftime_trap_late_host` loads `libbpftime_trap_late_module.so` after creating
+The Rust late-injection test loads `libbpftime_trap_late_module.so` after creating
 its worker threads. The module counts handler-reachable allocation, mutex and
 dynamic-TLS calls. CTest registers it as `bpftime_trap_late_injection`.
 

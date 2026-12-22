@@ -267,70 +267,31 @@ extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_v
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
+mod probes;
+#[cfg(test)]
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn busy_detach_keeps_probe_active() {
     let _registry = REGISTRY.lock().unwrap();
-    #[inline(never)]
-    extern "C" fn target(value: usize) -> usize {
-        let identity =
-            core::hint::black_box(core::convert::identity::<usize> as fn(usize) -> usize);
-        identity(value) + 1
-    }
-
-    static HITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    extern "C" fn callback() {
-        HITS.fetch_add(1, Relaxed);
-    }
-
-    // Count dispatches for this probe while preserving the normal test callback.
-    #[export_name = "busy_detach_test_invoke"]
-    unsafe extern "C" fn invoke(
-        cb: *mut c_void,
-        regs: *const arch::Regs,
-        ip: usize,
-        set_ret: Option<unsafe extern "C" fn(u64, u64)>,
-        _use_result: bool,
-    ) -> i32 {
-        extern "C" {
-            fn bpftime_trap_invoke(
-                cb: *mut c_void,
-                regs: *const arch::Regs,
-                ip: usize,
-                set_ret: Option<unsafe extern "C" fn(u64, u64)>,
-            ) -> i32;
-        }
-        if cb == callback as *mut c_void {
-            callback();
-            return 0;
-        }
-        bpftime_trap_invoke(cb, regs, ip, set_ret)
-    }
-
+    use probes::{add_one, arm, count, detach, HITS};
+    let addr = add_one as *const () as usize;
+    HITS.store(0, Relaxed);
+    arm(addr, ENTRY, count);
+    let s = sites().find(|s| s.code.addr == addr).unwrap();
+    let entry = entries(s).next().unwrap();
     unsafe {
-        let addr = target as *const () as usize;
-        let owner = addr;
-        let id = 42;
-        const UPROBE: i32 = 6;
-        assert_eq!(
-            bpftime_trap_attach(owner, id, addr, UPROBE, callback as *mut c_void),
-            id
-        );
-        let s = sites().find(|s| s.code.addr == addr).unwrap();
-        let entry = entries(s).find(|e| e.owner == owner && e.id == id).unwrap();
         // Keep one invocation in flight until the detach exhausts its wait budget.
         entry.active.fetch_add(1, SeqCst);
         let mut removed = false;
-        let rc = bpftime_trap_detach(owner, addr, id, &mut removed);
+        let rc = bpftime_trap_detach(addr, addr, ENTRY, &mut removed);
         entry.active.fetch_sub(1, SeqCst);
         assert_eq!(rc, -os::EBUSY);
         assert!(!removed);
         assert!(entry.enabled.load(SeqCst));
         assert!(s.code.armed.load(SeqCst));
-        assert_eq!(target(7), 8);
-        assert_eq!(bpftime_trap_detach(owner, addr, id, &mut removed), 0);
-        assert!(removed);
+        assert_eq!(add_one(7), 8);
+        detach(addr, ENTRY);
         assert_eq!(HITS.load(Relaxed), 1);
     }
 }
@@ -422,7 +383,6 @@ unsafe extern "C" fn bpftime_trap_detach(
 }
 
 extern "C" {
-    #[cfg_attr(test, link_name = "busy_detach_test_invoke")]
     fn bpftime_trap_invoke(
         callback: *mut c_void,
         regs: *const arch::Regs,
@@ -452,36 +412,45 @@ mod tests {
         regs: *const arch::Regs,
         _: usize,
         replace: Option<unsafe extern "C" fn(u64, u64)>,
+        _: bool,
     ) -> i32 {
-        if core::ptr::eq(tag, core::ptr::from_ref(&IN_CALLBACK).cast()) {
-            IN_CALLBACK.store(true, SeqCst);
-            // Stay in the handler until detach has disabled both callbacks.
-            for _ in 0..1_000_000 {
-                if sites()
-                    .filter(|s| s.code.addr == add_two as *const () as usize)
-                    .flat_map(entries)
-                    .filter(|e| e.owner == 2)
-                    .all(|e| !e.enabled.load(SeqCst))
-                {
-                    break;
-                }
-                os::yield_now();
-            }
-            for _ in 0..64 {
-                os::yield_now();
-            }
-            IN_CALLBACK.store(false, SeqCst);
-            return 0;
-        }
         if let Some(set) = replace {
-            set(0, 123)
+            set(0, 123);
         }
-        let valid = if tag as usize == RETURN as usize {
-            arch::retval(&*regs) == 42
-        } else {
-            arch::arg(&*regs, 0) == Some(41) && add_one(1) == 2
-        };
-        if valid {
+        let callback: probes::Callback = core::mem::transmute(tag);
+        callback(&*regs)
+    }
+
+    fn wait_for_detach(_: &arch::Regs) -> i32 {
+        IN_CALLBACK.store(true, SeqCst);
+        // Stay in the handler until detach has disabled both callbacks.
+        for _ in 0..1_000_000 {
+            if sites()
+                .filter(|s| s.code.addr == add_two as *const () as usize)
+                .flat_map(entries)
+                .filter(|e| e.owner == 2)
+                .all(|e| !e.enabled.load(SeqCst))
+            {
+                break;
+            }
+            os::yield_now();
+        }
+        for _ in 0..64 {
+            os::yield_now();
+        }
+        IN_CALLBACK.store(false, SeqCst);
+        0
+    }
+
+    fn entered(regs: &arch::Regs) -> i32 {
+        if arch::arg(regs, 0) == Some(41) && unsafe { add_one(1) } == 2 {
+            HITS.fetch_add(1, Relaxed);
+        }
+        0
+    }
+
+    fn returned(regs: &arch::Regs) -> i32 {
+        if arch::retval(regs) == 42 {
             HITS.fetch_add(1, Relaxed);
         }
         0
@@ -492,32 +461,31 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         core::arch::naked_asm!("mov rax, rdi", "inc rax", "ret");
         #[cfg(target_arch = "riscv64")]
-        core::arch::naked_asm!(".balign 4", "c.nop", ".option norvc", "addi a0,a0,1", "ret");
+        core::arch::naked_asm!(
+            ".option push; .option rvc; .balign 4; c.nop",
+            ".option norvc; addi a0,a0,1; ret; .option pop"
+        );
         #[cfg(target_arch = "aarch64")]
         core::arch::naked_asm!("add x0,x0,1", "ret");
     }
 
-    #[unsafe(naked)]
-    unsafe extern "C" fn add_two(_: u64) -> u64 {
-        #[cfg(target_arch = "x86_64")]
-        core::arch::naked_asm!("mov rax, rdi", "add rax, 2", "ret");
-        #[cfg(target_arch = "riscv64")]
-        core::arch::naked_asm!(".balign 4", ".option norvc", "addi a0,a0,2", "ret");
-        #[cfg(target_arch = "aarch64")]
-        core::arch::naked_asm!("add x0,x0,2", "ret");
+    #[inline(never)]
+    extern "C" fn add_two(x: u64) -> u64 {
+        probes::common::probe_point();
+        x + 2
     }
 
     #[test]
     fn detach_drains_active_callback_and_preserves_other_owner() {
         let _registry = REGISTRY.lock().unwrap();
         let addr = add_two as *const () as usize;
-        let tag = core::ptr::from_ref(&IN_CALLBACK).cast_mut().cast();
+        let tag = wait_for_detach as Ptr;
         let attach = |owner, id, cb| unsafe { bpftime_trap_attach(owner, id, addr, ENTRY, cb) };
         assert_eq!(attach(2, 1, tag), 1);
         assert_eq!(attach(2, 2, tag), 2);
-        assert_eq!(attach(3, 1, ENTRY as usize as *mut _), 1);
+        assert_eq!(attach(3, 1, entered as Ptr), 1);
         let site = sites().find(|s| s.code.addr == addr).unwrap();
-        let caller = std::thread::spawn(|| unsafe { add_two(40) });
+        let caller = std::thread::spawn(|| add_two(40));
         while !IN_CALLBACK.load(SeqCst) && !caller.is_finished() {
             std::thread::yield_now();
         }
@@ -549,8 +517,16 @@ mod tests {
             assert_eq!(unsafe { *(probe as *const u8) } & 3, 3);
             probe
         };
-        let attach =
-            |kind| unsafe { bpftime_trap_attach(1, kind, addr, kind, kind as usize as *mut _) };
+        #[cfg(target_arch = "riscv64")]
+        let before = SPLITS.load(Relaxed);
+        let attach = |kind| {
+            let cb = if kind == RETURN {
+                returned as Ptr
+            } else {
+                entered as Ptr
+            };
+            unsafe { bpftime_trap_attach(1, kind, addr, kind, cb) }
+        };
         let detach = || unsafe { bpftime_trap_detach(1, addr, 0, &mut false) };
         assert_eq!(attach(ENTRY), ENTRY);
         let writer = Writer::try_lock().unwrap();
@@ -564,13 +540,9 @@ mod tests {
         drop(writer);
         assert_eq!(attach(RETURN), RETURN);
         assert_eq!(attach(OVERRIDE), -os::EEXIST);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    for _ in 0..100 {
-                        assert_eq!(unsafe { add_one(41) }, 42)
-                    }
-                });
+        probes::workers(4, |_| {
+            for _ in 0..100 {
+                assert_eq!(unsafe { add_one(41) }, 42);
             }
         });
         assert_eq!(HITS.load(Relaxed), 800);
@@ -581,6 +553,6 @@ mod tests {
         assert_eq!(unsafe { add_one(41) }, 42);
         assert_eq!(HITS.load(Relaxed), 801);
         #[cfg(target_arch = "riscv64")]
-        assert_eq!(SPLITS.load(Relaxed), 4);
+        assert_eq!(SPLITS.load(Relaxed), before + 4);
     }
 }
