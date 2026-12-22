@@ -20,11 +20,12 @@ const FS_BASE: usize = 21;
 struct Iovec(usize, usize);
 type Callback = unsafe extern "C" fn(Handle) -> i32;
 type Handler = unsafe extern "C" fn(Handle, u32, Handle);
-extern "C" {
+unsafe extern "C" {
     fn __errno_location() -> *mut i32;
     fn __real_ptrace(req: i32, ...) -> i64;
-    fn getpagesize() -> i32;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+    safe fn getpagesize() -> i32;
+    safe fn gnu_dev_makedev(major: u32, minor: u32) -> u64;
+    safe fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
     fn access(path: Text, mode: i32) -> i32;
     fn getenv(name: Text) -> Text;
     fn process_vm_writev(
@@ -56,28 +57,37 @@ fn check(ok: bool, msg: &'static str) -> Result<()> {
 unsafe fn pt(req: i32, pid: i32, addr: usize, data: usize) -> i64 {
     __real_ptrace(req, pid, addr as Handle, data as Handle)
 }
-unsafe fn regs(pid: i32) -> Option<Regs> {
+fn regs(pid: i32) -> Option<Regs> {
     let mut r = [0; 27]; // PTRACE_GETREGS
-    (pt(12, pid, 0, r.as_mut_ptr() as usize) == 0).then_some(r)
+    (unsafe { pt(12, pid, 0, r.as_mut_ptr() as usize) } == 0).then_some(r)
 }
-unsafe fn peek(pid: i32, addr: usize) -> Option<usize> {
-    *__errno_location() = 0;
-    let v = pt(2, pid, addr, 0); // PTRACE_PEEKDATA can legitimately return -1.
-    (v != -1 || *__errno_location() == 0).then_some(v as usize)
+fn set_regs(pid: i32, regs: &Regs) -> bool {
+    unsafe { pt(SETREGS, pid, 0, regs.as_ptr() as usize) == 0 }
 }
-unsafe fn wait(pid: i32) -> Result<ExitStatus> {
+fn poke(pid: i32, addr: usize, value: usize) -> bool {
+    unsafe { pt(POKEDATA, pid, addr, value) == 0 }
+}
+fn peek(pid: i32, addr: usize) -> Option<usize> {
+    // PTRACE_PEEKDATA can legitimately return -1.
+    unsafe {
+        let errno = __errno_location();
+        *errno = 0;
+        let v = pt(2, pid, addr, 0);
+        (v != -1 || *errno == 0).then_some(v as usize)
+    }
+}
+fn wait(pid: i32) -> Result<ExitStatus> {
     let mut status = 0;
     while waitpid(pid, &mut status, 0) != pid {
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return Err("cannot wait for child");
-        }
+        let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        check(interrupted, "cannot wait for child")?;
     }
     Ok(ExitStatus::from_raw(status))
 }
-unsafe fn xstate(pid: i32, req: i32, buf: &mut [u8]) -> Option<usize> {
+fn xstate(pid: i32, buf: &mut [u8], restore: bool) -> Option<usize> {
     let mut area = Iovec(buf.as_mut_ptr() as usize, buf.len());
-    // NT_X86_XSTATE
-    (pt(req, pid, 514, &raw mut area as usize) == 0).then_some(area.1)
+    let req = if restore { SETREGSET } else { 0x4204 }; // PTRACE_GETREGSET
+    (unsafe { pt(req, pid, 514, &raw mut area as usize) } == 0).then_some(area.1)
 }
 
 struct Image {
@@ -101,14 +111,9 @@ fn symbol(data: &[u8], name: &CStr) -> Option<usize> {
     let table = data.get(word(data, 40)?..)?.get(..count * 64)?;
     let headers = table.as_chunks::<64>().0;
     let section = |h: &[u8; 64]| data.get(word(h, 24)?..)?.get(..word(h, 32)?);
-    for h in headers {
-        if index(&h[4..]) != 11 {
-            continue;
-        }
+    for h in headers.iter().filter(|h| index(&h[4..]) == 11) {
         let link = headers.get(index(&h[40..]))?;
-        if word(h, 56)? != 24 || index(&link[4..]) != 3 {
-            return None;
-        }
+        (word(h, 56)? == 24 && index(&link[4..]) == 3).then_some(())?;
         let names = section(link)?;
         for sym in section(h)?.as_chunks::<24>().0 {
             if sym[6..8] != [0, 0] && names.get(index(sym)..)?.starts_with(name) {
@@ -150,13 +155,11 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
         let bss = word(ph, 40)?.checked_sub(size)?;
         loads.push((start, end, end.checked_add(bss)?));
         if offset == 0 {
-            base = Some(start & !(unsafe { getpagesize() } as usize - 1))
+            base = Some(start & !(getpagesize() as usize - 1))
         }
     }
     let value = if let Some(name) = name {
-        if half(58) != 64 {
-            return None;
-        }
+        (half(58) == 64).then_some(())?;
         let mut data = Vec::new();
         f.read_to_end(&mut data).ok()?;
         symbol(&data, name)?
@@ -187,9 +190,6 @@ impl Region {
     }
 }
 fn region(line: &[u8]) -> Option<Region> {
-    extern "C" {
-        fn gnu_dev_makedev(major: u32, minor: u32) -> u64;
-    }
     let mut fields = line.splitn(6, |&b| b == b' ');
     let hex = |v: &[u8]| usize::from_str_radix(std::str::from_utf8(v).ok()?, 16).ok();
     let mut range = fields.next()?.split(|&b| b == b'-');
@@ -198,17 +198,15 @@ fn region(line: &[u8]) -> Option<Region> {
     let perms = fields.next()?.try_into().ok()?;
     let offset = hex(fields.next()?)?;
     let mut dev = fields.next()?.split(|&b| b == b':');
-    let dev = unsafe { gnu_dev_makedev(hex(dev.next()?)? as u32, hex(dev.next()?)? as u32) };
-    let ino = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    let path = fields.next()?.trim_ascii_start().to_vec();
+    let dev = gnu_dev_makedev(hex(dev.next()?)? as u32, hex(dev.next()?)? as u32);
     (lo < hi).then_some(Region {
         lo,
         hi,
         perms,
         offset,
         dev,
-        ino,
-        path,
+        ino: std::str::from_utf8(fields.next()?).ok()?.parse().ok()?,
+        path: fields.next()?.trim_ascii_start().to_vec(),
     })
 }
 fn read_maps(pid: i32) -> Result<Vec<Region>> {
@@ -238,7 +236,7 @@ fn resolve(maps: &[Region], img: &Image, size: usize, perm: usize) -> Result<Opt
     let bias = base.lo - img.base;
     let v = img.value;
     let addr = bias.checked_add(v).ok_or(err)?;
-    let page = unsafe { getpagesize() } as usize;
+    let page = getpagesize() as usize;
     for &(start, file_end, end) in &img.loads {
         if !(start..end).contains(&v) || size > end - v {
             continue;
@@ -296,11 +294,11 @@ unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: Handle, data: Handl
     __real_ptrace(req, pid, addr, data)
 }
 
-unsafe fn environment(job: &Bootstrap, value: usize) -> Result<Vec<Region>> {
+fn environment(job: &Bootstrap, value: usize) -> Result<Vec<Region>> {
     let maps = read_maps(job.pid)?;
     if let Some(addr) = resolve(&maps, &job.libc, 8, 1)? {
         let src = Iovec(&raw const value as usize, 8);
-        if process_vm_writev(job.pid, &src, 1, &Iovec(addr, 8), 1, 0) != 8 {
+        if unsafe { process_vm_writev(job.pid, &src, 1, &Iovec(addr, 8), 1, 0) } != 8 {
             return Err("cannot set injected libc environment");
         }
     } else if value != 0 {
@@ -342,7 +340,7 @@ struct Saved {
     running: bool,
 }
 
-unsafe fn restore(mut saved: Saved, pid: i32) {
+fn restore(mut saved: Saved, pid: i32) {
     // Capture errno immediately on the first failure, but still attempt
     // every remaining restore step and detach (#1626).
     let mut failure = None;
@@ -356,15 +354,15 @@ unsafe fn restore(mut saved: Saved, pid: i32) {
         (saved.stack, "PTRACE_POKEDATA (stack)"),
     ] {
         if let Some((addr, v)) = word {
-            record(step, pt(POKEDATA, pid, addr, v) == 0)
+            record(step, poke(pid, addr, v))
         }
     }
     if !saved.xstate.is_empty() {
-        let ok = xstate(pid, SETREGSET, &mut saved.xstate).is_some();
+        let ok = xstate(pid, &mut saved.xstate, true).is_some();
         record("PTRACE_SETREGSET (NT_X86_XSTATE)", ok);
     }
     if let Some(orig) = saved.orig {
-        if pt(SETREGS, pid, 0, orig.as_ptr() as usize) != 0 {
+        if !set_regs(pid, &orig) {
             record("PTRACE_SETREGS", false)
         } else if let Some(mut back) = regs(pid) {
             // The fixed EFLAGS bit may differ from the exec stop.
@@ -376,7 +374,7 @@ unsafe fn restore(mut saved: Saved, pid: i32) {
             record("PTRACE_GETREGS", false)
         }
     }
-    if pt(17, pid, 0, saved.signal) != 0 {
+    if unsafe { pt(17, pid, 0, saved.signal) } != 0 {
         failure.get_or_insert_with(|| format!("PTRACE_DETACH: {}", io::Error::last_os_error()));
     }
     if let Some(step) = failure {
@@ -384,12 +382,12 @@ unsafe fn restore(mut saved: Saved, pid: i32) {
     }
 }
 
-unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Result<()> {
+fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Result<()> {
     let pid = job.pid;
     let orig = regs(pid).ok_or("cannot save initial registers")?;
     saved.orig = Some(orig);
-    let mut state = vec![0; 65536]; // PTRACE_GETREGSET
-    let len = xstate(pid, 0x4204, &mut state)
+    let mut state = vec![0; 65536]; // NT_X86_XSTATE
+    let len = xstate(pid, &mut state, false)
         .filter(|n| (512..state.len()).contains(n))
         .ok_or("cannot save complete initial extended registers")?;
     state.truncate(len);
@@ -413,7 +411,7 @@ unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Res
     let code = entry & !7;
     let text = peek(pid, code).ok_or(bad)?;
     let stack = peek(pid, scratch).ok_or(bad)?;
-    let maps = start(job, &launch.path, rsp + (argc + 2) * 8)?;
+    let maps = unsafe { start(job, &launch.path, rsp + (argc + 2) * 8) }?;
     let bad = "invalid injected entry or thread state";
     let start = resolve(&maps, &launch.server, 1, 2)?
         .filter(|v| *v != 0)
@@ -423,20 +421,19 @@ unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Res
     // Return to an int3 at the original entry after the constructor.
     let mut trap = text.to_ne_bytes();
     trap[entry - code] = 0xcc;
-    let trap = usize::from_ne_bytes(trap);
-    let poke = |addr, v| pt(POKEDATA, pid, addr, v) == 0;
-    check(poke(code, trap), "cannot set startup return trap")?;
+    let patched = poke(pid, code, usize::from_ne_bytes(trap));
+    check(patched, "cannot set startup return trap")?;
     saved.code = Some((code, text));
-    check(poke(scratch, entry), "cannot set startup return address")?;
+    let pushed = poke(pid, scratch, entry);
+    check(pushed, "cannot set startup return address")?;
     saved.stack = Some((scratch, stack));
     call[RIP] = start;
     call[RSP] = scratch;
     call[10] = 0; // rax
     call[13..15].fill(0); // rsi and rdi
     call[15] = usize::MAX; // orig_rax
-    if pt(SETREGS, pid, 0, call.as_ptr() as usize) != 0 || pt(7, pid, 0, 0) != 0 {
-        return Err("cannot activate static loader");
-    }
+    let resumed = set_regs(pid, &call) && unsafe { pt(7, pid, 0, 0) } == 0;
+    check(resumed, "cannot activate static loader")?;
     saved.running = true;
     let status = wait(pid)?;
     let bad = "static loader entry did not return normally";
@@ -447,7 +444,7 @@ unsafe fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Res
     saved.running = false;
     let mut info = [0i32; 32];
     // PTRACE_GETSIGINFO: forward externally delivered signals.
-    if pt(0x4202, pid, 0, info.as_mut_ptr() as usize) == 0 && info[2] <= 0 {
+    if unsafe { pt(0x4202, pid, 0, info.as_mut_ptr() as usize) } == 0 && info[2] <= 0 {
         saved.signal = sig as usize
     }
     check(sig == SIGTRAP && saved.signal == 0, bad)?;
@@ -462,14 +459,16 @@ struct Launch {
     path: CString,
 }
 
-unsafe fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
-    launch.cmd.pre_exec(|| {
-        pt(0, 0, 0, 0); // PTRACE_TRACEME
-        Ok(())
-    });
+fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
+    unsafe {
+        launch.cmd.pre_exec(|| {
+            pt(0, 0, 0, 0); // PTRACE_TRACEME
+            Ok(())
+        });
+    }
     let mut child = match spawn(&mut launch.cmd) {
         Ok(c) => c,
-        Err(code) => return Ok(code),
+        Err(e) => return Ok(spawn_error(&launch.cmd, e)),
     };
     let pid = child.id() as i32;
     let status = wait(pid)?;
@@ -479,7 +478,7 @@ unsafe fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
     let job = Bootstrap {
         pid,
         libc,
-        injector: Injector(frida_injector_new_inprocess()),
+        injector: Injector(unsafe { frida_injector_new_inprocess() }),
         failed: false.into(),
         finished: false.into(),
     };
@@ -516,19 +515,19 @@ pub fn run(
     vars: &mut Vec<(&'static str, OsString)>,
 ) -> Option<i32> {
     let program = load(&executable(cmd.get_program())?, None)?;
-    let libraries = || unsafe {
+    let libraries = || {
         let mut dl = [std::ptr::null(); 4];
-        if dladdr(getenv as Handle, &mut dl) == 0 || dl[0].is_null() {
-            return None;
-        }
-        let path = OsStr::from_bytes(CStr::from_ptr(dl[0]).to_bytes());
+        let path = unsafe {
+            (dladdr(getenv as Handle, &mut dl) != 0 && !dl[0].is_null()).then_some(())?;
+            OsStr::from_bytes(CStr::from_ptr(dl[0]).to_bytes())
+        };
         let server = load(server_path, Some(c"bpftime_syscall_server_main"))?;
         Some((server, load(Path::new(path), Some(c"__environ"))?))
     };
-    let (server, libc) = libraries().or_else(|| {
+    let Some((server, libc)) = libraries() else {
         eprintln!("bpftime: static loader: using ordinary startup");
-        None
-    })?;
+        return None;
+    };
     let path = CString::new(server_path.as_os_str().as_bytes()).ok()?;
     // Omit LD_PRELOAD so unsetenv cannot compact envp before auxv.
     let mut entries = inherited();
@@ -559,11 +558,11 @@ pub fn run(
         frida_init();
         let ctx = frida_get_main_context();
         _frida_g_main_context_invoke(ctx, dispatch, Box::into_raw(task).cast());
-        let result = rx.recv().unwrap_or(Err("startup callback failed"));
-        frida_deinit();
-        Some(result.unwrap_or_else(|e| {
-            eprintln!("bpftime: static loader: {e}");
-            1
-        }))
     }
+    let result = rx.recv().unwrap_or(Err("startup callback failed"));
+    unsafe { frida_deinit() }
+    Some(result.unwrap_or_else(|e| {
+        eprintln!("bpftime: static loader: {e}");
+        1
+    }))
 }

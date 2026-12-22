@@ -35,18 +35,27 @@ const SIG_IGN: usize = 1;
 const TERM: i32 = 15;
 const TSTP: i32 = if cfg!(target_os = "macos") { 18 } else { 20 };
 
-extern "C" {
+unsafe extern "C" {
+    #[cfg(target_os = "macos")]
+    #[link_name = "_NSGetEnviron"]
+    fn environ() -> *mut *mut *mut c_char;
     fn signal(sig: i32, handler: usize) -> usize;
-    fn kill(pid: i32, sig: i32) -> i32;
+    safe fn kill(pid: i32, sig: i32) -> i32;
     fn raise(sig: i32) -> i32;
+}
+
+fn handle(signals: &[i32], handler: extern "C" fn(i32)) {
+    for &sig in signals {
+        unsafe { signal(sig, handler as *const () as usize) };
+    }
 }
 
 extern "C" fn forward(sig: i32) {
     let pid = CHILD.load(Relaxed);
-    unsafe {
-        if pid > 0 {
-            kill(pid, sig);
-        } else if sig == TERM {
+    if pid > 0 {
+        kill(pid, sig);
+    } else if sig == TERM {
+        unsafe {
             signal(TERM, 0);
             raise(TERM);
         }
@@ -94,28 +103,18 @@ fn spawn_error(cmd: &Command, e: io::Error) -> i32 {
     }
     let name = cmd.get_program().to_string_lossy();
     log!("error", "exec failed for {name}: {e}");
-    if e.kind() == NotFound {
-        127
-    } else {
-        126
+    match e.kind() {
+        NotFound => 127,
+        _ => 126,
     }
 }
 
-unsafe fn environ() -> *mut *mut *mut c_char {
-    #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            static mut environ: *mut *mut c_char;
-        }
-        &raw mut environ
+#[cfg(target_os = "linux")]
+fn environ() -> *mut *mut *mut c_char {
+    extern "C" {
+        static mut environ: *mut *mut c_char;
     }
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn _NSGetEnviron() -> *mut *mut *mut c_char;
-        }
-        _NSGetEnviron()
-    }
+    &raw mut environ
 }
 
 fn inherited() -> Vec<CString> {
@@ -155,10 +154,9 @@ fn child_command(exe: &OsStr) -> io::Result<Command> {
 fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> usize {
     for (key, value) in vars {
         let prefix = format!("{key}=");
-        let mut pair = OsString::from(&prefix);
-        pair.push(value);
-        // Keys are constants and values come from argv or the environment.
-        let mut replacement = Some(CString::new(pair.into_vec()).unwrap());
+        let pair = [prefix.as_bytes(), value.as_bytes()].concat();
+        // Replace the first occurrence in place and drop later duplicates.
+        let mut replacement = Some(CString::new(pair).unwrap());
         entries.retain_mut(|entry| {
             if !entry.as_bytes().starts_with(prefix.as_bytes()) {
                 return true;
@@ -185,10 +183,9 @@ fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsStri
     len
 }
 
-fn spawn(cmd: &mut Command) -> Result<Child, i32> {
+fn spawn(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
         .inspect(|child| CHILD.store(child.id() as i32, Relaxed))
-        .map_err(|e| spawn_error(cmd, e))
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -200,7 +197,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 fn run(mut cmd: Command) -> Exit {
     let mut child = match spawn(&mut cmd) {
         Ok(c) => c,
-        Err(code) => return Ok(code),
+        Err(e) => return Ok(spawn_error(&cmd, e)),
     };
     let result = child.wait();
     CHILD.store(0, Relaxed);
@@ -230,6 +227,7 @@ const LOAD: &[(&str, &str, bool, &str)] = &[
 ];
 
 const COMMANDS: &[(&str, &str)] = &[
+    #[cfg(any(test, frida))]
     ("attach", "Inject bpftime-agent to a certain pid"),
     ("detach", "Detach all attached agents"),
     ("load", "Start an application with bpftime-server injected"),
@@ -256,7 +254,11 @@ fn usage(sub: &str) -> OsString {
     if sub.is_empty() {
         let mut text = OsString::from("Usage: ");
         text.push(env::args_os().next().unwrap_or_default());
-        let extra = if cfg!(frida) { "attach," } else { "" };
+        let extra = if cfg!(any(test, frida)) {
+            "attach,"
+        } else {
+            ""
+        };
         text.push(format!(
             " {flags} --install-location VAR {{{extra}detach,load,start,trace}}\
             {common}  -i, --install-location  Installing location of bpftime "
@@ -270,9 +272,7 @@ fn usage(sub: &str) -> OsString {
         }
         text.push("\n\nSubcommands:\n");
         for &(name, desc) in COMMANDS {
-            if name != "attach" || cfg!(frida) {
-                text.push(format!("  {name:23}{desc}\n"))
-            }
+            text.push(format!("  {name:23}{desc}\n"))
         }
         return text;
     }
@@ -378,8 +378,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             if short.is_empty() {
                 short = &arg.as_bytes()[1..];
             }
-            let flag = short[0];
-            short = &short[1..];
+            let flag = short.split_off_first().ok_or_else(unknown)?;
             if !short.is_empty() {
                 args.push_front(arg);
             }
@@ -391,11 +390,11 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
                 _ => return Err(unknown()),
             }
         } else if sub.is_empty() {
-            let known = COMMANDS.iter().any(|&(name, _)| arg == name);
-            if !known || arg == "attach" && !cfg!(any(test, frida)) {
-                return Err(parse_error(format!("Unknown command: {text}")));
-            }
-            opts.sub = arg.to_str().unwrap();
+            opts.sub = COMMANDS
+                .iter()
+                .map(|&(name, _)| name)
+                .find(|&name| arg == name)
+                .ok_or_else(|| parse_error(format!("Unknown command: {text}")))?;
             continue;
         } else if sub == "attach" {
             if opts.pid.is_some() {
@@ -414,18 +413,16 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
         }
         let end = args.is_empty();
         let mut value = || args.pop_front_if(|arg| !option(arg));
-        let missing = |key: &str| {
-            if end {
-                parse_error(format!("Too few arguments for '{key}'."))
-            } else {
-                parse_error("Too few arguments")
-            }
+        let mut required = |key: &str| match value() {
+            Some(arg) => Ok(arg),
+            None if end => Err(parse_error(format!("Too few arguments for '{key}'."))),
+            None => Err(parse_error("Too few arguments")),
         };
         match (sub, key) {
             (_, "--help") => opts.output = Some(usage(sub)),
             (_, "--version") => opts.output = Some("1.0\n".into()),
             ("", "--install-location") if var_os("HOME").is_none() => {
-                opts.install = Some(value().ok_or_else(|| missing(&text))?.into())
+                opts.install = Some(required(&text)?.into())
             }
             ("", "--install-location") if end => {
                 return Err(parse_error(format!("{text}: no value provided.")))
@@ -438,15 +435,10 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             ("load", _) => {
                 let &(_, var, takes_value, _) =
                     LOAD.iter().find(|row| row.0 == key).ok_or_else(unknown)?;
-                let raw = if takes_value {
-                    value().ok_or_else(|| missing(key))?
-                } else {
-                    OsStr::new("true")
-                };
-                let data = if key == "--memory-size" {
-                    number(raw)?.to_string().into()
-                } else {
-                    raw.into()
+                let data = match key {
+                    "--memory-size" => number(required(key)?)?.to_string().into(),
+                    _ if takes_value => required(key)?.into(),
+                    _ => "true".into(),
                 };
                 opts.vars.push((var, data))
             }
@@ -461,49 +453,41 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
 }
 
 fn launch(input: &[OsString]) -> Exit {
-    let Options {
-        sub,
-        syscall,
-        rocm,
-        mut args,
-        mut vars,
-        output,
-        pid,
-        install,
-        comm,
-    } = parse(input)?;
-    log::setup(&vars);
-    if let Some(text) = output {
+    let mut opts = parse(input)?;
+    let sub = opts.sub;
+    log::setup(&opts.vars);
+    if let Some(text) = opts.output {
         let _ = io::stdout().write_all(text.as_bytes());
         return Ok(0);
     }
-    if sub == "attach" && pid.is_none() {
+    if sub == "attach" && opts.pid.is_none() {
         return Err(parse_error("PID: 1 argument(s) expected. 0 provided."));
     }
-    let install = install
+    let install = opts
+        .install
         .or_else(|| var_os("HOME").map(default_install))
         .ok_or_else(|| parse_error("-i: required."))?;
     let lib = |name| library(&install, name);
-    let mut target = pid.unwrap_or(-1);
+    let mut target = opts.pid.unwrap_or(-1);
     let primary = match sub {
         "" if !input.is_empty() => return Ok(0),
         "" => PathBuf::new(),
-        "detach" if args.is_empty() => return Ok(trace::detach()),
+        "detach" if opts.args.is_empty() => return Ok(trace::detach()),
         "detach" => return Err(parse_error("Zero positional arguments expected")),
         "load" => lib("syscall-server")?,
         "trace" => {
-            target = trace::target(target, &comm)?;
+            target = trace::target(target, &opts.comm)?;
             lib("agent")?
         }
-        _ if rocm && syscall => {
+        _ if opts.rocm && opts.syscall => {
             return Err("--rocm and --enable-syscall-trace cannot be combined".into())
         }
-        _ if rocm && !cfg!(rocm) => {
+        _ if opts.rocm && !cfg!(rocm) => {
             return Err("--rocm requires a build with BPFTIME_ENABLE_ROCM_ATTACH=ON".into())
         }
         _ => lib("agent")?,
     };
-    let (path, arg) = match (sub, syscall) {
+    let (path, arg) = match (sub, opts.syscall) {
         ("trace", _) => (lib("syscall-server")?, primary),
         (_, true) => (lib("agent-transformer")?, primary),
         _ => (primary, PathBuf::new()),
@@ -511,12 +495,13 @@ fn launch(input: &[OsString]) -> Exit {
     if sub == "attach" {
         return attach(target, &path, arg.as_os_str()).map(|_| 0);
     }
-    let Some(exe) = args.pop_front() else {
+    let Some(exe) = opts.args.pop_front() else {
         let _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);
     };
     let mut cmd = child_command(exe).map_err(|e| format!("SIGPIPE: {e}"))?;
-    cmd.args(args);
+    cmd.args(opts.args);
+    let mut vars = opts.vars;
     match sub {
         #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
         "load" => {
@@ -525,7 +510,7 @@ fn launch(input: &[OsString]) -> Exit {
             }
         }
         "trace" => return trace::run(target, &arg, &path, cmd),
-        _ if rocm => {
+        _ if opts.rocm => {
             let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
             if path.as_os_str().as_bytes().contains(&b':') {
                 return Err("ROCm agent path cannot contain ':'".into());
@@ -547,7 +532,7 @@ fn launch(input: &[OsString]) -> Exit {
         }
         _ => (),
     }
-    if !rocm {
+    if !opts.rocm {
         vars.push(("LD_PRELOAD", path.into_os_string()));
         vars.push(("AGENT_SO", arg.into_os_string()));
     }
@@ -557,11 +542,7 @@ fn launch(input: &[OsString]) -> Exit {
 
 #[cfg_attr(not(test), export_name = "main")]
 pub extern "C" fn entry() -> i32 {
-    for sig in [INT, TERM, TSTP] {
-        unsafe {
-            signal(sig, forward as *const () as usize);
-        }
-    }
+    handle(&[INT, TERM, TSTP], forward);
     launch(&env::args_os().skip(1).collect::<Vec<_>>()).unwrap_or_else(|e| {
         if e.ends_with('\n') {
             eprint!("{e}");
