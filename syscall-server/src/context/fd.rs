@@ -91,7 +91,7 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
         if !is_map(src) {
             return -EBADF;
         }
-        new = with_fd(|to| bpftime_maps_dup(src, to));
+        new = with_fd(|to| maps_dup(src, to));
         if new < 0 {
             return new;
         }
@@ -228,7 +228,7 @@ pub(super) unsafe fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
         if rc < 0 {
             return Some(rc);
         }
-        let result = create(rc as i32, |to| bpftime_maps_dup(fd, to));
+        let result = create(rc as i32, |to| maps_dup(fd, to));
         if result != -EEXIST || rc >= i32::MAX as i64 {
             return Some(result.into());
         }

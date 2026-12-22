@@ -135,7 +135,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     let fd = map(dispatch::STACK_TRACE, 4, 64, 1);
     frames.extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
     capture(32, 1, 16, &frames[1..]);
-    let stack_id = |flags| bpftime_get_stackid(0, fd as u64, USER | flags, 0, 0);
+    let stack_id = |flags| get_stackid(0, fd as u64, USER | flags, 0, 0);
     let sid = stack_id(1);
     assert!(sid >= 0);
     let stored = || {

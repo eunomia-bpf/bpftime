@@ -540,7 +540,7 @@ fn fork_and_owner_death() {
         .join()
         .unwrap();
         for i in [0, 1] {
-            bpftime_shm_lock_release(&(*lock(i)).lock);
+            (*lock(i)).lock.release();
         }
         let producer = Child::stopped(|| {
             reopen();
@@ -558,7 +558,7 @@ fn fork_and_owner_death() {
                 .cast::<u64>()
                 .add((*bpftime_async_ring()).real_ncpu as usize) = 555;
             frame.ready.store(1, Release);
-            bpftime_shm_lock_release(&slot.lock);
+            slot.lock.release();
         });
         pause_ms(250);
         for _ in 0..32 {

@@ -2,9 +2,14 @@
 use crate::{
     device,
     mailbox::*,
-    maps::{self, Attr},
+    maps,
     passes::{self, Compiler},
-    Addr, Str,
+};
+use bpftime_runtime::{
+    bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
+    bpftime_initialize_global_shm, bpftime_map_lookup_elem_with_origin, bpftime_map_storage,
+    bpftime_map_update_elem_with_origin, bpftime_map_value_size_from_syscall, bpftime_maps_create,
+    bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
 };
 use std::{
     ffi::{CStr, CString},
@@ -20,14 +25,6 @@ use std::{
 static SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_destroy_global_shm();
-    fn bpftime_rs_shm_remove(name: Str) -> bool;
-    fn bpftime_maps_create(id: i32, name: Str, attr: Attr) -> i32;
-    fn bpftime_maps_dup(from: i32, to: i32) -> i32;
-    fn bpftime_map_value_size_from_syscall(id: i32) -> u32;
-    fn bpftime_close(fd: i32);
-    fn bpftime_in_shm(p: Addr) -> bool;
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> i32;
     fn fork() -> i32;
     fn _exit(code: i32) -> !;
@@ -118,7 +115,7 @@ fn compile_map_lookup_program() {
     }
 }
 
-unsafe fn create(fd: i32, attr: Attr) -> i32 {
+unsafe fn create(fd: i32, attr: MapAttr) -> i32 {
     bpftime_maps_create(fd, c"nv_test".as_ptr(), attr)
 }
 unsafe fn update(key: &u32, value: &u64) -> i64 {
@@ -130,7 +127,7 @@ unsafe fn update(key: &u32, value: &u64) -> i64 {
         true,
     )
 }
-unsafe fn lookup(fd: i32, key: &u32) -> *mut u8 {
+unsafe fn lookup(fd: i32, key: &u32) -> *const u8 {
     bpftime_map_lookup_elem_with_origin(fd, (key as *const u32).cast(), true)
 }
 #[test]
@@ -150,27 +147,26 @@ fn host_array_reopen_and_reuse() {
         };
         let baseline = objects();
         assert!((1..=2).contains(&baseline));
-        let mut a = Attr::default();
-        a.kind = 1513;
-        a.key = 4;
-        a.size = 4;
-        a.count = u32::MAX;
+        let mut a = MapAttr::default();
+        a.ty = 1513;
+        a.key_size = 4;
+        a.value_size = 4;
+        a.max_ents = u32::MAX;
         assert!(create(7, a) < 0);
-        assert!(maps::bpftime_map_storage(7).is_null());
+        assert!(bpftime_map_storage(7).is_null());
         assert_eq!(objects(), baseline);
-        a.count = 2;
+        a.max_ents = 2;
         for kind in [1513, 1512] {
-            a.kind = kind;
+            a.ty = kind;
             assert_eq!(create(7, a), 7);
             assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
-            assert!(bpftime_in_shm(maps::bpftime_map_storage(7).cast()));
+            assert!(in_shm(bpftime_map_storage(7).cast()));
             let p = lookup(7, &1).cast::<u32>();
-            assert!(!p.is_null() && bpftime_in_shm(p.cast()));
+            assert!(!p.is_null() && in_shm(p.cast()));
             assert_eq!(*p, 0);
             assert_eq!(update(&1, &42), 0);
             assert_eq!(*p, 42);
-            let mut len = 0;
-            let base = bpftime_state_mapping(&mut len);
+            let (base, _) = state_mapping().unwrap();
             let pid = fork();
             assert!(pid >= 0);
             if pid == 0 {
@@ -180,7 +176,7 @@ fn host_array_reopen_and_reuse() {
                 }
                 bpftime_initialize_global_shm(1);
                 let v = lookup(7, &1).cast::<u32>();
-                if v.is_null() || *v != 42 || bpftime_state_mapping(&mut len) == base {
+                if v.is_null() || *v != 42 || state_mapping().unwrap().0 == base {
                     _exit(2)
                 }
                 _exit(if update(&1, &43) == 0 { 0 } else { 3 });
@@ -189,24 +185,24 @@ fn host_array_reopen_and_reuse() {
             assert_eq!(waitpid(pid, &mut status, 0), pid);
             assert_eq!(status, 0);
             assert_eq!(*p, 43);
-            assert_eq!(bpftime_maps_dup(7, 8), 8);
-            assert_eq!(maps::bpftime_map_storage(7), maps::bpftime_map_storage(8));
+            assert_eq!(maps_dup(7, 8), 8);
+            assert_eq!(bpftime_map_storage(7), bpftime_map_storage(8));
             bpftime_close(7);
             assert_eq!(lookup(8, &1), p.cast());
             bpftime_close(8);
-            assert!(maps::bpftime_map_storage(7).is_null());
+            assert!(bpftime_map_storage(7).is_null());
             assert_eq!(objects(), baseline);
         }
     }
 }
 
-fn array() -> Attr {
-    let mut a = Attr::default();
-    a.kind = 1503;
-    a.key = 4;
-    a.size = 8;
-    a.count = 16;
-    a.threads = 1024;
+fn array() -> MapAttr {
+    let mut a = MapAttr::default();
+    a.ty = 1503;
+    a.key_size = 4;
+    a.value_size = 8;
+    a.max_ents = 16;
+    a.gpu_thread_count = 1024;
     a
 }
 #[test]
@@ -219,8 +215,8 @@ fn gpu_ring_polls_the_published_map() {
     unsafe {
         let _state = State::new();
         let mut a = array();
-        a.kind = 1527;
-        a.threads = 1;
+        a.ty = 1527;
+        a.gpu_thread_count = 1;
         assert_eq!(create(7, a), 7);
         let ring = maps::descriptors()[7].buffer as *mut u64;
         assert!(!ring.is_null());
@@ -286,7 +282,7 @@ fn gpu_context_and_descriptor_reuse() {
         let a = array();
         assert_eq!(create(7, a), 7);
         assert_eq!(update(&0, &42), 0);
-        assert_eq!(bpftime_maps_dup(7, 8), 8);
+        assert_eq!(maps_dup(7, 8), 8);
         bpftime_close(7);
         assert_eq!(create(7, a), 7);
         let old = lookup(8, &0);
@@ -310,8 +306,8 @@ fn gpu_close_releases_device_buffer() {
     unsafe {
         let _state = State::new();
         let mut a = array();
-        a.size = 1 << 20;
-        a.count = 256;
+        a.value_size = 1 << 20;
+        a.max_ents = 256;
         assert_eq!(create(7, a), 7);
         let before = available();
         bpftime_close(7);
@@ -337,7 +333,7 @@ fn gpu_import_lives_until_final_close() {
         let p = maps::descriptors()[7].buffer;
         assert!(live(p));
         if importer {
-            assert_eq!(bpftime_maps_dup(7, 8), 8);
+            assert_eq!(maps_dup(7, 8), 8);
             bpftime_close(7);
             assert!(live(p));
             bpftime_close(8);
@@ -361,7 +357,7 @@ fn gpu_retirement_invalidates_cached_address() {
     unsafe {
         let _state = State::new();
         assert_eq!(create(7, array()), 7);
-        let map = maps::bpftime_map_storage(7);
+        let map = bpftime_map_storage(7).cast();
         let p = maps::address(map, false);
         assert!(live(p));
         maps::release(&*map, true);

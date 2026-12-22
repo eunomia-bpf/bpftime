@@ -111,7 +111,7 @@ fixture!(isolated, reentry_skips_once, || unsafe {
         assert!(lock.try_lock_bounded(1).is_none());
     });
     assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
-    bpftime_shm_lock_release(&lock);
+    lock.release();
     lock.destroy();
 });
 
@@ -190,9 +190,9 @@ mod linux {
                             _exit(i32::from(inner < 0 || wait(inner) != 0));
                         }
                     }
-                    if bpftime_shm_lock_acquire(lock, true) != 0 {
+                    let Ok(guard) = lock.acquire(true) else {
                         _exit(10)
-                    }
+                    };
                     region.inside.store(1, SeqCst);
                     if tx.write_all(b"r").is_err() {
                         _exit(11)
@@ -209,7 +209,7 @@ mod linux {
                         _ => {
                             usleep(20000);
                             region.inside.store(0, SeqCst);
-                            bpftime_shm_lock_release(lock);
+                            drop(guard);
                             _exit(0)
                         }
                     }
@@ -230,7 +230,7 @@ mod linux {
                     assert_eq!(kill(pid, 9), 0);
                     assert_eq!(wait(pid), 9);
                     assert!(preserves_errno(33, || bpftime_shm_lock_try_acquire(lock)));
-                    bpftime_shm_lock_release(lock);
+                    lock.release();
                 } else {
                     if mode == "zombie" {
                         // WEXITED | WNOWAIT: confirm death before blocking, without reaping.

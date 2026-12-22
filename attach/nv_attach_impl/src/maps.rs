@@ -21,10 +21,10 @@ const ENOSPC: i32 = -28;
 const ENOTSUP: i32 = -95;
 const HEADER: usize = 24; // head, tail, dirty and padding
 
-extern "C" {
-    fn bpftime_rs_hash_next_prime(n: usize) -> usize;
-    fn bpftime_rs_hash_hash(key: *const u8, len: usize) -> u64;
-}
+use bpftime_runtime::{
+    bpftime_gpu_config, bpftime_map_get_info, bpftime_map_lock, bpftime_map_storage, bpftime_mode,
+    clock, hash_bytes, hash_next_prime, map_is_gpu, map_type, MapAttr,
+};
 
 // Keep each thread's atomic header aligned, matching the device writer.
 fn ring_thread_bytes(stride: usize, entries: usize) -> Option<usize> {
@@ -97,15 +97,14 @@ impl Map {
         if self.buckets == 0 {
             return Err(ENOENT);
         }
-        let first = bpftime_rs_hash_hash(key, self.key_size) as usize % self.buckets;
+        let key = std::slice::from_raw_parts(key, self.key_size);
+        let first = hash_bytes(key) as usize % self.buckets;
         for i in (first..self.buckets).chain(0..first) {
             let b = self.bucket(data, i);
             if *b == 0 {
                 return if insert { Ok(i) } else { Err(ENOENT) };
             }
-            if std::slice::from_raw_parts(b.add(4), self.key_size)
-                == std::slice::from_raw_parts(key, self.key_size)
-            {
+            if std::slice::from_raw_parts(b.add(4), self.key_size) == key {
                 return Ok(i);
             }
         }
@@ -161,25 +160,10 @@ impl Map {
 // All pointers below are borrowed for the call. The runtime owns the slab
 // allocation and provides the same shared lock across descriptor aliases.
 use crate::{
-    bpftime_rs_clock,
     kernel::{Array, Op},
-    mailbox, Addr, Str,
+    mailbox, Addr,
 };
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct Attr {
-    pub kind: u32,
-    pub key: u32,
-    pub size: u32,
-    pub count: u32,
-    flags: u64,
-    ifindex: u32,
-    btf: [u32; 4],
-    extra: u64,
-    kernel_id: u32,
-    pub threads: u64,
-}
 // Matches the device constant array, including both padding regions.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -195,16 +179,6 @@ pub struct Info {
 }
 const _: () = assert!(size_of::<Info>() * 1024 == 40960);
 
-extern "C" {
-    pub fn bpftime_map_storage(id: i32) -> *mut Map;
-    fn bpftime_map_get_info(id: i32, attr: *mut Attr, name: *mut Str, kind: *mut u32) -> i32;
-    fn bpftime_rs_map_is_gpu(kind: u32) -> bool;
-    fn bpftime_map_lock(id: i32, index: usize) -> Addr;
-    fn bpftime_shm_lock_acquire(lock: Addr, sys: bool) -> i32;
-    fn bpftime_shm_lock_release(lock: Addr);
-    fn bpftime_mode() -> i32;
-    fn bpftime_gpu_config(threads: *mut u64) -> u64;
-}
 const KERNEL: u32 = 1504;
 const EBADF: i32 = -9;
 type Reserve = unsafe extern "C" fn(Addr, usize) -> *mut Map;
@@ -215,7 +189,7 @@ type Reserve = unsafe extern "C" fn(Addr, usize) -> *mut Map;
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_map_create(
     id: i32,
-    a: &Attr,
+    a: &MapAttr,
     ctx: Addr,
     reserve: Reserve,
 ) -> i32 {
@@ -223,18 +197,18 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
         return EBADF;
     }
     let slot = id as usize;
-    let kind = a.kind;
+    let kind = a.ty as u32;
     let creator = std::process::id() as i32;
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let token = (1 << 63) | ((bpftime_rs_clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
-    let entries = a.count as usize;
-    let size = a.size as usize;
-    let key_size = a.key as usize;
+    let token = (1 << 63) | ((clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
+    let entries = a.max_ents as usize;
+    let size = a.value_size as usize;
+    let key_size = a.key_size as usize;
     if !matches!(kind, HOST | PER_THREAD_HOST) {
         device::map_context()
     }
     if kind == KERNEL {
-        let external = a.kernel_id != 0;
+        let external = a.kernel_bpf_map_id != 0;
         let len = if external { size } else { size * entries };
         if len > isize::MAX as usize - size_of::<Array>() {
             return E2BIG;
@@ -247,16 +221,16 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
             kind,
             creator,
             offset: size_of::<Array>() - 8,
-            size: a.size,
-            count: a.count,
+            size: a.value_size,
+            count: a.max_ents,
             slot: id as u32,
-            id: a.kernel_id,
+            id: a.kernel_bpf_map_id,
             external,
             token,
         });
         return 0;
     }
-    let mut threads = a.threads;
+    let mut threads = a.gpu_thread_count;
     if kind != PER_THREAD_HOST {
         bpftime_gpu_config(&mut threads);
     }
@@ -274,7 +248,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
         return E2BIG;
     };
     let buckets = if kind == HASH {
-        bpftime_rs_hash_next_prime(entries)
+        hash_next_prime(entries)
     } else {
         0
     };
@@ -460,28 +434,20 @@ pub struct Header {
     creator: i32,
 }
 unsafe fn live(id: i32) -> Option<*mut Header> {
-    let mut kind = 0;
-    if bpftime_map_get_info(id, null_mut(), null_mut(), &mut kind) < 0
-        || !bpftime_rs_map_is_gpu(kind)
-    {
+    let kind = map_type(id);
+    if !map_is_gpu(kind) {
         return None;
     }
     let p = bpftime_map_storage(id).cast::<Header>();
-    (p.as_ref()?.kind == kind).then_some(p)
+    (p.as_ref()?.kind == kind as u32).then_some(p)
 }
 unsafe fn locked<T>(id: i32, sys: bool, f: impl FnOnce(*mut Header) -> T) -> Result<T, i32> {
     let map = live(id).ok_or(EBADF)?;
-    let lock = bpftime_map_lock(id, 0);
-    if lock.is_null() {
-        return Err(EBADF);
-    }
-    let rc = bpftime_shm_lock_acquire(lock, sys);
-    if rc != 0 {
-        return Err(rc);
-    }
-    let result = f(map);
-    bpftime_shm_lock_release(lock);
-    Ok(result)
+    let _guard = bpftime_map_lock(id, 0)
+        .as_ref()
+        .ok_or(EBADF)?
+        .acquire(sys)?;
+    Ok(f(map))
 }
 /// # Safety
 /// Pass a live map allocation after local users have released their views.
@@ -637,18 +603,18 @@ pub unsafe fn descriptors() -> Vec<Info> {
     let imported = bpftime_mode() == 1;
     for (i, out) in info.iter_mut().enumerate() {
         let id = i as i32;
-        let mut a = Attr::default();
+        let mut a = MapAttr::default();
         let mut kind = 0;
         if bpftime_map_get_info(id, &mut a, null_mut(), &mut kind) < 0 {
             continue;
         }
         let (mut buffer, mut threads) = (0, 0);
-        if bpftime_rs_map_is_gpu(a.kind) {
+        if map_is_gpu(a.ty) {
             let Some(p) = live(id) else { continue };
-            if kind != (*p).kind || (imported && !mailbox::register()) {
+            if kind as u32 != (*p).kind || (imported && !mailbox::register()) {
                 continue;
             }
-            if kind == KERNEL {
+            if kind as u32 == KERNEL {
                 buffer = Array::address(p.cast());
             } else {
                 buffer = address(p.cast(), imported);
@@ -660,10 +626,10 @@ pub unsafe fn descriptors() -> Vec<Info> {
         }
         *out = Info {
             enabled: 1,
-            key: a.key,
-            size: a.size,
-            count: a.count,
-            kind: a.kind,
+            key: a.key_size,
+            size: a.value_size,
+            count: a.max_ents,
+            kind: a.ty as u32,
             pad: 0,
             buffer,
             threads,

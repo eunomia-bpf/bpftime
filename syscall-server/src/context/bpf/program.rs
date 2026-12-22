@@ -189,14 +189,14 @@ pub(super) unsafe fn execute(
         let prev = core::ptr::replace(&raw mut (*tls).cache, &raw mut head);
         let mut retval = 0;
         let mut rc = 0;
-        let start = bpftime_rs_clock(1);
+        let start = clock(1);
         for _ in 0..repeat {
             rc = bpftime_rs_exec(&prog, mem, len, &mut retval, false, null_mut());
             if rc < 0 {
                 break;
             }
         }
-        let elapsed = bpftime_rs_clock(1)
+        let elapsed = clock(1)
             .wrapping_sub(start)
             .checked_div(repeat.into())
             .unwrap_or(0);

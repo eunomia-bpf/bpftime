@@ -23,7 +23,7 @@ pub fn link() {
     // Keep the ring buffer hook in consumers that only call it indirectly.
     arg("-Wl,-u,bpftime_gpu_poll_ringbuf");
     let dir = release.display();
-    for file in ["nv.o", "ptxpass.o", "compiler.o", "libfrida-gum.a"] {
+    for file in ["ptxpass.o", "compiler.o", "libfrida-gum.a"] {
         let file = format!("{dir}/cuda/{file}");
         println!("cargo:rerun-if-changed={file}");
         arg(&file);
@@ -37,15 +37,7 @@ pub fn link() {
         arg(flag);
     }
     for lib in [
-        "cuda",
-        "cudart",
-        "nvptxcompiler_static",
-        "stdc++",
-        "crypto",
-        "elf",
-        "z",
-        "dl",
-        "pthread",
+        "cuda", "cudart", "stdc++", "crypto", "elf", "z", "dl", "pthread",
     ] {
         arg(&format!("-l{lib}"));
     }

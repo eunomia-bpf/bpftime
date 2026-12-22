@@ -9,3 +9,6 @@ crate-type = ["staticlib", "rlib"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(native)'] }
+
+[dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }

@@ -80,11 +80,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
     }
 }
 unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
-    if init()
-        && !addr.is_null()
-        && len != 0
-        && bpftime_global_shm_is_initialized()
-        && bpftime_in_shm(addr)
+    if init() && !addr.is_null() && len != 0 && bpftime_global_shm_is_initialized() && in_shm(addr)
     {
         0
     } else {
@@ -115,15 +111,15 @@ unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
         return native(epoll_wait::call(ep, ev, max, timeout));
     }
     with_stop_mask(timeout != 0, |mask| {
-        let start = bpftime_rs_clock(1);
+        let start = clock(1);
         loop {
             perf::poll(false);
             let rc = native(epoll_wait::call(ep, ev, max, 0));
             if rc != 0 {
                 return rc;
             }
-            let expired = timeout >= 0
-                && bpftime_rs_clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
+            let expired =
+                timeout >= 0 && clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
             let rc = wait_masked(ep, ev, max, i32::from(!expired), mask);
             if expired || rc != 0 {
                 return rc;
@@ -281,14 +277,13 @@ mod exports {
     unsafe extern "C" fn bpftime_syscall_server__poll_gpu_ringbuf_map(
         fd: i32,
         ctx: Ptr,
-        cb: Ptr,
+        cb: unsafe extern "C" fn(*const u8, u64, *mut ()),
     ) -> i32 {
-        unsafe extern "C" {
-            fn bpftime_gpu_poll_ringbuf(fd: i32, ctx: Ptr, cb: Ptr) -> i32;
-        }
         if !init() {
             return posix(-ENOSYS);
         }
-        posix(bpftime_gpu_poll_ringbuf(fd, ctx, cb))
+        posix(bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(
+            fd, ctx, cb,
+        ))
     }
 }

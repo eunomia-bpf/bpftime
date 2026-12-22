@@ -559,7 +559,7 @@ fn stack_helpers_follow_the_probed_callers() {
             USER,
             0,
         );
-        c.id = bpftime_get_stackid(regs as u64, FD as u64, USER, 0, 0);
+        c.id = get_stackid(regs as u64, FD as u64, USER, 0, 0);
         (*data.cast::<Vec<Capture>>()).push(c);
         0
     }

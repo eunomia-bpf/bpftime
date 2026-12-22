@@ -44,7 +44,7 @@ const WRONLY: u64 = 16;
 const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
-pub(crate) fn is_gpu(t: i32) -> bool {
+pub fn is_gpu(t: i32) -> bool {
     [
         GPU_HASH,
         PERGPUTD_ARRAY_MAP,

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
 pub(crate) mod algorithms {
-    use crate::ffi::bpftime_rs_clock as clock;
+    use crate::ffi::clock;
     use core::sync::atomic::{AtomicU64, Ordering};
     pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
     pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
