@@ -9,19 +9,12 @@
 //! 8-byte-strided `PERCPU_ARRAY`, and four-byte slot arrays (`PROG_ARRAY`,
 //! `PERF_EVENT_ARRAY`; invalid `-1`, empty `0`). Bounds are checked explicitly,
 //! nothing panics.
+use crate::ffi::bump_generation;
 use crate::sys::{fail, prog_fd, prog_id, read_key, store_i32, E2BIG, EEXIST, EINVAL, ENOENT};
 use core::ptr::null_mut;
-const BPF_ANY: u64 = 0; // kernel update flags; only the low 32 bits are valid
-const BPF_NOEXIST: u64 = 1;
-const BPF_EXIST: u64 = 2;
+const BPF_NOEXIST: u32 = 1;
+const BPF_EXIST: u32 = 2;
 const INVALID_ENTRY: i32 = -1;
-use crate::ffi::bump_generation;
-
-/// Kernel `check_update_flags`: high bits carry private bpftime operations.
-#[forbid(unsafe_code)]
-fn update_flags_valid(flags: u64) -> bool {
-    matches!(flags & 0xFFFF_FFFF, BPF_ANY | BPF_NOEXIST | BPF_EXIST)
-}
 // Userspace prog fds are encoded as negative values below INVALID_ENTRY (-1).
 #[forbid(unsafe_code)]
 const fn prog_entry(fd: i32) -> i32 {
@@ -59,45 +52,41 @@ pub(crate) fn update(
     flags: u64,
     copy: impl FnOnce(*mut u8),
 ) -> i64 {
-    return_if!(!update_flags_valid(flags), -EINVAL);
+    // High bits carry private bpftime operations.
+    let flags = flags as u32;
+    return_if!(flags > BPF_EXIST, -EINVAL);
     let i = some_or_return!(key, if cpu.is_some() { -ENOENT } else { -EINVAL });
-    let c = cpu.unwrap_or(0) as u32;
+    let c = cpu.unwrap_or(0);
     return_if!(
-        stride == 0 || n == 0 || data.is_null() || c >= slots,
+        stride == 0 || n == 0 || data.is_null() || c as u32 >= slots,
         -EINVAL
     );
     return_if!(i >= n, -E2BIG);
-    return_if!(flags as u32 == BPF_NOEXIST as u32, -EEXIST);
-    let Ok(dst) = lookup(data, (stride, n, slots), key, c as i32) else {
+    return_if!(flags == BPF_NOEXIST, -EEXIST);
+    let Ok(dst) = lookup(data, (stride, n, slots), key, c) else {
         return -E2BIG;
     };
     copy(dst);
     0
 }
 #[forbid(unsafe_code)]
-pub(crate) fn i32_slot(data: *mut u8, max_entries: u32, index: i64) -> *mut i32 {
-    return_if!(
-        data.is_null() || !(0..max_entries as i64).contains(&index),
-        null_mut()
-    );
-    let offset = match (index as usize).checked_mul(4) {
-        Some(v) => v,
-        None => return null_mut(),
-    };
-    data.wrapping_add(offset).cast()
+fn i32_slot(data: *mut u8, n: u32, index: i64) -> *mut i32 {
+    lookup(data, (4, n, 1), u32::try_from(index).ok(), 0)
+        .unwrap_or(null_mut())
+        .cast()
 }
 pub(crate) unsafe fn next_key(max_entries: u32, key: *const u8, next_key: *mut u8) -> i64 {
     return_if!(next_key.is_null(), -EINVAL);
     // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
     // slots are still visited.
     let index = read_key(key);
-    let out = next_key.cast::<u32>();
-    if index >= max_entries {
-        out.write_unaligned(0);
-        return 0;
-    }
-    return_if!(index == max_entries - 1, -ENOENT);
-    out.write_unaligned(index + 1);
+    let next = if index >= max_entries {
+        0
+    } else {
+        return_if!(index + 1 == max_entries, -ENOENT);
+        index + 1
+    };
+    next_key.cast::<u32>().write_unaligned(next);
     0
 }
 pub(crate) unsafe fn fd_lookup(
@@ -154,8 +143,7 @@ pub(crate) unsafe fn fd_update(
     key: *const u8,
     value: *const u8,
 ) -> i64 {
-    let k = read_key(key) as i32;
-    let slot = i32_slot(data, max_entries, k as i64);
+    let slot = i32_slot(data, max_entries, read_key(key) as i32 as i64);
     return_if!(slot.is_null() || value.is_null(), -EINVAL);
     let v = value.cast::<i32>().read_unaligned();
     if kind == 2 {
