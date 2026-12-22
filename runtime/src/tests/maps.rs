@@ -695,6 +695,50 @@ fn handler_bounds() {
     });
 }
 
+fixture!(in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
+    use crate::shm::{handler_manager as hm, segment};
+    use core::sync::atomic::AtomicI32;
+
+    static REUSE: AtomicI32 = AtomicI32::new(0);
+    unsafe extern "C" fn free(fd: i32) {
+        // Try to claim the same fd while its previous payload is being disposed.
+        let rc = bpftime_maps_create(fd, c"early".as_ptr(), attr(ARRAY, 4, 4, 1));
+        REUSE.store(rc, Relaxed);
+    }
+    (*bpftime_config()).allow_non_buildin_map_types = true;
+    let ops = MapOps {
+        free: Some(free),
+        ..Default::default()
+    };
+    assert_eq!(register_map_ops(2000, ops), 0);
+    bpftime_fd_hooks(Some(core::convert::identity), None, None);
+    for reset in [true, false] {
+        create(3, attr(2000, 4, 8, 1));
+        if reset {
+            // Leave a complete payload at RESERVED, as if the publisher died.
+            let slots = segment::table();
+            assert!(hm::claim_live(slots, 3) && hm::installed(slots, 3));
+            assert!(bpftime_handler(3, 0).is_null());
+            assert_eq!(bpftime_reserve_fd(), 4);
+            bpftime_epoch(true);
+        } else {
+            bpftime_close(3);
+        }
+        assert_eq!(REUSE.swap(0, Relaxed), -EEXIST as i32);
+        assert_eq!(bpftime_reserve_fd(), 3);
+    }
+});
+
+fixture!(in_shm, reject_unversioned_map_layouts, || unsafe {
+    // A full-sized segment with the old fixed marker passes the geometry checks.
+    store64(crate::shm::segment::base().cast(), 0x42504654494d4506);
+    let attached = [1, 3].map(|mode| {
+        bpftime_initialize_global_shm(mode);
+        bpftime_global_shm_is_initialized()
+    });
+    assert_eq!(attached, [false, false]);
+});
+
 fixture!(
     in_shm,
     abandoned_reservations_and_external_callbacks,
