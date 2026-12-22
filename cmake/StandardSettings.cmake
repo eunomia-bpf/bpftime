@@ -30,9 +30,6 @@ option(BPFTIME_ENABLE_CUDA_ATTACH "Whether to enable CUDA attach" OFF)
 
 option(BPFTIME_UBPF_JIT "Use uBPF as jit backend." ON)
 option(BPFTIME_LLVM_JIT "Compile native objects in the syscall server" ${BPFTIME_ENABLE_CUDA_ATTACH})
-if(BPFTIME_ENABLE_CUDA_ATTACH AND NOT BPFTIME_LLVM_JIT)
-    message(FATAL_ERROR "BPFTIME_ENABLE_CUDA_ATTACH requires BPFTIME_LLVM_JIT=ON for llvmbpf_vm")
-endif()
 
 option(BPFTIME_WARNINGS_AS_ERRORS "Treat compiler warnings as errors." OFF)
 option(BPFTIME_ENABLE_UNIT_TESTING "Enable unit tests for the projects (from the `test` subfolder)." OFF)

@@ -8,6 +8,7 @@ on:
       - ".github/workflows/test-vm.yml"
       - ".github/actions/ccache/**"
       - "vm/**"
+      - "syscall-server/aot/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -21,6 +22,7 @@ on:
       - ".github/workflows/test-vm.yml"
       - ".github/actions/ccache/**"
       - "vm/**"
+      - "syscall-server/aot/**"
       - "cmake/**"
       - "third_party/**"
       - "CMakeLists.txt"
@@ -117,13 +119,29 @@ jobs:
       # silently executes fewer tests. Raise it when coverage grows.
       shell: bash
       run: |
-        cmake --build vm/build --target bpftime_vm_bpf_conformance_runner -j"$(nproc)"
+        export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH:$(rustc --print target-libdir)/../bin/gcc-ld"
+        cargo build --manifest-path vm/llvm-jit/Cargo.toml --release --locked --offline -p llvmbpf-conformance-plugin --target-dir vm/build
         cmake -S third_party/ubpf/external/bpf_conformance -B bpf_conformance_build -DCMAKE_BUILD_TYPE=Release
         cmake --build bpf_conformance_build --target bpf_conformance_runner -j"$(nproc)"
         bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex "lock_xchg+" \
           --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
-          --plugin_path vm/build/llvm-jit/test/bpf_conformance_runner/bpftime_vm_bpf_conformance_runner \
+          --plugin_path vm/build/release/llvmbpf-conformance-plugin \
           | tee bpf_conformance.log
         passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' bpf_conformance.log)
         echo "bpf_conformance passed: ${passed:-0} (floor 308)"
         test "${passed:-0}" -ge 308
+    - name: bpf_conformance (bpftime AOT objects)
+      shell: bash
+      run: |
+        export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
+        cargo build --release --locked --offline -p bpftime_aot --features llvmbpf-compiler --target-dir vm/build
+        c++ -Ivm/vm-core/include -Ivm/compat/include vm/vm-core/aot_conformance.cpp \
+          vm/build/release/libbpftime_aot.a vm/build/vm-core/libbpftime_vm.a \
+          vm/build/compat/ubpf-vm/ubpf/lib/libubpf.a -ldl -lpthread -o vm/build/aot_conformance
+        # The object compiler rejects local calls. Keep them in the flat-image
+        # run above and exercise all four exchange cases here.
+        bpf_conformance_build/bin/bpf_conformance_runner --cpu_version v4 --exclude_regex '^(rfc9669_)?call_local\.data$' \
+          --test_file_directory third_party/ubpf/external/bpf_conformance/tests \
+          --plugin_path vm/build/aot_conformance | tee aot_conformance.log
+        passed=$(sed -n 's/^Passed \([0-9]*\) out of .*/\1/p' aot_conformance.log)
+        test "${passed:-0}" -ge 310

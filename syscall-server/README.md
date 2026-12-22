@@ -8,9 +8,10 @@ The Linux preload library implements the syscall context in dependency-free
 Keep these files together when copying a build. The preload library opens
 the backend on first use. A missing backend fails the corresponding request.
 
-With `BPFTIME_LLVM_JIT=ON` the backend statically links the local `llvmbpf`
-crate. At `BPF_PROG_LOAD` it publishes the original instructions and a native
-ELF object together. Unsupported objects leave only the bytecode for uBPF.
+With `BPFTIME_LLVM_JIT=ON` the backend statically links the local
+`llvmbpf-compiler` crate. At program load, the backend uses `libLLVM` in
+process to emit a native ELF object alongside the original instructions.
+Unsupported objects leave only the bytecode for uBPF.
 See the [host loading contract](../vm/README.md#2-server-side-aot).
 
 ## Run with userspace eBPF

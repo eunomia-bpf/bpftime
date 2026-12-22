@@ -44,9 +44,12 @@ own storage and error strings.
 
 ### 2. Server-side AOT
 
-The syscall server uses the `llvmbpf` crate to compile supported CPU programs
-during `BPF_PROG_LOAD`. The handler holds bytecode and a relocatable ELF
-object in non-executable shared memory. Programs without an object use uBPF.
+On Linux x86-64, AArch64 and RISC-V 64, the syscall server calls
+`llvmbpf_compiler::compile_aot_object` during `BPF_PROG_LOAD`. The Rust
+compiler emits relocatable ELF in process through `libLLVM`. The handler
+holds bytecode and the object in non-executable shared memory. Other
+architectures, programs with local calls and loads without a compatible
+shared library fall back to bytecode for uBPF.
 `BPFTIME_DISABLE_JIT` selects interpreted execution.
 
 On Linux x86-64, AArch64 and RISC-V 64, `ebpf_load_aot_object` checks ELF64 headers,

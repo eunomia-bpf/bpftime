@@ -190,19 +190,7 @@ jobs:
         if: matrix.container != 'openeuler-2403sp2'
         run: |
           set -e
-          LLVM_CONFIG=""
-          for c in llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15 llvm-config; do
-            if command -v "$c" >/dev/null 2>&1; then LLVM_CONFIG="$c"; break; fi
-          done
-          echo "Using LLVM_CONFIG=${LLVM_CONFIG:-not found}"
-          LLVM_CMAKE_DIR=$([ -n "$LLVM_CONFIG" ] && "$LLVM_CONFIG" --cmakedir 2>/dev/null || true)
-          LLVM_LIBDIR=$([ -n "$LLVM_CONFIG" ] && "$LLVM_CONFIG" --libdir 2>/dev/null || true)
-          if [ -n "$LLVM_CMAKE_DIR" ]; then
-            cmake -DTEST_LCOV=ON -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_STATIC_LIB=ON -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -DLLVM_DIR="$LLVM_CMAKE_DIR" -B build
-          else
-            cmake -DTEST_LCOV=ON -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_STATIC_LIB=ON -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -B build
-          fi
-          if [ -n "$LLVM_LIBDIR" ]; then export LD_LIBRARY_PATH="$LLVM_LIBDIR:$LD_LIBRARY_PATH"; fi
+          cmake -DTEST_LCOV=ON -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_STATIC_LIB=ON -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -B build
           if [ "${{ matrix.container }}" = 'ubuntu-2204' ]; then
             cmake --build build --config Debug --target bpftime_static_target -j$(nproc)
             test -s build/libbpftime.a
@@ -228,21 +216,7 @@ jobs:
         if: matrix.container == 'openeuler-2403sp2'
         run: |
           set -e
-          LLVM_CONFIG=""
-          for c in llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15 llvm-config; do
-            if command -v "$c" >/dev/null 2>&1; then LLVM_CONFIG="$c"; break; fi
-          done
-          LLVM_CMAKE_DIR=$([ -n "$LLVM_CONFIG" ] && "$LLVM_CONFIG" --cmakedir 2>/dev/null || true)
-          LLVM_LIBDIR=$([ -n "$LLVM_CONFIG" ] && "$LLVM_CONFIG" --libdir 2>/dev/null || true)
-          # ENABLE_LLVM_SHARED / BPFTIME_ENABLE_LLVM_PRELOAD are consumed by
-          # the vm/llvm-jit (llvmbpf) submodule CMake, not this repo's scripts:
-          # shared LLVM linkage plus the openEuler ORC-symbol preload workaround.
-          if [ -n "$LLVM_CMAKE_DIR" ]; then
-            cmake -DTEST_LCOV=OFF -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DENABLE_LLVM_SHARED=ON -DBPFTIME_ENABLE_LLVM_PRELOAD=ON -DLLVM_DIR="$LLVM_CMAKE_DIR" -DCMAKE_BUILD_TYPE=Debug -B build
-          else
-            cmake -DTEST_LCOV=OFF -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DENABLE_LLVM_SHARED=ON -DBPFTIME_ENABLE_LLVM_PRELOAD=ON -DCMAKE_BUILD_TYPE=Debug -B build
-          fi
-          if [ -n "$LLVM_LIBDIR" ]; then export LD_LIBRARY_PATH="$LLVM_LIBDIR:$LD_LIBRARY_PATH"; fi
+          cmake -DTEST_LCOV=OFF -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DENABLE_PROBE_WRITE_CHECK=1 -DENABLE_PROBE_READ_CHECK=1 -DCMAKE_BUILD_TYPE=Debug -B build
           cmake --build build --config Debug --target bpftime-agent bpftime-syscall-server libbpf bpftool -j$(nproc)
       
       # Remove unrelated smoke tests; focus on malloc example to validate VM switching
@@ -265,14 +239,10 @@ jobs:
           MALLOC_CHECK_: "0"
           MALLOC_ARENA_MAX: "1"
           LD_BIND_NOW: "1"
-          BPFTIME_LLJIT_DISABLE_EH_FRAME: "1"
-          BPFTIME_LLVM_SONAME: libLLVM-17.so
           ASAN_OPTIONS: verify_asan_link_order=0:abort_on_error=1:disable_coredump=0:handle_segv=1:detect_leaks=0
         run: |
           set -euo pipefail
           ROOT=$(pwd)
-          LLVM_LIBDIR=$(llvm-config --libdir 2>/dev/null || true)
-          export LD_LIBRARY_PATH="${LLVM_LIBDIR:+$LLVM_LIBDIR:}${LD_LIBRARY_PATH:-}"
           SERVER_LIB="$ROOT/build/syscall-server/libbpftime-syscall-server.so"
           AGENT_LIB="$ROOT/build/agent/libbpftime-agent.so"
           test -f "$SERVER_LIB" && test -f "$AGENT_LIB"
@@ -280,7 +250,6 @@ jobs:
           :> "$LOG"
           echo "SERVER_LIB=$SERVER_LIB" >> "$LOG"
           echo "AGENT_LIB=$AGENT_LIB" >> "$LOG"
-          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$LOG"
           ASAN_SONAME=$(gcc -print-file-name=libasan.so 2>/dev/null || true)
           if [ ! -f "$ASAN_SONAME" ]; then
             ALT="/usr/lib/gcc/$(gcc -dumpmachine)/$(gcc -dumpversion)/libasan.so"

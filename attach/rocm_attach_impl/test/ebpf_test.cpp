@@ -60,10 +60,15 @@ int main()
 	data.instructions[3].imm = 14;
 	CHECK(backend.attach(data) == -EINVAL);
 	CHECK(snapshot_rocm_probes().generation == snapshot.generation);
-	// Reject unbound map relocations, malformed wide immediates and jumps
-	// into their continuation before handing bytecode to LLVM.
+	// Reject invalid stack accesses, map relocations and control flow.
 	for (const std::vector<ebpf_inst> &bad :
-	     { std::vector<ebpf_inst>{ { EBPF_OP_LDDW, 1, 1, 0, 0 },
+	     { std::vector<ebpf_inst>{ { EBPF_OP_STDW, 10, 0, -520, 0 },
+				       { EBPF_OP_EXIT, 0, 0, 0, 0 } },
+	       std::vector<ebpf_inst>{ { EBPF_OP_LDXW, 0, 10, -2, 0 },
+				       { EBPF_OP_EXIT, 0, 0, 0, 0 } },
+	       std::vector<ebpf_inst>{ { EBPF_ATOMIC_OPCODE_64, 10, 1, 0, 0 },
+				       { EBPF_OP_EXIT, 0, 0, 0, 0 } },
+	       std::vector<ebpf_inst>{ { EBPF_OP_LDDW, 1, 1, 0, 0 },
 				       {},
 				       { EBPF_OP_EXIT, 0, 0, 0, 0 } },
 	       std::vector<ebpf_inst>{ { EBPF_OP_LDDW, 1, 0, 0, 0 } },
