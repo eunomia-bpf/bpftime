@@ -13,13 +13,7 @@ macro_rules! target {
     ($name:ident, $body:literal) => {
         #[unsafe(naked)]
         extern "C" fn $name(_: u64, _: u64) -> u64 {
-            core::arch::naked_asm!(
-                ".option push",
-                ".option rvc",
-                ".balign 4",
-                $body,
-                ".option pop"
-            );
+            core::arch::naked_asm!(".option push; .option rvc; .balign 4", $body, ".option pop");
         }
     };
 }
@@ -94,10 +88,11 @@ fn emulation() {
     assert!(unsafe { bpftime_trap_valid(to as usize) });
 }
 
-fn split(f: extern "C" fn(u64, u64) -> u64) -> usize {
-    let p = f as usize + 2;
+pub(crate) fn split(addr: usize) -> usize {
+    let p = addr + 2;
     assert_eq!(p % 4, 2);
-    assert_eq!(unsafe { *(p as *const u8) } & 3, 3);
+    assert!(unsafe { *(p as *const u8) & 3 == 3 });
+    assert_eq!(unsafe { patch::decode(p) }.unwrap().len, 4);
     assert!(unsafe { bpftime_trap_valid(p) });
     p
 }
@@ -105,7 +100,7 @@ fn split(f: extern "C" fn(u64, u64) -> u64) -> usize {
 #[test]
 fn split_branch() {
     let _guard = REGISTRY.lock().unwrap();
-    let p = split(branch);
+    let p = split(branch as *const () as usize);
     let before = bpftime_trap_count(0);
     HITS.store(0, Relaxed);
     arm(p, ENTRY, count);
@@ -122,7 +117,7 @@ fn split_branch() {
 #[test]
 fn concurrent_three_phase_patch() {
     let _guard = REGISTRY.lock().unwrap();
-    let p = split(inc);
+    let p = split(inc as *const () as usize);
     let before = bpftime_trap_count(0);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {

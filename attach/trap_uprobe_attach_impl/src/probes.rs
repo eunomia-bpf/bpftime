@@ -8,16 +8,22 @@ use std::time::{Duration, Instant};
 
 pub(super) type Callback = fn(&Regs) -> i32;
 
+pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Callback) -> i32 {
+    unsafe { bpftime_trap_attach(owner, id, addr, kind, cb as Ptr) }
+}
+
 pub(super) fn arm(addr: usize, kind: i32, cb: Callback) {
-    let rc = unsafe { bpftime_trap_attach(addr, kind, addr, kind, cb as Ptr) };
-    assert_eq!(rc, kind);
+    assert_eq!(try_attach(addr, kind, addr, kind, cb), kind);
+}
+
+pub(super) fn try_detach(owner: usize, addr: usize, id: i32) -> (i32, bool) {
+    let mut removed = false;
+    let rc = unsafe { bpftime_trap_detach(owner, addr, id, &mut removed) };
+    (rc, removed)
 }
 
 pub(super) fn detach(addr: usize, id: i32) {
-    let mut removed = false;
-    let rc = unsafe { bpftime_trap_detach(addr, addr, id, &mut removed) };
-    assert_eq!(rc, 0);
-    assert!(removed);
+    assert_eq!(try_detach(addr, addr, id), (0, true));
 }
 
 pub(super) static HITS: AtomicU64 = AtomicU64::new(0);
@@ -27,7 +33,7 @@ pub(super) fn count(_: &Regs) -> i32 {
 }
 
 #[cfg(target_arch = "riscv64")]
-mod riscv;
+pub(super) mod riscv;
 
 pub(super) fn workers(n: u64, work: impl Fn(u64) + Sync) {
     thread::scope(|s| {
@@ -162,10 +168,8 @@ extern "C" {
 }
 #[inline(never)]
 extern "C" fn allocate(n: usize) -> Ptr {
-    unsafe {
-        common::probe_point();
-        malloc(n)
-    }
+    common::probe_point();
+    unsafe { malloc(n) }
 }
 
 #[test]
@@ -243,21 +247,16 @@ fn recursive_malloc() {
 #[test]
 fn reentry() {
     let _guard = REGISTRY.lock().unwrap();
-    #[inline(never)]
-    extern "C" fn nested(x: u64) -> u64 {
-        common::probe_point();
-        x + 5
-    }
     static RESULT: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
-    let addr = nested as *const () as usize;
+    let addr = add_one as *const () as usize;
     arm(addr, ENTRY, |r| {
-        RESULT.store(nested(arch::arg(r, 0).unwrap() * 10), Relaxed);
+        RESULT.store(add_one(arch::arg(r, 0).unwrap() * 10), Relaxed);
         count(r)
     });
-    assert_eq!(nested(1), 6);
+    assert_eq!(add_one(1), 2);
     assert_eq!(HITS.load(Relaxed), 1);
-    assert_eq!(RESULT.load(Relaxed), 15);
+    assert_eq!(RESULT.load(Relaxed), 11);
     detach(addr, ENTRY);
 }
 
@@ -268,11 +267,6 @@ fn chain_sigtrap() {
     extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
         HOST.fetch_add(1, Relaxed);
     }
-    #[inline(never)]
-    extern "C" fn target(x: u64) -> u64 {
-        common::probe_point();
-        x + 100
-    }
     unsafe {
         let mut action: os::SigAction = core::mem::zeroed();
         let mut saved = core::mem::zeroed();
@@ -280,17 +274,17 @@ fn chain_sigtrap() {
         action.sa_flags = os::SA_SIGINFO;
         assert_eq!(os::sigaction(os::SIGTRAP, &action, &mut saved), 0);
         HITS.store(0, Relaxed);
-        let addr = target as *const () as usize;
+        let addr = add_one as *const () as usize;
         arm(addr, ENTRY, count);
-        assert_eq!(target(1), 101);
+        assert_eq!(add_one(1), 2);
         assert_eq!(HITS.load(Relaxed), 1);
         assert_eq!(HOST.load(Relaxed), 0);
         os::raise(os::SIGTRAP);
         assert_eq!(HOST.load(Relaxed), 1);
-        assert_eq!(target(2), 102);
+        assert_eq!(add_one(2), 3);
         assert_eq!(HITS.load(Relaxed), 2);
         detach(addr, 0);
-        assert_eq!(target(3), 103);
+        assert_eq!(add_one(3), 4);
         assert_eq!(HITS.load(Relaxed), 2);
         os::raise(os::SIGTRAP);
         assert_eq!(HOST.load(Relaxed), 2);

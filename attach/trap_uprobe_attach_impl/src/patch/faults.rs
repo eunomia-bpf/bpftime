@@ -21,20 +21,16 @@ pub(super) unsafe fn mprotect(p: Ptr, len: usize, prot: i32) -> i32 {
     let (start, end, fault) = WATCH.get();
     if (start..end).contains(&(p as usize)) {
         let write = prot & PROT_WRITE != 0;
-        match fault {
-            Fault::Write if write => return -1,
-            Fault::Rwx if write && prot & PROT_EXEC != 0 => return -1,
-            Fault::RestoreAlways if !write => return -1,
-            Fault::RestoreOnce | Fault::Rollback if !write => {
-                let next = if matches!(fault, Fault::Rollback) {
-                    Fault::Write
-                } else {
-                    Fault::None
-                };
-                WATCH.set((start, end, next));
-                return -1;
-            }
-            _ => {}
+        let next = match (fault, write) {
+            (Fault::Write, true) | (Fault::RestoreAlways, false) => return -1,
+            (Fault::Rwx, true) if prot & PROT_EXEC != 0 => return -1,
+            (Fault::RestoreOnce, false) => Some(Fault::None),
+            (Fault::Rollback, false) => Some(Fault::Write),
+            _ => None,
+        };
+        if let Some(next) = next {
+            WATCH.set((start, end, next));
+            return -1;
         }
     }
     os::mprotect(p, len, prot)
@@ -53,7 +49,7 @@ const RWX: i32 = RX | PROT_WRITE;
 fn target(cross: bool) -> usize {
     unsafe {
         let page = os::getpagesize() as usize;
-        let p = mmap(null_mut(), 3 * page, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        let p = os::map(3 * page, 0);
         assert_ne!(p, MAP_FAILED);
         // Keep the RX page distinct from any preceding read-only mapping.
         let p = p.add(page);
@@ -86,7 +82,7 @@ fn restored(addr: usize, prot: i32) {
         unsafe { core::slice::from_raw_parts(addr as *const u8, ORIGINAL.len()) },
         ORIGINAL
     );
-    assert_eq!(unsafe { mapping(addr) }.unwrap().0, prot);
+    assert_eq!(mapping(addr).unwrap().0, prot);
 }
 
 #[test]
@@ -102,7 +98,7 @@ fn failed_arm_and_rollback() {
         let addr = target(false);
         deny(fault);
         assert_eq!(
-            unsafe { bpftime_trap_attach(addr, ENTRY, addr, ENTRY, count as Ptr) },
+            probes::try_attach(addr, ENTRY, addr, ENTRY, count),
             -os::EIO
         );
         check(addr, 0);
@@ -113,7 +109,7 @@ fn failed_arm_and_rollback() {
         }
         deny(Fault::None);
         arm(addr, ENTRY, count);
-        assert_eq!(unsafe { mapping(addr) }.unwrap().0, RX);
+        assert_eq!(mapping(addr).unwrap().0, RX);
         check(addr, 1);
         detach(addr, ENTRY);
         restored(addr, RX);
@@ -129,12 +125,7 @@ fn failed_disarm() {
     arm(addr, ENTRY, count);
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
-        let mut removed = false;
-        assert_eq!(
-            unsafe { bpftime_trap_detach(addr, addr, ENTRY, &mut removed) },
-            -os::EIO
-        );
-        assert_eq!(removed, expected);
+        assert_eq!(probes::try_detach(addr, addr, ENTRY), (-os::EIO, expected));
         check(addr, 1);
     }
     restored(addr, RX);
@@ -150,5 +141,5 @@ fn cross_page_permissions() {
     check(addr, 1);
     detach(addr, ENTRY);
     restored(addr, RX);
-    assert_eq!(unsafe { mapping(addr + 2) }.unwrap().0, RWX);
+    assert_eq!(mapping(addr + 2).unwrap().0, RWX);
 }
