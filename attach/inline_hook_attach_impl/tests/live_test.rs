@@ -29,9 +29,12 @@ inline_nested:
 .byte 0x48,0x8d,0xa4,0x24,0,0,0,0
 dec rdi
 jz 2f
-sub rsp,8
+push rbp
+mov rbp,rsp
 call inline_nested
-add rsp,8
+.global stack_recursive
+stack_recursive:
+pop rbp
 inc rax
 ret
 2: mov eax,1
@@ -55,10 +58,12 @@ call stack_caller
 stack_outer:
 pop rbp
 ret
+.balign 16
+.global stack_caller
 stack_caller:
+.byte 0x48,0x8d,0xa4,0x24,0,0,0,0
 push rbp
 mov rbp,rsp
-mov edi,1
 call inline_nested
 stack_inner:
 pop rbp
@@ -129,9 +134,12 @@ inline_nested:
 nop
 subs x0,x0,#1
 b.eq 2f
-str x30,[sp,#-16]!
+stp x29,x30,[sp,#-16]!
+mov x29,sp
 bl inline_nested
-ldr x30,[sp],#16
+.global stack_recursive
+stack_recursive:
+ldp x29,x30,[sp],#16
 2: add x0,x0,#1
 ret
 .balign 16
@@ -155,10 +163,12 @@ bl stack_caller
 stack_outer:
 ldp x29,x30,[sp],#16
 ret
+.balign 16
+.global stack_caller
 stack_caller:
+nop
 stp x29,x30,[sp,#-16]!
 mov x29,sp
-mov x0,#1
 bl inline_nested
 stack_inner:
 ldp x29,x30,[sp],#16
@@ -195,8 +205,10 @@ extern "C-unwind" {
 extern "C" {
     fn inline_sum(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
     fn inline_nested(n: i64) -> i64;
-    // One real frame record followed by an aligned, inaccessible frame pointer.
-    fn stack_entry() -> i64;
+    // The outermost record points to an aligned, inaccessible address.
+    fn stack_entry(depth: i64) -> i64;
+    fn stack_caller();
+    fn stack_recursive();
     fn stack_inner();
     fn stack_outer();
     fn jump_test() -> i32;
@@ -528,18 +540,27 @@ fn live_short_prologue() {
 #[test]
 fn stack_helpers_follow_the_probed_callers() {
     use bpftime_runtime::*;
+    use std::vec::Vec;
     const FD: i32 = 7;
+    type Frames = [u64; 7];
     const USER: u64 = 256;
     #[derive(Default)]
     struct Capture {
-        frames: [u64; 4],
+        frames: Frames,
         bytes: i64,
         id: i64,
     }
     unsafe extern "C" fn run(data: Addr, regs: Addr, _: usize, _: *mut u64) -> i32 {
-        let c = &mut *data.cast::<Capture>();
-        c.bytes = bpftime_get_stack(regs as u64, c.frames.as_mut_ptr() as u64, 32, USER, 0);
+        let mut c = Capture::default();
+        c.bytes = bpftime_get_stack(
+            regs as u64,
+            c.frames.as_mut_ptr() as u64,
+            size_of::<Frames>(),
+            USER,
+            0,
+        );
         c.id = bpftime_get_stackid(regs as u64, FD as u64, USER, 0, 0);
+        (*data.cast::<Vec<Capture>>()).push(c);
         0
     }
     // Keep the global attachment registry and shared memory local to this case.
@@ -565,7 +586,7 @@ fn stack_helpers_follow_the_probed_callers() {
         let attr = MapAttr {
             ty: 7, // BPF_MAP_TYPE_STACK_TRACE
             key_size: 4,
-            value_size: 32,
+            value_size: size_of::<Frames>() as u32,
             max_ents: 128,
             ..Default::default()
         };
@@ -573,28 +594,42 @@ fn stack_helpers_follow_the_probed_callers() {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(register(ctx), 0);
         let pc = inline_nested as Addr;
-        for kind in [ENTRY, LEAVE] {
-            let mut c = Capture::default();
-            let link = attach(ctx, run, (&raw mut c).cast(), pc, kind);
-            assert!(link > 0);
-            assert_eq!(stack_entry(), 1);
-            assert_eq!(detach(ctx, link), 0);
+        for (depth, probe_outer) in [(1, false), (1, true), (4, true)] {
+            let outer = Probe::default();
+            let caller = probe_outer.then(|| outer.link(&outer, stack_caller as Addr, LEAVE));
+            let [mut entries, mut leaves] =
+                core::array::from_fn(|_| Vec::<Capture>::with_capacity(depth));
+            let links = [(ENTRY, &mut entries), (LEAVE, &mut leaves)].map(|(kind, samples)| {
+                let link = attach(ctx, run, core::ptr::from_mut(samples).cast(), pc, kind);
+                assert!(link > 0);
+                link
+            });
+            assert_eq!(stack_entry(depth as i64), depth as i64);
+            for link in links {
+                assert_eq!(detach(ctx, link), 0);
+            }
+            if let Some(id) = caller {
+                outer.unlink(id);
+                assert_eq!(outer.count(), 1);
+            }
             reclaim();
-            assert_eq!(c.bytes, 24);
-            assert!(c.id >= 0, "stack ID {}", c.id);
-            assert_eq!(
-                c.frames,
-                [
-                    pc as u64,
-                    stack_inner as Addr as u64,
-                    stack_outer as Addr as u64,
-                    0
-                ]
-            );
-            let id = c.id as u32;
-            let stored = bpftime_map_lookup_elem(FD, (&raw const id).cast());
-            assert!(!stored.is_null());
-            assert_eq!(stored.cast::<[u64; 4]>().read_unaligned(), c.frames);
+            assert_eq!((entries.len(), leaves.len()), (depth, depth));
+            for (level, (entry, leave)) in entries.iter().zip(leaves.iter().rev()).enumerate() {
+                let mut expected = Frames::default();
+                expected[0] = pc as u64;
+                expected[1..1 + level].fill(stack_recursive as Addr as u64);
+                expected[level + 1] = stack_inner as Addr as u64;
+                expected[level + 2] = stack_outer as Addr as u64;
+                for c in [entry, leave] {
+                    assert_eq!(c.bytes, ((level + 3) * 8) as i64);
+                    assert_eq!(c.frames, expected);
+                    assert!(c.id >= 0, "stack ID {}", c.id);
+                    let id = c.id as u32;
+                    let stored = bpftime_map_lookup_elem(FD, (&raw const id).cast());
+                    assert!(!stored.is_null());
+                    assert_eq!(stored.cast::<Frames>().read_unaligned(), expected);
+                }
+            }
         }
         bpftime_destroy_global_shm();
     }

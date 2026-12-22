@@ -607,6 +607,13 @@ unsafe extern "C" fn destroy(owner: Addr) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn strip_pac(mut pc: u64) -> u64 {
+    // XPACLRI is a no-op on machines without pointer authentication.
+    core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
+    pc
+}
+
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let Some(c) = (*tls!("inline_current", *mut Context)).as_ref() else {
@@ -653,14 +660,11 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
             c.gpr[30]
         }
     };
+    // A tail call can leave another pending return stub even in the saved PC.
+    let mut cursor = usize::MAX;
+    let caller = verihook::resolve_return_pc(caller as usize, c.sp as usize, &mut cursor) as u64;
     #[cfg(target_arch = "aarch64")]
-    let caller = {
-        // A PAC prologue may have signed LR before the hook. XPACLRI is
-        // a no-op on machines without pointer authentication.
-        let mut pc = caller;
-        core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
-        pc
-    };
+    let caller = strip_pac(caller);
     if caller == 0 {
         return 1;
     }
@@ -671,7 +675,15 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
         if !read(fp, &mut record) || record[1] == 0 {
             break;
         }
-        frames.add(n).write(record[1]);
+        // The return slot belongs to a frame above this record's FP.
+        let pc = verihook::resolve_return_pc(
+            record[1] as usize,
+            (fp as usize).saturating_add(1),
+            &mut cursor,
+        ) as u64;
+        #[cfg(target_arch = "aarch64")]
+        let pc = strip_pac(pc);
+        frames.add(n).write(pc);
         n += 1;
         if record[0] <= fp {
             break;
