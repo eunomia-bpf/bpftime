@@ -23,7 +23,7 @@ struct Context {
     registry: AttachRegistry,
     backends: [Backend; 64],
     len: usize,
-    busy: AtomicBool,
+    busy: ExecutionCount,
     readers: ExecutionCount,
     epoch: u64,
     gpu: Ptr,
@@ -148,9 +148,25 @@ unsafe fn unmap<T>(p: *mut T, n: usize) {
         sys::shm::munmap(p.cast(), n);
     }
 }
+// Count only the handoff from GLOBAL to Context.readers. Close admission
+// for the final reader check and unpublish, never across backend callbacks.
+static ADMISSION: AtomicU32 = AtomicU32::new(0);
+const CLOSED: u32 = 1 << 31;
 static GLOBAL: AtomicPtr<Context> = AtomicPtr::new(null_mut());
-unsafe fn current() -> *mut Context {
-    link().map_or_else(|| GLOBAL.load(Acquire), |l| l.ctx)
+// An active link already pins its context. Otherwise pin before lookup,
+// including on a cache miss, and keep the lease through the last use.
+unsafe fn current(frame: &mut Option<LeaseFrame>) -> (*mut Context, Option<Execution<'_>>) {
+    if let Some(l) = link() {
+        return (l.ctx, None);
+    }
+    let c = if ADMISSION.fetch_add(1, Acquire) & CLOSED == 0 {
+        GLOBAL.load(Acquire)
+    } else {
+        null_mut()
+    };
+    let lease = (!c.is_null()).then(|| Execution::enter(&(*c).readers, frame));
+    ADMISSION.fetch_sub(1, Release);
+    (c, lease)
 }
 fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
     let c = c?;
@@ -158,10 +174,12 @@ fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
 }
 pub(super) unsafe fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
+    let mut frame = None;
+    let (ctx, _lease) = current(&mut frame);
     let provider = link()
         .and_then(|l| l.backend.as_ref())
         .and_then(stack)
-        .or_else(|| backend(current().as_ref(), 6).and_then(stack));
+        .or_else(|| backend(ctx.as_ref(), 6).and_then(stack));
     let (walk, object) = some_or_return!(provider, -ENOTSUP as i32);
     let n = walk(object, out.as_mut_ptr(), out.len());
     return_if!(n > out.len() as i32, -EFAULT as i32);
@@ -265,6 +283,15 @@ impl ExecutionCount {
         }
         self.word.fetch_add(1, SeqCst);
     }
+    fn try_pin(&self) -> bool {
+        let generation = u64::from(FORK_GENERATION.load(Ordering::Relaxed));
+        let old = self.word.load(Ordering::Relaxed);
+        (old as u32 == 0 || old >> 32 != generation)
+            && self
+                .word
+                .compare_exchange(old, (generation << 32) | 1, SeqCst, Ordering::Relaxed)
+                .is_ok()
+    }
     fn busy(&self) -> bool {
         let word = self.word.load(SeqCst);
         word as u32 != 0 && (word >> 32) as u32 == FORK_GENERATION.load(Ordering::Relaxed)
@@ -280,8 +307,14 @@ impl Execution<'_> {
         count: &'static ExecutionCount,
         slot: &'a mut Option<LeaseFrame>,
     ) -> Execution<'a> {
-        let head = &(*sys::helpers::local()).leases;
         count.pin();
+        Self::push(count, slot)
+    }
+    unsafe fn push<'a>(
+        count: &'static ExecutionCount,
+        slot: &'a mut Option<LeaseFrame>,
+    ) -> Execution<'a> {
+        let head = &(*sys::helpers::local()).leases;
         let frame = slot.insert(LeaseFrame {
             count,
             prev: head.load(Acquire),
@@ -297,6 +330,7 @@ impl Drop for Execution<'_> {
     }
 }
 pub(super) unsafe fn after_fork() {
+    ADMISSION.store(0, Ordering::Relaxed);
     FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
     // Only the caller's stack survives. Each guard keeps its frame borrowed
     // until it pops, including nested entries for the same counter.
@@ -324,19 +358,11 @@ pub unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, dat
         }
     }
 }
-// An active link already pins its whole tail chain. Other callers
-// must enter before looking up a program, including on a cache miss.
 pub(crate) unsafe fn attached_program(
     fd: i32,
     frame: &mut Option<LeaseFrame>,
 ) -> (*const ProgState, Option<Execution<'_>>) {
-    let (c, lease) = if let Some(l) = link() {
-        (l.ctx, None)
-    } else {
-        let c = GLOBAL.load(Acquire);
-        return_if!(c.is_null(), (null_mut(), None));
-        (c, Some(Execution::enter(&(*c).readers, frame)))
-    };
+    let (c, lease) = current(frame);
     (bpftime_program(c.cast(), fd), lease)
 }
 pub(crate) unsafe fn destroy_program(owner: *const u8) {
@@ -407,7 +433,9 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     Err(if rc < 0 { rc } else { MISSING })
 }
 pub(crate) unsafe fn create_program(fd: i32) -> Program {
-    load(current(), fd).unwrap_or(null_mut())
+    let mut frame = None;
+    let (ctx, _lease) = current(&mut frame);
+    load(ctx, fd).unwrap_or(null_mut())
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
@@ -585,7 +613,23 @@ unsafe fn reset(c: *mut Context, action: i32) -> i32 {
             }
         }
     }
-    return_if!((retiring || !refresh) && (*c).readers.busy(), -EBUSY as i32);
+    if close {
+        return_if!(
+            ADMISSION
+                .compare_exchange(0, CLOSED, Acquire, Ordering::Relaxed)
+                .is_err(),
+            -EBUSY as i32
+        );
+    }
+    let busy = (retiring || !refresh) && (*c).readers.busy();
+    if close {
+        if !busy {
+            let _ = GLOBAL.compare_exchange(c, null_mut(), AcqRel, Acquire);
+        }
+        // A rejected reader may still be subtracting its count.
+        ADMISSION.fetch_and(!CLOSED, Release);
+    }
+    return_if!(busy, -EBUSY as i32);
     if close {
         for b in (*c).backends() {
             if let Some(f) = b.ops.destroy {
@@ -696,10 +740,10 @@ pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 
     let c = ctx.cast::<Context>();
     return_if!(c.is_null(), INVALID);
     let busy = if action == 1 { 0 } else { -EBUSY as i32 };
-    return_if!((*c).busy.swap(true, AcqRel), busy);
-    let rc = pass(c, action, fd);
-    (*c).busy.store(false, Release);
-    rc
+    return_if!(!(*c).busy.try_pin(), busy);
+    let mut frame = None;
+    let _guard = Execution::push(&(*c).busy, &mut frame);
+    pass(c, action, fd)
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 {
@@ -712,21 +756,23 @@ export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => bpftime_ctx_
 export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 5, -1));
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_ctx_destroy(ctx: Ptr) {
+    destroy(ctx);
+}
+unsafe fn destroy(ctx: Ptr) -> i32 {
+    return_if!(ctx.is_null(), 0);
     let c = ctx.cast::<Context>();
-    return_if!(c.is_null());
-    return_if!(bpftime_ctx_run(ctx, 6, -1) < 0);
-    let _ = GLOBAL.compare_exchange(c, null_mut(), AcqRel, Acquire);
+    let rc = bpftime_ctx_run(ctx, 6, -1);
+    return_if!(rc < 0, rc);
     unmap((*c).slots, (*c).n * size_of::<Slot>());
-    unmap(c, size_of::<Context>())
+    unmap(c, size_of::<Context>());
+    0
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 {
     return_if!(ctx.is_null(), 0);
     let rc = bpftime_attach_ctx_destroy_all(ctx);
-    if rc == 0 {
-        bpftime_ctx_destroy(ctx)
-    }
-    rc
+    return_if!(rc < 0, rc);
+    destroy(ctx)
 }
 
 #[cfg(test)]

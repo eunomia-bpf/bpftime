@@ -254,3 +254,72 @@ mod linux {
         }
     );
 }
+
+// Both context lifecycle tests reach the VM through bpftime_ctx_run.
+// Only the native runtime test binary links uBPF.
+#[cfg(map_fixtures)]
+fixture!(
+    shared,
+    fork_preserves_only_callers_busy_context,
+    || unsafe {
+        unsafe extern "C" fn parse(ctx: Ptr, _: Name, _: *mut Ptr) -> i32 {
+            child(|| bpftime_attach_ctx_detach_all(ctx) == -EBUSY as i32);
+            thread::spawn(|| {
+                child(|| {
+                    let ctx = GLOBAL.load(Acquire).cast();
+                    bpftime_ctx_run(ctx, 2, -1) == 0
+                        && bpftime_attach_ctx_detach_all(ctx) == 0
+                        && bpftime_attach_ctx_destroy(ctx) == 0
+                        && GLOBAL.load(Acquire).is_null()
+                });
+            })
+            .join()
+            .unwrap();
+            assert_eq!(bpftime_attach_ctx_detach_all(ctx), -EBUSY as i32);
+            0
+        }
+        let ctx = bpftime_attach_ctx_create().cast::<Context>();
+        (*ctx).backends[0].ops.parse = Some(parse);
+        (*ctx).backends[0].object = ctx.cast();
+        assert_eq!((*ctx).registry.publish(&[2], 0), 0);
+        assert_eq!(probe_event(7, 1, core::ptr::null(), 1, 2, 0), 7);
+        assert_eq!(bpftime_ctx_run(ctx.cast(), 0, -1), 0);
+        assert_eq!(bpftime_attach_ctx_destroy(ctx.cast()), 0);
+        bpftime_close(7);
+    }
+);
+
+#[cfg(map_fixtures)]
+fixture!(isolated, destroy_excludes_attached_program, || unsafe {
+    unsafe extern "C" fn destroy(_: Ptr) {
+        // The last reader check has already run when the backend is released.
+        thread::spawn(|| {
+            let mut frame = None;
+            assert!(attached_program(-1, &mut frame).1.is_none());
+        })
+        .join()
+        .unwrap();
+    }
+    let ctx = bpftime_attach_ctx_create().cast::<Context>();
+    (*ctx).len = 1;
+    (*ctx).backends[0].ops.destroy = Some(destroy);
+    // Pause at the handoff, before the context has any reader leases.
+    ADMISSION.fetch_add(1, Acquire);
+    let loaded = GLOBAL.load(Acquire);
+    let rc = thread::spawn(|| bpftime_attach_ctx_destroy(GLOBAL.load(Acquire).cast()))
+        .join()
+        .unwrap();
+    assert_eq!(rc, -EBUSY as i32);
+    assert_eq!(GLOBAL.load(Acquire), loaded);
+    ADMISSION.fetch_sub(1, Release);
+
+    let mut frame = None;
+    let lease = attached_program(-1, &mut frame).1.unwrap();
+    thread::spawn(|| bpftime_ctx_destroy(GLOBAL.load(Acquire).cast()))
+        .join()
+        .unwrap();
+    assert_eq!(GLOBAL.load(Acquire), ctx);
+    drop(lease);
+    bpftime_ctx_destroy(ctx.cast());
+    assert!(GLOBAL.load(Acquire).is_null());
+});
