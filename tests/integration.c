@@ -19,6 +19,37 @@ extern double fp_fixture(double,double);
 extern uint64_t recursive_fixture(uint64_t), relative_fixture(uint64_t);
 static _Atomic unsigned entries,returns,nested_returns;
 static _Atomic int parked,unpark;
+// Capture both caller PCs before the dispatcher replaces them with return stubs.
+static uintptr_t callers[2];
+static unsigned entered, left;
+static void save_caller(ih_context *c, void *user) {
+    (void)user;
+    assert(ih_saved_return_pc() == 0 && entered < 2);
+#ifdef __x86_64__
+    callers[entered++] = *(uintptr_t *)c->sp;
+#else
+    callers[entered++] = c->gpr[30];
+#endif
+}
+static void check_caller(ih_context *c, void *user) {
+    (void)user;
+    assert(left < 2 && c->retval == left);
+    uintptr_t expected = callers[1 - left++];
+    assert(expected && ih_saved_return_pc() == expected);
+    assert(recursive_fixture(0) == 0); // Reentrant entry bypasses callbacks.
+    assert(ih_saved_return_pc() == expected);
+}
+static void saved_return_pc_test(void) {
+    ih_site *site;
+    ih_options opts = {save_caller, check_caller, 0, 0, IH_QUIESCENT};
+    assert(ih_saved_return_pc() == 0);
+    assert(ih_attach((void *)recursive_fixture, &opts, &site) == 0);
+    assert(recursive_fixture(1) == 1);
+    assert(entered == 2 && left == 2 && callers[0] != callers[1]);
+    assert(ih_saved_return_pc() == 0);
+    assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+}
+
 static void count_return(ih_context*c,void*u){(void)c;(void)u;atomic_fetch_add(&nested_returns,1);}
 __attribute__((noinline,aligned(65536)))
 static uint64_t park_fixture(uint64_t x){atomic_store(&parked,1);while(!atomic_load(&unpark))sched_yield();return x+1;}
@@ -109,6 +140,7 @@ static void pointer_test(void){
     puts("atomic pointer substitution, readonly slot, mismatch, restoration: PASS");
 }
 int main(void){
+    saved_return_pc_test();
     pointer_test();
     for(unsigned round=0;round<8;round++){atomic_store(&live_stop,0);atomic_store(&live_calls,0);atomic_store(&live_hits,0);live_test((round%3)*8);}
     unsigned char original[32];memcpy(original,(void*)fixture,32);

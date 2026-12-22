@@ -659,7 +659,7 @@ readelf --debug-dump=frames target/release/libinline_hook.so
 readelf --debug-dump=frames target/aarch64-unknown-linux-gnu/release/libinline_hook.so
 ```
 
-Both shared objects export exactly the eight functions in
+Both shared objects export exactly the nine functions in
 [exports.map](../ffi/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains

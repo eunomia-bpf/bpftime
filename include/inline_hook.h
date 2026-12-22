@@ -43,6 +43,8 @@ int ih_enable(ih_site *);
 /* NULL stops new reservations. Pending returns sample leave again and always pop.
  * Keep prior callbacks alive through quiescence. Active x86 SHSTK rejects non-NULL. */
 int ih_set_leave(ih_site *, ih_callback);
+/* Returns the saved caller return PC of the current leave callback, or 0 outside one. */
+uintptr_t ih_saved_return_pc(void);
 /* Restore original bytes and unmap. Caller excludes all executions, including
  * pending return stubs and threads between a branch and the active increment. */
 int ih_reclaim_quiescent(ih_site *);

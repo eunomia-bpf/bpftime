@@ -8,7 +8,7 @@ case ${1:-native} in
 esac
 export LC_ALL=C
 lib=$path/libinline_hook
-symbols='ih_attach ih_detach ih_enable ih_got_attach ih_got_find ih_pointer_replace ih_reclaim_quiescent ih_set_leave'
+symbols='ih_attach ih_detach ih_enable ih_got_attach ih_got_find ih_pointer_replace ih_reclaim_quiescent ih_saved_return_pc ih_set_leave'
 test "$(nm -D --defined-only -j "$lib.so" | sort)" = "$(printf '%s\n' $symbols)"
 for symbol in $symbols; do
     readelf -Ws "$lib.a" | awk -v name="$symbol" '
@@ -41,6 +41,7 @@ int ih_attach(void *, const ih_options *, ih_site **);
 int ih_detach(ih_site *);
 int ih_enable(ih_site *);
 int ih_set_leave(ih_site *, callback);
+uintptr_t ih_saved_return_pc(void);
 int ih_reclaim_quiescent(ih_site *);
 int ih_got_attach(void **, const ih_options *, ih_site **);
 int ih_got_find(const char *, const char *, void ***);

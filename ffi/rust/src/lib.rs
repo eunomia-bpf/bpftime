@@ -125,6 +125,7 @@ const _: () = {
 
 #[repr(C)]
 struct Tls {
+    // 0 when idle, 1 during dispatch, the actual return PC during leave.
     guard: AtomicUsize,
     depth: AtomicUsize,
     frames: UnsafeCell<Frames>,
@@ -307,6 +308,19 @@ fn callback_ptr(cb: Option<Callback>) -> *mut () {
     cb.map_or(null_mut(), |f| f as *mut ())
 }
 
+/// Saved caller return PC of the current leave callback, or zero outside one.
+pub fn saved_return_pc() -> usize {
+    match unsafe { (*ih_tls_address().cast::<Tls>()).guard.load(Acquire) } {
+        1 => 0,
+        pc => pc,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ih_saved_return_pc() -> usize {
+    saved_return_pc()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ih_set_leave(handle: Handle, leave: Option<Callback>) -> i32 {
     find(handle)
@@ -487,14 +501,14 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
     let tls = &*ih_tls_address().cast::<Tls>();
     // Publish the guard before inspecting or reserving a TLS frame. An
     // interrupt must never inspect a partially initialized reservation.
-    struct Reset<'a>(&'a AtomicUsize);
+    struct Reset<'a>(&'a AtomicUsize, usize);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
-            self.0.store(0, Release);
+            self.0.store(self.1, Release);
         }
     }
     let guard = tls.guard.swap(1, AcqRel);
-    let _reset = (guard == 0).then_some(&tls.guard).map(Reset);
+    let _reset = Reset(&tls.guard, guard);
     if !s.is_null() && !return_stack::enter((*s).enabled.load(Acquire), guard) {
         return Some((*s).original);
     }
@@ -509,14 +523,18 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
         base.wrapping_add(depth * 8).wrapping_sub(8) == *p as usize,
     ) {
         let s = &*RETURN_SITES.get_unchecked(f.site as usize).load(Acquire);
+        let destination = f.pc.wrapping_add(s.bias);
         if resume {
             c.ip = s.target as u64;
             c.sp = f.sp as u64;
             *p = f.carrier as u64;
-            let leave = core::mem::transmute::<*mut (), Option<Callback>>(s.leave.load(Acquire));
-            invoke(s, leave, c);
+            let leave: Option<Callback> = core::mem::transmute(s.leave.load(Acquire));
+            if let Some(cb) = leave {
+                tls.guard.store(destination.max(1), Release);
+                cb(c, s.user);
+                tls.guard.store(1, Release);
+            }
         }
-        let destination = f.pc.wrapping_add(s.bias);
         let _ = tls.depth.try_update(AcqRel, Acquire, release_step);
         s.active.fetch_sub(1, Release);
         if resume {
@@ -527,42 +545,27 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
     let s = &*s;
     s.active.fetch_add(1, AcqRel);
     c.ip = s.target as u64;
-    invoke(s, s.entry, c);
-    invoke(s, s.replace, c);
-    if c.overridden != 0 {
-        s.active.fetch_sub(1, Release);
-        return None;
+    for cb in [s.entry, s.replace].into_iter().flatten() {
+        cb(c, s.user);
     }
-    if !s.leave.load(Acquire).is_null() {
+    let original = (c.overridden == 0).then_some(s.original);
+    if original.is_some() && !s.leave.load(Acquire).is_null() {
         if let Ok(d) = tls.depth.try_update(AcqRel, Acquire, reserve_step) {
+            let (caller, stub) = (*r, s.stub);
             #[cfg(target_arch = "aarch64")]
-            let caller = if s.pac {
-                authenticate(*r, entry_sp)
+            let (caller, stub) = if s.pac {
+                (authenticate(caller, entry_sp), sign(stub, entry_sp))
             } else {
-                *r
+                (caller, stub)
             };
-            #[cfg(target_arch = "x86_64")]
-            let caller = *r;
             frames.save(d, s.index, entry_sp, caller, *p as usize, s.bias);
             *p = (base + d * 8) as u64;
-            #[allow(unused_mut)]
-            let mut stub = s.stub;
-            #[cfg(target_arch = "aarch64")]
-            if s.pac {
-                stub = sign(stub, entry_sp);
-            }
             *r = stub;
-            return Some(s.original);
+            return original;
         }
     }
     s.active.fetch_sub(1, Release);
-    Some(s.original)
-}
-
-unsafe fn invoke(s: &Site, callback: Option<Callback>, c: &mut Context) {
-    if let Some(cb) = callback {
-        cb(c, s.user);
-    }
+    original
 }
 
 #[cfg(target_arch = "aarch64")]

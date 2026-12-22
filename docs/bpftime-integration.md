@@ -86,6 +86,8 @@ is `ax,bx,cx,dx,si,di,bp,sp,r8,r9,r10,r11,r12,r13,r14,r15`; `flags` and `ip`
 are separate. Initialize `pt_regs` to zero and synthesize x86 user selectors
 `cs=0x33`, `ss=0x2b`, matching the current upstream conversion. On arm64 it is `x0..x30,sp`; `flags` contains NZCV; clear the low four PSTATE mode bits for EL0t. `args` exposes
 six x86 or eight arm64 integer argument registers, and `retval` is RAX or X0.
+During a leave callback, `ih_saved_return_pc()` returns the caller's original
+return address with the unwind bias removed. It returns zero outside leave.
 On return, the separate `sp` field identifies the original entry stack; other registers are the exit
 snapshot. No argument count is inferred, so x86 `args[6..8]` are zero. For stack
 arguments, use the saved entry stack according to the target's calling convention.

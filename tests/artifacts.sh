@@ -32,7 +32,7 @@ memsz=$(printf '%s\n' "$tls" | awk '{print $2}')
 test "$((memsz))" -le 600
 if readelf -Ws "$lib.so" | grep -E "__tls_get_addr|getauxval|__errno_location|\b(malloc|calloc|realloc|free)\b"; then exit 1; fi
 if readelf -V "$lib.so" | awk '/Name:/{print $3}' | grep -Ev "^($versions)$"; then exit 1; fi
-test "$(printf '%s\n' "$exports" | wc -l)" -eq 8
+test "$(printf '%s\n' "$exports" | wc -l)" -eq 9
 # The stripped shared object has no local names. Inspect the release archive.
 body=$("$tool"objdump -dr --no-show-raw-insn --disassemble=ih_dispatch_fast "$lib.a" |
   sed -n '/<ih_dispatch_fast>:/,/^$/p')
