@@ -33,6 +33,8 @@ use ubpf::*;
 
 type Ptr = *mut c_void;
 type Error = *mut *mut c_char;
+// A C caller need not initialize the diagnostic slot before passing it in.
+type ErrorOut<'a> = Option<&'a mut MaybeUninit<*mut c_char>>;
 type Jit = Option<aot::Entry>;
 type Resolve = Option<extern "C" fn(u32) -> u64>;
 
@@ -97,21 +99,20 @@ pub struct Vm {
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
-unsafe fn message(out: Error, reason: &CStr) {
-    if !out.is_null() {
-        *out = strdup(reason.as_ptr());
+fn message(out: ErrorOut, reason: &CStr) {
+    if let Some(out) = out {
+        out.write(unsafe { strdup(reason.as_ptr()) });
     }
 }
 
-// uBPF returns malloc-owned diagnostics. Transfer only on failure.
-unsafe fn with_error<T>(out: Error, call: impl FnOnce(&mut *mut c_char) -> T) -> T {
-    let mut err = null_mut::<c_char>();
+// The uBPF call must return only null or a malloc-owned diagnostic.
+unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut *mut c_char) -> T) -> T {
+    let mut err = null_mut();
     let result = call(&mut err);
     if !err.is_null() {
-        if out.is_null() {
-            free(err.cast())
-        } else {
-            *out = err
+        match out {
+            Some(out) => *out = MaybeUninit::new(err),
+            None => free(err.cast()),
         }
     }
     result
@@ -163,16 +164,14 @@ pub unsafe extern "C" fn ebpf_register(
     if name.is_null() {
         return -1;
     }
-    let Some(slot) = v.helpers.register(id) else {
+    let Some((slot, target)) = v.helpers.register(id) else {
         return -1;
     };
     let rc = ubpf_register(v.raw, slot, name, func);
     if rc != 0 {
         return rc;
     }
-    if let Some(target) = v.helpers.targets.get_mut(slot as usize - 1) {
-        *target = func as usize;
-    }
+    *target = func as usize;
     if CStr::from_ptr(name) == c"bpf_tail_call" {
         return ubpf_set_unwind_function_index(v.raw, slot);
     }
@@ -181,15 +180,15 @@ pub unsafe extern "C" fn ebpf_register(
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Error) -> i32 {
-    let Some(v) = vm.as_ref() else {
-        message(error, c"VM instance is null");
-        return -1;
+    let error = error.cast::<MaybeUninit<_>>().as_mut();
+    let (rc, reason) = match (vm.as_ref(), program_len(len)) {
+        (None, _) => (-1, c"VM instance is null"),
+        _ if code.is_null() => (-1, c"Null bytecode"),
+        (_, Err(err)) => err,
+        (Some(v), Ok(n)) => return load(v, core::slice::from_raw_parts(code, n), error),
     };
-    if code.is_null() {
-        message(error, c"Null bytecode");
-        return -1;
-    }
-    load(v.raw, &v.helpers, code, len, error)
+    message(error, reason);
+    rc
 }
 
 pub unsafe fn ebpf_unload_code(vm: *mut Vm) {
@@ -205,7 +204,7 @@ pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mu
         return -1;
     }
     if let Some((_, entry)) = &v.image {
-        *out = entry(mem, len);
+        out.write(entry(mem, len));
         return 0;
     }
     ubpf_exec(v.raw, mem, len, out)
@@ -213,13 +212,15 @@ pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
+    let error = error.cast::<MaybeUninit<_>>().as_mut();
     let Some(v) = vm.as_ref() else {
         message(error, c"VM instance is null");
         return None;
     };
-    with_error(error, |e| compile(v.raw, e))
+    with_error(error, |e| compile(v, e))
 }
 
+#[forbid(unsafe_code)]
 pub fn ebpf_set_lddw_helpers(
     vm: Option<&mut Vm>,
     fd: Resolve,
@@ -246,6 +247,7 @@ pub unsafe extern "C" fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: 
 }
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
+#[forbid(unsafe_code)]
 pub fn ebpf_aot_signal_safe(
     vm: Option<&Vm>,
     check: extern "C" fn(u32, *const c_void) -> bool,
@@ -309,12 +311,12 @@ mod tests {
         __real_ubpf_destroy(vm);
     }
 
-    fn with_vm(run: impl FnOnce(*mut Vm)) {
+    fn with_vm(run: impl FnOnce(&mut Vm)) {
         unsafe {
             let vm = ebpf_create(c"ubpf".as_ptr());
             assert!(!vm.is_null());
             assert_eq!(CREATED.swap(0, Relaxed), 1);
-            run(vm);
+            run(&mut *vm);
             ebpf_destroy(vm);
             assert_eq!(DESTROYED.swap(0, Relaxed), 1);
         }
@@ -329,20 +331,23 @@ mod tests {
         bytes
     }
 
-    unsafe fn load(vm: *mut Vm, code: &[[u8; 8]], err: Error) -> i32 {
-        ebpf_load(vm, code.as_ptr().cast(), size_of_val(code) as u32, err)
+    fn load(vm: &mut Vm, code: &[[u8; 8]], error: Option<&mut *mut c_char>) -> i32 {
+        let bytes = code.as_flattened();
+        let out = error.map_or(null_mut(), core::ptr::from_mut);
+        unsafe { ebpf_load(vm, bytes.as_ptr(), bytes.len() as u32, out) }
     }
 
-    unsafe fn check_interpreter(vm: *mut Vm) {
+    fn check_interpreter(vm: &mut Vm, code: &[[u8; 8]]) {
+        assert_eq!(load(vm, code, Some(&mut null_mut())), 0);
         let mut result = 0;
-        assert_eq!(ebpf_exec(vm, null_mut(), 0, &mut result), 0);
+        assert_eq!(unsafe { ebpf_exec(vm, null_mut(), 0, &mut result) }, 0);
         assert_eq!(result, 42);
     }
 
-    unsafe fn check_jit(vm: *mut Vm, expected: u64, error: Error) {
+    fn check_jit(vm: &mut Vm, expected: u64) {
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            let jit = ebpf_compile(vm, error);
-            assert_eq!(jit.map(|run| run(null_mut(), 0)), Some(expected));
+            let result = unsafe { ebpf_compile(vm, null_mut()).map(|run| run(null_mut(), 0)) };
+            assert_eq!(result, Some(expected));
         }
     }
 
@@ -354,9 +359,9 @@ mod tests {
             let expected = range.end - 1;
             let mut code: std::vec::Vec<_> = range.map(|n| insn(0xb7, 0, 0, n)).collect();
             code.push(EXIT);
-            with_vm(|vm| unsafe {
-                assert_eq!(load(vm, &code, null_mut()), 0);
-                check_jit(vm, expected as u64, null_mut());
+            with_vm(|vm| {
+                assert_eq!(load(vm, &code, None), 0);
+                check_jit(vm, expected as u64);
             });
         }
     }
@@ -364,24 +369,16 @@ mod tests {
     #[test]
     fn lifetime() {
         with_vm(|_| {});
-        with_vm(|vm| unsafe {
-            let mut error = null_mut();
-            assert!(load(vm, &[insn(0xff, 0, 0, 0)], &mut error) < 0);
-            free(error.cast());
-        });
-        let loaded = |vm| unsafe {
-            let mut error = null_mut();
-            assert_eq!(load(vm, &[insn(0xb7, 0, 0, 42), EXIT], &mut error), 0);
-            check_interpreter(vm);
-        };
+        with_vm(|vm| assert!(load(vm, &[insn(0xff, 0, 0, 0)], None) < 0));
+        let loaded = |vm: &mut Vm| check_interpreter(vm, &[insn(0xb7, 0, 0, 42), EXIT]);
         with_vm(loaded);
-        with_vm(|vm| unsafe {
+        with_vm(|vm| {
             loaded(vm);
-            ebpf_unload_code(vm);
+            unsafe { ebpf_unload_code(vm) };
         });
-        with_vm(|vm| unsafe {
+        with_vm(|vm| {
             loaded(vm);
-            check_jit(vm, 42, &mut null_mut());
+            check_jit(vm, 42);
         });
     }
 
@@ -395,7 +392,7 @@ mod tests {
                 assert_eq!(dup2(writer.as_raw_fd(), 2), 2);
                 let outcome = std::panic::catch_unwind(|| {
                     with_vm(|vm| {
-                        assert_eq!(load(vm, &[insn(0x07, 0, 0, 1), jump, EXIT], null_mut()), 0);
+                        assert_eq!(load(vm, &[insn(0x07, 0, 0, 1), jump, EXIT], None), 0);
                         assert_ne!(ebpf_exec(vm, null_mut(), 0, &mut 0), 0);
                     })
                 });
@@ -414,8 +411,9 @@ mod tests {
         99
     }
 
-    unsafe fn register_helper(vm: *mut Vm, id: u32) {
-        assert_eq!(ebpf_register(vm, id, c"helper".as_ptr(), helper as Ptr), 0);
+    fn register_helper(vm: &mut Vm, id: u32) {
+        let rc = unsafe { ebpf_register(vm, id, c"helper".as_ptr(), helper as Ptr) };
+        assert_eq!(rc, 0);
     }
 
     #[test]
@@ -432,33 +430,28 @@ mod tests {
             EXIT,
         ];
         for register in [false, true] {
-            with_vm(|vm| unsafe {
+            with_vm(|vm| {
                 if register {
                     register_helper(vm, 3);
                 }
-                assert_eq!(load(vm, &local, null_mut()), 0);
-                check_interpreter(vm);
-                check_jit(vm, 42, null_mut());
+                check_interpreter(vm, &local);
+                check_jit(vm, 42);
             });
         }
         for src in [1, 2] {
-            with_vm(|vm| unsafe {
-                assert!(load(vm, &[call(src, 99), EXIT], null_mut()) < 0);
-            });
+            with_vm(|vm| assert!(load(vm, &[call(src, 99), EXIT], None) < 0));
         }
     }
 
     #[test]
     fn retry_preserves_bytecode_and_diagnostics() {
         let (mut first, mut second) = (null_mut(), null_mut());
-        with_vm(|vm| unsafe {
-            let mut code = [insn(0x85, 0, 0, 64), EXIT];
-            let bytes = code.as_mut_ptr().cast();
-            let len = size_of_val(&code) as u32;
-            assert!(ebpf_load(vm, bytes, len, &mut first) < 0 && !first.is_null());
-            assert!(ebpf_load(vm, null(), 0, &mut second) < 0 && !second.is_null());
+        with_vm(|vm| {
+            let code = [insn(0x85, 0, 0, 64), EXIT];
+            assert!(load(vm, &code, Some(&mut first)) < 0 && !first.is_null());
+            assert!(unsafe { ebpf_load(vm, null(), 0, &mut second) } < 0 && !second.is_null());
             register_helper(vm, 64);
-            assert_eq!(ebpf_load(vm, bytes, len, null_mut()), 0);
+            assert_eq!(load(vm, &code, None), 0);
             assert_eq!(code[0], insn(0x85, 0, 0, 64));
         });
         unsafe {

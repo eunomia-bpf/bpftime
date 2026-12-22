@@ -64,9 +64,7 @@ impl<'a> Object<'a> {
         };
         let names = strtab(half(file, 62)?)?;
         let data = file.get(..shoff)?;
-        let mut code = None;
-        let mut sym = None;
-        let mut rela = None;
+        let (mut code, mut sym, mut rela) = (None, None, None);
         for (i, s) in sections.iter().enumerate() {
             let kind = word(s, 4)?;
             let flags = wide(s, 8)?;
@@ -85,13 +83,11 @@ impl<'a> Object<'a> {
                 contents(data, s)?;
             }
             if kind == 4 {
-                let target = sections.get(word(s, 44)?)?;
-                let target_name = name(names, target)?;
-                if section_name.strip_prefix(b".rela")? != target_name {
-                    return None;
-                }
+                let target_name = name(names, sections.get(word(s, 44)?)?)?;
                 // Unwind metadata is never mapped into the executable image.
-                if target_name != b".eh_frame" && rela.replace(s).is_some() {
+                if section_name.strip_prefix(b".rela")? != target_name
+                    || (target_name != b".eh_frame" && rela.replace(s).is_some())
+                {
                     return None;
                 }
             } else if matches!(kind, 9 | 19)
@@ -99,14 +95,13 @@ impl<'a> Object<'a> {
             {
                 return None;
             }
-            if kind == 2 && sym.replace(i).is_some() {
+            if kind == 2 && sym.replace((i, s)).is_some() {
                 return None;
             }
         }
         let (code, text) = code?;
-        let sym = sym?;
-        let s = sections.get(sym)?;
-        let symbols = entries::<24>(file, s)?;
+        let (sym, s) = sym?;
+        let symbols = entries(file, s)?;
         let strings = strtab(word(s, 40)?)?;
         let mut entry = None;
         for symbol in symbols {
@@ -178,11 +173,10 @@ impl<'a> Object<'a> {
             let id = if symbol == b"__lddw_helper_map_val" {
                 None
             } else {
-                let digits = symbol.strip_prefix(b"_bpf_helper_ext_")?;
-                if digits.len() != 4 || !digits.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                Some(digits.iter().fold(0u32, |n, b| n * 10 + (b - b'0') as u32))
+                let digits: &[u8; 4] = symbol.strip_prefix(b"_bpf_helper_ext_")?.try_into().ok()?;
+                Some(digits.iter().try_fold(0u32, |n, &b| {
+                    b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0'))
+                })?)
             };
             apply(offset, id, branch)?;
         }

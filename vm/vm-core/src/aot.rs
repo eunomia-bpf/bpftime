@@ -36,6 +36,7 @@ impl Drop for Image {
 
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
+#[forbid(unsafe_code)]
 fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
     bytes.get_mut(offset..)?.first_chunk_mut()
 }
@@ -91,8 +92,10 @@ pub unsafe fn load(src: *const u8, len: usize, helpers: &Helpers) -> Option<(Ima
     let copy = Image::writable(len)?;
     ptr::copy_nonoverlapping(src, copy.0, len);
     let obj = Object::parse(slice::from_raw_parts(copy.0, len))?;
-    let next = obj.text.len().checked_add(7)? & !7;
+    #[forbid(unsafe_code)]
+    let next = obj.text.len().checked_next_multiple_of(8)?;
     let mut size = next;
+    #[forbid(unsafe_code)]
     obj.relocate(|_, _, branch| {
         size = size.checked_add(if branch { VENEER } else { 0 })?;
         Some(())
