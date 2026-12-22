@@ -1,7 +1,7 @@
 # Trap based uprobe attach backend
 
 The `#![no_std]` Rust engine implements entry, return, override and replacement
-probes. The inline header adapts the existing callbacks to `base_attach_impl`.
+probes. `bpftime_trap_uprobe_register` registers the backend with a C attach context.
 The build selects traps on riscv64. The x86_64 and aarch64 decoders support
 a subset of entry instructions and leave the platform defaults unchanged.
 
@@ -58,7 +58,7 @@ a subset of entry instructions and leave the platform defaults unchanged.
   existing behavior.
 - Native callbacks and manually supplied opaque eBPF callbacks must themselves
   obey the async-signal-safe contract: no allocation, locks, logging, throwing,
-  or attach/detach operations. The backend cannot inspect arbitrary C++ code.
+  or attach/detach operations. The backend cannot inspect arbitrary native code.
   Runtime BPF execution rejects an unprepared program even if called manually
   from such a callback. `generate_stack` returns null on this backend.
 - Patching a 4-byte instruction at a 2-byte boundary uses a three-phase
@@ -130,21 +130,29 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 
 | File | Purpose |
 |---|---|
-| `include/trap_uprobe_attach_impl.hpp` | Public `trap_attach_impl` class |
 | `src/lib.rs`, `src/patch.rs` | Probe registration, code patches and page permissions |
-| `../base_attach_impl/uprobe_attach_private_data.hpp` | Shared private data (`addr` or `module:offset`) |
-| `../base_attach_impl/uprobe_attach_utils.hpp` | Shared Frida-free symbol / module resolution |
-| `../base_attach_impl/uprobe_attach_types.hpp` | Shared attach type ids and callback signatures |
+| `../common/uprobe.rs` | Target parsing (`addr` or `module:offset`) |
+| `../base_attach_impl/uprobe.h` | Symbol and module resolution |
+| `bindings.c` | Test-only C adapter for the native API and late injection tests |
 | `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
 | `tests/unit/` | Workspace tests for probe dispatch and patch failures |
-| `tests/` | Rust integration tests for the inline manager and late injection |
+| `tests/` | Rust integration tests for the native API and late injection |
 
 The tests run natively and under `qemu-user` for riscv64; see
 [the cross-build workflow](../../.github/workflows/test-riscv64.yml).
 The Rust late-injection test loads `libbpftime_trap_late_module.so` after creating
 its worker threads. The module counts handler-reachable allocation, mutex and
-dynamic-TLS calls. CTest registers it as `bpftime_trap_late_injection`.
+dynamic-TLS calls. From the repository root on Linux, run both fixtures with:
+
+```bash
+cargo build --release --locked --offline -p bpftime_trap --features bpftime_attach_base,bpftime_runtime/std
+export BPFTIME_TRAP_MODULE="$PWD/target/release/libbpftime_trap_late_module.so"
+cc -O2 -fPIC -shared -Iattach/base_attach_impl attach/trap_uprobe_attach_impl/{bindings.c,tests/audit.c} \
+  target/release/libbpftime_trap.a -Wl,-z,defs -Wl,--wrap={malloc,calloc,realloc,free,pthread_mutex_lock,__tls_get_addr} \
+  -ldl -lm -pthread -o "$BPFTIME_TRAP_MODULE"
+cargo test --locked --offline -p bpftime_trap --features bpftime_attach_base,bpftime_runtime/std --test api_test --test late_test
+```
 
 With runtime unit testing and libbpf enabled, run `bpftime_runtime_tests` on
 native RISC-V to cover the complete runtime link admission path. The QEMU

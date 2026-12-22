@@ -4,7 +4,7 @@ dir := $(root)/build/example/attach_implementation
 controller := $(dir)/controller/attach_impl_example_controller
 adaptor := $(abspath $(dir))/libattach_impl_example_nginx_plugin_adaptor.so
 CPPFLAGS += -I$(root)/runtime/include -I$(out)/include -I$(root)/vm/compat/include \
- -I$(root)/vm/vm-core/include -I$(root)/attach/base_attach_impl \
+ -I$(root)/vm/vm-core/include \
  -I$(root)/attach/simple_attach_impl/include -I$(root)/third_party/spdlog/include \
  -I$(root)/tools/object -I../minimal/.output
 CXXFLAGS += -std=c++20 -fPIC
@@ -28,6 +28,6 @@ $(controller): controller/controller.cpp controller/request_filter.bpf.c
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DEBPF_PROGRAM_PATH='"$(abspath $@).bpf.o"' $< $(out)/object.o \
 	  $(out)/libbpftime_standalone.a ../minimal/.output/libbpf.a -lelf -lz $(LDLIBS) -o $@
 
-$(adaptor): nginx_plugin_adaptor/nginx_plugin_adaptor.cpp
+$(adaptor): nginx_plugin_adaptor/nginx_plugin_adaptor.cpp controller/request_filter.h
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -shared $< $(out)/libbpftime_simple.a $(LDLIBS) -o $@

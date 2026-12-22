@@ -5,7 +5,7 @@ type Ptr = *mut core::ffi::c_void;
 #[cfg(target_os = "linux")]
 pub use bpftime_attach_common::linux;
 include!("../common/callback.rs");
-// Native clients can supply the inline storage from attach_callback.h.
+// Native clients can supply the suppression flag declared in attach_callback.h.
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(
     ".pushsection .bss",
