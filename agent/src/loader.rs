@@ -9,7 +9,7 @@ extern "C" {
 pub(super) unsafe fn preload_ready() -> bool {
     let cfg = agent_config();
     bootstrap(&mut *cfg.cast_mut());
-    !skip_agent(null()) && bpftime_rs_shm_exists((*cfg).global_shm_name.as_ptr())
+    !skip_agent(null()) && bpftime_rs_shm_status((*cfg).global_shm_name.as_ptr()) == 0
 }
 
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {

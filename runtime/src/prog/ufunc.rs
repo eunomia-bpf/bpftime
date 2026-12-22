@@ -46,9 +46,7 @@ pub fn register(id: u64, f: Ufunc) {
 
 // Writers must serialize setup. Only resolution extends name lookup.
 pub fn resolve(mut f: Ufunc, lookup: impl FnOnce(&CStr) -> Ptr) -> i32 {
-    let Ok(name) = CStr::from_bytes_until_nul(&f.name) else {
-        return -1;
-    };
+    let name = some_or_return!(CStr::from_bytes_until_nul(&f.name).ok(), -1);
     f.func = lookup(name);
     let i = COUNT.load(Relaxed);
     return_if!(f.func.is_null() || i >= SLOTS.len() - 1, -1);

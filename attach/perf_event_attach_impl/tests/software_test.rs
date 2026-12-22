@@ -18,7 +18,7 @@ extern "C" {
 }
 
 fn event(cpu: i32) -> i32 {
-    let fd = unsafe { bpftime_add_software_perf_event_at(-1, cpu, 0, 0) };
+    let fd = unsafe { probe_event(-1, cpu, core::ptr::null(), 0, 1, 0) };
     assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
     fd
 }
@@ -27,13 +27,12 @@ fn page() -> usize {
 }
 fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
     unsafe {
-        let mut err = 0;
         *__errno_location() = 33;
-        let p = bpftime_get_software_perf_event_raw_buffer(fd, page() + len, &mut err);
-        assert_eq!(
-            (p.is_null(), err, *__errno_location()),
-            (expected != 0, expected, 33)
-        );
+        let mapped = perf_mapping(bpftime_perf_data(fd), page() + len);
+        assert_eq!(mapped.err().unwrap_or(0), i64::from(expected));
+        assert_eq!(*__errno_location(), 33);
+        let p = mapped.unwrap_or(null_mut());
+        assert_eq!(p.is_null(), expected != 0);
         p
     }
 }
@@ -283,13 +282,13 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         ..unsafe { zeroed() }
     };
     unsafe {
-        (*bpftime_tls_state()).sample = &sample;
-        let tp_offset = bpftime_get_current_task_tpbase_offset() as usize;
-        let task = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
+        (*helper_tls()).sample = &sample;
+        let tp_offset = tp_offset() as usize;
+        let task = current_task() as usize;
         assert_ne!(task, 0);
         for (src, val) in [(task + tp_offset, sample.fsbase), (sample.stack_rsp, stack)] {
             let mut out = 0u64;
-            assert_eq!(bpftime_probe_read((&raw mut out) as usize, 8, src, 0, 0), 0);
+            assert_eq!(probe((&raw mut out) as usize, 8, src), 0);
             assert_eq!(out, val);
         }
         let mut text = [0u8; 32];
@@ -298,7 +297,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         let n = bpf_probe_read_str(dst, text.len(), target.as_ptr() as u64, 0, 0);
         assert_eq!(n, target.count_bytes() as i64 + 1);
         assert_eq!(CStr::from_bytes_until_nul(&text).unwrap(), target);
-        (*bpftime_tls_state()).sample = null();
+        (*helper_tls()).sample = null();
     }
     let out = map(2, 3);
     let mut host = 0x1122334455667788u64;
@@ -329,11 +328,11 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     let c = Collector::new();
     sample.pid = i32::MAX;
     unsafe {
-        (*bpftime_tls_state()).sample = &sample;
+        (*helper_tls()).sample = &sample;
     }
     c.run(fd, &mut ());
     unsafe {
-        (*bpftime_tls_state()).sample = null();
+        (*helper_tls()).sample = null();
     }
     assert_eq!(host, 0x1122334455667788);
     assert_eq!(
@@ -435,7 +434,7 @@ fn counting(main: bool) -> (i32, i32) {
 fn subscribe(child: &Child, rate: u64, program: i32, cpu: i32) -> i32 {
     let fd = event(cpu);
     unsafe {
-        let rc = bpftime_configure_software_perf_event(fd, rate, true, child.0, true);
+        let rc = configure_perf(fd, rate, true, child.0, true);
         assert_eq!(rc, 0);
         assert!(bpftime_attach_perf_to_bpf(fd, program) >= 0);
     }
@@ -668,7 +667,7 @@ fn mmapable_array_uses_kernel_stride() {
             assert_eq!(got, u);
         }
         assert_eq!(
-            bpftime_map_delete_elem(map, std::ptr::from_ref(&4).cast()),
+            bpftime_map_delete_elem_with_origin(map, std::ptr::from_ref(&4).cast(), true),
             0
         );
         assert_eq!(bpf_map_lookup_elem(fd, &4, &mut got), 0);

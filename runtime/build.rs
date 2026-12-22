@@ -169,15 +169,9 @@ fn main() {
         "typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n\
          typedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n"
     );
-    let src = [
-        "ffi",
-        "handler/table",
-        "handler/storage",
-        "shm/async_ring",
-        "attach/owner",
-    ]
-    .map(|s| fs::read_to_string(format!("src/{s}.rs")).unwrap())
-    .join("\n");
+    let src = ["ffi", "handler/table", "handler/storage", "attach/owner"]
+        .map(|s| fs::read_to_string(format!("src/{s}.rs")).unwrap())
+        .join("\n");
     for block in src.split("record!(").skip(1) {
         let (name, body) = block.split_once('{').unwrap();
         let name = name.trim();
@@ -187,7 +181,8 @@ fn main() {
         let body = body.split_once('}').unwrap().0;
         structs.push_str(&format!("typedef struct {name} {{\n"));
         for field in body.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-            let (key, ty) = field.split_once(':').unwrap();
+            let decl = field.split_once('=').map_or(field, |(decl, _)| decl);
+            let (key, ty) = decl.split_once(':').unwrap();
             let key = key.trim();
             if let Some(array) = ty.trim().strip_prefix('[') {
                 let (elem, len) = array.trim_end_matches(']').split_once(';').unwrap();
@@ -198,26 +193,6 @@ fn main() {
         }
         structs.push_str(&format!("}} {name};\n"));
     }
-    // Dispatch's i32 constants are map IDs. Check them against the native enum.
-    let dispatch = fs::read_to_string("src/map/dispatch.rs").unwrap();
-    structs.push_str("#define BPFTIME_RS_MAP_TYPES(X)");
-    for line in dispatch.lines().filter_map(|s| {
-        s.strip_prefix("pub(crate) ")
-            .unwrap_or(s)
-            .strip_prefix("const ")
-    }) {
-        if let Some((name, value)) = line.split_once(": i32 = ") {
-            let name = match name {
-                "EXTENSION" => continue,
-                "MAP_TYPE_MAX" => "MAX",
-                "GPU_HASH" => "GPU_HASH_MAP",
-                name => name,
-            };
-            let id: i32 = value.trim_end_matches(';').parse().unwrap();
-            structs.push_str(&format!(" \\\n    X({name}, {id})"));
-        }
-    }
-    structs.push('\n');
     let mut protos: Vec<_> = src
         .match_indices("#[no_mangle]")
         .chain(src.match_indices("export!("))

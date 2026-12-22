@@ -115,11 +115,7 @@ extern "C" fn disable() {
     STATE.store(-1, Release)
 }
 unsafe fn init() -> bool {
-    init_once(
-        &STATE,
-        || STARTER.load(Acquire) == bpftime_tls_state(),
-        || setup(),
-    )
+    init_once(&STATE, || STARTER.load(Acquire) == helper_tls(), || setup())
 }
 unsafe fn setup() -> bool {
     let _guard = Starting::enter();
@@ -159,7 +155,7 @@ static STARTER: AtomicPtr<HelperTls> = AtomicPtr::new(null_mut());
 pub(super) struct Starting;
 impl Starting {
     pub(super) unsafe fn enter() -> Self {
-        STARTER.store(bpftime_tls_state(), Release);
+        STARTER.store(helper_tls(), Release);
         Self
     }
 }
@@ -170,7 +166,7 @@ impl Drop for Starting {
 }
 unsafe fn active() -> bool {
     let owner = STARTER.load(Acquire);
-    if (!owner.is_null() && owner == bpftime_tls_state()) || !init() {
+    if (!owner.is_null() && owner == helper_tls()) || !init() {
         return false;
     }
     #[cfg(feature = "cuda")]

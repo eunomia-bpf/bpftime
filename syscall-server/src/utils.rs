@@ -19,9 +19,7 @@ const NAME: Name = (&raw const SHM_NAME).cast();
 struct Lifecycle(i32);
 impl Drop for Lifecycle {
     fn drop(&mut self) {
-        if self.0 >= 0 {
-            bpftime_rs_lifecycle_unlock(self.0)
-        }
+        lifecycle_unlock(self.0)
     }
 }
 fn live(server: bool, skip: i32) -> bool {
@@ -43,7 +41,12 @@ extern "C" fn detach() {
     unsafe {
         // Late teardown may have already unmapped both pid tables.
         if bpftime_global_shm_is_initialized() {
-            let _lock = owner.then(|| Lifecycle(bpftime_rs_lifecycle_lock(NAME, false)));
+            let _lock = owner.then(|| {
+                Lifecycle(lifecycle_lock(
+                    core::ffi::CStr::from_ptr(NAME).to_bytes(),
+                    false,
+                ))
+            });
             let _ = pid_slots(true).is_some_and(|s| update_pid(s, pid, false));
             if owner && !live(true, -1) && !live(false, -1) {
                 bpftime_rs_shm_remove(NAME);
@@ -62,7 +65,10 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
     log_output::message(2, b"Initialize syscall server");
     SHM_NAME = (*agent_config()).global_shm_name;
     OWNER.store(pid, Release);
-    let _lock = Lifecycle(bpftime_rs_lifecycle_lock(NAME, false));
+    let _lock = Lifecycle(lifecycle_lock(
+        core::ffi::CStr::from_ptr(NAME).to_bytes(),
+        false,
+    ));
     bpftime_initialize_global_shm(3); // SHM_CREATE_OR_OPEN
     if !bpftime_global_shm_is_initialized() {
         return -5;

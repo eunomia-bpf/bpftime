@@ -95,14 +95,14 @@ unsafe fn register(mut install: impl FnMut(u64, Ufunc)) {
 unsafe fn resolve_ufuncs() {
     register(|_, info| {
         assert_eq!(
-            bpftime_ufunc_resolve_from_info(info, Some(find_function_addr_by_name)),
+            resolve_ufunc(info, |name| find_function_addr_by_name(name.as_ptr())),
             0
         )
     });
 }
 
 unsafe fn ufunc() {
-    register(|id, info| bpftime_ufunc_register_ufunc(id, info));
+    register(register_ufunc);
     let mut code = program("ufunc", c"");
     let mut p = Program::new(&mut code, VM);
     p.group(3);
@@ -235,7 +235,7 @@ unsafe fn shm() {
             0
         );
         assert_eq!(
-            bpftime_add_ureplace_or_override(3, -1, c"".as_ptr(), offset(target as Ptr) as u64, true),
+            probe_event(3, -1, c"".as_ptr(), offset(target as Ptr) as u64, 1009, 0),
             3
         );
         assert_eq!(

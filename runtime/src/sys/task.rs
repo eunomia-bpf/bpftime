@@ -159,6 +159,8 @@ pub fn contains(src: usize, n: usize) -> bool {
         n,
     )
 }
+/// # Safety
+/// Keep the session mapped while reading task offsets and using the returned thread-local image.
 pub unsafe fn current() -> u64 {
     return_if!(!SUPPORTED, 0);
     let t = local();

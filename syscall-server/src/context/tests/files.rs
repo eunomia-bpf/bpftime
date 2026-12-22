@@ -120,12 +120,12 @@ fn mappings() {
         let rb = ring();
         let consumer = map(rb, page, 3, 0);
         let producer = map(rb, 3 * page, 1, page);
-        assert_eq!(consumer, bpftime_get_ringbuf_consumer_page(rb) as i64);
-        assert_eq!(producer, bpftime_get_ringbuf_producer_page(rb) as i64);
+        assert_eq!(consumer, ring_view(rb).tail.cast::<u8>() as i64);
+        assert_eq!(producer, ring_view(rb).head.cast::<u8>() as i64);
         unmap(consumer, page);
         unmap(producer, 3 * page);
         release(rb);
-        let sw = check(bpftime_add_software_perf_event_at(-1, 0, 0, 0));
+        let sw = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
         let perf = map(sw, 2 * page, 3, 0);
         assert!(perf > 0);
         unmap(perf, 2 * page);
@@ -509,7 +509,7 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         let src = data.cast::<u64>();
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
-        let read = |p| bpftime_probe_read(addr, 8, p, 0, 0);
+        let read = |p| bpftime_runtime_rs::probe(addr, 8, p);
         if read(src as usize) == 0 && dst == *src && read(1) == -i64::from(EFAULT) {
             *src += 1;
         }

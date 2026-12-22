@@ -19,20 +19,7 @@ pub(crate) use bpf::*;
 #[cfg(target_os = "linux")]
 #[inline(always)]
 pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )))]
-    let rc = {
-        let _ = (nr, a, b, c, d, e, f);
-        -38 // ENOSYS
-    };
-    #[cfg(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    ))]
+    // build.rs rejects unsupported targets before compiling this module.
     let rc: isize;
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
@@ -58,23 +45,13 @@ pub(crate) fn bloom_seed() -> u32 {
 #[cfg(target_os = "linux")]
 pub(crate) fn bloom_seed() -> u32 {
     let mut seed = 0u32;
-    #[cfg(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    ))]
     unsafe {
         const GRND_NONBLOCK: usize = 1;
-        let nr = if cfg!(target_arch = "x86_64") {
-            318
-        } else {
-            278
-        };
+        let nr = if crate::sys::helpers::X86 { 318 } else { 278 };
         let rc = raw(nr, [&raw mut seed as usize, 4, GRND_NONBLOCK, 0, 0, 0]);
         return_if!(rc == 4, seed);
     }
-    // Reuse the monotonic clock, sequence and stack mix on other ABIs
-    // and when nonblocking entropy is unavailable.
+    // Reuse the clock, sequence and stack mix when nonblocking entropy is unavailable.
     crate::prog::helpers::algorithms::seed(seed.into(), &raw mut seed as usize as u64) as u32
 }
 

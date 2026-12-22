@@ -2,9 +2,6 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn update(slots: &[AtomicI32], pid: i32, add: bool) -> bool {
-    update_pid(slots, pid, add)
-}
 fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
     slots
         .iter()
@@ -13,33 +10,31 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
         .collect()
 }
 
-#[test]
-fn reused_descriptor_and_abandoned_install() {
-    shared(|| unsafe {
-        let slots = segment::table();
-        let open = || bpftime_tracepoint_create(7, 1, 1);
-        assert_eq!(open(), 7);
-        let old = fd_ticket(7);
-        let mut link: Link = core::mem::zeroed();
-        link.bindings = [(7, old); 3];
-        assert!(link.valid());
-        bpftime_close(7);
-        assert!(!link.valid());
-        assert_eq!(open(), 7);
-        assert!(!link.valid());
-        child(|| handler_manager::claim_live(slots, 7));
-        bpftime_epoch(true);
-        assert_eq!(open(), 7);
-    })
-}
+fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
+    let slots = segment::table();
+    let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
+    assert_eq!(open(), 7);
+    let old = fd_ticket(7);
+    let mut link: Link = core::mem::zeroed();
+    link.bindings = [(7, old); 3];
+    assert!(link.valid());
+    bpftime_close(7);
+    assert!(!link.valid());
+    assert_eq!(open(), 7);
+    assert!(!link.valid());
+    child(|| handler_manager::claim_live(slots, 7));
+    bpftime_epoch(true);
+    assert_eq!(open(), 7);
+});
 
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[test]
-fn queued_frame_expires_and_replay_keeps_sample() {
-    isolated(|| unsafe {
+fixture!(
+    isolated,
+    queued_frame_expires_and_replay_keeps_sample,
+    || unsafe {
         env::set_var("BPFTIME_ASYNC_EXEC", "*:1");
         bpftime_initialize_global_shm(0);
         bpftime_remove_global_shm();
@@ -50,15 +45,15 @@ fn queued_frame_expires_and_replay_keeps_sample() {
         assert_eq!(p.fd, 7);
         p.ticket = fd_ticket(7);
         p.name = c"tail".as_ptr();
-        assert!(bpftime_enter_bpf_exec(true));
+        assert!(execution_tls().enter(true));
         let enqueue = || sys::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
         assert!(enqueue());
-        let frame = &bpftime_async_slot(platform::tls().slot.get())
+        let frame = &ring_slot(bpftime_async_ring(), platform::tls().slot.get())
             .as_ref()
             .unwrap()
             .frame;
         assert_eq!(frame.target_ticket, p.ticket);
-        bpftime_leave_bpf_exec();
+        execution_tls().leave();
         assert_eq!(frame.ready.load(Acquire), 1);
         let mut sample: PerfSample = core::mem::zeroed();
         sample.pid = 42;
@@ -66,66 +61,59 @@ fn queued_frame_expires_and_replay_keeps_sample() {
         sample.has_cookie = true;
         sample.attach_cookie = 123;
         (*tls()).sample = &sample;
-        assert!(bpftime_enter_bpf_exec(true));
+        assert!(execution_tls().enter(true));
         assert!(!enqueue());
-        assert_eq!(bpftime_get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
+        assert_eq!(get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
         let mut value = 0;
         assert_eq!(bpftime_get_current_thread_cookie(&mut value), 1);
         assert_eq!(value, 123);
-        bpftime_leave_bpf_exec();
+        execution_tls().leave();
         (*tls()).sample = core::ptr::null();
         bpftime_epoch(true);
         assert_eq!(frame.ready.load(Acquire), 0);
         bpftime_destroy_global_shm();
-    })
-}
+    }
+);
 
 #[test]
 fn pid_set() {
     let slots = [const { AtomicI32::new(0) }; 1024];
     for pid in [11, 11, 22, 0, -1] {
-        assert_eq!(update(&slots, pid, true), pid > 0);
+        assert_eq!(update_pid(&slots, pid, true), pid > 0);
     }
     assert_eq!(snapshot(&slots), [11, 22].into());
-    assert!(update(&slots, 11, false));
-    assert!(!update(&slots, 11, false));
+    assert!(update_pid(&slots, 11, false));
+    assert!(!update_pid(&slots, 11, false));
     assert_eq!(snapshot(&slots), [22].into());
-    assert!(update(&slots, 22, false));
-    thread::scope(|scope| {
-        for t in 0..8 {
-            let slots = &slots;
-            scope.spawn(move || {
-                for _ in 0..200 {
-                    for pid in 1 + t * 16..=16 + t * 16 {
-                        assert!(update(slots, pid, true));
-                        assert!(update(slots, pid, false));
-                    }
-                }
-            });
+    assert!(update_pid(&slots, 22, false));
+    crate::ffi::tests::parallel(8, |t| {
+        let start = t as i32 * 16;
+        for _ in 0..200 {
+            for pid in start + 1..=start + 16 {
+                assert!(update_pid(&slots, pid, true));
+                assert!(update_pid(&slots, pid, false));
+            }
         }
     });
     assert!(snapshot(&slots).is_empty());
     for pid in 1..=128 {
-        assert!(update(&slots, pid, true));
+        assert!(update_pid(&slots, pid, true));
     }
     assert_eq!(snapshot(&slots), (1..=128).collect());
 }
 
-#[test]
-fn reentry_skips_once() {
-    isolated(|| unsafe {
-        let lock = ShmLock::default();
-        assert!(lock.init());
-        let before = bpftime_shm_lock_trylock_skips();
-        preserves_errno(0, || {
-            assert!(bpftime_shm_lock_try_acquire(&lock));
-            assert!(lock.try_lock_bounded(1).is_none());
-        });
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
-        bpftime_shm_lock_release(&lock);
-        lock.destroy();
-    })
-}
+fixture!(isolated, reentry_skips_once, || unsafe {
+    let lock = ShmLock::default();
+    assert!(lock.init());
+    let before = bpftime_shm_lock_trylock_skips();
+    preserves_errno(0, || {
+        assert!(bpftime_shm_lock_try_acquire(&lock));
+        assert!(lock.try_lock_bounded(1).is_none());
+    });
+    assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
+    bpftime_shm_lock_release(&lock);
+    lock.destroy();
+});
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -139,37 +127,34 @@ mod linux {
         fn waitid(kind: i32, pid: i32, info: *mut [u64; 16], flags: i32) -> i32;
     }
 
-    #[test]
-    fn dead_slots_and_killed_writer() {
-        shared(|| unsafe {
-            let slots = [const { AtomicI32::new(0) }; 4];
-            assert!(update(&slots, getpid(), true));
-            for _ in 0..3 {
-                assert!(update(&slots, child(|| true), true));
+    fixture!(shared, dead_slots_and_killed_writer, || unsafe {
+        let slots = [const { AtomicI32::new(0) }; 4];
+        assert!(update_pid(&slots, getpid(), true));
+        for _ in 0..3 {
+            assert!(update_pid(&slots, child(|| true), true));
+        }
+        assert!(update_pid(&slots, getppid(), true));
+        assert_eq!(snapshot(&slots), [getpid(), getppid()].into());
+        let pid = fork();
+        if pid == 0 {
+            loop {
+                bpftime_agent_pid(getpid(), true);
+                bpftime_agent_pid(getpid(), false);
             }
-            assert!(update(&slots, getppid(), true));
-            assert_eq!(snapshot(&slots), [getpid(), getppid()].into());
-            let pid = fork();
-            if pid == 0 {
-                loop {
-                    bpftime_agent_pid(getpid(), true);
-                    bpftime_agent_pid(getpid(), false);
-                }
-            }
-            assert!(pid > 0);
-            usleep(50000);
-            assert_eq!(kill(pid, 9), 0);
-            assert_eq!(wait(pid), 9);
-            for _ in 0..2 {
-                assert!(bpftime_agent_pid(getpid(), true));
-            }
-            assert!(pid_slots(false)
-                .unwrap()
-                .iter()
-                .any(|slot| slot.load(Acquire) == getpid()));
-            assert!(bpftime_agent_pid(getpid(), false));
-        });
-    }
+        }
+        assert!(pid > 0);
+        usleep(50000);
+        assert_eq!(kill(pid, 9), 0);
+        assert_eq!(wait(pid), 9);
+        for _ in 0..2 {
+            assert!(bpftime_agent_pid(getpid(), true));
+        }
+        assert!(pid_slots(false)
+            .unwrap()
+            .iter()
+            .any(|slot| slot.load(Acquire) == getpid()));
+        assert!(bpftime_agent_pid(getpid(), false));
+    });
 
     #[derive(Default)]
     struct Region {
@@ -177,9 +162,10 @@ mod linux {
         inside: AtomicI32,
     }
 
-    #[test]
-    fn dead_owner_recovery_and_live_namespace_holder() {
-        isolated(|| unsafe {
+    fixture!(
+        isolated,
+        dead_owner_recovery_and_live_namespace_holder,
+        || unsafe {
             let size = size_of::<Region>();
             let p = mmap(null_mut(), size, 3, 0x21, -1, 0); // shared anonymous
             assert_ne!(p as isize, -1);
@@ -265,6 +251,6 @@ mod linux {
                 lock.destroy();
             }
             assert_eq!(munmap(p, size), 0);
-        })
-    }
+        }
+    );
 }

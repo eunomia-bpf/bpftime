@@ -500,7 +500,7 @@ fn syscall_entry_layouts() {
 unsafe fn probe(addr: u64, n: isize) -> u64 {
     let mut out = 0u64;
     assert_eq!(
-        bpftime_probe_read(&raw mut out as usize, n, addr as usize, 0, 0),
+        bpftime_runtime_rs::probe(&raw mut out as usize, n as usize, addr as usize),
         0
     );
     out
@@ -519,7 +519,7 @@ fn published_task_offsets() {
             .success());
         let offsets = (*bpftime_config()).task_offsets;
         if offsets >> 32 != u32::MAX as u64 {
-            let task = bpftime_get_current_task(0, 0, 0, 0, 0);
+            let task = current_task();
             assert_ne!(task, 0);
             let read = |shift: u32, n| probe(task + ((offsets >> shift) & 65535), n);
             assert_eq!(
