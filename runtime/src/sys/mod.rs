@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Platform calls and raw views of preallocated shared storage.
-use core::ptr;
+use core::{marker::PhantomData, ptr};
 mod atomic;
 mod bpf;
 extern "C" {
@@ -87,14 +87,29 @@ pub unsafe fn read_key(key: *const u8) -> u32 {
     key.cast::<u32>().read_unaligned()
 }
 
-/// Address relative to a flat SHM header. The caller validates the layout
-/// before accessing the returned pointer.
-#[inline(always)]
-pub fn offset<T>(header: &T, bytes: usize) -> *mut u8 {
-    ptr::from_ref(header)
-        .cast_mut()
-        .cast::<u8>()
-        .wrapping_add(bytes)
+/// Retain the allocation pointer: a borrow of the header covers only the header.
+pub(crate) struct View<'a, T>(ptr::NonNull<T>, PhantomData<&'a T>);
+impl<T> View<'_, T> {
+    /// # Safety
+    /// A non-null base must point to a live map with an aligned, valid shared header
+    /// and its trailing storage for the lifetime of the view.
+    pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
+        Some(Self(ptr::NonNull::new(base.cast())?, PhantomData))
+    }
+    pub(crate) fn offset(&self, bytes: usize) -> *mut u8 {
+        self.0.as_ptr().wrapping_byte_add(bytes).cast()
+    }
+}
+impl<T> core::ops::Deref for View<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: new requires a valid, aligned header for the view lifetime.
+        // Keep its alignment visible to the atomic copy paths.
+        unsafe {
+            core::hint::assert_unchecked(self.0.as_ptr().is_aligned());
+            self.0.as_ref()
+        }
+    }
 }
 impl crate::shm::ring::Ring {
     /// Copy one part of a reserved split record from non-overlapping storage.
