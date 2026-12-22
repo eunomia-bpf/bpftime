@@ -17,7 +17,9 @@ unsafe fn arm(refresh: bool) {
         return;
     }
     if refresh {
-        bootstrap(&mut *agent_config().cast_mut());
+        bpftime_runtime_rs::config::bootstrap(
+            &mut *bpftime_runtime_rs::shm::agent_config().cast_mut(),
+        );
         if getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
             ARMED.store(false, Release);
             return;

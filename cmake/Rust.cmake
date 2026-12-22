@@ -1,6 +1,6 @@
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 get_filename_component(rust_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
-file(GLOB_RECURSE rust_core_sources CONFIGURE_DEPENDS ${rust_root}/runtime/src/*.rs ${rust_root}/vm/vm-core/src/*.rs)
+file(GLOB_RECURSE rust_core_sources CONFIGURE_DEPENDS ${rust_root}/runtime/src/*.rs ${rust_root}/runtime/bpf/*.rs ${rust_root}/runtime/test/*.rs ${rust_root}/vm/vm-core/src/*.rs)
 set(rust_workspace ${rust_core_sources} ${rust_root}/runtime/build.rs ${rust_root}/runtime/Cargo.toml ${rust_root}/vm/vm-core/Cargo.toml ${rust_root}/Cargo.toml ${rust_root}/Cargo.lock)
 if(CMAKE_CROSSCOMPILING)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)" OR ARCH STREQUAL "aarch64")
@@ -39,7 +39,7 @@ function(attach_object name entry)
   file(GLOB sources CONFIGURE_DEPENDS src/*.rs build.rs)
   add_custom_command(OUTPUT ${obj}
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS CC=${CMAKE_C_COMPILER}
-            ${cargo_build} bpftime_${name} --target-dir ${dir}
+            ${cargo_build} bpftime_${name} ${archive_features} --target-dir ${dir}
     COMMAND ${CMAKE_C_COMPILER} -r -nostdlib ${visibility}
             -Wl,-u,${entry} -o ${obj}
             ${dir}/${rust_triple}/release/libbpftime_${name}.a

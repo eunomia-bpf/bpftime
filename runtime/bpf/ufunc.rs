@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::ffi::{Ptr, Ufunc};
+use crate::{Ptr, Ufunc};
 use core::ffi::{c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::*};

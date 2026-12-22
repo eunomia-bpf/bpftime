@@ -6,10 +6,10 @@ set(RUST_RS_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(RUST_RS_ARCHIVE ${RUST_RS_TARGET_DIR}/${rust_triple}/release/libbpftime_runtime_rs.a)
 set(RUST_RS_HEADER ${RUST_RS_GENERATED_DIR}/bpftime_runtime_rs.h)
 add_custom_command(
-  OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
+  OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER} ${RUST_RS_GENERATED_DIR}/bpftime_test.h
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
   COMMAND ${CMAKE_COMMAND} -E env BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
-          ${cargo_build} bpftime_runtime --target-dir ${RUST_RS_TARGET_DIR}
+          ${cargo_build} bpftime_runtime --features native-tests --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${rust_workspace}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
   VERBATIM USES_TERMINAL)

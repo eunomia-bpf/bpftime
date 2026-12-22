@@ -1,6 +1,6 @@
 // Real-helper benchmark for bpf_get_stackid / bpf_get_stack on bpftime.
 //
-// It drives the public, ABI-stable bpftime_get_stackid()/bpftime_get_stack()
+// It drives the bpftime_get_stackid()/bpftime_get_stack()
 // helpers from inside a REAL Frida uprobe callback, so every timed call runs
 // the full production path:
 //   frida GumBacktracer generate_stack() walk  ->
@@ -21,7 +21,7 @@
 // Built by the `stackid-bench` CMake target (BPFTIME_ENABLE_FRIDA=ON, the
 // default). Run the resulting binary; it prints RESULT lines.
 
-#include "bpftime_shm.h"
+#include "bpftime_test.h"
 #include "frida_uprobe_attach_impl.hpp"
 #include "base_attach_impl.hpp"
 

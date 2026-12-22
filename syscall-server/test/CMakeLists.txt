@@ -36,6 +36,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(bpftime_map_replay PRIVATE bpftime_rust_core bpftime_base_attach_impl)
     set(fixtures bpftime_map_replay bpftime_test_runtime bpftime-agent bpftime-syscall-server
         bpftime-shm-allocation-test-helper bpftime-map-syscall-test-helper)
+    list(APPEND test_args --features native-tests)
     list(APPEND test_env BPFTIME_MAP_BUILD=${CMAKE_BINARY_DIR}
         SHM_HELPER=$<TARGET_FILE:bpftime-shm-allocation-test-helper>
         MAP_HELPER=$<TARGET_FILE:bpftime-map-syscall-test-helper>

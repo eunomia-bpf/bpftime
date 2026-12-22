@@ -2,10 +2,10 @@
 use super::*;
 
 fn hash(k: u32) -> u64 {
-    unsafe { bpftime_rs_hash_hash(ptr(&k), 4) }
+    map::hash::hash(4, |n| unsafe { map::hash::read(ptr(&k), n) })
 }
 fn count() -> u64 {
-    unsafe { crate::map::hash::count(bpftime_map_storage(FD)) }
+    unsafe { map::hash::count(map::storage_ptr(FD)) }
 }
 fn encode(k: u32, phase: u32) -> u64 {
     let (hi, lo) = if phase == 0 {
@@ -19,7 +19,7 @@ fn encode(k: u32, phase: u32) -> u64 {
 #[test]
 fn fixed_capacity_flags_and_large_keys() {
     in_shm(|| unsafe {
-        let n = crate::map::hash::next_pow2(10) as u64;
+        let n = map::hash::next_pow2(10) as u64;
         assert!(n > 10);
         create(FD, attr(HASH, 4, 8, 10));
         let k = (0..)
@@ -27,7 +27,10 @@ fn fixed_capacity_flags_and_large_keys() {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(put(FD, &k, &0x123456789abcdef0u64, ANY, false), 0);
         let mut first = 0u32;
-        assert_eq!(bpftime_map_get_next_key(FD, null(), out(&mut first)), 0);
+        assert_eq!(
+            map::apply(FD, 4, null(), out(&mut first), 0, true) as i32,
+            0
+        );
         assert_eq!(first, k);
         create(1, attr(HASH, 4, 8, 1));
         assert_eq!(put(1, &1, &11u64, ANY, false), 0);
@@ -55,7 +58,7 @@ fn fixed_capacity_flags_and_large_keys() {
                 assert_eq!(delete(2, &key, false), 0);
             }
             assert_eq!(
-                bpftime_map_get_next_key(2, null(), out(&mut key)),
+                map::apply(2, 4, null(), out(&mut key), 0, true) as i32,
                 -ENOENT as i32
             );
         }
@@ -125,10 +128,10 @@ fn nonblocking_stripe_keeps_a_successful_writers_last_value() {
     in_shm(|| unsafe {
         create(FD, attr(HASH, 8, 8, 1));
         let update = |v: u64| put(FD, &1u64, &v, ANY, false);
-        let lock = bpftime_map_lock(FD, 0);
-        assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
+        let lock = map::lock_at(FD, 0);
+        assert!(lock.as_ref().is_some_and(shm::try_lock));
         let rc = update(0);
-        bpftime_shm_lock_release(lock);
+        (*lock).release();
         assert_eq!(rc, -EBUSY);
         assert_eq!(count(), 0);
         let last = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
@@ -153,14 +156,13 @@ fn killed_writers_preserve_chains_values_and_capacity() {
     in_shm(|| unsafe {
         let size = getpagesize() as u32 * 2;
         let value = vec![0x5au8; size as usize];
-        let insert =
-            |k: u32| bpftime_map_update_elem_with_origin(FD, ptr(&k), value.as_ptr(), ANY, false);
+        let insert = |k: u32| map::update(FD, ptr(&k), value.as_ptr(), ANY, false);
         create(FD, attr(LRU_HASH, 4, size, 1));
         assert_eq!(insert(0), 0);
         fault(ptr(&1), false);
         assert!(!lookup(FD, &0, false).is_null());
         assert_eq!(insert(1), 0);
-        bpftime_close(FD);
+        handler::close(FD);
         for kind in [HASH, LRU_HASH] {
             create(FD, attr(kind, 4, size, 65));
             let mut collisions = (0..).filter(|&k| hash(k).is_multiple_of(128));
@@ -189,7 +191,7 @@ fn killed_writers_preserve_chains_values_and_capacity() {
             assert_eq!(read::<u64>(lookup(FD, &second, false)), 0x5a5a5a5a5a5a5a5a);
             assert_eq!(insert(first), 0);
             assert_eq!(count(), 65);
-            bpftime_close(FD);
+            handler::close(FD);
         }
     });
 }
@@ -218,7 +220,7 @@ fn clock_eviction_and_hot_key_survival() {
         assert!(lookup(8, &big(0), false).is_null());
         assert_eq!(read::<u64>(lookup(8, &big(5), false)), 507);
         for retouch in [true, false] {
-            bpftime_close(FD);
+            handler::close(FD);
             create(FD, attr(LRU_HASH, 4, 8, 4096));
             for k in 0..24096 {
                 if retouch && k >= 4096 && k % 64 == 0 {
@@ -258,13 +260,11 @@ fn clock_eviction_under_concurrent_touches_and_busy_victim_stripes() {
                     }
                 },
             );
-            bpftime_close(FD);
+            handler::close(FD);
         }
         create(FD, attr(LRU_HASH, 4, 65536, 64));
         let value = vec![0x5au8; 65536];
-        let update = |k: u32, f, sys| {
-            bpftime_map_update_elem_with_origin(FD, ptr(&k), value.as_ptr(), f, sys)
-        };
+        let update = |k: u32, f, sys| map::update(FD, ptr(&k), value.as_ptr(), f, sys);
         let mut victims = (0..).filter(|&k| hash(k) & 63 == 0).take(63);
         let writer = victims.clone().next().unwrap_or_else(|| unreachable!());
         let mut candidate = 0;
@@ -301,10 +301,10 @@ fn clock_eviction_under_concurrent_touches_and_busy_victim_stripes() {
 fn per_cpu_lru_preserves_slices_and_reuses_storage() {
     in_shm(|| unsafe {
         create(FD, attr(LRU_PERCPU_HASH, 4, 3, 2));
-        let n = bpftime_map_value_size_from_syscall(FD) as usize / 8;
+        let n = map::value_size(FD) as usize / 8;
         assert!(n > 0);
         let buf = vec![0x010203u64; n];
-        let update = |k: u32, f| bpftime_map_update_elem(FD, ptr(&k), buf.as_ptr().cast(), f);
+        let update = |k: u32, f| map::update(FD, ptr(&k), buf.as_ptr().cast(), f, true);
         assert_eq!(update(1, NOEXIST), 0);
         assert_eq!(update(2, ANY), 0);
         let saved = override_vcpu(n as i32 - 1);
@@ -326,13 +326,13 @@ fn per_cpu_lru_preserves_slices_and_reuses_storage() {
         restore_vcpu(saved);
         let mut values = buf.clone();
         assert_eq!(
-            bpftime_map_apply(FD, 3, ptr(&1), values.as_mut_ptr().cast(), 0, true),
+            map::apply(FD, 3, ptr(&1), values.as_mut_ptr().cast(), 0, true),
             0
         );
-        let base = bpftime_map_storage(FD);
+        let base = map::storage_ptr(FD);
         for k in 4..2000 {
             assert_eq!(update(k, ANY), 0)
         }
-        assert_eq!(bpftime_map_storage(FD), base);
+        assert_eq!(map::storage_ptr(FD), base);
     });
 }

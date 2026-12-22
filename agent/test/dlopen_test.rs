@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::{attach, handler, map, shm};
 // Copyright (c) 2026, eunomia-bpf org
 use super::*;
 // Supply the callback suppression flag normally provided by the preload library.
@@ -72,9 +73,15 @@ impl Counter {
         ];
         let prog = self.0 + 1;
         unsafe {
-            assert_eq!(bpftime_maps_create(self.0, name.as_ptr(), attr), self.0);
+            assert_eq!(map::create(self.0, name.as_ptr(), attr), self.0);
             assert_eq!(
-                bpftime_progs_create(prog, code.as_ptr().cast(), code.len(), name.as_ptr(), kind),
+                handler::create_program(
+                    prog,
+                    code.as_ptr().cast(),
+                    code.len(),
+                    name.as_ptr(),
+                    kind
+                ),
                 prog
             );
         }
@@ -82,13 +89,11 @@ impl Counter {
 
     fn link(self, perf: i32) {
         assert!(perf >= 0);
-        // BPF_PERF_EVENT with zero flags and cookie.
-        let args = [(self.0 + 1) as u32, perf as u32, 41, 0, 0, 0];
-        assert!(unsafe { bpftime_link_create(-1, args.as_ptr().cast_mut().cast()) } >= 0);
+        assert!(handler::create_link(-1, self.0 + 1, perf, Some(0)) >= 0);
     }
 
     fn probe(self, path: &CStr, offset: u64) {
-        self.link(unsafe { bpftime_uprobe_create(-1, -1, path.as_ptr(), offset, false, 0) });
+        self.link(unsafe { handler::uprobe_create(-1, -1, path.as_ptr(), offset, false, 0) });
     }
 
     fn attach(self, path: &str, name: &CStr) {
@@ -105,8 +110,7 @@ impl Counter {
 
     fn hits(self) -> u64 {
         let zero = 0u32;
-        let value =
-            unsafe { bpftime_map_lookup_elem(self.0, (&raw const zero).cast()).cast::<u64>() };
+        let value = unsafe { map::lookup(self.0, (&raw const zero).cast(), true).cast::<u64>() };
         assert!(!value.is_null());
         unsafe { value.read_volatile() }
     }
@@ -205,7 +209,7 @@ fn refresh_after_missing_segment() {
 #[test]
 fn truncated_segment_has_no_listener() {
     let _session = Session::new();
-    unsafe { bpftime_destroy_global_shm() };
+    unsafe { shm::detach() };
     let path = Path::new("/dev/shm").join(env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap());
     fs::OpenOptions::new()
         .write(true)
@@ -290,20 +294,17 @@ fn pending_main_program_probe() {
     let _session = Session::new();
     A.create(2);
     unsafe {
-        let ctx = bpftime_attach_ctx_create();
+        let ctx = attach::create();
         assert!(!ctx.is_null());
         assert!(bpftime_frida::register(ctx) >= 0);
-        assert_eq!(
-            bpftime_attach_ctx_init_from_handlers(ctx, std::ptr::null_mut()),
-            0
-        );
+        assert_eq!(attach::init_from_handlers(ctx, std::ptr::null_mut()), 0);
         A.probe(c"", module(target as Ptr).1);
-        assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
+        assert_eq!(attach::run(ctx, 1, -1), 0);
         assert_eq!(target(1), 2);
         assert_eq!(A.hits(), 1);
-        assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
-        assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
-        bpftime_ctx_destroy(ctx);
+        assert_eq!(attach::run(ctx, 4, -1), 0);
+        assert_eq!(attach::run(ctx, 5, -1), 0);
+        attach::destroy(ctx);
     }
 }
 
@@ -371,7 +372,7 @@ mod transformer {
         A.create(5); // BPF_PROG_TYPE_TRACEPOINT
         const SYS_GETPGID: i32 = 121;
         let enter = 0x40000000 + 2 * (SYS_GETPGID + 1);
-        A.link(unsafe { bpftime_tracepoint_create(-1, -1, enter) });
+        A.link(handler::tracepoint_create(-1, -1, enter));
         let mut cmd = transform(HELPER);
         cmd.env_remove("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
         unsafe {

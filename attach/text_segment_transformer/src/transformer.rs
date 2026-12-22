@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::{Addr, Str};
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::logger::log_emit;
 use core::mem::transmute;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};

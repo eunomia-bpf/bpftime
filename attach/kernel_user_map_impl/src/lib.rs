@@ -24,7 +24,7 @@ const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
 
-use bpftime_runtime_rs::{KernelHooks as Hooks, MapAttr as Attr};
+use bpftime_runtime_rs::{handler::MapAttr as Attr, map::KernelHooks as Hooks};
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
@@ -43,7 +43,7 @@ pub extern "C" fn register() {
         run,
         after_fork: maps::after_fork,
     };
-    bpftime_runtime_rs::install_kernel_hooks(&HOOKS);
+    bpftime_runtime_rs::map::install_kernel_hooks(&HOOKS);
 }
 
 extern "C" {

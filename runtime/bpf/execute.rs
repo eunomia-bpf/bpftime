@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::sys::platform::tls;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-impl crate::ffi::ProgState {
+impl crate::ProgState {
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready = false;
         self.aot = aot;
@@ -47,9 +47,7 @@ pub fn execute(
     t.entry.set(saved);
     rc
 }
-pub(crate) mod audit;
-pub(crate) mod helpers;
-pub(crate) mod ufunc;
+use super::audit;
 
 /// Bound the byte span before copying or walking caller-supplied instructions.
 #[forbid(unsafe_code)]

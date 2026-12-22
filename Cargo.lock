@@ -147,6 +147,7 @@ version = "0.1.0"
 name = "bpftimetool"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_base",
  "bpftime_frida",
  "bpftime_kernel_user_map",
  "bpftime_runtime",

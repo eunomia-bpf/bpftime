@@ -2,8 +2,12 @@
 #![no_std]
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
+use bpftime_runtime_rs::{attach, prog, shm};
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::{
+    logger::log_emit,
+    shm::{agent_config, open_shm, read_agent_epoch, with_shm_lock},
+};
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
@@ -63,7 +67,7 @@ extern "C" fn bpftime_agent_exit() {
         if state() == IDLE || child(getpid()) {
             return;
         }
-        let clock = || bpftime_rs_clock(if cfg!(target_os = "macos") { 6 } else { 1 });
+        let clock = || prog::clock(if cfg!(target_os = "macos") { 6 } else { 1 });
         let start = clock();
         if exit(pthread_self(), || {
             if start == 0 || clock().wrapping_sub(start) >= 1_000_000_000 {
@@ -75,8 +79,8 @@ extern "C" fn bpftime_agent_exit() {
             process_attach_callbacks_suppressed.store(true, Release);
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
-            if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
-                bpftime_agent_pid(getpid(), false);
+            if !PRELOAD_CTX.load(Acquire).is_null() && shm::initialized() {
+                shm::agent_pid(getpid(), false);
             }
         }
     }
@@ -93,9 +97,9 @@ unsafe fn detach(ctx: Ptr) -> i32 {
     if ctx.is_null() {
         return 0;
     }
-    let rc = bpftime_attach_ctx_destroy_all(ctx);
+    let rc = attach::run(ctx, 5, -1);
     if rc == 0 {
-        bpftime_agent_pid(getpid(), false);
+        shm::agent_pid(getpid(), false);
     }
     rc
 }
@@ -113,7 +117,7 @@ unsafe fn attach(data: Args) -> i32 {
         return rc;
     }
     parse_injected_args(data, true);
-    let ctx = bpftime_attach_ctx_create();
+    let ctx = attach::create();
     if !ctx.is_null() {
         PRELOAD_CTX.store(ctx, Release);
         if initialize(ctx) {
@@ -121,9 +125,9 @@ unsafe fn attach(data: Args) -> i32 {
             return 0;
         }
         PRELOAD_CTX.store(null_mut(), Release);
-        bpftime_ctx_destroy(ctx);
+        attach::destroy(ctx);
     }
-    bpftime_destroy_global_shm();
+    shm::detach();
     INVALID
 }
 
@@ -189,8 +193,8 @@ unsafe fn report_attach(failed: i32) {
 unsafe fn arm(ctx: Ptr) -> i32 {
     let rc = attach_handlers(ctx);
     let pid = getpid();
-    if rc < 0 || !bpftime_agent_pid(pid, true) {
-        bpftime_attach_ctx_destroy_all(ctx);
+    if rc < 0 || !shm::agent_pid(pid, true) {
+        attach::run(ctx, 5, -1);
         return if rc < 0 { rc } else { -11 };
     }
     ACTIVE.store(pid, Release);
@@ -208,7 +212,7 @@ unsafe fn update_session(op: i32, data: Args) -> i32 {
         let rc = match op {
             REFRESH => with_shm_lock(|| attach(data)),
             DETACH => detach(ctx),
-            LATE if active_here() => bpftime_attach_ctx_attach_uninstantiated(ctx),
+            LATE if active_here() => attach::run(ctx, 1, -1),
             LATE => 0,
             _ => INVALID,
         };

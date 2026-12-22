@@ -59,7 +59,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         fn dup(fd: i32) -> i32;
     }
     let mut buf = *b"/bpftime-00000000\0";
-    let pid = crate::ffi::local_pid();
+    let pid = crate::local_pid();
     for i in 0..8 {
         buf[9 + i] = b"0123456789abcdef"[((pid >> (4 * i)) & 15) as usize];
     }
@@ -69,7 +69,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         assert!(fd >= 0);
         #[cfg(target_os = "linux")]
         let (ro, _) = crate::shm::session::acquire(name, 3);
-        assert!(crate::ffi::bpftime_rs_shm_remove(buf.as_ptr().cast()));
+        assert!(crate::shm::unlink(crate::name_bytes(buf.as_ptr().cast())));
         assert_eq!(map(dup(fd), 0, 1, 3), Err(-2));
         assert_eq!(map(-1, 0, 1, 3), Err(-1));
         let (p, len) = map(dup(fd), 4096, 1, 3)?;

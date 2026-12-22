@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Only the consumer owns output descriptors. Producers never wait for it.
 use super::*;
+use bpftime_runtime_rs::logger;
+#[cfg(any(test, feature = "context", feature = "notifier"))]
+use bpftime_runtime_rs::shm;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 const PPOLL: i64 = if X86 { 271 } else { 73 };
@@ -14,7 +17,7 @@ const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-use bpftime_runtime_rs::LogRecord as Record;
+use bpftime_runtime_rs::logger::LogRecord as Record;
 const EMPTY: Record = Record {
     level: 0,
     len: 0,
@@ -230,8 +233,8 @@ pub(super) fn message(level: i32, bytes: &[u8]) {
     if !ENABLED.load(Acquire) {
         return;
     }
-    if bpftime_global_shm_is_initialized() {
-        unsafe { log_emit(level, bytes) }
+    if shm::initialized() {
+        unsafe { logger::log_emit(level, bytes) }
         return;
     }
     with_output(|out| {
@@ -278,7 +281,7 @@ extern "C" fn finish() {
 pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
         let target = value.unwrap_or(env!("DEFAULT_LOGGER_OUTPUT_PATH").as_bytes());
-        let level = bpftime_log_level(target == b"console");
+        let level = logger::level_filter(target == b"console");
         setup(target, level, standalone);
         level
     })
@@ -343,9 +346,9 @@ mod tests {
                 };
                 assert_eq!(dup2(dest, 2), 2);
                 if case != "busy" {
-                    bpftime_initialize_global_shm(0)
+                    shm::initialize(0).unwrap();
                 } else {
-                    bpftime_destroy_global_shm()
+                    shm::detach();
                 }
                 bpftime_log_setup(c"console".as_ptr(), 2, false);
                 assert!(ENABLED.load(Acquire));
@@ -417,7 +420,7 @@ mod tests {
     #[test]
     fn file_batches_and_rotation() {
         isolated(&["direct", "redirect", "rotate"], |case| unsafe {
-            bpftime_initialize_global_shm(0);
+            assert_eq!(shm::initialize(0), Ok(()));
             let path = format!("/tmp/bpftime-log-{}", getpid());
             let file = fs::File::create_new(&path).unwrap();
             let name = CString::new(path.as_str()).unwrap();

@@ -1,6 +1,6 @@
 //! Queue/stack operations over caller-owned storage; callers hold the existing robust mutex.
-use crate::ffi::QueueStackMap;
 use crate::sys::{load64, store64, E2BIG, EINVAL, ENOENT};
+use crate::QueueStackMap;
 use core::ptr;
 #[forbid(unsafe_code)]
 impl QueueStackMap {

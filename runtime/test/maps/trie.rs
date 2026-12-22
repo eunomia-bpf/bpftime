@@ -5,7 +5,7 @@ fn ip(bits: u32, bytes: [u8; 4]) -> [u32; 2] {
     [bits, u32::from_ne_bytes(bytes)]
 }
 fn count() -> u64 {
-    unsafe { crate::map::lpm_trie::entry_count(bpftime_map_storage(FD)) }
+    unsafe { map::lpm_trie::entry_count(map::storage_ptr(FD)) }
 }
 
 #[test]
@@ -16,10 +16,7 @@ fn inline_values_are_distinct_stable_and_shared() {
             create(FD, attr(LPM_TRIE, 8, size, 64));
             let store = |key: &[u32; 2], seed: u8| {
                 let bytes: Vec<_> = (0..size).map(|i| seed.wrapping_add(i as u8)).collect();
-                assert_eq!(
-                    bpftime_map_update_elem_with_origin(FD, ptr(key), bytes.as_ptr(), ANY, false),
-                    0
-                );
+                assert_eq!(map::update(FD, ptr(key), bytes.as_ptr(), ANY, false), 0);
                 bytes
             };
             let (va, vb) = (store(&a, 7), store(&b, 99));
@@ -40,14 +37,14 @@ fn inline_values_are_distinct_stable_and_shared() {
             );
             let updated = store(&a, 55);
             assert_eq!(bytes(first), updated);
-            bpftime_close(FD);
+            handler::close(FD);
         }
         create(FD, attr(LPM_TRIE, 8, 32, 64));
-        bpftime_destroy_global_shm();
+        shm::detach();
         wait(
             child(|| {
                 alarm(2);
-                bpftime_initialize_global_shm(1);
+                assert_eq!(shm::initialize(1), Ok(()));
                 assert!(is_map(FD));
                 let k = ip(24, [192, 168, 1, 0]);
                 let v = core::array::from_fn::<_, 32, _>(|i| 17 + i as u8);
@@ -93,10 +90,13 @@ fn prefix_boundaries_and_first_key() {
                 assert_eq!(read::<u32>(lookup(FD, &probe, false)), want);
             }
             let mut first = [0u8; 36];
-            assert_eq!(bpftime_map_get_next_key(FD, null(), out(&mut first)), 0);
+            assert_eq!(
+                map::apply(FD, 4, null(), out(&mut first), 0, true) as i32,
+                0
+            );
             let n = width as usize + 4;
             assert_eq!(&first[..n], &root[..n]);
-            bpftime_close(FD);
+            handler::close(FD);
         }
     });
 }
@@ -120,7 +120,7 @@ fn lock_free_lookup_during_prefix_churn() {
             (ip(32, [10, 1, 4, 9]), &[16, 1024]),
             (ip(32, [10, 3, 0, 1]), &[8]),
         ];
-        let skips = bpftime_shm_lock_trylock_skips();
+        let skips = shm::lock_skips();
         let seen = AtomicBool::new(false);
         race(
             4,
@@ -155,7 +155,7 @@ fn lock_free_lookup_during_prefix_churn() {
             },
         );
         assert!(seen.load(Relaxed));
-        assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
+        assert_eq!(shm::lock_skips(), skips);
         assert_eq!(count(), 2);
         assert_eq!(read::<u32>(lookup(FD, &probes[0].0, false)), 16);
     });
@@ -168,7 +168,7 @@ fn same_process_readers_and_wide_keys() {
         let sub = ip(24, [192, 168, 1, 0]);
         assert_eq!(put(FD, &ip(16, [192, 168, 0, 0]), &1, ANY, true), 0);
         assert_eq!(put(FD, &sub, &2, ANY, true), 0);
-        let skips = bpftime_shm_lock_trylock_skips();
+        let skips = shm::lock_skips();
         race(
             1,
             |_| assert_eq!(put(FD, &sub, &2, EXIST, false), 0),
@@ -180,8 +180,8 @@ fn same_process_readers_and_wide_keys() {
                 })
             },
         );
-        assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
-        bpftime_close(FD);
+        assert_eq!(shm::lock_skips(), skips);
+        handler::close(FD);
         create(FD, attr(LPM_TRIE, 16, 4, 512));
         let key = |bits, pid: u32, addr: u64| {
             [
@@ -212,7 +212,7 @@ fn same_process_readers_and_wide_keys() {
                         assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
                         if i % 256 == 0 {
                             let mut next = [0u32; 4];
-                            if bpftime_map_get_next_key(FD, null(), out(&mut next)) == 0 {
+                            if map::apply(FD, 4, null(), out(&mut next), 0, true) as i32 == 0 {
                                 assert!(next[0] <= 96);
                             }
                         }
@@ -230,7 +230,7 @@ fn dead_writer_preserves_fallback_and_full_capacity() {
         assert!(size >= 8192);
         create(FD, attr(LPM_TRIE, 8, size, 8));
         let bytes = vec![0x5au8; size as usize];
-        let add = |k, f| bpftime_map_update_elem_with_origin(FD, ptr(&k), bytes.as_ptr(), f, false);
+        let add = |k, f| map::update(FD, ptr(&k), bytes.as_ptr(), f, false);
         let (base, sub) = (ip(8, [10, 0, 0, 0]), ip(16, [10, 1, 0, 0]));
         assert_eq!(add(base, ANY), 0);
         fault(ptr(&sub), false);

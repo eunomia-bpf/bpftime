@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 include!("support.rs");
+use bpftime_runtime_rs::{attach::bpftime_callback_state, shm::AsyncRing};
+use bpftime_runtime_rs::{prog::audit_async, shm::async_rules};
 use std::sync::atomic::Ordering::*;
 
 extern "C" {
@@ -32,11 +34,11 @@ fn async_caller(prefix: Vec<u64>, pa: i32, key: i32) -> i32 {
 fn user_tail_calls_and_thread_local_slots() {
     let _session = Session::new("");
     unsafe {
-        (*bpftime_config()).jit_enabled = false;
-        assert!(bpftime_async_ring().is_null());
-        assert_eq!(bpftime_vcpu_slot_count(), bpftime_possible_cpus());
+        (*shm::config()).jit_enabled = false;
+        assert!(shm::async_ring().is_null());
+        assert_eq!(prog::vcpu_slot_count(), prog::possible_cpus());
         let pa = map(3, 4);
-        assert_ne!(bpftime_is_prog_array(pa), 0);
+        assert_eq!(map::kind(pa), 3);
         let targets = [0, 1].map(|i| {
             let fd = prog(c"target", 1, &[mov(0, 0x1234), EXIT]);
             put(pa, i, fd);
@@ -51,33 +53,26 @@ fn user_tail_calls_and_thread_local_slots() {
                 let start = &start;
                 s.spawn(move || {
                     let key = i as i32;
-                    let slot = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&key).cast());
+                    let slot = map::lookup(pa, std::ptr::from_ref(&key).cast(), true);
                     start.wait();
                     for _ in 0..1000 {
-                        assert_eq!(
-                            bpftime_map_lookup_elem(pa, std::ptr::from_ref(&key).cast()),
-                            slot
-                        );
+                        assert_eq!(map::lookup(pa, std::ptr::from_ref(&key).cast(), true), slot);
                         assert_eq!(slot.cast::<i32>().as_ref(), Some(fd));
                     }
                 });
             }
         });
         let missing = |key: i32, expected: i32| {
-            let mut err = 0;
             *__errno_location() = 33;
-            assert!(bpftime_map_lookup(pa, std::ptr::from_ref(&key).cast(), &mut err).is_null());
-            assert_eq!((err, *__errno_location()), (expected, 33));
+            let result = map::lookup_checked(pa, std::ptr::from_ref(&key).cast());
+            assert_eq!((result, *__errno_location()), (Err(expected), 33));
         };
         missing(4, -22);
         missing(2, -2);
-        bpftime_close(targets[0]);
-        assert!(bpftime_map_lookup_elem(pa, std::ptr::from_ref(&0).cast()).is_null());
+        handler::close(targets[0]);
+        assert!(map::lookup(pa, std::ptr::from_ref(&0).cast(), true).is_null());
         missing(0, -2);
-        assert_eq!(
-            bpftime_map_delete_elem(pa, std::ptr::from_ref(&1).cast()),
-            0
-        );
+        assert_eq!(map::delete(pa, std::ptr::from_ref(&1).cast(), true), 0);
         missing(1, -2);
     }
 }
@@ -86,7 +81,7 @@ fn user_tail_calls_and_thread_local_slots() {
 fn bounded_entry_alias_and_replacement_contexts() {
     let _session = Session::new("");
     unsafe {
-        (*bpftime_config()).jit_enabled = false;
+        (*shm::config()).jit_enabled = false;
     }
     let pa = map(3, 4);
     let entry = user_caller(vec![], pa);
@@ -123,16 +118,16 @@ fn bounded_entry_alias_and_replacement_contexts() {
     put(pa, 0, target);
     for jit in [false, true] {
         unsafe {
-            (*bpftime_config()).jit_enabled = jit;
-            let p = bpftime_program(c.ctx, entry);
+            (*shm::config()).jit_enabled = jit;
+            let p = attach::program_ptr(c.ctx, entry);
             assert!(!p.is_null());
-            assert_eq!(bpftime_rs_prog_unload(p, false), 0);
+            assert_eq!(prog::unload(p, false), 0);
             let vm = if jit {
-                (*bpftime_config()).vm_name.as_ptr()
+                (*shm::config()).vm_name.as_ptr()
             } else {
                 null()
             };
-            assert_eq!(bpftime_rs_load(p, false, vm), 0);
+            assert_eq!(prog::load(p, false, vm), 0);
         }
         let mut large = [0u64; 32];
         large[31] = 0x12345678;
@@ -146,7 +141,7 @@ fn foreground_and_collector_depth() {
     for jit in [false, true] {
         let _session = Session::new("");
         unsafe {
-            (*bpftime_config()).jit_enabled = jit;
+            (*shm::config()).jit_enabled = jit;
         }
         let pa = map(3, 4);
         let hop = [
@@ -177,12 +172,12 @@ fn foreground_and_collector_depth() {
                 let mut ctx = [0u64; 10];
                 ctx[0] = hops;
                 unsafe {
-                    (*bpftime_tls_state()).sample = ptr;
+                    (*prog::tls()).sample = ptr;
                 }
                 assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
             }
             unsafe {
-                (*bpftime_tls_state()).sample = null();
+                (*prog::tls()).sample = null();
             }
         }
     }
@@ -229,8 +224,8 @@ fn kernel_target() {
         let _session = Session::new("");
         let pa = map(3, 10);
         put(pa, 0, target.as_raw_fd());
-        (*bpftime_config()).jit_enabled = false;
-        assert!((*bpftime_config()).enable_kernel_helper_group);
+        (*shm::config()).jit_enabled = false;
+        assert!((*shm::config()).enable_kernel_helper_group);
         let code = vec![
             ins(0x61, 2, 1, 0, 0),
             ins(0x63, 10, 2, -64, 0),
@@ -250,9 +245,9 @@ fn kernel_target() {
 
 fn sum(fd: i32) -> u64 {
     unsafe {
-        let p = bpftime_map_lookup_elem(fd, std::ptr::from_ref(&0).cast());
+        let p = map::lookup(fd, std::ptr::from_ref(&0).cast(), true);
         assert!(!p.is_null());
-        std::slice::from_raw_parts(p.cast::<u64>(), bpftime_possible_cpus() as usize)
+        std::slice::from_raw_parts(p.cast::<u64>(), prog::possible_cpus() as usize)
             .iter()
             .sum()
     }
@@ -278,7 +273,7 @@ fn pipeline(pa: i32, pc: i32, out: i32, n: i32) -> i32 {
 
 unsafe fn queued_target(ring: &AsyncRing) -> (i32, u64) {
     (0..ring.capacity)
-        .map(|i| &(*bpftime_async_slot(i as i32)).frame)
+        .map(|i| &(*shm::async_slot(i as i32)).frame)
         .find(|frame| frame.ready.load(Acquire) != 0)
         .map(|frame| (frame.target_prog_fd, frame.target_ticket))
         .expect("pending continuation")
@@ -309,7 +304,7 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
         let pc = map(6, 1);
         let fd = pipeline(pa, pc, out, 2);
         let c = Collector::new();
-        let ring = bpftime_async_ring().as_ref().unwrap();
+        let ring = shm::async_ring().as_ref().unwrap();
         c.run(fd, &mut 77u64);
         assert_eq!((ring.enqueued.load(Acquire), get(out, 0)), (1, 0));
         assert_eq!(c.poll(true), 1);
@@ -318,13 +313,13 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
         c.run(fd, &mut 77u64);
         assert_eq!(ring.enqueued.load(Acquire), 2);
         let (leaf, ticket) = queued_target(ring);
-        let ptr = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&2).cast()).cast::<i32>();
+        let ptr = map::lookup(pa, std::ptr::from_ref(&2).cast(), true).cast::<i32>();
         assert_eq!(ptr.as_ref(), Some(&leaf));
         assert_ne!(ticket, 0);
-        bpftime_close(leaf);
+        handler::close(leaf);
         let code = leaf_code(pc, out);
         assert_eq!(
-            bpftime_progs_create(
+            handler::create_program(
                 leaf,
                 code.as_ptr().cast(),
                 code.len(),
@@ -372,11 +367,11 @@ fn entry_offload_and_unmatched_percpu_visibility() {
     let entry = async_caller(count_calls(pc), pa, 0);
     put(pa, 0, prog(c"other", 2, &[mov(0, 7), EXIT]));
     let c = Collector::new();
-    let ring = unsafe { bpftime_async_ring().as_ref().unwrap() };
+    let ring = unsafe { shm::async_ring().as_ref().unwrap() };
     let drain_stackless = |expected| {
         let mut ready = 0;
         for i in 0..ring.capacity {
-            let frame = unsafe { &(*bpftime_async_slot(i as i32)).frame };
+            let frame = unsafe { &(*shm::async_slot(i as i32)).frame };
             if frame.ready.load(Acquire) != 0 {
                 assert_eq!(frame.stack_len, 0);
                 ready += 1;
@@ -457,7 +452,7 @@ fn saturation_and_concurrent_handoff() {
     let fd = pipeline(map(3, 8), map(6, 1), out, 0);
     let inc = counter(sync, c"inc");
     let c = Collector::new();
-    let ring = unsafe { bpftime_async_ring().as_ref().unwrap() };
+    let ring = unsafe { shm::async_ring().as_ref().unwrap() };
     for _ in 0..16 {
         c.run(fd, &mut 1u64);
     }
@@ -474,7 +469,7 @@ fn saturation_and_concurrent_handoff() {
     assert_eq!(get(out, 0), 25);
     assert_eq!(c.poll(true), 16);
     assert_eq!((ring.dead_skipped.load(Acquire), get(out, 0)), (0, 41));
-    let workers = bpftime_possible_cpus().clamp(1, 8);
+    let workers = prog::possible_cpus().clamp(1, 8);
     let done = std::sync::atomic::AtomicBool::new(false);
     thread::scope(|s| {
         s.spawn(|| {
@@ -506,10 +501,10 @@ fn fork_and_owner_death() {
     let fd = pipeline(pa, pc, out, 0);
     let c = Collector::new();
     unsafe {
-        let ring = bpftime_async_ring().as_ref().unwrap();
+        let ring = shm::async_ring().as_ref().unwrap();
         let reopen = || {
-            bpftime_destroy_global_shm();
-            bpftime_initialize_global_shm(1);
+            shm::detach();
+            assert_eq!(shm::initialize(1), Ok(()));
         };
         Child::start(|| {
             reopen();
@@ -517,14 +512,14 @@ fn fork_and_owner_death() {
         })
         .finish();
         let (leaf, ticket) = queued_target(ring);
-        let ptr = bpftime_map_lookup_elem(pa, std::ptr::from_ref(&0).cast()).cast::<i32>();
+        let ptr = map::lookup(pa, std::ptr::from_ref(&0).cast(), true).cast::<i32>();
         assert_eq!(ptr.as_ref(), Some(&leaf));
         assert_ne!(ticket, 0);
         assert_eq!(c.poll(true), 1);
         assert_eq!(get(out, 0), 1234);
         let lock = |i| {
-            let slot = bpftime_async_slot(i);
-            assert!(bpftime_shm_lock_try_acquire(&(*slot).lock));
+            let slot = shm::async_slot(i);
+            assert!(shm::try_lock(&(*slot).lock));
             slot
         };
         drop(Child::stopped(|| {
@@ -538,7 +533,7 @@ fn fork_and_owner_death() {
         .join()
         .unwrap();
         for i in [0, 1] {
-            bpftime_shm_lock_release(&(*lock(i)).lock);
+            (*(&(*lock(i)).lock)).release();
         }
         let producer = Child::stopped(|| {
             reopen();
@@ -551,12 +546,12 @@ fn fork_and_owner_death() {
             frame.target_ticket = ticket;
             frame.tail_call_depth = 1;
             frame.executing.store(0, Relaxed);
-            *bpftime_map_lookup_elem(pc, std::ptr::from_ref(&0).cast())
+            *map::lookup(pc, std::ptr::from_ref(&0).cast(), true)
                 .cast_mut()
                 .cast::<u64>()
-                .add((*bpftime_async_ring()).real_ncpu as usize) = 555;
+                .add((*shm::async_ring()).real_ncpu as usize) = 555;
             frame.ready.store(1, Release);
-            bpftime_shm_lock_release(&slot.lock);
+            (*(&slot.lock)).release();
         });
         pause_ms(250);
         for _ in 0..32 {
@@ -581,7 +576,7 @@ fn fork_and_owner_death() {
         let dead = ring.dead_skipped.load(Acquire);
         assert_eq!(c.poll(true), 0);
         assert_eq!(ring.dead_skipped.load(Acquire), dead + 1);
-        assert_eq!((*bpftime_async_slot(2)).frame.ready.load(Acquire), 0);
+        assert_eq!((*shm::async_slot(2)).frame.ready.load(Acquire), 0);
         assert_eq!(get(out, 0), 2109);
     }
 }

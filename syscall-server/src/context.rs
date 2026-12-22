@@ -6,6 +6,7 @@ use super::*;
 use bpftime_perf_event::{
     bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll,
 };
+use bpftime_runtime_rs::{config, prog, shm};
 use core::{
     mem::{transmute, zeroed},
     ptr::{copy_nonoverlapping, null},
@@ -115,11 +116,7 @@ extern "C" fn disable() {
     STATE.store(-1, Release)
 }
 unsafe fn init() -> bool {
-    init_once(
-        &STATE,
-        || STARTER.load(Acquire) == bpftime_tls_state(),
-        || setup(),
-    )
+    init_once(&STATE, || STARTER.load(Acquire) == prog::tls(), || setup())
 }
 unsafe fn setup() -> bool {
     let _guard = Starting::enter();
@@ -136,8 +133,8 @@ unsafe fn setup() -> bool {
     true
 }
 unsafe extern "C" fn configure() {
-    let cfg = bpftime_config();
-    apply_config(&mut *cfg);
+    let cfg = shm::config();
+    config::apply(&mut *cfg);
     // Startup holds the lifecycle lock. Later servers reuse this layout.
     let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
     if layout.load(Acquire) >> 32 == u32::MAX as u64 {
@@ -155,11 +152,11 @@ unsafe extern "C" fn cuda(_: Ptr) -> bool {
 }
 // The runtime supplies an initial-exec TLS address. Recursive startup
 // operations bypass emulation, while concurrent callers join normal startup.
-static STARTER: AtomicPtr<HelperTls> = AtomicPtr::new(null_mut());
+static STARTER: AtomicPtr<prog::HelperTls> = AtomicPtr::new(null_mut());
 pub(super) struct Starting;
 impl Starting {
     pub(super) unsafe fn enter() -> Self {
-        STARTER.store(bpftime_tls_state(), Release);
+        STARTER.store(prog::tls(), Release);
         Self
     }
 }
@@ -170,7 +167,7 @@ impl Drop for Starting {
 }
 unsafe fn active() -> bool {
     let owner = STARTER.load(Acquire);
-    if (!owner.is_null() && owner == bpftime_tls_state()) || !init() {
+    if (!owner.is_null() && owner == prog::tls()) || !init() {
         return false;
     }
     #[cfg(feature = "cuda")]

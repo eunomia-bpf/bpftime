@@ -60,7 +60,7 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
             let base = task() as usize;
             assert_ne!(base, 0);
             assert_eq!(base % 64, 0);
-            let slot = bpftime_get_current_task_tpbase_offset() as usize;
+            let slot = prog::tp_offset() as usize;
             let matches = (0..sys::task::SIZE)
                 .step_by(8)
                 .filter(|i| ((base + i) as *const u64).read() == sys::task::tp());
@@ -76,7 +76,7 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
 #[test]
 fn task_helpers_share_only_the_calling_threads_storage() {
     shared(|| unsafe {
-        (*bpftime_config()).task_offsets = 40 << 48 | 32 << 32 | 24 << 16 | 16;
+        (*shm::config()).task_offsets = 40 << 48 | 32 << 32 | 24 << 16 | 16;
         let call = |id| {
             let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
             let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64 = core::mem::transmute(f);
@@ -111,7 +111,7 @@ fn task_helpers_share_only_the_calling_threads_storage() {
         });
         child(|| check() == call(35) && word(call(35) + 32) != tid);
         // A partial final field must never spill into the mapped stack.
-        (*bpftime_config()).task_offsets = 0xffff_ffff_0018_fffc;
+        (*shm::config()).task_offsets = 0xffff_ffff_0018_fffc;
         assert_eq!(call(35), base);
         assert_eq!(word(base + sys::task::SIZE - 4), 0);
     });
@@ -257,8 +257,8 @@ mod window {
                     (d as *const u64).read()
                 };
                 let store = |i, v| (slot(i) as *mut u64).write(v);
-                let cfg = bpftime_config();
-                cfg.write(crate::config::defaults(b"", b""));
+                let cfg = shm::config();
+                cfg.write(config::defaults(b"", b""));
                 event(|| {
                     assert_eq!(load(255), 0);
                     for i in [254, 253, 256] {
@@ -287,7 +287,7 @@ mod window {
                     store(254, 4);
                     assert_eq!(load(254), 4);
                 });
-                cfg.write(crate::config::defaults(b"", b""));
+                cfg.write(config::defaults(b"", b""));
                 let end = p + n;
                 for i in 0..n {
                     ((p + i) as *mut u8).write((i * 31 + 7) as u8);

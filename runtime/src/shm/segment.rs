@@ -2,8 +2,8 @@
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
 use super::lock::ShmLock;
 use crate::{
-    ffi::*,
     sys::{align_up, load64, shm::*, store64},
+    *,
 };
 use core::{
     ptr,
@@ -84,7 +84,7 @@ pub unsafe fn start(
 ) -> Result<(), i32> {
     return_if!(mode == 2, Ok(()));
     if mode == 0 {
-        bpftime_rs_shm_remove(name);
+        super::unlink(name_bytes(name));
     }
     let (fd, created) = super::session::acquire(
         name_bytes(name),
@@ -97,7 +97,7 @@ pub unsafe fn start(
     return_if!(fd < 0, Err(fd));
     let rollback = || {
         if created {
-            bpftime_rs_shm_remove(name);
+            super::unlink(name_bytes(name));
         }
         -crate::sys::EINVAL as i32
     };
@@ -126,7 +126,7 @@ pub unsafe fn start(
         (*h).first = first;
         (*h).config = cfg;
         (*h).page = page;
-        (*h).cpus = bpftime_possible_cpus() as u32;
+        (*h).cpus = crate::prog::possible_cpus() as u32;
         for v in (*h).vcpu.iter().take((*h).cpus as usize) {
             return_if!(!v.init(), fail());
         }
@@ -261,7 +261,7 @@ pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
             let (ready, executing) = (&(*slot).frame.ready, &(*slot).frame.executing);
             let abandoned = || reclaim && executing.load(Relaxed) != 0;
             let lock = &(*slot).lock;
-            if ready.load(Acquire) != 0 && !abandoned() || !bpftime_shm_lock_try_acquire(lock) {
+            if ready.load(Acquire) != 0 && !abandoned() || !crate::shm::try_lock(lock) {
                 continue;
             }
             return_if!(ready.load(Acquire) == 0, idx as i32);
@@ -271,7 +271,7 @@ pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
                 s.dead_skipped.fetch_add(1, Relaxed);
                 return idx as i32;
             }
-            bpftime_shm_lock_release(lock);
+            lock.release();
         }
     }
     -1

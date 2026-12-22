@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{attach, handler, shm};
 use rootless_map_files::Resolution;
 
 // Only the Linux x86_64 and arm64 backends provide a software sampler.
@@ -18,13 +19,13 @@ pub(super) unsafe fn poll(only_async: bool) {
         if sampler != MAP_FAILED && !sampler.is_null() {
             unsafe {
                 bpftime_perf_event_drop(sampler.cast());
-                bpftime_ctx_destroy(CTX.load(Acquire))
+                attach::destroy(CTX.load(Acquire))
             }
         }
     }
 
     let only_async = only_async || !CLOCK.load(Acquire);
-    if only_async && bpftime_async_ring().is_null() {
+    if only_async && shm::async_ring().is_null() {
         return;
     }
     let mut sampler = SAMPLER.load(Acquire);
@@ -33,11 +34,11 @@ pub(super) unsafe fn poll(only_async: bool) {
             .compare_exchange(null_mut(), MAP_FAILED, AcqRel, Acquire)
             .is_ok()
     {
-        let ctx = bpftime_attach_ctx_create();
+        let ctx = attach::create();
         sampler = bpftime_perf_event_new().cast();
         if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
             bpftime_perf_event_drop(sampler.cast());
-            bpftime_ctx_destroy(ctx);
+            attach::destroy(ctx);
             SAMPLER.store(null_mut(), Release);
             return;
         }
@@ -112,7 +113,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let name = resolve(CStr::from_ptr(a.name), &mut path);
         return fd::with_fd(|fd| {
             let is_ret = ret(utils::determine_uprobe_retprobe_bit());
-            bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)
+            handler::uprobe_create(fd, pid, name, a.offset, is_ret, counter)
         });
     }
     if a.ty == utils::determine_kprobe_perf_type() {
@@ -123,7 +124,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let name = CStr::from_ptr(a.name).to_bytes();
         #[cfg(feature = "rocm")]
         if name.starts_with(b"rocm__") {
-            return fd::with_fd(|fd| bpftime_rocm_attach_create(fd, a.name.add(6), is_ret));
+            return fd::with_fd(|fd| handler::rocm_attach_create(fd, a.name.add(6), is_ret));
         }
         let offset = a.offset;
         let (fd, probe) = if kernel() {
@@ -138,16 +139,16 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             (fd::reserve(3), a.name)
         };
         return fd::create(fd, |fd| {
-            bpftime_kprobe_create(fd, probe, offset, is_ret, counter)
+            handler::kprobe_create(fd, probe, offset, is_ret, counter)
         });
     }
     let enabled = a.bits & 1 == 0;
     match a.ty {
         2 if !kernel() => fd::with_fd(|fd| {
             let id = utils::tracepoint_id(a.config as u32);
-            let rc = bpftime_tracepoint_create(fd, pid, id as i32);
+            let rc = handler::tracepoint_create(fd, pid, id as i32);
             if rc >= 0 && id == utils::BPF_ENTRY && enabled {
-                set_event_enabled(fd, true);
+                handler::set_event_enabled(fd, true);
             }
             rc
         }),
@@ -155,11 +156,11 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             const EVENTFD2: i64 = if X86 { 290 } else { 19 };
             let reserved = original(EVENTFD2, [0, (CLOEXEC | 0o4000).into(), 0, 0, 0, 0]);
             let fd = fd::create(reserved as i32, |fd| {
-                bpftime_add_software_perf_event_at(fd, cpu, a.sample as i32, a.config as i64)
+                handler::software_event(fd, cpu, a.sample as i32, a.config as i64)
             });
             if fd >= 0 {
                 let freq = a.bits & (1 << 10) != 0;
-                bpftime_configure_software_perf_event(fd, a.rate, freq, pid, enabled);
+                handler::configure_perf(fd, a.rate, freq, pid, enabled);
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if a.config <= 1 {
                     CLOCK.store(true, Release)
@@ -167,27 +168,25 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             }
             fd
         }
-        1008 | 1009 => fd::with_fd(|fd| {
-            bpftime_add_ureplace_or_override(fd, pid, a.name, a.offset, a.ty == 1009)
-        }),
+        1008 | 1009 => fd::with_fd(|fd| handler::probe(fd, pid, a.name, a.offset, a.ty as i32, 0)),
         _ => forward(p),
     }
 }
 pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
     if active() {
-        let perf = is_perf_event(fd);
+        let perf = handler::is_perf_event(fd);
         match request {
             0x2400 | 0x2401 if !kernel() || perf => {
-                let rc = set_event_enabled(fd, request == 0x2400);
+                let rc = handler::set_event_enabled(fd, request == 0x2400);
                 if rc >= 0 {
                     return rc;
                 }
             }
             0x40042408 if perf => {
-                let attach = |link| bpftime_rs_attach_link(link, fd, arg as i32, null(), getpid());
+                let attach = |link| handler::attach_link(link, fd, arg as i32, None, getpid());
                 return bpf::attach(attach).min(0);
             }
-            0x80082407 if !bpftime_perf_data(fd).is_null() => {
+            0x80082407 if !handler::perf_data(fd).is_null() => {
                 if arg == 0 {
                     return -EFAULT;
                 }

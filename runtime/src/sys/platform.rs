@@ -4,7 +4,7 @@
  * All rights reserved.
  */
 //! Per-thread execution state. Cells allow nested execution without holding exclusive borrows.
-use crate::ffi::*;
+use crate::*;
 use core::{
     cell::Cell,
     ffi::c_void,
@@ -48,7 +48,7 @@ pub(crate) fn tls() -> &'static Tls {
     }
     t
 }
-pub fn bpftime_possible_cpus() -> i32 {
+pub fn possible_cpus() -> i32 {
     if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) {
         return n;
     }
@@ -93,7 +93,7 @@ pub fn my_sched_getcpu() -> i32 {
         _ => return current_cpu(t),
     }
     let cpu = current_cpu(t);
-    if unsafe { vcpu_slot_count() } == 0 {
+    if unsafe { crate::shm::vcpu_slot_count() } == 0 {
         if cpu >= 0 {
             t.cpu.set(cpu);
         }
@@ -111,9 +111,9 @@ pub fn my_sched_getcpu() -> i32 {
     }
     v.max(-1)
 }
-pub fn bpftime_vcpu_slot_count() -> i32 {
-    match unsafe { vcpu_slot_count() } {
-        0 => bpftime_possible_cpus(),
+pub fn vcpu_slot_count() -> i32 {
+    match unsafe { crate::shm::vcpu_slot_count() } {
+        0 => possible_cpus(),
         s => s,
     }
 }
@@ -130,7 +130,7 @@ impl Tls {
     }
     pub fn claim(&self, fallback: i32) -> i32 {
         self.reserve();
-        let r = unsafe { bpftime_async_ring() };
+        let r = unsafe { crate::shm::async_ring() };
         let (i, cpu) = unsafe {
             if r.is_null() {
                 (-1, -1)

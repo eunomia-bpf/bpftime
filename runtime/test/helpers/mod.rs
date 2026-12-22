@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 extern crate std;
 use super::*;
+use crate::prog::builtins::*;
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::{env, process, thread};
 
@@ -67,12 +68,11 @@ fn isolated(body: impl FnOnce()) {
 
 fn shared(body: impl FnOnce()) {
     isolated(|| unsafe {
-        bpftime_initialize_global_shm(0);
-        assert!(bpftime_global_shm_is_initialized());
+        assert_eq!(shm::initialize(0), Ok(()));
         // The mapping stays live, including in children, until process exit.
-        bpftime_remove_global_shm();
+        shm::remove();
         body();
-        bpftime_destroy_global_shm();
+        shm::detach();
     })
 }
 

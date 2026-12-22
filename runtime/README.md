@@ -40,8 +40,8 @@ Paths below are relative to the repository root.
 | `runtime/src/shm/` | Handler slot selection and publication, link fd validation and ring reservations |
 | `runtime/src/config.rs` | Bootstrap and runtime defaults, bounded environment parsing and validation |
 | `runtime/src/map/` | `dispatch.rs` validates creation and selects backing storage. Each family has one implementation in `array.rs`, `hash.rs`, `lpm_trie.rs`, `ringbuf.rs`, `perf.rs`, `queue.rs`, `bloom_filter.rs`, `stack_trace.rs` |
-| `runtime/src/prog/` | BPF helpers, program admission audits and LDDW map reference checks |
-| `runtime/src/ffi.rs` | Runtime operations and shared descriptor layouts |
+| `runtime/bpf/` | BPF helpers, program admission audits and LDDW map reference checks |
+| `runtime/src/ffi.rs` | Native argument conversion for examples and GPU backends |
 | `runtime/build.rs` | Collects native entry points and shared records for `bpftime_runtime_rs.h` in the build directory via `BPFTIME_RS_HEADER_OUT` |
 
 Integration stays outside the core: event sources live in `attach/`, concrete
@@ -69,7 +69,7 @@ scanners:
   not reject arbitrary foreign abort calls.
 - **No libc escape hatch:** the target has zero `extern "C"` declarations
   for `printf`, `snprintf`, `malloc` or `atexit` in the `no_std` core. Without
-  imports, direct calls fail compilation. Currently `prog/helpers.rs` still
+  imports, direct calls fail compilation. Currently `bpf/helpers.rs` still
   declares `printf`/`snprintf`; `no_std` does not make those calls safe.
 - **Native build constraints:** use `-fvisibility=hidden` and exported-symbol
   version scripts for injected libraries, static `initial-exec` TLS, and
@@ -215,7 +215,7 @@ verification disabled, invalid non-null destinations can still fault the host
 
 CMake integrates the Rust static library and generated header. From the
 repository root, `make build` builds the project and `make unit-test-runtime`
-runs Rust tests in `runtime/src/tests/` and native integration tests in `syscall-server/test/`.
+runs Rust tests in `runtime/test/` and native integration tests in `syscall-server/test/`.
 Attach and tail-call suites live under `attach/`. Fuzz harnesses live in `tools/fuzz/`.
 Prefer upstream kernel BPF selftests for general BPF semantics, and focused
 local tests for SHM layout, dead-owner recovery, fork behavior and host safety.

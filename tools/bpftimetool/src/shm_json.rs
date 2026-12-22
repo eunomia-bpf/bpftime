@@ -3,7 +3,8 @@
 //! quiesces the registry for the duration of an import.
 #![forbid(unsafe_code)]
 use crate::{json::Json, Result};
-use bpftime_runtime_rs::{bpftime_next_live, bpftime_possible_cpus, MapAttr};
+use bpftime_runtime_rs::handler::MapAttr;
+use bpftime_runtime_rs::{handler, prog};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
@@ -25,7 +26,7 @@ pub type Plan = BTreeMap<i32, Definition>;
 
 fn validate(a: MapAttr) -> Result<MapAttr> {
     let (k, v, n) = (a.key_size, a.value_size, a.max_ents);
-    let cpus = || (bpftime_possible_cpus() as u32).checked_mul(v);
+    let cpus = || (prog::possible_cpus() as u32).checked_mul(v);
     let stride = 4 + k as u64 + v as u64;
     let valid = match a.ty {
         1 => k > 0 && n <= u32::MAX - 4 && (2 * n as u64).checked_mul(stride).is_some(),
@@ -279,10 +280,8 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
         "invalid export"
     );
     let mut records = BTreeMap::new();
-    let mut fd = bpftime_next_live(0);
-    while fd >= 0 {
+    for fd in handler::live_fds() {
         records.insert(fd.to_string(), encode(fd, &info)?);
-        fd = bpftime_next_live(fd + 1);
     }
     let mut out = String::new();
     if records.is_empty() {

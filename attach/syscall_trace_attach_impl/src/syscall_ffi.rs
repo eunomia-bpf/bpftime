@@ -4,7 +4,6 @@ use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Override, Str};
 use bpftime_attach_common::linux;
-use bpftime_runtime_rs::bpftime_backend;
 use core::cell::Cell;
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
@@ -86,7 +85,7 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
         stack: None,
     };
     // A linked device factory can already own kprobe and kretprobe.
-    let free = bpftime_backend(ctx, 8).is_null();
+    let free = bpftime_runtime_rs::attach::backend_object(ctx, 8).is_null();
     let ids: &[i32] = if free { &[2, 8, 9] } else { &[2] };
     ops.register(ctx, ids, t.cast())
 }

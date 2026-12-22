@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::{handler, map, shm};
 macro_rules! ensure {
     ($ok:expr, $($message:tt)+) => {
         if !$ok { return Err(format!($($message)+).into()); }
     };
 }
+#[cfg(feature = "bpftime_attach_base")]
+use bpftime_attach_base as _;
 #[cfg(feature = "bpftime_frida")]
 use bpftime_frida as _;
 #[cfg(feature = "bpftime_kernel_user_map")]
@@ -17,11 +20,17 @@ mod shm_json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::handler::{set_event_enabled, Handler};
+#[cfg(feature = "cli")]
+use bpftime_runtime_rs::{
+    logger::log_emit,
+    prog::{self, ProgState},
+    shm::{agent_config, pid_slots},
+};
 use shm_json::Definition::*;
 use std::ffi::{c_char, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::{io, path::Path, ptr::null_mut};
+use std::{io, path::Path};
 type Name = *const c_char;
 
 extern "C" {
@@ -31,16 +40,16 @@ extern "C" {
 }
 
 pub(crate) fn capacity() -> i32 {
-    bpftime_capacity() as i32
+    shm::capacity() as i32
 }
 pub(crate) fn handler(fd: i32) -> Option<Handler> {
-    unsafe { bpftime_handler(fd, 0).as_ref().copied() }
+    unsafe { handler::get(fd, 0).copied() }
 }
 pub(crate) fn unpublish(fd: i32) {
-    unsafe { bpftime_unpublish(fd) }
+    unsafe { handler::unpublish(fd) }
 }
 pub(crate) fn name(fd: i32) -> Result<String> {
-    unsafe { Ok(text(bpftime_handler_name(fd))?.to_owned()) }
+    unsafe { Ok(text(handler::name(fd))?.to_owned()) }
 }
 fn code(h: &Handler) -> Result<Vec<u64>> {
     ensure!(
@@ -58,19 +67,16 @@ fn code(h: &Handler) -> Result<Vec<u64>> {
 pub(crate) fn create(fd: i32, d: &shm_json::Definition) -> Result<()> {
     let rc = unsafe {
         match d {
-            Map(n, a) => bpftime_maps_create(fd, n.as_ptr(), *a),
-            Program(n, t, b) => bpftime_progs_create(fd, b.as_ptr(), b.len() / 8, n.as_ptr(), *t),
-            Link(p, t) => {
-                let mut args = [0u32; 12];
-                args[0] = *p as u32;
-                args[1] = *t as u32;
-                bpftime_link_create(fd, args.as_mut_ptr().cast())
+            Map(n, a) => map::create(fd, n.as_ptr(), *a),
+            Program(n, t, b) => {
+                handler::create_program(fd, b.as_ptr(), b.len() / 8, n.as_ptr(), *t)
             }
+            Link(p, t) => handler::create_link(fd, *p, *t, None),
             Event(ty, id, name, value, aux, enabled) => {
                 let r = match *ty {
-                    1 => bpftime_add_software_perf_event_at(fd, *id, *aux as i32, *value as i64),
-                    2 => bpftime_tracepoint_create(fd, *id, *value as i32),
-                    _ => bpftime_rs_probe(null_mut(), fd, *id, name.as_ptr(), *value, *ty, *aux),
+                    1 => handler::software_event(fd, *id, *aux as i32, *value as i64),
+                    2 => handler::tracepoint_create(fd, *id, *value as i32),
+                    _ => handler::probe(fd, *id, name.as_ptr(), *value, *ty, *aux),
                 };
                 if r == fd {
                     set_event_enabled(fd, *enabled);
@@ -177,8 +183,7 @@ mod executable {
 
     pub(crate) fn open(create: bool) -> Result<()> {
         unsafe {
-            bpftime_initialize_global_shm(if create { 3 } else { 1 });
-            if !bpftime_global_shm_is_initialized() {
+            if shm::initialize(if create { 3 } else { 1 }).is_err() {
                 let path = shm_path();
                 let path = path.to_string_lossy();
                 return Err(format!("Failed to access {path}. Check permissions and ensure the server is running.\nIf the segment is corrupt, stop all users before running rm -f {path} and restarting the server.").into());
@@ -188,7 +193,7 @@ mod executable {
     }
     pub(crate) fn remove(fd: Option<i32>) -> Result<()> {
         let Some(fd) = fd else {
-            unsafe { bpftime_remove_global_shm() };
+            unsafe { shm::remove() };
             return Ok(());
         };
         open(false)?;
@@ -202,10 +207,10 @@ mod executable {
                 }
             }
             ensure!(
-                !bpftime_handler(fd, 3).is_null(),
+                handler::contains(fd, 3),
                 "Error: {fd} is not a program id; list ids with bpftimetool export"
             );
-            bpftime_close(fd)
+            handler::close(fd)
         }
         Ok(())
     }
@@ -224,18 +229,17 @@ mod executable {
             p.count = words.len();
             p.cuda = cfg!(feature = "cuda");
             p.rocm = cfg!(feature = "rocm");
-            let vm = bpftime_init_standalone(&mut p);
+            let vm = prog::init_standalone(&mut p);
             let rc = match mode {
                 "AOT" => {
-                    let aot = bpftime_aot(fd, null(), 0);
-                    if aot.is_null() {
-                        bpftime_rs_prog_unload(&mut p, true);
+                    let Some((aot, len)) = handler::object(&h) else {
+                        prog::unload(&mut p, true);
                         return Err("AOT instructions not found".into());
-                    }
-                    bpftime_rs_prog_aot(&mut p, aot, h.aot_len as usize)
+                    };
+                    prog::load_aot(&mut p, aot, len)
                 }
-                "JIT" => bpftime_rs_load(&mut p, false, vm),
-                _ => bpftime_rs_load(&mut p, false, null()),
+                "JIT" => prog::load(&mut p, false, vm),
+                _ => prog::load(&mut p, false, null()),
             };
             let mut value = 0;
             let buf = data.as_mut_ptr().cast();
@@ -245,10 +249,10 @@ mod executable {
                 if status < 0 {
                     break;
                 }
-                status = bpftime_rs_exec(&p, buf, data.len(), &mut value, false, null());
+                status = prog::exec(&p, buf, data.len(), &mut value, false, null());
             }
             let nanos = start.elapsed().as_nanos() / repeat as u128;
-            bpftime_rs_prog_unload(&mut p, true);
+            prog::unload(&mut p, true);
             ensure!(rc >= 0, "Failed to load eBPF program in {mode} mode");
             ensure!(status >= 0, "Failed to execute eBPF program");
             Ok((nanos, value))

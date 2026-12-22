@@ -26,7 +26,7 @@ macro_rules! tls {
 }
 
 #[allow(unused_imports)]
-use bpftime_runtime_rs::{bpftime_callback_state, Callbacks, Override};
+use bpftime_runtime_rs::attach::{bpftime_callback_state, Callbacks, Override};
 extern "C" {
     pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
 }

@@ -57,5 +57,5 @@ instrumented.
 
 The unit-test target `bpftime_runtime_tests` compiles the same entry point
 and replays fixed inputs through it (`replay_map_operations` in
-`runtime/src/tests/maps/native.rs`). That keeps the
+`runtime/test/maps/native.rs`). That keeps the
 harness building and running in the regular CI without clang.

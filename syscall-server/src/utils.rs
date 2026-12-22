@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::shm;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::*};
 const KILL: i64 = if X86 { 62 } else { 129 };
 const FTRUNCATE: i64 = if X86 { 77 } else { 46 };
@@ -20,12 +21,12 @@ struct Lifecycle(i32);
 impl Drop for Lifecycle {
     fn drop(&mut self) {
         if self.0 >= 0 {
-            bpftime_rs_lifecycle_unlock(self.0)
+            shm::lifecycle_unlock(self.0)
         }
     }
 }
 fn live(server: bool, skip: i32) -> bool {
-    let Some(slots) = (unsafe { pid_slots(server) }) else {
+    let Some(slots) = (unsafe { shm::pid_slots(server) }) else {
         return true;
     };
     slots.iter().any(|slot| {
@@ -42,14 +43,15 @@ extern "C" fn detach() {
     let owner = local && CREATED.load(Acquire);
     unsafe {
         // Late teardown may have already unmapped both pid tables.
-        if bpftime_global_shm_is_initialized() {
-            let _lock = owner.then(|| Lifecycle(bpftime_rs_lifecycle_lock(NAME, false)));
-            let _ = pid_slots(true).is_some_and(|s| update_pid(s, pid, false));
+        if shm::initialized() {
+            let _lock = owner
+                .then(|| Lifecycle(shm::lifecycle_lock(CStr::from_ptr(NAME).to_bytes(), false)));
+            let _ = shm::pid_slots(true).is_some_and(|s| shm::update_pid(s, pid, false));
             if owner && !live(true, -1) && !live(false, -1) {
-                bpftime_rs_shm_remove(NAME);
+                shm::unlink(CStr::from_ptr(NAME).to_bytes());
             }
         } else if owner {
-            bpftime_rs_shm_remove(NAME);
+            shm::unlink(CStr::from_ptr(NAME).to_bytes());
         }
     }
 }
@@ -60,16 +62,16 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
     log_output::message(2, b"Initialize syscall server");
-    SHM_NAME = (*agent_config()).global_shm_name;
+    SHM_NAME = (*shm::agent_config()).global_shm_name;
     OWNER.store(pid, Release);
-    let _lock = Lifecycle(bpftime_rs_lifecycle_lock(NAME, false));
-    bpftime_initialize_global_shm(3); // SHM_CREATE_OR_OPEN
-    if !bpftime_global_shm_is_initialized() {
+    let _lock = Lifecycle(shm::lifecycle_lock(CStr::from_ptr(NAME).to_bytes(), false));
+    if shm::initialize(3).is_err() {
+        // SHM_CREATE_OR_OPEN
         return -5;
     }
-    let created = bpftime_created();
+    let created = shm::created();
     let reset = created || !live(true, pid);
-    let recorded = pid_slots(true).is_some_and(|s| update_pid(s, pid, true));
+    let recorded = shm::pid_slots(true).is_some_and(|s| shm::update_pid(s, pid, true));
     if !recorded {
         log_output::message(
             3,
@@ -82,7 +84,7 @@ unsafe fn initialize(ctx: Ptr, cuda: Option<Init>, configure: unsafe extern "C" 
         return -5;
     }
     if reset {
-        bpftime_epoch(true);
+        shm::epoch(true);
     } else {
         log_output::message(
             1,

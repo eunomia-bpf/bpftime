@@ -1,6 +1,6 @@
 //! Bloom filter operations over caller-owned atomic bits.
 use crate::{
-    ffi::BloomFilter,
+    map::BloomFilter,
     sys::{atom8, EINVAL, ENOENT},
 };
 use core::{ptr, sync::atomic::Ordering::*};

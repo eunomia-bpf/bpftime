@@ -43,7 +43,7 @@ unsafe fn map(ty: i32, key_size: u32, value_size: u32, max_ents: u32) -> i32 {
         max_ents,
         ..core::mem::zeroed()
     };
-    let fd = bpftime_maps_create(-1, c"test".as_ptr(), attr);
+    let fd = map::create(-1, c"test".as_ptr(), attr);
     assert!(fd >= 0, "{fd}");
     fd
 }
@@ -92,18 +92,18 @@ fn ring_tail_wrap() {
             let prod = query(3);
             assert!(prod >= query(2) + 56);
             assert_eq!(query(0), prod - query(2));
-            assert_eq!(bpftime_poll_from_ringbuf(fd, ctx, Some(drain)), 1);
+            assert_eq!(map::poll_from_ringbuf(fd, ctx, Some(drain)), 1);
             assert_eq!(received, seq + 1);
             assert_eq!((query(2), query(0)), (prod, 0));
         }
         let p = bpf_ringbuf_reserve(rb, 48, 0, 0, 0);
         assert_ne!(p, 0);
         assert_eq!(bpf_ringbuf_discard(p, 0, 0, 0, 0), 0);
-        assert_eq!(bpftime_poll_from_ringbuf(fd, ctx, Some(drain)), 0);
+        assert_eq!(map::poll_from_ringbuf(fd, ctx, Some(drain)), 0);
         assert_eq!(bpf_ringbuf_submit(8, 0, 0, 0, 0) as i64, -EINVAL);
         assert_eq!((query(0), query(1), query(99)), (0, 4096, 0));
         assert_eq!(bpf_ringbuf_query(rb + 1, 1, 0, 0, 0), 0);
-        bpftime_close(fd);
+        handler::close(fd);
     })
 }
 
@@ -131,11 +131,11 @@ fn stack_walk_and_collisions() {
         assert_eq!(ctx.registry.publish(&[6], 0), 0);
         GLOBAL.store(&raw mut ctx, Release);
         const USER: u64 = 256;
-        assert_eq!(bpftime_get_stack(0, 0, 0, USER | 2048, 0), -ENOTSUP);
+        assert_eq!(prog::get_stack(0, 0, 0, USER | 2048, 0), -ENOTSUP);
         let capture = |size, skip, rc, expected: &[u64]| {
             let mut buf = [u64::MAX; 4];
             assert_eq!(
-                bpftime_get_stack(0, buf.as_mut_ptr() as u64, size, USER | skip, 0),
+                prog::get_stack(0, buf.as_mut_ptr() as u64, size, USER | skip, 0),
                 rc
             );
             assert_eq!(&buf[..expected.len()], expected);
@@ -146,7 +146,7 @@ fn stack_walk_and_collisions() {
         frames.pop();
         let mut partial = [255u8; 15];
         assert_eq!(
-            bpftime_get_stack(0, partial.as_mut_ptr() as u64, 15, USER, 0),
+            prog::get_stack(0, partial.as_mut_ptr() as u64, 15, USER, 0),
             -EINVAL
         );
         assert_eq!(partial, [0; 15]);
@@ -159,12 +159,12 @@ fn stack_walk_and_collisions() {
         let fd = map(dispatch::STACK_TRACE, 4, 64, 1);
         frames.extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
         capture(32, 1, 16, &frames[1..]);
-        let stack_id = |flags| bpftime_get_stackid(0, fd as u64, USER | flags, 0, 0);
+        let stack_id = |flags| prog::get_stackid(0, fd as u64, USER | flags, 0, 0);
         let sid = stack_id(1);
         assert!(sid >= 0);
         let stored = || {
             let key = sid as u32;
-            let p = bpftime_map_lookup_elem(fd, (&raw const key).cast());
+            let p = map::lookup(fd, (&raw const key).cast(), true);
             assert!(!p.is_null());
             let mut frame = 0u64;
             let len = size_of::<u64>();
@@ -184,6 +184,6 @@ fn stack_walk_and_collisions() {
         frames.clear();
         assert!(stack_id(1024) >= 0);
         GLOBAL.store(null_mut(), Release);
-        bpftime_close(fd);
+        handler::close(fd);
     })
 }

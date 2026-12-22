@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::{attach, handler, prog, shm};
 include!("../../common/src/sys.rs");
 mod os;
 mod sample;
@@ -16,7 +17,10 @@ use tls::Tls;
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
 type Name = *const c_char;
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::{
+    prog::{override_vcpu, restore_vcpu, PerfSample},
+    shm::pid_slots,
+};
 extern "C" {
     fn getpagesize() -> i32;
     fn getenv(name: *const c_char) -> *const c_char;
@@ -47,32 +51,35 @@ fn comm_ptr(name: &[c_char; 16]) -> Name {
     }
 }
 unsafe fn exec(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: Ptr, len: usize) {
-    let tls = bpftime_tls_state();
+    let tls = prog::tls();
     if tls.is_null() {
         return;
     }
     let slot = &raw mut (*tls).sample;
     let old = slot.replace(sample);
-    bpftime_exec_sample(ctx.cast(), fd, ticket, data.cast(), len);
+    attach::exec_sample(ctx.cast(), fd, ticket, data.cast(), len);
     slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr) -> usize {
-    let Some(ring) = bpftime_async_ring().as_ref() else {
+    let Some(ring) = shm::async_ring().as_ref() else {
         return 0;
     };
-    let tls = bpftime_tls_state();
+    let tls = prog::tls();
     if tls.is_null() {
         return 0;
     }
     let mut drained = 0;
     for i in 0..ring.capacity as i32 {
-        let Some(slot) = bpftime_async_slot(i).as_ref() else {
+        let Some(slot) = shm::async_slot(i).as_ref() else {
             continue;
         };
         let s = &slot.frame;
-        if s.ready.load(Acquire) == 0 || !bpftime_shm_lock_try_acquire(&slot.lock) {
+        if s.ready.load(Acquire) == 0 {
             continue;
         }
+        let Some(_guard) = slot.lock.take(false) else {
+            continue;
+        };
         if s.ready.load(Acquire) != 0 {
             if s.executing.load(Relaxed) != 0 {
                 ring.dead_skipped.fetch_add(1, Relaxed);
@@ -93,7 +100,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                         stack_rsp: s.stack_rsp,
                         stack_data: match s.stack_len {
                             0 => null(),
-                            _ => bpftime_async_stack(i),
+                            _ => shm::async_stack(i),
                         },
                         stack_len: s.stack_len as usize,
                         comm: comm_ptr(&s.comm),
@@ -119,7 +126,6 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
             s.executing.store(0, Relaxed);
             s.ready.store(0, Release);
         }
-        bpftime_shm_lock_release(&slot.lock);
     }
     drained
 }
@@ -221,24 +227,20 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
 impl State {
     unsafe fn poll(&mut self, ctx: Ptr) {
         self.drain(ctx);
-        let now = bpftime_rs_clock(1);
+        let now = prog::clock(1);
         if now.wrapping_sub(self.last) < 5_000_000 {
             return;
         }
         self.last = now;
         self.specs.len = 0;
-        let mut i = bpftime_next_live(0);
-        while i >= 0 {
-            let link = bpftime_handler(i, 2).as_ref();
-            i = bpftime_next_live(i + 1);
-            let Some(l) = link else { continue };
-            let pe = bpftime_handler(l.id, 4);
-            if pe.is_null()
-                || !AtomicBool::from_ptr((&raw const (*pe).enabled).cast_mut()).load(Acquire)
-            {
+        for i in handler::live_fds() {
+            let Some(l) = handler::get(i, 2) else {
+                continue;
+            };
+            if handler::enabled_event(l.id).is_none() {
                 continue;
             }
-            let Some(sw) = bpftime_perf_data(l.id).as_ref() else {
+            let Some(sw) = handler::perf_data(l.id).as_ref() else {
                 continue;
             };
             let same =
@@ -266,7 +268,7 @@ impl State {
         }
         if self.reconciled == 0 || now.wrapping_sub(self.reconciled) >= SECOND / 2 {
             self.reconciled = now;
-            bpftime_ctx_run(ctx.cast(), 2, -1);
+            attach::run(ctx.cast(), 2, -1);
             self.reconcile(now);
         }
         self.drain(ctx);

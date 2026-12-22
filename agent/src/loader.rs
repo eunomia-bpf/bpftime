@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+#[cfg(target_os = "macos")]
+use bpftime_runtime_rs::config;
 
 extern "C" {
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
@@ -8,8 +10,9 @@ extern "C" {
 #[cfg(target_os = "macos")]
 pub(super) unsafe fn preload_ready() -> bool {
     let cfg = agent_config();
-    bootstrap(&mut *cfg.cast_mut());
-    !skip_agent(null()) && bpftime_rs_shm_exists((*cfg).global_shm_name.as_ptr())
+    config::bootstrap(&mut *cfg.cast_mut());
+    !skip_agent(null())
+        && shm::status(CStr::from_ptr((*cfg).global_shm_name.as_ptr()).to_bytes()) == 0
 }
 
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
@@ -100,13 +103,9 @@ pub(super) unsafe fn loader_depth(delta: i32) -> i32 {
 }
 pub(super) unsafe fn attach_handlers(ctx: Ptr) -> i32 {
     let old = suppress_callbacks(true);
-    let mut failed = 0;
-    let rc = bpftime_attach_ctx_init_from_handlers(ctx, &mut failed);
+    let rc = attach::run(ctx, 0, -1);
     suppress_callbacks(old);
-    match rc {
-        ..0 => rc,
-        _ => failed,
-    }
+    rc
 }
 
 pub(super) const CONTROL: Args = c"bpftime_agent_control".as_ptr();

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
+use crate::map::scratch;
+use crate::prog::*;
+use crate::{
+    handler::{perf_append, perf_ring_output, perf_set_enabled},
+    map::{array_lookup, array_update, queue},
+};
 use core::sync::atomic::Ordering::Relaxed;
 #[test]
 fn log_levels() {
@@ -29,7 +35,7 @@ fn log_levels() {
 fn log_level_precedence() -> std::io::Result<()> {
     use std::{env, process::Command};
     if let Ok(expected) = env::var("BPFTIME_TEST_LOG_LEVEL") {
-        assert_eq!(Ok(bpftime_log_level(true)), expected.parse());
+        assert_eq!(Ok(logger::level_filter(true)), expected.parse());
         return Ok(());
     }
     // Isolate the environment from parallel tests.
@@ -43,7 +49,7 @@ fn log_level_precedence() -> std::io::Result<()> {
     ] {
         assert!(
             Command::new(env::current_exe()?)
-                .args(["--exact", "ffi::tests::log_level_precedence"])
+                .args(["--exact", "tests::log_level_precedence"])
                 .env_remove(spd)
                 .env_remove(fallback)
                 .envs(vars.iter().copied())
@@ -65,7 +71,7 @@ fn bounded_reentry_and_slot_exhaustion() {
             assert!(!m.ready());
             assert!(m.init());
         }
-        let before = bpftime_shm_lock_trylock_skips();
+        let before = shm::lock_skips();
         let guard = slots[1].try_lock_bounded(0);
         assert!(guard.is_some());
         assert!(slots[1].init());
@@ -74,7 +80,7 @@ fn bounded_reentry_and_slot_exhaustion() {
         assert_eq!(lock::try_lease_slot(&slots, 3), 0);
         lock::release_slot(&slots, -1, |m| m.release());
         assert_eq!(lock::try_lease_slot(&slots, 1), -1);
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 2);
+        assert_eq!(shm::lock_skips() - before, 2);
         drop(guard);
         assert_eq!(lock::try_lease_slot(&slots, 3), 1);
         for i in 0..2 {
@@ -117,7 +123,7 @@ fn blocking_timeout_and_reacquire() {
     assert!(unsafe { lock.init() });
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let before = bpftime_shm_lock_trylock_skips();
+        let before = shm::lock_skips();
         let held = lock.acquire(true);
         assert!(held.is_ok());
         scope.spawn(|| {
@@ -128,7 +134,7 @@ fn blocking_timeout_and_reacquire() {
         // Release even if a regression leaves the waiter blocked.
         let result = rx.recv_timeout(Duration::from_secs(2));
         drop(held);
-        assert!(bpftime_shm_lock_trylock_skips() > before);
+        assert!(shm::lock_skips() > before);
         assert!(matches!(result, Ok((true, elapsed)) if elapsed >= Duration::from_millis(90)));
     });
     assert!(lock.acquire(true).is_ok());
@@ -279,7 +285,7 @@ fn after_fork_preserves_callback_scope() -> std::io::Result<()> {
     use std::{env, process::Command};
     if env::var_os("BPFTIME_TEST_FORK_RESET").is_none() {
         assert!(Command::new(env::current_exe()?)
-            .args(["--exact", "ffi::tests::after_fork_preserves_callback_scope"])
+            .args(["--exact", "tests::after_fork_preserves_callback_scope"])
             .env("BPFTIME_TEST_FORK_RESET", "1")
             .status()?
             .success());
@@ -315,12 +321,12 @@ unsafe fn check_thread_state(id: i32, ready: &std::sync::Barrier) {
     assert_eq!((*c).depth, 0);
     (*c).depth = 1;
     assert!(callback_active());
-    assert!(bpftime_enter_bpf_exec(false));
+    assert!(prog::enter_bpf_exec(false));
     override_vcpu(id);
     assert_eq!(my_sched_getcpu(), id);
     assert_eq!(scratch(), slot);
     assert_eq!(*slot, id);
-    bpftime_leave_bpf_exec();
+    prog::leave_bpf_exec();
     (*c).depth = 0;
 }
 

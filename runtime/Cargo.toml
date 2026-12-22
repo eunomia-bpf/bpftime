@@ -6,6 +6,7 @@ publish.workspace = true
 build = "build.rs"
 
 [features]
+native-tests = []
 std = ["bpftime_vm/std"]
 
 [lib]

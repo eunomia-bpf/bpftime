@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{handler, map};
 use std::time::Duration;
 unsafe extern "C" {
     fn eventfd(init: u32, flags: i32) -> i32;
@@ -13,30 +14,25 @@ fn source(rb: bool) -> i32 {
         return ring();
     }
     unsafe {
-        let fd = check(bpftime_add_software_perf_event_at(-1, 0, 0, 0));
-        assert!(!bpftime_get_software_perf_event_raw_buffer(
-            fd,
-            2 * getpagesize() as usize,
-            null_mut()
-        )
-        .is_null());
+        let fd = check(handler::software_event(-1, 0, 0, 0));
+        handler::perf_buffer(fd, 2 * getpagesize() as usize).unwrap();
         fd
     }
 }
 fn submit(fd: i32) {
     unsafe {
-        if bpftime_is_ringbuf_map(fd) != 0 {
-            let p = bpftime_ringbuf_reserve(fd, 8);
+        if map::kind(fd) == 27 {
+            let p = map::ringbuf_reserve(fd, 8).unwrap();
             assert!(!p.is_null());
             p.cast::<u64>().write(42);
-            bpftime_ringbuf_submit(fd, p, 0);
+            map::ringbuf_submit(fd, p, 0);
         } else {
-            assert_eq!(bpftime_perf_event_output(fd, &42, 8), 0)
+            assert_eq!(handler::perf_event_output(fd, &42, 8), 0)
         }
     }
 }
 fn add(ep: i32, fd: i32, id: u64) {
-    let register = if bpftime_is_ringbuf_map(fd) != 0 {
+    let register = if map::kind(fd) == 27 {
         bpftime_add_ringbuf_fd_to_epoll
     } else {
         bpftime_add_software_perf_event_fd_to_epoll
@@ -136,7 +132,7 @@ fn registration_lifetime() {
         let fd = ring();
         add(ep, fd, 7);
         release(check(fcntl(2, 0, 3)));
-        let copy = check(bpftime_maps_dup(fd, -1));
+        let copy = check(map::duplicate(fd, -1));
         release(fd);
         assert_eq!(bpftime_is_epoll_handler(ep), 1);
         let mut ev: [Event; 4] = zeroed();
@@ -158,13 +154,13 @@ fn registration_lifetime() {
         let (registered, other) = (ring(), ring());
         add(ep, registered, 7);
         bpftime_local_epoll_on_fd_close(registered);
-        assert_eq!(bpftime_maps_dup(other, registered), registered);
+        assert_eq!(map::duplicate(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
         bpftime_local_epoll_on_fd_close(ep);
-        assert_eq!(bpftime_maps_dup(other, ep), ep);
+        assert_eq!(map::duplicate(other, ep), ep);
         assert_eq!(
-            (bpftime_is_epoll_handler(ep), bpftime_is_ringbuf_map(ep)),
+            (bpftime_is_epoll_handler(ep), i32::from(map::kind(ep) == 27)),
             (0, 1)
         );
         for fd in [registered, ep] {
@@ -177,7 +173,7 @@ fn registration_lifetime() {
             let ep = create();
             add(ep, other, 7);
             assert_eq!(call(nr, [other.into(), ep.into(), 0, 0, 0, 0]), ep);
-            assert_eq!(bpftime_is_ringbuf_map(ep), 1);
+            assert_eq!(i32::from(map::kind(ep) == 27), 1);
             release(ep);
             assert_eq!(bpftime_is_epoll_handler(ep), 0);
             assert_eq!(bpftime_epoll_create_at(ep), ep);

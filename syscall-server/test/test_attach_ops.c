@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bpftime_attach_ops.h"
-#include "bpftime_shm.h"
+#include "bpftime_test.h"
 #include "ebpf_inst.h"
 #include <errno.h>
 #include <linux/bpf.h>
@@ -64,7 +64,6 @@ static bool checked;
 static int tail_fd, sample_fd;
 static int gate[2] = { -1, -1 };
 
-extern void bpftime_exec_sample(void *, int, uint64_t, void *, size_t);
 
 static void *execute(void *arg)
 {
@@ -97,14 +96,14 @@ static bool fork_during_execution(struct source *src)
 		bpftime_close(sample_fd);
 	pid_t child = fork();
 	if (!child) {
-		int rc = src ? bpftime_attach_ctx_detach_all(ctx) :
+		int rc = src ? bpftime_ctx_run(ctx, 4, -1) :
 			       bpftime_ctx_run(ctx, 2, -1);
 		_exit(rc || bpftime_attach_ctx_destroy(ctx));
 	}
 	int status;
 	ok = child > 0 && waitpid(child, &status, 0) == child &&
 	     WIFEXITED(status) && WEXITSTATUS(status) == 0 && ok;
-	int rc = src ? bpftime_attach_ctx_detach_all(ctx) :
+	int rc = src ? bpftime_ctx_run(ctx, 4, -1) :
 		       bpftime_ctx_run(ctx, 2, -1);
 	shutdown(gate[0], SHUT_WR);
 	pthread_join(worker, NULL);
@@ -138,7 +137,7 @@ static uint64_t check_active(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
 				    BPF_F_USER_STACK, 0) == sizeof(frame) &&
 		  frame == 123 &&
 		  bpftime_ctx_run(ctx, 2, -1) == -EBUSY &&
-		  bpftime_attach_ctx_detach_all(ctx) == -EBUSY &&
+		  bpftime_ctx_run(ctx, 4, -1) == -EBUSY &&
 		  bpftime_attach_ctx_destroy(ctx) == -EBUSY;
 	return 0;
 }
@@ -214,7 +213,7 @@ int main(void)
 	};
 	uint64_t result = 0;
 	ok = ok && bpftime_link_create(-1, &link) >= 0 &&
-	     !bpftime_attach_ctx_attach_uninstantiated(ctx) && src.run;
+	     !bpftime_ctx_run(ctx, 1, -1) && src.run;
 	if (ok) {
 		bool sample = fork_during_execution(NULL);
 		bool link_run = fork_during_execution(&src);
@@ -224,13 +223,13 @@ int main(void)
 		ok = sample && link_run;
 	}
 	src.busy = true;
-	ok = ok && bpftime_attach_ctx_destroy_all(ctx) == -EBUSY && !src.freed;
+	ok = ok && bpftime_ctx_run(ctx, 5, -1) == -EBUSY && !src.freed;
 	ok = ok && src.run && !src.run(src.ctx, NULL, 0, &result) &&
 	     result == 42 && checked && !bpftime_ctx_run(ctx, 2, -1) &&
 	     !bpftime_get_current_thread_cookie(&result);
 	src.busy = false;
-	ok = ok && !bpftime_attach_ctx_detach_all(ctx) && !src.run && !src.freed &&
-	     !bpftime_attach_ctx_destroy_all(ctx) && src.freed == 1 &&
+	ok = ok && !bpftime_ctx_run(ctx, 4, -1) && !src.run && !src.freed &&
+	     !bpftime_ctx_run(ctx, 5, -1) && src.freed == 1 &&
 	     !bpftime_attach_ctx_init_from_handlers(ctx, &failures) &&
 	     !failures && src.run;
 	int err = bpftime_attach_ctx_destroy(ctx);

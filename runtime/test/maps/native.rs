@@ -29,7 +29,7 @@ fn replay_map_operations() {
             };
             let mut width = v as usize + 1;
             if matches!(shape, 2 | 3) {
-                width = width.next_multiple_of(8) * bpftime_possible_cpus() as usize
+                width = width.next_multiple_of(8) * prog::possible_cpus() as usize
             }
             let mut b = header.to_vec();
             for &(op, id, fill) in ops {
@@ -108,20 +108,20 @@ fn preempted_scratch_and_helper_bounds() {
     }
     in_shm(|| unsafe {
         create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
-        let cpu = bpftime_get_current_cpu();
-        let workers = bpftime_possible_cpus().min(4) as u32;
+        let cpu = prog::get_current_cpu();
+        let workers = prog::possible_cpus().min(4) as u32;
         let mut code = [0x1161u64, 502 << 32 | 0x85, 0x95];
         let mut p: ProgState = core::mem::zeroed();
         p.data = code.as_mut_ptr().cast();
         p.count = code.len();
         p.name = c"scratch".as_ptr();
-        let vm = (*bpftime_config()).vm_name.as_ptr();
-        bpftime_rs_prog_init(&mut p, vm);
+        let vm = (*shm::config()).vm_name.as_ptr();
+        prog::init(&mut p, vm);
         let mut register =
-            |id| bpftime_rs_register(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
+            |id| prog::register_helper(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
         assert_eq!(register(1024), -EINVAL as i32);
         assert_eq!(register(502), 0);
-        assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
+        assert_eq!(prog::load(&mut p, false, vm), 0);
         let prog = ptr(&p) as usize;
         parallel(workers, |t| {
             pin(cpu);
@@ -129,20 +129,20 @@ fn preempted_scratch_and_helper_bounds() {
                 let mut token = 0x10000 + t * 256 + i;
                 let mut result = 0;
                 let ctx = out(&mut token).cast();
-                let rc = bpftime_rs_exec(prog as _, ctx, 4, &mut result, false, null());
+                let rc = prog::exec(prog as _, ctx, 4, &mut result, false, null());
                 assert_eq!(rc, 0);
                 assert_eq!(result, u64::from(token));
             }
         });
         assert!(workers == 1 || OVERLAP.load(Relaxed));
-        bpftime_rs_prog_unload(&mut p, true);
+        prog::unload(&mut p, true);
     });
 }
 
 #[test]
 fn device_helpers_bypass_host_registration() {
     in_shm(|| unsafe {
-        let vm = (*bpftime_config()).vm_name.as_ptr();
+        let vm = (*shm::config()).vm_name.as_ptr();
         for (name, id, jit) in [
             (c"cuda__unreg", 503, false),
             (c"helper__rocm", 506, false),
@@ -155,14 +155,14 @@ fn device_helpers_bypass_host_registration() {
             p.name = name.as_ptr();
             p.cuda = id == 503;
             p.rocm = id == 506;
-            bpftime_rs_prog_init(&mut p, vm);
+            prog::init(&mut p, vm);
             assert_eq!(code[1] >> 32, id);
             let backend = if jit { vm } else { null() };
-            assert_eq!(bpftime_rs_load(&mut p, false, backend), 0);
-            assert_eq!(bpftime_rs_load(&mut p, true, null()), -ENOTSUP as i32);
-            let rc = bpftime_rs_exec(&p, null_mut(), 0, &mut 0, false, null());
+            assert_eq!(prog::load(&mut p, false, backend), 0);
+            assert_eq!(prog::load(&mut p, true, null()), -ENOTSUP as i32);
+            let rc = prog::exec(&p, null_mut(), 0, &mut 0, false, null());
             assert_eq!(rc, -EINVAL as i32);
-            bpftime_rs_prog_unload(&mut p, true);
+            prog::unload(&mut p, true);
         }
     });
 }

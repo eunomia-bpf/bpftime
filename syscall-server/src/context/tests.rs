@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{handler, map};
 use std::{
     env,
     ffi::CString,
@@ -84,8 +85,8 @@ pub(crate) fn release(fd: i32) {
         "fd {fd}"
     )
 }
-pub(crate) fn array(n: u32) -> MapAttr {
-    MapAttr {
+pub(crate) fn array(n: u32) -> handler::MapAttr {
+    handler::MapAttr {
         ty: 2,
         key_size: 4,
         value_size: 8,
@@ -93,11 +94,11 @@ pub(crate) fn array(n: u32) -> MapAttr {
         ..unsafe { zeroed() }
     }
 }
-fn make_map(attr: MapAttr) -> i32 {
-    check(unsafe { bpftime_maps_create(-1, c"map".as_ptr(), attr) })
+fn make_map(attr: handler::MapAttr) -> i32 {
+    check(unsafe { map::create(-1, c"map".as_ptr(), attr) })
 }
 pub(crate) fn ring() -> i32 {
-    make_map(MapAttr {
+    make_map(handler::MapAttr {
         ty: 27,
         max_ents: unsafe { getpagesize() } as u32,
         ..unsafe { zeroed() }
@@ -180,7 +181,7 @@ fn handle_slots() {
             reserved(slot);
             let live = || {
                 if slot == fd {
-                    is_map(slot) as i32
+                    handler::is_map(slot) as i32
                 } else {
                     bpftime_is_epoll_handler(slot)
                 }
@@ -198,7 +199,7 @@ fn handle_slots() {
             release(slot);
         }
         let before = fd_count();
-        assert!(bpftime_maps_create(-1, c"bad".as_ptr(), MapAttr { ty: 12, ..array(1) }) < 0);
+        assert!(map::create(-1, c"bad".as_ptr(), handler::MapAttr { ty: 12, ..array(1) }) < 0);
         assert_eq!(fd_count(), before);
         release(make_map(array(1)));
         assert_eq!(fd_count(), before);

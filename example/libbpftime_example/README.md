@@ -1,41 +1,12 @@
-# Example program
+# Shared memory snapshot
 
-This is a sample program showcasing the use of libbpftime.
+Build the static library with BPFTIME_BUILD_STATIC_LIB enabled. From this
+directory, build the shm_example target and run ./shm_example. It imports
+ebpf.json, writes example_shm.json and removes the shared segment. A failed
+import or export produces a nonzero exit status.
 
-I am using headers from runtime and I am linking `libbpftime.a` which is installed in `~/.bpftime`
-
-## Prerequisites
-
-following command should have been run, so that `libbpftime.a` exists in `~/.bpftime` directory
-
-```shell
-cmake -Bbuild  -DCMAKE_BUILD_TYPE:STRING=Release \
-           -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO -DBPFTIME_BUILD_STATIC_LIB=ON
-cmake --build build --config Release --target install
-```
-
-## Build
-
-- Makefile
-
-You can make examples using makefile:
-
-> Using make to run examples is preferred
-
-run `make` and you will see the following output
-
-```shell
-Available targets:
- shm_example          build shared memory example
- clean                clean the build
-```
-
-command to execute the code:
-when not using llvm-jit
-
-```shell
-g++ -o example main.cpp -I../../build/runtime/generated -I../../runtime/include -I../../vm/compat/include/ -I../../third_party/spdlog/include -I../../vm/vm-core/include -L~/.bpftime -lbpftime -lrt -lbpf
-```
+The default library directory is ~/.bpftime. For a local build, set
+LDFLAGS to -L../../build -L../../build/libbpf when building the example.
 
 For a complete direct map/program/load/attach/read/detach/release lifecycle,
 see [runtime_library](../runtime_library/README.md).

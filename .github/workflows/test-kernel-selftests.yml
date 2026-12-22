@@ -12,7 +12,7 @@ on:
   pull_request:
     branches: ["master"]
     paths:
-      - "runtime/src/**"
+      - "runtime/**/*.rs"
       - "syscall-server/**"
       - "agent/**"
       - "vm/**"

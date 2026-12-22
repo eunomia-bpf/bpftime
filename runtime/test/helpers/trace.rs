@@ -26,7 +26,7 @@ fn trace_overflow_reuse_and_registers() {
         let fmt = c"record=%d\n";
         for _ in 0..2 {
             for i in 0..1024 {
-                bpftime_trace_printk(addr(fmt), size(fmt), i, 0, 0);
+                prog::trace_printk(addr(fmt), size(fmt), i, 0, 0);
             }
             let expected: String = (0..64).map(|i| format!("record={i}\n")).collect();
             assert_eq!(drain(), expected);
@@ -35,17 +35,17 @@ fn trace_overflow_reuse_and_registers() {
         // All three registers must survive the fixed Darwin arm64 ABI.
         let fmt = c"p1=%llu p2=%llu p3=%llu\n";
         assert_eq!(
-            bpftime_trace_printk(addr(fmt), size(fmt), 1122334455, 2233445566, 3344556677),
+            prog::trace_printk(addr(fmt), size(fmt), 1122334455, 2233445566, 3344556677),
             size(c"p1=1122334455 p2=2233445566 p3=3344556677\n") - 1
         );
         assert_eq!(drain(), "p1=1122334455 p2=2233445566 p3=3344556677\n");
         let fmt = c"%.3s:%s!";
         let rc = preserves_errno(1, || {
-            bpftime_trace_printk(addr(fmt), size(fmt), addr(c"comm"), 1, 0)
+            prog::trace_printk(addr(fmt), size(fmt), addr(c"comm"), 1, 0)
         });
         assert_eq!(rc, 5);
         assert_eq!(drain(), "com:!");
-        let print = |f: &CStr| bpftime_trace_printk(addr(f), size(f), 1, 2, 3) as i64;
+        let print = |f: &CStr| prog::trace_printk(addr(f), size(f), 1, 2, 3) as i64;
         assert_eq!(print(c"%n"), -EINVAL);
         let mut long = [b'x'; 1010];
         long[1009] = 0;

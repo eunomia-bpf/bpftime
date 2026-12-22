@@ -24,6 +24,7 @@ fn descriptor_batch() {
 
 #[cfg(runtime)]
 mod import {
+    use bpftime_runtime_rs::{handler, map, shm};
     #[no_mangle]
     static process_attach_callbacks_suppressed: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -36,13 +37,6 @@ mod import {
     use std::{env, fs, ptr};
 
     extern "C" {
-        fn bpftime_initialize_global_shm(mode: i32);
-        fn bpftime_global_shm_is_initialized() -> bool;
-        fn bpftime_destroy_global_shm();
-        fn bpftime_remove_global_shm();
-        fn bpftime_handler(fd: i32, kind: i32) -> *const c_void;
-        fn bpftime_unpublish(fd: i32);
-        fn bpftime_map_lookup_elem_with_origin(fd: i32, key: *const u32, sys: bool) -> *mut u64;
         fn __real_bpftime_snapshot_maps(rows: *const [u32; 5], n: usize) -> *mut c_void;
         fn __real_bpftime_finish_maps(p: *mut c_void, commit: bool) -> bool;
     }
@@ -81,7 +75,7 @@ mod import {
     ) -> *mut c_void {
         if (*rows)[0] == 40 {
             assert_eq!(BATCH.replace(n), 0);
-            assert!((40..40 + n as i32).all(|fd| bpftime_handler(fd, 0).is_null()));
+            assert!((40..40 + n as i32).all(|fd| !handler::contains(fd, 0)));
             FAIL_ALLOC.set(FAULT.get() == Fault::Snapshot);
         }
         let p = __real_bpftime_snapshot_maps(rows, n);
@@ -95,7 +89,7 @@ mod import {
             return __real_bpftime_finish_maps(p, commit);
         }
         assert!(commit && !FINISHED.replace(true));
-        assert!((40..40 + BATCH.get() as i32).all(|fd| !bpftime_handler(fd, 1).is_null()));
+        assert!((40..40 + BATCH.get() as i32).all(|fd| handler::contains(fd, 1)));
         // Commit no longer allocates. Refuse it after discarding the real snapshot.
         let accept = FAULT.get() != Fault::Commit;
         __real_bpftime_finish_maps(p, accept) && accept
@@ -105,8 +99,8 @@ mod import {
     impl Drop for Session {
         fn drop(&mut self) {
             unsafe {
-                bpftime_destroy_global_shm();
-                bpftime_remove_global_shm();
+                shm::detach();
+                shm::remove();
             }
         }
     }
@@ -132,14 +126,13 @@ mod import {
         for n in [1, 2] {
             for fault in [Fault::Snapshot, Fault::Commit, Fault::None] {
                 unsafe {
-                    bpftime_initialize_global_shm(4);
-                    assert!(bpftime_global_shm_is_initialized());
+                    assert_eq!(shm::initialize(4), Ok(()));
                     let _session = Session;
                     set_maps(vec![]);
                     assert_eq!(single(8, existing.as_ptr()), 0);
                     let original = MapDescriptor::from([8, 2, 4, 8, 1]);
                     assert_eq!(maps(), [original]);
-                    let lookup = |fd| bpftime_map_lookup_elem_with_origin(fd, &0, false);
+                    let lookup = |fd| map::lookup(fd, (&0u32 as *const u32).cast(), false).cast::<u64>();
                     assert!(!lookup(8).is_null());
                     let value = 0x123456789abcdef0;
                     lookup(8).write(value);
@@ -160,13 +153,13 @@ mod import {
                     check(Fault::None);
                     let before: Vec<_> = fds.clone().map(lookup).collect();
                     for fd in fds.clone() {
-                        bpftime_unpublish(fd);
+                        handler::unpublish(fd);
                     }
                     set_maps(vec![original]);
                     check(fault);
                     if fault != Fault::None {
                         assert_eq!(maps(), [original]);
-                        assert!((40..=41).all(|fd| bpftime_handler(fd, 0).is_null()));
+                        assert!((40..=41).all(|fd| !handler::contains(fd, 0)));
                         check(Fault::None);
                     }
                     assert_eq!(lookup(8).as_ref(), Some(&value));

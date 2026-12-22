@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{attach, handler, map, prog, shm};
 
 unsafe extern "C" {
     fn fclose(file: Ptr) -> i32;
@@ -18,15 +19,15 @@ fn update(fd: i32, key: u32, value: u64) {
     unsafe {
         let k = (&raw const key).cast_mut().cast();
         assert_eq!(
-            bpftime_map_update_elem(fd, k, (&raw const value).cast_mut().cast(), 0),
+            map::update(fd, k, (&raw const value).cast_mut().cast(), 0, true),
             0
         );
         assert_eq!(lookup(fd, key), value);
     }
 }
 unsafe fn lookup(fd: i32, key: u32) -> u64 {
-    assert!(is_map(fd));
-    let p = bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast_mut().cast(), true);
+    assert!(handler::is_map(fd));
+    let p = map::lookup(fd, (&raw const key).cast_mut().cast(), true);
     assert!(!p.is_null());
     p.cast::<u64>().read_unaligned()
 }
@@ -38,13 +39,13 @@ fn dup3_equal_fd() {
         let fd = make_map(array(4));
         update(fd, 1, 0x1122334455667788);
         *__errno_location() = 33;
-        assert_eq!(bpftime_maps_dup(fd, fd), -EINVAL);
+        assert_eq!(map::duplicate(fd, fd), -EINVAL);
         assert_eq!(*__errno_location(), 33);
         assert_eq!(lookup(fd, 1), 0x1122334455667788);
         update(fd, 1, 0x8877665544332211);
         update(fd, 0, 42);
         let other = check(fcntl(2, 0, 3));
-        assert_eq!(bpftime_maps_dup(fd, other), other);
+        assert_eq!(map::duplicate(fd, other), other);
         assert_eq!(lookup(other, 0), 42);
         release(other);
         assert_eq!(lookup(fd, 0), 42);
@@ -78,7 +79,7 @@ fn memfd() {
         p.cast::<u8>().add(1).write(b'b');
         assert_eq!(munmap::call(p, 4096), 0);
         let m = make_map(array(1));
-        assert!(!is_map(fd));
+        assert!(!handler::is_map(fd));
         assert_eq!(
             call(DUP3, [m.into(), file.into_raw_fd().into(), 0, 0, 0, 0]),
             fd
@@ -86,7 +87,7 @@ fn memfd() {
         update(fd, 0, 0x1122334455667788);
         release(m);
         release(fd);
-        assert!(!is_map(fd));
+        assert!(!handler::is_map(fd));
         let sealed = make(2).into_raw_fd();
         assert_eq!(fcntl(sealed, 1033, 2), 0);
         assert_ne!(check(fcntl(sealed, 1034)) & 2, 0);
@@ -105,7 +106,7 @@ fn mappings() {
         let array_page = |fd| {
             let addr = map(fd, page, 3, 0);
             assert!(addr > 0);
-            assert_eq!(addr, bpftime_get_array_map_raw_data(fd) as i64);
+            assert_eq!(addr, map::array_data(fd) as i64);
             addr
         };
         let fd = make_map(array(4));
@@ -120,12 +121,12 @@ fn mappings() {
         let rb = ring();
         let consumer = map(rb, page, 3, 0);
         let producer = map(rb, 3 * page, 1, page);
-        assert_eq!(consumer, bpftime_get_ringbuf_consumer_page(rb) as i64);
-        assert_eq!(producer, bpftime_get_ringbuf_producer_page(rb) as i64);
+        assert_eq!(consumer, map::consumer_page(rb) as i64);
+        assert_eq!(producer, map::producer_page(rb) as i64);
         unmap(consumer, page);
         unmap(producer, 3 * page);
         release(rb);
-        let sw = check(bpftime_add_software_perf_event_at(-1, 0, 0, 0));
+        let sw = check(handler::software_event(-1, 0, 0, 0));
         let perf = map(sw, 2 * page, 3, 0);
         assert!(perf > 0);
         unmap(perf, 2 * page);
@@ -159,10 +160,9 @@ fn mappings() {
         }
         for no_segment in [false, true] {
             if no_segment {
-                bpftime_destroy_global_shm();
-                bpftime_remove_global_shm();
-                bpftime_initialize_global_shm(2);
-                assert!(bpftime_global_shm_is_initialized());
+                shm::detach();
+                shm::remove();
+                assert_eq!(shm::initialize(2), Ok(()));
             }
             let anon = mmap::call(null_mut(), page as usize, 3, 0x22, -1, 0);
             assert_ne!(anon, MAP_FAILED);
@@ -308,10 +308,10 @@ fn backing_paths() {
             };
             let fd = check(uprobe(&CString::new(path).unwrap(), getpid()));
             drop(file);
-            let h = bpftime_handler(fd, 4).cast::<Handler>().as_ref().unwrap();
+            let h = handler::get(fd, 4).unwrap();
             assert_eq!((h.id, h.value), (getpid(), 16));
             assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(fd)).to_bytes(),
+                CStr::from_ptr(handler::name(fd)).to_bytes(),
                 real.as_bytes()
             );
             release(fd);
@@ -367,7 +367,7 @@ fn backing_paths() {
             assert_eq!(raw(prctl, 22, 2, prog.as_ptr() as i64, 0, 0, 0), 0);
             let id = check(uprobe(&path, -1));
             assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(id)).to_bytes(),
+                CStr::from_ptr(handler::name(id)).to_bytes(),
                 name.as_bytes()
             );
             release(id);
@@ -391,10 +391,10 @@ fn tracepoint_ids() {
             *p.cast::<i32>() += 1;
             0
         }
-        let ctx = bpftime_attach_ctx_create();
+        let ctx = attach::create();
         assert!(!ctx.is_null());
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_backend(ctx, 2);
+        let t = attach::backend_object(ctx, 2);
         assert!(!t.is_null());
         let mut calls = 0i32;
         let mut link = (count as Run, (&raw mut calls).cast::<c_void>());
@@ -409,7 +409,7 @@ fn tracepoint_ids() {
         bpftime_trace_dispatch(&*t.cast(), &args);
         assert_eq!(calls, 1);
         assert_eq!(bpftime_trace_detach(t, id), 0);
-        bpftime_ctx_destroy(ctx);
+        attach::destroy(ctx);
     }
 
     let parse = |s: &str, out: *mut Probe| unsafe { bpftime_trace_parse(s, out.as_mut()) };
@@ -509,7 +509,7 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         let src = data.cast::<u64>();
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
-        let read = |p| bpftime_probe_read(addr, 8, p, 0, 0);
+        let read = |p| prog::probe(addr, 8 as usize, p);
         if read(src as usize) == 0 && dst == *src && read(1) == -i64::from(EFAULT) {
             *src += 1;
         }
@@ -519,9 +519,9 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         return;
     }
     session(|| unsafe {
-        let ctx = bpftime_attach_ctx_create();
+        let ctx = attach::create();
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_backend(ctx, 2);
+        let t = attach::backend_object(ctx, 2);
         ORIGINAL.store(success as *mut (), Relaxed);
         bpftime_trace_start();
         let mut value = 1u64;
@@ -538,6 +538,6 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         assert_eq!(bpftime_trace_dispatch(&*t.cast(), &[0; 10]), 0);
         assert_eq!(*__errno_location(), saved);
         assert_eq!(value, 3);
-        bpftime_ctx_destroy(ctx);
+        attach::destroy(ctx);
     });
 }

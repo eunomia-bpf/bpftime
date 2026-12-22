@@ -97,14 +97,11 @@ fn owner(pid: i32, cmd: &mut Command) -> Option<(u32, u32)> {
 }
 
 fn ready() -> bool {
-    let name = CString::new(shm_name().into_vec()).unwrap();
-    unsafe {
-        let fd = bpftime_rs_lifecycle_lock(name.as_ptr(), true);
-        if fd >= 0 {
-            bpftime_rs_lifecycle_unlock(fd);
-        }
-        fd >= 0
+    let fd = shm::lifecycle_lock(shm_name().as_bytes(), true);
+    if fd >= 0 {
+        shm::lifecycle_unlock(fd);
     }
+    fd >= 0
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);

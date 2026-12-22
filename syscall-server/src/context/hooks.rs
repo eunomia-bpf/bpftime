@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{handler, map, prog, shm};
 const DUP: i64 = if X86 { 32 } else { 23 };
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
@@ -52,21 +53,19 @@ pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
-        let ptr = if bpftime_is_ringbuf_map(fd) != 0 {
+        let ptr = if map::kind(fd) == 27 {
             match prot {
-                3 => bpftime_get_ringbuf_consumer_page(fd),
-                1 => bpftime_get_ringbuf_producer_page(fd),
+                3 => map::consumer_page(fd),
+                1 => map::producer_page(fd),
                 _ => null_mut(),
             }
-        } else if !bpftime_perf_data(fd).is_null() {
-            let mut err = 0;
-            let p = bpftime_get_software_perf_event_raw_buffer(fd, len, &mut err);
-            if p.is_null() {
-                return i64::from(if err == 0 { -ENOMEM } else { err });
+        } else if !handler::perf_data(fd).is_null() {
+            match handler::perf_buffer(fd, len) {
+                Ok(p) => p,
+                Err(code) => return code,
             }
-            p
-        } else if bpftime_is_array_map(fd) != 0 {
-            bpftime_get_array_map_raw_data(fd)
+        } else if map::kind(fd) == 2 {
+            map::array_data(fd)
         } else {
             null_mut()
         };
@@ -82,12 +81,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
     }
 }
 unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
-    if init()
-        && !addr.is_null()
-        && len != 0
-        && bpftime_global_shm_is_initialized()
-        && bpftime_in_shm(addr)
-    {
+    if init() && !addr.is_null() && len != 0 && shm::initialized() && shm::in_shm(addr) {
         0
     } else {
         native(munmap::call(addr, len))
@@ -103,8 +97,8 @@ unsafe fn create(flags: i32) -> i32 {
 }
 unsafe fn ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 {
     if active() && !kernel() && op == 1 && !ev.is_null() {
-        let ring = bpftime_is_ringbuf_map(fd) != 0;
-        if (ring || !bpftime_perf_data(fd).is_null())
+        let ring = map::kind(fd) == 27;
+        if (ring || !handler::perf_data(fd).is_null())
             && local_epoll::add(fd, ep, (*ev).data, ring) == 0
         {
             return 0;
@@ -117,15 +111,15 @@ unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
         return native(epoll_wait::call(ep, ev, max, timeout));
     }
     with_stop_mask(timeout != 0, |mask| {
-        let start = bpftime_rs_clock(1);
+        let start = prog::clock(1);
         loop {
             perf::poll(false);
             let rc = native(epoll_wait::call(ep, ev, max, 0));
             if rc != 0 {
                 return rc;
             }
-            let expired = timeout >= 0
-                && bpftime_rs_clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
+            let expired =
+                timeout >= 0 && prog::clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
             let rc = wait_masked(ep, ev, max, i32::from(!expired), mask);
             if expired || rc != 0 {
                 return rc;

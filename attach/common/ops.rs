@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-use bpftime_runtime_rs::{Ops, Register, Run};
+use bpftime_runtime_rs::attach::{Ops, Register, Run};
 extern "C" fn release(_: Addr) {}
 
 #[allow(dead_code)]

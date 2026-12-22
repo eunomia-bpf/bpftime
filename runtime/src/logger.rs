@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Fixed-size log records on the shared byte ring. Producers never retry.
 //! The position tag distinguishes committed records from earlier laps.
-#![forbid(unsafe_code)]
-use crate::ffi::{LogRecord, LogRing};
 use crate::shm::ring::{Ring, Wrap};
+use crate::{env, helpers, CStr};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering::*};
+use core::{
+    ptr::null_mut,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 const STRIDE: usize = 1024;
 pub const MAX: usize = STRIDE - 16;
 const BUSY: u64 = u64::MAX;
@@ -44,6 +47,7 @@ pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
     global.unwrap_or(2)
 }
 
+#[forbid(unsafe_code)]
 impl LogRing {
     pub fn slots(&self) -> usize {
         core::mem::size_of_val(&self.data) / STRIDE
@@ -159,5 +163,78 @@ mod tests {
             assert_eq!(ring.data[0].load(Acquire), BUSY);
             assert!(ring.push(-1, b"skip").is_none());
         }
+    }
+}
+record!(LogRing {
+    head: AtomicU64,
+    tail: AtomicU64,
+    data: [AtomicU64; 8192]
+});
+
+// Caller-owned copy. Negative levels denote raw trace text.
+record!(
+    LogRecord {
+        level: i32,
+        len: u32,
+        data: [u8; 1008]
+    },
+    Clone,
+    Copy
+);
+pub(crate) static LOG_RING: AtomicPtr<LogRing> = AtomicPtr::new(null_mut());
+// Pair unbind and the reader check with drain entry in a single total order.
+static DRAINS: AtomicU64 = AtomicU64::new(0);
+pub(crate) unsafe fn bind_log_ring(ring: *mut LogRing) -> bool {
+    LOG_RING.store(ring, Ordering::SeqCst);
+    DRAINS.load(Ordering::SeqCst) == 0
+}
+pub fn level_filter(console: bool) -> i32 {
+    for key in [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"] {
+        if let Some(level) = env(key, |v| {
+            v.filter(|s| !s.is_empty()).map(|s| level(s, console))
+        }) {
+            return level;
+        }
+    }
+    level(b"", console)
+}
+pub unsafe fn log_emit(level: i32, data: &[u8]) {
+    if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
+        ring.push(level, data);
+    }
+}
+pub unsafe fn drain_logs(out: &mut [LogRecord]) -> usize {
+    return_if!(out.is_empty(), 0);
+    DRAINS.fetch_add(1, Ordering::SeqCst);
+    let n = LOG_RING.load(Ordering::SeqCst).as_ref().map_or(0, |ring| {
+        let records =
+            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len().min(ring.slots()));
+        ring.drain(records)
+    });
+    DRAINS.fetch_sub(1, Ordering::SeqCst);
+    n
+}
+pub(crate) fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: &[u8], value: u64) {
+    let mut buf = [0; MAX];
+    let mut n = 0;
+    let result = helpers::render(
+        fmt.to_bytes_with_nul().iter().copied(),
+        [0, value].into_iter(),
+        false,
+        |_, scratch| {
+            for (dst, src) in scratch.iter_mut().zip(name) {
+                *dst = *src;
+            }
+            name.len().min(scratch.len())
+        },
+        |byte, count| {
+            for dst in buf.iter_mut().skip(n).take(count) {
+                *dst = byte;
+                n += 1;
+            }
+        },
+    );
+    if let (Ok(()), Some(msg)) = (result, buf.get(..n)) {
+        ring.push(level, msg);
     }
 }

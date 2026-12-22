@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::{attach, handler, shm};
 extern crate bpftime_attach_base;
 #[cfg(frida)] extern crate bpftime_frida;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -11,7 +12,7 @@ type Str = *const c_char;
 type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 include!("../../common/callback.rs");
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::handler::set_event_enabled;
 extern "C" {
     #[cfg(any(frida, all(trap, llvm)))]
     fn dlsym(handle: Ptr, name: Str) -> Ptr;
@@ -21,7 +22,7 @@ extern "C" {
     fn _exit(status: i32) -> !;
 }
 
-use bpftime_runtime_rs::helper_entries as helpers;
+use bpftime_runtime_rs::prog::helper_entries as helpers;
 
 unsafe fn child(run: impl FnOnce()) {
     let pid = fork();
@@ -39,24 +40,23 @@ unsafe fn child(run: impl FnOnce()) {
 unsafe fn session(run: impl FnOnce(Ptr)) {
     let name = format!("attach-{}", std::process::id());
     std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
-    let name = CString::new(name).unwrap();
-    bpftime_initialize_global_shm(4); // create only
-    let ctx = bpftime_attach_ctx_create();
+    assert_eq!(shm::initialize(4), Ok(())); // create only
+    let ctx = attach::create();
     assert!(!ctx.is_null());
     run(ctx);
-    bpftime_ctx_destroy(ctx);
-    bpftime_destroy_global_shm();
-    assert!(bpftime_rs_shm_remove(name.as_ptr()));
+    attach::destroy(ctx);
+    shm::detach();
+    assert!(shm::unlink(name.as_bytes()));
 }
 
 unsafe fn link(event: i32, fd: i32) {
     assert_eq!(set_event_enabled(event,true), 0);
-    assert_eq!(bpftime_rs_attach_link(fd, event, 0, null(), 0), fd);
+    assert_eq!(handler::attach_link(fd, event, 0, None, 0), fd);
 }
 
 unsafe fn scan(ctx: Ptr, expected: i32) {
     let mut failed = -1;
-    assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, &mut failed), 0);
+    assert_eq!(attach::init_from_handlers(ctx, &mut failed), 0);
     assert_eq!(failed, expected);
 }
 

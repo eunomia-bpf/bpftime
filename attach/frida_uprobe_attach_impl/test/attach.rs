@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::logger;
 include!("common.rs");
 
 #[no_mangle]
@@ -500,10 +501,10 @@ unsafe fn backtrace(skip_symbol_test: bool) {
 
 #[cfg(target_os = "linux")]
 unsafe fn failures() {
-    use bpftime_runtime_rs::LogRecord as Record;
+    use bpftime_runtime_rs::logger::LogRecord as Record;
     let warnings = || {
         let mut records: [Record; 64] = std::mem::zeroed();
-        let n = drain_logs(&mut records);
+        let n = logger::drain_logs(&mut records);
         records[..n]
             .iter()
             .filter(|r| {
@@ -515,29 +516,29 @@ unsafe fn failures() {
     };
     session(|ctx| {
         assert_eq!(
-            bpftime_progs_create(0, [0xb7u64, 0x95].as_ptr().cast(), 2, c"prog".as_ptr(), 0),
+            handler::create_program(0, [0xb7u64, 0x95].as_ptr().cast(), 2, c"prog".as_ptr(), 0),
             0
         );
-        assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
+        assert_eq!(handler::uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
         link(1, 2);
         scan(ctx, 2);
-        assert!(!bpftime_program(ctx, 0).is_null());
+        assert!(!attach::program_ptr(ctx, 0).is_null());
         assert_eq!(warnings(), 1);
-        bpftime_close(1);
-        bpftime_close(2);
-        assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
+        handler::close(1);
+        handler::close(2);
+        assert_eq!(attach::run(ctx, 5, -1), 0);
         scan(ctx, 0);
-        assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
+        assert_eq!(attach::init_from_handlers(ctx, null_mut()), 0);
         assert_eq!(warnings(), 0);
-        bpftime_close(0);
+        handler::close(0);
     });
     session(|ctx| {
         let bad: [u64; 2] = [99999 << 32 | 0x85, 0x95];
         assert_eq!(
-            bpftime_progs_create(0, bad.as_ptr().cast(), 2, c"bad".as_ptr(), 0),
+            handler::create_program(0, bad.as_ptr().cast(), 2, c"bad".as_ptr(), 0),
             0
         );
         scan(ctx, 1);
-        assert!(bpftime_program(ctx, 0).is_null());
+        assert!(attach::program_ptr(ctx, 0).is_null());
     });
 }

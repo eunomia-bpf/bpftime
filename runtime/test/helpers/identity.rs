@@ -33,7 +33,7 @@ unsafe fn native() -> u64 {
 #[test]
 fn unsupported_clock_preserves_errno() {
     isolated(|| unsafe {
-        assert_eq!(preserves_errno(33, || bpftime_rs_clock(12345)), 0);
+        assert_eq!(preserves_errno(33, || prog::clock(12345)), 0);
     });
 }
 

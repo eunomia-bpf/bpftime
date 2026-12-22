@@ -28,6 +28,7 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CM
     COMMAND ${cargo_cmd} rustc ${cargo_options} -p bpftimetool --crate-type rlib
             --no-default-features --features verifier
     COMMAND rustc --edition=2021 --test tests/json_test.rs --cfg runtime
+            --extern bpftime_runtime_rs=${dir}/debug/libbpftime_runtime_rs.rlib
             --extern bpftimetool=${dir}/debug/libbpftimetool.rlib
             --extern bpftime_verifier=${dir}/release/libbpftime_verifier.rlib
             -Ldependency=${dir}/debug

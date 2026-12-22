@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_runtime_rs::*;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const EBUSY: i32 = 16;
@@ -35,7 +35,7 @@ unsafe fn cpus() -> i32 {
     if n > 0 {
         n
     } else {
-        bpftime_possible_cpus().max(1)
+        bpftime_runtime_rs::prog::possible_cpus().max(1)
     }
 }
 pub(super) unsafe fn size(a: Attr) -> usize {

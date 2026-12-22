@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
+use bpftime_runtime_rs::{handler, map, shm};
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering::*};
@@ -37,31 +38,29 @@ fn replace(slot: &AtomicU64, old: u64, new: u64) -> bool {
 fn instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
     let slot = INSTANCES.get(fd as usize)?;
     let id = slot.load(Acquire);
-    (id & 1 != 0 && high(id) == bpftime_generation() as u32).then_some((slot, id))
+    (id & 1 != 0 && high(id) == shm::generation() as u32).then_some((slot, id))
 }
 
 pub fn owner(fd: i32) -> Option<u64> {
     let (_, id) = instance(fd)?;
-    bpftime_handler(fd, 0)
-        .is_null()
-        .then_some(pair(fd, id as u32))
+    (!handler::contains(fd, 0)).then_some(pair(fd, id as u32))
 }
 fn live(owner: u64) -> bool {
     instance(owner as i32).is_some_and(|(_, id)| id as u32 == high(owner))
 }
 
 pub fn create(fd: i32) -> i32 {
-    let session = bpftime_generation();
+    let session = shm::generation();
     let Some(slot) = INSTANCES.get(fd as usize) else {
         return -EINVAL;
     };
-    if session == 0 || fd as usize >= bpftime_capacity() {
+    if session == 0 || fd as usize >= shm::capacity() {
         return -EINVAL;
     }
     let old = slot.load(Acquire);
     let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
     if (old & 1 != 0 && high(old) == session as u32)
-        || !bpftime_handler(fd, 0).is_null()
+        || handler::contains(fd, 0)
         || !replace(slot, old, new)
     {
         return -17; // EEXIST
@@ -70,8 +69,7 @@ pub fn create(fd: i32) -> i32 {
 }
 
 pub fn close(fd: i32) -> bool {
-    instance(fd)
-        .is_some_and(|(slot, id)| bpftime_handler(fd, 0).is_null() && replace(slot, id, id & !1))
+    instance(fd).is_some_and(|(slot, id)| !handler::contains(fd, 0) && replace(slot, id, id & !1))
 }
 
 fn next(old: u64) -> u32 {
@@ -80,8 +78,8 @@ fn next(old: u64) -> u32 {
 
 pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
     let valid = || match ring {
-        true => bpftime_is_ringbuf_map(fd) != 0,
-        false => !bpftime_perf_data(fd).is_null(),
+        true => map::kind(fd) == 27,
+        false => !handler::perf_data(fd).is_null(),
     };
     let Some(owner) = owner(ep).filter(|_| valid()) else {
         return -EINVAL;
@@ -135,16 +133,16 @@ pub fn on_replace(fd: i32, ring: Ptr) {
             }
         }
         let other = alias.get_or_insert_with(|| {
-            let ring = if ring.is_null() && bpftime_is_ringbuf_map(fd) != 0 {
-                bpftime_map_storage(fd).cast()
+            let ring = if ring.is_null() && map::kind(fd) == 27 {
+                map::storage_ptr(fd).cast()
             } else {
                 ring
             };
             if ring.is_null() {
                 return EMPTY;
             }
-            (0..bpftime_capacity() as i32)
-                .find(|&i| i != fd && bpftime_map_storage(i).cast() == ring)
+            (0..shm::capacity() as i32)
+                .find(|&i| i != fd && map::storage_ptr(i).cast() == ring)
                 .unwrap_or(EMPTY)
         });
         replace(&e.source, old, pair(*other, next(old)));
@@ -163,7 +161,7 @@ pub fn poll(owner: u64, max: i32, mut emit: impl FnMut(usize, u64)) -> i32 {
             continue;
         }
         let data = e.data.load(Acquire);
-        if bpftime_ready(src as i32) && e.source.load(Acquire) == src && live(owner) {
+        if map::ready(src as i32) && e.source.load(Acquire) == src && live(owner) {
             emit(n as usize, data);
             n += 1;
             if n == max {

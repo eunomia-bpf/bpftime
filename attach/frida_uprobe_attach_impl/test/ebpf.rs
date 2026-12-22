@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::prog;
 include!("common.rs");
+use bpftime_runtime_rs::{handler::is_program,prog::{Ufunc,ProgState}};
 
 include!(concat!(env!("TEST_DIR"), "/abi.rs"));
 
@@ -30,18 +32,18 @@ impl Program {
         p.data = code.as_mut_ptr().cast();
         p.count = code.len();
         p.owner = (&raw const *p).cast();
-        bpftime_rs_prog_init(&mut *p, vm);
+        prog::init(&mut *p, vm);
         Self(p)
     }
     unsafe fn group(&mut self, id: u32) {
         for h in helpers(id) {
-            assert_eq!(bpftime_rs_register(&mut **self, h.id, h.name, h.func as Ptr), 0);
+            assert_eq!(prog::register_helper(&mut **self, h.id, h.name, h.func as Ptr), 0);
         }
     }
     unsafe fn exec<T>(&self, context: &mut T) -> u64 {
         let mut out = u64::MAX;
         assert_eq!(
-            bpftime_rs_exec(
+            prog::exec(
                 &**self,
                 (context as *mut T).cast(),
                 size_of::<T>(),
@@ -58,7 +60,7 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         unsafe {
-            bpftime_rs_prog_unload(&mut **self, true);
+            prog::unload(&mut **self, true);
         }
     }
 }
@@ -95,21 +97,21 @@ unsafe fn register(mut install: impl FnMut(u64, Ufunc)) {
 unsafe fn resolve_ufuncs() {
     register(|_, info| {
         assert_eq!(
-            bpftime_ufunc_resolve_from_info(info, Some(find_function_addr_by_name)),
+            prog::ufunc::resolve(info, |n| find_function_addr_by_name(n.as_ptr())),
             0
         )
     });
 }
 
 unsafe fn ufunc() {
-    register(|id, info| bpftime_ufunc_register_ufunc(id, info));
+    register(prog::ufunc::register);
     let mut code = program("ufunc", c"");
     let mut p = Program::new(&mut code, VM);
     p.group(3);
     for vm in [null(), VM] {
-        assert_eq!(bpftime_rs_load(&mut *p, false, vm), 0);
+        assert_eq!(prog::load(&mut *p, false, vm), 0);
         assert_eq!(p.exec(&mut [5i32, 2]), 17);
-        assert_eq!(bpftime_rs_prog_unload(&mut *p, false), 0);
+        assert_eq!(prog::unload(&mut *p, false), 0);
     }
 }
 
@@ -148,7 +150,7 @@ impl Probe {
 
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let p = &mut *data.cast::<Probe>();
-    p.error = bpftime_rs_exec(p.program, mem, n, out, p.signal, null_mut());
+    p.error = prog::exec(p.program, mem, n, out, p.signal, null_mut());
     p.hits += 1;
     p.result = *out;
     p.error
@@ -175,10 +177,10 @@ unsafe fn filter() {
     let mut p = Program::new(&mut code, VM);
     p.group(1);
     assert_eq!(
-        bpftime_rs_register(&mut *p, 40, c"check".as_ptr(), check as Ptr),
+        prog::register_helper(&mut *p, 40, c"check".as_ptr(), check as Ptr),
         0
     );
-    assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
+    assert_eq!(prog::load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, false);
     let f = std::hint::black_box(filter as extern "C" fn(Str, u64, u64) -> i32);
     assert_eq!(f(c"hello aaa".as_ptr(), 99, 182), 182);
@@ -199,7 +201,7 @@ unsafe fn replace() {
     let mut code = program("replace", c"");
     let mut p = Program::new(&mut code, VM);
     p.group(3);
-    assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
+    assert_eq!(prog::load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, false);
     assert_eq!(call(), 35);
     m.add(target as Ptr, 1009, 2, run, (&raw mut probe).cast());
@@ -219,7 +221,7 @@ unsafe fn shm() {
         assert_eq!(bpftime_frida::register(ctx), 0);
         scan(ctx, 0);
         assert_eq!(call(), 100);
-        assert!(!bpftime_program(ctx, 0).is_null());
+        assert!(!attach::program_ptr(ctx, 0).is_null());
         let generation = (*bpftime_callback_state()).generation;
         let probe = std::hint::black_box(observed as extern "C" fn(u64, Str, u64) -> u64);
         assert_eq!(probe(2, c"hello uprobe".as_ptr(), 100), 36);
@@ -231,33 +233,33 @@ unsafe fn shm() {
         let base = get_module_base_addr(c"".as_ptr()) as usize;
         let offset = |p: Ptr| p as usize - base;
         assert_eq!(
-            bpftime_progs_create(0, code.as_ptr().cast(), code.len(), c"replace".as_ptr(), 0),
+            handler::create_program(0, code.as_ptr().cast(), code.len(), c"replace".as_ptr(), 0),
             0
         );
         assert_eq!(
-            bpftime_add_ureplace_or_override(3, -1, c"".as_ptr(), offset(target as Ptr) as u64, true),
+            handler::probe(3, -1, c"".as_ptr(), offset(target as Ptr) as u64, 1009, 0),
             3
         );
         assert_eq!(
-            bpftime_uprobe_create(4, -1, c"".as_ptr(), offset(observed as Ptr) as u64, false, 0),
+            handler::uprobe_create(4, -1, c"".as_ptr(), offset(observed as Ptr) as u64, false, 0),
             4
         );
         link(3, 5);
         link(4, 6);
         init(ctx);
         for id in [5, 6] {
-            assert_eq!(bpftime_ctx_run(ctx, 3, id), 0);
+            assert_eq!(attach::run(ctx, 3, id), 0);
         }
         assert_eq!(call(), 35);
         child(|| {
             assert_eq!(call(), 35);
-            bpftime_ctx_destroy(ctx);
-            bpftime_destroy_global_shm();
-            bpftime_initialize_global_shm(1);
-            let ctx = bpftime_attach_ctx_create();
+            attach::destroy(ctx);
+            shm::detach();
+            assert_eq!(shm::initialize(1), Ok(()));
+            let ctx = attach::create();
             init(ctx);
-            bpftime_ctx_destroy(ctx);
-            bpftime_close(0);
+            attach::destroy(ctx);
+            handler::close(0);
         });
         assert!(!is_program(0));
     });
@@ -315,7 +317,7 @@ unsafe fn load_aot(p: &mut ProgState) {
     });
     assert_eq!(compile(-1, p.data, p.count, p.name, 0, publish), 0);
     let elf = ELF.take();
-    assert_eq!(bpftime_rs_prog_aot(p, elf.as_ptr(), elf.len()), 0);
+    assert_eq!(prog::load_aot(p, elf.as_ptr(), elf.len()), 0);
     assert!(p.aot && p.native.is_some());
 }
 
@@ -332,11 +334,11 @@ unsafe fn probes(signal: bool, libc: bool) {
     let mut programs = code.each_mut().map(|c| {
         let mut p = Program::new(c, VM);
         p.group(1);
-        assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
+        assert_eq!(prog::load(&mut *p, false, null()), 0);
         if signal {
             #[cfg(all(trap, llvm))]
             load_aot(&mut p);
-            assert_eq!(bpftime_rs_load(&mut *p, true, null()), 0);
+            assert_eq!(prog::load(&mut *p, true, null()), 0);
         }
         p
     });
@@ -367,7 +369,7 @@ unsafe fn probes(signal: bool, libc: bool) {
         #[cfg(trap)]
         if signal {
             if i == 2 {
-                assert_eq!(bpftime_rs_load(probes[0].program, true, null()), 0);
+                assert_eq!(prog::load(probes[0].program, true, null()), 0);
             }
             trap_hook(addr, id, kind, &mut calls[i]);
         }
@@ -415,16 +417,16 @@ unsafe fn admission() {
         let mut code = [(id as u64) << 32 | 0x85, 0x95];
         let mut p = Program::new(&mut code, VM);
         assert_eq!(
-            bpftime_rs_register(&mut *p, id, c"unaudited".as_ptr(), unaudited as Ptr),
+            prog::register_helper(&mut *p, id, c"unaudited".as_ptr(), unaudited as Ptr),
             0
         );
-        assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
-        assert_eq!(bpftime_rs_load(&mut *p, true, null()), -95);
+        assert_eq!(prog::load(&mut *p, false, null()), 0);
+        assert_eq!(prog::load(&mut *p, true, null()), -95);
         assert_eq!(p.exec(&mut [0u64; 34]), 123);
     }
     let mut code = [123 << 32 | 0xb7, 0x95];
     let mut p = Program::new(&mut code, VM);
-    assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
+    assert_eq!(prog::load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, true);
     let mut cb = Call(run, (&raw mut probe).cast(), 0);
     trap_hook(target as Ptr, 1, 6, &mut cb);
@@ -444,19 +446,19 @@ unsafe fn trap_links() {
         session(|ctx| {
             let code = [id << 32 | 0x85, 0x95];
             assert_eq!(
-                bpftime_progs_create(0, code.as_ptr().cast(), 2, c"admission".as_ptr(), 0),
+                handler::create_program(0, code.as_ptr().cast(), 2, c"admission".as_ptr(), 0),
                 0
             );
-            let event = bpftime_add_custom_perf_event(6, spec.as_ptr());
+            let event = handler::add_custom_perf_event(6, spec.as_ptr());
             assert!(event >= 0);
             link(event, 2);
             assert_eq!(bpftime_trap::register(ctx), 0);
             scan(ctx, i32::from(id != 173));
-            assert!(!bpftime_program(ctx, 0).is_null());
+            assert!(!attach::program_ptr(ctx, 0).is_null());
             assert_eq!(text() != before, id == 173);
             assert_eq!(call(), 35);
             // Remove the one admitted link, then check the manager for any stray entries.
-            assert_eq!(bpftime_ctx_run(ctx, 3, 2), if id == 173 { 0 } else { -2 });
+            assert_eq!(attach::run(ctx, 3, 2), if id == 173 { 0 } else { -2 });
             assert_eq!(bpftime_trap_detach(ctx as usize, addr as usize, 0, &mut false), -2);
         });
         assert_eq!(text(), before);
@@ -470,11 +472,11 @@ unsafe fn bounded_execution() {
     for jump in [0xfffe0005, 0xfffffffe00000006] {
         let mut code = [1 << 32 | 0x07, jump, 0x95];
         let mut p = Program::new(&mut code, vm);
-        assert_eq!(bpftime_rs_load(&mut *p, false, vm), 0);
-        assert_eq!(bpftime_rs_load(&mut *p, true, null()), -95);
+        assert_eq!(prog::load(&mut *p, false, vm), 0);
+        assert_eq!(prog::load(&mut *p, true, null()), -95);
         child(|| {
             assert_ne!(
-                bpftime_rs_exec(&*p, null_mut(), 0, &mut 0, false, null_mut()),
+                prog::exec(&*p, null_mut(), 0, &mut 0, false, null_mut()),
                 0
             )
         });
@@ -492,11 +494,11 @@ unsafe fn bounded_execution() {
         ];
         let mut p = Program::new(&mut code[dst as usize..], vm);
         assert_eq!(
-            bpftime_rs_load(&mut *p, false, if r0 { vm } else { null() }),
+            prog::load(&mut *p, false, if r0 { vm } else { null() }),
             0
         );
         assert_eq!(
-            bpftime_rs_load(&mut *p, true, null()),
+            prog::load(&mut *p, true, null()),
             if r0 { -95 } else { 0 }
         );
         let mut cell = 41u64;

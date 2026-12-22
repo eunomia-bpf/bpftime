@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026, eunomia-bpf org
-#include <bpftime_shm.h>
+#include "bpftime_test.h"
 #include <linux/bpf.h>
 #include <stdio.h>
 #include <stdlib.h>

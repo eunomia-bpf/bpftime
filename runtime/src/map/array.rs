@@ -9,7 +9,7 @@
 //! 8-byte-strided `PERCPU_ARRAY`, and four-byte slot arrays (`PROG_ARRAY`,
 //! `PERF_EVENT_ARRAY`; invalid `-1`, empty `0`). Bounds are checked explicitly,
 //! nothing panics.
-use crate::ffi::bump_generation;
+use crate::bump_generation;
 use crate::sys::{fail, prog_fd, prog_id, read_key, store_i32, E2BIG, EEXIST, EINVAL, ENOENT};
 use core::ptr::null_mut;
 const BPF_NOEXIST: u32 = 1;
@@ -124,7 +124,7 @@ pub(crate) unsafe fn fd_lookup(
         id if id >= 0 => prog_fd(id as u32) as i32,
         entry => {
             let fd = prog_entry(entry);
-            return_if!(!crate::ffi::is_program(fd), fail(err_out, -ENOENT));
+            return_if!(!crate::is_program(fd), fail(err_out, -ENOENT));
             fd
         }
     };
@@ -147,7 +147,7 @@ pub(crate) unsafe fn fd_update(
         store_i32(slot, v);
         return 0;
     }
-    let entry = if crate::ffi::is_program(v) {
+    let entry = if crate::is_program(v) {
         prog_entry(v)
     } else {
         match prog_id(v) {

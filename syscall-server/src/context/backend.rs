@@ -2,6 +2,7 @@
 //! Optional C++ providers live beside the preload library. Resolve them
 //! only when a request actually needs a compiler or a verifier.
 use super::*;
+use bpftime_runtime_rs::{handler, prog, shm};
 unsafe fn provider(symbol: &CStr) -> Ptr {
     unsafe extern "C" {
         fn dlopen(name: Name, flags: i32) -> Ptr;
@@ -29,7 +30,7 @@ pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) 
     if sym.is_null() {
         return -ENOSYS;
     }
-    transmute::<Ptr, Compile>(sym)(fd, code, n, name, ty, bpftime_publish_prog)
+    transmute::<Ptr, Compile>(sym)(fd, code, n, name, ty, handler::publish)
 }
 
 #[cfg(feature = "verifier")]
@@ -40,7 +41,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         5 => c"tracepoint",
         _ => return Ok(()),
     };
-    let mode = (*bpftime_config()).verifier_mode;
+    let mode = (*shm::config()).verifier_mode;
     if mode == 2 {
         return Ok(());
     }
@@ -49,7 +50,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
     type Report = unsafe extern "C" fn(*const u8, usize);
     type Verify = unsafe extern "C" fn(Ptr, usize, Name, Helper, Map, Report) -> bool;
     unsafe extern "C" fn helper(group: u32, i: usize, id: *mut i32) -> Name {
-        let cfg = &*bpftime_config();
+        let cfg = &*shm::config();
         let enabled = match group {
             1 => cfg.enable_kernel_helper_group,
             2 => cfg.enable_shm_maps_helper_group,
@@ -59,7 +60,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         if !enabled {
             return null();
         }
-        let Some(h) = helper_entries(group).get(i) else {
+        let Some(h) = prog::helper_entries(group).get(i) else {
             return null();
         };
         *id = h.id as i32;
@@ -73,7 +74,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         true
     }
     unsafe extern "C" fn report(p: *const u8, n: usize) {
-        let level = if (*bpftime_config()).verifier_mode == 1 {
+        let level = if (*shm::config()).verifier_mode == 1 {
             4
         } else {
             3

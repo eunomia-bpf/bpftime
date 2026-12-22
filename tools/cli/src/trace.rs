@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::shm;
+use bpftime_runtime_rs::shm::pid_slots;
 #[cfg(any(target_os = "linux", test))]
 use std::os::unix::net::UnixStream;
 #[cfg(target_os = "linux")]
@@ -10,8 +11,8 @@ use linux::*;
 
 pub fn detach() -> i32 {
     unsafe {
-        bpftime_initialize_global_shm(1); // SHM_OPEN_ONLY
-        if !bpftime_global_shm_is_initialized() {
+        if shm::initialize(1).is_err() {
+            // SHM_OPEN_ONLY
             return 0;
         }
     }

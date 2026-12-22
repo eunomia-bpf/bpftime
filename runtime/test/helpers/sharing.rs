@@ -17,18 +17,18 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
 fn reused_descriptor_and_abandoned_install() {
     shared(|| unsafe {
         let slots = segment::table();
-        let open = || bpftime_tracepoint_create(7, 1, 1);
+        let open = || handler::tracepoint_create(7, 1, 1);
         assert_eq!(open(), 7);
         let old = fd_ticket(7);
         let mut link: Link = core::mem::zeroed();
         link.bindings = [(7, old); 3];
         assert!(link.valid());
-        bpftime_close(7);
+        handler::close(7);
         assert!(!link.valid());
         assert_eq!(open(), 7);
         assert!(!link.valid());
         child(|| handler_manager::claim_live(slots, 7));
-        bpftime_epoch(true);
+        shm::epoch(true);
         assert_eq!(open(), 7);
     })
 }
@@ -41,24 +41,24 @@ fn reused_descriptor_and_abandoned_install() {
 fn queued_frame_expires_and_replay_keeps_sample() {
     isolated(|| unsafe {
         env::set_var("BPFTIME_ASYNC_EXEC", "*:1");
-        bpftime_initialize_global_shm(0);
-        bpftime_remove_global_shm();
+        assert_eq!(shm::initialize(0), Ok(()));
+        shm::remove();
         let mut p: ProgState = core::mem::zeroed();
         let mut code = 0x95u64;
         let ctx = &raw mut code;
-        p.fd = bpftime_progs_create(7, ctx.cast(), 1, c"tail".as_ptr(), 2);
+        p.fd = handler::create_program(7, ctx.cast(), 1, c"tail".as_ptr(), 2);
         assert_eq!(p.fd, 7);
         p.ticket = fd_ticket(7);
         p.name = c"tail".as_ptr();
-        assert!(bpftime_enter_bpf_exec(true));
+        assert!(prog::enter_bpf_exec(true));
         let enqueue = || sys::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
         assert!(enqueue());
-        let frame = &bpftime_async_slot(platform::tls().slot.get())
+        let frame = &shm::async_slot(platform::tls().slot.get())
             .as_ref()
             .unwrap()
             .frame;
         assert_eq!(frame.target_ticket, p.ticket);
-        bpftime_leave_bpf_exec();
+        prog::leave_bpf_exec();
         assert_eq!(frame.ready.load(Acquire), 1);
         let mut sample: PerfSample = core::mem::zeroed();
         sample.pid = 42;
@@ -66,17 +66,17 @@ fn queued_frame_expires_and_replay_keeps_sample() {
         sample.has_cookie = true;
         sample.attach_cookie = 123;
         (*tls()).sample = &sample;
-        assert!(bpftime_enter_bpf_exec(true));
+        assert!(prog::enter_bpf_exec(true));
         assert!(!enqueue());
         assert_eq!(bpftime_get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
         let mut value = 0;
-        assert_eq!(bpftime_get_current_thread_cookie(&mut value), 1);
+        assert_eq!(attach::get_current_thread_cookie(&mut value), 1);
         assert_eq!(value, 123);
-        bpftime_leave_bpf_exec();
+        prog::leave_bpf_exec();
         (*tls()).sample = core::ptr::null();
-        bpftime_epoch(true);
+        shm::epoch(true);
         assert_eq!(frame.ready.load(Acquire), 0);
-        bpftime_destroy_global_shm();
+        shm::detach();
     })
 }
 
@@ -116,13 +116,13 @@ fn reentry_skips_once() {
     isolated(|| unsafe {
         let lock = ShmLock::default();
         assert!(lock.init());
-        let before = bpftime_shm_lock_trylock_skips();
+        let before = shm::lock_skips();
         preserves_errno(0, || {
-            assert!(bpftime_shm_lock_try_acquire(&lock));
+            assert!(shm::try_lock(&lock));
             assert!(lock.try_lock_bounded(1).is_none());
         });
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
-        bpftime_shm_lock_release(&lock);
+        assert_eq!(shm::lock_skips() - before, 1);
+        lock.release();
         lock.destroy();
     })
 }
@@ -152,8 +152,8 @@ mod linux {
             let pid = fork();
             if pid == 0 {
                 loop {
-                    bpftime_agent_pid(getpid(), true);
-                    bpftime_agent_pid(getpid(), false);
+                    shm::agent_pid(getpid(), true);
+                    shm::agent_pid(getpid(), false);
                 }
             }
             assert!(pid > 0);
@@ -161,13 +161,13 @@ mod linux {
             assert_eq!(kill(pid, 9), 0);
             assert_eq!(wait(pid), 9);
             for _ in 0..2 {
-                assert!(bpftime_agent_pid(getpid(), true));
+                assert!(shm::agent_pid(getpid(), true));
             }
             assert!(pid_slots(false)
                 .unwrap()
                 .iter()
                 .any(|slot| slot.load(Acquire) == getpid()));
-            assert!(bpftime_agent_pid(getpid(), false));
+            assert!(shm::agent_pid(getpid(), false));
         });
     }
 
@@ -204,9 +204,9 @@ mod linux {
                             _exit(i32::from(inner < 0 || wait(inner) != 0));
                         }
                     }
-                    if bpftime_shm_lock_acquire(lock, true) != 0 {
+                    let Ok(guard) = lock.acquire(true) else {
                         _exit(10)
-                    }
+                    };
                     region.inside.store(1, SeqCst);
                     if tx.write_all(b"r").is_err() {
                         _exit(11)
@@ -223,7 +223,7 @@ mod linux {
                         _ => {
                             usleep(20000);
                             region.inside.store(0, SeqCst);
-                            bpftime_shm_lock_release(lock);
+                            drop(guard);
                             _exit(0)
                         }
                     }
@@ -243,8 +243,8 @@ mod linux {
                 if mode == "reaped" {
                     assert_eq!(kill(pid, 9), 0);
                     assert_eq!(wait(pid), 9);
-                    assert!(preserves_errno(33, || bpftime_shm_lock_try_acquire(lock)));
-                    bpftime_shm_lock_release(lock);
+                    assert!(preserves_errno(33, || shm::try_lock(lock)));
+                    lock.release();
                 } else {
                     if mode == "zombie" {
                         // WEXITED | WNOWAIT: confirm death before blocking, without reaping.

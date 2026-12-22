@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 use super::{platform, task::Callbacks};
-pub(crate) use crate::ffi::callback_active as active;
+pub(crate) use crate::callback_active as active;
 #[cfg(target_os = "linux")]
-use crate::ffi::local_pid;
-use crate::ffi::{HelperTls, LeaseFrame};
+use crate::local_pid;
 use crate::prog::helpers::algorithms::{nanos, EFAULT};
+use crate::{HelperTls, LeaseFrame};
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize};

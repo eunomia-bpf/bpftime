@@ -2,11 +2,12 @@
 #![no_std]
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
+use bpftime_runtime_rs::{handler, prog};
 
 #[cfg(test)]
 extern crate std;
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::logger::drain_logs;
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
@@ -68,13 +69,13 @@ extern "C" fn bpftime_epoll_create_at(fd: i32) -> i32 {
 }
 #[no_mangle]
 extern "C" fn bpftime_epoll_create() -> i32 {
-    unsafe { bpftime_epoll_hook(Some(bpftime_is_epoll_handler)) };
-    let fd = unsafe { bpftime_reserve_fd() };
+    unsafe { handler::epoll_hook(Some(bpftime_is_epoll_handler)) };
+    let fd = unsafe { handler::reserve_fd() };
     if fd < 0 {
         return posix(if fd == -ENOSPC { fd } else { -EINVAL });
     }
     if local_epoll::create(fd) < 0 {
-        unsafe { bpftime_release_fd(fd) };
+        unsafe { handler::release_fd(fd) };
         return posix(-ENOSPC);
     }
     fd
@@ -126,7 +127,7 @@ unsafe fn wait_masked(
     if out.is_null() {
         return -14;
     }
-    let now = || bpftime_rs_clock(1);
+    let now = || prog::clock(1);
     let start = if timeout > 0 { now() } else { 0 };
     loop {
         let count = local_epoll::poll(owner, max, |i, data| {

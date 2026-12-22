@@ -56,9 +56,6 @@ struct bpftime_attach_ops {
 	int (*generate_stack)(void *self, uint64_t *frames, size_t max_frames);
 };
 
-bpftime_attach_ctx *bpftime_attach_ctx_create(void) BPFTIME_ATTACH_NOEXCEPT;
-// If detaching fails, return the error and leave the context live for retry.
-int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx) BPFTIME_ATTACH_NOEXCEPT;
 // Register before initialization. The context copies ops and types and
 // owns self on success. Multiple types share one destroy call. Registration
 // is atomic across all types. Duplicate types or owners return -EEXIST,
@@ -68,19 +65,6 @@ int bpftime_attach_ctx_register_ops(bpftime_attach_ctx *ctx, const int *types,
 				    size_t count,
 				    const struct bpftime_attach_ops *ops,
 				    void *self) BPFTIME_ATTACH_NOEXCEPT;
-// Use the global shared-memory handlers and runtime configuration.
-int bpftime_attach_ctx_init_from_handlers(
-	bpftime_attach_ctx *ctx, int *failed_count) BPFTIME_ATTACH_NOEXCEPT;
-int bpftime_attach_ctx_attach_uninstantiated(bpftime_attach_ctx *ctx)
-	BPFTIME_ATTACH_NOEXCEPT;
-// Detach keeps programs and event data. Destroy-all also releases them,
-// retaining registered backends for the next session. An active callback
-// returns -EBUSY from detach/reset/destroy. Retry after the callback exits.
-int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx)
-	BPFTIME_ATTACH_NOEXCEPT;
-int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx)
-	BPFTIME_ATTACH_NOEXCEPT;
-
 #ifdef __cplusplus
 }
 #endif

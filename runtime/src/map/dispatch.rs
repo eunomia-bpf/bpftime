@@ -2,8 +2,8 @@
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
 #![forbid(unsafe_code)]
 use super::{array::stride, hash, lpm_trie};
-use crate::ffi::MapPlan;
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
+use crate::MapPlan;
 pub(crate) const HASH: i32 = 1;
 pub(crate) const ARRAY: i32 = 2;
 pub(crate) const PROG_ARRAY: i32 = 3;
@@ -67,8 +67,8 @@ pub(crate) fn plan(
 ) -> MapPlan {
     let (ncpu, slots) = match t {
         PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (
-            platform::bpftime_possible_cpus() as u32,
-            platform::bpftime_vcpu_slot_count() as u32,
+            platform::possible_cpus() as u32,
+            platform::vcpu_slot_count() as u32,
         ),
         _ => (0, 0),
     };

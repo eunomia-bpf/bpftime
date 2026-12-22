@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
 pub(crate) mod algorithms {
-    use crate::ffi::bpftime_rs_clock as clock;
+    use crate::prog::clock;
     use core::sync::atomic::{AtomicU64, Ordering};
     pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
     pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
@@ -85,7 +85,7 @@ pub(crate) mod algorithms {
     // callback (including nested tail calls) may reuse this snapshot. Stores
     // outside probe_write_user need not be visible until the next event.
     #[cfg(target_os = "linux")]
-    impl crate::ffi::ProbeWindow {
+    impl crate::ProbeWindow {
         pub fn hit(&mut self, generation: u64, src: usize, size: usize) -> Option<&[u8]> {
             let offset = src.checked_sub(self.base)?;
             return_if!(
@@ -199,7 +199,7 @@ pub(crate) mod algorithms {
 }
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::{ffi::procfs::proc_bytes, sys::helpers::inode};
+    use crate::{prog::procfs::proc_bytes, sys::helpers::inode};
     use core::ffi::CStr;
     use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 
@@ -493,7 +493,7 @@ pub fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
 #[cfg(target_os = "linux")]
-impl crate::ffi::StackBounds {
+impl crate::StackBounds {
     pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
         return_if!(sp == 0, 0);
         if !cache || !(self.lo..self.hi).contains(&sp) {

@@ -1,3 +1,4 @@
+set(archive_features --features bpftime_runtime/native-tests)
 attach_archive(frida frida_attach bpftime_frida_uprobe_attach_impl ${ops_sources} ../common/callback.rs ../common/uprobe.rs)
 add_dependencies(bpftime_frida_uprobe_attach_impl FridaGum)
 

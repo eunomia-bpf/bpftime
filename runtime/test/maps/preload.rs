@@ -29,12 +29,12 @@ fn session(run: impl FnOnce()) {
 }
 fn clear() {
     unsafe {
-        bpftime_destroy_global_shm();
-        bpftime_remove_global_shm();
+        shm::detach();
+        shm::remove();
     }
 }
 fn exists() -> bool {
-    unsafe { bpftime_rs_shm_exists(shm_name()) }
+    unsafe { shm::status(name_bytes(shm_name())) == 0 }
 }
 fn helper(path: &str, mode: &str, lib: &str) -> Command {
     let mut cmd = Command::new(path);
@@ -199,17 +199,17 @@ fn unpublished_and_borrowed_segments() {
             file.set_len(len).unwrap();
             file.write_all_at(magic.as_bytes(), 0).unwrap();
             for mode in [1, 3] {
-                bpftime_initialize_global_shm(mode);
-                assert!(!bpftime_global_shm_is_initialized());
+                assert!(shm::initialize(mode).is_err());
+                assert!(!shm::initialized());
                 assert!(exists());
             }
         }
         clear();
-        bpftime_initialize_global_shm(4);
-        assert!(bpftime_created());
-        bpftime_initialize_global_shm(3);
-        assert!(!bpftime_created() && bpftime_capacity() > 0);
-        bpftime_destroy_global_shm();
+        assert_eq!(shm::initialize(4), Ok(()));
+        assert!(shm::created());
+        assert_eq!(shm::initialize(3), Ok(()));
+        assert!(!shm::created() && shm::capacity() > 0);
+        shm::detach();
         run(&mut server("startup-ok"), 0);
         assert!(exists());
     });
@@ -264,25 +264,25 @@ fn missing_and_locked_segments() {
 #[test]
 fn dead_allocator_owner() {
     session(|| unsafe {
-        let epoch = bpftime_epoch(true);
+        let epoch = shm::epoch(true);
         assert!(epoch > 0);
         run_child(9, || {
-            let lock = bpftime_segment_lock();
-            assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
+            let lock = handler::segment_lock();
+            assert!(lock.as_ref().is_some_and(shm::try_lock));
             raise(9);
         });
         run_child(0, || {
             alarm(5);
-            bpftime_initialize_global_shm(1);
-            assert!(bpftime_capacity() > 0);
-            assert_eq!(bpftime_epoch(false), epoch);
+            assert_eq!(shm::initialize(1), Ok(()));
+            assert!(shm::capacity() > 0);
+            assert_eq!(shm::epoch(false), epoch);
             let pid = process::id() as i32;
-            assert!(bpftime_agent_pid(pid, true));
-            bpftime_agent_pid(pid, false);
+            assert!(shm::agent_pid(pid, true));
+            shm::agent_pid(pid, false);
         });
         agent();
         create(FD, attr(ARRAY, 4, 8, 8));
-        bpftime_close(FD);
+        handler::close(FD);
     });
 }
 
@@ -299,9 +299,9 @@ fn waiting() -> Child {
     }
     fs::remove_file(ready).unwrap();
     unsafe {
-        bpftime_initialize_global_shm(1);
+        assert_eq!(shm::initialize(1), Ok(()));
     }
-    assert!(bpftime_global_shm_is_initialized());
+    assert!(shm::initialized());
     srv
 }
 fn release(srv: Child) {
@@ -351,12 +351,12 @@ fn live_cursor_and_crashed_server() {
         clear();
         let mut first = waiting();
         ring();
-        bpftime_destroy_global_shm();
+        shm::detach();
         first.kill().unwrap();
         assert_eq!(first.wait().unwrap().signal(), Some(9));
         let second = waiting();
-        assert_eq!(bpftime_is_ringbuf_map(FD), 0);
-        bpftime_destroy_global_shm();
+        assert_ne!(map::kind(FD), 27);
+        shm::detach();
         release(second);
     });
 }

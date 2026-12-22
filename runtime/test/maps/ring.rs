@@ -19,7 +19,7 @@ impl Reservation {
     // SAFETY: data is a fresh reservation of len bytes in the live FD ring.
     unsafe fn new(data: NonNull<u8>, len: usize) -> Self {
         let page = get_page() as usize;
-        let producer = bpftime_get_ringbuf_producer_page(FD);
+        let producer = map::producer_page(FD);
         assert!(!producer.is_null());
         let base = producer.add(page);
         let offset = data.addr().get().saturating_sub(base.addr());
@@ -33,17 +33,19 @@ impl Reservation {
         assert_eq!(bytes.len(), self.len);
         unsafe {
             atomic_store_bytes(self.data.as_ptr(), bytes.as_ptr(), self.len);
-            bpftime_ringbuf_submit(FD, self.data.as_ptr(), 0);
+            map::ringbuf_submit(FD, self.data.as_ptr(), 0);
         }
     }
 
     fn discard(self) {
-        unsafe { bpftime_ringbuf_submit(FD, self.data.as_ptr(), 1) }
+        unsafe { map::ringbuf_submit(FD, self.data.as_ptr(), 1) }
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {
     unsafe {
-        let data = NonNull::new(bpftime_ringbuf_reserve(FD, len as u64))
+        let data = map::ringbuf_reserve(FD, len as u64)
+            .ok()
+            .and_then(NonNull::new)
             .unwrap_or_else(|| panic!("failed to reserve {len} bytes"));
         Reservation::new(data, len)
     }
@@ -57,7 +59,7 @@ pub(super) fn poll() -> Vec<Vec<u8>> {
         0
     }
     let mut records = Vec::new();
-    let n = unsafe { bpftime_poll_from_ringbuf(FD, out(&mut records).cast(), Some(collect)) };
+    let n = unsafe { map::poll_from_ringbuf(FD, out(&mut records).cast(), Some(collect)) };
     assert_eq!(n, records.len() as i32);
     records
 }
@@ -66,9 +68,7 @@ fn last_header_wrap_discard_and_busy_order() {
     in_shm(|| unsafe {
         ring();
         for size in [1 << 30, 1 << 31] {
-            let mut err = 0;
-            assert!(bpftime_ring_reserve(FD, size, &mut err).is_null());
-            assert_eq!(err, -E2BIG as i32);
+            assert_eq!(map::ringbuf_reserve(FD, size), Err(-E2BIG));
         }
         let n = get_page() as usize - HEADER;
         assert_eq!(n % 56, 0);
@@ -88,7 +88,7 @@ fn last_header_wrap_discard_and_busy_order() {
         assert!(poll().is_empty());
         pending.submit(&[0x22; 16]);
         assert_eq!(poll(), [vec![0x22; 16], vec![0x33; 12]]);
-        assert!(!bpftime_ready(FD));
+        assert!(!map::ready(FD));
     });
 }
 fn submit_pair(slot: Reservation, id: u64, seq: u64) {
@@ -101,13 +101,14 @@ fn produce(id: u64, seq: u64) {
     let size = [16, 24, 48, 100, 200][((id + seq) % 5) as usize];
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let mut err = 0;
-        let p = unsafe { bpftime_ring_reserve(FD, size, &mut err) };
-        if let Some(data) = NonNull::new(p) {
-            submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);
-            break;
+        match unsafe { map::ringbuf_reserve(FD, size) } {
+            Ok(p) => {
+                let data = NonNull::new(p).unwrap_or_else(|| panic!("null reservation"));
+                submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);
+                break;
+            }
+            Err(e) => assert_eq!(e, -ENOSPC),
         }
-        assert_eq!(err, -ENOSPC as i32);
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
@@ -137,24 +138,24 @@ fn exit_between_claim_and_busy_header() {
             }),
             0,
         );
-        let data = bpftime_get_ringbuf_producer_page(FD).add(get_page() as usize);
+        let data = map::producer_page(FD).add(get_page() as usize);
         assert_eq!(load32(data.cast()), 0);
         reserve(5).submit(b"later");
-        assert!(bpftime_ready(FD));
+        assert!(map::ready(FD));
         assert_eq!(poll(), [b"later".to_vec()]);
-        assert!(!bpftime_ready(FD));
+        assert!(!map::ready(FD));
     });
 }
 #[test]
 fn nested_reservations_and_real_exhaustion() {
     in_shm(|| unsafe {
         create(FD, attr(RINGBUF, 0, 0, 4096));
-        assert!(bpftime_map_lock(FD, 0).is_null());
+        assert!(map::lock_at(FD, 0).is_null());
         kill_on_fault(|| {
             let page = get_page() as usize;
-            let data = bpftime_get_ringbuf_producer_page(FD).add(page);
+            let data = map::producer_page(FD).add(page);
             assert_eq!(mprotect(data, page, 0), 0);
-            bpftime_ringbuf_reserve(FD, 80);
+            let _ = map::ringbuf_reserve(FD, 80);
         });
         wait(
             child(|| {
@@ -168,9 +169,7 @@ fn nested_reservations_and_real_exhaustion() {
         for _ in 1..46 {
             reserve(80).discard();
         }
-        let mut err = 0;
-        assert!(bpftime_ring_reserve(FD, 80, &mut err).is_null());
-        assert_eq!(err, -ENOSPC as i32);
+        assert_eq!(map::ringbuf_reserve(FD, 80), Err(-ENOSPC));
         assert!(poll().is_empty());
         first.submit(&[42; 80]);
         assert_eq!(poll(), [vec![42; 80]]);
@@ -182,8 +181,8 @@ fn multiple_laps_across_processes_and_threads() {
         ring();
         let children = [4, 5, 6, 7].map(|id| {
             child(|| {
-                bpftime_initialize_global_shm(1);
-                assert_ne!(bpftime_is_ringbuf_map(FD), 0);
+                assert_eq!(shm::initialize(1), Ok(()));
+                assert_eq!(map::kind(FD), 27);
                 for i in 0..400 {
                     produce(id, i)
                 }

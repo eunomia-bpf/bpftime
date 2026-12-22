@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime_rs::{attach, handler, prog, shm};
 
 #[repr(C)]
 struct Load {
@@ -78,7 +79,7 @@ unsafe fn matches_name(name: Name) -> bool {
 }
 unsafe fn publish(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
     #[cfg(feature = "llvm")]
-    if n != 0 && (*bpftime_config()).jit_enabled {
+    if n != 0 && (*shm::config()).jit_enabled {
         let label = CStr::from_ptr(name).to_bytes();
         if !(cfg!(feature = "cuda") && label.starts_with(b"cuda__")
             || cfg!(feature = "rocm") && label.ends_with(b"__rocm"))
@@ -86,7 +87,7 @@ unsafe fn publish(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
             return backend::compile(fd, code, n, name, ty);
         }
     }
-    bpftime_progs_create(fd, code.cast(), n, name, ty)
+    handler::create_program(fd, code.cast(), n, name, ty)
 }
 unsafe fn kernel_load(a: &mut Load, original: Ptr, n: usize, size: usize, name: Name) -> i32 {
     let count = a.count as usize;
@@ -160,50 +161,47 @@ pub(super) unsafe fn execute(
     len: usize,
     repeat: u32,
 ) -> Result<(u32, u32), i32> {
-    let h = bpftime_handler(fd, 3)
-        .cast::<Handler>()
-        .as_ref()
-        .ok_or(-EINVAL)?;
-    let insns = bpftime_handler_data(fd, 3);
+    let h = handler::get(fd, 3).ok_or(-EINVAL)?;
+    let insns = h.data();
     if insns.is_null() || h.aux == 0 || h.len / 8 != h.aux {
         return Err(-EINVAL);
     }
     // The VM may relocate instructions. Never modify the shared handler.
     let code = Buffer::new(h.len)?;
     copy_nonoverlapping(insns, code.0.cast(), h.len);
-    let mut prog: ProgState = zeroed();
+    let mut prog: prog::ProgState = zeroed();
     prog.owner = (&raw const prog).cast();
     prog.name = h.name.as_ptr();
     prog.data = code.0.cast();
     prog.count = h.aux;
     prog.cuda = cfg!(feature = "cuda");
     prog.rocm = cfg!(feature = "rocm");
-    bpftime_rs_prog_init(&mut prog, (*bpftime_config()).vm_name.as_ptr());
+    prog::init(&mut prog, (*shm::config()).vm_name.as_ptr());
     prog.fd = fd;
-    let result = if bpftime_load_program(&mut prog) < 0 {
+    let result = if attach::load_program(&mut prog) < 0 {
         Err(-EINVAL)
     } else {
-        let outer = bpftime_enter_bpf_exec(false);
-        let tls = bpftime_tls_state();
+        let outer = prog::enter_bpf_exec(false);
+        let tls = prog::tls();
         let mut head = null();
         let prev = core::ptr::replace(&raw mut (*tls).cache, &raw mut head);
         let mut retval = 0;
         let mut rc = 0;
-        let start = bpftime_rs_clock(1);
+        let start = prog::clock(1);
         for _ in 0..repeat {
-            rc = bpftime_rs_exec(&prog, mem, len, &mut retval, false, null_mut());
+            rc = prog::exec(&prog, mem, len, &mut retval, false, null_mut());
             if rc < 0 {
                 break;
             }
         }
-        let elapsed = bpftime_rs_clock(1)
+        let elapsed = prog::clock(1)
             .wrapping_sub(start)
             .checked_div(repeat.into())
             .unwrap_or(0);
         (*tls).cache = prev;
-        drop_targets(head.cast());
+        prog::drop_targets(head.cast());
         if outer {
-            bpftime_leave_bpf_exec()
+            prog::leave_bpf_exec()
         }
         if rc < 0 {
             Err(-EINVAL)
@@ -211,12 +209,12 @@ pub(super) unsafe fn execute(
             Ok((retval as u32, elapsed.min(u32::MAX.into()) as u32))
         }
     };
-    bpftime_rs_prog_unload(&mut prog, true);
+    prog::unload(&mut prog, true);
     result
 }
 pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     let a = &*arg.cast::<Run>();
-    if !is_program(a.fd) {
+    if !handler::is_program(a.fd) {
         return None;
     }
     let ctx = a.ctx_len != 0;

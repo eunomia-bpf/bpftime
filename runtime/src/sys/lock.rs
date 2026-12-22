@@ -35,7 +35,7 @@ extern "C" {
 // LP64 timespec. pthread_mutex_timedlock takes an absolute CLOCK_REALTIME
 // deadline. Darwin has only trylock, so measure elapsed monotonic time.
 unsafe fn timed_lock(m: *mut Mutex) -> i32 {
-    use crate::ffi::bpftime_rs_clock as clock;
+    use crate::prog::clock;
     const WAIT_NS: u64 = 100_000_000;
     #[cfg(target_os = "linux")]
     {

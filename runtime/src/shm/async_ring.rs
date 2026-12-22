@@ -44,20 +44,20 @@ pub(crate) unsafe fn init_async(offset: &mut usize, cfg: &RuntimeConfig, ncpu: u
     *offset = p as usize - base() as usize;
     true
 }
-pub unsafe fn bpftime_async_ring() -> *mut AsyncRing {
+pub unsafe fn async_ring() -> *mut AsyncRing {
     header()
         .filter(|h| h.ring != 0)
         .map_or(null_mut(), |h| base().add(h.ring).cast())
 }
-pub unsafe fn bpftime_async_slot(i: i32) -> *mut AsyncSlot {
-    ring_slot(bpftime_async_ring(), i)
+pub unsafe fn async_slot(i: i32) -> *mut AsyncSlot {
+    ring_slot(crate::shm::async_ring(), i)
 }
 pub(crate) unsafe fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
     return_if!(p.is_null() || i as u32 >= (*p).capacity, null_mut());
     p.add(1).cast::<AsyncSlot>().add(i as usize)
 }
-pub unsafe fn bpftime_async_stack(i: i32) -> *mut u8 {
-    let r = bpftime_async_ring();
+pub unsafe fn async_stack(i: i32) -> *mut u8 {
+    let r = crate::shm::async_ring();
     return_if!(
         ring_slot(r, i).is_null() || (*r).max_stack_bytes == 0,
         null_mut()
@@ -69,24 +69,24 @@ pub unsafe fn bpftime_async_stack(i: i32) -> *mut u8 {
         .add(i as usize * (*r).max_stack_bytes as usize)
 }
 pub(crate) unsafe fn async_generation() -> u64 {
-    bpftime_async_ring()
+    crate::shm::async_ring()
         .as_ref()
         .map_or(0, |r| r.prog_array_gen.load(Acquire))
 }
 pub(crate) unsafe fn bump_generation() {
-    if let Some(r) = bpftime_async_ring().as_ref() {
+    if let Some(r) = crate::shm::async_ring().as_ref() {
         r.prog_array_gen.fetch_add(1, AcqRel);
     }
 }
 pub(crate) unsafe fn ring_unlock(i: i32) {
-    if let Some(s) = bpftime_async_slot(i).as_ref() {
+    if let Some(s) = crate::shm::async_slot(i).as_ref() {
         s.lock.release()
     }
 }
 pub(crate) unsafe fn vcpu_slot_count() -> i32 {
     header().map_or(0, |h| {
         h.cpus as i32
-            + bpftime_async_ring()
+            + crate::shm::async_ring()
                 .as_ref()
                 .map_or(0, |r| r.capacity as i32)
     })

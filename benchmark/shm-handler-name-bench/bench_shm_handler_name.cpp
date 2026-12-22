@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Compare string and inline name storage. Skip the long-name stress test
 // on versions without a spill pool.
-#include "bpftime_shm.h"
+#include "bpftime_test.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>

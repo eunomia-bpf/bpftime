@@ -1,17 +1,15 @@
-#include <iostream>
 #include "bpftime_shm.h"
-#include "spdlog/spdlog.h"
+#include <cstdio>
 
-int main() {
-    bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_OR_OPEN);
-    const char* jsonFileName = "example_shm.json";
-    const char* importJsonName = "ebpf.json";
-    SPDLOG_INFO("GLOBAL memory initialized ");
-    // load json program to shm
-    bpftime_import_global_shm_from_json(importJsonName);
-    // export it to another json file
-    bpftime_export_global_shm_to_json(jsonFileName);
-    // remove content from global shm
+int main()
+{
+    bpftime_initialize_global_shm(SHM_CREATE_OR_OPEN);
+    if (!bpftime_global_shm_is_initialized())
+        return 1;
+    const bool failed = bpftime_import_global_shm_from_json("ebpf.json") ||
+                        bpftime_export_global_shm_to_json("example_shm.json");
+    if (failed)
+        std::perror("shared memory snapshot");
     bpftime_remove_global_shm();
-    return 0;
+    return failed;
 }

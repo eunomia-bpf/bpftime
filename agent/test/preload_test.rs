@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linux integration tests run serially because the runtime owns one global session.
+use bpftime_runtime_rs::shm;
 use std::env;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::{self, Command};
@@ -13,7 +14,10 @@ const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
 type Ptr = *mut c_void;
 
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::{
+    handler::MapAttr,
+    logger::{drain_logs, LogRecord},
+};
 extern "C" {
     fn dlopen(path: *const c_char, flags: i32) -> Ptr;
     fn dlsym(handle: Ptr, name: *const c_char) -> Ptr;
@@ -41,8 +45,7 @@ impl Session {
             format!("bpftime-preload-{}", process::id()),
         );
         unsafe {
-            bpftime_initialize_global_shm(0);
-            assert!(bpftime_global_shm_is_initialized());
+            assert_eq!(shm::initialize(0), Ok(()));
         }
         Self
     }
@@ -51,8 +54,8 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
-            bpftime_destroy_global_shm();
-            bpftime_remove_global_shm();
+            shm::detach();
+            shm::remove();
         }
     }
 }

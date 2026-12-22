@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime_rs::{attach, handler, map, prog, shm};
 use std::{
     env,
-    ffi::{c_char, CStr, CString},
+    ffi::{c_char, CStr},
     mem::zeroed,
     ptr::{null, null_mut},
     thread,
@@ -11,7 +12,7 @@ use std::{
 type Ptr = *mut u8;
 type Name = *const c_char;
 use bpftime_perf_event::*;
-use bpftime_runtime_rs::*;
+use bpftime_runtime_rs::{prog::PerfSample,handler::MapAttr};
 use bpftime_kernel_user_map as _;
 
 extern "C" {
@@ -23,7 +24,7 @@ extern "C" {
     fn bpf_map_create(kind: i32, name: Name, key: u32, val: u32, n: u32, opts: Ptr) -> i32;
 }
 
-struct Session(CString);
+struct Session(String);
 impl Session {
     fn new(rules: &str) -> Self {
         let name = format!("attach-{}", std::process::id());
@@ -32,16 +33,16 @@ impl Session {
         env::set_var("BPFTIME_ASYNC_EXEC_QUEUE_SIZE", "16");
         env::set_var("BPFTIME_ASYNC_EXEC_STACK_SIZE", "4096");
         unsafe {
-            bpftime_initialize_global_shm(0);
+            assert_eq!(shm::initialize(0), Ok(()));
         }
-        Self(CString::new(name).unwrap())
+        Self(name)
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
-            bpftime_destroy_global_shm();
-            bpftime_rs_shm_remove(self.0.as_ptr());
+            shm::detach();
+            shm::unlink(self.0.as_bytes());
         }
     }
 }
@@ -55,10 +56,10 @@ unsafe impl Sync for Collector {}
 impl Collector {
     fn new() -> Self {
         unsafe {
-            let ctx = bpftime_attach_ctx_create();
+            let ctx = attach::create();
             let sampler = bpftime_perf_event_new();
             assert!(!ctx.is_null() && !sampler.is_null());
-            assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
+            assert_eq!(attach::run(ctx, 2, -1), 0);
             Self { sampler, ctx }
         }
     }
@@ -67,11 +68,11 @@ impl Collector {
     }
     fn run<T>(&self, fd: i32, ctx: &mut T) -> u64 {
         unsafe {
-            let prog = bpftime_program(self.ctx, fd);
+            let prog = attach::program_ptr(self.ctx, fd);
             assert!(!prog.is_null());
             let mut value = 0xdead;
             let data = std::ptr::from_mut(ctx).cast();
-            let rc = bpftime_rs_exec(prog, data, size_of::<T>(), &mut value, false, null_mut());
+            let rc = prog::exec(prog, data, size_of::<T>(), &mut value, false, null_mut());
             assert_eq!(rc, 0);
             value
         }
@@ -81,7 +82,7 @@ impl Drop for Collector {
     fn drop(&mut self) {
         unsafe {
             bpftime_perf_event_drop(self.sampler);
-            bpftime_ctx_destroy(self.ctx);
+            attach::destroy(self.ctx);
         }
     }
 }
@@ -98,21 +99,21 @@ fn map_with_id(kind: i32, n: u32, id: u32) -> i32 {
         max_ents: n,
         ..unsafe { zeroed() }
     };
-    let fd = unsafe { bpftime_maps_create(-1, c"test".as_ptr(), attr) };
+    let fd = unsafe { map::create(-1, c"test".as_ptr(), attr) };
     assert!(fd >= 0, "map {kind}: {fd}");
     fd
 }
 fn put(fd: i32, key: i32, value: i32) {
-    assert_eq!(unsafe { bpftime_map_update_elem(fd, (&raw const key).cast(), (&raw const value).cast(), 0) }, 0);
+    assert_eq!(unsafe { map::update(fd, (&raw const key).cast(), (&raw const value).cast(), 0, true) }, 0);
 }
 fn get(fd: i32, key: i32) -> u64 {
     unsafe {
-        let value = bpftime_map_lookup_elem(fd, (&raw const key).cast()).cast::<u64>();
+        let value = map::lookup(fd, (&raw const key).cast(), true).cast::<u64>();
         *value.as_ref().unwrap()
     }
 }
 fn prog(name: &CStr, kind: i32, code: &[u64]) -> i32 {
-    let fd = unsafe { bpftime_progs_create(-1, code.as_ptr().cast(), code.len(), name.as_ptr(), kind) };
+    let fd = unsafe { handler::create_program(-1, code.as_ptr().cast(), code.len(), name.as_ptr(), kind) };
     assert!(fd >= 0, "{name:?}: {fd}");
     fd
 }

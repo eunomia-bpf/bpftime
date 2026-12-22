@@ -6,15 +6,16 @@ use crate::map::dispatch::*;
 use crate::sys::EOPNOTSUPP;
 type Ptr = *mut u8;
 type Key = *const u8;
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Ops {
-    alloc: Option<unsafe extern "C" fn(i32, Name, MapAttr) -> i32>,
-    free: Option<unsafe extern "C" fn(i32)>,
-    lookup: Option<unsafe extern "C" fn(i32, Key, bool) -> Ptr>,
-    update: Option<unsafe extern "C" fn(i32, Key, Key, u64, bool) -> i64>,
-    delete: Option<unsafe extern "C" fn(i32, Key, bool) -> i64>,
-    next: Option<unsafe extern "C" fn(i32, Key, Ptr, bool) -> i32>,
+type Update = unsafe fn(i32, Key, Key, u64, bool) -> i64;
+type Next = unsafe fn(i32, Key, Ptr, bool) -> i32;
+#[derive(Clone, Copy, Default)]
+pub struct MapOps {
+    pub alloc: Option<unsafe fn(i32, Name, MapAttr) -> i32>,
+    pub free: Option<unsafe fn(i32)>,
+    pub lookup: Option<unsafe fn(i32, Key, bool) -> Ptr>,
+    pub update: Option<Update>,
+    pub delete: Option<unsafe fn(i32, Key, bool) -> i64>,
+    pub next: Option<Next>,
 }
 // The backend sizes its buffers while the slot is still unpublished.
 // The reservation callback is synchronous and only valid during create.
@@ -45,7 +46,7 @@ macro_rules! weak_gpu {
         }
     };
 }
-pub(super) use weak_gpu;
+pub(crate) use weak_gpu;
 weak_gpu! {
     bpftime_gpu_map_create(i32, *const MapAttr, Ptr, ReserveGpu) -> i32 = -EOPNOTSUPP as i32;
     bpftime_gpu_map_close(Ptr) -> () = ();
@@ -59,13 +60,13 @@ weak_gpu! {
     bpftime_gpu_unregister_host_memory(Ptr) -> () = ();
 }
 
-pub(super) unsafe fn gpu_before_unmap() {
+pub(crate) unsafe fn gpu_before_unmap() {
     bpftime_gpu_before_shm_unmap();
     bpftime_gpu_unregister_host_memory(segment::base());
 }
 
 // Registration copies the callbacks before use. Never retain a caller's table.
-static mut OPS: [Ops; MAP_TYPE_MAX as usize] = [Ops {
+static mut OPS: [MapOps; MAP_TYPE_MAX as usize] = [MapOps {
     alloc: None,
     free: None,
     lookup: None,
@@ -73,14 +74,14 @@ static mut OPS: [Ops; MAP_TYPE_MAX as usize] = [Ops {
     delete: None,
     next: None,
 }; MAP_TYPE_MAX as usize];
-fn slot(ty: i32) -> *mut Ops {
+fn slot(ty: i32) -> *mut MapOps {
     return_if!(!(0..MAP_TYPE_MAX).contains(&ty), null_mut());
-    (&raw mut OPS).cast::<Ops>().wrapping_add(ty as usize)
+    (&raw mut OPS).cast::<MapOps>().wrapping_add(ty as usize)
 }
-pub(super) unsafe fn register(ty: i32, ptr: Key) -> i32 {
+pub unsafe fn register_ops(ty: i32, ops: MapOps) -> i32 {
     let dst = slot(ty);
-    return_if!(dst.is_null() || ptr.is_null(), -1);
-    dst.write(ptr.cast::<Ops>().read());
+    return_if!(dst.is_null(), -1);
+    dst.write(ops);
     0
 }
 #[repr(C)]
@@ -130,13 +131,13 @@ impl Slab {
         }
     }
 }
-unsafe fn ops(p: &MapPlan) -> Option<&'static Ops> {
+unsafe fn ops(p: &MapPlan) -> Option<&'static MapOps> {
     match p.backend {
         EXTENSION | PROG_ARRAY => slot(p.ty).as_ref(),
         _ => None,
     }
 }
-pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result<(), i32> {
+pub(crate) unsafe fn create_slab(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result<(), i32> {
     if a.payload.is_null() {
         let old = get(a.id, 1).ok_or(-sys::EBADF)?;
         h.attr = old.attr;
@@ -174,7 +175,7 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, a: &HandlerInit) -> Result
         KERNEL_USER_ARRAY => (kernel().ok_or(-EOPNOTSUPP as i32)?.size)(a),
         RINGBUF => 2 * (page + n as usize),
         BLOOM_FILTER => (bloom_filter::bits_needed(n, plan.hashes.into()) / 8) as usize,
-        EXTENSION if !(*bpftime_config()).allow_non_buildin_map_types => {
+        EXTENSION if !(*shm::config()).allow_non_buildin_map_types => {
             return Err(-EOPNOTSUPP as i32)
         }
         _ => plan.bytes,
@@ -258,7 +259,7 @@ impl Handler {
         p.as_ref()
     }
 }
-pub(super) unsafe fn drop_map(h: &Handler) {
+pub(crate) unsafe fn drop_map(h: &Handler) {
     if let Some(m) = h.slab() {
         release_map(m)
     }
@@ -300,12 +301,12 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
 unsafe fn map(fd: i32) -> Option<&'static Slab> {
     get(fd, 1)?.slab()
 }
-pub(super) unsafe fn scratch() -> *mut i32 {
+pub(crate) unsafe fn scratch() -> *mut i32 {
     &raw mut (*tls()).scratch
 }
 impl MapPlan {
     #[inline(always)]
-    pub(super) unsafe fn lookup(&self, id: i32, r: &Slab, k: Key, sys: bool, err: *mut i32) -> Ptr {
+    pub(crate) unsafe fn lookup(&self, id: i32, r: &Slab, k: Key, sys: bool, err: *mut i32) -> Ptr {
         let d = r.data();
         match self.route(0, sys, false) {
             Err(rc) => fail(err, rc),
@@ -357,7 +358,7 @@ impl MapPlan {
         }
     }
     #[inline(always)]
-    pub(super) unsafe fn apply(
+    pub(crate) unsafe fn apply(
         &self,
         (id, r): (i32, &Slab),
         op: u32,
@@ -450,16 +451,27 @@ impl MapPlan {
         }
     }
 }
-export!(fn bpftime_map_storage(fd: i32) -> Ptr => unsafe { map(fd).filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0).map_or(null_mut(), Slab::data)});
-export!(unsafe fn bpftime_map_lock(fd: i32, index: usize) -> *const ShmLock =>
-    map(fd).and_then(|m| m.locks().get(index)).map_or(null_mut(), core::ptr::from_ref));
-pub unsafe fn bpftime_map_retain(fd: i32) -> Ptr {
+#[export_name = "bpftime_map_storage"]
+pub extern "C" fn storage_ptr(fd: i32) -> Ptr {
+    unsafe {
+        map(fd)
+            .filter(|m| m.plan.backend != GPU_HASH || m.plan.bytes != 0)
+            .map_or(null_mut(), Slab::data)
+    }
+}
+#[export_name = "bpftime_map_lock"]
+pub unsafe extern "C" fn lock_at(fd: i32, index: usize) -> *const ShmLock {
+    map(fd)
+        .and_then(|m| m.locks().get(index))
+        .map_or(null_mut(), core::ptr::from_ref)
+}
+pub unsafe fn retain(fd: i32) -> Ptr {
     map(fd).map_or(null_mut(), |m| {
         m.refs.fetch_add(1, AcqRel);
         m.base()
     })
 }
-pub unsafe fn bpftime_map_release(p: Ptr) {
+pub unsafe fn release(p: Ptr) {
     if segment::bounds(p as u64, size_of::<Slab>() as u64) {
         release_map(&*p.cast())
     }
@@ -483,8 +495,8 @@ pub(crate) unsafe fn ring_view(fd: i32) -> RingView {
         cap: m.plan.entries,
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 {
+#[export_name = "bpftime_maps_create"]
+pub unsafe extern "C" fn create(fd: i32, name: Name, attr: MapAttr) -> i32 {
     return_if!(name_bytes(name).len() >= 40, -sys::ENAMETOOLONG);
     HandlerInit {
         name,
@@ -494,21 +506,16 @@ pub unsafe extern "C" fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr)
     }
     .install(fd)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_map_get_info(
-    fd: i32,
-    attr: *mut MapAttr,
-    name: *mut Name,
-    ty: *mut i32,
-) -> i32 {
+#[export_name = "bpftime_map_get_info"]
+pub unsafe extern "C" fn info(fd: i32, attr: *mut MapAttr, name: *mut Name, ty: *mut i32) -> i32 {
     let h = some_or_return!(get(fd, 1), -sys::ENOENT as i32);
     write_out(attr, h.attr);
     write_out(name, h.label());
     write_out(ty, h.ty);
     0
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 {
+#[export_name = "bpftime_map_value_size_from_syscall"]
+pub unsafe extern "C" fn value_size(fd: i32) -> u32 {
     let p = &some_or_return!(map(fd), 0).plan;
     let threads = match p.backend {
         GPU_HASH => match bpftime_gpu_map_thread_count(fd) {
@@ -519,29 +526,43 @@ pub unsafe extern "C" fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 {
     };
     dispatch::value_size(p.ty, p.size, p.ncpu, threads)
 }
-export!(unsafe fn bpftime_get_array_map_raw_data(fd: i32) -> Ptr =>
-    map(fd).filter(|m| m.plan.backend == ARRAY && m.plan.bytes != 0).map_or(null_mut(), Slab::data));
-export!(unsafe fn bpftime_map_lookup_elem_with_origin(fd: i32, k: Key, sys: bool) -> Key => map(fd).map_or(null_mut(), |m| m.plan.lookup(fd, m, k, sys, null_mut())));
+#[export_name = "bpftime_get_array_map_raw_data"]
+pub unsafe extern "C" fn array_data(fd: i32) -> Ptr {
+    map(fd)
+        .filter(|m| m.plan.backend == ARRAY && m.plan.bytes != 0)
+        .map_or(null_mut(), Slab::data)
+}
+#[export_name = "bpftime_map_lookup_elem_with_origin"]
+pub unsafe extern "C" fn lookup(fd: i32, k: Key, sys: bool) -> Key {
+    map(fd).map_or(null_mut(), |m| m.plan.lookup(fd, m, k, sys, null_mut()))
+}
 pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Ptr {
     map(fd).map_or(null_mut(), |m| map_cpu(&m.plan, m.data(), k, cpu))
 }
-export!(unsafe fn bpftime_map_apply(fd: i32, op: u32, k: Key, v: Ptr, flags: u64, sys: bool) -> i64 => map(fd).map_or(-sys::ENOENT, |m| m.plan.apply((fd, m), op, k, v, flags, sys)));
-pub unsafe fn bpftime_map_lookup_and_delete_elem(fd: i32, k: Key, v: Ptr) -> i64 {
-    bpftime_map_apply(fd, 3, k, v, 0, true)
+#[cfg_attr(native_tests, export_name = "bpftime_map_apply")]
+pub unsafe extern "C" fn apply(fd: i32, op: u32, k: Key, v: Ptr, flags: u64, sys: bool) -> i64 {
+    map(fd).map_or(-sys::ENOENT, |m| {
+        m.plan.apply((fd, m), op, k, v, flags, sys)
+    })
 }
-pub unsafe fn bpftime_map_get_next_key(fd: i32, k: Key, v: Ptr) -> i32 {
-    bpftime_map_apply(fd, 4, k, v, 0, true) as i32
+#[export_name = "bpftime_map_update_elem_with_origin"]
+pub unsafe extern "C" fn update(fd: i32, k: Key, v: Key, f: u64, sys: bool) -> i64 {
+    map::apply(fd, 1, k, v.cast_mut(), f, sys)
 }
-export!(unsafe fn bpftime_map_update_elem_with_origin(fd: i32, k: Key, v: Key, f: u64, sys: bool) -> i64 =>
-    bpftime_map_apply(fd, 1, k, v.cast_mut(), f, sys));
-export!(unsafe fn bpftime_map_delete_elem_with_origin(fd: i32, k: Key, sys: bool) -> i64 =>
-    bpftime_map_apply(fd, 2, k, null_mut(), 0, sys));
-pub unsafe fn bpftime_map_refs(fd: i32) -> u32 {
+#[export_name = "bpftime_map_delete_elem_with_origin"]
+pub unsafe extern "C" fn delete(fd: i32, k: Key, sys: bool) -> i64 {
+    map::apply(fd, 2, k, null_mut(), 0, sys)
+}
+pub unsafe fn refs(fd: i32) -> u32 {
     map(fd).map_or(0, |m| m.refs.load(Acquire))
 }
-pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: *mut i32) -> Key {
-    map(fd).map_or_else(
-        || fail(err, -sys::ENOENT),
-        |m| m.plan.lookup(fd, m, k, true, err),
-    )
+pub unsafe fn lookup_checked(fd: i32, k: Key) -> Result<Key, i32> {
+    let m = map(fd).ok_or(-sys::ENOENT as i32)?;
+    let mut err = 0;
+    let ptr = m.plan.lookup(fd, m, k, true, &mut err);
+    if ptr.is_null() {
+        Err(if err < 0 { err } else { -sys::ENOENT as i32 })
+    } else {
+        Ok(ptr)
+    }
 }

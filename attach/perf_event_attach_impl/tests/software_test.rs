@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 include!("../../base_attach_impl/test/support.rs");
+use bpftime_runtime_rs::handler::set_event_enabled;
+use bpftime_runtime_rs::prog::{bpf_perf_event_output, bpf_probe_read_str};
 use std::{
     collections::BTreeSet,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -18,8 +20,8 @@ extern "C" {
 }
 
 fn event(cpu: i32) -> i32 {
-    let fd = unsafe { bpftime_add_software_perf_event_at(-1, cpu, 0, 0) };
-    assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
+    let fd = unsafe { handler::software_event(-1, cpu, 0, 0) };
+    assert!(fd >= 0 && !handler::perf_data(fd).is_null());
     fd
 }
 fn page() -> usize {
@@ -27,18 +29,19 @@ fn page() -> usize {
 }
 fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
     unsafe {
-        let mut err = 0;
         *__errno_location() = 33;
-        let p = bpftime_get_software_perf_event_raw_buffer(fd, page() + len, &mut err);
+        let result = handler::perf_buffer(fd, page() + len);
         assert_eq!(
-            (p.is_null(), err, *__errno_location()),
-            (expected != 0, expected, 33)
+            (result.err().unwrap_or(0), *__errno_location()),
+            (i64::from(expected), 33)
         );
+        let p = result.unwrap_or(std::ptr::null_mut());
+        assert_eq!(p.is_null(), expected != 0);
         p
     }
 }
 fn write(fd: i32, a: u32, b: u32) -> i32 {
-    unsafe { bpftime_perf_event_output(fd, [a, b].as_ptr().cast(), 8) }
+    unsafe { handler::perf_event_output(fd, [a, b].as_ptr().cast(), 8) }
 }
 // perf_event_mmap_page has data_head and data_tail at offsets 1024 and 1032.
 unsafe fn head(p: Ptr) -> *mut u64 {
@@ -79,7 +82,7 @@ fn concurrent_nonblocking_producers_and_size_limit() {
     let fd = event(0);
     let p = buffer(fd, 1 << 20, 0);
     let start = std::sync::Barrier::new(4);
-    let before = bpftime_shm_lock_trylock_skips();
+    let before = shm::lock_skips();
     let accepted = thread::scope(|s| {
         let produce = |i| {
             start.wait();
@@ -98,25 +101,25 @@ fn concurrent_nonblocking_producers_and_size_limit() {
             .collect::<BTreeSet<_>>()
     });
     unsafe {
-        let perf = bpftime_perf_data(fd);
+        let perf = handler::perf_data(fd);
         let pending = (*perf).lost_records;
         let (samples, lost) = records(p, 1 << 20);
         let busy = 1024 - accepted.len() as u64;
-        assert!(bpftime_ready(fd) && !accepted.is_empty());
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, busy);
+        assert!(map::ready(fd) && !accepted.is_empty());
+        assert_eq!(shm::lock_skips() - before, busy);
         assert_eq!(lost + pending, busy);
         assert_eq!(samples.len(), accepted.len());
         assert_eq!(samples.into_iter().collect::<BTreeSet<_>>(), accepted);
         let data = [0u8; 65517];
         let prev = *head(p);
-        assert_eq!(bpftime_perf_event_output(fd, data.as_ptr(), 65516), 0);
-        assert!(bpftime_ready(fd));
+        assert_eq!(handler::perf_event_output(fd, data.as_ptr(), 65516), 0);
+        assert!(map::ready(fd));
         assert_eq!(
             (*head(p) - prev, (*perf).lost_records),
             (65528 + 32 * u64::from(pending > 0), 0)
         );
         *__errno_location() = 33;
-        assert_eq!(bpftime_perf_event_output(fd, data.as_ptr(), 65517), -7);
+        assert_eq!(handler::perf_event_output(fd, data.as_ptr(), 65517), -7);
         assert_eq!(*__errno_location(), 33);
     }
 }
@@ -127,23 +130,23 @@ fn wrapped_and_shared_mappings() {
     let fd = event(0);
     unsafe {
         assert_eq!(write(fd, 0, 0), 0);
-        assert!(!bpftime_ready(fd));
+        assert!(!map::ready(fd));
         let p = buffer(fd, 64, 0);
         for i in 0..4 {
             assert_eq!(write(fd, 1, i), 0);
-            assert!(bpftime_ready(fd));
+            assert!(map::ready(fd));
             assert_eq!(records(p, 64), (vec![(1, i)], 0));
             *head(p).add(1) = *head(p);
         }
         let fd = event(0);
-        let meta = bpftime_perf_data(fd);
+        let meta = handler::perf_data(fd);
         assert_eq!((*meta).mapping.len, 0);
         let p = buffer(fd, 2 * page(), 0);
         assert_eq!(p as usize % page(), 0);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(format!("/dev/shm/{}", s.0.to_str().unwrap()))
+            .open(format!("/dev/shm/{}", s.0))
             .unwrap();
         let offset = (*meta).mapping.offset;
         let alias = mmap(null_mut(), 3 * page(), 3, 1, file.as_raw_fd(), offset);
@@ -177,36 +180,36 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     let fd = event(0);
     let p = buffer(fd, 65536, 0);
     unsafe {
-        let perf = bpftime_perf_data(fd);
+        let perf = handler::perf_data(fd);
         let lock = &raw const (*perf).write_lock;
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
-        let before = bpftime_shm_lock_trylock_skips();
+        let guard = (*lock).acquire(true).unwrap();
+        let before = shm::lock_skips();
         *__errno_location() = 33;
         assert_eq!(write(fd, 0, 0), -16);
         assert_eq!(*__errno_location(), 33);
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
+        assert_eq!(shm::lock_skips() - before, 1);
         assert_eq!((*perf).lost_records, 1);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
         assert_eq!(write(fd, 1, 10), 0);
         assert_eq!((*perf).lost_records, 0);
         Child::start(|| assert_eq!(write(fd, 2, 20), 0)).finish();
         drop(Child::stopped(|| {
-            assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+            let _guard = (*lock).acquire(true).unwrap();
             stop();
         }));
         assert_eq!(write(fd, 3, 30), 0);
-        assert!(bpftime_ready(fd));
+        assert!(map::ready(fd));
         assert_eq!(buffer(fd, 65536, 0), p);
         let tail = *head(p).add(1);
         assert_eq!(*head(p) - tail, 32 + 3 * 24);
         assert_eq!(*p.add(page() + tail as usize % 65536).cast::<u32>(), 2);
         assert_eq!(records(p, 65536), (vec![(1, 10), (2, 20), (3, 30)], 1));
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
-        assert!(bpftime_ready(fd));
+        let guard = (*lock).acquire(true).unwrap();
+        assert!(map::ready(fd));
         assert_eq!((*perf).mapping.len, page() + 65536);
         assert_eq!(buffer(fd, 65536, 0), p);
         buffer(fd, 131072, -22);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
     }
 }
 
@@ -242,10 +245,10 @@ fn helper_preserves_affinity_and_errno() {
             }
         }
         assert_eq!(output(fd, 65535), u64::MAX);
-        let lock = &raw const (*bpftime_perf_data(pe)).write_lock;
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+        let lock = &raw const (*handler::perf_data(pe)).write_lock;
+        let guard = (*lock).acquire(true).unwrap();
         assert_eq!(output(fd, 1), u64::MAX);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
         assert_eq!(output(fd, 4), 0);
         assert_eq!(affinity(), before);
         let k = bpf_map_create(4, c"perf".as_ptr(), 4, 4, 1, null_mut());
@@ -261,7 +264,7 @@ fn helper_preserves_affinity_and_errno() {
         let broken = map(1004, 1);
         for (fd, n, err) in [(-1, 16, -22), (shared, 449, -7), (broken, 16, -1)] {
             *__errno_location() = 33;
-            assert_eq!(bpftime_shared_perf_event_output(fd, data.as_ptr(), n), err);
+            assert_eq!(map::shared_perf_event_output(fd, data.as_ptr(), n), err);
             assert_eq!(*__errno_location(), 33);
         }
         assert_eq!(output(shared, 449), u64::MAX);
@@ -283,13 +286,13 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         ..unsafe { zeroed() }
     };
     unsafe {
-        (*bpftime_tls_state()).sample = &sample;
-        let tp_offset = bpftime_get_current_task_tpbase_offset() as usize;
-        let task = bpftime_get_current_task(0, 0, 0, 0, 0) as usize;
+        (*prog::tls()).sample = &sample;
+        let tp_offset = prog::tp_offset() as usize;
+        let task = prog::current_task() as usize;
         assert_ne!(task, 0);
         for (src, val) in [(task + tp_offset, sample.fsbase), (sample.stack_rsp, stack)] {
             let mut out = 0u64;
-            assert_eq!(bpftime_probe_read((&raw mut out) as usize, 8, src, 0, 0), 0);
+            assert_eq!(prog::probe((&raw mut out) as usize, 8 as usize, src), 0);
             assert_eq!(out, val);
         }
         let mut text = [0u8; 32];
@@ -298,7 +301,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         let n = bpf_probe_read_str(dst, text.len(), target.as_ptr() as u64, 0, 0);
         assert_eq!(n, target.count_bytes() as i64 + 1);
         assert_eq!(CStr::from_bytes_until_nul(&text).unwrap(), target);
-        (*bpftime_tls_state()).sample = null();
+        (*prog::tls()).sample = null();
     }
     let out = map(2, 3);
     let mut host = 0x1122334455667788u64;
@@ -329,11 +332,11 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     let c = Collector::new();
     sample.pid = i32::MAX;
     unsafe {
-        (*bpftime_tls_state()).sample = &sample;
+        (*prog::tls()).sample = &sample;
     }
     c.run(fd, &mut ());
     unsafe {
-        (*bpftime_tls_state()).sample = null();
+        (*prog::tls()).sample = null();
     }
     assert_eq!(host, 0x1122334455667788);
     assert_eq!(
@@ -435,9 +438,9 @@ fn counting(main: bool) -> (i32, i32) {
 fn subscribe(child: &Child, rate: u64, program: i32, cpu: i32) -> i32 {
     let fd = event(cpu);
     unsafe {
-        let rc = bpftime_configure_software_perf_event(fd, rate, true, child.0, true);
+        let rc = handler::configure_perf(fd, rate, true, child.0, true);
         assert_eq!(rc, 0);
-        assert!(bpftime_attach_perf_to_bpf(fd, program) >= 0);
+        assert!(handler::attach_perf_to_bpf(fd, program) >= 0);
     }
     fd
 }
@@ -560,7 +563,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         if workers == 0 && cpus == 1 {
             c.poll(false);
             pause_ms(150);
-            let before = bpftime_rs_clock(1);
+            let before = prog::clock(1);
             c.poll(false);
             assert!(get(out, 0) >= 4);
             let (first, last) = (get(out, 2), get(out, 3));
@@ -651,28 +654,25 @@ fn mmapable_array_uses_kernel_stride() {
             kernel_bpf_map_id: info[1],
             ..Default::default()
         };
-        let map = bpftime_maps_create(-1, c"stride".as_ptr(), attr);
+        let map = map::create(-1, c"stride".as_ptr(), attr);
         assert!(map >= 0);
         let mut got = 0;
         for k in 0..8 {
             let w = 0x9e3779b1u32.wrapping_mul(k + 1);
             assert_eq!(bpf_map_update_elem(fd, &k, &w, 0), 0);
-            let ptr = bpftime_map_lookup_elem(map, (&raw const k).cast()).cast::<u32>();
+            let ptr = map::lookup(map, (&raw const k).cast(), true).cast::<u32>();
             assert_eq!(ptr.as_ref(), Some(&w));
             let u = 0x85ebca77u32 ^ (k * 0x01010101);
             assert_eq!(
-                bpftime_map_update_elem(map, (&raw const k).cast(), (&raw const u).cast(), 0),
+                map::update(map, (&raw const k).cast(), (&raw const u).cast(), 0, true),
                 0
             );
             assert_eq!(bpf_map_lookup_elem(fd, &k, &mut got), 0);
             assert_eq!(got, u);
         }
-        assert_eq!(
-            bpftime_map_delete_elem(map, std::ptr::from_ref(&4).cast()),
-            0
-        );
+        assert_eq!(map::delete(map, std::ptr::from_ref(&4).cast(), true), 0);
         assert_eq!(bpf_map_lookup_elem(fd, &4, &mut got), 0);
         assert_eq!(got, 0);
-        bpftime_close(map);
+        handler::close(map);
     }
 }

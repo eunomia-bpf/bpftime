@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "bpftime_runtime_rs.h"
+#include "bpftime_test.h"
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
@@ -49,17 +49,22 @@ static void device_program(void)
 
 int main(int argc, char **argv)
 {
-	assert(argc == 2 && bpftime_shm_open());
+	assert(argc == 2);
+	bpftime_initialize_global_shm(SHM_OPEN_ONLY);
+	assert(bpftime_global_shm_is_initialized());
 	device_program();
 	int fd = atoi(argv[1]);
 	Handler *h = (Handler *)bpftime_handler(fd, 3);
-	unsigned char *elf = bpftime_aot(fd, NULL, 0);
-	assert(h && h->aot_len > 64 && elf && !memcmp(elf, "\177ELF", 4));
+	size_t size;
+	unsigned char *base = bpftime_state_mapping(&size);
+	assert(h && base && h->value < size && h->aot_len <= size - h->value);
+	unsigned char *elf = base + h->value;
+	assert(h->aot_len > 64 && !memcmp(elf, "\177ELF", 4));
 	permissions((uintptr_t)elf, "rw-s");
 
 	uint64_t code[2], result;
-	assert(h->len == sizeof(code));
-	memcpy(code, bpftime_handler_data(fd, 3), sizeof(code));
+	assert(h->len == sizeof(code) && h->offset < size && h->len <= size - h->offset);
+	memcpy(code, base + h->offset, sizeof(code));
 	ProgState p = { .name = "test", .data = code, .count = 2 };
 	bpftime_rs_prog_init(&p, bpftime_config()->vm_name);
 	p.fd = fd;

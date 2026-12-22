@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::helpers::{active, tls};
-use crate::{ffi::*, prog::helpers::algorithms};
+use crate::{prog::helpers::algorithms, *};
 use core::{
     ptr::copy_nonoverlapping,
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -33,7 +33,7 @@ unsafe fn target(
         p = prog.next.cast();
     }
     return_if!(active(), (p, false, None));
-    let new = create_program(fd);
+    let new = materialize(fd);
     if !new.is_null() && !cache.is_null() {
         (*new).next = *cache;
         *cache = new.cast();
@@ -41,8 +41,8 @@ unsafe fn target(
     (new, cache.is_null(), None)
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
-    return_if!(bpftime_is_prog_array(map) == 0, -1);
-    let entry = bpftime_map_lookup_elem_with_origin(map, (&raw const index).cast(), true);
+    return_if!(crate::map::kind(map) != 3, -1);
+    let entry = crate::map::lookup(map, (&raw const index).cast(), true);
     return_if!(entry.is_null(), -1);
     let fd = entry.cast::<i32>().read_unaligned();
     let user = is_program(fd);
@@ -72,7 +72,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
         let rc = if offload(p, next, len, Some(index), async_flags(p)) {
             0
         } else {
-            bpftime_rs_exec(p, next, len, &mut ret, false, link)
+            crate::prog::exec(p, next, len, &mut ret, false, link)
         };
         (*t).depth = depth;
         if owned {
@@ -109,10 +109,10 @@ pub unsafe fn offload(
         false
     );
     return_if!(index.is_some_and(|idx| !trigger((*p).name, idx)), false);
-    let ring = some_or_return!(bpftime_async_ring().as_ref(), false);
+    let ring = some_or_return!(crate::shm::async_ring().as_ref(), false);
     (*t).pushing = true;
     let i = claim_or_get_async_slot();
-    let slot = bpftime_async_slot(i);
+    let slot = crate::shm::async_slot(i);
     let ok = !slot.is_null() && (*slot).frame.ready.load(Acquire) == 0;
     let count = if ok {
         let s = &raw mut (*slot).frame;
@@ -126,18 +126,19 @@ pub unsafe fn offload(
         (*s).pid = (id >> 32) as i32;
         (*s).tid = id as i32;
         (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
-        (*s).ktime_ns = bpftime_rs_clock(algorithms::MONOTONIC);
+        (*s).ktime_ns = crate::prog::clock(algorithms::MONOTONIC);
         (*s).comm = [0; 16];
         comm((&raw mut (*s).comm).cast(), 16);
-        (*s).attach_cookie = 0;
-        (*s).has_cookie = bpftime_get_current_thread_cookie(&raw mut (*s).attach_cookie) as u8;
+        let cookie = crate::attach::cookie();
+        (*s).attach_cookie = cookie.unwrap_or(0);
+        (*s).has_cookie = cookie.is_some() as u8;
         (*s).func_ip = callback(true);
         (*s).fsbase = super::task::tp();
         (*s).stack_len = 0;
         (*s).stack_rsp = 0;
         #[cfg(target_os = "linux")]
         if flags & 8 != 0 && ring.max_stack_bytes != 0 {
-            let stack = bpftime_async_stack(i);
+            let stack = crate::shm::async_stack(i);
             let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
             let off = sp_index * 8;
             if n >= off + 8 {

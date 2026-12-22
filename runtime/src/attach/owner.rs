@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Backend objects and private data remain live through the last detach.
-use super::*;
+use super::AttachRegistry;
+use crate::*;
 use core::fmt::Write;
 use core::sync::atomic::Ordering::SeqCst;
 use sys::{EBUSY, ENOENT, ENOMEM, ENOTSUP};
@@ -86,6 +87,14 @@ struct SignalHooks {
     ip: unsafe extern "C" fn(*mut bool) -> u64,
     set: unsafe extern "C" fn(u64, u64) -> u64,
 }
+static ATTACH: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+#[export_name = "bpftime_set_hooks"]
+pub extern "C" fn bpftime_set_hooks(kind: i32, hooks: Ptr) {
+    if kind == 3 {
+        ATTACH.store(hooks, Release)
+    }
+}
+
 unsafe fn signal_hooks() -> Option<&'static SignalHooks> {
     ATTACH.load(Acquire).cast::<SignalHooks>().as_ref()
 }
@@ -96,13 +105,13 @@ pub(crate) unsafe fn callback_active() -> bool {
     callbacks().depth != 0
 }
 #[cfg(target_os = "linux")]
-pub(super) unsafe fn event_generation(config: &mut u32) -> u64 {
-    let c = &*bpftime_config();
+pub(crate) unsafe fn event_generation(config: &mut u32) -> u64 {
+    let c = &*shm::config();
     let bytes = c.probe_read_window_bytes.min(512);
     *config = (bytes + 1) | (c.probe_read_lookbehind_bytes.min(bytes) << 13);
     callbacks().generation
 }
-pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
+pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
     let c = callbacks();
     return_if!(
         !c.signal.is_null(),
@@ -119,7 +128,7 @@ unsafe fn replay() -> Option<&'static PerfSample> {
     let c = callbacks();
     sample().filter(|_| c.signal.is_null() && (c.signal_depth == 0 || c.depth == 0))
 }
-unsafe fn cookie() -> Option<u64> {
+pub(crate) unsafe fn cookie() -> Option<u64> {
     replay().map_or_else(
         || link().and_then(|l| l.cookie),
         |s| s.has_cookie.then_some(s.attach_cookie),
@@ -135,8 +144,8 @@ pub(crate) unsafe fn callback(ip: bool) -> u64 {
         callbacks().ip as u64
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_get_current_thread_cookie(out: *mut u64) -> i32 {
+#[cfg_attr(native_tests, export_name = "bpftime_get_current_thread_cookie")]
+pub unsafe extern "C" fn get_current_thread_cookie(out: *mut u64) -> i32 {
     let v = some_or_return!(cookie(), 0);
     write_out(out, v);
     1
@@ -168,7 +177,7 @@ fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
     let c = c?;
     c.backends.get(c.registry.lookup(ty) as usize)
 }
-pub(super) unsafe fn walk_stack(out: &mut [u64; 127]) -> i32 {
+pub(crate) unsafe fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
     let provider = link()
         .and_then(|l| l.backend.as_ref())
@@ -179,8 +188,8 @@ pub(super) unsafe fn walk_stack(out: &mut [u64; 127]) -> i32 {
     return_if!(n > out.len() as i32, -EFAULT as i32);
     n
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_create() -> Ptr {
+#[export_name = "bpftime_attach_ctx_create"]
+pub unsafe extern "C" fn create() -> Ptr {
     let c = local::<Context>(size_of::<Context>());
     if !c.is_null() {
         GLOBAL.store(c, Release)
@@ -197,10 +206,10 @@ pub unsafe extern "C" fn bpftime_attach_ctx_register_ops(
 ) -> i32 {
     let o = some_or_return!(ops.cast::<Ops>().as_ref(), -EINVAL as i32);
     return_if!(o.signal, -ENOTSUP as i32);
-    bpftime_register_backend(ctx, types, n, ops, obj)
+    attach::register_backend(ctx, types, n, ops, obj)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_register_backend(
+#[export_name = "bpftime_register_backend"]
+pub unsafe extern "C" fn register_backend(
     ctx: Ptr,
     types: *const i32,
     n: usize,
@@ -246,10 +255,10 @@ impl Ops {
         rc
     }
 }
-pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
+pub unsafe fn backend_object(ctx: Ptr, ty: i32) -> Ptr {
     backend(ctx.cast::<Context>().as_ref(), ty).map_or(null_mut(), |b| b.object)
 }
-pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
+pub unsafe fn program_ptr(ctx: Ptr, fd: i32) -> Program {
     let c = ctx.cast::<Context>();
     return_if!(c.is_null() || fd as usize >= (*c).n, null_mut());
     let p = (*(*c).slots.add(fd as usize)).published.load(SeqCst);
@@ -310,7 +319,7 @@ impl Drop for Execution<'_> {
         self.0.count.word.fetch_sub(1, AcqRel);
     }
 }
-pub(super) unsafe fn after_fork() {
+pub(crate) unsafe fn after_fork() {
     FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
     // Only the caller's stack survives. Each guard keeps its frame borrowed
     // until it pops, including nested entries for the same counter.
@@ -320,19 +329,19 @@ pub(super) unsafe fn after_fork() {
         p = frame.prev;
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize) {
+#[cfg_attr(native_tests, export_name = "bpftime_exec_sample")]
+pub unsafe extern "C" fn exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize) {
     return_if!(ctx.is_null());
     for retry in [false, true] {
         if retry {
-            bpftime_ctx_run(ctx, 2, -1);
+            attach::run(ctx, 2, -1);
         }
         let mut frame = None;
         let _lease = Execution::enter(&(*ctx.cast::<Context>()).readers, &mut frame);
-        let p = bpftime_program(ctx, fd);
+        let p = attach::program_ptr(ctx, fd);
         if !p.is_null() {
             if ticket == 0 || (*p).ticket == ticket {
-                bpftime_rs_exec(p, data, n, &mut 0, false, null_mut());
+                prog::exec(p, data, n, &mut 0, false, null_mut());
             }
             return;
         }
@@ -351,21 +360,21 @@ pub(crate) unsafe fn attached_program(
         return_if!(c.is_null(), (null_mut(), None));
         (c, Some(Execution::enter(&(*c).readers, frame)))
     };
-    (bpftime_program(c.cast(), fd), lease)
+    (attach::program_ptr(c.cast(), fd), lease)
 }
 pub(crate) unsafe fn destroy_program(owner: *const u8) {
     let p = owner.cast_mut().cast::<ProgState>();
-    bpftime_rs_prog_unload(p, true);
+    prog::unload(p, true);
     unmap(p, size_of::<ProgState>() + 40 + (*p).count * 8)
 }
 unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
     return_if!(name.is_null() || f.is_null(), -EINVAL as i32);
-    bpftime_rs_register(p.cast(), id, name, f)
+    prog::register_helper(p.cast(), id, name, f)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
+#[cfg_attr(native_tests, export_name = "bpftime_load_program")]
+pub unsafe extern "C" fn load_program(p: Program) -> i32 {
     (*p).ticket = fd_ticket((*p).fd);
-    let cfg = &*bpftime_config();
+    let cfg = &*shm::config();
     for (id, on) in [
         (1, cfg.enable_kernel_helper_group),
         (2, cfg.enable_shm_maps_helper_group),
@@ -378,12 +387,12 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
     #[cfg(aot)]
     if cfg.jit_enabled && !(*p).cuda && !(*p).rocm {
         if let Some(h) = get((*p).fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {
-            let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
-            return bpftime_rs_prog_aot(p, bytes, len);
+            let (bytes, len) = handler::object(h).unwrap_or((null_mut(), 0));
+            return prog::load_aot(p, bytes, len);
         }
     }
     let vm = cfg.vm_name.as_ptr();
-    bpftime_rs_load(p, false, if cfg.jit_enabled { vm } else { null_mut() })
+    prog::load(p, false, if cfg.jit_enabled { vm } else { null_mut() })
 }
 unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     let ticket = fd_ticket(fd);
@@ -404,9 +413,9 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
     copy_nonoverlapping(data, (*p).data, h.len);
     // The shared handler carries the program name, not the process-local
     // backend. Set the capability before prog_init checks the cuda__ prefix.
-    let vm = (*bpftime_config()).vm_name.as_ptr();
+    let vm = (*shm::config()).vm_name.as_ptr();
     (*p).cuda = backend(c.as_ref(), 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
-    bpftime_rs_prog_init(p, vm);
+    prog::init(p, vm);
     (*p).fd = fd;
     let register_backend = |b: &Backend| b.ops.helpers.map(|f| f(b.object, register, p.cast()));
     let rc = c
@@ -415,24 +424,24 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
         .flat_map(Context::backends)
         .filter_map(register_backend)
         .find(|&rc| rc < 0)
-        .unwrap_or_else(|| bpftime_load_program(p));
+        .unwrap_or_else(|| attach::load_program(p));
     if rc >= 0 && ticket != 0 && ticket == fd_ticket(fd) {
         return Ok(p);
     }
     destroy_program(p.cast());
     Err(if rc < 0 { rc } else { -ENOENT as i32 })
 }
-pub(crate) unsafe fn create_program(fd: i32) -> Program {
+pub(crate) unsafe fn materialize(fd: i32) -> Program {
     load(current(), fd).unwrap_or(null_mut())
 }
-unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
+unsafe extern "C" fn run_callback(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
     let t = platform::tls();
     let mut frame = None;
     let _lease = Execution::enter(&l.active, &mut frame);
     return_if!(!l.valid(), -ENOENT as i32);
     let prev = t.entry.replace((mem as u64, n, data));
-    let rc = bpftime_rs_exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
+    let rc = prog::exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
     t.entry.set(prev);
     rc
 }
@@ -511,14 +520,14 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             let e = get(h.id, 4).ok_or(err)?;
             instantiate(c, h.ty, late)?;
             instantiate(c, h.id, late)?;
-            let p = bpftime_program(c.cast(), h.ty);
+            let p = attach::program_ptr(c.cast(), h.ty);
             return_if!(p.is_null(), Err(err));
             let event = &(*(*c).slots.add(h.id as usize)).owner;
             let b = event.backend.as_ref().ok_or(err)?;
             let cuda = matches!(e.ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
             return_if!(cuda != (*p).cuda, Err(-EINVAL as i32));
             if b.ops.signal {
-                let rc = bpftime_rs_load(p, true, null_mut());
+                let rc = prog::load(p, true, null_mut());
                 return_if!(rc < 0, Err(rc));
             }
             let l = local::<Link>(size_of::<Link>());
@@ -534,7 +543,7 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             let rc = if cuda {
                 arm_cuda(c, b, event.event, &*p, e.ty)
             } else {
-                b.ops.attach.ok_or(err)?(b.object, run, l.cast(), event.event, e.ty)
+                b.ops.attach.ok_or(err)?(b.object, run_callback, l.cast(), event.event, e.ty)
             };
             if rc < 0 {
                 unmap(l, size_of::<Link>());
@@ -648,7 +657,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     return_if!(action >= 4, reset(c, action));
     let n = segment::table().len();
     return_if!(n == 0, -ENOENT as i32);
-    let epoch = bpftime_epoch(false);
+    let epoch = shm::epoch(false);
     return_if!(action == 1 && epoch != (*c).epoch, 0);
     let rc = reset(c, if epoch == (*c).epoch { action } else { 5 });
     return_if!(rc < 0, rc);
@@ -664,9 +673,9 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
         (*c).n = n
     }
     let late = action == 1;
-    let lock = late.then(|| bpftime_rs_lifecycle_lock(shm_name(), true));
+    let lock = late.then(|| shm::lifecycle_lock(name_bytes(shm_name()), true));
     return_if!(lock.is_some_and(|fd| fd < 0), 0);
-    if !late || bpftime_epoch(false) == epoch {
+    if !late || shm::epoch(false) == epoch {
         let kind = match action {
             0 => 0,
             1 => 2,
@@ -680,7 +689,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
         }
     }
     if let Some(fd) = lock {
-        bpftime_rs_lifecycle_unlock(fd);
+        shm::lifecycle_unlock(fd);
     }
     return_if!(action != 0, 0);
     let slots = core::slice::from_raw_parts((*c).slots, n);
@@ -710,8 +719,8 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     }
     failures
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
+#[export_name = "bpftime_ctx_run"]
+pub unsafe extern "C" fn run(ctx: Ptr, action: i32, fd: i32) -> i32 {
     let c = ctx.cast::<Context>();
     return_if!(c.is_null(), -EINVAL as i32);
     return_if!(
@@ -722,34 +731,32 @@ pub unsafe extern "C" fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 
     (*c).busy.store(false, Release);
     rc
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 {
-    let r = bpftime_ctx_run(ctx, 0, -1);
+#[export_name = "bpftime_attach_ctx_init_from_handlers"]
+pub unsafe extern "C" fn init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 {
+    let r = attach::run(ctx, 0, -1);
     write_out(failed, r.max(0));
     r.min(0)
 }
-export!(unsafe fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 1, -1));
-export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 4, -1));
-export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => bpftime_ctx_run(ctx, 5, -1));
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_ctx_destroy(ctx: Ptr) {
+#[export_name = "bpftime_ctx_destroy"]
+pub unsafe extern "C" fn destroy(ctx: Ptr) {
     let c = ctx.cast::<Context>();
     return_if!(c.is_null());
-    return_if!(bpftime_ctx_run(ctx, 6, -1) < 0);
+    return_if!(attach::run(ctx, 6, -1) < 0);
     let _ = GLOBAL.compare_exchange(c, null_mut(), AcqRel, Acquire);
     unmap((*c).slots, (*c).n * size_of::<Slot>());
     unmap(c, size_of::<Context>())
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 {
+#[cfg(native_tests)]
+#[cfg_attr(native_tests, export_name = "bpftime_attach_ctx_destroy")]
+pub unsafe extern "C" fn try_destroy(ctx: Ptr) -> i32 {
     return_if!(ctx.is_null(), 0);
-    let rc = bpftime_attach_ctx_destroy_all(ctx);
+    let rc = run(ctx, 5, -1);
     if rc == 0 {
-        bpftime_ctx_destroy(ctx)
+        attach::destroy(ctx)
     }
     rc
 }
 
 #[cfg(test)]
-#[path = "../tests/helpers/mod.rs"]
+#[path = "../../test/helpers/mod.rs"]
 mod tests;

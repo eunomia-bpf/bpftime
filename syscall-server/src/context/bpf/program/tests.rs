@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use crate::context::tests::*;
+use bpftime_runtime_rs::{handler, map, prog, shm};
 use std::{ffi::CString, fs};
 
 unsafe fn bpf<T>(cmd: i32, a: &mut T) -> i32 {
@@ -95,21 +96,18 @@ fn reserved_handles() {
         for ty in [2, 7, 5] {
             let p = prog(ty, &code);
             reserved(p);
-            assert_eq!(
-                bpftime_handler(p, 3).cast::<Handler>().as_ref().unwrap().ty,
-                ty
-            );
+            assert_eq!(handler::get(p, 3).unwrap().ty, ty);
             release(p);
         }
         let count = fd_count();
         assert_eq!(link(-1, -1), -1);
-        bpftime_fd_hooks(None, None, Some(bpftime_is_epoll_handler));
-        let m = bpftime_maps_create(-1, c"slot".as_ptr(), array(1));
-        let p = bpftime_progs_create(-1, code.as_ptr().cast(), 2, c"prog".as_ptr(), 2);
+        handler::fd_hooks(None, None, Some(bpftime_is_epoll_handler));
+        let m = map::create(-1, c"slot".as_ptr(), array(1));
+        let p = handler::create_program(-1, code.as_ptr().cast(), 2, c"prog".as_ptr(), 2);
         assert!(m >= 3 && p >= 3 && m != p);
         assert_eq!(fd_count(), count);
-        bpftime_close(m);
-        bpftime_close(p);
+        handler::close(m);
+        handler::close(p);
         assert_eq!(fd_count(), count);
         assert!(tmp().is_subset(&before));
     })
@@ -121,26 +119,19 @@ fn uprobe_links() {
         let path = CString::new(std::format!("/{}", "x".repeat(2046))).unwrap();
         let fd = uprobe(&path, getpid());
         reserved(fd);
-        assert!(
-            bpftime_handler(fd, 4)
-                .cast::<Handler>()
-                .as_ref()
-                .unwrap()
-                .spill
-                >= 0
-        );
-        assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), path.as_c_str());
+        assert!(handler::get(fd, 4).unwrap().spill >= 0);
+        assert_eq!(CStr::from_ptr(handler::name(fd)), path.as_c_str());
         let count = fd_count();
         let attach = |prog: i32| call(IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
         fail(attach(-1), ENOENT);
         assert_eq!(fd_count(), count);
         assert_eq!(attach(p), 0);
         assert_eq!(fd_count(), count + 1);
-        let owned = (3..bpftime_capacity() as i32)
-            .find(|&i| !bpftime_handler(i, 2).is_null())
+        let owned = (3..shm::capacity() as i32)
+            .find(|&i| handler::contains(i, 2))
             .unwrap();
         reserved(owned);
-        assert!(!bpftime_handler(owned, 0).is_null());
+        assert!(handler::contains(owned, 0));
         let visible = link(p, fd);
         reserved(visible);
         release(fd);
@@ -148,7 +139,7 @@ fn uprobe_links() {
         release(visible);
         assert_eq!(fd_count(), count - 1);
         assert_eq!(fcntl(owned, 1), -1);
-        assert!(bpftime_handler(owned, 0).is_null() && bpftime_handler(fd, 4).is_null());
+        assert!(!handler::contains(owned, 0) && !handler::contains(fd, 4));
         release(p);
         let long = CString::new(std::format!("/{}", "x".repeat(2047))).unwrap();
         fail(uprobe(&long, getpid()), 36);
@@ -181,7 +172,7 @@ fn low_fds_and_startup_failure() {
         reserved(fd);
         assert_eq!((fcntl(0, 1), fcntl(1, 1)), (-1, -1));
         release(fd);
-        let m = bpftime_maps_create(-1, c"low".as_ptr(), array(1));
+        let m = map::create(-1, c"low".as_ptr(), array(1));
         assert!(m >= 3);
         release(m);
         let fd = call(fd::MEMFD, [c"low".as_ptr() as i64, 0, 0, 0, 0, 0]);
@@ -387,11 +378,11 @@ fn syscall_entry_layouts() {
             (152, 16, 4, 12, 24),
         ] {
             for raw in [false, true] {
-                let attr = MapAttr {
+                let attr = handler::MapAttr {
                     value_size: bytes,
                     ..array(1)
                 };
-                let fd = check(bpftime_maps_create(-1, c"system_analysis".as_ptr(), attr));
+                let fd = check(map::create(-1, c"system_analysis".as_ptr(), attr));
                 // Lookup key zero, read task->stack or kernel text and acknowledge the request.
                 let p = prog(
                     if raw { 17 } else { 5 },
@@ -446,7 +437,7 @@ fn syscall_entry_layouts() {
                 let mut key = 0u32;
                 let mut value = [0u32; 38];
                 let address = if raw {
-                    (*bpftime_config()).task_offsets & 0xffff
+                    (*shm::config()).task_offsets & 0xffff
                 } else {
                     text
                 };
@@ -468,10 +459,7 @@ fn syscall_entry_layouts() {
                         value: ptr(v),
                         flags: 0,
                     };
-                    assert_eq!(
-                        bpftime_map_update_elem(fd, op.key.cast(), op.value.cast(), 0),
-                        0
-                    );
+                    assert_eq!(map::update(fd, op.key.cast(), op.value.cast(), 0, true), 0);
                     assert_eq!(bpf(LOOKUP, &mut op), 0);
                 };
                 lookup(&mut value);
@@ -490,7 +478,7 @@ fn syscall_entry_layouts() {
                 if addr == 0 {
                     release(p)
                 }
-                assert!(bpftime_handler(p, 3).is_null());
+                assert!(!handler::contains(p, 3));
                 release(fd);
             }
         }
@@ -500,7 +488,7 @@ fn syscall_entry_layouts() {
 unsafe fn probe(addr: u64, n: isize) -> u64 {
     let mut out = 0u64;
     assert_eq!(
-        bpftime_probe_read(&raw mut out as usize, n, addr as usize, 0, 0),
+        prog::probe(&raw mut out as usize, n as usize, addr as usize),
         0
     );
     out
@@ -509,7 +497,7 @@ unsafe fn probe(addr: u64, n: isize) -> u64 {
 #[test]
 fn published_task_offsets() {
     isolated(&["loader"], |_| unsafe {
-        bpftime_initialize_global_shm(0);
+        assert_eq!(shm::initialize(0), Ok(()));
         let lib = std::env::var("BPFTIME_TEST_LIB").unwrap();
         let path = std::path::Path::new(&lib).with_file_name("bpftime-runtime-options-test-helper");
         assert!(std::process::Command::new(path)
@@ -517,9 +505,9 @@ fn published_task_offsets() {
             .status()
             .unwrap()
             .success());
-        let offsets = (*bpftime_config()).task_offsets;
+        let offsets = (*shm::config()).task_offsets;
         if offsets >> 32 != u32::MAX as u64 {
-            let task = bpftime_get_current_task(0, 0, 0, 0, 0);
+            let task = prog::current_task();
             assert_ne!(task, 0);
             let read = |shift: u32, n| probe(task + ((offsets >> shift) & 65535), n);
             assert_eq!(
@@ -537,7 +525,7 @@ fn published_task_offsets() {
             assert_ne!(stack, 0);
             assert_eq!(*((stack + 4096) as *const u64), 0);
         }
-        bpftime_destroy_global_shm();
-        bpftime_remove_global_shm();
+        shm::detach();
+        shm::remove();
     })
 }
