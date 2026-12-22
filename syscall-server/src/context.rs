@@ -13,16 +13,24 @@ use core::{
 };
 #[cfg(any(feature = "llvm-aot", feature = "verifier"))]
 mod backend;
+// Preserve negative kernel error codes at the raw dispatch boundary.
+macro_rules! or_return {
+    ($result:expr) => {
+        match $result {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    };
+}
 pub(super) mod bpf;
 mod fd;
-pub(super) mod hooks;
 mod perf;
 
 unsafe extern "C" {
-    fn dlsym(handle: Ptr, name: Name) -> Ptr;
+    pub(super) fn dlsym(handle: Ptr, name: Name) -> Ptr;
     fn unsetenv(key: Name) -> i32;
 }
-const NEXT: Ptr = (-1isize) as Ptr;
+pub(super) const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;
 const ENOENT: i32 = 2;
 const EEXIST: i32 = 17;
@@ -31,16 +39,22 @@ const ENOSYS: i32 = 38;
 const MAP_FAILED: Ptr = (-1isize) as Ptr;
 static STATE: AtomicI32 = AtomicI32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
+// The caller supplies readable ABI bytes and a zeroed, plain-data destination.
+// Short inputs keep their zero tail. The source need not be aligned.
+unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) -> usize {
+    let len = n.min(size_of::<T>());
+    if len != 0 {
+        copy_nonoverlapping(p, core::ptr::from_mut(dst).cast(), len);
+    }
+    len
+}
 fn kernel() -> bool {
     KERNEL.load(Relaxed)
 }
 
-unsafe fn failure() -> i32 {
-    -(*__errno_location()).max(1)
-}
-unsafe fn native(rc: i32) -> i32 {
-    if rc == -1 {
-        failure()
+fn native<T: From<i32> + PartialEq>(rc: T) -> T {
+    if rc == (-1).into() {
+        failure().into()
     } else {
         rc
     }
@@ -56,27 +70,29 @@ fn edge(rc: i64) -> i64 {
 
 // Cache only successful resolutions. Calls during initialization or late
 // teardown still use the next libc definition, without touching shared state.
+macro_rules! address {
+    ($name:ident) => {{
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+        let mut p = SLOT.load(Acquire);
+        if p.is_null() {
+            let name = concat!(stringify!($name), "\0");
+            p = unsafe { dlsym(NEXT, name.as_ptr().cast()) };
+            if p.is_null() && stringify!($name) == "fopen" {
+                p = unsafe { dlsym(NEXT, c"fopen64".as_ptr()) };
+            }
+            SLOT.store(p, Release);
+        }
+        p
+    }};
+}
+pub(super) mod hooks;
 macro_rules! originals {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $fail:expr;)*) => {
         $(mod $name {
             use super::*;
-            static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-
-            pub(super) unsafe fn resolve() -> Ptr {
-                let mut p = ADDRESS.load(Acquire);
-                if p.is_null() {
-                    let symbol = concat!(stringify!($name), "\0");
-                    p = dlsym(NEXT, symbol.as_ptr().cast());
-                    if p.is_null() && stringify!($name) == "fopen" {
-                        p = dlsym(NEXT, c"fopen64".as_ptr());
-                    }
-                    ADDRESS.store(p, Release);
-                }
-                p
-            }
-
+            pub(super) fn address() -> Ptr { address!($name) }
             pub(super) unsafe fn call($($arg: $ty),*) -> $ret {
-                let p = resolve();
+                let p = address();
                 if p.is_null() {
                     posix(-ENOSYS);
                     return $fail;
@@ -84,8 +100,8 @@ macro_rules! originals {
                 transmute::<Ptr, unsafe extern "C" fn($($ty),*) -> $ret>(p)($($arg),*)
             }
         })*
-        unsafe fn resolve_all() -> bool {
-            true $(&& !$name::resolve().is_null())*
+        fn resolve_all() -> bool {
+            true $(&& !$name::address().is_null())*
         }
     };
 }
@@ -103,59 +119,51 @@ originals! {
     fopen(path: Name, mode: Name) -> Ptr = null_mut();
 }
 unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
-    let rc = syscall::call(n, a, b, c, d, e, f);
-    if rc == -1 {
-        failure() as i64
-    } else {
-        rc
-    }
+    native(syscall::call(n, a, b, c, d, e, f))
 }
 
 extern "C" fn disable() {
     STATE.store(-1, Release)
 }
-unsafe fn init() -> bool {
-    init_once(&STATE, || STARTER.load(Acquire) == helper_tls(), || setup())
+fn init() -> bool {
+    init_once(&STATE, starting, || {
+        let _guard = Starting::enter();
+        if !resolve_all() || atexit(disable) != 0 {
+            return false;
+        }
+        unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
+        KERNEL.store(utils::present(c"BPFTIME_RUN_WITH_KERNEL"), Relaxed);
+        log_output::setup_from_env(false);
+        let epoll = bpftime_is_epoll_handler;
+        unsafe { bpftime_fd_hooks(Some(fd::reserve), Some(fd::release), Some(epoll)) };
+        true
+    })
 }
-unsafe fn setup() -> bool {
-    let _guard = Starting::enter();
-    if !resolve_all() || atexit(disable) != 0 {
-        return false;
-    }
-    unsetenv(c"LD_PRELOAD".as_ptr());
-    KERNEL.store(
-        !getenv(c"BPFTIME_RUN_WITH_KERNEL".as_ptr()).is_null(),
-        Relaxed,
-    );
-    log_output::setup_from_env(false);
-    fd::install();
-    true
-}
-unsafe extern "C" fn configure() {
-    let cfg = bpftime_config();
-    apply_config(&mut *cfg);
-    // Startup holds the lifecycle lock. Later servers reuse this layout.
-    let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
+/// # Safety
+/// The caller must hold the lifecycle lock for exclusive access to the startup configuration.
+pub(super) unsafe fn configure() {
+    let layout = unsafe {
+        let cfg = bpftime_config();
+        apply_config(&mut *cfg);
+        AtomicU64::from_ptr(&raw mut (*cfg).task_offsets)
+    };
     if layout.load(Acquire) >> 32 == u32::MAX as u64 {
         if let Some(offsets) = btf::task_offsets() {
             layout.store(offsets, Release);
         }
     }
 }
-#[cfg(feature = "cuda")]
-unsafe extern "C" fn cuda(_: Ptr) -> bool {
-    unsafe extern "C" {
-        fn cuInit(flags: u32) -> i32;
-    }
-    cuInit(0) == 0
-}
 // The runtime supplies an initial-exec TLS address. Recursive startup
 // operations bypass emulation, while concurrent callers join normal startup.
 static STARTER: AtomicPtr<HelperTls> = AtomicPtr::new(null_mut());
+fn starting() -> bool {
+    let owner = STARTER.load(Acquire);
+    !owner.is_null() && owner == unsafe { helper_tls() }
+}
 pub(super) struct Starting;
 impl Starting {
-    pub(super) unsafe fn enter() -> Self {
-        STARTER.store(helper_tls(), Release);
+    pub(super) fn enter() -> Self {
+        STARTER.store(unsafe { helper_tls() }, Release);
         Self
     }
 }
@@ -164,43 +172,33 @@ impl Drop for Starting {
         STARTER.store(null_mut(), Release)
     }
 }
-unsafe fn active() -> bool {
-    let owner = STARTER.load(Acquire);
-    if (!owner.is_null() && owner == helper_tls()) || !init() {
+fn active() -> bool {
+    if starting() || !init() {
         return false;
     }
-    #[cfg(feature = "cuda")]
-    let gpu = Some(cuda as unsafe extern "C" fn(Ptr) -> bool);
-    #[cfg(not(feature = "cuda"))]
-    let gpu = None;
-    let rc = utils::bpftime_start_up(null_mut(), gpu, configure);
+    let rc = utils::bpftime_start_up();
     if rc < 0 {
         disable()
     }
     rc == 0
 }
 #[no_mangle]
-pub(super) unsafe extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
-    if active() {
-        0
-    } else {
-        -1
-    }
+pub(super) extern "C" fn bpftime_syscall_server_prewarm() -> i32 {
+    -i32::from(!active())
 }
 // Temporary private storage for variable-sized kernel ABI buffers. Never
 // re-enter the interposed mmap or munmap through these calls.
 struct Buffer(Ptr, usize);
 impl Buffer {
-    unsafe fn new(len: usize) -> Result<Self, i32> {
+    fn new(len: usize) -> Result<Self, i32> {
         if len == 0 {
             return Ok(Self(null_mut(), 0));
         }
-        let addr = mmap::call(null_mut(), len, 3, 0x22, -1, 0);
+        let addr = unsafe { mmap::call(null_mut(), len, 3, 0x22, -1, 0) };
         if addr == MAP_FAILED || addr.is_null() {
-            Err(-ENOMEM)
-        } else {
-            Ok(Self(addr, len))
+            return Err(-ENOMEM);
         }
+        Ok(Self(addr, len))
     }
 }
 impl Drop for Buffer {

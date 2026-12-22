@@ -6,11 +6,6 @@ pub(super) use crate::context::tests::probe_syscall as raw;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "context", feature = "notifier")
-))]
-const FUTEX: i64 = if X86 { 202 } else { 98 };
 #[cfg(target_os = "macos")]
 const UL_COMPARE_AND_WAIT: u32 = 1 | 0x01000000; // ULF_NO_ERRNO
 #[cfg(target_os = "macos")]
@@ -49,7 +44,7 @@ pub(super) fn wake_word(word: *mut u32, count: i32) {
 
 // Only the winner runs setup. A failed attempt allows a later call to retry,
 // but callers already waiting for it must observe the published result.
-#[cfg(any(test, all(any(test, feature = "context"), target_os = "linux")))]
+#[cfg(any(test, all(feature = "context", target_os = "linux")))]
 pub(super) fn init_once(
     state: &core::sync::atomic::AtomicI32,
     recursive: impl FnOnce() -> bool,
@@ -141,42 +136,33 @@ pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce(
     result
 }
 
-pub(super) const FLOCK: i64 = if X86 { 73 } else { 32 };
-pub(super) const RENAMEAT: i64 = if X86 { 264 } else { 38 };
-pub(super) const OPENAT: i64 = if X86 { 257 } else { 56 };
-pub(super) const FSTATAT: i64 = if X86 { 262 } else { 79 };
+// Linux syscall numbers for x86-64 and the generic ABI, respectively.
+macro_rules! numbers {
+    ($($name:ident: $x86:literal, $generic:literal;)*) => {
+        $(pub const $name: i64 = if X86 { $x86 } else { $generic };)*
+    };
+}
+numbers! {
+    FLOCK: 73, 32; RENAMEAT: 264, 38; MKDIRAT: 258, 34;
+    PPOLL: 271, 73; SENDTO: 44, 206;
+    OPENAT: 257, 56; FSTATAT: 262, 79; FSTAT: 5, 80;
+    CLOSE: 3, 57; WRITE: 1, 64; FCNTL: 72, 25; IOCTL: 16, 29;
+}
 #[cfg(any(test, feature = "context", feature = "notifier"))]
-pub(super) const READ: i64 = if X86 { 0 } else { 63 };
-pub(super) const CLOSE: i64 = if X86 { 3 } else { 57 };
+numbers! {
+    READ: 0, 63; READLINKAT: 267, 78; FTRUNCATE: 77, 46; LSEEK: 8, 62;
+    GETDENTS64: 217, 61; GETRANDOM: 318, 278; FCHMOD: 91, 52; UNLINKAT: 263, 35;
+}
 pub(super) const AT_FDCWD: i64 = -100;
 pub(super) const CLOEXEC: i32 = 0o2000000;
-pub(super) const WRITE: i64 = if X86 { 1 } else { 64 };
-pub(super) const FSTAT: i64 = if X86 { 5 } else { 80 };
-pub(super) const FCNTL: i64 = if X86 { 72 } else { 25 };
+const ARM64: bool = cfg!(target_arch = "aarch64");
 #[cfg(any(test, feature = "context", feature = "notifier"))]
-pub(super) const READLINKAT: i64 = if X86 { 267 } else { 78 };
-pub(super) const IOCTL: i64 = if X86 { 16 } else { 29 };
-#[cfg(any(test, feature = "context", feature = "notifier"))]
-pub(super) const DIRECTORY: i64 = if cfg!(target_arch = "aarch64") {
-    0o40000
-} else {
-    0o200000
-};
-pub(super) const NOFOLLOW: i64 = if cfg!(target_arch = "aarch64") {
-    0o100000
-} else {
-    0o400000
-};
-pub(super) const MKDIRAT: i64 = if X86 { 258 } else { 34 };
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "notifier", feature = "context")
-))]
-pub(super) const STATX: i64 = if X86 { 332 } else { 291 };
+pub(super) const DIRECTORY: i64 = if ARM64 { 0o40000 } else { 0o200000 };
+pub(super) const NOFOLLOW: i64 = if ARM64 { 0o100000 } else { 0o400000 };
 
 #[repr(C)]
 #[derive(Default)]
-pub(super) struct Stat([u64; 18]);
+pub(super) struct Stat(pub(super) [u64; 18]);
 impl Stat {
     pub fn kind(&self) -> u32 {
         let mode = if cfg!(target_os = "macos") {
@@ -201,9 +187,10 @@ impl Stat {
         let mut s = Self::default();
         (unsafe { raw(FSTAT, fd, &raw mut s as i64, 0, 0, 0, 0) } == 0).then_some(s)
     }
-    pub fn path(name: i64, flags: i64) -> Option<Self> {
+    pub fn path(name: i64, flags: i64) -> Result<Self, i32> {
         let mut s = Self::default();
-        (unsafe { raw(FSTATAT, AT_FDCWD, name, &raw mut s as i64, flags, 0, 0) } == 0).then_some(s)
+        let rc = unsafe { raw(FSTATAT, AT_FDCWD, name, &raw mut s as i64, flags, 0, 0) };
+        (rc == 0).then_some(s).ok_or(rc as i32)
     }
 }
 pub(super) struct Fd(pub i64);
@@ -232,11 +219,13 @@ pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
     (fd >= 0).then(|| Fd(fd)).ok_or(fd)
 }
 
+#[forbid(unsafe_code)]
 pub(super) fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
     parts.iter().try_fold(0, |at, part| append(buf, at, part))
 }
 
 // Append to a NUL-terminated path, keeping the terminator even on errors.
+#[forbid(unsafe_code)]
 pub(super) fn append(buf: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize> {
     let end = at.checked_add(bytes.len())?;
     *buf.get_mut(end)? = 0;
@@ -287,18 +276,13 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
 ))]
 mod linux {
     use super::X86;
-    pub const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
-    pub const MMAP: i64 = if X86 { 9 } else { 222 };
-    pub const MUNMAP: i64 = if X86 { 11 } else { 215 };
-    pub const DUP3: i64 = if X86 { 292 } else { 24 };
-    pub const EPOLL_CREATE1: i64 = if X86 { 291 } else { 20 };
-    pub const EPOLL_CTL: i64 = if X86 { 233 } else { 21 };
-    pub const PRLIMIT64: i64 = if X86 { 302 } else { 261 };
-    pub const SETRLIMIT: i64 = if X86 { 160 } else { 164 };
-    pub const BPF: i64 = if X86 { 321 } else { 280 };
-    pub const ACCESS: i64 = if X86 { 269 } else { 48 };
+    numbers! {
+        FUTEX: 202, 98; STATX: 332, 291; ACCESS: 269, 48;
+        PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP3: 292, 24;
+        MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
+        EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
+    }
     pub const ACCESS2: i64 = 439;
-    pub const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };
 }
 #[cfg(all(
     target_os = "linux",

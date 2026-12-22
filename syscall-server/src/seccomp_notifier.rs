@@ -2,7 +2,7 @@
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
 #[cfg(not(all(test, native_tests)))]
-use crate::context::hooks::bpftime_syscall_server__dispatch_raw_syscall;
+use crate::context::hooks::dispatch as passthrough;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 use rootless_map_files::Resolution;
 
@@ -38,10 +38,7 @@ static DISPATCH: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(test, native_tests))]
 mod tests;
 #[cfg(all(test, native_tests))]
-use tests::{
-    passthrough as bpftime_syscall_server__dispatch_raw_syscall, pthread_create, pthread_detach,
-    raw,
-};
+use tests::{passthrough, pthread_create, pthread_detach, raw};
 #[cfg(not(all(test, native_tests)))]
 unsafe extern "C" {
     fn pthread_create(
@@ -85,7 +82,7 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
     Some(raw(nr, fd, out.accessible.as_ptr() as i64, c, d, e, f))
 }
 unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
-    let [a, b, c, d, e, f] = args;
+    let [a, b, c, ..] = args;
     if nr == BPF && a == 36 {
         return -22;
     }
@@ -112,7 +109,7 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
         if nr == BPF {
             return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into();
         }
-        bpftime_syscall_server__dispatch_raw_syscall(nr, a, b, c, d, e, f, 0, 0, 0)
+        passthrough(nr, args)
     };
     if nr == EPOLL_PWAIT || (X86 && nr == 232) {
         call()
@@ -198,105 +195,62 @@ const fn eq(value: i64, yes: u8, no: u8) -> Insn {
 const NOTIFY: Insn = insn(6, 0x7fc00000, 0, 0);
 const ALLOW: Insn = insn(6, 0x7fff0000, 0, 0);
 const ARCH: i64 = if X86 { 0xc000003e } else { 0xc00000b7 };
-const FILTER: &[Insn] = &[
-    load(4),
-    eq(ARCH, 1, 0),
-    ALLOW,
-    load(0),
-    eq(BPF, 0, 1),
-    NOTIFY,
-    eq(PERF_EVENT_OPEN, 0, 1),
-    NOTIFY, // perf_event_open
-    eq(OPENAT, 0, 1),
-    NOTIFY,
-    eq(STATFS, 0, 1),
-    NOTIFY,
-    eq(FSTATAT, 0, 1),
-    NOTIFY,
-    eq(READLINKAT, 0, 1),
-    NOTIFY,
-    eq(STATX, 0, 1),
-    NOTIFY,
-    eq(ACCESS, 0, 1),
-    NOTIFY,
-    eq(ACCESS2, 0, 1),
-    NOTIFY,
-    eq(CLOSE, 0, 1),
-    NOTIFY,
+// Expand the unconditional prefix in place, preserving instruction order.
+macro_rules! filter {
+    ($($nr:ident),+; $($rule:tt)*) => {
+        &[load(4), eq(ARCH, 1, 0), ALLOW, load(0),
+          $(eq($nr, 0, 1), NOTIFY,)+
+          $($rule)* ALLOW]
+    };
+}
+#[forbid(unsafe_code)]
+const FILTER: &[Insn] = filter! {
+    BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
+    CLOSE;
     // ioctl: only the perf '$' family.
-    eq(IOCTL, 0, 5),
-    load(24),
-    insn(0x54, 0xff00, 0, 0),
-    eq(0x2400, 0, 1),
-    NOTIFY,
-    ALLOW,
+    eq(IOCTL, 0, 5), load(24), insn(0x54, 0xff00, 0, 0), eq(0x2400, 0, 1), NOTIFY, ALLOW,
     // mmap: anonymous mappings and fd -1 stay native.
-    eq(MMAP, 0, 6),
-    load(40),
-    insn(0x45, 0x20, 3, 0),
-    load(48),
-    eq(-1, 1, 0),
-    NOTIFY,
-    ALLOW,
-    eq(MUNMAP, 0, 1),
-    NOTIFY, // munmap
-    eq(FCNTL, 0, 5),
-    load(24),
-    eq(0, 2, 0),
-    eq(1030, 1, 0),
-    ALLOW,
-    NOTIFY,
-    eq(DUP3, 0, 1),
-    NOTIFY, // dup3
-    eq(EPOLL_CREATE1, 0, 1),
-    NOTIFY, // epoll_create1
-    eq(EPOLL_CTL, 0, 1),
-    NOTIFY, // epoll_ctl
-    #[cfg(target_arch = "x86_64")]
-    eq(232, 0, 1),
-    #[cfg(target_arch = "x86_64")]
-    NOTIFY,
-    eq(EPOLL_PWAIT, 0, 1),
-    NOTIFY,
+    eq(MMAP, 0, 6), load(40), insn(0x45, 0x20, 3, 0), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
+    eq(MUNMAP, 0, 1), NOTIFY,
+    eq(FCNTL, 0, 5), load(24), eq(0, 2, 0), eq(1030, 1, 0), ALLOW, NOTIFY,
+    eq(DUP3, 0, 1), NOTIFY,
+    eq(EPOLL_CREATE1, 0, 1), NOTIFY,
+    eq(EPOLL_CTL, 0, 1), NOTIFY,
+    #[cfg(target_arch = "x86_64")] eq(232, 0, 1),
+    #[cfg(target_arch = "x86_64")] NOTIFY,
+    eq(EPOLL_PWAIT, 0, 1), NOTIFY,
     // Only MEMLOCK compatibility requires notification.
-    eq(PRLIMIT64, 0, 4),
-    load(24),
-    eq(8, 0, 1),
-    NOTIFY,
-    ALLOW,
-    eq(SETRLIMIT, 0, 4),
-    load(16),
-    eq(8, 0, 1),
-    NOTIFY,
-    ALLOW,
-    ALLOW,
-];
+    eq(PRLIMIT64, 0, 4), load(24), eq(8, 0, 1), NOTIFY, ALLOW,
+    eq(SETRLIMIT, 0, 4), load(16), eq(8, 0, 1), NOTIFY, ALLOW,
+};
 #[repr(C)]
 struct Program {
     len: u16,
     filter: *const Insn,
 }
-unsafe fn listen() -> Option<i32> {
+fn listen() -> Option<i32> {
     let owner = getpid() as Ptr;
     for _ in 0..4 {
         let mut tid = 0;
-        if pthread_create(&mut tid, null_mut(), worker, owner) != 0 {
-            return None;
+        unsafe {
+            if pthread_create(&mut tid, null_mut(), worker, owner) != 0 {
+                return None;
+            }
+            pthread_detach(tid);
         }
-        pthread_detach(tid);
     }
     let program = Program {
         len: FILTER.len() as u16,
         filter: FILTER.as_ptr(),
     };
-    if raw(PRCTL, 38, 1, 0, 0, 0, 0) < 0 {
+    if unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0 {
         return None;
     }
-    let fd = raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0);
+    let fd = unsafe { raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0) };
     (fd >= 0).then_some(fd as i32)
 }
-pub(super) unsafe fn install() -> bool {
-    if getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
+pub(super) fn install() -> bool {
+    if !utils::present(c"BPFTIME_GO_SECCOMP") {
         return false;
     }
     let fd = listen();

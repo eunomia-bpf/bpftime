@@ -4,21 +4,16 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
-unsafe extern "C" {
-    fn dlsym(handle: Ptr, symbol: Name) -> Ptr;
-}
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-unsafe fn arm(refresh: bool) {
-    if !refresh && getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
-        return;
-    }
-    if ARMED.swap(true, AcqRel) {
+fn arm(refresh: bool) {
+    let enabled = || utils::present(c"BPFTIME_GO_SECCOMP");
+    if (!refresh && !enabled()) || ARMED.swap(true, AcqRel) {
         return;
     }
     if refresh {
-        bootstrap(&mut *agent_config().cast_mut());
-        if getenv(c"BPFTIME_GO_SECCOMP".as_ptr()).is_null() {
+        unsafe { bootstrap(&mut *agent_config().cast_mut()) };
+        if !enabled() {
             ARMED.store(false, Release);
             return;
         }
@@ -38,7 +33,7 @@ unsafe fn arm(refresh: bool) {
 #[link_section = ".init_array"]
 static INIT: extern "C" fn() = constructor;
 extern "C" fn constructor() {
-    unsafe { arm(false) }
+    arm(false)
 }
 
 #[no_mangle]
@@ -60,7 +55,7 @@ unsafe extern "C" fn __libc_start_main(
     rtld_fini: Ptr,
     end: Ptr,
 ) -> i32 {
-    let next = dlsym((-1isize) as Ptr, c"__libc_start_main".as_ptr());
+    let next = context::dlsym(context::NEXT, c"__libc_start_main".as_ptr());
     if next.is_null() {
         return -1;
     }
