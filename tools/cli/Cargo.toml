@@ -14,3 +14,6 @@ crate-type = ["staticlib"]
 name = "cli"
 path = "tests/cli_test.rs"
 harness = false
+
+[dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }

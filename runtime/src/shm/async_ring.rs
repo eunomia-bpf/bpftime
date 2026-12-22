@@ -31,7 +31,11 @@ pub(crate) unsafe fn init_async(offset: &mut usize, cfg: &RuntimeConfig, ncpu: u
     r.capacity = n as u32;
     r.mask = r.capacity - 1;
     r.max_stack_bytes = bytes as u32;
-    r.rule_count = bpftime_rs_rules(spec, r.rules.as_mut_ptr(), 16);
+    r.rule_count = 0;
+    for (dst, rule) in r.rules.iter_mut().zip(async_rules(name_bytes(spec))) {
+        *dst = rule;
+        r.rule_count += 1;
+    }
     r.prog_array_gen.store(1, Release);
     let slots = p.add(1).cast::<AsyncSlot>();
     for i in 0..n {
@@ -40,15 +44,19 @@ pub(crate) unsafe fn init_async(offset: &mut usize, cfg: &RuntimeConfig, ncpu: u
     *offset = p as usize - base() as usize;
     true
 }
-export!(unsafe fn bpftime_async_ring() -> *mut AsyncRing =>
-    header() .filter(|h| h.ring != 0) .map_or(null_mut(), |h| base().add(h.ring).cast()));
-export!(unsafe fn bpftime_async_slot(i: i32) -> *mut AsyncSlot => ring_slot(bpftime_async_ring(), i));
+pub unsafe fn bpftime_async_ring() -> *mut AsyncRing {
+    header()
+        .filter(|h| h.ring != 0)
+        .map_or(null_mut(), |h| base().add(h.ring).cast())
+}
+pub unsafe fn bpftime_async_slot(i: i32) -> *mut AsyncSlot {
+    ring_slot(bpftime_async_ring(), i)
+}
 pub(crate) unsafe fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
     return_if!(p.is_null() || i as u32 >= (*p).capacity, null_mut());
     p.add(1).cast::<AsyncSlot>().add(i as usize)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_async_stack(i: i32) -> *mut u8 {
+pub unsafe fn bpftime_async_stack(i: i32) -> *mut u8 {
     let r = bpftime_async_ring();
     return_if!(
         ring_slot(r, i).is_null() || (*r).max_stack_bytes == 0,

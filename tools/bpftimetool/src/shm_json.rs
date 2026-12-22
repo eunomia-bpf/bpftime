@@ -2,7 +2,8 @@
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
 #![forbid(unsafe_code)]
-use crate::{abi::MapAttr, ffi, json::Json, Result};
+use crate::{json::Json, Result};
+use bpftime_runtime_rs::{bpftime_next_live, bpftime_possible_cpus, MapAttr};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
@@ -24,7 +25,7 @@ pub type Plan = BTreeMap<i32, Definition>;
 
 fn validate(a: MapAttr) -> Result<MapAttr> {
     let (k, v, n) = (a.key_size, a.value_size, a.max_ents);
-    let cpus = || ffi::cpus().checked_mul(v);
+    let cpus = || (bpftime_possible_cpus() as u32).checked_mul(v);
     let stride = 4 + k as u64 + v as u64;
     let valid = match a.ty {
         1 => k > 0 && n <= u32::MAX - 4 && (2 * n as u64).checked_mul(stride).is_some(),
@@ -147,7 +148,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
 
 pub fn import(input: &str, single: Option<i32>) -> Result<()> {
     let doc = Json::parse(input)?;
-    let capacity = ffi::capacity();
+    let capacity = crate::capacity();
     ensure!(capacity > 0, "no shared memory registry");
     let items = match (single, doc) {
         (Some(fd), v) => BTreeMap::from([(fd.to_string(), v)]),
@@ -160,7 +161,7 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
     let mut legacy = BTreeMap::new();
     for (key, v) in items {
         let fd = key.parse::<i32>()?;
-        if fd < 3 || fd >= capacity || key != fd.to_string() || ffi::handler(fd).is_some() {
+        if fd < 3 || fd >= capacity || key != fd.to_string() || crate::handler(fd).is_some() {
             return Err(format!("invalid or occupied fd: {key}").into());
         }
         let def = decode(&v, fd, &mut legacy)?;
@@ -175,7 +176,7 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         for t in targets {
             if links.insert((p, t)) {
                 let fd = slots
-                    .find(|f| !plan.contains_key(f) && ffi::handler(*f).is_none())
+                    .find(|f| !plan.contains_key(f) && crate::handler(*f).is_none())
                     .ok_or("no free link slot")?;
                 plan.insert(fd, Link(p, t));
             }
@@ -185,7 +186,7 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         Some(Program(..)) => 3,
         Some(Event(..)) => 4,
         Some(_) => 0,
-        None if *fd >= 3 && *fd < capacity => ffi::handler(*fd).map_or(0, |h| h.kind),
+        None if *fd >= 3 && *fd < capacity => crate::handler(*fd).map_or(0, |h| h.kind),
         _ => 0,
     };
     for (p, t) in links {
@@ -199,7 +200,7 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         for link in [false, true] {
             for (&fd, def) in &plan {
                 if matches!(def, Link(..)) == link {
-                    ffi::create(fd, def)?;
+                    crate::create(fd, def)?;
                     staged.push(fd);
                 }
             }
@@ -207,18 +208,18 @@ pub fn import(input: &str, single: Option<i32>) -> Result<()> {
         Ok(())
     };
     #[cfg(feature = "verifier")]
-    let result = ffi::with_maps(&plan, &mut publish);
+    let result = crate::with_maps(&plan, &mut publish);
     #[cfg(not(feature = "verifier"))]
     let result = publish();
-    result.inspect_err(|_| staged.into_iter().for_each(ffi::unpublish))
+    result.inspect_err(|_| staged.into_iter().for_each(crate::unpublish))
 }
 
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
-    let h = ffi::handler(fd).ok_or("handler disappeared")?;
+    let h = crate::handler(fd).ok_or("handler disappeared")?;
     let (ty, id) = (h.ty, h.id);
     let mut record = BTreeMap::new();
     let mut named = |kind| -> Result<_> {
-        let name = ffi::name(fd)?;
+        let name = crate::name(fd)?;
         if h.kind == 1 {
             info(format_args!("{kind} name={name} found at {fd}"));
         } else {
@@ -238,7 +239,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         3 => {
             use std::fmt::Write;
             let mut hex = String::with_capacity(h.len * 2);
-            for byte in ffi::code(fd)?.into_iter().flat_map(u64::to_ne_bytes) {
+            for byte in crate::code(&h)?.into_iter().flat_map(u64::to_ne_bytes) {
                 write!(hex, "{byte:02x}")?;
             }
             let mut a = object!["type"=>ty,"cnt"=>h.aux];
@@ -256,7 +257,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
             };
             if let Ok((dt, key)) = perf_type(ty) {
                 if let Some(key) = key {
-                    a.insert(key.into(), Text(ffi::name(fd)?));
+                    a.insert(key.into(), Text(crate::name(fd)?));
                 }
                 a.insert("data_type".into(), Text(dt.into()));
                 a.insert("type".into(), Number(ty.to_string()));
@@ -274,14 +275,14 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
 
 pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
     ensure!(
-        ffi::capacity() > 0 && !path.as_os_str().is_empty(),
+        crate::capacity() > 0 && !path.as_os_str().is_empty(),
         "invalid export"
     );
     let mut records = BTreeMap::new();
-    let mut fd = ffi::next(0);
+    let mut fd = bpftime_next_live(0);
     while fd >= 0 {
         records.insert(fd.to_string(), encode(fd, &info)?);
-        fd = ffi::next(fd + 1);
+        fd = bpftime_next_live(fd + 1);
     }
     let mut out = String::new();
     if records.is_empty() {
@@ -307,7 +308,7 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
             .write(true)
             .create(dangling)
             .open(target)?;
-        return Ok(ffi::write_and_close(file, out.as_bytes())?);
+        return Ok(crate::write_and_close(file, out.as_bytes())?);
     }
     // Replace regular files atomically without replacing the symlink itself.
     let mut opts = OpenOptions::new();
@@ -325,7 +326,7 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
             if let Some(m) = meta {
                 file.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o777))?;
             }
-            ffi::write_and_close(file, out.as_bytes())?;
+            crate::write_and_close(file, out.as_bytes())?;
             fs::rename(&temp, target)
         })();
         if result.is_err() {

@@ -1,4 +1,4 @@
-attach_object(transformer bpftime_agent_main . ${common_sources})
+attach_object(transformer bpftime_agent_main ${common_sources})
 add_custom_command(OUTPUT ${obj} APPEND
     COMMAND ${CMAKE_OBJCOPY} --wildcard
         --keep-global-symbol=__libc_start_main --keep-global-symbol=bpftime_*main
@@ -11,9 +11,9 @@ add_dependencies(bpftime_text_segment_transformer FridaGum)
 set_target_properties(bpftime_text_segment_transformer PROPERTIES
     LINKER_LANGUAGE C OUTPUT_NAME bpftime-agent-transformer)
 target_link_options(bpftime_text_segment_transformer PRIVATE
-    "LINKER:--gc-sections,--exclude-libs,libbpftime_runtime_rs.a")
+    "LINKER:--gc-sections")
 target_link_libraries(bpftime_text_segment_transformer PRIVATE
-    bpftime_rust_core ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a ${CMAKE_DL_LIBS})
+    bpftime_ubpf_vm bpftime_abort_personality ${rust_profile} ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a ${CMAKE_DL_LIBS})
 
 # Check the actual shared library under LTO, including the assembly-only call (#83).
 find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)

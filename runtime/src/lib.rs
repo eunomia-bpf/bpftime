@@ -9,21 +9,13 @@
 //! Every module operates on raw pointers into preallocated flat shared
 //! memory: no `alloc`, no `&[u8]`/`&mut [u8]` over cross-process memory, no
 //! panicking arithmetic or indexing. The crate profiles set `panic = "abort"`
-//! and the link-time panic handler below calls an undefined symbol on
+//! and the shared link-time panic handler calls an undefined symbol on
 //! purpose, so any reachable panic fails the link instead of pulling an
 //! unwinding runtime or heap allocator into the static archive.
 
 #![no_std]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
 
 // Short-circuit validation without evaluating the error path on success.
 macro_rules! return_if {
@@ -58,17 +50,23 @@ macro_rules! export {
     };
 }
 
-// Only these records are shared with C. Keep private Rust layouts out of the header.
+// The header generator selects the records used by native callers.
 macro_rules! record {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? } $(, $derive:ident)*) => {
         #[repr(C)]
         #[derive($($derive),*)]
-        pub struct $name { $(pub(crate) $field: $ty,)* }
+        pub struct $name { $(pub $field: $ty,)* }
     };
 }
 mod attach;
 mod config;
+#[allow(
+    clippy::missing_safety_doc,
+    reason = "Native entry points share the pointer and session contract documented at the module boundary."
+)]
 mod ffi;
+pub use ffi::*;
+pub use sys::task::{bpftime_callback_state, Callbacks, Override};
 mod handler;
 mod logger;
 pub(crate) mod map;

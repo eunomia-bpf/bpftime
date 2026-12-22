@@ -25,7 +25,7 @@ fn update(fd: i32, key: u32, value: u64) {
     }
 }
 unsafe fn lookup(fd: i32, key: u32) -> u64 {
-    assert_eq!(bpftime_is_map_fd(fd), 1);
+    assert!(is_map(fd));
     let p = bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast_mut().cast(), true);
     assert!(!p.is_null());
     p.cast::<u64>().read_unaligned()
@@ -78,7 +78,7 @@ fn memfd() {
         p.cast::<u8>().add(1).write(b'b');
         assert_eq!(munmap::call(p, 4096), 0);
         let m = make_map(array(1));
-        assert_eq!(bpftime_is_map_fd(fd), 0);
+        assert!(!is_map(fd));
         assert_eq!(
             call(DUP3, [m.into(), file.into_raw_fd().into(), 0, 0, 0, 0]),
             fd
@@ -86,7 +86,7 @@ fn memfd() {
         update(fd, 0, 0x1122334455667788);
         release(m);
         release(fd);
-        assert_eq!(bpftime_is_map_fd(fd), 0);
+        assert!(!is_map(fd));
         let sealed = make(2).into_raw_fd();
         assert_eq!(fcntl(sealed, 1033, 2), 0);
         assert_ne!(check(fcntl(sealed, 1034)) & 2, 0);
@@ -383,23 +383,9 @@ fn backing_paths() {
 fn tracepoint_ids() {
     #[export_name = "process_attach_callbacks_suppressed"]
     static SUPPRESSED: AtomicBool = AtomicBool::new(false);
-    #[derive(Default)]
-    #[repr(C)]
-    struct Probe {
-        nr: i32,
-        enter: bool,
-        event: u8,
-        abi: u8,
-    }
+    use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
-        unsafe extern "C" {
-            fn bpftime_trace_register(ctx: Ptr) -> i32;
-            fn bpftime_backend(ctx: Ptr, kind: i32) -> Ptr;
-            fn bpftime_trace_attach(t: Ptr, kind: i32, p: &Probe, link: Ptr) -> i32;
-            fn bpftime_trace_dispatch(t: Ptr, call: &[i64; 10]) -> i64;
-            fn bpftime_trace_detach(t: Ptr, id: i32) -> i32;
-        }
         type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
         unsafe extern "C" fn count(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
             *p.cast::<i32>() += 1;
@@ -412,18 +398,21 @@ fn tracepoint_ids() {
         assert!(!t.is_null());
         let mut calls = 0i32;
         let mut link = (count as Run, (&raw mut calls).cast::<c_void>());
-        let id = check(bpftime_trace_attach(t, 2, probe, (&raw mut link).cast()));
+        let id = check(bpftime_trace_attach(
+            &*t.cast(),
+            2,
+            Some(probe),
+            (&raw mut link).cast(),
+        ));
         let mut args = [0; 10];
         args[0] = READ;
-        bpftime_trace_dispatch(t, &args);
+        bpftime_trace_dispatch(&*t.cast(), &args);
         assert_eq!(calls, 1);
         assert_eq!(bpftime_trace_detach(t, id), 0);
         bpftime_ctx_destroy(ctx);
     }
-    unsafe extern "C" {
-        fn bpftime_trace_parse(p: *const u8, n: usize, out: *mut Probe) -> i32;
-    }
-    let parse = |s: &str, out: *mut Probe| unsafe { bpftime_trace_parse(s.as_ptr(), s.len(), out) };
+
+    let parse = |s: &str, out: *mut Probe| unsafe { bpftime_trace_parse(s, out.as_mut()) };
     let base = 0x40000000;
     let read = base + 2 * (READ as i32 + 1);
     let start = std::sync::Barrier::new(16);
@@ -496,4 +485,59 @@ fn tracepoint_ids() {
     PROBE.store(r.as_raw_fd(), Relaxed);
     assert_eq!(id("", enter), None);
     PROBE.store(-2, Relaxed);
+}
+
+#[test]
+fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
+    type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
+    use bpftime_syscall_trace::{syscall_ffi::*, Probe};
+    extern "C" fn success(
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> i64 {
+        0
+    }
+    unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+        let src = data.cast::<u64>();
+        let mut dst = 0u64;
+        let addr = (&raw mut dst) as usize;
+        let read = |p| bpftime_probe_read(addr, 8, p, 0, 0);
+        if read(src as usize) == 0 && dst == *src && read(1) == -i64::from(EFAULT) {
+            *src += 1;
+        }
+        0
+    }
+    if option_env!("BPFTIME_CHECK_READ") == Some("0") {
+        return;
+    }
+    session(|| unsafe {
+        let ctx = bpftime_attach_ctx_create();
+        assert_eq!(bpftime_trace_register(ctx), 0);
+        let t = bpftime_backend(ctx, 2);
+        ORIGINAL.store(success as *mut (), Relaxed);
+        bpftime_trace_start();
+        let mut value = 1u64;
+        let mut cb = (probe as Run, (&raw mut value).cast::<c_void>());
+        for enter in [true, false] {
+            // Native syscall probe: number, entry flag, event and ABI.
+            let spec = Probe {
+                enter,
+                ..Probe::default()
+            };
+            assert!(bpftime_trace_attach(&*t.cast(), 2, Some(&spec), (&raw mut cb).cast()) >= 0);
+        }
+        let saved = *__errno_location();
+        assert_eq!(bpftime_trace_dispatch(&*t.cast(), &[0; 10]), 0);
+        assert_eq!(*__errno_location(), saved);
+        assert_eq!(value, 3);
+        bpftime_ctx_destroy(ctx);
+    });
 }

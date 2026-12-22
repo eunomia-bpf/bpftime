@@ -4,10 +4,11 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
 use bpftime_attach_common::{linux::symbol, Addr, Str};
 include!("../../common/callback.rs");
 mod inline_hook;
+pub use inline_hook::{bpftime_inline_hook_reclaim_quiescent as reclaim_quiescent, register};
 const ALLOW_SELF: bool = true;
 include!("../../common/resolver.rs");
 

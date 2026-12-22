@@ -12,6 +12,6 @@ target_compile_definitions(attach_impl_example_controller PRIVATE EBPF_PROGRAM_P
 add_dependencies(attach_impl_example_controller runtime spdlog::spdlog bpftime-object attach_impl_example_ebpf_program)
 
 
-target_link_libraries(attach_impl_example_controller PRIVATE syscall_rs runtime bpftime_perf_event_attach_impl spdlog::spdlog bpftime-object)
+target_link_libraries(attach_impl_example_controller PRIVATE syscall_rs runtime spdlog::spdlog bpftime-object)
 
 target_include_directories(attach_impl_example_controller PRIVATE ${SPDLOG_INCLUDE} ${BPFTIME_OBJECT_INCLUDE_DIRS})

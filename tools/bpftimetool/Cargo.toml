@@ -9,8 +9,15 @@ crate-type = ["staticlib"]
 
 [features]
 default = ["cli", "libbpf"]
-cli = []
+cli = ["dep:bpftime_syscall_server_rs"]
 libbpf = []
 cuda = []
 rocm = []
 verifier = []
+
+[dependencies]
+bpftime_kernel_user_map = { path = "../../attach/kernel_user_map_impl", optional = true }
+bpftime_trap = { path = "../../attach/trap_uprobe_attach_impl", optional = true }
+bpftime_frida = { path = "../../attach/frida_uprobe_attach_impl", optional = true }
+bpftime_syscall_server_rs = { path = "../../syscall-server", default-features = false, optional = true }
+bpftime_runtime = { path = "../../runtime", features = ["std"] }

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 #![cfg(target_os = "linux")]
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
 use bpftime_attach_common::{Addr, Str};
 include!("../../common/callback.rs");
-mod syscall_ffi;
+pub mod syscall_ffi;
+pub use syscall_ffi::{
+    bpftime_trace_end, bpftime_trace_register, bpftime_trace_start, install_syscall_hook,
+};
+pub use syscall_table::Probe;
 mod syscall_table;
 mod syscall_trace;

@@ -136,7 +136,7 @@ pub fn on_replace(fd: i32, ring: Ptr) {
         }
         let other = alias.get_or_insert_with(|| {
             let ring = if ring.is_null() && bpftime_is_ringbuf_map(fd) != 0 {
-                bpftime_map_storage(fd)
+                bpftime_map_storage(fd).cast()
             } else {
                 ring
             };
@@ -144,7 +144,7 @@ pub fn on_replace(fd: i32, ring: Ptr) {
                 return EMPTY;
             }
             (0..bpftime_capacity() as i32)
-                .find(|&i| i != fd && bpftime_map_storage(i) == ring)
+                .find(|&i| i != fd && bpftime_map_storage(i).cast() == ring)
                 .unwrap_or(EMPTY)
         });
         replace(&e.source, old, pair(*other, next(old)));

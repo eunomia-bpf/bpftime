@@ -16,7 +16,7 @@ mod patch;
 mod signal;
 mod state;
 
-include!("../../common/panic.rs");
+extern crate bpftime_runtime_rs;
 
 const ENTRY: i32 = 6;
 const RETURN: i32 = 7;
@@ -118,8 +118,10 @@ unsafe fn site_for(addr: usize) -> Result<&'static Site, i32> {
     Ok(site)
 }
 
+/// # Safety
+/// Use a live probe site and valid callback or result storage for this owner.
 #[no_mangle]
-unsafe extern "C" fn bpftime_trap_attach(
+pub unsafe extern "C" fn bpftime_trap_attach(
     owner: usize,
     id: i32,
     addr: usize,
@@ -131,20 +133,20 @@ unsafe extern "C" fn bpftime_trap_attach(
 
 type Ptr = *mut c_void;
 type Addr = Ptr;
+#[cfg(test)]
 type Str = *const core::ffi::c_char;
 include!("../../common/ops.rs");
-#[no_mangle]
-unsafe extern "C" fn bpftime_trap_uprobe_register(ctx: Ptr) -> i32 {
-    extern "C" {
-        fn bpftime_uprobe_parse(p: Ptr, name: Str, out: *mut Ptr) -> i32;
-    }
+/// # Safety
+/// Register once with a live, exclusive attachment context.
+pub unsafe fn register(ctx: Ptr) -> i32 {
+    use bpftime_uprobe::bpftime_uprobe_parse;
     Ops {
-        attach: bpftime_trap_arm,
-        detach: bpftime_trap_remove,
-        parse: bpftime_uprobe_parse,
-        free: release,
+        attach: Some(bpftime_trap_arm),
+        detach: Some(bpftime_trap_remove),
+        parse: Some(bpftime_uprobe_parse),
+        free: Some(release),
         mapped: None,
-        destroy: bpftime_trap_destroy,
+        destroy: Some(bpftime_trap_destroy),
         signal: true,
         helpers: Some(signal::helpers),
         stack: None,
@@ -286,7 +288,9 @@ fn busy_detach_keeps_probe_active() {
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_trap_detach(
+/// # Safety
+/// Use a live probe site and valid callback or result storage for this owner.
+pub unsafe extern "C" fn bpftime_trap_detach(
     owner: usize,
     addr: usize,
     id: i32,
@@ -365,7 +369,14 @@ unsafe extern "C" fn bpftime_trap_detach(
     rc
 }
 
+#[cfg(all(not(test), feature = "bpftime_attach_base"))]
+use bpftime_attach_base::trap::{invoke as bpftime_trap_invoke, tls_slot as bpftime_trap_tls};
+#[cfg(test)]
+use tests::{bpftime_trap_invoke, bpftime_trap_tls};
+#[cfg(any(test, not(feature = "bpftime_attach_base")))]
 type Override = Option<unsafe extern "C" fn(u64, u64)>;
+// The native adapter owns C++ callback objects.
+#[cfg(all(not(test), not(feature = "bpftime_attach_base")))]
 extern "C" {
     fn bpftime_trap_invoke(
         callback: Ptr,
@@ -386,12 +397,10 @@ mod tests {
     std::thread_local! {
         static SLOT: Cell<*mut c_void> = const {Cell::new(null_mut())};
     }
-    #[no_mangle]
-    extern "C" fn bpftime_trap_tls(_: i32) -> *mut *mut c_void {
+    pub(super) fn bpftime_trap_tls(_: i32) -> *mut *mut c_void {
         SLOT.with(Cell::as_ptr)
     }
-    #[no_mangle]
-    unsafe extern "C" fn bpftime_trap_invoke(
+    pub(super) unsafe fn bpftime_trap_invoke(
         tag: Ptr,
         regs: *const arch::Regs,
         _: usize,

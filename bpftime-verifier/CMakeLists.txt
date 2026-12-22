@@ -1,7 +1,7 @@
 set(dir ${CMAKE_CURRENT_BINARY_DIR})
 set(archive ${dir}/${rust_triple}/release/libbpftime_verifier.a)
 set(cargo_cmd ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-    CXX=${CMAKE_CXX_COMPILER} CARGO_TARGET_DIR=${dir} cargo)
+    CXX=${CMAKE_CXX_COMPILER} CARGO_TARGET_DIR=${dir} CARGO_PROFILE_DEV_PANIC=unwind cargo)
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS src/*.rs native/* ebpf-verifier/src/* ebpf-verifier/external/*.cpp ebpf-verifier/external/*.h)
 set(obj ${dir}/verifier.o)
 add_custom_command(OUTPUT ${obj}
@@ -21,19 +21,19 @@ set_property(TARGET bpftime-verifier PROPERTY LINKER_LANGUAGE CXX)
 target_link_libraries(bpftime-verifier PUBLIC ${CMAKE_DL_LIBS} pthread m)
 
 if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
-  # Link the real importer and the existing test runtime into the transaction suite.
+  # Expose the importer's dependencies beside it with the same panic strategy as the test.
   set(json_test ${dir}/json_test)
   add_custom_target(bpftime_verifier_tests
+    COMMAND ${cargo_cmd} build ${cargo_options} -p bpftime_runtime -p bpftime_vm --features std
     COMMAND ${cargo_cmd} rustc ${cargo_options} -p bpftimetool --crate-type rlib
-            --no-default-features --features verifier -- -C panic=unwind
+            --no-default-features --features verifier
     COMMAND rustc --edition=2021 --test tests/json_test.rs --cfg runtime
             --extern bpftimetool=${dir}/debug/libbpftimetool.rlib
             --extern bpftime_verifier=${dir}/release/libbpftime_verifier.rlib
-            -Lnative=$<TARGET_FILE_DIR:bpftime_test_runtime> -l bpftime_test_runtime
-            -C link-arg=-Wl,-rpath,$<TARGET_FILE_DIR:bpftime_test_runtime>
+            -Ldependency=${dir}/debug
             -C link-arg=-Wl,--wrap=bpftime_snapshot_maps,--wrap=bpftime_finish_maps
             -o ${json_test}
-    DEPENDS bpftime-verifier bpftime_test_runtime
+    DEPENDS bpftime-verifier
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} VERBATIM)
   add_test(NAME bpftime_verifier_tests COMMAND ${cargo_cmd} test --locked --offline --release
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

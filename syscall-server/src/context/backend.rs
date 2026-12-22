@@ -23,19 +23,8 @@ unsafe fn provider(symbol: &CStr) -> Ptr {
 }
 #[cfg(feature = "llvm")]
 pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
-    type Publish = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, *const u8, usize) -> i32;
+    type Publish = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
     type Compile = unsafe extern "C" fn(i32, Ptr, usize, Name, i32, Publish) -> i32;
-    unsafe extern "C" {
-        fn bpftime_publish_prog(
-            fd: i32,
-            code: Ptr,
-            n: usize,
-            name: Name,
-            ty: i32,
-            object: *const u8,
-            len: usize,
-        ) -> i32;
-    }
     let sym = provider(c"bpftime_compile_prog");
     if sym.is_null() {
         return -ENOSYS;
@@ -60,9 +49,6 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
     type Report = unsafe extern "C" fn(*const u8, usize);
     type Verify = unsafe extern "C" fn(Ptr, usize, Name, Helper, Map, Report) -> bool;
     unsafe extern "C" fn helper(group: u32, i: usize, id: *mut i32) -> Name {
-        unsafe extern "C" {
-            fn bpftime_rs_helpers(group: u32, count: *mut usize) -> *const HelperEntry;
-        }
         let cfg = &*bpftime_config();
         let enabled = match group {
             1 => cfg.enable_kernel_helper_group,
@@ -73,13 +59,11 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         if !enabled {
             return null();
         }
-        let mut len = 0;
-        let p = bpftime_rs_helpers(group, &mut len);
-        if i >= len {
+        let Some(h) = helper_entries(group).get(i) else {
             return null();
-        }
-        *id = (*p.add(i)).id as i32;
-        (*p.add(i)).name
+        };
+        *id = h.id as i32;
+        h.name
     }
     unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
         let Ok((a, _)) = fd::info(fd) else {
