@@ -99,12 +99,6 @@ record!(QueueStackMap {
 record!(BloomFilter {
     value_size: u32, nr_hashes: u32, seed: u32, bit_mask: u32, algo: u8, bits: *mut u8,
 });
-pub(crate) struct StackTraceMap {
-    pub max_entries: u32,
-    pub depth: usize,
-    pub slots: *mut u64,
-}
-
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(crate) struct MapPlan {
