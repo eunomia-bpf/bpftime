@@ -16,15 +16,11 @@ pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
     } else {
         b"bpftime_logger"
     };
-    let mut global = 2;
-    let mut named = None;
-    for entry in spec.split(|&b| b == b',') {
-        let mut parts = entry.splitn(2, |&b| b == b'=');
-        let first = parts.next().unwrap_or_default().trim_ascii();
-        let (name, value) = match parts.next() {
-            Some(value) => (first, value.trim_ascii()),
-            None => (&b""[..], first),
-        };
+    let mut global = None;
+    for entry in spec.rsplit(|&b| b == b',') {
+        let mut parts = entry.rsplitn(2, |&b| b == b'=');
+        let value = parts.next().unwrap_or_default().trim_ascii();
+        let name = parts.next().unwrap_or_default().trim_ascii();
         let Some((_, n)) = [
             ("trace", 0),
             ("debug", 1),
@@ -40,13 +36,12 @@ pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
         .find(|(s, _)| value.eq_ignore_ascii_case(s.as_bytes())) else {
             continue;
         };
+        return_if!(name.eq_ignore_ascii_case(logger), n);
         if name.is_empty() {
-            global = n;
-        } else if name.eq_ignore_ascii_case(logger) {
-            named = Some(n);
+            global.get_or_insert(n);
         }
     }
-    named.unwrap_or(global)
+    global.unwrap_or(2)
 }
 
 impl LogRing {
