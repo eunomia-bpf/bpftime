@@ -141,7 +141,7 @@ unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
     if handle.is_null() {
         return log(4, b"Failed to open agent");
     }
-    if let Some(flag) = dlsym(handle, c"injected_with_frida".as_ptr())
+    if let Some(flag) = dlsym(handle, c"bpftime_agent_injected".as_ptr())
         .cast::<AtomicBool>()
         .as_ref()
     {

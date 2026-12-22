@@ -42,6 +42,10 @@ benchmark:
 
 PROFILE ?= debug
 inline-hook:
+ifeq ($(shell uname -s),Linux)
+	+cargo build $(if $(filter release,$(PROFILE)),--release) --locked --offline \
+		-p bpftime_text_segment_transformer --target-dir $(OUT)/inline-hook
+endif
 	+cargo rustc $(if $(filter release,$(PROFILE)),--release) --locked --offline \
 		--manifest-path attach/inline_hook_attach_impl/Cargo.toml --target-dir $(OUT)/inline-hook \
 		--example bpftime_agent --features bpftime_inline_hook -- -C link-arg=-Wl,-Bsymbolic,-z,defs

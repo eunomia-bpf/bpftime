@@ -63,8 +63,7 @@ jobs:
 
       - name: Build and run the trampoline link check
         run: |
-          make deps
-          cargo build --locked --offline --release -p bpftime_transformer
+          cargo build --locked --offline --release -p bpftime_text_segment_transformer
           SO=target/release/libbpftime-agent-transformer.so
           LD_PRELOAD="$PWD/$SO" /bin/true
           nm "$SO" | grep -E " [Tt] (syscall_addr|syscall_hooker_asm|syscall_hooker_cxx)$"

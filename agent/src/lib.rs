@@ -27,7 +27,7 @@ type Ptr = *mut c_void;
 static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ACTIVE: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
-static injected_with_frida: AtomicBool = AtomicBool::new(true);
+static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
     fn snprintf(buf: *mut u8, size: usize, fmt: Args, ...) -> i32;
@@ -238,7 +238,7 @@ unsafe fn parse_injected_args(data: Args, apply: bool) -> bool {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_control(data: Args) {
-    injected_with_frida.store(true, Release);
+    bpftime_agent_injected.store(true, Release);
     if update_session(REFRESH, data) == BUSY {
         start_agent_ipc();
         #[cfg(target_os = "linux")]
@@ -248,7 +248,7 @@ unsafe extern "C" fn bpftime_agent_control(data: Args) {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: *mut i32) {
-    injected_with_frida.store(true, Release);
+    bpftime_agent_injected.store(true, Release);
     start_agent(data, resident);
 }
 
@@ -268,7 +268,7 @@ unsafe fn start_agent(data: Args, resident: *mut i32) {
                 // A co-preloaded server can create the segment on its first BPF call.
                 // Only an explicitly requested listener can defer attachment to refresh.
                 #[cfg(target_os = "linux")]
-                if rc == -ENOENT && !injected_with_frida.load(Acquire) {
+                if rc == -ENOENT && !bpftime_agent_injected.load(Acquire) {
                     return start_agent_ipc();
                 }
                 return false;
@@ -303,7 +303,7 @@ unsafe extern "C" fn start_preload() {
     if !preload_ready() {
         return;
     }
-    injected_with_frida.store(false, Release);
+    bpftime_agent_injected.store(false, Release);
     start_agent(c"".as_ptr(), &mut 0);
 }
 
