@@ -124,14 +124,12 @@ impl AsyncRule {
                     p = rest;
                     text = tail;
                 }
-                _ => match star.take() {
-                    Some((pat, retry)) => {
-                        p = pat;
-                        text = retry;
-                        star = retry.get(1..).map(|r| (pat, r));
-                    }
-                    None => return false,
-                },
+                _ => {
+                    let (pat, retry) = some_or_return!(star, false);
+                    p = pat;
+                    text = retry;
+                    star = retry.get(1..).map(|r| (pat, r));
+                }
             }
         }
         p.iter().take_while(|&&b| b != 0).all(|&b| b as u8 == b'*')

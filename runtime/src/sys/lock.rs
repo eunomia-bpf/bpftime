@@ -50,9 +50,7 @@ unsafe fn timed_lock(m: *mut Mutex) -> i32 {
         while start != 0 && clock(MONOTONIC).wrapping_sub(start) < WAIT_NS {
             sched_yield();
             let rc = pthread_mutex_trylock(m);
-            if rc != super::EBUSY as i32 {
-                return rc;
-            }
+            return_if!(rc != super::EBUSY as i32, rc);
         }
         super::EBUSY as i32
     }
@@ -88,28 +86,22 @@ impl RawLock {
         }
     }
     pub fn take(&self, blocking: bool) -> Option<ShmLockGuard<'_>> {
-        if !self.ready() {
-            return None;
-        }
+        return_if!(!self.ready(), None);
         let m = self.mutex.get();
         // Only a contended control-plane call needs to read the clock.
-        let mut rc = unsafe { pthread_mutex_trylock(m) };
-        if blocking && rc == super::EBUSY as i32 {
-            rc = unsafe { timed_lock(m) };
+        let rc = unsafe {
+            match pthread_mutex_trylock(m) {
+                rc if blocking && rc == super::EBUSY as i32 => timed_lock(m),
+                rc => rc,
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if rc == 130 {
+            // EOWNERDEAD transfers ownership. Drop the guard if recovery fails.
+            let guard = ShmLockGuard(self, PhantomData);
+            return (unsafe { pthread_mutex_consistent(m) } == 0).then_some(guard);
         }
-        match rc {
-            0 => {}
-            #[cfg(target_os = "linux")]
-            130 => unsafe {
-                // EOWNERDEAD transfers ownership even on trylock.
-                if pthread_mutex_consistent(m) != 0 {
-                    self.release();
-                    return None;
-                }
-            },
-            _ => return None,
-        }
-        Some(ShmLockGuard(self, PhantomData))
+        (rc == 0).then(|| ShmLockGuard(self, PhantomData))
     }
     pub unsafe fn release(&self) {
         pthread_mutex_unlock(self.mutex.get());

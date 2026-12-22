@@ -17,11 +17,6 @@ pub fn record_size<T>(payload: usize) -> Option<u16> {
     u16::try_from(Ring::record_size(size_of::<T>(), payload)?).ok()
 }
 
-// File offsets are signed. Zero is valid, including for a module base.
-pub fn uprobe_offset_valid(offset: u64) -> bool {
-    i64::try_from(offset).is_ok()
-}
-
 /// A live ring never moves. Smaller requests reuse the entire mapping.
 pub fn mapping(
     page: usize,
@@ -76,13 +71,10 @@ pub fn create(
     install: impl FnOnce(i32) -> i32,
     release: impl FnOnce(i32),
 ) -> i32 {
-    let module = !custom && !matches!(ty, 8 | 9);
-    return_if!(
-        module && ty >= 6 && !uprobe_offset_valid(offset),
-        -EINVAL as i32
-    );
-    let capacity = 72;
-    let idx = if len < capacity {
+    // File offsets are signed. Zero is valid, including for a module base.
+    let module = !custom && !matches!(ty, 8 | 9) && ty >= 6;
+    return_if!(module && i64::try_from(offset).is_err(), -EINVAL as i32);
+    let idx = if len < 72 {
         -1
     } else {
         let idx = spill();
