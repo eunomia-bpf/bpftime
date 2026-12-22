@@ -99,7 +99,7 @@ jobs:
           cmake --build build --config Debug --target \
             ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture bpftime_nv_attach_tests -j$(nproc)
 
-      - name: Run PTX pass unit tests with Catch2
+      - name: Run PTX pass unit tests
         shell: bash
         run: |
           ./build/attach/nv_attach_impl/test/bpftime_nv_attach_tests
