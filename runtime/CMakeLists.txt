@@ -17,6 +17,8 @@ add_custom_command(
   OUTPUT ${RUST_RS_ARCHIVE} ${RUST_RS_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${RUST_RS_GENERATED_DIR}
   COMMAND ${CMAKE_COMMAND} -E env BPFTIME_LLVM_JIT=$<BOOL:${BPFTIME_LLVM_JIT}> BPFTIME_RS_HEADER_OUT=${RUST_RS_HEADER}
+          BPFTIME_CHECK_READ=$<BOOL:${ENABLE_PROBE_READ_CHECK}>
+          BPFTIME_CHECK_WRITE=$<BOOL:${ENABLE_PROBE_WRITE_CHECK}>
           ${cargo_build} bpftime_runtime --target-dir ${RUST_RS_TARGET_DIR}
   DEPENDS ${rust_workspace} Cargo.toml ${RUST_RS_DIR}/build.rs ${RUST_RS_SOURCES}
   COMMENT "Building panic-free no_std Rust runtime core (offline)"
