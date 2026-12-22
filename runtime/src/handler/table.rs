@@ -2,7 +2,7 @@
 use super::*;
 use core::sync::atomic::AtomicI32;
 use handler_manager as hm;
-use segment::{base, header, slot, table};
+use segment::{base, header, slot, table, with_mapped};
 use sys::{EBUSY, ENOMEM, ENOSPC};
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -55,10 +55,11 @@ impl Handler {
         self.ty == 1 && !self.custom
     }
     pub(crate) fn label(&self) -> Name {
-        // SAFETY: only take the address in the mapped header. No name bytes are read.
-        unsafe { header() }
-            .and_then(|h| h.names.get(self.spill as usize))
-            .map_or(self.name.as_ptr(), |n| n.name.get().cast())
+        let i = self.spill as usize;
+        let name = self.name.as_ptr();
+        with_mapped(name, |h| {
+            h.names.get(i).map_or(name, |n| n.name.get().cast())
+        })
     }
 }
 static mut BOOT: BootstrapConfig = unsafe { core::mem::zeroed() };
@@ -109,7 +110,8 @@ pub(super) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     defaults();
     MODE.store(mode, Release);
     GENERATION.store(session::generation(), Release);
-    let result = segment::start(mode, shm_name(), core::ptr::read(&raw const LOCAL));
+    let cfg = core::ptr::read(&raw const LOCAL);
+    let result = sys::shm::start(mode, name_bytes(shm_name()), cfg);
     if result.is_ok() {
         session::INITIALIZED.store(true, Release);
     } else {
@@ -132,31 +134,27 @@ pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
             hm::clear(table(), i)
         }
     }
-    let raw_ring = bpftime_async_ring();
-    if let Some(r) = raw_ring.as_ref() {
-        bump_generation();
-        for i in 0..r.capacity {
-            if let Some(slot) = ring_slot(raw_ring, i as i32).as_ref() {
-                slot.frame.ready.swap(0, AcqRel);
-            }
+    sys::shm::with_ring((), |r| {
+        r.prog_array_gen.fetch_add(1, AcqRel);
+        for (_, ready, _) in (0..r.capacity).filter_map(|i| r.flags(i)) {
+            ready.swap(0, AcqRel);
         }
-    }
+    });
     n
 }
 pub fn read_agent_epoch() -> Option<u64> {
-    // SAFETY: copy the atomic value before leaving the current session.
-    unsafe { header() }.map(|h| h.epoch.load(Acquire))
+    with_mapped(None, |h| Some(h.epoch.load(Acquire)))
 }
 pub unsafe fn pid_slots(server: bool) -> Option<&'static [AtomicI32]> {
     let h = header()?;
     Some(if server { &h.servers } else { &h.clients })
 }
 pub fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
-    // SAFETY: the session owns these atomic slots. No borrow escapes this call.
-    let slots = some_or_return!(unsafe { pid_slots(false) }, true);
-    return_if!(add, pid_set::add(slots, pid));
-    pid_set::remove(slots, pid);
-    true
+    with_mapped(true, |h| {
+        return_if!(add, pid_set::add(&h.clients, pid));
+        pid_set::remove(&h.clients, pid);
+        true
+    })
 }
 #[cfg(target_os = "linux")]
 impl segment::Header {
@@ -178,7 +176,7 @@ pub unsafe fn open_server_shm(pid: i32) -> Result<bool, i32> {
     let reset = created || h.idle();
     if !created && reset && h.managed.load(Acquire) {
         return_if!(
-            !segment::unlink_current(name_bytes(shm_name())),
+            !sys::shm::unlink_current(name_bytes(shm_name())),
             Err(-EBUSY as i32)
         );
         initialize_global_shm(4)?; // SHM_CREATE_ONLY
@@ -207,7 +205,7 @@ pub unsafe fn leave_shm(pid: i32, server: bool) {
         let fd = sys::shm::flock(name, sys::shm::TRY_EXCLUSIVE);
         return_if!(fd < 0);
         if h.idle() {
-            segment::unlink_current(name);
+            sys::shm::unlink_current(name);
         }
         lifecycle_unlock(fd);
     }
@@ -236,7 +234,7 @@ pub fn with_shm_lock(apply: impl FnOnce() -> i32) -> i32 {
 #[inline]
 pub fn bpftime_next_live(start: i32) -> i32 {
     return_if!(start < 0, -1);
-    unsafe { hm::next_live(table(), start as usize) }
+    with_mapped(-1, |h| hm::next_live(h.table(), start as usize))
 }
 // Reload the table after callbacks that can release descriptors.
 #[forbid(unsafe_code)]
@@ -252,13 +250,12 @@ pub(super) fn live_fds() -> impl Iterator<Item = i32> {
 }
 #[inline]
 pub(crate) fn fd_ticket(fd: i32) -> u64 {
-    // SAFETY: as in next_live, only read a bounds-checked atomic in the current session.
-    hm::live(unsafe { table() }, fd)
+    with_mapped(0, |h| hm::live(h.table(), fd))
 }
 #[inline]
 pub(crate) unsafe fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
-    return_if!(fd_ticket(fd) == 0, None);
-    slot(fd).as_ref().filter(|h| kind == 0 || h.kind == kind)
+    let p = with_mapped(None, |h| (hm::live(h.table(), fd) != 0).then(|| h.slot(fd)))?;
+    p.as_ref().filter(|h| kind == 0 || h.kind == kind)
 }
 export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => unsafe {
     get(fd, kind).map_or(core::ptr::null(), core::ptr::from_ref)});
@@ -531,8 +528,7 @@ fn init_perf(h: &mut Handler, page: usize) -> Result<(), i32> {
     p.mapping.offset = 1;
     // SAFETY: the lock lives in the fresh, unpublished payload.
     if !unsafe { p.write_lock.init() } {
-        // SAFETY: the failed allocation was never published.
-        unsafe { segment::deallocate(mem) };
+        segment::deallocate(mem);
         return Err(-ENOMEM as i32);
     }
     Ok(())
@@ -549,7 +545,27 @@ pub unsafe fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: boo
     ((*p).sample_period_or_freq, (*p).is_freq, (*p).target_pid) = (period, freq, pid);
     set_event_enabled(fd, on)
 }
-pub use segment::perf_mapping;
+/// # Safety
+/// Keep the event and its shared segment live through the returned mapping.
+pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8, i64> {
+    return_if!(event.is_null() || (*event).pagesize < 1056, Err(-EINVAL));
+    let ready = AtomicBool::from_ptr(&raw mut (*event).ready);
+    let guard = (!ready.load(Acquire))
+        .then(|| (*event).write_lock.acquire())
+        .transpose()
+        .map_err(|_| -EBUSY)?;
+    let m = &raw mut (*event).mapping;
+    if (*m).offset == 1 {
+        let offset = segment::perf_mapping((*event).pagesize, bytes)?;
+        (*m).len = bytes;
+        (*m).offset = offset;
+    }
+    return_if!(bytes > (*m).len, Err(-EINVAL));
+    if guard.is_some() {
+        ready.store(true, Release);
+    }
+    Ok(base().wrapping_add((*m).offset))
+}
 pub unsafe fn bpftime_perf_event_output(fd: i32, buf: *const u8, n: usize) -> i32 {
     let p = bpftime_perf_data(fd);
     if p.is_null() {

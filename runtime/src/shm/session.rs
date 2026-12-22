@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::ffi::AsyncRule;
 use crate::sys::{self, shm};
+use crate::AsyncRule;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
