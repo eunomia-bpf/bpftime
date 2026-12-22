@@ -521,8 +521,8 @@ pub(super) unsafe fn perf_ready(p: *mut PerfData) -> bool {
 }
 fn init_perf(h: &mut Handler, page: usize) -> Result<(), i32> {
     h.len = size_of::<PerfData>();
-    // SAFETY: allocate returns exclusive, aligned, zeroed storage until publication.
     let mem = segment::allocate(h.len, 8).ok_or(-ENOMEM as i32)?;
+    // SAFETY: allocate returns exclusive, aligned, zeroed storage until publication.
     let p = unsafe { &mut *mem.cast::<PerfData>() };
     h.offset = mem.addr() - base().addr();
     (p.cpu, p.config, p.sample_type) = (h.id, h.value as i64, h.aux as i32);

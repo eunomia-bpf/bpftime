@@ -2,7 +2,7 @@
 use super::*;
 use core::ops::{Deref, DerefMut};
 
-pub(super) fn map(len: usize, fd: isize) -> isize {
+pub fn map(len: usize, fd: isize) -> isize {
     let flags = if fd < 0 { 0x22 } else { 1 };
     unsafe { linux!(9, 222, 0, len, 3, flags, fd, 0) }
 }
@@ -75,7 +75,7 @@ impl<T: Copy> Table<T> {
 }
 
 #[forbid(unsafe_code)]
-pub(super) fn number(s: &[u8], base: u32) -> Option<u64> {
+pub fn number(s: &[u8], base: u32) -> Option<u64> {
     s.first()?;
     s.iter().try_fold(0u64, |v, &b| {
         v.checked_mul(base as u64)?
@@ -107,7 +107,7 @@ fn path(pid: i32, tid: i32, file: &CStr) -> [c_char; 64] {
     }
     buf
 }
-pub(super) struct File(isize);
+pub struct File(isize);
 impl Drop for File {
     fn drop(&mut self) {
         close(self.0)
@@ -116,16 +116,23 @@ impl Drop for File {
 impl File {
     pub fn open(pid: i32, tid: i32, file: &CStr) -> Option<Self> {
         let buf = path(pid, tid, file);
-        let root = c"/proc".as_ptr();
-        let path = if pid == 0 { root } else { buf.as_ptr() };
-        let fd = unsafe { linux!(257, 56, -100isize, path, 0x80000, 0, 0, 0) };
+        let bytes = buf.map(|c| c as u8);
+        Self::open_path(if pid == 0 {
+            c"/proc"
+        } else {
+            CStr::from_bytes_until_nul(&bytes).ok()?
+        })
+    }
+    pub fn open_path(path: &CStr) -> Option<Self> {
+        let fd = unsafe { linux!(257, 56, -100isize, path.as_ptr(), 0x80000, 0, 0, 0) };
         (fd >= 0).then(|| Self(fd))
     }
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        unsafe { linux!(0, 63, self.0, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
+        let len = buf.len();
+        unsafe { linux!(0, 63, self.0, buf.as_mut_ptr(), len, 0, 0, 0) }.max(0) as usize
     }
 }
-pub(super) fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {
+pub fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {
     let n = File::open(pid, tid, file).map_or(0, |f| f.read(buf));
     buf.get(..n).unwrap_or_default()
 }
@@ -137,13 +144,14 @@ pub(super) fn comm(pid: i32, tid: i32) -> [c_char; 16] {
     }
     buf.map(|b| b as c_char)
 }
-pub(super) fn ids(pid: i32, mut visit: impl FnMut(i32)) {
+pub fn ids(pid: i32, mut visit: impl FnMut(i32)) {
     let Some(dir) = File::open(pid, 0, c"task") else {
         return;
     };
     let mut buf = [0u8; 4096];
     loop {
-        let n = unsafe { linux!(217, 61, dir.0, buf.as_mut_ptr(), buf.len(), 0, 0, 0) };
+        let len = buf.len();
+        let n = unsafe { linux!(217, 61, dir.0, buf.as_mut_ptr(), len, 0, 0, 0) };
         let Some(mut data) = buf.get(..n as usize).filter(|_| n > 0) else {
             break;
         };
@@ -160,13 +168,13 @@ pub(super) fn ids(pid: i32, mut visit: impl FnMut(i32)) {
         }
     }
 }
-pub(super) fn same_uid(pid: i32, uid: u32) -> bool {
+pub fn same_uid(pid: i32, uid: u32) -> bool {
     let mut stat = [0u32; 64];
     let p = path(pid, 0, c"");
     let rc = unsafe { linux!(262, 79, -100isize, p.as_ptr(), stat.as_mut_ptr(), 0, 0, 0) };
     rc == 0 && stat[6 + cfg!(target_arch = "x86_64") as usize] == uid
 }
-pub(super) fn copy(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
+pub fn copy(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
     let len = buf.len();
     let local = [buf.as_mut_ptr() as usize, len];
     let remote = [addr as usize, len];

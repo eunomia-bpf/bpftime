@@ -22,6 +22,7 @@ const POP_BATCH: i32 = 25;
 const UPDATE_BATCH: i32 = 26;
 const DELETE_BATCH: i32 = 27;
 const LINK: i32 = 28;
+const ITER_CREATE: i32 = 33;
 const TOKEN: i32 = 36;
 
 #[repr(C)]
@@ -90,7 +91,8 @@ struct Link {
     target: i32,
     kind: i32,
     flags: u32,
-    cookie: u64,
+    cookie: u64, // iter_info for BPF_TRACE_ITER
+    iter_info_len: u32,
 }
 
 unsafe fn forward(cmd: i32, p: Ptr, n: usize) -> i32 {
@@ -418,11 +420,31 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         CREATE | LOAD | ATTACH | TEST_RUN | LINK => {}
         _ if kernel() => return host(),
         FREEZE => return 0,
+        #[cfg(all(
+            feature = "bpftime_kernel_user_map",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ITER_CREATE => {}
         LOOKUP..=NEXT_KEY | INFO | RAW_TRACE | POP | LOOKUP_BATCH..=DELETE_BATCH => {}
         _ => return host(),
     }
     let mut storage = [0u64; 32];
-    let size = copy_attr(p, n, &mut storage);
+    let size = match cmd {
+        #[cfg(all(
+            feature = "bpftime_kernel_user_map",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        LOAD | LINK | ITER_CREATE if n != 0 => {
+            // A short copy must not turn a partial selector into an unrestricted sweep.
+            let len = n.min(size_of_val(&storage));
+            let bytes = core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast(), len);
+            if !bpftime_perf_event::os::copy(getpid(), p as u64, bytes) {
+                return -EFAULT;
+            }
+            len
+        }
+        _ => copy_attr(p, n, &mut storage),
+    };
     let arg = storage.as_mut_ptr().cast::<c_void>();
     let out = |offset: usize, v: u32| {
         if size >= offset + 4 {
@@ -449,6 +471,18 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         INFO => info(&*arg.cast()),
         TEST_RUN => program::test(arg, out).unwrap_or_else(host),
         RAW_TRACE => raw_trace(arg).unwrap_or_else(host),
+        #[cfg(all(
+            feature = "bpftime_kernel_user_map",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        ITER_CREATE => {
+            let rc = bpftime_bpf_iter::create(storage[0] as i32, (storage[0] >> 32) as u32);
+            if rc == -ENOSYS {
+                host()
+            } else {
+                rc
+            }
+        }
         ATTACH | LINK => {
             let l = &*arg.cast::<Link>();
             let (prog, target) = match cmd {
@@ -457,6 +491,20 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             };
             if kernel() && !is_perf_event(target) {
                 return host();
+            }
+            #[cfg(all(
+                feature = "bpftime_kernel_user_map",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if !kernel() && cmd == LINK && l.kind == 28 {
+                if l.flags != 0 || l.target != 0 {
+                    return -EINVAL;
+                }
+                let rc =
+                    fd::with_fd(|fd| bpftime_bpf_iter::link(fd, prog, l.cookie, l.iter_info_len));
+                if rc != -ENOSYS {
+                    return rc;
+                }
             }
             attach(|fd| {
                 if cmd == ATTACH {

@@ -49,6 +49,8 @@ pub fn execute(
 }
 pub(crate) mod audit;
 pub(crate) mod helpers;
+#[cfg(target_os = "linux")]
+pub(crate) mod iter;
 pub(crate) mod ufunc;
 
 /// Bound the byte span before copying or walking caller-supplied instructions.

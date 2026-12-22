@@ -2,6 +2,7 @@
 #![no_std]
 #![cfg(target_os = "linux")]
 extern crate bpftime_runtime;
+pub mod btf;
 pub mod elf;
 pub mod linux;
 #[path = "maps.rs"]
