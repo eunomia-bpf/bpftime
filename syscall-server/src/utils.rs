@@ -11,7 +11,7 @@ const FCHMOD: i64 = if X86 { 91 } else { 52 };
 unsafe extern "C" {
     pub(super) fn agent_config() -> *const [c_char; 256];
     fn bpftime_rs_lifecycle_lock(name: Name, reader: bool) -> i32;
-    fn bpftime_rs_lifecycle_unlock(fd: i32);
+    safe fn bpftime_rs_lifecycle_unlock(fd: i32);
     fn bpftime_initialize_global_shm(mode: i32);
     fn bpftime_created() -> bool;
     fn bpftime_pid_slots(server: bool) -> *const AtomicI32;
@@ -29,7 +29,7 @@ struct Lifecycle(i32);
 impl Drop for Lifecycle {
     fn drop(&mut self) {
         if self.0 >= 0 {
-            unsafe { bpftime_rs_lifecycle_unlock(self.0) }
+            bpftime_rs_lifecycle_unlock(self.0)
         }
     }
 }
@@ -142,8 +142,7 @@ pub(super) unsafe fn bpftime_start_up(
 
 fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
     loop {
-        let ptr = buf.as_mut_ptr() as i64;
-        let n = unsafe { raw(READ, fd.0, ptr, buf.len() as i64, 0, 0, 0) };
+        let n = fd.read(buf);
         if n != -4 {
             return usize::try_from(n).ok();
         }
@@ -155,13 +154,8 @@ fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
 }
 pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
     let mut len = 0;
-    while let Some(rest) = buf.get_mut(len..) {
-        if rest.is_empty() {
-            break;
-        }
-        let Some(n) = read(fd, rest) else {
-            return Err(-5);
-        };
+    while let Some(rest) = buf.get_mut(len..).filter(|s| !s.is_empty()) {
+        let n = read(fd, rest).ok_or(-5i64)?;
         if n == 0 {
             break;
         }
@@ -171,19 +165,13 @@ pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
 }
 
 fn number(bytes: &[u8]) -> Option<u32> {
-    let mut n = 0u32;
-    let mut any = false;
-    for b in bytes
+    let digits = bytes
         .trim_ascii_start()
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-    {
-        n = n.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-        any = true;
-    }
-    any.then_some(n)
+        .split(|b| !b.is_ascii_digit())
+        .next()?;
+    core::str::from_utf8(digits).ok()?.parse().ok()
 }
-fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
+pub(super) fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     let mut start = 10;
     for b in buf.iter_mut().rev() {
         *b = b'0' + (n % 10) as u8;
@@ -196,30 +184,21 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     buf.get(start..).unwrap_or_default()
 }
 type Pmu = (&'static CStr, i32, bool, AtomicI32);
+const fn pmu_entry(path: &'static CStr, fallback: i32, format: bool) -> Pmu {
+    (path, fallback, format, AtomicI32::new(-1))
+}
 static PMUS: [Pmu; 4] = [
-    (
-        c"/sys/bus/event_source/devices/uprobe/type",
-        9,
-        false,
-        AtomicI32::new(-1),
-    ),
-    (
+    pmu_entry(c"/sys/bus/event_source/devices/uprobe/type", 9, false),
+    pmu_entry(
         c"/sys/bus/event_source/devices/uprobe/format/retprobe",
         0,
         true,
-        AtomicI32::new(-1),
     ),
-    (
-        c"/sys/bus/event_source/devices/kprobe/type",
-        8,
-        false,
-        AtomicI32::new(-1),
-    ),
-    (
+    pmu_entry(c"/sys/bus/event_source/devices/kprobe/type", 8, false),
+    pmu_entry(
         c"/sys/bus/event_source/devices/kprobe/format/retprobe",
         0,
         true,
-        AtomicI32::new(-1),
     ),
 ];
 // Redirected files are reused. Keep dispatch on the same first successful
@@ -348,68 +327,49 @@ pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
                 .fold(2166136261u32, |h, &b| (h ^ b as u32).wrapping_mul(16777619));
             1024 + h % 100000000
         });
-        let end = append(out, 0, decimal(id, &mut [0; 10]))?;
-        return append(out, end, b"\n");
+        return join(out, &[decimal(id, &mut [0; 10]), b"\n"]);
     }
     let entry @ (_, _, format, _) = PMUS.iter().find(|entry| entry.0 == path)?;
     let n = u32::try_from(pmu(entry)).ok()?;
-    let start = if *format {
-        append(out, 0, b"config:")?
-    } else {
-        0
-    };
-    append(out, start, decimal(n, &mut [0; 10]))
+    let prefix: &[u8] = if *format { b"config:" } else { b"" };
+    join(out, &[prefix, decimal(n, &mut [0; 10])])
 }
 
-pub(super) unsafe fn bpftime_redirect_at(
+pub(super) fn writable(flags: i32) -> bool {
+    flags & (3 | 0o100 | 0o1000) != 0
+}
+
+pub(super) unsafe fn redirect_at(
     fd: i32,
     file: Name,
     writable: bool,
     result: &mut Path,
-) -> bool {
+) -> Option<()> {
     if file.is_null() {
-        return false;
+        return None;
     }
     let path = CStr::from_ptr(file);
     let name = path.to_bytes();
     if name.starts_with(b"/") || fd == AT_FDCWD as i32 {
-        return redirect(path, writable, result).is_some();
+        return redirect(path, writable, result);
     }
-    if fd < 0 {
-        return false;
-    }
-    let out = &mut [0u8; 4096];
+    let fd = u32::try_from(fd).ok()?;
     let mut link = [0; 64];
-    let Some(_) = append(&mut link, 0, b"/proc/self/fd/")
-        .and_then(|n| append(&mut link, n, decimal(fd as u32, &mut [0; 10])))
-    else {
-        return false;
-    };
-    let n = raw(
-        READLINKAT,
-        AT_FDCWD,
-        link.as_ptr() as i64,
-        out.as_mut_ptr() as i64,
-        4096,
-        0,
-        0,
-    );
-    if !(1..4096).contains(&n) {
-        return false;
+    join(&mut link, &[b"/proc/self/fd/", decimal(fd, &mut [0; 10])])?;
+    let mut out = [0; 4096];
+    let src = link.as_ptr() as i64;
+    let dst = out.as_mut_ptr() as i64;
+    let n = raw(READLINKAT, AT_FDCWD, src, dst, 4096, 0, 0);
+    if !(1..4096).contains(&n) || Stat::path(dst, 0)?.kind() != 0o040000 {
+        return None;
     }
-    let n = n as usize;
-    out[n] = 0;
-    if !Stat::path(out.as_ptr() as i64, 0).is_some_and(|s| s.kind() == 0o040000) {
-        return false;
+    // The zeroed buffer retains its terminator after a short readlink.
+    let mut n = n as usize;
+    if out.get(n - 1) != Some(&b'/') {
+        n = append(&mut out, n, b"/")?;
     }
-    let pos = if out.get(n - 1) == Some(&b'/') {
-        Some(n)
-    } else {
-        append(out, n, b"/")
-    };
-    pos.and_then(|i| append(out, i, name))
-        .and_then(|_| redirect(CStr::from_ptr(out.as_ptr().cast()), writable, result))
-        .is_some()
+    append(&mut out, n, name)?;
+    redirect(CStr::from_bytes_until_nul(&out).ok()?, writable, result)
 }
 
 const FALLBACK: &[u8] = b"ffffffff81000000 T _stext
@@ -588,8 +548,9 @@ extern "C" fn cleanup() {
 }
 impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
-        let tmp = unsafe { env(c"TMPDIR") }.unwrap_or(b"/tmp");
-        let n = append(&mut self.path, 0, tmp)?;
+        let n = env(c"TMPDIR", |tmp| {
+            append(&mut self.path, 0, tmp.unwrap_or(b"/tmp"))
+        })?;
         let n = append(&mut self.path, n, b"/bpftime-synthetic-fs-")?;
         let n = append(&mut self.path, n, decimal(pid as u32, &mut [0; 10]))?;
         let n = append(&mut self.path, n, b"-")?;
@@ -602,9 +563,7 @@ impl Directory {
             return None;
         }
         if self.pid == 0 {
-            unsafe {
-                atexit(cleanup);
-            }
+            atexit(cleanup);
         }
         self.pid = pid;
         Some(())
@@ -623,9 +582,8 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
     let kall = kallsyms(p);
     let mut data = [0; 32];
     let bytes = if kall {
-        if let Some(value) = unsafe { env(c"BPFTIME_KALLSYMS_PATH") } {
-            append(out, 0, value)?;
-            return Some(());
+        if let Some(result) = env(c"BPFTIME_KALLSYMS_PATH", |v| v.map(|s| append(out, 0, s))) {
+            return result.map(|_| ());
         }
         let mut buf = [0; 1024];
         let n = sample(path, &mut buf).ok()?;
@@ -634,8 +592,7 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         &[][..]
     } else if p == b"/sys/kernel/btf/vmlinux" {
-        append(out, 0, unsafe { env(c"BPFTIME_BTF_PATH")? })?;
-        return Some(());
+        return env(c"BPFTIME_BTF_PATH", |v| append(out, 0, v?)).map(|_| ());
     } else {
         let n = content(path, &mut data)?;
         data.get(..n)?
@@ -644,8 +601,7 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         if dir.pid != pid {
             dir.create(pid)?
         }
-        let n = append(out, 0, dir.path.get(..dir.len)?)?;
-        let n = append(out, n, b"/")?;
+        let n = join(out, &[dir.path.get(..dir.len)?, b"/"])?;
         let end = append(out, n, p)?;
         for b in out.get_mut(n..end)? {
             if *b == b'/' {
@@ -671,9 +627,6 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         Some(())
     })
-}
-pub(super) unsafe fn bpftime_redirect(path: Name, writable: bool, out: &mut Path) -> bool {
-    !path.is_null() && redirect(CStr::from_ptr(path), writable, out).is_some()
 }
 
 #[cfg(all(test, not(native_tests)))]

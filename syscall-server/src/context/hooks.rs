@@ -2,38 +2,26 @@
 use super::*;
 const DUP: i64 = if X86 { 32 } else { 23 };
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
-fn writable(flags: i32) -> bool {
-    flags & (3 | 0o100 | 0o1000) != 0
-}
 
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
+    let cwd = AT_FDCWD as i32;
     let redirected = active()
-        && utils::bpftime_redirect_at(
-            dir.unwrap_or(AT_FDCWD as i32),
-            file,
-            writable(flags),
-            &mut path,
-        );
+        && utils::redirect_at(dir.unwrap_or(cwd), file, utils::writable(flags), &mut path)
+            .is_some();
     let name = if redirected {
         path.as_ptr().cast()
     } else {
         file
     };
     let fd = match dir {
-        Some(d) => openat::call(
-            if redirected { AT_FDCWD as i32 } else { d },
-            name,
-            flags,
-            mode,
-        ),
+        Some(d) => openat::call(if redirected { cwd } else { d }, name, flags, mode),
         None => open::call(name, flags, mode),
     };
     if fd < 0
         && !redirected
         && matches!(*__errno_location(), 1 | 13)
-        && !file.is_null()
-        && maps::parse(CStr::from_ptr(file).to_bytes()).is_some()
+        && rootless_map_files::parse(file).is_some()
     {
         return rootless_map_files::open_backing(file, flags, mode);
     }
@@ -50,14 +38,13 @@ pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
             .to_bytes()
             .iter()
             .any(|b| matches!(b, b'w' | b'a' | b'+'));
-    if active() && utils::bpftime_redirect(file, write, &mut path) {
+    if active() && utils::redirect_at(AT_FDCWD as i32, file, write, &mut path).is_some() {
         return fopen::call(path.as_ptr().cast(), flags);
     }
     let stream = fopen::call(file, flags);
     if stream.is_null()
         && matches!(*__errno_location(), 1 | 13)
-        && !file.is_null()
-        && maps::parse(CStr::from_ptr(file).to_bytes()).is_some()
+        && rootless_map_files::parse(file).is_some()
     {
         return rootless_map_files::fopen_map_files(file, flags);
     }
@@ -75,11 +62,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
             let mut err = 0;
             let p = bpftime_get_software_perf_event_raw_buffer(fd, len, &mut err);
             if p.is_null() {
-                return if err == 0 {
-                    -i64::from(ENOMEM)
-                } else {
-                    err.into()
-                };
+                return i64::from(if err == 0 { -ENOMEM } else { err });
             }
             p
         } else if bpftime_is_array_map(fd) != 0 {
@@ -161,7 +144,8 @@ pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     let [a, b, c, d, e, f] = args;
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
-        if utils::bpftime_redirect(b as Name, n == OPENAT && writable(c as i32), &mut path) {
+        let write = n == OPENAT && utils::writable(c as i32);
+        if utils::redirect_at(AT_FDCWD as i32, b as Name, write, &mut path).is_some() {
             return original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]);
         }
     }
