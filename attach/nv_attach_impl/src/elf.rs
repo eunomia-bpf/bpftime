@@ -4,7 +4,6 @@ use std::ffi::{c_char, CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::ptr;
 
 fn word(b: &[u8], off: usize, width: usize) -> usize {
     b[off..off + width]
@@ -160,7 +159,7 @@ impl<F: Read + Seek> Elf<F> {
     }
 }
 
-fn fatbin_size(mut data: &[u8]) -> usize {
+pub fn fatbin_size(mut data: &[u8]) -> usize {
     let mut total = 0;
     while data.len() >= 16 && word(data, 0, 4) == 0xba55ed50 {
         let header = word(data, 6, 2);
@@ -176,7 +175,7 @@ fn fatbin_size(mut data: &[u8]) -> usize {
     total
 }
 
-// Temporary Wave 2 bridge. Only inspect addresses in readable PT_LOAD extents
+// Only inspect addresses in readable PT_LOAD extents
 // supplied by the loader, including relocated pointers in wrapper sections.
 #[repr(C)]
 struct Range {
@@ -196,28 +195,119 @@ fn available(ranges: &[Range], addr: usize) -> usize {
 unsafe fn module(path: *const c_char) -> Option<Elf<File>> {
     Elf::open(File::open(OsStr::from_bytes(CStr::from_ptr(path).to_bytes())).ok()?)
 }
-#[no_mangle]
-unsafe extern "C" fn nv_fatbins(
-    path: *const c_char,
+#[repr(C)]
+struct Phdr {
+    kind: u32,
+    flags: u32,
+    offset: usize,
+    vaddr: usize,
+    paddr: usize,
+    filesz: usize,
+    memsz: usize,
+    align: usize,
+}
+#[repr(C)]
+struct Module {
     base: usize,
-    ranges: *const Range,
-    count: usize,
-    ctx: *mut (),
-    emit: unsafe extern "C" fn(*mut (), *const u8, usize),
-) {
-    let Some(mut elf) = module(path) else { return };
-    if count == 0 {
-        return;
+    path: *const c_char,
+    headers: *const Phdr,
+    count: u16,
+}
+#[repr(C)]
+#[derive(Default)]
+struct DlInfo {
+    file: *const c_char,
+    base: usize,
+    name: *const c_char,
+    addr: usize,
+}
+extern "C" {
+    fn dl_iterate_phdr(
+        cb: unsafe extern "C" fn(&Module, usize, *mut ()) -> i32,
+        data: *mut (),
+    ) -> i32;
+    fn dladdr(addr: usize, info: *mut DlInfo) -> i32;
+}
+#[derive(Default)]
+pub struct Images {
+    pub bins: Vec<Vec<u8>>,
+    symbols: Symbols,
+}
+impl Images {
+    pub unsafe fn scan() -> Self {
+        let mut images = Self::default();
+        dl_iterate_phdr(collect, (&raw mut images).cast());
+        images.symbols.sort_unstable_by_key(|s| s.start);
+        images
     }
-    let ranges = std::slice::from_raw_parts(ranges, count);
-    let send = |addr: usize, size: usize| {
+    // Copy loader-owned storage before taking the runtime lock.
+    pub unsafe fn dynamic_symbol(addr: usize) -> Option<CString> {
+        let mut info = DlInfo::default();
+        if addr != 0
+            && dladdr(addr, &mut info) != 0
+            && info.addr == addr
+            && !info.name.is_null()
+            && *info.name != 0
+        {
+            Some(CStr::from_ptr(info.name).to_owned())
+        } else {
+            None
+        }
+    }
+    pub fn resolve<'a>(
+        &'a self,
+        addr: usize,
+        symbol: Option<&'a CStr>,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let name = symbol.or_else(|| lookup(&self.symbols, addr))?.to_bytes();
+        let Some(stub) = name.strip_prefix(b"__device_stub__") else {
+            return Some(name.into());
+        };
+        Some(if stub.is_empty() || stub.starts_with(b"_") {
+            stub.into()
+        } else {
+            [b"_".as_slice(), stub].concat().into()
+        })
+    }
+}
+// Copy the live images before the loader releases their mappings. Never run
+// transformation passes or call the driver under the loader lock.
+unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
+    let images = &mut *data.cast::<Images>();
+    let path = if m.path.is_null() || *m.path == 0 {
+        c"/proc/self/exe".as_ptr()
+    } else {
+        m.path
+    };
+    let Some(mut elf) = module(path) else {
+        return 0;
+    };
+    elf.symbols(m.base, &mut images.symbols);
+    if m.count == 0 {
+        return 0;
+    }
+    let ranges: Vec<_> = std::slice::from_raw_parts(m.headers, m.count as usize)
+        .iter()
+        .filter(|h| h.kind == 1 && h.flags & 4 != 0)
+        .filter_map(|h| {
+            Some(Range {
+                addr: m.base.checked_add(h.vaddr)?,
+                size: h.filesz,
+            })
+        })
+        .collect();
+    let ranges = &ranges[..];
+    let base = m.base;
+    let mut send = |addr: usize, size: usize| {
         if size < 16 {
             return;
         }
         let ptr = addr as *const u8;
         let n = fatbin_size(std::slice::from_raw_parts(ptr, size.min(512 << 20)));
         if n > 0 {
-            emit(ctx, ptr, n)
+            images
+                .bins
+                .push(std::slice::from_raw_parts(ptr, n).to_vec())
         }
     };
     elf.fatbins(|offset, len, wrappers| {
@@ -240,30 +330,8 @@ unsafe extern "C" fn nv_fatbins(
             }
         }
     });
+    0
 }
-#[no_mangle]
-extern "C" fn nv_symbols_new() -> *mut Symbols {
-    Box::into_raw(Box::default())
-}
-#[no_mangle]
-unsafe extern "C" fn nv_symbols_free(p: *mut Symbols) {
-    drop(Box::from_raw(p))
-}
-#[no_mangle]
-unsafe extern "C" fn nv_symbols_add(p: &mut Symbols, path: *const c_char, base: usize) {
-    if let Some(mut elf) = module(path) {
-        elf.symbols(base, p)
-    }
-}
-#[no_mangle]
-extern "C" fn nv_symbols_sort(p: &mut Symbols) {
-    p.sort_unstable_by_key(|s| s.start)
-}
-#[no_mangle]
-extern "C" fn nv_symbol(p: &Symbols, addr: usize) -> *const c_char {
-    lookup(p, addr).map_or(ptr::null(), CStr::as_ptr)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

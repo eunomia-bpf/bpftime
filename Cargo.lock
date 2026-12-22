@@ -7,6 +7,10 @@ name = "bpftime"
 version = "1.0.0"
 
 [[package]]
+name = "bpftime-nv-attach-impl"
+version = "0.1.0"
+
+[[package]]
 name = "bpftime-object"
 version = "0.1.0"
 
@@ -49,10 +53,6 @@ dependencies = [
 
 [[package]]
 name = "bpftime_kernel_user_map"
-version = "0.1.0"
-
-[[package]]
-name = "bpftime_nv_attach_rs"
 version = "0.1.0"
 
 [[package]]

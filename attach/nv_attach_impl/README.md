@@ -41,7 +41,6 @@ The CUDA attachment implementation works through several mechanisms:
 - LLVM for eBPF compilation
 - C++20 compatible compiler
 - CMake 3.10+
-- spdlog
 
 ### Build Steps
 
