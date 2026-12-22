@@ -6,7 +6,6 @@ default-members = [
     "tools/bpftimetool",
     "runtime",
     "attach/text_segment_transformer",
-    "attach/simple_attach_impl",
     "attach/trap_uprobe_attach_impl",
 ]
 resolver = "2"
@@ -28,7 +27,6 @@ members = [
     "attach/text_segment_transformer",
     "attach/kernel_user_map_impl",
     "attach/perf_event_attach_impl",
-    "attach/simple_attach_impl",
     "attach/nv_attach_impl",
 ]
 # Cargo resolves optional path dependencies even when their feature is off.

@@ -93,7 +93,7 @@ Use `runtime/include` and `target/release/include` with
 ### Build on macOS (Apple Silicon)
 
 With the command line developer tools installed, build the portable components
-and run the example with `cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple --features std`
+and run the example with `cargo build --release --locked --offline -p bpftime_runtime --features std`
 and `make -C example/runtime_library test`.
 
 ### Server-side AOT

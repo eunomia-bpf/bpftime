@@ -19,7 +19,7 @@ From the repository root, on Linux:
 
 ```sh
 git submodule update --init third_party/ubpf
-cargo build --locked --offline --release -p bpftime_runtime -p bpftime_simple --features std
+cargo build --locked --offline --release -p bpftime_runtime --features std
 make -C example/runtime_library test
 ./example/runtime_library/runtime_library
 ```
@@ -36,10 +36,9 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 ## Libraries and dependencies
 
-The example links `bpftime_runtime` and `bpftime_simple`. The runtime
-brings in `bpftime_vm`, which references the uBPF library directly. A manual
-link still needs the separate simple attach implementation and the platform
-libraries.
+The example links `bpftime_runtime` and the platform libraries. The runtime
+brings in `bpftime_vm`, which references the uBPF library directly.
+The single-callback helper is header-only (`simple_attach.h`).
 
 Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.
