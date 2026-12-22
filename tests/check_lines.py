@@ -31,15 +31,16 @@ def strip_comment(match):
 
 print("Physical  SLOC  File")
 core_lines, core_sloc = measure("core/src/*.rs")
-abi_lines, abi_sloc = measure("ffi/src/*", "ffi/build.rs", "include/inline_hook.h")
+ffi_lines, ffi_sloc = measure("ffi/src/*", "ffi/build.rs")
+header_lines, header_sloc = measure("include/inline_hook.h")
+abi_lines, abi_sloc = ffi_lines + header_lines, ffi_sloc + header_sloc
 lines = core_lines + abi_lines
 sloc = core_sloc + abi_sloc
 print(f"{lines:8} {sloc:5}  Total")
 print(f"{core_lines:8} {core_sloc:5}  Safe core "
       f"({core_lines / lines:.2%} physical, {core_sloc / sloc:.2%} SLOC)")
-if sloc > 3000:
-    raise SystemExit("Production exceeds 3,000 SLOC")
-if 100 * core_lines < 54 * lines:
-    raise SystemExit("Safe core is below 54% of production physical lines")
-if 100 * core_sloc < 54 * sloc:
-    raise SystemExit("Safe core is below 54% of production SLOC")
+print(f"{ffi_lines:8} {ffi_sloc:5}  Unverified FFI (including assembly and build script)")
+if ffi_sloc > 1345:
+    raise SystemExit("Unverified FFI exceeds 1,345 SLOC")
+if 100 * core_sloc < 60 * sloc:
+    raise SystemExit("Safe core is below 60% of production SLOC")

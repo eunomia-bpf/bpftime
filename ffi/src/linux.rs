@@ -1,5 +1,5 @@
 use super::{errno, layout, Result, ARM};
-use crate::engine::maps;
+use crate::engine::{abi, maps};
 use core::{arch::asm, ffi::CStr};
 
 pub unsafe fn syscall(n: usize, a: [usize; 6]) -> isize {
@@ -33,18 +33,14 @@ pub unsafe fn syscall(n: usize, a: [usize; 6]) -> isize {
     r
 }
 
-#[cfg(target_arch = "x86_64")]
-pub const NR: [usize; 6] = [9, 10, 11, 257, 0, 3];
-
-#[cfg(target_arch = "aarch64")]
-pub const NR: [usize; 6] = [222, 226, 215, 56, 63, 57];
+const NR: [usize; 6] = if ARM { abi::ARM_NR } else { abi::INTEL_NR };
 
 pub unsafe fn map(addr: usize, size: usize, fixed: bool) -> Result<usize> {
-    let flags = 0x22 | if fixed { 0x100000 } else { 0 };
-    let r = syscall(NR[0], [addr, size, 3, flags, usize::MAX, 0]);
+    let flags = abi::map_flags(fixed);
+    let r = syscall(NR[0], [addr, size, abi::RW, flags, usize::MAX, 0]);
     ensure!(r >= 0, r as i32);
     // Older kernels may ignore MAP_FIXED_NOREPLACE and honor only the hint.
-    if fixed && r as usize != addr {
+    if !abi::accepted_address(r as usize, addr, fixed) {
         unmap(r as usize, size);
         return Err(-12);
     }
@@ -61,7 +57,7 @@ pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
 
 unsafe fn read_proc(path: &CStr, buf: *mut u8, len: usize, all: bool) -> Result<usize> {
     let name = path.as_ptr() as usize;
-    let fd = syscall(NR[3], [(-100isize) as usize, name, 0x80000, 0, 0, 0]);
+    let fd = syscall(NR[3], abi::open_args(name));
     ensure!(fd >= 0, fd as i32);
     if fd < 3 {
         syscall(NR[5], [fd as usize, 0, 0, 0, 0, 0]);
@@ -70,37 +66,35 @@ unsafe fn read_proc(path: &CStr, buf: *mut u8, len: usize, all: bool) -> Result<
     let fd = fd as usize;
     let mut n = 0;
     let result = loop {
-        if n >= len {
-            break Err(-28);
-        }
         let r = syscall(NR[4], [fd, buf.add(n) as usize, len - n, 0, 0, 0]);
-        if r < 0 {
-            break Err(r as i32);
-        }
-        n += r as usize;
-        if r == 0 || !all {
-            break Ok(n);
+        match abi::read_step(n, len, r, all) {
+            abi::Read::Done(end) => break Ok(end),
+            abi::Read::Failed(e) => break Err(e),
+            abi::Read::More => n += r as usize,
         }
     };
     syscall(NR[5], [fd, 0, 0, 0, 0, 0]);
     result
 }
 
-unsafe fn maps(buf: &mut [u8]) -> Result<&[u8]> {
-    let n = read_proc(c"/proc/self/maps", buf.as_mut_ptr(), buf.len(), true)?;
-    buf.get(..n).ok_or(-28)
+unsafe fn with_maps<T>(read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    const SIZE: usize = 1024 * 1024;
+    let at = map(0, SIZE, false)?;
+    let result = read_proc(c"/proc/self/maps", at as *mut u8, SIZE, true)
+        .and_then(|n| read(core::slice::from_raw_parts(at as *const u8, n)));
+    unmap(at, SIZE);
+    result
 }
 
 pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
-    let mut buf = [0u8; 65536];
-    maps::lookup(maps(&mut buf)?, addr, len).map_err(|_| -95)
+    with_maps(|lines| maps::lookup(lines, addr, len).map_err(|_| -95))
 }
 
 pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
-    let mut buf = [0u8; 65536];
-    let lines = maps(&mut buf)?;
-    ensure!(maps::lookup(lines, target, len) == Ok(5), -95);
-    Ok(maps::candidates(lines, target, page, ARM))
+    with_maps(|lines| {
+        ensure!(maps::lookup(lines, target, len) == Ok(5), -95);
+        Ok(maps::candidates(lines, target, page, ARM))
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -113,8 +107,7 @@ pub unsafe fn flush(_start: usize, _end: usize) {
 pub unsafe fn flush(start: usize, end: usize) {
     let ctr: usize;
     asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
-    let dline = 4 << ((ctr >> 16) & 15);
-    let iline = 4 << (ctr & 15);
+    let (dline, iline) = abi::cache_lines(ctr);
     let mut p = start & !(dline - 1);
     while p < end {
         asm!("dc cvau, {}", in(reg) p, options(nostack));

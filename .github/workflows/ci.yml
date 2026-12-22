@@ -7,6 +7,16 @@ env:
   RUSTUP_TOOLCHAIN: 1.98.1
 
 jobs:
+  lang-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libunwind8 golang-go openjdk-21-jdk-headless nodejs libnode-dev python3
+      - run: ./tests/langs/run_all.sh
+
   miri:
     runs-on: ubuntu-24.04
     steps:
@@ -20,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy --target x86_64-apple-darwin
       - run: python3 tests/check_asm_proof_sync.py x86_64
       - name: Reject rustfmt configuration files and skip attributes
         run: ./tests/check_format.sh
@@ -46,13 +56,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu
-      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu,aarch64-apple-darwin
+      - run: sudo apt-get update && sudo apt-get install -y g++-aarch64-linux-gnu qemu-user
       - run: python3 tests/check_asm_proof_sync.py aarch64
       - run: cargo test --workspace --target aarch64-unknown-linux-gnu
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu
       - run: ./tests/run.sh aarch64
+      - run: ./tests/langs/run_all.sh aarch64
       - run: ./tests/artifacts.sh aarch64
       - run: ./tests/check_abi.sh aarch64
       - run: ./tests/repro.sh aarch64
@@ -69,6 +80,8 @@ jobs:
           test "$(uname -m)" = arm64
           rustup toolchain install 1.98.1 --profile minimal --component llvm-tools-preview --target x86_64-apple-darwin
           rustc -Vv
+      - run: python3 tests/check_asm_proof_sync.py x86_64
+      - run: python3 tests/check_asm_proof_sync.py aarch64
       - run: cargo build --locked --release -p inline-hook
       - run: cargo test --locked --workspace
       - run: ./tests/macos.sh arm64 target/release

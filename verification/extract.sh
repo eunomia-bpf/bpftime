@@ -9,3 +9,5 @@ cargo hax into --output-dir ../verification lean --aeneas-args="-sequential" --c
 --exclude 'crate::x86::{impl core::fmt::Debug for _}' \
 --exclude 'crate::lifecycle::{impl core::fmt::Debug for _}' \
 --exclude crate::return_stack::reserve --exclude crate::return_stack::release"
+# Normalize line endings from the pretty printer before comparing the snapshot.
+sed -i 's/[[:blank:]]*$//' ../verification/InlineHookCore/Extraction/Funs.lean

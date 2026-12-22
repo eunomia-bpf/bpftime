@@ -1,45 +1,23 @@
 //! Cold-plane loaded-image enumeration and callback GOT installation.
 use super::*;
 use core::ffi::CStr;
-use engine::elf::{self, Image, Phdr, Segment};
-
-#[repr(C)]
-struct Link {
-    base: usize,
-    name: *const c_char,
-    dynamic: *const c_void,
-    next: *const Link,
-    prev: *const Link,
-}
-
-#[repr(C)]
-struct Debug {
-    version: i32,
-    map: *const Link,
-    breakpoint: usize,
-    state: i32,
-}
+use engine::elf::{self, Debug, Image, Link, Phdr, Segment};
+use engine::got::*;
 
 unsafe extern "C" {
     static _r_debug: Debug;
 }
 
 unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
-    let mut segments = [Segment {
-        address: 0,
-        bytes: &[],
-    }; 32];
-    let mut count = 0;
+    let mut segments = [elf::EMPTY_SEGMENT; PHDR_LIMIT];
     let mut dynamic = &[][..];
-    for p in headers {
+    for (p, s) in headers.iter().zip(&mut segments) {
         let address = p.address(base)?;
         if p.metadata() {
-            let s = segments.get_mut(count)?;
             *s = Segment {
                 address: address as u64,
                 bytes: from_raw_parts(address as *const u8, p.memsz as usize),
             };
-            count += 1;
         }
         if p.kind == 2 {
             dynamic = from_raw_parts(address as *const u8, p.memsz as usize);
@@ -51,10 +29,7 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
         segments,
     };
     let slot = image.find(dynamic, symbol).ok()?;
-    headers
-        .iter()
-        .any(|p| p.readable_slot(base, slot))
-        .then_some(slot as usize)
+    elf::loaded_slot(headers, base, slot)
 }
 
 pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot) -> i32 {
@@ -64,13 +39,18 @@ pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot)
     if ptr::read_volatile(&_r_debug.state) != 0 {
         return -16;
     }
-    let mut link = _r_debug.map;
-    for _ in 0..1024 {
+    let mut link = _r_debug.map as *const Link;
+    for _ in 0..WALK_LIMIT {
         let Some(image) = link.as_ref() else { break };
-        if image.base != 0 && CStr::from_ptr(image.name).to_bytes() == module {
-            let h = from_raw_parts(image.base as *const u8, 64);
+        link = image.next as *const Link;
+        if image.name == 0 {
+            continue;
+        }
+        let path = CStr::from_ptr(image.name as *const _);
+        if module_matches(image.base, path.to_bytes(), module) {
+            let h = from_raw_parts(image.base as *const u8, HEADER_SIZE);
             if let Ok((offset, count)) = elf::headers(h) {
-                let Some(at) = image.base.checked_add(offset) else {
+                let Some(at) = header_address(image.base, offset, count) else {
                     return -34;
                 };
                 let headers = from_raw_parts(at as *const Phdr, count as usize);
@@ -80,7 +60,6 @@ pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot)
                 }
             }
         }
-        link = image.next;
     }
     -95
 }

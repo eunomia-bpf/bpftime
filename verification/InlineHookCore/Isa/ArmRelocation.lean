@@ -679,3 +679,18 @@ theorem arm_relocated_fetch (w z : U32) (p dst : U64) (s : AArch64.State)
     simp only [aarch64.target,lift,bind_ok,na,ite_false,none,core.option.Option.map]
   have same := ((arm_relocation _ _ _ _ h).2.2 noTarget).2
   exact ⟨same,by rw [same]⟩
+
+-- Every UDF immediate has a zero high half. No PC-relative class can
+-- consume it before the copy-path rejection.
+theorem reject_udf (w : U32) (pc dst : U64) (udf : w &&& 4294901760#u32 = 0#u32)
+    (aligned : pc &&& 3#u64 = 0#u64) (dest : dst &&& 3#u64 = 0#u64) :
+    aarch64.relocate w pc dst = ok (.Err .Unsupported) := by
+  have zero (m : U32) (incl : (0xffff0000 : BitVec 32) &&& m.bv = m.bv) :
+      w &&& m = 0#u32 := by
+    apply UScalar.eq_of_val_eq
+    exact (congrArg BitVec.toNat (submask 0 w.bv 0xffff0000 m.bv (congrArg UScalar.bv udf) incl)).trans
+      (by simp)
+  simp [aarch64.relocate,aarch64.target,aarch64.class,lift,core.option.Option.map,
+    aligned,dest,udf,zero 520093696#u32 (by decide),zero 2080374784#u32 (by decide),
+    zero 4278190080#u32 (by decide),zero 2113929216#u32 (by decide),
+    zero 989855744#u32 (by decide),zero 1056964608#u32 (by decide)]

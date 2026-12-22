@@ -46,6 +46,42 @@ def aarch64.target.closure := Std.U64 × Std.U32
 @[reducible]
 def aarch64.validate.closure := Unit
 
+/-- [inline_hook_core::abi::Context]
+    Source: 'core/src/abi.rs', lines 88:0-97:1
+    Visibility: public -/
+structure abi.Context where
+  args : Array Std.U64 8#usize
+  retval : Std.U64
+  sp : Std.U64
+  ip : Std.U64
+  flags : Std.U64
+  override_value : Std.U64
+  overridden : Std.U64
+  gpr : Array Std.U64 32#usize
+
+/-- [inline_hook_core::abi::Transfer]
+    Source: 'core/src/abi.rs', lines 173:0-176:1
+    Visibility: public -/
+structure abi.Transfer where
+  dest : Std.Usize
+  carrier : Std.U64
+
+/-- [inline_hook_core::abi::Registers]
+    Source: 'core/src/abi.rs', lines 179:0-182:1
+    Visibility: public -/
+structure abi.Registers where
+  x : Array Std.U64 31#usize
+  flags : Std.U64
+
+/-- [inline_hook_core::abi::Read]
+    Source: 'core/src/abi.rs', lines 186:0-190:1
+    Visibility: public -/
+@[discriminant isize]
+inductive abi.Read where
+| More : abi.Read
+| Done : Std.Usize → abi.Read
+| Failed : Std.I32 → abi.Read
+
 /-- [inline_hook_core::elf::Segment]
     Source: 'core/src/elf.rs', lines 5:0-8:1
     Visibility: public -/
@@ -99,6 +135,34 @@ structure elf.Phdr where
   memsz : Std.U64
   align : Std.U64
 
+/-- [inline_hook_core::elf::Link]
+    Source: 'core/src/elf.rs', lines 221:0-227:1
+    Visibility: public -/
+structure elf.Link where
+  base : Std.Usize
+  «name» : Std.Usize
+  dynamic : Std.Usize
+  next : Std.Usize
+  prev : Std.Usize
+
+/-- [inline_hook_core::elf::Debug]
+    Source: 'core/src/elf.rs', lines 230:0-235:1
+    Visibility: public -/
+structure elf.Debug where
+  version : Std.I32
+  map : Std.Usize
+  breakpoint : Std.Usize
+  state : Std.I32
+
+/-- [inline_hook_core::got::SlotAction]
+    Source: 'core/src/got.rs', lines 78:0-82:1
+    Visibility: public -/
+@[discriminant isize]
+inductive got.SlotAction where
+| Reject : got.SlotAction
+| RestoreOnly : got.SlotAction
+| Exchange : got.SlotAction
+
 /-- [inline_hook_core::x86::Relative]
     Source: 'core/src/x86.rs', lines 14:0-20:1
     Visibility: public -/
@@ -150,6 +214,17 @@ inductive lifecycle.Event where
 | Enable : lifecycle.Event
 | Reclaim : Bool → Std.Usize → lifecycle.Event
 
+/-- [inline_hook_core::lifecycle::Plan]
+    Source: 'core/src/lifecycle.rs', lines 55:0-62:1
+    Visibility: public -/
+structure lifecycle.Plan where
+  live : Bool
+  hotpatch : Bool
+  mode : Std.U64
+  start : Std.Usize
+  window : Std.Usize
+  continuation : Std.Usize
+
 /-- [inline_hook_core::patch::Patch]
     Source: 'core/src/patch.rs', lines 6:0-14:1
     Visibility: public -/
@@ -192,6 +267,33 @@ def patch.emit_word.closure := Slice Std.U8
 @[reducible]
 def patch.emit_word.closure.closure := Unit
 
+/-- [inline_hook_core::patch::Page]
+    Source: 'core/src/patch.rs', lines 235:0-243:1
+    Visibility: public -/
+structure patch.Page where
+  base : Std.Usize
+  site : Std.U64
+  target : Std.Usize
+  entry : Std.U64
+  machine : Std.U16
+  got : Bool
+  plan : lifecycle.Plan
+
+/-- [inline_hook_core::patch::synthesize::{closure#2}]
+    Source: 'core/src/patch.rs', lines 296:29-296:47 -/
+@[reducible]
+def patch.synthesize.closure_2 := Unit
+
+/-- [inline_hook_core::patch::synthesize::{closure#1}]
+    Source: 'core/src/patch.rs', lines 291:29-291:47 -/
+@[reducible]
+def patch.synthesize.closure_1 := Unit
+
+/-- [inline_hook_core::patch::synthesize::{closure}]
+    Source: 'core/src/patch.rs', lines 286:29-286:47 -/
+@[reducible]
+def patch.synthesize.closure := Unit
+
 /-- [inline_hook_core::registry::Entry]
     Source: 'core/src/registry.rs', lines 6:0-11:1
     Visibility: public -/
@@ -207,5 +309,33 @@ structure registry.Entry where
 structure registry.Registry where
   slots : Array registry.Entry 64#usize
   epoch : Std.Usize
+
+/-- [inline_hook_core::return_stack::Action]
+    Source: 'core/src/return_stack.rs', lines 42:0-46:1
+    Visibility: public -/
+@[discriminant isize]
+inductive return_stack.Action where
+| Keep : return_stack.Action
+| Prune : return_stack.Action
+| Return : return_stack.Action
+
+/-- [inline_hook_core::return_stack::Frames]
+    Source: 'core/src/return_stack.rs', lines 62:0-68:1
+    Visibility: public -/
+structure return_stack.Frames where
+  returns : Array Std.Usize 64#usize
+  indices : Array Std.U8 64#usize
+  saving : Std.U8
+  previous : Array Std.Usize 64#usize
+  stack : Array Std.Usize 64#usize
+
+/-- [inline_hook_core::return_stack::Record]
+    Source: 'core/src/return_stack.rs', lines 70:0-75:1
+    Visibility: public -/
+structure return_stack.Record where
+  site : Std.U8
+  sp : Std.Usize
+  pc : Std.Usize
+  carrier : Std.Usize
 
 end inline_hook_core

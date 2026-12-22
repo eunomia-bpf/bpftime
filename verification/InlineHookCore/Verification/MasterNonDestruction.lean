@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.Boundary
 import InlineHookCore.Verification.WeakMemory
 import InlineHookCore.Verification.Registry
 import InlineHookCore.Verification.Pages
@@ -78,8 +79,8 @@ theorem wx (m data : Memory) (ops : List Action) :
   have w : p.w = false := safe _ (by simp) x
   exact ⟨w,by simp [change,w]⟩
 
-def allowed (shadow : Bool) (cb : Retention.Callback) := !shadow || cb.isNone
-theorem shadow_stack (cb : Nat) : allowed true (some cb) = false := rfl
+theorem shadow_stack : type_of% inline_hook_core.shadow_status :=
+  inline_hook_core.shadow_status
 end Installation
 
 namespace inline_hook_core

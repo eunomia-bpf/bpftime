@@ -50,3 +50,53 @@ pub fn matches(strings: &[u8], offset: usize, name: &[u8]) -> Result<bool> {
     let bytes = crate::window(strings, offset, end - offset)?;
     Ok(bytes == name)
 }
+
+pub const WALK_LIMIT: usize = 1024;
+pub const PHDR_LIMIT: usize = 32;
+pub const HEADER_SIZE: usize = 64;
+pub const DARWIN_FIND: i32 = -95;
+
+pub fn module_matches(base: usize, name: &[u8], requested: &[u8]) -> bool {
+    base != 0 && name == requested
+}
+
+pub fn valid_slot(addr: usize) -> bool {
+    addr != 0 && addr & 7 == 0
+}
+
+pub fn header_address(base: usize, offset: usize, count: u16) -> Option<usize> {
+    if count == 0 || count > 32 || offset < HEADER_SIZE || offset & 7 != 0 {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    at.checked_add(count as usize * 56)?;
+    Some(at)
+}
+
+/// A restore may be retried after the original pointer was already written.
+/// Reapply RELRO even when the failed operation left the page writable.
+pub enum SlotAction {
+    Reject,
+    RestoreOnly,
+    Exchange,
+}
+
+pub fn slot_action(current: usize, expected: usize, replacement: usize, retry: bool) -> SlotAction {
+    if current == expected {
+        SlotAction::Exchange
+    } else if retry && current == replacement {
+        SlotAction::RestoreOnly
+    } else {
+        SlotAction::Reject
+    }
+}
+
+pub fn exchange_result(written: bool, protection: i32) -> core::result::Result<i32, i32> {
+    if written {
+        Ok(protection)
+    } else if protection < 0 {
+        Err(protection)
+    } else {
+        Err(-17)
+    }
+}

@@ -4,6 +4,11 @@ open Isa
 namespace Intel
 open X86_64 PublicX86
 
+-- XCHG EAX,ECX is outside the common instruction subset.
+theorem exchange_excluded (b : Bytes) (head : b 0 = 0x91) :
+    decode b = (0,.invalid) := by
+  simp [decode,head]
+
 -- The instruction length and operands are supplied by the local decoder.
 -- Public targets must pass the upstream 48-bit canonicality check.
 def Agrees (op : Op) (inst : Instr) (s : Cpu) (next : Addr) :=

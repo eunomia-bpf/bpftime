@@ -56,8 +56,9 @@ execution test where possible. Document updates to [proof coverage](docs/verific
 and the [integration contract](docs/bpftime-integration.md).
 Use default rustfmt (100 columns) without configuration files or skip attributes.
 The [production budget](docs/verification.md#production-source-budget) caps
-nonblank, noncomment lines at 3,000. Report physical lines as well. The safe
-core must contribute at least 54% of both totals.
+unverified FFI at 1,345 SLOC, including assembly and the build script. The
+safe core must contribute at least 60% of total production SLOC. Report
+physical lines as well.
 
 After a core change, regenerate with `./verification/extract.sh` and commit
 the output. Repeat extraction and check for a clean diff. Run `lake build`

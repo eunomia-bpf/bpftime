@@ -53,7 +53,7 @@ pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {
     }
     let Some(t) = target(i, pc) else {
         // Exclusive accesses may depend on nearby instructions and the exclusive monitor.
-        if i & 0x3f000000 == 0x08000000 {
+        if i & 0x3f000000 == 0x08000000 || i & 0xffff0000 == 0 {
             return Err(Error::Unsupported);
         }
         return Ok(i);
@@ -77,7 +77,7 @@ pub fn relocate(i: u32, pc: u64, dst: u64) -> Result<u32> {
 }
 
 pub fn validate(old: u32, new: u32, pc: u64, dst: u64) -> Result<()> {
-    if (pc | dst) & 3 != 0 || old & 0x3f000000 == 0x08000000 {
+    if (pc | dst) & 3 != 0 || old & 0x3f000000 == 0x08000000 || old & 0xffff0000 == 0 {
         return Err(Error::Validation);
     }
     let mask = if old & 0x1f000000 == 0x10000000 {

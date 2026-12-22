@@ -18,7 +18,7 @@ theorem nop_classes : x86.plain 144#u8 = ok true ∧ x86.extended 31#u8 = ok tru
   by
     refine ⟨?_,?_,?_,?_⟩
     · simp [x86.plain]
-      split <;> split <;> simp
+      repeat' first | contradiction | split | simp
     · simp [x86.extended]
     all_goals simp [patch.branch_class,lift]
 

@@ -43,3 +43,90 @@ pub fn decode(value: usize) -> Result<State> {
         _ => Err(Error::Invalid),
     }
 }
+
+pub const IH_QUIESCENT: u64 = 1;
+pub const IH_LIVE: u64 = 2;
+pub const IH_HOTPATCH: u64 = 4;
+pub const IH_FAST_ABI: u64 = 8;
+pub const IH_INT_ONLY: u64 = 16;
+
+/// Immutable decisions made before reserving any resources.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub live: bool,
+    pub hotpatch: bool,
+    pub mode: u64,
+    pub start: usize,
+    pub window: usize,
+    pub continuation: usize,
+}
+
+pub fn permitted(policy: u64, got: bool, arm: bool) -> bool {
+    match policy {
+        IH_QUIESCENT => !got,
+        IH_LIVE => true,
+        6 => !got && !arm,
+        _ => false,
+    }
+}
+
+pub fn plan(target: usize, flags: u64, got: bool, arm: bool) -> Result<Plan> {
+    let mode = crate::thunk::mode(flags)?;
+    if !permitted(flags & 7, got, arm) {
+        return Err(Error::Unsupported);
+    }
+    let hotpatch = flags & IH_HOTPATCH != 0;
+    let pad = if hotpatch { 5 } else { 0 };
+    let start = target.checked_sub(pad).ok_or(Error::Unsupported)?;
+    Ok(Plan {
+        hotpatch,
+        live: flags & IH_LIVE != 0,
+        start,
+        mode,
+        window: if got { 1 } else { 32 + pad },
+        continuation: if arm {
+            64
+        } else if mode == 0 {
+            116
+        } else {
+            128
+        },
+    })
+}
+
+/// A failed permission restore can follow a visible store. Keep ownership
+/// through the handle until a quiescent restore succeeds.
+pub fn published(written: bool, restored: bool) -> Option<State> {
+    if !written {
+        None
+    } else if restored {
+        Some(State::Enabled)
+    } else {
+        Some(State::Disabled)
+    }
+}
+
+pub fn toggle(
+    value: usize,
+    request: Option<Event>,
+    active: usize,
+) -> core::result::Result<State, i32> {
+    let event = match request {
+        Some(e) => e,
+        None => Event::Reclaim {
+            quiescent: true,
+            active,
+        },
+    };
+    let next = match decode(value) {
+        Ok(current) => transition(current, event),
+        Err(e) => Err(e),
+    };
+    match next {
+        Ok(state) => Ok(state),
+        Err(_) => match event {
+            Event::Reclaim { .. } => Err(-16),
+            _ => Err(-22),
+        },
+    }
+}

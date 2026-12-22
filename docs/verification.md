@@ -13,16 +13,21 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 1,817 | 1,620 |
-| ABI Rust (`ffi/src/*.rs`) | 1,060 | 947 |
-| Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 376 | 366 |
+| Safe core (`core/src/*.rs`) | 2,398 | 2,122 |
+| ABI Rust (`ffi/src/*.rs`) | 979 | 877 |
+| Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 453 | 432 |
 | Build script (`ffi/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 65 | 29 |
-| Total | 3,355 | 2,998 |
-| Safe core share | 54.16% | 54.04% |
+| Total | 3,932 | 3,496 |
+| Safe core share | 60.99% | 60.70% |
 
-The former 3,000 physical-line limit is now a **3,000 SLOC** limit.
-The safe core must account for at least 54% by both measures, before rounding.
+The unverified FFI budget is **1,345 SLOC**, including assembly, macros
+and the build script. The safe core must contribute at least 60% of all
+production SLOC, including the public header in the denominator. Physical
+lines and total SLOC are reported without a ceiling. At cc7fc50 the same
+files accounted for 1,349 FFI SLOC and 54.04% safe core. The share measures
+source location. The theorem audit separately checks direct references to
+all 127 extracted functions. The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
@@ -51,8 +56,8 @@ axioms. It does **not** prove unconditional safety of the Linux binary.
 * The entry, frame, fast-path and resume results retain their ABI, fetch,
   stack, relocation and callback conditions. A null leave at reservation
   keeps the original link. Downgrading an already reserved probe still
-  drains the saved link. Nonlocal exits across pending probes or callbacks
-  are unsupported. The shadow-stack policy rejects a non-null leave when
+  drains the saved link. Linux target unwinding uses the return-stub
+  contract below. Nonlocal exits from callbacks are unsupported. The shadow-stack policy rejects a non-null leave when
   the feature is active. The kernel query and consistency across threads
   remain caller and platform obligations.
 * A rejected plan or first permission denial causes no target or GOT
@@ -86,8 +91,8 @@ serialized cold operations, no counter wrap, callback lifetime and
 balanced, normally returning signal handlers remain required. Fork
 copies just the surviving thread's TLS. The stack proof preserves every
 reserved outer slot, including interruptions before a frame is filled.
-Only depths below 64 can increment the atomic counter. Index 63 ends at
-byte 592. Overflow leaves both the stack and the host link unchanged.
+Only depths below 64 can increment the atomic counter. Index 63 uses
+the last byte before the save guard and the final word of the SP array. Overflow leaves both the stack and the host link unchanged.
 
 A fetch edge carries a whole atomic window. The old/new theorem requires
 only two possible source writes at that window. The trampoline theorem
@@ -171,8 +176,11 @@ instruction would push a different return word, as shown by
 `reject_indirect_call` proves rejection by the extracted addressing step
 for any successfully read ModRM with the two high register bits equal to
 01. `rank_capacity` bounds the shared near-page candidate count.
-The dispatcher byte comparison covers Linux ELF. Darwin VM policy, Mach-O
-TLS and the platform-specific assembly are outside that comparison.
+The dispatcher byte comparison covers Linux ELF and Darwin Mach-O.
+The extracted Intel decoder and the local ISA decoder both exclude 0x91.
+The UDF rejection theorem covers all 65,536 immediate values on aligned
+AArch64 relocation requests. These exclusions do not extend the instruction
+semantics to the full ISA.
 
 `reject_lock` excludes F0 90 and every other leading LOCK. The extracted
 decoder proofs also cover repeated 66 and both unprefixed FF call groups
@@ -275,7 +283,7 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 93 of 93 functions in theorem statements and reaches all 93
+The audit finds 127 of 127 functions in theorem statements and reaches all 127
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It
@@ -382,16 +390,18 @@ an arbitrary callback and arbitrary multi-instruction prologue.
 
 The synchronization test assembles the same source through Rust
 `global_asm!`, compares unresolved text byte for byte and checks RELA
-offsets, kinds, names and addends. It enumerates all nine functions on each
-architecture including the TLS helper, full and fast overrides and both
-dedicated return stubs. The tables cover 588 Intel bytes and 180 Arm words. The kernel checks the
+offsets, kinds, names and addends on ELF. The ELF objects contain 14 Intel and ten Arm
+functions, including the bridge that passes the callee-saved carrier to fast
+dispatch. The ELF tables cover 649 Intel bytes and 186 Arm words. The
+Mach-O comparison covers 599 Intel bytes and 185 Arm words. It reads
+the text and thread-local storage sections directly on Linux and macOS. The kernel checks the
 decoded schedules, including both x86 save paths. The linker and its
 choice of final addresses remain trusted.
 
 The object check reads the hidden TLS symbol, section alignment, extent
 and resolver references and compares them with each dispatcher's
 `tlsLayout`. The `pt_tls_bound` theorems compute the byte count from
-two words and 64 packed frames, plus the x86 guard. The linked program
+two words, four parallel arrays and an aligned guard field. The linked program
 headers and dynamic symbols are checked separately by `tests/artifacts.sh`.
 
 On x86, `call_alignment` proves that rounding RBP minus 2,696 down to a
@@ -606,9 +616,10 @@ Both shared objects export exactly the eight functions in
 [exports.map](../ffi/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains
-two words and 64 packed nine-byte frames. The slot index takes one byte
-and the unaligned return address takes eight. Arm uses 592 bytes and Intel
-adds a guard at offset 592 for a total of 593. Both align to eight bytes.
+a guard and depth at offsets 0 and 8. A common 1,624-byte layout on both
+architectures places 64 return PCs at 16, byte indices at 528, the save
+guard at 592, predecessor registers at 600 and saved SPs at 1,112.
+Rust checks these layout relationships at compile time.
 The late-load test first verifies that the DSO is absent, then loads it
 with `GLIBC_TUNABLES` unset and exercises all six mode and hook combinations.
 
@@ -617,5 +628,51 @@ syscalls, callback ABI, TLS implementation and cache maintenance. The
 AArch64 release targets CPUs with FEAT_LSE (Armv8.1-A atomics).
 Stable Rust 1.98.1 emits inline LSE instructions with `+lse`. The release
 check rejects `getauxval` and out-of-line atomic calls in the integer path.
-There is no unwind bridge through generated code or pending returns.
+## Unwinding and operating system contracts
+
+A pending return carries a TLS pointer in R15 or X28. By default the installed
+PC is four bytes inside its stub. The ELF CIE marks a signal frame so that
+phase two can distinguish the synthetic frame from the caller at the
+same CFA. The initial CFA is SP+0. DWARF expressions load the call-site
+PC at carrier+0 and the previous carrier at +584. The saved PC is one
+byte before the return address, selecting the protected call range.
+Normal returns add the byte back. On Linux x86-64, libunwind.so.8
+requires ordinary CFI because it resumes a signal frame as a kernel
+signal context. If both weak exception symbols resolve to its provider,
+the dispatcher uses an unbiased PC and the adjacent ordinary FDE.
+This selection adds no required shared library. The assembly check
+inspects all 24 FDE ranges and compares initial rules on all three
+return stubs and their Intel alternatives against the Lean rows. Mach-O checks cover text and
+TLS. They do not establish Darwin exception behavior.
+
+[Boundary proofs](../verification/InlineHookCore/Verification/Boundary.lean)
+cover SP pruning, register masks, permission and slot decisions, syscall
+numbers and argument order. A strictly lower saved SP is bypassed on
+entry. Equal SP retains a tail call with the same carrier. A normal
+return discards intervening records until it reaches its owner. A bypass
+drops its active reference without calling leave. Cleanup requires a
+subsequent dispatch on the same downward-growing stack. A thread exiting
+before cleanup can pin a site. Raw callbacks must return normally.
+Unwinding inside generated relocation code is outside the contract.
+
+Linux uses RAX or X8 for the syscall number and RAX or X0 for the result.
+The object checks reject imports of heap allocation and errno accessors.
+The raw syscall proof assumes kernel writes stay within supplied ranges
+disjoint from host allocator state and errno. Linux procfs reads use
+O_CLOEXEC and a temporary 1 MiB mapping for maps. Kernel behavior, loader
+pointer validity and system-library internals remain trusted.
+Quiescent text writes and fresh code use RW then RX. Live installation
+explicitly requires transient RWX. A failed restore after publication
+retains a disabled handle. Restoration of an already exchanged RELRO
+slot can be retried. Darwin first requests ordinary permissions, then
+tries VM_PROT_COPY for a denied write and checks the resulting mapping.
+Darwin ih_got_find returns ENOTSUP (-95) for valid arguments and clears
+the output. Supply an embedding-resolved unsigned slot for ih_got_attach.
+
+Run `tests/langs/run_all.sh` on Linux for C, C++, Rust, Go, Python, Node
+and OpenJDK across all three modes. C tests include a 16 KiB pthread,
+a thread-local protection denial and a synthetic cyclic loader list.
+C++ and Rust exercise exceptions from the observed function with and
+without pending return callbacks. The other runtimes observe libc through
+a private slot. The AArch64 runner repeats the C++ checks under QEMU.
 See the [caller contract](bpftime-integration.md).

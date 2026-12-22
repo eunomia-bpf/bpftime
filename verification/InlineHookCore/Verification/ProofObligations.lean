@@ -119,6 +119,8 @@ theorem arm_validated (old new : U32) (pc dst : U64)
   rename_i ha
   split at h
   · simp at h
+  split at h
+  · simp at h
   obtain ⟨mask, hm, h⟩ := unbind h
   split at h
   · simp at h
@@ -409,6 +411,8 @@ theorem arm_relocation (old new : U32) (pc dst : U64)
   split at h
   · simp at h
   rename_i hn
+  split at h
+  · simp at h
   simp only [ok.injEq, core.result.Result.Ok.injEq] at h
   exact ⟨hn,h.symm⟩
 

@@ -80,4 +80,37 @@ theorem minimal_pages (pc n p start len : Usize)
     rw [Nat.div_lt_iff_lt_mul pos,Nat.succ_mul,Nat.div_mul_cancel hb]
     omega
 
+theorem hole_aligned (lo hi pc page addr : Usize) (arm : Bool)
+    (h : layout.hole lo hi pc page arm = ok (.Some addr)) :
+    page.val ∣ addr.val := by
+  simp only [layout.hole,lift,bind_ok] at h
+  obtain ⟨b,hb,h⟩ := unbind h
+  cases b
+  case false => simp at h
+  obtain ⟨m,hm,h⟩ := unbind h
+  have hsub := value Usize.sub_spec hm
+  have mask : m.val + 1 = 2 ^ page.val.log2 := by
+    rw [← page_power page hb]
+    scalar_tac
+  have aligned (x : Usize) : page.val ∣ (x &&& ~~~m).val := by
+    rw [page_floor x m _ mask,← page_power page hb]
+    exact dvd_mul_left _ _
+  obtain ⟨_,_,h⟩ := unbind h
+  obtain ⟨o,_,h⟩ := unbind h
+  cases o <;> simp [core.option.Option.Insts.CoreOpsTry_traitTryTOptionInfallible.branch,
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual] at h
+  obtain ⟨o,_,h⟩ := unbind h
+  cases o <;> simp [core.option.Option.Insts.CoreOpsTry_traitTryTOptionInfallible.branch,
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual] at h
+  split at h
+  · simp at h
+  obtain ⟨x,hx,h⟩ := unbind h
+  obtain ⟨y,hy,h⟩ := unbind h
+  obtain ⟨b,hr,h⟩ := unbind h
+  cases b <;> simp at h
+  subst addr
+  unfold layout.larger at hx
+  unfold layout.smaller at hy
+  split at hx <;> split at hy <;> simp only [ok.injEq] at hx hy <;> subst_vars <;> apply aligned
+
 end inline_hook_core

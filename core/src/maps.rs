@@ -48,9 +48,7 @@ pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], 
     let mut out = [0usize; 64];
     let (mut i, mut n, mut low) = (0, 0, 0);
     while let Some((a, z, _)) = region(b, &mut i) {
-        if let Some(v) = layout::hole(low, a, pc, page, arm) {
-            n = rank(&mut out, n, pc, v);
-        }
+        n = layout::candidate(&mut out, n, pc, page, arm, low, a);
         low = layout::larger(low, z);
     }
     (out, n)

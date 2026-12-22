@@ -56,7 +56,11 @@ until quiescence. The x86 shadow-stack check runs for every non-null update.
 
 Entry-only targets retain the caller's link and may exit nonlocally once
 dispatch has finished. Clearing leave cannot undo an existing return stub.
-Drain such invocations before permitting exceptions or nonlocal jumps.
+On Linux an observed function may unwind through a pending return stub.
+A skipped leave is discarded at the next suitable dispatch on that thread.
+Keep the site alive until this happens. The dispatcher uses R15 or X28 as a
+callee-saved carrier while the return is pending. Code that depends on an
+incoming private value in that register is outside the ABI contract.
 Entry, replace and the user pointer stay fixed. If several BPF links share a
 function, bpftime must implement their listener collection and its lifetime
 protocol. Do not mutate a vector that callbacks are traversing. Re-enable the
@@ -146,8 +150,8 @@ The backend has no PID cache or shared-memory owner to reset. It makes no
 PID query on a hit. Keep the host descriptor table stable during cold
 operations. A procfs open that obtains a descriptor below three closes it
 immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. Initial-exec TLS uses 593 bytes
-per x86 thread or 592 per arm64 thread. Late `dlopen` succeeds with glibc's
+or change threads/stacks from a callback. Initial-exec TLS uses 1,624 bytes
+per thread on both architectures. Late `dlopen` succeeds with glibc's
 default surplus in the integration tests. Other libraries can exhaust it.
 Full x86 dispatch uses up to 2,759 bytes below the saved register frame for
 alignment, destination and extended state. Budget additional stack space for
@@ -161,8 +165,7 @@ its handle if restoring RX fails. Never discard a non-null handle on an error.
 No error path prints or calls abort.
 
 Current limits: Linux x86_64 SysV and ordinary AAPCS64; integer/pointer override
-only; no SVE/SME or AMX callback ABI; no exception/longjmp unwinding through pending
-return probes; no automatic frame recovery after nonlocal returns; no arbitrary
+only. There is no SVE/SME or AMX callback ABI. Avoid arbitrary
 mid-function hooks, incoming branches into overwritten bytes, or call/pop PC
 materialization. x86 return hooks are rejected when kernel shadow-stack status
 is active. IBT landing pads are retained. Entry continuations restore SP after

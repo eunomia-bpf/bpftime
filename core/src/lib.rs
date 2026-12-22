@@ -52,6 +52,7 @@ pub fn write(b: &mut [u8], start: usize, v: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub mod abi;
 pub mod got;
 pub mod hotpatch;
 pub mod layout;

@@ -1,0 +1,47 @@
+extern "C" {
+#include "inline_hook.h"
+}
+#include <initializer_list>
+#include <cassert>
+#include <cstdio>
+
+static int destroyed, entries, leaves;
+struct Scope {
+    ~Scope() { ++destroyed; }
+};
+
+__attribute__((noipa, aligned(65536), section("probe"), patchable_function_entry(16, 0)))
+static int target(int n) {
+    Scope s;
+    if (n < -1) return target(n + 1) - 1;
+    if (n == -1) throw 42;
+    if (n) return target(n - 1) + 1;
+    return 7;
+}
+
+static void enter(ih_context *, void *) { ++entries; }
+static void leave(ih_context *, void *) { ++leaves; }
+
+int main() {
+    for (int mode : {0, 8, 16}) {
+        for (bool pending : {false, true}) {
+            ih_options opts{enter, pending ? leave : nullptr, nullptr, nullptr,
+                            IH_QUIESCENT | static_cast<unsigned>(mode)};
+            ih_site *site;
+            assert(!ih_attach((void *)target, &opts, &site));
+            entries = leaves = destroyed = 0;
+            for (int i = 0; i < 100; ++i) {
+                try {
+                    target(-3);
+                    assert(false);
+                } catch (int value) {
+                    assert(value == 42);
+                }
+                assert(target(2) == 9);
+            }
+            assert(entries == 600 && destroyed == 600 && leaves == (pending ? 300 : 0));
+            assert(!ih_detach(site) && !ih_reclaim_quiescent(site));
+            std::printf("C++ unwind mode %d pending %d passed\n", mode, pending);
+        }
+    }
+}

@@ -230,3 +230,73 @@ fn emit_word(new: u32, dst: u64, next: u64, body: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Entry, relocated body and dispatch targets for a single private page.
+pub struct Page {
+    pub base: usize,
+    pub site: u64,
+    pub target: usize,
+    pub entry: u64,
+    pub machine: u16,
+    pub got: bool,
+    pub plan: crate::lifecycle::Plan,
+}
+
+/// All slicing and emission happens before the mapping becomes executable.
+pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option<Patch>> {
+    let (a, b) = layout::slot(bytes.len(), 0)?;
+    let (c, d) = layout::slot(bytes.len(), 1)?;
+    let pc = page.base as u64;
+    let dest = if page.got {
+        page.target
+    } else {
+        page.base.checked_add(c).ok_or(Error::Range)?
+    } as u64;
+    let Some(front) = bytes.get_mut(a..b) else {
+        return Err(Error::Capacity);
+    };
+    if page.plan.mode == 0 {
+        entry(front, pc, page.site, page.entry, page.machine, dest)?;
+    } else {
+        let stub = thunk::fast(page.machine, pc, page.site, page.entry, dest)?;
+        write(front, 0, &stub)?;
+    }
+    let Some(body) = bytes.get_mut(c..d) else {
+        return Err(Error::Capacity);
+    };
+    if page.got {
+        if page.machine == 62 {
+            indirect(body, dest)?;
+        }
+        return Ok(None);
+    }
+    let patch = if page.machine == 62 {
+        let pad = if page.plan.hotpatch { 5 } else { 0 };
+        let before = window(source, 0, pad)?;
+        let input = window(source, pad, 32)?;
+        intel(input, before, page.target, page.plan.live, page.base, body)?
+    } else {
+        if page.target & 3 != 0 {
+            return Err(Error::Invalid);
+        }
+        let words = [
+            u32::from_le_bytes(
+                window(source, 0, 4)?
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ),
+            u32::from_le_bytes(
+                window(source, 4, 4)?
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ),
+            u32::from_le_bytes(
+                window(source, 8, 4)?
+                    .try_into()
+                    .map_err(|_| Error::Invalid)?,
+            ),
+        ];
+        arm64(words, page.target, page.plan.live, page.base, body)?
+    };
+    Ok(Some(patch))
+}

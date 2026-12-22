@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.Boundary
 import InlineHookCore.Verification.MasterNonDestruction
 import InlineHookCore.Verification.Loaded
 import InlineHookCore.Verification.Registry
@@ -59,5 +60,5 @@ run_cmd do
   let indirect := functions.toArray.filter fun n => !mentioned.contains n
   let missing := functions.toArray.filter fun n => !reachable.contains n
   logInfo m!"Audited {count} declarations. Extraction: {functions.size - indirect.size}/{functions.size} named in theorem statements, {functions.size - missing.size}/{functions.size} reachable. Missing: {missing}. No direct reference: {indirect}"
-  unless functions.size ≥ 82 && missing.isEmpty && indirect.isEmpty do
+  unless functions.size ≥ 127 && missing.isEmpty && indirect.isEmpty do
     throwError "Extracted function coverage decreased"

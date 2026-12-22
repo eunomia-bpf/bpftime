@@ -37,7 +37,7 @@ pub unsafe fn map(addr: usize, size: usize, exact: bool) -> Result<usize> {
     // MAP_PRIVATE | MAP_ANON, never replace a racing allocation.
     let p = mmap(addr, size, 3, 0x1002, -1, 0);
     ensure!(p != usize::MAX, -12);
-    if p == 0 || exact && addr != p {
+    if !abi::accepted_address(p, addr, exact) {
         unmap(p, size);
         return Err(-12);
     }
@@ -67,14 +67,11 @@ pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
 
 pub unsafe fn candidates(pc: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
     ensure!(perms(pc, len)? == 5, -95);
-    let range = if ARM { 1 << 27 } else { 1 << 31 };
+    let (mut low, end) = layout::search(pc, ARM);
     let (mut out, mut n) = ([0; 64], 0);
-    let mut low = pc.saturating_sub(range);
-    while low < pc.saturating_add(range) {
+    while low < end {
         let (high, next, _) = region(low)?;
-        if let Some(at) = layout::hole(low, high, pc, page, ARM) {
-            n = engine::maps::rank(&mut out, n, pc, at);
-        }
+        n = layout::candidate(&mut out, n, pc, page, ARM, low, high);
         ensure!(next > low, -95);
         low = next;
     }
@@ -82,14 +79,13 @@ pub unsafe fn candidates(pc: usize, len: usize, page: usize) -> Result<([usize; 
 }
 
 pub unsafe fn protect(addr: usize, size: usize, flags: usize) -> i32 {
-    const VM_PROT_COPY: i32 = 16;
-    let prot = flags as i32 | if flags & 2 != 0 { VM_PROT_COPY } else { 0 };
-    if mach_vm_protect(mach_task_self_, addr, size, 0, prot) != 0 {
+    let apply = |mask: usize| mach_vm_protect(mach_task_self_, addr, size, 0, mask as i32);
+    let fallback = abi::mach_protection(flags, true);
+    if apply(flags) != 0 && (fallback == flags || apply(fallback) != 0) {
         return -13;
     }
-    // A live store requires execute permission throughout.
-    if flags == 7 && perms(addr, size) != Ok(7) {
-        mach_vm_protect(mach_task_self_, addr, size, 0, 5);
+    if let Some(mask) = abi::revert(flags, perms(addr, size).unwrap_or(0)) {
+        apply(mask);
         return -13;
     }
     0

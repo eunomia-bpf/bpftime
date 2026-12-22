@@ -67,6 +67,24 @@ theorem reject_ff_call (s : Slice U8) (m : U8) (first : s.val[0]? = some 255#u8)
     core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,core.convert.From.Blanket.from]
 
+theorem reject_exchange (s : Slice U8) (first : s.val[0]? = some 145#u8) :
+    x86.decode s = ok (.Err .Unsupported) := by
+  have b := readByte s 0#usize 1#usize 145#u8 (by simp) (by simp) (by simpa)
+  have px : x86.prefixes s 0#usize = ok (.Ok (145#u8,false,false,false),1#usize) := by
+    unfold x86.prefixes x86.prefixes_loop loop
+    simp [x86.prefixes_loop.body,b,lift,core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch]
+    split <;> first | contradiction | simp
+  have ops : x86.operands 145#u8 0#u8 4#usize false false false false =
+      ok (.Err .Unsupported) := by
+    delta x86.operands
+    simp
+    repeat' first | contradiction | split | simp [x86.plain]
+  simp [x86.decode,px,core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch]
+  split <;> try contradiction
+  simp [ops,core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+    core.convert.From.Blanket.from]
+
 def nopInst : x86.Instruction := ⟨1#usize,0#usize,0#usize,.None,false⟩
 theorem decode_nop (s : Slice U8) (first : s.val[0]? = some 144#u8) :
     x86.decode s = ok (.Ok nopInst) := by
@@ -614,6 +632,10 @@ theorem sequential_effect (s : State) (old a z : Addr) (op : Op)
 
 def sourceBytes (src : Slice U8) (i : Nat) : Bytes :=
   fun j => (src.val[i+j]?.getD 0#u8).bv
+
+theorem exchange_excluded (src : Slice U8) (head : src.val[0]? = some 145#u8) :
+    x86.decode src = ok (.Err .Unsupported) ∧ decode (sourceBytes src 0) = (0,.invalid) :=
+  ⟨reject_exchange src head,PublicIsa.Intel.exchange_excluded _ (by simp [sourceBytes,head])⟩
 
 theorem accepted_nop (src : Slice U8) (s : State)
     (head : src.val[0]? = some 144#u8) (ready : s.halted = false ∧ s.fault = false) :

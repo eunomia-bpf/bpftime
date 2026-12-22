@@ -92,3 +92,24 @@ pub(crate) fn smaller(a: usize, b: usize) -> usize {
         b
     }
 }
+
+pub fn search(pc: usize, arm: bool) -> (usize, usize) {
+    let range = if arm { 1 << 27 } else { 1 << 31 };
+    (pc.saturating_sub(range), pc.saturating_add(range))
+}
+
+/// Consume the gap preceding a mapped region. Shared by both region walkers.
+pub fn candidate(
+    out: &mut [usize; 64],
+    n: usize,
+    pc: usize,
+    page: usize,
+    arm: bool,
+    low: usize,
+    high: usize,
+) -> usize {
+    match hole(low, high, pc, page, arm) {
+        Some(at) => crate::maps::rank(out, n, pc, at),
+        None => n,
+    }
+}

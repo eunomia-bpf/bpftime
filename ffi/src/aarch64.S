@@ -1,4 +1,3 @@
-#define TLS_SIZE 592
 #include "dispatch.h"
 func ih_tls_address
 #ifdef __APPLE__
@@ -14,8 +13,17 @@ func ih_tls_address
   ret
 #endif
   .cfi_endproc
+// Return PC is four bytes inside the FDE, so PC-1 selects this row.
+// Signal CFI distinguishes this zero-sized frame from its caller during
+// phase two. The carrier points at PC-1 and its predecessor is 584 bytes later.
+.macro caller
+  .cfi_def_cfa sp,0
+  .cfi_escape 0x10,30,2,0x8c,0
+  .cfi_escape 0x10,28,3,0x8c,0xc8,0x04
+.endm
 func ih_return
-  .cfi_undefined x30
+  .cfi_signal_frame
+  caller
   hint #38 // bti jc
   sub sp,sp,#32
   .cfi_adjust_cfa_offset 32
@@ -118,19 +126,22 @@ func ih_fast_override
 .endm
 .macro fast name,leave,vec,size
 func \name
+  .if \leave
+    .cfi_signal_frame
+    caller
+  .endif
   hint #38
   sub sp,sp,#\size
   .cfi_adjust_cfa_offset \size
   spill stp,\leave,\vec
   .if \leave
-    .cfi_undefined x30
     mov x0,xzr
   .else
     .cfi_offset x30,72-\size
     mov x0,x16
   .endif
   mov x1,sp
-  bl ih_dispatch_fast
+  bl BRIDGE
   mov x16,x0
   spill ldp,\leave,\vec
   add sp,sp,#\size
@@ -142,6 +153,18 @@ fast ih_fast_entry,0,1,208
 fast ih_fast_return,1,1,128
 fast ih_int_entry,0,0,80
 fast ih_int_return,1,0,64
+func ih_bridge
+  str x30,[sp,#-16]!
+  .cfi_def_cfa_offset 16
+  .cfi_offset x30,-16
+  mov x2,x28
+  bl ih_dispatch_fast
+  mov x28,x1
+  ldr x30,[sp],#16
+  .cfi_restore x30
+  .cfi_def_cfa_offset 0
+  ret
+  .cfi_endproc
 #ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits
 #endif
