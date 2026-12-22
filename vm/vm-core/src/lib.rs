@@ -152,7 +152,13 @@ pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
     v.slot.release();
 }
 
-pub unsafe fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr) -> i32 {
+#[no_mangle]
+pub unsafe extern "C" fn ebpf_register(
+    vm: *mut Vm,
+    id: u32,
+    name: *const c_char,
+    func: Ptr,
+) -> i32 {
     let Some(v) = vm.as_mut() else { return -1 };
     if name.is_null() {
         return -1;
@@ -232,7 +238,8 @@ pub fn ebpf_set_lddw_helpers(
     };
 }
 
-pub unsafe fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usize) -> Jit {
+#[no_mangle]
+pub unsafe extern "C" fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usize) -> Jit {
     let vm = vm.as_mut()?;
     vm.image = aot::load(buf, len, &vm.helpers);
     vm.image.as_ref().map(|(_, entry)| *entry)
