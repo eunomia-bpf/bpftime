@@ -3,13 +3,21 @@
 pub(super) mod common;
 use super::*;
 use arch::Regs;
+use bpftime_runtime::{bpftime_callback_state, Override};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) type Callback = fn(&Regs) -> i32;
 
 pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Callback) -> i32 {
-    unsafe { bpftime_trap_attach(owner, id, addr, kind, cb as Ptr) }
+    unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
+        if let Override { set: Some(f), data } = (*bpftime_callback_state()).override_cb {
+            f(data, 0, 123);
+        }
+        let callback: Callback = core::mem::transmute(data);
+        callback(&*regs.cast())
+    }
+    unsafe { attach(owner, id, addr, kind, cb as Ptr, Some(run)) }
 }
 
 pub(super) fn arm(addr: usize, kind: i32, cb: Callback) {
