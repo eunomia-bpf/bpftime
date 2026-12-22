@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Platform calls and raw views of preallocated shared storage.
-use core::{marker::PhantomData, ptr};
 mod atomic;
 mod bpf;
 extern "C" {
@@ -71,70 +70,6 @@ pub const ENOSPC: i64 = 28;
 pub const ENOTSUP: i64 = if cfg!(target_os = "macos") { 45 } else { 95 };
 pub const EOPNOTSUPP: i64 = if cfg!(target_os = "macos") { 102 } else { 95 };
 
-/// Record the negative code when the caller requested one, then return null.
-#[inline(always)]
-pub unsafe fn fail(err_out: *mut i32, code: i64) -> *mut u8 {
-    if !err_out.is_null() {
-        err_out.write(code as i32);
-    }
-    ptr::null_mut()
-}
-
-/// Read a four-byte key; a null key yields u32::MAX to restart iteration.
-#[inline(always)]
-pub unsafe fn read_key(key: *const u8) -> u32 {
-    return_if!(key.is_null(), u32::MAX);
-    key.cast::<u32>().read_unaligned()
-}
-
-/// Retain the allocation pointer: a borrow of the header covers only the header.
-pub(crate) struct View<'a, T>(ptr::NonNull<T>, PhantomData<&'a T>);
-impl<T> View<'_, T> {
-    /// # Safety
-    /// A non-null base must point to a live map with an aligned, valid shared header
-    /// and its trailing storage for the lifetime of the view.
-    pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
-        Some(Self(ptr::NonNull::new(base.cast())?, PhantomData))
-    }
-    /// # Safety
-    /// The layout must reserve len aligned, initialized U elements here
-    /// with shared access valid for the lifetime of this borrow.
-    pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> &[U] {
-        core::slice::from_raw_parts(self.offset(offset).cast(), len)
-    }
-    pub(crate) fn offset(&self, bytes: usize) -> *mut u8 {
-        self.0.as_ptr().wrapping_byte_add(bytes).cast()
-    }
-}
-impl<T> core::ops::Deref for View<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: new requires a valid, aligned header for the view lifetime.
-        // Keep its alignment visible to the atomic copy paths.
-        unsafe {
-            core::hint::assert_unchecked(self.0.as_ptr().is_aligned());
-            self.0.as_ref()
-        }
-    }
-}
-impl crate::shm::ring::Ring {
-    /// Copy one part of a reserved split record from non-overlapping storage.
-    #[inline]
-    pub unsafe fn write(&self, base: *mut u8, pos: u64, src: *const u8, len: usize) {
-        let (off, first) = self.span(pos);
-        if len <= first {
-            ptr::copy_nonoverlapping(src, base.add(off), len);
-        } else {
-            Self::write_split(base, off, src, len, first);
-        }
-    }
-    #[cold]
-    #[inline(never)]
-    unsafe fn write_split(base: *mut u8, off: usize, src: *const u8, len: usize, first: usize) {
-        ptr::copy_nonoverlapping(src, base.add(off), first);
-        ptr::copy_nonoverlapping(src.add(first), base, len - first);
-    }
-}
 pub(crate) mod shm;
 pub(crate) mod tail;
 pub(crate) mod task;
