@@ -4,8 +4,6 @@
 mod elf;
 pub mod linux;
 pub mod maps;
-use core::ffi::CStr;
-use linux::id;
 pub type Addr = *mut core::ffi::c_void;
 pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];
@@ -28,23 +26,16 @@ pub fn lines<const N: usize>(
         let end = used + n;
         let mut start = 0;
         for i in used..end {
-            if buf.get(i) == Some(&b'\n') {
+            if buf.get(i) == Some(&b'\n') || (start == 0 && i + 1 == N) {
                 if buf.get_mut(start..=i).is_some_and(&mut visit) {
                     return;
                 }
                 start = i + 1;
             }
         }
-        if start == 0 && end == buf.len() {
-            if visit(&mut buf) {
-                return;
-            }
-            used = 0;
-        } else if start <= end && end <= buf.len() {
-            used = end - start;
-            if start != 0 && used != 0 {
-                buf.copy_within(start..end, 0);
-            }
+        used = end - start;
+        if start < end && end <= N && start != 0 {
+            buf.copy_within(start..end, 0);
         }
     }
 }
@@ -55,26 +46,7 @@ pub fn read_maps<const N: usize>(visit: impl FnMut(&mut [u8]) -> bool) {
     });
 }
 
-// Retry an unusually long module name outside the loader lock. Most
-// batches fit on the stack and need no mapping.
-#[derive(Default)]
-pub struct LongPath(*mut u8);
-impl LongPath {
-    pub fn get(&mut self) -> Option<&mut Path> {
-        if self.0.is_null() {
-            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
-            self.0 = unsafe { linux::map(4096, 3, 0x22, -1) };
-        }
-        unsafe { self.0.cast::<Path>().as_mut() }
-    }
-}
-impl Drop for LongPath {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { linux::munmap(self.0, 4096) };
-        }
-    }
-}
+pub use linux::LongPath;
 
 #[test]
 fn maps_window_handles_short_reads_and_long_paths() {
