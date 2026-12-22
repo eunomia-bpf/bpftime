@@ -1,24 +1,42 @@
 // SPDX-License-Identifier: MIT
-use super::helpers::local;
+use super::helpers::{local, tls, with_task};
 use crate::ffi::{bpftime_config, identity};
 use core::cell::Cell;
-use core::sync::atomic::{
-    AtomicU32, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
-};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 pub const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
-pub unsafe fn tp() -> u64 {
-    let p: u64;
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("mov {}, fs:[0]",out(reg)p,options(readonly,nostack));
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("mrs {}, tpidr_el0",out(reg)p,options(nomem,nostack));
-    #[cfg(target_arch = "riscv64")]
-    core::arch::asm!("mv {}, tp",out(reg)p,options(nomem,nostack));
-    p
+pub fn tp() -> u64 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    unsafe {
+        let p: u64;
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, fs:[0]",out(reg)p,options(readonly,nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mrs {}, tpidr_el0",out(reg)p,options(nomem,nostack));
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("mv {}, tp",out(reg)p,options(nomem,nostack));
+        p
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        0
+    }
 }
 
 // BTF offsets can reach the last word of the image. Exhaustion affects
@@ -39,13 +57,10 @@ static POOL: [TaskSlot; SLOTS] = [const {
         stack: [const { Cell::new(0) }; SIZE],
     }
 }; SLOTS];
+#[forbid(unsafe_code)]
 impl TaskSlot {
     fn put<const N: usize>(&self, offset: usize, bytes: [u8; N]) {
-        if let Some(field) = self
-            .task_image
-            .get(offset..)
-            .and_then(|s| s.first_chunk::<N>())
-        {
+        if let Some(field) = self.task_image.get(offset..offset.saturating_add(N)) {
             for (dst, byte) in field.iter().zip(bytes) {
                 dst.set(byte);
             }
@@ -79,39 +94,40 @@ type Key = u32;
 static KEY: AtomicUsize = AtomicUsize::new(usize::MAX);
 extern "C" {
     fn pthread_key_delete(key: Key) -> i32;
-    fn pthread_key_create(key: *mut Key, release: unsafe extern "C" fn(*mut u8)) -> i32;
+    fn pthread_key_create(key: *mut Key, release: extern "C" fn(*mut u8)) -> i32;
     fn pthread_setspecific(key: Key, p: *mut u8) -> i32;
 }
-unsafe extern "C" fn release(bit: *mut u8) {
-    (*local()).task.store(0, Release);
+#[forbid(unsafe_code)]
+extern "C" fn release(bit: *mut u8) {
+    with_task(|task| task.store(0, Release));
     USED.fetch_and(!(bit.addr() as u32), Release);
 }
+// Register at startup while the destructor is guaranteed to outlive all users.
 pub unsafe fn init() {
     let mut key = 0;
-    if SUPPORTED && pthread_key_create(&mut key, release) == 0 {
-        // Higher glibc keys may allocate a second-level block.
-        if cfg!(target_env = "gnu") && key >= 32 {
-            pthread_key_delete(key);
-        } else {
-            #[cfg(target_os = "linux")]
-            let key = key as usize;
-            KEY.store(key, Release)
-        }
+    return_if!(!SUPPORTED || pthread_key_create(&mut key, release) != 0);
+    // Higher glibc keys may allocate a second-level block.
+    if cfg!(target_env = "gnu") && key >= 32 {
+        pthread_key_delete(key);
+    } else {
+        #[cfg(target_os = "linux")]
+        let key = key as usize;
+        KEY.store(key, Release)
     }
 }
+// Only the single surviving thread may reset the entire pool.
 pub unsafe fn after_fork() {
-    let t = local();
     let key = KEY.load(Acquire);
     if key != usize::MAX {
         pthread_setspecific(key as Key, core::ptr::null_mut());
     }
-    (&raw mut (*t).helper).write_bytes(0, 1);
-    (*t).task.store(0, Release);
+    tls().write_bytes(0, 1);
+    with_task(|task| task.store(0, Release));
     USED.store(0, Relaxed);
 }
 
 #[cold]
-unsafe fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
+fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
     let mut free = !USED.load(Relaxed);
     let key = KEY.load(Acquire);
     return_if!(free == 0 || key == usize::MAX, None);
@@ -128,7 +144,8 @@ unsafe fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
             continue;
         }
         // The destructor needs only the reserved bit, never an allocated record.
-        if pthread_setspecific(key as Key, core::ptr::without_provenance_mut(bit as usize)) != 0 {
+        let value = core::ptr::without_provenance_mut(bit as usize);
+        if unsafe { pthread_setspecific(key as Key, value) } != 0 {
             USED.fetch_and(!bit, Release);
             break;
         }
@@ -142,34 +159,32 @@ unsafe fn claim(index: &AtomicUsize) -> Option<&'static TaskSlot> {
     None
 }
 // One atomic snapshot of the four byte offsets shared by the server.
-unsafe fn offsets() -> [usize; 4] {
-    let word = super::load64(&raw const (*bpftime_config()).task_offsets);
+fn offsets() -> [usize; 4] {
+    decode(unsafe { super::load64(&raw const (*bpftime_config()).task_offsets) })
+}
+#[forbid(unsafe_code)]
+fn decode(word: u64) -> [usize; 4] {
     [0, 16, 32, 48].map(|shift| (word >> shift) as u16 as usize)
 }
+#[forbid(unsafe_code)]
 pub fn tp_offset() -> i64 {
     return_if!(!SUPPORTED, -1);
-    unsafe { offsets()[1] as i64 }
+    offsets()[1] as i64
 }
 #[cfg(target_os = "linux")]
+#[forbid(unsafe_code)]
 pub fn contains(src: usize, n: usize) -> bool {
-    crate::prog::helpers::contains(
-        (&raw const POOL) as usize,
-        size_of::<[TaskSlot; SLOTS]>(),
-        src,
-        n,
-    )
+    crate::prog::helpers::contains(POOL.as_ptr() as usize, size_of_val(&POOL), src, n)
 }
 /// # Safety
 /// Keep the session mapped while reading task offsets and using the returned thread-local image.
 pub unsafe fn current() -> u64 {
     return_if!(!SUPPORTED, 0);
-    let t = local();
-    let index = &(*t).task;
-    let slot = some_or_return!(
+    let slot = with_task(|index| {
         POOL.get(index.load(Acquire).wrapping_sub(1))
-            .or_else(|| claim(index)),
-        0
-    );
+            .or_else(|| claim(index))
+    });
+    let slot = some_or_return!(slot, 0);
     let [stack, off, pid, tgid] = offsets();
     if stack.abs_diff(off) >= 8 {
         slot.put(stack, (slot.stack.as_ptr() as usize).to_ne_bytes());
@@ -179,11 +194,7 @@ pub unsafe fn current() -> u64 {
         slot.put(pid, (id as u32).to_ne_bytes());
         slot.put(tgid, ((id >> 32) as u32).to_ne_bytes());
     }
-    let base = (*t)
-        .helper
-        .sample
-        .as_ref()
-        .map_or_else(|| tp(), |s| s.fsbase);
+    let base = (*tls()).sample.as_ref().map_or_else(tp, |s| s.fsbase);
     slot.put(off, base.to_ne_bytes());
     slot.task_image.as_ptr() as u64
 }
