@@ -1,3 +1,3 @@
-{ global: ih_attach; ih_detach; ih_enable; ih_set_leave; ih_saved_return_pc; ih_reclaim_quiescent;
+{ global: ih_attach; ih_detach; ih_enable; ih_set_leave; ih_saved_return_pc; ih_resolve_return_pc; ih_reclaim_quiescent;
           ih_pointer_replace; ih_got_find; ih_got_attach;
   local: *; };

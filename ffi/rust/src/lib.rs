@@ -8,21 +8,13 @@
 //! [integration contract]:
 //!     https://github.com/eunomia-bpf/verihook/blob/main/docs/bpftime-integration.md
 use abi::Transfer;
-use core::{
-    arch::global_asm,
-    cell::UnsafeCell,
-    ffi::{c_char, c_void},
-    mem::MaybeUninit,
-    ptr::{self, null_mut},
-    sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
-};
-use engine::{
-    abi, layout,
-    lifecycle::{self, Event, Plan, State},
-    patch, registry, return_stack,
-};
+use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use core::{arch::global_asm, cell::UnsafeCell, ffi::*, mem::MaybeUninit, ptr, slice};
+use engine::{abi, layout, lifecycle, patch, registry, return_stack};
 use inline_hook_core as engine;
-use return_stack::{release_step, reserve_step, Frames};
+use lifecycle::{Event, Plan, State};
+use return_stack::{release_step, reserve_step, Frames, Peek};
+use slice::from_raw_parts;
 
 // Keep validation ahead of publication and preserve the original errno.
 macro_rules! ensure {
@@ -38,8 +30,6 @@ macro_rules! dispatcher {
         abi::select($mode, $($f as *const () as usize),*)
     };
 }
-
-use core::slice::from_raw_parts;
 
 #[cfg(target_os = "linux")]
 mod got;
@@ -153,7 +143,7 @@ static IH_XSAVE_MASK: AtomicU32 = AtomicU32::new(0);
 // Only serialized control calls access the registry. Dispatch sees immutable site data
 // and atomics, never the registry or the external generation token.
 static RETURN_SITES: [AtomicPtr<Site>; registry::CAPACITY] =
-    [const { AtomicPtr::new(null_mut()) }; registry::CAPACITY];
+    [const { AtomicPtr::new(ptr::null_mut()) }; registry::CAPACITY];
 static mut SITES: registry::Registry = registry::INITIAL;
 
 unsafe fn slots() -> &'static mut registry::Registry {
@@ -173,7 +163,7 @@ pub unsafe extern "C" fn ih_attach(target: Pointer, opts: *const Options, out: *
 
 unsafe fn attach(target: usize, got: usize, opts: *const Options, out: *mut Handle) -> Result<i32> {
     ensure!(target != 0 && !opts.is_null() && !out.is_null(), -22);
-    *out = null_mut();
+    *out = ptr::null_mut();
     let o = &*opts;
     let plan = lifecycle::plan(target, o.flags, got != 0, ARM).map_err(errno)?;
     let slots = slots();
@@ -234,22 +224,17 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32> {
     };
     let (start, len) = layout::pages(p.at, p.len, s.page).map_err(errno)?;
     let bytes = patch::replacement(p, restore, ARM);
-    let bytes = bytes
-        .get(
-            ..if !restore && s.plan.hotpatch {
-                5
-            } else {
-                p.len
-            },
-        )
-        .ok_or(-22)?;
+    let mut n = p.len;
+    if !restore && s.plan.hotpatch {
+        n = 5;
+    }
+    let bytes = bytes.get(..n).ok_or(-22)?;
     let atomic = !ARM && p.len <= 8 && (p.at & 7) + p.len <= 8 && (!s.plan.hotpatch || restore);
     let at = (p.at & !7) as *const AtomicU64;
-    let word = if atomic {
-        patch::qword(p, (*at).load(SeqCst), restore).map_err(errno)?
-    } else {
-        0
-    };
+    let mut word = 0;
+    if atomic {
+        word = patch::qword(p, (*at).load(SeqCst), restore).map_err(errno)?;
+    }
     let mut old = 0;
     let masked = !ARM && !restore && s.plan.quiescent_live;
     if masked {
@@ -258,11 +243,8 @@ unsafe fn change(s: &Site, restore: bool) -> Result<i32> {
     let result = (|| {
         let quiet = !masked || lifecycle::live_quiescent(s.plan.live, os::single_threaded(), true);
         ensure!(quiet, -95);
-        checked(os::protect(
-            start,
-            len,
-            abi::text_write(s.plan.live, restore),
-        ))?;
+        let prot = abi::text_write(s.plan.live, restore);
+        checked(os::protect(start, len, prot))?;
         if atomic {
             (*at).store(word, SeqCst);
         } else if ARM && !restore {
@@ -305,7 +287,7 @@ fn checked(rc: i32) -> Result<()> {
 }
 
 fn callback_ptr(cb: Option<Callback>) -> *mut () {
-    cb.map_or(null_mut(), |f| f as *mut ())
+    cb.map_or(ptr::null_mut(), |f| f as *mut ())
 }
 
 /// Saved caller return PC of the current leave callback, or zero outside one.
@@ -319,6 +301,47 @@ pub fn saved_return_pc() -> usize {
 #[no_mangle]
 pub extern "C" fn ih_saved_return_pc() -> usize {
     saved_return_pc()
+}
+
+unsafe fn stub_matches(s: &Site, pc: usize, _sp: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if s.pac && pc == sign(s.stub, _sp) {
+        return true;
+    }
+    pc == s.stub
+}
+
+/// Resolve a return-stub PC against the current thread's pending return frames.
+/// Outside callbacks, or when `pc` does not match a pending frame at or above
+/// `min_sp`, returns `pc` unchanged without updating `cursor`.
+pub fn resolve_return_pc(mut pc: usize, min_sp: usize, cursor: &mut usize) -> usize {
+    let tls = unsafe { &*ih_tls_address().cast::<Tls>() };
+    let limit = return_stack::pending_depth(tls.guard.load(Acquire), tls.depth.load(Acquire));
+    let (mut cur, mut matched) = ((*cursor).min(limit), None);
+    while pc != 0 && cur > 0 {
+        cur -= 1;
+        let f = match unsafe { &*tls.frames.get() }.peek(cur, limit, min_sp, matched) {
+            Peek::Skip => continue,
+            Peek::Stop => break,
+            Peek::Frame(f) => f,
+        };
+        let slot = RETURN_SITES.get(f.site as usize);
+        let site = slot.and_then(|p| unsafe { p.load(Acquire).as_ref() });
+        if let Some(s) = site.filter(|s| unsafe { stub_matches(s, pc, f.sp) }) {
+            (pc, *cursor, matched) = (f.pc.wrapping_add(s.bias), cur, Some(f.sp));
+        } else if matched.is_some() {
+            break;
+        }
+    }
+    pc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ih_resolve_return_pc(pc: usize, min_sp: usize, c: *mut usize) -> usize {
+    if !c.is_aligned() {
+        return pc;
+    }
+    c.as_mut().map_or(pc, |c| resolve_return_pc(pc, min_sp, c))
 }
 
 #[no_mangle]
@@ -372,8 +395,8 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
     let code = candidates
         .into_iter()
         .take(count)
-        .find_map(|addr| os::map(addr, page, true).ok())
-        .ok_or(-12)?;
+        .find_map(|a| os::map(a, page, true).ok());
+    let code = code.ok_or(-12)?;
     let data = os::map(0, page, false).inspect_err(|_| os::unmap(code, page))?;
     let s = data as *mut Site;
     s.write(Site {
@@ -401,9 +424,8 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
         (*s).plan.quiescent_live = true;
         result = synthesize(&mut *s);
     }
-    result
-        .and_then(|_| checked(os::protect(code, page, abi::RX)))
-        .inspect_err(|_| release(s))?;
+    let ok = result.and_then(|_| checked(os::protect(code, page, abi::RX)));
+    ok.inspect_err(|_| release(s))?;
     os::flush(code, code + page);
     Ok(s)
 }
@@ -512,11 +534,10 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
     if !s.is_null() && !return_stack::enter((*s).enabled.load(Acquire), guard) {
         return Some((*s).original);
     }
-    let frames = &mut *tls.frames.get();
     let entry_sp = c.sp as usize;
-    let base = frames.returns.as_ptr() as usize;
+    let base = (*tls.frames.get()).returns.as_ptr() as usize;
     let mut depth = tls.depth.load(Acquire);
-    while let Some((f, resume)) = frames.top(
+    while let Some((f, resume)) = (*tls.frames.get()).top(
         depth,
         entry_sp,
         s.is_null(),
@@ -550,7 +571,7 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
     }
     let original = (c.overridden == 0).then_some(s.original);
     if original.is_some() && !s.leave.load(Acquire).is_null() {
-        if let Ok(d) = tls.depth.try_update(AcqRel, Acquire, reserve_step) {
+        if let Some(next) = reserve_step(depth) {
             let (caller, stub) = (*r, s.stub);
             #[cfg(target_arch = "aarch64")]
             let (caller, stub) = if s.pac {
@@ -558,8 +579,10 @@ unsafe fn route(s: *mut Site, c: &mut Context, r: *mut usize, p: &mut u64) -> Op
             } else {
                 (caller, stub)
             };
-            frames.save(d, s.index, entry_sp, caller, *p as usize, s.bias);
-            *p = (base + d * 8) as u64;
+            // A signal handler may resolve any frame below the published depth.
+            (*tls.frames.get()).save(depth, s.index, entry_sp, caller, *p as usize, s.bias);
+            tls.depth.store(next, Release);
+            *p = (base + depth * 8) as u64;
             *r = stub;
             return original;
         }
@@ -588,12 +611,8 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut abi::Registers) -> usi
     c.gpr[16] = *((sp - 32) as *const u64);
     c.gpr[17] = *((sp - 24) as *const u64);
     c.gpr[31] = sp as u64;
-    let dest = route(
-        site,
-        c,
-        regs.x.as_mut_ptr().add(abi::ARM_LINK).cast(),
-        &mut regs.x[abi::ARM_CARRIER],
-    );
+    let link = regs.x.as_mut_ptr().add(abi::ARM_LINK).cast();
+    let dest = route(site, c, link, &mut regs.x[abi::ARM_CARRIER]);
     let Some(dest) = dest else {
         regs.x[0] = c.override_value;
         if (*site).pac {
@@ -615,7 +634,7 @@ pub unsafe extern "C" fn ih_got_find(m: *const c_char, name: *const c_char, out:
     if m.is_null() || name.is_null() || out.is_null() {
         return -22;
     }
-    *out = null_mut();
+    *out = ptr::null_mut();
     #[cfg(target_os = "linux")]
     return got::find(m, name, out);
     #[cfg(target_os = "macos")]
@@ -627,12 +646,17 @@ pub unsafe extern "C" fn ih_got_attach(slot: Slot, opts: *const Options, out: *m
     if opts.is_null() || out.is_null() {
         return -22;
     }
-    *out = null_mut();
-    if let Err(e) = pointer_perms(slot as usize) {
-        return e;
-    }
-    let target = (*slot.cast::<AtomicPtr<c_void>>()).load(Acquire);
-    attach(target as usize, slot as usize, opts, out).unwrap_or_else(|e| e)
+    *out = ptr::null_mut();
+    pointer_perms(slot as usize)
+        .and_then(|_| {
+            attach(
+                (*slot.cast::<AtomicPtr<c_void>>()).load(Acquire) as usize,
+                slot as usize,
+                opts,
+                out,
+            )
+        })
+        .unwrap_or_else(|e| e)
 }
 
 /// Cold-plane pointer substitution for an embedding-resolved GOT/data slot.

@@ -13,13 +13,13 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,538 | 2,246 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 989 | 885 |
+| Safe core (`core/src/*.rs`) | 2,593 | 2,292 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 996 | 884 |
 | Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 450 | 429 |
 | Build script (`ffi/rust/build.rs`) | 37 | 36 |
-| Public header (`include/inline_hook.h`) | 66 | 29 |
-| Total | 4,080 | 3,625 |
-| Safe core share | 62.21% | 61.96% |
+| Public header (`include/inline_hook.h`) | 78 | 32 |
+| Total | 4,154 | 3,673 |
+| Safe core share | 62.42% | 62.40% |
 
 The unverified FFI budget is **1,350 SLOC**, including assembly, macros
 and the build script. The safe core must contribute at least 60% of all
@@ -27,7 +27,7 @@ production SLOC, including the public header in the denominator. The total
 production ceiling is **4,000 SLOC**. CI also reports physical lines. At cc7fc50 the same
 files accounted for 1,349 FFI SLOC and 54.04% safe core. The share measures
 source location. The theorem audit separately checks direct references to
-all 140 extracted functions. The strength and hypotheses of each theorem vary.
+all 142 extracted functions. The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
@@ -659,7 +659,7 @@ readelf --debug-dump=frames target/release/libinline_hook.so
 readelf --debug-dump=frames target/aarch64-unknown-linux-gnu/release/libinline_hook.so
 ```
 
-Both shared objects export exactly the nine functions in
+Both shared objects export exactly the ten functions in
 [exports.map](../ffi/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains

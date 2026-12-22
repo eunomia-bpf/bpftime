@@ -325,8 +325,26 @@ inductive return_stack.Action where
 | Prune : return_stack.Action
 | Return : return_stack.Action
 
+/-- [inline_hook_core::return_stack::Record]
+    Source: 'core/src/return_stack.rs', lines 71:0-76:1
+    Visibility: public -/
+structure return_stack.Record where
+  site : Std.U16
+  sp : Std.Usize
+  pc : Std.Usize
+  carrier : Std.Usize
+
+/-- [inline_hook_core::return_stack::Peek]
+    Source: 'core/src/return_stack.rs', lines 43:0-47:1
+    Visibility: public -/
+@[discriminant isize]
+inductive return_stack.Peek where
+| Skip : return_stack.Peek
+| Stop : return_stack.Peek
+| Frame : return_stack.Record → return_stack.Peek
+
 /-- [inline_hook_core::return_stack::Frames]
-    Source: 'core/src/return_stack.rs', lines 57:0-63:1
+    Source: 'core/src/return_stack.rs', lines 63:0-69:1
     Visibility: public -/
 structure return_stack.Frames where
   returns : Array Std.Usize 22#usize
@@ -334,14 +352,5 @@ structure return_stack.Frames where
   saving : Std.U8
   previous : Array Std.Usize 22#usize
   stack : Array Std.Usize 22#usize
-
-/-- [inline_hook_core::return_stack::Record]
-    Source: 'core/src/return_stack.rs', lines 65:0-70:1
-    Visibility: public -/
-structure return_stack.Record where
-  site : Std.U16
-  sp : Std.Usize
-  pc : Std.Usize
-  carrier : Std.Usize
 
 end inline_hook_core

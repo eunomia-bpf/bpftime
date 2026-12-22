@@ -16774,7 +16774,7 @@ def return_stack.Action.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [inline_hook_core::return_stack::action]:
-    Source: 'core/src/return_stack.rs', lines 44:0-52:1
+    Source: 'core/src/return_stack.rs', lines 50:0-58:1
     Visibility: public -/
 def return_stack.action
   (saved : Std.Usize) (current : Std.Usize) (returning : Bool) (owns : Bool) :
@@ -16802,7 +16802,7 @@ def return_stack.action
       else ok return_stack.Action.Keep
 
 /-- [inline_hook_core::return_stack::{inline_hook_core::return_stack::Frames}::save]:
-    Source: 'core/src/return_stack.rs', lines 76:4-93:5
+    Source: 'core/src/return_stack.rs', lines 82:4-99:5
     Visibility: public -/
 def return_stack.Frames.save
   (self : return_stack.Frames) (index : Std.Usize) (site : Std.U16)
@@ -16821,7 +16821,7 @@ def return_stack.Frames.save
       { self with returns := a, indices := a2, previous := a1, stack := a3 })
 
 /-- [inline_hook_core::return_stack::{inline_hook_core::return_stack::Frames}::top]:
-    Source: 'core/src/return_stack.rs', lines 96:4-120:5
+    Source: 'core/src/return_stack.rs', lines 102:4-126:5
     Visibility: public -/
 def return_stack.Frames.top
   (self : return_stack.Frames) (depth : Std.Usize) (sp : Std.Usize)
@@ -16852,8 +16852,60 @@ def return_stack.Frames.top
         ok (core.option.Option.Some
           ({ site := i1, sp := saved, pc := i2, carrier := i3 }, true))
 
+/-- [inline_hook_core::return_stack::{inline_hook_core::return_stack::Frames}::peek]:
+    Source: 'core/src/return_stack.rs', lines 132:4-161:5
+    Visibility: public -/
+def return_stack.Frames.peek
+  (self : return_stack.Frames) (index : Std.Usize) (limit : Std.Usize)
+  (min_sp : Std.Usize) (matched_sp : core.option.Option Std.Usize) :
+  RustM return_stack.Peek
+  := do
+  if index >= limit
+  then ok return_stack.Peek.Stop
+  else
+    if limit > return_stack.CAPACITY
+    then ok return_stack.Peek.Stop
+    else
+      let sp ← Array.index_usize self.stack index
+      match matched_sp with
+      | core.option.Option.None =>
+        if sp < min_sp
+        then ok return_stack.Peek.Skip
+        else
+          let i ← Array.index_usize self.indices index
+          let i1 ← Array.index_usize self.returns index
+          let i2 ← Array.index_usize self.previous index
+          ok (return_stack.Peek.Frame
+            { site := i, sp, pc := i1, carrier := i2 })
+      | core.option.Option.Some exact =>
+        if sp != exact
+        then ok return_stack.Peek.Stop
+        else
+          let i ← Array.index_usize self.indices index
+          let i1 ← Array.index_usize self.returns index
+          let i2 ← Array.index_usize self.previous index
+          ok (return_stack.Peek.Frame
+            { site := i, sp, pc := i1, carrier := i2 })
+
+/-- [inline_hook_core::return_stack::pending_depth]:
+    Source: 'core/src/return_stack.rs', lines 168:0-176:1
+    Visibility: public -/
+def return_stack.pending_depth
+  (guard : Std.Usize) (depth : Std.Usize) : RustM Std.Usize := do
+  if guard = 0#usize
+  then ok 0#usize
+  else
+    if depth = 0#usize
+    then ok 0#usize
+    else
+      if depth > return_stack.CAPACITY
+      then ok 0#usize
+      else if guard > 1#usize
+           then depth - 1#usize
+           else ok depth
+
 /-- [inline_hook_core::return_stack::bias]:
-    Source: 'core/src/return_stack.rs', lines 125:0-131:1
+    Source: 'core/src/return_stack.rs', lines 180:0-186:1
     Visibility: public -/
 def return_stack.bias (offset : Std.Usize) : RustM Std.Usize := do
   if offset = 0#usize

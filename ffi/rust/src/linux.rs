@@ -5,31 +5,12 @@ use core::{arch::asm, ffi::CStr};
 pub unsafe fn syscall(n: usize, a: [usize; 6]) -> isize {
     let r: isize;
     #[cfg(target_arch = "x86_64")]
-    asm!(
-        "syscall",
-        inlateout("rax") n => r,
-        in("rdi") a[0],
-        in("rsi") a[1],
-        in("rdx") a[2],
-        in("r10") a[3],
-        in("r8") a[4],
-        in("r9") a[5],
-        lateout("rcx") _,
-        lateout("r11") _,
-        options(nostack),
-    );
+    asm!("syscall", inlateout("rax") n => r, in("rdi") a[0], in("rsi") a[1], in("rdx") a[2],
+        in("r10") a[3], in("r8") a[4], in("r9") a[5], lateout("rcx") _, lateout("r11") _,
+        options(nostack));
     #[cfg(target_arch = "aarch64")]
-    asm!(
-        "svc 0",
-        in("x8") n,
-        inlateout("x0") a[0] => r,
-        in("x1") a[1],
-        in("x2") a[2],
-        in("x3") a[3],
-        in("x4") a[4],
-        in("x5") a[5],
-        options(nostack),
-    );
+    asm!("svc 0", in("x8") n, inlateout("x0") a[0] => r, in("x1") a[1], in("x2") a[2],
+        in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
     r
 }
 

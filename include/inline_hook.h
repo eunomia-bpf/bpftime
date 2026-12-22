@@ -1,5 +1,6 @@
 #ifndef INLINE_HOOK_H
 #define INLINE_HOOK_H
+#include <stddef.h>
 #include <stdint.h>
 struct ih_site;
 typedef struct ih_site ih_site;
@@ -45,6 +46,11 @@ int ih_enable(ih_site *);
 int ih_set_leave(ih_site *, ih_callback);
 /* Returns the saved caller return PC of the current leave callback, or 0 outside one. */
 uintptr_t ih_saved_return_pc(void);
+/* Resolves a redirected return-stub PC against pending frames on the current thread
+ * during a callback. Pass a cursor initialized to SIZE_MAX across an inner-to-outer
+ * stack walk; frames below min_sp are skipped. Returns pc unchanged outside callbacks
+ * or when no pending frame matches. */
+uintptr_t ih_resolve_return_pc(uintptr_t pc, uintptr_t min_sp, size_t *cursor);
 /* Restore original bytes and unmap. Caller excludes all executions, including
  * pending return stubs and threads between a branch and the active increment. */
 int ih_reclaim_quiescent(ih_site *);

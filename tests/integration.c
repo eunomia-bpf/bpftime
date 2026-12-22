@@ -50,6 +50,112 @@ static void saved_return_pc_test(void) {
     assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
 }
 
+__attribute__((noinline, optimize("no-omit-frame-pointer")))
+static uint64_t resolve_target(uint64_t depth) {
+    uint64_t out = depth;
+    __asm__ volatile("" : "+r"(out) : : "memory");
+    if (out > 0) {
+        uint64_t child = resolve_target(out - 1);
+        __asm__ volatile("" : "+r"(child) : : "memory");
+        return child + 1;
+    }
+    return 0;
+}
+
+static uintptr_t res_callers[3], res_sps[3], res_resolved[2], res_stub;
+static unsigned res_entered, res_left;
+
+static uintptr_t frame_pointer(const ih_context *c) {
+#ifdef __x86_64__
+    return (uintptr_t)c->gpr[6];
+#else
+    return (uintptr_t)c->gpr[29];
+#endif
+}
+
+static uintptr_t caller_pc(const ih_context *c) {
+#ifdef __x86_64__
+    return *(uintptr_t *)c->sp;
+#else
+    return (uintptr_t)c->gpr[30];
+#endif
+}
+
+static void resolve_entry(ih_context *c, void *user) {
+    (void)user;
+    assert(res_entered < 3);
+    uintptr_t pc = caller_pc(c);
+    res_callers[res_entered] = pc;
+    res_sps[res_entered] = (uintptr_t)c->sp;
+    res_entered++;
+    if (res_entered == 3) {
+        uintptr_t fp1 = frame_pointer(c);
+        uintptr_t fp0 = ((uintptr_t *)fp1)[0];
+        uintptr_t raw1 = ((uintptr_t *)fp1)[1];
+        uintptr_t raw0 = ((uintptr_t *)fp0)[1];
+        assert(raw1 != res_callers[1] && raw0 != res_callers[0]);
+        res_stub = raw1;
+        size_t cur = SIZE_MAX;
+        assert(ih_resolve_return_pc(0, (uintptr_t)c->sp, &cur) == 0 && cur == SIZE_MAX);
+        assert(ih_resolve_return_pc(pc, (uintptr_t)c->sp, &cur) == pc && cur == SIZE_MAX);
+        assert(ih_resolve_return_pc(raw1, fp1 + 1, 0) == raw1);
+        // A valid stub would consume the cursor if the misaligned pointer were accepted.
+        _Alignas(size_t) unsigned char buf[sizeof(size_t) + 1];
+        memcpy(buf + 1, &cur, sizeof cur);
+        assert(ih_resolve_return_pc(raw1, fp1 + 1, (size_t *)((uintptr_t)buf + 1)) == raw1);
+        memcpy(&cur, buf + 1, sizeof cur);
+        assert(cur == SIZE_MAX);
+        res_resolved[1] = ih_resolve_return_pc(raw1, fp1 + 1, &cur);
+        assert(res_resolved[1] && res_resolved[1] != raw1 && cur == 1);
+        res_resolved[0] = ih_resolve_return_pc(raw0, fp0 + 1, &cur);
+        assert(res_resolved[0] && res_resolved[0] != raw0 && cur == 0);
+        // Skipping an inner frame above its entry SP resolves directly to the outer frame.
+        size_t skip = SIZE_MAX;
+        assert(ih_resolve_return_pc(raw0, res_sps[1] + 1, &skip) == res_resolved[0] && skip == 0);
+    }
+}
+
+static void resolve_leave(ih_context *c, void *user) {
+    (void)user;
+    assert(res_left < 3);
+    unsigned index = 2 - res_left;
+    uintptr_t expected = ih_saved_return_pc();
+    // Fast AArch64 entries omit x30. Check both resolved PCs against their own leaves.
+    assert(expected && (!res_callers[index] || expected == res_callers[index]));
+    if (index < 2) assert(expected == res_resolved[index]);
+    if (res_left == 0) {
+        uintptr_t fp1 = frame_pointer(c);
+        uintptr_t fp0 = ((uintptr_t *)fp1)[0];
+        uintptr_t raw1 = ((uintptr_t *)fp1)[1];
+        uintptr_t raw0 = ((uintptr_t *)fp0)[1];
+        assert(raw1 != res_callers[1] && raw0 != res_callers[0]);
+        size_t cur = SIZE_MAX;
+        assert(ih_resolve_return_pc(expected, (uintptr_t)c->sp, &cur) == expected && cur == SIZE_MAX);
+        assert(ih_resolve_return_pc(raw1, fp1 + 1, &cur) == res_resolved[1] && cur == 1);
+        assert(ih_resolve_return_pc(raw0, fp0 + 1, &cur) == res_resolved[0] && cur == 0);
+        assert(ih_resolve_return_pc(raw0, fp0 + 1, &cur) == raw0 && cur == 0);
+    }
+    res_left++;
+}
+
+static void resolve_return_pc_test(void) {
+    const uint64_t modes[] = {0, IH_FAST_ABI, IH_INT_ONLY};
+    size_t cur = SIZE_MAX;
+    assert(ih_resolve_return_pc(0x1234, 0, &cur) == 0x1234 && cur == SIZE_MAX);
+    assert(ih_resolve_return_pc(0x1234, 0, 0) == 0x1234);
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; ++i) {
+        ih_site *site = 0;
+        ih_options opts = {resolve_entry, resolve_leave, 0, 0, IH_QUIESCENT | modes[i]};
+        res_entered = res_left = 0;
+        res_stub = 0;
+        assert(ih_attach((void *)resolve_target, &opts, &site) == 0);
+        assert(resolve_target(2) == 2);
+        assert(res_entered == 3 && res_left == 3 && res_stub != 0);
+        assert(ih_resolve_return_pc(res_stub, 0, &cur) == res_stub && cur == SIZE_MAX);
+        assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+    }
+}
+
 static void count_return(ih_context*c,void*u){(void)c;(void)u;atomic_fetch_add(&nested_returns,1);}
 __attribute__((noinline,aligned(65536)))
 static uint64_t park_fixture(uint64_t x){atomic_store(&parked,1);while(!atomic_load(&unpark))sched_yield();return x+1;}
@@ -141,6 +247,7 @@ static void pointer_test(void){
 }
 int main(void){
     saved_return_pc_test();
+    resolve_return_pc_test();
     pointer_test();
     for(unsigned round=0;round<8;round++){atomic_store(&live_stop,0);atomic_store(&live_calls,0);atomic_store(&live_hits,0);live_test((round%3)*8);}
     unsigned char original[32];memcpy(original,(void*)fixture,32);

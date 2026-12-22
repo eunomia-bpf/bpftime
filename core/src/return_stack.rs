@@ -40,6 +40,12 @@ pub enum Action {
     Return,
 }
 
+pub enum Peek {
+    Skip,
+    Stop,
+    Frame(Record),
+}
+
 #[inline(always)]
 pub fn action(saved: usize, current: usize, returning: bool, owns: bool) -> Action {
     if returning && owns {
@@ -117,6 +123,55 @@ impl Frames {
             sp: saved,
         };
         Some((record, resume))
+    }
+
+    /// Inspect pending frame `index` below `limit` if its saved SP satisfies
+    /// the caller's bound: at least `min_sp` before a match, or equal to the
+    /// matched frame's SP when following chained tail calls.
+    #[inline(always)]
+    pub fn peek(
+        &self,
+        index: usize,
+        limit: usize,
+        min_sp: usize,
+        matched_sp: Option<usize>,
+    ) -> Peek {
+        if index >= limit || limit > CAPACITY {
+            return Peek::Stop;
+        }
+        let sp = self.stack[index];
+        match matched_sp {
+            Some(exact) => {
+                if sp != exact {
+                    return Peek::Stop;
+                }
+            }
+            None => {
+                if sp < min_sp {
+                    return Peek::Skip;
+                }
+            }
+        }
+        Peek::Frame(Record {
+            site: self.indices[index],
+            pc: self.returns[index],
+            carrier: self.previous[index],
+            sp,
+        })
+    }
+}
+
+/// Count of outer pending return frames visible from a callback.
+/// Outside callbacks (`guard == 0`) or for invalid depths, returns 0.
+/// During a leave callback (`guard > 1`), excludes the returning top frame.
+#[inline(always)]
+pub fn pending_depth(guard: usize, depth: usize) -> usize {
+    if guard == 0 || depth == 0 || depth > CAPACITY {
+        0
+    } else if guard > 1 {
+        depth - 1
+    } else {
+        depth
     }
 }
 

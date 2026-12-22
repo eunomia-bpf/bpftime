@@ -126,3 +126,56 @@ fn bounded_retention_schedules() {
         counts[2], counts[0], counts[1]
     );
 }
+
+#[test]
+fn pending_depth_and_peek_invariants() {
+    use return_stack::{pending_depth, Frames, Peek, CAPACITY};
+
+    assert_eq!(pending_depth(0, 0), 0);
+    assert_eq!(pending_depth(0, 5), 0);
+    assert_eq!(pending_depth(1, 0), 0);
+    assert_eq!(pending_depth(0x4000, 0), 0);
+    assert_eq!(pending_depth(1, CAPACITY + 1), 0);
+    assert_eq!(pending_depth(0x4000, CAPACITY + 1), 0);
+    for d in 1..=CAPACITY {
+        assert_eq!(pending_depth(1, d), d);
+        assert_eq!(pending_depth(0x4000, d), d - 1);
+    }
+
+    // All fields of Frames are plain integer arrays and a u8 byte.
+    let mut frames: Frames = unsafe { core::mem::zeroed() };
+    assert!(frames.save(0, 3, 0x2000, 0x401000, 0x1111, 1));
+    assert!(frames.save(1, 7, 0x1000, 0x402000, 0x2222, 1));
+    assert!(frames.save(2, 9, 0x1000, 0x403000, 0x3333, 0));
+
+    // Bounds stop cleanly
+    assert!(matches!(frames.peek(3, 3, 0, None), Peek::Stop));
+    assert!(matches!(frames.peek(0, CAPACITY + 1, 0, None), Peek::Stop));
+
+    // Omitted-FP min_sp filter skips inner frames and yields matching outer frame
+    assert!(matches!(frames.peek(2, 3, 0x1001, None), Peek::Skip));
+    assert!(matches!(frames.peek(1, 3, 0x1001, None), Peek::Skip));
+    match frames.peek(0, 3, 0x1001, None) {
+        Peek::Frame(r) => {
+            assert_eq!(r.site, 3);
+            assert_eq!(r.sp, 0x2000);
+            assert_eq!(r.pc.wrapping_add(1), 0x401000);
+            assert_eq!(r.carrier, 0x1111);
+        }
+        _ => panic!("expected outer frame"),
+    }
+
+    // Chained tail-call SP matching accepts equal SP and stops at outer SP
+    match frames.peek(1, 3, 0x1000, Some(0x1000)) {
+        Peek::Frame(r) => {
+            assert_eq!(r.site, 7);
+            assert_eq!(r.sp, 0x1000);
+            assert_eq!(r.pc.wrapping_add(1), 0x402000);
+        }
+        _ => panic!("expected tail-call frame"),
+    }
+    assert!(matches!(
+        frames.peek(0, 3, 0x1000, Some(0x1000)),
+        Peek::Stop
+    ));
+}

@@ -88,6 +88,12 @@ are separate. Initialize `pt_regs` to zero and synthesize x86 user selectors
 six x86 or eight arm64 integer argument registers, and `retval` is RAX or X0.
 During a leave callback, `ih_saved_return_pc()` returns the caller's original
 return address with the unwind bias removed. It returns zero outside leave.
+To translate outer redirected return-stub addresses while walking a thread's
+frame chain inside any callback, pass each frame's return address, a lower
+bound `min_sp` (`c.sp` for the top slot or `fp + 1` for walked frames), and a
+monotonic `cursor` initialized to `SIZE_MAX` to `ih_resolve_return_pc()`.
+Outside callbacks or when no pending frame matches, it returns `pc` unchanged
+without advancing `cursor`.
 On return, the separate `sp` field identifies the original entry stack; other registers are the exit
 snapshot. No argument count is inferred, so x86 `args[6..8]` are zero. For stack
 arguments, use the saved entry stack according to the target's calling convention.
