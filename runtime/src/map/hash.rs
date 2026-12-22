@@ -4,7 +4,7 @@
 use super::{Data, Key};
 use crate::sys::{
     align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes, load32,
-    offset, store32, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
+    store32, View, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
 };
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
@@ -112,9 +112,9 @@ pub(crate) unsafe fn read(key: Key, n: usize) -> u64 {
     hash_bytes::<false>(key, n)
 }
 #[forbid(unsafe_code)]
-impl Map {
+impl View<'_, Map> {
     fn slot_raw(&self, i: u32) -> Data {
-        offset(self, self.slots_offset + i as usize * self.elem_stride)
+        self.offset(self.slots_offset + i as usize * self.elem_stride)
     }
     fn key_of(&self, i: u32) -> Data {
         self.slot_raw(i).wrapping_add(size_of::<Slot>())
@@ -124,9 +124,9 @@ impl Map {
         self.slot_raw(i).wrapping_add(self.val_offset + bank)
     }
 }
-impl Map {
+impl View<'_, Map> {
     unsafe fn bucket(&self, b: usize) -> &Bucket {
-        &*offset(self, size_of::<Map>()).cast::<Bucket>().add(b)
+        &*self.offset(size_of::<Map>()).cast::<Bucket>().add(b)
     }
     unsafe fn slot(&self, i: u32) -> &Slot {
         &*self.slot_raw(i).cast()
@@ -141,7 +141,8 @@ impl Map {
         h as usize & (self.num_buckets as usize - 1)
     }
     unsafe fn available(&self, word: usize) -> &AtomicU64 {
-        &*offset(self, size_of::<Map>() + self.num_buckets as usize * 8)
+        &*self
+            .offset(size_of::<Map>() + self.num_buckets as usize * 8)
             .cast::<AtomicU64>()
             .add(word)
     }
@@ -391,7 +392,9 @@ pub(crate) unsafe fn init(base: Data, p: &crate::ffi::MapPlan) {
     };
     atomic_zero_bytes(base, total);
     base.cast::<Map>().write(map);
-    let map = &*base.cast::<Map>();
+    let Some(map) = View::<Map>::new(base) else {
+        return;
+    };
     for b in 0..map.num_buckets {
         map.bucket(b as usize).head_idx.store(END_IDX, Relaxed);
     }
@@ -402,13 +405,13 @@ pub(crate) unsafe fn init(base: Data, p: &crate::ffi::MapPlan) {
 }
 #[cfg(test)]
 pub(crate) unsafe fn count(base: Data) -> u64 {
-    let m = some_or_return!(base.cast::<Map>().as_ref(), 0);
+    let m = some_or_return!(View::<Map>::new(base), 0);
     (0..m.max_elements)
         .filter(|&i| m.visible(i, m.slot(i).load()))
         .count() as u64
 }
 pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data {
-    let m = some_or_return!(base.cast::<Map>().as_ref(), null_mut());
+    let m = some_or_return!(View::<Map>::new(base), null_mut());
     let i = m.find_slot(key, out);
     return_if!(i >= m.max_elements, null_mut());
     let slot = m.slot(i);
@@ -426,7 +429,7 @@ pub(crate) unsafe fn update(
     flags: u64,
     (offset, size): (usize, usize),
 ) -> i64 {
-    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL);
+    let this = some_or_return!(View::<Map>::new(base), -EINVAL);
     return_if!(key.is_null() || value.is_null(), -EINVAL);
     let end = some_or_return!(offset.checked_add(size), -EINVAL);
     return_if!(end > this.value_size as usize, -EINVAL);
@@ -501,7 +504,7 @@ pub(crate) unsafe fn update(
             return_if!(retries == 0, -ENOMEM);
             retries -= 1;
         }
-        let rc = replace(this, locks, blocking, b, key, value, (offset, size));
+        let rc = replace(&this, locks, blocking, b, key, value, (offset, size));
         return_if!(rc != -EAGAIN, rc);
     }
 }
@@ -513,7 +516,7 @@ pub(crate) unsafe fn erase(
     out: Data,
     bytes: usize,
 ) -> i64 {
-    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL);
+    let this = some_or_return!(View::<Map>::new(base), -EINVAL);
     return_if!(key.is_null(), -ENOENT);
     let b = this.bucket_index::<false>(key);
     this.write(locks, b, blocking, || {
@@ -534,7 +537,7 @@ pub(crate) unsafe fn erase(
         0
     })
 }
-impl Map {
+impl View<'_, Map> {
     // One spare key and the inactive value bank hold a complete replacement.
     fn staged(&self, i: u32) -> Data {
         self.slot_raw(i)
@@ -553,7 +556,7 @@ impl Map {
     }
 }
 unsafe fn replace(
-    this: &Map,
+    this: &View<'_, Map>,
     locks: &Stripes,
     blocking: bool,
     dest: usize,
@@ -616,7 +619,7 @@ unsafe fn replace(
     -ENOMEM
 }
 pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
-    let this = some_or_return!(base.cast::<Map>().as_ref(), -EINVAL as i32);
+    let this = some_or_return!(View::<Map>::new(base), -EINVAL as i32);
     return_if!(next_key.is_null(), -EINVAL as i32);
     let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
