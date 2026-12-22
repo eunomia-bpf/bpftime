@@ -13,7 +13,11 @@ endif
 .PHONY: build release test install clean deps
 release: mode := --release
 build release: deps
+ifneq ($(filter cuda,$(features)),)
+	+$(MAKE) -C attach/nv_attach_impl CARGO_TARGET_DIR=$(OUT) host HOST_FLAGS="$(mode) $(FLAGS)"
+else
 	+cargo build $(mode) $(FLAGS)
+endif
 ifneq ($(backends),)
 	+cargo build $(mode) --manifest-path syscall-server/aot/Cargo.toml --target-dir $(OUT) --locked --offline --features "$(backends)"
 endif
@@ -26,10 +30,6 @@ clean:
 	cargo clean
 deps:
 	@sh tools/build/frida.sh
-
-ifneq ($(filter cuda,$(features)),)
-build release: cuda-libs
-endif
 
 .PHONY: cuda cuda-libs benchmark inline-hook
 cuda:

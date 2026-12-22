@@ -239,11 +239,8 @@ mod executable {
 
     #[cfg(feature = "cuda")]
     pub(crate) fn cuda(name: &OsStr, dims: &[i32; 7]) -> Result<i32> {
-        extern "C" {
-            fn bpftime_cuda_run(name: Name, dims: *const i32) -> i32;
-        }
         let name = std::ffi::CString::new(name.as_bytes())?;
-        Ok(unsafe { bpftime_cuda_run(name.as_ptr(), dims.as_ptr()) })
+        Ok(unsafe { bpftime_nv_attach_impl::bpftime_cuda_run(name.as_ptr(), dims) })
     }
 }
 

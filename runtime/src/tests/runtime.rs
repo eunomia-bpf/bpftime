@@ -63,7 +63,7 @@ fn log_levels() {
 fn log_level_precedence() -> std::io::Result<()> {
     use std::{env, process::Command};
     if let Ok(expected) = env::var("BPFTIME_TEST_LOG_LEVEL") {
-        assert_eq!(Ok(bpftime_log_level(true)), expected.parse());
+        assert_eq!(Ok(log_level(true)), expected.parse());
         return Ok(());
     }
     // Isolate the environment from parallel tests.

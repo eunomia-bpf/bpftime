@@ -11,11 +11,12 @@ crate-type = ["rlib", "staticlib"]
 default = ["cli", "libbpf"]
 cli = ["dep:bpftime_standalone"]
 libbpf = []
-cuda = ["bpftime_kernel_user_map"]
+cuda = ["bpftime_kernel_user_map", "dep:bpftime-nv-attach-impl"]
 rocm = []
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
+bpftime-nv-attach-impl = { path = "../../attach/nv_attach_impl", optional = true }
 bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
 bpftime_kernel_user_map = { path = "../../attach/kernel_user_map_impl", optional = true }
 bpftime_trap = { path = "../../attach/trap_uprobe_attach_impl", optional = true }

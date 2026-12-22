@@ -35,7 +35,7 @@ unsafe fn native() -> u64 {
 
 #[cfg(target_os = "linux")]
 fixture!(isolated, unsupported_clock_preserves_errno, || unsafe {
-    assert_eq!(preserves_errno(33, || bpftime_rs_clock(12345)), 0);
+    assert_eq!(preserves_errno(33, || clock(12345)), 0);
 });
 
 fixture!(isolated, identity_after_two_forks, || unsafe {

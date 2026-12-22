@@ -177,20 +177,20 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     let p = buffer(fd, 65536, 0);
     unsafe {
         let perf = bpftime_perf_data(fd);
-        let lock = &raw const (*perf).write_lock;
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+        let lock = &(*perf).write_lock;
+        let guard = lock.acquire(true).unwrap();
         let before = bpftime_shm_lock_trylock_skips();
         *__errno_location() = 33;
         assert_eq!(write(fd, 0, 0), -16);
         assert_eq!(*__errno_location(), 33);
         assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
         assert_eq!((*perf).lost_records, 1);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
         assert_eq!(write(fd, 1, 10), 0);
         assert_eq!((*perf).lost_records, 0);
         Child::start(|| assert_eq!(write(fd, 2, 20), 0)).finish();
         drop(Child::stopped(|| {
-            assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+            let _guard = lock.acquire(true).unwrap();
             stop();
         }));
         assert_eq!(write(fd, 3, 30), 0);
@@ -200,12 +200,12 @@ fn fork_skips_contention_and_recovers_dead_writer() {
         assert_eq!(*head(p) - tail, 32 + 3 * 24);
         assert_eq!(*p.add(page() + tail as usize % 65536).cast::<u32>(), 2);
         assert_eq!(records(p, 65536), (vec![(1, 10), (2, 20), (3, 30)], 1));
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+        let guard = lock.acquire(true).unwrap();
         assert!(bpftime_ready(fd));
         assert_eq!((*perf).mapping.len, page() + 65536);
         assert_eq!(buffer(fd, 65536, 0), p);
         buffer(fd, 131072, -22);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
     }
 }
 
@@ -241,10 +241,10 @@ fn helper_preserves_affinity_and_errno() {
             }
         }
         assert_eq!(output(fd, 65535), u64::MAX);
-        let lock = &raw const (*bpftime_perf_data(pe)).write_lock;
-        assert_eq!(bpftime_shm_lock_acquire(lock, true), 0);
+        let lock = &(*bpftime_perf_data(pe)).write_lock;
+        let guard = lock.acquire(true).unwrap();
         assert_eq!(output(fd, 1), u64::MAX);
-        bpftime_shm_lock_release(lock);
+        drop(guard);
         assert_eq!(output(fd, 4), 0);
         assert_eq!(affinity(), before);
         let k = bpf_map_create(4, c"perf".as_ptr(), 4, 4, 1, null_mut());
@@ -559,7 +559,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         if workers == 0 && cpus == 1 {
             c.poll(false);
             pause_ms(150);
-            let before = bpftime_rs_clock(1);
+            let before = clock(1);
             c.poll(false);
             assert!(get(out, 0) >= 4);
             let (first, last) = (get(out, 2), get(out, 3));

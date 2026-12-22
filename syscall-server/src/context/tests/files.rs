@@ -38,13 +38,13 @@ fn dup3_equal_fd() {
         let fd = make_map(array(4));
         update(fd, 1, 0x1122334455667788);
         *__errno_location() = 33;
-        assert_eq!(bpftime_maps_dup(fd, fd), -EINVAL);
+        assert_eq!(maps_dup(fd, fd), -EINVAL);
         assert_eq!(*__errno_location(), 33);
         assert_eq!(lookup(fd, 1), 0x1122334455667788);
         update(fd, 1, 0x8877665544332211);
         update(fd, 0, 42);
         let other = check(fcntl(2, 0, 3));
-        assert_eq!(bpftime_maps_dup(fd, other), other);
+        assert_eq!(maps_dup(fd, other), other);
         assert_eq!(lookup(other, 0), 42);
         release(other);
         assert_eq!(lookup(fd, 0), 42);

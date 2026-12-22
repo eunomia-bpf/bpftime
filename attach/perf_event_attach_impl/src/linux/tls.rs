@@ -53,7 +53,7 @@ impl Tls {
         if let Some(v) = self.cache.iter().find(key) {
             return v.2;
         }
-        let now = bpftime_rs_clock(1);
+        let now = clock(1);
         if self.scans.iter().any(|&(p, t)| p == pid && now < t) {
             return 0;
         }

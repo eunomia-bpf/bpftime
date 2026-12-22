@@ -138,7 +138,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             (fd::reserve(3), a.name)
         };
         return fd::create(fd, |fd| {
-            bpftime_kprobe_create(fd, probe, offset, is_ret, counter)
+            probe_event(fd, 0, probe, offset, 8 + is_ret as i32, counter)
         });
     }
     let enabled = a.bits & 1 == 0;

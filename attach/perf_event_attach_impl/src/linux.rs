@@ -120,7 +120,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
             s.executing.store(0, Relaxed);
             s.ready.store(0, Release);
         }
-        bpftime_shm_lock_release(&slot.lock);
+        slot.lock.release();
     }
     drained
 }
@@ -222,7 +222,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
 impl State {
     unsafe fn poll(&mut self, ctx: Ptr) {
         self.drain(ctx);
-        let now = bpftime_rs_clock(1);
+        let now = clock(1);
         if now.wrapping_sub(self.last) < 5_000_000 {
             return;
         }

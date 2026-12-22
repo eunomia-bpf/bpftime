@@ -198,7 +198,7 @@ extern "C" {
     fn mkdtemp(template: *mut u8) -> *mut u8;
 }
 pub fn debug() -> bool {
-    unsafe { crate::bpftime_log_level(false) <= 1 }
+    bpftime_runtime::log_level(false) <= 1
 }
 pub fn temp() -> Option<PathBuf> {
     let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";

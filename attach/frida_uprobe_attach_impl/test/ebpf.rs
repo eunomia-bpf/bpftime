@@ -35,7 +35,7 @@ impl Program {
     }
     unsafe fn group(&mut self, id: u32) {
         for h in helpers(id) {
-            assert_eq!(bpftime_rs_register(&mut **self, h.id, h.name, h.func as Ptr), 0);
+            assert_eq!(register_helper(&mut **self, h.id, h.name, h.func as Ptr), 0);
         }
     }
     unsafe fn exec<T>(&self, context: &mut T) -> u64 {
@@ -175,7 +175,7 @@ unsafe fn filter() {
     let mut p = Program::new(&mut code, VM);
     p.group(1);
     assert_eq!(
-        bpftime_rs_register(&mut *p, 40, c"check".as_ptr(), check as Ptr),
+        register_helper(&mut *p, 40, c"check".as_ptr(), check as Ptr),
         0
     );
     assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
@@ -415,7 +415,7 @@ unsafe fn admission() {
         let mut code = [(id as u64) << 32 | 0x85, 0x95];
         let mut p = Program::new(&mut code, VM);
         assert_eq!(
-            bpftime_rs_register(&mut *p, id, c"unaudited".as_ptr(), unaudited as Ptr),
+            register_helper(&mut *p, id, c"unaudited".as_ptr(), unaudited as Ptr),
             0
         );
         assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);

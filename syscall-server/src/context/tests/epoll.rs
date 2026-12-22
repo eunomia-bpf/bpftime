@@ -133,7 +133,7 @@ fn registration_lifetime() {
         let fd = ring();
         add(ep, fd, 7);
         release(check(fcntl(2, 0, 3)));
-        let copy = check(bpftime_maps_dup(fd, -1));
+        let copy = check(maps_dup(fd, -1));
         release(fd);
         assert_eq!(bpftime_is_epoll_handler(ep), 1);
         let mut ev: [Event; 4] = zeroed();
@@ -155,11 +155,11 @@ fn registration_lifetime() {
         let (registered, other) = (ring(), ring());
         add(ep, registered, 7);
         bpftime_local_epoll_on_fd_close(registered);
-        assert_eq!(bpftime_maps_dup(other, registered), registered);
+        assert_eq!(maps_dup(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
         bpftime_local_epoll_on_fd_close(ep);
-        assert_eq!(bpftime_maps_dup(other, ep), ep);
+        assert_eq!(maps_dup(other, ep), ep);
         assert_eq!(
             (
                 bpftime_is_epoll_handler(ep),
