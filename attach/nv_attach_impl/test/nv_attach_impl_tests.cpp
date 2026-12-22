@@ -1,5 +1,6 @@
 #include "test.hpp"
 #include "nv_attach_impl.hpp"
+#include <iostream>
 
 using namespace bpftime;
 using namespace attach;
@@ -108,4 +109,18 @@ TEST_CASE("Probe kernels that no PTX pass modified are reported")
 	patched.insert("_Z9late_loadPi");
 	REQUIRE(find_unpatched_probe_kernels(entries, patched).empty());
 	REQUIRE(find_unpatched_probe_kernels(entries, {}).size() == 3);
+}
+
+int main(int argc, char **argv)
+{
+	int passed = 0;
+	for (const auto &[name, run] : nv_tests) {
+		if (argc > 1 && name != argv[1])
+			continue;
+		std::cerr << name << '\n';
+		run();
+		++passed;
+	}
+	std::cerr << passed << " tests passed\n";
+	return passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

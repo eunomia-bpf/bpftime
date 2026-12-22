@@ -45,7 +45,6 @@
 #include <atomic>
 #include <optional>
 #include <thread>
-#include "ptxpass/core.hpp"
 #include "ptx_pass_config.h"
 
 extern "C" char **environ;
@@ -55,6 +54,31 @@ using namespace attach;
 
 namespace bpftime::attach
 {
+extern "C" {
+ptx_config_handle *ptx_parse(const char *);
+bool ptx_matches(const ptx_config_handle *, int, const char *);
+char *ptx_request(const char *, const char *, const uint64_t *, size_t);
+char *ptx_response(const char *, bool *);
+char *ptx_compile(const uint64_t *, size_t, const char *, const char *, bool, bool);
+char *ptx_filter(const char *);
+char *ptx_compiled(const char *);
+void ptx_free(char *);
+}
+
+static std::string take_ptx(char *data)
+{
+	std::string result(data ? data : "");
+	ptx_free(data);
+	return result;
+}
+
+std::string filter_compiled_ptx_for_ebpf_program(std::string input,
+						 std::string new_func_name)
+{
+	return ".func " + new_func_name + " " +
+	       take_ptx(ptx_compiled(input.c_str()));
+}
+
 namespace
 {
 struct nv_attach_hook_state_holder {
@@ -171,12 +195,8 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 	}
 	struct pass_cfg_with_exec_path *matched = nullptr;
 	for (const auto &pd : this->pass_configurations) {
-		if (pd->pass_config.attach_type != attach_type)
-			continue;
-		ptxpass::AttachPointMatcher matcher(
-			pd->pass_config.attach_points);
-
-		if (matcher.matches(attach_point_name)) {
+		if (ptx_matches(pd->pass_config.get(), attach_type,
+				attach_point_name.c_str())) {
 			matched = pd.get();
 			break; // pass_definitions is sorted deterministically
 			       // by executable
@@ -525,9 +545,7 @@ nv_attach_impl::nv_attach_impl()
 		buf[0] = '\0';
 		print_config(buf.size(), buf.data());
 
-		nlohmann::json json;
-		auto parsed_cfg = ptxpass::parse_pass_config_from_string(
-			buf.data(), &json);
+		pass_config_ptr parsed_cfg(ptx_parse(buf.data()), ptx_drop);
 		if (!parsed_cfg) {
 			SPDLOG_ERROR("Invalid pass config JSON from {}",
 				     path.c_str());
@@ -535,10 +553,10 @@ nv_attach_impl::nv_attach_impl()
 			continue;
 		}
 		SPDLOG_INFO("Retrived config of {}", path.c_str());
-		SPDLOG_DEBUG("Config {}", json.dump(4));
+		SPDLOG_DEBUG("Config {}", buf.data());
 		this->pass_configurations.emplace_back(
 			std::make_unique<pass_cfg_with_exec_path>(
-				path, *parsed_cfg, print_config, process_input,
+				path, std::move(parsed_cfg), print_config, process_input,
 				handle));
 	}
 	{
@@ -895,40 +913,23 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			for (const auto &[_, hook_entry] : this->hook_entries) {
 				const auto &kernels = hook_entry.kernels;
 				for (const auto &kernel : kernels) {
-					std::vector<uint64_t> ebpf_inst_words;
-					ebpf_inst_words.assign(
-						(uint64_t *)(uintptr_t)hook_entry
-							.instuctions.data(),
-						(uint64_t *)(uintptr_t)hook_entry
-								.instuctions
-								.data() +
-							hook_entry.instuctions
-								.size()
-
-					);
-					ptxpass::runtime_request::RuntimeRequest
-						req;
-					auto &ri = req.input;
-					ri.full_ptx = current_ptx;
-					ri.to_patch_kernel = kernel;
-					ri.global_ebpf_map_info_symbol =
-						"map_info";
-					ri.ebpf_communication_data_symbol =
-						"constData";
-
-					req.set_ebpf_instructions(
-						ebpf_inst_words);
-					nlohmann::json in;
-					ptxpass::runtime_request::to_json(in,
-									  req);
-					auto input_json = in.dump();
+					const auto &insns = hook_entry.instuctions;
+					static_assert(sizeof(ebpf_inst) == sizeof(uint64_t));
+					std::vector<uint64_t> words(insns.size());
+					if (!words.empty())
+						std::memcpy(words.data(), insns.data(),
+							    words.size() * sizeof(uint64_t));
+					auto input_json = take_ptx(ptx_request(
+						current_ptx.c_str(), kernel.c_str(),
+						words.data(), words.size()));
+					if (input_json.empty())
+						return;
 					SPDLOG_DEBUG("Input: {}", input_json);
 					auto sha256_string =
 						sha256(input_json.data(),
 						       input_json.size());
 
-					ptxpass::runtime_response::RuntimeResponse
-						resp;
+					pass_response resp;
 
 					cache_mutex.lock();
 					if (auto itr = this->patch_cache.find(
@@ -945,7 +946,6 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 							"Patching request {} not found in cache, patching..",
 							sha256_string);
 						bool parsed = false;
-						std::string last_parse_error;
 						constexpr size_t kMinBufBytes =
 							1U << 20; // 1 MiB
 						constexpr size_t kMaxBufBytes =
@@ -975,9 +975,7 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 											.c_str(),
 										len,
 										buf.data());
-							if (err !=
-							    ptxpass::ExitCode::
-								    Success) {
+							if (err != 0) {
 								SPDLOG_ERROR(
 									"Unable to run pass on kernel {}: {}",
 									kernel,
@@ -985,34 +983,18 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 								return;
 							}
 
-							auto json = nlohmann::json::parse(
-								buf.data(), nullptr, false, true);
-							auto ptx_it = json.is_object() ?
-									      json.find("output_ptx") :
-									      json.end();
-							auto mod_it = json.is_object() ?
-									      json.find("modified") :
-									      json.end();
-							if (!json.is_discarded() &&
-							    ptx_it != json.end() && ptx_it->is_string() &&
-							    mod_it != json.end() && mod_it->is_boolean()) {
-								resp.output_ptx =
-									ptx_it->get_ref<const std::string &>();
-								resp.modified = mod_it->get<bool>();
+							if (auto *out = ptx_response(buf.data(), &resp.modified)) {
+								resp.output_ptx = take_ptx(out);
 								parsed = true;
 								break;
 							}
-							last_parse_error = json.is_discarded() ?
-										   "invalid or truncated JSON" :
-										   "missing output_ptx/modified fields";
 						}
 						if (!parsed) {
 							SPDLOG_ERROR(
-								"Unable to parse PTX pass output for kernel {} (max {} MiB), last error: {}",
+								"Unable to parse PTX pass output for kernel {} (max {} MiB)",
 								kernel,
 								(kMaxBufBytes >>
-								 20),
-								last_parse_error);
+								 20));
 							return;
 						}
 						std::lock_guard<std::mutex>
@@ -1032,8 +1014,8 @@ nv_attach_impl::hack_fatbin(std::map<std::string, std::string> all_ptx)
 			}
 			if (!should_add_trampoline)
 				return;
-			current_ptx = ptxpass::filter_out_version_headers_ptx(
-				TRAMPOLINE_PTX + current_ptx);
+			current_ptx = take_ptx(ptx_filter(
+				(TRAMPOLINE_PTX + current_ptx).c_str()));
 			std::lock_guard<std::mutex> _guard(map_mutex);
 			ptx_out["patched." + file_name] = std::make_tuple(
 				current_ptx, should_add_trampoline);
@@ -1119,16 +1101,16 @@ int nv_attach_impl::run_attach_entry_on_gpu(int attach_id, int run_count,
 	for (const auto &insts : insts) {
 		ebpf_words.push_back(*(uint64_t *)(uintptr_t)&insts);
 	}
-	auto raw_ebpf_ptx = ptxpass::compile_ebpf_to_ptx_from_words(
-		ebpf_words, sm_arch.c_str(), "bpf_main", false, false);
+	auto raw_ebpf_ptx = take_ptx(ptx_compile(ebpf_words.data(), ebpf_words.size(),
+					       sm_arch.c_str(), "bpf_main", false, false));
 	if (raw_ebpf_ptx.empty()) {
 		SPDLOG_ERROR("Unable to compile eBPF program to PTX");
 		return -1;
 	}
-	auto ptx = ptxpass::filter_out_version_headers_ptx(
-		rewrite_ptx_target(TRAMPOLINE_PTX, sm_arch) +
-		filter_compiled_ptx_for_ebpf_program(std::move(raw_ebpf_ptx),
-						     "bpf_main"));
+	auto ptx = take_ptx(ptx_filter(
+		(rewrite_ptx_target(TRAMPOLINE_PTX, sm_arch) +
+		 filter_compiled_ptx_for_ebpf_program(
+			 std::move(raw_ebpf_ptx), "bpf_main")).c_str()));
 	{
 		const std::string to_replace = ".func bpf_main";
 

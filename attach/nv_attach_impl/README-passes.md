@@ -34,22 +34,13 @@ bash example/gpu/cuda-counter/run_nv_ptx_passes.sh
 
 ### Troubleshooting
 - If `/tmp/bpftime-recompile-nvcc/main.ptx` is not generated:
-  - Verify that the following three executables exist:
-    - `build/attach/nv_attach_impl/pass/ptxpass_kprobe_entry/ptxpass_kprobe_entry`
-    - `build/attach/nv_attach_impl/pass/ptxpass_kretprobe/ptxpass_kretprobe`
-    - `build/attach/nv_attach_impl/pass/ptxpass_kprobe_memcapture/ptxpass_kprobe_memcapture`
+  - Check the shared libraries under `build/attach/nv_attach_impl/pass/`. Each target has its own directory containing `lib<target>.so`.
+  - The targets are `ptxpass_kprobe_entry`, `ptxpass_kretprobe` and `ptxpass_kprobe_memcapture`. Set `BPFTIME_PTXPASS_LIBRARIES` to a colon-separated list of library paths to override them.
 
-### Pass Standalone Executable & Configuration (JSON-only I/O)
-- **Path:** `attach/nv_attach_impl/pass/ptxpass_*`
-  - All passes communicate via JSON-structured data through stdin/stdout (plain text PTX is no longer accepted):
-    - **Input (stdin):**
-      - `full_ptx`: string, the complete PTX to be processed.
-      - `to_patch_kernel`: string, the name of the target kernel (optional).
-      - `global_ebpf_map_info_symbol`: string, defaults to `map_info`.
-      - `ebpf_communication_data_symbol`: string, defaults to `constData`.
-      - Other pass-specific fields (e.g., `source_symbol`, `copy_bytes`, `align_bytes` for memcapture).
-    - **Output (stdout):**
-      - `output_ptx`: string, the transformed PTX (an empty string or omitted field indicates no modifications).
-  - The `PTX_ATTACH_POINT` environment variable is passed to specify the current attachment point being processed.
-  - **Note:** Stdin only accepts JSON. Non-JSON input will cause the program to error out and exit immediately.
-- **Default JSON configurations** are located at: `attach/nv_attach_impl/configs/ptxpass/*.json`. They document the configuration each pass binary returns from its `print_config()` entrypoint and can be used as templates for custom settings; editing them does not change runtime behaviour.
+### Pass interface
+
+The host loads each library and calls `print_config(int length, char *out)` to discover its attach type and inclusion and exclusion patterns. The bundled defaults live in `pass/src/lib.rs`.
+
+`process_input(const char *input, int length, char *out)` accepts a NUL-terminated JSON request. The `input` object carries `full_ptx`, `to_patch_kernel`, `global_ebpf_map_info_symbol` and `ebpf_communication_data_symbol`. The top-level `ebpf_instructions` array stores each instruction as unsigned `upper_32bit` and `lower_32bit` fields.
+
+On success the pass returns zero and writes a JSON object with `output_ptx` and `modified`. The buffer length includes the terminating NUL. The host retries truncated output with a larger buffer.

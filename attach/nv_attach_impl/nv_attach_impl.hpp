@@ -3,7 +3,6 @@
 #include "ebpf_inst.h"
 #include "nv_attach_utils.hpp"
 #include "ptx_compiler/ptx_compiler.hpp"
-#include "ptxpass/core.hpp"
 #include <base_attach_impl.hpp>
 #include <chrono>
 #include <cstdint>
@@ -73,19 +72,23 @@ struct nv_attach_entry {
 	struct pass_cfg_with_exec_path *config;
 };
 
+struct ptx_config_handle;
+extern "C" void ptx_drop(ptx_config_handle *);
+using pass_config_ptr = std::unique_ptr<ptx_config_handle, decltype(&ptx_drop)>;
+
 struct pass_cfg_with_exec_path {
 	std::filesystem::path executable_path;
-	ptxpass::pass_config::PassConfig pass_config;
+	pass_config_ptr pass_config;
 	print_config_fn print_config;
 	process_input_fn process_input;
 
 	void *handle;
 
 	pass_cfg_with_exec_path(std::filesystem::path path,
-				ptxpass::pass_config::PassConfig config,
+				pass_config_ptr config,
 				print_config_fn print_config,
 				process_input_fn process_input, void *handle)
-		: executable_path(path), pass_config(config),
+		: executable_path(path), pass_config(std::move(config)),
 		  print_config(print_config), process_input(process_input),
 		  handle(handle)
 	{
@@ -225,8 +228,11 @@ class nv_attach_impl final : public base_attach_impl {
 	// discovered pass definitions
 	std::vector<std::unique_ptr<pass_cfg_with_exec_path>>
 		pass_configurations;
-	std::map<std::string, ptxpass::runtime_response::RuntimeResponse>
-		patch_cache;
+	struct pass_response {
+		std::string output_ptx;
+		bool modified = false;
+	};
+	std::map<std::string, pass_response> patch_cache;
 	// Probe kernels that a PTX pass has modified in some ingested module.
 	// Written by hack_fatbin() together with its patched PTX output.
 	std::set<std::string> patched_probe_kernels;
