@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use bpftime_runtime::*;
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 const EBUSY: i32 = 16;
 const ENOSPC: i32 = 28;
 const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 
-extern "C" {
+unsafe extern "C" {
     #[cfg_attr(test, link_name = "test_libbpf_num_possible_cpus")]
-    fn libbpf_num_possible_cpus() -> i32;
+    safe fn libbpf_num_possible_cpus() -> i32;
     #[cfg_attr(test, link_name = "test_bpf_map_lookup_elem")]
     fn bpf_map_lookup_elem(fd: i32, key: Key, value: *mut u8) -> i32;
     fn bpf_map_update_elem(fd: i32, key: Key, value: Key, flags: u64) -> i32;
@@ -32,62 +31,57 @@ struct Map {
     slots: u32,
     next: AtomicUsize,
 }
+#[forbid(unsafe_code)]
 fn stride(size: u32) -> usize {
     (size as usize + 7) & !7
-}
-unsafe fn cpus(ty: i32) -> i32 {
-    if ty != PERCPU {
-        return 1;
-    }
-    let n = libbpf_num_possible_cpus();
-    if n > 0 {
-        n
-    } else {
-        bpftime_possible_cpus().max(1)
-    }
 }
 // Local arrays store dense elements. Kernel lookups rotate through aligned
 // copies, targeting 256 KiB while retaining at least 16 full-width values.
 #[forbid(unsafe_code)]
-fn layout(a: Attr, cpus: usize) -> (usize, usize) {
+fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && (a.kernel_bpf_map_id as i32) <= 0 {
-        return (a.value_size as usize * a.max_ents as usize, 0);
+        return (a.value_size as usize * a.max_ents as usize, 0, 1);
     }
-    let width = stride(a.value_size).saturating_mul(cpus);
+    let cpus = match a.ty {
+        PERCPU => match libbpf_num_possible_cpus() {
+            n if n > 0 => n,
+            _ => bpftime_possible_cpus().max(1),
+        },
+        _ => 1,
+    };
+    let width = stride(a.value_size).saturating_mul(cpus as usize);
     let slots = (256 * 1024 / width.max(1)).clamp(16, 256);
-    (width, slots)
+    (width, slots, cpus)
 }
 
-pub(super) unsafe fn size(a: Attr) -> usize {
+#[forbid(unsafe_code)]
+pub(super) fn size(a: Attr) -> usize {
     if a.ty == PERF {
         return size_of::<perf::Perf>();
     }
-    let (width, slots) = layout(a, cpus(a.ty) as usize);
+    let (width, slots, _) = layout(a);
     size_of::<Map>().saturating_add(width.saturating_mul(slots.max(1)))
 }
 pub(super) unsafe fn init(slot: i32, a: Attr, p: Ptr) {
     let slot = slot as u32;
+    let id = a.kernel_bpf_map_id as i32;
     if a.ty == PERF {
-        return perf::init(slot, a.kernel_bpf_map_id as i32, p);
+        return p.cast::<perf::Perf>().write(perf::Perf::new(slot, id));
     }
-    let cpus = cpus(a.ty);
-    let (bytes, slots) = layout(a, cpus as usize);
+    let (bytes, slots, cpus) = layout(a);
     let mut m = Map {
         ty: a.ty,
         bytes,
         size: a.value_size,
         count: a.max_ents,
-        id: a.kernel_bpf_map_id as i32,
+        id,
         cpus,
         slot,
         slots: slots as u32,
         next: AtomicUsize::new(0),
     };
-    if (a.kernel_bpf_map_id as i32) > 0 && (a.ty != ARRAY || a.value_size == 0 || a.max_ents == 0) {
-        if let Some(info) = Fd::open(a.kernel_bpf_map_id as i32)
-            .ok()
-            .and_then(|fd| fd.info())
-        {
+    if id > 0 && (a.ty != ARRAY || a.value_size == 0 || a.max_ents == 0) {
+        if let Some(info) = Fd::open(id).ok().and_then(|fd| fd.info()) {
             m.size = info.size;
             if a.ty == ARRAY {
                 m.count = info.count;
@@ -124,6 +118,7 @@ static LOCAL: [Local; SLOTS] = [const {
 // Bound the child scan before a pin or retirement can become visible.
 static LOCAL_END: AtomicUsize = AtomicUsize::new(0);
 
+#[forbid(unsafe_code)]
 fn local_slot(slot: u32) -> Option<&'static Local> {
     let i = slot as usize;
     let slot = LOCAL.get(i)?;
@@ -219,6 +214,7 @@ impl Local {
     // A different process may have recycled the shared slot without
     // running destroy here. Retire both the mapping and the descriptor.
     #[inline(always)]
+    #[forbid(unsafe_code)]
     fn get_or_open(&self, id: i32, open: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let key = (id as u32 as u64) << 32;
         let cached = self.handle.load(SeqCst);
@@ -253,7 +249,43 @@ impl Local {
     }
 }
 
+#[forbid(unsafe_code)]
 impl Map {
+    fn lookup_slot(
+        &self,
+        size: u32,
+        values: *mut u8,
+        lookup: impl FnOnce(*mut u8) -> i32,
+    ) -> Result<*mut u8, i32> {
+        let n = match self.ty {
+            PERCPU => stride(size) * self.cpus as usize,
+            _ => size as usize,
+        };
+        let slots = self.slots as usize;
+        let total = slots.saturating_mul(self.bytes);
+        if n == 0 || n > self.bytes || total == 0 || total > isize::MAX as usize {
+            return Err(-EINVAL);
+        }
+        // Keep the slab's provenance. Never borrow adjacent live slots mutably.
+        let cur = self.next.fetch_add(1, Relaxed);
+        let dst = values.wrapping_add(cur % slots * self.bytes);
+        let rc = lookup(dst);
+        if rc == 0 {
+            return Ok(dst);
+        }
+        // Only reclaim if nobody advanced past the failed reservation.
+        let _ = self
+            .next
+            .compare_exchange(cur.wrapping_add(1), cur, Relaxed, Relaxed);
+        Err(rc)
+    }
+
+    fn retire(&self) {
+        if let Some(l) = local_slot(self.slot) {
+            l.retire();
+        }
+    }
+
     #[inline(always)]
     fn local(&self) -> Result<(Pin, i32), i32> {
         let l = local_slot(self.slot).ok_or(-ENOSPC)?;
@@ -276,140 +308,88 @@ pub(super) unsafe fn destroy(ty: i32, p: Ptr) {
     if ty == PERF {
         return perf::destroy(&*p.cast());
     }
-    if let Some(l) = local_slot((*p.cast::<Map>()).slot) {
-        l.retire();
-    }
+    (*p.cast::<Map>()).retire();
 }
 
-enum Target {
-    Memory(*mut u8, usize, Option<Pin>),
-    Kernel(Pin, i32, usize),
+enum Operation {
+    Lookup,
+    Update(Key, u64),
+    Delete,
 }
+
+// A lookup returns the value address. Writes return only the status, including
+// the original libbpf error. Keep the descriptor pinned through the last use.
 #[inline(always)]
-unsafe fn target(m: &Map, p: Ptr, k: Key, writing: bool) -> Result<Target, i32> {
-    if m.ty != ARRAY {
-        let bytes = if m.ty == PERCPU {
-            stride(m.size) * m.cpus as usize
-        } else {
-            m.size as usize
-        };
-        let (pin, fd) = m.local()?;
-        return Ok(Target::Kernel(pin, fd, bytes));
+unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32> {
+    use Operation::*;
+    let index = || k.cast::<u32>().read_unaligned();
+    if ty == PERF {
+        if k.is_null() {
+            return Err(-EINVAL);
+        }
+        let i = index();
+        if i > i32::MAX as u32 || i >= (*p.cast::<perf::Perf>()).count {
+            return Err(-EINVAL);
+        }
+        return Ok(p.cast());
     }
-    if k.is_null() {
+    let m = &*p.cast::<Map>();
+    let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
+    if m.ty == ARRAY && k.is_null() {
         return Err(-EINVAL);
     }
-    let (base, size, step, pin, i) = if m.id <= 0 {
-        let i = k.cast::<u32>().read_unaligned();
-        if i >= m.count {
-            return Err(-ENOENT);
-        }
-        (
-            p.cast::<Map>().add(1).cast(),
-            m.size,
-            m.size as usize,
-            None,
-            i,
-        )
+    let (pin, fd);
+    let (base, size, count, step, mapped) = if m.ty == ARRAY && m.id <= 0 {
+        (values, m.size, m.count, m.size as usize, None)
     } else {
-        let (pin, fd) = m.local()?;
+        (pin, fd) = m.local()?;
         let l = pin.0;
-        let base = l.base.load(Relaxed);
-        let size = l.size.load(Relaxed);
+        let (base, size) = match m.ty {
+            ARRAY => (l.base.load(Relaxed), l.size.load(Relaxed)),
+            _ => (null_mut(), m.size),
+        };
         if base.is_null() {
-            return Ok(Target::Kernel(pin, fd, size as usize));
+            // The kernel validates keys first, including invalid non-null addresses.
+            let rc = match op {
+                Lookup => {
+                    return m.lookup_slot(size, values, |dst| bpf_map_lookup_elem(fd, k, dst))
+                }
+                Update(v, flags) => bpf_map_update_elem(fd, k, v, flags),
+                Delete => bpf_map_delete_elem(fd, k),
+            };
+            return if rc == 0 { Ok(null_mut()) } else { Err(rc) };
         }
-        let i = k.cast::<u32>().read_unaligned();
-        if i >= l.count.load(Relaxed) {
-            return Err(-ENOENT);
-        }
-        if writing && l.readonly.load(Relaxed) {
-            return Err(-EPERM);
-        }
-        (base, size, stride(size), Some(pin), i)
+        (base, size, l.count.load(Relaxed), stride(size), Some(l))
     };
-    Ok(Target::Memory(
-        base.add(i as usize * step),
-        size as usize,
-        pin,
-    ))
-}
-
-// A result lives until the ring wraps back to its slot. The cursor and
-// values share the map allocation across threads and processes.
-unsafe fn kernel_lookup(m: &Map, p: Ptr, fd: i32, k: Key) -> *mut u8 {
-    let count = m.slots as usize;
-    let Some(total) = count.checked_mul(m.bytes) else {
-        return null_mut();
-    };
-    if total == 0 || total > isize::MAX as usize {
-        return null_mut();
+    let i = index();
+    if i >= count {
+        return Err(-ENOENT);
     }
-    // Other slots may still be in use. Never borrow the whole ring mutably.
-    let values =
-        core::slice::from_raw_parts(p.cast::<Map>().add(1).cast::<UnsafeCell<u8>>(), total);
-    let cur = m.next.fetch_add(1, Relaxed);
-    let idx = cur % count;
-    let dst = values[idx * m.bytes..][..m.bytes]
-        .as_ptr()
-        .cast_mut()
-        .cast::<u8>();
-    if bpf_map_lookup_elem(fd, k, dst) != 0 {
-        // Reclaim a failed reservation only if nobody advanced past it.
-        let _ = m
-            .next
-            .compare_exchange(cur.wrapping_add(1), cur, Relaxed, Relaxed);
-        return null_mut();
+    let dst = base.add(i as usize * step);
+    match op {
+        Lookup => return Ok(dst),
+        _ if mapped.is_some_and(|l| l.readonly.load(Relaxed)) => return Err(-EPERM),
+        Update(v, _) => dst.copy_from(v, size as usize),
+        Delete => dst.write_bytes(0, size as usize),
     }
-    dst
+    Ok(null_mut())
 }
 
 pub(super) unsafe fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
-    if ty == PERF {
-        return if (*p.cast::<perf::Perf>()).valid(k) {
-            p.cast()
-        } else {
-            null_mut()
-        };
-    }
-    let m = &*p.cast::<Map>();
-    match target(m, p, k, false) {
-        Ok(Target::Memory(dst, _, _pin)) => dst,
-        Ok(Target::Kernel(_pin, fd, n)) if n != 0 && n <= m.bytes => kernel_lookup(m, p, fd, k),
-        _ => null_mut(),
-    }
-}
-unsafe fn write(ty: i32, p: Ptr, k: Key, value: Option<Key>, flags: u64) -> i32 {
-    if ty == PERF {
-        return if (*p.cast::<perf::Perf>()).valid(k) {
-            0
-        } else {
-            -EINVAL
-        };
-    }
-    match target(&*p.cast(), p, k, true) {
-        Err(e) => e,
-        Ok(Target::Kernel(_pin, fd, _)) => match value {
-            Some(v) => bpf_map_update_elem(fd, k, v, flags),
-            None => bpf_map_delete_elem(fd, k),
-        },
-        Ok(Target::Memory(dst, n, _pin)) => {
-            match value {
-                Some(v) => dst.copy_from(v, n),
-                None => dst.write_bytes(0, n),
-            }
-            0
-        }
-    }
+    access(ty, p, k, Operation::Lookup).unwrap_or(null_mut())
 }
 pub(super) unsafe fn update(ty: i32, p: Ptr, k: Key, v: Key, f: u64) -> i64 {
     if v.is_null() && ty != PERF {
         return -i64::from(EINVAL);
     }
-    write(ty, p, k, Some(v), f).into()
+    access(ty, p, k, Operation::Update(v, f))
+        .err()
+        .map_or(0, i64::from)
 }
 pub(super) unsafe fn delete(ty: i32, p: Ptr, k: Key) -> i64 {
-    write(ty, p, k, None, 0).into()
+    access(ty, p, k, Operation::Delete)
+        .err()
+        .map_or(0, i64::from)
 }
 pub(super) unsafe fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
     let count = match ty {
@@ -435,18 +415,12 @@ pub(super) unsafe fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
     }
 }
 
+#[forbid(unsafe_code)]
 fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
     match key {
-        None => Ok(0),
-        Some(i) if i >= count => {
-            if ty == PERF {
-                Err(-EINVAL)
-            } else {
-                Ok(0)
-            }
-        }
-        Some(i) if i + 1 == count => Err(-ENOENT),
-        Some(i) => Ok(i + 1),
+        Some(i) if i >= count && ty == PERF => Err(-EINVAL),
+        Some(i) if i < count => (i + 1 < count).then_some(i + 1).ok_or(-ENOENT),
+        _ => Ok(0),
     }
 }
 
@@ -480,7 +454,7 @@ mod tests {
         static INFO_FD: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
     }
 
-    // Keep tests independent of a system libbpf installation.
+    // Only BPF_MAP_CREATE and BPF_OBJ_GET_INFO_BY_FD use this fixed test prefix.
     fn bpf(cmd: i32, attr: [u64; 2]) -> i32 {
         extern "C" {
             fn syscall(number: i64, ...) -> i64;
@@ -492,27 +466,27 @@ mod tests {
         };
         let rc = unsafe { syscall(nr, cmd, attr.as_ptr(), size_of::<[u64; 2]>()) };
         if rc < 0 {
-            return -std::io::Error::last_os_error().raw_os_error().unwrap();
+            return -errno();
         }
         rc as i32
     }
 
     // Only the stand-in descriptors need synthetic metadata.
     #[export_name = "test_bpf_obj_get_info_by_fd"]
-    unsafe extern "C" fn map_info(fd: i32, info: *mut Info, _: *mut u32) -> i32 {
+    extern "C" fn map_info(fd: i32, info: &mut Info, _: &mut u32) -> i32 {
         INFO_FD.set(Some(fd));
         let Ok(path) = std::fs::read_link(std::format!("/proc/self/fd/{fd}")) else {
             return -1;
         };
-        (*info).size = VALUE_SIZE.get().0;
-        (*info).id = match path.to_str() {
+        info.size = VALUE_SIZE.get().0;
+        info.id = match path.to_str() {
             Some("/dev/null") => 41,
             Some("/dev/zero") => 42,
             Some("/dev/full") => 43,
             _ => {
                 // BPF_OBJ_GET_INFO_BY_FD
                 let len = size_of::<Info>() as u64;
-                return bpf(15, [fd as u64 | (len << 32), info as u64]);
+                return bpf(15, [fd as u64 | (len << 32), info as *mut Info as u64]);
             }
         };
         0
@@ -560,7 +534,6 @@ mod tests {
             len: usize,
         }
         extern "C" {
-            fn getpid() -> i32;
             fn process_vm_readv(
                 pid: i32,
                 dst: &Iovec,
@@ -586,8 +559,30 @@ mod tests {
         fn _exit(status: i32) -> !;
     }
 
-    // Use the real size/init hooks and share the backing store across fork.
-    fn with_map(slot: i32, ty: i32, value_size: u32, width: usize, run: impl FnOnce(Ptr)) {
+    fn child_succeeds(check: impl FnOnce() -> bool) {
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                after_fork();
+                _exit(i32::from(!check()));
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+    }
+
+    // Borrow live results only within the mapping. Shared words allow a slot
+    // to be reused without creating immutable references to its contents.
+    type Lookup<'a> = dyn Fn(Key) -> Option<&'a [AtomicU64]> + Sync + 'a;
+    fn with_map(
+        slot: i32,
+        ty: i32,
+        value_size: u32,
+        width: usize,
+        run: impl for<'a> FnOnce(&'a Map, &'a Lookup<'a>),
+    ) {
         let a = Attr {
             ty,
             value_size,
@@ -605,7 +600,14 @@ mod tests {
             assert_eq!(m.bytes, width);
             assert_eq!(len, size_of::<Map>() + width * m.slots as usize);
             drop(m.local().unwrap()); // Publish the descriptor before racing lookups.
-            run(p);
+            assert!(width.is_multiple_of(8));
+            let map = AtomicPtr::new(p);
+            run(m, &|key| {
+                let dst = lookup(ty, map.load(Relaxed), key);
+                let words = dst.cast::<AtomicU64>();
+                (!words.is_null() && words.is_aligned())
+                    .then(|| core::slice::from_raw_parts(words, width / 8))
+            });
             destroy(ty, p);
             assert_eq!(munmap(p, len), 0);
         }
@@ -613,27 +615,22 @@ mod tests {
 
     #[test]
     fn concurrent_nested_lookups_preserve_live_results() {
-        with_map(14, HASH, 8, 8, |p| {
-            assert_eq!(unsafe { (*p.cast::<Map>()).slots }, 256);
-            let map = AtomicPtr::new(p);
+        with_map(14, HASH, 8, 8, |m, get| {
+            assert_eq!(m.slots, 256);
             let barrier = Barrier::new(16);
             thread::scope(|scope| {
                 for id in 0..16u64 {
-                    let (map, barrier) = (&map, &barrier);
-                    scope.spawn(move || unsafe {
-                        let p = map.load(Relaxed);
+                    let barrier = &barrier;
+                    scope.spawn(move || {
                         let mut intact = true;
                         for round in 0..128 {
                             let key = (round * 16 + id) * 3;
                             let keys = [key, key + 1, key + 2];
-                            let results = keys
-                                .each_ref()
-                                .map(|k| lookup(HASH, p, (k as *const u64).cast()));
+                            let results = keys.map(|key| get((&raw const key).cast()));
                             barrier.wait();
-                            for (i, &ptr) in results.iter().enumerate() {
-                                intact &= !ptr.is_null()
-                                    && !results[..i].contains(&ptr)
-                                    && ptr.cast::<u64>().read() == keys[i];
+                            for (key, slot) in keys.iter().zip(results) {
+                                // Distinct keys cannot all match if any two slots alias.
+                                intact &= slot.is_some_and(|s| s[0].load(Relaxed) == *key);
                             }
                             barrier.wait();
                         }
@@ -648,17 +645,16 @@ mod tests {
     #[test]
     fn invalid_non_null_key_returns_efault_without_churning_slots() {
         const EFAULT: i32 = 14;
-        with_map(15, HASH, 8, 8, |p| unsafe {
+        with_map(15, HASH, 8, 8, |m, get| {
             let key = 42u64;
-            let live = lookup(HASH, p, (&raw const key).cast());
-            assert!(!live.is_null());
+            let live = get((&raw const key).cast()).unwrap();
             let bad = core::ptr::without_provenance::<c_void>(1);
             for _ in 0..300 {
-                assert!(lookup(HASH, p, bad.cast()).is_null());
-                assert_eq!(*__errno_location(), EFAULT);
+                assert!(get(bad.cast()).is_none());
+                assert_eq!(errno(), EFAULT);
             }
-            assert_eq!((*p.cast::<Map>()).next.load(Relaxed), 1);
-            assert_eq!(live.cast::<u64>().read(), key);
+            assert_eq!(m.next.load(Relaxed), 1);
+            assert_eq!(live[0].load(Relaxed), key);
         });
     }
 
@@ -666,17 +662,15 @@ mod tests {
     fn wide_and_per_cpu_values_exceeding_64kib() {
         const WIDTH: usize = 96 * 1024;
         for (ty, size) in [(HASH, 96 * 1024), (PERCPU, 24 * 1024 - 1)] {
-            with_map(16, ty, size, WIDTH, |p| unsafe {
-                assert_eq!((*p.cast::<Map>()).slots, 16);
-                let first = std::vec![0x35; WIDTH];
-                let second = std::vec![0x87; WIDTH];
-                let a = lookup(ty, p, first.as_ptr());
-                let b = lookup(ty, p, second.as_ptr());
-                assert!(!a.is_null() && !b.is_null());
-                assert!(a.cast::<u64>().is_aligned());
-                assert_eq!(b.addr() - a.addr(), WIDTH);
-                assert_eq!(core::slice::from_raw_parts(a, WIDTH), first);
-                assert_eq!(core::slice::from_raw_parts(b, WIDTH), second);
+            with_map(16, ty, size, WIDTH, |m, get| {
+                assert_eq!(m.slots, 16);
+                let [a, b] =
+                    [0x35u8, 0x87].map(|byte| get(std::vec![byte; WIDTH].as_ptr()).unwrap());
+                assert_eq!(b.as_ptr().addr() - a.as_ptr().addr(), WIDTH);
+                for (slot, byte) in [(a, 0x35), (b, 0x87)] {
+                    let expected = u64::from_ne_bytes([byte; 8]);
+                    assert!(slot.iter().all(|word| word.load(Relaxed) == expected));
+                }
             });
         }
     }
@@ -684,48 +678,33 @@ mod tests {
     #[test]
     fn sustained_lookups_across_generations_and_fork() {
         for generation in 0..2u64 {
-            with_map(17, HASH, 8, 8, |p| unsafe {
-                let mut parent = null_mut();
-                for key in 0..1024u64 {
-                    parent = lookup(HASH, p, (&raw const key).cast());
-                    assert!(!parent.is_null());
-                    assert_eq!(parent.cast::<u64>().read(), key);
+            with_map(17, HASH, 8, 8, |m, get| {
+                let read = |key: u64| get((&raw const key).cast());
+                let mut parent = &[][..];
+                for key in 0..1024 {
+                    parent = read(key).unwrap();
+                    assert_eq!(parent[0].load(Relaxed), key);
                 }
-                assert!(!parent.is_null());
-                let pid = fork();
-                if pid == 0 {
-                    after_fork();
-                    let child = lookup(HASH, p, (&raw const generation).cast());
-                    let ok = !child.is_null()
-                        && child != parent
-                        && child.cast::<u64>().read() == generation;
-                    _exit(i32::from(!ok));
-                }
-                assert!(pid > 0);
-                let mut status = 0;
-                assert_eq!(waitpid(pid, &mut status, 0), pid);
-                assert_eq!(status, 0);
-                assert_eq!(parent.cast::<u64>().read(), 1023);
-                assert_eq!((*p.cast::<Map>()).next.load(Relaxed), 1025);
+                child_succeeds(|| {
+                    read(generation).is_some_and(|child| {
+                        !core::ptr::eq(child, parent) && child[0].load(Relaxed) == generation
+                    })
+                });
+                assert_eq!(parent[0].load(Relaxed), 1023);
+                assert_eq!(m.next.load(Relaxed), 1025);
             });
         }
     }
 
     #[test]
     fn fork_does_not_inherit_pins_from_other_threads() {
-        let mut m = test_map(13);
+        let m = test_map(13);
         let (pin, fd) = m.local().unwrap();
-        thread::spawn(move || unsafe {
-            let pid = fork();
-            if pid == 0 {
-                after_fork();
-                destroy(m.ty, (&raw mut m).cast());
-                _exit(i32::from(m.local().is_err()));
-            }
-            assert!(pid > 0);
-            let mut status = 0;
-            assert_eq!(waitpid(pid, &mut status, 0), pid);
-            assert_eq!(status, 0);
+        thread::spawn(move || {
+            child_succeeds(|| {
+                m.retire();
+                m.local().is_ok()
+            })
         })
         .join()
         .unwrap();
@@ -740,9 +719,9 @@ mod tests {
         let m = test_map(12);
         let (pin, fd) = m.local().unwrap();
         thread::spawn(move || {
-            let mut next = Map { id: 42, ..m };
+            let next = Map { id: 42, ..m };
             assert_eq!(next.local().err(), Some(-EBUSY));
-            unsafe { destroy(next.ty, (&raw mut next).cast()) };
+            next.retire();
             assert_eq!(next.local().err(), Some(-EBUSY));
         })
         .join()
@@ -786,9 +765,11 @@ mod tests {
         let fd = slot.get_or_open(41, || open("/dev/null")).unwrap();
         let (mut reader, writer) = std::io::pipe().unwrap();
         // Atomically close the cached fd and reuse its exact number.
-        assert_eq!(unsafe { dup2(writer.as_raw_fd(), fd) }, fd);
+        let mut host = unsafe {
+            assert_eq!(dup2(writer.as_raw_fd(), fd), fd);
+            File::from_raw_fd(fd)
+        };
         drop(writer);
-        let mut host = unsafe { File::from_raw_fd(fd) };
         let new = slot.get_or_open(43, || open("/dev/full")).unwrap();
         assert_eq!(INFO_FD.take(), Some(fd));
         assert_ne!(new, fd);
