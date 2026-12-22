@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#[path = "../tests/common/mod.rs"]
+#[path = "../common/mod.rs"]
 pub(super) mod common;
 use super::*;
 use arch::Regs;
@@ -33,6 +33,7 @@ pub(super) fn count(_: &Regs) -> i32 {
 }
 
 #[cfg(target_arch = "riscv64")]
+#[path = "riscv_test.rs"]
 pub(super) mod riscv;
 
 pub(super) fn workers(n: u64, work: impl Fn(u64) + Sync) {

@@ -49,7 +49,7 @@ if(BPFTIME_TRAP_ATTACH_BUILD_TESTS)
     add_custom_target(bpftime_trap_uprobe_attach_tests ALL
         COMMAND ${trap_tests} --no-run
         DEPENDS bpftime_trap_late_module COMMAND_EXPAND_LISTS VERBATIM)
-    add_test(NAME bpftime_trap_uprobe_attach_tests COMMAND ${trap_tests} --lib --test api -- --test-threads=1 COMMAND_EXPAND_LISTS)
-    add_test(NAME bpftime_trap_late_injection COMMAND ${trap_tests} --test late COMMAND_EXPAND_LISTS)
+    add_test(NAME bpftime_trap_uprobe_attach_tests COMMAND ${trap_tests} --lib --test api_test -- --test-threads=1 COMMAND_EXPAND_LISTS)
+    add_test(NAME bpftime_trap_late_injection COMMAND ${trap_tests} --test late_test COMMAND_EXPAND_LISTS)
     set_tests_properties(bpftime_trap_late_injection PROPERTIES TIMEOUT 30)
 endif()

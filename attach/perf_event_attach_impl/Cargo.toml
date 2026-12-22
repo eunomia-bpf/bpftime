@@ -12,5 +12,5 @@ native-tests = []
 
 [[test]]
 name = "software"
-path = "software.rs"
+path = "tests/software_test.rs"
 required-features = ["native-tests"]

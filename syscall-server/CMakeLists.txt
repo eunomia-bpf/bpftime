@@ -176,8 +176,8 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
   find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
   set(load_test ${CMAKE_CURRENT_BINARY_DIR}/prog_load)
   add_custom_command(OUTPUT ${load_test}
-    COMMAND ${RUSTC_EXECUTABLE} --edition 2021 ${CMAKE_CURRENT_SOURCE_DIR}/test/prog_load.rs -o ${load_test}
-    DEPENDS test/prog_load.rs VERBATIM)
+    COMMAND ${RUSTC_EXECUTABLE} --edition 2021 ${CMAKE_CURRENT_SOURCE_DIR}/test/prog_load_test.rs -o ${load_test}
+    DEPENDS test/prog_load_test.rs VERBATIM)
   add_custom_target(bpftime_prog_load_test ALL DEPENDS ${load_test} bpftime-syscall-server)
   string(RANDOM LENGTH 12 load_id)
   if(BPFTIME_LLVM_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|ARM64|riscv64)$")
