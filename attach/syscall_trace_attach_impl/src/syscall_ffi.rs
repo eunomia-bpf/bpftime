@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
+pub use super::syscall_table::bpftime_trace_parse;
 use super::syscall_table::{self, Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Override, Str};
 use bpftime_attach_common::linux;
 use bpftime_runtime::bpftime_backend;
-use core::cell::Cell;
-use core::ffi::CStr;
-use core::mem::MaybeUninit;
-use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering::*};
+use core::{cell::Cell, ffi::CStr, mem::MaybeUninit, ptr::null_mut};
 
-type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
+pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
 include!("../../common/ops.rs");
 
 pub fn begin() -> bool {
@@ -87,27 +85,18 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
     };
     // A linked device factory can already own kprobe and kretprobe.
     let free = bpftime_backend(ctx, 8).is_null();
-    let ids: &[i32] = if free { &[2, 8, 9] } else { &[2] };
-    ops.register(ctx, ids, t.cast())
+    ops.register(ctx, if free { &[2, 8, 9] } else { &[2] }, t.cast())
 }
 
 // The private event is an opaque word, never dereferenced as a pointer.
 unsafe extern "C" fn bpftime_trace_event(_: Addr, s: Str, out: *mut Addr) -> i32 {
     let mut p = DEFAULT;
     let rc = bpftime_trace_parse(CStr::from_ptr(s).to_str().unwrap_or(""), Some(&mut p));
-    let [a, b, c, d] = p.nr.to_ne_bytes();
-    let word = usize::from_ne_bytes([a, b, c, d, p.enter as u8, p.event, p.abi, 0]);
-    out.write(core::ptr::without_provenance_mut(word));
+    out.write(core::ptr::without_provenance_mut(p.word()));
     rc
 }
 unsafe extern "C" fn bpftime_trace_arm(t: Addr, f: Run, p: Addr, e: Addr, k: i32) -> i32 {
-    let [a, b, c, d, enter, event, abi, _] = e.addr().to_ne_bytes();
-    let probe = Probe {
-        nr: i32::from_ne_bytes([a, b, c, d]),
-        enter: enter != 0,
-        event,
-        abi,
-    };
+    let probe = Probe::from_word(e.addr());
     let mut link = (f, p);
     bpftime_trace_attach(&*t.cast(), k, Some(&probe), (&raw mut link).cast())
 }
@@ -128,6 +117,7 @@ pub fn tracefs_available() -> bool {
     linux::with_file(path, O_DIRECTORY, |_| ()).is_some()
 }
 
+#[forbid(unsafe_code)]
 pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     if !real {
         // lookup() always builds the canonical /sys/kernel/tracing path.
@@ -141,15 +131,6 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     let text = core::str::from_utf8(buf.get(..n)?).ok()?;
     let id = text.trim_ascii().parse().ok()?;
     (id >= 0).then_some(id)
-}
-
-pub fn bpftime_trace_parse(text: &str, out: Option<&mut Probe>) -> i32 {
-    let Some(out) = out else {
-        return syscall_table::synthetic(text);
-    };
-    let probe = syscall_table::parse(text);
-    *out = probe.unwrap_or(DEFAULT);
-    probe.err().unwrap_or(0)
 }
 
 pub fn tid() -> i32 {
@@ -172,8 +153,7 @@ impl Trace {
         let mut value = None;
         let slot = unsafe {
             let state = super::bpftime_callback_state();
-            let ptr = &raw mut (*state).override_cb;
-            &*ptr.cast::<Cell<Override>>()
+            &*(&raw mut (*state).override_cb).cast::<Cell<Override>>()
         };
         let old = slot.replace(Override {
             set: Some(set),
@@ -237,10 +217,7 @@ extern "C" fn _bpftime__syscall_dispatcher(
 ) -> i64 {
     let call = [nr, a, b, c, d, e, f, ip, sp, bp];
     match unsafe { CURRENT.load(Acquire).as_ref() } {
-        Some(t) => {
-            let orig = t.orig.load(Acquire);
-            t.dispatch(&call, || invoke(orig, &call))
-        }
+        Some(t) => bpftime_trace_dispatch(t, &call),
         None => invoke(ORIGINAL.load(Acquire), &call),
     }
 }

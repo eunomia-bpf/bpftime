@@ -49,7 +49,7 @@ impl Slots {
 
     fn update_counts(&self, word: u64, delta: u32) {
         let (key, alias) = channels(word);
-        for index in [Some(key), alias].into_iter().flatten() {
+        for index in core::iter::once(key).chain(alias) {
             if let Some(n) = self.counts.get(index) {
                 n.fetch_add(delta, Release);
             }
@@ -67,11 +67,9 @@ impl Slots {
             return -95;
         }
         let Some(p) = data else { return -22 };
-        if p.event != 0 && kind != TRACEPOINT {
-            return -95;
-        }
         let nr = p.nr;
         let key = match p.event {
+            1.. if kind != TRACEPOINT => return -95,
             0 if (-1..SYSCALLS as i32).contains(&nr) => {
                 let base = if nr == -1 { GLOBAL } else { nr as usize * 2 };
                 base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !p.enter))
@@ -130,12 +128,8 @@ impl Slots {
             return;
         }
         let stripe = (core::ptr::from_ref(&key) as usize >> 12) % STRIPES;
-        let used = (self.used.load(Relaxed) as usize).min(CAPACITY);
-        for (i, (slot, readers)) in self.entries[..used]
-            .iter()
-            .zip(&self.readers[stripe])
-            .enumerate()
-        {
+        let slots = self.entries.iter().zip(&self.readers[stripe]);
+        for (i, (slot, readers)) in slots.take(self.used.load(Relaxed) as usize).enumerate() {
             let word = slot.load(Acquire);
             let (primary, alias) = channels(word);
             if word <= RESERVED || (primary != key && alias != Some(key)) {
@@ -157,9 +151,7 @@ impl Trace {
         let tid = ffi::tid();
         self.slots.visit(key, |i, _| {
             let mut ctx = [0i32; 12];
-            ctx[1] = tid;
-            ctx[6] = tid;
-            ctx[11] = child;
+            [ctx[1], ctx[6], ctx[11]] = [tid, tid, child];
             let words = if key == FORK_EVENT { ctx.len() } else { 2 };
             self.run(i, &mut ctx[..words]);
         });
@@ -199,23 +191,16 @@ impl Trace {
         #[cfg(target_arch = "x86_64")]
         let (mut regs, [p1, p2, p3, p4, p5, p6, sys4, rv]) = {
             let mut r = [0i64; 21];
-            r[4] = bp;
-            r[16] = ip;
-            r[17] = 0x33;
-            r[19] = sp;
-            r[20] = 0x2b;
+            [r[4], r[16], r[17], r[19], r[20]] = [bp, ip, 0x33, sp, 0x2b];
             if ret.is_some() || !matches!(abi, 1 | 2) {
-                r[15] = nr;
-                r[10] = nr;
+                [r[15], r[10]] = [nr; 2];
             }
             (r, [14, 13, 12, 11, 9, 8, 7, 10])
         };
         #[cfg(target_arch = "aarch64")]
         let (mut regs, [p1, p2, p3, p4, p5, p6, sys4, rv]) = {
             let mut r = [0i64; 34];
-            r[29] = bp;
-            r[31] = sp;
-            r[32] = ip;
+            [r[29], r[31], r[32]] = [bp, sp, ip];
             (r, [0, 1, 2, 3, 4, 5, 3, 0])
         };
         let mut inner;
@@ -244,8 +229,7 @@ impl Trace {
         let nr = call[0] as i32;
         let key = nr as usize * 2;
         let active = |k| self.slots.count(k) != 0;
-        let enter = active(key) || active(GLOBAL);
-        let exit = active(key + 1) || active(GLOBAL + 1);
+        let [enter, exit] = [0, 1].map(|i| active(key + i) || active(GLOBAL + i));
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
         if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !ffi::begin() {
@@ -259,10 +243,8 @@ impl Trace {
                 }
                 return original();
             }
-            if enter {
-                if let Some(value) = self.phase(key, call, None) {
-                    return value;
-                }
+            if let Some(value) = enter.then(|| self.phase(key, call, None)).flatten() {
+                return value;
             }
             let ret = original();
             if fork && ret > 0 {
