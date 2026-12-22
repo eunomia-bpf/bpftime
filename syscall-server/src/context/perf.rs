@@ -24,7 +24,7 @@ pub(super) fn poll(only_async: bool) {
     }
 
     let only_async = only_async || !CLOCK.load(Acquire);
-    if only_async && unsafe { bpftime_async_ring() }.is_null() {
+    if only_async && bpftime_async_ring().is_null() {
         return;
     }
     let mut sampler = SAMPLER.load(Acquire);
