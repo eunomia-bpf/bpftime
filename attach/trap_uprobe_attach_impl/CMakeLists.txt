@@ -26,39 +26,30 @@ set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY CXX_STANDARD 20)
 set_property(TARGET bpftime_trap_uprobe_attach_impl PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 if(BPFTIME_TRAP_ATTACH_BUILD_TESTS)
-    set(TRAP_TEST_SOURCES
-        test/test_trap_uprobe_uretprobe.cpp
-        test/test_trap_override.cpp
-        test/test_trap_unified_interface.cpp
-        test/test_trap_misc.cpp
-        test/test_trap_multithread.cpp
-        test/test_trap_backtrace.cpp
-        test/test_trap_recursion.cpp
-        $<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},riscv64>:test/test_trap_insn_decode.cpp>
-        test/test_trap_signal_safety.cpp
-        test/test_trap_concurrent_patch.cpp
-        test/test_trap_patch_failure.cpp
-    )
-    add_executable(bpftime_trap_uprobe_attach_tests ${TRAP_TEST_SOURCES})
-    add_dependencies(bpftime_trap_uprobe_attach_tests Catch2 bpftime_trap_uprobe_attach_impl spdlog::spdlog)
-    target_link_libraries(bpftime_trap_uprobe_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_trap_uprobe_attach_impl spdlog::spdlog pthread)
-    target_link_options(bpftime_trap_uprobe_attach_tests PRIVATE -Wl,--wrap=mprotect)
-    target_include_directories(bpftime_trap_uprobe_attach_tests PRIVATE ${TRAP_UPROBE_ATTACH_IMPL_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/src ${Catch2_INCLUDE} ${SPDLOG_INCLUDE})
-    set_property(TARGET bpftime_trap_uprobe_attach_tests PROPERTY CXX_STANDARD 20)
-    add_test(NAME bpftime_trap_uprobe_attach_tests COMMAND bpftime_trap_uprobe_attach_tests)
-
-    add_library(bpftime_trap_late_module SHARED test/late_injection_module.cpp)
+    add_library(bpftime_trap_late_module SHARED bindings.cc tests/audit.c)
     target_link_libraries(bpftime_trap_late_module PRIVATE bpftime_trap_uprobe_attach_impl)
     target_compile_features(bpftime_trap_late_module PRIVATE cxx_std_20)
     foreach(symbol malloc calloc realloc free _Znwm pthread_mutex_lock __tls_get_addr)
         target_link_options(bpftime_trap_late_module PRIVATE -Wl,--wrap=${symbol})
     endforeach()
-    add_executable(bpftime_trap_late_host test/late_injection_host.cpp)
-    target_link_libraries(bpftime_trap_late_host PRIVATE dl pthread)
-    target_compile_features(bpftime_trap_late_host PRIVATE cxx_std_20)
-    add_dependencies(bpftime_trap_late_host bpftime_trap_late_module)
-    add_dependencies(bpftime_trap_uprobe_attach_tests bpftime_trap_late_host)
-    add_test(NAME bpftime_trap_late_injection
-        COMMAND bpftime_trap_late_host $<TARGET_FILE:bpftime_trap_late_module>)
+
+    set(trap_env BPFTIME_TRAP_MODULE=$<TARGET_FILE:bpftime_trap_late_module>)
+    if(rust_triple)
+        string(TOUPPER "${rust_triple}" triple)
+        string(REPLACE "-" "_" triple "${triple}")
+        list(APPEND trap_env CARGO_TARGET_${triple}_LINKER=${CMAKE_C_COMPILER})
+    endif()
+    if(CMAKE_CROSSCOMPILING AND CMAKE_SYSROOT)
+        list(APPEND trap_env "BPFTIME_TRAP_SYSROOT=${CMAKE_SYSROOT}"
+            "BPFTIME_TRAP_LIBDIR=${CMAKE_SYSROOT}/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+    endif()
+    set(trap_tests ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS ${trap_env}
+        ${CARGO_EXECUTABLE} test ${cargo_options} -p bpftime_trap
+        --target-dir ${CMAKE_CURRENT_BINARY_DIR}/tests $<$<CONFIG:Release>:--release>)
+    add_custom_target(bpftime_trap_uprobe_attach_tests ALL
+        COMMAND ${trap_tests} --no-run
+        DEPENDS bpftime_trap_late_module COMMAND_EXPAND_LISTS VERBATIM)
+    add_test(NAME bpftime_trap_uprobe_attach_tests COMMAND ${trap_tests} --lib --test api -- --test-threads=1 COMMAND_EXPAND_LISTS)
+    add_test(NAME bpftime_trap_late_injection COMMAND ${trap_tests} --test late COMMAND_EXPAND_LISTS)
     set_tests_properties(bpftime_trap_late_injection PROPERTIES TIMEOUT 30)
 endif()

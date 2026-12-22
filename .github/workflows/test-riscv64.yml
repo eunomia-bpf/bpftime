@@ -137,11 +137,8 @@ jobs:
 
       - name: Run trap backend tests under qemu-user
         run: |
-          qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
-            build/attach/trap_uprobe_attach_impl/bpftime_trap_uprobe_attach_tests
-          qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
-            build/attach/trap_uprobe_attach_impl/bpftime_trap_late_host \
-            build/attach/trap_uprobe_attach_impl/libbpftime_trap_late_module.so
+          export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L $RUNNER_TEMP/riscv64-sysroot"
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_trap_'
 
       - name: Run trap and eBPF integration and admission tests
         run: |
