@@ -24,10 +24,8 @@ unsafe extern "C" fn ptx_free(s: *mut c_char) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn ptx_parse(raw: *const c_char) -> *mut Config {
-    text(raw)
-        .and_then(Config::parse)
-        .map_or(ptr::null_mut(), |cfg| Box::into_raw(Box::new(cfg)))
+unsafe extern "C" fn ptx_parse(raw: *const c_char) -> Option<Box<Config>> {
+    text(raw).and_then(Config::parse).map(Box::new)
 }
 
 #[no_mangle]
@@ -36,55 +34,15 @@ unsafe extern "C" fn ptx_matches(cfg: &Config, kind: i32, point: *const c_char) 
 }
 
 #[no_mangle]
-unsafe extern "C" fn ptx_drop(cfg: *mut Config) {
-    if !cfg.is_null() {
-        drop(Box::from_raw(cfg))
-    }
-}
-
-unsafe fn words<'a>(data: *const u64, n: usize) -> &'a [u64] {
-    if n == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(data, n)
-    }
-}
-
-#[no_mangle]
-unsafe extern "C" fn ptx_request(
-    ptx: *const c_char,
-    kernel: *const c_char,
-    data: *const u64,
-    n: usize,
-) -> *mut c_char {
-    let (Some(ptx), Some(name)) = (text(ptx), text(kernel)) else {
-        return ptr::null_mut();
-    };
-    owned(request(ptx.into(), name.into(), words(data, n)))
-}
+extern "C" fn ptx_drop(_cfg: Option<Box<Config>>) {}
 
 #[no_mangle]
 unsafe extern "C" fn ptx_response(raw: *const c_char, modified: &mut bool) -> *mut c_char {
-    let Some(Json::Object(mut obj)) = text(raw).and_then(|s| Json::parse(s).ok()) else {
-        return ptr::null_mut();
-    };
-    let (Some(Json::Bool(flag)), Some(Json::Text(out))) =
-        (obj.remove("modified"), obj.remove("output_ptx"))
-    else {
+    let Some((out, flag)) = text(raw).and_then(protocol::parse_response) else {
         return ptr::null_mut();
     };
     *modified = flag;
     owned(out)
-}
-
-#[no_mangle]
-unsafe extern "C" fn ptx_filter(ptx: *const c_char) -> *mut c_char {
-    owned(headers(text(ptx).unwrap_or_default(), true))
-}
-
-#[no_mangle]
-unsafe extern "C" fn ptx_compiled(ptx: *const c_char) -> *mut c_char {
-    owned(compiled(text(ptx).unwrap_or_default()))
 }
 
 #[no_mangle]
@@ -96,8 +54,13 @@ unsafe extern "C" fn ptx_compile(
     guard: bool,
     args: bool,
 ) -> *mut c_char {
+    let words = if n == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, n)
+    };
     patch::compile(
-        words(data, n),
+        words,
         CStr::from_ptr(sm),
         CStr::from_ptr(name),
         guard,
