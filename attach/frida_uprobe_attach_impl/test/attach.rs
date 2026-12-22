@@ -362,7 +362,12 @@ unsafe fn mappings() {
     let accepted = module_contains_address(c"".as_ptr(), gap as usize);
     assert_eq!(mprotect(gap, n, 1), 0);
     assert!(!accepted);
-    let path = format!("/tmp/attach-{}", std::process::id());
+    // Force a real maps record across several 512-byte reads.
+    let root = format!("/tmp/attach-{}", std::process::id());
+    std::fs::create_dir(&root).unwrap();
+    let dir = format!("{root}/{}", format!("{}/", "a".repeat(200)).repeat(5));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = format!("{dir}module.so");
     let file = std::fs::File::create_new(&path).unwrap();
     file.set_len((2 * n) as u64).unwrap();
     let name = CString::new(path.as_str()).unwrap();
@@ -386,9 +391,24 @@ unsafe fn mappings() {
     let p = bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast());
     assert!(!p.is_null());
     assert_eq!(CStr::from_ptr(p), name.as_c_str());
+    let spec = CString::new(format!("{}:{}", range.to_str().unwrap(), n + 0x123)).unwrap();
+    let pc = std::thread::Builder::new()
+        .stack_size(16 * 1024)
+        .spawn(move || {
+            let mut addr = null_mut();
+            assert_eq!(
+                bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
+                0
+            );
+            addr as usize
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(pc, rx as usize + 0x123);
     assert_eq!(munmap(ro, 2 * n), 0);
     assert_eq!(munmap(rx, n), 0);
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 extern "C" {
