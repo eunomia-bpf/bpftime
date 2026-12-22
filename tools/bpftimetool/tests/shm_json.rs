@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT
+#![cfg(feature = "cli")]
+
+use std::{
+    env, fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
+    process::Command,
+};
+
+const EXE: &str = env!("CARGO_BIN_EXE_bpftimetool");
+
+#[test]
+fn snapshot_commands() -> std::io::Result<()> {
+    let name = format!("bpftime-json-{}", std::process::id());
+    let dir = env::temp_dir().join(&name);
+    fs::create_dir(&dir)?;
+    struct Cleanup<'a>(&'a str, &'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(EXE)
+                .env("BPFTIME_GLOBAL_SHM_NAME", self.0)
+                .arg("remove")
+                .status();
+            let _ = fs::remove_dir_all(self.1);
+        }
+    }
+    let _cleanup = Cleanup(&name, &dir);
+    let run = |args: &[&str], code: i32| {
+        let out = Command::new(EXE)
+            .current_dir(&dir)
+            .env("BPFTIME_GLOBAL_SHM_NAME", &name)
+            .env("BPFTIME_SHM_MEMORY_MB", "4")
+            .env("BPFTIME_MAX_FD_COUNT", "128")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+    };
+    let snapshot = || {
+        run(&["export", "./--help"], 0);
+        fs::read_to_string(dir.join("--help")).unwrap()
+    };
+    let event = r#"{"type":"bpf_perf_event_handler","attr":{"type":1,"data_type":"software_perf_event_shared_ptr","cpu":0,"config":0,"sample_type":1},"enabled":true}"#;
+    run(&["load", "3", event], 0);
+    for fd in ["0", "1", "2"] {
+        run(&["load", fd, event], 255);
+    }
+    run(&["remove", "extra"], 1);
+    run(&["remove", "--help"], 0);
+    let first = snapshot();
+    let tag = "software_perf_event_shared_ptr";
+    assert_eq!(first.matches("bpf_perf_event_handler").count(), 1);
+    let compact: String = first.split_whitespace().collect();
+    assert!(compact.starts_with(r#"{"3":{"#));
+    assert!(compact.contains(r#""data_type":"software_perf_event_shared_ptr""#));
+    for alias in ["software_perf_event_data", "software_perf_event"] {
+        run(&["remove"], 0);
+        run(&["load", "3", &event.replace(tag, alias)], 0);
+        assert_eq!(snapshot(), first);
+    }
+
+    let program = r#"{"type":"bpf_prog_handler","name":"p","attr":{"type":1,"cnt":2,"insns":"B7000000000000009500000000000000","attach_fds":[3,3]}}"#;
+    for bad in ["B", "B70", "zz", "1z", "-1", "+1", " 1"] {
+        run(&["load", "20", &program.replace("B7", bad)], 255);
+    }
+    let input = dir.join("input");
+    let map = r#"{"type":"bpf_map_handler","name":"m","attr":{"map_type":2,"key_size":4,"value_size":8,"max_entries":131072}}"#;
+    fs::write(&input, format!(r#"{{"4":{map},"20":{program}}}"#))?;
+    run(&["import", "input"], 0);
+    let original = snapshot();
+    let compact: String = original.split_whitespace().collect();
+    assert!(
+        compact.contains(r#""5":{"attr":{"prog_fd":20,"target_fd":3},"type":"bpf_link_handler"}"#)
+    );
+    assert_eq!(original.matches("bpf_link_handler").count(), 1);
+    assert!(compact.contains(r#""insns":"b7000000000000009500000000000000""#));
+
+    run(&["load", "5", map], 255);
+    assert_eq!(snapshot(), original);
+    // A leaked 1 MiB staging map per failure would exhaust this 4 MiB segment.
+    let oversized = map.replace("131072", "524289");
+    for bad in ["{}", &oversized, &oversized, &oversized] {
+        fs::write(&input, format!(r#"{{"40":{map},"41":{bad}}}"#))?;
+        run(&["import", "input"], 255);
+        assert_eq!(snapshot(), original);
+    }
+    run(&["load", "40", map], 0);
+
+    let updated = snapshot();
+    for (mask, mode) in [("077", 0o600), ("022", 0o644)] {
+        let path = dir.join(mask);
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"umask "$0"; exec "$1" export "$2""#, mask])
+            .arg(EXE)
+            .arg(&path)
+            .env("BPFTIME_GLOBAL_SHM_NAME", &name)
+            .status()?;
+        assert!(status.success());
+        let before = path.metadata()?;
+        assert_eq!(before.mode() & 0o777, mode);
+        fs::write(&path, "old")?;
+        run(&["export", mask], 0);
+        assert_eq!(fs::read_to_string(&path)?, updated);
+        assert_ne!(path.metadata()?.ino(), before.ino());
+        assert_eq!(path.metadata()?.mode() & 0o777, mode);
+    }
+    run(&["export", "."], 255);
+    run(&["export", "missing/file"], 255);
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        assert!(!name.as_bytes().starts_with(b".bpftime-export-"));
+    }
+    let null = Path::new("/dev/null");
+    let device = null.metadata()?.rdev();
+    run(&["export", "/dev/null"], 0);
+    assert_eq!(null.metadata()?.rdev(), device);
+    Ok(())
+}
