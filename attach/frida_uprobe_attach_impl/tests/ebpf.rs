@@ -92,10 +92,12 @@ unsafe fn register(mut install: impl FnMut(u64, Ufunc)) {
 }
 
 #[cfg(frida)]
-unsafe fn resolve_ufuncs() {
+unsafe fn resolve_ufuncs(#[cfg(target_os = "macos")] m: &Manager) {
+    #[cfg(target_os = "macos")]
+    let find_function = |name: &CStr| m.find_function(name).map_or(null_mut(), |p| p.as_ptr());
     register(|_, info| {
         assert_eq!(
-            resolve_ufunc(info, |name| find_function_addr_by_name(name.as_ptr())),
+            resolve_ufunc(info, |name| find_function(name)),
             0
         )
     });
@@ -170,7 +172,7 @@ unsafe fn filter() {
         std::hint::black_box((s, ch, n));
         n as i32
     }
-    let m = Hooks::new(false);
+    let mut m = Manager::new(false);
     let mut code = program("filter", c"");
     let mut p = Program::new(&mut code, VM);
     p.group(1);
@@ -182,29 +184,29 @@ unsafe fn filter() {
     let mut probe = Probe::new(&mut p, false);
     let f = std::hint::black_box(filter as extern "C" fn(Str, u64, u64) -> i32);
     assert_eq!(f(c"hello aaa".as_ptr(), 99, 182), 182);
-    m.add(filter as Ptr, 1008, 1, run, (&raw mut probe).cast());
+    m.attach(filter as Ptr, 1008, run, (&raw mut probe).cast()).unwrap();
     assert_eq!(f(c"hello aaa".as_ptr(), 99, 182), 182);
     assert!(SEEN.swap(false, Relaxed));
     assert_eq!(f(null(), 99, 1), -22);
     assert_eq!((probe.error, probe.hits), (0, 2));
-    assert_eq!(frida_detach_address(m.ptr(), filter as Ptr), 0);
+    m.detach_address(filter as Ptr).unwrap();
     assert_eq!(f(c"hello aaa".as_ptr(), 99, 182), 182);
     assert!(!SEEN.load(Relaxed));
 }
 
 #[cfg(frida)]
 unsafe fn replace() {
-    let m = Hooks::new(false);
-    resolve_ufuncs();
+    let mut m = Manager::new(false);
+    resolve_ufuncs(#[cfg(target_os = "macos")] &m);
     let mut code = program("replace", c"");
     let mut p = Program::new(&mut code, VM);
     p.group(3);
     assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
     let mut probe = Probe::new(&mut p, false);
     assert_eq!(call(), 35);
-    m.add(target as Ptr, 1009, 2, run, (&raw mut probe).cast());
+    let id = m.attach(target as Ptr, 1009, run, (&raw mut probe).cast()).unwrap();
     assert_eq!(call(), 100);
-    m.remove(2);
+    m.detach(id).unwrap();
     assert_eq!(call(), 35);
 }
 
@@ -226,8 +228,15 @@ unsafe fn shm() {
         assert_eq!((*bpftime_callback_state()).generation, generation + 1);
     };
     session(|ctx| {
-        resolve_ufuncs();
+        #[cfg(target_os = "macos")]
+        let m = Manager::new(false);
+        resolve_ufuncs(#[cfg(target_os = "macos")] &m);
         let code = program("replace", c"");
+        #[cfg(target_os = "macos")]
+        let base = m.main_range().unwrap().0;
+        #[cfg(target_os = "macos")]
+        drop(m);
+        #[cfg(target_os = "linux")]
         let base = get_module_base_addr(c"".as_ptr()) as usize;
         let offset = |p: Ptr| p as usize - base;
         assert_eq!(
@@ -346,7 +355,7 @@ unsafe fn probes(signal: bool, libc: bool) {
     }
     let mut probes = programs.each_mut().map(|p| Probe::new(p, signal));
     #[cfg(frida)]
-    let hooks = (!signal).then(|| Hooks::new(false));
+    let mut hooks = (!signal).then(|| Manager::new(false));
     let count = if libc { 2 } else { 3 };
     #[cfg(trap)]
     let mut calls = [0, 1, 0].map(|i| {
@@ -372,8 +381,8 @@ unsafe fn probes(signal: bool, libc: bool) {
             trap_hook(addr, id, kind, &mut calls[i]);
         }
         #[cfg(frida)]
-        if let Some(m) = &hooks {
-            m.add(addr, kind, id, run, (&raw mut probes[i % 2]).cast());
+        if let Some(m) = &mut hooks {
+            assert_eq!(m.attach(addr, kind, run, (&raw mut probes[i % 2]).cast()), Ok(id));
         }
     }
     if libc {
@@ -390,8 +399,8 @@ unsafe fn probes(signal: bool, libc: bool) {
             unhook(addr, id);
         }
         #[cfg(frida)]
-        if let Some(m) = &hooks {
-            m.remove(id);
+        if let Some(m) = &mut hooks {
+            m.detach(id).unwrap();
         }
     }
     assert_eq!(

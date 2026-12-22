@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MIT
-use super::{entry::_frida_g_object_unref, null_mut, Addr, Ptr, Str};
-use core::ffi::CStr;
+use super::{entry::_frida_g_object_unref, null_mut, Addr, Manager, Ptr, Str};
+use core::{ffi::CStr, ptr::NonNull};
 
-core::arch::global_asm!(
-    ".private_extern _find_function_addr_by_name, _get_module_base_addr",
-    ".private_extern _module_contains_address, _module_mapped_extent",
-    ".private_extern _resolve_function_addr_by_module_offset, _is_module_mapped",
-);
-
+type Module = NonNull<core::ffi::c_void>;
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
 type Visit = extern "C" fn(&&Range, &mut Query) -> i32;
 extern "C" {
@@ -15,33 +10,31 @@ extern "C" {
     fn stat(path: Str, st: &mut [u64; 18]) -> i32;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_name(index: u32) -> Str;
-    fn gum_find_function(name: Str) -> Ptr;
-    fn gum_module_find_global_export_by_name(name: Str) -> usize;
-    fn gum_process_get_main_module() -> Ptr;
-    fn gum_module_get_path(module: Ptr) -> Str;
-    fn gum_module_load(name: Str, error: Ptr) -> Ptr;
-    fn gum_process_find_module_by_name(name: Str) -> Ptr;
-    fn gum_module_get_range(module: Ptr) -> *const Range;
-    fn gum_module_enumerate_ranges(m: Ptr, prot: u32, visit: Visit, data: &mut Query);
+    fn gum_find_function(name: Str) -> Option<NonNull<core::ffi::c_void>>;
+    #[link_name = "gum_module_find_global_export_by_name"]
+    fn global_export(name: Str) -> usize;
+    fn gum_process_get_main_module() -> Option<Module>;
+    fn gum_module_get_path(module: Module) -> Str;
+    fn gum_module_load(name: Str, error: Ptr) -> Option<Module>;
+    fn gum_process_find_module_by_name(name: Str) -> Option<Module>;
+    fn gum_module_get_range(module: Module) -> *const Range;
+    fn gum_module_enumerate_ranges(m: Module, prot: u32, visit: Visit, data: &mut Query);
 }
 
-unsafe fn same_file(a: Str, b: Str) -> bool {
+// A non-null p must point to an immutable C string valid for 'a.
+unsafe fn nonempty<'a>(p: Str) -> Option<&'a CStr> {
+    (!p.is_null())
+        .then(|| CStr::from_ptr(p))
+        .filter(|s| !s.is_empty())
+}
+
+fn same_file(a: &CStr, b: &CStr) -> bool {
     // Both Darwin LP64 stat layouts have dev_t at byte 0 and ino64_t at 8.
     let (mut x, mut y) = ([0; 18], [0; 18]);
-    !b.is_null()
-        && (CStr::from_ptr(a) == CStr::from_ptr(b)
-            || stat(a, &mut x) == 0
-                && stat(b, &mut y) == 0
-                && x[0] as u32 == y[0] as u32
-                && x[1] == y[1])
-}
-
-unsafe fn main_path() -> Str {
-    gum_module_get_path(gum_process_get_main_module())
-}
-
-unsafe fn module_name(name: Str) -> Option<Str> {
-    (!name.is_null() && *name != 0).then_some(name)
+    a == b
+        || unsafe { stat(a.as_ptr(), &mut x) == 0 && stat(b.as_ptr(), &mut y) == 0 }
+            && x[0] as u32 == y[0] as u32
+            && x[1] == y[1]
 }
 
 #[repr(C)]
@@ -50,6 +43,7 @@ enum Query {
     Contains(usize, bool),
 }
 
+#[forbid(unsafe_code)]
 extern "C" fn visit(details: &&Range, query: &mut Query) -> i32 {
     let [base, size] = **details;
     match query {
@@ -65,82 +59,74 @@ extern "C" fn visit(details: &&Range, query: &mut Query) -> i32 {
     }
 }
 
-unsafe fn scan(name: Str, mut query: Query) -> usize {
-    let name = module_name(name).unwrap_or_else(|| main_path());
-    let mut m = gum_process_find_module_by_name(name);
-    if m.is_null() {
-        // Some images are indexed only by basename.
-        let bytes = CStr::from_ptr(name).to_bytes();
-        if let Some(i) = bytes.iter().rposition(|&b| b == b'/') {
-            m = gum_process_find_module_by_name(name.add(i + 1));
+impl Manager {
+    pub fn find_function(&self, name: &CStr) -> Option<NonNull<core::ffi::c_void>> {
+        if name.is_empty() {
+            return None;
+        }
+        let name = name.as_ptr();
+        unsafe { gum_find_function(name).or_else(|| NonNull::new(global_export(name) as Ptr)) }
+    }
+
+    pub fn main_range(&self) -> Option<(usize, usize)> {
+        // The main module is borrowed from Gum for the process lifetime.
+        unsafe {
+            let module = gum_process_get_main_module()?;
+            let base = gum_module_get_range(module).as_ref()?[0];
+            let mut ranges = Query::Extent(usize::MAX, 0);
+            gum_module_enumerate_ranges(module, 1, visit, &mut ranges);
+            match ranges {
+                Query::Extent(lo, hi) if base != 0 && hi > lo => Some((base, hi - lo)),
+                _ => None,
+            }
         }
     }
-    if !m.is_null() {
-        gum_module_enumerate_ranges(m, 1, visit, &mut query);
-        _frida_g_object_unref(m);
-    }
-    match query {
-        Query::Contains(_, found) => found as usize,
-        Query::Extent(lo, hi) => hi.saturating_sub(lo),
-    }
 }
 
-#[no_mangle]
-unsafe extern "C" fn find_function_addr_by_name(name: Str) -> Ptr {
-    let p = gum_find_function(name);
-    if p.is_null() {
-        gum_module_find_global_export_by_name(name) as Ptr
-    } else {
-        p
-    }
-}
-
-#[no_mangle]
-unsafe extern "C" fn get_module_base_addr(name: Str) -> Ptr {
-    let name = module_name(name).unwrap_or_else(|| main_path());
-    let mut m = gum_module_load(name, null_mut());
-    if m.is_null() {
-        m = gum_process_find_module_by_name(name);
-    }
-    if m.is_null() {
+// Resolve and validate against the same retained image. Looking it up again
+// by basename could select a different image with the same file name.
+unsafe fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Ptr {
+    let Some(main) = gum_process_get_main_module() else {
         return null_mut();
-    }
-    let base = gum_module_get_range(m).as_ref().map_or(0, |r| r[0]);
-    _frida_g_object_unref(m);
-    base as Ptr
+    };
+    let Some(exe) = nonempty(gum_module_get_path(main)) else {
+        return null_mut();
+    };
+    let path = nonempty(name)
+        .filter(|n| !same_file(n, exe))
+        .unwrap_or(exe)
+        .as_ptr();
+    let Some(m) =
+        gum_module_load(path, null_mut()).or_else(|| gum_process_find_module_by_name(path))
+    else {
+        return null_mut();
+    };
+    let address = gum_module_get_range(m)
+        .as_ref()
+        .filter(|r| r[0] != 0)
+        .and_then(|r| r[0].checked_add(offset))
+        .filter(|&pc| {
+            let mut query = Query::Contains(pc, false);
+            gum_module_enumerate_ranges(m, 1, visit, &mut query);
+            matches!(query, Query::Contains(_, true))
+        });
+    _frida_g_object_unref(m.as_ptr());
+    address.unwrap_or(0) as Ptr
 }
 
-#[no_mangle]
-unsafe extern "C" fn module_contains_address(name: Str, address: usize) -> bool {
-    scan(name, Query::Contains(address, false)) != 0
+unsafe fn is_module_mapped(name: Str) -> bool {
+    nonempty(name).is_none_or(|n| {
+        (0.._dyld_image_count())
+            .filter_map(|i| nonempty(_dyld_get_image_name(i)))
+            .any(|path| same_file(n, path))
+    })
 }
 
-#[no_mangle]
-unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
-    scan(name, Query::Extent(usize::MAX, 0))
-}
-
-#[no_mangle]
-unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Ptr {
-    let exe = main_path();
-    let name = module_name(name)
-        .filter(|&n| !same_file(n, exe))
-        .unwrap_or(exe);
-    let base = get_module_base_addr(name) as usize;
-    base.checked_add(offset)
-        .filter(|&p| base != 0 && module_contains_address(name, p))
-        .unwrap_or(0) as Ptr
-}
-
-#[no_mangle]
-unsafe extern "C" fn is_module_mapped(name: Str) -> bool {
-    module_name(name)
-        .is_none_or(|n| (0.._dyld_image_count()).any(|i| same_file(n, _dyld_get_image_name(i))))
-}
-
+#[forbid(unsafe_code)]
 fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
     None
 }
+#[forbid(unsafe_code)]
 fn bpftime_uprobe_path(p: Str, _: *mut [u8; 4096]) -> Str {
     p
 }
