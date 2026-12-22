@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "bpftime_shm.h"
-#include <ebpf-vm.h>
+#include <bpftime_attach_ops.h>
+#include <ebpf_inst.h>
 #include <linux/bpf.h>
-#include "simple_attach_impl.hpp"
+#include <simple_attach.h>
 #include <cstdlib>
 #include <charconv>
 #include <cerrno>
@@ -11,13 +12,11 @@
 #include <filesystem>
 #include <iostream>
 #include <iterator>
-#include <optional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unistd.h>
-
-using namespace bpftime;
 
 static void require(bool ok, const char *message)
 {
@@ -29,7 +28,8 @@ static void require(bool ok, const char *message)
 struct session {
 	bool owns_shm = false;
 	int map_fd = -1, prog_fd = -1, event_fd = -1, link_fd = -1;
-	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx{nullptr,bpftime_ctx_destroy};
+	std::unique_ptr<bpftime_attach_ctx, decltype(&bpftime_attach_ctx_destroy)>
+		ctx{ nullptr, bpftime_attach_ctx_destroy };
 
 	~session()
 	{
@@ -59,9 +59,11 @@ static uint64_t read_counter(int fd)
 
 static uint64_t run_lifecycle(uint32_t events, bool jit)
 {
+	constexpr int event_type = 2001;
+	bpftime_simple source{ event_type, -1, nullptr, nullptr, nullptr };
 	session s;
 	// Never open or remove an existing session, even on a name collision.
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
 	require(bpftime_global_shm_is_initialized(),
 		"SHM initialization failed");
 	s.owns_shm = true;
@@ -109,21 +111,34 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	require(s.prog_fd >= 0, "program handler creation failed");
 
 	// 3. Register a cooperative event source and create its handler/link.
-	constexpr int event_type = 2001;
 	s.ctx.reset(bpftime_attach_ctx_create());
 	// The interpreter checks accesses against the declared context/stack.
 	// Expose this map's single value as context so its helper-returned pointer
 	// is in bounds. The program itself does not read the context register.
 	void *counter_memory = bpftime_get_array_map_raw_data(s.map_fd);
 	require(counter_memory != nullptr, "array value memory unavailable");
-	auto *source=static_cast<simple_attach::simple_attach_impl *>(attach::register_backend<simple_attach::simple_attach_impl,simple_attach::simple_attach_private_data,event_type>(s.ctx.get(),std::make_unique<simple_attach::simple_attach_impl>([counter_memory](const std::string &, const std::string &,
-				 const attach::ebpf_run_callback &run) {
-			uint64_t result = 0;
-			int err = run(counter_memory, sizeof(uint64_t), &result);
-			return err < 0 ? err : (result == 0 ? 0 : -1);
-		},event_type)));
-	require(source,"registration failed");
-	require(source->trigger("before attach") == 1, "unattached event executed");
+	bpftime_attach_ops ops{};
+	ops.create_attach_with_ebpf_callback = bpftime_simple_attach;
+	ops.detach_by_id = bpftime_simple_remove;
+	// This event has no payload. Use the source itself as its marker.
+	ops.parse_private_data = [](void *self, const char *, void **out) {
+		*out = self;
+		return 0;
+	};
+	ops.free_private_data = [](void *) {};
+	ops.destroy = bpftime_simple_destroy;
+	require(s.ctx && bpftime_attach_ctx_register_ops(
+				 s.ctx.get(), &event_type, 1, &ops, &source) == 0,
+		"registration failed");
+	auto trigger = [&]() {
+		if (!source.run)
+			return 1;
+		uint64_t result = 0;
+		int err = source.run(source.ctx, counter_memory, sizeof(uint64_t),
+				     &result);
+		return err < 0 ? err : (result == 0 ? 0 : -1);
+	};
+	require(trigger() == 1, "unattached event executed");
 	s.event_fd = bpftime_add_custom_perf_event(event_type, "counter");
 	require(s.event_fd >= 0, "event creation failed");
 	bpf_link_create_args link {};
@@ -134,23 +149,23 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	require(s.link_fd >= 0, "link creation failed");
 
 	// 4. Instantiate the VM, register map helpers, load and attach.
-	require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(),nullptr) == 0,
+	require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(), nullptr) == 0,
 		"attach context initialization failed");
 	// Initialization can return zero after an individual handler failure.
-	require(source && source->is_attached(), "event was not attached");
+	require(bpftime_simple_attached(source.id), "event was not attached");
 
 	// 5. Trigger real BPF execution, then read the map.
 	require(read_counter(s.map_fd) == 0, "new counter was not zero");
 	for (uint32_t i = 0; i < events; ++i)
-		require(source->trigger("event") == 0, "BPF execution failed");
+		require(trigger() == 0, "BPF execution failed");
 	uint64_t count = read_counter(s.map_fd);
 	require(count == events, "event count mismatch");
 
 	// 6. Detach before releasing programs/maps and prove it stops execution.
-	require(bpftime_ctx_run(s.ctx.get(),3,s.link_fd) == 0,
+	require(bpftime_attach_ctx_detach_all(s.ctx.get()) == 0,
 		"detach failed");
-	require(!source->is_attached(), "event remained attached");
-	require(source->trigger("after detach") == 1, "detached event executed");
+	require(!bpftime_simple_attached(source.id), "event remained attached");
+	require(trigger() == 1, "detached event executed");
 	require(read_counter(s.map_fd) == count, "counter changed after detach");
 	return count; // session releases context, handlers, fds and SHM.
 }
@@ -184,7 +199,6 @@ int main(int argc, char **argv)
 		const std::string mode = argc > 3 ? argv[3] : "interpreter";
 		require(cycles > 0 && (mode == "interpreter" || mode == "jit"),
 			"cycles must be positive; mode must be interpreter or jit");
-		spdlog::set_level(spdlog::level::err);
 		const std::string name =
 			"/bpt-" + std::to_string(getpid()) + "-" +
 			std::to_string(static_cast<uint32_t>(

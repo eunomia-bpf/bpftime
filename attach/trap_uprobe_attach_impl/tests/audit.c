@@ -15,7 +15,6 @@ WRAP(void *, malloc, (size_t n), (n))
 WRAP(void *, calloc, (size_t n, size_t s), (n, s))
 WRAP(void *, realloc, (void *p, size_t n), (p, n))
 WRAP(void, free, (void *p), (p))
-WRAP(void *, _Znwm, (size_t n), (n))
 WRAP(int, pthread_mutex_lock, (pthread_mutex_t *p), (p))
 WRAP(void *, __tls_get_addr, (void *p), (p))
 

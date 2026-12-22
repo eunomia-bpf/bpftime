@@ -18,7 +18,7 @@ hijacking, LD_PRELOAD, bpftime CLI subprocess, Frida or injected agent.
 From the repository root, on Linux:
 
 ```sh
-git submodule update --init third_party/spdlog third_party/ubpf
+git submodule update --init third_party/ubpf
 cargo build --locked --offline --release -p bpftime_runtime -p bpftime_simple --features std
 make -C example/runtime_library test
 ./example/runtime_library/runtime_library
@@ -36,7 +36,7 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 ## Libraries and dependencies
 
-The example links `runtime` and `bpftime_simple_attach_impl`. The runtime
+The example links `bpftime_runtime` and `bpftime_simple`. The runtime
 brings in `bpftime_vm`, which references the uBPF library directly. A manual
 link still needs the separate simple attach implementation and the platform
 libraries.
@@ -57,19 +57,20 @@ Other configurations may add their own link/build dependencies.
    with `src_reg=1` resolves the map descriptor when the VM loads the program;
    helper 1 looks up key zero. The program increments the value and returns 0,
    or returns -1 if lookup fails. It does not read the custom event context.
-4. Register `simple_attach_impl`, create the custom event and its link, and call
-   `init_attach_ctx_from_handlers` with the SHM map helper group. This creates
-   the VM, registers helpers, loads (and optionally JIT compiles), and attaches.
-   Check `is_attached()` as well: a zero initialization return can mask a
-   failure to instantiate an individual handler.
+4. Register the source with `bpftime_attach_ctx_register_ops`, create the custom
+   event and its link, then call `bpftime_attach_ctx_init_from_handlers` with
+   the SHM map helper group. This creates the VM, registers helpers, loads
+   the program (optionally with JIT), and attaches it. Check
+   `bpftime_simple_attached(source.id)` because initialization can succeed
+   even when an individual handler fails.
 5. The callback passes the array's one value as the VM context (eight bytes).
    The interpreter checks loads/stores against context/stack memory; this makes
    the map helper's returned pointer accessible without disabling bounds
    checking. This example uses no separate event payload. Call the cooperative
    trigger and copy the map result while it is alive.
-6. Call `destroy_instantiated_attach_link(link_fd)` while programs and maps
-   still exist. Verify `is_attached()==false`, a trigger returns 1, and the
-   counter is unchanged. `reset_instantiated_state()` alone does not detach.
+6. Call `bpftime_attach_ctx_detach_all` while programs and maps
+   still exist. Verify the source is detached, a trigger returns 1, and the
+   counter is unchanged.
 7. Release VM/attach state, then remove handlers with `bpftime_close()` and
    close their allocated OS descriptors with `::close()`. Handler removal can
    cascade from a link to its event; it does not close the underlying OS fds.

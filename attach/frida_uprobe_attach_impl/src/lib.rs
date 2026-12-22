@@ -12,6 +12,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
+extern crate bpftime_attach_base;
 extern crate bpftime_runtime;
 type Node = *mut Link;
 type Target = *mut Entry;
@@ -28,7 +29,7 @@ mod probe {
     #![forbid(unsafe_code)]
     use super::{Acquire, AtomicPtr, Entry, Link, Node, OVERRIDE};
 
-    // uprobe_attach_types.hpp: only the unified interface wraps UREPLACE.
+    // Only the unified interface wraps UREPLACE.
     pub fn kind(ty: i32, unified: bool) -> Option<u32> {
         match ty {
             6 => Some(0),
@@ -123,7 +124,8 @@ unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
 
 /// # Safety
 /// Register once with a live, exclusive attachment context.
-pub unsafe fn register(ctx: Ptr) -> i32 {
+#[export_name = "bpftime_frida_uprobe_register"]
+pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     #[cfg(target_os = "linux")]
     use bpftime_uprobe::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
     #[cfg(target_os = "macos")]
