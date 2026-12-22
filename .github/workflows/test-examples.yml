@@ -324,21 +324,6 @@ jobs:
         with:
           name: runtime-package-no-jit-ubuntu
           path: ~/.bpftime
-      - name: Mirror the build-tree layout expected by the example script
-        run: |
-          set -euo pipefail
-          # build-runtime installs every bpftime library flat into ~/.bpftime;
-          # run.sh locates them under $BUILD_DIR/syscall-server, .../runtime/... and .../attach/...
-          mkdir -p build/syscall-server build/agent \
-            build/attach/text_segment_transformer
-          ln -s "$HOME/.bpftime/libbpftime-syscall-server.so" build/syscall-server/
-          ln -s "$HOME/.bpftime/libbpftime-agent.so" build/agent/
-          ln -s "$HOME/.bpftime/libbpftime-agent-transformer.so" build/attach/text_segment_transformer/
-          chmod +x "$HOME"/.bpftime/*.so
-          # Fail fast with a clear message if the reused artifact layout ever changes.
-          ls -lL build/syscall-server/libbpftime-syscall-server.so \
-            build/agent/libbpftime-agent.so \
-            build/attach/text_segment_transformer/libbpftime-agent-transformer.so
       - name: Install the runtime library needed to execute the prebuilt bpftime libraries
         run: |
           set -euo pipefail
@@ -386,7 +371,7 @@ jobs:
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn"
           OTEL_COLLECTOR_BIN="$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn" \
-          BUILD_DIR="$PWD/build" \
+          BUILD_DIR="$HOME/.bpftime" \
           LOG_DIR="$PWD/example/otel-ebpf-profiler/.run-logs/ci" \
             ./example/otel-ebpf-profiler/scripts/run.sh --mode all
       - name: Upload example logs

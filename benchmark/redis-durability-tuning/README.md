@@ -51,8 +51,7 @@ Before building and running the benchmark, make sure you have the following inst
 >
 > ```bash
 > git checkout 9b10f4c
-> cmake -Bbuild -DBPFTIME_ENABLE_IOURING_EXT=1 -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo
-> cmake --build build --config RelWithDebInfo -j
+> make build-iouring
 > ```
 
 ### Building Redis
