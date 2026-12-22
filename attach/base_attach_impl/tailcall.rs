@@ -273,20 +273,31 @@ fn sum(fd: i32) -> u64 {
             .sum()
     }
 }
-fn pipeline(pa: i32, pc: i32, out: i32, n: i32) -> i32 {
-    let mut first = vec![copy(6, 1), ins(0x79, 7, 6, 0, 0)];
-    store(&mut first, pc, 0, 7);
-    first.push(copy(1, 6));
+fn leaf_code(pc: i32, out: i32) -> Vec<u64> {
     let mut last = lookup(pc, 0).to_vec();
     last.extend([ins(0x15, 0, 0, 9, 0), ins(0x79, 7, 0, 0, 0)]);
     last.extend(lookup(out, 0));
     last.extend([ins(0x15, 0, 0, 1, 0), ins(0xdb, 0, 7, 0, 0)]);
     last.extend([mov(0, 0), EXIT]);
-    put(pa, n, prog(c"leaf", 2, &last));
+    last
+}
+fn pipeline(pa: i32, pc: i32, out: i32, n: i32) -> i32 {
+    let mut first = vec![copy(6, 1), ins(0x79, 7, 6, 0, 0)];
+    store(&mut first, pc, 0, 7);
+    first.push(copy(1, 6));
+    put(pa, n, prog(c"leaf", 2, &leaf_code(pc, out)));
     if n == 2 {
         put(pa, 1, async_caller(vec![], pa, 2));
     }
     async_caller(first, pa, n.min(1))
+}
+
+unsafe fn queued_target(ring: &AsyncRing) -> (i32, u64) {
+    (0..ring.capacity)
+        .map(|i| &(*bpftime_async_slot(i as i32)).frame)
+        .find(|frame| frame.ready.load(Acquire) != 0)
+        .map(|frame| (frame.target_prog_fd, frame.target_ticket))
+        .expect("pending continuation")
 }
 
 #[test]
@@ -311,16 +322,32 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
         }
         let _s = Session::new("*:2");
         let (pa, out) = (map(3, 8), map(2, 4));
-        let fd = pipeline(pa, map(6, 1), out, 2);
+        let pc = map(6, 1);
+        let fd = pipeline(pa, pc, out, 2);
         let c = Collector::new();
         let ring = bpftime_async_ring().as_ref().unwrap();
         c.run(fd, &mut 77u64);
         assert_eq!((ring.enqueued.load(Acquire), get(out, 0)), (1, 0));
         assert_eq!(c.poll(true), 1);
         assert_eq!(get(out, 0), 77);
+        // A queued continuation must not run a new program at the same fd.
+        c.run(fd, &mut 77u64);
+        assert_eq!(ring.enqueued.load(Acquire), 2);
+        let (leaf, ticket) = queued_target(ring);
+        assert_eq!(leaf, *bpftime_map_lookup_elem(pa, &2).cast::<i32>());
+        assert_ne!(ticket, 0);
+        bpftime_close(leaf);
+        let code = leaf_code(pc, out);
+        assert_eq!(
+            bpftime_progs_create(leaf, code.as_ptr(), code.len(), c"replacement".as_ptr(), 2),
+            leaf
+        );
+        assert_eq!(c.poll(true), 1);
+        assert_eq!(get(out, 0), 77);
+
         put(pa, 5, prog(c"bad", 2, &[call(36), mov(0, 0), EXIT]));
         c.run(fd, &mut 23u64);
-        assert_eq!((ring.enqueued.load(Acquire), get(out, 0)), (1, 100));
+        assert_eq!((ring.enqueued.load(Acquire), get(out, 0)), (2, 100));
     }
 }
 
@@ -498,6 +525,9 @@ fn fork_and_owner_death() {
             Collector::new().run(fd, &mut 1234u64);
         })
         .finish();
+        let (leaf, ticket) = queued_target(ring);
+        assert_eq!(leaf, *bpftime_map_lookup_elem(pa, &0).cast::<i32>());
+        assert_ne!(ticket, 0);
         assert_eq!(c.poll(true), 1);
         assert_eq!(get(out, 0), 1234);
         let lock = |i| {
@@ -518,7 +548,6 @@ fn fork_and_owner_death() {
         for i in [0, 1] {
             bpftime_shm_lock_release(&(*lock(i)).lock);
         }
-        let leaf = *bpftime_map_lookup_elem(pa, &0).cast::<i32>();
         let producer = Child::stopped(|| {
             reopen();
             let slot = &mut *lock(0);
@@ -527,6 +556,7 @@ fn fork_and_owner_death() {
             frame.ctx_buf[..8].copy_from_slice(&555u64.to_ne_bytes());
             frame.ctx_len = 8;
             frame.target_prog_fd = leaf;
+            frame.target_ticket = ticket;
             frame.tail_call_depth = 1;
             frame.executing.store(0, Relaxed);
             *bpftime_map_lookup_elem(pc, &0)
@@ -550,6 +580,7 @@ fn fork_and_owner_death() {
             let frame = &mut (*lock(2)).frame;
             frame.ctx_len = 8;
             frame.target_prog_fd = leaf;
+            frame.target_ticket = ticket;
             frame.executing.store(1, Relaxed);
             frame.ready.store(1, Release);
             stop();

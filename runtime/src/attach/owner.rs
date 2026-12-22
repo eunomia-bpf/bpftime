@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Backend objects and private data remain live through the last detach.
 use super::*;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use sys::{EBUSY, ENOENT, ENOMEM, ENOTSUP};
 storage::weak_gpu! {
     bpftime_gpu_is_nv_backend(Ptr) -> bool = false;
@@ -35,13 +35,19 @@ struct Context {
     backends: [Backend; 64],
     len: usize,
     busy: AtomicBool,
+    readers: ExecutionCount,
     epoch: u64,
     gpu: Ptr,
     slots: *mut Slot,
     n: usize,
 }
-#[derive(Default)]
 struct Slot {
+    published: AtomicPtr<ProgState>,
+    owner: Owner,
+}
+#[derive(Default)]
+struct Owner {
+    ticket: u64,
     program: Program,
     event: Ptr,
     backend: *const Backend,
@@ -50,11 +56,19 @@ struct Slot {
     error: i32,
 }
 struct Link {
+    bindings: [(i32, u64); 3],
     program: Program,
     backend: *const Backend,
     cookie: Option<u64>,
     ctx: *mut Context,
-    active: AtomicU32,
+    active: ExecutionCount,
+}
+impl Link {
+    unsafe fn valid(&self) -> bool {
+        self.bindings
+            .iter()
+            .all(|&(fd, ticket)| ticket == fd_ticket(fd))
+    }
 }
 #[repr(C)]
 struct SignalHooks {
@@ -90,19 +104,29 @@ pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
 unsafe fn link() -> Option<&'static Link> {
     current_link().cast::<Link>().as_ref()
 }
-pub(crate) unsafe fn callback_value(ip: bool, signal: *mut bool) -> u64 {
+unsafe fn replay() -> Option<&'static PerfSample> {
     let c = callbacks();
-    *signal = !c.signal.is_null() || c.signal_depth != 0 && c.depth != 0;
-    return_if!(!ip, link().and_then(|l| l.cookie).unwrap_or(0));
-    if !c.signal.is_null() {
-        signal_hooks().map_or(0, |h| (h.ip)(signal))
+    sample().filter(|_| c.signal.is_null() && (c.signal_depth == 0 || c.depth == 0))
+}
+unsafe fn cookie() -> Option<u64> {
+    replay().map_or_else(
+        || link().and_then(|l| l.cookie),
+        |s| s.has_cookie.then_some(s.attach_cookie),
+    )
+}
+pub(crate) unsafe fn callback(ip: bool) -> u64 {
+    return_if!(!ip, cookie().unwrap_or(0));
+    if let Some(s) = replay() {
+        s.func_ip
+    } else if !callbacks().signal.is_null() {
+        signal_hooks().map_or(0, |h| (h.ip)(&mut true))
     } else {
-        c.ip as u64
+        callbacks().ip as u64
     }
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_get_current_thread_cookie(out: *mut u64) -> i32 {
-    let v = some_or_return!(link().and_then(|l| l.cookie), 0);
+    let v = some_or_return!(cookie(), 0);
     write_out(out, v);
     1
 }
@@ -220,10 +244,106 @@ export!(unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr =>
 pub unsafe extern "C" fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
     let c = ctx.cast::<Context>();
     return_if!(c.is_null() || fd as usize >= (*c).n, null_mut());
-    (*(*c).slots.add(fd as usize)).program
+    let p = (*(*c).slots.add(fd as usize)).published.load(SeqCst);
+    return_if!(p.is_null() || (*p).ticket != fd_ticket(fd), null_mut());
+    p
 }
-pub(crate) unsafe fn attached_program(fd: i32) -> *const ProgState {
-    bpftime_program(current().cast(), fd)
+
+// The high half identifies the process generation. A child can invalidate
+// every inherited count without walking slots another thread was replacing.
+static FORK_GENERATION: AtomicU32 = AtomicU32::new(0);
+#[derive(Default)]
+struct ExecutionCount {
+    word: AtomicU64,
+}
+impl ExecutionCount {
+    fn pin(&self) {
+        let generation = u64::from(FORK_GENERATION.load(Ordering::Relaxed));
+        let old = self.word.load(Ordering::Relaxed);
+        // Only the first entrant in a child replaces the inherited word.
+        if old >> 32 != generation
+            && self
+                .word
+                .compare_exchange(old, (generation << 32) | 1, SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+        self.word.fetch_add(1, SeqCst);
+    }
+    fn busy(&self) -> bool {
+        let word = self.word.load(SeqCst);
+        word as u32 != 0 && (word >> 32) as u32 == FORK_GENERATION.load(Ordering::Relaxed)
+    }
+}
+pub(crate) struct LeaseFrame {
+    count: &'static ExecutionCount,
+    prev: *mut LeaseFrame,
+}
+pub(crate) struct Execution<'a>(&'a LeaseFrame);
+impl Execution<'_> {
+    unsafe fn enter<'a>(
+        count: &'static ExecutionCount,
+        slot: &'a mut Option<LeaseFrame>,
+    ) -> Execution<'a> {
+        let head = &(*sys::helpers::local()).leases;
+        count.pin();
+        let frame = slot.insert(LeaseFrame {
+            count,
+            prev: head.load(Acquire),
+        });
+        head.store(frame, Release);
+        Execution(frame)
+    }
+}
+impl Drop for Execution<'_> {
+    fn drop(&mut self) {
+        unsafe { (*sys::helpers::local()).leases.store(self.0.prev, Release) };
+        self.0.count.word.fetch_sub(1, AcqRel);
+    }
+}
+pub(super) unsafe fn after_fork() {
+    FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
+    // Only the caller's stack survives. Each guard keeps its frame borrowed
+    // until it pops, including nested entries for the same counter.
+    let mut p = (*sys::helpers::local()).leases.load(Acquire);
+    while let Some(frame) = p.as_ref() {
+        frame.count.pin();
+        p = frame.prev;
+    }
+}
+#[no_mangle]
+unsafe extern "C" fn bpftime_exec_sample(ctx: Ptr, fd: i32, ticket: u64, data: Ptr, n: usize) {
+    return_if!(ctx.is_null());
+    for retry in [false, true] {
+        if retry {
+            bpftime_ctx_run(ctx, 2, -1);
+        }
+        let mut frame = None;
+        let _lease = Execution::enter(&(*ctx.cast::<Context>()).readers, &mut frame);
+        let p = bpftime_program(ctx, fd);
+        if !p.is_null() {
+            if ticket == 0 || (*p).ticket == ticket {
+                bpftime_rs_exec(p, data, n, &mut 0, false, null_mut());
+            }
+            return;
+        }
+    }
+}
+// An active link already pins its whole tail chain. Other callers
+// must enter before looking up a program, including on a cache miss.
+pub(crate) unsafe fn attached_program(
+    fd: i32,
+    frame: &mut Option<LeaseFrame>,
+) -> (*const ProgState, Option<Execution<'_>>) {
+    let (c, lease) = if let Some(l) = link() {
+        (l.ctx, None)
+    } else {
+        let c = GLOBAL.load(Acquire);
+        return_if!(c.is_null(), (null_mut(), None));
+        (c, Some(Execution::enter(&(*c).readers, frame)))
+    };
+    (bpftime_program(c.cast(), fd), lease)
 }
 pub(crate) unsafe fn destroy_program(owner: *const u8) {
     let p = owner.cast_mut().cast::<ProgState>();
@@ -236,6 +356,7 @@ unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
+    (*p).ticket = fd_ticket((*p).fd);
     let cfg = &*bpftime_config();
     let vm = cfg.vm_name.as_ptr();
     for (id, on) in [
@@ -261,6 +382,7 @@ pub unsafe extern "C" fn bpftime_load_program(p: Program) -> i32 {
     bpftime_rs_load(p, false, if cfg.jit_enabled { vm } else { null_mut() })
 }
 unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
+    let ticket = fd_ticket(fd);
     let h = get(fd, 3).ok_or(-ENOENT as i32)?;
     return_if!(
         h.aux == 0 || h.len / 8 != h.aux || h.data().is_null(),
@@ -294,9 +416,9 @@ unsafe fn load(c: *mut Context, fd: i32) -> Result<Program, i32> {
         }
     }
     let rc = bpftime_load_program(p);
-    if rc < 0 {
+    if rc < 0 || ticket == 0 || ticket != fd_ticket(fd) {
         destroy_program(p.cast());
-        Err(rc)
+        Err(if rc < 0 { rc } else { -ENOENT as i32 })
     } else {
         Ok(p)
     }
@@ -307,11 +429,12 @@ pub(crate) unsafe fn create_program(fd: i32) -> Program {
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
     let t = platform::tls();
-    l.active.fetch_add(1, AcqRel);
+    let mut frame = None;
+    let _lease = Execution::enter(&l.active, &mut frame);
+    return_if!(!l.valid(), -ENOENT as i32);
     let prev = t.entry.replace((mem as u64, n, data));
     let rc = bpftime_rs_exec(l.program, mem, n, out, (*l.backend).ops.signal, data);
     t.entry.set(prev);
-    l.active.fetch_sub(1, AcqRel);
     rc
 }
 unsafe fn arm_cuda(c: *mut Context, b: &Backend, event: Ptr, p: &ProgState, ty: i32) -> i32 {
@@ -343,12 +466,21 @@ unsafe fn arm_cuda(c: *mut Context, b: &Backend, event: Ptr, p: &ProgState, ty: 
 
 unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     let err = -ENOENT as i32;
+    let ticket = fd_ticket(fd);
     let h = get(fd, 0).ok_or(err)?;
     return_if!(fd as usize >= (*c).n, Err(err));
-    let s = (*c).slots.add(fd as usize);
+    return_if!(!matches!(h.kind, 2..=4), Ok(()));
+    let slot = (*c).slots.add(fd as usize);
+    let s = &raw mut (*slot).owner;
+    return_if!(
+        ticket == 0 || (*s).ticket != 0 && (*s).ticket != ticket,
+        Err(err)
+    );
+    (*s).ticket = ticket;
     match h.kind {
         3 if (*s).program.is_null() => {
             (*s).program = load(c, fd)?;
+            (*slot).published.store((*s).program, Release);
         }
         4 if (*s).backend.is_null() && h.ty != 1 => {
             let b = backend(c, h.ty).ok_or(err)?;
@@ -395,7 +527,7 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             if p.is_null() {
                 return Err(err);
             }
-            let event = &*(*c).slots.add(h.id as usize);
+            let event = &(*(*c).slots.add(h.id as usize)).owner;
             let b = event.backend.as_ref().ok_or(err)?;
             let cuda = matches!(e.ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
             if cuda != (*p).cuda {
@@ -408,11 +540,12 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
             let l = local::<Link>(size_of::<Link>());
             return_if!(l.is_null(), Err(-ENOMEM as i32));
             l.write(Link {
+                bindings: [(fd, ticket), (h.ty, (*p).ticket), (h.id, event.ticket)],
                 ctx: c,
                 program: p,
                 backend: b,
                 cookie: h.has_cookie.then_some(h.value),
-                active: AtomicU32::new(0),
+                active: ExecutionCount::default(),
             });
             let rc = if cuda {
                 arm_cuda(c, b, event.event, &*p, e.ty)
@@ -430,9 +563,9 @@ unsafe fn instantiate(c: *mut Context, fd: i32, late: bool) -> Result<(), i32> {
     }
     Ok(())
 }
-unsafe fn detach(s: &mut Slot) -> i32 {
+unsafe fn detach(s: &mut Owner) -> i32 {
     let l = some_or_return!(s.link.as_ref(), -ENOENT as i32);
-    return_if!(l.active.load(Acquire) != 0, -EBUSY as i32);
+    return_if!(l.active.busy(), -EBUSY as i32);
     let b = &*l.backend;
     let rc = b.ops.detach.map_or(-EINVAL as i32, |f| f(b.object, s.id));
     if rc >= 0 {
@@ -441,15 +574,52 @@ unsafe fn detach(s: &mut Slot) -> i32 {
     }
     rc
 }
-unsafe fn reset(c: *mut Context, close: bool, only_links: bool) -> i32 {
+unsafe fn reset(c: *mut Context, action: i32) -> i32 {
+    let close = action == 6;
+    let refresh = action < 4;
+    // Mark stale owners before detaching links that borrow their programs or events.
+    let mut retiring = false;
+    if refresh {
+        let mut changed = false;
+        for i in 0..(*c).n {
+            let slot = (*c).slots.add(i);
+            let s = &mut (*slot).owner;
+            if s.ticket != 0 && s.ticket == fd_ticket(i as i32) {
+                continue;
+            }
+            changed |=
+                s.ticket != 0 || !s.link.is_null() || !s.program.is_null() || !s.backend.is_null();
+            s.ticket = 0;
+            if !s.program.is_null() {
+                (*slot).published.store(null_mut(), SeqCst);
+                retiring = true;
+            }
+        }
+        return_if!(!changed, 0);
+    }
+    // Unpublish before scanning readers. Either the reader pins the old
+    // mapping first, or its subsequent lookup sees the empty slot.
     for i in 0..(*c).n {
-        let s = &mut *(*c).slots.add(i);
-        if !s.link.is_null() {
+        let s = &mut (*(*c).slots.add(i)).owner;
+        if (retiring || close) && s.link.as_ref().is_some_and(|l| l.active.busy()) {
+            return -EBUSY as i32;
+        }
+        if s.link.as_ref().is_some_and(|l| !refresh || !l.valid()) {
             let rc = detach(s);
             return_if!(rc < 0 && !close, rc);
         }
     }
-    return_if!(only_links, 0);
+    return_if!(action == 4, 0);
+    if !refresh {
+        for i in 0..(*c).n {
+            let slot = (*c).slots.add(i);
+            if !(*slot).owner.program.is_null() {
+                (*slot).owner.ticket = 0;
+                (*slot).published.store(null_mut(), SeqCst);
+            }
+        }
+    }
+    return_if!((retiring || !refresh) && (*c).readers.busy(), -EBUSY as i32);
     if close {
         for b in (*c).backends.iter().take((*c).len) {
             if let Some(f) = b.ops.destroy {
@@ -458,50 +628,49 @@ unsafe fn reset(c: *mut Context, close: bool, only_links: bool) -> i32 {
         }
     }
     // Detach drains patched kernels before releasing their mailbox.
-    if !(*c).gpu.is_null() {
+    if !refresh && !(*c).gpu.is_null() {
         bpftime_gpu_stop_watcher((*c).gpu);
         bpftime_gpu_destroy_attach_state((*c).gpu);
         (*c).gpu = null_mut();
     }
     for i in 0..(*c).n {
-        let s = &mut *(*c).slots.add(i);
+        let s = &mut (*(*c).slots.add(i)).owner;
+        if refresh && s.ticket != 0 {
+            continue;
+        }
         if let Some(l) = s.link.as_ref() {
-            while l.active.load(Acquire) != 0 {
+            while l.active.busy() {
                 core::hint::spin_loop()
             }
             unmap(s.link, size_of::<Link>())
         }
-        if let Some(b) = s.backend.as_ref() {
-            if let Some(f) = b.ops.free {
-                f(s.event)
-            }
+        if let Some(f) = s.backend.as_ref().and_then(|b| b.ops.free) {
+            f(s.event)
         }
         if !s.program.is_null() {
             destroy_program(s.program.cast())
         }
-        *s = Slot::default()
+        *s = Owner::default()
     }
     0
 }
 unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     return_if!(
         action == 3,
-        if (fd as usize) < (*c).n {
-            detach(&mut *(*c).slots.add(fd as usize))
+        if (fd as usize) < (*c).n && (*(*c).slots.add(fd as usize)).owner.ticket == fd_ticket(fd) {
+            detach(&mut (*(*c).slots.add(fd as usize)).owner)
         } else {
             -ENOENT as i32
         }
     );
-    return_if!(action >= 4, reset(c, action == 6, action == 4));
+    return_if!(action >= 4, reset(c, action));
     let n = segment::table().len();
     return_if!(n == 0, -ENOENT as i32);
     let epoch = bpftime_epoch(false);
     return_if!(action == 1 && epoch != (*c).epoch, 0);
-    if action == 0 && epoch != (*c).epoch {
-        let rc = reset(c, false, false);
-        return_if!(rc < 0, rc);
-        (*c).epoch = epoch
-    }
+    let rc = reset(c, if epoch == (*c).epoch { action } else { 5 });
+    return_if!(rc < 0, rc);
+    (*c).epoch = epoch;
     if n > (*c).n {
         let p = local::<Slot>(n * size_of::<Slot>());
         return_if!(p.is_null(), -ENOMEM as i32);
@@ -526,7 +695,8 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     let mut i = bpftime_next_live(0);
     while i >= 0 {
         if get(i, 0).is_some_and(|h| action == 0 || h.kind == if action == 1 { 2 } else { 3 }) {
-            (*(*c).slots.add(i as usize)).error = instantiate(c, i, action == 1).err().unwrap_or(0)
+            (*(*c).slots.add(i as usize)).owner.error =
+                instantiate(c, i, action == 1).err().unwrap_or(0)
         }
         i = bpftime_next_live(i + 1);
     }
@@ -536,7 +706,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
     return_if!(action != 0, 0);
     let mut failures = 0;
     for i in 0..n {
-        let s = &*(*c).slots.add(i);
+        let s = &(*(*c).slots.add(i)).owner;
         if s.error < 0 && s.program.is_null() && s.backend.is_null() && s.link.is_null() {
             failures += 1
         }
@@ -560,7 +730,7 @@ unsafe fn pass(c: *mut Context, action: i32, fd: i32) -> i32 {
         );
         let mut sep = "";
         for s in 0..n {
-            let err = (*(*c).slots.add(s)).error;
+            let err = (*(*c).slots.add(s)).owner.error;
             if err < 0 {
                 if write!(text, "{sep}{s} ({err})").is_err() {
                     break;
