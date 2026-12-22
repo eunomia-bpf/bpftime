@@ -359,16 +359,15 @@ TEST_CASE("JsonConfigLoader loads config from file", "[ptxpass_core]")
 	std::remove(temp_config_path.c_str());
 }
 
-TEST_CASE("compile_ebpf_to_ptx_from_words compiles eBPF to PTX",
-	  "[ptxpass_core]")
+TEST_CASE("PTX probes pass map handles to device helpers", "[ptxpass_core]")
 {
-	std::vector<uint64_t> nop_ebpf = { 0x0000000000000095ULL };
-
-	std::string ptx = compile_ebpf_to_ptx_from_words(
-		nop_ebpf, "sm_60", "__probe__", true, false);
-
-	REQUIRE_FALSE(ptx.empty());
-	REQUIRE(ptx.find("ret") != std::string::npos);
+	// r1 = map_fd(42); call map_lookup; exit
+	auto ptx = compile_ebpf_to_ptx_from_words(
+		{ 0x0000002a00001118ULL, 0, 0x100000085ULL, 0x95 },
+		"sm_60", "__probe__", false, false);
+	REQUIRE(ptx.find(".func __probe__()") != std::string::npos);
+	REQUIRE(ptx.find("_bpf_helper_ext_0001") != std::string::npos);
+	REQUIRE(ptx.find("__llvmbpf_pseudo_") == std::string::npos);
 }
 
 TEST_CASE("log_transform_stats emits stats through spdlog",
@@ -623,19 +622,23 @@ TEST_CASE(
 	"memcapture pushes the instruction text only for programs that read it",
 	"[ptxpass][memcapture]")
 {
+	auto stores_text = [](const std::string &out) {
+		return out.find("st.u64") != std::string::npos ||
+		       out.find("st.local.u64") != std::string::npos;
+	};
 	SECTION("a program that never reads r1 gets no text stores")
 	{
 		auto out = run_memcapture_pass(
 			{ 0x00000000000000b7ULL, 0x0000000000000095ULL });
 		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
-		REQUIRE(out.find("st.u64") == std::string::npos);
+		REQUIRE_FALSE(stores_text(out));
 	}
 	SECTION("a program that reads r1 still sees the instruction text")
 	{
 		auto out = run_memcapture_pass(
 			{ 0x0000000000001071ULL, 0x0000000000000095ULL });
 		REQUIRE(out.find("call __memcapture__1;") != std::string::npos);
-		REQUIRE(out.find("st.u64") != std::string::npos);
+		REQUIRE(stores_text(out));
 	}
 }
 #endif

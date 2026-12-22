@@ -52,42 +52,32 @@ if(BPFTIME_BUILD_WITH_LIBBPF)
 endif()
 syscall_archive(syscall_preload_rs --features preload ${features})
 
-# Neither the C++ compiler backend nor the optional verifier may become a
-# startup dependency of the preload object. Package their existing archives
-# together behind their C entry points only for builds that need them.
+# Load optional backends on demand, outside preload startup.
 if(BPFTIME_LLVM_JIT OR ENABLE_EBPF_VERIFIER)
   add_library(bpftime-syscall-backends MODULE backends.version)
-  set_target_properties(bpftime-syscall-backends PROPERTIES LINKER_LANGUAGE CXX
-    CXX_VISIBILITY_PRESET default LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/backends.version)
-  # A loader may already use a different LLVM. Keep compiler symbols local.
+  set_target_properties(bpftime-syscall-backends PROPERTIES LINKER_LANGUAGE C
+    LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/backends.version)
+  # Export only the backend entry points.
   target_link_options(bpftime-syscall-backends PRIVATE -Wl,-z,defs
     -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/backends.version)
   if(BPFTIME_LLVM_JIT)
     set(aot_dir ${CMAKE_CURRENT_BINARY_DIR}/aot)
     set(aot_lib ${aot_dir}/${rust_triple}/release/libbpftime_aot.a)
-    # llvmbpf_vm already links the target LLVM components. Override the
-    # crate's native link discovery so it never queries host libraries.
-    set(aot_target ${rust_triple})
-    if(NOT aot_target)
-      find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
-      execute_process(COMMAND ${RUSTC_EXECUTABLE} --print host-tuple
-                      OUTPUT_VARIABLE aot_target OUTPUT_STRIP_TRAILING_WHITESPACE)
-    endif()
     add_custom_command(OUTPUT ${aot_lib}
-      COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS
-              ${cargo_build} bpftime_aot --features llvmbpf
-              --config "target.${aot_target}.llvmbpf_vm.rustc-link-lib=[]"
+      COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_linker}
+              ${cargo_build} bpftime_aot --features llvmbpf-compiler
               --target-dir ${aot_dir}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       DEPENDS aot/lib.rs aot/Cargo.toml ${rust_workspace} ../vm/vm-core/src/elf.rs
-              ../vm/llvm-jit/src/lib.rs ../vm/llvm-jit/src/ffi.rs
+              ${llvmbpf_sources}
       VERBATIM)
     add_custom_target(syscall_aot DEPENDS ${aot_lib})
     add_dependencies(bpftime-syscall-backends syscall_aot)
     target_link_options(bpftime-syscall-backends PRIVATE -Wl,-u,bpftime_compile_prog)
-    target_link_libraries(bpftime-syscall-backends PRIVATE ${aot_lib} llvmbpf_vm)
+    target_link_libraries(bpftime-syscall-backends PRIVATE ${aot_lib} pthread dl m)
   endif()
   if(ENABLE_EBPF_VERIFIER)
+    set_target_properties(bpftime-syscall-backends PROPERTIES LINKER_LANGUAGE CXX CXX_VISIBILITY_PRESET default)
     target_link_options(bpftime-syscall-backends PRIVATE -Wl,-u,bpftime_verify_program)
     target_link_libraries(bpftime-syscall-backends PRIVATE bpftime-verifier)
   endif()
@@ -155,6 +145,10 @@ if(BPFTIME_ENABLE_UNIT_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     set(load_host $<TARGET_FILE:bpftime_aot_host>)
   endif()
   add_test(NAME bpftime_prog_load_errno COMMAND ${load_test} ${load_host})
+  if(load_host AND LLVM_DIR AND EXISTS "${LLVM_DIR}/../../../bin/llc")
+    set_property(TEST bpftime_prog_load_errno PROPERTY ENVIRONMENT_MODIFICATION
+      "PATH=path_list_prepend:${LLVM_DIR}/../../../bin")
+  endif()
   set_tests_properties(bpftime_prog_load_errno PROPERTIES ENVIRONMENT
     "LD_PRELOAD=$<TARGET_FILE:bpftime-syscall-server>;BPFTIME_GLOBAL_SHM_NAME=bpftime-load-${load_id};BPFTIME_MAX_FD_COUNT=128")
 

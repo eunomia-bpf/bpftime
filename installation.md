@@ -162,9 +162,9 @@ You may be interested in the following cmake options:
 - Ccache is used automatically when it is found on the system; there is no build option to toggle it.
 - `BPFTIME_ENABLE_ASAN`: Enable Address Sanitizer to detect memory errors. Default to `OFF`.
 - `ENABLE_EBPF_VERIFIER`: Whether to enable userspace eBPF verifier. Default to `OFF`.
-- `BPFTIME_LLVM_JIT` enables server-side AOT with LLVM 15 or newer. Defaults to `OFF`.
+- `BPFTIME_LLVM_JIT` enables server-side AOT with `libLLVM` 15 or newer. Defaults to `OFF`.
 - `BPFTIME_UBPF_JIT`: Whether to use uBPF JIT backend. Default to `ON`.
-- `LLVM_DIR`: Specify the installing directory of LLVM. CMake may not discover the LLVM installation by default. Set this option to the directory that contains `LLVMConfig.cmake`, such as `/usr/lib/llvm-15/cmake` on Ubuntu
+- `LLVM_DIR`: Select the LLVM installation for GPU code generation. CMake may not discover the LLVM installation by default. Set this option to the directory that contains `LLVMConfig.cmake`, such as `/usr/lib/llvm-15/cmake` on Ubuntu
 - `BPFTIME_BUILD_WITH_LIBBPF`: Build bpftime with libbpf. When disabled, it can only be run in userspace but can be easily ported to other platforms, e.g. macOS. Default to `ON`.
 - `BPFTIME_BUILD_STATIC_LIB`: Build bpftime runtime into a whole static libraries. It can be easily linked into other programs. Default to `OFF`.
 - `ENABLE_PROBE_WRITE_CHECK`: Enable the probe write check. It will check the bpf_probe_write_user operation and report the error if the probe write address is invalid. Default to `ON`.
@@ -228,8 +228,9 @@ cmake --build build --config RelWithDebInfo  --target install -j$(JOBS)
 ### Server-side AOT
 
 `BPFTIME_LLVM_JIT=ON` enables ahead-of-time compilation at program load.
-Install the backend module beside the syscall server. The non-GPU host
-uses uBPF in both configurations and does not link LLVM. See the
+Install the backend module beside the syscall server and make `libLLVM` 15
+or newer available to the server at runtime. The backend loads the shared
+library on demand. The non-GPU host uses uBPF in both configurations. See the
 [VM loading contract](vm/README.md#2-server-side-aot) for supported objects
 and the trust boundary.
 
@@ -250,14 +251,14 @@ Note: Ensure that `BPFTIME_CUDA_ROOT` points to your CUDA installation directory
 We have some targets for unit testing, they are:
 
 - `bpftime_runtime_tests`
-- `llvm_jit_tests`
+- `bpftime_prog_load_test` (Linux)
 
 These targets will only be enabled when `BPFTIME_ENABLE_UNIT_TESTING` was set to `YES`.
 
 Build and run them to test, for example:
 
 ```sh
-cmake -DCMAKE_PREFIX_PATH=/usr/include/llvm -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DCMAKE_BUILD_TYPE=Release -B build
+cmake -DBPFTIME_LLVM_JIT=YES -DBPFTIME_ENABLE_UNIT_TESTING=YES -DCMAKE_BUILD_TYPE=Release -B build
 cmake --build build --config RelWithDebInfo --target bpftime_runtime_tests
 sudo ./build/syscall-server/test/bpftime_runtime_tests
 ```

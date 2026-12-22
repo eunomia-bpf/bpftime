@@ -12,8 +12,8 @@ This independent example runs real eBPF through llvmbpf, Luthier and
 ## Build
 
 First build bpftime with ROCm attach and the CLI enabled, using the same ROCm
-LLVM installation for llvmbpf and Luthier. From the repository root, this is
-the configuration tested with package ROCm 10.1, LLVM 24 and a Radeon RX 9070 XT
+LLVM installation for the attach backend and Luthier. The following configuration
+was tested with package ROCm 10.1, LLVM 24 and a Radeon RX 9070 XT
 (`gfx1201`):
 
 ```sh

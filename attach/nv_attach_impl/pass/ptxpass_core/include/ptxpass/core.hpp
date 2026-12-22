@@ -150,7 +150,7 @@ std::string compile_ebpf_to_ptx_from_words(
 	const std::vector<uint64_t> &words, const std::string &target_sm,
 	const std::string &func_name,
 	bool add_register_guard_and_filter_version_headers,
-	bool with_arguments);
+	bool with_arguments, std::string_view text = {});
 std::string filter_compiled_ptx_for_ebpf_program(std::string input);
 // True if some path through the eBPF program reads register reg (0-10)
 // before writing it, i.e. the program uses the value the caller placed there.

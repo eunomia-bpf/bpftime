@@ -9,8 +9,19 @@
 #include <string>
 #include <set>
 #include <string_view>
-#include <llvmbpf.hpp>
-#include <llvm_jit_context.hpp>
+#include <cstring>
+extern "C" {
+#include <llvmbpf_compiler.h>
+}
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 #include "json.hpp"
 
@@ -207,53 +218,137 @@ std::string filter_out_version_headers_ptx(const std::string &input)
 	});
 	return filtered;
 }
-static uint64_t test_func(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+
+// The device trampoline calls a void function. The compiler's standalone
+// entry returns r0 and accepts a context and length.
+static bool make_probe(llvm::Module &module, const std::string &name,
+		       bool with_arguments, std::string_view text)
 {
-	return 0;
+	using namespace llvm;
+	auto *body = module.getFunction("bpf_main");
+	if (!body)
+		return false;
+	body->setLinkage(GlobalValue::InternalLinkage);
+	body->setName("");
+	IRBuilder<> b(module.getContext());
+	SmallVector<Type *, 2> params;
+	if (with_arguments)
+		params = { b.getPtrTy(1), b.getInt64Ty() };
+	auto *type = FunctionType::get(b.getVoidTy(), params, false);
+	auto *probe = Function::Create(type, GlobalValue::ExternalLinkage, name,
+				       module);
+	b.SetInsertPoint(BasicBlock::Create(module.getContext(), "", probe));
+	Value *ctx = ConstantPointerNull::get(b.getPtrTy());
+	Value *len = b.getInt64(0);
+	if (with_arguments) {
+		ctx = b.CreateAddrSpaceCast(probe->getArg(0), b.getPtrTy());
+		len = probe->getArg(1);
+	} else if (!text.empty()) {
+		// Keep the captured line outside the program's 512-byte frame.
+		ctx = b.CreateAlloca(b.getInt64Ty(),
+				     b.getInt64(text.size() / 8 + 1));
+		for (size_t i = 0; i <= text.size(); i += 8) {
+			uint64_t word = 0;
+			auto chunk = text.substr(i, 8);
+			memcpy(&word, chunk.data(), chunk.size());
+			b.CreateStore(b.getInt64(word),
+				      b.CreateConstGEP1_64(b.getInt64Ty(), ctx,
+							   i / 8));
+		}
+	}
+	auto *call = b.CreateCall(body, { ctx, len });
+	b.CreateRetVoid();
+	InlineFunctionInfo info;
+	if (!InlineFunction(*call, info).isSuccess())
+		return false;
+	body->eraseFromParent();
+	return true;
 }
 
 std::string compile_ebpf_to_ptx_from_words(
 	const std::vector<uint64_t> &words, const std::string &target_sm,
 	const std::string &func_name,
-	bool add_register_guard_and_filter_version_headers, bool with_arguments)
+	bool add_register_guard_and_filter_version_headers, bool with_arguments,
+	std::string_view text)
 {
-	const ebpf_inst *insts =
-		reinterpret_cast<const ebpf_inst *>(words.data());
-	size_t insts_count = words.size();
-	bpftime::llvmbpf_vm vm;
-	vm.register_external_function(1, "map_lookup", (void *)test_func);
-	vm.register_external_function(2, "map_update", (void *)test_func);
-	vm.register_external_function(3, "map_delete", (void *)test_func);
-	vm.register_external_function(6, "print", (void *)test_func);
-	vm.register_external_function(14, "get_pid_tgid", (void *)test_func);
-	vm.register_external_function(25, "perf_event_output",
-				      (void *)test_func);
-
-	vm.register_external_function(501, "puts", (void *)test_func);
-	vm.register_external_function(502, "get_global_timer",
-				      (void *)test_func);
-	vm.register_external_function(503, "get_block_idx", (void *)test_func);
-	vm.register_external_function(504, "get_block_dim", (void *)test_func);
-	vm.register_external_function(505, "get_thread_idx", (void *)test_func);
-	vm.register_external_function(507, "cuda_exit", (void *)test_func);
-	vm.register_external_function(508, "get_grid_dim", (void *)test_func);
-	vm.register_external_function(509, "get_sm_id", (void *)test_func);
-	vm.register_external_function(510, "get_warp_id", (void *)test_func);
-	vm.register_external_function(511, "get_lane_id", (void *)test_func);
-
-	vm.load_code(insts, insts_count * sizeof(ebpf_inst));
-	bpftime::llvm_bpf_jit_context ctx(vm);
-	std::string original_ptx;
-	if (auto optional_ptx = ctx.generate_ptx(with_arguments, func_name,
-						 target_sm.c_str());
-	    optional_ptx) {
-		original_ptx = *optional_ptx;
-	} else {
-		SPDLOG_ERROR("Unable to produce PTX from eBPF");
+	// CUDA helpers consume map fds. Other pseudo loads need a resolver
+	// for device addresses and cannot use the fd as a pointer.
+	for (auto word : words)
+		if ((word & 0xff) == 0x18 && ((word >> 12) & 15) > 1)
+			return {};
+	llvmbpf_options options{};
+	options.resolve_lddw = [](uint8_t, uint32_t id) -> uint64_t {
+		return id;
+	};
+	llvmbpf_buffer ir{};
+	if (llvmbpf_emit_with_options(
+		    reinterpret_cast<const uint8_t *>(words.data()),
+		    words.size() * sizeof(uint64_t), 0, &options, &ir))
 		return {};
-	}
-	std::string filtered_ptx;
-	filtered_ptx = filter_compiled_ptx_for_ebpf_program(original_ptx);
+	llvm::LLVMContext context;
+	llvm::SMDiagnostic diagnostic;
+	// The assembly lexer requires a trailing NUL beyond the input span.
+	std::string source(reinterpret_cast<const char *>(ir.data), ir.len);
+	llvmbpf_compiler_free(ir);
+	auto module = llvm::parseAssemblyString(source, diagnostic, context);
+	if (!module)
+		return {};
+
+	// Registration mutates the global target registry.
+	static const auto init = [] {
+		LLVMInitializeNVPTXTargetInfo();
+		LLVMInitializeNVPTXTarget();
+		LLVMInitializeNVPTXTargetMC();
+		LLVMInitializeNVPTXAsmPrinter();
+		return true;
+	}();
+	(void)init;
+	llvm::Triple triple("nvptx64-nvidia-cuda");
+	std::string error;
+	auto *target =
+		llvm::TargetRegistry::lookupTarget("nvptx64", triple, error);
+	if (!target)
+		return {};
+#if LLVM_VERSION_MAJOR >= 21
+	const auto &target_triple = triple;
+#else
+	const auto &target_triple = triple.str();
+#endif
+	std::unique_ptr<llvm::TargetMachine> machine(
+		target->createTargetMachine(target_triple, target_sm, "", {},
+					    llvm::Reloc::Static));
+	if (!machine)
+		return {};
+	module->setTargetTriple(target_triple);
+	module->setDataLayout(machine->createDataLayout());
+	llvm::PassBuilder builder(machine.get());
+	llvm::LoopAnalysisManager loops;
+	llvm::FunctionAnalysisManager functions;
+	llvm::CGSCCAnalysisManager sccs;
+	llvm::ModuleAnalysisManager modules;
+	builder.registerLoopAnalyses(loops);
+	builder.registerFunctionAnalyses(functions);
+	builder.registerCGSCCAnalyses(sccs);
+	builder.registerModuleAnalyses(modules);
+	builder.crossRegisterProxies(loops, functions, sccs, modules);
+	builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
+		.run(*module, modules);
+	if (!make_probe(*module, func_name, with_arguments, text))
+		return {};
+
+	llvm::legacy::PassManager passes;
+	llvm::SmallString<0> ptx;
+	llvm::raw_svector_ostream out(ptx);
+#if LLVM_VERSION_MAJOR >= 18
+	constexpr auto assembly = llvm::CodeGenFileType::AssemblyFile;
+#else
+	constexpr auto assembly = llvm::CGFT_AssemblyFile;
+#endif
+	if (machine->addPassesToEmitFile(passes, out, nullptr, assembly))
+		return {};
+	passes.run(*module);
+	auto filtered_ptx =
+		filter_compiled_ptx_for_ebpf_program(ptx.str().str());
 	if (add_register_guard_and_filter_version_headers) {
 		filtered_ptx =
 			bpftime::attach::add_register_guard_for_ebpf_ptx_func(
@@ -261,6 +356,7 @@ std::string compile_ebpf_to_ptx_from_words(
 	}
 	return filtered_ptx;
 }
+
 std::string filter_compiled_ptx_for_ebpf_program(std::string input)
 {
 	static const std::string FILTERED_OUT_PREFIXES[] = {

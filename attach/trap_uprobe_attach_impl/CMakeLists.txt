@@ -23,12 +23,7 @@ if(BPFTIME_TRAP_ATTACH_BUILD_TESTS)
         target_link_options(bpftime_trap_late_module PRIVATE -Wl,--wrap=${symbol})
     endforeach()
 
-    set(trap_env BPFTIME_TRAP_MODULE=$<TARGET_FILE:bpftime_trap_late_module>)
-    if(rust_triple)
-        string(TOUPPER "${rust_triple}" triple)
-        string(REPLACE "-" "_" triple "${triple}")
-        list(APPEND trap_env CARGO_TARGET_${triple}_LINKER=${CMAKE_C_COMPILER})
-    endif()
+    set(trap_env ${cargo_linker} BPFTIME_TRAP_MODULE=$<TARGET_FILE:bpftime_trap_late_module>)
     if(CMAKE_CROSSCOMPILING AND CMAKE_SYSROOT)
         list(APPEND trap_env "BPFTIME_TRAP_SYSROOT=${CMAKE_SYSROOT}"
             "BPFTIME_TRAP_LIBDIR=${CMAKE_SYSROOT}/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
