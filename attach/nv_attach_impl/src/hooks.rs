@@ -1,7 +1,7 @@
 //! CUDA registration notifications and process-wide replacement trampolines.
 use crate::{
     device, elf,
-    passes::{dlopen, dlsym},
+    passes::{dlopen, symbol},
     ptx,
     runtime::{self, cuLaunchKernel},
     Addr, Str,
@@ -19,12 +19,7 @@ extern "C" {
     fn gum_interceptor_begin_transaction(gum: usize);
     fn gum_interceptor_end_transaction(gum: usize);
     fn gum_module_find_global_export_by_name(name: Str) -> usize;
-    fn gum_make_call_listener(
-        enter: Callback,
-        leave: Option<Callback>,
-        data: usize,
-        destroy: Addr,
-    ) -> usize;
+    fn gum_make_call_listener(on: Callback, off: Option<Callback>, i: usize, d: Addr) -> usize;
     fn gum_interceptor_attach(gum: usize, target: usize, listener: usize, options: Addr) -> i32;
     fn gum_interceptor_detach(gum: usize, listener: usize);
     fn gum_interceptor_replace(
@@ -57,10 +52,6 @@ macro_rules! original {
     }};
 }
 type GetName = unsafe extern "C" fn(*mut Str, usize) -> i32;
-unsafe fn get_name_symbol(name: &CStr) -> Option<GetName> {
-    let addr = dlsym(0, name.as_ptr());
-    (addr != 0).then(|| std::mem::transmute::<usize, GetName>(addr))
-}
 pub struct Hooks {
     pub function_name: Option<GetName>,
     pub kernel_name: Option<GetName>,
@@ -68,25 +59,27 @@ pub struct Hooks {
     listeners: Vec<usize>,
 }
 impl Hooks {
-    pub unsafe fn install() -> Option<Self> {
-        dlopen(c"libcuda.so.1".as_ptr(), 0x102);
-        gum_init_embedded();
-        let gum = gum_interceptor_obtain();
+    pub fn install() -> Option<Self> {
+        let gum = unsafe {
+            dlopen(c"libcuda.so.1".as_ptr(), 0x102);
+            gum_init_embedded();
+            gum_interceptor_obtain()
+        };
         if gum == 0 {
             return None;
         }
         let mut hooks = Self {
-            function_name: get_name_symbol(c"cuFuncGetName"),
-            kernel_name: get_name_symbol(c"cuKernelGetName"),
+            function_name: unsafe { symbol(0, c"cuFuncGetName") },
+            kernel_name: unsafe { symbol(0, c"cuKernelGetName") },
             gum,
             listeners: vec![],
         };
-        gum_interceptor_begin_transaction(gum);
+        unsafe { gum_interceptor_begin_transaction(gum) };
         let ok = hooks.attach();
-        gum_interceptor_end_transaction(gum);
+        unsafe { gum_interceptor_end_transaction(gum) };
         ok.then_some(hooks)
     }
-    unsafe fn attach(&mut self) -> bool {
+    fn attach(&mut self) -> bool {
         for (i, name) in [
             c"__cudaRegisterFatBinary",
             c"__cudaRegisterFunction",
@@ -103,24 +96,20 @@ impl Hooks {
         .enumerate()
         {
             let addr = if i == 0 {
-                dlsym(usize::MAX, name.as_ptr())
+                unsafe { symbol(usize::MAX, name) }.unwrap_or(0)
             } else {
-                gum_module_find_global_export_by_name(name.as_ptr())
+                unsafe { gum_module_find_global_export_by_name(name.as_ptr()) }
             };
             if addr == 0 {
                 continue;
             }
-            let listener = gum_make_call_listener(
-                enter,
-                if i == 0 || i >= 6 { Some(leave) } else { None },
-                i,
-                null_mut(),
-            );
+            let on_leave: Option<Callback> = (i == 0 || i >= 6).then_some(leave);
+            let listener = unsafe { gum_make_call_listener(enter, on_leave, i, null_mut()) };
             if listener == 0 {
                 return false;
             }
             self.listeners.push(listener);
-            if gum_interceptor_attach(self.gum, addr, listener, null_mut()) != 0 {
+            if unsafe { gum_interceptor_attach(self.gum, addr, listener, null_mut()) } != 0 {
                 return false;
             }
         }
@@ -141,13 +130,14 @@ impl Hooks {
             if slot.load(Acquire) != 0 {
                 continue;
             }
-            let addr = gum_module_find_global_export_by_name(name.as_ptr());
+            let addr = unsafe { gum_module_find_global_export_by_name(name.as_ptr()) };
             if addr == 0 {
                 continue;
             }
             let mut original = 0;
-            if gum_interceptor_replace(self.gum, addr, func as usize, &mut original, null_mut())
-                == 0
+            if unsafe {
+                gum_interceptor_replace(self.gum, addr, func as usize, &mut original, null_mut())
+            } == 0
             {
                 slot.store(original, Release);
             }
@@ -171,6 +161,7 @@ impl Drop for Hooks {
     }
 }
 
+#[forbid(unsafe_code)]
 fn readable_mapping_end(line: &[u8], addr: usize) -> Option<usize> {
     let mut fields = line.split(|&b| b == b' ');
     let (lo, hi) = str::from_utf8(fields.next()?).ok()?.split_once('-')?;
@@ -196,8 +187,11 @@ unsafe fn fatbin(addr: usize) -> ptx::Sources {
     let Some(end) = end else {
         return Default::default();
     };
-    let bytes = std::slice::from_raw_parts(addr as *const u8, (end - addr).min(512 << 20));
-    ptx::extract(&bytes[..elf::fatbin_size(bytes)])
+    let len = (end - addr).min(elf::MAX_FATBIN);
+    ptx::extract(elf::fatbin(std::slice::from_raw_parts(
+        addr as *const u8,
+        len,
+    )))
 }
 unsafe extern "C" fn enter(ic: usize, kind: usize) {
     let arg = |i| gum_invocation_context_get_nth_argument(ic, i);
@@ -207,15 +201,8 @@ unsafe extern "C" fn enter(ic: usize, kind: usize) {
         }
         3 => runtime::write(|r| r.end_registration(arg(0))),
         4 | 5 => {
-            let _ = copy(
-                arg(0),
-                arg(1),
-                arg(2),
-                arg(3),
-                arg(4) as i32,
-                (kind == 5).then(|| arg(5)),
-                true,
-            );
+            let stream = (kind == 5).then(|| arg(5));
+            let _ = copy(arg(0), arg(1), arg(2), arg(3), arg(4) as i32, stream, true);
         }
         _ => {
             let data =
@@ -241,24 +228,20 @@ unsafe extern "C" fn leave(ic: usize, kind: usize) {
         return;
     }
     runtime::write(|r| {
-        if kind == 0 {
-            if result != 0 {
-                let data = (out as *const usize).add(1).read_unaligned();
-                if data != 0 {
-                    r.begin_registration(result, fatbin(data));
+        match kind {
+            0 => {
+                if result != 0 {
+                    let data = (out as *const usize).add(1).read_unaligned();
+                    if data != 0 {
+                        r.begin_registration(result, fatbin(data));
+                    }
                 }
+                return;
             }
-            return;
-        }
-        if result as i32 != 0 {
-            return;
-        }
-        if kind == 9 {
-            r.driver_unload(out);
-            return;
-        }
-        if image == 0 {
-            return;
+            _ if result as i32 != 0 => return,
+            9 => return r.driver_unload(out),
+            _ if image == 0 => return,
+            _ => (),
         }
         let handle = (out as *const usize).read_unaligned();
         if kind == 8 {
@@ -302,20 +285,9 @@ unsafe extern "C" fn launch<const I: usize>(
         }
         let f = r.host(func, symbol)?;
         device::ensure_context();
-        if cuLaunchKernel(
-            f,
-            g.0,
-            g.1,
-            g.2,
-            b.0,
-            b.1,
-            b.2,
-            shared as u32,
-            stream,
-            args,
-            0,
-        ) != 0
-        {
+        let Dim(gx, gy, gz) = g;
+        let Dim(bx, by, bz) = b;
+        if cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared as u32, stream, args, 0) != 0 {
             return None;
         }
         r.record(stream);
@@ -389,27 +361,19 @@ unsafe fn graph(p: *const Node, v2: bool, call: impl Fn(*const Node) -> i32) -> 
     })
     .unwrap_or_else(|| call(p))
 }
-unsafe extern "C" fn add<const I: usize>(
-    out: usize,
-    g: usize,
-    deps: usize,
-    n: usize,
-    p: *const Node,
-) -> i32 {
-    let f = original!(
-        I,
-        unsafe extern "C" fn(usize, usize, usize, usize, *const Node) -> i32
-    );
-    graph(p, I == 4, |q| f(out, g, deps, n, q))
+// Derive the trampoline type from the replacement signature, including
+// the different argument prefixes of the three graph APIs.
+macro_rules! graph_hook {
+    ($name:ident, $v2:literal, $($arg:ident: $ty:ty),+) => {
+        unsafe extern "C" fn $name<const I: usize>($($arg: $ty,)+ p: *const Node) -> i32 {
+            let f = original!(I, unsafe extern "C" fn($($ty,)+ *const Node) -> i32);
+            graph(p, I == $v2, |q| f($($arg,)+ q))
+        }
+    };
 }
-unsafe extern "C" fn exec<const I: usize>(g: usize, node: usize, p: *const Node) -> i32 {
-    let f = original!(I, unsafe extern "C" fn(usize, usize, *const Node) -> i32);
-    graph(p, I == 6, |q| f(g, node, q))
-}
-unsafe extern "C" fn set<const I: usize>(node: usize, p: *const Node) -> i32 {
-    let f = original!(I, unsafe extern "C" fn(usize, *const Node) -> i32);
-    graph(p, I == 8, |q| f(node, q))
-}
+graph_hook!(add, 4, out: usize, g: usize, deps: usize, n: usize);
+graph_hook!(exec, 6, g: usize, node: usize);
+graph_hook!(set, 8, node: usize);
 
 unsafe fn copy(
     symbol: usize,
@@ -445,25 +409,14 @@ unsafe fn copy(
         Some(if rc == 0 { 0 } else { UNKNOWN })
     })
 }
-unsafe extern "C" fn from_symbol(dst: usize, sym: usize, n: usize, off: usize, kind: i32) -> i32 {
-    let f = original!(
-        9,
-        unsafe extern "C" fn(usize, usize, usize, usize, i32) -> i32
-    );
-    copy(sym, dst, n, off, kind, None, false).unwrap_or_else(|| f(dst, sym, n, off, kind))
+macro_rules! from_symbol_hook {
+    ($name:ident, $slot:literal, $stream:expr $(, $arg:ident: $ty:ty)?) => {
+        unsafe extern "C" fn $name(dst: usize, sym: usize, n: usize, off: usize, kind: i32 $(, $arg: $ty)?) -> i32 {
+            let f = original!($slot, unsafe extern "C" fn(usize, usize, usize, usize, i32 $(, $ty)?) -> i32);
+            copy(sym, dst, n, off, kind, $stream, false)
+                .unwrap_or_else(|| f(dst, sym, n, off, kind $(, $arg)?))
+        }
+    };
 }
-unsafe extern "C" fn from_async(
-    dst: usize,
-    sym: usize,
-    n: usize,
-    off: usize,
-    kind: i32,
-    stream: usize,
-) -> i32 {
-    let f = original!(
-        10,
-        unsafe extern "C" fn(usize, usize, usize, usize, i32, usize) -> i32
-    );
-    copy(sym, dst, n, off, kind, Some(stream), false)
-        .unwrap_or_else(|| f(dst, sym, n, off, kind, stream))
-}
+from_symbol_hook!(from_symbol, 9, None);
+from_symbol_hook!(from_async, 10, Some(stream), stream: usize);

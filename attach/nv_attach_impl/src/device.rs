@@ -9,6 +9,9 @@ use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
 pub struct Handle(pub [u8; 64]);
 
 extern "C" {
+    fn cuCtxGetDevice(dev: *mut i32) -> i32;
+    fn cuDeviceGetAttribute(out: *mut i32, attr: i32, dev: i32) -> i32;
+    fn cuCtxCreate_v2(ctx: *mut usize, flags: u32, dev: i32) -> i32;
     pub fn cuInit(flags: u32) -> i32;
     pub fn cuDeviceGetCount(count: *mut i32) -> i32;
     pub fn cuDeviceGet(dev: *mut i32, index: i32) -> i32;
@@ -31,7 +34,7 @@ extern "C" {
     pub fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
     pub fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
     pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
-    pub fn cuMemHostGetDevicePointer_v2(out: *mut u64, host: *mut u8, flags: u32) -> i32;
+    fn cuMemHostGetDevicePointer_v2(out: *mut u64, host: *mut u8, flags: u32) -> i32;
 }
 
 #[derive(Default)]
@@ -73,58 +76,54 @@ impl Drop for View {
 }
 
 impl View {
-    unsafe fn import(&mut self, handle: Handle, per_thread: bool) -> bool {
+    fn import(&mut self, handle: Handle, per_thread: bool) -> bool {
         if cfg!(all(test, not(native))) {
             unreachable!("unexpected device import");
         }
         self.imported = true;
-        if !per_thread && cuInit(0) != 0 {
+        if !per_thread && unsafe { cuInit(0) } != 0 {
             return false;
         }
         let mut prev = 0;
-        cuCtxGetCurrent(&mut prev);
-        let open = |out: &mut u64| {
-            let mut ptr = 0;
-            if cuIpcOpenMemHandle_v2(&mut ptr, handle, 1) != 0 || ptr == 0 {
-                return false;
-            }
-            *out = ptr;
-            true
-        };
+        unsafe { cuCtxGetCurrent(&mut prev) };
+        let open =
+            || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, handle, 1) }).filter(|&p| p != 0);
         if per_thread {
             self.ctx = prev;
-            return open(&mut self.base);
+            self.base = open().unwrap_or(0);
+            return self.base != 0;
         }
-        if prev != 0 && open(&mut self.base) {
+        if let Some(ptr) = (prev != 0).then(open).flatten() {
+            self.base = ptr;
             self.ctx = prev;
         } else {
-            let preferred = std::env::var("BPFTIME_CUDA_DEVICE")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&i| i >= 0);
+            let preferred = preferred_device();
             let mut count = 0;
-            cuDeviceGetCount(&mut count);
+            unsafe { cuDeviceGetCount(&mut count) };
             for index in preferred
                 .into_iter()
                 .chain((0..count.max(1)).filter(|&i| Some(i) != preferred))
             {
-                let (mut ctx, mut dev) = (0, 0);
-                if cuDeviceGet(&mut dev, index) != 0 || cuDevicePrimaryCtxRetain(&mut ctx, dev) != 0
-                {
+                let Some((dev, ctx)) = primary(index) else {
                     continue;
-                }
-                if cuCtxSetCurrent(ctx) == 0 && open(&mut self.base) {
+                };
+                if let Some(ptr) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
+                    self.base = ptr;
                     self.ctx = ctx;
                     self.retained = dev + 1;
                     break;
                 }
-                cuCtxSetCurrent(prev);
-                cuDevicePrimaryCtxRelease_v2(dev);
+                unsafe {
+                    cuCtxSetCurrent(prev);
+                    cuDevicePrimaryCtxRelease_v2(dev);
+                }
             }
         }
         // A blocking default-stream copy can deadlock with an active kernel.
-        let ok = self.base != 0 && cuStreamCreate(&mut self.stream, 1) == 0 && self.stream != 0;
-        cuCtxSetCurrent(prev);
+        let ok = self.base != 0
+            && unsafe { cuStreamCreate(&mut self.stream, 1) } == 0
+            && self.stream != 0;
+        unsafe { cuCtxSetCurrent(prev) };
         ok
     }
 
@@ -226,7 +225,10 @@ impl Slot {
         }
     }
 }
-pub unsafe fn allocate(slot: &mut usize, token: u64, size: usize, handle: &mut Handle) -> bool {
+pub fn allocate(slot: &mut usize, token: u64, size: usize, handle: &mut Handle) -> bool {
+    if token == 0 || token & (BUSY | CLOSING) != 0 {
+        return false;
+    }
     // A dup may keep an earlier allocation alive after its fd is reused.
     for i in 0..SLOTS {
         let index = (*slot + i) % SLOTS;
@@ -235,16 +237,19 @@ pub unsafe fn allocate(slot: &mut usize, token: u64, size: usize, handle: &mut H
             continue;
         }
         *slot = index;
-        let v = &mut *s.view.get();
-        cuCtxGetCurrent(&mut v.ctx);
-        let ok = cuMemAlloc_v2(&mut v.base, size) == 0
-            && cuMemsetD8_v2(v.base, 0, size) == 0
-            && cuIpcGetMemHandle(handle, v.base) == 0;
+        // The successful claim grants exclusive access until finish.
+        let ok = unsafe {
+            let v = &mut *s.view.get();
+            cuCtxGetCurrent(&mut v.ctx);
+            cuMemAlloc_v2(&mut v.base, size) == 0
+                && cuMemsetD8_v2(v.base, 0, size) == 0
+                && cuIpcGetMemHandle(handle, v.base) == 0
+        };
         return s.finish(token, ok);
     }
     false
 }
-pub unsafe fn with_view<T>(
+pub fn with_view<T>(
     slot: usize,
     token: u64,
     import: bool,
@@ -252,6 +257,9 @@ pub unsafe fn with_view<T>(
     per_thread: bool,
     f: impl FnOnce(&View) -> T,
 ) -> Option<T> {
+    if token == 0 || token & (BUSY | CLOSING) != 0 {
+        return None;
+    }
     let s = VIEWS.get(slot)?;
     let old = s.token.load(Acquire);
     if old != token {
@@ -261,7 +269,9 @@ pub unsafe fn with_view<T>(
         if old != 0 {
             s.release(old);
         }
-        if !s.claim(token) || !s.finish(token, (*s.view.get()).import(handle, per_thread)) {
+        if !s.claim(token)
+            || !s.finish(token, unsafe { (*s.view.get()).import(handle, per_thread) })
+        {
             return None;
         }
     }
@@ -270,7 +280,7 @@ pub unsafe fn with_view<T>(
     s.users
         .try_update(Acquire, Relaxed, |n| (n != 0).then_some(n + 1))
         .ok()?;
-    let result = (s.token.load(Acquire) == token).then(|| f(&*s.view.get()));
+    let result = (s.token.load(Acquire) == token).then(|| f(unsafe { &*s.view.get() }));
     let live = s.token.load(Acquire) == token;
     s.unpin();
     result.filter(|_| live)
@@ -302,37 +312,60 @@ pub fn view_released(slot: usize) -> bool {
     VIEWS[slot].token.load(Acquire) == 0 && VIEWS[slot].users.load(Acquire) == 0
 }
 
-extern "C" {
-    fn cuCtxCreate_v2(ctx: *mut usize, flags: u32, dev: i32) -> i32;
+// CUDA out parameters are meaningful only on success.
+pub fn output<T: Default>(call: impl FnOnce(&mut T) -> i32) -> Option<T> {
+    let mut value = T::default();
+    (call(&mut value) == 0).then_some(value)
 }
-pub unsafe fn ensure_context() {
-    let (mut current, mut dev) = (0, 0);
-    if cuCtxGetCurrent(&mut current) == 0 && current != 0 {
+
+#[forbid(unsafe_code)]
+fn preferred_device() -> Option<i32> {
+    let value = std::env::var("BPFTIME_CUDA_DEVICE").ok()?;
+    value.parse().ok().filter(|&i| i >= 0)
+}
+fn primary(index: i32) -> Option<(i32, usize)> {
+    let dev = output(|p| unsafe { cuDeviceGet(p, index) })?;
+    let ctx = output(|p| unsafe { cuDevicePrimaryCtxRetain(p, dev) })?;
+    Some((dev, ctx))
+}
+fn current() -> Option<usize> {
+    output(|p| unsafe { cuCtxGetCurrent(p) })
+}
+pub fn ensure_context() {
+    if current().is_some_and(|c| c != 0) {
         return;
     }
-    let index = std::env::var("BPFTIME_CUDA_DEVICE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-        .max(0);
-    if cuInit(0) == 0
-        && cuDeviceGet(&mut dev, index) == 0
-        && cuDevicePrimaryCtxRetain(&mut current, dev) == 0
-    {
-        cuCtxSetCurrent(current);
+    let index = preferred_device().unwrap_or(0);
+    if unsafe { cuInit(0) } == 0 {
+        if let Some((_, ctx)) = primary(index) {
+            unsafe { cuCtxSetCurrent(ctx) };
+        }
     }
 }
 
-pub unsafe fn map_context() {
+fn default_device() -> Option<i32> {
+    (unsafe { cuInit(0) } == 0).then_some(())?;
+    output(|p| unsafe { cuDeviceGet(p, 0) })
+}
+pub fn map_context() {
     static CTX: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
-    let mut current = 0;
     if *ctx == 0 {
-        let mut dev = 0;
-        if cuInit(0) == 0 && cuDeviceGet(&mut dev, 0) == 0 {
-            cuCtxCreate_v2(&mut *ctx, 0, dev);
+        if let Some(dev) = default_device() {
+            unsafe { cuCtxCreate_v2(&mut *ctx, 0, dev) };
         }
-    } else if cuCtxGetCurrent(&mut current) == 0 && current != *ctx {
-        cuCtxPushCurrent_v2(*ctx);
+    } else if current().is_some_and(|c| c != *ctx) {
+        unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
+}
+
+pub fn compute_capability() -> Option<i32> {
+    let dev = output(|p| unsafe { cuCtxGetDevice(p) }).or_else(default_device)?;
+    // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
+    let attr = |id| output(|p| unsafe { cuDeviceGetAttribute(p, id, dev) });
+    Some(10 * attr(75)? + attr(76)?)
+}
+
+pub unsafe fn device_pointer(host: *mut u8) -> u64 {
+    output(|p| cuMemHostGetDevicePointer_v2(p, host, 0)).unwrap_or(0)
 }

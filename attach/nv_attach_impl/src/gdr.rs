@@ -1,8 +1,8 @@
 //! Optional GDRCopy read path. A device view owns its mapping exclusively,
 //! including while copying, so it needs no second reader or teardown protocol.
+use crate::passes::{symbol, Library};
 use std::{
     cell::UnsafeCell,
-    ffi::{c_char, CStr},
     sync::{
         atomic::{AtomicBool, Ordering::*},
         OnceLock,
@@ -25,7 +25,8 @@ struct Info {
 }
 type PinV2 = unsafe extern "C" fn(usize, u64, usize, u32, *mut Handle) -> i32;
 struct Api {
-    open: unsafe extern "C" fn() -> usize,
+    _lib: Library,
+    open: extern "C" fn() -> usize,
     close: unsafe extern "C" fn(usize) -> i32,
     pin: unsafe extern "C" fn(usize, u64, usize, u64, u32, *mut Handle) -> i32,
     pin_v2: Option<PinV2>,
@@ -35,27 +36,16 @@ struct Api {
     info: unsafe extern "C" fn(usize, Handle, *mut Info) -> i32,
     copy: unsafe extern "C" fn(Handle, *mut u8, usize, usize) -> i32,
 }
-unsafe fn api() -> Option<&'static Api> {
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: i32) -> usize;
-        fn dlclose(lib: usize) -> i32;
-        fn dlsym(lib: usize, name: *const c_char) -> usize;
-    }
-    unsafe fn symbol<T: Copy>(lib: usize, name: &CStr) -> Option<T> {
-        let p = dlsym(lib, name.as_ptr());
-        (p != 0).then(|| std::mem::transmute_copy(&p))
-    }
+fn api() -> Option<&'static Api> {
     static STARTED: AtomicBool = AtomicBool::new(false);
     static API: OnceLock<Option<Api>> = OnceLock::new();
     if !STARTED.load(Acquire) && !STARTED.swap(true, AcqRel) {
         let loaded = [c"libgdrapi.so", c"libgdrapi.so.2"]
             .iter()
             .find_map(|name| {
-                let lib = dlopen(name.as_ptr(), 1);
-                if lib == 0 {
-                    return None;
-                }
-                let result = (|| {
+                let library = Library::open(name, 1)?;
+                let lib = library.handle();
+                unsafe {
                     Some(Api {
                         open: symbol(lib, c"gdr_open")?,
                         close: symbol(lib, c"gdr_close")?,
@@ -66,12 +56,9 @@ unsafe fn api() -> Option<&'static Api> {
                         unmap: symbol(lib, c"gdr_unmap")?,
                         info: symbol(lib, c"gdr_get_info")?,
                         copy: symbol(lib, c"gdr_copy_from_mapping")?,
+                        _lib: library,
                     })
-                })();
-                if result.is_none() {
-                    dlclose(lib);
                 }
-                result
             });
         let _ = API.set(loaded);
     }

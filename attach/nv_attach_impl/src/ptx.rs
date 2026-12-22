@@ -1,7 +1,7 @@
 //! Adapt PTX before computing its cache key. Preserve target modifiers and
 //! leave the version alone on architectures that need no upgrade.
-use std::ffi::{c_char, CStr};
-use std::ptr;
+#![forbid(unsafe_code)]
+use crate::temp;
 
 fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) {
     let Some(pos) = ptx.windows(directive.len()).position(|w| w == directive) else {
@@ -44,66 +44,6 @@ pub fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     replace(&mut ptx, b".target", sm);
     ptx
 }
-extern "C" {
-    fn cuInit(flags: u32) -> i32;
-    fn cuCtxGetDevice(dev: *mut i32) -> i32;
-    fn cuDeviceGet(dev: *mut i32, index: i32) -> i32;
-    fn cuDeviceGetAttribute(out: *mut i32, attr: i32, dev: i32) -> i32;
-    fn cuModuleLoadDataEx(
-        module: *mut usize,
-        image: *const u8,
-        count: u32,
-        opts: *const i32,
-        vals: *mut usize,
-    ) -> i32;
-    pub fn cuModuleUnload(module: usize) -> i32;
-    pub fn cuModuleGetGlobal_v2(
-        ptr: *mut u64,
-        len: *mut usize,
-        module: usize,
-        name: *const c_char,
-    ) -> i32;
-    fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, n: usize) -> i32;
-}
-unsafe fn compute_capability() -> i32 {
-    const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
-    const COMPUTE_CAPABILITY_MINOR: i32 = 76;
-    let (mut dev, mut major, mut minor) = (0, 0, 0);
-    if cuCtxGetDevice(&mut dev) != 0 && (cuInit(0) != 0 || cuDeviceGet(&mut dev, 0) != 0)
-        || cuDeviceGetAttribute(&mut major, COMPUTE_CAPABILITY_MAJOR, dev) != 0
-        || cuDeviceGetAttribute(&mut minor, COMPUTE_CAPABILITY_MINOR, dev) != 0
-    {
-        return 0;
-    }
-    10 * major + minor
-}
-
-unsafe fn copy_global(module: usize, name: &CStr, data: *const u8, len: usize) -> bool {
-    let (mut ptr, mut bytes) = (0, 0);
-    !data.is_null()
-        && cuModuleGetGlobal_v2(&mut ptr, &mut bytes, module, name.as_ptr()) == 0
-        && bytes <= len
-        && cuMemcpyHtoD_v2(ptr, data, bytes) == 0
-}
-pub unsafe fn load_module(elf: *const u8, shared: usize, maps: *const u8, len: usize) -> *mut () {
-    let mut module = 0;
-    if cuModuleLoadDataEx(&mut module, elf, 0, ptr::null(), ptr::null_mut()) != 0 {
-        return ptr::null_mut();
-    }
-    if shared != 0
-        && !(copy_global(
-            module,
-            c"constData",
-            (&raw const shared).cast(),
-            size_of::<usize>(),
-        ) && copy_global(module, c"map_info", maps, len))
-    {
-        cuModuleUnload(module);
-        return ptr::null_mut();
-    }
-    module as *mut ()
-}
-
 #[test]
 fn keeps_modifiers_and_upgrades_version() {
     let input = b".version 8.1\n.target\tsm_61, texmode_independent\n";
@@ -140,10 +80,9 @@ pub fn arch() -> String {
     if let Some(sm) = setting("BPFTIME_SM_ARCH") {
         return sm;
     }
-    let sm = unsafe { compute_capability() };
-    if sm == 0 {
+    let Some(sm) = crate::device::compute_capability().filter(|&n| n != 0) else {
         return "sm_61".into();
-    }
+    };
     let sm = format!("sm_{sm}");
     env::set_var("BPFTIME_SM_ARCH", &sm);
     sm
@@ -194,18 +133,8 @@ fn sources(dir: &Path) -> Sources {
         })
         .collect()
 }
-extern "C" {
-    fn mkdtemp(template: *mut u8) -> *mut u8;
-}
 pub fn debug() -> bool {
     bpftime_runtime::log_level(false) <= 1
-}
-pub fn temp() -> Option<PathBuf> {
-    let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";
-    if unsafe { mkdtemp(template.as_mut_ptr()) }.is_null() {
-        return None;
-    }
-    Some(Path::new(std::ffi::OsStr::from_bytes(&template[..template.len() - 1])).into())
 }
 pub fn extract(bytes: &[u8]) -> Sources {
     if let Some(dir) = setting("BPFTIME_CUDA_LATE_PTX_DIR")
