@@ -24,14 +24,7 @@ if(standalone)
     set(SPDLOG_NO_THREAD_ID ON)
     set(SPDLOG_INCLUDE "${repo}/third_party/spdlog/include")
     add_subdirectory("${repo}/third_party/spdlog" spdlog EXCLUDE_FROM_ALL)
-    # Build only the compiler library, without its CLI or test dependencies.
-    function(add_compiler)
-        set(BPFTIME_LLVM_JIT OFF)
-        set(BPFTIME_ENABLE_UNIT_TESTING OFF)
-        set(BUILD_SHARED_LIBS OFF)
-        add_subdirectory("${repo}/vm/llvm-jit" llvm-jit EXCLUDE_FROM_ALL)
-    endfunction()
-    add_compiler()
+    include("${repo}/cmake/Rust.cmake")
 else()
     list(APPEND attach_register bpftime_rocm_register)
     set(attach_register ${attach_register} PARENT_SCOPE)
@@ -41,9 +34,11 @@ else()
     set(attach_callback profiler PARENT_SCOPE)
 endif()
 
+add_llvmbpf_compiler()
+
 # Luthier is built by ExternalProject because its compiler plugins and HIP
 # sources require ROCm's compiler. Its LLVM libraries are the same imported
-# targets used by llvmbpf, selected before either is configured.
+# targets used to parse and link device IR in the attach backend.
 # Keep this interface aligned with the pinned LuthierTooling target.
 find_package(Threads REQUIRED)
 find_package(hsa-runtime64 REQUIRED CONFIG
@@ -90,15 +85,15 @@ target_compile_definitions(bpftime_rocm_attach_impl PRIVATE
     BPFTIME_ROCM_HELPER_ARCH="${BPFTIME_LUTHIER_ARCH}")
 
 target_include_directories(bpftime_rocm_attach_impl
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${repo}/vm/compat/include"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${repo}/runtime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/luthier/include" "${BPFTIME_LUTHIER_BUILD_DIR}/include")
 target_include_directories(bpftime_rocm_attach_impl SYSTEM PRIVATE
     "${BPFTIME_ROCM_ROOT}/include" "${BPFTIME_ROCM_ROOT}/lib/llvm/include")
 target_link_directories(bpftime_rocm_attach_impl PUBLIC "${BPFTIME_ROCM_ROOT}/lib")
 target_link_libraries(bpftime_rocm_attach_impl
-    PUBLIC spdlog::spdlog llvmbpf_vm
-    PRIVATE rocm-core amdhip64 "$<LINK_LIBRARY:WHOLE_ARCHIVE,bpftime_luthier_tooling>")
+    PUBLIC spdlog::spdlog
+    PRIVATE llvmbpf_compiler LLVMAsmParser rocm-core amdhip64 "$<LINK_LIBRARY:WHOLE_ARCHIVE,bpftime_luthier_tooling>")
 target_compile_definitions(bpftime_rocm_attach_impl PRIVATE AMD_INTERNAL_BUILD __HIP_PLATFORM_AMD__=1)
 target_compile_features(bpftime_rocm_attach_impl PRIVATE cxx_std_23)
 target_compile_options(bpftime_rocm_attach_impl PRIVATE -fno-exceptions)

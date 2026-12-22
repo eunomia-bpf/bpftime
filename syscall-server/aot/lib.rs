@@ -1,46 +1,22 @@
 // SPDX-License-Identifier: MIT
 //! Static compiler entry for the server's optional backend module.
-#![cfg(feature = "llvmbpf")]
+#![cfg(feature = "llvmbpf-compiler")]
 
-use llvmbpf::{AotObject, HelperEntry, LddwHandlers, LlvmBpfVm};
+use llvmbpf_compiler::{compile_aot_object, Options};
 use std::ffi::c_char;
 
 #[path = "../../vm/vm-core/src/elf.rs"]
 mod elf;
 
-// External references stay symbolic until the consuming process binds them.
-extern "C" fn helper(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    0
-}
-extern "C" fn map_val(_: u64) -> u64 {
-    0
-}
-
-fn compile(code: &[u8]) -> Option<AotObject> {
-    let mut vm = LlvmBpfVm::new().ok()?;
-    vm.load_code(code).ok()?;
-    vm.set_lddw_handlers(LddwHandlers {
-        map_val: Some(map_val),
-        ..Default::default()
-    })
-    .ok()?;
-    let mut calls = [false; 1024];
-    for insn in code.as_chunks::<8>().0 {
-        if insn[0] == 0x85 && insn[1] == 0 {
-            let index = u32::from_le_bytes(insn[4..].try_into().ok()?);
-            let seen = calls.get_mut(index as usize)?;
-            if !*seen {
-                vm.register_external_function(HelperEntry {
-                    index,
-                    name: c"helper",
-                    function: helper,
-                })
-                .ok()?;
-                *seen = true;
-            }
-        }
-    }
-    let bytes = vm.compile_aot().ok()?;
+fn compile(code: &[u8]) -> Option<Vec<u8>> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => 1,
+        "aarch64" => 2,
+        #[cfg(target_arch = "riscv64")]
+        "riscv64" => llvmbpf_compiler::ARCH_RISCV64,
+        _ => return None,
+    };
+    let bytes = compile_aot_object(code, arch, &Options::default()).ok()?;
     let obj = elf::Object::parse(&bytes)?;
     obj.relocate(|_, _, _| Some(()))?;
     Some(bytes)
@@ -73,7 +49,11 @@ unsafe extern "C" fn bpftime_compile_prog(
 }
 
 #[test]
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
 fn reject_invalid_helper_relocation() {
     let code = [0x0000_000e_0000_0085u64, 0x95];
     let mut bytes = compile(&code.map(u64::to_le_bytes).concat()).unwrap();

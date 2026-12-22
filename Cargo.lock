@@ -21,7 +21,7 @@ dependencies = [
 name = "bpftime_aot"
 version = "0.1.0"
 dependencies = [
- "llvmbpf",
+ "llvmbpf-compiler",
 ]
 
 [[package]]
@@ -109,7 +109,14 @@ name = "inline-hook-core"
 version = "0.1.0"
 
 [[package]]
-name = "llvmbpf"
+name = "llvmbpf-compiler"
+version = "0.1.0"
+dependencies = [
+ "llvmbpf-compiler-core",
+]
+
+[[package]]
+name = "llvmbpf-compiler-core"
 version = "0.1.0"
 
 [[package]]

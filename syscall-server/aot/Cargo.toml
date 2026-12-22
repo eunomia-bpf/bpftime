@@ -9,4 +9,4 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-llvmbpf = { path = "../../vm/llvm-jit", optional = true }
+llvmbpf-compiler = { path = "../../vm/llvm-jit/compiler", optional = true }

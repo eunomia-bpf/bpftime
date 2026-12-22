@@ -138,7 +138,7 @@ jobs:
             libboost-all-dev libdw-dev libedit-dev libelf-dev libffi-dev libssl-dev libzstd-dev zlib1g-dev \
             libcurl4-openssl-dev
 
-          # Ensure LLVM >= 15 for vm/llvm-jit (find_package(LLVM)).
+          # Ensure LLVM >= 15 for NVPTX code generation.
           LLVM_CONFIG_BIN="llvm-config"
           LLVM_MAJOR=0
           if command -v "$LLVM_CONFIG_BIN" >/dev/null 2>&1; then

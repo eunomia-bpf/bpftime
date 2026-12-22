@@ -98,6 +98,7 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^bpftime_cli_tool_tests$'
       - name: Check server AOT and host linkage
         run: |
+          export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
           ctest --test-dir build --no-tests=error --output-on-failure -R '^bpftime_prog_load_errno$'
           readelf -d build/agent/libbpftime-agent.so > build/host-symbols
           readelf -Ws build/agent/libbpftime-agent.so build/runtime/rust-target/release/libbpftime_runtime_rs.a | c++filt >> build/host-symbols

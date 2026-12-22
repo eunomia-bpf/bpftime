@@ -1,4 +1,5 @@
 include(../../cmake/cuda.cmake)
+add_llvmbpf_compiler()
 
 # PTX transform passes now live under pass/
 add_subdirectory(pass/ptxpass_core)
@@ -54,7 +55,6 @@ add_dependencies(
     bpftime_runtime_rs
     spdlog::spdlog
     FridaGum
-    llvmbpf_vm
     bpftime_vm_compat
     ptxpass_core
     ptxpass_kprobe_entry
@@ -65,11 +65,11 @@ add_dependencies(
 set(NV_ATTACH_IMPL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_cuda()
 
-target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR}/third_party PUBLIC ${CMAKE_SOURCE_DIR}/runtime/ ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src ${CMAKE_SOURCE_DIR}/vm/vm-core/include ${BASE_ATTACH_IMPL_INCLUDE} ${NV_ATTACH_IMPL_INCLUDE} ${CUDA_INCLUDE_PATH} ${FRIDA_GUM_INSTALL_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime ${CMAKE_CURRENT_SOURCE_DIR}/../../vm/llvm-jit/include ${CMAKE_CURRENT_SOURCE_DIR}/pass/ptxpass_core/include)
+target_include_directories(bpftime_nv_attach_impl PRIVATE ${SPDLOG_INCLUDE} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_SOURCE_DIR}/third_party PUBLIC ${CMAKE_SOURCE_DIR}/runtime/ ${CMAKE_SOURCE_DIR}/runtime/include ${CMAKE_SOURCE_DIR}/runtime/src ${CMAKE_SOURCE_DIR}/vm/vm-core/include ${BASE_ATTACH_IMPL_INCLUDE} ${NV_ATTACH_IMPL_INCLUDE} ${CUDA_INCLUDE_PATH} ${FRIDA_GUM_INSTALL_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime ${CMAKE_CURRENT_SOURCE_DIR}/pass/ptxpass_core/include)
 
 target_link_directories(bpftime_nv_attach_impl PUBLIC ${CUDA_LIBRARY_PATH} )
 
-target_link_libraries(bpftime_nv_attach_impl PUBLIC spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC llvmbpf_vm bpftime_vm_compat ptxpass_core)
+target_link_libraries(bpftime_nv_attach_impl PUBLIC spdlog::spdlog ${CUDA_LIBS} PRIVATE  ${FRIDA_GUM_INSTALL_DIR}/libfrida-gum.a PUBLIC bpftime_vm_compat ptxpass_core)
 
 # GPU map TUs include "linux/bpf.h" and <bpf/libbpf.h>; inside the runtime
 # target those resolved through its public libbpf include dirs and library.
@@ -81,17 +81,6 @@ endif()
 
 set_property(TARGET bpftime_nv_attach_impl PROPERTY CXX_STANDARD 20)
 target_compile_definitions(bpftime_nv_attach_impl PRIVATE BPFTIME_ENABLE_CUDA_ATTACH=1)
-
-# nv_attach_impl includes internal llvmbpf headers that include LLVM headers
-# (e.g. vm/llvm-jit/src/llvm_jit_context.hpp). Make sure LLVM include dirs are
-# available to this target as well.
-if(DEFINED LLVM_INCLUDE_DIRS)
-  target_include_directories(bpftime_nv_attach_impl PRIVATE ${LLVM_INCLUDE_DIRS})
-endif()
-get_target_property(LLVMBPF_VM_INCLUDES llvmbpf_vm INCLUDE_DIRECTORIES)
-if(LLVMBPF_VM_INCLUDES)
-  target_include_directories(bpftime_nv_attach_impl PRIVATE ${LLVMBPF_VM_INCLUDES})
-endif()
 
 # Put vm/compat/include first: its ebpf_inst.h shim has no BPF_REG_* enum,
 # avoiding the clash with libbpf's uapi linux/bpf.h.

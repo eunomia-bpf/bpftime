@@ -33,7 +33,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ptxpass_test_paths.hpp"
 target_include_directories(bpftime_nv_attach_tests PRIVATE ${CMAKE_SOURCE_DIR}/attach/common/test
     ${CMAKE_SOURCE_DIR}/vm/compat/include
     "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS} llvmbpf_vm)
+target_link_libraries(bpftime_nv_attach_tests PRIVATE ${CMAKE_DL_LIBS})
 if(${TEST_LCOV})
     target_link_options(bpftime_nv_attach_tests PRIVATE -lgcov)
     target_link_libraries(bpftime_nv_attach_tests PRIVATE Catch2::Catch2WithMain bpftime_nv_attach_impl ptxpass_core spdlog::spdlog gcov cuda runtime)

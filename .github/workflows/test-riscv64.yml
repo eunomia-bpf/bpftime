@@ -145,7 +145,7 @@ jobs:
           # The shared-memory link test additionally needs robust futexes.
           # qemu-user returns ENOSYS for set_robust_list; run that test in
           # the native runtime suite, without weakening Boost's mutexes.
-          qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
+          PATH=/usr/lib/llvm-18/bin:$PATH qemu-riscv64 -L "$RUNNER_TEMP/riscv64-sysroot" \
             build/attach/frida_uprobe_attach_impl/test/bpftime_attach_ebpf_tests \
             'Test probing internal functions with the trap backend,Trap BPF*'
           # qemu-user execve reaches the host shell; native arm64 covers LD_PRELOAD.

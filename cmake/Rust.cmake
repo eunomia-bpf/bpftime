@@ -7,9 +7,12 @@ if(CMAKE_CROSSCOMPILING)
   elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
     set(rust_triple riscv64gc-unknown-linux-gnu)
   endif()
-  if(rust_triple)
-    set(rust_target --target ${rust_triple})
-  endif()
+endif()
+if(rust_triple)
+  set(rust_target --target ${rust_triple})
+  string(TOUPPER "${rust_triple}" cargo_target)
+  string(REPLACE "-" "_" cargo_target "${cargo_target}")
+  set(cargo_linker "CARGO_TARGET_${cargo_target}_LINKER=${CMAKE_C_COMPILER}")
 endif()
 set(cargo_options --manifest-path ${rust_root}/Cargo.toml --locked --offline ${rust_target})
 if(TEST_LCOV)
@@ -56,4 +59,30 @@ function(attach_archive name entry)
   add_library(${target} STATIC ${obj})
   set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX)
   target_link_libraries(${target} PUBLIC bpftime_base_attach_impl)
+endfunction()
+
+set(llvmbpf_dir ${rust_root}/vm/llvm-jit)
+file(GLOB_RECURSE llvmbpf_sources CONFIGURE_DEPENDS
+  ${llvmbpf_dir}/compiler/*.rs ${llvmbpf_dir}/compiler/*.toml)
+
+function(add_llvmbpf_compiler)
+  set(dir ${CMAKE_CURRENT_BINARY_DIR}/compiler)
+  set(obj ${dir}/compiler.o)
+  # Keep the compiler's standard library private when a consumer also links Rust.
+  add_custom_command(OUTPUT ${obj}
+    COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_linker}
+      ${CARGO_EXECUTABLE} rustc --manifest-path ${llvmbpf_dir}/compiler/Cargo.toml
+      --locked --offline --release ${rust_target} --crate-type staticlib --target-dir ${dir}
+    COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,--gc-sections
+      -Wl,-u,llvmbpf_emit_with_options,-u,llvmbpf_compiler_free -o ${obj}
+      ${dir}/${rust_triple}/release/libllvmbpf_compiler.a
+    # A partial link concatenates embedded bitcode into an invalid module.
+    COMMAND ${CMAKE_OBJCOPY} --remove-section=.llvmbc --remove-section=.llvmcmd
+      --keep-global-symbol=llvmbpf_emit_with_options
+      --keep-global-symbol=llvmbpf_compiler_free ${obj}
+    DEPENDS ${llvmbpf_sources} ${llvmbpf_dir}/Cargo.toml ${llvmbpf_dir}/Cargo.lock
+    VERBATIM)
+  add_library(llvmbpf_compiler STATIC ${obj})
+  set_target_properties(llvmbpf_compiler PROPERTIES LINKER_LANGUAGE C)
+  target_include_directories(llvmbpf_compiler INTERFACE ${llvmbpf_dir}/include)
 endfunction()

@@ -90,8 +90,8 @@ if the installed LLVM does not record a GitHub repository and full commit.
 The verifier is a regular `add_executable` target using bpftime's C++ compiler.
 Its HIP dependencies use an isolated CMake `ExternalProject` for ROCm's
 compiler. The Luthier backend is shared with ROCm attach. With
-`BPFTIME_ENABLE_ROCM_ATTACH=ON`, llvmbpf and Luthier must use the same ROCm
-LLVM installation; examples alone can still use a different host LLVM.
+`BPFTIME_ENABLE_ROCM_ATTACH=ON`, the attach backend and Luthier must use the
+same ROCm LLVM installation. Examples alone can use a different host LLVM.
 `BPFTIME_LUTHIER_JOBS` controls dependency build parallelism (default 8).
 The build option defaults to OFF and is independent of `BPFTIME_ENABLE_ROCM_ATTACH`.
 
@@ -116,8 +116,8 @@ agent failure guarantees remain outside this example's scope.
 
 ## Agent linkage
 
-ROCm attach requires CMake 3.24+ and `BPFTIME_LLVM_JIT=ON`. Use a fresh
-build directory if an existing cache selects another LLVM:
+ROCm attach requires CMake 3.24+. Use a fresh build directory if an
+existing cache selects another LLVM.
 
 ```bash
 cmake -S . -B build/rocm-agent -G Ninja \
@@ -130,8 +130,9 @@ cmake --build build/rocm-agent --target bpftime-agent -j8
 
 CMake selects `LLVM_DIR` and `Clang_DIR` under
 `BPFTIME_ROCM_ROOT/lib/llvm`. Explicit paths to another installation and
-`ENABLE_LLVM_SHARED=ON` are rejected: Luthier and llvmbpf share static LLVM
-components inside the agent, whose version script keeps LLVM symbols private.
+`ENABLE_LLVM_SHARED=ON` are rejected because Luthier and the attach backend
+share static LLVM components inside the agent. Its version script keeps
+LLVM symbols private.
 CUDA attach and ROCm attach are mutually exclusive; enabling both fails during
 CMake configuration. Use separate build directories for the two backends.
 LLVM sources are downloaded at build time as described above, also when
@@ -170,10 +171,9 @@ For the complete linkage check:
 cmake -S . -B build/rocm-agent \
   -DBPFTIME_ENABLE_UNIT_TESTING=ON -DBPFTIME_BUILD_LUTHIER_EXAMPLES=ON
 cmake --build build/rocm-agent --target \
-  bpftime_runtime_tests llvm_jit_tests llvm_jit_dlopen_test bpftime_luthier_probe \
+  bpftime_runtime_tests bpftime_rocm_ebpf_tests bpftime_luthier_probe \
   bpftime_rocm_profiler_tests -j8
-ctest --test-dir build/rocm-agent -R '^rocm_(profiler_lifecycle|cli_launch)$' --output-on-failure
-ctest --test-dir build/rocm-agent -R '^llvm_jit_(tests|dlopen_test)$' --output-on-failure
+ctest --test-dir build/rocm-agent -R '^rocm_(ebpf_compiler|profiler_lifecycle|cli_launch)$' --output-on-failure
 ./build/rocm-agent/syscall-server/test/bpftime_runtime_tests map::tests::preload::
 ./build/rocm-agent/attach/rocm_attach_impl/luthier-examples/bpftime_luthier_probe
 ```

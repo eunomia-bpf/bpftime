@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Optional C++ providers live beside the preload library. Resolve them
+//! Optional providers live beside the preload library. Resolve them
 //! only when a request actually needs a compiler or a verifier.
 use super::*;
 unsafe fn provider(symbol: &CStr) -> Ptr {
