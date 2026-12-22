@@ -25,12 +25,12 @@ def protects (a b : Thread) : Prop :=
 -- restores the interrupted PC. No nonlocal exits are included.
 inductive AsyncSignal : Thread → Thread → Prop
   | guarded (t) (h : t.guard = true) : AsyncSignal t t
-  | full (t) (h : 64 ≤ t.depth) : AsyncSignal t t
+  | full (t) (h : 23 ≤ t.depth) : AsyncSignal t t
   | clone (t) : AsyncSignal t (ForkClone t)
   | callback (t u : Thread) (free : t.guard = false)
       (nested : AsyncSignal {t with guard := true} u) :
       AsyncSignal t {u with guard := false}
-  | frame (t u v : Thread) (word : Nat) (room : t.depth < 64)
+  | frame (t u v : Thread) (word : Nat) (room : t.depth < 23)
       (before : AsyncSignal (reserve t) u)
       (after : AsyncSignal (install u word) v) : AsyncSignal t (release v)
   | uninterrupted (t) : AsyncSignal t t

@@ -148,8 +148,8 @@ fn reuse_and_rollback() {
     }
     let depth = AtomicUsize::new(0);
     assert_eq!(return_stack::release_step(0), None);
-    assert_eq!(return_stack::release_step(65), None);
-    for i in 0..64 {
+    assert_eq!(return_stack::release_step(return_stack::CAPACITY + 1), None);
+    for i in 0..return_stack::CAPACITY {
         assert_eq!(
             depth
                 .try_update(AcqRel, Acquire, return_stack::reserve_step)
@@ -164,9 +164,9 @@ fn reuse_and_rollback() {
                 .ok(),
             None
         );
-        assert_eq!(depth.load(Relaxed), 64);
+        assert_eq!(depth.load(Relaxed), return_stack::CAPACITY);
     }
-    for i in (0..64).rev() {
+    for i in (0..return_stack::CAPACITY).rev() {
         depth
             .try_update(AcqRel, Acquire, return_stack::release_step)
             .unwrap();

@@ -50,7 +50,7 @@ fn validator_mutations() {
 #[test]
 fn return_stack_generated_sequences() {
     let depth = AtomicUsize::new(0);
-    let mut frames = [None; 64];
+    let mut frames = [None; return_stack::CAPACITY];
     let mut reference = Vec::new();
     let mut state = 71u64;
     let mut dropped = 0;
@@ -67,7 +67,7 @@ fn return_stack_generated_sequences() {
                     reference.push(invocation);
                 }
                 Err(_) => {
-                    assert_eq!(reference.len(), 64);
+                    assert_eq!(reference.len(), return_stack::CAPACITY);
                     dropped += 1;
                 }
             }

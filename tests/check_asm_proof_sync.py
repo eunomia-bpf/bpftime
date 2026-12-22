@@ -14,7 +14,8 @@ module = "AArch64" if arm else "X86"
 source = root / "ffi/rust/src" / (arch + ".S")
 proof = root / "verification/InlineHookCore/Isa" / (module + "Dispatcher.lean")
 unit = 4 if arm else 1
-tls = 1624
+tls = 592
+tls_budget = 600
 names = ["tls_address", "return", "override", "entry", "fast_override",
          "fast_entry", "fast_return", "int_entry", "int_return", "bridge"]
 
@@ -59,6 +60,8 @@ def darwin():
                 sections[name.rstrip(b"\0")] = (length, offset, align)
         pos += size
     length, offset, _ = sections[b"__text"]
+    if sections[b"__thread_bss"][0] > tls_budget:
+        sys.exit(f"{arch} Mach-O __thread_bss exceeds {tls_budget} bytes")
     assert sections[b"__thread_bss"][::2] == (tls, 3)
     assert length and offset + length <= len(data)
     compare("MACH", table("darwin", data[offset:offset+length]))
@@ -78,11 +81,23 @@ for i, reg in enumerate(registers):
     assert f'{kind}("{reg}") a[{i}]' in block
 if not arm:
     assert block.count('lateout("rcx") _') == block.count('lateout("r11") _') == 1
-    assert source.read_text().count("+592]") == 3
+    assert source.read_text().count("+223]") == 3
 
 darwin()
 if sys.platform == "darwin":
     sys.exit(0)
+
+# Check the final DSO as well as the assembler object. Other objects can add TLS.
+target = arch + "-unknown-linux-gnu"
+subprocess.run(["cargo", "build", "--locked", "--release", "-p", "inline-hook",
+                "--target", target], cwd=root, check=True)
+lib = root / "target" / target / "release/libinline_hook.so"
+headers = subprocess.check_output(["readelf", "-lW", lib], text=True)
+memsz, = [int(line.split()[5], 16) for line in headers.splitlines()
+          if line.lstrip().startswith("TLS ")]
+if memsz > tls_budget:
+    sys.exit(f"{arch} PT_TLS p_memsz {memsz} exceeds {tls_budget} bytes")
+print(arch, "PT_TLS p_memsz", memsz)
 
 with tempfile.TemporaryDirectory() as folder:
     obj = Path(folder) / "dispatcher.o"
@@ -174,7 +189,7 @@ for block in unwind.split("\n\n"):
 sp, ra, carrier = (31, 30, 28) if arm else (7, 16, 15)
 assert len(frames) == len(names)
 assert not re.search(rf"DW_CFA_undefined: r{ra}\b", unwind)
-assert f"def unwindRow : List Nat := [{sp}, 0, {ra}, {carrier}, 0, 584, 4]" in proof.read_text()
+assert f"def unwindRow : List Nat := [{sp}, 0, {ra}, {carrier}, 0, 208, 4]" in proof.read_text()
 for name, start, end in zip(names, addresses, addresses[1:]):
     limit, ref, block = frames[start]
     assert limit == end
@@ -183,12 +198,12 @@ for name, start, end in zip(names, addresses, addresses[1:]):
         assert ("S" in cies[ref]) != ordinary
         if ordinary:
             assert limit == start + 4 == addresses[names.index(name[6:])]
-            assert "def ordinaryRow : List Nat := [7, 0, 16, 15, 0, 584, 0]" in proof.read_text()
+            assert "def ordinaryRow : List Nat := [7, 0, 16, 15, 0, 208, 0]" in proof.read_text()
         else:
             assert limit > start + 4
         row = block.split("DW_CFA_advance_loc")[0]
         assert re.search(rf"DW_CFA_def_cfa: r{sp} .*ofs 0\b", row), row
-        for reg, disp in [(ra, 0), (carrier, 584)]:
+        for reg, disp in [(ra, 0), (carrier, 208)]:
             assert re.search(rf"DW_CFA_expression: r{reg} .*DW_OP_breg{carrier} .*: {disp}\)", row), row
         advance = re.search(r"DW_CFA_advance_loc: (\d+)", block)
         assert (not advance) if ordinary else (advance and int(advance[1]) > 4)

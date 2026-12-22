@@ -39,5 +39,13 @@ for link in so a; do
   fi
 done
 "$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -DLATE_LOAD tests/leave.c -pthread -ldl -o target/late
+# Reserve static TLS before loading the hook library, as in a late-loading host.
+"$cc" -O2 -shared -fPIC -ftls-model=initial-exec -x c -o target/libtls_fixture.so - <<'EOF'
+static _Thread_local volatile unsigned char storage[1000];
+__attribute__((constructor)) static void touch_tls(void) { storage[999] = 1; }
+EOF
+memsz=$(readelf -lW target/libtls_fixture.so | awk '$1=="TLS"{print $6}')
+test "$((memsz))" -eq 1000
+readelf -rW target/libtls_fixture.so | grep -Eq 'R_X86_64_TPOFF64|R_AARCH64_TLS_TPREL'
 unset GLIBC_TUNABLES
-execute target/late "$dir/libinline_hook.so"
+execute target/late "$dir/libinline_hook.so" target/libtls_fixture.so

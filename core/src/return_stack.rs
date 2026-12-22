@@ -1,5 +1,5 @@
 //! Shared reservation operations for the fixed TLS return stack.
-pub const CAPACITY: usize = 64;
+pub const CAPACITY: usize = 23;
 
 pub fn reserve_step(index: usize) -> Option<usize> {
     if index < CAPACITY {
@@ -18,9 +18,9 @@ pub fn release_step(depth: usize) -> Option<usize> {
     }
 }
 
-pub const TLS_SIZE: usize = 1624;
-pub const SAVE_GUARD: usize = 592;
-pub const PREVIOUS: usize = 584;
+pub const TLS_SIZE: usize = 592;
+pub const SAVE_GUARD: usize = 223;
+pub const PREVIOUS: usize = 208;
 
 /// Equal SP can also be a tail call, which inherits the installed return PC.
 #[inline(always)]

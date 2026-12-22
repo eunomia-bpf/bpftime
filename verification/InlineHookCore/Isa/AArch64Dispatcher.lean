@@ -127,11 +127,11 @@ def darwinCode : List (BitVec 32) := [
 
 -- Object .tbss extent, alignment and __tls_get_addr references.
 -- SP, CFA offset, RA, carrier, saved PC offset, predecessor offset, stub PC.
-def unwindRow : List Nat := [31, 0, 30, 28, 0, 584, 4]
-def tlsLayout : Nat × Nat × Nat := (1624, 8, 0)
+def unwindRow : List Nat := [31, 0, 30, 28, 0, 208, 4]
+def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
 
 theorem pt_tls_bound :
-    tlsLayout.1 = 16 + 64 * (1 + 8) + 8 + 2 * 64 * 8 ∧ tlsLayout.1 ≤ 1624 ∧
+    tlsLayout.1 = 16 + 23 * (1 + 8) + 1 + 2 * 23 * 8 ∧ tlsLayout.1 ≤ 592 ∧
     tlsLayout.2.1 = 2^3 ∧ tlsLayout.2.2 = 0 := by decide +kernel
 
 open Isa AArch64

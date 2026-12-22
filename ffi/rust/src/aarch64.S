@@ -15,11 +15,11 @@ func ih_tls_address
   .cfi_endproc
 // Return PC is four bytes inside the FDE, so PC-1 selects this row.
 // Signal CFI distinguishes this zero-sized frame from its caller during
-// phase two. The carrier points at PC-1 and its predecessor is 584 bytes later.
+// phase two. The carrier points at PC-1 and its predecessor is 208 bytes later.
 .macro caller
   .cfi_def_cfa sp,0
   .cfi_escape 0x10,30,2,0x8c,0
-  .cfi_escape 0x10,28,3,0x8c,0xc8,0x04
+  .cfi_escape 0x10,28,3,0x8c,0xd0,0x01
 .endm
 func ih_return
   .cfi_signal_frame

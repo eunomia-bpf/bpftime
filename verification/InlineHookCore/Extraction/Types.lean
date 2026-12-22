@@ -323,11 +323,11 @@ inductive return_stack.Action where
     Source: 'core/src/return_stack.rs', lines 57:0-63:1
     Visibility: public -/
 structure return_stack.Frames where
-  returns : Array Std.Usize 64#usize
-  indices : Array Std.U8 64#usize
+  returns : Array Std.Usize 23#usize
+  indices : Array Std.U8 23#usize
   saving : Std.U8
-  previous : Array Std.Usize 64#usize
-  stack : Array Std.Usize 64#usize
+  previous : Array Std.Usize 23#usize
+  stack : Array Std.Usize 23#usize
 
 /-- [inline_hook_core::return_stack::Record]
     Source: 'core/src/return_stack.rs', lines 65:0-70:1

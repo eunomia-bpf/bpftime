@@ -106,7 +106,7 @@ Restore the previous helper binding when the callback returns. Do not store this
 scratch on the shared function entry. Use the existing callback-depth scope for
 BPF helper state. The backend independently suppresses callback-induced reentry,
 including signals arriving while a callback runs. Suppressed calls execute the
-original and do not acquire a return frame. At depth 64, additional return probes
+original and do not acquire a return frame. At depth 23, additional return probes
 are skipped; their original calls still run. An override skips both the original
 function and that invocation's return callback. Return callbacks observe values;
 return-value replacement is currently an entry/replace operation only.
@@ -154,9 +154,10 @@ The backend has no PID cache or shared-memory owner to reset. It makes no
 PID query on a hit. Keep the host descriptor table stable during cold
 operations. A procfs open that obtains a descriptor below three closes it
 immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. Initial-exec TLS uses 1,624 bytes
+or change threads/stacks from a callback. Initial-exec TLS uses 592 bytes
 per thread on both architectures. Late `dlopen` succeeds with glibc's
-default surplus in the integration tests. Other libraries can exhaust it.
+default surplus after a 1,000-byte initial-exec TLS fixture loads in the
+integration tests. Other libraries can exhaust the remaining space.
 Full x86 dispatch uses up to 2,759 bytes below the saved register frame for
 alignment, destination and extended state. Budget additional stack space for
 dispatch, callbacks and signal handlers.

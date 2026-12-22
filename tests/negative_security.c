@@ -74,9 +74,9 @@ int main(void) {
     o.flags = IH_QUIESCENT;
     assert(!ih_attach(target, &o, &s));
     assert(ih_attach(target, &o, &other) == -17 && !other);
-    for (unsigned n = 64; n <= 96; ++n) {
+    for (unsigned n = 21; n <= 96; ++n) {
         returns = 0;
-        assert(recursive_fixture(n) == n && returns == 64);
+        assert(recursive_fixture(n) == n && returns == (n < 23 ? n + 1 : 23));
         returns = 0;
         assert(recursive_fixture(1) == 1 && returns == 2);
     }
@@ -112,6 +112,6 @@ int main(void) {
     assert(!pthread_join(receiver, NULL));
     assert(!ih_reclaim_quiescent(other));
     assert(!memcmp(target, original, sizeof original));
-    printf("ABI negatives 15/15, overflow recovery 33/33, signals %d, forks 4/4\n",
+    printf("ABI negatives 15/15, return depth and overflow recovery 76/76, signals %d, forks 4/4\n",
            atomic_load(&delivered));
 }

@@ -154,10 +154,10 @@ def Installed (sys : SystemAssumptions) (s u : World) (h : Hook) (cb : Nat) (res
   current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val
 
 def SavedLink (pc : Usize) (q : Saved pc) :=
-  q.n.val < 64 ∧ q.d.val = q.n.val + 1 ∧
+  q.n.val < 23 ∧ q.d.val = q.n.val + 1 ∧
   return_stack.release_step q.d = ok (.Some q.n) ∧
   q.after.saving = q.before.saving ∧
-  528 + q.n.val < return_stack.SAVE_GUARD.val ∧ 1112 + 8*q.n.val + 8 ≤ return_stack.TLS_SIZE.val ∧
+  200 + q.n.val < return_stack.SAVE_GUARD.val ∧ 408 + 8*q.n.val + 8 ≤ return_stack.TLS_SIZE.val ∧
   ∀ now, ∃ stored,
     q.after.top q.d now true true = ok (.Some (⟨q.site,q.sp,stored,q.carrier⟩,true)) ∧
     core.num.Usize.wrapping_add stored q.bias = ok pc

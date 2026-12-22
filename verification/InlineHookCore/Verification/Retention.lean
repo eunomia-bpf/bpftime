@@ -6,19 +6,19 @@ open Aeneas.Std hiding namespace core alloc
 open RustM
 
 theorem drain (n d : Usize) (push : return_stack.reserve_step n = ok (.Some d)) :
-    n.val < 64 ∧ d.val = n.val + 1 ∧ return_stack.release_step d = ok (.Some n) := by
-  by_cases room : n.val < 64
+    n.val < 23 ∧ d.val = n.val + 1 ∧ return_stack.release_step d = ok (.Some n) := by
+  by_cases room : n.val < 23
   · obtain ⟨m,h,eq,b,sub⟩ := stack_round_trip n room
     rw [push] at h
     simp at h
     subst m
     have nz : d ≠ 0#usize := by scalar_tac
-    have le : ¬d > 64#usize := by scalar_tac
+    have le : ¬d > 23#usize := by scalar_tac
     exact ⟨room,eq,by simp [return_stack.release_step,return_stack.CAPACITY,nz,le,sub]⟩
   · rw [stack_full n (by omega)] at push
     simp at *
 
-theorem overflow_safe (n : Usize) (full : 64 ≤ n.val) :
+theorem overflow_safe (n : Usize) (full : 23 ≤ n.val) :
     return_stack.reserve_step n = ok .None ∧ return_stack.release_step 0#usize = ok .None :=
   ⟨stack_full n full,by simp [return_stack.release_step]⟩
 

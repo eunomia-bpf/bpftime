@@ -1,4 +1,4 @@
-#define TLS_SIZE 1624
+#define TLS_SIZE 592
 #ifdef __APPLE__
 #define ENTRY _ih_entry
 #define BRIDGE _ih_bridge

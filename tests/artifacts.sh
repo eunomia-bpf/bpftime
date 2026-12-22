@@ -20,7 +20,7 @@ for file in "$lib.so" "$lib.a"; do
   if printf '%s\n' "$symbols" | grep -F ih_unreachable_panic; then exit 1; fi
 done
 tool=
-size=1624
+size=592
 versions='GLIBC_2\.(2\.5|14)'
 if [ "$loader" = ld-linux-aarch64.so.1 ]; then
   tool=aarch64-linux-gnu-
@@ -29,7 +29,7 @@ fi
 tls=$(readelf -lW "$lib.so" | awk '$1=="TLS"{print $5,$6,$NF}')
 test "$tls" = "$(printf '0x000000 0x%06x 0x8' "$size")"
 memsz=$(printf '%s\n' "$tls" | awk '{print $2}')
-test "$((memsz))" -le 1624
+test "$((memsz))" -le 600
 if readelf -Ws "$lib.so" | grep -E "__tls_get_addr|getauxval|__errno_location|\b(malloc|calloc|realloc|free)\b"; then exit 1; fi
 if readelf -V "$lib.so" | awk '/Name:/{print $3}' | grep -Ev "^($versions)$"; then exit 1; fi
 test "$(printf '%s\n' "$exports" | wc -l)" -eq 8

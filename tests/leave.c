@@ -102,8 +102,10 @@ static void exercise(unsigned mode, int got) {
 
 int main(int argc, char **argv) {
 #ifdef LATE_LOAD
-    assert(argc == 2 && !getenv("GLIBC_TUNABLES"));
+    assert(argc == 3 && !getenv("GLIBC_TUNABLES"));
     assert(!dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD));
+    void *fixture = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (!fixture) { fprintf(stderr, "%s\n", dlerror()); return 1; }
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 1; }
 #define LOAD(name) assert((name = dlsym(lib, "ih_" #name)))
@@ -121,7 +123,8 @@ int main(int argc, char **argv) {
         for (int got = 0; got <= 1; got++) exercise(mode, got);
 #ifdef LATE_LOAD
     assert(!dlclose(lib));
-    puts("Late dlopen without GLIBC_TUNABLES passed");
+    assert(!dlclose(fixture));
+    puts("Late dlopen after 1000 bytes of initial-exec TLS without GLIBC_TUNABLES passed");
 #endif
     puts("Inline and GOT live leave, pending downgrade, SP and longjmp passed");
 }

@@ -16267,7 +16267,7 @@ def registry.Registry.take
 /-- [inline_hook_core::return_stack::CAPACITY]
     Source: 'core/src/return_stack.rs', lines 2:0-2:31
     Visibility: public -/
-@[global_simps, irreducible] def return_stack.CAPACITY : Std.Usize := 64#usize
+@[global_simps, irreducible] def return_stack.CAPACITY : Std.Usize := 23#usize
 
 /-- [inline_hook_core::return_stack::reserve_step]:
     Source: 'core/src/return_stack.rs', lines 4:0-10:1
@@ -16293,21 +16293,20 @@ def return_stack.release_step
          ok (core.option.Option.Some i)
 
 /-- [inline_hook_core::return_stack::TLS_SIZE]
-    Source: 'core/src/return_stack.rs', lines 21:0-21:33
+    Source: 'core/src/return_stack.rs', lines 21:0-21:32
     Visibility: public -/
-@[global_simps, irreducible]
-def return_stack.TLS_SIZE : Std.Usize := 1624#usize
+@[global_simps, irreducible] def return_stack.TLS_SIZE : Std.Usize := 592#usize
 
 /-- [inline_hook_core::return_stack::SAVE_GUARD]
     Source: 'core/src/return_stack.rs', lines 22:0-22:34
     Visibility: public -/
 @[global_simps, irreducible]
-def return_stack.SAVE_GUARD : Std.Usize := 592#usize
+def return_stack.SAVE_GUARD : Std.Usize := 223#usize
 
 /-- [inline_hook_core::return_stack::PREVIOUS]
     Source: 'core/src/return_stack.rs', lines 23:0-23:32
     Visibility: public -/
-@[global_simps, irreducible] def return_stack.PREVIOUS : Std.Usize := 584#usize
+@[global_simps, irreducible] def return_stack.PREVIOUS : Std.Usize := 208#usize
 
 /-- [inline_hook_core::return_stack::bypassed]:
     Source: 'core/src/return_stack.rs', lines 27:0-29:1

@@ -504,7 +504,7 @@ recovers the modifier for authenticating the caller link.
 ## Live return probes
 
 [Retention](../verification/InlineHookCore/Verification/Retention.lean)
-proves that an accepted extracted `reserve_step` increments only below 64
+proves that an accepted extracted `reserve_step` increments only below 23
 and `release_step` recovers the previous depth. A full stack leaves the
 original link in place. The extracted frame save and owning top read
 recover the same site, SP, carrier and caller PC after wrapping bias
@@ -592,7 +592,7 @@ equivalence to an ISA specification.
 - An accepted ELF segment read starts at the address minus the segment
   base and returns exactly the requested length inside the slice. Accepted
   thunk validation requires at least 38 bytes on x86 or 80 on Arm.
-- Every depth below 64 reserves the next depth and checked subtraction
+- Every depth below 23 reserves the next depth and checked subtraction
   recovers the original depth. All greater or equal depths are rejected.
   Reclamation succeeds exactly for a disabled site, asserted quiescence
   and zero active calls.
@@ -663,12 +663,14 @@ Both shared objects export exactly the eight functions in
 [exports.map](../ffi/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains
-a guard and depth at offsets 0 and 8. A common 1,624-byte layout on both
-architectures places 64 return PCs at 16, byte indices at 528, the save
-guard at 592, predecessor registers at 600 and saved SPs at 1,112.
+a guard and depth at offsets 0 and 8. A common 592-byte layout on both
+architectures places 23 return PCs at 16, byte indices at 200, the save
+guard at 223, predecessor registers at 224 and saved SPs at 408.
 Rust checks these layout relationships at compile time.
-The late-load test first verifies that the DSO is absent, then loads it
-with `GLIBC_TUNABLES` unset and exercises all six mode and hook combinations.
+CI caps ELF `PT_TLS.p_memsz` and Mach-O `__thread_bss` at 600 bytes.
+With `GLIBC_TUNABLES` unset, the late-load test loads a separate DSO
+requiring 1,000 bytes of initial-exec TLS before loading the hook library
+and exercising all six mode and hook combinations.
 
 Trusted components include the compiler, linker, kernel, raw mappings,
 syscalls, callback ABI, TLS implementation and cache maintenance. The
@@ -681,7 +683,7 @@ A pending return carries a TLS pointer in R15 or X28. By default the installed
 PC is four bytes inside its stub. The ELF CIE marks a signal frame so that
 phase two can distinguish the synthetic frame from the caller at the
 same CFA. The initial CFA is SP+0. DWARF expressions load the call-site
-PC at carrier+0 and the previous carrier at +584. The saved PC is one
+PC at carrier+0 and the previous carrier at +208. The saved PC is one
 byte before the return address, selecting the protected call range.
 Normal returns add the byte back. On Linux x86-64, libunwind.so.8
 requires ordinary CFI because it resumes a signal frame as a kernel

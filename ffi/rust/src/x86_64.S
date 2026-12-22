@@ -12,11 +12,11 @@ func ih_tls_address
   .cfi_endproc
 // Return PC is four bytes inside the FDE, so PC-1 selects this row.
 // Signal CFI distinguishes this zero-sized frame from its caller during
-// phase two. The carrier points at PC-1 and its predecessor is 584 bytes later.
+// phase two. The carrier points at PC-1 and its predecessor is 208 bytes later.
 .macro caller
   .cfi_def_cfa rsp,0
   .cfi_escape 0x10,16,2,0x7f,0
-  .cfi_escape 0x10,15,3,0x7f,0xc8,0x04
+  .cfi_escape 0x10,15,3,0x7f,0xd0,0x01
 .endm
 
 // PC at the next symbol selects this ordinary FDE via PC-1. No extra
@@ -79,9 +79,9 @@ func ih_entry
   add r12,qword ptr [rip+ih_tls@gottpoff]
 #endif
   // A nested entry cannot reserve a return while the outer save is live.
-  cmp byte ptr [r12+592],0
+  cmp byte ptr [r12+223],0
   jne 5f
-  mov byte ptr [r12+592],1
+  mov byte ptr [r12+223],1
   mov r14,r12
   sub rsp,2696
   and rsp,-64
@@ -114,7 +114,7 @@ func ih_entry
 3:
   fxrstor64 [r12]
 4:
-  mov byte ptr [r14+592],0
+  mov byte ptr [r14+223],0
   jmp 6f
 5:
   mov rax,[r11+40] // Site.original

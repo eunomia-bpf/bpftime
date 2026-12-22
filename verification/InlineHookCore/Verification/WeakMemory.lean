@@ -218,8 +218,8 @@ theorem live_target (ok : FetchOrder g) {old branch r stale code f : E}
   · exact .inr ⟨val,h.2⟩
 
 open Interleaving
-theorem nested {t u : Thread} (trace : AsyncSignal t u) (i j : Nat) (a : i < j) (b : j < 64) :
-    protects t u ∧ 16 + 9*i + 9 ≤ 16 + 9*j ∧ 16 + 9*j + 9 ≤ 592 := by
+theorem nested {t u : Thread} (trace : AsyncSignal t u) (i j : Nat) (a : i < j) (b : j < 23) :
+    protects t u ∧ 16 + 9*i + 9 ≤ 16 + 9*j ∧ 16 + 9*j + 9 ≤ 223 := by
   exact ⟨signal_safe trace,by omega,by omega⟩
 
 
@@ -615,7 +615,7 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
         {s.emit [⟨p.tid,.ldar,.leave,0⟩,⟨p.tid,.rmw,.depth p.tid,q.d.val⟩,
           ⟨p.tid,.stlr,.guard p.tid,0⟩] with pins := xs ++ {p with slot := some q}::ys}
   | overflow (p : Ticket) (n : Usize) (held : p ∈ s.pins)
-      (depth : n.val = current s.log (.depth p.tid)) (full : 64 ≤ n.val) :
+      (depth : n.val = current s.log (.depth p.tid)) (full : 23 ≤ n.val) :
       Step sys s (.overflow n) (s.emit [⟨p.tid,.ldar,.depth p.tid,0⟩])
   | finish (p : Ticket) (xs ys : List Ticket) (held : s.pins = xs ++ p::ys)
       (entry : p.slot = none) :

@@ -118,9 +118,9 @@ def decode (b : Bytes) : Nat × Op :=
   else if a == 0xfc then (1,.cld)
   else if a == 100 && (c == 76 || c == 72) && d == 139 && b 4 == 37 && dword b 5 == 0 &&
           b 3 == (if c == 76 then 36 else 4) then (9,.tls (if c == 76 then 12 else 0))
-  else if a == 65 && c == 128 && d == 188 && b 3 == 36 && dword b 4 == 592 && b 8 == 0 then (9,.guardTest)
-  else if a == 65 && c == 198 && d == 132 && b 3 == 36 && dword b 4 == 592 && b 8 == 1 then (9,.guardSet true)
-  else if a == 65 && c == 198 && d == 134 && dword b 3 == 592 && b 7 == 0 then (8,.guardSet false)
+  else if a == 65 && c == 128 && d == 188 && b 3 == 36 && dword b 4 == 223 && b 8 == 0 then (9,.guardTest)
+  else if a == 65 && c == 198 && d == 132 && b 3 == 36 && dword b 4 == 223 && b 8 == 1 then (9,.guardSet true)
+  else if a == 65 && c == 198 && d == 134 && dword b 3 == 223 && b 7 == 0 then (8,.guardSet false)
   else if a == 72 && c == 129 && d == 236 && dword b 3 == 2696 then (7,.allocate)
   else if a == 72 && c == 131 && d == 228 && b 3 == 192 then (4,.alignSP)
   else if a == 73 && c == 141 && d == 188 && b 3 == 36 && dword b 4 == 512 then (8,.header)
@@ -208,10 +208,10 @@ def execute (s : State) (op : Op) (next : Addr) : State :=
     if restore then {t with xsave_state := read s.mem base 2688}
     else {t with mem := write s.mem base 2688 s.xsave_state}
   | .guardTest =>
-    let v := (s.mem (base+592)).zeroExtend 64
+    let v := (s.mem (base+223)).zeroExtend 64
     {t with rflags := flags s.rflags v 0 v 8 true false}
   | .guardSet b =>
-    let p := (if b then base else s.gpr 14) + 592
+    let p := (if b then base else s.gpr 14) + 223
     {t with mem := write s.mem p 1 (if b then 1 else 0)}
   | .allocate =>
     let v := sp - 2696

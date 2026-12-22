@@ -30,16 +30,20 @@ int main() {
             ih_site *site;
             assert(!ih_attach((void *)target, &opts, &site));
             entries = leaves = destroyed = 0;
+            int calls = 0;
             for (int i = 0; i < 100; ++i) {
+                // Alternate shallow throws with a throw just beyond the 23 saved links.
+                int depth = i % 2 ? 24 : 3;
+                calls += depth + 3;
                 try {
-                    target(-3);
+                    target(-depth);
                     assert(false);
                 } catch (int value) {
                     assert(value == 42);
                 }
                 assert(target(2) == 9);
             }
-            assert(entries == 600 && destroyed == 600 && leaves == (pending ? 300 : 0));
+            assert(entries == calls && destroyed == calls && leaves == (pending ? 300 : 0));
             assert(!ih_detach(site) && !ih_reclaim_quiescent(site));
             std::printf("C++ unwind mode %d pending %d passed\n", mode, pending);
         }

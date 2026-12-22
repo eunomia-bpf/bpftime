@@ -31,7 +31,7 @@ theorem no_reentry (state guard : Usize) :
   split <;> simp_all
 
 theorem save_bounds (f g : return_stack.Frames) (i : Usize) (site : U8) (sp pc carrier bias : Usize)
-    (h : f.save i site sp pc carrier bias = ok (true,g)) : i.val < 64 ∧ g.saving = f.saving := by
+    (h : f.save i site sp pc carrier bias = ok (true,g)) : i.val < 23 ∧ g.saving = f.saving := by
   unfold return_stack.Frames.save at h
   split at h
   · simp at h
@@ -46,7 +46,7 @@ theorem save_bounds (f g : return_stack.Frames) (i : Usize) (site : U8) (sp pc c
 theorem top_bounds (f : return_stack.Frames) (depth sp : Usize) (ret owner : Bool)
     (r : return_stack.Record) (resume : Bool)
     (h : f.top depth sp ret owner = ok (.Some (r,resume))) :
-    depth ≠ 0#usize ∧ depth.val ≤ 64 := by
+    depth ≠ 0#usize ∧ depth.val ≤ 23 := by
   unfold return_stack.Frames.top at h
   split at h
   · simp at h
@@ -54,13 +54,13 @@ theorem top_bounds (f : return_stack.Frames) (depth sp : Usize) (ret owner : Boo
   · simp at h
   simp_all [return_stack.CAPACITY]
 
-theorem cfi_layout (i : Nat) (hi : i < 64) (pc : BitVec 64) :
-    return_stack.SAVE_GUARD.val = 592 ∧ return_stack.PREVIOUS.val = 584 ∧
-    return_stack.TLS_SIZE.val = 1624 ∧ abi.RETURN_PC.val = 4 ∧
-    X86Dispatcher.unwindRow = [7,0,16,15,0,584,4] ∧
-    AArch64Dispatcher.unwindRow = [31,0,30,28,0,584,4] ∧
-    16 + 8*i + 8 ≤ 528 ∧ 528+i < 592 ∧ 16+8*i+584 = 600+8*i ∧
-    600+8*i+8 ≤ 1112 ∧ 1112+8*i+8 ≤ 1624 ∧ pc - 1 + 1 = pc := by
+theorem cfi_layout (i : Nat) (hi : i < 23) (pc : BitVec 64) :
+    return_stack.SAVE_GUARD.val = 223 ∧ return_stack.PREVIOUS.val = 208 ∧
+    return_stack.TLS_SIZE.val = 592 ∧ abi.RETURN_PC.val = 4 ∧
+    X86Dispatcher.unwindRow = [7,0,16,15,0,208,4] ∧
+    AArch64Dispatcher.unwindRow = [31,0,30,28,0,208,4] ∧
+    16 + 8*i + 8 ≤ 200 ∧ 200+i < 223 ∧ 16+8*i+208 = 224+8*i ∧
+    224+8*i+8 ≤ 408 ∧ 408+8*i+8 ≤ 592 ∧ pc - 1 + 1 = pc := by
   simp [return_stack.SAVE_GUARD,return_stack.PREVIOUS,return_stack.TLS_SIZE,
     abi.RETURN_PC,X86Dispatcher.unwindRow,AArch64Dispatcher.unwindRow]
   omega
@@ -313,7 +313,7 @@ open RustM
 
 theorem cfi_bias (offset : Usize) (pc : BitVec 64) :
     return_stack.bias offset = ok (if offset = 0#usize then 0#usize else 1#usize) ∧
-    X86Dispatcher.ordinaryRow = [7,0,16,15,0,584,0] ∧
+    X86Dispatcher.ordinaryRow = [7,0,16,15,0,208,0] ∧
     pc - (if offset = 0#usize then 0 else 1) + (if offset = 0#usize then 0 else 1) = pc := by
   unfold return_stack.bias
   split_ifs <;> simp [X86Dispatcher.ordinaryRow]

@@ -181,7 +181,7 @@ int main(void){
 #endif
     ih_options nested={0,count_return,0,0,IH_QUIESCENT};
     assert(ih_attach((void*)recursive_fixture,&nested,&s)==0);
-    assert(recursive_fixture(80)==80);assert(nested_returns==64);
+    assert(recursive_fixture(80)==80);assert(nested_returns==23);
     assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
     rc=ih_attach((void*)relative_fixture,&nested,&s);if(rc){fprintf(stderr,"relative attach: %d address=%p\n",rc,(void*)relative_fixture);return 1;}
     assert(relative_fixture(23)==42);
@@ -231,5 +231,5 @@ int main(void){
     start=ns();for(unsigned i=0;i<n;i++)result+=call(i);uint64_t hooked=ns()-start;
     printf("baseline %.2f ns/call; dispatch %.2f ns/call; entry %.2f ns/call; n=%u checksum=%llu\n",(double)baseline/n,(double)empty/n,(double)hooked/n,n,(unsigned long long)result);
     assert(ih_detach(s)==0);assert(ih_reclaim_quiescent(s)==0);
-    puts("entry, return, override, detach, 8-thread churn, fork, FP forwarding, 64-frame bound, signal reentry, parked return, relocation, byte restoration: PASS");
+    puts("entry, return, override, detach, 8-thread churn, fork, FP forwarding, 23-frame bound, signal reentry, parked return, relocation, byte restoration: PASS");
 }
