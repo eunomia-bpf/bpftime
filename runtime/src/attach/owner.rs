@@ -59,7 +59,7 @@ impl Link {
     fn valid(&self) -> bool {
         self.bindings
             .iter()
-            .all(|&(fd, ticket)| ticket == unsafe { fd_ticket(fd) })
+            .all(|&(fd, ticket)| ticket == fd_ticket(fd))
     }
 }
 #[repr(C)]
@@ -245,7 +245,7 @@ impl Context {
         let slot = some_or_return!(self.slot(fd), null_mut());
         let p = slot.published.load(SeqCst);
         let prog = some_or_return!(unsafe { p.as_ref() }, null_mut());
-        return_if!(prog.ticket != unsafe { fd_ticket(fd) }, null_mut());
+        return_if!(prog.ticket != fd_ticket(fd), null_mut());
         p
     }
 }
@@ -412,7 +412,7 @@ fn load(c: Option<&Context>, fd: i32) -> Result<Program, i32> {
         (rc < 0).then_some(rc)
     });
     let rc = error.unwrap_or_else(|| unsafe { bpftime_load_program(p) });
-    if rc >= 0 && ticket != 0 && ticket == unsafe { fd_ticket(fd) } {
+    if rc >= 0 && ticket != 0 && ticket == fd_ticket(fd) {
         return Ok(p);
     }
     unsafe { destroy_program(p.cast()) };
@@ -481,7 +481,7 @@ fn instantiate(c: &Context, fd: i32, late: bool) -> Result<(), i32> {
         }
         4 if s.backend.is_null() && h.ty != 1 => {
             let b = backend(Some(c), h.ty).ok_or(MISSING)?;
-            let mut arg = unsafe { h.label() };
+            let mut arg = h.label();
             let mut buf = [0u8; 2070];
             if !h.custom && !matches!(h.ty, 8 | 9) {
                 let mut text = Message(buf.iter_mut());
@@ -608,7 +608,7 @@ fn reset(c: &Context, action: i32) -> i32 {
         let mut changed = false;
         for (i, slot) in slots.iter().enumerate() {
             let s = unsafe { &mut *slot.owner.get() };
-            if s.ticket != 0 && s.ticket == unsafe { fd_ticket(i as i32) } {
+            if s.ticket != 0 && s.ticket == fd_ticket(i as i32) {
                 continue;
             }
             changed |= s.ticket != 0 || !s.empty();
@@ -701,7 +701,7 @@ fn refresh(c: &Context, kind: i32) -> i32 {
     }
     let apply = || {
         return_if!(late && unsafe { bpftime_epoch(false) } != epoch, 0);
-        for fd in unsafe { live_fds() }.filter(|&fd| unsafe { get(fd, kind) }.is_some()) {
+        for fd in live_fds().filter(|&fd| unsafe { get(fd, kind) }.is_some()) {
             let error = instantiate(c, fd, late).err().unwrap_or(0);
             if let Some(slot) = c.slot(fd) {
                 unsafe { (*slot.owner.get()).error = error };
@@ -709,7 +709,7 @@ fn refresh(c: &Context, kind: i32) -> i32 {
         }
         0
     };
-    return_if!(late, unsafe { with_shm_lock(apply) }.max(0));
+    return_if!(late, with_shm_lock(apply).max(0));
     apply();
     return_if!(kind != 0, 0);
     let owners = c.slots().iter().take(n).map(|s| unsafe { &*s.owner.get() });
@@ -741,7 +741,7 @@ fn report<'a>(owners: impl Iterator<Item = &'a Owner>, failures: i32, bytes: &mu
 fn detach(c: &Context, fd: i32) -> i32 {
     let slot = some_or_return!(c.slot(fd), MISSING);
     let owner = unsafe { &mut *slot.owner.get() };
-    return_if!(owner.ticket != unsafe { fd_ticket(fd) }, MISSING);
+    return_if!(owner.ticket != fd_ticket(fd), MISSING);
     owner.detach()
 }
 #[forbid(unsafe_code)]
