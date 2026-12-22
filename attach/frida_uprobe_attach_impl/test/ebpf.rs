@@ -421,6 +421,34 @@ unsafe fn admission() {
         assert_eq!(bpftime_rs_load(&mut *p, false, null()), 0);
         assert_eq!(bpftime_rs_load(&mut *p, true, null()), -95);
         assert_eq!(p.exec(&mut [0u64; 34]), 123);
+        #[cfg(llvm)]
+        if id == 1 {
+            // Reject an unsafe helper in either the image or the bytecode alone.
+            let mut plain = [0xb7, 0x95];
+            let mut safe = Program::new(&mut plain, VM);
+            load_aot(&mut safe);
+            load_aot(&mut p);
+            std::mem::swap(&mut p.data, &mut safe.data);
+            for prog in [&mut *p, &mut *safe] {
+                assert_eq!(bpftime_rs_load(prog, true, null()), -95);
+                assert!(!prog.signal_ready);
+            }
+        }
+    }
+    #[cfg(llvm)]
+    for code in [
+        // r0 = 2; do { r0 -= 1; } while (r0 != 0)
+        &mut [2 << 32 | 0xb7, 1 << 32 | 0x17, 0xfffe0055, 0x95][..],
+        #[cfg(target_arch = "x86_64")]
+        // Fetch-add through r0.
+        &mut [0x10bf, 1 << 32 | 0x2b7, 1 << 32 | 0x20db, 0x20bf, 0x95],
+    ] {
+        let mut p = Program::new(code, VM);
+        assert_eq!(bpftime_rs_load(&mut *p, false, VM), 0);
+        assert_eq!(bpftime_rs_load(&mut *p, true, null()), -95);
+        load_aot(&mut p);
+        assert_eq!(bpftime_rs_load(&mut *p, true, null()), 0);
+        assert!(p.signal_ready);
     }
     let mut code = [123 << 32 | 0xb7, 0x95];
     let mut p = Program::new(&mut code, VM);
