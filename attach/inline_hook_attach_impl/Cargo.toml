@@ -19,7 +19,8 @@ verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
 native-tests = []
 bpftime_inline_hook = []
 
-# Compile the same entry point with the backend and runtime in one link.
+# Keep this cdylib here: even an optional path dependency in the root workspace
+# would require the verihook submodule before the default build.
 [[example]]
 name = "bpftime_agent"
 path = "../../agent/src/lib.rs"
