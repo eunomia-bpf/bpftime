@@ -2095,9 +2095,8 @@ pub fn bpftime_translate_shared_map_type_to_kernel_map_type(ty: i32) -> i32 {
 export!(unsafe fn bpftime_map_lookup_elem(fd: i32, k: *const u8) -> *const u8 => bpftime_map_lookup_elem_with_origin(fd, k, true));
 export!(unsafe fn bpftime_map_update_elem(fd: i32, k: *const u8, v: *const u8, flags: u64) -> i64 =>
     bpftime_map_update_elem_with_origin(fd, k, v, flags, true));
-pub unsafe fn bpftime_map_delete_elem(fd: i32, k: *const u8) -> i64 {
-    bpftime_map_delete_elem_with_origin(fd, k, true)
-}
+export!(unsafe fn bpftime_map_delete_elem(fd: i32, k: *const u8) -> i64 =>
+    bpftime_map_delete_elem_with_origin(fd, k, true));
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     unsafe { get(fd as i32, 1).map_or(u64::MAX, |_| fd as u64) }
 }
