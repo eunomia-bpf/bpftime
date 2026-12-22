@@ -47,6 +47,22 @@ add rsp,8
 .cfi_adjust_cfa_offset -8
 ret
 .cfi_endproc
+.global stack_entry,stack_inner,stack_outer
+stack_entry:
+push rbp
+mov rbp,0x4000000000000000
+call stack_caller
+stack_outer:
+pop rbp
+ret
+stack_caller:
+push rbp
+mov rbp,rsp
+mov edi,1
+call inline_nested
+stack_inner:
+pop rbp
+ret
 jump_test:
 sub rsp,520
 mov rdi,rsp
@@ -131,6 +147,22 @@ ldr x30,[sp],#16
 .cfi_restore x30
 ret
 .cfi_endproc
+.global stack_entry,stack_inner,stack_outer
+stack_entry:
+stp x29,x30,[sp,#-16]!
+mov x29,#0x4000000000000000
+bl stack_caller
+stack_outer:
+ldp x29,x30,[sp],#16
+ret
+stack_caller:
+stp x29,x30,[sp,#-16]!
+mov x29,sp
+mov x0,#1
+bl inline_nested
+stack_inner:
+ldp x29,x30,[sp],#16
+ret
 jump_test:
 str x30,[sp,#-16]!
 sub sp,sp,#512
@@ -163,6 +195,10 @@ extern "C-unwind" {
 extern "C" {
     fn inline_sum(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
     fn inline_nested(n: i64) -> i64;
+    // One real frame record followed by an aligned, inaccessible frame pointer.
+    fn stack_entry() -> i64;
+    fn stack_inner();
+    fn stack_outer();
     fn jump_test() -> i32;
     fn __errno_location() -> *mut i32;
     fn fork() -> i32;
@@ -487,4 +523,79 @@ fn live_short_prologue() {
     }
     let mut status = 0;
     assert!(child > 0 && unsafe { waitpid(child, &mut status, 0) } == child && status == 0);
+}
+
+#[test]
+fn stack_helpers_follow_the_probed_callers() {
+    use bpftime_runtime::*;
+    const FD: i32 = 7;
+    const USER: u64 = 256;
+    #[derive(Default)]
+    struct Capture {
+        frames: [u64; 4],
+        bytes: i64,
+        id: i64,
+    }
+    unsafe extern "C" fn run(data: Addr, regs: Addr, _: usize, _: *mut u64) -> i32 {
+        let c = &mut *data.cast::<Capture>();
+        c.bytes = bpftime_get_stack(regs as u64, c.frames.as_mut_ptr() as u64, 32, USER, 0);
+        c.id = bpftime_get_stackid(regs as u64, FD as u64, USER, 0, 0);
+        0
+    }
+    // Keep the global attachment registry and shared memory local to this case.
+    let thread = thread::current();
+    let case = thread.name().unwrap();
+    if std::env::var("BPFTIME_TEST_CHILD").as_deref() != Ok(case) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", case, "--nocapture"])
+            .env("BPFTIME_TEST_CHILD", case)
+            .env(
+                "BPFTIME_GLOBAL_SHM_NAME",
+                format!("inline-stack-{}", std::process::id()),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    unsafe {
+        bpftime_initialize_global_shm(4);
+        assert!(bpftime_global_shm_is_initialized());
+        bpftime_remove_global_shm();
+        let attr = MapAttr {
+            ty: 7, // BPF_MAP_TYPE_STACK_TRACE
+            key_size: 4,
+            value_size: 32,
+            max_ents: 128,
+            ..Default::default()
+        };
+        assert_eq!(bpftime_maps_create(FD, c"stacks".as_ptr(), attr), FD);
+        let ctx = bpftime_attach_ctx_create();
+        assert_eq!(register(ctx), 0);
+        let pc = inline_nested as Addr;
+        for kind in [ENTRY, LEAVE] {
+            let mut c = Capture::default();
+            let link = attach(ctx, run, (&raw mut c).cast(), pc, kind);
+            assert!(link > 0);
+            assert_eq!(stack_entry(), 1);
+            assert_eq!(detach(ctx, link), 0);
+            reclaim();
+            assert_eq!(c.bytes, 24);
+            assert!(c.id >= 0, "stack ID {}", c.id);
+            assert_eq!(
+                c.frames,
+                [
+                    pc as u64,
+                    stack_inner as Addr as u64,
+                    stack_outer as Addr as u64,
+                    0
+                ]
+            );
+            let id = c.id as u32;
+            let stored = bpftime_map_lookup_elem(FD, (&raw const id).cast());
+            assert!(!stored.is_null());
+            assert_eq!(stored.cast::<[u64; 4]>().read_unaligned(), c.frames);
+        }
+        bpftime_destroy_global_shm();
+    }
 }

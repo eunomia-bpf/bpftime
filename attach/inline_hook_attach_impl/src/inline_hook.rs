@@ -41,7 +41,7 @@ fn bpftime_inline_hook_ops() -> &'static Ops {
         destroy: Some(destroy),
         signal: false,
         helpers: Some(helpers),
-        stack: None,
+        stack: Some(stack),
     }
 }
 
@@ -605,6 +605,80 @@ unsafe extern "C" fn destroy(owner: Addr) {
     if let Some(site) = reader {
         site.drain_readers(true);
     }
+}
+
+// At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
+unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
+    let Some(c) = (*tls!("inline_current", *mut Context)).as_ref() else {
+        return 0;
+    };
+    let cap = cap.min(127);
+    if cap == 0 || frames.is_null() || c.ip == 0 {
+        return 0;
+    }
+    frames.write(c.ip);
+    if cap == 1 || c.sp == 0 {
+        return 1;
+    }
+
+    // In unchecked benchmark builds probe() can be a plain memcpy. Never
+    // feed it a host address derived from a potentially omitted frame pointer.
+    let read = |addr: u64, words: &mut [u64]| {
+        !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
+            && bpftime_runtime::probe(
+                words.as_mut_ptr() as usize,
+                size_of_val(words),
+                addr as usize,
+            ) == 0
+    };
+    #[cfg(target_arch = "x86_64")]
+    let mut fp = c.gpr[6];
+    #[cfg(target_arch = "aarch64")]
+    let mut fp = c.gpr[29];
+    // On leave the callee has already consumed its return address.
+    let saved = verihook::saved_return_pc();
+    let caller = if saved != 0 {
+        saved as u64
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut ret = [0];
+            if !c.sp.is_multiple_of(8) || !read(c.sp, &mut ret) {
+                return 1;
+            }
+            ret[0]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            c.gpr[30]
+        }
+    };
+    #[cfg(target_arch = "aarch64")]
+    let caller = {
+        // A PAC prologue may have signed LR before the hook. XPACLRI is
+        // a no-op on machines without pointer authentication.
+        let mut pc = caller;
+        core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
+        pc
+    };
+    if caller == 0 {
+        return 1;
+    }
+    frames.add(1).write(caller);
+    let mut n = 2;
+    while n < cap && fp >= c.sp && fp.is_multiple_of(16) {
+        let mut record = [0; 2];
+        if !read(fp, &mut record) || record[1] == 0 {
+            break;
+        }
+        frames.add(n).write(record[1]);
+        n += 1;
+        if record[0] <= fp {
+            break;
+        }
+        fp = record[0];
+    }
+    n as i32
 }
 
 unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
