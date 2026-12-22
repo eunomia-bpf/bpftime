@@ -61,12 +61,18 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
     }
 }
 
-const DEFAULT: &str = "force_reinit=1;cuda_disable_cuobjdump=1";
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+mod cuda;
 
 #[forbid(unsafe_code)]
 pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
     #[cfg(target_os = "linux")]
-    let dir = prepare(pid, &mut cmd);
+    let shm = shm_path()?;
+    #[cfg(target_os = "linux")]
+    let _ids = owner(pid, &mut cmd, &shm);
+    let data = "force_reinit=1";
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let (ref data, _dir) = cuda::prepare(pid, _ids, data);
     log!("info", "trace: using syscall-server `{}`", server.display());
     log!("info", "trace: using agent `{}`", agent.display());
     let vars = [("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())];
@@ -76,13 +82,13 @@ pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
     log!("info", "trace: loader pid={}", child.id());
     #[cfg(target_os = "macos")]
     let rc = {
-        let result = attach(pid, agent, OsStr::new(DEFAULT));
+        let result = attach(pid, agent, OsStr::new(data));
         let mut child = child;
         let _ = child.wait();
         result.map(|_| 0)
     };
     #[cfg(target_os = "linux")]
-    let rc = follow(pid, agent, child, dir);
+    let rc = follow(pid, agent, child, &shm, data);
     CHILD.store(0, Relaxed);
     rc
 }
