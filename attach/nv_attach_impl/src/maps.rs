@@ -385,20 +385,13 @@ unsafe fn live(id: i32) -> Option<*mut Header> {
     let p = bpftime_map_storage(id).cast::<Header>();
     (p.as_ref()?.kind == kind as u32).then_some(p)
 }
-unsafe fn locked<T>(
-    id: i32,
-    sys: bool,
-    f: impl FnOnce(*mut Header) -> Result<T, i32>,
-) -> Result<T, i32> {
+unsafe fn locked<T>(id: i32, f: impl FnOnce(*mut Header) -> Result<T, i32>) -> Result<T, i32> {
     let map = live(id).ok_or(EBADF)?;
-    let _guard = bpftime_map_lock(id, 0)
-        .as_ref()
-        .ok_or(EBADF)?
-        .acquire(sys)?;
+    let _guard = bpftime_map_lock(id, 0).as_ref().ok_or(EBADF)?.acquire()?;
     f(map)
 }
-unsafe fn access(id: i32, sys: bool, key: *const u8, op: Op) -> Result<*mut u8, i32> {
-    locked(id, sys, |p| {
+unsafe fn access(id: i32, key: *const u8, op: Op) -> Result<*mut u8, i32> {
+    locked(id, |p| {
         if key.is_null() || matches!(op, Op::Update(v, _) if v.is_null()) {
             return Err(EINVAL);
         }
@@ -440,8 +433,8 @@ pub unsafe extern "C" fn bpftime_gpu_map_destroy(p: *mut Header) {
 /// Keep the map live and provide a readable key of the map's key size.
 /// Copy the borrowed result before its storage is reused or freed.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_lookup(id: i32, key: *const u8, sys: bool) -> *mut u8 {
-    access(id, sys, key, Op::Lookup).unwrap_or(null_mut())
+pub unsafe extern "C" fn bpftime_gpu_map_lookup(id: i32, key: *const u8, _sys: bool) -> *mut u8 {
+    access(id, key, Op::Lookup).unwrap_or(null_mut())
 }
 /// # Safety
 /// Keep the map live and provide a readable key and full value buffer,
@@ -452,9 +445,9 @@ pub unsafe extern "C" fn bpftime_gpu_map_update(
     key: *const u8,
     value: *const u8,
     flags: u64,
-    sys: bool,
+    _sys: bool,
 ) -> i64 {
-    access(id, sys, key, Op::Update(value, flags))
+    access(id, key, Op::Update(value, flags))
         .err()
         .unwrap_or(0)
         .into()
@@ -462,8 +455,8 @@ pub unsafe extern "C" fn bpftime_gpu_map_update(
 /// # Safety
 /// Keep the map live and provide a readable key of the map's key size.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_delete(id: i32, key: *const u8, sys: bool) -> i64 {
-    access(id, sys, key, Op::Delete).err().unwrap_or(0).into()
+pub unsafe extern "C" fn bpftime_gpu_map_delete(id: i32, key: *const u8, _sys: bool) -> i64 {
+    access(id, key, Op::Delete).err().unwrap_or(0).into()
 }
 /// # Safety
 /// Keep the map live. `key` must be null or readable for one key and `out`
@@ -473,9 +466,9 @@ pub unsafe extern "C" fn bpftime_gpu_map_next_key(
     id: i32,
     key: *const u8,
     out: *mut u8,
-    sys: bool,
+    _sys: bool,
 ) -> i32 {
-    locked(id, sys, |p| {
+    locked(id, |p| {
         let kind = (*p).kind;
         if kind == RING {
             return Err(ENOTSUP);

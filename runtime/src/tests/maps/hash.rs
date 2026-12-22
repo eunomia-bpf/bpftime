@@ -74,7 +74,7 @@ fixture!(in_shm, striped_publication_erase_and_refill, || unsafe {
             parallel(4, |w| {
                 for round in 0..200 {
                     for k in w * 12..w * 12 + 12 {
-                        assert_eq!(put(FD, &k, &encode(k, round & 1), ANY, true), 0);
+                        retry_busy(|| put(FD, &k, &encode(k, round & 1), ANY, true));
                     }
                 }
             })
@@ -88,15 +88,7 @@ fixture!(in_shm, striped_publication_erase_and_refill, || unsafe {
     parallel(4, |w| {
         for k in (w..48).step_by(4) {
             // Distinct keys can share a nonblocking writer stripe.
-            let mut rc = delete(FD, &k, false);
-            for _ in 0..1024 {
-                if rc != -EBUSY {
-                    break;
-                }
-                thread::yield_now();
-                rc = delete(FD, &k, false);
-            }
-            assert_eq!(rc, 0, "deleting key {k}");
+            retry_busy(|| delete(FD, &k, false));
         }
     });
     assert_eq!(count(), 0);

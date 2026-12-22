@@ -3,7 +3,7 @@
 pub use crate::sys::lock::{RawLock as ShmLock, ShmLockGuard};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-const NONBLOCKING_TRYLOCK_ATTEMPTS: u32 = 16;
+pub const DEFAULT_TRYLOCK_ATTEMPTS: u8 = 16;
 pub static SHM_TRYLOCK_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub fn skipped() {
     SHM_TRYLOCK_SKIPS.fetch_add(1, Relaxed);
@@ -11,19 +11,14 @@ pub fn skipped() {
 impl ShmLock {
     // Retry a contended stripe only while the bucket is changing. A stopped
     // or reentrant owner exhausts a single batch of immediate attempts.
-    pub fn acquire_stripe(
-        &self,
-        blocking: bool,
-        generation: &AtomicU32,
-    ) -> Result<ShmLockGuard<'_>, i32> {
-        return_if!(blocking, self.acquire(true));
-        for _ in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
+    pub fn acquire_stripe(&self, generation: &AtomicU32) -> Result<ShmLockGuard<'_>, i32> {
+        for _ in 0..DEFAULT_TRYLOCK_ATTEMPTS {
             let before = generation.load(Relaxed);
-            for i in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
+            for i in 0..DEFAULT_TRYLOCK_ATTEMPTS {
                 for _ in 0..i * 3 {
                     core::hint::spin_loop();
                 }
-                if let Some(g) = self.take(false) {
+                if let Some(g) = self.take() {
                     return Ok(g);
                 }
             }
@@ -34,12 +29,12 @@ impl ShmLock {
         skipped();
         Err(-crate::sys::EBUSY as i32)
     }
-    pub fn try_lock_bounded(&self, attempts: u32) -> Option<ShmLockGuard<'_>> {
+    pub fn try_lock_bounded(&self, attempts: u8) -> Option<ShmLockGuard<'_>> {
         for i in 0..attempts.max(1) {
             if i != 0 {
                 core::hint::spin_loop();
             }
-            if let Some(g) = self.take(false) {
+            if let Some(g) = self.take() {
                 return Some(g);
             }
             if !self.ready() {
@@ -49,27 +44,23 @@ impl ShmLock {
         skipped();
         None
     }
-    pub fn acquire(&self, blocking: bool) -> Result<ShmLockGuard<'_>, i32> {
-        if blocking {
-            self.take(true).ok_or_else(|| {
-                skipped();
-                -1
-            })
-        } else {
-            self.try_lock_bounded(NONBLOCKING_TRYLOCK_ATTEMPTS)
-                .ok_or(-crate::sys::EBUSY as i32)
-        }
+    pub fn acquire_with_retries(&self, attempts: u8) -> Result<ShmLockGuard<'_>, i32> {
+        self.try_lock_bounded(attempts)
+            .ok_or(-crate::sys::EBUSY as i32)
     }
-    pub fn with_lock(&self, should_lock: bool, blocking: bool, f: impl FnOnce() -> i64) -> i64 {
+    pub fn acquire(&self) -> Result<ShmLockGuard<'_>, i32> {
+        self.acquire_with_retries(DEFAULT_TRYLOCK_ATTEMPTS)
+    }
+    pub fn with_lock(&self, should_lock: bool, f: impl FnOnce() -> i64) -> i64 {
         return_if!(!should_lock, f());
-        self.acquire(blocking).map_or_else(i64::from, |_guard| f())
+        self.acquire().map_or_else(i64::from, |_guard| f())
     }
 }
 // Prefer the current CPU, then wrap once. Charge only a fully missed scan.
 pub fn try_lease_slot(slots: &[ShmLock], preferred: i32) -> i32 {
     let start = some_or_return!((preferred.max(0) as usize).checked_rem(slots.len()), -1);
     for i in (start..slots.len()).chain(0..start) {
-        if let Some(g) = slots.get(i).and_then(|m| m.take(false)) {
+        if let Some(g) = slots.get(i).and_then(ShmLock::take) {
             core::mem::forget(g);
             return i as i32;
         }
