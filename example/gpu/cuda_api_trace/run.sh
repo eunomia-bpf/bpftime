@@ -11,7 +11,7 @@ export BPFTIME_GLOBAL_SHM_NAME=bpftime_maps_shm_cuda_api
 export BPFTIME_SHM_MEMORY_MB=256
 export BPFTIME_CUDA_ROOT=${BPFTIME_CUDA_ROOT:-/usr/local/cuda}
 export PATH="$BPFTIME_CUDA_ROOT/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-export LD_LIBRARY_PATH="$ROOT_DIR/build/attach/text_segment_transformer:$BPFTIME_CUDA_ROOT/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$ROOT_DIR/target/release:$BPFTIME_CUDA_ROOT/lib64:${LD_LIBRARY_PATH:-}"
 
 RESULTS_DIR=${BPFTIME_RESULTS_DIR:-$ROOT_DIR/example/gpu/cuda_api_trace}
 SERVER_LOG="$RESULTS_DIR/cuda-api-server.log"
@@ -19,7 +19,7 @@ CLIENT_LOG="$RESULTS_DIR/cuda-api-client.log"
 : >"$SERVER_LOG"
 : >"$CLIENT_LOG"
 
-LD_PRELOAD="$ROOT_DIR/build/syscall-server/libbpftime-syscall-server.so" \
+LD_PRELOAD="$ROOT_DIR/target/release/libbpftime-syscall-server.so" \
     "$ROOT_DIR/example/gpu/cuda_api_trace/cuda_api_trace" >"$SERVER_LOG" 2>&1 &
 server_pid=$!
 client_pid=""
@@ -40,7 +40,7 @@ if ! kill -0 "$server_pid" 2>/dev/null; then
     exit 1
 fi
 
-timeout -s SIGKILL 30s env LD_PRELOAD="$ROOT_DIR/build/agent/libbpftime-agent.so" \
+timeout -s SIGKILL 30s env LD_PRELOAD="$ROOT_DIR/target/release/libbpftime-agent.so" \
     "$ROOT_DIR/example/gpu/cuda_api_trace/vec_add_once" >"$CLIENT_LOG" 2>&1 &
 client_pid=$!
 wait "$client_pid"

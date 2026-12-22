@@ -28,9 +28,7 @@ With `BPFTIME_GO_SECCOMP=1`, `libbpftime-syscall-server.so` installs a seccomp `
 ### 1. bpftime runtime libraries
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF -DBPFTIME_BUILD_WITH_LIBBPF=ON
-cmake --build build --target bpftime-agent bpftime-syscall-server bpftime_text_segment_transformer -j"$(nproc)"
+make release
 ```
 
 ### 2. Dynamic upstream collector
@@ -70,4 +68,4 @@ Both modes run unprivileged and verify exported OpenTelemetry `Profiles` payload
 - **System**: Linux (`x86_64` or `aarch64`), unprivileged user. CPU mode requires `kernel.perf_event_paranoid <= 2` for per-thread `exclude_kernel=1` software `perf_event_open`.
   - Out-of-process symbolization of sibling processes (for example the Python target under `run.sh --mode cpu`) requires `kernel.yama.ptrace_scope=0`, so `process_vm_readv` can inspect non-descendant target processes.
 - **Python**: standard dynamically linked system Python 3 (for example Debian/Ubuntu `/usr/bin/python3` or Conda Python).
-- **Overrides**: `BUILD_DIR`, `RUN_SECONDS` (default `12`), `LOG_DIR`, `LIBC_PATH`, `PYTHON_BIN`, `BPFTIME_SHM_MEMORY_MB` (default `512`).
+- **Overrides**: `BUILD_DIR` (directory containing the shared libraries, default `target/release`), `RUN_SECONDS` (default `12`), `LOG_DIR`, `LIBC_PATH`, `PYTHON_BIN`, `BPFTIME_SHM_MEMORY_MB` (default `512`).

@@ -30,14 +30,11 @@ INSTALL_LOCATION := ~/.local
 help:
 	@python3 -c "$$PRINT_HELP_PYSCRIPT" < $(MAKEFILE_LIST)
 
-test: build ## test the package
-	# make -C test/example
-	cd build/ && ctest -VV
+test: ## test the package
+	+cargo test --locked --offline -p bpftime_runtime
 
 build: ## build the package
-	rm -rf build/
-	cmake -Bbuild  -DBPFTIME_ENABLE_UNIT_TESTING=1 -DCMAKE_BUILD_TYPE:STRING=Debug
-	cmake --build build --config Debug
+	+cargo build --locked --offline -p bpftime_runtime
 
-clean: ## clean the project
-	rm -rf build/
+clean: ## clean the package
+	+cargo clean -p bpftime_runtime

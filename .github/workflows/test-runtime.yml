@@ -196,6 +196,10 @@ jobs:
             ldd -r "$file" >link.log
             if grep -E 'undefined symbol|not found' link.log; then exit 1; fi
           done
+          for file in target/release/libbpftime-agent*.so target/release/libbpftime-syscall-server.so; do
+            readelf -d "$file" >link.log
+            if grep -F '[libgcc_s.so.1]' link.log; then echo "Unexpected dependency in $file"; exit 1; fi
+          done
           cc syscall-server/test/assets/runtime_options_test_helper.c -o target/release/bpftime-runtime-options-test-helper
       - name: Build malloc example (openEuler)
         if: matrix.container == 'openeuler-2403sp2'

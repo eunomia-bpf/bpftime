@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT
-#![cfg(all(target_os = "linux", feature = "preload"))]
+#![cfg(target_os = "linux")]
 
-use bpftime_attach_base as _;
+use bpftime_runtime::*;
 use std::{env, ffi::c_char, fs, os::unix::process::CommandExt, process::Command};
 
-#[link(name = "bpftime_test_runtime")]
 extern "C" {
-    fn bpftime_initialize_global_shm(mode: i32);
-    fn bpftime_destroy_global_shm();
-    fn bpftime_remove_global_shm();
     fn dlsym(handle: *mut (), name: *const c_char) -> *mut ();
     fn __errno_location() -> *mut i32;
 }
@@ -46,6 +42,17 @@ fn process_filter() {
         return;
     }
 
+    // Integration tests don't build the cdylib. Keep the fixture separate
+    // from any existing build with a different feature set.
+    let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "--lib", "--quiet", "--locked", "--offline"]);
+    if cfg!(feature = "preload") {
+        build.args(["--features", "preload"]);
+    }
+    build.arg("--target-dir").arg(target);
+    assert!(build.status().unwrap().success());
+    let preload = target.join("debug/libbpftime-agent.so");
     let exe = env::current_exe().unwrap();
     let resolved = exe.file_name().unwrap().to_str().unwrap();
     let name = format!("bpftime-filter-{}", std::process::id());
@@ -55,8 +62,11 @@ fn process_filter() {
     std::os::unix::fs::symlink(&exe, &link).unwrap();
     let invoked = link.to_str().unwrap();
     env::set_var("BPFTIME_GLOBAL_SHM_NAME", name);
-    unsafe { bpftime_initialize_global_shm(0) };
     let _session = Session(dir);
+    unsafe {
+        bpftime_initialize_global_shm(0);
+        assert!(bpftime_global_shm_is_initialized());
+    }
     for (argv, allow, deny, expected) in [
         (invoked, "python3", "", "1"),
         (invoked, resolved, "", "1"),
@@ -68,7 +78,7 @@ fn process_filter() {
     ] {
         let output = Command::new(&link)
             .arg0(argv)
-            .env("LD_PRELOAD", env!("PRELOAD"))
+            .env("LD_PRELOAD", &preload)
             .env_remove("BPFTIME_USED")
             .env_remove("BPFTIME_ENABLE_AGENT_IPC")
             .env("BPFTIME_AGENT_ALLOW_PROCESS", allow)

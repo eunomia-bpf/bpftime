@@ -116,7 +116,7 @@ server
 ```sh
 sudo ~/.bpftime/bpftime load example/minimal/syscall
 # or
-sudo LD_PRELOAD=build/syscall-server/libbpftime-syscall-server.so example/minimal/syscall
+sudo LD_PRELOAD=target/release/libbpftime-syscall-server.so example/minimal/syscall
 ```
 
 client
@@ -124,5 +124,5 @@ client
 ```sh 
 sudo ~/.bpftime/bpftime start -s example/minimal/victim
 # or
-sudo AGENT_SO=build/agent/libbpftime-agent.so LD_PRELOAD=build/attach/text_segment_transformer/libbpftime-agent-transformer.so example/minimal/victim
+sudo AGENT_SO=target/release/libbpftime-agent.so LD_PRELOAD=target/release/libbpftime-agent-transformer.so example/minimal/victim
 ```
