@@ -182,7 +182,7 @@ From the repository root, prepare the dependencies and build the release archive
 ```sh
 git submodule update --init --recursive
 make deps
-cargo build --release --locked --offline -p bpftime_runtime -p bpftime_simple -p bpftime_frida -p bpftime_agent
+cargo build --release --locked --offline -p bpftime_runtime -p bpftime_frida -p bpftime_agent
 make -C example/macos macos_uprobe_demo
 ```
 
