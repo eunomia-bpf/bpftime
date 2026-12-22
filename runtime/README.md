@@ -99,11 +99,14 @@ submit/consume paths remain lock-free; queue/stack reads use their map mutex.
 Perf buffers publish their mapping once and do not relocate after
 initialization.
 
-Helper writes and ring reservations try at most 16 times, perf producers 128.
-A missed reservation returns null without changing host `errno`. Contended
-control-plane SHM mutexes have a 100 ms deadline. This deadline does not
-apply to attach contexts or lifecycle file locks. After a multithreaded
-`fork()`, the child can inherit a lock whose owning thread no longer exists.
+SHM mutexes use only `pthread_mutex_trylock`. Control-plane and helper calls
+default to 16 attempts. An explicit `u8` budget allows 1–255 attempts (zero
+means one). Perf producers use 128. Hash writers try up to 16 batches
+of 16 while the bucket generation changes. On exhaustion, `acquire()`
+returns `-EBUSY`. A missed reservation returns null without changing host
+`errno`. This policy excludes attach contexts and lifecycle file locks.
+After a multithreaded `fork()`, the child can inherit a lock whose owning
+thread no longer exists.
 
 ## Silent logging and `print` (`bpf_trace_printk`)
 

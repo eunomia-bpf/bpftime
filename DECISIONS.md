@@ -65,7 +65,7 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - In #1589, `runtime/include/robust_shm_mutex.hpp` becomes a thin RAII facade over the generated C ABI. This changes the 2026-11-26 single-header rule for host locks. The #1274 approval requirement remains in force. The policy in `runtime/src/shm/lock.rs` enforces `#![forbid(unsafe_code)]` and uses neither `std` nor `alloc`.
   - Only `runtime/src/sys/lock.rs` handles pthread mutexes. All Linux SHM mutexes, including `map_lock`, use `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST`. Both timed and immediate acquisition recover `EOWNERDEAD` with `pthread_mutex_consistent` without poisoning. Recovery cannot undo a partial data write. Darwin supports process sharing only.
   - L0 paths stay lock-free. Agent and BPF helper writes try at most 16 times, perf producers 128. Hash writers take one of 64 stripes at a time. A stopped producer must not stall a probe, so `ringbuf_reserve` uses the 16-attempt trylock and returns null on failure with zero `errno` writes.
-  - Contended server, segment and initialization SHM mutexes use a 100 ms `pthread_mutex_timedlock` deadline on Linux and a 100 ms monotonic deadline with trylock and `sched_yield` on Darwin. A timeout skips the operation and increments `SHM_TRYLOCK_SKIPS`. This policy excludes process-local attach contexts and lifecycle file locks.
+  - Contended server, segment and initialization SHM mutexes use a 100 ms `pthread_mutex_timedlock` deadline on Linux and a 100 ms monotonic deadline with trylock and `sched_yield` on Darwin. A timeout skips the operation and increments `SHM_TRYLOCK_SKIPS`. This policy excludes process-local attach contexts and lifecycle file locks. (Superseded on 2026-12-22 by #1798: all SHM mutexes now use bounded pthread_mutex_trylock with 16 default retries and 1-255 per-caller u8 bound, removing timedlock and blocking waits.)
 
 - **2026-12-20: make kernel-user maps opt-in for the preload library (#1574)**.
 
@@ -1326,3 +1326,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Avoid C++ headers wherever possible; delete removable code rather than merely relocating it.
   - Measure code-size reduction on standard formatted code, using both byte size and line count; never use `#[rustfmt::skip]`, ultra-long minified lines, or deletion of real documentation/comments to claim reductions.
   - No PR or automated edit may delete, weaken, or rewrite an existing maintainer decision or verbatim quote in `DECISIONS.md`; record new decisions by appending entries and review for preservation of the existing record.
+
+- **2026-12-22: replace SHM timedlock and blocking waits with bounded `pthread_mutex_trylock` (#1798)**.
+
+  > 不要 timelock 也不要 block 的 mutext，都是 pthread_mutex_trylock，最多 blocking retry 16 次可以吗，到底啥时候有 blocking
+  >
+  > syscall-server 本身可以有界retry 你觉得咋样，或者允许传入 retry 次数，小于 256？
+  >
+  > 就统一砍掉 timedlock 和阻塞锁，全部走 pthread_mutex_trylock + 默认 retry 16 次
+
+  - Supersedes the 100 ms `pthread_mutex_timedlock` / Darwin `sched_yield` deadline in #1589.
+  - Every SHM mutex acquisition in `runtime/src/sys/lock.rs` uses `pthread_mutex_trylock` on `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST` with `EOWNERDEAD` recovery via `pthread_mutex_consistent` and zero poisoning.
+  - `runtime/src/shm/lock.rs` (`#![forbid(unsafe_code)]`) enforces bounded retries via `u8` (1–255 attempts, default 16); missed acquisitions skip and increment `SHM_TRYLOCK_SKIPS` without blocking.

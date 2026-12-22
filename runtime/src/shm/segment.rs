@@ -202,7 +202,7 @@ pub unsafe fn start(mode: i32, name: *const c_char, cfg: RuntimeConfig) -> Resul
 // Publish the tail before setting the busy bit so owner death leaves a chain.
 pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
     let h = unsafe { header()? };
-    let _guard = h.lock.acquire(true).ok()?;
+    let _guard = h.lock.acquire().ok()?;
     let base = base();
     let size = h.size;
     return_if!(
@@ -247,7 +247,7 @@ pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
 }
 pub unsafe fn deallocate(p: *mut u8) {
     let Some(h) = header() else { return };
-    let Ok(_guard) = h.lock.acquire(true) else {
+    let Ok(_guard) = h.lock.acquire() else {
         return;
     };
     let base = base();
@@ -269,7 +269,7 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8
     return_if!(page < 1056, Err(-crate::sys::EINVAL));
     let ready = AtomicBool::from_ptr(&raw mut (*event).ready);
     let guard = (!ready.load(Acquire))
-        .then(|| (*event).write_lock.acquire(true))
+        .then(|| (*event).write_lock.acquire())
         .transpose()
         .map_err(|_| -crate::sys::EBUSY)?;
     let m = &raw mut (*event).mapping;

@@ -4,7 +4,7 @@ extern crate std;
 use super::{dispatch::*, stack_trace};
 use crate::{
     ffi::{
-        tests::{attr, parallel},
+        tests::{attr, parallel, retry_busy},
         *,
     },
     sys::*,
@@ -617,7 +617,7 @@ fixture!(in_shm, lru_writers_bypass_the_global_lock, || unsafe {
     let Some(lock) = bpftime_map_lock(FD, 15).as_ref() else {
         panic!("missing map lock")
     };
-    let Ok(_guard) = lock.acquire(true) else {
+    let Ok(_guard) = lock.acquire() else {
         panic!("map lock busy")
     };
     let skips = bpftime_shm_lock_trylock_skips();
@@ -642,8 +642,8 @@ fixture!(
         parallel(4, |id| {
             let fd = 6 + (id & 1) as i32;
             for i in 0..2000 {
-                assert_eq!(push(fd, u64::from(id) * 10000 + i), 0);
-                assert_eq!(pop(13 - fd, &mut 0), 0);
+                retry_busy(|| push(fd, u64::from(id) * 10000 + i));
+                retry_busy(|| pop(13 - fd, &mut 0));
             }
         });
         let last = mmap(null_mut(), 8, 3, 0x21, -1, 0).cast::<u64>();

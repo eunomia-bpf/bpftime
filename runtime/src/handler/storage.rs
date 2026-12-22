@@ -313,7 +313,7 @@ impl Slab {
             }
             Ok(QUEUE) => {
                 let mut v = null_mut();
-                some_or_return!(self.locks().first(), null_mut()).with_lock(true, sys, || {
+                some_or_return!(self.locks().first(), null_mut()).with_lock(true, || {
                     v = self.queue().front(self.state.load(Acquire));
                     0
                 });
@@ -344,7 +344,7 @@ impl Slab {
                 let locks = self.locks();
                 if op != 1 {
                     let bytes = p.ncpu as usize * array::stride(p.size);
-                    return hash::erase(d, locks, sys, k, v, bytes);
+                    return hash::erase(d, locks, k, v, bytes);
                 }
                 let (flags, offset, size) = status!(p.hash_slice(sys, f));
                 hash::update(d, locks, sys, k, v, flags, (offset, size))
@@ -356,7 +356,7 @@ impl Slab {
                     return_if!(!k.is_null(), -sys::ENOENT);
                     return trie.first_key(v) as i64;
                 }
-                some_or_return!(self.locks().first(), -EINVAL).with_lock(true, sys, move || {
+                some_or_return!(self.locks().first(), -EINVAL).with_lock(true, move || {
                     return_if!(op == 1, trie.update(k, v, f));
                     trie.delete(k)
                 })
@@ -367,13 +367,11 @@ impl Slab {
                 return_if!(k.is_null(), -EINVAL);
                 stack_trace::remove(h, sys::read_key(k), v.cast())
             }
-            QUEUE => {
-                some_or_return!(self.locks().first(), -EINVAL).with_lock(true, sys, move || {
-                    let h = &mut self.queue();
-                    return_if!(matches!(op, 1 | 5), queue::push(h, v, f));
-                    queue::read(h, v, op != 6)
-                })
-            }
+            QUEUE => some_or_return!(self.locks().first(), -EINVAL).with_lock(true, move || {
+                let h = &mut self.queue();
+                return_if!(matches!(op, 1 | 5), queue::push(h, v, f));
+                queue::read(h, v, op != 6)
+            }),
             BLOOM_FILTER => self.bloom().apply(v, (op != 6).then_some(f)),
             KERNEL_USER_ARRAY => {
                 let o = some_or_return!(kernel(), -EOPNOTSUPP);
