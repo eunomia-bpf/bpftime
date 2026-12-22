@@ -59,7 +59,7 @@ unsafe fn observe() {
     let mut a = Capture::default();
     let mut b = Capture::default();
     let state = bpftime_callback_state();
-    for kind in [6, 7] {
+    for (kind, by_id) in [(6, true), (7, true), (7, false)] {
         a.hits = 0;
         b.hits = 0;
         m.add(TARGET, kind, 1, capture, (&raw mut a).cast());
@@ -78,8 +78,12 @@ unsafe fn observe() {
             frida_attach(m.ptr(), TARGET, 1008, false, 3, detach, m.ptr(), null_mut()),
             -17
         );
-        m.remove(1);
-        m.remove(2);
+        if by_id {
+            m.remove(1);
+            m.remove(2);
+        } else {
+            assert_eq!(frida_detach_address(m.ptr(), TARGET), 0);
+        }
         assert_eq!(call(1, 2), 4);
         assert_eq!((a.hits, b.hits), (2, 1));
     }
@@ -105,7 +109,7 @@ unsafe fn observe() {
     m.add(TARGET, 6, 4, capture, (&raw mut a).cast());
     assert_eq!(call(1, 2), 4);
     assert_eq!(call(2, 3), 7);
-    assert_eq!(a.hits, 103);
+    assert_eq!((a.hits, b.hits), (103, 101));
     assert_eq!(frida_detach_id(m.ptr(), 1), -2);
 }
 
@@ -154,21 +158,31 @@ unsafe fn overrides() {
     let replace: Replace = std::mem::transmute(helper(58));
     assert_eq!(set(1) as i64, -22);
     assert_eq!(replace(0, 1) as i64, -22);
+    thread_local! {
+        static INVOKE_TIMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     unsafe extern "C" fn filter(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
         let [a, b, _] = ARGS.map(|i| *regs.cast::<u64>().add(i));
+        INVOKE_TIMES.set(INVOKE_TIMES.get() + 1);
         let (set, replace) = *p.cast::<(Set, Replace)>();
         if a == 1 && b == 2 {
             return 0;
         }
         if b == 3 {
-            replace(0, a + b);
+            assert_eq!(replace(0, a + b), 0);
             *__errno_location() = 14;
         } else {
-            set(a + b);
+            assert_eq!(set(a + b), 0);
         }
         0
     }
     let m = Hooks::new(false);
+    let invoke = |a, b| {
+        let result = call(a, b);
+        assert_eq!(INVOKE_TIMES.replace(0), 1);
+        assert_eq!(set(3) as i64, -22);
+        result
+    };
     let callbacks = (set, replace);
     for by_id in [false, true] {
         m.add(
@@ -178,19 +192,18 @@ unsafe fn overrides() {
             filter,
             (&raw const callbacks).cast_mut().cast(),
         );
-        assert_eq!(call(1, 2), 4);
+        assert_eq!(invoke(1, 2), 4);
         *__errno_location() = 2;
-        assert_eq!(call(4, 5), 9);
+        assert_eq!(invoke(4, 5), 9);
         assert_eq!(*__errno_location(), 2);
-        assert_eq!(call(4, 3), 7);
+        assert_eq!(invoke(4, 3), 7);
         assert_eq!(*__errno_location(), 14);
-        assert_eq!(set(3) as i64, -22);
         std::thread::scope(|s| {
             for t in 0..4 {
                 s.spawn(move || {
                     for i in 0..500 {
                         let a = 1000 * t + i;
-                        assert_eq!(call(a, 7), a + 7);
+                        assert_eq!(invoke(a, 7), a + 7);
                     }
                 });
             }
@@ -200,6 +213,7 @@ unsafe fn overrides() {
         } else {
             assert_eq!(frida_detach_address(m.ptr(), TARGET), 0);
         }
+        assert_eq!(set(3) as i64, -22);
         assert_eq!(call(4, 5), 13);
     }
 }
@@ -255,7 +269,6 @@ extern "C" {
     fn resolve_function_addr_by_module_offset(module: Str, offset: usize) -> Ptr;
     fn dlopen(name: Str, flags: i32) -> Ptr;
     fn dlclose(handle: Ptr) -> i32;
-    fn dlsym(handle: Ptr, name: Str) -> Ptr;
     fn malloc(n: usize) -> Ptr;
     fn frida_stack(m: Ptr, frames: *mut usize, cap: usize) -> i32;
     fn gum_symbol_name_from_address(address: Ptr) -> Str;
@@ -297,7 +310,6 @@ unsafe fn resolve() {
             malloc as Ptr
         );
     }
-    #[cfg(target_os = "macos")]
     assert_eq!(
         find_function_addr_by_name(c"malloc".as_ptr()),
         malloc as Ptr
@@ -382,15 +394,29 @@ unsafe fn mappings() {
 
 #[no_mangle]
 #[inline(never)]
-pub extern "C" fn trace_chain(n: u64) -> u64 {
-    if n == 1 {
-        call(1, 4)
-    } else {
-        trace_chain(std::hint::black_box(n - 1)) + std::hint::black_box(n)
-    }
+pub extern "C" fn trace_4(x: u64) -> u64 {
+    call(x, 3) + 1
 }
 
-unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, symbol: &str, fuzzy: bool) -> usize {
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn trace_3(x: u64) -> u64 {
+    trace_4(x) + 1
+}
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn trace_2(x: u64) -> u64 {
+    trace_3(x) + 2
+}
+
+#[no_mangle]
+#[inline(never)]
+pub extern "C" fn trace_1(x: u64) -> u64 {
+    trace_2(x) + 3
+}
+
+unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, fuzzy: bool) -> usize {
     struct Walk {
         m: Ptr,
         frames: [usize; 16],
@@ -410,19 +436,25 @@ unsafe fn trace(target: Ptr, chain: extern "C" fn(u64) -> u64, symbol: &str, fuz
     m.add(target, 6, 1, walk, (&raw mut w).cast());
     assert_eq!(chain(5), 20);
     assert!(w.n > 0);
-    w.frames[..w.n as usize]
-        .iter()
-        .filter(|&&pc| {
-            let name = gum_symbol_name_from_address(pc as Ptr);
-            if name.is_null() {
-                return false;
-            }
-            let found = CStr::from_ptr(name).to_bytes().split(|&b| b == b'+').next()
-                == Some(symbol.as_bytes());
-            _frida_g_free(name);
-            found
-        })
-        .count()
+    let frames = &w.frames[..w.n as usize];
+    let matches = |pc: usize, symbol: &str| {
+        let name = gum_symbol_name_from_address(pc as Ptr);
+        if name.is_null() {
+            return false;
+        }
+        let found =
+            CStr::from_ptr(name).to_bytes().split(|&b| b == b'+').next() == Some(symbol.as_bytes());
+        _frida_g_free(name);
+        found
+    };
+    if target == TARGET && !fuzzy {
+        let expected = ["trace_4", "trace_3", "trace_2", "trace_1"];
+        assert!(frames.len() >= expected.len());
+        for (i, symbol) in expected.iter().enumerate() {
+            assert!(matches(frames[i], symbol), "frame {i}: expected {symbol}");
+        }
+    }
+    frames.iter().filter(|&&pc| matches(pc, "chain")).count()
 }
 
 unsafe fn backtrace(skip_symbol_test: bool) {
@@ -456,11 +488,11 @@ unsafe fn backtrace(skip_symbol_test: bool) {
     assert!(!chain.is_null() && !leaf.is_null());
     let chain = std::mem::transmute::<Ptr, extern "C" fn(u64) -> u64>(chain);
     if !skip_symbol_test {
-        assert!(trace(TARGET, trace_chain, "trace_chain", false) >= 4);
-        trace(TARGET, trace_chain, "trace_chain", true);
+        trace(TARGET, trace_1, false);
+        trace(TARGET, trace_1, true);
     }
-    let accurate = trace(leaf, chain, "chain", false);
-    let fuzzy = trace(leaf, chain, "chain", true);
+    let accurate = trace(leaf, chain, false);
+    let fuzzy = trace(leaf, chain, true);
     assert!(
         fuzzy >= 3 && fuzzy > accurate,
         "accurate {accurate}, fuzzy {fuzzy}"
