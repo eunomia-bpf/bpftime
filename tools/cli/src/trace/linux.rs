@@ -9,9 +9,7 @@ fn shm_name() -> OsString {
 }
 
 fn shm_path() -> PathBuf {
-    let mut path = OsString::from("/dev/shm/");
-    path.push(shm_name());
-    path.into()
+    OsString::from_iter([OsStr::new("/dev/shm/"), &shm_name()]).into()
 }
 
 unsafe extern "C" {
@@ -23,11 +21,11 @@ unsafe extern "C" {
 }
 
 pub(super) fn ipc_socket() -> io::Result<UnixStream> {
-    let fd = socket(1, 1 | 0x80000, 0); // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC. A successful call transfers ownership.
+    let stream = match socket(1, 1 | 0x80000, 0) {
+        ..0 => return Err(io::Error::last_os_error()),
+        fd => unsafe { UnixStream::from_raw_fd(fd) },
+    };
     let timeout = Some(Duration::from_secs(10));
     stream.set_write_timeout(timeout)?;
     stream.set_read_timeout(timeout)?;
@@ -58,11 +56,8 @@ fn request(pid: i32, message: &str) -> CliResult<()> {
 }
 
 fn detach_pid(pid: i32, context: &str) -> i32 {
-    if let Err(e) = request(pid, "detach") {
-        log!("warning", "{context}: {e}");
-        return 1;
-    }
-    0
+    let result = request(pid, "detach").inspect_err(|e| log!("warning", "{context}: {e}"));
+    i32::from(result.is_err())
 }
 
 fn owner(pid: i32, cmd: &mut Command) -> Option<(u32, u32)> {
@@ -107,29 +102,24 @@ extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Relaxed)
 }
 
-pub fn detach_all() -> i32 {
-    let Some(slots) = (unsafe { pid_slots(false) }) else {
-        return 1;
-    };
+pub fn detach_all(slots: &[AtomicI32]) -> i32 {
     // Snapshot the runtime's client table before sending any requests.
     let pids: Vec<_> = slots
         .iter()
         .map(|slot| slot.load(Acquire))
         .filter(|&pid| pid > 0)
         .collect();
-    if pids.is_empty() {
-        log!("info", "No attached process found.")
-    }
-    pids.into_iter()
-        .map(|pid| detach_pid(pid, &format!("Unable to detach process {pid} via IPC")))
-        .max()
-        .unwrap_or(0)
+    let detach = |pid| detach_pid(pid, &format!("Unable to detach process {pid} via IPC"));
+    pids.into_iter().map(detach).max().unwrap_or_else(|| {
+        log!("info", "No attached process found.");
+        0
+    })
 }
 
 pub fn follow(pid: i32, agent: &Path, mut child: Child, dir: Option<Directory>) -> Exit {
     let mut running = || matches!(child.try_wait(), Ok(None));
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
-    handle(&[INT, TERM], interrupt);
+    handle(&[INT, TERM], Some(interrupt));
     for _ in 0..60 {
         if !running() || shm_path().exists() && ready() {
             break;
@@ -159,10 +149,10 @@ pub fn follow(pid: i32, agent: &Path, mut child: Child, dir: Option<Directory>) 
 }
 
 fn cuobjdump() -> PathBuf {
-    if let Some(name) = var_os("BPFTIME_CUOBJDUMP").filter(|s| !s.is_empty()) {
-        if !name.as_bytes().contains(&b'/') || Path::new(&name).exists() {
-            return name.into();
-        }
+    let usable =
+        |s: &OsString| !s.is_empty() && (!s.as_bytes().contains(&b'/') || Path::new(s).exists());
+    if let Some(name) = var_os("BPFTIME_CUOBJDUMP").filter(usable) {
+        return name.into();
     }
     let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
     let local = entries("/usr/local")
@@ -213,10 +203,8 @@ pub fn prepare(pid: i32, cmd: &mut Command) -> Option<Directory> {
             let _ = fs::remove_file(f);
         }
         let mut cmd = Command::new(&dump);
-        cmd.args(["--extract-ptx", "all"])
-            .arg(path)
-            .current_dir(&dir.0)
-            .env("LD_PRELOAD", "");
+        cmd.args(["--extract-ptx", "all"]).arg(path);
+        cmd.current_dir(&dir.0).env("LD_PRELOAD", "");
         unsafe {
             cmd.pre_exec(|| {
                 umask(0o077);
