@@ -69,7 +69,7 @@ fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
     let req = request.to_bytes();
     let p = buf.as_mut_ptr();
     if req == b"status" {
-        let Some(epoch) = (unsafe { read_agent_epoch() }) else {
+        let Some(epoch) = read_agent_epoch() else {
             return b"epoch_seq=missing\n";
         };
         let n = unsafe { snprintf(p, 64, c"epoch_seq=%llu\n".as_ptr(), epoch) };
