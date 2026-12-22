@@ -6,9 +6,7 @@ extern "C" {
     fn getpid() -> i32;
 }
 fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
-    let path = core::str::from_utf8(name.to_bytes())
-        .ok()?
-        .strip_prefix("/proc/")?;
+    let path = core::str::from_utf8(name.to_bytes().strip_prefix(b"/proc/")?).ok()?;
     let (pid, rest) = path.split_once('/')?;
     let range = rest.strip_prefix("map_files/")?;
     let (lo, hi) = range.split_once('-')?;
@@ -48,20 +46,13 @@ pub(crate) unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -
     }
 }
 unsafe fn cstr<'a>(name: Str) -> &'a CStr {
-    if name.is_null() {
-        c""
-    } else {
-        CStr::from_ptr(name)
-    }
+    name.as_ref().map_or(c"", |_| CStr::from_ptr(name))
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    if name.is_null() {
-        core::ptr::null_mut()
-    } else {
-        lookup(CStr::from_ptr(name), true) as Addr
-    }
+    name.as_ref()
+        .map_or(ptr::null_mut(), |_| lookup(cstr(name), true) as Addr)
 }
 
 #[no_mangle]
@@ -86,5 +77,17 @@ unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
 
 include!("uprobe.rs");
 unsafe fn is_module_mapped(p: Str) -> bool {
-    !get_module_base_addr(p).is_null()
+    let name = cstr(p);
+    match map_file(name) {
+        Some((pid, lo, hi)) => pid == getpid() as u32 && lo < hi && mapped_range(lo, hi),
+        None => lookup(name, false) != 0,
+    }
+}
+
+// Only map_files needs scratch space. Finish the scan before lookup reopens maps.
+#[inline(never)]
+fn mapped_range(lo: u64, hi: u64) -> bool {
+    let mut path = [0; 4096];
+    maps::resolve(lo, hi, &mut path)
+        && CStr::from_bytes_until_nul(&path).is_ok_and(|p| lookup(p, false) != 0)
 }

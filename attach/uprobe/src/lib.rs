@@ -2,13 +2,11 @@
 #![no_std]
 #![cfg(target_os = "linux")]
 include!("../../common/panic.rs");
-use bpftime_attach_common::{linux, LongPath};
-use bpftime_attach_common::{Addr, Str};
+use bpftime_attach_common::{linux, Addr, LongPath, Str};
 const ALLOW_SELF: bool = false;
 include!("../../common/resolver.rs");
 mod loader {
     use super::*;
-    use core::ptr;
     #[cfg(test)]
     use linux::{id, symbol};
     core::arch::global_asm!(".hidden find_module_export_by_name, bpftime_uprobe_path");
@@ -50,7 +48,7 @@ mod loader {
         let name = cstr(m.name).to_bytes_with_nul();
         let exe = b.count == 0 && name.len() == 1 && b.exe > 0;
         let len = if exe { b.exe } else { name.len() };
-        let Some((dst, rest)) = core::mem::take(&mut b.path).split_at_mut_checked(len) else {
+        let Some(dst) = b.path.split_off_mut(..len) else {
             if b.count == 0 {
                 b.count = usize::MAX;
             }
@@ -59,7 +57,6 @@ mod loader {
         if dst.len() == name.len() {
             dst.copy_from_slice(name);
         }
-        b.path = rest;
         let mut base = usize::MAX;
         if !b.symbols {
             for i in 0..m.count {
@@ -75,32 +72,18 @@ mod loader {
         0
     }
 
-    pub(crate) fn modules(
-        skip: usize,
-        path: &mut [u8],
-        bases: &mut [usize],
-        symbols: bool,
-    ) -> usize {
+    pub(super) fn batch(skip: usize, path: &mut [u8], bases: &mut [usize], symbols: bool) -> usize {
         let mut exe = 0;
         if skip == 0 {
             let src = c"/proc/self/exe".as_ptr();
-            let n = unsafe {
-                bpftime_attach_common::linux!(
-                    267,
-                    78,
-                    -100isize,
-                    src,
-                    path.as_mut_ptr(),
-                    path.len(),
-                    0,
-                    0
-                )
-            };
-            let Some(end) = path.get_mut(n.max(0) as usize) else {
+            let dst = path.as_mut_ptr();
+            let n =
+                unsafe { linux!(267, 78, -100isize, src, dst, path.len(), 0, 0) }.max(0) as usize;
+            let Some(end) = path.get_mut(n) else {
                 return usize::MAX;
             };
             *end = 0;
-            exe = n.max(0) as usize + 1;
+            exe = n + 1;
         }
         let mut batch = Batch {
             exe,
@@ -153,18 +136,18 @@ fn lookup(name: &CStr, symbol: bool) -> usize {
     let mut addrs = [0; 16];
     let mut skip = 0;
     loop {
-        let n = loader::modules(skip, path, &mut addrs, symbol);
+        let n = loader::batch(skip, path, &mut addrs, symbol);
         if n == usize::MAX && path.len() < 4096 {
             let Some(buf) = large.get() else { return 0 };
             path = buf;
             continue;
         }
-        if n == 0 || n > addrs.len() {
+        let Some(bases @ [_, ..]) = addrs.get(..n) else {
             return 0;
-        }
+        };
         skip += n;
         let names = path.split_inclusive(|&b| b == 0);
-        for (&base, bytes) in addrs.iter().take(n).zip(names) {
+        for (&base, bytes) in bases.iter().zip(names) {
             let p = CStr::from_bytes_with_nul(bytes).unwrap_or(c"");
             if symbol {
                 if let Some(addr) = linux::symbol(p, base, name) {

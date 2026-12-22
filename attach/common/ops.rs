@@ -8,7 +8,7 @@ struct Ops {
     attach: unsafe extern "C" fn(Addr, Run, Addr, Addr, i32) -> i32,
     detach: unsafe extern "C" fn(Addr, i32) -> i32,
     parse: unsafe extern "C" fn(Addr, Str, *mut Addr) -> i32,
-    free: unsafe extern "C" fn(Addr),
+    free: extern "C" fn(Addr),
     mapped: Option<unsafe extern "C" fn(Addr, Str) -> bool>,
     destroy: unsafe extern "C" fn(Addr),
     signal: bool,

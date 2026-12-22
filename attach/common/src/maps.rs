@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{id, read_maps, CStr, Id, LongPath, Path};
+use super::{linux::id, read_maps, Id, LongPath, Path};
+use core::ffi::CStr;
 
 const EXE: &CStr = c"/proc/self/exe";
 
@@ -25,24 +26,20 @@ fn number(s: &[u8], radix: u32) -> Option<u64> {
 fn parse(line: &mut [u8]) -> Option<(Vma, &mut [u8])> {
     let mut cols = line.splitn_mut(6, |&b| b == b' ');
     let mut range = cols.next()?.split(|&b| b == b'-');
-    let lo = number(range.next()?, 16)?;
-    let hi = number(range.next()?, 16)?;
-    let perms = cols.next()?;
+    let perms = cols.next()?.try_into().ok()?;
     let offset = number(cols.next()?, 16)?;
     let mut dev = cols.next()?.split(|&b| b == b':');
     let inode = number(cols.next()?, 10)?;
+    let v = Vma {
+        lo: number(range.next()?, 16)?,
+        hi: number(range.next()?, 16)?,
+        offset,
+        perms,
+        id: [inode, number(dev.next()?, 16)?, number(dev.next()?, 16)?],
+    };
     let tail = cols.next()?;
     let pos = tail.iter().position(|&b| b != b' ')?;
-    Some((
-        Vma {
-            lo,
-            hi,
-            offset,
-            perms: perms.try_into().ok()?,
-            id: [inode, number(dev.next()?, 16)?, number(dev.next()?, 16)?],
-        },
-        tail.get_mut(pos..)?,
-    ))
+    Some((v, tail.get_mut(pos..)?))
 }
 
 fn decode(path: &mut [u8]) -> Option<&CStr> {
@@ -70,48 +67,40 @@ fn decode(path: &mut [u8]) -> Option<&CStr> {
 fn scan(mut out: Option<(u64, u64, &mut Path)>, mut visit: impl FnMut(&Vma, &mut [u8]) -> bool) {
     let mut large = LongPath::default();
     let mut pending = None;
-    let mut used = 0;
     read_maps::<512>(|chunk| {
         let complete = chunk.last() == Some(&b'\n');
-        let (v, bytes) = if let Some(v) = pending.as_mut() {
-            (v, chunk)
-        } else {
-            let Some((v, path)) = parse(chunk) else {
-                return false;
-            };
-            if complete && out.is_none() {
-                return visit(&v, path);
-            }
-            used = 0;
-            (pending.insert(v), path)
+        let (v, bytes, used) = match pending.take() {
+            Some((v, n)) => (v, chunk, n),
+            None => match parse(chunk) {
+                Some((v, path)) => (v, path, 0),
+                None => return false,
+            },
         };
-        let buf = if let Some((lo, hi, buf)) = &mut out {
-            // Consume all continuations, but only copy the requested mapping.
-            if v.hi <= *lo || v.lo >= *hi {
-                if complete {
-                    pending = None;
-                }
+        let buf = match &mut out {
+            Some((lo, hi, _)) if v.hi <= *lo || v.lo >= *hi => {
+                pending = (!complete).then_some((v, 0));
                 return false;
             }
-            &mut **buf
-        } else {
-            let Some(buf) = large.get() else { return true };
-            buf
+            Some((_, _, buf)) => &mut **buf,
+            None if complete && used == 0 => return visit(&v, bytes),
+            None => {
+                let Some(buf) = large.get() else { return true };
+                buf
+            }
         };
         let end = used + bytes.len();
         if let Some(dst) = buf.get_mut(used..end) {
             dst.copy_from_slice(bytes);
         }
-        used = end;
-        if !complete {
-            return false;
+        if complete {
+            return buf.get_mut(..end).is_some_and(|path| visit(&v, path));
         }
-        let stop = buf.get_mut(..used).is_some_and(|path| visit(v, path));
-        pending = None;
-        stop
+        pending = Some((v, end));
+        false
     })
 }
 
+#[inline(never)]
 pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
     let mut found = false;
     scan(Some((lo, hi, out)), |v, path| {
@@ -127,7 +116,7 @@ pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
     let target = if name.is_empty() { EXE } else { name };
     let (mut start, mut end) = (u64::MAX, 0);
     scan(None, |v, path| {
-        if !v.perms.starts_with(b"r")
+        if v.perms[0] != b'r'
             || !path.starts_with(b"/")
             || addr.is_some_and(|a| !(v.lo..v.hi).contains(&(a as u64)))
         {
@@ -155,7 +144,7 @@ pub fn offset(name: &CStr, off: usize, lookup: fn(&CStr, bool) -> usize) -> Opti
         let Some(delta) = (off as u64).checked_sub(v.offset) else {
             return false;
         };
-        if v.perms.get(2) != Some(&b'x') || delta >= v.hi.saturating_sub(v.lo) {
+        if v.perms[2] != b'x' || delta >= v.hi.saturating_sub(v.lo) {
             return false;
         }
         if let Some(p) = decode(path) {
