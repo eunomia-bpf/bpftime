@@ -120,7 +120,7 @@ pub unsafe extern "C" fn bpftime_get_current_thread_cookie(out: *mut u64) -> i32
     1
 }
 // Local objects are mapped at setup. They must never alias shared payloads.
-fn local<T>(n: usize) -> *mut T {
+pub(super) fn local<T>(n: usize) -> *mut T {
     extern "C" {
         fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     }
@@ -389,17 +389,50 @@ fn load(c: Option<&Context>, fd: i32) -> Result<Program, i32> {
     let data = h.data();
     return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
     return_if!(data.is_null(), Err(INVALID));
-    let p = local::<ProgState>(size_of::<ProgState>() + 40 + h.len);
+    unsafe { load_code(c, fd, Some(ticket), h.name.as_ptr(), 40, data, h.aux) }
+}
+
+// The iterator validates its private bytes before publishing the descriptor.
+// Compile that same copy, without borrowing the shared handler during a sweep.
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
+    return_if!(
+        code.is_empty() || !code.len().is_multiple_of(8),
+        Err(INVALID)
+    );
+    load_code(
+        None,
+        fd,
+        None,
+        name.as_ptr(),
+        name.to_bytes().len().min(39),
+        code.as_ptr(),
+        code.len() / 8,
+    )
+}
+unsafe fn load_code(
+    c: Option<&Context>,
+    fd: i32,
+    ticket: Option<u64>,
+    name: Name,
+    name_len: usize,
+    data: *const u8,
+    count: usize,
+) -> Result<Program, i32> {
+    let bytes = instruction_bytes(data, count)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or(INVALID)?;
+    let p = local::<ProgState>(size_of::<ProgState>() + 40 + bytes);
     return_if!(p.is_null(), Err(-ENOMEM as i32));
     // Private mapping holds ProgState, the fixed label and the validated bytecode.
     unsafe {
         let label = p.add(1).cast::<c_char>();
-        copy_nonoverlapping(h.name.as_ptr(), label, 40);
+        copy_nonoverlapping(name, label, name_len);
         (*p).name = label;
         (*p).owner = p.cast();
-        (*p).count = h.aux;
+        (*p).count = count;
         (*p).data = label.add(40).cast();
-        copy_nonoverlapping(data, (*p).data, h.len);
+        copy_nonoverlapping(data, (*p).data, bytes);
         // Set the local capability before prog_init checks the cuda__ prefix.
         let vm = (*bpftime_config()).vm_name.as_ptr();
         (*p).cuda = backend(c, 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
@@ -412,7 +445,7 @@ fn load(c: Option<&Context>, fd: i32) -> Result<Program, i32> {
         (rc < 0).then_some(rc)
     });
     let rc = error.unwrap_or_else(|| unsafe { bpftime_load_program(p) });
-    if rc >= 0 && ticket != 0 && ticket == fd_ticket(fd) {
+    if rc >= 0 && ticket.is_none_or(|t| t != 0 && t == fd_ticket(fd)) {
         return Ok(p);
     }
     unsafe { destroy_program(p.cast()) };

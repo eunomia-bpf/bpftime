@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 include!("../../common/src/sys.rs");
-mod os;
+pub mod os;
 mod sample;
 mod tls;
 use core::{

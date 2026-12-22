@@ -136,6 +136,11 @@ pub(super) fn close_handle(fd: i32) -> i32 {
     if (bpftime_global_shm_is_initialized() && local_epoll::close(fd)) || !active() {
         return host();
     }
+    #[cfg(all(
+        feature = "bpftime_kernel_user_map",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    bpftime_bpf_iter::close(fd);
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);
         if word.load(Acquire) & bit != 0 {
