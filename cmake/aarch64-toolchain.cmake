@@ -7,6 +7,7 @@ SET(CMAKE_SYSTEM_VERSION 1)
 SET(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
 SET(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
 SET(ARCH "aarch64")
+set(CMAKE_SYSTEM_PROCESSOR "aarch64")
 
 # where is the target environment 
 SET(CMAKE_FIND_ROOT_PATH /usr/aarch64-linux-gnu)
