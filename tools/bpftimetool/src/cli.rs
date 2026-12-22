@@ -209,45 +209,41 @@ fn run(id: i32, path: &Path, repeat: i32, mode: &str) -> Result<()> {
 
 fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
     let error = |msg: std::fmt::Arguments| executable::log(minimum, 4, msg);
+    if matches!(cmd, Command::Import(_) | Command::Load(..)) {
+        executable::open(true)?;
+    }
     let result = match cmd {
         Command::Help(name) => {
             print!("{}", usage(program, name));
             return Ok(0);
         }
-        Command::Load(fd, json) => {
-            executable::open(true)?;
-            json.to_str()
-                .ok_or_else(|| "invalid JSON".into())
-                .and_then(|text| shm_json::import(text, Some(fd)))
-                .inspect_err(|e| error(format_args!("JSON load handler failed: {e}")))
-        }
+        Command::Load(fd, json) => json
+            .to_str()
+            .ok_or_else(|| "invalid JSON".into())
+            .and_then(|text| shm_json::import(text, Some(fd)))
+            .inspect_err(|e| error(format_args!("JSON load handler failed: {e}"))),
         Command::Export(path) => {
             let device = executable::shm_path();
-            if path.as_os_str() == device {
-                let device = device.to_string_lossy();
-                let program = program.to_string_lossy();
-                return Err(format!(
-                    "Error: Output file cannot be the shared memory device file.\n\
+            ensure!(
+                path.as_os_str() != device,
+                "Error: Output file cannot be the shared memory device file.\n\
                     Hint: export outputs to JSON file, not to shared memory itself.\n\
-                    Current shared memory: {device}\nExample: {program} export /tmp/output.json"
-                )
-                .into());
-            }
+                    Current shared memory: {}\nExample: {} export /tmp/output.json",
+                device.to_string_lossy(),
+                program.to_string_lossy()
+            );
             executable::open(false)?;
             shm_json::export(path, |msg| executable::log(minimum, 2, msg))
                 .inspect_err(|e| error(format_args!("Export to {} failed: {e}", path.display())))
         }
-        Command::Import(path) => {
-            executable::open(true)?;
-            shm_json::read(path).inspect_err(|e| {
-                let path = path.display();
-                let reason: &dyn std::fmt::Display = match e.is::<io::Error>() {
-                    true => &"open JSON import failed",
-                    false => e,
-                };
-                error(format_args!("JSON import {path} failed: {reason}"));
-            })
-        }
+        Command::Import(path) => shm_json::read(path).inspect_err(|e| {
+            let path = path.display();
+            let reason: &dyn std::fmt::Display = match e.is::<io::Error>() {
+                true => &"open JSON import failed",
+                false => e,
+            };
+            error(format_args!("JSON import {path} failed: {reason}"));
+        }),
         Command::Remove(id) => return executable::remove(id).map(|_| 0),
         Command::Run(id, path, repeat, mode) => return run(id, path, repeat, mode).map(|_| 0),
         #[cfg(feature = "cuda")]
