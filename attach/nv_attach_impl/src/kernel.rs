@@ -71,8 +71,8 @@ pub struct Array {
 impl Array {
     // Keep the writable tail derived from the slab pointer. A shared
     // reference to the header grants no write access to the values.
-    unsafe fn data(p: *mut Self) -> *mut u8 {
-        p.cast::<u8>().add(8 + (*p).offset)
+    fn data(&self, p: *mut Self) -> *mut u8 {
+        p.cast::<u8>().wrapping_add(8 + self.offset)
     }
     pub fn close(&self) {
         let mut view = VIEWS[self.slot as usize].lock().unwrap();
@@ -80,7 +80,7 @@ impl Array {
             *view = Slot::Empty;
         }
     }
-    unsafe fn with_view<T>(&self, f: impl FnOnce(&mut View) -> T) -> Result<T, i32> {
+    fn with_view<T>(&self, f: impl FnOnce(&mut View) -> T) -> Result<T, i32> {
         let mut slot = VIEWS[self.slot as usize].lock().unwrap();
         if let Slot::Open(v) = &mut *slot {
             if v.token == self.token {
@@ -88,7 +88,7 @@ impl Array {
             }
         }
         *slot = Slot::Empty;
-        let fd = bpf_map_get_fd_by_id(self.id);
+        let fd = unsafe { bpf_map_get_fd_by_id(self.id) };
         if fd < 0 {
             return Err(if fd == -1 {
                 -std::io::Error::last_os_error().raw_os_error().unwrap_or(1)
@@ -96,11 +96,11 @@ impl Array {
                 fd
             });
         }
-        let owned = OwnedFd::from_raw_fd(fd);
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         // bpf_map_info through map_flags.
         let mut info = [0u32; 6];
         let mut len = size_of_val(&info) as u32;
-        let rc = bpf_obj_get_info_by_fd(fd, info.as_mut_ptr(), &mut len);
+        let rc = unsafe { bpf_obj_get_info_by_fd(fd, info.as_mut_ptr(), &mut len) };
         if rc < 0 {
             return Err(rc);
         }
@@ -110,10 +110,10 @@ impl Array {
         let bytes = (self.size as usize)
             .next_multiple_of(8)
             .checked_mul(self.count as usize)
-            .and_then(|n| n.checked_next_multiple_of(getpagesize() as usize))
+            .and_then(|n| n.checked_next_multiple_of(unsafe { getpagesize() } as usize))
             .ok_or(-7)?;
         // A read-only descriptor falls back to descriptor operations.
-        let addr = mmap(ptr::null_mut(), bytes, 3, 1, fd, 0) as usize;
+        let addr = unsafe { mmap(ptr::null_mut(), bytes, 3, 1, fd, 0) } as usize;
         let mut view = View {
             token: self.token,
             fd: owned,
@@ -127,29 +127,19 @@ impl Array {
     }
     pub unsafe fn address(p: *mut Self) -> u64 {
         let array = &*p;
-        let device_ptr = |base| {
-            let mut ptr = 0;
-            if device::cuMemHostGetDevicePointer_v2(&mut ptr, base, 0) == 0 {
-                ptr
-            } else {
-                0
-            }
-        };
         if !array.external {
-            return device_ptr(Self::data(p));
+            return device::device_pointer(array.data(p));
         }
         array
             .with_view(|v| {
                 if v.base == 0 {
                     return 0;
                 }
+                v.registered = v.registered || cuMemHostRegister_v2(v.base, v.bytes, 3) == 0;
                 if !v.registered {
-                    if cuMemHostRegister_v2(v.base, v.bytes, 3) != 0 {
-                        return 0;
-                    }
-                    v.registered = true;
+                    return 0;
                 }
-                device_ptr(v.base as _)
+                device::device_pointer(v.base as _)
             })
             .unwrap_or(0)
     }
@@ -170,7 +160,7 @@ impl Array {
             Ok(p)
         };
         if !array.external {
-            return direct(Self::data(p), size);
+            return direct(array.data(p), size);
         }
         array.with_view(|v| {
             if v.base != 0 {
@@ -178,15 +168,11 @@ impl Array {
             }
             let fd = v.fd.as_raw_fd();
             let rc = match op {
-                Op::Lookup => bpf_map_lookup_elem(fd, key, Self::data(p)),
+                Op::Lookup => bpf_map_lookup_elem(fd, key, array.data(p)),
                 Op::Update(src, flags) => bpf_map_update_elem(fd, key, src, flags),
                 Op::Delete => bpf_map_delete_elem(fd, key),
             };
-            if rc < 0 {
-                Err(rc)
-            } else {
-                Ok(Self::data(p))
-            }
+            (rc >= 0).then(|| array.data(p)).ok_or(rc)
         })?
     }
 }

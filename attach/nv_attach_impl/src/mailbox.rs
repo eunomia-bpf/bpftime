@@ -57,6 +57,7 @@ struct Segment {
     device: usize,
     len: usize,
 }
+#[forbid(unsafe_code)]
 impl Segment {
     fn translate(self, p: usize) -> Option<usize> {
         let offset = p.checked_sub(self.host)?;
@@ -84,11 +85,11 @@ pub unsafe fn register() -> bool {
     if cudaHostRegister(base.cast(), len, 3) != 0 {
         return false;
     }
-    let mut device = 0;
-    if cudaHostGetDevicePointer(&mut device, base.cast(), 0) != 0 {
-        cudaGetLastError();
-        device = 0;
-    }
+    let device =
+        device::output(|p| cudaHostGetDevicePointer(p, base.cast(), 0)).unwrap_or_else(|| {
+            cudaGetLastError();
+            0
+        });
     *segment = Some(Segment {
         host: base as usize,
         device,
@@ -111,19 +112,15 @@ pub unsafe extern "C" fn bpftime_gpu_unregister_host_memory(base: Addr) {
 /// each non-null result once with `bpftime_gpu_destroy_attach_state`.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> *mut Context {
-    let mut host = ptr::null_mut();
-    if cudaHostAlloc(&mut host, size_of::<Mailbox>(), 2) != 0 {
-        return ptr::null_mut();
-    }
-    let Some(slot) = ptr::NonNull::new(host) else {
+    let host = device::output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2));
+    let Some(host) = host.filter(|p| !p.is_null()) else {
         return ptr::null_mut();
     };
-    slot.write_bytes(0, 1);
-    let mut device = 0;
-    if cudaHostGetDevicePointer(&mut device, host.cast(), 0) != 0 {
+    host.write_bytes(0, 1);
+    let Some(device) = device::output(|p| cudaHostGetDevicePointer(p, host.cast(), 0)) else {
         cudaFreeHost(host);
         return ptr::null_mut();
-    }
+    };
     if bpftime_global_shm_is_initialized() {
         register();
     }
@@ -157,20 +154,14 @@ unsafe fn serve(m: *mut Mailbox) {
             {
                 p
             } else {
-                SEGMENT
-                    .lock()
-                    .unwrap()
-                    .and_then(|s| s.translate(p as usize))
-                    .unwrap_or(0) as u64
+                let segment = SEGMENT.lock().unwrap();
+                segment.and_then(|s| s.translate(p as usize)).unwrap_or(0) as u64
             }
         }
-        2 => bpftime_map_update_elem_with_origin(
-            fd,
-            key,
-            (&raw const (*m).value).cast(),
-            (*m).flags,
-            false,
-        ) as u64,
+        2 => {
+            let value = (&raw const (*m).value).cast();
+            bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) as u64
+        }
         3 => bpftime_map_delete_elem_with_origin(fd, key, false) as u64,
         6 => {
             let len = key.add(1000).cast::<u32>().read();
