@@ -73,6 +73,27 @@ fn constructor() {
 
 #[test]
 fn seccomp_fastpath() {
+    // Linux x86_64 statvfs layout, including the unused fields and padding.
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        _rest: [u64; 9],
+    }
+    unsafe extern "C" {
+        fn statvfs(path: *const c_char, stat: *mut Statvfs) -> i32;
+    }
+    let mut stat: Statvfs = unsafe { zeroed() };
+    if unsafe { statvfs(c"/dev/shm".as_ptr(), &mut stat) } == 0
+        && stat.f_bavail * stat.f_frsize < 8 * 1024 * 1024
+    {
+        std::eprintln!("Skipping seccomp_fastpath: less than 8 MiB available in /dev/shm");
+        return;
+    }
+
     for (args, checks) in [
         (
             &[][..],
