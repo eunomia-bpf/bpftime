@@ -11,36 +11,31 @@ bpftime is a high-performance userspace eBPF runtime and general extension frame
 ### Build Commands
 
 ```bash
-# Build with tests and all components (Debug mode)
+# Build the default workspace members in debug or release mode
 make build
-
-# Build release version
 make release
 
-# Build with LLVM JIT support
-make release-with-llvm-jit
+# Build with server-side LLVM AOT compilation
+make release FEATURES=llvm-aot
 
-# Build with static library
-make release-with-static-lib
+# Build just the runtime
+make -C runtime build
 
 # Clean build artifacts
 make clean
-
-# Build specific components
-cmake --build build --target <target_name>
 ```
 
 ### Testing Commands
 
 ```bash
-# Run all unit tests
-make unit-test
+# Run workspace tests
+make test
 
 # Run runtime tests only
-make unit-test-runtime
+make -C runtime test
 
-# Run specific test binary
-./build/syscall-server/test/bpftime_runtime_tests
+# Run the Linux process admission test
+cargo test --locked --offline -p bpftime_agent --test process_filter -- --test-threads=1
 ```
 
 ### Running Examples
@@ -61,11 +56,8 @@ sudo bpftime attach <pid>
 ### Development Tools
 
 ```bash
-# Install to system (after build)
-sudo cmake --install build
-
-# Build with specific features
-cmake -Bbuild -DBPFTIME_LLVM_JIT=1           # LLVM JIT backend
+# Install release binaries and libraries into ~/.bpftime
+make install
 ```
 
 ## Architecture & Code Structure
@@ -341,7 +333,7 @@ separate; do not merge mechanisms that intercept at different points.
    hook inside this directory; it must not reach into an attach implementation.
 2. **`attach/` - BPF event sources.** Each attach mechanism is a module under
    `attach/` that is linked into `bpftime-agent` (see
-   `agent/CMakeLists.txt`); attach implementations are not standalone
+   `agent/Cargo.toml`); attach implementations are not standalone
    shared objects. A seccomp-based attach mechanism lives in its own
    `attach/seccomp_attach_impl/` module and is linked into the agent like every
    other attach impl. It produces events for BPF programs and reaches the fake
