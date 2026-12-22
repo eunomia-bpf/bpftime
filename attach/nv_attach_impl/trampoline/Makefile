@@ -5,7 +5,7 @@ CLANG_FLAGS ?= -U__FLOAT128__ -U__SIZEOF_FLOAT128__
 
 .PHONY: all clean
 
-all: ../trampoline_ptx.h test
+all: ../trampoline_ptx.h
 
 ../trampoline_ptx.h: default_trampoline-cuda-nvptx64-nvidia-cuda-$(PTX_TARGET_ARCH).s
 	@echo "Generating trampoline_ptx.h..."
@@ -16,10 +16,6 @@ all: ../trampoline_ptx.h test
 
 default_trampoline-cuda-nvptx64-nvidia-cuda-$(PTX_TARGET_ARCH).s: default_trampoline.cu
 	$(CLANG) -S $< -Wall --cuda-gpu-arch=$(PTX_TARGET_ARCH) -O2 $(CLANG_FLAGS) $(CUDA_LIBS)
-
-# compile it to exec for test
-test: default_trampoline.cu
-	$(CLANG) -o test --cuda-gpu-arch=$(PTX_TARGET_ARCH) default_trampoline.cu $(CLANG_FLAGS) $(CUDA_LIBS)
 
 clean:
 	rm -f default_trampoline-cuda-nvptx64-nvidia-cuda-$(PTX_TARGET_ARCH).s

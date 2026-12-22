@@ -19,6 +19,7 @@ struct kernel_trace_event {
 	unsigned long long block_x, block_y, block_z;
 	unsigned long long thread_x, thread_y, thread_z;
 	unsigned long long globaltimer;
+	long long oversize_ret;
 };
 
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
@@ -44,10 +45,10 @@ static void poll_callback(const void *data, uint64_t size, void *ctx)
 	struct poll_state *state = ctx;
 
 	printf(
-		"[kernel_trace] ts=%llu block=(%llu,%llu,%llu) thread=(%llu,%llu,%llu)\n",
+		"[kernel_trace] ts=%llu block=(%llu,%llu,%llu) thread=(%llu,%llu,%llu) oversize_ret=%lld\n",
 		event->globaltimer, event->block_x, event->block_y,
 		event->block_z, event->thread_x, event->thread_y,
-		event->thread_z);
+		event->thread_z, event->oversize_ret);
 	if (state)
 		state->events++;
 }

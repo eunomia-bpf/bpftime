@@ -1,19 +1,7 @@
 #include <__clang_cuda_builtin_vars.h>
-#include <atomic>
-#include <chrono>
-#include <csignal>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <cuda_runtime.h>
-#include <iostream>
-#include <iterator>
-#include <ostream>
-#include <stdio.h>
-#include <string>
-#include <thread>
-#include <vector>
 
 /* clang++-17 -S ./default_trampoline.cu -Wall --cuda-gpu-arch=sm_60 -O2
  * -L/usr/local/cuda/lib64/ -lcudart*/
@@ -132,15 +120,11 @@ extern "C" __device__ void spin_lock(volatile int *lock)
 {
 	while (atomicCAS((int *)lock, 0, 1) == 1) {
 	}
-	// printf("lock acquired by %d\n", threadIdx.x + blockIdx.x *
-	// blockDim.x);
 }
 
 extern "C" __device__ void spin_unlock(int *lock)
 {
 	atomicExch(lock, 0);
-	// printf("lock released by %d\n", threadIdx.x + blockIdx.x *
-	// blockDim.x);
 }
 // All threads share the single request buffer in CommSharedMem, so the caller's
 // payload is written by fill_request inside the critical section that hands it
@@ -219,10 +203,32 @@ __device__ void *array_map_offset(uint64_t idx, const MapBasicInfo &info,
 			getGlobalThreadId() * info.value_size);
 }
 
+// The device array maps hold max_entries values; the host-side lookup and
+// update already reject a key past the end. Force-inlined with internal
+// linkage so the PTX backend emits no function of its own and only the
+// helpers that run these checks change in the generated header.
+static __device__ __forceinline__ bool
+gpu_array_key_out_of_range(const MapBasicInfo &info, uint64_t key)
+{
+	switch (info.map_type) {
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
+	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+		return *(uint32_t *)(uintptr_t)key >=
+		       (uint32_t)info.max_entries;
+	default:
+		return false;
+	}
+}
+
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
 	const auto &map_info = ::map_info[map];
+	if (gpu_array_key_out_of_range(map_info, key))
+		return 0;
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
 		auto real_key = *(uint32_t *)(uintptr_t)key;
@@ -235,7 +241,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	    map_info.map_type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
 		auto real_key = *(uint32_t *)(uintptr_t)key;
 		auto base = (char *)map_info.extra_buffer;
-		// printf("real_key=%u, base=%lx, value_size=%lu, mapfd=%d\n",real_key,(uintptr_t)base,(unsigned long)map_info.value_size,(int)map);
 		return (uint64_t)(uintptr_t)(base +
 					     (uint64_t)real_key *
 						     map_info.value_size);
@@ -254,8 +259,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 		asm("membar.sys;"); // Ensure CPU writes are visible to GPU
 		return (uint64_t)(uintptr_t)(base + (uint64_t)real_key * map_info.value_size);
 	}
-	// printf("helper1 map %ld keysize=%d valuesize=%d\n", map,
-	//        map_info.key_size, map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_LOOKUP,
 		[&](HelperCallRequest &req) {
@@ -271,6 +274,8 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 	uint64_t map, uint64_t key, uint64_t value, uint64_t flags, uint64_t a)
 {
 	const auto &map_info = ::map_info[map];
+	if (gpu_array_key_out_of_range(map_info, key))
+		return (uint64_t)-7; // -E2BIG, as the kernel's array map
 	// IPC-based per-thread array map
 	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
 		auto real_key = *(uint32_t *)(uintptr_t)key;
@@ -311,8 +316,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 		asm("membar.sys;"); // Ensure GPU writes are visible to CPU
 		return 0;
 	}
-	// printf("helper2 map %ld keysize=%d
-	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_UPDATE,
 		[&](HelperCallRequest &req) {
@@ -331,8 +334,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0003(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
 	const auto &map_info = ::map_info[map];
-	// printf("helper3 map %ld keysize=%d
-	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_DELETE,
 		[&](HelperCallRequest &req) {
@@ -347,7 +348,6 @@ extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0006(uint64_t fmt, uint64_t fmt_size, uint64_t arg1,
 		     uint64_t arg2, uint64_t arg3)
 {
-	// printf("Calling 0006 fmt %s\n",(char*)fmt);
 	HelperCallResponse resp = make_helper_call(
 		0, (int)HelperOperation::TRACE_PRINTK,
 		[&](HelperCallRequest &req) {
@@ -385,15 +385,15 @@ _bpf_helper_ext_0025(uint64_t ctx, uint64_t map, uint64_t flags, uint64_t data,
 {
 	const auto &map_info = ::map_info[map];
 	if (map_info.map_type == BPF_MAP_TYPE_GPU_RINGBUF_MAP) {
+		// Each slot holds a length word and value_size payload bytes.
+		if (data_size > (uint64_t)map_info.value_size)
+			return (uint64_t)-7; // -E2BIG
 		auto tid = getGlobalThreadId();
 		if (tid >= map_info.max_thread_count) {
 			// Avoid OOB writes if the map was sized for fewer
 			// threads than the current kernel launch.
 			return 1;
 		}
-		// printf("Starting perf output, value size=%d, max entries =
-		// %d\n",
-		//        map_info.value_size, map_info.max_entries);
 		auto entry_size = sizeof(ringbuf_header) +
 				  map_info.max_entries * (sizeof(uint64_t) +
 							  map_info.value_size);
@@ -401,30 +401,21 @@ _bpf_helper_ext_0025(uint64_t ctx, uint64_t map, uint64_t flags, uint64_t data,
 			(ringbuf_header *)(uintptr_t)(tid * entry_size +
 						      (char *)map_info
 							      .extra_buffer);
-		// printf("header->head=%lu, header->tail=%lu\n", header->head,
-		//        header->tail);
 		if (header->tail - header->head == map_info.max_entries) {
 			// Buffer is full
-			// printf("Buffer is full\n");
 			return 2;
 		}
 		header->dirty = 1;
 		auto tail_to_put =
 			__atomic_fetch_add(&header->tail, 1, __ATOMIC_SEQ_CST);
 		auto real_tail = tail_to_put % map_info.max_entries;
-		// printf("real tail=%lu\n", real_tail);
 		auto buffer =
 			((char *)header) + sizeof(ringbuf_header) +
 			real_tail * (sizeof(uint64_t) + map_info.value_size);
-		// printf("before wrtting size to %lx, of %lu\n",
-		//        (uintptr_t)buffer, data_size);
 		*(uint64_t *)(uintptr_t)buffer = data_size;
-		// printf("before copying..\n");
 		simple_memcpy(buffer + sizeof(uint64_t),
 			      (void *)(uintptr_t)data, data_size);
-		// printf("data copied\n");
 		header->dirty = 0;
-		// printf("Generated %d bytes of data\n", (int)data_size);
 		return 0;
 
 	} else {
@@ -551,142 +542,4 @@ extern "C" __global__ void bpf_main(void *mem, size_t sz)
 	printf("got response %d at %d\n", *(int *)result,
 	       threadIdx.x + blockIdx.x * blockDim.x);
 	*(int *)mem = 123;
-}
-
-static std::atomic<bool> should_exit;
-void signal_handler(int)
-{
-	should_exit.store(true);
-}
-int main()
-{
-	signal(SIGINT, signal_handler);
-
-	// 1. 先在主机上分配一块普通内存
-	CommSharedMem *hostMem = (CommSharedMem *)malloc(sizeof(CommSharedMem));
-	if (!hostMem) {
-		std::cerr << "Failed to allocate hostMem\n";
-		return -1;
-	}
-
-	// 2. 注册成 pinned memory (可被GPU直接访问)
-	cudaError_t err = cudaHostRegister(hostMem, sizeof(CommSharedMem),
-					   cudaHostRegisterMapped);
-	if (err != cudaSuccess) {
-		std::cerr
-			<< "cudaHostRegister error: " << cudaGetErrorString(err)
-			<< "\n";
-		free(hostMem);
-		return -1;
-	}
-
-	// 3. 获取对应的设备指针(这样DeviceKernel就能直接访问这个地址)
-	CommSharedMem *devPtr = nullptr;
-	err = cudaHostGetDevicePointer((void **)&devPtr, (void *)hostMem, 0);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostGetDevicePointer error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	printf("dev ptr should be %lx, host ptr is %lx\n", (uintptr_t)devPtr,
-	       (uintptr_t)hostMem);
-	err = cudaMemcpyToSymbol(constData, &devPtr, sizeof(CommSharedMem *));
-	if (err != cudaSuccess) {
-		std::cerr << "cudaMemcpyToSymbol error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	int buf = 11223344;
-	err = cudaHostRegister((void *)&buf, sizeof(buf),
-			       cudaHostRegisterMapped);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostRegister(2) error: "
-			  << cudaGetErrorString(err) << " " << err << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	char *devPtrStr = nullptr;
-	err = cudaHostGetDevicePointer((void **)&devPtrStr, (void *)&buf, 0);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostGetDevicePointer(2) error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	// 初始化标志位
-	memset(hostMem, 0, sizeof(*hostMem));
-	// 4. 启动一个线程, 模拟host侧的处理逻辑
-	std::thread hostThread([&]() {
-		std::cout << "[Host Thread] Start waiting...\n";
-
-		// 这里简单用轮询，检测到flag1=1就处理
-		while (!should_exit.load()) {
-			if (hostMem->flag1 == 1) {
-				// 清掉flag1防止重复处理
-				hostMem->flag1 = 0;
-				// 假设处理数据 paramA
-				std::cout
-					<< "[Host Thread] Got request: req_id="
-					<< hostMem->request_id
-					<< ", handling...\n";
-				if (hostMem->request_id == 1) {
-					std::cout << "call map_lookup="
-						  << hostMem->req.map_lookup.key
-						  << std::endl;
-					// strcpy(hostMem->resp.map_lookup.value,
-					//        "your value");
-					hostMem->resp.map_lookup.value =
-						reinterpret_cast<uintptr_t>(
-							devPtrStr);
-				}
-				// std::atomic_thread_fence(std::memory_order_seq_cst);
-
-				// 处理完后, 把 flag2=1, 让设备端退出自旋
-				hostMem->flag2 = 1;
-
-				// 在实际开发中，可以加个内存栅栏，比如：
-				std::atomic_thread_fence(
-					std::memory_order_seq_cst);
-
-				// 处理一次就退出本线程循环
-				// break;
-				std::cout << "handle done, timesum = "
-					  << hostMem->time_sum[1] << std::endl;
-			}
-
-			// 为了演示，这里短暂休眠，避免100%占用CPU
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(10));
-		}
-
-		std::cout << "[Host Thread] Done.\n";
-	});
-	std::vector<MapBasicInfo> local_map_info(256);
-
-	local_map_info[1].enabled = true;
-	local_map_info[1].key_size = 16;
-	local_map_info[1].value_size = 16;
-	cudaMemcpyToSymbol(map_info, local_map_info.data(),
-			   sizeof(MapBasicInfo) * local_map_info.size());
-	// 5. 启动核函数 (只发1个block,1个thread做演示)
-	bpf_main<<<1, 1>>>(hostMem, sizeof(*hostMem));
-
-	// 等待核函数执行完毕
-	cudaDeviceSynchronize();
-
-	// 等待host线程结束
-	hostThread.join();
-
-	// 6. 收尾：解绑 pinned memory 并释放
-	cudaHostUnregister(hostMem);
-	free(hostMem);
-
-	std::cout << "All done.\n";
-	return 0;
 }
