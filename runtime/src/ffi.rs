@@ -227,7 +227,6 @@ extern "C" {
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
-pub(crate) use clock as bpftime_rs_clock;
 pub fn clock(id: i32) -> u64 {
     sys::helpers::clock(id).unwrap_or(0)
 }
@@ -1743,7 +1742,7 @@ pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
         .into()
 }
 pub fn bpftime_shm_lock_try_acquire(m: &ShmLock) -> bool {
-    m.take(false).map(core::mem::forget).is_some()
+    m.take().map(core::mem::forget).is_some()
 }
 pub fn bpftime_shm_lock_trylock_skips() -> u64 {
     lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed)

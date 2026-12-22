@@ -92,6 +92,11 @@ fn log_level_precedence() -> std::io::Result<()> {
 
 #[test]
 fn bounded_reentry_and_slot_exhaustion() {
+    // Other contended locks also increment the process-wide skip count.
+    if let Some(mut cmd) = reexec() {
+        assert!(cmd.status().is_ok_and(|s| s.success()));
+        return;
+    }
     let slots = [ShmLock::default(), ShmLock::default()];
     // Stable storage until the last lease is returned.
     unsafe {
@@ -103,8 +108,8 @@ fn bounded_reentry_and_slot_exhaustion() {
         let guard = slots[1].try_lock_bounded(0);
         assert!(guard.is_some());
         assert!(slots[1].init());
-        assert_eq!(slots[1].with_lock(false, false, || 7), 7);
-        assert_eq!(slots[1].with_lock(true, false, || 7), -crate::sys::EBUSY);
+        assert_eq!(slots[1].with_lock(false, || 7), 7);
+        assert_eq!(slots[1].with_lock(true, || 7), -crate::sys::EBUSY);
         assert_eq!(lock::try_lease_slot(&slots, 3), 0);
         lock::release_slot(&slots, -1, |m| m.release());
         assert_eq!(lock::try_lease_slot(&slots, 1), -1);
@@ -120,6 +125,17 @@ fn bounded_reentry_and_slot_exhaustion() {
         }
     }
 }
+pub(crate) fn retry_busy(mut op: impl FnMut() -> i64) {
+    let mut rc = op();
+    for _ in 0..1024 {
+        if rc != -crate::sys::EBUSY {
+            break;
+        }
+        std::thread::yield_now();
+        rc = op();
+    }
+    assert_eq!(rc, 0);
+}
 #[test]
 fn serialized_updates() {
     let lock = ShmLock::default();
@@ -131,35 +147,35 @@ fn serialized_updates() {
             0
         };
         for _ in 0..1000 {
-            assert_eq!(lock.with_lock(true, true, increment), 0);
+            retry_busy(|| lock.with_lock(true, increment));
         }
     });
     assert_eq!(count.load(Relaxed), 4000);
     unsafe { lock.destroy() }
 }
 #[test]
-fn blocking_timeout_and_reacquire() {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+fn bounded_retries_and_reacquire() {
+    use std::{sync::mpsc, time::Duration};
     let lock = ShmLock::default();
     assert!(unsafe { lock.init() });
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let before = bpftime_shm_lock_trylock_skips();
-        let held = lock.acquire(true);
+        let held = lock.acquire();
         assert!(held.is_ok());
         scope.spawn(|| {
-            let start = Instant::now();
-            let missed = lock.acquire(true).is_err();
-            let _ = tx.send((missed, start.elapsed()));
+            let before = bpftime_shm_lock_trylock_skips();
+            let busy = Some(-crate::sys::EBUSY as i32);
+            assert_eq!(lock.acquire().err(), busy);
+            assert_eq!(lock.acquire_with_retries(0).err(), busy);
+            assert_eq!(lock.acquire_with_retries(u8::MAX).err(), busy);
+            let _ = tx.send(bpftime_shm_lock_trylock_skips() - before);
         });
-        // Release even if a regression leaves the waiter blocked.
-        let result = rx.recv_timeout(Duration::from_secs(2));
+        let skips = rx.recv_timeout(Duration::from_millis(100));
         drop(held);
-        assert!(bpftime_shm_lock_trylock_skips() > before);
-        assert!(matches!(result, Ok((true, elapsed)) if elapsed >= Duration::from_millis(90)));
+        assert!(matches!(skips, Ok(3..)));
     });
-    assert!(lock.acquire(true).is_ok());
+    assert!(lock.acquire().is_ok());
+    assert!(lock.acquire_with_retries(1).is_ok());
     unsafe { lock.destroy() }
 }
 

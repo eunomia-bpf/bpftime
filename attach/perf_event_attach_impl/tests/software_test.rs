@@ -178,7 +178,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     unsafe {
         let perf = bpftime_perf_data(fd);
         let lock = &(*perf).write_lock;
-        let guard = lock.acquire(true).unwrap();
+        let guard = lock.acquire().unwrap();
         let before = bpftime_shm_lock_trylock_skips();
         *__errno_location() = 33;
         assert_eq!(write(fd, 0, 0), -16);
@@ -190,7 +190,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
         assert_eq!((*perf).lost_records, 0);
         Child::start(|| assert_eq!(write(fd, 2, 20), 0)).finish();
         drop(Child::stopped(|| {
-            let _guard = lock.acquire(true).unwrap();
+            let _guard = lock.acquire().unwrap();
             stop();
         }));
         assert_eq!(write(fd, 3, 30), 0);
@@ -200,7 +200,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
         assert_eq!(*head(p) - tail, 32 + 3 * 24);
         assert_eq!(*p.add(page() + tail as usize % 65536).cast::<u32>(), 2);
         assert_eq!(records(p, 65536), (vec![(1, 10), (2, 20), (3, 30)], 1));
-        let guard = lock.acquire(true).unwrap();
+        let guard = lock.acquire().unwrap();
         assert!(bpftime_ready(fd));
         assert_eq!((*perf).mapping.len, page() + 65536);
         assert_eq!(buffer(fd, 65536, 0), p);
@@ -242,7 +242,7 @@ fn helper_preserves_affinity_and_errno() {
         }
         assert_eq!(output(fd, 65535), u64::MAX);
         let lock = &(*bpftime_perf_data(pe)).write_lock;
-        let guard = lock.acquire(true).unwrap();
+        let guard = lock.acquire().unwrap();
         assert_eq!(output(fd, 1), u64::MAX);
         drop(guard);
         assert_eq!(output(fd, 4), 0);

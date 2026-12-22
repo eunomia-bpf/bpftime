@@ -278,7 +278,7 @@ impl View<'_, Map> {
                 .then(|| {
                     locks
                         .get(peer)
-                        .and_then(|l| l.take(false))
+                        .and_then(|l| l.take())
                         .ok_or(-crate::sys::EBUSY)
                 })
                 .transpose()?;
@@ -306,16 +306,10 @@ impl View<'_, Map> {
         log.store(0, Release);
         Ok(orphan)
     }
-    fn write(
-        &self,
-        locks: &Stripes,
-        b: usize,
-        blocking: bool,
-        f: impl FnOnce(&Bucket) -> i64,
-    ) -> i64 {
+    fn write(&self, locks: &Stripes, b: usize, f: impl FnOnce(&Bucket) -> i64) -> i64 {
         let lock = some_or_return!(locks.get(b % STRIPES), -EINVAL);
         let bucket = some_or_return!(self.buckets().get(b), -EINVAL);
-        let _guard = status!(lock.acquire_stripe(blocking, &bucket.del_gen));
+        let _guard = status!(lock.acquire_stripe(&bucket.del_gen));
         self.recover(locks, b).map_or_else(|err| err, |_| f(bucket))
     }
     fn visible(&self, i: u32, state: u32) -> bool {
@@ -440,7 +434,7 @@ pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data
 pub(crate) unsafe fn update(
     base: Data,
     locks: &Stripes,
-    blocking: bool,
+    sys: bool,
     key: Key,
     value: *const u8,
     flags: u64,
@@ -500,24 +494,24 @@ pub(crate) unsafe fn update(
     let mut retries = 3;
     loop {
         // Drop the insertion guard before selecting the LRU victim stripe.
-        let rc = this.write(locks, b, blocking, upsert);
+        let rc = this.write(locks, b, upsert);
         return_if!(rc != -E2BIG, rc);
         // A different stripe can be the first writer to need the orphan.
         // Never wait for an unrelated live owner.
         if locks.iter().enumerate().any(|(i, lock)| {
             this.journal(i).load(Acquire) != 0
                 && lock
-                    .take(false)
+                    .take()
                     .is_some_and(|_g| this.recover(locks, i) == Ok(true))
         }) {
             continue;
         }
         return_if!(this.lru == 0, rc);
-        if !blocking {
+        if !sys {
             return_if!(retries == 0, -ENOMEM);
             retries -= 1;
         }
-        let rc = replace(&this, locks, blocking, b, key, |i, tag| {
+        let rc = replace(&this, locks, b, key, |i, tag| {
             let staged = this.staged(i);
             atomic_store_bytes(staged, key.as_ptr(), key.len());
             store32(staged.add(this.val_offset - 8).cast(), tag);
@@ -526,19 +520,12 @@ pub(crate) unsafe fn update(
         return_if!(rc != -EAGAIN, rc);
     }
 }
-pub(crate) unsafe fn erase(
-    base: Data,
-    locks: &Stripes,
-    blocking: bool,
-    key: Key,
-    out: Data,
-    bytes: usize,
-) -> i64 {
+pub(crate) unsafe fn erase(base: Data, locks: &Stripes, key: Key, out: Data, bytes: usize) -> i64 {
     let this = some_or_return!(View::<Map>::new(base), -EINVAL);
     return_if!(key.is_null(), -ENOENT);
     let key = from_raw_parts(key, this.key_size as usize);
     let b = this.bucket_index(hash_bytes(key));
-    this.write(locks, b, blocking, |bucket| {
+    this.write(locks, b, |bucket| {
         let found = this.find(bucket, Relaxed, |i| this.matches(i, key));
         let (link, idx, slot) = some_or_return!(found, -ENOENT);
         let next = slot.next_idx.load(Relaxed);
@@ -570,7 +557,6 @@ impl View<'_, Map> {
 fn replace(
     this: &View<'_, Map>,
     locks: &Stripes,
-    blocking: bool,
     dest: usize,
     key: &[u8],
     stage: impl FnOnce(u32, u32),
@@ -594,7 +580,7 @@ fn replace(
         let bucket = some_or_return!(this.buckets().get(b), -EINVAL);
         let dst = some_or_return!(this.buckets().get(dest), -EINVAL);
         let (a, z) = (b % STRIPES, dest % STRIPES);
-        let acquire = |idx: usize| locks.get(idx).and_then(|l| l.acquire(blocking).ok());
+        let acquire = |idx: usize| locks.get(idx).and_then(|l| l.acquire().ok());
         let _first = some_or_return!(acquire(a.min(z)), -crate::sys::EBUSY);
         let _second = if a != z {
             Some(some_or_return!(acquire(a.max(z)), -crate::sys::EBUSY))

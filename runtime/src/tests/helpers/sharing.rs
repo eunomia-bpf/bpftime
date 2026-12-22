@@ -190,9 +190,7 @@ mod linux {
                             _exit(i32::from(inner < 0 || wait(inner) != 0));
                         }
                     }
-                    let Ok(guard) = lock.acquire(true) else {
-                        _exit(10)
-                    };
+                    let Ok(guard) = lock.acquire() else { _exit(10) };
                     region.inside.store(1, SeqCst);
                     if tx.write_all(b"r").is_err() {
                         _exit(11)
@@ -231,23 +229,21 @@ mod linux {
                     assert_eq!(wait(pid), 9);
                     assert!(preserves_errno(33, || bpftime_shm_lock_try_acquire(lock)));
                     lock.release();
+                } else if mode == "zombie" {
+                    // WEXITED | WNOWAIT: confirm death without reaping.
+                    let mut info = [0; 16];
+                    assert_eq!(waitid(1, pid, &mut info, 4 | 0x01000000), 0);
+                    assert_eq!(info[1] as u32, 2); // CLD_KILLED
+                    assert!(lock.try_lock_bounded(1).is_some());
+                    assert_eq!(wait(pid), 9);
                 } else {
-                    if mode == "zombie" {
-                        // WEXITED | WNOWAIT: confirm death before blocking, without reaping.
-                        let mut info = [0; 16];
-                        assert_eq!(waitid(1, pid, &mut info, 4 | 0x01000000), 0);
-                        assert_eq!(info[1] as u32, 2); // CLD_KILLED
+                    match lock.acquire() {
+                        Ok(_held) => assert_eq!(region.inside.load(SeqCst), 0),
+                        Err(rc) => assert_eq!(rc, -crate::sys::EBUSY as i32),
                     }
-                    let held = lock.acquire(true).unwrap();
-                    if mode == "namespace" {
-                        assert_eq!(region.inside.load(SeqCst), 0);
-                    }
-                    drop(held);
+                    assert_eq!(wait(pid), 0);
                 }
-                assert!(lock.acquire(true).is_ok());
-                if mode != "reaped" {
-                    assert_eq!(wait(pid), if mode == "zombie" { 9 } else { 0 });
-                }
+                assert!(lock.acquire().is_ok());
                 lock.destroy();
             }
             assert_eq!(munmap(p, size), 0);

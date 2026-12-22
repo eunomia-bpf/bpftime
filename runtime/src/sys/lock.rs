@@ -20,40 +20,12 @@ extern "C" {
     fn pthread_mutexattr_destroy(a: *mut u64) -> i32;
     fn pthread_mutex_init(m: *mut Mutex, a: *const u64) -> i32;
     fn pthread_mutex_destroy(m: *mut Mutex) -> i32;
-    #[cfg(target_os = "linux")]
-    fn pthread_mutex_timedlock(m: *mut Mutex, deadline: *const [u64; 2]) -> i32;
-    #[cfg(target_os = "macos")]
-    fn sched_yield() -> i32;
     fn pthread_mutex_trylock(m: *mut Mutex) -> i32;
     fn pthread_mutex_unlock(m: *mut Mutex) -> i32;
     #[cfg(target_os = "linux")]
     fn pthread_mutexattr_setrobust(a: *mut u64, robust: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn pthread_mutex_consistent(m: *mut Mutex) -> i32;
-}
-
-// LP64 timespec. pthread_mutex_timedlock takes an absolute CLOCK_REALTIME
-// deadline. Darwin has only trylock, so measure elapsed monotonic time.
-unsafe fn timed_lock(m: *mut Mutex) -> i32 {
-    use crate::ffi::bpftime_rs_clock as clock;
-    const WAIT_NS: u64 = 100_000_000;
-    #[cfg(target_os = "linux")]
-    {
-        const CLOCK_REALTIME: i32 = 0;
-        let end = clock(CLOCK_REALTIME).wrapping_add(WAIT_NS);
-        pthread_mutex_timedlock(m, &[end / 1_000_000_000, end % 1_000_000_000])
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use crate::prog::helpers::algorithms::MONOTONIC;
-        let start = clock(MONOTONIC);
-        while start != 0 && clock(MONOTONIC).wrapping_sub(start) < WAIT_NS {
-            sched_yield();
-            let rc = pthread_mutex_trylock(m);
-            return_if!(rc != super::EBUSY as i32, rc);
-        }
-        super::EBUSY as i32
-    }
 }
 
 impl RawLock {
@@ -85,16 +57,10 @@ impl RawLock {
             self.state.store(0, Release);
         }
     }
-    pub fn take(&self, blocking: bool) -> Option<ShmLockGuard<'_>> {
+    pub fn take(&self) -> Option<ShmLockGuard<'_>> {
         return_if!(!self.ready(), None);
         let m = self.mutex.get();
-        // Only a contended control-plane call needs to read the clock.
-        let rc = unsafe {
-            match pthread_mutex_trylock(m) {
-                rc if blocking && rc == super::EBUSY as i32 => timed_lock(m),
-                rc => rc,
-            }
-        };
+        let rc = unsafe { pthread_mutex_trylock(m) };
         #[cfg(target_os = "linux")]
         if rc == 130 {
             // EOWNERDEAD transfers ownership. Drop the guard if recovery fails.
