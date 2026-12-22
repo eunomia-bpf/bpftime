@@ -121,7 +121,7 @@ jobs:
       - name: Install lcov (Fedora)
         if: ${{matrix.container.name =='fedora'}}
         run: |
-          dnf install -y lcov tree openssl-devel curl
+          dnf install -y lcov tree openssl-devel curl xz
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and install runtime
         env:
