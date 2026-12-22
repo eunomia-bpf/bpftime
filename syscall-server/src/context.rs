@@ -158,12 +158,12 @@ pub(super) unsafe fn configure() {
 static STARTER: AtomicPtr<HelperTls> = AtomicPtr::new(null_mut());
 fn starting() -> bool {
     let owner = STARTER.load(Acquire);
-    !owner.is_null() && owner == unsafe { helper_tls() }
+    !owner.is_null() && owner == helper_tls()
 }
 pub(super) struct Starting;
 impl Starting {
     pub(super) fn enter() -> Self {
-        STARTER.store(unsafe { helper_tls() }, Release);
+        STARTER.store(helper_tls(), Release);
         Self
     }
 }

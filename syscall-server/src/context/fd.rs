@@ -100,7 +100,7 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
 }
 fn release_inner(fd: i32) {
     let Some(attr) = outer(fd) else { return };
-    if unsafe { bpftime_map_refs(fd) } != 1 {
+    if bpftime_map_refs(fd) != 1 {
         return;
     }
     let mut stack = [0u8; 512];
