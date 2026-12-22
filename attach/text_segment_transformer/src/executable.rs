@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: MIT
-fn mapping(line: &[u8]) -> Option<(usize, usize, i32, &[u8])> {
+#![forbid(unsafe_code)]
+use core::ops::Range;
+
+fn mapping(line: &[u8]) -> Option<(Range<usize>, i32, &[u8])> {
     let mut fields = line.splitn(6, |&b| b == b' ');
     let mut range = fields.next()?.split(|&b| b == b'-');
     let mut hex = || usize::from_str_radix(core::str::from_utf8(range.next()?).ok()?, 16).ok();
-    let (lo, hi) = (hex()?, hex()?);
+    let range = hex()?..hex()?;
     let [r, w, b'x', _] = *fields.next()? else {
         return None;
     };
     let path = fields.nth(3)?.trim_ascii_start();
-    if lo == 0 || hi <= lo || matches!(path, b"" | b"[stack]" | b"[vsyscall]") {
+    if range.start == 0 || range.is_empty() || matches!(path, b"" | b"[stack]" | b"[vsyscall]") {
         return None;
     }
-    Some((
-        lo,
-        hi,
-        4 | i32::from(r == b'r') | (i32::from(w == b'w') << 1),
-        path,
-    ))
+    let perm = 4 | i32::from(r == b'r') | (i32::from(w == b'w') << 1);
+    Some((range, perm, path))
 }
 
 pub fn mappings<'a>(
     excluded: &'a [u8],
-    mut visit: impl FnMut(usize, usize, i32) + 'a,
+    mut visit: impl FnMut(Range<usize>, i32) + 'a,
 ) -> impl FnMut(&mut [u8]) -> bool + 'a {
     // Only the first window contains the header. Compare the pathname
     // incrementally so even a very long excluded path needs no allocation.
@@ -34,15 +33,15 @@ pub fn mappings<'a>(
         if continuation {
             rest = rest.and_then(|path| path.strip_prefix(bytes));
         } else {
-            pending = mapping(bytes).map(|(lo, hi, perm, path)| {
+            pending = mapping(bytes).map(|(range, perm, path)| {
                 rest = excluded.strip_prefix(path);
-                (lo, hi, perm)
+                (range, perm)
             });
         }
         continuation = line.is_none();
         if !continuation && !matches!(rest, Some([])) {
-            if let Some((lo, hi, perm)) = pending.take() {
-                visit(lo, hi, perm);
+            if let Some((range, perm)) = pending.take() {
+                visit(range, perm);
             }
         }
         false
@@ -60,11 +59,11 @@ fn executable_mapping_across_windows() {
     input[8192..8192 + fake.len()].copy_from_slice(fake);
     input[9751] = b'\n';
     input[9752..].copy_from_slice(NEXT);
-    let expected = [(0x1000, 0x2000, 5), (0x5000, 0x6000, 4)];
+    let expected = [(0x1000..0x2000, 5), (0x5000..0x6000, 4)];
     let path = &input[first.len() - 1..9751];
     for (excluded, records) in [(&b"/other"[..], &expected[..]), (path, &expected[1..])] {
         let mut remaining = &input[..];
-        let mut expected = records.iter().copied();
+        let mut expected = records.iter().cloned();
         bpftime_attach_common::lines::<8192>(
             |buf| {
                 let n = buf.len().min(remaining.len()).min(317);
@@ -72,8 +71,8 @@ fn executable_mapping_across_windows() {
                 remaining = &remaining[n..];
                 n
             },
-            mappings(excluded, |lo, hi, perm| {
-                assert_eq!(expected.next(), Some((lo, hi, perm)))
+            mappings(excluded, |range, perm| {
+                assert_eq!(expected.next(), Some((range, perm)))
             }),
         );
         assert_eq!(expected.next(), None);

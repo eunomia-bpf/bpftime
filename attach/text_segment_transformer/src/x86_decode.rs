@@ -2,8 +2,8 @@
 //! Allocation-free x86-64 scan. Length and safety are independent: knowing
 //! where an instruction ends does not imply it preserves the syscall number.
 
+#![forbid(unsafe_code)]
 use crate::trampoline::COUNT;
-use core::slice;
 
 pub(super) const SLOT: usize = 16;
 
@@ -23,20 +23,17 @@ fn modrm_end(code: &[u8], mut i: usize) -> Option<usize> {
     if m >= 0xc0 {
         return Some(i);
     }
-    let base = if m & 7 == 4 {
+    let mut base = m & 7;
+    if base == 4 {
+        base = code.get(i)? & 7;
         i += 1;
-        code.get(i - 1)? & 7
-    } else {
-        m & 7
+    }
+    let disp = match (m >> 6, base) {
+        (0, 5) | (2, _) => 4,
+        (1, _) => 1,
+        _ => 0,
     };
-    Some(
-        i + match m >> 6 {
-            0 if base == 5 => 4,
-            1 => 1,
-            2 => 4,
-            _ => 0,
-        },
-    )
+    Some(i + disp)
 }
 
 fn decode(code: &[u8]) -> Option<(usize, Effect)> {
@@ -115,19 +112,8 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
                 effect = Syscall;
                 (false, 0)
             }
-            0x04..=0x0c
-            | 0x0e
-            | 0x25
-            | 0x27
-            | 0x30..=0x37
-            | 0x39
-            | 0x3b..=0x3f
-            | 0x77
-            | 0x7a
-            | 0x7b
-            | 0xa0..=0xa2
-            | 0xa8..=0xaa
-            | 0xc8..=0xcf => (false, 0),
+            0x04..=0x0c | 0x0e | 0x25 | 0x27 | 0x30..=0x37 | 0x39 | 0x3b..=0x3f => (false, 0),
+            0x77 | 0x7a | 0x7b | 0xa0..=0xa2 | 0xa8..=0xaa | 0xc8..=0xcf => (false, 0),
             0x20..=0x23 => (false, 1), // CR/DR moves ignore the ModRM mode bits
             0x80..=0x8f => (false, 4),
             0x0f | 0x70..=0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4..=0xc6 => (true, 1),
@@ -179,45 +165,40 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     (len <= code.len()).then_some((len, if rex2 { Invalidate } else { effect }))
 }
 
-// The caller makes the mapping writable and excludes the trampoline itself.
-pub(super) unsafe fn rewrite(mut pc: *mut u8, mut len: usize, base: usize, skip: *const u8) {
+// Offsets are relative to this window. End the read borrow before either store.
+type Patch = (usize, Option<(usize, u32)>);
+pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Patch> {
     let mut candidate = None;
-    while len != 0 {
-        let (size, effect) = match decode(slice::from_raw_parts(pc, len)) {
+    let mut rest = code;
+    while !rest.is_empty() {
+        let (size, effect) = match decode(rest) {
             Some(ins) => ins,
-            // A full window cannot be a truncated instruction. Resync
-            // without carrying a stale candidate into the next stub.
-            None if len >= 15 => (1, Invalidate),
-            None => break, // truncated tail
+            // Resynchronize on an overlong encoding, never on a truncated tail.
+            None if rest.len() >= 15 => (1, Invalidate),
+            None => break,
         };
-        let start = pc;
-        pc = pc.add(size);
-        len -= size;
+        let (ins, tail) = rest.split_at(size);
+        rest = tail;
         match effect {
             Syscall => {
                 let target = candidate.take();
-                if start.cast_const() == skip {
-                    continue;
+                if ins.as_ptr() != skip && (base == 0 || target.is_some()) {
+                    return Some((code.len() - rest.len() - size, target));
                 }
-                if base != 0 {
-                    let Some((imm, slot)) = target else { continue };
-                    core::ptr::write_unaligned(imm, slot);
-                }
-                start.cast::<u16>().write_unaligned(0xd0ff); // call *%rax
             }
             MovImm32 if base != 0 => {
-                let imm = pc.sub(4).cast::<u32>();
-                let n = imm.read_unaligned() as usize;
-                candidate = if n < COUNT {
-                    u32::try_from(base + n * SLOT).ok().map(|slot| (imm, slot))
-                } else {
-                    None
-                };
+                let n = u32::from_le_bytes(*ins.last_chunk()?) as usize;
+                let imm = code.len() - rest.len() - 4;
+                candidate = (n < COUNT)
+                    .then(|| base + n * SLOT)
+                    .and_then(|addr| u32::try_from(addr).ok())
+                    .map(|slot| (imm, slot));
             }
             Preserve => {}
             _ => candidate = None,
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -225,20 +206,18 @@ mod tests {
     use super::*;
 
     const STUB: [u8; 7] = [0xb8, 39, 0, 0, 0, 0x0f, 5];
-    const PATCHED: [u8; 7] = [0xb8, 0x70, 2, 1, 0, 0xff, 0xd0];
-
-    fn scan(bytes: &mut [u8]) {
-        unsafe { rewrite(bytes.as_mut_ptr(), bytes.len(), 0x10000, core::ptr::null()) }
+    fn scan(bytes: &[u8]) -> Option<Patch> {
+        next_patch(bytes, 0x10000, core::ptr::null())
     }
 
     #[test]
     fn keeps_argument_moves_but_rejects_accumulator_accesses() {
-        let mut stub = [
+        let stub = [
             0x48, 0xc7, 0xc0, 39, 0, 0, 0, 0x49, 0x89, 0xca, 0x90, 0x0f, 5,
         ];
-        scan(&mut stub);
-        assert_eq!(&stub[3..7], &PATCHED[1..5]);
-        assert_eq!(&stub[11..], &PATCHED[5..]);
+        assert_eq!(scan(&stub), Some((11, Some((3, 0x10270)))));
+        assert_eq!(next_patch(&stub, 0, core::ptr::null()), Some((11, None)));
+        assert_eq!(next_patch(&stub, 0x10000, stub[11..].as_ptr()), None);
         for &op in &[
             &[0x49, 0x90][..],
             &[0x41, 0x90],
@@ -262,21 +241,17 @@ mod tests {
             &[0x0f, 0x94, 0xc4],
             &[0xc4, 0xe2, 0xf8, 0xf5, 0xcb],
         ] {
-            let mut bytes = [&STUB[..5], op, &STUB[5..]].concat();
-            let before = bytes.clone();
-            scan(&mut bytes);
-            assert_eq!(bytes, before, "{op:02x?}");
+            let bytes = [&STUB[..5], op, &STUB[5..]].concat();
+            assert_eq!(scan(&bytes), None, "{op:02x?}");
         }
     }
 
     #[test]
     fn resynchronizes_after_overlong_prefixes_but_ignores_a_truncated_operand() {
-        let mut bytes = [&[0x66; 16][..], &[0x90], &STUB].concat();
-        scan(&mut bytes);
-        assert_eq!(&bytes[17..], &PATCHED);
-        let mut tail = [0xb8, 0x0f, 5];
-        unsafe { rewrite(tail.as_mut_ptr(), tail.len(), 0, core::ptr::null()) }
-        assert_eq!(tail, [0xb8, 0x0f, 5]);
+        let bytes = [&[0x66; 16][..], &[0x90], &STUB].concat();
+        assert_eq!(scan(&bytes), Some((22, Some((18, 0x10270)))));
+        let tail = [0xb8, 0x0f, 5];
+        assert_eq!(next_patch(&tail, 0, core::ptr::null()), None);
     }
 
     #[test]
@@ -300,11 +275,12 @@ mod tests {
             &[0x60],
         ] {
             assert_eq!(decode(op), Some((op.len(), Invalidate)), "{op:02x?}");
-            let mut bytes = [op, &STUB].concat();
-            scan(&mut bytes);
-            assert_eq!(bytes, [op, &PATCHED].concat());
-            unsafe { rewrite(bytes.as_mut_ptr(), op.len(), 0, core::ptr::null()) }
-            assert_eq!(&bytes[..op.len()], op);
+            let n = op.len();
+            assert_eq!(
+                scan(&[op, &STUB].concat()),
+                Some((n + 5, Some((n + 1, 0x10270))))
+            );
+            assert_eq!(next_patch(op, 0, core::ptr::null()), None);
         }
     }
 }
