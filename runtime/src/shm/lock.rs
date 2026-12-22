@@ -16,9 +16,7 @@ impl ShmLock {
         blocking: bool,
         generation: &AtomicU32,
     ) -> Result<ShmLockGuard<'_>, i32> {
-        if blocking {
-            return self.acquire(true);
-        }
+        return_if!(blocking, self.acquire(true));
         for _ in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
             let before = generation.load(Relaxed);
             for i in 0..NONBLOCKING_TRYLOCK_ATTEMPTS {
@@ -63,20 +61,13 @@ impl ShmLock {
         }
     }
     pub fn with_lock(&self, should_lock: bool, blocking: bool, f: impl FnOnce() -> i64) -> i64 {
-        if !should_lock {
-            return f();
-        }
-        match self.acquire(blocking) {
-            Ok(_guard) => f(),
-            Err(rc) => rc.into(),
-        }
+        return_if!(!should_lock, f());
+        self.acquire(blocking).map_or_else(i64::from, |_guard| f())
     }
 }
 // Prefer the current CPU, then wrap once. Charge only a fully missed scan.
 pub fn try_lease_slot(slots: &[ShmLock], preferred: i32) -> i32 {
-    let Some(start) = (preferred.max(0) as usize).checked_rem(slots.len()) else {
-        return -1;
-    };
+    let start = some_or_return!((preferred.max(0) as usize).checked_rem(slots.len()), -1);
     for i in (start..slots.len()).chain(0..start) {
         if let Some(g) = slots.get(i).and_then(|m| m.take(false)) {
             core::mem::forget(g);

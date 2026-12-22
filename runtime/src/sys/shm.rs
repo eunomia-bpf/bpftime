@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
+#[cfg(target_os = "linux")]
+use super::{helpers::X86, raw};
 #[cfg(target_os = "macos")]
 extern "C" {
     fn ftruncate(fd: i32, len: i64) -> i32;
@@ -13,12 +15,15 @@ extern "C" {
 // The supported Linux and Darwin ABIs are all LP64.
 unsafe fn mapping_size(fd: i32) -> Option<usize> {
     let mut stat = [0i64; 18];
-    let size = if cfg!(target_os = "macos") { 12 } else { 6 };
-    if fstat(fd, stat.as_mut_ptr()) == 0 {
-        usize::try_from(stat[size]).ok()
-    } else {
-        None
-    }
+    #[cfg(target_os = "macos")]
+    let (rc, size) = (fstat(fd, stat.as_mut_ptr()), 12);
+    #[cfg(target_os = "linux")]
+    let (rc, size) = {
+        let args = [fd as usize, stat.as_mut_ptr() as usize, 0, 0, 0, 0];
+        (raw(if X86 { 5 } else { 80 }, args), 6) // fstat
+    };
+    return_if!(rc != 0, None);
+    usize::try_from(stat[size]).ok()
 }
 
 /// Consume fd, including on failure. A name can become visible before
@@ -36,12 +41,13 @@ pub unsafe fn map(fd: i32, create: usize, min: usize, prot: i32) -> Result<(*mut
             #[cfg(target_os = "macos")]
             let p = mmap(core::ptr::null_mut(), bytes, prot, 1, fd, 0);
             #[cfg(target_os = "linux")]
-            let p = shared(fd, bytes, prot);
-            if p.is_null() || p as usize >= (-4095isize) as usize {
-                Err(-1)
-            } else {
-                Ok((p, bytes))
-            }
+            let p = {
+                let args = [0, bytes, prot as usize, 1, fd as usize, 0]; // MAP_SHARED
+                raw(if X86 { 9 } else { 222 }, args) as *mut u8
+            };
+            (!p.is_null() && (p as usize) < (-4095isize) as usize)
+                .then_some((p, bytes))
+                .ok_or(-1)
         }
     };
     close(fd);
@@ -91,13 +97,11 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
 }
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::raw;
+    use super::super::helpers::at;
+    use super::{raw, X86};
     use core::ffi::CStr;
-    const X86: bool = cfg!(target_arch = "x86_64");
     pub fn open(path: &CStr, flags: usize, mode: usize) -> isize {
-        unsafe {
-            super::super::helpers::at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode)
-        }
+        unsafe { at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode) }
     }
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
         // O_NOFOLLOW matches shm_open. open() always supplies O_CLOEXEC.
@@ -110,21 +114,13 @@ mod linux {
         open(path, flags | nofollow, 0o600) as i32
     }
     pub fn unlink(path: &CStr) -> i32 {
-        unsafe { super::super::helpers::at(if X86 { 263 } else { 35 }, path, 0, 0) as i32 }
+        unsafe { at(if X86 { 263 } else { 35 }, path, 0, 0) as i32 }
     }
     // Raw calls return negative errors without changing the host TLS,
     // including when mapping a short or unavailable segment at startup.
     pub unsafe fn ftruncate(fd: i32, len: i64) -> isize {
         let nr = if X86 { 77 } else { 46 };
         raw(nr, [fd as usize, len as usize, 0, 0, 0, 0])
-    }
-    pub unsafe fn fstat(fd: i32, stat: *mut i64) -> isize {
-        let nr = if X86 { 5 } else { 80 };
-        raw(nr, [fd as usize, stat as usize, 0, 0, 0, 0])
-    }
-    pub unsafe fn shared(fd: i32, len: usize, prot: i32) -> *mut u8 {
-        let args = [0, len, prot as usize, 1, fd as usize, 0]; // MAP_SHARED
-        raw(if X86 { 9 } else { 222 }, args) as *mut u8
     }
     pub unsafe fn munmap(p: *mut u8, len: usize) {
         raw(if X86 { 11 } else { 215 }, [p as usize, len, 0, 0, 0, 0]);
@@ -138,34 +134,30 @@ mod linux {
         unsafe { raw(if X86 { 62 } else { 129 }, [pid as usize, 0, 0, 0, 0, 0]) == -3 }
     }
     pub fn lock(path: &[u8; 256], reader: bool) -> i32 {
+        let Ok(path) = CStr::from_bytes_until_nul(path) else {
+            return -1;
+        };
+        let fd = open(path, 0o102, 0o666);
+        return_if!(fd < 0, -1);
+        // Readers never wait behind a server (LOCK_SH | LOCK_NB).
+        let op = if reader { 1 | 4 } else { 2 };
         unsafe {
-            let Ok(path) = CStr::from_bytes_until_nul(path) else {
-                return -1;
-            };
-            let fd = open(path, 0o102, 0o666);
-            return_if!(fd < 0, -1);
             raw(if X86 { 91 } else { 52 }, [fd as usize, 0o666, 0, 0, 0, 0]);
-            // Readers never wait behind a server (LOCK_SH | LOCK_NB).
-            let op = if reader { 1 | 4 } else { 2 };
             loop {
                 match raw(FLOCK, [fd as usize, op, 0, 0, 0, 0]) {
                     0 => return fd as i32,
                     -4 if !reader => continue,
-                    _ => {
-                        unlock(fd as i32);
-                        return -1;
-                    }
+                    _ => break,
                 }
             }
         }
+        unlock(fd as i32);
+        -1
     }
     pub fn unlock(fd: i32) {
-        if fd >= 0 {
-            unsafe {
-                raw(FLOCK, [fd as usize, 8, 0, 0, 0, 0]);
-                close(fd);
-            }
-        }
+        return_if!(fd < 0);
+        unsafe { raw(FLOCK, [fd as usize, 8, 0, 0, 0, 0]) };
+        close(fd);
     }
 }
 #[cfg(target_os = "linux")]

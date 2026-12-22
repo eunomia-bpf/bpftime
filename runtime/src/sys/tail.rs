@@ -53,11 +53,11 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let (base, len, link) = super::platform::tls().entry.get();
     let n = algorithms::tail_context(ctx, base, len, user);
     let mut scratch = [0u8; 64];
-    let (next, len) = if n <= 64 {
+    let (next, len) = if n <= scratch.len() {
         if n > 0 {
             copy_nonoverlapping(ctx as *const u8, scratch.as_mut_ptr(), n)
         }
-        (scratch.as_mut_ptr().cast(), 64)
+        (scratch.as_mut_ptr().cast(), scratch.len())
     } else {
         (ctx as Ptr, n)
     };
@@ -106,15 +106,13 @@ pub unsafe fn offload(
             || (ctx.is_null() && n != 0),
         false
     );
-    if let Some(idx) = index {
-        return_if!(!trigger((*p).name, idx), false);
-    }
+    return_if!(index.is_some_and(|idx| !trigger((*p).name, idx)), false);
     let ring = some_or_return!(bpftime_async_ring().as_ref(), false);
     (*t).pushing = true;
     let i = claim_or_get_async_slot();
     let slot = bpftime_async_slot(i);
     let ok = !slot.is_null() && (*slot).frame.ready.load(Acquire) == 0;
-    if ok {
+    let count = if ok {
         let s = &raw mut (*slot).frame;
         if n != 0 {
             copy_nonoverlapping(ctx.cast::<u8>(), (&raw mut (*s).ctx_buf).cast(), n)
@@ -138,11 +136,8 @@ pub unsafe fn offload(
         #[cfg(target_os = "linux")]
         if flags & 8 != 0 && ring.max_stack_bytes != 0 {
             let stack = bpftime_async_stack(i);
-            let off = if cfg!(target_arch = "x86_64") {
-                19 * 8
-            } else {
-                31 * 8
-            };
+            let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
+            let off = sp_index * 8;
             if n >= off + 8 {
                 let sp = ctx.byte_add(off).cast::<usize>().read_unaligned();
                 (*s).stack_rsp = sp;
@@ -164,8 +159,6 @@ pub unsafe fn offload(
         if (*p).ticket != fd_ticket((*p).fd) {
             (*s).ready.store(0, Release);
         }
-    }
-    let count = if ok {
         &ring.enqueued
     } else {
         &ring.sync_fallbacks

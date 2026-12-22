@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 use super::{platform, task::Callbacks};
+pub(crate) use crate::ffi::callback_active as active;
+#[cfg(target_os = "linux")]
+use crate::ffi::local_pid;
 use crate::ffi::{HelperTls, LeaseFrame};
+use crate::prog::helpers::algorithms::{nanos, EFAULT};
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize};
@@ -79,11 +83,8 @@ core::arch::global_asm!(
 pub unsafe fn tls() -> *mut HelperTls {
     &raw mut (*local()).helper
 }
-pub unsafe fn active() -> bool {
-    crate::ffi::callback_active()
-}
 #[cfg(target_os = "linux")]
-const X86: bool = cfg!(target_arch = "x86_64");
+pub(super) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(target_os = "linux")]
 pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
     let dir = (-100isize) as usize;
@@ -144,12 +145,9 @@ pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write
 }
 #[inline(always)]
 pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: bool) -> i64 {
-    return_if!(
-        dst == 0 || src == 0 || (write && pid != 0),
-        -crate::prog::helpers::algorithms::EFAULT
-    );
+    return_if!(dst == 0 || src == 0 || (write && pid != 0), -EFAULT);
     #[cfg(target_os = "macos")]
-    {
+    let ok = {
         extern "C" {
             static mach_task_self_: u32;
             fn mach_vm_read_overwrite(
@@ -161,27 +159,16 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
             ) -> i32;
         }
         let mut copied = 0;
-        return_if!(
-            mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) == 0
-                && copied == size,
-            0
-        );
-        -crate::prog::helpers::algorithms::EFAULT
-    }
+        mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) == 0 && copied == size
+    };
     #[cfg(target_os = "linux")]
-    {
-        let pid = if pid == 0 {
-            crate::ffi::local_pid()
-        } else {
-            pid
-        };
+    let ok = {
+        let pid = if pid == 0 { local_pid() } else { pid };
         let (local, remote) = if write { (src, dst) } else { (dst, src) };
-        return_if!(
-            transfer(pid, &[[local, size]], [remote, size], write) == size,
-            0
-        );
-        -crate::prog::helpers::algorithms::EFAULT
-    }
+        transfer(pid, &[[local, size]], [remote, size], write) == size
+    };
+    return_if!(ok, 0);
+    -EFAULT
 }
 
 // Linux vDSO functions return negative errors directly. Resolve them once
@@ -193,7 +180,7 @@ mod vdso {
     pub(super) static CLOCK: AtomicUsize = AtomicUsize::new(0);
     pub(super) static CPU: AtomicUsize = AtomicUsize::new(0);
 
-    pub(super) unsafe fn init() {
+    pub(crate) unsafe fn init() {
         extern "C" {
             fn getauxval(key: usize) -> usize;
         }
@@ -243,16 +230,14 @@ mod vdso {
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe fn init_vdso() {
-    vdso::init()
-}
+pub(crate) use vdso::init as init_vdso;
 
 #[cfg(target_os = "linux")]
 pub fn cpu(cpu: Option<&mut u32>, node: Option<&mut u32>) -> bool {
     let cpu = cpu.map_or(core::ptr::null_mut(), core::ptr::from_mut);
     let node = node.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    let addr = vdso::CPU.load(core::sync::atomic::Ordering::Relaxed);
     unsafe {
-        let addr = vdso::CPU.load(core::sync::atomic::Ordering::Relaxed);
         if addr == 0 {
             return super::raw(
                 if X86 { 309 } else { 168 },
@@ -286,5 +271,5 @@ pub fn clock(id: i32) -> Option<u64> {
         }
         clock_gettime(id, &mut ts)
     };
-    (rc == 0).then(|| crate::prog::helpers::algorithms::nanos(ts))
+    (rc == 0).then(|| nanos(ts))
 }
