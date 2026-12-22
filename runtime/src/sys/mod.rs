@@ -96,6 +96,12 @@ impl<T> View<'_, T> {
     pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
         Some(Self(ptr::NonNull::new(base.cast())?, PhantomData))
     }
+    /// # Safety
+    /// The layout must reserve len aligned, initialized U elements here
+    /// with shared access valid for the lifetime of this borrow.
+    pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> &[U] {
+        core::slice::from_raw_parts(self.offset(offset).cast(), len)
+    }
     pub(crate) fn offset(&self, bytes: usize) -> *mut u8 {
         self.0.as_ptr().wrapping_byte_add(bytes).cast()
     }

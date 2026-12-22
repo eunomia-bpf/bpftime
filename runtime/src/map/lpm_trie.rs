@@ -135,13 +135,10 @@ impl View<'_, Header> {
     unsafe fn hdr(&self, idx: u32) -> &NodeHdr {
         &*self.node_base(idx).cast()
     }
-    /// FIFO slot for a monotonic counter; zero pool size has a safe fallback.
-    unsafe fn ring_slot(&self, position: u64) -> &AtomicU32 {
-        let index = position.checked_rem(self.pool_size as u64).unwrap_or(0);
-        &*self
-            .offset(self.ring_off)
-            .cast::<AtomicU32>()
-            .add(index as usize)
+    fn ring_slot(&self, position: u64) -> Option<&AtomicU32> {
+        // SAFETY: layout reserves one aligned FIFO entry per pool node.
+        let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize) };
+        ring.get(position.checked_rem(self.pool_size as u64)? as usize)
     }
     /// Big-endian bit `index`; out-of-range reads report zero like C++.
     unsafe fn bit(&self, data: *const u8, index: usize) -> usize {
@@ -157,7 +154,8 @@ impl View<'_, Header> {
 
     /// Fresh nodes first, then the FIFO ring. Under the writer lock, one
     /// counter moves per step; a dead writer leaks at most its handed node.
-    unsafe fn alloc(&self) -> u32 {
+    #[forbid(unsafe_code)]
+    fn alloc(&self) -> u32 {
         let fresh = self.fresh.load(Relaxed);
         if fresh < self.pool_size {
             self.fresh.store(fresh + 1, Relaxed);
@@ -165,17 +163,20 @@ impl View<'_, Header> {
         }
         let head = self.ring_head.load(Relaxed);
         return_if!(head == self.ring_tail.load(Relaxed), NIL);
-        let idx = self.ring_slot(head).load(Relaxed);
+        let idx = some_or_return!(self.ring_slot(head), NIL).load(Relaxed);
         self.ring_head.store(head + 1, Relaxed);
         // Move head before rewriting; readers checking it discard this walk.
         fence(Release);
         idx
     }
     /// Queue an already-unlinked node in the FIFO ring.
-    unsafe fn free(&self, idx: u32) {
+    #[forbid(unsafe_code)]
+    fn free(&self, idx: u32) {
         let tail = self.ring_tail.load(Relaxed);
-        self.ring_slot(tail).store(idx, Relaxed);
-        self.ring_tail.store(tail + 1, Release);
+        if let Some(slot) = self.ring_slot(tail) {
+            slot.store(idx, Relaxed);
+            self.ring_tail.store(tail + 1, Release);
+        }
     }
     /// Build an unpublished node; null `value` creates a `FLAG_IM` node.
     unsafe fn new_node(&self, key: Key, prefixlen: u32, value: *const u8) -> u32 {
