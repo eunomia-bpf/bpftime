@@ -282,7 +282,7 @@ pub(super) fn setup_from_env(standalone: bool) -> i32 {
                 .unwrap_or_default()
                 .as_bytes(),
         );
-        let level = bpftime_log_level(target == b"console");
+        let level = log_level(target == b"console");
         setup(target, level, standalone);
         level
     })

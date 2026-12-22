@@ -493,7 +493,7 @@ fixture!(in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
     for fd in 1..=6 {
         assert_eq!(value(fd), 99 + fd as u64)
     }
-    assert_eq!(bpftime_maps_dup(1, 7), 7);
+    assert_eq!(maps_dup(1, 7), 7);
     let first = bpftime_map_storage(1);
     assert_eq!(first, bpftime_map_storage(7));
     bpftime_close(1);
@@ -614,13 +614,16 @@ fixture!(in_shm, retained_array_survives_fd_reuse, || unsafe {
 
 fixture!(in_shm, lru_writers_bypass_the_global_lock, || unsafe {
     create(FD, attr(LRU_HASH, 4, 8, 16));
-    let lock = bpftime_map_lock(FD, 15);
-    assert!(!lock.is_null() && bpftime_shm_lock_acquire(lock, true) == 0);
+    let Some(lock) = bpftime_map_lock(FD, 15).as_ref() else {
+        panic!("missing map lock")
+    };
+    let Ok(_guard) = lock.acquire(true) else {
+        panic!("map lock busy")
+    };
     let skips = bpftime_shm_lock_trylock_skips();
     parallel(2, |key| assert_eq!(put(FD, &key, &42u64, ANY, false), 0));
     assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
     assert_eq!(put(FD, &9, &42u64, ANY, true), 0);
-    bpftime_shm_lock_release(lock);
 });
 
 fixture!(
@@ -632,7 +635,7 @@ fixture!(
             fn munmap(p: *mut u8, len: usize) -> i32;
         }
         create(6, attr(QUEUE, 0, 8, 64));
-        assert_eq!(bpftime_maps_dup(6, 7), 7);
+        assert_eq!(maps_dup(6, 7), 7);
         assert_eq!(bpftime_map_lock(6, 0), bpftime_map_lock(7, 0));
         let push = |fd, mut v: u64| bpftime_map_apply(fd, 5, null(), out(&mut v), EXIST, true);
         let pop = |fd, v: &mut u64| bpftime_map_apply(fd, 7, null(), out(v), 0, true);
@@ -674,7 +677,7 @@ fixture!(
 fn handler_bounds() {
     in_segment(&[("BPFTIME_MAX_FD_COUNT", "128")], || unsafe {
         assert_eq!(bpftime_capacity(), 128);
-        let probe = |fd| bpftime_kprobe_create(fd, c"test".as_ptr(), 0, false, 0);
+        let probe = |fd| probe_event(fd, 0, c"test".as_ptr(), 0, 8, 0);
         assert_eq!(probe(0), 0);
         for fd in [128, 129] {
             assert_eq!(probe(fd), -ENOSPC as i32);
@@ -780,7 +783,7 @@ fixture!(
             let collision = || bpftime_maps_create(fd, c"taken".as_ptr(), array);
             assert!(bpftime_handler(fd, 0).is_null());
             assert_eq!(collision(), -EEXIST as i32);
-            assert_eq!(bpftime_maps_dup(5, fd), -EEXIST as i32);
+            assert_eq!(maps_dup(5, fd), -EEXIST as i32);
             assert_eq!(bpftime_map_refs(5), 1);
             bpftime_close(fd);
             assert!(bpftime_handler(fd, 0).is_null());
@@ -836,7 +839,7 @@ fixture!(in_shm, handler_inputs_and_spill_reuse, || unsafe {
     );
     assert_eq!(probe(&limit, 0), -ENAMETOOLONG);
     assert!((10..=11).all(|fd| bpftime_handler(fd, 0).is_null()));
-    let kprobe = |s: &CStr| bpftime_kprobe_create(12, s.as_ptr(), 0, false, 0);
+    let kprobe = |s: &CStr| probe_event(12, 0, s.as_ptr(), 0, 8, 0);
     assert_eq!(kprobe(&limit), -ENAMETOOLONG);
     let long = name(1456);
     for _ in 0..2 {
@@ -954,7 +957,7 @@ unsafe fn with_cpu_probe(helper: Ptr, test: impl FnOnce(&(dyn Fn(i32) -> u64 + S
     p.count = code.len();
     let vm = (*bpftime_config()).vm_name.as_ptr();
     bpftime_rs_prog_init(&mut p, vm);
-    assert_eq!(bpftime_rs_register(&mut p, 500, p.name, helper), 0);
+    assert_eq!(register_helper(&mut p, 500, p.name, helper), 0);
     assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
     // The loaded program is shared until all scoped workers have joined.
     let prog = ptr(&p) as usize;

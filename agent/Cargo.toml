@@ -8,6 +8,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+bpftime-nv-attach-impl = { path = "../attach/nv_attach_impl", optional = true }
 bpftime_kernel_user_map = { path = "../attach/kernel_user_map_impl", optional = true }
 bpftime_trap = { path = "../attach/trap_uprobe_attach_impl", optional = true, features = ["bpftime_attach_base"] }
 bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
@@ -19,7 +20,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bpftime_i
 
 [features]
 default = ["bpftime_frida"]
-cuda = ["bpftime_kernel_user_map"]
+cuda = ["bpftime_kernel_user_map", "dep:bpftime-nv-attach-impl"]
 rocm = []
 preload = []
 uprobes = ["preload", "bpftime_frida"]

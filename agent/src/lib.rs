@@ -63,7 +63,7 @@ extern "C" fn bpftime_agent_exit() {
         if state() == IDLE || child(getpid()) {
             return;
         }
-        let clock = || bpftime_rs_clock(if cfg!(target_os = "macos") { 6 } else { 1 });
+        let clock = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
         let start = clock();
         if exit(pthread_self(), || {
             if start == 0 || clock().wrapping_sub(start) >= 1_000_000_000 {
@@ -142,13 +142,8 @@ unsafe fn initialize(ctx: Ptr) -> bool {
         return false;
     }
     #[cfg(feature = "cuda")]
-    {
-        extern "C" {
-            static bpftime_cuda_factory: unsafe extern "C" fn(Ptr) -> Ptr;
-        }
-        if bpftime_cuda_factory(ctx).is_null() {
-            return false;
-        }
+    if bpftime_nv_attach_impl::bpftime_cuda_factory(ctx).is_null() {
+        return false;
     }
     #[cfg(feature = "rocm")]
     {

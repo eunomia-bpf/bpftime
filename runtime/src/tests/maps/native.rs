@@ -107,7 +107,7 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
     p.name = c"scratch".as_ptr();
     let vm = (*bpftime_config()).vm_name.as_ptr();
     bpftime_rs_prog_init(&mut p, vm);
-    let mut register = |id| bpftime_rs_register(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
+    let mut register = |id| register_helper(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
     assert_eq!(register(1024), -EINVAL as i32);
     assert_eq!(register(502), 0);
     assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);

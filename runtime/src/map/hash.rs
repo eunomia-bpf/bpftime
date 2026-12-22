@@ -80,7 +80,7 @@ fn mix64(mut x: u64) -> u64 {
 }
 #[forbid(unsafe_code)]
 #[inline(always)]
-fn hash_bytes(len: usize, copy: impl Fn(usize, &mut [u8])) -> u64 {
+fn hash_with(len: usize, copy: impl Fn(usize, &mut [u8])) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ len as u64;
     let mut off = 0;
     while off < len {
@@ -93,10 +93,17 @@ fn hash_bytes(len: usize, copy: impl Fn(usize, &mut [u8])) -> u64 {
     h
 }
 
+#[forbid(unsafe_code)]
+pub fn hash_bytes(key: &[u8]) -> u64 {
+    hash_with(key.len(), |off, dst| {
+        dst.copy_from_slice(&key[off..off + dst.len()])
+    })
+}
+
 // Constant widths fold integer keys into a single load.
 #[inline]
 #[forbid(unsafe_code)]
-pub(crate) fn hash<T>(size: usize, read: impl FnOnce(usize) -> T) -> T {
+fn hash<T>(size: usize, read: impl FnOnce(usize) -> T) -> T {
     match size {
         4 => read(4),
         8 => read(8),
@@ -104,9 +111,9 @@ pub(crate) fn hash<T>(size: usize, read: impl FnOnce(usize) -> T) -> T {
     }
 }
 #[inline(always)]
-pub(crate) unsafe fn read(key: Key, n: usize) -> u64 {
+unsafe fn read(key: Key, n: usize) -> u64 {
     return_if!(key.is_null(), 0);
-    hash_bytes(n, |off, dst| {
+    hash_with(n, |off, dst| {
         ptr::copy_nonoverlapping(key.add(off), dst.as_mut_ptr(), dst.len())
     })
 }
@@ -138,7 +145,7 @@ impl View<'_, Map> {
     unsafe fn bucket_index<const SHARED: bool>(&self, key: Key) -> usize {
         let len = self.key_size as usize;
         let h = if SHARED {
-            hash_bytes(len, |off, dst| {
+            hash_with(len, |off, dst| {
                 atomic_load_bytes(key.add(off), dst.as_mut_ptr(), dst.len())
             })
         } else {
@@ -641,7 +648,7 @@ pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
     -ENOENT as i32
 }
 #[forbid(unsafe_code)]
-pub(crate) fn next_prime(mut n: usize) -> usize {
+pub fn next_prime(mut n: usize) -> usize {
     n = n.max(2);
     loop {
         let mut d = 2;

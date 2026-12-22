@@ -132,7 +132,7 @@ pub unsafe fn offload(
         (*s).pid = (id >> 32) as i32;
         (*s).tid = id as i32;
         (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
-        (*s).ktime_ns = bpftime_rs_clock(algorithms::MONOTONIC);
+        (*s).ktime_ns = clock(algorithms::MONOTONIC);
         (*s).comm = [0; 16];
         comm((&raw mut (*s).comm).cast(), 16);
         (*s).attach_cookie = 0;

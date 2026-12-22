@@ -21,7 +21,7 @@ fn size(s: &CStr) -> u64 {
 
 fixture!(shared, trace_overflow_reuse_and_registers, || unsafe {
     drain();
-    let trace = |f: &CStr, a, b, c| bpftime_trace_printk(addr(f), size(f), a, b, c);
+    let trace = |f: &CStr, a, b, c| trace_printk(addr(f), size(f), a, b, c);
     let fmt = c"record=%d\n";
     for _ in 0..2 {
         for i in 0..1024 {

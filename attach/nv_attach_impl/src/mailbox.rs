@@ -1,6 +1,11 @@
 //! One pinned mailbox per process. Its two flags transfer ownership between
 //! the device and the watcher. Stop the watcher before releasing either mapping.
 use crate::{device, log, Addr};
+use bpftime_runtime::{
+    bpftime_global_shm_is_initialized, bpftime_map_delete_elem_with_origin,
+    bpftime_map_lookup_elem_with_origin, bpftime_map_update_elem_with_origin, state_mapping,
+    trace_printk,
+};
 use std::{
     ptr,
     sync::{
@@ -43,18 +48,6 @@ extern "C" {
     fn cudaHostRegister(p: Addr, bytes: usize, flags: u32) -> i32;
     fn cudaHostUnregister(base: Addr) -> i32;
     pub fn cuPointerGetAttribute(out: Addr, attr: i32, ptr: u64) -> i32;
-    pub fn bpftime_state_mapping(bytes: *mut usize) -> Addr;
-    pub fn bpftime_global_shm_is_initialized() -> bool;
-    pub fn bpftime_map_lookup_elem_with_origin(id: i32, key: *const u8, sys: bool) -> *mut u8;
-    pub fn bpftime_map_update_elem_with_origin(
-        id: i32,
-        key: *const u8,
-        value: *const u8,
-        flags: u64,
-        sys: bool,
-    ) -> i64;
-    fn bpftime_map_delete_elem_with_origin(id: i32, key: *const u8, sys: bool) -> i64;
-    fn bpftime_trace_printk(fmt: u64, len: u64, a: u64, b: u64, c: u64) -> u64;
     fn gettid() -> i32;
     fn atexit(f: extern "C" fn()) -> i32;
 }
@@ -79,22 +72,20 @@ pub unsafe fn register() -> bool {
     if segment.is_some() {
         return true;
     }
-    let mut len = 0;
-    let base = bpftime_state_mapping(&mut len);
-    if base.is_null() {
+    let Some((base, len)) = state_mapping() else {
         return false;
-    }
+    };
     if cudaSetDeviceFlags(8) == 708 {
         cudaGetLastError();
     }
     for i in (0..len).step_by(4096) {
-        base.cast::<u8>().add(i).read_volatile();
+        base.add(i).read_volatile();
     }
-    if cudaHostRegister(base, len, 3) != 0 {
+    if cudaHostRegister(base.cast(), len, 3) != 0 {
         return false;
     }
     let mut device = 0;
-    if cudaHostGetDevicePointer(&mut device, base, 0) != 0 {
+    if cudaHostGetDevicePointer(&mut device, base.cast(), 0) != 0 {
         cudaGetLastError();
         device = 0;
     }
@@ -184,7 +175,7 @@ unsafe fn serve(m: *mut Mailbox) {
         6 => {
             let len = key.add(1000).cast::<u32>().read();
             let args = key.add(1008).cast::<u64>();
-            bpftime_trace_printk(key as u64, len as u64, *args, *args.add(1), *args.add(2))
+            trace_printk(key as u64, len as u64, *args, *args.add(1), *args.add(2))
         }
         14 => ((std::process::id() as u64) << 32) | gettid() as u64,
         501 => {

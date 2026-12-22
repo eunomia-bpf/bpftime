@@ -2,7 +2,7 @@
 use super::*;
 
 fn hash(k: u32) -> u64 {
-    unsafe { bpftime_rs_hash_hash(ptr(&k), 4) }
+    hash_bytes(&k.to_ne_bytes())
 }
 fn count() -> u64 {
     unsafe { crate::map::hash::count(bpftime_map_storage(FD)) }
@@ -118,7 +118,7 @@ fixture!(
         let lock = bpftime_map_lock(FD, 0);
         assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
         let rc = update(0);
-        bpftime_shm_lock_release(lock);
+        (*lock).release();
         assert_eq!(rc, -EBUSY);
         assert_eq!(count(), 0);
         let last = [const { core::sync::atomic::AtomicU64::new(0) }; 2];

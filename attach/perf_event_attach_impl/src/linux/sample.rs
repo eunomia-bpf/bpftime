@@ -380,7 +380,7 @@ impl State {
         }
     }
     pub(super) unsafe fn sample_wall(&mut self, ctx: Ptr) {
-        let now = bpftime_rs_clock(1);
+        let now = clock(1);
         let n = self.wall.len;
         if n == 0 || now == 0 {
             return;

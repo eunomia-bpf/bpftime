@@ -82,6 +82,10 @@ static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 pub fn base() -> *mut u8 {
     BASE.load(Acquire)
 }
+pub fn state_mapping() -> Option<(*mut u8, usize)> {
+    let p = base();
+    (!p.is_null()).then(|| (p, LENGTH.load(Acquire)))
+}
 pub unsafe fn header() -> Option<&'static Header> {
     base().cast::<Header>().as_ref()
 }
@@ -315,7 +319,7 @@ pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
                 s.dead_skipped.fetch_add(1, Relaxed);
                 return idx as i32;
             }
-            bpftime_shm_lock_release(lock);
+            lock.release();
         }
     }
     -1

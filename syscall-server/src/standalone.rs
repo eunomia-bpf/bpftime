@@ -100,7 +100,7 @@ unsafe fn wait_masked(
     if out.is_null() {
         return -14;
     }
-    let now = || bpftime_rs_clock(1);
+    let now = || clock(1);
     let start = if timeout > 0 { now() } else { 0 };
     loop {
         let count = local_epoll::poll(owner, max, |i, data| {

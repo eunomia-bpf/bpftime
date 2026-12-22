@@ -10,6 +10,9 @@ use crate::{
     ptx::{self, Sources},
     Addr, Str,
 };
+use bpftime_runtime::{
+    bpftime_attach_ctx_create, bpftime_attach_ctx_init_from_handlers, bpftime_ctx_destroy, Ops, Run,
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString},
@@ -21,22 +24,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[path = "../../../runtime/src/attach/ops.rs"]
-mod ops;
-use ops::{Ops, Run};
 extern "C" fn release(_: Addr) {}
 
 extern "C" {
-    fn bpftime_attach_ctx_register_ops(
-        ctx: Addr,
-        types: *const i32,
-        count: usize,
-        ops: *const Ops,
-        obj: Addr,
-    ) -> i32;
-    fn bpftime_attach_ctx_create() -> Addr;
-    fn bpftime_ctx_destroy(ctx: Addr);
-    fn bpftime_attach_ctx_init_from_handlers(ctx: Addr, failed: *mut i32) -> i32;
     fn cuModuleGetFunction(out: *mut usize, module: usize, name: Str) -> i32;
     fn cuCtxSynchronize() -> i32;
     fn cuEventCreate(event: *mut usize, flags: u32) -> i32;
@@ -656,7 +646,7 @@ unsafe extern "C" fn factory(ctx: Addr) -> Addr {
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
     let types = [8, 9];
-    if bpftime_attach_ctx_register_ops(ctx, types.as_ptr(), types.len(), &ops, obj) != 0 {
+    if ops.register(ctx, &types, obj) != 0 {
         return null_mut();
     }
     let mut current = ACTIVE.lock().unwrap();

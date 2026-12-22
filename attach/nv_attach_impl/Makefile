@@ -33,14 +33,14 @@ $(word 3,$(plugins)): id := 2
 $(plugins): pass/compiler.cpp $(core)
 	$(CXX) $(CXXFLAGS) -DPASS_ID=$(id) -shared $^ $(llvm) -Wl,-z,defs -o $@
 
-# Only expose the host ABI. The descriptor table belongs to the final library.
-$(obj)/nv.o: $(wildcard src/*.rs) Cargo.toml trampoline_ptx.h ../common/tls.rs | $(obj)
-	+$(defaults) $(cargo) -p bpftime-nv-attach-impl
-	$(LD) -r -u bpftime_cuda_factory -o $@ $(out)/libbpftime_nv_attach_impl.a
-	objcopy -R .llvmbc -R .llvmcmd --wildcard --keep-global-symbol='DW.ref.*' --keep-global-symbol='bpftime_gpu_*' --keep-global-symbol='bpftime_cuda_*' --keep-global-symbol='nv_attach_impl_*' $@
-$(compiler): $(obj)/nv.o
-	echo '{ global: nv_attach_impl_*; local: *; };' > $(obj)/compiler.map
-	$(CXX) -shared $< -Wl,--gc-sections,--version-script=$(obj)/compiler.map,-z,defs $(cuda) -lnvptxcompiler_static -lpthread -ldl -o $@
+# Keep the runtime's weak CPU fallbacks and the CUDA hooks in separate objects.
+.PHONY: host
+host: all
+	+cd $(root) && $(defaults) CARGO_PROFILE_RELEASE_LTO=thin cargo build $(HOST_FLAGS)
+
+# CUDA 12.1's static PTX compiler crashes when linked with the bundled LLD.
+$(compiler): src/compiler.rs Makefile | $(obj)
+	rustc --edition=2021 --crate-type cdylib -O -C panic=abort -C linker-features=-lld -C link-arg=-Wl,-z,defs $< $(cuda) -lstatic=nvptxcompiler_static -o $@
 
 test: all
 	+PTXPASS_DIR=$(out) cargo test --locked --offline --manifest-path pass/Cargo.toml
@@ -50,8 +50,8 @@ test: all
 native-test: native-build
 	LD_LIBRARY_PATH=$(BPFTIME_CUDA_ROOT)/lib64:$(BPFTIME_CUDA_ROOT)/lib:$$LD_LIBRARY_PATH $(obj)/nv_tests
 native-build: all
-	+$(cargo) -p bpftime_runtime -p bpftime_kernel_user_map --features std
+	+$(cargo) -p bpftime_kernel_user_map
 	+$(defaults) cargo rustc --locked --offline -p bpftime-nv-attach-impl --profile test --lib -- \
-		--cfg native --emit=link=$(obj)/nv_tests -Lnative=$(out) -lstatic=bpftime_runtime \
+		--cfg native --emit=link=$(obj)/nv_tests \
 		$(foreach file,$(core) $(obj)/libfrida-gum.a $(out)/libbpftime_kernel_user_map.a,-C link-arg=$(file)) \
-		$(foreach flag,$(llvm) $(cuda) -lcuda -lcudart -lnvptxcompiler_static -lstdc++ -lelf -lz,-C link-arg=$(flag))
+		$(foreach flag,$(llvm) $(cuda) -lcuda -lcudart -lstdc++ -lelf -lz,-C link-arg=$(flag))
