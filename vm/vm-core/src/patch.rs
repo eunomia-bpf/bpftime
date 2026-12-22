@@ -49,13 +49,17 @@ impl Helpers {
         Some(self.count as u32)
     }
 
-    pub fn target(&self, id: u32) -> Option<(usize, usize)> {
-        let slot = self.ids.iter().position(|i| *i == Some(id))?;
-        self.targets
-            .get(slot)
-            .copied()
-            .filter(|p| *p != 0)
-            .map(|p| (slot, p))
+    fn slot(&self, id: u32) -> Option<usize> {
+        self.ids.iter().position(|&key| key == Some(id))
+    }
+
+    pub fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
+        let Some(id) = id else {
+            return Some((63, self.lddw.val? as usize));
+        };
+        let slot = self.slot(id)?;
+        let addr = *self.targets.get(slot)?;
+        (addr != 0).then_some((slot, addr))
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
@@ -70,11 +74,7 @@ impl Helpers {
                         return Err(Invalid(pc, "invalid call immediate"));
                     }
                     let id = insn.imm as u32;
-                    let slot = self
-                        .ids
-                        .iter()
-                        .position(|&item| item == Some(id))
-                        .ok_or(MissingHelper(pc, id))?;
+                    let slot = self.slot(id).ok_or(MissingHelper(pc, id))?;
                     insn.imm = slot as i32 + 1;
                 }
                 (0x18, _) => {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::{free, message, patch::*, with_error, Error, Jit, Ptr, Slot};
 use core::ffi::{c_char, CStr};
+use core::fmt::NumBuffer;
 use core::mem::MaybeUninit;
 use core::ptr::{self, null_mut, NonNull};
 
@@ -14,45 +15,31 @@ extern "C" {
     pub fn ubpf_set_pointer_secret(vm: Ptr, secret: u64) -> i32;
     pub fn ubpf_exec(vm: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32;
     pub fn ubpf_unload_code(vm: Ptr);
-    fn ubpf_register(vm: Ptr, id: u32, name: *const c_char, func: Ptr) -> i32;
+    pub fn ubpf_register(vm: Ptr, id: u32, name: *const c_char, func: Ptr) -> i32;
     fn ubpf_load(vm: Ptr, code: Ptr, len: u32, error: Error) -> i32;
     fn ubpf_set_instruction_limit(vm: Ptr, limit: u32, prev: *mut u32) -> i32;
     fn ubpf_set_jit_code_size(vm: Ptr, size: usize) -> i32;
     fn ubpf_compile(vm: Ptr, error: Error) -> Jit;
 }
 
-fn decimal(mut value: usize) -> impl Iterator<Item = u8> {
-    let mut digits = [0; 20];
-    let mut len = 0;
-    for digit in &mut digits {
-        *digit = b'0' + (value % 10) as u8;
-        len += 1;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    digits.into_iter().take(len).rev()
-}
-
-fn diagnostic(error: PatchError) -> [u8; 96] {
+fn diagnostic(error: PatchError, msg: &mut [u8; 96]) -> Option<&CStr> {
     #![forbid(unsafe_code)]
+    let mut id_buf = NumBuffer::new();
     let (pc, reason, id) = match error {
-        PatchError::Invalid(pc, reason) => (pc, reason, None),
-        PatchError::MissingHelper(pc, id) => {
-            (pc, "call to nonexistent function ", Some(id as usize))
-        }
+        PatchError::Invalid(pc, reason) => (pc, reason, ""),
+        PatchError::MissingHelper(pc, id) => (
+            pc,
+            "call to nonexistent function ",
+            id.format_into(&mut id_buf),
+        ),
     };
-    let text = reason
-        .bytes()
-        .chain(id.into_iter().flat_map(decimal))
-        .chain(" at PC ".bytes())
-        .chain(decimal(pc));
-    let mut msg = [0; 96];
-    for (dst, byte) in msg.iter_mut().take(95).zip(text) {
+    let mut pc_buf = NumBuffer::new();
+    let text = [reason, id, " at PC ", pc.format_into(&mut pc_buf)];
+    let bytes = text.into_iter().flat_map(str::bytes);
+    for (dst, byte) in msg.iter_mut().take(95).zip(bytes) {
         *dst = byte;
     }
-    msg
+    CStr::from_bytes_until_nul(msg).ok()
 }
 
 // Never send interpreter faults to the host process's stderr by default.
@@ -68,29 +55,6 @@ pub unsafe extern "C" fn create_ubpf_vm_instance() -> Ptr {
         ubpf_set_instruction_limit(vm, 1_000_000, null_mut());
     }
     vm
-}
-
-pub unsafe fn register(
-    vm: Ptr,
-    helpers: &mut Helpers,
-    id: u32,
-    name: *const c_char,
-    func: Ptr,
-) -> i32 {
-    let Some(slot) = helpers.register(id) else {
-        return -1;
-    };
-    let rc = ubpf_register(vm, slot, name, func);
-    if rc == 0 {
-        if let Some(p) = helpers.targets.get_mut(slot.wrapping_sub(1) as usize) {
-            *p = func as usize;
-        }
-    }
-    if rc == 0 && CStr::from_ptr(name) == c"bpf_tail_call" {
-        ubpf_set_unwind_function_index(vm, slot)
-    } else {
-        rc
-    }
 }
 
 // uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
@@ -129,8 +93,9 @@ pub unsafe fn load(vm: Ptr, helpers: &Helpers, code: *const u8, len: u32, error:
         Ok(()) => with_error(error, |e| ubpf_load(vm, buf, len, e)),
         Err(reason) => {
             if !error.is_null() {
-                let msg = diagnostic(reason);
-                message(error, CStr::from_ptr(msg.as_ptr().cast()));
+                if let Some(msg) = diagnostic(reason, &mut [0; 96]) {
+                    message(error, msg);
+                }
             }
             -22 // EINVAL
         }

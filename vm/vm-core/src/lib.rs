@@ -27,7 +27,7 @@ use ubpf::*;
 
 type Ptr = *mut c_void;
 type Error = *mut *mut c_char;
-type Jit = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+type Jit = Option<aot::Entry>;
 type Resolve = Option<extern "C" fn(u32) -> u64>;
 
 #[repr(C)]
@@ -135,8 +135,8 @@ unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_get_vm_name(vm: *const Vm) -> *const c_char {
-    vm.as_ref().map_or(null(), |_| c"ubpf".as_ptr())
+extern "C" fn ebpf_get_vm_name(vm: Option<&Vm>) -> *const c_char {
+    vm.map_or(null(), |_| c"ubpf".as_ptr())
 }
 
 #[no_mangle]
@@ -153,7 +153,20 @@ unsafe extern "C" fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, fu
     if name.is_null() {
         return -1;
     }
-    register(v.raw, &mut v.helpers, id, name, func)
+    let Some(slot) = v.helpers.register(id) else {
+        return -1;
+    };
+    let rc = ubpf_register(v.raw, slot, name, func);
+    if rc != 0 {
+        return rc;
+    }
+    if let Some(target) = v.helpers.targets.get_mut(slot as usize - 1) {
+        *target = func as usize;
+    }
+    if CStr::from_ptr(name) == c"bpf_tail_call" {
+        return ubpf_set_unwind_function_index(v.raw, slot);
+    }
+    0
 }
 
 #[no_mangle]
@@ -199,23 +212,22 @@ unsafe extern "C" fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
 }
 
 #[no_mangle]
-unsafe extern "C" fn ebpf_set_lddw_helpers(
-    vm: *mut Vm,
+extern "C" fn ebpf_set_lddw_helpers(
+    vm: Option<&mut Vm>,
     fd: Resolve,
     idx: Resolve,
     val: Option<extern "C" fn(u64) -> u64>,
     var: Resolve,
     code: Resolve,
 ) {
-    let Some(v) = vm.as_mut() else { return };
-    let lddw = Lddw {
+    let Some(v) = vm else { return };
+    v.helpers.lddw = Lddw {
         fd,
         idx,
         val,
         var,
         code,
     };
-    v.helpers.lddw = lddw;
 }
 
 #[no_mangle]
@@ -227,16 +239,16 @@ unsafe extern "C" fn ebpf_load_aot_object(vm: *mut Vm, buf: *const u8, len: usiz
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
 #[no_mangle]
-unsafe extern "C" fn ebpf_aot_signal_safe(
-    vm: *const Vm,
+extern "C" fn ebpf_aot_signal_safe(
+    vm: Option<&Vm>,
     check: extern "C" fn(u32, Ptr) -> bool,
 ) -> bool {
-    let Some(v) = vm.as_ref() else { return false };
+    let Some(v) = vm else { return false };
     let Some((image, _)) = &v.image else {
         return false;
     };
     let mut used = image.2;
-    for (id, addr) in v.helpers.ids.iter().zip(v.helpers.targets.iter()) {
+    for (id, addr) in v.helpers.ids.iter().zip(&v.helpers.targets) {
         if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
             return false;
         }
@@ -249,41 +261,25 @@ type PrintFn = Option<unsafe extern "C" fn(Ptr, *const c_char, ...) -> i32>;
 type BoundsFn = Option<unsafe extern "C" fn(Ptr, u64, u64) -> bool>;
 
 macro_rules! ubpf_only {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $fallback:expr, $call:ident($($pass:ident),*)) => {
-        #[no_mangle]
-        unsafe extern "C" fn $name(vm: *mut Vm, $($arg: $ty),*) -> $ret {
-            if let Some(Vm { raw, .. }) = vm.as_ref() {
-                return $call(*raw, $($pass),*);
+    ($(
+        $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty, $fallback:expr, $call:ident($($pass:ident),*);
+    )*) => {
+        $(
+            #[no_mangle]
+            unsafe extern "C" fn $name(vm: *mut Vm, $($arg: $ty),*) -> $ret {
+                vm.as_ref().map_or($fallback, |v| $call(v.raw, $($pass),*))
             }
-            $fallback
-        }
-    }
+        )*
+    };
 }
-ubpf_only!(
-    ebpf_toggle_bounds_check(enable: bool) -> bool,
-    false,
-    ubpf_toggle_bounds_check(enable)
-);
-ubpf_only!(
-    ebpf_set_error_print(print: PrintFn) -> (),
-    (),
-    ubpf_set_error_print(print)
-);
-ubpf_only!(
-    ebpf_register_data_bounds_check(check: BoundsFn, ctx: Ptr) -> i32,
-    -1,
-    ubpf_register_data_bounds_check(ctx, check)
-);
-ubpf_only!(
-    ebpf_set_unwind_function_index(idx: u32) -> i32,
-    -1,
-    ubpf_set_unwind_function_index(idx)
-);
-ubpf_only!(
-    ebpf_set_pointer_secret(secret: u64) -> i32,
-    -1,
-    ubpf_set_pointer_secret(secret)
-);
+ubpf_only! {
+    ebpf_toggle_bounds_check(enable: bool) -> bool, false, ubpf_toggle_bounds_check(enable);
+    ebpf_set_error_print(print: PrintFn) -> (), (), ubpf_set_error_print(print);
+    ebpf_register_data_bounds_check(check: BoundsFn, ctx: Ptr) -> i32, -1,
+        ubpf_register_data_bounds_check(ctx, check);
+    ebpf_set_unwind_function_index(idx: u32) -> i32, -1, ubpf_set_unwind_function_index(idx);
+    ebpf_set_pointer_secret(secret: u64) -> i32, -1, ubpf_set_pointer_secret(secret);
+}
 
 #[cfg(all(test, feature = "native-tests"))]
 mod tests {
