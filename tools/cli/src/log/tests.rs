@@ -47,11 +47,22 @@ fn levels() {
 #[test]
 fn default_log_output() {
     let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
-    for value in [None, Some(OsString::new())] {
-        assert_eq!(destination(value.clone(), "console"), "console");
-        let target = destination(value, path.to_str().unwrap());
-        writeln!(open(Path::new(&target)).unwrap(), "fallback").unwrap();
-    }
+    assert_eq!(destination(None, "console"), "console");
+    assert_eq!(destination(Some(OsString::new()), "console"), "console");
+    let fallback = path.to_str().unwrap();
+    assert_eq!(destination(None, fallback), path);
+    assert_eq!(destination(Some(OsString::new()), fallback), path);
+
+    // Keep one descriptor across both writes. Sibling tests fork children
+    // while this runs, and a forked child holds inherited flock'd descriptors
+    // until it execs, so reopening the same path can transiently return None.
+    let mut out = Output {
+        file: open(&path).unwrap(),
+        path: path.clone(),
+    };
+    writeln!(out.file, "fallback").unwrap();
+    writeln!(out.file, "fallback").unwrap();
+    drop(out);
     assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
     fs::remove_file(&path).unwrap();
     assert_eq!(destination(Some(path.clone().into()), "console"), path);
