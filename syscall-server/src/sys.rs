@@ -27,9 +27,7 @@ unsafe extern "C" {
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
     #[cfg(target_os = "linux")]
     unsafe {
-        const FUTEX_WAIT_PRIVATE: i64 = 128;
-        let val = i64::from(expected);
-        raw(FUTEX, word as i64, FUTEX_WAIT_PRIVATE, val, 0, 0, 0);
+        raw(FUTEX, word as i64, 128, expected.into(), 0, 0, 0); // FUTEX_WAIT_PRIVATE
     }
     #[cfg(target_os = "macos")]
     unsafe {
@@ -41,15 +39,13 @@ pub(super) fn wait_word(word: *mut u32, expected: u32) {
 pub(super) fn wake_word(word: *mut u32, count: i32) {
     #[cfg(target_os = "linux")]
     unsafe {
-        const FUTEX_WAKE_PRIVATE: i64 = 129;
-        let val = i64::from(count);
-        raw(FUTEX, word as i64, FUTEX_WAKE_PRIVATE, val, 0, 0, 0);
+        raw(FUTEX, word as i64, 129, count.into(), 0, 0, 0); // FUTEX_WAKE_PRIVATE
     }
     #[cfg(target_os = "macos")]
-    unsafe {
+    {
         const ULF_WAKE_ALL: u32 = 0x100;
         let flags = if count == 1 { 0 } else { ULF_WAKE_ALL };
-        __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0);
+        unsafe { __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0) };
     }
 }
 
@@ -207,6 +203,13 @@ impl Stat {
     }
 }
 pub(super) struct Fd(pub i64);
+#[cfg(any(test, feature = "context", feature = "notifier"))]
+impl Fd {
+    pub fn read(&self, buf: &mut [u8]) -> i64 {
+        let ptr = buf.as_mut_ptr() as i64;
+        unsafe { raw(READ, self.0, ptr, buf.len() as i64, 0, 0, 0) }
+    }
+}
 impl Drop for Fd {
     fn drop(&mut self) {
         unsafe {
@@ -222,11 +225,11 @@ pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
     let path = path.as_ptr() as i64;
     let flags = flags | i64::from(CLOEXEC);
     let fd = unsafe { raw(OPENAT, AT_FDCWD, path, flags, mode, 0, 0) };
-    if fd < 0 {
-        Err(fd)
-    } else {
-        Ok(Fd(fd))
-    }
+    (fd >= 0).then(|| Fd(fd)).ok_or(fd)
+}
+
+pub(super) fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
+    parts.iter().try_fold(0, |at, part| append(buf, at, part))
 }
 
 // Append to a NUL-terminated path, keeping the terminator even on errors.
@@ -275,26 +278,20 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
     }
 }
 #[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
+mod linux {
+    use super::X86;
+    pub const PERF_EVENT_OPEN: i64 = if X86 { 298 } else { 241 };
+    pub const MMAP: i64 = if X86 { 9 } else { 222 };
+    pub const MUNMAP: i64 = if X86 { 11 } else { 215 };
+    pub const DUP3: i64 = if X86 { 292 } else { 24 };
+    pub const EPOLL_CREATE1: i64 = if X86 { 291 } else { 20 };
+    pub const EPOLL_CTL: i64 = if X86 { 233 } else { 21 };
+    pub const PRLIMIT64: i64 = if X86 { 302 } else { 261 };
+    pub const SETRLIMIT: i64 = if X86 { 160 } else { 164 };
+    pub const BPF: i64 = if X86 { 321 } else { 280 };
+    pub const ACCESS: i64 = if X86 { 269 } else { 48 };
+    pub const ACCESS2: i64 = 439;
+    pub const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };
+}
 #[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const MMAP: i64 = if X86 { 9 } else { 222 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const MUNMAP: i64 = if X86 { 11 } else { 215 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const DUP3: i64 = if X86 { 292 } else { 24 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const EPOLL_CREATE1: i64 = if X86 { 291 } else { 20 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const EPOLL_CTL: i64 = if X86 { 233 } else { 21 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const PRLIMIT64: i64 = if X86 { 302 } else { 261 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const SETRLIMIT: i64 = if X86 { 160 } else { 164 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const BPF: i64 = if X86 { 321 } else { 280 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const ACCESS: i64 = if X86 { 269 } else { 48 };
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const ACCESS2: i64 = 439;
-#[cfg(all(target_os = "linux", any(feature = "notifier", feature = "context")))]
-pub(super) const EPOLL_PWAIT: i64 = if X86 { 281 } else { 22 };
+pub(super) use linux::*;

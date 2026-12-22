@@ -8,9 +8,15 @@ pub(super) struct Resolution {
     pub accessible: Path,
 }
 
+impl Resolution {
+    pub const EMPTY: Self = Self {
+        logical: [0; 4096],
+        accessible: [0; 4096],
+    };
+}
+
 unsafe extern "C" {
     fn fdopen(fd: i32, flags: Name) -> Ptr;
-    fn snprintf(buf: *mut u8, len: usize, fmt: Name, ...) -> i32;
 }
 const EPERM: i32 = -1;
 const EACCES: i32 = -13;
@@ -18,11 +24,6 @@ const EACCES: i32 = -13;
 fn open(path: &Path, flags: i32, mode: u32) -> i32 {
     let name = path.as_ptr() as i64;
     unsafe { raw(OPENAT, AT_FDCWD, name, flags.into(), mode.into(), 0, 0) as i32 }
-}
-fn close(fd: i32) {
-    unsafe {
-        raw(CLOSE, fd.into(), 0, 0, 0, 0, 0);
-    }
 }
 fn stat(path: &Path) -> (i32, File) {
     // Both Linux ABIs start with st_dev and st_ino. Reserve the larger stat size.
@@ -42,7 +43,7 @@ fn pick_file(rc: i32, root: Option<&File>, local: Option<&File>, file: File) -> 
     }
 }
 
-unsafe fn parse(path: Name) -> Option<(i32, (u64, u64))> {
+pub(super) unsafe fn parse(path: Name) -> Option<(i32, (u64, u64))> {
     if !cfg!(target_os = "linux") || path.is_null() {
         return None;
     }
@@ -51,25 +52,15 @@ unsafe fn parse(path: Name) -> Option<(i32, (u64, u64))> {
 
 pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> Option<()> {
     let path = &mut out.accessible;
-    let (dst, len) = (path.as_mut_ptr(), path.len());
-    unsafe {
-        snprintf(dst, len, c"/proc/%d/maps".as_ptr(), pid);
-    }
-    let fd = open(path, CLOEXEC, 0);
-    if fd < 0 {
-        return None;
-    }
-    let file = maps::scan(range, &mut out.logical, |buf| {
-        let ptr = buf.as_mut_ptr() as i64;
-        unsafe { raw(READ, fd.into(), ptr, buf.len() as i64, 0, 0, 0) }
-    });
-    close(fd);
-    let file = file?;
-    let root = c"/proc/%d/root%s".as_ptr();
-    let n = unsafe { snprintf(dst, len, root, pid, out.logical.as_ptr()) };
-    if n as usize >= path.len() {
-        return None;
-    }
+    let mut digits = [0; 10];
+    let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
+    join(path, &[b"/proc/", pid, b"/maps"])?;
+    let file = {
+        let fd = sys::open(path, 0, 0).ok()?;
+        maps::scan(range, &mut out.logical, |buf| fd.read(buf))?
+    };
+    let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
+    join(path, &[b"/proc/", pid, b"/root", name.to_bytes()])?;
     let (rc, root) = stat(path);
     let local = if matches!(rc, EPERM | EACCES) {
         let (rc, st) = stat(&out.logical);
@@ -85,18 +76,13 @@ pub(super) fn resolve((pid, range): (i32, (u64, u64)), out: &mut Resolution) -> 
     Some(())
 }
 
-unsafe fn resolve_file(path: Name, out: &mut Resolution) -> bool {
-    parse(path).and_then(|link| resolve(link, out)).is_some()
-}
 pub(super) unsafe fn open_backing(path: Name, flags: i32, mode: u32) -> i32 {
     if cfg!(target_os = "macos") {
         return -78;
     }
-    let mut out = Resolution {
-        logical: [0; 4096],
-        accessible: [0; 4096],
-    };
-    if !resolve_file(path, &mut out) {
+    let mut out = Resolution::EMPTY;
+    let resolved = parse(path).and_then(|link| resolve(link, &mut out));
+    if resolved.is_none() {
         return EACCES;
     }
     open(&out.accessible, flags, mode)
@@ -125,7 +111,7 @@ pub(super) unsafe fn fopen_map_files(path: Name, flags: Name) -> Ptr {
     }
     let fp = fdopen(fd, flags);
     if fp.is_null() {
-        close(fd);
+        drop(Fd(fd.into()));
     }
     fp
 }

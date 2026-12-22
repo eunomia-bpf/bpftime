@@ -28,7 +28,7 @@ const EMPTY: Record = Record {
 };
 unsafe extern "C" {
     fn bpftime_shm_log_ring_drain(out: *mut Record, count: usize) -> usize;
-    fn bpftime_log_level(console: bool) -> i32;
+    safe fn bpftime_log_level(console: bool) -> i32;
     #[cfg(any(test, feature = "context", feature = "notifier"))]
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
 }
@@ -74,17 +74,8 @@ fn with_output(f: impl FnOnce(&mut Output)) {
 #[export_name = "__wrap_isatty"]
 extern "C" fn terminal(fd: i32) -> i32 {
     let mut termios = [0u64; 8];
-    let rc = unsafe {
-        raw(
-            IOCTL,
-            fd.into(),
-            0x5401,
-            termios.as_mut_ptr() as i64,
-            0,
-            0,
-            0,
-        )
-    };
+    let ptr = termios.as_mut_ptr() as i64;
+    let rc = unsafe { raw(IOCTL, fd.into(), 0x5401, ptr, 0, 0, 0) };
     i32::from(rc == 0)
 }
 
@@ -101,17 +92,8 @@ fn writable(fd: i64) -> bool {
         revents: 0,
     };
     let mut zero = [0i64; 2];
-    let n = unsafe {
-        raw(
-            PPOLL,
-            &raw mut p as i64,
-            1,
-            zero.as_mut_ptr() as i64,
-            0,
-            0,
-            0,
-        )
-    };
+    let timeout = zero.as_mut_ptr() as i64;
+    let n = unsafe { raw(PPOLL, &raw mut p as i64, 1, timeout, 0, 0, 0) };
     n == 1 && p.revents & (4 | 8 | 16 | 32) == 4
 }
 
@@ -131,16 +113,9 @@ impl Output {
         Some(())
     }
     fn rotate(&mut self) -> bool {
-        let rename = |a: &Path, b: &Path| unsafe {
-            raw(
-                RENAMEAT,
-                AT_FDCWD,
-                a.as_ptr() as i64,
-                AT_FDCWD,
-                b.as_ptr() as i64,
-                0,
-                0,
-            )
+        let rename = |a: &Path, b: &Path| {
+            let (from, to) = (a.as_ptr() as i64, b.as_ptr() as i64);
+            unsafe { raw(RENAMEAT, AT_FDCWD, from, AT_FDCWD, to, 0, 0) }
         };
         let ok = matches!(rename(&self.first, &self.second), 0 | -2)
             && rename(&self.path, &self.first) == 0;
@@ -162,17 +137,13 @@ impl Output {
                 _ => None,
             };
         }
-        let (home, name) = if target.starts_with(b"~") {
-            let tail = target.strip_prefix(b"~")?;
-            if !tail.starts_with(b"/") {
-                return None;
+        let n = match target {
+            [b'~', tail @ ..] if tail.starts_with(b"/") => {
+                env(c"HOME", |home| join(&mut self.path, &[home?, tail]))?
             }
-            (unsafe { env(c"HOME")? }, tail)
-        } else {
-            (&b""[..], target)
+            [b'~', ..] => return None,
+            _ => append(&mut self.path, 0, target)?,
         };
-        let start = append(&mut self.path, 0, home)?;
-        let n = append(&mut self.path, start, name)?;
         self.first = self.path;
         self.second = self.path;
         append(&mut self.first, n, b".1")?;
@@ -196,26 +167,13 @@ impl Output {
         if self.kind == PIPE && !writable(2) {
             return None;
         }
-        let fd = unsafe {
-            if self.kind == REG {
-                raw(FCNTL, 2, 1030, 3, 0, 0, 0)
-            } else {
-                let access = if self.kind == PIPE { 2 } else { 1 };
-                raw(
-                    OPENAT,
-                    AT_FDCWD,
-                    c"/proc/self/fd/2".as_ptr() as i64,
-                    access | NONBLOCK | CLOEXEC as i64 | 0o400,
-                    0,
-                    0,
-                    0,
-                )
-            }
+        let fd = if self.kind == REG {
+            let fd = unsafe { raw(FCNTL, 2, 1030, 3, 0, 0, 0) };
+            (fd >= 0).then(|| Fd(fd))?
+        } else {
+            let access = if self.kind == PIPE { 2 } else { 1 };
+            sys::open_cstr(c"/proc/self/fd/2", access | NONBLOCK | 0o400, 0).ok()?
         };
-        if fd < 0 {
-            return None;
-        }
-        let fd = Fd(fd);
         (Stat::fd(fd.0)?.kind() == self.kind).then_some(fd)
     }
     fn emit(&mut self, console: i64, level: i32, data: &[u8]) -> bool {
@@ -230,16 +188,9 @@ impl Output {
             _ => return true,
         };
         let mut line = [0u8; 1040];
-        let Some(n) = append(&mut line, 0, prefix).and_then(|n| append(&mut line, n, data)) else {
+        let suffix: &[u8] = if level >= 0 { b"\n" } else { b"" };
+        let Some(n) = join(&mut line, &[prefix, data, suffix]) else {
             return false;
-        };
-        let n = if level >= 0 {
-            let Some(end) = append(&mut line, n, b"\n") else {
-                return false;
-            };
-            end
-        } else {
-            n
         };
         if self.file.is_some() && n > self.remaining && (!self.rotate() || n > self.remaining) {
             ENABLED.store(false, Release);
@@ -247,11 +198,12 @@ impl Output {
         }
         let fd = self.file.as_ref().map_or(console, |f| f.0);
         let ptr = line.as_ptr() as i64;
-        let written = match self.kind {
-            SOCKET => unsafe { raw(SENDTO, fd, ptr, n as i64, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0) },
+        let (op, flags) = match self.kind {
+            SOCKET => (SENDTO, MSG_NOSIGNAL | MSG_DONTWAIT),
             PIPE | TTY if !writable(fd) => return false,
-            _ => unsafe { raw(WRITE, fd, ptr, n as i64, 0, 0, 0) },
+            _ => (WRITE, 0),
         };
+        let written = unsafe { raw(op, fd, ptr, n as i64, flags, 0, 0) };
         if written == n as i64 {
             if self.file.is_some() {
                 self.remaining -= n;
@@ -334,22 +286,17 @@ extern "C" fn finish() {
     drain(true)
 }
 
-pub(super) unsafe fn setup_from_env(standalone: bool) -> i32 {
-    let target = getenv(c"BPFTIME_LOG_OUTPUT".as_ptr());
-    let target = if target.is_null() || *target == 0 {
-        concat!(env!("DEFAULT_LOGGER_OUTPUT_PATH"), "\0")
-            .as_ptr()
-            .cast()
-    } else {
-        target
-    };
-    let level = bpftime_log_level(CStr::from_ptr(target).to_bytes() == b"console");
-    bpftime_log_setup(target, level, standalone);
-    level
+pub(super) fn setup_from_env(standalone: bool) -> i32 {
+    env(c"BPFTIME_LOG_OUTPUT", |value| {
+        let target = value.unwrap_or(env!("DEFAULT_LOGGER_OUTPUT_PATH").as_bytes());
+        let level = bpftime_log_level(target == b"console");
+        setup(target, level, standalone);
+        level
+    })
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_setup_cli_logging() -> i32 {
+extern "C" fn bpftime_setup_cli_logging() -> i32 {
     let level = setup_from_env(true);
     if ENABLED.load(Acquire) {
         level
@@ -358,7 +305,12 @@ unsafe extern "C" fn bpftime_setup_cli_logging() -> i32 {
     }
 }
 
+#[cfg(all(test, native_tests))]
 pub(super) unsafe fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
+    setup(CStr::from_ptr(target).to_bytes(), minimum, standalone);
+}
+
+fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         ENABLED.store(false, Release);
         out.file = None;
@@ -366,7 +318,7 @@ pub(super) unsafe fn bpftime_log_setup(target: Name, minimum: i32, standalone: b
         out.kind = 0;
         out.standalone = standalone;
         out.minimum = minimum;
-        if out.setup(CStr::from_ptr(target).to_bytes()).is_some() {
+        if out.setup(target).is_some() {
             ENABLED.store(true, Release);
             if standalone {
                 atexit(finish);
