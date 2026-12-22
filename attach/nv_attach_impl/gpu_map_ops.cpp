@@ -4,13 +4,10 @@
 // All rights reserved.
 //
 #include "base_attach_impl.hpp"
-#include "bpf_map/nv_gpu_array_map.hpp"
-#include "bpf_map/nv_gpu_ringbuf_map.hpp"
-#include "bpf_map/nv_gpu_shared_hash_map.hpp"
+#include "nv_bridge.hpp"
 #include "gpu_kernel_shared/array_map_kernel_gpu.hpp"
 #include <bpftime_gpu_hooks.hpp>
 #include <spdlog/spdlog.h>
-#include <algorithm>
 #include <memory>
 #include <unistd.h>
 #include <vector>
@@ -38,40 +35,30 @@ gpu_map *live_map(int id)
 
 using reserve_fn = void *(*)(void *, size_t);
 
-template <typename Fn> decltype(auto) visit_gpu_impl(gpu_map &map, Fn &&fn)
+bool agent_side()
 {
-	void *raw = map.data;
-	switch (map.type) {
-	case BPF_MAP_TYPE_GPU_HASH_MAP:
-		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(raw));
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-	case BPF_MAP_TYPE_GPU_ARRAY_MAP:
-		return fn(static_cast<nv_gpu_device_array_map_impl *>(raw));
-	case BPF_MAP_TYPE_GPU_RINGBUF_MAP:
-		return fn(static_cast<nv_gpu_ringbuf_map_impl *>(raw));
-	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-		return fn(static_cast<array_map_kernel_gpu_impl *>(raw));
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return fn(static_cast<nv_gpu_host_array_map_impl *>(raw));
-	default:
-		__builtin_unreachable();
-	}
+	return bpftime_shm_open_type(bpftime_mode()) == shm_open_type::SHM_OPEN_ONLY;
+}
+
+array_map_kernel_gpu_impl *kernel(gpu_map *map)
+{
+	return map->type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP ?
+		reinterpret_cast<array_map_kernel_gpu_impl *>(map->data) : nullptr;
 }
 
 template <typename Fn> auto with_gpu_impl(int id, bool from_syscall, Fn &&fn)
 {
-	using Ret = decltype(visit_gpu_impl(std::declval<gpu_map &>(), fn));
 	auto *map = live_map(id);
 	auto *lock = map ? bpftime_map_lock(id, 0) : nullptr;
 	int rc = lock ? bpftime_shm_lock_acquire(lock, from_syscall) : -EBADF;
 	if (rc != 0) {
+		using Ret = decltype(fn(map));
 		if constexpr (std::is_pointer_v<Ret>)
 			return Ret(nullptr);
 		else
 			return Ret(rc);
 	}
-	auto result = visit_gpu_impl(*map, fn);
+	auto result = fn(map);
 	bpftime_shm_lock_release(lock);
 	return result;
 }
@@ -106,44 +93,17 @@ uint64_t resolve_thread_count(const bpf_map_attr &attr)
 						 attr.gpu_thread_count;
 }
 
-template <typename T, typename... Args>
-int make_gpu_impl(void *ctx, reserve_fn reserve, bpftime_map_type_id type,
-		  size_t first, size_t second, Args... args)
-{
-	size_t bytes;
-	if (__builtin_add_overflow(sizeof(gpu_map) + sizeof(T), first,
-				   &bytes) ||
-	    __builtin_add_overflow(bytes, second, &bytes) || bytes > INT64_MAX)
-		return -E2BIG;
-	static_assert(alignof(T) <= alignof(gpu_map));
-	void *base = reserve(ctx, bytes);
-	if (!base)
-		return -ENOMEM;
-	auto *map = new (base) gpu_map{ type, getpid() };
-	auto *buffer = map->data + sizeof(T);
-	T *impl = new (map->data) T(buffer, args...);
-	if constexpr (requires { impl->get_gpu_mem_buffer(); }) {
-		if (!impl->get_gpu_mem_buffer()) {
-			std::destroy_at(impl);
-			return -ENOMEM;
-		}
-	}
-	return 0;
-}
-
 void *device_buffer_of(int id, bpftime_map_type_id type)
 {
 	auto *map = live_map(id);
 	if (!map || map->type != type)
 		return nullptr;
-	if (bpftime_shm_open_type(bpftime_mode()) ==
-		    shm_open_type::SHM_OPEN_ONLY &&
-	    !bpftime_gpu_register_host_memory())
+	if (agent_side() && !bpftime_gpu_register_host_memory())
 		return nullptr;
-	return visit_gpu_impl(*map, [](auto *impl) {
-		return reinterpret_cast<void *>(
-			impl->try_initialize_for_agent_and_get_mapped_address());
-	});
+	auto *k = kernel(map);
+	return reinterpret_cast<void *>(k ?
+		k->try_initialize_for_agent_and_get_mapped_address() :
+		nv_address(map, agent_side()));
 }
 } // namespace
 
@@ -186,147 +146,113 @@ extern "C" int bpftime_gpu_map_create(int id, const bpf_map_attr *attr,
 		return -EBADF;
 	const auto type = attr->type;
 	const size_t n = attr->max_ents, size = attr->value_size;
-	auto threads = std::max<uint64_t>(resolve_thread_count(*attr), 1);
+	auto threads = resolve_thread_count(*attr);
 	if (type != BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP &&
 	    type != BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP)
 		ensure_cuda_ctx();
-	size_t bytes;
-	switch (type) {
-	case BPF_MAP_TYPE_GPU_HASH_MAP:
-		if (__builtin_mul_overflow(bpftime_rs_hash_next_prime(n),
-					   size_t(attr->key_size) + 4, &bytes))
+	if (type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
+		size_t len = attr->kernel_bpf_map_id ? size : n * size;
+		if (len > INT64_MAX - sizeof(gpu_map) - sizeof(array_map_kernel_gpu_impl))
 			return -E2BIG;
-		return make_gpu_impl<nv_gpu_shared_hash_map_impl>(
-			ctx, reserve, type, size, bytes, unsigned(id), n,
-			attr->key_size, size);
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-	case BPF_MAP_TYPE_GPU_ARRAY_MAP: {
-		const auto mode = type == BPF_MAP_TYPE_GPU_ARRAY_MAP ?
-					  nv_gpu_array_mode::shared :
-					  nv_gpu_array_mode::per_thread;
-		if (mode == nv_gpu_array_mode::shared)
-			threads = 1;
-		if (__builtin_mul_overflow(size, threads, &bytes) ||
-		    (n && bytes > SIZE_MAX / n))
-			return -E2BIG;
-		return make_gpu_impl<nv_gpu_device_array_map_impl>(
-			ctx, reserve, type, bytes, 0, unsigned(id), size, n,
-			mode, threads);
+		void *base = reserve(ctx, sizeof(gpu_map) + sizeof(array_map_kernel_gpu_impl) + len);
+		if (!base)
+			return -ENOMEM;
+		auto *map = new (base) gpu_map{ type, getpid() };
+		new (map->data) array_map_kernel_gpu_impl(
+			map->data + sizeof(array_map_kernel_gpu_impl), unsigned(id),
+			attr->kernel_bpf_map_id, size, n);
+		return 0;
 	}
-	case BPF_MAP_TYPE_GPU_RINGBUF_MAP: {
-		size_t entry;
-		if (__builtin_mul_overflow(size + sizeof(uint64_t), n,
-					   &entry) ||
-		    __builtin_add_overflow(entry, sizeof(ringbuf_header),
-					   &entry))
-			return -E2BIG;
-		for (;;) {
-			int rc = -ENOMEM;
-			if (!__builtin_mul_overflow(entry, threads, &bytes))
-				rc = make_gpu_impl<nv_gpu_ringbuf_map_impl>(
-					ctx, reserve, type, bytes, 0, size, n,
-					threads);
-			if (rc != -ENOMEM || threads == 1)
-				return rc;
-			threads /= 2;
-		}
-	}
-	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-		return make_gpu_impl<array_map_kernel_gpu_impl>(
-			ctx, reserve, type,
-			attr->kernel_bpf_map_id ? size : n * size, 0,
-			unsigned(id), attr->kernel_bpf_map_id, size, n);
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		threads = type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP ?
-				  1 :
-				  std::max<uint64_t>(attr->gpu_thread_count, 1);
-		if (__builtin_mul_overflow(size * n, threads, &bytes))
-			return -E2BIG;
-		return make_gpu_impl<nv_gpu_host_array_map_impl>(
-			ctx, reserve, type, bytes, 0, size, n, threads);
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
-// Device arrays can retire their process-local views from either side.
-static bool destroy_here(const gpu_map &map)
-{
-	return map.creator == getpid() ||
-	       map.type == bpftime::BPF_MAP_TYPE_GPU_ARRAY_MAP ||
-	       map.type == bpftime::BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP;
-}
-
-extern "C" void bpftime_gpu_map_close(void *data)
-{
-	auto *map = static_cast<gpu_map *>(data);
-	if (!destroy_here(*map))
-		visit_gpu_impl(*map, [](auto *impl) {
-			if constexpr (requires { impl->release_local_view(); })
-				impl->release_local_view();
-		});
-}
-
-extern "C" void bpftime_gpu_map_destroy(void *data)
-{
-	auto *map = static_cast<gpu_map *>(data);
-	if (destroy_here(*map))
-		visit_gpu_impl(*map, [](auto *impl) { std::destroy_at(impl); });
+	if (type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP)
+		threads = attr->gpu_thread_count;
+	return nv_map_create(id, type, getpid(), next_gpu_token(), n,
+			     attr->key_size, size, threads, ctx, reserve);
 }
 
 extern "C" {
+void bpftime_gpu_map_close(void *data)
+{
+	auto *map = static_cast<gpu_map *>(data);
+	if (map->creator == getpid())
+		return;
+	if (auto *k = kernel(map))
+		k->release_local_view();
+	else if (map->type == BPF_MAP_TYPE_GPU_HASH_MAP)
+		nv_release(map, false);
+}
+
+void bpftime_gpu_map_destroy(void *data)
+{
+	auto *map = static_cast<gpu_map *>(data);
+	if (auto *k = kernel(map)) {
+		if (map->creator == getpid())
+			std::destroy_at(k);
+	} else if (map->creator == getpid() ||
+		   map->type == BPF_MAP_TYPE_GPU_ARRAY_MAP ||
+		   map->type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP)
+		nv_release(map, true);
+}
+
 void *bpftime_gpu_map_lookup(int id, const void *key, bool from_syscall)
 {
-	return with_gpu_impl(id, from_syscall, [&](auto *impl) {
-		return impl->elem_lookup(key);
+	return with_gpu_impl(id, from_syscall, [&](gpu_map *m) {
+		if (auto *k = kernel(m))
+			return k->elem_lookup(key);
+		uint64_t limit = 0;
+#ifdef BPFTIME_ENABLE_GDRCOPY
+		const auto &config = *bpftime_config();
+		if (config.enable_gpu_gdrcopy) {
+			limit = config.gpu_gdrcopy_max_per_key_bytes;
+			if (!limit)
+				limit = UINT64_MAX;
+		}
+#endif
+		return nv_lookup(m, key, agent_side(), limit);
 	});
 }
 
 long bpftime_gpu_map_update(int id, const void *key, const void *value,
 			    uint64_t flags, bool from_syscall)
 {
-	return with_gpu_impl(id, from_syscall, [&](auto *impl) {
-		return impl->elem_update(key, value, flags);
+	return with_gpu_impl(id, from_syscall, [&](gpu_map *m) {
+		auto *k = kernel(m);
+		return k ? k->elem_update(key, value, flags) :
+			   nv_update(m, key, value, flags, agent_side());
 	});
 }
 
 long bpftime_gpu_map_delete(int id, const void *key, bool from_syscall)
 {
-	return with_gpu_impl(id, from_syscall, [&](auto *impl) {
-		return impl->elem_delete(key);
+	return with_gpu_impl(id, from_syscall, [&](gpu_map *m) {
+		auto *k = kernel(m);
+		return k ? k->elem_delete(key) : nv_delete(m, key);
 	});
 }
 
 int bpftime_gpu_map_next_key(int id, const void *key, void *next_key,
 			     bool from_syscall)
 {
-	return with_gpu_impl(id, from_syscall, [&](auto *impl) {
-		return impl->map_get_next_key(key, next_key);
+	return with_gpu_impl(id, from_syscall, [&](gpu_map *m) {
+		auto *k = kernel(m);
+		return k ? k->map_get_next_key(key, next_key) :
+			   nv_next(m, key, next_key);
 	});
 }
 
 uint64_t bpftime_gpu_map_thread_count(int id)
 {
 	auto *map = live_map(id);
-	if (!map)
-		return 0;
-	return visit_gpu_impl(*map, [](auto *impl) -> uint64_t {
-		if constexpr (requires { impl->get_max_thread_count(); })
-			return impl->get_max_thread_count();
-		return 0;
-	});
+	return map && !kernel(map) ? nv_threads(map) : 0;
 }
 
 int bpftime_gpu_poll_ringbuf(int mapfd, void *cb_ctx,
 			     void (*fn)(const void *, uint64_t, void *))
 {
 	auto *map = live_map(mapfd);
-	if (!map || map->type != bpftime::BPF_MAP_TYPE_GPU_RINGBUF_MAP)
+	if (!map || map->type != BPF_MAP_TYPE_GPU_RINGBUF_MAP)
 		return -EBADF;
-	auto *impl = reinterpret_cast<nv_gpu_ringbuf_map_impl *>(map->data);
-	return impl->drain_data(
-		[&](const void *buf, uint64_t size) { fn(buf, size, cb_ctx); });
+	nv_drain(map, cb_ctx, fn);
+	return 0;
 }
 } // extern "C"
 } // namespace bpftime

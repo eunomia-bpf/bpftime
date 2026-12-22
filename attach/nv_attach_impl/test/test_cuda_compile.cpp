@@ -1,5 +1,7 @@
 #include "bpftime_gpu_hooks.hpp"
-#include "bpf_map/nv_gpu_array_map.hpp"
+#include "nv_bridge.hpp"
+#include "ptx_compiler/ptx_compiler.hpp"
+#include "ptx_pass_config.h"
 #include "base_attach_impl.hpp"
 #include "bpftime_shm.h"
 #include "program.hpp"
@@ -83,6 +85,37 @@ TEST_CASE("Test cuda compile")
 				     .name = "bpf_map_lookup",
 				     .fn = &placeholder_helper });
 	REQUIRE(prog.bpftime_prog_load(true) == 0);
+}
+
+TEST_CASE("Bundled PTX compiler recovers after invalid input")
+{
+	void *handle = nullptr;
+	auto api = load_nv_attach_impl_ptx_compiler(
+		DEFAULT_PTX_COMPILER_SHARED_LIB, handle);
+	REQUIRE(api);
+	std::unique_ptr<void, int (*)(void *)> library(handle, dlclose);
+	std::unique_ptr<nv_attach_impl_ptx_compiler, decltype(api->destroy)>
+		compiler(api->create(), api->destroy);
+	REQUIRE(compiler);
+	const char *args[] = { "--gpu-name=sm_75" };
+	const char *ptx = ".version 7.0\n.target sm_75\n.address_size 64\n"
+			  ".visible .entry probe() { ret; }\n";
+	for (auto source : { ptx, "invalid", ptx }) {
+		auto rc = api->compile(compiler.get(), source, args, 1);
+		uint8_t *data;
+		size_t size;
+		REQUIRE(api->get_compiled_program(compiler.get(), &data, &size) == 0);
+		if (source == ptx) {
+			REQUIRE(rc == 0);
+			REQUIRE(size >= 4);
+			CHECK(std::memcmp(data, "\177ELF", 4) == 0);
+			CHECK_FALSE(*api->get_error_log(compiler.get()));
+		} else {
+			CHECK(rc != 0);
+			CHECK(size == 0);
+			CHECK(*api->get_error_log(compiler.get()));
+		}
+	}
 }
 
 TEST_CASE("CUDA watcher stops before shared-memory teardown")
@@ -345,17 +378,23 @@ TEST_CASE("A retired GPU array drops its cached address on next access")
 	REQUIRE(cuDevicePrimaryCtxRetain(&ctx, 0) == CUDA_SUCCESS);
 	REQUIRE(cuCtxPushCurrent(ctx) == CUDA_SUCCESS);
 	{
-		uint8_t buf[8]{};
-		nv_gpu_device_array_map_impl map(buf, 7, sizeof(buf), 1,
-						 nv_gpu_array_mode::shared);
-		auto ptr = map.get_gpu_mem_buffer();
+		bpf_map_attr attr{};
+		attr.type = BPF_MAP_TYPE_GPU_ARRAY_MAP;
+		attr.key_size = sizeof(uint32_t);
+		attr.value_size = 8;
+		attr.max_ents = 1;
+		REQUIRE(bpftime_maps_create(7, "retire", attr) == 7);
+		auto *map = bpftime_map_storage(7);
+		REQUIRE(map != nullptr);
+		auto ptr = nv_address(map, false);
 		REQUIRE(ptr != 0);
-		map.retire();
-		REQUIRE(map.get_gpu_mem_buffer() == 0);
+		nv_release(map, true);
+		REQUIRE(nv_address(map, false) == 0);
 		CUcontext owner = nullptr;
 		REQUIRE(cuPointerGetAttribute(&owner, CU_POINTER_ATTRIBUTE_CONTEXT,
 					      ptr) != CUDA_SUCCESS);
-		REQUIRE(map.get_gpu_mem_buffer() == 0);
+		REQUIRE(nv_address(map, false) == 0);
+		bpftime_close(7);
 	}
 	REQUIRE(cuCtxPopCurrent(&ctx) == CUDA_SUCCESS);
 	REQUIRE(cuDevicePrimaryCtxRelease(0) == CUDA_SUCCESS);

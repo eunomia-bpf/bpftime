@@ -23,7 +23,7 @@ class array_map_kernel_gpu_impl {
 	uint32_t slot;
 	uint32_t kernel_map_id;
 	bool has_kernel_map = false;
-	uint64_t cache_token = local_gpu_devptr_cache::next_token();
+	uint64_t cache_token = next_gpu_token();
 
 	int init_map_fd();
 

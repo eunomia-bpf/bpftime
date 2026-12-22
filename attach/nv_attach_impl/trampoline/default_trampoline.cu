@@ -397,6 +397,8 @@ _bpf_helper_ext_0025(uint64_t ctx, uint64_t map, uint64_t flags, uint64_t data,
 		auto entry_size = sizeof(ringbuf_header) +
 				  map_info.max_entries * (sizeof(uint64_t) +
 							  map_info.value_size);
+		// Match the host's 8-byte alignment for each thread's atomic header.
+		entry_size = (entry_size + 7) & ~size_t{ 7 };
 		auto header =
 			(ringbuf_header *)(uintptr_t)(tid * entry_size +
 						      (char *)map_info

@@ -21,6 +21,7 @@ members = [
     "attach/kernel_user_map_impl",
     "attach/perf_event_attach_impl",
     "attach/simple_attach_impl",
+    "attach/nv_attach_impl",
 ]
 exclude = ["third_party", "example", "benchmark", "vm/llvm-jit"]
 
