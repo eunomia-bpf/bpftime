@@ -406,7 +406,7 @@ use bpftime_attach_base::trap::{invoke as bpftime_trap_invoke, tls_slot as bpfti
 use tests::{bpftime_trap_invoke, bpftime_trap_tls};
 #[cfg(any(test, not(feature = "bpftime_attach_base")))]
 type Override = Option<unsafe extern "C" fn(u64, u64)>;
-// The native adapter owns C++ callback objects.
+// Standalone builds supply the callback dispatcher and TLS slot.
 #[cfg(all(not(test), not(feature = "bpftime_attach_base")))]
 extern "C" {
     fn bpftime_trap_invoke(

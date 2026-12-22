@@ -4,10 +4,11 @@
 // the uBPF interpreter or JIT, and Frida-gum inline hooks on a function in a
 // separate shared library. Runs unprivileged on macOS (Apple Silicon) and Linux.
 #include "bpftime_shm.h"
-#include <ebpf-vm.h>
+#include <bpftime_attach_ops.h>
+#include <ebpf_inst.h>
 #include <linux/bpf.h>
-#include "uprobe_attach_private_data.hpp"
-#include "frida_uprobe_attach_impl.hpp"
+#include <bpftime_pt_regs.h>
+#include <frida_entry.h>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,24 +17,21 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <iostream>
-#include <optional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
 
-using namespace bpftime;
-using namespace bpftime::attach;
-
 extern "C" uint64_t bpftime_macos_demo_compute(uint64_t a, uint64_t b);
 
 // One bytecode source for both architectures: only the pt_regs offsets differ,
-// taken from the Frida register definition header.
+// taken from the public register definition.
 #if defined(__aarch64__)
-constexpr int PARM1_OFFSET = offsetof(pt_regs, regs[0]);
-constexpr int RETURN_OFFSET = offsetof(pt_regs, regs[0]);
+constexpr int PARM1_OFFSET = offsetof(bpftime_pt_regs, regs[0]);
+constexpr int RETURN_OFFSET = offsetof(bpftime_pt_regs, regs[0]);
 #elif defined(__x86_64__)
-constexpr int PARM1_OFFSET = offsetof(pt_regs, di);
-constexpr int RETURN_OFFSET = offsetof(pt_regs, ax);
+constexpr int PARM1_OFFSET = offsetof(bpftime_pt_regs, di);
+constexpr int RETURN_OFFSET = offsetof(bpftime_pt_regs, ax);
 #else
 #error "macos_uprobe_demo supports arm64 and x86_64 only"
 #endif
@@ -61,7 +59,8 @@ struct session {
 	int map_fd = -1, uprobe_prog_fd = -1, uret_prog_fd = -1,
 	    uprobe_event_fd = -1, uret_event_fd = -1,
 	    uprobe_link_fd = -1, uret_link_fd = -1;
-	std::unique_ptr<bpftime_attach_ctx,decltype(&bpftime_ctx_destroy)> ctx{nullptr,bpftime_ctx_destroy};
+	std::unique_ptr<bpftime_attach_ctx, decltype(&bpftime_attach_ctx_destroy)>
+		ctx{ nullptr, bpftime_attach_ctx_destroy };
 
 	void close()
 	{
@@ -95,14 +94,13 @@ int main(int argc, char **argv)
 			"mode must be interpreter or jit");
 		const uint32_t iterations = argc > 2 ? std::stoul(argv[2]) : 100;
 		require(iterations > 0, "iterations must be positive");
-		spdlog::set_level(spdlog::level::err);
 
 		const std::string name =
 			"/bpt-demo-" + std::to_string(getpid());
 		require(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0,
 			"setting private SHM name failed");
 		bpftime_remove_global_shm();
-		bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
+		bpftime_initialize_global_shm(SHM_CREATE_ONLY);
 		require(bpftime_global_shm_is_initialized(),
 			"SHM initialization failed");
 
@@ -217,9 +215,10 @@ int main(int argc, char **argv)
 			"bpftime_link_create failed");
 
 		s.ctx.reset(bpftime_attach_ctx_create());
-        require(backend<frida_attach_impl,uprobe_attach_private_data,ATTACH_UPROBE,ATTACH_URETPROBE,ATTACH_UPROBE_OVERRIDE,ATTACH_UREPLACE>(s.ctx.get()),"registration failed");
-        require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(),nullptr)==0,
-            "init_attach_ctx_from_handlers failed");
+		require(s.ctx && bpftime_frida_uprobe_register(s.ctx.get()) == 0,
+			"registration failed");
+		require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(), nullptr) == 0,
+			"init_attach_ctx_from_handlers failed");
 
 		uint64_t expected_arg_sum = 0, expected_ret_sum = 0;
 		for (uint64_t i = 1; i <= iterations; ++i) {
@@ -246,12 +245,8 @@ int main(int argc, char **argv)
 			  << " ret_sum=" << expected_ret_sum << "\n";
 
 		// Detach dynamically and prove the probes stop firing.
-		require(bpftime_ctx_run(s.ctx.get(),3,
-				s.uprobe_link_fd) == 0,
-			"uprobe detach failed");
-		require(bpftime_ctx_run(s.ctx.get(),3,
-				s.uret_link_fd) == 0,
-			"uretprobe detach failed");
+		require(bpftime_attach_ctx_detach_all(s.ctx.get()) == 0,
+			"probe detach failed");
 		for (uint64_t i = 1; i <= 20; ++i)
 			require(bpftime_macos_demo_compute(i, 3) == i * 10 + 3,
 				"post-detach target call failed");
