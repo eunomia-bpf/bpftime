@@ -3,7 +3,7 @@ libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: inline_hook
-Description: In-process Linux entry and return callbacks
+Description: In-process entry and return callbacks
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -linline_hook
 Cflags: -I${includedir}

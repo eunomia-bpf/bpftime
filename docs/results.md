@@ -259,13 +259,13 @@ cargo fmt --all -- --check
 rustfmt --edition 2021 --check fuzz/input.rs
 python3 tests/check_lines.py
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p inline-hook-core -- --nocapture
+cargo test -p verihook-core -- --nocapture
 ./tests/run.sh
 ./tests/artifacts.sh
 rustup target add aarch64-unknown-linux-gnu
 sudo apt-get install gcc-aarch64-linux-gnu qemu-user
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu' \
-  cargo test -p inline-hook-core --target aarch64-unknown-linux-gnu -- --nocapture
+  cargo test -p verihook-core --target aarch64-unknown-linux-gnu -- --nocapture
 ./tests/run.sh aarch64
 ./tests/artifacts.sh aarch64
 ```

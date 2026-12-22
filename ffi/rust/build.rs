@@ -3,7 +3,7 @@ fn main() {
     let apple = var("CARGO_CFG_TARGET_OS") == "macos";
     println!("cargo:rustc-check-cfg=cfg(ih_standalone)");
     let standalone = var("CARGO_PKG_NAME") == "inline-hook";
-    let dir = if standalone { "src" } else { "../src" };
+    let dir = if standalone { "rust/src" } else { "src" };
     let src = format!("{dir}/{}.S", var("CARGO_CFG_TARGET_ARCH"));
     let out = format!("{}/dispatch.s", var("OUT_DIR"));
     println!("cargo:rerun-if-changed={dir}");

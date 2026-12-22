@@ -12,16 +12,20 @@ An implementation of `base_attach_impl` can keep one `ih_site*` and one
 callback bundle per resolved function address. Continue resolving ELF file offsets,
 symbols and modules in bpftime; this library accepts process virtual addresses.
 A Rust attach backend can depend directly on the same implementation as the
-C libraries. Update the submodule to a revision containing `ffi/rust`, then
-add this dependency to `attach/Cargo.toml`.
+C libraries. In [bpftime #1687](https://github.com/eunomia-bpf/bpftime/pull/1687),
+`attach/inline_hook_attach_impl/Cargo.toml` uses the following dependency.
 
 ```toml
-[dependencies]
-verihook = { path = "../third_party/bpftime-inline-hook/ffi/rust", optional = true }
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
 ```
 
-Add `"dep:verihook"` to the existing `inline-hook` feature. Import
-`Context`, `Options`, `Callback`, the `IH_*` flags and the unsafe `ih_*` functions
+When updating the submodule across the core package rename, run
+`cargo build --offline --release -p bpftime_inline_hook` once in bpftime and
+commit the resulting `Cargo.lock` update with the submodule pin. Subsequent
+builds can use `--locked`.
+
+Import `Context`, `Options`, `Callback`, the `IH_*` flags and the unsafe `ih_*` functions
 from `verihook`. Store the opaque handle as `*mut verihook::Site` separately
 from the listener bundle. Pass the bundle through `Options::user` and cast
 the callback's `*mut c_void` back to that type. Each callback field accepts

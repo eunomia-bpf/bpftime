@@ -14,9 +14,9 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
 | Safe core (`core/src/*.rs`) | 2,393 | 2,120 |
-| ABI Rust (`ffi/src/*.rs`) | 981 | 878 |
-| Assembly and macros (`ffi/src/*.S`, `ffi/src/dispatch.h`) | 453 | 432 |
-| Build script (`ffi/build.rs`) | 37 | 36 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 981 | 878 |
+| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 453 | 432 |
+| Build script (`ffi/rust/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 65 | 29 |
 | Total | 3,929 | 3,495 |
 | Safe core share | 60.91% | 60.66% |
@@ -32,7 +32,7 @@ Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
 labels count. Both totals use the same production files, including every
-tracked file under `ffi/src/`. Tests, fuzz inputs and proofs are outside this
+tracked file under `ffi/rust/src/`. Tests, fuzz inputs and proofs are outside this
 budget. The [counter](../tests/check_lines.py) prints the per-file breakdown.
 
 ## What the top-level theorem guarantees

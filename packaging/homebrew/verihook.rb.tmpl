@@ -1,0 +1,41 @@
+class Verihook < Formula
+  desc "In-process entry and return callbacks for x86-64 and AArch64"
+  homepage "https://github.com/eunomia-bpf/verihook"
+  version "@VERSION@"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/eunomia-bpf/verihook/releases/download/v#{version}/verihook-v#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "@aarch64-apple-darwin@"
+    end
+    on_intel do
+      url "https://github.com/eunomia-bpf/verihook/releases/download/v#{version}/verihook-v#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "@x86_64-apple-darwin@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/eunomia-bpf/verihook/releases/download/v#{version}/verihook-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "@aarch64-unknown-linux-gnu@"
+    end
+    on_intel do
+      url "https://github.com/eunomia-bpf/verihook/releases/download/v#{version}/verihook-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "@x86_64-unknown-linux-gnu@"
+    end
+  end
+
+  def install
+    lib.install Dir["lib/libinline_hook.*"]
+    (lib/"pkgconfig").install "lib/pkgconfig/verihook.pc"
+    include.install "include/inline_hook.h"
+    pkgshare.install "examples/smoke.c"
+  end
+
+  test do
+    system ENV.cc, "-std=c11", pkgshare/"smoke.c", "-I#{include}", "-L#{lib}",
+           "-linline_hook", "-Wl,-rpath,#{lib}", "-o", "smoke"
+    system "./smoke"
+  end
+end

@@ -1,11 +1,20 @@
 [package]
-name = "inline-hook-core"
+name = "verihook-core"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.98.1"
 license = "MIT"
 repository = "https://github.com/eunomia-bpf/verihook"
-description = "Safe instruction relocation and ELF parsing for Linux callbacks"
-keywords = ["instrumentation", "tracing", "linux", "no-std"]
-categories = ["no-std", "os::linux-apis"]
+homepage = "https://github.com/eunomia-bpf/verihook"
+documentation = "https://docs.rs/verihook-core"
+readme = "README.md"
+description = "Safe instruction relocation, ELF parsing and callback lifecycle rules for verihook"
+keywords = ["instrumentation", "tracing", "relocation", "no-std"]
+categories = ["no-std", "development-tools::profiling"]
+include = ["src/**", "tests/**", "README.md", "LICENSE"]
+
+[lib]
+name = "inline_hook_core"
+
 [dev-dependencies]
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }

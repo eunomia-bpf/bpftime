@@ -11,7 +11,7 @@ arm = arch == "aarch64"
 assert arch in ("x86_64", "aarch64")
 root = Path(__file__).resolve().parents[1]
 module = "AArch64" if arm else "X86"
-source = root / "ffi/src" / (arch + ".S")
+source = root / "ffi/rust/src" / (arch + ".S")
 proof = root / "verification/InlineHookCore/Isa" / (module + "Dispatcher.lean")
 unit = 4 if arm else 1
 tls = 1624

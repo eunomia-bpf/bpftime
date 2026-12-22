@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag (vX.Y.Z)
+        required: true
+        type: string
+      dry_run:
+        description: Validate and build without publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verihook-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.version || github.ref_name }}
+  RUSTUP_TOOLCHAIN: 1.98.1
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+      - name: Check both versions and the release commit
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | jq -e --arg tag "$TAG" '
+            [.packages[] | select(.name == "verihook-core" or .name == "verihook")]
+            | length == 2 and all(.[]; "v" + .version == $tag)'
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
+          fi
+      - run: cargo fmt --all -- --check
+      - run: python3 tests/check_proofs.py
+      - run: python3 tests/check_lines.py
+      - run: ./tests/package.sh
+
+  build:
+    needs: validate
+    strategy: &platforms
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.98.1 --profile minimal --target "${{ matrix.target }}"
+      - name: Build and exercise the SDK
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ./packaging/sdk.sh "${TAG#v}" "$TARGET"
+          cd "dist/verihook-$TAG-$TARGET"
+          cc -std=c11 examples/smoke.c -Iinclude -Llib -linline_hook -Wl,-rpath,"$PWD/lib" -o smoke
+          ./smoke
+      - uses: actions/attest@v4
+        if: ${{ !inputs.dry_run }}
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-crates:
+    if: ${{ !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - id: registry
+        env:
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: echo "configured=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+      - id: auth
+        if: steps.registry.outputs.configured != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish the core before the runtime
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          status() {
+            curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+              -A 'verihook-release (https://github.com/eunomia-bpf/verihook)' \
+              "https://crates.io/api/v1/crates/$1/${TAG#v}"
+          }
+          publish() {
+            local code
+            code=$(status "$1")
+            case "$code" in
+              200) echo "$1 $TAG already published" ;;
+              404) cargo publish --locked --manifest-path "$GITHUB_WORKSPACE/$2/Cargo.toml" ;;
+              *) echo "Unexpected status $code for $1" >&2; exit 1 ;;
+            esac
+          }
+          publish verihook-core core
+          for attempt in {1..30}; do
+            code=$(status verihook-core)
+            if [ "$code" = 200 ]; then break; fi
+            test "$code" = 404
+            sleep 10
+          done
+          test "$code" = 200
+          publish verihook ffi/rust
+
+  publish-release:
+    if: ${{ !inputs.dry_run }}
+    needs: [build, publish-crates]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tap: ${{ steps.tap.outputs.enabled }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create or refresh release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          set -- verihook-"$TAG"-*.tar.gz
+          test "$#" = 4
+          sha256sum "$@" > SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$@" SHA256SUMS --clobber
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes "$@" SHA256SUMS
+          fi
+      - id: tap
+        env:
+          ENABLED: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+
+  update-homebrew-tap:
+    if: ${{ !inputs.dry_run && needs.publish-release.outputs.tap == 'true' }}
+    needs: [publish-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: eunomia-bpf/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Render the formula from the published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          formula = Path("packaging/homebrew/verihook.rb.tmpl").read_text()
+          formula = formula.replace("@VERSION@", tag[1:])
+          for line in Path("SHA256SUMS").read_text().splitlines():
+              digest, name = line.split()
+              if not re.fullmatch("[0-9a-f]{64}", digest):
+                  raise ValueError(name)
+              target = name.removeprefix(f"verihook-{tag}-").removesuffix(".tar.gz")
+              formula = formula.replace(f"@{target}@", digest)
+          if "@" in formula:
+              raise ValueError("Incomplete checksums")
+          Path("tap/Formula/verihook.rb").write_text(formula)
+          PY
+          cd tap
+          ruby -c Formula/verihook.rb
+          git add -- Formula/verihook.rb
+          if ! git diff --cached --quiet; then
+            git -c user.name=yuxi -c user.email=i@littlefisher.me commit -m "verihook $TAG"
+            git push origin HEAD
+          fi
+
+  release-smoke:
+    if: ${{ !inputs.dry_run }}
+    needs: [publish-release]
+    strategy: *platforms
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Verify the public SDK and run a C11 callback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="verihook-$TAG-$TARGET"
+          gh release download "$TAG" -p "$sdk.tar.gz" -p SHA256SUMS
+          awk -v file="$sdk.tar.gz" '$2 == file {print}' SHA256SUMS | shasum -a 256 -c -
+          tar -xzf "$sdk.tar.gz"
+          cd "$sdk"
+          cc -std=c11 examples/smoke.c -Iinclude -Llib -linline_hook -Wl,-rpath,"$PWD/lib" -o smoke
+          ./smoke

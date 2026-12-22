@@ -24,7 +24,7 @@ jobs:
       - run: rustup toolchain install nightly-2026-11-25 --profile minimal --component miri,rust-src
       - run: cargo +nightly-2026-11-25 miri setup
       # The external decoder and host objdump corpus run in the stable job.
-      - run: cargo +nightly-2026-11-25 miri test -p inline-hook-core --lib --test relocation --test properties --test round3 --test negative_security -- --nocapture
+      - run: cargo +nightly-2026-11-25 miri test -p verihook-core --lib --test relocation --test properties --test round3 --test negative_security -- --nocapture
 
   native:
     runs-on: ubuntu-24.04
@@ -40,6 +40,8 @@ jobs:
       - name: Production physical lines, SLOC and safe core shares
         run: python3 tests/check_lines.py
       - run: cargo test --workspace -- --nocapture
+      - name: Package and test both crates outside the checkout
+        run: ./tests/package.sh
       - run: ./tests/run.sh
       - run: ./tests/artifacts.sh
       - run: ./tests/check_abi.sh

@@ -13,6 +13,37 @@ Instrument x86-64 and AArch64 functions at entry or return, override results, or
 
 ## Quickstart
 
+### Install
+
+For Rust, add the runtime to `Cargo.toml` once 0.1.0 is published.
+
+```toml
+[dependencies]
+verihook = "0.1"
+```
+
+For the C SDK, use Homebrew after the tap is updated.
+
+```sh
+brew install eunomia-bpf/tap/verihook
+```
+
+Alternatively, download the archive for your platform and `SHA256SUMS` from
+[Releases](https://github.com/eunomia-bpf/verihook/releases). For example, on x86-64 Linux, verify and run the bundled example.
+
+```sh
+sdk=verihook-v0.1.0-x86_64-unknown-linux-gnu
+awk -v file="$sdk.tar.gz" '$2 == file' SHA256SUMS | shasum -a 256 -c -
+tar -xzf "$sdk.tar.gz"
+cd "$sdk"
+export PKG_CONFIG_PATH="$PWD/lib/pkgconfig"
+cc -std=c11 examples/smoke.c $(pkg-config --cflags --libs verihook) -Wl,-rpath,"$PWD/lib" -o smoke
+./smoke
+```
+
+The SDK includes the C header, shared and static libraries and a relocatable
+`verihook.pc`. See [Releasing](docs/releasing.md) for supported targets and the tag process.
+
 ### C11
 
 ```c

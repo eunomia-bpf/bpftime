@@ -31,7 +31,7 @@ def strip_comment(match):
 
 print("Physical  SLOC  File")
 core_lines, core_sloc = measure("core/src/*.rs")
-ffi_lines, ffi_sloc = measure("ffi/src/*", "ffi/build.rs")
+ffi_lines, ffi_sloc = measure("ffi/rust/src/*", "ffi/rust/build.rs")
 header_lines, header_sloc = measure("include/inline_hook.h")
 abi_lines, abi_sloc = ffi_lines + header_lines, ffi_sloc + header_sloc
 lines = core_lines + abi_lines

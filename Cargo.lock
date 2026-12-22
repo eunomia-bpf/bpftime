@@ -15,14 +15,7 @@ dependencies = [
 name = "inline-hook"
 version = "0.1.0"
 dependencies = [
- "inline-hook-core",
-]
-
-[[package]]
-name = "inline-hook-core"
-version = "0.1.0"
-dependencies = [
- "iced-x86",
+ "verihook-core",
 ]
 
 [[package]]
@@ -35,5 +28,12 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "verihook"
 version = "0.1.0"
 dependencies = [
- "inline-hook-core",
+ "verihook-core",
+]
+
+[[package]]
+name = "verihook-core"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
 ]

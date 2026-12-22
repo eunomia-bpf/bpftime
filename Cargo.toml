@@ -1,6 +1,8 @@
 [workspace]
 members = ["core", "ffi", "ffi/rust"]
 resolver = "2"
+[workspace.dependencies]
+verihook-core = { version = "0.1.0", path = "core" }
 [profile.release]
 panic = "abort"
 opt-level = "s"

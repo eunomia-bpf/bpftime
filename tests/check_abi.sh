@@ -52,7 +52,7 @@ C
     echo 'use core::{ffi::c_void,mem::{align_of,offset_of,size_of}};'
     sed -n '/^#\[repr(u32)\]/,/^}/p' core/src/lib.rs
     sed -n '/^.*Portable callback/,/^}/p' core/src/abi.rs
-    sed -n '/^pub type Callback/,/^pub struct Site/{ /^pub struct Site/!p; }' ffi/src/lib.rs | sed '$d'
+    sed -n '/^pub type Callback/,/^pub struct Site/{ /^pub struct Site/!p; }' ffi/rust/src/lib.rs | sed '$d'
     cat <<'RS'
 const _: () = {
     assert!(size_of::<Context>()==368 && align_of::<Context>()==8);

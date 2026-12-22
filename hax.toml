@@ -1,0 +1,12 @@
+# Keep the Lean module name independent of the crates.io package name.
+[scenario.inline-hook-core]
+package = "verihook-core"
+backend = "lean"
+output-dir = "../verification"
+aeneas-args = ["-sequential"]
+default-opaques = false
+exclude = [
+    "crate::{impl core::fmt::Debug for _}",
+    "crate::x86::{impl core::fmt::Debug for _}",
+    "crate::lifecycle::{impl core::fmt::Debug for _}",
+]
