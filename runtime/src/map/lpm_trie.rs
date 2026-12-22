@@ -21,7 +21,7 @@
 //! and indices keep every path panic-free.
 use super::{Data, Key};
 use crate::sys::{
-    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, offset, EBUSY,
+    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, View, EBUSY,
     EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
 };
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
@@ -111,8 +111,11 @@ impl Header {
         };
         Some((h, total))
     }
+}
+#[forbid(unsafe_code)]
+impl View<'_, Header> {
     fn node_base(&self, idx: u32) -> Data {
-        offset(self, self.nodes_off + idx as usize * self.stride)
+        self.offset(self.nodes_off + idx as usize * self.stride)
     }
     fn data(&self, idx: u32) -> Data {
         self.node_base(idx).wrapping_add(NODE_HDR_SIZE)
@@ -122,19 +125,21 @@ impl Header {
     }
 }
 impl Header {
-    /// # Safety: `base` is null or a mapped `Header` region.
-    pub(crate) unsafe fn at<'a>(base: Data) -> Option<&'a Self> {
-        base.cast::<Self>()
-            .as_ref()
-            .filter(|h| h.magic.load(Relaxed) == MAGIC)
+    /// # Safety
+    /// A non-null base must cover the entire mapped trie for `'a`.
+    pub(crate) unsafe fn at<'a>(base: Data) -> Option<View<'a, Self>> {
+        View::<Self>::new(base).filter(|h| h.magic.load(Relaxed) == MAGIC)
     }
+}
+impl View<'_, Header> {
     unsafe fn hdr(&self, idx: u32) -> &NodeHdr {
         &*self.node_base(idx).cast()
     }
     /// FIFO slot for a monotonic counter; zero pool size has a safe fallback.
     unsafe fn ring_slot(&self, position: u64) -> &AtomicU32 {
         let index = position.checked_rem(self.pool_size as u64).unwrap_or(0);
-        &*offset(self, self.ring_off)
+        &*self
+            .offset(self.ring_off)
             .cast::<AtomicU32>()
             .add(index as usize)
     }
