@@ -85,10 +85,11 @@ function(add_llvmbpf_compiler)
 endfunction()
 
 set(verihook_dir ${rust_root}/third_party/bpftime-inline-hook)
+set(verihook_engine_dir ${rust_root}/attach/inline_hook_attach_impl/engine)
 file(GLOB_RECURSE verihook_sources CONFIGURE_DEPENDS
   ${verihook_dir}/core/src/*.rs ${verihook_dir}/core/Cargo.toml
   ${verihook_dir}/ffi/src/*.rs ${verihook_dir}/ffi/src/*.S
-  ${verihook_dir}/ffi/build.rs ${verihook_dir}/ffi/Cargo.toml)
+  ${verihook_dir}/ffi/build.rs ${verihook_dir}/ffi/rust/Cargo.toml)
 
 function(add_verihook)
   if(TARGET verihook_engine)
@@ -96,15 +97,24 @@ function(add_verihook)
   endif()
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/verihook)
   set(obj ${dir}/verihook.o)
-  # Build the pinned C ABI staticlib on demand so offline builds without
-  # BPFTIME_ENABLE_INLINE_HOOK do not require the submodule to be initialized.
+  # Build the pinned C ABI staticlib via a standalone manifest so offline builds
+  # without BPFTIME_ENABLE_INLINE_HOOK do not require the submodule and builds
+  # with it enabled do not pull upstream dev-dependencies.
   add_custom_command(OUTPUT ${obj}
     COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${cargo_linker}
-      ${CARGO_EXECUTABLE} rustc --manifest-path ${verihook_dir}/ffi/Cargo.toml
+      ${CARGO_EXECUTABLE} rustc --manifest-path ${verihook_engine_dir}/Cargo.toml
       --locked --offline --release ${rust_target} --crate-type staticlib --target-dir ${dir}
-    COMMAND sh -c [[set -eu; a="$1/libverihook.a"; [ -f "$a" ] || a="$1/libinline_hook.a"; "$2" -r -nostdlib -Wl,--gc-sections -Wl,-u,ih_attach,-u,ih_detach,-u,ih_enable,-u,ih_set_leave,-u,ih_reclaim_quiescent -o "$3" "$a"; "$4" --remove-section=.llvmbc --remove-section=.llvmcmd --keep-global-symbol=ih_attach --keep-global-symbol=ih_detach --keep-global-symbol=ih_enable --keep-global-symbol=ih_set_leave --keep-global-symbol=ih_reclaim_quiescent "$3"]]
-      _ ${dir}/${rust_triple}/release ${CMAKE_C_COMPILER} ${obj} ${CMAKE_OBJCOPY}
-    DEPENDS ${verihook_sources} ${verihook_dir}/Cargo.toml ${verihook_dir}/Cargo.lock
+    COMMAND ${CMAKE_C_COMPILER} -r -nostdlib -Wl,--gc-sections
+      -Wl,-u,ih_attach,-u,ih_detach,-u,ih_enable,-u,ih_set_leave,-u,ih_reclaim_quiescent
+      -o ${obj} ${dir}/${rust_triple}/release/libbpftime_verihook_engine.a
+    COMMAND ${CMAKE_OBJCOPY} --remove-section=.llvmbc --remove-section=.llvmcmd
+      --keep-global-symbol=ih_attach
+      --keep-global-symbol=ih_detach
+      --keep-global-symbol=ih_enable
+      --keep-global-symbol=ih_set_leave
+      --keep-global-symbol=ih_reclaim_quiescent ${obj}
+    DEPENDS ${verihook_sources} ${verihook_engine_dir}/Cargo.toml
+            ${verihook_engine_dir}/Cargo.lock ${verihook_engine_dir}/lib.rs
     VERBATIM)
   add_library(verihook_engine STATIC ${obj})
   set_target_properties(verihook_engine PROPERTIES LINKER_LANGUAGE C)

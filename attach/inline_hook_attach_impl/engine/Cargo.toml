@@ -1,0 +1,20 @@
+[package]
+name = "bpftime_verihook_engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+verihook = { path = "../../../third_party/bpftime-inline-hook/ffi/rust" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
