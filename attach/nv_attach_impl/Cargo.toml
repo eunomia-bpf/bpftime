@@ -1,0 +1,9 @@
+[package]
+name = "bpftime_nv_attach_rs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "bpftime_nv_attach_rs"
+crate-type = ["staticlib", "rlib"]

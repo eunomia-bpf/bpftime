@@ -280,7 +280,7 @@ Key features:
 - Zero-copy access from GPU, DMA transfers to host
 - Supports `bpf_map_lookup_elem()` and `bpf_map_update_elem()` in GPU code
 
-Implementation: `runtime/src/bpf_map/gpu/nv_gpu_array_map.cpp:14-81`
+See the [array layout](../../attach/nv_attach_impl/src/maps.rs) and [CUDA IPC views](../../attach/nv_attach_impl/src/device.rs).
 
 ### `BPF_MAP_TYPE_GPU_RINGBUF_MAP` (1527)
 
@@ -292,7 +292,7 @@ Key features:
 - Asynchronous data collection with low overhead
 - Compatible with `bpf_perf_event_output()` helper
 
-Implementation: `runtime/src/bpf_map/gpu/nv_gpu_ringbuf_map.cpp`
+See the [ring layout and drain loop](../../attach/nv_attach_impl/src/maps.rs).
 
 ## GPU Helper Functions
 

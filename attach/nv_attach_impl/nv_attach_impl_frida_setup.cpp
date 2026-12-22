@@ -166,7 +166,7 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 		const auto &handle = handle_itr->second;
 		SPDLOG_DEBUG("Launching kernel..");
 		if (auto err = cuLaunchKernel(
-			    handle.func, grid_dim.x, grid_dim.y, grid_dim.z,
+			    handle, grid_dim.x, grid_dim.y, grid_dim.z,
 			    block_dim.x, block_dim.y, block_dim.z, shared_mem,
 			    stream, args, nullptr);
 		    err != CUDA_SUCCESS) {
@@ -179,7 +179,7 @@ cuda_launch_kernel_common(nv_attach_impl *impl, void *original_fn_ptr,
 				     error_string ? error_string :
 						    "No description");
 			SPDLOG_ERROR("Error code: {}", (int)err);
-			log_cufunc_attrs(handle.func);
+			log_cufunc_attrs(handle);
 			// Preserve target semantics: fall back to the original
 			// runtime launch path if patched launch fails.
 			return original(func, grid_dim, block_dim, args,
@@ -282,8 +282,6 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 		SPDLOG_INFO("Patching PTXs");
 		auto fatbin_record = std::make_unique<struct fatbin_record>();
 		fatbin_record->original_ptx = extracted_ptx;
-		fatbin_record->module_pool = context->impl->module_pool;
-		fatbin_record->ptx_pool = context->impl->ptx_pool;
 
 		context->impl->fatbin_records.emplace_back(
 			std::move(fatbin_record));
@@ -319,7 +317,7 @@ static void example_listener_on_enter_impl(GumInvocationContext *ic)
 			    current_fatbin->function_addr_to_symbol.end())
 				impl.record_patched_kernel_function(
 					std::string(symbol_name),
-					itr->second.func);
+					itr->second);
 			SPDLOG_DEBUG(
 				"Registered kernel function name {} addr {:x}",
 				symbol_name, (uintptr_t)func_addr);
@@ -826,12 +824,12 @@ static cudaError_t mirror_cuda_memcpy_from_symbol(
 					CUdeviceptr dptr;
 					size_t sz;
 					auto err = cuModuleGetGlobal(
-						&dptr, &sz, ptx->module_ptr,
+						&dptr, &sz, ptx.get(),
 						name->c_str());
 					if (err != CUDA_SUCCESS && !demangled.empty()) {
 						err = cuModuleGetGlobal(
 							&dptr, &sz,
-							ptx->module_ptr,
+							ptx.get(),
 							demangled.c_str());
 					}
 					if (err != CUDA_SUCCESS)

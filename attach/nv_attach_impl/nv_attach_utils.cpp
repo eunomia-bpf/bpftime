@@ -1,68 +1,15 @@
 #include "nv_attach_utils.hpp"
-#include "trampoline_ptx.h"
-#include <cstring>
-#include <iterator>
-#include <spdlog/spdlog.h>
-#include <spdlog/fmt/fmt.h>
+#include "nv_bridge.hpp"
+#include <memory>
 #include <openssl/sha.h>
-#include <cstdlib>
-#include <cuda.h>
-namespace fmt_lib = spdlog::fmt_lib;
-namespace bpftime
-{
-namespace attach
-{
-std::string get_default_trampoline_ptx()
-{
-	return TRAMPOLINE_PTX;
-}
-std::string wrap_ptx_with_trampoline(std::string input)
-{
-	return get_default_trampoline_ptx() + input;
-}
 
-std::string rewrite_ptx_target(std::string ptx,
-			       const std::string &sm_arch)
+namespace bpftime::attach
 {
-	if (sm_arch.empty())
-		return ptx;
-
-	// Rewrite .version based on SM arch (sm_120+ needs 8.7, sm_100+ needs 8.5)
-	int sm_num = (sm_arch.size() > 3) ? std::atoi(sm_arch.c_str() + 3) : 0;
-	const char *ptx_ver = (sm_num >= 120) ? "8.7" : (sm_num >= 103) ? "8.8" : (sm_num >= 100) ? "8.5" : nullptr;
-	if (ptx_ver) {
-		auto vpos = ptx.find(".version");
-		if (vpos != std::string::npos) {
-			vpos += 8;
-			while (vpos < ptx.size() && ptx[vpos] == ' ') vpos++;
-			auto vstart = vpos;
-			while (vpos < ptx.size() && ptx[vpos] != '\n' && ptx[vpos] != ' ') vpos++;
-			if (vpos > vstart)
-				ptx.replace(vstart, vpos - vstart, ptx_ver);
-		}
-	}
-
-	// Rewrite .target
-	auto pos = ptx.find(".target");
-	if (pos == std::string::npos)
-		return ptx;
-	pos += strlen(".target");
-	while (pos < ptx.size() && (ptx[pos] == ' ' || ptx[pos] == '\t'))
-		pos++;
-	auto start = pos;
-	while (pos < ptx.size() && ptx[pos] != ' ' && ptx[pos] != '\t' &&
-	       ptx[pos] != '\n' && ptx[pos] != '\r' && ptx[pos] != ',')
-		pos++;
-	if (pos <= start)
-		return ptx;
-	ptx.replace(start, pos - start, sm_arch);
-	return ptx;
-}
-
-std::string wrap_ptx_with_trampoline_for_sm(std::string input,
-					    const std::string &sm_arch)
+std::string rewrite_ptx_target(const std::string &ptx, const std::string &sm)
 {
-	return rewrite_ptx_target(get_default_trampoline_ptx(), sm_arch) + input;
+	std::unique_ptr<char, decltype(&nv_string_free)> value(
+		nv_rewrite(ptx.c_str(), sm.c_str()), nv_string_free);
+	return value ? std::string(value.get()) : ptx;
 }
 
 std::string sha256(const void *data, size_t length)
@@ -70,84 +17,25 @@ std::string sha256(const void *data, size_t length)
 	unsigned char hash[SHA256_DIGEST_LENGTH];
 	SHA256((unsigned char *)data, length, hash);
 
-	fmt_lib::memory_buffer buffer;
-	for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-		fmt_lib::format_to(std::back_inserter(buffer), "{:02x}",
-				   hash[i]);
+	constexpr char hex[] = "0123456789abcdef";
+	std::string out;
+	out.reserve(2 * sizeof(hash));
+	for (auto b : hash) {
+		out += hex[b >> 4];
+		out += hex[b & 15];
 	}
-	return fmt_lib::to_string(buffer);
+	return out;
 }
 
 std::string get_gpu_sm_arch()
 {
-	// First check environment variable
-	const char *sm_arch_env = std::getenv("BPFTIME_SM_ARCH");
-	if (sm_arch_env && sm_arch_env[0] != '\0') {
-		SPDLOG_INFO("Using SM arch from BPFTIME_SM_ARCH: {}",
-			    sm_arch_env);
-		return sm_arch_env;
-	}
-
-	// Auto-detect from CUDA driver
-	CUdevice device;
-	int major = 0, minor = 0;
-
-	// Prefer current context if one exists; otherwise fall back to device 0.
-	CUresult err = cuCtxGetDevice(&device);
-	if (err != CUDA_SUCCESS) {
-		SPDLOG_INFO(
-			"cuCtxGetDevice failed with {}, falling back to device 0 for SM arch detection",
-			(int)err);
-
-		err = cuInit(0);
-		if (err != CUDA_SUCCESS) {
-			SPDLOG_WARN(
-				"Failed to initialize CUDA driver ({}), falling back to sm_61",
-				(int)err);
-			return "sm_61";
-		}
-
-		err = cuDeviceGet(&device, 0);
-		if (err != CUDA_SUCCESS) {
-			SPDLOG_WARN(
-				"Failed to get CUDA device 0 ({}), falling back to sm_61",
-				(int)err);
-			return "sm_61";
-		}
-	}
-
-	err = cuDeviceGetAttribute(&major,
-				   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-				   device);
-	if (err != CUDA_SUCCESS) {
-		SPDLOG_WARN(
-			"Failed to get compute capability major ({}), falling back to sm_61",
-			(int)err);
+	if (auto *arch = std::getenv("BPFTIME_SM_ARCH"); arch && *arch)
+		return arch;
+	int sm = nv_compute_capability();
+	if (!sm)
 		return "sm_61";
-	}
-
-	err = cuDeviceGetAttribute(&minor,
-				   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-				   device);
-	if (err != CUDA_SUCCESS) {
-		SPDLOG_WARN(
-			"Failed to get compute capability minor ({}), falling back to sm_61",
-			(int)err);
-		return "sm_61";
-	}
-
-	std::string sm_arch = "sm_" + std::to_string(major * 10 + minor);
-	SPDLOG_INFO("Auto-detected GPU SM arch: {} (compute capability {}.{})",
-		    sm_arch, major, minor);
-
-	if (setenv("BPFTIME_SM_ARCH", sm_arch.c_str(), 1) != 0) {
-		SPDLOG_WARN(
-			"Failed to set BPFTIME_SM_ARCH environment variable to {}",
-			sm_arch);
-	}
-
-	return sm_arch;
+	auto arch = "sm_" + std::to_string(sm);
+	setenv("BPFTIME_SM_ARCH", arch.c_str(), 1);
+	return arch;
 }
-
-} // namespace attach
-} // namespace bpftime
+} // namespace bpftime::attach

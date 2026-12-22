@@ -161,7 +161,7 @@ These macros are automatically set by CMake when the corresponding option is ena
 | Macro | Set by | Description |
 |-------|--------|-------------|
 | `BPFTIME_ENABLE_CUDA_ATTACH` | `-DBPFTIME_ENABLE_CUDA_ATTACH=ON` | Guards all CUDA-specific code in the runtime, agent, syscall-server, daemon, and tools. |
-| `BPFTIME_ENABLE_GDRCOPY` | `-DBPFTIME_ENABLE_GDRCOPY=ON` | Guards GDRCopy acceleration code paths in `runtime/src/bpf_map/gpu/nv_gpu_gdrcopy.cpp`. |
+| `BPFTIME_ENABLE_GDRCOPY` | `-DBPFTIME_ENABLE_GDRCOPY=ON` | Guards GDRCopy acceleration code paths in `attach/nv_attach_impl/src/gdr.rs`. |
 | `BPFTIME_HAVE_GDRAPI_H` | Auto-detected (presence of `<gdrapi.h>`) | Set automatically when the GDRCopy header is found during compilation. Enables native `gdr_t`/`gdr_mh_t` type usage instead of the bundled stub declarations. |
 
 ---
