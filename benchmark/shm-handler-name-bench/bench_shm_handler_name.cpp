@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-// Compare string and inline name storage. Skip the long-name stress test
-// on versions without a spill pool.
 #include "bpftime_shm.h"
 #include <algorithm>
 #include <atomic>
@@ -11,15 +9,13 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
 namespace {
-// Mirrors BPFTIME_LONG_NAME_SLOTS (32); kept local so the harness also
-// compiles on master, which has no long-name pool.
-constexpr int kSpillSlots = 32;
 constexpr int kHandlers = 4000, kRounds = 9, kIters = 20000, kNameLen = 200;
 using ns = std::chrono::duration<double, std::nano>;
 
 template <class Make>
-void ctor_dtor(const char *label, Make make)
+bool ctor_dtor(const char *label, Make make)
 {
 	double ctor[kRounds], dtor[kRounds];
 	for (int r = 0; r < kRounds; ++r) {
@@ -29,7 +25,11 @@ void ctor_dtor(const char *label, Make make)
 		for (int i = 0; i < kHandlers; ++i)
 			hs.emplace_back(make(i));
 		auto t1 = std::chrono::steady_clock::now();
-		for(int fd:hs)bpftime_close(fd);
+		for (int fd : hs) {
+			if (fd < 0)
+				return false;
+			bpftime_close(fd);
+		}
 		auto t2 = std::chrono::steady_clock::now();
 		ctor[r] = ns(t1 - t0).count();
 		dtor[r] = ns(t2 - t1).count();
@@ -39,10 +39,10 @@ void ctor_dtor(const char *label, Make make)
 	std::printf("RESULT %-7s construct=%8.2f ns/op  destruct=%8.2f ns/op\n",
 		    label, ctor[kRounds / 2] / kHandlers,
 		    dtor[kRounds / 2] / kHandlers);
+	return true;
 }
 
-void spill_stress(const char *label, int writers, int readers,
-		  int slots)
+bool spill_stress(const char *label, int writers, int readers)
 {
 	std::atomic<bool> stop{ false };
 	std::atomic<uint64_t> mismatch{ 0 }, reads{ 0 }, stored{ 0 };
@@ -51,11 +51,11 @@ void spill_stress(const char *label, int writers, int readers,
 		std::fill(name, name + kNameLen - 1, char('a' + tid));
 		name[kNameLen - 1] = '\0';
 		for (int i = 0; i < kIters; ++i) {
-			int idx = bpftime_kprobe_create(tid,name,0,false,0);
-			if (idx < 0) { // Pool briefly full: retry, no leak.
-				std::this_thread::yield();
-				--i;
-				continue;
+			int idx = bpftime_uprobe_create(tid, getpid(), name,
+						       0, false, 0);
+			if (idx < 0) {
+				++mismatch;
+				break;
 			}
 			const char *got = bpftime_handler_name(idx);
 			if (!got || std::string_view(got) !=
@@ -67,9 +67,8 @@ void spill_stress(const char *label, int writers, int readers,
 	};
 	auto reader = [&]() {
 		while (!stop.load(std::memory_order_acquire))
-			for (std::size_t i = 0;
-			     i < static_cast<std::size_t>(slots); ++i)
-				if (bpftime_handler_name(static_cast<int>(i)))
+			for (int i = 0; i < writers; ++i)
+				if (bpftime_handler_name(i))
 					++reads;
 	};
 	std::vector<std::thread> ts;
@@ -84,6 +83,8 @@ void spill_stress(const char *label, int writers, int readers,
 	for (auto &t : ts)
 		if (t.joinable())
 			t.join();
+	if (!stored)
+		return false;
 	std::printf("RESULT %-7s spill store/release=%8.2f ns/op  stores=%llu"
 		    "  reads=%llu  mismatches=%llu\n",
 		    label,
@@ -92,19 +93,27 @@ void spill_stress(const char *label, int writers, int readers,
 		    (unsigned long long)stored.load(),
 		    (unsigned long long)reads.load(),
 		    (unsigned long long)mismatch.load());
+	return mismatch == 0;
 }
 } // namespace
 
 int main()
 {
-	const char *name = "bpftime-shm-handler-name-bench";
-	(void)setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1);
-	bpftime_rs_shm_remove(name);
-	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-    ctor_dtor("map",[](int i){return bpftime_maps_create(i,"benchmark-map-handler-name",{.type=2,.key_size=4,.value_size=4,.max_ents=1});});
-    ctor_dtor("uprobe",[](int i){return bpftime_uprobe_create(i,getpid(),"/opt/training/site-packages/native/libtarget.so",0,false,0);});
-    spill_stress("1thr",1,1,kSpillSlots);
-    spill_stress("4thr",4,4,kSpillSlots);
-    bpftime_destroy_global_shm();
-    bpftime_rs_shm_remove(name);
+	char name[64];
+	std::snprintf(name, sizeof(name), "bpftime-name-%d", getpid());
+	if (setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1))
+		return 1;
+	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
+	if (!bpftime_global_shm_is_initialized())
+		return 1;
+	bool ok = ctor_dtor("map", [](int i) {
+		return bpftime_maps_create(i, "benchmark-map-handler-name",
+			{ .type = 2, .key_size = 4, .value_size = 4, .max_ents = 1 });
+	}) && ctor_dtor("uprobe", [](int i) {
+		return bpftime_uprobe_create(i, getpid(),
+			"/opt/training/site-packages/native/libtarget.so", 0, false, 0);
+	}) && spill_stress("1thr", 1, 1) && spill_stress("4thr", 4, 4);
+	bpftime_destroy_global_shm();
+	bpftime_remove_global_shm();
+	return ok ? 0 : 1;
 }
