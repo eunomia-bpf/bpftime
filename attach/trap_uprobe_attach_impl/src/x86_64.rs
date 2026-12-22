@@ -73,16 +73,12 @@ pub fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
             _ => return None,
         };
     // The relocation slot stores one word. Never copy a partial instruction.
-    if len > size_of::<u32>() {
-        return None;
-    }
     let mut bytes = [0; 4];
-    for (i, dst) in bytes.iter_mut().take(len).enumerate() {
+    for (i, dst) in bytes.get_mut(..len)?.iter_mut().enumerate() {
         *dst = byte(i)?;
     }
-    let orig = u32::from_le_bytes(bytes);
     Some(Instruction {
-        orig,
+        orig: u32::from_le_bytes(bytes),
         len,
         trap: BREAK,
         emulate: false,
