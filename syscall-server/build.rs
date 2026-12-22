@@ -2,6 +2,13 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(native_tests)");
+    println!("cargo:rerun-if-env-changed=BPFTIME_TEST_RSP");
+    if let Ok(path) = env::var("BPFTIME_TEST_RSP") {
+        println!("cargo:rerun-if-changed={path}");
+        println!("cargo:rustc-cfg=native_tests");
+        println!("cargo:rustc-link-arg=@{path}");
+    }
     println!("cargo:rerun-if-env-changed=DEFAULT_LOGGER_OUTPUT_PATH");
     println!(
         "cargo:rustc-env=DEFAULT_LOGGER_OUTPUT_PATH={}",

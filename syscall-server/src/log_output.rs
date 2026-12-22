@@ -29,11 +29,10 @@ const EMPTY: Record = Record {
 unsafe extern "C" {
     fn bpftime_shm_log_ring_drain(out: *mut Record, count: usize) -> usize;
     fn bpftime_log_level(console: bool) -> i32;
+    #[cfg(any(test, feature = "context", feature = "notifier"))]
     fn bpftime_log_emit(level: i32, data: *const u8, len: usize);
 }
-#[export_name = "bpftime_log_busy"]
 static BUSY: AtomicBool = AtomicBool::new(false);
-#[export_name = "bpftime_log_enabled"]
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
 struct Output {
@@ -286,29 +285,28 @@ impl Output {
         }
     }
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_log_message(level: i32, data: *const u8, len: usize) {
-    if bpftime_global_shm_is_initialized() {
-        bpftime_log_emit(level, data, len);
+#[cfg(any(test, feature = "context", feature = "notifier"))]
+pub(super) fn message(level: i32, bytes: &[u8]) {
+    if !ENABLED.load(Acquire) {
         return;
     }
-    if !ENABLED.load(Acquire) || data.is_null() {
+    if bpftime_global_shm_is_initialized() {
+        unsafe { bpftime_log_emit(level, bytes.as_ptr(), bytes.len()) }
         return;
     }
     with_output(|out| {
-        let n = len.min(1008);
+        let data = &bytes[..bytes.len().min(1008)];
         if out.standalone {
-            out.emit(2, level, core::slice::from_raw_parts(data, n));
+            out.emit(2, level, data);
         } else if let Some(r) = out.batch.get_mut(out.staged) {
             r.level = level;
-            r.len = n as u32;
-            core::ptr::copy_nonoverlapping(data, r.data.as_mut_ptr(), n);
+            r.len = data.len() as u32;
+            r.data[..data.len()].copy_from_slice(data);
             out.staged += 1;
         }
     });
 }
-#[export_name = "bpftime_log_drain"]
-pub(super) extern "C" fn drain(final_batch: bool) {
+pub(super) fn drain(final_batch: bool) {
     if !ENABLED.load(Acquire) {
         return;
     }
@@ -360,8 +358,7 @@ unsafe extern "C" fn bpftime_setup_cli_logging() -> i32 {
     }
 }
 
-#[no_mangle]
-pub(super) unsafe extern "C" fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
+pub(super) unsafe fn bpftime_log_setup(target: Name, minimum: i32, standalone: bool) {
     with_output(|out| {
         ENABLED.store(false, Release);
         out.file = None;
@@ -377,8 +374,145 @@ pub(super) unsafe extern "C" fn bpftime_log_setup(target: Name, minimum: i32, st
         }
     });
 }
-pub(super) fn message(level: i32, bytes: &[u8]) {
-    if ENABLED.load(Acquire) {
-        unsafe { bpftime_log_message(level, bytes.as_ptr(), bytes.len()) }
+#[cfg(all(test, native_tests))]
+mod tests {
+    use super::*;
+    use crate::context::tests::*;
+    use std::{
+        ffi::CString,
+        format, fs,
+        io::{Read, Write},
+        os::unix::{io::AsRawFd, net::UnixStream},
+        vec,
+    };
+    #[test]
+    fn console() {
+        isolated(
+            &["full", "active", "busy", "pipe", "socket"],
+            |case| unsafe {
+                unsafe extern "C" {
+                    fn alarm(n: u32) -> u32;
+                }
+                let (mut reader, mut writer) = std::io::pipe().unwrap();
+                let (sock, peer) = UnixStream::pair().unwrap();
+                drop(peer);
+                let dest = if case == "socket" {
+                    sock.as_raw_fd()
+                } else {
+                    writer.as_raw_fd()
+                };
+                assert_eq!(dup2(dest, 2), 2);
+                if case != "busy" {
+                    bpftime_initialize_global_shm(0)
+                } else {
+                    bpftime_destroy_global_shm()
+                }
+                bpftime_log_setup(c"console".as_ptr(), 2, false);
+                assert!(ENABLED.load(Acquire));
+                match case {
+                    "full" => {
+                        alarm(2);
+                        let flags = fcntl(2, 3);
+                        let n = fcntl(2, 1032);
+                        assert!(flags >= 0 && flags & 0o4000 == 0 && n > 0);
+                        writer.write_all(&vec![0; n as usize]).unwrap();
+                        message(-1, b"full");
+                        drain(false);
+                        assert!(ENABLED.load(Acquire));
+                        assert_eq!(fcntl(2, 3), flags);
+                    }
+                    "active" => {
+                        let mask = || {
+                            let mut m = [0; 16];
+                            assert_eq!(pthread_sigmask(2, core::ptr::null(), &mut m), 0);
+                            m[0]
+                        };
+                        let before = mask();
+                        message(-1, b"active");
+                        drain(false);
+                        assert_eq!(mask(), before);
+                        writer.write_all(b"/").unwrap();
+                        message(-1, b"exit");
+                        drain(true);
+                    }
+                    "busy" => {
+                        message(2, b"first");
+                        BUSY.store(true, Release);
+                        message(2, b"busy");
+                        BUSY.store(false, Release);
+                        message(2, b"last");
+                        drain(false);
+                    }
+                    _ => {
+                        drop(reader);
+                        signal(13, 0);
+                        let mut m = [0; 16];
+                        m[0] = 1 << 12;
+                        assert_eq!(pthread_sigmask(1, &m, null_mut()), 0);
+                        message(-1, b"closed");
+                        *__errno_location() = 33;
+                        drain(false);
+                        assert_eq!(*__errno_location(), 33);
+                        return;
+                    }
+                }
+                if case != "full" {
+                    drop(writer);
+                    assert_eq!(dup2(1, 2), 2);
+                    let mut output = std::string::String::new();
+                    reader.read_to_string(&mut output).unwrap();
+                    assert_eq!(
+                        output,
+                        if case == "busy" {
+                            "[info] first\n[info] last\n"
+                        } else {
+                            "active/exit"
+                        }
+                    );
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn file_batches_and_rotation() {
+        isolated(&["direct", "redirect", "rotate"], |case| unsafe {
+            bpftime_initialize_global_shm(0);
+            let path = format!("/tmp/bpftime-log-{}", getpid());
+            let file = fs::File::create_new(&path).unwrap();
+            let name = CString::new(path.as_str()).unwrap();
+            if case == "rotate" {
+                file.set_len(CAP as u64).unwrap()
+            }
+            let target = if case == "redirect" {
+                assert_eq!(dup2(file.as_raw_fd(), 2), 2);
+                c"console"
+            } else {
+                &name
+            };
+            bpftime_log_setup(target.as_ptr(), 2, false);
+            assert!(ENABLED.load(Acquire));
+            if case == "rotate" {
+                message(-1, b"x");
+                assert_eq!(setrlimit(7, &[0, 0]), 0);
+                *__errno_location() = 33;
+                drain(false);
+                assert_eq!(*__errno_location(), 33);
+                assert!(!ENABLED.load(Acquire));
+                fs::remove_file(format!("{path}.1")).unwrap();
+            } else {
+                let data = core::array::from_fn::<_, 200, _>(|i| b'A' + (i % 26) as u8);
+                for (i, b) in data.iter().enumerate() {
+                    message(-1, core::slice::from_ref(b));
+                    if (i + 1) % 64 == 0 {
+                        drain(false);
+                        assert_eq!(file.metadata().unwrap().len(), (i + 1) as u64)
+                    }
+                }
+                drain(true);
+                assert_eq!(fs::read(&path).unwrap(), data);
+                fs::remove_file(path).unwrap();
+            }
+        })
     }
 }

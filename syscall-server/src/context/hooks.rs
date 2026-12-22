@@ -6,7 +6,7 @@ fn writable(flags: i32) -> bool {
     flags & (3 | 0o100 | 0o1000) != 0
 }
 
-unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
+pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
     let redirected = active()
         && utils::bpftime_redirect_at(
@@ -39,8 +39,11 @@ unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 
     }
     native(fd)
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
+#[cfg_attr(
+    all(test, not(native_tests)),
+    allow(dead_code, reason = "fopen needs the linked runtime")
+)]
+pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
     let write = !flags.is_null()
         && CStr::from_ptr(flags)
@@ -154,7 +157,7 @@ unsafe fn limit(pid: i64, resource: i64, new: i64, old: i64) -> i64 {
     }
     rc
 }
-unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
+pub(super) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     let [a, b, c, d, e, f] = args;
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
@@ -204,23 +207,14 @@ unsafe extern "C" fn bpftime_syscall_server__dispatch_raw_syscall(
 ) -> i64 {
     dispatch(n, [a, b, c, d, e, f])
 }
-#[no_mangle]
-unsafe extern "C" fn bpftime_posix(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    edge(dispatch(n, [a, b, c, d, e, f]))
-}
-#[no_mangle]
-unsafe extern "C" fn bpftime_open(p: Name, f: i32, m: u32) -> i32 {
-    posix(open_file(None, p, f, m))
-}
-
-#[cfg(feature = "preload")]
+#[cfg(all(feature = "preload", not(test)))]
 mod exports {
     use super::*;
     // Linux LP64 places integer varargs in the same slots as fixed arguments.
     // Forward the six syscall words verbatim, including unused register slots.
     #[no_mangle]
     unsafe extern "C" fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-        bpftime_posix(n, a, b, c, d, e, f)
+        edge(dispatch(n, [a, b, c, d, e, f]))
     }
     macro_rules! alias {
         ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $body:expr;)*) => {
