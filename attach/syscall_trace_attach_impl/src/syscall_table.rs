@@ -37,17 +37,14 @@ fn number(name: &str) -> Option<i32> {
 }
 
 pub fn synthetic(event: &str) -> i32 {
-    match event {
-        "raw_syscalls/sys_enter" => BASE,
-        "raw_syscalls/sys_exit" => BASE + 1,
-        _ => event
-            .strip_prefix(ENTER)
-            .or_else(|| event.strip_prefix(LEAVE))
-            .and_then(number)
-            .map_or(0, |nr| {
-                BASE + 2 * (nr + 1) + i32::from(event.starts_with(LEAVE))
-            }),
-    }
+    let (name, exit) = match event {
+        "raw_syscalls/sys_enter" => return BASE,
+        "raw_syscalls/sys_exit" => return BASE + 1,
+        _ if let Some(name) = event.strip_prefix(ENTER) => (name, 0),
+        _ if let Some(name) = event.strip_prefix(LEAVE) => (name, 1),
+        _ => return 0,
+    };
+    number(name).map_or(0, |nr| BASE + 2 * (nr + 1) + exit)
 }
 
 fn lookup(id: i32) -> Option<Probe> {
@@ -72,20 +69,20 @@ fn lookup(id: i32) -> Option<Probe> {
         }
     }
     for &(name, nr) in CALLS {
-        for (prefix, enter) in [(ENTER, true), (LEAVE, false)] {
-            if matches(prefix, name)? {
-                return Some(Probe {
-                    nr,
-                    enter,
-                    ..DEFAULT
-                });
-            }
+        let enter = matches(ENTER, name)?;
+        if enter || matches(LEAVE, name)? {
+            return Some(Probe {
+                nr,
+                enter,
+                ..DEFAULT
+            });
         }
     }
     None
 }
 
 pub fn parse(s: &str) -> Result<Probe, i32> {
+    let mut probe = DEFAULT;
     let (name, abi) = match s {
         "__sys_connect" => ("connect", 3),
         "__sys_accept4" => ("accept4", 4),
@@ -100,11 +97,9 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
         ),
     };
     if !name.is_empty() {
-        return Ok(Probe {
-            nr: number(name).ok_or(-2)?,
-            abi,
-            ..DEFAULT
-        });
+        probe.nr = number(name).ok_or(-2)?;
+        probe.abi = abi;
+        return Ok(probe);
     }
     if s.starts_with('+') {
         return Err(-22);
@@ -113,13 +108,10 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
     if id < BASE {
         return lookup(id).ok_or(-17);
     }
-    let nr = (id - BASE) / 2 - 1;
-    if nr >= 0 && !CALLS.iter().any(|p| p.1 == nr) {
+    probe.nr = (id - BASE) / 2 - 1;
+    if probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr) {
         return Err(-22);
     }
-    Ok(Probe {
-        nr,
-        enter: id & 1 == 0,
-        ..DEFAULT
-    })
+    probe.enter = id & 1 == 0;
+    Ok(probe)
 }

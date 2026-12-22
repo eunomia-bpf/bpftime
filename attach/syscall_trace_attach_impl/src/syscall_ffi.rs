@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
 use super::syscall_table::{self, Probe, DEFAULT};
-use super::syscall_trace::{Slots, EXEC_EVENT, EXIT_EVENT};
+use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Override, Str};
 use bpftime_attach_common::linux;
-use core::ffi::{c_char, CStr};
+use core::cell::Cell;
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering::*};
@@ -67,7 +68,7 @@ unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
             p.cast::<Link>().add(i).write(src.cast::<Link>().read());
         }
     }
-    static mut LINKS: MaybeUninit<[Link; 1024]> = MaybeUninit::uninit();
+    static mut LINKS: MaybeUninit<[Link; CAPACITY]> = MaybeUninit::uninit();
     let t = (&raw mut INSTANCE).cast::<Trace>();
     t.write(Trace {
         callbacks: (&raw mut LINKS).cast(),
@@ -94,25 +95,28 @@ unsafe extern "C" fn bpftime_trace_register(ctx: Addr) -> i32 {
 }
 
 // The private event is an opaque word, never dereferenced as a pointer.
-unsafe extern "C" fn bpftime_trace_event(_: Addr, s: *const c_char, out: *mut Addr) -> i32 {
-    let text = CStr::from_ptr(s).to_bytes();
+unsafe extern "C" fn bpftime_trace_event(_: Addr, s: Str, out: *mut Addr) -> i32 {
     let mut p = DEFAULT;
-    let rc = bpftime_trace_parse(s, text.len(), Some(&mut p));
+    let rc = bpftime_trace_parse(s, CStr::from_ptr(s).count_bytes(), Some(&mut p));
     let [a, b, c, d] = p.nr.to_ne_bytes();
     let word = usize::from_ne_bytes([a, b, c, d, p.enter as u8, p.event, p.abi, 0]);
     out.write(core::ptr::without_provenance_mut(word));
     rc
 }
 unsafe extern "C" fn bpftime_trace_arm(t: Addr, f: Run, p: Addr, e: Addr, k: i32) -> i32 {
+    let [a, b, c, d, enter, event, abi, _] = e.addr().to_ne_bytes();
+    let probe = Probe {
+        nr: i32::from_ne_bytes([a, b, c, d]),
+        enter: enter != 0,
+        event,
+        abi,
+    };
     let mut link = (f, p);
-    let bytes = e.addr().to_ne_bytes();
-    // Read only the fields defined by bpftime_trace_event.
-    let probe = bytes.as_ptr().cast::<Probe>().read_unaligned();
     bpftime_trace_attach(&*t.cast(), k, Some(&probe), (&raw mut link).cast())
 }
 
 extern "C" {
-    fn __errno_location() -> *mut i32;
+    fn __errno_location() -> *mut Cell<i32>;
     fn syscall(nr: isize, ...) -> isize;
 }
 
@@ -137,20 +141,13 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     }
     let mut buf = [0; 16];
     let n = linux::with_file(path, 0, |fd| linux::read(fd, &mut buf))?;
-    let id = core::str::from_utf8(buf.get(..n)?)
-        .ok()?
-        .trim_ascii()
-        .parse()
-        .ok()?;
+    let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+    let id = text.trim_ascii().parse().ok()?;
     (id >= 0).then_some(id)
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_trace_parse(
-    s: *const c_char,
-    len: usize,
-    out: Option<&mut Probe>,
-) -> i32 {
+unsafe extern "C" fn bpftime_trace_parse(s: Str, len: usize, out: Option<&mut Probe>) -> i32 {
     let bytes = if len == 0 {
         &[]
     } else {
@@ -160,14 +157,9 @@ unsafe extern "C" fn bpftime_trace_parse(
     let Some(out) = out else {
         return syscall_table::synthetic(text);
     };
-    *out = DEFAULT;
-    match syscall_table::parse(text) {
-        Ok(probe) => {
-            *out = probe;
-            0
-        }
-        Err(e) => e,
-    }
+    let probe = syscall_table::parse(text);
+    *out = probe.unwrap_or(DEFAULT);
+    probe.err().unwrap_or(0)
 }
 
 pub fn tid() -> i32 {
@@ -175,33 +167,36 @@ pub fn tid() -> i32 {
 }
 
 pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
-    let slot = unsafe { __errno_location() };
-    let saved = unsafe { *slot };
+    let slot = unsafe { &*__errno_location() };
+    let saved = slot.get();
     let ret = run();
-    unsafe { *slot = saved };
+    slot.set(saved);
     ret
 }
 
 impl Trace {
     pub fn with_override(&self, run: impl FnOnce()) -> Option<i64> {
-        extern "C" fn set(out: Addr, _: u64, value: u64) {
-            unsafe { *out.cast::<Option<i64>>() = Some(value as i64) };
+        unsafe extern "C" fn set(out: Addr, _: u64, value: u64) {
+            out.cast::<Option<i64>>().write(Some(value as i64));
         }
         let mut value = None;
-        unsafe {
-            let slot = &raw mut (*super::bpftime_callback_state()).override_cb;
-            let old = slot.replace(Override {
-                set: Some(set),
-                data: (&raw mut value).cast(),
-            });
-            run();
-            slot.write(old);
-        }
+        let slot = unsafe {
+            let state = super::bpftime_callback_state();
+            let ptr = &raw mut (*state).override_cb;
+            &*ptr.cast::<Cell<Override>>()
+        };
+        let old = slot.replace(Override {
+            set: Some(set),
+            data: (&raw mut value).cast(),
+        });
+        run();
+        slot.set(old);
         value
     }
 
-    pub fn run<T>(&self, index: usize, data: &mut T, len: usize) {
-        unsafe { (self.run)(self.callbacks, index, core::ptr::from_mut(data).cast(), len) };
+    pub fn run<T>(&self, index: usize, data: &mut [T]) {
+        let len = size_of_val(data);
+        unsafe { (self.run)(self.callbacks, index, data.as_mut_ptr().cast(), len) };
     }
 }
 
@@ -215,7 +210,7 @@ extern "C" fn bpftime_trace_attach(t: &Trace, kind: i32, data: Option<&Probe>, c
 unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
     let t = &*t.cast::<Trace>();
     t.slots
-        .detach(id, |i| unsafe { (t.store)(t.callbacks, i, null_mut()) })
+        .detach(id, |i| (t.store)(t.callbacks, i, null_mut()))
 }
 
 #[no_mangle]
@@ -262,8 +257,7 @@ extern "C" fn _bpftime__syscall_dispatcher(
 
 #[no_mangle]
 extern "C" fn _bpftime__setup_syscall_hooker_callback(hook: Option<&mut Hook>) {
-    let Some(hook) = hook else { return };
-    if !CURRENT.load(Acquire).is_null() {
+    if let Some(hook) = hook.filter(|_| !CURRENT.load(Acquire).is_null()) {
         install_syscall_hook(hook);
     }
 }
@@ -271,14 +265,8 @@ extern "C" fn _bpftime__setup_syscall_hooker_callback(hook: Option<&mut Hook>) {
 #[test]
 fn linux_open_flags() {
     assert_eq!(linux::O_CLOEXEC, 0x80000);
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    assert_eq!(O_DIRECTORY, 0x4000);
-    #[cfg(any(
-        target_arch = "x86_64",
-        target_arch = "riscv64",
-        target_arch = "loongarch64"
-    ))]
-    assert_eq!(O_DIRECTORY, 0x10000);
+    let arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
+    assert_eq!(O_DIRECTORY, if arm { 0x4000 } else { 0x10000 });
 }
 
 #[no_mangle]

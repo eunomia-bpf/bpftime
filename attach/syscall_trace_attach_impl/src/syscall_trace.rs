@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 const SYSCALLS: usize = 512;
 const GLOBAL: usize = SYSCALLS * 2;
-const CAPACITY: usize = 1024;
+pub const CAPACITY: usize = 1024;
 const FORK_EVENT: usize = GLOBAL + 2;
 pub const EXEC_EVENT: usize = GLOBAL + 3;
 pub const EXIT_EVENT: usize = GLOBAL + 4;
@@ -66,44 +66,37 @@ impl Slots {
         if !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE) {
             return -95;
         }
-        let Some(&Probe {
-            nr,
-            enter,
-            event,
-            abi,
-        }) = data
-        else {
-            return -22;
-        };
-        if event != 0 && kind != TRACEPOINT {
+        let Some(p) = data else { return -22 };
+        if p.event != 0 && kind != TRACEPOINT {
             return -95;
         }
-        let key = match event {
+        let nr = p.nr;
+        let key = match p.event {
             0 if (-1..SYSCALLS as i32).contains(&nr) => {
                 let base = if nr == -1 { GLOBAL } else { nr as usize * 2 };
-                base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !enter))
+                base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !p.enter))
             }
-            1..=3 => GLOBAL + 1 + event as usize,
+            1..=3 => GLOBAL + 1 + p.event as usize,
             _ => return -22,
         };
-        let abi = if kind == TRACEPOINT { TRACE } else { abi };
+        let abi = if kind == TRACEPOINT { TRACE } else { p.abi };
         for (i, slot) in self.entries.iter().enumerate() {
-            if slot.compare_exchange(0, RESERVED, SeqCst, Relaxed).is_ok() {
-                if self.pinned(i) {
-                    slot.store(0, Release);
-                    continue;
-                }
-                // Keep live ids distinct even after the generation wraps.
-                let generation =
-                    self.next.fetch_add(1, Relaxed) % (i32::MAX as u32 / CAPACITY as u32);
-                let id = generation * CAPACITY as u32 + i as u32 + 1;
-                let word = (u64::from(id) << 32) | ((key as u64) << 8) | u64::from(abi);
-                store(i);
-                self.used.fetch_max(i as u32 + 1, Relaxed);
-                self.update_counts(word, 1);
-                slot.store(word, Release);
-                return id as i32;
+            if slot.compare_exchange(0, RESERVED, SeqCst, Relaxed).is_err() {
+                continue;
             }
+            if self.pinned(i) {
+                slot.store(0, Release);
+                continue;
+            }
+            // Keep live ids distinct even after the generation wraps.
+            let generation = self.next.fetch_add(1, Relaxed) % (i32::MAX as u32 / CAPACITY as u32);
+            let id = generation * CAPACITY as u32 + i as u32 + 1;
+            let word = (u64::from(id) << 32) | ((key as u64) << 8) | u64::from(abi);
+            store(i);
+            self.used.fetch_max(i as u32 + 1, Relaxed);
+            self.update_counts(word, 1);
+            slot.store(word, Release);
+            return id as i32;
         }
         -28
     }
@@ -167,7 +160,8 @@ impl Trace {
             ctx[1] = tid;
             ctx[6] = tid;
             ctx[11] = child;
-            self.run(i, &mut ctx, if key == FORK_EVENT { 48 } else { 8 });
+            let words = if key == FORK_EVENT { ctx.len() } else { 2 };
+            self.run(i, &mut ctx[..words]);
         });
     }
 
@@ -186,10 +180,10 @@ impl Trace {
                         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                         self.kprobe(i, abi, call, ret);
                     } else if let Some(value) = ret {
-                        self.run(i, &mut [0, call[0], value], 24);
+                        self.run(i, &mut [0, call[0], value]);
                     } else {
                         let [nr, a, b, c, d, e, f, ..] = *call;
-                        self.run(i, &mut [0, nr, a, b, c, d, e, f], 64);
+                        self.run(i, &mut [0, nr, a, b, c, d, e, f]);
                     }
                 });
             }
@@ -224,7 +218,7 @@ impl Trace {
             r[32] = ip;
             (r, [0, 1, 2, 3, 4, 5, 3, 0])
         };
-        let mut inner = regs;
+        let mut inner;
         if let Some(value) = ret {
             regs[rv] = value;
         } else if matches!(abi, 1 | 2) {
@@ -235,19 +229,12 @@ impl Trace {
                 regs[p4] = d;
             }
         } else {
-            inner.fill(0);
-            [
-                inner[p1],
-                inner[p2],
-                inner[p3],
-                inner[sys4],
-                inner[p5],
-                inner[p6],
-            ] = [a, b, c, d, e, f];
+            inner = regs.map(|_| 0);
+            let r = &mut inner;
+            [r[p1], r[p2], r[p3], r[sys4], r[p5], r[p6]] = [a, b, c, d, e, f];
             regs[p1] = inner.as_mut_ptr() as i64;
         }
-        let size = size_of_val(&regs);
-        self.run(i, &mut regs, size);
+        self.run(i, &mut regs);
     }
 
     pub fn dispatch(&self, call: &[i64; 10], original: impl FnOnce() -> i64) -> i64 {
