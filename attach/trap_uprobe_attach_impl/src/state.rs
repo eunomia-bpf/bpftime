@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{arch, os, Entry};
+use super::{arch, entries, os, Entry, Site, OVERRIDE};
+use core::cell::Cell;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
 
 // Only control operations serialize. Signal handlers never acquire this flag.
@@ -14,18 +15,79 @@ const RESET: usize = 1 << 31;
 const BIAS: u64 = 1 << 32;
 const GENERATION: u64 = BIAS << 1;
 
-// Lives in the thread's existing signal slot, separate from pending returns.
-pub(super) struct ActiveStack {
-    frames: [AtomicPtr<Entry>; ACTIVE_DEPTH],
-    depth: AtomicUsize,
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub function: usize,
+    pub ret: u64,
+    pub sp: u64,
 }
 
-impl ActiveStack {
+// Shared only with nested traps on the owning thread. Helpers may run
+// while a callback is live, so updates never borrow the whole state mutably.
+pub(super) struct Slot {
+    pub owned: AtomicBool,
+    frames: [AtomicPtr<Entry>; ACTIVE_DEPTH],
+    depth: AtomicUsize,
+    stack: [Cell<Frame>; MAX_DEPTH],
+    pending: Cell<usize>,
+    pub regs: Cell<*const arch::Regs>,
+    pub returning: Cell<bool>,
+    pub replacement: Cell<Option<u64>>,
+}
+impl Slot {
     pub const fn new() -> Self {
+        const EMPTY: Frame = Frame {
+            function: 0,
+            ret: 0,
+            sp: 0,
+        };
         Self {
+            owned: AtomicBool::new(false),
             frames: [const { AtomicPtr::new(core::ptr::null_mut()) }; ACTIVE_DEPTH],
             depth: AtomicUsize::new(0),
+            stack: [const { Cell::new(EMPTY) }; MAX_DEPTH],
+            pending: Cell::new(0),
+            regs: Cell::new(core::ptr::null()),
+            returning: Cell::new(false),
+            replacement: Cell::new(None),
         }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.regs.get().is_null() && self.pending.get() == 0
+    }
+
+    pub fn reset(&self) {
+        self.pending.set(0);
+        self.regs.set(core::ptr::null());
+        self.replacement.set(None);
+        self.returning.set(false);
+        self.depth.store(0, Relaxed);
+        for frame in &self.frames {
+            frame.store(core::ptr::null_mut(), Relaxed);
+        }
+        self.owned.store(false, Release);
+    }
+
+    pub fn push(&self, frame: Frame) -> bool {
+        let pending = self.pending.get();
+        let Some(slot) = self.stack.get(pending) else {
+            return false;
+        };
+        slot.set(frame);
+        self.pending.set(pending + 1);
+        true
+    }
+
+    pub fn pop(&self, sp: u64) -> Option<Frame> {
+        while let Some(pending) = self.pending.get().checked_sub(1) {
+            self.pending.set(pending);
+            let frame = self.stack.get(pending)?.get();
+            if frame.sp.wrapping_add(8) >= sp {
+                return Some(frame);
+            }
+        }
+        None
     }
 
     pub fn enter(&self, entry: &Entry) -> bool {
@@ -77,13 +139,6 @@ impl ActiveStack {
             }
         }
     }
-
-    pub fn clear(&self) {
-        self.depth.store(0, Relaxed);
-        for frame in &self.frames {
-            frame.store(core::ptr::null_mut(), Relaxed);
-        }
-    }
 }
 
 pub(super) extern "C" fn after_fork() {
@@ -114,10 +169,8 @@ pub(super) struct Writer(());
 impl Writer {
     pub fn try_lock() -> Option<Self> {
         for _ in 0..128 {
-            if WRITER
-                .compare_exchange(false, true, Acquire, Relaxed)
-                .is_ok()
-            {
+            let locked = WRITER.compare_exchange(false, true, Acquire, Relaxed);
+            if locked.is_ok() {
                 return Some(Self(()));
             }
             os::yield_now();
@@ -128,6 +181,34 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         WRITER.store(false, Release);
+    }
+}
+
+impl Site {
+    pub(super) fn targets(&self, owner: usize, id: i32) -> impl Iterator<Item = &'static Entry> {
+        entries(self).filter(move |e| e.owner == owner && (id == 0 || e.id == id))
+    }
+
+    pub(super) fn tail(&self, kind: i32) -> Result<&AtomicPtr<Entry>, i32> {
+        entries(self).try_fold(&self.first, |_, e| {
+            if e.enabled.load(Relaxed) && (kind >= OVERRIDE || e.kind >= OVERRIDE) {
+                Err(-os::EEXIST)
+            } else {
+                Ok(&e.next)
+            }
+        })
+    }
+
+    // Concurrent attaches may have reused the owner or id. Unlink by identity.
+    pub(super) fn unlink(&self, batch: &[&Entry]) {
+        let mut link = &self.first;
+        for e in entries(self) {
+            if batch.iter().any(|old| core::ptr::eq(*old, e)) {
+                link.store(e.next.load(Acquire), Release);
+            } else {
+                link = &e.next;
+            }
+        }
     }
 }
 
@@ -156,53 +237,5 @@ impl Entry {
             os::yield_now();
         }
         true
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Frame {
-    pub function: usize,
-    pub ret: u64,
-    pub sp: u64,
-}
-
-pub struct State {
-    stack: [Frame; MAX_DEPTH],
-    pub depth: usize,
-    pub regs: *const arch::Regs,
-    pub returning: bool,
-    pub replacement: Option<u64>,
-}
-impl State {
-    pub const EMPTY: Self = Self {
-        stack: [Frame {
-            function: 0,
-            ret: 0,
-            sp: 0,
-        }; MAX_DEPTH],
-        depth: 0,
-        regs: core::ptr::null(),
-        returning: false,
-        replacement: None,
-    };
-
-    pub fn push(&mut self, frame: Frame) -> bool {
-        let Some(slot) = self.stack.get_mut(self.depth) else {
-            return false;
-        };
-        *slot = frame;
-        self.depth += 1;
-        true
-    }
-
-    pub fn pop(&mut self, sp: u64) -> Option<Frame> {
-        while self.depth > 0 {
-            self.depth -= 1;
-            let frame = *self.stack.get(self.depth)?;
-            if frame.sp.wrapping_add(8) >= sp {
-                return Some(frame);
-            }
-        }
-        None
     }
 }

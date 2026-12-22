@@ -23,6 +23,7 @@ pub const SA_SIGINFO: i32 = 4;
 pub const SA_RESTART: i32 = 0x10000000;
 pub const SA_NODEFER: i32 = 0x40000000;
 
+#[derive(Default)]
 #[repr(C)]
 pub struct SigAction {
     pub sa_sigaction: usize,
@@ -54,6 +55,13 @@ pub struct UContext {
 pub fn map(len: usize, prot: i32) -> Ptr {
     let flags = MAP_PRIVATE | MAP_ANONYMOUS;
     unsafe { mmap(null_mut(), len, prot, flags, -1, 0) }
+}
+
+pub fn writable(size: usize) -> Result<Ptr, i32> {
+    let p = map(size, PROT_READ | PROT_WRITE);
+    (p != MAP_FAILED && !p.is_null())
+        .then_some(p)
+        .ok_or(-ENOMEM)
 }
 
 pub fn yield_now() {

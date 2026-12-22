@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use os::{MAP_FAILED, PROT_EXEC, PROT_READ, PROT_WRITE};
+#[cfg(test)]
+use os::MAP_FAILED;
+use os::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 #[cfg(test)]
 use faults::mprotect;
@@ -96,6 +98,11 @@ fn mapping_ignores_pathname_continuations() {
     }
 }
 
+fn page_size() -> Result<usize, i32> {
+    let size = unsafe { os::getpagesize() };
+    (size >= 4).then_some(size as usize).ok_or(-os::EIO)
+}
+
 impl Page {
     fn capture(base: usize, size: usize) -> Result<Self, i32> {
         let (prot, _) = mapping(base).ok_or(-os::EIO)?;
@@ -109,23 +116,24 @@ impl Page {
 
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
-pub unsafe fn slot(insn: Option<Instruction>) -> Result<usize, i32> {
-    let size = os::getpagesize() as usize;
-    let p = os::map(size, PROT_READ | PROT_WRITE);
-    if p == MAP_FAILED {
-        return Err(-os::ENOMEM);
-    }
-    let n = if let Some(i) = insn {
-        p.cast::<u32>().write(i.orig);
-        i.len
-    } else {
-        0
-    };
-    p.add(n).cast::<u32>().write_unaligned(arch::BREAK);
-    flush(p as usize, n + 4);
-    if mprotect(p, size, PROT_READ | PROT_EXEC) != 0 {
-        os::munmap(p, size);
+pub fn slot(insn: Option<Instruction>) -> Result<usize, i32> {
+    let size = page_size()?;
+    let n = insn.map_or(0, |i| i.len);
+    if n > size - 4 {
         return Err(-os::EIO);
+    }
+    let p = os::writable(size)?;
+    // Both words fit in the fresh page; the breakpoint need not be aligned.
+    unsafe {
+        if let Some(i) = insn {
+            p.cast::<u32>().write(i.orig);
+        }
+        p.add(n).cast::<u32>().write_unaligned(arch::BREAK);
+        flush(p as usize, n + 4);
+        if mprotect(p, size, PROT_READ | PROT_EXEC) != 0 {
+            os::munmap(p, size);
+            return Err(-os::EIO);
+        }
     }
     Ok(p as usize)
 }
@@ -141,11 +149,7 @@ pub struct Code {
 
 impl Code {
     pub unsafe fn new(addr: usize) -> Result<Self, i32> {
-        let size = os::getpagesize();
-        if size <= 0 {
-            return Err(-os::EIO);
-        }
-        let size = size as usize;
+        let size = page_size()?;
         let base = addr & !(size - 1);
         let mut pages = [Page::capture(base, size)?, Page::default()];
         let insn = decode(addr).ok_or(-os::EOPNOTSUPP)?;
@@ -175,6 +179,9 @@ impl Code {
     // Track actual instruction and permission state separately. Even a
     // successful retry must propagate the original restoration error.
     pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
+        if arm && self.armed.load(Relaxed) {
+            return Ok(());
+        }
         let mut writable = 0;
         let mut result = self.pages().try_for_each(|page| {
             page.set(PROT_WRITE)?;
@@ -201,14 +208,11 @@ impl Code {
 pub unsafe fn decode(addr: usize) -> Option<Instruction> {
     let (_, limit) = mapping(addr)?;
     #[cfg(target_arch = "x86_64")]
-    {
-        arch::decode(|offset| (offset < limit).then(|| (addr as *const u8).add(offset).read()))
-    }
+    return arch::decode(|offset| (offset < limit).then(|| (addr as *const u8).add(offset).read()));
+
     #[cfg(target_arch = "aarch64")]
-    {
-        (addr & 3 == 0 && limit >= 4)
-            .then(|| (addr as *const u32).read())
-            .and_then(arch::decode)
+    if addr & 3 != 0 {
+        return None;
     }
     #[cfg(target_arch = "riscv64")]
     {
@@ -219,26 +223,26 @@ pub unsafe fn decode(addr: usize) -> Option<Instruction> {
         if half & 3 != 3 {
             return arch::decode(half);
         }
-        (limit >= 4)
-            .then(|| (addr as *const u32).read_unaligned())
-            .and_then(arch::decode)
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    (limit >= 4)
+        .then(|| (addr as *const u32).read_unaligned())
+        .and_then(arch::decode)
 }
 #[cfg(target_arch = "x86_64")]
 fn flush(_: usize, _: usize) {}
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(not(target_arch = "x86_64"))]
 unsafe fn flush(addr: usize, len: usize) {
     extern "C" {
+        #[cfg(target_arch = "aarch64")]
         fn __clear_cache(begin: usize, end: usize);
-    }
-    __clear_cache(addr, addr + len);
-}
-#[cfg(target_arch = "riscv64")]
-unsafe fn flush(addr: usize, len: usize) {
-    extern "C" {
+        #[cfg(target_arch = "riscv64")]
         fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
     }
+    #[cfg(target_arch = "aarch64")]
+    __clear_cache(addr, addr + len);
+    #[cfg(target_arch = "riscv64")]
     __riscv_flush_icache(addr, addr + len, 0);
 }
 
@@ -258,9 +262,10 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
         return half(addr, data as u16);
     }
     #[cfg(target_arch = "x86_64")]
-    AtomicU8::from_ptr(addr as *mut u8).store(data as u8, SeqCst);
+    type Word = AtomicU8;
     #[cfg(not(target_arch = "x86_64"))]
-    AtomicU32::from_ptr(addr as *mut u32).store(data, SeqCst);
+    type Word = AtomicU32;
+    Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
     flush(addr, len);
 }
 
