@@ -3,9 +3,9 @@ use super::*;
 
 // glibc tcbhead_t has two self pointers. Verify the tid offset on
 // this thread and validate every candidate against the target task list.
-unsafe fn tid_offset() -> Option<usize> {
+fn tid_offset() -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
-    {
+    unsafe {
         let base: *const u8;
         core::arch::asm!("mov {}, fs:[0]",out(reg)base);
         if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
@@ -17,10 +17,12 @@ unsafe fn tid_offset() -> Option<usize> {
     }
     None
 }
+#[forbid(unsafe_code)]
 fn is_tcb(bytes: &[u8], base: u64) -> bool {
     let addr = base.to_ne_bytes();
     bytes.starts_with(&addr) && bytes.get(16..24) == Some(&addr)
 }
+#[forbid(unsafe_code)]
 fn region(s: &[u8]) -> Option<(u64, usize)> {
     let mut fields = s.splitn(3, |&b| b == b'-' || b == b' ');
     let start = number(fields.next()?, 16)?;
@@ -45,11 +47,11 @@ pub(super) struct Tls {
     buf: [u8; 131072],
 }
 impl Tls {
-    pub unsafe fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
+    pub fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
         if pid <= 0 || tid <= 0 {
             return 0;
         }
-        let key = |(p, t, _): &&(i32, i32, u64)| *p == pid && *t == tid;
+        let key = |v: &&(i32, i32, u64)| (v.0, v.1) == (pid, tid);
         if let Some(v) = self.cache.iter().find(key) {
             return v.2;
         }
@@ -73,10 +75,9 @@ impl Tls {
     fn record(&mut self, pid: i32, addr: u64, tid: i32) {
         if self.tids.contains(&tid) && !self.queue.contains(&addr) {
             self.queue.push(addr);
-            if let Some(e) = self.cache.iter_mut().find(|e| e.0 == pid && e.1 == tid) {
-                e.2 = addr
-            } else {
-                self.cache.push((pid, tid, addr));
+            let key = |v: &(i32, i32, u64)| (v.0, v.1) == (pid, tid);
+            if let Some(e) = self.cache.find_or_push(key, (pid, tid, addr)) {
+                e.2 = addr;
             }
         }
     }
@@ -92,29 +93,24 @@ impl Tls {
                 break;
             }
             let end = used + n;
-            let Some(chunk) = lines.get(..end) else { break };
-            let mut parts = chunk.split(|&b| b == b'\n');
+            let mut parts = lines[..end].split(|&b| b == b'\n');
             used = parts.next_back().unwrap_or_default().len();
             for (addr, len) in parts.filter_map(region) {
-                let Some(dst) = self.buf.get_mut(..len) else {
-                    continue;
-                };
-                if !copy(pid, addr, dst) {
+                if !copy(pid, addr, &mut self.buf[..len]) {
                     continue;
                 }
                 for i in (0..=len - off - 4).step_by(16) {
                     let base = addr + i as u64;
-                    let Some(tcb) = self.buf.get(i..) else { break };
+                    let tcb = &self.buf[i..len];
                     if is_tcb(tcb, base) {
-                        if let Some(id) = tcb.get(off..).and_then(|s| s.first_chunk()) {
-                            self.record(pid, base, i32::from_ne_bytes(*id));
+                        let id = tcb[off..].first_chunk().copied();
+                        if let Some(id) = id {
+                            self.record(pid, base, i32::from_ne_bytes(id));
                         }
                     }
                 }
             }
-            if used <= end {
-                lines.copy_within(end - used..end, 0);
-            }
+            lines.copy_within(end - used..end, 0);
         }
         let list = off as u64 - 16;
         let mut i = 0;
