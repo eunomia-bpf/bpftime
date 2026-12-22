@@ -33,6 +33,9 @@ pub fn neutralize(code: &mut [Insn]) {
     while let Some(i) = words.next() {
         if i.code == 0x18 {
             words.next(); // LDDW payload
+        } else if i.code == 0x85 && i.src() == 0 && matches!(i.imm, 35 | 158) {
+            // Prepare get_current_task[_btf] at prog_init, before callbacks can run.
+            crate::sys::task::ensure_pool();
         } else if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
             *i = Insn {
                 code: 0x95,

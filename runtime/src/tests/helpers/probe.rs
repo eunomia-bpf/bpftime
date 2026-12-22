@@ -28,10 +28,12 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
         return;
     }
     isolated(|| {
+        const LIVE: usize = 65;
+        sys::task::reserve_for_test(4096 - LIVE);
         let task = || unsafe { sys::task::current() };
         thread::scope(|scope| {
             let (ready, images) = std::sync::mpsc::channel();
-            let mut owners = core::array::from_fn::<_, 32, _>(|_| {
+            let mut owners = core::array::from_fn::<_, LIVE, _>(|_| {
                 let (exit, wait) = std::sync::mpsc::channel::<()>();
                 let ready = ready.clone();
                 let worker = scope.spawn(move || {
@@ -45,9 +47,10 @@ fn full_task_pool_reuses_the_exiting_threads_slot() {
             })
             .into_iter();
             drop(ready);
-            for _ in 0..32 {
-                assert_ne!(images.recv().unwrap(), 0);
-            }
+            let mut live = core::array::from_fn::<_, LIVE, _>(|_| images.recv().unwrap());
+            live.sort_unstable();
+            assert_ne!(live[0], 0);
+            assert!(live.windows(2).all(|pair| pair[0] != pair[1]));
             for _ in 0..128 {
                 assert_eq!(task(), 0);
             }
@@ -97,24 +100,48 @@ fixture!(
             assert_eq!(word(base + 32), identity() as u32 as u64);
             assert_eq!(word(base + 40), identity() >> 32);
             let stack = word(base + 16) as usize;
-            assert_eq!(stack, base + sys::task::SIZE);
-            assert_eq!(*((stack + 4096) as *const u64), 0);
-            assert_eq!(word(stack + sys::task::SIZE - 8), 0);
-            base
+            assert_eq!(stack % 4096, 0);
+            assert!(sys::task::contains(stack, sys::task::STACK_SIZE));
+            assert_eq!(word(stack), 0);
+            assert_eq!(word(stack + sys::task::STACK_SIZE - 8), 0);
+            (base, stack)
         };
-        let base = check();
+        // No backing on preload. Only program setup may map it for a callback.
+        let state = sys::task::bpftime_callback_state();
+        (*state).depth = 1;
+        assert_eq!(call(35), 0);
+        (*state).depth = 0;
+        let mut code = [158u64 << 32 | 0x85, 0x95];
+        let mut prog: ProgState = core::mem::zeroed();
+        prog.name = c"task".as_ptr();
+        prog.data = code.as_mut_ptr().cast();
+        prog.count = code.len();
+        bpftime_init_standalone(&mut prog);
+        (*state).depth = 1;
+        let (base, stack) = check();
+        (*state).depth = 0;
+        bpftime_rs_prog_unload(&mut prog, true);
         let tid = word(base + 32);
         thread::scope(|s| {
             s.spawn(|| {
-                assert_ne!(base, check());
+                let (other, shared) = check();
+                assert_ne!(base, other);
+                assert_eq!(stack, shared);
                 assert_eq!(word(base + 32), tid);
             });
         });
-        child(|| check() == call(35) && word(call(35) + 32) != tid);
-        // A partial final field must never spill into the mapped stack.
-        (*bpftime_config()).task_offsets = 0xffff_ffff_0018_fffc;
+        child(|| check().0 == call(35) && word(call(35) + 32) != tid);
+        (*bpftime_config()).task_offsets =
+            40 << 48 | 32 << 32 | (sys::task::SIZE as u64) << 16 | 16;
+        assert_eq!(call(35), 0);
+        // Move TP and retire both IDs. A partial stack pointer must not spill.
+        let end = sys::task::SIZE - 4;
+        (*bpftime_config()).task_offsets = 0xffff_ffff_0030_0000 | end as u64;
         assert_eq!(call(35), base);
-        assert_eq!(word(base + sys::task::SIZE - 4), 0);
+        for offset in [16, 24, 32, 40, end - 4] {
+            assert_eq!(word(base + offset), 0);
+        }
+        assert_eq!(word(base + 48), sys::task::tp());
     }
 );
 
