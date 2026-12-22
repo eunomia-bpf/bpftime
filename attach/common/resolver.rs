@@ -91,7 +91,8 @@ unsafe fn is_module_mapped(p: Str) -> bool {
 // Only map_files needs scratch space. Finish the scan before lookup reopens maps.
 #[inline(never)]
 fn mapped_range(lo: u64, hi: u64) -> bool {
-    let mut path = [0; 4096];
-    maps::resolve(lo, hi, &mut path)
-        && CStr::from_bytes_until_nul(&path).is_ok_and(|p| lookup(p, false) != 0)
+    bpftime_attach_common::LongPath::default().get().is_some_and(|path| {
+        maps::resolve(lo, hi, path)
+            && CStr::from_bytes_until_nul(path).is_ok_and(|p| lookup(p, false) != 0)
+    })
 }
