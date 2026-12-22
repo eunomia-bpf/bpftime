@@ -33,9 +33,9 @@ core::arch::global_asm!(
     size = const size_of::<PerThread>()
 );
 #[inline(always)]
-pub(crate) unsafe fn local() -> *mut PerThread {
+pub(crate) fn local() -> *mut PerThread {
     #[cfg(target_os = "linux")]
-    {
+    unsafe {
         let p: *mut PerThread;
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov {0}, [rip + bpftime_tls@GOTTPOFF]", "add {0}, fs:[0]",out(reg)p,options(readonly,nostack));
@@ -50,7 +50,7 @@ pub(crate) unsafe fn local() -> *mut PerThread {
         extern "C" {
             fn bpftime_local() -> *mut core::ffi::c_void;
         }
-        bpftime_local().cast()
+        unsafe { bpftime_local().cast() }
     }
 }
 #[cfg(target_os = "macos")]
@@ -79,11 +79,18 @@ core::arch::global_asm!(
     "mov rdi, [rip+_bpftime_tls@TLVP]",
     "jmp [rdi]"
 );
+// Project disjoint fields without borrowing mutable callback or helper state.
+pub(super) fn with_task<T>(f: impl FnOnce(&AtomicUsize) -> T) -> T {
+    f(unsafe { &(*local()).task })
+}
+pub(super) fn execution() -> &'static platform::Tls {
+    unsafe { &(*local()).execution }
+}
+// HelperTls is the first field of repr(C) PerThread.
+#[forbid(unsafe_code)]
 #[inline(always)]
-/// # Safety
-/// Access only on the owning thread and coordinate nested callbacks before writing.
-pub unsafe fn tls() -> *mut HelperTls {
-    &raw mut (*local()).helper
+pub fn tls() -> *mut HelperTls {
+    local().cast()
 }
 #[cfg(target_os = "linux")]
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
@@ -107,10 +114,10 @@ pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
     }
     st[1]
 }
-pub unsafe fn tid() -> u32 {
+pub fn tid() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        super::raw(if X86 { 186 } else { 178 }, [0; 6]) as u32
+        unsafe { super::raw(if X86 { 186 } else { 178 }, [0; 6]) as u32 }
     }
     #[cfg(target_os = "macos")]
     {
@@ -118,7 +125,7 @@ pub unsafe fn tid() -> u32 {
             fn pthread_threadid_np(t: usize, id: *mut u64) -> i32;
         }
         let mut id = 0;
-        pthread_threadid_np(0, &mut id);
+        unsafe { pthread_threadid_np(0, &mut id) };
         id as u32
     }
 }

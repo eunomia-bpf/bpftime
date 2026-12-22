@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
 use super::lock::ShmLock;
-use crate::{
-    ffi::*,
-    sys::{align_up, load64, shm::*, store64},
-};
+use crate::ffi::*;
+use crate::sys::{align_up, load64, shm::*, store64};
 use core::{
+    ffi::c_char,
     ptr,
-    sync::atomic::{
-        AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*,
-    },
+    sync::atomic::{Ordering::*, *},
 };
 // The table geometry alone cannot detect incompatible out-of-line payloads.
 // Bump the seed for format changes that preserve sizes and alignments.
@@ -69,10 +66,10 @@ pub fn created() -> bool {
 static DEVICE: AtomicU64 = AtomicU64::new(0);
 static INODE: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
-pub unsafe fn unlink_current(name: &[u8]) -> bool {
+pub fn unlink_current(name: &[u8]) -> bool {
     let (fd, _) = super::session::acquire(name, 3);
     return_if!(fd < 0, false);
-    let info = mapping_info(fd);
+    let info = unsafe { mapping_info(fd) };
     close(fd);
     info.is_some_and(|(_, dev, ino)| dev == DEVICE.load(Acquire) && ino == INODE.load(Acquire))
         && super::session::file(name, unlink) == 0
@@ -86,55 +83,60 @@ pub fn state_mapping() -> Option<(*mut u8, usize)> {
     let p = base();
     (!p.is_null()).then(|| (p, LENGTH.load(Acquire)))
 }
+// Only unsafe callers may retain a reference until session teardown.
 pub unsafe fn header() -> Option<&'static Header> {
     base().cast::<Header>().as_ref()
+}
+pub(crate) fn with_mapped<T>(default: T, f: impl FnOnce(*mut u8, &Header) -> T) -> T {
+    let p = base();
+    unsafe { p.cast::<Header>().as_ref() }.map_or(default, |h| f(p, h))
 }
 pub unsafe fn table() -> &'static [AtomicU64] {
     header().map_or(&[], |h| {
         core::slice::from_raw_parts(base().add(size_of::<Header>()).cast(), h.count)
     })
 }
-pub unsafe fn slot(fd: i32) -> *mut Handler {
-    // Handler storage follows the status slice in the same mapping.
-    base()
-        .add(size_of::<Header>() + size_of_val(table()))
-        .cast::<Handler>()
-        .add(fd as usize)
+#[forbid(unsafe_code)]
+pub fn slot(fd: i32) -> *mut Handler {
+    with_mapped(ptr::null_mut(), |base, h| {
+        let start = size_of::<Header>() + h.count * size_of::<AtomicU64>();
+        let handlers: *mut Handler = base.wrapping_add(start).cast();
+        handlers.wrapping_add(fd as usize)
+    })
 }
+#[forbid(unsafe_code)]
 pub fn bounds(addr: u64, n: u64) -> bool {
-    let start = base();
-    !start.is_null()
-        && addr
-            .wrapping_sub(start as u64)
-            .checked_add(n)
-            .is_some_and(|end| end <= LENGTH.load(Acquire) as u64)
+    let (p, len) = some_or_return!(state_mapping(), false);
+    let off = addr.wrapping_sub(p as u64);
+    off <= len as u64 && n <= len as u64 - off
 }
+/// # Safety
+/// Quiesce all session users before unmapping. No references or leases may
+/// remain, and no thread may access the mapping or start a session during teardown.
 pub unsafe fn close_session() {
     let p = BASE.swap(ptr::null_mut(), AcqRel);
     if !p.is_null() {
         munmap(p, LENGTH.load(Acquire));
     }
 }
+#[forbid(unsafe_code)]
 fn layout(n: usize) -> usize {
     size_of::<Header>() + n * (size_of::<AtomicU64>() + size_of::<Handler>())
 }
-pub unsafe fn start(
-    mode: i32,
-    name: *const core::ffi::c_char,
-    cfg: RuntimeConfig,
-) -> Result<(), i32> {
+/// # Safety
+/// Keep all other session users quiescent until startup completes, including
+/// concurrent start or close calls. A non-null name must be a valid C string.
+pub unsafe fn start(mode: i32, name: *const c_char, cfg: RuntimeConfig) -> Result<(), i32> {
     return_if!(mode == 2, Ok(()));
     if mode == 0 {
         bpftime_rs_shm_remove(name);
     }
-    let (fd, created) = super::session::acquire(
-        name_bytes(name),
-        match mode {
-            1 => 2,
-            3 => 1,
-            _ => 0,
-        },
-    );
+    let access = match mode {
+        1 => 2,
+        3 => 1,
+        _ => 0,
+    };
+    let (fd, created) = super::session::acquire(name_bytes(name), access);
     return_if!(fd < 0, Err(fd));
     let rollback = || {
         if created {
@@ -142,11 +144,8 @@ pub unsafe fn start(
         }
         -crate::sys::EINVAL as i32
     };
-    let bytes = if created {
-        (cfg.shm_memory_size as usize) << 20
-    } else {
-        0
-    };
+    let mb = if created { cfg.shm_memory_size } else { 0 };
+    let bytes = (mb as usize) << 20;
     // The mapper uses -2 for a short object, not a failed name lookup.
     let (p, len, dev, ino) = map(fd, bytes, size_of::<Header>() + 8, 3).map_err(|_| rollback())?;
     let h = p.cast::<Header>();
@@ -189,10 +188,11 @@ pub unsafe fn start(
     LENGTH.store(len, Release);
     BASE.store(p, Release);
     if created {
-        if !init_async(&mut (*h).ring, &(*h).config, (*h).cpus) {
+        let Some(offset) = init_async(&(*h).config, (*h).cpus) else {
             BASE.store(ptr::null_mut(), Release);
             return fail();
-        }
+        };
+        (*h).ring = offset;
         (*h).magic.store(MAGIC, Release);
     }
     bind_log_ring(&raw mut (*h).log);
@@ -200,8 +200,8 @@ pub unsafe fn start(
 }
 // Each span includes its length word. Merge free neighbours before splitting.
 // Publish the tail before setting the busy bit so owner death leaves a chain.
-pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
-    let h = header()?;
+pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
+    let h = unsafe { header()? };
     let _guard = h.lock.acquire(true).ok()?;
     let base = base();
     let size = h.size;
@@ -209,33 +209,36 @@ pub unsafe fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
         bytes == 0 || bytes > size || !align.is_power_of_two() || align > size,
         None
     );
+    // Only aligned span headers in the locked, validated chain are read.
+    let word = |i| unsafe { &*base.add(i).cast::<AtomicU64>() };
     let mut i = h.first;
     while i + 8 <= size {
-        let word = base.add(i).cast::<u64>();
-        let mut span = load64(word) as usize;
+        let mut span = word(i).load(Acquire) as usize;
         return_if!(span < 8 || span & 6 != 0 || span & !1 > size - i, None);
         if span & 1 != 0 {
             i += span - 1;
             continue;
         }
         while i + span + 8 <= size {
-            let next = load64(base.add(i + span).cast()) as usize;
+            let next = word(i + span).load(Acquire) as usize;
             if next & 7 != 0 || next < 8 || next > size - i - span {
                 break;
             }
             span += next;
         }
-        store64(word, span as u64);
+        word(i).store(span as u64, Release);
         let off = align_up(i + 16, align)?;
         if off <= i + span && bytes <= i + span - off {
             let used = align_up(off + bytes - i, 8)?;
             if used < span {
-                store64(base.add(i + used).cast(), (span - used) as u64);
+                word(i + used).store((span - used) as u64, Release);
             }
-            store64(word, (used | 1) as u64);
-            let p = base.add(off);
-            p.cast::<usize>().sub(1).write(i);
-            p.write_bytes(0, bytes);
+            word(i).store((used | 1) as u64, Release);
+            let p = base.wrapping_add(off);
+            unsafe {
+                p.cast::<usize>().sub(1).write(i);
+                p.write_bytes(0, bytes);
+            }
             return Some(p);
         }
         i += span;
@@ -295,9 +298,10 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<*mut u8
 
 // Prefer vacant slots. Only a locked slot marked executing by a dead
 // collector may be reclaimed on the second pass. Queued work stays live.
-pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
-    let s = some_or_return!(r.as_ref(), -1);
-    return_if!(s.capacity == 0 || s.capacity > 512, -1);
+pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
+    let r = bpftime_async_ring();
+    let s = unsafe { r.as_ref()? };
+    return_if!(s.capacity == 0 || s.capacity > 512, None);
     if hint.get() == 0 {
         hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));
     }
@@ -305,22 +309,25 @@ pub unsafe fn claim(r: *mut AsyncRing, hint: &core::cell::Cell<u32>) -> i32 {
     for reclaim in [false, true] {
         for i in 0..s.capacity {
             let idx = start.wrapping_add(i) & (s.capacity - 1);
-            let slot = ring_slot(r, idx as i32);
-            let (ready, executing) = (&(*slot).frame.ready, &(*slot).frame.executing);
+            // Borrow only the lock and atomic flags, never a producer's payload.
+            let (lock, ready, executing) = unsafe {
+                let p = ring_slot(r, idx as i32);
+                (&(*p).lock, &(*p).frame.ready, &(*p).frame.executing)
+            };
             let abandoned = || reclaim && executing.load(Relaxed) != 0;
-            let lock = &(*slot).lock;
             if ready.load(Acquire) != 0 && !abandoned() || !bpftime_shm_lock_try_acquire(lock) {
                 continue;
             }
-            return_if!(ready.load(Acquire) == 0, idx as i32);
+            let lease = Some((idx as i32, s.real_ncpu.wrapping_add(idx) as i32));
+            return_if!(ready.load(Acquire) == 0, lease);
             if abandoned() {
                 executing.store(0, Relaxed);
                 ready.store(0, Release);
                 s.dead_skipped.fetch_add(1, Relaxed);
-                return idx as i32;
+                return lease;
             }
-            lock.release();
+            unsafe { lock.release() };
         }
     }
-    -1
+    None
 }
