@@ -15,13 +15,12 @@ fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
     assert_eq!(open(), 7);
     let old = fd_ticket(7);
-    let mut link: Link = core::mem::zeroed();
-    link.bindings = [(7, old); 3];
-    assert!(link.valid());
+    let bindings = [(7, old); 3];
+    assert!(valid(&bindings));
     bpftime_close(7);
-    assert!(!link.valid());
+    assert!(!valid(&bindings));
     assert_eq!(open(), 7);
-    assert!(!link.valid());
+    assert!(!valid(&bindings));
     child(|| handler_manager::claim_live(slots, 7));
     bpftime_epoch(true);
     assert_eq!(open(), 7);
@@ -64,9 +63,7 @@ fixture!(
         assert!(execution_tls().enter(true));
         assert!(!enqueue());
         assert_eq!(get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
-        let mut value = 0;
-        assert_eq!(bpftime_get_current_thread_cookie(&mut value), 1);
-        assert_eq!(value, 123);
+        assert_eq!(callback(false), Some(123));
         execution_tls().leave();
         (*tls()).sample = core::ptr::null();
         bpftime_epoch(true);

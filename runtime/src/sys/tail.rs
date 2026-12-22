@@ -135,9 +135,10 @@ pub unsafe fn offload(
         (*s).ktime_ns = clock(algorithms::MONOTONIC);
         (*s).comm = [0; 16];
         comm((&raw mut (*s).comm).cast(), 16);
-        (*s).attach_cookie = 0;
-        (*s).has_cookie = bpftime_get_current_thread_cookie(&raw mut (*s).attach_cookie) as u8;
-        (*s).func_ip = callback(true);
+        let cookie = callback(false);
+        (*s).attach_cookie = cookie.unwrap_or(0);
+        (*s).has_cookie = cookie.is_some() as u8;
+        (*s).func_ip = callback(true).unwrap_or(0);
         (*s).fsbase = super::task::tp();
         (*s).stack_len = 0;
         (*s).stack_rsp = 0;
