@@ -9,28 +9,28 @@ use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
 pub struct Handle(pub [u8; 64]);
 
 extern "C" {
-    fn cuInit(flags: u32) -> i32;
-    fn cuDeviceGetCount(count: *mut i32) -> i32;
-    fn cuDeviceGet(dev: *mut i32, index: i32) -> i32;
-    fn cuDevicePrimaryCtxRetain(ctx: *mut usize, dev: i32) -> i32;
-    fn cuDevicePrimaryCtxRelease_v2(dev: i32) -> i32;
-    fn cuCtxGetCurrent(ctx: *mut usize) -> i32;
-    fn cuCtxSetCurrent(ctx: usize) -> i32;
-    fn cuCtxPushCurrent_v2(ctx: usize) -> i32;
-    fn cuCtxPopCurrent_v2(ctx: *mut usize) -> i32;
-    fn cuStreamCreate(stream: *mut usize, flags: u32) -> i32;
-    fn cuStreamDestroy_v2(stream: usize) -> i32;
-    fn cuStreamSynchronize(stream: usize) -> i32;
-    fn cuMemAlloc_v2(ptr: *mut u64, size: usize) -> i32;
-    fn cuMemFree_v2(ptr: u64) -> i32;
-    fn cuMemsetD8_v2(ptr: u64, value: u8, len: usize) -> i32;
-    fn cuIpcGetMemHandle(out: *mut Handle, ptr: u64) -> i32;
-    fn cuIpcOpenMemHandle_v2(out: *mut u64, handle: Handle, flags: u32) -> i32;
-    fn cuIpcCloseMemHandle(ptr: u64) -> i32;
-    fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, len: usize) -> i32;
-    fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
-    fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
-    fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
+    pub fn cuInit(flags: u32) -> i32;
+    pub fn cuDeviceGetCount(count: *mut i32) -> i32;
+    pub fn cuDeviceGet(dev: *mut i32, index: i32) -> i32;
+    pub fn cuDevicePrimaryCtxRetain(ctx: *mut usize, dev: i32) -> i32;
+    pub fn cuDevicePrimaryCtxRelease_v2(dev: i32) -> i32;
+    pub fn cuCtxGetCurrent(ctx: *mut usize) -> i32;
+    pub fn cuCtxSetCurrent(ctx: usize) -> i32;
+    pub fn cuCtxPushCurrent_v2(ctx: usize) -> i32;
+    pub fn cuCtxPopCurrent_v2(ctx: *mut usize) -> i32;
+    pub fn cuStreamCreate(stream: *mut usize, flags: u32) -> i32;
+    pub fn cuStreamDestroy_v2(stream: usize) -> i32;
+    pub fn cuStreamSynchronize(stream: usize) -> i32;
+    pub fn cuMemAlloc_v2(ptr: *mut u64, size: usize) -> i32;
+    pub fn cuMemFree_v2(ptr: u64) -> i32;
+    pub fn cuMemsetD8_v2(ptr: u64, value: u8, len: usize) -> i32;
+    pub fn cuIpcGetMemHandle(out: *mut Handle, ptr: u64) -> i32;
+    pub fn cuIpcOpenMemHandle_v2(out: *mut u64, handle: Handle, flags: u32) -> i32;
+    pub fn cuIpcCloseMemHandle(ptr: u64) -> i32;
+    pub fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, len: usize) -> i32;
+    pub fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
+    pub fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
+    pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
     pub fn cuMemHostGetDevicePointer_v2(out: *mut u64, host: *mut u8, flags: u32) -> i32;
 }
 
@@ -46,7 +46,7 @@ pub struct View {
 impl Drop for View {
     fn drop(&mut self) {
         // Unit tests publish a synthetic address without linking the driver.
-        if cfg!(test) {
+        if cfg!(all(test, not(native))) {
             return;
         }
         unsafe {
@@ -74,7 +74,7 @@ impl Drop for View {
 
 impl View {
     unsafe fn import(&mut self, handle: Handle, per_thread: bool) -> bool {
-        if cfg!(test) {
+        if cfg!(all(test, not(native))) {
             unreachable!("unexpected device import");
         }
         self.imported = true;
@@ -169,7 +169,7 @@ impl View {
 
 const BUSY: u64 = 1;
 const CLOSING: u64 = 2;
-const SLOTS: usize = 1 << 20;
+pub const SLOTS: usize = 1 << 20;
 struct Slot {
     token: AtomicU64,
     users: AtomicUsize,
@@ -280,8 +280,7 @@ pub fn release(slot: usize, token: u64) {
         s.release(token)
     }
 }
-#[no_mangle]
-extern "C" fn nv_release_views() {
+pub fn release_views() {
     for s in &VIEWS {
         let token = s.token.load(Acquire) & !(BUSY | CLOSING);
         if token != 0 {
@@ -290,7 +289,7 @@ extern "C" fn nv_release_views() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(native)))]
 pub fn publish_test_view(slot: usize, token: u64, base: u64) {
     let s = &VIEWS[slot];
     assert!(s.claim(token));
@@ -298,7 +297,42 @@ pub fn publish_test_view(slot: usize, token: u64, base: u64) {
     assert!(s.finish(token, true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(native)))]
 pub fn view_released(slot: usize) -> bool {
     VIEWS[slot].token.load(Acquire) == 0 && VIEWS[slot].users.load(Acquire) == 0
+}
+
+extern "C" {
+    fn cuCtxCreate_v2(ctx: *mut usize, flags: u32, dev: i32) -> i32;
+}
+pub unsafe fn ensure_context() {
+    let (mut current, mut dev) = (0, 0);
+    if cuCtxGetCurrent(&mut current) == 0 && current != 0 {
+        return;
+    }
+    let index = std::env::var("BPFTIME_CUDA_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .max(0);
+    if cuInit(0) == 0
+        && cuDeviceGet(&mut dev, index) == 0
+        && cuDevicePrimaryCtxRetain(&mut current, dev) == 0
+    {
+        cuCtxSetCurrent(current);
+    }
+}
+
+pub unsafe fn map_context() {
+    static CTX: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    let mut ctx = CTX.lock().unwrap();
+    let mut current = 0;
+    if *ctx == 0 {
+        let mut dev = 0;
+        if cuInit(0) == 0 && cuDeviceGet(&mut dev, 0) == 0 {
+            cuCtxCreate_v2(&mut *ctx, 0, dev);
+        }
+    } else if cuCtxGetCurrent(&mut current) == 0 && current != *ctx {
+        cuCtxPushCurrent_v2(*ctx);
+    }
 }

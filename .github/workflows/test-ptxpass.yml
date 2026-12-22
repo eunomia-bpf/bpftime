@@ -114,13 +114,13 @@ jobs:
       - name: Build PTX pass targets
         run: |
           cmake --build build --config Debug --target \
-            ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture bpftime_nv_attach_tests -j$(nproc)
+            ptxpass_kprobe_entry ptxpass_kretprobe ptxpass_kprobe_memcapture bpftime_nv_attach_rust_tests -j$(nproc)
 
       - name: Run PTX pass and device tests
         shell: bash
         run: |
           ctest --test-dir build -R '^test_ptxpass$' --no-tests=error --output-on-failure
-          ./build/attach/nv_attach_impl/test/bpftime_nv_attach_tests
+          ctest --test-dir build -R '^bpftime_nv_attach_rust_tests$' --no-tests=error --output-on-failure
 
       - name: Build runtime unit tests with CUDA attach enabled
         run: |
