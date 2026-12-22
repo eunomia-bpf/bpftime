@@ -3,6 +3,7 @@ name = "bpftime_frida"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+autotests = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
@@ -11,7 +12,7 @@ crate-type = ["rlib", "staticlib"]
 bpftime_runtime = { path = "../../runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bpftime_uprobe = { path = "../uprobe" }
+bpftime_attach_common = { path = "../common", features = ["uprobe"] }
 
 [dev-dependencies]
 bpftime_attach_base = { path = "../base_attach_impl" }
@@ -19,5 +20,5 @@ bpftime_runtime = { path = "../../runtime", features = ["std"] }
 
 [[test]]
 name = "bpftime_frida_uprobe_attach_tests"
-path = "test/attach.rs"
+path = "tests/attach.rs"
 harness = false

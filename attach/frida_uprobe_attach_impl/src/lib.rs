@@ -3,7 +3,9 @@
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "linux")]
-pub use bpftime_uprobe::{bpftime_local_symbol, bpftime_uprobe_parse, bpftime_uprobe_path};
+pub use bpftime_attach_common::uprobe::{
+    bpftime_local_symbol, bpftime_uprobe_parse, bpftime_uprobe_path,
+};
 #[cfg(target_os = "macos")]
 pub use darwin::bpftime_uprobe_parse;
 mod entry;
@@ -125,9 +127,9 @@ unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
 /// Register once with a live, exclusive attachment context.
 pub unsafe fn register(ctx: Ptr) -> i32 {
     #[cfg(target_os = "linux")]
-    use bpftime_uprobe::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
+    use bpftime_attach_common::uprobe::bpftime_uprobe_mapped;
     #[cfg(target_os = "macos")]
-    use darwin::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
+    use darwin::bpftime_uprobe_mapped;
     static mut MANAGER: Manager = unsafe { core::mem::zeroed() };
     let m = &raw mut MANAGER;
     entry::frida_init(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-include!("../../base_attach_impl/test/support.rs");
+include!("../../base_attach_impl/tests/support.rs");
 use std::{
     collections::BTreeSet,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
