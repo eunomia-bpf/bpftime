@@ -4,7 +4,7 @@
 mod darwin;
 mod entry;
 use core::ffi::{c_char, c_void};
-use core::ptr::{addr_of_mut, null_mut};
+use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
@@ -14,6 +14,7 @@ type Target = *mut Entry;
 type State = *mut Manager;
 type Ptr = *mut c_void;
 type Str = *const c_char;
+type Destroy = Option<unsafe extern "C" fn(Ptr)>;
 type Addr = Ptr;
 include!("../../common/ops.rs");
 const OVERRIDE: u32 = 2;
@@ -53,7 +54,7 @@ struct Link {
     kind: u32,
     run: Run,
     data: Ptr,
-    destroy: Option<unsafe extern "C" fn(Ptr)>,
+    destroy: Destroy,
 }
 #[repr(C)]
 struct Entry {
@@ -80,16 +81,16 @@ const _: () = assert!(core::mem::offset_of!(Manager, targets) == 2 * PTR_SIZE);
 const _: () = assert!(core::mem::offset_of!(Manager, links) == 129 * PTR_SIZE);
 
 extern "C" {
-    fn gum_interceptor_get_current_invocation() -> Ptr;
-    fn gum_invocation_context_get_nth_argument(ctx: Ptr, n: u32) -> Ptr;
-    fn gum_invocation_context_get_return_value(ctx: Ptr) -> Ptr;
+    fn gum_interceptor_get_current_invocation() -> *const entry::Invocation;
+    fn gum_invocation_context_get_nth_argument(ctx: *const entry::Invocation, n: u32) -> Ptr;
+    fn gum_invocation_context_get_return_value(ctx: *const entry::Invocation) -> Ptr;
 }
 
 unsafe fn target(m: State, addr: Ptr) -> *mut Target {
     let buckets = &mut (*m).targets;
     let mut p: *mut Target = &mut buckets[addr as usize % buckets.len()];
     while !(*p).is_null() && (**p).function != addr {
-        p = addr_of_mut!((**p).next);
+        p = &raw mut (**p).next;
     }
     p
 }
@@ -98,9 +99,21 @@ unsafe fn by_id(m: State, id: i32) -> *mut Node {
     let buckets = &mut (*m).links;
     let mut p: *mut Node = &mut buckets[id as usize % buckets.len()];
     while !(*p).is_null() && (**p).id != id {
-        p = addr_of_mut!((**p).by_id);
+        p = &raw mut (**p).by_id;
     }
     p
+}
+
+// A non-null stop must belong to this list. Null selects the tail for insertion.
+unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
+    let mut slot = probe::head(e, kind);
+    loop {
+        let current = slot.load(Acquire);
+        if current == stop {
+            return slot;
+        }
+        slot = &(*current).next;
+    }
 }
 
 #[no_mangle]
@@ -161,7 +174,7 @@ unsafe extern "C" fn frida_attach(
     id: i32,
     run: Run,
     data: Ptr,
-    destroy: Option<unsafe extern "C" fn(Ptr)>,
+    destroy: Destroy,
 ) -> i32 {
     if addr.is_null() {
         return -22;
@@ -173,7 +186,7 @@ unsafe extern "C" fn frida_attach(
     let slot = target(m, addr);
     let armed = match (*slot).as_ref() {
         Some(e) if k == OVERRIDE || e.replaced => return -17,
-        Some(e) => e.listeners.get(k as usize).is_some_and(|l| !l.is_null()),
+        Some(e) => !e.listeners[k as usize].is_null(),
         None => false,
     };
     let cb = entry::_frida_g_try_malloc0(core::mem::size_of::<Link>()).cast::<Link>();
@@ -199,11 +212,7 @@ unsafe extern "C" fn frida_attach(
         destroy,
     });
     *slot_id = cb;
-    let mut p = probe::head(&*(*cb).owner, (*cb).kind);
-    while let Some(link) = p.load(Acquire).as_ref() {
-        p = &link.next;
-    }
-    p.store(cb, Release);
+    link_slot(&**slot, kind, null_mut()).store(cb, Release);
     id
 }
 
@@ -215,16 +224,8 @@ unsafe extern "C" fn frida_detach_id(m: Ptr, id: i32) -> i32 {
         return -2;
     };
     let e = link.owner;
-    let mut p = probe::head(&*e, link.kind);
     let cb = slot.replace(link.by_id);
-    loop {
-        let cur = p.load(Acquire);
-        if cur == cb {
-            break;
-        }
-        p = &(*cur).next;
-    }
-    p.store(link.next.load(Acquire), Release);
+    link_slot(&*e, link.kind, cb).store(link.next.load(Acquire), Release);
     if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
         let slot = target(m, (*e).function);
         *slot = (*e).next;
@@ -241,29 +242,14 @@ unsafe extern "C" fn frida_detach_address(m: State, addr: Ptr) -> i32 {
     let heads = e.heads.each_ref().map(|h| h.load(Acquire));
     entry::disarm(m, slot.replace(e.next));
     for mut cb in heads {
-        while !cb.is_null() {
-            let link = by_id(m, (*cb).id);
-            *link = (*cb).by_id;
-            let next = (*cb).next.load(Acquire);
+        while let Some(link) = cb.as_ref() {
+            *by_id(m, link.id) = link.by_id;
+            let next = link.next.load(Acquire);
             entry::release(cb);
             cb = next;
         }
     }
     0
-}
-
-unsafe fn clear(m: State) {
-    // Disarm every hook before invoking any callback destructor.
-    for slot in &mut (*m).targets {
-        while let Some(e) = slot.as_ref() {
-            entry::disarm(m, core::mem::replace(slot, e.next));
-        }
-    }
-    for slot in &mut (*m).links {
-        while let Some(cb) = slot.as_ref() {
-            entry::release(core::mem::replace(slot, cb.by_id));
-        }
-    }
 }
 
 unsafe extern "C" fn arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
