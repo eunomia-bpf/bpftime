@@ -146,12 +146,12 @@ its worker threads. The module counts handler-reachable allocation, mutex and
 dynamic-TLS calls. From the repository root on Linux, run both fixtures with:
 
 ```bash
-cargo build --release --locked --offline -p bpftime_trap --features bpftime_attach_base,bpftime_runtime/std
+cargo build --release --locked --offline -p bpftime_trap --features bpftime_runtime/std
 export BPFTIME_TRAP_MODULE="$PWD/target/release/libbpftime_trap_late_module.so"
 cc -O2 -fPIC -shared -Iattach/base_attach_impl attach/trap_uprobe_attach_impl/{bindings.c,tests/audit.c} \
   target/release/libbpftime_trap.a -Wl,-z,defs -Wl,--wrap={malloc,calloc,realloc,free,pthread_mutex_lock,__tls_get_addr} \
   -ldl -lm -pthread -o "$BPFTIME_TRAP_MODULE"
-cargo test --locked --offline -p bpftime_trap --features bpftime_attach_base,bpftime_runtime/std --test api_test --test late_test
+cargo test --locked --offline -p bpftime_trap --features bpftime_runtime/std --test api_test --test late_test
 ```
 
 With runtime unit testing and libbpf enabled, run `bpftime_runtime_tests` on

@@ -16,7 +16,7 @@ int bpftime_uprobe_target(const char *, char *, void **);
 
 typedef int (*run_fn)(void *, uint64_t, uint64_t, uint64_t, size_t, uint64_t *);
 struct probe {
-	// bpftime_attach_base::trap::Call
+	// bpftime_trap::Call
 	int (*invoke)(void *, void *, size_t, uint64_t *);
 	void *data;
 	size_t size;

@@ -8,7 +8,7 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_attach_base = { path = "../base_attach_impl", optional = true }
+bpftime_attach_base = { path = "../base_attach_impl" }
 bpftime_runtime = { path = "../../runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
