@@ -6,7 +6,7 @@ Makefile. test_progs (with upstream test_loader.c) and bench execute unmodified;
 test_maps links a minimal per-subtest dispatcher against Makefile-built
 map_tests/*.test.o because upstream test_maps.c aborts on the first failure.
 """
-import argparse, collections, contextlib, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, collections, contextlib, json, os, signal, socket, subprocess, sys, tempfile, time
 
 def _group(specs):
     return {n: val for val, names in specs for n in names.split()}
@@ -270,28 +270,20 @@ def run_bench(a, ks):
     return {"manifest_counts": dict(mc), "results": rows}, regs, [], md
 
 
-def run_test_maps(a, ks):
-    hdr = open(os.path.join(ks, "map_tests", "tests.h")).read().splitlines()
-    trunners = ["test_" + l[12:-1] for l in hdr if l.startswith("DEFINE_TEST(") and l.endswith(")")]
-    all_rows = [(n, f) for n, _ in STATIC_MAP_TESTS for f in ("0", "1")] + [(n, "0") for n in trunners]
-    if diff := sorted(set(all_rows) - set(MAP_MANIFEST)):
-        sys.exit(f"unannotated test_maps rows: {diff}")
-    if stale := sorted(set(MAP_MANIFEST) - set(all_rows)):
-        sys.exit(f"stale MAP_MANIFEST rows: {stale}")
-
+def build_map_dispatcher(ks, bin_path):
     dispatch = "".join(f"\tC{2 if t else 0}({n})\n" for n, t in STATIC_MAP_TESTS)
     src = (f'#define main bpftime_unused_test_maps_main\n#include "test_maps.c"\n#undef main\n'
-           f'int main(int argc, char **argv) {{\n\tconst char *n = argv[1];\n'
+           f'int main(int argc, char **argv) {{\n\tif (argc < 2) return 2;\n\tconst char *n = argv[1];\n'
            f'\tmap_opts.map_flags = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 0) : 0;\n'
            f'\tsrand(time(NULL)); libbpf_set_strict_mode(LIBBPF_STRICT_ALL);\n'
            f'#define C0(x) if (!strcmp(n, #x)) {{ x(); return 0; }}\n'
            f'#define C2(x) if (!strcmp(n, #x)) {{ x(0, NULL); return 0; }}\n{dispatch}'
            f'#define DEFINE_TEST(x) C0(test_##x)\n#include <map_tests/tests.h>\n#undef DEFINE_TEST\n\treturn 2;\n}}\n')
-    wd = tempfile.mkdtemp(prefix="bpftime_maps_")
-    try:
-        c_path, bin_path = os.path.join(wd, "dispatch.c"), os.path.join(wd, "test_maps_dispatch")
-        open(c_path, "w").write(src)
-        linux = os.path.abspath(a.kernel_src)
+    linux = os.path.abspath(os.path.join(ks, "../../../.."))
+    with tempfile.TemporaryDirectory(prefix="bpftime_maps_") as wd:
+        c_path = os.path.join(wd, "dispatch.c")
+        with open(c_path, "w") as f:
+            f.write(src)
         map_objs = sorted(os.path.join(ks, f[:-2] + ".test.o")
                           for f in os.listdir(os.path.join(ks, "map_tests")) if f.endswith(".c"))
         rc, _, err = run_cmd([
@@ -303,6 +295,24 @@ def run_test_maps(a, ks):
             "-lelf", "-lz", "-lrt", "-lpthread", "-lm", "-o", bin_path], cwd=ks, timeout=60)
         if rc != 0:
             sys.exit(f"failed to link test_maps dispatcher:\n{err[-2000:]}")
+
+
+def run_test_maps(a, ks):
+    with open(os.path.join(ks, "map_tests", "tests.h")) as f:
+        hdr = f.read().splitlines()
+    trunners = ["test_" + l[12:-1] for l in hdr if l.startswith("DEFINE_TEST(") and l.endswith(")")]
+    all_rows = [(n, f) for n, _ in STATIC_MAP_TESTS for f in ("0", "1")] + [(n, "0") for n in trunners]
+    if diff := sorted(set(all_rows) - set(MAP_MANIFEST)):
+        sys.exit(f"unannotated test_maps rows: {diff}")
+    if stale := sorted(set(MAP_MANIFEST) - set(all_rows)):
+        sys.exit(f"stale MAP_MANIFEST rows: {stale}")
+
+    # The release includes the dispatcher. Keep local kernel builds usable too.
+    with tempfile.TemporaryDirectory(prefix="bpftime_maps_") as wd:
+        bin_path = os.path.join(ks, "test_maps_dispatch")
+        if not os.path.isfile(bin_path):
+            bin_path = os.path.join(wd, "test_maps_dispatch")
+            build_map_dispatcher(ks, bin_path)
         ss = os.path.abspath(a.syscall_server)
         targets = [r for r in all_rows if (MAP_MANIFEST[r][0] == "pass" if a.fast else MAP_MANIFEST[r][0] != "not_applicable")]
         rows, regs, proms = [], [], []
@@ -320,8 +330,6 @@ def run_test_maps(a, ks):
                 regs.append({"suite": f"{name}(flags={flags})", "rc": rc})
             elif not a.fast and exp != "pass" and st == "pass":
                 proms.append({"suite": f"{name}(flags={flags})"})
-    finally:
-        shutil.rmtree(wd, ignore_errors=True)
     mc = collections.Counter(st for st, _ in MAP_MANIFEST.values())
     md = ["### Linux v6.6 `test_maps` on bpftime",
           f"- Manifest ({len(all_rows)} rows): `{dict(sorted(mc.items()))}`",

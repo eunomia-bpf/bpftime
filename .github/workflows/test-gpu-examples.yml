@@ -28,18 +28,19 @@ on:
   pull_request:
     branches: ["master"]
     paths:
-      - ".github/workflows/test-gpu-examples.yml"
+      - ".github/workflows/test-gpu*"
       - ".github/script/run_gpu_example.sh"
       - ".github/script/run_gpu_examples.py"
       - "attach/nv_attach_impl/**"
+      - "attach/base_attach_impl/**"
+      - "runtime/**"
+      - "tools/cli/**"
+      - "tools/bpftimetool/**"
+      - "syscall-server/**"
+      - "vm/**"
+      - "example/gpu/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "runtime/include/bpftime_shm.h"
-      - "attach/base_attach_impl/**"
-      - "runtime/src/shm/**"
-      - "runtime/src/map/**"
-      - "example/gpu/**"
-      - "tools/bpftimetool/**"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
 
