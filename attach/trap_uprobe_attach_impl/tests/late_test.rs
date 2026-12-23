@@ -3,7 +3,7 @@
 mod common;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::{ptr::null_mut, thread, time::Duration};
+use std::{thread, time::Duration};
 
 type Ptr = *mut c_void;
 extern "C" {
@@ -19,8 +19,8 @@ extern "C" fn target(value: u64, _worker: u64) -> u64 {
 
 type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 type Set = unsafe extern "C" fn(u64) -> u64;
-type Run = unsafe extern "C" fn(&Helpers, u64, u64, u64, usize, *mut u64) -> i32;
-type Add = unsafe extern "C" fn(Ptr, Ptr, i32, Run, &Helpers, extern "C" fn(Ptr), Ptr) -> i32;
+type Run = unsafe extern "C" fn(&Helpers, Ptr, usize, *mut u64) -> i32;
+type Add = unsafe extern "C" fn(Ptr, Run, &Helpers, Ptr, i32) -> i32;
 struct Helpers {
     arg: Helper,
     ret: Helper,
@@ -28,8 +28,7 @@ struct Helpers {
 }
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 static RETURNS: AtomicU64 = AtomicU64::new(0);
-extern "C" fn keep(_: Ptr) {}
-unsafe extern "C" fn entry(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mut u64) -> i32 {
+unsafe extern "C" fn entry(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
     let mut worker = 0u64;
     let mut v = 0u64;
     if (h.arg)(0, 1, &raw mut worker as u64, 0, 0) == 0
@@ -41,7 +40,7 @@ unsafe extern "C" fn entry(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mu
     }
     0
 }
-unsafe extern "C" fn exit(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mut u64) -> i32 {
+unsafe extern "C" fn exit(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
     let mut v = 0u64;
     if (h.ret)(0, &raw mut v as u64, 0, 0, 0) == 0 && v == 42 {
         RETURNS.fetch_add(1, Relaxed);
@@ -89,10 +88,14 @@ fn late_injection() {
             ret: load!(c"bpftime_trap_get_func_ret", Helper),
             set: load!(c"set_result", Set),
         });
-        let m = load!(c"open_manager", extern "C" fn() -> Ptr)();
-        let add = load!(c"add_probe", Add);
+        let owner = target as Ptr;
+        let add = load!(c"bpftime_trap_arm", Add);
+        let remove = load!(
+            c"bpftime_trap_remove",
+            unsafe extern "C" fn(Ptr, i32) -> i32
+        );
         let ids = [(6, entry as Run), (7, exit as Run)].map(|(kind, cb)| {
-            let id = add(m, target as Ptr, kind, cb, helpers, keep, null_mut());
+            let id = add(owner, cb, helpers, target as Ptr, kind);
             assert!(id > 0);
             id
         });
@@ -102,12 +105,8 @@ fn late_injection() {
             worker.join().unwrap();
         }
         for id in ids {
-            assert_eq!(
-                load!(c"remove_id", extern "C" fn(Ptr, i32) -> i32)(m, id),
-                0
-            );
+            assert_eq!(remove(owner, id), 0);
         }
-        load!(c"close_manager", extern "C" fn(Ptr))(m);
         assert_eq!(WORKERS.load(Relaxed), 15);
         assert!(RETURNS.load(Relaxed) > 0);
         assert_eq!(audit(false), 0);
