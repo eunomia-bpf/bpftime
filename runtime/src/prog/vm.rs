@@ -6,6 +6,7 @@ use super::{
     instruction_bytes,
 };
 use crate::{
+    helper::algorithms::map_fd,
     map::Key,
     shm::{handler_manager, segment},
     sys::{self, platform},
@@ -64,6 +65,73 @@ pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
     if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
         vm.set_data_bounds_check(Some(in_segment));
         vm.set_lddw_helpers(Some(map_ptr_by_fd), None, Some(map_val), None, None);
+    }
+}
+
+vm_helper!(tail_call(ctx, array, index, _, _) =>
+    (unsafe { super::tail::run(ctx, map_fd(array), index as i32) }) as u64);
+pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
+    macro_rules! entry {
+        ($id:ident) => { entry!($id => $id) };
+        ($id:ident => $f:path) => { entry!($id as $id => $f) };
+        ($id:ident as $name:ident => $f:path) => {
+            entry!(@emit helper::$id, concat!("bpf_",stringify!($name)), $f)
+        };
+        ($id:literal, $f:ident) => {entry!(@emit $id, stringify!($f), $f)};
+        (@emit $id:expr, $name:expr, $f:path) => {
+            HelperEntry {
+                id: $id as u32,
+                name: concat!($name, "\0").as_ptr().cast(),
+                // Erase the signature for registration only. The VM supplies the registers.
+                func: $f as *const (),
+            }
+        };
+    }
+    // The UAPI id normally determines both the public name and the implementation.
+    macro_rules! entries {
+        ($($(#[$attr:meta])* $id:ident $(as $alias:ident)? $(=> $f:path)?),* $(,)?) => {
+            &[$($(#[$attr])* entry!($id $(as $alias)? $(=> $f)?)),*]
+        }
+    }
+    const KERNEL: &[HelperEntry] = entries! {
+        probe_read,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        get_numa_node_id => sys::os::node,
+        get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
+        probe_read_kernel => probe_read, probe_read_user => probe_read,
+        ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
+        #[cfg(target_os = "linux")]
+        seq_printf,
+        #[cfg(target_os = "linux")]
+        copy_from_user_task,
+        seq_write, snprintf, trace_printk, trace_vprintk,
+        get_prandom_u32, get_current_pid_tgid,
+        #[cfg(target_os = "linux")]
+        get_current_cgroup_id => helper::identity::cgroup_id,
+        get_ns_current_pid_tgid, get_current_uid_gid,
+        get_current_task, get_current_task_btf => get_current_task, get_current_comm,
+        override_return => override_value, strncmp, probe_write_user, set_retval,
+        probe_read_user_str as probe_read_str => bpf_probe_read_str,
+        probe_read_kernel_str => bpf_probe_read_str,
+        probe_read_str as probe_str => bpf_probe_read_str,
+        get_stack => bpftime_get_stack, get_stackid,
+        ktime_get_coarse_ns, ringbuf_reserve, ringbuf_submit, ringbuf_discard,
+        perf_event_output => bpf_perf_event_output, ringbuf_output, ringbuf_query,
+        tail_call, get_attach_cookie, get_func_ip,
+    };
+    const MAPS: &[HelperEntry] = entries! {
+        map_lookup_elem, map_update_elem, map_delete_elem, map_push_elem,
+        map_pop_elem, map_peek_elem, map_lookup_percpu_elem,
+    };
+    const UFUNC: &[HelperEntry] = &[
+        entry!(1001, __ebpf_call_find_ufunc_id),
+        entry!(1000, __ebpf_call_ufunc_dispatcher),
+    ];
+    match group {
+        1 => KERNEL,
+        2 => MAPS,
+        3 => UFUNC,
+        _ => &[],
     }
 }
 
@@ -236,6 +304,23 @@ pub unsafe fn rs_exec(
     );
     return_if!(rc == 0 || prog.exec_error_logged.load(Relaxed) != 0, rc);
     unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) }
+}
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_release(p: Program) {
+    unsafe { destroy_program(p.cast()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
+    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
+    let t = tls();
+    return_if!(t.is_null(), -sys::ENOSPC as i32);
+    // An iterator runs in the collector. Only copy_from_user_task reads the target.
+    let saved = unsafe { ((*t).sample, (*t).iter) };
+    unsafe { ((*t).sample, (*t).iter) = (core::ptr::null(), seq.cast()) };
+    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
+    unsafe { ((*t).sample, (*t).iter) = saved };
+    rc
 }
 fn matches_rule(name: &[u8], index: i32, mut hit: impl FnMut(usize, u8) -> bool) -> bool {
     sys::shm::with_ring(false, |r| {

@@ -48,7 +48,7 @@ struct Capture {
 unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
     return_if!(p.is_null() || regs.is_null(), -22);
     let c = unsafe { &mut *p.cast::<Capture>() };
-    let tls = unsafe { &*bpftime_callback_state() };
+    let tls = unsafe { bpftime_callback_state().as_ref() }.unwrap();
     assert_ne!(tls.ip, 0);
     c.stack = !tls.cpu_context.is_null();
     c.hits += 1;
@@ -99,7 +99,7 @@ unsafe fn observe() {
         assert_eq!((a.hits, b.hits), (2, 1));
     }
     let id = unsafe { watch(&mut m, 6, &raw mut a) }.unwrap();
-    unsafe { watch(&mut m, 7, &raw mut b) }.unwrap();
+    let leave = unsafe { watch(&mut m, 7, &raw mut b) }.unwrap();
     let generation = unsafe { (*state).generation };
     for i in 0..100 {
         let j = 100 - i;
@@ -116,13 +116,17 @@ unsafe fn observe() {
     assert_eq!(call(3, 4), 10);
     unsafe { process_attach_callbacks_suppressed.store(false, Relaxed) };
     assert_eq!((a.hits, b.hits), (102, 101));
+    m.detach(leave).unwrap();
+    let generation = unsafe { (*state).generation };
+    assert_eq!(call(1, 2), 4);
+    assert_eq!(unsafe { (*state).generation }, generation + 1);
     // Keep a single pointer for the callback and setup reborrows.
     let owner = &raw mut m;
     unsafe { (*owner).attach(TARGET, 6, detach, owner.cast()) }.unwrap();
     unsafe { watch(&mut (*owner), 6, &raw mut a) }.unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(call(2, 3), 7);
-    assert_eq!((a.hits, b.hits), (103, 101));
+    assert_eq!((a.hits, b.hits), (104, 101));
     assert_eq!(m.detach(id), Err(-2));
 }
 
@@ -199,7 +203,7 @@ unsafe fn overrides() {
     };
     unsafe extern "C" fn replacement(p: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
         unsafe {
-            assert_eq!((*bpftime_callback_state()).ip, 0);
+            assert_eq!(bpftime_callback_state().as_ref().unwrap().ip, 0);
             *out = 42;
         }
         -i32::from(p.is_null())

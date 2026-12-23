@@ -55,7 +55,7 @@ impl RingView {
     pub(crate) unsafe fn claim(&self, size: usize) -> Result<(Ring, Reservation, &Claim), i64> {
         let ring = self.ring().ok_or(-EINVAL)?;
         #[cfg(target_os = "linux")]
-        let owner = (crate::prog::helpers::identity::pid_namespace() << 32)
+        let owner = (crate::sys::os::procfs::pid_namespace() << 32)
             | ((unsafe { crate::local_identity() } as u32 as u64) << 1)
             | 1;
         #[cfg(not(target_os = "linux"))]

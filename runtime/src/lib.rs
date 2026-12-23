@@ -89,6 +89,8 @@ mod config;
 mod ffi;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod handler;
+#[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
+mod helper;
 mod logger;
 mod map;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
@@ -100,20 +102,19 @@ pub use attach::owner::*;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
 pub use handler::{ring::*, storage::*, table::*};
+#[cfg(target_os = "linux")]
+pub use helper::iter::{Seq, CAP};
+pub use helper::{
+    adapters::*,
+    ufunc::{register as register_ufunc, resolve as resolve_ufunc, Ufunc},
+};
 pub use logger::{LogRecord, LogRing};
 pub use map::dispatch::{
     is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
 };
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
 pub use map::MapAttr;
-#[cfg(target_os = "linux")]
-pub use prog::iter::*;
-pub use prog::tail::drop_targets;
-pub use prog::{
-    adapters::*,
-    ufunc::{register as register_ufunc, resolve as resolve_ufunc, Ufunc},
-    vm::*,
-};
+pub use prog::{tail::drop_targets, vm::*};
 pub use shm::{
     async_ring::*,
     segment::{created as bpftime_created, state_mapping},
@@ -134,7 +135,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::Ordering::Release;
 use map::{BloomFilter, MapPlan, QueueStackMap};
 use sys::{
-    helpers::local_pid,
+    os::local_pid,
     task::{tls, PROCESS},
 };
 type Ptr = *mut c_void;
@@ -165,17 +166,16 @@ static START: unsafe extern "C" fn() = startup;
 #[allow(unsafe_code)]
 unsafe extern "C" fn startup() {
     extern "C" {
-        fn pthread_atfork(a: extern "C" fn(), b: usize, c: unsafe extern "C" fn()) -> i32;
+        fn pthread_atfork(a: extern "C" fn(), b: extern "C" fn(), c: unsafe extern "C" fn())
+            -> i32;
     }
-    #[cfg(target_os = "linux")]
     unsafe {
-        sys::helpers::init_vdso()
-    };
-    unsafe { defaults() };
-    PROCESS.fork_ready.store(
-        (unsafe { pthread_atfork(before_fork, 0, after_fork) }) == 0,
-        Release,
-    );
+        #[cfg(target_os = "linux")]
+        sys::os::init_vdso();
+        defaults();
+        let rc = pthread_atfork(before_fork, parent_fork, after_fork);
+        PROCESS.fork_ready.store(rc == 0, Release);
+    }
 }
 
 #[cfg(test)]

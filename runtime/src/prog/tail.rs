@@ -9,7 +9,6 @@ use crate::{
 };
 use crate::{
     map::Key,
-    prog::helpers::algorithms,
     sys::{
         self, platform,
         task::{active, tls},
@@ -67,7 +66,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let (depth, local) = unsafe { ((*t).depth, (*t).sample.is_null()) };
     return_if!(user && depth >= if local { 32 } else { 128 }, -1);
     let (base, len, link) = cpu.entry.get();
-    let n = algorithms::tail_context(ctx, base, len, user);
+    let n = crate::helper::algorithms::tail_context(ctx, base, len, user);
     let mut scratch = [0u8; 64];
     let (next, len) = if n <= scratch.len() {
         if n > 0 {
@@ -149,7 +148,7 @@ pub unsafe fn offload(
             (*s).pid = (id >> 32) as i32;
             (*s).tid = id as i32;
             (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
-            (*s).ktime_ns = clock(algorithms::MONOTONIC);
+            (*s).ktime_ns = clock(sys::os::MONOTONIC);
             (*s).comm = [0; 16];
             comm((*s).comm.as_mut_ptr(), 16);
             let cookie = callback(false);
@@ -173,7 +172,7 @@ pub unsafe fn offload(
                     (*s).stack_rsp = sp;
                     let cache = sys::task::PROCESS.fork_ready.load(Relaxed);
                     let len = (*t).stack.bytes(sp, (*s).fsbase as usize, max, cache);
-                    if len > 0 && sys::helpers::probe_copy(0, stack as usize, sp, len, false) == 0 {
+                    if len > 0 && sys::os::probe_copy(0, stack as usize, sp, len, false) == 0 {
                         (*s).stack_len = len as u32;
                     }
                 }

@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Backend objects and private data remain live through the last detach.
-use super::AttachRegistry;
-use crate::prog::helpers::algorithms::EFAULT;
 use crate::{
     handler::storage,
     map::{Data, Key},
     prog::instruction_bytes,
     shm::segment,
-    sys::{self, platform, EINVAL},
+    sys::{self, platform, EFAULT, EINVAL},
     *,
 };
 use core::{
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
     fmt::Write,
     ptr::{copy_nonoverlapping, NonNull},
     sync::atomic::{Ordering::*, *},
@@ -22,14 +20,15 @@ use sys::{EBUSY, ENOMEM, ENOTSUP};
 mod ops;
 pub use ops::{Ops, Register, Run};
 struct Backend {
+    types: core::ops::Range<usize>,
     ops: Ops,
     object: Ptr,
     points: Option<Points<i32>>,
 }
 struct Context {
-    registry: AttachRegistry,
-    backends: [Backend; 64],
-    len: usize,
+    len: AtomicUsize,
+    types: [AtomicI32; 64],
+    backends: [UnsafeCell<Backend>; 64],
     users: Cell<usize>,
     device: Cell<Ptr>,
 }
@@ -68,13 +67,13 @@ pub struct Points<T> {
     first: Cell<*mut Target<T>>,
     serial: Cell<i32>,
 }
-// Only unsafe, externally serialized operations access the writer cells.
+// The caller serializes access to the writer cells.
 unsafe impl<T> Sync for Points<T> {}
 #[derive(Default)]
 struct Target<T> {
     next: Cell<*mut Self>,
     key: (Ptr, i32),
-    state: core::cell::UnsafeCell<T>,
+    state: UnsafeCell<T>,
     calls: Dispatch,
 }
 #[derive(Default)]
@@ -98,11 +97,14 @@ impl Dispatch {
     // clear the entire list from inside the current callback.
     #[inline(always)]
     fn each(&self, mut call: impl FnMut(i32, Run, Ptr)) {
+        return_if!(FROZEN.load(Relaxed));
         let mut cursor = self.head.load(SeqCst);
         while let Some(m) = unsafe { cursor.as_ref() } {
             cursor = m.next.load(SeqCst);
             call(m.ty, m.callback.0, m.callback.1);
-            return_if!(cursor.is_null() || self.head.load(Acquire).is_null());
+            return_if!(
+                cursor.is_null() || FROZEN.load(Relaxed) || self.head.load(Acquire).is_null()
+            );
         }
     }
     /// Run the requested phases in order under one lease. The adapter
@@ -118,23 +120,25 @@ impl Dispatch {
     ) {
         let mut frame = None;
         let _lease = Execution::enter(&self.active, &mut frame);
-        let set = cb.set.take();
-        let saved = unsafe { core::mem::replace(&mut (*state).override_cb, cb) };
-        for &phase in phases {
-            let overrides = phase == filter;
-            if overrides {
-                unsafe { (*state).override_cb.set = set }
-            };
-            self.each(|ty, run, data| unsafe {
-                return_if!(ty != phase && !(overrides && ty == replacement));
-                let (mut copy, mut out) = (regs(), 0);
-                let rc = run(data, copy.as_mut_ptr().cast(), size_of_val(&copy), &mut out);
-                if ty == replacement && rc >= 0 {
-                    override_value(0, out);
+        // The adapter owns this callback frame until all phases finish.
+        unsafe {
+            let set = cb.set.take();
+            let saved = core::mem::replace(&mut (*state).override_cb, cb);
+            for &phase in phases {
+                if phase == filter {
+                    (*state).override_cb.set = set;
                 }
-            });
+                self.each(|ty, run, data| {
+                    return_if!(ty != phase && !(phase == filter && ty == replacement));
+                    let (mut copy, mut out) = (regs(), 0);
+                    let rc = run(data, copy.as_mut_ptr().cast(), size_of_val(&copy), &mut out);
+                    if ty == replacement && rc >= 0 {
+                        override_value(0, out);
+                    }
+                });
+            }
+            (*state).override_cb = saved;
         }
-        unsafe { (*state).override_cb = saved };
     }
 }
 fn allocate<T>(v: T) -> Result<NonNull<T>, i32> {
@@ -159,48 +163,58 @@ impl<T: Default> Points<T> {
         unsafe { core::iter::successors(self.first.get().as_ref(), |p| p.next.get().as_ref()) }
     }
     /// Serialize updates. Keep callback data live until successful removal.
+    /// On failure, arm reports whether a native recovery handle still pins the target.
     pub unsafe fn attach(
         &self,
         key: (Ptr, i32),
         ty: i32,
         callback: (Run, Ptr),
-        arm: impl FnOnce(&mut T, &Dispatch, bool) -> i32,
+        arm: impl FnOnce(&mut T, &Dispatch, bool) -> (i32, bool),
     ) -> Result<i32, i32> {
         let id = self.serial.get().checked_add(1).ok_or(-ENOMEM as i32)?;
-        let point = if let Some(p) = self.targets().find(|p| p.key == key) {
-            p
-        } else {
-            let p = allocate(Target {
-                next: self.first.clone(),
-                key,
-                ..Default::default()
-            })?;
-            self.first.set(p.as_ptr());
-            unsafe { p.as_ref() }
-        };
+        let existing = self.targets().find(|p| p.key == key);
         let m = allocate(Member {
             next: AtomicPtr::default(),
             id,
             ty,
             callback,
         })?;
-        let d = &point.calls;
-        if !d.members().any(|(_, m)| m.ty == ty) {
-            let first = d.head.load(Relaxed).is_null();
-            let rc = if first && d.active.busy() {
-                -EBUSY as i32
+        // The writer owns the new mappings until publication.
+        unsafe {
+            let target = if let Some(p) = existing {
+                NonNull::from(p)
             } else {
-                arm(unsafe { &mut *point.state.get() }, d, first)
+                let t = Target {
+                    key,
+                    ..Default::default()
+                };
+                allocate(t).inspect_err(|_| free(m.as_ptr()))?
             };
+            let p = target.as_ref();
+            let d = &p.calls;
+            let first = d.head.load(Relaxed).is_null();
+            let (rc, retained) = if first && d.active.busy() {
+                (-EBUSY as i32, false)
+            } else if d.members().any(|(_, m)| m.ty == ty) {
+                (0, false)
+            } else {
+                arm(&mut *p.state.get(), d, first)
+            };
+            if existing.is_none() && (rc >= 0 || retained) {
+                p.next.set(self.first.replace(target.as_ptr()));
+            }
             if rc < 0 {
-                unsafe { free(m.as_ptr()) };
+                if existing.is_none() && !retained {
+                    free(target.as_ptr());
+                }
+                free(m.as_ptr());
                 return Err(rc);
             }
+            self.serial.set(id);
+            let tail = d.members().last().map_or(&d.head, |(_, m)| &m.next);
+            tail.store(m.as_ptr(), Release);
+            Ok(id)
         }
-        self.serial.set(id);
-        let tail = d.members().last().map_or(&d.head, |(_, m)| &m.next);
-        tail.store(m.as_ptr(), Release);
-        Ok(id)
     }
     pub unsafe fn detach(&self, id: i32, disarm: impl FnOnce(&mut T, i32, bool) -> i32) -> i32 {
         for p in self.targets() {
@@ -231,20 +245,19 @@ impl<T: Default> Points<T> {
         MISSING
     }
     /// Exclude other readers. A callback may clear its own target.
-    pub unsafe fn clear(
-        &self,
-        addr: Option<Ptr>,
-        mut disarm: impl FnMut(&mut T),
-    ) -> Result<(), i32> {
+    pub unsafe fn clear(&self, addr: Option<Ptr>, disarm: impl Fn(&mut T)) -> Result<(), i32> {
         let mut found = false;
         for p in self.targets().filter(|p| addr.is_none_or(|a| a == p.key.0)) {
             let mut cursor = p.calls.head.swap(null_mut(), SeqCst);
-            if !cursor.is_null() {
-                found = true;
-                unsafe { disarm(&mut *p.state.get()) };
+            if cursor.is_null() {
+                continue;
             }
-            while let Some(m) = unsafe { cursor.as_ref() } {
-                unsafe { free(core::mem::replace(&mut cursor, m.next.load(Relaxed))) };
+            found = true;
+            unsafe {
+                disarm(&mut *p.state.get());
+                while let Some(m) = cursor.as_ref() {
+                    free(core::mem::replace(&mut cursor, m.next.load(Relaxed)));
+                }
             }
         }
         found.then_some(()).ok_or(MISSING)
@@ -310,6 +323,10 @@ pub(crate) fn local<T>(n: usize) -> *mut T {
 static WRITER: ExecutionCount = ExecutionCount(AtomicU64::new(0));
 static READERS: ExecutionCount = ExecutionCount(AtomicU64::new(0));
 static GLOBAL: AtomicPtr<Context> = AtomicPtr::new(null_mut());
+fn writer(frame: &mut Option<LeaseFrame>) -> Option<Execution<'_>> {
+    return_if!(!WRITER.acquire(true), None);
+    Some(Execution::push(&WRITER, frame))
+}
 fn current<T>(use_ctx: impl FnOnce(Option<&Context>) -> T) -> T {
     let mut frame = None;
     let _lease = Execution::enter(&READERS, &mut frame);
@@ -317,7 +334,8 @@ fn current<T>(use_ctx: impl FnOnce(Option<&Context>) -> T) -> T {
 }
 fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
     let c = c?;
-    c.backends.get(c.registry.lookup(ty) as usize)
+    let matches = |i: usize| c.types.get(i).is_some_and(|id| id.load(Relaxed) == ty);
+    c.backends().find(|b| b.types.clone().any(matches))
 }
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
@@ -331,9 +349,8 @@ pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     })
 }
 pub(crate) fn create_context() -> Ptr {
-    return_if!(!WRITER.acquire(true), null_mut());
     let mut frame = None;
-    let _guard = Execution::push(&WRITER, &mut frame);
+    let _guard = some_or_return!(writer(&mut frame), null_mut());
     let mut c = GLOBAL.load(Acquire);
     if c.is_null() {
         c = local::<Context>(size_of::<Context>());
@@ -344,34 +361,51 @@ pub(crate) fn create_context() -> Ptr {
     c.cast()
 }
 impl Ops {
-    /// # Safety
-    /// The context must be exclusive. Keep the object and callbacks valid through detach.
+    /// Keep the context, object and callbacks live through detach.
     pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        unsafe { self.register_impl(ctx, types, obj, false) }
+        unsafe { self.install(ctx, types, obj, None::<fn()>) }
     }
-    /// For adapters using Points directly to share one target across event types.
-    pub unsafe fn register_grouped(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        unsafe { self.register_impl(ctx, types, obj, true) }
-    }
-    unsafe fn register_impl(&self, ctx: Ptr, types: &[i32], obj: Ptr, grouped: bool) -> i32 {
-        let c = some_or_return!(unsafe { ctx.cast::<Context>().as_mut() }, INVALID);
-        let first = some_or_return!(types.first(), INVALID);
+    /// Adapters supplying an initializer manage their own grouped Points.
+    pub unsafe fn install(
+        &self,
+        ctx: Ptr,
+        types: &[i32],
+        obj: Ptr,
+        init: Option<impl FnOnce()>,
+    ) -> i32 {
         return_if!(self.attach.is_none() || self.detach.is_none(), INVALID);
         return_if!(self.parse.is_none() || self.free.is_none(), INVALID);
+        self.publish(ctx, types, obj, init)
+    }
+    fn publish(&self, ctx: Ptr, types: &[i32], obj: Ptr, init: Option<impl FnOnce()>) -> i32 {
+        let mut frame = None;
+        let _guard = some_or_return!(writer(&mut frame), -EBUSY as i32);
+        return_if!(ctx.is_null() || types.is_empty(), INVALID);
+        let c = some_or_return!(unsafe { GLOBAL.load(Acquire).as_ref() }, INVALID);
+        return_if!(!core::ptr::eq(c, ctx.cast()), INVALID);
         let duplicate = !obj.is_null() && c.backends().any(|b| b.object == obj);
         return_if!(duplicate, -sys::EEXIST as i32);
-        let Some(b) = c.backends.get_mut(c.len) else {
-            return_if!(c.registry.lookup(*first) >= 0, -sys::EEXIST as i32);
-            return -ENOMEM as i32;
-        };
-        *b = Backend {
+        let start = c.backends().last().map_or(0, |b| b.types.end);
+        for (i, &ty) in types.iter().enumerate() {
+            let exists = backend(Some(c), ty).is_some() || types.iter().take(i).any(|&v| v == ty);
+            return_if!(exists, -sys::EEXIST as i32);
+            some_or_return!(c.types.get(start + i), -ENOMEM as i32).store(ty, Relaxed);
+        }
+        let n = c.len.load(Relaxed);
+        let slot = some_or_return!(c.backends.get(n), -ENOMEM as i32);
+        let types = start..start + types.len();
+        let b = Backend {
             ops: *self,
             object: obj,
-            points: (!grouped).then(Points::new),
+            types,
+            points: init.is_none().then(Points::new),
         };
-        let rc = c.registry.publish(types, c.len as u32);
-        return_if!(rc != 0, rc);
-        c.len += 1;
+        if let Some(f) = init {
+            f();
+        }
+        // WRITER initializes one unpublished slot. A single release publishes all aliases.
+        unsafe { slot.get().write(b) };
+        c.len.store(n + 1, Release);
         0
     }
 }
@@ -403,7 +437,8 @@ fn prepare<'a>(
 }
 impl Context {
     fn backends(&self) -> impl Iterator<Item = &Backend> {
-        self.backends.iter().take(self.len)
+        let n = self.len.load(Acquire);
+        self.backends.iter().take(n).map(|b| unsafe { &*b.get() })
     }
     fn attach(&self, fd: i32, ticket: u64, h: &Handler, late: bool) -> Result<Owner<'_>, i32> {
         let (prog, event) = (handler(h.ty, 3)?, handler(h.id, 4)?);
@@ -441,15 +476,6 @@ impl Context {
             Err(id)
         }
     }
-}
-pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
-    backend(unsafe { ctx.cast::<Context>().as_ref() }, ty).map_or(null_mut(), |b| b.object)
-}
-pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
-    return_if!(ctx.is_null(), null_mut());
-    attached_program(fd, &mut None).0.cast_mut()
-}
-impl Context {
     fn shutdown(&self, close: bool) {
         // Detach drains patched kernels before releasing their mailbox.
         unsafe {
@@ -467,6 +493,13 @@ impl Context {
             }
         }
     }
+}
+pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
+    backend(unsafe { ctx.cast::<Context>().as_ref() }, ty).map_or(null_mut(), |b| b.object)
+}
+pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
+    return_if!(ctx.is_null(), null_mut());
+    attached_program(fd, &mut None).0.cast_mut()
 }
 impl Programs {
     fn grow(&self, n: usize) -> Result<(), i32> {
@@ -521,6 +554,7 @@ impl ExecutionCount {
         self.0.fetch_add(1, SeqCst);
     }
     fn acquire(&self, exclusive: bool) -> bool {
+        return_if!(exclusive && FROZEN.load(Relaxed), false);
         let generation = u64::from(PROCESS.fork_gen.load(Relaxed));
         let old = self.0.load(Relaxed);
         let inherited = old >> 32 != generation;
@@ -539,7 +573,7 @@ pub(crate) struct LeaseFrame {
     head: Option<&'static AtomicPtr<c_void>>,
 }
 pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
-use sys::task::leases;
+use sys::task::{fork_locked, leases};
 impl<'a> Execution<'a> {
     #[inline]
     fn enter(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
@@ -570,33 +604,44 @@ impl Drop for Execution<'_> {
 // and the loader share this PID so neither can revive a detached session.
 pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
 
-#[cfg(target_os = "linux")]
 static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
 
+static FROZEN: AtomicBool = AtomicBool::new(false);
+// Multiple threads can prepare a fork concurrently. Only the winner may unlock.
 pub(crate) extern "C" fn before_fork() {
-    // Check the parent, including threads that never entered a callback.
+    let Some(locked) = fork_locked() else { return };
+    locked.set((0..128).any(|_| WRITER.acquire(true)));
     #[cfg(target_os = "linux")]
-    SINGLE_THREADED.store(
-        ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::helpers::single_threaded(),
-        Relaxed,
-    );
+    if locked.get() {
+        let active = ACTIVE_PRELOAD_PID.load(Acquire) != 0;
+        SINGLE_THREADED.store(active && sys::os::single_threaded(), Relaxed);
+    }
 }
-
+pub(crate) extern "C" fn parent_fork() {
+    if fork_locked().is_some_and(|locked| locked.replace(false)) {
+        WRITER.0.store(0, Release);
+    }
+}
 pub(crate) unsafe extern "C" fn after_fork() {
+    let locked = fork_locked().is_some_and(Cell::get);
+    parent_fork();
     unsafe { sys::task::reset_identity() };
-    #[cfg(target_os = "linux")]
-    if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
-        // The inherited mapping is already live. Join its atomic peer set
-        // without opening the segment again or entering a backend.
-        let pid = local_pid();
-        if ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0
+    let preload =
+        cfg!(target_os = "linux") && bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null();
+    if !locked || preload {
+        let active = ACTIVE_PRELOAD_PID.swap(0, AcqRel);
+        if locked
+            && active != 0
             && SINGLE_THREADED.load(Relaxed)
             && bpftime_global_shm_is_initialized()
-            && bpftime_agent_pid(pid, true)
+            && bpftime_agent_pid(local_pid(), true)
         {
-            ACTIVE_PRELOAD_PID.store(pid, Release);
+            ACTIVE_PRELOAD_PID.store(local_pid(), Release);
         } else {
-            // Detached or unable to join. Keep the child inert.
+            // Never traverse a partially published target or owner table.
+            FROZEN.store(true, Release);
+            GLOBAL.store(null_mut(), Release);
+            PROGRAMS.slot_len.store(0, Release);
             bind_log_ring(null_mut());
             shm::session::INITIALIZED.store(false, Release);
             unsafe { segment::close_session() };
@@ -604,35 +649,39 @@ pub(crate) unsafe extern "C" fn after_fork() {
     }
     // Re-pin each surviving frame, including nested leases on the same count.
     let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
-    while let Some(frame) = unsafe { p.cast::<LeaseFrame>().as_ref() } {
-        unsafe { (*frame.count).pin() };
-        p = frame.prev;
-    }
-    if let Some(k) = kernel() {
-        unsafe { (k.after_fork)() };
+    unsafe {
+        while let Some(frame) = p.cast::<LeaseFrame>().as_ref() {
+            (*frame.count).pin();
+            p = frame.prev;
+        }
+        if let Some(k) = kernel() {
+            (k.after_fork)();
+        }
     }
 }
 pub unsafe fn exec_sample<T>(fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
     let t = tls();
     return_if!(t.is_null());
     // Keep only the sample field's address across nested callbacks.
-    let slot = unsafe { &raw mut (*t).sample };
-    let old = unsafe { slot.replace(sample) };
-    for retry in [false, true] {
-        if retry {
-            refresh_samples();
-        }
-        let mut frame = None;
-        let (p, _lease) = attached_program(fd, &mut frame);
-        if let Some(p) = unsafe { p.as_ref() } {
-            if ticket == 0 || p.ticket == ticket {
-                let ctx = data.as_mut_ptr().cast();
-                unsafe { rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut()) };
+    unsafe {
+        let slot = &raw mut (*t).sample;
+        let old = slot.replace(sample);
+        for retry in [false, true] {
+            if retry {
+                refresh_samples();
             }
-            break;
+            let mut frame = None;
+            let (p, _lease) = attached_program(fd, &mut frame);
+            if let Some(p) = p.as_ref() {
+                if ticket == 0 || p.ticket == ticket {
+                    let ctx = data.as_mut_ptr().cast();
+                    rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut());
+                }
+                break;
+            }
         }
+        slot.write(old);
     }
-    unsafe { slot.write(old) };
 }
 pub(crate) fn attached_program(
     fd: i32,
@@ -732,16 +781,20 @@ pub(crate) fn create_program(fd: i32) -> Program {
     current(|c| load(c, fd, code).unwrap_or(null_mut()))
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
-    let l = some_or_return!(unsafe { data.cast::<Link>().as_ref() }, INVALID);
-    let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
-    return_if!(!valid(&l.bindings), MISSING);
-    let signal = l.backend.ops.signal;
-    let missing = if signal { -ENOTSUP as i32 } else { INVALID };
-    let out = some_or_return!(unsafe { out.as_mut() }, missing);
-    let prev = t.entry.replace((mem as u64, n, data));
-    let rc = unsafe { with_window(|| rs_exec(&*l.program, mem, n, out, signal, data)) };
-    t.entry.set(prev);
-    rc
+    // The backend pins the link and output for this invocation.
+    unsafe {
+        return_if!(FROZEN.load(Relaxed), MISSING);
+        let l = some_or_return!(data.cast::<Link>().as_ref(), INVALID);
+        let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
+        return_if!(!valid(&l.bindings), MISSING);
+        let signal = l.backend.ops.signal;
+        let missing = if signal { -ENOTSUP as i32 } else { INVALID };
+        let out = some_or_return!(out.as_mut(), missing);
+        let prev = t.entry.replace((mem as u64, n, data));
+        let rc = with_window(|| rs_exec(&*l.program, mem, n, out, signal, data));
+        t.entry.set(prev);
+        rc
+    }
 }
 struct Message<'a>(core::slice::IterMut<'a, u8>);
 impl Message<'_> {
@@ -785,7 +838,7 @@ impl Backend {
                 .attach((target, ty), ty, (run, data), |id, calls, _| {
                     let p = core::ptr::from_ref(calls).cast_mut().cast();
                     *id = arm(self.object, dispatch, p, target, ty);
-                    *id
+                    (*id, false)
                 })
                 .unwrap_or_else(|e| e)
         }
@@ -912,14 +965,11 @@ fn reset(c: Option<&Context>, action: i32) -> i32 {
 }
 fn pass(ctx: Ptr, action: i32, fd: i32) -> i32 {
     let late = action == 1;
-    return_if!(!WRITER.acquire(true), if late { 0 } else { -EBUSY as i32 });
     let mut frame = None;
-    let _guard = Execution::push(&WRITER, &mut frame);
+    let _guard = some_or_return!(writer(&mut frame), if late { 0 } else { -EBUSY as i32 });
     let ptr = GLOBAL.load(Acquire);
-    return_if!(
-        ctx != ptr.cast() && !(ctx.is_null() && action == 2),
-        INVALID
-    );
+    let sampling = ctx.is_null() && action == 2;
+    return_if!(!sampling && ctx != ptr.cast(), INVALID);
     let c = unsafe { ptr.as_ref() };
     if action == 3 {
         let s = some_or_return!(PROGRAMS.slots().get(fd as usize), MISSING);
@@ -928,9 +978,15 @@ fn pass(ctx: Ptr, action: i32, fd: i32) -> i32 {
     }
     if let Some(c) = c.filter(|c| action == 6 && c.users.get() > 1) {
         c.users.set(c.users.get() - 1);
-        return 1;
+        return 0;
     }
-    return_if!(action >= 4, reset(c, action));
+    if action >= 4 {
+        let rc = reset(c, action);
+        if action == 6 && rc == 0 && !ptr.is_null() {
+            unsafe { free(ptr) };
+        }
+        return rc;
+    }
     let kind = match action {
         0 => 0,
         1 => 2,
@@ -984,12 +1040,9 @@ pub fn release_samples() {
     // The writer only resets a standalone table. Live hooks retain theirs.
     pass(null_mut(), 6, -1);
 }
-pub(crate) unsafe fn close_context(ctx: Ptr) -> i32 {
+pub(crate) fn close_context(ctx: Ptr) -> i32 {
     return_if!(ctx.is_null(), 0);
-    let rc = pass(ctx, 6, -1);
-    return_if!(rc != 0, rc.min(0));
-    unsafe { free(ctx.cast::<Context>()) };
-    0
+    pass(ctx, 6, -1)
 }
 #[test]
 fn uprobe_parser_receives_module_and_offset() {

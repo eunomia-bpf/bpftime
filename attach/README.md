@@ -3,6 +3,9 @@
 Backends register `Ops` with the process-wide attachment context.
 The runtime groups links by backend, parsed target and event type.
 Inline and Frida share dispatch across compatible types at one address.
+Frida detaches each listener when its last member leaves. Gum cannot combine
+`gum_interceptor_replace` with `gum_interceptor_attach` at one address, so
+mixing override or replacement with entry or return probes returns `-EEXIST`.
 The C++ adapter in `base_attach_impl/` uses `runtime/include/bpftime_attach_ops.h`.
 
 ## Choosing a backend
@@ -84,7 +87,7 @@ the existing malloc loader, then start its single-threaded client with
 `BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=$PWD/target/inline-hook/release/libbpftime-agent.so example/malloc/victim`.
 Never infer quiescence from a failed live patch.
 
-A forked child retains only the calling thread's callback leases.
+A child retains only the caller’s leases. Fork preparation timeout disables dispatch until exec.
 Retry `-EBUSY` after active callbacks exit. The last detach disables the
 patch for reuse. Call `bpftime_inline_hook::reclaim_quiescent()` only after
 excluding all target-page execution, parked calls, signal handlers and

@@ -197,7 +197,6 @@ impl Hooks {
                 self.replacement = addr;
             } else {
                 let slot = &mut self.listeners[usize::from(kind == LEAVE)];
-                return_if!(slot.is_some(), 0);
                 let listener = if kind == LEAVE {
                     call_listener(None, dispatch::<LEAVE>, entry, null_mut())
                 } else {
@@ -211,12 +210,16 @@ impl Hooks {
         }
         0
     }
-    pub(super) fn disarm(&mut self, gum: Handle) {
-        for listener in mem::take(&mut self.listeners).into_iter().flatten() {
-            unsafe { gum_interceptor_detach(gum, listener.0) };
-        }
-        if !self.replacement.is_null() {
-            unsafe { gum_interceptor_revert(gum, mem::take(&mut self.replacement)) };
+    pub(super) fn disarm(&mut self, gum: Handle, kind: Option<i32>) {
+        unsafe {
+            for (ty, slot) in TYPES.into_iter().zip(&mut self.listeners) {
+                if let Some(listener) = slot.take_if(|_| kind.is_none_or(|k| k == ty)) {
+                    gum_interceptor_detach(gum, listener.0);
+                }
+            }
+            if kind.is_none() && !self.replacement.is_null() {
+                gum_interceptor_revert(gum, mem::take(&mut self.replacement));
+            }
         }
     }
 }

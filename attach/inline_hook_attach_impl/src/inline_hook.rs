@@ -28,10 +28,10 @@ const OPS: Ops = Ops {
 };
 
 /// # Safety
-/// Register once with a live, exclusive attachment context.
+/// Register once with a live attachment context.
 #[allow(unsafe_code)]
 pub unsafe fn register(ctx: Addr) -> i32 {
-    OPS.register_grouped(ctx, &TYPES, ctx)
+    OPS.install(ctx, &TYPES, ctx, Some(|| {}))
 }
 
 // Only the context writer updates patches. A disabled patch and its
@@ -41,7 +41,6 @@ struct Patch {
     handle: *mut Site,
     fault: i32,
 }
-#[allow(unsafe_code)]
 static PATCHES: Points<Patch> = Points::new();
 
 #[allow(unsafe_code)]
@@ -49,12 +48,12 @@ unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -
     return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
     let leave = (kind == LEAVE).then_some(dispatch::<LEAVE> as Callback);
     let arm = |patch: &mut Patch, calls: &Dispatch, first: bool| {
-        return_if!(patch.fault < 0, patch.fault);
+        return_if!(patch.fault < 0, (patch.fault, true));
         let h = patch.handle;
         if !h.is_null() {
-            return_if!(!first && leave.is_none(), 0);
+            return_if!(!first && leave.is_none(), (0, true));
             let rc = ih_set_leave(h, leave);
-            return if first && rc == 0 { ih_enable(h) } else { rc };
+            return (if first && rc == 0 { ih_enable(h) } else { rc }, true);
         }
         let mut opts = Options {
             entry: Some(dispatch::<ENTRY>),
@@ -72,10 +71,9 @@ unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -
             opts.flags = IH_QUIESCENT;
             rc = ih_attach(pc, &opts, out);
         }
-        if !out.is_null() {
-            patch.fault = rc;
-        }
-        rc
+        // Failed RX restoration leaves a disabled native site for quiescent recovery.
+        patch.fault = rc;
+        (rc, !out.is_null())
     };
     PATCHES
         .attach((pc, 0), kind, (run, ctx), arm)
@@ -95,10 +93,7 @@ extern "C" fn detach(_: Addr, id: i32) -> i32 {
 /// Exclude control operations and all affected execution, including pending returns.
 #[allow(unsafe_code)]
 pub unsafe fn reclaim_quiescent() -> i32 {
-    PATCHES.reclaim(|p| {
-        return_if!(p.handle.is_null(), 0);
-        ih_reclaim_quiescent(p.handle)
-    })
+    PATCHES.reclaim(|p| ih_reclaim_quiescent(p.handle))
 }
 #[allow(unsafe_code)]
 unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {

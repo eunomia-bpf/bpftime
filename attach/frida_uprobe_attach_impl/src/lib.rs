@@ -31,7 +31,7 @@ pub struct Manager {
 }
 
 /// # Safety
-/// Register once with a live, exclusive attachment context.
+/// Register once with a live attachment context.
 #[export_name = "bpftime_frida_uprobe_register"]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
@@ -71,13 +71,7 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         helpers: Some(entry::helpers),
         stack: Some(entry::stack),
     };
-    unsafe {
-        let rc = ops.register_grouped(ctx, &TYPES, m.cast());
-        if rc == 0 {
-            m.write(manager);
-        }
-        rc
-    }
+    unsafe { ops.install(ctx, &TYPES, m.cast(), Some(|| m.write(manager))) }
 }
 
 #[allow(unsafe_code)]
@@ -91,35 +85,33 @@ impl Manager {
             !TYPES.contains(&ty),
             Err(if cfg!(target_os = "macos") { -45 } else { -95 })
         );
-        let gum = self.gum.0;
         let arm = |h: &mut Hooks, d: &Dispatch, first: bool| {
             let replaced = !h.replacement.is_null();
-            return_if!(!first && (ty >= OVERRIDE) != replaced, -17);
-            return_if!(replaced, 0);
-            let target = NonNull::from(d).cast();
-            h.arm(gum, target, addr, ty)
+            return_if!(!first && (ty >= OVERRIDE) != replaced, (-17, false));
+            return_if!(replaced, (0, false));
+            (h.arm(self.gum.0, NonNull::from(d).cast(), addr, ty), false)
         };
         unsafe { self.points.attach((addr, 0), ty, (run, data), arm) }
     }
     pub fn detach(&mut self, id: i32) -> Result<(), i32> {
-        let disarm = |h: &mut Hooks, _, last: bool| {
-            if last {
-                h.disarm(self.gum.0)
-            }
+        let gum = self.gum.0;
+        let disarm = |h: &mut Hooks, ty, last: bool| {
+            h.disarm(gum, (!last).then_some(ty));
             0
         };
         let rc = unsafe { self.points.detach(id, disarm) };
         (rc == 0).then_some(()).ok_or(rc)
     }
     pub fn detach_address(&mut self, addr: Ptr) -> Result<(), i32> {
-        unsafe { self.points.clear(Some(addr), |h| h.disarm(self.gum.0)) }
+        let gum = self.gum.0;
+        unsafe { self.points.clear(Some(addr), |h| h.disarm(gum, None)) }
     }
 }
 #[allow(unsafe_code)]
 impl Drop for Manager {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.points.clear(None, |h| h.disarm(self.gum.0));
+            let _ = self.points.clear(None, |h| h.disarm(self.gum.0, None));
             if entry::gum_interceptor_flush(self.gum.0) != 0 {
                 self.points.reclaim(|_| 0);
             }

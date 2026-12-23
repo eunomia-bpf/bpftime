@@ -11,15 +11,9 @@ pub struct Seq {
     pub tid: i32,
 }
 
-use super::{
-    adapters::format_output,
-    helpers::{algorithms::EFAULT, valid_buffer},
-};
-use crate::{
-    destroy_program, local, null_mut, rs_exec,
-    sys::{self, helpers::probe_copy, task::tls, EINVAL},
-    Program, Ptr,
-};
+use super::{adapters::format_output, valid_buffer};
+use crate::local;
+use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL};
 pub(crate) const EOVERFLOW: i64 = 75;
 
 fn active_seq(seq: Option<u64>) -> Result<*mut Seq, i64> {
@@ -121,20 +115,4 @@ pub(crate) unsafe extern "C" fn copy_from_user_task(
         return -EFAULT;
     }
     0
-}
-
-pub unsafe fn iter_release(p: Program) {
-    unsafe { destroy_program(p.cast()) }
-}
-
-pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
-    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
-    let t = tls();
-    return_if!(t.is_null(), -sys::ENOSPC as i32);
-    // An iterator runs in the collector. Only copy_from_user_task reads the target.
-    let saved = unsafe { ((*t).sample, (*t).iter) };
-    unsafe { ((*t).sample, (*t).iter) = (core::ptr::null(), seq.cast()) };
-    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
-    unsafe { ((*t).sample, (*t).iter) = saved };
-    rc
 }

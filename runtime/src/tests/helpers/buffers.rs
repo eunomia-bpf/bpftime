@@ -99,17 +99,16 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
         n as i32
     }
     // Install only a stack provider. No program or VM is needed for a walk.
-    let mut ctx: Context = core::mem::zeroed();
+    let mut ops: Ops = core::mem::zeroed();
     let (a, b, c) = (
         0x1111111111111111u64,
         0x2222222222222222u64,
         0x3333333333333333u64,
     );
     let mut frames = std::vec![a, b, c];
-    ctx.backends[0].ops.stack = Some(walk);
-    ctx.backends[0].object = (&raw mut frames).cast();
-    ctx.len = 1;
-    GLOBAL.store(&raw mut ctx, Release);
+    ops.stack = Some(walk);
+    let obj = (&raw mut frames).cast();
+    assert_eq!(ops.publish(create_context(), &[6], obj, None::<fn()>), 0);
     const USER: u64 = 256;
     let stack = |dst, size, flags| bpftime_get_stack(0, dst, size, USER | flags, 0);
     assert_eq!(stack(0, 0, 2048), -ENOTSUP);

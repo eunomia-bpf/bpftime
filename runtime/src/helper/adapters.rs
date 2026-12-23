@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-use super::{
-    helpers::{self, algorithms},
-    ufunc,
-};
+use super::{algorithms, ufunc, valid_buffer};
 use crate::{
     logger,
     map::{ringbuf::HEADER, stack_trace, Data, Key},
     shm::{self, segment},
-    sys::{self, platform, EINVAL},
+    sys::{self, platform, EFAULT, EINVAL},
     *,
 };
+use algorithms::map_fd;
 use core::{
     ptr::{copy, copy_nonoverlapping},
     sync::atomic::{Ordering, Ordering::Acquire},
 };
 #[cfg(target_os = "linux")]
-use sys::helpers::procfs;
+use sys::os::{procfs, transfer};
 use sys::task::{active as callback_active, ProbeWindow};
 // Helpers that ignore all five registers need no verified inputs.
 macro_rules! vm_helper {
     ($name:ident => $body:expr) => {
-        extern "C" fn $name(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 { $body }
+        pub(crate) extern "C" fn $name(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 { $body }
     };
     ($vis:vis $name:ident($a:tt, $b:tt, $c:tt, $d:tt, $e:tt) => $body:expr) => {
         $vis unsafe extern "C" fn $name($a: u64, $b: u64, $c: u64, $d: u64, $e: u64) -> u64 {
@@ -30,11 +28,12 @@ macro_rules! vm_helper {
         }
     };
 }
+pub(crate) use vm_helper;
 vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     // Clear the verified output on invalid size or namespace.
     return_if!(dst == 0 || !valid_buffer(dst, size), -EINVAL as u64);
     #[cfg(target_os = "linux")]
-    if size == 8 && helpers::identity::own_namespace(_dev, _ino) {
+    if size == 8 && helper::identity::own_namespace(_dev, _ino) {
         unsafe {
             let id = local_identity();
             (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]);
@@ -47,14 +46,14 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     INVALID as u64
 });
 pub fn clock(id: i32) -> u64 {
-    sys::helpers::clock(id).unwrap_or(0)
+    sys::os::clock(id).unwrap_or(0)
 }
 fn monotonic() -> u64 {
-    clock(algorithms::MONOTONIC)
+    clock(sys::os::MONOTONIC)
 }
 vm_helper!(ktime_get_boot_ns => {
     #[cfg(target_os = "linux")]
-    return sys::helpers::clock(7).unwrap_or_else(monotonic);
+    return sys::os::clock(7).unwrap_or_else(monotonic);
     #[cfg(target_os = "macos")]
     monotonic()
 });
@@ -73,12 +72,18 @@ fn prng_seed(state: &u64) -> u64 {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
-    algorithms::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
+    sys::os::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
 }
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
 // lazily, since the first NUL can precede the end of the supplied bound.
-unsafe extern "C" fn csum_diff(from: Key, from_size: i32, to: Key, to_size: i32, seed: i32) -> i64 {
+pub(crate) unsafe extern "C" fn csum_diff(
+    from: Key,
+    from_size: i32,
+    to: Key,
+    to_size: i32,
+    seed: i32,
+) -> i64 {
     return_if!((from_size | to_size) & 3 != 0, -sys::EINVAL);
     let words = |p: Key, size: i32| {
         let n = if p.is_null() { 0 } else { size.max(0) / 2 } as usize;
@@ -220,7 +225,7 @@ pub(super) unsafe fn format_output(
             alias |= n > 0 && overlaps(arg, n as u64);
             (n - 1).max(0) as usize
         };
-        status!(helpers::render(bytes, args, trace, string, |b, n| {
+        status!(helper::render(bytes, args, trace, string, |b, n| {
             if used < available {
                 unsafe { out.add(used).write_bytes(b, n.min(available - used)) };
             }
@@ -256,12 +261,8 @@ pub(crate) unsafe extern "C" fn trace_vprintk(fmt: u64, size: u64, data: u64, le
 vm_helper!(pub(crate) snprintf(dst, size, fmt, data, len) =>
     (unsafe { format_output(dst, size, fmt, data, len, false) }) as u64);
 #[cfg(target_os = "linux")]
-use super::iter::{copy_from_user_task, seq_printf, seq_write};
-use algorithms::{map_fd, EFAULT};
-use helpers::valid_buffer;
-use sys::helpers::probe_copy;
-#[cfg(target_os = "linux")]
-use sys::helpers::transfer;
+pub(crate) use super::iter::{copy_from_user_task, seq_printf, seq_write};
+use sys::os::probe_copy;
 #[cfg(not(target_os = "linux"))]
 vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
@@ -290,13 +291,13 @@ vm_helper!(ktime_get_tai_ns => clock(if cfg!(target_os = "linux") { 11 } else { 
 pub(crate) unsafe fn local_identity() -> u64 {
     let pid = (local_pid() as u64) << 32;
     let t = tls();
-    return_if!(t.is_null(), pid | sys::helpers::tid() as u64);
+    return_if!(t.is_null(), pid | sys::os::tid() as u64);
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
     unsafe {
         let caller = (*t).caller;
         return_if!(caller != 0, pid | u64::from(caller));
         if (*t).tid == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
-            (*t).tid = sys::helpers::tid();
+            (*t).tid = sys::os::tid();
         }
         pid | u64::from((*t).tid)
     }
@@ -313,7 +314,7 @@ pub unsafe fn identity() -> u64 {
         return_if!(t.is_null() || unsafe { (*t).caller } != 0, id);
         if unsafe { (*t).host_tid } == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
             let root = unsafe { &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>() };
-            let id = helpers::identity::translate(root, id);
+            let id = helper::identity::translate(root, id);
             return_if!(!PROCESS.fork_ready.load(Ordering::Relaxed), id);
             unsafe { (*t).host_tid = id as u32 };
         }
@@ -351,9 +352,9 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
                 name = p;
             } else {
                 // The CAS reserves this fixed buffer until the release store.
-                let nr = if sys::helpers::X86 { 267 } else { 78 }; // readlinkat
-                let n = (unsafe { sys::helpers::at(nr, c"/proc/self/exe", path as usize, 4096) })
-                    as usize;
+                let nr = if sys::os::X86 { 267 } else { 78 }; // readlinkat
+                let n =
+                    (unsafe { sys::os::at(nr, c"/proc/self/exe", path as usize, 4096) }) as usize;
                 if n < 4096 {
                     let bytes = unsafe { &mut *PROCESS.path.get() };
                     bytes[n] = 0;
@@ -433,13 +434,13 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
         // A replay's task and stack remain local even for a remote PID.
         let task = core::ptr::from_ref(&t.task) as usize;
         let stack = crate::ZERO_STACK.as_ptr() as usize;
-        if helpers::contains(task, size_of::<TaskStruct>(), src, n)
-            || helpers::contains(stack, sys::task::SIZE, src, n)
+        if helper::contains(task, size_of::<TaskStruct>(), src, n)
+            || helper::contains(stack, sys::task::SIZE, src, n)
         {
             return read(src, check_destination());
         }
         if let Some(s) = unsafe { t.sample.as_ref() }.filter(|s| s.pid > 0) {
-            if s.stack_data.is_null() || !helpers::contains(s.stack_rsp, s.stack_len, src, n) {
+            if s.stack_data.is_null() || !helper::contains(s.stack_rsp, s.stack_len, src, n) {
                 return unsafe { probe_copy(s.pid, dst, src, n, false) };
             }
             let local = s.stack_data as usize + (src - s.stack_rsp);
@@ -453,7 +454,7 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     }
     read(src, checked_read())
 }
-vm_helper!(probe_read(dst,n,src,_,_) => (unsafe { probe(dst as usize,n as usize,src as usize) }) as u64);
+vm_helper!(pub(crate) probe_read(dst,n,src,_,_) => (unsafe { probe(dst as usize,n as usize,src as usize) }) as u64);
 pub(crate) fn overlaps<T>(dst: usize, len: usize, table: &T) -> bool {
     let start = core::ptr::from_ref(table) as usize;
     dst < start.saturating_add(size_of::<T>()) && start < dst.saturating_add(len)
@@ -511,11 +512,9 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
     let exact = sample.is_none() && !callback_active();
     unsafe { probe_string(dst, n, src, exact, checked_read()) }
 }
-vm_helper!(tail_call(ctx, array, index, _, _) =>
-    (unsafe { super::tail::run(ctx, map_fd(array), index as i32) }) as u64);
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
-vm_helper!(set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
+vm_helper!(pub(crate) set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
 pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);
     let mut frames = [0; 127];
@@ -559,7 +558,7 @@ pub unsafe extern "C" fn bpftime_get_stack(
 pub(crate) unsafe extern "C" fn xdp_adjust_head(p: *mut [u64; 6], delta: i32) -> i64 {
     return_if!(p.is_null(), -EINVAL);
     let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
-    let start = some_or_return!(helpers::head(data, end, lo, hi, delta), -EINVAL);
+    let start = some_or_return!(helper::head(data, end, lo, hi, delta), -EINVAL);
     if start < lo {
         return_if!(lo == 0, -EINVAL);
         unsafe { copy(data as Key, lo as Data, (end - data) as usize) };
@@ -570,7 +569,7 @@ pub(crate) unsafe extern "C" fn xdp_adjust_head(p: *mut [u64; 6], delta: i32) ->
 pub(crate) unsafe extern "C" fn xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -> i64 {
     return_if!(p.is_null(), -EINVAL);
     let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
-    let next = some_or_return!(helpers::tail(data, end, lo, hi, delta), -EINVAL);
+    let next = some_or_return!(helper::tail(data, end, lo, hi, delta), -EINVAL);
     if delta > 0 {
         return_if!(end == 0, -EINVAL);
         unsafe { core::ptr::write_bytes(end as Data, 0, delta as usize) };
@@ -591,70 +590,6 @@ pub(crate) extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
     }
 }
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
-pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
-    macro_rules! entry {
-        ($id:ident) => { entry!($id => $id) };
-        ($id:ident => $f:path) => { entry!($id as $id => $f) };
-        ($id:ident as $name:ident => $f:path) => {
-            entry!(@emit helpers::$id, concat!("bpf_",stringify!($name)), $f)
-        };
-        ($id:literal, $f:ident) => {entry!(@emit $id, stringify!($f), $f)};
-        (@emit $id:expr, $name:expr, $f:path) => {
-            HelperEntry {
-                id: $id as u32,
-                name: concat!($name, "\0").as_ptr().cast(),
-                // Erase the signature for registration only. The VM supplies the registers.
-                func: $f as *const (),
-            }
-        };
-    }
-    // The UAPI id normally determines both the public name and the implementation.
-    macro_rules! entries {
-        ($($(#[$attr:meta])* $id:ident $(as $alias:ident)? $(=> $f:path)?),* $(,)?) => {
-            &[$($(#[$attr])* entry!($id $(as $alias)? $(=> $f)?)),*]
-        }
-    }
-    const KERNEL: &[HelperEntry] = entries! {
-        probe_read,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        get_numa_node_id => sys::helpers::node,
-        get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
-        probe_read_kernel => probe_read, probe_read_user => probe_read,
-        ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
-        #[cfg(target_os = "linux")]
-        seq_printf,
-        #[cfg(target_os = "linux")]
-        copy_from_user_task,
-        seq_write, snprintf, trace_printk, trace_vprintk,
-        get_prandom_u32, get_current_pid_tgid,
-        #[cfg(target_os = "linux")]
-        get_current_cgroup_id => procfs::cgroup_id,
-        get_ns_current_pid_tgid, get_current_uid_gid,
-        get_current_task, get_current_task_btf => get_current_task, get_current_comm,
-        override_return => override_value, strncmp, probe_write_user, set_retval,
-        probe_read_user_str as probe_read_str => bpf_probe_read_str,
-        probe_read_kernel_str => bpf_probe_read_str,
-        probe_read_str as probe_str => bpf_probe_read_str,
-        get_stack => bpftime_get_stack, get_stackid,
-        ktime_get_coarse_ns, ringbuf_reserve, ringbuf_submit, ringbuf_discard,
-        perf_event_output => bpf_perf_event_output, ringbuf_output, ringbuf_query,
-        tail_call, get_attach_cookie, get_func_ip,
-    };
-    const MAPS: &[HelperEntry] = entries! {
-        map_lookup_elem, map_update_elem, map_delete_elem, map_push_elem,
-        map_pop_elem, map_peek_elem, map_lookup_percpu_elem,
-    };
-    const UFUNC: &[HelperEntry] = &[
-        entry!(1001, __ebpf_call_find_ufunc_id),
-        entry!(1000, __ebpf_call_ufunc_dispatcher),
-    ];
-    match group {
-        1 => KERNEL,
-        2 => MAPS,
-        3 => UFUNC,
-        _ => &[],
-    }
-}
 
 #[cold]
 pub(crate) fn host_errno() -> i32 {
@@ -678,9 +613,9 @@ vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) =>
     (unsafe { map_lookup_percpu(map_fd(m), k as Key, u32::try_from(c).unwrap_or(u32::MAX)) }) as u64);
 vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => unsafe { map_op(1, m, k, v, f) });
 vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => unsafe { map_op(2, m, k, 0, 0) });
-vm_helper!(map_push_elem(m, v, f, _, _) => unsafe { map_op(5, m, v, v, f) });
-vm_helper!(map_pop_elem(m, v, _, _, _) => unsafe { map_op(7, m, v, v, 0) });
-vm_helper!(map_peek_elem(m, v, _, _, _) => unsafe { map_op(6, m, v, v, 0) });
+vm_helper!(pub(crate) map_push_elem(m, v, f, _, _) => unsafe { map_op(5, m, v, v, f) });
+vm_helper!(pub(crate) map_pop_elem(m, v, _, _, _) => unsafe { map_op(7, m, v, v, 0) });
+vm_helper!(pub(crate) map_peek_elem(m, v, _, _, _) => unsafe { map_op(6, m, v, v, 0) });
 
 // The BPF helper exposes only success or -1, even for detailed runtime errors.
 fn perf_output_result(rc: i32) -> u64 {
@@ -819,11 +754,11 @@ mod synthetic_tests {
 
 type Callback = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
 
-vm_helper!(__ebpf_call_find_ufunc_id(name, _, _, _, _) => {
+vm_helper!(pub(crate) __ebpf_call_find_ufunc_id(name, _, _, _, _) => {
     return_if!(name == 0, u64::MAX);
     ufunc::find(|i| unsafe { *(name as Key).add(i) }) as u64
 });
-vm_helper!(__ebpf_call_ufunc_dispatcher(id, args, _, _, _) => {
+vm_helper!(pub(crate) __ebpf_call_ufunc_dispatcher(id, args, _, _, _) => {
     // Trusted BPF argument words and the registered five-register C ABI.
     ufunc::dispatch(
         id,
