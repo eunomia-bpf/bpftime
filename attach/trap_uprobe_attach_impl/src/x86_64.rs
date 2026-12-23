@@ -1,48 +1,38 @@
 // SPDX-License-Identifier: MIT
 use super::Instruction;
 pub type Regs = [u64; 21];
-pub type Gprs = [i64; 23];
+pub type Gprs = [u64; 23];
 pub const BREAK: u32 = 0xcc;
 
 pub fn pc(r: &Gprs) -> usize {
     (r[16] as usize).wrapping_sub(1)
 }
 pub fn set_pc(r: &mut Gprs, ip: usize) {
-    r[16] = ip as i64
+    r[16] = ip as u64
 }
 pub fn sp(r: &Gprs) -> u64 {
-    r[15] as u64
-}
-pub fn ra(r: &mut Gprs) -> *mut u64 {
-    sp(r) as *mut u64
+    r[15]
 }
 pub fn snapshot(r: &Gprs, ip: usize) -> Regs {
-    let mut out = [0; 21];
-    for (dst, src) in out
-        .iter_mut()
-        .zip([7, 6, 5, 4, 10, 11, 3, 2, 1, 0, 13, 14, 12, 9, 8])
-    {
-        *dst = r[src] as u64;
-    }
-    out[16] = ip as u64;
-    out[17] = r[18] as u64 & 0xffff;
-    out[18] = r[17] as u64;
-    out[19] = sp(r);
-    out[20] = (r[18] as u64) >> 48;
-    out
+    let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, _, flags, cs, ..] =
+        *r;
+    let ip = ip as u64;
+    let ss = cs >> 48;
+    let cs = cs & 0xffff;
+    [
+        r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, cs, flags, sp, ss,
+    ]
 }
 pub fn arg(r: &Regs, n: usize) -> Option<u64> {
-    [14, 13, 12, 11, 9, 8]
-        .get(n)
-        .and_then(|&i| r.get(i).copied())
+    [14, 13, 12, 11, 9, 8].get(n).map(|&i| r[i])
 }
 pub fn retval(r: &Regs) -> u64 {
     r[10]
 }
 pub fn finish(r: &mut Gprs, value: u64, ret: u64) {
-    r[16] = ret as i64;
+    r[16] = ret;
     r[15] += 8;
-    r[13] = value as i64;
+    r[13] = value;
 }
 
 // Only relocate complete, position-independent entry instructions.

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 use bpftime_attach_base::{register_helpers, release};
-use bpftime_runtime::{return_if, Ops, Register, Run};
-
 use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
-use core::ffi::c_void;
+use bpftime_attach_common::Addr as Ptr;
+use bpftime_runtime::{return_if, some_or_return, Ops, Register, Run};
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
 use patch::{Code, Instruction};
@@ -18,8 +17,6 @@ mod os;
 mod patch;
 mod signal;
 mod state;
-
-extern crate bpftime_runtime;
 
 const ENTRY: i32 = 6;
 const RETURN: i32 = 7;
@@ -39,22 +36,22 @@ static END: AtomicUsize = AtomicUsize::new(0);
 impl Writer {
     // Bump storage for permanent nodes, serialized by the writer guard.
     fn retain<T: 'static>(&mut self, value: T) -> Result<&'static T, i32> {
-        let layout = core::alloc::Layout::new::<T>();
+        let len = size_of::<T>();
         let mut end = END.load(Acquire);
         let next = NEXT.load(Acquire);
-        let mut addr = next.checked_next_multiple_of(layout.align()).unwrap_or(0);
-        if addr == 0 || addr > end || layout.size() > end - addr {
+        let mut addr = next.checked_next_multiple_of(align_of::<T>()).unwrap_or(0);
+        if addr == 0 || addr > end || len > end - addr {
             // Invalidate the old limit first. Mappings need not grow upwards,
             // so even a new cursor below the old limit must never use that limit.
             END.store(0, Release);
             NEXT.store(0, Release);
-            let size = layout.size().max(65536);
+            let size = len.max(65536);
             let arena = MappedRegion::writable(size)?;
             return_if!(!arena.as_ptr().cast::<T>().is_aligned(), Err(-os::ENOMEM));
             addr = arena.leak();
             end = addr + size;
         }
-        NEXT.store(addr + layout.size(), Release);
+        NEXT.store(addr + len, Release);
         END.store(end, Release);
         // The cursor reserves aligned, disjoint storage before publication.
         let slot = addr as *mut core::mem::MaybeUninit<T>;
@@ -92,11 +89,8 @@ fn find_site(addr: usize) -> Option<&'static Site> {
 }
 #[allow(unsafe_code)]
 fn entries(site: &Site) -> impl Iterator<Item = &'static Entry> {
-    unsafe {
-        core::iter::successors(site.first.load(Acquire).as_ref(), |e| {
-            e.next.load(Acquire).as_ref()
-        })
-    }
+    let first = site.first.load(Acquire);
+    unsafe { core::iter::successors(first.as_ref(), |e| e.next.load(Acquire).as_ref()) }
 }
 
 #[allow(unsafe_code)]
@@ -119,9 +113,8 @@ unsafe fn site_for(writer: &mut Writer, addr: usize) -> Result<&'static Site, i3
     Ok(site)
 }
 
-type Ptr = *mut c_void;
 #[cfg(test)]
-type Str = *const core::ffi::c_char;
+use bpftime_attach_common::Str;
 #[cfg(test)]
 #[path = "../tests/unit/api_test.rs"]
 mod api;
@@ -134,12 +127,10 @@ mod audit;
 #[allow(unsafe_code)]
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
-        use bpftime_runtime::{bpftime_callback_state, some_or_return, Override};
+        use bpftime_runtime::bpftime_callback_state;
         let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
-        let Override { set: Some(f), data } = state.override_cb else {
-            return -os::EINVAL as u64;
-        };
-        f(data, 0, value);
+        let cb = &state.override_cb;
+        some_or_return!(cb.set, -os::EINVAL as u64)(cb.data, 0, value);
     }
     0
 }
@@ -185,7 +176,7 @@ extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
         let (rc, removed) = try_detach(owner, addr, id);
         return_if!(id != 0, rc);
         if !removed {
-            retire(owner, addr, null())
+            retire(owner, addr, null_mut())
         }
     }
     -os::ENOENT
@@ -253,7 +244,7 @@ pub unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Ca
 
 // A reader can hold the callback before the runtime counts it in Link.active.
 // Drain outside the writer lock before destroy lets the runtime unmap the link.
-fn retire(owner: usize, addr: usize, self_cb: *const c_void) {
+fn retire(owner: usize, addr: usize, self_cb: Ptr) {
     for e in sites()
         .filter(|s| s.code.addr == addr)
         .flat_map(|s| s.targets(owner, 0))
@@ -276,11 +267,16 @@ mod probes;
 #[cfg(test)]
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+fn address(f: extern "C" fn(u64) -> u64) -> usize {
+    f as usize
+}
+
 #[test]
 fn busy_detach_keeps_probe_active() {
     let _registry = REGISTRY.lock().unwrap();
     use probes::{add_one, arm, count, detach, HITS};
-    let addr = add_one as *const () as usize;
+    let addr = address(add_one);
     HITS.store(0, Relaxed);
     arm(addr, ENTRY, count);
     let s = find_site(addr).unwrap();
@@ -300,62 +296,52 @@ fn busy_detach_keeps_probe_active() {
 /// A permission restoration error can occur even after successful removal.
 #[allow(unsafe_code)]
 pub fn try_detach(owner: usize, addr: usize, id: i32) -> (i32, bool) {
-    let mut removed = false;
-    let mut detach = || {
-        let mut guard = Writer::try_lock().ok_or(-os::EBUSY)?;
-        let s = find_site(addr).ok_or(-os::ENOENT)?;
-        let mut targets = s.targets(owner, id).peekable();
-        let first = *targets.peek().ok_or(-os::ENOENT)?;
-        let was_enabled = first.enabled.load(Relaxed);
-        targets.for_each(Entry::disable);
-        let active = entries(s).any(|e| e.enabled.load(Relaxed));
-        // The attachment keeps this site live until its last entry is removed.
-        let result = if active {
-            Ok(())
-        } else {
-            unsafe { s.code.write(false) }
-        };
-        // Keep a failed single-id detach retryable while the probe is armed.
-        if result.is_err() && id != 0 && s.code.armed.load(Relaxed) {
-            first.enabled.store(was_enabled, SeqCst);
-            return result;
-        }
+    let busy = (-os::EBUSY, false);
+    let missing = (-os::ENOENT, false);
+    let mut guard = some_or_return!(Writer::try_lock(), busy);
+    let s = some_or_return!(find_site(addr), missing);
+    let mut targets = s.targets(owner, id).peekable();
+    let first = *some_or_return!(targets.peek(), missing);
+    let was_enabled = first.enabled.load(Relaxed);
+    targets.for_each(Entry::disable);
+    // The attachment keeps this site live until its last entry is removed.
+    let mut rc = 0;
+    if !entries(s).any(|e| e.enabled.load(Relaxed)) {
+        rc = unsafe { s.code.write(false) }.err().unwrap_or(0);
+    }
+    // Keep a failed single-id detach retryable while the probe is armed.
+    if id != 0 && rc != 0 && s.code.armed.load(Relaxed) {
+        first.enabled.store(was_enabled, SeqCst);
+        return (rc, false);
+    }
 
-        // Bound stack space and share one wait budget across all batches.
-        let mut pending = [first; 32];
-        let mut yields = 1_000_000;
-        loop {
-            let disabled = s.targets(owner, id).filter(|e| !e.enabled.load(Relaxed));
-            let mut count = 0;
-            for (slot, e) in pending.iter_mut().zip(disabled) {
-                *slot = e;
-                count += 1;
-            }
-            let batch = &pending[..count];
-            // A callback may itself need the writer lock.
-            drop(guard);
-            let drained = batch.iter().all(|e| e.quiesce(&mut yields));
-            return_if!(!drained && (id == 0 || !was_enabled), Err(-os::EBUSY));
-            // On contention the disabled nodes stay linked for a later retry.
-            guard = Writer::try_lock().ok_or(-os::EBUSY)?;
-            if !drained {
-                // Another detach may have unlinked this entry while we waited.
-                if entries(s).any(|entry| core::ptr::eq(entry, first)) {
-                    let result = unsafe { s.code.write(true) };
-                    first.enabled.store(s.code.armed.load(Relaxed), SeqCst);
-                    result?;
-                }
-                return Err(-os::EBUSY);
-            }
-            s.unlink(batch);
-            if count < pending.len() {
-                break;
-            }
+    // Bound stack space and share one wait budget across all batches.
+    let mut pending = [first; 32];
+    let mut yields = 1_000_000;
+    loop {
+        let disabled = s.targets(owner, id).filter(|e| !e.enabled.load(Relaxed));
+        let mut count = 0;
+        for (slot, e) in pending.iter_mut().zip(disabled) {
+            *slot = e;
+            count += 1;
         }
-        removed = true;
-        result
-    };
-    (detach().err().unwrap_or(0), removed)
+        let batch = &pending[..count];
+        // A callback may itself need the writer lock.
+        drop(guard);
+        let drained = batch.iter().all(|e| e.quiesce(&mut yields));
+        return_if!(!drained && (id == 0 || !was_enabled), busy);
+        // On contention the disabled nodes stay linked for a later retry.
+        guard = some_or_return!(Writer::try_lock(), busy);
+        if !drained {
+            // Another detach may have unlinked this entry while we waited.
+            return_if!(!entries(s).any(|e| core::ptr::eq(e, first)), busy);
+            let result = unsafe { s.code.write(true) };
+            first.enabled.store(s.code.armed.load(Relaxed), SeqCst);
+            return (result.err().unwrap_or(-os::EBUSY), false);
+        }
+        s.unlink(batch);
+        return_if!(count < pending.len(), (rc, true));
+    }
 }
 
 #[cfg(test)]
@@ -383,9 +369,8 @@ mod tests {
         // Stay in the handler until detach has disabled both callbacks.
         for _ in 0..1_000_000 {
             if sites()
-                .filter(|s| s.code.addr == add_two as *const () as usize)
-                .flat_map(entries)
-                .filter(|e| e.owner == 2)
+                .filter(|s| s.code.addr == address(add_two))
+                .flat_map(|s| s.targets(2, 0))
                 .all(|e| !e.enabled.load(SeqCst))
             {
                 break;
@@ -432,20 +417,23 @@ mod tests {
         x + 2
     }
 
+    fn first_entry(addr: usize) -> &'static Entry {
+        entries(find_site(addr).unwrap()).next().unwrap()
+    }
+
     #[test]
     fn retire_after_fork_discards_inherited_readers_and_writer() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = add_two as *const () as usize;
+        let addr = address(add_two);
         assert_eq!(probes::try_attach(1, 1, addr, ENTRY, entered), 1);
-        let site = find_site(addr).unwrap();
-        let entry = entries(site).next().unwrap();
+        let entry = first_entry(addr);
         entry.active.store(1, SeqCst);
         let writer = Writer::try_lock().unwrap();
         std::thread::spawn(move || unsafe {
             let pid = fork();
             if pid == 0 {
                 alarm(2);
-                retire(1, addr, null());
+                retire(1, addr, null_mut());
                 _exit(i32::from(Writer::try_lock().is_none()));
             }
             wait_for_child(pid);
@@ -462,16 +450,13 @@ mod tests {
     #[test]
     fn fork_preserves_only_calling_thread_frames_until_unwind() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = add_two as *const () as usize;
+        let addr = address(add_two);
         static FORK_PID: AtomicI32 = AtomicI32::new(-1);
         unsafe {
             let id = probes::try_attach(1, 1, addr, ENTRY, |_| {
-                let entry = entries(find_site(add_two as *const () as usize).unwrap())
-                    .next()
-                    .unwrap();
+                let entry = first_entry(address(add_two));
                 // Exercise repeated frames as well as the real dispatch frame.
-                let stack = signal::current().unwrap();
-                assert!(stack.enter(entry));
+                let reader = signal::current().unwrap().enter(entry).unwrap();
                 let pid = fork();
                 if pid == 0 {
                     alarm(2);
@@ -479,17 +464,17 @@ mod tests {
                         _exit(1);
                     }
                 }
-                stack.leave(entry);
+                drop(reader);
                 FORK_PID.store(pid, Relaxed);
                 0
             });
             assert_eq!(id, 1);
-            let entry = entries(find_site(addr).unwrap()).next().unwrap();
+            let entry = first_entry(addr);
             entry.active.store(1, SeqCst); // A reader on another thread.
             let result = add_two(40);
             let pid = FORK_PID.load(Relaxed);
             if pid == 0 {
-                retire(1, addr, null());
+                retire(1, addr, null_mut());
                 _exit(i32::from(result != 42 || entry.readers() != 0));
             }
             wait_for_child(pid);
@@ -515,7 +500,7 @@ mod tests {
     #[test]
     fn detach_drains_active_callback_and_preserves_other_owner() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = add_two as *const () as usize;
+        let addr = address(add_two);
         let attach = |owner, id, cb| probes::try_attach(owner, id, addr, ENTRY, cb);
         assert_eq!(attach(2, 1, wait_for_detach), 1);
         assert_eq!(attach(2, 2, wait_for_detach), 2);
@@ -544,7 +529,7 @@ mod tests {
     #[test]
     fn entry_return_override_and_restore() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = add_one as *const () as usize;
+        let addr = address(add_one);
         #[cfg(target_arch = "riscv64")]
         let addr = probes::riscv::split(addr);
         #[cfg(target_arch = "riscv64")]
