@@ -2,7 +2,7 @@
 
 use super::syscall_ffi::{self as ffi, Trace};
 use super::syscall_table::*;
-use bpftime_attach_common::linux::{EINVAL, ENOENT, ENOSPC, EOPNOTSUPP};
+use bpftime_attach_common::linux::{EBUSY, EINVAL, ENOENT, ENOSPC, EOPNOTSUPP};
 use bpftime_runtime::return_if;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
@@ -112,8 +112,11 @@ impl Slots {
         {
             return -ENOENT;
         }
+        if self.pinned(i) {
+            slot.store(word, Release);
+            return -EBUSY;
+        }
         self.update_counts(word, u32::MAX);
-        // The next writer checks pins before overwriting the borrowed link.
         slot.store(0, Release);
         0
     }
