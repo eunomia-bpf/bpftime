@@ -14,17 +14,12 @@ fn open(path: &Path) -> Option<fs::File> {
     const FLAGS: i32 = 0o4000 | 0o400000;
     #[cfg(target_os = "macos")]
     const FLAGS: i32 = 0x4 | 0x100;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(path.parent()?)
-        .ok()?;
-    let file = fs::File::options()
-        .append(true)
-        .create(true)
-        .custom_flags(FLAGS)
-        .open(path)
-        .ok()?;
+    let parent = path.parent()?;
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true).mode(0o755).create(parent).ok()?;
+    let mut opts = fs::File::options();
+    opts.append(true).create(true).custom_flags(FLAGS);
+    let file = opts.open(path).ok()?;
     file.try_lock().ok()?;
     let meta = file.metadata().ok()?;
     let current = path.symlink_metadata().ok()?;
@@ -75,9 +70,9 @@ pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
     let path = output();
     let path = match path.as_bytes() {
         b"" | b"console" => return None,
-        [b'~', b'/', ..] => {
+        [b'~', rest @ ..] if rest.starts_with(b"/") => {
             let mut home = var_os("HOME").filter(|v| !v.is_empty())?;
-            home.push(OsStr::from_bytes(&path.as_bytes()[1..]));
+            home.push(OsStr::from_bytes(rest));
             home
         }
         [b'~', ..] => return None,
@@ -85,10 +80,8 @@ pub fn setup(vars: &[(&str, OsString)]) -> Option<()> {
     };
     (path.len() <= 4093).then_some(())?;
     let path = PathBuf::from(path);
-    *FILE.lock().ok()? = Some(Output {
-        file: open(&path)?,
-        path,
-    });
+    let file = open(&path)?;
+    *FILE.lock().ok()? = Some(Output { file, path });
     Some(())
 }
 

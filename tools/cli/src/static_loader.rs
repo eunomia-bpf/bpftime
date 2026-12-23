@@ -60,30 +60,29 @@ use Request::*;
 fn pt(pid: i32, request: Request) -> Option<usize> {
     // Each arm supplies the storage for its own request. Only PEEKDATA
     // may return -1 without an error.
-    unsafe {
-        let call =
-            |op, addr: usize, data: usize| __real_ptrace(op, pid, addr as Handle, data as Handle);
-        let rc = match request {
-            Get(r) => call(12, 0, r.as_mut_ptr() as usize),
-            Set(r) => call(SETREGS, 0, r.as_ptr() as usize),
-            Signal(info) => call(0x4202, 0, info.as_mut_ptr() as usize),
-            Poke(addr, value) => call(5, addr, value),
-            Continue => call(7, 0, 0),
-            Detach(sig) => call(17, 0, sig),
-            Peek(addr) => {
-                let errno = __errno_location();
-                *errno = 0;
-                let v = call(2, addr, 0);
-                return (v != -1 || *errno == 0).then_some(v as usize);
-            }
-            Xstate(buf, restore) => {
-                let mut area = Iovec(buf.as_mut_ptr() as usize, buf.len());
-                let op = if restore { SETREGSET } else { 0x4204 };
-                return (call(op, 514, &raw mut area as usize) == 0).then_some(area.1);
-            }
-        };
-        (rc == 0).then_some(0)
-    }
+    let call = |op, addr: usize, data: usize| unsafe {
+        __real_ptrace(op, pid, addr as Handle, data as Handle)
+    };
+    let rc = match request {
+        Get(r) => call(12, 0, r.as_mut_ptr() as usize),
+        Set(r) => call(SETREGS, 0, r.as_ptr() as usize),
+        Signal(info) => call(0x4202, 0, info.as_mut_ptr() as usize),
+        Poke(addr, value) => call(5, addr, value),
+        Continue => call(7, 0, 0),
+        Detach(sig) => call(17, 0, sig),
+        Peek(addr) => unsafe {
+            let errno = __errno_location();
+            *errno = 0;
+            let v = call(2, addr, 0);
+            return (v != -1 || *errno == 0).then_some(v as usize);
+        },
+        Xstate(buf, restore) => {
+            let mut area = Iovec(buf.as_mut_ptr() as usize, buf.len());
+            let op = if restore { SETREGSET } else { 0x4204 };
+            return (call(op, 514, &raw mut area as usize) == 0).then_some(area.1);
+        }
+    };
+    (rc == 0).then_some(0)
 }
 fn regs(pid: i32) -> Option<Regs> {
     let mut r = [0; 27];
@@ -210,29 +209,30 @@ static ACTIVE: AtomicPtr<Bootstrap> = AtomicPtr::new(null_mut());
 // The Linux x86-64 ABI passes these four arguments in registers.
 #[no_mangle]
 unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: Handle, data: Handle) -> i64 {
-    let active = ACTIVE.load(Acquire).as_ref();
+    let active = unsafe { ACTIVE.load(Acquire).as_ref() };
     if let Some(job) = active.filter(|j| j.pid == pid && !data.is_null()) {
         let area = data.cast::<Iovec>();
         let state = match req {
             SETREGS => data,
-            SETREGSET if addr as usize == 1 && (*area).1 >= size_of::<Regs>() => {
+            SETREGSET if addr as usize == 1 && unsafe { (*area).1 } >= size_of::<Regs>() => unsafe {
                 (*area).0 as Handle
-            }
+            },
             _ => null_mut(),
         };
-        if let Some(r) = state.cast::<Regs>().as_mut().filter(|r| r[FS_BASE] == 0) {
+        let regs_to_set = unsafe { state.cast::<Regs>().as_mut() };
+        if let Some(r) = regs_to_set.filter(|r| r[FS_BASE] == 0) {
             if let Some(now) = regs(pid).filter(|v| v[FS_BASE] != 0) {
                 if let Err(e) = environment(job, 0) {
                     eprintln!("bpftime: bootstrap: {e}");
                     job.failed.store(true, Release);
-                    *__errno_location() = 5; // EIO
+                    unsafe { *__errno_location() = 5 }; // EIO
                     return -1;
                 }
                 r[FS_BASE] = now[FS_BASE];
             }
         }
     }
-    __real_ptrace(req, pid, addr, data)
+    unsafe { __real_ptrace(req, pid, addr, data) }
 }
 
 fn environment(job: &Bootstrap, value: usize) -> Result<Vec<Region>> {
@@ -254,17 +254,14 @@ fn start(job: &Bootstrap, path: &CStr, env: usize) -> Result<Vec<Region>> {
     }
     // The injector and flag live until the synchronous bootstrap completes.
     let injector = &job.injector;
-    let result = unsafe {
-        let name = c"uninjected".as_ptr();
-        let obj = injector.handle();
-        _frida_g_signal_connect_data(obj, name, finished, &job.finished, null_mut(), 0);
-        ACTIVE.store(std::ptr::from_ref(job).cast_mut(), Release);
-        let result = call(injector, job.pid, c"bpftime_static_loader_bootstrap", path);
-        while result.is_ok() && !job.failed.load(Acquire) && !job.finished.load(Acquire) {
-            _frida_g_main_context_iteration(frida_get_main_context(), 1);
-        }
-        result
-    };
+    let name = c"uninjected".as_ptr();
+    let obj = injector.handle();
+    unsafe { _frida_g_signal_connect_data(obj, name, finished, &job.finished, null_mut(), 0) };
+    ACTIVE.store(std::ptr::from_ref(job).cast_mut(), Release);
+    let result = call(injector, job.pid, c"bpftime_static_loader_bootstrap", path);
+    while result.is_ok() && !job.failed.load(Acquire) && !job.finished.load(Acquire) {
+        unsafe { _frida_g_main_context_iteration(frida_get_main_context(), 1) };
+    }
     ACTIVE.store(null_mut(), Release);
     if let Err(e) = &result {
         eprintln!("bpftime: injection: {e}")
@@ -401,15 +398,10 @@ struct Launch {
     path: CString,
 }
 
+#[forbid(unsafe_code)]
 fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
-    unsafe {
-        launch.cmd.pre_exec(|| {
-            __real_ptrace(0, 0i32, null_mut::<c_void>(), null_mut::<c_void>()); // PTRACE_TRACEME
-            Ok(())
-        });
-    }
     let mut child = match spawn(&mut launch.cmd) {
-        Ok(c) => c,
+        Ok(child) => child,
         Err(e) => return Ok(spawn_error(&launch.cmd, e)),
     };
     let pid = child.id() as i32;
@@ -457,10 +449,9 @@ pub fn run(
     let program = load(&executable(cmd.get_program())?, None)?;
     let libraries = || {
         let mut dl = elf::DlInfo::default();
-        let path = unsafe {
-            (elf::dladdr(getenv as Handle, &mut dl) != 0 && !dl.file.is_null()).then_some(())?;
-            OsStr::from_bytes(CStr::from_ptr(dl.file).to_bytes())
-        };
+        (unsafe { elf::dladdr(getenv as Handle, &mut dl) } != 0 && !dl.file.is_null())
+            .then_some(())?;
+        let path = OsStr::from_bytes(unsafe { CStr::from_ptr(dl.file) }.to_bytes());
         let server = load(server_path, Some(c"bpftime_syscall_server_main"))?;
         Some((server, load(Path::new(path), Some(c"__environ"))?))
     };
@@ -476,8 +467,15 @@ pub fn run(
         entries.push(c"BPFTIME_LOG_OUTPUT=".to_owned());
     }
     vars.push(("BPFTIME_GO_SECCOMP", "1".into()));
+    let envc = child_env(cmd, entries, vars);
+    unsafe {
+        cmd.pre_exec(|| {
+            __real_ptrace(0, 0i32, null_mut::<c_void>(), null_mut::<c_void>()); // PTRACE_TRACEME
+            Ok(())
+        });
+    }
     let launch = Launch {
-        envc: child_env(cmd, entries, vars),
+        envc,
         cmd: std::mem::replace(cmd, Command::new("")),
         program,
         server,
@@ -486,7 +484,7 @@ pub fn run(
     // The same thread must own the stopped child and its bootstrap.
     type Task = (Launch, Image, mpsc::Sender<Result<i32>>);
     unsafe extern "C" fn dispatch(data: Handle) -> i32 {
-        let (launch, libc, tx) = *Box::from_raw(data.cast::<Task>());
+        let (launch, libc, tx) = *unsafe { Box::from_raw(data.cast::<Task>()) };
         let result = execute(launch, libc);
         CHILD.store(0, Relaxed);
         let _ = tx.send(result);
