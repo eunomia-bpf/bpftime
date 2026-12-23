@@ -133,21 +133,40 @@ The x86 relocator rejects LOCK (including valid atomic updates), repeated
 prefix groups, a prefix after REX, indirect calls, and instructions longer
 than 15 bytes. A longer window remains valid when each instruction fits.
 
-Live x86 patching preserves ENDBR, then accepts a supported first instruction
-of five through eight bytes when `(pc & 7) + len <= 8`. One aligned AtomicU64
-store replaces that complete instruction with E9 rel32 and NOP padding, preserving
-all neighboring bytes. Several short instructions cannot use this atomic path:
-a thread could already be executing an interior instruction. Linux additionally
-accepts such windows when `/proc/self/status` reports exactly one thread: mask
-all maskable signals, recheck the thread count, publish, then restore the previous
-signal mask on every outcome. Other multithreaded prologues fail with `-95`.
-Darwin conservatively retains the atomic-window requirement.
-Live arm64 preserves BTI/PACIASP, then accepts only a NOP or direct B; one aligned
-AtomicU32 store installs B rel26, followed by data/instruction cache maintenance.
-These restricted original instruction classes support concurrent replacement.
-Incoming branches into an instruction's interior are outside the function-entry
-contract. Other prologues require the quiescent mode or the Linux x86 single-threaded path. Attach/reclaim cold calls
-remain serialized; the library sends no signals and suspends no threads.
+Live x86-64 patching preserves ENDBR64. A single 5–8 byte instruction
+that fits in one aligned qword is replaced by an atomic store preserving
+neighboring bytes. Live AArch64 preserves BTI and PACIASP and installs an
+aligned four-byte B followed by cache maintenance. A NOP, B, BL or BRK can
+be replaced concurrently. These paths and x86 hotpatching send no signals.
+Darwin requires a concurrent patch window.
+
+On Linux, other relocatable entries use cooperative publication. Examples
+include GCC's five one-byte NOPs, short x86 pushes and Arm STP or SUB.
+The writer blocks maskable signals. If `/proc/self/status` reports one thread,
+it commits immediately. Otherwise it temporarily borrows the highest signal
+from 64 down to 37 with disposition `SIG_DFL`, skipping handlers and ignored
+signals. Each sibling records its interrupted PC and parks on a futex.
+The writer rescans `/proc/self/task` for new threads. If a PC falls anywhere
+in the displaced bytes, the writer releases everyone and retries. Only after
+a stable scan and a clear window does it publish and flush the patch, restore
+RX and wake the siblings. Signal return synchronizes their instruction streams.
+
+Allow up to 1024 sibling slots per attempt, eight scans per attempt and 16
+attempts sharing a 90 ms deadline. A blocked signal or persistent PC conflict
+can return `-16`. No free signal or insufficient slots returns `-95`.
+Both leave the target untouched. Linux discards pending requests through
+`SIG_IGN` before the original disposition is restored. The writer allows
+another 10 ms for exit acknowledgments. If a handler is still descheduled,
+the last handler restores the disposition and releases the internal lock.
+Keep the library loaded through cleanup. These deadlines bound waiting loops,
+subject to scheduling and syscall latency.
+
+Serialize cold calls and changes to signal dispositions. Keep the borrowed
+signal available for delivery on every sibling and unused by the application,
+including signal waiters. Exclude foreign `CLONE_VM` executors, branches into
+the interior of the displaced window and suspended signal or fiber contexts
+that could resume there. The handshake inspects only each thread's current
+interrupted PC.
 
 Detach retains executable code and callback state. Even zero active callbacks
 cannot prove that no thread is between the target branch and the counter
@@ -158,17 +177,16 @@ calling reclaim. Otherwise leave the site mapped. An in-flight return produces
 `-16`; that check supplements the external proof and does not replace it.
 Keep the target DSO, backend DSO, callbacks and user data alive until reclaim.
 
-There is no cold-plane mutex to inherit across fork. Hook execution, enable and
-detach work in a fork child with the calling thread's inherited TLS. Fork must
-not overlap an initial page rewrite or final reclaim; the same cold quiescence
-contract applies. Callback code and its external state must independently be
-fork-safe and async-signal-safe. A fork may strand counts from vanished
+Hook execution, enable and detach work in a fork child with the calling
+thread's inherited TLS. Exclude fork during initial publication, including
+signal cleanup, and final reclaim. Callback code and its external state
+must independently be fork-safe and async-signal-safe. A fork may strand counts from vanished
 threads. The child can disable the site and retain it until process exit.
 The backend has no PID cache or shared-memory owner to reset. It makes no
 PID query on a hit. Keep the host descriptor table stable during cold
 operations. A procfs open that obtains a descriptor below three closes it
 immediately and fails with `-9`. Never allocate, perform stdio, throw, longjmp,
-or change threads/stacks from a callback. For x86-64 `IH_LIVE`, aligned 5–8 byte single-instruction windows commit with one hardware-atomic qword store and carry no quiescence obligation. On Linux, shorter or unaligned prologues fall back to signal-masked single-threaded patching (`Threads: 1`) under the explicit caller obligation that no foreign `CLONE_VM` task executes in the address space during publication and no already-suspended signal or userspace fiber context holds a saved PC inside the patch window. Initial-exec TLS uses 592 bytes
+or change threads/stacks from a callback. Initial-exec TLS uses 592 bytes
 per thread on both architectures. Late `dlopen` succeeds with glibc's
 default surplus after a 1,000-byte initial-exec TLS fixture loads in the
 integration tests. Other libraries can exhaust the remaining space.

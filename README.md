@@ -184,7 +184,7 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 | Primitive | When to Use | Key Constraint |
 | :--- | :--- | :--- |
 | `ih_attach` + `IH_QUIESCENT` | Target pages are idle during attach/reclaim | Target pages briefly transition `RX → RW → RX` (strict W^X) |
-| `ih_attach` + `IH_LIVE` | Other threads may actively call the target | Requires an atomic patch window, x86 `IH_HOTPATCH` pad, or Linux x86 single-threaded signal-masked publication; temporary `RWX` on target page |
+| `ih_attach` + `IH_LIVE` | Other threads may actively call the target | Uses an atomic window, x86 `IH_HOTPATCH` pad, or [Linux cooperative publication](docs/bpftime-integration.md) on x86-64 and AArch64 with temporary `RWX` on the target page |
 | `ih_got_find` + `ih_got_attach` | Observe one module's calls with zero code patching | Requires eager binding (`-z now`) and `IH_LIVE`; entry/override work with x86 CET shadow stacks |
 | `ih_pointer_replace` | Direct ABI-compatible replacement with near-zero overhead | Swaps a resolved GOT/data slot atomically; no generic callback dispatch or trampoline |
 

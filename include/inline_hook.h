@@ -16,15 +16,16 @@ typedef struct ih_options {
     void *user;
     uint64_t flags;
 } ih_options;
-/* Initial patch: caller guarantees no execution of the entire target page(s).
- * Cold control-plane operations must be serialized.
- * IH_LIVE accepts aligned 5-8B single-instruction atomic windows unconditionally,
- * or on Linux x86 falls back to signal-masked single-threaded patching when
- * Threads==1 under the caller obligation that no foreign CLONE_VM task executes
- * in the address space and no suspended signal/fiber context resumes inside
- * the patch window.
- * IH_LIVE keeps the target executable during a temporary RX -> RWX -> RX
- * transition; generated trampolines remain W^X. Permission denial fails closed. */
+/* Serialize cold control operations. IH_QUIESCENT requires idle target pages.
+ * IH_LIVE leaves text executable (RX -> RWX -> RX) and trampolines W^X.
+ * No thread stops for x86-64 single instructions of 5-8 bytes contained in
+ * an aligned qword, or for AArch64 NOP/B/BL/BRK after BTI/PACIASP.
+ * For other relocatable entries Linux masks the writer's signals. With
+ * multiple threads it borrows a default RT signal (64 down to 37) to park
+ * up to 1024 siblings outside the patch window. Keep that signal unused
+ * and its disposition stable. Busy or unsupported rendezvous returns -16
+ * or -95 before any write. Exclude foreign CLONE_VM executors and suspended
+ * signal/fiber contexts that could resume inside the displaced window. */
 #define IH_QUIESCENT UINT64_C(1)
 #define IH_LIVE UINT64_C(2)
 /* x86 only, combine with IH_LIVE: caller owns unreachable five-byte NOP/INT3

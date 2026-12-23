@@ -13,18 +13,19 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,705 | 2,362 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 1,286 | 1,102 |
-| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 505 | 449 |
+| Safe core (`core/src/*.rs`) | 2,780 | 2,422 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 1,829 | 1,592 |
+| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 658 | 598 |
 | Build script (`ffi/rust/build.rs`) | 37 | 36 |
-| Public header (`include/inline_hook.h`) | 78 | 32 |
-| Total | 4,611 | 3,981 |
-| Safe core share | 58.66% | 59.33% |
+| Public header (`include/inline_hook.h`) | 84 | 33 |
+| Total | 5,388 | 4,681 |
+| Safe core share | 51.60% | 51.74% |
 
-CI caps production at **4,000 SLOC** and the FFI at 2,200 SLOC including
+CI caps production at **4,700 SLOC** and the FFI at 2,250 SLOC including
 assembly, macros and the build script. The safe core must contribute at least
-55% of production SLOC including the public header in the denominator.
-The theorem audit checks direct references to all 147 extracted functions.
+51% of production SLOC including the public header in the denominator.
+The Linux signal handshake contributes 291 FFI SLOC. The theorem audit
+checks direct references to all 153 extracted functions.
 The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
@@ -136,9 +137,9 @@ A writer-local barrier cannot serialize another core. Following the
 [Intel SDM, Handling Self- and Cross-Modifying Code](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=289),
 an executing CPU must observe completion through synchronization and execute
 a serializing instruction before relying on the new instruction stream,
-or restart under a quiescence protocol providing that guarantee. Live
-patching additionally requires the documented atomic window and safe old
-path. The library does not force a remote rendezvous. The
+or restart under a quiescence protocol providing that guarantee. The
+lockless paths require a safe old path. The Linux cooperative fallback
+restarts parked threads via signal return after the writer flushes text. The
 [Arm ordering example](../verification/InlineHookCore/Verification/ArmMemoryModel.lean)
 likewise exhibits an old prefetched instruction without reader synchronization.
 
@@ -532,8 +533,9 @@ after a five-byte Intel or four-byte Arm patch. The Intel planner result is
 conditional on the consumed length and landing offset. The Arm result assumes
 the landing offset. Rust tests check actual acceptance. A universal acceptance
 proof through both extracted decoding loops remains open. Single-byte Intel
-NOP sequences require quiescence. Live mode requires an aligned eight-byte
-instruction or the separate hotpatch contract.
+NOP sequences require quiescence. Linux can establish it during live
+publication. Atomic Intel windows contain one 5–8 byte instruction in
+an aligned qword. Hotpatch padding has a separate contract.
 
 [Interleaving](../verification/InlineHookCore/Verification/Interleaving.lean)
 proves preservation of reserved outer slots under nested, normally returning
@@ -759,12 +761,16 @@ pointer validity and system-library internals remain trusted.
 Quiescent text writes and fresh code use RW then RX. Live installation
 explicitly requires transient RWX. On x86-64, aligned 5–8 byte single-instruction
 windows publish via one hardware-atomic qword store (`AtomicSafe`, zero caller
-quiescence obligation); the Linux non-atomic fallback for multi-instruction or
-unaligned prologues additionally requires runtime `Threads: 1` with maskable
-signals blocked **plus** the explicit `SystemAssumptions` caller obligations
-(`noForeignExecutor` and `noSuspendedPatchPC`) excluding foreign `CLONE_VM`
-executors and already-suspended signal or fiber continuations inside the patch
-window (`LiveSafe`). A failed restore after publication
+quiescence obligation). For Linux cooperative publication on either ISA,
+`LiveSafe` establishes a masked writer, a single thread or all siblings parked,
+and exclusion of every recorded PC from the half-open window via the extracted
+`pc_disjoint` predicate. The OS supplies a complete snapshot and keeps the
+threads parked through the flush. The proof assumes these facts, the signal
+frame ABI, signal delivery, futex behavior and synchronization on signal
+return. It does not verify the raw syscall implementation. The caller
+excludes foreign `CLONE_VM` executors and suspended signal or fiber
+continuations inside the patch window (`noForeignExecutor` and
+`noSuspendedPatchPC`). A failed restore after publication
 retains a disabled handle. Restoration of an already exchanged RELRO
 slot can be retried. Darwin first requests ordinary permissions, then
 tries VM_PROT_COPY for a denied write and checks the resulting mapping.

@@ -54,6 +54,15 @@ jobs:
           target/cmake/inline_demo
           PKG_CONFIG_PATH=target/cmake pkg-config --validate inline_hook
 
+  # User-mode emulation exposes host helper TIDs and can reject tgkill(..., 64).
+  # Exercise live signal delivery on a Linux arm64 kernel.
+  aarch64-rust:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: cargo test --workspace --target aarch64-unknown-linux-gnu
+
   aarch64:
     runs-on: ubuntu-24.04
     steps:
@@ -61,9 +70,6 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal --target aarch64-unknown-linux-gnu,aarch64-apple-darwin
       - run: sudo apt-get update && sudo apt-get install -y g++-aarch64-linux-gnu qemu-user
       - run: python3 tests/check_asm_proof_sync.py aarch64
-      - run: cargo test --workspace --target aarch64-unknown-linux-gnu
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -R 8G -L /usr/aarch64-linux-gnu
       - run: ./tests/run.sh aarch64
       - run: ./tests/langs/run_all.sh aarch64
       - run: ./tests/artifacts.sh aarch64
