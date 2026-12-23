@@ -5,6 +5,7 @@ use super::AttachRegistry;
 use crate::prog::helpers::algorithms::EFAULT;
 use crate::{
     handler::storage,
+    map::{Data, Key},
     prog::instruction_bytes,
     shm::segment,
     sys::{self, platform, EINVAL},
@@ -62,12 +63,12 @@ fn valid(bindings: &[(i32, u64); 3]) -> bool {
     bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
 pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
-    let state = some_or_return!(
-        unsafe { sys::task::bpftime_callback_state().as_ref() },
-        -EINVAL as u64
-    );
-    let cb = &state.override_cb;
-    unsafe { some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v) };
+    // The active callback owns both the override and its data.
+    unsafe {
+        let state = some_or_return!(bpftime_callback_state().as_ref(), -EINVAL as u64);
+        let cb = &state.override_cb;
+        some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v);
+    }
     0
 }
 fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
@@ -75,8 +76,8 @@ fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
     unsafe { current_link().cast::<Link>().as_ref() }.map(read)
 }
 pub(crate) fn callback(want_ip: bool) -> Option<u64> {
-    let c = unsafe { sys::task::bpftime_callback_state().as_ref()? };
-    if let Some(s) = unsafe { sample() }.filter(|_| c.signal_depth == 0 || c.depth == 0) {
+    let (c, sample) = unsafe { (bpftime_callback_state().as_ref()?, sample()) };
+    if let Some(s) = sample.filter(|_| c.signal_depth == 0 || c.depth == 0) {
         return_if!(want_ip, Some(s.func_ip));
         return s.has_cookie.then_some(s.attach_cookie);
     }
@@ -86,7 +87,7 @@ pub(crate) fn callback(want_ip: bool) -> Option<u64> {
 // Local objects are mapped at setup. They must never alias shared payloads.
 pub(crate) fn local<T>(n: usize) -> *mut T {
     extern "C" {
-        fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn mmap(p: Data, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Data;
     }
     let linux = cfg!(target_os = "linux");
     let flags = if linux { 0x22 } else { 0x1002 };
@@ -158,7 +159,7 @@ impl Context {
         s.ticket.set(*ticket);
         return_if!(!matches!(owner, Owner::Empty(_)), Ok(owner));
         let result = match h.kind {
-            3 => load(Some(self), fd, desc).map(Owner::Program),
+            3 => load(Some(self), fd, Code::Handler(desc)).map(Owner::Program),
             4 if h.ty != 1 => backend(Some(self), h.ty)
                 .ok_or(MISSING)
                 .and_then(|b| b.parse(h, late)),
@@ -179,15 +180,37 @@ impl Context {
         };
         let program = self.program(h.ty);
         return_if!(program.is_null(), Err(MISSING));
-        Link {
+        let (ty, obj) = (event.1.ty, backend.object);
+        let device = storage::device().filter(|d| d.types.contains(&ty) && (d.owns)(obj));
+        // Finish signal compilation before handing the link to the backend.
+        unsafe {
+            return_if!(device.is_some() != (*program).is_device(), Err(INVALID));
+            if backend.ops.signal {
+                let rc = rs_load(program, true, null_mut());
+                return_if!(rc < 0, Err(rc));
+            }
+        }
+        let attach = backend.ops.attach.ok_or(MISSING)?;
+        let link = Link {
             bindings: [(fd, ticket), (h.ty, prog.0), (h.id, event.0)],
             ctx: self,
             program,
             backend,
             cookie: h.has_cookie.then_some(h.value),
             active: ExecutionCount::default(),
+        };
+        let ptr = NonNull::new(local::<Link>(size_of::<Link>())).ok_or(-ENOMEM as i32)?;
+        // Failed attach retains no callback. Success transfers ownership to the slot.
+        unsafe {
+            ptr.write(link);
+            let id = match device {
+                Some(d) => (d.attach)(&self.device, data, obj, &*program, ty),
+                None => attach(obj, run, ptr.as_ptr().cast(), data, ty),
+            };
+            return_if!(id >= 0, Ok(Owner::Link(ptr, id)));
+            sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
+            Err(id)
         }
-        .attach(data, event.1.ty)
     }
     fn register(&mut self, ops: Ops, types: &[i32], obj: Ptr) -> i32 {
         let first = some_or_return!(types.first(), INVALID);
@@ -240,8 +263,7 @@ impl Context {
         let p = if busy { null_mut() } else { local::<u8>(bytes) };
         if p.is_null() {
             self.slot_len.store(len, Release);
-            return_if!(busy, Err(-EBUSY as i32));
-            return Err(-ENOMEM as i32);
+            return Err(if busy { -EBUSY as i32 } else { -ENOMEM as i32 });
         }
         if len != 0 {
             let old = self.slots.load(Acquire);
@@ -296,7 +318,7 @@ impl ExecutionCount {
 }
 pub(crate) struct LeaseFrame {
     count: *const ExecutionCount,
-    prev: *mut LeaseFrame,
+    prev: Ptr,
 }
 pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
 use sys::task::leases;
@@ -307,7 +329,7 @@ impl<'a> Execution<'a> {
     }
     fn push(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
         let head = leases();
-        let prev = head.map_or(null_mut(), |h| h.load(Acquire).cast());
+        let prev = head.map_or(null_mut(), |h| h.load(Acquire));
         let frame = slot.insert(LeaseFrame { count, prev });
         if let Some(h) = head {
             h.store(core::ptr::from_mut(frame).cast(), Release);
@@ -318,7 +340,7 @@ impl<'a> Execution<'a> {
 impl Drop for Execution<'_> {
     fn drop(&mut self) {
         if let Some(h) = leases() {
-            h.store(self.0.prev.cast(), Release);
+            h.store(self.0.prev, Release);
         }
         self.1.fetch_sub(1, AcqRel);
     }
@@ -361,8 +383,8 @@ pub(crate) unsafe extern "C" fn after_fork() {
     }
     ADMISSION.store(0, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.
-    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire).cast::<LeaseFrame>());
-    while let Some(frame) = unsafe { p.as_ref() } {
+    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
+    while let Some(frame) = unsafe { p.cast::<LeaseFrame>().as_ref() } {
         unsafe { (*frame.count).pin() };
         p = frame.prev;
     }
@@ -371,16 +393,15 @@ pub(crate) unsafe extern "C" fn after_fork() {
     }
 }
 pub unsafe fn exec_sample<T>(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
-    let Some(c) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
-        return;
-    };
+    return_if!(ctx.is_null());
     let t = tls();
     return_if!(t.is_null());
-    let slot = unsafe { &raw mut (*t).sample };
+    // Keep only the sample field's address across nested callbacks.
+    let (c, slot) = unsafe { (&*ctx.cast::<Context>(), &raw mut (*t).sample) };
     let old = unsafe { slot.replace(sample) };
     for retry in [false, true] {
         if retry {
-            unsafe { ctx_run(ctx, 2, -1) };
+            pass(c, 2, -1);
         }
         let mut frame = None;
         let _lease = Execution::enter(&c.readers, &mut frame);
@@ -400,11 +421,14 @@ pub(crate) fn attached_program(
 ) -> (*const ProgState, Option<Execution<'_>>) {
     current(frame, |c| c.map_or(core::ptr::null(), |c| c.program(fd)))
 }
-pub(crate) unsafe fn destroy_program(owner: *const u8) {
+pub(crate) unsafe fn destroy_program(owner: Key) {
     return_if!(owner.is_null());
-    let p = owner.cast_mut().cast::<ProgState>();
-    unsafe { rs_prog_unload(&mut *p, true) };
-    unsafe { sys::shm::munmap(p.cast(), size_of::<ProgState>() + 40 + (*p).count * 8) };
+    let p = owner.cast_mut();
+    unsafe {
+        let prog = &mut *p.cast::<ProgState>();
+        rs_prog_unload(prog, true);
+        sys::shm::munmap(p, size_of::<ProgState>() + 40 + prog.count * 8);
+    }
 }
 unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
     return_if!(p.is_null() || name.is_null() || f.is_null(), INVALID);
@@ -418,53 +442,44 @@ fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
     return_if!(ticket == 0 || ticket != fd_ticket(fd), Err(MISSING));
     Ok((ticket, h))
 }
-fn load(c: Option<&Context>, fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
-    let data = h.data();
-    return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
-    return_if!(data.is_null(), Err(INVALID));
-    unsafe { load_code(c, fd, Some(*ticket), h.name.as_ptr(), 40, data, h.aux) }
+enum Code<'a> {
+    Handler(&'a (u64, Handler)),
+    #[cfg(target_os = "linux")]
+    Iterator(&'a CStr, &'a [u8]),
 }
-
-// The iterator validates its private bytes before publishing the descriptor.
-// Compile that same copy, without borrowing the shared handler during a sweep.
+// Compile the iterator's validated private copy before publishing the descriptor.
 #[cfg(target_os = "linux")]
 pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
-    return_if!(
-        code.is_empty() || !code.len().is_multiple_of(8),
-        Err(INVALID)
-    );
-    unsafe {
-        load_code(
-            None,
-            fd,
-            None,
-            name.as_ptr(),
-            name.to_bytes().len().min(39),
-            code.as_ptr(),
-            code.len() / 8,
-        )
-    }
+    load(None, fd, Code::Iterator(name, code))
 }
-unsafe fn load_code(
-    c: Option<&Context>,
-    fd: i32,
-    ticket: Option<u64>,
-    name: Name,
-    name_len: usize,
-    data: *const u8,
-    count: usize,
-) -> Result<Program, i32> {
+fn load(c: Option<&Context>, fd: i32, code: Code<'_>) -> Result<Program, i32> {
+    let (ticket, name, name_len, data, count) = match code {
+        Code::Handler((ticket, h)) => {
+            let data: Key = h.data();
+            return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
+            (Some(*ticket), h.name.as_ptr(), 40, data, h.aux)
+        }
+        #[cfg(target_os = "linux")]
+        Code::Iterator(name, bytes) => {
+            let n = bytes.len();
+            return_if!(n == 0 || !n.is_multiple_of(8), Err(INVALID));
+            let len = name.to_bytes().len().min(39);
+            (None, name.as_ptr(), len, bytes.as_ptr(), n / 8)
+        }
+    };
     let bytes = instruction_bytes(data, count)
         .filter(|&n| n <= u32::MAX as usize)
         .ok_or(INVALID)?;
     let p = local::<ProgState>(size_of::<ProgState>() + 40 + bytes);
     return_if!(p.is_null(), Err(-ENOMEM as i32));
+    // Both sources cover the copy. Only this fresh private mapping is writable.
     unsafe {
-        let prog = &mut *p;
+        let owner = p.cast();
         let label = p.add(1).cast::<c_char>();
+        let prog = &mut *p;
         copy_nonoverlapping(name, label, name_len);
         prog.name = label;
-        prog.owner = p.cast();
+        prog.owner = owner;
         prog.count = count;
         prog.data = label.add(40).cast();
         copy_nonoverlapping(data, prog.data, bytes);
@@ -486,13 +501,14 @@ unsafe fn load_code(
             rc >= 0 && ticket.is_none_or(|t| t != 0 && t == fd_ticket(fd)),
             Ok(p)
         );
-        destroy_program(p.cast());
+        destroy_program(owner);
         Err(if rc < 0 { rc } else { MISSING })
     }
 }
 pub(crate) fn create_program(fd: i32) -> Program {
     let h = some_or_return!(handler(fd, 3).ok(), null_mut());
-    current(&mut None, |c| load(c, fd, &h).unwrap_or(null_mut())).0
+    let code = Code::Handler(&h);
+    current(&mut None, |c| load(c, fd, code).unwrap_or(null_mut())).0
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = some_or_return!(unsafe { data.cast::<Link>().as_ref() }, INVALID);
@@ -501,10 +517,8 @@ unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let _lease = Execution::enter(&l.active, &mut frame);
     return_if!(!valid(&l.bindings), MISSING);
     let signal = l.backend.ops.signal;
-    let out = some_or_return!(
-        unsafe { out.as_mut() },
-        if signal { -ENOTSUP as i32 } else { INVALID }
-    );
+    let missing = if signal { -ENOTSUP as i32 } else { INVALID };
+    let out = some_or_return!(unsafe { out.as_mut() }, missing);
     let prev = t.entry.replace((mem as u64, n, data));
     let rc = unsafe { with_window(|| rs_exec(&*l.program, mem, n, out, signal, data)) };
     t.entry.set(prev);
@@ -548,36 +562,6 @@ impl Backend {
         let rc = unsafe { self.ops.parse.ok_or(MISSING)?(obj, arg, &mut data) };
         return_if!(rc < 0, Err(rc));
         Ok(Owner::Event(self, data))
-    }
-}
-impl<'a> Link<'a> {
-    fn attach(self, event: Ptr, ty: i32) -> Result<Owner<'a>, i32> {
-        let (b, p, c) = (self.backend, self.program, self.ctx);
-        let device = storage::device().filter(|d| d.types.contains(&ty) && (d.owns)(b.object));
-        // Finish signal compilation before handing the link to the backend.
-        unsafe {
-            return_if!(device.is_some() != (*p).is_device(), Err(INVALID));
-            if b.ops.signal {
-                let rc = rs_load(p, true, null_mut());
-                return_if!(rc < 0, Err(rc));
-            }
-        }
-        let attach = b.ops.attach.ok_or(MISSING)?;
-        let ptr = NonNull::new(local::<Link>(size_of::<Link>())).ok_or(-ENOMEM as i32)?;
-        // Failed attach retains no callback. Success transfers ownership to the slot.
-        unsafe {
-            ptr.write(self);
-            let id = if let Some(d) = device {
-                (d.attach)(&c.device, event, b.object, &*p, ty)
-            } else {
-                attach(b.object, run, ptr.as_ptr().cast(), event, ty)
-            };
-            if id < 0 {
-                sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
-                return Err(id);
-            }
-            Ok(Owner::Link(ptr, id))
-        }
     }
 }
 impl Slot<'_> {
@@ -672,13 +656,16 @@ fn reset(c: &Context, action: i32) -> i32 {
     0
 }
 fn pass(c: &Context, action: i32, fd: i32) -> i32 {
+    let late = action == 1;
+    return_if!(!c.busy.acquire(true), if late { 0 } else { -EBUSY as i32 });
+    let mut frame = None;
+    let _guard = Execution::push(&c.busy, &mut frame);
     if action == 3 {
         let s = some_or_return!(c.slots().get(fd as usize), MISSING);
         return_if!(s.ticket.get() != fd_ticket(fd), MISSING);
         return s.detach(action, false);
     }
     return_if!(action >= 4, reset(c, action));
-    let late = action == 1;
     let kind = match action {
         0 => 0,
         1 => 2,
@@ -718,29 +705,25 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
         write!(text, "{sep}{i} ({rc})")
     });
     let n = logger::MAX - text.0.len();
-    emit(bytes.get(..n).unwrap_or_default());
+    unsafe { log_emit(3, bytes.get(..n).unwrap_or_default()) };
     failures
-}
-fn emit(msg: &[u8]) {
-    unsafe { log_emit(3, msg) }
 }
 pub unsafe fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
     let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, INVALID);
-    let busy = if action == 1 { 0 } else { -EBUSY as i32 };
-    return_if!(!c.busy.acquire(true), busy);
-    let mut frame = None;
-    let _guard = Execution::push(&c.busy, &mut frame);
     pass(c, action, fd)
 }
 pub(crate) unsafe fn close_context(ctx: Ptr) -> i32 {
     let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, 0);
-    let rc = unsafe { ctx_run(ctx, 6, -1) };
+    let rc = pass(c, 6, -1);
     return_if!(rc < 0, rc);
-    let len = c.slot_len.load(Acquire);
-    if len != 0 {
-        unsafe { sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>()) };
+    // The context is unpublished and all readers have drained.
+    unsafe {
+        let len = c.slot_len.load(Acquire);
+        if len != 0 {
+            sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>());
+        }
+        sys::shm::munmap(ctx.cast(), size_of::<Context>());
     }
-    unsafe { sys::shm::munmap(ctx.cast(), size_of::<Context>()) };
     0
 }
 #[test]
