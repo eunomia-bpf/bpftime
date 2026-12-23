@@ -103,6 +103,8 @@ pub struct Site {
     stub: usize,
     bias: usize,
     pac: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    bti: bool,
     plan: Plan,
     entry: Option<Callback>,
     leave: AtomicPtr<()>,
@@ -339,6 +341,9 @@ unsafe fn commit_text(
     word: Option<u64>,
     restore: bool,
 ) -> Result<i32> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let vm = os::Vm(s.bti);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let vm = os::vm()?;
     let plan = |flags| protection(p.at, p.len, flags, s.page);
     let write = plan(abi::text_write(s.plan.live, restore))?;
@@ -555,6 +560,8 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
             replace: o.replace,
             user: o.user,
             pac: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            bti: false,
             relro,
             stub,
             bias: if plan.stack_frame {
@@ -624,6 +631,11 @@ unsafe fn synthesize(s: &mut Site) -> Result<()> {
     let bytes = unsafe { core::slice::from_raw_parts_mut(s.code as *mut u8, s.page) };
     let source = unsafe { from_raw_parts(s.plan.start as *const u8, s.plan.window) };
     s.patch = patch::synthesize(&page, bytes, source).map_err(errno)?;
+    // Keep the original attribute even across retries of a failed RX restore.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(p) = &s.patch {
+        s.bti = unsafe { os::bti(p.at)? };
+    }
     #[cfg(target_arch = "aarch64")]
     if s.patch.as_ref().is_some_and(|p| p.pac) {
         s.pac = unsafe { os::pac()? };

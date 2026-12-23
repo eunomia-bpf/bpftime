@@ -28,7 +28,7 @@ enum ThreadCall {
 enum Call {
     Map(Args),
     Unmap(Args),
-    Protect(abi::VerifiedProtect),
+    Protect(abi::VerifiedProtect, bool),
     Open(Args),
     Read(Args),
     Close(usize),
@@ -44,10 +44,11 @@ unsafe fn syscall(call: Call) -> isize {
     let (nr, args) = match call {
         Call::Map(a) => (NR[abi::SYS_MMAP], a),
         Call::Unmap(a) => (NR[abi::SYS_MUNMAP], a),
-        Call::Protect(p) => (
-            NR[abi::SYS_MPROTECT],
-            [p.addr(), p.size(), p.flags(), 0, 0, 0],
-        ),
+        Call::Protect(p, guarded) => {
+            let bti = guarded && matches!(p.flags(), abi::RX | abi::RWX);
+            let flags = p.flags() | (bti as usize * abi::PROT_BTI);
+            (NR[abi::SYS_MPROTECT], [p.addr(), p.size(), flags, 0, 0, 0])
+        }
         Call::Open(a) => (NR[abi::SYS_OPENAT], a),
         Call::Read(a) => (NR[abi::SYS_READ], a),
         Call::Close(fd) => (NR[abi::SYS_CLOSE], [fd, 0, 0, 0, 0, 0]),
@@ -101,15 +102,15 @@ pub unsafe fn unmap(addr: usize, size: usize) {
     }
 }
 
-pub struct Vm;
+pub struct Vm(pub bool);
 pub fn vm() -> Result<Vm> {
-    Ok(Vm)
+    Ok(Vm(false))
 }
 
 impl Vm {
     #[inline(always)]
     pub unsafe fn protect(&self, p: abi::VerifiedProtect) -> i32 {
-        unsafe { syscall(Call::Protect(p)) as i32 }
+        unsafe { syscall(Call::Protect(p, self.0)) as i32 }
     }
 }
 
@@ -147,26 +148,56 @@ unsafe fn read_fd(fd: usize, buf: *mut u8, len: usize, read_all: bool) -> Result
     }
 }
 
-/// Read `/proc/self/maps` into a transient anonymous mapping (zero host heap use).
-unsafe fn with_maps<T>(parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
-    const MAPS_BUF_BYTES: usize = 1024 * 1024;
-    let buf_addr = unsafe { map(0, MAPS_BUF_BYTES, false)? };
-    let buf = buf_addr as *mut u8;
-    let result = unsafe { read_proc(c"/proc/self/maps", buf, MAPS_BUF_BYTES, true) }
+/// Read a complete mapping list without using the host heap.
+unsafe fn with_maps<T>(
+    path: &CStr,
+    capacity: usize,
+    parse: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let buf = unsafe { map(0, capacity, false)? } as *mut u8;
+    let result = unsafe { read_proc(path, buf, capacity, true) }
         .and_then(|n| parse(unsafe { core::slice::from_raw_parts(buf, n) }));
-    unsafe {
-        unmap(buf_addr, MAPS_BUF_BYTES);
-    }
+    unsafe { unmap(buf as usize, capacity) };
     result
 }
 
+// VmFlags belongs to the preceding VMA, including when two adjacent RX
+// mappings differ only in BTI. Missing metadata must fail before the write.
+#[cfg(any(target_arch = "aarch64", test))]
+fn guarded(lines: &[u8], at: usize) -> Result<bool> {
+    let mut target = false;
+    for line in lines.split(|&c| c == b'\n') {
+        if let Some(flags) = line.strip_prefix(b"VmFlags:") {
+            if target {
+                return Ok(flags.split(u8::is_ascii_whitespace).any(|f| f == b"bt"));
+            }
+        } else if line.first().is_some_and(u8::is_ascii_hexdigit) && line.contains(&b'-') {
+            ensure!(!target, abi::EOPNOTSUPP);
+            target = maps::lookup(line, at, 1).is_ok();
+        }
+    }
+    Err(abi::EOPNOTSUPP)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn bti(at: usize) -> Result<bool> {
+    if unsafe { aux_value(abi::AT_HWCAP2)? } & abi::HWCAP2_BTI == 0 {
+        return Ok(false);
+    }
+    unsafe { with_maps(c"/proc/self/smaps", 1 << 25, |lines| guarded(lines, at)) }
+}
+
 pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
-    unsafe { with_maps(|lines| maps::lookup(lines, addr, len).map_err(|_| abi::EOPNOTSUPP)) }
+    unsafe {
+        with_maps(c"/proc/self/maps", 1 << 20, |lines| {
+            maps::lookup(lines, addr, len).map_err(|_| abi::EOPNOTSUPP)
+        })
+    }
 }
 
 pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
     unsafe {
-        with_maps(|lines| {
+        with_maps(c"/proc/self/maps", 1 << 20, |lines| {
             ensure!(
                 maps::lookup(lines, target, len) == Ok(abi::RX),
                 abi::EOPNOTSUPP
@@ -241,3 +272,7 @@ pub unsafe fn restore_signals(old_mask: u64) {
         syscall(Call::Mask(args));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/linux/bti.rs"]
+mod bti_tests;

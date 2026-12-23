@@ -1283,6 +1283,27 @@ def abi.FUTEX_WAKE_PRIVATE : Std.Usize := 129#usize
     Visibility: public -/
 @[global_simps, irreducible] def abi.ESRCH : Std.Isize := (-3)#isize
 
+/-- [inline_hook_core::abi::AT_HWCAP2]
+    Source: 'core/src/abi.rs', lines 384:0-384:32
+    Visibility: public -/
+@[global_simps, irreducible] def abi.AT_HWCAP2 : Std.Usize := 26#usize
+
+/-- [inline_hook_core::abi::HWCAP2_BTI]
+    Source: 'core/src/abi.rs', lines 385:0-385:38
+    Visibility: public -/
+@[global_simps, irreducible]
+def abi.HWCAP2_BTI : RustM Std.Usize := 1#usize <<< 17#i32
+
+/-- [inline_hook_core::abi::PROT_BTI]
+    Source: 'core/src/abi.rs', lines 386:0-386:33
+    Visibility: public -/
+@[global_simps, irreducible] def abi.PROT_BTI : Std.Usize := 16#usize
+
+/-- [inline_hook_core::abi::EIO]
+    Source: 'core/src/abi.rs', lines 387:0-387:24
+    Visibility: public -/
+@[global_simps, irreducible] def abi.EIO : Std.I32 := (-5)#i32
+
 /-- [inline_hook_core::elf::{impl core::clone::Clone for inline_hook_core::elf::Segment<'a>}::clone]:
     Source: 'core/src/elf.rs', lines 4:9-4:14
     Visibility: public -/

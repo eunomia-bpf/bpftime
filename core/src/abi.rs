@@ -381,3 +381,7 @@ pub const SA_RESTORER: usize = 0x04000000;
 pub const FUTEX_WAIT_PRIVATE: usize = 128;
 pub const FUTEX_WAKE_PRIVATE: usize = 129;
 pub const ESRCH: isize = -3;
+pub const AT_HWCAP2: usize = 26;
+pub const HWCAP2_BTI: usize = 1 << 17;
+pub const PROT_BTI: usize = 0x10;
+pub const EIO: i32 = -5;
