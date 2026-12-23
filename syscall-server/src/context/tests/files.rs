@@ -235,19 +235,25 @@ fn synthetic_files() {
         let other = redirected(c"/sys/bus/event_source/devices/kprobe/type").unwrap();
         assert_eq!(std::path::Path::new(&other).parent(), Some(dir));
         assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        let btf_path = c"/sys/kernel/btf/vmlinux";
+        let kall = c"/proc/kallsyms";
         for (key, path) in [
-            ("BPFTIME_BTF_PATH", c"/sys/kernel/btf/vmlinux"),
-            ("BPFTIME_KALLSYMS_PATH", c"/proc/kallsyms"),
+            ("BPFTIME_BTF_PATH", btf_path),
+            ("BPFTIME_KALLSYMS_PATH", kall),
         ] {
             env::set_var(key, &first);
             assert_eq!(redirected(path).as_ref(), Some(&first));
             env::set_var(key, "");
-            let result = redirected(path);
-            if key == "BPFTIME_BTF_PATH" {
-                assert!(result.is_none())
-            }
-            assert_ne!(result.as_ref(), Some(&first));
         }
+        assert_ne!(redirected(kall).as_ref(), Some(&first));
+        assert_eq!(
+            fs::read(redirected(btf_path).unwrap()).unwrap(),
+            btf::VMLINUX
+        );
+        env::set_var("BPFTIME_RUN_WITH_KERNEL", "1");
+        assert!(redirected(btf_path).is_none());
+        env::set_var("BPFTIME_BTF_PATH", &first);
+        assert_eq!(redirected(btf_path).as_ref(), Some(&first));
         std::eprintln!("{}", dir.display());
     })
 }

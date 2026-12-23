@@ -40,7 +40,16 @@ fixture!(isolated, unsupported_clock_preserves_errno, || unsafe {
 
 fixture!(isolated, identity_after_two_forks, || unsafe {
     assert_eq!(identity(), native());
+    let c = sys::task::bpftime_callback_state();
+    assert!(!c.is_null());
+    (*c).depth = 1;
+    (*c).suppressed = true;
+    let exec = execution_tls().unwrap();
+    exec.cpu.set(7);
     child(|| {
+        assert_eq!(tls().as_ref().unwrap().host_tid, 0);
+        assert!(callback_active() && (*c).suppressed);
+        assert_eq!(exec.cpu.get(), 7);
         let ok = identity() == native();
         child(|| identity() == native());
         ok
@@ -140,35 +149,35 @@ mod linux {
         }
     });
 
-    fixture!(
-        isolated,
-        translated_identity_is_cached_until_thread_start_or_fork,
-        || unsafe {
-            let root = env::temp_dir().join(std::format!("nspid-{}", getpid()));
-            fs::create_dir(&root).unwrap();
-            for dir in ["self", "thread-self"] {
-                fs::create_dir(root.join(dir)).unwrap();
-            }
-            let write = |prefix: &str, id: u32| {
-                for (dir, prefix, n) in [("self", prefix, 1), ("thread-self", "", 2)] {
-                    let data = std::format!("{prefix}NSpid:\t{}\t{n}\n", id + n);
-                    fs::write(root.join(dir).join("status"), data).unwrap();
-                }
-            };
-            write(&std::format!("Groups:{}\n\n", " 12345".repeat(1024)), 40000);
-            env::set_var("BPFTIME_HOST_PROCFS", &root);
-            defaults();
-            let first = (40001u64 << 32) | 40002;
-            assert_eq!(identity(), first);
-            write("", 50000);
-            assert_eq!(identity(), first);
-            let next = (50001u64 << 32) | 50002;
-            assert_eq!(thread::spawn(identity).join().unwrap(), next);
-            child(|| identity() == next);
-            fs::remove_dir_all(&root).unwrap();
-            child(|| identity() == native());
+    fixture!(isolated, host_pid_is_shared_until_fork, || unsafe {
+        let root = env::temp_dir().join(std::format!("nspid-{}", getpid()));
+        fs::create_dir(&root).unwrap();
+        for dir in ["self", "thread-self"] {
+            fs::create_dir(root.join(dir)).unwrap();
         }
-    );
+        let write = |prefix: &str, id: u32| {
+            for (dir, prefix, n) in [("self", prefix, 1), ("thread-self", "", 2)] {
+                let data = std::format!("{prefix}NSpid:\t{}\t{n}\n", id + n);
+                fs::write(root.join(dir).join("status"), data).unwrap();
+            }
+        };
+        write(&std::format!("Groups:{}\n\n", " 12345".repeat(1024)), 40000);
+        env::set_var("BPFTIME_HOST_PROCFS", &root);
+        defaults();
+        let first = (40001u64 << 32) | 40002;
+        assert_eq!(identity(), first);
+        write("", 50000);
+        assert_eq!(identity(), first);
+        let next = (50001u64 << 32) | 50002;
+        assert_eq!(
+            thread::spawn(identity).join().unwrap(),
+            (40001u64 << 32) | 50002
+        );
+        assert_eq!(identity(), first);
+        child(|| identity() == next);
+        fs::remove_dir_all(&root).unwrap();
+        child(|| identity() == native());
+    });
 
     // Classic BPF seccomp filters run only in a disposable child.
 

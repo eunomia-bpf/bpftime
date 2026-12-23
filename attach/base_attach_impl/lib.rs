@@ -20,5 +20,6 @@ core::arch::global_asm!(
 /// # Safety
 /// Restore the previous value when leaving the loader scope.
 pub unsafe fn suppress_callbacks(value: bool) -> bool {
-    (&raw mut (*bpftime_callback_state()).suppressed).replace(value)
+    let state = bpftime_callback_state();
+    state.is_null() || (&raw mut (*state).suppressed).replace(value)
 }

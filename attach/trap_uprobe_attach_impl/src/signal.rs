@@ -231,8 +231,10 @@ fn resume(code: &Code, r: &mut arch::Gprs) {
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let depth = &raw mut (*bpftime_callback_state()).signal_depth;
-    *depth = (*depth).wrapping_add(1);
+    let state = bpftime_callback_state();
+    if !state.is_null() {
+        (*state).signal_depth = (*state).signal_depth.wrapping_add(1);
+    }
     let tls = &*tls!("trap_slot", Tls);
     let r = &mut (*ctx.cast::<UContext>()).regs;
     let pc = arch::pc(r);
@@ -264,7 +266,9 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         forward(sig, info, ctx);
     }
     release(tls);
-    *depth = (*depth).wrapping_sub(1);
+    if !state.is_null() {
+        (*state).signal_depth = (*state).signal_depth.wrapping_sub(1);
+    }
 }
 
 #[test]

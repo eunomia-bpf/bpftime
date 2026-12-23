@@ -14,6 +14,28 @@ the blockquote. This is enforced by
 Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
+
+- **2026-12-22: use built-in task BTF and process-private thread slots (#1792)**
+  > Linux task_struct 的 BTF 偏移跨度最大 64 KiB, 我们干嘛一定要按照 Linux task_struct 的 BTF? 我们不能自己带一个 BTF 吗???
+  > 是啊, 我们就要这样, 能删掉多少代码? 记住这个设计
+  > tbss 那不是不应该放东西吗，我们讨论的是放在 bss 里面，很简单的机制
+  > 4096, 但是总内存也需要显著减少
+  > 以后也不允许增加机制, 减少可以
+  > 把到处缓存的比如 pid tid cgroup 啥的收拢
+  > 16384 呢?
+
+  Serve compact built-in BTF at `/sys/kernel/btf/vmlinux` in userspace.
+  `BPFTIME_RUN_WITH_KERNEL=1` passes through host BTF and `BPFTIME_BTF_PATH`
+  takes precedence. Embed one 96-byte `TaskStruct` per slot in `THREADS[16384]`
+  so direct and probe reads agree without publishing host offsets.
+  With host BTF or a path override, helpers 35 and 158 return zero because
+  external field offsets can exceed the compact task. Probe writes overlapping
+  `THREADS` or `PROCESS` return `-EFAULT`.
+  On Linux x86-64 the table reserves 5.5 MiB of demand-paged `.bss`, with
+  zero file payload and zero RSS for untouched pages. Keep process identity
+  in `PROCESS`, the claimed slot pointer in the 8-byte `.tbss` guard and one
+  `after_fork()` reset. See [runtime storage](runtime/README.md#process-and-per-thread-state).
+
 - **2026-12-21: remove the C++ host lock facade under #1599**
 
   > 禁止 cpp 存在，也禁止任何兼容

@@ -335,21 +335,10 @@ pub(super) fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
     fd
 }
 
-fn regs() -> u64 {
-    let task = current_task();
-    let offset = unsafe { AtomicU64::from_ptr(&raw mut (*bpftime_config()).task_offsets) }
-        .load(Acquire) as u16;
-    let mut stack = 0u64;
-    let dst = &raw mut stack as usize;
-    if task == 0 || unsafe { probe(dst, 8, task as usize + offset as usize) } != 0 || stack == 0 {
-        return 0;
-    }
-    stack.wrapping_add(4096)
-}
 unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     let tls = helper_tls();
     // An active execution already has a tail-call cache on this thread.
-    if !(*tls).cache.is_null() {
+    if tls.is_null() || !(*tls).cache.is_null() {
         return;
     }
     for (prog, target) in entries() {
@@ -367,20 +356,17 @@ unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
             }
         }
         // A notification worker runs on behalf of the blocked syscall thread.
-        let saved = ((*tls).local, (*tls).host);
-        if tid != 0 {
-            let id = (getpid() as u64) << 32 | tid as u64;
-            ((*tls).local, (*tls).host) = (id, id);
-        }
+        let saved = (*tls).caller;
+        (*tls).caller = tid;
         let mut ctx = [0, BPF as u64, cmd as u64, p as u64, n as u64, 0, 0, 0];
         let data = if raw {
-            ctx[0] = regs();
+            ctx[0] = ZERO_STACK.as_ptr() as u64 + 4096;
             &mut ctx[..2]
         } else {
             &mut ctx[..]
         };
         let _ = program::execute(prog, data.as_mut_ptr().cast(), size_of_val(data), 1);
-        ((*tls).local, (*tls).host) = saved;
+        (*tls).caller = saved;
     }
 }
 pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
