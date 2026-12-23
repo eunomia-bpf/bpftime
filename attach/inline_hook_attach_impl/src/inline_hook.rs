@@ -48,6 +48,18 @@ const OPS: Ops = Ops {
 /// Register once with a live, exclusive attachment context.
 #[allow(unsafe_code)]
 pub unsafe fn register(ctx: Addr) -> i32 {
+    let env = |name: Str| {
+        let p = unsafe { getenv(name) };
+        !p.is_null() && unsafe { core::ffi::CStr::from_ptr(p) } == c"1"
+    };
+    let mut flags = 0;
+    if env(c"BPFTIME_INLINE_HOOK_STACK_FRAME".as_ptr()) {
+        flags |= FRAME_FLAG;
+    }
+    if env(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr()) {
+        flags |= QUIESCENT_FLAG;
+    }
+    FLAGS.store(flags, Release);
     OPS.register(ctx, &TYPES, ctx)
 }
 
@@ -81,7 +93,12 @@ storage!(#[derive(Clone, Copy)] State {
     handle: *mut verihook::Site = null_mut(),
     head: usize = CAPACITY,
     fault: i32 = 0,
+    stack_frame: bool = false,
 });
+// Options read once at registration; getenv may race host setenv.
+static FLAGS: AtomicUsize = AtomicUsize::new(0);
+const FRAME_FLAG: usize = 1;
+const QUIESCENT_FLAG: usize = 2;
 storage!(Site {
     gate: AtomicUsize = AtomicUsize::new(0),
     destroyers: AtomicUsize = AtomicUsize::new(0),
@@ -271,11 +288,8 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
         site.edit(|state| {
             let handle = &mut state.handle;
             let rc = if handle.is_null() {
-                let env_enabled = |name: Str| {
-                    let val = getenv(name);
-                    !val.is_null() && core::ffi::CStr::from_ptr(val) == c"1"
-                };
-                let stack_frame = if env_enabled(c"BPFTIME_INLINE_HOOK_STACK_FRAME".as_ptr()) {
+                let flags = FLAGS.load(Acquire);
+                let stack_frame = if flags & FRAME_FLAG != 0 {
                     IH_STACK_FRAME
                 } else {
                     0
@@ -288,15 +302,13 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
                     flags: IH_LIVE | stack_frame,
                 };
                 let mut rc = ih_attach(pc, &options, handle);
-                if rc == -95
-                    && handle.is_null()
-                    && env_enabled(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())
-                {
+                if rc == -95 && handle.is_null() && flags & QUIESCENT_FLAG != 0 {
                     options.flags = IH_QUIESCENT | stack_frame;
                     rc = ih_attach(pc, &options, handle);
                 }
                 if !handle.is_null() {
                     state.pc = pc;
+                    state.stack_frame = stack_frame != 0;
                     state.fault = rc; // Retain failed RX restoration for explicit recovery.
                 }
                 rc
@@ -546,8 +558,9 @@ extern "C" fn destroy(owner: Addr) {
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
 #[allow(unsafe_code)]
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
-    let (_, ctx) = local().active.get();
+    let (site, ctx) = local().active.get();
     let Some(c) = ctx.as_ref() else { return 0 };
+    let stack_frame = site.is_some_and(|s| s.state.get().stack_frame);
     return_if!(frames.is_null() || c.ip == 0, 0);
     let cap = cap.min(127);
     let frames = core::slice::from_raw_parts_mut(frames, cap);
@@ -590,7 +603,7 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
         return_if!(n == cap || !valid || !read(fp, &mut record), n as i32);
         // Under IH_STACK_FRAME, resolving the stub already recovers the caller PC;
         // step past the trampoline's 16-byte FP record so the caller is not emitted twice.
-        if resolved_stub && record[1] == pc {
+        if stack_frame && resolved_stub && record[1] == pc {
             fp = if record[0] > fp { record[0] } else { 0 };
             let valid = fp >= c.sp && fp.is_multiple_of(16);
             return_if!(!valid || !read(fp, &mut record), n as i32);
