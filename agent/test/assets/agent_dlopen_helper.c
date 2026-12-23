@@ -38,6 +38,19 @@ int main(int argc, char **argv)
 	target_fn_t fn = NULL;
 	char step = 0;
 	while (read(STDIN_FILENO, &step, 1) == 1 && step != 'q') {
+		if (step == 'f') {
+			pid_t child = fork();
+			if (child < 0)
+				return 70;
+			if (child)
+				return 0;
+			alarm(10);
+			if (getpgid(0) < 0)
+				return 68;
+			puts("done");
+			fflush(stdout);
+			continue;
+		}
 		if (step == 'u') {
 			const char *used = getenv("BPFTIME_USED");
 			puts(used ? used : "unset");

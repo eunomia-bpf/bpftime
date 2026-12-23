@@ -95,10 +95,12 @@ impl Counter {
 
     fn hits(self) -> u64 {
         let zero = 0u32;
-        let value =
-            unsafe { bpftime_map_lookup_elem(self.0, (&raw const zero).cast()).cast::<u64>() };
-        assert!(!value.is_null());
-        unsafe { value.read_volatile() }
+        let mut value = 0u64;
+        let rc = unsafe {
+            map_lookup_copy(self.0, (&raw const zero).cast(), (&raw mut value).cast(), 8)
+        };
+        assert_eq!(rc, 0);
+        value
     }
 }
 
@@ -209,6 +211,44 @@ fn truncated_segment_has_no_listener() {
         std::io::ErrorKind::ConnectionRefused
     );
     child.finish();
+}
+
+#[test]
+fn forked_probes() {
+    let pid = process::id() as i32;
+    let name = format!("bpftime-fork-{pid}");
+    env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
+    let path = Path::new("/dev/shm").join(name);
+    for (ipc, active) in [("0", true), ("1", false)] {
+        let _session = Session;
+        assert_eq!(unsafe { open_server_shm(pid) }, Ok(true));
+        A.attach("libc.so.6", c"getpgid");
+        B.target();
+        let mut child = Helper::start(preloaded(HELPER).env(IPC, ipc), TARGET);
+        assert_eq!((A.hits(), B.hits()), (1, 0));
+        child.step(b'f');
+        // Keep the child's input open across the original parent's exit.
+        let input = child.0.stdin.take();
+        assert!(child.0.wait().unwrap().success());
+        child.0.stdin = input;
+        unsafe { leave_shm(pid, true) };
+        let clients = unsafe { pid_slots(false) }.unwrap();
+        let peers = || {
+            clients
+                .iter()
+                .filter(|s| s.load(std::sync::atomic::Ordering::Acquire) > 0)
+                .count()
+        };
+        assert_eq!(peers(), usize::from(active));
+        assert_eq!(path.exists(), active);
+        assert_eq!(A.hits(), if active { 2 } else { 1 });
+        child.step(b'n');
+        assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
+        child.send(b'q');
+        assert!(child.1.fill_buf().unwrap().is_empty());
+        assert_eq!(peers(), 0);
+        assert!(!path.exists());
+    }
 }
 
 #[test]
