@@ -46,16 +46,18 @@ impl MapPlan {
     }
     #[inline(always)]
     pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: &mut i32) -> Data {
-        let mut key = u32::MAX;
-        if !k.is_null() {
-            atomic_load_bytes(k, (&raw mut key).cast(), 4);
-        }
+        let read = |p: Key| {
+            let mut n = u32::MAX;
+            if !p.is_null() {
+                atomic_load_bytes(p, (&raw mut n).cast(), 4);
+            }
+            n
+        };
+        let key = read(k);
         let kind = self.array_kind;
-        if kind == 0 {
-            return self.slot(data, key, 0).unwrap_or(null_mut());
-        }
+        return_if!(kind == 0, self.slot(data, key, 0).unwrap_or(null_mut()));
+        let mut ignored = 0;
         if kind == 1 {
-            let mut ignored = 0;
             let (cpu, err) = match cpu {
                 -1 => (0, &mut ignored),
                 i32::MIN => (my_sched_getcpu(), err),
@@ -67,17 +69,14 @@ impl MapPlan {
                 .unwrap_or_else(|rc| fail(err, rc));
         }
         // Map-of-maps uses unsigned keys and leaves err untouched on failure.
-        let mut ignored = 0;
         let err = if kind == 4 { &mut ignored } else { err };
         let slot = some_or_return!(self.fd_slot(data, key), fail(err, -EINVAL));
         return_if!(kind == 2, slot.cast());
         let entry = if slot.is_aligned() {
-            load32(slot.cast()) as i32
+            load32(slot.cast())
         } else {
-            let mut v = 0i32;
-            atomic_load_bytes(slot.cast(), (&raw mut v).cast(), 4);
-            v
-        };
+            read(slot.cast())
+        } as i32;
         let fd = match entry {
             id if kind == 4 => {
                 return_if!(cpu != -1 || id == 0, id as isize as Data);
@@ -151,12 +150,8 @@ pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64
     // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
     // slots are still visited.
     let index = read_key(key);
-    let next = if index >= max_entries {
-        0
-    } else {
-        return_if!(index + 1 == max_entries, -ENOENT);
-        index + 1
-    };
+    let next = if index >= max_entries { 0 } else { index + 1 };
+    return_if!(next != 0 && next == max_entries, -ENOENT);
     next_key.cast::<u32>().write_unaligned(next);
     0
 }

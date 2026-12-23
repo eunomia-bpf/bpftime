@@ -8,7 +8,7 @@
 //! buffer. This `no_std` port of `kernel/bpf/lpm_trie.c` has `2 * max_entries`
 //! fixed nodes linked by `u32` indices; intermediate nodes have two children.
 //!
-//! Concurrency model, identical to the previous C++ implementation:
+//! Concurrency follows the previous C++ implementation.
 //! - Lookups take no lock. A writer publishes a built node, or unlinks one,
 //!   with a single release store, so readers always walk a well-formed tree.
 //! - Freed nodes use a FIFO ring and recycle in order. A lookup snapshots the
@@ -21,9 +21,10 @@
 //! and indices keep every path panic-free.
 use super::{copy_bytes, Data, Key};
 use crate::sys::{
-    align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, View, EBUSY,
-    EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
+    align_up, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, View, EBUSY, EEXIST,
+    EINVAL, ENOENT, ENOMEM, ENOSPC,
 };
+use core::cell::Cell;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 const MAX_DATA: usize = 256;
 const NIL: u32 = u32::MAX;
@@ -43,8 +44,8 @@ struct NodeHdr {
 }
 #[forbid(unsafe_code)]
 impl NodeHdr {
-    fn child(&self, bit: usize) -> &AtomicU32 {
-        &self.child[bit & 1]
+    fn intermediate(&self) -> bool {
+        self.flags.load(Acquire) & FLAG_IM != 0
     }
 }
 
@@ -54,16 +55,19 @@ struct Path<'a> {
     slot: &'a AtomicU32,
     node: Option<Node<'a>>,
     matched: usize,
+    exact: bool,
     parent: Option<(&'a AtomicU32, u32, &'a NodeHdr)>,
 }
 
 /// Control block at offset 0. Geometry is immutable after initialization;
-/// the counters are atomic for lock-free readers.
+/// only writers touch the fresh cursor and FIFO slots. The ring positions
+/// remain atomic because readers use them to detect reuse.
 #[repr(C)]
+#[derive(Default)]
 pub(crate) struct Header {
-    magic: AtomicU32,
+    magic: u32,
     root: AtomicU32,
-    fresh: AtomicU32, // Fresh nodes first, then freed nodes via the ring.
+    fresh: Cell<u32>,
     n_entries: AtomicU64,
     ring_head: AtomicU64,
     ring_tail: AtomicU64,
@@ -93,28 +97,25 @@ impl Header {
         let stride = align_up(val_off + value_size as usize, 8)?;
         let ring_off = nodes_off.checked_add((pool_size as usize).checked_mul(stride)?)?;
         let total = ring_off.checked_add((pool_size as usize).checked_mul(4)?)?;
-        let max_prefixlen = data_size * 8;
         let h = Self {
-            magic: AtomicU32::new(MAGIC),
-            root: AtomicU32::new(NIL),
-            fresh: AtomicU32::new(0),
-            n_entries: AtomicU64::new(0),
-            ring_head: AtomicU64::new(0),
-            ring_tail: AtomicU64::new(0),
+            magic: MAGIC,
+            root: NIL.into(),
             value_size,
             max_entries,
             data_size,
-            max_prefixlen,
+            max_prefixlen: data_size * 8,
             pool_size,
             nodes_off,
             val_off,
             stride,
             ring_off,
+            ..Self::default()
         };
         Some((h, total))
     }
 }
 #[forbid(unsafe_code)]
+#[inline(always)]
 fn bit(data: &[u8], index: usize) -> usize {
     data.get(index / 8)
         .map_or(0, |b| ((b >> (7 - index % 8)) & 1) as usize)
@@ -126,10 +127,9 @@ impl Header {
         atomic_load_bytes(key, (&raw mut n).cast(), 4);
         (n <= self.max_prefixlen).then_some(n)
     }
-    // Snapshot once so a changing caller cannot steer search and insertion
-    // down different branches. Only the private buffer is borrowed.
-    #[inline]
-    unsafe fn key_data<'a>(&self, key: Key, buf: &'a mut [u8; MAX_DATA]) -> Option<&'a [u8]> {
+    // Snapshot live keys once, so search and publication use the same bits.
+    #[inline(always)]
+    unsafe fn key_data<'a>(&self, key: Key, buf: &'a mut [u8]) -> Option<&'a [u8]> {
         let data = buf.get_mut(..self.data_size as usize)?;
         atomic_load_bytes(key.add(4), data.as_mut_ptr(), data.len());
         Some(data)
@@ -137,7 +137,7 @@ impl Header {
     /// # Safety
     /// A non-null base must cover the entire mapped trie for `'a`.
     pub(crate) unsafe fn at<'a>(base: Data) -> Option<View<'a, Self>> {
-        View::<Self>::new(base).filter(|h| h.magic.load(Relaxed) == MAGIC)
+        View::<Self>::new(base).filter(|h| h.magic == MAGIC)
     }
 }
 impl View<'_, Header> {
@@ -150,7 +150,7 @@ impl View<'_, Header> {
             Some((idx, self.slice(off, 1).first()?, data))
         }
     }
-    fn ring_slot(&self, position: u64) -> Option<&AtomicU32> {
+    fn ring_slot(&self, position: u64) -> Option<&Cell<u32>> {
         // SAFETY: layout reserves one aligned FIFO entry per pool node.
         let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize) };
         ring.get(position.checked_rem(self.pool_size as u64)? as usize)
@@ -172,23 +172,20 @@ impl View<'_, Header> {
     fn node_offset(&self, idx: u32) -> usize {
         self.nodes_off + idx as usize * self.stride
     }
-    fn data(&self, idx: u32) -> Data {
-        self.offset(self.node_offset(idx) + NODE_HDR_SIZE)
-    }
     fn value(&self, idx: u32) -> Data {
         self.offset(self.node_offset(idx) + self.val_off)
     }
     /// Fresh nodes first, then the FIFO ring. Under the writer lock, one
     /// counter moves per step; a dead writer leaks at most its handed node.
     fn alloc(&self) -> Option<u32> {
-        let fresh = self.fresh.load(Relaxed);
+        let fresh = self.fresh.get();
         if fresh < self.pool_size {
-            self.fresh.store(fresh + 1, Relaxed);
+            self.fresh.set(fresh + 1);
             return Some(fresh);
         }
         let head = self.ring_head.load(Relaxed);
         return_if!(head == self.ring_tail.load(Relaxed), None);
-        let idx = self.ring_slot(head)?.load(Relaxed);
+        let idx = self.ring_slot(head)?.get();
         self.ring_head.store(head + 1, Relaxed);
         // Move head before rewriting; readers checking it discard this walk.
         fence(Release);
@@ -198,18 +195,9 @@ impl View<'_, Header> {
     fn free(&self, idx: u32) {
         let tail = self.ring_tail.load(Relaxed);
         if let Some(slot) = self.ring_slot(tail) {
-            slot.store(idx, Relaxed);
+            slot.set(idx);
             self.ring_tail.store(tail + 1, Release);
         }
-    }
-    fn new_node(&self, prefix: u32, flags: u32) -> Option<(u32, &NodeHdr)> {
-        let (idx, n, _) = self.node(self.alloc()?)?;
-        for child in &n.child {
-            child.store(NIL, Relaxed);
-        }
-        n.prefixlen.store(prefix, Relaxed);
-        n.flags.store(flags, Relaxed);
-        Some((idx, n))
     }
     // Both lock-free walks must finish reading (including any key copy)
     // before checking whether a node was recycled during the walk.
@@ -232,48 +220,47 @@ impl View<'_, Header> {
 
     // Writers hold the trie lock and supply a checked prefix.
     fn search(&self, key: &[u8], prefix: u32) -> Path<'_> {
-        let mut slot = &self.root;
-        let mut parent = None;
-        let mut node = self.node(slot.load(Relaxed));
-        let mut matched = 0;
-        while let Some((idx, n, data)) = node {
+        let mut path = Path {
+            slot: &self.root,
+            parent: None,
+            node: None,
+            matched: 0,
+            exact: false,
+        };
+        while let Some(node @ (idx, n, data)) = self.node(path.slot.load(Relaxed)) {
             let plen = n.prefixlen.load(Relaxed);
-            matched = prefix_match(data, key, plen.min(prefix));
+            let matched = prefix_match(data, key, plen.min(prefix));
             if matched != plen as usize || plen == prefix {
+                path.matched = matched;
+                path.exact = matched == plen as usize;
+                path.node = Some(node);
                 break;
             }
-            parent = Some((slot, idx, n));
-            slot = n.child(bit(key, matched));
-            node = self.node(slot.load(Relaxed));
+            path.parent = Some((path.slot, idx, n));
+            path.slot = &n.child[bit(key, matched)];
         }
-        Path {
-            slot,
-            node,
-            matched,
-            parent,
-        }
+        path
     }
 }
 impl View<'_, Header> {
     pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: &mut i32) -> Data {
-        let mut buf;
-        let mut ipv4 = [0; 4];
-        let key = if self.data_size == 4 {
-            atomic_load_bytes(key.add(4), ipv4.as_mut_ptr(), 4);
-            &ipv4[..]
+        let mut wide;
+        let buf: &mut [u8] = if self.data_size == 4 {
+            &mut [0; 4]
         } else {
-            buf = [0; MAX_DATA];
-            some_or_return!(self.key_data(key, &mut buf), fail(err_out, -EINVAL))
+            wide = [0; MAX_DATA];
+            &mut wide
         };
+        let key = some_or_return!(self.key_data(key, buf), fail(err_out, -EINVAL));
         let result = self.walk(|(idx, n, data), found| {
             let plen = n.prefixlen.load(Acquire);
             let matched = prefix_match(data, key, plen.min(key_prefix));
             return_if!(matched < plen as usize, NIL);
-            if n.flags.load(Acquire) & FLAG_IM == 0 {
+            if !n.intermediate() {
                 *found = idx;
             }
             return_if!(matched >= key_prefix as usize, NIL);
-            n.child(bit(key, matched)).load(Acquire)
+            n.child[bit(key, matched)].load(Acquire)
         });
         if result == Err(-EBUSY) {
             crate::shm::lock::skipped();
@@ -283,7 +270,7 @@ impl View<'_, Header> {
 
     pub(crate) unsafe fn first_key(&self, out: Data) -> i32 {
         self.walk(|(idx, n, data), found| {
-            if n.flags.load(Acquire) & FLAG_IM != 0 {
+            if n.intermediate() {
                 let left = n.child[0].load(Acquire);
                 return_if!(left != NIL, left);
                 return n.child[1].load(Acquire);
@@ -304,49 +291,56 @@ impl View<'_, Header> {
         let mut buf = [0; MAX_DATA];
         let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
         let path = self.search(key, key_prefix);
-        let matched = path.matched;
-        let full = || self.n_entries.load(Relaxed) >= self.max_entries as u64;
         let store = |idx| copy_bytes(self.value(idx), value, self.value_size as usize);
-        let exact = |(_, n, _): &Node<'_>| n.prefixlen.load(Relaxed) as usize == matched;
-        if let Some((idx, n, _)) = path.node.filter(exact) {
-            let is_im = n.flags.load(Relaxed) & FLAG_IM != 0;
-            return_if!(flags == BPF_NOEXIST && !is_im, -EEXIST);
-            return_if!(flags == BPF_EXIST && is_im, -ENOENT);
-            return_if!(is_im && full(), -ENOSPC);
+        let exact = path.node.filter(|_| path.exact);
+        if let Some((idx, _, _)) = exact.filter(|(_, n, _)| !n.intermediate()) {
+            return_if!(flags == BPF_NOEXIST, -EEXIST);
             store(idx);
-            if is_im {
-                self.n_entries.fetch_add(1, Relaxed);
-                n.flags.store(0, Release); // Publish the real node.
-            }
             return 0;
         }
         return_if!(flags == BPF_EXIST, -ENOENT);
-        return_if!(full(), -ENOSPC);
-        let copy_key = |idx| atomic_store_bytes(self.data(idx), key.as_ptr(), key.len());
-        let (leaf, node) = some_or_return!(self.new_node(key_prefix, 0), -ENOMEM);
-        copy_key(leaf);
-        store(leaf);
-        let mut top = leaf;
-        if let Some((idx, _, _)) = path.node {
-            if matched == key_prefix as usize {
-                // The new prefix covers idx. Read the next bit under the writer lock.
-                let byte = atom8(self.data(idx).add(matched / 8)).load(Relaxed);
-                node.child((byte >> (7 - matched % 8)) as usize)
-                    .store(idx, Relaxed);
-            } else {
-                let Some((branch, split)) = self.new_node(matched as u32, FLAG_IM) else {
-                    self.free(leaf);
-                    return -ENOMEM;
-                };
-                top = branch;
-                copy_key(top);
-                let side = bit(key, matched);
-                split.child(side).store(leaf, Relaxed);
-                split.child(side ^ 1).store(idx, Relaxed);
+        let count = self.n_entries.load(Relaxed);
+        return_if!(count >= self.max_entries as u64, -ENOSPC);
+
+        // Initialize both links once, before publishing the node.
+        let build = |prefix, flags, children: [u32; 2]| {
+            let (idx, n, data) = self.node(self.alloc()?)?;
+            for (link, child) in n.child.iter().zip(children) {
+                link.store(child, Relaxed);
             }
-        }
-        self.n_entries.fetch_add(1, Relaxed);
-        path.slot.store(top, Release); // One release publishes the subtree.
+            n.prefixlen.store(prefix, Relaxed);
+            n.flags.store(flags, Relaxed);
+            atomic_store_bytes(data.as_ptr().cast_mut().cast(), key.as_ptr(), key.len());
+            Some(idx)
+        };
+        let (link, top) = if let Some((idx, n, _)) = exact {
+            store(idx);
+            (&n.flags, 0) // Promote an intermediate node in place.
+        } else {
+            let mut children = [NIL; 2];
+            let at = path.matched;
+            if let Some((idx, _, data)) = path.node.filter(|_| at == key_prefix as usize) {
+                // The new prefix covers the old node.
+                let byte = some_or_return!(data.get(at / 8), -EINVAL).load(Relaxed);
+                children[((byte >> (7 - at % 8)) & 1) as usize] = idx;
+            }
+            let leaf = some_or_return!(build(key_prefix, 0, children), -ENOMEM);
+            store(leaf);
+            let mut top = leaf;
+            if let Some((idx, _, _)) = path.node.filter(|_| at < key_prefix as usize) {
+                let mut links = [idx; 2];
+                links[bit(key, at)] = leaf;
+                top = some_or_return!(build(at as u32, FLAG_IM, links), {
+                    self.free(leaf);
+                    -ENOMEM
+                });
+            }
+            (path.slot, top)
+        };
+        // The caller serializes writers. Count before publishing so an
+        // interrupted insertion can only overcount, never exceed capacity.
+        self.n_entries.store(count + 1, Relaxed);
+        link.store(top, Release);
         0
     }
 
@@ -355,39 +349,36 @@ impl View<'_, Header> {
         let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
         let mut buf = [0; MAX_DATA];
         let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
-        self.unlink(self.search(key, key_prefix), key_prefix)
+        self.unlink(self.search(key, key_prefix))
     }
     #[forbid(unsafe_code)]
-    fn unlink(&self, path: Path<'_>, key_prefix: u32) -> i64 {
+    fn unlink(&self, path: Path<'_>) -> i64 {
         let (idx, n, _) = some_or_return!(path.node, -ENOENT);
-        return_if!(
-            n.prefixlen.load(Relaxed) != key_prefix
-                || path.matched != key_prefix as usize
-                || n.flags.load(Relaxed) & FLAG_IM != 0,
-            -ENOENT
-        );
+        return_if!(!path.exact || n.intermediate(), -ENOENT);
         let [left, right] = n.child.each_ref().map(|c| c.load(Relaxed));
-        if left != NIL && right != NIL {
-            // Two children: keep the node intermediate and remove its value.
-            n.flags.store(FLAG_IM, Release);
-            self.n_entries.fetch_sub(1, Relaxed);
-            return 0;
-        }
+        let branching = left != NIL && right != NIL;
         let child = left.min(right); // NIL sorts last.
         let parent = path
             .parent
-            .filter(|&(_, _, n)| child == NIL && n.flags.load(Relaxed) & FLAG_IM != 0);
-        if let Some((link, _, node)) = parent {
-            let sibling = usize::from(node.child[0].load(Relaxed) == idx);
-            link.store(node.child(sibling).load(Relaxed), Release);
+            .filter(|(_, _, n)| child == NIL && n.intermediate());
+        if branching {
+            // Keep the branching prefix, dropping only its value.
+            n.flags.store(FLAG_IM, Release);
+        } else if let Some((link, _, parent)) = parent {
+            let sibling = usize::from(parent.child[0].load(Relaxed) == idx);
+            link.store(parent.child[sibling].load(Relaxed), Release);
         } else {
             path.slot.store(child, Release);
         }
-        self.n_entries.fetch_sub(1, Relaxed);
+        // Restore capacity before a dying writer can publish either node for reuse.
+        let count = self.n_entries.load(Relaxed);
+        self.n_entries.store(count - 1, Release);
         if let Some((_, p, _)) = parent {
             self.free(p);
         }
-        self.free(idx);
+        if !branching {
+            self.free(idx);
+        }
         0
     }
 }
