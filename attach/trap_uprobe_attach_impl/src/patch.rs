@@ -29,85 +29,60 @@ struct Page {
 
 // Return the original permissions and the number of contiguous readable
 // bytes from addr. Adjacent mappings can have different write/execute bits.
+#[forbid(unsafe_code)]
 fn mapping(addr: usize) -> Option<(i32, usize)> {
-    unsafe {
-        let maps = os::fopen(c"/proc/self/maps".as_ptr(), c"re".as_ptr());
-        if maps.is_null() {
-            return None;
-        }
-        let result = read_mapping(addr, maps);
-        os::fclose(maps);
-        result
-    }
+    use bpftime_attach_common::linux::{read, with_file};
+    with_file(c"/proc/self/maps", 0, |fd| {
+        read_mapping(addr, |buf| read(fd, buf))
+    })?
 }
 
-unsafe fn read_mapping(addr: usize, maps: Ptr) -> Option<(i32, usize)> {
-    let mut line = [0; 512];
+#[forbid(unsafe_code)]
+fn read_mapping(addr: usize, fill: impl FnMut(&mut [u8]) -> usize) -> Option<(i32, usize)> {
     let mut prot = None;
-    let mut end = addr;
-    let mut at_line_start = true;
-    while !os::fgets(line.as_mut_ptr(), 512, maps).is_null() {
-        // A long pathname may span multiple reads and resemble a mapping header.
-        let parse = at_line_start;
-        at_line_start = core::ffi::CStr::from_ptr(line.as_ptr())
-            .to_bytes()
-            .contains(&b'\n');
-        if !parse {
-            continue;
-        }
-        let (mut lo, mut hi) = (0usize, 0usize);
-        let mut flags = [0u8; 5];
-        let format = c"%lx-%lx %4s".as_ptr();
-        let fields = os::sscanf(line.as_ptr(), format, &mut lo, &mut hi, flags.as_mut_ptr());
-        if fields != 3 || hi <= addr {
-            continue;
+    let mut end = addr as u64;
+    bpftime_attach_common::headers::<512>(fill, |lo, hi, [r, w, x, _], _| {
+        if hi <= end {
+            return false;
         }
         if lo > end {
-            break;
+            return true;
         }
         prot.get_or_insert_with(|| {
-            (i32::from(flags[0] == b'r') * PROT_READ)
-                | (i32::from(flags[1] == b'w') * PROT_WRITE)
-                | (i32::from(flags[2] == b'x') * PROT_EXEC)
+            (i32::from(r == b'r') * PROT_READ)
+                | (i32::from(w == b'w') * PROT_WRITE)
+                | (i32::from(x == b'x') * PROT_EXEC)
         });
-        if flags[0] != b'r' {
-            break;
+        if r != b'r' {
+            return true;
         }
         end = hi;
-    }
-    prot.map(|prot| (prot, end - addr))
+        false
+    });
+    prot.map(|prot| (prot, end as usize - addr))
 }
 
 #[test]
 fn mapping_ignores_pathname_continuations() {
-    extern "C" {
-        fn fmemopen(buf: Ptr, size: usize, mode: Str) -> Ptr;
-    }
-
+    use std::io::Read;
     let mut input = [b'x'; 1024];
     let header = b"0800-1000 r-xp 00000000 00:00 0 /";
     input[..header.len()].copy_from_slice(header);
-    let tail = b"1000-2000 r-xp\n1000-2000 ---p\n";
-    input[511..511 + tail.len()].copy_from_slice(tail);
-    unsafe {
-        let maps = fmemopen(input.as_mut_ptr().cast(), 511 + tail.len(), c"r".as_ptr());
-        assert!(!maps.is_null());
-        let result = read_mapping(0x1000, maps);
-        os::fclose(maps);
-        assert_eq!(result, Some((0, 0)));
-    }
+    let tail = b"1000-2000 r-xp 0 00:00 0\n1000-2000 ---p 0 00:00 0\n";
+    input[512..512 + tail.len()].copy_from_slice(tail);
+    let mut bytes = &input[..];
+    assert_eq!(
+        read_mapping(0x1000, |buf| bytes.read(buf).unwrap()),
+        Some((0, 0))
+    );
 }
 
 fn page_size() -> Result<usize, i32> {
-    let size = unsafe { os::getpagesize() };
+    let size = os::getpagesize();
     (size >= 4).then_some(size as usize).ok_or(-os::EIO)
 }
 
 impl Page {
-    fn capture(base: usize, size: usize) -> Result<Self, i32> {
-        let (prot, _) = mapping(base).ok_or(-os::EIO)?;
-        Ok(Page { base, size, prot })
-    }
     fn set(&self, extra: i32) -> Result<(), i32> {
         let rc = unsafe { mprotect(self.base as Ptr, self.size, self.prot | extra) };
         (rc == 0).then_some(()).ok_or(-os::EIO)
@@ -148,13 +123,15 @@ pub struct Code {
 }
 
 impl Code {
-    pub unsafe fn new(addr: usize) -> Result<Self, i32> {
+    #[forbid(unsafe_code)]
+    pub fn new(addr: usize, insn: Instruction, prot: i32) -> Result<Self, i32> {
         let size = page_size()?;
         let base = addr & !(size - 1);
-        let mut pages = [Page::capture(base, size)?, Page::default()];
-        let insn = decode(addr).ok_or(-os::EOPNOTSUPP)?;
+        let mut pages = [Page { base, size, prot }, Page::default()];
         if !cfg!(target_arch = "x86_64") && addr - base + insn.len > size {
-            pages[1] = Page::capture(base + size, size)?;
+            let base = base.checked_add(size).ok_or(-os::EIO)?;
+            let (prot, _) = mapping(base).ok_or(-os::EIO)?;
+            pages[1] = Page { base, size, prot };
         }
         let slot = if insn.emulate { 0 } else { slot(Some(insn))? };
         Ok(Self {
@@ -204,30 +181,31 @@ impl Code {
     }
 }
 
-// Fetch only the bytes required by the instruction, including at a page end.
-pub unsafe fn decode(addr: usize) -> Option<Instruction> {
-    let (_, limit) = mapping(addr)?;
+// Keep the permissions from the same scan that bounds the fetch. A split
+// instruction can span distinct mappings, so read each byte independently.
+pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
+    let (prot, limit) = mapping(addr).ok_or(-os::EIO)?;
+    let byte = |i: usize| (addr != 0 && i < limit).then(|| ((addr + i) as *const u8).read());
     #[cfg(target_arch = "x86_64")]
-    return arch::decode(|offset| (offset < limit).then(|| (addr as *const u8).add(offset).read()));
+    let insn = arch::decode(byte);
+    #[cfg(not(target_arch = "x86_64"))]
+    let insn = instruction(addr, byte);
+    Ok((insn.ok_or(-os::EOPNOTSUPP)?, prot))
+}
 
-    #[cfg(target_arch = "aarch64")]
-    if addr & 3 != 0 {
+#[cfg(not(target_arch = "x86_64"))]
+#[forbid(unsafe_code)]
+fn instruction(addr: usize, byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
+    let alignment = if cfg!(target_arch = "aarch64") { 4 } else { 2 };
+    if !addr.is_multiple_of(alignment) {
         return None;
     }
+    let lo = [byte(0)?, byte(1)?];
     #[cfg(target_arch = "riscv64")]
-    {
-        if addr & 1 != 0 || limit < 2 {
-            return None;
-        }
-        let half = (addr as *const u16).read() as u32;
-        if half & 3 != 3 {
-            return arch::decode(half);
-        }
+    if lo[0] & 3 != 3 {
+        return arch::decode(u16::from_ne_bytes(lo).into());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    (limit >= 4)
-        .then(|| (addr as *const u32).read_unaligned())
-        .and_then(arch::decode)
+    arch::decode(u32::from_ne_bytes([lo[0], lo[1], byte(2)?, byte(3)?]))
 }
 #[cfg(target_arch = "x86_64")]
 fn flush(_: usize, _: usize) {}
@@ -279,9 +257,8 @@ fn decode_at_unreadable_boundary() {
         assert_eq!(mprotect(end, size, 0), 0);
         // Each suffix needs more bytes on x86. On RISC-V, 0x83 starts a 32-bit instruction.
         end.sub(3).cast::<[u8; 3]>().write([0x48, 0x83, 0x48]);
-        assert!(decode(end as usize).is_none());
-        for k in 1..=3 {
-            assert!(decode(end as usize - k).is_none());
+        for k in 0..=3 {
+            assert!(decode(end as usize - k).is_err());
         }
 
         // The second page is now readable but belongs to a different mapping.

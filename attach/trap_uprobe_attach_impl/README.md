@@ -44,7 +44,7 @@ a subset of entry instructions and leave the platform defaults unchanged.
   are returned once no callback or pending return probe needs them. Only
   small, trivially initialized fields use initial-exec TLS; no dynamic TLS
   resolution, TLS destructor registration, allocation or locking is needed
-  on first access. `prepare_thread()` remains optional. Late loading requires
+  on first access. Late loading requires
   the loader to have enough static TLS space for these small fields; otherwise
   `dlopen` fails before any breakpoint is installed.
 - Runtime-managed BPF links call `prepare_for_signal_execution()` before

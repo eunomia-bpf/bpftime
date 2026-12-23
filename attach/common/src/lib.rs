@@ -15,36 +15,7 @@ pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];
 type Id = [u64; 3];
 
-// Compact only a partial line, so the complete fixed-width maps header
-// always fits in the first chunk, even after a short read.
-#[inline(never)]
-pub fn lines<const N: usize>(
-    mut fill: impl FnMut(&mut [u8]) -> usize,
-    mut visit: impl FnMut(&mut [u8]) -> bool,
-) {
-    let mut buf = [0; N];
-    let mut used = 0;
-    while let Some(rest) = buf.get_mut(used..) {
-        let n = fill(rest);
-        if n == 0 || n > rest.len() {
-            break;
-        }
-        let end = used + n;
-        let mut start = 0;
-        for i in used..end {
-            if buf.get(i) == Some(&b'\n') || (start == 0 && i + 1 == N) {
-                if buf.get_mut(start..=i).is_some_and(&mut visit) {
-                    return;
-                }
-                start = i + 1;
-            }
-        }
-        used = end - start;
-        if start < end && end <= N && start != 0 {
-            buf.copy_within(start..end, 0);
-        }
-    }
-}
+pub use vma::headers::{headers, lines};
 
 pub fn read_maps<const N: usize>(visit: impl FnMut(&mut [u8]) -> bool) {
     linux::with_file(c"/proc/self/maps", 0, |fd| {
