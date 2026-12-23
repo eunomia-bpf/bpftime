@@ -721,7 +721,7 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
         1 => 2,
         _ => 3,
     };
-    let (n, epoch) = segment::with_mapped((0, 0), |_, h| (h.count, h.epoch.load(Acquire)));
+    let (n, epoch) = segment::with_mapped((0, 0), |h| (h.count, h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
     let changed = epoch != c.epoch.get();
     return_if!(late && changed, 0);
