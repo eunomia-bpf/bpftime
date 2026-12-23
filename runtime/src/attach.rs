@@ -63,6 +63,9 @@ impl Dispatch {
         let _lease = Execution::enter(&self.active, &mut frame);
         f()
     }
+    pub fn visit(&self, call: impl FnMut(i32, Run, Ptr)) {
+        self.with_lease(|| self.each(call))
+    }
     // Copy the successor before calling out. Native address removal may
     // clear the entire list from inside the current callback.
     #[inline(always)]
