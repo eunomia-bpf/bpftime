@@ -29,19 +29,7 @@ use bpftime_runtime::{KernelHooks as Hooks, MapAttr as Attr};
 static REGISTER: extern "C" fn() = register;
 
 pub extern "C" fn register() {
-    static HOOKS: Hooks = Hooks {
-        size: maps::size,
-        init: maps::init,
-        drop: maps::destroy,
-        lookup: maps::lookup,
-        update: maps::update,
-        delete: maps::delete,
-        next: maps::next,
-        output: perf::output,
-        run,
-        after_fork: maps::after_fork,
-    };
-    bpftime_runtime::install_kernel_hooks(&HOOKS);
+    bpftime_runtime::install_kernel_hooks(&maps::HOOKS);
 }
 
 unsafe extern "C" {
@@ -84,13 +72,17 @@ impl Fd {
         Self::new(bpf_map_get_fd_by_id(id as u32))
     }
     fn info(&self) -> Option<Info> {
+        Self::query(self.0)
+    }
+    // A cached number can have been reassigned to a host descriptor.
+    fn query(fd: i32) -> Option<Info> {
         #[cfg(test)]
-        if let Some(info) = maps::tests::stand_in(self.0) {
+        if let Some(info) = maps::tests::stand_in(fd) {
             return Some(info);
         }
         let mut info = Info::default();
         let mut len = size_of::<Info>() as u32;
-        (unsafe { bpf_obj_get_info_by_fd(self.0, &mut info, &mut len) } == 0).then_some(info)
+        (unsafe { bpf_obj_get_info_by_fd(fd, &mut info, &mut len) } == 0).then_some(info)
     }
     fn take(self) -> i32 {
         core::mem::ManuallyDrop::new(self).0
