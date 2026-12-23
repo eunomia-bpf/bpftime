@@ -126,7 +126,14 @@ fn failed_disarm() {
         check(addr, 1);
     }
     deny(Fault::None);
+    // The failed removal still owns its ID for retry, but the site is disarmed.
+    for kind in [ENTRY, RETURN] {
+        assert_eq!(probes::try_attach(addr, kind, count), -os::EIO);
+    }
     detach(id);
+    let ret = arm(addr, RETURN, count);
+    check(addr, 2);
+    detach(ret);
     restored(addr, RX);
 }
 

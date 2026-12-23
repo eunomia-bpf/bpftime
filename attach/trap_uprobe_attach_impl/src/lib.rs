@@ -53,8 +53,11 @@ fn code_for(pc: usize) -> Option<&'static Code> {
 }
 
 #[allow(unsafe_code)]
-unsafe fn arm(addr: usize, calls: &Dispatch) -> Result<&'static Code, i32> {
-    let mut old = code_for(addr);
+unsafe fn arm(
+    addr: usize,
+    calls: &Dispatch,
+    mut old: Option<&'static Code>,
+) -> Result<&'static Code, i32> {
     old.map(Code::repair).transpose()?;
     if !old.is_some_and(|c| c.armed.get()) {
         let (insn, prot) = unsafe { patch::decode(addr) }?;
@@ -122,12 +125,18 @@ unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty
     if let Err(e) = signal::install() {
         return e;
     }
+    // A failed permission restore can leave only a retryable removal.
+    // Check before Points can share the site, even for the same probe type.
+    let old = code_for(addr as usize);
+    if old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()) {
+        return -os::EIO;
+    }
     let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
         if let Some(kind) = previous {
             let conflict = ty.max(kind) >= OVERRIDE;
             return (if conflict { -os::EEXIST } else { 0 }, false);
         }
-        let rc = unsafe { arm(addr as usize, calls) }.map(|code| *slot = Some(code));
+        let rc = unsafe { arm(addr as usize, calls, old) }.map(|code| *slot = Some(code));
         (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
@@ -140,7 +149,11 @@ extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
         POINTS.detach(id, |slot, _, last| {
             return_if!(!last, 0);
             let code = some_or_return!(*slot, -os::ENOENT);
-            code.write(false).err().unwrap_or(0)
+            if let Err(e) = code.write(false) {
+                return e;
+            }
+            code.calls.store(null_mut(), Release);
+            0
         })
     }
 }
