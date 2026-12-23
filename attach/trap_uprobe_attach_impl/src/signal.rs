@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use bpftime_attach_base::enter;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, Override};
+use bpftime_runtime::{bpftime_callback_state, return_if, some_or_return, Override};
 use core::cell::Cell;
 use os::{sigaction, SigAction, SigInfo, UContext, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
 use state::{Frame, Slot};
@@ -22,9 +23,7 @@ pub(super) fn install(writer: &mut Writer) -> Result<(), i32> {
     }
     let old = disposition()?;
     let handler = on_trap as *const () as usize;
-    if old.sa_sigaction == handler {
-        return Ok(());
-    }
+    return_if!(old.sa_sigaction == handler, Ok(()));
     let mut action = SigAction::default();
     action.sa_sigaction = handler;
     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
@@ -49,21 +48,21 @@ extern "C" fn uninstall() {
 }
 
 unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let Some(old) = PREVIOUS.load(Acquire).as_ref() else {
+    let Some(old) = (unsafe { PREVIOUS.load(Acquire).as_ref() }) else {
         return;
     };
     match old.sa_sigaction {
         os::SIG_IGN => (),
         os::SIG_DFL => {
-            sigaction(sig, old, null_mut());
-            os::raise(sig);
+            unsafe { sigaction(sig, old, null_mut()) };
+            unsafe { os::raise(sig) };
         }
         p if old.sa_flags & SA_SIGINFO != 0 => {
-            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = core::mem::transmute(p);
+            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = unsafe { core::mem::transmute(p) };
             f(sig, info, ctx)
         }
         p => {
-            let f: extern "C" fn(i32) = core::mem::transmute(p);
+            let f: extern "C" fn(i32) = unsafe { core::mem::transmute(p) };
             f(sig)
         }
     }
@@ -83,26 +82,26 @@ core::arch::global_asm!(
 );
 // Keep raw field accesses across the callback, which may reenter TLS.
 unsafe fn invoke(e: &Entry, regs: Ptr, ip: usize) -> i32 {
-    let Some(state) = enter() else {
-        return 0;
-    };
+    let state = some_or_return!(unsafe { enter() }, 0);
     let overriding = e.kind >= OVERRIDE;
-    let addr = &raw mut (*state).ip;
-    let saved = addr.replace(ip);
-    let slot = &raw mut (*state).override_cb;
-    let old = slot.replace(Override {
-        set: overriding.then_some(replace),
-        data: null_mut(),
-    });
+    let addr = unsafe { &raw mut (*state).ip };
+    let saved = unsafe { addr.replace(ip) };
+    let slot = unsafe { &raw mut (*state).override_cb };
+    let old = unsafe {
+        slot.replace(Override {
+            set: overriding.then_some(replace),
+            data: null_mut(),
+        })
+    };
     let Call(run, data, size) = e.callback;
     let mut result = 0;
-    let rc = run(data, regs, size, &mut result);
+    let rc = unsafe { run(data, regs, size, &mut result) };
     if e.kind == REPLACE && rc >= 0 {
         replace(null_mut(), 0, result);
     }
-    slot.write(old);
-    *addr = saved;
-    (*state).depth = 0;
+    unsafe { slot.write(old) };
+    unsafe { *addr = saved };
+    unsafe { (*state).depth = 0 };
     rc
 }
 
@@ -110,7 +109,6 @@ unsafe fn invoke(e: &Entry, regs: Ptr, ip: usize) -> i32 {
 // access it too, so never borrow its contents exclusively.
 type Tls = Cell<Option<&'static Slot>>;
 
-#[forbid(unsafe_code)]
 fn claim(tls: &Tls) -> Option<&'static Slot> {
     tls.get().or_else(|| {
         for slot in &SLOTS.0 {
@@ -124,7 +122,6 @@ fn claim(tls: &Tls) -> Option<&'static Slot> {
         None
     })
 }
-#[forbid(unsafe_code)]
 fn release(tls: &Tls) {
     if let Some(slot) = tls.get().filter(|s| s.idle()) {
         tls.set(None);
@@ -162,20 +159,21 @@ fn return_value() -> Option<u64> {
 }
 
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
-    register_helpers(reg, state, [get_arg, get_ret, retval])
+    unsafe { register_helpers(reg, state, [get_arg, get_ret, retval]) }
 }
 #[export_name = "bpftime_trap_get_func_arg"]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    let value = current().and_then(|s| arch::arg(s.regs.get().as_ref()?, n as u32 as usize));
+    let value =
+        current().and_then(|s| arch::arg(unsafe { s.regs.get().as_ref() }?, n as u32 as usize));
     value.map_or(-os::EINVAL as u64, |v| {
-        (out as *mut u64).write(v);
+        unsafe { (out as *mut u64).write(v) };
         0
     })
 }
 #[export_name = "bpftime_trap_get_func_ret"]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
     return_value().map_or(-os::EOPNOTSUPP as u64, |v| {
-        (out as *mut u64).write(v);
+        unsafe { (out as *mut u64).write(v) };
         0
     })
 }
@@ -184,9 +182,7 @@ extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
 }
 
 unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> Option<u64> {
-    if !s.regs.get().is_null() {
-        return None;
-    }
+    return_if!(!s.regs.get().is_null(), None);
     let returning = ret.is_some();
     let mut regs = arch::snapshot(r, ret.unwrap_or(site.code.addr));
     let regs = &raw mut regs;
@@ -202,7 +198,7 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
         if (returning && e.kind != RETURN) || !s.enter(e) {
             continue;
         }
-        if e.enabled.load(SeqCst) && invoke(e, regs.cast(), site.code.addr) < 0 {
+        if e.enabled.load(SeqCst) && unsafe { invoke(e, regs.cast(), site.code.addr) } < 0 {
             FAILURES.fetch_add(1, Relaxed);
         }
         s.leave(e);
@@ -210,18 +206,17 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
     if watch_return
         && s.push(Frame {
             function: site.code.addr,
-            ret: *arch::ra(r),
+            ret: unsafe { *arch::ra(r) },
             sp: arch::sp(r),
         })
     {
-        *arch::ra(r) = TRAMPOLINE.load(Acquire) as u64;
+        unsafe { *arch::ra(r) = TRAMPOLINE.load(Acquire) as u64 };
     }
     let value = s.replacement.get();
     s.regs.set(null());
     value
 }
 
-#[forbid(unsafe_code)]
 fn resume(code: &Code, r: &mut arch::Gprs) {
     if let Some(slot) = &code.slot {
         arch::set_pc(r, slot.as_ptr() as usize);
@@ -234,19 +229,19 @@ fn resume(code: &Code, r: &mut arch::Gprs) {
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
     let state = bpftime_callback_state();
     if !state.is_null() {
-        (*state).signal_depth = (*state).signal_depth.wrapping_add(1);
+        unsafe { (*state).signal_depth = (*state).signal_depth.wrapping_add(1) };
     }
-    let tls = &*tls!("trap_slot", Tls);
-    let r = &mut (*ctx.cast::<UContext>()).regs;
+    let tls = unsafe { &*tls!("trap_slot", Tls) };
+    let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
     let pc = arch::pc(r);
-    if !info.is_null() && (*info).si_code <= 0 {
-        forward(sig, info, ctx);
+    if !info.is_null() && unsafe { (*info).si_code } <= 0 {
+        unsafe { forward(sig, info, ctx) };
     } else if pc == TRAMPOLINE.load(Acquire) {
         if let Some(slot) = tls.get() {
             if let Some(frame) = slot.pop(arch::sp(r)) {
                 arch::set_pc(r, frame.ret as usize);
                 if let Some(site) = find_site(frame.function) {
-                    run(site, r, slot, Some(frame.ret as usize));
+                    unsafe { run(site, r, slot, Some(frame.ret as usize)) };
                 }
             }
         }
@@ -260,18 +255,19 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         let code = &site.code;
         if code.addr != pc {
             arch::set_pc(r, code.addr + code.insn.len)
-        } else if let Some(value) = claim(tls).and_then(|slot| run(site, r, slot, None)) {
-            let ret = *arch::ra(r);
+        } else if let Some(value) = claim(tls).and_then(|slot| unsafe { run(site, r, slot, None) })
+        {
+            let ret = unsafe { *arch::ra(r) };
             arch::finish(r, value, ret);
         } else {
             resume(code, r);
         }
     } else {
-        forward(sig, info, ctx);
+        unsafe { forward(sig, info, ctx) };
     }
     release(tls);
     if !state.is_null() {
-        (*state).signal_depth = (*state).signal_depth.wrapping_sub(1);
+        unsafe { (*state).signal_depth = (*state).signal_depth.wrapping_sub(1) };
     }
 }
 

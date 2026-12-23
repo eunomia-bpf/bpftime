@@ -13,3 +13,6 @@ bpftime_runtime = { path = "../../runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bpftime_attach_common = { path = "../common", features = ["uprobe"] }
+
+[lints]
+workspace = true

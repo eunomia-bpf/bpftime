@@ -11,3 +11,6 @@ bpftime_runtime = { path = "../../runtime" }
 
 [dev-dependencies]
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
+[lints]
+workspace = true

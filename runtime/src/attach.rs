@@ -11,7 +11,6 @@ pub(crate) struct AttachRegistry {
 
 use crate::sys::{EEXIST, EINVAL, ENOMEM};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-#[forbid(unsafe_code)]
 impl AttachRegistry {
     pub(crate) fn lookup(&self, ty: i32) -> i32 {
         self.types

@@ -8,25 +8,21 @@ use core::{
     sync::atomic::{AtomicU64, Ordering::*},
 };
 const WRITING: u64 = u64::MAX;
-#[forbid(unsafe_code)]
 fn claim(state: &AtomicU64, current: u64) -> bool {
     current != WRITING
         && state
             .compare_exchange(current, WRITING, AcqRel, Acquire)
             .is_ok()
 }
-#[forbid(unsafe_code)]
 fn combine(seed: u64, value: u64) -> u64 {
     seed ^ value
         .wrapping_add(0x9e3779b97f4a7c15)
         .wrapping_add(seed << 6)
         .wrapping_add(seed >> 2)
 }
-#[forbid(unsafe_code)]
 pub(crate) fn hash_frames(count: usize, read: impl Fn(usize) -> u64) -> u64 {
     (0..count).fold(combine(0, count as u64), |seed, i| combine(seed, read(i)))
 }
-#[forbid(unsafe_code)]
 pub(crate) fn fill(m: &StackTraceMap, frames: &[u64], flags: u64) -> i64 {
     let frame = |i| frames.get(i).copied().unwrap_or(0);
     let id = hash_frames(frames.len(), frame)
@@ -51,7 +47,6 @@ pub(crate) fn fill(m: &StackTraceMap, frames: &[u64], flags: u64) -> i64 {
     state.store(n as u64 + 1, Release);
     id as i64
 }
-#[forbid(unsafe_code)]
 pub(crate) fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
     let (state, slot) = some_or_return!(m.slot(key), ptr::null_mut());
     match state.load(Acquire) {
@@ -59,6 +54,7 @@ pub(crate) fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
         _ => slot.as_ptr().cast_mut().cast(),
     }
 }
+#[allow(unsafe_code)]
 pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     let (state, slot) = some_or_return!(m.slot(key), -ENOENT);
     let current = state.load(Acquire);
@@ -68,18 +64,21 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
         // The caller's output may be unaligned and initially uninitialized.
         for (i, v) in slot.iter().enumerate() {
             let word = v.load(Acquire);
-            crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8);
+            unsafe {
+                crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8)
+            };
         }
     }
     state.store(0, Release);
     0
 }
+#[allow(unsafe_code)]
 pub(crate) unsafe fn next_key(m: &StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     return_if!(next.is_null(), -EINVAL);
-    let k = crate::sys::read_key(key.cast());
+    let k = unsafe { crate::sys::read_key(key.cast()) };
     return_if!(!key.is_null() && k >= m.entries(), -ENOENT);
     let start = k.wrapping_add(1); // A null key starts at zero.
     let found = (start..m.entries()).find(|&i| !lookup(m, i).is_null());
-    next.write_unaligned(some_or_return!(found, -ENOENT));
+    unsafe { next.write_unaligned(some_or_return!(found, -ENOENT)) };
     0
 }

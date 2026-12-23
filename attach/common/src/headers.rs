@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
 #[inline(never)]
@@ -27,9 +26,7 @@ pub fn lines<const N: usize>(
             let Some((line, rest)) = tail.split_at_mut_checked(len) else {
                 return;
             };
-            if visit(line) {
-                return;
-            }
+            return_if!(visit(line));
             tail = rest;
             used = 0;
         }
@@ -42,9 +39,7 @@ pub fn lines<const N: usize>(
 
 #[inline]
 pub fn number(s: &[u8], base: u32) -> Option<u64> {
-    if s.is_empty() || !(2..=36).contains(&base) {
-        return None;
-    }
+    return_if!(s.is_empty() || !(2..=36).contains(&base), None);
     s.iter().try_fold(0u64, |v, &b| {
         v.checked_mul(base as u64)?
             .checked_add((b as char).to_digit(base)? as u64)

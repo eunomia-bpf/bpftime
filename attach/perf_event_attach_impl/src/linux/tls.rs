@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::*;
 
 fn is_tcb(bytes: &[u8], base: u64) -> bool {
@@ -30,17 +29,13 @@ pub(super) struct Tls {
 }
 impl Tls {
     pub fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
-        if pid <= 0 || tid <= 0 {
-            return 0;
-        }
+        return_if!(pid <= 0 || tid <= 0, 0);
         let key = |v: &&(i32, i32, u64)| (v.0, v.1) == (pid, tid);
         if let Some(v) = self.cache.iter().find(key) {
             return v.2;
         }
         let now = clock(1);
-        if self.scans.iter().any(|&(p, t)| p == pid && now < t) {
-            return 0;
-        }
+        return_if!(self.scans.iter().any(|&(p, t)| p == pid && now < t), 0);
         self.queue.clear();
         self.tids.clear();
         if let Some(off) = tid_offset() {
@@ -69,9 +64,7 @@ impl Tls {
         };
         let fill = |buf: &mut [u8]| file.read(buf);
         bpftime_attach_common::headers::<8192>(fill, |lo, hi, perms, line| {
-            let Some((addr, len)) = region(lo, hi, perms, line) else {
-                return false;
-            };
+            let (addr, len) = some_or_return!(region(lo, hi, perms, line), false);
             if copy(pid, addr, &mut self.buf[..len]) {
                 for i in (0..len).step_by(16) {
                     let base = addr + i as u64;

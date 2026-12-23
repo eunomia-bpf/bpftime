@@ -2,7 +2,7 @@
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
 use bpftime_attach_base::{enter, register_helpers, release};
 use bpftime_attach_common::{tls, uprobe, Addr, Str};
-use bpftime_runtime::{Ops, Override, Register, Run};
+use bpftime_runtime::{return_if, Ops, Override, Register, Run};
 use core::mem::{replace, size_of_val};
 use core::ptr::{self, null_mut, NonNull};
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering::*};
@@ -23,6 +23,7 @@ use verihook::{
 use verihook::{ih_detach, ih_set_leave};
 
 type ForkFn = extern "C" fn();
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn getenv(name: Str) -> Str;
     safe fn pthread_atfork(prepare: ForkFn, parent: ForkFn, child: ForkFn) -> i32;
@@ -44,17 +45,9 @@ const OPS: Ops = Ops {
 
 /// # Safety
 /// Register once with a live, exclusive attachment context.
+#[allow(unsafe_code)]
 pub unsafe fn register(ctx: Addr) -> i32 {
     OPS.register(ctx, &TYPES, ctx)
-}
-
-// Short-circuit C status returns without evaluating the error path on success.
-macro_rules! return_if {
-    ($condition:expr $(, $value:expr)?) => {
-        if $condition {
-            return $($value)?;
-        }
-    };
 }
 
 const CAPACITY: usize = 1024;
@@ -103,10 +96,10 @@ storage!(Registry {
 // gate before copying state or links. Only a fresh slot can be appended
 // under a pin (publish next last). Reuse requires an exclusive gate.
 // pthread_once publishes fork_error before any control operation.
+#[allow(unsafe_code)]
 unsafe impl Sync for Registry {}
 static REG: Registry = Registry::empty();
 
-#[forbid(unsafe_code)]
 impl Slot {
     fn publish(&self, owner: Addr, site: usize, next: usize, link: Link) {
         self.link.set(Some(link));
@@ -116,7 +109,6 @@ impl Slot {
     }
 }
 
-#[forbid(unsafe_code)]
 impl State {
     // Snapshot next before yielding, so appending at the tail from a
     // callback cannot extend its own turn.
@@ -127,7 +119,6 @@ impl State {
     }
 }
 
-#[forbid(unsafe_code)]
 fn owner_key(owner: Addr) -> Addr {
     NonNull::new(owner).map_or(REG.slots.as_ptr().cast_mut().cast(), NonNull::as_ptr)
 }
@@ -143,7 +134,6 @@ const READERS: usize = RETIRED - 1;
 
 const RETRIES: usize = 128;
 
-#[forbid(unsafe_code)]
 fn retry(mut f: impl FnMut() -> i32) -> i32 {
     for _ in 0..RETRIES {
         let rc = f();
@@ -153,14 +143,12 @@ fn retry(mut f: impl FnMut() -> i32) -> i32 {
     -16
 }
 
-#[forbid(unsafe_code)]
 fn try_control() -> i32 {
     let acquired = CONTROL.compare_exchange(0, 1, Acquire, Relaxed);
     acquired.map_or(-16, |_| 0)
 }
 
 #[cold]
-#[forbid(unsafe_code)]
 fn request_sweep() {
     if CONTROL.swap(SWEEP, AcqRel) == 0 {
         release_control();
@@ -192,7 +180,6 @@ fn control(f: impl FnOnce() -> i32) -> i32 {
     rc
 }
 
-#[forbid(unsafe_code)]
 impl Site {
     fn pin(&self) -> bool {
         let mut attempts = 0;
@@ -251,6 +238,7 @@ impl Site {
     }
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
     return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
     control(|| {
@@ -314,6 +302,7 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
 
 // A retryable detach leaves the owner live until the engine succeeds.
 // Destruction has already revoked it, even when a reader still pins the list.
+#[allow(unsafe_code)]
 fn remove(site: &Site, id: Option<i32>) -> i32 {
     let update = |state: &mut State, pinned: bool| {
         // Snapshot revocations once under CONTROL. A later destroy sets
@@ -386,6 +375,7 @@ fn sweep() -> i32 {
 
 /// # Safety
 /// Caller excludes all executions of affected pages, including pending returns.
+#[allow(unsafe_code)]
 pub unsafe fn reclaim_quiescent() -> i32 {
     control(|| {
         let reclaim = |state: &mut State| {
@@ -408,15 +398,20 @@ struct Local {
     active: Cell<(Option<&'static Site>, *mut Context)>,
     fork_locked: Cell<bool>,
 }
-core::arch::global_asm!(
-    ".pushsection .tbss,\"awT\",%nobits",
-    ".balign 8",
-    ".globl inline_local; .hidden inline_local",
-    ".type inline_local,%tls_object",
-    "inline_local: .zero {}",
-    ".popsection",
-    const size_of::<Local>()
-);
+#[allow(unsafe_code)]
+mod tls_storage {
+    use super::Local;
+    core::arch::global_asm!(
+        ".pushsection .tbss,\"awT\",%nobits",
+        ".balign 8",
+        ".globl inline_local; .hidden inline_local",
+        ".type inline_local,%tls_object",
+        "inline_local: .zero {}",
+        ".popsection",
+        const size_of::<Local>()
+    );
+}
+#[allow(unsafe_code)]
 fn local() -> &'static Local {
     // Zero initializes every field. Local is neither Send nor Sync.
     unsafe { &*tls!("inline_local", Local) }
@@ -449,6 +444,7 @@ extern "C" fn after_fork() {
     release_control();
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
     let c = &mut *data.cast::<Context>();
     c.override_value = value;
@@ -457,7 +453,6 @@ unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
 
 // bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
 #[cfg(target_arch = "x86_64")]
-#[forbid(unsafe_code)]
 fn registers(c: &Context, _: bool) -> [u64; 21] {
     let (g, a) = (&c.gpr, &c.args);
     [
@@ -466,7 +461,6 @@ fn registers(c: &Context, _: bool) -> [u64; 21] {
     ]
 }
 #[cfg(target_arch = "aarch64")]
-#[forbid(unsafe_code)]
 fn registers(c: &Context, leave: bool) -> [u64; 34] {
     let mut r = [0; 34];
     r[0] = if leave { c.retval } else { c.args[0] };
@@ -476,6 +470,7 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
     r
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
     let site = &*site.cast::<Site>();
     return_if!(!site.pin());
@@ -509,7 +504,6 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
     site.unpin();
 }
 
-#[forbid(unsafe_code)]
 extern "C" fn destroy(owner: Addr) {
     let owner = owner_key(owner);
     let (reader, _) = local().active.get();
@@ -540,6 +534,7 @@ extern "C" fn destroy(owner: Addr) {
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
+#[allow(unsafe_code)]
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let (_, ctx) = local().active.get();
     let Some(c) = ctx.as_ref() else { return 0 };
@@ -588,6 +583,7 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     n as i32
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
     const INVALID: u64 = -22i64 as u64;
     let (_, ctx) = local().active.get();
@@ -605,15 +601,18 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u6
     0
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
     register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
 #[cfg(all(test, feature = "native-tests"))]
 #[path = "../tests/live_test.rs"]
+#[allow(unsafe_code)]
 mod live;
 
 #[cfg(all(test, not(feature = "native-tests")))]
+#[allow(unsafe_code)]
 mod tests {
     extern crate std;
     use super::*;

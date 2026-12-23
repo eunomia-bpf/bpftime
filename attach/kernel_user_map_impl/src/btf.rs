@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime::return_if;
 
 extern "C" {
     fn libbpf_get_error(p: Ptr) -> i64;
@@ -19,9 +20,7 @@ extern "C" {
 pub(super) fn transport(callback: u32) -> Option<(Fd, [[u32; 2]; 2])> {
     unsafe {
         let b = btf__new_empty();
-        if b.is_null() || libbpf_get_error(b) != 0 {
-            return None;
-        }
+        return_if!(b.is_null() || libbpf_get_error(b) != 0, None);
         let dynptr = btf__add_ptr(b, btf__add_struct(b, c"bpf_dynptr".as_ptr(), 0));
         let ptr = btf__add_ptr(b, 0);
         let long = btf__add_int(b, c"long".as_ptr(), 8, 1);

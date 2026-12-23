@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
+use bpftime_runtime::some_or_return;
 use std::ptr::null_mut;
 
 pub type Handle = *mut c_void;
@@ -62,9 +64,7 @@ impl Injector {
 pub fn injector(_inprocess: bool) -> Injector {
     unsafe {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if _inprocess {
-            return Injector(frida_injector_new_inprocess());
-        }
+        bpftime_runtime::return_if!(_inprocess, Injector(frida_injector_new_inprocess()));
         Injector(frida_injector_new())
     }
 }
@@ -98,9 +98,7 @@ pub fn call(
         let id = inject(obj, pid, lib, entry, data, null_mut(), &mut err);
         #[cfg(target_os = "linux")]
         _frida_g_bytes_unref(lib);
-        let Some(error) = err.as_ref() else {
-            return Ok(id);
-        };
+        let error = some_or_return!(err.as_ref(), Ok(id));
         let msg = match error.message.is_null() {
             true => "Frida injection failed".into(),
             false => CStr::from_ptr(error.message).to_string_lossy().into_owned(),

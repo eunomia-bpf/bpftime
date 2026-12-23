@@ -4,8 +4,8 @@ version = "1.0.0"
 edition.workspace = true
 publish.workspace = true
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frida)", "cfg(rocm)"] }
+[lints]
+workspace = true
 
 [[test]]
 name = "cli"

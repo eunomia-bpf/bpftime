@@ -78,14 +78,12 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
     static ACTIVE: AtomicU32 = AtomicU32::new(0);
     static OVERLAP: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" fn scratch(token: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-        let p = lookup(FD, &0, false).cast::<AtomicU64>();
-        if p.is_null() {
-            return 0;
-        }
+        let p = unsafe { lookup(FD, &0, false).cast::<AtomicU64>() };
+        return_if!(p.is_null(), 0);
         if ACTIVE.fetch_add(1, Relaxed) > 0 {
             OVERLAP.store(true, Relaxed);
         }
-        let words = core::slice::from_raw_parts(p, 64);
+        let words = unsafe { core::slice::from_raw_parts(p, 64) };
         for (i, w) in words.iter().enumerate() {
             w.store(token ^ i as u64, Relaxed);
         }

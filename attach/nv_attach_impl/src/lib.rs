@@ -44,6 +44,7 @@ use std::{
 type Str = *const c_char;
 type Addr = *mut std::ffi::c_void;
 
+#[allow(unsafe_code)]
 fn log(level: i32, s: &str) {
     unsafe { bpftime_runtime::log_emit(level, s.as_bytes()) }
 }
@@ -54,10 +55,9 @@ mod native;
 extern "C" {
     fn mkdtemp(template: *mut u8) -> *mut u8;
 }
+#[allow(unsafe_code)]
 fn temp() -> Option<PathBuf> {
     let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";
-    if unsafe { mkdtemp(template.as_mut_ptr()) }.is_null() {
-        return None;
-    }
+    bpftime_runtime::return_if!(unsafe { mkdtemp(template.as_mut_ptr()) }.is_null(), None);
     Some(OsStr::from_bytes(&template[..template.len() - 1]).into())
 }

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use core::ops::Range;
 
 fn mapping(line: &[u8]) -> Option<(Range<usize>, i32, &[u8])> {

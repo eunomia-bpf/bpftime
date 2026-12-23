@@ -2,7 +2,6 @@
 //! Allocation-free x86-64 scan. Length and safety are independent: knowing
 //! where an instruction ends does not imply it preserves the syscall number.
 
-#![forbid(unsafe_code)]
 use crate::trampoline::COUNT;
 
 pub(super) const SLOT: usize = 16;
@@ -20,9 +19,7 @@ use Effect::*;
 fn modrm_end(code: &[u8], mut i: usize) -> Option<usize> {
     let m = *code.get(i)?;
     i += 1;
-    if m >= 0xc0 {
-        return Some(i);
-    }
+    bpftime_runtime::return_if!(m >= 0xc0, Some(i));
     let mut base = m & 7;
     if base == 4 {
         base = code.get(i)? & 7;

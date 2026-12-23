@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 include!("common.rs");
 use bpftime_attach_base::{enter, process_attach_callbacks_suppressed};
 
@@ -42,19 +43,20 @@ struct Capture {
 }
 
 unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
-    let c = &mut *p.cast::<Capture>();
+    return_if!(p.is_null() || regs.is_null(), -22);
+    let c = unsafe { &mut *p.cast::<Capture>() };
     c.hits += 1;
-    c.regs = ARGS.map(|i| *regs.cast::<u64>().add(i));
+    c.regs = ARGS.map(|i| unsafe { *regs.cast::<u64>().add(i) });
     0
 }
 
 unsafe extern "C" fn detach(m: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-    let owner = &mut *m.cast::<Manager>();
+    let owner = some_or_return!(unsafe { m.cast::<Manager>().as_mut() }, -22);
     owner.detach_address(TARGET).err().unwrap_or(0)
 }
 
 unsafe fn watch(m: &mut Manager, kind: i32, data: *mut Capture) -> Result<i32, i32> {
-    m.attach(TARGET, kind, capture, data.cast())
+    unsafe { m.attach(TARGET, kind, capture, data.cast()) }
 }
 
 unsafe fn observe() {
@@ -63,12 +65,13 @@ unsafe fn observe() {
     let mut a = Capture::default();
     let mut b = Capture::default();
     let state = bpftime_callback_state();
+    assert!(!state.is_null());
     for (kind, by_id) in [(6, true), (7, true), (7, false)] {
         a.hits = 0;
         b.hits = 0;
-        let first = watch(&mut m, kind, &raw mut a).unwrap();
+        let first = unsafe { watch(&mut m, kind, &raw mut a) }.unwrap();
         assert_eq!(call(1, 2), 4);
-        let second = watch(&mut m, kind, &raw mut b).unwrap();
+        let second = unsafe { watch(&mut m, kind, &raw mut b) }.unwrap();
         assert_eq!(call(2333, 6666), 11332);
         assert_eq!((a.hits, b.hits), (2, 1));
         for c in [&a, &b] {
@@ -78,7 +81,7 @@ unsafe fn observe() {
                 assert_eq!(c.regs[2], 11332);
             }
         }
-        assert_eq!(watch(&mut m, 1008, &raw mut a), Err(-17));
+        assert_eq!(unsafe { watch(&mut m, 1008, &raw mut a) }, Err(-17));
         if by_id {
             m.detach(first).unwrap();
             m.detach(second).unwrap();
@@ -88,28 +91,28 @@ unsafe fn observe() {
         assert_eq!(call(1, 2), 4);
         assert_eq!((a.hits, b.hits), (2, 1));
     }
-    let id = watch(&mut m, 6, &raw mut a).unwrap();
-    watch(&mut m, 7, &raw mut b).unwrap();
-    let generation = (*state).generation;
+    let id = unsafe { watch(&mut m, 6, &raw mut a) }.unwrap();
+    unsafe { watch(&mut m, 7, &raw mut b) }.unwrap();
+    let generation = unsafe { (*state).generation };
     for i in 0..100 {
         let j = 100 - i;
         assert_eq!(call(i, j), 2 * i + j);
         assert_eq!(a.regs[..2], [i, j]);
         assert_eq!(b.regs[2], 2 * i + j);
     }
-    assert_eq!((*state).generation, generation + 200);
-    assert!(enter().is_some());
+    assert_eq!(unsafe { (*state).generation }, generation + 200);
+    assert!(unsafe { enter() }.is_some());
     assert_eq!(call(1, 2), 4);
-    (*state).depth = 0;
+    unsafe { (*state).depth = 0 };
     suppress();
-    assert!(enter().is_none());
+    assert!(unsafe { enter() }.is_none());
     assert_eq!(call(3, 4), 10);
-    process_attach_callbacks_suppressed.store(false, Relaxed);
+    unsafe { process_attach_callbacks_suppressed.store(false, Relaxed) };
     assert_eq!((a.hits, b.hits), (102, 101));
     // Keep a single pointer for the callback and setup reborrows.
     let owner = &raw mut m;
-    (*owner).attach(TARGET, 6, detach, owner.cast()).unwrap();
-    watch(&mut (*owner), 6, &raw mut a).unwrap();
+    unsafe { (*owner).attach(TARGET, 6, detach, owner.cast()) }.unwrap();
+    unsafe { watch(&mut (*owner), 6, &raw mut a) }.unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(call(2, 3), 7);
     assert_eq!((a.hits, b.hits), (103, 101));
@@ -130,22 +133,24 @@ unsafe fn exit_with_workers() {
     extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;
     }
-    child(|| {
-        let mut m = Manager::new(false);
-        for k in [6, 7] {
-            m.attach(TARGET, k, count, null_mut()).unwrap();
-        }
-        assert_eq!(atexit(suppress), 0);
-        for i in 0..4 {
-            std::thread::spawn(move || loop {
-                call(i, 2);
-            });
-        }
-        while HITS.load(Relaxed) < 500 {
-            std::thread::yield_now();
-        }
-        std::process::exit(0);
-    });
+    unsafe {
+        child(|| {
+            let mut m = Manager::new(false);
+            for k in [6, 7] {
+                m.attach(TARGET, k, count, null_mut()).unwrap();
+            }
+            assert_eq!(atexit(suppress), 0);
+            for i in 0..4 {
+                std::thread::spawn(move || loop {
+                    call(i, 2);
+                });
+            }
+            while HITS.load(Relaxed) < 500 {
+                std::thread::yield_now();
+            }
+            std::process::exit(0);
+        })
+    };
 }
 
 extern "C" {
@@ -157,25 +162,24 @@ unsafe fn overrides() {
     type Set = unsafe extern "C" fn(u64) -> u64;
     type Replace = unsafe extern "C" fn(u64, u64) -> u64;
     let helper = |id| helpers(1).iter().find(|h| h.id == id).unwrap().func;
-    let set: Set = std::mem::transmute(helper(187));
-    let replace: Replace = std::mem::transmute(helper(58));
-    assert_eq!(set(1) as i64, -22);
-    assert_eq!(replace(0, 1) as i64, -22);
+    let set: Set = unsafe { std::mem::transmute(helper(187)) };
+    let replace: Replace = unsafe { std::mem::transmute(helper(58)) };
+    assert_eq!(unsafe { set(1) } as i64, -22);
+    assert_eq!(unsafe { replace(0, 1) } as i64, -22);
     thread_local! {
         static INVOKE_TIMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     unsafe extern "C" fn filter(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
-        let [a, b, _] = ARGS.map(|i| *regs.cast::<u64>().add(i));
+        return_if!(p.is_null() || regs.is_null(), -22);
+        let [a, b, _] = ARGS.map(|i| unsafe { *regs.cast::<u64>().add(i) });
         INVOKE_TIMES.set(INVOKE_TIMES.get() + 1);
-        let (set, replace) = *p.cast::<(Set, Replace)>();
-        if a == 1 && b == 2 {
-            return 0;
-        }
+        let (set, replace) = unsafe { *p.cast::<(Set, Replace)>() };
+        return_if!(a == 1 && b == 2, 0);
         if b == 3 {
-            assert_eq!(replace(0, a + b), 0);
-            *__errno_location() = 14;
+            assert_eq!(unsafe { replace(0, a + b) }, 0);
+            unsafe { *__errno_location() = 14 };
         } else {
-            assert_eq!(set(a + b), 0);
+            assert_eq!(unsafe { set(a + b) }, 0);
         }
         0
     }
@@ -183,19 +187,19 @@ unsafe fn overrides() {
     let invoke = |a, b| {
         let result = call(a, b);
         assert_eq!(INVOKE_TIMES.replace(0), 1);
-        assert_eq!(set(3) as i64, -22);
+        assert_eq!(unsafe { set(3) } as i64, -22);
         result
     };
     let mut callbacks = (set, replace);
     let data = (&raw mut callbacks).cast();
     for by_id in [false, true] {
-        let id = m.attach(TARGET, 1008, filter, data).unwrap();
+        let id = unsafe { m.attach(TARGET, 1008, filter, data) }.unwrap();
         assert_eq!(invoke(1, 2), 4);
-        *__errno_location() = 2;
+        unsafe { *__errno_location() = 2 };
         assert_eq!(invoke(4, 5), 9);
-        assert_eq!(*__errno_location(), 2);
+        assert_eq!(unsafe { *__errno_location() }, 2);
         assert_eq!(invoke(4, 3), 7);
-        assert_eq!(*__errno_location(), 14);
+        assert_eq!(unsafe { *__errno_location() }, 14);
         std::thread::scope(|s| {
             for t in 0..4 {
                 s.spawn(move || {
@@ -211,7 +215,7 @@ unsafe fn overrides() {
         } else {
             m.detach_address(TARGET).unwrap();
         }
-        assert_eq!(set(3) as i64, -22);
+        assert_eq!(unsafe { set(3) } as i64, -22);
         assert_eq!(call(4, 5), 13);
     }
 }
@@ -238,7 +242,7 @@ unsafe fn short_target() {
     let mut m = Manager::new(false);
     let mut a = Capture::default();
     let data = (&raw mut a).cast();
-    let mut attach = |p| m.attach(p, 6, capture, data);
+    let mut attach = |p| unsafe { m.attach(p, 6, capture, data) };
     let id = attach(TARGET).unwrap();
     #[cfg(target_arch = "x86_64")]
     {
@@ -246,10 +250,10 @@ unsafe fn short_target() {
             fn empty_marker();
         }
         let addr = empty_marker as Ptr;
-        let original = addr.cast::<u64>().read_volatile();
+        let original = unsafe { addr.cast::<u64>().read_volatile() };
         assert_eq!(attach(addr), Err(-22));
-        assert_eq!(addr.cast::<u64>().read_volatile(), original);
-        empty_marker();
+        assert_eq!(unsafe { addr.cast::<u64>().read_volatile() }, original);
+        unsafe { empty_marker() };
     }
     match attach(tiny as Ptr) {
         Ok(other) => m.detach(other).unwrap(),
@@ -296,29 +300,29 @@ unsafe fn resolve() {
     assert_eq!(rc, 0);
     assert_eq!(addr, TARGET);
     let mut hit = Capture::default();
-    let id = watch(&mut manager, 6, &raw mut hit).unwrap();
+    let id = unsafe { watch(&mut manager, 6, &raw mut hit) }.unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(hit.regs[..2], [1, 2]);
     manager.detach(id).unwrap();
     #[cfg(target_os = "macos")]
     let find_function = |name| manager.find_function(name).unwrap().as_ptr();
-    assert_eq!(find_function(c"probe_target"), TARGET);
+    assert_eq!(unsafe { find_function(c"probe_target") }, TARGET);
     #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn find_module_export_by_name(module: Str, name: Str) -> Ptr;
         }
         assert_eq!(
-            find_module_export_by_name(null(), c"malloc".as_ptr()),
+            unsafe { find_module_export_by_name(null(), c"malloc".as_ptr()) },
             malloc as Ptr
         );
     }
-    assert_eq!(find_function(c"malloc"), malloc as Ptr);
+    assert_eq!(unsafe { find_function(c"malloc") }, malloc as Ptr);
 
     #[cfg(target_os = "linux")]
     let (base, end) = (
-        get_module_base_addr(c"".as_ptr()) as usize,
-        module_mapped_extent(c"".as_ptr()),
+        (unsafe { get_module_base_addr(c"".as_ptr()) }) as usize,
+        unsafe { module_mapped_extent(c"".as_ptr()) },
     );
     #[cfg(target_os = "macos")]
     let (base, end) = manager.main_range().unwrap();
@@ -355,15 +359,15 @@ unsafe fn mappings() {
         fn munmap(p: Ptr, n: usize) -> i32;
         fn module_contains_address(name: Str, addr: usize) -> bool;
     }
-    let n = getpagesize() as usize;
+    let n = unsafe { getpagesize() } as usize;
     #[repr(align(65536))]
     struct Pages([u8; 3 * 65536]);
     static PAGES: Pages = Pages([1; 3 * 65536]);
-    let gap = PAGES.0.as_ptr().add(65536).cast_mut().cast();
-    assert!(module_contains_address(c"".as_ptr(), gap as usize));
-    assert_eq!(mprotect(gap, n, 0), 0);
-    let accepted = module_contains_address(c"".as_ptr(), gap as usize);
-    assert_eq!(mprotect(gap, n, 1), 0);
+    let gap = unsafe { PAGES.0.as_ptr().add(65536) }.cast_mut().cast();
+    assert!(unsafe { module_contains_address(c"".as_ptr(), gap as usize) });
+    assert_eq!(unsafe { mprotect(gap, n, 0) }, 0);
+    let accepted = unsafe { module_contains_address(c"".as_ptr(), gap as usize) };
+    assert_eq!(unsafe { mprotect(gap, n, 1) }, 0);
     assert!(!accepted);
     // Force a real maps record across several 512-byte reads.
     let root = format!("/tmp/attach-{}", std::process::id());
@@ -374,22 +378,22 @@ unsafe fn mappings() {
     let file = std::fs::File::create_new(&path).unwrap();
     file.set_len((2 * n) as u64).unwrap();
     let name = CString::new(path.as_str()).unwrap();
-    let ro = mmap(null_mut(), 2 * n, 1, 2, file.as_raw_fd(), 0);
-    let rx = mmap(null_mut(), n, 5, 2, file.as_raw_fd(), n);
+    let ro = unsafe { mmap(null_mut(), 2 * n, 1, 2, file.as_raw_fd(), 0) };
+    let rx = unsafe { mmap(null_mut(), n, 5, 2, file.as_raw_fd(), n) };
     assert_ne!(ro as isize, -1);
     assert_ne!(rx as isize, -1);
     assert_eq!(
-        resolve_function_addr_by_module_offset(name.as_ptr(), n + 0x123),
-        rx.byte_add(0x123)
+        unsafe { resolve_function_addr_by_module_offset(name.as_ptr(), n + 0x123) },
+        unsafe { rx.byte_add(0x123) }
     );
-    assert_eq!(mprotect(ro.byte_add(n), n, 0), 0);
+    assert_eq!(unsafe { mprotect(ro.byte_add(n), n, 0) }, 0);
     let pid = std::process::id();
     let (lo, hi) = (ro as usize, ro as usize + 2 * n);
     let range = CString::new(format!("/proc/{pid}/map_files/{lo:x}-{hi:x}")).unwrap();
     let mut buf = [0; 4096];
-    let p = bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast());
+    let p = unsafe { bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast()) };
     assert!(!p.is_null());
-    assert_eq!(CStr::from_ptr(p), name.as_c_str());
+    assert_eq!(unsafe { CStr::from_ptr(p) }, name.as_c_str());
     let spec = CString::new(format!("{}:{}", range.to_str().unwrap(), n + 0x123)).unwrap();
     let pc = std::thread::Builder::new()
         .stack_size(16 * 1024)
@@ -402,8 +406,8 @@ unsafe fn mappings() {
         .join()
         .unwrap();
     assert_eq!(pc, rx as usize + 0x123);
-    assert_eq!(munmap(ro, 2 * n), 0);
-    assert_eq!(munmap(rx, n), 0);
+    assert_eq!(unsafe { munmap(ro, 2 * n) }, 0);
+    assert_eq!(unsafe { munmap(rx, n) }, 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -418,8 +422,8 @@ unsafe fn trace(target: Ptr, chain: unsafe extern "C" fn(u64) -> u64, fuzzy: boo
         n: usize,
     }
     unsafe extern "C" fn walk(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let w = &mut *p.cast::<Walk>();
-        w.n = (*w.m).stack(&mut w.frames);
+        let w = some_or_return!(unsafe { p.cast::<Walk>().as_mut() }, -22);
+        w.n = unsafe { (*w.m).stack(&mut w.frames) };
         0
     }
     let mut m = Manager::new(fuzzy);
@@ -430,18 +434,19 @@ unsafe fn trace(target: Ptr, chain: unsafe extern "C" fn(u64) -> u64, fuzzy: boo
         n: 0,
     };
     let data = (&raw mut w).cast();
-    (*owner).attach(target, 6, walk, data).unwrap();
-    assert_eq!(chain(5), 20);
+    unsafe { (*owner).attach(target, 6, walk, data) }.unwrap();
+    assert_eq!(unsafe { chain(5) }, 20);
     assert!(w.n > 0);
     let frames = &w.frames[..w.n];
     let matches = |pc: u64, symbol: &str| {
-        let name = gum_symbol_name_from_address(pc as Ptr);
-        if name.is_null() {
-            return false;
-        }
-        let found =
-            CStr::from_ptr(name).to_bytes().split(|&b| b == b'+').next() == Some(symbol.as_bytes());
-        _frida_g_free(name);
+        let name = unsafe { gum_symbol_name_from_address(pc as Ptr) };
+        return_if!(name.is_null(), false);
+        let found = unsafe { CStr::from_ptr(name) }
+            .to_bytes()
+            .split(|&b| b == b'+')
+            .next()
+            == Some(symbol.as_bytes());
+        unsafe { _frida_g_free(name) };
         found
     };
     if target == TARGET {
@@ -478,25 +483,25 @@ unsafe fn backtrace(skip_symbol_test: bool) {
             .unwrap()
             .contains(path));
     }
-    let h = dlopen(name.as_ptr(), 2);
+    let h = unsafe { dlopen(name.as_ptr(), 2) };
     assert!(!h.is_null());
     #[cfg(target_os = "linux")]
     assert_eq!(parse(&spec).0, 0);
-    let leaf = dlsym(h, c"leaf".as_ptr());
-    let chain = dlsym(h, c"chain".as_ptr());
+    let leaf = unsafe { dlsym(h, c"leaf".as_ptr()) };
+    let chain = unsafe { dlsym(h, c"chain".as_ptr()) };
     assert!(!chain.is_null() && !leaf.is_null());
-    let chain = std::mem::transmute::<Ptr, extern "C" fn(u64) -> u64>(chain);
+    let chain = unsafe { std::mem::transmute::<Ptr, extern "C" fn(u64) -> u64>(chain) };
     if !skip_symbol_test {
-        trace(TARGET, trace_1, false);
-        trace(TARGET, trace_1, true);
+        unsafe { trace(TARGET, trace_1, false) };
+        unsafe { trace(TARGET, trace_1, true) };
     }
-    let accurate = trace(leaf, chain, false);
-    let fuzzy = trace(leaf, chain, true);
+    let accurate = unsafe { trace(leaf, chain, false) };
+    let fuzzy = unsafe { trace(leaf, chain, true) };
     assert!(
         fuzzy >= 3 && fuzzy > accurate,
         "accurate {accurate}, fuzzy {fuzzy}"
     );
-    assert_eq!(dlclose(h), 0);
+    assert_eq!(unsafe { dlclose(h) }, 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -514,24 +519,28 @@ unsafe fn failures() {
             })
             .count()
     };
-    session(|ctx| {
-        publish_program(c"prog", &[0xb7, 0x95]);
-        assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
-        link(1, 2);
-        scan(ctx, 2);
-        assert!(!bpftime_program(ctx, 0).is_null());
-        assert_eq!(warnings(), 1);
-        bpftime_close(1);
-        bpftime_close(2);
-        assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
-        scan(ctx, 0);
-        assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
-        assert_eq!(warnings(), 0);
-        bpftime_close(0);
-    });
-    session(|ctx| {
-        publish_program(c"bad", &[99999 << 32 | 0x85, 0x95]);
-        scan(ctx, 1);
-        assert!(bpftime_program(ctx, 0).is_null());
-    });
+    unsafe {
+        session(|ctx| {
+            publish_program(c"prog", &[0xb7, 0x95]);
+            assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
+            link(1, 2);
+            scan(ctx, 2);
+            assert!(!bpftime_program(ctx, 0).is_null());
+            assert_eq!(warnings(), 1);
+            bpftime_close(1);
+            bpftime_close(2);
+            assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
+            scan(ctx, 0);
+            assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
+            assert_eq!(warnings(), 0);
+            bpftime_close(0);
+        })
+    };
+    unsafe {
+        session(|ctx| {
+            publish_program(c"bad", &[99999 << 32 | 0x85, 0x95]);
+            scan(ctx, 1);
+            assert!(bpftime_program(ctx, 0).is_null());
+        })
+    };
 }

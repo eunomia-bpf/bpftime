@@ -5,7 +5,6 @@
  */
 
 //! BPF ring protocol over caller-owned preallocated shared memory.
-#![forbid(unsafe_code)]
 use crate::shm::ring::{Reservation, Ring, Wrap};
 use crate::sys::{E2BIG, EBUSY, ENOSPC};
 use core::sync::atomic::{

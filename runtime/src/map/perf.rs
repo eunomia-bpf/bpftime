@@ -5,7 +5,6 @@
  */
 
 //! Software perf ring over caller-owned preallocated shared memory.
-#![forbid(unsafe_code)]
 use crate::sys::E2BIG;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 const PERF_RECORD_LOST: u32 = 2; // software perf records (linux/perf_event.h)

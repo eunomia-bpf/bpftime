@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+use bpftime_runtime::return_if;
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod darwin;
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::uprobe as platform;
@@ -9,6 +11,7 @@ use darwin as platform;
 pub use platform::bpftime_uprobe_parse;
 #[cfg(target_os = "linux")]
 pub use platform::{bpftime_local_symbol, bpftime_uprobe_path};
+#[allow(unsafe_code)]
 mod entry;
 use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{
@@ -23,7 +26,6 @@ type Node = *mut Link;
 type Target = *mut Entry;
 const OVERRIDE: u32 = 2;
 
-#[forbid(unsafe_code)]
 fn kind(ty: i32) -> Option<u32> {
     match ty {
         6 => Some(0),
@@ -69,6 +71,7 @@ extern "C" {
 
 // Writers are serialized by the owner. Borrow only the chain field, never
 // an entire node that dispatch may still be reading.
+#[allow(unsafe_code)]
 impl Manager {
     fn target(&mut self, addr: Ptr) -> &mut Target {
         let mut slot = &mut self.targets[addr as usize % self.targets.len()];
@@ -87,8 +90,8 @@ impl Manager {
     }
 }
 
+#[allow(unsafe_code)]
 impl Entry {
-    #[forbid(unsafe_code)]
     fn head(&self, kind: u32) -> &AtomicPtr<Link> {
         &self.heads[kind.min(OVERRIDE) as usize]
     }
@@ -98,10 +101,8 @@ impl Entry {
         let mut slot = self.head(kind);
         loop {
             let current = slot.load(Acquire);
-            if current == stop {
-                return slot;
-            }
-            slot = &(*current).next;
+            return_if!(current == stop, slot);
+            slot = unsafe { &(*current).next };
         }
     }
 }
@@ -109,12 +110,15 @@ impl Entry {
 /// # Safety
 /// Register once with a live, exclusive attachment context.
 #[export_name = "bpftime_frida_uprobe_register"]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     static mut MANAGER: core::mem::MaybeUninit<Manager> = core::mem::MaybeUninit::uninit();
     let m = (&raw mut MANAGER).cast::<Manager>();
-    m.write(Manager::new(
-        (*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer,
-    ));
+    unsafe {
+        m.write(Manager::new(
+            (*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer,
+        ))
+    };
     #[cfg(target_os = "linux")]
     {
         // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
@@ -123,9 +127,11 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
             #[cfg(target_arch = "aarch64")]
             fn gum_module_registry_obtain() -> Ptr;
         }
-        gum_memory_query_protection(ctx, &mut 0);
+        unsafe { gum_memory_query_protection(ctx, &mut 0) };
         #[cfg(target_arch = "aarch64")]
-        gum_module_registry_obtain();
+        unsafe {
+            gum_module_registry_obtain();
+        }
     }
     let ops = Ops {
         attach: Some(arm),
@@ -138,27 +144,31 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         helpers: Some(helpers),
         stack: Some(entry::stack),
     };
-    let rc = ops.register(ctx, &[6, 7, 1008, 1009], m.cast());
+    let rc = unsafe { ops.register(ctx, &[6, 7, 1008, 1009], m.cast()) };
     if rc < 0 {
-        m.drop_in_place();
+        unsafe { m.drop_in_place() };
     }
     rc
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn arm(m: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    (*m.cast::<Manager>())
-        .attach(addr, ty, run, data)
-        .unwrap_or_else(|e| e)
+    unsafe { (*m.cast::<Manager>()).attach(addr, ty, run, data) }.unwrap_or_else(|e| e)
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn detach(m: Ptr, id: i32) -> i32 {
-    (*m.cast::<Manager>()).detach(id).err().unwrap_or(0)
+    unsafe { (*m.cast::<Manager>()).detach(id) }
+        .err()
+        .unwrap_or(0)
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn destroy(m: Ptr) {
-    m.cast::<Manager>().drop_in_place();
+    unsafe { m.cast::<Manager>().drop_in_place() };
 }
 
+#[allow(unsafe_code)]
 impl Manager {
     /// # Safety
     /// The address must be hookable. Keep the function, callback and data
@@ -167,14 +177,12 @@ impl Manager {
     pub unsafe fn attach(&mut self, addr: Ptr, ty: i32, run: Run, data: Ptr) -> Result<i32, i32> {
         let id = self.next_id.checked_add(1).ok_or(-12)?;
         self.next_id = id;
-        if addr.is_null() {
-            return Err(-22);
-        }
+        return_if!(addr.is_null(), Err(-22));
         let kind = kind(ty).ok_or(if cfg!(target_os = "macos") { -45 } else { -95 })?;
         let k = kind.min(OVERRIDE);
         let gum = self.gum;
         let slot = self.target(addr);
-        let armed = match slot.as_ref() {
+        let armed = match unsafe { slot.as_ref() } {
             Some(e) if k == OVERRIDE || e.replaced => return Err(-17),
             Some(e) => !e.listeners[k as usize].is_null(),
             None => false,
@@ -183,21 +191,24 @@ impl Manager {
         let owner = if armed {
             *slot
         } else {
-            entry::arm(gum, slot, addr, k).inspect_err(|_| entry::_frida_g_free(cb.cast()))?
+            unsafe { entry::arm(gum, slot, addr, k) }
+                .inspect_err(|_| unsafe { entry::_frida_g_free(cb.cast()) })?
         };
         // Fresh ids can be inserted directly at the bucket head.
         let index = &mut self.links[id as usize % self.links.len()];
-        cb.write(Link {
-            next: AtomicPtr::default(),
-            by_id: *index,
-            owner,
-            id,
-            kind,
-            run,
-            data,
-        });
+        unsafe {
+            cb.write(Link {
+                next: AtomicPtr::default(),
+                by_id: *index,
+                owner,
+                id,
+                kind,
+                run,
+                data,
+            })
+        };
         *index = cb;
-        (*owner).link_slot(kind, null_mut()).store(cb, Release);
+        unsafe { (*owner).link_slot(kind, null_mut()) }.store(cb, Release);
         Ok(id)
     }
 
@@ -236,8 +247,9 @@ impl Manager {
     }
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _: u64) -> u64 {
-    let Some(ctx) = gum_interceptor_get_current_invocation() else {
+    let Some(ctx) = (unsafe { gum_interceptor_get_current_invocation() }) else {
         return match ID {
             183 => -22,
             _ if cfg!(target_os = "macos") => -102,
@@ -245,16 +257,17 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _
         } as u64;
     };
     let (dst, value) = match ID {
-        183 => (out, nth(ctx, arg as u32)),
-        184 => (arg, gum_invocation_context_get_return_value(ctx)),
-        _ => return gum_invocation_context_get_return_value(ctx) as u64,
+        183 => (out, unsafe { nth(ctx, arg as u32) }),
+        184 => (arg, unsafe { gum_invocation_context_get_return_value(ctx) }),
+        _ => return unsafe { gum_invocation_context_get_return_value(ctx) } as u64,
     };
-    (dst as *mut u64).write_unaligned(value as u64);
+    unsafe { (dst as *mut u64).write_unaligned(value as u64) };
     0
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
-    register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
+    unsafe { register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>]) }
 }
 
 #[test]

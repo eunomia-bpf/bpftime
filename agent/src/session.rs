@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
+use bpftime_runtime::return_if;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 pub const IDLE: u8 = 0;
@@ -52,13 +52,9 @@ pub fn update(tid: usize, apply: impl FnOnce() -> i32) -> i32 {
 pub fn exit(tid: usize, mut wait: impl FnMut() -> bool) -> bool {
     loop {
         let current = state();
-        if current == EXITING {
-            return false;
-        }
+        return_if!(current == EXITING, false);
         if current == UPDATING && UPDATER.load(SeqCst) != tid {
-            if !wait() {
-                return false;
-            }
+            return_if!(!wait(), false);
         } else if STATE
             .compare_exchange(current, EXITING, SeqCst, SeqCst)
             .is_ok()
@@ -70,9 +66,7 @@ pub fn exit(tid: usize, mut wait: impl FnMut() -> bool) -> bool {
 
 // The first force_reinit wins. Apply overrides only after admission.
 pub fn options(args: &[u8], apply: bool, mut set: impl FnMut(&core::ffi::CStr, &[u8])) -> bool {
-    if apply && !cfg!(feature = "cuda") {
-        return false;
-    }
+    return_if!(apply && !cfg!(feature = "cuda"), false);
     for arg in args.split(|b| matches!(b, b';' | b' ' | b'\t')) {
         if !apply {
             if let Some(v) = arg.strip_prefix(b"force_reinit=") {

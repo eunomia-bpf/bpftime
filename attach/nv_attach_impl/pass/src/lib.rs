@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
+#![deny(unsafe_code)]
 use std::ffi::{c_char, CStr, CString};
 use std::fmt::Write;
 
+#[allow(unsafe_code)]
 mod abi;
 pub mod guard;
 pub use bpftime_host::{

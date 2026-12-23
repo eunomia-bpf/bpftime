@@ -3,7 +3,7 @@ use super::*;
 
 #[cfg(any(target_os = "linux", map_fixtures))]
 unsafe fn comm_into(buf: &mut [u8]) -> u64 {
-    get_current_comm(buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0)
+    unsafe { get_current_comm(buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0) }
 }
 fn identity() -> u64 {
     unsafe { get_current_pid_tgid(0, 0, 0, 0, 0) }
@@ -19,11 +19,11 @@ unsafe fn native() -> u64 {
             fn pthread_threadid_np(t: usize, id: *mut u64) -> i32;
         }
         let mut id = 0;
-        assert_eq!(pthread_threadid_np(0, &mut id), 0);
+        assert_eq!(unsafe { pthread_threadid_np(0, &mut id) }, 0);
         id as u32
     };
     #[cfg(target_os = "linux")]
-    let tid = bpftime_attach_common::linux!(186, 178, 0, 0, 0, 0, 0, 0) as u32;
+    let tid = bpftime_attach_common::sys::tid() as u32;
     (getpid() as u64) << 32 | tid as u64
 }
 
@@ -188,31 +188,36 @@ mod linux {
             len: N as u16,
             insns: insns.as_ptr(),
         };
-        prctl(38, 1usize, 0usize, 0usize, 0usize) == 0 && prctl(22, 2usize, &prog) == 0
+        (unsafe { prctl(38, 1usize, 0usize, 0usize, 0usize) }) == 0
+            && unsafe { prctl(22, 2usize, &prog) } == 0
     }
 
     unsafe fn deny([a, b, c]: [u32; 3], errno: u32) -> bool {
         let fail = Insn::classic(6, 0, 0, 0x50000 | errno);
-        filter([
-            Insn::classic(0x20, 0, 0, 0),
-            Insn::classic(0x15, 0, 1, a),
-            fail,
-            Insn::classic(0x15, 0, 1, b),
-            fail,
-            Insn::classic(0x15, 0, 1, c),
-            fail,
-            Insn::classic(6, 0, 0, 0x7fff0000),
-        ])
+        unsafe {
+            filter([
+                Insn::classic(0x20, 0, 0, 0),
+                Insn::classic(0x15, 0, 1, a),
+                fail,
+                Insn::classic(0x15, 0, 1, b),
+                fail,
+                Insn::classic(0x15, 0, 1, c),
+                fail,
+                Insn::classic(6, 0, 0, 0x7fff0000),
+            ])
+        }
     }
 
     unsafe fn only_exit() -> bool {
-        filter([
-            Insn::classic(0x20, 0, 0, 0),
-            Insn::classic(0x15, 2, 0, if X86 { 231 } else { 94 }),
-            Insn::classic(0x15, 1, 0, if X86 { 60 } else { 93 }),
-            Insn::classic(6, 0, 0, 0x80000000),
-            Insn::classic(6, 0, 0, 0x7fff0000),
-        ])
+        unsafe {
+            filter([
+                Insn::classic(0x20, 0, 0, 0),
+                Insn::classic(0x15, 2, 0, if X86 { 231 } else { 94 }),
+                Insn::classic(0x15, 1, 0, if X86 { 60 } else { 93 }),
+                Insn::classic(6, 0, 0, 0x80000000),
+                Insn::classic(6, 0, 0, 0x7fff0000),
+            ])
+        }
     }
 
     fixture!(
@@ -285,13 +290,13 @@ fixture!(isolated, cold_and_cached_on_guarded_stack, || unsafe {
         fn guarded_stack(run: unsafe extern "C" fn()) -> !;
     }
     unsafe extern "C" fn pid() {
-        let expected = native();
-        _exit(i32::from(identity() != expected || identity() != expected));
+        let expected = unsafe { native() };
+        unsafe { _exit(i32::from(identity() != expected || identity() != expected)) }
     }
     unsafe extern "C" fn comm() {
         let mut buf = [0u8; 16];
-        let mut read = || comm_into(&mut buf);
-        _exit(i32::from(read() != 0 || read() != 0));
+        let mut read = || unsafe { comm_into(&mut buf) };
+        unsafe { _exit(i32::from(read() != 0 || read() != 0)) }
     }
     for f in [pid as unsafe extern "C" fn(), comm] {
         let child = fork();

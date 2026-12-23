@@ -17,3 +17,6 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 bpftime_vm = { path = "../vm/vm-core" }
 bpftime_attach_common = { path = "../attach/common" }
+
+[lints]
+workspace = true

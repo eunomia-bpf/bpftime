@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Fixed-size log records on the shared byte ring. Producers never retry.
 //! The position tag distinguishes committed records from earlier laps.
-#![forbid(unsafe_code)]
 record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } }
 // Caller-owned copy. Negative levels denote raw trace text.
 record! { LogRecord { level: i32, len: u32, data: [u8; 1008] }, Clone, Copy }

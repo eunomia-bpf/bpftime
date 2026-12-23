@@ -1,7 +1,7 @@
 //! Adapt PTX before computing its cache key. Preserve target modifiers and
 //! leave the version alone on architectures that need no upgrade.
-#![forbid(unsafe_code)]
 use crate::temp;
+use bpftime_runtime::{return_if, some_or_return};
 
 fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) {
     let Some(pos) = ptx.windows(directive.len()).position(|w| w == directive) else {
@@ -20,9 +20,7 @@ fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) {
     }
 }
 pub fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
-    if sm.is_empty() {
-        return ptx;
-    }
+    return_if!(sm.is_empty(), ptx);
     let arch = sm
         .strip_prefix(b"sm_")
         .unwrap_or_default()
@@ -111,9 +109,7 @@ pub fn extract(bytes: &[u8]) -> Sources {
     {
         return Sources::new();
     }
-    let Some(dir) = temp() else {
-        return Sources::new();
-    };
+    let dir = some_or_return!(temp(), Sources::new());
     let dump = || cuobjdump::extractor(|key| setting(key).map(Into::into), Path::is_file);
     let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
         && std::process::Command::new(dump())
@@ -159,9 +155,7 @@ pub fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
     ptx.windows(directive.len())
         .enumerate()
         .filter_map(move |(i, word)| {
-            if word != directive {
-                return None;
-            }
+            return_if!(word != directive, None);
             let tail = &ptx[i + directive.len()..];
             let s = tail.trim_ascii_start();
             let name = s

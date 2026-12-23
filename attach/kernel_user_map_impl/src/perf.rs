@@ -2,6 +2,7 @@
 use super::*;
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::linux;
+use bpftime_runtime::return_if;
 use bpftime_vm::{insn as I, Insn};
 
 extern "C" {
@@ -35,7 +36,6 @@ struct Slot {
 }
 type Registry = [Slot; 64];
 static RINGS: Registry = empty();
-#[forbid(unsafe_code)]
 const fn empty() -> Registry {
     [const {
         Slot {
@@ -47,16 +47,13 @@ const fn empty() -> Registry {
 
 // Write-once keys. Failed creations can be retried in the same slot.
 // Only the winner keeps its handle, even on concurrent cold starts.
-#[forbid(unsafe_code)]
 fn ring(
     slots: &Registry,
     key: i32,
     make: impl FnOnce() -> Result<Ptr, i32>,
     release: impl FnOnce(Ptr),
 ) -> Result<Ptr, i32> {
-    if key <= 0 {
-        return Err(-EPERM);
-    }
+    return_if!(key <= 0, Err(-EPERM));
     for s in slots {
         let mut id = s.id.load(Acquire);
         if id == 0 {
@@ -69,9 +66,7 @@ fn ring(
             continue;
         }
         let rb = s.handle.load(Acquire);
-        if !rb.is_null() {
-            return Ok(rb);
-        }
+        return_if!(!rb.is_null(), Ok(rb));
         let rb = make()?;
         return match s.handle.compare_exchange(null_mut(), rb, AcqRel, Acquire) {
             Ok(_) => Ok(rb),
@@ -150,19 +145,13 @@ impl Perf {
 const E2BIG: i64 = 7;
 const PAYLOAD: i32 = 448;
 pub(super) unsafe fn output(p: Ptr, buf: Key, size: usize) -> i64 {
-    if size > PAYLOAD as usize {
-        return -E2BIG;
-    }
-    if size != 0 && buf.is_null() {
-        return -i64::from(EINVAL);
-    }
-    let m = &*p.cast::<Perf>();
-    if m.ring_id <= 0 {
-        return -i64::from(EPERM);
-    }
+    return_if!(size > PAYLOAD as usize, -E2BIG);
+    return_if!(size != 0 && buf.is_null(), -i64::from(EINVAL));
+    let m = unsafe { &*p.cast::<Perf>() };
+    return_if!(m.ring_id <= 0, -i64::from(EPERM));
     let open = || {
         let fd = Fd::open(m.ring_id).map_err(|_| -errno().max(EPERM))?;
-        let rb = user_ring_buffer__new(fd.0, null_mut());
+        let rb = unsafe { user_ring_buffer__new(fd.0, null_mut()) };
         if rb.is_null() {
             return Err(match errno() {
                 0 => -ENOMEM,
@@ -171,19 +160,17 @@ pub(super) unsafe fn output(p: Ptr, buf: Key, size: usize) -> i64 {
         }
         Ok(rb)
     };
-    let rb = match ring(&RINGS, m.id, open, |p| user_ring_buffer__free(p)) {
+    let rb = match ring(&RINGS, m.id, open, |p| unsafe { user_ring_buffer__free(p) }) {
         Ok(rb) => rb,
         Err(e) => return e.into(),
     };
-    let dst = user_ring_buffer__reserve(rb, (size + 8) as u32);
-    if dst.is_null() {
-        return -i64::from(errno());
-    }
-    dst.cast::<u64>().write_unaligned(size as u64);
+    let dst = unsafe { user_ring_buffer__reserve(rb, (size + 8) as u32) };
+    return_if!(dst.is_null(), -i64::from(errno()));
+    unsafe { dst.cast::<u64>().write_unaligned(size as u64) };
     if size != 0 {
-        dst.add(8).copy_from_nonoverlapping(buf, size);
+        unsafe { dst.add(8).copy_from_nonoverlapping(buf, size) };
     }
-    user_ring_buffer__submit(rb, dst);
+    unsafe { user_ring_buffer__submit(rb, dst) };
     0
 }
 
@@ -244,9 +231,10 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
         let event = Fd::new(fd as i32).ok()?;
         let prog = load(rb.0, perf.0)?;
         // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
-        if ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0 {
-            return None;
-        }
+        return_if!(
+            ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0,
+            None
+        );
         (ring_id, event, prog)
     };
     d.event.store(event.take(), Relaxed);
@@ -273,7 +261,6 @@ struct LoadOpts {
 
 const BODY: usize = 2 + 1 + PAYLOAD as usize / 8;
 const CALLBACK: usize = BODY + 27;
-#[forbid(unsafe_code)]
 fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
     // Clear the length and payload on the BPF stack before draining
     // one record. The second byte encodes source:destination registers.

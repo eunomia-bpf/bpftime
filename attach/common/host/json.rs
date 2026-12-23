@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::Result;
 use std::{collections::BTreeMap, fmt::Write, str::FromStr};
 

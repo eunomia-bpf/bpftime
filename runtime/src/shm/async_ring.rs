@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::lock::{self, ShmLock};
 use core::ffi::c_char;
 record! { AsyncRule { is_index: bool, prog_index: i32, nth: u8, pattern: [c_char; 32] } }

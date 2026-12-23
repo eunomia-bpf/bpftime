@@ -46,6 +46,17 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "warn"
+missing_abi = "warn"
+non_ascii_idents = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(frida)", "cfg(rocm)", "cfg(native)", "cfg(native_tests)",
+    'cfg(feature, values("bpftime_inline_hook", "notifier", "context"))',
+] }
+
 [profile.dev]
 panic = "abort"
 

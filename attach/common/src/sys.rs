@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 /// Return kernel errors without touching the host thread's errno.
 /// # Safety
 /// Arguments and pointed-to storage must satisfy the selected syscall's ABI.
 #[inline(always)]
 pub unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let rc: isize;
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
         in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
         lateout("rcx") _, lateout("r11") _);
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a => rc,
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a => rc,
         in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f);
-    #[cfg(target_arch = "riscv64")]
-    core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a => rc,
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a => rc,
         in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f);
+    }
     rc
 }
 
@@ -51,7 +54,7 @@ pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64
 #[inline]
 pub unsafe fn invoke(ptr: *mut (), call: &[i64; 10]) -> i64 {
     let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
-    let hook = core::mem::transmute::<*mut (), Hook>(ptr);
+    let hook = unsafe { core::mem::transmute::<*mut (), Hook>(ptr) };
     hook.map_or(-ENOSYS, |hook| hook(nr, a, b, c, d, e, f, ip, sp, bp))
 }
 
@@ -91,7 +94,7 @@ impl MappedRegion {
     /// # Safety
     /// Fixed mappings must not replace live storage. Page zero is a valid trampoline.
     pub unsafe fn map(addr: usize, len: usize, prot: i32, flags: i32, fd: i32) -> Option<Self> {
-        let p = linux!(9, 222, addr, len, prot, flags, fd, 0);
+        let p = unsafe { linux!(9, 222, addr, len, prot, flags, fd, 0) };
         (p >= 0).then(|| Self(p as *mut u8, len))
     }
     pub fn writable(len: usize) -> Result<Self, i32> {

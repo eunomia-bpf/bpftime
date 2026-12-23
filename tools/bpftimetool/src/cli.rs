@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::{executable, shm_json, Result};
+use bpftime_runtime::return_if;
 use std::io::{self, Write};
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
 
@@ -71,9 +71,7 @@ enum Command<'a> {
 fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut args = args.iter().map(AsRef::as_ref);
     let first = args.next().ok_or("a command is required")?;
-    if help(first.as_bytes()) {
-        return Ok(Command::Help(""));
-    }
+    return_if!(help(first.as_bytes()), Ok(Command::Help("")));
     let cmd = first.to_str().unwrap_or_default();
     let names = COMMANDS.split(',');
     if !names.clone().any(|s| s == cmd) {
@@ -111,9 +109,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut id = 0;
     while let Some(arg) = args.next() {
         let raw = arg.as_bytes();
-        if help(raw) {
-            return Ok(Command::Help(cmd));
-        }
+        return_if!(help(raw), Ok(Command::Help(cmd)));
         let long = raw.strip_prefix(b"--");
         let run_option = long.is_some() || pos.len() == 2;
         let mut value = |name: &str, duplicate: bool| -> Result<_> {

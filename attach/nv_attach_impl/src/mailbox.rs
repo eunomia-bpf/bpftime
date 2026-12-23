@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! One pinned mailbox per process. Its two flags transfer ownership between
 //! the device and the watcher. Stop the watcher before releasing either mapping.
 use crate::{device, log, Addr};
@@ -6,6 +7,7 @@ use bpftime_runtime::{
     bpftime_map_lookup_elem_with_origin, bpftime_map_update_elem_with_origin, state_mapping,
     trace_printk,
 };
+use bpftime_runtime::{return_if, some_or_return};
 use std::{
     sync::{
         atomic::{fence, AtomicBool, AtomicI32, Ordering::*},
@@ -58,37 +60,28 @@ struct Segment {
     device: usize,
     len: usize,
 }
-#[forbid(unsafe_code)]
 impl Segment {
     fn translate(self, p: usize) -> Option<usize> {
         let offset = p.checked_sub(self.host)?;
-        if self.device == 0 || offset >= self.len {
-            return None;
-        }
+        return_if!(self.device == 0 || offset >= self.len, None);
         self.device.checked_add(offset)
     }
 }
 static SEGMENT: Mutex<Option<Segment>> = Mutex::new(None);
 pub unsafe fn register() -> bool {
     let mut segment = SEGMENT.lock().unwrap();
-    if segment.is_some() {
-        return true;
-    }
-    let Some((base, len)) = state_mapping() else {
-        return false;
-    };
-    if cudaSetDeviceFlags(8) == 708 {
-        cudaGetLastError();
+    return_if!(segment.is_some(), true);
+    let (base, len) = some_or_return!(state_mapping(), false);
+    if unsafe { cudaSetDeviceFlags(8) } == 708 {
+        unsafe { cudaGetLastError() };
     }
     for i in (0..len).step_by(4096) {
-        base.add(i).read_volatile();
+        unsafe { base.add(i).read_volatile() };
     }
-    if cudaHostRegister(base.cast(), len, 3) != 0 {
-        return false;
-    }
-    let device =
-        device::output(|p| cudaHostGetDevicePointer(p, base.cast(), 0)).unwrap_or_else(|| {
-            cudaGetLastError();
+    return_if!(unsafe { cudaHostRegister(base.cast(), len, 3) } != 0, false);
+    let device = device::output(|p| unsafe { cudaHostGetDevicePointer(p, base.cast(), 0) })
+        .unwrap_or_else(|| {
+            unsafe { cudaGetLastError() };
             0
         });
     *segment = Some(Segment {
@@ -104,7 +97,7 @@ pub unsafe fn register() -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_unregister_host_memory(base: Addr) {
     if SEGMENT.lock().unwrap().take().is_some() {
-        cudaHostUnregister(base);
+        unsafe { cudaHostUnregister(base) };
     }
 }
 
@@ -113,15 +106,16 @@ pub unsafe extern "C" fn bpftime_gpu_unregister_host_memory(base: Addr) {
 /// each non-null result once with `bpftime_gpu_destroy_attach_state`.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> Option<Box<Context>> {
-    let host = device::output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2));
+    let host = device::output(|p| unsafe { cudaHostAlloc(p, size_of::<Mailbox>(), 2) });
     let host = host.filter(|p| !p.is_null())?;
-    host.write_bytes(0, 1);
-    let Some(device) = device::output(|p| cudaHostGetDevicePointer(p, host.cast(), 0)) else {
-        cudaFreeHost(host);
+    unsafe { host.write_bytes(0, 1) };
+    let Some(device) = device::output(|p| unsafe { cudaHostGetDevicePointer(p, host.cast(), 0) })
+    else {
+        unsafe { cudaFreeHost(host) };
         return None;
     };
     if bpftime_global_shm_is_initialized() {
-        register();
+        unsafe { register() };
     }
     Some(Box::new(Context { host, device }))
 }
@@ -132,7 +126,7 @@ pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> Option<Box<Context
 pub unsafe extern "C" fn bpftime_gpu_destroy_attach_state(ctx: Option<Box<Context>>) {
     if let Some(ctx) = ctx {
         stop();
-        cudaFreeHost(ctx.host);
+        unsafe { cudaFreeHost(ctx.host) };
     }
 }
 
@@ -152,27 +146,25 @@ extern "C" fn stop() {
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
     let mut watcher = WATCHER.lock().unwrap();
-    if watcher.is_some() {
-        return;
-    }
+    return_if!(watcher.is_some());
     let host = ctx.host as usize;
     // Only this watcher may service this mailbox. Keep the raw pointer
     // inside the callback, scoped to the lifetime promised by the caller.
     let serve = move || {
         let m = host as *mut Mailbox;
-        if (*m).request.load(Acquire) != 1 {
+        if unsafe { (*m).request.load(Acquire) } != 1 {
             return;
         }
-        (*m).request.store(0, Release);
-        let fd = (*m).map as i32;
-        let bytes = &(*m).key;
+        unsafe { (*m).request.store(0, Release) };
+        let fd = (unsafe { (*m).map }) as i32;
+        let bytes = unsafe { &(*m).key };
         let key = bytes.as_ptr();
-        let result = match (*m).op {
+        let result = match unsafe { (*m).op } {
             1 => {
-                let p = bpftime_map_lookup_elem_with_origin(fd, key, false) as u64;
+                let p = (unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) }) as u64;
                 let mut kind = 0i32;
                 if p == 0
-                    || (cuPointerGetAttribute((&raw mut kind).cast(), 2, p) == 0
+                    || ((unsafe { cuPointerGetAttribute((&raw mut kind).cast(), 2, p) }) == 0
                         && matches!(kind, 2 | 4))
                 {
                     p
@@ -182,17 +174,18 @@ pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
                 }
             }
             2 => {
-                let value = (*m).value.as_ptr();
-                bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) as u64
+                let value = unsafe { (*m).value.as_ptr() };
+                (unsafe { bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) })
+                    as u64
             }
-            3 => bpftime_map_delete_elem_with_origin(fd, key, false) as u64,
+            3 => (unsafe { bpftime_map_delete_elem_with_origin(fd, key, false) }) as u64,
             6 => {
                 let len = u32::from_ne_bytes(*bytes[1000..].first_chunk().unwrap());
                 let args = bytes[1008..].as_chunks::<8>().0;
                 let arg = |i: usize| u64::from_ne_bytes(args[i]);
-                trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2))
+                unsafe { trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2)) }
             }
-            14 => ((std::process::id() as u64) << 32) | gettid() as u64,
+            14 => ((std::process::id() as u64) << 32) | (unsafe { gettid() }) as u64,
             501 => {
                 if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(&bytes[..10000]) {
                     log(2, &text.to_string_lossy());
@@ -201,9 +194,9 @@ pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
             }
             _ => 0,
         };
-        (*m).result = result;
+        unsafe { (*m).result = result };
         fence(SeqCst);
-        (*m).response.store(1, SeqCst);
+        unsafe { (*m).response.store(1, SeqCst) };
         fence(SeqCst);
     };
     STOP.store(false, Release);
@@ -217,7 +210,7 @@ pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
         .ok();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        atexit(stop);
+        unsafe { atexit(stop) };
     });
 }
 #[no_mangle]

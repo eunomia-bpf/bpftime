@@ -31,3 +31,6 @@ required-features = ["cli"]
 
 [build-dependencies]
 bpftime_build = { path = "../build" }
+
+[lints]
+workspace = true

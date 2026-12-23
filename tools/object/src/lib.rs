@@ -17,6 +17,7 @@ extern "C" {
 
 pub struct Object(Handle);
 
+#[allow(unsafe_code)]
 impl Object {
     pub fn open(path: &CStr) -> Option<Self> {
         let obj = unsafe { bpf_object__open(path.as_ptr()) };
@@ -45,6 +46,7 @@ impl Object {
     }
 }
 
+#[allow(unsafe_code)]
 impl Drop for Object {
     fn drop(&mut self) {
         unsafe { bpf_object__close(self.0) }
@@ -61,24 +63,27 @@ pub struct Program {
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_object_open(path: *const c_char) -> Handle {
     if path.is_null() {
         return core::ptr::null_mut();
     }
-    bpf_object__open(path)
+    unsafe { bpf_object__open(path) }
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_object_close(obj: Handle) {
-    bpf_object__close(obj)
+    unsafe { bpf_object__close(obj) }
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_object_program(obj: Handle, name: *const c_char) -> Program {
     if !obj.is_null() {
         let elf = core::mem::ManuallyDrop::new(Object(obj));
         for (label, code) in elf.programs() {
-            if name.is_null() || label == CStr::from_ptr(name) {
+            if name.is_null() || label == unsafe { CStr::from_ptr(name) } {
                 return Program {
                     name: label.as_ptr(),
                     insns: code.as_ptr().cast(),

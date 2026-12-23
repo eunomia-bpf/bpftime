@@ -39,21 +39,21 @@ impl RawLock {
         // pthread_mutexattr_t fits 16 bytes on Darwin, 8 on Linux.
         let mut attr = [0u64; 2];
         let a = attr.as_mut_ptr();
-        let mut ok = pthread_mutexattr_init(a) == 0;
+        let mut ok = unsafe { pthread_mutexattr_init(a) } == 0;
         if ok {
-            ok = pthread_mutexattr_setpshared(a, 1) == 0; // PROCESS_SHARED
+            ok = unsafe { pthread_mutexattr_setpshared(a, 1) } == 0; // PROCESS_SHARED
             #[cfg(target_os = "linux")]
             if ok {
-                ok = pthread_mutexattr_setrobust(a, 1) == 0; // ROBUST
+                ok = unsafe { pthread_mutexattr_setrobust(a, 1) } == 0; // ROBUST
             }
-            ok = ok && pthread_mutex_init(self.mutex.get(), a) == 0;
-            pthread_mutexattr_destroy(a);
+            ok = ok && unsafe { pthread_mutex_init(self.mutex.get(), a) } == 0;
+            unsafe { pthread_mutexattr_destroy(a) };
         }
         self.state.store(ok as u32, Release);
         ok
     }
     pub unsafe fn destroy(&self) {
-        if self.ready() && pthread_mutex_destroy(self.mutex.get()) == 0 {
+        if self.ready() && unsafe { pthread_mutex_destroy(self.mutex.get()) } == 0 {
             self.state.store(0, Release);
         }
     }
@@ -70,7 +70,7 @@ impl RawLock {
         (rc == 0).then(|| ShmLockGuard(self, PhantomData))
     }
     pub unsafe fn release(&self) {
-        pthread_mutex_unlock(self.mutex.get());
+        unsafe { pthread_mutex_unlock(self.mutex.get()) };
     }
 }
 // Only the acquiring thread can drop this ownership token.

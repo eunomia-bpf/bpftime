@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 extern crate std;
 use super::*;
 const PID: i16 = offset_of!(TaskStruct, pid) as i16;
@@ -102,7 +103,6 @@ fn code(pid: i16, addr: u64) -> Vec<u64> {
     v
 }
 #[test]
-#[forbid(unsafe_code)]
 fn direct_reads_require_nonnull_task_and_stop_at_pointer_fields() {
     let check = |v: &[u64]| {
         check::loads(
@@ -132,7 +132,6 @@ fn direct_reads_require_nonnull_task_and_stop_at_pointer_fields() {
 }
 
 #[test]
-#[forbid(unsafe_code)]
 fn selector_requires_a_complete_bounded_copy() {
     let info = [0u32, 42, 0, 0];
     let addr = info.as_ptr() as u64;

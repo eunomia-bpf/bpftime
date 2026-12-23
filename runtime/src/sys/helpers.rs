@@ -22,7 +22,7 @@ pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(target_os = "linux")]
 pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
     let dir = (-100isize) as usize;
-    super::raw(nr, [dir, path.as_ptr() as usize, a, b, 0, 0])
+    unsafe { super::raw(nr, [dir, path.as_ptr() as usize, a, b, 0, 0]) }
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn single_threaded() -> bool {
@@ -67,17 +67,19 @@ pub extern "C" fn node() -> u64 {
 pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
     // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
     let readv = if X86 { 310 } else { 270 };
-    let rc = super::raw(
-        readv + write as usize,
-        [
-            pid as usize,
-            local.as_ptr() as usize,
-            local.len(),
-            remote.as_ptr() as usize,
-            1,
-            0,
-        ],
-    );
+    let rc = unsafe {
+        super::raw(
+            readv + write as usize,
+            [
+                pid as usize,
+                local.as_ptr() as usize,
+                local.len(),
+                remote.as_ptr() as usize,
+                1,
+                0,
+            ],
+        )
+    };
     rc.max(0) as usize
 }
 #[inline(always)]
@@ -96,13 +98,14 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
             ) -> i32;
         }
         let mut copied = 0;
-        mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) == 0 && copied == size
+        (unsafe { mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) } == 0)
+            && copied == size
     };
     #[cfg(target_os = "linux")]
     let ok = {
         let pid = if pid == 0 { local_pid() } else { pid };
         let (local, remote) = if write { (src, dst) } else { (dst, src) };
-        transfer(pid, &[[local, size]], [remote, size], write) == size
+        (unsafe { transfer(pid, &[[local, size]], [remote, size], write) }) == size
     };
     return_if!(ok, 0);
     -EFAULT
@@ -121,11 +124,11 @@ mod vdso {
         extern "C" {
             fn getauxval(key: usize) -> usize;
         }
-        let base = getauxval(33) as *const u8; // AT_SYSINFO_EHDR
+        let base = unsafe { getauxval(33) } as *const u8; // AT_SYSINFO_EHDR
         return_if!(base.is_null());
         use bpftime_attach_common::elf;
-        let (phoff, phnum) = elf::program_table(&*base.cast());
-        let headers = core::slice::from_raw_parts(base.add(phoff).cast(), phnum);
+        let (phoff, phnum) = elf::program_table(unsafe { &*base.cast() });
+        let headers = unsafe { core::slice::from_raw_parts(base.add(phoff).cast(), phnum) };
         // The PT_LOAD covering the ELF header can already be relocated.
         // Translate virtual addresses relative to it, including symbol values.
         let load = headers
@@ -138,10 +141,11 @@ mod vdso {
         };
         let address = |vaddr: usize| {
             let offset = vaddr.wrapping_sub(load.vaddr);
-            (offset < load.filesz).then(|| base.add(offset))
+            (offset < load.filesz).then(|| unsafe { base.add(offset) })
         };
-        let dynamic =
-            core::slice::from_raw_parts(base.add(ph.offset).cast::<[usize; 2]>(), ph.filesz / 16);
+        let dynamic = unsafe {
+            core::slice::from_raw_parts(base.add(ph.offset).cast::<[usize; 2]>(), ph.filesz / 16)
+        };
         let table = |tag| {
             dynamic
                 .iter()
@@ -152,9 +156,9 @@ mod vdso {
         let (Some(hash), Some(strings), Some(symbols)) = (table(4), table(5), table(6)) else {
             return;
         };
-        let count = hash.cast::<u32>().add(1).read() as usize;
-        for sym in core::slice::from_raw_parts(symbols.cast::<[usize; 3]>(), count) {
-            let name = CStr::from_ptr(strings.add(sym[0] as u32 as usize).cast());
+        let count = unsafe { hash.cast::<u32>().add(1).read() } as usize;
+        for sym in unsafe { core::slice::from_raw_parts(symbols.cast::<[usize; 3]>(), count) } {
+            let name = unsafe { CStr::from_ptr(strings.add(sym[0] as u32 as usize).cast()) };
             let Some(addr) = address(sym[1]) else {
                 continue;
             };

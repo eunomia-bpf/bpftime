@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
@@ -8,7 +9,11 @@ unsafe extern "C" {
     safe fn cuInit(flags: u32) -> i32;
 }
 
-#[cfg(any(not(test), native_tests))]
+#[cfg(all(
+    feature = "notifier",
+    any(all(not(test), feature = "preload"), all(test, native_tests)),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) fn present(key: &CStr) -> bool {
     with_env(key, |s| s.is_some())
 }
@@ -96,9 +101,7 @@ pub(super) fn bpftime_start_up() -> i32 {
 pub(super) fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
     loop {
         let n = fd.read(buf);
-        if n != -4 {
-            return usize::try_from(n).ok();
-        }
+        return_if!(n != -4, usize::try_from(n).ok());
     }
 }
 fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
@@ -116,13 +119,11 @@ pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
     Ok(len)
 }
 
-#[forbid(unsafe_code)]
 fn number(bytes: &[u8]) -> Option<u32> {
     let bytes = bytes.trim_ascii_start();
     let digits = bytes.split(|b| !b.is_ascii_digit()).next()?;
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
-#[forbid(unsafe_code)]
 pub(super) fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     let start = 9 - n.checked_ilog10().unwrap_or(0) as usize;
     for b in buf[start..].iter_mut().rev() {
@@ -197,7 +198,6 @@ pub(super) fn tracepoint_id(id: u32) -> u32 {
     }
     id
 }
-#[forbid(unsafe_code)]
 fn syscall_id(event: &[u8]) -> Option<u32> {
     let (name, exit) = match event {
         b"raw_syscalls/sys_enter" => return Some(BASE),
@@ -224,9 +224,10 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
 }
 pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
-    if event_list(p) {
-        return matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0);
-    }
+    return_if!(
+        event_list(p),
+        matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0)
+    );
     if let Some(relative) = trace(p) {
         let event = relative.strip_prefix(b"events/")?.strip_suffix(b"/id")?;
         return_if!(read_number(path, b"").is_ok_and(|n| n != 0), None);
@@ -248,7 +249,6 @@ pub(super) fn writable(flags: i32) -> bool {
     flags & (3 | 0o100 | 0o1000) != 0
 }
 
-#[forbid(unsafe_code)]
 pub(super) fn redirect_at(
     fd: i32,
     file: Option<&CStr>,
@@ -286,7 +286,6 @@ ffffffff81200700 T x86_fsbase_write_task
 ffffffff81200800 T tls_set
 ffffffff82000000 T _etext
 ";
-#[forbid(unsafe_code)]
 fn hidden(data: &[u8]) -> bool {
     data.split(|&b| b == b'\n').all(|line| {
         line.iter()
@@ -294,7 +293,6 @@ fn hidden(data: &[u8]) -> bool {
             .is_none_or(|i| line.iter().take(i).all(|&b| b == b'0'))
     })
 }
-#[forbid(unsafe_code)]
 fn rewrite(data: &mut [u8], next: &mut u64) {
     const FS: u64 = 0xffffffff81200700;
     const TLS: u64 = 0xffffffff81200800;
@@ -326,7 +324,6 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         }
     }
 }
-#[forbid(unsafe_code)]
 fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
         match io(Io::Write(fd.0, bytes)) {
@@ -340,7 +337,6 @@ fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
 
 // Rewrite complete lines in bounded chunks. A partial read must never
 // publish a truncated symbol table.
-#[forbid(unsafe_code)]
 fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let Ok(src) = sys::open_cstr(path, 0, 0) else {
         return write(dst, FALLBACK);
@@ -365,9 +361,7 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
         rewrite(lines, &mut next);
         write(dst, lines)?;
         any |= end > 0;
-        if n == 0 {
-            return if any { Some(()) } else { write(dst, FALLBACK) };
-        }
+        return_if!(n == 0, if any { Some(()) } else { write(dst, FALLBACK) });
         left = data.len().checked_sub(end)?;
         data.copy_within(end.., 0);
     }
@@ -401,7 +395,6 @@ fn directory<T>(f: impl FnOnce(&mut Directory, i32) -> T) -> T {
     }
     result
 }
-#[forbid(unsafe_code)]
 extern "C" fn cleanup() {
     directory(|dir, pid| {
         return_if!(dir.pid != pid);
@@ -433,7 +426,6 @@ extern "C" fn cleanup() {
         dir.pid = 0;
     })
 }
-#[forbid(unsafe_code)]
 impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
         let n = env(c"TMPDIR", |tmp| {
@@ -465,7 +457,6 @@ fn kallsyms(path: &[u8]) -> bool {
     path == b"/proc/kallsyms"
 }
 
-#[forbid(unsafe_code)]
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
     return_if!(writable && event_list(p), None);

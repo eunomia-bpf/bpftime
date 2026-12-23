@@ -23,3 +23,6 @@ required-features = ["native-tests"]
 
 [dev-dependencies]
 bpftime_perf_event = { path = "../perf_event_attach_impl" }
+
+[lints]
+workspace = true
