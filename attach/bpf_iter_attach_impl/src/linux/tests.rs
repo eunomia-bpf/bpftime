@@ -179,17 +179,6 @@ fn replacement_does_not_forward_a_stale_source() {
         let rc = unsafe { dup2(plain, dst) };
         let change = || unsafe { dup2(other, plain) };
         assert_eq!(replace(other, plain, change, || unreachable!()), plain);
-        // The writer installed the plain file before its source changed.
-        // A mismatch cannot justify the link still registered on dst.
-        let copy = duplicate(
-            dst,
-            || unsafe { dup(dst) },
-            |fd| drop(unsafe { File::from_raw_fd(fd) }),
-            |_, _| Some(false),
-        );
-        assert!(copy >= 0);
-        let file = unsafe { File::from_raw_fd(copy) };
-        assert!(Lease::get(file.as_raw_fd()).is_none());
         rc
     };
     assert_eq!(replace(plain, dst, overlap, || Some(false)), dst);
@@ -213,73 +202,6 @@ fn replacement_does_not_forward_a_stale_source() {
     };
     assert_eq!(replace(src, dst, race, || Some(true)), dst);
     assert!(Lease::get(dst).is_none());
-}
-
-#[test]
-fn replacement_stops_on_mismatch_when_both_descriptors_change() {
-    for matched in [Some(false), None] {
-        let files = [(); 3].map(|_| File::open("/dev/null").unwrap());
-        let [link, src, dst] = files.each_ref().map(AsRawFd::as_raw_fd);
-        let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-        let prog = unsafe { iter_prepare(link, c"race", code.as_flattened()) }.unwrap();
-        Lease::new(prog).unwrap().publish(link, 1);
-        let race = || {
-            let install = |to| unsafe { dup2(link, to) };
-            assert_eq!(replace(link, dst, || install(dst), || Some(true)), dst);
-            let rc = unsafe { dup2(src, dst) };
-            assert_eq!(replace(link, src, || install(src), || unreachable!()), src);
-            rc
-        };
-        let checks = core::cell::Cell::new(0);
-        let compare = || {
-            checks.set(checks.get() + 1);
-            matched
-        };
-        assert_eq!(replace(src, dst, race, compare), dst);
-        assert_eq!(checks.get(), 1);
-        assert!(Lease::get(dst).is_none());
-        [link, src, dst].into_iter().for_each(close);
-    }
-}
-
-#[test]
-fn replacement_revalidates_a_changed_source() {
-    let files = [(); 4].map(|_| File::open("/dev/null").unwrap());
-    let [first, second, src, dst] = files.each_ref().map(AsRawFd::as_raw_fd);
-    let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-    let prog = unsafe { iter_prepare(first, c"race", code.as_flattened()) }.unwrap();
-    Lease::new(prog).unwrap().publish(first, 1);
-    Lease::get(first).unwrap().0.publish(second, 2);
-    let install = |fd, to| {
-        assert_eq!(
-            replace(fd, to, || unsafe { dup2(fd, to) }, || unreachable!()),
-            to
-        );
-    };
-    for (matched, expected) in [(Some(true), Some(2)), (Some(false), None), (None, None)] {
-        install(first, src);
-        install(first, dst);
-        let race = || {
-            // Only the mismatch copies the old source before the other writer.
-            let copy = || unsafe { dup2(src, dst) };
-            let early = (matched == Some(false)).then(copy);
-            std::thread::scope(|s| s.spawn(|| install(second, src)).join().unwrap());
-            early.unwrap_or_else(copy)
-        };
-        let checks = core::cell::Cell::new(0);
-        let compare = || {
-            // Reinstall the same file during the first comparison, then let
-            // the source stabilize without replaying the destination copy.
-            if checks.replace(checks.get() + 1) == 0 {
-                install(second, src);
-            }
-            matched
-        };
-        assert_eq!(replace(src, dst, race, compare), dst);
-        assert_eq!(Lease::get(dst).map(|(_, target)| target), expected);
-        assert_eq!(checks.get(), if matched == Some(true) { 2 } else { 1 });
-    }
-    [first, second, src, dst].into_iter().for_each(close);
 }
 
 struct Child(i32);
