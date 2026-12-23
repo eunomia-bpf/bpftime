@@ -7,10 +7,13 @@ const EBUSY: i32 = 16;
 const ENOSPC: i32 = 28;
 const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 
+#[cfg(test)]
+use tests::{bpf_map_lookup_elem, libbpf_num_possible_cpus};
+
 unsafe extern "C" {
-    #[cfg_attr(test, link_name = "test_libbpf_num_possible_cpus")]
+    #[cfg(not(test))]
     safe fn libbpf_num_possible_cpus() -> i32;
-    #[cfg_attr(test, link_name = "test_bpf_map_lookup_elem")]
+    #[cfg(not(test))]
     fn bpf_map_lookup_elem(fd: i32, key: Key, value: *mut u8) -> i32;
     fn bpf_map_update_elem(fd: i32, key: Key, value: Key, flags: u64) -> i32;
     fn bpf_map_delete_elem(fd: i32, key: Key) -> i32;
@@ -64,10 +67,17 @@ pub(super) fn size(a: Attr) -> usize {
 }
 pub(super) unsafe fn init(slot: i32, a: Attr, p: Ptr) {
     let slot = slot as u32;
-    let id = a.kernel_bpf_map_id as i32;
     if a.ty == PERF {
-        return p.cast::<perf::Perf>().write(perf::Perf::new(slot, id));
+        let perf = perf::Perf::new(slot, a.kernel_bpf_map_id as i32);
+        p.cast::<perf::Perf>().write(perf);
+    } else {
+        p.cast::<Map>().write(map(slot, a));
     }
+}
+
+#[forbid(unsafe_code)]
+fn map(slot: u32, a: Attr) -> Map {
+    let id = a.kernel_bpf_map_id as i32;
     let (bytes, slots, cpus) = layout(a);
     let mut m = Map {
         ty: a.ty,
@@ -88,7 +98,7 @@ pub(super) unsafe fn init(slot: i32, a: Attr, p: Ptr) {
             }
         }
     }
-    p.cast::<Map>().write(m);
+    m
 }
 
 // The runtime owns slot lifetimes. Publish the kernel id and fd+1 together.
@@ -130,7 +140,8 @@ fn local_slot(slot: u32) -> Option<&'static Local> {
 
 // Only the calling thread survives fork. Keep published descriptors and
 // mappings, but discard inherited pins, retirement and unfinished publication.
-pub(super) unsafe fn after_fork() {
+#[forbid(unsafe_code)]
+pub(super) fn after_fork() {
     for slot in LOCAL.iter().take(LOCAL_END.load(Relaxed)) {
         if slot.users.load(Relaxed) != 0 {
             if matches!(slot.handle.load(Relaxed), 0 | BUSY) {
@@ -225,13 +236,9 @@ impl Local {
         if cached != 0 && cached >> 32 == id as u32 as u64 {
             return Ok((cached as u32 - 1) as i32);
         }
-        if self
-            .handle
+        self.handle
             .compare_exchange(cached, BUSY, SeqCst, Acquire)
-            .is_err()
-        {
-            return Err(-EBUSY);
-        }
+            .map_err(|_| -EBUSY)?;
         if cached != 0 {
             // Either a reader sees BUSY or its pin is visible here. Even
             // reuse of the same numeric fd cannot race a borrowed handle.
@@ -258,7 +265,7 @@ impl Map {
         lookup: impl FnOnce(*mut u8) -> i32,
     ) -> Result<*mut u8, i32> {
         let n = match self.ty {
-            PERCPU => stride(size) * self.cpus as usize,
+            PERCPU => stride(size).saturating_mul(self.cpus as usize),
             _ => size as usize,
         };
         let slots = self.slots as usize;
@@ -328,16 +335,15 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
             return Err(-EINVAL);
         }
         let i = index();
-        if i > i32::MAX as u32 || i >= (*p.cast::<perf::Perf>()).count {
-            return Err(-EINVAL);
-        }
-        return Ok(p.cast());
+        return (i <= i32::MAX as u32 && i < (*p.cast::<perf::Perf>()).count)
+            .then_some(p.cast())
+            .ok_or(-EINVAL);
     }
     let m = &*p.cast::<Map>();
-    let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
     if m.ty == ARRAY && k.is_null() {
         return Err(-EINVAL);
     }
+    let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
     let (pin, fd);
     let (base, size, count, step, mapped) = if m.ty == ARRAY && m.id <= 0 {
         (values, m.size, m.count, m.size as usize, None)
@@ -357,7 +363,7 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
                 Update(v, flags) => bpf_map_update_elem(fd, k, v, flags),
                 Delete => bpf_map_delete_elem(fd, k),
             };
-            return if rc == 0 { Ok(null_mut()) } else { Err(rc) };
+            return (rc == 0).then_some(null_mut()).ok_or(rc);
         }
         (base, size, l.count.load(Relaxed), stride(size), Some(l))
     };
@@ -365,7 +371,7 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
     if i >= count {
         return Err(-ENOENT);
     }
-    let dst = base.add(i as usize * step);
+    let dst = base.wrapping_add((i as usize).checked_mul(step).ok_or(-EINVAL)?);
     match op {
         Lookup => return Ok(dst),
         _ if mapped.is_some_and(|l| l.readonly.load(Relaxed)) => return Err(-EPERM),
@@ -436,7 +442,7 @@ fn dense_walk_restarts_only_for_array_keys_out_of_range() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     extern crate std;
     use super::*;
     use std::{
@@ -454,98 +460,64 @@ mod tests {
         static INFO_FD: core::cell::Cell<Option<i32>> = const { core::cell::Cell::new(None) };
     }
 
-    // Only BPF_MAP_CREATE and BPF_OBJ_GET_INFO_BY_FD use this fixed test prefix.
-    fn bpf(cmd: i32, attr: [u64; 2]) -> i32 {
-        extern "C" {
-            fn syscall(number: i64, ...) -> i64;
-        }
-        let nr = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("linux", "x86_64") => 321,
-            ("linux", "aarch64" | "riscv64") => 280,
-            _ => return -38, // ENOSYS
-        };
-        let rc = unsafe { syscall(nr, cmd, attr.as_ptr(), size_of::<[u64; 2]>()) };
-        if rc < 0 {
-            return -errno();
-        }
-        rc as i32
-    }
+    const DEVICES: [(i32, &str); 3] = [(41, "/dev/null"), (42, "/dev/zero"), (43, "/dev/full")];
 
-    // Only the stand-in descriptors need synthetic metadata.
-    #[export_name = "test_bpf_obj_get_info_by_fd"]
-    extern "C" fn map_info(fd: i32, info: &mut Info, _: &mut u32) -> i32 {
+    // Only stand-ins need synthetic metadata. Kernel maps use the real query.
+    pub(crate) fn stand_in(fd: i32) -> Option<Info> {
         INFO_FD.set(Some(fd));
-        let Ok(path) = std::fs::read_link(std::format!("/proc/self/fd/{fd}")) else {
-            return -1;
-        };
-        info.size = VALUE_SIZE.get().0;
-        info.id = match path.to_str() {
-            Some("/dev/null") => 41,
-            Some("/dev/zero") => 42,
-            Some("/dev/full") => 43,
-            _ => {
-                // BPF_OBJ_GET_INFO_BY_FD
-                let len = size_of::<Info>() as u64;
-                return bpf(15, [fd as u64 | (len << 32), info as *mut Info as u64]);
-            }
-        };
-        0
+        let path = std::fs::read_link(std::format!("/proc/self/fd/{fd}")).ok()?;
+        let name = path.to_str()?;
+        let (id, _) = DEVICES.into_iter().find(|&(_, path)| path == name)?;
+        Some(Info {
+            id,
+            size: VALUE_SIZE.get().0,
+            ..Info::default()
+        })
     }
 
-    fn open(path: &str) -> Result<Fd, i32> {
-        Ok(Fd(File::open(path).unwrap().into_raw_fd()))
+    impl Fd {
+        pub(crate) fn open(id: i32) -> Result<Self, i32> {
+            let (_, path) = DEVICES
+                .into_iter()
+                .find(|&(key, _)| key == id)
+                .ok_or(-ENOENT)?;
+            Ok(Fd(File::open(path).unwrap().into_raw_fd()))
+        }
     }
 
-    // Exercise the hook without requiring permission to create kernel maps.
-    #[export_name = "test_bpf_map_get_fd_by_id"]
-    extern "C" fn open_by_id(id: i32) -> i32 {
-        match id {
-            41 => open("/dev/null").unwrap().take(),
-            42 => open("/dev/zero").unwrap().take(),
-            _ => -ENOENT,
+    fn attr(ty: i32, value_size: u32, max_ents: u32) -> Attr {
+        Attr {
+            ty,
+            value_size,
+            max_ents,
+            kernel_bpf_map_id: 41,
+            ..Attr::default()
         }
     }
 
     fn test_map(slot: u32) -> Map {
-        Map {
-            ty: HASH,
-            bytes: 8,
-            size: 4,
-            count: 2,
-            id: 41,
-            cpus: 1,
-            slot,
-            slots: 256,
-            next: AtomicUsize::new(0),
-        }
+        map(slot, attr(HASH, 4, 2))
     }
 
-    #[export_name = "test_libbpf_num_possible_cpus"]
-    extern "C" fn possible_cpus() -> i32 {
+    pub(super) fn libbpf_num_possible_cpus() -> i32 {
         4
     }
 
     // Echo the key via a kernel copy so a bad address produces a real EFAULT.
-    #[export_name = "test_bpf_map_lookup_elem"]
-    unsafe extern "C" fn lookup_elem(_: i32, key: Key, value: *mut u8) -> i32 {
-        #[repr(C)]
-        struct Iovec {
-            base: Key,
-            len: usize,
-        }
+    pub(super) unsafe fn bpf_map_lookup_elem(_: i32, key: Key, value: *mut u8) -> i32 {
         extern "C" {
             fn process_vm_readv(
                 pid: i32,
-                dst: &Iovec,
+                dst: &[usize; 2],
                 n: usize,
-                src: &Iovec,
+                src: &[usize; 2],
                 m: usize,
                 flags: usize,
             ) -> isize;
         }
         let len = VALUE_SIZE.get().1;
-        let dst = Iovec { base: value, len };
-        let src = Iovec { base: key, len };
+        let dst = [value as usize, len];
+        let src = [key as usize, len];
         if process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == len as isize {
             0
         } else {
@@ -555,7 +527,7 @@ mod tests {
 
     extern "C" {
         fn fork() -> i32;
-        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn waitpid(pid: i32, status: &mut i32, options: i32) -> i32;
         fn _exit(status: i32) -> !;
     }
 
@@ -583,13 +555,7 @@ mod tests {
         width: usize,
         run: impl for<'a> FnOnce(&'a Map, &'a Lookup<'a>),
     ) {
-        let a = Attr {
-            ty,
-            value_size,
-            max_ents: 1,
-            kernel_bpf_map_id: 41,
-            ..Attr::default()
-        };
+        let a = attr(ty, value_size, 1);
         VALUE_SIZE.set((value_size, width));
         unsafe {
             let len = size(a);
@@ -736,9 +702,9 @@ mod tests {
     #[test]
     fn warm_hit_skips_info_and_recycling_closes_the_old_fd() {
         // BPF_MAP_CREATE: one array element, four-byte key and eight-byte value.
-        let map = match Fd::new(bpf(0, [2 | (4 << 32), 8 | (1 << 32)])) {
+        let map = match Fd::new(unsafe { perf::bpf_map_create(2, null(), 4, 8, 1, null_mut()) }) {
             Ok(fd) => fd,
-            Err(-1 | -13 | -38) => open("/dev/zero").unwrap(), // EPERM, EACCES, ENOSYS
+            Err(-1 | -13 | -38) => Fd::open(42).unwrap(), // EPERM, EACCES, ENOSYS
             Err(e) => panic!("map creation failed: {e}"),
         };
         let id = map.info().unwrap().id;
@@ -762,7 +728,7 @@ mod tests {
             fn dup2(old: i32, new: i32) -> i32;
         }
         let slot = &LOCAL[8];
-        let fd = slot.get_or_open(41, || open("/dev/null")).unwrap();
+        let fd = slot.get_or_open(41, || Fd::open(41)).unwrap();
         let (mut reader, writer) = std::io::pipe().unwrap();
         // Atomically close the cached fd and reuse its exact number.
         let mut host = unsafe {
@@ -770,7 +736,7 @@ mod tests {
             File::from_raw_fd(fd)
         };
         drop(writer);
-        let new = slot.get_or_open(43, || open("/dev/full")).unwrap();
+        let new = slot.get_or_open(43, || Fd::open(43)).unwrap();
         assert_eq!(INFO_FD.take(), Some(fd));
         assert_ne!(new, fd);
         host.write_all(b"x").unwrap();
@@ -788,7 +754,7 @@ mod tests {
                 assert_eq!(slot.handle.load(Acquire), BUSY);
                 let reader = thread::spawn(|| LOCAL[9].get_or_open(41, || Err(-ENOENT)));
                 assert_eq!(reader.join().unwrap(), Err(-EBUSY));
-                open("/dev/null")
+                Fd::open(41)
             })
             .unwrap();
         assert_eq!(slot.get_or_open(41, || Err(-ENOENT)), Ok(published));

@@ -2,7 +2,7 @@
 use super::*;
 
 extern "C" {
-    fn bpf_map_create(
+    pub(super) fn bpf_map_create(
         ty: i32,
         name: *const c_char,
         key: u32,
@@ -16,7 +16,7 @@ extern "C" {
         license: *const c_char,
         insns: *const Insn,
         len: usize,
-        opts: *mut LoadOpts,
+        opts: &mut LoadOpts,
     ) -> i32;
     fn user_ring_buffer__new(fd: i32, opts: Ptr) -> Ptr;
     fn user_ring_buffer__free(rb: Ptr);
@@ -233,19 +233,20 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
     // The name and attr live through their respective calls. Keep all
     // descriptors owned until both perf ioctls succeed.
-    let (rb, perf, ring_id, event, prog);
-    unsafe {
+    let (ring_id, event, prog) = unsafe {
         let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
-        rb = Fd::new(fd).ok()?;
-        ring_id = rb.info()?.id;
-        perf = Fd::open(id).ok()?;
-        event = Fd::new(syscall(PERF_EVENT_OPEN, attr.as_ptr(), 0, -1, -1, 8usize) as i32).ok()?;
-        prog = load(rb.0, perf.0)?;
+        let rb = Fd::new(fd).ok()?;
+        let ring_id = rb.info()?.id;
+        let perf = Fd::open(id).ok()?;
+        let event =
+            Fd::new(syscall(PERF_EVENT_OPEN, attr.as_ptr(), 0, -1, -1, 8usize) as i32).ok()?;
+        let prog = load(rb.0, perf.0)?;
         // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
         if ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0 {
             return None;
         }
-    }
+        (ring_id, event, prog)
+    };
     d.event.store(event.take(), Relaxed);
     d.prog.store(prog.take(), Relaxed);
     d.owner.store(getpid(), Release);

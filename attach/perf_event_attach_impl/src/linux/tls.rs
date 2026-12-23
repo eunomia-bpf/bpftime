@@ -1,37 +1,19 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::*;
 
-// glibc tcbhead_t has two self pointers. Verify the tid offset on
-// this thread and validate every candidate against the target task list.
-fn tid_offset() -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let base: *const u8;
-        core::arch::asm!("mov {}, fs:[0]",out(reg)base);
-        if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
-            let id = linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32;
-            return core::iter::once(0x2d0)
-                .chain((0x100..=0x600).step_by(4))
-                .find(|&i| base.add(i).cast::<i32>().read() == id);
-        }
-    }
-    None
-}
-#[forbid(unsafe_code)]
 fn is_tcb(bytes: &[u8], base: u64) -> bool {
     let addr = base.to_ne_bytes();
     bytes.starts_with(&addr) && bytes.get(16..24) == Some(&addr)
 }
-#[forbid(unsafe_code)]
-fn region(s: &[u8]) -> Option<(u64, usize)> {
-    let mut fields = s.splitn(3, |&b| b == b'-' || b == b' ');
-    let start = number(fields.next()?, 16)?;
-    let end = number(fields.next()?, 16)?;
+fn region(start: u64, end: u64, perms: [u8; 4], line: &[u8]) -> Option<(u64, usize)> {
     let size = end.checked_sub(start)?;
     if size < 4096
-        || !matches!(fields.next()?, [b'r', b'w', _, b'p', ..])
-        || s.contains(&b'/')
-        || s.split(|&b| b == b' ')
+        || !matches!(perms, [b'r', b'w', _, b'p'])
+        || !line.ends_with(b"\n")
+        || line.contains(&b'/')
+        || line
+            .split(u8::is_ascii_whitespace)
             .any(|f| matches!(f, b"[heap]" | b"[stack]" | b"[vvar]" | b"[vdso]"))
     {
         return None;
@@ -59,8 +41,8 @@ impl Tls {
         if self.scans.iter().any(|&(p, t)| p == pid && now < t) {
             return 0;
         }
-        self.queue.len = 0;
-        self.tids.len = 0;
+        self.queue.clear();
+        self.tids.clear();
         if let Some(off) = tid_offset() {
             ids(pid, |t| {
                 self.tids.push(t);
@@ -68,7 +50,7 @@ impl Tls {
             self.scan(pid, off);
         }
         self.scans.retain(|v| v.0 != pid);
-        let delay = if self.queue.len == 0 { 30 } else { 1 };
+        let delay = if self.queue.is_empty() { 30 } else { 1 };
         self.scans.push((pid, now + delay * SECOND));
         self.cache.iter().find(key).map_or(0, |v| v.2)
     }
@@ -85,40 +67,33 @@ impl Tls {
         let Some(file) = File::open(pid, 0, c"maps") else {
             return;
         };
-        let mut lines = [0; 8192];
-        let mut used = 0;
-        while let Some(rest) = lines.get_mut(used..) {
-            let n = file.read(rest);
-            if n == 0 {
-                break;
-            }
-            let end = used + n;
-            let mut parts = lines[..end].split(|&b| b == b'\n');
-            used = parts.next_back().unwrap_or_default().len();
-            for (addr, len) in parts.filter_map(region) {
-                if !copy(pid, addr, &mut self.buf[..len]) {
-                    continue;
-                }
-                for i in (0..=len - off - 4).step_by(16) {
+        let fill = |buf: &mut [u8]| file.read(buf);
+        maps::headers::<8192>(fill, |lo, hi, perms, line| {
+            let Some((addr, len)) = region(lo, hi, perms, line) else {
+                return false;
+            };
+            if copy(pid, addr, &mut self.buf[..len]) {
+                for i in (0..len).step_by(16) {
                     let base = addr + i as u64;
                     let tcb = &self.buf[i..len];
-                    if is_tcb(tcb, base) {
-                        let id = tcb[off..].first_chunk().copied();
-                        if let Some(id) = id {
-                            self.record(pid, base, i32::from_ne_bytes(id));
-                        }
+                    if !is_tcb(tcb, base) {
+                        continue;
                     }
+                    let Some(&id) = tcb.get(off..).and_then(<[_]>::first_chunk) else {
+                        break;
+                    };
+                    self.record(pid, base, i32::from_ne_bytes(id));
                 }
             }
-            lines.copy_within(end - used..end, 0);
-        }
+            false
+        });
         let list = off as u64 - 16;
         let mut i = 0;
         let mut hops = 0;
         while let Some(&addr) = self.queue.get(i).filter(|_| hops < 4096) {
             i += 1;
             let mut links = [0; 16];
-            if !copy(pid, addr + list, &mut links) {
+            if !copy(pid, addr.wrapping_add(list), &mut links) {
                 continue;
             }
             for bytes in links.as_chunks::<8>().0 {
@@ -143,6 +118,7 @@ impl Tls {
 
 #[test]
 fn named_thread_mapping() {
-    let line = b"1000-3000 rw-p 00000000 00:00 0 [anon:worker]";
-    assert_eq!(region(line), Some((4096, 8192)));
+    let line = b"1000-3000 rw-p 00000000 00:00 0 [anon:worker]\n";
+    let (lo, hi, perms) = maps::header(&mut line.split(|&b| b == b' ')).unwrap();
+    assert_eq!(region(lo, hi, perms, line), Some((4096, 8192)));
 }

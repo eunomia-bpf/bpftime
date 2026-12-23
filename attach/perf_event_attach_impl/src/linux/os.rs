@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 
 pub fn map(len: usize, fd: isize) -> isize {
@@ -7,9 +8,7 @@ pub fn map(len: usize, fd: isize) -> isize {
     unsafe { linux!(9, 222, 0, len, 3, flags, fd, 0) }
 }
 pub(super) unsafe fn unmap<T>(p: *mut T, len: usize) {
-    if !p.is_null() {
-        linux!(11, 215, p, len, 0, 0, 0, 0);
-    }
+    linux!(11, 215, p, len, 0, 0, 0, 0);
 }
 pub(super) fn close(fd: isize) {
     unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
@@ -17,44 +16,55 @@ pub(super) fn close(fd: isize) {
 
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
-pub(super) struct Table<T> {
-    ptr: *mut T,
-    pub len: usize,
-    cap: usize,
+pub(super) struct Table<T: 'static> {
+    storage: Option<&'static mut [MaybeUninit<T>]>,
+    len: usize,
 }
+// Only push extends the initialized prefix. The private mapping stays
+// exclusively owned by the table until the next growth or drop.
 impl<T> Deref for Table<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        let slice = core::ptr::slice_from_raw_parts(self.ptr, self.len);
-        unsafe { slice.as_ref().unwrap_or_default() }
+        let buf = self.storage.as_deref().unwrap_or_default();
+        unsafe { buf[..self.len].assume_init_ref() }
     }
 }
 impl<T> DerefMut for Table<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        let slice = core::ptr::slice_from_raw_parts_mut(self.ptr, self.len);
-        unsafe { slice.as_mut().unwrap_or_default() }
+        let buf = self.storage.as_deref_mut().unwrap_or_default();
+        unsafe { buf[..self.len].assume_init_mut() }
     }
 }
 impl<T> Drop for Table<T> {
     fn drop(&mut self) {
-        unsafe { unmap(self.ptr, self.cap * size_of::<T>()) }
+        self.clear();
+        if let Some(buf) = self.storage.take() {
+            unsafe { unmap(buf.as_mut_ptr(), size_of_val(buf)) }
+        }
     }
 }
-impl<T: Copy> Table<T> {
+impl<T> Table<T> {
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
     pub fn push(&mut self, value: T) -> Option<&mut T> {
-        if self.len == self.cap {
-            let cap = (self.cap * 2).max(64);
-            let addr = map(cap * size_of::<T>(), -1);
-            let ptr = (addr > 0).then_some(addr as *mut T)?;
-            let len = self.len;
-            if len != 0 {
-                unsafe { self.ptr.copy_to_nonoverlapping(ptr, len) }
+        if self.len == self.storage.as_deref().unwrap_or_default().len() {
+            let cap = self.len.checked_mul(2)?.max(64);
+            let bytes = core::alloc::Layout::array::<T>(cap).ok()?.size();
+            let addr = map(bytes, -1);
+            let ptr = (addr > 0).then_some(addr as *mut MaybeUninit<T>)?;
+            // Move the initialized prefix before releasing the previous mapping.
+            unsafe {
+                if let Some(old) = self.storage.take() {
+                    old.as_ptr().copy_to_nonoverlapping(ptr, old.len());
+                    unmap(old.as_mut_ptr(), size_of_val(old));
+                }
+                self.storage = Some(core::slice::from_raw_parts_mut(ptr, cap));
             }
-            *self = Self { ptr, len, cap };
         }
-        unsafe { self.ptr.add(self.len).write(value) };
+        let next = self.storage.as_deref_mut()?.get_mut(self.len)?;
         self.len += 1;
-        self.last_mut()
+        Some(next.write(value))
     }
     pub fn find_or_push(&mut self, matches: impl Fn(&T) -> bool, value: T) -> Option<&mut T> {
         match self.iter().position(matches) {
@@ -65,23 +75,23 @@ impl<T: Copy> Table<T> {
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut n = 0;
         for i in 0..self.len {
-            if let Some(item) = self.get(i).copied().filter(&mut keep) {
-                self[n] = item;
+            if keep(&self[i]) {
+                if i != n {
+                    self.swap(i, n);
+                }
                 n += 1;
             }
         }
+        self.truncate(n);
+    }
+    fn truncate(&mut self, n: usize) {
+        // The suffix holds exactly the removed entries, including owned fds.
+        unsafe { core::ptr::drop_in_place(&mut self[n..]) };
         self.len = n;
     }
 }
 
-#[forbid(unsafe_code)]
-pub fn number(s: &[u8], base: u32) -> Option<u64> {
-    s.first()?;
-    s.iter().try_fold(0u64, |v, &b| {
-        v.checked_mul(base as u64)?
-            .checked_add((b as char).to_digit(base)? as u64)
-    })
-}
+pub use maps::number;
 
 #[forbid(unsafe_code)]
 pub(super) fn ticks(s: &[u8]) -> Option<u64> {
@@ -92,9 +102,9 @@ pub(super) fn ticks(s: &[u8]) -> Option<u64> {
     Some(number(fields.nth(11)?, 10)?.wrapping_add(number(fields.next()?, 10)?))
 }
 
-fn path(pid: i32, tid: i32, file: &CStr) -> [c_char; 64] {
+fn path(pid: i32, tid: i32, file: &CStr) -> [u8; 64] {
     extern "C" {
-        fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ...) -> i32;
+        fn snprintf(buf: *mut u8, n: usize, fmt: Name, ...) -> i32;
     }
     let mut buf = [0; 64];
     let (out, f) = (buf.as_mut_ptr(), file.as_ptr());
@@ -115,13 +125,10 @@ impl Drop for File {
 }
 impl File {
     pub fn open(pid: i32, tid: i32, file: &CStr) -> Option<Self> {
-        let buf = path(pid, tid, file);
-        let bytes = buf.map(|c| c as u8);
-        Self::open_path(if pid == 0 {
-            c"/proc"
-        } else {
-            CStr::from_bytes_until_nul(&bytes).ok()?
-        })
+        if pid == 0 {
+            return Self::open_path(c"/proc");
+        }
+        Self::open_path(CStr::from_bytes_until_nul(&path(pid, tid, file)).ok()?)
     }
     pub fn open_path(path: &CStr) -> Option<Self> {
         let fd = unsafe { linux!(257, 56, -100isize, path.as_ptr(), 0x80000, 0, 0, 0) };
@@ -180,4 +187,21 @@ pub fn copy(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
     let remote = [addr as usize, len];
     let n = unsafe { linux!(310, 270, pid, local.as_ptr(), 1, remote.as_ptr(), 1, 0) };
     n == len as isize
+}
+
+// glibc tcbhead_t has two self pointers. Verify the tid offset on
+// this thread and validate every candidate against the target task list.
+pub(super) fn tid_offset() -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base: *const u8;
+        core::arch::asm!("mov {}, fs:[0]",out(reg)base);
+        if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
+            let id = linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32;
+            return core::iter::once(0x2d0)
+                .chain((0x100..=0x600).step_by(4))
+                .find(|&i| base.add(i).cast::<i32>().read() == id);
+        }
+    }
+    None
 }

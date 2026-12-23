@@ -45,7 +45,7 @@ extern "C" fn uninstall() {
     }
 }
 
-unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
+unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: Ptr) {
     let Some(old) = PREVIOUS.load(Acquire).as_ref() else {
         return;
     };
@@ -56,7 +56,7 @@ unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
             os::raise(sig);
         }
         p if old.sa_flags & SA_SIGINFO != 0 => {
-            let f: extern "C" fn(i32, *mut SigInfo, *mut c_void) = core::mem::transmute(p);
+            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = core::mem::transmute(p);
             f(sig, info, ctx)
         }
         p => {
@@ -79,43 +79,24 @@ core::arch::global_asm!(
     "trap_slot: .zero 8",
     ".popsection"
 );
-/// # Safety
-/// Balance depth changes on the same thread.
-unsafe fn tls_slot(delta: i32) -> *mut Ptr {
-    let state = bpftime_callback_state();
-    (*state).signal_depth = (*state).signal_depth.wrapping_add_signed(delta);
-    tls!("trap_slot", Ptr)
-}
-type Replace = unsafe extern "C" fn(u64, u64);
-/// # Safety
-/// Supply the live callback record and registers of the active trap.
-unsafe fn invoke(
-    cb: Ptr,
-    regs: *const arch::Regs,
-    ip: usize,
-    replace: Option<Replace>,
-    use_result: bool,
-) -> i32 {
-    unsafe extern "C" fn set(data: Ptr, ctx: u64, value: u64) {
-        (*data.cast::<Replace>())(ctx, value)
-    }
+// Keep raw field accesses across the callback, which may reenter TLS.
+unsafe fn invoke(e: &Entry, regs: Ptr, ip: usize) -> i32 {
     let Some(state) = enter() else {
         return 0;
     };
-    let cb = &*cb.cast::<Call>();
+    let overriding = e.kind >= OVERRIDE;
     let addr = &raw mut (*state).ip;
     let saved = addr.replace(ip);
     let slot = &raw mut (*state).override_cb;
     let old = slot.replace(Override {
-        set: replace.map(|_| set as _),
-        data: (&raw const replace).cast_mut().cast(),
+        set: overriding.then_some(replace),
+        data: null_mut(),
     });
+    let Call(run, data, size) = e.callback;
     let mut result = 0;
-    let rc = (cb.0)(cb.1, regs.cast_mut().cast(), cb.2, &mut result);
-    if use_result && rc >= 0 {
-        if let Some(f) = replace {
-            f(0, result);
-        }
+    let rc = run(data, regs, size, &mut result);
+    if e.kind == REPLACE && rc >= 0 {
+        replace(null_mut(), 0, result);
     }
     slot.write(old);
     *addr = saved;
@@ -149,15 +130,8 @@ fn release(tls: &Tls) {
     }
 }
 
-#[no_mangle]
-extern "C" fn bpftime_trap_prepare() {
-    let tls = unsafe { &*tls_slot(0).cast::<Tls>() };
-    claim(tls);
-    release(tls);
-}
-
 pub(super) fn current() -> Option<&'static Slot> {
-    unsafe { (*tls_slot(0).cast::<Tls>()).get() }
+    unsafe { (*tls!("trap_slot", Tls)).get() }
 }
 
 pub(super) fn reset_slots() -> Option<&'static Slot> {
@@ -172,7 +146,7 @@ pub(super) fn reset_slots() -> Option<&'static Slot> {
     current
 }
 
-extern "C" fn replace(_: u64, value: u64) {
+extern "C" fn replace(_: Ptr, _: u64, value: u64) {
     if let Some(slot) = current().filter(|s| !s.regs.get().is_null()) {
         slot.replacement.set(Some(value))
     }
@@ -186,30 +160,23 @@ fn return_value() -> Option<u64> {
 }
 
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
-    register_helpers(reg, state, [arg, ret, retval])
-}
-unsafe extern "C" fn arg(ctx: u64, n: u64, out: u64, a: u64, b: u64) -> u64 {
-    get_arg(ctx, n as u32, out as *mut u64, a, b)
-}
-unsafe extern "C" fn ret(ctx: u64, out: u64, a: u64, b: u64, c: u64) -> u64 {
-    get_ret(ctx, out as *mut u64, a, b, c)
+    register_helpers(reg, state, [get_arg, get_ret, retval])
 }
 #[export_name = "bpftime_trap_get_func_arg"]
-pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u32, out: *mut u64, _: u64, _: u64) -> u64 {
-    let value = current().and_then(|s| arch::arg(s.regs.get().as_ref()?, n as usize));
+pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
+    let value = current().and_then(|s| arch::arg(s.regs.get().as_ref()?, n as u32 as usize));
     value.map_or(-os::EINVAL as u64, |v| {
-        out.write(v);
+        (out as *mut u64).write(v);
         0
     })
 }
 #[export_name = "bpftime_trap_get_func_ret"]
-unsafe extern "C" fn get_ret(_: u64, out: *mut u64, _: u64, _: u64, _: u64) -> u64 {
+unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
     return_value().map_or(-os::EOPNOTSUPP as u64, |v| {
-        out.write(v);
+        (out as *mut u64).write(v);
         0
     })
 }
-#[export_name = "bpftime_trap_get_retval"]
 extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     return_value().unwrap_or(-os::EOPNOTSUPP as u64)
 }
@@ -219,8 +186,9 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
         return None;
     }
     let returning = ret.is_some();
-    let regs = arch::snapshot(r, ret.unwrap_or(site.code.addr));
-    s.regs.set(&regs);
+    let mut regs = arch::snapshot(r, ret.unwrap_or(site.code.addr));
+    let regs = &raw mut regs;
+    s.regs.set(regs);
     s.returning.set(returning);
     s.replacement.set(None);
     let mut watch_return = false;
@@ -232,15 +200,8 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
         if (returning && e.kind != RETURN) || !s.enter(e) {
             continue;
         }
-        if e.enabled.load(SeqCst) {
-            let rc = if e.kind >= OVERRIDE {
-                invoke(e.callback, &regs, 0, Some(replace), e.kind == REPLACE)
-            } else {
-                invoke(e.callback, &regs, site.code.addr, None, false)
-            };
-            if rc < 0 {
-                FAILURES.fetch_add(1, Relaxed);
-            }
+        if e.enabled.load(SeqCst) && invoke(e, regs.cast(), site.code.addr) < 0 {
+            FAILURES.fetch_add(1, Relaxed);
         }
         s.leave(e);
     }
@@ -269,8 +230,10 @@ fn resume(code: &Code, r: &mut arch::Gprs) {
     }
 }
 
-unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
-    let tls = &*tls_slot(1).cast::<Tls>();
+unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
+    let depth = &raw mut (*bpftime_callback_state()).signal_depth;
+    *depth = (*depth).wrapping_add(1);
+    let tls = &*tls!("trap_slot", Tls);
     let r = &mut (*ctx.cast::<UContext>()).regs;
     let pc = arch::pc(r);
     if !info.is_null() && (*info).si_code <= 0 {
@@ -301,7 +264,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: *mut c_void) {
         forward(sig, info, ctx);
     }
     release(tls);
-    tls_slot(-1);
+    *depth = (*depth).wrapping_sub(1);
 }
 
 #[test]
