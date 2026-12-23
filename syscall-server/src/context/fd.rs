@@ -207,44 +207,8 @@ pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     }
     dup3(fd, to, 0)
 }
-#[cfg(all(
-    feature = "bpftime_kernel_user_map",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn same_file(fd: i32, to: i32) -> Option<bool> {
-    // Separate opens of /dev/null share an inode. Only accept a confirmed match.
-    const KCMP: i64 = if X86 { 312 } else { 272 };
-    const KCMP_FILE: i64 = 0;
-    let pid = i64::from(getpid());
-    let rc = unsafe { raw(KCMP, pid, pid, KCMP_FILE, fd.into(), to.into(), 0) };
-    (rc >= 0).then_some(rc == 0)
-}
-#[cfg(all(
-    feature = "bpftime_kernel_user_map",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-fn separate_opens_are_not_aliases() {
-    use std::{fs::File, os::fd::AsRawFd};
-    let a = File::open("/dev/null").unwrap();
-    let b = File::open("/dev/null").unwrap();
-    let copy = a.try_clone().unwrap();
-    let compare = |fd| same_file(a.as_raw_fd(), fd);
-    assert_eq!(compare(-1), None);
-    // A sandbox may deny kcmp even within the current process.
-    assert!(matches!(
-        (compare(b.as_raw_fd()), compare(copy.as_raw_fd())),
-        (Some(false), Some(true)) | (None, None)
-    ));
-}
 fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
-    let dup = || replace(fd, to, flags);
-    #[cfg(all(
-        feature = "bpftime_kernel_user_map",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    let dup = || bpftime_bpf_iter::replace(fd, to, dup, || same_file(fd, to));
-    let rc = dup();
+    let rc = replace(fd, to, flags);
     if rc >= 0 {
         local_epoll::on_replace(to, ring);
     }
@@ -289,11 +253,6 @@ pub(crate) fn dup_local(fd: i32, fcntl_args: Option<(i32, i64)>) -> i32 {
     if !kernel() && is_map(fd) {
         return create_available(arg, acquire, |to| duplicate_map(fd, to));
     }
-    #[cfg(all(
-        feature = "bpftime_kernel_user_map",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    let acquire = |min| bpftime_bpf_iter::duplicate(fd, || acquire(min), release, same_file);
     acquire(arg)
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

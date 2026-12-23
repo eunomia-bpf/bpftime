@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 use bpftime_attach_common::linux;
 use bpftime_perf_event::os::*;
+use bpftime_runtime::return_if;
 use bpftime_runtime::{
     bpftime_progs_create, iter_exec, iter_prepare, iter_release, pid_slots, ProgState, Seq, CAP,
 };
-use bpftime_runtime::{return_if, some_or_return};
 use core::{
     ffi::{c_char, CStr},
     ptr::null_mut,
@@ -80,7 +80,7 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
     Ok(id)
 }
 
-pub use registry::{close, duplicate, replace};
+pub use registry::close;
 
 fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
     return_if!(ptr == 0 && len != 0, Err(-14));

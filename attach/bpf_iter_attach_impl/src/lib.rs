@@ -11,4 +11,4 @@ mod linux;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use linux::{close, create, duplicate, link, load, replace};
+pub use linux::{close, create, link, load};
