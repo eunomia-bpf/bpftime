@@ -21,11 +21,11 @@ pub(crate) mod algorithms {
             s => s,
         }
     }
-    pub fn prandom(mut s: u64) -> (u64, u32) {
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        (s, s.wrapping_mul(0x2545F4914F6CDD1D) as u32)
+    pub fn prandom(s: &mut u64) -> u32 {
+        *s ^= *s >> 12;
+        *s ^= *s << 25;
+        *s ^= *s >> 27;
+        s.wrapping_mul(0x2545F4914F6CDD1D) as u32
     }
     pub fn checksum(seed: i32, words: impl Iterator<Item = u16>) -> i64 {
         match words.fold(seed, |sum, w| sum.wrapping_add(w as i32)) {
@@ -156,35 +156,10 @@ pub(crate) mod algorithms {
         }
         copied as i64
     }
-    pub fn read_str(size: usize, read: impl Fn(usize) -> u8, write: impl Fn(usize, u8)) -> i64 {
-        for i in 0..size {
-            let byte = if i + 1 == size { 0 } else { read(i) };
-            write(i, byte);
-            return_if!(byte == 0, i as i64 + 1);
-        }
-        0
-    }
-    #[cfg(target_os = "linux")]
-    pub fn basename(mut path: impl DoubleEndedIterator<Item = u8> + ExactSizeIterator) -> usize {
-        path.rposition(|b| b == b'/').map_or(0, |i| i + 1)
-    }
 
     // Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
     pub fn map_fd(raw: u64) -> i32 {
         i32::try_from(raw).unwrap_or(-1)
-    }
-
-    // Converted backends return negative kernel errnos directly; legacy backends
-    // still return -1 with host errno set.
-    pub fn map_result(result: i64, last_errno: impl FnOnce() -> i32) -> u64 {
-        match result {
-            0.. => 0,
-            -1 => match last_errno() {
-                0 => -super::EINVAL as u64,
-                e => -(e as i64) as u64,
-            },
-            r => r as u64,
-        }
     }
 }
 #[cfg(target_os = "linux")]

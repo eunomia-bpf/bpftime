@@ -8,6 +8,7 @@ use crate::{
     ring_slot, rs_exec, trigger, Execution, LeaseFrame, ProgState, Ptr, PROG_ARRAY,
 };
 use crate::{
+    map::Key,
     prog::helpers::algorithms,
     sys::{
         self, platform,
@@ -21,16 +22,15 @@ use core::{
 /// # Safety
 /// Supply the head of a live, exclusively owned program cache.
 pub unsafe fn drop_targets(mut p: *const ProgState) {
-    while !p.is_null() {
-        let next = unsafe { (*p).next };
-        unsafe { destroy_program((*p).owner) };
-        p = next.cast();
+    while let Some(prog) = unsafe { p.as_ref() } {
+        p = prog.next.cast();
+        unsafe { destroy_program(prog.owner) };
     }
 }
 // Only a test-run scope retains newly loaded targets, never a host callback.
 unsafe fn target(
     fd: i32,
-    cache: *mut *const u8,
+    cache: *mut Key,
     frame: &mut Option<LeaseFrame>,
 ) -> (*const ProgState, bool, Option<Execution<'_>>) {
     let (mut p, lease) = if cache.is_null() {
@@ -48,8 +48,10 @@ unsafe fn target(
     return_if!(active(), (p, false, None));
     let new = create_program(fd);
     if !new.is_null() && !cache.is_null() {
-        unsafe { (*new).next = *cache };
-        unsafe { *cache = new.cast() };
+        unsafe {
+            (*new).next = *cache;
+            *cache = new.cast();
+        }
     }
     (new, cache.is_null(), None)
 }
@@ -57,7 +59,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     return_if!(map_type(map) != PROG_ARRAY, -1);
     let entry = unsafe { lookup(map, (&raw const index).cast(), true) };
     return_if!(entry.is_null(), -1);
-    let fd = unsafe { entry.cast::<i32>().read_unaligned() };
+    let fd = unsafe { sys::read_key(entry) as i32 };
     let user = is_program(fd);
     let t = tls();
     return_if!(t.is_null(), -1);
@@ -69,7 +71,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let mut scratch = [0u8; 64];
     let (next, len) = if n <= scratch.len() {
         if n > 0 {
-            unsafe { copy_nonoverlapping(ctx as *const u8, scratch.as_mut_ptr(), n) }
+            unsafe { copy_nonoverlapping(ctx as Key, scratch.as_mut_ptr(), n) }
         }
         (scratch.as_mut_ptr().cast(), scratch.len())
     } else {
@@ -79,12 +81,13 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let rc = if user {
         let mut frame = None;
         let (p, owned, _lease) = unsafe { target(fd, (*t).cache, &mut frame) };
-        return_if!(p.is_null(), -1);
+        let prog = some_or_return!(unsafe { p.as_ref() }, -1);
+        // Nested calls share the thread state. Keep only the program borrowed.
         unsafe { (*t).depth = depth + 1 };
-        let rc = if unsafe { offload(p, next, len, Some(index), async_flags(&*p)) } {
+        let rc = if unsafe { offload(prog, next, len, Some(index), async_flags(prog)) } {
             0
         } else {
-            unsafe { rs_exec(&*p, next, len, &mut ret, false, link) }
+            unsafe { rs_exec(prog, next, len, &mut ret, false, link) }
         };
         unsafe { (*t).depth = depth };
         if owned {
@@ -112,20 +115,14 @@ pub unsafe fn offload(
     return_if!(t.is_null() || p.is_null(), false);
     let cpu = some_or_return!(platform::tls(), false);
     // Replay owns the original sample and stack until the nested chain returns.
-    return_if!(
-        !unsafe { (*t).sample }.is_null()
-            || !sys::task::SUPPORTED
-            || flags & 4 == 0
-            || unsafe { (*t).pushing }
-            || unsafe { (*p).fd } < 0
-            || n > 320
-            || (ctx.is_null() && n != 0),
-        false
-    );
-    return_if!(
-        index.is_some_and(|idx| !unsafe { trigger((*p).name, idx) }),
-        false
-    );
+    return_if!(unsafe { !(*t).sample.is_null() }, false);
+    return_if!(!sys::task::SUPPORTED || flags & 4 == 0, false);
+    return_if!(unsafe { (*t).pushing }, false);
+    let p = unsafe { &*p };
+    return_if!(p.fd < 0 || n > 320 || (ctx.is_null() && n != 0), false);
+    if let Some(idx) = index {
+        return_if!(!unsafe { trigger(p.name, idx) }, false);
+    }
     let raw_ring = bpftime_async_ring();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, false);
     unsafe { (*t).pushing = true };
@@ -137,56 +134,57 @@ pub unsafe fn offload(
     let slot = ring_slot(raw_ring, i);
     let ok = !slot.is_null() && unsafe { (*slot).frame.ready.load(Acquire) } == 0;
     let count = if ok {
+        // The lease and empty slot give this producer the payload. Keep the
+        // frame raw because other threads can still read its atomic flags.
         let s = unsafe { &raw mut (*slot).frame };
-        if n != 0 {
-            unsafe { copy_nonoverlapping(ctx.cast::<u8>(), (&raw mut (*s).ctx_buf).cast(), n) }
+        unsafe {
+            if n != 0 {
+                copy_nonoverlapping(ctx.cast(), (*s).ctx_buf.as_mut_ptr(), n);
+            }
+            (*s).ctx_len = n as u32;
+            (*s).target_prog_fd = p.fd;
+            (*s).target_ticket = p.ticket;
+            let id = local_identity();
+            (*s).pid = (id >> 32) as i32;
+            (*s).tid = id as i32;
+            (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
+            (*s).ktime_ns = clock(algorithms::MONOTONIC);
+            (*s).comm = [0; 16];
+            comm((*s).comm.as_mut_ptr(), 16);
+            let cookie = callback(false);
+            (*s).attach_cookie = cookie.unwrap_or(0);
+            (*s).has_cookie = cookie.is_some() as u8;
+            (*s).func_ip = callback(true).unwrap_or(0);
+            (*s).fsbase = sys::task::tp();
+            (*s).stack_len = 0;
+            (*s).stack_rsp = 0;
         }
-        unsafe { (*s).ctx_len = n as u32 };
-        unsafe { (*s).target_prog_fd = (*p).fd };
-        unsafe { (*s).target_ticket = (*p).ticket };
-        let id = unsafe { local_identity() };
-        unsafe { (*s).pid = (id >> 32) as i32 };
-        unsafe { (*s).tid = id as i32 };
-        unsafe { (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 } };
-        unsafe { (*s).ktime_ns = clock(algorithms::MONOTONIC) };
-        unsafe { (*s).comm = [0; 16] };
-        unsafe { comm((&raw mut (*s).comm).cast(), 16) };
-        let cookie = callback(false);
-        unsafe { (*s).attach_cookie = cookie.unwrap_or(0) };
-        unsafe { (*s).has_cookie = cookie.is_some() as u8 };
-        unsafe { (*s).func_ip = callback(true).unwrap_or(0) };
-        unsafe { (*s).fsbase = sys::task::tp() };
-        unsafe { (*s).stack_len = 0 };
-        unsafe { (*s).stack_rsp = 0 };
         #[cfg(target_os = "linux")]
         if flags & 8 != 0 && ring.max_stack_bytes != 0 {
             let stack = ring_stack(raw_ring, i);
             let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
             let off = sp_index * 8;
             if n >= off + 8 {
-                let sp = unsafe { ctx.byte_add(off).cast::<usize>().read_unaligned() };
-                unsafe { (*s).stack_rsp = sp };
-                let len = unsafe {
-                    (*t).stack.bytes(
-                        sp,
-                        (*s).fsbase as usize,
-                        ring.max_stack_bytes as usize,
-                        sys::task::PROCESS.fork_ready.load(Relaxed),
-                    )
-                };
-                if len > 0
-                    && unsafe { sys::helpers::probe_copy(0, stack as usize, sp, len, false) } == 0
-                {
-                    unsafe { (*s).stack_len = len as u32 }
+                let max = ring.max_stack_bytes as usize;
+                // The saved SP fits in ctx. Only the kernel reads the user stack.
+                unsafe {
+                    let sp = ctx.byte_add(off).cast::<usize>().read_unaligned();
+                    (*s).stack_rsp = sp;
+                    let cache = sys::task::PROCESS.fork_ready.load(Relaxed);
+                    let len = (*t).stack.bytes(sp, (*s).fsbase as usize, max, cache);
+                    if len > 0 && sys::helpers::probe_copy(0, stack as usize, sp, len, false) == 0 {
+                        (*s).stack_len = len as u32;
+                    }
                 }
             }
         }
+        let ready = unsafe { &(*s).ready };
         unsafe { (*s).executing.store(0, Relaxed) };
-        unsafe { (*s).ready.swap(1, AcqRel) };
+        ready.swap(1, AcqRel);
         // Still holding the lease. Either reset cleared ready or our swap
         // acquired its invalidation and we must discard this old target.
-        if unsafe { (*p).ticket } != fd_ticket(unsafe { (*p).fd }) {
-            unsafe { (*s).ready.store(0, Release) };
+        if p.ticket != fd_ticket(p.fd) {
+            ready.store(0, Release);
         }
         &ring.enqueued
     } else {
