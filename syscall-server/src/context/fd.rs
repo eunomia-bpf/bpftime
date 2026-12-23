@@ -39,9 +39,8 @@ pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
     let fd = Reserved(fd);
     let rc = make(fd.0);
-    if rc >= 0 {
-        core::mem::forget(fd);
-    }
+    return_if!(rc < 0, rc);
+    core::mem::forget(fd);
     rc
 }
 pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
@@ -115,9 +114,9 @@ fn release_inner(fd: i32) {
     return_if!(bpftime_map_refs(fd) != 1);
     let mut stack = [0u8; 512];
     let size = attr.key_size as usize;
-    let buf = (size > stack.len()).then(|| Buffer::new(size)).transpose();
-    let Ok(buf) = buf else { return };
-    let key = buf.as_ref().map_or(stack.as_mut_ptr(), |mem| mem.0.cast());
+    let len = if size > stack.len() { size } else { 0 };
+    let Ok(buf) = buffer(len) else { return };
+    let key = buf.as_ref().map_or(stack.as_mut_ptr(), |m| m.as_ptr());
     let mut prev = null_mut();
     while let Some(old) = with_lock(&INNER_LOCK, || {
         // Both cursors use the key-sized storage above.
@@ -134,9 +133,8 @@ fn release_inner(fd: i32) {
 // worker. Threads that predate filter installation still handle it locally.
 pub(super) fn pass_through() -> bool {
     // A plain close or dup must never wait for startup or drain the log.
-    if STATE.load(Acquire) != 2 || !bpftime_global_shm_is_initialized() {
-        return true;
-    }
+    return_if!(STATE.load(Acquire) != 2, true);
+    return_if!(!bpftime_global_shm_is_initialized(), true);
     if LISTENER.load(Acquire) >= 0 {
         // Threads predating installation still see the real pid. The filter
         // answers this tagged getpid locally, including on inheriting threads.
@@ -201,11 +199,10 @@ fn reap(programs: bool) {
     }
 }
 pub(super) fn dup2(fd: i32, to: i32) -> i32 {
-    if fd == to {
-        let rc = fcntl(fd, 1, 0);
-        return if rc < 0 { rc } else { fd };
-    }
-    dup3(fd, to, 0)
+    return_if!(fd != to, dup3(fd, to, 0));
+    let rc = fcntl(fd, 1, 0);
+    return_if!(rc < 0, rc);
+    fd
 }
 fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let rc = replace(fd, to, flags);
@@ -235,9 +232,7 @@ pub(crate) fn dup3_local(fd: i32, to: i32, flags: i32) -> i32 {
     rc
 }
 pub(super) fn dup(fd: i32, fcntl_args: Option<(i32, i64)>) -> Option<i64> {
-    if !matches!(fcntl_args, None | Some((0 | DUP_CLOEXEC, _))) {
-        return None;
-    }
+    matches!(fcntl_args, None | Some((0 | DUP_CLOEXEC, _))).then_some(())?;
     (!kernel() && !pass_through()).then(|| dup_local(fd, fcntl_args).into())
 }
 pub(crate) fn dup_local(fd: i32, fcntl_args: Option<(i32, i64)>) -> i32 {
@@ -250,9 +245,7 @@ pub(crate) fn dup_local(fd: i32, fcntl_args: Option<(i32, i64)>) -> i32 {
             fcntl(fd, cmd, min)
         }
     };
-    if !kernel() && is_map(fd) {
-        return create_available(arg, acquire, |to| duplicate_map(fd, to));
-    }
-    acquire(arg)
+    return_if!(kernel() || !is_map(fd), acquire(arg));
+    create_available(arg, acquire, |to| duplicate_map(fd, to))
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };
