@@ -22,15 +22,24 @@ pub fn audit_async(words: &[u64]) -> u8 {
     audit::inspect(code, &[], false).1
 }
 record!(ProgState {
-    owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: Native,
-    loaded: bool, signal_ready: bool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
+    owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: AtomicNative,
+    loaded: bool, signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
     exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64, helpers: [u8; 1024],
 });
 pub(crate) type Program = *mut ProgState;
+type AtomicNative = AtomicPtr<c_void>;
 type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
 use bpftime_vm::*;
 
 impl ProgState {
+    fn native(&self) -> Native {
+        // Only a null pointer or a live VM entry with the C signature is published.
+        unsafe { core::mem::transmute::<Ptr, Native>(self.native.load(Acquire)) }
+    }
+    fn set_native(&self, entry: Native) {
+        self.native
+            .store(entry.map_or(null_mut(), |f| f as Ptr), Release);
+    }
     pub(crate) fn is_device(&self) -> bool {
         self.cuda || self.rocm
     }
@@ -67,7 +76,7 @@ pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr)
         vm.register(id, CStr::from_ptr(name), func)
     };
     if rc == 0 {
-        p.signal_ready = false;
+        p.signal_ready.store(false, Release);
         *slot = audit::registered(signal_safe(id, func.cast()));
     }
     rc
@@ -91,18 +100,19 @@ pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
 pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
     p.reset(true);
     p.loaded = false;
-    p.native = None;
+    p.set_native(None);
     let vm = p.vm.cast::<Vm>();
-    p.native = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
-    p.loaded = p.native.is_some();
+    let entry = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
+    p.set_native(entry);
+    p.loaded = entry.is_some();
     return_if!(p.loaded, 0);
     unsafe { program_error(p, c"Program %s AOT load failed", -1, false) }
 }
 pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
-    p.signal_ready = false;
+    p.signal_ready.store(false, Release);
     p.loaded = false;
-    return_if!(!destroy && !p.aot && p.native.is_some(), 0);
-    p.native = None;
+    return_if!(!destroy && !p.aot && p.native().is_some(), 0);
+    p.set_native(None);
     if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
         vm.unload();
     }
@@ -111,58 +121,65 @@ pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     }
     0
 }
+// Initial loading is exclusive. The context writer serializes later signal
+// loads with each other, but not with callbacks executing this program.
 pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     return_if!(!p.is_aligned(), INVALID);
-    // A second link to an armed trap must not take an exclusive borrow.
     let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
     let len = some_or_return!(state.code_len(), INVALID);
-    return_if!(signal && state.signal_ready, 0);
-    return_if!(signal && !state.loaded, INVALID);
-    let p = unsafe { &mut *p };
-    let device = p.is_device();
-    let vm = p.vm.cast::<Vm>();
-    let unsupported = -sys::ENOTSUP as i32;
-    let jit = if signal {
-        // AOT already has native code. Other signal links require the uBPF JIT.
-        !vm.is_null() && !(p.aot && p.native.is_some())
-    } else {
-        p.reset(false);
-        p.loaded = false;
-        // Device backends consume the original instructions and resolve their own helpers.
-        if !device {
-            let rc = unsafe { ebpf_load(vm, p.data, len, None) };
-            if rc < 0 {
-                return unsafe { program_error(p, c"Program %s load failed (%d)", rc, false) };
-            }
+    let vm = state.vm.cast::<Vm>();
+    let device = state.is_device();
+    if signal {
+        return_if!(state.signal_ready.load(Acquire), 0);
+        return_if!(!state.loaded, INVALID);
+        let unsupported = -sys::ENOTSUP as i32;
+        let vm = some_or_return!(unsafe { vm.as_ref() }, unsupported);
+        // AOT also needs an audit of the relocated helper implementations.
+        let external = device || (state.aot && !vm.aot_signal_safe(signal_safe));
+        let jit = (!state.aot).then_some(Vm::NAME.to_bytes());
+        let words = unsafe { instructions(state.data, state.count) };
+        let (pc, _) = audit::validate(words, &state.helpers, true, jit, external);
+        if (pc as usize) < state.count {
+            unsafe { log_emit(4, name_bytes(state.name)) };
+            return unsupported;
         }
-        !backend.is_null()
+        let mut entry = state.native();
+        if pc >= 0 && jit.is_some() && entry.is_none() {
+            entry = vm.compile();
+            state.set_native(entry);
+        }
+        if pc >= 0 && entry.is_some() {
+            state.signal_ready.store(true, Release);
+            return 0;
+        }
+        let msg = c"Program %s JIT failed, trap rejected";
+        return unsafe { program_error(state, msg, unsupported, false) };
     }
-    .then_some(Vm::NAME.to_bytes());
+
+    let p = unsafe { &mut *p };
+    p.reset(false);
+    p.loaded = false;
+    // Device backends consume the original instructions and resolve their own helpers.
+    if !device {
+        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
+        if rc < 0 {
+            return unsafe { program_error(p, c"Program %s load failed (%d)", rc, false) };
+        }
+    }
+    let jit = (!backend.is_null()).then_some(Vm::NAME.to_bytes());
     let words = unsafe { instructions(p.data, p.count) };
-    // Signal links must also audit the relocated AOT helpers.
-    let external =
-        device || (p.aot && unsafe { vm.as_ref() }.is_none_or(|v| !v.aot_signal_safe(signal_safe)));
-    let (pc, bits) = audit::validate(words, &p.helpers, signal, jit, external);
-    let rejected = (pc as usize) < p.count;
-    if !signal {
-        p.async_bits = bits;
-        p.loaded = !rejected;
-    }
-    if rejected {
+    let (pc, bits) = audit::validate(words, &p.helpers, false, jit, device);
+    p.async_bits = bits;
+    if (pc as usize) < p.count {
         unsafe { log_emit(4, name_bytes(p.name)) };
-        return if signal { unsupported } else { INVALID };
+        return INVALID;
     }
-    if !signal || p.native.is_none() {
-        p.native = match jit {
-            Some(_) if pc >= 0 => unsafe { vm.as_mut() }.and_then(Vm::compile),
-            _ => None,
-        };
-    }
-    return_if!(!signal, 0);
-    p.signal_ready = pc >= 0 && p.native.is_some();
-    return_if!(p.signal_ready, 0);
-    let msg = c"Program %s JIT failed, trap rejected";
-    unsafe { program_error(p, msg, unsupported, false) }
+    p.loaded = true;
+    p.set_native(match jit {
+        Some(_) if pc >= 0 => unsafe { vm.as_ref() }.and_then(Vm::compile),
+        _ => None,
+    });
+    0
 }
 pub(crate) unsafe fn async_flags(p: &ProgState) -> u8 {
     let t = some_or_return!(unsafe { tls().as_ref() }, 0);
@@ -195,7 +212,8 @@ pub unsafe fn rs_exec(
 ) -> i32 {
     let unsupported = -sys::ENOTSUP as i32;
     if signal {
-        let f = some_or_return!(prog.native.filter(|_| prog.signal_ready), unsupported);
+        return_if!(!prog.signal_ready.load(Acquire), unsupported);
+        let f = some_or_return!(prog.native(), unsupported);
         *out = unsafe { f(ctx, len) };
         return 0;
     }
@@ -207,7 +225,7 @@ pub unsafe fn rs_exec(
         (ctx as u64, len, link),
         flags,
         || unsafe { super::tail::offload(prog, ctx, len, None, flags) },
-        |val| match prog.native {
+        |val| match prog.native() {
             Some(f) => {
                 *val = unsafe { f(ctx, len) };
                 0

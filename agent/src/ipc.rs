@@ -7,6 +7,7 @@ use linux::{OwnedFd, EBUSY, O_CLOEXEC};
 const EINTR: isize = -4;
 const MAX: usize = 16384;
 const REFRESH_PREFIX: &[u8] = b"refresh ";
+static STARTED: AtomicBool = AtomicBool::new(false);
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
 pub(super) static PENDING: AtomicBool = AtomicBool::new(false);
 type Worker = extern "C" fn(Ptr) -> Ptr;
@@ -147,17 +148,28 @@ pub(super) fn stop_agent_ipc() {
     drop(unsafe { OwnedFd::from_raw(LISTENER.swap(-1, SeqCst)) });
 }
 pub(super) fn start_agent_ipc() -> bool {
-    static STARTED: AtomicBool = AtomicBool::new(false);
     let enabled =
         bpftime_agent_injected.load(SeqCst) || unsafe { (*agent_config()).enable_agent_ipc };
     return_if!(!enabled || STARTED.swap(true, SeqCst), false);
-    let fd = some_or_return!(socket(true), false);
+    let Some(fd) = socket(true) else {
+        STARTED.store(false, Release);
+        return false;
+    };
     LISTENER.store(fd.into_raw(), SeqCst);
     let mut tid = 0;
     if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0 {
         stop_agent_ipc();
+        STARTED.store(false, Release);
         return false;
     }
     unsafe { pthread_detach(tid) };
     true
+}
+
+#[test]
+fn bind_failure_allows_retry() {
+    let _occupied = socket(true).unwrap();
+    assert!(!start_agent_ipc());
+    assert!(!STARTED.load(Acquire));
+    assert_eq!(LISTENER.load(Acquire), -1);
 }
