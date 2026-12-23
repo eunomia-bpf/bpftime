@@ -35,26 +35,28 @@ extern "C" {
 
 // Copy the descriptor and any bytecode while the registry is quiescent.
 fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Handler, Vec<u64>)> {
-    unsafe {
-        let h = *bpftime_handler(fd, kind).as_ref().ok_or_else(missing)?;
-        if h.kind != 3 {
-            return Ok((h, Vec::new()));
-        }
-        let code = h.data();
-        let valid = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len);
-        ensure!(valid && !code.is_null(), "invalid instruction span");
-        let mut words = vec![0u64; h.aux];
-        code.copy_to_nonoverlapping(words.as_mut_ptr().cast(), h.len);
-        Ok((h, words))
+    let h = unsafe { bpftime_handler(fd, kind).as_ref() }
+        .copied()
+        .ok_or_else(missing)?;
+    if h.kind != 3 {
+        return Ok((h, Vec::new()));
     }
+    let code = h.data();
+    let valid = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len);
+    ensure!(valid && !code.is_null(), "invalid instruction span");
+    let mut words = vec![0u64; h.aux];
+    // The validated byte span may be unaligned.
+    unsafe { code.copy_to_nonoverlapping(words.as_mut_ptr().cast(), h.len) };
+    Ok((h, words))
 }
 
 fn name(fd: i32) -> Result<String> {
-    unsafe {
+    let label = unsafe {
         let p = bpftime_handler_name(fd);
         ensure!(!p.is_null(), "null input");
-        Ok(CStr::from_ptr(p).to_str()?.to_owned())
-    }
+        CStr::from_ptr(p)
+    };
+    Ok(label.to_str()?.to_owned())
 }
 
 // None undoes an earlier publication in the same import.

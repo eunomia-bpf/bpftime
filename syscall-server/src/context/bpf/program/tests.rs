@@ -17,48 +17,46 @@ const fn ins(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
 }
 const EXIT: Insn = ins(0x95, 0, 0, 0);
 fn prog(ty: i32, code: &[Insn]) -> i32 {
-    unsafe {
-        check(bpf(
-            LOAD,
-            &mut Load {
-                ty,
-                count: code.len() as u32,
-                code: code.as_ptr(),
-                license: c"GPL".as_ptr(),
-                ..zeroed()
-            },
-        ))
-    }
+    let mut attr = Load {
+        ty,
+        count: code.len() as u32,
+        code: code.as_ptr(),
+        license: c"GPL".as_ptr(),
+        ..Load::default()
+    };
+    check(unsafe { bpf(LOAD, &mut attr) })
 }
 fn map(ty: i32, key: u32, value: u32, max: u32, inner: i32, flags: u32) -> i32 {
-    unsafe {
-        check(bpf(
-            CREATE,
-            &mut Map {
-                ty,
-                key,
-                value,
-                max,
-                inner,
-                flags,
-                ..zeroed()
-            },
-        ))
-    }
+    let mut attr = Map {
+        ty,
+        key,
+        value,
+        max,
+        inner,
+        flags,
+        ..Map::default()
+    };
+    check(unsafe { bpf(CREATE, &mut attr) })
 }
-unsafe fn link(prog: i32, target: i32) -> i32 {
-    bpf(
-        LINK,
-        &mut Link {
-            prog,
-            target,
-            kind: 41,
-            ..zeroed()
-        },
-    )
+fn link(prog: i32, target: i32) -> i32 {
+    let mut attr = Link {
+        prog,
+        target,
+        kind: 41,
+        ..Link::default()
+    };
+    unsafe { bpf(LINK, &mut attr) }
 }
 fn ptr<T>(v: &mut T) -> Ptr {
     core::ptr::from_mut(v).cast()
+}
+fn element<K, V>(fd: i32, key: &mut K, value: &mut V) -> Element {
+    Element {
+        fd,
+        key: ptr(key),
+        value: ptr(value),
+        flags: 0,
+    }
 }
 
 #[test]
@@ -191,23 +189,15 @@ fn inner_map_ownership() {
         let count = fd_count();
         let mut key = [0u8; 512];
         let mut invalid = -1;
-        let mut op = Element {
-            fd: map(12, 4, 4, 1, inner, 0),
-            key: ptr(&mut key),
-            value: ptr(&mut invalid),
-            flags: 0,
-        };
+        let array = map(12, 4, 4, 1, inner, 0);
+        let mut op = element(array, &mut key, &mut invalid);
         for flag in [1, 2, 4, 1 << 32] {
             op.flags = flag;
             fail(bpf(UPDATE, &mut op), EINVAL);
         }
         release(op.fd);
-        op = Element {
-            fd: map(13, 512, 4, 2, inner, 1 << 4),
-            key: ptr(&mut key),
-            value: ptr(&mut inner),
-            flags: 0,
-        };
+        let hash = map(13, 512, 4, 2, inner, 1 << 4);
+        op = element(hash, &mut key, &mut inner);
         assert_eq!(bpf(UPDATE, &mut op), 0);
         fail(bpf(LOOKUP, &mut op), 1);
         op.value = op.key;
@@ -317,18 +307,7 @@ fn tail_call_cache() {
         let entry = hop(0);
         let mut targets = [hop(1), hop(2), hop(3), hop(4), -1];
         let set = |mut k: i32, v: &mut i32| {
-            assert_eq!(
-                bpf(
-                    UPDATE,
-                    &mut Element {
-                        fd,
-                        key: ptr(&mut k),
-                        value: ptr(v),
-                        flags: 0
-                    }
-                ),
-                0
-            )
+            assert_eq!(bpf(UPDATE, &mut element(fd, &mut k, v)), 0);
         };
         for (i, p) in targets[..4].iter_mut().enumerate() {
             set(i as i32, p)
@@ -455,12 +434,7 @@ fn syscall_entry_layouts() {
                 value[error as usize / 4] = u32::MAX;
                 let mut lookup = |v: &mut [u32; 38]| {
                     v[request] = getpid() as u32;
-                    let mut op = Element {
-                        fd,
-                        key: ptr(&mut key),
-                        value: ptr(v),
-                        flags: 0,
-                    };
+                    let mut op = element(fd, &mut key, v);
                     assert_eq!(
                         bpftime_map_update_elem(fd, op.key.cast(), op.value.cast(), 0),
                         0

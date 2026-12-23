@@ -10,17 +10,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/bpf.h>
-#include <linux/perf_event.h>
+#include "map_test.h"
+#include "preload_test.h"
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 #define CHECK(expr) do { \
 	if (!(expr)) { \
@@ -29,68 +25,24 @@
 	} \
 } while (0)
 
+#define CHECK_ERRNO(call, expected) do { \
+	errno = 0; \
+	CHECK((call) == -1 && errno == (expected)); \
+} while (0)
+
 static int bpf_call(int cmd, union bpf_attr *attr)
 {
 	return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr));
 }
 
-static int map_create(int type, unsigned int key_size,
-		      unsigned int value_size, unsigned int max_entries,
-		      unsigned int flags)
-{
-	union bpf_attr attr = { 0 };
-	attr.map_type = type;
-	attr.key_size = key_size;
-	attr.value_size = value_size;
-	attr.max_entries = max_entries;
-	attr.map_flags = flags;
-	return bpf_call(BPF_MAP_CREATE, &attr);
-}
-
-static int map_update(int fd, const void *key, const void *value,
-		      unsigned long long flags)
-{
-	union bpf_attr attr = { 0 };
-	attr.map_fd = fd;
-	attr.key = (unsigned long long)(unsigned long)key;
-	attr.value = (unsigned long long)(unsigned long)value;
-	attr.flags = flags;
-	return bpf_call(BPF_MAP_UPDATE_ELEM, &attr);
-}
-
-static int map_lookup(int fd, const void *key, void *value)
-{
-	union bpf_attr attr = { 0 };
-	attr.map_fd = fd;
-	attr.key = (unsigned long long)(unsigned long)key;
-	attr.value = (unsigned long long)(unsigned long)value;
-	return bpf_call(BPF_MAP_LOOKUP_ELEM, &attr);
-}
-
 static int map_lookup_and_delete(int fd, const void *key, void *value)
 {
-	union bpf_attr attr = { 0 };
-	attr.map_fd = fd;
-	attr.key = (unsigned long long)(unsigned long)key;
-	attr.value = (unsigned long long)(unsigned long)value;
-	return bpf_call(BPF_MAP_LOOKUP_AND_DELETE_ELEM, &attr);
-}
-
-static int map_delete(int fd, const void *key)
-{
-	union bpf_attr attr = { 0 };
-	attr.map_fd = fd;
-	attr.key = (unsigned long long)(unsigned long)key;
-	return bpf_call(BPF_MAP_DELETE_ELEM, &attr);
+	return map_element(BPF_MAP_LOOKUP_AND_DELETE_ELEM, fd, key, value, 0);
 }
 
 static int map_get_next_key(int fd, const void *key, void *next_key)
 {
-	union bpf_attr attr = { 0 };
-	attr.map_fd = fd;
-	attr.key = (unsigned long long)(unsigned long)key;
-	attr.next_key = (unsigned long long)(unsigned long)next_key;
-	return bpf_call(BPF_MAP_GET_NEXT_KEY, &attr);
+	return map_element(BPF_MAP_GET_NEXT_KEY, fd, key, next_key, 0);
 }
 
 /* Exercise the shipped preload library without exporting GPU hooks from
@@ -138,13 +90,9 @@ static int check_gpu_maps(void)
  * bpf(0, NULL, 0); the call must fail while the caller keeps running. */
 static int check_null_attr(void)
 {
-	errno = 0;
-	long ret = syscall(__NR_bpf, BPF_MAP_CREATE, NULL, 0);
-	CHECK(ret == -1 && errno == EINVAL);
-	errno = 0;
-	ret = syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, NULL,
-		      sizeof(union bpf_attr));
-	CHECK(ret == -1 && errno == EFAULT);
+	CHECK_ERRNO(syscall(__NR_bpf, BPF_MAP_CREATE, NULL, 0), EINVAL);
+	CHECK_ERRNO(syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, NULL,
+			    sizeof(union bpf_attr)), EFAULT);
 	return 0;
 }
 
@@ -153,26 +101,20 @@ static int check_null_attr(void)
  * overwrite that. */
 static int check_lookup_errno(void)
 {
-	int fd = map_create(BPF_MAP_TYPE_LRU_HASH, sizeof(unsigned int),
-			    sizeof(unsigned long long), 16, BPF_F_WRONLY);
+	int fd = map_create(BPF_MAP_TYPE_LRU_HASH, 4, 8, 16, BPF_F_WRONLY);
 	CHECK(fd >= 0);
-	unsigned int key = 7;
-	unsigned long long value = 0x1122334455667788ULL;
+	uint32_t key = 7;
+	uint64_t value = 0x1122334455667788ULL;
 	CHECK(map_update(fd, &key, &value, BPF_ANY) == 0);
-	unsigned long long out = 0;
-	errno = 0;
-	int ret = map_lookup(fd, &key, &out);
-	CHECK(ret == -1 && errno == EPERM);
+	uint64_t out = 0;
+	CHECK_ERRNO(map_lookup(fd, &key, &out), EPERM);
 
 	/* An absent key on an unrestricted map still reports ENOENT, so the
 	 * EPERM above is the backend's own verdict and not a blanket one. */
-	int normal_fd = map_create(BPF_MAP_TYPE_LRU_HASH, sizeof(unsigned int),
-				   sizeof(unsigned long long), 16, 0);
+	int normal_fd = map_create(BPF_MAP_TYPE_LRU_HASH, 4, 8, 16, 0);
 	CHECK(normal_fd >= 0);
-	unsigned int absent_key = 99;
-	errno = 0;
-	ret = map_lookup(normal_fd, &absent_key, &out);
-	CHECK(ret == -1 && errno == ENOENT);
+	uint32_t absent_key = 99;
+	CHECK_ERRNO(map_lookup(normal_fd, &absent_key, &out), ENOENT);
 	return 0;
 }
 
@@ -180,56 +122,43 @@ static int check_lookup_errno(void)
  * gone, and a second call reports ENOENT. */
 static int check_lookup_and_delete(void)
 {
-	int fd = map_create(BPF_MAP_TYPE_HASH, sizeof(unsigned int),
-			    sizeof(unsigned long long), 16, 0);
+	int fd = map_create(BPF_MAP_TYPE_HASH, 4, 8, 16, 0);
 	CHECK(fd >= 0);
-	unsigned int key = 1;
-	unsigned long long value = 0xaabbccddeeff0011ULL;
+	uint32_t key = 1;
+	uint64_t value = 0xaabbccddeeff0011ULL;
 	CHECK(map_update(fd, &key, &value, BPF_ANY) == 0);
-	unsigned long long out = 0;
-	errno = 0;
-	int ret = map_lookup_and_delete(fd, &key, &out);
-	CHECK(ret == 0);
+	uint64_t out = 0;
+	CHECK(map_lookup_and_delete(fd, &key, &out) == 0);
 	CHECK(out == value);
 
-	unsigned long long after = 0;
-	errno = 0;
-	ret = map_lookup(fd, &key, &after);
-	CHECK(ret == -1 && errno == ENOENT);
+	uint64_t after = 0;
+	CHECK_ERRNO(map_lookup(fd, &key, &after), ENOENT);
 
-	errno = 0;
-	ret = map_lookup_and_delete(fd, &key, &out);
-	CHECK(ret == -1 && errno == ENOENT);
+	CHECK_ERRNO(map_lookup_and_delete(fd, &key, &out), ENOENT);
 	return 0;
 }
 
 /* Queue maps keep the keyless pop behavior. */
 static int check_queue_pop(void)
 {
-	int fd = map_create(BPF_MAP_TYPE_QUEUE, 0, sizeof(unsigned long long),
-			    16, 0);
+	int fd = map_create(BPF_MAP_TYPE_QUEUE, 0, 8, 16, 0);
 	CHECK(fd >= 0);
-	unsigned long long value = 0x0123456789abcdefULL;
+	uint64_t value = 0x0123456789abcdefULL;
 	CHECK(map_update(fd, NULL, &value, BPF_ANY) == 0);
-	unsigned long long out = 0;
-	errno = 0;
-	int ret = map_lookup_and_delete(fd, NULL, &out);
-	CHECK(ret == 0);
+	uint64_t out = 0;
+	CHECK(map_lookup_and_delete(fd, NULL, &out) == 0);
 	CHECK(out == value);
-	errno = 0;
-	ret = map_lookup_and_delete(fd, NULL, &out);
-	CHECK(ret == -1 && errno == ENOENT);
+	CHECK_ERRNO(map_lookup_and_delete(fd, NULL, &out), ENOENT);
 	return 0;
 }
 
-static int load_kprobe(struct bpf_insn *insns, unsigned int cnt)
+static int load_program(int type, const struct bpf_insn *insns, unsigned count)
 {
-	union bpf_attr program;
-	memset(&program, 0, sizeof(program));
-	program.prog_type = BPF_PROG_TYPE_KPROBE;
-	program.insns = (unsigned long long)(unsigned long)insns;
-	program.insn_cnt = cnt;
-	program.license = (unsigned long long)(unsigned long)"GPL";
+	union bpf_attr program = { 0 };
+	program.prog_type = type;
+	program.insns = (uintptr_t)insns;
+	program.insn_cnt = count;
+	program.license = (uintptr_t)"GPL";
 	errno = 0;
 	return bpf_call(BPF_PROG_LOAD, &program);
 }
@@ -239,8 +168,7 @@ static int load_kprobe(struct bpf_insn *insns, unsigned int cnt)
  * not be handed out again until the program is closed. */
 static int check_map_held_by_prog(void)
 {
-	int map_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				sizeof(unsigned long long), 1, 0);
+	int map_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
 	CHECK(map_fd >= 0);
 	struct bpf_insn insns[] = {
 		{ .code = BPF_LD | BPF_DW | BPF_IMM,
@@ -249,18 +177,14 @@ static int check_map_held_by_prog(void)
 		{ .code = BPF_ALU64 | BPF_MOV | BPF_K },
 		{ .code = BPF_JMP | BPF_EXIT },
 	};
-	int prog_fd = load_kprobe(insns, sizeof(insns) / sizeof(*insns));
+	int prog_fd = load_program(BPF_PROG_TYPE_KPROBE, insns, ARRAY_SIZE(insns));
 	CHECK(prog_fd >= 0);
 	CHECK(close(map_fd) == 0);
-	errno = 0;
-	int again = close(map_fd);
-	CHECK(again == -1 && errno == EBADF);
-	int held_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				 sizeof(unsigned long long), 1, 0);
+	CHECK_ERRNO(close(map_fd), EBADF);
+	int held_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
 	CHECK(held_fd >= 0 && held_fd != map_fd);
 	CHECK(close(prog_fd) == 0);
-	int freed_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				  sizeof(unsigned long long), 1, 0);
+	int freed_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
 	CHECK(freed_fd == map_fd);
 	return 0;
 }
@@ -271,13 +195,10 @@ static int check_map_held_by_prog(void)
  * program looks up outer[0], then inner[0], and returns the stored value. */
 static int check_inner_map_held_by_prog(void)
 {
-	unsigned int key = 0;
-	unsigned long long stored = 42;
-	int inner_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				  sizeof(unsigned long long), 1, 0);
-	int outer_fd = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS,
-				  sizeof(unsigned int), sizeof(unsigned int), 1,
-				  0);
+	uint32_t key = 0;
+	uint64_t stored = 42;
+	int inner_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
+	int outer_fd = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 1, 0);
 	CHECK(inner_fd >= 0 && outer_fd >= 0);
 	CHECK(map_update(inner_fd, &key, &stored, BPF_ANY) == 0);
 	CHECK(map_update(outer_fd, &key, &inner_fd, BPF_ANY) == 0);
@@ -305,26 +226,36 @@ static int check_inner_map_held_by_prog(void)
 		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .imm = 0xffff },
 		{ .code = BPF_JMP | BPF_EXIT },
 	};
-	int prog_fd = load_kprobe(insns, sizeof(insns) / sizeof(*insns));
+	int prog_fd = load_program(BPF_PROG_TYPE_KPROBE, insns, ARRAY_SIZE(insns));
 	CHECK(prog_fd >= 0);
 	CHECK(close(inner_fd) == 0);
 	CHECK(close(outer_fd) == 0);
 	/* A new map may take the inner map's closed fd number, but not the
 	 * outer map that the program still holds; the program must still find
 	 * the original inner map through the outer map's own reference. */
-	unsigned long long other_value = 7;
-	int other_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				  sizeof(unsigned long long), 1, 0);
+	uint64_t other_value = 7;
+	int other_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
 	CHECK(other_fd >= 0 && other_fd != outer_fd);
 	CHECK(map_update(other_fd, &key, &other_value, BPF_ANY) == 0);
-	unsigned long long ctx[16] = { 0 };
+	uint64_t ctx[16] = { 0 };
 	union bpf_attr attr = { 0 };
 	attr.test.prog_fd = prog_fd;
-	attr.test.ctx_in = (unsigned long long)(unsigned long)ctx;
+	attr.test.ctx_in = (uintptr_t)ctx;
 	attr.test.ctx_size_in = sizeof(ctx);
 	CHECK(bpf_call(BPF_PROG_TEST_RUN, &attr) == 0);
 	CHECK(attr.test.retval == 42);
 	return 0;
+}
+
+static union bpf_attr batch_attr(int fd, const void *keys, const void *values,
+				 unsigned count)
+{
+	union bpf_attr attr = { 0 };
+	attr.batch.map_fd = fd;
+	attr.batch.keys = (uintptr_t)keys;
+	attr.batch.values = (uintptr_t)values;
+	attr.batch.count = count;
+	return attr;
 }
 
 /* The batch calls cilium/ebpf relies on: BPF_MAP_UPDATE_BATCH (also its
@@ -333,188 +264,126 @@ static int check_inner_map_held_by_prog(void)
  * runs out of elements fails with ENOENT. */
 static int check_batch(void)
 {
-	int fd = map_create(BPF_MAP_TYPE_HASH, sizeof(unsigned int),
-			    sizeof(unsigned long long), 8, 0);
+	int fd = map_create(BPF_MAP_TYPE_HASH, 4, 8, 8, 0);
 	CHECK(fd >= 0);
-	unsigned int keys[4] = { 1, 2, 3, 4 };
-	unsigned long long values[4] = { 10, 20, 30, 40 };
-	union bpf_attr attr = { 0 };
-	attr.batch.map_fd = fd;
-	attr.batch.keys = (unsigned long long)(unsigned long)keys;
-	attr.batch.values = (unsigned long long)(unsigned long)values;
-	attr.batch.count = 4;
+	uint32_t keys[4] = { 1, 2, 3, 4 };
+	uint64_t values[4] = { 10, 20, 30, 40 };
+	union bpf_attr attr = batch_attr(fd, keys, values, 4);
 	/* cilium/ebpf callers put BPF_NOEXIST here (BatchOptions.Flags); the
 	 * kernel's update batch leaves batch.flags unchecked. */
 	attr.batch.flags = BPF_NOEXIST;
-	errno = 0;
-	int ret = bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
-	CHECK(ret == 0);
+	CHECK(bpf_call(BPF_MAP_UPDATE_BATCH, &attr) == 0);
 	CHECK(attr.batch.count == 4);
 
-	unsigned int out_keys[8];
-	unsigned long long out_values[8];
-	unsigned int drained = 0, pairs_ok = 1;
+	uint32_t out_keys[8];
+	uint64_t out_values[8];
+	uint32_t drained = 0;
 	for (int round = 0; round < 2; round++) {
-		memset(&attr, 0, sizeof(attr));
-		attr.batch.map_fd = fd;
-		attr.batch.keys =
-			(unsigned long long)(unsigned long)(out_keys + drained);
-		attr.batch.values =
-			(unsigned long long)(unsigned long)(out_values + drained);
-		attr.batch.count = round == 0 ? 3 : 8 - drained;
+		attr = batch_attr(fd, out_keys + drained, out_values + drained,
+				  round == 0 ? 3 : 8 - drained);
 		errno = 0;
-		ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
+		int ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
 		CHECK(round == 0 ? ret == 0 : ret == -1 && errno == ENOENT);
 		CHECK(attr.batch.count == (round == 0 ? 3 : 1));
 		drained += attr.batch.count;
 	}
-	for (unsigned int i = 0; i < drained; i++)
-		pairs_ok &= out_values[i] == out_keys[i] * 10ULL;
-	CHECK(pairs_ok);
-	unsigned long long left = 0;
-	errno = 0;
-	ret = map_lookup(fd, &keys[0], &left);
-	CHECK(ret == -1 && errno == ENOENT);
+	for (uint32_t i = 0; i < drained; i++)
+		CHECK(out_values[i] == out_keys[i] * 10ULL);
+	uint64_t left = 0;
+	CHECK_ERRNO(map_lookup(fd, &keys[0], &left), ENOENT);
 
 	/* Null buffers with a non-zero count fail with EFAULT, not a crash. */
-	memset(&attr, 0, sizeof(attr));
-	attr.batch.map_fd = fd;
-	attr.batch.count = 1;
-	errno = 0;
-	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
-	CHECK(ret == -1 && errno == EFAULT);
+	attr = batch_attr(fd, NULL, NULL, 1);
+	CHECK_ERRNO(bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr), EFAULT);
 
 	/* A map type that cannot drain reports its error instead of success. */
-	int array_fd = map_create(BPF_MAP_TYPE_ARRAY, sizeof(unsigned int),
-				  sizeof(unsigned long long), 2, 0);
-	unsigned int a_key = 0;
-	unsigned long long a_value = 0;
-	memset(&attr, 0, sizeof(attr));
-	attr.batch.map_fd = array_fd;
-	attr.batch.keys = (unsigned long long)(unsigned long)&a_key;
-	attr.batch.values = (unsigned long long)(unsigned long)&a_value;
-	attr.batch.count = 1;
-	errno = 0;
-	ret = bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr);
-	CHECK(ret == -1 && errno == ENOTSUP);
+	int array_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, 0);
+	uint32_t a_key = 0;
+	uint64_t a_value = 0;
+	attr = batch_attr(array_fd, &a_key, &a_value, 1);
+	CHECK_ERRNO(bpf_call(BPF_MAP_LOOKUP_AND_DELETE_BATCH, &attr), ENOTSUP);
 	CHECK(attr.batch.count == 0);
 
 	/* BPF_MAP_DELETE_BATCH: values=NULL, partial ENOENT stop, and LPM_TRIE. */
-	attr = (union bpf_attr){ .batch = { .map_fd = fd,
-					    .keys = (unsigned long)keys,
-					    .values = (unsigned long)values,
-					    .count = 4 } };
+	attr = batch_attr(fd, keys, values, 4);
 	(void)bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
-	attr = (union bpf_attr){ .batch = { .map_fd = fd,
-					    .keys = (unsigned long)keys,
-					    .count = 2,
-					    .flags = 1 } };
-	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
-	CHECK(ret == 0 && attr.batch.count == 2);
+	attr = batch_attr(fd, keys, NULL, 2);
+	attr.batch.flags = 1;
+	CHECK(bpf_call(BPF_MAP_DELETE_BATCH, &attr) == 0 && attr.batch.count == 2);
 
-	unsigned int partial[3] = { 3, 99, 4 };
-	attr = (union bpf_attr){ .batch = { .map_fd = fd,
-					    .keys = (unsigned long)partial,
-					    .count = 3 } };
-	errno = 0;
-	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
-	CHECK(ret == -1 && errno == ENOENT && attr.batch.count == 1);
+	uint32_t partial[3] = { 3, 99, 4 };
+	attr = batch_attr(fd, partial, NULL, 3);
+	CHECK_ERRNO(bpf_call(BPF_MAP_DELETE_BATCH, &attr), ENOENT);
+	CHECK(attr.batch.count == 1);
 
-	int lpm_fd = map_create(BPF_MAP_TYPE_LPM_TRIE, sizeof(unsigned long long),
-				sizeof(unsigned long long), 8, BPF_F_NO_PREALLOC);
-	unsigned long long lpm_keys[2] = { 0, 1 };
-	attr = (union bpf_attr){ .batch = { .map_fd = lpm_fd,
-					    .keys = (unsigned long)lpm_keys,
-					    .values = (unsigned long)values,
-					    .count = 2 } };
+	int lpm_fd = map_create(BPF_MAP_TYPE_LPM_TRIE, 8, 8, 8, BPF_F_NO_PREALLOC);
+	uint64_t lpm_keys[2] = { 0, 1 };
+	attr = batch_attr(lpm_fd, lpm_keys, values, 2);
 	(void)bpf_call(BPF_MAP_UPDATE_BATCH, &attr);
 	attr.batch.values = 0;
-	ret = bpf_call(BPF_MAP_DELETE_BATCH, &attr);
-	CHECK(ret == 0 && attr.batch.count == 2);
+	CHECK(bpf_call(BPF_MAP_DELETE_BATCH, &attr) == 0 && attr.batch.count == 2);
 	/* BPF_MAP_LOOKUP_BATCH is non-destructive: the first page returns its
 	 * count and the resume key in out_batch; continuing past the last
 	 * element still returns the final partial batch in count and ENOENT. */
-	int lb_fd = map_create(BPF_MAP_TYPE_HASH, sizeof(unsigned int),
-			       sizeof(unsigned long long), 4, 0);
-	for (unsigned int k = 1; k <= 3; k++) {
-		unsigned long long lv = k * 100ULL;
+	int lb_fd = map_create(BPF_MAP_TYPE_HASH, 4, 8, 4, 0);
+	for (uint32_t k = 1; k <= 3; k++) {
+		uint64_t lv = k * 100ULL;
 		map_update(lb_fd, &k, &lv, 0);
 	}
-	unsigned int lb_keys[4] = { 0 }, lb_cursor = 0;
-	unsigned long long lb_vals[4] = { 0 };
-	memset(&attr, 0, sizeof(attr));
-	attr.batch.map_fd = lb_fd;
-	attr.batch.keys = (unsigned long)lb_keys;
-	attr.batch.values = (unsigned long)lb_vals;
-	attr.batch.out_batch = (unsigned long)&lb_cursor;
-	attr.batch.count = 2;
-	errno = 0;
-	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
-	CHECK(ret == 0 && attr.batch.count == 2);
-	attr.batch.in_batch = (unsigned long)&lb_cursor;
-	attr.batch.keys = (unsigned long)(lb_keys + 2);
-	attr.batch.values = (unsigned long)(lb_vals + 2);
-	attr.batch.count = 2;
-	errno = 0;
-	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
-	CHECK(ret == -1 && errno == ENOENT && attr.batch.count == 1);
-	unsigned int lookup_pairs = 0;
-	for (unsigned int i = 0; i < 3; i++)
-		lookup_pairs += lb_vals[i] == lb_keys[i] * 100ULL;
-	CHECK(lookup_pairs == 3);
+	uint32_t lb_keys[4] = { 0 }, lb_cursor = 0;
+	uint64_t lb_vals[4] = { 0 };
+	attr = batch_attr(lb_fd, lb_keys, lb_vals, 2);
+	attr.batch.out_batch = (uintptr_t)&lb_cursor;
+	CHECK(bpf_call(BPF_MAP_LOOKUP_BATCH, &attr) == 0 && attr.batch.count == 2);
+	attr = batch_attr(lb_fd, lb_keys + 2, lb_vals + 2, 2);
+	attr.batch.in_batch = (uintptr_t)&lb_cursor;
+	attr.batch.out_batch = (uintptr_t)&lb_cursor;
+	CHECK_ERRNO(bpf_call(BPF_MAP_LOOKUP_BATCH, &attr), ENOENT);
+	CHECK(attr.batch.count == 1);
+	for (uint32_t i = 0; i < 3; i++)
+		CHECK(lb_vals[i] == lb_keys[i] * 100ULL);
 	/* A NULL out_batch fails with EFAULT after the page is copied. */
-	attr.batch.in_batch = 0;
-	attr.batch.out_batch = 0;
-	attr.batch.count = 2;
-	errno = 0;
-	ret = bpf_call(BPF_MAP_LOOKUP_BATCH, &attr);
-	CHECK(ret == -1 && errno == EFAULT);
+	attr = batch_attr(lb_fd, lb_keys + 2, lb_vals + 2, 2);
+	CHECK_ERRNO(bpf_call(BPF_MAP_LOOKUP_BATCH, &attr), EFAULT);
 	return 0;
 }
 
 static int check_map_flags_all(void)
 {
-	unsigned int key = 3, next_key = 0;
-	unsigned long long value = 0x123456789abcdef0ULL, out = 0;
+	uint32_t key = 3, next_key = 0;
+	uint64_t value = 0x123456789abcdef0ULL, out = 0;
 
 	const int types[] = { BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_QUEUE };
-	for (unsigned i = 0; i < sizeof(types) / sizeof(*types); ++i) {
+	for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {
 		int type = types[i];
 		const void *k = type == BPF_MAP_TYPE_QUEUE ? NULL : &key;
 		unsigned size = k ? sizeof(key) : 0;
 		int ro = map_create(type, size, sizeof(value), 4, BPF_F_RDONLY);
 		int wo = map_create(type, size, sizeof(value), 4, BPF_F_WRONLY);
 		CHECK(ro >= 0 && wo >= 0);
-		errno = 0;
-		CHECK(map_update(ro, k, &value, BPF_ANY) == -1 && errno == EPERM);
+		CHECK_ERRNO(map_update(ro, k, &value, BPF_ANY), EPERM);
 		CHECK(map_update(wo, k, &value, BPF_ANY) == 0);
-		errno = 0;
-		CHECK(map_lookup(wo, k, &out) == -1 && errno == EPERM);
+		CHECK_ERRNO(map_lookup(wo, k, &out), EPERM);
 		if (type == BPF_MAP_TYPE_ARRAY) {
 			CHECK(map_lookup(ro, k, &out) == 0);
 			continue;
 		}
-		errno = 0;
-		CHECK(map_lookup_and_delete(ro, k, &out) == -1 && errno == EPERM);
-		errno = 0;
-		CHECK(map_lookup_and_delete(wo, k, &out) == -1 && errno == EPERM);
+		CHECK_ERRNO(map_lookup_and_delete(ro, k, &out), EPERM);
+		CHECK_ERRNO(map_lookup_and_delete(wo, k, &out), EPERM);
 		if (type == BPF_MAP_TYPE_HASH) {
-			errno = 0;
-			CHECK(map_delete(ro, k) == -1 && errno == EPERM);
-			CHECK(map_lookup(ro, k, &out) == -1 && errno == ENOENT);
-			CHECK(map_get_next_key(wo, NULL, &next_key) == -1 && errno == EPERM);
+			CHECK_ERRNO(map_element(BPF_MAP_DELETE_ELEM, ro, k, NULL, 0), EPERM);
+			CHECK_ERRNO(map_lookup(ro, k, &out), ENOENT);
+			CHECK_ERRNO(map_get_next_key(wo, NULL, &next_key), EPERM);
 			CHECK(map_update(wo, k, &value, BPF_EXIST) == 0);
 		}
 	}
 
 	/* Map-in-map RDONLY must reject before inner-fd lookup/dup */
-	int mim_ro = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS, sizeof(unsigned int),
-				sizeof(unsigned int), 2, BPF_F_RDONLY);
+	int mim_ro = map_create(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, BPF_F_RDONLY);
 	CHECK(mim_ro >= 0);
-	unsigned int outer_key = 0;
+	uint32_t outer_key = 0;
 	int bogus_inner_fd = 99999;
-	errno = 0;
-	CHECK(map_update(mim_ro, &outer_key, &bogus_inner_fd, BPF_ANY) == -1 && errno == EPERM);
+	CHECK_ERRNO(map_update(mim_ro, &outer_key, &bogus_inner_fd, BPF_ANY), EPERM);
 	return 0;
 }
 
@@ -524,21 +393,14 @@ static int check_perf_set_bpf(void)
 		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
 		{ .code = BPF_JMP | BPF_EXIT },
 	};
-	union bpf_attr program = {0};
-	program.prog_type = BPF_PROG_TYPE_PERF_EVENT;
-	program.insns = (unsigned long long)(unsigned long)insns;
-	program.insn_cnt = 2;
-	program.license = (unsigned long long)(unsigned long)"GPL";
-	int prog = bpf_call(BPF_PROG_LOAD, &program);
+	int prog = load_program(BPF_PROG_TYPE_PERF_EVENT, insns, 2);
 	if (prog < 0)
 		return 2;
-	struct perf_event_attr clock = {0};
-	clock.size = sizeof(clock);
-	clock.type = PERF_TYPE_SOFTWARE;
-	clock.config = PERF_COUNT_SW_CPU_CLOCK;
-	clock.sample_period = 10000000;
-	clock.disabled = 1;
-	int event = syscall(__NR_perf_event_open, &clock, -1, 0, -1, 0);
+	int event = open_software_event((struct perf_event_attr){
+		.config = PERF_COUNT_SW_CPU_CLOCK,
+		.sample_period = 10000000,
+		.disabled = 1,
+	});
 	if (event < 0)
 		return 3;
 	CHECK(ioctl(event, PERF_EVENT_IOC_SET_BPF, prog) == 0);
@@ -566,9 +428,9 @@ static int check_kprobe_verifier(void)
 		  .src_reg = BPF_REG_1 },
 		{ .code = BPF_JMP | BPF_EXIT },
 	};
-	int good_fd = load_kprobe(good, 3);
+	int good_fd = load_program(BPF_PROG_TYPE_KPROBE, good, 3);
 	CHECK(good_fd >= 0);
-	int bad_fd = load_kprobe(bad, 4);
+	int bad_fd = load_program(BPF_PROG_TYPE_KPROBE, bad, 4);
 	CHECK(bad_fd < 0);
 	CHECK(errno == EINVAL);
 
@@ -596,7 +458,7 @@ static int check_kprobe_verifier(void)
 		{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0 },
 		{ .code = BPF_JMP | BPF_EXIT },
 	};
-	CHECK(load_kprobe(lookup, 8) >= 0);
+	CHECK(load_program(BPF_PROG_TYPE_KPROBE, lookup, 8) >= 0);
 	return 0;
 }
 
@@ -614,8 +476,8 @@ static int check_map_in_map_dup_close(void)
 	int outer = bpf_call(BPF_MAP_CREATE, &attr);
 	if (inner < 0 || outer < 0)
 		return 2;
-	unsigned int outer_key = 0, inner_key = 1;
-	unsigned long long value = 42, out = 0;
+	uint32_t outer_key = 0, inner_key = 1;
+	uint64_t value = 42, out = 0;
 	if (map_update(inner, &inner_key, &value, BPF_ANY) != 0 ||
 	    map_update(outer, &outer_key, &inner, BPF_ANY) != 0)
 		return 3;
@@ -638,7 +500,7 @@ static int check_array_mmap(void)
 	const int types[] = { BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_PERCPU_ARRAY,
 			      BPF_MAP_TYPE_PROG_ARRAY, BPF_MAP_TYPE_PERF_EVENT_ARRAY,
 			      BPF_MAP_TYPE_ARRAY_OF_MAPS };
-	for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+	for (unsigned i = 0; i < ARRAY_SIZE(types); ++i) {
 		int fd = map_create(types[i], 4, 4, 1, 0);
 		if (fd < 0)
 			return 2;
@@ -728,10 +590,7 @@ static int check_socket_owner(void)
 
 int main(int argc, char **argv)
 {
-	static const struct {
-		const char *mode;
-		int (*run)(void);
-	} cases[] = {
+	static const struct test_case cases[] = {
 		{ "gpu-maps", check_gpu_maps },
 		{ "array-mmap", check_array_mmap },
 		{ "first-updates", check_first_updates },
@@ -748,9 +607,5 @@ int main(int argc, char **argv)
 		{ "kprobe-verifier", check_kprobe_verifier },
 		{ "map-in-map-dup-close", check_map_in_map_dup_close },
 	};
-	if (argc == 2)
-		for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
-			if (!strcmp(argv[1], cases[i].mode))
-				return cases[i].run();
-	return 64;
+	return run_case(argc, argv, cases, ARRAY_SIZE(cases));
 }

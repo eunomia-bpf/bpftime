@@ -10,113 +10,31 @@
  * bpftime user-notification workers. The process runs with
  * BPFTIME_GO_SECCOMP=1 and bpftime-syscall-server preloaded.
  *
- * Each check prints one "check=<name>=<0|1> errno=<n>" line; the Catch2
+ * Each check prints one "check=<name>=<0|1> errno=<n>" line; the Rust
  * driver parses them. Exit status is non-zero when any check fails.
  */
 #define _GNU_SOURCE
-#include <signal.h>
-#include <sys/ucontext.h>
+#include <stdio.h>
 #if defined(__linux__) && defined(__x86_64__)
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/bpf.h>
+#include "raw_syscall.h"
+#include "map_test.h"
 #include <linux/perf_event.h>
-#include <stdint.h>
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* A death by signal loses the stack, so the killing frame has to be
- * captured from inside the signal handler. The handler prints the faulting
- * RIP and the load base of the preloaded syscall server, so the Catch2
- * driver can turn them into a source line with addr2line; every write is
- * a raw write(2), safe inside a signal handler. */
-/* A death by signal loses the stack, so the killing frame has to be
- * captured from inside the signal handler. The handler first writes the
- * signal and the faulting RIP with raw write(2) — async-signal-safe and
- * independent of any later step — and only then enriches the line with the
- * load base of the preloaded syscall server. A crash whose cause also
- * breaks stdio or the heap (the exit-path teardown race) must still emit
- * the first line, so nothing that can fault may run before the write. */
-static void
-crash_handler(int sig, siginfo_t *info __attribute__((unused)), void *uctx)
+static long raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5,
+			long a6)
 {
-	ucontext_t *uc = (ucontext_t *)uctx;
-	unsigned long rip = uc->uc_mcontext.gregs[REG_RIP];
-	char buf[128];
-	int n = snprintf(buf, sizeof(buf), "crash_sig=%d crash_rip=0x%lx\n",
-			 sig, rip);
-	if (n > 0) {
-		size_t off = 0;
-		while (off < (size_t)n) {
-			ssize_t written =
-				write(STDOUT_FILENO, buf + off, (size_t)n - off);
-			if (written < 0) {
-				if (errno == EINTR)
-					continue;
-				break;
-			}
-			off += (size_t)written;
-		}
-	}
-	/* The maps walk needs stdio and heap; if either is already broken by
-	 * the crash it must not stop the exit-code report below. */
-	unsigned long server_base = 0;
-	FILE *maps = fopen("/proc/self/maps", "re");
-	if (maps) {
-		char line[512];
-		while (fgets(line, sizeof(line), maps) != NULL) {
-			if (strstr(line, "libbpftime-syscall-server") == NULL)
-				continue;
-			unsigned long from = 0;
-			if (sscanf(line, "%lx-", &from) == 1)
-				server_base = from;
-			break;
-		}
-		fclose(maps);
-	}
-	if (server_base != 0) {
-		int m = snprintf(buf, sizeof(buf), "crash_base=0x%lx\n",
-				 server_base);
-		if (m > 0)
-			(void)write(STDOUT_FILENO, buf, (size_t)m);
-	}
-	_exit(128 + sig);
-}
-
-static void
-install_crash_handler(void)
-{
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = crash_handler;
-	sa.sa_flags = SA_SIGINFO;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGSEGV, &sa, NULL);
-	sigaction(SIGBUS, &sa, NULL);
-	sigaction(SIGABRT, &sa, NULL);
-	sigaction(SIGFPE, &sa, NULL);
-	sigaction(SIGILL, &sa, NULL);
-}
-
-static long
-raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
-{
-	long ret;
-	register long r10 __asm__("r10") = a4;
-	register long r8 __asm__("r8") = a5;
-	register long r9 __asm__("r9") = a6;
-	__asm__ volatile("syscall"
-			 : "=a"(ret)
-			 : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10),
-			   "r"(r8), "r"(r9)
-			 : "rcx", "r11", "memory");
+	long ret = kernel_call(nr, a1, a2, a3, a4, a5, a6);
 	if ((unsigned long)ret > -4096UL) {
 		errno = (int)-ret;
 		return -1;
@@ -124,42 +42,9 @@ raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 	return ret;
 }
 
-static int
-bpf_map_create(enum bpf_map_type type, uint32_t key_size,
-	       uint32_t value_size, uint32_t max_entries)
+static int bpf_call(int cmd, union bpf_attr *attr)
 {
-	union bpf_attr attr;
-	memset(&attr, 0, sizeof(attr));
-	attr.map_type = type;
-	attr.key_size = key_size;
-	attr.value_size = value_size;
-	attr.max_entries = max_entries;
-	return (int)raw_syscall(__NR_bpf, BPF_MAP_CREATE, (long)&attr,
-				sizeof(attr), 0, 0, 0);
-}
-
-static int
-bpf_map_update(int fd, const void *key, const void *value)
-{
-	union bpf_attr attr;
-	memset(&attr, 0, sizeof(attr));
-	attr.map_fd = fd;
-	attr.key = (long)(uintptr_t)key;
-	attr.value = (long)(uintptr_t)value;
-	return (int)raw_syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, (long)&attr,
-				sizeof(attr), 0, 0, 0);
-}
-
-static int
-bpf_map_lookup(int fd, const void *key, void *value)
-{
-	union bpf_attr attr;
-	memset(&attr, 0, sizeof(attr));
-	attr.map_fd = fd;
-	attr.key = (long)(uintptr_t)key;
-	attr.value = (long)(uintptr_t)value;
-	return (int)raw_syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, (long)&attr,
-				sizeof(attr), 0, 0, 0);
+	return raw_syscall(__NR_bpf, cmd, (long)attr, sizeof(*attr), 0, 0, 0);
 }
 
 static int failures = 0;
@@ -172,32 +57,32 @@ report(const char *name, int ok, int err)
 	printf("check=%s=%d errno=%d\n", name, ok ? 0 : 1, err);
 }
 
-/* Mode 2 means SECCOMP_MODE_FILTER is active for this process. */
-static void
-report_seccomp_mode(void)
+static int raw_fcntl(int fd, int cmd, long arg)
 {
-	FILE *status = fopen("/proc/self/status", "re");
-	if (status == NULL) {
-		report("seccomp_mode", 0, errno);
-		return;
-	}
-	char line[256];
-	int mode = -1;
-	while (fgets(line, sizeof(line), status) != NULL) {
-		if (sscanf(line, "Seccomp:\t%d", &mode) == 1)
-			break;
-	}
-	fclose(status);
-	report("seccomp_mode", mode == 2, mode < 0 ? ENODATA : mode);
+	return raw_syscall(__NR_fcntl, fd, cmd, arg, 0, 0, 0);
+}
+
+static int raw_memlock(pid_t pid, const struct rlimit *limit, struct rlimit *old)
+{
+	return raw_syscall(__NR_prlimit64, pid, RLIMIT_MEMLOCK,
+			   (long)limit, (long)old, 0, 0);
+}
+
+static int same_limit(struct rlimit a, struct rlimit b)
+{
+	return a.rlim_cur == b.rlim_cur && a.rlim_max == b.rlim_max;
+}
+
+static void *anonymous_page(void)
+{
+	return (void *)raw_syscall(__NR_mmap, 0, 4096, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
 int
 main(int argc, char **argv)
 {
-	/* Output goes into a pipe, which makes stdout fully buffered; a
-	 * death by signal would lose every printed check. Line-buffering
-	 * keeps each check visible up to the point of death. */
-	install_crash_handler();
+	/* Keep completed checks visible if the parent observes a fatal signal. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc == 2 && strcmp(argv[1], "--tracefs-write") == 0) {
 		const char *paths[] = { "/sys/kernel/tracing/kprobe_events",
@@ -226,47 +111,39 @@ main(int argc, char **argv)
 		printf("SUMMARY failures=%d\n", failures);
 		return failures == 0 ? 0 : 1;
 	}
-	report_seccomp_mode();
+	/* Query the active mode directly, including inherited filters. */
+	long mode = raw_syscall(__NR_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0);
+	report("seccomp_mode", mode == 2, mode < 0 ? errno : (int)mode);
 
+	const struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
 	/* The same raw prlimit64 used by Go's MEMLOCK setup must succeed
 	 * without granting the process additional real locked memory. */
 	{
 		struct rlimit bound = { 65536, 65536 }, old = { 0, 0 };
-		struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
 		struct rlimit invalid = { 2, 1 };
-		long r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				     (long)&bound, 0, 0, 0);
+		long r = raw_memlock(0, &bound, NULL);
 		report("memlock_bound", r == 0, errno);
 		errno = E2BIG;
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				(long)&unlimited, (long)&old, 0, 0);
+		r = raw_memlock(0, &unlimited, &old);
 		report("memlock_raise", r == 0 && errno == E2BIG &&
-		       old.rlim_cur == bound.rlim_cur &&
-		       old.rlim_max == bound.rlim_max, errno);
-		r = raw_syscall(__NR_prlimit64, getpid(), RLIMIT_MEMLOCK,
-				(long)&unlimited, 0, 0, 0);
+		       same_limit(old, bound), errno);
+		r = raw_memlock(getpid(), &unlimited, NULL);
 		report("memlock_self_pid", r == 0, errno);
 		old = unlimited;
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				(long)&old, (long)&old, 0, 0);
+		r = raw_memlock(0, &old, &old);
 		report("memlock_alias", r == 0 &&
-		       old.rlim_cur == bound.rlim_cur &&
-		       old.rlim_max == bound.rlim_max, errno);
+		       same_limit(old, bound), errno);
 		r = raw_syscall(__NR_setrlimit, RLIMIT_MEMLOCK,
 				(long)&unlimited, 0, 0, 0, 0);
 		report("memlock_setrlimit", r == 0, errno);
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				0, (long)&old, 0, 0);
+		r = raw_memlock(0, NULL, &old);
 		report("memlock_physical_limit", r == 0 &&
-		       old.rlim_cur == bound.rlim_cur &&
-		       old.rlim_max == bound.rlim_max, errno);
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				(long)&invalid, 0, 0, 0);
+		       same_limit(old, bound), errno);
+		r = raw_memlock(0, &invalid, NULL);
 		report("memlock_invalid_range", r == -1 && errno == EINVAL, errno);
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK, 1, 0, 0, 0);
+		r = raw_memlock(0, (struct rlimit *)1, NULL);
 		report("memlock_bad_new", r == -1 && errno == EFAULT, errno);
-		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_MEMLOCK,
-				(long)&unlimited, 1, 0, 0);
+		r = raw_memlock(0, &unlimited, (struct rlimit *)1);
 		report("memlock_bad_old", r == -1 && errno == EFAULT, errno);
 		r = raw_syscall(__NR_prlimit64, 0, RLIMIT_NOFILE,
 				(long)&unlimited, 0, 0, 0);
@@ -275,9 +152,7 @@ main(int argc, char **argv)
 
 	/* Anonymous mmap/munmap: allowed directly in-kernel. */
 	{
-		void *p = (void *)raw_syscall(
-			__NR_mmap, 0, 4096, PROT_READ | PROT_WRITE,
-			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		void *p = anonymous_page();
 		int ok = p != MAP_FAILED;
 		if (ok) {
 			memset(p, 0xA5, 4096);
@@ -292,9 +167,7 @@ main(int argc, char **argv)
 	/* mremap is no longer trapped (no emulated handler): kernel handles
 	 * it and the relocated contents must survive. */
 	{
-		void *p = (void *)raw_syscall(
-			__NR_mmap, 0, 4096, PROT_READ | PROT_WRITE,
-			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		void *p = anonymous_page();
 		int ok = p != MAP_FAILED;
 		if (ok) {
 			((unsigned char *)p)[0] = 0x5A;
@@ -341,18 +214,14 @@ main(int argc, char **argv)
 
 	/* F_GETFL/F_SETFL: non-DUPFD fcntls run in-kernel. */
 	{
-		long fl = raw_syscall(__NR_fcntl, pipefds[0], F_GETFL, 0, 0, 0,
-				      0);
+		long fl = raw_fcntl(pipefds[0], F_GETFL, 0);
 		int ok = fl >= 0;
 		if (ok) {
-			long r = raw_syscall(__NR_fcntl, pipefds[0], F_SETFL,
-					     fl | O_NONBLOCK, 0, 0, 0);
+			long r = raw_fcntl(pipefds[0], F_SETFL, fl | O_NONBLOCK);
 			ok = r == 0;
-			fl = raw_syscall(__NR_fcntl, pipefds[0], F_GETFL, 0,
-					 0, 0, 0);
+			fl = raw_fcntl(pipefds[0], F_GETFL, 0);
 			ok = ok && fl >= 0 && (fl & O_NONBLOCK);
-			raw_syscall(__NR_fcntl, pipefds[0], F_SETFL,
-				    fl & ~O_NONBLOCK, 0, 0, 0);
+			raw_fcntl(pipefds[0], F_SETFL, fl & ~O_NONBLOCK);
 		}
 		report("fcntl_getfl_setfl", ok, errno);
 	}
@@ -373,21 +242,19 @@ main(int argc, char **argv)
 	/* A BPF map comes from the emulated bpf() trap; its fd is a fake
 	 * kernel fd. Successful creation proves the filter is installed and
 	 * delivering notifications. */
-	int map_fd = bpf_map_create(BPF_MAP_TYPE_HASH, sizeof(uint32_t),
-				    sizeof(uint64_t), 8);
+	int map_fd = map_create(BPF_MAP_TYPE_HASH, 4, 8, 8, 0);
 	report("bpf_map_create", map_fd >= 0, map_fd < 0 ? errno : 0);
 	if (map_fd >= 0) {
 		/* F_DUPFD_CLOEXEC must still trap: handle_fcntl registers the
 		 * new fd as a bpftime map fd, so map operations on it work. */
-		int dup_fd = (int)raw_syscall(__NR_fcntl, map_fd,
-					      F_DUPFD_CLOEXEC, 3, 0, 0, 0);
+		int dup_fd = raw_fcntl(map_fd, F_DUPFD_CLOEXEC, 3);
 		int cloexec = dup_fd >= 0 &&
 			      (fcntl(dup_fd, F_GETFD) & FD_CLOEXEC);
 		uint32_t key = 7;
 		uint64_t value = 0x1122334455667788ULL;
 		uint64_t seen = 0;
-		int updated = bpf_map_update(dup_fd, &key, &value);
-		int looked_up = bpf_map_lookup(dup_fd, &key, &seen);
+		int updated = map_update(dup_fd, &key, &value, BPF_ANY);
+		int looked_up = map_lookup(dup_fd, &key, &seen);
 		report("fcntl_dupfd_cloexec_map",
 		       dup_fd >= 0 && cloexec && updated == 0 &&
 			       looked_up == 0 && seen == value,
@@ -417,9 +284,7 @@ main(int argc, char **argv)
 					/* raw_syscall() maps every error to -1
 					 * and sets errno, so the kernel's
 					 * -EBADF surfaces as errno here. */
-					long fl = raw_syscall(__NR_fcntl,
-							      map_fd, F_GETFD,
-							      0, 0, 0, 0);
+					long fl = raw_fcntl(map_fd, F_GETFD, 0);
 					_exit(fl == -1 && errno == EBADF ? 0 : 2);
 				}
 				/* Pre-5.5 kernels lack FLAG_CONTINUE and
@@ -428,9 +293,7 @@ main(int argc, char **argv)
 				_exit(rc == -1 && errno == ENOSYS ? 0 : 1);
 			}
 			if (child > 0) {
-				struct rlimit unlimited = { RLIM_INFINITY, RLIM_INFINITY };
-				long r = raw_syscall(__NR_prlimit64, child, RLIMIT_MEMLOCK,
-						     (long)&unlimited, 0, 0, 0);
+				long r = raw_memlock(child, &unlimited, NULL);
 				report("memlock_foreign_pid", r == -1 && errno == EPERM, errno);
 				raw_syscall(__NR_write, gate[1], (long)"x", 1, 0, 0, 0);
 				int wstatus = 0;
@@ -440,7 +303,7 @@ main(int argc, char **argv)
 				uint64_t after_fork = 0;
 				fork_ok = WIFEXITED(wstatus) &&
 					  WEXITSTATUS(wstatus) == 0 &&
-					  bpf_map_lookup(map_fd, &key,
+					  map_lookup(map_fd, &key,
 							 &after_fork) == 0 &&
 					  after_fork == value;
 			}
@@ -453,8 +316,7 @@ main(int argc, char **argv)
 		 * consumer page; a kernel mmap on the /dev/null-backed fake
 		 * fd would fail with ENODEV. */
 		const uint32_t ring_size = 256U * 1024U;
-		int rb_fd = bpf_map_create(BPF_MAP_TYPE_RINGBUF, 0, 0,
-					   ring_size);
+		int rb_fd = map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, ring_size, 0);
 		int mmap_ok = 0;
 		if (rb_fd >= 0) {
 			void *page = (void *)raw_syscall(
@@ -475,8 +337,7 @@ main(int argc, char **argv)
 	 * and must trap; the emulated enable returns 0 where a kernel ioctl
 	 * on the fake fd would return ENOTTY. */
 	{
-		struct perf_event_attr attr;
-		memset(&attr, 0, sizeof(attr));
+		struct perf_event_attr attr = { 0 };
 		attr.type = PERF_TYPE_SOFTWARE;
 		attr.size = sizeof(attr);
 		attr.config = PERF_COUNT_SW_CPU_CLOCK;

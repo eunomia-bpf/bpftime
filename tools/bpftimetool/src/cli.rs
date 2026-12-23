@@ -69,8 +69,9 @@ enum Command<'a> {
     Cuda(&'a OsStr, [i32; 7]),
 }
 
-fn parse<'a>(args: &[&'a OsStr]) -> Result<Command<'a>> {
-    let (&first, rest) = args.split_first().ok_or("a command is required")?;
+fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
+    let (first, rest) = args.split_first().ok_or("a command is required")?;
+    let first = first.as_ref();
     if help(first.as_bytes()) {
         return Ok(Command::Help(""));
     }
@@ -85,7 +86,7 @@ fn parse<'a>(args: &[&'a OsStr]) -> Result<Command<'a>> {
         return Err(format!("Failed to parse '{name}', did you mean '{guess}'").into());
     }
     let mut args = rest.iter().flat_map(|arg| {
-        let raw = arg.as_bytes();
+        let raw = arg.as_ref().as_bytes();
         let inline = match cmd {
             "run" => raw.starts_with(b"--type=") || raw.starts_with(b"--repeat="),
             "remove" => raw.starts_with(b"--prog="),
@@ -117,15 +118,15 @@ fn parse<'a>(args: &[&'a OsStr]) -> Result<Command<'a>> {
         if help(raw) {
             return Ok(Command::Help(cmd));
         }
-        let long = raw.starts_with(b"--");
-        let key = raw.strip_prefix(b"--").unwrap_or(raw);
+        let long = raw.strip_prefix(b"--");
+        let key = long.unwrap_or(raw);
+        let run_option = long.is_some() || pos.len() == 2;
         let (name, duplicate) = match (cmd, key) {
-            ("remove", b"prog") if long => ("prog", prog.is_some()),
-            ("run", b"repeat") if long || pos.len() == 2 => ("repeat", repeat.is_some()),
-            ("run", b"type") if long || pos.len() == 2 => ("type", mode.is_some()),
+            ("remove", b"prog") if long.is_some() => ("prog", prog.is_some()),
+            ("run", b"repeat") if run_option => ("repeat", repeat.is_some()),
+            ("run", b"type") if run_option => ("type", mode.is_some()),
             _ => {
-                let text = arg.to_string_lossy();
-                ensure!(!option(arg), "Unknown argument: {text}");
+                ensure!(!option(arg), "Unknown argument: {}", arg.to_string_lossy());
                 match (cmd, pos.len()) {
                     ("remove", _) => {
                         let suggestion = ", did you mean --prog VAR";
@@ -138,6 +139,7 @@ fn parse<'a>(args: &[&'a OsStr]) -> Result<Command<'a>> {
                     #[cfg(feature = "cuda")]
                     ("run-on-cuda", 0..=7) => {}
                     _ => {
+                        let text = arg.to_string_lossy();
                         let msg = "Maximum number of positional arguments exceeded";
                         return Err(format!("{msg}, failed to parse '{text}'").into());
                     }
@@ -252,7 +254,7 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
     Ok(if result.is_ok() { 0 } else { -1 })
 }
 
-pub fn main(program: &OsStr, args: &[&OsStr], minimum: i32) -> i32 {
+pub fn main(program: &OsStr, args: &[impl AsRef<OsStr>], minimum: i32) -> i32 {
     match parse(args) {
         Ok(cmd) => dispatch(program, cmd, minimum).unwrap_or_else(|e| {
             eprintln!("{e}");
