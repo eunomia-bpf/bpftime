@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linux LP64 interfaces used by the trap backend.
 use super::{null_mut, Ptr};
-use core::ffi::c_char;
 
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
@@ -64,22 +63,13 @@ pub fn writable(size: usize) -> Result<Ptr, i32> {
         .ok_or(-ENOMEM)
 }
 
-pub fn yield_now() {
-    unsafe {
-        sched_yield();
-    }
-}
-
-extern "C" {
-    fn sched_yield() -> i32;
+unsafe extern "C" {
+    #[link_name = "sched_yield"]
+    pub safe fn yield_now() -> i32;
     pub fn sigaction(sig: i32, action: *const SigAction, old: *mut SigAction) -> i32;
     pub fn raise(sig: i32) -> i32;
-    pub fn getpagesize() -> i32;
+    pub safe fn getpagesize() -> i32;
     pub fn mmap(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Ptr;
     pub fn munmap(addr: Ptr, len: usize) -> i32;
     pub fn mprotect(addr: Ptr, len: usize, prot: i32) -> i32;
-    pub fn fopen(path: *const c_char, mode: *const c_char) -> Ptr;
-    pub fn fgets(buf: *mut c_char, n: i32, stream: Ptr) -> *mut c_char;
-    pub fn fclose(stream: Ptr) -> i32;
-    pub fn sscanf(buf: *const c_char, format: *const c_char, ...) -> i32;
 }

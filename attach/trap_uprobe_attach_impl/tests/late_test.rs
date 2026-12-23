@@ -17,25 +17,24 @@ extern "C" fn target(value: u64, _worker: u64) -> u64 {
     value + 1
 }
 
-type Arg = unsafe extern "C" fn(u64, u32, &mut u64, u64, u64) -> u64;
-type Ret = unsafe extern "C" fn(u64, &mut u64, u64, u64, u64) -> u64;
+type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 type Set = unsafe extern "C" fn(u64) -> u64;
 type Run = unsafe extern "C" fn(&Helpers, u64, u64, u64, usize, *mut u64) -> i32;
 type Add = unsafe extern "C" fn(Ptr, Ptr, i32, Run, &Helpers, extern "C" fn(Ptr), Ptr) -> i32;
 struct Helpers {
-    arg: Arg,
-    ret: Ret,
+    arg: Helper,
+    ret: Helper,
     set: Set,
 }
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 static RETURNS: AtomicU64 = AtomicU64::new(0);
 extern "C" fn keep(_: Ptr) {}
 unsafe extern "C" fn entry(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mut u64) -> i32 {
-    let mut worker = 0;
-    let mut v = 0;
-    if (h.arg)(0, 1, &mut worker, 0, 0) == 0
+    let mut worker = 0u64;
+    let mut v = 0u64;
+    if (h.arg)(0, 1, &raw mut worker as u64, 0, 0) == 0
         && worker < 4
-        && (h.arg)(0, 99, &mut v, 0, 0) == -22i64 as u64
+        && (h.arg)(0, 99, &raw mut v as u64, 0, 0) == -22i64 as u64
         && (h.set)(1) == -22i64 as u64
     {
         WORKERS.fetch_or(1 << worker, Relaxed);
@@ -43,8 +42,8 @@ unsafe extern "C" fn entry(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mu
     0
 }
 unsafe extern "C" fn exit(h: &Helpers, _: u64, _: u64, _: u64, _: usize, _: *mut u64) -> i32 {
-    let mut v = 0;
-    if (h.ret)(0, &mut v, 0, 0, 0) == 0 && v == 42 {
+    let mut v = 0u64;
+    if (h.ret)(0, &raw mut v as u64, 0, 0, 0) == 0 && v == 42 {
         RETURNS.fetch_add(1, Relaxed);
     }
     0
@@ -86,8 +85,8 @@ fn late_injection() {
         let audit = load!(c"audit_calls", extern "C" fn(bool) -> u32);
         assert!(audit(true) > 0);
         let helpers = helpers.get_or_init(|| Helpers {
-            arg: load!(c"bpftime_trap_get_func_arg", Arg),
-            ret: load!(c"bpftime_trap_get_func_ret", Ret),
+            arg: load!(c"bpftime_trap_get_func_arg", Helper),
+            ret: load!(c"bpftime_trap_get_func_ret", Helper),
             set: load!(c"set_result", Set),
         });
         let m = load!(c"open_manager", extern "C" fn() -> Ptr)();

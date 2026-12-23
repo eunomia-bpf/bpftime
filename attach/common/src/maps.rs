@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
+#[path = "headers.rs"]
+pub(super) mod headers;
 use core::ffi::CStr;
+use headers::{header, number};
 
 pub struct Vma {
     pub lo: u64,
@@ -17,28 +20,23 @@ impl Vma {
     }
 }
 
-fn number(s: &[u8], radix: u32) -> Option<u64> {
-    u64::from_str_radix(core::str::from_utf8(s).ok()?, radix).ok()
-}
-
 /// Return the mapping and its raw pathname (possibly empty).
 pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
     let mut cols = line.splitn(6, |&b| b == b' ');
-    let mut range = cols.next()?.split(|&b| b == b'-');
-    let perms = cols.next()?.try_into().ok()?;
+    let (lo, hi, perms) = header(&mut cols)?;
     let offset = number(cols.next()?, 16)?;
     let mut dev = cols.next()?.split(|&b| b == b':');
     let inode = number(cols.next()?, 10)?;
     let v = Vma {
-        lo: number(range.next()?, 16)?,
-        hi: number(range.next()?, 16)?,
+        lo,
+        hi,
         offset,
         perms,
         id: [inode, number(dev.next()?, 16)?, number(dev.next()?, 16)?],
     };
     let tail = cols.next()?;
     let pos = tail.iter().position(|&b| b != b' ').unwrap_or(tail.len());
-    (v.lo < v.hi).then_some((v, tail.get(pos..)?))
+    Some((v, tail.get(pos..)?))
 }
 
 pub(super) fn decode(path: &mut [u8]) -> Option<&CStr> {

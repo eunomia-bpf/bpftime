@@ -17,7 +17,8 @@ pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Call
         let callback: Callback = core::mem::transmute(data);
         callback(&*regs.cast())
     }
-    unsafe { attach(owner, id, addr, kind, cb as Ptr, Some(run)) }
+    let call = Call(run, cb as Ptr, size_of::<Regs>());
+    unsafe { attach(owner, id, addr, kind, call) }
 }
 
 pub(super) fn arm(addr: usize, kind: i32, cb: Callback) {
@@ -94,6 +95,25 @@ fn cycles(addr: usize, cb: Callback, both: bool) {
 pub(super) extern "C" fn add_one(x: u64) -> u64 {
     common::probe_point();
     x + 1
+}
+
+#[test]
+fn get_func_ip_reports_probe_address() {
+    let _guard = REGISTRY.lock().unwrap();
+    static IP: AtomicU64 = AtomicU64::new(0);
+    let addr = add_one as *const () as usize;
+    for kind in [ENTRY, RETURN, OVERRIDE, REPLACE] {
+        arm(addr, kind, |_| {
+            let helpers = bpftime_runtime::helper_entries(1);
+            let entry = helpers.iter().find(|h| h.id == 173).unwrap();
+            let get_func_ip: Helper = unsafe { core::mem::transmute(entry.func) };
+            IP.store(unsafe { get_func_ip(0, 0, 0, 0, 0) }, Relaxed);
+            0
+        });
+        add_one(41);
+        detach(addr, kind);
+        assert_eq!(IP.swap(0, Relaxed), addr as u64, "kind {kind}");
+    }
 }
 
 #[test]
@@ -218,7 +238,7 @@ fn recursive_malloc() {
     let addr = unsafe { dlsym(null_mut(), c"malloc".as_ptr()) } as usize;
     assert_ne!(addr, 0);
     // Some libc entry instructions cannot be relocated.
-    if !unsafe { bpftime_trap_valid(addr) } {
+    if unsafe { patch::decode(addr) }.is_err() {
         return;
     }
     static EXITS: AtomicU64 = AtomicU64::new(0);

@@ -83,17 +83,17 @@ fn emulation() {
         ebreak as *const () as usize,
         cebreak as *const () as usize,
     ] {
-        assert!(!unsafe { bpftime_trap_valid(p) });
+        assert!(unsafe { patch::decode(p) }.is_err());
     }
-    assert!(unsafe { bpftime_trap_valid(to as usize) });
+    assert!(unsafe { patch::decode(to as usize) }.is_ok());
 }
 
 pub(crate) fn split(addr: usize) -> usize {
     let p = addr + 2;
     assert_eq!(p % 4, 2);
-    assert!(unsafe { *(p as *const u8) & 3 == 3 });
-    assert_eq!(unsafe { patch::decode(p) }.unwrap().len, 4);
-    assert!(unsafe { bpftime_trap_valid(p) });
+    let (insn, _) = unsafe { patch::decode(p) }.unwrap();
+    assert_eq!(insn.orig & 3, 3);
+    assert_eq!(insn.len, 4);
     p
 }
 
@@ -121,8 +121,8 @@ fn concurrent_three_phase_patch() {
     let before = bpftime_trap_count(0);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {
-        let mut arg = 0;
-        let rc = unsafe { crate::signal::get_arg(0, 0, &mut arg, 0, 0) };
+        let mut arg = 0u64;
+        let rc = unsafe { crate::signal::get_arg(0, 0, &raw mut arg as u64, 0, 0) };
         // Reserve bit four for any unexpected argument or helper failure.
         let bit = if rc == 0 && (42..46).contains(&arg) {
             arg - 42

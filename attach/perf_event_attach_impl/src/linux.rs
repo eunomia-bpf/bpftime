@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 include!("../../common/src/sys.rs");
+#[path = "../../common/src/headers.rs"]
+mod maps;
 pub mod os;
 mod sample;
 mod tls;
@@ -18,17 +20,16 @@ type Ptr = *mut u8;
 type Name = *const c_char;
 type Comm = [c_char; 16];
 use bpftime_runtime::*;
-extern "C" {
-    fn getpagesize() -> i32;
-    fn getenv(name: *const c_char) -> *const c_char;
+unsafe extern "C" {
+    safe fn getpagesize() -> i32;
+    fn getenv(name: Name) -> Name;
 }
 fn env(name: &CStr, default: u64) -> u64 {
-    let p = unsafe { getenv(name.as_ptr()) };
-    if p.is_null() {
-        return default;
-    }
-    let text = unsafe { CStr::from_ptr(p) };
-    number(text.to_bytes(), 10)
+    let text = unsafe {
+        let p = getenv(name.as_ptr());
+        p.as_ref().map(|_| CStr::from_ptr(p).to_bytes())
+    };
+    text.and_then(|s| number(s, 10))
         .filter(|&v| v != 0)
         .unwrap_or(default)
 }
@@ -180,39 +181,32 @@ pub fn bpftime_perf_event_new() -> *mut Sampler {
 /// The caller owns the sampler and has stopped all users.
 pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
     if !s.is_null() {
-        for e in (*(*s).state.get()).entries.iter() {
-            e.close()
-        }
         s.drop_in_place();
         unmap(s, size_of::<Sampler>());
     }
 }
 impl Sampler {
-    fn with<T: Default>(s: Option<&Self>, f: impl FnOnce(&mut State) -> T) -> T {
-        let Some(s) = s.filter(|s| !s.busy.swap(true, Acquire)) else {
+    fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        if self.busy.swap(true, Acquire) {
             return T::default();
-        };
+        }
         // Only the thread that acquired busy may borrow the state.
-        let result = f(unsafe { &mut *s.state.get() });
-        s.busy.store(false, Release);
+        let result = f(unsafe { &mut *self.state.get() });
+        self.busy.store(false, Release);
         result
     }
-}
-/// # Safety
-/// The sampler must be null or live throughout the call.
-pub unsafe fn bpftime_perf_event_count(s: *const Sampler, idle: bool) -> usize {
-    let s = s.as_ref();
-    Sampler::with(s, |v| if idle { v.activity.len } else { v.entries.len })
-}
-/// # Safety
-/// The sampler must be null or live throughout the call.
-pub unsafe fn bpftime_perf_event_tls(s: *mut Sampler, pid: i32, tid: i32) -> u64 {
-    Sampler::with(s.as_ref(), |v| v.tls.resolve(pid, tid))
+    pub fn counts(&self) -> (usize, usize) {
+        self.with(|v| (v.entries.len(), v.activity.len()))
+    }
+    pub fn tls(&self, pid: i32, tid: i32) -> u64 {
+        self.with(|v| v.tls.resolve(pid, tid))
+    }
 }
 /// # Safety
 /// Keep the sampler and the attachment context live during dispatch.
 pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
-    Sampler::with(s.as_ref(), |v| {
+    let Some(s) = s.as_ref() else { return 0 };
+    s.with(|v| {
         let count = drain_async(ctx);
         if only_async {
             return count;
@@ -244,7 +238,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
             return count;
         }
         v.last = now;
-        v.specs.len = 0;
+        v.specs.clear();
         let mut i = bpftime_next_live(0);
         while i >= 0 {
             let link = bpftime_handler(i, 2).as_ref();
@@ -271,13 +265,13 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
                 });
             }
         }
-        if v.specs.len == 0 {
-            if v.entries.len + v.wall.len != 0 {
-                for e in v.entries.iter() {
-                    e.close()
-                }
-                (v.entries.len, v.wall.len, v.activity.len) = (0, 0, 0);
-                (v.tls.cache.len, v.tls.scans.len) = (0, 0);
+        if v.specs.is_empty() {
+            if v.entries.len() + v.wall.len() != 0 {
+                v.entries.clear();
+                v.wall.clear();
+                v.activity.clear();
+                v.tls.cache.clear();
+                v.tls.scans.clear();
                 (v.cursor, v.wall_cursor, v.reconciled) = (0, 0, 0);
             }
             return count;

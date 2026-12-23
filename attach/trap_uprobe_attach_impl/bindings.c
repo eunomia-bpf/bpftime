@@ -4,9 +4,7 @@
 #include <bpftime_pt_regs.h>
 #include <uprobe.h>
 #include <errno.h>
-#include <inttypes.h>
 #include <limits.h>
-#include <stdio.h>
 #include <stdlib.h>
 
 int bpftime_trap_attach(uintptr_t, int, uintptr_t, int, void *);
@@ -23,7 +21,7 @@ struct probe {
 
 	struct probe *next;
 	void *addr, *ctx;
-	int id, kind;
+	int id;
 	run_fn run;
 	void (*release)(void *);
 	bool direct, deferred;
@@ -79,7 +77,7 @@ int add_probe(struct manager *m, void *addr, int kind, run_fn run, void *ctx,
 		return -ENOMEM;
 	}
 	*p = (struct probe){ invoke, p, sizeof(bpftime_pt_regs), m->head, addr,
-			     ctx, ++m->next_id, kind, run, release, !spec, false };
+			     ctx, ++m->next_id, run, release, !spec, false };
 	rc = bpftime_trap_attach((uintptr_t)m, p->id, (uintptr_t)addr, kind, p);
 	if (rc >= 0)
 		m->head = p;
@@ -136,12 +134,6 @@ void close_manager(struct manager *m)
 	free(m);
 }
 
-void visit(struct manager *m, void (*fn)(int, void *, int))
-{
-	for (struct probe *p = m->head; p; p = p->next)
-		fn(p->id, p->addr, p->kind);
-}
-
 uint64_t set_result(uint64_t value)
 {
 	struct override_return_set_callback cb = curr_thread_override_return_callback;
@@ -151,8 +143,6 @@ uint64_t set_result(uint64_t value)
 	return 0;
 }
 
-// Signal-context stack collection is unsupported.
-void *stack(struct manager *m) { (void)m; return NULL; }
 void *symbol(const char *name) { return find_function_addr_by_name(name); }
 void *module_base(const char *name) { return get_module_base_addr(name); }
 void *module_symbol(const char *path, const char *name)
@@ -160,23 +150,7 @@ void *module_symbol(const char *path, const char *name)
 	return find_module_export_by_name(path, name);
 }
 
-bool mapped_path(const char *name, char *out)
+const char *mapped_path(const char *name, char *out)
 {
-	const char *path = bpftime_uprobe_path(name, out);
-	if (path && path != out)
-		snprintf(out, PATH_MAX, "%s", path);
-	return path != NULL;
-}
-
-int parse_target(const char *spec, uintptr_t *addr, char *module, char *text)
-{
-	void *pc;
-	*module = 0;
-	int rc = bpftime_uprobe_target(spec, module, &pc);
-	if (!rc) {
-		*addr = (uintptr_t)pc;
-		snprintf(text, PATH_MAX, "%s%s%" PRIuPTR, module,
-			 *module ? ":" : "", *addr);
-	}
-	return rc;
+	return bpftime_uprobe_path(name, out);
 }

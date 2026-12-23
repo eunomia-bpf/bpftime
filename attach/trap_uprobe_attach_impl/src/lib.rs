@@ -37,11 +37,6 @@ extern "C" fn bpftime_trap_count(which: i32) -> u64 {
     .load(Relaxed)
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_trap_valid(addr: usize) -> bool {
-    addr != 0 && patch::decode(addr).is_some()
-}
-
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
 
@@ -78,12 +73,11 @@ impl Writer {
 
 // Published nodes live for the process lifetime, including after unlink:
 // another thread may already be in a slot or about to enter a callback.
-#[derive(Default)]
 struct Entry {
     owner: usize,
     id: i32,
     kind: i32,
-    callback: *mut c_void,
+    callback: Call,
     enabled: AtomicBool,
     // Low 32 bits count readers. The high bits distinguish child resets.
     active: AtomicU64,
@@ -93,13 +87,13 @@ struct Entry {
 struct Site {
     code: Code,
     first: AtomicPtr<Entry>,
-    older: *const Site,
+    older: Option<&'static Site>,
 }
 static SITES: AtomicPtr<Site> = AtomicPtr::new(null_mut());
 
 fn sites() -> impl Iterator<Item = &'static Site> {
     // Both lists publish permanent nodes with release stores.
-    unsafe { core::iter::successors(SITES.load(Acquire).as_ref(), |s| s.older.as_ref()) }
+    core::iter::successors(unsafe { SITES.load(Acquire).as_ref() }, |s| s.older)
 }
 #[forbid(unsafe_code)]
 fn find_site(addr: usize) -> Option<&'static Site> {
@@ -114,24 +108,29 @@ fn entries(site: &Site) -> impl Iterator<Item = &'static Entry> {
 }
 
 unsafe fn site_for(writer: &mut Writer, addr: usize) -> Result<&'static Site, i32> {
-    if let Some(site) = find_site(addr) {
-        let code = &site.code;
-        code.repair()?;
-        if code.armed.load(Relaxed) || patch::decode(addr) == Some(code.insn) {
+    let previous = find_site(addr);
+    if let Some(site) = previous {
+        site.code.repair()?;
+        if site.code.armed.load(Relaxed) {
             return Ok(site);
         }
     }
+    let (insn, prot) = patch::decode(addr)?;
+    if let Some(site) = previous.filter(|s| s.code.insn == insn) {
+        return Ok(site);
+    }
     let site = writer.retain(Site {
-        code: Code::new(addr)?,
+        code: Code::new(addr, insn, prot)?,
         first: AtomicPtr::new(null_mut()),
-        older: SITES.load(Acquire),
+        older: sites().next(),
     })?;
     SITES.store(from_ref(site).cast_mut(), Release);
     Ok(site)
 }
 
 /// # Safety
-/// Use a live probe site and valid callback or result storage for this owner.
+/// Supply a live site and a readable Call prefix. Its data must remain
+/// live until detach or retirement drains all invocations.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_trap_attach(
     owner: usize,
@@ -140,7 +139,10 @@ pub unsafe extern "C" fn bpftime_trap_attach(
     kind: i32,
     callback: Ptr,
 ) -> i32 {
-    attach(owner, id, addr, kind, callback, None)
+    if callback.is_null() {
+        return -os::EINVAL;
+    }
+    attach(owner, id, addr, kind, callback.cast::<Call>().read())
 }
 
 type Ptr = *mut c_void;
@@ -175,7 +177,11 @@ unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr
     if id <= 0 {
         return -os::ENOMEM;
     }
-    attach(owner as usize, id, addr as usize, ty, data, Some(run))
+    if data.is_null() {
+        return -os::EINVAL;
+    }
+    let call = Call(run, data, size_of::<arch::Regs>());
+    attach(owner as usize, id, addr as usize, ty, call)
 }
 unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     let owner = p as usize;
@@ -214,15 +220,8 @@ fn ensure_fork_reset() -> Result<(), i32> {
     }
 }
 
-unsafe fn attach(
-    owner: usize,
-    id: i32,
-    addr: usize,
-    kind: i32,
-    callback: Ptr,
-    run: Option<Run>,
-) -> i32 {
-    if addr == 0 || callback.is_null() || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
+unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) -> i32 {
+    if addr == 0 || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
         return -os::EINVAL;
     }
     let result = (|| {
@@ -231,18 +230,14 @@ unsafe fn attach(
         signal::install(&mut writer)?;
         let site = site_for(&mut writer, addr)?;
         let tail = site.tail(kind)?;
-        let callback = match run {
-            Some(f) => from_ref(writer.retain(Call(f, callback, size_of::<arch::Regs>()))?)
-                .cast_mut()
-                .cast(),
-            None => callback,
-        };
         let entry = writer.retain(Entry {
             owner,
             id,
             kind,
             callback,
-            ..Entry::default()
+            enabled: AtomicBool::new(false),
+            active: AtomicU64::new(0),
+            next: AtomicPtr::new(null_mut()),
         })?;
         tail.store(from_ref(entry).cast_mut(), Release);
         let code = &site.code;
@@ -270,7 +265,7 @@ extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_v
     {
         e.disable();
         // The invoking callback cannot leave until its destructor returns.
-        let floor = u32::from(!self_cb.is_null() && core::ptr::eq(e.callback, self_cb));
+        let floor = u32::from(!self_cb.is_null() && core::ptr::eq(e.callback.1, self_cb));
         while e.readers() > floor {
             os::yield_now();
         }
@@ -314,9 +309,9 @@ pub unsafe extern "C" fn bpftime_trap_detach(
     owner: usize,
     addr: usize,
     id: i32,
-    removed: *mut bool,
+    removed: &mut bool,
 ) -> i32 {
-    let detach = || {
+    let mut detach = || {
         let mut guard = Writer::try_lock().ok_or(-os::EBUSY)?;
         let s = find_site(addr).ok_or(-os::ENOENT)?;
         let mut targets = s.targets(owner, id).peekable();
@@ -366,7 +361,7 @@ pub unsafe extern "C" fn bpftime_trap_detach(
                 break;
             }
         }
-        removed.write(true);
+        *removed = true;
         Ok(rc)
     };
     detach().unwrap_or_else(|e| e)
@@ -449,8 +444,7 @@ mod tests {
     fn retire_after_fork_discards_inherited_readers_and_writer() {
         let _registry = REGISTRY.lock().unwrap();
         let addr = add_two as *const () as usize;
-        let tag = ENTRY as usize as *mut c_void;
-        assert_eq!(unsafe { bpftime_trap_attach(1, 1, addr, ENTRY, tag) }, 1);
+        assert_eq!(probes::try_attach(1, 1, addr, ENTRY, entered), 1);
         let site = find_site(addr).unwrap();
         let entry = entries(site).next().unwrap();
         entry.active.store(1, SeqCst);
@@ -470,7 +464,7 @@ mod tests {
         assert_eq!(entry.active.swap(0, SeqCst), 1);
         assert!(Writer::try_lock().is_none());
         drop(writer);
-        assert_eq!(unsafe { bpftime_trap_detach(1, addr, 1, &mut false) }, 0);
+        assert_eq!(probes::try_detach(1, addr, 1), (0, true));
     }
 
     #[test]

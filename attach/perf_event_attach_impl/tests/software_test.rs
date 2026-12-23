@@ -6,14 +6,14 @@ use std::{
     time::Instant,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn bpf_obj_get_info_by_fd(fd: i32, info: Ptr, n: &mut u32) -> i32;
-    fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
-    fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
-    fn getpagesize() -> i32;
+    fn sched_getaffinity(pid: i32, n: usize, set: &mut [u64; 16]) -> i32;
+    fn sched_setaffinity(pid: i32, n: usize, set: &[u64; 16]) -> i32;
+    safe fn getpagesize() -> i32;
     fn mmap(addr: Ptr, n: usize, prot: i32, flags: i32, fd: i32, offset: usize) -> Ptr;
     fn munmap(addr: Ptr, n: usize) -> i32;
-    fn gettid() -> i32;
+    safe fn gettid() -> i32;
     fn syscall(n: i64, ...) -> i64;
 }
 
@@ -23,7 +23,7 @@ fn event(cpu: i32) -> i32 {
     fd
 }
 fn page() -> usize {
-    unsafe { getpagesize() as usize }
+    getpagesize() as usize
 }
 fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
     unsafe {
@@ -40,8 +40,8 @@ fn write(fd: i32, a: u32, b: u32) -> i32 {
     unsafe { bpftime_perf_event_output(fd, [a, b].as_ptr().cast(), 8) }
 }
 // perf_event_mmap_page has data_head and data_tail at offsets 1024 and 1032.
-unsafe fn head(p: Ptr) -> *mut u64 {
-    p.add(1024).cast()
+fn head(p: Ptr) -> *mut u64 {
+    p.wrapping_add(1024).cast()
 }
 unsafe fn records(p: Ptr, size: usize) -> (Vec<(u32, u32)>, u64) {
     let mut offset = *head(p).add(1);
@@ -217,7 +217,7 @@ fn helper_preserves_affinity_and_errno() {
         let output = |fd: i32, n| bpf_perf_event_output(0, fd as u64, 0, data.as_ptr() as u64, n);
         let affinity = || {
             let mut mask = [0u64; 16];
-            assert_eq!(sched_getaffinity(0, 128, mask.as_mut_ptr()), 0);
+            assert_eq!(sched_getaffinity(0, 128, &mut mask), 0);
             mask
         };
         let before = affinity();
@@ -226,10 +226,10 @@ fn helper_preserves_affinity_and_errno() {
         let mut nonzero = before;
         nonzero[0] &= !1;
         if nonzero.iter().any(|&v| v != 0) {
-            assert_eq!(sched_setaffinity(0, 128, nonzero.as_ptr()), 0);
+            assert_eq!(sched_setaffinity(0, 128, &nonzero), 0);
             let rc = output(map(4, 1), 4);
             let after = affinity();
-            assert_eq!(sched_setaffinity(0, 128, before.as_ptr()), 0);
+            assert_eq!(sched_setaffinity(0, 128, &before), 0);
             assert_eq!((rc, after), (u64::MAX, nonzero));
         }
         let fd = map(4, 1024);
@@ -274,7 +274,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     let stack = 0x8877665544332211u64;
     let mut sample = PerfSample {
         pid: std::process::id() as i32,
-        tid: unsafe { gettid() },
+        tid: gettid(),
         fsbase: 0x7f1234567800,
         stack_rsp: 0x7fff00001000,
         stack_data: (&raw const stack).cast(),
@@ -329,9 +329,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     sample.pid = i32::MAX;
     unsafe {
         (*helper_tls()).sample = &sample;
-    }
-    c.run(fd, &mut ());
-    unsafe {
+        c.run(fd, &mut ());
         (*helper_tls()).sample = null();
     }
     assert_eq!(host, 0x1122334455667788);
@@ -396,10 +394,7 @@ fn thread_bases_in_anonymous_and_named_mappings() {
                 eprintln!("anonymous mapping names unavailable");
                 return;
             }
-            assert_eq!(
-                unsafe { bpftime_perf_event_tls(c.sampler, child.0, tid) },
-                fs
-            );
+            assert_eq!(c.sampler().tls(child.0, tid), fs);
         }
     }
 }
@@ -439,6 +434,14 @@ fn subscribe(child: &Child, rate: u64, program: i32, cpu: i32) -> i32 {
         assert!(bpftime_attach_perf_to_bpf(fd, program) >= 0);
     }
     fd
+}
+impl Collector {
+    fn sampler(&self) -> &Sampler {
+        unsafe { &*self.sampler }
+    }
+}
+fn disable(fd: i32) {
+    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
 }
 fn ticks(c: &Collector, n: usize, ms: u64) {
     for _ in 0..n {
@@ -493,7 +496,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
     let c = Collector::new();
     ticks(&c, 25, 10);
     assert!(get(old, 0) >= 5);
-    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
+    disable(fd);
     ticks(&c, 1, 10);
     let frozen = get(old, 0);
     let (replacement, p) = counting(false);
@@ -501,7 +504,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
     ticks(&c, 10, 10);
     assert_eq!(get(old, 0), frozen);
     assert!(get(replacement, 0) >= 1);
-    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
+    disable(fd);
     let (slow, p) = counting(false);
     let (fast, q) = counting(false);
     subscribe(&a, 1, p, 0);
@@ -539,15 +542,17 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
     let x86 = cfg!(target_arch = "x86_64");
     attr[10] = if x86 { (1 << 7) | (1 << 8) } else { 3 << 31 };
     attr[11] = 4096;
-    let probe = unsafe { syscall(if x86 { 298 } else { 241 }, attr.as_ptr(), 0, -1, -1, 8) };
-    if probe < 0 {
-        eprintln!(
-            "kernel sampling unavailable: {}",
-            std::io::Error::last_os_error()
-        );
-        return;
+    unsafe {
+        let fd = syscall(if x86 { 298 } else { 241 }, attr.as_ptr(), 0, -1, -1, 8);
+        if fd < 0 {
+            eprintln!(
+                "kernel sampling unavailable: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        drop(OwnedFd::from_raw_fd(fd as i32));
     }
-    drop(unsafe { OwnedFd::from_raw_fd(probe as i32) });
     for (workers, cpus) in [(0, 4), (0, 1), (68, 1)] {
         let _s = Session::new("");
         let child = target(workers, true);
@@ -573,16 +578,15 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             ticks(&c, 47, 15);
         }
         assert!(get(out, 0) >= 5);
-        let count = |idle| unsafe { bpftime_perf_event_count(c.sampler, idle) };
-        assert!((1..30).contains(&count(false)));
+        assert!((1..30).contains(&c.sampler().counts().0));
         if workers > 0 {
             drop(child);
             pause_ms(520);
             c.poll(false);
-            assert_eq!((count(false), count(true)), (0, 0));
+            assert_eq!(c.sampler().counts(), (0, 0));
         } else {
             for fd in fds {
-                assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
+                disable(fd);
             }
             ticks(&c, 1, 10);
             let frozen = get(out, 0);
@@ -607,7 +611,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         c.poll(false);
         get(out, 0) > before
     }));
-    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
+    disable(fd);
     env::remove_var("BPFTIME_PERF_STACK_BYTES");
     env::remove_var("BPFTIME_PERF_RING_PAGES");
 }

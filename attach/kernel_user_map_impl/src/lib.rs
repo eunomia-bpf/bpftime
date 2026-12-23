@@ -11,8 +11,6 @@ mod btf;
 mod maps;
 mod perf;
 
-extern crate bpftime_runtime;
-
 type Ptr = *mut c_void;
 type Key = *const u8;
 const ARRAY: i32 = 1002;
@@ -51,11 +49,10 @@ unsafe extern "C" {
     safe fn getpid() -> i32;
     safe fn sysconf(name: i32) -> i64;
     fn __errno_location() -> *const i32;
-    #[cfg_attr(test, link_name = "test_bpf_map_get_fd_by_id")]
-    safe fn bpf_map_get_fd_by_id(id: i32) -> i32;
-    #[cfg_attr(test, link_name = "test_bpf_obj_get_info_by_fd")]
+    #[cfg(not(test))]
+    safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
     fn bpf_obj_get_info_by_fd(fd: i32, info: &mut Info, size: &mut u32) -> i32;
-    fn bpf_prog_test_run_opts(fd: i32, opts: *mut RunOpts) -> i32;
+    fn bpf_prog_test_run_opts(fd: i32, opts: &mut RunOpts) -> i32;
 }
 
 // Only request the fixed prefix of bpf_map_info.
@@ -82,10 +79,15 @@ impl Fd {
     fn new(fd: i32) -> Result<Self, i32> {
         (fd >= 0).then(|| Self(fd)).ok_or(fd)
     }
+    #[cfg(not(test))]
     fn open(id: i32) -> Result<Self, i32> {
-        Self::new(bpf_map_get_fd_by_id(id))
+        Self::new(bpf_map_get_fd_by_id(id as u32))
     }
     fn info(&self) -> Option<Info> {
+        #[cfg(test)]
+        if let Some(info) = maps::tests::stand_in(self.0) {
+            return Some(info);
+        }
         let mut info = Info::default();
         let mut len = size_of::<Info>() as u32;
         (unsafe { bpf_obj_get_info_by_fd(self.0, &mut info, &mut len) } == 0).then_some(info)

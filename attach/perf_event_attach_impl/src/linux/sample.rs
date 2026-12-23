@@ -8,7 +8,7 @@ impl State {
         clients: impl FnOnce() -> Option<&'static [AtomicI32]>,
     ) {
         let pids = &mut self.processes;
-        pids.len = 0;
+        pids.clear();
         let mut registered = 0;
         if self.specs.iter().any(|s| s.target <= 0) {
             let me = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
@@ -18,7 +18,7 @@ impl State {
                     pids.push(pid);
                 }
             }
-            registered = pids.len;
+            registered = pids.len();
             let uid = unsafe { linux!(107, 175, 0, 0, 0, 0, 0, 0) } as u32;
             ids(0, |pid| {
                 if pid != me && same_uid(pid, uid) && !pids.contains(&pid) {
@@ -27,7 +27,7 @@ impl State {
             });
         }
         let tasks = &mut self.tasks;
-        tasks.len = 0;
+        tasks.clear();
         for &spec in self.specs.iter() {
             let target = core::slice::from_ref(&spec.target);
             let selected = if spec.target > 0 { target } else { &pids[..] };
@@ -79,23 +79,18 @@ impl State {
             .cache
             .retain(|&(p, t, _)| live(p) && act.iter().any(|a| a.tid == t));
         self.tls.scans.retain(|v| live(v.0));
-        let filter = tasks.len > 64;
+        let filter = tasks.len() > 64;
         self.entries.retain(|e| {
-            if tasks.iter().any(|t| t.key() == e.task.key())
+            tasks.iter().any(|t| t.key() == e.task.key())
                 && !(filter && act.iter().any(|a| a.tid == e.task.tid && a.idle >= 6))
-            {
-                return true;
-            }
-            unsafe { e.close() };
-            false
         });
         // Stable hot-first ordering without the generic sort's panic path.
-        for i in 1..tasks.len {
+        for i in 1..tasks.len() {
             let delta = tasks[i].delta;
             let j = tasks[..i].partition_point(|a| a.delta >= delta);
             tasks[j..=i].rotate_right(1);
         }
-        let page = unsafe { getpagesize() }.max(1) as usize;
+        let page = getpagesize().max(1) as usize;
         let stack = bpftime_perf_event_stack();
         let pages = bpftime_perf_event_pages(stack, page);
         let mut limit = [0u64; 2];
@@ -105,26 +100,27 @@ impl State {
             _ => 256,
         };
         for &t in tasks.iter() {
-            if self.entries.len >= max || (filter && t.delta == 0) {
+            if self.entries.len() >= max || (filter && t.delta == 0) {
                 break;
             }
             if self.entries.iter().any(|e| e.task.key() == t.key()) {
                 continue;
             }
             match Entry::open(t, page, pages, stack) {
-                Ok(e) if self.entries.push(e).is_none() => {
-                    unsafe { e.close() };
-                    break;
+                Ok(e) => {
+                    if self.entries.push(e).is_none() {
+                        break;
+                    }
                 }
                 Err(-1) => break,
                 _ => {}
             }
         }
-        self.wall.len = 0;
+        self.wall.clear();
         let clients = pids.get(..registered).unwrap_or_default();
         for main in [true, false] {
             for &t in tasks.iter() {
-                if self.wall.len == 2048 {
+                if self.wall.len() == 2048 {
                     return;
                 }
                 if (t.pid == t.tid) == main && (t.spec.target > 0 || clients.contains(&t.pid)) {
@@ -135,7 +131,6 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Entry {
     task: Task,
     fd: isize,
@@ -150,11 +145,13 @@ pub(super) struct Entry {
 const MASK: u64 = 0xff0fff;
 #[cfg(target_arch = "aarch64")]
 const MASK: u64 = (1 << 33) - 1;
-impl Entry {
-    pub(super) unsafe fn close(&self) {
-        unmap(self.base, self.page + self.size);
+impl Drop for Entry {
+    fn drop(&mut self) {
+        unsafe { unmap(self.base, self.page + self.size) };
         close(self.fd);
     }
+}
+impl Entry {
     fn open(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Self, i32> {
         let s = task.spec;
         // perf_event_attr v3 through clockid. IP, TID, TIME, REGS_USER, STACK_USER.
@@ -295,7 +292,7 @@ impl Entry {
 }
 impl State {
     pub(super) fn drain(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
-        let n = self.entries.len;
+        let n = self.entries.len();
         if n == 0 {
             return;
         }
@@ -308,21 +305,26 @@ impl State {
                 break;
             }
             // The collector owns the mapping. Only copy published bytes before releasing tail.
-            let header = e.base.wrapping_add(1024).cast::<AtomicU64>();
-            let head = unsafe { (*header).load(Acquire) };
+            // perf_event_mmap_page publishes data_head and data_tail at 1024.
+            let [published, consumed] = unsafe { &*e.base.add(1024).cast::<[AtomicU64; 2]>() };
+            let head = published.load(Acquire);
             let read = |tail: u64, out: &mut [u8]| {
                 let pos = tail as usize & (e.size - 1);
                 let (a, b) = out.split_at_mut(out.len().min(e.size - pos));
-                let (a_len, b_len) = (a.len(), b.len());
+                // Borrow only published ranges. The producer owns the rest.
                 unsafe {
                     let ring = e.base.add(e.page);
-                    ring.add(pos).copy_to_nonoverlapping(a.as_mut_ptr(), a_len);
-                    ring.copy_to_nonoverlapping(b.as_mut_ptr(), b_len);
+                    a.copy_from_slice(core::slice::from_raw_parts(ring.add(pos), a.len()));
+                    b.copy_from_slice(core::slice::from_raw_parts(ring, b.len()));
                 }
             };
             let old = e.tail;
             let mut budget = (256 / n).max(4).min(left);
             while e.tail < head && budget > 0 {
+                if head - e.tail < 8 {
+                    e.tail = head;
+                    break;
+                }
                 let mut header = [0; 8];
                 read(e.tail, &mut header);
                 let [a, b, c, d, _, _, lo, hi] = header;
@@ -343,14 +345,14 @@ impl State {
                 e.tail += len as u64;
             }
             if e.tail != old {
-                unsafe { (*header.add(1)).store(e.tail, Release) }
+                consumed.store(e.tail, Release)
             }
         }
     }
     #[forbid(unsafe_code)]
     pub(super) fn sample_wall(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
         let now = clock(1);
-        let n = self.wall.len;
+        let n = self.wall.len();
         if n == 0 || now == 0 {
             return;
         }
