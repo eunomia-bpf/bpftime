@@ -24,7 +24,9 @@ typedef struct ih_options {
  * multiple threads it borrows a default RT signal (64 down to 37) to park
  * up to 1024 siblings outside the patch window. Keep that signal unused
  * and its disposition stable. Busy or unsupported rendezvous returns -16
- * or -95 before any write. Exclude foreign CLONE_VM executors and suspended
+ * or -95 before any write. On -5 (signal cleanup failure), keep the library
+ * loaded, the signal reserved and any non-null handle for quiescent reclaim.
+ * Exclude foreign CLONE_VM executors and suspended
  * signal/fiber contexts that could resume inside the displaced window. */
 #define IH_QUIESCENT UINT64_C(1)
 #define IH_LIVE UINT64_C(2)

@@ -140,26 +140,42 @@ aligned four-byte B followed by cache maintenance. A NOP, B, BL or BRK can
 be replaced concurrently. These paths and x86 hotpatching send no signals.
 Darwin requires a concurrent patch window.
 
+On BTI-capable Linux AArch64 systems the writer reads the target VMA's
+`VmFlags` in `/proc/self/smaps` before changing permissions. A guarded page
+keeps `PROT_BTI` during a live write and regains it on every RX restore,
+including reclaim. If the writer cannot determine the attribute, attachment
+fails before modifying the page.
+
 On Linux, other relocatable entries use cooperative publication. Examples
 include GCC's five one-byte NOPs, short x86 pushes and Arm STP or SUB.
 The writer blocks maskable signals. If `/proc/self/status` reports one thread,
 it commits immediately. Otherwise it temporarily borrows the highest signal
 from 64 down to 37 with disposition `SIG_DFL`, skipping handlers and ignored
 signals. Each sibling records its interrupted PC and parks on a futex.
-The writer rescans `/proc/self/task` for new threads. If a PC falls anywhere
-in the displaced bytes, the writer releases everyone and retries. Only after
-a stable scan and a clear window does it publish and flush the patch, restore
-RX and wake the siblings. Signal return synchronizes their instruction streams.
+The writer reads `Threads:` in `/proc/self/status` before and after a fresh
+`/proc/self/task` scan. Both counts must equal the number of parked siblings
+plus the writer. The scan must find the same siblings and no new TIDs.
+If a PC falls anywhere in the displaced bytes, the writer releases everyone
+and retries. Once the window is clear it publishes and flushes the patch,
+restores RX and wakes the siblings. Signal return synchronizes their
+instruction streams.
 
 Allow up to 1024 sibling slots per attempt, eight scans per attempt and 16
 attempts sharing a 90 ms deadline. A blocked signal or persistent PC conflict
 can return `-16`. No free signal or insufficient slots returns `-95`.
-Both leave the target untouched. Linux discards pending requests through
-`SIG_IGN` before the original disposition is restored. The writer allows
-another 10 ms for exit acknowledgments. If a handler is still descheduled,
-the last handler restores the disposition and releases the internal lock.
-Keep the library loaded through cleanup. These deadlines bound waiting loops,
-subject to scheduling and syscall latency.
+Both leave the target untouched. The writer checks each sibling's signal
+mask before sending. Every accepted send keeps its slot until the thread
+exits or the handler acknowledges release and the kernel reports the signal
+unblocked again. This covers delayed delivery and the handler's return path.
+The writer allows up to 100 ms after wakeup to drain the round, even when
+publication timed out. Scheduling and syscall latency can extend these waits.
+
+The writer restores the previous disposition only after draining all sends.
+If draining fails or restoration fails after three attempts, the call returns
+`-5` (`EIO`) and further cooperative rendezvous are locked out. Keep the
+library loaded and the signal reserved in this case. A non-null output handle
+means the patch was published and the site remains disabled. Retain that
+handle for quiescent reclamation.
 
 Serialize cold calls and changes to signal dispositions. Keep the borrowed
 signal available for delivery on every sibling and unused by the application,

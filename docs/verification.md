@@ -13,18 +13,18 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,780 | 2,422 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 1,829 | 1,592 |
+| Safe core (`core/src/*.rs`) | 2,784 | 2,426 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 1,849 | 1,607 |
 | Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 658 | 598 |
 | Build script (`ffi/rust/build.rs`) | 37 | 36 |
-| Public header (`include/inline_hook.h`) | 84 | 33 |
-| Total | 5,388 | 4,681 |
-| Safe core share | 51.60% | 51.74% |
+| Public header (`include/inline_hook.h`) | 86 | 33 |
+| Total | 5,414 | 4,700 |
+| Safe core share | 51.42% | 51.62% |
 
 CI caps production at **4,700 SLOC** and the FFI at 2,250 SLOC including
 assembly, macros and the build script. The safe core must contribute at least
 51% of production SLOC including the public header in the denominator.
-The Linux signal handshake contributes 291 FFI SLOC. The theorem audit
+The Linux signal handshake contributes 265 FFI SLOC. The theorem audit
 checks direct references to all 153 extracted functions.
 The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
@@ -756,16 +756,19 @@ Linux uses RAX or X8 for the syscall number and RAX or X0 for the result.
 The object checks reject imports of heap allocation and errno accessors.
 The raw syscall proof assumes kernel writes stay within supplied ranges
 disjoint from host allocator state and errno. Linux procfs reads use
-O_CLOEXEC and a temporary 1 MiB mapping for maps. Kernel behavior, loader
-pointer validity and system-library internals remain trusted.
+O_CLOEXEC and temporary mappings of 1 MiB for maps and 32 MiB for smaps
+on BTI-capable Linux AArch64. Kernel behavior, loader pointer validity and
+system-library internals remain trusted.
 Quiescent text writes and fresh code use RW then RX. Live installation
 explicitly requires transient RWX. On x86-64, aligned 5–8 byte single-instruction
 windows publish via one hardware-atomic qword store (`AtomicSafe`, zero caller
 quiescence obligation). For Linux cooperative publication on either ISA,
-`LiveSafe` establishes a masked writer, a single thread or all siblings parked,
-and exclusion of every recorded PC from the half-open window via the extracted
-`pc_disjoint` predicate. The OS supplies a complete snapshot and keeps the
-threads parked through the flush. The proof assumes these facts, the signal
+`CompleteSnapshot` requires exactly one saved PC per live thread other than
+writer 0. The IDs must match the kernel's live-thread set for that generation,
+and the parked case requires a nonempty snapshot. `LiveSafe` establishes a
+masked writer and, for each live sibling, a matching parked PC outside the
+half-open window via the extracted `pc_disjoint` predicate. The proof assumes
+accurate kernel observations, continued parking through the flush, the signal
 frame ABI, signal delivery, futex behavior and synchronization on signal
 return. It does not verify the raw syscall implementation. The caller
 excludes foreign `CLONE_VM` executors and suspended signal or fiber

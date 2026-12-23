@@ -2,70 +2,43 @@
 //! storage, lock-free atomics and raw syscalls are reachable from the handler.
 use super::{abi, syscall, with_proc, Call::Thread, Result, ThreadCall::*, ARM};
 use crate::lifecycle;
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 static QUIESCE_LOCK: AtomicBool = AtomicBool::new(false);
-static RELEASE_GEN: AtomicU32 = AtomicU32::new(0);
-static PARKED: AtomicUsize = AtomicUsize::new(0);
-static EXITED: AtomicUsize = AtomicUsize::new(0);
-
+static WAKE: AtomicU32 = AtomicU32::new(0);
+const LEAVING: usize = 1 << 31;
 struct Slot {
-    // High half: generation. Low half: positive Linux TID and a claim bit.
-    ticket: AtomicUsize,
+    tid: AtomicUsize,
     pc: AtomicUsize,
 }
-const CLAIMED: usize = 1 << 31;
 static SLOTS: [Slot; 1024] = [const {
     Slot {
-        ticket: AtomicUsize::new(0),
+        tid: AtomicUsize::new(0),
         pc: AtomicUsize::new(0),
     }
 }; 1024];
 
 fn futex(op: usize, value: usize) {
     // A short relative wait also covers a denied/lost wake. Always recheck
-    // the generation on return (including EINTR, EAGAIN and timeout).
+    // the release flag on return (including EINTR, EAGAIN and timeout).
     let timeout = [0usize, 5_000_000];
-    let addr = RELEASE_GEN.as_ptr() as usize;
+    let addr = WAKE.as_ptr() as usize;
     let args = [addr, op, value, timeout.as_ptr() as usize, 0, 0];
     unsafe { syscall(Thread(Futex, args)) };
 }
 
 unsafe extern "C" fn park(_: i32, _: usize, context: *const u8) {
-    let generation = RELEASE_GEN.load(Acquire);
-    let tid = unsafe { syscall(Thread(Tid, [0; 6])) };
-    if tid <= 0 {
-        return;
-    }
-    let key = ((generation as usize) << 32) | tid as usize;
-    for slot in &SLOTS {
-        if slot.ticket.load(Relaxed) != key {
-            continue;
+    let tid = unsafe { syscall(Thread(Tid, [0; 6])) } as usize;
+    if let Some(slot) = SLOTS.iter().find(|s| s.tid.load(Acquire) == tid) {
+        // SAFETY: SA_SIGINFO supplies the aligned kernel ucontext_t.
+        let offset = abi::SIGNAL_PC[ARM as usize];
+        let pc = unsafe { context.add(offset).cast::<usize>().read() };
+        slot.pc.store(pc, Release);
+        while WAKE.load(Acquire) == 0 {
+            futex(abi::FUTEX_WAIT_PRIVATE, 0);
         }
-        if slot
-            .ticket
-            .compare_exchange(key, key | CLAIMED, AcqRel, Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        // SAFETY: the third SA_SIGINFO argument points to the kernel's
-        // ucontext_t. Both saved PC fields are naturally aligned.
-        let pc = unsafe {
-            context
-                .add(abi::SIGNAL_PC[ARM as usize])
-                .cast::<usize>()
-                .read()
-        };
-        slot.pc.store(pc, Relaxed);
-        PARKED.fetch_add(1, AcqRel);
-        while RELEASE_GEN.load(Acquire) == generation {
-            futex(abi::FUTEX_WAIT_PRIVATE, generation as usize);
-        }
-        if EXITED.fetch_add(1, AcqRel) == usize::MAX {
-            finish();
-        }
-        return;
+        slot.tid.store(tid | LEAVING, Release);
     }
 }
 
@@ -81,18 +54,15 @@ fn action(sig: usize, new: Option<&SigAction>) -> Result<SigAction> {
     let mut old = [0; 4];
     let set = new.map_or(0, |a| a.as_ptr() as usize);
     let args = [sig, set, old.as_mut_ptr() as usize, abi::SIGSET_SIZE, 0, 0];
-    ensure!(
-        unsafe { syscall(Thread(Action, args)) } == 0,
-        abi::EOPNOTSUPP
-    );
-    Ok(old)
+    for _ in 0..3 {
+        if unsafe { syscall(Thread(Action, args)) } == 0 {
+            return Ok(old);
+        }
+    }
+    Err(abi::EOPNOTSUPP)
 }
 
-// Written under QUIESCE_LOCK before publishing tickets. A delayed last
-// handler can complete teardown without accessing the patcher's stack.
-static mut SAVED: (usize, SigAction) = (0, [0; 4]);
-
-fn install() -> Result<usize> {
+fn install() -> Result<(usize, SigAction)> {
     #[cfg(target_arch = "x86_64")]
     let (flag, restorer) = (abi::SA_RESTORER, restore_rt as *const () as usize);
     // Without SA_RESTORER Linux arm64 supplies the vDSO sigtramp (syscall 139).
@@ -110,27 +80,12 @@ fn install() -> Result<usize> {
         }
         let old = action(sig, Some(&handler))?;
         if old[0] != 0 {
-            action(sig, Some(&old))?;
+            action(sig, Some(&old)).map_err(|_| abi::EIO)?;
             return Err(abi::EBUSY);
         }
-        unsafe { SAVED = (sig, old) };
-        return Ok(sig);
+        return Ok((sig, old));
     }
     Err(abi::EOPNOTSUPP)
-}
-
-fn finish() {
-    // SAFETY: only the writer or the last admitted handler owns the lock.
-    let (sig, old) = unsafe { SAVED };
-    // Linux do_sigaction(SIG_IGN) flushes even blocked per-thread pending
-    // signals under siglock. Restoring SIG_DFL directly could kill the host
-    // after a timeout. Never restore the default if cancellation failed.
-    if let Ok(current) = action(sig, None) {
-        if current[0] == park as *const () as usize && action(sig, Some(&[1, 0, 0, 0])).is_ok() {
-            let _ = action(sig, Some(&old));
-        }
-    }
-    QUIESCE_LOCK.store(false, Release);
 }
 
 fn now() -> Result<usize> {
@@ -157,13 +112,44 @@ fn dirent(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((name.get(..end)?, data.get(len..)?))
 }
 
+fn number(bytes: &[u8], radix: u32) -> Result<usize> {
+    let digits = core::str::from_utf8(bytes).map_err(|_| abi::EBUSY)?;
+    usize::from_str_radix(digits, radix).map_err(|_| abi::EBUSY)
+}
+
+fn status(path: &CStr, field: &[u8], radix: u32) -> Result<usize> {
+    let mut buf = [0u8; 8192];
+    let n = unsafe { super::read_proc(path, buf.as_mut_ptr(), buf.len(), true)? };
+    let mut fields = buf
+        .get(..n)
+        .ok_or(abi::EBUSY)?
+        .split(|&c| c == b'\n')
+        .filter_map(|line| line.strip_prefix(field));
+    let value = fields.next().ok_or(abi::EBUSY)?;
+    ensure!(fields.next().is_none(), abi::EBUSY);
+    number(value.trim_ascii(), radix)
+}
+
+// /proc/<tid>/status reports the individual task's signal mask.
+fn blocked(mut tid: usize, sig: usize) -> Result<bool> {
+    let mut path = *b"/proc/0000000000/status\0";
+    let mut at = 16;
+    while tid != 0 && at > 6 {
+        at -= 1;
+        path[at] = b'0' + (tid % 10) as u8;
+        tid /= 10;
+    }
+    path[at - 6..at].copy_from_slice(b"/proc/");
+    let name = CStr::from_bytes_with_nul(&path[at - 6..]).map_err(|_| abi::EBUSY)?;
+    Ok(status(name, b"SigBlk:", 16)? & (1 << (sig - 1)) != 0)
+}
+
 struct Round {
     pid: usize,
     me: usize,
     sig: usize,
     deadline: usize,
     used: usize,
-    expected: usize,
 }
 
 impl Round {
@@ -172,40 +158,26 @@ impl Round {
     }
 
     fn invite(&mut self, tid: usize) -> Result<()> {
-        let key = ((RELEASE_GEN.load(Relaxed) as usize) << 32) | tid;
-        let used = SLOTS.get(..self.used).ok_or(abi::EBUSY)?;
-        if used
-            .iter()
-            .any(|s| s.ticket.load(Relaxed) & !CLAIMED == key)
-        {
+        let mut slots = SLOTS.iter().take(self.used);
+        if slots.any(|s| s.tid.load(Relaxed) == tid) {
             return Ok(());
         }
         let slot = SLOTS.get(self.used).ok_or(abi::EOPNOTSUPP)?;
-        slot.ticket.store(key, Release);
+        // Never queue a signal already known to be blocked. A racing mask
+        // change after this check is covered by the same drain as late entry.
+        ensure!(blocked(tid, self.sig) == Ok(false), abi::EBUSY);
+        slot.pc.store(0, Relaxed);
+        slot.tid.store(tid, Release);
+        if self.signal(tid, self.sig) != 0 {
+            slot.tid.store(0, Relaxed);
+            return Err(abi::EBUSY);
+        }
         self.used += 1;
-        self.expected += 1;
-        match self.signal(tid, self.sig) {
-            0 => Ok(()),
-            abi::ESRCH => {
-                self.retire(slot, key);
-                Ok(())
-            }
-            _ => Err(abi::EBUSY),
-        }
+        Ok(())
     }
 
-    fn retire(&mut self, slot: &Slot, key: usize) {
-        if slot
-            .ticket
-            .compare_exchange(key, 0, AcqRel, Relaxed)
-            .is_ok()
-        {
-            self.expected -= 1;
-        }
-    }
-
-    fn scan(&mut self, fd: usize) -> Result<()> {
-        let mut found_self = false;
+    fn scan(&mut self, fd: usize) -> Result<usize> {
+        let (mut seen, mut found_self) = (0, false);
         let mut buf = [0u8; 2048];
         loop {
             ensure!(now()? < self.deadline, abi::EBUSY);
@@ -213,7 +185,7 @@ impl Round {
             let n = unsafe { syscall(Thread(Tasks, args)) };
             if n == 0 {
                 ensure!(found_self, abi::EOPNOTSUPP);
-                return Ok(());
+                return Ok(seen);
             }
             let mut data = buf.get(..n as usize).ok_or(abi::EOPNOTSUPP)?;
             while !data.is_empty() {
@@ -222,70 +194,74 @@ impl Round {
                 if name == b"." || name == b".." {
                     continue;
                 }
-                let tid = name.iter().try_fold(0usize, |v, b| {
-                    ensure!(b.is_ascii_digit() && v < CLAIMED, abi::EBUSY);
-                    Ok(v * 10 + (b - b'0') as usize)
-                })?;
-                ensure!(tid != 0 && tid < CLAIMED, abi::EBUSY);
+                let tid = number(name, 10)?;
+                ensure!(tid != 0 && tid < LEAVING, abi::EBUSY);
                 if tid == self.me {
                     found_self = true;
                 } else {
                     self.invite(tid)?;
+                    seen += 1;
                 }
             }
         }
     }
 
     fn park_all(&mut self, start: usize, end: usize) -> Result<bool> {
+        let count = || status(c"/proc/self/status", b"Threads:", 10);
         for pass in 0..8 {
-            let before = self.used;
-            with_proc(c"/proc/self/task", |fd| self.scan(fd))?;
+            let parked = self.used;
+            let before = count()?;
+            let seen = with_proc(c"/proc/self/task", |fd| self.scan(fd))?;
             let slots = SLOTS.get(..self.used).ok_or(abi::EBUSY)?;
-            while PARKED.load(Acquire) != self.expected {
-                pause(self.deadline)?;
-                // A successful send can race with exit before delivery.
-                for slot in slots {
-                    let key = slot.ticket.load(Acquire);
-                    if key != 0
-                        && key & CLAIMED == 0
-                        && self.signal(key as u32 as usize, 0) == abi::ESRCH
-                    {
-                        self.retire(slot, key);
-                    }
-                }
-            }
-            if pass != 0 && before == self.used {
+            // A directory cursor can skip a survivor during thread exit.
+            // Only a fresh scan bracketed by matching kernel counts suffices.
+            let stable = pass != 0 && parked == self.used && seen == parked;
+            if stable && before == parked + 1 && count()? == before {
                 ensure!(now()? < self.deadline, abi::EBUSY);
-                return Ok(slots.iter().all(|s| {
-                    s.ticket.load(Relaxed) == 0
-                        || lifecycle::pc_disjoint(s.pc.load(Relaxed), start, end)
-                }));
+                return Ok(slots
+                    .iter()
+                    .all(|s| lifecycle::pc_disjoint(s.pc.load(Acquire), start, end)));
+            }
+            for slot in slots {
+                while slot.pc.load(Acquire) == 0 {
+                    pause(self.deadline)?;
+                    let tid = slot.tid.load(Relaxed);
+                    ensure!(self.signal(tid, 0) != abi::ESRCH, abi::EBUSY);
+                }
             }
         }
         Err(abi::EBUSY)
     }
 
-    fn release(&mut self) -> bool {
-        // Close admission first. A racing CAS either fails or is included in
-        // the drain count, even if the handler has not yet incremented PARKED.
-        let admitted = SLOTS
-            .iter()
-            .take(self.used)
-            .filter(|s| s.ticket.swap(0, AcqRel) & CLAIMED != 0)
-            .count();
-        RELEASE_GEN.fetch_add(1, Release);
+    fn release(&mut self) -> Result<()> {
+        WAKE.store(1, Release);
         futex(abi::FUTEX_WAKE_PRIVATE, i32::MAX as usize);
-        self.used = 0;
-        self.expected = 0;
-        while EXITED.load(Acquire) != admitted {
-            if pause(self.deadline.saturating_add(10_000_000)).is_err() {
-                // A descheduled sibling must not stall the writer indefinitely.
-                // Convert EXITED to a negative remaining count. Whichever side
-                // reaches zero owns final restoration and unlock.
-                return EXITED.fetch_sub(admitted, AcqRel) == admitted;
+        // Start a separate grace period even when publication timed out.
+        let drain_by = now()?.saturating_add(100_000_000);
+        // Every successful send owns its slot until thread death or kernel
+        // signal return. LEAVING alone still permits execution in our DSO.
+        for slot in SLOTS.iter().take(self.used) {
+            let tid = slot.tid.load(Acquire) & !LEAVING;
+            while self.signal(tid, 0) != abi::ESRCH {
+                if slot.tid.load(Acquire) & LEAVING != 0 && blocked(tid, self.sig) == Ok(false) {
+                    break;
+                }
+                pause(drain_by)?;
             }
+            slot.tid.store(0, Relaxed);
         }
-        true
+        self.used = 0;
+        Ok(())
+    }
+
+    fn finish(&mut self, old: SigAction, result: Result<i32>) -> Result<i32> {
+        // Serialized disposition changes let us restore directly. On failure
+        // poison the lock and preserve ownership of any already-published site.
+        if self.release().is_err() || action(self.sig, Some(&old)).is_err() {
+            return result.map_or(Err(abi::EIO), |_| Ok(abi::EIO));
+        }
+        QUIESCE_LOCK.store(false, Release);
+        result
     }
 }
 
@@ -298,36 +274,33 @@ pub fn with_quiesced_threads(
     let (pid, me) = unsafe { (syscall(Thread(Pid, [0; 6])), syscall(Thread(Tid, [0; 6]))) };
     ensure!(pid > 0 && me > 0, abi::EOPNOTSUPP);
     ensure!(!QUIESCE_LOCK.swap(true, Acquire), abi::EBUSY);
-    let sig = install().inspect_err(|_| QUIESCE_LOCK.store(false, Release))?;
+    let (sig, old) = install().inspect_err(|&e| QUIESCE_LOCK.store(e == abi::EIO, Release))?;
     let mut round = Round {
         pid: pid as usize,
         me: me as usize,
         sig,
         deadline,
         used: 0,
-        expected: 0,
     };
+    let mut result = Err(abi::EBUSY);
     for _ in 0..16 {
-        PARKED.store(0, Relaxed);
-        EXITED.store(0, Relaxed);
-        match round.park_all(start, end) {
-            Ok(false) => {
-                if !round.release() {
-                    return Err(abi::EBUSY);
-                }
-                if pause(deadline).is_err() {
-                    break;
-                }
+        WAKE.store(0, Release);
+        let ready = round.park_all(start, end);
+        // A just-joined task can remain visible with a blocked mask until
+        // kernel exit completes. Retry only after draining every accepted send.
+        if matches!(ready, Ok(false) | Err(abi::EBUSY)) {
+            round.release().map_err(|_| abi::EIO)?;
+            if pause(deadline).is_err() {
+                break;
             }
-            ready => {
-                let result = ready.and_then(|_| commit());
-                if round.release() {
-                    finish();
-                }
-                return result;
-            }
+            continue;
         }
+        result = ready.and_then(|_| commit());
+        break;
     }
-    finish();
-    Err(abi::EBUSY)
+    round.finish(old, result)
 }
+
+#[cfg(test)]
+#[path = "../tests/linux/quiesce.rs"]
+mod tests;
