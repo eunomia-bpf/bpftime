@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
-use super::{entry::_frida_g_object_unref, null_mut, Manager, Ptr};
+use super::{entry::Handle, null_mut, Manager, Object, Ptr};
 use bpftime_attach_common::{target, Str};
-use bpftime_runtime::return_if;
+use bpftime_runtime::{return_if, some_or_return};
 use core::{ffi::CStr, ptr::NonNull};
 
-type Module = NonNull<core::ffi::c_void>;
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
 type Visit = extern "C" fn(&&Range, &mut Query) -> i32;
 extern "C" {
@@ -12,22 +11,22 @@ extern "C" {
     fn stat(path: Str, st: &mut [u64; 18]) -> i32;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_name(index: u32) -> Str;
-    fn gum_find_function(name: Str) -> Option<NonNull<core::ffi::c_void>>;
+    fn gum_find_function(name: Str) -> Option<Handle>;
     #[link_name = "gum_module_find_global_export_by_name"]
     fn global_export(name: Str) -> usize;
-    fn gum_process_get_main_module() -> Option<Module>;
-    fn gum_module_get_path(module: Module) -> Str;
-    fn gum_module_load(name: Str, error: Ptr) -> Option<Module>;
-    fn gum_process_find_module_by_name(name: Str) -> Option<Module>;
-    fn gum_module_get_range(module: Module) -> *const Range;
-    fn gum_module_enumerate_ranges(m: Module, prot: u32, visit: Visit, data: &mut Query);
+    fn gum_process_get_main_module() -> Option<Handle>;
+    fn gum_module_get_path(module: Handle) -> Str;
+    fn gum_module_load(name: Str, error: Ptr) -> Option<Object>;
+    fn gum_process_find_module_by_name(name: Str) -> Option<Object>;
+    fn gum_module_get_range(module: Handle) -> Option<NonNull<Range>>;
+    fn gum_module_enumerate_ranges(m: Handle, prot: u32, visit: Visit, data: &mut Query);
 }
 
 // A non-null p must point to an immutable C string valid for 'a.
 unsafe fn nonempty<'a>(p: Str) -> Option<&'a CStr> {
-    (!p.is_null())
-        .then(|| unsafe { CStr::from_ptr(p) })
-        .filter(|s| !s.is_empty())
+    return_if!(p.is_null(), None);
+    let s = unsafe { CStr::from_ptr(p) };
+    (!s.is_empty()).then_some(s)
 }
 
 fn same_file(a: &CStr, b: &CStr) -> bool {
@@ -61,7 +60,7 @@ extern "C" fn visit(details: &&Range, query: &mut Query) -> i32 {
 }
 
 impl Manager {
-    pub fn find_function(&self, name: &CStr) -> Option<NonNull<core::ffi::c_void>> {
+    pub fn find_function(&self, name: &CStr) -> Option<Handle> {
         return_if!(name.is_empty(), None);
         let name = name.as_ptr();
         unsafe { gum_find_function(name).or_else(|| NonNull::new(global_export(name) as Ptr)) }
@@ -71,7 +70,7 @@ impl Manager {
         // The main module is borrowed from Gum for the process lifetime.
         unsafe {
             let module = gum_process_get_main_module()?;
-            let base = gum_module_get_range(module).as_ref()?[0];
+            let base = gum_module_get_range(module)?.as_ref()[0];
             let mut ranges = Query::Extent(usize::MAX, 0);
             gum_module_enumerate_ranges(module, 1, visit, &mut ranges);
             match ranges {
@@ -84,46 +83,41 @@ impl Manager {
 
 // Resolve and validate against the same retained image. Looking it up again
 // by basename could select a different image with the same file name.
-unsafe fn resolve(name: Str, key: &CStr) -> Result<usize, i32> {
+fn resolve(module: &mut [u8], key: &CStr) -> Result<usize, i32> {
     let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
-    let main = unsafe { gum_process_get_main_module().ok_or(-2) }?;
-    let exe = unsafe { nonempty(gum_module_get_path(main)) }.ok_or(-2)?;
-    let path = unsafe { nonempty(name) }
-        .filter(|n| !same_file(n, exe))
-        .unwrap_or(exe)
-        .as_ptr();
-    let m = unsafe { gum_module_load(path, null_mut()) }
-        .or_else(|| unsafe { gum_process_find_module_by_name(path) })
-        .ok_or(-2)?;
-    let address = unsafe { gum_module_get_range(m).as_ref() }
-        .filter(|r| r[0] != 0)
-        .and_then(|r| r[0].checked_add(offset))
-        .filter(|&pc| {
-            let mut query = Query::Contains(pc, false);
-            unsafe { gum_module_enumerate_ranges(m, 1, visit, &mut query) };
-            matches!(query, Query::Contains(_, true))
-        });
-    unsafe { _frida_g_object_unref(m.as_ptr()) };
-    address.ok_or(-2)
+    let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
+    let m = unsafe {
+        let main = gum_process_get_main_module().ok_or(-2)?;
+        let exe = nonempty(gum_module_get_path(main)).ok_or(-2)?;
+        let is_main = name.is_empty() || same_file(name, exe);
+        let path = if is_main { exe } else { name }.as_ptr();
+        gum_module_load(path, null_mut())
+            .or_else(|| gum_process_find_module_by_name(path))
+            .ok_or(-2)?
+    };
+    let base = unsafe { gum_module_get_range(m.0).ok_or(-2)?.as_ref()[0] };
+    return_if!(base == 0, Err(-2));
+    let pc = base.checked_add(offset).ok_or(-2)?;
+    let mut query = Query::Contains(pc, false);
+    unsafe { gum_module_enumerate_ranges(m.0, 1, visit, &mut query) };
+    return_if!(matches!(query, Query::Contains(_, true)), Ok(pc));
+    Err(-2)
 }
 
 pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
-    unsafe { nonempty(name) }.is_none_or(|n| {
-        (0..unsafe { _dyld_image_count() })
-            .filter_map(|i| unsafe { nonempty(_dyld_get_image_name(i)) })
-            .any(|path| same_file(n, path))
-    })
+    unsafe {
+        let name = some_or_return!(nonempty(name), true);
+        (0.._dyld_image_count())
+            .filter_map(|i| nonempty(_dyld_get_image_name(i)))
+            .any(|path| same_file(name, path))
+    }
 }
 
 /// # Safety
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Ptr, arg: Str, out: *mut Ptr) -> i32 {
     return_if!(arg.is_null() || out.is_null(), -22);
-    let result = target::parse(
-        unsafe { CStr::from_ptr(arg) },
-        &mut [0; 4096],
-        |module, key| unsafe { resolve(module.as_ptr().cast(), key) },
-    );
+    let result = target::parse(unsafe { CStr::from_ptr(arg) }, &mut [0; 4096], resolve);
     unsafe { *out = result.unwrap_or(0) as Ptr };
     result.err().unwrap_or(0)
 }
