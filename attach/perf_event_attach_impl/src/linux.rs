@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-pub use bpftime_attach_common::linux;
-pub use bpftime_attach_common::linux::raw;
+pub use bpftime_attach_common::{linux, linux::raw};
 pub mod os;
 mod sample;
 mod tls;
@@ -29,16 +28,14 @@ fn env(name: &CStr, default: u64) -> u64 {
 }
 #[forbid(unsafe_code)]
 fn stack_bytes() -> u32 {
-    env(c"BPFTIME_PERF_STACK_BYTES", 8192).clamp(1024, 65528) as u32 & !7
+    env(c"BPFTIME_PERF_STACK_BYTES", 32768).clamp(1024, 65528) as u32 & !7
 }
 #[forbid(unsafe_code)]
 fn ring_pages(stack: u32, page: usize) -> usize {
-    let ps = if page == 0 { 4096 } else { page };
-    let n = env(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(ps) as u64);
-    (n as usize)
-        .max(((stack as usize + 4096) * 2).div_ceil(ps))
-        .min(1024)
-        .next_power_of_two()
+    let page = if page == 0 { 4096 } else { page };
+    let min = (2 * (stack as usize + 4096)).div_ceil(page);
+    let pages = env(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(page) as u64);
+    (pages as usize).max(min).min(1024).next_power_of_two()
 }
 #[forbid(unsafe_code)]
 fn comm_ptr(name: &Comm) -> Name {
@@ -123,7 +120,6 @@ impl Spec {
     fn key(&self) -> (i32, i64, i32) {
         (self.prog, self.config, self.target)
     }
-
     // The poller holds the runtime session for the entire handler scan.
     unsafe fn from_link(fd: i32) -> Option<Self> {
         let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
@@ -210,11 +206,9 @@ impl Sampler {
 /// # Safety
 /// Keep the sampler and the attachment context live during dispatch.
 pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
-    let Some(s) = (unsafe { s.as_ref() }) else {
-        return 0;
-    };
+    let Some(s) = s.as_ref() else { return 0 };
     s.with(|v| {
-        let count = unsafe { drain_async(ctx) };
+        let count = drain_async(ctx);
         if only_async {
             return count;
         }
@@ -233,11 +227,9 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
                 stack_len: stack.len(),
                 comm: comm_ptr(name),
                 ktime_ns: time,
-                has_cookie: false,
-                attach_cookie: 0,
-                func_ip: 0,
+                ..PerfSample::default()
             };
-            unsafe { exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data) };
+            exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data);
         };
         v.drain(emit);
         let now = clock(1);
@@ -246,13 +238,12 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
         }
         v.last = now;
         v.specs.clear();
-        let mut i = bpftime_next_live(0);
-        while i >= 0 {
-            let spec = unsafe { Spec::from_link(i) };
-            i = bpftime_next_live(i + 1);
-            if let Some(spec) = spec {
+        let mut fd = bpftime_next_live(0);
+        while fd >= 0 {
+            if let Some(spec) = Spec::from_link(fd) {
                 v.specs.find_or_push(|s| s.key() == spec.key(), spec);
             }
+            fd = bpftime_next_live(fd + 1);
         }
         if v.specs.is_empty() {
             if v.entries.len() + v.wall.len() != 0 {
@@ -267,7 +258,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
         }
         if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
             v.reconciled = now;
-            unsafe { ctx_run(ctx.cast(), 2, -1) };
+            ctx_run(ctx.cast(), 2, -1);
             v.reconcile(now);
         }
         v.drain(emit);
@@ -289,27 +280,27 @@ mod tests {
         assert_eq!(ticks(b"broken_stat_line"), None);
     }
     #[test]
+    fn ring_retry_fits_one_full_32k_sample() {
+        assert_eq!(min_ring_pages(32768, 4096), 16);
+        assert_eq!(min_ring_pages(32768, 65536), 1);
+    }
+    #[test]
     fn stack_and_ring_sizes() {
         let stack = "BPFTIME_PERF_STACK_BYTES";
         let pages = "BPFTIME_PERF_RING_PAGES";
         env::remove_var(stack);
         env::remove_var(pages);
-        assert_eq!(stack_bytes(), 8192);
-        for (bytes, page, n) in [
-            (8192, 4096, 16),
-            (8192, 65536, 1),
-            (65528, 65536, 4),
-            (32768, 4096, 32),
-            (65528, 4096, 64),
-        ] {
-            assert_eq!(ring_pages(bytes, page), n);
+        assert_eq!(stack_bytes(), 32768);
+        for (bytes, small, large) in [(8192, 16, 1), (32768, 32, 2), (65528, 64, 4)] {
+            assert_eq!(ring_pages(bytes, 4096), small);
+            assert_eq!(ring_pages(bytes, 65536), large);
         }
         for (s, n) in [
             ("24581", 24576),
             ("128", 1024),
             ("999999", 65528),
-            ("invalid", 8192),
-            (" -1", 8192),
+            ("invalid", 32768),
+            (" -1", 32768),
         ] {
             env::set_var(stack, s);
             assert_eq!(stack_bytes(), n);

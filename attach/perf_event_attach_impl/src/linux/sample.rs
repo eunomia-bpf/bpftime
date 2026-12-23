@@ -52,22 +52,16 @@ impl State {
             if a.gen != now {
                 a.delta = 0;
                 if let Some(n) = ticks(read(pid, tid, c"stat", &mut [0; 512])) {
-                    a.delta = if a.gen == 0 {
-                        u64::from(n > 0)
-                    } else {
-                        n.saturating_sub(a.ticks)
-                    };
+                    let delta = n.saturating_sub(a.ticks);
+                    a.delta = if a.gen == 0 { n.min(1) } else { delta };
                     a.ticks = n;
                 }
                 a.gen = now;
                 a.idle = if a.delta == 0 { a.idle + 1 } else { 0 };
             }
             t.delta = a.delta;
-            t.due = self
-                .wall
-                .iter()
-                .find(|w| w.key() == t.key())
-                .map_or(0, |w| w.due);
+            let prior = self.wall.iter().find(|w| w.key() == t.key());
+            t.due = prior.map_or(0, |w| w.due);
         }
         act.retain(|a| a.gen == now);
         let live = |pid| pids.contains(&pid) || self.specs.iter().any(|s| s.target == pid);
@@ -175,7 +169,7 @@ impl Entry {
         if fd < 0 {
             return Err(0);
         }
-        let min = (stack as usize + 4096).div_ceil(page).next_power_of_two();
+        let min = min_ring_pages(stack, page);
         loop {
             let size = pages * page;
             let base = map(page + size, fd);
@@ -201,6 +195,12 @@ impl Entry {
 }
 
 const REGS: usize = MASK.count_ones() as usize;
+pub(super) fn min_ring_pages(stack: u32, page: usize) -> usize {
+    // Header, IP, PID/TID, time, ABI, registers, stack size, data and dyn_size.
+    let record = size_of::<[u64; REGS + 7]>() + stack as usize;
+    // Leave one byte free so the ring can distinguish full from empty.
+    (record / page + 1).next_power_of_two()
+}
 pub(super) const SP: usize = if cfg!(target_arch = "x86_64") { 7 } else { 31 };
 const PC: usize = SP + 1;
 #[forbid(unsafe_code)]
@@ -357,8 +357,7 @@ impl State {
         if n == 0 || now == 0 {
             return;
         }
-        let mut stack = [0; 8192];
-        let snap = (stack_bytes() as usize).min(8192);
+        let stack = &mut self.scratch[..stack_bytes().min(8192) as usize];
         let main = self.wall.partition_point(|t| t.pid == t.tid);
         let (mut left, mut background) = (256, 16);
         let workers = (0..n)
@@ -378,7 +377,7 @@ impl State {
                 period = period.max((n - main) as u64 * (SECOND / 500));
             }
             t.due = now.wrapping_add(period.max(1_000_000));
-            if let Some(frame) = t.wall(now, &mut stack[..snap]) {
+            if let Some(frame) = t.wall(now, stack) {
                 emit(&mut self.tls, frame, &comm(t.pid, t.tid));
             }
             left -= 1;

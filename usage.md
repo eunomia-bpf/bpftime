@@ -295,8 +295,8 @@ Syscall server (loader):
 | `BPFTIME_NOT_LOAD_PATTERN` | `syscall_context.cpp` | With `BPFTIME_RUN_WITH_KERNEL`, programs whose name fully matches this regular expression are replaced by a trivial program in the kernel, so the kernel verifier does not reject them; they still run in userspace. |
 | `BPFTIME_KALLSYMS_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/proc/kallsyms`. |
 | `BPFTIME_BTF_PATH` | `syscall_server_utils.cpp` | Serve this file in place of `/sys/kernel/btf/vmlinux`. |
-| `BPFTIME_PERF_STACK_BYTES` | `attach/perf_event_attach_impl/src/linux.rs` | User stack bytes per software perf-event sample, 1024–65528. Default 8192. |
-| `BPFTIME_PERF_RING_PAGES` | `attach/perf_event_attach_impl/src/linux.rs` | Data pages per thread of the software perf-event ring, up to 1024. Default 16. |
+| `BPFTIME_PERF_STACK_BYTES` | `attach/perf_event_attach_impl/src/linux.rs` | User stack bytes per on-CPU sample, 1024–65528. Default 32768. Wall-clock sampling of blocked threads uses the smaller of this setting and 8192 bytes. |
+| `BPFTIME_PERF_RING_PAGES` | `attach/perf_event_attach_impl/src/linux.rs` | Data pages per thread, rounded up to a power of two for at least two samples, up to 1024. Mapping retries must fit one complete record. With the default stack and 4 KiB pages, the initial request is 32 data pages and the retry minimum is 16. |
 
 Text-segment transformer (`attach/text_segment_transformer/src/lib.rs`):
 

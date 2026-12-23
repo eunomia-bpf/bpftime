@@ -5,7 +5,6 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::CStr,
-    mem::zeroed,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::{null, null_mut},
     thread,
@@ -27,25 +26,17 @@ fn kernel_map_id(fd: &OwnedFd) -> u32 {
     // BPF_OBJ_GET_INFO_BY_FD starts with the map type and ID.
     let mut info = [0u32; 64];
     let data = info.as_mut_ptr().cast();
-    assert_eq!(
-        unsafe { bpf_obj_get_info_by_fd(fd.as_raw_fd(), data, &mut 256) },
-        0
-    );
+    let rc = unsafe { bpf_obj_get_info_by_fd(fd.as_raw_fd(), data, &mut 256) };
+    assert_eq!(rc, 0);
     info[1]
 }
 fn event(cpu: i32) -> i32 {
-    let fd = unsafe { probe_event(-1, cpu, core::ptr::null(), 0, 1, 0) };
+    let fd = unsafe { probe_event(-1, cpu, null(), 0, 1, 0) };
     assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
     fd
 }
 fn page() -> usize {
     getpagesize() as usize
-}
-fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
-    unsafe { *__errno_location() = 33 };
-    let result = run();
-    assert_eq!(unsafe { *__errno_location() }, 33);
-    result
 }
 fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
     let mapped = preserves_errno(|| unsafe { perf_mapping(bpftime_perf_data(fd), page() + len) });
@@ -97,23 +88,20 @@ fn concurrent_nonblocking_producers_and_size_limit() {
     let p = buffer(fd, 1 << 20, 0);
     let start = std::sync::Barrier::new(4);
     let before = bpftime_shm_lock_trylock_skips();
-    let accepted = thread::scope(|s| {
-        let produce = |i| {
-            start.wait();
-            (0..256)
-                .filter_map(|j| match write(fd, i, j) {
-                    0 => Some((i, j)),
-                    -16 => None,
-                    rc => panic!("write: {rc}"),
-                })
-                .collect::<Vec<_>>()
+    let produce = |i| {
+        start.wait();
+        let send = |j| match write(fd, i, j) {
+            0 => Some((i, j)),
+            -16 => None,
+            rc => panic!("write: {rc}"),
         };
+        (0..256).filter_map(send).collect::<Vec<_>>()
+    };
+    let writes = thread::scope(|s| {
         let workers = [0, 1, 2, 3].map(|i| s.spawn(move || produce(i)));
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap())
-            .collect::<BTreeSet<_>>()
+        workers.map(|worker| worker.join().unwrap())
     });
+    let accepted: BTreeSet<_> = writes.into_iter().flatten().collect();
     let perf = bpftime_perf_data(fd);
     let pending = unsafe { (*perf).lost_records };
     let (samples, lost) = unsafe { records(p, 1 << 20) };
@@ -128,10 +116,8 @@ fn concurrent_nonblocking_producers_and_size_limit() {
         let prev = *head(p);
         assert_eq!(bpftime_perf_event_output(fd, data.as_ptr(), 65516), 0);
         assert!(bpftime_ready(fd));
-        assert_eq!(
-            (*head(p) - prev, (*perf).lost_records),
-            (65528 + 32 * u64::from(pending > 0), 0)
-        );
+        let expected = 65528 + 32 * u64::from(pending > 0);
+        assert_eq!((*head(p) - prev, (*perf).lost_records), (expected, 0));
         let oversized = preserves_errno(|| bpftime_perf_event_output(fd, data.as_ptr(), 65517));
         assert_eq!(oversized, -7);
     }
@@ -156,11 +142,9 @@ fn wrapped_and_shared_mappings() {
         assert_eq!((*meta).mapping.len, 0);
         let p = buffer(fd, 2 * page(), 0);
         assert_eq!(p as usize % page(), 0);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(format!("/dev/shm/{}", s.0.to_str().unwrap()))
-            .unwrap();
+        let path = format!("/dev/shm/{}", s.0.to_str().unwrap());
+        let mut options = std::fs::File::options();
+        let file = options.read(true).write(true).open(path).unwrap();
         let offset = (*meta).mapping.offset;
         let alias = mmap(null_mut(), 3 * page(), 3, 1, file.as_raw_fd(), offset);
         assert_ne!(alias as isize, -1);
@@ -290,10 +274,13 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     };
     unsafe {
         (*helper_tls()).sample = &sample;
-        let tp_offset = tp_offset() as usize;
         let task = current_task() as usize;
         assert_ne!(task, 0);
-        for (src, val) in [(task + tp_offset, sample.fsbase), (sample.stack_rsp, stack)] {
+        for (src, val) in [
+            (task + btf::FSBASE, sample.fsbase),
+            (task + btf::TP_VALUE, sample.fsbase),
+            (sample.stack_rsp, stack),
+        ] {
             let mut out = 0u64;
             assert_eq!(probe((&raw mut out) as usize, 8, src), 0);
             assert_eq!(out, val);
@@ -309,80 +296,56 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     let out = map(2, 3);
     let mut host = 0x1122334455667788u64;
     let addr = (&raw mut host) as usize;
-    let load = |r, v: usize| {
-        [
-            ins(0x18, r, 0, 0, v as i32),
-            (v as u64) & 0xffff_ffff_0000_0000,
-        ]
-    };
+    let load = |r, v: usize| [ins(0x18, r, 0, 0, v as i32), v as u64 & !0xffff_ffff];
     let mut code = vec![ins(0x7a, 10, 0, -16, 0)];
     code.extend(load(1, addr));
     code.extend([copy(2, 10), add(2, -16), mov(3, 8), call(36), copy(6, 0)]);
     store(&mut code, out, 0, 6);
-    for (key, src) in [(1, addr), (2, sample.stack_rsp)] {
+    let stack_word = ins(0x79, 6, 10, -16, 0);
+    for (key, src, result) in [(1, addr, copy(6, 0)), (2, sample.stack_rsp, stack_word)] {
         code.extend([copy(1, 10), add(1, -16), mov(2, 8)]);
         code.extend(load(3, src));
-        let result = if key == 1 {
-            copy(6, 0)
-        } else {
-            ins(0x79, 6, 10, -16, 0)
-        };
         code.extend([call(113), result]);
         store(&mut code, out, key, 6);
     }
-    code.extend([mov(0, 0), EXIT]);
-    let fd = prog(c"safety", 7, &code);
+    let fd = returning_zero(c"safety", 7, code);
     let c = Collector::default();
     sample.pid = i32::MAX;
     unsafe { (*helper_tls()).sample = &sample };
     c.run(fd, &mut ());
     unsafe { (*helper_tls()).sample = null() };
     assert_eq!(host, 0x1122334455667788);
-    assert_eq!(
-        [0, 1, 2].map(|i| get(out, i) as i64),
-        [-1, -14, stack as i64]
-    );
+    let results = [0, 1, 2].map(|i| get(out, i) as i64);
+    assert_eq!(results, [-1, -14, stack as i64]);
 }
 
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn thread_bases_in_anonymous_and_named_mappings() {
     use std::os::unix::net::UnixDatagram;
+    fn name_mapping(fs: usize) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .map(|s| bpftime_attach_common::maps::parse(s.as_bytes()).unwrap().0)
+            .find(|v| v.has(fs, 1))
+            .is_some_and(|v| unsafe {
+                syscall(157, 0x53564d41, 0, v.lo, v.hi - v.lo, c"tls test".as_ptr()) == 0
+            })
+    }
     let _s = Session::new("");
     for (workers, named) in [(16, false), (4, true)] {
         let (rx, tx) = UnixDatagram::pair().unwrap();
         let child = Child::start(|| {
-            let report = move || {
+            let report = || {
                 let fs: usize;
                 unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) fs) };
-                let mut ok = !named;
-                if named {
-                    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-                    for line in maps.lines() {
-                        let (vma, _) = bpftime_attach_common::maps::parse(line.as_bytes()).unwrap();
-                        if vma.has(fs, 1) {
-                            let len = vma.hi - vma.lo;
-                            ok = unsafe {
-                                syscall(157, 0x53564d41, 0, vma.lo, len, c"tls test".as_ptr())
-                            } == 0;
-                            break;
-                        }
-                    }
-                }
+                let ok = !named || name_mapping(fs);
                 let tid = gettid();
                 tx.send(format!("{tid} {}", if ok { fs } else { 0 }).as_bytes())
                     .unwrap();
-            };
-            thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        report();
-                        thread::park();
-                    });
-                }
-                report();
                 thread::park();
-            });
+            };
+            with_workers(workers, |_| report(), report);
         });
         rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         // Resolve only after every worker has published its mapping. The
@@ -412,31 +375,21 @@ fn counting(main: bool) -> (i32, i32) {
     increment(&mut code, fd, 0);
     store(&mut code, fd, 1, 6);
     if main {
-        code.extend([
-            ins(0xbc, 4, 6, 0, 0),
-            copy(3, 6),
-            ins(0x77, 3, 0, 0, 32),
-            ins(0x5d, 4, 3, 10, 0),
-        ]);
+        code.extend([ins(0xbc, 4, 6, 0, 0), copy(3, 6)]);
+        code.extend([ins(0x77, 3, 0, 0, 32), ins(0x5d, 4, 3, 10, 0)]);
         increment(&mut code, fd, 2);
     } else {
         code.extend(lookup(fd, 2));
-        code.extend([
-            ins(0x15, 0, 0, 3, 0),
-            ins(0x79, 3, 0, 0, 0),
-            ins(0x55, 3, 0, 1, 0),
-            ins(0x7b, 0, 7, 0, 0),
-        ]);
+        code.extend([ins(0x15, 0, 0, 3, 0), ins(0x79, 3, 0, 0, 0)]);
+        code.extend([ins(0x55, 3, 0, 1, 0), ins(0x7b, 0, 7, 0, 0)]);
         store(&mut code, fd, 3, 7);
     }
-    code.extend([mov(0, 0), EXIT]);
-    (fd, prog(c"count", 7, &code))
+    (fd, returning_zero(c"count", 7, code))
 }
 fn subscribe(child: &Child, rate: u64, program: i32, cpu: i32) -> i32 {
     let fd = event(cpu);
     unsafe {
-        let rc = configure_perf(fd, rate, true, child.pid(), true);
-        assert_eq!(rc, 0);
+        assert_eq!(configure_perf(fd, rate, true, child.pid(), true), 0);
         assert!(bpftime_attach_perf_to_bpf(fd, program) >= 0);
     }
     fd
@@ -456,33 +409,23 @@ fn ticks(c: &Collector, n: usize, ms: u64) {
 }
 fn target(workers: usize, busy: bool) -> Child {
     let child = Child::stopped(|| {
-        fn spin() -> ! {
-            let data = std::hint::black_box([1u64; 2048]);
-            let mut v = 0;
-            loop {
-                v = std::hint::black_box(v + data[v as usize % 2048]);
-            }
-        }
-        let extra = busy && workers > 0;
-        let ready = std::sync::Barrier::new(workers + 1 + usize::from(extra));
-        thread::scope(|s| {
-            for i in 0..workers + usize::from(extra) {
-                let ready = &ready;
-                s.spawn(move || {
-                    ready.wait();
-                    if i == workers {
-                        spin();
-                    }
-                    thread::park();
-                });
-            }
+        let n = workers + usize::from(busy && workers > 0);
+        let ready = std::sync::Barrier::new(n + 1);
+        let run = |main, spin| {
             ready.wait();
-            stop();
-            if busy {
-                spin();
+            if main {
+                stop();
+            }
+            if spin {
+                let data = std::hint::black_box([1u64; 2048]);
+                let mut v = 0;
+                loop {
+                    v = std::hint::black_box(v + data[v as usize % 2048]);
+                }
             }
             thread::park();
-        });
+        };
+        with_workers(n, |i| run(false, i == workers), || run(true, busy));
     });
     child.signal(18);
     pause_ms(80);
@@ -492,8 +435,7 @@ fn target(workers: usize, busy: bool) -> Child {
 #[test]
 fn wall_clock_subscription_replacement_and_independent_rates() {
     let _s = Session::new("");
-    let a = target(0, false);
-    let b = target(0, false);
+    let (a, b) = (target(0, false), target(0, false));
     let (old, fd) = count_on(&a, 50, false);
     let c = Collector::default();
     ticks(&c, 25, 10);
@@ -506,13 +448,10 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
     assert_eq!(get(old, 0), frozen);
     assert!(get(replacement, 0) >= 1);
     disable(fd);
-    let (slow, p) = counting(false);
-    let (fast, q) = counting(false);
-    subscribe(&a, 1, p, 0);
-    subscribe(&b, 20, q, 0);
+    let [slow, fast] = [(&a, 1), (&b, 20)].map(|(child, rate)| count_on(child, rate, false).0);
     let start = Instant::now();
     ticks(&c, 120, 10);
-    let (slow, fast) = (get(slow, 0), get(fast, 0));
+    let [slow, fast] = [slow, fast].map(|fd| get(fd, 0));
     assert_eq!(get(old, 0), frozen);
     assert!((1..=start.elapsed().as_secs() + 2).contains(&slow));
     assert!(fast >= 16 && fast >= 3 * slow);
@@ -525,41 +464,42 @@ fn wall_clock_prioritizes_main_thread() {
     let (out, _) = count_on(&child, 100, true);
     ticks(&Collector::default(), 40, 15);
     let (total, main) = (get(out, 0), get(out, 2));
-    assert!(
-        main >= 30 && total >= main + 32 && total <= main * 32,
-        "{main}/{total}"
-    );
+    let valid_total = main + 32..=main * 32;
+    assert!(main >= 30 && valid_total.contains(&total), "{main}/{total}");
 }
 
 #[test]
 fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
     // Software CPU clock, user IP/TID, registers and 4 KiB stack.
-    let mut attr = [0u64; 12];
-    attr[0] = 1 | (96 << 32);
-    attr[2] = 10000000;
-    attr[3] = 3 | (3 << 12);
-    attr[5] = 96;
     let x86 = cfg!(target_arch = "x86_64");
-    attr[10] = if x86 { (1 << 7) | (1 << 8) } else { 3 << 31 };
-    attr[11] = 4096;
+    let kind = 1u64 | (96 << 32);
+    let samples = 3 | (3 << 12);
+    let regs = if x86 { 3 << 7 } else { 3 << 31 };
+    let attr = [kind, 0, 10_000_000, samples, 0, 96, 0, 0, 0, 0, regs, 4096];
     let fd = unsafe { syscall(if x86 { 298 } else { 241 }, attr.as_ptr(), 0, -1, -1, 8) };
     if fd < 0 {
-        eprintln!(
-            "kernel sampling unavailable: {}",
-            std::io::Error::last_os_error()
-        );
+        let error = std::io::Error::last_os_error();
+        eprintln!("kernel sampling unavailable: {error}");
         return;
     }
     drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
-    for (workers, cpus) in [(0, 4), (0, 1), (68, 1)] {
+    // Four full 32 KiB records exceed a 128 KiB ring. Keep the 8 KiB timestamp case.
+    let stack = "BPFTIME_PERF_STACK_BYTES";
+    let pages = "BPFTIME_PERF_RING_PAGES";
+    for (workers, cpus, bytes) in [(0, 4, 0), (0, 1, 8192), (68, 1, 0), (0, 1, 32768)] {
+        if bytes != 0 {
+            env::set_var(stack, bytes.to_string());
+        }
+        if bytes == 32768 {
+            env::set_var(pages, "64");
+        }
         let _s = Session::new("");
         let child = target(workers, true);
         let (out, p) = counting(false);
-        let fds: Vec<_> = (0..cpus)
-            .map(|cpu| subscribe(&child, 200, p, cpu))
-            .collect();
+        let subscribe_cpu = |cpu| subscribe(&child, 200, p, cpu);
+        let fds: Vec<_> = (0..cpus).map(subscribe_cpu).collect();
         let c = Collector::default();
-        if workers == 0 && cpus == 1 {
+        if bytes == 8192 {
             c.poll(false);
             pause_ms(150);
             let before = clock(1);
@@ -567,15 +507,24 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             assert!(get(out, 0) >= 4);
             let (first, last) = (get(out, 2), get(out, 3));
             assert!(first > 0 && first < before && last >= first + 5_000_000);
+            env::remove_var(stack);
             continue;
         }
-        if workers == 0 {
-            ticks(&c, 40, 10);
-            assert_eq!(get(out, 1), (child.pid() as u64) * 0x1_0000_0001);
-        } else {
-            ticks(&c, 47, 15);
-        }
+        let (n, delay) = if workers == 0 { (40, 10) } else { (47, 15) };
+        ticks(&c, n, delay);
         assert!(get(out, 0) >= 5);
+        if bytes == 32768 {
+            assert!((0..20).any(|_| {
+                pause_ms(6);
+                c.poll(false);
+                let before = get(out, 0);
+                pause_ms(2);
+                c.poll(false);
+                get(out, 0) > before
+            }));
+            disable(fds[0]);
+            continue;
+        }
         assert!((1..30).contains(&c.sampler().counts().0));
         if workers > 0 {
             drop(child);
@@ -583,34 +532,16 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             c.poll(false);
             assert_eq!(c.sampler().counts(), (0, 0));
         } else {
-            for fd in fds {
-                disable(fd);
-            }
+            assert_eq!(get(out, 1), (child.pid() as u64) * 0x1_0000_0001);
+            fds.into_iter().for_each(disable);
             ticks(&c, 1, 10);
             let frozen = get(out, 0);
             ticks(&c, 10, 10);
             assert_eq!(get(out, 0), frozen);
         }
     }
-    env::set_var("BPFTIME_PERF_STACK_BYTES", "32768");
-    env::set_var("BPFTIME_PERF_RING_PAGES", "64");
-    let _s = Session::new("");
-    let child = target(0, true);
-    let (out, fd) = count_on(&child, 200, false);
-    let c = Collector::default();
-    ticks(&c, 40, 10);
-    assert!(get(out, 0) >= 5);
-    assert!((0..20).any(|_| {
-        pause_ms(6);
-        c.poll(false);
-        let before = get(out, 0);
-        pause_ms(2);
-        c.poll(false);
-        get(out, 0) > before
-    }));
-    disable(fd);
-    env::remove_var("BPFTIME_PERF_STACK_BYTES");
-    env::remove_var("BPFTIME_PERF_RING_PAGES");
+    env::remove_var(stack);
+    env::remove_var(pages);
 }
 
 #[test]

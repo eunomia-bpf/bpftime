@@ -27,17 +27,22 @@ extern "C" {
     fn bpf_map_lookup_elem(fd: i32, key: &u32, value: &mut u32) -> i32;
 }
 
+pub fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
+    unsafe { *__errno_location() = 33 };
+    let result = run();
+    assert_eq!(unsafe { *__errno_location() }, 33);
+    result
+}
+
 // These fixtures use four-byte kernel keys and values.
 pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result<OwnedFd> {
     // The extensible options prefix ends with map_flags at offset 28.
     let opts = [32u64, 0, 0, u64::from(flags) << 32];
     let ptr = if flags == 0 { null() } else { opts.as_ptr() };
     let fd = unsafe { bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr) };
-    if fd < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+    (fd >= 0)
+        .then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        .ok_or_else(std::io::Error::last_os_error)
 }
 
 /// # Safety
@@ -51,15 +56,16 @@ pub unsafe fn kernel_value(map: &OwnedFd, key: u32) -> u32 {
 
 pub struct Session(pub CString);
 impl Session {
+    pub fn ring(&self) -> &AsyncRing {
+        unsafe { bpftime_async_ring().as_ref().unwrap() }
+    }
     pub fn new(rules: &str) -> Self {
         let name = format!("attach-{}", std::process::id());
         env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
         env::set_var("BPFTIME_ASYNC_EXEC", rules);
         env::set_var("BPFTIME_ASYNC_EXEC_QUEUE_SIZE", "16");
         env::set_var("BPFTIME_ASYNC_EXEC_STACK_SIZE", "4096");
-        unsafe {
-            bpftime_initialize_global_shm(0);
-        }
+        unsafe { bpftime_initialize_global_shm(0) };
         Self(CString::new(name).unwrap())
     }
 }
@@ -80,13 +86,11 @@ pub struct Collector {
 unsafe impl Sync for Collector {}
 impl Default for Collector {
     fn default() -> Self {
-        unsafe {
-            let ctx = bpftime_attach_ctx_create();
-            let sampler = bpftime_perf_event_new();
-            assert!(!ctx.is_null() && !sampler.is_null());
-            assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
-            Self { sampler, ctx }
-        }
+        let ctx = bpftime_attach_ctx_create();
+        let sampler = bpftime_perf_event_new();
+        assert!(!ctx.is_null() && !sampler.is_null());
+        assert_eq!(unsafe { bpftime_ctx_run(ctx, 2, -1) }, 0);
+        Self { sampler, ctx }
     }
 }
 impl Collector {
@@ -100,6 +104,11 @@ impl Collector {
         let prog = unsafe { bpftime_program(self.ctx, fd) };
         assert!(!prog.is_null());
         prog
+    }
+    pub fn repeat(&self, fd: i32, count: usize, value: u64) {
+        for mut ctx in core::iter::repeat_n(value, count) {
+            self.run(fd, &mut ctx);
+        }
     }
     pub fn run<T>(&self, fd: i32, ctx: &mut T) -> u64 {
         let prog = self.program(fd);
@@ -124,15 +133,12 @@ pub fn map(kind: i32, n: u32) -> i32 {
     map_with_id(kind, n, 0)
 }
 pub fn map_with_id(kind: i32, n: u32, id: u32) -> i32 {
-    let value_size = match kind {
-        3 | 4 | 1002 | 1004 => 4,
-        _ => 8,
-    };
+    let small = matches!(kind, 3 | 4 | 1002 | 1004);
     let attr = MapAttr {
         ty: kind,
         kernel_bpf_map_id: id,
         key_size: 4,
-        value_size,
+        value_size: if small { 4 } else { 8 },
         max_ents: n,
         ..Default::default()
     };
@@ -155,24 +161,24 @@ pub fn delete(fd: i32, key: i32) {
     let rc = unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) };
     assert_eq!(rc, 0);
 }
+pub fn returning_zero(name: &CStr, kind: i32, mut code: Vec<u64>) -> i32 {
+    code.extend([mov(0, 0), EXIT]);
+    prog(name, kind, &code)
+}
 pub fn prog(name: &CStr, kind: i32, code: &[u64]) -> i32 {
     prog_at(-1, name, kind, code)
 }
 pub fn prog_at(slot: i32, name: &CStr, kind: i32, code: &[u64]) -> i32 {
-    let fd = unsafe {
-        bpftime_progs_create(slot, code.as_ptr().cast(), code.len(), name.as_ptr(), kind)
-    };
+    let ptr = code.as_ptr().cast();
+    let fd = unsafe { bpftime_progs_create(slot, ptr, code.len(), name.as_ptr(), kind) };
     assert!(fd >= 0, "{name:?}: {fd}");
     fd
 }
 
 // One instruction per word, with the low register nibble naming the destination.
 pub const fn ins(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
-    op as u64
-        | (dst as u64) << 8
-        | (src as u64) << 12
-        | (off as u16 as u64) << 16
-        | (imm as u64) << 32
+    let regs = op as u64 | (dst as u64) << 8 | (src as u64) << 12;
+    regs | (off as u16 as u64) << 16 | (imm as u64) << 32
 }
 pub const EXIT: u64 = 0x95;
 pub const fn mov(dst: u8, v: i32) -> u64 {
@@ -188,27 +194,28 @@ pub const fn call(id: i32) -> u64 {
     ins(0x85, 0, 0, 0, id)
 }
 pub fn lookup(fd: i32, key: i32) -> [u64; 6] {
-    [
-        ins(0x62, 10, 0, -4, key),
-        ins(0x18, 1, 1, 0, fd),
-        0,
-        copy(2, 10),
-        add(2, -4),
-        call(1),
-    ]
+    let key = ins(0x62, 10, 0, -4, key);
+    let map = ins(0x18, 1, 1, 0, fd);
+    [key, map, 0, copy(2, 10), add(2, -4), call(1)]
 }
 pub fn increment(code: &mut Vec<u64>, fd: i32, key: i32) {
     code.extend(lookup(fd, key));
-    code.extend([
-        ins(0x15, 0, 0, 3, 0),
-        ins(0x79, 3, 0, 0, 0),
-        add(3, 1),
-        ins(0x7b, 0, 3, 0, 0),
-    ]);
+    code.extend([ins(0x15, 0, 0, 3, 0), ins(0x79, 3, 0, 0, 0)]);
+    code.extend([add(3, 1), ins(0x7b, 0, 3, 0, 0)]);
 }
 pub fn store(code: &mut Vec<u64>, fd: i32, key: i32, reg: u8) {
     code.extend(lookup(fd, key));
     code.extend([ins(0x15, 0, 0, 1, 0), ins(0x7b, 0, reg, 0, 0)]);
+}
+
+pub fn with_workers(n: usize, run: impl Fn(usize) + Sync, main: impl FnOnce()) {
+    thread::scope(|scope| {
+        let run = &run;
+        for i in 0..n {
+            scope.spawn(move || run(i));
+        }
+        main();
+    });
 }
 
 // Stopping in the child lets the parent observe a precise point in a write.
