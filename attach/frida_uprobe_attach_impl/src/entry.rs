@@ -239,9 +239,11 @@ pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> R
 }
 
 pub(super) unsafe fn release(cb: Node) {
-    // A callback can detach the next link while dispatch is iterating.
+    // A callback can detach the next link while dispatch is iterating, so move
+    // that dispatch cursor off the freed node. Only update the cursor while
+    // this thread is actively inside dispatch (depth != 0).
     let state = bpftime_callback_state();
-    if !state.is_null() && unsafe { (*state).next_callback } == cb.cast() {
+    if !state.is_null() && unsafe { (*state).depth != 0 && (*state).next_callback == cb.cast() } {
         unsafe { (*state).next_callback = (*cb).next.load(Acquire).cast() };
     }
     unsafe { _frida_g_free(cb.cast()) };
