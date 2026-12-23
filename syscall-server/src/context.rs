@@ -142,7 +142,7 @@ fn init() -> bool {
         KERNEL.store(utils::with_kernel(), Relaxed);
         log_output::setup_from_env(false);
         let epoll = local_epoll::is_epoll;
-        unsafe { bpftime_fd_hooks(Some(fd::reserve), Some(fd::release), Some(epoll)) };
+        bpftime_fd_hooks(Some(fd::reserve), Some(fd::release), Some(epoll));
         true
     })
 }

@@ -6,7 +6,7 @@ extern crate std;
 use super::{dispatch::*, stack_trace};
 use crate::{
     shm::segment,
-    sys::*,
+    sys::{shm::release_vcpu, *},
     tests::{attr, parallel, retry_busy},
     *,
 };
@@ -511,7 +511,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         assert_eq!(core::slice::from_raw_parts(p, a.len()), a);
     };
     create(FD, attr(STACK_TRACE, 4, 255 * 8, 1000));
-    let h = stack_map(FD).unwrap();
+    let h = map_slab(FD).and_then(Slab::trace).unwrap();
     for a in [&[1, 2, 3, 4, 5][..], &[1, 2, 3]] {
         let id = bucket(a, 1000);
         assert_eq!(fill(&h, a, 0), id as i64);
@@ -542,7 +542,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         stack
     });
     parallel(8, |i| {
-        let h = stack_map(FD).unwrap();
+        let h = map_slab(FD).and_then(Slab::trace).unwrap();
         let a = &stacks[i as usize];
         let id = bucket(a, 128);
         for _ in 0..64 {
@@ -553,7 +553,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             assert_eq!(&buf[..4], &[a[0], a[1], a[2], 0]);
         }
     });
-    let h = stack_map(FD).unwrap();
+    let h = map_slab(FD).and_then(Slab::trace).unwrap();
     assert!((0..=128).all(|i| stack_trace::lookup(&h, i).is_null()));
     assert_eq!(remove(&h, 128, null_mut()), -ENOENT);
 }}

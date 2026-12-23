@@ -226,7 +226,8 @@ unsafe extern "C" {
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     safe fn fstat(fd: i32, stat: &mut [i64; 18]) -> i32;
     pub fn munmap(addr: Data, len: usize) -> i32;
-    pub safe fn close(fd: i32) -> i32;
+    #[link_name = "close"]
+    fn libc_close(fd: i32) -> i32;
     fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Data;
 }
 struct Fd(i32);
@@ -405,6 +406,10 @@ mod linux {
 }
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "macos")]
+pub fn close(fd: i32) -> i32 {
+    unsafe { libc_close(fd) }
+}
 #[cfg(target_os = "macos")]
 pub fn dead(pid: i32) -> bool {
     kill(pid, 0) < 0 && crate::host_errno() == 3

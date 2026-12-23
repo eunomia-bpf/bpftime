@@ -181,13 +181,9 @@ impl Output {
         }
     }
 }
-#[allow(unsafe_code)]
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
-    if bpftime_global_shm_is_initialized() {
-        unsafe { log_emit(level, bytes) }
-        return;
-    }
+    return_if!(bpftime_global_shm_is_initialized(), log_emit(level, bytes));
     with_output(|out| {
         let data = &bytes[..bytes.len().min(Record::EMPTY.data.len())];
         if out.standalone {

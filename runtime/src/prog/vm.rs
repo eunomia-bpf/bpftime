@@ -140,7 +140,7 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
         let words = unsafe { instructions(state.data, state.count) };
         let (pc, _) = audit::validate(words, &state.helpers, true, jit, external);
         if (pc as usize) < state.count {
-            unsafe { log_emit(4, name_bytes(state.name)) };
+            log_emit(4, unsafe { name_bytes(state.name) });
             return unsupported;
         }
         let mut entry = state.native();
@@ -171,7 +171,7 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     let (pc, bits) = audit::validate(words, &p.helpers, false, jit, device);
     p.async_bits = bits;
     if (pc as usize) < p.count {
-        unsafe { log_emit(4, name_bytes(p.name)) };
+        log_emit(4, unsafe { name_bytes(p.name) });
         return INVALID;
     }
     p.loaded = true;
@@ -281,7 +281,7 @@ unsafe fn program(
     fd: i32,
     idx: i32,
 ) -> Option<(impl ExactSizeIterator<Item = Insn> + Clone, i32, bool)> {
-    let h = unsafe { get(fd, 3) }?;
+    let h = unsafe { live_slot(fd, 3)?.as_ref() };
     let code = h.data();
     return_if!(instruction_bytes(code, h.aux)? > h.len, None);
     let hit = idx >= 0 && matches_rule(unsafe { name_bytes(h.name.as_ptr()) }, idx, |_, _| true);
@@ -311,8 +311,10 @@ pub unsafe fn load_program(p: &mut ProgState) -> i32 {
     }
     #[cfg(feature = "llvm-aot")]
     if cfg.jit_enabled && !p.is_device() {
-        if let Some(h) = unsafe { get(p.fd, 3) }.filter(|h| h.value != 0 || h.aot_len != 0) {
-            let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
+        let aot = handler_fields(p.fd, 3, |h| {
+            (h.value != 0 || h.aot_len != 0).then(|| object(h).unwrap_or((null_mut(), 0)))
+        });
+        if let Some((bytes, len)) = aot.flatten() {
             return unsafe { bpftime_rs_prog_aot(p, bytes, len) };
         }
     }

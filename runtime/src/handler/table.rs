@@ -15,11 +15,14 @@ use crate::{
     *,
 };
 use core::{
-    mem::MaybeUninit,
+    cell::UnsafeCell,
+    mem::transmute,
     ptr::NonNull,
     sync::atomic::{Ordering::*, *},
 };
-type Epoll = extern "C" fn(i32) -> i32;
+type Reserve = Option<fn(i32) -> i32>;
+type ReleaseFd = Option<fn(i32)>;
+type Epoll = Option<extern "C" fn(i32) -> i32>;
 type Dup = fn(i32, i32, i32, Ptr) -> i32;
 use segment::{base, header, slot, table, with_mapped};
 record! { Handler {
@@ -43,37 +46,42 @@ impl Handler {
         })
     }
 }
-// Both configs are valid when zeroed, including before startup.
-static mut BOOT: MaybeUninit<BootstrapConfig> = MaybeUninit::zeroed();
-static mut LOCAL: MaybeUninit<RuntimeConfig> = MaybeUninit::zeroed();
-static mut RESERVE: Option<Reserve> = None;
-static mut RELEASE: Option<ReleaseFd> = None;
-static mut EPOLL: Option<Epoll> = None;
+struct Configs {
+    boot: UnsafeCell<BootstrapConfig>,
+    local: UnsafeCell<RuntimeConfig>,
+}
+// SAFETY: startup and reload exclude all readers and other writers of both configs.
+unsafe impl Sync for Configs {}
+// Both configs contain only integers, byte arrays and booleans, valid before startup.
+static CONFIG: Configs = unsafe { core::mem::zeroed() };
+static RESERVE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static RELEASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static EPOLL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static MODE: AtomicI32 = AtomicI32::new(2);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-pub unsafe fn bpftime_fd_hooks(
-    reserve: Option<Reserve>,
-    release: Option<ReleaseFd>,
-    epoll: Option<Epoll>,
-) {
-    unsafe { (RESERVE, RELEASE, EPOLL) = (reserve, release, epoll) }
+pub fn bpftime_fd_hooks(reserve: Reserve, release: ReleaseFd, epoll: Epoll) {
+    RESERVE.store(reserve.map_or(null_mut(), |f| f as Ptr), Release);
+    RELEASE.store(release.map_or(null_mut(), |f| f as Ptr), Release);
+    bpftime_epoll_hook(epoll)
+}
+pub fn bpftime_epoll_hook(f: Epoll) {
+    EPOLL.store(f.map_or(null_mut(), |f| f as Ptr), Release)
 }
 pub fn agent_config() -> *const BootstrapConfig {
-    (&raw const BOOT).cast()
+    CONFIG.boot.get()
 }
 pub(crate) fn shm_name() -> Name {
     let offset = core::mem::offset_of!(BootstrapConfig, global_shm_name);
     agent_config().wrapping_byte_add(offset).cast()
 }
 pub fn config_ptr() -> *mut RuntimeConfig {
-    let local = (&raw mut LOCAL).cast();
-    with_mapped(local, |h| (&raw const h.config).cast_mut())
+    with_mapped(CONFIG.local.get(), |h| (&raw const h.config).cast_mut())
 }
 pub(crate) unsafe fn defaults() {
-    bootstrap(unsafe { &mut *(&raw mut BOOT).cast() });
+    bootstrap(unsafe { &mut *CONFIG.boot.get() });
     let mut config = crate::config::defaults(b"ubpf", b"");
     apply_config(&mut config);
-    unsafe { LOCAL = MaybeUninit::new(config) };
+    unsafe { CONFIG.local.get().write(config) };
 }
 pub(crate) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     // The lifecycle owner has quiesced all users of both configs and the mapping.
@@ -82,8 +90,7 @@ pub(crate) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
         defaults();
         MODE.store(mode, Release);
         GENERATION.store(session::generation(), Release);
-        let cfg = (&raw const LOCAL).read().assume_init();
-        sys::shm::start(mode, name_bytes(shm_name()), cfg)?;
+        sys::shm::start(mode, name_bytes(shm_name()), CONFIG.local.get().read())?;
     }
     session::INITIALIZED.store(true, Release);
     Ok(())
@@ -94,6 +101,7 @@ pub fn bpftime_mode() -> i32 {
 pub fn bpftime_generation() -> u64 {
     GENERATION.load(Acquire)
 }
+/// Advancing requires quiescent payload readers. Reset claims exclude writers only.
 pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
     let n = session::epoch(unsafe { header() }.map(|h| &h.epoch), advance);
     return_if!(!advance, n);
@@ -116,6 +124,7 @@ pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
 pub fn read_agent_epoch() -> Option<u64> {
     with_mapped(None, |h| Some(h.epoch.load(Acquire)))
 }
+/// Keep the session mapped until the last use of the returned slice.
 pub unsafe fn pid_slots(server: bool) -> Option<&'static [AtomicI32]> {
     let h = unsafe { header() }?;
     Some(if server { &h.servers } else { &h.clients })
@@ -214,7 +223,7 @@ pub(crate) fn fd_ticket(fd: i32) -> u64 {
     with_mapped(0, |h| hm::live(h.table(), fd))
 }
 #[inline]
-fn live_slot(fd: i32, kind: i32) -> Option<NonNull<Handler>> {
+pub(crate) fn live_slot(fd: i32, kind: i32) -> Option<NonNull<Handler>> {
     with_mapped(None, |h| {
         return_if!(hm::live(h.table(), fd) == 0, None);
         let slot = NonNull::new(h.slot(fd))?;
@@ -222,24 +231,20 @@ fn live_slot(fd: i32, kind: i32) -> Option<NonNull<Handler>> {
         (kind == 0 || unsafe { (*slot.as_ptr()).kind } == kind).then_some(slot)
     })
 }
-pub(crate) unsafe fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
-    Some(unsafe { live_slot(fd, kind)?.as_ref() })
-}
 // Only copied fields escape this lookup. Never borrow a slot across a callback.
 #[inline]
 pub fn handler_fields<T>(fd: i32, kind: i32, read: impl FnOnce(&Handler) -> T) -> Option<T> {
-    unsafe { get(fd, kind) }.map(read)
+    Some(read(unsafe { live_slot(fd, kind)?.as_ref() }))
 }
-pub unsafe fn bpftime_epoll_hook(f: Option<Epoll>) {
-    unsafe { EPOLL = f }
-}
+// SAFETY: each hook holds null or a function of exactly its original type and ABI.
 pub fn bpftime_reserve_fd() -> i32 {
-    // Registration excludes dispatch. The hooks take only descriptor numbers.
-    let busy = |fd| unsafe { EPOLL }.is_some_and(|f| f(fd) != 0);
-    unsafe { hm::allocate(table(), RESERVE, |fd| bpftime_release_fd(fd), busy) }
+    let busy =
+        |fd| unsafe { transmute::<Ptr, Epoll>(EPOLL.load(Acquire)) }.is_some_and(|f| f(fd) != 0);
+    let reserve = unsafe { transmute::<Ptr, Reserve>(RESERVE.load(Acquire)) };
+    hm::allocate(unsafe { table() }, reserve, bpftime_release_fd, busy)
 }
-pub unsafe fn bpftime_release_fd(fd: i32) {
-    unsafe { RELEASE }.map_or((), |f| f(fd))
+pub fn bpftime_release_fd(fd: i32) {
+    unsafe { transmute::<Ptr, ReleaseFd>(RELEASE.load(Acquire)) }.map_or((), |f| f(fd))
 }
 fn release_name(idx: i32) {
     with_mapped((), |h| {
@@ -277,9 +282,11 @@ pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
     }
     p
 }
+/// Quiesce borrowers of the payload before reclaiming its storage.
 pub unsafe fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None)
 }
+/// Quiesce borrowers of the handler and its dependents before cascading close.
 pub unsafe fn close_handler(fd: i32) {
     unpublish(fd, true, None)
 }
@@ -294,7 +301,7 @@ fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
         }
         hm::clear(t, fd);
         if release {
-            unsafe { bpftime_release_fd(fd) }
+            bpftime_release_fd(fd)
         }
     })
 }
@@ -320,14 +327,11 @@ unsafe fn dispose(h: &Handler) {
         _ => {}
     }
 }
-// Only a successful LIVE or reset claim reaches here. BUSY excludes reuse
-// through disposal, including reentry from an external map's free callback.
+// The claim keeps the slot BUSY through disposal, even on reentry from a free callback.
 fn clear(fd: i32, cascade: bool) {
-    let h = unsafe {
-        let Some(h) = slot(fd).as_ref() else { return };
-        dispose(h);
-        h
-    };
+    let h = unsafe { slot(fd).as_ref() };
+    let Some(h) = h else { return };
+    unsafe { dispose(h) };
     return_if!(!cascade);
     if h.kind == 2 && is_perf_event(h.id) {
         unpublish(h.id, true, None)
@@ -396,8 +400,8 @@ fn prepare(header: &segment::Header, fd: i32, a: &Init) -> Result<Handler, i32> 
     }
     Ok(h)
 }
-// Private to the preload boundary. Prepare the alias while the previous
-// handler still owns its resources. Nothing after a successful dup3 can fail.
+/// Keep the source live and exclude destination borrows through replacement.
+/// Prepare the alias first so nothing after a successful dup3 can fail.
 pub unsafe fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: Dup) -> i32 {
     let ring = (map_type(to) == RINGBUF).then(|| bpftime_map_storage(to));
     with_mapped(-ENOSPC as i32, |view| {
@@ -459,6 +463,7 @@ pub fn bpftime_perf_data(fd: i32) -> *mut PerfData {
         .flatten()
         .unwrap_or_default()
 }
+/// The creator has exclusive access to the event parameters until configuration finishes.
 pub unsafe fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: bool) -> i32 {
     let p = bpftime_perf_data(fd);
     return_if!(p.is_null(), INVALID);
@@ -587,8 +592,9 @@ pub fn log_level(console: bool) -> i32 {
         .find_map(|key| env(key, |v| v.filter(|s| !s.is_empty()).map(level)))
         .unwrap_or_else(|| level(b""))
 }
-pub unsafe fn log_emit(level: i32, data: &[u8]) {
-    if let Some(ring) = unsafe { LOG_RING.load(Ordering::Acquire).as_ref() } {
+pub fn log_emit(level: i32, data: &[u8]) {
+    // SAFETY: startup publishes the mapped ring and teardown quiesces producers.
+    if let Some(ring) = unsafe { LOG_RING.load(Acquire).as_ref() } {
         ring.push(level, data);
     }
 }
@@ -613,8 +619,6 @@ pub(crate) unsafe fn detach_global_shm() -> bool {
     }
     true
 }
-type Reserve = fn(i32) -> i32;
-type ReleaseFd = fn(i32);
 
 // Only the payload of the selected handler is valid during installation.
 pub(crate) enum Init<'a> {
@@ -633,7 +637,7 @@ impl Init<'_> {
             return_if!(fd < 0, fd);
             let rc = install(&view, fd, &self, false);
             if rc < 0 {
-                unsafe { bpftime_release_fd(fd) };
+                bpftime_release_fd(fd);
             }
             rc
         })
@@ -662,6 +666,7 @@ pub unsafe extern "C" fn bpftime_publish_prog(
         Init::Program(name, ty, code, object).install(fd)
     }
 }
+/// Keep the source live and exclude borrows of any handler replaced at new.
 pub unsafe fn maps_dup(old: i32, new: i32) -> i32 {
     return_if!(old == new && new >= 0, INVALID);
     return_if!(!is_map(old), -sys::EBADF);

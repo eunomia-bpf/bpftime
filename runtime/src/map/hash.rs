@@ -448,7 +448,7 @@ pub(crate) unsafe fn init(base: Data, p: &crate::MapPlan) {
         word.store(u64::MAX >> (64 - n), Relaxed);
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn count(base: Data) -> u64 {
     let m = some_or_return!(unsafe { View::<Map>::new(base) }, 0);

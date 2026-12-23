@@ -68,7 +68,7 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
     from_caller(code, bytes)?;
     let states = unsafe { core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n) };
     return_if!(!check::loads(bytes, states), Err(-95));
-    let p = unsafe { iter_prepare(fd, name, bytes) }?;
+    let p = iter_prepare(fd, name, bytes)?;
     let Some(owner) = Lease::new(p) else {
         unsafe { iter_release(p) };
         return Err(-28);

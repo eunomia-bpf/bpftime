@@ -104,7 +104,7 @@ fn variable(name: &CStr) -> Str {
 fn log(level: i32, message: &[u8]) {
     let output = variable(c"BPFTIME_LOG_OUTPUT");
     if !output.is_null() && unsafe { *output } != 0 {
-        unsafe { log_emit(level, message) };
+        log_emit(level, message);
     }
 }
 

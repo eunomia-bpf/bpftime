@@ -228,7 +228,7 @@ pub(super) unsafe fn format_output(
         }));
         if trace {
             return_if!(used > logger::MAX, -sys::ENOSPC);
-            unsafe { log_emit(-1, buf.get(..used).unwrap_or_default()) };
+            log_emit(-1, buf.get(..used).unwrap_or_default());
             return used as i64;
         }
         let n = used.min(cap);
@@ -515,16 +515,16 @@ vm_helper!(tail_call(ctx, array, index, _, _) =>
     (unsafe { super::tail::run(ctx, map_fd(array), index as i32) }) as u64);
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
-vm_helper!(set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
-pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
+vm_helper!(set_retval(v, _, _, _, _) => override_value(0, v));
+pub extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);
     let mut frames = [0; 127];
     let n = walk_stack(&mut frames);
     return_if!(n < 0, n as i64);
-    let h = some_or_return!(unsafe { stack_map(map_fd(map)) }, -EINVAL);
     let skip = (flags as usize & 255).min(n as usize);
     let frames = some_or_return!(frames.get(skip..n as usize), -EINVAL);
-    stack_trace::fill(&h, frames, flags)
+    let fill = |m: &Slab| Some(stack_trace::fill(&m.trace()?, frames, flags));
+    slab_fields(map_fd(map), fill).unwrap_or(-EINVAL)
 }
 pub unsafe extern "C" fn bpftime_get_stack(
     _: u64,
@@ -698,13 +698,13 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     return_if!(ty == 1004, perf_output_result(unsafe { bpftime_shared_perf_event_output(fd, data, size) }));
     return_if!(ty != 4, u64::MAX);
     let cpu = bpftime_get_perf_output_cpu() as usize;
-    let slots = some_or_return!(unsafe { map_slab(fd) }.and_then(|m| m.descriptors(ty)), u64::MAX);
-    let event = some_or_return!(slots.get(cpu), u64::MAX).load(Acquire);
+    let event = slab_fields(fd, |m| Some(m.descriptors(ty)?.get(cpu)?.load(Acquire)));
+    let event = some_or_return!(event, u64::MAX);
     perf_output_result(unsafe { bpftime_perf_event_output(event, data, size) })
 });
 vm_helper!(pub(crate) ringbuf_output(rb, data, size, flags, _) => {
     return_if!(flags & !3 != 0 || !valid_buffer(data, size), INVALID as u64);
-    let Ok(buf) = (unsafe { ring_reserve(map_fd(rb), size) }) else { return u64::MAX };
+    let Ok(buf) = ring_reserve(map_fd(rb), size) else { return u64::MAX };
     unsafe {
         if size != 0 {
             copy(data as Key, buf, size as usize);
@@ -714,7 +714,7 @@ vm_helper!(pub(crate) ringbuf_output(rb, data, size, flags, _) => {
     0
 });
 vm_helper!(pub(crate) ringbuf_reserve(rb, size, _, _, _) =>
-    unsafe { ring_reserve(map_fd(rb), size) }.unwrap_or(null_mut()) as u64);
+    ring_reserve(map_fd(rb), size).unwrap_or(null_mut()) as u64);
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
 unsafe fn commit(data: u64, discard: i32) -> u64 {

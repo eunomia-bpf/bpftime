@@ -190,12 +190,12 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     }
     ACTIVE.store(pid, Release);
     if failed == 0 {
-        unsafe { log_emit(2, b"Attach successfully") };
+        log_emit(2, b"Attach successfully");
     } else {
         let mut digits = NumBuffer::new();
         let n = failed.format_into(&mut digits);
         let parts = ["Attach finished with ", n, " handler(s) not instantiated"];
-        unsafe { log_emit(3, message(&mut [0; 80], parts)) };
+        log_emit(3, message(&mut [0; 80], parts));
     }
     // A shared PID slot can survive execve or PID reuse.
     if !PUBLISHED.swap(true, AcqRel) {

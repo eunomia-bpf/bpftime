@@ -245,7 +245,7 @@ fn missing_storage_fails_before_access() {
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
         assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
-        assert!(stack_map(-1).is_none());
+        assert!(map_slab(-1).and_then(Slab::trace).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
             sys::EINVAL
         } else {

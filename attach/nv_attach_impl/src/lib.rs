@@ -76,9 +76,8 @@ static HOOKS: DeviceHooks = DeviceHooks {
 use bpftime_attach_common::{Addr, Str};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
-#[allow(unsafe_code)]
 fn log(level: i32, s: &str) {
-    unsafe { bpftime_runtime::log_emit(level, s.as_bytes()) }
+    bpftime_runtime::log_emit(level, s.as_bytes())
 }
 
 #[cfg(all(test, native))]

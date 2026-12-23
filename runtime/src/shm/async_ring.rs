@@ -9,8 +9,6 @@ record! { AsyncFrame {
     ktime_ns: u64, attach_cookie: u64, func_ip: u64, ctx_buf: [u8; 320],
 } }
 use crate::shm::segment::{with_mapped, Header};
-#[cfg(test)]
-pub(crate) use crate::sys::shm::release_vcpu;
 use crate::sys::shm::with_ring;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};

@@ -167,7 +167,7 @@ fn plain_dup_survives_continuous_replacement() {
 
 fn publish_program(prog: i32) {
     let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-    let p = unsafe { iter_prepare(prog, c"race", code.as_flattened()) }.unwrap();
+    let p = iter_prepare(prog, c"race", code.as_flattened()).unwrap();
     Lease::new(p).unwrap().publish(prog, PROGRAM);
 }
 
@@ -311,7 +311,7 @@ fn replacement_does_not_forward_a_stale_source() {
     let files = [(); 4].map(|_| File::open("/dev/null").unwrap());
     let [plain, src, dst, other] = files.each_ref().map(AsRawFd::as_raw_fd);
     let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-    let prog = unsafe { iter_prepare(src, c"race", code.as_flattened()) }.unwrap();
+    let prog = iter_prepare(src, c"race", code.as_flattened()).unwrap();
     Lease::new(prog).unwrap().publish(src, 1);
     let copy = || unsafe { dup2(src, dst) };
     // The plain copy wins over a link, then its source changes before comparison.
@@ -363,7 +363,7 @@ fn replacement_stops_on_mismatch_when_both_descriptors_change() {
         let files = [(); 3].map(|_| File::open("/dev/null").unwrap());
         let [link, src, dst] = files.each_ref().map(AsRawFd::as_raw_fd);
         let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-        let prog = unsafe { iter_prepare(link, c"race", code.as_flattened()) }.unwrap();
+        let prog = iter_prepare(link, c"race", code.as_flattened()).unwrap();
         Lease::new(prog).unwrap().publish(link, 1);
         let race = || {
             let install = |to| unsafe { dup2(link, to) };
@@ -389,7 +389,7 @@ fn replacement_revalidates_a_changed_source() {
     let files = [(); 4].map(|_| File::open("/dev/null").unwrap());
     let [first, second, src, dst] = files.each_ref().map(AsRawFd::as_raw_fd);
     let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
-    let prog = unsafe { iter_prepare(first, c"race", code.as_flattened()) }.unwrap();
+    let prog = iter_prepare(first, c"race", code.as_flattened()).unwrap();
     Lease::new(prog).unwrap().publish(first, 1);
     Lease::get(first).unwrap().0.publish(second, 2);
     let install = |fd, to| {

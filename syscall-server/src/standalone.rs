@@ -63,13 +63,11 @@ fn posix(rc: i32) -> i32 {
 #[allow(unsafe_code)]
 extern "C" fn bpftime_epoll_create() -> i32 {
     // The allocator must see the local epoll slots before choosing a descriptor.
-    let fd = unsafe {
-        bpftime_epoll_hook(Some(local_epoll::is_epoll));
-        bpftime_reserve_fd()
-    };
+    bpftime_epoll_hook(Some(local_epoll::is_epoll));
+    let fd = bpftime_reserve_fd();
     return_if!(fd < 0, posix(if fd == -ENOSPC { fd } else { -EINVAL }));
     if local_epoll::create(fd) < 0 {
-        unsafe { bpftime_release_fd(fd) };
+        bpftime_release_fd(fd);
         return posix(-ENOSPC);
     }
     fd

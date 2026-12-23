@@ -45,11 +45,9 @@ impl Reservation {
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {
-    unsafe {
-        let data = NonNull::new(ring_reserve(FD, len as u64).unwrap_or(null_mut()))
-            .unwrap_or_else(|| panic!("failed to reserve {len} bytes"));
-        Reservation::new(data, len)
-    }
+    let data = NonNull::new(ring_reserve(FD, len as u64).unwrap_or(null_mut()))
+        .unwrap_or_else(|| panic!("failed to reserve {len} bytes"));
+    unsafe { Reservation::new(data, len) }
 }
 pub(super) fn poll() -> Vec<Vec<u8>> {
     extern "C" fn collect(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32 {
@@ -64,7 +62,7 @@ pub(super) fn poll() -> Vec<Vec<u8>> {
     assert_eq!(n, records.len() as i32);
     records
 }
-fixture!(in_shm, last_header_wrap_discard_and_busy_order, || unsafe {
+fixture!(in_shm, last_header_wrap_discard_and_busy_order, || {
     ring();
     for size in [1 << 30, 1 << 31] {
         assert_eq!(ring_reserve(FD, size), Err(-E2BIG));
@@ -100,7 +98,7 @@ fn produce(id: u64, n: u64) {
         let size = [16, 24, 48, 100, 200][((id + seq) % 5) as usize];
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
-            match unsafe { ring_reserve(FD, size) } {
+            match ring_reserve(FD, size) {
                 Ok(p) => {
                     let data = NonNull::new(p).unwrap_or_else(|| panic!("null reservation"));
                     submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);

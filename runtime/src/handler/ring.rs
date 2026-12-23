@@ -101,7 +101,7 @@ impl Claims {
         (!ready() && head.load(Acquire) == pos).then_some((end, Some(claim)))
     }
 }
-pub unsafe fn ring_reserve(fd: i32, size: u64) -> Result<Data, i64> {
+pub fn ring_reserve(fd: i32, size: u64) -> Result<Data, i64> {
     let r = ring_view(fd);
     let size = size as usize;
     let (ring, slot, claim) = unsafe { r.claim(size) }?;

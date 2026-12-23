@@ -381,7 +381,7 @@ impl View<'_, Header> {
         0
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn entry_count(base: Data) -> u64 {
     unsafe { Header::at(base) }.map_or(0, |h| h.n_entries.load(Relaxed))

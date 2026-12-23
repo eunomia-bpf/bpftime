@@ -62,7 +62,7 @@ struct Link<'a> {
 fn valid(bindings: &[(i32, u64); 3]) -> bool {
     bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
-pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
+pub(crate) extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
     // The active callback owns both the override and its data.
     unsafe {
         let state = bpftime_callback_state();
@@ -454,7 +454,7 @@ enum Code<'a> {
 }
 // Compile the iterator's validated private copy before publishing the descriptor.
 #[cfg(target_os = "linux")]
-pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
+pub fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
     load(None, fd, Code::Iterator(name, code))
 }
 fn load(c: Option<&Context>, fd: i32, code: Code<'_>) -> Result<Program, i32> {
@@ -710,7 +710,7 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
         write!(text, "{sep}{i} ({rc})")
     });
     let n = logger::MAX - text.0.len();
-    unsafe { log_emit(3, bytes.get(..n).unwrap_or_default()) };
+    log_emit(3, bytes.get(..n).unwrap_or_default());
     failures
 }
 pub unsafe fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {

@@ -10,6 +10,7 @@ use crate::{
     sys::{self, fail, task::scratch, EINVAL, EOPNOTSUPP},
     *,
 };
+use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering::*, *};
 use segment::Header;
 #[derive(Clone, Copy, Default)]
@@ -36,11 +37,15 @@ pub struct DeviceHooks {
     pub release: unsafe fn(crate::Ptr),
 }
 
-// Registration copies the callbacks before use. Never retain a caller's table.
-static mut OPS: [Option<MapOps>; MAP_TYPE_MAX as usize] = [None; MAP_TYPE_MAX as usize];
+struct MapSlot(UnsafeCell<Option<MapOps>>);
+// SAFETY: registration excludes readers and writers of that slot. Dispatch copies it.
+unsafe impl Sync for MapSlot {}
+static OPS: [MapSlot; MAP_TYPE_MAX as usize] =
+    [const { MapSlot(UnsafeCell::new(None)) }; MAP_TYPE_MAX as usize];
+/// Register exclusively before dispatch and keep callbacks valid through the last use.
 pub unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
-    return_if!(!(0..MAP_TYPE_MAX).contains(&ty), -1);
-    unsafe { OPS[ty as usize] = Some(ops) };
+    let slot = some_or_return!(OPS.get(ty as usize), -1);
+    unsafe { slot.0.get().write(Some(ops)) };
     0
 }
 #[repr(C)]
@@ -86,13 +91,11 @@ impl Slab {
 fn ops(p: &MapPlan) -> Option<MapOps> {
     return_if!(p.backend == DEVICE_MAP, device().map(|d| d.maps));
     return_if!(p.backend != EXTENSION, None);
-    return_if!(!(0..MAP_TYPE_MAX).contains(&p.ty), None);
-    // SAFETY: registration excludes dispatch. Copy only a checked slot.
-    unsafe { OPS[p.ty as usize] }
+    unsafe { OPS.get(p.ty as usize)?.0.get().read() }
 }
 pub(super) fn create(header: &Header, h: &mut Handler, fd: i32, alias: bool) -> Result<(), i32> {
     if alias {
-        let old = unsafe { get(h.id, 1) }.ok_or(-sys::EBADF)?;
+        let old = unsafe { live_slot(h.id, 1).ok_or(-sys::EBADF)?.as_ref() };
         let slab = unsafe { old.slab() }.ok_or(-sys::EBADF)?;
         (h.attr, h.name, h.ty) = (old.attr, old.name, old.ty);
         // A descriptor move must retain the original GPU allocation and IPC
@@ -224,11 +227,12 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
         assert_eq!(releases, expected);
     }
 }
-pub(crate) unsafe fn map_slab(fd: i32) -> Option<&'static Slab> {
-    unsafe { get(fd, 1)?.slab() }
+/// Keep the slab and its mapping live for the entire borrow.
+pub(crate) unsafe fn map_slab<'a>(fd: i32) -> Option<&'a Slab> {
+    unsafe { live_slot(fd, 1)?.as_ref().slab() }
 }
 // Project metadata while the descriptor is live. No borrow of the slab escapes.
-fn slab_fields<T: Default>(fd: i32, f: impl FnOnce(&Slab) -> T) -> T {
+pub(crate) fn slab_fields<T: Default>(fd: i32, f: impl FnOnce(&Slab) -> T) -> T {
     unsafe { map_slab(fd) }.map(f).unwrap_or_default()
 }
 impl Slab {
@@ -237,7 +241,7 @@ impl Slab {
         let start = self.base().wrapping_add(size_of::<Self>());
         unsafe { core::slice::from_raw_parts(start.cast(), self.locks) }
     }
-    fn trace(&self) -> Option<StackTraceMap<'_>> {
+    pub(crate) fn trace(&self) -> Option<StackTraceMap<'_>> {
         return_if!(self.plan.ty != STACK_TRACE, None);
         // The slab bounds cover every row, including its state word.
         let rows = unsafe { core::slice::from_raw_parts(self.data().cast(), self.plan.bytes / 8) };
@@ -317,9 +321,6 @@ impl StackTraceMap<'_> {
         let start = key as usize * stride;
         self.1.get(start..start + stride)?.split_first()
     }
-}
-pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
-    unsafe { map_slab(fd) }?.trace()
 }
 pub fn ring_view(fd: i32) -> RingView {
     slab_fields(fd, |m| {
