@@ -14,23 +14,12 @@ pub(super) fn poll(only_async: bool) {
     use bpftime_perf_event::{
         bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll, Sampler,
     };
-    struct Sampling(*mut Sampler, Ptr);
-    impl Drop for Sampling {
-        fn drop(&mut self) {
-            // Release even a partially constructed pair, sampler first.
-            unsafe {
-                bpftime_perf_event_drop(self.0);
-                bpftime_ctx_destroy(self.1);
-            }
-        }
-    }
     const BUSY: *mut Sampler = MAP_FAILED.cast();
     static SAMPLER: AtomicPtr<Sampler> = AtomicPtr::new(null_mut());
-    static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     extern "C" fn finish() {
         let sampler = SAMPLER.swap(BUSY, AcqRel);
         if sampler != BUSY && !sampler.is_null() {
-            drop(Sampling(sampler, CTX.load(Acquire)));
+            unsafe { bpftime_perf_event_drop(sampler) };
         }
     }
 
@@ -40,20 +29,16 @@ pub(super) fn poll(only_async: bool) {
     if sampler.is_null() {
         let claim = SAMPLER.compare_exchange(null_mut(), BUSY, AcqRel, Acquire);
         return_if!(claim.is_err());
-        let ctx = bpftime_attach_ctx_create();
         sampler = bpftime_perf_event_new();
-        let pair = Sampling(sampler, ctx);
-        if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
-            drop(pair);
+        if sampler.is_null() || atexit(finish) != 0 {
+            unsafe { bpftime_perf_event_drop(sampler) };
             SAMPLER.store(null_mut(), Release);
             return;
         }
-        core::mem::forget(pair); // finish now owns both handles.
-        CTX.store(ctx, Release);
         SAMPLER.store(sampler, Release);
     }
     if sampler != BUSY {
-        unsafe { bpftime_perf_event_poll(sampler, CTX.load(Acquire).cast(), only_async) };
+        unsafe { bpftime_perf_event_poll(sampler, only_async) };
     }
 }
 

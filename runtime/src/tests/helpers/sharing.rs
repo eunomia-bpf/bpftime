@@ -291,33 +291,30 @@ fixture!(
 fixture!(isolated, destroy_excludes_attached_program, || unsafe {
     unsafe extern "C" fn destroy(_: Ptr) {
         // The last reader check has already run when the backend is released.
-        thread::spawn(|| {
-            let mut frame = None;
-            assert!(attached_program(-1, &mut frame).1.is_none());
-        })
-        .join()
-        .unwrap();
+        thread::spawn(|| current(|ctx| assert!(ctx.is_none())))
+            .join()
+            .unwrap();
     }
     let ctx = bpftime_attach_ctx_create().cast::<Context>();
     (*ctx).len = 1;
     (*ctx).backends[0].ops.destroy = Some(destroy);
-    // Pause at the handoff, before the context has any reader leases.
-    ADMISSION.fetch_add(1, Acquire);
+    // Pause before loading the published context.
+    READERS.pin();
     let loaded = GLOBAL.load(Acquire);
     let rc = thread::spawn(|| bpftime_attach_ctx_destroy(GLOBAL.load(Acquire).cast()))
         .join()
         .unwrap();
     assert_eq!(rc, -EBUSY as i32);
     assert_eq!(GLOBAL.load(Acquire), loaded);
-    ADMISSION.fetch_sub(1, Release);
+    READERS.0.fetch_sub(1, Release);
 
-    let mut frame = None;
-    let lease = attached_program(-1, &mut frame).1.unwrap();
-    thread::spawn(|| bpftime_ctx_destroy(GLOBAL.load(Acquire).cast()))
-        .join()
-        .unwrap();
-    assert_eq!(GLOBAL.load(Acquire), ctx);
-    drop(lease);
+    current(|live| {
+        assert!(live.is_some());
+        thread::spawn(|| bpftime_ctx_destroy(GLOBAL.load(Acquire).cast()))
+            .join()
+            .unwrap();
+        assert_eq!(GLOBAL.load(Acquire), ctx);
+    });
     bpftime_ctx_destroy(ctx.cast());
     assert!(GLOBAL.load(Acquire).is_null());
 });

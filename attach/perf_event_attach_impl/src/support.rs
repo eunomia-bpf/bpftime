@@ -99,7 +99,7 @@ impl Collector {
         unsafe { &*self.sampler }
     }
     pub fn poll(&self, only_async: bool) -> usize {
-        unsafe { bpftime_perf_event_poll(self.sampler, self.ctx.cast(), only_async) }
+        unsafe { bpftime_perf_event_poll(self.sampler, only_async) }
     }
     pub fn program(&self, fd: i32) -> *mut ProgState {
         let prog = unsafe { bpftime_program(self.ctx, fd) };

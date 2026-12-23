@@ -84,9 +84,6 @@ export!(unsafe fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => u
 export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => unsafe { ctx_run(ctx, 4, -1) });
 export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => unsafe { ctx_run(ctx, 5, -1) });
 export!(unsafe fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => {
-    return_if!(ctx.is_null(), 0);
-    let rc = unsafe { bpftime_attach_ctx_destroy_all(ctx) };
-    return_if!(rc < 0, rc);
     unsafe { close_context(ctx) }
 });
 export!(unsafe fn bpftime_ctx_destroy(ctx: Ptr) => { unsafe { close_context(ctx) }; });

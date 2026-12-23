@@ -42,11 +42,15 @@ const ARGS: [usize; 3] = [0, 1, 0];
 struct Capture {
     hits: usize,
     regs: [u64; 3],
+    stack: bool,
 }
 
 unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
     return_if!(p.is_null() || regs.is_null(), -22);
     let c = unsafe { &mut *p.cast::<Capture>() };
+    let tls = unsafe { &*bpftime_callback_state() };
+    assert_ne!(tls.ip, 0);
+    c.stack = !tls.cpu_context.is_null();
     c.hits += 1;
     c.regs = ARGS.map(|i| unsafe { *regs.cast::<u64>().add(i) });
     0
@@ -77,6 +81,7 @@ unsafe fn observe() {
         assert_eq!(call(2333, 6666), 11332);
         assert_eq!((a.hits, b.hits), (2, 1));
         for c in [&a, &b] {
+            assert_eq!(c.stack, kind == 6);
             if kind == 6 {
                 assert_eq!(c.regs[..2], [2333, 6666]);
             } else {
@@ -192,6 +197,18 @@ unsafe fn overrides() {
         assert_eq!(unsafe { set(3) } as i64, -22);
         result
     };
+    unsafe extern "C" fn replacement(p: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
+        unsafe {
+            assert_eq!((*bpftime_callback_state()).ip, 0);
+            *out = 42;
+        }
+        -i32::from(p.is_null())
+    }
+    for (p, result) in [(null_mut(), 4), (TARGET, 42)] {
+        let id = unsafe { m.attach(TARGET, 1009, replacement, p) }.unwrap();
+        assert_eq!(call(1, 2), result);
+        m.detach(id).unwrap();
+    }
     let mut callbacks = (set, replace);
     let data = (&raw mut callbacks).cast();
     for by_id in [false, true] {

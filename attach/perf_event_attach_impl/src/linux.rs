@@ -43,7 +43,7 @@ fn comm_ptr(name: &Comm) -> Name {
     }
 }
 #[allow(unsafe_code)]
-unsafe fn drain_async(ctx: Ptr) -> usize {
+unsafe fn drain_async() -> usize {
     let raw_ring = bpftime_async_ring();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let tls = helper_tls();
@@ -91,7 +91,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                     func_ip: s.func_ip,
                 };
                 let fd = s.target_prog_fd;
-                unsafe { exec_sample(ctx.cast(), fd, s.target_ticket, &sample, &mut data[..n]) };
+                unsafe { exec_sample(fd, s.target_ticket, &sample, &mut data[..n]) };
                 unsafe { depth.write(prev) };
                 restore_vcpu(saved);
             }
@@ -179,6 +179,7 @@ pub fn bpftime_perf_event_new() -> *mut Sampler {
 #[allow(unsafe_code)]
 pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
     if !s.is_null() {
+        release_samples();
         unsafe { s.drop_in_place() };
         unsafe { unmap(s, size_of::<Sampler>()) };
     }
@@ -200,12 +201,12 @@ impl Sampler {
     }
 }
 /// # Safety
-/// Keep the sampler and the attachment context live during dispatch.
+/// Keep the sampler and the runtime session live during dispatch.
 #[allow(unsafe_code)]
-pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
+pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, only_async: bool) -> usize {
     let s = some_or_return!(unsafe { s.as_ref() }, 0);
     s.with(|v| {
-        let count = unsafe { drain_async(ctx) };
+        let count = unsafe { drain_async() };
         return_if!(only_async, count);
         let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {
             let Task { pid, tid, spec, .. } = task;
@@ -224,7 +225,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
                 ktime_ns: time,
                 ..PerfSample::default()
             };
-            unsafe { exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data) };
+            unsafe { exec_sample(spec.prog, 0, &sample, &mut data) };
         };
         v.drain(emit);
         let now = clock(1);
@@ -251,7 +252,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
         }
         if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
             v.reconciled = now;
-            unsafe { ctx_run(ctx.cast(), 2, -1) };
+            refresh_samples();
             v.reconcile(now);
         }
         v.drain(emit);

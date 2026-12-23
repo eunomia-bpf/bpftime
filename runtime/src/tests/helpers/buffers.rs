@@ -108,7 +108,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     let mut frames = std::vec![a, b, c];
     ctx.backends[0].ops.stack = Some(walk);
     ctx.backends[0].object = (&raw mut frames).cast();
-    assert_eq!(ctx.registry.publish(&[6], 0), 0);
+    ctx.len = 1;
     GLOBAL.store(&raw mut ctx, Release);
     const USER: u64 = 256;
     let stack = |dst, size, flags| bpftime_get_stack(0, dst, size, USER | flags, 0);

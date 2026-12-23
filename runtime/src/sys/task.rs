@@ -35,6 +35,7 @@ pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
 // C layout in attach_callback.h. Pointers are owned by the active callback.
 #[repr(C)]
+#[derive(Default)]
 pub struct Override {
     pub set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
     pub data: *mut core::ffi::c_void,
