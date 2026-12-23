@@ -146,6 +146,41 @@ fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+fn wait_for_churn_worker(target: &mut process::Child) {
+    // Match nanosleep and clock_nanosleep in frida::wait_thread.
+    let calls = match (env::consts::OS, env::consts::ARCH) {
+        ("linux", "x86_64") => ["35", "230"],
+        ("linux", "aarch64" | "riscv64") => ["101", "115"],
+        _ => {
+            sleep(Duration::from_millis(200));
+            return;
+        }
+    };
+    let pid = target.id().to_string();
+    let start = Instant::now();
+    let reason = loop {
+        if let Ok(Some(status)) = target.try_wait() {
+            panic!("churn target {pid} exited before worker entered sleep ({status})");
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            break "worker did not enter sleep within 5s".to_string();
+        }
+        let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+            Ok(tasks) => tasks,
+            Err(err) => break format!("failed to read task directory: {err}"),
+        };
+        let workers = tasks.flatten().filter(|t| t.file_name() != pid.as_str());
+        let mut lines = workers.filter_map(|t| fs::read_to_string(t.path().join("syscall")).ok());
+        if lines.any(|s| calls.contains(&s.split_whitespace().next().unwrap_or(""))) {
+            return;
+        }
+        sleep(Duration::from_millis(10));
+    };
+    let _ = target.kill();
+    let status = target.wait().expect("failed to reap churn target");
+    panic!("churn target {pid}: {reason} ({status})");
+}
+
 fn attach(cli: &Path, server: &Path, library: &Path) {
     let run = Run::new("attach");
     let log = run.root.join("out");
@@ -170,7 +205,7 @@ fn attach(cli: &Path, server: &Path, library: &Path) {
         .arg("churn")
         .spawn()
         .unwrap();
-    sleep(Duration::from_millis(200));
+    wait_for_churn_worker(&mut target);
     let mut cmd = command(launcher);
     cmd.arg("-i")
         .arg(&run.root)
