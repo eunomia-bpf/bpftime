@@ -42,6 +42,7 @@ benchmark:
 
 PROFILE ?= debug
 inline-hook: target = $(or $(CARGO_BUILD_TARGET),$(shell rustc --print host-tuple))
+inline-hook: profile_dir = $(OUT)/inline-hook/$(addsuffix /,$(CARGO_BUILD_TARGET))$(PROFILE)
 inline-hook: unwind = $(if $(findstring -linux-gnu,$(target)),\
 	-l static:-bundle$(comma)+whole-archive=gcc_eh -l static:-bundle=gcc \
 	$(if $(filter aarch64-%,$(target)),-C link-arg=-Wl$(comma)--undefined=__clear_cache))
@@ -53,4 +54,5 @@ endif
 	+cargo rustc $(if $(filter release,$(PROFILE)),--release) --locked --offline \
 		--manifest-path attach/inline_hook_attach_impl/Cargo.toml --target-dir $(OUT)/inline-hook \
 		--example bpftime_agent --features bpftime_inline_hook -- $(unwind) -C link-arg=-Wl,--as-needed,-Bsymbolic,-z,defs
-	ln -sf examples/libbpftime_agent.so $(OUT)/inline-hook/$(PROFILE)/libbpftime-agent.so
+	test -f $(profile_dir)/examples/libbpftime_agent.so
+	ln -sf examples/libbpftime_agent.so $(profile_dir)/libbpftime-agent.so
