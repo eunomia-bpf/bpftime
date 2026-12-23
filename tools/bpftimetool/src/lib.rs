@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[cfg(feature = "verifier")]
-use bpftime_verifier as _;
 macro_rules! ensure {
     ($ok:expr, $($message:tt)+) => {
         if !$ok { return Err(format!($($message)+).into()); }
@@ -220,11 +218,6 @@ mod executable {
 
 #[cfg(feature = "verifier")]
 fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Result<()> {
-    type Snapshot = std::ptr::NonNull<std::ffi::c_void>;
-    extern "C" {
-        fn bpftime_snapshot_maps(rows: *const [u32; 5], n: usize) -> Option<Snapshot>;
-        fn bpftime_finish_maps(p: Snapshot, commit: bool) -> bool;
-    }
     let mut rows = Vec::new();
     for (&fd, d) in plan {
         if let Map(_, a) = d {
@@ -234,14 +227,71 @@ fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Res
     if rows.is_empty() {
         return publish();
     }
-    let oom = || io::Error::from_raw_os_error(12);
-    // finish consumes the snapshot on either outcome.
-    unsafe {
-        let maps = bpftime_snapshot_maps(rows.as_ptr(), rows.len()).ok_or_else(oom)?;
-        let result = publish();
-        if !bpftime_finish_maps(maps, result.is_ok()) {
-            return Err(oom().into());
-        }
-        result
+    let maps =
+        bpftime_verifier::snapshot_maps(&rows).map_err(|_| io::Error::from_raw_os_error(12))?;
+    publish()?;
+    bpftime_verifier::set_maps(maps);
+    Ok(())
+}
+
+#[cfg(feature = "verifier")]
+#[test]
+fn array_transactions() -> Result<()> {
+    use bpftime_verifier::{maps, MapDescriptor};
+    use std::{env, fs, process};
+    // Keep the registry and its environment private to this test.
+    let name = format!("bpftime-json-{}", process::id());
+    if env::var("BPFTIME_TEST_CHILD").as_deref() != Ok("array_transactions") {
+        let status = process::Command::new(env::current_exe()?)
+            .args(["--exact", "array_transactions"])
+            .env("BPFTIME_TEST_CHILD", "array_transactions")
+            .env("BPFTIME_GLOBAL_SHM_NAME", name)
+            .env("BPFTIME_SHM_MEMORY_MB", "4")
+            .env("BPFTIME_MAX_FD_COUNT", "128")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
     }
+    struct Session;
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                bpftime_destroy_global_shm();
+                bpftime_remove_global_shm();
+            }
+        }
+    }
+    unsafe { bpftime_initialize_global_shm(4) };
+    assert!(bpftime_global_shm_is_initialized());
+    let _session = Session;
+    let array = r#"{"type":"bpf_map_handler","name":"ordinary-array","attr":{"map_type":2,"key_size":4,"value_size":8,"max_entries":2}}"#;
+    shm_json::load(8, OsStr::new(array))?;
+    let original = MapDescriptor::from([8, 2, 4, 8, 2]);
+    assert_eq!(maps(), [original]);
+
+    // Exhaust the segment on the second map, then retry the same fds.
+    let dir = env::temp_dir().join(name);
+    fs::create_dir(&dir)?;
+    let path = dir.join("input.json");
+    let batch = |last: &str| format!(r#"{{"40":{array},"41":{last}}}"#);
+    fs::write(
+        &path,
+        batch(&array.replace("entries\":2", "entries\":524289")),
+    )?;
+    assert!(shm_json::read(&path).is_err());
+    assert_eq!(maps(), [original]);
+    assert!(!has_handler(40, 0) && !has_handler(41, 0));
+    fs::write(&path, batch(array))?;
+    shm_json::read(&path)?;
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    assert_eq!(
+        maps(),
+        [
+            original,
+            MapDescriptor { fd: 40, ..original },
+            MapDescriptor { fd: 41, ..original }
+        ]
+    );
+    Ok(())
 }

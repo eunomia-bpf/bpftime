@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{
-    free, message, patch::*, with_error, Backend, Diagnostic, Error, ErrorOut, Jit, Ptr, Slot, Vm,
+    free, message, patch::*, with_error, Backend, Diagnostic, ErrorOut, Jit, Ptr, Slot, Vm,
 };
 use core::ffi::{c_char, CStr};
 use core::fmt::NumBuffer;
@@ -102,29 +102,26 @@ impl Vm {
         let ptr = NonNull::from(words).cast();
         unsafe { with_error(error, |e| ubpf_load(self.raw, ptr, len, e)) }
     }
-}
 
-pub unsafe fn ebpf_compile(vm: *mut Vm, error: Error) -> Jit {
-    let error = error.as_mut();
-    let Some(vm) = vm.as_mut() else {
-        message(error, c"VM instance is null");
-        return None;
-    };
-    with_error(error, |error| {
-        let mut size = 64 * 1024;
-        loop {
-            ubpf_set_jit_code_size(vm.raw, size);
-            let jit = ubpf_compile(vm.raw, error);
-            if jit.is_some() || size >= 4 * 1024 * 1024 {
-                return jit;
-            }
-            let reason = (*error)?;
-            if CStr::from_ptr(reason.as_ptr()) != c"Target buffer too small" {
-                return None;
-            }
-            *error = None;
-            free(reason.as_ptr().cast());
-            size *= 2;
+    pub fn compile(&mut self) -> Jit {
+        unsafe {
+            with_error(None, |error| {
+                let mut size = 64 * 1024;
+                loop {
+                    ubpf_set_jit_code_size(self.raw, size);
+                    let jit = ubpf_compile(self.raw, error);
+                    if jit.is_some() || size >= 4 * 1024 * 1024 {
+                        return jit;
+                    }
+                    let reason = (*error)?;
+                    if CStr::from_ptr(reason.as_ptr()) != c"Target buffer too small" {
+                        return None;
+                    }
+                    *error = None;
+                    free(reason.as_ptr().cast());
+                    size *= 2;
+                }
+            })
         }
-    })
+    }
 }

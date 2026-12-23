@@ -110,30 +110,32 @@ fn relocate(
     })
 }
 
-pub unsafe fn ebpf_load_aot_object(vm: *mut Vm, src: *const u8, len: usize) -> Jit {
-    let vm = vm.as_mut()?;
-    // Invalidate the entry on failure, but keep the old mapping alive through the copy.
-    let _previous = vm.image.take();
-    if src.is_null() || len < 64 {
-        return None;
+impl Vm {
+    /// The input may be shared. It must remain readable through the private copy.
+    pub unsafe fn load_aot_object(&mut self, src: *const u8, len: usize) -> Jit {
+        // Invalidate the entry on failure, but keep the old mapping alive through the copy.
+        let _previous = self.image.take();
+        if src.is_null() || len < 64 {
+            return None;
+        }
+        // Never re-read shared bytes after checking their structure.
+        let copy = Image::writable(len)?;
+        ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len);
+        let obj = Object::parse(copy.0.as_ref())?;
+        let (next, size) = layout(&obj)?;
+        let mut image = Image::writable(size)?;
+        let offset = relocate(&obj, &self.helpers, image.0.as_mut(), next, &mut image.1)?;
+        let start = image.0.cast::<u8>();
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        __clear_cache(start, start.add(size));
+        // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
+        if mprotect(start, size, 5) != 0 {
+            return None;
+        }
+        let entry = core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset));
+        self.image = Some((image, entry));
+        Some(entry)
     }
-    // Never re-read shared bytes after checking their structure.
-    let copy = Image::writable(len)?;
-    ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len);
-    let obj = Object::parse(copy.0.as_ref())?;
-    let (next, size) = layout(&obj)?;
-    let mut image = Image::writable(size)?;
-    let offset = relocate(&obj, &vm.helpers, image.0.as_mut(), next, &mut image.1)?;
-    let start = image.0.cast::<u8>();
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    __clear_cache(start, start.add(size));
-    // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
-    if mprotect(start, size, 5) != 0 {
-        return None;
-    }
-    let entry = core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset));
-    vm.image = Some((image, entry));
-    Some(entry)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -178,13 +180,10 @@ fn load_text_and_large_text() {
     }
     let run = |bytes: &[u8]| {
         super::with_vm(|vm| unsafe {
-            assert_eq!(
-                super::ebpf_register(vm, 14, c"helper".as_ptr(), helper as Ptr),
-                0
-            );
-            let entry = ebpf_load_aot_object(vm, bytes.as_ptr(), bytes.len());
+            assert_eq!(vm.register(14, c"helper", helper as Ptr), 0);
+            let entry = vm.load_aot_object(bytes.as_ptr(), bytes.len());
             assert_eq!(entry.map(|f| f(ptr::null_mut(), 41)), Some(42));
-            assert!(ebpf_load_aot_object(vm, bytes.as_ptr(), 1).is_none());
+            assert!(vm.load_aot_object(bytes.as_ptr(), 1).is_none());
             assert!(vm.image.is_none());
         });
     };

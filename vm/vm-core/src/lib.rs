@@ -11,7 +11,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
-use core::ptr::{null, null_mut, NonNull};
+use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(feature = "std", panic = "unwind"))]
@@ -29,15 +29,12 @@ mod aot;
 pub mod elf;
 mod patch;
 mod ubpf;
-pub use aot::ebpf_load_aot_object;
 pub use patch::{insn, Insn};
-pub use ubpf::ebpf_compile;
 use ubpf::*;
 
 type Backend = NonNull<c_void>;
 type Ptr = *mut c_void;
 type Diagnostic = Option<NonNull<c_char>>;
-type Error = *mut MaybeUninit<Diagnostic>;
 // A C caller need not initialize the diagnostic slot before passing it in.
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
 type Jit = Option<aot::Entry>;
@@ -116,7 +113,9 @@ unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut Diagnostic) -> T) 
     let result = call(&mut err);
     if let Some(reason) = err {
         match out {
-            Some(out) => *out = MaybeUninit::new(err),
+            Some(out) => {
+                out.write(err);
+            }
             None => free(reason.as_ptr().cast()),
         }
     }
@@ -125,7 +124,7 @@ unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut Diagnostic) -> T) 
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
-    if name.is_null() || CStr::from_ptr(name) != c"ubpf" {
+    if name.is_null() || CStr::from_ptr(name) != Vm::NAME {
         return null_mut();
     }
     let Some(slot) = Slot::claim(&VMS) else {
@@ -145,10 +144,6 @@ pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
     })
 }
 
-pub fn ebpf_get_vm_name(vm: Option<&Vm>) -> *const c_char {
-    vm.map_or(null(), |_| c"ubpf".as_ptr())
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
     let Some(v) = vm.as_mut() else { return };
@@ -157,27 +152,8 @@ pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
     v.slot.release();
 }
 
-pub unsafe fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr) -> i32 {
-    let (Some(v), Some(name)) = (vm.as_mut(), NonNull::new(name.cast_mut())) else {
-        return -1;
-    };
-    let Some((slot, target)) = v.helpers.register(id) else {
-        return -1;
-    };
-    let rc = ubpf_register(v.raw, slot, name, func);
-    if rc != 0 {
-        return rc;
-    }
-    *target = func as usize;
-    if CStr::from_ptr(name.as_ptr()) == c"bpf_tail_call" {
-        return ubpf_set_unwind_function_index(v.raw, slot);
-    }
-    0
-}
-
 #[no_mangle]
-pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: Error) -> i32 {
-    let error = error.as_mut();
+pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: ErrorOut) -> i32 {
     let (rc, reason) = match (vm.as_mut(), instruction_count(len)) {
         (None, _) => (-1, c"VM instance is null"),
         _ if code.is_null() => (-1, c"Null bytecode"),
@@ -186,12 +162,6 @@ pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error
     };
     message(error, reason);
     rc
-}
-
-pub unsafe fn ebpf_unload_code(vm: *mut Vm) {
-    let Some(v) = vm.as_mut() else { return };
-    v.image = None;
-    ubpf_unload_code(v.raw);
 }
 
 #[no_mangle]
@@ -206,54 +176,74 @@ pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mu
     ubpf_exec(v.raw, mem, len, out)
 }
 
-#[forbid(unsafe_code)]
-pub fn ebpf_set_lddw_helpers(
-    vm: Option<&mut Vm>,
-    fd: Resolve,
-    idx: Resolve,
-    val: Option<extern "C" fn(u64) -> u64>,
-    var: Resolve,
-    code: Resolve,
-) {
-    let Some(v) = vm else { return };
-    v.helpers.lddw = Lddw {
-        fd,
-        idx,
-        val,
-        var,
-        code,
-    };
-}
+impl Vm {
+    pub const NAME: &'static CStr = c"ubpf";
 
-// Slots are never reused. Replacing a helper invalidates its old slot.
-#[forbid(unsafe_code)]
-pub fn ebpf_aot_signal_safe(
-    vm: Option<&Vm>,
-    check: extern "C" fn(u32, *const c_void) -> bool,
-) -> bool {
-    let Some(v) = vm else { return false };
-    let Some((image, _)) = &v.image else {
-        return false;
-    };
-    let mut used = image.1;
-    for (id, addr) in v.helpers.ids.iter().zip(&v.helpers.targets) {
-        if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
-            return false;
+    /// The backend retains the helper name and function until destruction.
+    pub unsafe fn register(&mut self, id: u32, name: &CStr, func: Ptr) -> i32 {
+        let Some((slot, target)) = self.helpers.register(id) else {
+            return -1;
+        };
+        let rc = ubpf_register(self.raw, slot, NonNull::from(name).cast(), func);
+        if rc != 0 {
+            return rc;
         }
-        used >>= 1;
+        *target = func as usize;
+        if name == c"bpf_tail_call" {
+            return ubpf_set_unwind_function_index(self.raw, slot);
+        }
+        0
     }
-    used == 0 // The map-value callback cannot run in a signal handler.
+
+    pub fn unload(&mut self) {
+        self.image = None;
+        unsafe { ubpf_unload_code(self.raw) }
+    }
+
+    pub fn set_data_bounds_check(&mut self, check: BoundsFn) -> i32 {
+        unsafe { ubpf_register_data_bounds_check(self.raw, null_mut(), check) }
+    }
+
+    #[forbid(unsafe_code)]
+    pub fn set_lddw_helpers(
+        &mut self,
+        fd: Resolve,
+        idx: Resolve,
+        val: Option<extern "C" fn(u64) -> u64>,
+        var: Resolve,
+        code: Resolve,
+    ) {
+        self.helpers.lddw = Lddw {
+            fd,
+            idx,
+            val,
+            var,
+            code,
+        };
+    }
+
+    // Slots are never reused. Replacing a helper invalidates its old slot.
+    #[forbid(unsafe_code)]
+    pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
+        let Some((image, _)) = &self.image else {
+            return false;
+        };
+        let mut used = image.1;
+        for (id, addr) in self.helpers.ids.iter().zip(&self.helpers.targets) {
+            if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
+                return false;
+            }
+            used >>= 1;
+        }
+        used == 0 // The map-value callback cannot run in a signal handler.
+    }
 }
 
 type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
 
 #[no_mangle]
-pub unsafe extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) -> bool {
-    vm.is_some_and(|v| ubpf_toggle_bounds_check(v.raw, enable))
-}
-pub unsafe fn ebpf_register_data_bounds_check(vm: *mut Vm, check: BoundsFn, ctx: Ptr) -> i32 {
-    vm.as_mut()
-        .map_or(-1, |v| ubpf_register_data_bounds_check(v.raw, ctx, check))
+pub extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) -> bool {
+    vm.is_some_and(|v| unsafe { ubpf_toggle_bounds_check(v.raw, enable) })
 }
 
 #[cfg(test)]
@@ -296,7 +286,7 @@ mod tests {
 
     fn check_jit(vm: &mut Vm, expected: u64) {
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            let result = unsafe { ebpf_compile(vm, null_mut()).map(|run| run(null_mut(), 0)) };
+            let result = unsafe { vm.compile().map(|run| run(null_mut(), 0)) };
             assert_eq!(result, Some(expected));
         }
     }
@@ -324,7 +314,7 @@ mod tests {
         with_vm(loaded);
         with_vm(|vm| {
             loaded(vm);
-            unsafe { ebpf_unload_code(vm) };
+            vm.unload();
             loaded(vm);
         });
         with_vm(|vm| {
@@ -363,7 +353,7 @@ mod tests {
     }
 
     fn register_helper(vm: &mut Vm, id: u32) {
-        let rc = unsafe { ebpf_register(vm, id, c"helper".as_ptr(), helper as Ptr) };
+        let rc = unsafe { vm.register(id, c"helper", helper as Ptr) };
         assert_eq!(rc, 0);
     }
 
@@ -400,7 +390,7 @@ mod tests {
         with_vm(|vm| {
             let code = [insn(0x85, 0, 0, 64), EXIT];
             assert!(vm.load(&code, Some(&mut first)) < 0);
-            assert!(unsafe { ebpf_load(vm, null(), 0, &mut second) } < 0);
+            assert!(unsafe { ebpf_load(vm, core::ptr::null(), 0, Some(&mut second)) } < 0);
             register_helper(vm, 64);
             assert_eq!(vm.load(&code, None), 0);
             assert_eq!(code[0], insn(0x85, 0, 0, 64));
