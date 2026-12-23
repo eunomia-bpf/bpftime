@@ -10,10 +10,8 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
         .collect()
 }
 
-fixture!(
-    shared,
-    close_during_refresh_detaches_both_links,
-    || unsafe {
+fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
+    shared(|| unsafe {
         extern "C" fn parse(_: Ptr, _: Name, _: *mut Ptr) -> i32 {
             0
         }
@@ -49,11 +47,34 @@ fixture!(
         let points = backend(8).unwrap().points.as_ref().unwrap();
         assert_eq!(ctx_run(ctx, 0, -1), 0);
         assert_eq!(points.link_count(), 2);
+        test(ctx, points);
+        assert_eq!(close_context(ctx), 0);
+    });
+}
+
+fixture!(
+    with_links,
+    close_during_refresh_detaches_both_links,
+    |ctx, points| unsafe {
         bpftime_close(8);
         assert_eq!(ctx_run(ctx, 0, -1), 0);
         assert_eq!(ctx_run(ctx, 0, -1), 0);
         assert_eq!(points.link_count(), 0);
-        assert_eq!(close_context(ctx), 0);
+    }
+);
+
+fixture!(
+    with_links,
+    busy_destroy_preserves_tail_target_and_detach_retry,
+    |ctx, points| {
+        // Link 7 detaches first. Keep link 8 active through both reset paths.
+        let target = points.targets().find(|p| p.key.1 == 9).unwrap();
+        target.calls.with_lease(|| {
+            assert_eq!(ctx_run(ctx, 5, -1), -EBUSY as i32);
+            assert_eq!(close_context(ctx), -EBUSY as i32);
+            assert_eq!(attached_program(4, |p| p.fd), Some(4));
+        });
+        assert_eq!(ctx_run(ctx, 3, 8), 0);
     }
 );
 

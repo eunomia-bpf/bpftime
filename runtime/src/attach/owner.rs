@@ -597,20 +597,28 @@ impl Slot {
 fn reset(action: i32, resize: bool) -> i32 {
     let (refresh, close) = (action == 0, action == 6);
     let slots = CTX.slots();
-    // Decide retirement once. A close after this scan belongs to the next refresh.
-    for (i, s) in slots.iter().enumerate() {
-        let t = s.ticket.get();
-        if action != 4 && t != 0 && (!refresh || t != fd_ticket(i as i32)) {
-            s.ticket.set(0);
-            s.published.store(null_mut(), SeqCst);
+    let retire = || {
+        for (i, s) in slots.iter().enumerate() {
+            let t = s.ticket.get();
+            if t != 0 && (!refresh || t != fd_ticket(i as i32)) {
+                s.ticket.set(0);
+                s.published.store(null_mut(), SeqCst);
+            }
         }
+    };
+    if refresh {
+        // Snapshot once. A close during detach belongs to the next refresh.
+        retire();
     }
-    // A failed detach must leave every surviving link's dependencies live.
     for s in slots {
         let rc = s.detach(action);
         return_if!(rc < 0, rc);
     }
     return_if!(action == 4, 0);
+    if !refresh {
+        // Surviving links need their tickets and tail-call targets until detach succeeds.
+        retire();
+    }
     let retired = slots
         .iter()
         .filter(|s| s.ticket.get() == 0 && !matches!(s.owner.get(), Owner::Empty(0)));
