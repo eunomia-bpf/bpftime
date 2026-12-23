@@ -1,80 +1,44 @@
 // SPDX-License-Identifier: MIT
-use super::*;
-#[cfg(target_os = "linux")]
-use bpftime_attach_common::linux;
+use crate::maps::*;
+use bpftime_attach_common::{linux, linux::*, Addr as Ptr, Str};
 use bpftime_runtime::return_if;
 use bpftime_vm::{insn as I, Insn};
-
-extern "C" {
-    pub(super) fn bpf_map_create(
-        ty: i32,
-        name: *const c_char,
-        key: u32,
-        value: u32,
-        count: u32,
-        opts: Ptr,
-    ) -> i32;
-    fn bpf_prog_load(
-        ty: i32,
-        name: *const c_char,
-        license: *const c_char,
-        insns: *const Insn,
-        len: usize,
-        opts: &mut LoadOpts,
-    ) -> i32;
+use core::ptr::null_mut;
+use core::sync::atomic::{Ordering::*, *};
+unsafe extern "C" {
+    safe fn sysconf(name: i32) -> i64;
+    pub(super) fn bpf_map_create(ty: i32, name: Str, k: u32, v: u32, n: u32, opts: Ptr) -> i32;
+    fn bpf_btf_load(data: &Btf, size: u32, opts: Ptr) -> i32;
+    fn bpf_prog_load(t: i32, n: Str, l: Str, p: *const Insn, len: usize, o: &mut LoadOpts) -> i32;
     fn user_ring_buffer__new(fd: i32, opts: Ptr) -> Ptr;
     fn user_ring_buffer__free(rb: Ptr);
     fn user_ring_buffer__reserve(rb: Ptr, size: u32) -> *mut u8;
     fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
     fn ioctl(fd: i32, request: usize, ...) -> i32;
 }
-
-#[repr(C)]
-struct Slot {
-    id: AtomicI32,
-    handle: AtomicPtr<c_void>,
-}
-type Registry = [Slot; 64];
-static RINGS: Registry = empty();
+type Registry = [(AtomicI32, AtomicPtr<core::ffi::c_void>); 64];
 const fn empty() -> Registry {
-    [const {
-        Slot {
-            id: AtomicI32::new(0),
-            handle: AtomicPtr::new(null_mut()),
-        }
-    }; 64]
+    [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64]
 }
-
-// Write-once keys. Failed creations can be retried in the same slot.
-// Only the winner keeps its handle, even on concurrent cold starts.
-fn ring(
-    slots: &Registry,
-    key: i32,
-    make: impl FnOnce() -> Result<Ptr, i32>,
-    release: impl FnOnce(Ptr),
-) -> Result<Ptr, i32> {
+static RINGS: Registry = empty();
+// Write-once keys. Failed creations are retryable in place.
+type Ring = Result<Ptr, i32>;
+fn ring(slots: &Registry, key: i32, make: impl FnOnce() -> Ring, free: impl FnOnce(Ptr)) -> Ring {
     return_if!(key <= 0, Err(-EPERM));
-    for s in slots {
-        let mut id = s.id.load(Acquire);
-        if id == 0 {
-            id =
-                s.id.compare_exchange(0, key, AcqRel, Acquire)
-                    .err()
-                    .unwrap_or(key);
-        }
-        if id != key {
+    for (id, handle) in slots {
+        let old = id.load(Acquire);
+        let claim = || id.compare_exchange(0, key, AcqRel, Acquire);
+        if old != key && (old != 0 || claim().is_err_and(|v| v != key)) {
             continue;
         }
-        let rb = s.handle.load(Acquire);
+        let rb = handle.load(Acquire);
         return_if!(!rb.is_null(), Ok(rb));
         let rb = make()?;
-        return match s.handle.compare_exchange(null_mut(), rb, AcqRel, Acquire) {
-            Ok(_) => Ok(rb),
-            Err(winner) => {
-                release(rb);
-                Ok(winner)
-            }
-        };
+        if let Err(winner) = handle.compare_exchange(null_mut(), rb, AcqRel, Acquire) {
+            free(rb);
+            return Ok(winner);
+        }
+        return Ok(rb);
     }
     Err(-ENOMEM)
 }
@@ -114,8 +78,8 @@ fn cold_registry_converges_and_releases_losers() {
         assert!(ring(&registry, k, make, free).is_ok());
     }
     assert_eq!(ring(&registry, 9999, make, free), Err(-ENOMEM));
-    for s in &registry {
-        let p = s.handle.load(Relaxed);
+    for (_, handle) in &registry {
+        let p = handle.load(Relaxed);
         assert!(!p.is_null());
         free(p);
     }
@@ -123,221 +87,136 @@ fn cold_registry_converges_and_releases_losers() {
 }
 
 #[repr(C)]
-pub(super) struct Perf {
-    dummy: u32,
-    pub count: u32,
-    id: i32,
-    ring_id: i32,
-    slot: u32,
+pub(super) struct Perf(u32, pub u32, i32, i32, u32);
+pub(super) fn new(slot: u32, id: i32) -> Perf {
+    let ring = setup(slot, id).unwrap_or(-1);
+    Perf(u32::MAX, sysconf(84) as u32, id, ring, slot)
 }
-impl Perf {
-    pub(super) fn new(slot: u32, id: i32) -> Self {
-        Self {
-            dummy: u32::MAX,
-            ring_id: setup(slot, id).unwrap_or(-1),
-            count: sysconf(84) as u32, // _SC_NPROCESSORS_ONLN
-            id,
-            slot,
-        }
-    }
-}
-
-const E2BIG: i64 = 7;
 const PAYLOAD: i32 = 448;
-pub(super) unsafe fn output(p: Ptr, buf: Key, size: usize) -> i64 {
-    return_if!(size > PAYLOAD as usize, -E2BIG);
-    return_if!(size != 0 && buf.is_null(), -i64::from(EINVAL));
-    let m = unsafe { &*p.cast::<Perf>() };
-    return_if!(m.ring_id <= 0, -i64::from(EPERM));
-    let open = || {
-        let fd = Fd::open(m.ring_id).map_err(|_| -errno().max(EPERM))?;
-        let rb = unsafe { user_ring_buffer__new(fd.0, null_mut()) };
-        if rb.is_null() {
-            return Err(match errno() {
+pub(super) unsafe fn output(p: Ptr, buf: *const u8, size: usize) -> Result<(), i32> {
+    return_if!(size > PAYLOAD as usize, Err(-7));
+    return_if!(size != 0 && buf.is_null(), Err(-EINVAL));
+    unsafe {
+        let Perf(_, _, id, ring_id, _) = *p.cast::<Perf>();
+        return_if!(ring_id <= 0, Err(-EPERM));
+        let make = || {
+            let fd = open(ring_id).map_err(|_| -errno().max(EPERM))?;
+            let rb = user_ring_buffer__new(fd.as_raw(), null_mut());
+            (!rb.is_null()).then_some(rb).ok_or_else(|| match errno() {
                 0 => -ENOMEM,
                 e => -e,
-            });
+            })
+        };
+        let rb = ring(&RINGS, id, make, |p| user_ring_buffer__free(p))?;
+        let dst = user_ring_buffer__reserve(rb, (size + 8) as u32);
+        return_if!(dst.is_null(), Err(-errno()));
+        dst.cast::<u64>().write_unaligned(size as u64);
+        if size != 0 {
+            dst.add(8).copy_from_nonoverlapping(buf, size);
         }
-        Ok(rb)
-    };
-    let rb = match ring(&RINGS, m.id, open, |p| unsafe { user_ring_buffer__free(p) }) {
-        Ok(rb) => rb,
-        Err(e) => return e.into(),
-    };
-    let dst = unsafe { user_ring_buffer__reserve(rb, (size + 8) as u32) };
-    return_if!(dst.is_null(), -i64::from(errno()));
-    unsafe { dst.cast::<u64>().write_unaligned(size as u64) };
-    if size != 0 {
-        unsafe { dst.add(8).copy_from_nonoverlapping(buf, size) };
+        user_ring_buffer__submit(rb, dst);
+        Ok(())
     }
-    unsafe { user_ring_buffer__submit(rb, dst) };
-    0
 }
-
-struct Daemon {
-    event: AtomicI32,
-    prog: AtomicI32,
-    owner: AtomicI32,
-}
-static DAEMONS: [Daemon; SLOTS] = [const {
-    Daemon {
-        event: AtomicI32::new(0),
-        prog: AtomicI32::new(0),
-        owner: AtomicI32::new(0),
-    }
-}; SLOTS];
-
+static DAEMONS: [[AtomicI32; 3]; SLOTS] = [const { [const { AtomicI32::new(0) }; 3] }; SLOTS];
 pub(super) fn destroy(m: &Perf) {
-    let Some(d) = DAEMONS.get(m.slot as usize) else {
+    let Some([event, prog, owner]) = DAEMONS.get(m.4 as usize) else {
         return;
     };
-    let owner = d.owner.swap(0, AcqRel);
-    if owner != 0 {
-        let event = Fd(d.event.load(Relaxed));
-        if owner == getpid() {
-            unsafe {
-                ioctl(event.0, 0x2401, 0);
-            } // PERF_EVENT_IOC_DISABLE
+    let pid = owner.swap(0, AcqRel);
+    return_if!(pid == 0);
+    unsafe {
+        let fd = event.load(Relaxed);
+        if pid == getpid() {
+            ioctl(fd, 0x2401, 0);
         }
-        drop(Fd(d.prog.load(Relaxed)));
+        drop(OwnedFd::from_raw(prog.load(Relaxed)));
+        drop(OwnedFd::from_raw(fd));
     }
 }
-
-fn setup(slot: u32, id: i32) -> Option<i32> {
-    let d = DAEMONS.get(slot as usize)?;
-    let mut name = [0u8; 24];
-    name[..11].copy_from_slice(b"ku_perf_id_");
-    let mut n = id.unsigned_abs();
-    let digits = n.checked_ilog10().unwrap_or(0) as usize + 1;
-    for c in name.get_mut(11..11 + digits)?.iter_mut().rev() {
-        *c = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    // perf_event_open: software CPU clock, period 10,000, raw samples,
-    // PERF_FLAG_FD_CLOEXEC. Only fields in PERF_ATTR_SIZE_VER0 are used.
-    #[cfg(target_os = "linux")]
-    let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
-    // The name and attr live through their respective calls. Keep all
-    // descriptors owned until both perf ioctls succeed.
-    let (ring_id, event, prog) = unsafe {
-        let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
-        let rb = Fd::new(fd).ok()?;
-        let ring_id = rb.info()?.id;
-        let perf = Fd::open(id).ok()?;
-        #[cfg(target_os = "linux")]
-        let fd = linux!(298, 241, attr.as_ptr(), 0, -1isize, -1isize, 8, 0);
-        #[cfg(not(target_os = "linux"))]
-        let fd = -38isize; // ENOSYS
-        let event = Fd::new(fd as i32).ok()?;
-        let prog = load(rb.0, perf.0)?;
-        // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
-        return_if!(
-            ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0,
-            None
-        );
-        (ring_id, event, prog)
-    };
-    d.event.store(event.take(), Relaxed);
-    d.prog.store(prog.take(), Relaxed);
-    d.owner.store(getpid(), Release);
-    Some(ring_id)
-}
-
-// bpf_prog_load_opts through func_info_rec_size. No verifier log buffer.
+// bpf_prog_load_opts through func_info_rec_size.
 #[repr(C)]
-#[derive(Default)]
-struct LoadOpts {
-    sz: usize,
-    // attempts, expected_attach_type
-    attach: [u32; 2],
-    btf_fd: i32,
-    // flags, ifindex, kern_version, attach_btf_id, attach_prog_fd, attach_btf_obj_fd
-    unused: [u32; 6],
-    fds: *const i32,
-    func_info: *const [u32; 2],
-    count: u32,
-    record_size: u32,
+struct LoadOpts(usize, [u32; 9], *const i32, *const [u32; 2], u32, u32);
+fn setup(slot: u32, id: i32) -> Option<i32> {
+    let [event, prog, owner] = DAEMONS.get(slot as usize)?;
+    let mut name = [0u8; 22];
+    name[..11].copy_from_slice(b"ku_perf_id_");
+    let mut buf = core::fmt::NumBuffer::new();
+    let digits = id.unsigned_abs().format_into(&mut buf).as_bytes();
+    name.get_mut(11..11 + digits.len())?.copy_from_slice(digits);
+    // PERF_COUNT_SW_CPU_CLOCK, period 10,000, raw samples, CLOEXEC.
+    let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
+    unsafe {
+        let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
+        let rb = OwnedFd::from_raw(fd)?;
+        let ring_id = query(rb.as_raw())?[1] as i32;
+        let perf = open(id).ok()?;
+        let fd = linux!(298, 241, attr.as_ptr(), 0, -1isize, -1isize, 8, 0);
+        let ev = OwnedFd::from_raw(fd as i32)?;
+        let btf = OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>() as u32, null_mut()))?;
+        let info = [[0, 9], [CALLBACK as u32, 7]];
+        let fds = [rb.as_raw(), perf.as_raw()];
+        let code = program(fds[0], fds[1]);
+        let sz = size_of::<LoadOpts>();
+        let mut opts = LoadOpts(sz, [0; 9], fds.as_ptr(), info.as_ptr(), 2, 8);
+        opts.1[2] = btf.as_raw() as u32; // prog_btf_fd
+        let (name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
+        let fd = bpf_prog_load(7, name, license, code.as_ptr(), code.len(), &mut opts);
+        let program = OwnedFd::from_raw(fd)?;
+        let e = ev.as_raw();
+        (ioctl(e, 0x40042408, fd) >= 0 && ioctl(e, 0x2400, 0) >= 0).then_some(())?;
+        event.store(ev.into_raw(), Relaxed);
+        prog.store(program.into_raw(), Relaxed);
+        owner.store(getpid(), Release);
+        Some(ring_id)
+    }
 }
-
+// Fixed transporter BTF, one row per type. IDs 7 and 9 are callback and entry.
+#[repr(C, packed)]
+struct Btf(u16, u8, u8, [u32; 40], [u8; 67]);
+#[rustfmt::skip]
+static BTF: Btf = Btf(0xeb9f, 1, 0, [
+    24, 0, 140, 140, 67,               // header, types and strings
+    1, 4 << 24, 0,                     // struct bpf_dynptr
+    0, 2 << 24, 1,                     // bpf_dynptr *
+    0, 2 << 24, 0,                     // void *
+    12, 1 << 24, 8, 0x01000040,        // long
+    17, 1 << 24, 4, 0x01000020,        // int
+    0, (13 << 24) | 2, 4, 21, 2, 28, 3, // long (dynptr, context)
+    36, 12 << 24, 6,                   // transporter_cb
+    0, (13 << 24) | 1, 5, 51, 3,       // int (ctx)
+    55, (12 << 24) | 1, 8,             // transporter
+], *b"\0bpf_dynptr\0long\0int\0dynptr\0context\0transporter_cb\0ctx\0transporter\0");
 const BODY: usize = 2 + 1 + PAYLOAD as usize / 8;
 const CALLBACK: usize = BODY + 27;
 fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
     // Clear the length and payload on the BPF stack before draining
     // one record. The second byte encodes source:destination registers.
-    let mut code = [I(0, 0, 0, 0); CALLBACK + 20];
+    let zero = I(0, 0, 0, 0);
+    let mut code = [zero; CALLBACK + 20];
     code[0] = I(0xbf, 0x16, 0, 0);
     code[1] = I(0xb7, 1, 0, 0);
     for (i, insn) in code[2..BODY].iter_mut().enumerate() {
         *insn = I(0x7b, 0x1a, -8 * (i as i16 + 1), 0);
     }
-    code[BODY..CALLBACK].copy_from_slice(&[
-        I(0xbf, 0xa3, 0, 0),
-        I(0x07, 3, 0, -PAYLOAD - 8),
-        I(0x18, 0x11, 0, rb),
-        I(0, 0, 0, 0),
-        I(0x18, 0x42, 0, 22),
-        I(0, 0, 0, 0),
-        I(0xb7, 4, 0, 0),
-        I(0x85, 0, 0, 209), // user_ringbuf_drain
-        I(0x67, 0, 0, 32),
-        I(0xc7, 0, 0, 32),
-        I(0xb7, 1, 0, 1),
-        I(0x6d, 1, 13, 0),
-        I(0xbf, 0xa4, 0, 0),
-        I(0x07, 4, 0, -PAYLOAD),
-        I(0x79, 0xa5, -(PAYLOAD as i16 + 8), 0),
-        I(0xb7, 1, 0, PAYLOAD + 1),
-        I(0x2d, 0x51, 2, 0),
-        I(0xb7, 5, 0, PAYLOAD),
-        I(0x7b, 0x5a, -(PAYLOAD as i16 + 8), 0),
-        I(0xbf, 0x61, 0, 0),
-        I(0x18, 0x12, 0, perf),
-        I(0, 0, 0, 0),
-        I(0x18, 3, 0, -1),
-        I(0, 0, 0, 0),
-        I(0x85, 0, 0, 25), // perf_event_output
-        I(0xb7, 0, 0, 0),
-        I(0x95, 0, 0, 0),
-    ]);
-    // Callback reads the length, checks it, then copies the payload.
-    code[CALLBACK..].copy_from_slice(&[
-        I(0xbf, 0x27, 0, 0),
-        I(0xbf, 0x16, 0, 0),
-        I(0xb7, 8, 0, 0),
-        I(0xbf, 0x71, 0, 0),
-        I(0xb7, 2, 0, 8),
-        I(0xbf, 0x63, 0, 0),
-        I(0xb7, 4, 0, 0),
-        I(0xb7, 5, 0, 0),
-        I(0x85, 0, 0, 201),
-        I(0x6d, 8, 8, 0),
-        I(0x79, 0x72, 0, 0),
-        I(0x25, 2, 6, PAYLOAD),
-        I(0x07, 7, 0, 8),
-        I(0xbf, 0x71, 0, 0),
-        I(0xbf, 0x63, 0, 0),
-        I(0xb7, 4, 0, 8),
-        I(0xb7, 5, 0, 0),
-        I(0x85, 0, 0, 201),
-        I(0xb7, 0, 0, 1),
-        I(0x95, 0, 0, 0),
-    ]);
+    let length = -(PAYLOAD as i16 + 8);
+    // Keep LDDW pairs and each helper's argument setup together.
+    #[rustfmt::skip]
+    let body = [
+        I(0xbf,0xa3,0,0), I(0x07,3,0,-PAYLOAD-8), I(0x18,0x11,0,rb), zero,
+        I(0x18,0x42,0,22), zero, I(0xb7,4,0,0), I(0x85,0,0,209), // user_ringbuf_drain
+        I(0x67,0,0,32), I(0xc7,0,0,32), I(0xb7,1,0,1), I(0x6d,1,13,0),
+        I(0xbf,0xa4,0,0), I(0x07,4,0,-PAYLOAD), I(0x79,0xa5,length,0),
+        I(0xb7,1,0,PAYLOAD+1), I(0x2d,0x51,2,0), I(0xb7,5,0,PAYLOAD), I(0x7b,0x5a,length,0),
+        I(0xbf,0x61,0,0), I(0x18,0x12,0,perf), zero, I(0x18,3,0,-1), zero,
+        I(0x85,0,0,25), I(0xb7,0,0,0), I(0x95,0,0,0), // perf_event_output
+        // Callback reads the length, checks it, then copies the payload.
+        I(0xbf,0x27,0,0), I(0xbf,0x16,0,0), I(0xb7,8,0,0),
+        I(0xbf,0x71,0,0), I(0xb7,2,0,8), I(0xbf,0x63,0,0), I(0xb7,4,0,0), I(0xb7,5,0,0),
+        I(0x85,0,0,201), I(0x6d,8,8,0), I(0x79,0x72,0,0), I(0x25,2,6,PAYLOAD),
+        I(0x07,7,0,8), I(0xbf,0x71,0,0), I(0xbf,0x63,0,0), I(0xb7,4,0,8), I(0xb7,5,0,0),
+        I(0x85,0,0,201), I(0xb7,0,0,1), I(0x95,0,0,0),
+    ];
+    code[BODY..].copy_from_slice(&body);
     code
-}
-fn load(rb: i32, perf: i32) -> Option<Fd> {
-    let (btf, info) = btf::transport(CALLBACK as u32)?;
-    let code = program(rb, perf);
-    let fds = [rb, perf];
-    let mut opts = LoadOpts {
-        sz: size_of::<LoadOpts>(),
-        btf_fd: btf.0,
-        fds: fds.as_ptr(),
-        func_info: info.as_ptr(),
-        count: info.len() as u32,
-        record_size: size_of::<[u32; 2]>() as u32,
-        ..Default::default()
-    };
-    let (name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
-    let fd = unsafe { bpf_prog_load(7, name, license, code.as_ptr(), code.len(), &mut opts) };
-    Fd::new(fd).ok()
 }
