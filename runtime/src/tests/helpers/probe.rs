@@ -22,101 +22,90 @@ unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
     assert_eq!(munmap(p, (count + 2) * n), 0);
 }
 
-#[test]
-fn full_task_pool_reuses_the_exiting_threads_slot() {
-    if !sys::task::SUPPORTED {
-        return;
-    }
-    isolated(|| {
-        let task = || unsafe { sys::task::current() };
-        thread::scope(|scope| {
-            let (ready, images) = std::sync::mpsc::channel();
-            let mut owners = core::array::from_fn::<_, 32, _>(|_| {
-                let (exit, wait) = std::sync::mpsc::channel::<()>();
-                let ready = ready.clone();
-                let worker = scope.spawn(move || {
-                    let image = task();
-                    ready.send(image).unwrap();
-                    drop(ready);
-                    let _ = wait.recv();
-                    image
-                });
-                (exit, worker)
-            })
-            .into_iter();
-            drop(ready);
-            for _ in 0..32 {
-                assert_ne!(images.recv().unwrap(), 0);
-            }
-            for _ in 0..128 {
-                assert_eq!(task(), 0);
-            }
-            let (exit, worker) = owners.next().unwrap();
-            drop(exit);
-            let released = worker.join().unwrap();
-            assert_eq!(task(), released);
-        });
-        unsafe {
-            let base = task() as usize;
-            assert_ne!(base, 0);
-            assert_eq!(base % 64, 0);
-            let slot = tp_offset() as usize;
-            let matches = (0..sys::task::SIZE)
-                .step_by(8)
-                .filter(|i| ((base + i) as *const u64).read() == sys::task::tp());
-            assert!(matches.eq([slot]));
-        }
-    });
-}
-
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fixture!(
-    shared,
-    task_helpers_share_only_the_calling_threads_storage,
-    || unsafe {
-        (*bpftime_config()).task_offsets = 40 << 48 | 32 << 32 | 24 << 16 | 16;
-        let call = |id| {
-            let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
-            let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64 = core::mem::transmute(f);
-            f(0, 0, 0, 0, 0) as usize
+fixture!(shared, task_probes_read_the_calling_thread, || unsafe {
+    let call = |id| {
+        let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
+        let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64 = core::mem::transmute(f);
+        f(0, 0, 0, 0, 0) as usize
+    };
+    let read_field = |addr, n| {
+        let mut v = 0u64;
+        assert_eq!(read(&raw mut v as usize, addr, n), 0);
+        v
+    };
+    let word = |addr| read_field(addr, 8);
+    let base = call(158);
+    assert_ne!(base, 0);
+    let stack = sys::task::ZERO_STACK.as_ptr() as usize;
+    assert_eq!(*((stack + 4096) as *const u64), 0);
+    assert_eq!(word(stack + sys::task::SIZE - 8), 0);
+    let direct = || {
+        assert_eq!(*((base + 16) as *const usize), stack);
+        assert_eq!(*((base + 24) as *const u64), 0);
+        assert_eq!(*((base + 32) as *const u32), 0);
+        assert_eq!(*((base + 36) as *const u32), process::id());
+    };
+    let fields = |tid: u32, pid: u32, tp| {
+        assert_eq!(word(base + 16), stack as u64);
+        assert_eq!(word(base + 24), tp);
+        assert_eq!(read_field(base + 32, 4), tid as u64);
+        assert_eq!(read_field(base + 36, 4), pid as u64);
+    };
+    // Race first publication of this layout, including the packed PID/TGID word.
+    (*bpftime_config()).task_offsets = 36 << 48 | 32 << 32 | 24 << 16 | 16;
+    crate::ffi::tests::parallel(4096, |i| {
+        let sample = PerfSample {
+            pid: 123 + i as i32,
+            tid: 456 + i as i32,
+            fsbase: 0x12345678 + i as u64,
+            ..core::mem::zeroed()
         };
-        let word = |addr| {
-            let mut v = u64::MAX;
-            assert_eq!(read(&raw mut v as usize, addr, 8), 0);
-            v
-        };
-        let check = || {
-            let base = call(35);
-            assert_ne!(base, 0);
-            assert_eq!(call(158), base);
-            assert!(sys::task::contains(base, sys::task::SIZE));
-            assert_eq!(word(base + 24), sys::task::tp());
-            assert_eq!(word(base + 32), identity() as u32 as u64);
-            assert_eq!(word(base + 40), identity() >> 32);
-            let stack = word(base + 16) as usize;
-            assert_eq!(stack, base + sys::task::SIZE);
-            assert_eq!(*((stack + 4096) as *const u64), 0);
-            assert_eq!(word(stack + sys::task::SIZE - 8), 0);
-            base
-        };
-        let base = check();
-        let tid = word(base + 32);
-        thread::scope(|s| {
-            s.spawn(|| {
-                assert_ne!(base, check());
-                assert_eq!(word(base + 32), tid);
-            });
-        });
-        child(|| check() == call(35) && word(call(35) + 32) != tid);
-        // A partial final field must never spill into the mapped stack.
-        (*bpftime_config()).task_offsets = 0xffff_ffff_0018_fffc;
+        if i % 2 == 0 {
+            (*tls()).sample = &sample;
+        }
         assert_eq!(call(35), base);
-        assert_eq!(word(base + sys::task::SIZE - 4), 0);
-    }
-);
+        direct();
+        (*tls()).sample = core::ptr::null();
+        fields(sys::helpers::tid(), process::id(), sys::task::tp());
+        (*tls()).sample = &sample;
+        assert_eq!(call(158), base);
+        direct();
+        fields(sample.tid as u32, sample.pid as u32, sample.fsbase);
+        assert_eq!(word(stack + 4096), 0);
+        (*tls()).sample = core::ptr::null();
+    });
+    child(|| {
+        direct(); // The inherited address must already describe the child.
+        fields(sys::helpers::tid(), process::id(), sys::task::tp());
+        call(158) == base
+    });
+    direct();
+
+    // The thread pointer straddles a chunk boundary. Probe both halves.
+    (*bpftime_config()).task_offsets = 0xffff_ffff_00fc_fffc;
+    assert_eq!(call(35), base);
+    assert_eq!(*((base + 16) as *const u64), 0);
+    assert_eq!(*((base + 32) as *const u64), 0);
+    assert_eq!(((base + 252) as *const u64).read_unaligned(), 0);
+    let mut image = std::vec![0xff; sys::task::SIZE];
+    let dst = image.as_mut_ptr() as usize;
+    assert_eq!(probe(dst, image.len(), base), 0);
+    assert_eq!(&image[252..260], &sys::task::tp().to_ne_bytes());
+    assert_eq!(word(base + 255).to_ne_bytes(), image[255..263]);
+    assert!(image[..252].iter().chain(&image[260..]).all(|&b| b == 0));
+    assert_eq!(probe(dst, 8, base + image.len() - 4), -EFAULT);
+    assert!(!sys::task::read(base + image.len(), 8, &mut image));
+    assert_eq!(probe(base, 8, base), -EFAULT);
+
+    // A stack field overlapping the thread pointer must be omitted.
+    (*bpftime_config()).task_offsets = 0xffff_ffff_0018_0014;
+    assert_eq!(word(base + 16), 0);
+    assert_eq!(word(base + 24), sys::task::tp());
+});
 
 #[test]
 fn copy_and_faults() {
