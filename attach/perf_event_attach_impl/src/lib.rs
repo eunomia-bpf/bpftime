@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 
+#[cfg(all(feature = "native-tests", target_os = "linux"))]
+#[doc(hidden)]
+pub mod support;
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod linux;
+pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 

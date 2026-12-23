@@ -7,5 +7,5 @@ publish.workspace = true
 [features]
 uprobe = []
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 bpftime_runtime = { path = "../../runtime" }

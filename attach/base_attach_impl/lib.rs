@@ -2,7 +2,8 @@
 #![no_std]
 #[cfg(target_os = "linux")]
 pub use bpftime_attach_common::linux;
-include!("../common/callback.rs");
+pub use bpftime_attach_common::{callback::*, tls};
+use bpftime_runtime::bpftime_callback_state;
 // Native clients can supply the suppression flag declared in attach_callback.h.
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(

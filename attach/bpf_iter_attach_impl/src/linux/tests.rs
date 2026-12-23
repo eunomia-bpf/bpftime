@@ -14,7 +14,6 @@ use std::{
 
 extern "C" {
     fn syscall(n: i64, ...) -> i64;
-    fn getpid() -> i32;
     fn fork() -> i32;
     fn pause() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -23,18 +22,14 @@ extern "C" {
 fn ins(op: u8, regs: u8, off: i16, imm: i32) -> u64 {
     op as u64 | (regs as u64) << 8 | (off as u16 as u64) << 16 | (imm as u64) << 32
 }
+const SYS_BPF: i64 = if cfg!(target_arch = "x86_64") {
+    321
+} else {
+    280
+};
 fn bpf(cmd: i64, attr: &[u64]) -> Result<File, i32> {
-    let fd = unsafe {
-        syscall(
-            nr(321, 280),
-            cmd,
-            attr.as_ptr(),
-            size_of_val(attr),
-            0i64,
-            0i64,
-            0i64,
-        )
-    };
+    let (ptr, len) = (attr.as_ptr(), size_of_val(attr));
+    let fd = unsafe { syscall(SYS_BPF, cmd, ptr, len, 0i64, 0i64, 0i64) };
     if fd < 0 {
         Err(io::Error::last_os_error().raw_os_error().unwrap())
     } else {
@@ -50,7 +45,10 @@ fn load(id: i32, code: &[u64]) -> Result<File, i32> {
     a[13] = (id as u64) << 32;
     bpf(5, &a)
 }
-fn link(prog: &File, ptr: u64, len: u64) -> Result<File, i32> {
+fn link(prog: &File, info: [i32; 3]) -> Result<File, i32> {
+    link_raw(prog, info.as_ptr() as u64, size_of_val(&info) as u64)
+}
+fn link_raw(prog: &File, ptr: u64, len: u64) -> Result<File, i32> {
     bpf(28, &[prog.as_raw_fd() as u64, 28, ptr, len])
 }
 fn stream(fd: i32) -> Result<Vec<u8>, i32> {
@@ -157,12 +155,12 @@ impl Drop for Child {
 
 #[test]
 fn live() {
-    if env::var_os("BPFTIME_ITER_SERVER").is_none() {
+    let Some(server) = env::var_os("BPFTIME_ITER_SERVER") else {
         return;
-    }
+    };
     let status = Command::new(env::current_exe().unwrap())
         .env_remove("BPFTIME_ITER_SERVER")
-        .env("LD_PRELOAD", env::var_os("BPFTIME_ITER_SERVER").unwrap())
+        .env("LD_PRELOAD", server)
         .env(
             "BPFTIME_GLOBAL_SHM_NAME",
             std::format!("bpftime-iter-test-{}", std::process::id()),
@@ -175,156 +173,148 @@ fn live() {
 #[test]
 #[ignore = "invoked by live inside the syscall server"]
 fn sweep() {
+    let bytes = std::fs::read(VMLINUX.to_str().unwrap()).unwrap();
+    let b = Btf::parse(&bytes).unwrap();
+    let id = b.function(c"bpf_iter_task").unwrap() as i32;
+    let layout = unsafe { Layout::resolve(id as u32) }.unwrap();
+    assert!(layout.size > 0);
+    let tid = b.structure(c"task_struct").unwrap();
+    assert_eq!(layout.pid, b.member(tid, c"pid").unwrap().0);
+    let value = 0xcafebabedeadbeef_u64;
+    let ptr = &raw const value as u64;
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        loop {
+            unsafe { pause() };
+        }
+    }
+    assert!(pid > 0);
+    let child = Child(pid);
+    let records = code(layout.pid as i16, ptr);
+    let printf = printf_code();
+    let prog = load(id, &records).unwrap();
+    let prog_fd = prog.as_raw_fd();
+    // Both the child record and EOF format a string on the collector's VM stack.
+    {
+        let printf = load(id, &printf).unwrap();
+        let l = link(&printf, [0, pid, 0]).unwrap();
+        assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7");
+    }
+    for (target, flags) in [(1u64, 0u64), (0, 1)] {
+        let attrs = [prog_fd as u64 | target << 32, 28 | flags << 32, 0, 0];
+        assert_eq!(bpf(28, &attrs).unwrap_err(), 22);
+    }
+    let pidfd = unsafe { syscall(434, pid as i64, 0i64, 0i64, 0i64, 0i64, 0i64) };
+    assert!(pidfd > 0);
+    let pidfd = unsafe { File::from_raw_fd(pidfd as i32) };
+    for info in [[0, pid, 0], [pid, 0, 0], [0, 0, pidfd.as_raw_fd()]] {
+        let l = link(&prog, info).unwrap();
+        let out = stream(l.as_raw_fd()).unwrap();
+        let ids = (pid as u64) * 0x100000001;
+        assert_eq!(out, [0, ids, value, 1].map(u64::to_ne_bytes).concat());
+    }
+    for (ptr, len, err) in [(0, 12, 14), (1, 12, 14), (1, 0, 22), (1, 3, 22)] {
+        assert_eq!(link_raw(&prog, ptr, len).unwrap_err(), err);
+    }
+    for (info, err) in [([0, 0, -1], 9), ([0, 0, prog_fd], 22), ([1, 1, 0], 22)] {
+        assert_eq!(link(&prog, info).unwrap_err(), err);
+    }
+    let mut chase = records.clone();
+    let offset = |member| b.member(tid, member).unwrap().0 as i16;
+    chase[9] = ins(0x79, 0x69, offset(c"real_parent"), 0);
+    chase[10] = ins(0x61, 0x99, offset(c"tgid"), 0);
+    assert_eq!(load(id, &chase).unwrap_err(), 95);
+    // The last four bytes are mapped. Reading a twelve-byte selector
+    // must fail without publishing the prefix as a whole-host target.
+    extern "C" {
+        fn getpagesize() -> i32;
+        fn mmap(p: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr;
+        fn munmap(p: Ptr, n: usize) -> i32;
+    }
     unsafe {
-        let bytes = std::fs::read(VMLINUX.to_str().unwrap()).unwrap();
-        let b = Btf::parse(&bytes).unwrap();
-        let id = b.function(c"bpf_iter_task").unwrap() as i32;
-        let layout = Layout::resolve(id as u32).unwrap();
-        assert!(layout.size > 0);
-        let tid = b.structure(c"task_struct").unwrap();
-        assert_eq!(layout.pid, b.member(tid, c"pid").unwrap().0);
-        let value = 0xcafebabedeadbeef_u64;
-        let ptr = &raw const value as u64;
-        let pid = fork();
-        if pid == 0 {
-            loop {
-                pause();
-            }
-        }
-        assert!(pid > 0);
-        let child = Child(pid);
-        let prog = load(id, &code(layout.pid as i16, ptr)).unwrap();
-        // Both the child record and EOF format a string on the collector's VM stack.
-        {
-            let printf = load(id, &printf_code()).unwrap();
-            let info = [0, pid, 0];
-            let l = link(&printf, info.as_ptr() as u64, 12).unwrap();
-            assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7");
-        }
-        for (target, flags) in [(1u64, 0u64), (0, 1)] {
-            let attrs = [
-                prog.as_raw_fd() as u64 | target << 32,
-                28 | flags << 32,
-                0,
-                0,
-            ];
-            assert_eq!(bpf(28, &attrs).unwrap_err(), 22);
-        }
-        let pidfd = syscall(434, pid as i64, 0i64, 0i64, 0i64, 0i64, 0i64);
-        assert!(pidfd > 0);
-        let pidfd = File::from_raw_fd(pidfd as i32);
-        for info in [[0, pid, 0], [pid, 0, 0], [0, 0, pidfd.as_raw_fd()]] {
-            let l = link(&prog, info.as_ptr() as u64, 12).unwrap();
-            let out = stream(l.as_raw_fd()).unwrap();
-            let ids = (pid as u64) * 0x100000001;
-            assert_eq!(out, [0, ids, value, 1].map(u64::to_ne_bytes).concat());
-        }
-        for (ptr, len, err) in [(0, 12, 14), (1, 12, 14), (1, 0, 22), (1, 3, 22)] {
-            assert_eq!(link(&prog, ptr, len).unwrap_err(), err);
-        }
-        for (info, err) in [
-            ([0, 0, -1], 9),
-            ([0, 0, prog.as_raw_fd()], 22),
-            ([1, 1, 0], 22),
-        ] {
-            assert_eq!(link(&prog, info.as_ptr() as u64, 12).unwrap_err(), err);
-        }
-        let mut chase = code(layout.pid as i16, ptr);
-        let offset = |member| b.member(tid, member).unwrap().0 as i16;
-        chase[9] = ins(0x79, 0x69, offset(c"real_parent"), 0);
-        chase[10] = ins(0x61, 0x99, offset(c"tgid"), 0);
-        assert_eq!(load(id, &chase).unwrap_err(), 95);
-        // The last four bytes are mapped. Reading a twelve-byte selector
-        // must fail without publishing the prefix as a whole-host target.
-        extern "C" {
-            fn getpagesize() -> i32;
-            fn mmap(p: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr;
-            fn munmap(p: Ptr, n: usize) -> i32;
-        }
         let page = getpagesize() as usize;
         let base = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
         assert_ne!(base as isize, -1);
         assert_eq!(munmap(base.add(page), page), 0);
-        assert_eq!(link(&prog, base.add(page - 4) as u64, 12).unwrap_err(), 14);
+        let ptr = base.add(page - 4) as u64;
+        assert_eq!(link_raw(&prog, ptr, 12).unwrap_err(), 14);
         assert_eq!(munmap(base, page), 0);
         for cmd in [28i64, 33] {
-            assert_eq!(syscall(nr(321, 280), cmd, 1u64, 8u64, 0i64, 0i64, 0i64), -1);
+            assert_eq!(syscall(SYS_BPF, cmd, 1u64, 8u64, 0i64, 0i64, 0i64), -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(14));
         }
-        let other = b.function(c"bpf_iter_bpf_map").unwrap() as i32;
-        assert!(other > 0);
-        let map = load(other, &[ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]).unwrap();
-        let other_link = link(&map, 0, 0).unwrap();
-        assert!(stream(other_link.as_raw_fd()).is_err());
-        drop(other_link);
-        drop(map);
-        let info = [0, pid, 0];
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    for _ in 0..50 {
-                        let l = link(&prog, info.as_ptr() as u64, 12).unwrap();
-                        assert_eq!(stream(l.as_raw_fd()).unwrap().len(), 32);
-                    }
-                });
-            }
-        });
-        drop(child);
-        let dead = [0, 0, pidfd.as_raw_fd()];
-        assert_eq!(link(&prog, dead.as_ptr() as u64, 12).unwrap_err(), 3);
-        let info = [0, getpid(), 0];
-        let l = link(&prog, info.as_ptr() as u64, 12).unwrap();
-        let (pfd, lfd) = (prog.as_raw_fd(), l.as_raw_fd());
-        let mut pair = (prog, l);
-        // Reader and closer use the very same descriptors. Reopen with a
-        // different program and target so a mixed snapshot is observable.
-        let mut reuse = 0;
-        for round in 0..8 {
-            let gate = std::sync::Barrier::new(2);
-            let fd = pair.1.as_raw_fd();
-            pair = std::thread::scope(|scope| {
-                let reader = scope.spawn(|| {
-                    gate.wait();
-                    // A racing request may miss a closed slot, observe the old
-                    // record format, or observe the replacement on reuse.
-                    for _ in 0..32 {
-                        if let Ok(out) = stream(fd) {
-                            if out != b"H7H7" {
-                                assert!(out.len() >= 56);
-                                assert_eq!(out.len() % 24, 8);
-                                assert_eq!(&out[..8], &[0; 8]);
-                            }
-                        }
-                    }
-                });
-                gate.wait();
-                drop(pair);
-                let next = if round % 2 == 0 {
-                    printf_code()
-                } else {
-                    code(layout.pid as i16, ptr)
-                };
-                let p = load(id, &next).unwrap();
-                let tid = [getpid(), 0, 0];
-                let target = if round % 2 == 0 { &tid } else { &info };
-                let l = link(&p, target.as_ptr() as u64, 12).unwrap();
-                reuse += usize::from((p.as_raw_fd(), l.as_raw_fd()) == (pfd, lfd));
-                if round % 2 == 0 {
-                    assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7")
+    }
+    let other = b.function(c"bpf_iter_bpf_map").unwrap() as i32;
+    assert!(other > 0);
+    let map = load(other, &[ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]).unwrap();
+    let other_link = link_raw(&map, 0, 0).unwrap();
+    assert!(stream(other_link.as_raw_fd()).is_err());
+    drop(other_link);
+    drop(map);
+    let info = [0, pid, 0];
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    let l = link(&prog, info).unwrap();
+                    assert_eq!(stream(l.as_raw_fd()).unwrap().len(), 32);
                 }
-                reader.join().unwrap();
-                (p, l)
             });
         }
-        assert!(reuse > 0);
-        drop(pair.0);
-        assert!(stream(pair.1.as_raw_fd()).unwrap().len() >= 32);
+    });
+    drop(child);
+    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).unwrap_err(), 3);
+    let me = std::process::id() as i32;
+    let info = [0, me, 0];
+    let l = link(&prog, info).unwrap();
+    let lfd = l.as_raw_fd();
+    let mut pair = (prog, l);
+    // Reader and closer use the very same descriptors. Reopen with a
+    // different program and target so a mixed snapshot is observable.
+    let mut reuse = 0;
+    for round in 0..8 {
+        let gate = std::sync::Barrier::new(2);
+        let fd = pair.1.as_raw_fd();
+        pair = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                gate.wait();
+                // A racing request may miss a closed slot, observe the old
+                // record format, or observe the replacement on reuse.
+                for _ in 0..32 {
+                    if let Ok(out) = stream(fd) {
+                        if out != b"H7H7" {
+                            assert!(out.len() >= 56);
+                            assert_eq!(out.len() % 24, 8);
+                            assert_eq!(&out[..8], &[0; 8]);
+                        }
+                    }
+                }
+            });
+            gate.wait();
+            drop(pair);
+            let (next, target) = if round % 2 == 0 {
+                (printf.as_slice(), [me, 0, 0])
+            } else {
+                (records.as_slice(), info)
+            };
+            let p = load(id, next).unwrap();
+            let l = link(&p, target).unwrap();
+            reuse += usize::from((p.as_raw_fd(), l.as_raw_fd()) == (prog_fd, lfd));
+            if round % 2 == 0 {
+                assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7")
+            }
+            reader.join().unwrap();
+            (p, l)
+        });
     }
+    assert!(reuse > 0);
+    drop(pair.0);
+    assert!(stream(pair.1.as_raw_fd()).unwrap().len() >= 32);
 }
 
-fn printf_code() -> Vec<u64> {
+fn printf_code() -> [u64; 16] {
     let i = ins;
-    vec![
+    [
         i(0x79, 0x11, 0, 0),
         i(0x79, 0x11, 0, 0),
         i(0x62, 10, -8, i32::from_ne_bytes(*b"H%s\0")),

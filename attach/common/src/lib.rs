@@ -1,30 +1,46 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-#![cfg(target_os = "linux")]
-extern crate bpftime_runtime;
+#[path = "../callback.rs"]
+pub mod callback;
+pub mod ops {
+    use super::Addr;
+    include!("../ops.rs");
+}
+#[path = "../uprobe.rs"]
+pub mod target;
+
+#[cfg(target_os = "linux")]
 pub mod btf;
+#[cfg(target_os = "linux")]
 pub mod elf;
+#[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
 #[path = "maps.rs"]
 mod vma;
 // Inline hooks supply their own resolver with the same C symbols.
-#[cfg(feature = "uprobe")]
+#[cfg(all(feature = "uprobe", target_os = "linux"))]
 pub mod uprobe;
 pub type Addr = *mut core::ffi::c_void;
 pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];
+#[cfg(target_os = "linux")]
 type Id = [u64; 3];
 
-pub use vma::headers::{headers, lines};
+#[cfg(target_os = "linux")]
+pub use vma::headers::{headers, lines, number};
 
+#[cfg(target_os = "linux")]
 pub fn read_maps<const N: usize>(visit: impl FnMut(&mut [u8]) -> bool) {
     linux::with_file(c"/proc/self/maps", 0, |fd| {
         lines::<N>(|buf| linux::read(fd, buf), visit);
     });
 }
 
+#[cfg(target_os = "linux")]
 pub use linux::LongPath;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn maps_window_handles_short_reads_and_long_paths() {
     let mut input = [b'x'; 1610];
@@ -50,6 +66,7 @@ fn maps_window_handles_short_reads_and_long_paths() {
     assert_eq!(lengths, [5, 1541, 64]);
 }
 
+#[cfg(target_os = "linux")]
 pub mod maps {
     #![forbid(unsafe_code)]
     use super::vma::decode;
