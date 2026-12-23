@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Per-thread platform data for verifying raw eBPF instructions.
-use std::alloc::{alloc, Layout};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, TryReserveError};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::{ptr, slice};
 
@@ -91,14 +90,15 @@ extern "C" fn bpftime_helper_allowed(id: i32) -> bool {
 unsafe extern "C" fn bpftime_helper_proto(
     id: i32,
     result: *mut Return,
-    args: *mut Argument,
+    args: *mut [Argument; 5],
 ) -> *const c_char {
     HELPERS.with_borrow(|helpers| {
         let Some(Some(p)) = helpers.get(&id) else {
             return ptr::null();
         };
-        *result = p.result;
-        args.copy_from_nonoverlapping(p.args.as_ptr(), 5);
+        // The caller supplies writable storage, not necessarily valid enum values.
+        result.write(p.result);
+        args.write(p.args);
         p.name.as_ptr()
     })
 }
@@ -110,7 +110,7 @@ extern "C" fn bpftime_map_supported(ty: u32) -> bool {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_verifier_error(out: *mut String, data: *const u8, len: usize) -> bool {
-    *out = String::from_utf8_lossy(slice::from_raw_parts(data, len)).into_owned();
+    out.write(String::from_utf8_lossy(slice::from_raw_parts(data, len)).into_owned());
     false
 }
 
@@ -242,45 +242,20 @@ unsafe extern "C" fn bpftime_verify_program(
     true
 }
 
-// Prepare all storage before the importer publishes handlers. Finishing a
-// transaction consumes the snapshot and never needs another allocation.
-#[no_mangle]
-unsafe extern "C" fn bpftime_snapshot_maps(
-    rows: *const [u32; 5],
-    n: usize,
-) -> *mut Vec<MapDescriptor> {
+/// Prepare descriptors before publishing handlers. Commit with `set_maps`
+/// only after publication succeeds, otherwise drop the pending vector.
+pub fn snapshot_maps(rows: &[[u32; 5]]) -> Result<Vec<MapDescriptor>, TryReserveError> {
     MAPS.with_borrow(|maps| {
         let mut next = Vec::new();
-        if next
-            .try_reserve_exact(maps.len().saturating_add(n))
-            .is_err()
-        {
-            return ptr::null_mut();
-        }
+        next.try_reserve_exact(maps.len().saturating_add(rows.len()))?;
         next.extend_from_slice(maps);
-        for &row in slice::from_raw_parts(rows, n) {
+        for &row in rows {
             if let Some(old) = next.iter_mut().find(|m| m.fd == row[0] as i32) {
                 *old = row.into();
             } else {
                 next.push(row.into());
             }
         }
-        let snapshot = alloc(Layout::new::<Vec<MapDescriptor>>()).cast::<Vec<MapDescriptor>>();
-        if !snapshot.is_null() {
-            snapshot.write(next);
-        }
-        snapshot
+        Ok(next)
     })
-}
-
-#[no_mangle]
-unsafe extern "C" fn bpftime_finish_maps(snapshot: *mut Vec<MapDescriptor>, commit: bool) -> bool {
-    if snapshot.is_null() {
-        return false;
-    }
-    let next = Box::from_raw(snapshot);
-    if commit {
-        set_maps(*next);
-    }
-    true
 }

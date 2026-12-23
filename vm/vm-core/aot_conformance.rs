@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use bpftime_vm::{ebpf_create, ebpf_destroy, ebpf_load_aot_object, ebpf_register};
+use bpftime_vm::{ebpf_create, ebpf_destroy};
 use std::io::{self, Read};
 use std::process::ExitCode;
 
@@ -24,12 +24,9 @@ fn run() -> Option<u64> {
     }
     let object = bpftime_aot::compiler::compile(&code)?;
     unsafe {
-        let vm = ebpf_create(c"ubpf".as_ptr());
-        if vm.is_null() {
-            return None;
-        }
-        let result = if ebpf_register(vm, 5, c"ktime_get_ns".as_ptr(), noop as *mut _) == 0 {
-            ebpf_load_aot_object(vm, object.as_ptr(), object.len())
+        let vm = ebpf_create(c"ubpf".as_ptr()).as_mut()?;
+        let result = if vm.register(5, c"ktime_get_ns", noop as *mut _) == 0 {
+            vm.load_aot_object(object.as_ptr(), object.len())
                 .map(|entry| entry(memory.as_mut_ptr().cast(), memory.len()))
         } else {
             None
