@@ -120,10 +120,9 @@ impl Output {
             [b'~', ..] => return None,
             _ => append(&mut self.path, 0, target)?,
         };
-        self.first = self.path;
-        self.second = self.path;
-        append(&mut self.first, n, b".1")?;
-        append(&mut self.second, n, b".2")?;
+        for (path, suffix) in [(&mut self.first, b".1"), (&mut self.second, b".2")] {
+            join(path, &[&self.path[..n], suffix])?;
+        }
         for i in 1..n {
             if self.path[i] == b'/' {
                 self.path[i] = 0;
@@ -219,7 +218,7 @@ pub fn message(level: i32, bytes: &[u8]) {
         return;
     }
     with_output(|out| {
-        let data = &bytes[..bytes.len().min(1008)];
+        let data = &bytes[..bytes.len().min(EMPTY.data.len())];
         if out.standalone {
             out.emit(2, level, data);
         } else if let Some(r) = out.batch.get_mut(out.staged) {
@@ -308,9 +307,6 @@ mod tests {
         isolated(
             &["full", "active", "busy", "pipe", "socket"],
             |case| unsafe {
-                unsafe extern "C" {
-                    fn alarm(n: u32) -> u32;
-                }
                 let (mut reader, mut writer) = std::io::pipe().unwrap();
                 let (sock, peer) = UnixStream::pair().unwrap();
                 drop(peer);

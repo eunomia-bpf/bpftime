@@ -12,7 +12,7 @@ fn denied<'a>(file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
 }
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
-    let name = || (!file.is_null()).then(|| CStr::from_ptr(file));
+    let name = || optional_cstr(file);
     let cwd = AT_FDCWD as i32;
     let at = dir.unwrap_or(cwd);
     let write = utils::writable(flags);
@@ -37,9 +37,9 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
 )]
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
-    let name = || (!file.is_null()).then(|| CStr::from_ptr(file));
-    let mode = (!flags.is_null()).then(|| CStr::from_ptr(flags));
-    let write = mode.is_some_and(|s| s.to_bytes().iter().any(|b| matches!(b, b'w' | b'a' | b'+')));
+    let name = || optional_cstr(file);
+    let mode = optional_cstr(flags).map(rootless_map_files::fopen_mode);
+    let write = mode.is_some_and(|(_, flags)| utils::writable(flags));
     if active() && utils::redirect_at(AT_FDCWD as i32, name(), write, &mut path).is_some() {
         return fopen::call(path.as_ptr().cast(), flags);
     }
@@ -133,7 +133,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
         let write = n == OPENAT && utils::writable(c as i32);
-        let name = (b != 0).then(|| CStr::from_ptr(b as Name));
+        let name = optional_cstr(b as Name);
         if utils::redirect_at(AT_FDCWD as i32, name, write, &mut path).is_some() {
             return original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]);
         }

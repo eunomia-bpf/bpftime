@@ -30,6 +30,9 @@ impl Json {
             _ => Err(format!("invalid string for {key}").into()),
         }
     }
+    pub fn cstring(&self, key: &str) -> Result<std::ffi::CString> {
+        Ok(std::ffi::CString::new(self.text(key)?)?)
+    }
     pub fn integer<T: FromStr>(&self) -> Result<T> {
         let Number(n) = self else {
             return Err("expected an integer".into());

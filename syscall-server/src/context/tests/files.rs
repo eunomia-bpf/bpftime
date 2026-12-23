@@ -332,7 +332,8 @@ fn backing_paths() {
             let mut buf = Vec::new();
             File::from_raw_fd(fd).read_to_end(&mut buf).unwrap();
             assert_eq!(buf, data);
-            stream(rootless_map_files::fopen_map_files(link, Some(c"re")), data);
+            let mode = rootless_map_files::fopen_mode(c"re");
+            stream(rootless_map_files::fopen_map_files(link, Some(mode)), data);
             if pid == "self" {
                 continue;
             }

@@ -53,6 +53,23 @@ pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
     create(reserve(3), make)
 }
 
+// A deferred handle may still occupy the runtime slot for a free host fd.
+// Advance the lower bound on collision instead of holding spare descriptors.
+pub(super) fn create_available(
+    mut min: i64,
+    acquire: impl Fn(i64) -> i32,
+    make: impl Fn(i32) -> i32,
+) -> i32 {
+    loop {
+        let fd = acquire(min);
+        let rc = create(fd, &make);
+        if rc != -EEXIST || !(0..i32::MAX).contains(&fd) {
+            return rc;
+        }
+        min = i64::from(fd) + 1;
+    }
+}
+
 fn dispose(fd: i32) {
     local_epoll::on_close(fd);
     unsafe { bpftime_close(fd) }
@@ -232,17 +249,11 @@ pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     }
     rc
 }
-pub(super) fn map_dup(fd: i32, cmd: i32, mut arg: i64) -> Option<i64> {
+pub(super) fn map_dup(fd: i32, cmd: i32, arg: i64) -> Option<i64> {
     if !matches!(cmd, 0 | DUP_CLOEXEC) || !init() || kernel() || !is_map(fd) || !active() {
         return None;
     }
-    loop {
-        let rc = fcntl(fd, cmd, arg);
-        let result = create(rc, |to| unsafe { maps_dup(fd, to) });
-        if result != -EEXIST || rc < 0 || rc == i32::MAX {
-            return Some(result.into());
-        }
-        arg = i64::from(rc) + 1;
-    }
+    let acquire = |min| fcntl(fd, cmd, min);
+    Some(create_available(arg, acquire, |to| unsafe { maps_dup(fd, to) }).into())
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

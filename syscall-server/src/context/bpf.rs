@@ -26,6 +26,7 @@ const ITER_CREATE: i32 = 33;
 const TOKEN: i32 = 36;
 
 #[repr(C)]
+#[derive(Default)]
 struct Map {
     ty: i32,
     key: u32,
@@ -86,6 +87,7 @@ struct Batch {
     flags: u64,
 }
 #[repr(C)]
+#[derive(Default)]
 struct Link {
     prog: i32,
     target: i32,
@@ -154,17 +156,11 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
     }
     let mut a = attrs!(map);
     a.map_extra = map.extra;
-    // Raise the lower bound on each occupied slot instead of accumulating
-    // descriptors in a temporary vector.
-    let mut min = 3;
-    loop {
-        let fd = fd::reserve(min);
-        let rc = fd::create(fd, |fd| bpftime_maps_create(fd, map.name.as_ptr(), a));
-        if rc != -EEXIST || fd < 0 {
-            return rc;
-        }
-        min = fd + 1;
-    }
+    fd::create_available(
+        3,
+        |min| fd::reserve(min as i32),
+        |fd| bpftime_maps_create(fd, map.name.as_ptr(), a),
+    )
 }
 unsafe fn info(q: &Query) -> i32 {
     if is_map(q.fd) {
@@ -187,8 +183,8 @@ unsafe fn info(q: &Query) -> i32 {
             extra: a.map_extra,
             ..MapInfo::default()
         };
-        if !name.is_null() {
-            let name = CStr::from_ptr(name).to_bytes();
+        if let Some(name) = optional_cstr(name) {
+            let name = name.to_bytes();
             let len = name.len().min(out.name.len() - 1);
             out.name[..len].copy_from_slice(&name[..len]);
         }
@@ -458,8 +454,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         INFO => info(&*arg.cast()),
         TEST_RUN => program::test(arg, out).unwrap_or_else(host),
         RAW_TRACE => {
-            let name = storage[0] as Name;
-            if name.is_null() || CStr::from_ptr(name) != c"sys_enter" {
+            if optional_cstr(storage[0] as Name) != Some(c"sys_enter") {
                 return host();
             }
             let [a, b, c, d, ..] = storage[1].to_ne_bytes();

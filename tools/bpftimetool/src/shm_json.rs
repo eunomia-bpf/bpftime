@@ -87,9 +87,8 @@ map_fields! {
 
 fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Definition> {
     let a = v.field("attr")?;
-    let name = || -> Result<CString> { Ok(CString::new(v.text("name")?)?) };
     Ok(match v.text("type")? {
-        "bpf_map_handler" => Map(name()?, map_attr(a)?),
+        "bpf_map_handler" => Map(v.cstring("name")?, map_attr(a)?),
         "bpf_prog_handler" => {
             let ty = a.num("type")?;
             let hex = a.text("insns")?;
@@ -110,7 +109,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
                 };
                 legacy.insert(fd, items.iter().map(Json::integer).collect::<Result<_>>()?);
             }
-            Program(name()?, ty, code)
+            Program(v.cstring("name")?, ty, code)
         }
         "bpf_perf_event_handler" => {
             let ty = a.num("type")?;
@@ -126,7 +125,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
                 return Err("expected enabled boolean".into());
             };
             let pid = || a.num::<i32>("pid");
-            let name = key.map(|k| a.text(k)).transpose()?;
+            let name = key.map(|k| a.cstring(k)).transpose()?;
             let ref_ctr = || a.optional("ref_ctr_off");
             let (id, value, aux) = match ty {
                 1 => (
@@ -138,7 +137,6 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
                 8 | 9 => (0, a.num("addr")?, ref_ctr()?),
                 _ => (pid()?, a.num::<i64>("offset")?.try_into()?, ref_ctr()?),
             };
-            let name = name.map(CString::new).transpose()?;
             Event(ty, id, name, value, aux, *enabled)
         }
         "bpf_link_handler" => Link(a.num("prog_fd")?, a.num("target_fd")?),
@@ -194,15 +192,17 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
         let valid = matches(p, 3) && matches(t, 4);
         ensure!(valid, "link must reference a program and a perf event");
     }
-    let mut staged = Vec::with_capacity(plan.len());
+    // Stable fd order lets rollback replay just the published prefix.
+    let each = |link| {
+        plan.iter()
+            .filter(move |(_, d)| matches!(d, Link(..)) == link)
+    };
+    let ordered = each(false).chain(each(true));
+    let mut published = 0;
     let mut publish = || {
-        let each = |link| {
-            plan.iter()
-                .filter(move |(_, d)| matches!(d, Link(..)) == link)
-        };
-        for (&fd, def) in each(false).chain(each(true)) {
+        for (&fd, def) in ordered.clone() {
             crate::publish(fd, Some(def))?;
-            staged.push(fd);
+            published += 1;
         }
         Ok(())
     };
@@ -211,7 +211,7 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
     #[cfg(not(feature = "verifier"))]
     let result = publish();
     if result.is_err() {
-        for fd in staged {
+        for (&fd, _) in ordered.take(published) {
             crate::publish(fd, None)?;
         }
     }

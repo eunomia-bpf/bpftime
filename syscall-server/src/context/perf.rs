@@ -104,10 +104,9 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         return forward(p);
     }
     if uprobe || a.ty == utils::KPROBE.read() {
-        if a.name.is_null() {
+        let Some(name) = optional_cstr(a.name) else {
             return -EFAULT;
-        }
-        let name = CStr::from_ptr(a.name);
+        };
         if uprobe {
             let mut path = Resolution::EMPTY;
             let name = resolve(name, &mut path);

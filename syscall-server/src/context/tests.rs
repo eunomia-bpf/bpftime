@@ -23,6 +23,9 @@ unsafe extern "C" {
     pub(crate) fn dup2(old: i32, new: i32) -> i32;
     pub(crate) fn signal(sig: i32, handler: usize) -> usize;
     pub(crate) fn setrlimit(resource: i32, limit: &[u64; 2]) -> i32;
+    fn raise(sig: i32) -> i32;
+    pub(crate) fn alarm(n: u32) -> u32;
+    fn epoll_wait(fd: i32, event: *mut Event, n: i32, t: i32) -> i32;
     fn __real_dlsym(h: Ptr, s: Name) -> Ptr;
 }
 
@@ -151,10 +154,6 @@ static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
 unsafe extern "C" fn __wrap_dlsym(h: Ptr, s: Name) -> Ptr {
     unsafe extern "C" fn poll(fd: i32, event: *mut Event, n: i32, t: i32) -> i32 {
-        unsafe extern "C" {
-            fn raise(sig: i32) -> i32;
-            fn epoll_wait(fd: i32, event: *mut Event, n: i32, t: i32) -> i32;
-        }
         let sig = INTERRUPT.swap(0, Relaxed);
         if sig != 0 {
             raise(sig);
