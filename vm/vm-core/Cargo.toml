@@ -6,9 +6,6 @@ publish.workspace = true
 
 [features]
 std = []
-default = ["ubpf"]
-ubpf = []
-llvm = []
 native-tests = []
 
 [lib]

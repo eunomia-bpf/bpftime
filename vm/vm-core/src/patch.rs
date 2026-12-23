@@ -13,10 +13,18 @@ pub enum PatchError {
 #[repr(C)]
 #[derive(Default)]
 pub struct Insn {
-    code: u8,
-    regs: u8,
-    off: i16,
-    imm: i32,
+    pub code: u8,
+    pub regs: u8,
+    pub off: i16,
+    pub imm: i32,
+}
+
+const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
+
+impl Insn {
+    pub fn src(&self) -> u8 {
+        (self.regs >> SRC_SHIFT) & 15
+    }
 }
 
 // uBPF has 64 slots. Slot zero is reserved by the bpftime adapter.
@@ -64,8 +72,7 @@ impl Helpers {
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
-            let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
-            let src = (insn.regs >> shift) & 15;
+            let src = insn.src();
             match (insn.code, src) {
                 // Local calls contain signed relative offsets, not helper IDs.
                 (0x85, 0) => {
@@ -96,7 +103,7 @@ impl Helpers {
                         4 => h.code.ok_or(Invalid(pc, "missing lddw code_addr"))?(id),
                         _ => return Err(Invalid(pc, "unsupported lddw src_reg")),
                     };
-                    insn.regs &= !(15 << shift);
+                    insn.regs &= !(15 << SRC_SHIFT);
                     insn.imm = value as i32;
                     hi.imm = (value >> 32) as i32;
                 }

@@ -30,6 +30,7 @@ mod elf;
 mod patch;
 mod ubpf;
 pub use aot::ebpf_load_aot_object;
+pub use patch::Insn;
 pub use ubpf::ebpf_compile;
 use ubpf::*;
 
