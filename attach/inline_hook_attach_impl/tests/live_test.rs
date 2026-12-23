@@ -2,7 +2,9 @@
 extern crate std;
 use super::*;
 use bpftime_runtime::bpftime_callback_state as state;
-use std::{ffi::CString, format, sync::atomic::AtomicBool, thread, vec::Vec};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::{ffi::CString, format, thread, vec::Vec};
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
 // round trip stays entirely in assembly so no Rust frame is abandoned.

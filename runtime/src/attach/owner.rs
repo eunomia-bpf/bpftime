@@ -255,10 +255,7 @@ impl Context {
     fn grow(&self, n: usize) -> Result<(), i32> {
         let len = self.slot_len.load(Acquire);
         return_if!(n <= len, Ok(()));
-        // Withdraw only the length. A reader pinned before this SC store
-        // keeps the mapping busy. Later readers see zero or the new length.
-        self.slot_len.store(0, SeqCst);
-        let busy = len != 0 && self.readers.busy();
+        let (_, busy) = self.readers.withdraw(&self.slot_len);
         let bytes = n * size_of::<Slot>();
         let p = if busy { null_mut() } else { local::<u8>(bytes) };
         if p.is_null() {
@@ -312,8 +309,23 @@ impl ExecutionCount {
         self.0.compare_exchange(old, first, SeqCst, Relaxed).is_ok()
     }
     fn busy(&self) -> bool {
+        self.count() != 0
+    }
+    // A prior lease pins the old publication. Later readers see zero
+    // until the writer publishes a new length or callback head.
+    fn withdraw(&self, publication: &AtomicUsize) -> (usize, bool) {
+        let old = publication.swap(0, SeqCst);
+        (old, old != 0 && self.busy())
+    }
+    fn drain(&self) {
+        while self.busy() {
+            core::hint::spin_loop();
+        }
+    }
+    fn count(&self) -> u32 {
         let word = self.0.load(SeqCst);
-        word as u32 != 0 && (word >> 32) as u32 == PROCESS.fork_gen.load(Relaxed)
+        return_if!((word >> 32) as u32 != PROCESS.fork_gen.load(Relaxed), 0);
+        word as u32
     }
 }
 pub(crate) struct LeaseFrame {
@@ -322,6 +334,16 @@ pub(crate) struct LeaseFrame {
 }
 pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
 use sys::task::leases;
+// Each frame pins its count until this thread pops the frame.
+fn visit_leases(mut visit: impl FnMut(&ExecutionCount)) {
+    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
+    unsafe {
+        while let Some(frame) = p.cast::<LeaseFrame>().as_ref() {
+            visit(&*frame.count);
+            p = frame.prev;
+        }
+    }
+}
 impl<'a> Execution<'a> {
     fn enter(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
         count.pin();
@@ -345,6 +367,243 @@ impl Drop for Execution<'_> {
         self.1.fetch_sub(1, AcqRel);
     }
 }
+// Patches outlive the contexts that own their callbacks. Only the writer
+// edits cells. Publish at the tail, withdraw the head before reusing links.
+const LIMIT: usize = 1024;
+struct Probe {
+    owner: AtomicPtr<c_void>,
+    site: AtomicUsize,
+    next: AtomicUsize,
+    callback: Cell<Option<(i32, i32, Run, Ptr)>>,
+}
+pub struct Hook {
+    patch: Cell<(Ptr, Ptr, i32)>,
+    head: AtomicUsize,
+    readers: ExecutionCount,
+    waiting: AtomicU32,
+    retired: AtomicBool,
+}
+struct Hooks {
+    sites: [Hook; LIMIT],
+    links: [Probe; LIMIT],
+    id: Cell<i32>,
+    writer: AtomicU32,
+}
+unsafe impl Sync for Hooks {}
+static HOOKS: Hooks = unsafe { core::mem::zeroed() };
+// Idle, writer, writer with cleanup pending, or an interrupted child snapshot.
+const PENDING: u32 = 2;
+const FROZEN: u32 = 3;
+type Update = fn(Ptr, bool) -> i32;
+type HookCallback = (i32, Run, Ptr);
+fn owner_key(owner: Ptr) -> Ptr {
+    let key = core::ptr::from_ref(&HOOKS).cast_mut().cast();
+    NonNull::new(owner).map_or(key, NonNull::as_ptr)
+}
+impl Hook {
+    fn links(head: usize) -> impl Iterator<Item = &'static Probe> {
+        let get = |i: usize| HOOKS.links.get(i.wrapping_sub(1));
+        core::iter::successors(get(head), move |p| get(p.next.load(Acquire)))
+    }
+    pub fn dispatch(
+        &self,
+        update: Update,
+        call: impl FnOnce(&mut dyn Iterator<Item = HookCallback>),
+    ) {
+        return_if!(HOOKS.writer.load(Acquire) == FROZEN);
+        let mut frame = None;
+        let lease = Execution::enter(&self.readers, &mut frame);
+        let links = Self::links(self.head.load(SeqCst));
+        call(&mut links.filter_map(|p| {
+            let (_, kind, run, data) = p.callback.get()?;
+            (!p.owner.load(SeqCst).is_null()).then_some((kind, run, data))
+        }));
+        drop(lease);
+        if self.retired.load(SeqCst) && !self.readers.busy() {
+            Self::request(update);
+        }
+    }
+    fn write(update: Update, edit: impl FnOnce() -> i32) -> i32 {
+        let w = &HOOKS.writer;
+        return_if!(!PROCESS.fork_ready.load(Acquire), -ENOTSUP as i32);
+        return_if!(w.compare_exchange(0, 1, Acquire, Relaxed).is_err(), -16);
+        let rc = edit();
+        Self::release(update);
+        rc
+    }
+    fn release(update: Update) {
+        let w = &HOOKS.writer;
+        // A concurrent destruction hands cleanup to this writer.
+        for _ in 0..128 {
+            return_if!(w.fetch_sub(1, AcqRel) != PENDING);
+            for h in HOOKS.sites.iter().filter(|h| h.retired.load(Acquire)) {
+                h.remove(0, update);
+            }
+        }
+        w.store(0, Release);
+    }
+    /// # Safety
+    /// Keep the callback and data valid until successful detach or owner destruction.
+    /// The installer must retain a non-null handle even after a failed patch.
+    pub unsafe fn attach(
+        owner: Ptr,
+        callback: HookCallback,
+        pc: Ptr,
+        update: Update,
+        install: impl FnOnce(&Hook, &mut Ptr, bool) -> i32,
+    ) -> i32 {
+        let (kind, run, data) = callback;
+        Self::write(update, || {
+            let sites = || HOOKS.sites.iter().enumerate();
+            let find = |pc| sites().find(|(_, h)| h.patch.get().0 == pc);
+            let (index, h) = some_or_return!(find(pc).or_else(|| find(null_mut())), -28);
+            let mut slots = HOOKS.links.iter().enumerate();
+            let (i, p) = some_or_return!(slots.find(|(_, p)| p.callback.get().is_none()), -28);
+            let id = some_or_return!(HOOKS.id.get().checked_add(1), -28);
+            let (_, mut handle, fault) = h.patch.get();
+            return_if!(fault != 0, fault);
+            let head = h.head.load(Relaxed);
+            let rc = install(h, &mut handle, head == 0);
+            if !handle.is_null() && h.patch.get().1.is_null() {
+                h.patch.set((pc, handle, rc));
+            }
+            return_if!(rc < 0, rc);
+            HOOKS.id.set(id);
+            p.callback.set(Some((id, kind, run, data)));
+            p.site.store(index, Relaxed);
+            p.next.store(0, Relaxed);
+            p.owner.store(owner_key(owner), Release);
+            let tail = Self::links(head).last().map_or(&h.head, |p| &p.next);
+            tail.store(i + 1, Release);
+            id
+        })
+    }
+    fn remove(&self, id: i32, update: Update) -> i32 {
+        return_if!(id != 0 && self.readers.busy(), -16);
+        let (head, busy) = self.readers.withdraw(&self.head);
+        let first = AtomicUsize::new(head);
+        let edit = || {
+            return_if!(busy && id != 0, -16);
+            // Mark exactly the revocations observed here. A later destroy
+            // requests another pass, including a possible leave transition.
+            if !busy {
+                self.retired.swap(false, SeqCst);
+            }
+            return_if!(head == 0, 0);
+            let (mut live, mut leave) = (false, false);
+            for p in Self::links(head) {
+                if p.owner.load(Acquire).is_null() {
+                    p.site.store(LIMIT, Relaxed);
+                } else if let Some((other, kind, ..)) = p.callback.get() {
+                    live |= other != id;
+                    leave |= other != id && kind == 7;
+                }
+            }
+            if !leave {
+                let rc = update(self.patch.get().1, live || busy);
+                return_if!(rc < 0, rc);
+            }
+            return_if!(busy, 0);
+            let mut prev = &first;
+            for p in Self::links(head) {
+                if p.site.load(Relaxed) == LIMIT || p.callback.get().is_some_and(|c| c.0 == id) {
+                    prev.store(p.next.load(Relaxed), Relaxed);
+                    p.owner.store(null_mut(), Release);
+                    p.callback.set(None);
+                } else {
+                    prev = &p.next;
+                }
+            }
+            0
+        };
+        let rc = edit();
+        self.head.store(first.into_inner(), Release);
+        if rc < 0 && !busy {
+            self.retired.store(true, Release);
+        }
+        rc
+    }
+    pub fn detach(owner: Ptr, id: i32, update: Update) -> i32 {
+        let owner = owner_key(owner);
+        for _ in 0..128 {
+            let rc = Self::write(update, || {
+                let p = HOOKS.links.iter().find(|p| {
+                    p.owner.load(Acquire) == owner && p.callback.get().is_some_and(|c| c.0 == id)
+                });
+                let p = some_or_return!(p, MISSING);
+                let h = some_or_return!(HOOKS.sites.get(p.site.load(Relaxed)), MISSING);
+                h.remove(id, update)
+            });
+            return_if!(rc != -16, rc);
+            core::hint::spin_loop();
+        }
+        -16
+    }
+    fn request(update: Update) {
+        let w = &HOOKS.writer;
+        if w.load(Acquire) != FROZEN && w.swap(PENDING, AcqRel) == 0 {
+            Self::release(update);
+        }
+    }
+    pub fn destroy(owner: Ptr, update: Update) {
+        let owner = owner_key(owner);
+        let frozen = HOOKS.writer.load(Acquire) == FROZEN;
+        let revoke = |p: &Probe| {
+            return_if!(p.owner.load(Acquire) != owner, None);
+            let index = p.site.load(Relaxed);
+            p.owner
+                .compare_exchange(owner, null_mut(), SeqCst, Relaxed)
+                .ok()?;
+            HOOKS.sites.get(index).filter(|_| !frozen)
+        };
+        let mut pinned = None;
+        visit_leases(|c| {
+            pinned = pinned.or_else(|| HOOKS.sites.iter().find(|h| core::ptr::eq(c, &h.readers)));
+        });
+        for h in HOOKS.links.iter().filter_map(revoke) {
+            h.retired.store(true, SeqCst);
+            if !pinned.is_some_and(|p| core::ptr::eq(h, p)) {
+                h.readers.drain();
+            }
+        }
+        return_if!(frozen);
+        Self::request(update);
+        // Reentrant destroyers on one site must leave the drain together.
+        if let Some(h) = pinned {
+            let group = &h.waiting;
+            let parity = group.fetch_add(2, AcqRel) & 1;
+            loop {
+                let n = group.load(Acquire);
+                return_if!(n & 1 != parity);
+                if h.readers.count() <= n >> 1 {
+                    let release = group.compare_exchange(n, parity ^ 1, AcqRel, Acquire);
+                    return_if!(release.is_ok());
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+    /// # Safety
+    /// Exclude all outstanding calls and returns before freeing a handle.
+    pub unsafe fn reclaim(update: Update, free: impl Fn(Ptr) -> i32) -> i32 {
+        Self::write(update, || {
+            let reclaim = |h: &Hook| {
+                let (_, handle, _) = h.patch.get();
+                return_if!(handle.is_null(), 0);
+                if h.retired.load(Acquire) {
+                    h.remove(0, update);
+                }
+                return_if!(h.head.load(Relaxed) != 0 || h.readers.busy(), -16);
+                let rc = free(handle);
+                if rc == 0 {
+                    h.patch.set(Default::default());
+                }
+                rc
+            };
+            HOOKS.sites.iter().map(reclaim).fold(0, i32::min)
+        })
+    }
+}
 // Published after arming, withdrawn before detach or exit. The fork handler
 // and the loader share this PID so neither can revive a detached session.
 pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
@@ -353,6 +612,14 @@ pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
 static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) extern "C" fn before_fork() {
+    // A writer may still race the snapshot. Bound preparation and let
+    // the child reject any incomplete edit without entering the backend.
+    for _ in 0..128 {
+        if HOOKS.writer.load(Acquire) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
     // Check the parent, including threads that never entered a callback.
     #[cfg(target_os = "linux")]
     SINGLE_THREADED.store(
@@ -362,6 +629,13 @@ pub(crate) extern "C" fn before_fork() {
 }
 
 pub(crate) unsafe extern "C" fn after_fork() {
+    if HOOKS.writer.load(Acquire) != 0 {
+        HOOKS.writer.store(FROZEN, Release);
+    } else if HOOKS.id.get() != 0 {
+        for h in &HOOKS.sites {
+            h.waiting.store(0, Relaxed);
+        }
+    }
     unsafe { sys::task::reset_identity() };
     #[cfg(target_os = "linux")]
     if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
@@ -383,11 +657,7 @@ pub(crate) unsafe extern "C" fn after_fork() {
     }
     ADMISSION.store(0, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.
-    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
-    while let Some(frame) = unsafe { p.cast::<LeaseFrame>().as_ref() } {
-        unsafe { (*frame.count).pin() };
-        p = frame.prev;
-    }
+    visit_leases(ExecutionCount::pin);
     if let Some(k) = kernel() {
         unsafe { (k.after_fork)() };
     }
@@ -596,9 +866,7 @@ impl Slot<'_> {
         unsafe {
             match self.owner.replace(Owner::Empty(0)) {
                 Owner::Link(ptr, _) => {
-                    while ptr.as_ref().active.busy() {
-                        core::hint::spin_loop()
-                    }
+                    ptr.as_ref().active.drain();
                     sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
                 }
                 Owner::Event(b, data) => b.ops.free.map_or((), |free| free(data)),
