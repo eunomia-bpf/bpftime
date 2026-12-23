@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use core::sync::atomic::AtomicI32;
 use linux::{OwnedFd, EBUSY, O_CLOEXEC};
 
 const EINTR: isize = -4;
@@ -8,15 +9,15 @@ const MAX: usize = 16384;
 const REFRESH_PREFIX: &[u8] = b"refresh ";
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
 pub(super) static PENDING: AtomicBool = AtomicBool::new(false);
-type Worker = unsafe extern "C" fn(Ptr) -> Ptr;
-extern "C" {
+type Worker = extern "C" fn(Ptr) -> Ptr;
+unsafe extern "C" {
     fn pthread_create(t: &mut usize, attr: Ptr, start: Worker, arg: Ptr) -> i32;
     fn pthread_detach(t: usize) -> i32;
-    fn usleep(us: u32) -> i32;
-    fn geteuid() -> u32;
+    safe fn usleep(us: u32) -> i32;
+    safe fn geteuid() -> u32;
     fn strnlen(p: Args, limit: usize) -> usize;
 }
-unsafe fn socket(server: bool) -> Option<OwnedFd> {
+fn socket(server: bool) -> Option<OwnedFd> {
     let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
     let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
     // sockaddr_un, abstract address with no trailing NUL.
@@ -25,12 +26,17 @@ unsafe fn socket(server: bool) -> Option<OwnedFd> {
     let mut digits = NumBuffer::new();
     let name = ["bpftime-agent-", getpid().format_into(&mut digits), ""];
     let len = 3 + message(&mut addr[3..], name).len();
-    let rc = if server {
-        linux!(49, 200, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0)
-    } else {
-        linux!(42, 203, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0)
+    let raw = fd.as_raw();
+    // The address lives through bind/connect and the returned socket owns raw.
+    let ok = unsafe {
+        if server {
+            linux!(49, 200, raw, addr.as_ptr(), len, 0, 0, 0) == 0
+                && linux!(50, 201, raw, 8, 0, 0, 0, 0) == 0
+        } else {
+            linux!(42, 203, raw, addr.as_ptr(), len, 0, 0, 0) == 0
+        }
     };
-    (rc == 0 && (!server || linux!(50, 201, fd.as_raw(), 8, 0, 0, 0, 0) == 0)).then_some(fd)
+    ok.then_some(fd)
 }
 fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
     let fd = fd.as_raw();
@@ -44,18 +50,18 @@ fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
     true
 }
 pub(super) unsafe fn forward_refresh(data: Args) -> bool {
-    if !data.is_null() && unsafe { strnlen(data, MAX) } > MAX - REFRESH_PREFIX.len() {
-        return false;
-    }
-    unsafe { socket(false) }.is_some_and(|fd| {
-        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, unsafe { bytes(data) });
-        linux!(48, 210, fd.as_raw(), 1, 0, 0, 0, 0);
+    let data = if data.is_null() { c"".as_ptr() } else { data };
+    let len = unsafe { strnlen(data, MAX) };
+    return_if!(len > MAX - REFRESH_PREFIX.len(), false);
+    let data = unsafe { core::slice::from_raw_parts(data.cast(), len) };
+    socket(false).is_some_and(|fd| {
+        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, data);
+        unsafe { linux!(48, 210, fd.as_raw(), 1, 0, 0, 0, 0) };
         ok
     })
 }
 
-fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
-    let req = request.to_bytes();
+fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
     if req == b"status" {
         let mut digits = NumBuffer::new();
         return match read_agent_epoch() {
@@ -64,19 +70,19 @@ fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
         };
     }
     let (op, args, prefix) = match req {
-        b"detach" | b"try_detach" | b"try detach" => (DETACH, null(), "err detach "),
-        _ => match request.to_bytes_with_nul().strip_prefix(REFRESH_PREFIX) {
-            Some(args) => (REFRESH, args.as_ptr().cast(), "err refresh "),
-            None => return b"unknown\n",
+        b"detach" | b"try_detach" | b"try detach" => (DETACH, &[][..], "err detach "),
+        _ => match req.strip_prefix(REFRESH_PREFIX) {
+            Some(args) if !args.contains(&0) => (REFRESH, args, "err refresh "),
+            _ => return b"unknown\n",
         },
     };
     PENDING.store(true, SeqCst);
     // Only refresh has a deadline. Detach waits for ownership.
-    let update = || unsafe { update_session(op, args) };
+    let update = || update_session(op, args);
     let mut rc = update();
     let mut retries = 0..100;
     while rc == BUSY && !req.starts_with(b"try") && (op == DETACH || retries.next().is_some()) {
-        unsafe { usleep(10000) };
+        usleep(10000);
         rc = update();
     }
     PENDING.store(false, SeqCst);
@@ -110,9 +116,7 @@ fn serve(client: OwnedFd) {
                 while n > 0 && matches!(req[n - 1], 0 | 10 | 13) {
                     n -= 1;
                 }
-                req[n] = 0;
-                let request = CStr::from_bytes_with_nul(&req[..=n]).unwrap_or(c"");
-                send(&client, reply(request, &mut [0; 64]));
+                send(&client, reply(&req[..n], &mut [0; 64]));
                 return;
             }
             k if k > 0 => n += k as usize,
@@ -127,13 +131,13 @@ fn serve(client: OwnedFd) {
         }
     }
 }
-unsafe extern "C" fn worker(_: Ptr) -> Ptr {
+extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(SeqCst) {
-        let fd = linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0);
+        let fd = unsafe { linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0) };
         if let Some(client) = unsafe { OwnedFd::from_raw(fd as i32) } {
             serve(client);
         } else if fd != EINTR && LISTENER.load(SeqCst) >= 0 {
-            unsafe { usleep(10000) };
+            usleep(10000);
         }
     }
     null_mut()
@@ -142,14 +146,12 @@ pub(super) fn stop_agent_ipc() {
     // Only the thread that takes the listener back owns it.
     drop(unsafe { OwnedFd::from_raw(LISTENER.swap(-1, SeqCst)) });
 }
-pub(super) unsafe fn start_agent_ipc() -> bool {
+pub(super) fn start_agent_ipc() -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if !bpftime_agent_injected.load(SeqCst) && !unsafe { (*agent_config()).enable_agent_ipc }
-        || STARTED.swap(true, SeqCst)
-    {
-        return false;
-    }
-    let fd = some_or_return!(unsafe { socket(true) }, false);
+    let enabled =
+        bpftime_agent_injected.load(SeqCst) || unsafe { (*agent_config()).enable_agent_ipc };
+    return_if!(!enabled || STARTED.swap(true, SeqCst), false);
+    let fd = some_or_return!(socket(true), false);
     LISTENER.store(fd.into_raw(), SeqCst);
     let mut tid = 0;
     if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0 {

@@ -60,13 +60,12 @@ pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
 
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
     let slot = some_or_return!(p.helpers.get_mut(id as usize), INVALID);
-    let vm = some_or_return!(unsafe { p.vm.cast::<Vm>().as_mut() }, -1);
-    let label = if name.is_null() {
-        c""
-    } else {
-        unsafe { CStr::from_ptr(name) }
+    // The live VM retains the supplied label and function until destruction.
+    let rc = unsafe {
+        let vm = some_or_return!(p.vm.cast::<Vm>().as_mut(), -1);
+        let name = if name.is_null() { c"".as_ptr() } else { name };
+        vm.register(id, CStr::from_ptr(name), func)
     };
-    let rc = unsafe { vm.register(id, label, func) };
     if rc == 0 {
         p.signal_ready = false;
         *slot = audit::registered(signal_safe(id, func.cast()));
@@ -93,8 +92,8 @@ pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i
     p.reset(true);
     p.loaded = false;
     p.native = None;
-    let vm = unsafe { p.vm.cast::<Vm>().as_mut() };
-    p.native = vm.and_then(|v| unsafe { v.load_aot_object(data, len) });
+    let vm = p.vm.cast::<Vm>();
+    p.native = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
     p.loaded = p.native.is_some();
     return_if!(p.loaded, 0);
     unsafe { program_error(p, c"Program %s AOT load failed", -1, false) }
@@ -102,11 +101,10 @@ pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i
 pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     p.signal_ready = false;
     p.loaded = false;
-    if destroy || p.aot || p.native.is_none() {
-        p.native = None;
-        if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
-            vm.unload();
-        }
+    return_if!(!destroy && !p.aot && p.native.is_some(), 0);
+    p.native = None;
+    if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
+        vm.unload();
     }
     if destroy {
         unsafe { ebpf_destroy(p.vm.cast()) };
@@ -114,38 +112,36 @@ pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     0
 }
 pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
-    return_if!(p.is_null() || !p.is_aligned(), INVALID);
-    let len = some_or_return!(unsafe { (*p).code_len() }, INVALID);
+    return_if!(!p.is_aligned(), INVALID);
     // A second link to an armed trap must not take an exclusive borrow.
-    return_if!(signal && unsafe { (*p).signal_ready }, 0);
-    return_if!(signal && !unsafe { (*p).loaded }, INVALID);
+    let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
+    let len = some_or_return!(state.code_len(), INVALID);
+    return_if!(signal && state.signal_ready, 0);
+    return_if!(signal && !state.loaded, INVALID);
     let p = unsafe { &mut *p };
     let device = p.is_device();
     let vm = p.vm.cast::<Vm>();
     let unsupported = -sys::ENOTSUP as i32;
-    let jit = match signal {
-        // The VM still reports uBPF when the signal handler runs an AOT image.
-        true if p.aot && p.native.is_some() => None,
-        true => unsafe { vm.as_ref() }.map(|_| Vm::NAME.to_bytes()),
-        false => {
-            p.reset(false);
-            p.loaded = false;
-            // Device backends consume the original instructions and resolve their own helpers.
-            if !device {
-                let rc = unsafe { ebpf_load(vm, p.data, len, None) };
-                if rc < 0 {
-                    return unsafe { program_error(p, c"Program %s load failed (%d)", rc, false) };
-                }
+    let jit = if signal {
+        // AOT already has native code. Other signal links require the uBPF JIT.
+        !vm.is_null() && !(p.aot && p.native.is_some())
+    } else {
+        p.reset(false);
+        p.loaded = false;
+        // Device backends consume the original instructions and resolve their own helpers.
+        if !device {
+            let rc = unsafe { ebpf_load(vm, p.data, len, None) };
+            if rc < 0 {
+                return unsafe { program_error(p, c"Program %s load failed (%d)", rc, false) };
             }
-            (!backend.is_null()).then(|| unsafe { CStr::from_ptr(backend) }.to_bytes())
         }
-    };
+        !backend.is_null()
+    }
+    .then_some(Vm::NAME.to_bytes());
     let words = unsafe { instructions(p.data, p.count) };
-    // A signal link requires both the bytecode audit and the actual
-    // relocated helper implementations to pass before it can be armed.
-    let external = device
-        || (p.aot
-            && (!signal || unsafe { vm.as_ref() }.is_none_or(|v| !v.aot_signal_safe(signal_safe))));
+    // Signal links must also audit the relocated AOT helpers.
+    let external =
+        device || (p.aot && unsafe { vm.as_ref() }.is_none_or(|v| !v.aot_signal_safe(signal_safe)));
     let (pc, bits) = audit::validate(words, &p.helpers, signal, jit, external);
     let rejected = (pc as usize) < p.count;
     if !signal {
@@ -232,10 +228,9 @@ fn matches_rule(name: &[u8], index: i32, mut hit: impl FnMut(usize, u8) -> bool)
             .fold(false, |matched, (i, rule)| matched | hit(i, rule.nth))
     })
 }
-pub(crate) unsafe fn trigger(name: Name, index: i32) -> bool {
-    let t = some_or_return!(platform::tls(), false);
+pub(crate) fn trigger(t: &platform::Tls, name: &[u8], index: i32) -> bool {
     let hits: &core::cell::Cell<[u8]> = &t.hits;
-    matches_rule(unsafe { name_bytes(name) }, index, |i, nth| {
+    matches_rule(name, index, |i, nth| {
         let counter = some_or_return!(hits.as_slice_of_cells().get(i), false);
         t.dirty.set(true);
         counter.set(counter.get().saturating_add(1));
@@ -277,10 +272,8 @@ unsafe fn program(
 pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
     return_if!(!is_map(fd), 0);
     live_fds()
-        .any(|i| {
-            unsafe { program(i, -1) }
-                .is_some_and(|(code, _, _)| audit::map_fds(code, true).any(|map| map == fd))
-        })
+        .filter_map(|i| unsafe { program(i, -1) })
+        .any(|(code, _, _)| audit::map_fds(code, true).any(|map| map == fd))
         .into()
 }
 extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
