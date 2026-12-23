@@ -16,9 +16,9 @@ struct Error {
 extern "C" {
     fn frida_init();
     fn frida_deinit();
-    fn frida_injector_new() -> Handle;
+    fn frida_injector_new() -> Injector;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn frida_injector_new_inprocess() -> Handle;
+    pub fn frida_injector_new_inprocess() -> Injector;
     fn frida_injector_close_sync(injector: Handle, cancel: Handle, error: *mut *mut Error);
     fn frida_unref(obj: Handle);
     #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
@@ -55,17 +55,12 @@ pub fn with_frida<T>(run: impl FnOnce() -> T) -> T {
     }
 }
 
+#[repr(transparent)]
 pub struct Injector(Handle);
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Injector {
     pub fn handle(&self) -> Handle {
         self.0
-    }
-}
-pub fn injector(_inprocess: bool) -> Injector {
-    unsafe {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        bpftime_runtime::return_if!(_inprocess, Injector(frida_injector_new_inprocess()));
-        Injector(frida_injector_new())
     }
 }
 impl Drop for Injector {
@@ -94,8 +89,7 @@ pub fn call(
         let lib = path.as_ptr().cast_mut().cast();
         let mut err = null_mut();
         let (entry, data) = (entry.as_ptr(), data.as_ptr());
-        let obj = injector.handle();
-        let id = inject(obj, pid, lib, entry, data, null_mut(), &mut err);
+        let id = inject(injector.0, pid, lib, entry, data, null_mut(), &mut err);
         #[cfg(target_os = "linux")]
         _frida_g_bytes_unref(lib);
         let error = some_or_return!(err.as_ref(), Ok(id));
@@ -118,12 +112,11 @@ fn wait_thread(pid: i32) -> i32 {
         "aarch64" => &[73, 72, 101, 115, 22, 242, 260, 133, 441],
         _ => return pid,
     };
-    entries(format!("/proc/{pid}/task"))
-        .find_map(|e| {
-            let line = fs::read_to_string(e.path().join("syscall")).ok()?;
+    proc_ids(format!("/proc/{pid}/task"))
+        .find_map(|(tid, path)| {
+            let line = fs::read_to_string(path.join("syscall")).ok()?;
             let call = line.split_whitespace().next()?.parse().ok()?;
-            wait.contains(&call).then_some(())?;
-            e.file_name().to_str()?.parse().ok()
+            wait.contains(&call).then_some(tid)
         })
         .unwrap_or(pid)
 }
@@ -131,7 +124,7 @@ fn wait_thread(pid: i32) -> i32 {
 pub fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
     log!("info", "Injecting to {pid}");
     let result = with_frida(|| {
-        let injector = injector(false);
+        let injector = unsafe { frida_injector_new() };
         let path = path.as_os_str().as_bytes();
         #[cfg(target_os = "linux")]
         {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-use crate::{executable, shm_json, Result};
+use crate::{executable as exec, shm_json, Result};
 use bpftime_runtime::return_if;
 use std::io::{self, Write};
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
+use Command::*;
 
 const COMMANDS: &str = if cfg!(feature = "cuda") {
     "export,import,load,remove,run,run-on-cuda"
@@ -71,7 +72,7 @@ enum Command<'a> {
 fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut args = args.iter().map(AsRef::as_ref);
     let first = args.next().ok_or("a command is required")?;
-    return_if!(help(first.as_bytes()), Ok(Command::Help("")));
+    return_if!(help(first.as_bytes()), Ok(Help("")));
     let cmd = first.to_str().unwrap_or_default();
     let names = COMMANDS.split(',');
     if !names.clone().any(|s| s == cmd) {
@@ -97,8 +98,8 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut number = |arg: &OsStr, key: &str, min: u32| {
         let s = arg.to_string_lossy();
         let max = i32::MAX as u32;
-        let parsed = s.trim_ascii_start().parse::<u32>().ok();
-        if let Some(n) = parsed.filter(|n| (min..=max).contains(n)) {
+        let n = s.trim_ascii_start().parse::<u32>().ok();
+        if let Some(n) = n.filter(|n| (min..=max).contains(n)) {
             return n as i32;
         }
         error.get_or_insert_with(|| {
@@ -109,9 +110,9 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut id = 0;
     while let Some(arg) = args.next() {
         let raw = arg.as_bytes();
-        return_if!(help(raw), Ok(Command::Help(cmd)));
-        let long = raw.strip_prefix(b"--");
-        let run_option = long.is_some() || pos.len() == 2;
+        return_if!(help(raw), Ok(Help(cmd)));
+        let legacy = (cmd == "run" && pos.len() == 2).then_some(raw);
+        let key = raw.strip_prefix(b"--").or(legacy);
         let mut value = |name: &str, duplicate: bool| -> Result<_> {
             ensure!(!duplicate, "Duplicate argument");
             let v = args
@@ -120,14 +121,14 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
             ensure!(name == "type" || !option(v), "Too few arguments");
             Ok(v)
         };
-        match (cmd, long.unwrap_or(raw)) {
-            ("remove", b"prog") if long.is_some() => {
+        match (cmd, key) {
+            ("remove", Some(b"prog")) => {
                 prog = Some(number(value("prog", prog.is_some())?, "prog", 0))
             }
-            ("run", b"repeat") if run_option => {
+            ("run", Some(b"repeat")) => {
                 repeat = Some(number(value("repeat", repeat.is_some())?, "repeat", 1))
             }
-            ("run", b"type") if run_option => {
+            ("run", Some(b"type")) => {
                 let v = value("type", mode.is_some())?.to_string_lossy();
                 mode = Some(["JIT", "AOT", "INTERPRET"].into_iter().find(|&s| s == v)
                     .ok_or_else(|| format!("Invalid argument \"{v}\" - allowed options: {{JIT, AOT, INTERPRET}}"))?);
@@ -156,15 +157,13 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
         }
     }
     let missing = |field: &str| format!("{field}: 1 argument(s) expected. 0 provided.");
+    let (n, ty) = (repeat.unwrap_or(1), mode.unwrap_or("JIT"));
     let command = match (cmd, pos.as_slice()) {
-        ("remove", _) => Command::Remove(prog),
-        ("export", [path]) => Command::Export(Path::new(*path)),
-        ("import", [path]) => Command::Import(Path::new(*path)),
-        ("load", [_, json]) => Command::Load(id, json),
-        ("run", [_, path]) => {
-            let (n, ty) = (repeat.unwrap_or(1), mode.unwrap_or("JIT"));
-            Command::Run(id, Path::new(*path), n, ty)
-        }
+        ("remove", _) => Remove(prog),
+        ("export", [path]) => Export(Path::new(*path)),
+        ("import", [path]) => Import(Path::new(*path)),
+        ("load", [_, json]) => Load(id, json),
+        ("run", [_, path]) => Run(id, Path::new(*path), n, ty),
         ("run", _) => return Err(missing("data_file").into()),
         ("load", _) => return Err(missing("JSON").into()),
         #[cfg(feature = "cuda")]
@@ -176,7 +175,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
             if !matches!(values.len(), 0 | 1 | 7) && error.is_none() {
                 return Err("provide all six CUDA dimensions".into());
             }
-            Command::Cuda(program, dims)
+            Cuda(program, dims)
         }
         #[cfg(feature = "cuda")]
         ("run-on-cuda", _) => return Err(missing("program").into()),
@@ -194,26 +193,26 @@ fn run(id: i32, path: &Path, repeat: i32, mode: &str) -> Result<()> {
     }
     ensure!(!path.is_dir(), "Data in file is a directory");
     let mut data = fs::read(path).map_err(|_| "Unable to open data in file")?;
-    executable::open(false)?;
-    let (ns, value) = executable::run(id, mode, &mut data, repeat)?;
+    exec::open(false)?;
+    let (ns, value) = exec::run(id, mode, &mut data, repeat)?;
     println!("Time taken: {ns} ns\nReturn value: {value}");
     Ok(())
 }
 
 fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
-    let error = |msg: std::fmt::Arguments| executable::log(minimum, 4, msg);
-    if matches!(cmd, Command::Import(_) | Command::Load(..)) {
-        executable::open(true)?;
+    let error = |msg: std::fmt::Arguments| exec::log(minimum, 4, msg);
+    if matches!(cmd, Import(_) | Load(..)) {
+        exec::open(true)?;
     }
     let result = match cmd {
-        Command::Help(name) => {
+        Help(name) => {
             print!("{}", usage(program, name));
             return Ok(0);
         }
-        Command::Load(fd, json) => shm_json::load(fd, json)
+        Load(fd, json) => shm_json::load(fd, json)
             .inspect_err(|e| error(format_args!("JSON load handler failed: {e}"))),
-        Command::Export(path) => {
-            let device = executable::shm_path();
+        Export(path) => {
+            let device = exec::shm_path();
             ensure!(
                 path.as_os_str() != device,
                 "Error: Output file cannot be the shared memory device file.\n\
@@ -222,24 +221,22 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
                 device.to_string_lossy(),
                 program.to_string_lossy()
             );
-            executable::open(false)?;
-            shm_json::export(path, |msg| executable::log(minimum, 2, msg))
+            exec::open(false)?;
+            shm_json::export(path, |msg| exec::log(minimum, 2, msg))
                 .inspect_err(|e| error(format_args!("Export to {} failed: {e}", path.display())))
         }
-        Command::Import(path) => shm_json::read(path).inspect_err(|e| {
+        Import(path) => shm_json::read(path).inspect_err(|e| {
             let path = path.display();
-            let reason: &dyn std::fmt::Display = match e.is::<io::Error>() {
-                true => &"open JSON import failed",
-                false => e,
-            };
+            let io_error = "open JSON import failed";
+            let reason: &dyn std::fmt::Display = if e.is::<io::Error>() { &io_error } else { e };
             error(format_args!("JSON import {path} failed: {reason}"));
         }),
-        Command::Remove(id) => return executable::remove(id).map(|_| 0),
-        Command::Run(id, path, repeat, mode) => return run(id, path, repeat, mode).map(|_| 0),
+        Remove(id) => return exec::remove(id).map(|_| 0),
+        Run(id, path, repeat, mode) => return run(id, path, repeat, mode).map(|_| 0),
         #[cfg(feature = "cuda")]
-        Command::Cuda(name, dims) => {
-            executable::open(false)?;
-            return executable::cuda(name, &dims);
+        Cuda(name, dims) => {
+            exec::open(false)?;
+            return exec::cuda(name, &dims);
         }
     };
     Ok(if result.is_ok() { 0 } else { -1 })
@@ -247,13 +244,11 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
 
 pub fn main(program: &OsStr, args: &[impl AsRef<OsStr>], minimum: i32) -> i32 {
     match parse(args) {
-        Ok(cmd) => dispatch(program, cmd, minimum).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            1
-        }),
-        Err(e) => {
-            eprint!("Error: {e}\n{}", usage(program, ""));
-            1
-        }
+        Err(e) => eprint!("Error: {e}\n{}", usage(program, "")),
+        Ok(cmd) => match dispatch(program, cmd, minimum) {
+            Ok(code) => return code,
+            Err(e) => eprintln!("{e}"),
+        },
     }
+    1
 }

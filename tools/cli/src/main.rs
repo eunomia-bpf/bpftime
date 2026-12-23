@@ -24,10 +24,12 @@ mod trace;
 
 type CliResult<T> = Result<T, String>;
 type Exit = CliResult<i32>;
+type Vars = Vec<(&'static str, OsString)>;
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
-fn entries(dir: impl AsRef<Path>) -> impl Iterator<Item = fs::DirEntry> {
-    fs::read_dir(dir).into_iter().flatten().flatten()
+fn proc_ids(dir: impl AsRef<Path>) -> impl Iterator<Item = (i32, PathBuf)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
 }
 
 const INT: i32 = 2;
@@ -36,11 +38,13 @@ const SIG_IGN: usize = 1;
 const TERM: i32 = 15;
 const TSTP: i32 = if cfg!(target_os = "macos") { 18 } else { 20 };
 
+type EnvPtr = *mut *mut c_char;
+
 #[allow(unsafe_code)]
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
     #[link_name = "_NSGetEnviron"]
-    fn environ() -> *mut *mut *mut c_char;
+    fn environ() -> *mut EnvPtr;
     fn signal(sig: i32, handler: usize) -> usize;
     safe fn kill(pid: i32, sig: i32) -> i32;
     safe fn raise(sig: i32) -> i32;
@@ -67,11 +71,11 @@ fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
     let file = |n: &str| format!("libbpftime-{n}{}", env::consts::DLL_SUFFIX);
     #[cfg(target_os = "linux")]
     if let Ok(exe) = env::current_exe() {
-        for root in exe.ancestors().skip(1).take(6) {
-            let built = |n: &str| root.join(n).join(file(n)).exists();
-            if !built("agent") || !built("syscall-server") {
-                continue;
-            }
+        let built = |root: &&Path| {
+            let has = |n: &str| root.join(n).join(file(n)).exists();
+            has("agent") && has("syscall-server")
+        };
+        if let Some(root) = exe.ancestors().skip(1).take(6).find(built) {
             let dir = match name {
                 "agent-transformer" => "attach/text_segment_transformer",
                 _ => name,
@@ -81,14 +85,12 @@ fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
                 log!("info", "Using {name} from build tree: {}", path.display());
                 return Ok(path);
             }
-            break;
         }
     }
     let path = install.join(file(name));
-    return_if!(
-        !path.exists(),
-        Err(format!("Library not found for {name}: {}", path.display()))
-    );
+    if !path.exists() {
+        return Err(format!("Library not found for {name}: {}", path.display()));
+    }
     Ok(path)
 }
 
@@ -112,9 +114,9 @@ fn spawn_error(cmd: &Command, e: io::Error) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
-fn environ() -> *mut *mut *mut c_char {
+fn environ() -> *mut EnvPtr {
     extern "C" {
-        static mut environ: *mut *mut c_char;
+        static mut environ: EnvPtr;
     }
     &raw mut environ
 }
@@ -122,13 +124,15 @@ fn environ() -> *mut *mut *mut c_char {
 #[allow(unsafe_code)]
 fn inherited() -> Vec<CString> {
     // Snapshot before starting any worker threads. Even entries without '=' survive.
-    let mut entries = Vec::new();
-    let mut p = unsafe { *environ() };
-    while let Some(&entry) = unsafe { p.as_ref() }.filter(|s| !s.is_null()) {
-        entries.push(unsafe { CStr::from_ptr(entry) }.to_owned());
-        p = p.wrapping_add(1);
+    unsafe {
+        let mut p = *environ();
+        let mut entries = Vec::new();
+        while let Some(&entry) = p.as_ref().filter(|s| !s.is_null()) {
+            entries.push(CStr::from_ptr(entry).to_owned());
+            p = p.add(1);
+        }
+        entries
     }
-    entries
 }
 
 #[allow(unsafe_code)]
@@ -158,9 +162,9 @@ fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsStri
         let pair = CString::new([prefix.as_bytes(), value.as_bytes()].concat()).unwrap();
         // Keep the first position, replacing that entry and dropping later copies.
         let mut replacement = Some(pair);
-        entries.retain_mut(|e| match e.as_bytes().starts_with(prefix.as_bytes()) {
-            false => true,
-            true => replacement.take().map(|v| *e = v).is_some(),
+        entries.retain_mut(|e| {
+            !e.as_bytes().starts_with(prefix.as_bytes())
+                || replacement.take().map(|v| *e = v).is_some()
         });
         entries.extend(replacement);
     }
@@ -168,30 +172,39 @@ fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsStri
     let mut envp: Vec<_> = entries.iter().map(|e| e.as_ptr() as usize).collect();
     envp.push(0);
     // Only the child changes environ. Keep both allocations live through execvp.
-    let install = move || {
-        let _keep_alive = &entries;
-        unsafe { *environ() = envp.as_mut_ptr().cast() };
-        Ok(())
-    };
-    unsafe { cmd.pre_exec(install) };
+    unsafe {
+        cmd.pre_exec(move || {
+            let _keep_alive = &entries;
+            *environ() = envp.as_mut_ptr().cast();
+            Ok(())
+        });
+    }
     len
 }
 
-fn spawn(cmd: &mut Command) -> io::Result<Child> {
-    cmd.spawn()
-        .inspect(|child| CHILD.store(child.id() as i32, Relaxed))
+struct Forwarding;
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        CHILD.store(0, Relaxed);
+    }
+}
+
+fn spawn(cmd: &mut Command) -> io::Result<(Child, Forwarding)> {
+    let child = cmd.spawn()?;
+    CHILD.store(child.id() as i32, Relaxed);
+    Ok((child, Forwarding))
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(128 + status.signal().unwrap_or(0))
 }
 
-fn run(mut cmd: Command) -> Exit {
+fn run(mut cmd: Command, vars: Vars) -> Exit {
+    child_env(&mut cmd, inherited(), &vars);
     let result = match spawn(&mut cmd) {
-        Ok(mut child) => child.wait(),
+        Ok((mut child, _forward)) => child.wait(),
         Err(e) => return Ok(spawn_error(&cmd, e)),
     };
-    CHILD.store(0, Relaxed);
     let status = result.map_err(|e| format!("wait: {e}"))?;
     match (status.signal(), status.code()) {
         (Some(sig), _) => log!("error", "Program exited by signal {sig}"),
@@ -336,7 +349,7 @@ struct Options<'a> {
     comm: &'a OsStr,
     syscall: bool,
     rocm: bool,
-    vars: Vec<(&'static str, OsString)>,
+    vars: Vars,
     args: VecDeque<&'a OsStr>,
     output: Option<OsString>,
 }
@@ -374,16 +387,13 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
                 _ => return Err(unknown()),
             }
         } else if sub.is_empty() {
-            let command = COMMANDS.iter().find(|row| arg == row.0);
-            opts.sub = command
-                .ok_or_else(|| format!("Unknown command: {text}\n"))?
-                .0;
+            let cmd = COMMANDS.iter().find(|row| arg == row.0);
+            opts.sub = cmd.ok_or_else(|| format!("Unknown command: {text}\n"))?.0;
             continue;
         } else if sub == "attach" {
             if opts.pid.is_some() {
-                return Err(format!(
-                    "Maximum number of positional arguments exceeded, failed to parse '{text}'\n"
-                ));
+                let msg = "Maximum number of positional arguments exceeded";
+                return Err(format!("{msg}, failed to parse '{text}'\n"));
             }
             opts.pid = Some(number(arg)?);
             continue;
@@ -427,8 +437,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
         }
         return_if!(opts.output.is_some(), Ok(opts));
     }
-    opts.args = args;
-    Ok(opts)
+    Ok(Options { args, ..opts })
 }
 
 fn launch(input: &[OsString]) -> Exit {
@@ -439,12 +448,12 @@ fn launch(input: &[OsString]) -> Exit {
         let _ = io::stdout().write_all(text.as_bytes());
         return Ok(0);
     }
-    if sub == "attach" && opts.pid.is_none() {
-        return Err("PID: 1 argument(s) expected. 0 provided.\n".to_owned());
-    }
-    let install = opts.install.or_else(|| var_os("HOME").map(default_install));
-    let install = install.ok_or("-i: required.\n")?;
+    let missing = "PID: 1 argument(s) expected. 0 provided.\n";
+    return_if!(sub == "attach" && opts.pid.is_none(), Err(missing.into()));
+    let home = || var_os("HOME").map(default_install);
+    let install = opts.install.or_else(home).ok_or("-i: required.\n")?;
     let lib = |name| library(&install, name);
+    let pair = |name| lib("agent").and_then(|arg| lib(name).map(|path| (path, arg)));
     let mut target = opts.pid.unwrap_or(-1);
     let (path, arg) = match sub {
         "" if !input.is_empty() => return Ok(0),
@@ -454,8 +463,7 @@ fn launch(input: &[OsString]) -> Exit {
         "load" => (lib("syscall-server")?, PathBuf::new()),
         "trace" => {
             target = trace::target(target, opts.comm)?;
-            let agent = lib("agent")?;
-            (lib("syscall-server")?, agent)
+            pair("syscall-server")?
         }
         _ if opts.rocm && opts.syscall => {
             return Err("--rocm and --enable-syscall-trace cannot be combined".into())
@@ -463,16 +471,12 @@ fn launch(input: &[OsString]) -> Exit {
         _ if opts.rocm && !cfg!(rocm) => {
             return Err("--rocm requires a build with BPFTIME_ENABLE_ROCM_ATTACH=ON".into())
         }
-        _ if opts.syscall => {
-            let agent = lib("agent")?;
-            (lib("agent-transformer")?, agent)
-        }
+        _ if opts.syscall => pair("agent-transformer")?,
         _ => (lib("agent")?, PathBuf::new()),
     };
-    return_if!(
-        sub == "attach",
-        attach(target, &path, arg.as_os_str()).map(|_| 0)
-    );
+    if sub == "attach" {
+        return attach(target, &path, arg.as_os_str()).map(|_| 0);
+    }
     let Some(exe) = opts.args.pop_front() else {
         let _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);
@@ -483,8 +487,8 @@ fn launch(input: &[OsString]) -> Exit {
     match sub {
         #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
         "load" => {
-            if let Some(code) = static_loader::run(&mut cmd, &path, &mut vars) {
-                return Ok(code);
+            if let Some(images) = static_loader::images(&cmd, &path) {
+                return Ok(static_loader::run(cmd, images, vars));
             }
         }
         "trace" => return trace::run(target, &arg, path, cmd),
@@ -513,16 +517,13 @@ fn launch(input: &[OsString]) -> Exit {
     if !opts.rocm {
         vars.extend(preload(path, arg));
     }
-    child_env(&mut cmd, inherited(), &vars);
-    run(cmd)
+    run(cmd, vars)
 }
 
 fn main() {
-    std::process::exit(entry());
-}
-pub extern "C" fn entry() -> i32 {
     handle(&[INT, TERM, TSTP], Some(forward));
-    launch(&env::args_os().skip(1).collect::<Vec<_>>()).unwrap_or_else(|e| {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let status = launch(&args).unwrap_or_else(|e| {
         if e.ends_with('\n') {
             eprint!("{e}");
             let _ = io::stderr().write_all(usage("").as_bytes());
@@ -532,7 +533,8 @@ pub extern "C" fn entry() -> i32 {
             log!("error", "{e}")
         }
         1
-    })
+    });
+    std::process::exit(status);
 }
 
 #[cfg(test)]
