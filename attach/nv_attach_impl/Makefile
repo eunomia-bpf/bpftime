@@ -23,7 +23,7 @@ $(obj)/libfrida-gum.a: $(wildcard $(root)/third_party/frida/frida-gum-devkit-*-l
 
 $(obj)/compiler.o: pass/compiler.cpp | $(obj)
 	$(CXX) $(CXXFLAGS) -I$(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
-$(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(root)/tools/bpftimetool/src/json.rs $(shell find $(root)/vm/llvm-jit/compiler -name '*.rs' -o -name Cargo.toml) | $(obj)
+$(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(wildcard ../common/host/*.rs) ../common/host/Cargo.toml $(shell find $(root)/vm/llvm-jit/compiler -name '*.rs' -o -name Cargo.toml) | $(obj)
 	+$(cargo) --manifest-path pass/Cargo.toml --target-dir $(obj)
 	$(LD) -r -u ptx_process -u ptx_config -u ptx_compile -u ptx_free -o $@ $(obj)/release/libptxpass.a
 	objcopy -R .llvmbc -R .llvmcmd --wildcard --keep-global-symbol='ptx_*' --keep-global-symbol=DW.ref.rust_eh_personality $@

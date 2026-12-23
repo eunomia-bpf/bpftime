@@ -196,7 +196,7 @@ pub(super) fn tid_offset() -> Option<usize> {
         let base: *const u8;
         core::arch::asm!("mov {}, fs:[0]",out(reg)base);
         if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
-            let id = linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32;
+            let id = bpftime_attach_common::sys::tid();
             return core::iter::once(0x2d0)
                 .chain((0x100..=0x600).step_by(4))
                 .find(|&i| base.add(i).cast::<i32>().read() == id);

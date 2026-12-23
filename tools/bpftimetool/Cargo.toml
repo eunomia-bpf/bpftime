@@ -16,6 +16,7 @@ rocm = []
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
+bpftime_host = { path = "../../attach/common/host" }
 bpftime-nv-attach-impl = { path = "../../attach/nv_attach_impl", optional = true }
 bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
 bpftime_kernel_user_map = { path = "../../attach/kernel_user_map_impl", optional = true }
@@ -27,3 +28,6 @@ bpftime_runtime = { path = "../../runtime", features = ["std"] }
 [[bin]]
 name = "bpftimetool"
 required-features = ["cli"]
+
+[build-dependencies]
+bpftime_build = { path = "../build" }

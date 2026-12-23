@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT
-use std::{env, path::PathBuf, process::Command};
+use std::{env, process::Command};
 
 pub fn link() {
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let release = out
-        .ancestors()
-        .find(|d| d.ends_with("build"))
-        .unwrap()
-        .parent()
-        .unwrap()
-        .with_file_name("release");
+    let release = crate::output::profile().with_file_name("release");
     let arg = |s: &str| println!("cargo:rustc-link-arg={s}");
     println!("cargo:rerun-if-env-changed=BPFTIME_CUDA_ROOT");
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");

@@ -3,6 +3,7 @@
 pub(super) mod common;
 use super::*;
 use arch::Regs;
+use bpftime_attach_base::Helper;
 use std::thread;
 use std::time::{Duration, Instant};
 

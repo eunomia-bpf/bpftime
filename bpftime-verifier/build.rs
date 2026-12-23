@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[path = "../tools/build/native.rs"]
-mod native;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(provider)");
@@ -26,7 +24,7 @@ fn main() {
         }
     }
     sources.sort();
-    native::archive(
+    bpftime_build::native::archive(
         "prevail",
         "CXX",
         &[

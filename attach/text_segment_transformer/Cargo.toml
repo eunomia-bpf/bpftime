@@ -10,3 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
 bpftime_attach_common = { path = "../common" }
+
+[build-dependencies]
+bpftime_build = { path = "../../tools/build" }

@@ -26,11 +26,11 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 mod aot;
-mod elf;
+pub mod elf;
 mod patch;
 mod ubpf;
 pub use aot::ebpf_load_aot_object;
-pub use patch::Insn;
+pub use patch::{insn, Insn};
 pub use ubpf::ebpf_compile;
 use ubpf::*;
 

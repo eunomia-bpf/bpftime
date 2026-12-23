@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+use bpftime_attach_base::{register_helpers, release};
+use bpftime_runtime::{Ops, Register, Run};
 
 use core::ffi::c_void;
 use core::ptr::{from_ref, null, null_mut};
@@ -16,7 +18,6 @@ mod patch;
 mod signal;
 mod state;
 
-extern crate bpftime_attach_base;
 extern crate bpftime_runtime;
 
 const ENTRY: i32 = 6;
@@ -146,10 +147,8 @@ pub unsafe extern "C" fn bpftime_trap_attach(
 }
 
 type Ptr = *mut c_void;
-type Addr = Ptr;
 #[cfg(test)]
 type Str = *const core::ffi::c_char;
-include!("../../common/ops.rs");
 #[cfg(test)]
 #[path = "../tests/unit/api_test.rs"]
 mod api;
@@ -162,7 +161,10 @@ mod audit;
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
         use bpftime_runtime::{bpftime_callback_state, Override};
-        let Override { set: Some(f), data } = (*bpftime_callback_state()).override_cb else {
+        let Some(state) = bpftime_callback_state().as_ref() else {
+            return -os::EINVAL as u64;
+        };
+        let Override { set: Some(f), data } = state.override_cb else {
             return -os::EINVAL as u64;
         };
         f(data, 0, value);

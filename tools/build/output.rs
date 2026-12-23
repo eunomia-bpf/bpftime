@@ -2,7 +2,7 @@
 use std::{env, path::PathBuf};
 
 pub fn profile() -> PathBuf {
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let out = crate::native::out();
     out.ancestors()
         .find(|d| d.ends_with("build"))
         .unwrap()

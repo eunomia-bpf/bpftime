@@ -4,9 +4,11 @@ use std::fmt::Write;
 
 mod abi;
 pub mod guard;
-mod protocol;
-use protocol::Result;
-pub use protocol::{json, parse_response, request, Config};
+pub use bpftime_host::{
+    json,
+    protocol::{parse_response, request, Config},
+};
+use bpftime_host::{protocol, Result};
 mod patch;
 use json::Json;
 pub use patch::{kernel, reads};

@@ -10,14 +10,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 llvm-aot = ["llvmbpf-compiler"]
+llvmbpf-compiler = ["dep:llvmbpf-compiler", "dep:bpftime_vm"]
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
 bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
 llvmbpf-compiler = { path = "../../vm/llvm-jit/compiler", optional = true }
-
-[dev-dependencies]
-bpftime_vm = { path = "../../vm/vm-core", features = ["std"] }
+bpftime_vm = { path = "../../vm/vm-core", features = ["std"], optional = true }
 
 [[example]]
 name = "aot_conformance"
@@ -33,3 +32,6 @@ lto = true
 codegen-units = 1
 
 [workspace]
+
+[build-dependencies]
+bpftime_build = { path = "../../tools/build" }

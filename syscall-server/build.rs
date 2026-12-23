@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
-#[path = "../tools/build/cuda.rs"]
-mod cuda;
-#[path = "../tools/build/output.rs"]
-mod output;
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    cuda::link();
-    output::library("bpftime-syscall-server");
+    bpftime_build::cuda::link();
+    bpftime_build::output::library("bpftime-syscall-server");
     println!("cargo:rustc-link-arg-cdylib=-Wl,--wrap=isatty");
     println!("cargo:rustc-check-cfg=cfg(native_tests)");
     println!("cargo:rerun-if-env-changed=BPFTIME_TEST_RSP");

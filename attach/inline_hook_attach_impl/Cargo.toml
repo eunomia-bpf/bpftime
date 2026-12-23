@@ -9,8 +9,9 @@ autotests = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+bpftime_attach_base = { path = "../base_attach_impl" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
-bpftime_attach_common = { path = "../common" }
+bpftime_attach_common = { path = "../common", features = ["inline-hook"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
@@ -28,7 +29,6 @@ crate-type = ["cdylib"]
 required-features = ["bpftime_inline_hook"]
 
 [dev-dependencies]
-bpftime_attach_base = { path = "../base_attach_impl" }
 bpftime_syscall_trace = { path = "../syscall_trace_attach_impl" }
 
 [lints.rust]

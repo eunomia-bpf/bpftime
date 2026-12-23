@@ -20,7 +20,7 @@ for native clients and device backends.
 | `simple_attach_impl` | Header-only helper for a single string-configured callback |
 
 Frida and Trap share the Linux loader resolver in `common/src/uprobe.rs` (feature `uprobe`).
-Inline probes use the maps scanner in `common/` directly.
+The standalone inline backend selects the maps-based resolver with the `inline-hook` feature.
 
 ## Syscall interception
 

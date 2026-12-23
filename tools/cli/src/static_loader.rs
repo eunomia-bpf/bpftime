@@ -29,7 +29,6 @@ unsafe extern "C" {
     fn getenv(name: Text) -> Text;
     #[link_name = "process_vm_writev"]
     fn vm_write(pid: i32, src: &Iovec, n: usize, dst: &Iovec, m: usize, flags: usize) -> isize;
-    fn dladdr(addr: Handle, info: *mut [Text; 4]) -> i32;
     fn frida_get_main_context() -> Handle;
     fn _frida_g_main_context_iteration(ctx: Handle, block: i32) -> i32;
     fn _frida_g_main_context_invoke(ctx: Handle, cb: Callback, data: Handle);
@@ -457,10 +456,10 @@ pub fn run(
 ) -> Option<i32> {
     let program = load(&executable(cmd.get_program())?, None)?;
     let libraries = || {
-        let mut dl = [std::ptr::null(); 4];
+        let mut dl = elf::DlInfo::default();
         let path = unsafe {
-            (dladdr(getenv as Handle, &mut dl) != 0 && !dl[0].is_null()).then_some(())?;
-            OsStr::from_bytes(CStr::from_ptr(dl[0]).to_bytes())
+            (elf::dladdr(getenv as Handle, &mut dl) != 0 && !dl.file.is_null()).then_some(())?;
+            OsStr::from_bytes(CStr::from_ptr(dl.file).to_bytes())
         };
         let server = load(server_path, Some(c"bpftime_syscall_server_main"))?;
         Some((server, load(Path::new(path), Some(c"__environ"))?))

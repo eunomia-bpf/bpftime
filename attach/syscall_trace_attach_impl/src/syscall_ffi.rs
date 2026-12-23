@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
 pub use super::syscall_table::bpftime_trace_parse;
-use super::syscall_table::{self, Probe, DEFAULT};
+use super::syscall_table::{Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
-use super::{Addr, Override, Str};
+use super::{Addr, Str};
+use bpftime_attach_base::{enter, release};
 use bpftime_attach_common::linux;
-use bpftime_runtime::bpftime_backend;
+use bpftime_runtime::{bpftime_backend, bpftime_callback_state, Ops, Override, Run};
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, mem::MaybeUninit, ptr::null_mut};
 
 pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
-include!("../../common/ops.rs");
 
 pub fn begin() -> bool {
-    unsafe { super::enter().is_some() }
+    unsafe { enter().is_some() }
 }
 pub fn leave() {
-    unsafe { (*super::bpftime_callback_state()).depth = 0 }
+    if let Some(state) = unsafe { bpftime_callback_state().as_mut() } {
+        state.depth = 0;
+    }
 }
 
 #[repr(C)]
@@ -103,7 +105,6 @@ unsafe extern "C" fn bpftime_trace_arm(t: Addr, f: Run, p: Addr, e: Addr, k: i32
 
 extern "C" {
     fn __errno_location() -> *mut Cell<i32>;
-    fn syscall(nr: isize, ...) -> isize;
 }
 
 // On Linux ARM, 0x10000 is O_DIRECT.
@@ -133,9 +134,7 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     (id >= 0).then_some(id)
 }
 
-pub fn tid() -> i32 {
-    unsafe { syscall(syscall_table::GETTID as isize) as i32 }
-}
+pub use bpftime_attach_common::sys::tid;
 
 pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
     let slot = unsafe { &*__errno_location() };
@@ -152,7 +151,10 @@ impl Trace {
         }
         let mut value = None;
         let slot = unsafe {
-            let state = super::bpftime_callback_state();
+            let state = bpftime_callback_state();
+            if state.is_null() {
+                return None;
+            }
             &*(&raw mut (*state).override_cb).cast::<Cell<Override>>()
         };
         let old = slot.replace(Override {

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT
-#[path = "../tools/build/cuda.rs"]
-mod cuda;
-#[path = "../tools/build/output.rs"]
-mod output;
 fn main() {
-    cuda::link();
+    bpftime_build::cuda::link();
     if cfg!(feature = "uprobes") {
         fixtures();
     }
-    output::library("bpftime-agent");
+    bpftime_build::output::library("bpftime-agent");
     println!(
         "cargo:rustc-env=PRELOAD={}/libbpftime-agent.so",
-        output::profile().display()
+        bpftime_build::output::profile().display()
     );
 }
 
@@ -47,6 +43,6 @@ fn fixtures() {
     }
     println!(
         "cargo:rustc-env=TRANSFORMER={}/libbpftime-agent-transformer.so",
-        output::profile().display()
+        bpftime_build::output::profile().display()
     );
 }
