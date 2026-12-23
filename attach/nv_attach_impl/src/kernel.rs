@@ -1,10 +1,13 @@
 #![allow(unsafe_code)]
 //! Kernel-shared arrays use the same slab header across processes. Only the
 //! opening process owns the descriptor, mmap and device registration.
-use super::device;
+use crate::{
+    device,
+    maps::{Data, Key},
+    Addr,
+};
 use bpftime_runtime::return_if;
 use std::{
-    ffi::c_void,
     mem::size_of_val,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr,
@@ -14,19 +17,12 @@ use std::{
 unsafe extern "C" {
     safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
     fn bpf_obj_get_info_by_fd(fd: i32, info: &mut [u32; 6], len: &mut u32) -> i32;
-    fn bpf_map_lookup_elem(fd: i32, key: &u32, value: *mut u8) -> i32;
-    fn bpf_map_update_elem(fd: i32, key: &u32, value: *const u8, flags: u64) -> i32;
+    fn bpf_map_lookup_elem(fd: i32, key: &u32, value: Data) -> i32;
+    fn bpf_map_update_elem(fd: i32, key: &u32, value: Key, flags: u64) -> i32;
     fn bpf_map_delete_elem(fd: i32, key: &u32) -> i32;
     safe fn getpagesize() -> i32;
-    pub fn mmap(
-        p: *mut c_void,
-        len: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        off: i64,
-    ) -> *mut c_void;
-    fn munmap(p: *mut c_void, len: usize) -> i32;
+    pub fn mmap(p: Addr, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Addr;
+    fn munmap(p: Addr, len: usize) -> i32;
     fn cuMemHostRegister_v2(base: usize, len: usize, flags: u32) -> i32;
     fn cuMemHostUnregister(base: usize) -> i32;
 }
@@ -71,11 +67,6 @@ pub struct Array {
     pub token: u64,
 }
 impl Array {
-    // Keep the writable tail derived from the slab pointer. A shared
-    // reference to the header grants no write access to the values.
-    fn data(&self, p: *mut Self) -> *mut u8 {
-        p.cast::<u8>().wrapping_add(8 + self.offset)
-    }
     pub fn close(&self) {
         let mut view = VIEWS[self.slot as usize].lock().unwrap();
         if matches!(&*view,Slot::Open(v) if v.token==self.token) {
@@ -124,27 +115,24 @@ impl Array {
         *slot = Slot::Open(view);
         Ok(result)
     }
-    pub unsafe fn address(p: *mut Self) -> u64 {
-        let array = unsafe { &*p };
-        return_if!(!array.external, device::device_pointer(array.data(p)));
-        array
-            .with_view(|v| {
-                v.registered = v.registered
-                    || (v.base != 0 && (unsafe { cuMemHostRegister_v2(v.base, v.bytes, 3) }) == 0);
-                if v.registered {
-                    device::device_pointer(v.base as _)
-                } else {
-                    0
-                }
-            })
-            .unwrap_or(0)
+    pub fn address(&self, data: Data) -> u64 {
+        return_if!(!self.external, device::device_pointer(data));
+        self.with_view(|v| {
+            v.registered = v.registered
+                || (v.base != 0 && (unsafe { cuMemHostRegister_v2(v.base, v.bytes, 3) }) == 0);
+            if v.registered {
+                device::device_pointer(v.base as _)
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
     }
-    pub unsafe fn access(p: *mut Self, i: u32, op: Op) -> Result<*mut u8, i32> {
-        let array = unsafe { &*p };
-        return_if!(i >= array.count, Err(-2));
-        let size = array.size as usize;
-        let direct = |base: *mut u8| {
-            let p = unsafe { base.add(i as usize * size) };
+    pub unsafe fn access(&self, data: Data, i: u32, op: Op) -> Result<Data, i32> {
+        return_if!(i >= self.count, Err(-2));
+        let size = self.size as usize;
+        let direct = |base: Data| {
+            let p = base.wrapping_add(i as usize * size);
             match op {
                 Op::Lookup => (),
                 Op::Update(src, _) => unsafe { ptr::copy(src, p, size) },
@@ -152,21 +140,23 @@ impl Array {
             }
             Ok(p)
         };
-        return_if!(!array.external, direct(array.data(p)));
-        array.with_view(|v| {
+        return_if!(!self.external, direct(data));
+        self.with_view(|v| {
             return_if!(v.base != 0, direct(v.base as _));
             let fd = v.fd.as_raw_fd();
-            let rc = match op {
-                Op::Lookup => unsafe { bpf_map_lookup_elem(fd, &i, array.data(p)) },
-                Op::Update(src, flags) => unsafe { bpf_map_update_elem(fd, &i, src, flags) },
-                Op::Delete => unsafe { bpf_map_delete_elem(fd, &i) },
+            let rc = unsafe {
+                match op {
+                    Op::Lookup => bpf_map_lookup_elem(fd, &i, data),
+                    Op::Update(src, flags) => bpf_map_update_elem(fd, &i, src, flags),
+                    Op::Delete => bpf_map_delete_elem(fd, &i),
+                }
             };
-            (rc >= 0).then(|| array.data(p)).ok_or(rc)
+            (rc >= 0).then_some(data).ok_or(rc)
         })?
     }
 }
 pub enum Op {
     Lookup,
-    Update(*const u8, u64),
+    Update(Key, u64),
     Delete,
 }

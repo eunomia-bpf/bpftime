@@ -3,6 +3,7 @@
 use bpftime_attach_common::elf as host;
 use bpftime_runtime::{return_if, some_or_return};
 use host::word;
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -54,24 +55,18 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     })
 }
 
-fn fatbin_size(mut data: &[u8]) -> usize {
-    let mut total = 0;
-    while data.len() >= 16 && word(data, 0, 4) == 0xba55ed50 {
-        let header = word(data, 6, 2);
-        let len = some_or_return!(header.checked_add(word(data, 8, 8)), 0);
-        return_if!(
-            header < 16 || len > data.len() || len > MAX_FATBIN - total,
-            0
-        );
-        total += len;
-        data = &data[len..];
-    }
-    total
-}
-
+pub const FATBIN_MAGIC: u32 = 0xba55ed50;
 pub const MAX_FATBIN: usize = 512 << 20;
 pub fn fatbin(bytes: &[u8]) -> &[u8] {
-    &bytes[..fatbin_size(bytes)]
+    let mut data = bytes;
+    while data.len() >= 16 && word(data, 0, 4) == FATBIN_MAGIC as usize {
+        let header = word(data, 6, 2);
+        let len = some_or_return!(header.checked_add(word(data, 8, 8)), &[]);
+        return_if!(header < 16 || len > data.len(), &[]);
+        data = &data[len..];
+        return_if!(bytes.len() - data.len() > MAX_FATBIN, &[]);
+    }
+    &bytes[..bytes.len() - data.len()]
 }
 
 #[derive(Default)]
@@ -93,20 +88,13 @@ impl Images {
         let mut info = host::DlInfo::default();
         // dladdr fills info and owns the returned NUL-terminated name.
         let name = unsafe {
-            (!addr.is_null()
-                && host::dladdr(addr, &mut info) != 0
-                && info.addr == addr
-                && !info.name.is_null())
-            .then_some(())?;
+            return_if!(addr.is_null() || host::dladdr(addr, &mut info) == 0, None);
+            return_if!(info.addr != addr || info.name.is_null(), None);
             CStr::from_ptr(info.name)
         };
         (!name.is_empty()).then(|| name.to_owned())
     }
-    pub fn resolve<'a>(
-        &'a self,
-        addr: usize,
-        symbol: Option<&'a CStr>,
-    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+    pub fn resolve<'a>(&'a self, addr: usize, symbol: Option<&'a CStr>) -> Option<Cow<'a, [u8]>> {
         let name = symbol.or_else(|| lookup(&self.symbols, addr))?.to_bytes();
         let stub = some_or_return!(name.strip_prefix(b"__device_stub__"), Some(name.into()));
         Some(if stub.is_empty() || stub.starts_with(b"_") {
@@ -121,11 +109,9 @@ impl Images {
 #[allow(unsafe_code)]
 unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     let images = unsafe { &mut *data.cast::<Images>() };
-    let path = if m.name.is_null() || unsafe { *m.name } == 0 {
-        c"/proc/self/exe"
-    } else {
-        unsafe { CStr::from_ptr(m.name) }
-    };
+    // The loader supplies a NUL-terminated name or a null/empty main image.
+    let path = unsafe { m.name.as_ref().map(|_| CStr::from_ptr(m.name)) };
+    let path = path.filter(|p| !p.is_empty()).unwrap_or(c"/proc/self/exe");
     let path = OsStr::from_bytes(path.to_bytes());
     let mut elf = some_or_return!(File::open(path).ok().and_then(open), 0);
     elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
@@ -135,21 +121,14 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
     // Borrow only the readable part of this image until the callback returns.
     let mapped = |addr: usize, size: usize| {
         (addr != 0 && size <= isize::MAX as usize).then_some(())?;
-        headers
-            .iter()
-            .map(host::program)
-            .filter(|h| h.kind == 1 && h.flags & 4 != 0)
-            .find_map(|h| {
-                let start = m.bias.checked_add(h.vaddr)?;
-                h.filesz
-                    .checked_sub(addr.checked_sub(start)?)
-                    .filter(|&n| n > 0)
-            })
-            .and_then(|n| {
-                let len = n.min(size);
-                addr.checked_add(len)?;
-                Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
-            })
+        let available = headers.iter().map(host::program).find_map(|h| {
+            (h.kind == 1 && h.flags & 4 != 0).then_some(())?;
+            let offset = addr.checked_sub(m.bias.checked_add(h.vaddr)?)?;
+            h.filesz.checked_sub(offset).filter(|&n| n != 0)
+        })?;
+        let len = size.min(available);
+        addr.checked_add(len)?;
+        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
     };
     let mut send = |bytes: &[u8]| {
         let bin = fatbin(bytes);
@@ -162,9 +141,10 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
         let Some(addr) = m.bias.checked_add(offset) else {
             return;
         };
-        let Some(bytes) = mapped(addr, len).filter(|b| b.len() == len) else {
+        let Some(bytes) = mapped(addr, len) else {
             return;
         };
+        return_if!(bytes.len() != len);
         return_if!(name == c".nv_fatbin", send(bytes));
         for w in bytes.windows(24).step_by(8) {
             if word(w, 0, 4) == 0x466243b1 {
@@ -227,9 +207,9 @@ mod tests {
     fn concatenated_fatbins_are_bounded() {
         let hdr = *b"\x50\xed\x55\xba\x01\0\x10\0\0\0\0\0\0\0\0\0";
         let mut data = hdr.repeat(2);
-        assert_eq!(fatbin_size(&data), 32);
+        assert_eq!(fatbin(&data).len(), 32);
         data[24..].fill(255);
-        assert_eq!(fatbin_size(&data), 0);
-        assert_eq!(fatbin_size(&data[..15]), 0);
+        assert_eq!(fatbin(&data).len(), 0);
+        assert_eq!(fatbin(&data[..15]).len(), 0);
     }
 }

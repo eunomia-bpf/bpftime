@@ -1,14 +1,23 @@
 #![allow(unsafe_code)]
 //! The runtime reserves and locks the slab. Only offsets into that slab and
 //! CUDA IPC export bytes survive a reopen at a different virtual address.
-use crate::device::{self, Handle};
+use crate::{
+    device::{self, Handle},
+    kernel::{Array, Op},
+    mailbox, Addr,
+};
 use bpftime_runtime::{return_if, some_or_return};
 use std::{
     alloc::Layout,
     ptr::{self, null_mut},
     sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::*},
 };
+use Storage::{Kernel, Regular};
 
+pub(super) type Data = *mut u8;
+pub(super) type Key = *const u8;
+const KERNEL: u32 = bpftime_runtime::GPU_KERNEL_SHARED_ARRAY_MAP as u32;
+const EBADF: i32 = -9;
 const HASH: u32 = 1501;
 const PER_THREAD: u32 = 1502;
 const DEVICE: u32 = 1503;
@@ -87,6 +96,17 @@ impl Map {
         device::release(self.slot, self.token);
         None
     }
+    // The caller holds the slab lock. The key can refer to the scratch value,
+    // so borrow only the disjoint bucket region, never the whole slab.
+    // Both borrows must end before unlocking or releasing the caller's key.
+    unsafe fn buckets<'a>(&self, data: Data, key: Key) -> (&'a mut [u8], Option<&'a [u8]>) {
+        let bytes = (4 + self.key_size) * self.buckets;
+        unsafe {
+            let table = std::slice::from_raw_parts_mut(data.add(self.stride), bytes);
+            let key = (!key.is_null()).then(|| std::slice::from_raw_parts(key, self.key_size));
+            (table, key)
+        }
+    }
     // Only the hash table follows the scratch value. Buckets can be unaligned.
     fn index(&self, table: &[u8], key: &[u8], insert: bool) -> Result<usize, i32> {
         return_if!(self.buckets == 0, Err(ENOENT));
@@ -99,22 +119,17 @@ impl Map {
         }
         Err(if insert { ENOSPC } else { ENOENT })
     }
-}
-impl Map {
-    // The slab lock gives exclusive access to the buckets, never to the
-    // scratch value, which may itself be an input to this operation.
-    unsafe fn access(id: i32, key: *const u8, op: Op) -> Result<*mut u8, i32> {
-        let (p, kind) = unsafe { live(id) }.ok_or(EBADF)?;
+    unsafe fn access(id: i32, key: Key, op: Op) -> Result<Data, i32> {
+        let storage = unsafe { live(id, None) }.ok_or(EBADF)?;
         locked(id, || {
             if key.is_null() || matches!(op, Op::Update(v, _) if v.is_null()) {
                 return Err(EINVAL);
             }
-            if kind == KERNEL {
-                return unsafe { Array::access(p.cast(), key.cast::<u32>().read_unaligned(), op) };
-            }
-            let p = p.cast::<Map>();
-            let m = unsafe { &*p };
-            let data = unsafe { p.add(1) }.cast::<u8>();
+            let index = || unsafe { key.cast::<u32>().read_unaligned() };
+            let (m, data) = match storage {
+                Kernel(a, data) => return unsafe { a.access(data, index(), op) },
+                Regular(m, data) => (m, data),
+            };
             let write = matches!(op, Op::Update(..));
             match op {
                 _ if m.kind == RING => return Err(ENOTSUP),
@@ -123,12 +138,10 @@ impl Map {
                 _ => (),
             }
             let (i, bucket) = if m.kind == HASH {
-                let width = 4 + m.key_size;
-                let table = unsafe {
-                    std::slice::from_raw_parts_mut(data.add(m.stride), width * m.buckets)
-                };
-                let key = unsafe { std::slice::from_raw_parts(key, m.key_size) };
+                let (table, key) = unsafe { m.buckets(data, key) };
+                let key = key.ok_or(EINVAL)?;
                 let i = m.index(table, key, write)?;
+                let width = 4 + key.len();
                 let b = &mut table[i * width..][..width];
                 if matches!(op, Op::Delete) {
                     b[0] = 0;
@@ -136,16 +149,13 @@ impl Map {
                 }
                 (i, write.then_some((b, key)))
             } else {
-                (
-                    (unsafe { key.cast::<u32>().read_unaligned() }) as usize,
-                    None,
-                )
+                (index() as usize, None)
             };
             return_if!(i >= m.entries, Err(if write { E2BIG } else { ENOENT }));
             return_if!(matches!(op, Op::Update(_, 1)), Err(EEXIST));
             let off = i * m.stride;
             if !m.device() {
-                let p = unsafe { data.add(off) };
+                let p = data.wrapping_add(off);
                 if let Op::Update(value, _) = op {
                     unsafe { ptr::copy(value, p, m.stride) };
                 }
@@ -182,13 +192,6 @@ impl Map {
         })
     }
 }
-// All pointers below are borrowed for the call. The runtime owns the slab
-// allocation and provides the same shared lock across descriptor aliases.
-use crate::{
-    kernel::{Array, Op},
-    mailbox, Addr,
-};
-
 // Matches the device constant array, including both padding regions.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -203,24 +206,8 @@ pub struct Info {
     threads: u64,
 }
 const _: () = assert!(size_of::<Info>() * 1024 == 40960);
-impl Info {
-    fn new(a: &MapAttr) -> Self {
-        Self {
-            enabled: 1,
-            key: a.key_size,
-            size: a.value_size,
-            count: a.max_ents,
-            kind: a.ty as u32,
-            ..Self::default()
-        }
-    }
-}
-
-const KERNEL: u32 = 1504;
-const EBADF: i32 = -9;
-
 // The runtime lends the unpublished slot for synchronous reservation retries.
-pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> *mut u8) -> i32 {
+pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> Data) -> i32 {
     return_if!(id as usize >= device::SLOTS, EBADF);
     let slot = id as usize;
     let kind = a.ty as u32;
@@ -255,27 +242,26 @@ pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> *mu
     }
     let threads = match kind {
         HOST | DEVICE | HASH => 1,
-        PER_THREAD_HOST => a.gpu_thread_count.max(1) as usize,
+        PER_THREAD_HOST => a.gpu_thread_count,
         PER_THREAD | RING => {
             let cfg = unsafe { &*config_ptr() };
-            let n = if cfg.has_map_gpu_thread_count {
+            if cfg.has_map_gpu_thread_count {
                 cfg.map_gpu_thread_count
             } else {
                 a.gpu_thread_count
-            };
-            n.max(1) as usize
+            }
         }
         _ => return ENOTSUP,
-    };
+    }
+    .max(1) as usize;
     let stride = match kind {
         RING => size.checked_add(8),
         _ => size.checked_mul(threads),
     };
-    let Some(stride) = stride else { return E2BIG };
-    let buckets = if kind == HASH {
-        hash_next_prime(entries)
-    } else {
-        0
+    let stride = some_or_return!(stride, E2BIG);
+    let buckets = match kind {
+        HASH => hash_next_prime(entries),
+        _ => 0,
     };
     let mut map = Map {
         slot,
@@ -312,12 +298,11 @@ pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> *mu
     }
 }
 pub fn release(map: &Map, retire: bool) {
-    if map.device() {
-        if retire {
-            map.retired.store(true, Release);
-        }
-        device::release(map.slot, map.token);
+    return_if!(!map.device());
+    if retire {
+        map.retired.store(true, Release);
     }
+    device::release(map.slot, map.token);
 }
 fn next_index(index: Option<usize>, count: usize) -> Result<u32, i32> {
     match index.filter(|&i| i < count) {
@@ -340,21 +325,22 @@ unsafe fn drain(
     };
     fence(Acquire);
     for i in 0..threads {
-        let h = unsafe { data.add(i * thread_bytes) };
-        if unsafe { h.add(16).cast::<u32>().read_unaligned() } != 0 {
-            break;
-        }
-        if !h.cast::<AtomicU64>().is_aligned() {
-            break;
-        }
-        let head = unsafe { AtomicU64::from_ptr(h.cast()) };
-        let tail = unsafe { AtomicU64::from_ptr(h.add(8).cast()) };
+        let h = data.wrapping_add(i * thread_bytes);
+        // The ring layout covers each aligned pair of atomics and the dirty word.
+        let (head, tail) = unsafe {
+            let dirty = h.add(16).cast::<u32>().read_unaligned();
+            let words = h.cast::<AtomicU64>();
+            if dirty != 0 || !words.is_aligned() {
+                break;
+            }
+            (&*words, &*words.add(1))
+        };
         if head.load(Acquire) != tail.load(Acquire) {
             let index = head.fetch_add(1, SeqCst) as usize % entries;
-            let page = unsafe { h.add(HEADER + index * stride) };
+            let page = h.wrapping_add(HEADER + index * stride);
             let n = unsafe { page.cast::<u64>().read_unaligned() };
             if n <= (stride - 8) as u64 {
-                emit(unsafe { page.add(8) }, n)
+                emit(page.wrapping_add(8), n)
             }
         }
     }
@@ -366,23 +352,39 @@ pub struct Header {
     kind: u32,
     creator: i32,
 }
-unsafe fn live(id: i32) -> Option<(*mut Header, u32)> {
+// Keep the writable tail derived from the original slab pointer, outside
+// the shared reference to the checked header.
+enum Storage<'a> {
+    Kernel(&'a Array, Data),
+    Regular(&'a Map, Data),
+}
+// The runtime keeps the slab live for the call and shares a lock across
+// descriptor aliases. The returned borrow must not escape that call.
+unsafe fn live<'a>(id: i32, expected: Option<u32>) -> Option<Storage<'a>> {
     let kind = map_type(id);
     return_if!(!map_is_gpu(kind), None);
-    let p = bpftime_map_storage(id).cast::<Header>();
+    return_if!(expected.is_some_and(|k| k != kind as u32), None);
+    let p = bpftime_map_storage(id).cast::<u8>();
     return_if!(p.is_null(), None);
     let kind = kind as u32;
-    let layout = if kind == KERNEL {
-        Layout::new::<Array>()
-    } else {
-        Layout::new::<Map>()
+    let layout = match kind {
+        KERNEL => Layout::new::<Array>(),
+        _ => Layout::new::<Map>(),
     };
     let (base, len) = state_mapping()?;
     let offset = p.addr().checked_sub(base.addr())?;
-    if !p.addr().is_multiple_of(layout.align()) || layout.size() > len.checked_sub(offset)? {
-        return None;
+    (p.addr().is_multiple_of(layout.align()) && layout.size() <= len.checked_sub(offset)?)
+        .then_some(())?;
+    // Check the common prefix before borrowing either complete layout.
+    unsafe {
+        return_if!((*p.cast::<Header>()).kind != kind, None);
+        Some(if kind == KERNEL {
+            let a = &*p.cast::<Array>();
+            Kernel(a, p.wrapping_add(8 + a.offset))
+        } else {
+            Regular(&*p.cast(), p.wrapping_add(size_of::<Map>()))
+        })
     }
-    ((unsafe { (*p).kind }) == kind).then_some((p, kind))
 }
 fn locked<T>(id: i32, f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     with_map_lock(id, 0, |lock| {
@@ -393,77 +395,63 @@ fn locked<T>(id: i32, f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
 }
 // Only the final release reaches here. Importers close hash views without
 // retiring the creator's allocation.
-pub unsafe fn destroy(data: *mut u8) {
-    let p = data.cast::<Header>();
-    let local = unsafe { (*p).creator } == std::process::id() as i32;
-    match unsafe { (*p).kind } {
-        KERNEL => unsafe { (*p.cast::<Array>()).close() },
-        HASH => release(unsafe { &*p.cast() }, local),
-        DEVICE | PER_THREAD => release(unsafe { &*p.cast() }, true),
-        _ => (),
+pub unsafe fn destroy(data: Data) {
+    // The common prefix selects which allocation the runtime is releasing.
+    unsafe {
+        let h = &*data.cast::<Header>();
+        match h.kind {
+            KERNEL => (*data.cast::<Array>()).close(),
+            HASH => release(&*data.cast(), h.creator == std::process::id() as i32),
+            DEVICE | PER_THREAD => release(&*data.cast(), true),
+            _ => (),
+        }
     }
 }
 
 /// # Safety
 /// Keep the map live and provide a readable key of the map's key size.
 /// Copy the borrowed result before its storage is reused or freed.
-pub unsafe extern "C" fn lookup(id: i32, key: *const u8, _sys: bool) -> *mut u8 {
+pub unsafe extern "C" fn lookup(id: i32, key: Key, _sys: bool) -> Data {
     unsafe { Map::access(id, key, Op::Lookup) }.unwrap_or(null_mut())
 }
 /// # Safety
 /// Keep the map live and provide a readable key and full value buffer,
 /// including all thread slots for per-thread maps.
-pub unsafe extern "C" fn update(
-    id: i32,
-    key: *const u8,
-    value: *const u8,
-    flags: u64,
-    _sys: bool,
-) -> i64 {
-    unsafe { Map::access(id, key, Op::Update(value, flags)) }
-        .err()
-        .unwrap_or(0)
-        .into()
+pub unsafe extern "C" fn update(id: i32, key: Key, value: Key, flags: u64, _sys: bool) -> i64 {
+    unsafe { Map::access(id, key, Op::Update(value, flags)) }.map_or_else(i64::from, |_| 0)
 }
 /// # Safety
 /// Keep the map live and provide a readable key of the map's key size.
-pub unsafe extern "C" fn delete(id: i32, key: *const u8, _sys: bool) -> i64 {
-    unsafe { Map::access(id, key, Op::Delete) }
-        .err()
-        .unwrap_or(0)
-        .into()
+pub unsafe extern "C" fn delete(id: i32, key: Key, _sys: bool) -> i64 {
+    unsafe { Map::access(id, key, Op::Delete) }.map_or_else(i64::from, |_| 0)
 }
 /// # Safety
 /// Keep the map live. `key` must be null or readable for one key and `out`
 /// must be writable for one key.
-pub unsafe extern "C" fn next_key(id: i32, key: *const u8, out: *mut u8, _sys: bool) -> i32 {
-    let (p, kind) = some_or_return!(unsafe { live(id) }, EBADF);
+pub unsafe extern "C" fn next_key(id: i32, key: Key, out: Data, _sys: bool) -> i32 {
+    let storage = some_or_return!(unsafe { live(id, None) }, EBADF);
     locked(id, || {
-        return_if!(kind == RING, Err(ENOTSUP));
+        return_if!(
+            matches!(storage, Regular(m, _) if m.kind == RING),
+            Err(ENOTSUP)
+        );
         return_if!(out.is_null(), Err(EINVAL));
-        let map = p.cast::<Map>();
-        if kind == HASH {
-            let m = unsafe { &*map };
-            let width = 4 + m.key_size;
-            let data = unsafe { map.add(1) }.cast::<u8>();
-            let table =
-                unsafe { std::slice::from_raw_parts(data.add(m.stride), width * m.buckets) };
-            let first = (!key.is_null())
-                .then(|| unsafe { std::slice::from_raw_parts(key, m.key_size) })
-                .and_then(|k| m.index(table, k, false).ok())
-                .map_or(0, |i| i + 1);
-            let next = table
-                .chunks_exact(width)
-                .skip(first)
-                .find(|b| b[0] != 0)
-                .ok_or(ENOENT)?;
-            unsafe { ptr::copy(next[4..].as_ptr(), out, m.key_size) };
-            return Ok(());
-        }
-        let count = if kind == KERNEL {
-            (unsafe { (*p.cast::<Array>()).count }) as usize
-        } else {
-            unsafe { (*map).entries }
+        let count = match storage {
+            Kernel(a, _) => a.count as usize,
+            Regular(m, _) if m.kind != HASH => m.entries,
+            Regular(m, data) => {
+                let (table, key) = unsafe { m.buckets(data, key) };
+                let first = key
+                    .and_then(|k| m.index(table, k, false).ok())
+                    .map_or(0, |i| i + 1);
+                let next = table
+                    .chunks_exact(4 + m.key_size)
+                    .skip(first)
+                    .find(|b| b[0] != 0)
+                    .ok_or(ENOENT)?;
+                unsafe { ptr::copy(next[4..].as_ptr(), out, m.key_size) };
+                return Ok(());
+            }
         };
         let index =
             (!key.is_null()).then(|| (unsafe { key.cast::<u32>().read_unaligned() }) as usize);
@@ -476,27 +464,21 @@ pub unsafe extern "C" fn next_key(id: i32, key: *const u8, out: *mut u8, _sys: b
 /// # Safety
 /// Keep the map storage for `id` mapped and live throughout the call.
 pub unsafe fn thread_count(id: i32) -> u64 {
-    unsafe { live(id) }
-        .filter(|&(_, kind)| kind != KERNEL)
-        .map_or(0, |(p, _)| (unsafe { (*p.cast::<Map>()).threads }) as u64)
+    match unsafe { live(id, None) } {
+        Some(Regular(m, _)) => m.threads as u64,
+        _ => 0,
+    }
 }
 /// # Safety
 /// Keep the ring and `ctx` live while polling. `emit` may read each record
 /// only for the duration of the callback.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
+pub unsafe fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
     return_if!(!crate::register(), ENOTSUP);
-    let Some((p, RING)) = (unsafe { live(id) }) else {
+    let Some(Regular(m, data)) = (unsafe { live(id, Some(RING)) }) else {
         return EBADF;
     };
-    let p = p.cast::<Map>();
-    let m = unsafe { &*p };
-    let data = unsafe { p.add(1) }.cast();
-    unsafe {
-        drain(data, m.stride, m.entries, m.threads, |p, n| {
-            emit(p, n, ctx.cast())
-        })
-    };
+    let send = |p, n| unsafe { emit(p, n, ctx.cast()) };
+    unsafe { drain(data, m.stride, m.entries, m.threads, send) };
     0
 }
 
@@ -506,27 +488,32 @@ pub unsafe fn descriptors() -> Vec<Info> {
     for (i, out) in info.iter_mut().enumerate() {
         let id = i as i32;
         let Ok((a, _)) = map_info(id) else { continue };
-        let mut desc = Info::new(&a);
+        let mut desc = Info {
+            enabled: 1,
+            key: a.key_size,
+            size: a.value_size,
+            count: a.max_ents,
+            kind: a.ty as u32,
+            ..Info::default()
+        };
         if map_is_gpu(a.ty) {
-            let Some((p, kind)) = (unsafe { live(id) }) else {
+            let Some(storage) = (unsafe { live(id, Some(desc.kind)) }) else {
                 continue;
             };
-            if a.ty as u32 != kind || (imported && !unsafe { mailbox::register() }) {
+            if imported && !unsafe { mailbox::register() } {
                 continue;
             }
-            if kind == KERNEL {
-                desc.buffer = unsafe { Array::address(p.cast()) };
-            } else {
-                let map = p.cast::<Map>();
-                let m = unsafe { &*map };
-                desc.threads = m.threads as u64;
-                let host = unsafe { map.add(1) }.cast();
-                desc.buffer = match (m.device(), imported) {
-                    (true, _) => m.device_address(imported),
-                    (_, true) => device::device_pointer(host),
-                    _ => host as u64,
-                };
-            }
+            desc.buffer = match storage {
+                Kernel(a, data) => a.address(data),
+                Regular(m, host) => {
+                    desc.threads = m.threads as u64;
+                    match (m.device(), imported) {
+                        (true, _) => m.device_address(imported),
+                        (_, true) => device::device_pointer(host),
+                        _ => host as u64,
+                    }
+                }
+            };
             if desc.buffer == 0 {
                 continue;
             }
@@ -541,21 +528,16 @@ fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
     let threads = std::mem::size_of_val(ring) / bytes;
     let mut values = vec![];
     // Every complete thread is backed by aligned words in this slice.
+    let data = ring.as_mut_ptr().cast();
     unsafe {
-        drain(
-            ring.as_mut_ptr().cast(),
-            stride,
-            entries,
-            threads,
-            |p, n| {
-                assert_eq!(n as usize, stride - 8);
-                values.push(match n {
-                    4 => u64::from(p.cast::<u32>().read_unaligned()),
-                    8 => p.cast::<u64>().read_unaligned(),
-                    _ => unreachable!(),
-                });
-            },
-        );
+        drain(data, stride, entries, threads, |p, n| {
+            assert_eq!(n as usize, stride - 8);
+            values.push(match n {
+                4 => u64::from(p.cast::<u32>().read_unaligned()),
+                8 => p.cast::<u64>().read_unaligned(),
+                _ => unreachable!(),
+            });
+        });
     }
     values
 }

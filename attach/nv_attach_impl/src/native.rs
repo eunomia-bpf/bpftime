@@ -9,9 +9,10 @@ use crate::{
 use bpftime_attach_common::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
-    bpftime_initialize_global_shm, bpftime_map_lookup_elem_with_origin, bpftime_map_storage,
-    bpftime_map_update_elem_with_origin, bpftime_map_value_size_from_syscall, bpftime_maps_create,
-    bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
+    bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,
+    bpftime_map_lookup_elem_with_origin as lookup_elem, bpftime_map_storage,
+    bpftime_map_update_elem_with_origin as update_elem, bpftime_map_value_size_from_syscall,
+    bpftime_maps_create, bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
 };
 use std::{
     ffi::{CStr, CString},
@@ -68,6 +69,7 @@ fn compiler_recovers_from_invalid_input() {
         let api = Compiler::load().unwrap();
         let h = (api.create)();
         assert_ne!(h, 0);
+        let _compiler = crate::OnDrop(|| (api.destroy)(h));
         for src in [SIMPLE, c"invalid", SIMPLE] {
             let ok = src == SIMPLE;
             let rc = (api.compile)(h, src.as_ptr(), [c"--gpu-name=sm_75".as_ptr()].as_ptr(), 1);
@@ -82,7 +84,6 @@ fn compiler_recovers_from_invalid_input() {
                 assert_eq!(n, 0)
             }
         }
-        (api.destroy)(h);
     }
 }
 #[test]
@@ -109,10 +110,8 @@ fn compile_map_lookup_program() {
     let ptx = std::str::from_utf8(&code).unwrap();
     assert!(ptx.contains(".visible .entry bpf_main"));
     assert!(!ptx.contains(".visible .func bpf_main"));
-    assert!(Compiler::load()
-        .unwrap()
-        .build(&code, "sm_75", false)
-        .is_some());
+    let compiler = Compiler::load().unwrap();
+    assert!(compiler.build(&code, "sm_75", false).is_some());
 }
 
 fn create(fd: i32, attr: MapAttr) -> i32 {
@@ -132,19 +131,14 @@ macro_rules! unsafe_shm_test {
 }
 unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     let key = std::ptr::from_ref(&1u32).cast();
-    let lookup = |fd| bpftime_map_lookup_elem_with_origin(fd, key, true).cast::<u32>();
-    let update = |value: u32| {
-        bpftime_map_update_elem_with_origin(7, key, (&raw const value).cast(), 0, true)
-    };
+    let lookup = |fd| lookup_elem(fd, key, true).cast::<u32>();
+    let update = |value: u32| update_elem(7, key, (&raw const value).cast(), 0, true);
+    let prefix = state.name.as_bytes();
     let objects = || {
         std::fs::read_dir("/dev/shm")
             .unwrap()
             .flatten()
-            .filter(|f| {
-                f.file_name()
-                    .as_encoded_bytes()
-                    .starts_with(state.name.as_bytes())
-            })
+            .filter(|f| f.file_name().as_encoded_bytes().starts_with(prefix))
             .count()
     };
     let baseline = objects();
@@ -164,15 +158,9 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         a.ty = kind;
         assert_eq!(create(7, a), 7);
         assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
-        assert!(bpftime_map_lookup_elem_with_origin(7, null(), true).is_null());
-        assert_eq!(
-            bpftime_map_update_elem_with_origin(7, null(), key, 0, true),
-            -22
-        );
-        assert_eq!(
-            bpftime_runtime::bpftime_map_delete_elem_with_origin(7, null(), true),
-            -22
-        );
+        assert!(lookup_elem(7, null(), true).is_null());
+        assert_eq!(update_elem(7, null(), key, 0, true), -22);
+        assert_eq!(delete_elem(7, null(), true), -22);
         assert!(in_shm(bpftime_map_storage(7).cast()));
         let p = lookup(7);
         assert!(!p.is_null() && in_shm(p.cast()));
@@ -259,7 +247,7 @@ fn live(p: u64) -> bool {
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     let ctx = crate::mailbox::create().unwrap();
-    let host = ctx.host;
+    let host = ctx.host();
     (*host).op = 14;
     (*host).request.store(1, Release);
     for _ in 0..100 {
@@ -282,14 +270,11 @@ unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
     assert_eq!(create(7, a), 7);
     let key = std::ptr::from_ref(&0u32).cast();
     let value = std::ptr::from_ref(&42u64).cast();
-    assert_eq!(
-        bpftime_map_update_elem_with_origin(7, key, value, 0, true),
-        0
-    );
+    assert_eq!(update_elem(7, key, value, 0, true), 0);
     assert_eq!(maps_dup(7, 8), 8);
     bpftime_close(7);
     assert_eq!(create(7, a), 7);
-    let old = bpftime_map_lookup_elem_with_origin(8, key, true);
+    let old = lookup_elem(8, key, true);
     assert!(!old.is_null());
     assert_eq!(*old.cast::<u64>(), 42);
     bpftime_close(7);
@@ -369,13 +354,7 @@ unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
 fn bundled_passes_select_and_patch_only_matching_kernels() {
     use passes::{Pipeline, Probe};
     let mut pipeline = Pipeline::new(Compiler::load().unwrap());
-    let select = |ty, name| {
-        pipeline
-            .passes
-            .iter()
-            .position(|p| p.matches(ty, name))
-            .unwrap()
-    };
+    let select = |ty, name| pipeline.select(ty, name).unwrap();
     let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
     assert_ne!(entry, capture);
     assert_ne!(entry, ret);
