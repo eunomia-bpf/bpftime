@@ -97,7 +97,7 @@ theorem shadow_gate {sys : SystemAssumptions} {h cb} (check : Allowed sys h cb) 
   rw [rc,shadow_status _ bit] at accepted
   simp at accepted
 
-theorem window_bound {h : Hook} (build : Built h) : h.window.len ≤ 32 := by
+theorem window_bound {sys : SystemAssumptions} {h : Hook} (build : Built sys h) : h.window.len ≤ 32 := by
   cases build with
   | intel _ _ _ _ _ _ _ emit _ len _ _ => rw [len]; exact (intel_backup _ _ _ _ _ _ _ _ emit).1
   | arm _ _ _ _ _ _ emit _ len _ => rw [len,(arm_backup _ _ _ _ _ _ _ emit).1]; decide
@@ -107,25 +107,32 @@ theorem window_bound {h : Hook} (build : Built h) : h.window.len ≤ 32 := by
 def LiveSafe (sys : SystemAssumptions) (h : Hook) :=
   h.got = 0#usize → h.plan.live = true → h.quiescentLive = true →
     (h.singleThread = true ∨ h.allParked = true) ∧ h.signalsMasked = true ∧
-    (∀ pc ∈ h.savedPCs, pc.val < h.window.start.toNat ∨
-      h.window.start.toNat + h.window.len ≤ pc.val) ∧
+    CompleteSnapshot sys h ∧
+    (∀ t, sys.liveThread h.id.val t → t ≠ 0 →
+      ∃ pc, (t,pc) ∈ h.savedPCs ∧ sys.parkedPC h.id.val t = some pc ∧
+        (pc.val < h.window.start.toNat ∨ h.window.start.toNat + h.window.len ≤ pc.val)) ∧
     sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h
 
-theorem live_safe {sys : SystemAssumptions} {h : Hook} (build : Built h)
+theorem live_safe {sys : SystemAssumptions} {h : Hook} (build : Built sys h)
     (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h) :
     LiveSafe sys h := by
   intro text live quiet
-  have checked : QuietWindow h := by
+  have checked : QuietWindow sys h := by
     cases build with
     | intel _ _ _ _ _ _ _ _ _ _ q _ => exact q
     | arm _ _ _ _ _ _ _ _ _ q => exact q
     | slot nonzero _ _ => exact False.elim (nonzero text)
-  obtain ⟨gate, pcs⟩ := checked quiet
+  obtain ⟨gate, snapshot, pcs⟩ := checked quiet
   have accepted := (live_quiescence _ _ _).mp gate
   simp [live] at accepted
-  refine ⟨accepted.1, accepted.2, ?_, quietCaller quiet⟩
-  intro pc mem
-  obtain ⟨lo,hi,start,stop,outside⟩ := pcs pc mem
+  refine ⟨accepted.1, accepted.2, snapshot, ?_, quietCaller quiet⟩
+  intro t alive sibling
+  obtain ⟨_,_,_,coverage,saved⟩ := snapshot
+  obtain ⟨⟨tid,pc⟩, mem, eq⟩ := List.mem_map.mp ((coverage t).mpr ⟨alive,sibling⟩)
+  change tid = t at eq
+  subst tid
+  refine ⟨pc, mem, saved t pc mem, ?_⟩
+  obtain ⟨lo,hi,start,stop,outside⟩ := pcs t pc mem
   simpa [start,stop] using (pc_outside _ _ _).mp outside
 
 -- The actual emitted atomic window contains one decoded instruction and fits
@@ -145,7 +152,7 @@ def AtomicSafe (h : Hook) :=
     ∀ j : Nat, j < 8 → j < shift.val ∨ shift.val + len.val ≤ j →
       out.bv.extractLsb' (8*j) 8 = orig.bv.extractLsb' (8*j) 8
 
-theorem atomic_safe {h : Hook} (build : Built h) : AtomicSafe h := by
+theorem atomic_safe {sys : SystemAssumptions} {h : Hook} (build : Built sys h) : AtomicSafe h := by
   intro intel text live hot quiet
   cases build with
   | intel src pad body out p arch got emit atPC len checked padding =>

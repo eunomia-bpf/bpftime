@@ -475,38 +475,16 @@ structure Hook where
   singleThread : Bool := false
   signalsMasked : Bool := false
   allParked : Bool := false
-  savedPCs : List Usize := []
+  savedPCs : List (ThreadId × Usize) := []
   window : PatchWindow
   code : Usize
   page : Nat
   platform : Platform
 
--- The OS supplies a complete snapshot and keeps the siblings parked through
--- publication. The extracted predicate is checked on every interrupted PC.
-def QuietWindow (h : Hook) :=
-  h.quiescentLive = true →
-    lifecycle.live_quiescent h.plan.live (h.singleThread || h.allParked) h.signalsMasked = ok true ∧
-    ∀ pc ∈ h.savedPCs, ∃ lo hi : Usize,
-      lo.val = h.window.start.toNat ∧ hi.val = h.window.start.toNat + h.window.len ∧
-      lifecycle.pc_disjoint pc lo hi = ok true
-
--- The adapter projects the emitted patch or the exchanged pointer into
--- the pre-existing host address space.
-inductive Built (h : Hook) : Prop
-  | intel (input pad body out p) (arch : h.arm = false) (text : h.got = 0#usize)
-      (emit : patch.intel input pad h.target (h.plan.live && !h.quiescentLive) h.code body =
-        ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
-      (quiet : QuietWindow h)
-      (padding : pad.length = if h.plan.hotpatch then 5 else 0)
-  | arm (words body out p) (arch : h.arm = true) (text : h.got = 0#usize)
-      (emit : patch.arm64 words h.target (h.plan.live && !h.quiescentLive) h.code body =
-        ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
-      (quiet : QuietWindow h)
-  | slot (slot : h.got ≠ 0#usize) (atPC : h.window.start.toNat = h.got.val)
-      (len : h.window.len = 8)
-
 structure SystemAssumptions where
   -- External observations at the ABI boundary, indexed by thread or generation.
+  liveThread : Nat → ThreadId → Prop
+  parkedPC : Nat → ThreadId → Option Usize
   execLo : Usize
   execHi : Usize
   synchronized : ThreadId → Nat → Prop
@@ -527,6 +505,38 @@ structure SystemAssumptions where
   noForeignExecutor : Hook → Prop
   noSuspendedPatchPC : Hook → Prop
   caller : ∀ id, quiet id → outsideCount id = 0
+
+-- The writer is logical thread 0, as in publish and change. The OS reports
+-- live threads independently of the handler records for this generation.
+def CompleteSnapshot (sys : SystemAssumptions) (h : Hook) : Prop :=
+  (h.savedPCs.map Prod.fst).Nodup ∧
+  (h.singleThread = true → h.savedPCs = []) ∧
+  (h.allParked = true → h.savedPCs ≠ []) ∧
+  (∀ t, t ∈ h.savedPCs.map Prod.fst ↔ sys.liveThread h.id.val t ∧ t ≠ 0) ∧
+  ∀ t pc, (t,pc) ∈ h.savedPCs → sys.parkedPC h.id.val t = some pc
+
+def QuietWindow (sys : SystemAssumptions) (h : Hook) :=
+  h.quiescentLive = true →
+    lifecycle.live_quiescent h.plan.live (h.singleThread || h.allParked) h.signalsMasked = ok true ∧
+    CompleteSnapshot sys h ∧
+    ∀ t pc, (t,pc) ∈ h.savedPCs → ∃ lo hi : Usize,
+      lo.val = h.window.start.toNat ∧ hi.val = h.window.start.toNat + h.window.len ∧
+      lifecycle.pc_disjoint pc lo hi = ok true
+
+-- The adapter projects the emitted patch or the exchanged pointer into
+-- the pre-existing host address space.
+inductive Built (sys : SystemAssumptions) (h : Hook) : Prop
+  | intel (input pad body out p) (arch : h.arm = false) (text : h.got = 0#usize)
+      (emit : patch.intel input pad h.target (h.plan.live && !h.quiescentLive) h.code body =
+        ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
+      (quiet : QuietWindow sys h)
+      (padding : pad.length = if h.plan.hotpatch then 5 else 0)
+  | arm (words body out p) (arch : h.arm = true) (text : h.got = 0#usize)
+      (emit : patch.arm64 words h.target (h.plan.live && !h.quiescentLive) h.code body =
+        ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
+      (quiet : QuietWindow sys h)
+  | slot (slot : h.got ≠ 0#usize) (atPC : h.window.start.toNat = h.got.val)
+      (len : h.window.len = 8)
 
 -- A published window must pass the same non-executable preflight as
 -- reclamation, even when a live install temporarily retains execute access.
@@ -602,7 +612,7 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
   | attach (h : Hook) (cb : Nat) (restored : Bool) (r : registry.Registry)
       (free : s.live = none) (ptr : h.ptr ≠ 0#usize)
       (plan : lifecycle.plan h.target h.flags (decide (h.got ≠ 0#usize)) h.arm = ok (.Ok h.plan))
-      (build : Built h) (check : Allowed sys h cb)
+      (build : Built sys h) (check : Allowed sys h cb)
       (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h)
       (slot : s.reg.plan h.target h.got = ok (.Ok (h.idx,h.id)))
       (reserve : s.reg.reserve h.ptr h.target h.got = ok (.Ok h.id,r))
