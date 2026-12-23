@@ -20,8 +20,16 @@ macro_rules! or_return {
         }
     };
 }
+// Keep the kernel field order and C alignment for every syscall attribute.
+macro_rules! syscall_attrs {
+    ($($name:ident { $($fields:tt)* })*) => {$(
+        #[repr(C)]
+        #[derive(Default)]
+        struct $name { $($fields)* }
+    )*};
+}
 pub(super) mod bpf;
-mod fd;
+pub(super) mod fd;
 mod perf;
 
 unsafe extern "C" {
@@ -129,9 +137,7 @@ extern "C" fn disable() {
 fn init() -> bool {
     init_once(&STATE, starting, || {
         let _guard = Starting::enter();
-        if !resolve_all() || atexit(disable) != 0 {
-            return false;
-        }
+        return_if!(!resolve_all() || atexit(disable) != 0, false);
         unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
         KERNEL.store(utils::with_kernel(), Relaxed);
         log_output::setup_from_env(false);
@@ -166,9 +172,7 @@ impl Drop for Starting {
     }
 }
 pub(super) fn active() -> bool {
-    if starting() || !init() {
-        return false;
-    }
+    return_if!(starting() || !init(), false);
     let rc = utils::bpftime_start_up();
     if rc < 0 {
         disable()
@@ -180,13 +184,9 @@ pub(super) fn active() -> bool {
 struct Buffer(Ptr, usize);
 impl Buffer {
     fn new(len: usize) -> Result<Self, i32> {
-        if len == 0 {
-            return Ok(Self(null_mut(), 0));
-        }
+        return_if!(len == 0, Ok(Self(null_mut(), 0)));
         let addr = unsafe { mmap::call(null_mut(), len, 3, 0x22, -1, 0) };
-        if addr == MAP_FAILED || addr.is_null() {
-            return Err(-ENOMEM);
-        }
+        return_if!(addr == MAP_FAILED || addr.is_null(), Err(-ENOMEM));
         Ok(Self(addr, len))
     }
 }

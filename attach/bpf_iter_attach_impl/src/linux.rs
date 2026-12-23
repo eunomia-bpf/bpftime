@@ -81,7 +81,7 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
     Ok(id)
 }
 
-pub use registry::close;
+pub use registry::{close, duplicate, replace};
 
 #[forbid(unsafe_code)]
 fn selector(ptr: u64, len: u32) -> Result<i32, i32> {

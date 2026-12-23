@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: MIT
 use super::CStr;
 
+// Keep small error guards at the call site, as in the runtime.
+macro_rules! return_if {
+    ($condition:expr $(, $value:expr)?) => {
+        if $condition {
+            return $($value)?;
+        }
+    };
+}
+pub(super) use return_if;
+
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
@@ -65,9 +75,7 @@ pub(super) fn init_once(
         }
     }
     // A recursive call from setup cannot wait on itself.
-    if current == 1 && recursive() {
-        return false;
-    }
+    return_if!(current == 1 && recursive(), false);
     while current == 1 {
         wait_word(state.as_ptr().cast(), 1);
         current = state.load(Acquire);
@@ -110,6 +118,12 @@ fn concurrent_init_waits_for_setup() {
         });
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(test, feature = "context", feature = "notifier")
+))]
+pub(super) static LISTENER: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
 // Process-local mutex. Preserve the contended state on the slow path
 // so each owner wakes another sleeper even if a new caller acquired first.
@@ -312,12 +326,13 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
 mod linux {
     use super::X86;
     numbers! {
-        FUTEX: 202, 98; STATX: 332, 291; ACCESS: 269, 48;
-        PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP3: 292, 24;
+        GETPID: 39, 172; FUTEX: 202, 98; STATX: 332, 291; ACCESS: 269, 48;
+        PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
         MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
         EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
     }
     pub const ACCESS2: i64 = 439;
+    pub const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");
 }
 #[cfg(all(
     target_os = "linux",

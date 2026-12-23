@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-const DUP: i64 = if X86 { 32 } else { 23 };
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
 #[forbid(unsafe_code)]
@@ -67,9 +66,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
         } else {
             null_mut()
         };
-        if !ptr.is_null() {
-            return ptr as i64;
-        }
+        return_if!(!ptr.is_null(), ptr as i64);
     }
     native(mmap::call(addr, len, prot, flags, fd, offset) as i64)
 }
@@ -109,15 +106,11 @@ unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
         loop {
             perf::poll(false);
             let rc = native(epoll_wait::call(ep, ev, max, 0));
-            if rc != 0 {
-                return rc;
-            }
+            return_if!(rc != 0, rc);
             let expired =
                 timeout >= 0 && clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
             let rc = wait_masked(ep, ev, max, i32::from(!expired), mask);
-            if expired || rc != 0 {
-                return rc;
-            }
+            return_if!(expired || rc != 0, rc);
         }
     })
 }
@@ -139,8 +132,10 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
         }
     }
     let host = || original(n, args);
-    if !init() {
-        return host();
+    if matches!(n, CLOSE | DUP | DUP3 | FCNTL) || (X86 && n == 33) {
+        return_if!(STATE.load(Acquire) != 2, host());
+    } else {
+        return_if!(!init(), host());
     }
     let fd = a as i32;
     match n {
@@ -158,10 +153,10 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
         }
         MMAP => mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f),
         MUNMAP => unmap(a as Ptr, b as usize).into(),
-        DUP => fd::map_dup(fd, 0, 0).unwrap_or_else(host),
+        DUP => fd::dup(fd, None).unwrap_or_else(host),
         33 if X86 => fd::dup2(fd, b as i32).into(),
         DUP3 => fd::dup3(fd, b as i32, c as i32).into(),
-        FCNTL => fd::map_dup(fd, b as i32, c).unwrap_or_else(host),
+        FCNTL => fd::dup(fd, Some((b as i32, c))).unwrap_or_else(host),
         fd::MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0).into(),
         _ => host(),
     }
@@ -205,7 +200,7 @@ mod exports {
     }
 
     // Preserve libc cancellation points and return values (including
-    // negative F_GETOWN results) unless duplicating a map descriptor.
+    // negative F_GETOWN results) unless duplicating a map or iterator link.
     macro_rules! passthrough {
         ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(= $emulate:expr)?;)*) => {
             alias! { $(
@@ -220,9 +215,9 @@ mod exports {
         };
     }
     passthrough! {
-        dup(fd: i32) -> i32 = fd::map_dup(fd, 0, 0);
-        fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = fd::map_dup(fd, cmd, arg);
-        fcntl64(fd: i32, cmd: i32, arg: i64) -> i32 = fd::map_dup(fd, cmd, arg);
+        dup(fd: i32) -> i32 = fd::dup(fd, None);
+        fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)));
+        fcntl64(fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)));
         read(fd: i32, buf: Ptr, n: usize) -> isize;
         write(fd: i32, buf: *const c_void, n: usize) -> isize;
         socket(domain: i32, ty: i32, protocol: i32) -> i32;

@@ -2,42 +2,19 @@
 use super::*;
 use bpftime_vm::Insn;
 
-#[repr(C)]
-#[derive(Default)]
-struct Load {
-    ty: i32,
-    count: u32,
-    code: *const Insn,
-    license: Name,
-    level: u32,
-    log_size: u32,
-    log: *mut u8,
-    version: u32,
-    flags: u32,
-    name: [u8; 16],
-    ifindex: u32,
-    attach: u32,
-    btf: u32,
-    // Function and line info (record sizes, pointers and counts).
-    debug_info: [u32; 8],
-    attach_btf_id: u32,
-    attach_btf_obj_fd: u32,
-}
-#[repr(C)]
-struct Run {
-    fd: i32,
-    retval: u32,
-    data_len: u32,
-    data_capacity: u32,
-    data: Ptr,
-    data_out: Ptr,
-    repeat: u32,
-    duration: u32,
-    ctx_len: u32,
-    ctx_capacity: u32,
-    ctx: Ptr,
-    ctx_out: Ptr,
-    flags: u32,
+syscall_attrs! {
+    Load {
+        ty: i32, count: u32, code: *const Insn, license: Name,
+        level: u32, log_size: u32, log: *mut u8, version: u32, flags: u32,
+        name: [u8; 16], ifindex: u32, attach: u32, btf: u32,
+        // Function and line info (record sizes, pointers and counts).
+        debug_info: [u32; 8], attach_btf_id: u32, attach_btf_obj_fd: u32,
+    }
+    Run {
+        fd: i32, retval: u32, data_len: u32, data_capacity: u32,
+        data: Ptr, data_out: Ptr, repeat: u32, duration: u32,
+        ctx_len: u32, ctx_capacity: u32, ctx: Ptr, ctx_out: Ptr, flags: u32,
+    }
 }
 
 // Match the complete program name. The regex storage stays on the stack;
@@ -57,9 +34,7 @@ fn matches_name(name: &CStr) -> bool {
         // SAFETY: both strings outlive matching. The aligned regex storage
         // is used and released exactly once after a successful compilation.
         unsafe {
-            if regcomp(re, pattern.as_ptr(), 1) != 0 {
-                return false;
-            }
+            return_if!(regcomp(re, pattern.as_ptr(), 1) != 0, false);
             let mut m = [0; 2];
             let rc = regexec(re, name.as_ptr(), 1, &mut m, 0);
             regfree(re);
@@ -83,9 +58,7 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
     let a = &mut *arg.cast::<Load>();
     let count = a.count as usize;
     let code = a.code;
-    if count != 0 && code.is_null() {
-        return -EFAULT;
-    }
+    return_if!(count != 0 && code.is_null(), -EFAULT);
     let mut label = [0; 17];
     label[..16].copy_from_slice(&a.name);
     let name = CStr::from_bytes_until_nul(&label).unwrap_or(c"");
@@ -120,9 +93,7 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
         let rc = fd::with_fd(|fd| {
             bpftime_bpf_iter::load(fd, a.attach_btf_id, a.code as u64, a.count, name)
         });
-        if rc != -ENOSYS {
-            return rc;
-        }
+        return_if!(rc != -ENOSYS, rc);
     }
     for insn in insns {
         if insn.code == 0x85 && insn.src() == 0 && insn.imm == 180 {
@@ -195,9 +166,7 @@ pub(super) unsafe fn execute(
 }
 pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     let a = &*arg.cast::<Run>();
-    if !is_program(a.fd) {
-        return None;
-    }
+    return_if!(!is_program(a.fd), None);
     let ctx = a.ctx_len != 0;
     if a.flags != 0 || !(if ctx { a.data_out } else { a.ctx_out }).is_null() {
         return Some(-EINVAL);
@@ -207,9 +176,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     } else {
         (a.data, a.data_len, a.data_out, a.data_capacity)
     };
-    if p.is_null() && len != 0 {
-        return Some(-EFAULT);
-    }
+    return_if!(p.is_null() && len != 0, Some(-EFAULT));
     let buf = or_return!(Buffer::new(len as usize).map_err(Some));
     if len != 0 {
         copy_nonoverlapping(p, buf.0, buf.1)
@@ -218,9 +185,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     let (retval, time) = or_return!(run.map_err(Some));
     out(4, retval);
     out(36, time);
-    if ctx && dst.is_null() {
-        return Some(0);
-    }
+    return_if!(ctx && dst.is_null(), Some(0));
     let copied = if !ctx && cap == 0 { len } else { len.min(cap) };
     if !dst.is_null() && copied != 0 {
         copy_nonoverlapping(buf.0, dst, copied as usize)
@@ -229,5 +194,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     Some(if copied < len { -ENOSPC } else { 0 })
 }
 
+#[cfg(all(test, native_tests))]
+use super::handler_fields as fields;
 #[cfg(all(test, native_tests))]
 mod tests;

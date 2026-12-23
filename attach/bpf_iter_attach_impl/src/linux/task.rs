@@ -21,6 +21,7 @@ pub(super) fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
             if let Some(v) = field(line, b"nonvoluntary_ctxt_switches:") {
                 task.nivcsw = v;
             }
+            false
         })
     }
     task.se.sum_exec_runtime = read(pid, tid, c"schedstat", &mut buf)
@@ -51,32 +52,26 @@ fn field(line: &[u8], key: &[u8]) -> Option<u64> {
     number(line.strip_prefix(key)?.trim_ascii(), 10)
 }
 #[forbid(unsafe_code)]
-fn fields(file: &File, visit: impl FnMut(&[u8])) {
+fn fields(file: &File, visit: impl FnMut(&[u8]) -> bool) {
     scan(|b| file.read(b), visit)
 }
 // Skip long records, including continuations that resemble field names.
 #[forbid(unsafe_code)]
-fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8])) {
+fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bool) {
     let mut start = true;
     bpftime_attach_common::lines::<1024>(read, |chunk| {
         let line = chunk.strip_suffix(b"\n");
-        if core::mem::replace(&mut start, line.is_some()) {
-            if let Some(s) = line.filter(|s| s.len() <= 80) {
-                visit(s);
-            }
-        }
-        false
+        core::mem::replace(&mut start, line.is_some())
+            && line.is_some_and(|s| s.len() <= 80 && visit(s))
     });
 }
 pub(super) fn pidfd(fd: u32) -> Result<i32, i32> {
-    if fd > i32::MAX as u32 {
-        return Err(-9);
-    }
+    let fd = i32::try_from(fd).map_err(|_| -9)?;
     let mut path = [0u8; 64];
     extern "C" {
         fn snprintf(buf: *mut u8, n: usize, fmt: *const c_char, ...) -> i32;
     }
-    let fmt = c"/proc/self/fdinfo/%u";
+    let fmt = c"/proc/self/fdinfo/%d";
     unsafe { snprintf(path.as_mut_ptr(), path.len(), fmt.as_ptr(), fd) };
     let file = File::open_path(CStr::from_bytes_until_nul(&path).map_err(|_| -9)?).ok_or(-9)?;
     let mut result = Err(-22);
@@ -86,9 +81,39 @@ pub(super) fn pidfd(fd: u32) -> Result<i32, i32> {
                 .and_then(|v| i32::try_from(v).ok())
                 .filter(|&v| v > 0)
                 .ok_or(-3);
+            return true;
         }
+        false
     });
-    result
+    let pid = result?;
+    // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
+    fn probe(mut call: impl FnMut() -> isize) -> i32 {
+        let rc = match call() {
+            -4 => call(),
+            rc => rc,
+        };
+        if rc == -38 {
+            -95
+        } else {
+            rc as i32
+        }
+    }
+    // pidfd_send_signal(fd, 0, NULL, 0) checks the original task, even
+    // when fdinfo still reports its old PID. EPERM alone doesn't imply exit.
+    match probe(|| unsafe { linux!(424, 424, fd, 0, 0, 0, 0, 0) }) {
+        0 | -1 => {}
+        err => return Err(err),
+    }
+    // An unreaped zombie can still accept signal 0. Its pidfd is readable.
+    #[repr(C)]
+    struct PollFd(i32, i16, i16);
+    let mut poll = PollFd(fd, 1, 0); // POLLIN
+    let mut timeout = [0i64; 2];
+    match probe(|| unsafe { linux!(271, 73, &raw mut poll, 1, timeout.as_mut_ptr(), 0, 0, 0) }) {
+        0 => Ok(pid),
+        err if err < 0 => Err(err),
+        _ => Err(-3),
+    }
 }
 
 // Positive targets select a thread group, negative targets a single TID.
@@ -99,8 +124,10 @@ pub(super) unsafe fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         if let Some(file) = File::open(tid, 0, c"status") {
             fields(&file, |line| {
                 if let Some(pid) = field(line, b"Tgid:").filter(|&v| v > 0) {
-                    run(pid as i32, tid)
+                    run(pid as i32, tid);
+                    return true;
                 }
+                false
             })
         }
         return;
@@ -154,7 +181,10 @@ fn proc_records() {
             buf[..bytes.len()].copy_from_slice(bytes);
             bytes.len()
         },
-        |line| seen += field(line, b"Pid:").unwrap(),
+        |line| {
+            seen += field(line, b"Pid:").unwrap();
+            false
+        },
     );
     assert_eq!(seen, 123);
 }

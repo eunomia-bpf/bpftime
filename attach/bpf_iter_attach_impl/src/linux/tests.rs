@@ -14,6 +14,11 @@ use std::{
 
 extern "C" {
     fn syscall(n: i64, ...) -> i64;
+    fn dup(fd: i32) -> i32;
+    fn dup2(fd: i32, to: i32) -> i32;
+    fn dup3(fd: i32, to: i32, flags: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn waitid(kind: i32, pid: i32, info: *mut u64, options: i32) -> i32;
     fn fork() -> i32;
     fn pause() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -138,6 +143,68 @@ fn selector_requires_a_complete_bounded_copy() {
     assert_eq!(selector(0, 0), Ok(0));
 }
 
+#[test]
+fn plain_dup_survives_continuous_replacement() {
+    let plain = File::open("/dev/zero").unwrap();
+    let dest = File::open("/dev/null").unwrap();
+    let (src, dst) = (plain.as_raw_fd(), dest.as_raw_fd());
+    let copy = || {
+        assert_eq!(
+            replace(src, dst, || unsafe { dup2(src, dst) }, || unreachable!()),
+            dst
+        );
+        unsafe { dup(dst) }
+    };
+    let fd = duplicate(
+        dst,
+        copy,
+        |fd| drop(unsafe { File::from_raw_fd(fd) }),
+        |_, _| unreachable!(),
+    );
+    assert!(fd >= 0);
+    assert_eq!(unsafe { File::from_raw_fd(fd) }.read(&mut [1]).unwrap(), 1);
+}
+
+#[test]
+fn replacement_does_not_forward_a_stale_source() {
+    let files = [(); 4].map(|_| File::open("/dev/null").unwrap());
+    let [plain, src, dst, other] = files.each_ref().map(AsRawFd::as_raw_fd);
+    let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
+    let prog = unsafe { iter_prepare(src, c"race", code.as_flattened()) }.unwrap();
+    Lease::new(prog).unwrap().publish(src, 1);
+    let copy = || unsafe { dup2(src, dst) };
+    // The plain copy wins over a link, then its source changes before comparison.
+    let overlap = || {
+        assert_eq!(replace(src, dst, copy, || Some(true)), dst);
+        assert!(Lease::get(dst).is_some());
+        let rc = unsafe { dup2(plain, dst) };
+        let change = || unsafe { dup2(other, plain) };
+        assert_eq!(replace(other, plain, change, || unreachable!()), plain);
+        rc
+    };
+    assert_eq!(replace(plain, dst, overlap, || Some(false)), dst);
+    assert!(Lease::get(dst).is_none());
+
+    assert_eq!(replace(src, dst, copy, || unreachable!()), dst);
+    assert!(Lease::get(dst).is_some());
+
+    // Replace src after it was pinned but before the kernel copies it.
+    let overwrite = || {
+        let rc = unsafe { dup2(plain, src) };
+        // Also copy while the source writer has yet to publish its change.
+        let pending = || unsafe { dup2(src, other) };
+        assert_eq!(replace(src, other, pending, || unreachable!()), other);
+        assert!(Lease::get(other).is_none());
+        rc
+    };
+    let race = || {
+        assert_eq!(replace(plain, src, overwrite, || unreachable!()), src);
+        copy()
+    };
+    assert_eq!(replace(src, dst, race, || Some(true)), dst);
+    assert!(Lease::get(dst).is_none());
+}
+
 struct Child(i32);
 impl Drop for Child {
     fn drop(&mut self) {
@@ -191,7 +258,51 @@ fn sweep() {
     {
         let printf = load(id, &printf).unwrap();
         let l = link(&printf, [0, pid, 0]).unwrap();
-        assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7");
+        let fd = l.as_raw_fd();
+        assert_eq!(stream(fd).unwrap(), b"H7H7");
+        let dest = File::open("/dev/null").unwrap();
+        let to = dest.as_raw_fd();
+        let plain = File::open("/dev/zero").unwrap();
+        unsafe {
+            assert_eq!(dup2(fd, to), to);
+            assert_eq!(dup3(-1, to, 0), -1);
+            assert_eq!(stream(to).unwrap(), b"H7H7");
+            assert_eq!(dup2(plain.as_raw_fd(), to), to);
+            assert!(stream(to).is_err());
+            assert_eq!(dup3(fd, to, 0), to);
+            assert_eq!(dup2(to, to), to);
+        }
+        // Replace the source while copying it. Each copy must agree with
+        // its kernel backing: /dev/null for a link, /dev/zero otherwise.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..512 {
+                    assert_eq!(unsafe { dup2(plain.as_raw_fd(), to) }, to);
+                    assert_eq!(unsafe { dup3(fd, to, 0) }, to);
+                }
+            });
+            for _ in 0..128 {
+                assert_eq!(unsafe { dup2(fd, to) }, to);
+                for copy in unsafe { [dup(to), fcntl(to, 0, 0), fcntl(to, 1030, 0)] } {
+                    assert!(copy >= 0);
+                    let mut file = unsafe { File::from_raw_fd(copy) };
+                    assert_eq!(stream(copy).is_ok(), file.read(&mut [0]).unwrap() == 0);
+                }
+            }
+        });
+        let copies = unsafe { [dup(fd), fcntl(fd, 0, 0), fcntl(fd, 1030, 0)] };
+        drop(l);
+        drop(printf);
+        assert!(stream(fd).is_err());
+        for copy in copies {
+            assert!(copy >= 0);
+            assert_eq!(stream(copy).unwrap(), b"H7H7");
+            drop(unsafe { File::from_raw_fd(copy) });
+            assert!(stream(copy).is_err());
+        }
+        assert_eq!(stream(to).unwrap(), b"H7H7");
+        drop(dest);
+        assert!(stream(to).is_err());
     }
     for (target, flags) in [(1u64, 0u64), (0, 1)] {
         let attrs = [prog_fd as u64 | target << 32, 28 | flags << 32, 0, 0];
@@ -253,6 +364,13 @@ fn sweep() {
             });
         }
     });
+    // Wait for exit without reaping. Signal 0 alone can succeed for zombies.
+    unsafe {
+        assert_eq!(kill(pid, 9), 0);
+        let mut info = [0u64; 16];
+        assert_eq!(waitid(1, pid, info.as_mut_ptr(), 4 | 0x1000000), 0); // P_PID, WEXITED | WNOWAIT
+    }
+    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).unwrap_err(), 3);
     drop(child);
     assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).unwrap_err(), 3);
     let me = std::process::id() as i32;
