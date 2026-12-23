@@ -22,33 +22,31 @@ pub fn detach() -> i32 {
 }
 
 pub fn target(pid: i32, comm: &OsStr) -> Exit {
-    if comm.is_empty() {
-        return (pid > 0)
-            .then_some(pid)
-            .ok_or_else(|| "trace: you must specify either --pid <PID> or --pidof <COMM>".into());
+    match (pid > 0, comm.is_empty()) {
+        (true, true) => return Ok(pid),
+        (true, false) => return Err("trace: --pid and --pidof are mutually exclusive".into()),
+        (false, true) => {
+            return Err("trace: you must specify either --pid <PID> or --pidof <COMM>".into())
+        }
+        _ => {}
     }
-    return_if!(
-        pid > 0,
-        Err("trace: --pid and --pidof are mutually exclusive".into())
-    );
-    let matches: Vec<i32> = entries("/proc")
+    let matches: Vec<i32> = proc_ids("/proc")
         .filter(|_| cfg!(target_os = "linux"))
-        .filter_map(|e| {
-            let pid = e.file_name().to_str()?.parse().ok()?;
-            let name = fs::read(e.path().join("comm")).ok()?;
+        .filter_map(|(pid, path)| {
+            let name = fs::read(path.join("comm")).ok()?;
             (name.split(|&c| c == b'\n').next()? == comm.as_bytes()).then_some(pid)
         })
         .collect();
     let name = comm.to_string_lossy();
+    let count = matches.len();
     return_if!(
-        matches.is_empty(),
+        count == 0,
         Err(format!("trace: no process matched --pidof {name}"))
     );
     if let [pid] = matches.as_slice() {
         log!("info", "Resolved --pidof {name} -> pid {pid}");
         return Ok(*pid);
     }
-    let count = matches.len();
     for p in matches {
         log!("error", "matched pid={p}")
     }
@@ -61,30 +59,28 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
 mod cuda;
 
 pub fn run(pid: i32, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
+    let data = "force_reinit=1";
     #[cfg(target_os = "linux")]
     let shm = shm_path()?;
     #[cfg(target_os = "linux")]
     let _ids = owner(pid, &mut cmd, &shm);
-    let data = "force_reinit=1";
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     let (ref data, _dir) = cuda::prepare(pid, _ids, data);
     log!("info", "trace: using syscall-server `{}`", server.display());
     log!("info", "trace: using agent `{}`", agent.display());
     child_env(&mut cmd, inherited(), &preload(server, PathBuf::new()));
-    let child =
+    let (child, _forward) =
         spawn(&mut cmd).map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
     log!("info", "trace: loader pid={}", child.id());
     #[cfg(target_os = "macos")]
-    let rc = {
+    {
         let result = attach(pid, agent, OsStr::new(data));
         let mut child = child;
         let _ = child.wait();
         result.map(|_| 0)
-    };
+    }
     #[cfg(target_os = "linux")]
-    let rc = follow(pid, agent, child, &shm, data);
-    CHILD.store(0, Relaxed);
-    rc
+    follow(pid, agent, child, &shm, data)
 }
 
 #[cfg(any(target_os = "linux", test))]

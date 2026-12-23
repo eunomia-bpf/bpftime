@@ -13,6 +13,11 @@ use std::{
 };
 use Json::*;
 
+const MAP: &str = "bpf_map_handler";
+const PROGRAM: &str = "bpf_prog_handler";
+const LINK: &str = "bpf_link_handler";
+const EVENT: &str = "bpf_perf_event_handler";
+
 pub enum Definition {
     Map(CString, MapAttr),
     Program(CString, i32, Vec<u8>),
@@ -88,8 +93,8 @@ map_fields! {
 fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Definition> {
     let a = v.field("attr")?;
     Ok(match v.text("type")? {
-        "bpf_map_handler" => Map(v.cstring("name")?, map_attr(a)?),
-        "bpf_prog_handler" => {
+        MAP => Map(v.cstring("name")?, map_attr(a)?),
+        PROGRAM => {
             let ty = a.num("type")?;
             let hex = a.text("insns")?;
             let valid = ty >= 0
@@ -109,7 +114,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
             }
             Program(v.cstring("name")?, ty, code)
         }
-        "bpf_perf_event_handler" => {
+        EVENT => {
             let ty = a.num("type")?;
             let (expected, key) = perf_type(ty).ok_or("unsupported perf event type")?;
             if a.get("data_type").is_some() {
@@ -137,7 +142,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
             };
             Event(ty, id, name, value, aux, *enabled)
         }
-        "bpf_link_handler" => Link(a.num("prog_fd")?, a.num("target_fd")?),
+        LINK => Link(a.num("prog_fd")?, a.num("target_fd")?),
         _ => return Err("unsupported handler type".into()),
     })
 }
@@ -190,30 +195,25 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
         let valid = matches(p, 3) && matches(t, 4);
         ensure!(valid, "link must reference a program and a perf event");
     }
-    // Stable fd order lets rollback replay just the published prefix.
-    let each = |link| {
-        plan.iter()
-            .filter(move |(_, d)| matches!(d, Link(..)) == link)
-    };
-    let ordered = each(false).chain(each(true));
-    let mut published = 0;
-    let mut publish = || {
-        for (&fd, def) in ordered.clone() {
-            crate::publish(fd, Some(def))?;
-            published += 1;
+    // Publish links last. Stable fd order lets rollback replay the same prefix.
+    let rows = plan.iter();
+    let links = |(_, d): &(_, &Definition)| matches!(d, Link(..));
+    let ordered = rows.clone().filter(|r| !links(r)).chain(rows.filter(links));
+    let publish = || {
+        for (i, (&fd, def)) in ordered.clone().enumerate() {
+            if let Err(e) = crate::publish(fd, Some(def)) {
+                for (&id, _) in ordered.take(i) {
+                    crate::publish(id, None)?;
+                }
+                return Err(e);
+            }
         }
         Ok(())
     };
     #[cfg(feature = "verifier")]
-    let result = crate::with_maps(&plan, &mut publish);
+    return crate::with_maps(&plan, publish);
     #[cfg(not(feature = "verifier"))]
-    let result = publish();
-    if result.is_err() {
-        for (&fd, _) in ordered.take(published) {
-            crate::publish(fd, None)?;
-        }
-    }
-    result
+    publish()
 }
 
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
@@ -221,11 +221,10 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
     let (ty, id) = (h.ty, h.id);
     let mut record = BTreeMap::new();
     let (kind, attr) = match h.kind {
-        1 => ("bpf_map_handler", map_json(h.attr)),
+        1 => (MAP, map_json(h.attr)),
         2 => {
-            let kind = "bpf_link_handler";
-            info(format_args!("{kind} found at {fd}, link {ty} -> {id}"));
-            (kind, object!["prog_fd" => ty, "target_fd" => id])
+            info(format_args!("{LINK} found at {fd}, link {ty} -> {id}"));
+            (LINK, object!["prog_fd" => ty, "target_fd" => id])
         }
         3 => {
             use std::fmt::Write;
@@ -235,11 +234,10 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
             }
             let mut a = object!["type"=>ty,"cnt"=>h.aux];
             a.insert("insns".into(), Text(hex));
-            ("bpf_prog_handler", a)
+            (PROGRAM, a)
         }
         4 => {
-            let kind = "bpf_perf_event_handler";
-            info(format_args!("{kind} found at {fd}"));
+            info(format_args!("{EVENT} found at {fd}"));
             record.insert("enabled".into(), Bool(h.enabled));
             let perf = perf_type(ty);
             let mut a = match ty {
@@ -256,14 +254,14 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
                 a.insert("data_type".into(), Text(dt.into()));
             }
             a.insert("type".into(), Number(ty.to_string()));
-            (kind, a)
+            (EVENT, a)
         }
         _ => return Err("unsupported handler".into()),
     };
     if matches!(h.kind, 1 | 3) {
         let name = crate::name(fd)?;
         match h.kind {
-            1 => info(format_args!("{kind} name={name} found at {fd}")),
+            1 => info(format_args!("{MAP} name={name} found at {fd}")),
             _ => info(format_args!("find prog fd={fd} name={name}")),
         }
         record.insert("name".into(), Text(name));
@@ -301,10 +299,9 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
         Some(Err(e)) => return Err(e.into()),
     };
     let meta = target.metadata().ok();
-    return_if!(
-        meta.as_ref().is_some_and(|m| !m.is_file()),
-        Ok(write(opts.open(target)?)?)
-    );
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Ok(write(opts.open(target)?)?);
+    }
     // Replace regular files atomically without replacing the symlink itself.
     opts.create_new(true)
         .mode(if meta.is_some() { 0o600 } else { 0o666 });
@@ -315,17 +312,16 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         };
-        let result = (|| {
+        let replace = || {
             if let Some(m) = meta {
                 file.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o777))?;
             }
             write(file)?;
             fs::rename(&temp, target)
-        })();
-        if result.is_err() {
+        };
+        return Ok(replace().inspect_err(|_| {
             let _ = fs::remove_file(temp);
-        }
-        return Ok(result?);
+        })?);
     }
     Err("no free export filename".into())
 }
