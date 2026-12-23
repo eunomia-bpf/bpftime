@@ -198,25 +198,22 @@ fn bounded_retries_and_reacquire() {
 
 #[test]
 fn perf_event_admission() {
-    let mut enabled = false;
-    let set = perf_set_enabled;
-    unsafe {
-        assert_eq!(set(core::ptr::null_mut(), true), -sys::EINVAL as i32);
-        for value in [true, false] {
-            assert_eq!(set(&mut enabled, value), 0);
-            assert_eq!(enabled, value);
-        }
+    let enabled = core::sync::atomic::AtomicBool::new(false);
+    assert_eq!(perf_set_enabled(None, true), -sys::EINVAL as i32);
+    for value in [true, false] {
+        assert_eq!(perf_set_enabled(Some(&enabled), value), 0);
+        assert_eq!(enabled.load(Relaxed), value);
     }
     assert_eq!(shm::perf::admit(usize::MAX, 0), -sys::E2BIG as i32);
 }
 #[test]
 fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     let mut data = [0u8; 32];
-    let (mut head, tail) = (24, 24);
+    let (head, tail) = (AtomicU64::new(24), AtomicU64::new(24));
     let buf = [1, 2, 3, 4];
     let base = data.as_mut_ptr();
     let ring = PerfRing {
-        head: &raw mut head,
+        head: &head,
         tail: &tail,
         base,
         capacity: 32,
@@ -224,7 +221,7 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     let append = || unsafe { ring.append(perf::sample, buf.as_ptr(), 4) };
     assert_eq!(append(), 0);
     assert_eq!(append(), -sys::ENOSPC as i32);
-    assert_eq!(head, 40);
+    assert_eq!(head.load(Relaxed), 40);
     assert_eq!(data[24..28], perf::PERF_RECORD_SAMPLE.to_ne_bytes());
     assert_eq!(data[..4], 4u32.to_ne_bytes());
     assert_eq!(data[4..8], buf);
@@ -232,7 +229,7 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
     // A full ring keeps both the pending loss and the new drop.
     let lost = AtomicU64::new(1);
     let rc = unsafe { ring.output(&lost, buf.as_ptr(), 4) };
-    assert_eq!((rc, lost.into_inner(), head), (0, 2, 40));
+    assert_eq!((rc, lost.into_inner(), head.load(Relaxed)), (0, 2, 40));
 }
 
 #[test]
