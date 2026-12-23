@@ -3,8 +3,7 @@
 pub(crate) mod ring;
 pub(crate) mod storage;
 pub(crate) mod table;
-use crate::map::MapPlan;
-use crate::map::{array::stride, dispatch::*};
+use crate::map::{array::stride, dispatch::*, MapPlan};
 use crate::sys::{platform, EINVAL, ENOTSUP, EOPNOTSUPP};
 impl MapPlan {
     #[inline]
@@ -24,16 +23,16 @@ impl MapPlan {
     }
     // Private vCPU slots never cross the syscall boundary.
     #[inline(always)]
-    pub(crate) fn hash_slice(&self, sys: bool, mut f: u64) -> Result<(u64, usize, usize), i64> {
+    pub(crate) fn hash_slice(&self, sys: bool, mut f: u64) -> Result<(u64, (usize, usize)), i64> {
         if self.slots != 0 {
-            f = f as u32 as u64;
+            f &= u32::MAX as u64;
         }
         return_if!(f > 2, Err(-EINVAL));
-        return_if!(self.slots == 0, Ok((f, 0, self.size as usize)));
+        return_if!(self.slots == 0, Ok((f, (0, self.size as usize))));
         let width = stride(self.size);
-        return_if!(sys, Ok((f, 0, self.ncpu as usize * width)));
+        return_if!(sys, Ok((f, (0, self.ncpu as usize * width))));
         let cpu = platform::my_sched_getcpu() as u32;
         return_if!(cpu >= self.slots, Err(-EINVAL));
-        Ok((f, cpu as usize * width, self.size as usize))
+        Ok((f, (cpu as usize * width, self.size as usize)))
     }
 }
