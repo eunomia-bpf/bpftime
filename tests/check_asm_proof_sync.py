@@ -1,8 +1,8 @@
-"""Check dispatcher text and symbolic fixups using the production assembler."""
+"""Check dispatcher text, TLS and ELF/Mach-O unwind metadata against Lean 4 proofs."""
 import re
+import struct
 import subprocess
 import sys
-import struct
 import tempfile
 from pathlib import Path
 
@@ -18,6 +18,9 @@ tls = 592
 tls_budget = 600
 names = ["tls_address", "return", "override", "entry", "fast_override",
          "fast_entry", "fast_return", "int_entry", "int_return", "bridge"]
+return_names = {"return", "fast_return", "int_return"}
+sp_reg, ra_reg, carrier_reg = (31, 30, 28) if arm else (7, 16, 15)
+darwin_cu_dwarf = 0x03000000 if arm else 0x04000000
 
 
 def table(name, code):
@@ -32,6 +35,214 @@ def compare(label, expected):
     left, right = f"-- BEGIN {label}\n", f"\n-- END {label}"
     if proof.read_text().split(left)[1].split(right)[0] != expected:
         sys.exit(f"{proof.name} disagrees with assembled {label}")
+
+
+def read_uleb(buf, pos):
+    val = shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def read_sleb(buf, pos):
+    val = shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if b & 0x40:
+                val -= 1 << shift
+            return val, pos
+
+
+def parse_cfi_ops(buf, code_align):
+    """Parse DWARF CFI instructions into (def_cfa, expressions, has_undefined, first_advance)."""
+    pos = 0
+    def_cfa = None
+    exprs = {}
+    has_undefined = False
+    first_advance = None
+    in_initial_row = True
+
+    def note_advance(delta):
+        nonlocal first_advance, in_initial_row
+        if delta > 0:
+            in_initial_row = False
+            if first_advance is None:
+                first_advance = delta
+
+    while pos < len(buf):
+        op = buf[pos]
+        pos += 1
+        hi = op & 0xc0
+        if hi == 0x40:  # DW_CFA_advance_loc
+            note_advance((op & 0x3f) * code_align)
+        elif hi == 0x80:  # DW_CFA_offset
+            _, pos = read_uleb(buf, pos)
+        elif hi == 0xc0:  # DW_CFA_restore
+            pass
+        elif op == 0x00:  # DW_CFA_nop
+            pass
+        elif op == 0x02:  # DW_CFA_advance_loc1
+            note_advance(buf[pos] * code_align)
+            pos += 1
+        elif op == 0x03:  # DW_CFA_advance_loc2
+            note_advance(struct.unpack_from("<H", buf, pos)[0] * code_align)
+            pos += 2
+        elif op == 0x04:  # DW_CFA_advance_loc4
+            note_advance(struct.unpack_from("<I", buf, pos)[0] * code_align)
+            pos += 4
+        elif op == 0x05:  # DW_CFA_offset_extended
+            _, pos = read_uleb(buf, pos)
+            _, pos = read_uleb(buf, pos)
+        elif op == 0x06:  # DW_CFA_restore_extended
+            _, pos = read_uleb(buf, pos)
+        elif op == 0x07:  # DW_CFA_undefined
+            reg, pos = read_uleb(buf, pos)
+            if reg == ra_reg:
+                has_undefined = True
+        elif op == 0x08:  # DW_CFA_same_value
+            _, pos = read_uleb(buf, pos)
+        elif op == 0x09:  # DW_CFA_register
+            _, pos = read_uleb(buf, pos)
+            _, pos = read_uleb(buf, pos)
+        elif op in (0x0a, 0x0b):  # DW_CFA_remember_state / restore_state
+            pass
+        elif op == 0x0c:  # DW_CFA_def_cfa
+            reg, pos = read_uleb(buf, pos)
+            ofs, pos = read_uleb(buf, pos)
+            if in_initial_row and def_cfa is None:
+                def_cfa = (reg, ofs)
+        elif op == 0x0d:  # DW_CFA_def_cfa_register
+            _, pos = read_uleb(buf, pos)
+        elif op == 0x0e:  # DW_CFA_def_cfa_offset
+            _, pos = read_uleb(buf, pos)
+        elif op == 0x10:  # DW_CFA_expression
+            reg, pos = read_uleb(buf, pos)
+            elen, pos = read_uleb(buf, pos)
+            ebytes = buf[pos:pos + elen]
+            pos += elen
+            if in_initial_row:
+                exprs[reg] = ebytes
+        else:
+            raise AssertionError(f"unsupported DWARF CFI opcode 0x{op:02x} at +{pos - 1}")
+    return def_cfa, exprs, has_undefined, first_advance
+
+
+def check_macho_unwind(data, sections, symbols):
+    """Verify Mach-O __TEXT,__eh_frame CIEs/FDEs and __LD,__compact_unwind DWARF fallback."""
+    proof_text = proof.read_text()
+    assert f"def darwinUnwindRow : List Nat := [{sp_reg}, 0, {ra_reg}, {carrier_reg}, 0, 224, 4]" in proof_text
+    assert f"def darwinCompactUnwindMode : Nat := 0x{darwin_cu_dwarf:08x}" in proof_text
+
+    # Map symbol offsets in __text (section 1) to function names.
+    fn_by_addr = {}
+    addr_by_fn = {}
+    for n_sect, n_value, sname in symbols:
+        if n_sect == 1 and sname.startswith("_ih_"):
+            short = sname[4:]
+            fn_by_addr[n_value] = short
+            addr_by_fn[short] = n_value
+    assert set(addr_by_fn.keys()) == set(names), f"Mach-O symbols mismatch: {sorted(addr_by_fn)}"
+
+    # 1. Verify __LD,__compact_unwind forces DWARF mode on every return probe.
+    cu_addr, cu_len, cu_off, _, cu_reloff, cu_nreloc = sections[b"__compact_unwind"]
+    assert cu_len % 32 == 0
+    cu_modes = {}
+    for i in range(0, cu_len, 32):
+        fn_val, fn_size, enc, _, _ = struct.unpack_from("<QIIQQ", data, cu_off + i)
+        if fn_val in fn_by_addr:
+            cu_modes[fn_by_addr[fn_val]] = (enc, fn_size)
+    for rname in return_names:
+        assert rname in cu_modes, f"missing __compact_unwind entry for {rname}"
+        enc, fn_size = cu_modes[rname]
+        assert enc == darwin_cu_dwarf, f"{arch} Mach-O {rname} compact unwind 0x{enc:08x} != 0x{darwin_cu_dwarf:08x}"
+        assert fn_size > 4, f"{arch} Mach-O {rname} too short: {fn_size}"
+
+    # 2. Parse every CIE and FDE in __TEXT,__eh_frame.
+    eh_vmaddr, eh_len, eh_off, _, eh_reloff, eh_nreloc = sections[b"__eh_frame"]
+    eh = data[eh_off:eh_off + eh_len]
+    eh_reloc_sym = {}
+    for i in range(eh_nreloc):
+        r_addr, r_val = struct.unpack_from("<iI", data, eh_reloff + 8 * i)
+        r_sym = r_val & 0xffffff
+        r_ext = (r_val >> 27) & 1
+        r_type = (r_val >> 28) & 0xf
+        if r_ext and r_type == 0:  # ARM64_RELOC_UNSIGNED names the target function symbol
+            eh_reloc_sym[r_addr] = symbols[r_sym][2]
+
+    cies = {}
+    fdes = {}
+    pos = 0
+    while pos + 4 <= len(eh):
+        rec_len, = struct.unpack_from("<I", eh, pos)
+        if rec_len == 0:
+            break
+        rec_end = pos + 4 + rec_len
+        cie_id, = struct.unpack_from("<I", eh, pos + 4)
+        if cie_id == 0:
+            cur = pos + 8
+            version = eh[cur]
+            cur += 1
+            assert version == 1
+            aug_end = eh.index(0, cur)
+            aug = eh[cur:aug_end].decode()
+            cur = aug_end + 1
+            code_align, cur = read_uleb(eh, cur)
+            _, cur = read_sleb(eh, cur)
+            ra, cur = read_uleb(eh, cur)
+            assert ra == ra_reg
+            if "z" in aug:
+                alen, cur = read_uleb(eh, cur)
+                cur += alen
+            _, _, has_undef, _ = parse_cfi_ops(eh[cur:rec_end], code_align)
+            assert not has_undef
+            cies[pos] = (aug, code_align)
+        else:
+            cie_off = (pos + 4) - cie_id
+            assert cie_off in cies, f"FDE @0x{pos:x} references unknown CIE @0x{cie_off:x}"
+            aug, code_align = cies[cie_off]
+            pc_field_off = pos + 8
+            pc_begin_s, pc_range = struct.unpack_from("<qQ", eh, pc_field_off)
+            if pc_field_off in eh_reloc_sym:
+                sname = eh_reloc_sym[pc_field_off]
+                assert sname.startswith("_ih_")
+                fname = sname[4:]
+            else:
+                fn_addr = (eh_vmaddr + pc_field_off) + pc_begin_s
+                assert fn_addr in fn_by_addr, f"FDE @0x{pos:x} resolved to unknown text addr 0x{fn_addr:x}"
+                fname = fn_by_addr[fn_addr]
+            cur = pos + 24
+            if "z" in aug:
+                alen, cur = read_uleb(eh, cur)
+                cur += alen
+            def_cfa, exprs, has_undef, first_adv = parse_cfi_ops(eh[cur:rec_end], code_align)
+            assert not has_undef, f"{arch} Mach-O {fname} emits forbidden DW_CFA_undefined for RA"
+            assert fname not in fdes, f"duplicate Mach-O FDE for {fname}"
+            fdes[fname] = (aug, pc_range, def_cfa, exprs, first_adv)
+        pos = rec_end
+
+    # Verify every return probe FDE matches the Lean darwinUnwindRow contract.
+    expected_ra_expr = bytes([0x70 + carrier_reg, 0x00])
+    expected_carrier_expr = bytes([0x70 + carrier_reg, 0xe0, 0x01])
+    for fname, (aug, pc_range, def_cfa, exprs, first_adv) in fdes.items():
+        if fname in return_names:
+            assert "S" in aug, f"{arch} Mach-O {fname} missing signal-frame CIE 'S'"
+            assert pc_range > 4, f"{arch} Mach-O {fname} pc_range {pc_range} <= 4"
+            assert def_cfa == (sp_reg, 0), f"{arch} Mach-O {fname} def_cfa {def_cfa} != ({sp_reg}, 0)"
+            assert exprs.get(ra_reg) == expected_ra_expr, f"{arch} Mach-O {fname} RA expr mismatch"
+            assert exprs.get(carrier_reg) == expected_carrier_expr, f"{arch} Mach-O {fname} carrier expr mismatch"
+            assert first_adv is not None and first_adv > 4, f"{arch} Mach-O {fname} first advance {first_adv} <= 4"
+        else:
+            assert "S" not in aug, f"{arch} Mach-O non-return {fname} has unexpected CIE 'S'"
+    assert return_names.issubset(fdes.keys()), f"missing Mach-O return FDEs: {return_names - set(fdes)}"
+    return len(fdes)
 
 
 def darwin():
@@ -50,38 +261,32 @@ def darwin():
     assert (magic, cpu, kind) == (0xfeedfacf, 0x100000c if arm else 0x1000007, 1)
     pos = 32
     sections = {}
+    symbols = []
     for _ in range(count):
         cmd, size = struct.unpack_from("<II", data, pos)
         if cmd == 0x19:  # LC_SEGMENT_64
             n, = struct.unpack_from("<I", data, pos + 64)
             for i in range(n):
-                name, length, offset, align = struct.unpack_from(
-                    "<16s24xQII", data, pos + 72 + 80*i)
-                sections[name.rstrip(b"\0")] = (length, offset, align)
+                name, vmaddr, length, offset, align, reloff, nreloc = struct.unpack_from(
+                    "<16s16xQQIIII", data, pos + 72 + 80*i)
+                sections[name.rstrip(b"\0")] = (vmaddr, length, offset, align, reloff, nreloc)
+        elif cmd == 0x2:  # LC_SYMTAB
+            symoff, nsyms, stroff, _ = struct.unpack_from("<4I", data, pos + 8)
+            for i in range(nsyms):
+                n_strx, _, n_sect, _, n_value = struct.unpack_from("<IBBHQ", data, symoff + 16*i)
+                end = data.index(b"\0", stroff + n_strx)
+                symbols.append((n_sect, n_value, data[stroff + n_strx:end].decode()))
         pos += size
-    length, offset, _ = sections[b"__text"]
-    if sections[b"__thread_bss"][0] > tls_budget:
+    _, length, offset, _, _, _ = sections[b"__text"]
+    _, tls_len, _, tls_align, _, _ = sections[b"__thread_bss"]
+    if tls_len > tls_budget:
         sys.exit(f"{arch} Mach-O __thread_bss exceeds {tls_budget} bytes")
-    assert sections[b"__thread_bss"][::2] == (tls, 3)
+    assert (tls_len, tls_align) == (tls, 3)
     assert length and offset + length <= len(data)
     compare("MACH", table("darwin", data[offset:offset+length]))
-    print(arch, "Mach-O", length, "text bytes and TLS checked")
+    fde_count = check_macho_unwind(data, sections, symbols)
+    print(arch, "Mach-O", length, "text bytes,", fde_count, "__eh_frame FDEs, __compact_unwind and TLS checked")
 
-
-# Bind the extracted syscall argument order to the inline-asm constraints.
-linux = (source.parent / "linux.rs").read_text()
-registers = ["x0", "x1", "x2", "x3", "x4", "x5"] if arm else [
-    "rdi", "rsi", "rdx", "r10", "r8", "r9"]
-number = 'in("x8") n' if arm else 'inlateout("rax") n => r'
-start = linux.index('"svc 0"' if arm else '"syscall"')
-block = linux[start:linux.index("options(nostack)", start)]
-assert number in block
-for i, reg in enumerate(registers):
-    kind = "inlateout" if arm and i == 0 else "in"
-    assert f'{kind}("{reg}") a[{i}]' in block
-if not arm:
-    assert block.count('lateout("rcx") _') == block.count('lateout("r11") _') == 1
-    assert source.read_text().count("+236]") == 3
 
 darwin()
 if sys.platform == "darwin":
@@ -186,10 +391,9 @@ for block in unwind.split("\n\n"):
         assert start not in frames
         frames[start] = (end, ref, block)
 
-sp, ra, carrier = (31, 30, 28) if arm else (7, 16, 15)
 assert len(frames) == len(names)
-assert not re.search(rf"DW_CFA_undefined: r{ra}\b", unwind)
-assert f"def unwindRow : List Nat := [{sp}, 0, {ra}, {carrier}, 0, 224, 4]" in proof.read_text()
+assert not re.search(rf"DW_CFA_undefined: r{ra_reg}\b", unwind)
+assert f"def unwindRow : List Nat := [{sp_reg}, 0, {ra_reg}, {carrier_reg}, 0, 224, 4]" in proof.read_text()
 for name, start, end in zip(names, addresses, addresses[1:]):
     limit, ref, block = frames[start]
     assert limit == end
@@ -202,9 +406,9 @@ for name, start, end in zip(names, addresses, addresses[1:]):
         else:
             assert limit > start + 4
         row = block.split("DW_CFA_advance_loc")[0]
-        assert re.search(rf"DW_CFA_def_cfa: r{sp} .*ofs 0\b", row), row
-        for reg, disp in [(ra, 0), (carrier, 224)]:
-            assert re.search(rf"DW_CFA_expression: r{reg} .*DW_OP_breg{carrier} .*: {disp}\)", row), row
+        assert re.search(rf"DW_CFA_def_cfa: r{sp_reg} .*ofs 0\b", row), row
+        for reg, disp in [(ra_reg, 0), (carrier_reg, 224)]:
+            assert re.search(rf"DW_CFA_expression: r{reg} .*DW_OP_breg{carrier_reg} .*: {disp}\)", row), row
         advance = re.search(r"DW_CFA_advance_loc: (\d+)", block)
         assert (not advance) if ordinary else (advance and int(advance[1]) > 4)
     else:

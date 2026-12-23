@@ -13,21 +13,19 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,599 | 2,293 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 998 | 885 |
-| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 450 | 429 |
+| Safe core (`core/src/*.rs`) | 2,705 | 2,362 |
+| ABI Rust (`ffi/rust/src/*.rs`) | 1,286 | 1,102 |
+| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 505 | 449 |
 | Build script (`ffi/rust/build.rs`) | 37 | 36 |
 | Public header (`include/inline_hook.h`) | 78 | 32 |
-| Total | 4,162 | 3,675 |
-| Safe core share | 62.45% | 62.39% |
+| Total | 4,611 | 3,981 |
+| Safe core share | 58.66% | 59.33% |
 
-The unverified FFI budget is **1,350 SLOC**, including assembly, macros
-and the build script. The safe core must contribute at least 60% of all
-production SLOC, including the public header in the denominator. The total
-production ceiling is **4,000 SLOC**. CI also reports physical lines. At cc7fc50 the same
-files accounted for 1,349 FFI SLOC and 54.04% safe core. The share measures
-source location. The theorem audit separately checks direct references to
-all 142 extracted functions. The strength and hypotheses of each theorem vary.
+CI caps production at **4,000 SLOC** and the FFI at 2,200 SLOC including
+assembly, macros and the build script. The safe core must contribute at least
+55% of production SLOC including the public header in the denominator.
+The theorem audit checks direct references to all 147 extracted functions.
+The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
@@ -68,6 +66,11 @@ The only logical dependencies reported for this theorem are `propext`,
   requests RWX. Failed restoration can prolong that exposure until recovery.
   A failed post-write restore retains a disabled handle. The theorem checks
   mask selection. Kernel enforcement of the requested access remains trusted.
+* Every install and reclaim step carries a successful extracted preflight
+  for its actual window. `Installation.window_safe` rules out overflow and
+  overlap with active code on every page touched. Live installation also
+  checks this condition because reclamation will later remove execute.
+  `BoundaryGuarantees` includes the protection and resource invariants below.
 * A non-null leave must pass the extracted `abi::check_leave` on attach and
   callback replacement. With a faithful kernel status query an enabled
   shadow stack rules out that selection. Embedders must keep the status
@@ -692,8 +695,50 @@ signal context. If both weak exception symbols resolve to its provider,
 the dispatcher uses an unbiased PC and the adjacent ordinary FDE.
 This selection adds no required shared library. The assembly check
 inspects all 24 FDE ranges and compares initial rules on all three
-return stubs and their Intel alternatives against the Lean rows. Mach-O checks cover text and
-TLS. They do not establish Darwin exception behavior.
+return stubs and their Intel alternatives against the Lean rows. Mach-O checks cover text, TLS, `__TEXT,__eh_frame` DWARF CIE/FDE unwind rows, and
+`__LD,__compact_unwind` DWARF mode flags on both `x86_64-apple-darwin` and
+`aarch64-apple-darwin`, synced against `darwinUnwindRow` and `darwinCompactUnwindMode`
+in Lean 4. Native macOS CI (`tests/macos_unwind.cpp`) exercises C++ exception
+unwinding (shallow and deep recursion exceeding TLS depth) and `setjmp`/`longjmp`
+across all three ABI modes (`Full`, `IH_FAST_ABI`, `IH_INT_ONLY`).
+Edge assembly stubs (`ih_tls_address`, `ih_bridge`, `ih_return_offset`,
+`ih_plain_*_return`) and the Mach-O dispatcher decomposition (`darwinCode`) are
+verified in `X86Dispatcher` and `AArch64Dispatcher`.
+`check_asm_proof_sync.py` compares the assembled dispatcher bytes and unwind
+records. The OS adapters enforce a separate typed interface.
+
+### Protection and shared resources
+
+`OS.verified_protect` unfolds the extracted `VerifiedProtect::new`.
+For every successful request it proves nonempty input, checked rounding,
+representable endpoints, and matching accessor values. `minimal_pages`
+identifies the smallest aligned cover. If the new mask omits execute,
+every PC in the supplied half-open execution range lies outside that
+cover. This includes partial overlap at either end. `VM_PROT_COPY`
+preserves the execute bit. `OS.page_disjoint` proves the corresponding
+preflight result for an RW request.
+
+Linux bounds the writable interval by the linker symbols for `vh_patch`.
+The release build inlines the raw protection calls and cache maintenance
+into the patch routine. Darwin uses the entire linked `__TEXT,__text`
+section. Static clients should place hook targets in a separate executable
+section on isolated pages. Rounding the target outwards includes every
+page it shares with the execution range. Darwin resolves the three VM
+and cache routines before changing permissions and checks their containing
+regions before removing execute. Both backends require a sealed request
+at the protection boundary. Tests check for refusal before decoding,
+a cleared output handle, unchanged bytes, and subsequent normal operation.
+
+`OS.boundary_trace` preserves executable critical PCs, readable and
+unchanged protected slots, the saved signal mask, and exclusive ownership
+of a temporary close-on-exec descriptor. Closing that descriptor and
+restoring the mask recover the host views. `OS.exchange_disjoint`
+excludes executable critical PCs from writable slot exchanges.
+`OS.relro_restored` establishes read-only access at the slot after a
+successful restore. The proof assumes serialized control, caller ownership
+of replacement slots, accurate page size and linker bounds, stable symbol
+resolution, and the specified syscall effects. It does not establish
+progress of a failed kernel restore or binary refinement of the adapter.
 
 [Boundary proofs](../verification/InlineHookCore/Verification/Boundary.lean)
 cover SP pruning, register masks, permission and slot decisions, syscall

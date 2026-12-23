@@ -132,7 +132,7 @@ cargo build --locked --release -p inline-hook
 ./tests/macos.sh arm64 target/release
 ```
 
-Link `target/release/libinline_hook.dylib` (links only `/usr/lib/libSystem.B.dylib`) or `libinline_hook.a` with `include/inline_hook.h`. On macOS, `ih_got_find` returns `-95`; supply an already resolved, unsigned slot to `ih_got_attach` or `ih_pointer_replace`. Hardened processes that prohibit writable-to-executable page transitions return `-13` fail-closed.
+Link `target/release/libinline_hook.dylib` (links only `/usr/lib/libSystem.B.dylib`) or `libinline_hook.a` with `include/inline_hook.h`. On macOS, `ih_got_find` returns `-95`; supply an already resolved, unsigned slot to `ih_got_attach` or `ih_pointer_replace`. With static linkage, isolate targets on separate executable pages outside `__TEXT,__text`. Overlap with critical code or a denied permission change returns `-13`. See [protection and shared resources](docs/verification.md#protection-and-shared-resources).
 
 #### CMake (`add_subdirectory` / `pkg-config`)
 
@@ -170,7 +170,7 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 
 ## Core Features & Primitives
 
-- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`142/142` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
+- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`147/147` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
 - **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 22 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
 - **Three ABI Speed Tiers**:
   - `Full` *(default)*: Saves the documented register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
@@ -205,7 +205,7 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 |  - Return-stack reservation, generation & lifecycle state rules   |
 |             │  hax / Aeneas extraction (CI diff-checked)          |
 |             ▼                                                     |
-|  Lean 4 Proofs (142/142 extracted fns, 0 sorry, 3 standard axioms)  |
+|  Lean 4 Proofs (147/147 extracted fns, 0 sorry, 3 standard axioms)  |
 +-------------------------------------------------------------------+
                                │
                                ▼
@@ -222,10 +222,10 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 | Safety Property | Verification / Enforcement | Scope & Boundary |
 | :--- | :--- | :--- |
 | **Instruction Decoding & Relocation** | Lean 4 proofs + `3,731,090` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
-| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `652` x86-64 bytes and `187` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text and TLS checked on both platforms |
+| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `652` x86-64 bytes and `187` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text, `__eh_frame`, `__compact_unwind` & TLS checked on both ISAs; macOS C++/`longjmp` unwind & Linux syscall-boundary tests in CI |
 | **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
 | **Concurrency, Signals & Reclaim** | Lean 4 linearized trace, graph and pinning proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
-| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,625` production SLOC (`61.96%` safe core), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
+| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,981` production SLOC (`59.33%` safe core, `#![deny(unsafe_op_in_unsafe_fn)]`, max FFI CC `14`), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
 
 ---
 

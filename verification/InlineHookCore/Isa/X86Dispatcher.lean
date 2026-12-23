@@ -127,6 +127,8 @@ def darwinCode : List (BitVec 8) := [
 -- SP, CFA offset, RA, carrier, saved PC offset, predecessor offset, stub PC.
 def unwindRow : List Nat := [7, 0, 16, 15, 0, 224, 4]
 def ordinaryRow : List Nat := [7, 0, 16, 15, 0, 224, 0]
+def darwinUnwindRow : List Nat := [7, 0, 16, 15, 0, 224, 4]
+def darwinCompactUnwindMode : Nat := 0x04000000
 def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
 
 theorem pt_tls_bound :
@@ -566,4 +568,53 @@ theorem fast_frame_pointer (s : State) :
   constructor
   · decide +kernel
   · simp [execute,put]
+end X86Dispatcher
+
+namespace X86Dispatcher
+open Isa X86_64
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+-- Decode and verify every remaining Linux edge assembly stub so zero bytes in .text go unproved.
+theorem edge_stubs_decoded :
+    scan plain_returnCode 2 = [(4, .nop)] ∧
+    scan plain_fast_returnCode 2 = [(4, .nop)] ∧
+    scan plain_int_returnCode 2 = [(4, .nop)] ∧
+    scan tls_addressCode 4 = [(9, .tls 0), (7, .rip 3 0 0 true), (1, .ret 0)] ∧
+    scan bridgeCode 8 =
+      [(4, .arith true 4 8), (3, .mov 2 15), (3, .mov 1 5), (5, .jump true false 0),
+       (3, .mov 15 2), (4, .arith false 4 8), (1, .ret 0)] ∧
+    return_offsetCode.length = 29 ∧
+    return_offsetCode.take 5 = [0xb8, 0x04, 0x00, 0x00, 0x00] ∧
+    return_offsetCode.getLast? = some 0xc3 := by
+  decide +kernel
+
+-- Operational check on ih_bridge: sub rsp,8 / add rsp,8 balance and r15/rbp forwarding.
+theorem bridge_frame_balance (s : State) :
+    let a := execute s (.arith true 4 8) 0
+    let b := execute (execute a (.mov 2 15) 0) (.mov 1 5) 0
+    let c := execute (execute b (.mov 15 2) 0) (.arith false 4 8) 0
+    b.gpr 2 = s.gpr 15 ∧ b.gpr 1 = s.gpr 5 ∧ a.gpr 4 = s.gpr 4 - 8 ∧ c.gpr 4 = s.gpr 4 := by
+  simp [execute, put, BitVec.sub_eq_add_neg, BitVec.add_assoc]
+
+-- Exact Mach-O __text decomposition for x86_64-apple-darwin: every non-TLS stub
+-- is byte-identical to its verified Linux counterpart, and _ih_entry matches Linux
+-- entryCode identically except for the 16-byte aligned Mach-O TLV call.
+def darwinTlsCode : List (BitVec 8) := darwinCode.take 9
+def darwinEntryCode : List (BitVec 8) := (darwinCode.drop 45).take 236
+
+theorem darwin_structure :
+    darwinCode =
+      darwinTlsCode ++ returnCode ++ overrideCode ++ darwinEntryCode ++
+      fast_overrideCode ++ fast_entryCode ++ fast_returnCode ++
+      int_entryCode ++ int_returnCode ++ bridgeCode ∧
+    darwinTlsCode = [0x48, 0x8b, 0x3d, 0x00, 0x00, 0x00, 0x00, 0xff, 0x27] ∧
+    darwinEntryCode.take 32 = entryCode.take 32 ∧
+    (darwinEntryCode.drop 32).take 15 =
+      [0x48, 0x83, 0xe4, 0xf0, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x89, 0xc4, 0x4d, 0x89, 0xeb] ∧
+    darwinEntryCode.drop 47 = entryCode.drop 48 ∧
+    darwinUnwindRow = unwindRow ∧
+    darwinCompactUnwindMode = 0x04000000 := by
+  decide +kernel
+
 end X86Dispatcher

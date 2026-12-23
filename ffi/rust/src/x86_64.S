@@ -15,8 +15,10 @@ func ih_tls_address
 // phase two. The carrier points at PC-1 and its predecessor is 224 bytes later.
 .macro caller
   .cfi_def_cfa rsp,0
-  .cfi_escape 0x10,16,2,0x7f,0
-  .cfi_escape 0x10,15,3,0x7f,0xe0,0x01
+  // DW_CFA_expression(RIP=16, len=2, DW_OP_breg15(0x7f), sleb(0))
+  .cfi_escape DWARF_CFA_EXPRESSION,DWARF_REG_RIP,2,DWARF_OP_BREG_R15,0
+  // DW_CFA_expression(R15=15, len=3, DW_OP_breg15(0x7f), sleb(224))
+  .cfi_escape DWARF_CFA_EXPRESSION,DWARF_REG_R15,3,DWARF_OP_BREG_R15,DWARF_PREV_CARRIER_LO,DWARF_PREV_CARRIER_HI
 .endm
 
 // PC at the next symbol selects this ordinary FDE via PC-1. No extra
@@ -34,17 +36,18 @@ func ih_return
   .cfi_signal_frame
   caller
   endbr64
-  lea rsp,[rsp-128]
-  .cfi_adjust_cfa_offset 128
+  lea rsp,[rsp-X86_REDZONE_BYTES]
+  .cfi_adjust_cfa_offset X86_REDZONE_BYTES
   push r11
   .cfi_adjust_cfa_offset 8
   mov r11,0
   jmp ENTRY
   .cfi_endproc
+// Entered from `ih_entry` when an entry callback overrides the return value.
 func ih_override
-  .cfi_def_cfa rsp,144
+  .cfi_def_cfa rsp,X86_ENTRY_SPILL_CFA
   endbr64
-  lea rsp,[rsp+136]
+  lea rsp,[rsp+X86_OVERRIDE_UNWIND]
   .cfi_def_cfa_offset 8
   ret
   .cfi_endproc
@@ -62,10 +65,16 @@ func ih_override
   f\op\()64 [r12]
 2:
 .endm
+// Full-register ABI dispatcher (`ih_entry`, CFA = rbp + 264):
+//   [rbp + 136..263] : 128-byte SysV red-zone gap
+//   [rbp + 128..135] : original r11 saved by per-site entry stub
+//   [rbp + 120..127] : saved RFLAGS (`pushfq`)
+//   [rbp +   0..119] : saved 15 GPRs (rax..r15 except rsp/r11)
+//   [rbp -   8.. -1] : continuation target returned by `ih_dispatch`
 func ih_entry
-  .cfi_def_cfa rsp,144
+  .cfi_def_cfa rsp,X86_ENTRY_SPILL_CFA
   endbr64
-  .cfi_offset r11,-144
+  .cfi_offset r11,-X86_ENTRY_SPILL_CFA
   pushfq
   .cfi_adjust_cfa_offset 8
   .set depth,152
@@ -75,11 +84,11 @@ func ih_entry
     .set depth,depth+8
     .cfi_offset \r,-depth
   .endr
-  .cfi_def_cfa rsp,264
+  .cfi_def_cfa rsp,X86_FULL_FRAME_CFA
   // Both entry (rsp%16=8) and return (rsp%16=0) share a dynamic alignment.
   mov r13,r11
   mov rbp,rsp
-  .cfi_def_cfa rbp,264
+  .cfi_def_cfa rbp,X86_FULL_FRAME_CFA
 #ifdef __APPLE__
   and rsp,-16
   call _ih_tls_address
@@ -90,14 +99,14 @@ func ih_entry
   add r12,qword ptr [rip+ih_tls@gottpoff]
 #endif
   // A nested entry cannot reserve a return while the outer save is live.
-  cmp byte ptr [r12+236],0
+  cmp byte ptr [r12+TLS_SAVE_GUARD_OFF],0
   jne 5f
-  mov byte ptr [r12+236],1
+  mov byte ptr [r12+TLS_SAVE_GUARD_OFF],1
   mov r14,r12
-  sub rsp,2696
+  sub rsp,X86_XSAVE_RESERVE
   and rsp,-64
   mov r12,rsp
-  lea rdi,[r12+512]
+  lea rdi,[r12+X86_XSAVE_HEADER_OFF]
   xor eax,eax
   mov ecx,8
   cld
@@ -109,14 +118,14 @@ func ih_entry
   // Destination lives below the saved register frame, outside the red zone.
   mov [rbp-8],rax
   xstate xrstor
-  mov byte ptr [r14+236],0
+  mov byte ptr [r14+TLS_SAVE_GUARD_OFF],0
   jmp 6f
 5:
-  mov rax,[r11+40] // Site.original
+  mov rax,[r11+SITE_ORIGINAL_OFF] // Site.original
   mov [rbp-8],rax
 6:
   mov rsp,rbp
-  .cfi_def_cfa rsp,264
+  .cfi_def_cfa rsp,X86_FULL_FRAME_CFA
   .irp r,r15,r14,r13,r12,r10,r9,r8,rdi,rsi,rbp,rbx,rdx,rcx,rax
     .ifc \r,r13
       test r13,r13
@@ -133,17 +142,17 @@ func ih_entry
   .cfi_restore r11
   // The destination stays inside the current red zone until the branch.
   // Each entry continuation restores the remaining 136 bytes of stack.
-  notrack jmp qword ptr [rsp-128]
+  notrack jmp qword ptr [rsp-X86_REDZONE_BYTES]
 7:
   .cfi_restore_state
   caller
-  .cfi_def_cfa rsp,144
+  .cfi_def_cfa rsp,X86_ENTRY_SPILL_CFA
   popfq
   .cfi_adjust_cfa_offset -8
   mov r11,[rsp]
   .cfi_restore r11
-  lea rsp,[rsp-128]
-  .cfi_adjust_cfa_offset 128
+  lea rsp,[rsp-X86_REDZONE_BYTES]
+  .cfi_adjust_cfa_offset X86_REDZONE_BYTES
   ret 256
   .cfi_endproc
 

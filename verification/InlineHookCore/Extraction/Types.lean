@@ -47,7 +47,7 @@ def aarch64.target.closure := Std.U64 × Std.U32
 def aarch64.validate.closure := Unit
 
 /-- [inline_hook_core::abi::Context]
-    Source: 'core/src/abi.rs', lines 94:0-103:1
+    Source: 'core/src/abi.rs', lines 155:0-164:1
     Visibility: public -/
 structure abi.Context where
   args : Array Std.U64 8#usize
@@ -60,27 +60,40 @@ structure abi.Context where
   gpr : Array Std.U64 32#usize
 
 /-- [inline_hook_core::abi::Transfer]
-    Source: 'core/src/abi.rs', lines 179:0-182:1
+    Source: 'core/src/abi.rs', lines 240:0-243:1
     Visibility: public -/
 structure abi.Transfer where
   dest : Std.Usize
   carrier : Std.U64
 
 /-- [inline_hook_core::abi::Registers]
-    Source: 'core/src/abi.rs', lines 185:0-188:1
+    Source: 'core/src/abi.rs', lines 246:0-249:1
     Visibility: public -/
 structure abi.Registers where
   x : Array Std.U64 31#usize
   flags : Std.U64
 
 /-- [inline_hook_core::abi::Read]
-    Source: 'core/src/abi.rs', lines 192:0-196:1
+    Source: 'core/src/abi.rs', lines 253:0-257:1
     Visibility: public -/
 @[discriminant isize]
 inductive abi.Read where
 | More : abi.Read
 | Done : Std.Usize → abi.Read
 | Failed : Std.I32 → abi.Read
+
+/-- [inline_hook_core::abi::VerifiedProtect]
+    Source: 'core/src/abi.rs', lines 299:0-303:1
+    Visibility: public -/
+structure abi.VerifiedProtect where
+  addr : Std.Usize
+  size : Std.Usize
+  flags : Std.Usize
+
+/-- [inline_hook_core::layout::pages::{closure}]
+    Source: 'core/src/layout.rs', lines 27:18-27:41 -/
+@[reducible]
+def layout.pages.closure := Std.Usize
 
 /-- [inline_hook_core::elf::Segment]
     Source: 'core/src/elf.rs', lines 5:0-8:1
@@ -188,11 +201,6 @@ structure x86.Instruction where
     Source: 'core/src/hotpatch.rs', lines 7:30-7:58 -/
 @[reducible]
 def hotpatch.validate.closure := Unit
-
-/-- [inline_hook_core::layout::pages::{closure}]
-    Source: 'core/src/layout.rs', lines 27:18-27:41 -/
-@[reducible]
-def layout.pages.closure := Std.Usize
 
 /-- [inline_hook_core::lifecycle::State]
     Source: 'core/src/lifecycle.rs', lines 6:0-11:1

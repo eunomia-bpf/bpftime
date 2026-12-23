@@ -1,4 +1,4 @@
-//! Cold-plane loaded-image enumeration and callback GOT installation.
+//! Cold-plane loaded-image enumeration and callback GOT slot resolution.
 use super::*;
 use core::ffi::CStr;
 use engine::elf::{self, Debug, Image, Link, Phdr, Segment};
@@ -11,16 +11,19 @@ unsafe extern "C" {
 unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     let mut segments = [elf::EMPTY_SEGMENT; PHDR_LIMIT];
     let mut dynamic = &[][..];
-    for (p, s) in headers.iter().zip(&mut segments) {
-        let address = p.address(base)?;
-        if p.metadata() {
-            *s = Segment {
+    for (phdr, segment) in headers.iter().zip(&mut segments) {
+        let address = phdr.address(base)?;
+        if phdr.metadata() {
+            // SAFETY: Loaded ELF program header maps readable metadata at `address..address+memsz`.
+            let bytes = unsafe { from_raw_parts(address as *const u8, phdr.memsz as usize) };
+            *segment = Segment {
                 address: address as u64,
-                bytes: from_raw_parts(address as *const u8, p.memsz as usize),
+                bytes,
             };
         }
-        if p.kind == 2 {
-            dynamic = from_raw_parts(address as *const u8, p.memsz as usize);
+        if phdr.kind == abi::PT_DYNAMIC {
+            // SAFETY: PT_DYNAMIC segment lies within the mapped image.
+            dynamic = unsafe { from_raw_parts(address as *const u8, phdr.memsz as usize) };
         }
     }
     let image = Image {
@@ -33,33 +36,38 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
 }
 
 pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot) -> i32 {
-    let module = CStr::from_ptr(module).to_bytes();
-    let symbol = CStr::from_ptr(symbol).to_bytes();
+    // SAFETY: Caller guarantees non-null NUL-terminated `module` and `symbol` strings.
+    let module = unsafe { CStr::from_ptr(module) }.to_bytes();
+    let symbol = unsafe { CStr::from_ptr(symbol) }.to_bytes();
     // Caller serializes dlopen/dlclose. A stable loader list needs no loader lock.
-    if ptr::read_volatile(&_r_debug.state) != 0 {
-        return -16;
+    if unsafe { ptr::read_volatile(&_r_debug.state) != 0 } {
+        return abi::EBUSY;
     }
-    let mut link = _r_debug.map as *const Link;
+    let mut link = unsafe { _r_debug.map } as *const Link;
     for _ in 0..WALK_LIMIT {
-        let Some(image) = link.as_ref() else { break };
+        // SAFETY: Link-map nodes remain valid while loader state is quiescent.
+        let Some(image) = (unsafe { link.as_ref() }) else {
+            break;
+        };
         link = image.next as *const Link;
         if image.name == 0 {
             continue;
         }
-        let path = CStr::from_ptr(image.name as *const _);
+        let path = unsafe { CStr::from_ptr(image.name as *const _) };
         if module_matches(image.base, path.to_bytes(), module) {
-            let h = from_raw_parts(image.base as *const u8, HEADER_SIZE);
-            if let Ok((offset, count)) = elf::headers(h) {
-                let Some(at) = header_address(image.base, offset, count) else {
-                    return -34;
+            let header_bytes = unsafe { from_raw_parts(image.base as *const u8, HEADER_SIZE) };
+            if let Ok((offset, count)) = elf::headers(header_bytes) {
+                let Some(phdr_addr) = header_address(image.base, offset, count) else {
+                    return abi::ERANGE;
                 };
-                let headers = from_raw_parts(at as *const Phdr, count as usize);
-                if let Some(slot) = visit(image.base, headers, symbol) {
-                    *out = slot as *mut _;
+                let headers = unsafe { from_raw_parts(phdr_addr as *const Phdr, count as usize) };
+                if let Some(slot) = unsafe { visit(image.base, headers, symbol) } {
+                    // SAFETY: Caller supplies a valid writable `out` slot pointer.
+                    unsafe { *out = slot as *mut _ };
                     return 0;
                 }
             }
         }
     }
-    -95
+    abi::EOPNOTSUPP
 }

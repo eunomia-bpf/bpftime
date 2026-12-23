@@ -194,6 +194,17 @@ theorem maintenance {l : Log} (order : FetchOrder (graph l)) (h : Hook) (c : Cel
   rw [loc]
   exact kind
 
+def WindowSafe (sys : SystemAssumptions) (h : Hook) :=
+  h.window.start.toNat + h.window.len < 2^UScalarTy.Usize.numBits ∧
+  ∀ pc, OS.Active sys.execLo sys.execHi pc →
+    ¬ OS.pageSpan h.window.start.toNat h.window.len h.page pc
+
+theorem window_safe {sys h} (gate : WindowGate sys h) : WindowSafe sys h := by
+  obtain ⟨x,n,page,hx,hn,hp,passed⟩ := gate
+  unfold WindowSafe
+  rw [←hx,←hn,←hp]
+  exact OS.page_disjoint passed
+
 def Installed (sys : SystemAssumptions) (s u : World) (h : Hook) (cb : Nat) (restored : Bool) :=
   Exact s.mem u.mem h.window h.window.bytes ∧
   Isa.read s.mem h.window.start h.window.len = h.window.saved ∧ h.window.len ≤ 32 ∧
@@ -206,7 +217,7 @@ def Installed (sys : SystemAssumptions) (s u : World) (h : Hook) (cb : Nat) (res
   (∀ (k : Usize) e, k.val < 1024 → Array.index_usize s.reg.slots k = ok e →
     registry.conflicts e h.target h.got = ok false) ∧
   (∃ i : Usize, u.reg.slots.val = s.reg.slots.val.set i.val ⟨h.ptr,h.target,h.got,h.id⟩) ∧
-  current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val ∧ LiveSafe sys h ∧ AtomicSafe h
+  current u.log .site = h.ptr.val ∧ current u.log .metadata = h.target.val ∧ LiveSafe sys h ∧ AtomicSafe h ∧ WindowSafe sys h
 
 def SavedLink (pc : Usize) (q : Saved pc) :=
   q.n.val < 22 ∧ q.d.val = q.n.val + 1 ∧
@@ -294,7 +305,7 @@ def SafeStep (sys : SystemAssumptions) (s u : World) : Action → Prop
   | .reclaim h n =>
       (∃ w, sw (graph u.log) w (s.log.length+2,.active) ∧ (graph u.log).val w = 0) ∧
       n.val = 0 ∧ s.pins = [] ∧ sys.outsideCount h.id.val = 0 ∧ u.live = none ∧
-      Exact s.mem u.mem h.window h.window.saved ∧ Permissions h true ∧
+      Exact s.mem u.mem h.window h.window.saved ∧ Permissions h true ∧ WindowSafe sys h ∧
       (h.got = 0#usize → Maintenance u.log h .text h.window.start.toNat h.window.len h.window.saved.toNat)
   | .signal a b => Interleaving.protects a b ∧ u.pins = s.pins
   | .fork a => u.pins = s.pins ∧ ∀ ops : List Interleaving.Action,
@@ -314,11 +325,11 @@ theorem safe_step {sys xs s a u} (run : Trace sys xs s) (op : Step sys s a u) :
   have visible := switch_visibility (Trace.next run op)
   have cache := (trace_to_graph (Trace.next run op)).2.2.2.2.2
   cases op with
-  | attach h cb restored r free ptr plan build check quietCaller slot reserve backup =>
+  | attach h cb restored r free ptr plan build check quietCaller slot reserve backup gate =>
     obtain ⟨idx,id,unique⟩ := plan_sound _ _ _ _ _ slot
     obtain ⟨site,metadata,_⟩ := next.2.1 h rfl
     refine ⟨footprint _ _ _,backup,window_bound build,plan_allowed _ _ _ _ _ plan,?_,
-      shadow_gate check,permissions _ _,?_,?_,idx,id,unique,reserve_update _ _ _ _ _ _ reserve,site,metadata,live_safe build quietCaller,atomic_safe build⟩
+      shadow_gate check,permissions _ _,?_,?_,idx,id,unique,reserve_update _ _ _ _ _ _ reserve,site,metadata,live_safe build quietCaller,atomic_safe build,window_safe gate⟩
     · cases restored <;> simp [lifecycle.published]
     · apply maintenance cache _ _ _ _ _
         (s.log ++ [⟨0,.write,.metadata,h.target.val⟩,⟨0,.stlr,.leave,cb⟩,⟨0,.stlr,.active,0⟩])
@@ -372,10 +383,10 @@ theorem safe_step {sys xs s a u} (run : Trace sys xs s) (op : Step sys s a u) :
     · exact sample s.log (pre++[acq,rd]) tail cb
     · rw [next.1,inv.1,pins]
       simp [Nat.add_assoc]
-  | reclaim_quiescent h n r live quiet disabled count check =>
+  | reclaim_quiescent h n r live quiet disabled count check _ gate =>
     have zero := Retention.reclaim_zero n check
     refine ⟨?_,zero,inv.drained count check,sys.caller _ quiet,rfl,
-      footprint _ _ _,permissions _ _,?_⟩
+      footprint _ _ _,permissions _ _,window_safe gate,?_⟩
     · obtain ⟨w,sync,val,_⟩ := visible (s.log.length+2,.active) (.inr (.inr (.inr rfl)))
         (by simp [graph,World.emit,event])
       refine ⟨w,sync,val.symm.trans ?_⟩
@@ -394,15 +405,47 @@ theorem safe_step {sys xs s a u} (run : Trace sys xs s) (op : Step sys s a u) :
   | lookup m dynamic sought =>
     exact ⟨rfl,fun _ => ⟨loaded_find _ _ _ _,fun no yes => no (loaded_find _ _ _ _ yes)⟩⟩
 
+def BoundaryGuarantees : Prop :=
+  OS.ResourceABI ∧
+  (∀ {h : OS.Host} {s : OS.State}, OS.Live h s → ∀ a : Usize,
+    abi.slot_write (s.perm a.val) = ok (.Ok false) → ¬ OS.Active h.lo h.hi a.val) ∧
+  (∀ {host s u}, OS.Live host s → Relation.ReflTransGen (OS.Step host) s u →
+    OS.Live host u ∧ (u.saved = none → u.mask = host.mask) ∧
+    (u.temporary = none → u.files = host.files)) ∧
+  (∀ {x n f lo hi page p}, abi.VerifiedProtect.new x n f lo hi page = ok (.Some p) →
+    OS.SafePlan x n f lo hi page p) ∧
+  (∀ {h : OS.Host} {s : OS.State} {a p},
+    abi.VerifiedProtect.new a 8#usize abi.READ h.lo h.hi h.page = ok (.Some p) →
+    (OS.applyPlan s p).perm a.val = abi.READ) ∧
+  (∀ {fd : Nat}, abi.STDIO_FD_END.val.toNat ≤ fd → 3 ≤ fd) ∧
+  (X86Dispatcher.darwinUnwindRow = [7, 0, 16, 15, 0, 224, 4] ∧
+   X86Dispatcher.darwinCompactUnwindMode = 0x04000000 ∧
+   AArch64Dispatcher.darwinUnwindRow = [31, 0, 30, 28, 0, 224, 4] ∧
+   AArch64Dispatcher.darwinCompactUnwindMode = 0x03000000) ∧
+  (∀ flags observed rollback, abi.revert flags observed = ok (.Some rollback) →
+   flags ≠ observed ∧ (rollback = abi.RX ∨ rollback = abi.READ) ∧ rollback &&& 2#usize = 0#usize) ∧
+  (X86Dispatcher.return_offsetCode.length = 29 ∧ AArch64Dispatcher.bridgeCode.length = 7) ∧
+  (AArch64Dispatcher.darwinEntryCode.take 74 = AArch64Dispatcher.entryCode.take 74 ∧
+   AArch64Dispatcher.darwinEntryCode[74]! = 0xf9404ff3) ∧
+  (X86Dispatcher.darwinEntryCode.take 32 = X86Dispatcher.entryCode.take 32 ∧
+   X86Dispatcher.darwinEntryCode.drop 47 = X86Dispatcher.entryCode.drop 48)
+
+theorem boundary_guarantees : BoundaryGuarantees := by
+  refine ⟨OS.resource_abi, @OS.exchange_disjoint, @OS.boundary_trace, @OS.verified_protect, @OS.relro_restored, @OS.read_safe,
+    darwin_unwind_contract, darwin_protect_rollback,
+    ⟨X86Dispatcher.edge_stubs_decoded.2.2.2.2.2.1, AArch64Dispatcher.bridge_bytes.1⟩,
+    ⟨AArch64Dispatcher.darwin_structure.2.2.2.2.1, AArch64Dispatcher.darwin_structure.2.2.2.2.2.1⟩,
+    ⟨X86Dispatcher.darwin_structure.2.2.1, X86Dispatcher.darwin_structure.2.2.2.2.1⟩⟩
+
 def NonDestruction (sys : SystemAssumptions) (xs : WeakMemory.History) (s : World) :=
   Pinned s ∧ Visible s.log ∧ RC11 (graph s.log) ∧ ArmOrder (graph s.log) ∧
-  FetchOrder (graph s.log) ∧
+  FetchOrder (graph s.log) ∧ BoundaryGuarantees ∧
   ∀ b a u, (b,a,u) ∈ xs → Pinned b ∧ SafeStep sys b u a ∧ Pinned u ∧ Visible u.log
 
 theorem universal_non_destruction (sys : SystemAssumptions) {xs s} (run : Trace sys xs s) :
     NonDestruction sys xs s := by
   obtain ⟨pins,vis,coh,rc,arm,fetch⟩ := trace_to_graph run
-  refine ⟨pins,vis,rc,arm,fetch,?_⟩
+  refine ⟨pins,vis,rc,arm,fetch,boundary_guarantees,?_⟩
   clear pins vis coh rc arm fetch
   induction run with
   | start => simp

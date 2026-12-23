@@ -128,6 +128,8 @@ def darwinCode : List (BitVec 32) := [
 -- Object .tbss extent, alignment and __tls_get_addr references.
 -- SP, CFA offset, RA, carrier, saved PC offset, predecessor offset, stub PC.
 def unwindRow : List Nat := [31, 0, 30, 28, 0, 224, 4]
+def darwinUnwindRow : List Nat := [31, 0, 30, 28, 0, 224, 4]
+def darwinCompactUnwindMode : Nat := 0x03000000
 def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
 
 theorem pt_tls_bound :
@@ -516,4 +518,59 @@ theorem fast_return_stack (s : State) :
   · decide +kernel
   · change s.sp + 64 + 64 = s.sp + 128
     simp [BitVec.add_assoc]
+end AArch64Dispatcher
+
+namespace AArch64Dispatcher
+open Isa AArch64
+set_option maxHeartbeats 16000000
+set_option maxRecDepth 8192
+
+-- Verify ih_bridge instructions: carrier/fp forwarding, dispatch call, carrier writeback, return.
+theorem bridge_bytes :
+    bridgeCode.length = 7 ∧
+    bridgeCode[0]! = 0xf81f0ffe ∧
+    decode (bridgeCode[1]!) = .mov 2 28 ∧
+    decode (bridgeCode[2]!) = .mov 3 29 ∧
+    decode (bridgeCode[3]!) = .branch true ∧
+    decode (bridgeCode[4]!) = .mov 28 1 ∧
+    bridgeCode[5]! = 0xf84107fe ∧
+    decode (bridgeCode[6]!) = .indirect 30 := by
+  decide +kernel
+
+-- Exact Mach-O __text decomposition for aarch64-apple-darwin:
+--   - _ih_tls_address uses Mach-O TLVPPAGE/TLVPPAGEOFF indirect tail branch
+--   - _ih_entry matches Linux entryCode word-for-word except index 74, where
+--     `ldr x19, [sp, #152]` replaces `ldp x18, x19, [sp, #144]` so Darwin's
+--     reserved platform register x18 is never modified.
+--   - Every other stub is word-identical to Linux ELF.
+def darwinTlsCode : List (BitVec 32) := darwinCode.take 4
+def darwinEntryCode : List (BitVec 32) := (darwinCode.drop 14).take 83
+
+theorem darwin_structure :
+    darwinCode =
+      darwinTlsCode ++ returnCode ++ overrideCode ++ darwinEntryCode ++
+      fast_overrideCode ++ fast_entryCode ++ fast_returnCode ++
+      int_entryCode ++ int_returnCode ++ bridgeCode ∧
+    darwinTlsCode = [0x90000000, 0xf9400000, 0xf9400008, 0xd61f0100] ∧
+    decode (darwinTlsCode[0]!) = .address 0 ∧
+    decode (darwinTlsCode[3]!) = .indirect 8 ∧
+    darwinEntryCode.take 74 = entryCode.take 74 ∧
+    darwinEntryCode[74]! = 0xf9404ff3 ∧
+    decode (darwinEntryCode[74]!) = .single true true 19 152 ∧
+    darwinEntryCode.drop 75 = entryCode.drop 75 ∧
+    darwinUnwindRow = unwindRow ∧
+    darwinCompactUnwindMode = 0x03000000 := by
+  decide +kernel
+
+-- Darwin full-frame round-trip: preserves SP, every GPR x0..x30 (with x18 never overwritten
+-- on restore), every SIMD vector q0..q31, NZCV, FPCR, and FPSR.
+theorem darwin_frame_round_trip :
+    let f := ((returnCode.map decode).take 4 ++ darwinEntryCode.map decode ++
+      overrideCode.map decode).foldl trace {}
+    f.sp = 800 ∧
+    (List.range 31).all (fun i => i == 18 || decide (f.live (.g i) = .g i)) = true ∧
+    (List.range 32).all (fun i => decide (f.live (.v i) = .v i)) = true ∧
+    [Cell.nzcv, .fpcr, .fpsr].all (fun c => decide (f.live c = c)) = true := by
+  decide +kernel
+
 end AArch64Dispatcher

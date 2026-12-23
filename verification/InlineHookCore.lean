@@ -31,7 +31,7 @@ import Lean
 example (sys : WeakMemory.SystemAssumptions) {xs s b a u}
     (run : WeakMemory.Trace sys xs s) (mem : (b,a,u) ∈ xs) :
     WeakMemory.Pinned b ∧ SafeStep sys b u a ∧ WeakMemory.Pinned u ∧ WeakMemory.Visible u.log :=
-  (universal_non_destruction sys run).2.2.2.2.2 b a u mem
+  (universal_non_destruction sys run).2.2.2.2.2.2 b a u mem
 
 open Lean in
 run_cmd do
@@ -46,7 +46,7 @@ run_cmd do
     let some info := env.find? n | continue
     if let some v := info.value? (allowOpaque := true) then
       for c in v.getUsedConstants do
-        if c == ``safe_step || c == ``universal_non_destruction ||
+        if c == ``safe_step || c == ``boundary_guarantees || c == ``universal_non_destruction ||
             #[`WeakMemory,`Installation,`Retention,`inline_hook_core,`PublicIsa,
               `AArch64Dispatcher,`X86Dispatcher,`AtomicQword].any (·.isPrefixOf c) then
           pending := pending.push c
@@ -55,7 +55,16 @@ run_cmd do
       ``Installation.maintenance,``Installation.footprint,``Installation.atomic_safe,
       ``AtomicQword.atomic_qword_result,``inline_hook_core.intel_summary,``Installation.shadow_gate,``inline_hook_core.loaded_find,
       ``PublicIsa.Intel.stream,``PublicIsa.Arm.stream,``inline_hook_core.plan_sound,
-      ``X86Dispatcher.frame_round_trip,``AArch64Dispatcher.frame_round_trip] do
+      ``X86Dispatcher.frame_round_trip,``AArch64Dispatcher.frame_round_trip,
+      ``X86Dispatcher.edge_stubs_decoded,``X86Dispatcher.darwin_structure,
+      ``AArch64Dispatcher.bridge_bytes,``AArch64Dispatcher.darwin_structure,
+      ``Installation.window_safe,``inline_hook_core.OS.page_disjoint,
+      ``inline_hook_core.OS.verified_protect,``inline_hook_core.OS.protect_live,
+      ``inline_hook_core.OS.boundary_trace,``inline_hook_core.OS.step_live,
+      ``inline_hook_core.OS.resource_abi,``inline_hook_core.OS.exchange_disjoint,
+      ``inline_hook_core.signal_contract,``inline_hook_core.linux_fd_hygiene,
+      ``inline_hook_core.OS.relro_restored,``inline_hook_core.OS.read_safe,
+      ``inline_hook_core.darwin_unwind_contract,``inline_hook_core.darwin_protect_rollback] do
     unless seen.contains n do throwError "Missing trace proof dependency {n}"
 
 open Lean in

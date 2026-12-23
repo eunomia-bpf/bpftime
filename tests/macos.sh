@@ -17,8 +17,12 @@ archive=$(printf '%s\n' "$symbols" | awk '/ external _ih_/ && !/private external
 printf '%s\n' "$archive"
 test "$archive" = "$expected"
 for ext in dylib a; do
-    echo "Testing $arch $ext"
+    echo "Testing $arch $ext (C11 core + GOT + live)"
     clang -arch "$arch" -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/macos_test.c \
         "$lib.$ext" -Wl,-rpath,"$PWD/$dir" -o "$dir/macos_test"
     "$dir/macos_test"
+    echo "Testing $arch $ext (C++ exception unwind + longjmp across return probes)"
+    clang++ -arch "$arch" -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/macos_unwind.cpp \
+        "$lib.$ext" -Wl,-rpath,"$PWD/$dir" -Wl,-sectalign,__TEXT,__ihunwind,0x4000 -o "$dir/macos_unwind"
+    "$dir/macos_unwind"
 done

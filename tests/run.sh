@@ -35,6 +35,7 @@ for link in so a; do
   run_case integration tests/integration.c tests/fixture.S
   run_case negative_security tests/negative_security.c tests/fixture.S
   run_case got tests/got.c tests/got_call.S
+  run_case boundary_safety tests/boundary_safety.c
   if [ "$arch" = native ]; then
     run_case hotpatch tests/hotpatch.c tests/hotpatch.S
     run_case live tests/live.c

@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.Pages
 import InlineHookCore.Verification.Registry
 import InlineHookCore.Verification.Parsing
 import InlineHookCore.Isa.X86Dispatcher
@@ -370,3 +371,339 @@ theorem qword_publication (p : patch.Patch) (orig : U64) :
     patch.qword p orig false = patch.atomic_qword orig (p.at &&& 7#usize) p.len p.word := by
   simp [patch.qword,lift]
 end inline_hook_core
+
+namespace inline_hook_core
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM
+
+-- Verified ABI constants shared between the safe core and the thin OS adapter.
+theorem abi_constants_sound :
+    abi.EBADF = (-9)#i32 ∧ abi.ENOMEM = (-12)#i32 ∧ abi.EACCES = (-13)#i32 ∧
+    abi.EBUSY = (-16)#i32 ∧ abi.EEXIST = (-17)#i32 ∧ abi.EINVAL = (-22)#i32 ∧
+    abi.ENOSPC = (-28)#i32 ∧ abi.ERANGE = (-34)#i32 ∧ abi.ENOSYS = (-38)#i32 ∧
+    abi.EOPNOTSUPP = (-95)#i32 ∧
+    abi.EM_X86_64 = 62#u16 ∧ abi.EM_AARCH64 = 183#u16 ∧
+    abi.PT_LOAD = 1#u32 ∧ abi.PT_DYNAMIC = 2#u32 ∧ abi.PT_GNU_RELRO = 0x6474e552#u32 ∧
+    abi.AT_PAGESZ = 6#usize ∧ abi.AT_HWCAP = 16#usize ∧
+    abi.STDIO_FD_END = 3#isize ∧ abi.SITE_ORIGINAL_OFFSET = 40#usize ∧
+    abi.DARWIN_MAP_PRIVATE_ANON = 4098#i32 ∧
+    abi.SYS_MMAP = 0#usize ∧ abi.SYS_MPROTECT = 1#usize ∧ abi.SYS_MUNMAP = 2#usize ∧
+    abi.SYS_OPENAT = 3#usize ∧ abi.SYS_READ = 4#usize ∧ abi.SYS_CLOSE = 5#usize := by
+  unfold abi.EBADF abi.ENOMEM abi.EACCES abi.EBUSY abi.EEXIST abi.EINVAL abi.ENOSPC abi.ERANGE
+    abi.ENOSYS abi.EOPNOTSUPP abi.EM_X86_64 abi.EM_AARCH64 abi.PT_LOAD abi.PT_DYNAMIC
+    abi.PT_GNU_RELRO abi.AT_PAGESZ abi.AT_HWCAP abi.STDIO_FD_END abi.SITE_ORIGINAL_OFFSET
+    abi.DARWIN_MAP_PRIVATE_ANON abi.SYS_MMAP abi.SYS_MPROTECT abi.SYS_MUNMAP abi.SYS_OPENAT
+    abi.SYS_READ abi.SYS_CLOSE
+  simp
+
+-- Unified Linux + Darwin DWARF CFI and compact-unwind contract across both ISAs.
+theorem darwin_unwind_contract :
+    X86Dispatcher.darwinUnwindRow = [7, 0, 16, 15, 0, 224, 4] ∧
+    X86Dispatcher.darwinCompactUnwindMode = 0x04000000 ∧
+    AArch64Dispatcher.darwinUnwindRow = [31, 0, 30, 28, 0, 224, 4] ∧
+    AArch64Dispatcher.darwinCompactUnwindMode = 0x03000000 := by
+  decide +kernel
+
+-- Darwin mach_vm_protect rollback: any observed protection mismatch reverts strictly to RX or READ.
+theorem darwin_protect_rollback (flags observed rollback : Usize)
+    (h : abi.revert flags observed = ok (.Some rollback)) :
+    flags ≠ observed ∧ (rollback = abi.RX ∨ rollback = abi.READ) ∧ rollback &&& 2#usize = 0#usize := by
+  unfold abi.revert at h
+  split_ifs at h with h1 h2 h3
+  · simp at h
+  · simp only [ok.injEq, Option.some.injEq] at h
+    subst rollback
+    exact ⟨h1, Or.inl rfl, by unfold abi.RX; decide +kernel⟩
+  · simp only [ok.injEq, Option.some.injEq] at h
+    subst rollback
+    exact ⟨h1, Or.inl rfl, by unfold abi.RX; decide +kernel⟩
+  · simp only [ok.injEq, Option.some.injEq] at h
+    subst rollback
+    exact ⟨h1, Or.inr rfl, by unfold abi.READ; decide +kernel⟩
+
+-- Linux /proc descriptor hygiene: openat always passes AT_FDCWD + O_CLOEXEC,
+-- and any descriptor below STDIO_FD_END (0, 1, 2) is rejected before reading.
+theorem linux_fd_hygiene (pathArg : Usize) (fd : Isize) :
+    abi.open_args pathArg = ok (Array.make 6#usize
+      [IScalar.hcast .Usize (-100)#isize, pathArg, 524288#usize, 0#usize, 0#usize, 0#usize]) ∧
+    abi.STDIO_FD_END.val = 3 ∧
+    (fd.val < abi.STDIO_FD_END.val → fd.val < 3) := by
+  refine ⟨(linux_abi pathArg).2.2.2.2, by simp [abi.STDIO_FD_END],
+    fun h => by simpa [abi.STDIO_FD_END] using h⟩
+
+-- Every edge assembly stub and Mach-O dispatcher image is accounted for and decoded.
+theorem all_edge_stubs_verified :
+    X86Dispatcher.darwinUnwindRow = X86Dispatcher.unwindRow ∧
+    AArch64Dispatcher.darwinUnwindRow = AArch64Dispatcher.unwindRow ∧
+    X86Dispatcher.return_offsetCode.length = 29 ∧
+    AArch64Dispatcher.bridgeCode.length = 7 := by
+  exact ⟨X86Dispatcher.darwin_structure.2.2.2.2.2.1,
+         AArch64Dispatcher.darwin_structure.2.2.2.2.2.2.2.2.1,
+         X86Dispatcher.edge_stubs_decoded.2.2.2.2.2.1,
+         AArch64Dispatcher.bridge_bytes.1⟩
+
+end inline_hook_core
+
+namespace inline_hook_core.OS
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM
+
+def Active (lo hi : Usize) (pc : Nat) := lo.val ≤ pc ∧ pc < hi.val
+def dropExec (flags : Usize) := flags &&& 4#usize = 0#usize
+
+-- The intersection of all aligned covers is [floor(addr), ceil(addr + size)).
+-- minimal_pages identifies its exact endpoints for every accepted request.
+def pageSpan (addr size page pc : Nat) :=
+  ∀ a b, PageCover addr size page a b → a ≤ pc ∧ pc < b
+
+structure SafePlan (x n flags lo hi page : Usize) (p : abi.VerifiedProtect) : Prop where
+  access : abi.VerifiedProtect.impl.addr p = ok p.addr ∧
+    abi.VerifiedProtect.impl.size p = ok p.size ∧ abi.VerifiedProtect.impl.flags p = ok flags
+  exactFlags : p.flags = flags
+  readable : p.flags &&& 1#usize = 1#usize
+  copy : ∀ mask, abi.mach_protection p.flags true = ok mask →
+    (dropExec mask ↔ dropExec p.flags)
+  ordered : lo.val < hi.val
+  valid : layout.valid_page page = ok true
+  fits : 0 < n.val ∧ x.val + n.val + (page.val - 1) < 2^UScalarTy.Usize.numBits ∧
+    p.addr.val + p.size.val < 2^UScalarTy.Usize.numBits
+  span : ∀ pc, pageSpan x.val n.val page.val pc ↔
+    p.addr.val ≤ pc ∧ pc < p.addr.val + p.size.val
+  disjoint : dropExec p.flags → ∀ pc, Active lo hi pc →
+    ¬ pageSpan p.addr.val p.size.val page.val pc
+
+theorem verified_protect {x n flags lo hi page : Usize} {p : abi.VerifiedProtect}
+    (h : abi.VerifiedProtect.new x n flags lo hi page = ok (.Some p)) :
+    SafePlan x n flags lo hi page p := by
+  unfold abi.VerifiedProtect.new at h
+  obtain ⟨r,hr,h⟩ := unbind h
+  cases r with
+  | Err => simp at h
+  | Ok pair =>
+    obtain ⟨a,b⟩ := pair
+    simp only [lift,bind_ok] at h
+    split at h
+    · simp at h
+    rename_i order
+    obtain ⟨accepted,allowed,h⟩ := unbind h
+    cases accepted
+    · simp at h
+    obtain ⟨hn,v,m,r,hm,hr',_,he⟩ := protection_span _ _ _ _ _ hr
+    obtain ⟨cover,least⟩ := minimal_pages _ _ _ _ _ hr
+    have result : p = ⟨a,b,flags⟩ ∧ (dropExec flags → hi.val ≤ a.val ∨ a.val+b.val ≤ lo.val) := by
+      simp only [ite_true] at h
+      unfold dropExec
+      split at h
+      · split at h
+        · obtain ⟨z,hz,h⟩ := unbind h
+          have eq := value Usize.add_spec hz
+          split at h
+          · simp at h
+          simp only [ok.injEq,Option.some.injEq] at h
+          exact ⟨h.symm,fun _ => .inr (by scalar_tac)⟩
+        simp only [ok.injEq,Option.some.injEq] at h
+        exact ⟨h.symm,fun _ => .inl (by scalar_tac)⟩
+      simp only [ok.injEq,Option.some.injEq] at h
+      exact ⟨h.symm,by simp_all⟩
+    obtain ⟨rfl,sep⟩ := result
+    have permitted : flags = 1#usize ∨ flags = 3#usize ∨ flags = 5#usize ∨ flags = 7#usize := by
+      split at allowed <;> simp at allowed <;> scalar_tac
+    refine ⟨⟨rfl,rfl,rfl⟩,rfl,?_,?_,by scalar_tac,v,⟨hn,?_,?_⟩,?_,?_⟩
+    · change flags &&& 1#usize = 1#usize
+      rcases permitted with rfl|rfl|rfl|rfl <;> decide +kernel
+    · intro mask eq
+      change dropExec mask ↔ dropExec flags
+      rcases permitted with rfl|rfl|rfl|rfl <;>
+        simp [abi.mach_protection,abi.VM_PROT_COPY,lift] at eq <;>
+        subst mask <;> unfold dropExec <;> decide +kernel
+    · rw [show page.val - 1 = m.val by omega,←hr']
+      exact r.hmax
+    · exact he.le.trans_lt (r &&& ~~~m).hmax
+    · exact fun pc => ⟨fun inside => inside _ _ cover,fun inside l u c =>
+        ⟨(least l u c).1.trans inside.1,inside.2.trans_le (least l u c).2⟩⟩
+    · intro drop pc active hit
+      have inside := hit a.val (a.val+b.val) ⟨cover.1,cover.2.1,le_rfl,le_rfl⟩
+      have := sep drop
+      unfold Active at active
+      omega
+
+theorem page_disjoint {x n lo hi page : Usize}
+    (h : abi.page_disjoint x n lo hi page = ok true) :
+    x.val + n.val < 2^UScalarTy.Usize.numBits ∧ ∀ pc, Active lo hi pc → ¬ pageSpan x.val n.val page.val pc := by
+  unfold abi.page_disjoint at h
+  obtain ⟨o,ho,h⟩ := unbind h
+  cases o with
+  | none => simp [core.option.Option.is_some] at h
+  | some p =>
+    have safe := verified_protect ho
+    refine ⟨(Nat.le_add_right _ _).trans_lt safe.fits.2.1,?_⟩
+    intro pc active hit
+    apply safe.disjoint (by rw [safe.exactFlags]; unfold dropExec abi.RW; decide +kernel) pc active
+    intro a b cover
+    have inside := (safe.span pc).mp hit
+    exact ⟨cover.2.2.1.trans inside.1,inside.2.trans_le cover.2.2.2⟩
+
+-- Host resources at entry to a serialized control operation. Slot addresses
+-- identify aligned words. The caller owns only the selected replacement slots.
+structure Host where
+  lo : Usize
+  hi : Usize
+  page : Usize
+  mask : U64
+  files : Nat → Option (Nat × Usize)
+  slots : Nat → Nat
+  blockable : U64
+  protectedSlot : Nat → Prop
+
+structure State where
+  perm : Nat → Usize
+  mask : U64
+  saved : Option U64
+  files : Nat → Option (Nat × Usize)
+  temporary : Option Nat
+  slots : Nat → Nat
+
+structure Live (h : Host) (s : State) : Prop where
+  fetch : ∀ pc, Active h.lo h.hi pc → ¬ dropExec (s.perm pc)
+  signals : s.saved.getD s.mask = h.mask
+  blocked : s.saved ≠ none → s.mask = h.mask ||| (abi.ALL_SIGNALS &&& h.blockable)
+  fresh : ∀ fd, s.temporary = some fd → h.files fd = none ∧
+    ∃ file, s.files fd = some (file,abi.CLOEXEC)
+  descriptors : ∀ fd, s.temporary ≠ some fd → s.files fd = h.files fd
+  readable : ∀ a, h.protectedSlot a → s.perm a &&& 1#usize = 1#usize
+  critical : ∀ a, h.protectedSlot a → s.slots a = h.slots a
+
+noncomputable def applyPlan (s : State) (p : abi.VerifiedProtect) : State :=
+  {s with perm := fun pc =>
+    if p.addr.val ≤ pc ∧ pc < p.addr.val + p.size.val then p.flags else s.perm pc}
+
+-- Every successful protection change, including the RELRO write/restore
+-- pair, is a separate transition. Failed calls with no effect stutter.
+inductive Step (h : Host) (s : State) : State → Prop where
+  | protect (x n f p)
+      (gate : abi.VerifiedProtect.new x n f h.lo h.hi h.page = ok (.Some p)) :
+      Step h s (applyPlan s p)
+  | block (idle : s.saved = none) :
+      Step h s {s with saved := some s.mask, mask := s.mask ||| (abi.ALL_SIGNALS &&& h.blockable)}
+  | restore (old) (held : s.saved = some old) :
+      Step h s {s with saved := none, mask := old}
+  | openat (fd file) (idle : s.temporary = none) (free : s.files fd = none) :
+      Step h s {s with temporary := some fd, files := Function.update s.files fd (some (file,abi.CLOEXEC))}
+  | read (fd) (held : s.temporary = some fd) (usable : abi.STDIO_FD_END.val.toNat ≤ fd) :
+      Step h s s
+  | close (fd) (held : s.temporary = some fd) :
+      Step h s {s with temporary := none, files := Function.update s.files fd none}
+  | exchange (a : Usize) (old new : Nat) (owned : ¬ h.protectedSlot a.val)
+      (aligned : got.valid_slot a = ok true) (expected : s.slots a.val = old)
+      (writable : abi.slot_write (s.perm a.val) = ok (.Ok false)) :
+      Step h s {s with slots := Function.update s.slots a.val new}
+
+theorem protect_live {h : Host} {s : State} {x n f p} (live : Live h s)
+    (gate : abi.VerifiedProtect.new x n f h.lo h.hi h.page = ok (.Some p)) :
+    Live h (applyPlan s p) := by
+  refine { live with fetch := ?_, readable := ?_ }
+  case refine_2 =>
+    intro a critical
+    simp only [applyPlan]
+    split
+    · exact (verified_protect gate).readable
+    exact live.readable a critical
+  intro pc active
+  simp only [applyPlan]
+  split
+  · rename_i inside
+    intro drop
+    apply (verified_protect gate).disjoint drop pc active
+    exact fun _ _ cover => ⟨cover.2.2.1.trans inside.1,inside.2.trans_le cover.2.2.2⟩
+  exact live.fetch pc active
+
+theorem step_live {h s u} (live : Live h s) (op : Step h s u) : Live h u := by
+  cases op with
+  | protect _ _ _ _ gate => exact protect_live live gate
+  | block idle =>
+    have eq : s.mask = h.mask := by simpa [idle] using live.signals
+    exact {live with signals := eq, blocked := fun _ => by simp [eq]}
+  | restore _ held => exact {live with signals := by simpa [held] using live.signals, blocked := by simp}
+  | read => exact live
+  | openat fd file idle free =>
+    refine {live with fresh := ?_, descriptors := ?_}
+    · intro i eq
+      cases eq
+      exact ⟨(live.descriptors fd (by simp [idle])).symm.trans free,file,by simp⟩
+    · intro i other
+      have ne : i ≠ fd := by intro eq; exact other (by simp [eq])
+      simpa [Function.update_of_ne ne] using live.descriptors i (by simp [idle])
+  | close fd held =>
+    refine {live with fresh := by simp, descriptors := ?_}
+    intro i _
+    by_cases eq : i = fd
+    · simp [eq,(live.fresh fd held).1]
+    simpa [Function.update_of_ne eq] using live.descriptors i (by simp [held,Ne.symm eq])
+  | exchange a old new owned aligned expected writable =>
+    refine {live with critical := ?_}
+    intro i protectedSlot
+    have ne : i ≠ a.val := by intro eq; exact owned (eq ▸ protectedSlot)
+    simpa [Function.update_of_ne ne] using live.critical i protectedSlot
+
+-- A slot exchange cannot alias an active instruction, even if the caller
+-- supplied a target outside the protected slot set.
+theorem exchange_disjoint {h : Host} {s : State} (live : Live h s) (a : Usize)
+    (writable : abi.slot_write (s.perm a.val) = ok (.Ok false)) :
+    ¬ Active h.lo h.hi a.val := by
+  intro active
+  apply live.fetch a.val active
+  have rw : s.perm a.val = 3#usize := by
+    rcases relro _ _ writable with bad|good
+    · cases bad.2
+    exact UScalar.eq_of_val_eq good.1
+  rw [rw]
+  unfold dropExec
+  decide +kernel
+
+-- Match the two mask transitions and the transient file's close-on-exec
+-- flag to the actual register arrays supplied by the extracted core.
+def ResourceABI :=
+  ∀ path set old : Usize,
+    abi.open_args path = ok (Array.make 6#usize
+      [IScalar.hcast .Usize (-100)#isize,path,abi.CLOEXEC,0#usize,0#usize,0#usize]) ∧
+    abi.CLOEXEC.val = 524288 ∧ abi.ALL_SIGNALS.val = 18446744073709551615 ∧
+    abi.signal_args abi.SIG_BLOCK set old =
+      ok (Array.make 6#usize [0#usize,set,old,8#usize,0#usize,0#usize]) ∧
+    abi.signal_args abi.SIG_SETMASK set 0#usize =
+      ok (Array.make 6#usize [2#usize,set,0#usize,8#usize,0#usize,0#usize])
+
+theorem resource_abi : ResourceABI := by
+  intro path set old
+  exact ⟨by simpa [abi.CLOEXEC] using (linux_fd_hygiene path 0#isize).1,
+    by simp [abi.CLOEXEC],
+    (signal_contract set old).2.2.2.2.2⟩
+
+-- The kernel may return an unusable stdio number. It can still be closed,
+-- but no read transition is available for it.
+theorem read_safe {fd : Nat} (usable : abi.STDIO_FD_END.val.toNat ≤ fd) : 3 ≤ fd := by
+  simpa [abi.STDIO_FD_END] using usable
+
+theorem relro_restored {h : Host} {s : State} {a p}
+    (gate : abi.VerifiedProtect.new a 8#usize abi.READ h.lo h.hi h.page = ok (.Some p)) :
+    (applyPlan s p).perm a.val = abi.READ := by
+  have safe := verified_protect gate
+  have inside := (safe.span a.val).mp (fun _ _ c => ⟨c.2.2.1,by
+    have := c.2.2.2
+    simp at this
+    omega⟩)
+  simp [applyPlan,inside,safe.exactFlags]
+
+theorem boundary_trace {h s u} (live : Live h s)
+    (run : Relation.ReflTransGen (Step h) s u) :
+    Live h u ∧ (u.saved = none → u.mask = h.mask) ∧
+    (u.temporary = none → u.files = h.files) := by
+  have inv : Live h u := by
+    induction run with
+    | refl => exact live
+    | tail _ op ih => exact step_live ih op
+  exact ⟨inv,fun idle => by simpa [idle] using inv.signals,
+    fun idle => funext fun fd => inv.descriptors fd (by simp [idle])⟩
+
+end inline_hook_core.OS

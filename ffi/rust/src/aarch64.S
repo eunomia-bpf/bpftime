@@ -18,33 +18,41 @@ func ih_tls_address
 // phase two. The carrier points at PC-1 and its predecessor is 224 bytes later.
 .macro caller
   .cfi_def_cfa sp,0
-  .cfi_escape 0x10,30,2,0x8c,0
-  .cfi_escape 0x10,28,3,0x8c,0xe0,0x01
+  // DW_CFA_expression(X30=30, len=2, DW_OP_breg28(0x8c), sleb(0))
+  .cfi_escape DWARF_CFA_EXPRESSION,DWARF_REG_X30,2,DWARF_OP_BREG_X28,0
+  // DW_CFA_expression(X28=28, len=3, DW_OP_breg28(0x8c), sleb(224))
+  .cfi_escape DWARF_CFA_EXPRESSION,DWARF_REG_X28,3,DWARF_OP_BREG_X28,DWARF_PREV_CARRIER_LO,DWARF_PREV_CARRIER_HI
 .endm
 func ih_return
   .cfi_signal_frame
   caller
   hint #38 // bti jc
-  sub sp,sp,#32
-  .cfi_adjust_cfa_offset 32
+  sub sp,sp,#ARM_ENTRY_STUB_BYTES
+  .cfi_adjust_cfa_offset ARM_ENTRY_STUB_BYTES
   stp x16,x17,[sp]
   str x30,[sp,#16]
   mov x16,xzr
   b ENTRY
   .cfi_endproc
 func ih_override
-  .cfi_def_cfa sp,32
+  .cfi_def_cfa sp,ARM_ENTRY_STUB_BYTES
   hint #38
   ldp x16,x17,[sp]
-  add sp,sp,#32
+  add sp,sp,#ARM_ENTRY_STUB_BYTES
   .cfi_def_cfa_offset 0
   ret
   .cfi_endproc
+// Full-register ABI dispatcher (`ih_entry`, CFA = sp + 800):
+//   [sp + 768..799] : 32-byte stub spill (x16, x17, x30) + FPCR/FPSR
+//   [sp + 256..767] : saved q0..q31 (32 * 16 B = 512 B)
+//   [sp + 248..255] : saved NZCV flags
+//   [sp + 240..247] : saved x30 (LR)
+//   [sp +   0..239] : saved x0..x29 (30 * 8 B = 240 B)
 func ih_entry
-  .cfi_def_cfa sp,32
+  .cfi_def_cfa sp,ARM_ENTRY_STUB_BYTES
   hint #38
-  sub sp,sp,#768
-  .cfi_def_cfa_offset 800
+  sub sp,sp,#ARM_FULL_FRAME_BYTES
+  .cfi_def_cfa_offset ARM_FULL_TOTAL_CFA
   .macro pairs op,bank,base,width,i,j,rest:vararg
     \op \bank\i,\bank\j,[sp,#\base+\width*\i]
     .ifc \op\bank,ldpx
@@ -100,8 +108,8 @@ func ih_entry
   pairs ldp,x,0,8,20,21,22,23,24,25,26,27,28,29
   ldr x30,[sp,#240]
   .cfi_restore x30
-  add sp,sp,#768
-  .cfi_def_cfa_offset 32
+  add sp,sp,#ARM_FULL_FRAME_BYTES
+  .cfi_def_cfa_offset ARM_ENTRY_STUB_BYTES
   br x16
   .cfi_endproc
 

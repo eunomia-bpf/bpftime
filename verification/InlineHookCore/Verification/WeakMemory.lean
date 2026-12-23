@@ -496,6 +496,8 @@ inductive Built (h : Hook) : Prop
 
 structure SystemAssumptions where
   -- External observations at the ABI boundary, indexed by thread or generation.
+  execLo : Usize
+  execHi : Usize
   synchronized : ThreadId → Nat → Prop
   cpuFetch : ThreadId → Nat → Memory → Memory
   cpu : ∀ t id m, synchronized t id → cpuFetch t id m = m
@@ -514,6 +516,12 @@ structure SystemAssumptions where
   noForeignExecutor : Hook → Prop
   noSuspendedPatchPC : Hook → Prop
   caller : ∀ id, quiet id → outsideCount id = 0
+
+-- A published window must pass the same non-executable preflight as
+-- reclamation, even when a live install temporarily retains execute access.
+def WindowGate (sys : SystemAssumptions) (h : Hook) :=
+  ∃ x n page : Usize, x.val = h.window.start.toNat ∧ n.val = h.window.len ∧
+    page.val = h.page ∧ abi.page_disjoint x n sys.execLo sys.execHi page = ok true
 
 def Allowed (sys : SystemAssumptions) (h : Hook) (cb : Nat) :=
   cb = 0 ∨ abi.check_leave (sys.query h.id.val).1 (sys.query h.id.val).2 = ok (.Ok ())
@@ -587,7 +595,8 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
       (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h)
       (slot : s.reg.plan h.target h.got = ok (.Ok (h.idx,h.id)))
       (reserve : s.reg.reserve h.ptr h.target h.got = ok (.Ok h.id,r))
-      (backup : Isa.read s.mem h.window.start h.window.len = h.window.saved) :
+      (backup : Isa.read s.mem h.window.start h.window.len = h.window.saved)
+      (gate : WindowGate sys h) :
       Step sys s (.install h cb restored)
         {s.emit (publish h cb restored) with
           reg := r, live := some h
@@ -653,7 +662,8 @@ inductive Step (sys : SystemAssumptions) (s : World) : Action → World → Prop
   | reclaim_quiescent (h : Hook) (n : Usize) (r : registry.Registry) (live : s.live = some h) (quiet : sys.quiet h.id.val)
       (disabled : current s.log .enabled = 2) (count : n.val = current s.log .active)
       (check : lifecycle.toggle 2#usize .None n = ok (.Ok .Reclaimed))
-      (take : s.reg.take h.id = ok (.Ok h.ptr,r)) :
+      (take : s.reg.take h.id = ok (.Ok h.ptr,r))
+      (gate : WindowGate sys h) :
       Step sys s (.reclaim h n)
         {s.emit ([⟨0,.ldar,.enabled,0⟩,⟨0,.ldar,.active,0⟩] ++ change h true ++
           [⟨0,.stlr,.enabled,3⟩]) with

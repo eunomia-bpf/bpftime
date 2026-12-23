@@ -5,6 +5,7 @@ open Aeneas.Std hiding namespace core alloc
 open RustM
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 8192
+set_option exponentiation.threshold 512
 
 theorem mode_valid (flags m : U64) (h : thunk.mode flags = ok (.Ok m)) :
     flags ≤ 31#u64 ∧ m = flags &&& 24#u64 ∧ m ≠ 24#u64 := by

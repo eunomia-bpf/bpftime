@@ -1,24 +1,85 @@
 //! Numeric contracts at the system and dispatcher boundaries.
+//!
+//! All syscall numbers, POSIX error codes, ELF constants, and dispatcher frame
+//! offsets live here so the safe verified core and the thin OS adapter share
+//! one single, proof-checked source of truth with zero magic literals.
 use crate::{Error, Result};
 
+// ---------------------------------------------------------------------------
+// POSIX negated errno codes returned across the C ABI boundary
+// ---------------------------------------------------------------------------
+pub const EBADF: i32 = -9;
+pub const ENOMEM: i32 = -12;
+pub const EACCES: i32 = -13;
+pub const EBUSY: i32 = -16;
+pub const EEXIST: i32 = -17;
+pub const EINVAL: i32 = -22;
+pub const ENOSPC: i32 = -28;
+pub const ERANGE: i32 = -34;
+pub const ENOSYS: i32 = -38;
+pub const EOPNOTSUPP: i32 = -95;
+
+// ---------------------------------------------------------------------------
+// Linux raw syscall tables (indexed by SYS_*) and kernel ABI constants
+// ---------------------------------------------------------------------------
+pub const SYS_MMAP: usize = 0;
+pub const SYS_MPROTECT: usize = 1;
+pub const SYS_MUNMAP: usize = 2;
+pub const SYS_OPENAT: usize = 3;
+pub const SYS_READ: usize = 4;
+pub const SYS_CLOSE: usize = 5;
+
+/// `[mmap, mprotect, munmap, openat, read, close]` on Linux x86-64.
 pub const INTEL_NR: [usize; 6] = [9, 10, 11, 257, 0, 3];
+/// `[mmap, mprotect, munmap, openat, read, close]` on Linux AArch64.
 pub const ARM_NR: [usize; 6] = [222, 226, 215, 56, 63, 57];
+
 pub const INTEL_SIGPROCMASK: usize = 14;
 pub const ARM_SIGPROCMASK: usize = 135;
 pub const SIG_BLOCK: usize = 0;
 pub const SIG_SETMASK: usize = 2;
 pub const SIGSET_SIZE: usize = 8;
 pub const ALL_SIGNALS: u64 = u64::MAX;
+
 pub const ARCH_PRCTL: usize = 158;
 pub const SHSTK_STATUS: usize = 0x5005;
 pub const CLOEXEC: usize = 0x80000;
 pub const AT_FDCWD: usize = (-100isize) as usize;
+/// Never reuse stdio file descriptors (0, 1, 2) if closed by the host process.
+pub const STDIO_FD_END: isize = 3;
+
+/// Linux auxiliary vector keys and AArch64 PAC feature bit.
+pub const AT_PAGESZ: usize = 6;
+pub const AT_HWCAP: usize = 16;
+pub const HWCAP_PACA: usize = 1 << 30;
+
+// ---------------------------------------------------------------------------
+// ELF and Darwin VM/mmap constants
+// ---------------------------------------------------------------------------
+pub const EM_X86_64: u16 = 62;
+pub const EM_AARCH64: u16 = 183;
+pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_GNU_RELRO: u32 = 0x6474e552;
 
 pub const READ: usize = 1;
 pub const RW: usize = 3;
 pub const RX: usize = 5;
 pub const RWX: usize = 7;
 pub const VM_PROT_COPY: usize = 16;
+
+/// Linux `MAP_PRIVATE | MAP_ANONYMOUS` (0x22) and `+ MAP_FIXED_NOREPLACE` (0x100022).
+pub const MAP_PRIVATE_ANON: usize = 0x22;
+pub const MAP_PRIVATE_ANON_FIXED_NOREPLACE: usize = 0x100022;
+/// Darwin `MAP_PRIVATE | MAP_ANON` (0x0002 | 0x1000).
+pub const DARWIN_MAP_PRIVATE_ANON: i32 = 0x1002;
+
+/// Byte offset of `Site.original` read by `x86_64.S` on the nested-save bypass path.
+pub const SITE_ORIGINAL_OFFSET: usize = 40;
+
+/// CPUID.01H:ECX bit 27 (`OSXSAVE`) and XCR0 mask for x87|SSE|AVX|AVX-512.
+pub const CPUID_OSXSAVE_BIT: u32 = 0x08000000;
+pub const XCR0_VECTOR_MASK: u32 = 0xe7;
 
 pub fn map_flags(fixed: bool) -> usize {
     if fixed {
@@ -89,7 +150,7 @@ pub fn xsave_mask(ecx: u32, xcr0: u32) -> u32 {
     }
 }
 
-/// Portable callback view. Only override_value and overridden are writable.
+/// Portable callback view. Only `override_value` and `overridden` are writable.
 #[repr(C)]
 pub struct Context {
     pub args: [u64; 8],
@@ -211,7 +272,7 @@ pub fn read_step(at: usize, capacity: usize, result: isize, all: bool) -> Read {
     }
 }
 
-/// Linux rt_sigprocmask uses an eight-byte kernel signal set on both machines.
+/// Linux `rt_sigprocmask` uses an eight-byte kernel signal set on both machines.
 pub fn signal_args(how: usize, set: usize, old: usize) -> [usize; 6] {
     [how, set, old, SIGSET_SIZE, 0, 0]
 }
@@ -231,4 +292,49 @@ pub const fn sigprocmask(arm: bool) -> usize {
     } else {
         INTEL_SIGPROCMASK
     }
+}
+
+/// A nonempty, page-rounded OS request. Only the constructor can mint one.
+/// The adapter supplies the actual page size and half-open critical text range.
+pub struct VerifiedProtect {
+    addr: usize,
+    size: usize,
+    flags: usize,
+}
+
+impl VerifiedProtect {
+    pub fn new(
+        at: usize,
+        len: usize,
+        flags: usize,
+        lo: usize,
+        hi: usize,
+        page: usize,
+    ) -> Option<Self> {
+        let Ok((addr, size)) = crate::layout::pages(at, len, page) else {
+            return None;
+        };
+        if lo >= hi || !matches!(flags, READ | RW | RX | RWX) {
+            return None;
+        }
+        if flags & 4 == 0 && addr < hi && lo < addr + size {
+            return None;
+        }
+        Some(Self { addr, size, flags })
+    }
+
+    pub const fn addr(&self) -> usize {
+        self.addr
+    }
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+    pub const fn flags(&self) -> usize {
+        self.flags
+    }
+}
+
+/// Preflight a non-executable transition before reading or decoding target text.
+pub fn page_disjoint(at: usize, len: usize, lo: usize, hi: usize, page: usize) -> bool {
+    VerifiedProtect::new(at, len, RW, lo, hi, page).is_some()
 }
