@@ -8,6 +8,8 @@ macro_rules! ensure {
 use bpftime_frida as _;
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
+#[cfg(feature = "cuda")]
+use bpftime_nv_attach_impl as _;
 #[cfg(feature = "bpftime_trap")]
 use bpftime_trap as _;
 #[cfg(feature = "cli")]

@@ -31,6 +31,9 @@ type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
 use bpftime_vm::*;
 
 impl ProgState {
+    pub(crate) fn is_device(&self) -> bool {
+        self.cuda || self.rocm
+    }
     fn code_len(&self) -> Option<u32> {
         return_if!(!self.data.cast::<Insn>().is_aligned(), None);
         instruction_bytes(self.data, self.count)?.try_into().ok()
@@ -40,8 +43,7 @@ impl ProgState {
 // The nonmoving owner retains the name and private instruction copy until destruction.
 pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
     let name = unsafe { name_bytes(p.name) };
-    p.cuda &= name.starts_with(b"cuda__");
-    p.rocm &= name.ends_with(b"__rocm");
+    (p.cuda, p.rocm) = bpftime_attach_common::device_program(name, p.cuda, p.rocm);
     p.fd = -1;
     p.ticket = 0;
     if p.count != 0 {
@@ -118,7 +120,7 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     return_if!(signal && unsafe { (*p).signal_ready }, 0);
     return_if!(signal && !unsafe { (*p).loaded }, INVALID);
     let p = unsafe { &mut *p };
-    let device = p.cuda || p.rocm;
+    let device = p.is_device();
     let vm = p.vm.cast::<Vm>();
     let unsupported = -sys::ENOTSUP as i32;
     let jit = match signal {
@@ -201,7 +203,7 @@ pub unsafe fn rs_exec(
         *out = unsafe { f(ctx, len) };
         return 0;
     }
-    return_if!(prog.cuda || prog.rocm, INVALID);
+    return_if!(prog.is_device(), INVALID);
     let flags = unsafe { async_flags(prog) };
     // Tail calls inherit the link borrowed by the enclosing callback.
     let link = if link.is_null() { current_link() } else { link };
@@ -297,7 +299,7 @@ pub unsafe fn load_program(p: &mut ProgState) -> i32 {
         unsafe { register_helper(p, h.id, h.name, h.func as Ptr) };
     }
     #[cfg(feature = "llvm-aot")]
-    if cfg.jit_enabled && !p.cuda && !p.rocm {
+    if cfg.jit_enabled && !p.is_device() {
         if let Some(h) = unsafe { get(p.fd, 3) }.filter(|h| h.value != 0 || h.aot_len != 0) {
             let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
             return unsafe { bpftime_rs_prog_aot(p, bytes, len) };

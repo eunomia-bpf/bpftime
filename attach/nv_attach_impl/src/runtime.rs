@@ -5,7 +5,7 @@ use crate::{
     elf::Images,
     hooks::Hooks,
     log,
-    mailbox::Context,
+    mailbox::{self, Context},
     maps::{self, Info},
     passes::{self, Compiler, Pipeline, Probes},
     ptx::{self, Sources},
@@ -468,37 +468,27 @@ fn publish_probes(obj: Addr, present: bool) {
         HAS_PROBES.store(present, Ordering::Release);
     }
 }
-#[no_mangle]
-pub extern "C" fn bpftime_gpu_is_nv_backend(obj: Addr) -> bool {
+pub fn owns(obj: Addr) -> bool {
     !obj.is_null() && ACTIVE.lock().unwrap().as_ptr() == obj.cast()
 }
-/// # Safety
-/// Use a live backend, its parsed event, a NUL-terminated program name and
-/// writable `out`. `code` must cover `n` eight-byte instructions. Keep the
-/// attach state and its mailbox live while the link is active.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
-    ctx: Option<&Context>,
+// The runtime owns this state through detach and releases it on context reset.
+pub unsafe fn attach(
+    state: &std::cell::Cell<Addr>,
     event: Addr,
     obj: Addr,
-    code: *const u8,
-    n: usize,
-    program: Str,
+    p: &bpftime_runtime::ProgState,
     ty: i32,
-    out: Option<&mut i32>,
 ) -> i32 {
-    if !bpftime_gpu_is_nv_backend(obj)
-        || code.is_null()
-        || program.is_null()
-        || n == 0
-        || n > isize::MAX as usize / 8
-    {
+    if state.get().is_null() {
+        let ctx = some_or_return!(unsafe { mailbox::create() }, -12);
+        state.set(Box::into_raw(ctx).cast());
+    }
+    let ctx = unsafe { &*state.get().cast::<Context>() };
+    let (code, n, program) = (p.data, p.count, p.name);
+    if !owns(obj) || code.is_null() || program.is_null() || n == 0 || n > isize::MAX as usize / 8 {
         return -22;
     }
-    let kernels = unsafe { event.cast::<Vec<String>>().as_ref() };
-    let (Some(ctx), Some(out), Some(kernels)) = (ctx, out, kernels) else {
-        return -22;
-    };
+    let kernels = some_or_return!(unsafe { event.cast::<Vec<String>>().as_ref() }, -22);
     let _guard = some_or_return!(Guard::enter(), -16);
     let owner = unsafe { &*obj.cast::<Backend>() };
     let backend = owner.read().unwrap();
@@ -537,13 +527,15 @@ pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
     r.maps = maps;
     r.mailbox = ctx.device;
     r.bootstrap(images);
-    *out = id;
-    0
+    id
 }
 
 /// # Safety
 /// Pass a live attach context that owns the registered backend until teardown.
 pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
+    if !crate::register() {
+        return null_mut();
+    }
     let ready = Compiler::load().and_then(|compiler| {
         Some(Runtime {
             hooks: Hooks::install()?,
@@ -571,7 +563,10 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
         stack: None,
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
-    return_if!(unsafe { ops.register(ctx, &[8, 9], obj) } != 0, null_mut());
+    return_if!(
+        unsafe { ops.register(ctx, crate::HOOKS.types, obj) } != 0,
+        null_mut()
+    );
     let mut current = ACTIVE.lock().unwrap();
     HAS_PROBES.store(false, Ordering::Release);
     *current = Arc::downgrade(&runtime);
@@ -668,13 +663,16 @@ fn reports_only_unpatched_probe_kernels() {
 fn backend_can_register_again_after_teardown() {
     unsafe {
         let _lock = crate::native::SHM.lock().unwrap();
+        static OTHER: crate::DeviceHooks = crate::DeviceHooks { ..crate::HOOKS };
+        assert!(crate::register());
+        assert!(!bpftime_runtime::install_device_hooks(&OTHER));
         for _ in 0..2 {
             let ctx = AttachContext::new().unwrap();
             let obj = bpftime_cuda_factory(ctx.0);
-            assert!(bpftime_gpu_is_nv_backend(obj));
+            assert!(owns(obj));
             assert!((*obj.cast::<Backend>()).read().unwrap().is_some());
             drop(ctx);
-            assert!(!bpftime_gpu_is_nv_backend(obj));
+            assert!(!owns(obj));
         }
     }
 }

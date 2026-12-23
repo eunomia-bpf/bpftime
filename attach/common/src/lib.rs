@@ -44,6 +44,14 @@ pub type Path = [u8; 4096];
 #[cfg(target_os = "linux")]
 type Id = [u64; 3];
 
+// The loader and VM must agree on which programs bypass host compilation.
+pub fn device_program(name: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
+    (
+        cuda && name.starts_with(b"cuda__"),
+        rocm && name.ends_with(b"__rocm"),
+    )
+}
+
 mod headers;
 pub use headers::{headers, lines, number};
 

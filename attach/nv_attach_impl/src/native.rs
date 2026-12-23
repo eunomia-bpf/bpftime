@@ -164,9 +164,15 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         a.ty = kind;
         assert_eq!(create(7, a), 7);
         assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
-        assert!(maps::bpftime_gpu_map_lookup(7, null(), true).is_null());
-        assert_eq!(maps::bpftime_gpu_map_update(7, null(), key, 0, true), -22);
-        assert_eq!(maps::bpftime_gpu_map_delete(7, null(), true), -22);
+        assert!(bpftime_map_lookup_elem_with_origin(7, null(), true).is_null());
+        assert_eq!(
+            bpftime_map_update_elem_with_origin(7, null(), key, 0, true),
+            -22
+        );
+        assert_eq!(
+            bpftime_runtime::bpftime_map_delete_elem_with_origin(7, null(), true),
+            -22
+        );
         assert!(in_shm(bpftime_map_storage(7).cast()));
         let p = lookup(7);
         assert!(!p.is_null() && in_shm(p.cast()));
@@ -252,9 +258,8 @@ fn live(p: u64) -> bool {
     unsafe { cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
-    let ctx = bpftime_gpu_create_attach_state().unwrap();
+    let ctx = crate::mailbox::create().unwrap();
     let host = ctx.host;
-    bpftime_gpu_start_watcher(&ctx);
     (*host).op = 14;
     (*host).request.store(1, Release);
     for _ in 0..100 {
@@ -269,7 +274,7 @@ unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     (*host).request.store(1, Release);
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!((*host).response.load(Acquire), 0);
-    bpftime_gpu_destroy_attach_state(Some(ctx));
+    release(Box::into_raw(ctx).cast());
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
     assert_eq!(device::cuInit(0), 0);
@@ -344,7 +349,7 @@ fn gpu_import_lives_until_final_close() {
             .unwrap()
             .success());
         assert!(live(p));
-        bpftime_gpu_before_shm_unmap();
+        bpftime_destroy_global_shm();
         assert!(!live(p));
     }
 }

@@ -66,8 +66,12 @@ Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 **Current boundary.** [ffi.rs](src/ffi.rs) owns native entry points. Execution lives in
 [prog/vm.rs](src/prog/vm.rs), with map storage and link ownership in
 [handler/storage.rs](src/handler/storage.rs) and [attach/owner.rs](src/attach/owner.rs).
-These modules retain direct weak GPU hooks. CPU-only builds use their fallback
-definitions. Linking the NVIDIA backend selects its strong definitions.
+The first static `DeviceHooks` table owns device state through teardown.
+The NVIDIA backend registers at load time and accepts repeated registration
+of that same table. Static map-only consumers link with `-u bpftime_nv_init`
+to pull the initializer from the archive before map creation. Device maps
+share `MapOps` element dispatch with external maps and keep their own slab
+lifetime. CPU-only builds reject device map creation with `-EOPNOTSUPP`.
 
 ## Shared memory and lock policy
 

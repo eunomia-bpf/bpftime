@@ -818,6 +818,9 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     assert_eq!(bpftime_reserve_fd(), high);
     for fd in [3, 4, high] { create(fd, array) }
     external_ops(MapOps { lookup: Some(get), update: Some(set), ..Default::default() });
+    // Opting into external maps must not claim a built-in device type.
+    let device = attr(1513, 4, 8, 1);
+    assert_eq!(bpftime_maps_create(FD, c"device".as_ptr(), device), -EOPNOTSUPP as i32);
     create(FD, external);
     for k in 0..100u32 { assert_eq!(put(FD, &k, &!u64::from(k), ANY, false), 0) }
     for k in 0..100u32 { assert_eq!(read::<u64>(lookup(FD, &k, false)), !u64::from(k)) }

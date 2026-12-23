@@ -91,21 +91,8 @@ pub unsafe fn register() -> bool {
     });
     true
 }
-/// # Safety
-/// Pass the registered mapping base after all device access has stopped
-/// and before unmapping the region.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_unregister_host_memory(base: Addr) {
-    if SEGMENT.lock().unwrap().take().is_some() {
-        unsafe { cudaHostUnregister(base) };
-    }
-}
-
-/// # Safety
-/// Keep any registered shared memory mapped until unregistration. Release
-/// each non-null result once with `bpftime_gpu_destroy_attach_state`.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> Option<Box<Context>> {
+// The context owns the pinned mailbox until all patched kernels have drained.
+pub unsafe fn create() -> Option<Box<Context>> {
     let host = device::output(|p| unsafe { cudaHostAlloc(p, size_of::<Mailbox>(), 2) });
     let host = host.filter(|p| !p.is_null())?;
     unsafe { host.write_bytes(0, 1) };
@@ -117,17 +104,14 @@ pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> Option<Box<Context
     if bpftime_global_shm_is_initialized() {
         unsafe { register() };
     }
-    Some(Box::new(Context { host, device }))
+    let ctx = Box::new(Context { host, device });
+    unsafe { start(&ctx) };
+    Some(ctx)
 }
-/// # Safety
-/// Pass null or an owned state from `bpftime_gpu_create_attach_state` once
-/// all device access to its mailbox has stopped.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_destroy_attach_state(ctx: Option<Box<Context>>) {
-    if let Some(ctx) = ctx {
-        stop();
-        unsafe { cudaFreeHost(ctx.host) };
-    }
+pub unsafe fn release(state: Addr) {
+    let ctx = unsafe { Box::from_raw(state.cast::<Context>()) };
+    stop();
+    unsafe { cudaFreeHost(ctx.host) };
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -141,10 +125,7 @@ extern "C" fn stop() {
         }
     }
 }
-/// # Safety
-/// Keep `ctx` and its mailbox live until the watcher stops.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
+unsafe fn start(ctx: &Context) {
     let mut watcher = WATCHER.lock().unwrap();
     return_if!(watcher.is_some());
     let host = ctx.host as usize;
@@ -213,14 +194,12 @@ pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
         unsafe { atexit(stop) };
     });
 }
-#[no_mangle]
-pub extern "C" fn bpftime_gpu_stop_watcher(_: Addr) {
-    stop()
-}
-#[no_mangle]
-pub extern "C" fn bpftime_gpu_before_shm_unmap() {
+pub unsafe fn before_unmap(base: *mut u8) {
     stop();
     device::release_views();
+    if SEGMENT.lock().unwrap().take().is_some() {
+        unsafe { cudaHostUnregister(base.cast()) };
+    }
 }
 
 #[test]

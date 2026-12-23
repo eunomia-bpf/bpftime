@@ -1,5 +1,4 @@
-//! NVIDIA host runtime. Only the runtime hooks and the loadable compiler
-//! implement a C ABI. The loader, mailbox and maps share native Rust types.
+//! NVIDIA host runtime. The loader, mailbox and maps share native Rust types.
 // Each handle is constructed only after a successful acquisition.
 macro_rules! release_handle {
     ($name:ident, $release:path) => {
@@ -22,18 +21,49 @@ use bpftime_host::protocol;
 mod ptx;
 mod runtime;
 
-pub use mailbox::{
-    bpftime_gpu_before_shm_unmap, bpftime_gpu_create_attach_state,
-    bpftime_gpu_destroy_attach_state, bpftime_gpu_start_watcher, bpftime_gpu_stop_watcher,
-    bpftime_gpu_unregister_host_memory,
+pub use maps::bpftime_gpu_poll_ringbuf;
+pub use runtime::{bpftime_cuda_factory, bpftime_cuda_run};
+
+use bpftime_runtime::{install_device_hooks, DeviceHooks, MapOps};
+
+// Map-only static consumers link with -u bpftime_nv_init to pull this slot.
+// Ordinary unit tests link without the CUDA driver.
+#[cfg(any(not(test), native))]
+#[allow(unsafe_code)]
+#[used]
+#[export_name = "bpftime_nv_init"]
+#[cfg_attr(target_os = "linux", link_section = ".init_array.00102")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+static REGISTER: extern "C" fn() = {
+    extern "C" fn init() {
+        register();
+    }
+    init
 };
-pub use maps::{
-    bpftime_gpu_map_close, bpftime_gpu_map_create, bpftime_gpu_map_delete, bpftime_gpu_map_destroy,
-    bpftime_gpu_map_lookup, bpftime_gpu_map_next_key, bpftime_gpu_map_thread_count,
-    bpftime_gpu_map_update, bpftime_gpu_poll_ringbuf,
-};
-pub use runtime::{
-    bpftime_cuda_factory, bpftime_cuda_run, bpftime_gpu_instantiate_link, bpftime_gpu_is_nv_backend,
+
+#[allow(unsafe_code)]
+pub fn register() -> bool {
+    // SAFETY: the static callbacks pair map and mailbox creation with their own teardown.
+    unsafe { install_device_hooks(&HOOKS) }
+}
+
+static HOOKS: DeviceHooks = DeviceHooks {
+    maps: MapOps {
+        alloc: None,
+        free: None,
+        lookup: Some(maps::lookup),
+        update: Some(maps::update),
+        delete: Some(maps::delete),
+        next: Some(maps::next_key),
+    },
+    create: maps::create,
+    destroy: maps::destroy,
+    threads: maps::thread_count,
+    before_unmap: mailbox::before_unmap,
+    types: &[8, 9],
+    owns: runtime::owns,
+    attach: runtime::attach,
+    release: mailbox::release,
 };
 
 use std::{

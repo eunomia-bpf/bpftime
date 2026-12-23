@@ -43,10 +43,12 @@ fn matches_name(name: &CStr) -> bool {
 unsafe fn publish(fd: i32, code: *const Insn, n: usize, name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]
     if n != 0 && unsafe { (*bpftime_config()).jit_enabled } {
-        let label = name.to_bytes();
-        if !(cfg!(feature = "cuda") && label.starts_with(b"cuda__")
-            || cfg!(feature = "rocm") && label.ends_with(b"__rocm"))
-        {
+        let (cuda, rocm) = bpftime_attach_common::device_program(
+            name.to_bytes(),
+            cfg!(feature = "cuda"),
+            cfg!(feature = "rocm"),
+        );
+        if !cuda && !rocm {
             return unsafe { backend::compile(fd, code.cast(), n, name, ty) };
         }
     }

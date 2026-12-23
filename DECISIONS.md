@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-23: replace weak GPU symbols with backend registration (#1796)**
+
+  > runtime/src/attach/owner.rs ... 最大设计违背（#1796 Wave 2）：最核心的通用 runtime/ 里硬编码了 16 个 GPU/CUDA 弱符号钩子 ... 干嘛还没解决? 现在就并行开!!!
+
+  - This supersedes the December 19 weak linking decision for GPU hooks. The NVIDIA backend publishes its operations at load time. Built-in device maps remain independent of the external map opt-in.
+
 - **2026-12-23: enforce Rust safety across the workspace**
   > 编译器的 warning 是不是可以开启？一堆 forbid 之类的也没必要，应该整个模块和编译器开启？
 

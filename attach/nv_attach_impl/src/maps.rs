@@ -218,18 +218,9 @@ impl Info {
 
 const KERNEL: u32 = 1504;
 const EBADF: i32 = -9;
-type Reserve = unsafe extern "C" fn(Addr, usize) -> *mut Map;
 
-/// # Safety
-/// Use a free slot and valid attributes. `reserve(ctx, n)` must return null
-/// or exclusive, aligned storage of at least `n` bytes for the map's lifetime.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_create(
-    id: i32,
-    a: &MapAttr,
-    ctx: Addr,
-    reserve: Reserve,
-) -> i32 {
+// The runtime lends the unpublished slot for synchronous reservation retries.
+pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> *mut u8) -> i32 {
     return_if!(id as usize >= device::SLOTS, EBADF);
     let slot = id as usize;
     let kind = a.ty as u32;
@@ -245,7 +236,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
         let external = a.kernel_bpf_map_id != 0;
         let len = if external { size } else { size * entries };
         return_if!(len > isize::MAX as usize - size_of::<Array>(), E2BIG);
-        let p = unsafe { reserve(ctx, size_of::<Array>() + len) }.cast::<Array>();
+        let p = reserve(size_of::<Array>() + len).cast::<Array>();
         return_if!(p.is_null(), ENOMEM);
         unsafe {
             p.write(Array {
@@ -304,7 +295,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
             .bytes()
             .and_then(|n| n.checked_add(size_of::<Map>()))
             .filter(|&n| n <= isize::MAX as usize);
-        let p = bytes.map_or(null_mut(), |n| unsafe { reserve(ctx, n) });
+        let p = bytes.map_or(null_mut(), &mut *reserve).cast::<Map>();
         if !p.is_null() {
             if map.device()
                 && !device::allocate(&mut map.slot, token, stride * entries, &mut map.handle)
@@ -400,43 +391,29 @@ fn locked<T>(id: i32, f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     })
     .ok_or(EBADF)?
 }
-/// # Safety
-/// Pass a live map allocation after local users have released their views.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_close(p: *mut Header) {
-    return_if!(unsafe { (*p).creator } == std::process::id() as i32);
+// Only the final release reaches here. Importers close hash views without
+// retiring the creator's allocation.
+pub unsafe fn destroy(data: *mut u8) {
+    let p = data.cast::<Header>();
+    let local = unsafe { (*p).creator } == std::process::id() as i32;
     match unsafe { (*p).kind } {
         KERNEL => unsafe { (*p.cast::<Array>()).close() },
-        HASH => release(unsafe { &*p.cast() }, false),
+        HASH => release(unsafe { &*p.cast() }, local),
+        DEVICE | PER_THREAD => release(unsafe { &*p.cast() }, true),
         _ => (),
-    }
-}
-/// # Safety
-/// Pass a live map allocation once all users have stopped accessing it.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_destroy(p: *mut Header) {
-    let local = unsafe { (*p).creator } == std::process::id() as i32;
-    if unsafe { (*p).kind } == KERNEL {
-        if local {
-            unsafe { (*p.cast::<Array>()).close() }
-        }
-    } else if local || matches!(unsafe { (*p).kind }, DEVICE | PER_THREAD) {
-        release(unsafe { &*p.cast() }, true)
     }
 }
 
 /// # Safety
 /// Keep the map live and provide a readable key of the map's key size.
 /// Copy the borrowed result before its storage is reused or freed.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_lookup(id: i32, key: *const u8, _sys: bool) -> *mut u8 {
+pub unsafe extern "C" fn lookup(id: i32, key: *const u8, _sys: bool) -> *mut u8 {
     unsafe { Map::access(id, key, Op::Lookup) }.unwrap_or(null_mut())
 }
 /// # Safety
 /// Keep the map live and provide a readable key and full value buffer,
 /// including all thread slots for per-thread maps.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_update(
+pub unsafe extern "C" fn update(
     id: i32,
     key: *const u8,
     value: *const u8,
@@ -450,8 +427,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_update(
 }
 /// # Safety
 /// Keep the map live and provide a readable key of the map's key size.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_delete(id: i32, key: *const u8, _sys: bool) -> i64 {
+pub unsafe extern "C" fn delete(id: i32, key: *const u8, _sys: bool) -> i64 {
     unsafe { Map::access(id, key, Op::Delete) }
         .err()
         .unwrap_or(0)
@@ -460,13 +436,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_delete(id: i32, key: *const u8, _sys: b
 /// # Safety
 /// Keep the map live. `key` must be null or readable for one key and `out`
 /// must be writable for one key.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_next_key(
-    id: i32,
-    key: *const u8,
-    out: *mut u8,
-    _sys: bool,
-) -> i32 {
+pub unsafe extern "C" fn next_key(id: i32, key: *const u8, out: *mut u8, _sys: bool) -> i32 {
     let (p, kind) = some_or_return!(unsafe { live(id) }, EBADF);
     locked(id, || {
         return_if!(kind == RING, Err(ENOTSUP));
@@ -505,8 +475,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_next_key(
 }
 /// # Safety
 /// Keep the map storage for `id` mapped and live throughout the call.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_map_thread_count(id: i32) -> u64 {
+pub unsafe fn thread_count(id: i32) -> u64 {
     unsafe { live(id) }
         .filter(|&(_, kind)| kind != KERNEL)
         .map_or(0, |(p, _)| (unsafe { (*p.cast::<Map>()).threads }) as u64)
@@ -516,6 +485,7 @@ pub unsafe extern "C" fn bpftime_gpu_map_thread_count(id: i32) -> u64 {
 /// only for the duration of the callback.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
+    return_if!(!crate::register(), ENOTSUP);
     let Some((p, RING)) = (unsafe { live(id) }) else {
         return EBADF;
     };
