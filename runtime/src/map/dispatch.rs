@@ -24,7 +24,8 @@ const KERNEL_USER_HASH: i32 = 1001;
 pub(crate) const KERNEL_USER_ARRAY: i32 = 1002;
 const KERNEL_USER_PERF_EVENT_ARRAY: i32 = 1004;
 const KERNEL_USER_PERCPU_ARRAY: i32 = 1006;
-pub(crate) const GPU_HASH: i32 = 1501;
+// Preserve the shared plan tag for the device family (first map type).
+pub(crate) const DEVICE_MAP: i32 = 1501;
 const PERGPUTD_ARRAY_MAP: i32 = 1502;
 const GPU_ARRAY_MAP: i32 = 1503;
 pub const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
@@ -45,7 +46,7 @@ const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
     [
-        GPU_HASH,
+        DEVICE_MAP,
         PERGPUTD_ARRAY_MAP,
         GPU_ARRAY_MAP,
         GPU_KERNEL_SHARED_ARRAY_MAP,
@@ -130,7 +131,7 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
         | KERNEL_USER_ARRAY
         | KERNEL_USER_PERF_EVENT_ARRAY
         | KERNEL_USER_PERCPU_ARRAY => KERNEL_USER_ARRAY,
-        t if is_gpu(t) => GPU_HASH,
+        t if is_gpu(t) => DEVICE_MAP,
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };

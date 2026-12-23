@@ -17,14 +17,6 @@ use core::{
     sync::atomic::{Ordering::*, *},
 };
 use sys::{EBUSY, ENOMEM, ENOTSUP};
-storage::weak_gpu! {
-    bpftime_gpu_is_nv_backend(Ptr) -> bool = false;
-    bpftime_gpu_create_attach_state() -> Ptr = null_mut();
-    bpftime_gpu_start_watcher(Ptr) -> () = ();
-    bpftime_gpu_stop_watcher(Ptr) -> () = ();
-    bpftime_gpu_destroy_attach_state(Ptr) -> () = ();
-    bpftime_gpu_instantiate_link(Ptr, Ptr, Ptr, *const u8, usize, Name, i32, *mut i32) -> i32 = -ENOTSUP as i32;
-}
 #[path = "ops.rs"]
 mod ops;
 pub use ops::{Ops, Register, Run};
@@ -39,7 +31,7 @@ struct Context {
     busy: ExecutionCount,
     readers: ExecutionCount,
     epoch: Cell<u64>,
-    gpu: Cell<Ptr>,
+    device: Cell<Ptr>,
     slots: AtomicPtr<u8>,
     slot_len: AtomicUsize,
 }
@@ -231,11 +223,10 @@ impl Context {
                 let destroy = |b: &Backend| b.ops.destroy.map_or((), |f| f(b.object));
                 self.backends().for_each(destroy);
             }
-            let gpu = self.gpu.get();
-            return_if!(gpu.is_null());
-            bpftime_gpu_stop_watcher(gpu);
-            bpftime_gpu_destroy_attach_state(gpu);
-            self.gpu.set(null_mut());
+            let state = self.device.replace(null_mut());
+            if let Some(d) = storage::device().filter(|_| !state.is_null()) {
+                (d.release)(state);
+            }
         }
     }
     fn grow(&self, n: usize) -> Result<(), i32> {
@@ -477,7 +468,12 @@ unsafe fn load_code(
         prog.count = count;
         prog.data = label.add(40).cast();
         copy_nonoverlapping(data, prog.data, bytes);
-        prog.cuda = backend(c, 8).is_some_and(|b| bpftime_gpu_is_nv_backend(b.object));
+        prog.cuda = storage::device().is_some_and(|d| {
+            d.types
+                .iter()
+                .find_map(|&ty| backend(c, ty))
+                .is_some_and(|b| (d.owns)(b.object))
+        });
         rs_prog_init(prog, (*config_ptr()).vm_name.as_ptr());
         prog.fd = fd;
         // Helpers borrow the unpublished VM synchronously.
@@ -514,22 +510,6 @@ unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     t.entry.set(prev);
     rc
 }
-fn arm_cuda(c: &Context, b: &Backend, event: Ptr, p: &ProgState, ty: i32) -> i32 {
-    let mut id = -1;
-    let rc = unsafe {
-        if c.gpu.get().is_null() {
-            let state = bpftime_gpu_create_attach_state();
-            return_if!(state.is_null(), -ENOMEM as i32);
-            c.gpu.set(state);
-            bpftime_gpu_start_watcher(state);
-        }
-        let gpu = c.gpu.get();
-        bpftime_gpu_instantiate_link(gpu, event, b.object, p.data, p.count, p.name, ty, &mut id)
-    };
-    return_if!(rc < 0, rc);
-    id
-}
-
 struct Message<'a>(core::slice::IterMut<'a, u8>);
 impl Message<'_> {
     fn append(&mut self, bytes: &[u8]) -> core::fmt::Result {
@@ -573,23 +553,22 @@ impl Backend {
 impl<'a> Link<'a> {
     fn attach(self, event: Ptr, ty: i32) -> Result<Owner<'a>, i32> {
         let (b, p, c) = (self.backend, self.program, self.ctx);
+        let device = storage::device().filter(|d| d.types.contains(&ty) && (d.owns)(b.object));
         // Finish signal compilation before handing the link to the backend.
-        let cuda = unsafe {
-            let cuda = matches!(ty, 8 | 9) && bpftime_gpu_is_nv_backend(b.object);
-            return_if!(cuda != (*p).cuda, Err(INVALID));
+        unsafe {
+            return_if!(device.is_some() != (*p).is_device(), Err(INVALID));
             if b.ops.signal {
                 let rc = rs_load(p, true, null_mut());
                 return_if!(rc < 0, Err(rc));
             }
-            cuda
-        };
+        }
         let attach = b.ops.attach.ok_or(MISSING)?;
         let ptr = NonNull::new(local::<Link>(size_of::<Link>())).ok_or(-ENOMEM as i32)?;
         // Failed attach retains no callback. Success transfers ownership to the slot.
         unsafe {
             ptr.write(self);
-            let id = if cuda {
-                arm_cuda(c, b, event, &*p, ty)
+            let id = if let Some(d) = device {
+                (d.attach)(&c.device, event, b.object, &*p, ty)
             } else {
                 attach(b.object, run, ptr.as_ptr().cast(), event, ty)
             };

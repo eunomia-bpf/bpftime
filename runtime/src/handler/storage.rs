@@ -24,52 +24,19 @@ pub struct MapOps {
     pub delete: Option<unsafe extern "C" fn(i32, Key, bool) -> i64>,
     pub next: Option<unsafe extern "C" fn(i32, Key, Ptr, bool) -> i32>,
 }
-// The backend sizes its buffers while the slot is still unpublished.
-// The reservation callback is synchronous and only valid during create.
-type ReserveGpu = unsafe extern "C" fn(Ptr, usize) -> Ptr;
-// Stable Rust has no weak linkage attribute. Alias each C symbol to a
-// signature-matched CPU default; the linked backend overrides it directly.
-macro_rules! weak_gpu {
-    ($($name:ident($($arg:ty),*) -> $ret:ty = $default:expr;)*) => {
-        extern "C" {
-            $(fn $name($(_: $arg),*) -> $ret;)*
-        }
-        mod cpu {
-            use super::*;
-            $(
-                extern "C" fn $name($(_: $arg),*) -> $ret { $default }
-                #[cfg(not(target_vendor = "apple"))]
-                core::arch::global_asm!(
-                    concat!(".weak ", stringify!($name), "\n.set ", stringify!($name), ", {}"),
-                    sym $name
-                );
-                #[cfg(target_vendor = "apple")]
-                core::arch::global_asm!(
-                    concat!(".globl _", stringify!($name), "\n.weak_definition _", stringify!($name),
-                            "\n.set _", stringify!($name), ", {}"),
-                    sym $name
-                );
-            )*
-        }
-    };
-}
-pub(crate) use weak_gpu;
-weak_gpu! {
-    bpftime_gpu_map_create(i32, *const MapAttr, Ptr, ReserveGpu) -> i32 = -EOPNOTSUPP as i32;
-    bpftime_gpu_map_close(Ptr) -> () = ();
-    bpftime_gpu_map_destroy(Ptr) -> () = ();
-    bpftime_gpu_map_lookup(i32, Key, bool) -> Ptr = null_mut();
-    bpftime_gpu_map_update(i32, Key, Key, u64, bool) -> i64 = -EOPNOTSUPP;
-    bpftime_gpu_map_delete(i32, Key, bool) -> i64 = -EOPNOTSUPP;
-    bpftime_gpu_map_next_key(i32, Key, Ptr, bool) -> i32 = -EOPNOTSUPP as i32;
-    bpftime_gpu_map_thread_count(i32) -> u64 = 0;
-    bpftime_gpu_before_shm_unmap() -> () = ();
-    bpftime_gpu_unregister_host_memory(Ptr) -> () = ();
-}
-
-pub(super) unsafe fn gpu_before_unmap() {
-    unsafe { bpftime_gpu_before_shm_unmap() };
-    unsafe { bpftime_gpu_unregister_host_memory(segment::base()) };
+/// Built-in device maps own their slab and use only the element callbacks
+/// of `maps`. The attach state lives until the context resets after detach.
+pub struct DeviceHooks {
+    pub maps: MapOps,
+    pub create: unsafe fn(i32, &MapAttr, &mut dyn FnMut(usize) -> Data) -> i32,
+    pub destroy: unsafe fn(Data),
+    pub threads: unsafe fn(i32) -> u64,
+    pub before_unmap: unsafe fn(Data),
+    pub types: &'static [i32],
+    pub owns: fn(crate::Ptr) -> bool,
+    pub attach:
+        unsafe fn(&core::cell::Cell<crate::Ptr>, crate::Ptr, crate::Ptr, &ProgState, i32) -> i32,
+    pub release: unsafe fn(crate::Ptr),
 }
 
 // Registration copies the callbacks before use. Never retain a caller's table.
@@ -120,6 +87,9 @@ impl Slab {
     }
 }
 fn ops(p: &MapPlan) -> Option<MapOps> {
+    if p.backend == DEVICE_MAP {
+        return device().map(|d| d.maps);
+    }
     return_if!(p.backend != EXTENSION, None);
     return_if!(!(0..MAP_TYPE_MAX).contains(&p.ty), None);
     // SAFETY: registration excludes dispatch. Copy only a checked slot.
@@ -161,19 +131,36 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, alias: Option<i32>) -> Res
         EXTENSION if !header.config.allow_non_buildin_map_types => return Err(-EOPNOTSUPP as i32),
         _ => plan.bytes,
     };
-    let mem = null_mut();
-    let mut request = Reservation { plan, page, mem };
-    let ctx = (&raw mut request).cast();
+    // A backend may retry a smaller allocation until one reservation succeeds.
+    let mut slab = None;
+    let mut reserve = |bytes| {
+        return_if!(slab.is_some(), null_mut());
+        let (locks, offset) = some_or_return!(slab_layout(plan.backend, page), null_mut());
+        let len = some_or_return!(offset.checked_add(bytes), null_mut());
+        let mem = some_or_return!(segment::allocate(len, page), null_mut());
+        let m = unsafe { &mut *mem.cast::<Slab>() };
+        m.refs.store(1, Release);
+        (m.offset, m.locks) = (offset, locks);
+        m.plan = MapPlan { bytes, ..plan };
+        if !m.locks().iter().all(|l| unsafe { l.init() }) {
+            segment::deallocate(mem);
+            return null_mut();
+        }
+        let data = m.data();
+        slab = Some(m);
+        data
+    };
     let mut rc = 0;
-    if plan.backend == GPU_HASH {
-        rc = unsafe { bpftime_gpu_map_create(fd, &a, ctx, reserve) };
+    if plan.backend == DEVICE_MAP {
+        let hooks = device().ok_or(-EOPNOTSUPP as i32)?;
+        rc = unsafe { (hooks.create)(fd, &a, &mut reserve) };
     } else {
-        unsafe { reserve(ctx, plan.bytes) };
+        reserve(plan.bytes);
     }
     let err = if rc < 0 { rc } else { -sys::ENOMEM as i32 };
-    let m = unsafe { request.mem.as_mut() }.ok_or(err)?;
+    let m = slab.ok_or(err)?;
     h.len = m.offset + m.plan.bytes;
-    h.offset = request.mem.addr() - segment::base().addr();
+    h.offset = m.base().addr() - segment::base().addr();
     let d = m.data();
     match (plan.backend, trie) {
         (HASH, _) => unsafe { hash::init(d, &plan) },
@@ -194,42 +181,20 @@ pub(super) unsafe fn create(h: &mut Handler, fd: i32, alias: Option<i32>) -> Res
         for l in m.locks() {
             unsafe { l.destroy() }
         }
-        segment::deallocate(request.mem.cast());
+        segment::deallocate(m.base());
         return Err(rc);
     }
     Ok(())
 }
-struct Reservation {
-    plan: MapPlan,
-    page: usize,
-    mem: *mut Slab,
-}
 fn slab_layout(backend: i32, page: usize) -> Option<(usize, usize)> {
     let locks = match backend {
         HASH => hash::STRIPES,
-        LPM_TRIE | QUEUE | GPU_HASH => 1,
+        LPM_TRIE | QUEUE | DEVICE_MAP => 1,
         _ => 0,
     };
     let align = if backend == RINGBUF { page } else { 8 };
     let header = size_of::<Slab>() + locks * size_of::<ShmLock>();
     Some((locks, sys::align_up(header, align)?))
-}
-unsafe extern "C" fn reserve(ctx: Ptr, bytes: usize) -> Ptr {
-    let r = unsafe { &mut *ctx.cast::<Reservation>() };
-    return_if!(!r.mem.is_null(), null_mut());
-    let (locks, offset) = some_or_return!(slab_layout(r.plan.backend, r.page), null_mut());
-    let len = some_or_return!(offset.checked_add(bytes), null_mut());
-    let mem = some_or_return!(segment::allocate(len, r.page), null_mut());
-    let m = unsafe { &mut *mem.cast::<Slab>() };
-    m.refs.store(1, Release);
-    (m.offset, m.locks) = (offset, locks);
-    m.plan = MapPlan { bytes, ..r.plan };
-    if !m.locks().iter().all(|l| unsafe { l.init() }) {
-        segment::deallocate(mem);
-        return null_mut();
-    }
-    r.mem = mem.cast();
-    m.data()
 }
 
 impl Handler {
@@ -254,10 +219,11 @@ pub(crate) unsafe fn release_map(m: &Slab) {
             if let Some(k) = kernel() {
                 unsafe { (k.drop)(m.plan.ty, m.data().cast()) }
             }
-        } else if m.plan.backend == GPU_HASH && m.plan.bytes != 0 {
+        } else if m.plan.backend == DEVICE_MAP && m.plan.bytes != 0 {
             // Descriptors and links share the same view until the last release.
-            unsafe { bpftime_gpu_map_close(m.data()) };
-            unsafe { bpftime_gpu_map_destroy(m.data()) }
+            if let Some(d) = device() {
+                unsafe { (d.destroy)(m.data()) }
+            }
         } else if let Some(f) = ops(&m.plan).and_then(|o| o.free) {
             unsafe { f(m.plan.id) }
         }
@@ -345,17 +311,21 @@ impl Slab {
             Ok(KERNEL_USER_ARRAY) => {
                 kernel().map_or(null_mut(), |o| unsafe { (o.lookup)(p.ty, d.cast(), k) })
             }
-            Ok(GPU_HASH) => unsafe { bpftime_gpu_map_lookup(id, k, sys) },
-            Ok(EXTENSION) => ops(p)
-                .and_then(|o| o.lookup)
-                .map_or_else(|| fail(err, -EOPNOTSUPP), |f| unsafe { f(id, k, sys) }),
+            Ok(DEVICE_MAP | EXTENSION) => match ops(p).and_then(|o| o.lookup) {
+                Some(f) => unsafe { f(id, k, sys) },
+                None if p.backend == DEVICE_MAP => null_mut(),
+                None => fail(err, -EOPNOTSUPP),
+            },
             _ => fail(err, -EOPNOTSUPP),
         }
     }
 }
 pub fn bpftime_map_storage(fd: i32) -> Ptr {
     slab_fields(fd, |m| {
-        return_if!(m.plan.backend == GPU_HASH && m.plan.bytes == 0, null_mut());
+        return_if!(
+            m.plan.backend == DEVICE_MAP && m.plan.bytes == 0,
+            null_mut()
+        );
         m.data()
     })
     .unwrap_or(null_mut())
@@ -399,8 +369,8 @@ pub fn map_info(fd: i32) -> Result<(MapAttr, [c_char; 72]), i32> {
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
     let p = slab_fields(fd, |m| m.plan).ok_or(MISSING)?;
     let mut threads = 0;
-    if p.backend == GPU_HASH {
-        threads = unsafe { bpftime_gpu_map_thread_count(fd) };
+    if p.backend == DEVICE_MAP {
+        threads = device().map_or(0, |d| unsafe { (d.threads)(fd) });
         if threads == 0 {
             threads = handler_fields(fd, 1, |h| h.attr.gpu_thread_count).ok_or(MISSING)?;
         }
@@ -480,12 +450,7 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Ptr, f: u64, sys: bool) 
                 _ => unsafe { (o.delete)(p.ty, d.cast(), k) },
             }
         }
-        GPU_HASH => match op {
-            1 => unsafe { bpftime_gpu_map_update(id, k, v, f, sys) },
-            4 => unsafe { bpftime_gpu_map_next_key(id, k, v, sys) }.into(),
-            _ => unsafe { bpftime_gpu_map_delete(id, k, sys) },
-        },
-        EXTENSION => {
+        DEVICE_MAP | EXTENSION => {
             let ops = some_or_return!(ops(p), -EOPNOTSUPP);
             match op {
                 1 => ops.update.map(|fun| unsafe { fun(id, k, v, f, sys) }),
@@ -533,6 +498,27 @@ impl MapPlan {
         // Map creation checked the full slot count and stride product.
         base.wrapping_add(cpu as usize * array::stride(self.size))
     }
+}
+static DEVICE: AtomicPtr<DeviceHooks> = AtomicPtr::new(null_mut());
+/// Returns false if another table already owns device state.
+///
+/// # Safety
+/// Callbacks must remain valid for the process lifetime. Each opaque allocation
+/// must be consumed only by its matching destroy or release callback.
+pub unsafe fn install_device_hooks(hooks: &'static DeviceHooks) -> bool {
+    let ptr = core::ptr::from_ref(hooks).cast_mut();
+    // Repeated polls only need a load once the backend is registered.
+    if let Some(current) = device() {
+        return core::ptr::eq(current, hooks);
+    }
+    match DEVICE.compare_exchange(null_mut(), ptr, Release, Acquire) {
+        Ok(_) => true,
+        Err(current) => current == ptr,
+    }
+}
+pub(crate) fn device() -> Option<&'static DeviceHooks> {
+    // The first static table stays installed through context teardown.
+    unsafe { DEVICE.load(Acquire).as_ref() }
 }
 static KERNEL: AtomicPtr<KernelHooks> = AtomicPtr::new(null_mut());
 pub fn install_kernel_hooks(hooks: &'static KernelHooks) {

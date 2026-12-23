@@ -610,7 +610,9 @@ pub(crate) unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(null_mut()), false);
     if session::INITIALIZED.swap(false, AcqRel) {
-        unsafe { storage::gpu_before_unmap() };
+        if let Some(d) = storage::device() {
+            unsafe { (d.before_unmap)(base()) };
+        }
         unsafe { segment::close_session() };
     }
     true
