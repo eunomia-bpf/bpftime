@@ -334,14 +334,41 @@ impl Drop for Execution<'_> {
         self.1.fetch_sub(1, AcqRel);
     }
 }
+// Published after arming, withdrawn before detach or exit. The fork handler
+// and the loader share this PID so neither can revive a detached session.
+pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(target_os = "linux")]
+static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) extern "C" fn before_fork() {
+    // Check the parent, including threads that never entered a callback.
+    #[cfg(target_os = "linux")]
+    SINGLE_THREADED.store(
+        ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::helpers::single_threaded(),
+        Relaxed,
+    );
+}
+
 pub(crate) unsafe extern "C" fn after_fork() {
     sys::task::reset_identity();
-    // Drop the inherited mapping without touching parent backends or PID.
     #[cfg(target_os = "linux")]
     if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
-        bind_log_ring(null_mut());
-        session::INITIALIZED.store(false, Release);
-        segment::close_session();
+        // The inherited mapping is already live. Join its atomic peer set
+        // without opening the segment again or entering a backend.
+        let pid = local_pid();
+        if ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0
+            && SINGLE_THREADED.load(Relaxed)
+            && bpftime_global_shm_is_initialized()
+            && bpftime_agent_pid(pid, true)
+        {
+            ACTIVE_PRELOAD_PID.store(pid, Release);
+        } else {
+            // Detached or unable to join. Keep the child inert.
+            bind_log_ring(null_mut());
+            session::INITIALIZED.store(false, Release);
+            segment::close_session();
+        }
     }
     ADMISSION.store(0, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.

@@ -359,10 +359,8 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
     clear();
     let srv = waiting();
     let peer = helper(env!("SHM_HELPER"), mode, AGENT)
-        .env(
-            "BPFTIME_ENABLE_AGENT_IPC",
-            if mode == "detach-wait" { "1" } else { "0" },
-        )
+        // The IPC worker makes fork-wait a multi-threaded parent.
+        .env("BPFTIME_ENABLE_AGENT_IPC", "1")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();

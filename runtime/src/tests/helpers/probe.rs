@@ -26,26 +26,18 @@ unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fixture!(isolated, task_probes_read_the_calling_thread, || unsafe {
+fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
     let helper = |id| {
         let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
         core::mem::transmute::<_, unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64>(f)
     };
-    let check = |tid, pid, tp| {
+    let check = move |tid, pid, tp| {
         let address = helper(35)(0, 0, 0, 0, 0);
         assert_ne!(address, 0);
         assert_eq!(address, helper(158)(0, 0, 0, 0, 0));
         let mut copy = TaskStruct::default();
-        assert_eq!(
-            helper(113)(
-                &raw mut copy as u64,
-                size_of::<TaskStruct>() as u64,
-                address,
-                0,
-                0
-            ),
-            0
-        );
+        let size = size_of::<TaskStruct>() as u64;
+        assert_eq!(helper(113)(&raw mut copy as u64, size, address, 0, 0), 0);
         for task in [&copy, &*(address as *const TaskStruct)] {
             assert_eq!((task.pid, task.tgid), (tid, pid));
             assert_eq!((task.thread.fsbase, task.thread.uw.tp_value), (tp, tp));
@@ -53,13 +45,22 @@ fixture!(isolated, task_probes_read_the_calling_thread, || unsafe {
             assert_eq!(task.stack, crate::ZERO_STACK.as_ptr() as usize);
         }
     };
+    // Fill the entire table with live claims, then force every worker
+    // below to reclaim a dead owner's slot before its first callback.
+    thread::spawn(move || {
+        sys::task::fill_slots();
+        assert_eq!(current_task(), 0);
+        assert!(with_window(|| sys::task::bpftime_callback_state().is_null()));
+        child(|| {
+            check(sys::helpers::tid(), process::id(), sys::task::tp());
+            true
+        });
+    }).join().unwrap();
     const WORKERS: usize = 4096;
     let ready = std::sync::Barrier::new(WORKERS);
     crate::tests::parallel(WORKERS as u32, |i| {
         let slot = sys::task::scratch();
-        if !slot.is_null() {
-            slot.write(i as i32);
-        }
+        if !slot.is_null() { slot.write(i as i32) }
         ready.wait();
         assert!(!slot.is_null());
         let c = sys::task::bpftime_callback_state();
@@ -71,10 +72,7 @@ fixture!(isolated, task_probes_read_the_calling_thread, || unsafe {
         override_vcpu(i as i32);
         check(sys::helpers::tid(), process::id(), sys::task::tp());
         let sample = PerfSample {
-            pid: 123,
-            tid: i as i32 + 1,
-            fsbase: 0x12345678 + i as u64,
-            ..core::mem::zeroed()
+            pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64, ..Default::default()
         };
         let t = tls();
         assert!(!t.is_null());
@@ -89,14 +87,7 @@ fixture!(isolated, task_probes_read_the_calling_thread, || unsafe {
         exec.leave();
         (*c).depth = 0;
     });
-    sys::task::claim_remaining_slots::<{ 16384 - WORKERS }>();
-    assert_eq!(current_task(), 0);
-    assert!(with_window(|| sys::task::bpftime_callback_state().is_null()));
-    child(|| {
-        check(sys::helpers::tid(), process::id(), sys::task::tp());
-        true
-    });
-});
+}}
 
 #[cfg(all(
     target_os = "linux",

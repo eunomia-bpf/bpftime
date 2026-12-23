@@ -151,12 +151,16 @@ remain resident after a thread exits.
 The 8-byte initial-exec `bpftime_guard` in `.tbss` skips reentry during
 assignment. Only the first claim probes the table from a hash of the guard
 address. Subsequent `tls()` calls load the slot pointer from the guard in
-O(1). A new thread reusing that address clears its slot. At capacity a new
-address skips tracing. The [concurrency test](src/tests/helpers/probe.rs)
-uses 4,096 threads and 12,288 additional guard addresses to fill the table.
-The single [`after_fork()` handler](src/attach/owner.rs) releases other
-threads’ slots, resets identity and advances the generation while preserving
-the survivor’s callback scope and active leases.
+O(1). On Linux a claim can reuse a slot once `tgkill` reports the owner
+gone and the generation and TID still match. At live capacity new threads
+skip tracing. The [concurrency test](src/tests/helpers/probe.rs) fills the
+table before 4,096 workers reclaim slots.
+
+The [fork handler](src/attach/owner.rs) resets identity and releases other
+threads’ slots while preserving the survivor’s callback scope and leases.
+On Linux an active preload child keeps probes and joins the shared session
+only when `/proc/self/task` confirmed one thread before the fork. Otherwise
+the child drops the mapping and stays inert until `execve`.
 
 ### Userspace BTF
 
