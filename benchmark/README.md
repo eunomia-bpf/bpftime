@@ -31,16 +31,14 @@ and 16GB memory on x86_64 architecture.
 
 ### Build the native benchmarks
 
-Run `make -C benchmark` from the repository root on Linux with the submodules
-initialized. Pass `BPFTIME_BUILD_DIR=/absolute/path/to/build` to reuse an
-existing runtime build. Missing archives are built from the workspace sources.
-The trap executable links and registers the trap backend directly. The default
-project build leaves benchmarks out.
+On Linux, initialize the project dependencies and build bpftime first.
+`BPFTIME_BUILD_DIR` selects the directory for native benchmark binaries.
+The default is `build`.
 
 ```sh
+make release
 make -C benchmark
-build/benchmark/lpm-trie-bench/lpm-trie-bench
-build/benchmark/shm-handler-name-bench/shm-handler-name-bench
+build/benchmark/lpm-trie-bench/lpm-trie-bench --load
 build/benchmark/stackid-bench/stackid-bench 1000
 build/benchmark/trap-uprobe/trap-uprobe-bench 1000 2
 benchmark/syscall/victim
@@ -48,10 +46,13 @@ benchmark/fuse/filebench open .
 benchmark/test 1 1000
 ```
 
-The stack benchmark times eBPF helpers 27 and 67 through cooperative events
-with native stack unwinding. The trap benchmark calls the probed function
-directly. Both use the public `bpftime_shm.h` interface. The uprobe driver
-also runs the embedded program benchmark against the workload's BPF objects.
+The LPM benchmark uses `--load` to run under `bpftime load` in a private
+session. Append `--smoke` for one short lookup run. Timings include the copy
+into the caller's buffer. The stack benchmark times helpers 27 and 67 through
+replacement uprobes, including probe dispatch and unwinding. The trap and
+stack benchmarks launch their own loaders and targets. The embedded benchmark
+loads the uprobe workload's entry and return programs once and calls
+`ebpf_exec` on either side of the measured function.
 
 ### Run All Experiments
 
@@ -65,8 +66,10 @@ pip install -r benchmark/requirements.txt
 then you can build and run the experiments by:
 
 ```sh
-make benchmark # build the benchmark
-make run-all-benchmark # run all benchmarks
+make benchmark
+make -C benchmark/syscall
+python3 benchmark/uprobe/benchmark.py --iter 3
+sudo python3 benchmark/syscall/benchmark.py
 ```
 
 (build time: 10min - 20min)

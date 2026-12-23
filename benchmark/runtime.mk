@@ -3,8 +3,9 @@ BPFTIME_BUILD_DIR ?= $(ROOT)/build
 BUILD := $(abspath $(BPFTIME_BUILD_DIR))
 OUT := $(BUILD)/benchmark
 TARGET := $(abspath $(or $(CARGO_TARGET_DIR),$(ROOT)/target))
-CPPFLAGS += -I$(ROOT)/runtime/include -I$(TARGET)/release/include
-LDLIBS += $(TARGET)/release/libbpftime_runtime.a -pthread -ldl -lrt -lm
+LIBDIR ?= $(TARGET)/release
+CPPFLAGS += -I$(ROOT)/benchmark/uprobe/.output -DBPFTIME='"$(TARGET)/release/bpftime"' -DLIBDIR='"$(LIBDIR)"'
+LDLIBS += $(ROOT)/benchmark/uprobe/.output/libbpf.a -lelf -lz -pthread -ldl -lrt -lm
 
 ifdef PROGRAM
 .PHONY: all build

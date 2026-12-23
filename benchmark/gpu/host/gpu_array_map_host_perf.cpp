@@ -1,11 +1,10 @@
-#include "bpftime_shm.h"
-#include <cuda.h>
+#include "../../probe.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using clock_type = std::chrono::high_resolution_clock;
@@ -14,65 +13,43 @@ struct bench_options {
 	uint64_t iters = 20000;
 	uint64_t max_entries = 1024;
 	uint64_t value_size = 8;
+	uint64_t thread_count = PER_THREAD ? 1024 : 1;
 	bool enable_gdrcopy = false;
 	uint64_t gdrcopy_max_per_key_bytes = 4096;
 };
-
-static bool parse_u64_arg(const char *arg, const char *name, uint64_t &out)
-{
-	auto prefix = std::string("--") + name + "=";
-	if (std::strncmp(arg, prefix.c_str(), prefix.size()) != 0) {
-		return false;
-	}
-	const char *val = arg + prefix.size();
-	if (!*val) {
-		return false;
-	}
-	char *end = nullptr;
-	uint64_t parsed = std::strtoull(val, &end, 10);
-	if (!end || *end != '\0') {
-		return false;
-	}
-	out = parsed;
-	return true;
-}
 
 static bench_options parse_args(int argc, char **argv)
 {
 	bench_options opt;
 	for (int i = 1; i < argc; ++i) {
-		if (parse_u64_arg(argv[i], "iters", opt.iters) ||
-		    parse_u64_arg(argv[i], "max-entries", opt.max_entries) ||
-		    parse_u64_arg(argv[i], "value-size", opt.value_size) ||
-		    parse_u64_arg(argv[i], "gdrcopy-max-per-key-bytes",
-				  opt.gdrcopy_max_per_key_bytes)) {
+		std::string_view arg = argv[i];
+		auto read = [&](std::string_view name, uint64_t &out) {
+			if (arg == name && i + 1 < argc) {
+				out = std::strtoull(argv[++i], nullptr, 10);
+				return true;
+			}
+			if (!arg.starts_with(name) ||
+			    arg.size() <= name.size() + 1 ||
+			    arg[name.size()] != '=')
+				return false;
+			char *end;
+			auto value = std::strtoull(argv[i] + name.size() + 1,
+						   &end, 10);
+			if (*end)
+				return false;
+			out = value;
+			return true;
+		};
+		if (read("--iters", opt.iters) ||
+		    read("--max-entries", opt.max_entries) ||
+		    read("--value-size", opt.value_size) ||
+		    (PER_THREAD && read("--thread-count", opt.thread_count)) ||
+		    read("--gdrcopy-max-per-key-bytes",
+			 opt.gdrcopy_max_per_key_bytes))
 			continue;
-		}
-		if (std::strcmp(argv[i], "--gdrcopy") == 0 && i + 1 < argc) {
+		if (arg == "--gdrcopy" && i + 1 < argc) {
 			opt.enable_gdrcopy =
 				std::strtoull(argv[++i], nullptr, 10) != 0;
-			continue;
-		}
-		if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
-			opt.iters = std::strtoull(argv[++i], nullptr, 10);
-			continue;
-		}
-		if (std::strcmp(argv[i], "--max-entries") == 0 &&
-		    i + 1 < argc) {
-			opt.max_entries =
-				std::strtoull(argv[++i], nullptr, 10);
-			continue;
-		}
-		if (std::strcmp(argv[i], "--value-size") == 0 &&
-		    i + 1 < argc) {
-			opt.value_size =
-				std::strtoull(argv[++i], nullptr, 10);
-			continue;
-		}
-		if (std::strcmp(argv[i], "--gdrcopy-max-per-key-bytes") == 0 &&
-		    i + 1 < argc) {
-			opt.gdrcopy_max_per_key_bytes =
-				std::strtoull(argv[++i], nullptr, 10);
 			continue;
 		}
 		std::cerr << "Unknown argument: " << argv[i] << "\n";
@@ -104,43 +81,49 @@ static void print_result(const char *label, uint64_t iters,
 
 int main(int argc, char **argv)
 {
-	auto opt = parse_args(argc, argv);
-
-	if (auto err = cuInit(0); err != CUDA_SUCCESS) {
-		std::cerr << "cuInit(0) failed with error " << (int)err
-			  << "\n";
+	bool loaded = argc > 1 && !std::strcmp(argv[1], "--");
+	auto opt = parse_args(argc - loaded, argv + loaded);
+	if (!opt.max_entries || opt.max_entries > UINT32_MAX ||
+	    !opt.thread_count || !opt.value_size || opt.value_size > UINT32_MAX ||
+	    opt.thread_count > SIZE_MAX / opt.value_size)
 		return 1;
+
+	// Configure the CUDA backend before it sees the first BPF syscall.
+	if (!loaded) {
+		auto set = [](const char *key, uint64_t value) {
+			return setenv(key, std::to_string(value).c_str(), 1);
+		};
+		if (set("BPFTIME_MAP_GPU_THREAD_COUNT", opt.thread_count) ||
+		    set("BPFTIME_GPU_ARRAY_GDRCOPY", opt.enable_gdrcopy) ||
+		    set("BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES",
+			opt.gdrcopy_max_per_key_bytes))
+			return 1;
+		std::vector<const char *> cmd{ BPFTIME, "-i",	 LIBDIR,
+					       "load",	argv[0], "--" };
+		cmd.insert(cmd.end(), argv + 1, argv + argc + 1);
+		return !run_bpftime(cmd.data(),
+				    !std::getenv("BPFTIME_GLOBAL_SHM_NAME"));
 	}
 
-	bpftime_initialize_global_shm(
-		shm_open_type::SHM_REMOVE_AND_CREATE);
-
-	auto config = *bpftime_config();
-	config.enable_gpu_gdrcopy = opt.enable_gdrcopy;
-	config.gpu_gdrcopy_max_per_key_bytes = opt.gdrcopy_max_per_key_bytes;
-	*bpftime_config() = config;
-
-	bpf_map_attr attr{ .gpu_thread_count = 1024 };
-	attr.type = 1503; // GPU array
+	// GPU map IDs are outside the range of Linux's enum bpf_map_type.
+	union bpf_attr attr{};
+	attr.map_type = PER_THREAD ? 1502 : 1503;
 	attr.key_size = sizeof(uint32_t);
-	attr.value_size = (uint32_t)opt.value_size;
-	attr.max_ents = (uint32_t)opt.max_entries;
-
-	int map_fd =
-		bpftime_maps_create(-1, "gpu_array_map_host_perf", attr);
+	attr.value_size = opt.value_size;
+	attr.max_entries = opt.max_entries;
+	int map_fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
 	if (map_fd < 0) {
-		std::perror("bpftime_maps_create");
+		std::perror("BPF_MAP_CREATE");
 		return 1;
 	}
 
-	std::vector<uint8_t> value(opt.value_size, 0);
+	std::vector<uint8_t> value(opt.value_size * opt.thread_count, 0);
 
 	// Pre-fill the map with some values to avoid ENOENT on lookups.
 	for (uint32_t i = 0; i < opt.max_entries; ++i) {
 		uint32_t key = i;
-		if (bpftime_map_update_elem(map_fd, &key, value.data(), 0) !=
-		    0) {
-			std::perror("bpftime_map_update_elem (prefill)");
+		if (bpf_map_update_elem(map_fd, &key, value.data(), 0)) {
+			std::perror("bpf_map_update_elem (prefill)");
 			return 1;
 		}
 	}
@@ -151,9 +134,8 @@ int main(int argc, char **argv)
 	for (uint64_t i = 0; i < opt.iters; ++i) {
 		uint32_t key =
 			lcg_next(state, (uint32_t)opt.max_entries);
-		if (bpftime_map_update_elem(map_fd, &key, value.data(), 0) !=
-		    0) {
-			std::perror("bpftime_map_update_elem");
+		if (bpf_map_update_elem(map_fd, &key, value.data(), 0)) {
+			std::perror("bpf_map_update_elem");
 			return 1;
 		}
 	}
@@ -165,9 +147,8 @@ int main(int argc, char **argv)
 	for (uint64_t i = 0; i < opt.iters; ++i) {
 		uint32_t key =
 			lcg_next(state, (uint32_t)opt.max_entries);
-		auto *ptr = bpftime_map_lookup_elem(map_fd, &key);
-		if (!ptr) {
-			std::perror("bpftime_map_lookup_elem");
+		if (bpf_map_lookup_elem(map_fd, &key, value.data())) {
+			std::perror("bpf_map_lookup_elem");
 			return 1;
 		}
 	}
@@ -183,12 +164,13 @@ int main(int argc, char **argv)
 	std::cout << "iters=" << opt.iters
 		  << " max_entries=" << opt.max_entries
 		  << " value_size=" << opt.value_size << " bytes"
+		  << " thread_count=" << opt.thread_count
 		  << " gdrcopy=" << (opt.enable_gdrcopy ? 1 : 0)
 		  << " gdrcopy_max_per_key_bytes="
 		  << opt.gdrcopy_max_per_key_bytes << "\n";
 	print_result("update", opt.iters, update_ns);
 	print_result("lookup", opt.iters, lookup_ns);
 
-	bpftime_destroy_global_shm();
+	close(map_fd);
 	return 0;
 }

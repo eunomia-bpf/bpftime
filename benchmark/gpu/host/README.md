@@ -10,15 +10,16 @@ This directory contains **host-side** microbenchmarks for bpftime CUDA-backed ma
 
 ## Build
 
-Build the CUDA runtime first. Link the benchmarks to the same library that
-owns the GPU map hooks and descriptor table. From the repository root, run
+Both binaries use libbpf and launch themselves under `bpftime load`. The
+CUDA-enabled syscall server handles map creation, updates and lookups.
+Timings include the libbpf calls and copying lookup results to the host buffer.
+From the repository root, run
 
 ```bash
 export BPFTIME_CUDA_ROOT=/usr/local/cuda
 export BPFTIME_BUILD_DIR="$PWD/target"
 make cuda
-make -C benchmark gpu-host GPU_LDLIBS="$PWD/target/release/libbpftime_agent.so" \
-  CXXFLAGS="-I$BPFTIME_CUDA_ROOT/include" LDFLAGS="-L$BPFTIME_CUDA_ROOT/lib64"
+make -C benchmark gpu-host
 ```
 
 The Makefile places both binaries in `$(BPFTIME_BUILD_DIR)/benchmark/gpu/host`.
