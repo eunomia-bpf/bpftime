@@ -4,8 +4,6 @@
 #![allow(clippy::unwrap_used)]
 extern crate std;
 use super::*;
-#[cfg(target_os = "linux")]
-use crate::sys::helpers::procfs;
 use crate::{
     map::dispatch,
     shm::{handler_manager, lock::ShmLock},

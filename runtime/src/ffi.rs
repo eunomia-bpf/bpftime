@@ -109,9 +109,8 @@ export!(unsafe fn bpftime_map_delete_elem_with_origin(fd: i32, k: Key, sys: bool
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use crate::prog::helpers::algorithms::EFAULT;
-    use crate::prog::iter::*;
-    use crate::sys::{self, task::tls, EINVAL};
+    use crate::helper::iter::*;
+    use crate::sys::{self, task::tls, EFAULT, EINVAL};
     use core::ptr::null_mut;
 
     #[test]

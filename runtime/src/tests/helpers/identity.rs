@@ -263,7 +263,7 @@ mod linux {
                 .find_map(|line| line.strip_prefix("0::/"))
                 .and_then(|p| fs::metadata(std::format!("/sys/fs/cgroup/{p}")).ok())
                 .map_or(0, |s| s.ino());
-            let id = || procfs::cgroup_id(0, 0, 0, 0, 0);
+            let id = || crate::helper::identity::cgroup_id(0, 0, 0, 0, 0);
             crate::tests::parallel(16, |_| assert_eq!(id(), inode));
             assert_eq!(id(), inode);
             if inode == 0 {
