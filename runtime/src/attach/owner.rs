@@ -564,7 +564,15 @@ impl Slot {
         // Only a successful detach or final backend destruction drains the link.
         let rc = unsafe {
             let l = ptr.as_ref();
-            return_if!(action == 0 && valid(&l.bindings), 0);
+            if action == 0 {
+                let slots = CTX.slots();
+                if l.bindings
+                    .iter()
+                    .all(|&(fd, t)| slots.get(fd as usize).is_some_and(|s| s.ticket.get() == t))
+                {
+                    return 0;
+                }
+            }
             l.backend.detach(id, (*l.program).is_device())
         };
         if rc >= 0 {
@@ -589,19 +597,20 @@ impl Slot {
 fn reset(action: i32, resize: bool) -> i32 {
     let (refresh, close) = (action == 0, action == 6);
     let slots = CTX.slots();
+    // Decide retirement once. A close after this scan belongs to the next refresh.
+    for (i, s) in slots.iter().enumerate() {
+        let t = s.ticket.get();
+        if action != 4 && t != 0 && (!refresh || t != fd_ticket(i as i32)) {
+            s.ticket.set(0);
+            s.published.store(null_mut(), SeqCst);
+        }
+    }
     // A failed detach must leave every surviving link's dependencies live.
     for s in slots {
         let rc = s.detach(action);
         return_if!(rc < 0, rc);
     }
     return_if!(action == 4, 0);
-    for (i, s) in slots.iter().enumerate() {
-        let t = s.ticket.get();
-        if t != 0 && (!refresh || t != fd_ticket(i as i32)) {
-            s.ticket.set(0);
-            s.published.store(null_mut(), SeqCst);
-        }
-    }
     let retired = slots
         .iter()
         .filter(|s| s.ticket.get() == 0 && !matches!(s.owner.get(), Owner::Empty(0)));

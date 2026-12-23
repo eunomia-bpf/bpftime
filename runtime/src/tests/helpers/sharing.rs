@@ -10,6 +10,53 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
         .collect()
 }
 
+fixture!(
+    shared,
+    close_during_refresh_detaches_both_links,
+    || unsafe {
+        extern "C" fn parse(_: Ptr, _: Name, _: *mut Ptr) -> i32 {
+            0
+        }
+        extern "C" fn free(_: Ptr) {}
+        extern "C" fn attach(_: Ptr, _: Run, _: Ptr, _: Ptr, ty: i32) -> i32 {
+            ty
+        }
+        extern "C" fn detach(_: Ptr, ty: i32) -> i32 {
+            // Close the earlier link after refresh has already visited it.
+            if ty == 9 {
+                unsafe { bpftime_close(7) };
+            }
+            0
+        }
+        let ctx = create_context();
+        let ops = Ops {
+            parse: Some(parse),
+            free: Some(free),
+            attach: Some(attach),
+            detach: Some(detach),
+            ..Ops::default()
+        };
+        assert_eq!(ops.register(ctx, &[8, 9], null_mut()), 0);
+        let code = [0xb7u64, 0x95];
+        assert_eq!(
+            bpftime_progs_create(4, code.as_ptr().cast(), 2, c"test".as_ptr(), 2),
+            4
+        );
+        for fd in [5, 6] {
+            assert_eq!(custom_event(fd, fd + 3, c"test"), fd);
+            assert_eq!(attach_link(fd + 2, fd, 4, None, 0), fd + 2);
+        }
+        let points = backend(8).unwrap().points.as_ref().unwrap();
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(points.link_count(), 2);
+        bpftime_close(8);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(points.link_count(), 0);
+        assert_eq!(close_context(ctx), 0);
+    }
+);
+
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
     let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
