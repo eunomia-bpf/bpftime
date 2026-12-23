@@ -81,9 +81,9 @@ def parse_bench_output(output: str) -> BenchResult:
     return BenchResult(float(update_match.group(1)), float(lookup_match.group(1)))
 
 
-def run_bench(executable: Path, args: list[str], shm_name: str) -> BenchResult:
+def run_bench(executable: Path, args: list[str]) -> BenchResult:
     env = os.environ.copy()
-    env["BPFTIME_GLOBAL_SHM_NAME"] = shm_name
+    env.pop("BPFTIME_GLOBAL_SHM_NAME", None)
     completed = subprocess.run(
         [str(executable), *args],
         check=True,
@@ -172,7 +172,6 @@ def build_markdown(args: argparse.Namespace) -> str:
                 "--gdrcopy",
                 "0",
             ],
-            shm_name=f"issue472-array-{thread_count}-{os.getpid()}",
         )
         per_thread_result = run_bench(
             per_thread,
@@ -188,7 +187,6 @@ def build_markdown(args: argparse.Namespace) -> str:
                 "--gdrcopy",
                 "0",
             ],
-            shm_name=f"issue472-per-thread-{thread_count}-{os.getpid()}",
         )
         lines.append(
             "| "

@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include "bpftime_shm.h"
-#include <linux/bpf.h>
+#include "../probe.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
-
-extern "C" int bpftime_trap_uprobe_register(bpftime_attach_ctx *ctx);
 
 __attribute__((noinline)) static uint64_t target(const char *a, int b, uint64_t c)
 {
@@ -35,108 +30,60 @@ static void report(const char *name, int count)
 		    name, measure(count), count);
 }
 
-struct probes {
-	bpftime_attach_ctx *ctx = nullptr;
-	std::vector<int> fds;
-
-	int keep(int fd)
-	{
-		if (fd >= 0)
-			fds.push_back(fd);
-		return fd;
+int main(int argc, char **argv)
+{
+	const char *iters = argc > 1 ? argv[1] : "100000";
+	const char *workers = argc > 2 ? argv[2] : "1";
+	int count = std::atoi(iters), threads = std::atoi(workers);
+	if (count <= 0 || threads <= 0)
+		return 1;
+	auto *site = reinterpret_cast<const volatile unsigned char *>(target);
+	if (argc < 4) {
+		report("baseline", count);
+		std::fflush(stdout);
+		for (const char *mode : { "1", "2", "3" })
+			if (!launch("load", argv[0], iters, workers, mode))
+				return 1;
+		return 0;
 	}
-
-	bool attach(uintptr_t offset, bool entry, bool ret)
-	{
+	int mode = std::atoi(argv[3]);
+	if (argc == 4) {
+		unsigned type;
+		auto *file = std::fopen("/sys/bus/event_source/devices/uprobe/type", "r");
+		if (!file || std::fscanf(file, "%u", &type) != 1)
+			return 1;
+		std::fclose(file);
 		const bpf_insn code[] = {
 			{ BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0 },
 			{ BPF_JMP | BPF_EXIT },
 		};
-		int prog = keep(bpftime_progs_create(-1,
-			reinterpret_cast<const ebpf_inst *>(code), std::size(code),
-			"noop", BPF_PROG_TYPE_KPROBE));
-		if (prog < 0)
-			return false;
-		for (bool returning : { false, true }) {
-			if (!(returning ? ret : entry))
-				continue;
-			int event = keep(bpftime_uprobe_create(-1, getpid(),
-				"/proc/self/exe", offset, returning, 0));
-			if (event < 0)
-				return false;
-			bpf_link_create_args args{};
-			args.prog_fd = prog;
-			args.target_fd = event;
-			args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-			if (keep(bpftime_link_create(-1, &args)) < 0)
-				return false;
-		}
-		ctx = bpftime_attach_ctx_create();
-		if (!ctx || bpftime_trap_uprobe_register(ctx) < 0)
-			return false;
-		int failed = 0;
-		return !bpftime_attach_ctx_init_from_handlers(ctx, &failed) &&
-		       failed == 0;
+		int prog = bpf_prog_load(BPF_PROG_TYPE_KPROBE, "noop", "GPL",
+					 code, std::size(code), nullptr);
+		auto addr = reinterpret_cast<const void *>(target);
+		char original[4];
+		std::snprintf(original, sizeof(original), "%u", *site);
+		probe entry, ret;
+		if ((mode & 1) && !entry.attach(prog, addr, type))
+			return 1;
+		if ((mode & 2) && !ret.attach(prog, addr, type, true))
+			return 1;
+		return !launch("start", argv[0], iters, workers, argv[3], original);
 	}
-
-	~probes()
-	{
-		bpftime_ctx_destroy(ctx);
-		for (auto it = fds.rbegin(); it != fds.rend(); ++it) {
-			bpftime_close(*it);
-			close(*it);
-		}
-	}
-};
-
-static bool run(int count, int threads)
-{
-	Dl_info info{};
-	if (!dladdr(reinterpret_cast<void *>(target), &info))
-		return false;
-	auto offset = reinterpret_cast<uintptr_t>(target) -
-		      reinterpret_cast<uintptr_t>(info.dli_fbase);
-	auto *site = reinterpret_cast<const volatile unsigned char *>(target);
-	const auto original = *site;
-	report("baseline", count);
-	for (int mode : { 1, 2, 3 }) {
-		probes active;
-		if (*site != original || !active.attach(offset, mode & 1, mode & 2) ||
-		    *site == original || target("hello", 0, 1) != 'h' + 1)
-			return false;
-		report(mode == 1 ? "__trap_bench_uprobe" :
-		       mode == 2 ? "__trap_bench_uretprobe" :
-				   "__trap_bench_uprobe_uretprobe", count);
-		if (mode == 3 && threads > 1) {
-			std::vector<std::thread> workers;
-			for (int i = 1; i <= threads; ++i)
-				workers.emplace_back([=] {
-					std::printf("Thread %d: Average time usage %lf ns, iter %d times\n",
-						    i, measure(count), count);
-				});
-			for (auto &worker : workers)
-				worker.join();
-		}
-	}
-	return *site == original;
-}
-
-int main(int argc, char **argv)
-{
-	int count = argc > 1 ? std::atoi(argv[1]) : 100000;
-	int threads = argc > 2 ? std::atoi(argv[2]) : 1;
-	char name[64];
-	std::snprintf(name, sizeof(name), "bpftime-trap-%d", getpid());
-	if (count <= 0 || threads <= 0 || setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1))
+	int original = std::atoi(argv[4]);
+	if (*site == original || target("hello", 0, 1) != 'h' + 1)
 		return 1;
-	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
-	if (!bpftime_global_shm_is_initialized())
-		return 1;
-	bpftime_config()->jit_enabled = true;
-	bool ok = run(count, threads);
-	bpftime_destroy_global_shm();
-	bpftime_remove_global_shm();
-	if (!ok)
-		std::fprintf(stderr, "Cannot verify trap attachment or removal\n");
-	return ok ? 0 : 1;
+	report(mode == 1 ? "__trap_bench_uprobe" :
+	       mode == 2 ? "__trap_bench_uretprobe" :
+			   "__trap_bench_uprobe_uretprobe", count);
+	if (mode == 3 && threads > 1) {
+		std::vector<std::thread> group;
+		for (int i = 1; i <= threads; ++i)
+			group.emplace_back([=] {
+				std::printf("Thread %d: Average time usage %lf ns, iter %d times\n",
+					    i, measure(count), count);
+			});
+		for (auto &worker : group)
+			worker.join();
+	}
+	return !launch("detach") || *site != original;
 }

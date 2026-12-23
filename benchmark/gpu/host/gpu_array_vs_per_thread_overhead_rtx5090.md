@@ -34,8 +34,8 @@ This comparison does not directly isolate the runtime path named `shared_array_m
 
 ## Reproduction
 
-Set up the CUDA backend and `GPU_LDLIBS` as described in the
-[host benchmark instructions](README.md#build).
+These measurements used direct map calls. Current runs include libbpf overhead.
+See the [host benchmark instructions](README.md#build) for CUDA setup.
 
 ```bash
 export BPFTIME_BUILD_DIR="$PWD/target"
