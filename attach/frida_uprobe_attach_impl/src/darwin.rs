@@ -84,7 +84,7 @@ impl Manager {
 
 // Resolve and validate against the same retained image. Looking it up again
 // by basename could select a different image with the same file name.
-unsafe fn resolve(name: Str, key: &CStr) -> Result<Ptr, i32> {
+unsafe fn resolve(name: Str, key: &CStr) -> Result<usize, i32> {
     let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
     let main = unsafe { gum_process_get_main_module().ok_or(-2) }?;
     let exe = unsafe { nonempty(gum_module_get_path(main)) }.ok_or(-2)?;
@@ -104,7 +104,7 @@ unsafe fn resolve(name: Str, key: &CStr) -> Result<Ptr, i32> {
             matches!(query, Query::Contains(_, true))
         });
     unsafe { _frida_g_object_unref(m.as_ptr()) };
-    Ok(address.unwrap_or(0) as Ptr)
+    address.ok_or(-2)
 }
 
 pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
@@ -118,10 +118,12 @@ pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool
 /// # Safety
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Ptr, arg: Str, out: *mut Ptr) -> i32 {
-    unsafe { bpftime_uprobe_target(arg, [0; 4096].as_mut_ptr(), out) }
-}
-
-#[no_mangle]
-unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: *mut u8, out: *mut Ptr) -> i32 {
-    unsafe { target::parse(arg, path, out, |module, key| resolve(module.cast(), key)) }
+    return_if!(arg.is_null() || out.is_null(), -22);
+    let result = target::parse(
+        unsafe { CStr::from_ptr(arg) },
+        &mut [0; 4096],
+        |module, key| unsafe { resolve(module.as_ptr().cast(), key) },
+    );
+    unsafe { *out = result.unwrap_or(0) as Ptr };
+    result.err().unwrap_or(0)
 }

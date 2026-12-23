@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::probes::{common, try_detach};
+use super::probes::common;
 use super::*;
-use bpftime_attach_common::uprobe::{
-    bpftime_local_symbol, bpftime_uprobe_path, bpftime_uprobe_target,
-};
+use bpftime_attach_common::uprobe::{bpftime_local_symbol, bpftime_uprobe_path, target};
 use bpftime_runtime::bpftime_callback_state;
 use std::{
     cell::{Cell, RefCell},
@@ -75,7 +73,7 @@ impl Drop for Manager {
         let active = active();
         while let Some(p) = self.probes.get_mut().pop() {
             if self.detach(p.addr, 0) != 0 {
-                bpftime_trap_retire(self.owner(), p.addr as usize, active);
+                retire(self.owner(), p.addr as usize, active);
             }
         }
     }
@@ -126,7 +124,7 @@ impl Manager {
             direct: spec.is_none(),
             hook: Rc::new(hook),
         });
-        let call = Call(
+        let call: Call = (
             run,
             Rc::as_ptr(&p).cast_mut().cast(),
             size_of::<arch::Regs>(),
@@ -330,11 +328,9 @@ fn override_and_conflicts() {
 
 fn parse(spec: &CStr) -> Result<(usize, String), i32> {
     let mut path = [0; 4096];
-    let mut pc = null_mut();
-    let rc = unsafe { bpftime_uprobe_target(spec.as_ptr(), path.as_mut_ptr(), &mut pc) };
-    return_if!(rc != 0, Err(rc));
+    let pc = target(spec, &mut path)?;
     let module = CStr::from_bytes_until_nul(&path).unwrap().to_str().unwrap();
-    Ok((pc as usize, module.into()))
+    Ok((pc, module.into()))
 }
 
 #[test]
@@ -383,7 +379,7 @@ fn manager_lifetime() {
     let m = Rc::<Manager>::default();
     for kind in [ENTRY, RETURN, OVERRIDE] {
         assert_eq!(
-            unsafe { bpftime_trap_attach(m.owner(), 1, p as usize, kind, null_mut()) },
+            unsafe { bpftime_trap_arm(m.owner() as Ptr, run, null_mut(), p, kind) },
             -22
         );
     }
@@ -410,7 +406,7 @@ fn callback_errors_and_self_teardown() {
     use super::probes::add_one as target;
     let _guard = REGISTRY.lock().unwrap();
     let addr = target as Ptr;
-    let errors = || bpftime_trap_count(2);
+    let errors = || FAILURES.load(Relaxed);
     let before = errors();
     let m = Rc::<Manager>::default();
     let id = m.attach(addr, ENTRY, Some(c""), |_, _, _, _, _| -5);

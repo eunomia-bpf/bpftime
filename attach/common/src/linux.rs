@@ -9,6 +9,27 @@ use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
 
+pub struct DlHandle(super::Addr);
+
+impl DlHandle {
+    /// # Safety
+    /// Transfer one successful dlopen reference, or pass null on failure.
+    pub unsafe fn from_raw(handle: super::Addr) -> Option<Self> {
+        (!handle.is_null()).then(|| Self(handle))
+    }
+    pub fn as_raw(&self) -> super::Addr {
+        self.0
+    }
+}
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        extern "C" {
+            fn dlclose(handle: super::Addr) -> i32;
+        }
+        unsafe { dlclose(self.0) };
+    }
+}
+
 impl OwnedFd {
     pub fn open(path: &CStr, flags: i32) -> Option<Self> {
         let flags = flags | O_CLOEXEC;

@@ -17,18 +17,12 @@ pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Call
         let callback: Callback = unsafe { core::mem::transmute(data) };
         callback(unsafe { &*regs.cast() })
     }
-    let call = Call(run, cb as Ptr, size_of::<Regs>());
+    let call: Call = (run, cb as Ptr, size_of::<Regs>());
     unsafe { attach(owner, id, addr, kind, call) }
 }
 
 pub(super) fn arm(addr: usize, kind: i32, cb: Callback) {
     assert_eq!(try_attach(addr, kind, addr, kind, cb), kind);
-}
-
-pub(super) fn try_detach(owner: usize, addr: usize, id: i32) -> (i32, bool) {
-    let mut removed = false;
-    let rc = unsafe { bpftime_trap_detach(owner, addr, id, &mut removed) };
-    (rc, removed)
 }
 
 pub(super) fn detach(addr: usize, id: i32) {
@@ -218,7 +212,7 @@ fn allocator_stress_and_slot_reuse() {
     );
     assert!(HITS.load(Relaxed) > 0);
     assert_eq!(HITS.swap(0, Relaxed), EXITS.swap(0, Relaxed));
-    let before = bpftime_trap_count(1);
+    let before = EXHAUSTED.load(Relaxed);
     for _ in 0..160 {
         workers(8, |_| {
             for _ in 0..2 {
@@ -229,7 +223,7 @@ fn allocator_stress_and_slot_reuse() {
     detach(addr, 0);
     assert_eq!(HITS.load(Relaxed), 2560);
     assert_eq!(EXITS.load(Relaxed), 2560);
-    assert_eq!(bpftime_trap_count(1), before);
+    assert_eq!(EXHAUSTED.load(Relaxed), before);
 }
 
 #[test]

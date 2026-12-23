@@ -3,7 +3,7 @@
 use super::*;
 use bpftime_attach_base::enter;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, return_if, some_or_return, Override};
+use bpftime_runtime::{bpftime_callback_state, return_if, Override};
 use core::cell::Cell;
 use os::{sigaction, SigAction, SigInfo, UContext, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
 use state::{Frame, Slot};
@@ -81,8 +81,10 @@ core::arch::global_asm!(
     ".popsection"
 );
 // Keep raw field accesses across the callback, which may reenter TLS.
-unsafe fn invoke(e: &Entry, regs: Ptr, ip: usize) -> i32 {
-    let state = some_or_return!(unsafe { enter() }, 0);
+unsafe fn invoke(e: &Entry, regs: *mut arch::Regs, ip: usize) {
+    let Some(state) = (unsafe { enter() }) else {
+        return;
+    };
     let overriding = e.kind >= OVERRIDE;
     let addr = unsafe { &raw mut (*state).ip };
     let saved = unsafe { addr.replace(ip) };
@@ -93,16 +95,19 @@ unsafe fn invoke(e: &Entry, regs: Ptr, ip: usize) -> i32 {
             data: null_mut(),
         })
     };
-    let Call(run, data, size) = e.callback;
+    let (run, data, size) = e.callback;
     let mut result = 0;
-    let rc = unsafe { run(data, regs, size, &mut result) };
+    let rc = unsafe { run(data, regs.cast(), size, &mut result) };
     if e.kind == REPLACE && rc >= 0 {
         replace(null_mut(), 0, result);
     }
     unsafe { slot.write(old) };
     unsafe { *addr = saved };
     unsafe { (*state).depth = 0 };
-    rc
+    #[cfg(test)]
+    if rc < 0 {
+        FAILURES.fetch_add(1, Relaxed);
+    }
 }
 
 // The initial-exec slot is one nullable pointer. Nested signals may
@@ -118,6 +123,7 @@ fn claim(tls: &Tls) -> Option<&'static Slot> {
                 return Some(slot);
             }
         }
+        #[cfg(test)]
         EXHAUSTED.fetch_add(1, Relaxed);
         None
     })
@@ -161,7 +167,7 @@ fn return_value() -> Option<u64> {
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
     unsafe { register_helpers(reg, state, [get_arg, get_ret, retval]) }
 }
-#[export_name = "bpftime_trap_get_func_arg"]
+#[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
     let value =
         current().and_then(|s| arch::arg(unsafe { s.regs.get().as_ref() }?, n as u32 as usize));
@@ -170,7 +176,7 @@ pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64
         0
     })
 }
-#[export_name = "bpftime_trap_get_func_ret"]
+#[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
     return_value().map_or(-os::EOPNOTSUPP as u64, |v| {
         unsafe { (out as *mut u64).write(v) };
@@ -198,8 +204,8 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
         if (returning && e.kind != RETURN) || !s.enter(e) {
             continue;
         }
-        if e.enabled.load(SeqCst) && unsafe { invoke(e, regs.cast(), site.code.addr) } < 0 {
-            FAILURES.fetch_add(1, Relaxed);
+        if e.enabled.load(SeqCst) {
+            unsafe { invoke(e, regs, site.code.addr) };
         }
         s.leave(e);
     }

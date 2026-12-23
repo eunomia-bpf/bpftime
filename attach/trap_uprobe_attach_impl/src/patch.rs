@@ -219,6 +219,7 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
         };
         if len == 4 {
             // Every intermediate fetch must see a complete compressed trap.
+            #[cfg(test)]
             SPLITS.fetch_add(1, Relaxed);
             half(addr, arch::COMPRESSED as u16);
             half(addr + 2, (data >> 16) as u16);
