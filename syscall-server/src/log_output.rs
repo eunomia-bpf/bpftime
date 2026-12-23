@@ -34,6 +34,7 @@ static mut OUTPUT: Output = Output {
     staged: 0,
     batch: [Record::EMPTY; 64],
 };
+#[allow(unsafe_code)]
 fn with_output(f: impl FnOnce(&mut Output)) {
     if !BUSY.swap(true, Acquire) {
         // Only the successful exchange may borrow the batch, including setup.
@@ -47,11 +48,11 @@ fn with_output(f: impl FnOnce(&mut Output)) {
 // Only references within the preload library bind here. The host keeps its
 // own isatty, including normal errno reporting.
 #[export_name = "__wrap_isatty"]
+#[allow(unsafe_code)]
 extern "C" fn terminal(fd: i32) -> i32 {
     i32::from(io(Io::Terminal(fd, &mut [0; 8])) == 0)
 }
 
-#[forbid(unsafe_code)]
 fn writable(fd: i64) -> bool {
     let mut p = PollFd {
         fd: fd as i32,
@@ -62,7 +63,6 @@ fn writable(fd: i64) -> bool {
     n == 1 && p.revents & (4 | 8 | 16 | 32) == 4
 }
 
-#[forbid(unsafe_code)]
 impl Output {
     fn open_log(&mut self) -> Option<()> {
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
@@ -145,9 +145,7 @@ impl Output {
         };
         let mut line = [0u8; 1040];
         let suffix: &[u8] = if level >= 0 { b"\n" } else { b"" };
-        let Some(n) = join(&mut line, &[prefix, data, suffix]) else {
-            return false;
-        };
+        let n = some_or_return!(join(&mut line, &[prefix, data, suffix]), false);
         if self.file.is_some() && n > self.remaining && (!self.rotate() || n > self.remaining) {
             ENABLED.store(false, Release);
             return false;
@@ -188,6 +186,7 @@ impl Output {
         }
     }
 }
+#[allow(unsafe_code)]
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
     if bpftime_global_shm_is_initialized() {
@@ -261,6 +260,7 @@ pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     });
 }
 #[cfg(all(test, native_tests))]
+#[allow(unsafe_code)]
 mod tests {
     use super::*;
     use crate::context::tests::*;

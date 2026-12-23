@@ -6,7 +6,6 @@ pub(crate) mod table;
 use crate::map::MapPlan;
 use crate::map::{array::stride, dispatch::*};
 use crate::sys::{platform, EINVAL, ENOTSUP, EOPNOTSUPP};
-#[forbid(unsafe_code)]
 impl MapPlan {
     #[inline]
     pub(crate) fn route(&self, op: u32, sys: bool, out: bool) -> Result<i32, i64> {

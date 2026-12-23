@@ -56,6 +56,7 @@ pub(crate) struct Process {
     pub pid: AtomicI32,
     pub host_pid: AtomicU32,
     pub comm: AtomicPtr<c_char>,
+    #[cfg(any(test, target_os = "linux"))]
     pub path: UnsafeCell<[c_char; 4097]>,
     pub cgroup: AtomicU64,
     pub dev: AtomicU64,
@@ -80,6 +81,7 @@ record!(PerfSample {
     pid: i32, tid: i32, fsbase: u64, stack_rsp: usize, stack_data: *const u8, stack_len: usize, comm: *const c_char, ktime_ns: u64,
     has_cookie: bool, attach_cookie: u64, func_ip: u64,
 }, Default);
+#[cfg(target_os = "linux")]
 record!(StackBounds {
     lo: usize,
     hi: usize
@@ -97,10 +99,12 @@ pub struct ThreadState {
     pub depth: u32,
     pub cache: *mut *const u8,
     pub(crate) tid: u32,
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) host_tid: u32,
     pub(crate) random: u64,
     pub(crate) pushing: bool,
     pub(crate) window: *mut ProbeWindow,
+    #[cfg(target_os = "linux")]
     pub(crate) stack: StackBounds,
     pub(crate) iter: *mut u8,
 }
@@ -158,7 +162,7 @@ fn local() -> Option<&'static Local> {
 }
 unsafe fn bound(p: *mut Local) -> Option<&'static Local> {
     return_if!(p == core::ptr::dangling_mut(), None);
-    p.as_ref()
+    unsafe { p.as_ref() }
 }
 #[cfg(target_os = "linux")]
 fn next_owner(old: u64, tid: u32) -> u64 {
@@ -171,7 +175,7 @@ fn next_owner(old: u64, tid: u32) -> u64 {
 unsafe fn claim(guard: &AtomicPtr<Local>) -> Option<&'static Local> {
     if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
     {
-        return bound(p);
+        return unsafe { bound(p) };
     }
     let key = core::ptr::from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
@@ -288,12 +292,12 @@ pub(crate) unsafe fn reset_identity() {
     PROCESS.dev.store(0, Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.
-    let guard = &*crate::tls!("bpftime_guard", AtomicPtr<Local>);
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
     let survivor = guard.load(Acquire);
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
         if slot.state.get() == survivor {
-            (*slot.state.get()).helpers.get().write_bytes(0, 1);
+            unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner
                 .store(next_owner(old, super::helpers::tid()), Relaxed);

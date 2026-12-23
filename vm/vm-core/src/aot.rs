@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::{elf::Object, patch::Helpers, Jit, Ptr, Vm};
 use core::ptr::{self, NonNull};
 
@@ -46,7 +47,6 @@ impl Drop for Image {
 
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
-#[forbid(unsafe_code)]
 fn layout(obj: &Object) -> Option<(usize, usize)> {
     let next = obj.text.len().checked_next_multiple_of(8)?;
     let mut size = next;
@@ -60,7 +60,6 @@ fn layout(obj: &Object) -> Option<(usize, usize)> {
     Some((next, size))
 }
 
-#[forbid(unsafe_code)]
 fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
     bytes.get_mut(offset..)?.first_chunk_mut()
 }
@@ -72,7 +71,6 @@ fn relocate(
     mut next: usize,
     used: &mut u64,
 ) -> Option<usize> {
-    #![forbid(unsafe_code)]
     bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
     obj.relocate(|off, id, branch| {
         let (slot, addr) = helpers.target(id)?;
@@ -120,19 +118,27 @@ impl Vm {
         }
         // Never re-read shared bytes after checking their structure.
         let copy = Image::writable(len)?;
-        ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len);
-        let obj = Object::parse(copy.0.as_ref())?;
+        unsafe { ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len) };
+        let obj = Object::parse(unsafe { copy.0.as_ref() })?;
         let (next, size) = layout(&obj)?;
         let mut image = Image::writable(size)?;
-        let offset = relocate(&obj, &self.helpers, image.0.as_mut(), next, &mut image.1)?;
+        let offset = relocate(
+            &obj,
+            &self.helpers,
+            unsafe { image.0.as_mut() },
+            next,
+            &mut image.1,
+        )?;
         let start = image.0.cast::<u8>();
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        __clear_cache(start, start.add(size));
+        unsafe {
+            __clear_cache(start, start.add(size))
+        };
         // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
-        if mprotect(start, size, 5) != 0 {
+        if unsafe { mprotect(start, size, 5) } != 0 {
             return None;
         }
-        let entry = core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset));
+        let entry = unsafe { core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset)) };
         self.image = Some((image, entry));
         Some(entry)
     }

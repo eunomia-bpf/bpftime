@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Linux LP64 interfaces used by the trap backend.
 use super::Ptr;
 pub use bpftime_attach_common::linux::{EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, EOPNOTSUPP};

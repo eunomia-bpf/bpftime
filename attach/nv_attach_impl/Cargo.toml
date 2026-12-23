@@ -7,8 +7,8 @@ publish.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(native)'] }
+[lints]
+workspace = true
 
 [dependencies]
 bpftime_host = { path = "../common/host" }

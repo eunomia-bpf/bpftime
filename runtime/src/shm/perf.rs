@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Shared perf event state and sample admission.
-#![forbid(unsafe_code)]
 use super::ring::Ring;
 use crate::{
     map::perf,

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use super::syscall_ffi::{self as ffi, Trace};
 use super::syscall_table::*;
 use bpftime_attach_common::linux::{EINVAL, ENOENT, ENOSPC, EOPNOTSUPP};
+use bpftime_runtime::return_if;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 const SYSCALLS: usize = 512;
@@ -64,9 +64,10 @@ impl Slots {
     }
 
     pub fn attach(&self, kind: i32, data: Option<&Probe>, store: impl FnOnce(usize)) -> i32 {
-        if !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE) {
-            return -EOPNOTSUPP;
-        }
+        return_if!(
+            !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE),
+            -EOPNOTSUPP
+        );
         let Some(p) = data else { return -EINVAL };
         let nr = p.nr;
         let key = match p.event {
@@ -101,9 +102,7 @@ impl Slots {
     }
 
     pub fn detach(&self, id: i32, clear: impl FnOnce(usize)) -> i32 {
-        if id <= 0 {
-            return -ENOENT;
-        }
+        return_if!(id <= 0, -ENOENT);
         let i = (id as usize - 1) % CAPACITY;
         let slot = &self.entries[i];
         let word = slot.load(Relaxed);
@@ -125,9 +124,7 @@ impl Slots {
     }
 
     fn visit(&self, key: usize, mut run: impl FnMut(usize, u8)) {
-        if self.count(key) == 0 {
-            return;
-        }
+        return_if!(self.count(key) == 0);
         let stripe = (core::ptr::from_ref(&key) as usize >> 12) % STRIPES;
         let slots = self.entries.iter().zip(&self.readers[stripe]);
         for (i, (slot, readers)) in slots.take(self.used.load(Relaxed) as usize).enumerate() {
@@ -221,9 +218,7 @@ impl Trace {
     }
 
     pub fn dispatch(&self, call: &[i64; 10], original: impl FnOnce() -> i64) -> i64 {
-        if !(0..SYSCALLS as i64).contains(&call[0]) {
-            return original();
-        }
+        return_if!(!(0..SYSCALLS as i64).contains(&call[0]), original());
         let nr = call[0] as i32;
         let key = nr as usize * 2;
         let active = |k| self.slots.count(k) != 0;

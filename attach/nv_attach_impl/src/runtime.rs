@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Runtime backend registration and session-owned CUDA resources.
 use crate::{
     device::{self, output},
@@ -13,6 +14,7 @@ use crate::{
 use bpftime_runtime::{
     bpftime_attach_ctx_create, bpftime_attach_ctx_init_from_handlers, bpftime_ctx_destroy, Ops, Run,
 };
+use bpftime_runtime::{return_if, some_or_return};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString},
@@ -68,9 +70,7 @@ impl Module {
     // Only compiler-produced cubins reach this loader. The driver copies
     // both globals synchronously while the slices are still borrowed.
     fn load(image: &[u8], mailbox: usize, maps: &[Info]) -> Option<Self> {
-        if image.is_empty() {
-            return None;
-        }
+        return_if!(image.is_empty(), None);
         // Copy only the extent exported by the loaded module.
         unsafe {
             let handle = output(|p| cuModuleLoadData(p, image.as_ptr())).filter(|&h| h != 0)?;
@@ -163,9 +163,7 @@ static ACTIVE: Mutex<Weak<Backend>> = Mutex::new(Weak::new());
 static HAS_PROBES: AtomicBool = AtomicBool::new(false);
 
 fn active() -> Option<(Guard, Arc<Backend>)> {
-    if !HAS_PROBES.load(Ordering::Acquire) {
-        return None;
-    }
+    return_if!(!HAS_PROBES.load(Ordering::Acquire), None);
     let guard = Guard::enter()?;
     let owner = ACTIVE.lock().ok()?.upgrade()?;
     Some((guard, owner))
@@ -200,7 +198,6 @@ enum Origin {
     Fatbin(usize),
     Driver(usize),
 }
-#[forbid(unsafe_code)]
 fn missing<'a>(
     probes: &'a Probes,
     changed: &'a HashSet<String>,
@@ -216,11 +213,11 @@ fn missing<'a>(
 impl Runtime {
     pub unsafe fn launched(&self, stream: usize, rc: i32) -> i32 {
         if rc == 0 {
-            if let Some(event) = output(|p| cuEventCreate(p, 2))
+            if let Some(event) = output(|p| unsafe { cuEventCreate(p, 2) })
                 .filter(|&e| e != 0)
                 .map(Event)
             {
-                if cuEventRecord(event.0, stream) == 0 {
+                if (unsafe { cuEventRecord(event.0, stream) }) == 0 {
                     self.session.events.lock().unwrap().insert(stream, event);
                 }
             }
@@ -250,11 +247,8 @@ impl Runtime {
         self.drain();
         self.session = Session::default();
     }
-    #[forbid(unsafe_code)]
     fn ingest(&mut self, sources: Sources, origin: Origin) -> Option<()> {
-        if sources.is_empty() {
-            return Some(());
-        }
+        return_if!(sources.is_empty(), Some(()));
         let names = sources.values().flat_map(|s| ptx::entries(s));
         let mut kernels: HashSet<_> = names.map(str::to_owned).collect();
         let probes = &self.pipeline.probes;
@@ -297,11 +291,8 @@ impl Runtime {
         }
         Some(())
     }
-    #[forbid(unsafe_code)]
     fn bootstrap(&mut self, mut images: Images) {
-        if self.session.loaded {
-            return;
-        }
+        return_if!(self.session.loaded);
         device::ensure_context();
         let mut loaded = true;
         let mut ingested = false;
@@ -356,7 +347,6 @@ impl Runtime {
             s.registered.insert(addr, f);
         }
     }
-    #[forbid(unsafe_code)]
     pub fn host(&self, addr: usize, symbol: Option<&CStr>) -> Option<usize> {
         let s = &self.session;
         s.registered.get(&addr).copied().or_else(|| {
@@ -388,16 +378,16 @@ impl Runtime {
         if let Some((_, target)) = s.driver_functions.get(&func) {
             return *target;
         }
-        if !s.loaded {
-            return None;
-        }
+        return_if!(!s.loaded, None);
         let (get, arg) = match (func, kern) {
             (0, 0) => return None,
             (0, k) => (self.hooks.kernel_name?, k),
             (f, _) => (self.hooks.function_name?, f),
         };
-        let name = output(|p| get(p, arg)).filter(|p| !p.is_null())?;
-        s.functions.get(CStr::from_ptr(name).to_bytes()).copied()
+        let name = output(|p| unsafe { get(p, arg) }).filter(|p| !p.is_null())?;
+        s.functions
+            .get(unsafe { CStr::from_ptr(name) }.to_bytes())
+            .copied()
     }
     pub fn retry_bootstrap() {
         if read(|r| Some(!r.session.loaded)) == Some(true) {
@@ -427,10 +417,8 @@ extern "C" fn unavailable(_: Addr, _: Str, _: *mut Addr) -> i32 {
     -19
 }
 unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-    if arg.is_null() || out.is_null() {
-        return -22;
-    }
-    let Ok(input) = CStr::from_ptr(arg).to_str() else {
+    return_if!(arg.is_null() || out.is_null(), -22);
+    let Ok(input) = unsafe { CStr::from_ptr(arg) }.to_str() else {
         return -22;
     };
     let names: Vec<_> = input
@@ -439,25 +427,19 @@ unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
         .map(str::to_owned)
         .collect();
     // Ops transfers one pointer-sized owner to the event's free callback.
-    *out = Box::into_raw(Box::new(names)).cast();
+    unsafe { *out = Box::into_raw(Box::new(names)).cast() };
     0
 }
 unsafe extern "C" fn free_event(event: Addr) {
     if !event.is_null() {
-        drop(Box::from_raw(event.cast::<Vec<String>>()));
+        drop(unsafe { Box::from_raw(event.cast::<Vec<String>>()) });
     }
 }
 unsafe extern "C" fn detach(obj: Addr, id: i32) -> i32 {
-    let Some(_guard) = Guard::enter() else {
-        return -16;
-    };
-    let mut backend = (*obj.cast::<Backend>()).write().unwrap();
-    let Some(r) = backend.as_mut() else {
-        return -19;
-    };
-    if r.pipeline.probes.remove(&id).is_none() {
-        return -2;
-    }
+    let _guard = some_or_return!(Guard::enter(), -16);
+    let mut backend = unsafe { (*obj.cast::<Backend>()).write() }.unwrap();
+    let r = some_or_return!(backend.as_mut(), -19);
+    return_if!(r.pipeline.probes.remove(&id).is_none(), -2);
     if r.pipeline.probes.is_empty() {
         publish_probes(obj, false);
         r.clear()
@@ -465,7 +447,7 @@ unsafe extern "C" fn detach(obj: Addr, id: i32) -> i32 {
     0
 }
 unsafe extern "C" fn destroy(obj: Addr) {
-    let owner = Arc::from_raw(obj.cast::<Backend>());
+    let owner = unsafe { Arc::from_raw(obj.cast::<Backend>()) };
     {
         let mut current = ACTIVE.lock().unwrap();
         if current.as_ptr() == obj.cast() {
@@ -513,30 +495,25 @@ pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
     {
         return -22;
     }
-    let kernels = event.cast::<Vec<String>>().as_ref();
+    let kernels = unsafe { event.cast::<Vec<String>>().as_ref() };
     let (Some(ctx), Some(out), Some(kernels)) = (ctx, out, kernels) else {
         return -22;
     };
-    let Some(_guard) = Guard::enter() else {
-        return -16;
-    };
-    let owner = &*obj.cast::<Backend>();
+    let _guard = some_or_return!(Guard::enter(), -16);
+    let owner = unsafe { &*obj.cast::<Backend>() };
     let backend = owner.read().unwrap();
-    let Some(r) = backend.as_ref() else {
-        return -19;
-    };
+    let r = some_or_return!(backend.as_ref(), -19);
     let kernel = kernels.first().map_or("", String::as_str);
-    let Some(pass) = r.pipeline.passes.iter().position(|p| p.matches(ty, kernel)) else {
-        return -1;
-    };
+    let pass = some_or_return!(
+        r.pipeline.passes.iter().position(|p| p.matches(ty, kernel)),
+        -1
+    );
     drop(backend);
-    let maps = maps::descriptors();
+    let maps = unsafe { maps::descriptors() };
     let images = Images::scan();
     let mut backend = owner.write().unwrap();
-    let Some(r) = backend.as_mut() else {
-        return -19;
-    };
-    let words = std::slice::from_raw_parts(code.cast::<[u8; 8]>(), n)
+    let r = some_or_return!(backend.as_mut(), -19);
+    let words = unsafe { std::slice::from_raw_parts(code.cast::<[u8; 8]>(), n) }
         .iter()
         .copied()
         .map(u64::from_ne_bytes)
@@ -550,7 +527,7 @@ pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
         &mut r.pipeline.probes,
         id,
         passes::Probe {
-            program: CStr::from_ptr(program).to_owned(),
+            program: unsafe { CStr::from_ptr(program) }.to_owned(),
             kernels: kernels.clone(),
             words,
             pass,
@@ -594,9 +571,7 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
         stack: None,
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
-    if ops.register(ctx, &[8, 9], obj) != 0 {
-        return null_mut();
-    }
+    return_if!(unsafe { ops.register(ctx, &[8, 9], obj) } != 0, null_mut());
     let mut current = ACTIVE.lock().unwrap();
     HAS_PROBES.store(false, Ordering::Release);
     *current = Arc::downgrade(&runtime);
@@ -615,18 +590,14 @@ impl AttachContext {
 /// Provide a NUL-terminated `name` and an aligned, readable `dims` array
 /// of seven `i32` values for the duration of the call.
 pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
-    if name.is_null() {
-        return 1;
-    }
-    let Some(ctx) = AttachContext::new() else {
-        return 1;
-    };
-    if bpftime_cuda_factory(ctx.0).is_null()
-        || bpftime_attach_ctx_init_from_handlers(ctx.0, null_mut()) != 0
+    return_if!(name.is_null(), 1);
+    let ctx = some_or_return!(AttachContext::new(), 1);
+    if unsafe { bpftime_cuda_factory(ctx.0) }.is_null()
+        || (unsafe { bpftime_attach_ctx_init_from_handlers(ctx.0, null_mut()) }) != 0
     {
         return 1;
     }
-    let name = CStr::from_ptr(name);
+    let name = unsafe { CStr::from_ptr(name) };
     let ran = read(|r| {
         let probe = r
             .pipeline
@@ -643,8 +614,8 @@ pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
         let f = m.function(c"bpf_main")?;
         (0..n)
             .all(|_| {
-                cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) == 0
-                    && cuCtxSynchronize() == 0
+                (unsafe { cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) }) == 0
+                    && (unsafe { cuCtxSynchronize() }) == 0
             })
             .then_some(())
     });

@@ -20,7 +20,6 @@ pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
         _ => -EINVAL,
     }
 }
-#[forbid(unsafe_code)]
 pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     return_if!(fd < 0 || fd >= min, fd);
     let moved = fcntl(fd, if cloexec { DUP_CLOEXEC } else { 0 }, min.into());
@@ -77,24 +76,22 @@ fn outer(fd: i32) -> Option<MapAttr> {
 }
 pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
     let apply = |value: Option<Ptr>| match value {
-        Some(v) => bpftime_map_update_elem(fd, key.cast(), v.cast(), flags) as i32,
-        None => bpftime_map_delete_elem_with_origin(fd, key.cast(), true) as i32,
+        Some(v) => (unsafe { bpftime_map_update_elem(fd, key.cast(), v.cast(), flags) }) as i32,
+        None => (unsafe { bpftime_map_delete_elem_with_origin(fd, key.cast(), true) }) as i32,
     };
-    let Some(attr) = outer(fd) else {
-        return apply(value);
-    };
+    let attr = some_or_return!(outer(fd), apply(value));
     let mut new = 0;
     if let Some(value) = value {
         return_if!(attr.flags & 8 != 0, -1);
         return_if!(attr.ty == 12 && flags != 0, -EINVAL);
         return_if!(value.is_null(), -EFAULT);
-        let src = value.cast::<i32>().read_unaligned();
+        let src = unsafe { value.cast::<i32>().read_unaligned() };
         return_if!(!is_map(src), -EBADF);
-        new = with_fd(|to| maps_dup(src, to));
+        new = with_fd(|to| unsafe { maps_dup(src, to) });
         return_if!(new < 0, new);
     }
     let (old, rc) = with_lock(&INNER_LOCK, || {
-        let old = bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32;
+        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) } as i32;
         let replacement = value.map(|_| (&raw mut new).cast());
         (old, apply(replacement))
     });
@@ -151,12 +148,10 @@ fn referenced(fd: i32) -> bool {
     (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
-#[forbid(unsafe_code)]
 pub(super) fn close_handle(fd: i32) -> i32 {
     return_if!(pass_through(), native(host_close(fd)));
     close_local(fd)
 }
-#[forbid(unsafe_code)]
 pub(crate) fn close_local(fd: i32) -> i32 {
     #[cfg(all(
         feature = "bpftime_kernel_user_map",
@@ -205,7 +200,6 @@ fn reap(programs: bool) {
         }
     }
 }
-#[forbid(unsafe_code)]
 pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     if fd == to {
         let rc = fcntl(fd, 1, 0);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::{arch, entries, os, Entry, Site, OVERRIDE};
+use bpftime_runtime::{return_if, some_or_return};
 use core::cell::Cell;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
 
@@ -71,9 +71,7 @@ impl Slot {
 
     pub fn push(&self, frame: Frame) -> bool {
         let pending = self.pending.get();
-        let Some(slot) = self.stack.get(pending) else {
-            return false;
-        };
+        let slot = some_or_return!(self.stack.get(pending), false);
         slot.set(frame);
         self.pending.set(pending + 1);
         true
@@ -83,18 +81,14 @@ impl Slot {
         while let Some(pending) = self.pending.get().checked_sub(1) {
             self.pending.set(pending);
             let frame = self.stack.get(pending)?.get();
-            if frame.sp.wrapping_add(8) >= sp {
-                return Some(frame);
-            }
+            return_if!(frame.sp.wrapping_add(8) >= sp, Some(frame));
         }
         None
     }
 
     pub fn enter(&self, entry: &Entry) -> bool {
         let depth = self.depth.load(Relaxed) & !RESET;
-        let Some(frame) = self.frames.get(depth) else {
-            return false;
-        };
+        let frame = some_or_return!(self.frames.get(depth), false);
         frame.store(core::ptr::from_ref(entry).cast_mut(), Relaxed);
         self.update(entry, depth + 1, 1);
         true
@@ -170,9 +164,7 @@ impl Writer {
     pub fn try_lock() -> Option<Self> {
         for _ in 0..128 {
             let locked = WRITER.compare_exchange(false, true, Acquire, Relaxed);
-            if locked.is_ok() {
-                return Some(Self(()));
-            }
+            return_if!(locked.is_ok(), Some(Self(())));
             os::yield_now();
         }
         None
@@ -224,15 +216,11 @@ impl Entry {
 
     pub(super) fn quiesce(&self, yields: &mut usize) -> bool {
         for _ in 0..64 {
-            if self.readers() == 0 {
-                return true;
-            }
+            return_if!(self.readers() == 0, true);
             core::hint::spin_loop();
         }
         while self.readers() != 0 {
-            if *yields == 0 {
-                return false;
-            }
+            return_if!(*yields == 0, false);
             *yields -= 1;
             os::yield_now();
         }

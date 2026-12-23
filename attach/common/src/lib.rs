@@ -1,5 +1,31 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+// Short-circuit validation without evaluating the error path on success.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! return_if {
+    ($condition:expr) => {
+        $crate::return_if!($condition, ())
+    };
+    ($condition:expr, $value:expr $(,)?) => {
+        if $condition {
+            return $value;
+        }
+    };
+}
+
+// A failed lookup at the ABI edge must return the caller's sentinel.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! some_or_return {
+    ($value:expr, $miss:expr $(,)?) => {
+        match $value {
+            Some(v) => v,
+            None => return $miss,
+        }
+    };
+}
+
 mod tls;
 #[cfg(target_os = "linux")]
 #[macro_use]
@@ -58,7 +84,6 @@ fn maps_window_handles_short_reads_and_long_paths() {
 
 #[cfg(target_os = "linux")]
 mod proc_maps {
-    #![forbid(unsafe_code)]
     use super::maps::{decode, parse, Vma};
     use super::{linux::id, read_maps, LongPath, Path};
     use core::ffi::CStr;
@@ -85,9 +110,7 @@ mod proc_maps {
             let (v, bytes, used) = match pending.take() {
                 Some((v, n)) => (v, chunk, n),
                 None => {
-                    let Some((v, path)) = parse(chunk) else {
-                        return false;
-                    };
+                    let (v, path) = some_or_return!(parse(chunk), false);
                     let start = chunk.len() - path.len();
                     (v, &mut chunk[start..], 0)
                 }
@@ -108,9 +131,10 @@ mod proc_maps {
             if let Some(dst) = buf.get_mut(used..end) {
                 dst.copy_from_slice(bytes);
             }
-            if complete {
-                return buf.get_mut(..end).is_some_and(|path| visit(&v, path));
-            }
+            return_if!(
+                complete,
+                buf.get_mut(..end).is_some_and(|path| visit(&v, path))
+            );
             pending = Some((v, end));
             false
         })
@@ -157,12 +181,11 @@ mod proc_maps {
         let wanted = id(target);
         let mut result = None;
         scan(None, |v, path| {
-            let Some(delta) = (off as u64).checked_sub(v.offset) else {
-                return false;
-            };
-            if v.perms[2] != b'x' || delta >= v.hi.saturating_sub(v.lo) {
-                return false;
-            }
+            let delta = some_or_return!((off as u64).checked_sub(v.offset), false);
+            return_if!(
+                v.perms[2] != b'x' || delta >= v.hi.saturating_sub(v.lo),
+                false
+            );
             if let Some(p) = decode(path) {
                 if p == target || wanted.is_some_and(|i| i == v.id || Some(i) == id(p)) {
                     result = Some((v.lo + delta) as usize);
@@ -181,9 +204,7 @@ mod proc_maps {
 
     pub fn image(name: &CStr, mut visit: impl FnMut(&CStr, usize) -> bool) {
         scan(None, |v, bytes| {
-            if v.offset != 0 || v.perms[0] != b'r' {
-                return false;
-            }
+            return_if!(v.offset != 0 || v.perms[0] != b'r', false);
             decode(bytes).is_some_and(|path| {
                 (name.is_empty() || matches(path, name)) && visit(path, v.lo as usize)
             })

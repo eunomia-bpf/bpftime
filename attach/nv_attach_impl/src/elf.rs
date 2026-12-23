@@ -1,6 +1,7 @@
 //! Read section tables on demand. Debug sections and embedded device images
 //! can dwarf the host symbol table, so never read the entire executable.
 use bpftime_attach_common::elf as host;
+use bpftime_runtime::{return_if, some_or_return};
 use host::word;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
@@ -14,7 +15,6 @@ struct Symbol {
 }
 type Block = Option<Vec<u8>>;
 
-#[forbid(unsafe_code)]
 fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
     let n = symbols.partition_point(|s| s.start <= addr);
     // Skip interior labels, but never extend a zero-sized symbol to the next one.
@@ -26,7 +26,6 @@ fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
         .map(|s| s.name.as_c_str())
 }
 
-#[forbid(unsafe_code)]
 fn open(
     mut file: impl Read + Seek,
 ) -> Option<host::Sections<Vec<u8>, impl FnMut(usize, usize) -> Block>> {
@@ -43,7 +42,6 @@ fn open(
     })
 }
 
-#[forbid(unsafe_code)]
 fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     // NOTYPE, OBJECT (CUDA globals), FUNC. Ignore ARM mapping symbols.
     (s.value != 0 && s.kind <= 2 && !matches!(s.name.first()?, 0 | b'$')).then_some(())?;
@@ -56,17 +54,15 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     })
 }
 
-#[forbid(unsafe_code)]
 fn fatbin_size(mut data: &[u8]) -> usize {
     let mut total = 0;
     while data.len() >= 16 && word(data, 0, 4) == 0xba55ed50 {
         let header = word(data, 6, 2);
-        let Some(len) = header.checked_add(word(data, 8, 8)) else {
-            return 0;
-        };
-        if header < 16 || len > data.len() || len > MAX_FATBIN - total {
-            return 0;
-        }
+        let len = some_or_return!(header.checked_add(word(data, 8, 8)), 0);
+        return_if!(
+            header < 16 || len > data.len() || len > MAX_FATBIN - total,
+            0
+        );
         total += len;
         data = &data[len..];
     }
@@ -74,7 +70,6 @@ fn fatbin_size(mut data: &[u8]) -> usize {
 }
 
 pub const MAX_FATBIN: usize = 512 << 20;
-#[forbid(unsafe_code)]
 pub fn fatbin(bytes: &[u8]) -> &[u8] {
     &bytes[..fatbin_size(bytes)]
 }
@@ -84,6 +79,7 @@ pub struct Images {
     pub bins: Vec<Vec<u8>>,
     symbols: Vec<Symbol>,
 }
+#[allow(unsafe_code)]
 impl Images {
     pub fn scan() -> Self {
         let mut images = Self::default();
@@ -106,16 +102,13 @@ impl Images {
         };
         (!name.is_empty()).then(|| name.to_owned())
     }
-    #[forbid(unsafe_code)]
     pub fn resolve<'a>(
         &'a self,
         addr: usize,
         symbol: Option<&'a CStr>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let name = symbol.or_else(|| lookup(&self.symbols, addr))?.to_bytes();
-        let Some(stub) = name.strip_prefix(b"__device_stub__") else {
-            return Some(name.into());
-        };
+        let stub = some_or_return!(name.strip_prefix(b"__device_stub__"), Some(name.into()));
         Some(if stub.is_empty() || stub.starts_with(b"_") {
             stub.into()
         } else {
@@ -125,23 +118,20 @@ impl Images {
 }
 // Copy the live images before the loader releases their mappings. Never run
 // transformation passes or call the driver under the loader lock.
+#[allow(unsafe_code)]
 unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
-    let images = &mut *data.cast::<Images>();
-    let path = if m.name.is_null() || *m.name == 0 {
+    let images = unsafe { &mut *data.cast::<Images>() };
+    let path = if m.name.is_null() || unsafe { *m.name } == 0 {
         c"/proc/self/exe"
     } else {
-        CStr::from_ptr(m.name)
+        unsafe { CStr::from_ptr(m.name) }
     };
     let path = OsStr::from_bytes(path.to_bytes());
-    let Some(mut elf) = File::open(path).ok().and_then(open) else {
-        return 0;
-    };
+    let mut elf = some_or_return!(File::open(path).ok().and_then(open), 0);
     elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
-    if m.count == 0 {
-        return 0;
-    }
+    return_if!(m.count == 0, 0);
     // Inspect only readable PT_LOAD extents, including wrapper targets.
-    let headers = std::slice::from_raw_parts(m.headers, m.count as usize);
+    let headers = unsafe { std::slice::from_raw_parts(m.headers, m.count as usize) };
     // Borrow only the readable part of this image until the callback returns.
     let mapped = |addr: usize, size: usize| {
         (addr != 0 && size <= isize::MAX as usize).then_some(())?;
@@ -158,7 +148,7 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
             .and_then(|n| {
                 let len = n.min(size);
                 addr.checked_add(len)?;
-                Some(std::slice::from_raw_parts(addr as *const u8, len))
+                Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
             })
     };
     let mut send = |bytes: &[u8]| {
@@ -168,18 +158,14 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
         }
     };
     elf.named(|name, offset, len| {
-        if offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment") {
-            return;
-        }
+        return_if!(offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment"));
         let Some(addr) = m.bias.checked_add(offset) else {
             return;
         };
         let Some(bytes) = mapped(addr, len).filter(|b| b.len() == len) else {
             return;
         };
-        if name == c".nv_fatbin" {
-            return send(bytes);
-        }
+        return_if!(name == c".nv_fatbin", send(bytes));
         for w in bytes.windows(24).step_by(8) {
             if word(w, 0, 4) == 0x466243b1 {
                 if let Some(bin) = mapped(word(w, 8, 8), MAX_FATBIN) {

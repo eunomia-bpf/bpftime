@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 // A sweep owns this cursor and both buffers until the last invocation returns.
 // The 8 MiB limit is local policy. Reserve one extra byte for formatting.
 pub const CAP: usize = 8 << 20;
@@ -22,23 +23,23 @@ use crate::{
 pub(crate) const EOVERFLOW: i64 = 75;
 
 unsafe fn active_seq(seq: u64) -> Result<*mut Seq, i64> {
-    let p = tls().as_ref().ok_or(-sys::EOPNOTSUPP)?.iter;
+    let p = unsafe { tls().as_ref() }.ok_or(-sys::EOPNOTSUPP)?.iter;
     return_if!(p.is_null(), Err(-sys::EOPNOTSUPP));
     (seq == p as u64).then_some(p.cast()).ok_or(-EINVAL)
 }
 
 pub(crate) unsafe extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64) -> u64 {
-    let s = status!(active_seq(seq));
+    let s = status!(unsafe { active_seq(seq) });
     return_if!(len == 0, 0);
     return_if!(
-        len as usize > CAP.saturating_sub((*s).used),
+        len as usize > CAP.saturating_sub(unsafe { (*s).used }),
         -EOVERFLOW as u64
     );
     return_if!(!valid_buffer(data, len), -EINVAL as u64);
-    let dst = (*s).out.add((*s).used) as usize;
-    let rc = probe_copy(0, dst, data as usize, len as usize, false);
+    let dst = unsafe { (*s).out.add((*s).used) } as usize;
+    let rc = unsafe { probe_copy(0, dst, data as usize, len as usize, false) };
     return_if!(rc != 0, rc as u64);
-    (*s).used += len as usize;
+    unsafe { (*s).used += len as usize };
     0
 }
 
@@ -49,7 +50,7 @@ pub(crate) unsafe extern "C" fn seq_printf(
     data: u64,
     len: u64,
 ) -> i64 {
-    let s = status!(active_seq(seq));
+    let s = status!(unsafe { active_seq(seq) });
     return_if!(
         size == 0 || !valid_buffer(fmt, size) || len > 96 || !len.is_multiple_of(8),
         -EINVAL
@@ -58,7 +59,7 @@ pub(crate) unsafe extern "C" fn seq_printf(
     let mut args = [0u64; 12];
     let dst = args.as_mut_ptr() as usize;
     return_if!(
-        len != 0 && probe_copy(0, dst, data as usize, len as usize, false) != 0,
+        len != 0 && unsafe { probe_copy(0, dst, data as usize, len as usize, false) } != 0,
         -EFAULT
     );
     let mut short = [0u8; 1024];
@@ -70,27 +71,29 @@ pub(crate) unsafe extern "C" fn seq_printf(
         short.as_mut_ptr()
     };
     return_if!(text.is_null(), -sys::ENOMEM);
-    let remaining = CAP.saturating_sub((*s).used);
-    let n = if probe_copy(0, text as usize, fmt as usize, size, false) != 0 {
+    let remaining = CAP.saturating_sub(unsafe { (*s).used });
+    let n = if unsafe { probe_copy(0, text as usize, fmt as usize, size, false) } != 0 {
         -EFAULT
-    } else if *text.add(size - 1) != 0 {
+    } else if unsafe { *text.add(size - 1) } != 0 {
         -EINVAL
     } else {
-        format_output(
-            (*s).out.add((*s).used) as u64,
-            remaining as u64 + 1,
-            text as u64,
-            args.as_ptr() as u64,
-            len,
-            false,
-        )
+        unsafe {
+            format_output(
+                (*s).out.add((*s).used) as u64,
+                remaining as u64 + 1,
+                text as u64,
+                args.as_ptr() as u64,
+                len,
+                false,
+            )
+        }
     };
     if large {
-        sys::shm::munmap(text, size);
+        unsafe { sys::shm::munmap(text, size) };
     }
     return_if!(n < 0, n);
     return_if!(n as usize > remaining + 1, -EOVERFLOW);
-    (*s).used += (n as usize).saturating_sub(1);
+    unsafe { (*s).used += (n as usize).saturating_sub(1) };
     0
 }
 
@@ -103,20 +106,20 @@ pub(crate) unsafe extern "C" fn copy_from_user_task(
 ) -> i64 {
     let n = n as usize;
     let s = some_or_return!(
-        tls().as_ref().and_then(|t| t.iter.cast::<Seq>().as_ref()),
+        unsafe { tls().as_ref() }.and_then(|t| unsafe { t.iter.cast::<Seq>().as_ref() }),
         -sys::EOPNOTSUPP
     );
     return_if!(flags != 0 || task == 0 || task != s.task as usize, -EINVAL);
     return_if!(!valid_buffer(dst as u64, n as u64), -EINVAL);
-    let tid = (*s.task).pid as i32;
+    let tid = unsafe { (*s.task).pid } as i32;
     return_if!(tid <= 0 || tid != s.tid, -EINVAL);
     return_if!(n == 0, 0);
-    if probe_copy(tid, dst, src, n, false) != 0 {
+    if unsafe { probe_copy(tid, dst, src, n, false) } != 0 {
         // A failed read may also mean the destination is inaccessible.
         let zeros = [0u8; 512];
         for offset in (0..n).step_by(zeros.len()) {
             let len = (n - offset).min(zeros.len());
-            if probe_copy(0, dst + offset, zeros.as_ptr() as usize, len, true) != 0 {
+            if unsafe { probe_copy(0, dst + offset, zeros.as_ptr() as usize, len, true) } != 0 {
                 break;
             }
         }
@@ -126,18 +129,18 @@ pub(crate) unsafe extern "C" fn copy_from_user_task(
 }
 
 pub unsafe fn iter_release(p: *mut ProgState) {
-    destroy_program(p.cast())
+    unsafe { destroy_program(p.cast()) }
 }
 
 pub unsafe fn iter_exec(p: *mut ProgState, ctx: Ptr, seq: *mut Seq) -> i32 {
-    let p = some_or_return!(p.as_ref(), crate::INVALID);
+    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
     let t = tls();
     return_if!(t.is_null(), -sys::ENOSPC as i32);
-    let saved = ((*t).sample, (*t).iter);
+    let saved = (unsafe { (*t).sample }, unsafe { (*t).iter });
     // An iterator runs in the collector. Only copy_from_user_task reads the target.
-    (*t).sample = core::ptr::null();
-    (*t).iter = seq.cast();
-    let rc = rs_exec(p, ctx, 16, &mut 0, false, null_mut());
-    ((*t).sample, (*t).iter) = saved;
+    unsafe { (*t).sample = core::ptr::null() };
+    unsafe { (*t).iter = seq.cast() };
+    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
+    unsafe { ((*t).sample, (*t).iter) = saved };
     rc
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 // Linux and C++ ABI boundary. No Rust reference into a callback survives its invocation.
 pub use super::syscall_table::bpftime_trace_parse;
 use super::syscall_table::{Probe, DEFAULT};
@@ -8,7 +9,7 @@ use bpftime_attach_base::{enter, release};
 pub use bpftime_attach_common::linux::Hook;
 use bpftime_attach_common::linux::{self, OwnedFd};
 use bpftime_attach_common::syscall_entry;
-use bpftime_runtime::{bpftime_backend, bpftime_callback_state, Ops, Override, Run};
+use bpftime_runtime::{bpftime_backend, bpftime_callback_state, return_if, Ops, Override, Run};
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, mem::MaybeUninit, ptr::null_mut};
 
@@ -38,7 +39,7 @@ static CURRENT: AtomicPtr<Trace> = AtomicPtr::new(null_mut());
 pub static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(null_mut());
 
 unsafe fn bpftime_trace_set_global(trace: *mut Trace) {
-    ORIGINAL.store((*trace).orig.load(Acquire), Release);
+    ORIGINAL.store(unsafe { (*trace).orig.load(Acquire) }, Release);
     CURRENT.store(trace, Release);
 }
 
@@ -47,9 +48,9 @@ static mut INSTANCE: MaybeUninit<Trace> = MaybeUninit::uninit();
 /// Serialize initialization and teardown of the process-wide trace.
 pub unsafe fn bpftime_trace_start() {
     let trace = (&raw mut INSTANCE).cast::<Trace>();
-    (*trace).orig.store(ORIGINAL.load(SeqCst), SeqCst);
-    bpftime_trace_set_global(trace);
-    (*trace).lifecycle(EXEC_EVENT);
+    unsafe { (*trace).orig.store(ORIGINAL.load(SeqCst), SeqCst) };
+    unsafe { bpftime_trace_set_global(trace) };
+    unsafe { (*trace).lifecycle(EXEC_EVENT) };
 }
 
 // A preload has one context. Its link pointers live until successful detach.
@@ -59,23 +60,25 @@ pub unsafe fn bpftime_trace_start() {
 pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
     type Link = (Run, Addr);
     unsafe extern "C" fn run(p: Addr, i: usize, mem: Addr, len: usize) {
-        let (f, data) = p.cast::<Link>().add(i).read();
-        f(data, mem, len, &mut 0);
+        let (f, data) = unsafe { p.cast::<Link>().add(i).read() };
+        unsafe { f(data, mem, len, &mut 0) };
     }
     unsafe extern "C" fn store(p: Addr, i: usize, src: Addr) {
         if !src.is_null() {
-            p.cast::<Link>().add(i).write(src.cast::<Link>().read());
+            unsafe { p.cast::<Link>().add(i).write(src.cast::<Link>().read()) };
         }
     }
     static mut LINKS: MaybeUninit<[Link; CAPACITY]> = MaybeUninit::uninit();
     let t = (&raw mut INSTANCE).cast::<Trace>();
-    t.write(Trace {
-        callbacks: (&raw mut LINKS).cast(),
-        orig: AtomicPtr::new(null_mut()),
-        store,
-        run,
-        slots: core::mem::zeroed(),
-    });
+    unsafe {
+        t.write(Trace {
+            callbacks: (&raw mut LINKS).cast(),
+            orig: AtomicPtr::new(null_mut()),
+            store,
+            run,
+            slots: core::mem::zeroed(),
+        })
+    };
     let ops = Ops {
         attach: Some(bpftime_trace_arm),
         detach: Some(bpftime_trace_detach),
@@ -88,21 +91,24 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
         stack: None,
     };
     // A linked device factory can already own kprobe and kretprobe.
-    let free = bpftime_backend(ctx, 8).is_null();
-    ops.register(ctx, if free { &[2, 8, 9] } else { &[2] }, t.cast())
+    let free = unsafe { bpftime_backend(ctx, 8) }.is_null();
+    unsafe { ops.register(ctx, if free { &[2, 8, 9] } else { &[2] }, t.cast()) }
 }
 
 // The private event is an opaque word, never dereferenced as a pointer.
 unsafe extern "C" fn bpftime_trace_event(_: Addr, s: Str, out: *mut Addr) -> i32 {
     let mut p = DEFAULT;
-    let rc = bpftime_trace_parse(CStr::from_ptr(s).to_str().unwrap_or(""), Some(&mut p));
-    out.write(core::ptr::without_provenance_mut(p.word()));
+    let rc = bpftime_trace_parse(
+        unsafe { CStr::from_ptr(s) }.to_str().unwrap_or(""),
+        Some(&mut p),
+    );
+    unsafe { out.write(core::ptr::without_provenance_mut(p.word())) };
     rc
 }
 unsafe extern "C" fn bpftime_trace_arm(t: Addr, f: Run, p: Addr, e: Addr, k: i32) -> i32 {
     let probe = Probe::from_word(e.addr());
     let mut link = (f, p);
-    bpftime_trace_attach(&*t.cast(), k, Some(&probe), (&raw mut link).cast())
+    unsafe { bpftime_trace_attach(&*t.cast(), k, Some(&probe), (&raw mut link).cast()) }
 }
 
 extern "C" {
@@ -119,7 +125,6 @@ pub fn tracefs_available() -> bool {
     OwnedFd::open(c"/sys/kernel/tracing/events/syscalls", O_DIRECTORY).is_some()
 }
 
-#[forbid(unsafe_code)]
 pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     if !real {
         // lookup() always builds the canonical /sys/kernel/tracing path.
@@ -146,13 +151,11 @@ pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
 impl Dispatch {
     pub fn with_override(&self, run: impl FnOnce()) -> Option<i64> {
         unsafe extern "C" fn set(out: Addr, _: u64, value: u64) {
-            out.cast::<Option<i64>>().write(Some(value as i64));
+            unsafe { out.cast::<Option<i64>>().write(Some(value as i64)) };
         }
         let mut value = None;
         let state = bpftime_callback_state();
-        if state.is_null() {
-            return None;
-        }
+        return_if!(state.is_null(), None);
         let slot = unsafe { &*(&raw mut (*state).override_cb).cast::<Cell<Override>>() };
         let old = slot.replace(Override {
             set: Some(set),
@@ -178,15 +181,15 @@ impl Trace {
 /// The link must match the trace store callback and outlive its registration.
 pub unsafe fn bpftime_trace_attach(t: &Trace, kind: i32, data: Option<&Probe>, cb: Addr) -> i32 {
     t.slots
-        .attach(kind, data, |i| (t.store)(t.callbacks, i, cb))
+        .attach(kind, data, |i| unsafe { (t.store)(t.callbacks, i, cb) })
 }
 
 /// # Safety
 /// The backend must reference the live trace that issued this link.
 pub unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
-    let t = &*t.cast::<Trace>();
+    let t = unsafe { &*t.cast::<Trace>() };
     t.slots
-        .detach(id, |i| (t.store)(t.callbacks, i, null_mut()))
+        .detach(id, |i| unsafe { (t.store)(t.callbacks, i, null_mut()) })
 }
 
 pub fn bpftime_trace_dispatch(t: &Trace, call: &[i64; 10]) -> i64 {

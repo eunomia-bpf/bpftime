@@ -31,11 +31,10 @@ extern "C" {
 }
 
 // Copy the descriptor and any bytecode while the registry is quiescent.
+#[allow(unsafe_code)]
 fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Handler, Vec<u64>)> {
     let h = handler_fields(fd, kind, |h| *h).ok_or_else(missing)?;
-    if h.kind != 3 {
-        return Ok((h, Vec::new()));
-    }
+    return_if!(h.kind != 3, Ok((h, Vec::new())));
     let code = h.data();
     let valid = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len);
     ensure!(valid && !code.is_null(), "invalid instruction span");
@@ -45,6 +44,7 @@ fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Han
     Ok((h, words))
 }
 
+#[allow(unsafe_code)]
 fn name(fd: i32) -> Result<String> {
     let label = unsafe {
         let p = bpftime_handler_name(fd);
@@ -55,6 +55,7 @@ fn name(fd: i32) -> Result<String> {
 }
 
 // None undoes an earlier publication in the same import.
+#[allow(unsafe_code)]
 fn publish(fd: i32, def: Option<&shm_json::Definition>) -> Result<()> {
     let rc = unsafe {
         let Some(d) = def else {
@@ -82,6 +83,7 @@ fn publish(fd: i32, def: Option<&shm_json::Definition>) -> Result<()> {
 }
 
 // File's destructor ignores delayed write errors. Check close before renaming.
+#[allow(unsafe_code)]
 fn write_and_close(mut file: std::fs::File, data: &[u8]) -> io::Result<()> {
     use std::{io::Write, os::fd::IntoRawFd};
     file.write_all(data)?;
@@ -93,6 +95,7 @@ fn write_and_close(mut file: std::fs::File, data: &[u8]) -> io::Result<()> {
 // Borrow the C string only for the duration of a synchronous operation.
 macro_rules! json_entry {
     ($entry:ident($($arg:ident),*) |$input:ident| $action:expr) => {
+        #[allow(unsafe_code)]
         #[cfg_attr(not(test), no_mangle)]
         /// # Safety
         /// Pass a C string. Quiesce the registry for import and keep handlers live for export.
@@ -100,12 +103,12 @@ macro_rules! json_entry {
             let result: Result<()> = if $input.is_null() {
                 Err("null input".into())
             } else {
-                let $input = OsStr::from_bytes(CStr::from_ptr($input).to_bytes());
+                let $input = OsStr::from_bytes(unsafe { CStr::from_ptr($input) }.to_bytes());
                 $action
             };
             let Err(e) = result else { return 0 };
             let code = e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
-            *errno() = code.unwrap_or(22);
+            unsafe { *errno() = code.unwrap_or(22) };
             -1
         }
     };
@@ -117,6 +120,7 @@ json_entry! { bpftime_import_shm_handler_from_json(fd) |json|
 }
 
 #[cfg(feature = "cli")]
+#[allow(unsafe_code)]
 mod executable {
     use super::*;
     use std::sync::atomic::Ordering;
@@ -217,6 +221,7 @@ mod executable {
 }
 
 #[cfg(feature = "verifier")]
+#[allow(unsafe_code)]
 fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Result<()> {
     let mut rows = Vec::new();
     for (&fd, d) in plan {
@@ -224,9 +229,7 @@ fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Res
             rows.push([fd as u32, a.ty as u32, a.key_size, a.value_size, a.max_ents]);
         }
     }
-    if rows.is_empty() {
-        return publish();
-    }
+    return_if!(rows.is_empty(), publish());
     let maps =
         bpftime_verifier::snapshot_maps(&rows).map_err(|_| io::Error::from_raw_os_error(12))?;
     publish()?;
@@ -236,6 +239,7 @@ fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Res
 
 #[cfg(feature = "verifier")]
 #[test]
+#[allow(unsafe_code)]
 fn array_transactions() -> Result<()> {
     use bpftime_verifier::{maps, MapDescriptor};
     use std::{env, fs, process};

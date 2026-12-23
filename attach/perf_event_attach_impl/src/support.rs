@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Shared fixtures for the serial native perf and tail-call suites.
 extern crate std;
 use crate::*;

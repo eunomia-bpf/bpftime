@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
 use super::{
     helpers::{self, algorithms},
@@ -33,11 +34,11 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     return_if!(dst == 0 || !valid_buffer(dst, size), -EINVAL as u64);
     #[cfg(target_os = "linux")]
     if size == 8 && helpers::identity::own_namespace(_dev, _ino) {
-        let id = local_identity();
-        (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]);
+        let id = unsafe { local_identity() };
+        unsafe { (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]) };
         return 0;
     }
-    core::ptr::write_bytes(dst as Data, 0, size as usize);
+    unsafe { core::ptr::write_bytes(dst as Data, 0, size as usize) };
     #[cfg(target_os="macos")]
     return_if!(size==8,-sys::EOPNOTSUPP as u64);
     INVALID as u64
@@ -60,11 +61,13 @@ vm_helper!(get_smp_processor_id(_, _, _, _, _) => my_sched_getcpu().max(0) as u6
 unsafe fn prng_seed(state: &u64) -> u64 {
     // Mix clock, hardware counter, TLS and stack addresses.
     #[cfg(target_arch = "x86_64")]
-    let hw = core::arch::x86_64::_rdtsc();
+    let hw = unsafe { core::arch::x86_64::_rdtsc() };
     #[cfg(target_arch = "aarch64")]
     let hw: u64;
     #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("mrs {}, cntvct_el0", out(reg) hw);
+    unsafe {
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) hw)
+    };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
     algorithms::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
@@ -76,7 +79,7 @@ unsafe extern "C" fn csum_diff(from: Key, from_size: i32, to: Key, to_size: i32,
     return_if!((from_size | to_size) & 3 != 0, -sys::EINVAL);
     let words = |p: Key, size: i32| {
         let n = if p.is_null() { 0 } else { size.max(0) / 2 } as usize;
-        (0..n).map(move |i| p.cast::<u16>().add(i).read_unaligned())
+        (0..n).map(move |i| unsafe { p.cast::<u16>().add(i).read_unaligned() })
     };
     algorithms::checksum(
         seed,
@@ -85,29 +88,31 @@ unsafe extern "C" fn csum_diff(from: Key, from_size: i32, to: Key, to_size: i32,
 }
 pub(crate) unsafe extern "C" fn strncmp(a: Key, size: u64, b: Key) -> i64 {
     return_if!(a.is_null() || b.is_null(), -sys::EINVAL);
-    algorithms::strncmp(size as usize, |i| (*a.add(i), *b.add(i)))
+    algorithms::strncmp(size as usize, |i| {
+        (unsafe { *a.add(i) }, unsafe { *b.add(i) })
+    })
 }
 // One snapshot per outer event, shared by nested tail calls. The backing
 // bytes live only for this call instead of reserving 512 bytes in every slot.
 pub(crate) unsafe fn with_window<T>(run: impl FnOnce() -> T) -> T {
     let t = tls();
     return_if!(t.is_null(), run());
-    let mut window: ProbeWindow = core::mem::zeroed();
-    let saved = (&raw mut (*t).window).replace(&raw mut window);
+    let mut window: ProbeWindow = unsafe { core::mem::zeroed() };
+    let saved = unsafe { (&raw mut (*t).window).replace(&raw mut window) };
     let result = run();
-    (*t).window = saved;
+    unsafe { (*t).window = saved };
     result
 }
 #[cfg(target_os = "linux")]
 #[inline(never)]
 unsafe fn probe_window(w: &mut ProbeWindow, dst: usize, src: usize, size: usize) -> i64 {
-    let c = &*config_ptr();
+    let c = unsafe { &*config_ptr() };
     let bytes = c.probe_read_window_bytes.min(512);
     let pre = c.probe_read_lookbehind_bytes.min(bytes);
-    let direct = || probe_copy(0, dst, src, size, false);
+    let direct = || unsafe { probe_copy(0, dst, src, size, false) };
     return_if!(bytes == 0, direct());
     if let Some(hit) = w.hit(src, size) {
-        copy_nonoverlapping(hit.as_ptr(), dst as Data, size);
+        unsafe { copy_nonoverlapping(hit.as_ptr(), dst as Data, size) };
         return 0;
     }
     w.refill(bytes as usize, pre as usize, src, size, |buf, behind| {
@@ -117,9 +122,9 @@ unsafe fn probe_window(w: &mut ProbeWindow, dst: usize, src: usize, size: usize)
         let end = behind + size;
         let local = [[base, behind], [dst, size], [base + end, buf.len() - end]];
         let remote = [src - behind, buf.len()];
-        let got = transfer(local_pid(), &local, remote, false);
+        let got = unsafe { transfer(local_pid(), &local, remote, false) };
         if got >= end {
-            copy_nonoverlapping(dst as Key, buf.as_mut_ptr().add(behind), size);
+            unsafe { copy_nonoverlapping(dst as Key, buf.as_mut_ptr().add(behind), size) };
         }
         got
     })
@@ -127,9 +132,10 @@ unsafe fn probe_window(w: &mut ProbeWindow, dst: usize, src: usize, size: usize)
 }
 
 unsafe fn probe_string(dst: usize, size: usize, src: usize, exact: bool, checked: bool) -> i64 {
-    if dst < 4096 || !valid_buffer(dst as u64, size as u64) || synthetic(dst) {
-        return -EFAULT;
-    }
+    return_if!(
+        dst < 4096 || !valid_buffer(dst as u64, size as u64) || synthetic(dst),
+        -EFAULT
+    );
     // Check for NUL before crossing even the shortest synthetic window.
     let stub = synthetic(src);
     let page = if stub { algorithms::STUB_SIZE } else { 4096 };
@@ -140,18 +146,21 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, exact: bool, checked
         |addr, buf| {
             let to = buf.as_mut_ptr() as usize;
             if stub {
-                synthetic_read(to, buf.len(), addr, false) == 0
+                (unsafe { synthetic_read(to, buf.len(), addr, false) }) == 0
             } else if exact {
-                probe_copy(0, to, addr, buf.len(), false) == 0
+                (unsafe { probe_copy(0, to, addr, buf.len(), false) }) == 0
             } else {
-                probe(to, buf.len(), addr) == 0
+                (unsafe { probe(to, buf.len(), addr) }) == 0
             }
         },
         |i, buf| {
             let src = buf.as_ptr() as usize;
-            return_if!(checked, probe_copy(0, dst + i, src, buf.len(), true) == 0);
+            return_if!(
+                checked,
+                unsafe { probe_copy(0, dst + i, src, buf.len(), true) } == 0
+            );
             // Unchecked builds still read remote samples through the kernel.
-            copy_nonoverlapping(buf.as_ptr(), (dst + i) as Data, buf.len());
+            unsafe { copy_nonoverlapping(buf.as_ptr(), (dst + i) as Data, buf.len()) };
             true
         },
     )
@@ -191,29 +200,29 @@ pub(super) unsafe fn format_output(
         let mut end = 0;
         let bytes = (0..limit).map(|i| {
             end = i + 1;
-            *((fmt + i) as Key)
+            unsafe { *((fmt + i) as Key) }
         });
-        let args =
-            (0..len / 8).map(|i| (data as Key).cast::<u64>().add(i as usize).read_unaligned());
+        let args = (0..len / 8)
+            .map(|i| unsafe { (data as Key).cast::<u64>().add(i as usize).read_unaligned() });
         let string = |arg: u64, buf: &mut [u8]| {
             let p = buf.as_mut_ptr() as usize;
             let n = if trace {
-                probe_string(p, buf.len(), arg as usize, true, false)
+                unsafe { probe_string(p, buf.len(), arg as usize, true, false) }
             } else {
-                bpf_probe_read_str(p, buf.len(), arg, 0, 0)
+                unsafe { bpf_probe_read_str(p, buf.len(), arg, 0, 0) }
             };
             alias |= n > 0 && overlaps(arg, n as u64);
             (n - 1).max(0) as usize
         };
         status!(helpers::render(bytes, args, trace, string, |b, n| {
             if used < available {
-                out.add(used).write_bytes(b, n.min(available - used));
+                unsafe { out.add(used).write_bytes(b, n.min(available - used)) };
             }
             used = used.saturating_add(n);
         }));
         if trace {
             return_if!(used > logger::MAX, -sys::ENOSPC);
-            log_emit(-1, buf.get(..used).unwrap_or_default());
+            unsafe { log_emit(-1, buf.get(..used).unwrap_or_default()) };
             return used as i64;
         }
         let n = used.min(cap);
@@ -225,21 +234,21 @@ pub(super) unsafe fn format_output(
             continue;
         }
         if n != 0 && out != dst {
-            copy_nonoverlapping(out, dst, n);
+            unsafe { copy_nonoverlapping(out, dst, n) };
         }
         if size != 0 {
-            dst.add(n).write(0);
+            unsafe { dst.add(n).write(0) };
         }
         return used as i64 + 1;
     }
 }
 vm_helper!(pub trace_printk(fmt, size, a, b, c) =>
-    trace_vprintk(fmt, size, [a, b, c].as_ptr() as u64, 24));
+    unsafe { trace_vprintk(fmt, size, [a, b, c].as_ptr() as u64, 24) });
 pub(crate) unsafe extern "C" fn trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    format_output(0, size, fmt, data, len, true) as u64
+    (unsafe { format_output(0, size, fmt, data, len, true) }) as u64
 }
 vm_helper!(pub(crate) snprintf(dst, size, fmt, data, len) =>
-    format_output(dst, size, fmt, data, len, false) as u64);
+    (unsafe { format_output(dst, size, fmt, data, len, false) }) as u64);
 #[cfg(target_os = "linux")]
 use super::iter::{copy_from_user_task, seq_printf, seq_write};
 use algorithms::EFAULT;
@@ -253,19 +262,19 @@ vm_helper!(seq_write(_, _, _, _, _) => -sys::EOPNOTSUPP as u64);
 pub(crate) unsafe extern "C" fn get_prandom_u32() -> u64 {
     let t = tls();
     return_if!(t.is_null(), 0);
-    let state = &mut (*t).random;
+    let state = unsafe { &mut (*t).random };
     if *state == 0 {
-        *state = prng_seed(state);
+        *state = unsafe { prng_seed(state) };
     }
     let value;
     (*state, value) = algorithms::prandom(*state);
     value as u64
 }
-vm_helper!(ktime_get_ns(_, _, _, _, _) => sample_clock(sample(), monotonic));
+vm_helper!(ktime_get_ns(_, _, _, _, _) => sample_clock(unsafe { sample() }, monotonic));
 // MONOTONIC_COARSE on Linux, MONOTONIC on Darwin.
-vm_helper!(ktime_get_coarse_ns(_, _, _, _, _) => sample_clock(sample(), || clock(6)));
+vm_helper!(ktime_get_coarse_ns(_, _, _, _, _) => sample_clock(unsafe { sample() }, || clock(6)));
 pub(crate) unsafe fn sample() -> Option<&'static PerfSample> {
-    tls().as_ref()?.sample.as_ref()
+    unsafe { tls().as_ref()?.sample.as_ref() }
 }
 fn sample_clock(sample: Option<&PerfSample>, clock: impl FnOnce() -> u64) -> u64 {
     sample
@@ -278,29 +287,30 @@ pub(crate) unsafe fn local_identity() -> u64 {
     let pid = (local_pid() as u64) << 32;
     let t = tls();
     return_if!(t.is_null(), pid | sys::helpers::tid() as u64);
-    return_if!((*t).caller != 0, pid | (*t).caller as u64);
-    if (*t).tid == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
-        (*t).tid = sys::helpers::tid();
+    let caller = unsafe { (*t).caller };
+    return_if!(caller != 0, pid | caller as u64);
+    if unsafe { (*t).tid } == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
+        unsafe { (*t).tid = sys::helpers::tid() };
     }
-    pid | (*t).tid as u64
+    pid | unsafe { (*t).tid } as u64
 }
-vm_helper!(pub(crate) get_current_pid_tgid(_,_,_,_,_) => identity());
+vm_helper!(pub(crate) get_current_pid_tgid(_,_,_,_,_) => unsafe { identity() });
 pub unsafe fn identity() -> u64 {
-    if let Some(s) = sample().filter(|s| s.pid > 0) {
+    if let Some(s) = unsafe { sample() }.filter(|s| s.pid > 0) {
         return ((s.pid as u64) << 32) | s.tid as u32 as u64;
     }
-    let id = local_identity();
+    let id = unsafe { local_identity() };
     #[cfg(target_os = "linux")]
     {
         let t = tls();
-        return_if!(t.is_null() || (*t).caller != 0, id);
-        if (*t).host_tid == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
-            let root = &raw const (*agent_config()).host_procfs;
-            let id = helpers::identity::translate(&*root.cast::<[u8; 1024]>(), id);
+        return_if!(t.is_null() || unsafe { (*t).caller } != 0, id);
+        if unsafe { (*t).host_tid } == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
+            let root = unsafe { &raw const (*agent_config()).host_procfs };
+            let id = helpers::identity::translate(unsafe { &*root.cast::<[u8; 1024]>() }, id);
             return_if!(!PROCESS.fork_ready.load(Ordering::Relaxed), id);
-            (*t).host_tid = id as u32;
+            unsafe { (*t).host_tid = id as u32 };
         }
-        (u64::from(PROCESS.host_pid.load(Acquire)) << 32) | u64::from((*t).host_tid)
+        (u64::from(PROCESS.host_pid.load(Acquire)) << 32) | u64::from(unsafe { (*t).host_tid })
     }
     #[cfg(target_os = "macos")]
     id
@@ -314,7 +324,7 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
     return_if!(dst.is_null(), -EFAULT);
     return_if!(!valid_buffer(dst as u64, size as u64), -EFAULT);
     return_if!(size == 0, -EINVAL);
-    let mut name = sample().map_or(null_mut(), |s| s.comm.cast_mut());
+    let mut name = unsafe { sample() }.map_or(null_mut(), |s| s.comm.cast_mut());
     if name.is_null() {
         name = PROCESS.comm.load(Acquire);
     }
@@ -335,10 +345,15 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
             } else {
                 // The CAS reserves this fixed buffer until the release store.
                 let nr = if sys::helpers::X86 { 267 } else { 78 }; // readlinkat
-                let n = sys::helpers::at(nr, c"/proc/self/exe", path as usize, 4096) as usize;
+                let n = (unsafe { sys::helpers::at(nr, c"/proc/self/exe", path as usize, 4096) })
+                    as usize;
                 if n < 4096 {
-                    path.add(n).write(0);
-                    name = path.add(algorithms::basename((0..n).map(|i| *path.add(i) as u8)));
+                    unsafe { path.add(n).write(0) };
+                    name = unsafe {
+                        path.add(algorithms::basename(
+                            (0..n).map(|i| *path.cast::<u8>().add(i)),
+                        ))
+                    };
                 }
                 cache.store(name, Release);
             }
@@ -356,15 +371,17 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
         }
     }
     if name.is_null() {
-        dst.write_bytes(0, size);
+        unsafe { dst.write_bytes(0, size) };
         return -sys::ENOENT;
     }
-    let n = (0..size - 1).take_while(|&i| *name.add(i) != 0).count();
-    copy(name, dst, n);
-    dst.add(n).write_bytes(0, size - n);
+    let n = (0..size - 1)
+        .take_while(|&i| unsafe { *name.add(i) } != 0)
+        .count();
+    unsafe { copy(name, dst, n) };
+    unsafe { dst.add(n).write_bytes(0, size - n) };
     0
 }
-vm_helper!(pub(crate) get_current_comm(dst,n,_,_,_) => comm(dst as *mut c_char,n as usize) as u64);
+vm_helper!(pub(crate) get_current_comm(dst,n,_,_,_) => (unsafe { comm(dst as *mut c_char,n as usize) }) as u64);
 // Outside a program or event, checked probes still have to validate an
 // arbitrary native destination. In a callback the destination is a BPF
 // stack/map buffer, as on a regular event-window hit.
@@ -383,11 +400,11 @@ unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64
     return_if!(n > algorithms::STUB_SIZE - offset, -EFAULT);
     let mut stub = [0u8; algorithms::STUB_SIZE];
     stub[..8].copy_from_slice(&bytes);
-    read_memory(dst, stub.as_ptr() as usize + offset, n, checked)
+    unsafe { read_memory(dst, stub.as_ptr() as usize + offset, n, checked) }
 }
 unsafe fn read_memory(dst: usize, src: usize, n: usize, checked: bool) -> i64 {
-    return_if!(checked, probe_copy(0, dst, src, n, false));
-    copy(src as Key, dst as Data, n);
+    return_if!(checked, unsafe { probe_copy(0, dst, src, n, false) });
+    unsafe { copy(src as Key, dst as Data, n) };
     0
 }
 fn checked_read() -> bool {
@@ -397,11 +414,15 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     return_if!(n == 0, 0);
     let invalid = |addr: usize| !valid_buffer(addr as u64, n as u64);
     return_if!(invalid(dst) || invalid(src), -EFAULT);
-    if synthetic(src) {
-        return synthetic_read(dst, n, src, check_destination());
-    }
-    let t = some_or_return!(tls().as_ref(), read_memory(dst, src, n, checked_read()));
-    return_if!(!t.iter.is_null(), probe_copy(0, dst, src, n, false));
+    return_if!(synthetic(src), unsafe {
+        synthetic_read(dst, n, src, check_destination())
+    });
+    let t = some_or_return!(unsafe { tls().as_ref() }, unsafe {
+        read_memory(dst, src, n, checked_read())
+    });
+    return_if!(!t.iter.is_null(), unsafe {
+        probe_copy(0, dst, src, n, false)
+    });
     #[cfg(target_os = "linux")]
     {
         // A replay's task and stack remain local even for a remote PID.
@@ -410,25 +431,24 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
         if helpers::contains(task, size_of::<TaskStruct>(), src, n)
             || helpers::contains(stack, sys::task::SIZE, src, n)
         {
-            return read_memory(dst, src, n, check_destination());
+            return unsafe { read_memory(dst, src, n, check_destination()) };
         }
-        if let Some(s) = t.sample.as_ref().filter(|s| s.pid > 0) {
+        if let Some(s) = unsafe { t.sample.as_ref() }.filter(|s| s.pid > 0) {
             if s.stack_data.is_null() || !helpers::contains(s.stack_rsp, s.stack_len, src, n) {
-                return probe_copy(s.pid, dst, src, n, false);
+                return unsafe { probe_copy(s.pid, dst, src, n, false) };
             }
             let local = s.stack_data as usize + (src - s.stack_rsp);
-            return read_memory(dst, local, n, checked_read());
+            return unsafe { read_memory(dst, local, n, checked_read()) };
         }
         if checked_read() {
-            if let Some(w) = t.window.as_mut() {
-                return probe_window(w, dst, src, n);
+            if let Some(w) = unsafe { t.window.as_mut() } {
+                return unsafe { probe_window(w, dst, src, n) };
             }
         }
     }
-    read_memory(dst, src, n, checked_read())
+    unsafe { read_memory(dst, src, n, checked_read()) }
 }
-vm_helper!(probe_read(dst,n,src,_,_) => probe(dst as usize,n as usize,src as usize) as u64);
-#[forbid(unsafe_code)]
+vm_helper!(probe_read(dst,n,src,_,_) => (unsafe { probe(dst as usize,n as usize,src as usize) }) as u64);
 pub(crate) fn overlaps<T>(dst: usize, len: usize, table: &T) -> bool {
     let start = core::ptr::from_ref(table) as usize;
     dst < start.saturating_add(size_of::<T>()) && start < dst.saturating_add(len)
@@ -440,9 +460,9 @@ pub(crate) unsafe extern "C" fn probe_write_user(
     _: u64,
     _: u64,
 ) -> i64 {
-    let t = some_or_return!(tls().as_ref(), -sys::EPERM);
+    let t = some_or_return!(unsafe { tls().as_ref() }, -sys::EPERM);
     return_if!(!t.sample.is_null() || !t.iter.is_null(), -sys::EPERM);
-    if let Some(w) = t.window.as_mut() {
+    if let Some(w) = unsafe { t.window.as_mut() } {
         w.len = 0;
     }
     return_if!(n == 0, 0);
@@ -454,41 +474,45 @@ pub(crate) unsafe extern "C" fn probe_write_user(
         -EFAULT
     );
     let checked = !matches!(option_env!("BPFTIME_CHECK_WRITE"), Some("0"));
-    return_if!(checked, probe_copy(0, dst, src, n, true));
-    copy(src as Key, dst as Data, n);
+    return_if!(checked, unsafe { probe_copy(0, dst, src, n, true) });
+    unsafe { copy(src as Key, dst as Data, n) };
     0
 }
 pub(crate) unsafe fn probe_read_str(dst: Data, n: usize, src: Key) -> i64 {
     return_if!(dst.is_null() || src.is_null(), -EINVAL);
-    algorithms::read_str(n, |i| *src.add(i), |i, b| dst.add(i).write(b))
+    algorithms::read_str(
+        n,
+        |i| unsafe { *src.add(i) },
+        |i, b| unsafe { dst.add(i).write(b) },
+    )
 }
 pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u64, _: u64) -> i64 {
     return_if!(n == 0, 0);
     let src = src as usize;
-    if synthetic(src) {
-        return probe_string(dst, n, src, false, check_destination());
+    return_if!(synthetic(src), unsafe {
+        probe_string(dst, n, src, false, check_destination())
+    });
+    if unsafe { tls().as_ref() }.is_some_and(|t| !t.iter.is_null()) {
+        return unsafe { probe_string(dst, n, src, true, true) };
     }
-    if tls().as_ref().is_some_and(|t| !t.iter.is_null()) {
-        return probe_string(dst, n, src, true, true);
-    }
-    let sample = sample();
+    let sample = unsafe { sample() };
     if !checked_read() && sample.is_none_or(|s| s.pid <= 0) {
-        return probe_read_str(dst as Data, n, src as Key);
+        return unsafe { probe_read_str(dst as Data, n, src as Key) };
     }
     let exact = sample.is_none() && !callback_active();
-    probe_string(dst, n, src, exact, checked_read())
+    unsafe { probe_string(dst, n, src, exact, checked_read()) }
 }
 vm_helper!(tail_call(ctx, array, index, _, _) =>
-    super::tail::run(ctx, algorithms::map_fd(array), index as i32) as u64);
+    (unsafe { super::tail::run(ctx, algorithms::map_fd(array), index as i32) }) as u64);
 vm_helper!(get_func_ip(_, _, _, _, _) => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie(_, _, _, _, _) => callback(false).unwrap_or(0));
-vm_helper!(set_retval(v, _, _, _, _) => override_value(0, v));
+vm_helper!(set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
 pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);
     let mut frames = [0; 127];
     let n = walk_stack(&mut frames);
     return_if!(n < 0, n as i64);
-    let h = some_or_return!(stack_map(algorithms::map_fd(map)), -EINVAL);
+    let h = some_or_return!(unsafe { stack_map(algorithms::map_fd(map)) }, -EINVAL);
     let skip = (flags as usize & 255).min(n as usize);
     let frames = some_or_return!(frames.get(skip..n as usize), -EINVAL);
     stack_trace::fill(&h, frames, flags)
@@ -504,7 +528,7 @@ pub unsafe extern "C" fn bpftime_get_stack(
     return_if!(flags & (256 | 2048) != 256, -sys::ENOTSUP);
     return_if!(!valid_buffer(dst as u64, size as u64), -EFAULT);
     if !size.is_multiple_of(8) {
-        dst.write_bytes(0, size);
+        unsafe { dst.write_bytes(0, size) };
         return -EINVAL;
     }
     let mut frames = [0; 127];
@@ -513,10 +537,10 @@ pub unsafe extern "C" fn bpftime_get_stack(
     let skip = flags as usize & 255;
     let len = size.min((n as usize).saturating_sub(skip) * 8);
     if len > 0 {
-        copy_nonoverlapping(frames.as_ptr().add(skip).cast(), dst, len);
+        unsafe { copy_nonoverlapping(frames.as_ptr().add(skip).cast(), dst, len) };
     }
     if len < size {
-        dst.add(len).write_bytes(0, size - len);
+        unsafe { dst.add(len).write_bytes(0, size - len) };
     }
     return_if!(n > 0 && skip > n as usize, -EFAULT);
     len as i64
@@ -524,21 +548,25 @@ pub unsafe extern "C" fn bpftime_get_stack(
 
 // Six words as in example/xdp-counter/userspace_xdp.h, including metadata.
 pub(crate) unsafe extern "C" fn xdp_adjust_head(p: *mut [u64; 6], delta: i32) -> i64 {
-    let [data, end, _, _, lo, hi] = p.read_unaligned();
+    return_if!(p.is_null(), -EINVAL);
+    let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
     let start = some_or_return!(helpers::head(data, end, lo, hi, delta), -EINVAL);
     if start < lo {
-        copy(data as Key, lo as Data, (end - data) as usize);
+        return_if!(lo == 0, -EINVAL);
+        unsafe { copy(data as Key, lo as Data, (end - data) as usize) };
     }
-    p.cast::<u64>().write_unaligned(start.max(lo));
+    unsafe { p.cast::<u64>().write_unaligned(start.max(lo)) };
     0
 }
 pub(crate) unsafe extern "C" fn xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -> i64 {
-    let [data, end, _, _, lo, hi] = p.read_unaligned();
+    return_if!(p.is_null(), -EINVAL);
+    let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
     let next = some_or_return!(helpers::tail(data, end, lo, hi, delta), -EINVAL);
     if delta > 0 {
-        core::ptr::write_bytes(end as Data, 0, delta as usize);
+        return_if!(end == 0, -EINVAL);
+        unsafe { core::ptr::write_bytes(end as Data, 0, delta as usize) };
     }
-    p.cast::<u64>().add(1).write_unaligned(next);
+    unsafe { p.cast::<u64>().add(1).write_unaligned(next) };
     0
 }
 
@@ -625,18 +653,18 @@ pub(crate) fn host_errno() -> i32 {
 }
 #[inline]
 unsafe fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
-    let rc = apply(algorithms::map_fd(map), op, k as _, v as _, flags, false);
+    let rc = unsafe { apply(algorithms::map_fd(map), op, k as _, v as _, flags, false) };
     algorithms::map_result(rc, host_errno)
 }
 vm_helper!(pub(crate) map_lookup_elem(m, k, _, _, _) =>
-    lookup(algorithms::map_fd(m), k as Key, false) as u64);
+    (unsafe { lookup(algorithms::map_fd(m), k as Key, false) }) as u64);
 vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) =>
-    map_lookup_percpu(algorithms::map_fd(m), k as Key, u32::try_from(c).unwrap_or(u32::MAX)) as u64);
-vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => map_op(1, m, k, v, f));
-vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => map_op(2, m, k, 0, 0));
-vm_helper!(map_push_elem(m, v, f, _, _) => map_op(5, m, v, v, f));
-vm_helper!(map_pop_elem(m, v, _, _, _) => map_op(7, m, v, v, 0));
-vm_helper!(map_peek_elem(m, v, _, _, _) => map_op(6, m, v, v, 0));
+    (unsafe { map_lookup_percpu(algorithms::map_fd(m), k as Key, u32::try_from(c).unwrap_or(u32::MAX)) }) as u64);
+vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => unsafe { map_op(1, m, k, v, f) });
+vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => unsafe { map_op(2, m, k, 0, 0) });
+vm_helper!(map_push_elem(m, v, f, _, _) => unsafe { map_op(5, m, v, v, f) });
+vm_helper!(map_pop_elem(m, v, _, _, _) => unsafe { map_op(7, m, v, v, 0) });
+vm_helper!(map_peek_elem(m, v, _, _, _) => unsafe { map_op(6, m, v, v, 0) });
 
 // The BPF helper exposes only success or -1, even for detailed runtime errors.
 fn perf_output_result(rc: i32) -> u64 {
@@ -651,24 +679,24 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     let ty = map_type(fd);
     let (data, size) = (d as Key, sz as usize);
     #[cfg(target_os = "linux")]
-    return_if!(ty == 1004, perf_output_result(bpftime_shared_perf_event_output(fd, data, size)));
+    return_if!(ty == 1004, perf_output_result(unsafe { bpftime_shared_perf_event_output(fd, data, size) }));
     return_if!(ty != 4, u64::MAX);
     let cpu = bpftime_get_perf_output_cpu() as usize;
-    let slots = some_or_return!(map_slab(fd).and_then(|m| m.descriptors(ty)), u64::MAX);
+    let slots = some_or_return!(unsafe { map_slab(fd) }.and_then(|m| m.descriptors(ty)), u64::MAX);
     let event = some_or_return!(slots.get(cpu), u64::MAX).load(Acquire);
-    perf_output_result(bpftime_perf_event_output(event, data, size))
+    perf_output_result(unsafe { bpftime_perf_event_output(event, data, size) })
 });
 vm_helper!(pub(crate) ringbuf_output(rb, data, size, flags, _) => {
     return_if!(flags & !3 != 0 || !valid_buffer(data, size), INVALID as u64);
-    let Ok(buf) = ring_reserve(algorithms::map_fd(rb), size) else { return u64::MAX };
+    let Ok(buf) = (unsafe { ring_reserve(algorithms::map_fd(rb), size) }) else { return u64::MAX };
     if size != 0 {
-        core::ptr::copy(data as Key, buf, size as usize);
+        unsafe { core::ptr::copy(data as Key, buf, size as usize) };
     }
-    publish_record(buf.sub(HEADER).cast(), 0);
+    unsafe { publish_record(buf.sub(HEADER).cast(), 0) };
     0
 });
 vm_helper!(pub(crate) ringbuf_reserve(rb, size, _, _, _) =>
-    ring_reserve(algorithms::map_fd(rb), size).unwrap_or(null_mut()) as u64);
+    unsafe { ring_reserve(algorithms::map_fd(rb), size) }.unwrap_or(null_mut()) as u64);
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
 unsafe fn commit(data: u64, discard: i32) -> u64 {
@@ -677,16 +705,16 @@ unsafe fn commit(data: u64, discard: i32) -> u64 {
         .wrapping_sub(base.addr())
         .wrapping_sub(HEADER);
     let header = some_or_return!(sys::span::<u64>(base, len, off, HEADER), INVALID as u64);
-    let fd = header.cast::<i32>().add(1).read();
-    bpftime_ringbuf_submit(fd, header.add(1).cast(), discard);
+    let fd = unsafe { header.cast::<i32>().add(1).read() };
+    unsafe { bpftime_ringbuf_submit(fd, header.add(1).cast(), discard) };
     0
 }
-vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => commit(data, 0));
-vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => commit(data, 1));
+vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => unsafe { commit(data, 0) });
+vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => unsafe { commit(data, 1) });
 vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => {
     let r = ring_view(algorithms::map_fd(rb));
     return_if!(r.data.is_null(), 0);
-    shm::ring::query(sys::atom64(r.tail), sys::atom64(r.head), r.cap, flags)
+    shm::ring::query(unsafe { sys::atom64(r.tail) }, unsafe { sys::atom64(r.head) }, r.cap, flags)
 });
 
 pub fn bpftime_get_perf_output_cpu() -> i32 {
@@ -774,14 +802,14 @@ type Callback = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
 
 vm_helper!(__ebpf_call_find_ufunc_id(name, _, _, _, _) => {
     return_if!(name == 0, u64::MAX);
-    ufunc::find(|i| *(name as Key).add(i)) as u64
+    ufunc::find(|i| unsafe { *(name as Key).add(i) }) as u64
 });
 vm_helper!(__ebpf_call_ufunc_dispatcher(id, args, _, _, _) => {
     // Trusted BPF argument words and the registered five-register C ABI.
     ufunc::dispatch(
         id,
         args != 0,
-        |i| (args as Key).cast::<u64>().add(i).read_unaligned(),
-        |p, [a, b, c, d, e]| core::mem::transmute::<Ptr, Callback>(p)(a, b, c, d, e) as u64,
+        |i| unsafe { (args as Key).cast::<u64>().add(i).read_unaligned() },
+        |p, [a, b, c, d, e]| (unsafe { core::mem::transmute::<Ptr, Callback>(p)(a, b, c, d, e) }) as u64,
     )
 });

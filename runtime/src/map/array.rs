@@ -20,17 +20,14 @@ const BPF_NOEXIST: u32 = 1;
 const BPF_EXIST: u32 = 2;
 const INVALID_ENTRY: i32 = -1;
 // Userspace prog fds are encoded as negative values below INVALID_ENTRY (-1).
-#[forbid(unsafe_code)]
 const fn prog_entry(fd: i32) -> i32 {
     (-2i32).wrapping_sub(fd)
 }
 /// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
-#[forbid(unsafe_code)]
 pub fn stride(value_size: u32) -> usize {
     (value_size as usize + 7) & !7
 }
 impl MapPlan {
-    #[forbid(unsafe_code)]
     #[inline(always)]
     fn slot(&self, data: Data, key: u32, cpu: u32) -> Result<Data, i64> {
         return_if!(self.size == 0, Err(-EINVAL));
@@ -45,11 +42,12 @@ impl MapPlan {
         Ok(data.wrapping_add(pos))
     }
     #[inline(always)]
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: &mut i32) -> Data {
         let read = |p: Key| {
             let mut n = u32::MAX;
             if !p.is_null() {
-                atomic_load_bytes(p, (&raw mut n).cast(), 4);
+                unsafe { atomic_load_bytes(p, (&raw mut n).cast(), 4) };
             }
             n
         };
@@ -73,7 +71,7 @@ impl MapPlan {
         let slot = some_or_return!(self.fd_slot(data, key), fail(err, -EINVAL));
         return_if!(kind == 2, slot.cast());
         let entry = if slot.is_aligned() {
-            load32(slot.cast())
+            unsafe { load32(slot.cast()) }
         } else {
             read(slot.cast())
         } as i32;
@@ -93,17 +91,15 @@ impl MapPlan {
         return_if!(kind == 3 && fd < 0, fail(err, -ENOENT));
         let dst = scratch();
         return_if!(dst.is_null(), fail(err, -crate::sys::ENOSPC));
-        dst.write_unaligned(fd);
+        unsafe { dst.write_unaligned(fd) };
         dst.cast()
     }
-    #[forbid(unsafe_code)]
     fn fd_slot(&self, data: Data, key: u32) -> Option<*mut i32> {
         return_if!(self.array_kind != 4 && key > i32::MAX as u32, None);
         Some(self.slot(data, key, 0).ok()?.cast())
     }
     // A syscall includes padding. Keep its atomic widths identical to a
     // helper accessing just the value in one CPU slot.
-    #[forbid(unsafe_code)]
     pub(crate) fn cpu_parts(&self, mut copy: impl FnMut(usize, usize)) {
         let size = self.size as usize;
         let width = stride(self.size);
@@ -113,9 +109,12 @@ impl MapPlan {
             copy(i * width + size, width - size);
         }
     }
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn array_update(&self, d: Data, k: Key, v: Key, f: u64, sys: bool) -> i64 {
         let kind = self.array_kind;
-        return_if!(matches!(kind, 2 | 3), self.fd_store(d, k, Some(v)));
+        return_if!(matches!(kind, 2 | 3), unsafe {
+            self.fd_store(d, k, Some(v))
+        });
         return_if!(kind == 4 && (!sys || f != 0), -EINVAL);
         let per_cpu = kind == 1;
         let all = per_cpu && sys;
@@ -129,13 +128,13 @@ impl MapPlan {
         return_if!(flags > BPF_EXIST, -EINVAL);
         return_if!(k.is_null(), if per_cpu { -ENOENT } else { -EINVAL });
         return_if!(self.entries == 0 || d.is_null() || v.is_null(), -EINVAL);
-        let dst = match self.slot(d, read_key(k), cpu as u32) {
+        let dst = match self.slot(d, unsafe { read_key(k) }, cpu as u32) {
             Ok(slot) => slot,
             Err(rc) if rc == -ENOENT => return -E2BIG,
             Err(rc) => return rc,
         };
         return_if!(flags == BPF_NOEXIST, -EEXIST);
-        let store = |off, n| atomic_store_bytes(dst.add(off), v.add(off), n);
+        let store = |off, n| unsafe { atomic_store_bytes(dst.add(off), v.add(off), n) };
         match self.size {
             _ if all => self.cpu_parts(store),
             8 => store(0, 8),
@@ -145,24 +144,26 @@ impl MapPlan {
         0
     }
 }
+#[allow(unsafe_code)]
 pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64 {
     return_if!(next_key.is_null(), -EINVAL);
     // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
     // slots are still visited.
-    let index = read_key(key);
+    let index = unsafe { read_key(key) };
     let next = if index >= max_entries { 0 } else { index + 1 };
     return_if!(next != 0 && next == max_entries, -ENOENT);
-    next_key.cast::<u32>().write_unaligned(next);
+    unsafe { next_key.cast::<u32>().write_unaligned(next) };
     0
 }
 impl MapPlan {
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn fd_store(&self, d: Data, k: Key, value: Option<Key>) -> i64 {
         let kind = self.array_kind;
         return_if!(!matches!(kind, 2 | 3), -EINVAL);
-        let slot = some_or_return!(self.fd_slot(d, read_key(k)), -EINVAL);
+        let slot = some_or_return!(self.fd_slot(d, unsafe { read_key(k) }), -EINVAL);
         let entry = if let Some(value) = value {
             return_if!(value.is_null(), -EINVAL);
-            let v = read_key(value) as i32;
+            let v = unsafe { read_key(value) } as i32;
             match kind {
                 2 => v,
                 _ if crate::is_program(v) => prog_entry(v),
@@ -171,7 +172,7 @@ impl MapPlan {
         } else {
             INVALID_ENTRY
         };
-        store_i32(slot, entry);
+        unsafe { store_i32(slot, entry) };
         if kind == 3 {
             bump_generation();
         }

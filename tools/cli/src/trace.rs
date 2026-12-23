@@ -8,11 +8,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::*;
 
+#[allow(unsafe_code)]
 pub fn detach() -> i32 {
     unsafe { bpftime_initialize_global_shm(1) }; // SHM_OPEN_ONLY
-    if !bpftime_global_shm_is_initialized() {
-        return 0;
-    }
+    return_if!(!bpftime_global_shm_is_initialized(), 0);
     #[cfg(target_os = "linux")]
     return unsafe { pid_slots(false) }.map_or(1, detach_all);
     #[cfg(target_os = "macos")]
@@ -22,16 +21,16 @@ pub fn detach() -> i32 {
     }
 }
 
-#[forbid(unsafe_code)]
 pub fn target(pid: i32, comm: &OsStr) -> Exit {
     if comm.is_empty() {
         return (pid > 0)
             .then_some(pid)
             .ok_or_else(|| "trace: you must specify either --pid <PID> or --pidof <COMM>".into());
     }
-    if pid > 0 {
-        return Err("trace: --pid and --pidof are mutually exclusive".into());
-    }
+    return_if!(
+        pid > 0,
+        Err("trace: --pid and --pidof are mutually exclusive".into())
+    );
     let matches: Vec<i32> = entries("/proc")
         .filter(|_| cfg!(target_os = "linux"))
         .filter_map(|e| {
@@ -41,9 +40,10 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
         })
         .collect();
     let name = comm.to_string_lossy();
-    if matches.is_empty() {
-        return Err(format!("trace: no process matched --pidof {name}"));
-    }
+    return_if!(
+        matches.is_empty(),
+        Err(format!("trace: no process matched --pidof {name}"))
+    );
     if let [pid] = matches.as_slice() {
         log!("info", "Resolved --pidof {name} -> pid {pid}");
         return Ok(*pid);
@@ -60,7 +60,6 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 mod cuda;
 
-#[forbid(unsafe_code)]
 pub fn run(pid: i32, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
     #[cfg(target_os = "linux")]
     let shm = shm_path()?;

@@ -21,12 +21,10 @@ pub(super) unsafe fn pthread_create(
     arg: Ptr,
 ) -> i32 {
     WORKERS.with_borrow_mut(|workers| {
-        if CASE.load(Relaxed) == 1 && workers.len() == 1 {
-            return 11;
-        }
+        return_if!(CASE.load(Relaxed) == 1 && workers.len() == 1, 11);
         let owner = arg as usize;
         workers.push(thread::spawn(move || {
-            entry(owner as Ptr);
+            unsafe { entry(owner as Ptr) };
         }));
         0
     })
@@ -47,8 +45,8 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             }
         }
         (SECCOMP, _) => {
-            let p = &*(c as *const Program);
-            let code = core::slice::from_raw_parts(p.filter, p.len as usize);
+            let p = unsafe { &*(c as *const Program) };
+            let code = unsafe { core::slice::from_raw_parts(p.filter, p.len as usize) };
             assert_eq!((a, b), (1, 8));
             assert!(code.len() >= 4);
             let fields = |i: &Insn| {
@@ -69,14 +67,12 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
         }
         (IOCTL, RECV) => {
             let i = INDEX.replace(INDEX.get() + 1);
-            let r = &mut *(c as *mut Request);
+            let r = unsafe { &mut *(c as *mut Request) };
             r.nr = OPENAT as i32;
             if trace {
-                let Some(&mode) = [0, 1, 2, 0o1000, 0o100].get(i) else {
-                    return -9;
-                };
+                let &mode = some_or_return!([0, 1, 2, 0o1000, 0o100].get(i), -9);
                 r.id = i as u64;
-                r.pid = sys::raw(if X86 { 186 } else { 178 }, 0, 0, 0, 0, 0, 0) as u32;
+                r.pid = unsafe { sys::raw(if X86 { 186 } else { 178 }, 0, 0, 0, 0, 0, 0) } as u32;
                 r.args = [
                     AT_FDCWD,
                     c"/sys/kernel/tracing/kprobe_events".as_ptr() as i64,
@@ -94,10 +90,10 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             0
         }
         (IOCTL, SEND) => {
-            let r = &*(c as *const Response);
+            let r = unsafe { &*(c as *const Response) };
             if trace && r.id == 0 && r.error == 0 {
                 READS.fetch_add(1, Relaxed);
-                sys::raw(CLOSE, r.val, 0, 0, 0, 0, 0);
+                unsafe { sys::raw(CLOSE, r.val, 0, 0, 0, 0, 0) };
             } else if trace && r.id != 0 && r.error == -38 {
                 WRITES.fetch_add(1, Relaxed);
             } else if r.id == 123 && r.flags == 1 {
@@ -105,7 +101,7 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             }
             0
         }
-        _ => sys::raw(n, a, b, c, d, e, f),
+        _ => unsafe { sys::raw(n, a, b, c, d, e, f) },
     }
 }
 

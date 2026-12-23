@@ -1,6 +1,8 @@
+#![allow(unsafe_code)]
 //! Optional GDRCopy read path. A device view owns its mapping exclusively,
 //! including while copying, so it needs no second reader or teardown protocol.
 use crate::passes::{load_library, Library};
+use bpftime_runtime::{return_if, some_or_return};
 use std::{
     cell::UnsafeCell,
     sync::{
@@ -83,16 +85,14 @@ impl Region {
     unsafe fn open(base: u64, len: usize) -> Option<Self> {
         let api = api()?;
         let ctx = (api.open)();
-        if ctx == 0 {
-            return None;
-        }
+        return_if!(ctx == 0, None);
         let mut handle = Handle::default();
         if !api
             .pin_v2
-            .is_some_and(|pin| pin(ctx, base, len, 0, &mut handle) == 0)
-            && (api.pin)(ctx, base, len, 0, 0, &mut handle) != 0
+            .is_some_and(|pin| unsafe { pin(ctx, base, len, 0, &mut handle) } == 0)
+            && unsafe { (api.pin)(ctx, base, len, 0, 0, &mut handle) } != 0
         {
-            (api.close)(ctx);
+            unsafe { (api.close)(ctx) };
             return None;
         }
         let mut r = Self {
@@ -104,9 +104,9 @@ impl Region {
             offset: 0,
         };
         let mut info = Info::default();
-        if (api.map)(ctx, handle, &mut r.bar, len) != 0
+        if unsafe { (api.map)(ctx, handle, &mut r.bar, len) } != 0
             || r.bar == 0
-            || (api.info)(ctx, handle, &mut info) != 0
+            || unsafe { (api.info)(ctx, handle, &mut info) } != 0
         {
             return None;
         }
@@ -142,15 +142,13 @@ impl Mapping {
                 return false;
             };
             self.0 = i as u16 + 1;
-            *slot.1.get() = Region::open(base, len);
+            unsafe { *slot.1.get() = Region::open(base, len) };
         }
         let slot = &SLOTS[self.0 as usize - 1];
-        let Some(r) = &*slot.1.get() else {
-            return false;
-        };
+        let r = some_or_return!(unsafe { &*slot.1.get() }, false);
         off <= r.len
             && n <= r.len - off
-            && (r.api.copy)(r.handle, dst, r.bar + r.offset + off, n) == 0
+            && unsafe { (r.api.copy)(r.handle, dst, r.bar + r.offset + off, n) } == 0
     }
     pub fn clear(&mut self) {
         if self.0 != 0 {

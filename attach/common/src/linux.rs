@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::{elf, Id, Path};
 pub use crate::sys::{
     invoke, raw, Hook, MappedRegion, OwnedFd, EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC,

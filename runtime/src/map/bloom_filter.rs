@@ -1,5 +1,4 @@
 //! Bloom filter operations over caller-owned atomic bits.
-#![forbid(unsafe_code)]
 use crate::{
     sys::{EINVAL, ENOENT},
     BloomFilter,

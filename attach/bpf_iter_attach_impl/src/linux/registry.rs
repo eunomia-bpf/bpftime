@@ -77,6 +77,7 @@ impl Lease {
         (cell.load(Acquire) == word).then_some((pin, (word >> 32) as i32))
     }
 }
+#[allow(unsafe_code)]
 impl Drop for Lease {
     fn drop(&mut self) {
         let p = self.program();
@@ -110,9 +111,7 @@ pub fn duplicate(
     close: impl Fn(i32),
     same_file: impl Fn(i32, i32) -> Option<bool>,
 ) -> i32 {
-    let Some(source) = FDS.get(fd as usize) else {
-        return dup();
-    };
+    let source = some_or_return!(FDS.get(fd as usize), dup());
     for _ in 0..128 {
         let before = source.changes.load(Acquire);
         let pending = before % REVISION;
@@ -122,9 +121,7 @@ pub fn duplicate(
         });
         let mut owner = pin(fd);
         let to = dup();
-        if to < 0 {
-            return to;
-        }
+        return_if!(to < 0, to);
         if pending >= 2 * WRITER || source.changes.load(Acquire) != before {
             close(to);
             continue;
@@ -170,9 +167,7 @@ pub fn replace(
     dup: impl FnOnce() -> i32,
     same_file: impl Fn() -> Option<bool>,
 ) -> i32 {
-    if fd < 0 {
-        return dup();
-    }
+    return_if!(fd < 0, dup());
     let before = revision(fd);
     let mut pin = pin(fd);
     let Some(Descriptor { binding, changes }) = FDS.get(to as usize) else {

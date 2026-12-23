@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 use bpftime_runtime::*;

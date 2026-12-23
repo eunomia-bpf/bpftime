@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Pass discovery, transformation and compilation. Each pass lives in its
 //! own link namespace. Keep the library alive as long as any entry uses it.
 use crate::{
@@ -5,6 +6,7 @@ use crate::{
     protocol::{self, Config},
     ptx, Str,
 };
+use bpftime_runtime::return_if;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::{c_char, c_void, CStr, CString},
@@ -45,8 +47,8 @@ pub(crate) use load_library;
 // library and keeps it loaded for the lifetime of the returned function.
 pub unsafe fn symbol<T: Copy>(lib: usize, name: &CStr) -> Option<T> {
     const { assert!(size_of::<T>() == size_of::<usize>()) }
-    let p = dlsym(lib, name.as_ptr());
-    (p != 0).then(|| std::mem::transmute_copy(&p))
+    let p = unsafe { dlsym(lib, name.as_ptr()) };
+    (p != 0).then(|| unsafe { std::mem::transmute_copy(&p) })
 }
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
@@ -78,7 +80,6 @@ impl Pass {
             process,
         })
     }
-    #[forbid(unsafe_code)]
     pub fn discover() -> Vec<Self> {
         ptx::setting("BPFTIME_PTXPASS_LIBRARIES")
             .as_deref()
@@ -156,9 +157,7 @@ impl Compiler {
         // one before releasing the handle, including on compilation failure.
         unsafe {
             let h = (self.create)();
-            if h == 0 {
-                return None;
-            }
+            return_if!(h == 0, None);
             let (mut p, mut n) = (ptr::null(), 0);
             let result = if (self.compile)(h, ptx.as_ptr(), args.as_ptr(), count) == 0
                 && (self.program)(h, &mut p, &mut n) == 0
@@ -185,11 +184,8 @@ pub struct Probe {
     pub pass: usize,
 }
 impl Probe {
-    #[forbid(unsafe_code)]
     fn request(&self, input: String, kernel: &str) -> Option<CString> {
-        if input.contains('\0') || kernel.contains('\0') {
-            return None;
-        }
+        return_if!(input.contains('\0') || kernel.contains('\0'), None);
         CString::new(protocol::request(input, kernel.into(), &self.words)).ok()
     }
 }
@@ -245,7 +241,6 @@ impl Pipeline {
             cache: Cache::default(),
         }
     }
-    #[forbid(unsafe_code)]
     pub fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
         let mut changed = HashSet::new();
         for probe in self.probes.values() {
@@ -272,7 +267,6 @@ impl Pipeline {
     }
     // Only CPU-side passes and compilation run on workers. Loading the
     // resulting images must stay on the calling thread's current context.
-    #[forbid(unsafe_code)]
     pub fn compile(
         &self,
         sources: ptx::Sources,

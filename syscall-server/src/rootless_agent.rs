@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Preload-only entry points. Neither the constructor nor the libc
 //! interposer belongs in executables that only use the log consumer.
 use super::*;
@@ -8,9 +9,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 
 fn arm(refresh: bool) {
     let enabled = || utils::present(c"BPFTIME_GO_SECCOMP");
-    if (!refresh && !enabled()) || ARMED.swap(true, AcqRel) {
-        return;
-    }
+    return_if!((!refresh && !enabled()) || ARMED.swap(true, AcqRel));
     if refresh {
         unsafe { bootstrap(&mut *agent_config().cast_mut()) };
         if !enabled() {
@@ -38,7 +37,7 @@ extern "C" fn constructor() {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
-    if let Some(flag) = resident.as_mut() {
+    if let Some(flag) = unsafe { resident.as_mut() } {
         *flag = 1
     }
     arm(true)
@@ -54,10 +53,10 @@ unsafe extern "C" fn __libc_start_main(
     rtld_fini: Ptr,
     end: Ptr,
 ) -> i32 {
-    let next = context::dlsym(context::NEXT, c"__libc_start_main".as_ptr());
-    let Some(start) = symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32) else {
+    let next = unsafe { context::dlsym(context::NEXT, c"__libc_start_main".as_ptr()) };
+    let Some(start) = (unsafe { symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32) }) else {
         return -1;
     };
     arm(false);
-    start(main, argc, argv, init, fini, rtld_fini, end)
+    unsafe { start(main, argc, argv, init, fini, rtld_fini, end) }
 }

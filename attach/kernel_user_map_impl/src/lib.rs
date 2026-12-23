@@ -3,12 +3,16 @@
 //! live in the runtime slab. Descriptors and mappings are process-local.
 #![no_std]
 
+use bpftime_runtime::return_if;
 use core::ffi::{c_char, c_void};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 
+#[allow(unsafe_code)]
 mod btf;
+#[allow(unsafe_code)]
 mod maps;
+#[allow(unsafe_code)]
 mod perf;
 
 type Ptr = *mut c_void;
@@ -26,12 +30,14 @@ use bpftime_runtime::{KernelHooks as Hooks, MapAttr as Attr};
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[allow(unsafe_code)]
 static REGISTER: extern "C" fn() = register;
 
 pub extern "C" fn register() {
     bpftime_runtime::install_kernel_hooks(&maps::HOOKS);
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn close(fd: i32) -> i32;
     safe fn getpid() -> i32;
@@ -55,6 +61,7 @@ struct Info {
     flags: u32,
 }
 struct Fd(i32);
+#[allow(unsafe_code)]
 impl Drop for Fd {
     fn drop(&mut self) {
         unsafe {
@@ -62,8 +69,8 @@ impl Drop for Fd {
         }
     }
 }
+#[allow(unsafe_code)]
 impl Fd {
-    #[forbid(unsafe_code)]
     fn new(fd: i32) -> Result<Self, i32> {
         (fd >= 0).then(|| Self(fd)).ok_or(fd)
     }
@@ -104,10 +111,12 @@ struct RunOpts {
     // repeat, duration, flags, cpu, batch_size
     unused: [u32; 5],
 }
+#[allow(unsafe_code)]
 fn errno() -> i32 {
     // Read the calling thread's error before releasing any descriptors.
     unsafe { *__errno_location() }
 }
+#[allow(unsafe_code)]
 unsafe fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
     let mut opts = RunOpts {
         sz: size_of::<RunOpts>(),
@@ -115,9 +124,10 @@ unsafe fn run(fd: i32, ctx: Ptr, len: usize, out: *mut u64) -> i64 {
         ctx_size_in: len as u32,
         ..Default::default()
     };
-    if bpf_prog_test_run_opts(fd, &mut opts) < 0 {
-        return -i64::from(errno());
-    }
-    *out = opts.retval.into();
+    return_if!(
+        unsafe { bpf_prog_test_run_opts(fd, &mut opts) } < 0,
+        -i64::from(errno())
+    );
+    unsafe { *out = opts.retval.into() };
     0
 }

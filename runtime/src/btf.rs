@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Native LP64 layout shared by task helpers, iterators and CO-RE relocations.
-#![forbid(unsafe_code)]
 use core::mem::offset_of;
 
 record!(ThreadUw { tp_value: u64 }, Default);

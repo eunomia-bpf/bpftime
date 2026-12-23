@@ -2,6 +2,7 @@
 use super::*;
 use bpftime_host::cuobjdump;
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn mkdtemp(template: *mut c_char) -> *mut c_char;
     fn umask(mode: u32) -> u32;
@@ -23,6 +24,7 @@ impl Drop for Directory {
     }
 }
 
+#[allow(unsafe_code)]
 fn extract(pid: i32, ids: Option<(u32, u32)>) -> Option<Directory> {
     let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();

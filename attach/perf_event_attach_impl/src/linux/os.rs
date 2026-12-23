@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
@@ -8,7 +9,7 @@ pub fn map(len: usize, fd: isize) -> isize {
     unsafe { linux!(9, 222, 0, len, 3, flags, fd, 0) }
 }
 pub(super) unsafe fn unmap<T>(p: *mut T, len: usize) {
-    linux!(11, 215, p, len, 0, 0, 0, 0);
+    unsafe { linux!(11, 215, p, len, 0, 0, 0, 0) };
 }
 pub(super) fn close(fd: isize) {
     unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
@@ -93,7 +94,6 @@ impl<T> Table<T> {
 
 pub use bpftime_attach_common::number;
 
-#[forbid(unsafe_code)]
 pub(super) fn ticks(s: &[u8]) -> Option<u64> {
     let mut fields = s
         .get(s.iter().rposition(|&b| b == b')')? + 1..)?
@@ -125,9 +125,7 @@ impl Drop for File {
 }
 impl File {
     pub fn open(pid: i32, tid: i32, file: &CStr) -> Option<Self> {
-        if pid == 0 {
-            return Self::open_path(c"/proc");
-        }
+        return_if!(pid == 0, Self::open_path(c"/proc"));
         Self::open_path(CStr::from_bytes_until_nul(&path(pid, tid, file)).ok()?)
     }
     pub fn open_path(path: &CStr) -> Option<Self> {

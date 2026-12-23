@@ -8,11 +8,11 @@ unsafe extern "C" {
     fn msync(p: Ptr, n: usize, flags: i32) -> i32;
 }
 unsafe fn stream(file: Ptr, expected: &[u8]) {
-    assert!(!file.is_null() && fileno(file) >= 0);
+    assert!(!file.is_null() && unsafe { fileno(file) } >= 0);
     let mut buf = [0; 64];
-    let n = fread(buf.as_mut_ptr(), 1, buf.len(), file);
+    let n = unsafe { fread(buf.as_mut_ptr(), 1, buf.len(), file) };
     assert_eq!(&buf[..n], expected);
-    assert_eq!(fclose(file), 0);
+    assert_eq!(unsafe { fclose(file) }, 0);
 }
 fn update(fd: i32, key: u32, value: u64) {
     unsafe {
@@ -24,9 +24,9 @@ fn update(fd: i32, key: u32, value: u64) {
 }
 unsafe fn lookup(fd: i32, key: u32) -> u64 {
     assert!(is_map(fd));
-    let p = bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast(), true);
+    let p = unsafe { bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast(), true) };
     assert!(!p.is_null());
-    p.cast::<u64>().read_unaligned()
+    unsafe { p.cast::<u64>().read_unaligned() }
 }
 
 #[test]
@@ -176,11 +176,13 @@ fn redirected(path: &CStr) -> Option<String> {
     Some(cstr(&out).unwrap().to_str().unwrap().to_string())
 }
 unsafe fn open_at(path: &CStr) -> File {
-    let fd = call(
-        OPENAT,
-        [AT_FDCWD, path.as_ptr() as i64, CLOEXEC.into(), 0, 0, 0],
-    );
-    File::from_raw_fd(check(fd))
+    let fd = unsafe {
+        call(
+            OPENAT,
+            [AT_FDCWD, path.as_ptr() as i64, CLOEXEC.into(), 0, 0, 0],
+        )
+    };
+    unsafe { File::from_raw_fd(check(fd)) }
 }
 #[test]
 fn synthetic_files() {
@@ -377,28 +379,25 @@ fn tracepoint_ids() {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
         unsafe extern "C" fn count(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-            *p.cast::<i32>() += 1;
+            unsafe { *p.cast::<i32>() += 1 };
             0
         }
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
-        assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_backend(ctx, 2);
+        assert_eq!(unsafe { bpftime_trace_register(ctx) }, 0);
+        let t = unsafe { bpftime_backend(ctx, 2) };
         assert!(!t.is_null());
         let mut calls = 0i32;
         let mut link = (count as Run, (&raw mut calls).cast::<c_void>());
-        let id = check(bpftime_trace_attach(
-            &*t.cast(),
-            2,
-            Some(probe),
-            (&raw mut link).cast(),
-        ));
+        let id = check(unsafe {
+            bpftime_trace_attach(&*t.cast(), 2, Some(probe), (&raw mut link).cast())
+        });
         let mut args = [0; 10];
         args[0] = READ;
-        bpftime_trace_dispatch(&*t.cast(), &args);
+        bpftime_trace_dispatch(unsafe { &*t.cast() }, &args);
         assert_eq!(calls, 1);
-        assert_eq!(bpftime_trace_detach(t, id), 0);
-        bpftime_ctx_destroy(ctx);
+        assert_eq!(unsafe { bpftime_trace_detach(t, id) }, 0);
+        unsafe { bpftime_ctx_destroy(ctx) };
     }
 
     let parse = bpftime_trace_parse;
@@ -497,15 +496,13 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         let src = data.cast::<u64>();
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
-        let read = |p| bpftime_runtime::probe(addr, 8, p);
-        if read(src as usize) == 0 && dst == *src && read(1) == -i64::from(EFAULT) {
-            *src += 1;
+        let read = |p| unsafe { bpftime_runtime::probe(addr, 8, p) };
+        if read(src as usize) == 0 && dst == unsafe { *src } && read(1) == -i64::from(EFAULT) {
+            unsafe { *src += 1 };
         }
         0
     }
-    if option_env!("BPFTIME_CHECK_READ") == Some("0") {
-        return;
-    }
+    return_if!(option_env!("BPFTIME_CHECK_READ") == Some("0"));
     session(|| unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(bpftime_trace_register(ctx), 0);

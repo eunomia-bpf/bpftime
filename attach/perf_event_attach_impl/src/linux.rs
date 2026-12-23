@@ -18,6 +18,7 @@ type Ptr = *mut u8;
 type Name = *const c_char;
 type Comm = [c_char; 16];
 use bpftime_runtime::*;
+#[allow(unsafe_code)]
 unsafe extern "C" {
     safe fn getpagesize() -> i32;
 }
@@ -26,36 +27,30 @@ fn env(name: &CStr, default: u64) -> u64 {
         .filter(|&v| v != 0)
         .unwrap_or(default)
 }
-#[forbid(unsafe_code)]
 fn stack_bytes() -> u32 {
     env(c"BPFTIME_PERF_STACK_BYTES", 32768).clamp(1024, 65528) as u32 & !7
 }
-#[forbid(unsafe_code)]
 fn ring_pages(stack: u32, page: usize) -> usize {
     let page = if page == 0 { 4096 } else { page };
     let min = (2 * (stack as usize + 4096)).div_ceil(page);
     let pages = env(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(page) as u64);
     (pages as usize).max(min).min(1024).next_power_of_two()
 }
-#[forbid(unsafe_code)]
 fn comm_ptr(name: &Comm) -> Name {
     match name[0] {
         0 => null(),
         _ => name.as_ptr(),
     }
 }
+#[allow(unsafe_code)]
 unsafe fn drain_async(ctx: Ptr) -> usize {
     let raw_ring = bpftime_async_ring();
-    let Some(ring) = raw_ring.as_ref() else {
-        return 0;
-    };
+    let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let tls = helper_tls();
-    if tls.is_null() {
-        return 0;
-    }
+    return_if!(tls.is_null(), 0);
     let mut drained = 0;
     for i in 0..ring.capacity as i32 {
-        let Some(slot) = ring_slot(raw_ring, i).as_ref() else {
+        let Some(slot) = (unsafe { ring_slot(raw_ring, i).as_ref() }) else {
             continue;
         };
         let s = &slot.frame;
@@ -75,8 +70,8 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
             let n = s.ctx_len as usize;
             if s.target_ticket != 0 && n > 0 && n <= s.ctx_buf.len() {
                 let mut data = s.ctx_buf;
-                let depth = &raw mut (*tls).depth;
-                let prev = depth.replace(s.tail_call_depth.into());
+                let depth = unsafe { &raw mut (*tls).depth };
+                let prev = unsafe { depth.replace(s.tail_call_depth.into()) };
                 let vcpu = ring.real_ncpu as i32 + i;
                 let saved = override_vcpu(if s.tail_call_depth > 0 { vcpu } else { -1 });
                 let sample = PerfSample {
@@ -96,8 +91,8 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                     func_ip: s.func_ip,
                 };
                 let fd = s.target_prog_fd;
-                exec_sample(ctx.cast(), fd, s.target_ticket, &sample, &mut data[..n]);
-                depth.write(prev);
+                unsafe { exec_sample(ctx.cast(), fd, s.target_ticket, &sample, &mut data[..n]) };
+                unsafe { depth.write(prev) };
                 restore_vcpu(saved);
             }
             drained += 1;
@@ -116,6 +111,7 @@ struct Spec {
     rate: u64,
     freq: bool,
 }
+#[allow(unsafe_code)]
 impl Spec {
     fn key(&self) -> (i32, i64, i32) {
         (self.prog, self.config, self.target)
@@ -124,7 +120,7 @@ impl Spec {
     unsafe fn from_link(fd: i32) -> Option<Self> {
         let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
         enabled_event_target(event)?;
-        let sw = bpftime_perf_data(event).as_ref()?;
+        let sw = unsafe { bpftime_perf_data(event).as_ref() }?;
         matches!(sw.config, 0 | 1).then_some(Self {
             prog,
             config: sw.config,
@@ -180,17 +176,17 @@ pub fn bpftime_perf_event_new() -> *mut Sampler {
 }
 /// # Safety
 /// The caller owns the sampler and has stopped all users.
+#[allow(unsafe_code)]
 pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
     if !s.is_null() {
-        s.drop_in_place();
-        unmap(s, size_of::<Sampler>());
+        unsafe { s.drop_in_place() };
+        unsafe { unmap(s, size_of::<Sampler>()) };
     }
 }
+#[allow(unsafe_code)]
 impl Sampler {
     fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        if self.busy.swap(true, Acquire) {
-            return T::default();
-        }
+        return_if!(self.busy.swap(true, Acquire), T::default());
         // Only the thread that acquired busy may borrow the state.
         let result = f(unsafe { &mut *self.state.get() });
         self.busy.store(false, Release);
@@ -205,13 +201,12 @@ impl Sampler {
 }
 /// # Safety
 /// Keep the sampler and the attachment context live during dispatch.
+#[allow(unsafe_code)]
 pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: bool) -> usize {
-    let Some(s) = s.as_ref() else { return 0 };
+    let s = some_or_return!(unsafe { s.as_ref() }, 0);
     s.with(|v| {
-        let count = drain_async(ctx);
-        if only_async {
-            return count;
-        }
+        let count = unsafe { drain_async(ctx) };
+        return_if!(only_async, count);
         let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {
             let Task { pid, tid, spec, .. } = task;
             let mut data = registers(regs, if spec.freq { 0 } else { spec.rate });
@@ -229,18 +224,16 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
                 ktime_ns: time,
                 ..PerfSample::default()
             };
-            exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data);
+            unsafe { exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data) };
         };
         v.drain(emit);
         let now = clock(1);
-        if now.wrapping_sub(v.last) < 5_000_000 {
-            return count;
-        }
+        return_if!(now.wrapping_sub(v.last) < 5_000_000, count);
         v.last = now;
         v.specs.clear();
         let mut fd = bpftime_next_live(0);
         while fd >= 0 {
-            if let Some(spec) = Spec::from_link(fd) {
+            if let Some(spec) = unsafe { Spec::from_link(fd) } {
                 v.specs.find_or_push(|s| s.key() == spec.key(), spec);
             }
             fd = bpftime_next_live(fd + 1);
@@ -258,7 +251,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
         }
         if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
             v.reconciled = now;
-            ctx_run(ctx.cast(), 2, -1);
+            unsafe { ctx_run(ctx.cast(), 2, -1) };
             v.reconcile(now);
         }
         v.drain(emit);

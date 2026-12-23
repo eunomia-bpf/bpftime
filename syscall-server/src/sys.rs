@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::CStr;
-
-// Keep small error guards at the call site, as in the runtime.
-macro_rules! return_if {
-    ($condition:expr $(, $value:expr)?) => {
-        if $condition {
-            return $($value)?;
-        }
-    };
-}
-pub(super) use return_if;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
-#[cfg(target_os = "macos")]
-const UL_COMPARE_AND_WAIT: u32 = 1 | 0x01000000; // ULF_NO_ERRNO
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
@@ -44,6 +33,7 @@ fn signal_word(word: *mut u32, value: u32, wake: bool) {
     }
     #[cfg(target_os = "macos")]
     unsafe {
+        const UL_COMPARE_AND_WAIT: u32 = 1 | 0x01000000; // ULF_NO_ERRNO
         if wake {
             let flags = if value == 1 { 0 } else { 0x100 }; // ULF_WAKE_ALL
             __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0);
@@ -75,7 +65,7 @@ pub(super) fn init_once(
         }
     }
     // A recursive call from setup cannot wait on itself.
-    return_if!(current == 1 && recursive(), false);
+    bpftime_runtime::return_if!(current == 1 && recursive(), false);
     while current == 1 {
         wait_word(state.as_ptr().cast(), 1);
         current = state.load(Acquire);
@@ -268,13 +258,11 @@ pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
     (fd >= 0).then(|| Fd(fd)).ok_or(fd)
 }
 
-#[forbid(unsafe_code)]
 pub(super) fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
     parts.iter().try_fold(0, |at, part| append(buf, at, part))
 }
 
 // Append to a NUL-terminated path, keeping the terminator even on errors.
-#[forbid(unsafe_code)]
 pub(super) fn append(buf: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize> {
     let end = at.checked_add(bytes.len())?;
     *buf.get_mut(end)? = 0;
@@ -299,22 +287,24 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
         #[cfg_attr(target_arch = "x86_64", link_name = "lstat$INODE64")]
         fn lstat(path: Name, st: *mut Stat) -> i32;
     }
-    let rc = match n {
-        // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW | CLOEXEC
-        OPENAT if c & 0o2000 != 0 => {
-            open(b as Name, 1 | 0x200 | 8 | 4 | 0x100 | 0x1000000, d as i32) as i64
+    let rc = unsafe {
+        match n {
+            // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW | CLOEXEC
+            OPENAT if c & 0o2000 != 0 => {
+                open(b as Name, 1 | 0x200 | 8 | 4 | 0x100 | 0x1000000, d as i32) as i64
+            }
+            CLOSE => close(a as i32) as i64,
+            WRITE => write(a as i32, (b as *const u8).cast(), c as usize) as i64,
+            MKDIRAT => mkdir(b as Name, c as u16) as i64,
+            RENAMEAT => rename(b as Name, d as Name) as i64,
+            FLOCK => flock(a as i32, b as i32) as i64,
+            FSTAT => fstat(a as i32, b as *mut Stat) as i64,
+            FSTATAT => lstat(b as Name, c as *mut Stat) as i64,
+            _ => return -78,
         }
-        CLOSE => close(a as i32) as i64,
-        WRITE => write(a as i32, (b as *const u8).cast(), c as usize) as i64,
-        MKDIRAT => mkdir(b as Name, c as u16) as i64,
-        RENAMEAT => rename(b as Name, d as Name) as i64,
-        FLOCK => flock(a as i32, b as i32) as i64,
-        FSTAT => fstat(a as i32, b as *mut Stat) as i64,
-        FSTATAT => lstat(b as Name, c as *mut Stat) as i64,
-        _ => return -78,
     };
     if rc < 0 {
-        -i64::from(*super::__errno_location())
+        -i64::from(unsafe { *super::__errno_location() })
     } else {
         rc
     }

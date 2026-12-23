@@ -23,27 +23,10 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
-// Short-circuit validation without evaluating the error path on success.
-macro_rules! return_if {
-    ($condition:expr) => {
-        return_if!($condition, ())
-    };
-    ($condition:expr, $value:expr $(,)?) => {
-        if $condition {
-            return $value;
-        }
-    };
-}
-
-// A failed lookup at the ABI edge must return the caller's sentinel.
-macro_rules! some_or_return {
-    ($value:expr, $miss:expr $(,)?) => {
-        match $value {
-            Some(v) => v,
-            None => return $miss,
-        }
-    };
-}
+#[macro_use(return_if, some_or_return)]
+extern crate bpftime_attach_common;
+#[doc(hidden)]
+pub use bpftime_attach_common::{return_if, some_or_return};
 
 // Preserve the negative status when a fallible operation reaches an ABI callback.
 macro_rules! status {
@@ -98,7 +81,11 @@ pub mod btf;
 use bpftime_attach_common::tls;
 pub use btf::TaskStruct;
 mod config;
-#[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
+#[allow(
+    clippy::missing_safety_doc,
+    unsafe_code,
+    reason = "See crate safety contract"
+)]
 mod ffi;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod handler;
@@ -156,6 +143,7 @@ const INVALID: i32 = -sys::EINVAL as i32;
 const MISSING: i32 = -sys::ENOENT as i32;
 // Consume each value before the next getenv. As in C, callers must keep
 // the environment stable during startup/reload.
+#[allow(unsafe_code)]
 pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
     extern "C" {
         fn getenv(name: Name) -> Name;
@@ -163,25 +151,31 @@ pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
     let p = unsafe { getenv(key.as_ptr()) };
     read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
 }
+#[allow(unsafe_code)]
 pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
-    CStr::from_ptr(p).to_bytes()
+    unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array.00101")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+#[allow(unsafe_code)]
 static START: unsafe extern "C" fn() = startup;
+#[allow(unsafe_code)]
 unsafe extern "C" fn startup() {
     extern "C" {
         fn pthread_atfork(a: extern "C" fn(), b: usize, c: unsafe extern "C" fn()) -> i32;
     }
     #[cfg(target_os = "linux")]
-    sys::helpers::init_vdso();
-    defaults();
-    PROCESS
-        .fork_ready
-        .store(pthread_atfork(before_fork, 0, after_fork) == 0, Release);
+    unsafe {
+        sys::helpers::init_vdso()
+    };
+    unsafe { defaults() };
+    PROCESS.fork_ready.store(
+        (unsafe { pthread_atfork(before_fork, 0, after_fork) }) == 0,
+        Release,
+    );
 }
 
 #[cfg(test)]

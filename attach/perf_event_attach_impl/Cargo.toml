@@ -22,3 +22,6 @@ bpftime_attach_common = { path = "../common" }
 [dependencies]
 bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
 bpftime_runtime = { path = "../../runtime" }
+
+[lints]
+workspace = true

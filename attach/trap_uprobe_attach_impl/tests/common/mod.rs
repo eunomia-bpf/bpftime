@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 // Keep a relocatable entry even when the body becomes a tail branch.
 // AArch64 rejects system instructions, including the architectural NOP.
 #[inline(always)]

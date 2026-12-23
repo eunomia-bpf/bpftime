@@ -60,8 +60,8 @@ fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Trace {
     where
         F: Fn(usize, &[u8]) -> R,
     {
-        let f = &*data.cast::<F>();
-        f(i, core::slice::from_raw_parts(ctx.cast(), len));
+        let f = unsafe { &*data.cast::<F>() };
+        f(i, unsafe { core::slice::from_raw_parts(ctx.cast(), len) });
     }
     extern "C" fn store(_: Addr, _: usize, _: Addr) {}
     Trace {
@@ -215,9 +215,7 @@ fn overrides_and_failed_exit_preserve_errno() {
             errno.set(5);
             if phase.is_some() {
                 unsafe {
-                    let Some(state) = state().as_ref() else {
-                        return -22;
-                    };
+                    let state = bpftime_runtime::some_or_return!(state().as_ref(), -22);
                     let cb = &state.override_cb;
                     cb.set.unwrap()(cb.data, 0, 42);
                 }

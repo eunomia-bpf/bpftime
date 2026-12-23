@@ -24,9 +24,9 @@ in `46a59f5` so callers can distinguish current behavior from migration targets.
 - **Never add a mechanism to improve a metric.** First delete the work or
   state that creates the cost. Do not trade a smaller resident set or fewer
   function annotations for extra pools, bitmaps, caches, shims or state machines.
-- Require `#![forbid(unsafe_code)]` throughout `shm/`, `map/`, `handler/`
-  and `prog/`. Confine unavoidable `unsafe` to the smallest OS and memory
-  operations in `sys/` and foreign calls in `ffi.rs`. Count unsafe functions,
+- Inherit `unsafe_code = "deny"` and `unsafe_op_in_unsafe_fn = "deny"` from
+  the workspace. Limit exceptions to foreign calls, OS interfaces and raw
+  memory access. Use explicit blocks even in unsafe functions. Count unsafe functions,
   blocks, implementations and raw pointers across the whole change. Replacing
   `unsafe fn` with `fn { unsafe { ... } }` alone removes no safety obligation.
 

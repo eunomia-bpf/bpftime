@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![deny(unsafe_code)]
 #![no_std]
 #![cfg(all(
     target_os = "linux",

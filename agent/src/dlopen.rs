@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use bpftime_attach_common::elf;
 use core::{arch::naked_asm, mem::transmute};
@@ -12,7 +13,7 @@ mod startup {
     #[no_mangle]
     unsafe extern "C" fn bpftime_hooked_main(n: i32, v: *mut Args, e: *mut Args) -> i32 {
         start_preload();
-        transmute::<Ptr, Main>(MAIN.load(Acquire))(n, v, e)
+        unsafe { transmute::<Ptr, Main>(MAIN.load(Acquire))(n, v, e) }
     }
     #[no_mangle]
     unsafe extern "C" fn __libc_start_main(
@@ -25,11 +26,12 @@ mod startup {
         s: Ptr,
     ) -> i32 {
         MAIN.store(main as Ptr, Release);
-        let start: Start = transmute(next(c"__libc_start_main"));
-        let argv = (n > 0 && !v.is_null() && !(*v).is_null()).then(|| CStr::from_ptr(*v));
+        let start: Start = unsafe { transmute(next(c"__libc_start_main")) };
+        let argv = (n > 0 && !v.is_null() && !unsafe { (*v).is_null() })
+            .then(|| unsafe { CStr::from_ptr(*v) });
         let skip = skip_agent(argv);
         let entry = if skip { main } else { bpftime_hooked_main };
-        start(entry, n, v, i, f, r, s)
+        unsafe { start(entry, n, v, i, f, r, s) }
     }
 }
 
@@ -48,7 +50,6 @@ pub(super) fn read_exe(buf: &mut [u8]) -> &[u8] {
     buf.get(..n as usize).unwrap_or_default()
 }
 
-#[forbid(unsafe_code)]
 fn expand(mut rest: &[u8], origin: &[u8], path: &mut [u8]) -> Option<Args> {
     let mut used = 0;
     while let Some((byte, tail)) = rest.split_first() {
@@ -87,12 +88,12 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
     let info_len = info.len();
     let ptr = info.as_mut_ptr();
     if origin {
-        let dir = if bytes(*map.cast::<Args>().add(1)).is_empty() {
+        let dir = if unsafe { bytes(*map.cast::<Args>().add(1)) }.is_empty() {
             let exe = read_exe(info);
             (exe.len() < MAX).then_some(())?;
             exe.rsplitn(2, |&b| b == b'/').nth(1)?
         } else {
-            (dlinfo(map, 6, ptr.cast()) == 0).then_some(())?;
+            (unsafe { dlinfo(map, 6, ptr.cast()) } == 0).then_some(())?;
             CStr::from_bytes_until_nul(info).ok()?.to_bytes()
         };
         return expand(name.to_bytes(), dir, path);
@@ -100,12 +101,12 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
     let count = dirs.count as usize;
     (count <= info_len.checked_sub(size_of::<Dirs>())? / size_of::<Entry>()).then_some(())?;
     let header = ptr.cast::<Dirs>();
-    let entries = header.add(1).cast::<Entry>();
-    header.write(dirs);
-    (dlinfo(map, 4, ptr.cast()) == 0).then_some(())?;
+    let entries = unsafe { header.add(1) }.cast::<Entry>();
+    unsafe { header.write(dirs) };
+    (unsafe { dlinfo(map, 4, ptr.cast()) } == 0).then_some(())?;
     let file = name.to_bytes_with_nul();
-    for entry in core::slice::from_raw_parts(entries, count) {
-        let dir = bytes(entry.name);
+    for entry in unsafe { core::slice::from_raw_parts(entries, count) } {
+        let dir = unsafe { bytes(entry.name) };
         if entry.name.is_null() || entry.flags & 0x40 != 0 || dir.len() + file.len() >= MAX {
             continue;
         }
@@ -114,7 +115,9 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
         tail[0] = b'/';
         tail[1..=file.len()].copy_from_slice(file);
         let p = path.as_ptr();
-        if linux!(269, 48, -100isize, p, 0, 0, 0, 0) == 0 && !wrong_arch(CStr::from_ptr(p.cast())) {
+        if unsafe { linux!(269, 48, -100isize, p, 0, 0, 0, 0) } == 0
+            && !wrong_arch(unsafe { CStr::from_ptr(p.cast()) })
+        {
             return Some(p.cast());
         }
     }
@@ -122,22 +125,18 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
 }
 
 unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
-    if name.is_null() {
-        return open(name, flags);
-    }
-    let filename = CStr::from_ptr(name);
+    return_if!(name.is_null(), unsafe { open(name, flags) });
+    let filename = unsafe { CStr::from_ptr(name) };
     let file = filename.to_bytes();
     let origin =
         file.windows(7).any(|w| w == b"$ORIGIN") || file.windows(9).any(|w| w == b"${ORIGIN}");
     if !origin {
-        if file.contains(&b'/') || flags & NOLOAD != 0 {
-            return open(name, flags);
-        }
+        return_if!(file.contains(&b'/') || flags & NOLOAD != 0, unsafe {
+            open(name, flags)
+        });
         // Only the loader knows every alias of a loaded object, including DT_SONAME.
-        let handle = open(name, flags | NOLOAD);
-        if !handle.is_null() {
-            return handle;
-        }
+        let handle = unsafe { open(name, flags | NOLOAD) };
+        return_if!(!handle.is_null(), handle);
         // The next loader call replaces the speculative error. Calling dlerror
         // here would format it and set errno to ENOENT.
     }
@@ -146,29 +145,27 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
         size: MAX,
         count: 0,
     };
-    if dladdr1(caller, &mut elf::DlInfo::default(), &mut map, 2) == 0
+    if unsafe { dladdr1(caller, &mut elf::DlInfo::default(), &mut map, 2) } == 0
         || map.is_null()
         || !origin
-            && (dlinfo(map, 5, (&raw mut dirs).cast()) != 0
+            && (unsafe { dlinfo(map, 5, (&raw mut dirs).cast()) } != 0
                 || dirs.size < core::mem::size_of::<Dirs>()
                 || dirs.size > isize::MAX as usize - MAX)
     {
-        return open(name, flags);
+        return unsafe { open(name, flags) };
     }
     // Keep both PATH_MAX buffers off the host stack.
     let len = MAX + dirs.size;
-    let mem = linux!(9, 222, 0, len, 3, 0x22, -1isize, 0);
-    if mem < 0 {
-        return open(name, flags);
-    }
+    let mem = unsafe { linux!(9, 222, 0, len, 3, 0x22, -1isize, 0) };
+    return_if!(mem < 0, unsafe { open(name, flags) });
     let path = core::ptr::NonNull::new(mem as *mut u8)
         .and_then(|p| {
-            let buf = core::slice::from_raw_parts_mut(p.as_ptr(), len);
-            resolve(map, dirs, buf, filename, origin)
+            let buf = unsafe { core::slice::from_raw_parts_mut(p.as_ptr(), len) };
+            unsafe { resolve(map, dirs, buf, filename, origin) }
         })
         .unwrap_or(name);
-    let h = open(path, flags);
-    linux!(11, 215, mem, len, 0, 0, 0, 0);
+    let h = unsafe { open(path, flags) };
+    unsafe { linux!(11, 215, mem, len, 0, 0, 0, 0) };
     h
 }
 
@@ -191,10 +188,12 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
         open = next(c"dlopen");
         NEXT.store(open, Release);
     }
-    let open = transmute::<Ptr, Option<Open>>(open);
-    let h = open.map_or(null_mut(), |f| open_by_name(f, name, flags, caller));
+    let open = unsafe { transmute::<Ptr, Option<Open>>(open) };
+    let h = open.map_or(null_mut(), |f| unsafe {
+        open_by_name(f, name, flags, caller)
+    });
     if refresh && !h.is_null() && !PENDING.load(SeqCst) {
-        update_session(LATE, null());
+        unsafe { update_session(LATE, null()) };
     }
     loader_depth(-1);
     h
@@ -202,18 +201,14 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
 
 pub(super) fn resident() -> Ptr {
     unsafe extern "C" fn visit(info: &elf::Module, _: usize, data: Ptr) -> i32 {
-        let (own, found) = &mut *data.cast::<(Args, Ptr)>();
+        let (own, found) = unsafe { &mut *data.cast::<(Args, Ptr)>() };
         let name = info.name;
-        let file = bytes(name);
-        if file.is_empty() || file == bytes(*own) {
-            return 0;
-        }
-        let h = dlopen(name, NOLOAD | 2);
-        if h.is_null() {
-            return 0;
-        }
-        *found = dlsym(h, CONTROL.as_ptr());
-        dlclose(h);
+        let file = unsafe { bytes(name) };
+        return_if!(file.is_empty() || file == unsafe { bytes(*own) }, 0);
+        let h = unsafe { dlopen(name, NOLOAD | 2) };
+        return_if!(h.is_null(), 0);
+        *found = unsafe { dlsym(h, CONTROL.as_ptr()) };
+        unsafe { dlclose(h) };
         (!found.is_null() && *found != bpftime_agent_control as Ptr).into()
     }
     let mut info = elf::DlInfo::default();

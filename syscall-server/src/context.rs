@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! One context per process. Handler results use the kernel convention until
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
@@ -50,7 +51,7 @@ static KERNEL: AtomicBool = AtomicBool::new(false);
 unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) -> usize {
     let len = n.min(size_of::<T>());
     if len != 0 {
-        copy_nonoverlapping(p, core::ptr::from_mut(dst).cast(), len);
+        unsafe { copy_nonoverlapping(p, core::ptr::from_mut(dst).cast(), len) };
     }
     len
 }
@@ -65,7 +66,7 @@ fn native<T: From<i32> + PartialEq>(rc: T) -> T {
         rc
     }
 }
-#[cfg(any(not(test), native_tests))]
+#[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 fn edge(rc: i64) -> i64 {
     if (-4095..0).contains(&rc) {
         posix(rc as i32) as i64
@@ -103,8 +104,8 @@ macro_rules! originals {
             use super::*;
             pub(super) fn address() -> Ptr { address!($name) }
             pub(super) unsafe fn call($($arg: $ty),*) -> $ret {
-                match symbol!(address(), ($($ty),*) -> $ret) {
-                    Some(call) => call($($arg),*),
+                match unsafe { symbol!(address(), ($($ty),*) -> $ret) } {
+                    Some(call) => unsafe { call($($arg),*) },
                     None => { posix(-ENOSYS); $fail }
                 }
             }
@@ -128,7 +129,7 @@ originals! {
     fopen(path: Name, mode: Name) -> Ptr = null_mut();
 }
 unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
-    native(syscall::call(n, a, b, c, d, e, f))
+    native(unsafe { syscall::call(n, a, b, c, d, e, f) })
 }
 
 extern "C" fn disable() {
@@ -149,7 +150,7 @@ fn init() -> bool {
 /// # Safety
 /// The caller must hold the lifecycle lock for exclusive access to the startup configuration.
 pub(super) unsafe fn configure() {
-    let config = &mut *bpftime_config();
+    let config = unsafe { &mut *bpftime_config() };
     apply_config(config);
     config.external_btf = utils::with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
 }

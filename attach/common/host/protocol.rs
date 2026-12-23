@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Shared by the host and the standalone passes. Only the plugin boundary
 //! needs NUL-terminated JSON buffers.
-#![forbid(unsafe_code)]
 use crate::json::Json;
 use std::ffi::{CStr, CString};
 use std::fmt::Write;

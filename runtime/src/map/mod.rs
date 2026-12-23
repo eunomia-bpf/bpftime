@@ -18,13 +18,14 @@ mod tests;
 // Either end can be a live map value. The existing byte helpers treat their
 // other operand as private, so transfer one word at a time through the stack.
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_bytes(dst: Data, src: Key, len: usize) {
     let mut word = [0u8; 8];
     let mut off = 0;
     while off < len {
         let n = (len - off).min(8);
-        crate::sys::atomic_load_bytes(src.add(off), word.as_mut_ptr(), n);
-        crate::sys::atomic_store_bytes(dst.add(off), word.as_ptr(), n);
+        unsafe { crate::sys::atomic_load_bytes(src.add(off), word.as_mut_ptr(), n) };
+        unsafe { crate::sys::atomic_store_bytes(dst.add(off), word.as_ptr(), n) };
         off += n;
     }
 }

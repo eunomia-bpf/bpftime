@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 pub(crate) use bpftime_vm::Insn;
 
 // LDDW pseudo map fd (1) and map value (2) both retain the map.

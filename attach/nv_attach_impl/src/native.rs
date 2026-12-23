@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
 use crate::{
     device,
@@ -214,7 +215,7 @@ fn array() -> MapAttr {
 unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
     unsafe extern "C" fn emit(data: *const u8, len: u64, ctx: *mut ()) {
         if len == 8 {
-            *ctx.cast::<u64>() += data.cast::<u64>().read_unaligned();
+            unsafe { *ctx.cast::<u64>() += data.cast::<u64>().read_unaligned() };
         }
     }
 

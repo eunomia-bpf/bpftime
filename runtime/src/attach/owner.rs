@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Backend objects and private data remain live through the last detach.
 use super::AttachRegistry;
 use crate::prog::helpers::algorithms::EFAULT;
 use crate::{
     handler::storage,
     prog::instruction_bytes,
-    shm::{segment, session},
+    shm::segment,
     sys::{self, platform, EINVAL},
     *,
 };
@@ -65,14 +66,16 @@ struct Link<'a> {
     ctx: &'a Context,
     active: ExecutionCount,
 }
-#[forbid(unsafe_code)]
 fn valid(bindings: &[(i32, u64); 3]) -> bool {
     bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
 pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
-    let state = some_or_return!(sys::task::bpftime_callback_state().as_ref(), -EINVAL as u64);
+    let state = some_or_return!(
+        unsafe { sys::task::bpftime_callback_state().as_ref() },
+        -EINVAL as u64
+    );
     let cb = &state.override_cb;
-    some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v);
+    unsafe { some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v) };
     0
 }
 fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
@@ -121,7 +124,6 @@ fn current<T>(
     }
     (use_ctx(c), lease)
 }
-#[forbid(unsafe_code)]
 fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
     let c = c?;
     c.backends.get(c.registry.lookup(ty) as usize)
@@ -148,11 +150,10 @@ impl Ops {
     /// # Safety
     /// The context must be exclusive. Keep the object and callbacks valid through detach.
     pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        let c = some_or_return!(ctx.cast::<Context>().as_mut(), INVALID);
+        let c = some_or_return!(unsafe { ctx.cast::<Context>().as_mut() }, INVALID);
         c.register(*self, types, obj)
     }
 }
-#[forbid(unsafe_code)]
 impl Context {
     fn backends(&self) -> impl Iterator<Item = &Backend> {
         self.backends.iter().take(self.len)
@@ -214,10 +215,10 @@ impl Context {
     }
 }
 pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
-    backend(ctx.cast::<Context>().as_ref(), ty).map_or(null_mut(), |b| b.object)
+    backend(unsafe { ctx.cast::<Context>().as_ref() }, ty).map_or(null_mut(), |b| b.object)
 }
 pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
-    let c = some_or_return!(ctx.cast::<Context>().as_ref(), null_mut());
+    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, null_mut());
     let mut frame = None;
     let _lease = Execution::enter(&c.readers, &mut frame);
     c.program(fd)
@@ -284,7 +285,6 @@ impl Context {
 
 #[derive(Default)]
 struct ExecutionCount(AtomicU64);
-#[forbid(unsafe_code)]
 impl ExecutionCount {
     fn pin(&self) {
         return_if!(self.acquire(false));
@@ -309,7 +309,6 @@ pub(crate) struct LeaseFrame {
 }
 pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
 use sys::task::leases;
-#[forbid(unsafe_code)]
 impl<'a> Execution<'a> {
     fn enter(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
         count.pin();
@@ -325,7 +324,6 @@ impl<'a> Execution<'a> {
         Self(frame, &count.0)
     }
 }
-#[forbid(unsafe_code)]
 impl Drop for Execution<'_> {
     fn drop(&mut self) {
         if let Some(h) = leases() {
@@ -351,7 +349,7 @@ pub(crate) extern "C" fn before_fork() {
 }
 
 pub(crate) unsafe extern "C" fn after_fork() {
-    sys::task::reset_identity();
+    unsafe { sys::task::reset_identity() };
     #[cfg(target_os = "linux")]
     if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
         // The inherited mapping is already live. Join its atomic peer set
@@ -366,46 +364,45 @@ pub(crate) unsafe extern "C" fn after_fork() {
         } else {
             // Detached or unable to join. Keep the child inert.
             bind_log_ring(null_mut());
-            session::INITIALIZED.store(false, Release);
-            segment::close_session();
+            shm::session::INITIALIZED.store(false, Release);
+            unsafe { segment::close_session() };
         }
     }
     ADMISSION.store(0, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.
     let mut p = leases().map_or(null_mut(), |h| h.load(Acquire).cast::<LeaseFrame>());
-    while let Some(frame) = p.as_ref() {
-        (*frame.count).pin();
+    while let Some(frame) = unsafe { p.as_ref() } {
+        unsafe { (*frame.count).pin() };
         p = frame.prev;
     }
     if let Some(k) = kernel() {
-        (k.after_fork)();
+        unsafe { (k.after_fork)() };
     }
 }
 pub unsafe fn exec_sample<T>(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
-    let Some(c) = ctx.cast::<Context>().as_ref() else {
+    let Some(c) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return;
     };
     let t = tls();
     return_if!(t.is_null());
-    let slot = &raw mut (*t).sample;
-    let old = slot.replace(sample);
+    let slot = unsafe { &raw mut (*t).sample };
+    let old = unsafe { slot.replace(sample) };
     for retry in [false, true] {
         if retry {
-            ctx_run(ctx, 2, -1);
+            unsafe { ctx_run(ctx, 2, -1) };
         }
         let mut frame = None;
         let _lease = Execution::enter(&c.readers, &mut frame);
-        if let Some(p) = c.program(fd).as_ref() {
+        if let Some(p) = unsafe { c.program(fd).as_ref() } {
             if ticket == 0 || p.ticket == ticket {
                 let ctx = data.as_mut_ptr().cast();
-                rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut());
+                unsafe { rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut()) };
             }
             break;
         }
     }
-    slot.write(old);
+    unsafe { slot.write(old) };
 }
-#[forbid(unsafe_code)]
 pub(crate) fn attached_program(
     fd: i32,
     frame: &mut Option<LeaseFrame>,
@@ -413,13 +410,14 @@ pub(crate) fn attached_program(
     current(frame, |c| c.map_or(core::ptr::null(), |c| c.program(fd)))
 }
 pub(crate) unsafe fn destroy_program(owner: *const u8) {
+    return_if!(owner.is_null());
     let p = owner.cast_mut().cast::<ProgState>();
-    rs_prog_unload(&mut *p, true);
-    sys::shm::munmap(p.cast(), size_of::<ProgState>() + 40 + (*p).count * 8);
+    unsafe { rs_prog_unload(&mut *p, true) };
+    unsafe { sys::shm::munmap(p.cast(), size_of::<ProgState>() + 40 + (*p).count * 8) };
 }
 unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
-    return_if!(name.is_null() || f.is_null(), INVALID);
-    register_helper(&mut *p.cast(), id, name, f)
+    return_if!(p.is_null() || name.is_null() || f.is_null(), INVALID);
+    unsafe { register_helper(&mut *p.cast(), id, name, f) }
 }
 // Snapshot the handler before callbacks can release or reuse its descriptor.
 fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
@@ -444,15 +442,17 @@ pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program,
         code.is_empty() || !code.len().is_multiple_of(8),
         Err(INVALID)
     );
-    load_code(
-        None,
-        fd,
-        None,
-        name.as_ptr(),
-        name.to_bytes().len().min(39),
-        code.as_ptr(),
-        code.len() / 8,
-    )
+    unsafe {
+        load_code(
+            None,
+            fd,
+            None,
+            name.as_ptr(),
+            name.to_bytes().len().min(39),
+            code.as_ptr(),
+            code.len() / 8,
+        )
+    }
 }
 unsafe fn load_code(
     c: Option<&Context>,
@@ -494,21 +494,23 @@ unsafe fn load_code(
         Err(if rc < 0 { rc } else { MISSING })
     }
 }
-#[forbid(unsafe_code)]
 pub(crate) fn create_program(fd: i32) -> Program {
     let h = some_or_return!(handler(fd, 3).ok(), null_mut());
     current(&mut None, |c| load(c, fd, &h).unwrap_or(null_mut())).0
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
-    let l = &*data.cast::<Link>();
+    let l = some_or_return!(unsafe { data.cast::<Link>().as_ref() }, INVALID);
     let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
     let mut frame = None;
     let _lease = Execution::enter(&l.active, &mut frame);
     return_if!(!valid(&l.bindings), MISSING);
     let signal = l.backend.ops.signal;
-    let out = some_or_return!(out.as_mut(), if signal { -ENOTSUP as i32 } else { INVALID });
+    let out = some_or_return!(
+        unsafe { out.as_mut() },
+        if signal { -ENOTSUP as i32 } else { INVALID }
+    );
     let prev = t.entry.replace((mem as u64, n, data));
-    let rc = with_window(|| rs_exec(&*l.program, mem, n, out, signal, data));
+    let rc = unsafe { with_window(|| rs_exec(&*l.program, mem, n, out, signal, data)) };
     t.entry.set(prev);
     rc
 }
@@ -529,7 +531,6 @@ fn arm_cuda(c: &Context, b: &Backend, event: Ptr, p: &ProgState, ty: i32) -> i32
 }
 
 struct Message<'a>(core::slice::IterMut<'a, u8>);
-#[forbid(unsafe_code)]
 impl Message<'_> {
     fn append(&mut self, bytes: &[u8]) -> core::fmt::Result {
         for &b in bytes {
@@ -538,7 +539,6 @@ impl Message<'_> {
         Ok(())
     }
 }
-#[forbid(unsafe_code)]
 impl Write for Message<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         self.append(s.as_bytes())
@@ -602,7 +602,6 @@ impl<'a> Link<'a> {
     }
 }
 impl Slot<'_> {
-    #[forbid(unsafe_code)]
     fn unpublish(&self) -> bool {
         return_if!(!matches!(self.owner.get(), Owner::Program(_)), false);
         self.published.store(null_mut(), SeqCst);
@@ -646,7 +645,6 @@ impl Slot<'_> {
         }
     }
 }
-#[forbid(unsafe_code)]
 fn quiescent(c: &Context, close: bool) -> bool {
     return_if!(!close, !c.readers.busy());
     let gate = ADMISSION.compare_exchange(0, CLOSED, Acquire, Relaxed);
@@ -660,7 +658,6 @@ fn quiescent(c: &Context, close: bool) -> bool {
     ADMISSION.fetch_and(!CLOSED, Release);
     idle
 }
-#[forbid(unsafe_code)]
 fn reset(c: &Context, action: i32) -> i32 {
     let (refresh, close) = (action == 0, action == 6);
     let slots = c.slots();
@@ -695,7 +692,6 @@ fn reset(c: &Context, action: i32) -> i32 {
     retired.for_each(Slot::clear);
     0
 }
-#[forbid(unsafe_code)]
 fn pass(c: &Context, action: i32, fd: i32) -> i32 {
     if action == 3 {
         let s = some_or_return!(c.slots().get(fd as usize), MISSING);
@@ -750,7 +746,7 @@ fn emit(msg: &[u8]) {
     unsafe { log_emit(3, msg) }
 }
 pub unsafe fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
-    let c = some_or_return!(ctx.cast::<Context>().as_ref(), INVALID);
+    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, INVALID);
     let busy = if action == 1 { 0 } else { -EBUSY as i32 };
     return_if!(!c.busy.acquire(true), busy);
     let mut frame = None;
@@ -758,20 +754,20 @@ pub unsafe fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
     pass(c, action, fd)
 }
 pub(crate) unsafe fn close_context(ctx: Ptr) -> i32 {
-    let c = some_or_return!(ctx.cast::<Context>().as_ref(), 0);
-    let rc = ctx_run(ctx, 6, -1);
+    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, 0);
+    let rc = unsafe { ctx_run(ctx, 6, -1) };
     return_if!(rc < 0, rc);
     let len = c.slot_len.load(Acquire);
     if len != 0 {
-        sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>());
+        unsafe { sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>()) };
     }
-    sys::shm::munmap(ctx.cast(), size_of::<Context>());
+    unsafe { sys::shm::munmap(ctx.cast(), size_of::<Context>()) };
     0
 }
 #[test]
 fn uprobe_parser_receives_module_and_offset() {
     unsafe extern "C" fn parse(_: Ptr, arg: Name, _: *mut Ptr) -> i32 {
-        return_if!(name_bytes(arg) != b"/proc/self/exe:123", INVALID);
+        return_if!(unsafe { name_bytes(arg) } != b"/proc/self/exe:123", INVALID);
         0
     }
     // Empty ops and an inline handler with no spilled name.

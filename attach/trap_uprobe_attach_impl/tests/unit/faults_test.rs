@@ -33,7 +33,7 @@ pub(super) unsafe fn mprotect(p: Ptr, len: usize, prot: i32) -> i32 {
             return -1;
         }
     }
-    os::mprotect(p, len, prot)
+    unsafe { os::mprotect(p, len, prot) }
 }
 
 #[cfg(target_arch = "x86_64")]

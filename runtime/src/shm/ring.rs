@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Byte positions in a power-of-two ring. Callers publish only after writing.
-#![forbid(unsafe_code)]
 use crate::sys::{align_up, E2BIG, EINVAL, ENOSPC};
 use core::sync::atomic::{AtomicU64, Ordering::Acquire};
 pub(crate) struct Ring(usize);

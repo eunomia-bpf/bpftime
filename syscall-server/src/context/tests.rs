@@ -78,7 +78,7 @@ pub(crate) fn fail(rc: i32, error: i32) {
     assert_eq!((rc, errno), (-1, Some(error)));
 }
 pub(super) unsafe fn call(n: i64, args: [i64; 6]) -> i32 {
-    edge(hooks::dispatch(n, args)) as i32
+    edge(unsafe { hooks::dispatch(n, args) }) as i32
 }
 pub(crate) fn release(fd: i32) {
     let rc = unsafe { call(CLOSE, [fd.into(), 0, 0, 0, 0, 0]) };
@@ -138,17 +138,17 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
     let fd = PROBE.load(Relaxed);
     if fd != -2
         && n == OPENAT
-        && CStr::from_ptr(b as Name)
+        && unsafe { CStr::from_ptr(b as Name) }
             .to_bytes()
             .starts_with(b"/sys/kernel/")
     {
         return if fd < 0 {
             -2
         } else {
-            bpftime_perf_event::raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0)
+            unsafe { bpftime_perf_event::raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0) }
         };
     }
-    bpftime_perf_event::raw(n, a, b, c, d, e, f)
+    unsafe { bpftime_perf_event::raw(n, a, b, c, d, e, f) }
 }
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
@@ -156,14 +156,14 @@ unsafe extern "C" fn __wrap_dlsym(h: Ptr, s: Name) -> Ptr {
     unsafe extern "C" fn poll(fd: i32, event: *mut Event, n: i32, t: i32) -> i32 {
         let sig = INTERRUPT.swap(0, Relaxed);
         if sig != 0 {
-            raise(sig);
+            unsafe { raise(sig) };
         }
-        epoll_wait(fd, event, n, t)
+        unsafe { epoll_wait(fd, event, n, t) }
     }
-    if h == NEXT && CStr::from_ptr(s) == c"epoll_wait" {
+    if h == NEXT && unsafe { CStr::from_ptr(s) } == c"epoll_wait" {
         poll as *const () as Ptr
     } else {
-        __real_dlsym(h, s)
+        unsafe { __real_dlsym(h, s) }
     }
 }
 

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::{Addr, Str};
 use core::ffi::CStr;
 
@@ -178,17 +177,13 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
                 continue;
             }
             let (Some(strings), Some(syms)) = (self.table(link), self.table(i)) else {
-                if dynsym {
-                    return None;
-                }
+                return_if!(dynsym, None);
                 continue;
             };
             for sym in syms.as_ref().chunks_exact(stride) {
                 let info = if w == 8 { 4 } else { 12 };
                 let Some(name) = strings.as_ref().get(word(sym, 0, 4)..) else {
-                    if dynsym && sym[6..8] != [0, 0] {
-                        return None;
-                    }
+                    return_if!(dynsym && sym[6..8] != [0, 0], None);
                     continue;
                 };
                 let value = word(sym, w, w);

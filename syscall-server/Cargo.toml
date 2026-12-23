@@ -10,8 +10,8 @@ crate-type = ["cdylib"]
 [features]
 default = ["preload", "bpftime_kernel_user_map"]
 bpftime_kernel_user_map = ["dep:bpftime_kernel_user_map", "dep:bpftime_bpf_iter"]
-preload = ["notifier", "context"]
-notifier = []
+preload = ["notifier"]
+notifier = ["context"]
 context = []
 llvm-aot = ["bpftime_runtime/llvm-aot"]
 verifier = []
@@ -34,3 +34,6 @@ bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }
 
 [build-dependencies]
 bpftime_build = { path = "../tools/build" }
+
+[lints]
+workspace = true

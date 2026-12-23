@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use maps::File;
 
@@ -26,7 +27,6 @@ fn stat(path: &Path) -> Result<File, i32> {
     Ok(File { dev, ino })
 }
 
-#[forbid(unsafe_code)]
 fn pick_file(
     file: File,
     root: Result<File, i32>,
@@ -58,17 +58,13 @@ pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<
     Some(())
 }
 
-#[forbid(unsafe_code)]
 pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     let mut out = Resolution::EMPTY;
-    if resolve(link, &mut out).is_none() {
-        return EACCES;
-    }
+    return_if!(resolve(link, &mut out).is_none(), EACCES);
     cstr(&out.accessible).map_or(-EINVAL, |name| {
         io(Io::Open(name, flags.into(), mode.into())) as i32
     })
 }
-#[forbid(unsafe_code)]
 pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
     let mut create = 0;
     let mut flags = 0;
@@ -93,9 +89,7 @@ pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> P
         return null_mut();
     };
     let fd = posix(open_backing(link, oflag, 0o666));
-    if fd < 0 {
-        return null_mut();
-    }
+    return_if!(fd < 0, null_mut());
     let fp = unsafe { fdopen(fd, flags.as_ptr()) };
     if fp.is_null() {
         drop(Fd(fd.into()));

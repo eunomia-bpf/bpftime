@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
-#![forbid(unsafe_code)]
 use super::lock::ShmLock;
 pub(crate) use crate::sys::shm::{base, close_session, header, table, with_mapped};
 pub use crate::sys::shm::{created, state_mapping};

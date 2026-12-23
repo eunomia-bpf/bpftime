@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Linux x86-64 startup for the launcher's own static child.
 use super::*;
 use bpftime_attach_common::{elf, maps};
+use bpftime_runtime::{return_if, some_or_return};
 use frida::*;
 use std::{io::Read, ptr::null_mut, sync::mpsc};
 
@@ -106,7 +108,6 @@ struct Image {
     loads: Vec<(usize, usize, usize)>,
 }
 
-#[forbid(unsafe_code)]
 fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     // O_NONBLOCK | O_NOCTTY: never stall on a special file.
     let mut opts = fs::File::options();
@@ -152,7 +153,6 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
 }
 
 type Region = (maps::Vma, Vec<u8>);
-#[forbid(unsafe_code)]
 fn read_maps(pid: i32) -> Result<Vec<Region>> {
     let err = "cannot read child mappings";
     let data = fs::read(format!("/proc/{pid}/maps")).map_err(|_| err)?;
@@ -164,7 +164,6 @@ fn read_maps(pid: i32) -> Result<Vec<Region>> {
 }
 
 // Overlay mounts can disagree on device number. Require the canonical path then.
-#[forbid(unsafe_code)]
 fn resolve(maps: &[Region], img: &Image, size: usize, perm: usize) -> Result<Option<usize>> {
     let same = |(vma, path): &Region| {
         let [ino, major, minor] = vma.id;
@@ -282,7 +281,6 @@ struct Saved {
     running: bool,
 }
 
-#[forbid(unsafe_code)]
 fn restore(mut saved: Saved, pid: i32) {
     // Capture errno immediately on the first failure, but still attempt
     // every remaining restore step and detach (#1626).
@@ -322,7 +320,6 @@ fn restore(mut saved: Saved, pid: i32) {
     }
 }
 
-#[forbid(unsafe_code)]
 fn initialize(saved: &mut Saved, launch: &Launch, job: &Bootstrap) -> Result<()> {
     let pid = job.pid;
     let orig = regs(pid).ok_or("cannot save initial registers")?;
@@ -398,7 +395,6 @@ struct Launch {
     path: CString,
 }
 
-#[forbid(unsafe_code)]
 fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
     let mut child = match spawn(&mut launch.cmd) {
         Ok(child) => child,
@@ -406,9 +402,7 @@ fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
     };
     let pid = child.id() as i32;
     let status = wait(pid)?;
-    let Some(sig) = status.stopped_signal() else {
-        return Ok(exit_code(status));
-    };
+    let sig = some_or_return!(status.stopped_signal(), Ok(exit_code(status)));
     let job = Bootstrap {
         pid,
         libc,
@@ -432,9 +426,7 @@ fn execute(mut launch: Launch, libc: Image) -> Result<i32> {
 }
 
 fn executable(name: &OsStr) -> Option<PathBuf> {
-    if name.as_bytes().contains(&b'/') {
-        return Some(name.into());
-    }
+    return_if!(name.as_bytes().contains(&b'/'), Some(name.into()));
     let path = var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     env::split_paths(&path).map(|dir| dir.join(name)).find(|p| {
         CString::new(p.as_os_str().as_bytes()).is_ok_and(|s| unsafe { access(s.as_ptr(), 1) == 0 })

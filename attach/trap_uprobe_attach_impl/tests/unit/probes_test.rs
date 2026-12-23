@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 #[path = "../common/mod.rs"]
 pub(super) mod common;
 use super::*;
@@ -11,9 +12,10 @@ pub(super) type Callback = fn(&Regs) -> i32;
 
 pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Callback) -> i32 {
     unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
+        return_if!(data.is_null() || regs.is_null(), -os::EINVAL);
         set_result(123);
-        let callback: Callback = core::mem::transmute(data);
-        callback(&*regs.cast())
+        let callback: Callback = unsafe { core::mem::transmute(data) };
+        callback(unsafe { &*regs.cast() })
     }
     let call = Call(run, cb as Ptr, size_of::<Regs>());
     unsafe { attach(owner, id, addr, kind, call) }

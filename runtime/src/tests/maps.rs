@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Map contracts through the runtime ABI. Each test owns its descriptor table.
 #![allow(clippy::unwrap_used)]
 extern crate std;
@@ -71,21 +72,21 @@ fn out<T: ?Sized>(x: &mut T) -> *mut u8 {
     core::ptr::from_mut(x).cast()
 }
 unsafe fn put<K, V: ?Sized>(fd: i32, k: &K, v: &V, f: u64, sys: bool) -> i64 {
-    bpftime_map_update_elem_with_origin(fd, ptr(k), ptr(v), f, sys)
+    unsafe { bpftime_map_update_elem_with_origin(fd, ptr(k), ptr(v), f, sys) }
 }
 unsafe fn lookup<K>(fd: i32, k: &K, sys: bool) -> *const u8 {
-    bpftime_map_lookup_elem_with_origin(fd, ptr(k), sys)
+    unsafe { bpftime_map_lookup_elem_with_origin(fd, ptr(k), sys) }
 }
 unsafe fn take<K, V: ?Sized>(key: &K, value: &mut V) -> i64 {
-    bpftime_map_apply(FD, 3, ptr(key), out(value), 0, true)
+    unsafe { bpftime_map_apply(FD, 3, ptr(key), out(value), 0, true) }
 }
 unsafe fn delete<K>(fd: i32, k: &K, sys: bool) -> i64 {
-    bpftime_map_delete_elem_with_origin(fd, ptr(k), sys)
+    unsafe { bpftime_map_delete_elem_with_origin(fd, ptr(k), sys) }
 }
 unsafe fn read<T: Copy + Default>(p: *const u8) -> T {
     assert!(!p.is_null());
     let mut value = T::default();
-    atomic_load_bytes(p, out(&mut value), size_of::<T>());
+    unsafe { atomic_load_bytes(p, out(&mut value), size_of::<T>()) };
     value
 }
 fn preserves_errno<T>(f: impl FnOnce() -> T) -> T {
@@ -416,31 +417,34 @@ fn wait(pid: i32, sig: i32) {
 // A protected second page faults partway through the copy, with the write lock held.
 unsafe fn kill_on_fault(run: impl FnOnce()) {
     run_child(9, || {
-        prctl(4, 0usize, 0usize, 0usize, 0usize); // PR_SET_DUMPABLE
+        unsafe { prctl(4, 0usize, 0usize, 0usize, 0usize) }; // PR_SET_DUMPABLE
         unsafe extern "C" fn kill_writer(_: i32) {
-            raise(9);
+            unsafe { raise(9) };
         }
-        signal(11, kill_writer as *const () as usize);
+        unsafe { signal(11, kill_writer as *const () as usize) };
         run();
     });
 }
 
 unsafe fn fault(k: *const u8, erase: bool) {
-    kill_on_fault(|| {
-        let page = getpagesize() as usize;
-        let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
-        assert_ne!(buf as isize, -1);
-        assert_eq!(mprotect(buf.add(page), page, 0), 0);
-        bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
-    });
+    unsafe {
+        kill_on_fault(|| {
+            let page = getpagesize() as usize;
+            let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
+            assert_ne!(buf as isize, -1);
+            assert_eq!(mprotect(buf.add(page), page, 0), 0);
+            bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
+        })
+    };
 }
 
 unsafe fn next_key(fd: i32, k: *const u8, v: *mut u8) -> i32 {
-    bpftime_map_apply(fd, 4, k, v, 0, true) as i32
+    (unsafe { bpftime_map_apply(fd, 4, k, v, 0, true) }) as i32
 }
 unsafe fn keys(fd: i32, n: usize) -> Vec<u32> {
     let mut result = Vec::with_capacity(n);
-    let step = |v: &[u32], k: &mut u32| next_key(fd, v.last().map_or(null(), ptr), out(k));
+    let step =
+        |v: &[u32], k: &mut u32| unsafe { next_key(fd, v.last().map_or(null(), ptr), out(k)) };
     for _ in 0..n {
         let mut next = 0;
         assert_eq!(step(&result, &mut next), 0);
@@ -681,8 +685,8 @@ fn handler_bounds() {
 }
 
 unsafe fn external_ops(ops: MapOps) {
-    (*bpftime_config()).allow_non_buildin_map_types = true;
-    assert_eq!(register_map_ops(2000, ops), 0);
+    unsafe { (*bpftime_config()).allow_non_buildin_map_types = true };
+    assert_eq!(unsafe { register_map_ops(2000, ops) }, 0);
 }
 
 fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
@@ -691,7 +695,7 @@ fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
     static REUSE: AtomicI32 = AtomicI32::new(0);
     unsafe extern "C" fn free(fd: i32) {
         // Try to claim the fd during disposal.
-        REUSE.store(bpftime_maps_create(fd, c"early".as_ptr(), attr(ARRAY, 4, 4, 1)), Relaxed);
+        REUSE.store(unsafe { bpftime_maps_create(fd, c"early".as_ptr(), attr(ARRAY, 4, 4, 1)) }, Relaxed);
     }
     external_ops(MapOps { free: Some(free), ..Default::default() });
     bpftime_fd_hooks(Some(core::convert::identity), None, None);
@@ -721,14 +725,14 @@ fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
 }}
 
 fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
-    unsafe extern "C" fn abandon(_: i32, _: Name, _: MapAttr) -> i32 { _exit(0) }
+    unsafe extern "C" fn abandon(_: i32, _: Name, _: MapAttr) -> i32 { unsafe { _exit(0) } }
     unsafe extern "C" fn get(_: i32, k: *const u8, _: bool) -> *mut u8 {
         static VALUES: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
-        VALUES[k.cast::<u32>().read_unaligned() as usize].as_ptr().cast()
+        VALUES[(unsafe { k.cast::<u32>().read_unaligned() }) as usize].as_ptr().cast()
     }
     unsafe extern "C" fn set(fd: i32, k: *const u8, v: *const u8, _: u64, sys: bool) -> i64 {
-        let entry = AtomicU64::from_ptr(get(fd, k, sys).cast());
-        entry.store(v.cast::<u64>().read_unaligned(), Relaxed);
+        let entry = unsafe { AtomicU64::from_ptr(get(fd, k, sys).cast()) };
+        entry.store(unsafe { v.cast::<u64>().read_unaligned() }, Relaxed);
         0
     }
     let high = bpftime_reserve_fd();

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::sys::{self, shm};
 use crate::AsyncRule;
 use core::ffi::CStr;
@@ -116,11 +115,11 @@ impl AsyncRule {
         let mut star = None;
         while let Some((&c, tail)) = text.split_first() {
             match p.split_first() {
-                Some((&b, rest)) if b as u8 == b'*' => {
+                Some((&b, rest)) if b.to_ne_bytes()[0] == b'*' => {
                     p = rest;
                     star = Some((p, tail));
                 }
-                Some((&b, rest)) if b as u8 == c => {
+                Some((&b, rest)) if b.to_ne_bytes()[0] == c => {
                     p = rest;
                     text = tail;
                 }
@@ -132,6 +131,8 @@ impl AsyncRule {
                 }
             }
         }
-        p.iter().take_while(|&&b| b != 0).all(|&b| b as u8 == b'*')
+        p.iter()
+            .take_while(|&&b| b != 0)
+            .all(|&b| b.to_ne_bytes()[0] == b'*')
     }
 }

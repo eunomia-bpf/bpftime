@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 // A fixture failure should fail the test with its source location.
 #![allow(clippy::unwrap_used)]
 extern crate std;
@@ -32,16 +33,16 @@ extern "C" {
 unsafe fn wait(pid: i32) -> i32 {
     let mut status = 0;
     assert!(pid > 0);
-    assert_eq!(waitpid(pid, &mut status, 0), pid);
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
     status
 }
 
 unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
-    let pid = fork();
+    let pid = unsafe { fork() };
     if pid == 0 {
-        _exit(i32::from(!body()))
+        unsafe { _exit(i32::from(!body())) }
     }
-    assert_eq!(wait(pid), 0);
+    assert_eq!(unsafe { wait(pid) }, 0);
     pid
 }
 
@@ -80,9 +81,9 @@ fn shared(body: impl FnOnce()) {
 }
 
 unsafe fn preserves_errno<T>(value: i32, f: impl FnOnce() -> T) -> T {
-    let p = sys::errno().cast_mut();
-    *p = value;
+    let p = unsafe { sys::errno() }.cast_mut();
+    unsafe { *p = value };
     let result = f();
-    assert_eq!(*p, value);
+    assert_eq!(unsafe { *p }, value);
     result
 }

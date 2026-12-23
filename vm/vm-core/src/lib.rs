@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 extern crate std;
 #[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 #[panic_handler]
+#[allow(unsafe_code)]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
         fn __bpftime_nostd_panic_forbidden() -> !;
@@ -63,6 +64,7 @@ struct Slot<T> {
 
 // SAFETY: Only the successful claimant accesses storage. Release after the
 // last access pairs with the next claim, even when a backend fails to start.
+#[allow(unsafe_code)]
 unsafe impl<T> Sync for Slot<T> {}
 
 impl<T> Slot<T> {
@@ -101,6 +103,7 @@ pub struct Vm {
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
+#[allow(unsafe_code)]
 fn message(out: ErrorOut, reason: &CStr) {
     if let Some(out) = out {
         out.write(unsafe { strdup(reason.as_ptr()) });
@@ -108,6 +111,7 @@ fn message(out: ErrorOut, reason: &CStr) {
 }
 
 // The uBPF call must return only null or a malloc-owned diagnostic.
+#[allow(unsafe_code)]
 unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut Diagnostic) -> T) -> T {
     let mut err = None;
     let result = call(&mut err);
@@ -116,95 +120,110 @@ unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut Diagnostic) -> T) 
             Some(out) => {
                 out.write(err);
             }
-            None => free(reason.as_ptr().cast()),
+            None => unsafe { free(reason.as_ptr().cast()) },
         }
     }
     result
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
-    if name.is_null() || CStr::from_ptr(name) != Vm::NAME {
+    if name.is_null() || unsafe { CStr::from_ptr(name) } != Vm::NAME {
         return null_mut();
     }
     let Some(slot) = Slot::claim(&VMS) else {
         return null_mut();
     };
-    let Some(raw) = ubpf_create() else {
+    let Some(raw) = (unsafe { ubpf_create() }) else {
         slot.release();
         return null_mut();
     };
-    ubpf_set_error_print(raw, silent);
-    ubpf_set_instruction_limit(raw, 1_000_000, None);
-    (*slot.storage.get()).write(Vm {
-        slot,
-        raw,
-        helpers: patch::Helpers::new(),
-        image: None,
-    })
+    unsafe { ubpf_set_error_print(raw, silent) };
+    unsafe { ubpf_set_instruction_limit(raw, 1_000_000, None) };
+    unsafe {
+        (*slot.storage.get()).write(Vm {
+            slot,
+            raw,
+            helpers: patch::Helpers::new(),
+            image: None,
+        })
+    }
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
-    let Some(v) = vm.as_mut() else { return };
+    let Some(v) = (unsafe { vm.as_mut() }) else {
+        return;
+    };
     v.image = None;
-    ubpf_destroy(v.raw);
+    unsafe { ubpf_destroy(v.raw) };
     v.slot.release();
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: ErrorOut) -> i32 {
-    let (rc, reason) = match (vm.as_mut(), instruction_count(len)) {
+    let (rc, reason) = match (unsafe { vm.as_mut() }, instruction_count(len)) {
         (None, _) => (-1, c"VM instance is null"),
         _ if code.is_null() => (-1, c"Null bytecode"),
         (_, Err(err)) => err,
-        (Some(v), Ok(n)) => return v.load(core::slice::from_raw_parts(code.cast(), n), error),
+        (Some(v), Ok(n)) => {
+            return v.load(
+                unsafe { core::slice::from_raw_parts(code.cast(), n) },
+                error,
+            )
+        }
     };
     message(error, reason);
     rc
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-    let (Some(v), Some(out)) = (vm.as_ref(), NonNull::new(out)) else {
+    let (Some(v), Some(out)) = (unsafe { vm.as_ref() }, NonNull::new(out)) else {
         return -1;
     };
     if let Some((_, entry)) = &v.image {
-        out.write(entry(mem, len));
+        unsafe { out.write(entry(mem, len)) };
         return 0;
     }
-    ubpf_exec(v.raw, mem, len, out)
+    unsafe { ubpf_exec(v.raw, mem, len, out) }
 }
 
 impl Vm {
     pub const NAME: &'static CStr = c"ubpf";
 
     /// The backend retains the helper name and function until destruction.
+    #[allow(unsafe_code)]
     pub unsafe fn register(&mut self, id: u32, name: &CStr, func: Ptr) -> i32 {
         let Some((slot, target)) = self.helpers.register(id) else {
             return -1;
         };
-        let rc = ubpf_register(self.raw, slot, NonNull::from(name).cast(), func);
+        let rc = unsafe { ubpf_register(self.raw, slot, NonNull::from(name).cast(), func) };
         if rc != 0 {
             return rc;
         }
         *target = func as usize;
         if name == c"bpf_tail_call" {
-            return ubpf_set_unwind_function_index(self.raw, slot);
+            return unsafe { ubpf_set_unwind_function_index(self.raw, slot) };
         }
         0
     }
 
+    #[allow(unsafe_code)]
     pub fn unload(&mut self) {
         self.image = None;
         unsafe { ubpf_unload_code(self.raw) }
     }
 
+    #[allow(unsafe_code)]
     pub fn set_data_bounds_check(&mut self, check: BoundsFn) -> i32 {
         unsafe { ubpf_register_data_bounds_check(self.raw, null_mut(), check) }
     }
 
-    #[forbid(unsafe_code)]
     pub fn set_lddw_helpers(
         &mut self,
         fd: Resolve,
@@ -223,7 +242,6 @@ impl Vm {
     }
 
     // Slots are never reused. Replacing a helper invalidates its old slot.
-    #[forbid(unsafe_code)]
     pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
         let Some((image, _)) = &self.image else {
             return false;
@@ -242,11 +260,19 @@ impl Vm {
 type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
 
 #[no_mangle]
+#[allow(unsafe_code)]
 pub extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) -> bool {
     vm.is_some_and(|v| unsafe { ubpf_toggle_bounds_check(v.raw, enable) })
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "native-tests",
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+#[allow(unsafe_code)]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
     unsafe {
         let Some(vm) = ebpf_create(c"ubpf".as_ptr()).as_mut() else {
@@ -258,6 +284,7 @@ fn with_vm(run: impl FnOnce(&mut Vm)) {
 }
 
 #[cfg(all(test, feature = "native-tests"))]
+#[allow(unsafe_code)]
 mod tests {
     extern crate std;
     use super::*;

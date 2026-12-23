@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
 pub(crate) mod algorithms {
     use crate::sys::helpers::clock;

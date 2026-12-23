@@ -8,7 +8,6 @@
 //! reset can revoke their ticket. BUSY protects in-place writes and teardown.
 //! RESERVED holds a complete payload that reset can reclaim before publish.
 
-#![forbid(unsafe_code)]
 use crate::sys::ENOSPC;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 const SLOT_FREE: u64 = 0;

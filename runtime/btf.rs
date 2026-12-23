@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Emit little-endian LP64 BTF at build time. Type IDs are one-based.
-#![forbid(unsafe_code)]
 
 pub fn vmlinux(arch: &str) -> Vec<u8> {
     let mut strings = vec![0];

@@ -23,15 +23,15 @@ extern "C" {
 use bpftime_runtime::helper_entries as helpers;
 
 unsafe fn child(run: impl FnOnce()) {
-    let pid = fork();
+    let pid = unsafe { fork() };
     assert!(pid >= 0);
     if pid == 0 {
-        alarm(30);
+        unsafe { alarm(30) };
         run();
-        _exit(0);
+        unsafe { _exit(0) };
     }
     let mut status = 0;
-    assert_eq!(waitpid(pid, &mut status, 0), pid);
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
     assert_eq!(status, 0);
 }
 
@@ -39,28 +39,31 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
     let name = format!("attach-{}", std::process::id());
     std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
     let name = CString::new(name).unwrap();
-    bpftime_initialize_global_shm(4); // create only
+    unsafe { bpftime_initialize_global_shm(4) }; // create only
     let ctx = bpftime_attach_ctx_create();
     assert!(!ctx.is_null());
     run(ctx);
-    bpftime_ctx_destroy(ctx);
-    bpftime_destroy_global_shm();
-    assert!(bpftime_rs_shm_remove(name.as_ptr()));
+    unsafe { bpftime_ctx_destroy(ctx) };
+    unsafe { bpftime_destroy_global_shm() };
+    assert!(unsafe { bpftime_rs_shm_remove(name.as_ptr()) });
 }
 
 unsafe fn publish_program(name: &CStr, code: &[u64]) {
-    let fd = bpftime_progs_create(0, code.as_ptr().cast(), code.len(), name.as_ptr(), 0);
+    let fd = unsafe { bpftime_progs_create(0, code.as_ptr().cast(), code.len(), name.as_ptr(), 0) };
     assert_eq!(fd, 0);
 }
 
 unsafe fn link(event: i32, fd: i32) {
-    assert_eq!(set_event_enabled(event, true), 0);
+    assert_eq!(unsafe { set_event_enabled(event, true) }, 0);
     assert_eq!(attach_link(fd, event, 0, None, 0), fd);
 }
 
 unsafe fn scan(ctx: Ptr, expected: i32) {
     let mut failed = -1;
-    assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, &mut failed), 0);
+    assert_eq!(
+        unsafe { bpftime_attach_ctx_init_from_handlers(ctx, &mut failed) },
+        0
+    );
     assert_eq!(failed, expected);
 }
 
@@ -71,9 +74,9 @@ extern "C" {
 
 #[cfg(all(frida, target_os = "linux"))]
 unsafe fn find_function(name: &CStr) -> Ptr {
-    let addr = dlsym(null_mut(), name.as_ptr());
+    let addr = unsafe { dlsym(null_mut(), name.as_ptr()) };
     if addr.is_null() {
-        bpftime_frida::bpftime_local_symbol(name.as_ptr())
+        unsafe { bpftime_frida::bpftime_local_symbol(name.as_ptr()) }
     } else {
         addr
     }

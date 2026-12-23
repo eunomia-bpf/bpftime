@@ -16,7 +16,7 @@ macro_rules! symbol {
 }
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 mod context;
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod maps;
 #[cfg(all(
     feature = "preload",
@@ -25,16 +25,16 @@ mod maps;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod rootless_agent;
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod rootless_map_files;
 #[cfg(all(
     feature = "notifier",
-    any(not(test), native_tests),
+    any(all(not(test), feature = "preload"), all(test, native_tests)),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod seccomp_notifier;
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod utils;
 
 include!("standalone.rs");

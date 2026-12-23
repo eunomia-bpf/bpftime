@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_runtime::{return_if, some_or_return};
 use core::mem::transmute;
 use core::ptr;
 
@@ -51,26 +52,18 @@ use bpftime_attach_base::enter;
 use bpftime_runtime::{bpftime_callback_state, Callbacks, Override};
 
 pub(super) unsafe extern "C" fn stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {
-    if frames.is_null() || cap == 0 {
-        return 0;
-    }
-    let frames = core::slice::from_raw_parts_mut(frames, cap);
-    (*m.cast::<Manager>()).stack(frames) as i32
+    return_if!(frames.is_null() || cap == 0, 0);
+    let frames = unsafe { core::slice::from_raw_parts_mut(frames, cap) };
+    (unsafe { (*m.cast::<Manager>()).stack(frames) }) as i32
 }
 
 impl Manager {
     pub fn stack(&self, frames: &mut [u64]) -> usize {
-        if self.tracer.is_null() || frames.is_empty() {
-            return 0;
-        }
+        return_if!(self.tracer.is_null() || frames.is_empty(), 0);
         let mut array = ReturnAddresses::default();
-        let Some(state) = (unsafe { bpftime_callback_state().as_ref() }) else {
-            return 0;
-        };
+        let state = some_or_return!(unsafe { bpftime_callback_state().as_ref() }, 0);
         let cpu = state.cpu_context;
-        if cpu.is_null() {
-            return 0;
-        }
+        return_if!(cpu.is_null(), 0);
         unsafe { gum_backtracer_generate(self.tracer, cpu, &mut array) };
         let n = frames.len().min(array.len as usize).min(array.items.len());
         frames[..n].copy_from_slice(&array.items[..n]);
@@ -81,7 +74,6 @@ impl Manager {
 type Cpu = [u64; if cfg!(target_arch = "x86_64") { 17 } else { 34 }];
 type Regs = [u64; if cfg!(target_arch = "x86_64") { 21 } else { 34 }];
 
-#[forbid(unsafe_code)]
 #[cfg(target_arch = "x86_64")]
 fn registers(cpu: &Cpu) -> Regs {
     let [ip, r15, r14, r13, r12, r11, r10, r9, r8, di, si, bp, sp, bx, dx, cx, ax] = *cpu;
@@ -91,7 +83,6 @@ fn registers(cpu: &Cpu) -> Regs {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[forbid(unsafe_code)]
 fn registers(cpu: &Cpu) -> Regs {
     // pc, sp, nzcv, x0..x28, fp, lr -> x0..x30, sp, pc, pstate.
     let mut regs = [0; 34];
@@ -101,42 +92,41 @@ fn registers(cpu: &Cpu) -> Regs {
 }
 
 unsafe extern "C" fn dispatch<const KIND: u32>(ctx: &Invocation, entry: Target) {
-    if let Some(state) = enter() {
-        invoke(ctx.cpu, entry, KIND, state);
-        (*state).depth = 0;
+    if let Some(state) = unsafe { enter() } {
+        unsafe { invoke(ctx.cpu, entry, KIND, state) };
+        unsafe { (*state).depth = 0 };
     }
 }
 
 unsafe fn invoke(cpu: *const u64, entry: Target, kind: u32, state: *mut Callbacks) {
-    let mut regs = registers(&*cpu.cast());
+    let mut regs = registers(unsafe { &*cpu.cast() });
     let regs_ptr = (&raw mut regs).cast();
-    (*state).cpu_context = if kind == LEAVE { ptr::null() } else { cpu };
-    let saved = (*state).ip;
+    unsafe { (*state).cpu_context = if kind == LEAVE { ptr::null() } else { cpu } };
+    let saved = unsafe { (*state).ip };
     let addr = if kind == OVERRIDE {
         0
     } else {
-        (*entry).function as usize
+        (unsafe { (*entry).function }) as usize
     };
-    let mut cb = (*entry).head(kind).load(Acquire);
-    while let Some(link) = cb.as_ref() {
+    let mut cb = unsafe { (*entry).head(kind) }.load(Acquire);
+    while let Some(link) = unsafe { cb.as_ref() } {
         // A callback can detach any link, including itself. Reload from TLS.
-        (*state).next_callback = link.next.load(Acquire).cast();
-        (*state).ip = addr;
+        unsafe { (*state).next_callback = link.next.load(Acquire).cast() };
+        unsafe { (*state).ip = addr };
         let mut value = 0;
         let replace = link.kind == 3;
-        let status = (link.run)(link.data, regs_ptr, size_of::<Regs>(), &mut value);
+        let status = unsafe { (link.run)(link.data, regs_ptr, size_of::<Regs>(), &mut value) };
         if replace && status >= 0 {
-            if let Override { set: Some(f), data } = (*state).override_cb {
-                f(data, 0, value)
+            if let &Override { set: Some(f), data } = unsafe { &(*state).override_cb } {
+                unsafe { f(data, 0, value) }
             }
         }
-        cb = (*state).next_callback.cast();
+        cb = unsafe { (*state).next_callback.cast() };
     }
-    (*state).ip = saved;
-    (*state).cpu_context = ptr::null();
+    unsafe { (*state).ip = saved };
+    unsafe { (*state).cpu_context = ptr::null() };
 }
 
-#[forbid(unsafe_code)]
 fn result_slot(result: &mut Option<u64>) -> Override {
     Override {
         set: Some(set_result),
@@ -145,29 +135,30 @@ fn result_slot(result: &mut Option<u64>) -> Override {
 }
 
 unsafe extern "C" fn set_result(data: Ptr, _: u64, value: u64) {
-    *data.cast::<Option<u64>>() = Some(value);
+    unsafe { *data.cast::<Option<u64>>() = Some(value) };
 }
 
 unsafe extern "C" fn override_handler() -> Ptr {
-    let Some(ctx) = gum_interceptor_get_current_invocation() else {
-        return null_mut();
-    };
-    if let Some(state) = enter() {
-        let entry = gum_invocation_context_get_replacement_data(ctx);
+    let ctx = some_or_return!(
+        unsafe { gum_interceptor_get_current_invocation() },
+        null_mut()
+    );
+    if let Some(state) = unsafe { enter() } {
+        let entry = unsafe { gum_invocation_context_get_replacement_data(ctx) };
         let mut result = None;
-        let slot = &raw mut (*state).override_cb;
-        let saved = slot.replace(result_slot(&mut result));
-        invoke(ctx.as_ref().cpu, entry, OVERRIDE, state);
-        slot.write(saved);
-        (*state).depth = 0;
+        let slot = unsafe { &raw mut (*state).override_cb };
+        let saved = unsafe { slot.replace(result_slot(&mut result)) };
+        unsafe { invoke(ctx.as_ref().cpu, entry, OVERRIDE, state) };
+        unsafe { slot.write(saved) };
+        unsafe { (*state).depth = 0 };
         if let Some(value) = result {
             return value as Ptr;
         }
     }
     let original: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr =
-        transmute(ctx.as_ref().function);
-    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| nth(ctx, i));
-    original(a, b, c, d, e)
+        unsafe { transmute(ctx.as_ref().function) };
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| unsafe { nth(ctx, i) });
+    unsafe { original(a, b, c, d, e) }
 }
 
 impl Manager {
@@ -202,43 +193,43 @@ pub(super) fn alloc<T>() -> Result<NonNull<T>, i32> {
 pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> Result<Target, i32> {
     let entry = if slot.is_null() {
         let entry = alloc::<Entry>()?.as_ptr();
-        (*entry).function = addr;
+        unsafe { (*entry).function = addr };
         entry
     } else {
         *slot
     };
-    gum_interceptor_begin_transaction(gum);
+    unsafe { gum_interceptor_begin_transaction(gum) };
     let err = if kind == OVERRIDE {
         let options = Options([0; 5], entry);
         let hook = override_handler as Ptr;
-        let status = gum_interceptor_replace(gum, addr, hook, null_mut(), &options);
-        (*entry).replaced = status == 0;
+        let status = unsafe { gum_interceptor_replace(gum, addr, hook, null_mut(), &options) };
+        unsafe { (*entry).replaced = status == 0 };
         status
     } else {
         let listener = if kind == LEAVE {
-            gum_make_call_listener(None, dispatch::<LEAVE>, entry, null_mut())
+            unsafe { gum_make_call_listener(None, dispatch::<LEAVE>, entry, null_mut()) }
         } else {
-            gum_make_probe_listener(dispatch::<0>, entry, null_mut())
+            unsafe { gum_make_probe_listener(dispatch::<0>, entry, null_mut()) }
         };
         if listener.is_null() {
             ENOMEM
         } else {
-            let status = gum_interceptor_attach(gum, addr, listener, null_mut());
+            let status = unsafe { gum_interceptor_attach(gum, addr, listener, null_mut()) };
             if status < 0 {
-                _frida_g_object_unref(listener);
+                unsafe { _frida_g_object_unref(listener) };
             } else {
-                (*entry).listeners[usize::from(kind == LEAVE)] = listener;
+                unsafe { (*entry).listeners[usize::from(kind == LEAVE)] = listener };
             }
             status
         }
     };
-    gum_interceptor_end_transaction(gum);
+    unsafe { gum_interceptor_end_transaction(gum) };
     if err == 0 {
         *slot = entry;
         return Ok(entry);
     }
     if slot.is_null() {
-        _frida_g_free(entry.cast());
+        unsafe { _frida_g_free(entry.cast()) };
     }
     Err(if matches!(err, ENOMEM | -17) {
         err
@@ -250,21 +241,21 @@ pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> R
 pub(super) unsafe fn release(cb: Node) {
     // A callback can detach the next link while dispatch is iterating.
     let state = bpftime_callback_state();
-    if !state.is_null() && (*state).next_callback == cb.cast() {
-        (*state).next_callback = (*cb).next.load(Acquire).cast();
+    if !state.is_null() && unsafe { (*state).next_callback } == cb.cast() {
+        unsafe { (*state).next_callback = (*cb).next.load(Acquire).cast() };
     }
-    _frida_g_free(cb.cast());
+    unsafe { _frida_g_free(cb.cast()) };
 }
 
 pub(super) unsafe fn disarm(gum: Ptr, entry: Target) {
-    for listener in (*entry).listeners.into_iter().filter(|p| !p.is_null()) {
-        gum_interceptor_detach(gum, listener);
-        _frida_g_object_unref(listener);
+    for listener in unsafe { (*entry).listeners.into_iter() }.filter(|p| !p.is_null()) {
+        unsafe { gum_interceptor_detach(gum, listener) };
+        unsafe { _frida_g_object_unref(listener) };
     }
-    if (*entry).replaced {
-        gum_interceptor_revert(gum, (*entry).function);
+    if unsafe { (*entry).replaced } {
+        unsafe { gum_interceptor_revert(gum, (*entry).function) };
     }
-    _frida_g_free(entry.cast());
+    unsafe { _frida_g_free(entry.cast()) };
 }
 
 impl Drop for Manager {
@@ -316,10 +307,10 @@ fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
         status: i32,
     }
     unsafe extern "C" fn run(data: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
-        let hit = &mut *data.cast::<Hit>();
-        hit.ip = (*hit.state).ip;
-        hit.has_cpu = !(*hit.state).cpu_context.is_null();
-        *out = 42;
+        let hit = unsafe { &mut *data.cast::<Hit>() };
+        hit.ip = unsafe { (*hit.state).ip };
+        hit.has_cpu = !unsafe { (*hit.state).cpu_context.is_null() };
+        unsafe { *out = 42 };
         hit.status
     }
     let mut result = None;

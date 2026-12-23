@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::env;
 record! { BootstrapConfig {
     global_shm_name: [c_char; 256], allow_process: [c_char; 1024], deny_process: [c_char; 1024],

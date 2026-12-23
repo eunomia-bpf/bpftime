@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use crate::Ptr;
 // By-value ebpf_ufunc_func_info with integer type tags.
 record! { Ufunc {

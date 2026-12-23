@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use bpftime_attach_common::maps::{self, range};
 
@@ -49,9 +48,7 @@ fn mapping(line: &mut [u8], out: &mut [u8]) -> Option<File> {
 pub fn scan(wanted: Range, out: &mut [u8], read: impl FnMut(&mut [u8]) -> usize) -> Option<File> {
     let mut result = None;
     maps::headers::<8192>(read, |lo, hi, _, chunk| {
-        if (lo, hi) != wanted {
-            return false;
-        }
+        bpftime_runtime::return_if!((lo, hi) != wanted, false);
         result = mapping(chunk, out);
         result.is_some()
     });

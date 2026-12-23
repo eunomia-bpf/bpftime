@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 #![cfg(trap_module)]
 mod common;
 use std::ffi::{c_char, c_void};
@@ -31,10 +32,10 @@ static RETURNS: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" fn entry(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
     let mut worker = 0u64;
     let mut v = 0u64;
-    if (h.arg)(0, 1, &raw mut worker as u64, 0, 0) == 0
+    if unsafe { (h.arg)(0, 1, &raw mut worker as u64, 0, 0) } == 0
         && worker < 4
-        && (h.arg)(0, 99, &raw mut v as u64, 0, 0) == -22i64 as u64
-        && (h.set)(1) == -22i64 as u64
+        && unsafe { (h.arg)(0, 99, &raw mut v as u64, 0, 0) } == -22i64 as u64
+        && unsafe { (h.set)(1) } == -22i64 as u64
     {
         WORKERS.fetch_or(1 << worker, Relaxed);
     }
@@ -42,7 +43,7 @@ unsafe extern "C" fn entry(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
 }
 unsafe extern "C" fn exit(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
     let mut v = 0u64;
-    if (h.ret)(0, &raw mut v as u64, 0, 0, 0) == 0 && v == 42 {
+    if unsafe { (h.ret)(0, &raw mut v as u64, 0, 0, 0) } == 0 && v == 42 {
         RETURNS.fetch_add(1, Relaxed);
     }
     0

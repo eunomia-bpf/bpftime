@@ -261,8 +261,8 @@ fixture!(
     fork_preserves_only_callers_busy_context,
     || unsafe {
         unsafe extern "C" fn parse(ctx: Ptr, _: Name, _: *mut Ptr) -> i32 {
-            child(|| bpftime_attach_ctx_detach_all(ctx) == -EBUSY as i32);
-            thread::spawn(|| {
+            unsafe { child(|| bpftime_attach_ctx_detach_all(ctx) == -EBUSY as i32) };
+            thread::spawn(|| unsafe {
                 child(|| {
                     let ctx = GLOBAL.load(Acquire).cast();
                     bpftime_ctx_run(ctx, 2, -1) == 0
@@ -273,7 +273,7 @@ fixture!(
             })
             .join()
             .unwrap();
-            assert_eq!(bpftime_attach_ctx_detach_all(ctx), -EBUSY as i32);
+            assert_eq!(unsafe { bpftime_attach_ctx_detach_all(ctx) }, -EBUSY as i32);
             0
         }
         let ctx = bpftime_attach_ctx_create().cast::<Context>();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime::return_if;
 use std::{
     collections::{HashSet, VecDeque},
     env::{self, var_os},
@@ -35,6 +36,7 @@ const SIG_IGN: usize = 1;
 const TERM: i32 = 15;
 const TSTP: i32 = if cfg!(target_os = "macos") { 18 } else { 20 };
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
     #[link_name = "_NSGetEnviron"]
@@ -44,6 +46,7 @@ unsafe extern "C" {
     safe fn raise(sig: i32) -> i32;
 }
 
+#[allow(unsafe_code)]
 fn handle(signals: &[i32], handler: Option<extern "C" fn(i32)>) {
     for &sig in signals {
         unsafe { signal(sig, handler.map_or(0, |f| f as *const () as usize)) };
@@ -60,7 +63,6 @@ extern "C" fn forward(sig: i32) {
     }
 }
 
-#[forbid(unsafe_code)]
 fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
     let file = |n: &str| format!("libbpftime-{n}{}", env::consts::DLL_SUFFIX);
     #[cfg(target_os = "linux")]
@@ -83,9 +85,10 @@ fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
         }
     }
     let path = install.join(file(name));
-    if !path.exists() {
-        return Err(format!("Library not found for {name}: {}", path.display()));
-    }
+    return_if!(
+        !path.exists(),
+        Err(format!("Library not found for {name}: {}", path.display()))
+    );
     Ok(path)
 }
 
@@ -116,6 +119,7 @@ fn environ() -> *mut *mut *mut c_char {
     &raw mut environ
 }
 
+#[allow(unsafe_code)]
 fn inherited() -> Vec<CString> {
     // Snapshot before starting any worker threads. Even entries without '=' survive.
     let mut entries = Vec::new();
@@ -127,6 +131,7 @@ fn inherited() -> Vec<CString> {
     entries
 }
 
+#[allow(unsafe_code)]
 fn child_command(exe: &OsStr) -> io::Result<Command> {
     let mut cmd = Command::new(exe);
     // Command resets SIGPIPE before pre_exec. Preserve an inherited SIG_IGN.
@@ -146,6 +151,7 @@ fn preload(path: PathBuf, arg: PathBuf) -> [(&'static str, OsString); 2] {
     [("LD_PRELOAD", path.into()), ("AGENT_SO", arg.into())]
 }
 
+#[allow(unsafe_code)]
 fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> usize {
     for (key, value) in vars {
         let prefix = format!("{key}=");
@@ -176,7 +182,6 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
         .inspect(|child| CHILD.store(child.id() as i32, Relaxed))
 }
 
-#[forbid(unsafe_code)]
 fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(128 + status.signal().unwrap_or(0))
 }
@@ -196,7 +201,6 @@ fn run(mut cmd: Command) -> Exit {
     Ok(exit_code(status))
 }
 
-#[forbid(unsafe_code)]
 fn default_install(mut home: OsString) -> PathBuf {
     home.push("/.bpftime");
     home.into()
@@ -225,7 +229,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-#[forbid(unsafe_code)]
 fn usage(sub: &str) -> OsString {
     let flags = "[--help] [--version]";
     let width = match sub {
@@ -294,7 +297,6 @@ fn usage(sub: &str) -> OsString {
     }.into()
 }
 
-#[forbid(unsafe_code)]
 fn number(value: &OsStr) -> Exit {
     let s = value.to_string_lossy();
     let (radix, kind, digits) = match s.as_bytes() {
@@ -317,7 +319,6 @@ fn number(value: &OsStr) -> Exit {
     })
 }
 
-#[forbid(unsafe_code)]
 fn option(arg: &OsStr) -> bool {
     match arg.as_bytes() {
         [b'-', b'0', b'0'..=b'9', tail @ ..] if tail.iter().all(u8::is_ascii_digit) => true,
@@ -340,7 +341,6 @@ struct Options<'a> {
     output: Option<OsString>,
 }
 
-#[forbid(unsafe_code)]
 fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     let mut opts = Options::default();
     let mut seen = HashSet::new();
@@ -391,9 +391,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             args.push_front(arg);
             break;
         };
-        if !seen.insert(key) {
-            return Err("Duplicate argument\n".to_owned());
-        }
+        return_if!(!seen.insert(key), Err("Duplicate argument\n".to_owned()));
         let end = args.is_empty();
         let mut value = || args.pop_front_if(|arg| !option(arg));
         let mut required = |key: &str| match value() {
@@ -427,15 +425,12 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             }
             _ => return Err(unknown()),
         }
-        if opts.output.is_some() {
-            return Ok(opts);
-        }
+        return_if!(opts.output.is_some(), Ok(opts));
     }
     opts.args = args;
     Ok(opts)
 }
 
-#[forbid(unsafe_code)]
 fn launch(input: &[OsString]) -> Exit {
     let mut opts = parse(input)?;
     let sub = opts.sub;
@@ -474,9 +469,10 @@ fn launch(input: &[OsString]) -> Exit {
         }
         _ => (lib("agent")?, PathBuf::new()),
     };
-    if sub == "attach" {
-        return attach(target, &path, arg.as_os_str()).map(|_| 0);
-    }
+    return_if!(
+        sub == "attach",
+        attach(target, &path, arg.as_os_str()).map(|_| 0)
+    );
     let Some(exe) = opts.args.pop_front() else {
         let _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);

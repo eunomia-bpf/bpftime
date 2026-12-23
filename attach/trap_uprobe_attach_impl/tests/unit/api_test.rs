@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::probes::{common, try_detach};
 use super::*;
 use bpftime_attach_common::uprobe::{
@@ -22,16 +23,16 @@ extern "C" {
 }
 
 unsafe fn symbol(name: Str) -> Ptr {
-    let addr = module_symbol(null(), name);
+    let addr = unsafe { module_symbol(null(), name) };
     if addr.is_null() {
-        bpftime_local_symbol(name)
+        unsafe { bpftime_local_symbol(name) }
     } else {
         addr
     }
 }
 
 fn active() -> Ptr {
-    unsafe { (*bpftime_callback_state()).signal }
+    unsafe { bpftime_callback_state().as_ref() }.map_or(null_mut(), |s| s.signal)
 }
 type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {
@@ -44,15 +45,23 @@ struct Probe {
 // These API cases invoke probes on their registering thread. Keep the active
 // callback alive even if it drops the last manager reference during dispatch.
 unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
-    let probe = &*data.cast::<Probe>();
-    let hook = probe.hook.clone();
     let state = bpftime_callback_state();
-    (*state).signal = data;
-    let regs = &*regs.cast::<arch::Regs>();
+    return_if!(
+        state.is_null() || data.is_null() || regs.is_null(),
+        -os::EINVAL
+    );
+    let probe = unsafe { &*data.cast::<Probe>() };
+    let hook = probe.hook.clone();
+    unsafe { (*state).signal = data };
+    let regs = unsafe { &*regs.cast::<arch::Regs>() };
     let arg = |i| arch::arg(regs, i).unwrap();
-    let out = if probe.direct { None } else { out.as_mut() };
+    let out = if probe.direct {
+        None
+    } else {
+        unsafe { out.as_mut() }
+    };
     let rc = hook(arg(0), arg(1), arch::retval(regs), n, out);
-    (*state).signal = null_mut();
+    unsafe { (*state).signal = null_mut() };
     rc
 }
 
@@ -76,9 +85,7 @@ impl Manager {
         from_ref(self) as usize
     }
     fn detach(&self, addr: Ptr, id: i32) -> i32 {
-        if !active().is_null() {
-            return -os::EOPNOTSUPP;
-        }
+        return_if!(!active().is_null(), -os::EOPNOTSUPP);
         let (rc, removed) = try_detach(self.owner(), addr as usize, id);
         if removed {
             self.probes
@@ -101,9 +108,7 @@ impl Manager {
         spec: Option<&CStr>,
         hook: impl Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32 + 'static,
     ) -> i32 {
-        if !active().is_null() {
-            return -os::EOPNOTSUPP;
-        }
+        return_if!(!active().is_null(), -os::EOPNOTSUPP);
         if let Some(s) = spec.filter(|_| addr.is_null()) {
             addr = match parse(s) {
                 Err(rc) => return rc,
@@ -327,9 +332,7 @@ fn parse(spec: &CStr) -> Result<(usize, String), i32> {
     let mut path = [0; 4096];
     let mut pc = null_mut();
     let rc = unsafe { bpftime_uprobe_target(spec.as_ptr(), path.as_mut_ptr(), &mut pc) };
-    if rc != 0 {
-        return Err(rc);
-    }
+    return_if!(rc != 0, Err(rc));
     let module = CStr::from_bytes_until_nul(&path).unwrap().to_str().unwrap();
     Ok((pc as usize, module.into()))
 }

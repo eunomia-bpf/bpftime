@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 pub const COUNT: usize = 512;
 
 // Rust cannot dereference a null pointer, even when page zero is mapped.
 // The destination must be writable for COUNT NOPs and the entire jump.
 pub unsafe fn write_page(page: *mut u8, jump: &[u8; 13]) {
-    core::arch::asm!("rep stosb", "mov rcx, 13", "rep movsb",
+    unsafe {
+        core::arch::asm!("rep stosb", "mov rcx, 13", "rep movsb",
         inout("rdi") page => _, inout("rcx") COUNT => _,
-        in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack));
+        in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
+    };
 }
 
 #[test]

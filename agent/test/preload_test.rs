@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Linux integration tests run serially because the runtime owns one global session.
 use std::env;
 use std::ffi::{c_char, c_void, CStr, CString};

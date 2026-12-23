@@ -42,7 +42,6 @@ struct NodeHdr {
     prefixlen: AtomicU32,
     flags: AtomicU32,
 }
-#[forbid(unsafe_code)]
 impl NodeHdr {
     fn intermediate(&self) -> bool {
         self.flags.load(Acquire) & FLAG_IM != 0
@@ -82,7 +81,6 @@ pub(crate) struct Header {
     ring_off: usize,
 }
 const _: () = assert!(NODE_HDR_SIZE == 16);
-#[forbid(unsafe_code)]
 impl Header {
     /// Checked geometry and total size; malformed parameters return `None`.
     pub(crate) fn layout(plan: &crate::MapPlan) -> Option<(Self, usize)> {
@@ -114,33 +112,36 @@ impl Header {
         Some((h, total))
     }
 }
-#[forbid(unsafe_code)]
 #[inline(always)]
 fn bit(data: &[u8], index: usize) -> usize {
     data.get(index / 8)
         .map_or(0, |b| ((b >> (7 - index % 8)) & 1) as usize)
 }
 impl Header {
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn prefix(&self, key: Key) -> Option<u32> {
         return_if!(key.is_null(), None);
         let mut n = 0u32;
-        atomic_load_bytes(key, (&raw mut n).cast(), 4);
+        unsafe { atomic_load_bytes(key, (&raw mut n).cast(), 4) };
         (n <= self.max_prefixlen).then_some(n)
     }
     // Snapshot live keys once, so search and publication use the same bits.
     #[inline(always)]
+    #[allow(unsafe_code)]
     unsafe fn key_data<'a>(&self, key: Key, buf: &'a mut [u8]) -> Option<&'a [u8]> {
         let data = buf.get_mut(..self.data_size as usize)?;
-        atomic_load_bytes(key.add(4), data.as_mut_ptr(), data.len());
+        unsafe { atomic_load_bytes(key.add(4), data.as_mut_ptr(), data.len()) };
         Some(data)
     }
     /// # Safety
     /// A non-null base must cover the entire mapped trie for `'a`.
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn at<'a>(base: Data) -> Option<View<'a, Self>> {
-        View::<Self>::new(base).filter(|h| h.magic == MAGIC)
+        unsafe { View::<Self>::new(base) }.filter(|h| h.magic == MAGIC)
     }
 }
 impl View<'_, Header> {
+    #[allow(unsafe_code)]
     fn node(&self, idx: u32) -> Option<Node<'_>> {
         return_if!(idx >= self.pool_size, None);
         let off = self.node_offset(idx);
@@ -150,6 +151,7 @@ impl View<'_, Header> {
             Some((idx, self.slice(off, 1)?.first()?, data))
         }
     }
+    #[allow(unsafe_code)]
     fn ring_slot(&self, position: u64) -> Option<&Cell<u32>> {
         // SAFETY: layout reserves one aligned FIFO entry per pool node.
         let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize)? };
@@ -157,6 +159,7 @@ impl View<'_, Header> {
     }
 }
 #[inline(always)]
+#[allow(unsafe_code)]
 fn prefix_match(data: &[AtomicU8], key: &[u8], bits: u32) -> usize {
     let len = key.len().min(data.len());
     // SAFETY: both spans cover len bytes. Preserve the writer's atomic widths.
@@ -167,7 +170,6 @@ fn prefix_match(data: &[AtomicU8], key: &[u8], bits: u32) -> usize {
         n => compare(n),
     }
 }
-#[forbid(unsafe_code)]
 impl View<'_, Header> {
     fn node_offset(&self, idx: u32) -> usize {
         self.nodes_off + idx as usize * self.stride
@@ -243,6 +245,7 @@ impl View<'_, Header> {
     }
 }
 impl View<'_, Header> {
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: &mut i32) -> Data {
         let mut wide;
         let buf: &mut [u8] = if self.data_size == 4 {
@@ -251,7 +254,7 @@ impl View<'_, Header> {
             wide = [0; MAX_DATA];
             &mut wide
         };
-        let key = some_or_return!(self.key_data(key, buf), fail(err_out, -EINVAL));
+        let key = some_or_return!(unsafe { self.key_data(key, buf) }, fail(err_out, -EINVAL));
         let result = self.walk(|(idx, n, data), found| {
             let plen = n.prefixlen.load(Acquire);
             let matched = prefix_match(data, key, plen.min(key_prefix));
@@ -268,6 +271,7 @@ impl View<'_, Header> {
         result.map_or_else(|err| fail(err_out, err), |idx| self.value(idx))
     }
 
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn first_key(&self, out: Data) -> i32 {
         self.walk(|(idx, n, data), found| {
             if n.intermediate() {
@@ -277,21 +281,22 @@ impl View<'_, Header> {
             }
             *found = idx;
             let prefix = n.prefixlen.load(Acquire);
-            atomic_store_bytes(out, (&raw const prefix).cast(), 4);
-            copy_bytes(out.add(4), data.as_ptr().cast(), data.len());
+            unsafe { atomic_store_bytes(out, (&raw const prefix).cast(), 4) };
+            unsafe { copy_bytes(out.add(4), data.as_ptr().cast(), data.len()) };
             NIL
         })
         .map_or_else(|err| err as i32, |_| 0)
     }
 
     /// Insert or update under the writer lock.
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn update(&self, key: Key, value: Key, flags: u64) -> i64 {
-        let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
+        let key_prefix = some_or_return!(unsafe { self.prefix(key) }, -EINVAL);
         return_if!(value.is_null() || flags > BPF_EXIST, -EINVAL);
         let mut buf = [0; MAX_DATA];
-        let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
+        let key = some_or_return!(unsafe { self.key_data(key, &mut buf) }, -EINVAL);
         let path = self.search(key, key_prefix);
-        let store = |idx| copy_bytes(self.value(idx), value, self.value_size as usize);
+        let store = |idx| unsafe { copy_bytes(self.value(idx), value, self.value_size as usize) };
         let exact = path.node.filter(|_| path.exact);
         if let Some((idx, _, _)) = exact.filter(|(_, n, _)| !n.intermediate()) {
             return_if!(flags == BPF_NOEXIST, -EEXIST);
@@ -310,7 +315,7 @@ impl View<'_, Header> {
             }
             n.prefixlen.store(prefix, Relaxed);
             n.flags.store(flags, Relaxed);
-            atomic_store_bytes(data.as_ptr().cast_mut().cast(), key.as_ptr(), key.len());
+            unsafe { atomic_store_bytes(data.as_ptr().cast_mut().cast(), key.as_ptr(), key.len()) };
             Some(idx)
         };
         let (link, top) = if let Some((idx, n, _)) = exact {
@@ -345,13 +350,13 @@ impl View<'_, Header> {
     }
 
     /// Remove under the writer lock.
+    #[allow(unsafe_code)]
     pub(crate) unsafe fn delete(&self, key: Key) -> i64 {
-        let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
+        let key_prefix = some_or_return!(unsafe { self.prefix(key) }, -EINVAL);
         let mut buf = [0; MAX_DATA];
-        let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
+        let key = some_or_return!(unsafe { self.key_data(key, &mut buf) }, -EINVAL);
         self.unlink(self.search(key, key_prefix))
     }
-    #[forbid(unsafe_code)]
     fn unlink(&self, path: Path<'_>) -> i64 {
         let (idx, n, _) = some_or_return!(path.node, -ENOENT);
         return_if!(!path.exact || n.intermediate(), -ENOENT);
@@ -383,6 +388,7 @@ impl View<'_, Header> {
     }
 }
 #[cfg(test)]
+#[allow(unsafe_code)]
 pub(crate) unsafe fn entry_count(base: Data) -> u64 {
-    Header::at(base).map_or(0, |h| h.n_entries.load(Relaxed))
+    unsafe { Header::at(base) }.map_or(0, |h| h.n_entries.load(Relaxed))
 }

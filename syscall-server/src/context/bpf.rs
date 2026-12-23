@@ -21,6 +21,10 @@ const POP_BATCH: i32 = 25;
 const UPDATE_BATCH: i32 = 26;
 const DELETE_BATCH: i32 = 27;
 const LINK: i32 = 28;
+#[cfg(all(
+    feature = "bpftime_kernel_user_map",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const ITER_CREATE: i32 = 33;
 const TOKEN: i32 = 36;
 
@@ -51,7 +55,7 @@ syscall_attrs! {
 mod program;
 
 unsafe fn forward(cmd: i32, p: Ptr, n: usize) -> i32 {
-    original(BPF, [cmd.into(), p as i64, n as i64, 0, 0, 0]) as i32
+    (unsafe { original(BPF, [cmd.into(), p as i64, n as i64, 0, 0, 0]) }) as i32
 }
 fn query(fd: i32) -> Result<MapInfo, i32> {
     let mut info = MapInfo::default();
@@ -88,14 +92,14 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
         if map.ty == GPU_KERNEL_SHARED_ARRAY_MAP {
             map.ty = ARRAY_MAP;
         }
-        let fd = forward(CREATE, core::ptr::from_mut(map).cast(), n);
+        let fd = unsafe { forward(CREATE, core::ptr::from_mut(map).cast(), n) };
         return fd::create(fd, |fd| {
             let info = or_return!(query(fd));
             return_if!(is_map(info.id), 0);
             let mut a = attrs!(info);
             a.ty = ty.wrapping_add(if ty == map.ty { 1000 } else { 0 });
             a.kernel_bpf_map_id = info.id as u32;
-            let rc = bpftime_maps_create(info.id, info.name.as_ptr().cast(), a);
+            let rc = unsafe { bpftime_maps_create(info.id, info.name.as_ptr().cast(), a) };
             return_if!(rc < 0, rc);
             fd
         });
@@ -106,7 +110,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
     fd::create_available(
         3,
         |min| fd::reserve(min as i32),
-        |fd| bpftime_maps_create(fd, map.name.as_ptr(), a),
+        |fd| unsafe { bpftime_maps_create(fd, map.name.as_ptr(), a) },
     )
 }
 unsafe fn info(q: &Query) -> i32 {
@@ -129,13 +133,13 @@ unsafe fn info(q: &Query) -> i32 {
             ..MapInfo::default()
         };
         for (dst, src) in out.name.iter_mut().take(15).zip(name) {
-            *dst = src as u8;
+            *dst = src.to_ne_bytes()[0];
         }
         let len = size_of::<MapInfo>().min(q.size as usize);
-        copy_nonoverlapping((&raw const out).cast(), q.data, len);
+        unsafe { copy_nonoverlapping((&raw const out).cast(), q.data, len) };
     } else if is_program(q.fd) && q.size >= 8 {
         return_if!(q.data.is_null(), -EFAULT);
-        q.data.cast::<i32>().add(1).write_unaligned(q.fd)
+        unsafe { q.data.cast::<i32>().add(1).write_unaligned(q.fd) }
     }
     0
 }
@@ -148,13 +152,13 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
     match cmd {
         LOOKUP => {
             let len = or_return!(map_value_size(fd)) as usize;
-            map_lookup_copy(fd, key.cast(), value.cast(), len)
+            unsafe { map_lookup_copy(fd, key.cast(), value.cast(), len) }
         }
-        UPDATE => fd::change(fd, key, Some(value), a.flags),
-        DELETE => fd::change(fd, key, None, 0),
+        UPDATE => unsafe { fd::change(fd, key, Some(value), a.flags) },
+        DELETE => unsafe { fd::change(fd, key, None, 0) },
         _ => {
             let op = if cmd == NEXT_KEY { 4 } else { 3 };
-            bpftime_map_apply(fd, op, key.cast(), value.cast(), 0, true) as i32
+            (unsafe { bpftime_map_apply(fd, op, key.cast(), value.cast(), 0, true) }) as i32
         }
     }
 }
@@ -172,7 +176,9 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     }
     let key = |i: u32| b.keys.wrapping_add(i as usize * ks);
     let value = |i: u32| b.values.wrapping_add(i as usize * vs);
-    let next = |prev: Ptr, i| bpftime_map_apply(fd, 4, prev.cast(), key(i).cast(), 0, true) as i32;
+    let next =
+        |prev: Ptr, i| unsafe { bpftime_map_apply(fd, 4, prev.cast(), key(i).cast(), 0, true) }
+            as i32;
     b.count = 0;
     if cmd == POP_BATCH {
         // Snapshot keys first. Deletion invalidates the iteration cursor.
@@ -183,7 +189,9 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
             walked += 1;
         }
         for i in 0..walked {
-            let rc = bpftime_map_apply(fd, 3, key(i).cast(), value(b.count).cast(), 0, true) as i32;
+            let rc =
+                unsafe { bpftime_map_apply(fd, 3, key(i).cast(), value(b.count).cast(), 0, true) }
+                    as i32;
             if rc == -ENOENT {
                 continue;
             }
@@ -192,7 +200,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
                 return rc;
             }
             if i != b.count {
-                copy_nonoverlapping(key(i), key(b.count), ks)
+                unsafe { copy_nonoverlapping(key(i), key(b.count), ks) }
             }
             b.count += 1;
         }
@@ -201,7 +209,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     if cmd != LOOKUP_BATCH {
         for i in 0..want {
             let v = (cmd == UPDATE_BATCH).then(|| value(i));
-            let rc = fd::change(fd, key(i), v, b.elem_flags);
+            let rc = unsafe { fd::change(fd, key(i), v, b.elem_flags) };
             return_if!(rc != 0, rc);
             b.count += 1;
         }
@@ -215,7 +223,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
             if end != 0 {
                 break 'page;
             }
-            end = map_lookup_copy(fd, key(i).cast(), value(i).cast(), vs);
+            end = unsafe { map_lookup_copy(fd, key(i).cast(), value(i).cast(), vs) };
             match end {
                 0 => break,
                 rc if rc == -ENOENT && attempt < 3 => continue,
@@ -230,7 +238,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     }
     if b.count != 0 {
         return_if!(b.output.is_null(), -EFAULT);
-        core::ptr::copy(prev, b.output, ks);
+        unsafe { core::ptr::copy(prev, b.output, ks) };
     }
     end
 }
@@ -243,7 +251,6 @@ const RAW_TRACEPOINT_PROG: i32 = 17;
 // Bound the search by attachments made here, not the shared table capacity.
 // Always resolve the live link again, including after fd reuse.
 static LAST_ENTRY: AtomicI32 = AtomicI32::new(-1);
-#[forbid(unsafe_code)]
 pub(super) fn entry(fd: i32) -> Option<(i32, i32)> {
     let (prog, target) = handler_fields(fd, 2, |h| (h.ty, h.id))?;
     let matched = match handler_fields(prog, 3, |h| h.ty)? {
@@ -269,21 +276,25 @@ pub(super) fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
 unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     let tls = helper_tls();
     // An active execution already has a tail-call cache on this thread.
-    return_if!(tls.is_null() || !(*tls).cache.is_null());
+    return_if!(tls.is_null() || !unsafe { (*tls).cache }.is_null());
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw {
             let Some(id) = enabled_event_target(target) else {
                 continue;
             };
-            let caller = if tid == 0 { identity() as u32 } else { tid };
+            let caller = if tid == 0 {
+                (unsafe { identity() }) as u32
+            } else {
+                tid
+            };
             if id > 0 && id != caller as i32 {
                 continue;
             }
         }
         // A notification worker runs on behalf of the blocked syscall thread.
-        let saved = (*tls).caller;
-        (*tls).caller = tid;
+        let saved = unsafe { (*tls).caller };
+        unsafe { (*tls).caller = tid };
         let mut ctx = [0, BPF as u64, cmd as u64, p as u64, n as u64, 0, 0, 0];
         let data = if raw {
             ctx[0] = ZERO_STACK.as_ptr() as u64 + 4096;
@@ -291,21 +302,21 @@ unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         } else {
             &mut ctx[..]
         };
-        let _ = program::execute(prog, data.as_mut_ptr().cast(), size_of_val(data), 1);
-        (*tls).caller = saved;
+        let _ = unsafe { program::execute(prog, data.as_mut_ptr().cast(), size_of_val(data), 1) };
+        unsafe { (*tls).caller = saved };
     }
 }
 pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
-    let host = || forward(cmd, p, n);
+    let host = || unsafe { forward(cmd, p, n) };
     return_if!(
         !active() || (cmd == LINK && tid == 0 && fd::pass_through()),
         host()
     );
     if !kernel() {
-        enter(cmd, p, n, tid);
+        unsafe { enter(cmd, p, n, tid) };
     }
     // A failed feature probe must not leave its errno on the next BPF request.
-    *__errno_location() = 0;
+    unsafe { *__errno_location() = 0 };
     return_if!(p.is_null() && n != 0, -EFAULT);
     // Forward unknown commands without reading any caller memory.
     match cmd {
@@ -331,59 +342,61 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         LOAD | LINK | ITER_CREATE if n != 0 => {
             // A short copy must not turn a partial selector into an unrestricted sweep.
             let len = n.min(size_of_val(&storage));
-            let bytes = core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast(), len);
+            let bytes =
+                unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast(), len) };
             let copied = bpftime_perf_event::os::copy(getpid(), p as u64, bytes);
             return_if!(!copied, -EFAULT);
             len
         }
-        _ => copy_attr(p, n, &mut storage),
+        _ => unsafe { copy_attr(p, n, &mut storage) },
     };
     let arg = storage.as_mut_ptr().cast::<c_void>();
     let out = |offset: usize, v: u32| {
         if size >= offset + 4 {
-            p.add(offset).cast::<u32>().write_unaligned(v)
+            unsafe { p.add(offset).cast::<u32>().write_unaligned(v) }
         }
     };
     match cmd {
-        CREATE => create(&mut *arg.cast(), size),
-        LOOKUP..=NEXT_KEY | POP => single(cmd, &*arg.cast()),
+        CREATE => unsafe { create(&mut *arg.cast(), size) },
+        LOOKUP..=NEXT_KEY | POP => unsafe { single(cmd, &*arg.cast()) },
         LOOKUP_BATCH..=DELETE_BATCH => {
-            let b = &mut *arg.cast::<Batch>();
-            let rc = batch(cmd, b);
+            let b = unsafe { &mut *arg.cast::<Batch>() };
+            let rc = unsafe { batch(cmd, b) };
             out(32, b.count);
             rc
         }
         LOAD => {
-            let fd = program::load(arg, p, n, size);
+            let fd = unsafe { program::load(arg, p, n, size) };
             if fd >= 0 {
                 // Loading the compiler can change errno on a successful request.
-                *__errno_location() = 0;
+                unsafe { *__errno_location() = 0 };
             }
             fd
         }
-        INFO => info(&*arg.cast()),
-        TEST_RUN => program::test(arg, out).unwrap_or_else(host),
+        INFO => unsafe { info(&*arg.cast()) },
+        TEST_RUN => unsafe { program::test(arg, out) }.unwrap_or_else(host),
         RAW_TRACE => {
-            let name = optional_cstr(storage[0] as Name);
+            let name = unsafe { optional_cstr(storage[0] as Name) };
             return_if!(name != Some(c"sys_enter"), host());
             let [a, b, c, d, ..] = storage[1].to_ne_bytes();
             let prog = i32::from_ne_bytes([a, b, c, d]);
             let ty = handler_fields(prog, 3, |h| h.ty);
             return_if!(ty != Some(RAW_TRACEPOINT_PROG), -EINVAL);
             let mut link = [prog, SYS_ENTER, 0];
-            attach(|fd| bpftime_link_create(fd, link.as_mut_ptr().cast()))
+            attach(|fd| unsafe { bpftime_link_create(fd, link.as_mut_ptr().cast()) })
         }
         #[cfg(all(
             feature = "bpftime_kernel_user_map",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         ITER_CREATE => {
-            let rc = bpftime_bpf_iter::create(storage[0] as i32, (storage[0] >> 32) as u32);
+            let rc =
+                unsafe { bpftime_bpf_iter::create(storage[0] as i32, (storage[0] >> 32) as u32) };
             return_if!(rc == -ENOSYS, host());
             rc
         }
         ATTACH | LINK => {
-            let l = &*arg.cast::<Link>();
+            let l = unsafe { &*arg.cast::<Link>() };
             let (prog, target) = match cmd {
                 ATTACH => (l.target, l.prog),
                 _ => (l.prog, l.target),
@@ -401,7 +414,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             }
             attach(|fd| {
                 return_if!(cmd == ATTACH, attach_link(fd, target, prog, None, 0));
-                let rc = bpftime_link_create(fd, arg);
+                let rc = unsafe { bpftime_link_create(fd, arg) };
                 if rc < 0 && l.kind == 41 && is_program(prog) && is_perf_event(target) {
                     attach_link(fd, target, prog, Some(l.cookie), 0)
                 } else {

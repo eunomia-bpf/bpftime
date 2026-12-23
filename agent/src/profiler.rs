@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 
 #[no_mangle]
@@ -23,8 +24,9 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
             update_session(DETACH, null());
         }
     }
-    if bytes(getenv(c"BPFTIME_ROCM_ATTACH".as_ptr())) != b"1" {
-        return null_mut();
-    }
-    configure_rocm_profiler(version, client, init, fini)
+    return_if!(
+        unsafe { bytes(getenv(c"BPFTIME_ROCM_ATTACH".as_ptr())) } != b"1",
+        null_mut()
+    );
+    unsafe { configure_rocm_profiler(version, client, init, fini) }
 }

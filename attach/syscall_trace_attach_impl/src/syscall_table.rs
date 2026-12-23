@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use crate::syscall_ffi::{read_id, tracefs_available};
 use bpftime_attach_common::linux::{EEXIST, EINVAL, ENOENT};
+use bpftime_runtime::{return_if, some_or_return};
 use core::ffi::CStr;
 
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
@@ -53,9 +53,7 @@ fn number(name: &str) -> Option<i32> {
 }
 
 pub fn bpftime_trace_parse(text: &str, out: Option<&mut Probe>) -> i32 {
-    let Some(out) = out else {
-        return synthetic(text);
-    };
+    let out = some_or_return!(out, synthetic(text));
     let probe = parse(text);
     *out = probe.unwrap_or(DEFAULT);
     probe.err().unwrap_or(0)
@@ -63,9 +61,7 @@ pub fn bpftime_trace_parse(text: &str, out: Option<&mut Probe>) -> i32 {
 
 pub fn synthetic(event: &str) -> i32 {
     for (i, prefix) in PREFIX.iter().enumerate() {
-        if event == EVENTS[i] {
-            return BASE + i as i32;
-        }
+        return_if!(event == EVENTS[i], BASE + i as i32);
         if let Some(name) = event.strip_prefix(prefix) {
             return number(name).map_or(0, |nr| BASE + 2 * (nr + 1) + i as i32);
         }
@@ -121,17 +117,14 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
         probe.abi = abi;
         return Ok(probe);
     }
-    if s.starts_with('+') {
-        return Err(-EINVAL);
-    }
+    return_if!(s.starts_with('+'), Err(-EINVAL));
     let id = s.parse::<i32>().map_err(|_| -EINVAL)?;
-    if id < BASE {
-        return lookup(id).ok_or(-EEXIST);
-    }
+    return_if!(id < BASE, lookup(id).ok_or(-EEXIST));
     probe.nr = (id - BASE) / 2 - 1;
-    if probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr) {
-        return Err(-EINVAL);
-    }
+    return_if!(
+        probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr),
+        Err(-EINVAL)
+    );
     probe.enter = id & 1 == 0;
     Ok(probe)
 }

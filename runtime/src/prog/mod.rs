@@ -4,7 +4,6 @@ pub(crate) mod tail;
 pub(crate) mod vm;
 use crate::sys::platform::tls;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-#[forbid(unsafe_code)]
 impl vm::ProgState {
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready = false;
@@ -22,7 +21,6 @@ impl vm::ProgState {
 }
 
 // Only the outermost invocation may offload or release the shared vCPU.
-#[forbid(unsafe_code)]
 pub fn execute(
     context: (u64, usize, *const core::ffi::c_void),
     flags: u8,
@@ -58,7 +56,6 @@ pub(crate) mod iter;
 pub(crate) mod ufunc;
 
 /// Bound the byte span before copying or walking caller-supplied instructions.
-#[forbid(unsafe_code)]
 pub fn instruction_bytes(src: *const u8, count: usize) -> Option<usize> {
     let bytes = count.checked_mul(size_of::<audit::Insn>())?;
     (src as usize).checked_add(bytes)?;

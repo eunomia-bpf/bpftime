@@ -14,7 +14,7 @@ pub fn fail(err_out: &mut i32, code: i64) -> Data {
 #[inline(always)]
 pub unsafe fn read_key(key: Key) -> u32 {
     return_if!(key.is_null(), u32::MAX);
-    key.cast::<u32>().read_unaligned()
+    unsafe { key.cast::<u32>().read_unaligned() }
 }
 
 /// Check a typed range before doing pointer arithmetic. The caller still
@@ -32,7 +32,7 @@ impl<'a, T> View<'a, T> {
     /// Keep the published session and initialized object live for `'a`.
     pub(crate) unsafe fn new(base: Data) -> Option<Self> {
         let (start, len) = super::shm::state_mapping()?;
-        Self::from_region(start, len, base.addr().checked_sub(start.addr())?)
+        unsafe { Self::from_region(start, len, base.addr().checked_sub(start.addr())?) }
     }
     /// # Safety
     /// A non-null base must map `bytes` bytes for `'a`. If the header
@@ -40,7 +40,7 @@ impl<'a, T> View<'a, T> {
     pub(super) unsafe fn from_region(base: Data, bytes: usize, off: usize) -> Option<Self> {
         return_if!(bytes > isize::MAX as usize, None);
         let header = span::<T>(base, bytes, off, size_of::<T>())?;
-        Some(Self(&*header, header.cast(), bytes - off))
+        Some(Self(unsafe { &*header }, header.cast(), bytes - off))
     }
     /// # Safety
     /// An in-bounds range must contain initialized `U`s shared for `'a`.
@@ -52,7 +52,8 @@ impl<'a, T> View<'a, T> {
             None
         );
         let p = self.offset(offset).cast::<U>();
-        p.is_aligned().then(|| core::slice::from_raw_parts(p, len))
+        p.is_aligned()
+            .then(|| unsafe { core::slice::from_raw_parts(p, len) })
     }
     pub(crate) fn offset(&self, bytes: usize) -> Data {
         self.1.wrapping_add(bytes)
@@ -69,24 +70,23 @@ impl crate::shm::ring::Ring {
     #[inline]
     pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
         let (off, first) = self.span(pos);
-        ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
+        unsafe { ptr::copy_nonoverlapping(src, base.add(off), len.min(first)) };
         if len > first {
-            ptr::copy_nonoverlapping(src.add(first), base, len - first);
+            unsafe { ptr::copy_nonoverlapping(src.add(first), base, len - first) };
         }
     }
 }
-#[forbid(unsafe_code)]
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     let mask = align.checked_sub(1)?;
     Some(n.checked_add(mask)? & !mask)
 }
 #[inline(always)]
 pub unsafe fn atom8<'a>(p: Key) -> &'a AtomicU8 {
-    AtomicU8::from_ptr(p.cast_mut())
+    unsafe { AtomicU8::from_ptr(p.cast_mut()) }
 }
 #[inline(always)]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
-    AtomicU64::from_ptr(p.cast_mut())
+    unsafe { AtomicU64::from_ptr(p.cast_mut()) }
 }
 impl crate::BloomFilter {
     /// The mask covers the mapped bit array. The input spans value_size live bytes.
@@ -96,19 +96,22 @@ impl crate::BloomFilter {
         return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
         return_if!(self.bits.is_null() || value.is_null(), -EINVAL);
         return_if!(self.value_size == 0 || self.nr_hashes == 0, -EINVAL);
-        let bits = core::slice::from_raw_parts(self.bits.cast(), (self.bit_mask >> 3) as usize + 1);
+        let bits = unsafe {
+            core::slice::from_raw_parts(self.bits.cast(), (self.bit_mask >> 3) as usize + 1)
+        };
         // Snapshot short inputs once for all seeds. Stream longer values
         // through the same fixed-size buffer, zero-padding only the tail.
         let len = self.value_size as usize;
         let read = |off: usize| {
             let mut chunk = [0u8; CHUNK];
             let n = (len - off).min(chunk.len());
-            atomic_load_bytes(value.add(off), chunk.as_mut_ptr(), n);
+            unsafe { atomic_load_bytes(value.add(off), chunk.as_mut_ptr(), n) };
             chunk
         };
-        if len <= CHUNK {
-            return self.probe(bits, core::iter::once(read(0)), flags.is_some());
-        }
+        return_if!(
+            len <= CHUNK,
+            self.probe(bits, core::iter::once(read(0)), flags.is_some())
+        );
         self.probe(bits, (0..len).step_by(CHUNK).map(read), flags.is_some())
     }
 }
@@ -116,11 +119,11 @@ macro_rules! accessors {
     ($load:ident, $store:ident, $ty:ty, $atomic:ident) => {
         #[inline(always)]
         pub unsafe fn $load(p: *const $ty) -> $ty {
-            $atomic::from_ptr(p.cast_mut()).load(Acquire)
+            unsafe { $atomic::from_ptr(p.cast_mut()) }.load(Acquire)
         }
         #[inline(always)]
         pub unsafe fn $store(p: *mut $ty, v: $ty) {
-            $atomic::from_ptr(p).store(v, Release)
+            unsafe { $atomic::from_ptr(p) }.store(v, Release)
         }
     };
 }
@@ -129,7 +132,7 @@ accessors!(load64, store64, u64, AtomicU64);
 #[inline(always)]
 pub unsafe fn store_i32(slot: *mut i32, value: i32) {
     return_if!(slot.is_null());
-    store32(slot.cast(), value as u32);
+    unsafe { store32(slot.cast(), value as u32) };
 }
 
 // Slot reuse requires matching atomic widths, even for comparisons. Local
@@ -137,8 +140,8 @@ pub unsafe fn store_i32(slot: *mut i32, value: i32) {
 macro_rules! chunk {
     ($loop:tt, $n:literal, $atomic:ident, $ty:ty, $i:ident, $shared:ident, $local:ident,
      $len:ident, |$word:ident, $ptr:ident| $body:block) => {
-        $loop $len - $i >= $n && ($shared.add($i) as usize).is_multiple_of($n) {
-            let $word = &*$shared.add($i).cast::<$atomic>();
+        $loop $len - $i >= $n && ($shared.wrapping_add($i) as usize).is_multiple_of($n) {
+            let $word = unsafe { &*$shared.add($i).cast::<$atomic>() };
             let $ptr = $local.wrapping_add($i).cast::<$ty>();
             $body
             $i += $n;
@@ -157,24 +160,31 @@ macro_rules! chunks {
 #[inline(always)]
 pub unsafe fn atomic_load_bytes(src: Key, dst: Data, len: usize) {
     chunks!(i, src, dst, len, |word, out| {
-        out.write_unaligned(word.load(Relaxed));
+        unsafe { out.write_unaligned(word.load(Relaxed)) };
     });
 }
 #[inline(always)]
 pub unsafe fn atomic_store_bytes(dst: Data, src: Key, len: usize) {
     let zero = src.is_null();
     chunks!(i, dst, src, len, |word, input| {
-        let value = if zero { 0 } else { input.read_unaligned() };
+        let value = if zero {
+            0
+        } else {
+            unsafe { input.read_unaligned() }
+        };
         word.store(value, Relaxed);
     });
 }
 pub unsafe fn atomic_zero_bytes(dst: Data, len: usize) {
-    atomic_store_bytes(dst, core::ptr::null(), len);
+    unsafe { atomic_store_bytes(dst, core::ptr::null(), len) };
 }
 #[inline(always)]
 pub unsafe fn atomic_cmp_bytes(a: Key, b: Key, len: usize) -> bool {
     chunks!(i, a, b, len, |word, other| {
-        return_if!(word.load(Relaxed) != other.read_unaligned(), false);
+        return_if!(
+            word.load(Relaxed) != unsafe { other.read_unaligned() },
+            false
+        );
     });
     true
 }
@@ -184,7 +194,7 @@ pub unsafe fn atomic_cmp_bytes(a: Key, b: Key, len: usize) -> bool {
 pub unsafe fn atomic_prefix(node: Key, key: Key, len: usize, limit: usize) -> usize {
     chunks!(i, node, key, len, |word, other| {
         return_if!(i * 8 >= limit, limit);
-        let diff = (word.load(Relaxed) ^ other.read_unaligned()).to_be();
+        let diff = (word.load(Relaxed) ^ unsafe { other.read_unaligned() }).to_be();
         return_if!(diff != 0, limit.min(i * 8 + diff.leading_zeros() as usize));
     });
     limit
