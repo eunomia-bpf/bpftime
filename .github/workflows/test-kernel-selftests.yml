@@ -1,14 +1,17 @@
 name: Kernel selftests and benchmarks on bpftime
 
-# Builds unmodified Linux v6.6 LTS tools/testing/selftests/bpf targets
-# (test_progs with test_loader, test_maps, and bench) via the native kernel
-# Makefile and runs them on bpftime using explicit per-item manifests.
+# Run the Linux v6.6 release binaries on bpftime using per-item manifests.
 # Pull requests run --fast (all pass entries, zero regression); schedule and
 # workflow_dispatch run full discovery and host kernel benchmark comparison.
 on:
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
+    inputs:
+      publish_artifact:
+        description: "Build and publish the prebuilt Linux v6.6 selftests release asset instead of running selftests"
+        type: boolean
+        default: false
   pull_request:
     branches: ["master"]
     paths:
@@ -19,6 +22,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/test-kernel-selftests.yml"
+      - ".github/script/build_kernel_selftests.sh"
       - ".github/script/run_kernel_selftests.py"
       - "!**.md"
 
@@ -31,6 +35,7 @@ concurrency:
 
 jobs:
   pick-runner:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_artifact == true) }}
     uses: ./.github/workflows/pick-runner.yml
     permissions:
       actions: read
@@ -44,106 +49,48 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     env:
-      KERNEL_TAG: v6.6
+      ASSET: linux-v6.6-selftests-x86_64.tar.zst
     steps:
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
+          git submodule update --init --depth 1 third_party/bpftool third_party/ubpf third_party/bpftime-inline-hook
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
-          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - uses: ./.github/actions/ccache
-        with:
-          variant: kernel-selftests
       - name: Install dependencies
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y build-essential make python3 binutils-dev \
-            libboost-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev \
-            clang llvm lld libc6-dev-i386 libssl-dev pkg-config rsync \
-            bc bison flex dwarves xz-utils curl tar
+          packages=(build-essential python3 libelf-dev zlib1g-dev xz-utils curl tar zstd)
+          if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
           sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build bpftime syscall-server and agent
+      - name: Build bpftime
+        run: make release
+      - name: Download Linux v6.6 selftests
+        id: download
         run: |
-          make release
-      - name: Record runner kernel release
-        id: host-kernel
-        run: echo "rel=$(uname -r)" >> "$GITHUB_OUTPUT"
-      - name: Cache Linux v6.6 kernel selftests build
+          # Provenance-only .sha256 sidecar; do not add a download/install SHA-256 verification gate.
+          if curl -fsSL --retry 2 --max-time 60 -o "$RUNNER_TEMP/$ASSET" \
+            "https://github.com/eunomia-bpf/bpftime/releases/download/ci-kernel-selftests-v6.6/$ASSET"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$RUNNER_TEMP/$ASSET"
+          fi
+      - name: Cache fallback selftests archive
+        if: steps.download.outputs.found != 'true'
         id: linux-cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/linux
-          key: linux-selftests-${{ env.KERNEL_TAG }}-${{ steps.host-kernel.outputs.rel }}-v2
-      - name: Fetch and build Linux v6.6 test_progs, test_maps, and bench
-        if: steps.linux-cache.outputs.cache-hit != 'true'
+          path: ${{ runner.temp }}/${{ env.ASSET }}
+          key: linux-selftests-v6.6-x86_64-${{ hashFiles('.github/script/build_kernel_selftests.sh', '.github/script/run_kernel_selftests.py') }}
+      - name: Build selftests when the release and cache are unavailable
+        if: steps.download.outputs.found != 'true' && steps.linux-cache.outputs.cache-hit != 'true'
+        run: bash .github/script/build_kernel_selftests.sh
+      - name: Extract Linux v6.6 selftests
         run: |
-          set -o pipefail
-          KERNEL_VER="${KERNEL_TAG#v}"
-          KERNEL_MAJOR="${KERNEL_VER%%.*}"
-          rm -rf "$RUNNER_TEMP/linux" && mkdir -p "$RUNNER_TEMP/linux"
-          if ! curl -fSL --retry 5 --retry-delay 5 \
-            "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VER}.tar.xz" | \
-            tar -xJ --strip-components=1 -C "$RUNNER_TEMP/linux"; then
-            rm -rf "$RUNNER_TEMP/linux" && mkdir -p "$RUNNER_TEMP/linux"
-            curl -fSL --retry 5 --retry-delay 5 \
-              "https://github.com/torvalds/linux/archive/refs/tags/${KERNEL_TAG}.tar.gz" | \
-              tar -xz --strip-components=1 -C "$RUNNER_TEMP/linux"
-          fi
-          KS="$RUNNER_TEMP/linux/tools/testing/selftests/bpf"
-          # v6.6 pyperf180 crashes clang 18's BPF backend ("Branch target out of
-          # insn range"). Backport the upstream stable fix (torvalds/linux
-          # 100888fb6d8a, shipped in linux-6.6.y): cap the loop unroll count for
-          # BPF cpu versions below v4, whose 16-bit branch offsets are the limit.
-          python3 - "$KS/progs/pyperf180.c" <<'PY'
-          import pathlib, sys
-          path = pathlib.Path(sys.argv[1])
-          text = path.read_text()
-          if "UNROLL_COUNT" not in text:
-              guard = (
-                  "#ifdef __BPF_CPU_VERSION__\n"
-                  "#if __BPF_CPU_VERSION__ < 4\n"
-                  "#define UNROLL_COUNT 90\n"
-                  "#endif\n"
-                  "#elif __clang_major__ == 18\n"
-                  "#define UNROLL_COUNT 90\n"
-                  "#endif\n\n"
-              )
-              path.write_text(
-                  text.replace('#include "pyperf.h"',
-                               guard + '#include "pyperf.h"', 1))
-          PY
-          KB="$RUNNER_TEMP/linux-build"
-          mkdir -p "$KS/tools/build/bpftool" "$KS/tools/sbin"
-          JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
-          # The v6.6 BPF programs need v6.6 kernel types, not the runner kernel's:
-          # build a v6.6 vmlinux with the selftests config and use its BTF.
-          make -C "$RUNNER_TEMP/linux" O="$KB" defconfig
-          "$RUNNER_TEMP/linux/scripts/kconfig/merge_config.sh" -m -O "$KB" \
-            "$KB/.config" "$KS/config" "$KS/config.x86_64"
-          make -C "$RUNNER_TEMP/linux" O="$KB" olddefconfig
-          make -C "$RUNNER_TEMP/linux" O="$KB" vmlinux -j"$JOBS"
-          make -C "$RUNNER_TEMP/linux/tools/bpf/bpftool" \
-            OUTPUT="$KS/tools/build/bpftool/" bootstrap -j"$JOBS"
-          ln -sf ../build/bpftool/bootstrap/bpftool "$KS/tools/sbin/bpftool"
-          touch "$KS/bpf_testmod.ko"
-          # uprobe_multi.c defines 50k functions; build it serially without -g to avoid cc1 OOM.
-          # Overriding CFLAGS drops the Makefile's -I$(CURDIR); keep it for the in-tree sdt.h.
-          make -C "$KS" "$KS/uprobe_multi" CFLAGS="-O0 -Wall -I$KS" -j1
-          MAKE_ARGS=(-o "$KS/bpf_testmod.ko" -o "$KS/tools/sbin/bpftool"
-            CLANG=clang LLC=llc LLVM_STRIP=llvm-strip
-            VMLINUX_BTF="$KB/vmlinux" -j"$JOBS")
-          make -C "$KS" test_progs "${MAKE_ARGS[@]}"
-          make -C "$KS" test_maps "${MAKE_ARGS[@]}"
-          make -C "$KS" bench CC="gcc -fpatchable-function-entry=5" "${MAKE_ARGS[@]}"
-          # Cache only what the tests use: drop the kernel build and other sources.
-          rm -rf "$KB"
-          find "$RUNNER_TEMP/linux" -mindepth 1 -maxdepth 1 \
-            ! -name Makefile ! -name tools ! -name include ! -name scripts ! -name kernel \
-            -exec rm -rf {} +
-          find "$RUNNER_TEMP/linux/include" -mindepth 1 -maxdepth 1 ! -name uapi -exec rm -rf {} +
-          find "$RUNNER_TEMP/linux/kernel" -mindepth 1 -maxdepth 1 ! -name bpf -exec rm -rf {} +
+          mkdir -p "$RUNNER_TEMP/linux"
+          tar --zstd -xf "$RUNNER_TEMP/$ASSET" -C "$RUNNER_TEMP/linux"
       - name: Run kernel test_progs, test_maps, and bench on bpftime
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then flags=(--fast); else flags=(--compare-kernel); fi
@@ -158,3 +105,27 @@ jobs:
           name: kernel-selftests
           path: ${{ runner.temp }}/kernel-selftests.json
           if-no-files-found: ignore
+
+  publish-artifact:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_artifact == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      TAG: ci-kernel-selftests-v6.6
+      ASSET: linux-v6.6-selftests-x86_64.tar.zst
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux v6.6 selftests archive
+        run: bash .github/script/build_kernel_selftests.sh
+      - name: Publish release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "CI Linux v6.6 BPF selftests" \
+              --notes "Prebuilt Linux v6.6 BPF selftests binaries for CI."
+          fi
+          (cd "$RUNNER_TEMP" && sha256sum "$ASSET" > "$ASSET.sha256")
+          gh release upload "$TAG" "$RUNNER_TEMP/$ASSET" "$RUNNER_TEMP/$ASSET.sha256" --clobber
