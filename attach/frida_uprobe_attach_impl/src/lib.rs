@@ -9,8 +9,6 @@ use bpftime_attach_common::uprobe as platform;
 #[cfg(target_os = "macos")]
 use darwin as platform;
 pub use platform::bpftime_uprobe_parse;
-#[cfg(target_os = "linux")]
-pub use platform::{bpftime_local_symbol, bpftime_uprobe_path};
 #[allow(unsafe_code)]
 mod entry;
 use core::ptr::{null_mut, NonNull};

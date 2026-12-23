@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 use super::probes::common;
 use super::*;
-use bpftime_attach_common::uprobe::{bpftime_local_symbol, bpftime_uprobe_path, target};
+use bpftime_attach_common::{elf, uprobe};
 use bpftime_runtime::bpftime_callback_state;
 use std::{
     cell::{Cell, RefCell},
@@ -12,21 +12,7 @@ use std::{
     rc::Rc,
 };
 extern "C" {
-    #[link_name = "get_module_base_addr"]
-    fn module_base(s: Str) -> Ptr;
-    #[link_name = "find_module_export_by_name"]
-    fn module_symbol(s: Str, n: Str) -> Ptr;
     fn dlsym(handle: Ptr, s: Str) -> Ptr;
-    fn dladdr(addr: Ptr, info: &mut [Ptr; 4]) -> i32;
-}
-
-unsafe fn symbol(name: Str) -> Ptr {
-    let addr = unsafe { module_symbol(null(), name) };
-    if addr.is_null() {
-        unsafe { bpftime_local_symbol(name) }
-    } else {
-        addr
-    }
 }
 
 fn active() -> Ptr {
@@ -328,7 +314,7 @@ fn override_and_conflicts() {
 
 fn parse(spec: &CStr) -> Result<(usize, String), i32> {
     let mut path = [0; 4096];
-    let pc = target(spec, &mut path)?;
+    let pc = uprobe::target(spec, &mut path)?;
     let module = CStr::from_bytes_until_nul(&path).unwrap().to_str().unwrap();
     Ok((pc, module.into()))
 }
@@ -458,36 +444,33 @@ fn targets_and_symbols() {
     ] {
         assert_eq!(parse(spec).unwrap_err(), err);
     }
-    unsafe {
-        let base = module_base(c"".as_ptr());
-        assert!(!base.is_null());
-        assert_eq!(module_base(name.as_ptr()), base);
-        let addr = trap_add as Ptr as usize;
-        let spec = CString::new(format!("{path}:{}", addr - base as usize)).unwrap();
-        let (pc, module) = parse(&spec).unwrap();
-        assert_eq!((pc, module.as_str()), (addr, path));
-        let mut buf = [0; 4096];
-        let libc = c"/usr/lib/libc.so.6";
-        let mut resolve = |s: &CStr| bpftime_uprobe_path(s.as_ptr(), &mut buf);
-        assert_eq!(resolve(libc), libc.as_ptr());
-        assert!(resolve(c"/proc/1/map_files/1000-2000").is_null());
-        let sym = c"trap_add".as_ptr();
-        assert!(dlsym(null_mut(), sym).is_null());
-        assert_eq!(symbol(sym), trap_add as Ptr);
-        assert!(symbol(c"__trap_does_not_exist".as_ptr()).is_null());
-        assert!(symbol(null()).is_null());
-        let alloc = c"malloc".as_ptr();
-        let p = symbol(alloc);
-        assert!(!p.is_null());
-        assert_eq!(p, dlsym(null_mut(), alloc));
-        let mut info = [null_mut(); 4];
-        assert_ne!(dladdr(p, &mut info), 0);
-        let file = info[0].cast();
-        assert_eq!(module_symbol(file, alloc), p);
-        assert!(module_symbol(file, c"__no_such__".as_ptr()).is_null());
-        assert!(module_symbol(c"/no/such/lib.so".as_ptr(), alloc).is_null());
-        assert!(!info[1].is_null());
-        assert_eq!(module_base(file), info[1]);
-        assert!(p > info[1]);
-    }
+    let base = uprobe::module_base(c"");
+    assert_ne!(base, 0);
+    assert_eq!(uprobe::module_base(&name), base);
+    let addr = trap_add as Ptr as usize;
+    let spec = CString::new(format!("{path}:{}", addr - base)).unwrap();
+    let (pc, module) = parse(&spec).unwrap();
+    assert_eq!((pc, module.as_str()), (addr, path));
+    let mut buf = [0; 4096];
+    let libc = c"/usr/lib/libc.so.6";
+    assert_eq!(uprobe::path(libc, &mut buf), Some(libc));
+    assert_eq!(uprobe::path(c"/proc/1/map_files/1000-2000", &mut buf), None);
+    assert_eq!(uprobe::module_export(c"", c"trap_add"), None);
+    assert_eq!(uprobe::local_symbol(c"trap_add"), Some(addr));
+    assert_eq!(uprobe::local_symbol(c"__trap_does_not_exist"), None);
+    let alloc = c"malloc";
+    let p = uprobe::module_export(c"", alloc).unwrap();
+    let mut info = elf::DlInfo::default();
+    let file = unsafe {
+        assert_eq!(p, dlsym(null_mut(), alloc.as_ptr()) as usize);
+        assert_ne!(elf::dladdr(p as Ptr, &mut info), 0);
+        assert!(!info.file.is_null());
+        CStr::from_ptr(info.file)
+    };
+    assert_eq!(uprobe::module_export(file, alloc), Some(p));
+    assert_eq!(uprobe::module_export(file, c"__no_such__"), None);
+    assert_eq!(uprobe::module_export(c"/no/such/lib.so", alloc), None);
+    assert!(!info.base.is_null());
+    assert_eq!(uprobe::module_base(file), info.base as usize);
+    assert!(p > info.base as usize);
 }

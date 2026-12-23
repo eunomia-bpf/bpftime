@@ -2,6 +2,8 @@
 #![allow(unsafe_code)]
 include!("common.rs");
 use bpftime_attach_base::{enter, process_attach_callbacks_suppressed};
+#[cfg(target_os = "linux")]
+use bpftime_attach_common::uprobe;
 
 #[no_mangle]
 #[inline(never)]
@@ -266,10 +268,6 @@ unsafe fn short_target() {
 }
 
 extern "C" {
-    #[cfg(target_os = "linux")]
-    fn module_mapped_extent(module: Str) -> usize;
-    #[cfg(target_os = "linux")]
-    fn resolve_function_addr_by_module_offset(module: Str, offset: usize) -> Ptr;
     fn dlopen(name: Str, flags: i32) -> Ptr;
     fn dlclose(handle: Ptr) -> i32;
     fn malloc(n: usize) -> Ptr;
@@ -284,7 +282,7 @@ fn parse(spec: &CStr) -> (i32, Ptr) {
     (rc, addr)
 }
 
-unsafe fn resolve() {
+fn resolve() {
     let mut manager = Manager::new(false);
     for s in [
         c"aaa:",
@@ -306,24 +304,17 @@ unsafe fn resolve() {
     manager.detach(id).unwrap();
     #[cfg(target_os = "macos")]
     let find_function = |name| manager.find_function(name).unwrap().as_ptr();
-    assert_eq!(unsafe { find_function(c"probe_target") }, TARGET);
     #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            fn find_module_export_by_name(module: Str, name: Str) -> Ptr;
-        }
-        assert_eq!(
-            unsafe { find_module_export_by_name(null(), c"malloc".as_ptr()) },
-            malloc as Ptr
-        );
-    }
-    assert_eq!(unsafe { find_function(c"malloc") }, malloc as Ptr);
+    let find_function = |name| {
+        uprobe::module_export(c"", name)
+            .or_else(|| uprobe::local_symbol(name))
+            .unwrap() as Ptr
+    };
+    assert_eq!(find_function(c"probe_target"), TARGET);
+    assert_eq!(find_function(c"malloc"), malloc as Ptr);
 
     #[cfg(target_os = "linux")]
-    let (base, end) = (
-        (unsafe { get_module_base_addr(c"".as_ptr()) }) as usize,
-        unsafe { module_mapped_extent(c"".as_ptr()) },
-    );
+    let (base, end) = (uprobe::module_base(c""), uprobe::module_mapped_extent(c""));
     #[cfg(target_os = "macos")]
     let (base, end) = manager.main_range().unwrap();
     assert_ne!(base, 0);
@@ -357,16 +348,15 @@ unsafe fn mappings() {
         fn mmap(addr: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: usize) -> Ptr;
         fn mprotect(p: Ptr, n: usize, prot: i32) -> i32;
         fn munmap(p: Ptr, n: usize) -> i32;
-        fn module_contains_address(name: Str, addr: usize) -> bool;
     }
     let n = unsafe { getpagesize() } as usize;
     #[repr(align(65536))]
     struct Pages([u8; 3 * 65536]);
     static PAGES: Pages = Pages([1; 3 * 65536]);
     let gap = unsafe { PAGES.0.as_ptr().add(65536) }.cast_mut().cast();
-    assert!(unsafe { module_contains_address(c"".as_ptr(), gap as usize) });
+    assert!(uprobe::module_contains_address(c"", gap as usize));
     assert_eq!(unsafe { mprotect(gap, n, 0) }, 0);
-    let accepted = unsafe { module_contains_address(c"".as_ptr(), gap as usize) };
+    let accepted = uprobe::module_contains_address(c"", gap as usize);
     assert_eq!(unsafe { mprotect(gap, n, 1) }, 0);
     assert!(!accepted);
     // Force a real maps record across several 512-byte reads.
@@ -383,17 +373,15 @@ unsafe fn mappings() {
     assert_ne!(ro as isize, -1);
     assert_ne!(rx as isize, -1);
     assert_eq!(
-        unsafe { resolve_function_addr_by_module_offset(name.as_ptr(), n + 0x123) },
-        unsafe { rx.byte_add(0x123) }
+        uprobe::module_offset(&name, n + 0x123),
+        Some(rx as usize + 0x123)
     );
     assert_eq!(unsafe { mprotect(ro.byte_add(n), n, 0) }, 0);
     let pid = std::process::id();
     let (lo, hi) = (ro as usize, ro as usize + 2 * n);
     let range = CString::new(format!("/proc/{pid}/map_files/{lo:x}-{hi:x}")).unwrap();
     let mut buf = [0; 4096];
-    let p = unsafe { bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast()) };
-    assert!(!p.is_null());
-    assert_eq!(unsafe { CStr::from_ptr(p) }, name.as_c_str());
+    assert_eq!(uprobe::path(&range, &mut buf), Some(name.as_c_str()));
     let spec = CString::new(format!("{}:{}", range.to_str().unwrap(), n + 0x123)).unwrap();
     let pc = std::thread::Builder::new()
         .stack_size(16 * 1024)
