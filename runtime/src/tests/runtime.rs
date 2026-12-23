@@ -126,12 +126,19 @@ fn bounded_reentry_and_slot_exhaustion() {
     }
 }
 pub(crate) fn retry_busy(mut op: impl FnMut() -> i64) {
+    use std::time::{Duration, Instant};
+
     let mut rc = op();
-    for _ in 0..1024 {
-        if rc != -crate::sys::EBUSY {
-            break;
+    // A preempted lock holder can outlast a fixed number of yields.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut yields = 0;
+    while rc == -crate::sys::EBUSY && Instant::now() < deadline {
+        if yields < 64 {
+            std::thread::yield_now();
+            yields += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::yield_now();
         rc = op();
     }
     assert_eq!(rc, 0);
