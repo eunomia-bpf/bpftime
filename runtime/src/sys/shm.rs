@@ -67,9 +67,11 @@ impl<'a> View<'a, Header> {
         }
     }
     pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<Data> {
-        let _guard = self.lock.acquire().ok()?;
-        let p = self.offset(self.reserve(bytes, align)?);
-        // The checked span is private until its owner publishes the payload.
+        let guard = self.lock.acquire_with_retries(255).ok()?;
+        let off = self.reserve(bytes, align)?;
+        drop(guard);
+        // The busy span is private until publication. Fault in its pages unlocked.
+        let p = self.offset(off);
         unsafe { p.write_bytes(0, bytes) };
         Some(p)
     }
