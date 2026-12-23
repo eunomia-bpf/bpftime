@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use bpftime_runtime::*;
-use core::ffi::{c_char, CStr};
+use core::ffi::CStr;
 #[cfg(target_os = "linux")]
 use core::{ffi::c_void, ptr::null_mut};
 #[cfg_attr(
@@ -33,6 +33,7 @@ const ENOSPC: i32 = 28;
 #[allow(unsafe_code)]
 unsafe extern "C" {
     safe fn getpid() -> i32;
+    safe fn atexit(f: extern "C" fn()) -> i32;
     #[cfg_attr(target_os = "macos", link_name = "__error")]
     fn __errno_location() -> *mut i32;
     #[cfg(target_os = "linux")]
@@ -41,7 +42,6 @@ unsafe extern "C" {
     fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: &[i64; 2], mask: Option<&Mask>) -> i32;
 }
 
-#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn errno() -> i32 {
     unsafe { *__errno_location() }
@@ -102,8 +102,7 @@ unsafe fn wait_masked(
     return_if!(timeout < -1 || max <= 0, -EINVAL);
     let owner = some_or_return!(local_epoll::owner(fd), -EBADF);
     return_if!(out.is_null(), -14);
-    let now = || clock(1);
-    let start = if timeout > 0 { now() } else { 0 };
+    let start = if timeout > 0 { clock(1) } else { 0 };
     loop {
         let count = local_epoll::poll(owner, max, |i, data| unsafe {
             out.add(i).write(Event { events: 1, data })
@@ -112,36 +111,15 @@ unsafe fn wait_masked(
         if unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) } < 0 {
             return failure();
         }
-        return_if!(
-            timeout > 0 && now().wrapping_sub(start) >= timeout as u64 * 1_000_000,
-            0
-        );
+        if timeout > 0 && clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000 {
+            return 0;
+        }
     }
 }
 
 type Path = [u8; 4096];
-type Name = *const c_char;
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    fn getenv(name: Name) -> Name;
-    safe fn atexit(f: extern "C" fn()) -> i32;
-}
-
-// SAFETY: a non-null argument must remain a valid C string for the borrow.
-#[allow(unsafe_code)]
-unsafe fn optional_cstr<'a>(p: Name) -> Option<&'a CStr> {
-    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
-}
-#[allow(unsafe_code)]
-fn with_env<T>(key: &CStr, read: impl FnOnce(Option<&CStr>) -> T) -> T {
-    // Borrow the environment string only for this callback, before any updates.
-    let value = unsafe { optional_cstr(getenv(key.as_ptr())) };
-    read(value)
-}
 fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
-    with_env(key, |s| {
-        read(s.filter(|s| !s.is_empty()).map(CStr::to_bytes))
-    })
+    bpftime_runtime::env(key, |v| read(v.filter(|s| !s.is_empty())))
 }
 
 #[cfg(target_os = "linux")]
@@ -153,10 +131,9 @@ fn with_stop_mask(block: bool, f: impl FnOnce(Option<&Mask>) -> i32) -> i32 {
     let mut stop = [0; 16];
     stop[0] = (1 << 1) | (1 << 14);
     let mut old = [0; 16];
-    return_if!(
-        !block || pthread_sigmask(0, Some(&stop), Some(&mut old)) != 0,
-        f(None)
-    );
+    if !block || pthread_sigmask(0, Some(&stop), Some(&mut old)) != 0 {
+        return f(None);
+    }
     let rc = f(Some(&old));
     pthread_sigmask(2, Some(&old), None);
     rc

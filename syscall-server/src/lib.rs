@@ -15,6 +15,7 @@ macro_rules! symbol {
     };
 }
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
+#[macro_use]
 mod context;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod maps;
@@ -38,3 +39,5 @@ mod seccomp_notifier;
 mod utils;
 
 include!("standalone.rs");
+use core::ffi::c_char;
+type Name = *const c_char;

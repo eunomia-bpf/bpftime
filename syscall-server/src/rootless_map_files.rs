@@ -41,17 +41,16 @@ fn pick_file(
 
 pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<()> {
     let path = &mut out.accessible;
-    let mut digits = [0; 10];
+    let mut digits = core::fmt::NumBuffer::new();
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
-    join(path, &[b"/proc/", pid, b"/maps"])?;
+    let base = join(path, &[b"/proc/", pid])?;
+    append(path, base, b"/maps")?;
     let file = {
         let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan(range, &mut out.logical, |buf| {
-            utils::read(&fd, buf).unwrap_or(0)
-        })?
+        maps::scan(range, &mut out.logical, |buf| fd.read(buf).unwrap_or(0))?
     };
     let name = cstr(&out.logical)?;
-    join(path, &[b"/proc/", pid, b"/root", name.to_bytes()])?;
+    join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
     if pick_file(file, stat(path), || stat(&out.logical).ok())? {
         *path = out.logical;
     }
@@ -66,8 +65,7 @@ pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     })
 }
 pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
-    let mut create = 0;
-    let mut flags = 0;
+    let (mut create, mut flags) = (0, 0);
     for byte in mode.to_bytes() {
         match byte {
             b'w' => create = 0o1100,                // O_CREAT | O_TRUNC
@@ -77,10 +75,8 @@ pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
             _ => {}
         }
     }
-    if create != 0 && flags & 2 == 0 {
-        flags |= 1; // O_WRONLY
-    }
-    (mode, create | flags)
+    let write_only = create != 0 && flags & 2 == 0;
+    (mode, create | flags | i32::from(write_only))
 }
 
 pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> Ptr {
@@ -88,9 +84,8 @@ pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> P
         posix(-EINVAL);
         return null_mut();
     };
-    let fd = posix(open_backing(link, oflag, 0o666));
-    return_if!(fd < 0, null_mut());
-    let fd = Fd(fd.into());
+    let rc = posix(open_backing(link, oflag, 0o666));
+    let fd = some_or_return!(Fd::new(rc.into()).ok(), null_mut());
     let fp = unsafe { fdopen(fd.0 as i32, flags.as_ptr()) };
     if !fp.is_null() {
         core::mem::forget(fd);
