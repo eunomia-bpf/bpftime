@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::{arch, entries, os, Entry, Site, OVERRIDE};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::return_if;
 use core::cell::Cell;
+use core::ptr::{from_ref, null_mut, NonNull};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
 
 // Only control operations serialize. Signal handlers never acquire this flag.
@@ -30,10 +31,18 @@ pub(super) struct Slot {
     depth: AtomicUsize,
     stack: [Cell<Frame>; MAX_DEPTH],
     pending: Cell<usize>,
-    pub regs: Cell<*const arch::Regs>,
+    pub regs: Cell<Option<NonNull<arch::Regs>>>,
     pub returning: Cell<bool>,
     pub replacement: Cell<Option<u64>>,
 }
+pub(super) struct Reader<'a>(&'a Slot, pub &'a Entry);
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let depth = self.0.depth.load(Relaxed) & !RESET;
+        self.0.update(self.1, depth - 1, -1);
+    }
+}
+
 impl Slot {
     pub const fn new() -> Self {
         const EMPTY: Frame = Frame {
@@ -43,38 +52,40 @@ impl Slot {
         };
         Self {
             owned: AtomicBool::new(false),
-            frames: [const { AtomicPtr::new(core::ptr::null_mut()) }; ACTIVE_DEPTH],
+            frames: [const { AtomicPtr::new(null_mut()) }; ACTIVE_DEPTH],
             depth: AtomicUsize::new(0),
             stack: [const { Cell::new(EMPTY) }; MAX_DEPTH],
             pending: Cell::new(0),
-            regs: Cell::new(core::ptr::null()),
+            regs: Cell::new(None),
             returning: Cell::new(false),
             replacement: Cell::new(None),
         }
     }
 
     pub fn idle(&self) -> bool {
-        self.regs.get().is_null() && self.pending.get() == 0
+        self.regs.get().is_none() && self.pending.get() == 0
     }
 
     pub fn reset(&self) {
         self.pending.set(0);
-        self.regs.set(core::ptr::null());
+        self.regs.set(None);
         self.replacement.set(None);
         self.returning.set(false);
         self.depth.store(0, Relaxed);
         for frame in &self.frames {
-            frame.store(core::ptr::null_mut(), Relaxed);
+            frame.store(null_mut(), Relaxed);
         }
         self.owned.store(false, Release);
     }
 
-    pub fn push(&self, frame: Frame) -> bool {
+    pub fn watch(&self, function: usize, sp: u64, ra: &mut u64) {
         let pending = self.pending.get();
-        let slot = some_or_return!(self.stack.get(pending), false);
-        slot.set(frame);
-        self.pending.set(pending + 1);
-        true
+        if let Some(slot) = self.stack.get(pending) {
+            let ret = *ra;
+            slot.set(Frame { function, ret, sp });
+            self.pending.set(pending + 1);
+            *ra = super::signal::TRAMPOLINE.load(Acquire) as u64;
+        }
     }
 
     pub fn pop(&self, sp: u64) -> Option<Frame> {
@@ -86,17 +97,12 @@ impl Slot {
         None
     }
 
-    pub fn enter(&self, entry: &Entry) -> bool {
+    pub fn enter<'a>(&'a self, entry: &'a Entry) -> Option<Reader<'a>> {
         let depth = self.depth.load(Relaxed) & !RESET;
-        let frame = some_or_return!(self.frames.get(depth), false);
-        frame.store(core::ptr::from_ref(entry).cast_mut(), Relaxed);
+        let frame = self.frames.get(depth)?;
+        frame.store(from_ref(entry).cast_mut(), Relaxed);
         self.update(entry, depth + 1, 1);
-        true
-    }
-
-    pub fn leave(&self, entry: &Entry) {
-        let depth = self.depth.load(Relaxed) & !RESET;
-        self.update(entry, depth - 1, -1);
+        Some(Reader(self, entry))
     }
 
     fn update(&self, entry: &Entry, depth: usize, delta: i64) {
@@ -120,18 +126,12 @@ impl Slot {
     // Only reached in a child interrupted between the check and the add.
     // A further fork rebuilds the count again, superseding this correction.
     #[cold]
-    fn undo_interrupted(entry: &Entry, mut count: u64, delta: i64) {
+    #[inline(never)]
+    fn undo_interrupted(entry: &Entry, count: u64, delta: i64) {
         let generation = count / GENERATION;
-        while count / GENERATION == generation {
-            let corrected = count.wrapping_add_signed(-delta);
-            match entry
-                .active
-                .compare_exchange(count, corrected, SeqCst, Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => count = actual,
-            }
-        }
+        let _ = entry.active.try_update(SeqCst, Relaxed, |actual| {
+            (actual / GENERATION == generation).then(|| actual.wrapping_add_signed(-delta))
+        });
     }
 }
 
@@ -139,22 +139,19 @@ pub(super) extern "C" fn after_fork() {
     let stack = super::signal::reset_slots();
     let depth = stack.map_or(0, |s| s.depth.fetch_or(RESET, Relaxed) & !RESET);
     compiler_fence(Acquire);
-    for entry in super::sites().flat_map(super::entries) {
+    let frames = stack.into_iter().flat_map(|s| &s.frames).take(depth);
+    for entry in super::sites().flat_map(entries) {
         let old = entry.active.load(Relaxed);
         if old == 0 && depth == 0 {
             continue;
         }
-        let count = stack.map_or(0, |s| {
-            s.frames
-                .iter()
-                .take(depth)
-                .filter(|f| core::ptr::eq(f.load(Relaxed), entry))
-                .count()
-        });
+        let count = frames
+            .clone()
+            .filter(|f| core::ptr::eq(f.load(Relaxed), entry))
+            .count();
         let generation = old.wrapping_add(GENERATION) & !(GENERATION - 1);
-        entry
-            .active
-            .store(generation | BIAS | count as u64, Relaxed);
+        let active = generation | BIAS | count as u64;
+        entry.active.store(active, Relaxed);
     }
     WRITER.store(false, Release);
 }
@@ -183,11 +180,9 @@ impl Site {
 
     pub(super) fn tail(&self, kind: i32) -> Result<&AtomicPtr<Entry>, i32> {
         entries(self).try_fold(&self.first, |_, e| {
-            if e.enabled.load(Relaxed) && (kind >= OVERRIDE || e.kind >= OVERRIDE) {
-                Err(-os::EEXIST)
-            } else {
-                Ok(&e.next)
-            }
+            let exclusive = kind >= OVERRIDE || e.kind >= OVERRIDE;
+            return_if!(e.enabled.load(Relaxed) && exclusive, Err(-os::EEXIST));
+            Ok(&e.next)
         })
     }
 

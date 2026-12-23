@@ -20,7 +20,7 @@ pub fn set_pc(r: &mut Gprs, ip: usize) {
 pub fn sp(r: &Gprs) -> u64 {
     r.sp
 }
-pub fn ra(r: &mut Gprs) -> *mut u64 {
+pub fn ra(r: &mut Gprs) -> &mut u64 {
     &mut r.regs[30]
 }
 pub fn snapshot(r: &Gprs, ip: usize) -> Regs {

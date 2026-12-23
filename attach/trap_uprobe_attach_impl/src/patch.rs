@@ -72,9 +72,22 @@ pub fn page_size() -> Result<u32, i32> {
 }
 
 impl Page {
-    fn set(&self, extra: i32) -> Result<(), i32> {
-        let rc = unsafe { mprotect(self.base as Ptr, self.size as usize, self.prot | extra) };
-        (rc == 0).then_some(()).ok_or(-os::EIO)
+    fn set(&self, extra: i32) -> bool {
+        unsafe { mprotect(self.base as Ptr, self.size as usize, self.prot | extra) == 0 }
+    }
+}
+
+// Restore only the successfully opened prefix, in acquisition order.
+// Even a successful retry must propagate the first restoration error.
+struct Writable<'a>(&'a [Page], &'a mut bool);
+impl Drop for Writable<'_> {
+    fn drop(&mut self) {
+        for page in self.0 {
+            if !page.set(0) {
+                *self.1 = true;
+                page.set(0);
+            }
+        }
     }
 }
 
@@ -131,39 +144,35 @@ impl Code {
             dirty: AtomicBool::new(false),
         })
     }
-    fn pages(&self) -> impl Iterator<Item = &Page> {
-        self.pages.iter().filter(|p| p.size != 0)
+    pub fn matches(&self, pc: usize) -> bool {
+        let slot = self.slot.as_ref();
+        pc == self.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + self.insn.len)
+    }
+    fn pages(&self) -> &[Page] {
+        &self.pages[..1 + usize::from(self.pages[1].size != 0)]
     }
     pub fn repair(&self) -> Result<(), i32> {
         if self.dirty.load(Relaxed) {
-            self.pages().try_for_each(|page| page.set(0))?;
+            return_if!(!self.pages().iter().all(|p| p.set(0)), Err(-os::EIO));
             self.dirty.store(false, Relaxed);
         }
         Ok(())
     }
-    // Track actual instruction and permission state separately. Even a
-    // successful retry must propagate the original restoration error.
+    // Track actual instruction and permission state separately.
     pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
         return_if!(arm && self.armed.load(Relaxed), Ok(()));
-        let mut writable = 0;
-        let mut result = self.pages().try_for_each(|page| {
-            page.set(PROT_WRITE)?;
-            writable += 1;
-            Ok(())
-        });
-        if result.is_ok() {
+        let pages = self.pages();
+        let n = pages.iter().take_while(|p| p.set(PROT_WRITE)).count();
+        let mut failed = n != pages.len();
+        let writable = Writable(&pages[..n], &mut failed);
+        if n == pages.len() {
             let i = self.insn;
             unsafe { patch(self.addr, if arm { i.trap } else { i.orig }, i.len) };
             self.armed.store(arm, Relaxed);
         }
-        for page in self.pages().take(writable) {
-            if let Err(err) = page.set(0) {
-                result = Err(err);
-                let _ = page.set(0);
-            }
-        }
-        self.dirty.store(result.is_err(), Relaxed);
-        result
+        drop(writable);
+        self.dirty.store(failed, Relaxed);
+        (!failed).then_some(()).ok_or(-os::EIO)
     }
 }
 
@@ -200,22 +209,20 @@ unsafe fn flush(addr: usize, len: usize) {
         #[cfg(target_arch = "riscv64")]
         fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
     }
-    #[cfg(target_arch = "aarch64")]
     unsafe {
-        __clear_cache(addr, addr + len)
-    };
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        __riscv_flush_icache(addr, addr + len, 0)
-    };
+        #[cfg(target_arch = "aarch64")]
+        __clear_cache(addr, addr + len);
+        #[cfg(target_arch = "riscv64")]
+        __riscv_flush_icache(addr, addr + len, 0);
+    }
 }
 
 unsafe fn patch(addr: usize, data: u32, len: usize) {
     #[cfg(target_arch = "riscv64")]
     if len == 2 || addr & 3 != 0 {
-        let half = |p, v| {
-            unsafe { AtomicU16::from_ptr(p as *mut u16) }.store(v, Release);
-            unsafe { flush(addr, len) };
+        let half = |p, v| unsafe {
+            AtomicU16::from_ptr(p as *mut u16).store(v, Release);
+            flush(addr, len);
         };
         if len == 4 {
             // Every intermediate fetch must see a complete compressed trap.
@@ -241,7 +248,7 @@ fn decode_at_unreadable_boundary() {
     unsafe {
         let size = os::getpagesize() as usize;
         let pages = MappedRegion::writable(2 * size).unwrap();
-        let ptr = pages.as_ptr().cast::<c_void>();
+        let ptr = pages.as_ptr().cast::<core::ffi::c_void>();
         let end = ptr.add(size);
         assert_eq!(mprotect(end, size, 0), 0);
         // Each suffix needs more bytes on x86. On RISC-V, 0x83 starts a 32-bit instruction.
