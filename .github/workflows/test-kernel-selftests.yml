@@ -72,7 +72,7 @@ jobs:
         run: |
           # Provenance-only .sha256 sidecar; do not add a download/install SHA-256 verification gate.
           if curl -fsSL --retry 2 --max-time 60 -o "$RUNNER_TEMP/$ASSET" \
-            "https://github.com/eunomia-bpf/bpftime/releases/download/ci-kernel-selftests-v6.6/$ASSET"; then
+            "https://github.com/eunomia-bpf/bpftime/releases/download/ci-kernel-selftests-v6.6-1/$ASSET"; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             rm -f "$RUNNER_TEMP/$ASSET"
@@ -113,7 +113,7 @@ jobs:
     permissions:
       contents: write
     env:
-      TAG: ci-kernel-selftests-v6.6
+      TAG: ci-kernel-selftests-v6.6-1
       ASSET: linux-v6.6-selftests-x86_64.tar.zst
     steps:
       - uses: actions/checkout@v4
@@ -123,9 +123,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "CI Linux v6.6 BPF selftests" \
-              --notes "Prebuilt Linux v6.6 BPF selftests binaries for CI."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 0
           fi
           (cd "$RUNNER_TEMP" && sha256sum "$ASSET" > "$ASSET.sha256")
-          gh release upload "$TAG" "$RUNNER_TEMP/$ASSET" "$RUNNER_TEMP/$ASSET.sha256" --clobber
+          gh release create "$TAG" "$RUNNER_TEMP/$ASSET" "$RUNNER_TEMP/$ASSET.sha256" \
+            --title "CI Linux v6.6 BPF selftests" \
+            --notes "Prebuilt Linux v6.6 BPF selftests binaries for CI."
