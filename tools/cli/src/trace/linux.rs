@@ -34,8 +34,9 @@ fn exchange(pid: i32, message: &str) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let socket = ipc_socket()?;
     // Linux sockaddr_un: native family followed by the abstract name.
-    let name = format!("\0bpftime-agent-{pid}");
-    let addr = [&1u16.to_ne_bytes()[..], name.as_bytes()].concat();
+    let mut addr = Vec::with_capacity(28);
+    addr.extend(1u16.to_ne_bytes());
+    write!(addr, "\0bpftime-agent-{pid}")?;
     if unsafe { connect(socket.as_raw_fd(), addr.as_ptr(), addr.len() as u32) } != 0 {
         return Err(io::Error::last_os_error());
     }
