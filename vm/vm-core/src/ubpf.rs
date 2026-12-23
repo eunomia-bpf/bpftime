@@ -112,7 +112,10 @@ impl Vm {
         rc
     }
 
-    pub fn compile(&mut self) -> Jit {
+    // Compilation is serialized by the VM owner. It only writes the opaque
+    // backend's JIT buffer size, result and code mapping, which ubpf_exec
+    // never reads. The Rust Vm can stay shared with interpreter callbacks.
+    pub fn compile(&self) -> Jit {
         let mut size = 64 * 1024;
         loop {
             let mut err = None;

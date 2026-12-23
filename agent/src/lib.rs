@@ -29,6 +29,7 @@ use session::*;
 type Args = *const c_char;
 type Ptr = *mut c_void;
 static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static PUBLISHED: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 #[allow(unsafe_code)]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
@@ -110,19 +111,28 @@ fn refresh(data: &[u8]) -> i32 {
         }
         options(data, true, set_override);
         if !ctx.is_null() {
-            let rc = unsafe { detach(ctx) };
-            return_if!(rc != 0, rc);
-            return unsafe { arm(ctx) };
+            // Trace registration is last. Retire a partially registered
+            // context instead of starting an uninitialized trace.
+            if !cfg!(target_os = "linux") || !unsafe { bpftime_backend(ctx, 2) }.is_null() {
+                let rc = unsafe { detach(ctx) };
+                return_if!(rc != 0, rc);
+                return unsafe { arm(ctx) };
+            }
+            let rc = unsafe { bpftime_attach_ctx_destroy(ctx) };
+            return_if!(rc < 0, rc);
+            PRELOAD_CTX.store(null_mut(), Release);
         }
         let ctx = bpftime_attach_ctx_create();
         if !ctx.is_null() {
             PRELOAD_CTX.store(ctx, Release);
             if unsafe { initialize(ctx) }.is_some() {
-                unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
                 return 0;
             }
+            // A busy callback still pins the mapping. Keep the context so a
+            // retry must detach it before reusing the mapping.
+            let rc = unsafe { bpftime_attach_ctx_destroy(ctx) };
+            return_if!(rc < 0, rc);
             PRELOAD_CTX.store(null_mut(), Release);
-            unsafe { bpftime_ctx_destroy(ctx) };
         }
         unsafe { bpftime_destroy_global_shm() };
         INVALID
@@ -154,11 +164,8 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
         (bpftime_rocm_register(ctx) >= 0).then_some(())?;
         #[cfg(target_os = "linux")]
         (bpftime_trace_register(ctx) >= 0).then_some(())?;
-        (arm(ctx) == 0).then_some(())?;
-        #[cfg(target_os = "linux")]
-        bpftime_trace_start();
+        (arm(ctx) == 0).then_some(())
     }
-    Some(())
 }
 
 fn message<'a>(buf: &'a mut [u8], parts: [&str; 3]) -> &'a [u8] {
@@ -189,6 +196,14 @@ unsafe fn arm(ctx: Ptr) -> i32 {
         let n = failed.format_into(&mut digits);
         let parts = ["Attach finished with ", n, " handler(s) not instantiated"];
         unsafe { log_emit(3, message(&mut [0; 80], parts)) };
+    }
+    // A shared PID slot can survive execve or PID reuse.
+    if !PUBLISHED.swap(true, AcqRel) {
+        unsafe {
+            #[cfg(target_os = "linux")]
+            bpftime_trace_start();
+            setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
+        }
     }
     0
 }
@@ -250,6 +265,13 @@ unsafe fn start_agent(data: Args) -> bool {
     let _scope = enter_loader();
     let init = || match refresh(unsafe { bytes(data) }) {
         0 => true,
+        // Failed teardown pins both the mapping and the injected library. Keep
+        // the session available for refresh, detach and exit even if IPC fails.
+        rc if rc < 0 && !PRELOAD_CTX.load(Acquire).is_null() => {
+            #[cfg(target_os = "linux")]
+            start_agent_ipc();
+            true
+        }
         // A co-preloaded server may create the segment on its first BPF call.
         #[cfg(target_os = "linux")]
         rc if rc == -linux::ENOENT && !bpftime_agent_injected.load(Acquire) => start_agent_ipc(),
