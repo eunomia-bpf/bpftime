@@ -271,9 +271,14 @@ pub(crate) fn scratch() -> *mut i32 {
 pub(crate) fn active() -> bool {
     local().is_some_and(|t| unsafe { (*t.callbacks.get()).depth != 0 })
 }
-#[no_mangle]
-pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
+pub fn bpftime_callback_state() -> *mut Callbacks {
     local().map_or(null_mut(), |t| t.callbacks.get())
+}
+// Only the native fixture calls bpftime_enter_callback().
+#[cfg(all(test, map_fixtures))]
+#[export_name = "bpftime_callback_state"]
+extern "C" fn fixture_state() -> *mut Callbacks {
+    bpftime_callback_state()
 }
 // Called only by the child fork handler.
 pub(crate) unsafe fn reset_identity() {
