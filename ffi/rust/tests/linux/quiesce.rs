@@ -114,6 +114,8 @@ fn failed_restoration_poison_preserves_publication() {
     QUIESCE_LOCK.store(true, Release);
     assert_eq!(round.finish([0; 4], Err(abi::EBUSY)), Err(abi::EIO));
     assert_eq!(round.finish([0; 4], Ok(0)), Ok(abi::EIO));
+    // A published patch keeps its RX restoration error even if cleanup fails.
+    assert_eq!(round.finish([0; 4], Ok(abi::EACCES)), Ok(abi::EACCES));
     assert_eq!(with_quiesced_threads(0, 1, || Ok(0)), Err(abi::EBUSY));
     QUIESCE_LOCK.store(false, Release);
 }

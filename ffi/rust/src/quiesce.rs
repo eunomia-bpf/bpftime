@@ -258,7 +258,8 @@ impl Round {
         // Serialized disposition changes let us restore directly. On failure
         // poison the lock and preserve ownership of any already-published site.
         if self.release().is_err() || action(self.sig, Some(&old)).is_err() {
-            return result.map_or(Err(abi::EIO), |_| Ok(abi::EIO));
+            // A failed RX restore takes precedence over cleanup.
+            return result.map_or(Err(abi::EIO), |rx| Ok(if rx == 0 { abi::EIO } else { rx }));
         }
         QUIESCE_LOCK.store(false, Release);
         result
