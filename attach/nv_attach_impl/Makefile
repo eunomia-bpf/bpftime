@@ -33,7 +33,6 @@ $(word 3,$(plugins)): id := 2
 $(plugins): pass/compiler.cpp $(core)
 	$(CXX) $(CXXFLAGS) -DPASS_ID=$(id) -shared $^ $(llvm) -Wl,-z,defs -o $@
 
-# Keep the runtime's weak CPU fallbacks and the CUDA hooks in separate objects.
 .PHONY: host
 host: all
 	+cd $(root) && $(defaults) CARGO_PROFILE_RELEASE_LTO=thin cargo build $(HOST_FLAGS)

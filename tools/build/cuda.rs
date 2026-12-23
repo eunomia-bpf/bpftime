@@ -13,8 +13,8 @@ pub fn link() {
     for dir in ["lib64", "lib", "lib64/stubs", "lib/stubs"] {
         arg(&format!("-L{cuda}/{dir}"));
     }
-    // Keep the ring buffer hook in consumers that only call it indirectly.
-    arg("-Wl,-u,bpftime_gpu_poll_ringbuf");
+    // Extract the initializer even when maps are used before any CUDA call.
+    arg("-Wl,-u,bpftime_nv_init");
     let dir = release.display();
     for file in ["ptxpass.o", "compiler.o", "libfrida-gum.a"] {
         let file = format!("{dir}/cuda/{file}");
