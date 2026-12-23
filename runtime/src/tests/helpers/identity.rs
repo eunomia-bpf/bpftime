@@ -60,7 +60,7 @@ fixture!(
             fn srand(seed: u32);
             fn rand() -> i32;
         }
-        let draw = || core::array::from_fn::<_, 8, _>(|_| get_prandom_u32() as u32);
+        let draw = || core::array::from_fn::<_, 8, _>(|_| get_prandom_u32(0, 0, 0, 0, 0) as u32);
         srand(12345);
         let expected = [rand(), rand()];
         srand(12345);

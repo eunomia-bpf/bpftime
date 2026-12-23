@@ -157,11 +157,14 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
             None
         };
         return_if!(tid > 0 && task.is_none());
-        seq.tid = tid;
-        seq.task = task.as_mut().map_or(null_mut(), core::ptr::from_mut);
+        let task_ptr = task.as_mut().map_or(null_mut(), core::ptr::from_mut);
+        unsafe {
+            (*cursor).tid = tid;
+            (*cursor).task = task_ptr;
+        }
         let mut ctx = Context {
             meta: &raw mut meta,
-            task: seq.task.cast(),
+            task: task_ptr.cast(),
         };
         rc = unsafe { iter_exec(p, (&raw mut ctx).cast(), cursor) };
         meta.number += 1;
@@ -173,9 +176,10 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     // leave it there, ready for read(2), even on a partial write.
     let fd = unsafe { linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0) };
     return_if!(fd < 0, Err(fd as i32));
+    let used = unsafe { (*cursor).used };
     let mut done = 0;
-    while done < seq.used {
-        let n = unsafe { linux!(18, 68, fd, buf.0.add(done), seq.used - done, done, 0, 0) };
+    while done < used {
+        let n = unsafe { linux!(18, 68, fd, buf.0.add(done), used - done, done, 0, 0) };
         if n == -4 {
             continue;
         }
