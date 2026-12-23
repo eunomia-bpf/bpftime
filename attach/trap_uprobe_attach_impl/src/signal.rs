@@ -3,18 +3,19 @@
 use super::*;
 use bpftime_attach_base::enter;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, return_if, Override};
+use bpftime_runtime::{bpftime_callback_state, return_if, Callbacks, Override};
 use core::cell::Cell;
-use os::{sigaction, SigAction, SigInfo, UContext, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
-use state::{Frame, Slot};
+use core::ptr::NonNull;
+use os::*;
+use state::Slot;
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
-static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
 fn disposition() -> Result<SigAction, i32> {
     let mut old = SigAction::default();
     let rc = unsafe { sigaction(SIGTRAP, null(), &mut old) };
-    (rc == 0).then_some(old).ok_or(-os::EIO)
+    (rc == 0).then_some(old).ok_or(-EIO)
 }
 
 pub(super) fn install(writer: &mut Writer) -> Result<(), i32> {
@@ -22,14 +23,13 @@ pub(super) fn install(writer: &mut Writer) -> Result<(), i32> {
         TRAMPOLINE.store(patch::slot(patch::page_size()?, None)?.leak(), Release);
     }
     let old = disposition()?;
-    let handler = on_trap as *const () as usize;
-    return_if!(old.sa_sigaction == handler, Ok(()));
     let mut action = SigAction::default();
-    action.sa_sigaction = handler;
+    action.sa_sigaction = on_trap as *const () as usize;
+    return_if!(old.sa_sigaction == action.sa_sigaction, Ok(()));
     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
     PREVIOUS.store(from_ref(writer.retain(old)?).cast_mut(), Release);
     let rc = unsafe { sigaction(SIGTRAP, &action, null_mut()) };
-    (rc == 0).then_some(()).ok_or(-os::EIO)
+    (rc == 0).then_some(()).ok_or(-EIO)
 }
 
 #[cfg(not(test))]
@@ -40,31 +40,9 @@ static UNINSTALL: extern "C" fn() = uninstall;
 #[cfg(not(test))]
 extern "C" fn uninstall() {
     let prev = PREVIOUS.load(Acquire);
-    if !prev.is_null()
-        && disposition().is_ok_and(|a| a.sa_sigaction == on_trap as *const () as usize)
-    {
+    let handler = on_trap as *const () as usize;
+    if !prev.is_null() && disposition().is_ok_and(|a| a.sa_sigaction == handler) {
         unsafe { sigaction(SIGTRAP, prev, null_mut()) };
-    }
-}
-
-unsafe fn forward(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let Some(old) = (unsafe { PREVIOUS.load(Acquire).as_ref() }) else {
-        return;
-    };
-    match old.sa_sigaction {
-        os::SIG_IGN => (),
-        os::SIG_DFL => {
-            unsafe { sigaction(sig, old, null_mut()) };
-            unsafe { os::raise(sig) };
-        }
-        p if old.sa_flags & SA_SIGINFO != 0 => {
-            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = unsafe { core::mem::transmute(p) };
-            f(sig, info, ctx)
-        }
-        p => {
-            let f: extern "C" fn(i32) = unsafe { core::mem::transmute(p) };
-            f(sig)
-        }
     }
 }
 
@@ -80,30 +58,40 @@ core::arch::global_asm!(
     "trap_slot: .zero 8",
     ".popsection"
 );
-// Keep raw field accesses across the callback, which may reenter TLS.
-unsafe fn invoke(e: &Entry, regs: *mut arch::Regs, ip: usize) {
-    let Some(state) = (unsafe { enter() }) else {
+// Only touch individual TLS fields. No exclusive borrow spans the callback.
+struct Callback(*mut Callbacks, usize, Override);
+impl Drop for Callback {
+    fn drop(&mut self) {
+        let state = self.0;
+        unsafe {
+            core::ptr::swap(&raw mut (*state).override_cb, &mut self.2);
+            (*state).ip = self.1;
+            (*state).depth = 0;
+        }
+    }
+}
+
+fn invoke(reader: &state::Reader, regs: &Cell<arch::Regs>, ip: usize) {
+    let e = reader.1;
+    return_if!(!e.enabled.load(SeqCst));
+    let Some(p) = (unsafe { enter() }) else {
         return;
     };
-    let overriding = e.kind >= OVERRIDE;
-    let addr = unsafe { &raw mut (*state).ip };
-    let saved = unsafe { addr.replace(ip) };
-    let slot = unsafe { &raw mut (*state).override_cb };
-    let old = unsafe {
-        slot.replace(Override {
-            set: overriding.then_some(replace),
-            data: null_mut(),
-        })
+    let cb = Override {
+        set: (e.kind >= OVERRIDE).then_some(replace),
+        data: null_mut(),
+    };
+    let _callback = unsafe {
+        let saved = (&raw mut (*p).ip).replace(ip);
+        Callback(p, saved, (&raw mut (*p).override_cb).replace(cb))
     };
     let (run, data, size) = e.callback;
     let mut result = 0;
-    let rc = unsafe { run(data, regs.cast(), size, &mut result) };
+    // The enabled reader pins callback data until both guards unwind.
+    let rc = unsafe { run(data, regs.as_ptr().cast(), size, &mut result) };
     if e.kind == REPLACE && rc >= 0 {
         replace(null_mut(), 0, result);
     }
-    unsafe { slot.write(old) };
-    unsafe { *addr = saved };
-    unsafe { (*state).depth = 0 };
     #[cfg(test)]
     if rc < 0 {
         FAILURES.fetch_add(1, Relaxed);
@@ -115,18 +103,18 @@ unsafe fn invoke(e: &Entry, regs: *mut arch::Regs, ip: usize) {
 type Tls = Cell<Option<&'static Slot>>;
 
 fn claim(tls: &Tls) -> Option<&'static Slot> {
-    tls.get().or_else(|| {
-        for slot in &SLOTS.0 {
-            let claimed = slot.owned.compare_exchange(false, true, Acquire, Relaxed);
-            if claimed.is_ok() {
-                tls.set(Some(slot));
-                return Some(slot);
-            }
+    let current = tls.get();
+    return_if!(current.is_some(), current);
+    for slot in &SLOTS.0 {
+        let claimed = slot.owned.compare_exchange(false, true, Acquire, Relaxed);
+        if claimed.is_ok() {
+            tls.set(Some(slot));
+            return Some(slot);
         }
-        #[cfg(test)]
-        EXHAUSTED.fetch_add(1, Relaxed);
-        None
-    })
+    }
+    #[cfg(test)]
+    EXHAUSTED.fetch_add(1, Relaxed);
+    None
 }
 fn release(tls: &Tls) {
     if let Some(slot) = tls.get().filter(|s| s.idle()) {
@@ -141,27 +129,29 @@ pub(super) fn current() -> Option<&'static Slot> {
 
 pub(super) fn reset_slots() -> Option<&'static Slot> {
     let current = current();
+    // The owner vanished at fork. Reinitialize before allowing reuse.
     for slot in &SLOTS.0 {
-        if current.is_some_and(|stack| core::ptr::eq(stack, slot)) {
-            continue;
+        if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
+            slot.reset();
         }
-        // The owner vanished at fork. Reinitialize before allowing reuse.
-        slot.reset();
     }
     current
 }
 
 extern "C" fn replace(_: Ptr, _: u64, value: u64) {
-    if let Some(slot) = current().filter(|s| !s.regs.get().is_null()) {
+    if let Some(slot) = current().filter(|s| s.regs.get().is_some()) {
         slot.replacement.set(Some(value))
     }
 }
 
-fn return_value() -> Option<u64> {
+fn read_regs(read: impl FnOnce(&arch::Regs, bool) -> Option<u64>) -> Option<u64> {
     let s = current()?;
-    // run publishes a stack snapshot only for the duration of dispatch.
-    let regs = unsafe { s.regs.get().as_ref() }?;
-    s.returning.get().then(|| arch::retval(regs))
+    // Only lend the live stack snapshot to this helper call.
+    read(unsafe { s.regs.get()?.as_ref() }, s.returning.get())
+}
+
+fn return_value() -> Option<u64> {
+    read_regs(|regs, returning| returning.then(|| arch::retval(regs)))
 }
 
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
@@ -169,66 +159,67 @@ pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i3
 }
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    let value =
-        current().and_then(|s| arch::arg(unsafe { s.regs.get().as_ref() }?, n as u32 as usize));
-    value.map_or(-os::EINVAL as u64, |v| {
-        unsafe { (out as *mut u64).write(v) };
-        0
-    })
+    let value = read_regs(|regs, _| arch::arg(regs, n as u32 as usize));
+    let v = some_or_return!(value, -EINVAL as u64);
+    unsafe { (out as *mut u64).write(v) };
+    0
 }
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
-    return_value().map_or(-os::EOPNOTSUPP as u64, |v| {
-        unsafe { (out as *mut u64).write(v) };
-        0
-    })
+    let v = some_or_return!(return_value(), -EOPNOTSUPP as u64);
+    unsafe { (out as *mut u64).write(v) };
+    0
 }
 extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    return_value().unwrap_or(-os::EOPNOTSUPP as u64)
+    return_value().unwrap_or(-EOPNOTSUPP as u64)
 }
 
-unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> Option<u64> {
-    return_if!(!s.regs.get().is_null(), None);
+unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> bool {
+    return_if!(s.regs.get().is_some(), false);
     let returning = ret.is_some();
-    let mut regs = arch::snapshot(r, ret.unwrap_or(site.code.addr));
-    let regs = &raw mut regs;
-    s.regs.set(regs);
+    let addr = site.code.addr;
+    let regs = Cell::new(arch::snapshot(r, ret.unwrap_or(addr)));
+    s.regs.set(NonNull::new(regs.as_ptr()));
     s.returning.set(returning);
     s.replacement.set(None);
     let mut watch_return = false;
     for e in entries(site) {
         if e.kind == RETURN && !returning {
             watch_return |= e.enabled.load(SeqCst);
-            continue;
+        } else if !returning || e.kind == RETURN {
+            if let Some(reader) = s.enter(e) {
+                invoke(&reader, &regs, addr);
+            }
         }
-        if (returning && e.kind != RETURN) || !s.enter(e) {
-            continue;
-        }
-        if e.enabled.load(SeqCst) {
-            unsafe { invoke(e, regs, site.code.addr) };
-        }
-        s.leave(e);
-    }
-    if watch_return
-        && s.push(Frame {
-            function: site.code.addr,
-            ret: unsafe { *arch::ra(r) },
-            sp: arch::sp(r),
-        })
-    {
-        unsafe { *arch::ra(r) = TRAMPOLINE.load(Acquire) as u64 };
     }
     let value = s.replacement.get();
-    s.regs.set(null());
-    value
+    if !returning && (watch_return || value.is_some()) {
+        let sp = arch::sp(r);
+        // At an x86 function entry the return address is on the caller's stack.
+        #[cfg(target_arch = "x86_64")]
+        let ra = unsafe { &mut *(sp as *mut u64) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let ra = arch::ra(r);
+        if watch_return {
+            s.watch(addr, sp, ra);
+        }
+        if let Some(value) = value {
+            let ret = *ra;
+            arch::finish(r, value, ret);
+        }
+    }
+    s.regs.set(None);
+    value.is_some()
 }
 
-fn resume(code: &Code, r: &mut arch::Gprs) {
-    if let Some(slot) = &code.slot {
-        arch::set_pc(r, slot.as_ptr() as usize);
-    } else {
-        #[cfg(target_arch = "riscv64")]
-        arch::emulate(r, code.insn, code.addr)
+struct Trap<'a>(&'a Tls, *mut Callbacks);
+impl Drop for Trap<'_> {
+    fn drop(&mut self) {
+        release(self.0);
+        let p = self.1;
+        if !p.is_null() {
+            unsafe { (*p).signal_depth = (*p).signal_depth.wrapping_sub(1) };
+        }
     }
 }
 
@@ -238,42 +229,55 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         unsafe { (*state).signal_depth = (*state).signal_depth.wrapping_add(1) };
     }
     let tls = unsafe { &*tls!("trap_slot", Tls) };
+    let _trap = Trap(tls, state);
     let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
     let pc = arch::pc(r);
-    if !info.is_null() && unsafe { (*info).si_code } <= 0 {
-        unsafe { forward(sig, info, ctx) };
-    } else if pc == TRAMPOLINE.load(Acquire) {
-        if let Some(slot) = tls.get() {
-            if let Some(frame) = slot.pop(arch::sp(r)) {
-                arch::set_pc(r, frame.ret as usize);
-                if let Some(site) = find_site(frame.function) {
-                    unsafe { run(site, r, slot, Some(frame.ret as usize)) };
+    if unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0) {
+        if pc == TRAMPOLINE.load(Acquire) {
+            let Some(slot) = tls.get() else { return };
+            let Some(frame) = slot.pop(arch::sp(r)) else {
+                return;
+            };
+            let ret = frame.ret as usize;
+            arch::set_pc(r, ret);
+            if let Some(site) = find_site(frame.function) {
+                unsafe { run(site, r, slot, Some(ret)) };
+            }
+            return;
+        }
+        if let Some(site) = sites().find(|site| site.code.matches(pc)) {
+            let code = &site.code;
+            if code.addr != pc {
+                arch::set_pc(r, code.addr + code.insn.len)
+            } else if !claim(tls).is_some_and(|s| unsafe { run(site, r, s, None) }) {
+                if let Some(slot) = &code.slot {
+                    arch::set_pc(r, slot.as_ptr() as usize);
+                } else {
+                    #[cfg(target_arch = "riscv64")]
+                    arch::emulate(r, code.insn, code.addr)
                 }
             }
+            return;
         }
-    } else if let Some(site) = sites().find(|site| {
-        let c = &site.code;
-        pc == c.addr
-            || c.slot
-                .as_ref()
-                .is_some_and(|m| pc == m.as_ptr() as usize + c.insn.len)
-    }) {
-        let code = &site.code;
-        if code.addr != pc {
-            arch::set_pc(r, code.addr + code.insn.len)
-        } else if let Some(value) = claim(tls).and_then(|slot| unsafe { run(site, r, slot, None) })
-        {
-            let ret = unsafe { *arch::ra(r) };
-            arch::finish(r, value, ret);
-        } else {
-            resume(code, r);
-        }
-    } else {
-        unsafe { forward(sig, info, ctx) };
     }
-    release(tls);
-    if !state.is_null() {
-        unsafe { (*state).signal_depth = (*state).signal_depth.wrapping_sub(1) };
+
+    // Forward the original signal frame for host and non-breakpoint traps.
+    let previous = unsafe { PREVIOUS.load(Acquire).as_ref() };
+    let Some(old) = previous else { return };
+    match old.sa_sigaction {
+        SIG_IGN => (),
+        SIG_DFL => unsafe {
+            sigaction(sig, old, null_mut());
+            raise(sig);
+        },
+        p if old.sa_flags & SA_SIGINFO != 0 => {
+            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = unsafe { core::mem::transmute(p) };
+            f(sig, info, ctx)
+        }
+        p => {
+            let f: extern "C" fn(i32) = unsafe { core::mem::transmute(p) };
+            f(sig)
+        }
     }
 }
 
@@ -281,7 +285,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
 fn fork_reclaims_sibling_slots() {
     use super::tests::{_exit, fork, wait_for_child};
     let _registry = REGISTRY.lock().unwrap();
-    let addr = probes::add_one as *const () as usize;
+    let addr = address(probes::add_one);
     probes::arm(addr, ENTRY, probes::count);
     // Hold the whole pool on the parent thread without spawning 1024 threads.
     let held = [const { Tls::new(None) }; SLOTS.0.len()];

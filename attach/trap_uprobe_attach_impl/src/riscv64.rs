@@ -12,7 +12,7 @@ pub fn pc(r: &Regs) -> usize {
 pub fn sp(r: &Regs) -> u64 {
     r[2]
 }
-pub fn ra(r: &mut Regs) -> *mut u64 {
+pub fn ra(r: &mut Regs) -> &mut u64 {
     &mut r[1]
 }
 pub fn set_pc(r: &mut Regs, addr: usize) {
@@ -65,6 +65,7 @@ pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
     // Slot zero holds PC in ucontext. Reads of x0 must still return zero.
     let read = |reg: u32| if reg == 0 { 0 } else { r[(reg & 31) as usize] };
     let field = |from: u32, mask: u32, to: u32| ((w >> from) & mask) << to;
+    let relative = |imm, bits| pc.wrapping_add(signed(imm, bits));
     let mut rd = (w as usize >> 7) & 31;
     let mut link = next;
     let target = if i.len == 2 {
@@ -80,7 +81,7 @@ pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
                     | field(6, 1, 7)
                     | field(3, 7, 1)
                     | field(2, 1, 5);
-                pc.wrapping_add(signed(imm, 12))
+                relative(imm, 12)
             }
             6 | 7 => {
                 // C.BEQZ / C.BNEZ
@@ -90,7 +91,7 @@ pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
                     | field(3, 3, 1)
                     | field(2, 1, 5);
                 if (read(8 + ((w >> 7) & 7)) == 0) == (w >> 13 == 6) {
-                    pc.wrapping_add(signed(imm, 9))
+                    relative(imm, 9)
                 } else {
                     next
                 }
@@ -113,7 +114,7 @@ pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
                 // JAL
                 let imm =
                     field(31, 1, 20) | field(12, 255, 12) | field(20, 1, 11) | field(21, 1023, 1);
-                pc.wrapping_add(signed(imm, 21))
+                relative(imm, 21)
             }
             0x67 => a.wrapping_add((w as i32 >> 20) as u64) & !1, // JALR
             _ => {
@@ -130,7 +131,7 @@ pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
                 };
                 let imm = field(31, 1, 12) | field(7, 1, 11) | field(25, 63, 5) | field(8, 15, 1);
                 if take {
-                    pc.wrapping_add(signed(imm, 13))
+                    relative(imm, 13)
                 } else {
                     next
                 }
