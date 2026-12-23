@@ -602,7 +602,7 @@ impl Slot<'_> {
         if rc >= 0 {
             self.clear();
         }
-        return_if!(action == 6, 0);
+        return_if!(action == 6 && rc != -EBUSY as i32, 0);
         rc
     }
     fn clear(&self) {

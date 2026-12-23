@@ -20,9 +20,9 @@ existing C++ callbacks and thread-local state.
 
 Each instance has 1,024 preallocated callback slots covering 512 syscall
 numbers plus global and scheduler events. Attachment returns `-ENOSPC` if
-all slots are in use. Detach removes the ID immediately. A callback already
-running can finish, and its storage becomes reusable after the last reader
-leaves. Keep the instance alive until dispatchers have returned.
+all slots are in use. Detach restores publication and returns `-EBUSY` while a reader is pinned,
+and removes the ID once idle so the owner can reclaim its callback storage
+safely. Keep the instance alive until dispatchers have returned.
 
 ## How It Works
 

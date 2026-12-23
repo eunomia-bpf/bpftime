@@ -151,6 +151,22 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
     unsafe { bpftime_perf_event::raw(n, a, b, c, d, e, f) }
 }
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+static MAP_FD: AtomicI32 = AtomicI32::new(-1);
+
+// Use a real local map for the kernel's info response in the isolated child.
+unsafe extern "C" fn map_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    if n != BPF {
+        return unsafe { probe_syscall(n, a, b, c, d, e, f) };
+    }
+    KERNEL.store(false, Relaxed);
+    let rc = unsafe { bpf::handle(a as i32, b as Ptr, c as usize, 0) };
+    KERNEL.store(true, Relaxed);
+    if a == 0 {
+        MAP_FD.store(rc, Relaxed);
+    }
+    rc.into()
+}
+
 #[no_mangle]
 unsafe extern "C" fn __wrap_dlsym(h: Ptr, s: Name) -> Ptr {
     unsafe extern "C" fn poll(fd: i32, event: *mut Event, n: i32, t: i32) -> i32 {
@@ -162,9 +178,28 @@ unsafe extern "C" fn __wrap_dlsym(h: Ptr, s: Name) -> Ptr {
     }
     if h == NEXT && unsafe { CStr::from_ptr(s) } == c"epoll_wait" {
         poll as *const () as Ptr
+    } else if h == NEXT
+        && unsafe { CStr::from_ptr(s) } == c"syscall"
+        && env::var("BPFTIME_TEST_CASE").as_deref() == Ok("kernel-map")
+    {
+        map_syscall as *const () as Ptr
     } else {
         unsafe { __real_dlsym(h, s) }
     }
+}
+
+#[test]
+fn existing_map_returns_host_fd() {
+    isolated(&["kernel-map"], |_| {
+        assert!(active());
+        KERNEL.store(true, Relaxed);
+        let mut attr = [2u32, 4, 8, 1];
+        let fd = unsafe { bpf::handle(0, attr.as_mut_ptr().cast(), size_of_val(&attr), 0) };
+        let host = MAP_FD.load(Relaxed);
+        assert!(host >= 3 && is_map(host));
+        assert_eq!(fd, host);
+        release(fd);
+    });
 }
 
 #[test]

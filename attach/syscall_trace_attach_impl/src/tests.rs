@@ -242,6 +242,33 @@ fn overrides_and_failed_exit_preserve_errno() {
 }
 
 #[test]
+fn detach_reports_busy_while_callback_is_pinned() {
+    use std::sync::mpsc;
+    let (entered, start) = mpsc::sync_channel(0);
+    let (checked, release) = mpsc::sync_channel(0);
+    let record = |_, _: &[u8]| {
+        entered.send(()).unwrap();
+        release.recv().unwrap();
+    };
+    let t = trace(&record);
+    let id = attach(&t, 2, DEFAULT);
+    let slots = &t.slots;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            start.recv().unwrap();
+            assert_eq!(slots.detach(id), -linux::EBUSY);
+            checked.send(()).unwrap();
+        });
+        t.dispatch(&call(11), || 0);
+    });
+    assert_eq!(t.detach(id), 0);
+    assert_eq!(t.detach(id), -linux::ENOENT);
+    let next = attach(&t, 2, DEFAULT);
+    assert_eq!((next - id) as usize, CAPACITY);
+    detach(&t, next);
+}
+
+#[test]
 fn reentry_detach_and_trampoline_teardown() {
     use core::sync::atomic::AtomicI64;
     static CALLS: AtomicI64 = AtomicI64::new(0);
@@ -258,9 +285,12 @@ fn reentry_detach_and_trampoline_teardown() {
         nested.borrow_mut().push(n);
         if n == 3 {
             let key = id.get();
-            thread::spawn(move || with_current(|t| detach(t.unwrap(), key)))
-                .join()
-                .unwrap();
+            with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY));
+            thread::spawn(move || {
+                with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY))
+            })
+            .join()
+            .unwrap();
         }
     };
     assert!(CURRENT.load(Acquire).is_null());
@@ -272,6 +302,7 @@ fn reentry_detach_and_trampoline_teardown() {
     assert_eq!(CALLS.load(Relaxed), 2);
     assert_eq!(*nested.borrow(), [1]);
     assert_eq!(dispatch(), 4);
+    detach(&t, id.get());
     assert_eq!(dispatch(), 5);
     assert_eq!(nested.take(), [1, 3]);
     bpftime_trace_end();
