@@ -96,9 +96,7 @@ impl Manager {
         let tracer = some_or_return!(&self.tracer, 0);
         return_if!(frames.is_empty(), 0);
         let mut array = ReturnAddresses::default();
-        let state = bpftime_callback_state();
-        return_if!(state.is_null(), 0);
-        let cpu = unsafe { (*state).cpu_context };
+        let cpu = some_or_return!(unsafe { bpftime_callback_state().as_ref() }, 0).cpu_context;
         return_if!(cpu.is_null(), 0);
         unsafe { gum_backtracer_generate(tracer.0, cpu, &mut array) };
         let n = frames.len().min(array.len as usize).min(array.items.len());
@@ -129,48 +127,42 @@ fn registers(cpu: &Cpu) -> Regs {
 
 unsafe extern "C" fn dispatch<const KIND: u32>(ctx: &Invocation, entry: Target) {
     unsafe {
-        if let Some(state) = enter() {
+        if let Some(mut state) = enter().and_then(NonNull::new) {
             invoke(ctx.cpu.as_ref(), entry, KIND, state);
-            (*state).depth = 0;
+            state.as_mut().depth = 0;
         }
     }
 }
 
 // A callback can detach any link, including itself and the last entry.
 // End all borrows before calling out and reload the cursor from TLS afterwards.
-unsafe fn invoke(cpu: &Cpu, entry: Target, kind: u32, state: *mut Callbacks) {
+unsafe fn invoke(cpu: &Cpu, entry: Target, kind: u32, mut state: NonNull<Callbacks>) {
     let mut regs = registers(cpu);
     let regs = (&raw mut regs).cast();
-    let entry = unsafe { entry.as_ref() };
-    let cpu = if kind == LEAVE {
-        ptr::null()
-    } else {
-        cpu.as_ptr()
-    };
-    unsafe { (*state).cpu_context = cpu };
-    let saved = unsafe { (*state).ip };
+    let (entry, tls) = unsafe { (entry.as_ref(), state.as_mut()) };
+    let cpu = cpu.as_ptr();
+    tls.cpu_context = if kind == LEAVE { ptr::null() } else { cpu };
+    let saved = tls.ip;
     let addr = entry.function as usize;
     let addr = if kind == OVERRIDE { 0 } else { addr };
     let mut cb = entry.head(kind).load(Acquire);
     while let Some(link) = unsafe { cb.as_ref() } {
-        unsafe {
-            (*state).next_callback = link.next.load(Acquire).cast();
-            (*state).ip = addr;
-        }
+        let tls = unsafe { state.as_mut() };
+        tls.next_callback = link.next.load(Acquire).cast();
+        tls.ip = addr;
         let mut value = 0;
         let replace = link.kind == 3;
         let status = unsafe { (link.run)(link.data, regs, size_of::<Regs>(), &mut value) };
         if replace && status >= 0 {
-            if let Some(f) = unsafe { (*state).override_cb.set } {
-                unsafe { f((*state).override_cb.data, 0, value) }
+            if let Override { set: Some(f), data } = unsafe { state.as_ref() }.override_cb {
+                unsafe { f(data, 0, value) }
             }
         }
-        cb = unsafe { (*state).next_callback.cast() };
+        cb = unsafe { state.as_ref() }.next_callback.cast();
     }
-    unsafe {
-        (*state).ip = saved;
-        (*state).cpu_context = ptr::null();
-    }
+    let tls = unsafe { state.as_mut() };
+    tls.ip = saved;
+    tls.cpu_context = ptr::null();
 }
 
 fn result_slot(result: &mut Option<u64>) -> Override {
@@ -186,15 +178,16 @@ unsafe extern "C" fn set_result(data: Ptr, _: u64, value: u64) {
 
 unsafe extern "C" fn override_handler() -> Ptr {
     let ctx = some_or_return!(current(), null_mut());
-    if let Some(state) = unsafe { enter() } {
+    if let Some(mut state) = unsafe { enter() }.and_then(NonNull::new) {
         let mut result = None;
         // Scope the override to this invocation.
         unsafe {
             let entry = gum_invocation_context_get_replacement_data(ctx);
-            let saved = (&raw mut (*state).override_cb).replace(result_slot(&mut result));
+            let saved = mem::replace(&mut state.as_mut().override_cb, result_slot(&mut result));
             invoke(ctx.as_ref().cpu.as_ref(), entry, OVERRIDE, state);
-            (*state).override_cb = saved;
-            (*state).depth = 0;
+            let tls = state.as_mut();
+            tls.override_cb = saved;
+            tls.depth = 0;
         }
         if let Some(value) = result {
             return value as Ptr;
@@ -292,11 +285,9 @@ pub(super) unsafe fn arm(gum: Handle, entry: Target, addr: Ptr, kind: u32) -> Re
 impl Owned<Link> {
     pub(super) fn release(self) {
         // Only advance the active dispatch cursor.
-        let state = bpftime_callback_state();
-        return_if!(state.is_null());
-        unsafe {
-            if (*state).depth != 0 && (*state).next_callback == self.0.as_ptr().cast() {
-                (*state).next_callback = self.next.load(Acquire).cast();
+        if let Some(state) = unsafe { bpftime_callback_state().as_mut() } {
+            if state.depth != 0 && state.next_callback == self.0.as_ptr().cast() {
+                state.next_callback = self.next.load(Acquire).cast();
             }
         }
     }
@@ -351,12 +342,12 @@ fn user_registers() {
 // the native interceptor or a JIT.
 #[cfg(test)]
 fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
-    struct Hit(*mut Callbacks, usize, bool, i32);
+    struct Hit(NonNull<Callbacks>, usize, bool, i32);
     unsafe extern "C" fn run(data: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
         unsafe {
             let Hit(state, ip, has_cpu, status) = &mut *data.cast::<Hit>();
-            *ip = (**state).ip;
-            *has_cpu = !(**state).cpu_context.is_null();
+            *ip = state.as_ref().ip;
+            *has_cpu = !state.as_ref().cpu_context.is_null();
             *out = 42;
             *status
         }
@@ -366,7 +357,7 @@ fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
     let mut e = Entry::default();
     state.ip = 123;
     state.override_cb = result_slot(&mut result);
-    let mut hit = Hit(&raw mut state, 0, false, status);
+    let mut hit = Hit(NonNull::from(&mut state), 0, false, status);
     let cpu = core::array::from_fn(|_| 0);
     e.function = cpu.as_ptr().cast_mut().cast();
     let kind = kind(ty).unwrap();

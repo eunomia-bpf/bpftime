@@ -128,10 +128,9 @@ mod audit;
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
         use bpftime_runtime::bpftime_callback_state;
-        let state = bpftime_callback_state();
-        return_if!(state.is_null(), -os::EINVAL as u64);
-        let set = some_or_return!((*state).override_cb.set, -os::EINVAL as u64);
-        set((*state).override_cb.data, 0, value);
+        let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
+        let cb = &state.override_cb;
+        some_or_return!(cb.set, -os::EINVAL as u64)(cb.data, 0, value);
     }
     0
 }

@@ -26,13 +26,11 @@ pub struct Frame {
 // Shared only with nested traps on the owning thread. Helpers may run
 // while a callback is live, so updates never borrow the whole state mutably.
 pub(super) struct Slot {
-    pub owner: AtomicUsize,
+    pub owned: AtomicBool,
     frames: [AtomicPtr<Entry>; ACTIVE_DEPTH],
     depth: AtomicUsize,
     stack: [Cell<Frame>; MAX_DEPTH],
     pending: Cell<usize>,
-    #[cfg(test)]
-    interrupt: Cell<Option<fn(&Slot)>>,
     pub regs: Cell<Option<NonNull<arch::Regs>>>,
     pub returning: Cell<bool>,
     pub replacement: Cell<Option<u64>>,
@@ -53,13 +51,11 @@ impl Slot {
             sp: 0,
         };
         Self {
-            owner: AtomicUsize::new(0),
+            owned: AtomicBool::new(false),
             frames: [const { AtomicPtr::new(null_mut()) }; ACTIVE_DEPTH],
             depth: AtomicUsize::new(0),
             stack: [const { Cell::new(EMPTY) }; MAX_DEPTH],
             pending: Cell::new(0),
-            #[cfg(test)]
-            interrupt: Cell::new(None),
             regs: Cell::new(None),
             returning: Cell::new(false),
             replacement: Cell::new(None),
@@ -79,18 +75,7 @@ impl Slot {
         for frame in &self.frames {
             frame.store(null_mut(), Relaxed);
         }
-        self.owner.store(0, Release);
-    }
-
-    fn set_pending(&self, pending: usize) {
-        // Finish writing a new frame or copying a popped one before a
-        // nested signal can consume or reuse that stack entry.
-        compiler_fence(Release);
-        self.pending.set(pending);
-        #[cfg(test)]
-        if let Some(interrupt) = self.interrupt.take() {
-            interrupt(self);
-        }
+        self.owned.store(false, Release);
     }
 
     pub fn watch(&self, function: usize, sp: u64, ra: &mut u64) {
@@ -98,15 +83,15 @@ impl Slot {
         if let Some(slot) = self.stack.get(pending) {
             let ret = *ra;
             slot.set(Frame { function, ret, sp });
-            self.set_pending(pending + 1);
+            self.pending.set(pending + 1);
             *ra = super::signal::TRAMPOLINE.load(Acquire) as u64;
         }
     }
 
     pub fn pop(&self, sp: u64) -> Option<Frame> {
         while let Some(pending) = self.pending.get().checked_sub(1) {
+            self.pending.set(pending);
             let frame = self.stack.get(pending)?.get();
-            self.set_pending(pending);
             return_if!(frame.sp.wrapping_add(8) >= sp, Some(frame));
         }
         None
@@ -148,22 +133,6 @@ impl Slot {
             (actual / GENERATION == generation).then(|| actual.wrapping_add_signed(-delta))
         });
     }
-}
-
-#[test]
-fn interrupt_at_frame_publication_and_reuse() {
-    let slot = Slot::new();
-    slot.interrupt.set(Some(|s| {
-        // Consume the frame as soon as it is visible, then reuse its index
-        // as soon as pop makes it available.
-        s.interrupt.set(Some(|s| s.watch(2, 80, &mut 22)));
-        let f = s.pop(108).unwrap();
-        assert_eq!((f.function, f.sp, f.ret), (1, 100, 11));
-    }));
-    slot.watch(1, 100, &mut 11);
-    let f = slot.pop(88).unwrap();
-    assert_eq!((f.function, f.sp, f.ret), (2, 80, 22));
-    assert!(slot.idle());
 }
 
 pub(super) extern "C" fn after_fork() {

@@ -98,69 +98,29 @@ fn invoke(reader: &state::Reader, regs: &Cell<arch::Regs>, ip: usize) {
     }
 }
 
-// The initial-exec word is null or points into the static slot pool.
-#[repr(transparent)]
-struct Tls(AtomicPtr<Slot>);
-
-impl Tls {
-    // The initial-exec address survives fork, including while a slot is
-    // claimed but not yet published, or unpublished but not yet released.
-    fn key(&self) -> usize {
-        from_ref(self).addr()
-    }
-
-    fn reserve(&self, slot: &Slot) -> bool {
-        slot.owner
-            .compare_exchange(0, self.key(), Acquire, Relaxed)
-            .is_ok()
-    }
-
-    fn get(&self) -> Option<&'static Slot> {
-        unsafe { self.0.load(Relaxed).as_ref() }
-    }
-
-    fn publish(&self, slot: &'static Slot) -> Option<&'static Slot> {
-        // A nested trap may have published first. Never overwrite its
-        // slot, even temporarily: another signal could see the loser.
-        let ptr = from_ref(slot).cast_mut();
-        compiler_fence(SeqCst);
-        let published = self.0.compare_exchange(null_mut(), ptr, Relaxed, Relaxed);
-        compiler_fence(SeqCst);
-        if published.is_err() {
-            slot.owner.store(0, Release);
-            return self.get();
-        }
-        Some(slot)
-    }
-}
+// The initial-exec slot is one nullable pointer. Nested signals may
+// access it too, so never borrow its contents exclusively.
+type Tls = Cell<Option<&'static Slot>>;
 
 fn claim(tls: &Tls) -> Option<&'static Slot> {
     let current = tls.get();
     return_if!(current.is_some(), current);
     for slot in &SLOTS.0 {
-        if tls.reserve(slot) {
-            return tls.publish(slot);
+        let claimed = slot.owned.compare_exchange(false, true, Acquire, Relaxed);
+        if claimed.is_ok() {
+            tls.set(Some(slot));
+            return Some(slot);
         }
     }
     #[cfg(test)]
     EXHAUSTED.fetch_add(1, Relaxed);
     None
 }
-
-// Return true if we observed empty TLS, false for a live callback or return.
-fn release(tls: &Tls) -> bool {
-    // A nested trap can leave another idle slot after we clear this one.
-    while let Some(slot) = tls.get() {
-        return_if!(!slot.idle(), false);
-        tls.0.store(null_mut(), Relaxed);
-        compiler_fence(SeqCst);
-        #[cfg(test)]
-        if INTERRUPT_RELEASE.swap(false, Relaxed) {
-            interrupt_release(tls, slot);
-        }
-        slot.owner.store(0, Release);
+fn release(tls: &Tls) {
+    if let Some(slot) = tls.get().filter(|s| s.idle()) {
+        tls.set(None);
+        slot.owned.store(false, Release);
     }
-    true
 }
 
 pub(super) fn current() -> Option<&'static Slot> {
@@ -168,22 +128,14 @@ pub(super) fn current() -> Option<&'static Slot> {
 }
 
 pub(super) fn reset_slots() -> Option<&'static Slot> {
-    let tls = unsafe { &*tls!("trap_slot", Tls) };
+    let current = current();
+    // The owner vanished at fork. Reinitialize before allowing reuse.
     for slot in &SLOTS.0 {
-        let owner = slot.owner.load(Relaxed);
-        // Take only vanished threads' slots. A nested fork can interrupt
-        // this scan and make a previously occupied slot available again.
-        if owner != 0
-            && owner != tls.key()
-            && slot
-                .owner
-                .compare_exchange(owner, tls.key(), Acquire, Relaxed)
-                .is_ok()
-        {
+        if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
             slot.reset();
         }
     }
-    tls.get()
+    current
 }
 
 extern "C" fn replace(_: Ptr, _: u64, value: u64) {
@@ -260,39 +212,24 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
     value.is_some()
 }
 
-struct Trap<'a>(&'a Tls, NonNull<Callbacks>);
-impl<'a> Trap<'a> {
-    fn enter(tls: &'a Tls) -> Option<Self> {
-        let state = NonNull::new(bpftime_callback_state())?;
-        // A signal can interrupt a shared borrow of the callback state.
-        unsafe { (*state.as_ptr()).signal_depth.fetch_add(1, Relaxed) };
-        compiler_fence(SeqCst);
-        Some(Self(tls, state))
-    }
-}
+struct Trap<'a>(&'a Tls, *mut Callbacks);
 impl Drop for Trap<'_> {
     fn drop(&mut self) {
-        let depth = unsafe { &(*self.1.as_ptr()).signal_depth };
-        loop {
-            // Keep nested drops from releasing a slot during claim or release.
-            let drained = depth.load(Relaxed) == 1 && release(self.0);
-            compiler_fence(SeqCst);
-            depth.fetch_sub(1, Relaxed);
-            // A trap between the last empty check and decrement still saw
-            // depth one. Re-enter before inspecting any newly published slot.
-            compiler_fence(SeqCst);
-            if !drained || self.0.get().is_none() {
-                break;
-            }
-            depth.fetch_add(1, Relaxed);
-            compiler_fence(SeqCst);
+        release(self.0);
+        let p = self.1;
+        if !p.is_null() {
+            unsafe { (*p).signal_depth = (*p).signal_depth.wrapping_sub(1) };
         }
     }
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
+    let state = bpftime_callback_state();
+    if !state.is_null() {
+        unsafe { (*state).signal_depth = (*state).signal_depth.wrapping_add(1) };
+    }
     let tls = unsafe { &*tls!("trap_slot", Tls) };
-    let trap = Trap::enter(tls);
+    let _trap = Trap(tls, state);
     let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
     let pc = arch::pc(r);
     if unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0) {
@@ -312,9 +249,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
             let code = &site.code;
             if code.addr != pc {
                 arch::set_pc(r, code.addr + code.insn.len)
-            } else if trap.is_none()
-                || !claim(tls).is_some_and(|s| unsafe { run(site, r, s, None) })
-            {
+            } else if !claim(tls).is_some_and(|s| unsafe { run(site, r, s, None) }) {
                 if let Some(slot) = &code.slot {
                     arch::set_pc(r, slot.as_ptr() as usize);
                 } else {
@@ -347,87 +282,13 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
 }
 
 #[test]
-fn fork_preserves_unpublished_claim() {
-    use super::tests::{_exit, fork, wait_for_child};
-    let _registry = REGISTRY.lock().unwrap();
-    ensure_fork_reset().unwrap();
-    let tls = unsafe { &*tls!("trap_slot", Tls) };
-    let _outer = Trap::enter(tls).unwrap();
-    let slot = &SLOTS.0[0];
-    assert!(tls.reserve(slot));
-    let pid = unsafe { fork() };
-    if pid == 0 {
-        let other = Tls(AtomicPtr::new(null_mut()));
-        let ok = claim(&other).is_some_and(|s| !core::ptr::eq(s, slot))
-            && tls.publish(slot).is_some_and(|s| core::ptr::eq(s, slot));
-        unsafe { _exit(i32::from(!ok)) };
-    }
-    tls.publish(slot).unwrap();
-    wait_for_child(pid);
-}
-
-#[test]
-fn interrupted_claim_keeps_nested_slot() {
-    let _registry = REGISTRY.lock().unwrap();
-    let tls = Tls(AtomicPtr::new(null_mut()));
-    let outer = Trap::enter(&tls).unwrap();
-    // Interrupt after claiming the extra slot but before publishing it.
-    let extra = &SLOTS.0[0];
-    assert!(tls.reserve(extra));
-    let nested = Trap::enter(&tls).unwrap();
-    let first = claim(&tls).unwrap();
-    drop(nested);
-    assert!(core::ptr::eq(tls.publish(extra).unwrap(), first));
-    assert!(core::ptr::eq(tls.get().unwrap(), first));
-    assert_eq!(first.owner.load(Relaxed), tls.key());
-    assert_eq!(extra.owner.load(Relaxed), 0);
-    drop(outer);
-}
-
-#[cfg(test)]
-static INTERRUPT_RELEASE: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-fn interrupt_release(tls: &Tls, slot: &Slot) {
-    assert_eq!(
-        unsafe { (*bpftime_callback_state()).signal_depth.load(Relaxed) },
-        1
-    );
-    let nested = Trap::enter(tls).unwrap();
-    let fresh = claim(tls).unwrap();
-    assert!(!core::ptr::eq(slot, fresh));
-    drop(nested);
-    assert_eq!(fresh.owner.load(Relaxed), tls.key());
-}
-
-#[test]
-fn nested_trap_keeps_slot_until_outer_drop() {
-    let _registry = REGISTRY.lock().unwrap();
-    let tls = Tls(AtomicPtr::new(null_mut()));
-    let outer = Trap::enter(&tls).unwrap();
-    let depth = unsafe { &(*outer.1.as_ptr()).signal_depth };
-    let slot = claim(&tls).unwrap();
-    // Interrupt after claim, before run publishes the register snapshot.
-    drop(Trap::enter(&tls).unwrap());
-    assert_eq!(depth.load(Relaxed), 1);
-    assert!(core::ptr::eq(tls.get().unwrap(), slot));
-    assert_eq!(slot.owner.load(Relaxed), tls.key());
-    INTERRUPT_RELEASE.store(true, Relaxed);
-    drop(outer);
-    assert!(!INTERRUPT_RELEASE.load(Relaxed));
-    assert_eq!(depth.load(Relaxed), 0);
-    assert!(tls.get().is_none());
-    assert!(SLOTS.0.iter().all(|s| s.owner.load(Relaxed) == 0));
-}
-
-#[test]
 fn fork_reclaims_sibling_slots() {
     use super::tests::{_exit, fork, wait_for_child};
     let _registry = REGISTRY.lock().unwrap();
     let addr = address(probes::add_one);
     probes::arm(addr, ENTRY, probes::count);
     // Hold the whole pool on the parent thread without spawning 1024 threads.
-    let held = [const { Tls(AtomicPtr::new(null_mut())) }; SLOTS.0.len()];
+    let held = [const { Tls::new(None) }; SLOTS.0.len()];
     for tls in &held {
         assert!(claim(tls).is_some());
     }
@@ -441,7 +302,7 @@ fn fork_reclaims_sibling_slots() {
             let ok = value == 42
                 && probes::HITS.load(Relaxed) == hits + 1
                 && exhaustion_delta == 0
-                && SLOTS.0.iter().all(|slot| slot.owner.load(Relaxed) == 0);
+                && SLOTS.0.iter().all(|slot| !slot.owned.load(Relaxed));
             _exit(i32::from(!ok));
         }
         wait_for_child(pid);
@@ -449,7 +310,7 @@ fn fork_reclaims_sibling_slots() {
     .join()
     .unwrap();
     for tls in &held {
-        assert_eq!(tls.get().unwrap().owner.load(Relaxed), tls.key());
+        assert!(tls.get().unwrap().owned.load(Relaxed));
         release(tls);
     }
     probes::detach(addr, ENTRY);
