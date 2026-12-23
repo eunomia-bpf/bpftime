@@ -3,19 +3,10 @@ use bpftime_runtime::*;
 use core::ffi::CStr;
 #[cfg(target_os = "linux")]
 use core::{ffi::c_void, ptr::null_mut};
-#[cfg_attr(
-    all(test, not(feature = "context")),
-    allow(dead_code, reason = "server-only close and replacement handlers")
-)]
+#[cfg_attr(all(test, not(feature = "context")), allow(dead_code))]
 mod local_epoll;
-#[cfg_attr(
-    test,
-    allow(dead_code, unused_imports, reason = "preload-only test helpers")
-)]
-#[cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "Only standalone file operations are available")
-)]
+#[cfg_attr(test, allow(dead_code, unused_imports))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod sys;
 use sys::*;
 #[cfg_attr(test, allow(dead_code, reason = "preload-only test helpers"))]
@@ -52,11 +43,9 @@ fn failure() -> i32 {
 }
 #[allow(unsafe_code)]
 fn posix(rc: i32) -> i32 {
-    if rc < 0 {
-        unsafe { *__errno_location() = rc.wrapping_neg() };
-        return -1;
-    }
-    rc
+    return_if!(rc >= 0, rc);
+    unsafe { *__errno_location() = rc.wrapping_neg() };
+    -1
 }
 
 #[no_mangle]
@@ -68,11 +57,9 @@ extern "C" fn bpftime_epoll_create() -> i32 {
         bpftime_reserve_fd()
     };
     return_if!(fd < 0, posix(if fd == -ENOSPC { fd } else { -EINVAL }));
-    if local_epoll::create(fd) < 0 {
-        unsafe { bpftime_release_fd(fd) };
-        return posix(-ENOSPC);
-    }
-    fd
+    return_if!(local_epoll::create(fd) >= 0, fd);
+    unsafe { bpftime_release_fd(fd) };
+    posix(-ENOSPC)
 }
 #[no_mangle]
 #[allow(unsafe_code)]
@@ -92,31 +79,27 @@ struct Event {
 // The caller owns the signal guard and supplies space for max events.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-unsafe fn wait_masked(
-    fd: i32,
-    out: *mut Event,
-    max: i32,
-    timeout: i32,
-    mask: Option<&Mask>,
-) -> i32 {
-    return_if!(timeout < -1 || max <= 0, -EINVAL);
+unsafe fn wait_masked(fd: i32, out: *mut Event, max: i32, ms: i32, mask: Option<&Mask>) -> i32 {
+    return_if!(ms < -1 || max <= 0, -EINVAL);
     let owner = some_or_return!(local_epoll::owner(fd), -EBADF);
     return_if!(out.is_null(), -14);
-    let start = if timeout > 0 { clock(1) } else { 0 };
+    let start = if ms > 0 { clock(1) } else { 0 };
     loop {
         let count = local_epoll::poll(owner, max, |i, data| unsafe {
             out.add(i).write(Event { events: 1, data })
         });
-        return_if!(count != 0 || timeout == 0, count);
+        return_if!(count != 0 || ms == 0, count);
         if unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) } < 0 {
             return failure();
         }
-        if timeout > 0 && clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000 {
-            return 0;
-        }
+        return_if!(expired(start, ms), 0);
     }
 }
 
+#[cfg(target_os = "linux")]
+fn expired(start: u64, ms: i32) -> bool {
+    ms >= 0 && clock(1).wrapping_sub(start) >= ms as u64 * 1_000_000
+}
 type Path = [u8; 4096];
 fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
     bpftime_runtime::env(key, |v| read(v.filter(|s| !s.is_empty())))

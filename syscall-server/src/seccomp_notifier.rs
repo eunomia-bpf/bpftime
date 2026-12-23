@@ -28,20 +28,15 @@ mod tests;
 #[cfg(test)]
 use tests::{passthrough, pthread_create, pthread_detach, raw};
 #[cfg(not(test))]
+type Worker = unsafe extern "C" fn(Ptr) -> Ptr;
+#[cfg(not(test))]
 unsafe extern "C" {
-    fn pthread_create(
-        tid: &mut usize,
-        attr: Ptr,
-        entry: unsafe extern "C" fn(Ptr) -> Ptr,
-        arg: Ptr,
-    ) -> i32;
+    fn pthread_create(tid: &mut usize, attr: Ptr, entry: Worker, arg: Ptr) -> i32;
     fn pthread_detach(tid: usize) -> i32;
 }
 
 unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
-    if !matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2) {
-        return None;
-    }
+    matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2).then_some(())?;
     let path = unsafe { context::optional_cstr(name as Name) }?;
     let forward = |dir, path: &Path| unsafe { raw(nr, dir, path.as_ptr() as i64, c, d, e, f) };
     if nr != READLINKAT {
@@ -68,13 +63,8 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
 unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
     let [a, b, c, ..] = args;
     return_if!(nr == BPF && a == 36, -22);
-    if nr == STATFS
-        && b != 0
-        && matches!(
-            unsafe { context::optional_cstr(a as Name) }.map(CStr::to_bytes),
-            Some(b"/sys/kernel/tracing" | b"/sys/kernel/debug/tracing")
-        )
-    {
+    let tracing = |s: &CStr| s == c"/sys/kernel/tracing" || s == c"/sys/kernel/debug/tracing";
+    if nr == STATFS && b != 0 && unsafe { context::optional_cstr(a as Name) }.is_some_and(tracing) {
         // Linux statfs on both supported LP64 targets.
         let mut stat = [0i64; 15];
         stat[0] = 0x74726163;
@@ -86,36 +76,30 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
     }
     // Like the preload entry points, workers must enter the kernel unlocked.
     use context::fd;
-    let fd = a as i32;
-    let to = b as i32;
-    match nr {
-        CLOSE => fd::close_local(fd),
-        DUP => fd::dup_local(fd, None),
-        33 if X86 && fd != to => fd::dup3_local(fd, to, 0),
-        DUP3 => fd::dup3_local(fd, to, c as i32),
-        FCNTL => fd::dup_local(fd, Some((to, c))),
-        _ => unsafe {
-            return_if!(nr != BPF, passthrough(nr, args));
-            context::bpf::handle(fd, b as Ptr, c as usize, tid)
-        },
+    let (fd, to) = (a as i32, b as i32);
+    // The kernel supplies the arguments using the native syscall ABI.
+    unsafe {
+        match nr {
+            CLOSE => fd::close_local(fd),
+            DUP => fd::dup_local(fd, None),
+            33 if X86 && fd != to => fd::dup3_local(fd, to, 0),
+            DUP3 => fd::dup3_local(fd, to, c as i32),
+            FCNTL => fd::dup_local(fd, Some((to, c))),
+            BPF => context::bpf::handle(fd, b as Ptr, c as usize, tid),
+            _ => return passthrough(nr, args),
+        }
+        .into()
     }
-    .into()
 }
 fn send(fd: i64, mut resp: Response) {
     loop {
-        match unsafe { raw(IOCTL, fd, SEND, &raw mut resp as i64, 0, 0, 0) } {
-            -4 => continue,
+        match retry(|| unsafe { raw(IOCTL, fd, SEND, &raw mut resp as i64, 0, 0, 0) }) {
             // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
             -22 if resp.flags == CONTINUE => {
-                resp.flags = 0;
-                resp.error = -38;
-                resp.val = 0;
+                (resp.flags, resp.error, resp.val) = (0, -38, 0);
             }
             0 | -2 => return,
-            _ => {
-                log_output::message(4, b"seccomp response SEND failed");
-                return;
-            }
+            _ => return message(4, b"seccomp response SEND failed"),
         }
     }
 }
@@ -134,20 +118,17 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
             n if n < 0 => return null_mut(),
             _ => {}
         }
+        // Children inherit the filter, not the parent's address space or fd table.
         let mut resp = Response {
             id: req.id,
             ..Response::default()
         };
-        // Never dereference child pointers or mutate the parent's fd table
-        // on behalf of a forked process that inherited the filter.
         if unsafe { raw(TGKILL, owner as i64, req.pid.into(), 0, 0, 0, 0) } != 0 {
             resp.flags = CONTINUE;
         } else {
-            let result = unsafe { dispatch(req.nr.into(), req.args, req.pid) };
-            if (-4095..0).contains(&result) {
-                resp.error = result as i32
-            } else {
-                resp.val = result
+            match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
+                rc @ -4095..=-1 => resp.error = rc as i32,
+                rc => resp.val = rc,
             }
         }
         send(fd, resp);
@@ -199,16 +180,13 @@ fn listen() -> Option<i32> {
     for _ in 0..4 {
         let mut tid = 0;
         unsafe {
-            if pthread_create(&mut tid, null_mut(), worker, owner) != 0 {
-                return None;
-            }
+            let rc = pthread_create(&mut tid, null_mut(), worker, owner);
+            return_if!(rc != 0, None);
             pthread_detach(tid);
         }
     }
-    let program = Program {
-        len: FILTER.len() as u16,
-        filter: FILTER.as_ptr(),
-    };
+    let (len, filter) = (FILTER.len() as u16, FILTER.as_ptr());
+    let program = Program { len, filter };
     return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
     let fd = unsafe { raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0) };
     (fd >= 0).then_some(fd as i32)

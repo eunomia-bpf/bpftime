@@ -33,25 +33,21 @@ fn replace(slot: &AtomicU64, old: u64, new: u64) -> bool {
     slot.compare_exchange(old, new, AcqRel, Acquire).is_ok()
 }
 
-fn instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
+fn instance(fd: i32, check_reuse: bool) -> Option<(&'static AtomicU64, u64)> {
     let slot = INSTANCES.get(fd as usize)?;
     let id = slot.load(Acquire);
-    (id & 1 != 0 && high(id) == bpftime_generation() as u32).then_some((slot, id))
-}
-
-// A runtime handler takes precedence over an epoll instance on fd reuse.
-fn epoll_instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
-    instance(fd).filter(|_| !has_handler(fd, 0))
+    return_if!(id & 1 == 0 || high(id) != bpftime_generation() as u32, None);
+    // A runtime handler takes precedence on fd reuse.
+    (!check_reuse || !has_handler(fd, 0)).then_some((slot, id))
 }
 pub fn owner(fd: i32) -> Option<u64> {
-    let (_, id) = epoll_instance(fd)?;
-    Some(pair(fd, id as u32))
+    instance(fd, true).map(|(_, id)| pair(fd, id as u32))
 }
 pub extern "C" fn is_epoll(fd: i32) -> i32 {
     owner(fd).is_some().into()
 }
 fn live(owner: u64) -> bool {
-    instance(owner as i32).is_some_and(|(_, id)| id as u32 == high(owner))
+    instance(owner as i32, false).is_some_and(|(_, id)| id as u32 == high(owner))
 }
 
 pub fn create(fd: i32) -> i32 {
@@ -60,18 +56,14 @@ pub fn create(fd: i32) -> i32 {
     return_if!(session == 0 || fd as usize >= bpftime_capacity(), -EINVAL);
     let old = slot.load(Acquire);
     let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
-    if (old & 1 != 0 && high(old) == session as u32)
-        || has_handler(fd, 0)
-        || !replace(slot, old, new)
-    {
-        return -17; // EEXIST
-    }
+    return_if!(old & 1 != 0 && high(old) == session as u32, -17);
+    return_if!(has_handler(fd, 0) || !replace(slot, old, new), -17);
     fd
 }
 
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn close(fd: i32) -> bool {
-    epoll_instance(fd).is_some_and(|(slot, id)| replace(slot, id, id & !1))
+    instance(fd, true).is_some_and(|(slot, id)| replace(slot, id, id & !1))
 }
 
 fn next(old: u64) -> u32 {
@@ -100,11 +92,10 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
         }
         e.owner.store(owner, Release);
         e.data.store(data, Release);
-        return_if!(
-            valid() && live(owner) && replace(&e.source, claim, pair(fd, next(old))),
-            0
-        );
-        e.source.store(pair(EMPTY, next(old)), Release);
+        let generation = next(old);
+        let publish = || replace(&e.source, claim, pair(fd, generation));
+        return_if!(valid() && live(owner) && publish(), 0);
+        e.source.store(pair(EMPTY, generation), Release);
         return -EBADF;
     }
     -ENOSPC
@@ -161,9 +152,7 @@ pub fn poll(owner: u64, max: i32, mut emit: impl FnMut(usize, u64)) -> i32 {
         if bpftime_ready(src as i32) && e.source.load(Acquire) == src && live(owner) {
             emit(n as usize, data);
             n += 1;
-            if n == max {
-                break;
-            }
+            return_if!(n == max, n);
         }
     }
     n

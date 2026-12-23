@@ -19,15 +19,6 @@ pub struct File {
     pub dev: u64,
     pub ino: u64,
 }
-impl File {
-    pub fn matches(&self, st: &Self) -> bool {
-        if self.ino != 0 {
-            st.ino == self.ino
-        } else {
-            st.dev == self.dev
-        }
-    }
-}
 
 // Keep filenames as bytes, including embedded spaces and non-UTF-8 names.
 fn mapping(line: &mut [u8], out: &mut [u8]) -> Option<File> {

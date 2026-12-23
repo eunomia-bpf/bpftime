@@ -31,34 +31,27 @@ mod perf;
 
 unsafe extern "C" {
     pub(super) fn dlsym(handle: Ptr, name: Name) -> Ptr;
-    fn getenv(name: Name) -> Name;
     fn unsetenv(key: Name) -> i32;
 }
 // A non-null argument must remain a valid C string for the borrow.
 pub(super) unsafe fn optional_cstr<'a>(p: Name) -> Option<&'a CStr> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
 }
-fn with_env<T>(key: &CStr, read: impl FnOnce(Option<&CStr>) -> T) -> T {
-    // Borrow the environment string only for this callback, before any updates.
-    read(unsafe { optional_cstr(getenv(key.as_ptr())) })
-}
 pub(super) const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;
-const ENOENT: i32 = 2;
-const EEXIST: i32 = 17;
-const ENOMEM: i32 = 12;
+#[cfg(all(test, native_tests))]
+use bpftime_attach_common::linux::ENOMEM;
+use bpftime_attach_common::linux::{MappedRegion, EEXIST, ENOENT};
 const ENOSYS: i32 = 38;
 const MAP_FAILED: Ptr = (-1isize) as Ptr;
 static STATE: AtomicI32 = AtomicI32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
 // The caller supplies readable ABI bytes and a zeroed, plain-data destination.
 // Short inputs keep their zero tail. The source need not be aligned.
-unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) -> usize {
+unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) {
     let len = n.min(size_of::<T>());
-    if len != 0 {
-        unsafe { copy_nonoverlapping(p, core::ptr::from_mut(dst).cast(), len) };
-    }
-    len
+    return_if!(len == 0);
+    unsafe { copy_nonoverlapping(p, core::ptr::from_mut(dst).cast(), len) };
 }
 fn kernel() -> bool {
     KERNEL.load(Relaxed)
@@ -82,7 +75,7 @@ macro_rules! address {
         let mut p = SLOT.load(Acquire);
         if p.is_null() {
             let name = concat!(stringify!($name), "\0");
-            // SAFETY: both names are terminated, and RTLD_NEXT is valid.
+            // Both names are terminated and NEXT denotes the next loaded object.
             unsafe {
                 p = dlsym(NEXT, name.as_ptr().cast());
                 if p.is_null() && stringify!($name) == "fopen" {
@@ -96,6 +89,14 @@ macro_rules! address {
 }
 #[cfg(any(feature = "llvm-aot", feature = "verifier"))]
 mod backend;
+macro_rules! original_call {
+    ($p:expr, ($($arg:ident: $ty:ty),*) -> $ret:ty, $fail:expr) => {
+        match symbol!($p, ($($ty),*) -> $ret) {
+            Some(call) => call($($arg),*),
+            None => { posix(-ENOSYS); $fail }
+        }
+    };
+}
 pub(super) mod hooks;
 macro_rules! originals {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $fail:expr;)*) => {
@@ -103,10 +104,7 @@ macro_rules! originals {
             use super::*;
             pub(super) fn address() -> Ptr { address!($name) }
             pub(super) unsafe fn call($($arg: $ty),*) -> $ret {
-                match unsafe { symbol!(address(), ($($ty),*) -> $ret) } {
-                    Some(call) => unsafe { call($($arg),*) },
-                    None => { posix(-ENOSYS); $fail }
-                }
+                unsafe { original_call!(address(), ($($arg: $ty),*) -> $ret, $fail) }
             }
         })*
         fn resolve_all() -> bool {
@@ -137,7 +135,7 @@ extern "C" fn disable() {
 }
 fn init() -> bool {
     init_once(&STATE, starting, || {
-        let _guard = Starting::enter();
+        let _guard = starting_guard();
         return_if!(!resolve_all() || atexit(disable) != 0, false);
         unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
         KERNEL.store(utils::with_kernel(), Relaxed);
@@ -160,42 +158,25 @@ fn starting() -> bool {
     let owner = STARTER.load(Acquire);
     !owner.is_null() && owner == helper_tls()
 }
-pub(super) struct Starting;
-impl Starting {
-    pub(super) fn enter() -> Self {
-        STARTER.store(helper_tls(), Release);
-        Self
+pub(super) fn starting_guard() -> impl Drop {
+    struct Starting;
+    impl Drop for Starting {
+        fn drop(&mut self) {
+            STARTER.store(null_mut(), Release)
+        }
     }
-}
-impl Drop for Starting {
-    fn drop(&mut self) {
-        STARTER.store(null_mut(), Release)
-    }
+    STARTER.store(helper_tls(), Release);
+    Starting
 }
 pub(super) fn active() -> bool {
     return_if!(starting() || !init(), false);
-    let rc = utils::bpftime_start_up();
-    if rc < 0 {
-        disable()
-    }
-    rc == 0
+    return_if!(utils::bpftime_start_up() == 0, true);
+    disable();
+    false
 }
-// Temporary private storage for variable-sized kernel ABI buffers. Never
-// re-enter the interposed mmap or munmap through these calls.
-struct Buffer(Ptr, usize);
-impl Buffer {
-    fn new(len: usize) -> Result<Self, i32> {
-        return_if!(len == 0, Ok(Self(null_mut(), 0)));
-        let addr = unsafe { mmap::call(null_mut(), len, 3, 0x22, -1, 0) };
-        return_if!(addr == MAP_FAILED || addr.is_null(), Err(-ENOMEM));
-        Ok(Self(addr, len))
-    }
-}
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        return_if!(self.1 == 0);
-        unsafe { munmap::call(self.0, self.1) };
-    }
+// A zero-size request must still pass a null pointer to the VM.
+fn buffer(len: usize) -> Result<Option<MappedRegion>, i32> {
+    (len != 0).then(|| MappedRegion::writable(len)).transpose()
 }
 
 #[cfg(all(test, native_tests))]

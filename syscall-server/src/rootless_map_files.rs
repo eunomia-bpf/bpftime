@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use bpftime_attach_common::linux::OwnedFd;
 use maps::File;
 
 #[repr(C)]
@@ -28,13 +29,17 @@ fn stat(path: &Path) -> Result<File, i32> {
 }
 
 fn pick_file(
-    file: File,
+    f: File,
     root: Result<File, i32>,
     local: impl FnOnce() -> Option<File>,
 ) -> Option<bool> {
+    let same = |st: File| match f.ino {
+        0 => st.dev == f.dev,
+        ino => ino == st.ino,
+    };
     match root {
-        Ok(st) if file.matches(&st) => Some(false),
-        Err(EPERM | EACCES) => file.matches(&local()?).then_some(true),
+        Ok(st) => same(st).then_some(false),
+        Err(EPERM | EACCES) => same(local()?).then_some(true),
         _ => None,
     }
 }
@@ -60,9 +65,8 @@ pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<
 pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     let mut out = Resolution::EMPTY;
     return_if!(resolve(link, &mut out).is_none(), EACCES);
-    cstr(&out.accessible).map_or(-EINVAL, |name| {
-        io(Io::Open(name, flags.into(), mode.into())) as i32
-    })
+    let name = some_or_return!(cstr(&out.accessible), -EINVAL);
+    io(Io::Open(name, flags.into(), mode.into())) as i32
 }
 pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
     let (mut create, mut flags) = (0, 0);
@@ -80,15 +84,16 @@ pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
 }
 
 pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> Ptr {
-    let Some((flags, oflag)) = mode else {
+    let (flags, oflag) = some_or_return!(mode, {
         posix(-EINVAL);
-        return null_mut();
-    };
+        null_mut()
+    });
     let rc = posix(open_backing(link, oflag, 0o666));
-    let fd = some_or_return!(Fd::new(rc.into()).ok(), null_mut());
-    let fp = unsafe { fdopen(fd.0 as i32, flags.as_ptr()) };
+    // fdopen assumes ownership only on success.
+    let fd = some_or_return!(unsafe { OwnedFd::from_raw(rc) }, null_mut());
+    let fp = unsafe { fdopen(fd.as_raw(), flags.as_ptr()) };
     if !fp.is_null() {
-        core::mem::forget(fd);
+        fd.into_raw();
     }
     fp
 }
