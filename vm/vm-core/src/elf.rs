@@ -18,10 +18,6 @@ fn wide(b: &[u8], off: usize) -> Option<usize> {
 fn contents<'a>(file: &'a [u8], section: &[u8]) -> Option<&'a [u8]> {
     file.get(wide(section, 24)?..)?.get(..wide(section, 32)?)
 }
-fn entries<'a, const N: usize>(file: &'a [u8], section: &[u8]) -> Option<&'a [[u8; N]]> {
-    let (items, tail) = contents(file, section)?.as_chunks();
-    (tail.is_empty() && wide(section, 56)? == N).then_some(items)
-}
 fn name<'a>(strings: &'a [u8], item: &[u8]) -> Option<&'a [u8]> {
     let s = strings.get(word(item, 0)?..)?;
     Some(core::ffi::CStr::from_bytes_until_nul(s).ok()?.to_bytes())
@@ -54,20 +50,26 @@ impl<'a> Object<'a> {
             return None;
         }
         let shoff = wide(file, 40)?;
-        let (sections, tail) = file.get(shoff..)?.as_chunks::<64>();
-        if shoff < 64 || !tail.is_empty() || sections.len() != half(file, 60)? {
+        let (data, table) = file.split_at_checked(shoff)?;
+        let (sections, tail) = table.as_chunks::<64>();
+        if shoff < 64
+            || !tail.is_empty()
+            || sections.len() != half(file, 60)?
+            || sections.first()? != &[0; 64]
+        {
             return None;
         }
-        let strtab = |i| {
-            let s: &[u8; 64] = sections.get(i)?;
-            (word(s, 4)? == 3).then_some(contents(file, s)?)
+        let entries = |s: &[u8; 64]| {
+            let (items, tail) = contents(data, s)?.as_chunks::<24>();
+            (tail.is_empty() && wide(s, 56)? == 24).then_some(items)
         };
-        let names = strtab(half(file, 62)?)?;
-        let data = file.get(..shoff)?;
+        let strtab = |s: &[u8; 64]| (word(s, 4)? == 3).then_some(contents(data, s)?);
+        let names = strtab(sections.get(half(file, 62)?)?)?;
         let (mut code, mut sym, mut rela) = (None, None, None);
         for (i, s) in sections.iter().enumerate() {
             let kind = word(s, 4)?;
             let flags = wide(s, 8)?;
+            let linked = sections.get(word(s, 40)?)?;
             let section_name = name(names, s)?;
             if flags & 4 != 0 {
                 match (kind, section_name, flags) {
@@ -79,14 +81,18 @@ impl<'a> Object<'a> {
                 if !text.is_empty() && (wide(s, 24)? < 64 || code.replace((i, text)).is_some()) {
                     return None;
                 }
-            } else if kind != 8 {
+            } else if !matches!(kind, 2 | 4 | 8) {
                 contents(data, s)?;
             }
             if kind == 4 {
-                let target_name = name(names, sections.get(word(s, 44)?)?)?;
+                let target = word(s, 44)?;
+                let target_name = name(names, sections.get(target)?)?;
+                let records = entries(s)?;
                 // Unwind metadata is never mapped into the executable image.
                 if section_name.strip_prefix(b".rela")? != target_name
-                    || (target_name != b".eh_frame" && rela.replace(s).is_some())
+                    || word(linked, 4)? != 2
+                    || (target_name != b".eh_frame"
+                        && (records.is_empty() || rela.replace((target, records)).is_some()))
                 {
                     return None;
                 }
@@ -95,21 +101,28 @@ impl<'a> Object<'a> {
             {
                 return None;
             }
-            if kind == 2 && sym.replace((i, s)).is_some() {
-                return None;
+            if kind == 2 {
+                let symbols = entries(s)?;
+                if word(s, 44)? > symbols.len() || sym.replace((symbols, strtab(linked)?)).is_some()
+                {
+                    return None;
+                }
             }
         }
         let (code, text) = code?;
-        let (sym, s) = sym?;
-        let symbols = entries(file, s)?;
-        let strings = strtab(word(s, 40)?)?;
+        let (symbols, strings) = sym?;
         let mut entry = None;
         for symbol in symbols {
+            let section = half(symbol, 6)?;
+            // Absolute symbols (SHN_ABS) have no section, e.g. STT_FILE.
+            if section != 0xfff1 && section >= sections.len() {
+                return None;
+            }
             if name(strings, symbol)? == b"bpf_main" {
                 let offset = wide(symbol, 8)?;
                 let size = wide(symbol, 16)?;
                 if symbol[4] != 0x12
-                    || half(symbol, 6)? != code
+                    || section != code
                     || size == 0
                     || !(offset | size).is_multiple_of(alignment)
                     || offset.checked_add(size)? > text.len()
@@ -119,13 +132,10 @@ impl<'a> Object<'a> {
                 }
             }
         }
-        let relocs = if let Some(s) = rela {
-            if word(s, 44)? != code || word(s, 40)? != sym || wide(s, 32)? == 0 {
-                return None;
-            }
-            entries(file, s)?
-        } else {
-            &[]
+        let relocs = match rela {
+            Some((target, records)) if target == code => records,
+            Some(_) => return None,
+            None => &[],
         };
         Some(Self {
             text,
@@ -168,7 +178,7 @@ impl<'a> Object<'a> {
                 }
                 _ => return None,
             };
-            end = offset + width;
+            end = offset.checked_add(width)?;
             let symbol = name(self.strings, sym)?;
             let id = if symbol == b"__lddw_helper_map_val" {
                 None
