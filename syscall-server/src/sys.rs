@@ -4,6 +4,8 @@ use super::CStr;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
+#[cfg(target_os = "macos")]
+use bpftime_perf_event as _;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
@@ -15,15 +17,15 @@ unsafe extern "C" {
 
 // The kernel checks the expected word before sleeping. Callers recheck
 // their predicate after every return, including EINTR, EAGAIN and spurious wakes.
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(any(test, feature = "context"))]
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
     signal_word(word, expected, false)
 }
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(any(test, feature = "context"))]
 pub(super) fn wake_word(word: *mut u32, count: i32) {
     signal_word(word, count as u32, true)
 }
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(any(test, feature = "context"))]
 fn signal_word(word: *mut u32, value: u32, wake: bool) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -109,18 +111,12 @@ fn concurrent_init_waits_for_setup() {
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "context", feature = "notifier")
-))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) static LISTENER: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
 // Process-local mutex. Preserve the contended state on the slow path
 // so each owner wakes another sleeper even if a new caller acquired first.
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "context", feature = "notifier")
-))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     const UNLOCKED: u32 = 0;
@@ -158,7 +154,7 @@ numbers! {
 pub(super) const AT_FDCWD: i64 = -100;
 pub(super) const CLOEXEC: i32 = 0o2000000;
 const ARM64: bool = cfg!(target_arch = "aarch64");
-#[cfg(any(test, feature = "context", feature = "notifier"))]
+#[cfg(any(test, feature = "context"))]
 pub(super) const DIRECTORY: i64 = if ARM64 { 0o40000 } else { 0o200000 };
 pub(super) const NOFOLLOW: i64 = if ARM64 { 0o100000 } else { 0o400000 };
 
@@ -199,8 +195,9 @@ impl Stat {
 // particular the caller never supplies a separate buffer length.
 macro_rules! file_ops {
     ($($op:ident($($arg:ident: $ty:ty),*) => $args:expr;)*) => {
-        #[cfg_attr(not(any(test, feature = "context", feature = "notifier")), allow(dead_code))]
+        #[cfg_attr(not(any(test, feature = "context")), allow(dead_code))]
         pub(super) enum Io<'a> { $($op($($ty),*)),* }
+        #[cfg(not(target_os = "macos"))]
         #[inline]
         pub(super) fn io(op: Io<'_>) -> i64 {
             let [nr, a, b, c, d] = match op { $(Io::$op($($arg),*) => $args),* };
@@ -233,16 +230,18 @@ file_ops! {
     Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => [PPOLL, &raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
 }
 #[repr(C)]
-pub(super) struct PollFd {
-    pub fd: i32,
-    pub events: i16,
-    pub revents: i16,
-}
+pub(super) struct PollFd(pub i32, pub i16, pub i16);
 pub(super) struct Fd(pub i64);
-#[cfg(any(test, feature = "context", feature = "notifier"))]
 impl Fd {
-    pub fn read(&self, buf: &mut [u8]) -> i64 {
-        io(Io::Read(self.0, buf))
+    pub fn new(fd: i64) -> Result<Self, i64> {
+        (fd >= 0).then(|| Self(fd)).ok_or(fd)
+    }
+    #[cfg(any(test, feature = "context"))]
+    pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
+        loop {
+            let n = io(Io::Read(self.0, buf));
+            bpftime_runtime::return_if!(n != -4, usize::try_from(n).ok());
+        }
     }
 }
 impl Drop for Fd {
@@ -254,8 +253,7 @@ pub(super) fn cstr(bytes: &[u8]) -> Option<&CStr> {
     CStr::from_bytes_until_nul(bytes).ok()
 }
 pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
-    let fd = io(Io::Open(path, flags | i64::from(CLOEXEC), mode));
-    (fd >= 0).then(|| Fd(fd)).ok_or(fd)
+    Fd::new(io(Io::Open(path, flags | i64::from(CLOEXEC), mode)))
 }
 
 pub(super) fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
@@ -273,8 +271,8 @@ pub(super) fn append(buf: &mut [u8], at: usize, bytes: &[u8]) -> Option<usize> {
 // Darwin builds the standalone command-line consumers only. Keep their
 // native file and console output when the Linux raw entry is unavailable.
 #[cfg(target_os = "macos")]
-pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i64) -> i64 {
-    use super::Name;
+pub(super) fn io(op: Io<'_>) -> i64 {
+    type Name = *const core::ffi::c_char;
     unsafe extern "C" {
         fn open(path: Name, flags: i32, ...) -> i32;
         fn close(fd: i32) -> i32;
@@ -287,32 +285,25 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, _e: i64, _f: i6
         #[cfg_attr(target_arch = "x86_64", link_name = "lstat$INODE64")]
         fn lstat(path: Name, st: *mut Stat) -> i32;
     }
+    // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW | CLOEXEC
+    const LOG_FLAGS: i32 = 1 | 0x200 | 8 | 4 | 0x100 | 0x1000000;
     let rc = unsafe {
-        match n {
-            // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW | CLOEXEC
-            OPENAT if c & 0o2000 != 0 => {
-                open(b as Name, 1 | 0x200 | 8 | 4 | 0x100 | 0x1000000, d as i32) as i64
-            }
-            CLOSE => close(a as i32) as i64,
-            WRITE => write(a as i32, (b as *const u8).cast(), c as usize) as i64,
-            MKDIRAT => mkdir(b as Name, c as u16) as i64,
-            RENAMEAT => rename(b as Name, d as Name) as i64,
-            FLOCK => flock(a as i32, b as i32) as i64,
-            FSTAT => fstat(a as i32, b as *mut Stat) as i64,
-            FSTATAT => lstat(b as Name, c as *mut Stat) as i64,
+        match op {
+            Io::Open(p, f, m) if f & 0o2000 != 0 => open(p.as_ptr(), LOG_FLAGS, m as i32) as i64,
+            Io::Close(fd) => close(fd as i32) as i64,
+            Io::Write(fd, s) => write(fd as i32, s.as_ptr().cast(), s.len()) as i64,
+            Io::Mkdir(p, m) => mkdir(p.as_ptr(), m as u16) as i64,
+            Io::Rename(p, q) => rename(p.as_ptr(), q.as_ptr()) as i64,
+            Io::Lock(fd) => flock(fd as i32, 2 | 4) as i64,
+            Io::Stat(fd, st) => fstat(fd as i32, st) as i64,
+            Io::StatAt(p, st, _) => lstat(p.as_ptr(), st) as i64,
             _ => return -78,
         }
     };
-    if rc < 0 {
-        -i64::from(unsafe { *super::__errno_location() })
-    } else {
-        rc
-    }
+    bpftime_runtime::return_if!(rc < 0, -i64::from(super::errno()));
+    rc
 }
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "notifier", feature = "context")
-))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod linux {
     use super::X86;
     numbers! {
@@ -324,8 +315,5 @@ mod linux {
     pub const ACCESS2: i64 = 439;
     pub const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");
 }
-#[cfg(all(
-    target_os = "linux",
-    any(test, feature = "notifier", feature = "context")
-))]
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) use linux::*;

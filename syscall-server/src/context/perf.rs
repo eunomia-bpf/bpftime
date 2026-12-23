@@ -11,41 +11,48 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn poll(only_async: bool) {
-    const BUSY: *mut bpftime_perf_event::Sampler = MAP_FAILED.cast();
-    static SAMPLER: AtomicPtr<bpftime_perf_event::Sampler> = AtomicPtr::new(null_mut());
+    use bpftime_perf_event::{
+        bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll, Sampler,
+    };
+    struct Sampling(*mut Sampler, Ptr);
+    impl Drop for Sampling {
+        fn drop(&mut self) {
+            // Release even a partially constructed pair, sampler first.
+            unsafe {
+                bpftime_perf_event_drop(self.0);
+                bpftime_ctx_destroy(self.1);
+            }
+        }
+    }
+    const BUSY: *mut Sampler = MAP_FAILED.cast();
+    static SAMPLER: AtomicPtr<Sampler> = AtomicPtr::new(null_mut());
     static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     extern "C" fn finish() {
         let sampler = SAMPLER.swap(BUSY, AcqRel);
         if sampler != BUSY && !sampler.is_null() {
-            unsafe {
-                bpftime_perf_event_drop(sampler);
-                bpftime_ctx_destroy(CTX.load(Acquire))
-            }
+            drop(Sampling(sampler, CTX.load(Acquire)));
         }
     }
 
     let only_async = only_async || !CLOCK.load(Acquire);
     return_if!(only_async && bpftime_async_ring().is_null());
     let mut sampler = SAMPLER.load(Acquire);
-    if sampler.is_null()
-        && SAMPLER
-            .compare_exchange(null_mut(), BUSY, AcqRel, Acquire)
-            .is_ok()
-    {
+    if sampler.is_null() {
+        let claim = SAMPLER.compare_exchange(null_mut(), BUSY, AcqRel, Acquire);
+        return_if!(claim.is_err());
         let ctx = bpftime_attach_ctx_create();
         sampler = bpftime_perf_event_new();
+        let pair = Sampling(sampler, ctx);
         if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
-            unsafe {
-                bpftime_perf_event_drop(sampler);
-                bpftime_ctx_destroy(ctx);
-            }
+            drop(pair);
             SAMPLER.store(null_mut(), Release);
             return;
         }
+        core::mem::forget(pair); // finish now owns both handles.
         CTX.store(ctx, Release);
         SAMPLER.store(sampler, Release);
     }
-    if !sampler.is_null() && sampler != BUSY {
+    if sampler != BUSY {
         unsafe { bpftime_perf_event_poll(sampler, CTX.load(Acquire).cast(), only_async) };
     }
 }
@@ -54,10 +61,7 @@ fn resolve(name: &CStr, out: &mut Resolution) -> Name {
     let bytes = name.to_bytes();
     let link = maps::parse(bytes);
     let path = name.as_ptr();
-    return_if!(
-        link.is_none() && !bytes.starts_with(b"/proc/self/fd/"),
-        path
-    );
+    return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), path);
     let rc = io(Io::Link(name, &mut out.logical[..4095]));
     if (rc > 0 && out.logical[0] == b'/')
         || (matches!(rc, -1 | -13)
@@ -103,24 +107,18 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let name = name.to_bytes();
         #[cfg(feature = "rocm")]
         if let Some(symbol) = name.strip_prefix(b"rocm__") {
-            let prefix: &[u8] = if is_ret {
-                b"rocm:exit:"
-            } else {
-                b"rocm:entry:"
-            };
-            let mut buf = [0u8; 2048];
-            return_if!(join(&mut buf, &[prefix, symbol]).is_none(), -36);
-            return fd::with_fd(|fd| {
-                custom_event(fd, 1018, unsafe { CStr::from_ptr(buf.as_ptr().cast()) })
-            });
+            let prefix = if is_ret { "rocm:exit:" } else { "rocm:entry:" };
+            let mut buf = [0; 2048];
+            let len = join(&mut buf, &[prefix.as_bytes(), symbol]);
+            let name = some_or_return!(len.and_then(|_| cstr(&buf)), -36);
+            return fd::with_fd(|fd| custom_event(fd, 1018, name));
         }
         let offset = a.offset;
         let (fd, probe) = if kernel() {
-            return_if!(
-                !name.starts_with(b"cuda_") || size > size_of::<Attr>(),
-                forward(p)
-            );
-            let probe = unsafe { a.name.add(5) };
+            if !name.starts_with(b"cuda_") || size > size_of::<Attr>() {
+                return forward(p);
+            }
+            let probe = a.name.wrapping_add(5);
             a.name = c"do_exit".as_ptr();
             a.offset = 0;
             (forward((&raw mut a).cast()), probe)

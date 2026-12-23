@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering::*};
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 fn arm(refresh: bool) {
-    let enabled = || utils::present(c"BPFTIME_GO_SECCOMP");
+    use seccomp_notifier::enabled;
     return_if!((!refresh && !enabled()) || ARMED.swap(true, AcqRel));
     if refresh {
         unsafe { bootstrap(&mut *agent_config().cast_mut()) };
@@ -53,10 +53,11 @@ unsafe extern "C" fn __libc_start_main(
     rtld_fini: Ptr,
     end: Ptr,
 ) -> i32 {
-    let next = unsafe { context::dlsym(context::NEXT, c"__libc_start_main".as_ptr()) };
-    let Some(start) = (unsafe { symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32) }) else {
-        return -1;
+    let start = unsafe {
+        let next = context::dlsym(context::NEXT, c"__libc_start_main".as_ptr());
+        symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32)
     };
+    let start = some_or_return!(start, -1);
     arm(false);
     unsafe { start(main, argc, argv, init, fini, rtld_fini, end) }
 }

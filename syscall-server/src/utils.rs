@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use core::fmt::NumBuffer;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
 unsafe extern "C" {
@@ -9,14 +10,6 @@ unsafe extern "C" {
     safe fn cuInit(flags: u32) -> i32;
 }
 
-#[cfg(all(
-    feature = "notifier",
-    any(all(not(test), feature = "preload"), all(test, native_tests)),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(super) fn present(key: &CStr) -> bool {
-    with_env(key, |s| s.is_some())
-}
 pub(super) static OWNER: AtomicI32 = AtomicI32::new(-1);
 struct Lifecycle(i32);
 impl Drop for Lifecycle {
@@ -32,7 +25,6 @@ extern "C" fn detach() {
     }
 }
 fn initialize() -> i32 {
-    #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
     let _guard = context::Starting::enter();
     let pid = getpid();
     log_output::message(2, b"Starting syscall server..");
@@ -46,10 +38,7 @@ fn initialize() -> i32 {
     };
     let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
     return_if!(lock.0 < 0, -5);
-    let reset = match unsafe { open_server_shm(pid) } {
-        Ok(reset) => reset,
-        Err(rc) => return rc,
-    };
+    let reset = or_return!(unsafe { open_server_shm(pid) });
     atexit(detach);
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, -5);
@@ -64,7 +53,6 @@ fn initialize() -> i32 {
         if reset {
             bpftime_epoch(true);
         }
-        #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
         context::configure();
     }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
@@ -98,22 +86,12 @@ pub(super) fn bpftime_start_up() -> i32 {
     result
 }
 
-pub(super) fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
-    loop {
-        let n = fd.read(buf);
-        return_if!(n != -4, usize::try_from(n).ok());
-    }
-}
 fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
-    read_all(&sys::open_cstr(path, 0, 0)?, buf)
-}
-pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
+    let fd = open_cstr(path, 0, 0)?;
     let mut len = 0;
     while len < buf.len() {
-        let n = read(fd, &mut buf[len..]).ok_or(-5i64)?;
-        if n == 0 {
-            break;
-        }
+        let n = fd.read(&mut buf[len..]).ok_or(-5i64)?;
+        return_if!(n == 0, Ok(len));
         len += n;
     }
     Ok(len)
@@ -124,13 +102,8 @@ fn number(bytes: &[u8]) -> Option<u32> {
     let digits = bytes.split(|b| !b.is_ascii_digit()).next()?;
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
-pub(super) fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
-    let start = 9 - n.checked_ilog10().unwrap_or(0) as usize;
-    for b in buf[start..].iter_mut().rev() {
-        *b = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[start..]
+pub(super) fn decimal(n: u32, digits: &mut NumBuffer<u32>) -> &[u8] {
+    n.format_into(digits).as_bytes()
 }
 fn read_number(path: &CStr, prefix: &[u8]) -> Result<u32, i64> {
     let mut buf = [0; 32];
@@ -181,10 +154,8 @@ const BASE: u32 = 0x40000000;
 const fn syscall_entry(nr: u32) -> u32 {
     BASE + 2 * (nr + 1)
 }
-#[cfg(any(test, feature = "context"))]
 pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
 
-#[cfg(any(test, feature = "context"))]
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
     // hosts with and without a readable tracing filesystem.
@@ -224,10 +195,9 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
 }
 pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
-    return_if!(
-        event_list(p),
-        matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0)
-    );
+    if event_list(p) {
+        return matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0);
+    }
     if let Some(relative) = trace(p) {
         let event = relative.strip_prefix(b"events/")?.strip_suffix(b"/id")?;
         return_if!(read_number(path, b"").is_ok_and(|n| n != 0), None);
@@ -238,38 +208,34 @@ pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
                 .fold(2166136261u32, |h, &b| (h ^ b as u32).wrapping_mul(16777619));
             1024 + h % 100000000
         });
-        return join(out, &[decimal(id, &mut [0; 10]), b"\n"]);
+        return join(out, &[decimal(id, &mut NumBuffer::new()), b"\n"]);
     }
     let entry = PMUS.into_iter().find(|entry| entry.0 == path)?;
     let n = u32::try_from(entry.read()).ok()?;
-    join(out, &[entry.prefix(), decimal(n, &mut [0; 10])])
+    join(out, &[entry.prefix(), decimal(n, &mut NumBuffer::new())])
 }
 
 pub(super) fn writable(flags: i32) -> bool {
     flags & (3 | 0o100 | 0o1000) != 0
 }
 
-pub(super) fn redirect_at(
-    fd: i32,
-    file: Option<&CStr>,
-    writable: bool,
-    result: &mut Path,
-) -> Option<()> {
+pub(super) const PROC_FD: &[u8] = b"/proc/self/fd/";
+pub(super) fn redirect_at(fd: i32, file: Option<&CStr>, write: bool, out: &mut Path) -> Option<()> {
     let path = file?;
     let name = path.to_bytes();
     if name.starts_with(b"/") || fd == AT_FDCWD as i32 {
-        return redirect(path, writable, result);
+        return redirect(path, write, out);
     }
     let fd = u32::try_from(fd).ok()?;
     let mut link = [0; 64];
-    join(&mut link, &[b"/proc/self/fd/", decimal(fd, &mut [0; 10])])?;
-    let mut out = [0; 4096];
-    let n = usize::try_from(io(Io::Link(cstr(&link)?, &mut out))).ok()?;
-    let dir = CStr::from_bytes_with_nul(out.get(..=n)?).ok()?;
+    join(&mut link, &[PROC_FD, decimal(fd, &mut NumBuffer::new())])?;
+    let mut full = [0; 4096];
+    let n = usize::try_from(io(Io::Link(cstr(&link)?, &mut full))).ok()?;
+    let dir = CStr::from_bytes_with_nul(full.get(..=n)?).ok()?;
     return_if!(n == 0 || Stat::path(dir, 0).ok()?.kind() != 0o040000, None);
-    let sep: &[u8] = if out[n - 1] == b'/' { b"" } else { b"/" };
-    join(&mut out[n..], &[sep, name])?;
-    redirect(cstr(&out)?, writable, result)
+    let sep: &[u8] = if full[n - 1] == b'/' { b"" } else { b"/" };
+    join(&mut full[n..], &[sep, name])?;
+    redirect(cstr(&full)?, write, out)
 }
 
 const FALLBACK: &[u8] = b"ffffffff81000000 T _stext
@@ -297,10 +263,7 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
     const FS: u64 = 0xffffffff81200700;
     const TLS: u64 = 0xffffffff81200800;
     for line in data.split_mut(|b| *b == b'\n') {
-        let Some((field, tail)) = line.split_at_mut_checked(16) else {
-            continue;
-        };
-        let Some(tail) = tail.strip_prefix(b" ") else {
+        let Some((field, [b' ', tail @ ..])) = line.split_at_mut_checked(16) else {
             continue;
         };
         let Some(name) = tail.splitn(2, |&b| b == b' ').nth(1) else {
@@ -346,7 +309,7 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let mut left = 0;
     let mut any = false;
     while left < buf.len() {
-        let Some(n) = read(&src, buf.get_mut(left..)?) else {
+        let Some(n) = src.read(buf.get_mut(left..)?) else {
             return_if!(io(Io::Truncate(dst.0)) != 0, None);
             return_if!(io(Io::Rewind(dst.0)) != 0, None);
             return write(dst, FALLBACK);
@@ -430,13 +393,13 @@ impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
         let n = env(c"TMPDIR", |tmp| {
             let root = tmp.unwrap_or(b"/tmp");
-            let mut digits = [0; 10];
+            let mut digits = NumBuffer::new();
             let id = decimal(pid as u32, &mut digits);
             join(&mut self.path, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
         })?;
         let mut rand = 0u32;
         return_if!(io(Io::Random(&mut rand)) != 4, None);
-        self.len = append(&mut self.path, n, decimal(rand, &mut [0; 10]))?;
+        self.len = append(&mut self.path, n, decimal(rand, &mut NumBuffer::new()))?;
         let path = cstr(&self.path)?;
         return_if!(io(Io::Mkdir(path, 0o700)) != 0, None);
         if self.pid == 0 {
