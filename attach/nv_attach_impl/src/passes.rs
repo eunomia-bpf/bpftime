@@ -1,38 +1,40 @@
 #![allow(unsafe_code)]
 //! Pass discovery, transformation and compilation. Each pass lives in its
 //! own link namespace. Keep the library alive as long as any entry uses it.
-use crate::{
-    log,
-    protocol::{self, Config},
-    ptx, Str,
-};
+use crate::{log, protocol, ptx, Addr, OnDrop, Str};
 use bpftime_runtime::return_if;
+use protocol::Config;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::{c_char, c_void, CStr, CString},
-    ptr::{self, NonNull},
+    ffi::{c_char, CStr, CString},
+    ptr,
     sync::{Arc, Mutex},
 };
 extern "C" {
     fn dlmopen(namespace: isize, path: Str, flags: i32) -> usize;
-    pub fn dlopen(path: Str, flags: i32) -> usize;
+    fn dlopen(path: Str, flags: i32) -> usize;
     fn dlsym(handle: usize, name: Str) -> usize;
     fn dlclose(handle: usize) -> i32;
-    pub fn free(p: *mut c_void);
+    pub fn free(p: Addr);
     fn ptx_regex(pattern: Str, point: Str) -> bool;
     fn ptx_free(s: *mut c_char);
     fn ptx_compile(words: *const u64, n: usize, sm: Str, name: Str, guard: bool) -> *mut c_char;
 }
 pub struct Library(pub(super) usize);
+impl Library {
+    pub fn open(path: &CStr, flags: i32) -> Option<Self> {
+        let h = unsafe { dlopen(path.as_ptr(), flags) };
+        (h != 0).then(|| Self(h))
+    }
+}
 release_handle!(Library, dlclose);
 // The symbol table and its owner are created together. Missing required
 // exports close the library before returning from the loader.
 macro_rules! load_library {
     ($path:expr, $flags:expr, $api:ident { $($field:ident: $name:literal $($required:ident)?),+ $(,)? }) => {{
-        let path: &std::ffi::CStr = $path;
+        let library = $crate::passes::Library::open($path, $flags)?;
+        let h = library.0;
         unsafe {
-            let h = $crate::passes::dlopen(path.as_ptr(), $flags);
-            let library = (h != 0).then(|| $crate::passes::Library(h))?;
             Some($api {
                 $($field: load_library!(@resolve h, $name $($required)?),)+
                 _lib: library,
@@ -47,8 +49,10 @@ pub(crate) use load_library;
 // library and keeps it loaded for the lifetime of the returned function.
 pub unsafe fn symbol<T: Copy>(lib: usize, name: &CStr) -> Option<T> {
     const { assert!(size_of::<T>() == size_of::<usize>()) }
-    let p = unsafe { dlsym(lib, name.as_ptr()) };
-    (p != 0).then(|| unsafe { std::mem::transmute_copy(&p) })
+    unsafe {
+        let p = dlsym(lib, name.as_ptr());
+        (p != 0).then(|| std::mem::transmute_copy(&p))
+    }
 }
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
@@ -64,10 +68,10 @@ impl Pass {
         // The pass ABI writes at most the supplied capacity. Resolve both
         // entry points while the library owns this isolated namespace.
         let (lib, process, buf) = unsafe {
-            let handle = dlmopen(-1, path.as_ptr(), 2);
-            let lib = (handle != 0).then(|| Library(handle))?;
-            let print: Print = symbol(handle, c"print_config")?;
-            let process = symbol(handle, c"process_input")?;
+            let h = dlmopen(-1, path.as_ptr(), 2);
+            let lib = (h != 0).then(|| Library(h))?;
+            let print: Print = symbol(h, c"print_config")?;
+            let process = symbol(h, c"process_input")?;
             let mut buf = vec![0; 10 << 20];
             print(buf.len() as i32, buf.as_mut_ptr());
             (lib, process, buf)
@@ -80,7 +84,7 @@ impl Pass {
             process,
         })
     }
-    pub fn discover() -> Vec<Self> {
+    fn discover() -> Vec<Self> {
         ptx::setting("BPFTIME_PTXPASS_LIBRARIES")
             .as_deref()
             .unwrap_or(option_env!("NV_PASSES").unwrap_or(""))
@@ -95,7 +99,7 @@ impl Pass {
             })
             .collect()
     }
-    pub fn matches(&self, ty: i32, kernel: &str) -> bool {
+    fn matches(&self, ty: i32, kernel: &str) -> bool {
         let prefix = match ty {
             8 => "kprobe/",
             9 => "kretprobe/",
@@ -158,8 +162,9 @@ impl Compiler {
         unsafe {
             let h = (self.create)();
             return_if!(h == 0, None);
+            let _compiler = OnDrop(|| (self.destroy)(h));
             let (mut p, mut n) = (ptr::null(), 0);
-            let result = if (self.compile)(h, ptx.as_ptr(), args.as_ptr(), count) == 0
+            if (self.compile)(h, ptx.as_ptr(), args.as_ptr(), count) == 0
                 && (self.program)(h, &mut p, &mut n) == 0
                 && n != 0
                 && !p.is_null()
@@ -171,9 +176,7 @@ impl Compiler {
                     log(4, &CStr::from_ptr(error).to_string_lossy());
                 }
                 None
-            };
-            (self.destroy)(h);
-            result
+            }
         }
     }
 }
@@ -197,20 +200,12 @@ pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     // Only the LLVM compiler returns owned text across this boundary.
     // Release it with the matching allocator even on invalid UTF-8.
     let body = unsafe {
-        let p = NonNull::new(ptx_compile(
-            words.as_ptr(),
-            words.len(),
-            name.as_ptr(),
-            entry,
-            false,
-        ))?;
-        let text = CStr::from_ptr(p.as_ptr())
-            .to_str()
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(".visible .entry bpf_main {s}"));
-        ptx_free(p.as_ptr());
-        text?
+        let raw = ptx_compile(words.as_ptr(), words.len(), name.as_ptr(), entry, false);
+        return_if!(raw.is_null(), None);
+        let _text = OnDrop(|| ptx_free(raw));
+        let text = CStr::from_ptr(raw).to_str().ok()?;
+        return_if!(text.is_empty(), None);
+        format!(".visible .entry bpf_main {text}")
     };
     let text = ptx::trampoline(&body);
     let code = ptx::rewrite(text.into_bytes(), sm.as_bytes());
@@ -227,7 +222,7 @@ pub struct Cache {
     compiled: Mutex<HashMap<Vec<u8>, Binary>>,
 }
 pub struct Pipeline {
-    pub passes: Vec<Pass>,
+    passes: Vec<Pass>,
     pub compiler: Compiler,
     pub probes: Probes,
     pub cache: Cache,
@@ -240,6 +235,9 @@ impl Pipeline {
             probes: Probes::new(),
             cache: Cache::default(),
         }
+    }
+    pub fn select(&self, ty: i32, kernel: &str) -> Option<usize> {
+        self.passes.iter().position(|p| p.matches(ty, kernel))
     }
     pub fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
         let mut changed = HashSet::new();

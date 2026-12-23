@@ -9,13 +9,14 @@ use crate::{
     maps::{self, Info},
     passes::{self, Compiler, Pipeline, Probes},
     ptx::{self, Sources},
-    Addr, Str,
+    Addr, OnDrop, Str,
 };
 use bpftime_runtime::{
     bpftime_attach_ctx_create, bpftime_attach_ctx_init_from_handlers, bpftime_ctx_destroy, Ops, Run,
 };
 use bpftime_runtime::{return_if, some_or_return};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ffi::{CStr, CString},
     mem::size_of_val,
@@ -27,14 +28,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn cuModuleLoadData(module: &mut usize, image: *const u8) -> i32;
     #[cfg(any(not(test), native))]
     fn cuModuleUnload(module: usize) -> i32;
     fn cuModuleGetGlobal_v2(ptr: &mut u64, len: &mut usize, module: usize, name: Str) -> i32;
     fn cuModuleGetFunction(out: &mut usize, module: usize, name: Str) -> i32;
-    fn cuCtxSynchronize() -> i32;
-    fn cuEventCreate(event: &mut usize, flags: u32) -> i32;
+    safe fn cuCtxSynchronize() -> i32;
+    safe fn cuEventCreate(event: &mut usize, flags: u32) -> i32;
     fn cuEventRecord(event: usize, stream: usize) -> i32;
     fn cuEventQuery(event: usize) -> i32;
     #[cfg(any(not(test), native))]
@@ -143,28 +144,18 @@ core::arch::global_asm!(
     "nv_entered: .zero 1",
     ".popsection"
 );
-struct Guard(&'static std::cell::Cell<u8>);
-impl Guard {
-    fn enter() -> Option<Self> {
-        unsafe {
-            // This thread's static TLS byte is shared only through Cell.
-            let slot = &*tls!("nv_entered", std::cell::Cell<u8>);
-            (slot.replace(1) == 0).then(|| Self(slot))
-        }
-    }
-}
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.0.set(0)
-    }
+fn enter() -> Option<impl Drop> {
+    // This thread's static TLS byte is shared only through Cell.
+    let slot = unsafe { &*tls!("nv_entered", Cell<u8>) };
+    (slot.replace(1) == 0).then(|| OnDrop(move || slot.set(0)))
 }
 type Backend = RwLock<Option<Runtime>>;
 static ACTIVE: Mutex<Weak<Backend>> = Mutex::new(Weak::new());
 static HAS_PROBES: AtomicBool = AtomicBool::new(false);
 
-fn active() -> Option<(Guard, Arc<Backend>)> {
+fn active() -> Option<(impl Drop, Arc<Backend>)> {
     return_if!(!HAS_PROBES.load(Ordering::Acquire), None);
-    let guard = Guard::enter()?;
+    let guard = enter()?;
     let owner = ACTIVE.lock().ok()?.upgrade()?;
     Some((guard, owner))
 }
@@ -212,15 +203,12 @@ fn missing<'a>(
 }
 impl Runtime {
     pub unsafe fn launched(&self, stream: usize, rc: i32) -> i32 {
-        if rc == 0 {
-            if let Some(event) = output(|p| unsafe { cuEventCreate(p, 2) })
-                .filter(|&e| e != 0)
-                .map(Event)
-            {
-                if (unsafe { cuEventRecord(event.0, stream) }) == 0 {
-                    self.session.events.lock().unwrap().insert(stream, event);
-                }
-            }
+        return_if!(rc != 0, rc);
+        let handle = some_or_return!(output(|p| cuEventCreate(p, 2)), rc);
+        return_if!(handle == 0, rc);
+        let event = Event(handle);
+        if unsafe { cuEventRecord(handle, stream) } == 0 {
+            self.session.events.lock().unwrap().insert(stream, event);
         }
         rc
     }
@@ -310,16 +298,13 @@ impl Runtime {
             loaded &= self.ingest(sources, Origin::Existing).is_some();
         }
         self.session.loaded = loaded;
-        if ingested {
-            for (program, kernel) in missing(&self.pipeline.probes, &self.session.changed) {
-                log(
-                    3,
-                    &format!(
-                        "No PTX pass instrumented kernel {kernel} (program {}) in loaded CUDA modules",
-                        program.to_string_lossy()
-                    ),
-                );
-            }
+        return_if!(!ingested);
+        for (program, kernel) in missing(&self.pipeline.probes, &self.session.changed) {
+            let name = program.to_string_lossy();
+            let message = format!(
+                "No PTX pass instrumented kernel {kernel} (program {name}) in loaded CUDA modules"
+            );
+            log(3, &message);
         }
     }
     pub fn begin_registration(&mut self, handle: usize, sources: Sources) {
@@ -334,10 +319,8 @@ impl Runtime {
             let _ = self.ingest(sources, Origin::Fatbin(handle));
         }
         let s = &mut self.session;
-        let Some(ids) = s.registrations.get(&handle) else {
-            return;
-        };
-        let mut modules = ids.iter().map(|&id| &s.modules[id]);
+        let ids = s.registrations.get(&handle).into_iter().flatten();
+        let mut modules = ids.map(|&id| &s.modules[id]);
         if variable {
             if let Some(info) = modules.find_map(|m| m.global(name)) {
                 s.globals.insert(addr, info);
@@ -384,10 +367,11 @@ impl Runtime {
             (0, k) => (self.hooks.kernel_name?, k),
             (f, _) => (self.hooks.function_name?, f),
         };
-        let name = output(|p| unsafe { get(p, arg) }).filter(|p| !p.is_null())?;
-        s.functions
-            .get(unsafe { CStr::from_ptr(name) }.to_bytes())
-            .copied()
+        // CUDA lends the queried name for the lifetime of the function.
+        unsafe {
+            let name = output(|p| get(p, arg)).filter(|p| !p.is_null())?;
+            s.functions.get(CStr::from_ptr(name).to_bytes()).copied()
+        }
     }
     pub fn retry_bootstrap() {
         if read(|r| Some(!r.session.loaded)) == Some(true) {
@@ -405,10 +389,9 @@ impl Runtime {
         // __cxa_demangle returns a malloc-owned string.
         find(&name).or_else(|| unsafe {
             let raw = __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut());
-            let raw = std::ptr::NonNull::new(raw)?;
-            let result = find(CStr::from_ptr(raw.as_ptr()));
-            passes::free(raw.as_ptr().cast());
-            result
+            return_if!(raw.is_null(), None);
+            let _name = OnDrop(|| passes::free(raw.cast()));
+            find(CStr::from_ptr(raw))
         })
     }
 }
@@ -421,11 +404,8 @@ unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
     let Ok(input) = unsafe { CStr::from_ptr(arg) }.to_str() else {
         return -22;
     };
-    let names: Vec<_> = input
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let names = input.split(',').filter(|s| !s.is_empty());
+    let names: Vec<_> = names.map(str::to_owned).collect();
     // Ops transfers one pointer-sized owner to the event's free callback.
     unsafe { *out = Box::into_raw(Box::new(names)).cast() };
     0
@@ -436,7 +416,7 @@ unsafe extern "C" fn free_event(event: Addr) {
     }
 }
 unsafe extern "C" fn detach(obj: Addr, id: i32) -> i32 {
-    let _guard = some_or_return!(Guard::enter(), -16);
+    let _guard = some_or_return!(enter(), -16);
     let mut backend = unsafe { (*obj.cast::<Backend>()).write() }.unwrap();
     let r = some_or_return!(backend.as_mut(), -19);
     return_if!(r.pipeline.probes.remove(&id).is_none(), -2);
@@ -473,7 +453,7 @@ pub fn owns(obj: Addr) -> bool {
 }
 // The runtime owns this state through detach and releases it on context reset.
 pub unsafe fn attach(
-    state: &std::cell::Cell<Addr>,
+    state: &Cell<Addr>,
     event: Addr,
     obj: Addr,
     p: &bpftime_runtime::ProgState,
@@ -485,44 +465,36 @@ pub unsafe fn attach(
     }
     let ctx = unsafe { &*state.get().cast::<Context>() };
     let (code, n, program) = (p.data, p.count, p.name);
-    if !owns(obj) || code.is_null() || program.is_null() || n == 0 || n > isize::MAX as usize / 8 {
-        return -22;
-    }
+    return_if!(!owns(obj) || code.is_null() || program.is_null(), -22);
+    return_if!(n == 0 || n > isize::MAX as usize / 8, -22);
     let kernels = some_or_return!(unsafe { event.cast::<Vec<String>>().as_ref() }, -22);
-    let _guard = some_or_return!(Guard::enter(), -16);
+    let _guard = some_or_return!(enter(), -16);
     let owner = unsafe { &*obj.cast::<Backend>() };
-    let backend = owner.read().unwrap();
-    let r = some_or_return!(backend.as_ref(), -19);
-    let kernel = kernels.first().map_or("", String::as_str);
-    let pass = some_or_return!(
-        r.pipeline.passes.iter().position(|p| p.matches(ty, kernel)),
-        -1
-    );
-    drop(backend);
+    let pass = {
+        let backend = owner.read().unwrap();
+        let r = some_or_return!(backend.as_ref(), -19);
+        let kernel = kernels.first().map_or("", String::as_str);
+        some_or_return!(r.pipeline.select(ty, kernel), -1)
+    };
     let maps = unsafe { maps::descriptors() };
     let images = Images::scan();
     let mut backend = owner.write().unwrap();
     let r = some_or_return!(backend.as_mut(), -19);
-    let words = unsafe { std::slice::from_raw_parts(code.cast::<[u8; 8]>(), n) }
-        .iter()
-        .copied()
-        .map(u64::from_ne_bytes)
-        .collect();
+    // The live program supplies n possibly unaligned instructions and a C name.
+    let code = unsafe { std::slice::from_raw_parts(code.cast::<[u8; 8]>(), n) };
+    let words = code.iter().copied().map(u64::from_ne_bytes).collect();
     let id = r.next_id;
     r.next_id += 1;
     if r.session.loaded {
         r.drain();
     }
-    r.session.add_probe(
-        &mut r.pipeline.probes,
-        id,
-        passes::Probe {
-            program: unsafe { CStr::from_ptr(program) }.to_owned(),
-            kernels: kernels.clone(),
-            words,
-            pass,
-        },
-    );
+    let probe = passes::Probe {
+        program: unsafe { CStr::from_ptr(program) }.to_owned(),
+        kernels: kernels.clone(),
+        words,
+        pass,
+    };
+    r.session.add_probe(&mut r.pipeline.probes, id, probe);
     publish_probes(obj, true);
     r.maps = maps;
     r.mailbox = ctx.device;
@@ -533,9 +505,7 @@ pub unsafe fn attach(
 /// # Safety
 /// Pass a live attach context that owns the registered backend until teardown.
 pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
-    if !crate::register() {
-        return null_mut();
-    }
+    return_if!(!crate::register(), null_mut());
     let ready = Compiler::load().and_then(|compiler| {
         Some(Runtime {
             hooks: Hooks::install()?,
@@ -563,10 +533,8 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
         stack: None,
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
-    return_if!(
-        unsafe { ops.register(ctx, crate::HOOKS.types, obj) } != 0,
-        null_mut()
-    );
+    let rc = unsafe { ops.register(ctx, crate::HOOKS.types, obj) };
+    return_if!(rc != 0, null_mut());
     let mut current = ACTIVE.lock().unwrap();
     HAS_PROBES.store(false, Ordering::Release);
     *current = Arc::downgrade(&runtime);
@@ -587,18 +555,16 @@ impl AttachContext {
 pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
     return_if!(name.is_null(), 1);
     let ctx = some_or_return!(AttachContext::new(), 1);
-    if unsafe { bpftime_cuda_factory(ctx.0) }.is_null()
-        || (unsafe { bpftime_attach_ctx_init_from_handlers(ctx.0, null_mut()) }) != 0
-    {
-        return 1;
+    // The context owns both the registered backend and its handlers.
+    unsafe {
+        return_if!(bpftime_cuda_factory(ctx.0).is_null(), 1);
+        let rc = bpftime_attach_ctx_init_from_handlers(ctx.0, null_mut());
+        return_if!(rc != 0, 1);
     }
     let name = unsafe { CStr::from_ptr(name) };
     let ran = read(|r| {
-        let probe = r
-            .pipeline
-            .probes
-            .values()
-            .find(|p| p.program.as_c_str() == name)?;
+        let probes = &r.pipeline.probes;
+        let probe = probes.values().find(|p| p.program.as_c_str() == name)?;
         (dims[0] > 0).then_some(())?;
         let [n, gx, gy, gz, bx, by, bz] = dims.map(|i| i as u32);
         let arch = ptx::arch();
@@ -610,7 +576,7 @@ pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
         (0..n)
             .all(|_| {
                 (unsafe { cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) }) == 0
-                    && (unsafe { cuCtxSynchronize() }) == 0
+                    && cuCtxSynchronize() == 0
             })
             .then_some(())
     });

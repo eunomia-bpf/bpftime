@@ -9,6 +9,13 @@ macro_rules! release_handle {
         }
     };
 }
+// Keep paired releases local to acquisitions, including early returns.
+struct OnDrop<F: FnMut()>(F);
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
 mod device;
 mod elf;
 mod gdr;
@@ -66,13 +73,8 @@ static HOOKS: DeviceHooks = DeviceHooks {
     release: mailbox::release,
 };
 
-use std::{
-    ffi::{c_char, OsStr},
-    os::unix::ffi::OsStrExt,
-    path::PathBuf,
-};
-type Str = *const c_char;
-type Addr = *mut std::ffi::c_void;
+use bpftime_attach_common::{Addr, Str};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
 #[allow(unsafe_code)]
 fn log(level: i32, s: &str) {
