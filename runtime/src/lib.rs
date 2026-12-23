@@ -89,6 +89,8 @@ mod config;
 mod ffi;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod handler;
+#[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
+mod helper;
 mod logger;
 mod map;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
@@ -100,20 +102,19 @@ pub use attach::owner::*;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
 pub use handler::{ring::*, storage::*, table::*};
+#[cfg(target_os = "linux")]
+pub use helper::iter::{Seq, CAP};
+pub use helper::{
+    adapters::*,
+    ufunc::{register as register_ufunc, resolve as resolve_ufunc, Ufunc},
+};
 pub use logger::{LogRecord, LogRing};
 pub use map::dispatch::{
     is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
 };
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
 pub use map::MapAttr;
-#[cfg(target_os = "linux")]
-pub use prog::iter::*;
-pub use prog::tail::drop_targets;
-pub use prog::{
-    adapters::*,
-    ufunc::{register as register_ufunc, resolve as resolve_ufunc, Ufunc},
-    vm::*,
-};
+pub use prog::{tail::drop_targets, vm::*};
 pub use shm::{
     async_ring::*,
     segment::{created as bpftime_created, state_mapping},

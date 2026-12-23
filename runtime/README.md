@@ -39,10 +39,10 @@ separately for allocation and abort paths.
 ## Unidirectional module architecture
 
 Read left to right from foundation to consumer. Imports point back toward
-the foundation. The two middle consumers share the map layer.
+the foundation.
 
 ```text
-sys/ -> shm/ -> map/ -> {handler/, prog/} -> attach/ -> ffi.rs
+sys/ -> shm/ -> map/ -> {handler/, helper/} -> prog/ -> attach/ -> ffi.rs
 ```
 
 | Under `src/` | Responsibility |
@@ -51,7 +51,8 @@ sys/ -> shm/ -> map/ -> {handler/, prog/} -> attach/ -> ffi.rs
 | [shm/](src/shm/) | Session lifetime, segment layout, allocation, slot publication, ring geometry and lock policy |
 | [map/](src/map/) | Validate map attributes, choose storage, implement each family's operations |
 | [handler/](src/handler/) | Resolve descriptors to live objects, manage their backing storage and route operations |
-| [prog/](src/prog/) | Audit instructions and map references, implement helper algorithms and coordinate execution and tail calls |
+| [helper/](src/helper/) | Implement BPF helpers, VM register adapters, sequence output and the ufunc registry |
+| [prog/](src/prog/) | Audit instructions and map references, load programs and coordinate execution and tail calls |
 | [attach.rs](src/attach.rs) and [attach/](src/attach/) | Publish backend registrations, manage local context ownership and connect events to programs |
 | [ffi.rs](src/ffi.rs) | Validate foreign inputs, translate results and expose the minimal public C ABI |
 
@@ -181,7 +182,7 @@ external CO-RE offsets can exceed the 96-byte task. With built-in BTF on
 Linux x86-64 and AArch64, they return the calling slot’s `TaskStruct`.
 Direct loads and helper 113 see the same thread or replay
 sample, including the thread pointer. The stack points to a shared read-only
-64 KiB `ZERO_STACK`. [Instruction windows](src/prog/helpers.rs) encode the
+64 KiB `ZERO_STACK`. [Instruction windows](src/helper/mod.rs) encode the
 fixed thread-pointer offsets. Task iterators fill the same layout from procfs.
 
 ### Asynchronous logging
@@ -218,7 +219,7 @@ empty (silent) unless set at build time. Abrupt exit can lose pending records.
 
 ### Probe memory safety
 
-[prog/adapters.rs](src/prog/adapters.rs) selects synthetic, local, captured stack or remote sample
+[helper/adapters.rs](src/helper/adapters.rs) selects synthetic, local, captured stack or remote sample
 memory. For checked Linux transfers, [sys/helpers.rs](src/sys/helpers.rs)
 uses raw `process_vm_readv` / `process_vm_writev`. A short transfer of the
 requested bytes or a bad address returns `-EFAULT` without changing host
@@ -226,7 +227,7 @@ signal handling. `probe_write_user` rejects sample replay and invalidates
 the local read window before a write. Writes overlapping `THREADS` or
 `PROCESS` return `-EFAULT` even with unchecked benchmark copies.
 
-[prog/helpers.rs](src/prog/helpers.rs) limits read-ahead to the current
+[helper/mod.rs](src/helper/mod.rs) limits read-ahead to the current
 outer callback generation, including nested tail calls. The window defaults
 to 512 bytes (also the maximum), with 64 bytes of lookbehind. Set
 `BPFTIME_PROBE_READ_WINDOW_BYTES` to zero for exact reads. Speculation

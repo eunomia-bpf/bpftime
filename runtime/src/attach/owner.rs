@@ -2,13 +2,12 @@
 #![allow(unsafe_code)]
 //! Backend objects and private data remain live through the last detach.
 use super::AttachRegistry;
-use crate::prog::helpers::algorithms::EFAULT;
 use crate::{
     handler::storage,
     map::{Data, Key},
     prog::instruction_bytes,
     shm::segment,
-    sys::{self, platform, EINVAL},
+    sys::{self, platform, EFAULT, EINVAL},
     *,
 };
 use core::{
