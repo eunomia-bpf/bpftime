@@ -102,36 +102,6 @@ fn revision(fd: i32) -> u64 {
     FDS.get(fd as usize).map_or(0, |s| s.changes.load(Acquire))
 }
 
-// None means the copy is uncertain, Some(None) means no link to publish.
-fn resolve(
-    fd: i32,
-    rev: u64,
-    had_link: bool,
-    same_file: impl Fn() -> Option<bool>,
-) -> Option<Option<(Lease, i32)>> {
-    // Retry only the snapshot. A writer interrupted by this call may
-    // never finish until we return, and dup2/dup3 cannot be replayed.
-    let mut snapshot = rev;
-    for _ in 0..16 {
-        if snapshot.is_multiple_of(REVISION) {
-            let candidate = pin(fd);
-            let plain = !had_link && candidate.is_none();
-            if !plain && !same_file()? {
-                // The writer's source may have changed before our snapshot.
-                // A mismatch cannot establish that the old link was copied.
-                return None;
-            }
-            if revision(fd) == snapshot {
-                // Without a comparison, a later plain fd cannot identify the copy.
-                return (!plain || snapshot == rev).then_some(candidate);
-            }
-        }
-        core::hint::spin_loop();
-        snapshot = revision(fd);
-    }
-    None
-}
-
 // Only dup and F_DUPFD allocate a private descriptor we can safely discard.
 // A racing replacement can change the source between pinning and copying.
 // Bound retries so an interrupted writer can never block its signal handler.
@@ -159,13 +129,24 @@ pub fn duplicate(
         // The kernel can install a replacement before dup3 returns (e.g.
         // while closing a lingering socket). Resolve the copy directly.
         if let Some((incoming, rev)) = incoming {
-            let Some(resolved) =
-                resolve(incoming, rev, owner.is_some(), || same_file(incoming, to))
-            else {
+            // Either side of a plain-to-plain replacement is a host copy.
+            let candidate = pin(incoming);
+            if owner.is_none()
+                && candidate.is_none()
+                && rev % REVISION == 0
+                && revision(incoming) == rev
+            {
+                return to;
+            }
+            // Only a confirmed mismatch means the copy preceded the writer.
+            let matched = same_file(incoming, to);
+            if matched == Some(true) {
+                owner = candidate;
+            }
+            if rev % REVISION != 0 || matched.is_none() || revision(incoming) != rev {
                 close(to);
                 continue;
-            };
-            owner = resolved;
+            }
         }
         if let Some((owner, target)) = owner {
             if to as usize >= MAX {
@@ -207,18 +188,13 @@ pub fn replace(
             } else {
                 Some(true)
             };
-            let rev = revision(fd);
-            let changed = !before.is_multiple_of(REVISION) || rev != before;
-            if matched == Some(false) && !changed {
+            // A pending writer may already have changed the kernel source.
+            // Validate through the comparison, even if the old binding matches.
+            if !before.is_multiple_of(REVISION) || revision(fd) != before || matched.is_none() {
+                pin = None;
+            } else if matched == Some(false) {
                 // Only a stable source proves another replacement won.
                 break;
-            }
-            if matched != Some(true) {
-                pin = None;
-            } else if changed {
-                // The source may have changed several times. Only a fresh
-                // pin confirmed against the actual copy can be published.
-                pin = resolve(fd, rev, false, &same_file).flatten();
             }
             let new = pin
                 .as_ref()
