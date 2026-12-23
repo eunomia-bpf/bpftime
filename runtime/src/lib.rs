@@ -95,8 +95,7 @@ macro_rules! fixture {
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod attach;
 pub mod btf;
-#[path = "../../attach/common/tls.rs"]
-mod tls;
+use bpftime_attach_common::tls;
 pub use btf::TaskStruct;
 mod config;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]

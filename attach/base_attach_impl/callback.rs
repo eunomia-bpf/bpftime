@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
-include!("tls.rs");
 
-#[allow(unused_imports)]
-use bpftime_runtime::{bpftime_callback_state, Callbacks, Override};
+use bpftime_runtime::{bpftime_callback_state, Callbacks};
 extern "C" {
     pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
 }

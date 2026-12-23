@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bpftime_host"
+version = "0.1.0"
+
+[[package]]
 name = "llvmbpf-compiler"
 version = "0.1.0"
 dependencies = [
@@ -17,5 +21,6 @@ version = "0.1.0"
 name = "ptxpass"
 version = "0.1.0"
 dependencies = [
+ "bpftime_host",
  "llvmbpf-compiler",
 ]

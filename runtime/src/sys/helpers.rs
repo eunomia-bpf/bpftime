@@ -26,12 +26,7 @@ pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
 }
 #[cfg(target_os = "linux")]
 pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
-    // newfstatat: LP64 st_dev and st_ino occupy the first two words.
-    // x86 places nlink before mode, asm-generic places it after.
-    let mut st = [0u64; 18];
-    let stat = if X86 { 262 } else { 79 };
-    let rc = unsafe { at(stat, path, st.as_mut_ptr() as usize, 0) };
-    return_if!(rc != 0, 0);
+    let st = some_or_return!(bpftime_attach_common::linux::stat(-100, path), 0);
     if let Some(d) = dev {
         *d = st[0]
     } else if st[if X86 { 3 } else { 2 }] & 0o170000 != 0o040000 {
@@ -42,7 +37,7 @@ pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
 pub fn tid() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        unsafe { super::raw(if X86 { 186 } else { 178 }, [0; 6]) as u32 }
+        bpftime_attach_common::sys::tid() as u32
     }
     #[cfg(target_os = "macos")]
     {
@@ -120,22 +115,25 @@ mod vdso {
         }
         let base = getauxval(33) as *const u8; // AT_SYSINFO_EHDR
         return_if!(base.is_null());
-        let phoff = base.add(32).cast::<usize>().read();
-        let phnum = base.add(56).cast::<u16>().read();
-        let headers =
-            core::slice::from_raw_parts(base.add(phoff).cast::<[usize; 7]>(), phnum as usize);
+        use bpftime_attach_common::elf;
+        let (phoff, phnum) = elf::program_table(&*base.cast());
+        let headers = core::slice::from_raw_parts(base.add(phoff).cast(), phnum);
         // The PT_LOAD covering the ELF header can already be relocated.
         // Translate virtual addresses relative to it, including symbol values.
-        let load = headers.iter().find(|ph| ph[0] as u32 == 1 && ph[1] == 0);
-        let dynamic = headers.iter().find(|ph| ph[0] as u32 == 2);
+        let load = headers
+            .iter()
+            .map(elf::program)
+            .find(|ph| ph.kind == 1 && ph.offset == 0);
+        let dynamic = headers.iter().map(elf::program).find(|ph| ph.kind == 2);
         let (Some(load), Some(ph)) = (load, dynamic) else {
             return;
         };
         let address = |vaddr: usize| {
-            let offset = vaddr.wrapping_sub(load[2]);
-            (offset < load[4]).then(|| base.add(offset))
+            let offset = vaddr.wrapping_sub(load.vaddr);
+            (offset < load.filesz).then(|| base.add(offset))
         };
-        let dynamic = core::slice::from_raw_parts(base.add(ph[1]).cast::<[usize; 2]>(), ph[4] / 16);
+        let dynamic =
+            core::slice::from_raw_parts(base.add(ph.offset).cast::<[usize; 2]>(), ph.filesz / 16);
         let table = |tag| {
             dynamic
                 .iter()
@@ -173,10 +171,7 @@ pub fn cpu(cpu: Option<&mut u32>, node: Option<&mut u32>) -> bool {
     let addr = vdso::CPU.load(core::sync::atomic::Ordering::Relaxed);
     unsafe {
         if addr == 0 {
-            return super::raw(
-                if X86 { 309 } else { 168 },
-                [cpu as usize, node as usize, 0, 0, 0, 0],
-            ) == 0;
+            return bpftime_attach_common::linux!(309, 168, cpu, node, 0, 0, 0, 0) == 0;
         }
         let f: unsafe extern "C" fn(*mut u32, *mut u32, usize) -> i32 = core::mem::transmute(addr);
         f(cpu, node, 0) == 0
@@ -189,10 +184,7 @@ pub fn clock(id: i32) -> Option<u64> {
     let rc = unsafe {
         let addr = vdso::CLOCK.load(core::sync::atomic::Ordering::Relaxed);
         if addr == 0 {
-            super::raw(
-                if X86 { 228 } else { 113 },
-                [id as usize, &raw mut ts as usize, 0, 0, 0, 0],
-            ) as i32
+            bpftime_attach_common::linux!(228, 113, id, &raw mut ts, 0, 0, 0, 0) as i32
         } else {
             let f: unsafe extern "C" fn(i32, *mut [u64; 2]) -> i32 = core::mem::transmute(addr);
             f(id, &mut ts)

@@ -2,8 +2,12 @@
 #![no_std]
 #[cfg(target_os = "linux")]
 pub use bpftime_attach_common::linux;
-pub use bpftime_attach_common::{callback::*, tls};
+pub use bpftime_attach_common::tls;
+mod callback;
+mod ops;
 use bpftime_runtime::bpftime_callback_state;
+pub use callback::{enter, process_attach_callbacks_suppressed};
+pub use ops::{register_helpers, release, Helper};
 // Native clients can supply the suppression flag declared in attach_callback.h.
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(

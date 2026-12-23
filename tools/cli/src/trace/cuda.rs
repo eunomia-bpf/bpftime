@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-mod cuobjdump;
+use bpftime_host::cuobjdump;
 
 unsafe extern "C" {
     fn mkdtemp(template: *mut c_char) -> *mut c_char;

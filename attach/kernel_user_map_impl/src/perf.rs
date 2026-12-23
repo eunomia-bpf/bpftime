@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+#[cfg(target_os = "linux")]
+use bpftime_attach_common::linux;
+use bpftime_vm::{insn as I, Insn};
 
 extern "C" {
     pub(super) fn bpf_map_create(
@@ -23,7 +26,6 @@ extern "C" {
     fn user_ring_buffer__reserve(rb: Ptr, size: u32) -> *mut u8;
     fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
     fn ioctl(fd: i32, request: usize, ...) -> i32;
-    fn syscall(number: i64, ...) -> i64;
 }
 
 #[repr(C)]
@@ -226,10 +228,7 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
     }
     // perf_event_open: software CPU clock, period 10,000, raw samples,
     // PERF_FLAG_FD_CLOEXEC. Only fields in PERF_ATTR_SIZE_VER0 are used.
-    #[cfg(target_arch = "x86_64")]
-    const PERF_EVENT_OPEN: i64 = 298;
-    #[cfg(not(target_arch = "x86_64"))]
-    const PERF_EVENT_OPEN: i64 = 241;
+    #[cfg(target_os = "linux")]
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
     // The name and attr live through their respective calls. Keep all
     // descriptors owned until both perf ioctls succeed.
@@ -238,8 +237,11 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
         let rb = Fd::new(fd).ok()?;
         let ring_id = rb.info()?.id;
         let perf = Fd::open(id).ok()?;
-        let event =
-            Fd::new(syscall(PERF_EVENT_OPEN, attr.as_ptr(), 0, -1, -1, 8usize) as i32).ok()?;
+        #[cfg(target_os = "linux")]
+        let fd = linux!(298, 241, attr.as_ptr(), 0, -1isize, -1isize, 8, 0);
+        #[cfg(not(target_os = "linux"))]
+        let fd = -38isize; // ENOSYS
+        let event = Fd::new(fd as i32).ok()?;
         let prog = load(rb.0, perf.0)?;
         // PERF_EVENT_IOC_SET_BPF, PERF_EVENT_IOC_ENABLE
         if ioctl(event.0, 0x40042408, prog.0) < 0 || ioctl(event.0, 0x2400, 0) < 0 {
@@ -268,15 +270,11 @@ struct LoadOpts {
     count: u32,
     record_size: u32,
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Insn(u8, u8, i16, i32);
 
 const BODY: usize = 2 + 1 + PAYLOAD as usize / 8;
 const CALLBACK: usize = BODY + 27;
 #[forbid(unsafe_code)]
 fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
-    use Insn as I;
     // Clear the length and payload on the BPF stack before draining
     // one record. The second byte encodes source:destination registers.
     let mut code = [I(0, 0, 0, 0); CALLBACK + 20];

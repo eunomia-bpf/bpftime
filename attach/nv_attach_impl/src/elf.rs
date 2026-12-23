@@ -1,10 +1,8 @@
 //! Read section tables on demand. Debug sections and embedded device images
 //! can dwarf the host symbol table, so never read the entire executable.
-#[path = "../../common/src/elf.rs"]
-#[allow(dead_code)]
-mod host;
+use bpftime_attach_common::elf as host;
 use host::word;
-use std::ffi::{c_char, CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -81,28 +79,6 @@ pub fn fatbin(bytes: &[u8]) -> &[u8] {
     &bytes[..fatbin_size(bytes)]
 }
 
-#[repr(C)]
-struct Module {
-    base: usize,
-    path: *const c_char,
-    headers: *const host::Phdr,
-    count: u16,
-}
-#[repr(C)]
-#[derive(Default)]
-struct DlInfo {
-    file: *const c_char,
-    base: usize,
-    name: *const c_char,
-    addr: usize,
-}
-extern "C" {
-    fn dl_iterate_phdr(
-        cb: unsafe extern "C" fn(&Module, usize, *mut ()) -> i32,
-        data: *mut (),
-    ) -> i32;
-    fn dladdr(addr: usize, info: &mut DlInfo) -> i32;
-}
 #[derive(Default)]
 pub struct Images {
     pub bins: Vec<Vec<u8>>,
@@ -111,17 +87,18 @@ pub struct Images {
 impl Images {
     pub fn scan() -> Self {
         let mut images = Self::default();
-        unsafe { dl_iterate_phdr(collect, (&raw mut images).cast()) };
+        unsafe { host::dl_iterate_phdr(collect, (&raw mut images).cast()) };
         images.symbols.sort_unstable_by_key(|s| s.start);
         images
     }
     // Copy loader-owned storage before taking the runtime lock.
     pub fn dynamic_symbol(addr: usize) -> Option<CString> {
-        let mut info = DlInfo::default();
+        let addr = addr as crate::Addr;
+        let mut info = host::DlInfo::default();
         // dladdr fills info and owns the returned NUL-terminated name.
         let name = unsafe {
-            (addr != 0
-                && dladdr(addr, &mut info) != 0
+            (!addr.is_null()
+                && host::dladdr(addr, &mut info) != 0
                 && info.addr == addr
                 && !info.name.is_null())
             .then_some(())?;
@@ -148,18 +125,18 @@ impl Images {
 }
 // Copy the live images before the loader releases their mappings. Never run
 // transformation passes or call the driver under the loader lock.
-unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
+unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     let images = &mut *data.cast::<Images>();
-    let path = if m.path.is_null() || *m.path == 0 {
+    let path = if m.name.is_null() || *m.name == 0 {
         c"/proc/self/exe"
     } else {
-        CStr::from_ptr(m.path)
+        CStr::from_ptr(m.name)
     };
     let path = OsStr::from_bytes(path.to_bytes());
     let Some(mut elf) = File::open(path).ok().and_then(open) else {
         return 0;
     };
-    elf.symbols(|s| images.symbols.extend(symbol(m.base, s)));
+    elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
     if m.count == 0 {
         return 0;
     }
@@ -173,7 +150,7 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
             .map(host::program)
             .filter(|h| h.kind == 1 && h.flags & 4 != 0)
             .find_map(|h| {
-                let start = m.base.checked_add(h.vaddr)?;
+                let start = m.bias.checked_add(h.vaddr)?;
                 h.filesz
                     .checked_sub(addr.checked_sub(start)?)
                     .filter(|&n| n > 0)
@@ -194,7 +171,7 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
         if offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment") {
             return;
         }
-        let Some(addr) = m.base.checked_add(offset) else {
+        let Some(addr) = m.bias.checked_add(offset) else {
             return;
         };
         let Some(bytes) = mapped(addr, len).filter(|b| b.len() == len) else {

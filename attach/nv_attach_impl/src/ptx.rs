@@ -90,8 +90,7 @@ pub fn setting(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-#[path = "../../../tools/cli/src/trace/cuda/cuobjdump.rs"]
-mod cuobjdump;
+use bpftime_host::cuobjdump;
 fn sources(dir: &Path) -> Sources {
     cuobjdump::files(dir)
         .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))

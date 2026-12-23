@@ -11,4 +11,6 @@ crate-type = ["staticlib", "rlib"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(native)'] }
 
 [dependencies]
+bpftime_host = { path = "../common/host" }
+bpftime_attach_common = { path = "../common" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }

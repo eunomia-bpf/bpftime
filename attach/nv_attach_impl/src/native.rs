@@ -5,6 +5,7 @@ use crate::{
     maps,
     passes::{self, Compiler},
 };
+use bpftime_attach_common::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
     bpftime_initialize_global_shm, bpftime_map_lookup_elem_with_origin, bpftime_map_storage,
@@ -74,8 +75,8 @@ fn compiler_recovers_from_invalid_input() {
             assert_eq!(rc == 0, ok);
             assert_eq!(CStr::from_ptr((api.error)(h)).is_empty(), ok);
             if ok {
-                assert!(n >= 4);
-                assert_eq!(std::slice::from_raw_parts(p, 4), b"\x7fELF")
+                assert!(n >= MAGIC.len());
+                assert_eq!(std::slice::from_raw_parts(p, MAGIC.len()), MAGIC)
             } else {
                 assert_eq!(n, 0)
             }

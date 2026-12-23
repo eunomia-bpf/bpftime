@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-#[path = "headers.rs"]
-pub(super) mod headers;
+#[cfg(target_os = "linux")]
+pub use super::proc_maps::*;
 use core::ffi::CStr;
-use headers::{header, number};
 
 pub struct Vma {
     pub lo: u64,
@@ -14,11 +13,19 @@ pub struct Vma {
 }
 
 impl Vma {
+    pub fn prot(&self) -> i32 {
+        i32::from(self.perms[0] == b'r')
+            | (i32::from(self.perms[1] == b'w') << 1)
+            | (i32::from(self.perms[2] == b'x') << 2)
+    }
+
     pub fn has(&self, addr: usize, size: usize) -> bool {
         let addr = addr as u64;
         (self.lo..self.hi).contains(&addr) && size as u64 <= self.hi - addr
     }
 }
+
+pub use super::headers::{header, headers, number, range};
 
 /// Return the mapping and its raw pathname (possibly empty).
 pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
@@ -39,11 +46,20 @@ pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
     Some((v, tail.get(pos..)?))
 }
 
-pub(super) fn decode(path: &mut [u8]) -> Option<&CStr> {
+/// Find the mapping containing an address in a maps snapshot.
+pub fn find(data: &[u8], addr: usize) -> Option<(Vma, &[u8])> {
+    data.split(|&b| b == b'\n')
+        .filter_map(parse)
+        .find(|(v, _)| v.has(addr, 1))
+}
+
+/// Decode an absolute, newline-terminated maps pathname in place.
+pub fn decode(path: &mut [u8]) -> Option<&CStr> {
+    path.strip_suffix(b"\n")?;
     let (mut i, mut n) = (0, 0);
     while i < path.len() {
         let mut b = *path.get(i)?;
-        if b == b'\\' && path.get(i + 1) != Some(&b'+') {
+        if b == b'\\' {
             if let Some(v) = path.get(i + 1..i + 4).and_then(|s| number(s, 8)) {
                 b = v as u8;
                 i += 3;

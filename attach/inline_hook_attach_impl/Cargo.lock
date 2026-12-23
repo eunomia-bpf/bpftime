@@ -13,9 +13,10 @@ dependencies = [
 [[package]]
 name = "bpftime_attach_common"
 version = "0.1.0"
-dependencies = [
- "bpftime_runtime",
-]
+
+[[package]]
+name = "bpftime_build"
+version = "0.1.0"
 
 [[package]]
 name = "bpftime_inline_hook"
@@ -32,6 +33,7 @@ dependencies = [
 name = "bpftime_runtime"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_vm",
 ]
 
@@ -39,6 +41,7 @@ dependencies = [
 name = "bpftime_syscall_trace"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
 ]
@@ -46,6 +49,9 @@ dependencies = [
 [[package]]
 name = "bpftime_vm"
 version = "0.1.0"
+dependencies = [
+ "bpftime_build",
+]
 
 [[package]]
 name = "verihook"

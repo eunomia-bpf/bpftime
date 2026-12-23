@@ -19,6 +19,7 @@ cuda = ["bpftime_kernel_user_map", "dep:bpftime-nv-attach-impl"]
 rocm = []
 
 [dependencies]
+bpftime_attach_common = { path = "../attach/common" }
 bpftime-nv-attach-impl = { path = "../attach/nv_attach_impl", optional = true }
 bpftime_kernel_user_map = { path = "../attach/kernel_user_map_impl", optional = true }
 bpftime_perf_event = { path = "../attach/perf_event_attach_impl" }
@@ -30,3 +31,6 @@ bpftime_bpf_iter = { path = "../attach/bpf_iter_attach_impl", optional = true }
 
 [dev-dependencies]
 bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }
+
+[build-dependencies]
+bpftime_build = { path = "../tools/build" }

@@ -31,4 +31,8 @@ path = "test/preload_test.rs"
 required-features = ["preload"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bpftime_attach_common = { path = "../attach/common" }
 bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }
+
+[build-dependencies]
+bpftime_build = { path = "../tools/build" }

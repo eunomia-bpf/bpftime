@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-22: share Rust code through Cargo dependencies (#1836)**
+
+  > code shared across crates MUST go through explicit Cargo crate boundaries and public Rust APIs, never reaching into another crate's private files via relative path attributes
+
+  - Never use `#[path = "../..."]` or `include!("../...")` to compile another crate's source. This applies to build scripts and tests too. Same-package test modules remain valid.
+
 - **2026-12-22: use built-in task BTF and process-private thread slots (#1792)**
   > Linux task_struct 的 BTF 偏移跨度最大 64 KiB, 我们干嘛一定要按照 Linux task_struct 的 BTF? 我们不能自己带一个 BTF 吗???
   > 是啊, 我们就要这样, 能删掉多少代码? 记住这个设计

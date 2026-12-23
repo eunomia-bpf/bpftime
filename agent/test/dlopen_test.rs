@@ -24,19 +24,9 @@ extern "C" {}
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
 fn module(addr: Ptr) -> (CString, u64) {
-    let addr = addr as u64;
-    let maps = fs::read_to_string("/proc/self/maps").unwrap();
-    for line in maps.lines() {
-        let mut fields = line.split_whitespace();
-        let (lo, hi) = fields.next().unwrap().split_once('-').unwrap();
-        let hex = |s| u64::from_str_radix(s, 16).unwrap();
-        if (hex(lo)..hex(hi)).contains(&addr) {
-            let offset = hex(fields.nth(1).unwrap()) + addr - hex(lo);
-            let path = CString::new(&line[line.find('/').unwrap()..]).unwrap();
-            return (path, offset);
-        }
-    }
-    panic!("unmapped address {addr:#x}");
+    let maps = fs::read("/proc/self/maps").unwrap();
+    let (v, path) = bpftime_attach_common::maps::find(&maps, addr as usize).unwrap();
+    (CString::new(path).unwrap(), v.offset + (addr as u64 - v.lo))
 }
 
 #[derive(Clone, Copy)]

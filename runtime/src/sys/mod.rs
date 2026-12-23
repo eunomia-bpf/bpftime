@@ -13,25 +13,9 @@ pub(crate) mod platform;
 pub(crate) use atomic::*;
 pub(crate) use bpf::*;
 
-// Helper memory transfers and procfs lookups must return kernel errors
-// directly, including on the first call from a host callback.
 #[cfg(target_os = "linux")]
-#[inline(always)]
-pub(crate) unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
-    // build.rs rejects unsupported targets before compiling this module.
-    let rc: isize;
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
-        in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
-        lateout("rcx") _, lateout("r11") _);
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a => rc,
-        in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f);
-    #[cfg(target_arch = "riscv64")]
-    core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a => rc,
-        in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f);
-    rc
-}
+pub(crate) use bpftime_attach_common::sys::raw;
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn bloom_seed() -> u32 {
     extern "C" {

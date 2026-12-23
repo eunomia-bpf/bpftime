@@ -20,3 +20,6 @@ bpftime_runtime = { path = "../../runtime", features = ["std"] }
 name = "bpftime_frida_uprobe_attach_tests"
 path = "tests/attach.rs"
 harness = false
+
+[build-dependencies]
+bpftime_build = { path = "../../tools/build" }

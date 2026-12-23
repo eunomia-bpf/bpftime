@@ -25,7 +25,7 @@ fn main() {
             table.push_str(&format!("({name:?}, {nr}),\n"));
             if matches!(
                 name,
-                "clone" | "clone3" | "fork" | "vfork" | "exit" | "exit_group" | "accept" | "gettid"
+                "clone" | "clone3" | "fork" | "vfork" | "exit" | "exit_group" | "accept"
             ) {
                 special.push_str(&format!("pub const {}: i32 = {nr};\n", name.to_uppercase()));
             }

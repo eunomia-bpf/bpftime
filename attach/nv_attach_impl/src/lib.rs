@@ -8,9 +8,7 @@ mod kernel;
 mod mailbox;
 mod maps;
 mod passes;
-#[path = "../pass/src/protocol.rs"]
-mod protocol;
-use protocol::Result;
+use bpftime_host::protocol;
 mod ptx;
 mod runtime;
 
