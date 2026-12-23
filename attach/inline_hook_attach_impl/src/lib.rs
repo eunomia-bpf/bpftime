@@ -10,4 +10,4 @@ pub use bpftime_attach_common::uprobe::{
     bpftime_uprobe_target,
 };
 mod inline_hook;
-pub use inline_hook::{bpftime_inline_hook_reclaim_quiescent as reclaim_quiescent, register};
+pub use inline_hook::{reclaim_quiescent, register};
