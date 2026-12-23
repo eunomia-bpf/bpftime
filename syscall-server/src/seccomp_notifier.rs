@@ -171,25 +171,14 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
     }
 }
 
-#[forbid(unsafe_code)]
-const fn insn(code: u16, k: i64, yes: u8, no: u8) -> Insn {
-    // Classic BPF stores a native u16 opcode followed by the two jump bytes.
-    let [code, regs] = code.to_ne_bytes();
-    Insn {
-        code,
-        regs,
-        off: i16::from_ne_bytes([yes, no]),
-        imm: k as i32,
-    }
-}
-const fn load(offset: i64) -> Insn {
-    insn(0x20, offset, 0, 0)
+const fn load(offset: u32) -> Insn {
+    Insn::classic(0x20, 0, 0, offset)
 }
 const fn eq(value: i64, yes: u8, no: u8) -> Insn {
-    insn(0x15, value, yes, no)
+    Insn::classic(0x15, yes, no, value as u32)
 }
-const NOTIFY: Insn = insn(6, 0x7fc00000, 0, 0);
-const ALLOW: Insn = insn(6, 0x7fff0000, 0, 0);
+const NOTIFY: Insn = Insn::classic(6, 0, 0, 0x7fc00000);
+const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
 const ARCH: i64 = if X86 { 0xc000003e } else { 0xc00000b7 };
 // Expand the unconditional prefix in place, preserving instruction order.
 macro_rules! filter {
@@ -204,9 +193,9 @@ const FILTER: &[Insn] = filter! {
     BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
     CLOSE;
     // ioctl: only the perf '$' family.
-    eq(IOCTL, 0, 5), load(24), insn(0x54, 0xff00, 0, 0), eq(0x2400, 0, 1), NOTIFY, ALLOW,
+    eq(IOCTL, 0, 5), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, 0, 1), NOTIFY, ALLOW,
     // mmap: anonymous mappings and fd -1 stay native.
-    eq(MMAP, 0, 6), load(40), insn(0x45, 0x20, 3, 0), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
+    eq(MMAP, 0, 6), load(40), Insn::classic(0x45, 3, 0, 0x20), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
     eq(MUNMAP, 0, 1), NOTIFY,
     eq(FCNTL, 0, 5), load(24), eq(0, 2, 0), eq(1030, 1, 0), ALLOW, NOTIFY,
     eq(DUP3, 0, 1), NOTIFY,

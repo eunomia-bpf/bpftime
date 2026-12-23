@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[path = "../../tools/build/native.rs"]
-mod native;
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
         return;
@@ -14,7 +12,7 @@ fn main() {
         .filter(|p| p.extension().is_some_and(|e| e == "c"))
         .collect();
     sources.sort();
-    native::archive(
+    bpftime_build::native::archive(
         "bpf",
         "CC",
         &[

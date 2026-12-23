@@ -6,6 +6,4 @@ publish.workspace = true
 
 [features]
 uprobe = []
-
-[dependencies]
-bpftime_runtime = { path = "../../runtime" }
+inline-hook = ["uprobe"]

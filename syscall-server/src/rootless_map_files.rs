@@ -46,7 +46,9 @@ pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<
     join(path, &[b"/proc/", pid, b"/maps"])?;
     let file = {
         let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan(range, &mut out.logical, |buf| fd.read(buf))?
+        maps::scan(range, &mut out.logical, |buf| {
+            utils::read(&fd, buf).unwrap_or(0)
+        })?
     };
     let name = cstr(&out.logical)?;
     join(path, &[b"/proc/", pid, b"/root", name.to_bytes()])?;

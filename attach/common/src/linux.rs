@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-include!("sys.rs");
 use super::{elf, Id, Path};
+pub use crate::sys::raw;
 use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
@@ -44,7 +44,7 @@ impl Drop for LongPath {
 }
 
 // LP64 newfstatat: dev, ino and size are at byte offsets 0, 8 and 48.
-fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
+pub fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
     let mut st = [0u64; 18];
     let flags = if fd >= 0 { 0x1000 } else { 0 }; // AT_EMPTY_PATH
     let rc = unsafe { linux!(262, 79, fd, path.as_ptr(), st.as_mut_ptr(), flags, 0, 0) };

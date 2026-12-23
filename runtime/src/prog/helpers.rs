@@ -214,11 +214,10 @@ pub(crate) mod identity {
             }
             let line = buf.get(..n)?;
             n = 0;
-            let mut fields = line.split(|&b| b == b'-' || b == b' ');
-            let hex = |s| usize::from_str_radix(core::str::from_utf8(s).ok()?, 16).ok();
-            let lo = hex(fields.next()?)?;
-            let hi = hex(fields.next()?)?;
-            if (lo..hi).contains(&sp) && fields.next()?.starts_with(b"r") {
+            let (lo, hi, perms) =
+                bpftime_attach_common::maps::header(&mut line.split(|&b| b == b' '))?;
+            let (lo, hi) = (lo as usize, hi as usize);
+            if (lo..hi).contains(&sp) && perms[0] == b'r' {
                 return_if!(tp > sp && tp <= hi && tp - sp <= 64 << 20, Some((lo, tp)));
                 return line.ends_with(b"[stack]").then_some((lo, hi));
             }

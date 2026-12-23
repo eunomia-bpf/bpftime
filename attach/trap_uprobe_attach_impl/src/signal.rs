@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_attach_base::enter;
+use bpftime_attach_common::tls;
+use bpftime_runtime::{bpftime_callback_state, Override};
 use core::cell::Cell;
 use os::{sigaction, SigAction, SigInfo, UContext, SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
 use state::{Frame, Slot};
@@ -72,7 +75,6 @@ struct Slots([Slot; 1024]);
 unsafe impl Sync for Slots {}
 static SLOTS: Slots = Slots([const { Slot::new() }; 1024]);
 
-include!("../../common/callback.rs");
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     ".balign 8",

@@ -1,7 +1,4 @@
 //! CUDA registration notifications and process-wide replacement trampolines.
-#[path = "../../common/src/maps.rs"]
-#[allow(dead_code)]
-mod maps;
 use crate::{
     device, elf,
     passes::{dlopen, symbol},
@@ -9,6 +6,7 @@ use crate::{
     runtime::{self, cuLaunchKernel},
     Addr, Str,
 };
+use bpftime_attach_common::{elf::MAGIC, maps};
 use std::{
     ffi::CStr,
     ptr::null_mut,
@@ -168,9 +166,9 @@ impl Drop for Hooks {
 }
 
 #[forbid(unsafe_code)]
-fn readable_mapping_end(line: &[u8], addr: usize) -> Option<usize> {
-    let (v, _) = maps::parse(line)?;
-    (v.perms[0] == b'r' && v.has(addr, 1)).then_some(v.hi as usize)
+fn readable_mapping_end(data: &[u8], addr: usize) -> Option<usize> {
+    let (v, _) = maps::find(data, addr)?;
+    (v.perms[0] == b'r').then_some(v.hi as usize)
 }
 
 #[test]
@@ -182,10 +180,9 @@ fn readable_mapping_with_non_utf8_path() {
 // CUDA may concatenate multiple fat binaries. Bound the walk to the
 // readable mapping containing the wrapper's data.
 unsafe fn fatbin(addr: usize) -> ptx::Sources {
-    let end = std::fs::read("/proc/self/maps").ok().and_then(|maps| {
-        maps.split(|&b| b == b'\n')
-            .find_map(|line| readable_mapping_end(line, addr))
-    });
+    let end = std::fs::read("/proc/self/maps")
+        .ok()
+        .and_then(|data| readable_mapping_end(&data, addr));
     let Some(end) = end else {
         return Default::default();
     };
@@ -252,9 +249,10 @@ unsafe extern "C" fn leave(ic: usize, kind: usize) {
             }
             return;
         }
+        const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
         let sources = match (image as *const u32).read_unaligned() {
             0xba55ed50 => fatbin(image),
-            0x464c457f => ptx::Sources::new(), // native cubin
+            CUBIN => ptx::Sources::new(),
             _ => {
                 let text = CStr::from_ptr(image as Str).to_bytes();
                 if !text.windows(b".version".len()).any(|w| w == b".version") {

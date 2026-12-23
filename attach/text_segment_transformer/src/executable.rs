@@ -3,19 +3,11 @@
 use core::ops::Range;
 
 fn mapping(line: &[u8]) -> Option<(Range<usize>, i32, &[u8])> {
-    let mut fields = line.splitn(6, |&b| b == b' ');
-    let mut range = fields.next()?.split(|&b| b == b'-');
-    let mut hex = || usize::from_str_radix(core::str::from_utf8(range.next()?).ok()?, 16).ok();
-    let range = hex()?..hex()?;
-    let [r, w, b'x', _] = *fields.next()? else {
-        return None;
-    };
-    let path = fields.nth(3)?.trim_ascii_start();
-    if range.start == 0 || range.is_empty() || matches!(path, b"" | b"[stack]" | b"[vsyscall]") {
+    let (v, path) = bpftime_attach_common::maps::parse(line)?;
+    if v.lo == 0 || v.perms[2] != b'x' || matches!(path, b"" | b"[stack]" | b"[vsyscall]") {
         return None;
     }
-    let perm = 4 | i32::from(r == b'r') | (i32::from(w == b'w') << 1);
-    Some((range, perm, path))
+    Some((v.lo as usize..v.hi as usize, v.prot(), path))
 }
 
 pub fn mappings<'a>(

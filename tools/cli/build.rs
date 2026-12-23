@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[path = "../../tools/build/frida.rs"]
-mod frida;
 use std::{env, process::Command};
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -8,7 +6,7 @@ fn main() {
         return;
     }
     println!("cargo:rustc-cfg=frida");
-    frida::link("core");
+    bpftime_build::frida::link("core");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
         let path = format!("{}/bootstrap.so", env::var("OUT_DIR").unwrap());
         println!("cargo:rerun-if-changed=bootstrap/lib.rs");

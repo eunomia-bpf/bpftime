@@ -8,4 +8,9 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+bpftime_attach_common = { path = "../common" }
+bpftime_vm = { path = "../../vm/vm-core" }
 bpftime_runtime = { path = "../../runtime" }
+
+[build-dependencies]
+bpftime_build = { path = "../../tools/build" }

@@ -10,3 +10,6 @@ native-tests = []
 
 [lib]
 crate-type = ["rlib", "staticlib"]
+
+[build-dependencies]
+bpftime_build = { path = "../../tools/build" }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
+use bpftime_runtime::bpftime_callback_state as state;
 use std::{ffi::CString, format, sync::atomic::AtomicBool, thread};
-include!("../../base_attach_impl/tests/callbacks.rs");
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
 // round trip stays entirely in assembly so no Rust frame is abandoned.
@@ -249,7 +249,10 @@ impl Probe {
                 thread::yield_now();
             }
             if p.zero.load(Relaxed) {
-                let cb = &(*state()).override_cb;
+                let Some(state) = state().as_ref() else {
+                    return -22;
+                };
+                let cb = &state.override_cb;
                 cb.set.unwrap()(cb.data, 0, 0);
             }
             *out = 42;
@@ -400,17 +403,9 @@ fn recursive_returns_and_reclaim_while_another_site_is_live() {
 #[test]
 fn map_files_and_self_resolution() {
     let pc = inline_sum as Addr;
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let range = maps
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .map(|p| p.0)
-        .find(|r| {
-            let (lo, hi) = r.split_once('-').unwrap();
-            (usize::from_str_radix(lo, 16).unwrap()..usize::from_str_radix(hi, 16).unwrap())
-                .contains(&(pc as usize))
-        })
-        .unwrap();
+    let maps = std::fs::read("/proc/self/maps").unwrap();
+    let (v, _) = bpftime_attach_common::maps::find(&maps, pc as usize).unwrap();
+    let range = format!("{:x}-{:x}", v.lo, v.hi);
     let ops = bpftime_inline_hook_ops();
     for module in [
         std::string::String::new(),

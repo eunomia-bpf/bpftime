@@ -13,10 +13,14 @@ path = "tests/cli_test.rs"
 harness = false
 
 [features]
-cuda = []
+cuda = ["dep:bpftime_host"]
 
 [dependencies]
+bpftime_host = { path = "../../attach/common/host", optional = true }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 bpftime_attach_common = { path = "../../attach/common" }
+
+[build-dependencies]
+bpftime_build = { path = "../build" }

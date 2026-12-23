@@ -17,6 +17,8 @@ members = [
     "syscall-server",
     "vm/vm-core",
     "tools/object",
+    "tools/build",
+    "attach/common/host",
     "tools/cli",
     "tools/bpftimetool",
     "attach/common",

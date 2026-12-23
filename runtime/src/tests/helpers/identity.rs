@@ -23,13 +23,7 @@ unsafe fn native() -> u64 {
         id as u32
     };
     #[cfg(target_os = "linux")]
-    let tid = {
-        extern "C" {
-            fn syscall(n: isize, ...) -> isize;
-        }
-        const GETTID: isize = if X86 { 186 } else { 178 };
-        syscall(GETTID) as u32
-    };
+    let tid = bpftime_attach_common::linux!(186, 178, 0, 0, 0, 0, 0, 0) as u32;
     (getpid() as u64) << 32 | tid as u64
 }
 
@@ -91,6 +85,7 @@ fixture!(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use bpftime_vm::Insn;
     use std::{fs, os::unix::fs::MetadataExt};
 
     fixture!(isolated, concurrent_comm_publication, || {
@@ -180,19 +175,15 @@ mod linux {
     });
 
     // Classic BPF seccomp filters run only in a disposable child.
-
-    type Insn = (u16, u8, u8, u32);
-    unsafe fn filter<const N: usize>(code: [Insn; N]) -> bool {
+    unsafe fn filter<const N: usize>(insns: [Insn; N]) -> bool {
         #[repr(C)]
         struct Program {
             len: u16,
-            insns: *const [u32; 2],
+            insns: *const Insn,
         }
         extern "C" {
             fn prctl(op: i32, ...) -> i32;
         }
-        let insns =
-            code.map(|(op, jt, jf, k)| [op as u32 | (jt as u32) << 16 | (jf as u32) << 24, k]);
         let prog = Program {
             len: N as u16,
             insns: insns.as_ptr(),
@@ -201,26 +192,26 @@ mod linux {
     }
 
     unsafe fn deny([a, b, c]: [u32; 3], errno: u32) -> bool {
-        let fail = (6, 0, 0, 0x50000 | errno);
+        let fail = Insn::classic(6, 0, 0, 0x50000 | errno);
         filter([
-            (0x20, 0, 0, 0),
-            (0x15, 0, 1, a),
+            Insn::classic(0x20, 0, 0, 0),
+            Insn::classic(0x15, 0, 1, a),
             fail,
-            (0x15, 0, 1, b),
+            Insn::classic(0x15, 0, 1, b),
             fail,
-            (0x15, 0, 1, c),
+            Insn::classic(0x15, 0, 1, c),
             fail,
-            (6, 0, 0, 0x7fff0000),
+            Insn::classic(6, 0, 0, 0x7fff0000),
         ])
     }
 
     unsafe fn only_exit() -> bool {
         filter([
-            (0x20, 0, 0, 0),
-            (0x15, 2, 0, if X86 { 231 } else { 94 }),
-            (0x15, 1, 0, if X86 { 60 } else { 93 }),
-            (6, 0, 0, 0x80000000),
-            (6, 0, 0, 0x7fff0000),
+            Insn::classic(0x20, 0, 0, 0),
+            Insn::classic(0x15, 2, 0, if X86 { 231 } else { 94 }),
+            Insn::classic(0x15, 1, 0, if X86 { 60 } else { 93 }),
+            Insn::classic(6, 0, 0, 0x80000000),
+            Insn::classic(6, 0, 0, 0x7fff0000),
         ])
     }
 

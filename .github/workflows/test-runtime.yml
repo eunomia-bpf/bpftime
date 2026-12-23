@@ -8,6 +8,7 @@ on:
       - ".github/workflows/test-runtime.yml"
       - ".github/script/run_with_backtrace.sh"
       - ".github/actions/ccache/**"
+      - "**/*.rs"
       - "attach/**"
       - "example/malloc/**"
       - "runtime/**"
@@ -26,6 +27,7 @@ on:
       - ".github/workflows/test-runtime.yml"
       - ".github/script/run_with_backtrace.sh"
       - ".github/actions/ccache/**"
+      - "**/*.rs"
       - "attach/**"
       - "example/malloc/**"
       - "runtime/**"
@@ -100,6 +102,30 @@ jobs:
           pm_retry "$PM" -y update
           pm_retry "$PM" -y install git ca-certificates
       - uses: actions/checkout@v4
+      - name: Check Rust crate boundaries
+        if: matrix.container == 'ubuntu-2204'
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def package(path):
+              return next((p for p in path.resolve().parents if (p / "Cargo.toml").is_file()), None)
+
+          pattern = re.compile(
+              r'(?:#\s*\[\s*(?:cfg_attr\s*\([^\]]*?,\s*)?path\s*=|\binclude\s*!\s*[(\[{])'
+              r'\s*(?:r#*)?"(\.\./[^"]+)"'
+          )
+          for source in Path('.').rglob('*.rs'):
+              if {"third_party", "target", ".git"}.intersection(source.parts):
+                  continue
+              if source.parts[:2] == ("vm", "llvm-jit"):
+                  continue
+              code = re.sub(r'(?m)^\s*//.*', '', source.read_text())
+              for relative in pattern.findall(code):
+                  if package(source) != package(source.parent / relative):
+                      raise SystemExit(f"{source}: {relative} crosses a crate boundary. Use a Cargo dependency.")
+          PY
       - name: Initialize required submodules
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

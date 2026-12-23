@@ -6,3 +6,6 @@ publish = false
 
 [lib]
 crate-type = ["rlib"]
+
+[build-dependencies]
+bpftime_build = { path = "../tools/build" }

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
-#[path = "../../tools/build/frida.rs"]
-mod frida;
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "riscv64" {
         return;
     }
-    frida::link("gum");
+    bpftime_build::frida::link("gum");
     for cfg in ["frida", "trap", "llvm"] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }

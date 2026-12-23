@@ -14,10 +14,8 @@ use bpftime_kernel_user_map as _;
 use bpftime_trap as _;
 #[cfg(feature = "cli")]
 pub mod cli;
-mod json;
+use bpftime_host::{json, Result};
 mod shm_json;
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub use bpftime_runtime::bpftime_unpublish;
 use bpftime_runtime::*;

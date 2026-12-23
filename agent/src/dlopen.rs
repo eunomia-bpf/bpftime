@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_attach_common::elf;
 use core::{arch::naked_asm, mem::transmute};
 
 #[cfg(not(test))]
@@ -35,16 +36,10 @@ mod startup {
 type Open = unsafe extern "C" fn(Args, i32) -> Ptr;
 const NOLOAD: i32 = 4;
 const MAX: usize = 4096;
-type Info = [Ptr; 4];
 extern "C" {
-    fn dladdr(addr: Ptr, info: &mut Info) -> i32;
-    fn dladdr1(addr: Ptr, info: &mut Info, map: &mut Ptr, flag: i32) -> i32;
+    fn dladdr1(addr: Ptr, info: &mut elf::DlInfo, map: &mut Ptr, flag: i32) -> i32;
     fn dlinfo(map: Ptr, request: i32, out: Ptr) -> i32;
     fn dlclose(h: Ptr) -> i32;
-    fn dl_iterate_phdr(
-        visit: unsafe extern "C" fn(*const Ptr, usize, Ptr) -> i32,
-        data: Ptr,
-    ) -> i32;
 }
 pub(super) fn read_exe(buf: &mut [u8]) -> &[u8] {
     let path = c"/proc/self/exe".as_ptr();
@@ -72,19 +67,10 @@ fn expand(mut rest: &[u8], origin: &[u8], path: &mut [u8]) -> Option<Args> {
     Some(path.as_ptr().cast())
 }
 
-// Reject only confirmed ELF mismatches before calling the real loader.
 fn wrong_arch(path: &CStr) -> bool {
-    let mut elf = [0u8; 64];
-    let n = linux::with_file(path, 0x800, |fd| linux::read(fd, &mut elf)).unwrap_or(0);
-    #[cfg(target_arch = "x86_64")]
-    let machine = 62;
-    #[cfg(target_arch = "aarch64")]
-    let machine = 183;
-    #[cfg(target_arch = "riscv64")]
-    let machine = 243;
-    n >= 16
-        && elf.starts_with(b"\x7fELF")
-        && (elf[4] == 1 || n == 64 && u16::from_ne_bytes([elf[18], elf[19]]) != machine)
+    let mut header = [0u8; 64];
+    let n = linux::with_file(path, 0x800, |fd| linux::read(fd, &mut header)).unwrap_or(0);
+    header.get(..n).is_some_and(elf::wrong_arch)
 }
 #[repr(C)]
 struct Dirs {
@@ -160,7 +146,7 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
         size: MAX,
         count: 0,
     };
-    if dladdr1(caller, &mut [null_mut(); 4], &mut map, 2) == 0
+    if dladdr1(caller, &mut elf::DlInfo::default(), &mut map, 2) == 0
         || map.is_null()
         || !origin
             && (dlinfo(map, 5, (&raw mut dirs).cast()) != 0
@@ -215,9 +201,9 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
 }
 
 pub(super) fn resident() -> Ptr {
-    unsafe extern "C" fn visit(info: *const Ptr, _: usize, data: Ptr) -> i32 {
+    unsafe extern "C" fn visit(info: &elf::Module, _: usize, data: Ptr) -> i32 {
         let (own, found) = &mut *data.cast::<(Args, Ptr)>();
-        let name = (*info.add(1)).cast();
+        let name = info.name;
         let file = bytes(name);
         if file.is_empty() || file == bytes(*own) {
             return 0;
@@ -230,9 +216,9 @@ pub(super) fn resident() -> Ptr {
         dlclose(h);
         (!found.is_null() && *found != bpftime_agent_control as Ptr).into()
     }
-    let mut info = [null_mut(); 4];
-    unsafe { dladdr(bpftime_agent_control as Ptr, &mut info) };
-    let mut search: (Args, Ptr) = (info[0].cast(), null_mut());
-    unsafe { dl_iterate_phdr(visit, (&raw mut search).cast()) };
+    let mut info = elf::DlInfo::default();
+    unsafe { elf::dladdr(bpftime_agent_control as Ptr, &mut info) };
+    let mut search: (Args, Ptr) = (info.file, null_mut());
+    unsafe { elf::dl_iterate_phdr(visit, (&raw mut search).cast()) };
     search.1
 }

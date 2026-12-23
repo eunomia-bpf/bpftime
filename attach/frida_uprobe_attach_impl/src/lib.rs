@@ -16,10 +16,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Release},
 };
 
-use bpftime_attach_common::{
-    ops::{register_helpers, release},
-    Addr as Ptr,
-};
+use bpftime_attach_base::{register_helpers, release};
+use bpftime_attach_common::Addr as Ptr;
 use bpftime_runtime::{Ops, Register, Run};
 type Node = *mut Link;
 type Target = *mut Entry;

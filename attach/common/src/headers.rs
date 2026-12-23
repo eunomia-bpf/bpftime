@@ -15,41 +15,60 @@ pub fn lines<const N: usize>(
             break;
         }
         let end = used + n;
-        let mut start = 0;
-        for i in used..end {
-            if buf.get(i) == Some(&b'\n') || (start == 0 && i + 1 == N) {
-                if buf.get_mut(start..=i).is_some_and(&mut visit) {
-                    return;
-                }
-                start = i + 1;
+        let Some(mut tail) = buf.get_mut(..end) else {
+            break;
+        };
+        while let Some(bytes) = tail.get(used..) {
+            let len = match bytes.iter().position(|&b| b == b'\n') {
+                Some(i) => used + i + 1,
+                None if tail.len() == N => N,
+                None => break,
+            };
+            let Some((line, rest)) = tail.split_at_mut_checked(len) else {
+                return;
+            };
+            if visit(line) {
+                return;
             }
+            tail = rest;
+            used = 0;
         }
-        used = end - start;
-        if start < end && end <= N && start != 0 {
-            buf.copy_within(start..end, 0);
+        used = tail.len();
+        if used != 0 && used < end {
+            buf.copy_within(end - used..end, 0);
         }
     }
 }
 
-pub fn number(s: &[u8], radix: u32) -> Option<u64> {
-    if s.first() == Some(&b'+') || !(2..=36).contains(&radix) {
+#[inline]
+pub fn number(s: &[u8], base: u32) -> Option<u64> {
+    if s.is_empty() || !(2..=36).contains(&base) {
         return None;
     }
-    u64::from_str_radix(core::str::from_utf8(s).ok()?, radix).ok()
+    s.iter().try_fold(0u64, |v, &b| {
+        v.checked_mul(base as u64)?
+            .checked_add((b as char).to_digit(base)? as u64)
+    })
 }
 
-pub(super) fn header<'a>(cols: &mut impl Iterator<Item = &'a [u8]>) -> Option<(u64, u64, [u8; 4])> {
-    let mut range = cols.next()?.split(|&b| b == b'-');
-    let lo = number(range.next()?, 16)?;
-    let hi = number(range.next()?, 16)?;
-    (lo < hi).then_some((lo, hi, cols.next()?.try_into().ok()?))
+#[inline]
+pub fn range(s: &[u8]) -> Option<(u64, u64)> {
+    let mut parts = s.splitn(2, |&b| b == b'-');
+    let (lo, hi) = (number(parts.next()?, 16)?, number(parts.next()?, 16)?);
+    (lo < hi).then_some((lo, hi))
+}
+
+#[inline]
+pub fn header<'a>(cols: &mut impl Iterator<Item = &'a [u8]>) -> Option<(u64, u64, [u8; 4])> {
+    let (lo, hi) = range(cols.next()?)?;
+    Some((lo, hi, cols.next()?.try_into().ok()?))
 }
 
 // Only the first chunk contains a header. A pathname continuation can
 // itself look like a mapping, even when it starts on a read boundary.
 pub fn headers<const N: usize>(
     fill: impl FnMut(&mut [u8]) -> usize,
-    mut visit: impl FnMut(u64, u64, [u8; 4], &[u8]) -> bool,
+    mut visit: impl FnMut(u64, u64, [u8; 4], &mut [u8]) -> bool,
 ) {
     let mut start = true;
     lines::<N>(fill, |line| {

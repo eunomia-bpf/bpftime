@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-#[path = "../../tools/build/native.rs"]
-mod native;
+use bpftime_build::native;
 fn main() {
     let root = std::path::Path::new("../../third_party/ubpf/vm");
     println!("cargo:rerun-if-changed={}", root.display());

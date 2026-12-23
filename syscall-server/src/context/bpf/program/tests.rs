@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use crate::context::tests::*;
+use bpftime_vm::insn as ins;
 use std::{ffi::CString, fs};
 
 unsafe fn bpf<T>(cmd: i32, a: &mut T) -> i32 {
     let arg = ptr(a) as i64;
     call(BPF, [cmd.into(), arg, size_of::<T>() as i64, 0, 0, 0])
-}
-const fn ins(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
-    Insn {
-        code,
-        regs,
-        off,
-        imm,
-    }
 }
 const EXIT: Insn = ins(0x95, 0, 0, 0);
 fn prog(ty: i32, code: &[Insn]) -> i32 {

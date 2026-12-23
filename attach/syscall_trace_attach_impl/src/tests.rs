@@ -5,7 +5,7 @@ use super::*;
 use crate::syscall_table::*;
 use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
-include!("../../base_attach_impl/tests/callbacks.rs");
+use bpftime_runtime::bpftime_callback_state as state;
 fn event(name: &str) -> Probe {
     let id = synthetic(name);
     assert!(id > 0);
@@ -215,7 +215,10 @@ fn overrides_and_failed_exit_preserve_errno() {
             errno.set(5);
             if phase.is_some() {
                 unsafe {
-                    let cb = &(*state()).override_cb;
+                    let Some(state) = state().as_ref() else {
+                        return -22;
+                    };
+                    let cb = &state.override_cb;
                     cb.set.unwrap()(cb.data, 0, 42);
                 }
             } else if index == 0 {
@@ -240,7 +243,7 @@ fn overrides_and_failed_exit_preserve_errno() {
         assert_eq!(originals, i32::from(phase != Some(true)));
         let expected: &[usize] = if phase.is_some() { &[0] } else { &[0, 1] };
         assert_eq!(calls.take(), expected);
-        assert!(unsafe { (*state()).override_cb.set.is_none() });
+        assert!(unsafe { state().as_ref().unwrap().override_cb.set.is_none() });
     }
 }
 

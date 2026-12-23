@@ -11,7 +11,7 @@ pub enum PatchError {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Insn {
     pub code: u8,
     pub regs: u8,
@@ -21,15 +21,33 @@ pub struct Insn {
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
+const _: () = assert!(size_of::<Insn>() == 8 && align_of::<Insn>() == 4);
+
+pub const fn insn(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
+    Insn {
+        code,
+        regs,
+        off,
+        imm,
+    }
+}
+
 impl Insn {
     // The caller's bytecode need not be aligned for Insn.
     pub(super) const fn decode([code, regs, a, b, c, d, e, f]: [u8; 8]) -> Self {
-        Self {
+        insn(
             code,
             regs,
-            off: i16::from_ne_bytes([a, b]),
-            imm: i32::from_ne_bytes([c, d, e, f]),
-        }
+            i16::from_ne_bytes([a, b]),
+            i32::from_ne_bytes([c, d, e, f]),
+        )
+    }
+
+    /// Encode a classic BPF sock_filter (u16 opcode, jt, jf, u32 k) in the
+    /// same eight bytes. The register and offset fields have no eBPF meaning here.
+    pub const fn classic(op: u16, jt: u8, jf: u8, k: u32) -> Self {
+        let [code, regs] = op.to_ne_bytes();
+        insn(code, regs, i16::from_ne_bytes([jt, jf]), k as i32)
     }
 
     pub fn src(&self) -> u8 {
@@ -142,11 +160,7 @@ mod tests {
     fn negative_call_does_not_alias_max_id() {
         let mut h = Helpers::new();
         assert_eq!(h.register(u32::MAX).map(|(slot, _)| slot), Some(1));
-        let mut call = [Insn {
-            code: 0x85,
-            imm: -1,
-            ..Insn::default()
-        }];
+        let mut call = [insn(0x85, 0, 0, -1)];
         assert_eq!(
             h.patch(&mut call),
             Err(Invalid(0, "invalid call immediate"))
@@ -168,20 +182,13 @@ mod tests {
             .into_iter()
             .enumerate()
         {
+            let dst = 3 << (4 - SRC_SHIFT);
             let mut pair = [
-                Insn {
-                    code: 0x18,
-                    regs: (src as u8) << 4 | 3,
-                    imm: 7,
-                    off: 0,
-                },
-                Insn {
-                    imm: -2,
-                    ..Insn::default()
-                },
+                insn(0x18, (src as u8) << SRC_SHIFT | dst, 0, 7),
+                insn(0, 0, 0, -2),
             ];
             assert_eq!(h.patch(&mut pair), Ok(()));
-            assert_eq!(pair[0].regs, 3);
+            assert_eq!(pair[0].regs, dst);
             assert_eq!(
                 (pair[1].imm as u64) << 32 | pair[0].imm as u32 as u64,
                 expected

@@ -22,6 +22,11 @@ pub unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
 #[macro_export]
 macro_rules! linux {
     ($x:literal, $a:literal, $($arg:expr),+) => {
-        $crate::linux::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
+        $crate::sys::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
     };
+}
+
+#[inline]
+pub fn tid() -> i32 {
+    unsafe { linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32 }
 }

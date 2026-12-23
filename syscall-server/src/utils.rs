@@ -97,7 +97,7 @@ pub(super) fn bpftime_start_up() -> i32 {
     result
 }
 
-fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
+pub(super) fn read(fd: &Fd, buf: &mut [u8]) -> Option<usize> {
     loop {
         let n = fd.read(buf);
         if n != -4 {
@@ -400,7 +400,8 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
         if n == 0 {
             return if any { Some(()) } else { write(dst, FALLBACK) };
         }
-        left = maps::keep_tail(data, end)?;
+        left = data.len().checked_sub(end)?;
+        data.copy_within(end.., 0);
     }
     None
 }

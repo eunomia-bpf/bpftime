@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[path = "../../tools/build/output.rs"]
-mod output;
 fn main() {
-    output::library("bpftime-agent-transformer");
+    bpftime_build::output::library("bpftime-agent-transformer");
 }

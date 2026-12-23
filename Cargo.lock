@@ -7,6 +7,8 @@ name = "bpftime"
 version = "1.0.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_build",
+ "bpftime_host",
  "bpftime_runtime",
 ]
 
@@ -14,6 +16,8 @@ dependencies = [
 name = "bpftime-nv-attach-impl"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
+ "bpftime_host",
  "bpftime_runtime",
 ]
 
@@ -24,6 +28,9 @@ version = "0.1.0"
 [[package]]
 name = "bpftime-verifier"
 version = "0.1.0"
+dependencies = [
+ "bpftime_build",
+]
 
 [[package]]
 name = "bpftime_agent"
@@ -31,6 +38,8 @@ version = "0.1.0"
 dependencies = [
  "bpftime-nv-attach-impl",
  "bpftime_attach_base",
+ "bpftime_attach_common",
+ "bpftime_build",
  "bpftime_frida",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
@@ -50,9 +59,6 @@ dependencies = [
 [[package]]
 name = "bpftime_attach_common"
 version = "0.1.0"
-dependencies = [
- "bpftime_runtime",
-]
 
 [[package]]
 name = "bpftime_bpf_iter"
@@ -64,19 +70,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpftime_build"
+version = "0.1.0"
+
+[[package]]
 name = "bpftime_frida"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_base",
  "bpftime_attach_common",
+ "bpftime_build",
  "bpftime_runtime",
 ]
+
+[[package]]
+name = "bpftime_host"
+version = "0.1.0"
 
 [[package]]
 name = "bpftime_kernel_user_map"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
+ "bpftime_build",
  "bpftime_runtime",
+ "bpftime_vm",
 ]
 
 [[package]]
@@ -92,6 +110,7 @@ dependencies = [
 name = "bpftime_runtime"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_vm",
 ]
 
@@ -108,7 +127,9 @@ name = "bpftime_syscall_server_rs"
 version = "0.2.0"
 dependencies = [
  "bpftime-nv-attach-impl",
+ "bpftime_attach_common",
  "bpftime_bpf_iter",
+ "bpftime_build",
  "bpftime_kernel_user_map",
  "bpftime_perf_event",
  "bpftime_runtime",
@@ -120,6 +141,7 @@ dependencies = [
 name = "bpftime_syscall_trace"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
 ]
@@ -129,6 +151,7 @@ name = "bpftime_text_segment_transformer"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
+ "bpftime_build",
  "bpftime_runtime",
 ]
 
@@ -144,6 +167,9 @@ dependencies = [
 [[package]]
 name = "bpftime_vm"
 version = "0.1.0"
+dependencies = [
+ "bpftime_build",
+]
 
 [[package]]
 name = "bpftimetool"
@@ -151,7 +177,9 @@ version = "0.1.0"
 dependencies = [
  "bpftime-nv-attach-impl",
  "bpftime-verifier",
+ "bpftime_build",
  "bpftime_frida",
+ "bpftime_host",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
  "bpftime_standalone",

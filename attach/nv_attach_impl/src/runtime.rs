@@ -144,9 +144,7 @@ pub struct Runtime {
 
 // A callback upgrades the weak reference before borrowing any session data.
 // Reentrant callbacks during module loading must pass through to the driver.
-#[macro_use]
-#[path = "../../common/tls.rs"]
-mod tls;
+use bpftime_attach_common::tls;
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     "nv_entered: .zero 1",

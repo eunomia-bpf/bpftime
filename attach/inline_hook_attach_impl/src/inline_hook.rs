@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use super::{cstr, enter, Addr, Override, Str};
+use bpftime_attach_base::{enter, register_helpers, release};
+use bpftime_attach_common::{tls, uprobe, Addr, Str};
+use bpftime_runtime::{Ops, Override, Register, Run};
 use core::cell::Cell;
 use core::iter::successors;
 use core::mem::{replace, size_of_val};
@@ -21,7 +23,6 @@ use verihook::{
 #[cfg(any(not(test), feature = "native-tests"))]
 use verihook::{ih_detach, ih_set_leave};
 
-include!("../../common/ops.rs");
 type ForkCallback = extern "C" fn();
 extern "C" {
     fn getenv(name: Str) -> Str;
@@ -33,9 +34,9 @@ fn bpftime_inline_hook_ops() -> &'static Ops {
     &Ops {
         attach: Some(attach),
         detach: Some(detach),
-        parse: Some(super::bpftime_uprobe_parse),
+        parse: Some(uprobe::bpftime_uprobe_parse),
         free: Some(release),
-        mapped: Some(super::bpftime_uprobe_mapped),
+        mapped: Some(uprobe::bpftime_uprobe_mapped),
         destroy: Some(destroy),
         signal: false,
         helpers: Some(helpers),
@@ -316,10 +317,10 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
                     flags: IH_LIVE,
                 };
                 let mut rc = ih_attach(pc, &options, &mut state.handle);
-                if rc == -95
-                    && state.handle.is_null()
-                    && cstr(getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())) == c"1"
-                {
+                if rc == -95 && state.handle.is_null() && {
+                    let mode = getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr());
+                    !mode.is_null() && core::ffi::CStr::from_ptr(mode) == c"1"
+                } {
                     options.flags = IH_QUIESCENT;
                     rc = ih_attach(pc, &options, &mut state.handle);
                 }

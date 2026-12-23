@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
+use super::{Addr, Str};
 use core::ffi::CStr;
 
-// All records are checked for their minimum size before decoding fields.
-// Section and symbol tables need not be aligned.
+pub const MAGIC: &[u8; 4] = b"\x7fELF";
+
+/// Reject only confirmed mismatches before calling the real loader.
+pub fn wrong_arch(h: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let machine = 62;
+    #[cfg(target_arch = "aarch64")]
+    let machine = 183;
+    #[cfg(target_arch = "riscv64")]
+    let machine = 243;
+    h.len() >= 16
+        && h.starts_with(MAGIC)
+        && (h[4] == 1 || h.len() >= 64 && u16::from_ne_bytes([h[18], h[19]]) != machine)
+}
+
+/// Read a 2-, 4- or 8-byte little-endian field from a record whose size
+/// has already been checked. Section and symbol tables need not be aligned.
 #[inline(always)]
-pub(super) fn word(b: &[u8], off: usize, width: usize) -> usize {
+pub fn word(b: &[u8], off: usize, width: usize) -> usize {
     let b = &b[off..];
     match width {
         2 => u16::from_le_bytes(*b.first_chunk().unwrap()) as usize,
@@ -16,6 +32,31 @@ pub(super) fn word(b: &[u8], off: usize, width: usize) -> usize {
 
 pub type Phdr = [u8; 56];
 
+/// Shared prefix of Linux dl_phdr_info.
+#[repr(C)]
+pub struct Module {
+    pub bias: usize,
+    pub name: Str,
+    pub headers: *const Phdr,
+    pub count: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct DlInfo {
+    pub file: Str,
+    pub base: Addr,
+    pub name: Str,
+    pub addr: Addr,
+}
+extern "C" {
+    pub fn dladdr(addr: Addr, info: &mut DlInfo) -> i32;
+    pub fn dl_iterate_phdr(
+        visit: unsafe extern "C" fn(&Module, usize, Addr) -> i32,
+        data: Addr,
+    ) -> i32;
+}
+
 pub struct Program {
     pub kind: usize,
     pub flags: usize,
@@ -25,6 +66,7 @@ pub struct Program {
     pub memsz: usize,
 }
 
+#[inline]
 pub fn program(p: &Phdr) -> Program {
     Program {
         kind: word(p, 0, 4),
@@ -36,12 +78,19 @@ pub fn program(p: &Phdr) -> Program {
     }
 }
 
+/// Offset and count of the ELF64 program table.
+#[inline]
+pub fn program_table(h: &[u8; 64]) -> (usize, usize) {
+    (word(h, 32, 8), word(h, 56, 2))
+}
+
 // Entry point, program header offset and count of a Linux x86-64 executable or DSO.
 pub fn executable(h: &[u8; 64]) -> Option<(usize, u64, usize)> {
-    h.strip_prefix(b"\x7fELF\x02\x01")?;
+    h.strip_prefix(MAGIC)?.strip_prefix(&[2, 1])?;
     let half = |i| word(h, i, 2);
+    let (off, count) = program_table(h);
     matches!((half(16), half(18), half(54)), (2 | 3, 62, 56))
-        .then(|| (word(h, 24, 8), word(h, 32, 8) as u64, half(56)))
+        .then(|| (word(h, 24, 8), off as u64, count))
 }
 
 pub struct Sections<B, F> {
@@ -64,7 +113,7 @@ pub struct Symbol<'a> {
 // particular, the latter never have to load a host executable's device images.
 impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
     pub fn open(h: &[u8; 64], mut read: F) -> Option<Self> {
-        h.strip_prefix(b"\x7fELF")?;
+        h.strip_prefix(MAGIC)?;
         (matches!(h[4], 1 | 2) && h[5] == 1).then_some(())?;
         let width = 4 * h[4] as usize;
         let off = word(h, 24 + 2 * width, width);
