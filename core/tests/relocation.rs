@@ -136,7 +136,7 @@ fn linux_live_windows() {
         ([pac, stp, 0], 4, true),
         ([bti, pac, sub], 8, true),
     ] {
-        for (bytes, word) in src.chunks_exact_mut(4).zip(words) {
+        for (bytes, word) in src.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         page.plan.quiescent_live = false;

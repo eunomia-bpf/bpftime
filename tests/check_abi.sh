@@ -16,9 +16,17 @@ for symbol in $symbols; do
         END {exit found!=1}'
 done
 "$cc" -std=c11 -Wall -Werror -Iinclude -fsyntax-only -x c - <<'C'
+#define _GNU_SOURCE
 #include <stddef.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
 #include "inline_hook.h"
 #define CHECK(x) _Static_assert((x), #x)
+#ifdef __x86_64__
+CHECK(offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168 && SYS_rt_sigreturn == 15);
+#else
+CHECK(offsetof(ucontext_t, uc_mcontext.pc) == 440 && SYS_rt_sigreturn == 139);
+#endif
 #define AT(t,f,o) CHECK(offsetof(ih_##t,f)==o)
 CHECK(IH_QUIESCENT==1 && IH_LIVE==2 && IH_HOTPATCH==4 && IH_FAST_ABI==8 && IH_INT_ONLY==16 && IH_STACK_FRAME==32);
 CHECK(sizeof(ih_context)==368 && _Alignof(ih_context)==8);

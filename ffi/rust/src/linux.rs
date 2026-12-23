@@ -7,8 +7,24 @@ use super::{errno, layout, Result, ARM};
 use crate::engine::{abi, maps};
 use core::{arch::asm, ffi::CStr};
 
+#[path = "quiesce.rs"]
+mod quiesce;
+pub use quiesce::with_quiesced_threads;
+
 const NR: [usize; 6] = if ARM { abi::ARM_NR } else { abi::INTEL_NR };
 type Args = [usize; 6];
+#[repr(usize)]
+enum ThreadCall {
+    Action = abi::RT_SIGACTION[ARM as usize],
+    Pid = abi::GETPID[ARM as usize],
+    Tid = abi::GETTID[ARM as usize],
+    Tasks = abi::GETDENTS64[ARM as usize],
+    Signal = abi::TGKILL[ARM as usize],
+    Futex = abi::FUTEX[ARM as usize],
+    Clock = abi::CLOCK_GETTIME[ARM as usize],
+    Yield = abi::SCHED_YIELD[ARM as usize],
+}
+
 enum Call {
     Map(Args),
     Unmap(Args),
@@ -17,6 +33,7 @@ enum Call {
     Read(Args),
     Close(usize),
     Mask(Args),
+    Thread(ThreadCall, Args),
     #[cfg(target_arch = "x86_64")]
     Shadow(usize),
 }
@@ -35,6 +52,7 @@ unsafe fn syscall(call: Call) -> isize {
         Call::Read(a) => (NR[abi::SYS_READ], a),
         Call::Close(fd) => (NR[abi::SYS_CLOSE], [fd, 0, 0, 0, 0, 0]),
         Call::Mask(a) => (abi::sigprocmask(ARM), a),
+        Call::Thread(call, a) => (call as usize, a),
         #[cfg(target_arch = "x86_64")]
         Call::Shadow(ptr) => (abi::ARCH_PRCTL, [abi::SHSTK_STATUS, ptr, 0, 0, 0, 0]),
     };
@@ -98,13 +116,17 @@ impl Vm {
 /// Read a `/proc/self/*` pseudo-file with `O_CLOEXEC`, refusing stdio descriptors
 /// (`fd < 3`) and closing the descriptor unconditionally on every exit path.
 unsafe fn read_proc(path: &CStr, buf: *mut u8, len: usize, read_all: bool) -> Result<usize> {
+    with_proc(path, |fd| unsafe { read_fd(fd, buf, len, read_all) })
+}
+
+fn with_proc<T>(path: &CStr, read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
     let name = path.as_ptr() as usize;
     let fd = unsafe { syscall(Call::Open(abi::open_args(name))) };
     ensure!(fd >= 0, fd as i32);
     let result = if fd < abi::STDIO_FD_END {
         Err(abi::EBADF)
     } else {
-        unsafe { read_fd(fd as usize, buf, len, read_all) }
+        read(fd as usize)
     };
     unsafe {
         syscall(Call::Close(fd as usize));

@@ -313,13 +313,17 @@ unsafe fn patch_text(s: &Site, p: &patch::Patch, restore: bool) -> Result<i32> {
     } else {
         None
     };
-    let masked = !ARM && !restore && s.plan.quiescent_live;
+    let commit = || unsafe { commit_text(s, p, bytes, word, restore) };
+    let masked = !restore && s.plan.quiescent_live;
     unsafe {
         with_signal_guard(masked, || {
-            let quiet =
-                !masked || lifecycle::live_quiescent(s.plan.live, os::single_threaded(), true);
-            ensure!(quiet, abi::EOPNOTSUPP);
-            commit_text(s, p, bytes, word, restore)
+            if !masked || lifecycle::live_quiescent(s.plan.live, os::single_threaded(), true) {
+                return commit();
+            }
+            #[cfg(target_os = "linux")]
+            return os::with_quiesced_threads(p.at, p.at + p.len, commit);
+            #[cfg(not(target_os = "linux"))]
+            Err(abi::EOPNOTSUPP)
         })
     }
 }
@@ -571,11 +575,11 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
 
 unsafe fn build_trampoline(s: &mut Site) -> Result<()> {
     let result = unsafe { synthesize(s) };
-    if !ARM
+    if cfg!(target_os = "linux")
         && result == Err(abi::EOPNOTSUPP)
         && s.plan.live
         && !s.plan.hotpatch
-        && unsafe { os::single_threaded() }
+        && s.got_slot == 0
     {
         s.plan.quiescent_live = true;
         return unsafe { synthesize(s) };
