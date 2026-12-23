@@ -1,5 +1,15 @@
 //! NVIDIA host runtime. Only the runtime hooks and the loadable compiler
 //! implement a C ABI. The loader, mailbox and maps share native Rust types.
+// Each handle is constructed only after a successful acquisition.
+macro_rules! release_handle {
+    ($name:ident, $release:path) => {
+        impl Drop for $name {
+            fn drop(&mut self) {
+                unsafe { $release(self.0) };
+            }
+        }
+    };
+}
 mod device;
 mod elf;
 mod gdr;

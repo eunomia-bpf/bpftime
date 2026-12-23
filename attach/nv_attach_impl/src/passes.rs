@@ -21,26 +21,32 @@ extern "C" {
     fn ptx_free(s: *mut c_char);
     fn ptx_compile(words: *const u64, n: usize, sm: Str, name: Str, guard: bool) -> *mut c_char;
 }
-pub struct Library(usize);
-impl Library {
-    pub fn handle(&self) -> usize {
-        self.0
-    }
-    pub fn open(path: &CStr, flags: i32) -> Option<Self> {
-        let h = unsafe { dlopen(path.as_ptr(), flags) };
-        (h != 0).then(|| Self(h))
-    }
+pub struct Library(pub(super) usize);
+release_handle!(Library, dlclose);
+// The symbol table and its owner are created together. Missing required
+// exports close the library before returning from the loader.
+macro_rules! load_library {
+    ($path:expr, $flags:expr, $api:ident { $($field:ident: $name:literal $($required:ident)?),+ $(,)? }) => {{
+        let path: &std::ffi::CStr = $path;
+        unsafe {
+            let h = $crate::passes::dlopen(path.as_ptr(), $flags);
+            let library = (h != 0).then(|| $crate::passes::Library(h))?;
+            Some($api {
+                $($field: load_library!(@resolve h, $name $($required)?),)+
+                _lib: library,
+            })
+        }
+    }};
+    (@resolve $h:ident, $name:literal optional) => { $crate::passes::symbol($h, $name) };
+    (@resolve $h:ident, $name:literal) => { $crate::passes::symbol($h, $name)? };
 }
-// T must match the named function's ABI. Keep the library loaded for all calls.
+pub(crate) use load_library;
+// The named export must have the destination ABI. The caller owns the
+// library and keeps it loaded for the lifetime of the returned function.
 pub unsafe fn symbol<T: Copy>(lib: usize, name: &CStr) -> Option<T> {
     const { assert!(size_of::<T>() == size_of::<usize>()) }
     let p = dlsym(lib, name.as_ptr());
     (p != 0).then(|| std::mem::transmute_copy(&p))
-}
-impl Drop for Library {
-    fn drop(&mut self) {
-        unsafe { dlclose(self.0) };
-    }
 }
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
@@ -80,10 +86,11 @@ impl Pass {
             .split(':')
             .filter(|s| !s.is_empty())
             .filter_map(|s| {
-                Self::load(s).or_else(|| {
+                let pass = Self::load(s);
+                if pass.is_none() {
                     log(4, &format!("Cannot load PTX pass {s}"));
-                    None
-                })
+                }
+                pass
             })
             .collect()
     }
@@ -128,17 +135,17 @@ impl Compiler {
     pub fn load() -> Option<Self> {
         let path = ptx::setting("BPFTIME_PTX_COMPILER_LIB");
         let path = CString::new(path.as_deref().or(option_env!("NV_COMPILER"))?).ok()?;
-        let lib = Library::open(&path, 2)?;
-        unsafe {
-            Some(Self {
-                create: symbol(lib.0, c"nv_attach_impl_create_compiler")?,
-                destroy: symbol(lib.0, c"nv_attach_impl_destroy_compiler")?,
-                compile: symbol(lib.0, c"nv_attach_impl_compile")?,
-                error: symbol(lib.0, c"nv_attach_impl_get_error_log")?,
-                program: symbol(lib.0, c"nv_attach_impl_get_compiled_program")?,
-                _lib: lib,
-            })
-        }
+        load_library!(
+            &path,
+            2,
+            Self {
+                create: c"nv_attach_impl_create_compiler",
+                destroy: c"nv_attach_impl_destroy_compiler",
+                compile: c"nv_attach_impl_compile",
+                error: c"nv_attach_impl_get_error_log",
+                program: c"nv_attach_impl_get_compiled_program",
+            }
+        )
     }
     pub fn build(&self, source: &[u8], sm: &str, opt: bool) -> Option<Vec<u8>> {
         let ptx = CString::new(source).ok()?;
@@ -191,11 +198,16 @@ pub type Probes = BTreeMap<i32, Probe>;
 pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let name = CString::new(sm).ok()?;
     let entry = c"bpf_main".as_ptr();
-    let (ptr, n) = (words.as_ptr(), words.len());
     // Only the LLVM compiler returns owned text across this boundary.
     // Release it with the matching allocator even on invalid UTF-8.
     let body = unsafe {
-        let p = NonNull::new(ptx_compile(ptr, n, name.as_ptr(), entry, false))?;
+        let p = NonNull::new(ptx_compile(
+            words.as_ptr(),
+            words.len(),
+            name.as_ptr(),
+            entry,
+            false,
+        ))?;
         let text = CStr::from_ptr(p.as_ptr())
             .to_str()
             .ok()
@@ -225,6 +237,14 @@ pub struct Pipeline {
     pub cache: Cache,
 }
 impl Pipeline {
+    pub fn new(compiler: Compiler) -> Self {
+        Self {
+            passes: Pass::discover(),
+            compiler,
+            probes: Probes::new(),
+            cache: Cache::default(),
+        }
+    }
     #[forbid(unsafe_code)]
     pub fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
         let mut changed = HashSet::new();
@@ -295,8 +315,9 @@ impl Pipeline {
             }
             worker();
         });
-        let results = results.into_inner().unwrap();
         results
+            .into_inner()
+            .unwrap()
             .into_values()
             .map(|(elf, kernels)| {
                 changed.extend(kernels);

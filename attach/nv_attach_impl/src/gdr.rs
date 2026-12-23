@@ -1,6 +1,6 @@
 //! Optional GDRCopy read path. A device view owns its mapping exclusively,
 //! including while copying, so it needs no second reader or teardown protocol.
-use crate::passes::{symbol, Library};
+use crate::passes::{load_library, Library};
 use std::{
     cell::UnsafeCell,
     sync::{
@@ -43,22 +43,17 @@ fn api() -> Option<&'static Api> {
         let loaded = [c"libgdrapi.so", c"libgdrapi.so.2"]
             .iter()
             .find_map(|name| {
-                let library = Library::open(name, 1)?;
-                let lib = library.handle();
-                unsafe {
-                    Some(Api {
-                        open: symbol(lib, c"gdr_open")?,
-                        close: symbol(lib, c"gdr_close")?,
-                        pin: symbol(lib, c"gdr_pin_buffer")?,
-                        pin_v2: symbol(lib, c"gdr_pin_buffer_v2"),
-                        unpin: symbol(lib, c"gdr_unpin_buffer")?,
-                        map: symbol(lib, c"gdr_map")?,
-                        unmap: symbol(lib, c"gdr_unmap")?,
-                        info: symbol(lib, c"gdr_get_info")?,
-                        copy: symbol(lib, c"gdr_copy_from_mapping")?,
-                        _lib: library,
-                    })
-                }
+                load_library!(name, 1, Api {
+                    open: c"gdr_open",
+                    close: c"gdr_close",
+                    pin: c"gdr_pin_buffer",
+                    pin_v2: c"gdr_pin_buffer_v2" optional,
+                    unpin: c"gdr_unpin_buffer",
+                    map: c"gdr_map",
+                    unmap: c"gdr_unmap",
+                    info: c"gdr_get_info",
+                    copy: c"gdr_copy_from_mapping",
+                })
             });
         let _ = API.set(loaded);
     }

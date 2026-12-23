@@ -25,8 +25,8 @@ use std::{
 #[export_name = "process_attach_callbacks_suppressed"]
 static SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
-extern "C" {
-    fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> i32;
+unsafe extern "C" {
+    safe fn cuMemGetInfo_v2(free: &mut usize, total: &mut usize) -> i32;
     fn fork() -> i32;
     fn _exit(code: i32) -> !;
     fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
@@ -117,85 +117,89 @@ fn compile_map_lookup_program() {
 fn create(fd: i32, attr: MapAttr) -> i32 {
     unsafe { bpftime_maps_create(fd, c"nv_test".as_ptr(), attr) }
 }
-unsafe fn update(key: &u32, value: &u64) -> i64 {
-    bpftime_map_update_elem_with_origin(
-        7,
-        (key as *const u32).cast(),
-        (value as *const u64).cast(),
-        0,
-        true,
-    )
+
+// Each raw callback runs with exclusive access to this process's test
+// segment. The guard outlives all borrowed map and mailbox pointers.
+macro_rules! unsafe_shm_test {
+    ($name:ident, $state:ident, $body:block) => {
+        #[test]
+        fn $name() {
+            let $state = State::new();
+            unsafe { $body }
+        }
+    };
 }
-unsafe fn lookup(fd: i32, key: &u32) -> *const u8 {
-    bpftime_map_lookup_elem_with_origin(fd, (key as *const u32).cast(), true)
-}
-#[test]
-fn host_array_reopen_and_reuse() {
-    unsafe {
-        let state = State::new();
-        let objects = || {
-            std::fs::read_dir("/dev/shm")
-                .unwrap()
-                .flatten()
-                .filter(|f| {
-                    f.file_name()
-                        .as_encoded_bytes()
-                        .starts_with(state.name.as_bytes())
-                })
-                .count()
-        };
-        let baseline = objects();
-        assert!((1..=2).contains(&baseline));
-        let mut a = MapAttr {
-            ty: 1513,
-            key_size: 4,
-            value_size: 4,
-            max_ents: u32::MAX,
-            ..Default::default()
-        };
-        assert!(create(7, a) < 0);
+unsafe_shm_test!(host_array_reopen_and_reuse, state, {
+    let key = std::ptr::from_ref(&1u32).cast();
+    let lookup = |fd| bpftime_map_lookup_elem_with_origin(fd, key, true).cast::<u32>();
+    let update = |value: u32| {
+        bpftime_map_update_elem_with_origin(7, key, (&raw const value).cast(), 0, true)
+    };
+    let objects = || {
+        std::fs::read_dir("/dev/shm")
+            .unwrap()
+            .flatten()
+            .filter(|f| {
+                f.file_name()
+                    .as_encoded_bytes()
+                    .starts_with(state.name.as_bytes())
+            })
+            .count()
+    };
+    let baseline = objects();
+    assert!((1..=2).contains(&baseline));
+    let mut a = MapAttr {
+        ty: 1513,
+        key_size: 4,
+        value_size: 4,
+        max_ents: u32::MAX,
+        ..Default::default()
+    };
+    assert!(create(7, a) < 0);
+    assert!(bpftime_map_storage(7).is_null());
+    assert_eq!(objects(), baseline);
+    a.max_ents = 2;
+    for kind in [1513, 1512] {
+        a.ty = kind;
+        assert_eq!(create(7, a), 7);
+        assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
+        assert!(maps::bpftime_gpu_map_lookup(7, null(), true).is_null());
+        assert_eq!(maps::bpftime_gpu_map_update(7, null(), key, 0, true), -22);
+        assert_eq!(maps::bpftime_gpu_map_delete(7, null(), true), -22);
+        assert!(in_shm(bpftime_map_storage(7).cast()));
+        let p = lookup(7);
+        assert!(!p.is_null() && in_shm(p.cast()));
+        assert_eq!(*p, 0);
+        assert_eq!(update(42), 0);
+        assert_eq!(*p, 42);
+        let (base, _) = state_mapping().unwrap();
+        let pid = fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            bpftime_destroy_global_shm();
+            if crate::kernel::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+                _exit(1)
+            }
+            bpftime_initialize_global_shm(1);
+            let v = lookup(7);
+            if v.is_null() || *v != 42 || state_mapping().unwrap().0 == base {
+                _exit(2)
+            }
+            _exit(if update(43) == 0 { 0 } else { 3 });
+        }
+        let mut status = 0;
+        assert_eq!(waitpid(pid, &mut status, 0), pid);
+        assert_eq!(status, 0);
+        assert_eq!(*p, 43);
+        assert_eq!(maps_dup(7, 8), 8);
+        assert_eq!(bpftime_map_storage(7), bpftime_map_storage(8));
+        bpftime_close(7);
+        assert_eq!(lookup(8), p);
+        bpftime_close(8);
         assert!(bpftime_map_storage(7).is_null());
         assert_eq!(objects(), baseline);
-        a.max_ents = 2;
-        for kind in [1513, 1512] {
-            a.ty = kind;
-            assert_eq!(create(7, a), 7);
-            assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
-            assert!(in_shm(bpftime_map_storage(7).cast()));
-            let p = lookup(7, &1).cast::<u32>();
-            assert!(!p.is_null() && in_shm(p.cast()));
-            assert_eq!(*p, 0);
-            assert_eq!(update(&1, &42), 0);
-            assert_eq!(*p, 42);
-            let (base, _) = state_mapping().unwrap();
-            let pid = fork();
-            assert!(pid >= 0);
-            if pid == 0 {
-                bpftime_destroy_global_shm();
-                if crate::kernel::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
-                    _exit(1)
-                }
-                bpftime_initialize_global_shm(1);
-                let v = lookup(7, &1).cast::<u32>();
-                if v.is_null() || *v != 42 || state_mapping().unwrap().0 == base {
-                    _exit(2)
-                }
-                _exit(if update(&1, &43) == 0 { 0 } else { 3 });
-            }
-            let mut status = 0;
-            assert_eq!(waitpid(pid, &mut status, 0), pid);
-            assert_eq!(status, 0);
-            assert_eq!(*p, 43);
-            assert_eq!(maps_dup(7, 8), 8);
-            assert_eq!(bpftime_map_storage(7), bpftime_map_storage(8));
-            bpftime_close(7);
-            assert_eq!(lookup(8, &1), p.cast());
-            bpftime_close(8);
-            assert!(bpftime_map_storage(7).is_null());
-            assert_eq!(objects(), baseline);
-        }
     }
-}
+});
 
 fn array() -> MapAttr {
     MapAttr {
@@ -207,114 +211,104 @@ fn array() -> MapAttr {
         ..Default::default()
     }
 }
-#[test]
-fn gpu_ring_polls_the_published_map() {
+unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
     unsafe extern "C" fn emit(data: *const u8, len: u64, ctx: *mut ()) {
         if len == 8 {
             *ctx.cast::<u64>() += data.cast::<u64>().read_unaligned();
         }
     }
-    unsafe {
-        let _state = State::new();
-        let mut a = array();
-        a.ty = 1527;
-        a.gpu_thread_count = 1;
-        assert_eq!(create(7, a), 7);
-        let ring = maps::descriptors()[7].buffer as *mut u64;
-        assert!(!ring.is_null());
-        // Publish one record after the head, tail and dirty words.
-        ring.add(3).write(8);
-        ring.add(4).write(42);
-        ring.add(1).write(1);
-        let mut sum = 0u64;
-        for _ in 0..2 {
-            assert_eq!(
-                maps::bpftime_gpu_poll_ringbuf(7, (&raw mut sum).cast(), emit),
-                0
-            );
-            assert_eq!(sum, 42);
-        }
-        bpftime_close(7);
-        assert_eq!(
-            maps::bpftime_gpu_poll_ringbuf(7, (&raw mut sum).cast(), emit),
-            -9
-        );
+
+    let a = MapAttr {
+        ty: 1527,
+        gpu_thread_count: 1,
+        ..array()
+    };
+    assert_eq!(create(7, a), 7);
+    let ring = maps::descriptors()[7].buffer as *mut u64;
+    assert!(!ring.is_null());
+    // Publish one record after the head, tail and dirty words.
+    ring.add(3).write(8);
+    ring.add(4).write(42);
+    ring.add(1).write(1);
+    let mut sum = 0u64;
+    let poll =
+        |sum: &mut u64| maps::bpftime_gpu_poll_ringbuf(7, std::ptr::from_mut(sum).cast(), emit);
+    for _ in 0..2 {
+        assert_eq!(poll(&mut sum), 0);
+        assert_eq!(sum, 42);
     }
-}
+    bpftime_close(7);
+    assert_eq!(poll(&mut sum), -9);
+});
 
 fn available() -> usize {
     let (mut free, mut total) = (0, 0);
-    assert_eq!(unsafe { cuMemGetInfo_v2(&mut free, &mut total) }, 0);
+    assert_eq!(cuMemGetInfo_v2(&mut free, &mut total), 0);
     free
 }
 fn live(p: u64) -> bool {
     let mut owner = 0usize;
     unsafe { cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
 }
-#[test]
-fn gpu_watcher_stops_before_unmap() {
-    unsafe {
-        let _state = State::new();
-        let ctx = bpftime_gpu_create_attach_state().unwrap();
-        let host = ctx.host;
-        bpftime_gpu_start_watcher(&ctx);
-        (*host).op = 14;
-        (*host).request.store(1, Release);
-        for _ in 0..100 {
-            if (*host).response.load(Acquire) == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
+    let ctx = bpftime_gpu_create_attach_state().unwrap();
+    let host = ctx.host;
+    bpftime_gpu_start_watcher(&ctx);
+    (*host).op = 14;
+    (*host).request.store(1, Release);
+    for _ in 0..100 {
+        if (*host).response.load(Acquire) == 1 {
+            break;
         }
-        assert_eq!((*host).response.load(Acquire), 1);
-        bpftime_destroy_global_shm();
-        (*host).response.store(0, Release);
-        (*host).request.store(1, Release);
-        std::thread::sleep(Duration::from_millis(5));
-        assert_eq!((*host).response.load(Acquire), 0);
-        bpftime_gpu_destroy_attach_state(Some(ctx));
+        std::thread::sleep(Duration::from_millis(1));
     }
-}
-#[test]
-fn gpu_context_and_descriptor_reuse() {
-    unsafe {
-        let _state = State::new();
-        assert_eq!(device::cuInit(0), 0);
-        let a = array();
-        assert_eq!(create(7, a), 7);
-        assert_eq!(update(&0, &42), 0);
-        assert_eq!(maps_dup(7, 8), 8);
-        bpftime_close(7);
-        assert_eq!(create(7, a), 7);
-        let old = lookup(8, &0);
-        assert!(!old.is_null());
-        assert_eq!(*old.cast::<u64>(), 42);
-        bpftime_close(7);
-        bpftime_close(8);
-        assert_eq!(create(7, a), 7);
-        let before = available();
-        for fd in 8..12 {
-            assert_eq!(create(fd, a), fd)
-        }
-        assert!(before.saturating_sub(available()) < 32 << 20);
-        for fd in 7..12 {
-            bpftime_close(fd)
-        }
+    assert_eq!((*host).response.load(Acquire), 1);
+    bpftime_destroy_global_shm();
+    (*host).response.store(0, Release);
+    (*host).request.store(1, Release);
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!((*host).response.load(Acquire), 0);
+    bpftime_gpu_destroy_attach_state(Some(ctx));
+});
+unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
+    assert_eq!(device::cuInit(0), 0);
+    let a = array();
+    assert_eq!(create(7, a), 7);
+    let key = std::ptr::from_ref(&0u32).cast();
+    let value = std::ptr::from_ref(&42u64).cast();
+    assert_eq!(
+        bpftime_map_update_elem_with_origin(7, key, value, 0, true),
+        0
+    );
+    assert_eq!(maps_dup(7, 8), 8);
+    bpftime_close(7);
+    assert_eq!(create(7, a), 7);
+    let old = bpftime_map_lookup_elem_with_origin(8, key, true);
+    assert!(!old.is_null());
+    assert_eq!(*old.cast::<u64>(), 42);
+    bpftime_close(7);
+    bpftime_close(8);
+    assert_eq!(create(7, a), 7);
+    let before = available();
+    for fd in 8..12 {
+        assert_eq!(create(fd, a), fd)
     }
-}
-#[test]
-fn gpu_close_releases_device_buffer() {
-    unsafe {
-        let _state = State::new();
-        let mut a = array();
-        a.value_size = 1 << 20;
-        a.max_ents = 256;
-        assert_eq!(create(7, a), 7);
-        let before = available();
-        bpftime_close(7);
-        assert!(available() >= before + (128 << 20));
+    assert!(before.saturating_sub(available()) < 32 << 20);
+    for fd in 7..12 {
+        bpftime_close(fd)
     }
-}
+});
+unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
+    let a = MapAttr {
+        value_size: 1 << 20,
+        max_ents: 256,
+        ..array()
+    };
+    assert_eq!(create(7, a), 7);
+    let before = available();
+    bpftime_close(7);
+    assert!(available() >= before + (128 << 20));
+});
 #[test]
 fn gpu_import_lives_until_final_close() {
     unsafe {
@@ -353,31 +347,22 @@ fn gpu_import_lives_until_final_close() {
         assert!(!live(p));
     }
 }
-#[test]
-fn gpu_retirement_invalidates_cached_address() {
-    unsafe {
-        let _state = State::new();
-        assert_eq!(create(7, array()), 7);
-        let map = bpftime_map_storage(7).cast();
-        let p = maps::address(map, false);
-        assert!(live(p));
-        maps::release(&*map, true);
-        assert_eq!(maps::address(map, false), 0);
-        assert!(!live(p));
-        assert_eq!(maps::address(map, false), 0);
-        bpftime_close(7);
-    }
-}
+unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
+    assert_eq!(create(7, array()), 7);
+    let map = &*bpftime_map_storage(7).cast::<maps::Map>();
+    let p = map.device_address(false);
+    assert!(live(p));
+    maps::release(map, true);
+    assert_eq!(map.device_address(false), 0);
+    assert!(!live(p));
+    assert_eq!(map.device_address(false), 0);
+    bpftime_close(7);
+});
 
 #[test]
 fn bundled_passes_select_and_patch_only_matching_kernels() {
-    use passes::{Pass, Pipeline, Probe};
-    let mut pipeline = Pipeline {
-        passes: Pass::discover(),
-        compiler: Compiler::load().unwrap(),
-        cache: Default::default(),
-        probes: Default::default(),
-    };
+    use passes::{Pipeline, Probe};
+    let mut pipeline = Pipeline::new(Compiler::load().unwrap());
     let select = |ty, name| {
         pipeline
             .passes

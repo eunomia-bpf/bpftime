@@ -6,7 +6,7 @@ use crate::{
     log,
     mailbox::Context,
     maps::{self, Info},
-    passes::{self, Compiler, Pass, Pipeline, Probes},
+    passes::{self, Compiler, Pipeline, Probes},
     ptx::{self, Sources},
     Addr, Str,
 };
@@ -58,12 +58,12 @@ extern "C" {
     ) -> *mut std::ffi::c_char;
 }
 struct Module(usize);
+struct Event(usize);
+// CPU tests use synthetic handles and do not link the driver.
 #[cfg(any(not(test), native))]
-impl Drop for Module {
-    fn drop(&mut self) {
-        unsafe { cuModuleUnload(self.0) };
-    }
-}
+release_handle!(Module, cuModuleUnload);
+#[cfg(any(not(test), native))]
+release_handle!(Event, cuEventDestroy_v2);
 impl Module {
     // Only compiler-produced cubins reach this loader. The driver copies
     // both globals synchronously while the slices are still borrowed.
@@ -71,21 +71,21 @@ impl Module {
         if image.is_empty() {
             return None;
         }
-        let data = image.as_ptr();
-        let handle = output(|p| unsafe { cuModuleLoadData(p, data) })?;
-        (handle != 0).then_some(())?;
-        let module = Self(handle);
-        if mailbox != 0 {
-            let copy = |name: &CStr, src, len| {
-                let (ptr, bytes) = module.global(name)?;
-                (bytes <= len && unsafe { device::cuMemcpyHtoD_v2(ptr, src, bytes) } == 0)
-                    .then_some(())
-            };
-            let data = mailbox.to_ne_bytes();
-            copy(c"constData", data.as_ptr(), data.len())?;
-            copy(c"map_info", maps.as_ptr().cast(), size_of_val(maps))?;
+        // Copy only the extent exported by the loaded module.
+        unsafe {
+            let handle = output(|p| cuModuleLoadData(p, image.as_ptr())).filter(|&h| h != 0)?;
+            let module = Self(handle);
+            if mailbox != 0 {
+                let copy = |name: &CStr, src, len| {
+                    let (ptr, bytes) = module.global(name)?;
+                    (bytes <= len && device::cuMemcpyHtoD_v2(ptr, src, bytes) == 0).then_some(())
+                };
+                let data = mailbox.to_ne_bytes();
+                copy(c"constData", data.as_ptr(), data.len())?;
+                copy(c"map_info", maps.as_ptr().cast(), size_of_val(maps))?;
+            }
+            Some(module)
         }
-        Some(module)
     }
     fn function(&self, name: &CStr) -> Option<usize> {
         output(|p| unsafe { cuModuleGetFunction(p, self.0, name.as_ptr()) }).filter(|&f| f != 0)
@@ -94,13 +94,6 @@ impl Module {
         let (mut base, mut len) = (0, 0);
         (unsafe { cuModuleGetGlobal_v2(&mut base, &mut len, self.0, name.as_ptr()) } == 0)
             .then_some((base, len))
-    }
-}
-struct Event(usize);
-#[cfg(any(not(test), native))]
-impl Drop for Event {
-    fn drop(&mut self) {
-        unsafe { cuEventDestroy_v2(self.0) };
     }
 }
 #[derive(Default)]
@@ -150,18 +143,19 @@ core::arch::global_asm!(
     "nv_entered: .zero 1",
     ".popsection"
 );
-struct Guard(*mut u8);
+struct Guard(&'static std::cell::Cell<u8>);
 impl Guard {
     fn enter() -> Option<Self> {
         unsafe {
-            let slot = tls!("nv_entered", u8);
+            // This thread's static TLS byte is shared only through Cell.
+            let slot = &*tls!("nv_entered", std::cell::Cell<u8>);
             (slot.replace(1) == 0).then(|| Self(slot))
         }
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        unsafe { self.0.write(0) }
+        self.0.set(0)
     }
 }
 type Backend = RwLock<Option<Runtime>>;
@@ -220,14 +214,18 @@ fn missing<'a>(
     })
 }
 impl Runtime {
-    pub unsafe fn record(&self, stream: usize) {
-        let Some(event) = output(|p| cuEventCreate(p, 2)).filter(|&e| e != 0) else {
-            return;
-        };
-        let event = Event(event);
-        if cuEventRecord(event.0, stream) == 0 {
-            self.session.events.lock().unwrap().insert(stream, event);
+    pub unsafe fn launched(&self, stream: usize, rc: i32) -> i32 {
+        if rc == 0 {
+            if let Some(event) = output(|p| cuEventCreate(p, 2))
+                .filter(|&e| e != 0)
+                .map(Event)
+            {
+                if cuEventRecord(event.0, stream) == 0 {
+                    self.session.events.lock().unwrap().insert(stream, event);
+                }
+            }
         }
+        rc
     }
     fn drain(&mut self) {
         let events = self.session.events.get_mut().unwrap();
@@ -273,20 +271,19 @@ impl Runtime {
             s.driver_modules.insert(handle, modules);
             return Some(());
         }
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(images.len());
         for image in images {
             if let Some(&id) = s.pool.get(&image) {
                 ids.push(id);
                 continue;
             }
-            let module = load(&image).or_else(|| {
+            let Some(module) = load(&image) else {
                 log(4, "Cannot load patched CUDA module");
-                None
-            })?;
-            let id = s.modules.len();
+                return None;
+            };
+            ids.push(s.modules.len());
+            s.pool.insert(image, s.modules.len());
             s.modules.push(module);
-            s.pool.insert(image, id);
-            ids.push(id);
         }
         for &id in &ids {
             s.functions.extend(kernels.iter().filter_map(|kernel| {
@@ -324,7 +321,13 @@ impl Runtime {
         self.session.loaded = loaded;
         if ingested {
             for (program, kernel) in missing(&self.pipeline.probes, &self.session.changed) {
-                log(3,&format!("No PTX pass instrumented kernel {kernel} (program {}) in loaded CUDA modules",program.to_string_lossy()));
+                log(
+                    3,
+                    &format!(
+                        "No PTX pass instrumented kernel {kernel} (program {}) in loaded CUDA modules",
+                        program.to_string_lossy()
+                    ),
+                );
             }
         }
     }
@@ -409,40 +412,14 @@ impl Runtime {
         }
         let name = CString::new(s.images.resolve(addr, symbol)?.as_ref()).ok()?;
         let find = |p| s.modules.iter().find_map(|m| m.global(p));
-        if let Some(pair) = find(&name) {
-            return Some(pair);
-        }
-        // The demangler allocates a NUL-terminated string with malloc.
-        unsafe {
+        // __cxa_demangle returns a malloc-owned string.
+        find(&name).or_else(|| unsafe {
             let raw = __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut());
             let raw = std::ptr::NonNull::new(raw)?;
             let result = find(CStr::from_ptr(raw.as_ptr()));
             passes::free(raw.as_ptr().cast());
             result
-        }
-    }
-    fn run(&self, name: &CStr, dims: &[i32; 7]) -> Option<()> {
-        let mut probes = self.pipeline.probes.values();
-        let probe = probes.find(|p| p.program.as_c_str() == name)?;
-        if dims[0] < 1 {
-            return None;
-        }
-        let [n, gx, gy, gz, bx, by, bz] = dims.map(|i| i as u32);
-        let arch = ptx::arch();
-        let code = passes::direct(&probe.words, &arch)?;
-        let elf = self.pipeline.compiler.build(&code, &arch, false)?;
-        device::ensure_context();
-        let m = Module::load(&elf, self.mailbox, &self.maps)?;
-        let f = m.function(c"bpf_main")?;
-        for _ in 0..n {
-            if unsafe {
-                cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) != 0
-                    || cuCtxSynchronize() != 0
-            } {
-                return None;
-            }
-        }
-        Some(())
+        })
     }
 }
 
@@ -456,14 +433,18 @@ unsafe extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
     let Ok(input) = CStr::from_ptr(arg).to_str() else {
         return -22;
     };
-    let names = input.split(',').filter(|s| !s.is_empty());
-    let names: Vec<_> = names.map(str::to_owned).collect();
+    let names: Vec<_> = input
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // Ops transfers one pointer-sized owner to the event's free callback.
     *out = Box::into_raw(Box::new(names)).cast();
     0
 }
-extern "C" fn free_event(event: Addr) {
+unsafe extern "C" fn free_event(event: Addr) {
     if !event.is_null() {
-        unsafe { drop(Box::from_raw(event.cast::<Vec<String>>())) }
+        drop(Box::from_raw(event.cast::<Vec<String>>()));
     }
 }
 unsafe extern "C" fn detach(obj: Addr, id: i32) -> i32 {
@@ -589,12 +570,7 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
     let ready = Compiler::load().and_then(|compiler| {
         Some(Runtime {
             hooks: Hooks::install()?,
-            pipeline: Pipeline {
-                passes: Pass::discover(),
-                compiler,
-                probes: Default::default(),
-                cache: Default::default(),
-            },
+            pipeline: Pipeline::new(compiler),
             next_id: 1,
             mailbox: 0,
             maps: Vec::new(),
@@ -627,6 +603,14 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
     Arc::into_raw(runtime).cast_mut().cast()
 }
 
+struct AttachContext(Addr);
+release_handle!(AttachContext, bpftime_ctx_destroy);
+impl AttachContext {
+    fn new() -> Option<Self> {
+        let ctx = bpftime_attach_ctx_create();
+        (!ctx.is_null()).then(|| Self(ctx))
+    }
+}
 /// # Safety
 /// Provide a NUL-terminated `name` and an aligned, readable `dims` array
 /// of seven `i32` values for the duration of the call.
@@ -634,16 +618,37 @@ pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
     if name.is_null() {
         return 1;
     }
-    let ctx = bpftime_attach_ctx_create();
-    if ctx.is_null() {
+    let Some(ctx) = AttachContext::new() else {
+        return 1;
+    };
+    if bpftime_cuda_factory(ctx.0).is_null()
+        || bpftime_attach_ctx_init_from_handlers(ctx.0, null_mut()) != 0
+    {
         return 1;
     }
-    let obj = bpftime_cuda_factory(ctx);
-    let ok = !obj.is_null()
-        && bpftime_attach_ctx_init_from_handlers(ctx, null_mut()) == 0
-        && read(|r| r.run(CStr::from_ptr(name), dims)).is_some();
-    bpftime_ctx_destroy(ctx);
-    i32::from(!ok)
+    let name = CStr::from_ptr(name);
+    let ran = read(|r| {
+        let probe = r
+            .pipeline
+            .probes
+            .values()
+            .find(|p| p.program.as_c_str() == name)?;
+        (dims[0] > 0).then_some(())?;
+        let [n, gx, gy, gz, bx, by, bz] = dims.map(|i| i as u32);
+        let arch = ptx::arch();
+        let code = passes::direct(&probe.words, &arch)?;
+        let elf = r.pipeline.compiler.build(&code, &arch, false)?;
+        device::ensure_context();
+        let m = Module::load(&elf, r.mailbox, &r.maps)?;
+        let f = m.function(c"bpf_main")?;
+        (0..n)
+            .all(|_| {
+                cuLaunchKernel(f, gx, gy, gz, bx, by, bz, 0, 0, 0, 0) == 0
+                    && cuCtxSynchronize() == 0
+            })
+            .then_some(())
+    });
+    i32::from(ran.is_none())
 }
 
 #[cfg(all(test, not(native)))]
@@ -693,12 +698,11 @@ fn backend_can_register_again_after_teardown() {
     unsafe {
         let _lock = crate::native::SHM.lock().unwrap();
         for _ in 0..2 {
-            let ctx = bpftime_attach_ctx_create();
-            assert!(!ctx.is_null());
-            let obj = bpftime_cuda_factory(ctx);
+            let ctx = AttachContext::new().unwrap();
+            let obj = bpftime_cuda_factory(ctx.0);
             assert!(bpftime_gpu_is_nv_backend(obj));
             assert!((*obj.cast::<Backend>()).read().unwrap().is_some());
-            bpftime_ctx_destroy(ctx);
+            drop(ctx);
             assert!(!bpftime_gpu_is_nv_backend(obj));
         }
     }
