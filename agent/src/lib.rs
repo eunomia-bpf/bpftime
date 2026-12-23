@@ -93,11 +93,10 @@ const REFRESH: i32 = 0;
 const DETACH: i32 = 1;
 const LATE: i32 = 2;
 
-#[allow(unsafe_code)]
-unsafe fn detach(ctx: Ptr) -> i32 {
+fn detach(ctx: Ptr) -> i32 {
     ACTIVE.store(0, Release);
     // Refresh reuses this mapping. Keep its PID registered until exit.
-    core::ptr::NonNull::new(ctx).map_or(0, |_| unsafe { bpftime_attach_ctx_destroy_all(ctx) })
+    core::ptr::NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
 }
 
 #[allow(unsafe_code)]
@@ -113,12 +112,12 @@ fn refresh(data: &[u8]) -> i32 {
         if !ctx.is_null() {
             // Trace registration is last. Retire a partially registered
             // context instead of starting an uninitialized trace.
-            if !cfg!(target_os = "linux") || !unsafe { bpftime_backend(ctx, 2) }.is_null() {
-                let rc = unsafe { detach(ctx) };
+            if !cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null() {
+                let rc = detach(ctx);
                 return_if!(rc != 0, rc);
                 return unsafe { arm(ctx) };
             }
-            let rc = unsafe { bpftime_attach_ctx_destroy(ctx) };
+            let rc = bpftime_attach_ctx_destroy(ctx);
             return_if!(rc < 0, rc);
             PRELOAD_CTX.store(null_mut(), Release);
         }
@@ -130,7 +129,7 @@ fn refresh(data: &[u8]) -> i32 {
             }
             // A busy callback still pins the mapping. Keep the context so a
             // retry must detach it before reusing the mapping.
-            let rc = unsafe { bpftime_attach_ctx_destroy(ctx) };
+            let rc = bpftime_attach_ctx_destroy(ctx);
             return_if!(rc < 0, rc);
             PRELOAD_CTX.store(null_mut(), Release);
         }
@@ -185,7 +184,7 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     unsafe { suppress_callbacks(old) };
     let pid = getpid();
     if rc < 0 || !bpftime_agent_pid(pid, true) {
-        unsafe { bpftime_attach_ctx_destroy_all(ctx) };
+        bpftime_attach_ctx_destroy_all(ctx);
         return if rc < 0 { rc } else { -11 };
     }
     ACTIVE.store(pid, Release);
@@ -217,8 +216,8 @@ fn update_session(op: i32, data: &[u8]) -> i32 {
         let ctx = PRELOAD_CTX.load(Acquire);
         match op {
             REFRESH => refresh(data),
-            DETACH => unsafe { detach(ctx) },
-            LATE if active_here() => unsafe { bpftime_attach_ctx_attach_uninstantiated(ctx) },
+            DETACH => detach(ctx),
+            LATE if active_here() => bpftime_attach_ctx_attach_uninstantiated(ctx),
             LATE => 0,
             _ => INVALID,
         }

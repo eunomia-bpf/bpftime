@@ -16,7 +16,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{null_mut, NonNull};
 use entry::Object;
 type Target = entry::Handle;
-const TYPES: [i32; 4] = [6, 7, 1008, 1009];
+use bpftime_runtime::UPROBE_TYPES as TYPES;
 const OVERRIDE: i32 = 1008;
 
 #[derive(Default)]

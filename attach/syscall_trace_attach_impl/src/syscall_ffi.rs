@@ -76,7 +76,7 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
         stack: None,
     };
     // A linked device factory can already own kprobe and kretprobe.
-    let free = unsafe { bpftime_backend(ctx, 8) }.is_null();
+    let free = bpftime_backend(ctx, 8).is_null();
     unsafe { ops.register(ctx, if free { &[2, 8, 9] } else { &[2] }, t.cast()) }
 }
 
@@ -133,20 +133,14 @@ pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
 
 impl Dispatch {
     pub fn with_override(&self, run: impl FnOnce()) -> Option<i64> {
-        unsafe extern "C" fn set(out: Addr, _: u64, value: u64) {
-            unsafe { out.cast::<Option<i64>>().write(Some(value as i64)) };
-        }
         let mut value = None;
         let state = bpftime_callback_state();
         return_if!(state.is_null(), None);
         let slot = unsafe { &*(&raw mut (*state).override_cb).cast::<Cell<Override>>() };
-        let old = slot.replace(Override {
-            set: Some(set),
-            data: (&raw mut value).cast(),
-        });
+        let old = slot.replace(Override::capture(&mut value));
         run();
         slot.set(old);
-        value
+        value.map(|v| v as i64)
     }
 }
 impl Trace {

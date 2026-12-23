@@ -113,6 +113,8 @@ pub fn slot(size: u32, insn: Option<Instruction>) -> Result<MappedRegion, i32> {
 }
 
 pub struct Code {
+    pub older: Option<&'static Code>,
+    pub calls: AtomicPtr<Dispatch>,
     pub addr: usize,
     pub insn: Instruction,
     pub slot: Option<MappedRegion>,
@@ -136,6 +138,8 @@ impl Code {
             .then(|| slot(size, Some(insn)))
             .transpose()?;
         Ok(Self {
+            older: unsafe { CODE.load(Acquire).as_ref() },
+            calls: AtomicPtr::default(),
             addr,
             insn,
             slot,
@@ -160,7 +164,7 @@ impl Code {
     }
     // Track actual instruction and permission state separately.
     pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
-        return_if!(arm && self.armed.load(Relaxed), Ok(()));
+        return_if!(arm == self.armed.load(Relaxed), self.repair());
         let pages = self.pages();
         let n = pages.iter().take_while(|p| p.set(PROT_WRITE)).count();
         let mut failed = n != pages.len();

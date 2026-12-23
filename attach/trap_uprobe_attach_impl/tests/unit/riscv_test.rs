@@ -47,8 +47,9 @@ fn emulation() {
     let _guard = REGISTRY.lock().unwrap();
     HITS.store(0, Relaxed);
     let mut hits = 0;
+    let mut ids = std::vec::Vec::new();
     let mut probe = |f: extern "C" fn(u64, u64) -> u64, cases: &[(u64, u64, u64)]| {
-        arm(f as usize, ENTRY, count);
+        ids.push(arm(f as usize, ENTRY, count));
         for &(a, b, want) in cases {
             assert_eq!(f(a, b), want);
             hits += 1;
@@ -62,21 +63,21 @@ fn emulation() {
     probe(cj, &[(1, 0, 8)]);
     probe(cbnez, &[(0, 0, 1), (3, 0, 2)]);
     let to = helper as *const () as u64;
-    arm(cjr as *const () as usize, ENTRY, count);
-    arm(cjr as *const () as usize, RETURN, |r| {
+    ids.push(arm(cjr as *const () as usize, ENTRY, count));
+    ids.push(arm(cjr as *const () as usize, RETURN, |r| {
         if arch::retval(r) == 1005 {
             count(r)
         } else {
             -1
         }
-    });
+    }));
     assert_eq!(cjr(5, to), 1005);
     assert_eq!(HITS.load(Relaxed), 12);
-    arm(jalr as *const () as usize, ENTRY, count);
+    ids.push(arm(jalr as *const () as usize, ENTRY, count));
     assert_eq!(jalr(6, to), 1006);
     assert_eq!(HITS.load(Relaxed), 13);
-    for f in [auipc, jal, beqz, bge, cj, cbnez, cjr, jalr] {
-        detach(f as usize, 0);
+    for id in ids {
+        detach(id);
     }
     for p in [
         0,
@@ -103,12 +104,12 @@ fn split_branch() {
     let p = split(branch as *const () as usize);
     let before = SPLITS.load(Relaxed);
     HITS.store(0, Relaxed);
-    arm(p, ENTRY, count);
+    let id = arm(p, ENTRY, count);
     assert_eq!(SPLITS.load(Relaxed), before + 1);
     assert_eq!(branch(0, 0), 2);
     assert_eq!(branch(5, 0), 1);
     assert_eq!(HITS.load(Relaxed), 2);
-    detach(p, ENTRY);
+    detach(id);
     assert_eq!(SPLITS.load(Relaxed), before + 2);
     assert_eq!(branch(0, 0), 2);
     assert_eq!(HITS.load(Relaxed), 2);

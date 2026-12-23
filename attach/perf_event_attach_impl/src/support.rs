@@ -90,7 +90,7 @@ impl Default for Collector {
         let ctx = bpftime_attach_ctx_create();
         let sampler = bpftime_perf_event_new();
         assert!(!ctx.is_null() && !sampler.is_null());
-        assert_eq!(unsafe { bpftime_ctx_run(ctx, 2, -1) }, 0);
+        assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
         Self { sampler, ctx }
     }
 }
@@ -102,7 +102,7 @@ impl Collector {
         unsafe { bpftime_perf_event_poll(self.sampler, only_async) }
     }
     pub fn program(&self, fd: i32) -> *mut ProgState {
-        let prog = unsafe { bpftime_program(self.ctx, fd) };
+        let prog = bpftime_program(self.ctx, fd);
         assert!(!prog.is_null());
         prog
     }

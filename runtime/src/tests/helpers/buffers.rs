@@ -154,6 +154,6 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     assert_eq!(stored(), frames[1]);
     frames.clear();
     assert!(stack_id(1024) >= 0);
-    GLOBAL.store(null_mut(), Release);
+    assert_eq!(close_context(context()), 0);
     bpftime_close(fd);
 });

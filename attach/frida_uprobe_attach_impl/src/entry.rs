@@ -131,25 +131,17 @@ unsafe fn invoke(ctx: &Invocation, entry: Target, phase: i32, cb: Override) {
             (*state).cpu_context = cpu.as_ptr();
         }
         let addr = ctx.function as usize;
-        let ip = mem::replace(&mut (*state).ip, if phase == OVERRIDE { 0 } else { addr });
+        let ip = if phase == OVERRIDE { 0 } else { addr };
         let d = entry.cast::<Dispatch>().as_ref();
-        d.invoke(state, || registers(cpu), &[phase], [OVERRIDE, TYPES[3]], cb);
-        (*state).ip = ip;
+        d.invoke(state, || registers(cpu), phase, ip, cb);
         (*state).cpu_context = ptr::null();
         (*state).depth = 0;
     }
 }
-unsafe extern "C" fn set_result(data: Ptr, _: u64, value: u64) {
-    unsafe { data.cast::<Option<u64>>().write(Some(value)) };
-}
-
 unsafe extern "C" fn override_handler() -> Ptr {
     let ctx = some_or_return!(current(), null_mut());
     let mut result: Option<u64> = None;
-    let cb = Override {
-        set: Some(set_result),
-        data: ptr::from_mut(&mut result).cast(),
-    };
+    let cb = Override::capture(&mut result);
     unsafe {
         let entry = gum_invocation_context_get_replacement_data(ctx);
         invoke(ctx.as_ref(), entry, OVERRIDE, cb);

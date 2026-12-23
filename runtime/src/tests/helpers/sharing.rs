@@ -270,7 +270,7 @@ fixture!(isolated, concurrent_registration, || unsafe {
     let ops: Ops = core::mem::zeroed();
     let ctx = create_context();
     crate::tests::parallel(8, |i| {
-        let ptr = GLOBAL.load(Acquire).cast();
+        let ptr = context();
         let ty = i as i32;
         let obj = core::ptr::without_provenance_mut(i as usize + 1);
         let publish = || ops.publish(ptr, &[ty, ty + 10], obj, None::<fn()>);
@@ -282,34 +282,22 @@ fixture!(isolated, concurrent_registration, || unsafe {
     assert_eq!((*ctx.cast::<Context>()).backends().count(), 8);
 });
 
-#[test]
-fn failed_arm_discards_target() {
-    extern "C" fn callback(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        0
-    }
-    let points = Points::<i32>::new();
-    let key = (null_mut(), 6);
-    let rc = unsafe { points.attach(key, 6, (callback, null_mut()), |_, _, _| (INVALID, false)) };
-    assert_eq!(rc, Err(INVALID));
-    assert!(points.first.get().is_null());
-}
-
 #[cfg(map_fixtures)]
 fixture!(isolated, destroy_excludes_attached_program, || unsafe {
     extern "C" fn destroy(_: Ptr) {
-        current(|ctx| assert!(ctx.is_none()));
+        current(|| assert!(context().is_null()));
     }
     let ctx = create_context();
     let mut ops: Ops = core::mem::zeroed();
     ops.destroy = Some(destroy);
     assert_eq!(ops.publish(ctx, &[2], null_mut(), None::<fn()>), 0);
-    current(|live| {
-        let close = || bpftime_attach_ctx_destroy(GLOBAL.load(Acquire).cast());
+    current(|| {
+        let close = || bpftime_attach_ctx_destroy(context());
         assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
         bpftime_ctx_destroy(ctx);
-        assert_eq!(GLOBAL.load(Acquire).cast(), ctx);
-        assert!(live.is_some());
+        assert_eq!(context(), ctx);
+        assert_eq!(CTX.backends().count(), 1);
     });
     bpftime_ctx_destroy(ctx);
-    assert!(GLOBAL.load(Acquire).is_null());
+    assert!(context().is_null());
 });

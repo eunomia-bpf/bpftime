@@ -11,9 +11,11 @@ use core::ptr;
 use verihook::*;
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
+#[cfg(test)]
 const FILTER: i32 = 1008;
+#[cfg(test)]
 const REPLACE: i32 = 1009;
-const TYPES: [i32; 4] = [ENTRY, LEAVE, FILTER, REPLACE];
+use bpftime_runtime::UPROBE_TYPES as TYPES;
 
 const OPS: Ops = Ops {
     attach: Some(attach),
@@ -125,19 +127,12 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
     let Some(state) = enter() else { return };
     let saved = replace(&mut (*state).cpu_context, c.cast());
-    let ip = replace(&mut (*state).ip, (*c).ip as usize);
     let cb = Override {
         set: Some(set_result),
         data: c.cast(),
     };
-    let phases: &[i32] = if KIND == LEAVE {
-        &[LEAVE]
-    } else {
-        &[ENTRY, FILTER]
-    };
     let regs = || registers(&*c, KIND == LEAVE);
-    (*site.cast::<Dispatch>()).invoke(state, regs, phases, [FILTER, REPLACE], cb);
-    (*state).ip = ip;
+    (*site.cast::<Dispatch>()).invoke(state, regs, KIND, (*c).ip as usize, cb);
     (*state).cpu_context = saved;
     (*state).depth = 0;
 }
