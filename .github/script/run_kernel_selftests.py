@@ -120,6 +120,16 @@ def rm_quiet(*paths):
             os.remove(p)
 
 
+def btf_env():
+    # Upstream skeletons need kernel symbols missing from bpftime's built-in BTF.
+    path = os.environ.get("BPFTIME_BTF_PATH")
+    if path is None:
+        path = "/sys/kernel/btf/vmlinux"
+        if not os.path.exists(path):
+            return {}
+    return {"BPFTIME_BTF_PATH": path}
+
+
 def run_test_progs(a, ks):
     tp = a.test_progs_bin or os.path.join(ks, "test_progs")
     known = [l.strip() for l in subprocess.check_output([tp, "--list"], text=True).splitlines() if l.strip()]
@@ -130,12 +140,22 @@ def run_test_progs(a, ks):
         if stale := sorted(set(TEST_PROGS_MANIFEST) - set(known)):
             sys.exit(f"stale TEST_PROGS_MANIFEST entries: {stale}")
 
+    # AppArmor can allow unshare but deny the mount namespace restore in test_progs.
+    probe = ["python3", "-c", (
+        'import ctypes, os; fd = os.open("/proc/self/ns/mnt", os.O_RDONLY); '
+        'raise SystemExit(0 if ctypes.CDLL(None).setns(fd, 0x20000) == 0 else 1)'
+    )]
     if os.geteuid() == 0:
-        prefix = ["env"]
-    elif subprocess.run(["unshare", "-Urn", "true"], capture_output=True).returncode == 0:
-        prefix = ["unshare", "-Urn", "env"]
+        candidates = [["env"], ["unshare", "-Urnm", "env"]]
     else:
-        prefix = ["sudo", "-n", "env"]
+        candidates = [["unshare", "-Urnm", "env"], ["sudo", "-n", "env"], ["env"]]
+    for prefix in candidates:
+        with contextlib.suppress(OSError):
+            if subprocess.run(prefix + probe, capture_output=True).returncode == 0:
+                break
+    else:
+        prefix = ["env"]
+    prefix.extend(f"{key}={value}" for key, value in btf_env().items())
     ss = os.path.abspath(a.syscall_server)
     targets = [n for n in known if n in TEST_PROGS_MANIFEST and (
         TEST_PROGS_MANIFEST[n][0] == "pass" if a.fast else TEST_PROGS_MANIFEST[n][0] != "not_applicable")]
@@ -145,7 +165,7 @@ def run_test_progs(a, ks):
         shm = f"bpftime_tp_{os.getpid()}_{i}"
         jpath = os.path.join(tempfile.gettempdir(), f"{shm}.json")
         rm_quiet(jpath, "/dev/shm/" + shm)
-        rc, _, _ = run_cmd(prefix + [
+        rc, out, err = run_cmd(prefix + [
             f"LD_PRELOAD={ss}", f"BPFTIME_GLOBAL_SHM_NAME={shm}",
             f"BPFTIME_LOG_OUTPUT={os.environ.get('BPFTIME_LOG_OUTPUT', '/dev/null')}",
             # test_loader runs the "<desc> @unpriv" variants only where the host
@@ -164,6 +184,9 @@ def run_test_progs(a, ks):
         print(f"[test_progs] {name:38s} expected={exp:6s} actual={st:7s} subtests_ok={row['subtests_ok']}", flush=True)
         if exp == "pass" and not ok:
             regs.append(row)
+            tail = "\n".join(s for s in (err, out) if s).splitlines()[-20:]
+            if tail:
+                print("\n".join(tail)[-4000:], flush=True)
         elif not a.fast and exp != "pass" and ok:
             proms.append(row)
     mc = collections.Counter(TEST_PROGS_MANIFEST.get(n, ("not_applicable", ""))[0] for n in known)
@@ -208,6 +231,7 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     shm = f"bpftime_kbench_{os.getpid()}_{name}"
     env = dict(os.environ)
     if not kernel:
+        env.update(btf_env())
         preload = os.path.abspath(a.syscall_server) + (":" + os.path.abspath(a.agent) if mode == "uprobe" else "")
         if mode == "uprobe":
             env["BPFTIME_ENABLE_AGENT_IPC"] = "1"
