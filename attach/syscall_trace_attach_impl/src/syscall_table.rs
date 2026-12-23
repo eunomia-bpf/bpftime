@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::syscall_ffi::{read_id, tracefs_available};
+use bpftime_attach_common::linux::{EEXIST, EINVAL, ENOENT};
 use core::ffi::CStr;
 
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
@@ -116,20 +117,20 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
         }
     };
     if !name.is_empty() {
-        probe.nr = number(name).ok_or(-2)?;
+        probe.nr = number(name).ok_or(-ENOENT)?;
         probe.abi = abi;
         return Ok(probe);
     }
     if s.starts_with('+') {
-        return Err(-22);
+        return Err(-EINVAL);
     }
-    let id = s.parse::<i32>().map_err(|_| -22)?;
+    let id = s.parse::<i32>().map_err(|_| -EINVAL)?;
     if id < BASE {
-        return lookup(id).ok_or(-17);
+        return lookup(id).ok_or(-EEXIST);
     }
     probe.nr = (id - BASE) / 2 - 1;
     if probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr) {
-        return Err(-22);
+        return Err(-EINVAL);
     }
     probe.enter = id & 1 == 0;
     Ok(probe)
