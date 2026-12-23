@@ -22,15 +22,18 @@ on:
   pull_request:
     branches: ["master"]
     paths:
+      - ".github/workflows/test-gpu*"
       - ".github/workflows/test-ptxpass.yml"
       - "attach/nv_attach_impl/**"
-      - "tools/bpftimetool/src/json.rs"
+      - "attach/base_attach_impl/**"
+      - "runtime/**"
+      - "tools/cli/**"
+      - "tools/bpftimetool/**"
+      - "syscall-server/**"
+      - "vm/**"
+      - "example/gpu/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "runtime/include/bpftime_shm.h"
-      - "attach/base_attach_impl/**"
-      - "runtime/src/shm/**"
-      - "runtime/src/map/**"
       # Documentation-only changes do not start this workflow.
       - "!**.md"
 
