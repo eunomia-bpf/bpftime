@@ -231,7 +231,7 @@ fn forked_probes() {
         let input = child.0.stdin.take();
         assert!(child.0.wait().unwrap().success());
         child.0.stdin = input;
-        unsafe { leave_shm(pid, true) };
+        leave_shm(pid, true);
         let clients = unsafe { pid_slots(false) }.unwrap();
         let peers = || {
             clients

@@ -28,7 +28,7 @@ extern "C" fn detach() {
     let pid = getpid();
     if pid == OWNER.load(Acquire) {
         log_output::drain(true);
-        unsafe { leave_shm(pid, true) }
+        leave_shm(pid, true)
     }
 }
 fn initialize() -> i32 {
