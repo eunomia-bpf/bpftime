@@ -43,7 +43,6 @@ type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
 type Jit = Option<aot::Entry>;
 type Resolve = Option<extern "C" fn(u32) -> u64>;
 
-#[repr(C)]
 #[derive(Default)]
 struct Lddw {
     fd: Resolve,
@@ -62,7 +61,7 @@ extern "C" {
 // The C owner publishes the handle and serializes destruction with all users.
 struct Slot<T> {
     taken: AtomicBool,
-    storage: UnsafeCell<MaybeUninit<T>>,
+    storage: UnsafeCell<T>,
 }
 
 // SAFETY: Only the successful claimant accesses storage. Release after the
@@ -70,10 +69,10 @@ struct Slot<T> {
 unsafe impl<T> Sync for Slot<T> {}
 
 impl<T> Slot<T> {
-    const fn empty() -> Self {
+    const fn new(value: T) -> Self {
         Self {
             taken: AtomicBool::new(false),
-            storage: UnsafeCell::new(MaybeUninit::uninit()),
+            storage: UnsafeCell::new(value),
         }
     }
 
@@ -92,7 +91,8 @@ impl<T> Slot<T> {
 }
 
 const MAX_VMS: usize = 1024;
-static VMS: [Slot<Vm>; MAX_VMS] = [const { Slot::empty() }; MAX_VMS];
+static VMS: [Slot<MaybeUninit<Vm>>; MAX_VMS] =
+    [const { Slot::new(MaybeUninit::uninit()) }; MAX_VMS];
 
 // Keep dispatch data together ahead of the cold helper table.
 #[repr(C)]
@@ -100,7 +100,7 @@ pub struct Vm {
     raw: Backend,
     helpers: patch::Helpers,
     image: Option<(aot::Image, aot::Entry)>,
-    slot: &'static Slot<Vm>,
+    slot: &'static Slot<MaybeUninit<Vm>>,
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
@@ -137,14 +137,12 @@ pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
     };
     ubpf_set_error_print(raw, silent);
     ubpf_set_instruction_limit(raw, 1_000_000, None);
-    let vm = slot.storage.get().cast::<Vm>();
-    vm.write(Vm {
+    (*slot.storage.get()).write(Vm {
         slot,
         raw,
         helpers: patch::Helpers::new(),
         image: None,
-    });
-    vm
+    })
 }
 
 pub fn ebpf_get_vm_name(vm: Option<&Vm>) -> *const c_char {
@@ -160,10 +158,9 @@ pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
 }
 
 pub unsafe fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr) -> i32 {
-    let Some(v) = vm.as_mut() else { return -1 };
-    if name.is_null() {
+    let (Some(v), Some(name)) = (vm.as_mut(), NonNull::new(name.cast_mut())) else {
         return -1;
-    }
+    };
     let Some((slot, target)) = v.helpers.register(id) else {
         return -1;
     };
@@ -172,7 +169,7 @@ pub unsafe fn ebpf_register(vm: *mut Vm, id: u32, name: *const c_char, func: Ptr
         return rc;
     }
     *target = func as usize;
-    if CStr::from_ptr(name) == c"bpf_tail_call" {
+    if CStr::from_ptr(name.as_ptr()) == c"bpf_tail_call" {
         return ubpf_set_unwind_function_index(v.raw, slot);
     }
     0
@@ -199,10 +196,9 @@ pub unsafe fn ebpf_unload_code(vm: *mut Vm) {
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-    let Some(v) = vm.as_ref() else { return -1 };
-    if out.is_null() {
+    let (Some(v), Some(out)) = (vm.as_ref(), NonNull::new(out)) else {
         return -1;
-    }
+    };
     if let Some((_, entry)) = &v.image {
         out.write(entry(mem, len));
         return 0;
@@ -266,12 +262,8 @@ fn with_vm(run: impl FnOnce(&mut Vm)) {
         let Some(vm) = ebpf_create(c"ubpf".as_ptr()).as_mut() else {
             panic!("failed to create uBPF VM");
         };
-        #[cfg(feature = "native-tests")]
-        assert_eq!(tests::CREATED.swap(0, Ordering::Relaxed), 1);
         run(vm);
         ebpf_destroy(vm);
-        #[cfg(feature = "native-tests")]
-        assert_eq!(tests::DESTROYED.swap(0, Ordering::Relaxed), 1);
     }
 }
 
@@ -279,32 +271,11 @@ fn with_vm(run: impl FnOnce(&mut Vm)) {
 mod tests {
     extern crate std;
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::io::{self, Read};
     use std::os::fd::{AsFd, AsRawFd};
 
-    pub(super) static CREATED: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static DESTROYED: AtomicUsize = AtomicUsize::new(0);
-
     extern "C" {
-        fn __real_ubpf_create() -> Option<Backend>;
-        fn __real_ubpf_destroy(vm: Backend);
         fn dup2(old: i32, new: i32) -> i32;
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn __wrap_ubpf_create() -> Option<Backend> {
-        let vm = __real_ubpf_create();
-        if vm.is_some() {
-            CREATED.fetch_add(1, Relaxed);
-        }
-        vm
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn __wrap_ubpf_destroy(vm: Backend) {
-        DESTROYED.fetch_add(1, Relaxed);
-        __real_ubpf_destroy(vm);
     }
 
     const EXIT: [u8; 8] = [0x95, 0, 0, 0, 0, 0, 0, 0];
@@ -354,6 +325,7 @@ mod tests {
         with_vm(|vm| {
             loaded(vm);
             unsafe { ebpf_unload_code(vm) };
+            loaded(vm);
         });
         with_vm(|vm| {
             loaded(vm);

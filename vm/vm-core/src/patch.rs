@@ -22,6 +22,16 @@ pub struct Insn {
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
 impl Insn {
+    // The caller's bytecode need not be aligned for Insn.
+    pub(super) const fn decode([code, regs, a, b, c, d, e, f]: [u8; 8]) -> Self {
+        Self {
+            code,
+            regs,
+            off: i16::from_ne_bytes([a, b]),
+            imm: i32::from_ne_bytes([c, d, e, f]),
+        }
+    }
+
     pub fn src(&self) -> u8 {
         (self.regs >> SRC_SHIFT) & 15
     }
