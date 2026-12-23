@@ -5,9 +5,8 @@
 use crate::map::dispatch::{self, *};
 use crate::{
     map::{array, bloom_filter, hash, lpm_trie::Header as Trie, queue, stack_trace, Data, Key},
-    prog::helpers::algorithms::EFAULT,
     shm::{lock::ShmLock, segment},
-    sys::{self, fail, task::scratch, EINVAL, EOPNOTSUPP},
+    sys::{self, fail, task::scratch, EFAULT, EINVAL, EOPNOTSUPP},
     *,
 };
 use core::sync::atomic::{Ordering::*, *};

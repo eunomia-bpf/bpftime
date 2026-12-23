@@ -1,23 +1,21 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-use super::{
-    helpers::{self, algorithms},
-    ufunc,
-};
+use super::{algorithms, ufunc, valid_buffer};
 use crate::{
     logger,
     map::{ringbuf::HEADER, stack_trace, Data, Key},
     shm::{self, segment},
-    sys::{self, platform, EINVAL},
+    sys::{self, platform, EFAULT, EINVAL},
     *,
 };
+use algorithms::map_fd;
 use core::{
     ptr::{copy, copy_nonoverlapping},
     sync::atomic::{Ordering, Ordering::Acquire},
 };
 #[cfg(target_os = "linux")]
-use sys::helpers::procfs;
+use sys::helpers::{procfs, transfer};
 use sys::task::{active as callback_active, ProbeWindow};
 // Helpers that ignore all five registers need no verified inputs.
 macro_rules! vm_helper {
@@ -34,7 +32,7 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     // Clear the verified output on invalid size or namespace.
     return_if!(dst == 0 || !valid_buffer(dst, size), -EINVAL as u64);
     #[cfg(target_os = "linux")]
-    if size == 8 && helpers::identity::own_namespace(_dev, _ino) {
+    if size == 8 && helper::identity::own_namespace(_dev, _ino) {
         unsafe {
             let id = local_identity();
             (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]);
@@ -50,7 +48,7 @@ pub fn clock(id: i32) -> u64 {
     sys::helpers::clock(id).unwrap_or(0)
 }
 fn monotonic() -> u64 {
-    clock(algorithms::MONOTONIC)
+    clock(sys::helpers::MONOTONIC)
 }
 vm_helper!(ktime_get_boot_ns => {
     #[cfg(target_os = "linux")]
@@ -73,7 +71,7 @@ fn prng_seed(state: &u64) -> u64 {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
-    algorithms::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
+    sys::helpers::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
 }
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
@@ -220,7 +218,7 @@ pub(super) unsafe fn format_output(
             alias |= n > 0 && overlaps(arg, n as u64);
             (n - 1).max(0) as usize
         };
-        status!(helpers::render(bytes, args, trace, string, |b, n| {
+        status!(helper::render(bytes, args, trace, string, |b, n| {
             if used < available {
                 unsafe { out.add(used).write_bytes(b, n.min(available - used)) };
             }
@@ -257,11 +255,7 @@ vm_helper!(pub(crate) snprintf(dst, size, fmt, data, len) =>
     (unsafe { format_output(dst, size, fmt, data, len, false) }) as u64);
 #[cfg(target_os = "linux")]
 use super::iter::{copy_from_user_task, seq_printf, seq_write};
-use algorithms::{map_fd, EFAULT};
-use helpers::valid_buffer;
 use sys::helpers::probe_copy;
-#[cfg(target_os = "linux")]
-use sys::helpers::transfer;
 #[cfg(not(target_os = "linux"))]
 vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
@@ -313,7 +307,7 @@ pub unsafe fn identity() -> u64 {
         return_if!(t.is_null() || unsafe { (*t).caller } != 0, id);
         if unsafe { (*t).host_tid } == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
             let root = unsafe { &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>() };
-            let id = helpers::identity::translate(root, id);
+            let id = helper::identity::translate(root, id);
             return_if!(!PROCESS.fork_ready.load(Ordering::Relaxed), id);
             unsafe { (*t).host_tid = id as u32 };
         }
@@ -433,13 +427,13 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
         // A replay's task and stack remain local even for a remote PID.
         let task = core::ptr::from_ref(&t.task) as usize;
         let stack = crate::ZERO_STACK.as_ptr() as usize;
-        if helpers::contains(task, size_of::<TaskStruct>(), src, n)
-            || helpers::contains(stack, sys::task::SIZE, src, n)
+        if helper::contains(task, size_of::<TaskStruct>(), src, n)
+            || helper::contains(stack, sys::task::SIZE, src, n)
         {
             return read(src, check_destination());
         }
         if let Some(s) = unsafe { t.sample.as_ref() }.filter(|s| s.pid > 0) {
-            if s.stack_data.is_null() || !helpers::contains(s.stack_rsp, s.stack_len, src, n) {
+            if s.stack_data.is_null() || !helper::contains(s.stack_rsp, s.stack_len, src, n) {
                 return unsafe { probe_copy(s.pid, dst, src, n, false) };
             }
             let local = s.stack_data as usize + (src - s.stack_rsp);
@@ -512,7 +506,7 @@ pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u
     unsafe { probe_string(dst, n, src, exact, checked_read()) }
 }
 vm_helper!(tail_call(ctx, array, index, _, _) =>
-    (unsafe { super::tail::run(ctx, map_fd(array), index as i32) }) as u64);
+    (unsafe { prog::tail::run(ctx, map_fd(array), index as i32) }) as u64);
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
 vm_helper!(set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
@@ -559,7 +553,7 @@ pub unsafe extern "C" fn bpftime_get_stack(
 pub(crate) unsafe extern "C" fn xdp_adjust_head(p: *mut [u64; 6], delta: i32) -> i64 {
     return_if!(p.is_null(), -EINVAL);
     let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
-    let start = some_or_return!(helpers::head(data, end, lo, hi, delta), -EINVAL);
+    let start = some_or_return!(helper::head(data, end, lo, hi, delta), -EINVAL);
     if start < lo {
         return_if!(lo == 0, -EINVAL);
         unsafe { copy(data as Key, lo as Data, (end - data) as usize) };
@@ -570,7 +564,7 @@ pub(crate) unsafe extern "C" fn xdp_adjust_head(p: *mut [u64; 6], delta: i32) ->
 pub(crate) unsafe extern "C" fn xdp_adjust_tail(p: *mut [u64; 6], delta: i32) -> i64 {
     return_if!(p.is_null(), -EINVAL);
     let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
-    let next = some_or_return!(helpers::tail(data, end, lo, hi, delta), -EINVAL);
+    let next = some_or_return!(helper::tail(data, end, lo, hi, delta), -EINVAL);
     if delta > 0 {
         return_if!(end == 0, -EINVAL);
         unsafe { core::ptr::write_bytes(end as Data, 0, delta as usize) };
@@ -596,7 +590,7 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
         ($id:ident) => { entry!($id => $id) };
         ($id:ident => $f:path) => { entry!($id as $id => $f) };
         ($id:ident as $name:ident => $f:path) => {
-            entry!(@emit helpers::$id, concat!("bpf_",stringify!($name)), $f)
+            entry!(@emit helper::$id, concat!("bpf_",stringify!($name)), $f)
         };
         ($id:literal, $f:ident) => {entry!(@emit $id, stringify!($f), $f)};
         (@emit $id:expr, $name:expr, $f:path) => {
@@ -628,7 +622,7 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
         seq_write, snprintf, trace_printk, trace_vprintk,
         get_prandom_u32, get_current_pid_tgid,
         #[cfg(target_os = "linux")]
-        get_current_cgroup_id => procfs::cgroup_id,
+        get_current_cgroup_id => helper::identity::cgroup_id,
         get_ns_current_pid_tgid, get_current_uid_gid,
         get_current_task, get_current_task_btf => get_current_task, get_current_comm,
         override_return => override_value, strncmp, probe_write_user, set_retval,

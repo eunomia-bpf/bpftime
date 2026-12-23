@@ -2,8 +2,9 @@
 #![allow(unsafe_code)]
 use super::storage;
 use crate::{
+    helper::{render, valid_buffer},
     map::{perf, Data, Key},
-    prog::{helpers::valid_buffer, instruction_bytes},
+    prog::instruction_bytes,
     shm::{
         handler_manager as hm,
         lock::{self, ShmLock},
@@ -753,7 +754,7 @@ pub fn in_shm(p: *const c_void) -> bool {
 pub(crate) fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: &[u8], value: u64) {
     let mut buf = [0; crate::logger::MAX];
     let mut out = buf.iter_mut();
-    let result = crate::prog::helpers::render(
+    let result = render(
         fmt.to_bytes_with_nul().iter().copied(),
         [0, value].into_iter(),
         false,

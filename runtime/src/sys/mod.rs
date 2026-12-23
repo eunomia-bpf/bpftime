@@ -29,7 +29,7 @@ pub(crate) fn bloom_seed() -> u32 {
     let rc = unsafe { bpftime_attach_common::linux!(318, 278, addr, 4, GRND_NONBLOCK, 0, 0, 0) };
     return_if!(rc == 4, seed);
     // Reuse the clock, sequence and stack mix when nonblocking entropy is unavailable.
-    crate::prog::helpers::algorithms::seed(seed.into(), addr as u64) as u32
+    helpers::seed(seed.into(), addr as u64) as u32
 }
 
 // Linux UAPI errno values returned through the C ABI, never host errno.
@@ -39,6 +39,7 @@ pub const E2BIG: i64 = 7;
 pub const EBADF: i32 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
+pub const EFAULT: i64 = 14;
 pub const EBUSY: i64 = 16;
 pub const ECANCELED: i32 = if cfg!(target_os = "macos") { 89 } else { 125 };
 pub const ENAMETOOLONG: i32 = if cfg!(target_os = "macos") { 63 } else { 36 };

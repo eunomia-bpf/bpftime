@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: MIT
+pub(crate) mod adapters;
+#[cfg(target_os = "linux")]
+pub(crate) mod iter;
+pub(crate) mod ufunc;
+
 use crate::sys::{EINVAL, ENOSPC};
 pub(crate) mod algorithms {
-    use crate::sys::helpers::clock;
-    use core::sync::atomic::{AtomicU64, Ordering};
-    pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
-    pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
-        sec.wrapping_mul(1_000_000_000).wrapping_add(ns)
-    }
-    fn mix(mut z: u64) -> u64 {
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^ (z >> 31)
-    }
-    pub fn seed(counter: u64, stack: u64) -> u64 {
-        let ns = clock(MONOTONIC).unwrap_or(0);
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        const STEP: u64 = 0x9E3779B97F4A7C15;
-        match mix(ns ^ mix(counter) ^ mix(stack ^ SEQ.fetch_add(STEP, Ordering::Relaxed))) {
-            0 => STEP,
-            s => s,
-        }
-    }
+    use crate::sys::EFAULT;
     pub fn prandom(s: &mut u64) -> u32 {
         *s ^= *s >> 12;
         *s ^= *s << 25;
@@ -59,7 +45,6 @@ pub(crate) mod algorithms {
             (_, n) => n.min(64),
         }
     }
-    pub const EFAULT: i64 = 14;
 
     // The rootless symbol table reserves 128 bytes at each function.
     pub const FSBASE: usize = 0xffff_ffff_8120_0700;
@@ -165,7 +150,10 @@ pub(crate) mod algorithms {
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
     use crate::sys::{
-        helpers::{inode, procfs::proc_bytes},
+        helpers::{
+            inode,
+            procfs::{pid_namespace, proc_bytes},
+        },
         task::PROCESS,
     };
     use core::ffi::CStr;
@@ -198,26 +186,12 @@ pub(crate) mod identity {
         }
         None
     }
-    pub fn pid_namespace() -> u64 {
-        let mut cached = PROCESS.ino.load(Acquire);
-        if cached == 0 {
-            let mut device = 0;
-            cached = inode(c"/proc/self/ns/pid", Some(&mut device));
-            if cached == 0 || cached == u64::MAX {
-                cached = u64::MAX; // A failed lookup must not overwrite a concurrent success's device.
-            } else {
-                PROCESS.dev.store(device, Relaxed);
-            }
-            PROCESS.ino.store(cached, Release);
-        }
-        cached
-    }
     pub fn own_namespace(dev: u64, ino: u64) -> bool {
         let cached = pid_namespace();
         cached != u64::MAX && ino == cached && dev == PROCESS.dev.load(Relaxed)
     }
-    pub fn cgroup(cache: bool) -> u64 {
-        return_if!(!cache, 0);
+    pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        return_if!(!PROCESS.fork_ready.load(Relaxed), 0);
         let mut id = PROCESS.cgroup.load(Acquire);
         if id == 0 {
             id = read_cgroup().unwrap_or(u64::MAX);

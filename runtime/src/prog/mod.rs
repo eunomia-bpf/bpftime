@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pub(crate) mod adapters;
+pub(crate) mod audit;
 pub(crate) mod tail;
 pub(crate) mod vm;
 use crate::sys::platform::tls;
@@ -49,11 +49,6 @@ pub fn execute(
     t.entry.set(saved);
     rc
 }
-pub(crate) mod audit;
-pub(crate) mod helpers;
-#[cfg(target_os = "linux")]
-pub(crate) mod iter;
-pub(crate) mod ufunc;
 
 /// Bound the byte span before copying or walking caller-supplied instructions.
 pub fn instruction_bytes(src: *const u8, count: usize) -> Option<usize> {

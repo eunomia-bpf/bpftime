@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
-use super::task::PROCESS;
-use crate::prog::helpers::algorithms::{nanos, EFAULT};
+use super::{task::PROCESS, EFAULT};
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::linux;
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 unsafe extern "C" {
     pub(crate) safe fn getpid() -> i32;
@@ -201,13 +200,30 @@ pub fn clock(id: i32) -> Option<u64> {
         }
         clock_gettime(id, &mut ts)
     };
-    (rc == 0).then(|| nanos(ts))
+    let [sec, ns] = ts;
+    (rc == 0).then(|| sec.wrapping_mul(1_000_000_000).wrapping_add(ns))
+}
+
+pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+pub fn seed(counter: u64, stack: u64) -> u64 {
+    let ns = clock(MONOTONIC).unwrap_or(0);
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    const STEP: u64 = 0x9E3779B97F4A7C15;
+    match mix(ns ^ mix(counter) ^ mix(stack ^ SEQ.fetch_add(STEP, Relaxed))) {
+        0 => STEP,
+        s => s,
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) mod procfs {
     use super::*;
-    use crate::prog::helpers::identity;
+    use core::sync::atomic::Ordering::{Acquire, Release};
     pub(crate) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         let file = linux::OwnedFd::open(path, 0o4000)?; // O_NONBLOCK
@@ -234,6 +250,20 @@ pub(crate) mod procfs {
             buf.get(pos - 1).copied()
         }))
     }
+    pub fn pid_namespace() -> u64 {
+        let mut cached = PROCESS.ino.load(Acquire);
+        if cached == 0 {
+            let mut device = 0;
+            cached = inode(c"/proc/self/ns/pid", Some(&mut device));
+            if cached == 0 || cached == u64::MAX {
+                cached = u64::MAX; // A failed lookup must not overwrite a concurrent success's device.
+            } else {
+                PROCESS.dev.store(device, Relaxed);
+            }
+            PROCESS.ino.store(cached, Release);
+        }
+        cached
+    }
     #[test]
     fn failed_proc_open_preserves_errno() {
         let before = unsafe { *crate::sys::errno() };
@@ -241,8 +271,5 @@ pub(crate) mod procfs {
         let after = unsafe { *crate::sys::errno() };
         assert!(missing.is_none());
         assert_eq!(before, after);
-    }
-    pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-        identity::cgroup(PROCESS.fork_ready.load(Relaxed))
     }
 }

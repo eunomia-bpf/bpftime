@@ -237,6 +237,23 @@ pub unsafe fn rs_exec(
     return_if!(rc == 0 || prog.exec_error_logged.load(Relaxed) != 0, rc);
     unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) }
 }
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_release(p: Program) {
+    unsafe { destroy_program(p.cast()) }
+}
+
+#[cfg(target_os = "linux")]
+pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
+    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
+    let t = tls();
+    return_if!(t.is_null(), -sys::ENOSPC as i32);
+    // An iterator runs in the collector. Only copy_from_user_task reads the target.
+    let saved = unsafe { ((*t).sample, (*t).iter) };
+    unsafe { ((*t).sample, (*t).iter) = (core::ptr::null(), seq.cast()) };
+    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
+    unsafe { ((*t).sample, (*t).iter) = saved };
+    rc
+}
 fn matches_rule(name: &[u8], index: i32, mut hit: impl FnMut(usize, u8) -> bool) -> bool {
     sys::shm::with_ring(false, |r| {
         // Count every matching rule, even after a previous rule fired.

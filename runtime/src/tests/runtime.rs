@@ -249,7 +249,7 @@ fn missing_storage_fails_before_access() {
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
             sys::EINVAL
         } else {
-            crate::prog::helpers::algorithms::EFAULT
+            sys::EFAULT
         };
         assert_eq!(bpf_probe_read_str(0, 1, c"".as_ptr() as u64, 0, 0), -err);
     }
