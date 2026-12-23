@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
-use std::{ffi::CString, format, thread};
+use std::{ffi::CString, format, sync::atomic::AtomicBool, thread};
 include!("../../base_attach_impl/tests/callbacks.rs");
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
@@ -266,7 +266,7 @@ impl Probe {
         self.calls.load(Acquire)
     }
     fn unlink(&self, id: i32) {
-        assert_eq!(unsafe { detach(self.ptr(), id) }, 0);
+        assert_eq!(detach(self.ptr(), id), 0);
     }
 }
 fn reclaim() {
@@ -320,9 +320,7 @@ fn shared_site_arguments_filters_and_owner_cleanup() {
     replace.unlink(id);
     a.add(ENTRY);
     let id = b.add(ENTRY);
-    unsafe {
-        destroy(a.ptr());
-    }
+    destroy(a.ptr());
     assert_eq!(sum(), 21);
     assert_eq!([a.count(), b.count()], [1, 4]);
     b.unlink(id);
