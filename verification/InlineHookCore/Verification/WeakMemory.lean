@@ -474,10 +474,21 @@ structure Hook where
   quiescentLive : Bool := false
   singleThread : Bool := false
   signalsMasked : Bool := false
+  allParked : Bool := false
+  savedPCs : List Usize := []
   window : PatchWindow
   code : Usize
   page : Nat
   platform : Platform
+
+-- The OS supplies a complete snapshot and keeps the siblings parked through
+-- publication. The extracted predicate is checked on every interrupted PC.
+def QuietWindow (h : Hook) :=
+  h.quiescentLive = true →
+    lifecycle.live_quiescent h.plan.live (h.singleThread || h.allParked) h.signalsMasked = ok true ∧
+    ∀ pc ∈ h.savedPCs, ∃ lo hi : Usize,
+      lo.val = h.window.start.toNat ∧ hi.val = h.window.start.toNat + h.window.len ∧
+      lifecycle.pc_disjoint pc lo hi = ok true
 
 -- The adapter projects the emitted patch or the exchanged pointer into
 -- the pre-existing host address space.
@@ -485,12 +496,12 @@ inductive Built (h : Hook) : Prop
   | intel (input pad body out p) (arch : h.arm = false) (text : h.got = 0#usize)
       (emit : patch.intel input pad h.target (h.plan.live && !h.quiescentLive) h.code body =
         ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
-      (quiet : h.quiescentLive = true →
-        lifecycle.live_quiescent h.plan.live h.singleThread h.signalsMasked = ok true)
+      (quiet : QuietWindow h)
       (padding : pad.length = if h.plan.hotpatch then 5 else 0)
   | arm (words body out p) (arch : h.arm = true) (text : h.got = 0#usize)
-      (emit : patch.arm64 words h.target h.plan.live h.code body =
+      (emit : patch.arm64 words h.target (h.plan.live && !h.quiescentLive) h.code body =
         ok (.Ok p,out)) (atPC : h.window.start.toNat = p.at.val) (len : h.window.len = p.len.val)
+      (quiet : QuietWindow h)
   | slot (slot : h.got ≠ 0#usize) (atPC : h.window.start.toNat = h.got.val)
       (len : h.window.len = 8)
 
@@ -509,7 +520,7 @@ structure SystemAssumptions where
   abi : ∀ t cb m, permitted t cb → callback t cb m = m
   quiet : Nat → Prop
   outsideCount : Nat → Nat
-  -- Caller obligations for Linux non-atomic single-threaded live publication:
+  -- Caller obligations for Linux quiescent live publication:
   -- no foreign task (e.g. CLONE_VM without CLONE_THREAD) executes in the
   -- address space during publication, and no already-suspended signal or
   -- userspace fiber/coroutine context holds a saved PC inside the patch window.

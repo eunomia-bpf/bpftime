@@ -100,29 +100,33 @@ theorem shadow_gate {sys : SystemAssumptions} {h cb} (check : Allowed sys h cb) 
 theorem window_bound {h : Hook} (build : Built h) : h.window.len ≤ 32 := by
   cases build with
   | intel _ _ _ _ _ _ _ emit _ len _ _ => rw [len]; exact (intel_backup _ _ _ _ _ _ _ _ emit).1
-  | arm _ _ _ _ _ _ emit _ len => rw [len,(arm_backup _ _ _ _ _ _ _ emit).1]; decide
+  | arm _ _ _ _ _ _ emit _ len _ => rw [len,(arm_backup _ _ _ _ _ _ _ emit).1]; decide
   | slot _ _ len => rw [len]; decide
 
--- Linux non-atomic single-threaded live publication combines runtime checks
--- (Threads == 1 and all maskable signals blocked) with explicit caller
--- obligations excluding foreign CLONE_VM executors and already-suspended
--- signal/fiber continuations inside the patch window.
+-- Both architectures need exclusion and a masked writer for the fallback.
 def LiveSafe (sys : SystemAssumptions) (h : Hook) :=
-  h.arm = false → h.got = 0#usize → h.plan.live = true → h.quiescentLive = true →
-    h.singleThread = true ∧ h.signalsMasked = true ∧
+  h.got = 0#usize → h.plan.live = true → h.quiescentLive = true →
+    (h.singleThread = true ∨ h.allParked = true) ∧ h.signalsMasked = true ∧
+    (∀ pc ∈ h.savedPCs, pc.val < h.window.start.toNat ∨
+      h.window.start.toNat + h.window.len ≤ pc.val) ∧
     sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h
 
 theorem live_safe {sys : SystemAssumptions} {h : Hook} (build : Built h)
     (quietCaller : h.quiescentLive = true → sys.noForeignExecutor h ∧ sys.noSuspendedPatchPC h) :
     LiveSafe sys h := by
-  intro intel text live quiet
-  cases build with
-  | intel input pad body out p arch got emit atPC len checked padding =>
-    have accepted := (live_quiescence _ _ _).mp (checked quiet)
-    simp [live] at accepted
-    exact ⟨accepted.1, accepted.2, quietCaller quiet⟩
-  | arm _ _ _ _ arch _ _ _ _ => simp_all
-  | slot nonzero _ _ => exact False.elim (nonzero text)
+  intro text live quiet
+  have checked : QuietWindow h := by
+    cases build with
+    | intel _ _ _ _ _ _ _ _ _ _ q _ => exact q
+    | arm _ _ _ _ _ _ _ _ _ q => exact q
+    | slot nonzero _ _ => exact False.elim (nonzero text)
+  obtain ⟨gate, pcs⟩ := checked quiet
+  have accepted := (live_quiescence _ _ _).mp gate
+  simp [live] at accepted
+  refine ⟨accepted.1, accepted.2, ?_, quietCaller quiet⟩
+  intro pc mem
+  obtain ⟨lo,hi,start,stop,outside⟩ := pcs pc mem
+  simpa [start,stop] using (pc_outside _ _ _).mp outside
 
 -- The actual emitted atomic window contains one decoded instruction and fits
 -- a qword. Its containing store preserves every neighboring byte.
@@ -155,7 +159,7 @@ theorem atomic_safe {h : Hook} (build : Built h) : AtomicSafe h := by
     · exact ⟨src,skip,input,i,landing,bytes,decoded,by simp [len,size]⟩
     · intro orig result rel shift length _ _ written j bound outside
       exact AtomicQword.atomic_untouched_byte orig result rel shift length written j bound outside
-  | arm _ _ _ _ arch _ _ _ _ => simp_all
+  | arm _ _ _ _ arch _ _ _ _ _ => simp_all
   | slot nonzero _ _ => exact False.elim (nonzero text)
 
 -- Locate the actual write and last maintenance instruction in the

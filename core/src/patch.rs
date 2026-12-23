@@ -132,7 +132,7 @@ pub fn intel(
 }
 
 /// Preserve the landing sequence and redirect the first patchable word.
-/// The live path accepts only a NOP or an unconditional direct branch.
+/// Concurrent modification without quiescence is restricted to NOP, B, BL and BRK.
 pub fn arm64(
     words: [u32; 3],
     target: usize,
@@ -143,7 +143,8 @@ pub fn arm64(
     let (skip, pac) = arm::landing(words)?;
     let at = target.checked_add(4 * skip).ok_or(Error::Range)?;
     let old = *words.get(skip).ok_or(Error::Invalid)?;
-    if live && old != 0xd503201f && old & 0xfc000000 != 0x14000000 {
+    if live && old != 0xd503201f && old & 0x7c000000 != 0x14000000 && old & 0xffe0001f != 0xd4200000
+    {
         return Err(Error::Unsupported);
     }
     let pc = at as u64;
@@ -251,6 +252,7 @@ pub struct Page {
 
 /// All slicing and emission happens before the mapping becomes executable.
 pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option<Patch>> {
+    let concurrent = page.plan.live & !page.plan.quiescent_live;
     let (a, b) = layout::slot(bytes.len(), 0)?;
     let (c, d) = layout::slot(bytes.len(), 1)?;
     let pc = page.base as u64;
@@ -281,14 +283,7 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
         let pad = if page.plan.hotpatch { 5 } else { 0 };
         let before = window(source, 0, pad)?;
         let input = window(source, pad, 32)?;
-        intel(
-            input,
-            before,
-            page.target,
-            page.plan.live && !page.plan.quiescent_live,
-            page.base,
-            body,
-        )?
+        intel(input, before, page.target, concurrent, page.base, body)?
     } else {
         if page.target & 3 != 0 {
             return Err(Error::Invalid);
@@ -310,7 +305,7 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
                     .map_err(|_| Error::Invalid)?,
             ),
         ];
-        arm64(words, page.target, page.plan.live, page.base, body)?
+        arm64(words, page.target, concurrent, page.base, body)?
     };
     Ok(Some(patch))
 }

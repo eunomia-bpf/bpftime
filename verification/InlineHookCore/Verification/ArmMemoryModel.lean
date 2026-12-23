@@ -26,7 +26,8 @@ theorem publication (stale : Bool) (ok : Consistent true stale) : stale = false 
     omega
 
 abbrev Word := BitVec 32
-def patchable (w : Word) := w = 0xd503201f ∨ w &&& 0xfc000000 = 0x14000000
+def patchable (w : Word) :=
+  w = 0xd503201f ∨ w &&& 0x7c000000 = 0x14000000 ∨ w &&& 0xffe0001f = 0xd4200000
 
 inductive Maintenance where
   | store (w : Word) | dcCvau | dsbIsh | icIvau | isb | readerSync
@@ -61,7 +62,7 @@ def Intact (old new : Word) (c : Cache) :=
   (c.data = old ∨ c.data = new) ∧ (c.pending = old ∨ c.pending = new) ∧
   (c.pou = old ∨ c.pou = new) ∧ (c.fetched = old ∨ c.fetched = new)
 
--- A naturally aligned B/NOP store is one atomic word event under CMODX.
+-- A naturally aligned branch store is one atomic word event under CMODX.
 -- Readers can synchronize at any cut, including before final completion.
 theorem no_torn_fetch (old new : Word) (ops : List Maintenance)
     (stores : ∀ w, Maintenance.store w ∈ ops → w = old ∨ w = new) :

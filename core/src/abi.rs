@@ -93,7 +93,7 @@ pub fn accepted_address(result: usize, hint: usize, exact: bool) -> bool {
     result != 0 && (!exact || result == hint)
 }
 
-/// Only live atomic text replacement requires a temporary executable write.
+/// Only live text replacement requires a temporary executable write.
 pub fn text_write(live: bool, restore: bool) -> usize {
     if live && !restore {
         RWX
@@ -363,3 +363,21 @@ impl VerifiedProtect {
 pub fn page_disjoint(at: usize, len: usize, lo: usize, hi: usize, page: usize) -> bool {
     VerifiedProtect::new(at, len, RW, lo, hi, page).is_some()
 }
+
+// Linux x86-64 and arm64 syscall numbers, respectively.
+pub const RT_SIGACTION: [usize; 2] = [13, 134];
+pub const GETPID: [usize; 2] = [39, 172];
+pub const GETTID: [usize; 2] = [186, 178];
+pub const GETDENTS64: [usize; 2] = [217, 61];
+pub const TGKILL: [usize; 2] = [234, 131];
+pub const FUTEX: [usize; 2] = [202, 98];
+pub const CLOCK_GETTIME: [usize; 2] = [228, 113];
+pub const SCHED_YIELD: [usize; 2] = [24, 124];
+/// ucontext_t: x86 mcontext at 40 + REG_RIP * 8, arm64 at 176 + 33 * 8.
+pub const SIGNAL_PC: [usize; 2] = [168, 440];
+pub const SA_SIGINFO: usize = 4;
+pub const SA_RESTART: usize = 0x10000000;
+pub const SA_RESTORER: usize = 0x04000000;
+pub const FUTEX_WAIT_PRIVATE: usize = 128;
+pub const FUTEX_WAKE_PRIVATE: usize = 129;
+pub const ESRCH: isize = -3;

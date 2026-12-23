@@ -385,6 +385,11 @@ theorem live_quiescence (live one masked : Bool) :
       live = false ∨ one = true ∧ masked = true := by
   cases live <;> cases one <;> cases masked <;> simp [lifecycle.live_quiescent]
 
+theorem pc_outside (pc lo hi : Usize) :
+    lifecycle.pc_disjoint pc lo hi = ok true ↔ pc.val < lo.val ∨ hi.val ≤ pc.val := by
+  unfold lifecycle.pc_disjoint
+  split_ifs <;> simp_all
+
 theorem checked_size (a b c : Usize)
     (h : core.num.Usize.checked_add a b = ok (.Some c)) :
     c.val = a.val + b.val := by

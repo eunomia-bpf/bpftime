@@ -113,3 +113,47 @@ fn sixteen_byte_probes() {
         }
     }
 }
+
+#[test]
+fn linux_live_windows() {
+    use inline_hook_core::{abi, lifecycle, patch, Error};
+    let target = 0x20000;
+    let mut page = patch::Page {
+        base: 0x30000,
+        site: 1,
+        target,
+        entry: 0x40000,
+        machine: abi::EM_AARCH64,
+        got: false,
+        plan: lifecycle::plan(target, lifecycle::IH_LIVE, false, true).unwrap(),
+    };
+    let mut code = [0; 4096];
+    let mut src = [0; 32];
+    let (bti, pac, stp, sub) = (0xd503245fu32, 0xd503233f, 0xa9bf7bfd, 0xd10083ff);
+    for (words, skip, signed) in [
+        ([stp, 0, 0], 0, false),
+        ([sub, 0, 0], 0, false),
+        ([pac, stp, 0], 4, true),
+        ([bti, pac, sub], 8, true),
+    ] {
+        for (bytes, word) in src.chunks_exact_mut(4).zip(words) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        page.plan.quiescent_live = false;
+        assert!(matches!(
+            patch::synthesize(&page, &mut code, &src),
+            Err(Error::Unsupported)
+        ));
+        page.plan.quiescent_live = true;
+        let p = patch::synthesize(&page, &mut code, &src).unwrap().unwrap();
+        assert_eq!((p.at, p.len, p.pac), (target + skip, 4, signed));
+        assert_eq!(&code[128..132], &src[skip..skip + 4]);
+        assert_eq!(a::target(p.word, p.at as u64), Some(page.base as u64));
+    }
+    for word in [0xd503201f, 0x14000010, 0x94000010, 0xd43fffe0] {
+        assert!(patch::arm64([word, 0, 0], target, true, page.base, &mut code).is_ok());
+    }
+    for (pc, outside) in [(9, true), (10, false), (14, false), (15, true)] {
+        assert_eq!(lifecycle::pc_disjoint(pc, 10, 15), outside);
+    }
+}

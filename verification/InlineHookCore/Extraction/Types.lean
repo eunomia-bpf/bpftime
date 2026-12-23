@@ -268,17 +268,17 @@ structure x86.Block where
 def x86.target.closure := Unit
 
 /-- [inline_hook_core::patch::emit_word::{closure}]
-    Source: 'core/src/patch.rs', lines 228:15-234:5 -/
+    Source: 'core/src/patch.rs', lines 229:15-235:5 -/
 @[reducible]
 def patch.emit_word.closure := Slice Std.U8
 
 /-- [inline_hook_core::patch::emit_word::{closure}::{closure}]
-    Source: 'core/src/patch.rs', lines 232:25-232:43 -/
+    Source: 'core/src/patch.rs', lines 233:25-233:43 -/
 @[reducible]
 def patch.emit_word.closure.closure := Unit
 
 /-- [inline_hook_core::patch::Page]
-    Source: 'core/src/patch.rs', lines 242:0-250:1
+    Source: 'core/src/patch.rs', lines 243:0-251:1
     Visibility: public -/
 structure patch.Page where
   base : Std.Usize
@@ -290,22 +290,22 @@ structure patch.Page where
   plan : lifecycle.Plan
 
 /-- [inline_hook_core::patch::synthesize::{closure#2}]
-    Source: 'core/src/patch.rs', lines 310:29-310:47 -/
+    Source: 'core/src/patch.rs', lines 305:29-305:47 -/
 @[reducible]
 def patch.synthesize.closure_2 := Unit
 
 /-- [inline_hook_core::patch::synthesize::{closure#1}]
-    Source: 'core/src/patch.rs', lines 305:29-305:47 -/
+    Source: 'core/src/patch.rs', lines 300:29-300:47 -/
 @[reducible]
 def patch.synthesize.closure_1 := Unit
 
 /-- [inline_hook_core::patch::synthesize::{closure}]
-    Source: 'core/src/patch.rs', lines 300:29-300:47 -/
+    Source: 'core/src/patch.rs', lines 295:29-295:47 -/
 @[reducible]
 def patch.synthesize.closure := Unit
 
 /-- [inline_hook_core::patch::qword::{closure}]
-    Source: 'core/src/patch.rs', lines 341:48-341:66 -/
+    Source: 'core/src/patch.rs', lines 336:48-336:66 -/
 @[reducible]
 def patch.qword.closure := Unit
 

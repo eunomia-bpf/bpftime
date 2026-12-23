@@ -136,7 +136,14 @@ pub fn toggle(
     }
 }
 
-/// Live bytewise publication requires exclusive execution and masked signals.
-pub fn live_quiescent(live: bool, single_thread: bool, signals_masked: bool) -> bool {
-    !live || (single_thread && signals_masked)
+/// Exclusive means a single thread or all siblings parked outside the window.
+/// The writer must also mask asynchronous signal delivery.
+pub fn live_quiescent(live: bool, exclusive: bool, signals_masked: bool) -> bool {
+    !live || (exclusive && signals_masked)
+}
+
+/// A resumed thread must not execute any displaced instruction, including
+/// the first one. The caller supplies the checked exclusive upper bound.
+pub fn pc_disjoint(pc: usize, start: usize, end: usize) -> bool {
+    pc < start || pc >= end
 }
