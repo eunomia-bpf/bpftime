@@ -1,7 +1,10 @@
 #![allow(unsafe_code)]
 //! Optional GDRCopy read path. A device view owns its mapping exclusively,
 //! including while copying, so it needs no second reader or teardown protocol.
-use crate::passes::{load_library, Library};
+use crate::{
+    device::output,
+    passes::{load_library, Library},
+};
 use bpftime_runtime::{return_if, some_or_return};
 use std::{
     cell::UnsafeCell,
@@ -62,9 +65,14 @@ fn api() -> Option<&'static Api> {
     API.get()?.as_ref()
 }
 
+struct Context(&'static Api, usize);
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe { (self.0.close)(self.1) };
+    }
+}
 struct Region {
-    api: &'static Api,
-    ctx: usize,
+    context: Context,
     handle: Handle,
     bar: usize,
     len: usize,
@@ -72,12 +80,12 @@ struct Region {
 }
 impl Drop for Region {
     fn drop(&mut self) {
+        let Context(api, ctx) = self.context;
         unsafe {
             if self.bar != 0 {
-                (self.api.unmap)(self.ctx, self.handle, self.bar, self.len);
+                (api.unmap)(ctx, self.handle, self.bar, self.len);
             }
-            (self.api.unpin)(self.ctx, self.handle);
-            (self.api.close)(self.ctx);
+            (api.unpin)(ctx, self.handle);
         }
     }
 }
@@ -86,30 +94,31 @@ impl Region {
         let api = api()?;
         let ctx = (api.open)();
         return_if!(ctx == 0, None);
-        let mut handle = Handle::default();
-        if !api
-            .pin_v2
-            .is_some_and(|pin| unsafe { pin(ctx, base, len, 0, &mut handle) } == 0)
-            && unsafe { (api.pin)(ctx, base, len, 0, 0, &mut handle) } != 0
-        {
-            unsafe { (api.close)(ctx) };
-            return None;
-        }
+        let context = Context(api, ctx);
+        // The context closes on pin failure. Region owns the successful pin.
+        let handle = unsafe {
+            let mut h = Handle::default();
+            let pinned = api
+                .pin_v2
+                .is_some_and(|pin| pin(ctx, base, len, 0, &mut h) == 0);
+            return_if!(
+                !pinned && (api.pin)(ctx, base, len, 0, 0, &mut h) != 0,
+                None
+            );
+            h
+        };
         let mut r = Self {
-            api,
-            ctx,
+            context,
             handle,
             bar: 0,
             len,
             offset: 0,
         };
-        let mut info = Info::default();
-        if unsafe { (api.map)(ctx, handle, &mut r.bar, len) } != 0
-            || r.bar == 0
-            || unsafe { (api.info)(ctx, handle, &mut info) } != 0
-        {
-            return None;
-        }
+        let info = unsafe {
+            let rc = (api.map)(ctx, handle, &mut r.bar, len);
+            return_if!(rc != 0 || r.bar == 0, None);
+            output(|info| (api.info)(ctx, handle, info))?
+        };
         r.offset = base.checked_sub(info.va)? as usize;
         (r.offset.checked_add(len)? <= info.mapped_size as usize).then_some(r)
     }
@@ -117,7 +126,7 @@ impl Region {
 
 // Keep the original 256 mapping budget separate from the much larger fd table.
 struct Slot(AtomicBool, UnsafeCell<Option<Region>>);
-// SAFETY: one owner from successful claim until clear() releases the slot.
+// SAFETY: one owner from successful claim until Drop releases the slot.
 unsafe impl Sync for Slot {}
 static SLOTS: [Slot; 256] = [const { Slot(AtomicBool::new(false), UnsafeCell::new(None)) }; 256];
 
@@ -134,30 +143,25 @@ impl Mapping {
         n: usize,
     ) -> bool {
         if self.0 == 0 {
-            let Some((i, slot)) = SLOTS
-                .iter()
-                .enumerate()
-                .find(|(_, s)| !s.0.swap(true, Acquire))
-            else {
-                return false;
-            };
+            let index = SLOTS.iter().position(|s| !s.0.swap(true, Acquire));
+            let i = some_or_return!(index, false);
+            let slot = &SLOTS[i];
             self.0 = i as u16 + 1;
             unsafe { *slot.1.get() = Region::open(base, len) };
         }
         let slot = &SLOTS[self.0 as usize - 1];
         let r = some_or_return!(unsafe { &*slot.1.get() }, false);
+        let Context(api, _) = r.context;
         off <= r.len
             && n <= r.len - off
-            && unsafe { (r.api.copy)(r.handle, dst, r.bar + r.offset + off, n) } == 0
+            && unsafe { (api.copy)(r.handle, dst, r.bar + r.offset + off, n) } == 0
     }
-    pub fn clear(&mut self) {
-        if self.0 != 0 {
-            let slot = &SLOTS[self.0 as usize - 1];
-            unsafe {
-                *slot.1.get() = None;
-            }
-            slot.0.store(false, Release);
-            self.0 = 0;
-        }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        return_if!(self.0 == 0);
+        let slot = &SLOTS[self.0 as usize - 1];
+        unsafe { *slot.1.get() = None };
+        slot.0.store(false, Release);
     }
 }
