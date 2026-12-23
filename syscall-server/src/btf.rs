@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::*;
 
 use bpftime_attach_common::btf::{with_btf, Btf, VMLINUX};
 
-#[forbid(unsafe_code)]
 fn layout(b: &Btf<'_>) -> Option<u64> {
     let task = b.structure(c"task_struct")?;
     let (thread, ty) = b.member(task, c"thread")?;

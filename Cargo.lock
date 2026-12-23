@@ -114,6 +114,7 @@ dependencies = [
  "bpftime_perf_event",
  "bpftime_runtime",
  "bpftime_syscall_trace",
+ "bpftime_vm",
 ]
 
 [[package]]

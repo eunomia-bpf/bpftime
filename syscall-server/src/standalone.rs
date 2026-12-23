@@ -2,6 +2,10 @@
 use bpftime_runtime::*;
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
+#[cfg_attr(
+    all(test, not(feature = "context")),
+    allow(dead_code, reason = "server-only close and replacement handlers")
+)]
 mod local_epoll;
 #[cfg_attr(
     test,
@@ -11,7 +15,7 @@ mod sys;
 use sys::*;
 #[cfg_attr(test, allow(dead_code, reason = "preload-only test helpers"))]
 mod log_output;
-pub use log_output::bpftime_setup_cli_logging;
+pub use log_output::{bpftime_setup_cli_logging, message};
 
 type Ptr = *mut c_void;
 const EBADF: i32 = 9;
@@ -27,7 +31,7 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     safe fn pthread_sigmask(how: i32, set: Option<&Mask>, old: Option<&mut Mask>) -> i32;
     #[cfg(target_os = "linux")]
-    fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: *const [i64; 2], mask: *const c_void) -> i32;
+    fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: &[i64; 2], mask: Option<&Mask>) -> i32;
 }
 
 #[cfg(target_os = "linux")]
@@ -47,14 +51,10 @@ fn posix(rc: i32) -> i32 {
 }
 
 #[no_mangle]
-extern "C" fn bpftime_epoll_create_at(fd: i32) -> i32 {
-    posix(local_epoll::create(fd))
-}
-#[no_mangle]
 extern "C" fn bpftime_epoll_create() -> i32 {
     // The allocator must see the local epoll slots before choosing a descriptor.
     let fd = unsafe {
-        bpftime_epoll_hook(Some(bpftime_is_epoll_handler));
+        bpftime_epoll_hook(Some(local_epoll::is_epoll));
         bpftime_reserve_fd()
     };
     if fd < 0 {
@@ -67,24 +67,8 @@ extern "C" fn bpftime_epoll_create() -> i32 {
     fd
 }
 #[no_mangle]
-extern "C" fn bpftime_is_epoll_handler(fd: i32) -> i32 {
-    local_epoll::owner(fd).is_some().into()
-}
-#[no_mangle]
-extern "C" fn bpftime_local_epoll_close(fd: i32) -> bool {
-    local_epoll::close(fd)
-}
-#[no_mangle]
-extern "C" fn bpftime_local_epoll_on_fd_close(fd: i32) {
-    local_epoll::on_close(fd)
-}
-#[no_mangle]
 extern "C" fn bpftime_add_ringbuf_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
     posix(local_epoll::add(fd, ep, data, true))
-}
-#[no_mangle]
-extern "C" fn bpftime_add_software_perf_event_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
-    posix(local_epoll::add(fd, ep, data, false))
 }
 
 #[cfg(target_os = "linux")]
@@ -103,7 +87,7 @@ unsafe fn wait_masked(
     out: *mut Event,
     max: i32,
     timeout: i32,
-    mask: *const c_void,
+    mask: Option<&Mask>,
 ) -> i32 {
     if timeout < -1 || max <= 0 {
         return -EINVAL;
@@ -156,16 +140,17 @@ fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
 #[cfg(target_os = "linux")]
 type Mask = [u64; 16];
 #[cfg(target_os = "linux")]
-fn with_stop_mask(block: bool, f: impl FnOnce(Ptr) -> i32) -> i32 {
+#[forbid(unsafe_code)]
+fn with_stop_mask(block: bool, f: impl FnOnce(Option<&Mask>) -> i32) -> i32 {
     // Block SIGINT and SIGTERM between scans. pselect temporarily restores
     // the original signal mask and reports a pending stop as EINTR.
     let mut stop = [0; 16];
     stop[0] = (1 << 1) | (1 << 14);
     let mut old = [0; 16];
     if !block || pthread_sigmask(0, Some(&stop), Some(&mut old)) != 0 {
-        return f(null_mut());
+        return f(None);
     }
-    let rc = f((&raw mut old).cast());
+    let rc = f(Some(&old));
     pthread_sigmask(2, Some(&old), None);
     rc
 }

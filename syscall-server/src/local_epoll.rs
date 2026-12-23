@@ -46,6 +46,9 @@ pub fn owner(fd: i32) -> Option<u64> {
         .is_null()
         .then_some(pair(fd, id as u32))
 }
+pub extern "C" fn is_epoll(fd: i32) -> i32 {
+    owner(fd).is_some().into()
+}
 fn live(owner: u64) -> bool {
     instance(owner as i32).is_some_and(|(_, id)| id as u32 == high(owner))
 }
@@ -69,6 +72,7 @@ pub fn create(fd: i32) -> i32 {
     fd
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn close(fd: i32) -> bool {
     instance(fd)
         .is_some_and(|(slot, id)| bpftime_handler(fd, 0).is_null() && replace(slot, id, id & !1))
@@ -111,12 +115,14 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
     -ENOSPC
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn on_close(fd: i32) {
     on_replace(fd, null_mut())
 }
 
 // A busy replacement slot is hidden from lookup. Keep its old ring identity
 // so registrations can follow a surviving alias.
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn on_replace(fd: i32, ring: Ptr) {
     if fd < 0 || close(fd) {
         return;

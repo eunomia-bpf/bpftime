@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use bpftime_vm::Insn;
 
 #[repr(C)]
 struct Load {
@@ -20,14 +21,6 @@ struct Load {
     debug_info: [u32; 8],
     attach_btf_id: u32,
     attach_btf_obj_fd: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Insn {
-    op: u8,
-    regs: u8,
-    offset: i16,
-    imm: i32,
 }
 #[repr(C)]
 struct Run {
@@ -51,7 +44,7 @@ struct Run {
 fn matches_name(name: &CStr) -> bool {
     unsafe extern "C" {
         fn regcomp(re: Ptr, pattern: Name, flags: i32) -> i32;
-        fn regexec(re: Ptr, text: Name, n: usize, m: *mut [i32; 2], flags: i32) -> i32;
+        fn regexec(re: Ptr, text: Name, n: usize, m: &mut [i32; 2], flags: i32) -> i32;
         fn regfree(re: Ptr);
     }
     with_env(c"BPFTIME_NOT_LOAD_PATTERN", |pattern| {
@@ -103,14 +96,14 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
             a.code = stub.as_ptr().cast();
             a.count = 2;
             a.debug_info.fill(0);
-            forward(LOAD, (a as *mut Load).cast(), size)
+            forward(LOAD, core::ptr::from_mut(a).cast(), size)
         } else {
             forward(LOAD, original, n)
         };
         return fd::create(fd, |fd| {
             let buf = or_return!(Buffer::new(count * size_of::<Insn>()));
             for (i, mut insn) in insns.enumerate() {
-                if insn.op == 0x18 && matches!(insn.regs >> 4, 1 | 2) {
+                if insn.code == 0x18 && matches!(insn.src(), 1 | 2) {
                     insn.imm = or_return!(query(insn.imm)).id;
                 }
                 buf.0.cast::<Insn>().add(i).write(insn);
@@ -131,7 +124,7 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
         }
     }
     for insn in insns {
-        if insn.op == 0x85 && insn.regs >> 4 == 0 && insn.imm == 180 {
+        if insn.code == 0x85 && insn.src() == 0 && insn.imm == 180 {
             if !a.log.is_null() && a.log_size != 0 {
                 let msg = b"invalid func bpf_find_vma#180\n";
                 let len = msg.len().min(a.log_size as usize - 1);
@@ -152,11 +145,8 @@ pub(super) unsafe fn execute(
     len: usize,
     repeat: u32,
 ) -> Result<(u32, u32), i32> {
-    let h = bpftime_handler(fd, 3)
-        .cast::<Handler>()
-        .as_ref()
-        .ok_or(-EINVAL)?;
-    let insns = bpftime_handler_data(fd, 3);
+    let h = bpftime_handler(fd, 3).as_ref().ok_or(-EINVAL)?;
+    let insns = h.data();
     if insns.is_null() || h.aux == 0 || h.len / 8 != h.aux {
         return Err(-EINVAL);
     }

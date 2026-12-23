@@ -217,10 +217,7 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
             print!("{}", usage(program, name));
             return Ok(0);
         }
-        Command::Load(fd, json) => json
-            .to_str()
-            .ok_or_else(|| "invalid JSON".into())
-            .and_then(|text| shm_json::import(text, Some(fd)))
+        Command::Load(fd, json) => shm_json::load(fd, json)
             .inspect_err(|e| error(format_args!("JSON load handler failed: {e}"))),
         Command::Export(path) => {
             let device = executable::shm_path();

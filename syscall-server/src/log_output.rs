@@ -210,8 +210,7 @@ impl Output {
         }
     }
 }
-#[cfg(any(test, feature = "context", feature = "notifier"))]
-pub(super) fn message(level: i32, bytes: &[u8]) {
+pub fn message(level: i32, bytes: &[u8]) {
     if !ENABLED.load(Acquire) {
         return;
     }

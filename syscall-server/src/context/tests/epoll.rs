@@ -5,7 +5,7 @@ unsafe extern "C" {
     safe fn eventfd(init: u32, flags: i32) -> i32;
     fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
-    fn sigpending(mask: *mut Mask) -> i32;
+    fn sigpending(mask: &mut Mask) -> i32;
     fn raise(sig: i32) -> i32;
 }
 fn source(rb: bool) -> i32 {
@@ -31,11 +31,7 @@ fn submit(fd: i32) {
     }
 }
 fn add(ep: i32, fd: i32, id: u64) {
-    let register = match map_type(fd) {
-        RINGBUF => bpftime_add_ringbuf_fd_to_epoll,
-        _ => bpftime_add_software_perf_event_fd_to_epoll,
-    };
-    assert_eq!(register(fd, ep, id), 0);
+    assert_eq!(local_epoll::add(fd, ep, id, map_type(fd) == RINGBUF), 0);
 }
 pub(crate) fn mask() -> Mask {
     let mut m = [0; 16];
@@ -123,7 +119,7 @@ fn registration_lifetime() {
         release(check(fcntl(2, 0, 3)));
         let copy = check(maps_dup(fd, -1));
         release(fd);
-        assert_eq!(bpftime_is_epoll_handler(ep), 1);
+        assert_eq!(local_epoll::is_epoll(ep), 1);
         let mut ev = [Event::default(); 4];
         let poll = |out: &mut [Event; 4]| bpftime_epoll_wait(ep, out.as_mut_ptr(), 4, 0);
         submit(copy);
@@ -142,13 +138,13 @@ fn registration_lifetime() {
         }
         let (registered, other) = (ring(), ring());
         add(ep, registered, 7);
-        bpftime_local_epoll_on_fd_close(registered);
+        local_epoll::on_close(registered);
         assert_eq!(maps_dup(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
-        bpftime_local_epoll_on_fd_close(ep);
+        local_epoll::on_close(ep);
         assert_eq!(maps_dup(other, ep), ep);
-        assert_eq!(bpftime_is_epoll_handler(ep), 0);
+        assert_eq!(local_epoll::is_epoll(ep), 0);
         assert_eq!(map_type(ep), RINGBUF);
         for fd in [registered, ep] {
             release(fd)
@@ -162,9 +158,9 @@ fn registration_lifetime() {
             assert_eq!(call(nr, [other.into(), ep.into(), 0, 0, 0, 0]), ep);
             assert_eq!(map_type(ep), RINGBUF);
             release(ep);
-            assert_eq!(bpftime_is_epoll_handler(ep), 0);
-            assert_eq!(bpftime_epoll_create_at(ep), ep);
-            assert!(bpftime_local_epoll_close(ep));
+            assert_eq!(local_epoll::is_epoll(ep), 0);
+            assert_eq!(local_epoll::create(ep), ep);
+            assert!(local_epoll::close(ep));
         }
         release(other);
     })
@@ -174,8 +170,8 @@ fn kernel_ready_after_64() {
     session(|| {
         let eps: Vec<_> = (0..70).map(|_| create()).collect();
         let ep = eps[69];
-        assert_eq!(bpftime_is_epoll_handler(eps[0]), 1);
-        assert_eq!(bpftime_is_epoll_handler(ep), 1);
+        assert_eq!(local_epoll::is_epoll(eps[0]), 1);
+        assert_eq!(local_epoll::is_epoll(ep), 1);
         let fd = check(eventfd(1, CLOEXEC));
         let mut ev = Event {
             events: 1,
@@ -203,7 +199,7 @@ fn stop_signals() {
         |mode| unsafe {
             assert!(active());
             let ep = create();
-            assert_eq!(bpftime_is_epoll_handler(ep), 1);
+            assert_eq!(local_epoll::is_epoll(ep), 1);
             let mut ev = Event::default();
             if matches!(mode, "ignore" | "default-term") {
                 set(1, 1 << 14);
@@ -274,7 +270,7 @@ fn signal_close_during_ctl() {
                 events: 1,
                 data: 42,
             };
-            assert_eq!(bpftime_is_epoll_handler(ep), 1);
+            assert_eq!(local_epoll::is_epoll(ep), 1);
             assert_eq!(bpftime_epoll_wait(ep, &mut ev, 1, 0), 0);
             assert_eq!(ctl(ep, fd, &mut ev), 0);
             assert_eq!(bpftime_epoll_wait(ep, &mut ev, 1, 0), 1);
@@ -289,7 +285,7 @@ fn signal_close_during_ctl() {
             }
             sender.join().unwrap();
             assert_eq!(TARGET.load(Relaxed), -1);
-            assert_eq!((bpftime_is_epoll_handler(ep), fcntl(ep, 1)), (0, -1));
+            assert_eq!((local_epoll::is_epoll(ep), fcntl(ep, 1)), (0, -1));
         }
     })
 }

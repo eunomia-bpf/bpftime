@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(not(all(test, native_tests)))]
 use crate::context::hooks::dispatch as passthrough;
+use bpftime_vm::Insn;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 use rootless_map_files::Resolution;
 
@@ -42,7 +43,7 @@ use tests::{passthrough, pthread_create, pthread_detach, raw};
 #[cfg(not(all(test, native_tests)))]
 unsafe extern "C" {
     fn pthread_create(
-        tid: *mut usize,
+        tid: &mut usize,
         attr: Ptr,
         entry: unsafe extern "C" fn(Ptr) -> Ptr,
         arg: Ptr,
@@ -170,20 +171,15 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Insn {
-    code: u16,
-    yes: u8,
-    no: u8,
-    k: u32,
-}
+#[forbid(unsafe_code)]
 const fn insn(code: u16, k: i64, yes: u8, no: u8) -> Insn {
+    // Classic BPF stores a native u16 opcode followed by the two jump bytes.
+    let [code, regs] = code.to_ne_bytes();
     Insn {
         code,
-        k: k as u32,
-        yes,
-        no,
+        regs,
+        off: i16::from_ne_bytes([yes, no]),
+        imm: k as i32,
     }
 }
 const fn load(offset: i64) -> Insn {

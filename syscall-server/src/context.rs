@@ -135,7 +135,7 @@ fn init() -> bool {
         unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
         KERNEL.store(utils::present(c"BPFTIME_RUN_WITH_KERNEL"), Relaxed);
         log_output::setup_from_env(false);
-        let epoll = bpftime_is_epoll_handler;
+        let epoll = local_epoll::is_epoll;
         unsafe { bpftime_fd_hooks(Some(fd::reserve), Some(fd::release), Some(epoll)) };
         true
     })

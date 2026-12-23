@@ -7,11 +7,11 @@ unsafe fn bpf<T>(cmd: i32, a: &mut T) -> i32 {
     let arg = ptr(a) as i64;
     call(BPF, [cmd.into(), arg, size_of::<T>() as i64, 0, 0, 0])
 }
-const fn ins(op: u8, regs: u8, offset: i16, imm: i32) -> Insn {
+const fn ins(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
     Insn {
-        op,
+        code,
         regs,
-        offset,
+        off,
         imm,
     }
 }
@@ -98,15 +98,12 @@ fn reserved_handles() {
         for ty in [2, 7, 5] {
             let p = prog(ty, &code);
             reserved(p);
-            assert_eq!(
-                bpftime_handler(p, 3).cast::<Handler>().as_ref().unwrap().ty,
-                ty
-            );
+            assert_eq!(fields(p, 3, |h| h.ty), Some(ty));
             release(p);
         }
         let count = fd_count();
         assert_eq!(link(-1, -1), -1);
-        bpftime_fd_hooks(None, None, Some(bpftime_is_epoll_handler));
+        bpftime_fd_hooks(None, None, Some(local_epoll::is_epoll));
         let m = bpftime_maps_create(-1, c"slot".as_ptr(), array(1));
         let p = bpftime_progs_create(-1, code.as_ptr().cast(), 2, c"prog".as_ptr(), 2);
         assert!(m >= 3 && p >= 3 && m != p);
@@ -124,14 +121,7 @@ fn uprobe_links() {
         let path = CString::new(std::format!("/{}", "x".repeat(2046))).unwrap();
         let fd = uprobe(&path, getpid());
         reserved(fd);
-        assert!(
-            bpftime_handler(fd, 4)
-                .cast::<Handler>()
-                .as_ref()
-                .unwrap()
-                .spill
-                >= 0
-        );
+        assert!(fields(fd, 4, |h| h.spill).unwrap() >= 0);
         assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), path.as_c_str());
         let count = fd_count();
         let attach = |prog: i32| call(IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
@@ -316,7 +306,7 @@ fn tail_call_cache() {
                     ins(7, 0, 0, 1),
                     ins(0x7b, 1, 0, 0),
                     ins(0x18, 0x12, 0, fd),
-                    zeroed(),
+                    Insn::default(),
                     ins(0xb7, 3, 0, index),
                     ins(0x85, 0, 0, 12),
                     ins(0xb7, 0, 0, 0),
@@ -404,7 +394,7 @@ fn syscall_entry_layouts() {
                         ins(0xbf, 0xa2, 0, 0),
                         ins(7, 2, 0, -4),
                         ins(0x18, 0x11, 0, fd),
-                        zeroed(),
+                        Insn::default(),
                         ins(0x85, 0, 0, 1),
                         ins(0x15, 0, 13, 0),
                         ins(0xbf, 6, 0, 0),

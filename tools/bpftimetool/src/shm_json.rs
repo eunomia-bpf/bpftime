@@ -6,7 +6,7 @@ use crate::{json::Json, Result};
 use bpftime_runtime::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{self, OpenOptions},
     io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -146,7 +146,11 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
     })
 }
 
-pub fn import(input: &str, single: Option<i32>) -> Result<()> {
+pub fn load(fd: i32, json: &OsStr) -> Result<()> {
+    import(json.to_str().ok_or("invalid JSON")?, Some(fd))
+}
+
+fn import(input: &str, single: Option<i32>) -> Result<()> {
     let doc = Json::parse(input)?;
     let capacity = bpftime_capacity() as i32;
     ensure!(capacity > 0, "no shared memory registry");
@@ -238,8 +242,8 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         3 => {
             use std::fmt::Write;
             let mut hex = String::with_capacity(h.len * 2);
-            for byte in words.into_iter().flat_map(u64::to_ne_bytes) {
-                write!(hex, "{byte:02x}")?;
+            for word in words {
+                write!(hex, "{:016x}", word.to_be())?;
             }
             let mut a = object!["type"=>ty,"cnt"=>h.aux];
             a.insert("insns".into(), Text(hex));
@@ -281,10 +285,10 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
         records.insert(fd.to_string(), encode(fd, &info)?);
         fd = bpftime_next_live(fd + 1);
     }
-    let mut out = String::new();
     if records.is_empty() {
         return write_snapshot(path, "null");
     }
+    let mut out = String::new();
     Object(records).write(&mut out, 0);
     write_snapshot(path, &out)
 }
