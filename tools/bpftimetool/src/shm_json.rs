@@ -158,7 +158,7 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
         (None, Null) => return Ok(()),
         _ => return Err("expected an fd-keyed object".into()),
     };
-    let free = |fd| (3..capacity).contains(&fd) && bpftime_handler(fd, 0).is_null();
+    let free = |fd| (3..capacity).contains(&fd) && !has_handler(fd, 0);
     let mut plan = Plan::new();
     let mut links = BTreeSet::new();
     let mut legacy = BTreeMap::new();
@@ -186,7 +186,7 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
     }
     let matches = |fd: i32, kind| match plan.get(&fd) {
         Some(def) => matches!((def, kind), (Program(..), 3) | (Event(..), 4)),
-        None => (3..capacity).contains(&fd) && !bpftime_handler(fd, kind).is_null(),
+        None => (3..capacity).contains(&fd) && has_handler(fd, kind),
     };
     for (p, t) in links {
         let valid = matches(p, 3) && matches(t, 4);

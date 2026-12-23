@@ -41,7 +41,6 @@ mod import {
         fn bpftime_destroy_global_shm();
         fn bpftime_remove_global_shm();
         fn bpftime_handler(fd: i32, kind: i32) -> *const c_void;
-        fn bpftime_unpublish(fd: i32);
         fn bpftime_map_lookup_elem_with_origin(fd: i32, key: *const u32, sys: bool) -> *mut u64;
         fn __real_bpftime_snapshot_maps(rows: *const [u32; 5], n: usize) -> *mut c_void;
         fn __real_bpftime_finish_maps(p: *mut c_void, commit: bool) -> bool;
@@ -160,7 +159,7 @@ mod import {
                     check(Fault::None);
                     let before: Vec<_> = fds.clone().map(lookup).collect();
                     for fd in fds.clone() {
-                        bpftime_unpublish(fd);
+                        bpftimetool::bpftime_unpublish(fd);
                     }
                     set_maps(vec![original]);
                     check(fault);

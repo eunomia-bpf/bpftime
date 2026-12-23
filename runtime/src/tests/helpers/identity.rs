@@ -129,7 +129,7 @@ mod linux {
             let output = result.unwrap();
             assert!(output.status.success(), "{output:?}");
         }
-        crate::ffi::tests::parallel(8, |_| {
+        crate::tests::parallel(8, |_| {
             let mut published = false;
             for _ in 0..200 {
                 let buf = comm();
@@ -268,7 +268,7 @@ mod linux {
                 .and_then(|p| fs::metadata(std::format!("/sys/fs/cgroup/{p}")).ok())
                 .map_or(0, |s| s.ino());
             let id = || procfs::cgroup_id(0, 0, 0, 0, 0);
-            crate::ffi::tests::parallel(16, |_| assert_eq!(id(), inode));
+            crate::tests::parallel(16, |_| assert_eq!(id(), inode));
             assert_eq!(id(), inode);
             if inode == 0 {
                 std::eprintln!("No positive cgroup v2 ID");

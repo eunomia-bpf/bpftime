@@ -2,8 +2,8 @@
 use super::*;
 use std::{format, string::String};
 
-unsafe fn drain() -> String {
-    let mut records: [LogRecord; 64] = core::mem::zeroed();
+fn drain() -> String {
+    let mut records = [LogRecord::EMPTY; 64];
     let n = drain_logs(&mut records);
     records[..n]
         .iter()

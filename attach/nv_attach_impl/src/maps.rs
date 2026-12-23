@@ -22,8 +22,8 @@ const ENOTSUP: i32 = -95;
 const HEADER: usize = 24; // head, tail, dirty and padding
 
 use bpftime_runtime::{
-    bpftime_gpu_config, bpftime_map_get_info, bpftime_map_lock, bpftime_map_storage, bpftime_mode,
-    clock, hash_bytes, hash_next_prime, map_is_gpu, map_type, MapAttr,
+    bpftime_map_storage, bpftime_mode, clock, config_ptr, hash_bytes, hash_next_prime, map_info,
+    map_is_gpu, map_type, with_map_lock, MapAttr,
 };
 
 // Keep each thread's atomic header aligned, matching the device writer.
@@ -150,7 +150,7 @@ impl Map {
         let imported = bpftime_mode() == 1;
         let (host, limit) = match op {
             Op::Update(value, _) => (value.cast_mut(), 0),
-            _ if option_env!("NV_GDRCOPY") == Some("1") => (data, bpftime_gpu_config(null_mut())),
+            _ if option_env!("NV_GDRCOPY") == Some("1") => (data, copy_limit()),
             _ => (data, 0),
         };
         let total = self.stride * self.entries;
@@ -204,6 +204,14 @@ impl Info {
 
 const KERNEL: u32 = 1504;
 const EBADF: i32 = -9;
+unsafe fn copy_limit() -> u64 {
+    let c = &*config_ptr();
+    match (c.enable_gpu_gdrcopy, c.gpu_gdrcopy_max_per_key_bytes) {
+        (false, _) => 0,
+        (true, 0) => u64::MAX,
+        (_, n) => n,
+    }
+}
 type Reserve = unsafe extern "C" fn(Addr, usize) -> *mut Map;
 
 /// # Safety
@@ -256,8 +264,12 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
         HOST | DEVICE | HASH => 1,
         PER_THREAD_HOST => a.gpu_thread_count.max(1) as usize,
         PER_THREAD | RING => {
-            let mut n = a.gpu_thread_count;
-            bpftime_gpu_config(&mut n);
+            let cfg = &*config_ptr();
+            let n = if cfg.has_map_gpu_thread_count {
+                cfg.map_gpu_thread_count
+            } else {
+                a.gpu_thread_count
+            };
             n.max(1) as usize
         }
         _ => return ENOTSUP,
@@ -391,8 +403,11 @@ unsafe fn live(id: i32) -> Option<*mut Header> {
 }
 unsafe fn locked<T>(id: i32, f: impl FnOnce(*mut Header) -> Result<T, i32>) -> Result<T, i32> {
     let map = live(id).ok_or(EBADF)?;
-    let _guard = bpftime_map_lock(id, 0).as_ref().ok_or(EBADF)?.acquire()?;
-    f(map)
+    with_map_lock(id, 0, |lock| {
+        let _guard = lock.acquire()?;
+        f(map)
+    })
+    .ok_or(EBADF)?
 }
 unsafe fn access(id: i32, key: *const u8, op: Op) -> Result<*mut u8, i32> {
     locked(id, |p| {
@@ -540,11 +555,8 @@ pub unsafe fn descriptors() -> Vec<Info> {
     let imported = bpftime_mode() == 1;
     for (i, out) in info.iter_mut().enumerate() {
         let id = i as i32;
-        let mut a = MapAttr::default();
-        let mut kind = 0;
-        if bpftime_map_get_info(id, &mut a, null_mut(), &mut kind) < 0 {
-            continue;
-        }
+        let Ok((a, _)) = map_info(id) else { continue };
+        let kind = a.ty;
         let mut desc = Info::new(&a);
         if map_is_gpu(a.ty) {
             let Some(p) = live(id) else { continue };

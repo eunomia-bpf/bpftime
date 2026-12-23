@@ -146,7 +146,7 @@ pub(super) unsafe fn execute(
     len: usize,
     repeat: u32,
 ) -> Result<(u32, u32), i32> {
-    let h = bpftime_handler(fd, 3).as_ref().ok_or(-EINVAL)?;
+    let h = handler_fields(fd, 3, |h| *h).ok_or(-EINVAL)?;
     let insns = h.data();
     if insns.is_null() || h.aux == 0 || h.len / 8 != h.aux {
         return Err(-EINVAL);
@@ -161,9 +161,9 @@ pub(super) unsafe fn execute(
     prog.count = h.aux;
     prog.cuda = cfg!(feature = "cuda");
     prog.rocm = cfg!(feature = "rocm");
-    bpftime_rs_prog_init(&mut prog, (*bpftime_config()).vm_name.as_ptr());
+    rs_prog_init(&mut prog, (*bpftime_config()).vm_name.as_ptr());
     prog.fd = fd;
-    let result = if bpftime_load_program(&mut prog) < 0 {
+    let result = if load_program(&mut prog) < 0 {
         Err(-EINVAL)
     } else if let Some(cpu) = execution_tls() {
         let outer = cpu.enter(false);
@@ -174,7 +174,7 @@ pub(super) unsafe fn execute(
         let mut rc = 0;
         let start = clock(1);
         for _ in 0..repeat {
-            rc = bpftime_rs_exec(&prog, mem, len, &mut retval, false, null_mut());
+            rc = rs_exec(&prog, mem, len, &mut retval, false, null_mut());
             if rc < 0 {
                 break;
             }
@@ -190,7 +190,7 @@ pub(super) unsafe fn execute(
     } else {
         Err(-ENOSPC)
     };
-    bpftime_rs_prog_unload(&mut prog, true);
+    rs_prog_unload(&mut prog, true);
     result
 }
 pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {

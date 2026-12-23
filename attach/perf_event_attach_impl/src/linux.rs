@@ -21,14 +21,9 @@ type Comm = [c_char; 16];
 use bpftime_runtime::*;
 unsafe extern "C" {
     safe fn getpagesize() -> i32;
-    fn getenv(name: Name) -> Name;
 }
 fn env(name: &CStr, default: u64) -> u64 {
-    let p = unsafe { getenv(name.as_ptr()) };
-    if p.is_null() {
-        return default;
-    }
-    number(unsafe { CStr::from_ptr(p) }.to_bytes(), 10)
+    bpftime_runtime::env(name, |v| number(v?, 10))
         .filter(|&v| v != 0)
         .unwrap_or(default)
 }
@@ -51,17 +46,6 @@ fn comm_ptr(name: &Comm) -> Name {
         0 => null(),
         _ => name.as_ptr(),
     }
-}
-unsafe fn exec<T>(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
-    let tls = helper_tls();
-    if tls.is_null() {
-        return;
-    }
-    let slot = &raw mut (*tls).sample;
-    let old = slot.replace(sample);
-    let len = size_of_val(data);
-    bpftime_exec_sample(ctx.cast(), fd, ticket, data.as_mut_ptr().cast(), len);
-    slot.write(old);
 }
 unsafe fn drain_async(ctx: Ptr) -> usize {
     let raw_ring = bpftime_async_ring();
@@ -115,7 +99,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                     func_ip: s.func_ip,
                 };
                 let fd = s.target_prog_fd;
-                exec(ctx, fd, s.target_ticket, &sample, &mut data[..n]);
+                exec_sample(ctx.cast(), fd, s.target_ticket, &sample, &mut data[..n]);
                 depth.write(prev);
                 restore_vcpu(saved);
             }
@@ -142,15 +126,11 @@ impl Spec {
 
     // The poller holds the runtime session for the entire handler scan.
     unsafe fn from_link(fd: i32) -> Option<Self> {
-        let link = bpftime_handler(fd, 2).as_ref()?;
-        let event = core::ptr::NonNull::new(bpftime_handler(link.id, 4).cast_mut())?;
-        let enabled = AtomicBool::from_ptr(&raw mut (*event.as_ptr()).enabled);
-        if !enabled.load(Acquire) {
-            return None;
-        }
-        let sw = bpftime_perf_data(link.id).as_ref()?;
+        let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
+        enabled_event_target(event)?;
+        let sw = bpftime_perf_data(event).as_ref()?;
         matches!(sw.config, 0 | 1).then_some(Self {
-            prog: link.ty,
+            prog,
             config: sw.config,
             target: sw.target_pid,
             rate: sw.sample_period_or_freq,
@@ -257,7 +237,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
                 attach_cookie: 0,
                 func_ip: 0,
             };
-            unsafe { exec(ctx, spec.prog, 0, &sample, &mut data) };
+            unsafe { exec_sample(ctx.cast(), spec.prog, 0, &sample, &mut data) };
         };
         v.drain(emit);
         let now = clock(1);
@@ -287,7 +267,7 @@ pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, ctx: Ptr, only_async: boo
         }
         if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
             v.reconciled = now;
-            unsafe { bpftime_ctx_run(ctx.cast(), 2, -1) };
+            unsafe { ctx_run(ctx.cast(), 2, -1) };
             v.reconcile(now);
         }
         v.drain(emit);

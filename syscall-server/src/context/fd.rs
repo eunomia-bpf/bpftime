@@ -77,14 +77,8 @@ fn dispose(fd: i32) {
 
 // Serialize replacement and retrieval of the previous owned inner fd.
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
-pub(super) fn info(fd: i32) -> Result<(MapAttr, Name), i32> {
-    let mut name = null();
-    let mut attr = MapAttr::default();
-    let rc = unsafe { bpftime_map_get_info(fd, &mut attr, &mut name, null_mut()) };
-    (rc >= 0).then_some((attr, name)).ok_or(rc)
-}
 fn outer(fd: i32) -> Option<MapAttr> {
-    let (a, _) = info(fd).ok()?;
+    let (a, _) = map_info(fd).ok()?;
     matches!(a.ty, 12 | 13).then_some(a)
 }
 pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
@@ -185,7 +179,7 @@ pub(super) fn close_handle(fd: i32) -> i32 {
             }
         }
     }
-    if bpftime_handler(fd, 0).is_null() {
+    if !has_handler(fd, 0) {
         return native(host_close(fd));
     }
     let program = is_program(fd);

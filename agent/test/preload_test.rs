@@ -70,14 +70,8 @@ fn preloaded(exe: &str) -> Command {
 #[test]
 fn process_filter_shell() {
     fn drain() -> usize {
-        let mut logs = [const {
-            LogRecord {
-                level: 0,
-                len: 0,
-                data: [0; 1008],
-            }
-        }; 64];
-        unsafe { drain_logs(&mut logs) }
+        let mut logs = [LogRecord::EMPTY; 64];
+        drain_logs(&mut logs)
     }
     let _session = Session::new();
     drain();

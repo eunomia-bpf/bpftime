@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
 //! Writers hold the context mutex. A single release publishes every alias
 //! of a fully initialized backend. Published slots never change.
-#![forbid(unsafe_code)]
-use crate::ffi::AttachRegistry;
+pub(crate) mod owner;
+use core::sync::atomic::AtomicU32;
+pub(crate) struct AttachRegistry {
+    pub len: AtomicU32,
+    pub types: [AtomicU32; 64],
+    pub backends: [AtomicU32; 64],
+}
+
 use crate::sys::{EEXIST, EINVAL, ENOMEM};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+#[forbid(unsafe_code)]
 impl AttachRegistry {
     pub(crate) fn lookup(&self, ty: i32) -> i32 {
         self.types

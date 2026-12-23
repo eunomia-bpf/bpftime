@@ -4,8 +4,7 @@
  * All rights reserved.
  */
 
-//! Generate the build-directory C header from public no_mangle signatures,
-//! export! forwarders and record! layouts. Only the ABI modules are scanned.
+//! Generate the C header from the facade and its three public record layouts.
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -14,10 +13,10 @@ use std::path::PathBuf;
 /// convention) so any element pointer converts implicitly.
 fn ctype(t: &str) -> String {
     let t = t.trim();
-    if t == "*mut u8" {
+    if matches!(t, "*mut u8" | "Ptr") {
         return "void *".into();
     }
-    if t == "*const u8" {
+    if matches!(t, "*const u8" | "Key") {
         return "const void *".into();
     }
     if let Some(inner) = t.strip_prefix("*mut ") {
@@ -27,17 +26,13 @@ fn ctype(t: &str) -> String {
         return format!("const {} *", ctype(inner));
     }
     match t {
-        "ShmLock" => "bpftime_shm_lock_t",
         "RuntimeConfig" | "ProgState" | "Handler" => t,
         "MapAttr" => "bpftime_map_attr",
-        "Key" => "const void *",
-        "isize" => "intptr_t",
         "c_void" => "void",
         "c_char" => "char",
         "u8" => "uint8_t",
         "Program" => "ProgState *",
         "Name" => "const char *",
-        "Ptr" => "void *",
         "Native" => "bpftime_native_fn",
         "u64" | "AtomicU64" => "uint64_t",
         "u32" | "AtomicU32" => "uint32_t",
@@ -52,17 +47,15 @@ fn ctype(t: &str) -> String {
     .into()
 }
 
-/// Private symbols such as the callback view have their own declarations.
-fn proto(src: &str, at: usize) -> Option<String> {
-    let s = &src[at..];
-    let f = s.find("fn ")? + 3;
-    if !s.starts_with("export!(") && !s[..f].contains("pub ") {
+fn proto(export: &str) -> Option<String> {
+    let (sig, _) = export.split_once("=>").unwrap();
+    let (name, args) = sig.split_once("fn ").unwrap().1.split_once('(').unwrap();
+    // bpftime_attach_ops.h already declares the opaque context API.
+    if name.starts_with("bpftime_attach_ctx_") {
         return None;
     }
-    let po = f + s[f..].find('(')?;
-    let pc = po + 1 + s[po + 1..].find(')')?;
-    let name = s[f..po].trim();
-    let args = s[po + 1..pc]
+    let (args, ret) = args.split_once(')').unwrap();
+    let args = args
         .split(',')
         .map(str::trim)
         .filter(|x| !x.is_empty())
@@ -71,28 +64,17 @@ fn proto(src: &str, at: usize) -> Option<String> {
         .join(", ");
     let args = match name {
         "bpftime_initialize_global_shm" => "bpftime_shm_open_type".into(),
-        "bpftime_map_get_info" => "int32_t, bpftime_map_attr *, const char **, bpftime_map_type_id *".into(),
         "bpftime_link_create" => "int32_t, struct bpf_link_create_args *".into(),
-        "bpftime_progs_create" => "int32_t, const struct ebpf_inst *, size_t, const char *, int32_t".into(),
-        "bpftime_attach_ctx_register_ops" => {
-            "bpftime_attach_ctx *, const int32_t *, size_t, const struct bpftime_attach_ops *, void *".into()
+        "bpftime_progs_create" => {
+            "int32_t, const struct ebpf_inst *, size_t, const char *, int32_t".into()
         }
-        n if n.starts_with("bpftime_attach_ctx_") => args.replacen("void *", "bpftime_attach_ctx *", 1),
         _ => args,
     };
     let args = if args.is_empty() { "void".into() } else { args };
-    let ret = s[pc + 1..]
-        .split(if s.starts_with("export!(") { "=>" } else { "{" })
-        .next()?
+    let ret = ret
         .trim()
-        .strip_prefix("-> ")
-        .map(ctype)
-        .unwrap_or_else(|| "void".into());
-    let ret = if name == "bpftime_attach_ctx_create" {
-        "bpftime_attach_ctx *".to_string()
-    } else {
-        ret
-    };
+        .strip_prefix("->")
+        .map_or_else(|| "void".into(), ctype);
     let sep = if ret.ends_with('*') { "" } else { " " };
     Some(format!("{ret}{sep}{name}({args}) BPFTIME_RS_NOEXCEPT;"))
 }
@@ -128,8 +110,12 @@ fn main() {
         ("linux", "aarch64" | "x86_64" | "riscv64") => 5,
         _ => panic!("unsupported pthread ABI"),
     };
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("mutex.rs");
-    fs::write(path, format!("type Mutex = [u64; {words}];")).unwrap();
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(
+        dir.join("mutex.rs"),
+        format!("type Mutex = [u64; {words}];"),
+    )
+    .unwrap();
 
     // The pinned 6.1 UAPI table is identical on all targets, including Darwin.
     // #1404: DO NOT delete or trim entries from enum bpf_func_id.
@@ -149,39 +135,27 @@ fn main() {
             ));
         }
     }
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bpf_func_id.rs"),
-        ids,
-    )
-    .unwrap();
-    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(dir.join("bpf_func_id.rs"), ids).unwrap();
     println!("cargo:rerun-if-changed=btf.rs");
     fs::write(
         dir.join("vmlinux.btf"),
         btf::vmlinux(&env::var("CARGO_CFG_TARGET_ARCH").unwrap()),
     )
     .unwrap();
-    let out = dir
-        .ancestors()
-        .find(|d| d.ends_with("build"))
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("include/bpftime_runtime_rs.h");
+    let build = dir.ancestors().find(|d| d.ends_with("build")).unwrap();
+    let path = build.parent().unwrap().join("include/bpftime_runtime_rs.h");
     let mut structs = format!(
         "typedef uint64_t (*bpftime_native_fn)(void *, size_t);\n\
          typedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n"
     );
-    let src = ["ffi", "handler/table", "handler/storage", "attach/owner"]
-        .map(|s| fs::read_to_string(format!("src/{s}.rs")).unwrap())
-        .join("\n");
-    for block in src.split("record!(").skip(1) {
-        let (name, body) = block.split_once('{').unwrap();
-        let name = name.trim();
-        if !matches!(name, "RuntimeConfig" | "ProgState" | "Handler") {
-            continue;
-        }
-        let body = body.split_once('}').unwrap().0;
+    for (name, module) in [
+        ("RuntimeConfig", "config"),
+        ("ProgState", "prog/vm"),
+        ("Handler", "handler/table"),
+    ] {
+        let src = fs::read_to_string(format!("src/{module}.rs")).unwrap();
+        let (_, body) = src.split_once(&format!("{name} {{")).unwrap();
+        let (body, _) = body.split_once('}').unwrap();
         structs.push_str(&format!("typedef struct {name} {{\n"));
         for field in body.split(',').map(str::trim).filter(|f| !f.is_empty()) {
             let decl = field.split_once('=').map_or(field, |(decl, _)| decl);
@@ -196,14 +170,10 @@ fn main() {
         }
         structs.push_str(&format!("}} {name};\n"));
     }
-    let mut protos: Vec<_> = src
-        .match_indices("#[no_mangle]")
-        .chain(src.match_indices("export!("))
-        .filter_map(|(at, _)| proto(&src, at))
-        .collect();
+    let src = fs::read_to_string("src/ffi.rs").unwrap();
+    let mut protos: Vec<_> = src.split("export!(").skip(1).filter_map(proto).collect();
     protos.sort();
     let api = TEMPLATE.replace("@PROTOS@", &(structs + &protos.join("\n")));
-    let path = out;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, api).unwrap();
 }
