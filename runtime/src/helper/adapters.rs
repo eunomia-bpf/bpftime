@@ -15,7 +15,7 @@ use core::{
     sync::atomic::{Ordering, Ordering::Acquire},
 };
 #[cfg(target_os = "linux")]
-use sys::helpers::{procfs, transfer};
+use sys::os::{procfs, transfer};
 use sys::task::{active as callback_active, ProbeWindow};
 // Helpers that ignore all five registers need no verified inputs.
 macro_rules! vm_helper {
@@ -46,14 +46,14 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     INVALID as u64
 });
 pub fn clock(id: i32) -> u64 {
-    sys::helpers::clock(id).unwrap_or(0)
+    sys::os::clock(id).unwrap_or(0)
 }
 fn monotonic() -> u64 {
-    clock(sys::helpers::MONOTONIC)
+    clock(sys::os::MONOTONIC)
 }
 vm_helper!(ktime_get_boot_ns => {
     #[cfg(target_os = "linux")]
-    return sys::helpers::clock(7).unwrap_or_else(monotonic);
+    return sys::os::clock(7).unwrap_or_else(monotonic);
     #[cfg(target_os = "macos")]
     monotonic()
 });
@@ -72,7 +72,7 @@ fn prng_seed(state: &u64) -> u64 {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
-    sys::helpers::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
+    sys::os::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
 }
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
@@ -262,7 +262,7 @@ vm_helper!(pub(crate) snprintf(dst, size, fmt, data, len) =>
     (unsafe { format_output(dst, size, fmt, data, len, false) }) as u64);
 #[cfg(target_os = "linux")]
 pub(crate) use super::iter::{copy_from_user_task, seq_printf, seq_write};
-use sys::helpers::probe_copy;
+use sys::os::probe_copy;
 #[cfg(not(target_os = "linux"))]
 vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
@@ -291,13 +291,13 @@ vm_helper!(ktime_get_tai_ns => clock(if cfg!(target_os = "linux") { 11 } else { 
 pub(crate) unsafe fn local_identity() -> u64 {
     let pid = (local_pid() as u64) << 32;
     let t = tls();
-    return_if!(t.is_null(), pid | sys::helpers::tid() as u64);
+    return_if!(t.is_null(), pid | sys::os::tid() as u64);
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
     unsafe {
         let caller = (*t).caller;
         return_if!(caller != 0, pid | u64::from(caller));
         if (*t).tid == 0 || !PROCESS.fork_ready.load(Ordering::Relaxed) {
-            (*t).tid = sys::helpers::tid();
+            (*t).tid = sys::os::tid();
         }
         pid | u64::from((*t).tid)
     }
@@ -352,9 +352,9 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
                 name = p;
             } else {
                 // The CAS reserves this fixed buffer until the release store.
-                let nr = if sys::helpers::X86 { 267 } else { 78 }; // readlinkat
-                let n = (unsafe { sys::helpers::at(nr, c"/proc/self/exe", path as usize, 4096) })
-                    as usize;
+                let nr = if sys::os::X86 { 267 } else { 78 }; // readlinkat
+                let n =
+                    (unsafe { sys::os::at(nr, c"/proc/self/exe", path as usize, 4096) }) as usize;
                 if n < 4096 {
                     let bytes = unsafe { &mut *PROCESS.path.get() };
                     bytes[n] = 0;

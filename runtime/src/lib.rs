@@ -135,7 +135,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::Ordering::Release;
 use map::{BloomFilter, MapPlan, QueueStackMap};
 use sys::{
-    helpers::local_pid,
+    os::local_pid,
     task::{tls, PROCESS},
 };
 type Ptr = *mut c_void;
@@ -170,7 +170,7 @@ unsafe extern "C" fn startup() {
     }
     #[cfg(target_os = "linux")]
     unsafe {
-        sys::helpers::init_vdso()
+        sys::os::init_vdso()
     };
     unsafe { defaults() };
     PROCESS.fork_ready.store(

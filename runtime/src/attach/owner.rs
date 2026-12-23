@@ -355,7 +355,7 @@ pub(crate) extern "C" fn before_fork() {
     // Check the parent, including threads that never entered a callback.
     #[cfg(target_os = "linux")]
     SINGLE_THREADED.store(
-        ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::helpers::single_threaded(),
+        ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::os::single_threaded(),
         Relaxed,
     );
 }
