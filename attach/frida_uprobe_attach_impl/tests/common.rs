@@ -3,7 +3,7 @@
 #[cfg(frida)]
 use bpftime_frida::Manager;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 #[cfg(frida)]
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -35,6 +35,7 @@ unsafe fn child(run: impl FnOnce()) {
     assert_eq!(status, 0);
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn session(run: impl FnOnce(Ptr)) {
     let name = format!("attach-{}", std::process::id());
     std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
@@ -48,16 +49,19 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
     assert!(unsafe { bpftime_rs_shm_remove(name.as_ptr()) });
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn publish_program(name: &CStr, code: &[u64]) {
     let fd = unsafe { bpftime_progs_create(0, code.as_ptr().cast(), code.len(), name.as_ptr(), 0) };
     assert_eq!(fd, 0);
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn link(event: i32, fd: i32) {
     assert_eq!(unsafe { set_event_enabled(event, true) }, 0);
     assert_eq!(attach_link(fd, event, 0, None, 0), fd);
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn scan(ctx: Ptr, expected: i32) {
     let mut failed = -1;
     assert_eq!(
@@ -65,19 +69,4 @@ unsafe fn scan(ctx: Ptr, expected: i32) {
         0
     );
     assert_eq!(failed, expected);
-}
-
-#[cfg(all(frida, target_os = "linux"))]
-extern "C" {
-    fn get_module_base_addr(module: Str) -> Ptr;
-}
-
-#[cfg(all(frida, target_os = "linux"))]
-unsafe fn find_function(name: &CStr) -> Ptr {
-    let addr = unsafe { dlsym(null_mut(), name.as_ptr()) };
-    if addr.is_null() {
-        unsafe { bpftime_frida::bpftime_local_symbol(name.as_ptr()) }
-    } else {
-        addr
-    }
 }
