@@ -98,7 +98,7 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
         token * u64::from(ok)
     }
     create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
-    let cpu = platform::current_cpu(platform::tls());
+    let cpu = platform::current_cpu(platform::tls().unwrap_or_else(|| panic!()));
     let workers = bpftime_possible_cpus().min(4) as u32;
     let mut code = [0x1161u64, 502 << 32 | 0x85, 0x95];
     let mut p: ProgState = core::mem::zeroed();

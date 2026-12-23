@@ -58,35 +58,6 @@ pub fn id(path: &CStr) -> Option<Id> {
     Some([st[1], major, minor])
 }
 
-// sysfs provides a size but does not support mapping the BTF file directly.
-pub(super) fn with_bytes<T>(path: &CStr, visit: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-    with_file(path, 0, |fd| {
-        let len = stat(fd, c"")?[6] as isize;
-        if len < 24 {
-            return None;
-        }
-        // The private mapping lives through the callback. No borrowed data escapes.
-        unsafe {
-            let p = linux!(9, 222, 0, len, 3, 0x22, -1isize, 0);
-            if p <= 0 {
-                return None;
-            }
-            let buf = core::slice::from_raw_parts_mut(p as *mut u8, len as usize);
-            let mut used = 0;
-            while used < buf.len() {
-                let n = read(fd, &mut buf[used..]);
-                if n == 0 {
-                    break;
-                }
-                used += n;
-            }
-            let result = visit(&buf[..used]);
-            linux!(11, 215, p, len, 0, 0, 0, 0);
-            result
-        }
-    })?
-}
-
 pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
     unsafe {
         let (p, n) = with_file(path, 0, |fd| {

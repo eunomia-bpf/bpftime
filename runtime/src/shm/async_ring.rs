@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 use super::{lock, AsyncFrame, AsyncRule, ShmLock};
 use crate::shm::segment::{with_mapped, Header};
+#[cfg(test)]
+pub(crate) use crate::sys::shm::release_vcpu;
 use crate::sys::shm::with_ring;
-pub(crate) use crate::sys::shm::{release_vcpu, ring_unlock};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 record!(AsyncSlot {

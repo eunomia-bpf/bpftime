@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::ffi::{env, BootstrapConfig, RuntimeConfig};
+use crate::{env, BootstrapConfig, RuntimeConfig};
 use core::ffi::{c_char, CStr};
 fn present(key: &CStr) -> bool {
     env(key, |v| v.is_some())

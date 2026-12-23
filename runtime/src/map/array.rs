@@ -10,11 +10,11 @@
 //! `PERF_EVENT_ARRAY`; invalid `-1`, empty `0`). Bounds are checked explicitly,
 //! nothing panics.
 use super::{Data, Key};
-use crate::ffi::{bump_generation, my_sched_getcpu, scratch, MapPlan};
 use crate::sys::{
     atomic_load_bytes, atomic_store_bytes, fail, load32, prog_fd, prog_id, read_key, store_i32,
-    E2BIG, EEXIST, EINVAL, ENOENT,
+    task::scratch, E2BIG, EEXIST, EINVAL, ENOENT,
 };
+use crate::{bump_generation, my_sched_getcpu, MapPlan};
 use core::ptr::null_mut;
 const BPF_NOEXIST: u32 = 1;
 const BPF_EXIST: u32 = 2;
@@ -85,12 +85,13 @@ impl MapPlan {
             id if id >= 0 => prog_fd(id as u32) as i32,
             entry => {
                 let fd = prog_entry(entry);
-                return_if!(!crate::ffi::is_program(fd), fail(err, -ENOENT));
+                return_if!(!crate::is_program(fd), fail(err, -ENOENT));
                 fd
             }
         };
         return_if!(kind == 3 && fd < 0, fail(err, -ENOENT));
         let dst = scratch();
+        return_if!(dst.is_null(), fail(err, -crate::sys::ENOSPC));
         dst.write_unaligned(fd);
         dst.cast()
     }
@@ -167,7 +168,7 @@ impl MapPlan {
             let v = read_key(value) as i32;
             match kind {
                 2 => v,
-                _ if crate::ffi::is_program(v) => prog_entry(v),
+                _ if crate::is_program(v) => prog_entry(v),
                 _ => status!(prog_id(v)),
             }
         } else {

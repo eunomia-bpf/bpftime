@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::sys::platform::tls;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-impl crate::ffi::ProgState {
+impl crate::ProgState {
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready = false;
         self.aot = aot;
@@ -26,7 +26,7 @@ pub fn execute(
     run: impl FnOnce(&mut u64) -> i32,
     write: impl FnOnce(u64),
 ) -> i32 {
-    let t = tls();
+    let t = some_or_return!(tls(), -crate::sys::ENOSPC as i32);
     const TAIL_CALL: u8 = 1;
     const ENTRY: u8 = 2;
     let entry = flags & ENTRY != 0;

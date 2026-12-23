@@ -64,7 +64,10 @@ impl Manager {
             return 0;
         }
         let mut array = ReturnAddresses::default();
-        let cpu = unsafe { (*bpftime_callback_state()).cpu_context };
+        let Some(state) = (unsafe { bpftime_callback_state().as_ref() }) else {
+            return 0;
+        };
+        let cpu = state.cpu_context;
         if cpu.is_null() {
             return 0;
         }
@@ -247,7 +250,7 @@ pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> R
 pub(super) unsafe fn release(cb: Node) {
     // A callback can detach the next link while dispatch is iterating.
     let state = bpftime_callback_state();
-    if (*state).next_callback == cb.cast() {
+    if !state.is_null() && (*state).next_callback == cb.cast() {
         (*state).next_callback = (*cb).next.load(Acquire).cast();
     }
     _frida_g_free(cb.cast());

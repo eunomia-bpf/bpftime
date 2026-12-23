@@ -47,7 +47,7 @@ static inline bool bpftime_enter_callback(void)
 				 memory_order_acquire))
 		return false;
 	struct bpftime_callbacks *state = bpftime_callback_state();
-	if (state->suppressed || state->depth)
+	if (!state || state->suppressed || state->depth)
 		return false;
 	++state->depth;
 	++state->generation;

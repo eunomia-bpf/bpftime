@@ -9,7 +9,7 @@ use bpftime_perf_event::{
 use core::{
     mem::zeroed,
     ptr::{copy_nonoverlapping, null},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*},
 };
 // Preserve negative kernel error codes at the raw dispatch boundary.
 macro_rules! or_return {
@@ -133,7 +133,7 @@ fn init() -> bool {
             return false;
         }
         unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
-        KERNEL.store(utils::present(c"BPFTIME_RUN_WITH_KERNEL"), Relaxed);
+        KERNEL.store(utils::with_kernel(), Relaxed);
         log_output::setup_from_env(false);
         let epoll = local_epoll::is_epoll;
         unsafe { bpftime_fd_hooks(Some(fd::reserve), Some(fd::release), Some(epoll)) };
@@ -143,18 +143,12 @@ fn init() -> bool {
 /// # Safety
 /// The caller must hold the lifecycle lock for exclusive access to the startup configuration.
 pub(super) unsafe fn configure() {
-    let cfg = bpftime_config();
-    apply_config(&mut *cfg);
-    let layout = AtomicU64::from_ptr(&raw mut (*cfg).task_offsets);
-    if layout.load(Acquire) >> 32 == u32::MAX as u64 {
-        if let Some(offsets) = btf::task_offsets() {
-            layout.store(offsets, Release);
-        }
-    }
+    let config = &mut *bpftime_config();
+    apply_config(config);
+    config.external_btf = utils::with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
 }
-// The runtime supplies an initial-exec TLS address. Recursive startup
-// operations bypass emulation, while concurrent callers join normal startup.
-static STARTER: AtomicPtr<HelperTls> = AtomicPtr::new(null_mut());
+// Recursive startup bypasses emulation on the initializing thread.
+static STARTER: AtomicPtr<ThreadState> = AtomicPtr::new(null_mut());
 fn starting() -> bool {
     let owner = STARTER.load(Acquire);
     !owner.is_null() && owner == helper_tls()

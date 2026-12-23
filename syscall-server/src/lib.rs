@@ -14,8 +14,6 @@ macro_rules! symbol {
         core::mem::transmute::<Ptr, Option<unsafe extern "C" fn($($ty),*) -> $ret>>($p)
     };
 }
-#[cfg(all(target_os = "linux", any(feature = "context", test)))]
-mod btf;
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 mod context;
 #[cfg(any(test, feature = "context", feature = "notifier"))]

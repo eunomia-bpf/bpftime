@@ -6,7 +6,6 @@ pub const CAP: usize = 8 << 20;
 pub struct Seq {
     pub out: *mut u8,
     pub used: usize,
-    pub task: *mut u8,
-    pub pid_offset: usize,
+    pub task: *mut crate::TaskStruct,
     pub tid: i32,
 }

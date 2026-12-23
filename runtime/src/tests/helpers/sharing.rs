@@ -44,28 +44,31 @@ fixture!(
         assert_eq!(p.fd, 7);
         p.ticket = fd_ticket(7);
         p.name = c"tail".as_ptr();
-        assert!(execution_tls().enter(true));
-        let enqueue = || sys::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
+        let exec = execution_tls().unwrap();
+        assert!(exec.enter(true));
+        let enqueue = || tail::offload(&p, ctx.cast(), 8, Some(1), 4);
         assert!(enqueue());
-        let frame = &ring_slot(bpftime_async_ring(), platform::tls().slot.get())
+        let frame = &ring_slot(bpftime_async_ring(), exec.slot.get())
             .as_ref()
             .unwrap()
             .frame;
         assert_eq!(frame.target_ticket, p.ticket);
-        execution_tls().leave();
+        exec.leave();
         assert_eq!(frame.ready.load(Acquire), 1);
         let mut sample: PerfSample = core::mem::zeroed();
         sample.pid = 42;
         sample.tid = 77;
         sample.has_cookie = true;
         sample.attach_cookie = 123;
-        (*tls()).sample = &sample;
-        assert!(execution_tls().enter(true));
+        let t = tls();
+        assert!(!t.is_null());
+        (*t).sample = &sample;
+        assert!(exec.enter(true));
         assert!(!enqueue());
         assert_eq!(get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
         assert_eq!(callback(false), Some(123));
-        execution_tls().leave();
-        (*tls()).sample = core::ptr::null();
+        exec.leave();
+        (*t).sample = core::ptr::null();
         bpftime_epoch(true);
         assert_eq!(frame.ready.load(Acquire), 0);
         bpftime_destroy_global_shm();

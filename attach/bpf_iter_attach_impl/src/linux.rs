@@ -14,8 +14,9 @@ mod registry;
 mod task;
 #[cfg(test)]
 mod tests;
+use bpftime_runtime::{btf::ITER_TASK, TaskStruct};
+use core::mem::offset_of;
 use registry::{Lease, PROGRAM};
-use task::Layout;
 type Ptr = *mut u8;
 struct Buffer(Ptr, usize);
 impl Buffer {
@@ -52,7 +53,9 @@ pub unsafe fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32
 }
 
 unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result<i32, i32> {
-    let layout = Layout::resolve(btf)?;
+    if btf != ITER_TASK {
+        return Err(-38);
+    }
     if n == 0 || n > 1 << 20 {
         return Err(-22);
     }
@@ -63,11 +66,11 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
     let bytes = core::slice::from_raw_parts_mut(memory.0, n * 8);
     from_caller(code, bytes)?;
     let states = core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n);
-    if !check::loads(bytes, states, &layout) {
+    if !check::loads(bytes, states) {
         return Err(-95);
     }
     let p = iter_prepare(fd, name, bytes)?;
-    let Some(owner) = Lease::new(p, layout) else {
+    let Some(owner) = Lease::new(p) else {
         iter_release(p);
         return Err(-28);
     };
@@ -137,17 +140,12 @@ struct Context {
 
 unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     static SESSION: AtomicU64 = AtomicU64::new(1);
-    let (p, l) = owner.program();
-    if l.size == 0 {
-        return Err(-95);
-    }
-    let buf = Buffer::new(CAP + 8 + l.size)?;
-    let task = buf.0.add(CAP + 8);
+    let p = owner.program();
+    let buf = Buffer::new(CAP + 8)?;
     let mut seq = Seq {
         out: buf.0,
         used: 0,
-        task,
-        pid_offset: l.pid,
+        task: null_mut(),
         tid: 0,
     };
     let cursor = &raw mut seq;
@@ -161,15 +159,19 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
         if rc < 0 {
             return;
         }
-        // Only borrow our zero-filled private mapping between VM invocations.
-        if tid > 0 && !l.snapshot(core::slice::from_raw_parts_mut(task, l.size), pid, tid) {
+        let mut task = if tid > 0 {
+            task::snapshot(pid, tid)
+        } else {
+            None
+        };
+        if tid > 0 && task.is_none() {
             return;
         }
         seq.tid = tid;
-        seq.task = if tid == 0 { null_mut() } else { task };
+        seq.task = task.as_mut().map_or(null_mut(), core::ptr::from_mut);
         let mut ctx = Context {
             meta: &raw mut meta,
-            task: seq.task,
+            task: seq.task.cast(),
         };
         rc = iter_exec(p, (&raw mut ctx).cast(), cursor);
         meta.number += 1;

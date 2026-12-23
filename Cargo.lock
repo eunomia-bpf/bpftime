@@ -108,7 +108,6 @@ name = "bpftime_syscall_server_rs"
 version = "0.2.0"
 dependencies = [
  "bpftime-nv-attach-impl",
- "bpftime_attach_common",
  "bpftime_bpf_iter",
  "bpftime_kernel_user_map",
  "bpftime_perf_event",

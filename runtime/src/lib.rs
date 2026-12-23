@@ -86,6 +86,10 @@ macro_rules! fixture {
     };
 }
 mod attach;
+pub mod btf;
+#[path = "../../attach/common/tls.rs"]
+mod tls;
+pub use btf::TaskStruct;
 mod config;
 #[allow(
     clippy::missing_safety_doc,
@@ -93,7 +97,9 @@ mod config;
 )]
 mod ffi;
 pub use ffi::*;
-pub use sys::task::{bpftime_callback_state, Callbacks, Override};
+pub use sys::task::{
+    bpftime_callback_state, Callbacks, Override, PerfSample, ThreadState, ZERO_STACK,
+};
 mod handler;
 mod logger;
 pub(crate) mod map;

@@ -2,7 +2,20 @@
 //! Synthetic tasks have no kernel pointer graph. Only allow direct loads from
 //! known objects. CO-RE helper reads use the fault-safe runtime path.
 #![forbid(unsafe_code)]
-use super::Layout;
+use super::{offset_of, TaskStruct};
+fn populated(start: usize, end: usize) -> bool {
+    [
+        (offset_of!(TaskStruct, pid), 4),
+        (offset_of!(TaskStruct, tgid), 4),
+        (offset_of!(TaskStruct, comm), 16),
+        (offset_of!(TaskStruct, __state), 4),
+        (offset_of!(TaskStruct, nvcsw), 8),
+        (offset_of!(TaskStruct, nivcsw), 8),
+        (offset_of!(TaskStruct, se.sum_exec_runtime), 8),
+    ]
+    .into_iter()
+    .any(|(off, width)| start >= off && end <= off + width)
+}
 const CTX: u64 = 1;
 const META: u64 = 2;
 const MAYBE_TASK: u64 = 4;
@@ -19,7 +32,7 @@ fn join(dest: &mut u64, from: u64) {
 
 // Four bits per register. A forward join retains only facts common to both
 // paths, including whether the EOF null check dominates a task load.
-pub(super) fn loads(code: &[u8], states: &mut [u64], layout: &Layout) -> bool {
+pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
     let mut regs = REACH | (CTX << 4);
     let mut payload = false;
     for (pc, w) in code.as_chunks::<8>().0.iter().enumerate() {
@@ -81,7 +94,7 @@ pub(super) fn loads(code: &[u8], states: &mut [u64], layout: &Layout) -> bool {
                             }
                         }
                         META if end <= 24 => {}
-                        TASK if layout.populated(off as usize, end as usize) => {}
+                        TASK if populated(off as usize, end as usize) => {}
                         _ => return false,
                     }
                 }

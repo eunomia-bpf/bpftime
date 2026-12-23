@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
-use bpftime_attach_common::btf::{Btf, VMLINUX};
+const PID: i16 = offset_of!(TaskStruct, pid) as i16;
 use std::{
     env,
     fs::File,
@@ -99,31 +99,26 @@ fn code(pid: i16, addr: u64) -> Vec<u64> {
 #[test]
 #[forbid(unsafe_code)]
 fn direct_reads_require_nonnull_task_and_stop_at_pointer_fields() {
-    let mut layout = Layout::EMPTY;
-    layout.size = 256;
-    layout.pid = 32;
-    layout.comm = 64;
     let check = |v: &[u64]| {
         check::loads(
             &v.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>(),
             &mut vec![0; v.len()],
-            &layout,
         )
     };
     for op in [0x06, 0x0d, 0x86, 0x96, 0xe5, 0xf6] {
         assert!(!check(&[ins(op, 0, 0, 0), ins(0x95, 0, 0, 0)]));
     }
-    let mut v = code(32, 0);
+    let mut v = code(PID, 0);
     v.insert(9, ins(0xbf, 0x66, 0, 0));
     assert!(check(&v));
     v[9] = ins(0xbf, 0x66, 32, 0); // MOVSX is not a pointer copy.
     assert!(!check(&v));
-    let mut v = code(32, 0);
+    let mut v = code(PID, 0);
     assert!(check(&v));
-    assert!(check(&code(76, 0))); // final four bytes of comm
-    assert!(!check(&code(77, 0)));
-    assert!(!check(&code(33, 0))); // straddles pid
-    v[9] = ins(0x79, 0x69, 48, 0); // task->real_parent
+    assert!(check(&code(offset_of!(TaskStruct, comm) as i16 + 12, 0))); // final four bytes of comm
+    assert!(!check(&code(offset_of!(TaskStruct, comm) as i16 + 13, 0)));
+    assert!(!check(&code(PID + 1, 0))); // straddles pid
+    v[9] = ins(0x79, 0x69, offset_of!(TaskStruct, group_leader) as i16, 0);
     assert!(!check(&v)); // even without the second dereference
     v[10] = ins(0x61, 0x99, 4, 0);
     assert!(!check(&v));
@@ -173,13 +168,11 @@ fn live() {
 #[test]
 #[ignore = "invoked by live inside the syscall server"]
 fn sweep() {
-    let bytes = std::fs::read(VMLINUX.to_str().unwrap()).unwrap();
-    let b = Btf::parse(&bytes).unwrap();
-    let id = b.function(c"bpf_iter_task").unwrap() as i32;
-    let layout = unsafe { Layout::resolve(id as u32) }.unwrap();
-    assert!(layout.size > 0);
-    let tid = b.structure(c"task_struct").unwrap();
-    assert_eq!(layout.pid, b.member(tid, c"pid").unwrap().0);
+    let id = ITER_TASK as i32;
+    assert_eq!(
+        std::fs::read("/sys/kernel/btf/vmlinux").unwrap(),
+        bpftime_runtime::btf::VMLINUX
+    );
     let value = 0xcafebabedeadbeef_u64;
     let ptr = &raw const value as u64;
     let pid = unsafe { fork() };
@@ -190,7 +183,7 @@ fn sweep() {
     }
     assert!(pid > 0);
     let child = Child(pid);
-    let records = code(layout.pid as i16, ptr);
+    let records = code(PID, ptr);
     let printf = printf_code();
     let prog = load(id, &records).unwrap();
     let prog_fd = prog.as_raw_fd();
@@ -220,9 +213,8 @@ fn sweep() {
         assert_eq!(link(&prog, info).unwrap_err(), err);
     }
     let mut chase = records.clone();
-    let offset = |member| b.member(tid, member).unwrap().0 as i16;
-    chase[9] = ins(0x79, 0x69, offset(c"real_parent"), 0);
-    chase[10] = ins(0x61, 0x99, offset(c"tgid"), 0);
+    chase[9] = ins(0x79, 0x69, offset_of!(TaskStruct, group_leader) as i16, 0);
+    chase[10] = ins(0x61, 0x99, offset_of!(TaskStruct, tgid) as i16, 0);
     assert_eq!(load(id, &chase).unwrap_err(), 95);
     // The last four bytes are mapped. Reading a twelve-byte selector
     // must fail without publishing the prefix as a whole-host target.
@@ -244,8 +236,7 @@ fn sweep() {
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(14));
         }
     }
-    let other = b.function(c"bpf_iter_bpf_map").unwrap() as i32;
-    assert!(other > 0);
+    let other = id + 1;
     let map = load(other, &[ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]).unwrap();
     let other_link = link_raw(&map, 0, 0).unwrap();
     assert!(stream(other_link.as_raw_fd()).is_err());

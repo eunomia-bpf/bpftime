@@ -6,10 +6,10 @@ is **who needs to see these bytes, and for how long?**
 
 | Lifetime | Storage | Examples |
 | --- | --- | --- |
-| Shared session | Fixed shared memory (SHM), addressed by offset or index | Handler slots, map payloads, published task offsets, log records |
+| Shared session | Fixed shared memory (SHM), addressed by offset or index | Handler slots, map payloads, log records |
 | Loaded process | Private zero-initialized storage (`.bss`) | Local mapping base, process identity, ownership generation |
 | Thread or event | Compact thread state, scoped to its owner | Execution context, sample, probe snapshot, recursion guard |
-| One probe read | Synthesize the requested bytes | Task fields and instruction windows |
+| One probe read | Read the calling thread’s task directly | Task fields and the zero stack |
 
 This document defines the design contract. **Baseline** notes identify gaps
 in `46a59f5` so callers can distinguish current behavior from migration targets.
@@ -137,70 +137,45 @@ An interrupted record or a missed deallocation can still be lost.
 
 ## Process and per-thread state
 
-### Why use `.bss` instead of `.tbss`?
+[Process and thread storage](src/sys/task.rs) lives in private `.bss`.
+`PROCESS` holds local and host PIDs, executable name, PID namespace, cgroup
+and fork generation. Its `uid_gid()` reads live credentials because they can
+change between events. `THREADS[16384]` holds each thread’s TIDs, task,
+callbacks, execution state, sample and scratch. The active callback lends
+its 512-byte probe window to nested calls.
 
-A private `.bss` object is zero-initialized once per loaded image. Each
-thread needs its own copy of `.tbss`. With `initial-exec` TLS, a library
-loaded by `dlopen` needs space in the existing static TLS block. The
-[glibc surplus calculation](https://github.com/bminor/glibc/blob/master/elf/dl-tls.c)
-includes a 512-byte optional allowance in a historical default total of
-1,664 bytes (about 1.6 KiB). Other libraries, alignment and loader settings
-affect what remains. No library can count on that much free space.
+On Linux x86-64 the table reserves 5,767,168 bytes (5.5 MiB, 352 bytes per
+slot) in demand-paged `.bss`. It adds zero data bytes to the binary.
+Untouched pages contribute zero RSS. Slots share pages, so a page can
+remain resident after a thread exits.
 
-**Baseline.** [sys/helpers.rs](src/sys/helpers.rs) puts `PerThread` in TLS.
-[#1777](https://github.com/eunomia-bpf/bpftime/pull/1777) measured 784 bytes
-for `bpftime_tls`, including a 512-byte probe buffer inside `HelperTls`.
-Growing this record can make host `dlopen` fail. Duplicating TLS access
-assembly across five OS/architecture combinations also grows the unsafe
-surface (Linux x86-64, AArch64 and RISC-V, Darwin x86-64 and AArch64).
+The 8-byte initial-exec `bpftime_guard` in `.tbss` skips reentry during
+assignment. Only the first claim probes the table from a hash of the guard
+address. Subsequent `tls()` calls load the slot pointer from the guard in
+O(1). A new thread reusing that address clears its slot. At capacity a new
+address skips tracing. The [concurrency test](src/tests/helpers/probe.rs)
+uses 4,096 threads and 12,288 additional guard addresses to fill the table.
+The single [`after_fork()` handler](src/attach/owner.rs) releases other
+threads’ slots, resets identity and advances the generation while preserving
+the survivor’s callback scope and active leases.
 
-**Design.** Give mutable state one flat, process-private home in `.bss`.
-Keep process identity (`pid`, `comm`, `cgroup`, `uid_gid`) and fork
-generation (`fork_gen`) together. Preserve the distinction between local
-and host IDs. Keep `tid`, execution state, callback context and event scratch
-private to the owning thread. A sample supplies its own identity and thread
-pointer for the duration of replay. Never share a mutable event snapshot
-between threads or treat changing credentials as immutable.
+### Userspace BTF
 
-Use one `after_fork()` reset in the surviving thread to invalidate inherited
-identity, thread ownership and stale leases. Do not allocate a new mapping,
-maintain lazy bitmaps or add per-file caches. Keep `.tbss` empty except for
-a minimal static nesting/suppression guard where recursion or signal entry
-requires it. The current [fork callback](src/ffi.rs) still dispatches
-separate resets to ownership, task and identity code.
+The syscall server serves [built-in BTF](src/btf.rs) at `/sys/kernel/btf/vmlinux`
+(1,541 bytes on x86-64, including `pt_regs` and both `trace_event_raw_sys_*`
+and `syscall_trace_*` syscall contexts). `BPFTIME_RUN_WITH_KERNEL=1`
+or `true` keeps the host file. `BPFTIME_BTF_PATH` takes precedence over both.
+Task iterator overrides must match the [96-byte C layout](./src/btf.rs) and
+`bpf_iter_task` type ID 20. Rebuild native clients and start a fresh shared
+session when upgrading from the layout with published task offsets.
 
-### Synthetic kernel reads
-
-On Linux x86-64 and AArch64, `bpf_get_current_task` (35) and
-`bpf_get_current_task_btf` (158) share `current_task()`. The syscall server
-[resolves offsets from kernel BTF](../syscall-server/src/btf.rs) when
-available and [publishes them together](../syscall-server/src/context.rs)
-in `task_offsets`. The fallback stack field is at byte 4096.
-
-[Both helpers](src/sys/task.rs) return the same readable 64 KiB
-`SHARED_TASK` in `.bss`. Direct loads see only process-wide values. The
-runtime publishes aligned words when the layout changes and refreshes the
-TGID in the child after `fork()`. A saved address does not identify a thread.
-
-For the configured fields, `bpf_probe_read_kernel*` synthesizes bytes for
-the **reader's** thread or active perf sample. All other bytes read as zero.
-
-| Field | Direct load | Probe read |
-| --- | --- | --- |
-| `stack` | Address of `ZERO_STACK` | Same address |
-| `tgid` | Live process TGID | Process or sample TGID |
-| `pid` | Zero | Thread or sample TID |
-| `tp` / `fsbase` | Zero | Thread pointer or sample's saved base |
-
-The task image and the read-only, zero-filled 64 KiB `ZERO_STACK` in
-`.rodata` total 128 KiB, down from 4 MiB (96.9% less). There is no
-per-thread task storage or slot limit. [#1806](https://github.com/eunomia-bpf/bpftime/pull/1806)
-served all 4,096 concurrent readers, up from 32. Each probe pays for synthesis.
-
-The synthetic `x86_fsbase_write_task` and `tls_set` instruction windows each
-span 128 bytes. [`tp_stub`](src/prog/helpers.rs) encodes the effective
-thread-pointer offset when representable. Binary reads may start inside
-a window. Crossing its end returns `-EFAULT`.
+With host BTF or a path override, helpers 35 and 158 return zero because
+external CO-RE offsets can exceed the 96-byte task. With built-in BTF on
+Linux x86-64 and AArch64, they return the calling slot’s `TaskStruct`.
+Direct loads and helper 113 see the same thread or replay
+sample, including the thread pointer. The stack points to a shared read-only
+64 KiB `ZERO_STACK`. [Instruction windows](src/prog/helpers.rs) encode the
+fixed thread-pointer offsets. Task iterators fill the same layout from procfs.
 
 ### Asynchronous logging
 
@@ -241,7 +216,8 @@ memory. For checked Linux transfers, [sys/helpers.rs](src/sys/helpers.rs)
 uses raw `process_vm_readv` / `process_vm_writev`. A short transfer of the
 requested bytes or a bad address returns `-EFAULT` without changing host
 signal handling. `probe_write_user` rejects sample replay and invalidates
-the local read window before a write. Unchecked copies are for benchmarks only.
+the local read window before a write. Writes overlapping `THREADS` or
+`PROCESS` return `-EFAULT` even with unchecked benchmark copies.
 
 [prog/helpers.rs](src/prog/helpers.rs) limits read-ahead to the current
 outer callback generation, including nested tail calls. The window defaults
@@ -261,7 +237,7 @@ Unverified programs must be trusted ([#838](https://github.com/eunomia-bpf/bpfti
 | --- | --- |
 | Lock waits | #1798 superseded the 100 ms `pthread_mutex_timedlock` fallback. Reject blocking locks. Check the 16-try default, `u8` batch bound and `EOWNERDEAD` recovery. |
 | Capacity by adding machinery | [#1788](https://github.com/eunomia-bpf/bpftime/pull/1788) proposed `MAP_NORESERVE`, a 64-word bitmap, dirty-offset tracking and signal/fork fences. Delete the pool as in #1806 and keep one `ZERO_STACK`. |
-| Scattered identity and oversized TLS | Follow `pid`, `tid`, `comm`, `cgroup` and fork generation through `ffi.rs`, `prog/helpers.rs`, `sys/helpers.rs`, `attach/owner.rs` and `sys/task.rs`. Consolidate in `.bss` with one reset. Avoid another 784-byte TLS record or five assembly variants. |
+| Scattered identity and oversized TLS | Keep mutable task state in `THREADS`, process identity in `PROCESS` and only the reentry guard in runtime TLS. |
 | Reversed dependencies | Reject upward `use crate::ffi::*` and Rust-only `export!` or `#[no_mangle]` entries in `handler/` or `attach/`. Keep the public C surface in `ffi.rs`. |
 | Cosmetic safety changes | Replace raw SHM arithmetic with bounded views from `sys/`. Compare total `unsafe` use and raw pointers before and after, including code moved between files. |
 

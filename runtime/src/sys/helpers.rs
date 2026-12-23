@@ -1,90 +1,21 @@
 // SPDX-License-Identifier: MIT
-use super::{platform, task::Callbacks};
-pub(crate) use crate::ffi::callback_active as active;
-#[cfg(target_os = "linux")]
-use crate::ffi::local_pid;
-use crate::ffi::{HelperTls, LeaseFrame};
+use super::task::PROCESS;
 use crate::prog::helpers::algorithms::{nanos, EFAULT};
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
-use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::Ordering::Relaxed;
 
-#[repr(C)]
-pub struct PerThread {
-    pub helper: HelperTls,
-    pub execution: platform::Tls,
-    pub callbacks: Callbacks,
-    pub leases: AtomicPtr<LeaseFrame>,
+unsafe extern "C" {
+    pub(crate) safe fn getpid() -> i32;
 }
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(
-    ".pushsection .tbss,\"awT\",%nobits",
-    ".balign 8",
-    ".hidden bpftime_tls",
-    ".global bpftime_tls",
-    ".type bpftime_tls,%tls_object",
-    "bpftime_tls:",
-    ".zero {size}",
-    ".size bpftime_tls, {size}",
-    ".popsection",
-    size = const size_of::<PerThread>()
-);
-#[inline(always)]
-pub(crate) fn local() -> *mut PerThread {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let p: *mut PerThread;
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov {0}, [rip + bpftime_tls@GOTTPOFF]", "add {0}, fs:[0]",out(reg)p,options(readonly,nostack));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("adrp {0}, :gottprel:bpftime_tls","ldr {0}, [{0}, #:gottprel_lo12:bpftime_tls]","mrs {1}, tpidr_el0","add {0}, {0}, {1}",out(reg)p,out(reg)_,options(readonly,nostack));
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("la.tls.ie {0}, bpftime_tls","add {0}, {0}, tp",out(reg)p,options(readonly,nostack));
-        p
+pub fn local_pid() -> i32 {
+    let p = PROCESS.pid.load(Relaxed);
+    return_if!(p != 0, p);
+    let p = getpid();
+    if PROCESS.fork_ready.load(Relaxed) {
+        PROCESS.pid.store(p, Relaxed);
     }
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn bpftime_local() -> *mut core::ffi::c_void;
-        }
-        unsafe { bpftime_local().cast() }
-    }
-}
-#[cfg(target_os = "macos")]
-core::arch::global_asm!(
-    ".tbss _bpftime_tls_data, {size}, 3",
-    ".section __DATA,__thread_vars,thread_local_variables",
-    ".p2align 3",
-    "_bpftime_tls:",
-    ".quad __tlv_bootstrap, 0, _bpftime_tls_data",
-    ".text",
-    size = const size_of::<PerThread>()
-);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-core::arch::global_asm!(
-    ".private_extern _bpftime_local",
-    "_bpftime_local:",
-    "adrp x0, _bpftime_tls@TLVPPAGE",
-    "ldr x0, [x0, _bpftime_tls@TLVPPAGEOFF]",
-    "ldr x1, [x0]",
-    "br x1"
-);
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-core::arch::global_asm!(
-    ".private_extern _bpftime_local",
-    "_bpftime_local:",
-    "mov rdi, [rip+_bpftime_tls@TLVP]",
-    "jmp [rdi]"
-);
-// Project disjoint fields without borrowing mutable callback or helper state.
-pub(super) fn execution() -> &'static platform::Tls {
-    unsafe { &(*local()).execution }
-}
-// HelperTls is the first field of repr(C) PerThread.
-#[forbid(unsafe_code)]
-#[inline(always)]
-pub fn tls() -> *mut HelperTls {
-    local().cast()
+    p
 }
 #[cfg(target_os = "linux")]
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
@@ -275,4 +206,58 @@ pub fn clock(id: i32) -> Option<u64> {
         clock_gettime(id, &mut ts)
     };
     (rc == 0).then(|| nanos(ts))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod procfs {
+    use super::*;
+    use crate::{prog::helpers::identity, sys};
+    pub(crate) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
+        // Avoid libc cancellation points while holding an async slot.
+        use sys::helpers::X86;
+        let read = if X86 { 0 } else { 63 };
+        struct File(isize);
+        impl Drop for File {
+            fn drop(&mut self) {
+                sys::shm::close(self.0 as i32);
+            }
+        }
+        let fd = sys::shm::open(path, 0o4000, 0); // O_NONBLOCK
+        return_if!(fd < 0, None);
+        let file = File(fd);
+        Some(move |buf: &mut [u8]| loop {
+            let File(fd) = &file; // Capture the owner, not just its descriptor.
+            let args = [*fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0];
+            match unsafe { sys::raw(read, args) } {
+                n if n > 0 => return n as usize,
+                -4 => continue, // EINTR
+                _ => return 0,
+            }
+        })
+    }
+    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
+        let mut read = proc_reader(path)?;
+        let mut buf = [0; N];
+        let (mut pos, mut end) = (0, 0);
+        Some(core::iter::from_fn(move || {
+            if pos == end {
+                end = read(&mut buf);
+                return_if!(end == 0, None);
+                pos = 0;
+            }
+            pos += 1;
+            buf.get(pos - 1).copied()
+        }))
+    }
+    #[test]
+    fn failed_proc_open_preserves_errno() {
+        let before = unsafe { *sys::errno() };
+        let missing = proc_bytes::<16>(c"/proc/self/status/missing");
+        let after = unsafe { *sys::errno() };
+        assert!(missing.is_none());
+        assert_eq!(before, after);
+    }
+    pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+        identity::cgroup(PROCESS.fork_ready.load(Relaxed))
+    }
 }

@@ -15,7 +15,7 @@ pub unsafe fn enter() -> Option<*mut Callbacks> {
         return None;
     }
     let state = bpftime_callback_state();
-    if (*state).suppressed || (*state).depth != 0 {
+    if state.is_null() || (*state).suppressed || (*state).depth != 0 {
         return None;
     }
     (*state).depth = 1;

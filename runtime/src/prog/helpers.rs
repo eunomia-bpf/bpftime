@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::sys::{EINVAL, ENOSPC};
 pub(crate) mod algorithms {
-    use crate::ffi::clock;
+    use crate::sys::helpers::clock;
     use core::sync::atomic::{AtomicU64, Ordering};
     pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
     pub fn nanos([sec, ns]: [u64; 2]) -> u64 {
@@ -14,7 +14,7 @@ pub(crate) mod algorithms {
         z ^ (z >> 31)
     }
     pub fn seed(counter: u64, stack: u64) -> u64 {
-        let ns = clock(MONOTONIC);
+        let ns = clock(MONOTONIC).unwrap_or(0);
         static SEQ: AtomicU64 = AtomicU64::new(1);
         const STEP: u64 = 0x9E3779B97F4A7C15;
         match mix(ns ^ mix(counter) ^ mix(stack ^ SEQ.fetch_add(STEP, Ordering::Relaxed))) {
@@ -67,14 +67,14 @@ pub(crate) mod algorithms {
     pub const TLS_SET: usize = 0xffff_ffff_8120_0800;
     pub const STUB_SIZE: usize = 128;
 
-    pub fn tp_stub(addr: usize, offset: u32) -> Option<(usize, [u8; 8])> {
+    pub fn tp_stub(addr: usize) -> Option<(usize, [u8; 8])> {
         if addr.wrapping_sub(FSBASE) < STUB_SIZE {
             // mov %rsi, disp32(%rdi)
-            let [a, b, c, d] = offset.to_le_bytes();
+            let [a, b, c, d] = (crate::btf::FSBASE as u32).to_le_bytes();
             Some((addr - FSBASE, [0x48, 0x89, 0xb7, a, b, c, d, 0]))
-        } else if addr.wrapping_sub(TLS_SET) < STUB_SIZE && offset & !0x7ff8 == 0 {
+        } else if addr.wrapping_sub(TLS_SET) < STUB_SIZE {
             // ldr x0, [x0, #imm12 * 8]
-            let insn = 0xf940_0000_u64 | ((offset as u64 / 8) << 10);
+            let insn = 0xf940_0000_u64 | ((crate::btf::TP_VALUE as u64 / 8) << 10);
             Some((addr - TLS_SET, insn.to_le_bytes()))
         } else {
             None
@@ -85,13 +85,10 @@ pub(crate) mod algorithms {
     // callback (including nested tail calls) may reuse this snapshot. Stores
     // outside probe_write_user need not be visible until the next event.
     #[cfg(target_os = "linux")]
-    impl crate::ffi::ProbeWindow {
-        pub fn hit(&mut self, generation: u64, src: usize, size: usize) -> Option<&[u8]> {
+    impl crate::sys::task::ProbeWindow {
+        pub fn hit(&mut self, src: usize, size: usize) -> Option<&[u8]> {
             let offset = src.checked_sub(self.base)?;
-            return_if!(
-                self.generation != generation || size > self.len.checked_sub(offset)?,
-                None
-            );
+            return_if!(size > self.len.checked_sub(offset)?, None);
             self.prev = src;
             self.storage.get(offset..offset + size)
         }
@@ -100,24 +97,18 @@ pub(crate) mod algorithms {
         #[inline(never)]
         pub fn refill(
             &mut self,
-            generation: u64,
-            config: u32,
+            bytes: usize,
+            pre: usize,
             src: usize,
             size: usize,
             fill: impl FnOnce(&mut [u8], usize) -> usize,
         ) -> Option<i64> {
-            let backward = generation == self.generation && src < self.prev;
+            let backward = src < self.prev;
             self.prev = src;
-            self.generation = generation;
-            const DEFAULT: u32 = (512 + 1) | (64 << 13);
-            let config = if config == 0 { DEFAULT } else { config };
-            let bytes = (config as usize & 8191).saturating_sub(1);
-            let pre = (config >> 13) as usize;
             self.len = 0;
             // Widen only within this 4 KiB page. Oversized and straddling
             // reads fall back to a single exact transfer.
             let page = src & 4095;
-            let bytes = bytes.min(self.storage.len());
             let reverse = bytes.saturating_sub(pre);
             let bias = if backward && pre != 0 { reverse } else { pre };
             let behind = bias.min(page).min(bytes.checked_sub(size)?);
@@ -199,9 +190,12 @@ pub(crate) mod algorithms {
 }
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::{ffi::procfs::proc_bytes, sys::helpers::inode};
+    use crate::sys::{
+        helpers::{inode, procfs::proc_bytes},
+        task::PROCESS,
+    };
     use core::ffi::CStr;
-    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
+    use core::sync::atomic::Ordering::*;
 
     // A worker stack ends at its thread pointer. Only the main stack
     // may extend to the end of the readable mapping without a nearby TP.
@@ -231,47 +225,36 @@ pub(crate) mod identity {
         }
         None
     }
-    static DEV: AtomicU64 = AtomicU64::new(0);
-    static INO: AtomicU64 = AtomicU64::new(0);
-    static CGROUP: AtomicU64 = AtomicU64::new(0);
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    pub fn reset() {
-        // A child may change PID namespace or cgroup at fork.
-        INO.store(0, Relaxed);
-        STATE.store(0, Relaxed);
-    }
     pub fn pid_namespace() -> u64 {
-        let mut cached = INO.load(Acquire);
+        let mut cached = PROCESS.ino.load(Acquire);
         if cached == 0 {
             let mut device = 0;
             cached = inode(c"/proc/self/ns/pid", Some(&mut device));
             if cached == 0 || cached == u64::MAX {
                 cached = u64::MAX; // A failed lookup must not overwrite a concurrent success's device.
             } else {
-                DEV.store(device, Relaxed);
+                PROCESS.dev.store(device, Relaxed);
             }
-            INO.store(cached, Release);
+            PROCESS.ino.store(cached, Release);
         }
         cached
     }
     pub fn own_namespace(dev: u64, ino: u64) -> bool {
         let cached = pid_namespace();
-        cached != u64::MAX && ino == cached && dev == DEV.load(Relaxed)
+        cached != u64::MAX && ino == cached && dev == PROCESS.dev.load(Relaxed)
     }
     pub fn cgroup(cache: bool) -> u64 {
         return_if!(!cache, 0);
-        if STATE.load(Acquire) != 2 {
-            let id = read_cgroup().unwrap_or(0);
-            match STATE.compare_exchange(0, 1, AcqRel, Acquire) {
-                Ok(_) => {
-                    CGROUP.store(id, Relaxed);
-                    STATE.store(2, Release);
-                }
-                Err(1) => return id, // Never wait on a publisher.
-                _ => {}
-            }
+        let mut id = PROCESS.cgroup.load(Acquire);
+        if id == 0 {
+            id = read_cgroup().unwrap_or(u64::MAX);
+            PROCESS.cgroup.store(id, Release);
         }
-        CGROUP.load(Relaxed)
+        if id == u64::MAX {
+            0
+        } else {
+            id
+        }
     }
 
     // Groups may be arbitrarily long. Match only line starts and stream
@@ -325,8 +308,21 @@ pub(crate) mod identity {
         (pid > 0).then_some(pid as u32)
     }
     pub fn translate(root: &[u8], local: u64) -> u64 {
-        let pid = nspid(root, b"/self/status").unwrap_or((local >> 32) as u32);
-        let tid = nspid(root, b"/thread-self/status").unwrap_or(local as u32);
+        let root = CStr::from_bytes_until_nul(root)
+            .ok()
+            .filter(|p| !p.is_empty());
+        let lookup = |suffix, fallback| {
+            root.and_then(|p| nspid(p.to_bytes(), suffix))
+                .unwrap_or(fallback)
+        };
+        let mut pid = PROCESS.host_pid.load(Relaxed);
+        if pid == 0 {
+            pid = lookup(b"/self/status".as_slice(), (local >> 32) as u32);
+            if PROCESS.fork_ready.load(Relaxed) {
+                PROCESS.host_pid.store(pid, Relaxed);
+            }
+        }
+        let tid = lookup(b"/thread-self/status", local as u32);
         (u64::from(pid) << 32) | u64::from(tid)
     }
 }
@@ -493,7 +489,7 @@ pub fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
 #[cfg(target_os = "linux")]
-impl crate::ffi::StackBounds {
+impl crate::sys::task::StackBounds {
     pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
         return_if!(sp == 0, 0);
         if !cache || !(self.lo..self.hi).contains(&sp) {

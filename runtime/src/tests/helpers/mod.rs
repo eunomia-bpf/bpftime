@@ -56,7 +56,7 @@ fn isolated(body: impl FnOnce()) {
     );
     unsafe {
         startup();
-        assert_eq!({ FORK_STATUS }, 0);
+        assert!(PROCESS.fork_ready.load(Acquire));
     }
     body()
 }

@@ -10,8 +10,6 @@ pub mod ops {
 pub mod target;
 
 #[cfg(target_os = "linux")]
-pub mod btf;
-#[cfg(target_os = "linux")]
 pub mod elf;
 #[cfg(target_os = "linux")]
 pub mod linux;

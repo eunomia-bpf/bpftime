@@ -271,10 +271,7 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
 pub(crate) unsafe fn map_slab(fd: i32) -> Option<&'static Slab> {
     get(fd, 1)?.slab()
 }
-pub(crate) fn scratch() -> *mut i32 {
-    // SAFETY: only form a pointer into this thread's TLS. Writes remain caller-owned.
-    unsafe { &raw mut (*tls()).scratch }
-}
+use sys::task::scratch;
 impl Slab {
     fn locks(&self) -> &[ShmLock] {
         // SAFETY: reserve places exactly self.locks aligned locks after the header.
@@ -302,6 +299,7 @@ impl Slab {
                 return_if!(hit.is_null() || inner == 0, null_mut());
                 return_if!(!sys, inner as usize as Ptr);
                 let slot = scratch();
+                return_if!(slot.is_null(), null_mut());
                 slot.write(inner);
                 slot.cast()
             }

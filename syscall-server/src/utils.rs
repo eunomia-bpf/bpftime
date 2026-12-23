@@ -8,6 +8,7 @@ unsafe extern "C" {
     safe fn cuInit(flags: u32) -> i32;
 }
 
+#[cfg(any(not(test), native_tests))]
 pub(super) fn present(key: &CStr) -> bool {
     with_env(key, |s| s.is_some())
 }
@@ -491,6 +492,12 @@ impl Directory {
     }
 }
 
+pub(super) fn with_kernel() -> bool {
+    env(c"BPFTIME_RUN_WITH_KERNEL", |v| {
+        matches!(v, Some(b"1" | b"true"))
+    })
+}
+
 fn kallsyms(path: &[u8]) -> bool {
     path == b"/proc/kallsyms"
 }
@@ -514,7 +521,13 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         &[][..]
     } else if p == b"/sys/kernel/btf/vmlinux" {
-        return env(c"BPFTIME_BTF_PATH", |v| append(out, 0, v?)).map(|_| ());
+        if let Some(result) = env(c"BPFTIME_BTF_PATH", |v| v.map(|s| append(out, 0, s))) {
+            return result.map(|_| ());
+        }
+        if with_kernel() {
+            return None;
+        }
+        btf::VMLINUX
     } else {
         let n = content(path, &mut data)?;
         data.get(..n)?
