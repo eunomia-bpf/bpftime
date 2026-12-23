@@ -105,6 +105,7 @@ jobs:
           export LLVM_PROFILE_FILE="$PWD/build/profraw/%b-%p-%m.profraw"
           export RUSTFLAGS="-C instrument-coverage"
           make build
+          cargo test -p bpftime_perf_event --features native-tests --locked --offline --no-run
           cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_base
           cargo test --locked --offline -p bpftime_agent --features uprobes --test preload -- --test-threads=1
       - name: Generate coverage
