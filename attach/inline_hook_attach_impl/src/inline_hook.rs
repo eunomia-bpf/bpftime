@@ -11,9 +11,9 @@ use core::ptr;
 use verihook::*;
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-tests"))]
 const FILTER: i32 = 1008;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-tests"))]
 const REPLACE: i32 = 1009;
 use bpftime_runtime::UPROBE_TYPES as TYPES;
 

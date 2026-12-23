@@ -542,7 +542,11 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
 }
 
 struct AttachContext(Addr);
-release_handle!(AttachContext, bpftime_ctx_destroy);
+impl Drop for AttachContext {
+    fn drop(&mut self) {
+        bpftime_ctx_destroy(self.0);
+    }
+}
 impl AttachContext {
     fn new() -> Option<Self> {
         let ctx = bpftime_attach_ctx_create();

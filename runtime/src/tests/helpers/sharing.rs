@@ -269,6 +269,7 @@ fixture!(shared, fork_excludes_writers, || unsafe {
 fixture!(isolated, concurrent_registration, || unsafe {
     let ops: Ops = core::mem::zeroed();
     let ctx = create_context();
+    assert!(!ctx.is_null());
     crate::tests::parallel(8, |i| {
         let ptr = context();
         let ty = i as i32;
