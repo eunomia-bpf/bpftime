@@ -48,14 +48,13 @@ fn help(arg: &[u8]) -> bool {
 }
 
 fn option(arg: &OsStr) -> bool {
-    let [b'-', first, ..] = arg.as_bytes() else {
-        return false;
-    };
-    let s = &arg.to_string_lossy()[1..];
     // The legacy grammar accepts -00.5 and -00e1, but rejects plain -00.
-    !matches!(first, b'0'..=b'9' | b'.')
-        || (*first == b'0' && s.len() > 1 && s.bytes().all(|c| c.is_ascii_digit()))
-        || s.parse::<f64>().is_err()
+    match arg.as_bytes() {
+        [b'-', b'0', b'0'..=b'9', tail @ ..] if tail.iter().all(u8::is_ascii_digit) => true,
+        [b'-', b'0'..=b'9' | b'.', ..] => arg.to_string_lossy().parse::<f64>().is_err(),
+        [b'-', _, ..] => true,
+        _ => false,
+    }
 }
 
 enum Command<'a> {
@@ -70,47 +69,44 @@ enum Command<'a> {
 }
 
 fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
-    let (first, rest) = args.split_first().ok_or("a command is required")?;
-    let first = first.as_ref();
+    let mut args = args.iter().map(AsRef::as_ref);
+    let first = args.next().ok_or("a command is required")?;
     if help(first.as_bytes()) {
         return Ok(Command::Help(""));
     }
     let cmd = first.to_str().unwrap_or_default();
-    if !COMMANDS.split(',').any(|s| s == cmd) {
+    let names = COMMANDS.split(',');
+    if !names.clone().any(|s| s == cmd) {
         let name = first.to_string_lossy();
         ensure!(!option(first), "Unknown argument: {name}");
-        let guess = COMMANDS
-            .split(',')
-            .min_by_key(|s| distance(s, first.as_bytes()))
-            .unwrap();
+        let guess = names.min_by_key(|s| distance(s, first.as_bytes())).unwrap();
         return Err(format!("Failed to parse '{name}', did you mean '{guess}'").into());
     }
-    let mut args = rest.iter().flat_map(|arg| {
-        let raw = arg.as_ref().as_bytes();
+    let mut args = args.flat_map(|arg| {
+        let raw = arg.as_bytes();
         let inline = match cmd {
             "run" => raw.starts_with(b"--type=") || raw.starts_with(b"--repeat="),
             "remove" => raw.starts_with(b"--prog="),
             _ => false,
         };
-        raw.splitn(1 + usize::from(inline), |b| *b == b'=')
+        raw.splitn(1 + usize::from(inline), |&b| b == b'=')
             .map(OsStr::from_bytes)
     });
     let mut pos = vec![];
     let (mut prog, mut repeat, mut mode) = (None, None, None);
     // Numeric errors are reported only after help and arity checks.
     let mut error = None;
-    let mut number = |arg: &OsStr, key: &str, min: i32| {
+    let mut number = |arg: &OsStr, key: &str, min: u32| {
         let s = arg.to_string_lossy();
-        match s.trim_ascii_start().parse::<u32>() {
-            Ok(n) if n <= i32::MAX as u32 && n >= min as u32 => n as i32,
-            _ => {
-                let max = i32::MAX;
-                error.get_or_insert_with(|| {
-                    format!("invalid {key} '{s}'; expected an integer from {min} to {max}")
-                });
-                0
-            }
+        let max = i32::MAX as u32;
+        let parsed = s.trim_ascii_start().parse::<u32>().ok();
+        if let Some(n) = parsed.filter(|n| (min..=max).contains(n)) {
+            return n as i32;
         }
+        error.get_or_insert_with(|| {
+            format!("invalid {key} '{s}'; expected an integer from {min} to {max}")
+        });
+        0
     };
     let mut id = 0;
     while let Some(arg) = args.next() {
@@ -119,12 +115,27 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
             return Ok(Command::Help(cmd));
         }
         let long = raw.strip_prefix(b"--");
-        let key = long.unwrap_or(raw);
         let run_option = long.is_some() || pos.len() == 2;
-        let (name, duplicate) = match (cmd, key) {
-            ("remove", b"prog") if long.is_some() => ("prog", prog.is_some()),
-            ("run", b"repeat") if run_option => ("repeat", repeat.is_some()),
-            ("run", b"type") if run_option => ("type", mode.is_some()),
+        let mut value = |name: &str, duplicate: bool| -> Result<_> {
+            ensure!(!duplicate, "Duplicate argument");
+            let v = args
+                .next()
+                .ok_or_else(|| format!("Too few arguments for '--{name}'."))?;
+            ensure!(name == "type" || !option(v), "Too few arguments");
+            Ok(v)
+        };
+        match (cmd, long.unwrap_or(raw)) {
+            ("remove", b"prog") if long.is_some() => {
+                prog = Some(number(value("prog", prog.is_some())?, "prog", 0))
+            }
+            ("run", b"repeat") if run_option => {
+                repeat = Some(number(value("repeat", repeat.is_some())?, "repeat", 1))
+            }
+            ("run", b"type") if run_option => {
+                let v = value("type", mode.is_some())?.to_string_lossy();
+                mode = Some(["JIT", "AOT", "INTERPRET"].into_iter().find(|&s| s == v)
+                    .ok_or_else(|| format!("Invalid argument \"{v}\" - allowed options: {{JIT, AOT, INTERPRET}}"))?);
+            }
             _ => {
                 ensure!(!option(arg), "Unknown argument: {}", arg.to_string_lossy());
                 match (cmd, pos.len()) {
@@ -145,23 +156,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
                     }
                 }
                 pos.push(arg);
-                continue;
             }
-        };
-        ensure!(!duplicate, "Duplicate argument");
-        let v = args
-            .next()
-            .ok_or_else(|| format!("Too few arguments for '--{name}'."))?;
-        if name == "type" {
-            let value = v.to_string_lossy();
-            mode = Some(["JIT", "AOT", "INTERPRET"].into_iter().find(|&s| s == value)
-                .ok_or_else(|| format!("Invalid argument \"{value}\" - allowed options: {{JIT, AOT, INTERPRET}}"))?);
-        } else if option(v) {
-            return Err("Too few arguments".into());
-        } else if name == "prog" {
-            prog = Some(number(v, name, 0));
-        } else {
-            repeat = Some(number(v, name, 1));
         }
     }
     let missing = |field: &str| format!("{field}: 1 argument(s) expected. 0 provided.");

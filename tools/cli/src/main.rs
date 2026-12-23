@@ -119,12 +119,10 @@ fn environ() -> *mut *mut *mut c_char {
 fn inherited() -> Vec<CString> {
     // Snapshot before starting any worker threads. Even entries without '=' survive.
     let mut entries = Vec::new();
-    unsafe {
-        let mut p = *environ();
-        while !p.is_null() && !(*p).is_null() {
-            entries.push(CStr::from_ptr(*p).to_owned());
-            p = p.add(1);
-        }
+    let mut p = unsafe { *environ() };
+    while let Some(&entry) = unsafe { p.as_ref() }.filter(|s| !s.is_null()) {
+        entries.push(unsafe { CStr::from_ptr(entry) }.to_owned());
+        p = p.wrapping_add(1);
     }
     entries
 }
@@ -132,18 +130,20 @@ fn inherited() -> Vec<CString> {
 fn child_command(exe: &OsStr) -> io::Result<Command> {
     let mut cmd = Command::new(exe);
     // Command resets SIGPIPE before pre_exec. Preserve an inherited SIG_IGN.
-    unsafe {
-        let set = |handler| match signal(PIPE, handler) {
-            usize::MAX => Err(io::Error::last_os_error()),
-            old => Ok(old),
-        };
-        let saved = set(SIG_IGN)?;
-        set(saved)?;
-        if saved == SIG_IGN {
-            cmd.pre_exec(move || set(SIG_IGN).map(drop));
-        }
+    let set = |handler| match unsafe { signal(PIPE, handler) } {
+        usize::MAX => Err(io::Error::last_os_error()),
+        old => Ok(old),
+    };
+    let saved = set(SIG_IGN)?;
+    set(saved)?;
+    if saved == SIG_IGN {
+        unsafe { cmd.pre_exec(move || set(SIG_IGN).map(drop)) };
     }
     Ok(cmd)
+}
+
+fn preload(path: PathBuf, arg: PathBuf) -> [(&'static str, OsString); 2] {
+    [("LD_PRELOAD", path.into()), ("AGENT_SO", arg.into())]
 }
 
 fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> usize {
@@ -161,14 +161,13 @@ fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsStri
     let len = entries.len();
     let mut envp: Vec<_> = entries.iter().map(|e| e.as_ptr() as usize).collect();
     envp.push(0);
-    unsafe {
-        cmd.pre_exec(move || {
-            // Only the child changes environ. Keep both allocations live through execvp.
-            let _keep_alive = &entries;
-            *environ() = envp.as_mut_ptr().cast();
-            Ok(())
-        });
-    }
+    // Only the child changes environ. Keep both allocations live through execvp.
+    let install = move || {
+        let _keep_alive = &entries;
+        unsafe { *environ() = envp.as_mut_ptr().cast() };
+        Ok(())
+    };
+    unsafe { cmd.pre_exec(install) };
     len
 }
 
@@ -198,8 +197,9 @@ fn run(mut cmd: Command) -> Exit {
 }
 
 #[forbid(unsafe_code)]
-fn default_install(home: OsString) -> PathBuf {
-    OsString::from_iter([home.as_os_str(), OsStr::new("/.bpftime")]).into()
+fn default_install(mut home: OsString) -> PathBuf {
+    home.push("/.bpftime");
+    home.into()
 }
 
 const LOAD: &[(&str, &str, bool, &str)] = &[
@@ -278,16 +278,16 @@ fn usage(sub: &str) -> OsString {
         "start" => format!("{intro} [--enable-syscall-trace] [--rocm] COMMAND\n\n{desc}\
             {position}{command}{common}{syscall}  --rocm                      Load bpftime-agent as a ROCprofiler SDK tool for ROCm kernel interception \n{more}"),
         _ => {
-            let mut usage = intro;
-            let mut options = common;
+            use std::fmt::Write;
+            let (mut usage, mut options) = (intro, common);
             for &(key, var, value, doc) in LOAD {
                 let suffix = if value { " VAR" } else { "" };
-                usage += &format!(" [{key}{suffix}]");
-                options += &format!("  {key:28}");
+                write!(usage, " [{key}{suffix}]").unwrap();
+                write!(options, "  {key:28}").unwrap();
                 if key != "--fuzzy-backtracer" {
-                    options += &format!("Same as {var}, ");
+                    write!(options, "Same as {var}, ").unwrap();
                 }
-                options += &format!("{doc} \n");
+                writeln!(options, "{doc} ").unwrap();
             }
             format!("{usage} COMMAND\n\n{desc}{position}{command}{options}{more}")
         }
@@ -332,7 +332,7 @@ struct Options<'a> {
     sub: &'a str,
     install: Option<PathBuf>,
     pid: Option<i32>,
-    comm: OsString,
+    comm: &'a OsStr,
     syscall: bool,
     rocm: bool,
     vars: Vec<(&'static str, OsString)>,
@@ -404,17 +404,17 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
         match (sub, key) {
             (_, "--help") => opts.output = Some(usage(sub)),
             (_, "--version") => opts.output = Some("1.0\n".into()),
-            ("", "--install-location") if var_os("HOME").is_none() => {
-                opts.install = Some(required(&text)?.into())
+            ("", "--install-location") => {
+                opts.install = match var_os("HOME") {
+                    None => Some(required(&text)?.into()),
+                    Some(_) if end => return Err(format!("{text}: no value provided.\n")),
+                    _ => value().map(Into::into),
+                };
             }
-            ("", "--install-location") if end => {
-                return Err(format!("{text}: no value provided.\n"))
-            }
-            ("", "--install-location") => opts.install = value().map(Into::into),
             ("start" | "attach", "--enable-syscall-trace") => opts.syscall = true,
             ("start", "--rocm") => opts.rocm = true,
             ("trace", "--pid") => opts.pid = value().map(number).transpose()?,
-            ("trace", "--pidof") => opts.comm = value().unwrap_or_default().into(),
+            ("trace", "--pidof") => opts.comm = value().unwrap_or_default(),
             ("load", _) => {
                 let &(_, var, takes_value, _) =
                     LOAD.iter().find(|row| row.0 == key).ok_or_else(unknown)?;
@@ -451,15 +451,16 @@ fn launch(input: &[OsString]) -> Exit {
     let install = install.ok_or("-i: required.\n")?;
     let lib = |name| library(&install, name);
     let mut target = opts.pid.unwrap_or(-1);
-    let primary = match sub {
+    let (path, arg) = match sub {
         "" if !input.is_empty() => return Ok(0),
-        "" => PathBuf::new(),
+        "" => Default::default(),
         "detach" if opts.args.is_empty() => return Ok(trace::detach()),
         "detach" => return Err("Zero positional arguments expected\n".into()),
-        "load" => lib("syscall-server")?,
+        "load" => (lib("syscall-server")?, PathBuf::new()),
         "trace" => {
-            target = trace::target(target, &opts.comm)?;
-            lib("agent")?
+            target = trace::target(target, opts.comm)?;
+            let agent = lib("agent")?;
+            (lib("syscall-server")?, agent)
         }
         _ if opts.rocm && opts.syscall => {
             return Err("--rocm and --enable-syscall-trace cannot be combined".into())
@@ -467,12 +468,11 @@ fn launch(input: &[OsString]) -> Exit {
         _ if opts.rocm && !cfg!(rocm) => {
             return Err("--rocm requires a build with BPFTIME_ENABLE_ROCM_ATTACH=ON".into())
         }
-        _ => lib("agent")?,
-    };
-    let (path, arg) = match (sub, opts.syscall) {
-        ("trace", _) => (lib("syscall-server")?, primary),
-        (_, true) => (lib("agent-transformer")?, primary),
-        _ => (primary, PathBuf::new()),
+        _ if opts.syscall => {
+            let agent = lib("agent")?;
+            (lib("agent-transformer")?, agent)
+        }
+        _ => (lib("agent")?, PathBuf::new()),
     };
     if sub == "attach" {
         return attach(target, &path, arg.as_os_str()).map(|_| 0);
@@ -491,7 +491,7 @@ fn launch(input: &[OsString]) -> Exit {
                 return Ok(code);
             }
         }
-        "trace" => return trace::run(target, &arg, &path, cmd),
+        "trace" => return trace::run(target, &arg, path, cmd),
         _ if opts.rocm => {
             let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
             if path.as_os_str().as_bytes().contains(&b':') {
@@ -515,8 +515,7 @@ fn launch(input: &[OsString]) -> Exit {
         _ => (),
     }
     if !opts.rocm {
-        vars.push(("LD_PRELOAD", path.into_os_string()));
-        vars.push(("AGENT_SO", arg.into_os_string()));
+        vars.extend(preload(path, arg));
     }
     child_env(&mut cmd, inherited(), &vars);
     run(cmd)

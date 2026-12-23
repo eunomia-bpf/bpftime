@@ -9,14 +9,12 @@ mod linux;
 use linux::*;
 
 pub fn detach() -> i32 {
-    unsafe {
-        bpftime_initialize_global_shm(1); // SHM_OPEN_ONLY
-        if !bpftime_global_shm_is_initialized() {
-            return 0;
-        }
-        #[cfg(target_os = "linux")]
-        return pid_slots(false).map_or(1, detach_all);
+    unsafe { bpftime_initialize_global_shm(1) }; // SHM_OPEN_ONLY
+    if !bpftime_global_shm_is_initialized() {
+        return 0;
     }
+    #[cfg(target_os = "linux")]
+    return unsafe { pid_slots(false) }.map_or(1, detach_all);
     #[cfg(target_os = "macos")]
     {
         log!("warning", "Agent IPC detach is supported on Linux only.");
@@ -43,29 +41,27 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
         })
         .collect();
     let name = comm.to_string_lossy();
-    match matches.as_slice() {
-        [] => Err(format!("trace: no process matched --pidof {name}")),
-        [pid] => {
-            log!("info", "Resolved --pidof {name} -> pid {pid}");
-            Ok(*pid)
-        }
-        many => {
-            for p in many {
-                log!("error", "matched pid={p}")
-            }
-            let count = many.len();
-            Err(format!(
-                "trace: --pidof {name} matched {count} processes, please specify --pid instead"
-            ))
-        }
+    if matches.is_empty() {
+        return Err(format!("trace: no process matched --pidof {name}"));
     }
+    if let [pid] = matches.as_slice() {
+        log!("info", "Resolved --pidof {name} -> pid {pid}");
+        return Ok(*pid);
+    }
+    let count = matches.len();
+    for p in matches {
+        log!("error", "matched pid={p}")
+    }
+    Err(format!(
+        "trace: --pidof {name} matched {count} processes, please specify --pid instead"
+    ))
 }
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 mod cuda;
 
 #[forbid(unsafe_code)]
-pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
+pub fn run(pid: i32, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
     #[cfg(target_os = "linux")]
     let shm = shm_path()?;
     #[cfg(target_os = "linux")]
@@ -75,8 +71,7 @@ pub fn run(pid: i32, agent: &Path, server: &Path, mut cmd: Command) -> Exit {
     let (ref data, _dir) = cuda::prepare(pid, _ids, data);
     log!("info", "trace: using syscall-server `{}`", server.display());
     log!("info", "trace: using agent `{}`", agent.display());
-    let vars = [("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())];
-    child_env(&mut cmd, inherited(), &vars);
+    child_env(&mut cmd, inherited(), &preload(server, PathBuf::new()));
     let child =
         spawn(&mut cmd).map_err(|e| format!("trace: Failed to spawn loader process: {e}"))?;
     log!("info", "trace: loader pid={}", child.id());

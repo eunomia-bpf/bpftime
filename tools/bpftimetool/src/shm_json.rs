@@ -25,11 +25,12 @@ pub type Plan = BTreeMap<i32, Definition>;
 
 fn validate(a: MapAttr) -> Result<MapAttr> {
     let (k, v, n) = (a.key_size, a.value_size, a.max_ents);
+    let fits = n.checked_mul(v).is_some();
     let cpus = || (bpftime_possible_cpus() as u32).checked_mul(v);
     let stride = 4 + k as u64 + v as u64;
     let valid = match a.ty {
         1 => k > 0 && n <= u32::MAX - 4 && (2 * n as u64).checked_mul(stride).is_some(),
-        2 => k == 4 && n.checked_mul(v).is_some(),
+        2 => k == 4 && fits,
         3 => cfg!(feature = "libbpf") && k == 4 && v == 4,
         4 => k == 4 && v == 4,
         5 => k > 0 && cpus().is_some(),
@@ -37,8 +38,8 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
         7 => cfg!(feature = "libbpf") && k == 4 && v % 8 == 0,
         9 => k > 0,
         11 => (5..=260).contains(&k),
-        12 => k == 4 && v == 4 && n.checked_mul(v).is_some(),
-        22 | 23 => k == 0 && n.checked_mul(v).is_some(),
+        12 => k == 4 && v == 4 && fits,
+        22 | 23 => k == 0 && fits,
         27 => k == 0 && v == 0 && n.is_power_of_two() && n <= 1 << 30,
         30 => k == 0,
         _ => false,
@@ -48,13 +49,13 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
     Ok(a)
 }
 
-fn perf_type(ty: i32) -> Result<(&'static str, Option<&'static str>)> {
-    Ok(match ty {
+fn perf_type(ty: i32) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match ty {
         1 => ("software_perf_event_shared_ptr", None),
         2 => ("tracepoint_perf_event_data", None),
         6 | 7 | 1008 | 1009 => ("uprobe_perf_event_data", Some("_module_name")),
         8 | 9 => ("kprobe_perf_event_data", Some("func_name")),
-        _ => return Err("unsupported perf event type".into()),
+        _ => return None,
     })
 }
 
@@ -92,17 +93,15 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
         "bpf_prog_handler" => {
             let ty = a.num("type")?;
             let hex = a.text("insns")?;
-            if ty < 0
-                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                || hex.len() % 16 != 0
-                || hex.len() / 16 != a.num::<usize>("cnt")?
-            {
-                return Err("invalid program type or bytecode length".into());
+            let valid = ty >= 0
+                && hex.len() % 16 == 0
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && hex.len() / 16 == a.num::<usize>("cnt")?;
+            ensure!(valid, "invalid program type or bytecode length");
+            let mut code = Vec::with_capacity(hex.len() / 2);
+            for i in (0..hex.len()).step_by(16) {
+                code.extend(u64::from_str_radix(&hex[i..i + 16], 16)?.to_be_bytes());
             }
-            let code = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-                .collect::<std::result::Result<_, _>>()?;
             if let Some(list) = a.get("attach_fds") {
                 let Array(items) = list else {
                     return Err("attach_fds must be an array".into());
@@ -113,7 +112,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
         }
         "bpf_perf_event_handler" => {
             let ty = a.num("type")?;
-            let (expected, key) = perf_type(ty)?;
+            let (expected, key) = perf_type(ty).ok_or("unsupported perf event type")?;
             if a.get("data_type").is_some() {
                 let dt = a.text("data_type")?;
                 let alias =
@@ -222,22 +221,12 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
     let (h, words) = crate::snapshot(fd, 0, || "handler disappeared".into())?;
     let (ty, id) = (h.ty, h.id);
     let mut record = BTreeMap::new();
-    let mut named = |kind| -> Result<_> {
-        let name = crate::name(fd)?;
-        match h.kind {
-            1 => info(format_args!("{kind} name={name} found at {fd}")),
-            _ => info(format_args!("find prog fd={fd} name={name}")),
-        }
-        record.insert("name".into(), Text(name));
-        Ok(kind)
-    };
     let (kind, attr) = match h.kind {
-        1 => (named("bpf_map_handler")?, map_json(h.attr)),
+        1 => ("bpf_map_handler", map_json(h.attr)),
         2 => {
-            info(format_args!(
-                "bpf_link_handler found at {fd}, link {ty} -> {id}"
-            ));
-            ("bpf_link_handler", object!["prog_fd"=>ty,"target_fd"=>id])
+            let kind = "bpf_link_handler";
+            info(format_args!("{kind} found at {fd}, link {ty} -> {id}"));
+            (kind, object!["prog_fd" => ty, "target_fd" => id])
         }
         3 => {
             use std::fmt::Write;
@@ -247,30 +236,39 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
             }
             let mut a = object!["type"=>ty,"cnt"=>h.aux];
             a.insert("insns".into(), Text(hex));
-            (named("bpf_prog_handler")?, a)
+            ("bpf_prog_handler", a)
         }
         4 => {
-            info(format_args!("bpf_perf_event_handler found at {fd}"));
+            let kind = "bpf_perf_event_handler";
+            info(format_args!("{kind} found at {fd}"));
             record.insert("enabled".into(), Bool(h.enabled));
+            let perf = perf_type(ty);
             let mut a = match ty {
                 1 => object!["cpu"=>id, "config"=>h.value as i64, "sample_type"=>h.aux as i32],
                 2 => object!["pid"=>id, "tracepoint_id"=>h.value],
                 8 | 9 => object!["addr"=>h.value, "ref_ctr_off"=>h.aux],
-                _ => object!["pid"=>id, "offset"=>h.value, "ref_ctr_off"=>h.aux],
+                _ if perf.is_some() => object!["pid"=>id, "offset"=>h.value, "ref_ctr_off"=>h.aux],
+                _ => BTreeMap::new(),
             };
-            if let Ok((dt, key)) = perf_type(ty) {
+            if let Some((dt, key)) = perf {
                 if let Some(key) = key {
                     a.insert(key.into(), Text(crate::name(fd)?));
                 }
                 a.insert("data_type".into(), Text(dt.into()));
-            } else {
-                a.clear();
             }
             a.insert("type".into(), Number(ty.to_string()));
-            ("bpf_perf_event_handler", a)
+            (kind, a)
         }
         _ => return Err("unsupported handler".into()),
     };
+    if matches!(h.kind, 1 | 3) {
+        let name = crate::name(fd)?;
+        match h.kind {
+            1 => info(format_args!("{kind} name={name} found at {fd}")),
+            _ => info(format_args!("find prog fd={fd} name={name}")),
+        }
+        record.insert("name".into(), Text(name));
+    }
     record.insert("type".into(), Text(kind.into()));
     record.insert("attr".into(), Object(attr));
     Ok(Object(record))
