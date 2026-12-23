@@ -82,10 +82,6 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
 
 pub use registry::{close, duplicate, replace};
 
-pub fn is_program(fd: i32) -> bool {
-    Lease::get(fd).is_some_and(|(_, target)| target == PROGRAM)
-}
-
 fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
     return_if!(ptr == 0 && len != 0, Err(-14));
     return_if!((ptr != 0 && len == 0) || !len.is_multiple_of(4), Err(-22));
@@ -115,7 +111,10 @@ pub fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
         return -38;
     };
     match selector(ptr, len) {
-        Ok(target) => owner.link(fd, target),
+        Ok(target) => {
+            owner.publish(fd, target);
+            fd
+        }
         Err(e) => e,
     }
 }

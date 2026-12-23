@@ -402,15 +402,11 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
                 feature = "bpftime_kernel_user_map",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            if !kernel() && cmd == LINK && l.kind == 28 && bpftime_bpf_iter::is_program(prog) {
+            if !kernel() && cmd == LINK && l.kind == 28 {
                 return_if!(l.flags != 0 || l.target != 0, -EINVAL);
-                // Each iterator link needs a distinct inode across descriptor copies.
-                let name = c"iter/task".as_ptr() as i64;
-                let link = unsafe { raw(fd::MEMFD, name, 1, 0, 0, 0, 0) } as i32;
-                return fd::create(fd::relocate(link, 3, true), |fd| {
-                    return_if!(fd as usize >= bpftime_capacity(), -ENOSPC);
-                    bpftime_bpf_iter::link(fd, prog, l.cookie, l.iter_info_len)
-                });
+                let rc =
+                    fd::with_fd(|fd| bpftime_bpf_iter::link(fd, prog, l.cookie, l.iter_info_len));
+                return_if!(rc != -ENOSYS, rc);
             }
             attach(|fd| {
                 return_if!(cmd == ATTACH, attach_link(fd, target, prog, None, 0));
