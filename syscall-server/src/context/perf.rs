@@ -24,9 +24,7 @@ pub(super) fn poll(only_async: bool) {
     }
 
     let only_async = only_async || !CLOCK.load(Acquire);
-    if only_async && bpftime_async_ring().is_null() {
-        return;
-    }
+    return_if!(only_async && bpftime_async_ring().is_null());
     let mut sampler = SAMPLER.load(Acquire);
     if sampler.is_null()
         && SAMPLER
@@ -68,20 +66,11 @@ fn resolve(name: &CStr, out: &mut Resolution) -> Name {
     }
     path
 }
-#[repr(C)]
-struct Attr {
-    ty: i32,
-    size: u32,
-    config: u64,
-    rate: u64,
-    sample: u64,
-    read_format: u64,
-    bits: u64,
-    wakeup: u32,
-    bp_type: u32,
-    name: Name,
-    offset: u64,
-    tail: [u64; 9],
+syscall_attrs! {
+    Attr {
+        ty: i32, size: u32, config: u64, rate: u64, sample: u64, read_format: u64,
+        bits: u64, wakeup: u32, bp_type: u32, name: Name, offset: u64, tail: [u64; 9],
+    }
 }
 pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 {
     let flags = flags as i64;
@@ -89,10 +78,8 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let args = [p as i64, pid.into(), cpu.into(), group.into(), flags, 0];
         original(PERF_EVENT_OPEN, args) as i32
     };
-    if !active() || p.is_null() {
-        return forward(p);
-    }
-    let mut a: Attr = zeroed();
+    return_if!(!active() || p.is_null(), forward(p));
+    let mut a = Attr::default();
     let size = p.cast::<u32>().add(1).read_unaligned() as usize;
     let base = core::mem::offset_of!(Attr, tail);
     let len = if size == 0 { base } else { size };
@@ -100,9 +87,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
     let counter = (a.config >> 32) as usize;
     let ret = |bit: i32| a.config & 1u64.wrapping_shl(bit as u32) != 0;
     let uprobe = a.ty == utils::UPROBE.read();
-    if uprobe && kernel() {
-        return forward(p);
-    }
+    return_if!(uprobe && kernel(), forward(p));
     if uprobe || a.ty == utils::KPROBE.read() {
         let Some(name) = optional_cstr(a.name) else {
             return -EFAULT;
@@ -125,12 +110,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
                 b"rocm:entry:"
             };
             let mut buf = [0u8; 2048];
-            if symbol.len() >= buf.len() - prefix.len() {
-                return -36;
-            }
-            for (out, b) in buf.iter_mut().zip(prefix.iter().chain(symbol)) {
-                *out = *b;
-            }
+            return_if!(join(&mut buf, &[prefix, symbol]).is_none(), -36);
             return fd::with_fd(|fd| custom_event(fd, 1018, CStr::from_ptr(buf.as_ptr().cast())));
         }
         let offset = a.offset;
@@ -185,18 +165,14 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
         match request {
             0x2400 | 0x2401 if !kernel() || perf => {
                 let rc = set_event_enabled(fd, request == 0x2400);
-                if rc >= 0 {
-                    return rc;
-                }
+                return_if!(rc >= 0, rc);
             }
             0x40042408 if perf => {
                 let attach = |link| attach_link(link, fd, arg as i32, None, getpid());
                 return bpf::attach(attach).min(0);
             }
             0x80082407 if !bpftime_perf_data(fd).is_null() => {
-                if arg == 0 {
-                    return -EFAULT;
-                }
+                return_if!(arg == 0, -EFAULT);
                 (arg as *mut u64).write_unaligned(fd as u64);
                 return 0;
             }

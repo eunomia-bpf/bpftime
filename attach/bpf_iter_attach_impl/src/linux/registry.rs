@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! A descriptor is one atomic (program slot + signed target). Only owned
+//! Each atomic binding holds a program slot and signed target. Only owned
 //! references cross the descriptor lookup. Slots never move, even after close.
 use super::*;
 use core::sync::atomic::{AtomicPtr, AtomicU32};
@@ -16,7 +16,26 @@ static SLOTS: [Slot; MAX] = [const {
         value: AtomicPtr::new(null_mut()),
     }
 }; MAX];
-static FDS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
+// Each outstanding replacement contributes MAX + its source number. The
+// sum identifies the source when there is one writer, and is >= 2*MAX when
+// there are several. Completing a call removes its contribution and advances
+// the revision, so a reader can detect a replacement even after it finished.
+const WRITER: u64 = MAX as u64;
+const REVISION: u64 = 1 << 44;
+// The low word needs 21 bits for slot+1. Stamp even a replacement by
+// the same binding so a slower writer cannot commit across that update.
+const STAMP: u64 = 2 * MAX as u64;
+const STAMP_MASK: u64 = (u32::MAX as u64) & !(STAMP - 1);
+struct Descriptor {
+    binding: AtomicU64,
+    changes: AtomicU64,
+}
+static FDS: [Descriptor; MAX] = [const {
+    Descriptor {
+        binding: AtomicU64::new(0),
+        changes: AtomicU64::new(0),
+    }
+}; MAX];
 
 pub(super) struct Lease(usize, &'static Slot);
 impl Lease {
@@ -33,16 +52,18 @@ impl Lease {
     pub(super) fn program(&self) -> *mut ProgState {
         self.1.value.load(Relaxed)
     }
+    fn word(&self, target: i32) -> u64 {
+        ((target as u64) << 32) | (self.0 as u64 + 1)
+    }
     pub(super) fn publish(self, fd: i32, target: i32) {
         if let Some(cell) = FDS.get(fd as usize) {
-            let word = ((target as u64) << 32) | (self.0 as u64 + 1);
-            let old = cell.swap(word, AcqRel);
+            let old = cell.binding.swap(self.word(target), AcqRel);
             core::mem::forget(self);
             release(old);
         }
     }
     pub(super) fn get(fd: i32) -> Option<(Self, i32)> {
-        let cell = FDS.get(fd as usize)?;
+        let cell = &FDS.get(fd as usize)?.binding;
         let word = cell.load(Acquire);
         let (i, s) = slot(word)?;
         s.refs
@@ -65,7 +86,7 @@ impl Drop for Lease {
     }
 }
 fn slot(word: u64) -> Option<(usize, &'static Slot)> {
-    let i = (word as u32).checked_sub(1)? as usize;
+    let i = (word & (STAMP - 1)).checked_sub(1)? as usize;
     Some((i, SLOTS.get(i)?))
 }
 fn release(word: u64) {
@@ -73,10 +94,138 @@ fn release(word: u64) {
         drop(Lease(i, s));
     }
 }
+fn pin(fd: i32) -> Option<(Lease, i32)> {
+    Lease::get(fd).filter(|(_, target)| *target != PROGRAM)
+}
+fn revision(fd: i32) -> u64 {
+    FDS.get(fd as usize).map_or(0, |s| s.changes.load(Acquire))
+}
+
+// Only dup and F_DUPFD allocate a private descriptor we can safely discard.
+// A racing replacement can change the source between pinning and copying.
+// Bound retries so an interrupted writer can never block its signal handler.
+pub fn duplicate(
+    fd: i32,
+    dup: impl Fn() -> i32,
+    close: impl Fn(i32),
+    same_file: impl Fn(i32, i32) -> Option<bool>,
+) -> i32 {
+    let Some(source) = FDS.get(fd as usize) else {
+        return dup();
+    };
+    for _ in 0..128 {
+        let before = source.changes.load(Acquire);
+        let pending = before % REVISION;
+        let incoming = (WRITER..2 * WRITER).contains(&pending).then(|| {
+            let from = (pending - WRITER) as i32;
+            (from, revision(from))
+        });
+        let mut owner = pin(fd);
+        let to = dup();
+        if to < 0 {
+            return to;
+        }
+        if pending >= 2 * WRITER || source.changes.load(Acquire) != before {
+            close(to);
+            continue;
+        }
+        // The kernel can install a replacement before dup3 returns (e.g.
+        // while closing a lingering socket). Resolve the copy directly.
+        if let Some((incoming, rev)) = incoming {
+            // Either side of a plain-to-plain replacement is a host copy.
+            let candidate = pin(incoming);
+            if owner.is_none()
+                && candidate.is_none()
+                && rev % REVISION == 0
+                && revision(incoming) == rev
+            {
+                return to;
+            }
+            // Only a confirmed mismatch means the copy preceded the writer.
+            let matched = same_file(incoming, to);
+            if matched == Some(true) {
+                owner = candidate;
+            }
+            if rev % REVISION != 0 || matched.is_none() || revision(incoming) != rev {
+                close(to);
+                continue;
+            }
+        }
+        if let Some((owner, target)) = owner {
+            if to as usize >= MAX {
+                close(to);
+                return -28;
+            }
+            owner.publish(to, target);
+        }
+        return to;
+    }
+    // Contention can leave even a plain host fd without a stable revision.
+    dup()
+}
+
+pub fn replace(
+    fd: i32,
+    to: i32,
+    dup: impl FnOnce() -> i32,
+    same_file: impl Fn() -> Option<bool>,
+) -> i32 {
+    if fd < 0 {
+        return dup();
+    }
+    let before = revision(fd);
+    let mut pin = pin(fd);
+    let Some(Descriptor { binding, changes }) = FDS.get(to as usize) else {
+        return if pin.is_some() { -9 } else { dup() };
+    };
+    // Even a plain replacement may overlap the first link on this descriptor.
+    let writer = WRITER + (fd as u64).min(WRITER);
+    let start = changes.fetch_add(writer, AcqRel);
+    let rc = dup();
+    if rc >= 0 {
+        // Overlapping calls can return in the opposite order to the kernel
+        // replacements. Only publish the file that actually won.
+        for _ in 0..128 {
+            let current = changes.load(Acquire);
+            let old = binding.load(Acquire);
+            let matched = if start % REVISION != 0 || current != start + writer {
+                same_file()
+            } else {
+                Some(true)
+            };
+            // A pending writer may already have changed the kernel source.
+            // Validate through the comparison, even if the old binding matches.
+            if !before.is_multiple_of(REVISION) || revision(fd) != before || matched.is_none() {
+                pin = None;
+            } else if matched == Some(false) {
+                // Only a stable source proves another replacement won.
+                break;
+            }
+            let new = pin
+                .as_ref()
+                .map_or(0, |(owner, target)| owner.word(*target));
+            let new = new | (old.wrapping_add(STAMP) & STAMP_MASK);
+            if changes.load(Acquire) != current {
+                continue;
+            }
+            if binding.compare_exchange(old, new, AcqRel, Acquire).is_ok() {
+                core::mem::forget(pin);
+                release(old);
+                break;
+            }
+        }
+    }
+    changes.fetch_add(REVISION - writer, Release);
+    rc
+}
+
 pub fn close(fd: i32) {
-    if let Some(cell) = FDS.get(fd as usize) {
-        if cell.load(Acquire) != 0 {
-            release(cell.swap(0, AcqRel));
+    if let Some(Descriptor { binding, changes }) = FDS.get(fd as usize) {
+        if binding.load(Acquire) != 0 || changes.load(Acquire) % REVISION != 0 {
+            // Invalidate source pins on close/reuse as well as pending writers.
+            let old = binding.swap(0, AcqRel);
+            changes.fetch_add(REVISION, Release);
+            release(old);
         }
     }
 }
