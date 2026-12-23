@@ -15,9 +15,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
 struct Output {
-    path: Path,
-    first: Path,
-    second: Path,
+    paths: [Path; 3],
     file: Option<Fd>,
     remaining: usize,
     kind: u32,
@@ -27,9 +25,7 @@ struct Output {
     batch: [Record; 64],
 }
 static mut OUTPUT: Output = Output {
-    path: [0; 4096],
-    first: [0; 4096],
-    second: [0; 4096],
+    paths: [[0; 4096]; 3],
     file: None,
     remaining: 0,
     kind: 0,
@@ -70,21 +66,18 @@ fn writable(fd: i64) -> bool {
 impl Output {
     fn open_log(&mut self) -> Option<()> {
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
-        let path = cstr(&self.path)?;
+        let path = cstr(&self.paths[0])?;
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
-        if io(Io::Lock(fd.0)) != 0 {
-            return None;
-        }
+        return_if!(io(Io::Lock(fd.0)) != 0, None);
         let st = Stat::fd(fd.0)?;
-        if st.kind() != REG || !st.same(&Stat::path(path, 0x100).ok()?) {
-            return None;
-        }
+        return_if!(st.kind() != REG, None);
+        return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
         self.remaining = CAP.saturating_sub(st.size());
         self.file = Some(fd);
         Some(())
     }
     fn rotate(&mut self) -> bool {
-        let ok = match [cstr(&self.path), cstr(&self.first), cstr(&self.second)] {
+        let ok = match self.paths.each_ref().map(|p| cstr(p)) {
             [Some(p), Some(a), Some(b)] => {
                 matches!(io(Io::Rename(a, b)), 0 | -2) && io(Io::Rename(p, a)) == 0
             }
@@ -94,13 +87,9 @@ impl Output {
         ok && self.open_log().is_some()
     }
     fn setup(&mut self, target: &[u8]) -> Option<()> {
-        if target.is_empty() {
-            return None;
-        }
+        return_if!(target.is_empty(), None);
         if target == b"console" {
-            if self.standalone {
-                return Some(());
-            }
+            return_if!(self.standalone, Some(()));
             self.kind = Stat::fd(2)?.kind();
             return match self.kind {
                 SOCKET | REG | PIPE => Some(()),
@@ -108,23 +97,23 @@ impl Output {
                 _ => None,
             };
         }
+        let [path, first, second] = &mut self.paths;
         let n = match target {
             [b'~', tail @ ..] if tail.starts_with(b"/") => {
-                env(c"HOME", |home| join(&mut self.path, &[home?, tail]))?
+                env(c"HOME", |h| join(path, &[h?, tail]))?
             }
             [b'~', ..] => return None,
-            _ => append(&mut self.path, 0, target)?,
+            _ => append(path, 0, target)?,
         };
-        for (path, suffix) in [(&mut self.first, b".1"), (&mut self.second, b".2")] {
-            join(path, &[&self.path[..n], suffix])?;
-        }
+        join(first, &[&path[..n], b".1"])?;
+        join(second, &[&path[..n], b".2"])?;
         for i in 1..n {
-            if self.path[i] == b'/' {
-                self.path[i] = 0;
-                if let Ok(dir) = CStr::from_bytes_with_nul(&self.path[..=i]) {
+            if path[i] == b'/' {
+                path[i] = 0;
+                if let Ok(dir) = CStr::from_bytes_with_nul(&path[..=i]) {
                     io(Io::Mkdir(dir, 0o755));
                 }
-                self.path[i] = b'/';
+                path[i] = b'/';
             }
         }
         self.open_log()
@@ -133,9 +122,7 @@ impl Output {
     // Hold a read reference for exactly one batch. A reader disconnecting
     // after ppoll cannot raise SIGPIPE, and stderr's flags never change.
     fn private_fd(&self) -> Option<Fd> {
-        if self.kind == PIPE && !writable(2) {
-            return None;
-        }
+        return_if!(self.kind == PIPE && !writable(2), None);
         let fd = if self.kind == REG {
             let fd = io(Io::Dup(2));
             (fd >= 0).then(|| Fd(fd))?
@@ -171,17 +158,14 @@ impl Output {
             PIPE | TTY if !writable(fd) => return false,
             _ => io(Io::Write(fd, &line[..n])),
         };
-        if written == n as i64 {
-            if self.file.is_some() {
-                self.remaining -= n;
-            }
-            return true;
-        }
-        if self.file.is_some() || (written < 0 && !matches!(written, -11 | -4)) {
+        let complete = written == n as i64;
+        if complete {
+            self.remaining = self.remaining.saturating_sub(n);
+        } else if self.file.is_some() || (written < 0 && !matches!(written, -11 | -4)) {
             ENABLED.store(false, Release);
             self.file = None;
         }
-        false
+        complete
     }
 
     fn flush(&mut self, count: usize) {
@@ -205,9 +189,7 @@ impl Output {
     }
 }
 pub fn message(level: i32, bytes: &[u8]) {
-    if !ENABLED.load(Acquire) {
-        return;
-    }
+    return_if!(!ENABLED.load(Acquire));
     if bpftime_global_shm_is_initialized() {
         unsafe { log_emit(level, bytes) }
         return;
@@ -225,27 +207,21 @@ pub fn message(level: i32, bytes: &[u8]) {
     });
 }
 pub(super) fn drain(final_batch: bool) {
-    if !ENABLED.load(Acquire) {
-        return;
-    }
+    return_if!(!ENABLED.load(Acquire));
     with_output(|out| {
         // At most one full ring plus the startup records, even at exit.
         let mut left = 65536 / (8 + size_of::<Record>());
-        loop {
+        while left > 0 {
             let staged = core::mem::take(&mut out.staged);
             let Some(dst) = out.batch.get_mut(staged..) else {
-                break;
+                return;
             };
             let limit = left.min(dst.len());
             let n = drain_logs(&mut dst[..limit]);
-            if staged + n == 0 {
-                break;
-            }
+            return_if!(staged + n == 0);
             out.flush(staged + n);
             left = left.saturating_sub(n);
-            if !final_batch || left == 0 || !ENABLED.load(Acquire) {
-                break;
-            }
+            return_if!(!final_batch || !ENABLED.load(Acquire));
         }
     });
 }
@@ -265,11 +241,8 @@ pub(super) fn setup_from_env(standalone: bool) -> i32 {
 
 pub fn bpftime_setup_cli_logging() -> i32 {
     let level = setup_from_env(true);
-    if ENABLED.load(Acquire) {
-        level
-    } else {
-        6
-    }
+    return_if!(!ENABLED.load(Acquire), 6);
+    level
 }
 
 pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
@@ -293,87 +266,76 @@ mod tests {
     use crate::context::tests::*;
     use std::{
         format, fs,
-        io::{Read, Write},
+        io::Write,
         os::unix::{io::AsRawFd, net::UnixStream},
         vec,
     };
     #[test]
     fn console() {
-        isolated(
-            &["full", "active", "busy", "pipe", "socket"],
-            |case| unsafe {
-                let (mut reader, mut writer) = std::io::pipe().unwrap();
-                let (sock, peer) = UnixStream::pair().unwrap();
-                drop(peer);
-                let dest = if case == "socket" {
-                    sock.as_raw_fd()
-                } else {
-                    writer.as_raw_fd()
-                };
-                assert_eq!(dup2(dest, 2), 2);
-                if case != "busy" {
-                    bpftime_initialize_global_shm(0)
-                } else {
-                    bpftime_destroy_global_shm()
+        let cases = ["full", "active", "busy", "pipe", "socket"];
+        isolated(&cases, |case| unsafe {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let (sock, peer) = UnixStream::pair().unwrap();
+            drop(peer);
+            let dest = match case {
+                "socket" => sock.as_raw_fd(),
+                _ => writer.as_raw_fd(),
+            };
+            assert_eq!(dup2(dest, 2), 2);
+            if case != "busy" {
+                bpftime_initialize_global_shm(0)
+            } else {
+                bpftime_destroy_global_shm()
+            }
+            setup(b"console", 2, false);
+            assert!(ENABLED.load(Acquire));
+            let expected = match case {
+                "full" => {
+                    alarm(2);
+                    let flags = fcntl(2, 3);
+                    let n = fcntl(2, 1032);
+                    assert!(flags >= 0 && flags & 0o4000 == 0 && n > 0);
+                    writer.write_all(&vec![0; n as usize]).unwrap();
+                    message(-1, b"full");
+                    drain(false);
+                    assert!(ENABLED.load(Acquire));
+                    assert_eq!(fcntl(2, 3), flags);
+                    return;
                 }
-                setup(b"console", 2, false);
-                assert!(ENABLED.load(Acquire));
-                match case {
-                    "full" => {
-                        alarm(2);
-                        let flags = fcntl(2, 3);
-                        let n = fcntl(2, 1032);
-                        assert!(flags >= 0 && flags & 0o4000 == 0 && n > 0);
-                        writer.write_all(&vec![0; n as usize]).unwrap();
-                        message(-1, b"full");
-                        drain(false);
-                        assert!(ENABLED.load(Acquire));
-                        assert_eq!(fcntl(2, 3), flags);
-                    }
-                    "active" => {
-                        let before = epoll::mask();
-                        message(-1, b"active");
-                        drain(false);
-                        assert_eq!(epoll::mask(), before);
-                        writer.write_all(b"/").unwrap();
-                        message(-1, b"exit");
-                        drain(true);
-                    }
-                    "busy" => {
-                        message(2, b"first");
-                        BUSY.store(true, Release);
-                        message(2, b"busy");
-                        BUSY.store(false, Release);
-                        message(2, b"last");
-                        drain(false);
-                    }
-                    _ => {
-                        drop(reader);
-                        signal(13, 0);
-                        epoll::set(1, 1 << 12);
-                        message(-1, b"closed");
-                        *__errno_location() = 33;
-                        drain(false);
-                        assert_eq!(*__errno_location(), 33);
-                        return;
-                    }
+                "active" => {
+                    let before = epoll::mask();
+                    message(-1, b"active");
+                    drain(false);
+                    assert_eq!(epoll::mask(), before);
+                    writer.write_all(b"/").unwrap();
+                    message(-1, b"exit");
+                    drain(true);
+                    "active/exit"
                 }
-                if case != "full" {
-                    drop(writer);
-                    assert_eq!(dup2(1, 2), 2);
-                    let mut output = std::string::String::new();
-                    reader.read_to_string(&mut output).unwrap();
-                    assert_eq!(
-                        output,
-                        if case == "busy" {
-                            "[info] first\n[info] last\n"
-                        } else {
-                            "active/exit"
-                        }
-                    );
+                "busy" => {
+                    message(2, b"first");
+                    BUSY.store(true, Release);
+                    message(2, b"busy");
+                    BUSY.store(false, Release);
+                    message(2, b"last");
+                    drain(false);
+                    "[info] first\n[info] last\n"
                 }
-            },
-        )
+                _ => {
+                    drop(reader);
+                    signal(13, 0);
+                    epoll::set(1, 1 << 12);
+                    message(-1, b"closed");
+                    *__errno_location() = 33;
+                    drain(false);
+                    assert_eq!(*__errno_location(), 33);
+                    return;
+                }
+            };
+            drop(writer);
+            assert_eq!(dup2(1, 2), 2);
+            assert_eq!(std::io::read_to_string(reader).unwrap(), expected);
+        })
     }
 
     #[test]

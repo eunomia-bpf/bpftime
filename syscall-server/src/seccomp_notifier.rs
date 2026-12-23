@@ -4,7 +4,9 @@ use super::*;
 #[cfg(not(all(test, native_tests)))]
 use crate::context::hooks::dispatch as passthrough;
 use bpftime_vm::Insn;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
+#[cfg(test)]
+use core::sync::atomic::AtomicI32;
+use core::sync::atomic::Ordering::*;
 use rootless_map_files::Resolution;
 
 const TGKILL: i64 = if X86 { 234 } else { 131 };
@@ -34,8 +36,6 @@ struct Response {
     flags: u32,
 }
 const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24);
-static LISTENER: AtomicI32 = AtomicI32::new(-1);
-static DISPATCH: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(test, native_tests))]
 mod tests;
 #[cfg(all(test, native_tests))]
@@ -104,19 +104,20 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
     if let Some(rc) = redirected(nr, args) {
         return rc;
     }
-    // Never hold the dispatch lock across an epoll wait.
-    let call = || {
-        #[cfg(all(feature = "context", any(not(test), native_tests)))]
-        if nr == BPF {
-            return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into();
+    // Like the preload entry points, workers must enter the kernel unlocked.
+    #[cfg(all(feature = "context", any(not(test), native_tests)))]
+    match nr {
+        BPF => return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into(),
+        CLOSE => return context::fd::close_local(a as i32).into(),
+        DUP => return context::fd::dup_local(a as i32, None).into(),
+        33 if X86 && a as i32 != b as i32 => {
+            return context::fd::dup3_local(a as i32, b as i32, 0).into()
         }
-        passthrough(nr, args)
-    };
-    if nr == EPOLL_PWAIT || (X86 && nr == 232) {
-        call()
-    } else {
-        with_lock(&DISPATCH, call)
+        DUP3 => return context::fd::dup3_local(a as i32, b as i32, c as i32).into(),
+        FCNTL => return context::fd::dup_local(a as i32, Some((b as i32, c))).into(),
+        _ => {}
     }
+    passthrough(nr, args)
 }
 fn send(fd: i64, mut resp: Response) {
     loop {
@@ -191,14 +192,15 @@ macro_rules! filter {
 #[forbid(unsafe_code)]
 const FILTER: &[Insn] = filter! {
     BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
-    CLOSE;
+    CLOSE, DUP, DUP3;
+    #[cfg(target_arch = "x86_64")] eq(33, 0, 1), // dup2
+    #[cfg(target_arch = "x86_64")] NOTIFY,
     // ioctl: only the perf '$' family.
     eq(IOCTL, 0, 5), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, 0, 1), NOTIFY, ALLOW,
     // mmap: anonymous mappings and fd -1 stay native.
     eq(MMAP, 0, 6), load(40), Insn::classic(0x45, 3, 0, 0x20), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
     eq(MUNMAP, 0, 1), NOTIFY,
     eq(FCNTL, 0, 5), load(24), eq(0, 2, 0), eq(1030, 1, 0), ALLOW, NOTIFY,
-    eq(DUP3, 0, 1), NOTIFY,
     eq(EPOLL_CREATE1, 0, 1), NOTIFY,
     eq(EPOLL_CTL, 0, 1), NOTIFY,
     #[cfg(target_arch = "x86_64")] eq(232, 0, 1),
@@ -207,6 +209,9 @@ const FILTER: &[Insn] = filter! {
     // Only MEMLOCK compatibility requires notification.
     eq(PRLIMIT64, 0, 4), load(24), eq(8, 0, 1), NOTIFY, ALLOW,
     eq(SETRLIMIT, 0, 4), load(16), eq(8, 0, 1), NOTIFY, ALLOW,
+    // Only the tagged getpid probe returns zero (SECCOMP_RET_ERRNO | 0).
+    eq(GETPID, 0, 5), load(16), eq(FILTER_PROBE, 0, 3),
+    load(20), eq(FILTER_PROBE >> 32, 0, 1), Insn::classic(6, 0, 0, 0x50000),
 };
 #[repr(C)]
 struct Program {

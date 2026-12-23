@@ -12,7 +12,7 @@ unsafe extern "C" {
 pub(super) fn present(key: &CStr) -> bool {
     with_env(key, |s| s.is_some())
 }
-static OWNER: AtomicI32 = AtomicI32::new(-1);
+pub(super) static OWNER: AtomicI32 = AtomicI32::new(-1);
 struct Lifecycle(i32);
 impl Drop for Lifecycle {
     fn drop(&mut self) {
@@ -40,18 +40,14 @@ fn initialize() -> i32 {
         CStr::from_ptr(cfg.global_shm_name.as_ptr())
     };
     let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
-    if lock.0 < 0 {
-        return -5;
-    }
+    return_if!(lock.0 < 0, -5);
     let reset = match unsafe { open_server_shm(pid) } {
         Ok(reset) => reset,
         Err(rc) => return rc,
     };
     atexit(detach);
     #[cfg(feature = "cuda")]
-    if cuInit(0) != 0 {
-        return -5;
-    }
+    return_if!(cuInit(0) != 0, -5);
     if !reset {
         log_output::message(
             1,
@@ -122,10 +118,8 @@ pub(super) fn read_all(fd: &Fd, buf: &mut [u8]) -> Result<usize, i64> {
 
 #[forbid(unsafe_code)]
 fn number(bytes: &[u8]) -> Option<u32> {
-    let digits = bytes
-        .trim_ascii_start()
-        .split(|b| !b.is_ascii_digit())
-        .next()?;
+    let bytes = bytes.trim_ascii_start();
+    let digits = bytes.split(|b| !b.is_ascii_digit()).next()?;
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
 #[forbid(unsafe_code)]
@@ -137,6 +131,11 @@ pub(super) fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
     &buf[start..]
 }
+fn read_number(path: &CStr, prefix: &[u8]) -> Result<u32, i64> {
+    let mut buf = [0; 32];
+    sample(path, &mut buf)?;
+    buf.strip_prefix(prefix).and_then(number).ok_or(-5)
+}
 // Keep dispatch and synthetic files on the first successful sysfs value.
 pub(super) struct Pmu(&'static CStr, i32, AtomicI32);
 impl Pmu {
@@ -144,34 +143,20 @@ impl Pmu {
         Self(path, fallback, AtomicI32::new(-1))
     }
     fn prefix(&self) -> &'static [u8] {
-        if self.0.to_bytes().ends_with(b"/retprobe") {
-            b"config:"
-        } else {
-            b""
-        }
+        return_if!(self.0.to_bytes().ends_with(b"/retprobe"), b"config:");
+        b""
     }
     pub(super) fn read(&self) -> i32 {
         let Self(name, fallback, cached) = self;
         let current = cached.load(Relaxed);
-        if current >= 0 {
-            return current;
-        }
+        return_if!(current >= 0, current);
         #[cfg(all(test, not(native_tests)))]
         let name = &pmu_tests::fixture(name);
-        let mut buf = [0; 32];
         let value = match Stat::path(name, 0) {
             Err(_) => *fallback,
-            Ok(_) => match sample(name, &mut buf) {
-                Err(e) => return e as i32,
-                Ok(_) => buf
-                    .strip_prefix(self.prefix())
-                    .and_then(number)
-                    .map_or(-5, |v| v as i32),
-            },
+            Ok(_) => read_number(name, self.prefix()).map_or_else(|e| e as i32, |v| v as i32),
         };
-        if value < 0 {
-            return value;
-        }
+        return_if!(value < 0, value);
         let result = cached.compare_exchange(-1, value, Relaxed, Relaxed);
         result.err().unwrap_or(value)
     }
@@ -207,10 +192,7 @@ pub(super) fn tracepoint_id(id: u32) -> u32 {
             c"/sys/kernel/tracing/events/syscalls/sys_enter_bpf/id",
             c"/sys/kernel/debug/tracing/events/syscalls/sys_enter_bpf/id",
         ] {
-            let mut buf = [0; 32];
-            if sample(path, &mut buf).is_ok() && number(&buf) == Some(id) {
-                return BPF_ENTRY;
-            }
+            return_if!(read_number(path, b"") == Ok(id), BPF_ENTRY);
         }
     }
     id
@@ -232,13 +214,9 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
         let key = fields.next()?;
         if key == name || (name == b"umount" && key == b"umount2") {
             let nr = number(fields.next()?)?;
-            if nr >= (i32::MAX as u32 - BASE) / 2 - 1 {
-                return None;
-            }
+            return_if!(nr >= (i32::MAX as u32 - BASE) / 2 - 1, None);
             let id = syscall_entry(nr) + exit;
-            if key == name {
-                return Some(id);
-            }
+            return_if!(key == name, Some(id));
             umount = Some(id);
         }
     }
@@ -251,10 +229,7 @@ pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     }
     if let Some(relative) = trace(p) {
         let event = relative.strip_prefix(b"events/")?.strip_suffix(b"/id")?;
-        let mut buf = [0; 32];
-        if sample(path, &mut buf).is_ok() && number(&buf).is_some_and(|n| n != 0) {
-            return None;
-        }
+        return_if!(read_number(path, b"").is_ok_and(|n| n != 0), None);
         let id = syscall_id(event).unwrap_or_else(|| {
             let h = TRACE
                 .iter()
@@ -289,13 +264,9 @@ pub(super) fn redirect_at(
     let mut link = [0; 64];
     join(&mut link, &[b"/proc/self/fd/", decimal(fd, &mut [0; 10])])?;
     let mut out = [0; 4096];
-    let link = cstr(&link)?;
-    let n = io(Io::Link(link, &mut out));
-    let n = usize::try_from(n).ok()?;
+    let n = usize::try_from(io(Io::Link(cstr(&link)?, &mut out))).ok()?;
     let dir = CStr::from_bytes_with_nul(out.get(..=n)?).ok()?;
-    if n == 0 || Stat::path(dir, 0).ok()?.kind() != 0o040000 {
-        return None;
-    }
+    return_if!(n == 0 || Stat::path(dir, 0).ok()?.kind() != 0o040000, None);
     let sep: &[u8] = if out[n - 1] == b'/' { b"" } else { b"/" };
     join(&mut out[n..], &[sep, name])?;
     redirect(cstr(&out)?, writable, result)
@@ -331,10 +302,10 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         let Some((field, tail)) = line.split_at_mut_checked(16) else {
             continue;
         };
-        let Some(name) = tail
-            .strip_prefix(b" ")
-            .and_then(|s| s.splitn(2, |&b| b == b' ').nth(1))
-        else {
+        let Some(tail) = tail.strip_prefix(b" ") else {
+            continue;
+        };
+        let Some(name) = tail.splitn(2, |&b| b == b' ').nth(1) else {
             continue;
         };
         let mut addr = match name.split(|&b| matches!(b, b' ' | b'\t')).next() {
@@ -342,11 +313,9 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
             Some(b"tls_set") => TLS,
             _ => {
                 let value = *next;
-                loop {
+                *next = next.wrapping_add(256);
+                while matches!(*next, FS | TLS) {
                     *next = next.wrapping_add(256);
-                    if !matches!(*next, FS | TLS) {
-                        break;
-                    }
                 }
                 value
             }
@@ -382,9 +351,8 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     let mut any = false;
     while left < buf.len() {
         let Some(n) = read(&src, buf.get_mut(left..)?) else {
-            if io(Io::Truncate(dst.0)) != 0 || io(Io::Rewind(dst.0)) != 0 {
-                return None;
-            }
+            return_if!(io(Io::Truncate(dst.0)) != 0, None);
+            return_if!(io(Io::Rewind(dst.0)) != 0, None);
             return write(dst, FALLBACK);
         };
         let data = buf.get_mut(..left + n)?;
@@ -436,9 +404,7 @@ fn directory<T>(f: impl FnOnce(&mut Directory, i32) -> T) -> T {
 #[forbid(unsafe_code)]
 extern "C" fn cleanup() {
     directory(|dir, pid| {
-        if dir.pid != pid {
-            return;
-        }
+        return_if!(dir.pid != pid);
         let Some(path) = cstr(&dir.path) else { return };
         if let Ok(fd) = open_cstr(path, DIRECTORY | NOFOLLOW, 0) {
             let mut buf = [0u8; 4096];
@@ -470,21 +436,17 @@ extern "C" fn cleanup() {
 #[forbid(unsafe_code)]
 impl Directory {
     fn create(&mut self, pid: i32) -> Option<()> {
-        let mut digits = [0; 10];
-        let id = decimal(pid as u32, &mut digits);
         let n = env(c"TMPDIR", |tmp| {
             let root = tmp.unwrap_or(b"/tmp");
+            let mut digits = [0; 10];
+            let id = decimal(pid as u32, &mut digits);
             join(&mut self.path, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
         })?;
         let mut rand = 0u32;
-        if io(Io::Random(&mut rand)) != 4 {
-            return None;
-        }
+        return_if!(io(Io::Random(&mut rand)) != 4, None);
         self.len = append(&mut self.path, n, decimal(rand, &mut [0; 10]))?;
         let path = cstr(&self.path)?;
-        if io(Io::Mkdir(path, 0o700)) != 0 {
-            return None;
-        }
+        return_if!(io(Io::Mkdir(path, 0o700)) != 0, None);
         if self.pid == 0 {
             atexit(cleanup);
         }
@@ -506,28 +468,23 @@ fn kallsyms(path: &[u8]) -> bool {
 #[forbid(unsafe_code)]
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
-    if writable && event_list(p) {
-        return None;
-    }
+    return_if!(writable && event_list(p), None);
     let kall = kallsyms(p);
+    let mut override_path = |key| env(key, |v| v.map(|s| append(out, 0, s)));
     let mut data = [0; 32];
     let bytes = if kall {
-        if let Some(result) = env(c"BPFTIME_KALLSYMS_PATH", |v| v.map(|s| append(out, 0, s))) {
+        if let Some(result) = override_path(c"BPFTIME_KALLSYMS_PATH") {
             return result.map(|_| ());
         }
         let mut buf = [0; 1024];
         let n = sample(path, &mut buf).ok()?;
-        if n == 0 || !hidden(buf.get(..n)?) {
-            return None;
-        }
+        return_if!(n == 0 || !hidden(buf.get(..n)?), None);
         &[][..]
     } else if p == b"/sys/kernel/btf/vmlinux" {
-        if let Some(result) = env(c"BPFTIME_BTF_PATH", |v| v.map(|s| append(out, 0, s))) {
+        if let Some(result) = override_path(c"BPFTIME_BTF_PATH") {
             return result.map(|_| ());
         }
-        if with_kernel() {
-            return None;
-        }
+        return_if!(with_kernel(), None);
         btf::VMLINUX
     } else {
         let n = content(path, &mut data)?;
@@ -546,9 +503,8 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         // Only a completed, read-only file is reusable. The directory itself
         // is the cache index, so there is no second table to invalidate.
         let name = cstr(out)?;
-        if Stat::path(name, 0x100).is_ok_and(|st| st.kind() == 0o100000) {
-            return Some(());
-        }
+        let cached = Stat::path(name, 0x100).is_ok_and(|st| st.kind() == 0o100000);
+        return_if!(cached, Some(()));
         let fd = sys::open_cstr(name, 1 | 0o100 | 0o200, 0o600).ok()?;
         let ok = if kall {
             symbols(path, &fd)
@@ -581,11 +537,7 @@ mod pmu_tests {
             let Pmu(path, _, cached) = pmu;
             let file = fixture(path);
             let file = std::ffi::OsStr::from_bytes(file.to_bytes());
-            let prefix = if path.to_bytes().ends_with(b"/type") {
-                ""
-            } else {
-                "config:"
-            };
+            let prefix = if fallback == 0 { "config:" } else { "" };
             let check = |value| {
                 let mut out = [0xff; 4096];
                 content(path, &mut out).unwrap();

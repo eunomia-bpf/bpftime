@@ -48,21 +48,19 @@ _start(void)
 
 	static const char needle[] = "Seccomp";
 	int found = 0;
-	for (int i = 0; i + (int)sizeof(needle) - 1 <= n; i++) {
-		if (i != 0 && buf[i - 1] != '\n')
-			continue;
-		int j = 0;
-		while (needle[j] != '\0' && buf[i + j] == needle[j])
-			j++;
-		if (needle[j] != '\0')
-			continue;
-		int end = i;
+	for (long start = 0, end; start < n; start = end + 1) {
+		end = start;
 		while (end < n && buf[end] != '\n')
 			end++;
-		buf[end] = '\n';
-		kernel_call(SYS_write, STDOUT_FILENO, (long)&buf[i], end - i + 1,
-			    0, 0, 0);
-		found = 1;
+		long j = 0;
+		while (start + j < end && needle[j] && buf[start + j] == needle[j])
+			j++;
+		if (!needle[j]) {
+			buf[end] = '\n';
+			kernel_call(SYS_write, STDOUT_FILENO, (long)&buf[start],
+				    end - start + 1, 0, 0, 0);
+			found = 1;
+		}
 	}
 	raw_exit(found ? 0 : 5);
 }
@@ -74,15 +72,25 @@ _start(void)
 #include <stdlib.h>
 #include <stdint.h>
 #include <pthread.h>
-#include <linux/bpf.h>
-#include <string.h>
+#include "preload_test.h"
+#include "map_test.h"
+
+static pthread_barrier_t ready;
+static int map_fd, alias;
+static int (*server_dup)(int);
+
+static void *early_dup(void *unused)
+{
+	(void)unused;
+	pthread_barrier_wait(&ready);
+	alias = server_dup(map_fd);
+	return NULL;
+}
 
 static void *create_map(void *unused)
 {
-	union bpf_attr attr = { .map_type = BPF_MAP_TYPE_ARRAY,
-			       .key_size = 4, .value_size = 8,
-			       .max_entries = 1 };
-	int fd = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+	(void)unused;
+	int fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
 	if (fd < 0)
 		return (void *)(intptr_t)1;
 	close(fd);
@@ -99,21 +107,37 @@ main(int argc, char **argv)
 		if (!server)
 			_exit(6);
 		void (*entry)(const char *, int *) =
-			(void (*)(const char *, int *))dlsym(
-				server, "bpftime_syscall_server_main");
+			dlsym(server, "bpftime_syscall_server_main");
 		if (!entry)
 			_exit(7);
-		if (enable)
+		pthread_t early;
+		if (enable) {
+			server_dup = dlsym(server, "dup");
+			if (!server_dup || pthread_barrier_init(&ready, NULL, 2) ||
+			    pthread_create(&early, NULL, early_dup, NULL))
+				_exit(11);
 			setenv("BPFTIME_GO_SECCOMP", "1", 1);
+		}
 		int resident = 0;
 		entry("", &resident);
 		if (resident != 1)
 			_exit(8);
 		if (enable) {
-			if (create_map(NULL))
-				_exit(9);
 			pthread_t thread;
 			void *result = NULL;
+			/* The early thread has no filter. Both copies must be usable
+			 * through the notification worker after the original closes. */
+			map_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
+			pthread_barrier_wait(&ready);
+			int copy = server_dup(map_fd);
+			if (pthread_join(early, NULL) || close(map_fd))
+				_exit(9);
+			uint32_t key = 0;
+			uint64_t value = 42, seen = 0;
+			if (map_update(alias, &key, &value, BPF_ANY) ||
+			    map_lookup(copy, &key, &seen) || seen != value ||
+			    close(alias) || close(copy))
+				_exit(12);
 			if (pthread_create(&thread, NULL, create_map, NULL) ||
 			    pthread_join(thread, &result) || result)
 				_exit(10);
@@ -132,20 +156,11 @@ main(int argc, char **argv)
 			found = 1;
 		}
 	}
-	if (found) {
-		/* Flush, then leave via _exit instead of returning from
-		 * main: the preload starts detached seccomp worker
-		 * threads that are never joined, and a normal glibc
-		 * exit runs global/atexit teardown while those workers
-		 * still touch the shared syscall context, a pre-existing
-		 * startup-independent shutdown race. The runtimes this
-		 * fix targets (e.g. Go) terminate with a raw exit_group
-		 * and never run that glibc teardown either. This test
-		 * covers constructor/interposer arming, not shutdown. */
+	/* Like Go, skip glibc teardown while detached seccomp workers
+	 * still use the context. This tests startup only. */
+	if (found)
 		fflush(stdout);
-		_exit(0);
-	}
-	_exit(5);
+	_exit(found ? 0 : 5);
 }
 
 #endif
