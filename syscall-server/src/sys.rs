@@ -8,43 +8,38 @@ pub(super) use crate::context::tests::probe_syscall as raw;
 use bpftime_perf_event as _;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
+pub(super) const DARWIN: bool = cfg!(target_os = "macos");
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
-    fn __ulock_wake(op: u32, addr: *mut u32, value: u64) -> i32;
-}
-
-// The kernel checks the expected word before sleeping. Callers recheck
-// their predicate after every return, including EINTR, EAGAIN and spurious wakes.
+// Recheck the predicate even after EINTR, EAGAIN or a spurious wake.
 #[cfg(any(test, feature = "context"))]
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
-    signal_word(word, expected, false)
-}
-#[cfg(any(test, feature = "context"))]
-pub(super) fn wake_word(word: *mut u32, count: i32) {
-    signal_word(word, count as u32, true)
-}
-#[cfg(any(test, feature = "context"))]
-fn signal_word(word: *mut u32, value: u32, wake: bool) {
     #[cfg(target_os = "linux")]
     unsafe {
-        // FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE
-        let op = if wake { 129 } else { 128 };
-        raw(FUTEX, word as i64, op, value.into(), 0, 0, 0);
+        raw(FUTEX, word as i64, 128, expected.into(), 0, 0, 0);
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        const UL_COMPARE_AND_WAIT: u32 = 1 | 0x01000000; // ULF_NO_ERRNO
-        if wake {
-            let flags = if value == 1 { 0 } else { 0x100 }; // ULF_WAKE_ALL
-            __ulock_wake(UL_COMPARE_AND_WAIT | flags, word, 0);
-        } else {
-            __ulock_wait(UL_COMPARE_AND_WAIT, word, value.into(), 0);
+        extern "C" {
+            fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
         }
+        __ulock_wait(0x01000001, word, expected.into(), 0);
     }
 }
-
+#[cfg(any(test, feature = "context"))]
+pub(super) fn wake_word(word: *mut u32, count: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        raw(FUTEX, word as i64, 129, count.into(), 0, 0, 0);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn __ulock_wake(op: u32, addr: *mut u32, value: u64) -> i32;
+        }
+        let flags = if count == 1 { 0 } else { 0x100 };
+        __ulock_wake(0x01000001 | flags, word, 0);
+    }
+}
 // Only the winner runs setup. A failed attempt allows a later call to retry,
 // but callers already waiting for it must observe the published result.
 #[cfg(any(test, all(feature = "context", target_os = "linux")))]
@@ -56,15 +51,13 @@ pub(super) fn init_once(
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     let mut current = state.load(Acquire);
     if current == 0 {
-        match state.compare_exchange(0, 1, AcqRel, Acquire) {
-            Ok(_) => {
-                let ready = setup();
-                state.store(if ready { 2 } else { 0 }, Release);
-                wake_word(state.as_ptr().cast(), i32::MAX);
-                return ready;
-            }
-            Err(observed) => current = observed,
-        }
+        let Err(observed) = state.compare_exchange(0, 1, AcqRel, Acquire) else {
+            let ready = setup();
+            state.store(if ready { 2 } else { 0 }, Release);
+            wake_word(state.as_ptr().cast(), i32::MAX);
+            return ready;
+        };
+        current = observed;
     }
     // A recursive call from setup cannot wait on itself.
     bpftime_runtime::return_if!(current == 1 && recursive(), false);
@@ -119,19 +112,14 @@ pub(super) static LISTENER: core::sync::atomic::AtomicI32 = core::sync::atomic::
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-    const UNLOCKED: u32 = 0;
-    const LOCKED: u32 = 1;
-    const CONTENDED: u32 = 2;
-    if word
-        .compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed)
-        .is_err()
-    {
-        while word.swap(CONTENDED, Acquire) != UNLOCKED {
-            wait_word(word.as_ptr(), CONTENDED);
+    // 0 free, 1 held, 2 contended.
+    if word.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+        while word.swap(2, Acquire) != 0 {
+            wait_word(word.as_ptr(), 2);
         }
     }
     let result = f();
-    if word.swap(UNLOCKED, Release) == CONTENDED {
+    if word.swap(0, Release) == 2 {
         wake_word(word.as_ptr(), 1);
     }
     result
@@ -163,22 +151,17 @@ pub(super) const NOFOLLOW: i64 = if ARM64 { 0o100000 } else { 0o400000 };
 pub(super) struct Stat(pub(super) [u64; 18]);
 impl Stat {
     pub fn kind(&self) -> u32 {
-        let mode = if cfg!(target_os = "macos") {
-            self.0[0] >> 32
-        } else {
-            self.0[if X86 { 3 } else { 2 }]
-        };
+        #[cfg(target_os = "macos")]
+        let mode = self.0[0] >> 32;
+        #[cfg(not(target_os = "macos"))]
+        let mode = self.0[if X86 { 3 } else { 2 }];
         mode as u32 & 0o170000
     }
     pub fn size(&self) -> usize {
-        self.0[if cfg!(target_os = "macos") { 12 } else { 6 }] as usize
+        self.0[if DARWIN { 12 } else { 6 }] as usize
     }
     pub fn same(&self, other: &Self) -> bool {
-        let mask = if cfg!(target_os = "macos") {
-            u32::MAX as u64
-        } else {
-            u64::MAX
-        };
+        let mask = if DARWIN { 0xffffffff } else { u64::MAX };
         self.0[0] & mask == other.0[0] & mask && self.0[1] == other.0[1]
     }
     pub fn fd(fd: i64) -> Option<Self> {
@@ -238,10 +221,14 @@ impl Fd {
     }
     #[cfg(any(test, feature = "context"))]
     pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
-        loop {
-            let n = io(Io::Read(self.0, buf));
-            bpftime_runtime::return_if!(n != -4, usize::try_from(n).ok());
-        }
+        usize::try_from(retry(|| io(Io::Read(self.0, buf)))).ok()
+    }
+}
+#[cfg(any(test, feature = "context"))]
+pub(super) fn retry(mut op: impl FnMut() -> i64) -> i64 {
+    loop {
+        let n = op();
+        bpftime_runtime::return_if!(n != -4, n);
     }
 }
 impl Drop for Fd {

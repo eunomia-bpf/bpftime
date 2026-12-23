@@ -39,5 +39,5 @@ mod seccomp_notifier;
 mod utils;
 
 include!("standalone.rs");
-use core::ffi::c_char;
-type Name = *const c_char;
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
+use bpftime_attach_common::Str as Name;

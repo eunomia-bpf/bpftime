@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use bpftime_attach_common::number as parse_number;
 use core::fmt::NumBuffer;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
@@ -25,10 +26,10 @@ extern "C" fn detach() {
     }
 }
 fn initialize() -> i32 {
-    let _guard = context::Starting::enter();
+    let _guard = context::starting_guard();
     let pid = getpid();
-    log_output::message(2, b"Starting syscall server..");
-    log_output::message(2, b"Initialize syscall server");
+    message(2, b"Starting syscall server..");
+    message(2, b"Initialize syscall server");
     OWNER.store(pid, Release);
     // Startup owns the bootstrap configuration until the session is published.
     let name = unsafe {
@@ -43,7 +44,7 @@ fn initialize() -> i32 {
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, -5);
     if !reset {
-        log_output::message(
+        message(
             1,
             b"start_up: attaching to active syscall-server session; preserving live handlers",
         );
@@ -56,8 +57,8 @@ fn initialize() -> i32 {
         context::configure();
     }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
-    log_output::message(1, b"Set environment variable BPFTIME_USED");
-    log_output::message(2, b"bpftime-syscall-server started");
+    message(1, b"Set environment variable BPFTIME_USED");
+    message(2, b"bpftime-syscall-server started");
     0
 }
 
@@ -100,7 +101,7 @@ fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
 fn number(bytes: &[u8]) -> Option<u32> {
     let bytes = bytes.trim_ascii_start();
     let digits = bytes.split(|b| !b.is_ascii_digit()).next()?;
-    core::str::from_utf8(digits).ok()?.parse().ok()
+    parse_number(digits, 10)?.try_into().ok()
 }
 pub(super) fn decimal(n: u32, digits: &mut NumBuffer<u32>) -> &[u8] {
     n.format_into(digits).as_bytes()
@@ -159,13 +160,12 @@ pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
     // hosts with and without a readable tracing filesystem.
-    if id > 0 && id < BASE {
-        for path in [
-            c"/sys/kernel/tracing/events/syscalls/sys_enter_bpf/id",
-            c"/sys/kernel/debug/tracing/events/syscalls/sys_enter_bpf/id",
-        ] {
-            return_if!(read_number(path, b"") == Ok(id), BPF_ENTRY);
-        }
+    return_if!(!(1..BASE).contains(&id), id);
+    for path in [
+        c"/sys/kernel/tracing/events/syscalls/sys_enter_bpf/id",
+        c"/sys/kernel/debug/tracing/events/syscalls/sys_enter_bpf/id",
+    ] {
+        return_if!(read_number(path, b"") == Ok(id), BPF_ENTRY);
     }
     id
 }
@@ -254,9 +254,8 @@ ffffffff82000000 T _etext
 ";
 fn hidden(data: &[u8]) -> bool {
     data.split(|&b| b == b'\n').all(|line| {
-        line.iter()
-            .position(|&b| b == b' ')
-            .is_none_or(|i| line.iter().take(i).all(|&b| b == b'0'))
+        let space = line.iter().position(|&b| b == b' ');
+        space.is_none_or(|i| line[..i].iter().all(|&b| b == b'0'))
     })
 }
 fn rewrite(data: &mut [u8], next: &mut u64) {
@@ -266,9 +265,8 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         let Some((field, [b' ', tail @ ..])) = line.split_at_mut_checked(16) else {
             continue;
         };
-        let Some(name) = tail.splitn(2, |&b| b == b' ').nth(1) else {
-            continue;
-        };
+        let mut fields = tail.splitn(2, |&b| b == b' ');
+        let Some(name) = fields.nth(1) else { continue };
         let mut addr = match name.split(|&b| matches!(b, b' ' | b'\t')).next() {
             Some(b"x86_fsbase_write_task") => FS,
             Some(b"tls_set") => TLS,
@@ -289,11 +287,9 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
 }
 fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
-        match io(Io::Write(fd.0, bytes)) {
-            -4 => continue,
-            ..=0 => return None,
-            n => bytes = bytes.get(n as usize..)?,
-        }
+        let n = retry(|| io(Io::Write(fd.0, bytes)));
+        return_if!(n <= 0, None);
+        bytes = bytes.get(n as usize..)?;
     }
     Some(())
 }
@@ -306,43 +302,34 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
     };
     let mut next = 0xffffffff81010000;
     let mut buf = [0; 8192];
-    let mut left = 0;
-    let mut any = false;
+    let (mut left, mut any) = (0, false);
     while left < buf.len() {
-        let Some(n) = src.read(buf.get_mut(left..)?) else {
+        let Some(n) = src.read(&mut buf[left..]) else {
             return_if!(io(Io::Truncate(dst.0)) != 0, None);
             return_if!(io(Io::Rewind(dst.0)) != 0, None);
             return write(dst, FALLBACK);
         };
         let data = buf.get_mut(..left + n)?;
         let end = if n == 0 {
-            data.len()
+            left
         } else {
             data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
         };
-        let lines = data.get_mut(..end)?;
+        let (lines, tail) = data.split_at_mut_checked(end)?;
         rewrite(lines, &mut next);
         write(dst, lines)?;
-        any |= end > 0;
+        any |= end != 0;
         return_if!(n == 0, if any { Some(()) } else { write(dst, FALLBACK) });
-        left = data.len().checked_sub(end)?;
+        left = tail.len();
         data.copy_within(end.., 0);
     }
     None
 }
 
-struct Directory {
-    path: Path,
-    len: usize,
-    pid: i32,
-}
-static mut DIR: Directory = Directory {
-    path: [0; 4096],
-    len: 0,
-    pid: 0,
-};
+// Only the owner of LOCK accesses the path and its creator PID.
+static mut DIR: (Path, i32) = ([0; 4096], 0);
 static LOCK: AtomicI32 = AtomicI32::new(0);
-fn directory<T>(f: impl FnOnce(&mut Directory, i32) -> T) -> T {
+fn directory<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
     let pid = getpid();
     // A negative owner PID records contention without losing fork recovery.
     if LOCK.compare_exchange(0, pid, Acquire, Relaxed).is_err() {
@@ -350,23 +337,22 @@ fn directory<T>(f: impl FnOnce(&mut Directory, i32) -> T) -> T {
             wait_word(LOCK.as_ptr().cast(), (-pid) as u32);
         }
     }
-    // Only the owner accesses DIR. A forked child owns its private copy.
     let dir = &raw mut DIR;
-    let result = f(unsafe { &mut *dir }, pid);
+    let (path, owner) = unsafe { &mut *dir };
+    let result = f(path, owner, pid);
     if LOCK.swap(0, Release) == -pid {
         wake_word(LOCK.as_ptr().cast(), 1);
     }
     result
 }
 extern "C" fn cleanup() {
-    directory(|dir, pid| {
-        return_if!(dir.pid != pid);
-        let Some(path) = cstr(&dir.path) else { return };
+    directory(|path, owner, pid| {
+        return_if!(*owner != pid);
+        let Some(path) = cstr(path) else { return };
         if let Ok(fd) = open_cstr(path, DIRECTORY | NOFOLLOW, 0) {
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = io(Io::Entries(fd.0, &mut buf));
-                let Some(mut data) = buf.get(..n as usize).filter(|s| !s.is_empty()) else {
+            let mut buf = [0; 4096];
+            while let n @ 1.. = io(Io::Entries(fd.0, &mut buf)) {
+                let Some(mut data) = buf.get(..n as usize) else {
                     break;
                 };
                 // linux_dirent64: reclen at 16, d_name at 19.
@@ -386,28 +372,8 @@ extern "C" fn cleanup() {
             }
         }
         io(Io::Unlink(AT_FDCWD, path, 0x200));
-        dir.pid = 0;
+        *owner = 0;
     })
-}
-impl Directory {
-    fn create(&mut self, pid: i32) -> Option<()> {
-        let n = env(c"TMPDIR", |tmp| {
-            let root = tmp.unwrap_or(b"/tmp");
-            let mut digits = NumBuffer::new();
-            let id = decimal(pid as u32, &mut digits);
-            join(&mut self.path, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
-        })?;
-        let mut rand = 0u32;
-        return_if!(io(Io::Random(&mut rand)) != 4, None);
-        self.len = append(&mut self.path, n, decimal(rand, &mut NumBuffer::new()))?;
-        let path = cstr(&self.path)?;
-        return_if!(io(Io::Mkdir(path, 0o700)) != 0, None);
-        if self.pid == 0 {
-            atexit(cleanup);
-        }
-        self.pid = pid;
-        Some(())
-    }
 }
 
 pub(super) fn with_kernel() -> bool {
@@ -424,11 +390,11 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
     let p = path.to_bytes();
     return_if!(writable && event_list(p), None);
     let kall = kallsyms(p);
-    let mut override_path = |key| env(key, |v| v.map(|s| append(out, 0, s)));
+    let mut override_path = |key| env(key, |v| v.map(|s| append(out, 0, s).map(drop)));
     let mut data = [0; 32];
     let bytes = if kall {
         if let Some(result) = override_path(c"BPFTIME_KALLSYMS_PATH") {
-            return result.map(|_| ());
+            return result;
         }
         let mut buf = [0; 1024];
         let n = sample(path, &mut buf).ok()?;
@@ -436,7 +402,7 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         &[][..]
     } else if p == b"/sys/kernel/btf/vmlinux" {
         if let Some(result) = override_path(c"BPFTIME_BTF_PATH") {
-            return result.map(|_| ());
+            return result;
         }
         return_if!(with_kernel(), None);
         btf::VMLINUX
@@ -444,12 +410,26 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         let n = content(path, &mut data)?;
         data.get(..n)?
     };
-    directory(|dir, pid| {
-        if dir.pid != pid {
-            dir.create(pid)?
+    directory(|dir, owner, pid| {
+        if *owner != pid {
+            let n = env(c"TMPDIR", |tmp| {
+                let mut digits = NumBuffer::new();
+                let id = decimal(pid as u32, &mut digits);
+                let root = tmp.unwrap_or(b"/tmp");
+                join(dir, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
+            })?;
+            let mut rand = 0;
+            return_if!(io(Io::Random(&mut rand)) != 4, None);
+            append(dir, n, decimal(rand, &mut NumBuffer::new()))?;
+            return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
+            if *owner == 0 {
+                atexit(cleanup);
+            }
+            *owner = pid;
         }
-        let end = join(out, &[dir.path.get(..dir.len)?, b"/", p])?;
-        for b in out.get_mut(dir.len + 1..end)? {
+        let base = cstr(dir)?.to_bytes();
+        let end = join(out, &[base, b"/", p])?;
+        for b in &mut out[base.len() + 1..end] {
             if *b == b'/' {
                 *b = b'_'
             }

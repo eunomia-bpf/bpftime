@@ -130,14 +130,13 @@ impl Output {
     fn emit(&mut self, console: i64, level: i32, data: &[u8]) -> bool {
         const LEVELS: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
         let mut line = [0; 1040];
-        let bytes = if level < 0 {
-            data
-        } else {
+        let mut bytes = data;
+        if level >= 0 {
             let label = some_or_return!(LEVELS.get(level as usize), true);
             let parts = [b"[".as_slice(), label.as_bytes(), b"] ", data, b"\n"];
             let n = some_or_return!(join(&mut line, &parts), false);
-            &line[..n]
-        };
+            bytes = &line[..n];
+        }
         let n = bytes.len();
         if self.file.is_some() && n > self.remaining && (!self.rotate() || n > self.remaining) {
             ENABLED.store(false, Release);
@@ -160,15 +159,9 @@ impl Output {
     }
 
     fn flush(&mut self, count: usize) {
-        let private = match self.kind {
-            PIPE | TTY | REG => {
-                let Some(fd) = self.private_fd() else {
-                    return;
-                };
-                Some(fd)
-            }
-            _ => None,
-        };
+        let need = matches!(self.kind, PIPE | TTY | REG);
+        let private = need.then(|| self.private_fd()).flatten();
+        return_if!(need && private.is_none());
         let fd = private.as_ref().map_or(2, |f| f.0);
         for i in 0..count {
             let Some(&r) = self.batch.get(i) else { break };
@@ -242,11 +235,8 @@ pub fn bpftime_setup_cli_logging() -> i32 {
 pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         ENABLED.store(false, Release);
-        out.file = None;
-        out.staged = 0;
-        out.kind = 0;
-        out.standalone = standalone;
-        out.minimum = minimum;
+        (out.file, out.staged, out.kind) = (None, 0, 0);
+        (out.standalone, out.minimum) = (standalone, minimum);
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
         if enabled && standalone {
