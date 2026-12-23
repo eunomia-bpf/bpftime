@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct Insn {
-    code: u8,
-    regs: u8,
-    off: i16,
-    pub(crate) imm: i32,
-}
-impl Insn {
-    fn src(&self) -> u8 {
-        let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
-        (self.regs >> shift) & 15
-    }
-}
+pub(crate) use bpftime_vm::Insn;
 
 // LDDW pseudo map fd (1) and map value (2) both retain the map.
 // Its second word is payload even when it resembles an instruction.
