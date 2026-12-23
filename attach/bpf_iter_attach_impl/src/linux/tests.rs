@@ -9,6 +9,7 @@ use std::{
     io::{self, Read},
     os::fd::{AsRawFd, FromRawFd},
     process::Command,
+    sync::{atomic::AtomicBool, Barrier},
     vec,
     vec::Vec,
 };
@@ -162,6 +163,147 @@ fn plain_dup_survives_continuous_replacement() {
     );
     assert!(fd >= 0);
     assert_eq!(unsafe { File::from_raw_fd(fd) }.read(&mut [1]).unwrap(), 1);
+}
+
+fn publish_program(prog: i32) {
+    let code = [ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)].map(u64::to_ne_bytes);
+    let p = unsafe { iter_prepare(prog, c"race", code.as_flattened()) }.unwrap();
+    Lease::new(p).unwrap().publish(prog, PROGRAM);
+}
+
+fn two_links() -> [File; 2] {
+    let program = File::open("/dev/null").unwrap();
+    let prog = program.as_raw_fd();
+    publish_program(prog);
+    let links = [1, 2].map(|pid| {
+        let fd = unsafe { linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0) } as i32;
+        assert!(fd >= 0);
+        assert_eq!(super::link(fd, prog, [0, pid].as_ptr() as u64, 8), fd);
+        unsafe { File::from_raw_fd(fd) }
+    });
+    close(prog);
+    links
+}
+
+fn install(from: i32, to: i32) {
+    let same = || {
+        let inode = |fd| linux::stat(fd, c"").map(|st| st[1]);
+        Some(inode(from)? == inode(to)?)
+    };
+    assert_eq!(replace(from, to, || unsafe { dup2(from, to) }, same), to);
+}
+
+#[test]
+fn replacement_preserves_a_program_only_if_it_wins() {
+    for (change_source, matched, expected) in [
+        (false, Some(false), Some(PROGRAM)),
+        (false, None, Some(PROGRAM)),
+        (true, None, Some(PROGRAM)),
+        (false, Some(true), Some(1)),
+        (true, Some(true), None),
+    ] {
+        let links = two_links();
+        let [src, dst] = links.each_ref().map(AsRawFd::as_raw_fd);
+        let plain = File::open("/dev/null").unwrap();
+        let fd = plain.as_raw_fd();
+        let copy = || {
+            // A match means dup2 ran after the program was installed.
+            let copy = || unsafe { dup2(src, dst) };
+            let early = (matched != Some(true)).then(copy);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    close(dst);
+                    assert_eq!(unsafe { dup2(fd, dst) }, dst);
+                    publish_program(dst);
+                    if change_source {
+                        install(fd, src);
+                    }
+                });
+            });
+            early.unwrap_or_else(copy)
+        };
+        assert_eq!(replace(src, dst, copy, || matched), dst);
+        assert_eq!(Lease::get(dst).map(|(_, target)| target), expected);
+        install(fd, dst);
+        assert!(Lease::get(dst).is_none());
+        close(src);
+    }
+}
+
+#[test]
+fn copied_link_survives_the_last_registered_close() {
+    let [first, second] = two_links();
+    let source = File::open("/dev/null").unwrap();
+    let dest = File::open("/dev/null").unwrap();
+    let (src, dst) = (source.as_raw_fd(), dest.as_raw_fd());
+    let first = first.as_raw_fd();
+    install(first, src);
+    let copy = || {
+        // The outer replacement pinned the first link. Only src owns the
+        // second when the kernel copies it, and even src drops it before fstat.
+        install(second.as_raw_fd(), src);
+        close(second.as_raw_fd());
+        drop(second);
+        let rc = unsafe { dup2(src, dst) };
+        install(first, src);
+        rc
+    };
+    assert_eq!(replace(src, dst, copy, || unreachable!()), dst);
+    let (link, target) = Lease::get(dst).unwrap();
+    assert_eq!(target, 2);
+    assert_eq!(link.refs(), 2); // Only dst and this lookup own the revived link.
+    drop(link);
+    close(dst);
+    assert!(Lease::get(dst).is_none());
+    drop(dest);
+    [first, src].into_iter().for_each(close);
+}
+
+#[test]
+fn replacement_preserves_the_copied_link() {
+    use std::os::unix::fs::MetadataExt;
+    let links = two_links();
+    let [first, second] = links.each_ref().map(AsRawFd::as_raw_fd);
+    let inodes = links.each_ref().map(|f| f.metadata().unwrap().ino());
+    let source = File::open("/dev/null").unwrap();
+    let src = source.as_raw_fd();
+    const WORKERS: usize = 4;
+    let start = Barrier::new(WORKERS + 1);
+    let finished = AtomicBool::new(false);
+    install(first, src);
+    let drops = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            while !finished.load(Acquire) {
+                install(second, src);
+                install(first, src);
+            }
+        });
+        let workers = [(); WORKERS].map(|_| {
+            scope.spawn(|| {
+                let dest = File::open("/dev/null").unwrap();
+                let dst = dest.as_raw_fd();
+                let mut drops = 0;
+                start.wait();
+                for _ in 0..10_000 {
+                    install(src, dst);
+                    let inode = dest.metadata().unwrap().ino();
+                    if let Some((_, target)) = Lease::get(dst) {
+                        assert_eq!(inode, inodes[target as usize - 1]);
+                    } else {
+                        drops += 1;
+                    }
+                }
+                close(dst);
+                drops
+            })
+        });
+        let results = workers.map(|w| w.join());
+        finished.store(true, Release);
+        results.into_iter().map(Result::unwrap).sum::<usize>()
+    });
+    [first, second, src].into_iter().for_each(close);
+    assert_eq!(drops, 0);
 }
 
 #[test]
@@ -350,7 +492,7 @@ fn sweep() {
             assert_eq!(dup2(to, to), to);
         }
         // Replace the source while copying it. Each copy must agree with
-        // its kernel backing: /dev/null for a link, /dev/zero otherwise.
+        // its kernel backing: an empty memfd for a link, /dev/zero otherwise.
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..512 {
