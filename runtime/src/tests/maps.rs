@@ -715,6 +715,61 @@ fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
     }
 }}
 
+#[test]
+fn concurrent_segment_allocations_reclaim_full_capacity() {
+    in_segment(&[("BPFTIME_ASYNC_EXEC", "")], || {
+        // Probe the first available payload after any async ring reserved at startup.
+        let (base, len) = segment::state_mapping().unwrap();
+        let first = segment::allocate(8, 8).unwrap();
+        let start = first.addr() - base.addr();
+        let capacity = len - start;
+        let large = (capacity / 8).min(2 << 20) & !7;
+        segment::deallocate(first);
+        let check_capacity = || segment::deallocate(segment::allocate(capacity, 8).unwrap());
+        check_capacity();
+
+        let base_addr = base.addr();
+        for round in 0..32 {
+            let spans = Mutex::new([(0, 0); 4]);
+            parallel(4, |i| {
+                let bytes = if round % 2 == 0 || i % 2 == 0 {
+                    large
+                } else {
+                    64
+                };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let p = loop {
+                    if let Some(p) = segment::allocate(bytes, 8) {
+                        break p;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "could not allocate {bytes} bytes"
+                    );
+                    thread::yield_now();
+                };
+                spans.lock().unwrap()[i as usize] = (p.addr() - base_addr, bytes);
+            });
+
+            // Keep all four spans live until the workers join. A contended free
+            // can silently skip a span, so release them serially.
+            let mut spans = spans.into_inner().unwrap();
+            spans.sort_unstable();
+            let mut end = start;
+            for (off, bytes) in spans {
+                assert!(off >= end, "overlapping allocations");
+                let p = span::<u8>(base, len, off, bytes).unwrap();
+                end = off + bytes;
+                let payload = unsafe { core::slice::from_raw_parts_mut(p, bytes) };
+                assert!(payload.iter().all(|&b| b == 0));
+                payload.fill(0xa5); // Make the next allocation prove it clears reused bytes.
+                segment::deallocate(p);
+            }
+        }
+        check_capacity();
+    });
+}
+
 fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
     // A full-sized segment with the old fixed marker passes the geometry checks.
     store64(segment::base().cast(), 0x42504654494d4506);

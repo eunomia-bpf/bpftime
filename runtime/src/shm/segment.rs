@@ -134,7 +134,9 @@ impl View<'_, Header> {
 }
 pub fn deallocate(p: *mut u8) {
     with_mapped((), |h| {
-        let Ok(_guard) = h.lock.acquire() else { return };
+        let Ok(_guard) = h.lock.acquire_with_retries(255) else {
+            return;
+        };
         let off = p.addr().wrapping_sub(h.offset(0).addr());
         return_if!(off < h.first + 16 || off >= h.size);
         let at = h.words();
