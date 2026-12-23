@@ -3,10 +3,6 @@
 //! One context per process. Handler results use the kernel convention until
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use bpftime_perf_event::{
-    bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll,
-};
 use core::{
     mem::zeroed,
     ptr::{copy_nonoverlapping, null},
@@ -35,7 +31,16 @@ mod perf;
 
 unsafe extern "C" {
     pub(super) fn dlsym(handle: Ptr, name: Name) -> Ptr;
+    fn getenv(name: Name) -> Name;
     fn unsetenv(key: Name) -> i32;
+}
+// A non-null argument must remain a valid C string for the borrow.
+pub(super) unsafe fn optional_cstr<'a>(p: Name) -> Option<&'a CStr> {
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
+}
+fn with_env<T>(key: &CStr, read: impl FnOnce(Option<&CStr>) -> T) -> T {
+    // Borrow the environment string only for this callback, before any updates.
+    read(unsafe { optional_cstr(getenv(key.as_ptr())) })
 }
 pub(super) const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;
@@ -60,19 +65,13 @@ fn kernel() -> bool {
 }
 
 fn native<T: From<i32> + PartialEq>(rc: T) -> T {
-    if rc == (-1).into() {
-        failure().into()
-    } else {
-        rc
-    }
+    return_if!(rc == (-1).into(), failure().into());
+    rc
 }
 #[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 fn edge(rc: i64) -> i64 {
-    if (-4095..0).contains(&rc) {
-        posix(rc as i32) as i64
-    } else {
-        rc
-    }
+    return_if!((-4095..0).contains(&rc), posix(rc as i32) as i64);
+    rc
 }
 
 // Cache only successful resolutions. This macro accepts an identifier,
@@ -193,11 +192,8 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if self.1 != 0 {
-            unsafe {
-                munmap::call(self.0, self.1);
-            }
-        }
+        return_if!(self.1 == 0);
+        unsafe { munmap::call(self.0, self.1) };
     }
 }
 

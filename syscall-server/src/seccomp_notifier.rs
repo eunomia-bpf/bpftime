@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
-#[cfg(not(all(test, native_tests)))]
+#[cfg(not(test))]
 use crate::context::hooks::dispatch as passthrough;
 use bpftime_vm::Insn;
 #[cfg(test)]
@@ -17,31 +17,17 @@ const STATFS: i64 = if X86 { 137 } else { 43 };
 const CONTINUE: u32 = 1;
 const RECV: i64 = 0xc0502100;
 const SEND: i64 = 0xc0182101;
-#[repr(C)]
-#[derive(Default)]
-struct Request {
-    id: u64,
-    pid: u32,
-    flags: u32,
-    nr: i32,
-    arch: u32,
-    ip: u64,
-    args: [i64; 6],
-}
-#[repr(C)]
-#[derive(Default)]
-struct Response {
-    id: u64,
-    val: i64,
-    error: i32,
-    flags: u32,
+syscall_attrs! {
+    Request { id: u64, pid: u32, flags: u32, nr: i32, arch: u32, ip: u64, args: [i64; 6] }
+    Response { id: u64, val: i64, error: i32, flags: u32 }
+    Program { len: u16, filter: *const Insn }
 }
 const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24);
-#[cfg(all(test, native_tests))]
+#[cfg(test)]
 mod tests;
-#[cfg(all(test, native_tests))]
+#[cfg(test)]
 use tests::{passthrough, pthread_create, pthread_detach, raw};
-#[cfg(not(all(test, native_tests)))]
+#[cfg(not(test))]
 unsafe extern "C" {
     fn pthread_create(
         tid: &mut usize,
@@ -53,42 +39,40 @@ unsafe extern "C" {
 }
 
 unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
-    if !matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2) || name == 0 {
+    if !matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2) {
         return None;
     }
-    let path = unsafe { CStr::from_ptr(name as Name) };
+    let path = unsafe { context::optional_cstr(name as Name) }?;
+    let forward = |dir, path: &Path| unsafe { raw(nr, dir, path.as_ptr() as i64, c, d, e, f) };
     if nr != READLINKAT {
         let writable = nr == OPENAT && utils::writable(c as i32);
         let mut out = [0; 4096];
         if utils::redirect(path, writable, &mut out).is_some() {
-            return Some(unsafe { raw(nr, AT_FDCWD, out.as_ptr() as i64, c, d, e, f) });
+            return Some(forward(AT_FDCWD, &out));
         }
     }
     return_if!(matches!(nr, ACCESS | ACCESS2), None);
     let link = maps::parse(path.to_bytes())?;
     let mut out = Resolution::EMPTY;
-    return_if!(
-        rootless_map_files::resolve(link, &mut out).is_none(),
-        Some(-1)
-    );
+    let resolved = rootless_map_files::resolve(link, &mut out);
+    return_if!(resolved.is_none(), Some(-1));
     if nr == READLINKAT {
-        let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
+        let name = cstr(&out.logical)?;
         let n = name.count_bytes().min(d as usize);
         return_if!(c == 0, Some(-14));
         unsafe { core::ptr::copy_nonoverlapping(out.logical.as_ptr(), c as *mut u8, n) };
         return Some(n as i64);
     }
-    Some(unsafe { raw(nr, fd, out.accessible.as_ptr() as i64, c, d, e, f) })
+    Some(forward(fd, &out.accessible))
 }
-unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
+unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
     let [a, b, c, ..] = args;
     return_if!(nr == BPF && a == 36, -22);
     if nr == STATFS
-        && a != 0
         && b != 0
         && matches!(
-            unsafe { CStr::from_ptr(a as Name) }.to_bytes(),
-            b"/sys/kernel/tracing" | b"/sys/kernel/debug/tracing"
+            unsafe { context::optional_cstr(a as Name) }.map(CStr::to_bytes),
+            Some(b"/sys/kernel/tracing" | b"/sys/kernel/debug/tracing")
         )
     {
         // Linux statfs on both supported LP64 targets.
@@ -101,19 +85,21 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
         return rc;
     }
     // Like the preload entry points, workers must enter the kernel unlocked.
-    #[cfg(all(feature = "context", any(not(test), native_tests)))]
+    use context::fd;
+    let fd = a as i32;
+    let to = b as i32;
     match nr {
-        BPF => return unsafe { context::bpf::handle(a as i32, b as Ptr, c as usize, _tid) }.into(),
-        CLOSE => return context::fd::close_local(a as i32).into(),
-        DUP => return context::fd::dup_local(a as i32, None).into(),
-        33 if X86 && a as i32 != b as i32 => {
-            return context::fd::dup3_local(a as i32, b as i32, 0).into()
-        }
-        DUP3 => return context::fd::dup3_local(a as i32, b as i32, c as i32).into(),
-        FCNTL => return context::fd::dup_local(a as i32, Some((b as i32, c))).into(),
-        _ => {}
+        CLOSE => fd::close_local(fd),
+        DUP => fd::dup_local(fd, None),
+        33 if X86 && fd != to => fd::dup3_local(fd, to, 0),
+        DUP3 => fd::dup3_local(fd, to, c as i32),
+        FCNTL => fd::dup_local(fd, Some((to, c))),
+        _ => unsafe {
+            return_if!(nr != BPF, passthrough(nr, args));
+            context::bpf::handle(fd, b as Ptr, c as usize, tid)
+        },
     }
-    unsafe { passthrough(nr, args) }
+    .into()
 }
 fn send(fd: i64, mut resp: Response) {
     loop {
@@ -208,20 +194,14 @@ const FILTER: &[Insn] = filter! {
     eq(GETPID, 0, 5), load(16), eq(FILTER_PROBE, 0, 3),
     load(20), eq(FILTER_PROBE >> 32, 0, 1), Insn::classic(6, 0, 0, 0x50000),
 };
-#[repr(C)]
-struct Program {
-    len: u16,
-    filter: *const Insn,
-}
 fn listen() -> Option<i32> {
     let owner = getpid() as Ptr;
     for _ in 0..4 {
         let mut tid = 0;
         unsafe {
-            return_if!(
-                pthread_create(&mut tid, null_mut(), worker, owner) != 0,
-                None
-            );
+            if pthread_create(&mut tid, null_mut(), worker, owner) != 0 {
+                return None;
+            }
             pthread_detach(tid);
         }
     }
@@ -233,13 +213,15 @@ fn listen() -> Option<i32> {
     let fd = unsafe { raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0) };
     (fd >= 0).then_some(fd as i32)
 }
+pub(super) fn enabled() -> bool {
+    bpftime_runtime::env(c"BPFTIME_GO_SECCOMP", |v| v.is_some())
+}
 pub(super) fn install() -> bool {
-    return_if!(!utils::present(c"BPFTIME_GO_SECCOMP"), false);
+    return_if!(!enabled(), false);
     let fd = listen();
     LISTENER.store(fd.unwrap_or(-2), Release);
     wake_word(LISTENER.as_ptr().cast(), i32::MAX);
-    if fd.is_some() {
-        log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
-    }
-    fd.is_some()
+    return_if!(fd.is_none(), false);
+    log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
+    true
 }

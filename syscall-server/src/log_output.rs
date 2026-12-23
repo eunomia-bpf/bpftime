@@ -54,13 +54,10 @@ extern "C" fn terminal(fd: i32) -> i32 {
 }
 
 fn writable(fd: i64) -> bool {
-    let mut p = PollFd {
-        fd: fd as i32,
-        events: 4,
-        revents: 0,
-    };
+    let mut p = PollFd(fd as i32, 4, 0);
     let n = io(Io::Poll(&mut p, &mut [0; 2]));
-    n == 1 && p.revents & (4 | 8 | 16 | 32) == 4
+    let PollFd(_, _, revents) = p;
+    n == 1 && revents & (4 | 8 | 16 | 32) == 4
 }
 
 impl Output {
@@ -69,8 +66,7 @@ impl Output {
         let path = cstr(&self.paths[0])?;
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
         return_if!(io(Io::Lock(fd.0)) != 0, None);
-        let st = Stat::fd(fd.0)?;
-        return_if!(st.kind() != REG, None);
+        let st = Stat::fd(fd.0).filter(|s| s.kind() == REG)?;
         return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
         self.remaining = CAP.saturating_sub(st.size());
         self.file = Some(fd);
@@ -124,8 +120,7 @@ impl Output {
     fn private_fd(&self) -> Option<Fd> {
         return_if!(self.kind == PIPE && !writable(2), None);
         let fd = if self.kind == REG {
-            let fd = io(Io::Dup(2));
-            (fd >= 0).then(|| Fd(fd))?
+            Fd::new(io(Io::Dup(2))).ok()?
         } else {
             let access = if self.kind == PIPE { 2 } else { 1 };
             sys::open_cstr(c"/proc/self/fd/2", access | NONBLOCK | 0o400, 0).ok()?
@@ -133,28 +128,26 @@ impl Output {
         (Stat::fd(fd.0)?.kind() == self.kind).then_some(fd)
     }
     fn emit(&mut self, console: i64, level: i32, data: &[u8]) -> bool {
-        let prefix: &[u8] = match level {
-            ..=-1 => b"",
-            0 => b"[trace] ",
-            1 => b"[debug] ",
-            2 => b"[info] ",
-            3 => b"[warning] ",
-            4 => b"[error] ",
-            5 => b"[critical] ",
-            _ => return true,
+        const LEVELS: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
+        let mut line = [0; 1040];
+        let bytes = if level < 0 {
+            data
+        } else {
+            let label = some_or_return!(LEVELS.get(level as usize), true);
+            let parts = [b"[".as_slice(), label.as_bytes(), b"] ", data, b"\n"];
+            let n = some_or_return!(join(&mut line, &parts), false);
+            &line[..n]
         };
-        let mut line = [0u8; 1040];
-        let suffix: &[u8] = if level >= 0 { b"\n" } else { b"" };
-        let n = some_or_return!(join(&mut line, &[prefix, data, suffix]), false);
+        let n = bytes.len();
         if self.file.is_some() && n > self.remaining && (!self.rotate() || n > self.remaining) {
             ENABLED.store(false, Release);
             return false;
         }
         let fd = self.file.as_ref().map_or(console, |f| f.0);
         let written = match self.kind {
-            SOCKET => io(Io::Send(fd, &line[..n])),
+            SOCKET => io(Io::Send(fd, bytes)),
             PIPE | TTY if !writable(fd) => return false,
-            _ => io(Io::Write(fd, &line[..n])),
+            _ => io(Io::Write(fd, bytes)),
         };
         let complete = written == n as i64;
         if complete {
@@ -167,21 +160,23 @@ impl Output {
     }
 
     fn flush(&mut self, count: usize) {
-        let private = if matches!(self.kind, PIPE | TTY | REG) {
-            let Some(fd) = self.private_fd() else { return };
-            Some(fd)
-        } else {
-            None
+        let private = match self.kind {
+            PIPE | TTY | REG => {
+                let Some(fd) = self.private_fd() else {
+                    return;
+                };
+                Some(fd)
+            }
+            _ => None,
         };
         let fd = private.as_ref().map_or(2, |f| f.0);
         for i in 0..count {
             let Some(&r) = self.batch.get(i) else { break };
-            if (r.level < 0 || r.level >= self.minimum)
-                && r.data
-                    .get(..r.len as usize)
-                    .is_some_and(|data| !self.emit(fd, r.level, data))
-            {
-                break;
+            if r.level >= 0 && r.level < self.minimum {
+                continue;
+            }
+            if let Some(data) = r.data.get(..r.len as usize) {
+                return_if!(!self.emit(fd, r.level, data));
             }
         }
     }
