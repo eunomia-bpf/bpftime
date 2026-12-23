@@ -57,24 +57,27 @@ pub unsafe fn symbol<T: Copy>(lib: usize, name: &CStr) -> Option<T> {
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
 type Process = unsafe extern "C" fn(Str, i32, *mut u8) -> i32;
+type ProcessV2 = unsafe extern "C" fn(Str, usize, Str, usize, *mut u8, usize, *mut usize) -> i32;
 pub struct Pass {
     _lib: Library,
     config: Config,
     process: Process,
+    process_v2: Option<ProcessV2>,
 }
 impl Pass {
     fn load(path: &str) -> Option<Self> {
         let path = CString::new(path).ok()?;
-        // The pass ABI writes at most the supplied capacity. Resolve both
+        // The pass ABI writes at most the supplied capacity. Resolve the
         // entry points while the library owns this isolated namespace.
-        let (lib, process, buf) = unsafe {
+        let (lib, process, process_v2, buf) = unsafe {
             let h = dlmopen(-1, path.as_ptr(), 2);
             let lib = (h != 0).then(|| Library(h))?;
             let print: Print = symbol(h, c"print_config")?;
             let process = symbol(h, c"process_input")?;
+            let process_v2 = symbol(h, c"process_input_v2");
             let mut buf = vec![0; 10 << 20];
             print(buf.len() as i32, buf.as_mut_ptr());
-            (lib, process, buf)
+            (lib, process, process_v2, buf)
         };
         let raw = CStr::from_bytes_until_nul(&buf).ok()?;
         let config = Config::parse(raw.to_str().ok()?)?;
@@ -82,6 +85,7 @@ impl Pass {
             _lib: lib,
             config,
             process,
+            process_v2,
         })
     }
     fn discover() -> Vec<Self> {
@@ -122,6 +126,38 @@ impl Pass {
                 .and_then(|s| s.to_str().ok());
             if let Some(response) = text.and_then(protocol::parse_response) {
                 return Some(response);
+            }
+        }
+        None
+    }
+    fn apply_v2(&self, meta: &str, ptx: &str) -> Option<Option<String>> {
+        let process = self.process_v2?;
+        let mut cap = ptx.len().saturating_add(64 << 10).max(4096);
+        for attempt in 0..2 {
+            let mut buf = Vec::<u8>::with_capacity(cap);
+            let mut out_len = 0usize;
+            // SAFETY: process writes at most buf.capacity() bytes and reports the
+            // required length on truncation without touching the buffer.
+            let status = unsafe {
+                process(
+                    meta.as_ptr().cast(),
+                    meta.len(),
+                    ptx.as_ptr().cast(),
+                    ptx.len(),
+                    buf.as_mut_ptr(),
+                    buf.capacity(),
+                    &mut out_len,
+                )
+            };
+            match status {
+                0 => return Some(None),
+                1 if out_len < buf.capacity() => {
+                    // SAFETY: process initialized out_len bytes on success.
+                    unsafe { buf.set_len(out_len) };
+                    return String::from_utf8(buf).ok().map(Some);
+                }
+                2 if attempt == 0 => cap = out_len.checked_add(1)?,
+                _ => return None,
             }
         }
         None
@@ -191,6 +227,10 @@ impl Probe {
         return_if!(input.contains('\0') || kernel.contains('\0'), None);
         CString::new(protocol::request(input, kernel.into(), &self.words)).ok()
     }
+    fn request_meta(&self, kernel: &str) -> Option<String> {
+        return_if!(kernel.contains('\0'), None);
+        Some(protocol::request_meta(kernel, &self.words))
+    }
 }
 pub type Probes = BTreeMap<i32, Probe>;
 
@@ -216,9 +256,11 @@ pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
 }
 type Response = (String, bool);
 type Binary = Arc<[u8]>;
+type PatchV2Key = (usize, String, Arc<String>);
 #[derive(Default)]
 pub struct Cache {
     patches: Mutex<HashMap<(usize, CString), Response>>,
+    patches_v2: Mutex<HashMap<PatchV2Key, Arc<String>>>,
     compiled: Mutex<HashMap<Vec<u8>, Binary>>,
 }
 pub struct Pipeline {
@@ -239,11 +281,47 @@ impl Pipeline {
     pub fn select(&self, ty: i32, kernel: &str) -> Option<usize> {
         self.passes.iter().position(|p| p.matches(ty, kernel))
     }
-    pub fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
+    pub fn patch(&self, input: String) -> Option<(String, HashSet<String>)> {
+        let mut input = Arc::new(input);
         let mut changed = HashSet::new();
         for probe in self.probes.values() {
             for kernel in &probe.kernels {
-                let key = (probe.pass, probe.request(input, kernel)?);
+                if self.passes[probe.pass].process_v2.is_some() {
+                    let meta = probe.request_meta(kernel)?;
+                    let hit = {
+                        let map = self.cache.patches_v2.lock().unwrap();
+                        if map.is_empty() {
+                            None
+                        } else {
+                            map.get(&(probe.pass, meta.clone(), Arc::clone(&input)))
+                                .cloned()
+                        }
+                    };
+                    if let Some(hit) = hit {
+                        changed.insert(kernel.clone());
+                        input = hit;
+                        continue;
+                    }
+                    match self.passes[probe.pass].apply_v2(&meta, &input) {
+                        None => {
+                            log(4, &format!("PTX pass failed for {kernel}"));
+                            return None;
+                        }
+                        Some(None) => {}
+                        Some(Some(out)) => {
+                            let out = Arc::new(out);
+                            self.cache
+                                .patches_v2
+                                .lock()
+                                .unwrap()
+                                .insert((probe.pass, meta, Arc::clone(&input)), Arc::clone(&out));
+                            changed.insert(kernel.clone());
+                            input = out;
+                        }
+                    }
+                    continue;
+                }
+                let key = (probe.pass, probe.request((*input).clone(), kernel)?);
                 let patches = &self.cache.patches;
                 let cached = patches.lock().unwrap().get(&key).cloned();
                 let response = cached.or_else(|| {
@@ -257,8 +335,8 @@ impl Pipeline {
                 };
                 if modified {
                     changed.insert(kernel.clone());
+                    input = Arc::new(output);
                 }
-                input = output;
             }
         }
         (!changed.is_empty()).then(|| (ptx::trampoline(&input), changed))

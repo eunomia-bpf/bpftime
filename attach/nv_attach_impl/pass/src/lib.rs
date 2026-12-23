@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
+use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
 use std::fmt::Write;
 
@@ -8,7 +9,7 @@ mod abi;
 pub mod guard;
 pub use bpftime_host::{
     json,
-    protocol::{parse_response, request, Config},
+    protocol::{parse_response, request, request_meta, Config},
 };
 use bpftime_host::{protocol, Result};
 mod patch;
@@ -38,10 +39,28 @@ pub fn validate(ptx: &str, rules: &Json) -> bool {
 }
 
 pub fn parse_request(raw: &str) -> Result<(String, String, Vec<u64>)> {
+    let (mut input, words) = parse_fields(raw)?;
+    let mut text = |key| match input.remove(key) {
+        Some(Json::Text(s)) => s,
+        _ => String::new(),
+    };
+    Ok((text("full_ptx"), text("to_patch_kernel"), words))
+}
+
+pub fn parse_meta(raw: &str) -> Result<(String, Vec<u64>)> {
+    let (mut input, words) = parse_fields(raw)?;
+    let target = match input.remove("to_patch_kernel") {
+        Some(Json::Text(s)) => s,
+        _ => String::new(),
+    };
+    Ok((target, words))
+}
+
+fn parse_fields(raw: &str) -> Result<(BTreeMap<String, Json>, Vec<u64>)> {
     let Json::Object(mut req) = Json::parse(raw)? else {
         return Err("expected request".into());
     };
-    let Some(Json::Object(mut input)) = req.remove("input") else {
+    let Some(Json::Object(input)) = req.remove("input") else {
         return Err("expected input".into());
     };
     let Some(Json::Array(items)) = req.remove("ebpf_instructions") else {
@@ -53,11 +72,7 @@ pub fn parse_request(raw: &str) -> Result<(String, String, Vec<u64>)> {
         let lo: u32 = item.num("lower_32bit")?;
         words.push((u64::from(hi) << 32) | u64::from(lo));
     }
-    let mut text = |key| match input.remove(key) {
-        Some(Json::Text(s)) => s,
-        _ => String::new(),
-    };
-    Ok((text("full_ptx"), text("to_patch_kernel"), words))
+    Ok((input, words))
 }
 
 pub fn response(ptx: String, modified: bool) -> String {

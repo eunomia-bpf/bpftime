@@ -1,7 +1,10 @@
 #ifdef PASS_ID
+#include <stddef.h>
 extern "C" {
 extern void ptx_config(int, int, char *);
 extern int ptx_process(int, const char *, int, char *);
+extern int ptx_process_v2(int, const char *, size_t, const char *, size_t, char *, size_t,
+			  size_t *);
 
 void print_config(int length, char *out)
 {
@@ -11,6 +14,13 @@ void print_config(int length, char *out)
 int process_input(const char *input, int length, char *out)
 {
 	return ptx_process(PASS_ID, input, length, out);
+}
+
+int process_input_v2(const char *meta, size_t meta_len, const char *ptx, size_t ptx_len,
+		     char *out, size_t out_cap, size_t *out_len)
+{
+	return ptx_process_v2(PASS_ID, meta, meta_len, ptx, ptx_len, out, out_cap,
+			      out_len);
 }
 }
 #else

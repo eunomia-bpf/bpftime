@@ -2,6 +2,7 @@
 use ptxpass::{guard::guard, json::Json, *};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::Command;
+use std::ptr;
 use std::sync::OnceLock;
 
 const PTX: &str = ".version 7.0\n.target sm_60\n.address_size 64\n.visible .entry foo()\n{\n    mov.u32 %r1, 42;\n    ret;\n}\n";
@@ -61,6 +62,34 @@ fn run(id: usize, ptx: &str, name: &str, words: &[u64]) -> (String, bool) {
         0
     );
     parse_response(CStr::from_bytes_until_nul(&out).unwrap().to_str().unwrap()).unwrap()
+}
+
+type ProcessV2 = extern "C" fn(
+    *const c_char,
+    usize,
+    *const c_char,
+    usize,
+    *mut c_char,
+    usize,
+    *mut usize,
+) -> i32;
+
+fn process_v2(id: usize) -> ProcessV2 {
+    unsafe { function!(id, c"process_input_v2", ProcessV2) }
+}
+
+fn run_v2(id: usize, meta: &[u8], ptx: &[u8], out: *mut c_char, out_cap: usize) -> (i32, usize) {
+    let mut out_len = 0;
+    let status = process_v2(id)(
+        meta.as_ptr().cast(),
+        meta.len(),
+        ptx.as_ptr().cast(),
+        ptx.len(),
+        out,
+        out_cap,
+        &mut out_len,
+    );
+    (status, out_len)
 }
 
 fn matches_config(raw: &str, kind: i32, point: &str) -> bool {
@@ -379,5 +408,142 @@ fn memcapture_text() {
             out.contains("st.u64") || out.contains("st.local.u64"),
             op == 0x1071
         );
+    }
+}
+
+#[test]
+fn v2_fast_reject_and_errors() {
+    let ptx = CString::new(PTX).unwrap();
+    let mut out = vec![0 as c_char; 1 << 16];
+    let cases: [(usize, &str, &[u64]); 4] = [
+        (ENTRY, "missing", &[EXIT]),
+        (RET, "missing", &[EXIT]),
+        (ENTRY, "foo", &[]),
+        (MEM, "foo", &[EXIT]),
+    ];
+    for (id, kernel, words) in cases {
+        let meta = CString::new(request_meta(kernel, words)).unwrap();
+        let (status, out_len) = run_v2(
+            id,
+            meta.as_bytes(),
+            ptx.as_bytes(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!((status, out_len), (0, 0), "pass {id} kernel {kernel}");
+    }
+    let meta = CString::new(request_meta("foo", &[EXIT])).unwrap();
+    for bad in [&b"not json"[..], &[0xff][..]] {
+        let (status, _) = run_v2(ENTRY, bad, ptx.as_bytes(), out.as_mut_ptr(), out.len());
+        assert_eq!(status, -64);
+    }
+    let (status, _) = run_v2(ENTRY, meta.as_bytes(), &[0xff], out.as_mut_ptr(), out.len());
+    assert_eq!(status, -64);
+    let process = process_v2(ENTRY);
+    let mut out_len = 0;
+    assert_eq!(
+        process(
+            meta.as_ptr(),
+            meta.as_bytes().len(),
+            ptx.as_ptr(),
+            ptx.as_bytes().len(),
+            out.as_mut_ptr(),
+            out.len(),
+            ptr::null_mut(),
+        ),
+        -65
+    );
+    for (meta_ptr, meta_len, ptx_ptr, ptx_len) in [
+        (ptr::null::<c_char>(), 1, ptx.as_ptr(), ptx.as_bytes().len()),
+        (
+            meta.as_ptr(),
+            meta.as_bytes().len(),
+            ptr::null::<c_char>(),
+            1,
+        ),
+    ] {
+        assert_eq!(
+            process(
+                meta_ptr,
+                meta_len,
+                ptx_ptr,
+                ptx_len,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            ),
+            -65
+        );
+    }
+}
+
+#[test]
+fn v2_buffer_too_small_and_exact_retry() {
+    let (expected, modified) = run(ENTRY, PTX, "foo", &[EXIT]);
+    assert!(modified);
+    let meta = CString::new(request_meta("foo", &[EXIT])).unwrap();
+    let mut small = [0x55 as c_char; 1];
+    let (status, need) = run_v2(
+        ENTRY,
+        meta.as_bytes(),
+        PTX.as_bytes(),
+        small.as_mut_ptr(),
+        small.len(),
+    );
+    assert_eq!((status, need), (2, expected.len()));
+    assert_eq!(small[0], 0x55 as c_char);
+    let (status, need_null) = run_v2(ENTRY, meta.as_bytes(), PTX.as_bytes(), ptr::null_mut(), 0);
+    assert_eq!((status, need_null), (2, expected.len()));
+    let mut exact = vec![0 as c_char; expected.len()];
+    let (status, _) = run_v2(
+        ENTRY,
+        meta.as_bytes(),
+        PTX.as_bytes(),
+        exact.as_mut_ptr(),
+        exact.len(),
+    );
+    assert_eq!(status, 2);
+    let mut out = vec![0 as c_char; expected.len() + 1];
+    let (status, out_len) = run_v2(
+        ENTRY,
+        meta.as_bytes(),
+        PTX.as_bytes(),
+        out.as_mut_ptr(),
+        out.len(),
+    );
+    assert_eq!((status, out_len), (1, expected.len()));
+    let got = unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn v2_matches_v1_output() {
+    let mem_ptx = PTX.replace(
+        "mov.u32 %r1, 42;",
+        "ld.param.u64 %rd1, [param];\n    ld.global.u32 %r1, [%rd1];",
+    );
+    let cases: [(usize, &str, &str, &[u64]); 5] = [
+        (ENTRY, PTX, "foo", &[EXIT]),
+        (RET, PTX, "foo", &[EXIT]),
+        (MEM, &mem_ptx, "foo", &[EXIT]),
+        (MEM, &mem_ptx, "foo", &[0xb7, EXIT]),
+        (MEM, &mem_ptx, "foo", &[0x1071, EXIT]),
+    ];
+    for (id, ptx, kernel, words) in cases {
+        let (v1, modified) = run(id, ptx, kernel, words);
+        assert!(modified);
+        let meta = CString::new(request_meta(kernel, words)).unwrap();
+        let mut out = vec![0 as c_char; 1 << 20];
+        let (status, out_len) = run_v2(
+            id,
+            meta.as_bytes(),
+            ptx.as_bytes(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!(status, 1);
+        let v2 = unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap();
+        assert_eq!(out_len, v2.len());
+        assert_eq!(v2, v1);
     }
 }

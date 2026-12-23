@@ -210,13 +210,27 @@ fn probe(words: &[u64], name: &str, line: &str) -> Option<String> {
 }
 
 pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
-    let (mut ptx, target, words) = parse_request(raw).map_err(|_| 64)?;
+    let (ptx, kernel, words) = parse_request(raw).map_err(|_| 64)?;
+    let out = process_raw(id, &ptx, &kernel, &words)?;
+    let modified = out.is_some();
+    Ok(response(out.unwrap_or(ptx), modified))
+}
+
+pub fn process_raw(
+    id: usize,
+    ptx: &str,
+    target: &str,
+    words: &[u64],
+) -> std::result::Result<Option<String>, i32> {
     let config = Json::parse(CONFIGS.get(id).ok_or(64)?).map_err(|_| 64)?;
-    if !validate(&ptx, config.field("validation").map_err(|_| 64)?) {
+    if !validate(ptx, config.field("validation").map_err(|_| 64)?) {
         return Err(66);
     }
     if id == 2 {
-        let text = reads(&words, 1);
+        if !ptx.split_terminator('\n').any(memory) {
+            return Ok(None);
+        }
+        let text = reads(words, 1);
         let mut functions = String::new();
         let mut body = String::new();
         let mut count = 0;
@@ -225,53 +239,58 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
             if memory(line) {
                 count += 1;
                 let name = format!("__memcapture__{count}");
-                let func = probe(&words, &name, if text { line } else { "" }).ok_or(66)?;
+                let func = probe(words, &name, if text { line } else { "" }).ok_or(66)?;
                 let _ = writeln!(functions, "{func}");
                 let _ = writeln!(body, "call {name};");
             }
         }
-        if count == 0 {
-            return Ok(response(ptx, false));
-        }
-        return Ok(response(format!("{functions}\n{body}"), true));
+        return Ok(Some(format!("{functions}\n{body}")));
     }
-    let name = if id == 0 {
+    if id == 0 {
         if words.is_empty() {
-            return Ok(response(ptx, false));
+            return Ok(None);
         }
         let name = format!("__probe_func__{target}");
         let stub = config
             .field("parameters")
             .and_then(|p| p.text("stub_name"))
             .map_err(|_| 64)?;
-        let mut patched = false;
-        for op in ["call", "call.uni"] {
-            let pattern = format!("{op} {stub}");
-            if ptx.contains(&pattern) {
-                ptx = ptx.replace(&pattern, &format!("{op} {name}"));
-                patched = true;
-            }
-        }
-        if !patched {
-            let Some(range) = kernel(&ptx, &target) else {
-                return Ok(response(ptx, false));
+        let has_call = ["call", "call.uni"]
+            .into_iter()
+            .any(|op| ptx.contains(&format!("{op} {stub}")));
+        let range = if has_call {
+            None
+        } else {
+            let Some(range) = kernel(ptx, target) else {
+                return Ok(None);
             };
-            let mut i = range.start + ptx[range].find('{').ok_or(66)? + 1;
-            if ptx[i..].starts_with('\n') {
+            Some(range)
+        };
+        let mut out = ptx.to_owned();
+        if has_call {
+            for op in ["call", "call.uni"] {
+                let pattern = format!("{op} {stub}");
+                if out.contains(&pattern) {
+                    out = out.replace(&pattern, &format!("{op} {name}"));
+                }
+            }
+        } else if let Some(range) = range {
+            let mut i = range.start + out[range].find('{').ok_or(66)? + 1;
+            if out[i..].starts_with('\n') {
                 i += 1
             }
-            ptx.insert_str(i, &format!("\n    call {name};\n"));
+            out.insert_str(i, &format!("\n    call {name};\n"));
         }
-        name
-    } else {
-        let Some(range) = kernel(&ptx, &target) else {
-            return Ok(response(ptx, false));
-        };
-        let name = format!("__retprobe_func__{target}");
-        let body = returns(&ptx[range.clone()], &name);
-        ptx.replace_range(range, &body);
-        name
+        let func = probe(words, &name, "").ok_or(66)?;
+        return Ok(Some(format!("{func}\n{out}")));
+    }
+    let Some(range) = kernel(ptx, target) else {
+        return Ok(None);
     };
-    let func = probe(&words, &name, "").ok_or(66)?;
-    Ok(response(format!("{func}\n{ptx}"), true))
+    let name = format!("__retprobe_func__{target}");
+    let body = returns(&ptx[range.clone()], &name);
+    let mut out = ptx.to_owned();
+    out.replace_range(range, &body);
+    let func = probe(words, &name, "").ok_or(66)?;
+    Ok(Some(format!("{func}\n{out}")))
 }

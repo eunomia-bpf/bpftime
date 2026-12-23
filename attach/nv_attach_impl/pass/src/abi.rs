@@ -10,6 +10,52 @@ unsafe extern "C" fn ptx_free(s: *mut c_char) {
 }
 
 #[no_mangle]
+unsafe extern "C" fn ptx_process_v2(
+    id: i32,
+    meta: *const c_char,
+    meta_len: usize,
+    ptx: *const c_char,
+    ptx_len: usize,
+    out: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() || (meta.is_null() && meta_len > 0) || (ptx.is_null() && ptx_len > 0) {
+        return -65;
+    }
+    *out_len = 0;
+    let meta: &[u8] = if meta_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(meta.cast::<u8>(), meta_len)
+    };
+    let ptx: &[u8] = if ptx_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptx.cast::<u8>(), ptx_len)
+    };
+    let (Ok(meta), Ok(ptx)) = (std::str::from_utf8(meta), std::str::from_utf8(ptx)) else {
+        return -64;
+    };
+    let Ok((target, words)) = parse_meta(meta) else {
+        return -64;
+    };
+    match patch::process_raw(id as usize, ptx, &target, &words) {
+        Ok(None) => 0,
+        Ok(Some(patched)) => {
+            *out_len = patched.len();
+            if out.is_null() || out_cap <= patched.len() {
+                return 2;
+            }
+            ptr::copy_nonoverlapping(patched.as_ptr(), out.cast::<u8>(), patched.len());
+            *out.add(patched.len()) = 0;
+            1
+        }
+        Err(code) => -code,
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn ptx_compile(
     data: *const u64,
     n: usize,

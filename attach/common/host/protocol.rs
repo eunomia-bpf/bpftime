@@ -48,7 +48,27 @@ impl Config {
 }
 
 pub fn request(ptx: String, kernel: String, words: &[u64]) -> String {
-    let mut out = String::from("{\"ebpf_instructions\":[");
+    let mut out = String::new();
+    write_words(&mut out, words);
+    out.push_str(r#""full_ptx":"#);
+    Json::Text(ptx).write(&mut out, 0);
+    out.push_str(r#","global_ebpf_map_info_symbol":"map_info","to_patch_kernel":"#);
+    Json::Text(kernel).write(&mut out, 0);
+    out.push_str("}}");
+    out
+}
+
+pub fn request_meta(kernel: &str, words: &[u64]) -> String {
+    let mut out = String::new();
+    write_words(&mut out, words);
+    out.push_str(r#""global_ebpf_map_info_symbol":"map_info","to_patch_kernel":"#);
+    Json::Text(kernel.to_owned()).write(&mut out, 0);
+    out.push_str("}}");
+    out
+}
+
+fn write_words(out: &mut String, words: &[u64]) {
+    out.push_str(r#"{"ebpf_instructions":["#);
     for (i, word) in words.iter().enumerate() {
         if i != 0 {
             out.push(',');
@@ -60,12 +80,7 @@ pub fn request(ptx: String, kernel: String, words: &[u64]) -> String {
             word >> 32
         );
     }
-    out.push_str(r#"],"input":{"ebpf_communication_data_symbol":"constData","full_ptx":"#);
-    Json::Text(ptx).write(&mut out, 0);
-    out.push_str(r#","global_ebpf_map_info_symbol":"map_info","to_patch_kernel":"#);
-    Json::Text(kernel).write(&mut out, 0);
-    out.push_str("}}");
-    out
+    out.push_str(r#"],"input":{"ebpf_communication_data_symbol":"constData","#);
 }
 
 pub fn parse_response(raw: &str) -> Option<(String, bool)> {
