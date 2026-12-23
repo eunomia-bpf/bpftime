@@ -11,10 +11,52 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn poll(only_async: bool) {
+    let only_async = only_async || !CLOCK.load(Acquire);
+    return_if!(only_async && bpftime_async_ring().is_null());
+    sampling::poll(only_async);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod sampling {
+    use super::*;
     use bpftime_perf_event::{
         bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll, Sampler,
     };
+    use core::sync::atomic::AtomicUsize;
+
+    const INIT: *mut Sampler = core::ptr::dangling_mut();
+    const CLOSED: *mut Sampler = MAP_FAILED.cast();
+    static SAMPLER: AtomicPtr<Sampler> = AtomicPtr::new(null_mut());
+    static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static POLLERS: AtomicUsize = AtomicUsize::new(0);
+
+    struct Poller;
+    impl Poller {
+        fn enter() -> (Self, *mut Sampler) {
+            // In the SeqCst order, a poll that sees a live sampler increments
+            // before finish closes it and checks the count. Later polls see CLOSED.
+            POLLERS.fetch_add(1, SeqCst);
+            (Self, SAMPLER.load(SeqCst))
+        }
+    }
+    impl Drop for Poller {
+        fn drop(&mut self) {
+            POLLERS.fetch_sub(1, Release);
+        }
+    }
+
     struct Sampling(*mut Sampler, Ptr);
+    impl Sampling {
+        fn publish(self) -> bool {
+            CTX.store(self.1, Release);
+            let published = SAMPLER.compare_exchange(INIT, self.0, SeqCst, SeqCst);
+            return_if!(published.is_err(), false);
+            core::mem::forget(self); // Only a successful publication transfers ownership.
+            true
+        }
+    }
+    #[cfg(test)]
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
     impl Drop for Sampling {
         fn drop(&mut self) {
             // Release even a partially constructed pair, sampler first.
@@ -22,38 +64,92 @@ pub(super) fn poll(only_async: bool) {
                 bpftime_perf_event_drop(self.0);
                 bpftime_ctx_destroy(self.1);
             }
+            #[cfg(test)]
+            DROPS.fetch_add(1, Relaxed);
         }
     }
-    const BUSY: *mut Sampler = MAP_FAILED.cast();
-    static SAMPLER: AtomicPtr<Sampler> = AtomicPtr::new(null_mut());
-    static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+    fn live(sampler: *mut Sampler) -> bool {
+        !sampler.is_null() && sampler != INIT && sampler != CLOSED
+    }
+
     extern "C" fn finish() {
-        let sampler = SAMPLER.swap(BUSY, AcqRel);
-        if sampler != BUSY && !sampler.is_null() {
+        let sampler = SAMPLER.swap(CLOSED, SeqCst);
+        // Never wait at exit. Leave an active pair to process reclamation.
+        if live(sampler) && POLLERS.load(SeqCst) == 0 {
             drop(Sampling(sampler, CTX.load(Acquire)));
         }
     }
 
-    let only_async = only_async || !CLOCK.load(Acquire);
-    return_if!(only_async && bpftime_async_ring().is_null());
-    let mut sampler = SAMPLER.load(Acquire);
-    if sampler.is_null() {
-        let claim = SAMPLER.compare_exchange(null_mut(), BUSY, AcqRel, Acquire);
-        return_if!(claim.is_err());
-        let ctx = bpftime_attach_ctx_create();
-        sampler = bpftime_perf_event_new();
-        let pair = Sampling(sampler, ctx);
-        if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
-            drop(pair);
-            SAMPLER.store(null_mut(), Release);
+    pub(super) fn poll(only_async: bool) {
+        let (_poller, mut sampler) = Poller::enter();
+        if sampler.is_null() {
+            let claim = SAMPLER.compare_exchange(null_mut(), INIT, SeqCst, SeqCst);
+            return_if!(claim.is_err());
+            let ctx = bpftime_attach_ctx_create();
+            sampler = bpftime_perf_event_new();
+            let pair = Sampling(sampler, ctx);
+            if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
+                drop(pair);
+                let _ = SAMPLER.compare_exchange(INIT, null_mut(), SeqCst, SeqCst);
+                return;
+            }
+            return_if!(!pair.publish());
+        }
+        if live(sampler) {
+            unsafe { bpftime_perf_event_poll(sampler, CTX.load(Acquire).cast(), only_async) };
+        }
+    }
+
+    #[test]
+    fn sampler_shutdown() {
+        use std::{env, process::Command, thread};
+
+        // Keep the sampler globals and atexit callbacks in a fresh process.
+        const CASE: &str = "BPFTIME_TEST_CASE";
+        let current = thread::current();
+        let name = current.name().unwrap();
+        if env::var(CASE).as_deref() != Ok(name) {
+            let result = Command::new(env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CASE, name)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
             return;
         }
-        core::mem::forget(pair); // finish now owns both handles.
-        CTX.store(ctx, Release);
-        SAMPLER.store(sampler, Release);
-    }
-    if sampler != BUSY {
-        unsafe { bpftime_perf_event_poll(sampler, CTX.load(Acquire).cast(), only_async) };
+
+        // Exit between registration and publication leaves ownership with the initializer.
+        SAMPLER.store(INIT, SeqCst);
+        let pair = Sampling(bpftime_perf_event_new(), bpftime_attach_ctx_create());
+        assert!(live(pair.0) && !pair.1.is_null());
+        finish();
+        assert!(!pair.publish());
+        assert_eq!(SAMPLER.load(SeqCst), CLOSED);
+        assert_eq!(DROPS.load(Relaxed), 1);
+
+        // An idle sampler is reclaimed exactly once and cannot be restarted.
+        SAMPLER.store(null_mut(), SeqCst);
+        poll(true);
+        assert!(live(SAMPLER.load(SeqCst)));
+        finish();
+        finish();
+        poll(true);
+        assert_eq!(SAMPLER.load(SeqCst), CLOSED);
+        assert_eq!(DROPS.load(Relaxed), 2);
+
+        // Pause a poll just after it reads the pointer, then run the exit callback.
+        SAMPLER.store(null_mut(), SeqCst);
+        poll(true);
+        let (poller, sampler) = Poller::enter();
+        assert!(live(sampler));
+        finish();
+        assert_eq!(SAMPLER.load(SeqCst), CLOSED);
+        assert_eq!(DROPS.load(Relaxed), 2);
+        let ctx = CTX.load(Acquire);
+        unsafe { bpftime_perf_event_poll(sampler, ctx.cast(), true) };
+        drop(poller);
+        drop(Sampling(sampler, ctx));
     }
 }
 
