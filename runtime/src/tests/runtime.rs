@@ -308,7 +308,7 @@ fn array_key_and_cpu_bounds_preserve_errno() {
     }
 }
 
-// The child reset releases every task image, so isolate it from parallel tests.
+// The fork handler resets process-wide state. Run it in isolation.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -320,16 +320,16 @@ fn after_fork_preserves_callback_scope() -> std::io::Result<()> {
         return Ok(());
     }
     unsafe {
-        sys::task::init();
-        assert_ne!(sys::task::current(), 0);
         let t = sys::helpers::local();
         (*t).helper.host = 42;
+        (*bpftime_config()).task_offsets = 20 << 48 | 16 << 32 | 24 << 16 | 32;
+        let task = current_task() as usize;
+        assert_eq!(*((task + 20) as *const u32), std::process::id());
         (*t).callbacks.depth = 1;
         (*t).callbacks.suppressed = true;
         (*t).execution.cpu.set(7);
-        sys::task::after_fork();
+        after_fork();
         assert_eq!((*t).helper.host, 0);
-        assert_eq!((*t).task.load(Relaxed), 0);
         assert_eq!((*t).callbacks.depth, 1);
         assert!((*t).callbacks.suppressed);
         assert_eq!((*t).execution.cpu.get(), 7);
@@ -359,38 +359,22 @@ unsafe fn check_thread_state(id: i32, ready: &std::sync::Barrier) {
 }
 
 #[test]
-fn callbacks_survive_task_pool_exhaustion_and_recycling() {
-    let task = || unsafe { sys::task::current() };
+fn concurrent_callbacks_keep_thread_state() {
     if !sys::task::SUPPORTED {
-        assert_eq!(task(), 0);
+        assert_eq!(current_task(), 0);
         return;
     }
-    unsafe { sys::task::init() };
-    let here = task();
-    assert_ne!(here, 0);
-    // Hold every task image concurrently. Even a cache miss must admit probes.
     let ready = &std::sync::Barrier::new(96);
     std::thread::scope(|scope| {
         for id in 1..=96 {
             scope.spawn(move || unsafe {
-                let image = task();
                 check_thread_state(id, ready);
-                if image != 0 {
-                    assert_eq!(task(), image);
-                }
+                let mut tp = 0u64;
+                let src = current_task() as usize + tp_offset() as usize;
+                assert_eq!((src as *const u64).read_unaligned(), 0);
+                assert_eq!(probe(&raw mut tp as usize, 8, src), 0);
+                assert_eq!(tp, sys::task::tp());
             });
         }
     });
-    // More successive workers than the entire pool, with the parent slot held.
-    for _ in 0..70 {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let p = task();
-                assert_ne!(p, 0);
-                assert_ne!(p, here);
-                assert_eq!(task(), p);
-            });
-        });
-    }
-    assert_eq!(task(), here);
 }
