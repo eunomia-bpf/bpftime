@@ -16,38 +16,23 @@ use core::sync::atomic::{
     Ordering::{Acquire, Release},
 };
 
-extern crate bpftime_attach_base;
+use bpftime_attach_common::{
+    ops::{register_helpers, release},
+    Addr as Ptr,
+};
+use bpftime_runtime::{Ops, Register, Run};
 type Node = *mut Link;
 type Target = *mut Entry;
-type Ptr = *mut core::ffi::c_void;
-#[cfg(target_os = "macos")]
-type Str = *const core::ffi::c_char;
-type Addr = Ptr;
-include!("../../common/ops.rs");
 const OVERRIDE: u32 = 2;
 
-mod probe {
-    #![forbid(unsafe_code)]
-    use super::{Acquire, AtomicPtr, Entry, Link, Node, OVERRIDE};
-
-    pub fn kind(ty: i32) -> Option<u32> {
-        match ty {
-            6 => Some(0),
-            7 => Some(1),
-            1008 => Some(OVERRIDE),
-            1009 => Some(3),
-            _ => None,
-        }
-    }
-
-    pub fn head(e: &Entry, k: u32) -> &AtomicPtr<Link> {
-        &e.heads[k.min(OVERRIDE) as usize]
-    }
-
-    pub fn route(e: &Entry, k: u32) -> (Node, usize) {
-        let addr = e.function as usize;
-        let ip = if k == OVERRIDE { 0 } else { addr };
-        (head(e, k).load(Acquire), ip)
+#[forbid(unsafe_code)]
+fn kind(ty: i32) -> Option<u32> {
+    match ty {
+        6 => Some(0),
+        7 => Some(1),
+        1008 => Some(OVERRIDE),
+        1009 => Some(3),
+        _ => None,
     }
 }
 
@@ -89,34 +74,37 @@ extern "C" {
 impl Manager {
     fn target(&mut self, addr: Ptr) -> &mut Target {
         let mut slot = &mut self.targets[addr as usize % self.targets.len()];
-        unsafe {
-            while !slot.is_null() && (**slot).function != addr {
-                slot = &mut (**slot).next;
-            }
+        while !slot.is_null() && unsafe { (**slot).function } != addr {
+            slot = unsafe { &mut (**slot).next };
         }
         slot
     }
 
     fn by_id(&mut self, id: i32) -> &mut Node {
         let mut slot = &mut self.links[id as usize % self.links.len()];
-        unsafe {
-            while !slot.is_null() && (**slot).id != id {
-                slot = &mut (**slot).by_id;
-            }
+        while !slot.is_null() && unsafe { (**slot).id } != id {
+            slot = unsafe { &mut (**slot).by_id };
         }
         slot
     }
 }
 
-// A non-null stop must belong to this list. Null selects the tail for insertion.
-unsafe fn link_slot(e: &Entry, kind: u32, stop: Node) -> &AtomicPtr<Link> {
-    let mut slot = probe::head(e, kind);
-    loop {
-        let current = slot.load(Acquire);
-        if current == stop {
-            return slot;
+impl Entry {
+    #[forbid(unsafe_code)]
+    fn head(&self, kind: u32) -> &AtomicPtr<Link> {
+        &self.heads[kind.min(OVERRIDE) as usize]
+    }
+
+    // A non-null stop must belong to this list. Null selects the tail for insertion.
+    unsafe fn link_slot(&self, kind: u32, stop: Node) -> &AtomicPtr<Link> {
+        let mut slot = self.head(kind);
+        loop {
+            let current = slot.load(Acquire);
+            if current == stop {
+                return slot;
+            }
+            slot = &(*current).next;
         }
-        slot = &(*current).next;
     }
 }
 
@@ -184,7 +172,7 @@ impl Manager {
         if addr.is_null() {
             return Err(-22);
         }
-        let kind = probe::kind(ty).ok_or(if cfg!(target_os = "macos") { -45 } else { -95 })?;
+        let kind = kind(ty).ok_or(if cfg!(target_os = "macos") { -45 } else { -95 })?;
         let k = kind.min(OVERRIDE);
         let gum = self.gum;
         let slot = self.target(addr);
@@ -194,14 +182,11 @@ impl Manager {
             None => false,
         };
         let cb = entry::alloc::<Link>()?.as_ptr();
-        if !armed {
-            let rc = entry::arm(gum, slot, addr, k);
-            if rc != 0 {
-                entry::_frida_g_free(cb.cast());
-                return Err(if matches!(rc, -12 | -17) { rc } else { -22 });
-            }
-        }
-        let owner = *slot;
+        let owner = if armed {
+            *slot
+        } else {
+            entry::arm(gum, slot, addr, k).inspect_err(|_| entry::_frida_g_free(cb.cast()))?
+        };
         // Fresh ids can be inserted directly at the bucket head.
         let index = &mut self.links[id as usize % self.links.len()];
         cb.write(Link {
@@ -214,42 +199,39 @@ impl Manager {
             data,
         });
         *index = cb;
-        link_slot(&*owner, kind, null_mut()).store(cb, Release);
+        (*owner).link_slot(kind, null_mut()).store(cb, Release);
         Ok(id)
     }
 
     pub fn detach(&mut self, id: i32) -> Result<(), i32> {
         let slot = self.by_id(id);
         // Both indices own the same live links until unlink completes.
-        unsafe {
-            let link = slot.as_ref().ok_or(-2)?;
-            let e = link.owner;
-            let cb = core::mem::replace(slot, link.by_id);
-            link_slot(&*e, link.kind, cb).store(link.next.load(Acquire), Release);
-            if (*e).heads.iter().all(|h| h.load(Acquire).is_null()) {
-                *self.target((*e).function) = (*e).next;
-                entry::disarm(self.gum, e);
-            }
-            entry::release(cb);
+        let link = unsafe { slot.as_ref() }.ok_or(-2)?;
+        let e = unsafe { &*link.owner };
+        let cb = core::mem::replace(slot, link.by_id);
+        let next = link.next.load(Acquire);
+        unsafe { e.link_slot(link.kind, cb) }.store(next, Release);
+        if e.heads.iter().all(|h| h.load(Acquire).is_null()) {
+            *self.target(e.function) = e.next;
+            unsafe { entry::disarm(self.gum, link.owner) };
         }
+        unsafe { entry::release(cb) };
         Ok(())
     }
 
     pub fn detach_address(&mut self, addr: Ptr) -> Result<(), i32> {
         let slot = self.target(addr);
         // Remove the target before freeing any of its callback chains.
-        unsafe {
-            let e = slot.as_ref().ok_or(-2)?;
-            let heads = e.heads.each_ref().map(|h| h.load(Acquire));
-            let target = core::mem::replace(slot, e.next);
-            entry::disarm(self.gum, target);
-            for mut cb in heads {
-                while let Some(link) = cb.as_ref() {
-                    *self.by_id(link.id) = link.by_id;
-                    let next = link.next.load(Acquire);
-                    entry::release(cb);
-                    cb = next;
-                }
+        let e = unsafe { slot.as_ref() }.ok_or(-2)?;
+        let heads = e.heads.each_ref().map(|h| h.load(Acquire));
+        let target = core::mem::replace(slot, e.next);
+        unsafe { entry::disarm(self.gum, target) };
+        for mut cb in heads {
+            while let Some(link) = unsafe { cb.as_ref() } {
+                *self.by_id(link.id) = link.by_id;
+                let next = link.next.load(Acquire);
+                unsafe { entry::release(cb) };
+                cb = next;
             }
         }
         Ok(())
@@ -279,7 +261,7 @@ unsafe extern "C" fn helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
 
 #[test]
 fn replacement_uses_the_override_slot() {
-    let kind = probe::kind(1009).unwrap();
-    assert_ne!(kind, OVERRIDE);
-    assert_eq!(kind.min(OVERRIDE), probe::kind(1008).unwrap());
+    let replacement = kind(1009).unwrap();
+    assert_ne!(replacement, OVERRIDE);
+    assert_eq!(replacement.min(OVERRIDE), kind(1008).unwrap());
 }

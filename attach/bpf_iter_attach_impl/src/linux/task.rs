@@ -154,50 +154,34 @@ fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
 fn field(line: &[u8], key: &[u8]) -> Option<u64> {
     number(line.strip_prefix(key)?.trim_ascii(), 10)
 }
-// Keep only a prefix of the current line. Discard oversized lines in
-// their entirety, never treating a continuation as the start of a key.
 #[forbid(unsafe_code)]
 fn fields(file: &File, visit: impl FnMut(&[u8])) {
     scan(|b| file.read(b), visit)
 }
+// Skip long records, including continuations that resemble field names.
 #[forbid(unsafe_code)]
-fn scan(mut read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8])) {
-    let mut buf = [0; 1024];
-    let mut line = [0; 80];
-    let mut len = 0usize;
-    loop {
-        let n = read(&mut buf);
-        if n == 0 {
-            break;
-        }
-        for &b in buf.iter().take(n) {
-            if b == b'\n' {
-                if let Some(s) = line.get(..len) {
-                    visit(s)
-                }
-                len = 0;
-            } else if let Some(c) = line.get_mut(len) {
-                *c = b;
-                len += 1
-            } else {
-                len = line.len() + 1
+fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8])) {
+    let mut start = true;
+    bpftime_attach_common::lines::<1024>(read, |chunk| {
+        let line = chunk.strip_suffix(b"\n");
+        if core::mem::replace(&mut start, line.is_some()) {
+            if let Some(s) = line.filter(|s| s.len() <= 80) {
+                visit(s);
             }
         }
-    }
+        false
+    });
 }
 pub(super) fn pidfd(fd: u32) -> Result<i32, i32> {
     if fd > i32::MAX as u32 {
         return Err(-9);
     }
-    let mut path = [0 as c_char; 64];
+    let mut path = [0u8; 64];
     extern "C" {
-        fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ...) -> i32;
+        fn snprintf(buf: *mut u8, n: usize, fmt: *const c_char, ...) -> i32;
     }
-    let len = path.len();
-    unsafe {
-        snprintf(path.as_mut_ptr(), len, c"/proc/self/fdinfo/%u".as_ptr(), fd);
-    }
-    let path = path.map(|c| c as u8);
+    let fmt = c"/proc/self/fdinfo/%u";
+    unsafe { snprintf(path.as_mut_ptr(), path.len(), fmt.as_ptr(), fd) };
     let file = File::open_path(CStr::from_bytes_until_nul(&path).map_err(|_| -9)?).ok_or(-9)?;
     let mut result = Err(-22);
     fields(&file, |line| {
@@ -241,7 +225,7 @@ pub(super) unsafe fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         }
     }
     if !registered {
-        let uid = raw(nr(102, 174), 0, 0, 0, 0, 0, 0) as u32;
+        let uid = linux!(102, 174, 0, 0, 0, 0, 0, 0) as u32;
         ids(0, |pid| {
             if same_uid(pid, uid) {
                 group(pid)

@@ -43,7 +43,6 @@ name = "bpftime_attach_base"
 version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
- "bpftime_kernel_user_map",
  "bpftime_perf_event",
  "bpftime_runtime",
 ]
@@ -84,6 +83,7 @@ dependencies = [
 name = "bpftime_perf_event"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
 ]

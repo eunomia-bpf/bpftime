@@ -68,7 +68,7 @@ impl Tls {
             return;
         };
         let fill = |buf: &mut [u8]| file.read(buf);
-        maps::headers::<8192>(fill, |lo, hi, perms, line| {
+        bpftime_attach_common::headers::<8192>(fill, |lo, hi, perms, line| {
             let Some((addr, len)) = region(lo, hi, perms, line) else {
                 return false;
             };
@@ -119,6 +119,6 @@ impl Tls {
 #[test]
 fn named_thread_mapping() {
     let line = b"1000-3000 rw-p 00000000 00:00 0 [anon:worker]\n";
-    let (lo, hi, perms) = maps::header(&mut line.split(|&b| b == b' ')).unwrap();
-    assert_eq!(region(lo, hi, perms, line), Some((4096, 8192)));
+    let (vma, _) = bpftime_attach_common::maps::parse(line).unwrap();
+    assert_eq!(region(vma.lo, vma.hi, vma.perms, line), Some((4096, 8192)));
 }

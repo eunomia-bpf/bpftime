@@ -10,14 +10,11 @@ autotests = false
 path = "lib.rs"
 
 [dependencies]
-bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
 bpftime_runtime = { path = "../../runtime" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 bpftime_attach_common = { path = "../common" }
 
 [features]
-native-tests = ["dep:bpftime_kernel_user_map"]
+native-tests = ["bpftime_perf_event/native-tests"]
 
 [[test]]
 name = "tailcall"

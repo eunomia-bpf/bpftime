@@ -41,14 +41,13 @@ impl Lease {
             let word = ((target as u64) << 32) | (self.0 as u64 + 1);
             let old = cell.swap(word, AcqRel);
             core::mem::forget(self);
-            drop(decode(old));
+            release(old);
         }
     }
     pub(super) fn get(fd: i32) -> Option<(Self, i32)> {
         let cell = FDS.get(fd as usize)?;
         let word = cell.load(Acquire);
-        let i = (word as u32).checked_sub(1)? as usize;
-        let s = SLOTS.get(i)?;
+        let (i, s) = slot(word)?;
         s.refs
             .try_update(AcqRel, Acquire, |r| {
                 (r > 0 && r < WRITING - 1).then(|| r + 1)
@@ -68,14 +67,19 @@ impl Drop for Lease {
         }
     }
 }
-fn decode(word: u64) -> Option<Lease> {
+fn slot(word: u64) -> Option<(usize, &'static Slot)> {
     let i = (word as u32).checked_sub(1)? as usize;
-    Some(Lease(i, SLOTS.get(i)?))
+    Some((i, SLOTS.get(i)?))
 }
-pub(super) fn close(fd: i32) {
+fn release(word: u64) {
+    if let Some((i, s)) = slot(word) {
+        drop(Lease(i, s));
+    }
+}
+pub fn close(fd: i32) {
     if let Some(cell) = FDS.get(fd as usize) {
         if cell.load(Acquire) != 0 {
-            drop(decode(cell.swap(0, AcqRel)))
+            release(cell.swap(0, AcqRel));
         }
     }
 }

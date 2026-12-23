@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-use super::{entry::_frida_g_object_unref, null_mut, Addr, Manager, Ptr, Str};
+use super::{entry::_frida_g_object_unref, null_mut, Manager, Ptr};
+use bpftime_attach_common::{target, Str};
 use core::{ffi::CStr, ptr::NonNull};
 
 type Module = NonNull<core::ffi::c_void>;
@@ -85,22 +86,17 @@ impl Manager {
 
 // Resolve and validate against the same retained image. Looking it up again
 // by basename could select a different image with the same file name.
-unsafe fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Ptr {
-    let Some(main) = gum_process_get_main_module() else {
-        return null_mut();
-    };
-    let Some(exe) = nonempty(gum_module_get_path(main)) else {
-        return null_mut();
-    };
+unsafe fn resolve(name: Str, key: &CStr) -> Result<Ptr, i32> {
+    let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
+    let main = gum_process_get_main_module().ok_or(-2)?;
+    let exe = nonempty(gum_module_get_path(main)).ok_or(-2)?;
     let path = nonempty(name)
         .filter(|n| !same_file(n, exe))
         .unwrap_or(exe)
         .as_ptr();
-    let Some(m) =
-        gum_module_load(path, null_mut()).or_else(|| gum_process_find_module_by_name(path))
-    else {
-        return null_mut();
-    };
+    let m = gum_module_load(path, null_mut())
+        .or_else(|| gum_process_find_module_by_name(path))
+        .ok_or(-2)?;
     let address = gum_module_get_range(m)
         .as_ref()
         .filter(|r| r[0] != 0)
@@ -111,10 +107,10 @@ unsafe fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Pt
             matches!(query, Query::Contains(_, true))
         });
     _frida_g_object_unref(m.as_ptr());
-    address.unwrap_or(0) as Ptr
+    Ok(address.unwrap_or(0) as Ptr)
 }
 
-unsafe fn is_module_mapped(name: Str) -> bool {
+pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
     nonempty(name).is_none_or(|n| {
         (0.._dyld_image_count())
             .filter_map(|i| nonempty(_dyld_get_image_name(i)))
@@ -122,12 +118,13 @@ unsafe fn is_module_mapped(name: Str) -> bool {
     })
 }
 
-#[forbid(unsafe_code)]
-fn symbolic(_: &CStr, _: &CStr) -> Option<usize> {
-    None
+/// # Safety
+/// Supply a valid C string and writable address slot.
+pub unsafe extern "C" fn bpftime_uprobe_parse(_: Ptr, arg: Str, out: *mut Ptr) -> i32 {
+    bpftime_uprobe_target(arg, [0; 4096].as_mut_ptr(), out)
 }
-#[forbid(unsafe_code)]
-fn bpftime_uprobe_path(p: Str, _: *mut [u8; 4096]) -> Str {
-    p
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: *mut u8, out: *mut Ptr) -> i32 {
+    target::parse(arg, path, out, |module, key| resolve(module.cast(), key))
 }
-include!("../../common/uprobe.rs");

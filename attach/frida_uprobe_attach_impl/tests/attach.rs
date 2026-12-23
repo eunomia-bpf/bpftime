@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 include!("common.rs");
+use bpftime_attach_base::{enter, process_attach_callbacks_suppressed};
 
 #[no_mangle]
 #[inline(never)]
@@ -48,10 +49,12 @@ unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
 }
 
 unsafe extern "C" fn detach(m: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-    (*m.cast::<Manager>())
-        .detach_address(TARGET)
-        .err()
-        .unwrap_or(0)
+    let owner = &mut *m.cast::<Manager>();
+    owner.detach_address(TARGET).err().unwrap_or(0)
+}
+
+unsafe fn watch(m: &mut Manager, kind: i32, data: *mut Capture) -> Result<i32, i32> {
+    m.attach(TARGET, kind, capture, data.cast())
 }
 
 unsafe fn observe() {
@@ -63,13 +66,9 @@ unsafe fn observe() {
     for (kind, by_id) in [(6, true), (7, true), (7, false)] {
         a.hits = 0;
         b.hits = 0;
-        let first = m
-            .attach(TARGET, kind, capture, (&raw mut a).cast())
-            .unwrap();
+        let first = watch(&mut m, kind, &raw mut a).unwrap();
         assert_eq!(call(1, 2), 4);
-        let second = m
-            .attach(TARGET, kind, capture, (&raw mut b).cast())
-            .unwrap();
+        let second = watch(&mut m, kind, &raw mut b).unwrap();
         assert_eq!(call(2333, 6666), 11332);
         assert_eq!((a.hits, b.hits), (2, 1));
         for c in [&a, &b] {
@@ -79,10 +78,7 @@ unsafe fn observe() {
                 assert_eq!(c.regs[2], 11332);
             }
         }
-        assert_eq!(
-            m.attach(TARGET, 1008, capture, (&raw mut a).cast()),
-            Err(-17)
-        );
+        assert_eq!(watch(&mut m, 1008, &raw mut a), Err(-17));
         if by_id {
             m.detach(first).unwrap();
             m.detach(second).unwrap();
@@ -92,8 +88,8 @@ unsafe fn observe() {
         assert_eq!(call(1, 2), 4);
         assert_eq!((a.hits, b.hits), (2, 1));
     }
-    let id = m.attach(TARGET, 6, capture, (&raw mut a).cast()).unwrap();
-    m.attach(TARGET, 7, capture, (&raw mut b).cast()).unwrap();
+    let id = watch(&mut m, 6, &raw mut a).unwrap();
+    watch(&mut m, 7, &raw mut b).unwrap();
     let generation = (*state).generation;
     for i in 0..100 {
         let j = 100 - i;
@@ -113,9 +109,7 @@ unsafe fn observe() {
     // Keep a single pointer for the callback and setup reborrows.
     let owner = &raw mut m;
     (*owner).attach(TARGET, 6, detach, owner.cast()).unwrap();
-    (*owner)
-        .attach(TARGET, 6, capture, (&raw mut a).cast())
-        .unwrap();
+    watch(&mut (*owner), 6, &raw mut a).unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(call(2, 3), 7);
     assert_eq!((a.hits, b.hits), (103, 101));
@@ -192,16 +186,10 @@ unsafe fn overrides() {
         assert_eq!(set(3) as i64, -22);
         result
     };
-    let callbacks = (set, replace);
+    let mut callbacks = (set, replace);
+    let data = (&raw mut callbacks).cast();
     for by_id in [false, true] {
-        let id = m
-            .attach(
-                TARGET,
-                1008,
-                filter,
-                (&raw const callbacks).cast_mut().cast(),
-            )
-            .unwrap();
+        let id = m.attach(TARGET, 1008, filter, data).unwrap();
         assert_eq!(invoke(1, 2), 4);
         *__errno_location() = 2;
         assert_eq!(invoke(4, 5), 9);
@@ -250,8 +238,8 @@ unsafe fn short_target() {
     let mut m = Manager::new(false);
     let mut a = Capture::default();
     let data = (&raw mut a).cast();
-    let id = m.attach(TARGET, 6, capture, data).unwrap();
     let mut attach = |p| m.attach(p, 6, capture, data);
+    let id = attach(TARGET).unwrap();
     #[cfg(target_arch = "x86_64")]
     {
         extern "C" {
@@ -286,9 +274,14 @@ extern "C" {
     fn _frida_g_free(p: Str);
 }
 
+fn parse(spec: &CStr) -> (i32, Ptr) {
+    let mut addr = null_mut();
+    let rc = unsafe { bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr) };
+    (rc, addr)
+}
+
 unsafe fn resolve() {
     let mut manager = Manager::new(false);
-    let mut addr = null_mut();
     for s in [
         c"aaa:",
         c"not-a-number",
@@ -296,21 +289,14 @@ unsafe fn resolve() {
         c"",
         c"99999999999999999999999999",
     ] {
-        assert_eq!(
-            bpftime_frida::bpftime_uprobe_parse(null_mut(), s.as_ptr(), &mut addr),
-            -22
-        );
+        assert_eq!(parse(s).0, -22);
     }
     let spec = CString::new((TARGET as usize).to_string()).unwrap();
-    assert_eq!(
-        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
-        0
-    );
+    let (rc, addr) = parse(&spec);
+    assert_eq!(rc, 0);
     assert_eq!(addr, TARGET);
     let mut hit = Capture::default();
-    let id = manager
-        .attach(addr, 6, capture, (&raw mut hit).cast())
-        .unwrap();
+    let id = watch(&mut manager, 6, &raw mut hit).unwrap();
     assert_eq!(call(1, 2), 4);
     assert_eq!(hit.regs[..2], [1, 2]);
     manager.detach(id).unwrap();
@@ -341,9 +327,7 @@ unsafe fn resolve() {
     assert!(offset < end);
     let resolve = |module: &CStr, n: usize| {
         let spec = CString::new(format!("{}:{n}", module.to_str().unwrap())).unwrap();
-        let mut addr = null_mut();
-        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr);
-        addr
+        parse(&spec).1
     };
     assert_eq!(resolve(c"", offset), TARGET);
     assert!(!resolve(c"", end - 1).is_null());
@@ -352,13 +336,8 @@ unsafe fn resolve() {
     assert!(resolve(c"/missing.so", 0).is_null());
     #[cfg(target_os = "linux")]
     {
-        let path = CString::new(
-            std::env::current_exe()
-                .unwrap()
-                .as_os_str()
-                .as_encoded_bytes(),
-        )
-        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let path = CString::new(exe.as_os_str().as_encoded_bytes()).unwrap();
         for p in [c"/proc/self/exe", &path] {
             assert_eq!(resolve(p, offset), TARGET);
             assert!(resolve(p, usize::MAX).is_null());
@@ -404,13 +383,9 @@ unsafe fn mappings() {
         rx.byte_add(0x123)
     );
     assert_eq!(mprotect(ro.byte_add(n), n, 0), 0);
-    let range = CString::new(format!(
-        "/proc/{}/map_files/{:x}-{:x}",
-        std::process::id(),
-        ro as usize,
-        ro as usize + 2 * n
-    ))
-    .unwrap();
+    let pid = std::process::id();
+    let (lo, hi) = (ro as usize, ro as usize + 2 * n);
+    let range = CString::new(format!("/proc/{pid}/map_files/{lo:x}-{hi:x}")).unwrap();
     let mut buf = [0; 4096];
     let p = bpftime_frida::bpftime_uprobe_path(range.as_ptr(), buf.as_mut_ptr().cast());
     assert!(!p.is_null());
@@ -419,11 +394,8 @@ unsafe fn mappings() {
     let pc = std::thread::Builder::new()
         .stack_size(16 * 1024)
         .spawn(move || {
-            let mut addr = null_mut();
-            assert_eq!(
-                bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
-                0
-            );
+            let (rc, addr) = parse(&spec);
+            assert_eq!(rc, 0);
             addr as usize
         })
         .unwrap()
@@ -457,9 +429,8 @@ unsafe fn trace(target: Ptr, chain: unsafe extern "C" fn(u64) -> u64, fuzzy: boo
         frames: [0; 16],
         n: 0,
     };
-    (*owner)
-        .attach(target, 6, walk, (&raw mut w).cast())
-        .unwrap();
+    let data = (&raw mut w).cast();
+    (*owner).attach(target, 6, walk, data).unwrap();
     assert_eq!(chain(5), 20);
     assert!(w.n > 0);
     let frames = &w.frames[..w.n];
@@ -498,21 +469,11 @@ unsafe fn backtrace(skip_symbol_test: bool) {
     let path = concat!(env!("OUT_DIR"), "/fixture.dylib");
     let name = CString::new(path).unwrap();
     #[cfg(target_os = "linux")]
-    let parse = || {
-        let spec = CString::new(format!("{path}:16")).unwrap();
-        bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut null_mut())
-    };
+    let spec = CString::new(format!("{path}:16")).unwrap();
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(
-            bpftime_frida::bpftime_uprobe_parse(
-                null_mut(),
-                c"/missing.so:16".as_ptr(),
-                &mut null_mut()
-            ),
-            -2
-        );
-        assert_eq!(parse(), -2);
+        assert_eq!(parse(c"/missing.so:16").0, -2);
+        assert_eq!(parse(&spec).0, -2);
         assert!(!std::fs::read_to_string("/proc/self/maps")
             .unwrap()
             .contains(path));
@@ -520,7 +481,7 @@ unsafe fn backtrace(skip_symbol_test: bool) {
     let h = dlopen(name.as_ptr(), 2);
     assert!(!h.is_null());
     #[cfg(target_os = "linux")]
-    assert_eq!(parse(), 0);
+    assert_eq!(parse(&spec).0, 0);
     let leaf = dlsym(h, c"leaf".as_ptr());
     let chain = dlsym(h, c"chain".as_ptr());
     assert!(!chain.is_null() && !leaf.is_null());
@@ -554,10 +515,7 @@ unsafe fn failures() {
             .count()
     };
     session(|ctx| {
-        assert_eq!(
-            bpftime_progs_create(0, [0xb7u64, 0x95].as_ptr().cast(), 2, c"prog".as_ptr(), 0),
-            0
-        );
+        publish_program(c"prog", &[0xb7, 0x95]);
         assert_eq!(bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0), 1);
         link(1, 2);
         scan(ctx, 2);
@@ -572,11 +530,7 @@ unsafe fn failures() {
         bpftime_close(0);
     });
     session(|ctx| {
-        let bad: [u64; 2] = [99999 << 32 | 0x85, 0x95];
-        assert_eq!(
-            bpftime_progs_create(0, bad.as_ptr().cast(), 2, c"bad".as_ptr(), 0),
-            0
-        );
+        publish_program(c"bad", &[99999 << 32 | 0x85, 0x95]);
         scan(ctx, 1);
         assert!(bpftime_program(ctx, 0).is_null());
     });

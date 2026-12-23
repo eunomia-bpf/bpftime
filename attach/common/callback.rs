@@ -7,8 +7,10 @@ extern "C" {
     pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
 }
 
-#[allow(dead_code)]
-unsafe fn enter() -> Option<*mut Callbacks> {
+/// # Safety
+/// Reset the thread's depth after the outermost callback returns.
+#[inline]
+pub unsafe fn enter() -> Option<*mut Callbacks> {
     if process_attach_callbacks_suppressed.load(core::sync::atomic::Ordering::Acquire) {
         return None;
     }
