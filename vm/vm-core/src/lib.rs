@@ -75,17 +75,22 @@ impl<T> Slot<T> {
         }
     }
 
-    fn claim(pool: &[Self]) -> Option<&Self> {
-        pool.iter().find(|s| {
+    fn claim(pool: &'static [Self]) -> Option<Claim<T>> {
+        let slot = pool.iter().find(|s| {
             !s.taken.load(Ordering::Relaxed)
                 && s.taken
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
-        })
+        })?;
+        Some(Claim(slot))
     }
+}
 
-    fn release(&self) {
-        self.taken.store(false, Ordering::Release);
+struct Claim<T: 'static>(&'static Slot<T>);
+
+impl<T> Drop for Claim<T> {
+    fn drop(&mut self) {
+        self.0.taken.store(false, Ordering::Release);
     }
 }
 
@@ -99,7 +104,7 @@ pub struct Vm {
     raw: Backend,
     helpers: patch::Helpers,
     image: Option<(aot::Image, aot::Entry)>,
-    slot: &'static Slot<MaybeUninit<Vm>>,
+    slot: Claim<MaybeUninit<Vm>>,
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
@@ -110,20 +115,13 @@ fn message(out: ErrorOut, reason: &CStr) {
     }
 }
 
-// The uBPF call must return only null or a malloc-owned diagnostic.
-#[allow(unsafe_code)]
-unsafe fn with_error<T>(out: ErrorOut, call: impl FnOnce(&mut Diagnostic) -> T) -> T {
-    let mut err = None;
-    let result = call(&mut err);
-    if let Some(reason) = err {
-        match out {
-            Some(out) => {
-                out.write(err);
-            }
-            None => unsafe { free(reason.as_ptr().cast()) },
-        }
+impl Drop for Vm {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        self.image = None;
+        unsafe { ubpf_destroy(self.raw) };
+        // The slot claim drops last, after all backend access.
     }
-    result
 }
 
 #[no_mangle]
@@ -136,13 +134,13 @@ pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
         return null_mut();
     };
     let Some(raw) = (unsafe { ubpf_create() }) else {
-        slot.release();
         return null_mut();
     };
-    unsafe { ubpf_set_error_print(raw, silent) };
-    unsafe { ubpf_set_instruction_limit(raw, 1_000_000, None) };
+    // The claim grants exclusive storage and moves into the initialized VM.
     unsafe {
-        (*slot.storage.get()).write(Vm {
+        ubpf_set_error_print(raw, silent);
+        ubpf_set_instruction_limit(raw, 1_000_000, None);
+        (*slot.0.storage.get()).write(Vm {
             slot,
             raw,
             helpers: patch::Helpers::new(),
@@ -154,12 +152,10 @@ pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
-    let Some(v) = (unsafe { vm.as_mut() }) else {
-        return;
-    };
-    v.image = None;
-    unsafe { ubpf_destroy(v.raw) };
-    v.slot.release();
+    if !vm.is_null() {
+        // Move ownership out before Drop makes the slot available for reuse.
+        drop(unsafe { vm.read() });
+    }
 }
 
 #[no_mangle]
@@ -170,10 +166,8 @@ pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error
         _ if code.is_null() => (-1, c"Null bytecode"),
         (_, Err(err)) => err,
         (Some(v), Ok(n)) => {
-            return v.load(
-                unsafe { core::slice::from_raw_parts(code.cast(), n) },
-                error,
-            )
+            let code = unsafe { core::slice::from_raw_parts(code.cast(), n) };
+            return v.load(code, error);
         }
     };
     message(error, reason);
