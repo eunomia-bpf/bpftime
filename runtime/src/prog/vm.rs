@@ -49,15 +49,21 @@ pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
         audit::neutralize(code);
     }
     p.vm = ebpf_create(backend).cast();
-    ebpf_register_data_bounds_check(p.vm.cast(), Some(in_segment), null_mut());
-    let vm = p.vm.cast::<Vm>().as_mut();
-    ebpf_set_lddw_helpers(vm, Some(map_ptr_by_fd), None, Some(map_val), None, None);
+    if let Some(vm) = p.vm.cast::<Vm>().as_mut() {
+        vm.set_data_bounds_check(Some(in_segment));
+        vm.set_lddw_helpers(Some(map_ptr_by_fd), None, Some(map_val), None, None);
+    }
 }
 
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
     let slot = some_or_return!(p.helpers.get_mut(id as usize), INVALID);
-    let label = if name.is_null() { c"".as_ptr() } else { name };
-    let rc = ebpf_register(p.vm.cast(), id, label, func);
+    let vm = some_or_return!(p.vm.cast::<Vm>().as_mut(), -1);
+    let label = if name.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(name)
+    };
+    let rc = vm.register(id, label, func);
     if rc == 0 {
         p.signal_ready = false;
         *slot = audit::registered(signal_safe(id, func.cast()));
@@ -89,7 +95,8 @@ pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: *const u8, len: usize
     p.reset(true);
     p.native = None;
     p.loaded = false;
-    let Some(f) = ebpf_load_aot_object(p.vm.cast(), data, len) else {
+    let vm = p.vm.cast::<Vm>().as_mut();
+    let Some(f) = vm.and_then(|v| v.load_aot_object(data, len)) else {
         program_error(p, c"Program %s AOT load failed", -1, false);
         return -1;
     };
@@ -102,44 +109,46 @@ pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     p.loaded = false;
     if destroy || p.aot || p.native.is_none() {
         p.native = None;
-        ebpf_unload_code(p.vm.cast());
+        if let Some(vm) = p.vm.cast::<Vm>().as_mut() {
+            vm.unload();
+        }
     }
     if destroy {
         ebpf_destroy(p.vm.cast());
     }
     0
 }
-pub unsafe fn rs_load(p: Program, signal: bool, mut backend: Name) -> i32 {
+pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     return_if!(p.is_null() || !p.is_aligned(), INVALID);
     let len = some_or_return!((*p).code_len(), INVALID);
     let device = (*p).cuda || (*p).rocm;
     let vm = (*p).vm.cast::<Vm>();
     // Additional links must not write state visible to armed traps.
-    match signal {
+    let jit = match signal {
         true if (*p).signal_ready => return 0,
         true if !(*p).loaded => return INVALID,
         // The VM still reports uBPF when the signal handler runs an AOT image.
-        true if (*p).aot && (*p).native.is_some() => backend = core::ptr::null(),
-        true => backend = ebpf_get_vm_name(vm.as_ref()),
+        true if (*p).aot && (*p).native.is_some() => None,
+        true => vm.as_ref().map(|_| Vm::NAME.to_bytes()),
         false => {
             (*p).reset(false);
             (*p).loaded = false;
             // Device backends consume the original instructions and resolve their own helpers.
             if !device {
-                let rc = ebpf_load(vm, (*p).data, len, null_mut());
+                let rc = ebpf_load(vm, (*p).data, len, None);
                 if rc < 0 {
                     program_error(&*p, c"Program %s load failed (%d)", rc, false);
                     return rc;
                 }
             }
+            (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes())
         }
-    }
+    };
     let words = instructions((*p).data, (*p).count);
-    let jit = (!backend.is_null()).then(|| CStr::from_ptr(backend).to_bytes());
     // A signal link requires both the bytecode audit and the actual
     // relocated helper implementations to pass before it can be armed.
-    let external =
-        device || ((*p).aot && (!signal || !ebpf_aot_signal_safe(vm.as_ref(), signal_safe)));
+    let external = device
+        || ((*p).aot && (!signal || vm.as_ref().is_none_or(|v| !v.aot_signal_safe(signal_safe))));
     let (pc, bits) = audit::validate(words.clone(), &(*p).helpers, signal, jit, external);
     let rejected = (pc as usize) < words.len();
     if !signal {
@@ -153,7 +162,7 @@ pub unsafe fn rs_load(p: Program, signal: bool, mut backend: Name) -> i32 {
     }
     if !signal || (*p).native.is_none() {
         (*p).native = match jit {
-            Some(_) if pc >= 0 => ebpf_compile(vm, null_mut()),
+            Some(_) if pc >= 0 => vm.as_mut().and_then(Vm::compile),
             _ => None,
         };
     }

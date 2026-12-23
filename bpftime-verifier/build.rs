@@ -2,7 +2,6 @@
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(provider)");
-    println!("cargo:rustc-check-cfg=cfg(runtime)");
     let mut sources = vec![
         "native/bridge.cpp".into(),
         "ebpf-verifier/src/linux/linux_platform.cpp".into(),

@@ -48,7 +48,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         return Ok(());
     }
     type Helper = unsafe extern "C" fn(u32, usize, *mut i32) -> Name;
-    type Map = extern "C" fn(i32, &mut [u32; 4]) -> bool;
+    type Map = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
     type Report = unsafe extern "C" fn(*const u8, usize);
     unsafe extern "C" fn helper(group: u32, i: usize, id: *mut i32) -> Name {
         let cfg = &*bpftime_config();
@@ -64,15 +64,14 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
         let Some(h) = helper_entries(group).get(i) else {
             return null();
         };
-        *id = h.id as i32;
+        id.write(h.id as i32);
         h.name
     }
-    #[forbid(unsafe_code)]
-    extern "C" fn map(fd: i32, out: &mut [u32; 4]) -> bool {
+    unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
         let Ok((a, _)) = map_info(fd) else {
             return false;
         };
-        *out = [a.ty as u32, a.key_size, a.value_size, a.max_ents];
+        out.write([a.ty as u32, a.key_size, a.value_size, a.max_ents]);
         true
     }
     unsafe extern "C" fn report(p: *const u8, n: usize) {
