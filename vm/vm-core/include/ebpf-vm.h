@@ -28,27 +28,6 @@ extern "C" {
 #include "ebpf_inst.h"
 
 /**
- * @brief Default maximum number of instructions that a program can contain.
- */
-#if !defined(EBPF_MAX_INSTS)
-#define EBPF_MAX_INSTS 65536
-#endif
-
-/**
- * @brief Default maximum number of helper function that a program can call.
- */
-#if !defined(MAX_EXT_FUNCS)
-#define MAX_EXT_FUNCS 8192
-#endif
-
-/**
- * @brief Default stack size for the VM.
- */
-#if !defined(EBPF_STACK_SIZE)
-#define EBPF_STACK_SIZE 512
-#endif
-
-/**
  * @brief Opaque type for the ebpf VM.
  */
 struct ebpf_vm;

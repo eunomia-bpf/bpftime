@@ -4,8 +4,7 @@ use super::{
 };
 use core::ffi::{c_char, CStr};
 use core::fmt::NumBuffer;
-use core::mem::MaybeUninit;
-use core::ptr;
+use core::ptr::NonNull;
 
 extern "C" {
     pub fn ubpf_create() -> Option<Backend>;
@@ -17,17 +16,19 @@ extern "C" {
     );
     pub fn ubpf_register_data_bounds_check(vm: Backend, ctx: Ptr, check: super::BoundsFn) -> i32;
     pub fn ubpf_set_unwind_function_index(vm: Backend, idx: u32) -> i32;
-    pub fn ubpf_exec(vm: Backend, mem: Ptr, len: usize, out: *mut u64) -> i32;
+    pub fn ubpf_exec(vm: Backend, mem: Ptr, len: usize, out: NonNull<u64>) -> i32;
     pub fn ubpf_unload_code(vm: Backend);
-    pub fn ubpf_register(vm: Backend, id: u32, name: *const c_char, func: Ptr) -> i32;
-    fn ubpf_load(vm: Backend, code: Ptr, len: u32, error: &mut Diagnostic) -> i32;
+    pub fn ubpf_register(vm: Backend, id: u32, name: NonNull<c_char>, func: Ptr) -> i32;
+    fn ubpf_load(vm: Backend, code: NonNull<Insn>, len: u32, error: &mut Diagnostic) -> i32;
     pub fn ubpf_set_instruction_limit(vm: Backend, limit: u32, prev: Option<&mut u32>) -> i32;
     fn ubpf_set_jit_code_size(vm: Backend, size: usize) -> i32;
     fn ubpf_compile(vm: Backend, error: &mut Diagnostic) -> Jit;
 }
 
-fn diagnostic(error: PatchError, msg: &mut [u8; 96]) -> Option<&CStr> {
-    #![forbid(unsafe_code)]
+#[forbid(unsafe_code)]
+fn diagnostic(error: PatchError, out: ErrorOut) {
+    let Some(out) = out else { return };
+    let mut msg = [0; 96];
     let mut id_buf = NumBuffer::new();
     let (pc, reason, id) = match error {
         PatchError::Invalid(pc, reason) => (pc, reason, ""),
@@ -43,7 +44,9 @@ fn diagnostic(error: PatchError, msg: &mut [u8; 96]) -> Option<&CStr> {
     for (dst, byte) in msg.iter_mut().take(95).zip(bytes) {
         *dst = byte;
     }
-    CStr::from_bytes_until_nul(msg).ok()
+    if let Ok(reason) = CStr::from_bytes_until_nul(&msg) {
+        message(Some(out), reason);
+    }
 }
 
 // Never send interpreter faults to the host process's stderr by default.
@@ -53,7 +56,8 @@ pub unsafe extern "C" fn silent(_: Ptr, _: *const c_char, _: ...) -> i32 {
 
 // uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
 const MAX_INSNS: usize = 65_535;
-static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { Slot::empty() }; 4];
+const EMPTY: Insn = Insn::decode([0; 8]);
+static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { Slot::new([EMPTY; MAX_INSNS]) }; 4];
 
 #[forbid(unsafe_code)]
 pub fn instruction_count(len: u32) -> Result<usize, (i32, &'static CStr)> {
@@ -69,43 +73,34 @@ pub fn instruction_count(len: u32) -> Result<usize, (i32, &'static CStr)> {
 
 impl Vm {
     pub(super) fn load(&mut self, code: &[[u8; 8]], error: ErrorOut) -> i32 {
-        // Rust callers can pass instruction slices directly, bypassing the C length check.
-        let bytes = size_of_val(code);
-        if code.len() > MAX_INSNS || code.is_empty() {
+        if code.len() <= 256 {
+            return self.load_into(code, &mut [EMPTY; 256], error);
+        }
+        let Some(slot) = Slot::claim(&LARGE) else {
+            message(error, c"No large program buffer available");
+            return -1;
+        };
+        // SAFETY: the claim grants exclusive access until release below.
+        let buf = unsafe { &mut *slot.storage.get() };
+        let rc = self.load_into(code, buf, error);
+        slot.release();
+        rc
+    }
+
+    fn load_into(&mut self, code: &[[u8; 8]], buf: &mut [Insn], error: ErrorOut) -> i32 {
+        let Some(words) = buf.get_mut(..code.len()).filter(|s| !s.is_empty()) else {
+            return -22;
+        };
+        for (word, &bytes) in words.iter_mut().zip(code) {
+            *word = Insn::decode(bytes);
+        }
+        if let Err(reason) = self.helpers.patch(words) {
+            diagnostic(reason, error);
             return -22;
         }
-        let mut scratch = MaybeUninit::<[Insn; 256]>::uninit();
-        let (buf, slot) = if bytes > size_of_val(&scratch) {
-            let Some(slot) = Slot::claim(&LARGE) else {
-                message(error, c"No large program buffer available");
-                return -1;
-            };
-            (slot.storage.get().cast::<Insn>(), Some(slot))
-        } else {
-            (scratch.as_mut_ptr().cast::<Insn>(), None)
-        };
-        // SAFETY: Both buffers fit the selected prefix. Every Insn bit pattern is valid.
-        let words = unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), buf.cast(), code.len());
-            core::slice::from_raw_parts_mut(buf, code.len())
-        };
-        let rc = match self.helpers.patch(words) {
-            Ok(()) => unsafe {
-                with_error(error, |e| ubpf_load(self.raw, buf.cast(), bytes as u32, e))
-            },
-            Err(reason) => {
-                if error.is_some() {
-                    if let Some(msg) = diagnostic(reason, &mut [0; 96]) {
-                        message(error, msg);
-                    }
-                }
-                -22 // EINVAL
-            }
-        };
-        if let Some(slot) = slot {
-            slot.release();
-        }
-        rc
+        let len = size_of_val(words) as u32;
+        let ptr = NonNull::from(words).cast();
+        unsafe { with_error(error, |e| ubpf_load(self.raw, ptr, len, e)) }
     }
 }
 

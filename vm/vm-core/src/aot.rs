@@ -47,6 +47,20 @@ impl Drop for Image {
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
 #[forbid(unsafe_code)]
+fn layout(obj: &Object) -> Option<(usize, usize)> {
+    let next = obj.text.len().checked_next_multiple_of(8)?;
+    let mut size = next;
+    // x86-64 uses only absolute operands, so relocation needs just one pass.
+    if !cfg!(target_arch = "x86_64") {
+        obj.relocate(|_, _, branch| {
+            size = size.checked_add(if branch { VENEER } else { 0 })?;
+            Some(())
+        })?;
+    }
+    Some((next, size))
+}
+
+#[forbid(unsafe_code)]
 fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
     bytes.get_mut(offset..)?.first_chunk_mut()
 }
@@ -65,26 +79,28 @@ fn relocate(
         *used |= 1 << slot;
         let dest = if branch {
             let delta = next.checked_sub(off)?;
+            let end = next.checked_add(VENEER)?;
+            let stub = bytes.get_mut(next..end)?;
             if cfg!(target_arch = "riscv64") {
                 if delta >= 0x7fff_f800 {
                     return None;
                 }
+                // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
+                *at(stub, 0)? = 0x0102_b283_0000_0297u64.to_le_bytes();
+                *at(stub, 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
                 let pair = at(bytes, off)?;
                 let high = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64 & 0xfff) << 52);
                 *pair = (u64::from_le_bytes(*pair) | high).to_le_bytes();
-                // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
-                *at(bytes, next)? = 0x0102_b283_0000_0297u64.to_le_bytes();
-                *at(bytes, next + 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
             } else {
                 // AArch64 B/BL has a 26-bit word displacement.
                 if delta >= 1 << 27 {
                     return None;
                 }
+                *at(stub, 0)? = 0xd61f0200_58000050u64.to_le_bytes();
                 let insn = at(bytes, off)?;
                 *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
-                *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
             }
-            next += VENEER;
+            next = end;
             next - 8
         } else {
             off
@@ -98,21 +114,14 @@ pub unsafe fn ebpf_load_aot_object(vm: *mut Vm, src: *const u8, len: usize) -> J
     let vm = vm.as_mut()?;
     // Invalidate the entry on failure, but keep the old mapping alive through the copy.
     let _previous = vm.image.take();
-    if src.is_null() {
+    if src.is_null() || len < 64 {
         return None;
     }
     // Never re-read shared bytes after checking their structure.
     let copy = Image::writable(len)?;
     ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len);
     let obj = Object::parse(copy.0.as_ref())?;
-    #[forbid(unsafe_code)]
-    let next = obj.text.len().checked_next_multiple_of(8)?;
-    let mut size = next;
-    #[forbid(unsafe_code)]
-    obj.relocate(|_, _, branch| {
-        size = size.checked_add(if branch { VENEER } else { 0 })?;
-        Some(())
-    })?;
+    let (next, size) = layout(&obj)?;
     let mut image = Image::writable(size)?;
     let offset = relocate(&obj, &vm.helpers, image.0.as_mut(), next, &mut image.1)?;
     let start = image.0.cast::<u8>();
@@ -182,11 +191,21 @@ fn load_text_and_large_text() {
     run(&elf);
     const TEXT_SIZE: usize = 240 + 2 * 64 + 32;
     const RELA: usize = 240 + 5 * 64;
-    // Two code sections, wrong relocation name, wrong target, wrong bpf_main section.
-    for (field, value) in [(TEXT_SIZE, 12), (RELA, 1), (RELA + 44, 2), (110, 2)] {
+    // Truncated table, bad stride, duplicate text, and out-of-range section indices.
+    assert!(Object::parse(&elf[..elf.len() - 1]).is_none());
+    for (field, value) in [
+        (TEXT_SIZE, 12),
+        (RELA, 1),
+        (RELA + 44, 2),
+        (110, 2),
+        (58, 8),
+        (RELA + 44, 6),
+        (RELA + 40, 6),
+        (134, 6),
+    ] {
         let mut bad = elf;
         bad[field] = value;
-        assert!(Object::parse(&bad).is_none());
+        assert!(Object::parse(&bad).is_none(), "field {field}");
     }
     // Even a correctly named .rela.text must not target the empty section.
     (elf[RELA], elf[RELA + 44]) = (1, 2);
