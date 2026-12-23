@@ -353,7 +353,7 @@ unsafe fn raw_trace(arg: Ptr) -> Option<i32> {
 }
 
 fn regs() -> u64 {
-    let task = unsafe { current_task() };
+    let task = current_task();
     let offset = unsafe { AtomicU64::from_ptr(&raw mut (*bpftime_config()).task_offsets) }
         .load(Acquire) as u16;
     let mut stack = 0u64;

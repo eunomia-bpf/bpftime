@@ -175,37 +175,27 @@ On Linux x86-64 and AArch64, `bpf_get_current_task` (35) and
 `bpf_get_current_task_btf` (158) share `current_task()`. The syscall server
 [resolves offsets from kernel BTF](../syscall-server/src/btf.rs) when
 available and [publishes them together](../syscall-server/src/context.rs)
-in `task_offsets`. The fallback stack field is at byte 4096. Use
-`bpf_probe_read_kernel` to read fields.
+in `task_offsets`. The fallback stack field is at byte 4096.
 
-**Baseline.** [sys/task.rs](src/sys/task.rs) still reserves 32 `TaskSlot`
-entries. Each contains a 64 KiB task image and a 64 KiB stack. Both helpers
-return a mapped image while the thread holds a slot and zero if no slot is
-available. The limit applies to task reads, independently of callback admission.
+[Both helpers](src/sys/task.rs) return the same readable 64 KiB
+`SHARED_TASK` in `.bss`. Direct loads see only process-wide values. The
+runtime publishes aligned words when the layout changes and refreshes the
+TGID in the child after `fork()`. A saved address does not identify a thread.
 
-**Design in [#1806](https://github.com/eunomia-bpf/bpftime/pull/1806).**
-Delete the 4 MiB `POOL`, `USED` bitmap, thread index, `pthread_key_create` call and exit
-destructor. Return one opaque task address. Inside `probe()`, start with
-zero bytes and overlay only the parts of four fields intersecting the read.
+For the configured fields, `bpf_probe_read_kernel*` synthesizes bytes for
+the **reader's** thread or active perf sample. All other bytes read as zero.
 
-| Field | Value at read time |
-| --- | --- |
-| `stack` | Address of one shared, read-only, zero-filled 64 KiB `ZERO_STACK` |
-| `tp` / `fsbase` | Current thread pointer or the sample's saved base |
-| `pid` | Thread ID, low 32 bits of `identity()` |
-| `tgid` | Process ID, high 32 bits of `identity()` |
+| Field | Direct load | Probe read |
+| --- | --- | --- |
+| `stack` | Address of `ZERO_STACK` | Same address |
+| `tgid` | Live process TGID | Process or sample TGID |
+| `pid` | Zero | Thread or sample TID |
+| `tp` / `fsbase` | Zero | Thread pointer or sample's saved base |
 
-A saved task address resolves against the **reader's** thread or sample.
-Never use it for identity or dereference it directly. A direct load can fault.
-The zero stack itself remains readable. It has process lifetime and needs no
-per-thread storage. The read-only static occupies `.rodata` in the measured
-build, leaving no task pool in `.bss`.
-
-This removes the task-slot ceiling without a replacement allocator. #1806
-reported 4,096 of 4,096 concurrent readers succeeding, up from 32. Larger
-counts need no additional task slots. Static task storage falls from 4 MiB
-to 64 KiB (98.4% less). This is a storage comparison. Repeated warm reads
-pay for synthesis each time.
+The task image and the read-only, zero-filled 64 KiB `ZERO_STACK` in
+`.rodata` total 128 KiB, down from 4 MiB (96.9% less). There is no
+per-thread task storage or slot limit. [#1806](https://github.com/eunomia-bpf/bpftime/pull/1806)
+served all 4,096 concurrent readers, up from 32. Each probe pays for synthesis.
 
 The synthetic `x86_fsbase_write_task` and `tls_set` instruction windows each
 span 128 bytes. [`tp_stub`](src/prog/helpers.rs) encodes the effective

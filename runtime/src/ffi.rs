@@ -704,15 +704,20 @@ pub unsafe fn identity() -> u64 {
     return_if!((*t).host != 0, (*t).host);
     cold_identity(t)
 }
-#[cold]
-#[inline(never)]
-unsafe fn cold_identity(t: *mut HelperTls) -> u64 {
-    let id = local_identity();
+// Preserve namespace translation without the sample or notification worker's host override.
+pub(crate) fn live_identity() -> u64 {
+    let id = unsafe { local_identity() };
     #[cfg(target_os = "linux")]
-    let id = {
+    let id = unsafe {
         let root = &raw const (*agent_config()).host_procfs;
         procfs::host_identity(&*root.cast::<[u8; 1024]>(), id)
     };
+    id
+}
+#[cold]
+#[inline(never)]
+unsafe fn cold_identity(t: *mut HelperTls) -> u64 {
+    let id = live_identity();
     if FORK_STATUS == 0 {
         (*t).host = id;
     }
@@ -788,14 +793,28 @@ unsafe fn check_destination() -> bool {
 }
 
 fn synthetic(src: usize) -> bool {
-    sys::task::SUPPORTED && src >= 0xffff_0000_0000_0000
+    sys::task::SUPPORTED
+        && (src >= 0xffff_0000_0000_0000 || sys::task::offset(src) < sys::task::SIZE)
 }
 
 #[inline(never)]
 unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64 {
+    use sys::task::SIZE;
+    return_if!(dst < 4096 || synthetic(dst), -EFAULT);
+    let start = sys::task::offset(src);
+    if start < SIZE {
+        return_if!(n > SIZE - start, -EFAULT);
+        let mut buf = [0; 256];
+        for i in (0..n).step_by(buf.len()) {
+            let len = (n - i).min(buf.len());
+            return_if!(!sys::task::read(src + i, len, &mut buf), -EFAULT);
+            let rc = read_memory(0, dst + i, buf.as_ptr() as usize, len, checked);
+            return_if!(rc != 0, rc);
+        }
+        return 0;
+    }
     let stub = algorithms::tp_stub(src, tp_offset() as u32);
     let (offset, bytes) = some_or_return!(stub, -EFAULT);
-    return_if!(dst < 4096 || synthetic(dst), -EFAULT);
     return_if!(n > algorithms::STUB_SIZE - offset, -EFAULT);
     let mut stub = [0u8; algorithms::STUB_SIZE];
     stub[..8].copy_from_slice(&bytes);
@@ -820,13 +839,13 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     if !(*tls()).iter.is_null() {
         return probe_copy(0, dst, src, n, false);
     }
-    // Mapped task and stack bytes stay local even during remote replay.
-    #[cfg(target_os = "linux")]
-    if sys::task::contains(src, n) {
-        return read_memory(0, dst, src, n, check_destination());
-    }
     #[cfg(target_os = "linux")]
     let (pid, src) = {
+        // The shared zero stack stays local even during remote replay.
+        let stack = sys::task::ZERO_STACK.as_ptr() as usize;
+        if helpers::contains(stack, sys::task::SIZE, src, n) {
+            return read_memory(0, dst, src, n, check_destination());
+        }
         let t = tls();
         match sample() {
             Some(s) if s.pid > 0 => {
@@ -1988,6 +2007,7 @@ record!(AsyncFrame {
 });
 unsafe extern "C" fn after_fork() {
     owner::after_fork();
+    tls().write_bytes(0, 1);
     sys::task::after_fork();
     if let Some(k) = kernel() {
         (k.after_fork)();
@@ -2047,7 +2067,6 @@ unsafe extern "C" fn startup() {
     #[cfg(target_os = "linux")]
     sys::helpers::init_vdso();
     defaults();
-    sys::task::init();
     FORK_STATUS = pthread_atfork(0, 0, after_fork);
 }
 pub use segment::created as bpftime_created;

@@ -7,16 +7,13 @@ use crate::ffi::{HelperTls, LeaseFrame};
 use crate::prog::helpers::algorithms::{nanos, EFAULT};
 #[cfg(target_os = "linux")]
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicPtr, AtomicUsize};
+use core::sync::atomic::AtomicPtr;
 
-// Always available, including in a signal or when the task pool is full.
-// Only the task and stack pair needs a reservation in .bss.
 #[repr(C)]
 pub struct PerThread {
     pub helper: HelperTls,
     pub execution: platform::Tls,
     pub callbacks: Callbacks,
-    pub task: AtomicUsize,
     pub leases: AtomicPtr<LeaseFrame>,
 }
 #[cfg(target_os = "linux")]
@@ -80,9 +77,6 @@ core::arch::global_asm!(
     "jmp [rdi]"
 );
 // Project disjoint fields without borrowing mutable callback or helper state.
-pub(super) fn with_task<T>(f: impl FnOnce(&AtomicUsize) -> T) -> T {
-    f(unsafe { &(*local()).task })
-}
 pub(super) fn execution() -> &'static platform::Tls {
     unsafe { &(*local()).execution }
 }
@@ -185,7 +179,7 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
 #[cfg(target_os = "linux")]
 mod vdso {
     use super::*;
-    use core::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     pub(super) static CLOCK: AtomicUsize = AtomicUsize::new(0);
     pub(super) static CPU: AtomicUsize = AtomicUsize::new(0);
 
