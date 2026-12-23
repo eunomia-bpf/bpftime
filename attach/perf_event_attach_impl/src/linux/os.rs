@@ -91,7 +91,7 @@ impl<T> Table<T> {
     }
 }
 
-pub use maps::number;
+pub use bpftime_attach_common::number;
 
 #[forbid(unsafe_code)]
 pub(super) fn ticks(s: &[u8]) -> Option<u64> {
@@ -135,8 +135,7 @@ impl File {
         (fd >= 0).then(|| Self(fd))
     }
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        let len = buf.len();
-        unsafe { linux!(0, 63, self.0, buf.as_mut_ptr(), len, 0, 0, 0) }.max(0) as usize
+        linux::read(self.0 as i32, buf)
     }
 }
 pub fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {

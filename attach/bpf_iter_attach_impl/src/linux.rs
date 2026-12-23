@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-use bpftime_perf_event::{os::*, raw};
+use bpftime_attach_common::linux;
+use bpftime_perf_event::os::*;
 use bpftime_runtime::{
     bpftime_progs_create, iter_exec, iter_prepare, iter_release, pid_slots, ProgState, Seq, CAP,
 };
@@ -16,15 +17,6 @@ mod tests;
 use registry::{Lease, PROGRAM};
 use task::Layout;
 type Ptr = *mut u8;
-#[forbid(unsafe_code)]
-fn nr(x86: i64, arm: i64) -> i64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-
 struct Buffer(Ptr, usize);
 impl Buffer {
     fn new(n: usize) -> Result<Self, i32> {
@@ -39,13 +31,13 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
-            raw(nr(11, 215), self.0 as i64, self.1 as i64, 0, 0, 0, 0);
+            linux!(11, 215, self.0, self.1, 0, 0, 0, 0);
         }
     }
 }
 
 fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
-    let pid = unsafe { raw(nr(39, 172), 0, 0, 0, 0, 0, 0) } as i32;
+    let pid = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
     if dst.is_empty() || copy(pid, src, dst) {
         Ok(())
     } else {
@@ -56,50 +48,37 @@ fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
 /// # Safety
 /// The server owns the reserved descriptor and keeps the runtime session live.
 pub unsafe fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
-    let layout = match Layout::resolve(btf) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    let n = count as usize;
+    prepare(fd, btf, code, count as usize, name).unwrap_or_else(|e| e)
+}
+
+unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result<i32, i32> {
+    let layout = Layout::resolve(btf)?;
     if n == 0 || n > 1 << 20 {
-        return -22;
+        return Err(-22);
     }
     // Validate the exact private bytes handed to the VM, never the caller's
     // mutable mapping. The second half holds temporary control-flow states.
-    let memory = match Buffer::new(n * 16) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    // Private anonymous mmap is zero-filled, including the u64 state table.
+    let memory = Buffer::new(n * 16)?;
+    // The mapping is page-aligned and zero-filled. The slices are disjoint.
     let bytes = core::slice::from_raw_parts_mut(memory.0, n * 8);
-    if let Err(e) = from_caller(code, bytes) {
-        return e;
+    from_caller(code, bytes)?;
+    let states = core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n);
+    if !check::loads(bytes, states, &layout) {
+        return Err(-95);
     }
-    if !check::loads(
-        bytes,
-        core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n),
-        &layout,
-    ) {
-        return -95;
-    }
-    let p = match iter_prepare(fd, name, bytes) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+    let p = iter_prepare(fd, name, bytes)?;
     let Some(owner) = Lease::new(p, layout) else {
         iter_release(p);
-        return -28;
+        return Err(-28);
     };
     let id = bpftime_progs_create(fd, memory.0, n, name.as_ptr(), 26);
     if id >= 0 {
         owner.publish(id, PROGRAM)
     }
-    id
+    Ok(id)
 }
 
-pub fn close(fd: i32) {
-    registry::close(fd)
-}
+pub use registry::close;
 
 #[forbid(unsafe_code)]
 fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
@@ -135,12 +114,13 @@ pub unsafe fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
     let Some((owner, PROGRAM)) = Lease::get(prog) else {
         return -38;
     };
-    let target = match selector(ptr, len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    owner.publish(fd, target);
-    fd
+    match selector(ptr, len) {
+        Ok(target) => {
+            owner.publish(fd, target);
+            fd
+        }
+        Err(e) => e,
+    }
 }
 
 #[repr(C)]
@@ -201,26 +181,18 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     }
     // A fresh anonymous descriptor starts at offset zero. Positional writes
     // leave it there, ready for read(2), even on a partial write.
-    let fd = raw(nr(319, 279), c"iter/task".as_ptr() as i64, 1, 0, 0, 0, 0);
+    let fd = linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0);
     if fd < 0 {
         return Err(fd as i32);
     }
     let mut done = 0;
     while done < seq.used {
-        let n = raw(
-            nr(18, 68),
-            fd,
-            buf.0.add(done) as i64,
-            (seq.used - done) as i64,
-            done as i64,
-            0,
-            0,
-        );
+        let n = linux!(18, 68, fd, buf.0.add(done), seq.used - done, done, 0, 0);
         if n == -4 {
             continue;
         }
         if n <= 0 {
-            raw(nr(3, 57), fd, 0, 0, 0, 0, 0);
+            linux!(3, 57, fd, 0, 0, 0, 0, 0);
             return Err(if n == 0 { -5 } else { n as i32 });
         }
         done += n as usize;

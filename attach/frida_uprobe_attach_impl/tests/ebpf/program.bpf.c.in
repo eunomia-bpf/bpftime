@@ -20,47 +20,35 @@
 #endif
 
 #if defined(TEST_replace) || defined(TEST_ufunc)
-struct arg_list {
-	uint64_t args[6];
-};
+static uint64_t (*ufunc_call)(uint64_t id, uint64_t args) = (void *)1000;
 
-#define UFUNC_HELPER_ID_DISPATCHER 1000
-#define UFUNC_HELPER_ID_FIND_ID 1001
+#ifdef TEST_replace
+static uint64_t (*ufunc_find_func_id)(const char *name) = (void *)1001;
+#endif
 
-static const uint64_t (*ufunc_call)(uint64_t id, uint64_t arg_list) = (void *)
-	UFUNC_HELPER_ID_DISPATCHER;
-static const uint64_t (*ufunc_find_func_id)(const char *func_name) = (void *)
-	UFUNC_HELPER_ID_FIND_ID;
+static inline int add_func(int a, int b)
+{
+#ifdef TEST_replace
+	char name[] = "add_func";
+	uint64_t id = ufunc_find_func_id(name);
+#else
+	uint64_t id = 1;
+#endif
+	uint64_t args[6] = { a, b };
+	return ufunc_call(id, (uint64_t)args);
+}
 
-#define UFUNC_CALL_1(func, arg1)                                               \
-	({                                                                     \
-		struct arg_list argn = { 0 };                                  \
-		argn.args[0] = (uint64_t)arg1;                                 \
-		ufunc_call(func, (uint64_t) & argn);                           \
-	})
-
-// func: function id
-#define UFUNC_CALL_2(func, arg1, arg2)                                         \
-	({                                                                     \
-		struct arg_list argn = { 0 };                                  \
-		argn.args[0] = (uint64_t)arg1;                                 \
-		argn.args[1] = (uint64_t)arg2;                                 \
-		ufunc_call(func, (uint64_t) & argn);                           \
-	})
-
-#define UFUNC_CALL_NAME_1(func_name, arg1)                                     \
-	({                                                                     \
-		char funcname[] = func_name;                                   \
-		uint64_t func_id = ufunc_find_func_id(funcname);               \
-		UFUNC_CALL_1(func_id, arg1);                                   \
-	})
-
-#define UFUNC_CALL_NAME_2(func_name, arg1, arg2)                               \
-	({                                                                     \
-		char funcname[] = func_name;                                   \
-		uint64_t func_id = ufunc_find_func_id(funcname);               \
-		UFUNC_CALL_2(func_id, arg1, arg2);                             \
-	})
+static inline uint64_t print_func(char *str)
+{
+#ifdef TEST_replace
+	char name[] = "print_func";
+	uint64_t id = ufunc_find_func_id(name);
+#else
+	uint64_t id = 2;
+#endif
+	uint64_t args[6] = { (uint64_t)str };
+	return ufunc_call(id, (uint64_t)args);
+}
 #endif
 
 #if defined(TEST_filter)
@@ -84,16 +72,6 @@ uint64_t BPF_UPROBE(my_function, char *str, char c, long long parm1)
 	return OP_RESUME;
 }
 #elif defined(TEST_replace)
-static inline int add_func(int a, int b)
-{
-	return UFUNC_CALL_NAME_2("add_func", a, b);
-}
-
-static inline uint64_t print_func(char *str)
-{
-	return UFUNC_CALL_NAME_1("print_func", str);
-}
-
 SEC("uprobe")
 int BPF_UPROBE(my_function, int parm1, char *str, char c)
 {
@@ -106,25 +84,11 @@ struct data {
 	int b;
 } __attribute__((__packed__));
 
-#define FUNC_ADD 1
-#define FUNC_PRINT 2
-
-static inline int add_func(int a, int b)
-{
-	return UFUNC_CALL_2(FUNC_ADD, a, b);
-}
-
-static inline uint64_t print_func(char *str)
-{
-	return UFUNC_CALL_1(FUNC_PRINT, str);
-}
-
 SEC("uprobe")
 int bpf_main(struct data *d)
 {
-	// not support global value
+	// Pass stack storage because global string data is unavailable.
 	char str[] = "hello";
-	// print_func("hello") not support
 	uint64_t n = print_func(str);
 	int x = (int)n + d->a;
 	return add_func(x, 12);

@@ -2,17 +2,13 @@
 use super::*;
 
 impl State {
-    pub(super) fn reconcile(
-        &mut self,
-        now: u64,
-        clients: impl FnOnce() -> Option<&'static [AtomicI32]>,
-    ) {
+    pub(super) fn reconcile(&mut self, now: u64) {
         let pids = &mut self.processes;
         pids.clear();
         let mut registered = 0;
         if self.specs.iter().any(|s| s.target <= 0) {
             let me = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
-            for slot in clients().unwrap_or_default() {
+            for slot in unsafe { pid_slots(false) }.unwrap_or_default() {
                 let pid = slot.load(Acquire);
                 if pid > 0 && pid != me && !pids.contains(&pid) {
                     pids.push(pid);
@@ -91,8 +87,8 @@ impl State {
             tasks[j..=i].rotate_right(1);
         }
         let page = getpagesize().max(1) as usize;
-        let stack = bpftime_perf_event_stack();
-        let pages = bpftime_perf_event_pages(stack, page);
+        let stack = stack_bytes();
+        let pages = ring_pages(stack, page);
         let mut limit = [0u64; 2];
         let rc = unsafe { linux!(97, 163, 7, limit.as_mut_ptr(), 0, 0, 0, 0) };
         let max = match limit[0] {
@@ -290,14 +286,19 @@ impl Entry {
         Some((task, regs, time, stack().unwrap_or_default()))
     }
 }
+fn advance(cursor: &mut usize, len: usize) -> usize {
+    let start = *cursor % len;
+    *cursor = (start + 1) % len;
+    start
+}
+
 impl State {
     pub(super) fn drain(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
         let n = self.entries.len();
         if n == 0 {
             return;
         }
-        let start = self.cursor % n;
-        self.cursor = (start + 1) % n;
+        let start = advance(&mut self.cursor, n);
         let mut left = 256;
         let (before, after) = self.entries.split_at_mut(start);
         for e in after.iter_mut().chain(before) {
@@ -357,15 +358,11 @@ impl State {
             return;
         }
         let mut stack = [0; 8192];
-        let snap = (bpftime_perf_event_stack() as usize).min(8192);
+        let snap = (stack_bytes() as usize).min(8192);
         let main = self.wall.partition_point(|t| t.pid == t.tid);
         let (mut left, mut background) = (256, 16);
         let workers = (0..n)
-            .map(|_| {
-                let i = self.wall_cursor % n;
-                self.wall_cursor = (i + 1) % n;
-                i
-            })
+            .map(|_| advance(&mut self.wall_cursor, n))
             .filter(|&i| i >= main);
         for index in (0..main).chain(workers) {
             let Some(t) = self.wall.get_mut(index).filter(|t| t.due <= now) else {

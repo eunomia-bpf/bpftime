@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-extern crate bpftime_attach_base;
+
 #[cfg(frida)]
 use bpftime_frida::Manager;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 type Ptr = *mut c_void;
 type Str = *const c_char;
-include!("../../common/callback.rs");
 
 use bpftime_runtime::*;
 extern "C" {
@@ -49,8 +48,13 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
     assert!(bpftime_rs_shm_remove(name.as_ptr()));
 }
 
+unsafe fn publish_program(name: &CStr, code: &[u64]) {
+    let fd = bpftime_progs_create(0, code.as_ptr().cast(), code.len(), name.as_ptr(), 0);
+    assert_eq!(fd, 0);
+}
+
 unsafe fn link(event: i32, fd: i32) {
-    assert_eq!(set_event_enabled(event,true), 0);
+    assert_eq!(set_event_enabled(event, true), 0);
     assert_eq!(attach_link(fd, event, 0, None, 0), fd);
 }
 

@@ -47,7 +47,8 @@ unsafe extern "C" {
     pub(super) fn _frida_g_object_unref(object: Ptr);
 }
 
-include!("../../common/callback.rs");
+use bpftime_attach_base::enter;
+use bpftime_runtime::{bpftime_callback_state, Callbacks, Override};
 
 pub(super) unsafe extern "C" fn stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {
     if frames.is_null() || cap == 0 {
@@ -63,13 +64,11 @@ impl Manager {
             return 0;
         }
         let mut array = ReturnAddresses::default();
-        unsafe {
-            let cpu = (*bpftime_callback_state()).cpu_context;
-            if cpu.is_null() {
-                return 0;
-            }
-            gum_backtracer_generate(self.tracer, cpu, &mut array);
+        let cpu = unsafe { (*bpftime_callback_state()).cpu_context };
+        if cpu.is_null() {
+            return 0;
         }
+        unsafe { gum_backtracer_generate(self.tracer, cpu, &mut array) };
         let n = frames.len().min(array.len as usize).min(array.items.len());
         frames[..n].copy_from_slice(&array.items[..n]);
         n
@@ -110,7 +109,12 @@ unsafe fn invoke(cpu: *const u64, entry: Target, kind: u32, state: *mut Callback
     let regs_ptr = (&raw mut regs).cast();
     (*state).cpu_context = if kind == LEAVE { ptr::null() } else { cpu };
     let saved = (*state).ip;
-    let (mut cb, addr) = probe::route(&*entry, kind);
+    let addr = if kind == OVERRIDE {
+        0
+    } else {
+        (*entry).function as usize
+    };
+    let mut cb = (*entry).head(kind).load(Acquire);
     while let Some(link) = cb.as_ref() {
         // A callback can detach any link, including itself. Reload from TLS.
         (*state).next_callback = link.next.load(Acquire).cast();
@@ -192,15 +196,14 @@ pub(super) fn alloc<T>() -> Result<NonNull<T>, i32> {
         .ok_or(ENOMEM)
 }
 
-pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> i32 {
-    let mut entry = *slot;
-    if entry.is_null() {
-        let Ok(e) = alloc::<Entry>() else {
-            return ENOMEM;
-        };
-        entry = e.as_ptr();
+pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> Result<Target, i32> {
+    let entry = if slot.is_null() {
+        let entry = alloc::<Entry>()?.as_ptr();
         (*entry).function = addr;
-    }
+        entry
+    } else {
+        *slot
+    };
     gum_interceptor_begin_transaction(gum);
     let err = if kind == OVERRIDE {
         let options = Options([0; 5], entry);
@@ -229,10 +232,16 @@ pub(super) unsafe fn arm(gum: Ptr, slot: &mut Target, addr: Ptr, kind: u32) -> i
     gum_interceptor_end_transaction(gum);
     if err == 0 {
         *slot = entry;
-    } else if (*slot).is_null() {
+        return Ok(entry);
+    }
+    if slot.is_null() {
         _frida_g_free(entry.cast());
     }
-    err
+    Err(if matches!(err, ENOMEM | -17) {
+        err
+    } else {
+        -22
+    })
 }
 
 pub(super) unsafe fn release(cb: Node) {
@@ -257,23 +266,23 @@ pub(super) unsafe fn disarm(gum: Ptr, entry: Target) {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        // Stop dispatch before releasing the links it can observe.
-        unsafe {
-            for entry in &mut self.targets {
-                while let Some(e) = entry.as_ref() {
-                    disarm(self.gum, core::mem::replace(entry, e.next));
-                }
+        // The owner has quiesced callbacks. Detach all targets before freeing links.
+        for entry in &mut self.targets {
+            while let Some(e) = unsafe { entry.as_ref() } {
+                let target = core::mem::replace(entry, e.next);
+                unsafe { disarm(self.gum, target) };
             }
-            for link in &mut self.links {
-                while let Some(cb) = link.as_ref() {
-                    release(core::mem::replace(link, cb.by_id));
-                }
-            }
-            if !self.tracer.is_null() {
-                _frida_g_object_unref(self.tracer);
-            }
-            _frida_g_object_unref(self.gum);
         }
+        for link in &mut self.links {
+            while let Some(cb) = unsafe { link.as_ref() } {
+                let node = core::mem::replace(link, cb.by_id);
+                unsafe { release(node) };
+            }
+        }
+        if !self.tracer.is_null() {
+            unsafe { _frida_g_object_unref(self.tracer) };
+        }
+        unsafe { _frida_g_object_unref(self.gum) };
     }
 }
 
@@ -322,7 +331,7 @@ fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
     };
     let cpu = [0u64; 34];
     e.function = cpu.as_ptr().cast_mut().cast();
-    let kind = probe::kind(ty).unwrap();
+    let kind = kind(ty).unwrap();
     let mut link = Link {
         next: AtomicPtr::default(),
         by_id: null_mut(),
@@ -332,7 +341,7 @@ fn dispatch_once(ty: i32, status: i32) -> (bool, Option<u64>) {
         run,
         data: (&raw mut hit).cast(),
     };
-    probe::head(&e, kind).store(&raw mut link, Release);
+    e.head(kind).store(&raw mut link, Release);
     unsafe { invoke(cpu.as_ptr(), &raw mut e, kind.min(OVERRIDE), &raw mut state) };
     assert_eq!(state.ip, 123);
     assert!(state.cpu_context.is_null());
