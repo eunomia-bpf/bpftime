@@ -121,7 +121,8 @@ pub unsafe fn offload(
     let p = unsafe { &*p };
     return_if!(p.fd < 0 || n > 320 || (ctx.is_null() && n != 0), false);
     if let Some(idx) = index {
-        return_if!(!unsafe { trigger(p.name, idx) }, false);
+        let name = unsafe { crate::name_bytes(p.name) };
+        return_if!(!trigger(cpu, name, idx), false);
     }
     let raw_ring = bpftime_async_ring();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, false);

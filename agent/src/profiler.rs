@@ -5,7 +5,6 @@ use super::*;
 #[no_mangle]
 unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client: Ptr) -> Ptr {
     extern "C" {
-        fn getenv(key: Args) -> Args;
         fn configure_rocm_profiler(
             v: u32,
             client: Ptr,
@@ -20,12 +19,10 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
         matches!(state(), READY | UPDATING)
     }
     extern "C" fn fini() {
-        unsafe {
-            update_session(DETACH, null());
-        }
+        update_session(DETACH, &[]);
     }
     return_if!(
-        unsafe { bytes(getenv(c"BPFTIME_ROCM_ATTACH".as_ptr())) } != b"1",
+        !env(c"BPFTIME_ROCM_ATTACH", |v| v == Some(b"1")),
         null_mut()
     );
     unsafe { configure_rocm_profiler(version, client, init, fini) }
