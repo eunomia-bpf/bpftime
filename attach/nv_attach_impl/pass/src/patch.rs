@@ -30,7 +30,11 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
                 3 => (dst || src || reg == 0 && matches!(op, 0xdb | 0xc3), false),
                 _ => match op & 0xf0 {
                     0 => {
-                        let delta = if op & 7 == 6 { (word >> 32) as i32 as isize } else { off };
+                        let delta = if op & 7 == 6 {
+                            (word >> 32) as i32 as isize
+                        } else {
+                            off
+                        };
                         pc = pc.wrapping_add_signed(delta);
                         continue;
                     }
@@ -54,7 +58,10 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
 }
 
 fn in_comment(prefix: &str) -> bool {
-    prefix.rsplit('\n').next().is_some_and(|line| line.contains("//"))
+    prefix
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.contains("//"))
 }
 
 pub fn kernel(ptx: &str, name: &str) -> Option<Range<usize>> {
@@ -84,7 +91,11 @@ pub fn kernel(ptx: &str, name: &str) -> Option<Range<usize>> {
                     depth = depth.checked_sub(1)?;
                     if depth == 0 {
                         let prefix = ptx[..i].trim_end();
-                        let start = if prefix.ends_with(".visible") { prefix.len() - 8 } else { i };
+                        let start = if prefix.ends_with(".visible") {
+                            prefix.len() - 8
+                        } else {
+                            i
+                        };
                         return Some(start..offset + j + 1);
                     }
                 }
@@ -99,17 +110,26 @@ fn returns(body: &str, name: &str) -> String {
     let mut out = String::new();
     let mut last = 0;
     for (end, _) in body.match_indices(';') {
-        let Some(op) = ["ret", "exit"].into_iter().find(|op| body[last..end].ends_with(op)) else {
+        let Some(op) = ["ret", "exit"]
+            .into_iter()
+            .find(|op| body[last..end].ends_with(op))
+        else {
             continue;
         };
         let prefix = &body[..end - op.len()];
-        if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.$%@".contains(c)) || in_comment(prefix) {
+        if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || "_.$%@".contains(c))
+            || in_comment(prefix)
+        {
             continue;
         }
         // Keep the label on the new call, and repeat its indentation and
         // predicate on the original instruction.
         let mut before = prefix;
-        let pred = before.trim_end().rsplit([' ', '\t', '\n', '\r', ':']).next().unwrap_or_default();
+        let pred = before
+            .trim_end()
+            .rsplit([' ', '\t', '\n', '\r', ':'])
+            .next()
+            .unwrap_or_default();
         let predicate = if pred.starts_with('@') {
             let pos = before.trim_end().len() - pred.len();
             before = &before[..pos];
@@ -118,7 +138,8 @@ fn returns(body: &str, name: &str) -> String {
             ""
         };
         if let Some(label) = before.trim_end().strip_suffix(':') {
-            before = label.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "_$.".contains(c));
+            before =
+                label.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "_$.".contains(c));
         }
         out.push_str(&body[last..prefix.len()]);
         let _ = writeln!(out, "call {name};");
@@ -132,7 +153,11 @@ fn returns(body: &str, name: &str) -> String {
 }
 
 fn memory(line: &str) -> bool {
-    let Some((op, operands)) = line.trim().strip_suffix(';').and_then(|s| s.split_once(' ')) else {
+    let Some((op, operands)) = line
+        .trim()
+        .strip_suffix(';')
+        .and_then(|s| s.split_once(' '))
+    else {
         return false;
     };
     let mut parts = op.split('.');
@@ -142,23 +167,32 @@ fn memory(line: &str) -> bool {
         return false;
     };
     const TYPES: &[&str] = &[
-        "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "b8", "b16", "b32", "b64", "b128", "f16", "f16x2", "f32",
-        "f64",
+        "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "b8", "b16", "b32", "b64", "b128",
+        "f16", "f16x2", "f32", "f64",
     ];
-    TYPES.contains(&ty) && operands.split_once(',').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+    TYPES.contains(&ty)
+        && operands
+            .split_once(',')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
 pub fn compile(words: &[u64], sm: &CStr, name: &CStr, guard: bool, line: &str) -> Option<String> {
     use llvmbpf_compiler::{emit_llvm_ir_with_options, Options};
 
     // Device helpers take map fds. Other pseudo loads need device addresses.
-    if words.iter().any(|word| word & 0xff == 0x18 && (word >> 12) & 15 > 1) {
+    if words
+        .iter()
+        .any(|word| word & 0xff == 0x18 && (word >> 12) & 15 > 1)
+    {
         return None;
     }
     extern "C" fn map_fd(_: u8, id: u32) -> u64 {
         id.into()
     }
-    let options = Options { resolve_lddw: Some(map_fd), ..Default::default() };
+    let options = Options {
+        resolve_lddw: Some(map_fd),
+        ..Default::default()
+    };
     let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let ir = CString::new(emit_llvm_ir_with_options(&bytes, &options)?).ok()?;
     let ptx = abi::emit(&ir, sm, name, line);
@@ -206,7 +240,10 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
             return Ok(response(ptx, false));
         }
         let name = format!("__probe_func__{target}");
-        let stub = config.field("parameters").and_then(|p| p.text("stub_name")).map_err(|_| 64)?;
+        let stub = config
+            .field("parameters")
+            .and_then(|p| p.text("stub_name"))
+            .map_err(|_| 64)?;
         let mut patched = false;
         for op in ["call", "call.uni"] {
             let pattern = format!("{op} {stub}");

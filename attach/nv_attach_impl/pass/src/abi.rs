@@ -11,7 +11,11 @@ unsafe extern "C" fn ptx_free(s: *mut c_char) {
 
 #[no_mangle]
 unsafe extern "C" fn ptx_compile(
-    data: *const u64, n: usize, sm: *const c_char, name: *const c_char, guard: bool,
+    data: *const u64,
+    n: usize,
+    sm: *const c_char,
+    name: *const c_char,
+    guard: bool,
 ) -> *mut c_char {
     if data.is_null() || sm.is_null() || name.is_null() || n > isize::MAX as usize / 8 {
         return ptr::null_mut();
@@ -59,8 +63,13 @@ unsafe extern "C" fn ptx_process(id: i32, input: *const c_char, len: i32, out: *
 pub(super) fn emit(ir: &CStr, sm: &CStr, name: &CStr, line: &str) -> String {
     extern "C" {
         fn ptx_emit(
-            ir: *const c_char, sm: *const c_char, name: *const c_char, line: *const u8, length: usize,
-            out: *mut std::ffi::c_void, write: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+            ir: *const c_char,
+            sm: *const c_char,
+            name: *const c_char,
+            line: *const u8,
+            length: usize,
+            out: *mut std::ffi::c_void,
+            write: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
         );
     }
     unsafe extern "C" fn receive(out: *mut std::ffi::c_void, data: *const u8, len: usize) {
@@ -70,7 +79,15 @@ pub(super) fn emit(ir: &CStr, sm: &CStr, name: &CStr, line: &str) -> String {
     }
     let mut ptx = String::new();
     unsafe {
-        ptx_emit(ir.as_ptr(), sm.as_ptr(), name.as_ptr(), line.as_ptr(), line.len(), (&raw mut ptx).cast(), receive)
+        ptx_emit(
+            ir.as_ptr(),
+            sm.as_ptr(),
+            name.as_ptr(),
+            line.as_ptr(),
+            line.len(),
+            (&raw mut ptx).cast(),
+            receive,
+        )
     }
     ptx
 }
