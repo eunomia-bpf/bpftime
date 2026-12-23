@@ -124,6 +124,7 @@ def reloadOp : Op → Bool
   | .pair true true .. => true
   | .pair true false a b _ => a != 16 && b != 16
   | .single true _ r _ => r != 16
+  | .mov d _ => d != 16
   | .sys false .. | .adjust _ => true
   | _ => false
 
@@ -143,6 +144,7 @@ private theorem reload_one (s : State) (op : Op) (dest next : Addr)
     cases ld <;> simp at ok
     simp [execute,spDelta]
     split <;> simp
+  case mov d _ => simp [execute,put,spDelta,Ne.symm ok]
   case adjust => simp [execute,spDelta]
 
 theorem reload_steps (s : State) (ws : List Word)

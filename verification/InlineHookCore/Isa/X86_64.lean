@@ -95,6 +95,7 @@ def decode (b : Bytes) : Nat × Op :=
   if a == 0x90 then (1,.nop)
   else if a == 0x66 && c == 0x90 then (2,.nop)
   else if a == 0xf3 && c == 15 && d == 30 && b 3 == 250 then (4,.nop)
+  else if a == 15 && c == 31 && d == 64 && b 3 == 0 then (4,.nop)
   else if a == 15 && c == 31 && d == 68 && b 3 == 36 then (5,.nop)
   else if a == 0xe8 || a == 0xe9 then (5,.jump (a == 0xe8) false (dword b 1))
   else if a == 0xeb then (2,.jump false false ((b 1).signExtend 64))

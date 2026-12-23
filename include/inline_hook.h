@@ -36,6 +36,11 @@ typedef struct ih_options {
  * INT_ONLY requires the entire callback chain to leave FP/SIMD untouched. */
 #define IH_FAST_ABI UINT64_C(8)
 #define IH_INT_ONLY UINT64_C(16)
+/* Push a standard 16-byte ABI stack frame on uretprobe entry with plain
+ * CFA/FP/RA DWARF CFI and no r15/x28 carrier dependency, enabling eBPF DWARF
+ * stack-delta and frame-pointer unwinders across nested calls. Requires target
+ * functions with register-only arguments (no stack-passed args, non-variadic). */
+#define IH_STACK_FRAME UINT64_C(32)
 int ih_attach(void *target, const ih_options *, ih_site **out);
 /* Nonblocking logical detach; callbacks already selected may finish afterwards.
  * Keep callback/user/module lifetime until quiescent reclamation. */

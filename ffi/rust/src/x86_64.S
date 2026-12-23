@@ -220,6 +220,85 @@ fast ih_fast_return,1,32
 fast ih_int_entry,0,0
 prefix int_return
 fast ih_int_return,1,0
+// Plain CFA/FP/RA stack-frame return stubs (IH_STACK_FRAME):
+// No .cfi_signal_frame, no DW_CFA_expression, and zero r15 dependence.
+func ih_stack_return
+  .cfi_def_cfa rsp,16
+  .cfi_offset rbp,-16
+  .byte 0x0f,0x1f,0x40,0x00
+  endbr64
+  pop rbp
+  .cfi_def_cfa_offset 8
+  .cfi_restore rbp
+  lea rsp,[rsp-X86_REDZONE_BYTES]
+  .cfi_adjust_cfa_offset X86_REDZONE_BYTES
+  push r11
+  .cfi_adjust_cfa_offset 8
+  mov r11,STACK_RETURN_SENTINEL
+  jmp ENTRY
+  .cfi_endproc
+func ih_stack_enter
+  endbr64
+  lea rsp,[rsp-16]
+  notrack jmp qword ptr [rsp+128]
+  .cfi_endproc
+.macro stack_fast_return name,lbl,bytes
+func \name
+  .cfi_def_cfa rsp,16
+  .cfi_offset rbp,-16
+  .byte 0x0f,0x1f,0x40,0x00
+\lbl:
+  endbr64
+  pop rbp
+  .cfi_def_cfa_offset 8
+  .cfi_restore rbp
+  lea rsp,[rsp-8]
+  .cfi_adjust_cfa_offset 8
+  push rdx
+  .cfi_adjust_cfa_offset 8
+  push rax
+  .cfi_adjust_cfa_offset 8
+  mov r11,STACK_RETURN_SENTINEL
+  mov rdi,r11
+  mov rsi,rsp
+  .if \bytes
+    lea rsp,[rsp-\bytes]
+    .cfi_adjust_cfa_offset \bytes
+    movaps [rsp],xmm0
+    movaps [rsp+16],xmm1
+  .endif
+  call BRIDGE
+  .if \bytes
+    movaps xmm0,[rsp]
+    movaps xmm1,[rsp+16]
+    lea rsp,[rsp+\bytes]
+    .cfi_adjust_cfa_offset -\bytes
+  .endif
+  pop rax
+  .cfi_adjust_cfa_offset -8
+  pop rdx
+  .cfi_adjust_cfa_offset -8
+  lea rsp,[rsp+8]
+  .cfi_adjust_cfa_offset -8
+  ret
+  .cfi_endproc
+.endm
+.macro stack_fast_enter name,lbl
+func \name
+  endbr64
+  lea r11,[rip+\lbl]
+  mov [rsp-16],r11
+  mov r11,[rsp-8]
+  mov [rsp-8],rbp
+  lea rbp,[rsp-8]
+  lea rsp,[rsp-16]
+  notrack jmp r11
+  .cfi_endproc
+.endm
+stack_fast_return ih_stack_fast_return,Lstack_fast_ret,32
+stack_fast_enter ih_stack_fast_enter,Lstack_fast_ret
+stack_fast_return ih_stack_int_return,Lstack_int_ret,0
+stack_fast_enter ih_stack_int_enter,Lstack_int_ret
 func ih_bridge
   sub rsp,8
   .cfi_adjust_cfa_offset 8

@@ -46,6 +46,24 @@ pub enum Peek {
     Frame(Record),
 }
 
+/// Ownership predicate unifying TLS-carrier and stack-frame return probes.
+/// Stack-frame probes leave callee-saved carrier registers untouched and own a
+/// frame only on matching return SP; any entry at `saved <= current` prunes it.
+#[inline(always)]
+pub fn owns_frame(
+    stack_frame: bool,
+    returning: bool,
+    saved: usize,
+    current: usize,
+    tls_owns: bool,
+) -> bool {
+    if stack_frame {
+        returning && saved == current
+    } else {
+        tls_owns
+    }
+}
+
 #[inline(always)]
 pub fn action(saved: usize, current: usize, returning: bool, owns: bool) -> Action {
     if returning && owns {
@@ -96,6 +114,15 @@ impl Frames {
         self.indices[index] = site;
         self.stack[index] = sp;
         true
+    }
+
+    #[inline(always)]
+    pub fn peek_top(&self, depth: usize) -> Option<(u16, usize)> {
+        if depth == 0 || depth > CAPACITY {
+            return None;
+        }
+        let i = depth - 1;
+        Some((self.indices[i], self.stack[i]))
     }
 
     #[inline(always)]

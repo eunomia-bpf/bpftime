@@ -95,7 +95,7 @@ fn instructions(b: &[u8]) -> Result<()> {
 
 /// Split installation policy from the mutually exclusive register contracts.
 pub fn mode(flags: u64) -> Result<u64> {
-    if flags > 31 || flags & 24 == 24 || flags & 3 == 3 || flags & 7 == 5 {
+    if flags > 63 || flags & 24 == 24 || flags & 3 == 3 || flags & 7 == 5 {
         return Err(Error::Invalid);
     }
     Ok(flags & 24)

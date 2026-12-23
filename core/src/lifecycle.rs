@@ -49,6 +49,7 @@ pub const IH_LIVE: u64 = 2;
 pub const IH_HOTPATCH: u64 = 4;
 pub const IH_FAST_ABI: u64 = 8;
 pub const IH_INT_ONLY: u64 = 16;
+pub const IH_STACK_FRAME: u64 = 32;
 
 /// Immutable decisions made before reserving any resources.
 #[derive(Clone, Copy)]
@@ -56,6 +57,7 @@ pub struct Plan {
     pub live: bool,
     pub hotpatch: bool,
     pub quiescent_live: bool,
+    pub stack_frame: bool,
     pub mode: u64,
     pub start: usize,
     pub window: usize,
@@ -82,6 +84,7 @@ pub fn plan(target: usize, flags: u64, got: bool, arm: bool) -> Result<Plan> {
     Ok(Plan {
         hotpatch,
         quiescent_live: false,
+        stack_frame: flags & IH_STACK_FRAME != 0,
         live: flags & IH_LIVE != 0,
         start,
         mode,

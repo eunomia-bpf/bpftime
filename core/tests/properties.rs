@@ -194,3 +194,117 @@ fn pending_depth_and_peek_invariants() {
         Peek::Stop
     ));
 }
+
+#[test]
+fn stack_frame_mode_and_ownership() {
+    use inline_hook_core::abi::{
+        fast_frame, fast_sp_offset, is_return, is_stack_return, STACK_RETURN,
+    };
+    use inline_hook_core::lifecycle::{
+        plan, IH_FAST_ABI, IH_INT_ONLY, IH_LIVE, IH_QUIESCENT, IH_STACK_FRAME,
+    };
+    use inline_hook_core::return_stack::{action, owns_frame, Action, Frames, CAPACITY};
+    use inline_hook_core::thunk::mode;
+
+    assert!(is_return(0));
+    assert!(is_return(STACK_RETURN));
+    assert!(!is_return(STACK_RETURN + 1));
+    assert!(!is_stack_return(0));
+    assert!(is_stack_return(STACK_RETURN));
+    assert!(!is_stack_return(0x1000));
+
+    for arm in [false, true] {
+        assert_eq!(
+            fast_sp_offset(arm, false, false, true),
+            if arm { 80 } else { 24 }
+        );
+        assert_eq!(
+            fast_sp_offset(arm, false, true, true),
+            if arm { 80 } else { 24 }
+        );
+        for entry in [false, true] {
+            for vec in [false, true] {
+                assert_eq!(
+                    fast_sp_offset(arm, entry, vec, false),
+                    fast_frame(arm, entry, vec).2
+                );
+            }
+        }
+    }
+
+    assert!(matches!(mode(IH_QUIESCENT | IH_STACK_FRAME), Ok(0)));
+    assert!(matches!(
+        mode(IH_LIVE | IH_FAST_ABI | IH_STACK_FRAME),
+        Ok(IH_FAST_ABI)
+    ));
+    assert!(matches!(
+        mode(IH_QUIESCENT | IH_INT_ONLY | IH_STACK_FRAME),
+        Ok(IH_INT_ONLY)
+    ));
+    assert!(mode(64).is_err());
+
+    let p = match plan(
+        0x1000,
+        IH_QUIESCENT | IH_FAST_ABI | IH_STACK_FRAME,
+        false,
+        false,
+    ) {
+        Ok(p) => p,
+        Err(_) => panic!("expected Ok plan"),
+    };
+    assert!(p.stack_frame && p.mode == IH_FAST_ABI);
+    let q = match plan(0x1000, IH_QUIESCENT | IH_FAST_ABI, false, true) {
+        Ok(q) => q,
+        Err(_) => panic!("expected Ok plan"),
+    };
+    assert!(!q.stack_frame && q.mode == IH_FAST_ABI);
+
+    // Stack-frame ownership: owns iff returning with matching entry SP; nested entry keeps, bypass prunes.
+    assert!(owns_frame(true, true, 0x2000, 0x2000, false));
+    assert!(!owns_frame(true, true, 0x1ff0, 0x2000, true));
+    assert!(!owns_frame(true, false, 0x2000, 0x1ff0, true));
+    assert!(matches!(
+        action(
+            0x2000,
+            0x2000,
+            true,
+            owns_frame(true, true, 0x2000, 0x2000, false)
+        ),
+        Action::Return
+    ));
+    assert!(matches!(
+        action(
+            0x2000,
+            0x1ff0,
+            false,
+            owns_frame(true, false, 0x2000, 0x1ff0, false)
+        ),
+        Action::Keep
+    ));
+    assert!(matches!(
+        action(
+            0x2000,
+            0x2000,
+            false,
+            owns_frame(true, false, 0x2000, 0x2000, true)
+        ),
+        Action::Prune
+    ));
+    assert!(matches!(
+        action(
+            0x1ff0,
+            0x2000,
+            true,
+            owns_frame(true, true, 0x1ff0, 0x2000, true)
+        ),
+        Action::Prune
+    ));
+    assert!(owns_frame(false, false, 0x2000, 0x2000, true));
+    assert!(!owns_frame(false, true, 0x2000, 0x2000, false));
+
+    let mut frames: Frames = unsafe { core::mem::zeroed() };
+    assert_eq!(frames.peek_top(0), None);
+    assert_eq!(frames.peek_top(CAPACITY + 1), None);
+    assert!(frames.save(0, 7, 0x3000, 0x401000, 0, 0));
+    assert_eq!(frames.peek_top(1), Some((7, 0x3000)));
+}

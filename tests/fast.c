@@ -67,7 +67,7 @@ int main(void) {
     ih_site *s;
     ih_options o={.flags=IH_LIVE|IH_INT_ONLY|IH_FAST_ABI};
     assert(ih_attach(add,&o,&s)==-22 && !s);
-    o.flags=IH_QUIESCENT|32;
+    o.flags=IH_QUIESCENT|64;
     assert(ih_attach(add,&o,&s)==-22 && !s);
     for (unsigned mode=8;mode<=16;mode+=8) {
         o.flags=IH_QUIESCENT|mode;

@@ -60,21 +60,21 @@ structure abi.Context where
   gpr : Array Std.U64 32#usize
 
 /-- [inline_hook_core::abi::Transfer]
-    Source: 'core/src/abi.rs', lines 240:0-243:1
+    Source: 'core/src/abi.rs', lines 265:0-268:1
     Visibility: public -/
 structure abi.Transfer where
   dest : Std.Usize
   carrier : Std.U64
 
 /-- [inline_hook_core::abi::Registers]
-    Source: 'core/src/abi.rs', lines 246:0-249:1
+    Source: 'core/src/abi.rs', lines 271:0-274:1
     Visibility: public -/
 structure abi.Registers where
   x : Array Std.U64 31#usize
   flags : Std.U64
 
 /-- [inline_hook_core::abi::Read]
-    Source: 'core/src/abi.rs', lines 253:0-257:1
+    Source: 'core/src/abi.rs', lines 278:0-282:1
     Visibility: public -/
 @[discriminant isize]
 inductive abi.Read where
@@ -83,7 +83,7 @@ inductive abi.Read where
 | Failed : Std.I32 → abi.Read
 
 /-- [inline_hook_core::abi::VerifiedProtect]
-    Source: 'core/src/abi.rs', lines 299:0-303:1
+    Source: 'core/src/abi.rs', lines 324:0-328:1
     Visibility: public -/
 structure abi.VerifiedProtect where
   addr : Std.Usize
@@ -223,12 +223,13 @@ inductive lifecycle.Event where
 | Reclaim : Bool → Std.Usize → lifecycle.Event
 
 /-- [inline_hook_core::lifecycle::Plan]
-    Source: 'core/src/lifecycle.rs', lines 55:0-63:1
+    Source: 'core/src/lifecycle.rs', lines 56:0-65:1
     Visibility: public -/
 structure lifecycle.Plan where
   live : Bool
   hotpatch : Bool
   quiescent_live : Bool
+  stack_frame : Bool
   mode : Std.U64
   start : Std.Usize
   window : Std.Usize
@@ -334,7 +335,7 @@ inductive return_stack.Action where
 | Return : return_stack.Action
 
 /-- [inline_hook_core::return_stack::Record]
-    Source: 'core/src/return_stack.rs', lines 71:0-76:1
+    Source: 'core/src/return_stack.rs', lines 89:0-94:1
     Visibility: public -/
 structure return_stack.Record where
   site : Std.U16
@@ -352,7 +353,7 @@ inductive return_stack.Peek where
 | Frame : return_stack.Record → return_stack.Peek
 
 /-- [inline_hook_core::return_stack::Frames]
-    Source: 'core/src/return_stack.rs', lines 63:0-69:1
+    Source: 'core/src/return_stack.rs', lines 81:0-87:1
     Visibility: public -/
 structure return_stack.Frames where
   returns : Array Std.Usize 22#usize

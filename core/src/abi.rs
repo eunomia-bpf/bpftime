@@ -166,6 +166,31 @@ pub struct Context {
 pub const FRAME_X86: usize = 256;
 pub const FRAME_ARM: usize = 800;
 pub const RETURN_PC: usize = 4;
+pub const STACK_RETURN: usize = 1;
+pub const STACK_FRAME_BYTES: usize = 16;
+
+#[inline(always)]
+pub fn is_return(site: usize) -> bool {
+    site <= STACK_RETURN
+}
+
+#[inline(always)]
+pub fn is_stack_return(site: usize) -> bool {
+    site == STACK_RETURN
+}
+
+#[inline(always)]
+pub fn fast_sp_offset(arm: bool, entry: bool, vector: bool, stack_return: bool) -> usize {
+    if stack_return {
+        if arm {
+            80
+        } else {
+            24
+        }
+    } else {
+        fast_frame(arm, entry, vector).2
+    }
+}
 pub const FAST_LINK: usize = 9;
 pub const ARM_LINK: usize = 30;
 pub const ARM_CARRIER: usize = 28;

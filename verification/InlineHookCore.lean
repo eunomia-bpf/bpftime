@@ -64,7 +64,12 @@ run_cmd do
       ``inline_hook_core.OS.resource_abi,``inline_hook_core.OS.exchange_disjoint,
       ``inline_hook_core.signal_contract,``inline_hook_core.linux_fd_hygiene,
       ``inline_hook_core.OS.relro_restored,``inline_hook_core.OS.read_safe,
-      ``inline_hook_core.darwin_unwind_contract,``inline_hook_core.darwin_protect_rollback] do
+      ``inline_hook_core.darwin_unwind_contract,``inline_hook_core.darwin_protect_rollback,
+      ``inline_hook_core.stack_frame_unwind_contract,``inline_hook_core.stack_return_sentinels,
+      ``inline_hook_core.fast_sp_offset_spec,``inline_hook_core.plan_stack_frame,
+      ``Retention.owns_frame_spec,``Retention.peek_top_saved,
+      ``inline_hook_core.mode_valid,``AArch64Dispatcher.stack_return_modifier,
+      ``X86Dispatcher.stack_frame_stubs_decoded,``AArch64Dispatcher.stack_frame_stubs_decoded] do
     unless seen.contains n do throwError "Missing trace proof dependency {n}"
 
 open Lean in

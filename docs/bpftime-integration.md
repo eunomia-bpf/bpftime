@@ -195,6 +195,25 @@ two pads and rejects PACIBSP and repeated PACIASP within the inspected prefix.
 Out-of-range relocations and ordinary short entries without enough
 relocatable bytes fail closed.
 
+## eBPF DWARF stack-delta unwinding (`IH_STACK_FRAME`)
+
+The default return-probe stubs use zero-delta `DW_CFA_expression` rules keyed by
+`r15` (x86-64) or `x28` (AArch64), which full DWARF unwinders (`libunwind`, `gdb`,
+C++ EH) follow across nested frames without shifting `SP`. eBPF stack-delta
+unwinders (such as `opentelemetry-ebpf-profiler`) only track `(PC, SP, FP, RA)`
+and reject `DW_CFA_expression`.
+
+Pass `IH_STACK_FRAME` (`32`, combinable with `Full`, `IH_FAST_ABI`, or
+`IH_INT_ONLY` on both x86-64 and AArch64) to allocate a standard 16-byte ABI
+return frame (`[sp-8] = caller_fp`, `[sp-16] = stub` on x86-64;
+`stp x29, x30, [sp, #-16]!` on AArch64) with plain `.eh_frame` rules
+(`CFA = sp + 16`, `FP = CFA - 16`, `RA = CFA - 8`, no `.cfi_signal_frame`, no
+`DW_CFA_expression`, zero `r15`/`x28` dependence). This preserves `PT_TLS` at
+592 bytes and supports PAC/BTI/CET, recursion, `longjmp`, and C++ exception
+unwinding. Because it pushes 16 bytes below the caller's frame, use
+`IH_STACK_FRAME` for targets whose parameters are passed in registers; keep the
+default mode for targets that read stack-passed arguments above entry `SP`.
+
 ## Pre-entry padding and GOT callbacks
 
 On x86, `IH_LIVE | IH_HOTPATCH` requires an aligned two-byte 66 90 entry

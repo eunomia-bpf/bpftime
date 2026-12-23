@@ -265,4 +265,73 @@ theorem reserve_then_peek (f g : return_stack.Frames) (d next min_sp : Usize)
     exact hn4 ▸ h4
   · exact peek_saved_return f g d next min_sp site sp pc carrier bias .None
       (by omega) (by omega) (Or.inl ⟨rfl, ok_sp⟩) save
+theorem owns_frame_spec (saved current : Usize) (tls_owns : Bool) :
+    return_stack.owns_frame false true saved current tls_owns = ok tls_owns ∧
+    return_stack.owns_frame false false saved current tls_owns = ok tls_owns ∧
+    return_stack.owns_frame true true saved saved tls_owns = ok true ∧
+    (saved ≠ current → return_stack.owns_frame true true saved current tls_owns = ok false) ∧
+    return_stack.owns_frame true false saved current tls_owns = ok false ∧
+    (∀ owns, return_stack.owns_frame true true saved saved tls_owns = ok owns →
+      return_stack.action saved saved true owns = ok .Return) ∧
+    (current < saved → ∀ owns, return_stack.owns_frame true false saved current tls_owns = ok owns →
+      return_stack.action saved current false owns = ok .Keep) ∧
+    (saved ≤ current → ∀ owns, return_stack.owns_frame true false saved current tls_owns = ok owns →
+      return_stack.action saved current false owns = ok .Prune) := by
+  refine ⟨rfl, rfl, by simp [return_stack.owns_frame], ?_, rfl, ?_, ?_, ?_⟩
+  · intro hne
+    simp [return_stack.owns_frame, hne]
+  · intro owns ho
+    simp [return_stack.owns_frame] at ho
+    subst owns
+    simp [return_stack.action]
+  · intro hlt owns ho
+    simp [return_stack.owns_frame] at ho
+    subst owns
+    have hnotlt : ¬saved < current := by scalar_tac
+    have hneq : saved ≠ current := by scalar_tac
+    simp [return_stack.action, return_stack.bypassed, hnotlt, hneq]
+  · intro hle owns ho
+    simp [return_stack.owns_frame] at ho
+    subst owns
+    by_cases hlt : saved < current
+    · simp [return_stack.action, return_stack.bypassed, hlt]
+    · have heq : saved = current := by scalar_tac
+      simp [return_stack.action, return_stack.bypassed, heq]
+
+theorem peek_top_saved (f g : return_stack.Frames) (i d : Usize) (site : U16)
+    (sp pc carrier bias : Usize) (any_tls_owns : Bool)
+    (push : return_stack.reserve_step i = ok (.Some d))
+    (save : f.save i site sp pc carrier bias = ok (true, g)) :
+    f.peek_top 0#usize = ok .None ∧
+    g.peek_top d = ok (.Some (site, sp)) ∧
+    return_stack.owns_frame true true sp sp any_tls_owns = ok true ∧
+    ∃ stored, g.top d sp true true = ok (.Some (⟨site, sp, stored, carrier⟩, true)) ∧
+      core.num.Usize.wrapping_add stored bias = ok pc := by
+  obtain ⟨hi, hd, pop⟩ := drain i d push
+  unfold return_stack.release_step at pop
+  split at pop
+  · simp at pop
+  rename_i nz
+  split at pop
+  · simp at pop
+  rename_i le
+  obtain ⟨j, sub, eq⟩ := unbind pop
+  simp at eq
+  subst j
+  have hsave := save
+  unfold return_stack.Frames.save at save
+  split at save
+  · simp at save
+  obtain ⟨_, _, save⟩ := unbind save
+  obtain ⟨_, r, save⟩ := unbind save
+  obtain ⟨_, c, save⟩ := unbind save
+  obtain ⟨_, k, save⟩ := unbind save
+  obtain ⟨_, s, save⟩ := unbind save
+  simp at save
+  subst g
+  refine ⟨by simp [return_stack.Frames.peek_top], ?_, by simp [return_stack.owns_frame],
+          saved_return f _ i d site sp pc carrier bias sp push hsave⟩
+  simp only [return_stack.Frames.peek_top, ite_eq_right nz, ite_eq_right le, sub, bind_ok,
+    written k, written s]
+
 end Retention

@@ -36,6 +36,8 @@ for link in so a; do
   run_case negative_security tests/negative_security.c tests/fixture.S
   run_case got tests/got.c tests/got_call.S
   run_case boundary_safety tests/boundary_safety.c
+  run_case stack_frame_unwind tests/stack_frame_unwind.c
+  run_case stack_frame_unwind_fp -fno-omit-frame-pointer tests/stack_frame_unwind.c
   if [ "$arch" = native ]; then
     run_case hotpatch tests/hotpatch.c tests/hotpatch.S
     run_case live tests/live.c

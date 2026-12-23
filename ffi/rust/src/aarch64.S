@@ -88,6 +88,7 @@ func ih_entry
   bl ih_dispatch
   // x16/x17 are restored in the per-site tail after this indirect branch.
   mov x16,x0
+  mov x17,x1
   vectors ldp
   .irp i,72,73,74,75,76,77,78,79
     .cfi_restore \i
@@ -161,16 +162,88 @@ fast ih_fast_entry,0,1,208
 fast ih_fast_return,1,1,128
 fast ih_int_entry,0,0,80
 fast ih_int_return,1,0,64
-func ih_bridge
-  str x30,[sp,#-16]!
-  .cfi_def_cfa_offset 16
+// Plain CFA/FP/LR stack-frame return stubs (IH_STACK_FRAME):
+// No .cfi_signal_frame, no DW_CFA_expression, and zero x28 dependence.
+func ih_stack_return
+  .cfi_def_cfa sp,16
+  .cfi_offset x29,-16
+  .cfi_offset x30,-8
+  nop
+  hint #38
+  ldp x29,x30,[sp],#16
+  .cfi_def_cfa_offset 0
+  .cfi_restore x29
+  .cfi_restore x30
+  sub sp,sp,#ARM_ENTRY_STUB_BYTES
+  .cfi_adjust_cfa_offset ARM_ENTRY_STUB_BYTES
+  stp x16,x17,[sp]
+  str x30,[sp,#16]
+  mov x16,#STACK_RETURN_SENTINEL
+  b ENTRY
+  .cfi_endproc
+func ih_stack_enter
+  hint #38
+  sub sp,sp,#16
+  ldr x16,[sp,#32]
+  stp x29,x30,[sp,#32]
+  add x29,sp,#32
+  mov x30,x17
+  ldr x17,[sp,#16]
+  str x17,[sp]
+  ldr x17,[sp,#24]
+  str x17,[sp,#8]
+  br x16
+  .cfi_endproc
+.macro stack_fast_return name,vec,size
+func \name
+  .cfi_def_cfa sp,16
+  .cfi_offset x29,-16
+  .cfi_offset x30,-8
+  nop
+  hint #38
+  ldp x29,x30,[sp],#16
+  .cfi_def_cfa_offset 0
+  .cfi_restore x29
+  .cfi_restore x30
+  sub sp,sp,#\size
+  .cfi_adjust_cfa_offset \size
+  spill stp,1,\vec
+  str x30,[sp,#\size-16]
   .cfi_offset x30,-16
+  mov x0,#STACK_RETURN_SENTINEL
+  add x1,sp,#64*\vec
+  bl BRIDGE
+  ldr x30,[sp,#\size-16]
+  .cfi_restore x30
+  spill ldp,1,\vec
+  add sp,sp,#\size
+  .cfi_def_cfa_offset 0
+  ret
+  .cfi_endproc
+.endm
+stack_fast_return ih_stack_fast_return,1,144
+stack_fast_return ih_stack_int_return,0,80
+func ih_stack_fast_enter
+  hint #38
+  stp x29,x30,[sp,#-16]!
+  mov x29,sp
+  mov x30,x9
+  br x17
+  .cfi_endproc
+func ih_bridge
+  sub sp,sp,#32
+  .cfi_def_cfa_offset 32
+  str x30,[sp]
+  .cfi_offset x30,-32
   mov x2,x28
   mov x3,x29
+  add x4,sp,#8
   bl ih_dispatch_fast
   mov x28,x1
-  ldr x30,[sp],#16
+  ldp x17,x9,[sp,#8]
+  ldr x30,[sp]
   .cfi_restore x30
+  add sp,sp,#32
   .cfi_def_cfa_offset 0
   ret
   .cfi_endproc

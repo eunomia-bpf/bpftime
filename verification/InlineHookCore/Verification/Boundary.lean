@@ -317,6 +317,54 @@ theorem prune_prefix (now : Usize) (dead live : List Usize)
     exact .pop (strict_prune x now false (below x (by simp))).2
       (ih (fun a ha => below a (List.mem_cons_of_mem _ ha)))
 
+theorem stack_return_sentinels (site : Usize) :
+    abi.STACK_RETURN = 1#usize ∧ abi.STACK_FRAME_BYTES = 16#usize ∧
+    abi.is_return 0#usize = ok true ∧
+    abi.is_return abi.STACK_RETURN = ok true ∧
+    (abi.is_return site = ok true ↔ site.val ≤ 1) ∧
+    (abi.is_stack_return site = ok true ↔ site = 1#usize) := by
+  simp [abi.is_return, abi.is_stack_return, abi.STACK_RETURN, abi.STACK_FRAME_BYTES]
+
+theorem fast_sp_offset_spec (arm entry vec : Bool) :
+    abi.fast_sp_offset arm entry vec true = ok (if arm then 80#usize else 24#usize) ∧
+    abi.fast_sp_offset arm entry vec false = (do
+      let (_, _, sp) ← abi.fast_frame arm entry vec
+      ok sp) := by
+  cases arm <;> cases entry <;> cases vec <;>
+    simp [abi.fast_sp_offset, abi.fast_frame]
+
+theorem plan_stack_frame (pc : Usize) (flags : U64) (got arm : Bool) (p : lifecycle.Plan)
+    (h : lifecycle.plan pc flags got arm = ok (.Ok p)) :
+    p.stack_frame = (flags &&& lifecycle.IH_STACK_FRAME != 0#u64) := by
+  unfold lifecycle.plan at h
+  obtain ⟨r, _, h⟩ := unbind h
+  cases r <;> simp only [core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from, lift, bind_ok] at h
+  case Err => simp at h
+  obtain ⟨b, _, h⟩ := unbind h
+  cases b
+  · simp at h
+  simp only [ite_true] at h
+  obtain ⟨pad, _, h⟩ := unbind h
+  obtain ⟨o, _, h⟩ := unbind h
+  cases o <;> simp only [core.option.Option.ok_or, bind_ok,
+      core.result.Result.Insts.CoreOpsTry_traitTryTResultInfallibleE.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultInfallibleE.from_residual,
+      core.convert.From.Blanket.from] at h
+  case none => simp at h
+  obtain ⟨i4, _, h⟩ := unbind h
+  cases arm <;> simp only [ite_true, Bool.false_eq_true, ite_false] at h
+  · split at h <;> simp at h <;> subst p <;> rfl
+  · simp at h; subst p; rfl
+
+theorem stack_frame_unwind_contract :
+    X86Dispatcher.stackUnwindRow = [7, 16, 16, 6, 16, 8, 4] ∧
+    X86Dispatcher.darwinStackUnwindRow = [7, 16, 16, 6, 16, 8, 4] ∧
+    AArch64Dispatcher.stackUnwindRow = [31, 16, 30, 29, 16, 8, 4] ∧
+    AArch64Dispatcher.darwinStackUnwindRow = [31, 16, 30, 29, 16, 8, 4] := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
 end inline_hook_core
 
 namespace inline_hook_core
@@ -437,8 +485,8 @@ theorem all_edge_stubs_verified :
     X86Dispatcher.darwinUnwindRow = X86Dispatcher.unwindRow ∧
     AArch64Dispatcher.darwinUnwindRow = AArch64Dispatcher.unwindRow ∧
     X86Dispatcher.return_offsetCode.length = 29 ∧
-    AArch64Dispatcher.bridgeCode.length = 7 := by
-  exact ⟨X86Dispatcher.darwin_structure.2.2.2.2.2.1,
+    AArch64Dispatcher.bridgeCode.length = 11 := by
+  exact ⟨X86Dispatcher.darwin_structure.2.2.2.2.2.2.2.2.2.2.2.1,
          AArch64Dispatcher.darwin_structure.2.2.2.2.2.2.2.2.1,
          X86Dispatcher.edge_stubs_decoded.2.2.2.2.2.1,
          AArch64Dispatcher.bridge_bytes.1⟩

@@ -59,7 +59,7 @@ int main(void) {
     ih_site *s = NULL, *other = NULL;
     ih_options o = {.leave = count, .flags = IH_QUIESCENT};
     const uint64_t bad[] = {0, IH_LIVE | IH_QUIESCENT, IH_HOTPATCH | IH_QUIESCENT,
-        IH_INT_ONLY | IH_FAST_ABI | IH_QUIESCENT, 32 | IH_QUIESCENT, UINT64_MAX};
+        IH_INT_ONLY | IH_FAST_ABI | IH_QUIESCENT, 64 | IH_QUIESCENT, UINT64_MAX};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) {
         o.flags = bad[i];
         assert(ih_attach(target, &o, &s) < 0 && !s);

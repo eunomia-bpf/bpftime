@@ -12,6 +12,7 @@
 #define TLS_SIZE 592
 #define TLS_SAVE_GUARD_OFF 236
 #define SITE_ORIGINAL_OFF 40
+#define STACK_RETURN_SENTINEL 1
 
 // DWARF CFI opcodes and register numbers used by the return-probe `caller` macro
 #define DWARF_CFA_EXPRESSION 0x10

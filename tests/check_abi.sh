@@ -20,7 +20,7 @@ done
 #include "inline_hook.h"
 #define CHECK(x) _Static_assert((x), #x)
 #define AT(t,f,o) CHECK(offsetof(ih_##t,f)==o)
-CHECK(IH_QUIESCENT==1 && IH_LIVE==2 && IH_HOTPATCH==4 && IH_FAST_ABI==8 && IH_INT_ONLY==16);
+CHECK(IH_QUIESCENT==1 && IH_LIVE==2 && IH_HOTPATCH==4 && IH_FAST_ABI==8 && IH_INT_ONLY==16 && IH_STACK_FRAME==32);
 CHECK(sizeof(ih_context)==368 && _Alignof(ih_context)==8);
 AT(context,args,0);
 AT(context,retval,64);

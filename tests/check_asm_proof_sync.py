@@ -16,10 +16,20 @@ proof = root / "verification/InlineHookCore/Isa" / (module + "Dispatcher.lean")
 unit = 4 if arm else 1
 tls = 592
 tls_budget = 600
-names = ["tls_address", "return", "override", "entry", "fast_override",
-         "fast_entry", "fast_return", "int_entry", "int_return", "bridge"]
+names = (
+    ["tls_address", "return", "override", "entry", "fast_override",
+     "fast_entry", "fast_return", "int_entry", "int_return",
+     "stack_return", "stack_enter", "stack_fast_return", "stack_int_return",
+     "stack_fast_enter", "bridge"]
+    if arm else
+    ["tls_address", "return", "override", "entry", "fast_override",
+     "fast_entry", "fast_return", "int_entry", "int_return",
+     "stack_return", "stack_enter", "stack_fast_return", "stack_fast_enter",
+     "stack_int_return", "stack_int_enter", "bridge"]
+)
 return_names = {"return", "fast_return", "int_return"}
-sp_reg, ra_reg, carrier_reg = (31, 30, 28) if arm else (7, 16, 15)
+stack_return_names = {"stack_return", "stack_fast_return", "stack_int_return"}
+sp_reg, fp_reg, ra_reg, carrier_reg = (31, 29, 30, 28) if arm else (7, 6, 16, 15)
 darwin_cu_dwarf = 0x03000000 if arm else 0x04000000
 
 
@@ -61,11 +71,13 @@ def read_sleb(buf, pos):
             return val, pos
 
 
-def parse_cfi_ops(buf, code_align):
-    """Parse DWARF CFI instructions into (def_cfa, expressions, has_undefined, first_advance)."""
+def parse_cfi_ops(buf, code_align, data_align=-8):
+    """Parse DWARF CFI instructions into (def_cfa, offsets, exprs, any_expr, has_undefined, first_advance)."""
     pos = 0
     def_cfa = None
+    offsets = {}
     exprs = {}
+    any_expr = False
     has_undefined = False
     first_advance = None
     in_initial_row = True
@@ -84,7 +96,10 @@ def parse_cfi_ops(buf, code_align):
         if hi == 0x40:  # DW_CFA_advance_loc
             note_advance((op & 0x3f) * code_align)
         elif hi == 0x80:  # DW_CFA_offset
-            _, pos = read_uleb(buf, pos)
+            reg = op & 0x3f
+            fact, pos = read_uleb(buf, pos)
+            if in_initial_row:
+                offsets[reg] = fact * data_align
         elif hi == 0xc0:  # DW_CFA_restore
             pass
         elif op == 0x00:  # DW_CFA_nop
@@ -99,8 +114,10 @@ def parse_cfi_ops(buf, code_align):
             note_advance(struct.unpack_from("<I", buf, pos)[0] * code_align)
             pos += 4
         elif op == 0x05:  # DW_CFA_offset_extended
-            _, pos = read_uleb(buf, pos)
-            _, pos = read_uleb(buf, pos)
+            reg, pos = read_uleb(buf, pos)
+            fact, pos = read_uleb(buf, pos)
+            if in_initial_row:
+                offsets[reg] = fact * data_align
         elif op == 0x06:  # DW_CFA_restore_extended
             _, pos = read_uleb(buf, pos)
         elif op == 0x07:  # DW_CFA_undefined
@@ -124,6 +141,7 @@ def parse_cfi_ops(buf, code_align):
         elif op == 0x0e:  # DW_CFA_def_cfa_offset
             _, pos = read_uleb(buf, pos)
         elif op == 0x10:  # DW_CFA_expression
+            any_expr = True
             reg, pos = read_uleb(buf, pos)
             elen, pos = read_uleb(buf, pos)
             ebytes = buf[pos:pos + elen]
@@ -132,13 +150,14 @@ def parse_cfi_ops(buf, code_align):
                 exprs[reg] = ebytes
         else:
             raise AssertionError(f"unsupported DWARF CFI opcode 0x{op:02x} at +{pos - 1}")
-    return def_cfa, exprs, has_undefined, first_advance
+    return def_cfa, offsets, exprs, any_expr, has_undefined, first_advance
 
 
 def check_macho_unwind(data, sections, symbols):
     """Verify Mach-O __TEXT,__eh_frame CIEs/FDEs and __LD,__compact_unwind DWARF fallback."""
     proof_text = proof.read_text()
     assert f"def darwinUnwindRow : List Nat := [{sp_reg}, 0, {ra_reg}, {carrier_reg}, 0, 224, 4]" in proof_text
+    assert f"def darwinStackUnwindRow : List Nat := [{sp_reg}, 16, {ra_reg}, {fp_reg}, 16, 8, 4]" in proof_text
     assert f"def darwinCompactUnwindMode : Nat := 0x{darwin_cu_dwarf:08x}" in proof_text
 
     # Map symbol offsets in __text (section 1) to function names.
@@ -159,7 +178,7 @@ def check_macho_unwind(data, sections, symbols):
         fn_val, fn_size, enc, _, _ = struct.unpack_from("<QIIQQ", data, cu_off + i)
         if fn_val in fn_by_addr:
             cu_modes[fn_by_addr[fn_val]] = (enc, fn_size)
-    for rname in return_names:
+    for rname in return_names | stack_return_names:
         assert rname in cu_modes, f"missing __compact_unwind entry for {rname}"
         enc, fn_size = cu_modes[rname]
         assert enc == darwin_cu_dwarf, f"{arch} Mach-O {rname} compact unwind 0x{enc:08x} != 0x{darwin_cu_dwarf:08x}"
@@ -195,19 +214,19 @@ def check_macho_unwind(data, sections, symbols):
             aug = eh[cur:aug_end].decode()
             cur = aug_end + 1
             code_align, cur = read_uleb(eh, cur)
-            _, cur = read_sleb(eh, cur)
+            data_align, cur = read_sleb(eh, cur)
             ra, cur = read_uleb(eh, cur)
             assert ra == ra_reg
             if "z" in aug:
                 alen, cur = read_uleb(eh, cur)
                 cur += alen
-            _, _, has_undef, _ = parse_cfi_ops(eh[cur:rec_end], code_align)
+            _, _, _, _, has_undef, _ = parse_cfi_ops(eh[cur:rec_end], code_align, data_align)
             assert not has_undef
-            cies[pos] = (aug, code_align)
+            cies[pos] = (aug, code_align, data_align)
         else:
             cie_off = (pos + 4) - cie_id
             assert cie_off in cies, f"FDE @0x{pos:x} references unknown CIE @0x{cie_off:x}"
-            aug, code_align = cies[cie_off]
+            aug, code_align, data_align = cies[cie_off]
             pc_field_off = pos + 8
             pc_begin_s, pc_range = struct.unpack_from("<qQ", eh, pc_field_off)
             if pc_field_off in eh_reloc_sym:
@@ -222,16 +241,18 @@ def check_macho_unwind(data, sections, symbols):
             if "z" in aug:
                 alen, cur = read_uleb(eh, cur)
                 cur += alen
-            def_cfa, exprs, has_undef, first_adv = parse_cfi_ops(eh[cur:rec_end], code_align)
+            def_cfa, offsets, exprs, any_expr, has_undef, first_adv = parse_cfi_ops(
+                eh[cur:rec_end], code_align, data_align
+            )
             assert not has_undef, f"{arch} Mach-O {fname} emits forbidden DW_CFA_undefined for RA"
             assert fname not in fdes, f"duplicate Mach-O FDE for {fname}"
-            fdes[fname] = (aug, pc_range, def_cfa, exprs, first_adv)
+            fdes[fname] = (aug, pc_range, def_cfa, offsets, exprs, any_expr, first_adv)
         pos = rec_end
 
-    # Verify every return probe FDE matches the Lean darwinUnwindRow contract.
+    # Verify every return probe FDE matches the Lean darwinUnwindRow / darwinStackUnwindRow contract.
     expected_ra_expr = bytes([0x70 + carrier_reg, 0x00])
     expected_carrier_expr = bytes([0x70 + carrier_reg, 0xe0, 0x01])
-    for fname, (aug, pc_range, def_cfa, exprs, first_adv) in fdes.items():
+    for fname, (aug, pc_range, def_cfa, offsets, exprs, any_expr, first_adv) in fdes.items():
         if fname in return_names:
             assert "S" in aug, f"{arch} Mach-O {fname} missing signal-frame CIE 'S'"
             assert pc_range > 4, f"{arch} Mach-O {fname} pc_range {pc_range} <= 4"
@@ -239,9 +260,20 @@ def check_macho_unwind(data, sections, symbols):
             assert exprs.get(ra_reg) == expected_ra_expr, f"{arch} Mach-O {fname} RA expr mismatch"
             assert exprs.get(carrier_reg) == expected_carrier_expr, f"{arch} Mach-O {fname} carrier expr mismatch"
             assert first_adv is not None and first_adv > 4, f"{arch} Mach-O {fname} first advance {first_adv} <= 4"
+        elif fname in stack_return_names:
+            assert "S" not in aug, f"{arch} Mach-O stack return {fname} must not have signal-frame CIE 'S'"
+            assert not any_expr and not exprs, f"{arch} Mach-O stack return {fname} must not use DW_CFA_expression"
+            assert pc_range > 4, f"{arch} Mach-O {fname} pc_range {pc_range} <= 4"
+            assert def_cfa == (sp_reg, 16), f"{arch} Mach-O {fname} def_cfa {def_cfa} != ({sp_reg}, 16)"
+            assert offsets.get(fp_reg) == -16, f"{arch} Mach-O {fname} FP offset {offsets.get(fp_reg)} != -16"
+            if arm:
+                assert offsets.get(ra_reg) == -8, f"{arch} Mach-O {fname} RA offset {offsets.get(ra_reg)} != -8"
+            assert first_adv is not None and first_adv > 4, f"{arch} Mach-O {fname} first advance {first_adv} <= 4"
         else:
             assert "S" not in aug, f"{arch} Mach-O non-return {fname} has unexpected CIE 'S'"
-    assert return_names.issubset(fdes.keys()), f"missing Mach-O return FDEs: {return_names - set(fdes)}"
+    assert (return_names | stack_return_names).issubset(fdes.keys()), (
+        f"missing Mach-O return FDEs: {(return_names | stack_return_names) - set(fdes)}"
+    )
     return len(fdes)
 
 
@@ -354,8 +386,10 @@ required = ([
     (8, "R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC", "ih_tls + 0"),
     (40, "R_AARCH64_JUMP26", "ih_entry + 0"),
     (228, "R_AARCH64_CALL26", "ih_dispatch + 0"),
-    *((n, "R_AARCH64_CALL26", "ih_bridge + 0") for n in (452, 544, 620, 688)),
-    (732, "R_AARCH64_CALL26", "ih_dispatch_fast + 0"),
+    *((n, "R_AARCH64_CALL26", "ih_bridge + 0") for n in (456, 548, 624, 692)),
+    (752, "R_AARCH64_JUMP26", "ih_entry + 0"),
+    *((n, "R_AARCH64_CALL26", "ih_bridge + 0") for n in (852, 936)),
+    (1008, "R_AARCH64_CALL26", "ih_dispatch_fast + 0"),
 ] if arm else [
     (12, "R_X86_64_GOTTPOFF", "ih_tls - 4"),
     (40, "R_X86_64_PLT32", "ih_entry - 4"),
@@ -364,9 +398,11 @@ required = ([
     (192, "R_X86_64_PLT32", "ih_dispatch - 4"),
     (202, "R_X86_64_PC32", "IH_XSAVE_MASK - 4"),
     *((n, "R_X86_64_PLT32", "ih_bridge - 4") for n in (370, 482, 536, 587)),
-    (611, "R_X86_64_PLT32", "ih_dispatch_fast - 4"),
-    (631, "R_X86_64_GOTPCREL", "__libunwind_Unwind_RaiseException - 4"),
-    (643, "R_X86_64_GOTPCREL", "_Unwind_RaiseException - 4"),
+    (624, "R_X86_64_PLT32", "ih_entry - 4"),
+    *((n, "R_X86_64_PLT32", "ih_bridge - 4") for n in (689, 785)),
+    (848, "R_X86_64_PLT32", "ih_dispatch_fast - 4"),
+    (868, "R_X86_64_GOTPCREL", "__libunwind_Unwind_RaiseException - 4"),
+    (880, "R_X86_64_GOTPCREL", "_Unwind_RaiseException - 4"),
 ])
 if fixups != required:
     sys.exit(f"unexpected symbolic references: {fixups}")
@@ -394,10 +430,22 @@ for block in unwind.split("\n\n"):
 assert len(frames) == len(names)
 assert not re.search(rf"DW_CFA_undefined: r{ra_reg}\b", unwind)
 assert f"def unwindRow : List Nat := [{sp_reg}, 0, {ra_reg}, {carrier_reg}, 0, 224, 4]" in proof.read_text()
+assert f"def stackUnwindRow : List Nat := [{sp_reg}, 16, {ra_reg}, {fp_reg}, 16, 8, 4]" in proof.read_text()
 for name, start, end in zip(names, addresses, addresses[1:]):
     limit, ref, block = frames[start]
     assert limit == end
-    if name.endswith("return"):
+    if name in stack_return_names:
+        assert "S" not in cies[ref], f"{arch} ELF {name} must not use signal-frame CIE 'S'"
+        assert "DW_CFA_expression" not in block, f"{arch} ELF {name} must not emit DW_CFA_expression"
+        assert limit > start + 4
+        row = block.split("DW_CFA_advance_loc")[0]
+        assert re.search(rf"DW_CFA_def_cfa: r{sp_reg} .*ofs 16\b", row), row
+        assert re.search(rf"DW_CFA_offset: r{fp_reg} .*at cfa-16\b", row), row
+        if arm:
+            assert re.search(rf"DW_CFA_offset: r{ra_reg} .*at cfa-8\b", row), row
+        advance = re.search(r"DW_CFA_advance_loc: (\d+)", block)
+        assert advance and int(advance[1]) > 4, block
+    elif name.endswith("return"):
         ordinary = name.startswith("plain_")
         assert ("S" in cies[ref]) != ordinary
         if ordinary:

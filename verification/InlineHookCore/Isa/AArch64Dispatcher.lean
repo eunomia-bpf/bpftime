@@ -26,16 +26,16 @@ def entryCode : List (BitVec 32) := [
   0xad1047f0, 0xad114ff2, 0xad1257f4, 0xad135ff6,
   0xad1467f8, 0xad156ffa, 0xad1677fc, 0xad177ffe,
   0xaa1003e0, 0x910003e1, 0x94000000, 0xaa0003f0,
-  0xad4807e0, 0xad490fe2, 0xad4a17e4, 0xad4b1fe6,
-  0xad4c27e8, 0xad4d2fea, 0xad4e37ec, 0xad4f3fee,
-  0xad5047f0, 0xad514ff2, 0xad5257f4, 0xad535ff6,
-  0xad5467f8, 0xad556ffa, 0xad5677fc, 0xad577ffe,
-  0xb9431be2, 0xd51b4402, 0xb9431fe2, 0xd51b4422,
-  0xf9407fe2, 0xd51b4202, 0xa94007e0, 0xa9410fe2,
-  0xa94217e4, 0xa9431fe6, 0xa94427e8, 0xa9452fea,
-  0xa94637ec, 0xa9473fee, 0xa9494ff2, 0xa94a57f4,
-  0xa94b5ff6, 0xa94c67f8, 0xa94d6ffa, 0xa94e77fc,
-  0xf9407bfe, 0x910c03ff, 0xd61f0200]
+  0xaa0103f1, 0xad4807e0, 0xad490fe2, 0xad4a17e4,
+  0xad4b1fe6, 0xad4c27e8, 0xad4d2fea, 0xad4e37ec,
+  0xad4f3fee, 0xad5047f0, 0xad514ff2, 0xad5257f4,
+  0xad535ff6, 0xad5467f8, 0xad556ffa, 0xad5677fc,
+  0xad577ffe, 0xb9431be2, 0xd51b4402, 0xb9431fe2,
+  0xd51b4422, 0xf9407fe2, 0xd51b4202, 0xa94007e0,
+  0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa94427e8,
+  0xa9452fea, 0xa94637ec, 0xa9473fee, 0xa9494ff2,
+  0xa94a57f4, 0xa94b5ff6, 0xa94c67f8, 0xa94d6ffa,
+  0xa94e77fc, 0xf9407bfe, 0x910c03ff, 0xd61f0200]
 
 def fast_overrideCode : List (BitVec 32) := [
   0xd50324df, 0xd65f03c0]
@@ -69,9 +69,38 @@ def int_returnCode : List (BitVec 32) := [
   0x94000000, 0xaa0003f0, 0xa94007e0, 0xa9410fe2,
   0xa94217e4, 0xa9431fe6, 0x910103ff, 0xd61f0200]
 
+def stack_returnCode : List (BitVec 32) := [
+  0xd503201f, 0xd50324df, 0xa8c17bfd, 0xd10083ff,
+  0xa90047f0, 0xf9000bfe, 0xd2800030, 0x14000000]
+
+def stack_enterCode : List (BitVec 32) := [
+  0xd50324df, 0xd10043ff, 0xf94013f0, 0xa9027bfd,
+  0x910083fd, 0xaa1103fe, 0xf9400bf1, 0xf90003f1,
+  0xf9400ff1, 0xf90007f1, 0xd61f0200]
+
+def stack_fast_returnCode : List (BitVec 32) := [
+  0xd503201f, 0xd50324df, 0xa8c17bfd, 0xd10243ff,
+  0xa90407e0, 0xa9050fe2, 0xa90617e4, 0xa9071fe6,
+  0xad0007e0, 0xad010fe2, 0xf90043fe, 0xd2800020,
+  0x910103e1, 0x94000000, 0xf94043fe, 0xa94407e0,
+  0xa9450fe2, 0xa94617e4, 0xa9471fe6, 0xad4007e0,
+  0xad410fe2, 0x910243ff, 0xd65f03c0]
+
+def stack_int_returnCode : List (BitVec 32) := [
+  0xd503201f, 0xd50324df, 0xa8c17bfd, 0xd10143ff,
+  0xa90007e0, 0xa9010fe2, 0xa90217e4, 0xa9031fe6,
+  0xf90023fe, 0xd2800020, 0x910003e1, 0x94000000,
+  0xf94023fe, 0xa94007e0, 0xa9410fe2, 0xa94217e4,
+  0xa9431fe6, 0x910143ff, 0xd65f03c0]
+
+def stack_fast_enterCode : List (BitVec 32) := [
+  0xd50324df, 0xa9bf7bfd, 0x910003fd, 0xaa0903fe,
+  0xd61f0220]
+
 def bridgeCode : List (BitVec 32) := [
-  0xf81f0ffe, 0xaa1c03e2, 0xaa1d03e3, 0x94000000,
-  0xaa0103fc, 0xf84107fe, 0xd65f03c0]
+  0xd10083ff, 0xf90003fe, 0xaa1c03e2, 0xaa1d03e3,
+  0x910023e4, 0x94000000, 0xaa0103fc, 0xa940a7f1,
+  0xf94003fe, 0x910083ff, 0xd65f03c0]
 -- END TEXT
 
 -- BEGIN MACH
@@ -90,45 +119,65 @@ def darwinCode : List (BitVec 32) := [
   0xad0e37ec, 0xad0f3fee, 0xad1047f0, 0xad114ff2,
   0xad1257f4, 0xad135ff6, 0xad1467f8, 0xad156ffa,
   0xad1677fc, 0xad177ffe, 0xaa1003e0, 0x910003e1,
-  0x94000000, 0xaa0003f0, 0xad4807e0, 0xad490fe2,
-  0xad4a17e4, 0xad4b1fe6, 0xad4c27e8, 0xad4d2fea,
-  0xad4e37ec, 0xad4f3fee, 0xad5047f0, 0xad514ff2,
-  0xad5257f4, 0xad535ff6, 0xad5467f8, 0xad556ffa,
-  0xad5677fc, 0xad577ffe, 0xb9431be2, 0xd51b4402,
-  0xb9431fe2, 0xd51b4422, 0xf9407fe2, 0xd51b4202,
-  0xa94007e0, 0xa9410fe2, 0xa94217e4, 0xa9431fe6,
-  0xa94427e8, 0xa9452fea, 0xa94637ec, 0xa9473fee,
-  0xf9404ff3, 0xa94a57f4, 0xa94b5ff6, 0xa94c67f8,
-  0xa94d6ffa, 0xa94e77fc, 0xf9407bfe, 0x910c03ff,
-  0xd61f0200, 0xd50324df, 0xd65f03c0, 0xd50324df,
-  0xd10343ff, 0xa90007e0, 0xa9010fe2, 0xa90217e4,
-  0xa9031fe6, 0xa9047be8, 0xad0287e0, 0xad038fe2,
-  0xad0497e4, 0xad059fe6, 0xaa1003e0, 0x910003e1,
-  0x94000000, 0xaa0003f0, 0xa94007e0, 0xa9410fe2,
-  0xa94217e4, 0xa9431fe6, 0xa9447be8, 0xad4287e0,
-  0xad438fe2, 0xad4497e4, 0xad459fe6, 0x910343ff,
-  0xd61f0200, 0xd50324df, 0xd10203ff, 0xa90407e0,
-  0xa9050fe2, 0xa90617e4, 0xa9071fe6, 0xad0007e0,
-  0xad010fe2, 0xaa1f03e0, 0x910103e1, 0x94000000,
-  0xaa0003f0, 0xa94407e0, 0xa9450fe2, 0xa94617e4,
-  0xa9471fe6, 0xad4007e0, 0xad410fe2, 0x910203ff,
-  0xd61f0200, 0xd50324df, 0xd10143ff, 0xa90007e0,
-  0xa9010fe2, 0xa90217e4, 0xa9031fe6, 0xa9047be8,
-  0xaa1003e0, 0x910003e1, 0x94000000, 0xaa0003f0,
-  0xa94007e0, 0xa9410fe2, 0xa94217e4, 0xa9431fe6,
-  0xa9447be8, 0x910143ff, 0xd61f0200, 0xd50324df,
-  0xd10103ff, 0xa90007e0, 0xa9010fe2, 0xa90217e4,
-  0xa9031fe6, 0xaa1f03e0, 0x910003e1, 0x94000000,
+  0x94000000, 0xaa0003f0, 0xaa0103f1, 0xad4807e0,
+  0xad490fe2, 0xad4a17e4, 0xad4b1fe6, 0xad4c27e8,
+  0xad4d2fea, 0xad4e37ec, 0xad4f3fee, 0xad5047f0,
+  0xad514ff2, 0xad5257f4, 0xad535ff6, 0xad5467f8,
+  0xad556ffa, 0xad5677fc, 0xad577ffe, 0xb9431be2,
+  0xd51b4402, 0xb9431fe2, 0xd51b4422, 0xf9407fe2,
+  0xd51b4202, 0xa94007e0, 0xa9410fe2, 0xa94217e4,
+  0xa9431fe6, 0xa94427e8, 0xa9452fea, 0xa94637ec,
+  0xa9473fee, 0xf9404ff3, 0xa94a57f4, 0xa94b5ff6,
+  0xa94c67f8, 0xa94d6ffa, 0xa94e77fc, 0xf9407bfe,
+  0x910c03ff, 0xd61f0200, 0xd50324df, 0xd65f03c0,
+  0xd50324df, 0xd10343ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xa9047be8, 0xad0287e0,
+  0xad038fe2, 0xad0497e4, 0xad059fe6, 0xaa1003e0,
+  0x910003e1, 0x94000000, 0xaa0003f0, 0xa94007e0,
+  0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0xa9447be8,
+  0xad4287e0, 0xad438fe2, 0xad4497e4, 0xad459fe6,
+  0x910343ff, 0xd61f0200, 0xd50324df, 0xd10203ff,
+  0xa90407e0, 0xa9050fe2, 0xa90617e4, 0xa9071fe6,
+  0xad0007e0, 0xad010fe2, 0xaa1f03e0, 0x910103e1,
+  0x94000000, 0xaa0003f0, 0xa94407e0, 0xa9450fe2,
+  0xa94617e4, 0xa9471fe6, 0xad4007e0, 0xad410fe2,
+  0x910203ff, 0xd61f0200, 0xd50324df, 0xd10143ff,
+  0xa90007e0, 0xa9010fe2, 0xa90217e4, 0xa9031fe6,
+  0xa9047be8, 0xaa1003e0, 0x910003e1, 0x94000000,
   0xaa0003f0, 0xa94007e0, 0xa9410fe2, 0xa94217e4,
-  0xa9431fe6, 0x910103ff, 0xd61f0200, 0xf81f0ffe,
-  0xaa1c03e2, 0xaa1d03e3, 0x94000000, 0xaa0103fc,
-  0xf84107fe, 0xd65f03c0]
+  0xa9431fe6, 0xa9447be8, 0x910143ff, 0xd61f0200,
+  0xd50324df, 0xd10103ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xaa1f03e0, 0x910003e1,
+  0x94000000, 0xaa0003f0, 0xa94007e0, 0xa9410fe2,
+  0xa94217e4, 0xa9431fe6, 0x910103ff, 0xd61f0200,
+  0xd503201f, 0xd50324df, 0xa8c17bfd, 0xd10083ff,
+  0xa90047f0, 0xf9000bfe, 0xd2800030, 0x14000000,
+  0xd50324df, 0xd10043ff, 0xf94013f0, 0xa9027bfd,
+  0x910083fd, 0xaa1103fe, 0xf9400bf1, 0xf90003f1,
+  0xf9400ff1, 0xf90007f1, 0xd61f0200, 0xd503201f,
+  0xd50324df, 0xa8c17bfd, 0xd10243ff, 0xa90407e0,
+  0xa9050fe2, 0xa90617e4, 0xa9071fe6, 0xad0007e0,
+  0xad010fe2, 0xf90043fe, 0xd2800020, 0x910103e1,
+  0x94000000, 0xf94043fe, 0xa94407e0, 0xa9450fe2,
+  0xa94617e4, 0xa9471fe6, 0xad4007e0, 0xad410fe2,
+  0x910243ff, 0xd65f03c0, 0xd503201f, 0xd50324df,
+  0xa8c17bfd, 0xd10143ff, 0xa90007e0, 0xa9010fe2,
+  0xa90217e4, 0xa9031fe6, 0xf90023fe, 0xd2800020,
+  0x910003e1, 0x94000000, 0xf94023fe, 0xa94007e0,
+  0xa9410fe2, 0xa94217e4, 0xa9431fe6, 0x910143ff,
+  0xd65f03c0, 0xd50324df, 0xa9bf7bfd, 0x910003fd,
+  0xaa0903fe, 0xd61f0220, 0xd10083ff, 0xf90003fe,
+  0xaa1c03e2, 0xaa1d03e3, 0x910023e4, 0x94000000,
+  0xaa0103fc, 0xa940a7f1, 0xf94003fe, 0x910083ff,
+  0xd65f03c0]
 -- END MACH
 
 -- Object .tbss extent, alignment and __tls_get_addr references.
 -- SP, CFA offset, RA, carrier, saved PC offset, predecessor offset, stub PC.
 def unwindRow : List Nat := [31, 0, 30, 28, 0, 224, 4]
 def darwinUnwindRow : List Nat := [31, 0, 30, 28, 0, 224, 4]
+def stackUnwindRow : List Nat := [31, 16, 30, 29, 16, 8, 4]
+def darwinStackUnwindRow : List Nat := [31, 16, 30, 29, 16, 8, 4]
 def darwinCompactUnwindMode : Nat := 0x03000000
 def tlsLayout : Nat × Nat × Nat := (592, 8, 0)
 
@@ -153,7 +202,7 @@ def save : List Op :=
   pairs false true (List.range 16) ++ [.mov 0 16, .fromSP 1 0]
 
 def restore : List Op :=
-  [.mov 16 0] ++ pairs true true (List.range 16) ++
+  [.mov 16 0, .mov 17 1] ++ pairs true true (List.range 16) ++
   [.single true false 2 792, .sys false 0xd51b4400 2,
    .single true false 2 796, .sys false 0xd51b4420 2,
    .single true true 2 248, .sys false 0xd51b4200 2] ++
@@ -262,6 +311,17 @@ theorem tls_result (s : State) (page offset : Addr) :
     let r := execute (execute c .tlsAdd 0 0) (.indirect 30) 0 0
     r.x 0 = s.tpidr_el0 + read s.mem (page + offset) 8 ∧ r.pc = s.x 30 ∧ r.sp = s.sp :=
   ⟨rfl,rfl,rfl⟩
+
+-- With IH_STACK_FRAME, ih_stack_enter / ih_stack_fast_enter lower SP by 16 bytes
+-- before entering the target, so runtime PAC signing in ffi/rust/src/lib.rs
+-- (`sign(stub, sp - 16)` gated on `s.pac` / `HWCAP_PACA`) matches the target's
+-- `autiasp` modifier and `ih_stack_*_return` restores SP to `p`.
+theorem stack_return_modifier (p : Addr) (intOnly : Bool) :
+    (p - 16) + 16 = p ∧
+    (p - 16) + 16 - 32 - 768 + 800 = p ∧
+    (p - 16) + 16 - (if intOnly then 80 else 144) + (if intOnly then 80 else 144) = p := by
+  cases intOnly <;> simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc, ↓reduceIte, Bool.false_eq_true] <;>
+    exact ⟨BitVec.add_zero p, BitVec.add_zero p, BitVec.add_zero p⟩
 
 -- The same reconstructed SP is the PAC modifier for the saved caller LR.
 theorem return_modifier (p : Addr) (intOnly : Bool) :
@@ -505,7 +565,7 @@ namespace AArch64Dispatcher
 open Isa AArch64
 
 theorem fast_frame_pointer (s : State) :
-    decode (bridgeCode[2]!) = .mov 3 29 ∧
+    decode (bridgeCode[3]!) = .mov 3 29 ∧
     (execute s (.mov 3 29) 0 0).x 3 = s.x 29 := by
   constructor
   · decide +kernel
@@ -525,40 +585,90 @@ open Isa AArch64
 set_option maxHeartbeats 16000000
 set_option maxRecDepth 8192
 
--- Verify ih_bridge instructions: carrier/fp forwarding, dispatch call, carrier writeback, return.
+-- Verify ih_bridge instructions: 32-byte frame, carrier/fp/out forwarding, dispatch call,
+-- carrier & stack-frame scratch load (x17, x9), and return.
 theorem bridge_bytes :
-    bridgeCode.length = 7 ∧
-    bridgeCode[0]! = 0xf81f0ffe ∧
-    decode (bridgeCode[1]!) = .mov 2 28 ∧
-    decode (bridgeCode[2]!) = .mov 3 29 ∧
-    decode (bridgeCode[3]!) = .branch true ∧
-    decode (bridgeCode[4]!) = .mov 28 1 ∧
-    bridgeCode[5]! = 0xf84107fe ∧
-    decode (bridgeCode[6]!) = .indirect 30 := by
+    bridgeCode.length = 11 ∧
+    bridgeCode.map decode =
+      [.adjust (-32), .single false true 30 0, .mov 2 28, .mov 3 29, .fromSP 4 8,
+       .branch true, .mov 28 1, .pair true false 17 9 8, .single true true 30 0,
+       .adjust 32, .indirect 30] := by
+  decide +kernel
+
+-- Verify every IH_STACK_FRAME AArch64 stub: standard 16-byte CFA/FP/LR frame, zero x28 carrier
+-- dependence, exact NOP+BTI prefix, and exact SP balance across all 3 ABI modes.
+theorem stack_frame_stubs_decoded :
+    stack_returnCode.length = 8 ∧
+    stack_returnCode[2]! = 0xa8c17bfd ∧
+    (stack_returnCode.take 2).map decode = [.hint, .hint] ∧
+    (stack_returnCode.drop 3).map decode =
+      [.adjust (-32), .pair false false 16 17 0, .single false true 30 16,
+       .moveWide false 16 0 1, .branch false] ∧
+    stack_enterCode.length = 11 ∧
+    stack_enterCode.map decode =
+      [.hint, .adjust (-16), .single true true 16 32, .pair false false 29 30 32,
+       .fromSP 29 32, .mov 30 17, .single true true 17 16, .single false true 17 0,
+       .single true true 17 24, .single false true 17 8, .indirect 16] ∧
+    stack_fast_returnCode.length = 23 ∧
+    stack_fast_returnCode[2]! = 0xa8c17bfd ∧
+    (stack_fast_returnCode.take 2).map decode = [.hint, .hint] ∧
+    (stack_fast_returnCode.drop 3).map decode =
+      [.adjust (-144),
+       .pair false false 0 1 64, .pair false false 2 3 80,
+       .pair false false 4 5 96, .pair false false 6 7 112,
+       .pair false true 0 1 0, .pair false true 2 3 32,
+       .single false true 30 128, .moveWide false 0 0 1, .fromSP 1 64, .branch true,
+       .single true true 30 128,
+       .pair true false 0 1 64, .pair true false 2 3 80,
+       .pair true false 4 5 96, .pair true false 6 7 112,
+       .pair true true 0 1 0, .pair true true 2 3 32,
+       .adjust 144, .indirect 30] ∧
+    stack_int_returnCode.length = 19 ∧
+    stack_int_returnCode[2]! = 0xa8c17bfd ∧
+    (stack_int_returnCode.take 2).map decode = [.hint, .hint] ∧
+    (stack_int_returnCode.drop 3).map decode =
+      [.adjust (-80),
+       .pair false false 0 1 0, .pair false false 2 3 16,
+       .pair false false 4 5 32, .pair false false 6 7 48,
+       .single false true 30 64, .moveWide false 0 0 1, .fromSP 1 0, .branch true,
+       .single true true 30 64,
+       .pair true false 0 1 0, .pair true false 2 3 16,
+       .pair true false 4 5 32, .pair true false 6 7 48,
+       .adjust 80, .indirect 30] ∧
+    stack_fast_enterCode.length = 5 ∧
+    stack_fast_enterCode[1]! = 0xa9bf7bfd ∧
+    decode (stack_fast_enterCode[0]!) = .hint ∧
+    (stack_fast_enterCode.drop 2).map decode = [.fromSP 29 0, .mov 30 9, .indirect 17] ∧
+    stackUnwindRow = [31, 16, 30, 29, 16, 8, 4] ∧
+    darwinStackUnwindRow = stackUnwindRow := by
   decide +kernel
 
 -- Exact Mach-O __text decomposition for aarch64-apple-darwin:
 --   - _ih_tls_address uses Mach-O TLVPPAGE/TLVPPAGEOFF indirect tail branch
---   - _ih_entry matches Linux entryCode word-for-word except index 74, where
+--   - _ih_entry matches Linux entryCode word-for-word except index 75, where
 --     `ldr x19, [sp, #152]` replaces `ldp x18, x19, [sp, #144]` so Darwin's
 --     reserved platform register x18 is never modified.
 --   - Every other stub is word-identical to Linux ELF.
 def darwinTlsCode : List (BitVec 32) := darwinCode.take 4
-def darwinEntryCode : List (BitVec 32) := (darwinCode.drop 14).take 83
+def darwinEntryCode : List (BitVec 32) := (darwinCode.drop 14).take 84
 
 theorem darwin_structure :
     darwinCode =
       darwinTlsCode ++ returnCode ++ overrideCode ++ darwinEntryCode ++
       fast_overrideCode ++ fast_entryCode ++ fast_returnCode ++
-      int_entryCode ++ int_returnCode ++ bridgeCode ∧
+      int_entryCode ++ int_returnCode ++
+      stack_returnCode ++ stack_enterCode ++
+      stack_fast_returnCode ++ stack_int_returnCode ++
+      stack_fast_enterCode ++ bridgeCode ∧
     darwinTlsCode = [0x90000000, 0xf9400000, 0xf9400008, 0xd61f0100] ∧
     decode (darwinTlsCode[0]!) = .address 0 ∧
     decode (darwinTlsCode[3]!) = .indirect 8 ∧
-    darwinEntryCode.take 74 = entryCode.take 74 ∧
-    darwinEntryCode[74]! = 0xf9404ff3 ∧
-    decode (darwinEntryCode[74]!) = .single true true 19 152 ∧
-    darwinEntryCode.drop 75 = entryCode.drop 75 ∧
+    darwinEntryCode.take 75 = entryCode.take 75 ∧
+    darwinEntryCode[75]! = 0xf9404ff3 ∧
+    decode (darwinEntryCode[75]!) = .single true true 19 152 ∧
+    darwinEntryCode.drop 76 = entryCode.drop 76 ∧
     darwinUnwindRow = unwindRow ∧
+    darwinStackUnwindRow = stackUnwindRow ∧
     darwinCompactUnwindMode = 0x03000000 := by
   decide +kernel
 

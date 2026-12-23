@@ -170,12 +170,13 @@ For AArch64 cross-builds, pass `-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DINLIN
 
 ## Core Features & Primitives
 
-- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`147/147` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
+- **Formally Verified Safe Core (Lean 4)**: All instruction decoding, PC-relative relocation, trampoline layout, ELF64/GOT parsing, near-page planning, return-stack reservation, and lifecycle rules live in `#![forbid(unsafe_code)]` Rust (`core/`) extracted directly to Lean 4 (`152/152` extracted functions referenced in theorem statements, `0 sorry`/`0 admit`/`0 axiom`/`0 bv_decide`, standard axioms only). The x86 decoder rejects LOCK and indirect calls (`FF /2`, `FF /3`) before patching. [Public instruction proofs](docs/verification.md#public-instruction-rules) cover a subset of the relocation language.
 - **Production Hot-Path Safety**: Zero heap allocations, zero locks, zero syscalls, zero worker threads, and zero logging on the Linux hit path. Preserves host `errno`, bounds recursive return probes at 22 frames/thread, routes callback-induced reentry cleanly to the original target, and supports async signals and `fork()`.
 - **Three ABI Speed Tiers**:
   - `Full` *(default)*: Saves the documented register state (including 2,688-byte `XSAVE` on x86-64 and full NEON/FP state on AArch64) for nonstandard conventions or arbitrary instruction sites.
   - `IH_FAST_ABI`: Saves standard SysV / AAPCS64 integer + FP/SIMD argument/result registers (`XMM0–7`/`XMM0–1` or `Q0–7`/`Q0–3`); callbacks may use SIMD freely.
   - `IH_INT_ONLY`: Pure-integer fast path omitting vector saves (callbacks and callees must leave FP/SIMD untouched).
+- **`IH_STACK_FRAME` (eBPF DWARF Stack-Delta Unwinder Mode)**: Optional return-probe mode (`IH_STACK_FRAME = 32`, combinable with `Full`, `IH_FAST_ABI`, or `IH_INT_ONLY` on both x86-64 and AArch64, Linux ELF & Darwin Mach-O) that allocates a standard 16-byte ABI frame with plain `CFA = sp + 16, FP = CFA - 16, RA = CFA - 8` `.eh_frame` metadata — zero `.cfi_signal_frame`, zero `DW_CFA_expression`, and zero `r15`/`x28` carrier dependence — so CFA/FP/RA-only eBPF unwinders traverse nested active return probes without truncating stacks. Use for register-argument targets; functions reading stack-passed arguments above entry `SP` keep the default zero-delta TLS-carrier mode.
 - **Tiny Embeddable Footprint**: Builds as `.so`, `.a`, `.dylib`, or a `no_std` Rust dependency with zero C++ compiler or runtime requirements, designed as the drop-in userspace hook backend for [bpftime](https://github.com/eunomia-bpf/bpftime/issues/1419) and production profilers.
 
 ### Choosing a Hook Primitive
@@ -205,14 +206,14 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 |  - Return-stack reservation, generation & lifecycle state rules   |
 |             │  hax / Aeneas extraction (CI diff-checked)          |
 |             ▼                                                     |
-|  Lean 4 Proofs (147/147 extracted fns, 0 sorry, 3 standard axioms)  |
+|  Lean 4 Proofs (152/152 extracted fns, 0 sorry, 3 standard axioms)  |
 +-------------------------------------------------------------------+
                                │
                                ▼
 +-------------------------------------------------------------------+
 |  Thin ABI & Platform Shim  (ffi/, 10 C11 exports, 0 heap/locks)   |
 |  - Raw syscalls / Mach VM, cache flush, initial-exec TLS          |
-|  - x86_64.S / aarch64.S dispatchers (24 Linux FDE ranges checked) |
+|  - x86_64.S / aarch64.S dispatchers (35 Linux FDE ranges checked) |
 +-------------------------------------------------------------------+
 |  Irreducible TCB: CPU ISA, OS kernel/loader ABI, libc/libSystem,  |
 |  rustc/assembler/linker, Lean/extraction tool, & caller contract  |
@@ -222,10 +223,10 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 | Safety Property | Verification / Enforcement | Scope & Boundary |
 | :--- | :--- | :--- |
 | **Instruction Decoding & Relocation** | Lean 4 proofs + `3,731,090` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
-| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `652` x86-64 bytes and `187` AArch64 words (14 + 10 ELF `.eh_frame` ranges), including return-stub CFI | Darwin Mach-O text, `__eh_frame`, `__compact_unwind` & TLS checked on both ISAs; macOS C++/`longjmp` unwind & Linux syscall-boundary tests in CI |
+| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `889` x86-64 bytes and `258` AArch64 words (20 + 15 ELF `.eh_frame` ranges), including TLS-carrier and `IH_STACK_FRAME` return-stub CFI | Darwin Mach-O text, `__eh_frame`, `__compact_unwind` & TLS checked on both ISAs; macOS C++/`longjmp` unwind & Linux syscall-boundary tests in CI |
 | **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
 | **Concurrency, Signals & Reclaim** | Lean 4 linearized trace, graph and pinning proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
-| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `3,981` production SLOC (`59.33%` safe core, `#![deny(unsafe_op_in_unsafe_fn)]`, max FFI CC `14`), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
+| **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `4,354` production SLOC (`55.33%` safe core, `#![deny(unsafe_op_in_unsafe_fn)]`, max FFI CC `14`), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
 
 ---
 
@@ -254,7 +255,7 @@ Historical measurements before the ordering changes, on Linux (`Intel Core Ultra
 On a 20-core Armv9 Cortex-X925 (`paca pacg bti atomics`, pinned CPU 0, 64 sites, baseline **2.14–2.18 ns**):
 
 - **Inline Entry**: **`25.32 ns`** (`IH_INT_ONLY`) / **`25.37 ns`** (`IH_FAST_ABI`) / `56.26 ns` (`Full`); **Direct Slot (`ih_pointer_replace`)**: **`1.80 ns`**; RSS delta **+576–580 KiB**.
-- **Native Hardware Verification**: `147/147` AArch64 programs and **`10,113/10,113`** concrete steps matched Lean 4 byte-for-byte without emulation, plus `160,000` live CMODX cycles across 16 physical threads.
+- **Native Hardware Verification**: `152/152` AArch64 programs and **`10,113/10,113`** concrete steps matched Lean 4 byte-for-byte without emulation, plus `160,000` live CMODX cycles across 16 physical threads.
 
 Reproduce locally on Linux `x86-64`:
 

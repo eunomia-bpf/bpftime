@@ -1,3 +1,4 @@
+import InlineHookCore.Verification.Probes
 import InlineHookCore.Verification.Boundary
 import InlineHookCore.Verification.WeakMemory
 import InlineHookCore.Verification.Registry
@@ -424,18 +425,49 @@ def BoundaryGuarantees : Prop :=
    AArch64Dispatcher.darwinCompactUnwindMode = 0x03000000) ∧
   (∀ flags observed rollback, abi.revert flags observed = ok (.Some rollback) →
    flags ≠ observed ∧ (rollback = abi.RX ∨ rollback = abi.READ) ∧ rollback &&& 2#usize = 0#usize) ∧
-  (X86Dispatcher.return_offsetCode.length = 29 ∧ AArch64Dispatcher.bridgeCode.length = 7) ∧
-  (AArch64Dispatcher.darwinEntryCode.take 74 = AArch64Dispatcher.entryCode.take 74 ∧
-   AArch64Dispatcher.darwinEntryCode[74]! = 0xf9404ff3) ∧
+  (X86Dispatcher.return_offsetCode.length = 29 ∧ AArch64Dispatcher.bridgeCode.length = 11) ∧
+  (AArch64Dispatcher.darwinEntryCode.take 75 = AArch64Dispatcher.entryCode.take 75 ∧
+   AArch64Dispatcher.darwinEntryCode[75]! = 0xf9404ff3) ∧
   (X86Dispatcher.darwinEntryCode.take 32 = X86Dispatcher.entryCode.take 32 ∧
-   X86Dispatcher.darwinEntryCode.drop 47 = X86Dispatcher.entryCode.drop 48)
+   X86Dispatcher.darwinEntryCode.drop 47 = X86Dispatcher.entryCode.drop 48) ∧
+  (X86Dispatcher.stackUnwindRow = [7, 16, 16, 6, 16, 8, 4] ∧
+   X86Dispatcher.darwinStackUnwindRow = [7, 16, 16, 6, 16, 8, 4] ∧
+   AArch64Dispatcher.stackUnwindRow = [31, 16, 30, 29, 16, 8, 4] ∧
+   AArch64Dispatcher.darwinStackUnwindRow = [31, 16, 30, 29, 16, 8, 4]) ∧
+  (X86Dispatcher.stack_enterCode.length = 17 ∧ AArch64Dispatcher.stack_enterCode.length = 11) ∧
+  (∀ s : Usize, abi.is_return s = ok true ↔ s.val ≤ 1) ∧
+  (∀ arm entry vec, abi.fast_sp_offset arm entry vec true = ok (if arm then 80#usize else 24#usize)) ∧
+  (∀ flags m, thunk.mode flags = ok (.Ok m) →
+    flags ≤ 63#u64 ∧ m = flags &&& 24#u64 ∧ m ≠ 24#u64) ∧
+  (∀ pc flags got arm p, lifecycle.plan pc flags got arm = ok (.Ok p) →
+    p.stack_frame = (flags &&& lifecycle.IH_STACK_FRAME != 0#u64)) ∧
+  (∀ (p : Isa.Addr) (intOnly : Bool),
+    (p - 16) + 16 = p ∧
+    (p - 16) + 16 - 32 - 768 + 800 = p ∧
+    (p - 16) + 16 - (if intOnly then 80 else 144) + (if intOnly then 80 else 144) = p) ∧
+  (∀ sp tls_owns, return_stack.owns_frame true true sp sp tls_owns = ok true) ∧
+  (∀ (f g : return_stack.Frames) i d site sp pc carrier bias,
+    return_stack.reserve_step i = ok (.Some d) →
+    f.save i site sp pc carrier bias = ok (true, g) →
+    g.peek_top d = ok (.Some (site, sp)))
 
 theorem boundary_guarantees : BoundaryGuarantees := by
   refine ⟨OS.resource_abi, @OS.exchange_disjoint, @OS.boundary_trace, @OS.verified_protect, @OS.relro_restored, @OS.read_safe,
     darwin_unwind_contract, darwin_protect_rollback,
     ⟨X86Dispatcher.edge_stubs_decoded.2.2.2.2.2.1, AArch64Dispatcher.bridge_bytes.1⟩,
     ⟨AArch64Dispatcher.darwin_structure.2.2.2.2.1, AArch64Dispatcher.darwin_structure.2.2.2.2.2.1⟩,
-    ⟨X86Dispatcher.darwin_structure.2.2.1, X86Dispatcher.darwin_structure.2.2.2.2.1⟩⟩
+    ⟨X86Dispatcher.darwin_structure.2.2.1, X86Dispatcher.darwin_structure.2.2.2.2.1⟩,
+    stack_frame_unwind_contract,
+    ⟨X86Dispatcher.stack_frame_stubs_decoded.2.2.2.2.2.2.1,
+     AArch64Dispatcher.stack_frame_stubs_decoded.2.2.2.2.1⟩,
+    fun s => (stack_return_sentinels s).2.2.2.2.1,
+    fun arm entry vec => (fast_sp_offset_spec arm entry vec).1,
+    fun flags m h => mode_valid flags m h,
+    fun pc flags got arm p h => plan_stack_frame pc flags got arm p h,
+    fun p intOnly => AArch64Dispatcher.stack_return_modifier p intOnly,
+    fun sp tls_owns => (Retention.owns_frame_spec sp sp tls_owns).2.2.1,
+    fun f g i d site sp pc carrier bias push save =>
+      (Retention.peek_top_saved f g i d site sp pc carrier bias false push save).2.1⟩
 
 def NonDestruction (sys : SystemAssumptions) (xs : WeakMemory.History) (s : World) :=
   Pinned s ∧ Visible s.log ∧ RC11 (graph s.log) ∧ ArmOrder (graph s.log) ∧

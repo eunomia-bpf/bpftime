@@ -38,4 +38,4 @@ body=$("$tool"objdump -dr --no-show-raw-insn --disassemble=ih_dispatch_fast "$li
   sed -n '/<ih_dispatch_fast>:/,/^$/p')
 printf '%s\n' "$body" | grep -q ih_tls_address
 if printf '%s\n' "$body" | sed -E "s/^[^:]*:/:/; s/[[:xdigit:]]+ <[^>]+>//g" | grep -Ei '\b([xyz]mm|mm|[vqdsbhzp])[0-9]+\b|%st\b|\b(fpcr|fpsr|mxcsr)\b|:[[:space:]]+(f[a-z]+|v[a-z]+|emms|[fx]rstor|[fx]save)'; then exit 1; fi
-if printf '%s\n' "$body" | grep 'R_' | grep -Ev 'ih_(tls_address|fast_return|int_return|return|fast_override)|\.bss\.[[:alnum:]_]*RETURN_SITES(-0x4)?$'; then exit 1; fi
+if printf '%s\n' "$body" | grep 'R_' | grep -Ev 'ih_(tls_address|fast_return|int_return|return|fast_override|stack_fast_enter|stack_int_enter)|\.bss\.[[:alnum:]_]*RETURN_SITES(-0x4)?$'; then exit 1; fi

@@ -8,7 +8,7 @@ set_option maxRecDepth 8192
 set_option exponentiation.threshold 512
 
 theorem mode_valid (flags m : U64) (h : thunk.mode flags = ok (.Ok m)) :
-    flags ≤ 31#u64 ∧ m = flags &&& 24#u64 ∧ m ≠ 24#u64 := by
+    flags ≤ 63#u64 ∧ m = flags &&& 24#u64 ∧ m ≠ 24#u64 := by
   simp only [thunk.mode,lift,bind_ok] at h
   split_ifs at h <;> simp_all
   subst m
