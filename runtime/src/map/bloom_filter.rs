@@ -5,35 +5,36 @@ use crate::{
     sys::{EINVAL, ENOENT},
 };
 use core::sync::atomic::{AtomicU8, Ordering::*};
-// Jenkins lookup3: assemble the tail once instead of duplicating all 12 cases.
-fn jhash(mut key: &[u8], seed: u32) -> u32 {
-    let len = key.len() as u32;
+// Two hash blocks keep successive reads on the same eight-byte alignment.
+pub(crate) const CHUNK: usize = 24;
+
+// Jenkins lookup3: the last block is zero-padded and skips the mixing round.
+fn jhash(chunks: impl Iterator<Item = [u8; CHUNK]>, mut len: u32, seed: u32) -> u32 {
     let mut a = 0xdeadbeefu32.wrapping_add(len).wrapping_add(seed);
     let (mut b, mut c) = (a, a);
-    while key.len() > 12 {
-        let (block, rest) = key.split_at(12);
-        let words = block.as_chunks::<4>().0;
-        a = a.wrapping_add(u32::from_le_bytes(words[0]));
-        b = b.wrapping_add(u32::from_le_bytes(words[1]));
-        c = c.wrapping_add(u32::from_le_bytes(words[2]));
-        a = a.wrapping_sub(c) ^ c.rotate_left(4);
-        c = c.wrapping_add(b);
-        b = b.wrapping_sub(a) ^ a.rotate_left(6);
-        a = a.wrapping_add(c);
-        c = c.wrapping_sub(b) ^ b.rotate_left(8);
-        b = b.wrapping_add(a);
-        a = a.wrapping_sub(c) ^ c.rotate_left(16);
-        c = c.wrapping_add(b);
-        b = b.wrapping_sub(a) ^ a.rotate_left(19);
-        a = a.wrapping_add(c);
-        c = c.wrapping_sub(b) ^ b.rotate_left(4);
-        b = b.wrapping_add(a);
-        key = rest;
-    }
-    return_if!(key.is_empty(), c);
-    for (word, bytes) in [&mut a, &mut b, &mut c].into_iter().zip(key.chunks(4)) {
-        let v = bytes.iter().rev().fold(0, |v, &b| (v << 8) | u32::from(b));
-        *word = word.wrapping_add(v);
+    'input: for chunk in chunks {
+        for block in chunk.as_chunks::<12>().0 {
+            let words = block.as_chunks::<4>().0;
+            a = a.wrapping_add(u32::from_le_bytes(words[0]));
+            b = b.wrapping_add(u32::from_le_bytes(words[1]));
+            c = c.wrapping_add(u32::from_le_bytes(words[2]));
+            if len <= 12 {
+                break 'input;
+            }
+            len -= 12;
+            a = a.wrapping_sub(c) ^ c.rotate_left(4);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a) ^ a.rotate_left(6);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b) ^ b.rotate_left(8);
+            b = b.wrapping_add(a);
+            a = a.wrapping_sub(c) ^ c.rotate_left(16);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a) ^ a.rotate_left(19);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b) ^ b.rotate_left(4);
+            b = b.wrapping_add(a);
+        }
     }
     c = (c ^ b).wrapping_sub(b.rotate_left(14));
     a = (a ^ c).wrapping_sub(c.rotate_left(11));
@@ -49,13 +50,18 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
         .next_power_of_two()
 }
 impl BloomFilter {
-    pub(crate) fn probe(&self, bits: &[AtomicU8], value: &[u8], push: bool) -> i64 {
+    pub(crate) fn probe(
+        &self,
+        bits: &[AtomicU8],
+        chunks: impl Iterator<Item = [u8; CHUNK]> + Clone,
+        push: bool,
+    ) -> i64 {
         for i in 0..self.nr_hashes {
             let hash = if self.algo != 0 {
-                jhash(value, self.seed.wrapping_add(i))
+                jhash(chunks.clone(), self.value_size, self.seed.wrapping_add(i))
             } else {
                 let mut h = self.seed.wrapping_add(i.wrapping_mul(0x9e3779b9));
-                for &byte in value {
+                for byte in chunks.clone().flatten().take(self.value_size as usize) {
                     h = h.wrapping_mul(33).wrapping_add(byte as u32);
                 }
                 h = (h ^ (h >> 16)).wrapping_mul(0x85ebca6b);

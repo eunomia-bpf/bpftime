@@ -31,6 +31,7 @@ pub fn stride(value_size: u32) -> usize {
 }
 impl MapPlan {
     #[forbid(unsafe_code)]
+    #[inline(always)]
     fn slot(&self, data: Data, key: u32, cpu: u32) -> Result<Data, i64> {
         return_if!(self.size == 0, Err(-EINVAL));
         return_if!(self.array_kind == 1 && cpu >= self.slots, Err(-EINVAL));
@@ -43,13 +44,20 @@ impl MapPlan {
         };
         Ok(data.wrapping_add(pos))
     }
+    #[inline(always)]
     pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: *mut i32) -> Data {
-        let key = read_key(k);
+        let mut key = u32::MAX;
+        if !k.is_null() {
+            atomic_load_bytes(k, (&raw mut key).cast(), 4);
+        }
         let kind = self.array_kind;
-        if kind < 2 {
-            let (cpu, err) = match (kind, cpu) {
-                (0, _) | (_, -1) => (0, null_mut()),
-                (_, i32::MIN) => (my_sched_getcpu(), err),
+        if kind == 0 {
+            return self.slot(data, key, 0).unwrap_or(null_mut());
+        }
+        if kind == 1 {
+            let (cpu, err) = match cpu {
+                -1 => (0, null_mut()),
+                i32::MIN => (my_sched_getcpu(), err),
                 _ => (cpu, err),
             };
             return_if!(k.is_null(), fail(err, -ENOENT));

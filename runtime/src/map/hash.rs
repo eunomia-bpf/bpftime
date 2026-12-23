@@ -1,13 +1,12 @@
 //! Fixed-slot chains. Only full LRU replacement can touch two stripes.
 //! Geometry is immutable; mutable control uses atomics and shared bytes use raw pointers.
 #![allow(deprecated)]
-use super::{Data, Key};
+use super::{copy_bytes, Data, Key};
 use crate::sys::{
     align_up, atomic_cmp_bytes, atomic_load_bytes, atomic_store_bytes, atomic_zero_bytes, load32,
-    store32, View, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
+    load64, store32, View, E2BIG, EAGAIN, EEXIST, EINVAL, ENOENT, ENOMEM,
 };
-use core::ptr::{self, null_mut};
-use core::slice::from_raw_parts;
+use core::ptr::null_mut;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering, Ordering::*};
 const SLOT_FREE: u32 = 0;
 const SLOT_FILLED: u32 = 1;
@@ -102,21 +101,54 @@ fn hash_with(len: usize, copy: impl Fn(usize, &mut [u8])) -> u64 {
 #[forbid(unsafe_code)]
 #[inline]
 pub fn hash_bytes(key: &[u8]) -> u64 {
-    key_width(key, |n| {
-        hash_with(n, |off, dst| {
-            dst.copy_from_slice(&key[off..off + dst.len()])
-        })
+    hash_with(key.len(), |off, dst| {
+        dst.copy_from_slice(&key[off..off + dst.len()])
     })
 }
-// Constant widths fold integer keys into a single load.
-#[forbid(unsafe_code)]
+// Keep a single-word key with its hash so bucket selection, comparison
+// and publication all observe the same bytes. Stream larger keys.
+#[inline(always)]
+unsafe fn key_hash(key: Key, len: usize) -> (u64, [u8; 8]) {
+    let mut word = [0; 8];
+    let hash = match len {
+        4 => {
+            atomic_load_bytes(key, word.as_mut_ptr(), 4);
+            hash_bytes(&word[..4])
+        }
+        8 => {
+            atomic_load_bytes(key, word.as_mut_ptr(), 8);
+            hash_bytes(&word)
+        }
+        0..8 => {
+            atomic_load_bytes(key, word.as_mut_ptr(), len);
+            hash_bytes(&word[..len])
+        }
+        _ => hash_with(len, |off, dst| {
+            atomic_load_bytes(key.add(off), dst.as_mut_ptr(), dst.len())
+        }),
+    };
+    (hash, word)
+}
+// Slot keys start at an eight-byte boundary. Only the caller may be unaligned.
 #[inline]
-fn key_width<T>(key: &[u8], read: impl FnOnce(usize) -> T) -> T {
-    match key.len() {
-        4 => read(4),
-        8 => read(8),
-        n => read(n),
+unsafe fn equal(a: Key, b: Key, len: usize, saved: &[u8; 8]) -> bool {
+    match len {
+        4 => {
+            return load32(a.cast()) == u32::from_ne_bytes([saved[0], saved[1], saved[2], saved[3]])
+        }
+        8 => return load64(a.cast()) == u64::from_ne_bytes(*saved),
+        0..8 => return atomic_cmp_bytes(a, saved.as_ptr(), len),
+        _ => (),
     }
+    let mut word = [0; 8];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(8);
+        atomic_load_bytes(b.add(off), word.as_mut_ptr(), n);
+        return_if!(!atomic_cmp_bytes(a.add(off), word.as_ptr(), n), false);
+        off += n;
+    }
+    true
 }
 impl View<'_, Map> {
     // SAFETY: layout fixes the aligned bucket, bitmap and slot extents for this view.
@@ -139,17 +171,7 @@ impl View<'_, Map> {
             self.key_of(i)
         };
         // SAFETY: both key areas hold key_size bytes. Read them atomically even during reuse.
-        self.bucket_index(hash_with(self.key_size as usize, |off, dst| unsafe {
-            atomic_load_bytes(key.add(off), dst.as_mut_ptr(), dst.len())
-        }))
-    }
-    #[inline]
-    fn matches(&self, i: u32, key: &[u8]) -> bool {
-        // SAFETY: the checked slot holds the entire key, including any short tail.
-        let len = self.key_size as usize;
-        return_if!(i >= self.max_elements || key.len() != len, false);
-        let p = self.key_of(i);
-        key_width(key, |n| unsafe { atomic_cmp_bytes(p, key.as_ptr(), n) })
+        self.bucket_index(unsafe { key_hash(key, self.key_size as usize).0 })
     }
     // Replay only the modified CPU slice, preserving live pointers on other CPUs.
     fn finish_slice(&self, i: u32, state: u32, offset: usize, size: usize) {
@@ -233,6 +255,7 @@ impl View<'_, Map> {
         slot.store(slot.load() & !(GENERATION - 1));
     }
     // Both searches return the incoming link, including the bucket head.
+    #[inline(always)]
     fn find<'a>(
         &'a self,
         bucket: &'a Bucket,
@@ -323,8 +346,13 @@ impl View<'_, Map> {
         self.link(dest, i).is_some()
     }
     #[inline(always)]
-    fn find_slot(&self, key: &[u8], copy: impl Fn(Data)) -> Option<(u32, &Slot)> {
-        let bh = self.buckets().get(self.bucket_index(hash_bytes(key)))?;
+    fn find_slot(
+        &self,
+        hash: u64,
+        matches: impl Fn(Data) -> bool,
+        copy: impl Fn(Data),
+    ) -> Option<(u32, &Slot, Data)> {
+        let bh = self.buckets().get(self.bucket_index(hash))?;
         loop {
             let generation = bh.del_gen.load(Acquire);
             let mut idx = bh.head_idx.load(Acquire);
@@ -336,18 +364,19 @@ impl View<'_, Map> {
                     restart = true;
                     break;
                 }
-                let matched = self.matches(idx, key);
+                let matched = matches(self.key_of(idx));
+                let value = self.value_of(idx, state);
                 if matched {
-                    copy(self.value_of(idx, state));
+                    copy(value);
+                } else {
+                    idx = slot.next_idx.load(Acquire);
                 }
-                let next = slot.next_idx.load(Acquire);
                 fence(Acquire);
                 if state != slot.load() {
                     restart = true;
                     break;
                 }
-                return_if!(matched, Some((idx, slot)));
-                idx = next;
+                return_if!(matched, Some((idx, slot, value)));
             }
             fence(Acquire);
             return_if!(!restart && generation == bh.del_gen.load(Relaxed), None);
@@ -419,17 +448,23 @@ pub(crate) unsafe fn count(base: Data) -> u64 {
 pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data {
     let m = some_or_return!(View::<Map>::new(base), null_mut());
     return_if!(key.is_null(), null_mut());
-    let key = from_raw_parts(key, m.key_size as usize);
-    let found = m.find_slot(key, |src| {
+    let copy = |src: Data| {
         if !out.is_null() {
-            atomic_load_bytes(src, out, m.value_size as usize);
+            copy_bytes(out, src, m.value_size as usize);
         }
-    });
-    let (i, slot) = some_or_return!(found, null_mut());
+    };
+    let len = m.key_size as usize;
+    let (hash, word) = key_hash(key, len);
+    let found = match len {
+        4 => m.find_slot(hash, |p| equal(p, key, 4, &word), copy),
+        8 => m.find_slot(hash, |p| equal(p, key, 8, &word), copy),
+        n => m.find_slot(hash, |p| equal(p, key, n, &word), copy),
+    };
+    let (_, slot, value) = some_or_return!(found, null_mut());
     if mark && m.lru != 0 {
         slot.touch();
     }
-    m.value_of(i, slot.load())
+    value
 }
 pub(crate) unsafe fn update(
     base: Data,
@@ -444,29 +479,53 @@ pub(crate) unsafe fn update(
     return_if!(key.is_null() || value.is_null(), -EINVAL);
     let value_size = this.value_size as usize;
     return_if!(size > value_size || offset > value_size - size, -EINVAL);
-    let key = from_raw_parts(key, this.key_size as usize);
-    let b = this.bucket_index(hash_bytes(key));
+    let len = this.key_size as usize;
+    let (hash, word) = key_hash(key, len);
+    let b = this.bucket_index(hash);
+    let matches = |i| match len {
+        4 => equal(this.key_of(i), key, 4, &word),
+        8 => equal(this.key_of(i), key, 8, &word),
+        n => equal(this.key_of(i), key, n, &word),
+    };
+    // A caller may change a wide key after we selected the stripe. Never
+    // publish it in a different bucket from the one we locked.
+    let store_key = |dst: Data| {
+        if len <= 8 {
+            atomic_store_bytes(dst, word.as_ptr(), len);
+            true
+        } else {
+            hash_with(len, |off, part| {
+                atomic_load_bytes(key.add(off), part.as_mut_ptr(), part.len());
+                atomic_store_bytes(dst.add(off), part.as_ptr(), part.len());
+            }) == hash
+        }
+    };
     let fill = |dst: Data| {
         if size < value_size {
             atomic_zero_bytes(dst, value_size);
         }
-        atomic_store_bytes(dst.add(offset), value, size);
+        copy_bytes(dst.add(offset), value, size);
     };
     let upsert = |bucket: &Bucket| {
-        if let Some((_, idx, slot)) = this.find(bucket, Relaxed, |i| this.matches(i, key)) {
+        if let Some((_, idx, slot)) = this.find(bucket, Relaxed, matches) {
             return_if!(flags == 1, -EEXIST);
             let state = slot.load();
             let dst = this.value_of(idx, state);
-            if matches!(size, 1 | 2 | 4 | 8) {
-                atomic_store_bytes(dst.add(offset), value, size);
+            if size == 8 {
+                let mut v = 0u64;
+                atomic_load_bytes(value, (&raw mut v).cast(), 8);
+                // Both banks and per-CPU strides are eight-byte aligned.
+                crate::sys::atom64(dst.add(offset).cast()).store(v, Relaxed);
+            } else if matches!(size, 1 | 2 | 4) {
+                copy_bytes(dst.add(offset), value, size);
             } else if size < value_size && size <= 8 {
                 let mut word = [0u8; 8];
-                word[..size].copy_from_slice(from_raw_parts(value, size));
+                atomic_load_bytes(value, word.as_mut_ptr(), size);
                 atomic_store_bytes(dst.add(offset), word.as_ptr(), 8);
             } else {
                 let next = state.wrapping_add(GENERATION) ^ BANK;
                 let target = this.value_of(idx, next);
-                atomic_store_bytes(target, value, size);
+                copy_bytes(target, value, size);
                 if size == value_size {
                     slot.store(next);
                 } else {
@@ -486,7 +545,11 @@ pub(crate) unsafe fn update(
         return_if!(flags == 2, -ENOENT);
         let (claim, tag, slot) = some_or_return!(this.alloc_slot(b), -E2BIG);
         fill(this.value_of(claim, tag));
-        atomic_store_bytes(this.key_of(claim), key.as_ptr(), key.len());
+        if !store_key(this.key_of(claim)) {
+            this.free_slot(claim, slot);
+            this.journal(b).store(0, Release);
+            return -crate::sys::EBUSY;
+        }
         slot.publish(&bucket.head_idx, claim, tag);
         this.journal(b).store(0, Release);
         0
@@ -511,11 +574,12 @@ pub(crate) unsafe fn update(
             return_if!(retries == 0, -ENOMEM);
             retries -= 1;
         }
-        let rc = replace(&this, locks, b, key, |i, tag| {
+        let rc = replace(&this, locks, b, matches, |i, tag| {
             let staged = this.staged(i);
-            atomic_store_bytes(staged, key.as_ptr(), key.len());
+            return_if!(!store_key(staged), false);
             store32(staged.add(this.val_offset - 8).cast(), tag);
             fill(this.value_of(i, tag));
+            true
         });
         return_if!(rc != -EAGAIN, rc);
     }
@@ -523,16 +587,18 @@ pub(crate) unsafe fn update(
 pub(crate) unsafe fn erase(base: Data, locks: &Stripes, key: Key, out: Data, bytes: usize) -> i64 {
     let this = some_or_return!(View::<Map>::new(base), -EINVAL);
     return_if!(key.is_null(), -ENOENT);
-    let key = from_raw_parts(key, this.key_size as usize);
-    let b = this.bucket_index(hash_bytes(key));
+    let len = this.key_size as usize;
+    let (hash, word) = key_hash(key, len);
+    let b = this.bucket_index(hash);
+    let matches = |i| equal(this.key_of(i), key, len, &word);
     this.write(locks, b, |bucket| {
-        let found = this.find(bucket, Relaxed, |i| this.matches(i, key));
+        let found = this.find(bucket, Relaxed, matches);
         let (link, idx, slot) = some_or_return!(found, -ENOENT);
         let next = slot.next_idx.load(Relaxed);
         if !out.is_null() {
             let size = this.value_size as usize;
             let len = if bytes == 0 { size } else { bytes.min(size) };
-            atomic_load_bytes(this.value_of(idx, slot.load()), out, len);
+            copy_bytes(out, this.value_of(idx, slot.load()), len);
         }
         this.begin(b, idx);
         link.store(next, Release);
@@ -558,8 +624,8 @@ fn replace(
     this: &View<'_, Map>,
     locks: &Stripes,
     dest: usize,
-    key: &[u8],
-    stage: impl FnOnce(u32, u32),
+    matches: impl Fn(u32) -> bool,
+    stage: impl FnOnce(u32, u32) -> bool,
 ) -> i64 {
     let n = this.max_elements as usize;
     let start = this.clock.fetch_add(1, Relaxed);
@@ -591,13 +657,13 @@ fn replace(
             this.journal(b).load(Acquire) != 0
                 || this.journal(dest).load(Acquire) != 0
                 || slot.load() != state
-                || this.find(dst, Relaxed, |i| this.matches(i, key)).is_some(),
+                || this.find(dst, Relaxed, matches).is_some(),
             -EAGAIN
         );
         let link = some_or_return!(this.link(b, i), -EAGAIN);
         let tag = (state.wrapping_add(GENERATION) & !(GENERATION - 1)) ^ ((state ^ BANK) & BANK)
             | ((z as u32) << 2);
-        stage(i, tag);
+        return_if!(!stage(i, tag), -crate::sys::EBUSY);
         let move_id = ((i as u64 + 1) << 32) | MOVE | b as u64;
         this.journal(b).store(move_id, Release);
         this.journal(dest).store(move_id, Release);
@@ -616,26 +682,30 @@ pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
     let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
     let out = tmp.get_mut(..key_size).map_or(next_key, <[u8]>::as_mut_ptr);
-    let current = (!key.is_null()).then(|| from_raw_parts(key, key_size));
+    let current = (!key.is_null()).then(|| key_hash(key, key_size));
     let first = current
-        .and_then(|k| this.find_slot(k, |_| {}))
-        .map_or(0, |(i, _)| i + 1);
+        .and_then(|(hash, word)| this.find_slot(hash, |p| equal(p, key, key_size, &word), |_| {}))
+        .map_or(0, |(i, _, _)| i + 1);
     for idx in first..this.max_elements {
         let slot = some_or_return!(this.slot(idx), -ENOENT as i32);
         let mut s1 = slot.load();
         while this.visible(idx, s1) {
-            atomic_load_bytes(this.key_of(idx), out, key_size);
+            let src = this.key_of(idx);
+            let same = current.is_some_and(|(_, word)| equal(src, key, key_size, &word));
+            if !same {
+                copy_bytes(out, src, key_size);
+            }
             fence(Acquire);
             let s2 = slot.load();
             if s1 != s2 {
                 s1 = s2;
                 continue;
             }
-            if !key.is_null() && !ptr::eq(out, key) && atomic_cmp_bytes(out, key, key_size) {
+            if same {
                 break;
             }
             if out != next_key {
-                atomic_load_bytes(out, next_key, key_size);
+                atomic_store_bytes(next_key, out, key_size);
             }
             return 0;
         }

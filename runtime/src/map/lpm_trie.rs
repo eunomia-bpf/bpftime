@@ -19,12 +19,13 @@
 //!
 //! All state is caller-owned; no heap, globals or allocation. Checked offsets
 //! and indices keep every path panic-free.
-use super::{Data, Key};
+use super::{copy_bytes, Data, Key};
 use crate::sys::{
     align_up, atom8, atomic_load_bytes, atomic_prefix, atomic_store_bytes, fail, View, EBUSY,
     EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
 };
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+const MAX_DATA: usize = 256;
 const NIL: u32 = u32::MAX;
 const FLAG_IM: u32 = 1; // Intermediate node: no value.
 const LOOKUP_ATTEMPTS: u32 = 8;
@@ -83,7 +84,7 @@ impl Header {
     pub(crate) fn layout(plan: &crate::ffi::MapPlan) -> Option<(Self, usize)> {
         let (key_size, value_size, max_entries) = (plan.key, plan.size, plan.entries);
         // Mirrors map_init and the public LPM creation limits.
-        return_if!(!(5..=260).contains(&key_size), None);
+        return_if!(!(5..=4 + MAX_DATA as u32).contains(&key_size), None);
         return_if!(value_size == 0 || max_entries == 0, None);
         let data_size = key_size - 4;
         let pool_size = max_entries.checked_mul(2)?;
@@ -120,8 +121,18 @@ fn bit(data: &[u8], index: usize) -> usize {
 }
 impl Header {
     pub(crate) unsafe fn prefix(&self, key: Key) -> Option<u32> {
-        let n = crate::sys::read_key(key);
+        return_if!(key.is_null(), None);
+        let mut n = 0u32;
+        atomic_load_bytes(key, (&raw mut n).cast(), 4);
         (n <= self.max_prefixlen).then_some(n)
+    }
+    // Snapshot once so a changing caller cannot steer search and insertion
+    // down different branches. Only the private buffer is borrowed.
+    #[inline]
+    unsafe fn key_data<'a>(&self, key: Key, buf: &'a mut [u8; MAX_DATA]) -> Option<&'a [u8]> {
+        let data = buf.get_mut(..self.data_size as usize)?;
+        atomic_load_bytes(key.add(4), data.as_mut_ptr(), data.len());
+        Some(data)
     }
     /// # Safety
     /// A non-null base must cover the entire mapped trie for `'a`.
@@ -149,7 +160,12 @@ impl View<'_, Header> {
 fn prefix_match(data: &[AtomicU8], key: &[u8], bits: u32) -> usize {
     let len = key.len().min(data.len());
     // SAFETY: both spans cover len bytes. Preserve the writer's atomic widths.
-    unsafe { atomic_prefix(data.as_ptr().cast(), key.as_ptr(), len, bits as usize) }
+    let compare =
+        |n| unsafe { atomic_prefix(data.as_ptr().cast(), key.as_ptr(), n, bits as usize) };
+    match len {
+        4 => compare(4),
+        n => compare(n),
+    }
 }
 #[forbid(unsafe_code)]
 impl View<'_, Header> {
@@ -240,7 +256,15 @@ impl View<'_, Header> {
 }
 impl View<'_, Header> {
     pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: *mut i32) -> Data {
-        let key = core::slice::from_raw_parts(key.add(4), self.data_size as usize);
+        let mut buf;
+        let mut ipv4 = [0; 4];
+        let key = if self.data_size == 4 {
+            atomic_load_bytes(key.add(4), ipv4.as_mut_ptr(), 4);
+            &ipv4[..]
+        } else {
+            buf = [0; MAX_DATA];
+            some_or_return!(self.key_data(key, &mut buf), fail(err_out, -EINVAL))
+        };
         let result = self.walk(|(idx, n, data), found| {
             let plen = n.prefixlen.load(Acquire);
             let matched = prefix_match(data, key, plen.min(key_prefix));
@@ -265,8 +289,9 @@ impl View<'_, Header> {
                 return n.child[1].load(Acquire);
             }
             *found = idx;
-            out.cast::<u32>().write_unaligned(n.prefixlen.load(Acquire));
-            atomic_load_bytes(data.as_ptr().cast(), out.add(4), data.len());
+            let prefix = n.prefixlen.load(Acquire);
+            atomic_store_bytes(out, (&raw const prefix).cast(), 4);
+            copy_bytes(out.add(4), data.as_ptr().cast(), data.len());
             NIL
         })
         .map_or_else(|err| err as i32, |_| 0)
@@ -276,11 +301,12 @@ impl View<'_, Header> {
     pub(crate) unsafe fn update(&self, key: Key, value: Key, flags: u64) -> i64 {
         let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
         return_if!(value.is_null() || flags > BPF_EXIST, -EINVAL);
-        let key = core::slice::from_raw_parts(key.add(4), self.data_size as usize);
+        let mut buf = [0; MAX_DATA];
+        let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
         let path = self.search(key, key_prefix);
         let matched = path.matched;
         let full = || self.n_entries.load(Relaxed) >= self.max_entries as u64;
-        let store = |idx| atomic_store_bytes(self.value(idx), value, self.value_size as usize);
+        let store = |idx| copy_bytes(self.value(idx), value, self.value_size as usize);
         let exact = |(_, n, _): &Node<'_>| n.prefixlen.load(Relaxed) as usize == matched;
         if let Some((idx, n, _)) = path.node.filter(exact) {
             let is_im = n.flags.load(Relaxed) & FLAG_IM != 0;
@@ -327,7 +353,8 @@ impl View<'_, Header> {
     /// Remove under the writer lock.
     pub(crate) unsafe fn delete(&self, key: Key) -> i64 {
         let key_prefix = some_or_return!(self.prefix(key), -EINVAL);
-        let key = core::slice::from_raw_parts(key.add(4), self.data_size as usize);
+        let mut buf = [0; MAX_DATA];
+        let key = some_or_return!(self.key_data(key, &mut buf), -EINVAL);
         self.unlink(self.search(key, key_prefix), key_prefix)
     }
     #[forbid(unsafe_code)]
