@@ -45,7 +45,7 @@ impl MapPlan {
         Ok(data.wrapping_add(pos))
     }
     #[inline(always)]
-    pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: *mut i32) -> Data {
+    pub(crate) unsafe fn array_lookup(&self, data: Data, k: Key, cpu: i32, err: &mut i32) -> Data {
         let mut key = u32::MAX;
         if !k.is_null() {
             atomic_load_bytes(k, (&raw mut key).cast(), 4);
@@ -55,8 +55,9 @@ impl MapPlan {
             return self.slot(data, key, 0).unwrap_or(null_mut());
         }
         if kind == 1 {
+            let mut ignored = 0;
             let (cpu, err) = match cpu {
-                -1 => (0, null_mut()),
+                -1 => (0, &mut ignored),
                 i32::MIN => (my_sched_getcpu(), err),
                 _ => (cpu, err),
             };
@@ -66,7 +67,8 @@ impl MapPlan {
                 .unwrap_or_else(|rc| fail(err, rc));
         }
         // Map-of-maps uses unsigned keys and leaves err untouched on failure.
-        let err = if kind == 4 { null_mut() } else { err };
+        let mut ignored = 0;
+        let err = if kind == 4 { &mut ignored } else { err };
         let slot = some_or_return!(self.fd_slot(data, key), fail(err, -EINVAL));
         return_if!(kind == 2, slot.cast());
         let entry = if slot.is_aligned() {

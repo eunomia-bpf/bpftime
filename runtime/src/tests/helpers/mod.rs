@@ -3,6 +3,13 @@
 #![allow(clippy::unwrap_used)]
 extern crate std;
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::sys::helpers::procfs;
+use crate::{
+    map::dispatch,
+    shm::{handler_manager, lock::ShmLock},
+    sys::{helpers::getpid, task::active as callback_active},
+};
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::{env, process, thread};
 
@@ -41,7 +48,7 @@ unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
 // Each test touching process-wide callbacks, caches or SHM gets a fresh
 // image. Keep the parent's parallel tests out of the fork/atfork paths.
 fn isolated(body: impl FnOnce()) {
-    if let Some(mut cmd) = crate::ffi::tests::reexec() {
+    if let Some(mut cmd) = crate::tests::reexec() {
         let status = cmd
             .env_remove("BPFTIME_HOST_PROCFS")
             .stdout(process::Stdio::null())

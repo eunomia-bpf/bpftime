@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
+use crate::{
+    map::{dispatch, hash, perf, queue},
+    shm::{
+        handler_manager,
+        lock::{self, ShmLock},
+    },
+    sys::{self, EINVAL},
+};
 use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 // Use the current test name so the subprocess cannot silently select zero cases after a rename.
 pub(crate) fn reexec() -> Option<std::process::Command> {
     use std::{env, process::Command, thread};
@@ -77,7 +86,7 @@ fn log_level_precedence() -> std::io::Result<()> {
     ] {
         assert!(
             Command::new(env::current_exe()?)
-                .args(["--exact", "ffi::tests::log_level_precedence"])
+                .args(["--exact", "tests::log_level_precedence"])
                 .env_remove(spd)
                 .env_remove(fallback)
                 .envs(vars.iter().copied())
@@ -229,6 +238,11 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
 fn missing_storage_fails_before_access() {
     use core::ptr::null_mut;
     unsafe {
+        assert_eq!(bpftime_rs_prog_unload(null_mut(), false), INVALID);
+        assert_eq!(
+            bpftime_rs_load(null_mut(), false, core::ptr::null()),
+            INVALID
+        );
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());

@@ -164,7 +164,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
 }
 unsafe fn info(q: &Query) -> i32 {
     if is_map(q.fd) {
-        let (a, name) = or_return!(fd::info(q.fd));
+        let (a, name) = or_return!(map_info(q.fd));
         if q.data.is_null() {
             return -EFAULT;
         }
@@ -183,10 +183,8 @@ unsafe fn info(q: &Query) -> i32 {
             extra: a.map_extra,
             ..MapInfo::default()
         };
-        if let Some(name) = optional_cstr(name) {
-            let name = name.to_bytes();
-            let len = name.len().min(out.name.len() - 1);
-            out.name[..len].copy_from_slice(&name[..len]);
+        for (dst, src) in out.name.iter_mut().take(15).zip(name) {
+            *dst = src as u8;
         }
         let len = size_of::<MapInfo>().min(q.size as usize);
         copy_nonoverlapping((&raw const out).cast(), q.data, len);
@@ -209,7 +207,7 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
             fd,
             key.cast(),
             value.cast(),
-            bpftime_map_value_size_from_syscall(fd) as usize,
+            or_return!(map_value_size(fd)) as usize,
         ),
         UPDATE => fd::change(fd, key, Some(value), a.flags),
         DELETE => fd::change(fd, key, None, 0),
@@ -219,8 +217,8 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
 }
 unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     let fd = b.fd;
-    let ks = or_return!(fd::info(fd)).0.key_size as usize;
-    let vs = bpftime_map_value_size_from_syscall(fd) as usize;
+    let ks = or_return!(map_info(fd)).0.key_size as usize;
+    let vs = or_return!(map_value_size(fd)) as usize;
     let want = b.count;
     if want > 0 && (b.keys.is_null() || (cmd != DELETE_BATCH && b.values.is_null())) {
         return -EFAULT;
@@ -308,16 +306,12 @@ const RAW_TRACEPOINT_PROG: i32 = 17;
 // Bound the search by attachments made here, not the shared table capacity.
 // Always resolve the live link again, including after fd reuse.
 static LAST_ENTRY: AtomicI32 = AtomicI32::new(-1);
-// Copy only the fields needed for dispatch. No handler borrow escapes the lookup.
-fn fields<T>(fd: i32, kind: i32, read: impl FnOnce(&Handler) -> T) -> Option<T> {
-    unsafe { bpftime_handler(fd, kind).as_ref() }.map(read)
-}
 #[forbid(unsafe_code)]
 pub(super) fn entry(fd: i32) -> Option<(i32, i32)> {
-    let (prog, target) = fields(fd, 2, |h| (h.ty, h.id))?;
-    let matched = match fields(prog, 3, |h| h.ty)? {
+    let (prog, target) = handler_fields(fd, 2, |h| (h.ty, h.id))?;
+    let matched = match handler_fields(prog, 3, |h| h.ty)? {
         RAW_TRACEPOINT_PROG => target == SYS_ENTER,
-        TRACEPOINT_PROG => fields(target, 4, |h| {
+        TRACEPOINT_PROG => handler_fields(target, 4, |h| {
             h.ty == 2 && h.value == u64::from(utils::BPF_ENTRY)
         })?,
         _ => false,
@@ -344,14 +338,11 @@ unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw {
-            let event = bpftime_handler(target, 4);
-            if event.is_null()
-                || !AtomicBool::from_ptr((&raw const (*event).enabled).cast_mut()).load(Acquire)
-            {
+            let Some(id) = enabled_event_target(target) else {
                 continue;
-            }
+            };
             let caller = if tid == 0 { identity() as u32 } else { tid };
-            if (*event).id > 0 && (*event).id != caller as i32 {
+            if id > 0 && id != caller as i32 {
                 continue;
             }
         }
@@ -445,7 +436,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             }
             let [a, b, c, d, ..] = storage[1].to_ne_bytes();
             let prog = i32::from_ne_bytes([a, b, c, d]);
-            if fields(prog, 3, |h| h.ty) != Some(RAW_TRACEPOINT_PROG) {
+            if handler_fields(prog, 3, |h| h.ty) != Some(RAW_TRACEPOINT_PROG) {
                 return -EINVAL;
             }
             let mut link = [prog, SYS_ENTER, 0];

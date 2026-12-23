@@ -426,7 +426,7 @@ fn layout(n: usize, k: usize, v: usize, lru: u32) -> Option<(Map, usize)> {
 pub(crate) fn required_size(n: usize, k: usize, v: usize, lru: u32) -> usize {
     layout(n, k, v, lru).map_or(0, |(_, size)| size)
 }
-pub(crate) unsafe fn init(base: Data, p: &crate::ffi::MapPlan) {
+pub(crate) unsafe fn init(base: Data, p: &crate::MapPlan) {
     let Some((map, total)) = layout(p.entries as usize, p.key as usize, p.width(), p.lru.into())
     else {
         return;

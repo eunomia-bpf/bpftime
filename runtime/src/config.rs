@@ -1,6 +1,36 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::{env, BootstrapConfig, RuntimeConfig};
+use crate::env;
+record! { BootstrapConfig {
+    global_shm_name: [c_char; 256], allow_process: [c_char; 1024], deny_process: [c_char; 1024],
+    log_output: [c_char; 1024], host_procfs: [c_char; 1024], has_log_output: bool,
+    enable_agent_ipc: bool, go_seccomp: bool, invalid_process_filter: bool,
+} }
+record!(RuntimeConfig {
+    probe_read_window_bytes: u32 = 512,
+    probe_read_lookbehind_bytes: u32 = 64,
+    debug: bool = false,
+    jit_enabled: bool = true,
+    enable_kernel_helper_group: bool = true,
+    enable_ufunc_helper_group: bool = false,
+    enable_shm_maps_helper_group: bool = true,
+    verifier_mode: u32 = 0,
+    allow_non_buildin_map_types: bool = false,
+    enable_frida_fuzzy_backtracer: bool = false,
+    external_btf: bool = false,
+    shm_memory_size: i32 = 50,
+    max_fd_count: usize = 6144,
+    logger_output_path: [c_char; 1024] = [0; 1024],
+    vm_name: [c_char; 128] = [0; 128],
+    enable_gpu_gdrcopy: bool = false,
+    gpu_gdrcopy_max_per_key_bytes: u64 = 4096,
+    map_gpu_thread_count: u64 = 0,
+    has_map_gpu_thread_count: bool = false,
+    async_tail_call_rules: [c_char; 256] = [0; 256],
+    async_tail_call_queue_size: u32 = 128,
+    async_tail_call_stack_size: u32 = 16384,
+});
+
 use core::ffi::{c_char, CStr};
 fn present(key: &CStr) -> bool {
     env(key, |v| v.is_some())

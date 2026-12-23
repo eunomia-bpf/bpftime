@@ -36,7 +36,7 @@ fn xdp_adjustments() {
 }
 
 unsafe fn map(ty: i32, key_size: u32, value_size: u32, max_ents: u32) -> i32 {
-    let attr = crate::ffi::tests::attr(ty, key_size, value_size, max_ents);
+    let attr = crate::tests::attr(ty, key_size, value_size, max_ents);
     let fd = bpftime_maps_create(-1, c"test".as_ptr(), attr);
     assert!(fd >= 0, "{fd}");
     fd
@@ -84,6 +84,7 @@ fixture!(shared, ring_tail_wrap, || unsafe {
     assert_ne!(p, 0);
     assert_eq!(ringbuf_discard(p, 0, 0, 0, 0), 0);
     assert_eq!(bpftime_poll_from_ringbuf(fd, ctx, Some(drain)), 0);
+    assert_eq!(ringbuf_submit(0, 0, 0, 0, 0) as i64, -EINVAL);
     assert_eq!(ringbuf_submit(8, 0, 0, 0, 0) as i64, -EINVAL);
     assert_eq!((query(0), query(1), query(99)), (0, 4096, 0));
     assert_eq!(ringbuf_query(rb + 1, 1, 0, 0, 0), 0);
@@ -128,7 +129,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     assert_eq!(partial, [0; 15]);
     capture(16, 3, -EFAULT, &[0, 0]);
     frames.clear();
-    let mut logs: [LogRecord; 64] = core::mem::zeroed();
+    let mut logs = [LogRecord::EMPTY; 64];
     drain_logs(&mut logs);
     capture(16, 0, 0, &[0, 0]);
     assert_eq!(drain_logs(&mut logs), 0);
