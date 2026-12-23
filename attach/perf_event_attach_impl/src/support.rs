@@ -7,7 +7,7 @@ use bpftime_kernel_user_map as _;
 use bpftime_runtime::*;
 use std::{
     env,
-    ffi::{c_char, CStr, CString},
+    ffi::{CStr, CString},
     format,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::{null, null_mut},
@@ -17,7 +17,7 @@ use std::{
 };
 
 pub type Ptr = *mut u8;
-pub type Name = *const c_char;
+pub use bpftime_attach_common::Str as Name;
 extern "C" {
     pub fn __errno_location() -> *mut i32;
     fn fork() -> i32;
@@ -81,7 +81,7 @@ impl Drop for Session {
 
 pub struct Collector {
     sampler: *mut Sampler,
-    ctx: *mut std::ffi::c_void,
+    ctx: bpftime_attach_common::Addr,
 }
 // Only one thread polls. Workers execute already-loaded programs through the shared context.
 unsafe impl Sync for Collector {}
@@ -89,9 +89,10 @@ impl Default for Collector {
     fn default() -> Self {
         let ctx = bpftime_attach_ctx_create();
         let sampler = bpftime_perf_event_new();
+        let collector = Self { sampler, ctx };
         assert!(!ctx.is_null() && !sampler.is_null());
         assert_eq!(unsafe { bpftime_ctx_run(ctx, 2, -1) }, 0);
-        Self { sampler, ctx }
+        collector
     }
 }
 impl Collector {
