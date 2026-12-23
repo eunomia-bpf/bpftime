@@ -160,6 +160,13 @@ and retries. Once the window is clear it publishes and flushes the patch,
 restores RX and wakes the siblings. Signal return synchronizes their
 instruction streams.
 
+In a multithreaded process, one cooperative `IH_LIVE` attach can deliver up
+to 16 internal real-time signals to each sibling thread, one per attempt.
+The handler uses `SA_RESTART`, but Linux does not restart `epoll_wait`,
+`poll` or `nanosleep` after a signal interrupts them. Sibling threads should
+handle `EINTR` from these calls (see
+[signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html)).
+
 Allow up to 1024 sibling slots per attempt, eight scans per attempt and 16
 attempts sharing a 90 ms deadline. A blocked signal or persistent PC conflict
 can return `-16`. No free signal or insufficient slots returns `-95`.
@@ -171,11 +178,12 @@ The writer allows up to 100 ms after wakeup to drain the round, even when
 publication timed out. Scheduling and syscall latency can extend these waits.
 
 The writer restores the previous disposition only after draining all sends.
-If draining fails or restoration fails after three attempts, the call returns
-`-5` (`EIO`) and further cooperative rendezvous are locked out. Keep the
-library loaded and the signal reserved in this case. A non-null output handle
-means the patch was published and the site remains disabled. Retain that
-handle for quiescent reclamation.
+If draining fails or disposition restoration fails after three attempts,
+further cooperative rendezvous are locked out. Keep the library loaded and
+the signal reserved in this case. The call returns `-5` (`EIO`) unless RX
+restoration also failed, in which case the RX error takes precedence.
+A non-null output handle means the patch was published and the site remains
+disabled. Retain that handle for quiescent reclamation.
 
 Serialize cold calls and changes to signal dispositions. Keep the borrowed
 signal available for delivery on every sibling and unused by the application,
