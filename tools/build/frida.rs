@@ -6,7 +6,10 @@ pub fn link(kind: &str) {
     let arch = if arch == "aarch64" { "arm64" } else { &arch };
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let name = format!("frida-{kind}");
-    let kit = format!("{name}-devkit-17.27.6-{os}-{arch}.tar.xz");
+    // Frida 17 injection intermittently resumes the hijacked thread at an
+    // invalid PC and crashes the target, so the injector stays on 16.1.2.
+    let version = if kind == "core" { "16.1.2" } else { "17.27.6" };
+    let kit = format!("{name}-devkit-{version}-{os}-{arch}.tar.xz");
     let archive = PathBuf::from("../../third_party/frida").join(&kit);
     println!("cargo:rerun-if-changed={}", archive.display());
     assert!(
