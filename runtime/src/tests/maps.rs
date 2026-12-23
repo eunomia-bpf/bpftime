@@ -779,6 +779,12 @@ fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
     assert_eq!(preserves_errno(|| probe(c"libc.so.6", u64::MAX)), -EINVAL as i32);
     assert_eq!(probe(&limit, 0), -ENAMETOOLONG);
     assert!((10..=11).all(|fd| bpftime_handler(fd, 0).is_null()));
+    assert!(bpftime_aot(10, word, 8).is_null());
+    assert_eq!(bpftime_progs_create(10, word, 1, c"prog".as_ptr(), 0), 10);
+    for byte in [1u8, 2] {
+        assert_eq!(read::<u8>(bpftime_aot(10, &byte, 1)), byte);
+        assert_eq!(read::<u8>(bpftime_aot(10, null(), 0)), byte);
+    }
     let kprobe = |s: &CStr| probe_event(12, 0, s.as_ptr(), 0, 8, 0);
     assert_eq!(kprobe(&limit), -ENAMETOOLONG);
     for _ in 0..2 {

@@ -146,13 +146,13 @@ impl View<'_, Header> {
         let off = self.node_offset(idx);
         // SAFETY: each stride holds an aligned header followed by data_size atomic key bytes.
         unsafe {
-            let data = self.slice(off + NODE_HDR_SIZE, self.data_size as usize);
-            Some((idx, self.slice(off, 1).first()?, data))
+            let data = self.slice(off + NODE_HDR_SIZE, self.data_size as usize)?;
+            Some((idx, self.slice(off, 1)?.first()?, data))
         }
     }
     fn ring_slot(&self, position: u64) -> Option<&Cell<u32>> {
         // SAFETY: layout reserves one aligned FIFO entry per pool node.
-        let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize) };
+        let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize)? };
         ring.get(position.checked_rem(self.pool_size as u64)? as usize)
     }
 }

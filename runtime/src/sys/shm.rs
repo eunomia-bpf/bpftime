@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
-use super::View;
+use super::{span, View};
+use crate::map::Data;
 use crate::shm::{lock, segment, session};
 use crate::{AsyncRing, AsyncSlot, RuntimeConfig};
 use core::ptr;
@@ -17,35 +18,42 @@ static INODE: AtomicU64 = AtomicU64::new(0);
 pub fn unlink_current(name: &[u8]) -> bool {
     let (fd, _) = session::acquire(name, 3);
     return_if!(fd < 0, false);
-    let info = unsafe { mapping_info(fd) };
-    close(fd);
+    let info = Fd(fd).info();
     info.is_some_and(|(_, dev, ino)| dev == DEVICE.load(Acquire) && ino == INODE.load(Acquire))
         && session::file(name, unlink) == 0
 }
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
-pub fn base() -> *mut u8 {
+pub fn base() -> Data {
     BASE.load(Acquire)
 }
-pub fn state_mapping() -> Option<(*mut u8, usize)> {
+pub fn state_mapping() -> Option<(Data, usize)> {
     let p = base();
     (!p.is_null()).then(|| (p, LENGTH.load(Acquire)))
+}
+/// Relative payloads cannot wrap into the fixed header or slot table.
+#[inline]
+pub(crate) fn payload<T>(off: usize, len: usize) -> Option<*mut T> {
+    with_mapped(None, |h| {
+        return_if!(off < h.first + 16, None);
+        span(h.offset(0), LENGTH.load(Acquire), off, len)
+    })
 }
 /// The session owner must keep the mapping live for the entire borrow.
 pub(crate) unsafe fn header() -> Option<&'static Header> {
     base().cast::<Header>().as_ref()
 }
 pub(crate) fn with_mapped<T>(default: T, f: impl FnOnce(View<'_, Header>) -> T) -> T {
-    unsafe { View::new(base()) }.map_or(default, f)
+    unsafe { View::from_region(base(), LENGTH.load(Acquire), 0) }.map_or(default, f)
 }
 /// The validated table follows the header. Do not retain it across teardown.
 pub(crate) unsafe fn table() -> &'static [AtomicU64] {
-    View::<Header>::new(base()).map_or(&[], |h| h.table())
+    View::<Header>::from_region(base(), LENGTH.load(Acquire), 0).map_or(&[], |h| h.table())
 }
 impl<'a> View<'a, Header> {
     pub(crate) fn table(&self) -> &'a [AtomicU64] {
-        let start = self.offset(size_of::<Header>());
-        unsafe { core::slice::from_raw_parts(start.cast(), self.count) }
+        // Header::valid checks the complete table before BASE is published.
+        unsafe { self.slice(size_of::<Header>(), self.count) }.unwrap_or_default()
     }
     // Only aligned words in the arena, never the fixed header or handler table.
     #[inline]
@@ -57,7 +65,7 @@ impl<'a> View<'a, Header> {
                 .then(|| unsafe { super::atom64(self.offset(off).cast()) })
         }
     }
-    pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<*mut u8> {
+    pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<Data> {
         let _guard = self.lock.acquire().ok()?;
         let p = self.offset(self.reserve(bytes, align)?);
         // The checked span is private until its owner publishes the payload.
@@ -69,7 +77,7 @@ impl<'a> View<'a, Header> {
 pub unsafe fn close_session() {
     let p = BASE.swap(ptr::null_mut(), AcqRel);
     if !p.is_null() {
-        munmap(p, LENGTH.load(Acquire));
+        drop(Mapping(p, LENGTH.load(Acquire)));
     }
 }
 /// Keep session users quiescent until startup completes.
@@ -89,11 +97,12 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         if created {
             session::file(name, unlink);
         }
-        -crate::sys::EINVAL as i32
+        crate::INVALID
     };
-    let mb = if created { cfg.shm_memory_size } else { 0 };
-    let min = size_of::<Header>() + 8;
-    let (p, len, dev, ino) = map(fd, (mb as usize) << 20, min).map_err(|_| rollback())?;
+    let mb = cfg.shm_memory_size as usize;
+    let size = if created { mb << 20 } else { 0 };
+    let (mapping, dev, ino) = map(Fd(fd), size, size_of::<Header>() + 8).map_err(|_| rollback())?;
+    let Mapping(p, len) = mapping;
     extern "C" {
         fn getpagesize() -> i32;
     }
@@ -106,13 +115,14 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         (*h).magic.load(Acquire) == MAGIC && (*h).valid(len, page) && valid_ring(&*h, p)
     };
     if !ok {
-        munmap(p, len);
+        drop(mapping);
         return Err(rollback());
     }
     CREATED.store(created, Release);
     DEVICE.store(dev, Release);
     INODE.store(ino, Release);
     LENGTH.store(len, Release);
+    core::mem::forget(mapping); // close_session takes ownership.
     BASE.store(p, Release);
     crate::bind_log_ring(&raw mut (*h).log);
     Ok(())
@@ -126,7 +136,8 @@ unsafe fn create(p: *mut Header, len: usize, page: usize, cfg: RuntimeConfig) ->
     (*p).config = cfg;
     (*p).page = page;
     (*p).cpus = super::platform::bpftime_possible_cpus() as u32;
-    let h = View::<Header>::new(p.cast())?;
+    // The creator owns this mapping before BASE and LENGTH are published.
+    let h = View::<Header>::from_region(p.cast(), len, 0)?;
     return_if!(!h.lock.init() || !h.vcpus().iter().all(|v| v.init()), None);
     let at = h.words();
     at(h.first)?.store(((len - h.first) & !7) as u64, Release);
@@ -147,12 +158,12 @@ unsafe fn create(p: *mut Header, len: usize, page: usize, cfg: RuntimeConfig) ->
     Some(())
 }
 // Ring geometry is immutable after publication. Validate once on attach.
-unsafe fn valid_ring(h: &Header, p: *mut u8) -> bool {
+unsafe fn valid_ring(h: &Header, p: Data) -> bool {
     let off = h.ring;
     return_if!(off == 0, true);
-    let end = h.size - size_of::<AsyncRing>();
-    return_if!(off < h.first + 16 || off & 7 != 0 || off > end, false);
-    let r = &*p.add(off).cast::<AsyncRing>();
+    return_if!(off < h.first + 16, false);
+    let len = size_of::<AsyncRing>();
+    let r = &*some_or_return!(span::<AsyncRing>(p, h.size, off, len), false);
     r.capacity.is_power_of_two()
         && r.mask == r.capacity - 1
         && r.capacity <= 512
@@ -184,53 +195,77 @@ pub(crate) unsafe fn release_vcpu(cpu: i32) {
 #[cfg(target_os = "linux")]
 use super::{helpers::X86, raw};
 #[cfg(target_os = "macos")]
-extern "C" {
+unsafe extern "C" {
+    safe fn kill(pid: i32, sig: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn shm_open(path: *const u8, flags: i32, ...) -> i32;
+    fn shm_unlink(path: *const u8) -> i32;
     fn ftruncate(fd: i32, len: i64) -> i32;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
-    fn fstat(fd: i32, stat: *mut i64) -> i32;
-    pub fn munmap(addr: *mut u8, len: usize) -> i32;
-    pub fn close(fd: i32) -> i32;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+    safe fn fstat(fd: i32, stat: &mut [i64; 18]) -> i32;
+    pub fn munmap(addr: Data, len: usize) -> i32;
+    pub safe fn close(fd: i32) -> i32;
+    fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Data;
 }
-// The supported Linux and Darwin ABIs are all LP64.
-unsafe fn mapping_info(fd: i32) -> Option<(usize, u64, u64)> {
-    let mut stat = [0i64; 18];
-    #[cfg(target_os = "macos")]
-    let (rc, size) = (fstat(fd, stat.as_mut_ptr()), 12);
-    #[cfg(target_os = "linux")]
-    let (rc, size) = {
-        let args = [fd as usize, stat.as_mut_ptr() as usize, 0, 0, 0, 0];
-        (raw(if X86 { 5 } else { 80 }, args), 6) // fstat
-    };
-    return_if!(rc != 0, None);
-    let len = usize::try_from(stat[size]).ok()?;
-    Some((len, stat[0] as u64, stat[1] as u64))
+struct Fd(i32);
+impl Drop for Fd {
+    fn drop(&mut self) {
+        return_if!(self.0 < 0);
+        close(self.0);
+    }
 }
+#[derive(Debug, PartialEq)]
+struct Mapping(Data, usize);
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // Only successful mappings transfer ownership here.
+        unsafe {
+            munmap(self.0, self.1);
+        }
+    }
+}
+impl Fd {
+    // The supported Linux and Darwin ABIs are all LP64.
+    fn info(&self) -> Option<(usize, u64, u64)> {
+        let fd = self.0;
+        let mut stat = [0i64; 18];
+        #[cfg(target_os = "macos")]
+        let (rc, size) = (fstat(fd, &mut stat), 12);
+        #[cfg(target_os = "linux")]
+        let (rc, size) = {
+            let args = [fd as usize, stat.as_mut_ptr() as usize, 0, 0, 0, 0];
+            (unsafe { raw(if X86 { 5 } else { 80 }, args) }, 6) // fstat
+        };
+        return_if!(rc != 0, None);
+        let len = usize::try_from(stat[size]).ok()?;
+        Some((len, stat[0] as u64, stat[1] as u64))
+    }
+}
+const MAP_FAILED: i32 = -1;
+const BAD_SIZE: i32 = -2;
 /// Consume fd, including on failure. A name can become visible before
 /// ftruncate and mmap alone would allow SIGBUS on the first header access.
-unsafe fn map(fd: i32, create: usize, min: usize) -> Result<(*mut u8, usize, u64, u64), i32> {
-    return_if!(fd < 0, Err(-1));
+unsafe fn map(file: Fd, create: usize, min: usize) -> Result<(Mapping, u64, u64), i32> {
+    let fd = file.0;
+    return_if!(fd < 0, Err(-super::EBADF));
     // Only a confirmed bad size is stale. A transient OS failure is not.
-    let result = (|| {
-        if create != 0 {
-            return_if!(create < min, Err(-1));
-            #[cfg(target_os = "linux")]
-            let rc = raw(if X86 { 77 } else { 46 }, [fd as usize, create, 0, 0, 0, 0]);
-            #[cfg(target_os = "macos")]
-            let rc = ftruncate(fd, create as i64);
-            return_if!(rc != 0, Err(-1));
-        }
-        let (len, dev, ino) = mapping_info(fd).ok_or(-1)?;
-        return_if!(len == 0 || len < min.max(create), Err(-2));
-        #[cfg(target_os = "macos")]
-        let p = mmap(ptr::null_mut(), len, 3, 1, fd, 0);
+    if create != 0 {
+        return_if!(create < min, Err(MAP_FAILED));
         #[cfg(target_os = "linux")]
-        let p = raw(if X86 { 9 } else { 222 }, [0, len, 3, 1, fd as usize, 0]) as *mut u8;
-        return_if!(p.is_null() || p.addr() >= (-4095isize) as usize, Err(-1));
-        Ok((p, len, dev, ino))
-    })();
-    close(fd);
-    result
+        let rc = raw(if X86 { 77 } else { 46 }, [fd as usize, create, 0, 0, 0, 0]);
+        #[cfg(target_os = "macos")]
+        let rc = ftruncate(fd, create as i64);
+        return_if!(rc != 0, Err(MAP_FAILED));
+    }
+    let (len, dev, ino) = file.info().ok_or(MAP_FAILED)?;
+    return_if!(len == 0 || len < min.max(create), Err(BAD_SIZE));
+    #[cfg(target_os = "macos")]
+    let p = mmap(ptr::null_mut(), len, 3, 1, fd, 0);
+    #[cfg(target_os = "linux")]
+    let p = raw(if X86 { 9 } else { 222 }, [0, len, 3, 1, fd as usize, 0]) as Data;
+    let failed = p.is_null() || p.addr() >= (-4095isize) as usize;
+    return_if!(failed, Err(MAP_FAILED));
+    Ok((Mapping(p, len), dev, ino))
 }
 #[test]
 fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
@@ -249,10 +284,17 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         #[cfg(target_os = "linux")]
         let (ro, _) = crate::shm::session::acquire(name, 3);
         assert!(crate::bpftime_rs_shm_remove(buf.as_ptr().cast()));
-        assert_eq!(map(dup(fd), 0, 1), Err(-2));
-        assert_eq!(map(-1, 0, 1), Err(-1));
-        let (p, len, ..) = map(dup(fd), 4096, 1)?;
+        assert_eq!(map(Fd(dup(fd)), 0, 1), Err(BAD_SIZE));
+        assert_eq!(map(Fd(-1), 0, 1), Err(-super::EBADF));
+        let (mapping, ..) = map(Fd(dup(fd)), 4096, 1)?;
+        let Mapping(p, len) = mapping;
         assert!(len >= 4096);
+        let view = View::<u64>::from_region(p, len, len - 24).ok_or(BAD_SIZE)?;
+        assert!(view.slice::<u64>(8, 2).is_some());
+        assert!(view.slice::<u64>(8, 3).is_none());
+        assert!(view.slice::<u64>(9, 1).is_none());
+        assert!(view.slice::<u64>(8, usize::MAX).is_none());
+        assert!(view.slice::<u8>(usize::MAX, 0).is_none());
         #[cfg(target_os = "linux")]
         {
             // A writable shared mapping must fail on a read-only descriptor.
@@ -262,40 +304,39 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
             let fcntl = |fd: i32, cmd, arg| super::raw(FCNTL, [fd as usize, cmd, arg, 0, 0, 0]);
             // Avoid immediate reuse of the closed fd by parallel tests.
             let high = fcntl(ro, F_DUPFD_CLOEXEC, 128) as i32;
-            close(ro);
-            assert_eq!(mapping_info(high).map(|m| m.0), Some(len));
-            assert_eq!(map(high, 0, 1), Err(-1));
+            drop(Fd(ro));
+            let file = Fd(high);
+            assert_eq!(file.info().map(|m| m.0), Some(len));
+            assert_eq!(map(file, 0, 1), Err(MAP_FAILED));
             assert_eq!(fcntl(high, F_GETFD, 0), -(super::EBADF as isize));
         }
-        assert_eq!(map(fd, 0, len + 1), Err(-2));
+        assert_eq!(map(Fd(fd), 0, len + 1), Err(BAD_SIZE));
         p.add(4095).write_volatile(1);
         assert_eq!(p.add(4095).read_volatile(), 1);
-        munmap(p, len);
     }
     Ok(())
 }
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::helpers::at;
-    use super::{raw, X86};
+    use super::{raw, Data, X86};
     use core::ffi::CStr;
     pub fn open(path: &CStr, flags: usize, mode: usize) -> isize {
         unsafe { at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode) }
     }
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
         // O_NOFOLLOW matches shm_open. open() always supplies O_CLOEXEC.
-        let nofollow = if cfg!(target_arch = "aarch64") {
-            0o100000
-        } else {
-            0o400000
-        };
+        #[cfg(target_arch = "aarch64")]
+        let nofollow = 0o100000;
+        #[cfg(not(target_arch = "aarch64"))]
+        let nofollow = 0o400000;
         let flags = if create { 0o302 } else { 2 * usize::from(!ro) };
         open(path, flags | nofollow, 0o600) as i32
     }
     pub fn unlink(path: &CStr) -> i32 {
         unsafe { at(if X86 { 263 } else { 35 }, path, 0, 0) as i32 }
     }
-    pub unsafe fn munmap(p: *mut u8, len: usize) {
+    pub unsafe fn munmap(p: Data, len: usize) {
         raw(if X86 { 11 } else { 215 }, [p as usize, len, 0, 0, 0, 0]);
     }
     pub fn close(fd: i32) -> i32 {
@@ -307,48 +348,48 @@ mod linux {
         unsafe { raw(if X86 { 62 } else { 129 }, [pid as usize, 0, 0, 0, 0, 0]) == -3 }
     }
     pub fn lock(name: &[u8], reader: bool) -> i32 {
-        flock(name, if reader { 1 | 4 } else { 2 })
+        flock(name, if reader { 1 | 4 } else { 2 }).unwrap_or(-1)
     }
-    pub const TRY_EXCLUSIVE: usize = 2 | 4; // LOCK_EX | LOCK_NB
-    pub fn flock(name: &[u8], op: usize) -> i32 {
+    pub(crate) struct FileLock(i32);
+    impl Drop for FileLock {
+        fn drop(&mut self) {
+            unlock(self.0);
+        }
+    }
+    pub(crate) fn try_lock(name: &[u8], reader: bool) -> Option<FileLock> {
+        flock(name, if reader { 1 | 4 } else { 2 | 4 }).map(FileLock)
+    }
+    fn flock(name: &[u8], op: usize) -> Option<i32> {
         let path = crate::shm::session::lock_path(name.strip_prefix(b"/").unwrap_or(name));
-        let path = some_or_return!(CStr::from_bytes_until_nul(&path).ok(), -1);
-        let fd = open(path, 0o102, 0o666);
-        return_if!(fd < 0, -1);
+        let fd = open(CStr::from_bytes_until_nul(&path).ok()?, 0o102, 0o666);
+        return_if!(fd < 0, None);
         unsafe {
             raw(if X86 { 91 } else { 52 }, [fd as usize, 0o666, 0, 0, 0, 0]);
             loop {
                 match raw(FLOCK, [fd as usize, op, 0, 0, 0, 0]) {
-                    0 => return fd as i32,
+                    0 => return Some(fd as i32),
                     -4 if op == 2 => continue,
                     _ => break,
                 }
             }
         }
-        unlock(fd as i32);
-        -1
+        drop(super::Fd(fd as i32));
+        None
     }
     pub fn unlock(fd: i32) {
         return_if!(fd < 0);
         unsafe { raw(FLOCK, [fd as usize, 8, 0, 0, 0, 0]) };
-        close(fd);
+        drop(super::Fd(fd));
     }
 }
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "macos")]
 pub fn dead(pid: i32) -> bool {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    unsafe { kill(pid, 0) < 0 && *super::errno() == 3 }
+    kill(pid, 0) < 0 && crate::host_errno() == 3
 }
 #[cfg(target_os = "macos")]
 pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
-    extern "C" {
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        fn shm_open(path: *const u8, flags: i32, ...) -> i32;
-    }
     let flags = if create { 0xa02 } else { 2 * usize::from(!ro) };
     unsafe {
         let fd = shm_open(path.as_ptr().cast(), flags as i32, 0o600u32);
@@ -356,7 +397,7 @@ pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
             -*super::errno()
         } else if fcntl(fd, 2, 1i32) < 0 {
             let e = -*super::errno();
-            close(fd);
+            drop(Fd(fd));
             e
         } else {
             fd
@@ -365,8 +406,5 @@ pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
 }
 #[cfg(target_os = "macos")]
 pub fn unlink(path: &core::ffi::CStr) -> i32 {
-    extern "C" {
-        fn shm_unlink(path: *const u8) -> i32;
-    }
     unsafe { shm_unlink(path.as_ptr().cast()) }
 }
