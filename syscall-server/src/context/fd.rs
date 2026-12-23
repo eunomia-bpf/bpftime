@@ -5,6 +5,13 @@ use super::*;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
+// Reservations must close through the original libc entry, just like release.
+struct Reserved(i32);
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
 pub(super) fn release(fd: i32) {
     host_close(fd);
 }
@@ -22,25 +29,24 @@ pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
 }
 pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     return_if!(fd < 0 || fd >= min, fd);
-    let moved = fcntl(fd, if cloexec { DUP_CLOEXEC } else { 0 }, min.into());
-    release(fd);
-    moved
+    let fd = Reserved(fd);
+    fcntl(fd.0, if cloexec { DUP_CLOEXEC } else { 0 }, min.into())
 }
 pub(super) fn reserve(min: i32) -> i32 {
     let path = c"/dev/null".as_ptr();
     let fd = unsafe { native(openat::call(AT_FDCWD as i32, path, CLOEXEC, 0)) };
     let fd = relocate(fd, min, true);
-    if fd >= 0 && fd as usize >= bpftime_capacity() {
-        release(fd);
-        return -ENOSPC;
-    }
-    fd
+    create(fd, |fd| {
+        return_if!(fd as usize >= bpftime_capacity(), -ENOSPC);
+        fd
+    })
 }
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
-    let rc = make(fd);
-    if rc < 0 {
-        release(fd);
+    let fd = Reserved(fd);
+    let rc = make(fd.0);
+    if rc >= 0 {
+        core::mem::forget(fd);
     }
     rc
 }
@@ -74,10 +80,10 @@ fn outer(fd: i32) -> Option<MapAttr> {
     let (a, _) = map_info(fd).ok()?;
     matches!(a.ty, 12 | 13).then_some(a)
 }
-pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -> i32 {
-    let apply = |value: Option<Ptr>| match value {
-        Some(v) => (unsafe { bpftime_map_update_elem(fd, key.cast(), v.cast(), flags) }) as i32,
-        None => (unsafe { bpftime_map_delete_elem_with_origin(fd, key.cast(), true) }) as i32,
+pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, flags: u64) -> i32 {
+    let apply = |value: Option<*mut u8>| match value {
+        Some(v) => (unsafe { bpftime_map_update_elem(fd, key, v, flags) }) as i32,
+        None => (unsafe { bpftime_map_delete_elem_with_origin(fd, key, true) }) as i32,
     };
     let attr = some_or_return!(outer(fd), apply(value));
     let mut new = 0;
@@ -91,7 +97,7 @@ pub(super) unsafe fn change(fd: i32, key: Ptr, value: Option<Ptr>, flags: u64) -
         return_if!(new < 0, new);
     }
     let (old, rc) = with_lock(&INNER_LOCK, || {
-        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) } as i32;
+        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
         let replacement = value.map(|_| (&raw mut new).cast());
         (old, apply(replacement))
     });
@@ -110,19 +116,19 @@ fn release_inner(fd: i32) {
     let key = if size > stack.len() {
         let Ok(mem) = Buffer::new(size) else { return };
         buf = mem;
-        buf.0
+        buf.0.cast()
     } else {
-        stack.as_mut_ptr().cast()
+        stack.as_mut_ptr()
     };
     let mut prev = null_mut();
     while let Some(old) = with_lock(&INNER_LOCK, || {
         // Both cursors use the key-sized storage above.
         unsafe {
-            (bpftime_map_apply(fd, 4, prev, key.cast(), 0, false) == 0)
-                .then(|| bpftime_map_lookup_elem_with_origin(fd, key.cast(), false) as i32)
+            (bpftime_map_apply(fd, 4, prev, key, 0, false) == 0)
+                .then(|| bpftime_map_lookup_elem_with_origin(fd, key, false) as i32)
         }
     }) {
-        prev = key.cast();
+        prev = key;
         if old > 0 {
             dispose(old)
         }

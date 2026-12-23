@@ -23,10 +23,10 @@ macro_rules! or_return {
 }
 // Keep the kernel field order and C alignment for every syscall attribute.
 macro_rules! syscall_attrs {
-    ($($name:ident { $($fields:tt)* })*) => {$(
+    ($($vis:vis $name:ident { $($fields:tt)* })*) => {$(
         #[repr(C)]
         #[derive(Default)]
-        struct $name { $($fields)* }
+        $vis struct $name { $($fields)* }
     )*};
 }
 pub(super) mod bpf;

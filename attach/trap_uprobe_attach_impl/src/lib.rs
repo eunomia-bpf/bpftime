@@ -25,20 +25,12 @@ const ENTRY: i32 = 6;
 const RETURN: i32 = 7;
 const OVERRIDE: i32 = 1008;
 const REPLACE: i32 = 1009;
+#[cfg(all(test, target_arch = "riscv64"))]
 static SPLITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 static FAILURES: AtomicU64 = AtomicU64::new(0);
-
-#[no_mangle]
-#[allow(unsafe_code)]
-extern "C" fn bpftime_trap_count(which: i32) -> u64 {
-    match which {
-        0 => &SPLITS,
-        1 => &EXHAUSTED,
-        _ => &FAILURES,
-    }
-    .load(Relaxed)
-}
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
@@ -127,22 +119,6 @@ unsafe fn site_for(writer: &mut Writer, addr: usize) -> Result<&'static Site, i3
     Ok(site)
 }
 
-/// # Safety
-/// Supply a live site and a readable Call prefix. Its data must remain
-/// live until detach or retirement drains all invocations.
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn bpftime_trap_attach(
-    owner: usize,
-    id: i32,
-    addr: usize,
-    kind: i32,
-    callback: Ptr,
-) -> i32 {
-    return_if!(callback.is_null(), -os::EINVAL);
-    unsafe { attach(owner, id, addr, kind, callback.cast::<Call>().read()) }
-}
-
 type Ptr = *mut c_void;
 #[cfg(test)]
 type Str = *const core::ffi::c_char;
@@ -170,9 +146,8 @@ extern "C" fn set_result(value: u64) -> u64 {
 
 /// # Safety
 /// Register once with a live, exclusive attachment context.
-#[export_name = "bpftime_trap_uprobe_register"]
 #[allow(unsafe_code)]
-pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
+pub unsafe fn register(ctx: Ptr) -> i32 {
     use bpftime_attach_common::uprobe::bpftime_uprobe_parse;
     unsafe {
         Ops {
@@ -189,8 +164,7 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         .register(ctx, &[ENTRY, RETURN, OVERRIDE, REPLACE], ctx)
     }
 }
-#[repr(C)]
-struct Call(Run, Ptr, usize);
+pub type Call = (Run, Ptr, usize);
 
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
@@ -199,7 +173,7 @@ unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr
     let id = NEXT.fetch_add(1, Relaxed);
     return_if!(id <= 0, -os::ENOMEM);
     return_if!(data.is_null(), -os::EINVAL);
-    let call = Call(run, data, size_of::<arch::Regs>());
+    let call = (run, data, size_of::<arch::Regs>());
     unsafe { attach(owner as usize, id, addr as usize, ty, call) }
 }
 #[cfg_attr(trap_fixture, no_mangle)]
@@ -208,11 +182,10 @@ extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     let owner = p as usize;
     for s in sites().filter(|s| s.targets(owner, id).next().is_some()) {
         let addr = s.code.addr;
-        let mut removed = false;
-        let rc = unsafe { bpftime_trap_detach(owner, addr, id, &mut removed) };
+        let (rc, removed) = try_detach(owner, addr, id);
         return_if!(id != 0, rc);
         if !removed {
-            bpftime_trap_retire(owner, addr, null())
+            retire(owner, addr, null())
         }
     }
     -os::ENOENT
@@ -238,8 +211,11 @@ fn ensure_fork_reset() -> Result<(), i32> {
     (err == 0).then_some(()).ok_or(-err)
 }
 
+/// # Safety
+/// Keep the code and callback data live until removal drains all invocations.
+/// The callback must be signal-safe and accept the supplied register size.
 #[allow(unsafe_code)]
-unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) -> i32 {
+pub unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) -> i32 {
     return_if!(
         addr == 0 || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE),
         -os::EINVAL
@@ -277,9 +253,7 @@ unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) 
 
 // A reader can hold the callback before the runtime counts it in Link.active.
 // Drain outside the writer lock before destroy lets the runtime unmap the link.
-#[no_mangle]
-#[allow(unsafe_code)]
-extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_void) {
+fn retire(owner: usize, addr: usize, self_cb: *const c_void) {
     for e in sites()
         .filter(|s| s.code.addr == addr)
         .flat_map(|s| s.targets(owner, 0))
@@ -313,7 +287,7 @@ fn busy_detach_keeps_probe_active() {
     let entry = entries(s).next().unwrap();
     // Keep one invocation in flight until the detach exhausts its wait budget.
     entry.active.fetch_add(1, SeqCst);
-    let result = probes::try_detach(addr, addr, ENTRY);
+    let result = try_detach(addr, addr, ENTRY);
     entry.active.fetch_sub(1, SeqCst);
     assert_eq!(result, (-os::EBUSY, false));
     assert!(entry.enabled.load(SeqCst));
@@ -323,16 +297,10 @@ fn busy_detach_keeps_probe_active() {
     assert_eq!(HITS.load(Relaxed), 1);
 }
 
-#[no_mangle]
-/// # Safety
-/// Use a live probe site and valid callback or result storage for this owner.
+/// A permission restoration error can occur even after successful removal.
 #[allow(unsafe_code)]
-pub unsafe extern "C" fn bpftime_trap_detach(
-    owner: usize,
-    addr: usize,
-    id: i32,
-    removed: &mut bool,
-) -> i32 {
+pub fn try_detach(owner: usize, addr: usize, id: i32) -> (i32, bool) {
+    let mut removed = false;
     let mut detach = || {
         let mut guard = Writer::try_lock().ok_or(-os::EBUSY)?;
         let s = find_site(addr).ok_or(-os::ENOENT)?;
@@ -341,6 +309,7 @@ pub unsafe extern "C" fn bpftime_trap_detach(
         let was_enabled = first.enabled.load(Relaxed);
         targets.for_each(Entry::disable);
         let active = entries(s).any(|e| e.enabled.load(Relaxed));
+        // The attachment keeps this site live until its last entry is removed.
         let result = if active {
             Ok(())
         } else {
@@ -383,10 +352,10 @@ pub unsafe extern "C" fn bpftime_trap_detach(
                 break;
             }
         }
-        *removed = true;
+        removed = true;
         result
     };
-    detach().err().unwrap_or(0)
+    (detach().err().unwrap_or(0), removed)
 }
 
 #[cfg(test)]
@@ -476,7 +445,7 @@ mod tests {
             let pid = fork();
             if pid == 0 {
                 alarm(2);
-                bpftime_trap_retire(1, addr, null());
+                retire(1, addr, null());
                 _exit(i32::from(Writer::try_lock().is_none()));
             }
             wait_for_child(pid);
@@ -487,7 +456,7 @@ mod tests {
         assert_eq!(entry.active.swap(0, SeqCst), 1);
         assert!(Writer::try_lock().is_none());
         drop(writer);
-        assert_eq!(probes::try_detach(1, addr, 1), (0, true));
+        assert_eq!(try_detach(1, addr, 1), (0, true));
     }
 
     #[test]
@@ -520,12 +489,12 @@ mod tests {
             let result = add_two(40);
             let pid = FORK_PID.load(Relaxed);
             if pid == 0 {
-                bpftime_trap_retire(1, addr, null());
+                retire(1, addr, null());
                 _exit(i32::from(result != 42 || entry.readers() != 0));
             }
             wait_for_child(pid);
             assert_eq!(entry.active.swap(0, SeqCst), 1);
-            assert_eq!(bpftime_trap_detach(1, addr, 1, &mut false), 0);
+            assert_eq!(try_detach(1, addr, 1), (0, true));
         }
     }
 
@@ -557,7 +526,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(IN_CALLBACK.load(SeqCst));
-        let (rc, removed) = probes::try_detach(2, addr, 0);
+        let (rc, removed) = try_detach(2, addr, 0);
         let drained = !IN_CALLBACK.load(SeqCst);
         assert_eq!(caller.join().unwrap(), 42);
         assert_eq!(rc, 0);
@@ -567,7 +536,7 @@ mod tests {
         let remaining = entries(site).next().unwrap();
         assert_eq!(remaining.owner, 3);
         assert!(remaining.enabled.load(SeqCst));
-        assert_eq!(probes::try_detach(3, addr, 1), (0, true));
+        assert_eq!(try_detach(3, addr, 1), (0, true));
         assert!(!site.code.armed.load(Relaxed));
         assert!(entries(site).next().is_none());
     }
@@ -587,7 +556,7 @@ mod tests {
         assert_eq!(attach(ENTRY), ENTRY);
         let writer = Writer::try_lock().unwrap();
         assert_eq!(attach(RETURN), -os::EBUSY);
-        assert_eq!(probes::try_detach(1, addr, ENTRY), (-os::EBUSY, false));
+        assert_eq!(try_detach(1, addr, ENTRY), (-os::EBUSY, false));
         drop(writer);
         assert_eq!(attach(RETURN), RETURN);
         assert_eq!(attach(OVERRIDE), -os::EEXIST);
@@ -597,10 +566,10 @@ mod tests {
             }
         });
         assert_eq!(HITS.load(Relaxed), 800);
-        assert_eq!(probes::try_detach(1, addr, 0), (0, true));
+        assert_eq!(try_detach(1, addr, 0), (0, true));
         assert_eq!(attach(OVERRIDE), OVERRIDE);
         assert_eq!(add_one(41), 123);
-        assert_eq!(probes::try_detach(1, addr, 0), (0, true));
+        assert_eq!(try_detach(1, addr, 0), (0, true));
         assert_eq!(add_one(41), 42);
         assert_eq!(HITS.load(Relaxed), 801);
         #[cfg(target_arch = "riscv64")]

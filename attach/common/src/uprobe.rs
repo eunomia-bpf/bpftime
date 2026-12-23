@@ -3,8 +3,8 @@
 use super::*;
 use core::ffi::CStr;
 use core::ptr;
-extern "C" {
-    fn getpid() -> i32;
+unsafe extern "C" {
+    safe fn getpid() -> i32;
 }
 fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
     let path = core::str::from_utf8(name.to_bytes().strip_prefix(b"/proc/")?).ok()?;
@@ -16,7 +16,7 @@ fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
         u64::from_str_radix(digits.unwrap_or(s), 16).ok()
     };
     let pid = if cfg!(feature = "inline-hook") && pid == "self" {
-        (unsafe { getpid() }) as u32
+        getpid() as u32
     } else {
         pid.parse().ok()?
     };
@@ -37,8 +37,8 @@ fn complete_map_file_names_only() {
 pub unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
     return_if!(name.is_null() || buf.is_null(), ptr::null());
     // The caller may pass the same storage for input and output.
-    let (pid, lo, hi) = some_or_return!(map_file(unsafe { cstr(name) }), name);
-    if pid == unsafe { getpid() } as u32 && lo < hi && maps::resolve(lo, hi, unsafe { &mut *buf }) {
+    let range = some_or_return!(map_file(unsafe { cstr(name) }), name);
+    if resolve(range, unsafe { &mut *buf }) {
         buf.cast()
     } else {
         ptr::null()
@@ -77,10 +77,13 @@ unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
     maps::ranges(unsafe { cstr(name) }, Some(addr)) != 0
 }
 
-unsafe fn is_module_mapped(p: Str) -> bool {
-    let name = unsafe { cstr(p) };
+fn resolve((pid, lo, hi): (u32, u64, u64), path: &mut Path) -> bool {
+    pid == getpid() as u32 && lo < hi && maps::resolve(lo, hi, path)
+}
+
+fn is_module_mapped(name: &CStr) -> bool {
     match map_file(name) {
-        Some((pid, lo, hi)) => pid == unsafe { getpid() } as u32 && lo < hi && mapped_range(lo, hi),
+        Some((pid, lo, hi)) => pid == getpid() as u32 && lo < hi && mapped_range(lo, hi),
         None => lookup(name, false) != 0,
     }
 }
@@ -97,45 +100,45 @@ fn mapped_range(lo: u64, hi: u64) -> bool {
 /// # Safety
 /// A non-null name must be a valid C string.
 pub unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
-    name.is_null() || unsafe { *name } == 0 || unsafe { is_module_mapped(name) }
+    let name = unsafe { cstr(name) };
+    name.is_empty() || is_module_mapped(name)
 }
 /// # Safety
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
     return_if!(arg.is_null() || out.is_null(), -22);
-    let bytes = unsafe { cstr(arg) }.to_bytes();
+    let arg = unsafe { CStr::from_ptr(arg) };
     let mut small = [0; 256];
-    // A map_files name can expand to a full pathname.
-    if bytes.len() < small.len() && !bytes.starts_with(b"/proc/") {
-        return unsafe { bpftime_uprobe_target(arg, small.as_mut_ptr(), out) };
-    }
     let mut large = LongPath::default();
-    let Some(path) = large.get() else {
-        unsafe { *out = ptr::null_mut() };
-        return -12;
+    // A map_files name can expand to a full pathname.
+    let result = if arg.count_bytes() < small.len() && !arg.to_bytes().starts_with(b"/proc/") {
+        target(arg, &mut small)
+    } else {
+        large.get().ok_or(-12).and_then(|path| target(arg, path))
     };
-    unsafe { bpftime_uprobe_target(arg, path.as_mut_ptr(), out) }
+    unsafe { *out = result.unwrap_or(0) as Addr };
+    result.err().unwrap_or(0)
 }
-/// # Safety
-/// Supply disjoint input, address slot and space for the terminated module
-/// name (4096 bytes for map_files, which may expand during resolution).
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: *mut u8, out: *mut Addr) -> i32 {
-    unsafe {
-        target::parse(arg, path, out, |path, key| {
-            let module = bpftime_uprobe_path(path.cast(), path.cast());
-            return_if!(module.is_null(), Err(-2));
-            if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
-                let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
-                Ok(resolve_function_addr_by_module_offset(module, offset))
-            } else {
-                #[cfg(feature = "inline-hook")]
-                return Ok(find(Some(CStr::from_ptr(module)), Some(key)) as Addr);
-                #[cfg(not(feature = "inline-hook"))]
-                Err(-22)
+
+pub fn target(arg: &CStr, path: &mut [u8]) -> Result<usize, i32> {
+    target::parse(arg, path, |path, key| {
+        let mut module = CStr::from_bytes_until_nul(path).map_err(|_| -22)?;
+        if let Some(range) = map_file(module) {
+            if !resolve(range, path.try_into().map_err(|_| -22)?) {
+                return Err(-2);
             }
-        })
-    }
+            module = CStr::from_bytes_until_nul(path).map_err(|_| -2)?;
+        }
+        if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
+            maps::offset(module, offset, lookup).ok_or(-2)
+        } else {
+            #[cfg(feature = "inline-hook")]
+            return Ok(find(Some(module), Some(key)));
+            #[cfg(not(feature = "inline-hook"))]
+            Err(-22)
+        }
+    })
 }
 
 #[cfg(not(feature = "inline-hook"))]
@@ -148,7 +151,6 @@ mod loader {
     extern "C" {
         fn dlopen(path: Str, flags: i32) -> Addr;
         fn dlsym(handle: Addr, symbol: Str) -> Addr;
-        fn dlclose(handle: Addr) -> i32;
     }
 
     // Copy names and load addresses only. Open the files outside the loader lock.
@@ -224,11 +226,9 @@ mod loader {
         return_if!(unsafe { cstr(module) }.is_empty(), unsafe {
             dlsym(ptr::null_mut(), symbol)
         });
-        let handle = unsafe { dlopen(module, 1 | 4) }; // RTLD_LAZY | RTLD_NOLOAD
-        return_if!(handle.is_null(), ptr::null_mut());
-        let p = unsafe { dlsym(handle, symbol) };
-        unsafe { dlclose(handle) };
-        p
+        // RTLD_LAZY | RTLD_NOLOAD
+        unsafe { linux::DlHandle::from_raw(dlopen(module, 1 | 4)) }
+            .map_or(ptr::null_mut(), |h| unsafe { dlsym(h.as_raw(), symbol) })
     }
 
     #[test]

@@ -124,7 +124,7 @@ fn failed_disarm() {
     arm(addr, ENTRY, count);
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
-        assert_eq!(probes::try_detach(addr, addr, ENTRY), (-os::EIO, expected));
+        assert_eq!(try_detach(addr, addr, ENTRY), (-os::EIO, expected));
         check(addr, 1);
     }
     restored(addr, RX);

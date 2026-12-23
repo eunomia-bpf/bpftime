@@ -2,7 +2,7 @@
 
 use crate::syscall_ffi::{read_id, tracefs_available};
 use bpftime_attach_common::linux::{EEXIST, EINVAL, ENOENT};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::return_if;
 use core::ffi::CStr;
 
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
@@ -50,13 +50,6 @@ impl Probe {
 
 fn number(name: &str) -> Option<i32> {
     CALLS.iter().find(|p| p.0 == name).map(|p| p.1)
-}
-
-pub fn bpftime_trace_parse(text: &str, out: Option<&mut Probe>) -> i32 {
-    let out = some_or_return!(out, synthetic(text));
-    let probe = parse(text);
-    *out = probe.unwrap_or(DEFAULT);
-    probe.err().unwrap_or(0)
 }
 
 pub fn synthetic(event: &str) -> i32 {

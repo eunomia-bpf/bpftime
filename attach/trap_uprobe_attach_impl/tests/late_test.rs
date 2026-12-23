@@ -55,6 +55,14 @@ fn late_injection() {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let name = concat!(env!("BPFTIME_TRAP_MODULE"), "\0").as_ptr().cast();
     assert!(unsafe { dlopen(name, 6) }.is_null()); // RTLD_NOW | RTLD_NOLOAD
+    struct Library(Ptr);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            assert_eq!(unsafe { dlclose(self.0) }, 0);
+        }
+    }
+    // Keep the fixture loaded until all scoped workers have joined.
+    let library = std::cell::OnceCell::new();
     let helpers = std::cell::OnceCell::new();
     thread::scope(|s| unsafe {
         let workers = [0, 1, 2, 3].map(|i| {
@@ -73,11 +81,14 @@ fn late_injection() {
         });
         ready.wait();
         let guard = common::Stop(&stop);
-        let dso = dlopen(name, 2);
-        assert!(!dso.is_null());
+        let dso = library.get_or_init(|| {
+            let handle = dlopen(name, 2);
+            assert!(!handle.is_null());
+            Library(handle)
+        });
         macro_rules! load {
             ($name:literal,$ty:ty) => {{
-                let p = dlsym(dso, $name.as_ptr());
+                let p = dlsym(dso.0, $name.as_ptr());
                 assert!(!p.is_null());
                 std::mem::transmute::<Ptr, $ty>(p)
             }};
@@ -111,6 +122,5 @@ fn late_injection() {
         assert_eq!(WORKERS.load(Relaxed), 15);
         assert!(RETURNS.load(Relaxed) > 0);
         assert_eq!(audit(false), 0);
-        assert_eq!(dlclose(dso), 0);
     });
 }
