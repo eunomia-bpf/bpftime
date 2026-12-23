@@ -150,6 +150,26 @@ type Addr = Ptr;
 #[cfg(test)]
 type Str = *const core::ffi::c_char;
 include!("../../common/ops.rs");
+#[cfg(test)]
+#[path = "../tests/unit/api_test.rs"]
+mod api;
+#[cfg(trap_fixture)]
+#[path = "../tests/common/audit.rs"]
+mod audit;
+
+#[cfg(any(test, trap_fixture))]
+#[cfg_attr(trap_fixture, no_mangle)]
+extern "C" fn set_result(value: u64) -> u64 {
+    unsafe {
+        use bpftime_runtime::{bpftime_callback_state, Override};
+        let Override { set: Some(f), data } = (*bpftime_callback_state()).override_cb else {
+            return -os::EINVAL as u64;
+        };
+        f(data, 0, value);
+    }
+    0
+}
+
 /// # Safety
 /// Register once with a live, exclusive attachment context.
 #[export_name = "bpftime_trap_uprobe_register"]
@@ -171,6 +191,7 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
 #[repr(C)]
 struct Call(Run, Ptr, usize);
 
+#[cfg_attr(trap_fixture, no_mangle)]
 unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
     static NEXT: AtomicI32 = AtomicI32::new(1);
     let id = NEXT.fetch_add(1, Relaxed);
@@ -183,6 +204,7 @@ unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr
     let call = Call(run, data, size_of::<arch::Regs>());
     attach(owner as usize, id, addr as usize, ty, call)
 }
+#[cfg_attr(trap_fixture, no_mangle)]
 unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     let owner = p as usize;
     for s in sites().filter(|s| s.targets(owner, id).next().is_some()) {

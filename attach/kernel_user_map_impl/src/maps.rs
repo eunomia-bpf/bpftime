@@ -108,7 +108,6 @@ struct Local {
     handle: AtomicU64,
     users: AtomicU32,
     base: AtomicPtr<u8>,
-    len: AtomicUsize,
     readonly: AtomicBool,
     size: AtomicU32,
     count: AtomicU32,
@@ -118,7 +117,6 @@ static LOCAL: [Local; SLOTS] = [const {
         handle: AtomicU64::new(0),
         users: AtomicU32::new(0),
         base: AtomicPtr::new(null_mut()),
-        len: AtomicUsize::new(0),
         readonly: AtomicBool::new(false),
         size: AtomicU32::new(0),
         count: AtomicU32::new(0),
@@ -175,10 +173,7 @@ impl Drop for Pin {
 
 impl Local {
     fn reset(&self) {
-        let handle = self.handle.swap(0, Relaxed);
-        if handle != 0 {
-            self.clear(handle);
-        }
+        self.clear(self.handle.swap(0, Relaxed));
         self.users.store(0, Release);
     }
 
@@ -189,36 +184,37 @@ impl Local {
     }
 
     fn clear(&self, handle: u64) {
+        if handle == 0 {
+            return;
+        }
         let base = self.base.swap(null_mut(), Relaxed);
         if !base.is_null() {
-            unsafe {
-                munmap(base.cast(), self.len.load(Relaxed));
-            }
+            // Only a successful, checked mapping publishes a base. Its geometry
+            // stays fixed until the last pin retires it.
+            let len = stride(self.size.load(Relaxed)) * self.count.load(Relaxed) as usize;
+            unsafe { munmap(base.cast(), len) };
         }
-
         let fd = (handle as u32 - 1) as i32;
         if fd_matches_map_id(fd, (handle >> 32) as i32) {
             drop(Fd(fd));
         }
     }
-    fn map_array(&self, m: &Map, fd: &Fd) {
-        self.size.store(m.size, Relaxed);
+    fn map_array(&self, size: u32, fd: &Fd) {
         let Some(info) = fd.info() else {
-            return;
+            return self.size.store(size, Relaxed);
         };
         self.size.store(info.size, Relaxed);
-        self.count.store(info.count, Relaxed);
         // Linux rounds the mapping to pages. Values in a mapped array
         // have an eight-byte stride even for four-byte elements.
         let Some(len) = stride(info.size).checked_mul(info.count as usize) else {
             return;
         };
         let readonly = info.flags & BPF_F_RDONLY_PROG != 0;
-        self.readonly.store(readonly, Relaxed);
         let prot = if readonly { 1 } else { 3 };
         let base = unsafe { mmap(null_mut(), len, prot, 1, fd.0, 0) };
         if base as isize != -1 {
-            self.len.store(len, Relaxed);
+            self.readonly.store(readonly, Relaxed);
+            self.count.store(info.count, Relaxed);
             self.base.store(base.cast(), Relaxed);
         }
     }
@@ -227,13 +223,12 @@ impl Local {
     #[inline(always)]
     #[forbid(unsafe_code)]
     fn get_or_open(&self, id: i32, open: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
-        let key = (id as u32 as u64) << 32;
         let cached = self.handle.load(SeqCst);
+        // A warm hit needs only the published id and fd. Validate before close.
         if cached == BUSY {
             return Err(-EBUSY);
         }
-        // A warm hit needs only the published id and fd. Validate before close.
-        if cached != 0 && cached >> 32 == id as u32 as u64 {
+        if cached != 0 && (cached >> 32) as i32 == id {
             return Ok((cached as u32 - 1) as i32);
         }
         self.handle
@@ -248,22 +243,20 @@ impl Local {
             }
             self.clear(cached);
         }
-        let fd = open()
-            .inspect_err(|_| self.handle.store(0, Release))?
-            .take();
-        self.handle.store(key | (fd as u64 + 1), Release);
-        Ok(fd)
+        let fd = open().map(Fd::take);
+        let handle = fd.map_or(0, |fd| ((id as u64) << 32) | (fd as u64 + 1));
+        self.handle.store(handle, Release);
+        fd
     }
 }
 
 #[forbid(unsafe_code)]
 impl Map {
-    fn lookup_slot(
+    fn lookup_slot<T>(
         &self,
         size: u32,
-        values: *mut u8,
-        lookup: impl FnOnce(*mut u8) -> i32,
-    ) -> Result<*mut u8, i32> {
+        lookup: impl FnOnce(usize) -> Result<T, i32>,
+    ) -> Result<T, i32> {
         let n = match self.ty {
             PERCPU => stride(size).saturating_mul(self.cpus as usize),
             _ => size as usize,
@@ -273,24 +266,13 @@ impl Map {
         if n == 0 || n > self.bytes || total == 0 || total > isize::MAX as usize {
             return Err(-EINVAL);
         }
-        // Keep the slab's provenance. Never borrow adjacent live slots mutably.
         let cur = self.next.fetch_add(1, Relaxed);
-        let dst = values.wrapping_add(cur % slots * self.bytes);
-        let rc = lookup(dst);
-        if rc == 0 {
-            return Ok(dst);
-        }
-        // Only reclaim if nobody advanced past the failed reservation.
-        let _ = self
-            .next
-            .compare_exchange(cur.wrapping_add(1), cur, Relaxed, Relaxed);
-        Err(rc)
-    }
-
-    fn retire(&self) {
-        if let Some(l) = local_slot(self.slot) {
-            l.retire();
-        }
+        lookup(cur % slots * self.bytes).inspect_err(|_| {
+            // Only reclaim if nobody advanced past the failed reservation.
+            let _ = self
+                .next
+                .compare_exchange(cur.wrapping_add(1), cur, Relaxed, Relaxed);
+        })
     }
 
     #[inline(always)]
@@ -303,7 +285,7 @@ impl Map {
         let fd = l.get_or_open(self.id, || {
             let fd = Fd::open(self.id)?;
             if self.ty == ARRAY {
-                l.map_array(self, &fd);
+                l.map_array(self.size, &fd);
             }
             Ok(fd)
         })?;
@@ -315,9 +297,12 @@ pub(super) unsafe fn destroy(ty: i32, p: Ptr) {
     if ty == PERF {
         return perf::destroy(&*p.cast());
     }
-    (*p.cast::<Map>()).retire();
+    if let Some(local) = local_slot((*p.cast::<Map>()).slot) {
+        local.retire();
+    }
 }
 
+use Operation::*;
 enum Operation {
     Lookup,
     Update(Key, u64),
@@ -328,7 +313,6 @@ enum Operation {
 // the original libbpf error. Keep the descriptor pinned through the last use.
 #[inline(always)]
 unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32> {
-    use Operation::*;
     let index = || k.cast::<u32>().read_unaligned();
     if ty == PERF {
         if k.is_null() {
@@ -356,14 +340,16 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
         };
         if base.is_null() {
             // The kernel validates keys first, including invalid non-null addresses.
-            let rc = match op {
-                Lookup => {
-                    return m.lookup_slot(size, values, |dst| bpf_map_lookup_elem(fd, k, dst))
-                }
-                Update(v, flags) => bpf_map_update_elem(fd, k, v, flags),
-                Delete => bpf_map_delete_elem(fd, k),
+            let status = |rc, result| (rc == 0).then_some(result).ok_or(rc);
+            return match op {
+                // Keep slab provenance without borrowing adjacent live slots.
+                Lookup => m.lookup_slot(size, |offset| {
+                    let dst = values.wrapping_add(offset);
+                    status(bpf_map_lookup_elem(fd, k, dst), dst)
+                }),
+                Update(v, flags) => status(bpf_map_update_elem(fd, k, v, flags), null_mut()),
+                Delete => status(bpf_map_delete_elem(fd, k), null_mut()),
             };
-            return (rc == 0).then_some(null_mut()).ok_or(rc);
         }
         (base, size, l.count.load(Relaxed), stride(size), Some(l))
     };
@@ -382,43 +368,33 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
 }
 
 pub(super) unsafe fn lookup(ty: i32, p: Ptr, k: Key) -> *mut u8 {
-    access(ty, p, k, Operation::Lookup).unwrap_or(null_mut())
+    access(ty, p, k, Lookup).unwrap_or(null_mut())
 }
 pub(super) unsafe fn update(ty: i32, p: Ptr, k: Key, v: Key, f: u64) -> i64 {
     if v.is_null() && ty != PERF {
         return -i64::from(EINVAL);
     }
-    access(ty, p, k, Operation::Update(v, f))
-        .err()
-        .map_or(0, i64::from)
+    access(ty, p, k, Update(v, f)).err().map_or(0, i64::from)
 }
 pub(super) unsafe fn delete(ty: i32, p: Ptr, k: Key) -> i64 {
-    access(ty, p, k, Operation::Delete)
-        .err()
-        .map_or(0, i64::from)
+    access(ty, p, k, Delete).err().map_or(0, i64::from)
 }
 pub(super) unsafe fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
     let count = match ty {
         PERF => (*p.cast::<perf::Perf>()).count,
         ARRAY => (*p.cast::<Map>()).count,
         _ => {
-            return match (*p.cast::<Map>()).local() {
-                Ok((_pin, fd)) => bpf_map_get_next_key(fd, k, out),
-                Err(e) => e,
-            }
+            return (*p.cast::<Map>())
+                .local()
+                .map_or_else(|e| e, |(_pin, fd)| bpf_map_get_next_key(fd, k, out));
         }
     };
     if out.is_null() {
         return -EINVAL;
     }
     let key = (!k.is_null()).then(|| k.cast::<u32>().read_unaligned());
-    match next_index(ty, count, key) {
-        Ok(i) => {
-            out.cast::<u32>().write_unaligned(i);
-            0
-        }
-        Err(e) => e,
-    }
+    let write = |i| out.cast::<u32>().write_unaligned(i);
+    next_index(ty, count, key).map(write).err().unwrap_or(0)
 }
 
 #[forbid(unsafe_code)]
@@ -518,11 +494,8 @@ pub(super) mod tests {
         let len = VALUE_SIZE.get().1;
         let dst = [value as usize, len];
         let src = [key as usize, len];
-        if process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == len as isize {
-            0
-        } else {
-            -1
-        }
+        let rc = process_vm_readv(getpid(), &dst, 1, &src, 1, 0);
+        -i32::from(rc != len as isize)
     }
 
     extern "C" {
@@ -668,7 +641,7 @@ pub(super) mod tests {
         let (pin, fd) = m.local().unwrap();
         thread::spawn(move || {
             child_succeeds(|| {
-                m.retire();
+                LOCAL[m.slot as usize].retire();
                 m.local().is_ok()
             })
         })
@@ -687,7 +660,7 @@ pub(super) mod tests {
         thread::spawn(move || {
             let next = Map { id: 42, ..m };
             assert_eq!(next.local().err(), Some(-EBUSY));
-            next.retire();
+            LOCAL[next.slot as usize].retire();
             assert_eq!(next.local().err(), Some(-EBUSY));
         })
         .join()
@@ -743,7 +716,7 @@ pub(super) mod tests {
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"x");
-        slot.clear(slot.handle.swap(0, AcqRel));
+        slot.retire();
     }
 
     #[test]
@@ -758,6 +731,6 @@ pub(super) mod tests {
             })
             .unwrap();
         assert_eq!(slot.get_or_open(41, || Err(-ENOENT)), Ok(published));
-        slot.clear(slot.handle.swap(0, AcqRel));
+        slot.retire();
     }
 }

@@ -133,25 +133,25 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `src/lib.rs`, `src/patch.rs` | Probe registration, code patches and page permissions |
 | `../common/uprobe.rs` | Target parsing (`addr` or `module:offset`) |
 | `../base_attach_impl/uprobe.h` | Symbol and module resolution |
-| `bindings.c` | Test-only C adapter for the native API and late injection tests |
 | `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
-| `tests/unit/` | Workspace tests for probe dispatch and patch failures |
-| `tests/` | Rust integration tests for the native API and late injection |
+| `tests/unit/` | Native API, probe dispatch and patch failure tests |
+| `tests/late_test.rs`, `tests/common/audit.rs` | Late injection and signal safety checks |
 
 The tests run natively and under `qemu-user` for riscv64; see
 [the cross-build workflow](../../.github/workflows/test-riscv64.yml).
-The Rust late-injection test loads `libbpftime_trap_late_module.so` after creating
-its worker threads. The module counts handler-reachable allocation, mutex and
-dynamic-TLS calls. From the repository root on Linux, run both fixtures with:
+The native API cases run with the unit tests. The late-injection test loads
+the Rust fixture after creating four worker threads and counts allocation,
+mutex and dynamic TLS calls inside the handler. Run both from the repository
+root in Bash on Linux.
 
 ```bash
-cargo build --release --locked --offline -p bpftime_trap --features bpftime_runtime/std
-export BPFTIME_TRAP_MODULE="$PWD/target/release/libbpftime_trap_late_module.so"
-cc -O2 -fPIC -shared -Iattach/base_attach_impl attach/trap_uprobe_attach_impl/{bindings.c,tests/audit.c} \
-  target/release/libbpftime_trap.a -Wl,-z,defs -Wl,--wrap={malloc,calloc,realloc,free,pthread_mutex_lock,__tls_get_addr} \
-  -ldl -lm -pthread -o "$BPFTIME_TRAP_MODULE"
-cargo test --locked --offline -p bpftime_trap --features bpftime_runtime/std --test api_test --test late_test
+cargo test --locked --offline -p bpftime_trap
+cargo rustc --release --locked --offline -p bpftime_trap --features bpftime_runtime/std \
+  --target-dir target/trap-fixture --crate-type cdylib -- --cfg trap_fixture \
+  -Clink-arg=-Wl,--wrap={malloc,calloc,realloc,free,pthread_mutex_lock,__tls_get_addr}
+BPFTIME_TRAP_MODULE="$PWD/target/trap-fixture/release/libbpftime_trap.so" \
+  cargo test --locked --offline -p bpftime_trap --features bpftime_runtime/std --test late_test
 ```
 
 With runtime unit testing and libbpf enabled, run `bpftime_runtime_tests` on
