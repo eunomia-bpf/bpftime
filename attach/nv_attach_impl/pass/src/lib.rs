@@ -6,7 +6,7 @@ mod abi;
 pub mod guard;
 mod protocol;
 use protocol::Result;
-pub use protocol::{json, request, Config};
+pub use protocol::{json, parse_response, request, Config};
 mod patch;
 use json::Json;
 pub use patch::{kernel, reads};
@@ -64,29 +64,12 @@ pub fn response(ptx: String, modified: bool) -> String {
 }
 
 pub fn headers(ptx: &str, keep_first: bool) -> String {
-    let mut out = String::with_capacity(ptx.len());
-    let mut seen = [!keep_first; 4];
-    for line in ptx.split_terminator('\n') {
-        let prefixes = [".version", ".target", ".address_size", "//"];
-        if let Some(i) = prefixes.iter().position(|p| line.starts_with(p)) {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    protocol::headers(ptx.split_terminator('\n'), ptx.len(), keep_first)
 }
 
 fn compiled(ptx: &str) -> String {
     let mut out = headers(ptx, false);
-    for params in [
-        "(\n\t.param .b64 bpf_main_param_0,\n\t.param .b64 bpf_main_param_1\n)",
-        "()",
-    ] {
-        out = out.replacen(&format!(".visible .func bpf_main{params}"), "", 1);
-    }
+    out = out.replacen(".visible .func bpf_main()", "", 1);
     let mut start = 0;
     while let Some(i) = out[start..].find(".extern") {
         let begin = start + i;

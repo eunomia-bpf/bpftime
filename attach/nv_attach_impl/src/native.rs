@@ -254,10 +254,9 @@ fn live(p: u64) -> bool {
 fn gpu_watcher_stops_before_unmap() {
     unsafe {
         let _state = State::new();
-        let ctx = bpftime_gpu_create_attach_state();
-        assert!(!ctx.is_null());
-        let host = (*ctx).host;
-        bpftime_gpu_start_watcher(&*ctx);
+        let ctx = bpftime_gpu_create_attach_state().unwrap();
+        let host = ctx.host;
+        bpftime_gpu_start_watcher(&ctx);
         (*host).op = 14;
         (*host).request.store(1, Release);
         for _ in 0..100 {
@@ -272,7 +271,7 @@ fn gpu_watcher_stops_before_unmap() {
         (*host).request.store(1, Release);
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!((*host).response.load(Acquire), 0);
-        bpftime_gpu_destroy_attach_state(ctx);
+        bpftime_gpu_destroy_attach_state(Some(ctx));
     }
 }
 #[test]

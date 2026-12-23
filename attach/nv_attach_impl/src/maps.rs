@@ -27,6 +27,7 @@ use bpftime_runtime::{
 };
 
 // Keep each thread's atomic header aligned, matching the device writer.
+#[forbid(unsafe_code)]
 fn ring_thread_bytes(stride: usize, entries: usize) -> Option<usize> {
     stride
         .checked_mul(entries)?
@@ -48,6 +49,7 @@ pub struct Map {
     handle: Handle,
     retired: AtomicBool,
 }
+#[forbid(unsafe_code)]
 impl Map {
     fn device(&self) -> bool {
         matches!(self.kind, HASH | PER_THREAD | DEVICE)
@@ -83,55 +85,53 @@ impl Map {
         device::release(self.slot, self.token);
         None
     }
-    // The caller holds the runtime slab lock. The value scratch space is
-    // followed by unaligned [occupancy:4, key:key_size] buckets.
-    unsafe fn index(&self, data: *mut u8, key: *const u8, insert: bool) -> Result<usize, i32> {
-        if key.is_null() {
-            return Err(EINVAL);
-        }
-        if self.kind != HASH {
-            return Ok(key.cast::<u32>().read_unaligned() as usize);
-        }
+    // Only the hash table follows the scratch value. Buckets can be unaligned.
+    fn index(&self, table: &[u8], key: &[u8], insert: bool) -> Result<usize, i32> {
         if self.buckets == 0 {
             return Err(ENOENT);
         }
-        let key = std::slice::from_raw_parts(key, self.key_size);
         let first = hash_bytes(key) as usize % self.buckets;
+        let width = 4 + self.key_size;
         for i in (first..self.buckets).chain(0..first) {
-            let b = self.bucket(data, i);
-            if *b == 0 {
+            let b = &table[i * width..][..width];
+            if b[0] == 0 {
                 return if insert { Ok(i) } else { Err(ENOENT) };
             }
-            if std::slice::from_raw_parts(b.add(4), self.key_size) == key {
+            if &b[4..] == key {
                 return Ok(i);
             }
         }
         Err(if insert { ENOSPC } else { ENOENT })
     }
-    fn bucket(&self, data: *mut u8, i: usize) -> *mut u8 {
-        data.wrapping_add(self.stride + i * (4 + self.key_size))
-    }
+}
+impl Map {
+    // The slab lock gives exclusive access to the buckets, never to the
+    // scratch value, which may itself be an input to this operation.
     unsafe fn access(&self, data: *mut u8, key: *const u8, op: Op) -> Result<*mut u8, i32> {
-        if self.kind == RING {
-            return Err(ENOTSUP);
+        if key.is_null() {
+            return Err(EINVAL);
         }
-        let (value, limit) = match op {
-            Op::Lookup if option_env!("NV_GDRCOPY") == Some("1") => {
-                (ptr::null(), bpftime_gpu_config(null_mut()))
-            }
-            Op::Lookup => (ptr::null(), 0),
+        let write = matches!(op, Op::Update(..));
+        match op {
+            _ if self.kind == RING => return Err(ENOTSUP),
             Op::Update(_, flags) if flags as u32 > 2 => return Err(EINVAL),
-            Op::Update(value, _) => (value, 0),
             Op::Delete if self.kind != HASH => return Err(EINVAL),
-            Op::Delete => {
-                let i = self.index(data, key, false)?;
-                *self.bucket(data, i) = 0;
+            _ => (),
+        }
+        let (i, bucket) = if self.kind == HASH {
+            let width = 4 + self.key_size;
+            let table = std::slice::from_raw_parts_mut(data.add(self.stride), width * self.buckets);
+            let key = std::slice::from_raw_parts(key, self.key_size);
+            let i = self.index(table, key, write)?;
+            let b = &mut table[i * width..][..width];
+            if matches!(op, Op::Delete) {
+                b[0] = 0;
                 return Ok(data);
             }
+            (i, write.then_some((b, key)))
+        } else {
+            (key.cast::<u32>().read_unaligned() as usize, None)
         };
-        let imported = bpftime_mode() == 1;
-        let write = !value.is_null();
-        let i = self.index(data, key, write)?;
         if i < self.entries && matches!(op, Op::Update(_, 1)) {
             return Err(EEXIST);
         }
@@ -141,13 +141,18 @@ impl Map {
         let off = i * self.stride;
         if !self.device() {
             let p = data.add(off);
-            if write {
+            if let Op::Update(value, _) = op {
                 ptr::copy(value, p, self.stride);
             }
             fence(if write { Release } else { Acquire });
             return Ok(p);
         }
-        let host = if write { value.cast_mut() } else { data };
+        let imported = bpftime_mode() == 1;
+        let (host, limit) = match op {
+            Op::Update(value, _) => (value.cast_mut(), 0),
+            _ if option_env!("NV_GDRCOPY") == Some("1") => (data, bpftime_gpu_config(null_mut())),
+            _ => (data, 0),
+        };
         let total = self.stride * self.entries;
         let transfer = |v: &device::View| v.transfer(off, self.stride, host, write, total, limit);
         match self.view(imported, transfer) {
@@ -155,10 +160,9 @@ impl Map {
             None if !imported || self.kind == PER_THREAD => return Err(ENOMEM),
             _ => return Err(EINVAL),
         }
-        if write && self.kind == HASH {
-            let b = self.bucket(data, i);
-            ptr::copy(key, b.add(4), self.key_size);
-            *b = 1;
+        if let Some((b, key)) = bucket {
+            b[4..].copy_from_slice(key);
+            b[0] = 1;
         }
         Ok(data)
     }
@@ -248,13 +252,14 @@ pub unsafe extern "C" fn bpftime_gpu_map_create(
         });
         return 0;
     }
-    let mut threads = a.gpu_thread_count;
-    if kind != PER_THREAD_HOST {
-        bpftime_gpu_config(&mut threads);
-    }
     let threads = match kind {
         HOST | DEVICE | HASH => 1,
-        PER_THREAD | PER_THREAD_HOST | RING => threads.max(1) as usize,
+        PER_THREAD_HOST => a.gpu_thread_count.max(1) as usize,
+        PER_THREAD | RING => {
+            let mut n = a.gpu_thread_count;
+            bpftime_gpu_config(&mut n);
+            n.max(1) as usize
+        }
         _ => return ENOTSUP,
     };
     let Some(stride) = (if kind == RING {
@@ -340,8 +345,7 @@ unsafe fn drain(
     stride: usize,
     entries: usize,
     threads: usize,
-    ctx: *mut (),
-    emit: Emit,
+    mut emit: impl FnMut(*const u8, u64),
 ) {
     if entries == 0 {
         return;
@@ -365,7 +369,7 @@ unsafe fn drain(
             let page = h.add(HEADER + index * stride);
             let n = page.cast::<u64>().read_unaligned();
             if n <= (stride - 8) as u64 {
-                emit(page.add(8), n, ctx)
+                emit(page.add(8), n)
             }
         }
     }
@@ -396,7 +400,7 @@ unsafe fn access(id: i32, key: *const u8, op: Op) -> Result<*mut u8, i32> {
             return Err(EINVAL);
         }
         if (*p).kind == KERNEL {
-            return Array::access(p.cast(), key, op);
+            return Array::access(p.cast(), key.cast::<u32>().read_unaligned(), op);
         }
         let map = p.cast::<Map>();
         (*map).access(map.add(1).cast(), key, op)
@@ -479,16 +483,20 @@ pub unsafe extern "C" fn bpftime_gpu_map_next_key(
         let map = p.cast::<Map>();
         if kind == HASH {
             let m = &*map;
-            let data = map.add(1).cast();
-            let first = m.index(data, key, false).map_or(0, |i| i + 1);
-            for i in first..m.buckets {
-                let b = m.bucket(data, i);
-                if *b != 0 {
-                    ptr::copy(b.add(4), out, m.key_size);
-                    return Ok(());
-                }
-            }
-            return Err(ENOENT);
+            let width = 4 + m.key_size;
+            let data = map.add(1).cast::<u8>();
+            let table = std::slice::from_raw_parts(data.add(m.stride), width * m.buckets);
+            let first = (!key.is_null())
+                .then(|| std::slice::from_raw_parts(key, m.key_size))
+                .and_then(|k| m.index(table, k, false).ok())
+                .map_or(0, |i| i + 1);
+            let next = table
+                .chunks_exact(width)
+                .skip(first)
+                .find(|b| b[0] != 0)
+                .ok_or(ENOENT)?;
+            ptr::copy(next[4..].as_ptr(), out, m.key_size);
+            return Ok(());
         }
         let count = if kind == KERNEL {
             (*p.cast::<Array>()).count as usize
@@ -521,7 +529,9 @@ pub unsafe extern "C" fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit
     let p = p.cast::<Map>();
     let m = &*p;
     let data = p.add(1).cast();
-    drain(data, m.stride, m.entries, m.threads, ctx.cast(), emit);
+    drain(data, m.stride, m.entries, m.threads, |p, n| {
+        emit(p, n, ctx.cast())
+    });
     0
 }
 
@@ -557,45 +567,27 @@ pub unsafe fn descriptors() -> Vec<Info> {
 }
 #[test]
 fn ring_wrap_and_dirty_thread() {
-    unsafe extern "C" fn emit(p: *const u8, n: u64, ctx: *mut ()) {
-        if n == 8 {
-            *ctx.cast::<u64>() += p.cast::<u64>().read_unaligned();
-        }
-    }
     let mut ring = [2u64, 3, 0, 8, 42, 8, 0, 0, 1, 1, 8, 27, 8, 0];
     let mut sum = 0u64;
     unsafe {
-        drain(
-            ring.as_mut_ptr().cast(),
-            16,
-            2,
-            2,
-            (&raw mut sum).cast(),
-            emit,
-        )
+        drain(ring.as_mut_ptr().cast(), 16, 2, 2, |p, n| {
+            assert_eq!(n, 8);
+            sum += p.cast::<u64>().read_unaligned();
+        })
     }
     assert_eq!((sum, ring[0], ring[7]), (42, 3, 0));
 }
 
 #[test]
 fn ring_drains_every_thread_with_one_four_byte_value() {
-    unsafe extern "C" fn emit(p: *const u8, n: u64, ctx: *mut ()) {
-        if n == 4 {
-            (*ctx.cast::<Vec<u32>>()).push(p.cast::<u32>().read_unaligned());
-        }
-    }
     // Each 24-byte header and 12-byte record occupies 40 bytes with padding.
     let mut ring = [[0u64, 1, 0, 4, 11], [0, 1, 0, 4, 22], [0, 1, 0, 4, 33]];
-    let mut values = Vec::<u32>::new();
+    let mut values = Vec::new();
     unsafe {
-        drain(
-            ring.as_mut_ptr().cast(),
-            12,
-            1,
-            ring.len(),
-            (&raw mut values).cast(),
-            emit,
-        )
+        drain(ring.as_mut_ptr().cast(), 12, 1, ring.len(), |p, n| {
+            assert_eq!(n, 4);
+            values.push(p.cast::<u32>().read_unaligned());
+        })
     }
     assert_eq!(values, [11, 22, 33]);
     assert_eq!(ring.map(|thread| thread[0]), [1, 1, 1]);
