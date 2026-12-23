@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use crate::ffi::{Ptr, Ufunc};
+use crate::Ptr;
+// By-value ebpf_ufunc_func_info with integer type tags.
+record! { Ufunc {
+    name: [u8; 64], func: Ptr, ret: u32,
+    args: [u32; 6], count: i32, id: i32, attached: bool,
+} }
 use core::ffi::{c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::*};

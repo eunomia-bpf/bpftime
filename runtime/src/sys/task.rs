@@ -81,7 +81,7 @@ impl Process {
 record!(PerfSample {
     pid: i32, tid: i32, fsbase: u64, stack_rsp: usize, stack_data: *const u8, stack_len: usize, comm: *const c_char, ktime_ns: u64,
     has_cookie: bool, attach_cookie: u64, func_ip: u64,
-});
+}, Default);
 record!(StackBounds {
     lo: usize,
     hi: usize
@@ -204,7 +204,7 @@ pub fn current() -> u64 {
     // The active callback owns both the task bytes and the optional sample.
     unsafe {
         // External CO-RE offsets may extend beyond the compact task.
-        return_if!((*crate::bpftime_config()).external_btf, 0);
+        return_if!((*crate::config_ptr()).external_btf, 0);
         let t = tls();
         return_if!(t.is_null(), 0);
         let p = &raw mut (*t).task;

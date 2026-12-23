@@ -139,7 +139,7 @@ fixture!(in_shm, exit_between_claim_and_busy_header, || unsafe {
 });
 fixture!(in_shm, nested_reservations_and_real_exhaustion, || unsafe {
     create(FD, attr(RINGBUF, 0, 0, 4096));
-    assert!(bpftime_map_lock(FD, 0).is_null());
+    assert!(with_map_lock(FD, 0, |_| ()).is_none());
     kill_on_fault(|| {
         let page = get_page() as usize;
         let data = ring_view(FD).head.cast::<u8>().add(page);

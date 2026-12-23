@@ -1,47 +1,36 @@
 // SPDX-License-Identifier: MIT
-use super::*;
-use core::sync::atomic::AtomicI32;
+use super::storage;
+use crate::{
+    apply_config, bootstrap, bpftime_map_storage, c_void, env, local_pid,
+    map::perf,
+    name_bytes,
+    prog::instruction_bytes,
+    shm::{
+        self, handler_manager,
+        lock::{self, ShmLock},
+        pid_set,
+        ring::{Ring, Wrap},
+        segment, session,
+    },
+    sys::{self, load64, store64, EINVAL},
+    BootstrapConfig, LogRecord, LogRing, MapAttr, Name, Ptr, RuntimeConfig, INVALID, MISSING,
+    RINGBUF,
+};
+#[cfg(target_os = "linux")]
+use crate::{lifecycle_lock, lifecycle_unlock};
+use core::{
+    ffi::{c_char, CStr},
+    ptr::{copy_nonoverlapping, null_mut},
+    sync::atomic::{Ordering::*, *},
+};
 use handler_manager as hm;
 use segment::{base, header, slot, table, with_mapped};
 use sys::{EBUSY, ENOMEM, ENOSPC};
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct MapAttr {
-    pub ty: i32,
-    pub key_size: u32,
-    pub value_size: u32,
-    pub max_ents: u32,
-    pub flags: u64,
-    pub ifindex: u32,
-    pub btf_vmlinux_value_type_id: u32,
-    pub btf_id: u32,
-    pub btf_key_type_id: u32,
-    pub btf_value_type_id: u32,
-    pub map_extra: u64,
-    pub kernel_bpf_map_id: u32,
-    pub gpu_thread_count: u64,
-}
-record!(
-    Handler {
-        kind: i32,
-        ty: i32,
-        id: i32,
-        owner: i32,
-        value: u64,
-        aux: usize,
-        offset: usize,
-        len: usize,
-        spill: i32,
-        enabled: bool,
-        custom: bool,
-        has_cookie: bool,
-        name: [c_char; 72],
-        aot_len: u64,
-        attr: MapAttr,
-    },
-    Clone,
-    Copy
-);
+record! { Handler {
+    kind: i32, ty: i32, id: i32, owner: i32, value: u64, aux: usize, offset: usize, len: usize,
+    spill: i32, enabled: bool, custom: bool, has_cookie: bool, name: [c_char; 72],
+    aot_len: u64, attr: MapAttr,
+}, Clone, Copy }
 impl Handler {
     #[forbid(unsafe_code)]
     pub fn data(&self) -> *mut u8 {
@@ -85,27 +74,17 @@ pub(crate) fn shm_name() -> Name {
     let offset = core::mem::offset_of!(BootstrapConfig, global_shm_name);
     agent_config().wrapping_byte_add(offset).cast()
 }
-export!(unsafe fn bpftime_config() -> *mut RuntimeConfig => header().map_or(&raw mut LOCAL, |h| (&raw const h.config).cast_mut()));
-// Keep the runtime configuration layout private to the runtime.
-export!(unsafe fn bpftime_gpu_config(threads: *mut u64) -> u64 => {
-    let c = &*bpftime_config();
-    if c.has_map_gpu_thread_count && !threads.is_null() {
-        *threads = c.map_gpu_thread_count;
-    }
-    match (c.enable_gpu_gdrcopy, c.gpu_gdrcopy_max_per_key_bytes) {
-        (false, _) => 0,
-        (true, 0) => u64::MAX,
-        (true, limit) => limit,
-    }
-});
+pub fn config_ptr() -> *mut RuntimeConfig {
+    with_mapped(&raw mut LOCAL, |h| (&raw const h.config).cast_mut())
+}
 pub(crate) unsafe fn defaults() {
     let boot = &raw mut BOOT;
     bootstrap(&mut *boot);
-    LOCAL = crate::config::defaults(b"ubpf", b"");
-    let local = &raw mut LOCAL;
-    apply_config(&mut *local);
+    let mut config = crate::config::defaults(b"ubpf", b"");
+    apply_config(&mut config);
+    LOCAL = config;
 }
-pub(super) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
+pub(crate) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     return_if!(!detach_global_shm(), Err(-EBUSY as i32));
     defaults();
     MODE.store(mode, Release);
@@ -119,7 +98,9 @@ pub(super) unsafe fn initialize_global_shm(mode: i32) -> Result<(), i32> {
     }
     result
 }
-export!(fn bpftime_mode() -> i32 => MODE.load(Acquire));
+pub fn bpftime_mode() -> i32 {
+    MODE.load(Acquire)
+}
 #[forbid(unsafe_code)]
 pub fn bpftime_generation() -> u64 {
     GENERATION.load(Acquire)
@@ -210,10 +191,6 @@ pub unsafe fn leave_shm(pid: i32, server: bool) {
         lifecycle_unlock(fd);
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_shm_open() -> Name {
-    open_shm().unwrap_or(core::ptr::null())
-}
 pub unsafe fn open_shm() -> Result<Name, i32> {
     initialize_global_shm(1)?;
     header()
@@ -239,7 +216,7 @@ pub fn bpftime_next_live(start: i32) -> i32 {
 // Reload the table after callbacks that can release descriptors.
 #[forbid(unsafe_code)]
 #[inline]
-pub(super) fn live_fds() -> impl Iterator<Item = i32> {
+pub(crate) fn live_fds() -> impl Iterator<Item = i32> {
     let mut start = 0;
     core::iter::from_fn(move || {
         let fd = bpftime_next_live(start);
@@ -257,10 +234,11 @@ pub(crate) unsafe fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
     let p = with_mapped(None, |h| (hm::live(h.table(), fd) != 0).then(|| h.slot(fd)))?;
     p.as_ref().filter(|h| kind == 0 || h.kind == kind)
 }
-export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => unsafe {
-    get(fd, kind).map_or(core::ptr::null(), core::ptr::from_ref)});
-export!(unsafe fn bpftime_handler_name(fd: i32) -> Name => get(fd, 0).map_or(null_mut(), |h| h.label()));
-export!(unsafe fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => get(fd, kind).map_or(null_mut(), Handler::data));
+// Only copied fields escape this lookup. Never borrow a slot across a callback.
+#[inline]
+pub fn handler_fields<T>(fd: i32, kind: i32, read: impl FnOnce(&Handler) -> T) -> Option<T> {
+    unsafe { get(fd, kind) }.map(read)
+}
 pub unsafe fn bpftime_epoll_hook(f: Option<extern "C" fn(i32) -> i32>) {
     EPOLL = f
 }
@@ -309,8 +287,7 @@ unsafe fn store_object(h: &mut Handler, src: *const u8, len: usize) -> Option<*m
     h.aot_len = len as u64;
     Some(p)
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_aot(fd: i32, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe fn aot(fd: i32, src: *const u8, len: usize) -> *mut u8 {
     let h = some_or_return!(get(fd, 3), null_mut());
     let old = object(h).map_or(null_mut(), |o| o.0);
     return_if!(src.is_null(), old);
@@ -320,8 +297,7 @@ pub unsafe extern "C" fn bpftime_aot(fd: i32, src: *const u8, len: usize) -> *mu
     }
     p
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_unpublish(fd: i32) {
+pub unsafe fn bpftime_unpublish(fd: i32) {
     if hm::claim_live(table(), fd) {
         clear(fd, false);
         hm::clear(table(), fd)
@@ -362,7 +338,7 @@ unsafe fn clear(fd: i32, cascade: bool) {
     dispose(h);
     return_if!(!cascade);
     if h.kind == 2 && get(h.id, 4).is_some() {
-        bpftime_close(h.id)
+        close_handler(h.id)
     }
     return_if!(!matches!(h.kind, 3 | 4));
     for i in live_fds() {
@@ -381,8 +357,7 @@ unsafe fn clear(fd: i32, cascade: bool) {
         }
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_close(fd: i32) {
+pub unsafe fn close_handler(fd: i32) {
     if hm::claim_live(table(), fd) {
         clear(fd, true);
         hm::clear(table(), fd);
@@ -398,11 +373,8 @@ unsafe fn prepare(fd: i32, a: &Init) -> Result<Handler, i32> {
         _ => &[],
     };
     return_if!(name.len() >= h.name.len(), Err(-sys::ENAMETOOLONG));
-    #[forbid(unsafe_code)]
-    if !name.is_empty() {
-        let mut bytes = [0u8; _];
-        bytes[..name.len()].copy_from_slice(name);
-        h.name = bytes.map(|byte| byte as c_char);
+    for (out, &byte) in h.name.iter_mut().zip(name) {
+        *out = byte as c_char;
     }
     match *a {
         Init::Map(_, attr) => {
@@ -468,7 +440,7 @@ pub unsafe fn bpftime_map_dup3(
         rc
     })
 }
-pub(super) unsafe fn install(fd: i32, a: &Init, explicit: bool) -> i32 {
+unsafe fn install(fd: i32, a: &Init, explicit: bool) -> i32 {
     let t = table();
     return_if!(fd as usize >= t.len(), -ENOSPC as i32);
     let eager = matches!(a, Init::Program(..));
@@ -500,20 +472,12 @@ pub(super) unsafe fn install(fd: i32, a: &Init, explicit: bool) -> i32 {
     }
     fd
 }
-record!(PerfData {
-    cpu: i32,
-    config: i64,
-    sample_type: i32,
-    sample_period_or_freq: u64,
-    is_freq: bool,
-    target_pid: i32,
-    pagesize: usize,
-    mapping: PerfMapping,
-    ready: bool,
-    lost_records: u64,
-    write_lock: ShmLock,
-});
-pub(super) unsafe fn perf_ready(p: *mut PerfData) -> bool {
+record! { PerfData {
+    cpu: i32, config: i64, sample_type: i32, sample_period_or_freq: u64,
+    is_freq: bool, target_pid: i32, pagesize: usize, mapping: PerfMapping,
+    ready: bool, lost_records: u64, write_lock: ShmLock,
+} }
+pub(crate) unsafe fn perf_ready(p: *mut PerfData) -> bool {
     AtomicBool::from_ptr(&raw mut (*p).ready).load(Acquire)
 }
 fn init_perf(h: &mut Handler, page: usize) -> Result<(), i32> {
@@ -534,10 +498,9 @@ fn init_perf(h: &mut Handler, page: usize) -> Result<(), i32> {
     Ok(())
 }
 pub fn bpftime_perf_data(fd: i32) -> *mut PerfData {
-    // SAFETY: only return the raw address of a live event's payload.
-    let h = some_or_return!(unsafe { get(fd, 4) }, null_mut());
-    return_if!(!h.software_perf(), null_mut());
-    h.data().cast()
+    handler_fields(fd, 4, |h| h.software_perf().then(|| h.data().cast()))
+        .flatten()
+        .unwrap_or(null_mut())
 }
 pub unsafe fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: bool) -> i32 {
     let p = bpftime_perf_data(fd);
@@ -593,4 +556,228 @@ pub unsafe fn bpftime_perf_event_output(fd: i32, buf: *const u8, n: usize) -> i3
         capacity: cap,
     }
     .output(lost, buf, n)
+}
+pub(crate) unsafe fn perf_set_enabled(enabled: *mut bool, value: bool) -> i32 {
+    let flag = some_or_return!(enabled.cast::<AtomicBool>().as_ref(), INVALID);
+    flag.store(value, Release);
+    0
+}
+record! { PerfMapping { offset: usize, len: usize } }
+// The producer owns the write lock while appending either record type.
+pub(crate) struct PerfRing {
+    pub(crate) head: *mut u64,
+    pub(crate) tail: *const u64,
+    pub(crate) base: *mut u8,
+    pub(crate) capacity: usize,
+}
+impl PerfRing {
+    pub(crate) unsafe fn append<T>(
+        &self,
+        make: impl FnOnce(u16) -> T,
+        buf: *const u8,
+        size: usize,
+    ) -> i32 {
+        let (base, head, tail) = (self.base, self.head, self.tail);
+        let ring = some_or_return!(Ring::new(base, tail, head, self.capacity), INVALID);
+        return_if!(size > 0 && buf.is_null(), INVALID);
+        let len = some_or_return!(shm::perf::record_size::<T>(size), -sys::E2BIG as i32);
+        let pos = load64(head);
+        let slot = status!(ring.reserve(pos, load64(tail), len.into(), Wrap::Split));
+        let header = make(len);
+        let bytes = (&raw const header).cast();
+        ring.write(base, pos, bytes, size_of::<T>());
+        if size > 0 {
+            ring.write(base, pos + size_of::<T>() as u64, buf, size);
+        }
+        store64(head, slot.end);
+        0
+    }
+    pub(crate) unsafe fn output(&self, lost: &AtomicU64, buf: *const u8, n: usize) -> i32 {
+        perf::flush_lost(lost, |v| {
+            self.append(|len| perf::lost(len, v), core::ptr::null(), 0)
+        });
+        perf::sample_result(lost, self.append(perf::sample, buf, n))
+    }
+}
+// The caller supplies capacity initialized, lock-free atomic int32 slots.
+pub fn update_pid(slots: &[core::sync::atomic::AtomicI32], pid: i32, insert: bool) -> bool {
+    return_if!(pid <= 0, false);
+    return_if!(insert, pid_set::add(slots, pid));
+    pid_set::remove(slots, pid)
+}
+pub(crate) static LOG_RING: AtomicPtr<LogRing> = AtomicPtr::new(null_mut());
+// Pair unbind and the reader check with drain entry in a single total order.
+static DRAINS: AtomicU64 = AtomicU64::new(0);
+pub(crate) unsafe fn bind_log_ring(ring: *mut LogRing) -> bool {
+    LOG_RING.store(ring, Ordering::SeqCst);
+    DRAINS.load(Ordering::SeqCst) == 0
+}
+pub fn log_level(console: bool) -> i32 {
+    for key in [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"] {
+        if let Some(level) = env(key, |v| {
+            v.filter(|s| !s.is_empty())
+                .map(|s| crate::logger::level(s, console))
+        }) {
+            return level;
+        }
+    }
+    crate::logger::level(b"", console)
+}
+pub unsafe fn log_emit(level: i32, data: &[u8]) {
+    if let Some(ring) = LOG_RING.load(Ordering::Acquire).as_ref() {
+        ring.push(level, data);
+    }
+}
+pub fn drain_logs(out: &mut [LogRecord]) -> usize {
+    return_if!(out.is_empty(), 0);
+    DRAINS.fetch_add(1, Ordering::SeqCst);
+    // Unbinding clears the pointer and checks DRAINS before unmapping.
+    let ring = unsafe { LOG_RING.load(Ordering::SeqCst).as_ref() };
+    let n = ring.map_or(0, |ring| ring.drain(out));
+    DRAINS.fetch_sub(1, Ordering::SeqCst);
+    n
+}
+pub(crate) unsafe fn detach_global_shm() -> bool {
+    // Keep the mapping alive until an in-flight drain has finished copying.
+    return_if!(!bind_log_ring(null_mut()), false);
+    if session::INITIALIZED.swap(false, AcqRel) {
+        storage::gpu_before_unmap();
+        segment::close_session();
+    }
+    true
+}
+type Reserve = fn(i32) -> i32;
+type ReleaseFd = fn(i32);
+
+// Only the payload of the selected handler is valid during installation.
+pub(crate) enum Init {
+    Map(Name, MapAttr),
+    Alias(i32),
+    Link(i32, i32, i32, Option<u64>),
+    Program(Name, i32, *const u8, usize, *const u8, usize),
+    Event(Name, i32, i32, u64, usize, bool, i32),
+}
+impl Init {
+    pub(crate) unsafe fn install(self, fd: i32) -> i32 {
+        return_if!(segment::header().is_none(), MISSING);
+        let slot = if fd < 0 { bpftime_reserve_fd() } else { fd };
+        return_if!(slot < 0, slot);
+        let rc = install(slot, &self, fd >= 0);
+        if rc < 0 && fd < 0 {
+            bpftime_release_fd(slot);
+        }
+        rc
+    }
+}
+pub unsafe extern "C" fn bpftime_publish_prog(
+    fd: i32,
+    code: *const u8,
+    n: usize,
+    name: Name,
+    ty: i32,
+    object: *const u8,
+    object_len: usize,
+) -> i32 {
+    return_if!(n == 0 || instruction_bytes(code, n).is_none(), INVALID);
+    return_if!(name_bytes(name).len() >= 40, -sys::ENAMETOOLONG);
+    Init::Program(name, ty, code, n, object, object_len).install(fd)
+}
+pub unsafe fn maps_dup(old: i32, new: i32) -> i32 {
+    return_if!(old == new && new >= 0, INVALID);
+    return_if!(!is_map(old), -sys::EBADF);
+    Init::Alias(old).install(new)
+}
+pub unsafe fn attach_link(fd: i32, perf: i32, prog: i32, cookie: Option<u64>, owner: i32) -> i32 {
+    return_if!(!is_program(prog) || !is_perf_event(perf), MISSING);
+    Init::Link(prog, perf, owner, cookie).install(fd)
+}
+pub unsafe fn custom_event(fd: i32, ty: i32, name: &CStr) -> i32 {
+    event(fd, ty, name.as_ptr(), None)
+}
+pub(crate) unsafe fn event(fd: i32, ty: i32, name: Name, probe: Option<(i32, u64, usize)>) -> i32 {
+    let custom = probe.is_none();
+    let (id, value, aux) = probe.unwrap_or_default();
+    // Only module probes use signed file offsets. Zero denotes the module base.
+    let module = !custom && ty >= 6 && !matches!(ty, 8 | 9);
+    return_if!(module && i64::try_from(value).is_err(), INVALID);
+    let mut slot = -1;
+    if name_bytes(name).len() >= 72 {
+        slot = spill(name, -1);
+        return_if!(slot < 0, slot);
+    }
+    let rc = Init::Event(name, ty, id, value, aux, custom, slot).install(fd);
+    shm::perf::finish(slot, rc, |idx| {
+        spill(null_mut(), idx);
+    })
+}
+pub unsafe fn probe_event(fd: i32, pid: i32, name: Name, value: u64, ty: i32, aux: usize) -> i32 {
+    let rc = event(fd, ty, name, Some((pid, value, aux)));
+    return_if!(rc < 0 || !matches!(ty, 6 | 7), rc);
+    if let Some(ring) = LOG_RING.load(Acquire).as_ref() {
+        let fmt = c"Created uprobe/uretprobe perf event handler, module name %s, offset %llx";
+        log_named(ring, 2, fmt, name_bytes(name), value);
+    }
+    rc
+}
+pub fn has_handler(fd: i32, kind: i32) -> bool {
+    handler_fields(fd, kind, |_| ()).is_some()
+}
+pub fn enabled_event_target(fd: i32) -> Option<i32> {
+    handler_fields(fd, 4, |h| {
+        // Pair with the release store in perf_set_enabled.
+        let flag = unsafe { AtomicBool::from_ptr((&raw const h.enabled).cast_mut()) };
+        flag.load(Acquire).then_some(h.id)
+    })?
+}
+pub fn is_map(fd: i32) -> bool {
+    has_handler(fd, 1)
+}
+pub fn is_program(fd: i32) -> bool {
+    has_handler(fd, 3)
+}
+pub fn is_perf_event(fd: i32) -> bool {
+    has_handler(fd, 4)
+}
+pub fn map_type(fd: i32) -> i32 {
+    handler_fields(fd, 1, |h| h.ty).unwrap_or(-1)
+}
+pub unsafe fn set_event_enabled(fd: i32, value: bool) -> i32 {
+    let h = some_or_return!(get(fd, 4), MISSING);
+    perf_set_enabled((&raw const h.enabled).cast_mut(), value)
+}
+pub fn bpftime_shm_lock_try_acquire(m: &ShmLock) -> bool {
+    m.take().map(core::mem::forget).is_some()
+}
+pub fn bpftime_shm_lock_trylock_skips() -> u64 {
+    lock::SHM_TRYLOCK_SKIPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+pub fn bpftime_capacity() -> usize {
+    with_mapped(0, |h| h.count)
+}
+pub fn in_shm(p: *const c_void) -> bool {
+    p.cast::<u8>() != segment::base() && segment::bounds(p as u64, 1)
+}
+pub(crate) fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: &[u8], value: u64) {
+    let mut buf = [0; crate::logger::MAX];
+    let mut n = 0;
+    let result = crate::prog::helpers::render(
+        fmt.to_bytes_with_nul().iter().copied(),
+        [0, value].into_iter(),
+        false,
+        |_, scratch| {
+            for (dst, src) in scratch.iter_mut().zip(name) {
+                *dst = *src;
+            }
+            name.len().min(scratch.len())
+        },
+        |byte, count| {
+            for dst in buf.iter_mut().skip(n).take(count) {
+                *dst = byte;
+                n += 1;
+            }
+        },
+    );
+    if let (Ok(()), Some(msg)) = (result, buf.get(..n)) {
+        ring.push(level, msg);
+    }
 }

@@ -162,7 +162,7 @@ fn foreground_and_collector_depth() {
         put(pa, 0, chain);
         let sample = PerfSample {
             pid: std::process::id() as i32,
-            ..unsafe { zeroed() }
+            ..Default::default()
         };
         for (limit, ptr) in [(32, null()), (128, &sample as *const _)] {
             for (hops, expected) in [(limit, limit), (limit + 1, u64::MAX)] {

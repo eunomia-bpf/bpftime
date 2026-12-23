@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
+pub(crate) mod adapters;
+pub(crate) mod tail;
+pub(crate) mod vm;
 use crate::sys::platform::tls;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-impl crate::ProgState {
+#[forbid(unsafe_code)]
+impl vm::ProgState {
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready = false;
         self.aot = aot;
@@ -19,6 +22,7 @@ impl crate::ProgState {
 }
 
 // Only the outermost invocation may offload or release the shared vCPU.
+#[forbid(unsafe_code)]
 pub fn execute(
     context: (u64, usize, *const core::ffi::c_void),
     flags: u8,

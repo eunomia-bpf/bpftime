@@ -19,6 +19,7 @@ mod shm_json;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub use bpftime_runtime::bpftime_unpublish;
 use bpftime_runtime::*;
 use shm_json::Definition::*;
 use std::ffi::{c_char, CStr, OsStr};
@@ -35,9 +36,7 @@ extern "C" {
 
 // Copy the descriptor and any bytecode while the registry is quiescent.
 fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Handler, Vec<u64>)> {
-    let h = unsafe { bpftime_handler(fd, kind).as_ref() }
-        .copied()
-        .ok_or_else(missing)?;
+    let h = handler_fields(fd, kind, |h| *h).ok_or_else(missing)?;
     if h.kind != 3 {
         return Ok((h, Vec::new()));
     }
@@ -187,13 +186,13 @@ mod executable {
                 "AOT" => {
                     let aot = bpftime_aot(fd, null(), 0);
                     if aot.is_null() {
-                        bpftime_rs_prog_unload(&mut p, true);
+                        rs_prog_unload(&mut p, true);
                         return Err("AOT instructions not found".into());
                     }
                     bpftime_rs_prog_aot(&mut p, aot, h.aot_len as usize)
                 }
-                "JIT" => bpftime_rs_load(&mut p, false, vm),
-                _ => bpftime_rs_load(&mut p, false, null()),
+                "JIT" => rs_load(&mut p, false, vm),
+                _ => rs_load(&mut p, false, null()),
             };
             let mut value = 0;
             let buf = data.as_mut_ptr().cast();
@@ -203,10 +202,10 @@ mod executable {
                 if status < 0 {
                     break;
                 }
-                status = bpftime_rs_exec(&p, buf, data.len(), &mut value, false, null());
+                status = rs_exec(&p, buf, data.len(), &mut value, false, null());
             }
             let nanos = start.elapsed().as_nanos() / repeat as u128;
-            bpftime_rs_prog_unload(&mut p, true);
+            rs_prog_unload(&mut p, true);
             (rc, status, nanos, value)
         };
         ensure!(rc >= 0, "Failed to load eBPF program in {mode} mode");

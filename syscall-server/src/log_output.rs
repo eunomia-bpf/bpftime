@@ -11,11 +11,6 @@ const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
 use bpftime_runtime::LogRecord as Record;
-const EMPTY: Record = Record {
-    level: 0,
-    len: 0,
-    data: [0; 1008],
-};
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -41,7 +36,7 @@ static mut OUTPUT: Output = Output {
     standalone: false,
     minimum: 0,
     staged: 0,
-    batch: [EMPTY; 64],
+    batch: [Record::EMPTY; 64],
 };
 fn with_output(f: impl FnOnce(&mut Output)) {
     if !BUSY.swap(true, Acquire) {
@@ -218,7 +213,7 @@ pub fn message(level: i32, bytes: &[u8]) {
         return;
     }
     with_output(|out| {
-        let data = &bytes[..bytes.len().min(EMPTY.data.len())];
+        let data = &bytes[..bytes.len().min(Record::EMPTY.data.len())];
         if out.standalone {
             out.emit(2, level, data);
         } else if let Some(r) = out.batch.get_mut(out.staged) {
@@ -242,7 +237,7 @@ pub(super) fn drain(final_batch: bool) {
                 break;
             };
             let limit = left.min(dst.len());
-            let n = unsafe { drain_logs(&mut dst[..limit]) };
+            let n = drain_logs(&mut dst[..limit]);
             if staged + n == 0 {
                 break;
             }

@@ -1,8 +1,8 @@
 //! Bloom filter operations over caller-owned atomic bits.
 #![forbid(unsafe_code)]
 use crate::{
-    ffi::BloomFilter,
     sys::{EINVAL, ENOENT},
+    BloomFilter,
 };
 use core::sync::atomic::{AtomicU8, Ordering::*};
 // Two hash blocks keep successive reads on the same eight-byte alignment.

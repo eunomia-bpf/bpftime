@@ -118,8 +118,20 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let is_ret = ret(utils::KRET.read());
         let name = name.to_bytes();
         #[cfg(feature = "rocm")]
-        if name.starts_with(b"rocm__") {
-            return fd::with_fd(|fd| bpftime_rocm_attach_create(fd, a.name.add(6), is_ret));
+        if let Some(symbol) = name.strip_prefix(b"rocm__") {
+            let prefix: &[u8] = if is_ret {
+                b"rocm:exit:"
+            } else {
+                b"rocm:entry:"
+            };
+            let mut buf = [0u8; 2048];
+            if symbol.len() >= buf.len() - prefix.len() {
+                return -36;
+            }
+            for (out, b) in buf.iter_mut().zip(prefix.iter().chain(symbol)) {
+                *out = *b;
+            }
+            return fd::with_fd(|fd| custom_event(fd, 1018, CStr::from_ptr(buf.as_ptr().cast())));
         }
         let offset = a.offset;
         let (fd, probe) = if kernel() {

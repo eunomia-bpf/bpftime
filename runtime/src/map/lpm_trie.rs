@@ -81,7 +81,7 @@ const _: () = assert!(NODE_HDR_SIZE == 16);
 #[forbid(unsafe_code)]
 impl Header {
     /// Checked geometry and total size; malformed parameters return `None`.
-    pub(crate) fn layout(plan: &crate::ffi::MapPlan) -> Option<(Self, usize)> {
+    pub(crate) fn layout(plan: &crate::MapPlan) -> Option<(Self, usize)> {
         let (key_size, value_size, max_entries) = (plan.key, plan.size, plan.entries);
         // Mirrors map_init and the public LPM creation limits.
         return_if!(!(5..=4 + MAX_DATA as u32).contains(&key_size), None);
@@ -255,7 +255,7 @@ impl View<'_, Header> {
     }
 }
 impl View<'_, Header> {
-    pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: *mut i32) -> Data {
+    pub(crate) unsafe fn lookup(&self, key: Key, key_prefix: u32, err_out: &mut i32) -> Data {
         let mut buf;
         let mut ipv4 = [0; 4];
         let key = if self.data_size == 4 {

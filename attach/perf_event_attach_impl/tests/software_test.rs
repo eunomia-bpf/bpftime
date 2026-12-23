@@ -286,7 +286,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         stack_rsp: 0x7fff00001000,
         stack_data: (&raw const stack).cast(),
         stack_len: 8,
-        ..unsafe { zeroed() }
+        ..Default::default()
     };
     unsafe {
         (*helper_tls()).sample = &sample;

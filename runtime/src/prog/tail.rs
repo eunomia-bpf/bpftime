@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 #[cfg(target_os = "linux")]
-use super::ring_stack;
-use super::{
-    async_flags, attached_program, bpftime_async_ring, bpftime_map_lookup_elem_with_origin,
-    bpftime_rs_exec, callback, clock, comm, create_program, destroy_program, fd_ticket, is_program,
-    kernel_run, local_identity, map_type, ring_slot, trigger, Execution, LeaseFrame, ProgState,
-    Ptr, PROG_ARRAY,
+use crate::ring_stack;
+use crate::{
+    async_flags, attached_program, bpftime_async_ring, callback, clock, comm, create_program,
+    destroy_program, fd_ticket, is_program, kernel_run, local_identity, lookup, map_type,
+    ring_slot, rs_exec, trigger, Execution, LeaseFrame, ProgState, Ptr, PROG_ARRAY,
 };
 use crate::{
     prog::helpers::algorithms,
@@ -55,7 +54,7 @@ unsafe fn target(
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     return_if!(map_type(map) != PROG_ARRAY, -1);
-    let entry = bpftime_map_lookup_elem_with_origin(map, (&raw const index).cast(), true);
+    let entry = lookup(map, (&raw const index).cast(), true);
     return_if!(entry.is_null(), -1);
     let fd = entry.cast::<i32>().read_unaligned();
     let user = is_program(fd);
@@ -84,10 +83,10 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
         let (p, owned, _lease) = target(fd, (*t).cache, &mut frame);
         return_if!(p.is_null(), -1);
         (*t).depth = depth + 1;
-        let rc = if offload(p, next, len, Some(index), async_flags(p)) {
+        let rc = if offload(p, next, len, Some(index), async_flags(&*p)) {
             0
         } else {
-            bpftime_rs_exec(p, next, len, &mut ret, false, link)
+            rs_exec(&*p, next, len, &mut ret, false, link)
         };
         (*t).depth = depth;
         if owned {

@@ -55,7 +55,7 @@ fixture!(isolated, task_probes_read_the_calling_thread, || unsafe {
     };
     const WORKERS: usize = 4096;
     let ready = std::sync::Barrier::new(WORKERS);
-    crate::ffi::tests::parallel(WORKERS as u32, |i| {
+    crate::tests::parallel(WORKERS as u32, |i| {
         let slot = sys::task::scratch();
         if !slot.is_null() {
             slot.write(i as i32);
@@ -401,7 +401,7 @@ mod window {
     });
 
     fixture!(checked, independent_threads, || {
-        crate::ffi::tests::parallel(8, |t| unsafe {
+        crate::tests::parallel(8, |t| unsafe {
             let src: [u64; 64] = core::array::from_fn(|i| t as u64 * 1000 + i as u64);
             let mut dst = [0u64; 2];
             for _ in 0..2000 {

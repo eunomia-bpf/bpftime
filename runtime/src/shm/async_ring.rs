@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{lock, AsyncFrame, AsyncRule, ShmLock};
+use super::lock::{self, ShmLock};
+use core::ffi::c_char;
+record! { AsyncRule { is_index: bool, prog_index: i32, nth: u8, pattern: [c_char; 32] } }
+record! { AsyncFrame {
+    ready: AtomicU8, executing: AtomicU8, tail_call_depth: u8, has_cookie: u8,
+    target_prog_fd: i32, target_ticket: u64, pid: i32, tid: i32,
+    ctx_len: u32, stack_len: u32, comm: [c_char; 16], fsbase: u64, stack_rsp: usize,
+    ktime_ns: u64, attach_cookie: u64, func_ip: u64, ctx_buf: [u8; 320],
+} }
 use crate::shm::segment::{with_mapped, Header};
 #[cfg(test)]
 pub(crate) use crate::sys::shm::release_vcpu;
 use crate::sys::shm::with_ring;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
-record!(AsyncSlot {
-    lock: ShmLock,
-    frame: AsyncFrame
-});
-record!(AsyncRing {
-    real_ncpu: u32,
-    capacity: u32,
-    mask: u32,
-    max_stack_bytes: u32,
-    rule_count: u32,
-    rules: [AsyncRule; 16],
-    prog_array_gen: AtomicU64,
-    prod_seed: AtomicU32,
-    enqueued: AtomicU64,
-    consumed: AtomicU64,
-    sync_fallbacks: AtomicU64,
-    dead_skipped: AtomicU64,
-});
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+record! { AsyncSlot { lock: ShmLock, frame: AsyncFrame } }
+record! { AsyncRing {
+    real_ncpu: u32, capacity: u32, mask: u32, max_stack_bytes: u32,
+    rule_count: u32, rules: [AsyncRule; 16], prog_array_gen: AtomicU64, prod_seed: AtomicU32,
+    enqueued: AtomicU64, consumed: AtomicU64, sync_fallbacks: AtomicU64, dead_skipped: AtomicU64,
+} }
 impl AsyncRing {
     pub(crate) fn size(n: usize, bytes: usize) -> usize {
         size_of::<Self>() + n * (size_of::<AsyncSlot>() + bytes)

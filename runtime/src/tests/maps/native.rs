@@ -106,7 +106,7 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
     p.count = code.len();
     p.name = c"scratch".as_ptr();
     let vm = (*bpftime_config()).vm_name.as_ptr();
-    bpftime_rs_prog_init(&mut p, vm);
+    rs_prog_init(&mut p, vm);
     let mut register = |id| register_helper(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
     assert_eq!(register(1024), -EINVAL as i32);
     assert_eq!(register(502), 0);
@@ -125,29 +125,4 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
     });
     assert!(workers == 1 || OVERLAP.load(Relaxed));
     bpftime_rs_prog_unload(&mut p, true);
-});
-
-fixture!(in_shm, device_helpers_bypass_host_registration, || unsafe {
-    let vm = (*bpftime_config()).vm_name.as_ptr();
-    for (name, id, jit) in [
-        (c"cuda__unreg", 503, false),
-        (c"helper__rocm", 506, false),
-        (c"helper__rocm", 506, true),
-    ] {
-        let mut code = [0xb7u64, id << 32 | 0x85, 0x95];
-        let mut p: ProgState = core::mem::zeroed();
-        p.data = code.as_mut_ptr().cast();
-        p.count = code.len();
-        p.name = name.as_ptr();
-        p.cuda = id == 503;
-        p.rocm = id == 506;
-        bpftime_rs_prog_init(&mut p, vm);
-        assert_eq!(code[1] >> 32, id);
-        let backend = if jit { vm } else { null() };
-        assert_eq!(bpftime_rs_load(&mut p, false, backend), 0);
-        assert_eq!(bpftime_rs_load(&mut p, true, null()), -ENOTSUP as i32);
-        let rc = bpftime_rs_exec(&p, null_mut(), 0, &mut 0, false, null());
-        assert_eq!(rc, -EINVAL as i32);
-        bpftime_rs_prog_unload(&mut p, true);
-    }
 });

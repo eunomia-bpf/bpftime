@@ -2,9 +2,17 @@
 //! Fixed-size log records on the shared byte ring. Producers never retry.
 //! The position tag distinguishes committed records from earlier laps.
 #![forbid(unsafe_code)]
-use crate::ffi::{LogRecord, LogRing};
+record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } }
+// Caller-owned copy. Negative levels denote raw trace text.
+record! { LogRecord { level: i32, len: u32, data: [u8; 1008] }, Clone, Copy }
 use crate::shm::ring::{Ring, Wrap};
-use core::mem::MaybeUninit;
+impl LogRecord {
+    pub const EMPTY: Self = Self {
+        level: 0,
+        len: 0,
+        data: [0; MAX],
+    };
+}
 use core::sync::atomic::{AtomicU64, Ordering::*};
 const STRIDE: usize = 1024;
 pub const MAX: usize = STRIDE - 16;
@@ -87,7 +95,7 @@ impl LogRing {
         tag.store(pos + 1 + bytes.len().min(MAX) as u64, Release);
         Some(())
     }
-    pub fn drain(&self, records: &mut [MaybeUninit<LogRecord>]) -> usize {
+    pub fn drain(&self, records: &mut [LogRecord]) -> usize {
         let Some(ring) = self.ring() else { return 0 };
         let mut count = 0;
         let mut pos = self.tail.load(Acquire);
@@ -122,11 +130,11 @@ impl LogRing {
                 break;
             }
             if len <= MAX as u64 {
-                record.write(LogRecord {
+                *record = LogRecord {
                     level,
                     len: len as u32,
                     data,
-                });
+                };
                 count += 1;
             }
             pos = next;
@@ -150,7 +158,7 @@ mod tests {
                 assert!(ring.push(-1, b"ok").is_some());
             }
             assert!(ring.push(-1, b"drop").is_none());
-            let mut batch = [const { MaybeUninit::uninit() }; 8];
+            let mut batch = [LogRecord::EMPTY; 8];
             for _ in 0..7 {
                 assert_eq!(ring.drain(&mut batch), 8);
             }

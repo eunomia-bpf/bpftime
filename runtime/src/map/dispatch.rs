@@ -2,7 +2,7 @@
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
 #![forbid(unsafe_code)]
 use super::{array::stride, hash};
-use crate::ffi::{MapAttr, MapPlan};
+use super::{MapAttr, MapPlan};
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 pub(crate) const HASH: i32 = 1;
 pub const ARRAY: i32 = 2;
@@ -184,12 +184,16 @@ pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out
         _ => 0,
     }
 }
-pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> u32 {
-    match t {
-        PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u32).wrapping_mul(ncpu),
-        PERGPUTD_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP => size.wrapping_mul(gpu_threads as u32),
-        _ => size,
-    }
+pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> Result<u32, i32> {
+    let (width, count) = match t {
+        PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u64, u64::from(ncpu)),
+        PERGPUTD_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP => (u64::from(size), gpu_threads),
+        _ => return Ok(size),
+    };
+    width
+        .checked_mul(count)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(-EINVAL as i32)
 }
 #[test]
 fn op_policy_and_value_sizing() {
@@ -202,6 +206,11 @@ fn op_policy_and_value_sizing() {
     ] {
         assert_eq!(check_op(op, ty, backend, flags, sys, out), -error as i32);
     }
-    assert_eq!(value_size(PERCPU_ARRAY, 5, 4, 0), 32);
-    assert_eq!(value_size(1502, 8, 0, 16), 128);
+    assert_eq!(value_size(PERCPU_ARRAY, 5, 4, 0), Ok(32));
+    assert_eq!(value_size(1502, 8, 0, 16), Ok(128));
+    assert_eq!(
+        value_size(PERCPU_ARRAY, u32::MAX, 2, 0),
+        Err(-EINVAL as i32)
+    );
+    assert_eq!(value_size(1502, 8, 0, u64::MAX), Err(-EINVAL as i32));
 }

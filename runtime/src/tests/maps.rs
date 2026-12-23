@@ -3,11 +3,10 @@
 extern crate std;
 use super::{dispatch::*, stack_trace};
 use crate::{
-    ffi::{
-        tests::{attr, parallel, retry_busy},
-        *,
-    },
+    sys::platform,
     sys::*,
+    tests::{attr, parallel, retry_busy},
+    *,
 };
 use core::{
     ffi::{c_void, CStr},
@@ -42,7 +41,7 @@ fn in_shm(run: impl FnOnce()) {
     in_segment(&[], run);
 }
 fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
-    let Some(mut cmd) = crate::ffi::tests::reexec() else {
+    let Some(mut cmd) = crate::tests::reexec() else {
         unsafe { bpftime_initialize_global_shm(0) };
         assert!(bpftime_global_shm_is_initialized());
         run();
@@ -696,6 +695,31 @@ fixture!(in_shm, stack_collisions_reuse_and_recycling, || unsafe {
 #[path = "maps/native.rs"]
 mod native;
 
+fixture!(in_shm, device_helpers_bypass_host_registration, || unsafe {
+    let vm = (*bpftime_config()).vm_name.as_ptr();
+    for (name, id, jit) in [
+        (c"cuda__unreg", 503, false),
+        (c"helper__rocm", 506, false),
+        (c"helper__rocm", 506, true),
+    ] {
+        let mut code = [0xb7u64, id << 32 | 0x85, 0x95];
+        let mut p: ProgState = core::mem::zeroed();
+        p.data = code.as_mut_ptr().cast();
+        p.count = code.len();
+        p.name = name.as_ptr();
+        p.cuda = id == 503;
+        p.rocm = id == 506;
+        bpftime_rs_prog_init(&mut p, vm);
+        assert_eq!(code[1] >> 32, id);
+        let backend = if jit { vm } else { null() };
+        assert_eq!(bpftime_rs_load(&mut p, false, backend), 0);
+        assert_eq!(bpftime_rs_load(&mut p, true, null()), -ENOTSUP as i32);
+        let rc = bpftime_rs_exec(&p, null_mut(), 0, &mut 0, false, null());
+        assert_eq!(rc, -EINVAL as i32);
+        bpftime_rs_prog_unload(&mut p, true);
+    }
+});
+
 fixture!(in_shm, empty_arrays_reject_access, || unsafe {
     for (value_size, max_entries) in [(0, 1), (1, 0)] {
         create(FD, attr(ARRAY, 4, value_size, max_entries));
@@ -732,16 +756,16 @@ fixture!(in_shm, retained_array_survives_fd_reuse, || unsafe {
 
 fixture!(in_shm, lru_writers_bypass_the_global_lock, || unsafe {
     create(FD, attr(LRU_HASH, 4, 8, 16));
-    let Some(lock) = bpftime_map_lock(FD, 15).as_ref() else {
-        panic!("missing map lock")
-    };
-    let Ok(_guard) = lock.acquire() else {
-        panic!("map lock busy")
-    };
-    let skips = bpftime_shm_lock_trylock_skips();
-    parallel(2, |key| assert_eq!(put(FD, &key, &42u64, ANY, false), 0));
-    assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
-    assert_eq!(put(FD, &9, &42u64, ANY, true), 0);
+    assert_eq!(
+        with_map_lock(FD, 15, |lock| {
+            let _guard = lock.acquire().unwrap_or_else(|_| panic!("map lock busy"));
+            let skips = bpftime_shm_lock_trylock_skips();
+            parallel(2, |key| assert_eq!(put(FD, &key, &42u64, ANY, false), 0));
+            assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
+            assert_eq!(put(FD, &9, &42u64, ANY, true), 0);
+        }),
+        Some(())
+    );
 });
 
 fixture!(
@@ -754,7 +778,8 @@ fixture!(
         }
         create(6, attr(QUEUE, 0, 8, 64));
         assert_eq!(maps_dup(6, 7), 7);
-        assert_eq!(bpftime_map_lock(6, 0), bpftime_map_lock(7, 0));
+        let lock = |fd| with_map_lock(fd, 0, core::ptr::from_ref);
+        assert!(lock(6).is_some() && lock(6) == lock(7));
         let push = |fd, mut v: u64| bpftime_map_apply(fd, 5, null(), out(&mut v), EXIST, true);
         let pop = |fd, v: &mut u64| bpftime_map_apply(fd, 7, null(), out(v), 0, true);
         parallel(4, |id| {
@@ -1076,7 +1101,8 @@ unsafe fn with_cpu_probe(helper: Ptr, test: impl FnOnce(&(dyn Fn(i32) -> u64 + S
     p.count = code.len();
     let vm = (*bpftime_config()).vm_name.as_ptr();
     bpftime_rs_prog_init(&mut p, vm);
-    assert_eq!(register_helper(&mut p, 500, p.name, helper), 0);
+    let name = p.name;
+    assert_eq!(register_helper(&mut p, 500, name, helper), 0);
     assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
     // The loaded program is shared until all scoped workers have joined.
     let prog = ptr(&p) as usize;

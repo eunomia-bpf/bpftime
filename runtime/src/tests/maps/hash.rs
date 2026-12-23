@@ -107,11 +107,13 @@ fixture!(
     || unsafe {
         create(FD, attr(HASH, 8, 8, 1));
         let update = |v: u64| put(FD, &1u64, &v, ANY, false);
-        let lock = bpftime_map_lock(FD, 0);
-        assert!(lock.as_ref().is_some_and(bpftime_shm_lock_try_acquire));
-        let rc = update(0);
-        (*lock).release();
-        assert_eq!(rc, -EBUSY);
+        let rc = with_map_lock(FD, 0, |lock| {
+            assert!(bpftime_shm_lock_try_acquire(lock));
+            let rc = update(0);
+            lock.release();
+            rc
+        });
+        assert_eq!(rc, Some(-EBUSY));
         assert_eq!(count(), 0);
         let last = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
         parallel(2, |w| {

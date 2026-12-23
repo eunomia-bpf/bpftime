@@ -503,7 +503,7 @@ unsafe fn backtrace(skip_symbol_test: bool) {
 unsafe fn failures() {
     use bpftime_runtime::LogRecord as Record;
     let warnings = || {
-        let mut records: [Record; 64] = std::mem::zeroed();
+        let mut records = [Record::EMPTY; 64];
         let n = drain_logs(&mut records);
         records[..n]
             .iter()

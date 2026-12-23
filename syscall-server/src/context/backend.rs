@@ -69,7 +69,7 @@ pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i3
     }
     #[forbid(unsafe_code)]
     extern "C" fn map(fd: i32, out: &mut [u32; 4]) -> bool {
-        let Ok((a, _)) = fd::info(fd) else {
+        let Ok((a, _)) = map_info(fd) else {
             return false;
         };
         *out = [a.ty as u32, a.key_size, a.value_size, a.max_ents];

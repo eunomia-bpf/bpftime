@@ -1,7 +1,7 @@
 //! Lock-free stack traces over caller-owned storage; frame inputs may be unaligned.
 use crate::{
-    ffi::StackTraceMap,
     sys::{EBUSY, EEXIST, EINVAL, ENOENT},
+    StackTraceMap,
 };
 use core::{
     ptr,

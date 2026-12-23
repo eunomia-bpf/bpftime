@@ -5,10 +5,8 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::*}
 
 /// Record the negative code when the caller requested one, then return null.
 #[inline(always)]
-pub unsafe fn fail(err_out: *mut i32, code: i64) -> Data {
-    if !err_out.is_null() {
-        err_out.write(code as i32);
-    }
+pub fn fail(err_out: &mut i32, code: i64) -> Data {
+    *err_out = code as i32;
     ptr::null_mut()
 }
 
@@ -64,7 +62,7 @@ pub unsafe fn atom8<'a>(p: *const u8) -> &'a AtomicU8 {
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
     AtomicU64::from_ptr(p.cast_mut())
 }
-impl crate::ffi::BloomFilter {
+impl crate::BloomFilter {
     /// The mask covers the mapped bit array. The input spans value_size live bytes.
     pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
         use super::EINVAL;

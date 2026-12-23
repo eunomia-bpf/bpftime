@@ -63,12 +63,11 @@ from `ffi`. Put shared types with the layer that owns their invariants.
 Device-specific registration belongs in the [external backends](../attach/README.md).
 Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 
-**Baseline.** The diagram is the required direction. For example,
-[segment.rs](src/shm/segment.rs) still imports `crate::ffi::*` and uses raw
-pointers. `ffi.rs` includes files from `handler/` and `attach/` that still
-contain native entry points. `arm_cuda`, `GPU_HASH` and the `cuda__` prefix
-are remaining backend dependencies. Some modules enforce the unsafe ban
-only on individual functions. Remove these exceptions as their owners change.
+**Current boundary.** [ffi.rs](src/ffi.rs) owns native entry points. Execution lives in
+[prog/vm.rs](src/prog/vm.rs), with map storage and link ownership in
+[handler/storage.rs](src/handler/storage.rs) and [attach/owner.rs](src/attach/owner.rs).
+These modules retain direct weak GPU hooks. CPU-only builds use their fallback
+definitions. Linking the NVIDIA backend selects its strong definitions.
 
 ## Shared memory and lock policy
 
@@ -211,7 +210,7 @@ empty (silent) unless set at build time. Abrupt exit can lose pending records.
 
 ### Probe memory safety
 
-[ffi.rs](src/ffi.rs) selects synthetic, local, captured stack or remote sample
+[prog/adapters.rs](src/prog/adapters.rs) selects synthetic, local, captured stack or remote sample
 memory. For checked Linux transfers, [sys/helpers.rs](src/sys/helpers.rs)
 uses raw `process_vm_readv` / `process_vm_writev`. A short transfer of the
 requested bytes or a bad address returns `-EFAULT` without changing host

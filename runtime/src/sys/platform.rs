@@ -5,7 +5,7 @@
  */
 //! Per-thread execution state. Cells allow nested execution without holding exclusive borrows.
 use super::shm::{release_vcpu, ring_unlock};
-use crate::{try_lease_vcpu, vcpu_slot_count};
+use crate::shm::async_ring::{try_lease_vcpu, vcpu_slot_count};
 use core::{
     cell::Cell,
     ffi::c_void,

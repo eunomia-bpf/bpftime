@@ -46,7 +46,7 @@ fixture!(
         p.name = c"tail".as_ptr();
         let exec = execution_tls().unwrap();
         assert!(exec.enter(true));
-        let enqueue = || tail::offload(&p, ctx.cast(), 8, Some(1), 4);
+        let enqueue = || crate::prog::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
         assert!(enqueue());
         let frame = &ring_slot(bpftime_async_ring(), exec.slot.get())
             .as_ref()
@@ -55,11 +55,13 @@ fixture!(
         assert_eq!(frame.target_ticket, p.ticket);
         exec.leave();
         assert_eq!(frame.ready.load(Acquire), 1);
-        let mut sample: PerfSample = core::mem::zeroed();
-        sample.pid = 42;
-        sample.tid = 77;
-        sample.has_cookie = true;
-        sample.attach_cookie = 123;
+        let sample = PerfSample {
+            pid: 42,
+            tid: 77,
+            has_cookie: true,
+            attach_cookie: 123,
+            ..Default::default()
+        };
         let t = tls();
         assert!(!t.is_null());
         (*t).sample = &sample;
@@ -86,7 +88,7 @@ fn pid_set() {
     assert!(!update_pid(&slots, 11, false));
     assert_eq!(snapshot(&slots), [22].into());
     assert!(update_pid(&slots, 22, false));
-    crate::ffi::tests::parallel(8, |t| {
+    crate::tests::parallel(8, |t| {
         let start = t as i32 * 16;
         for _ in 0..200 {
             for pid in start + 1..=start + 16 {

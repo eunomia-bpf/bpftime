@@ -42,7 +42,7 @@ fn instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
 
 // A runtime handler takes precedence over an epoll instance on fd reuse.
 fn epoll_instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
-    instance(fd).filter(|_| bpftime_handler(fd, 0).is_null())
+    instance(fd).filter(|_| !has_handler(fd, 0))
 }
 pub fn owner(fd: i32) -> Option<u64> {
     let (_, id) = epoll_instance(fd)?;
@@ -66,7 +66,7 @@ pub fn create(fd: i32) -> i32 {
     let old = slot.load(Acquire);
     let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
     if (old & 1 != 0 && high(old) == session as u32)
-        || !bpftime_handler(fd, 0).is_null()
+        || has_handler(fd, 0)
         || !replace(slot, old, new)
     {
         return -17; // EEXIST
