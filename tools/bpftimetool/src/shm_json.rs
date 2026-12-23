@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
-#![forbid(unsafe_code)]
 use crate::{json::Json, Result};
 use bpftime_runtime::*;
 use std::{
@@ -283,9 +282,7 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
         records.insert(fd.to_string(), encode(fd, &info)?);
         fd = bpftime_next_live(fd + 1);
     }
-    if records.is_empty() {
-        return write_snapshot(path, "null");
-    }
+    return_if!(records.is_empty(), write_snapshot(path, "null"));
     let mut out = String::new();
     Object(records).write(&mut out, 0);
     write_snapshot(path, &out)
@@ -304,9 +301,10 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
         Some(Err(e)) => return Err(e.into()),
     };
     let meta = target.metadata().ok();
-    if meta.as_ref().is_some_and(|m| !m.is_file()) {
-        return Ok(write(opts.open(target)?)?);
-    }
+    return_if!(
+        meta.as_ref().is_some_and(|m| !m.is_file()),
+        Ok(write(opts.open(target)?)?)
+    );
     // Replace regular files atomically without replacing the symlink itself.
     opts.create_new(true)
         .mode(if meta.is_some() { 0o600 } else { 0o666 });

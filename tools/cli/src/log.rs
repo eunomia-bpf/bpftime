@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 use std::sync::{Mutex, OnceLock};

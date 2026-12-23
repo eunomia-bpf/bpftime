@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use crate::{Addr, Str};
 use bpftime_runtime::*;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
@@ -79,16 +80,16 @@ unsafe extern "C" fn __libc_start_main(
     stack: Addr,
 ) -> i32 {
     MAIN.store(main as Addr, Release);
-    let next = dlsym(-1isize as Addr, c"__libc_start_main".as_ptr());
-    let start = transmute::<Addr, Start>(next);
+    let next = unsafe { dlsym(-1isize as Addr, c"__libc_start_main".as_ptr()) };
+    let start = unsafe { transmute::<Addr, Start>(next) };
     let entry: Main = bpftime_hooked_main;
-    start(entry, argc, argv, init, fini, rtld_fini, stack)
+    unsafe { start(entry, argc, argv, init, fini, rtld_fini, stack) }
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: *mut Str, envp: *mut Str) -> i32 {
-    bpftime_agent_main(c"".as_ptr(), &mut 0);
-    transmute::<Addr, Main>(MAIN.load(Acquire))(argc, argv, envp)
+    unsafe { bpftime_agent_main(c"".as_ptr(), &mut 0) };
+    unsafe { transmute::<Addr, Main>(MAIN.load(Acquire))(argc, argv, envp) }
 }
 
 fn log(level: i32, message: &[u8]) {
@@ -103,45 +104,52 @@ fn log(level: i32, message: &[u8]) {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
-    *resident = 1;
-    let path = match getenv(c"AGENT_SO".as_ptr()) {
+    unsafe { *resident = 1 };
+    let path = match unsafe { getenv(c"AGENT_SO".as_ptr()) } {
         p if !p.is_null() => p,
-        _ if !data.is_null() && *data != 0 => data,
+        _ if !data.is_null() && (unsafe { *data }) != 0 => data,
         _ => return log(4, b"Missing AGENT_SO"),
     };
     // Preload must share libc with the host to preserve its pthread key slots.
     let injected = MAIN.load(Acquire).is_null();
-    let handle = if injected && getenv(c"BPFTIME_AGENT_USE_DLOPEN".as_ptr()).is_null() {
-        dlmopen(-1, path, 2) // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
+    let handle = if injected && unsafe { getenv(c"BPFTIME_AGENT_USE_DLOPEN".as_ptr()) }.is_null() {
+        unsafe { dlmopen(-1, path, 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
     } else {
-        dlopen(path, 2)
+        unsafe { dlopen(path, 2) }
     };
     if handle.is_null() {
         return log(4, b"Failed to open agent");
     }
-    if let Some(flag) = dlsym(handle, c"bpftime_agent_injected".as_ptr())
-        .cast::<AtomicBool>()
-        .as_ref()
-    {
+    if let Some(flag) = unsafe {
+        dlsym(handle, c"bpftime_agent_injected".as_ptr())
+            .cast::<AtomicBool>()
+            .as_ref()
+    } {
         flag.store(injected, Release);
     }
-    let setup = dlsym(handle, c"_bpftime__setup_syscall_trace_callback".as_ptr());
+    let setup = unsafe { dlsym(handle, c"_bpftime__setup_syscall_trace_callback".as_ptr()) };
     let mut hook = get_call_hook();
     if setup.is_null() {
-        hook = dlsym(
-            handle,
-            c"bpftime_syscall_server__dispatch_raw_syscall".as_ptr(),
-        );
-        if hook.is_null() {
-            return log(5, b"No syscall callback entry point");
-        }
+        hook = unsafe {
+            dlsym(
+                handle,
+                c"bpftime_syscall_server__dispatch_raw_syscall".as_ptr(),
+            )
+        };
+        return_if!(hook.is_null(), log(5, b"No syscall callback entry point"));
     } else {
-        transmute::<Addr, unsafe extern "C" fn(*mut Addr)>(setup)(&mut hook);
+        unsafe { transmute::<Addr, unsafe extern "C" fn(*mut Addr)>(setup)(&mut hook) };
     }
     set_call_hook(hook);
-    if !getenv(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER".as_ptr()).is_null() {
+    if !unsafe { getenv(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER".as_ptr()) }.is_null() {
         log(2, b"Rootless opt-out: skipping text-segment syscall tracer");
-    } else if !setup_syscall_tracer() {
-        log(4, b"Syscall tracing unavailable");
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        let available = unsafe { setup_syscall_tracer() };
+        #[cfg(not(target_arch = "x86_64"))]
+        let available = setup_syscall_tracer();
+        if !available {
+            log(4, b"Syscall tracing unavailable");
+        }
     }
 }

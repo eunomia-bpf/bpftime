@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 
 extern "C" {
@@ -22,7 +23,7 @@ pub(super) fn preload_ready() -> bool {
 }
 
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
-    p.as_ref().map_or(&[], |_| CStr::from_ptr(p).to_bytes())
+    unsafe { p.as_ref() }.map_or(&[], |_| unsafe { CStr::from_ptr(p) }.to_bytes())
 }
 pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
     let cfg = unsafe { &*agent_config() };
@@ -42,16 +43,13 @@ pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
     filtered(deny, allow, name, &[])
 }
 
-#[forbid(unsafe_code)]
 fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
     let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
     let names = [argv, exe].map(|s| s.rsplit(|&b| b == b'/').next().unwrap_or_default());
     let matches = |list: &[u8]| {
         list.split(|&b| b == b',').any(|token| {
             let nonblank = |b: &u8| !matches!(b, b' ' | b'\t');
-            let Some(start) = token.iter().position(nonblank) else {
-                return false;
-            };
+            let start = some_or_return!(token.iter().position(nonblank), false);
             let end = token.iter().rposition(nonblank).unwrap_or(start);
             names.contains(&&token[start..=end])
         })

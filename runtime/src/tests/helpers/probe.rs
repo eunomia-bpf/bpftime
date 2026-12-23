@@ -2,24 +2,24 @@
 use super::*;
 
 unsafe fn read(dst: usize, src: usize, len: isize) -> i64 {
-    probe(dst, len as usize, src)
+    unsafe { probe(dst, len as usize, src) }
 }
 pub(super) unsafe fn write(dst: usize, src: usize, len: isize) -> i64 {
-    probe_write_user(dst, src, len, 0, 0)
+    unsafe { probe_write_user(dst, src, len, 0, 0) }
 }
 
 unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
-    let n = getpagesize() as usize;
+    let n = unsafe { getpagesize() } as usize;
     const ANON: i32 = if cfg!(target_os = "linux") {
         0x20
     } else {
         0x1000
     };
-    let p = mmap(null_mut(), (count + 2) * n, 0, ANON | 2, -1, 0);
+    let p = unsafe { mmap(null_mut(), (count + 2) * n, 0, ANON | 2, -1, 0) };
     assert_ne!(p as isize, -1);
-    assert_eq!(mprotect(p.add(n), count * n, 3), 0);
-    body(p.add(n) as usize, n);
-    assert_eq!(munmap(p, (count + 2) * n), 0);
+    assert_eq!(unsafe { mprotect(p.add(n), count * n, 3) }, 0);
+    body(unsafe { p.add(n) } as usize, n);
+    assert_eq!(unsafe { munmap(p, (count + 2) * n) }, 0);
 }
 
 #[cfg(all(
@@ -353,7 +353,7 @@ mod window {
     unsafe fn dirty_stack() {
         let mut scrub = [0u64; 64];
         for word in &mut scrub {
-            core::ptr::write_volatile(word, 0x7fffdead00000000);
+            unsafe { core::ptr::write_volatile(word, 0x7fffdead00000000) };
         }
     }
     fixture!(checked, exact_copies_and_full_width_flags, || unsafe {

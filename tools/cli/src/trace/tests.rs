@@ -13,6 +13,7 @@ fn ipc_failures() {
     let (stream, peer) = UnixStream::pair().unwrap();
     // Configure SO_NOSIGPIPE while the peer is still connected.
     #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
     unsafe {
         extern "C" {
             fn setsockopt(fd: i32, level: i32, opt: i32, val: &i32, len: u32) -> i32;

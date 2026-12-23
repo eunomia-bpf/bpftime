@@ -7,3 +7,6 @@ publish.workspace = true
 [features]
 uprobe = []
 inline-hook = ["uprobe"]
+
+[lints]
+workspace = true

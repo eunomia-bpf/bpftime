@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use std::{
     env, fs,
     os::unix::{fs::MetadataExt, process::CommandExt},

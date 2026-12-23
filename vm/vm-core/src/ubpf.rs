@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::{
     free, message, patch::*, with_error, Backend, Diagnostic, ErrorOut, Jit, Ptr, Slot, Vm,
 };
@@ -25,7 +26,6 @@ extern "C" {
     fn ubpf_compile(vm: Backend, error: &mut Diagnostic) -> Jit;
 }
 
-#[forbid(unsafe_code)]
 fn diagnostic(error: PatchError, out: ErrorOut) {
     let Some(out) = out else { return };
     let mut msg = [0; 96];
@@ -59,7 +59,6 @@ const MAX_INSNS: usize = 65_535;
 const EMPTY: Insn = Insn::decode([0; 8]);
 static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { Slot::new([EMPTY; MAX_INSNS]) }; 4];
 
-#[forbid(unsafe_code)]
 pub fn instruction_count(len: u32) -> Result<usize, (i32, &'static CStr)> {
     match len as usize {
         0 => Err((-22, c"Empty program")),

@@ -11,3 +11,6 @@ crate-type = ["rlib", "staticlib"]
 bpftime_attach_base = { path = "../base_attach_impl" }
 bpftime_runtime = { path = "../../runtime" }
 bpftime_attach_common = { path = "../common" }
+
+[lints]
+workspace = true

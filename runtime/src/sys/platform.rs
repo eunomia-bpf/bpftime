@@ -70,7 +70,6 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
     }
     cpu
 }
-#[forbid(unsafe_code)]
 pub fn my_sched_getcpu() -> i32 {
     let t = some_or_return!(tls(), -1);
     match t.cpu.get() {
@@ -98,14 +97,12 @@ pub fn my_sched_getcpu() -> i32 {
     }
     v.max(-1)
 }
-#[forbid(unsafe_code)]
 pub fn bpftime_vcpu_slot_count() -> i32 {
     match vcpu_slot_count() {
         0 => bpftime_possible_cpus(),
         s => s,
     }
 }
-#[forbid(unsafe_code)]
 impl Tls {
     pub(super) fn init(&self) {
         self.cpu.set(OUTSIDE_EXEC);

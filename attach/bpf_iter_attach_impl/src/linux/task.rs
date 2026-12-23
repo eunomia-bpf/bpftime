@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
-#[forbid(unsafe_code)]
 pub(super) fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
     let mut buf = [0; 512];
     let (comm, state) = stat(read(pid, tid, c"stat", &mut buf))?;
@@ -31,7 +31,6 @@ pub(super) fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
         .unwrap_or(0);
     Some(task)
 }
-#[forbid(unsafe_code)]
 fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
     let l = data.iter().position(|&b| b == b'(')?;
     let r = data.iter().rposition(|&b| b == b')')?;
@@ -47,16 +46,13 @@ fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
     };
     Some((data.get(l + 1..r)?, state))
 }
-#[forbid(unsafe_code)]
 fn field(line: &[u8], key: &[u8]) -> Option<u64> {
     number(line.strip_prefix(key)?.trim_ascii(), 10)
 }
-#[forbid(unsafe_code)]
 fn fields(file: &File, visit: impl FnMut(&[u8]) -> bool) {
     scan(|b| file.read(b), visit)
 }
 // Skip long records, including continuations that resemble field names.
-#[forbid(unsafe_code)]
 fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bool) {
     let mut start = true;
     bpftime_attach_common::lines::<1024>(read, |chunk| {
@@ -133,12 +129,10 @@ pub(super) unsafe fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         return;
     }
     let mut group = |pid| ids(pid, |tid| run(pid, tid));
-    if target > 0 {
-        return group(target);
-    }
+    return_if!(target > 0, group(target));
 
     let mut registered = false;
-    if let Some(pids) = pid_slots(false) {
+    if let Some(pids) = unsafe { pid_slots(false) } {
         for slot in pids {
             let pid = slot.load(Acquire);
             if pid > 0 {
@@ -148,7 +142,7 @@ pub(super) unsafe fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         }
     }
     if !registered {
-        let uid = linux!(102, 174, 0, 0, 0, 0, 0, 0) as u32;
+        let uid = unsafe { linux!(102, 174, 0, 0, 0, 0, 0, 0) } as u32;
         ids(0, |pid| {
             if same_uid(pid, uid) {
                 group(pid)

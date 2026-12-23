@@ -4,6 +4,7 @@ use bpftime_perf_event::os::*;
 use bpftime_runtime::{
     bpftime_progs_create, iter_exec, iter_prepare, iter_release, pid_slots, ProgState, Seq, CAP,
 };
+use bpftime_runtime::{return_if, some_or_return};
 use core::{
     ffi::{c_char, CStr},
     ptr::null_mut,
@@ -29,6 +30,7 @@ impl Buffer {
         }
     }
 }
+#[allow(unsafe_code)]
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
@@ -37,6 +39,7 @@ impl Drop for Buffer {
     }
 }
 
+#[allow(unsafe_code)]
 fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
     let pid = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
     if dst.is_empty() || copy(pid, src, dst) {
@@ -48,33 +51,29 @@ fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
 
 /// # Safety
 /// The server owns the reserved descriptor and keeps the runtime session live.
+#[allow(unsafe_code)]
 pub unsafe fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
-    prepare(fd, btf, code, count as usize, name).unwrap_or_else(|e| e)
+    unsafe { prepare(fd, btf, code, count as usize, name) }.unwrap_or_else(|e| e)
 }
 
+#[allow(unsafe_code)]
 unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result<i32, i32> {
-    if btf != ITER_TASK {
-        return Err(-38);
-    }
-    if n == 0 || n > 1 << 20 {
-        return Err(-22);
-    }
+    return_if!(btf != ITER_TASK, Err(-38));
+    return_if!(n == 0 || n > 1 << 20, Err(-22));
     // Validate the exact private bytes handed to the VM, never the caller's
     // mutable mapping. The second half holds temporary control-flow states.
     let memory = Buffer::new(n * 16)?;
     // The mapping is page-aligned and zero-filled. The slices are disjoint.
-    let bytes = core::slice::from_raw_parts_mut(memory.0, n * 8);
+    let bytes = unsafe { core::slice::from_raw_parts_mut(memory.0, n * 8) };
     from_caller(code, bytes)?;
-    let states = core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n);
-    if !check::loads(bytes, states) {
-        return Err(-95);
-    }
-    let p = iter_prepare(fd, name, bytes)?;
+    let states = unsafe { core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n) };
+    return_if!(!check::loads(bytes, states), Err(-95));
+    let p = unsafe { iter_prepare(fd, name, bytes) }?;
     let Some(owner) = Lease::new(p) else {
-        iter_release(p);
+        unsafe { iter_release(p) };
         return Err(-28);
     };
-    let id = bpftime_progs_create(fd, memory.0, n, name.as_ptr(), 26);
+    let id = unsafe { bpftime_progs_create(fd, memory.0, n, name.as_ptr(), 26) };
     if id >= 0 {
         owner.publish(id, PROGRAM)
     }
@@ -83,14 +82,9 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
 
 pub use registry::{close, duplicate, replace};
 
-#[forbid(unsafe_code)]
 fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
-    if ptr == 0 && len != 0 {
-        return Err(-14);
-    }
-    if (ptr != 0 && len == 0) || !len.is_multiple_of(4) {
-        return Err(-22);
-    }
+    return_if!(ptr == 0 && len != 0, Err(-14));
+    return_if!((ptr != 0 && len == 0) || !len.is_multiple_of(4), Err(-22));
     let mut info = [[0u8; 4]; 4];
     from_caller(
         ptr,
@@ -111,9 +105,8 @@ fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
     }
 }
 
-/// # Safety
-/// The server owns the reserved descriptor and keeps the runtime session live.
-pub unsafe fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
+// The server owns the reserved descriptor and keeps the runtime session live.
+pub fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
     let Some((owner, PROGRAM)) = Lease::get(prog) else {
         return -38;
     };
@@ -138,6 +131,7 @@ struct Context {
     task: Ptr,
 }
 
+#[allow(unsafe_code)]
 unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     static SESSION: AtomicU64 = AtomicU64::new(1);
     let p = owner.program();
@@ -156,45 +150,37 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     };
     let mut rc = 0;
     let mut run = |pid, tid| {
-        if rc < 0 {
-            return;
-        }
+        return_if!(rc < 0);
         let mut task = if tid > 0 {
             task::snapshot(pid, tid)
         } else {
             None
         };
-        if tid > 0 && task.is_none() {
-            return;
-        }
+        return_if!(tid > 0 && task.is_none());
         seq.tid = tid;
         seq.task = task.as_mut().map_or(null_mut(), core::ptr::from_mut);
         let mut ctx = Context {
             meta: &raw mut meta,
             task: seq.task.cast(),
         };
-        rc = iter_exec(p, (&raw mut ctx).cast(), cursor);
+        rc = unsafe { iter_exec(p, (&raw mut ctx).cast(), cursor) };
         meta.number += 1;
     };
-    task::visit(target, &mut run);
+    unsafe { task::visit(target, &mut run) };
     run(0, 0); // EOF, including empty selections.
-    if rc < 0 {
-        return Err(rc);
-    }
+    return_if!(rc < 0, Err(rc));
     // A fresh anonymous descriptor starts at offset zero. Positional writes
     // leave it there, ready for read(2), even on a partial write.
-    let fd = linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0);
-    if fd < 0 {
-        return Err(fd as i32);
-    }
+    let fd = unsafe { linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0) };
+    return_if!(fd < 0, Err(fd as i32));
     let mut done = 0;
     while done < seq.used {
-        let n = linux!(18, 68, fd, buf.0.add(done), seq.used - done, done, 0, 0);
+        let n = unsafe { linux!(18, 68, fd, buf.0.add(done), seq.used - done, done, 0, 0) };
         if n == -4 {
             continue;
         }
         if n <= 0 {
-            linux!(3, 57, fd, 0, 0, 0, 0, 0);
+            unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
             return Err(if n == 0 { -5 } else { n as i32 });
         }
         done += n as usize;
@@ -204,10 +190,11 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
 
 /// # Safety
 /// The runtime session must remain mapped throughout the sweep.
+#[allow(unsafe_code)]
 pub unsafe fn create(fd: i32, flags: u32) -> i32 {
     match Lease::get(fd) {
         None | Some((_, PROGRAM)) => -38,
         Some(_) if flags != 0 => -22,
-        Some((owner, target)) => sweep(&owner, target).unwrap_or_else(|e| e),
+        Some((owner, target)) => unsafe { sweep(&owner, target) }.unwrap_or_else(|e| e),
     }
 }

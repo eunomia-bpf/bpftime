@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
-#![forbid(unsafe_code)]
 use super::{array::stride, hash};
 use super::{MapAttr, MapPlan};
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};

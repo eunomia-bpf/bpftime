@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 use bpftime_attach_base::{register_helpers, release};
-use bpftime_runtime::{Ops, Register, Run};
+use bpftime_runtime::{return_if, Ops, Register, Run};
 
 use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
 use core::ffi::c_void;
@@ -30,6 +30,7 @@ static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
+#[allow(unsafe_code)]
 extern "C" fn bpftime_trap_count(which: i32) -> u64 {
     match which {
         0 => &SPLITS,
@@ -42,6 +43,7 @@ extern "C" fn bpftime_trap_count(which: i32) -> u64 {
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
 
+#[allow(unsafe_code)]
 impl Writer {
     // Bump storage for permanent nodes, serialized by the writer guard.
     fn retain<T: 'static>(&mut self, value: T) -> Result<&'static T, i32> {
@@ -56,9 +58,7 @@ impl Writer {
             NEXT.store(0, Release);
             let size = layout.size().max(65536);
             let arena = MappedRegion::writable(size)?;
-            if !arena.as_ptr().cast::<T>().is_aligned() {
-                return Err(-os::ENOMEM);
-            }
+            return_if!(!arena.as_ptr().cast::<T>().is_aligned(), Err(-os::ENOMEM));
             addr = arena.leak();
             end = addr + size;
         }
@@ -90,14 +90,15 @@ struct Site {
 }
 static SITES: AtomicPtr<Site> = AtomicPtr::new(null_mut());
 
+#[allow(unsafe_code)]
 fn sites() -> impl Iterator<Item = &'static Site> {
     // Both lists publish permanent nodes with release stores.
     core::iter::successors(unsafe { SITES.load(Acquire).as_ref() }, |s| s.older)
 }
-#[forbid(unsafe_code)]
 fn find_site(addr: usize) -> Option<&'static Site> {
     sites().find(|s| s.code.addr == addr)
 }
+#[allow(unsafe_code)]
 fn entries(site: &Site) -> impl Iterator<Item = &'static Entry> {
     unsafe {
         core::iter::successors(site.first.load(Acquire).as_ref(), |e| {
@@ -106,15 +107,14 @@ fn entries(site: &Site) -> impl Iterator<Item = &'static Entry> {
     }
 }
 
+#[allow(unsafe_code)]
 unsafe fn site_for(writer: &mut Writer, addr: usize) -> Result<&'static Site, i32> {
     let previous = find_site(addr);
     if let Some(site) = previous {
         site.code.repair()?;
-        if site.code.armed.load(Relaxed) {
-            return Ok(site);
-        }
+        return_if!(site.code.armed.load(Relaxed), Ok(site));
     }
-    let (insn, prot) = patch::decode(addr)?;
+    let (insn, prot) = unsafe { patch::decode(addr) }?;
     if let Some(site) = previous.filter(|s| s.code.insn == insn) {
         return Ok(site);
     }
@@ -131,6 +131,7 @@ unsafe fn site_for(writer: &mut Writer, addr: usize) -> Result<&'static Site, i3
 /// Supply a live site and a readable Call prefix. Its data must remain
 /// live until detach or retirement drains all invocations.
 #[no_mangle]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn bpftime_trap_attach(
     owner: usize,
     id: i32,
@@ -138,10 +139,8 @@ pub unsafe extern "C" fn bpftime_trap_attach(
     kind: i32,
     callback: Ptr,
 ) -> i32 {
-    if callback.is_null() {
-        return -os::EINVAL;
-    }
-    attach(owner, id, addr, kind, callback.cast::<Call>().read())
+    return_if!(callback.is_null(), -os::EINVAL);
+    unsafe { attach(owner, id, addr, kind, callback.cast::<Call>().read()) }
 }
 
 type Ptr = *mut c_void;
@@ -156,12 +155,11 @@ mod audit;
 
 #[cfg(any(test, trap_fixture))]
 #[cfg_attr(trap_fixture, no_mangle)]
+#[allow(unsafe_code)]
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
-        use bpftime_runtime::{bpftime_callback_state, Override};
-        let Some(state) = bpftime_callback_state().as_ref() else {
-            return -os::EINVAL as u64;
-        };
+        use bpftime_runtime::{bpftime_callback_state, some_or_return, Override};
+        let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
         let Override { set: Some(f), data } = state.override_cb else {
             return -os::EINVAL as u64;
         };
@@ -173,47 +171,46 @@ extern "C" fn set_result(value: u64) -> u64 {
 /// # Safety
 /// Register once with a live, exclusive attachment context.
 #[export_name = "bpftime_trap_uprobe_register"]
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     use bpftime_attach_common::uprobe::bpftime_uprobe_parse;
-    Ops {
-        attach: Some(bpftime_trap_arm),
-        detach: Some(bpftime_trap_remove),
-        parse: Some(bpftime_uprobe_parse),
-        free: Some(release),
-        mapped: None,
-        destroy: Some(bpftime_trap_destroy),
-        signal: true,
-        helpers: Some(signal::helpers),
-        stack: None,
+    unsafe {
+        Ops {
+            attach: Some(bpftime_trap_arm),
+            detach: Some(bpftime_trap_remove),
+            parse: Some(bpftime_uprobe_parse),
+            free: Some(release),
+            mapped: None,
+            destroy: Some(bpftime_trap_destroy),
+            signal: true,
+            helpers: Some(signal::helpers),
+            stack: None,
+        }
+        .register(ctx, &[ENTRY, RETURN, OVERRIDE, REPLACE], ctx)
     }
-    .register(ctx, &[ENTRY, RETURN, OVERRIDE, REPLACE], ctx)
 }
 #[repr(C)]
 struct Call(Run, Ptr, usize);
 
 #[cfg_attr(trap_fixture, no_mangle)]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
     static NEXT: AtomicI32 = AtomicI32::new(1);
     let id = NEXT.fetch_add(1, Relaxed);
-    if id <= 0 {
-        return -os::ENOMEM;
-    }
-    if data.is_null() {
-        return -os::EINVAL;
-    }
+    return_if!(id <= 0, -os::ENOMEM);
+    return_if!(data.is_null(), -os::EINVAL);
     let call = Call(run, data, size_of::<arch::Regs>());
-    attach(owner as usize, id, addr as usize, ty, call)
+    unsafe { attach(owner as usize, id, addr as usize, ty, call) }
 }
 #[cfg_attr(trap_fixture, no_mangle)]
+#[allow(unsafe_code)]
 extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     let owner = p as usize;
     for s in sites().filter(|s| s.targets(owner, id).next().is_some()) {
         let addr = s.code.addr;
         let mut removed = false;
         let rc = unsafe { bpftime_trap_detach(owner, addr, id, &mut removed) };
-        if id != 0 {
-            return rc;
-        }
+        return_if!(id != 0, rc);
         if !removed {
             bpftime_trap_retire(owner, addr, null())
         }
@@ -225,6 +222,7 @@ extern "C" fn bpftime_trap_destroy(p: Ptr) {
 }
 // Register before the first writer can publish a probe. The child must reset
 // before it can start new readers, including when the backend is used directly.
+#[allow(unsafe_code)]
 fn ensure_fork_reset() -> Result<(), i32> {
     extern "C" {
         fn pthread_once(once: *mut i32, init: extern "C" fn()) -> i32;
@@ -240,15 +238,17 @@ fn ensure_fork_reset() -> Result<(), i32> {
     (err == 0).then_some(()).ok_or(-err)
 }
 
+#[allow(unsafe_code)]
 unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) -> i32 {
-    if addr == 0 || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
-        return -os::EINVAL;
-    }
+    return_if!(
+        addr == 0 || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE),
+        -os::EINVAL
+    );
     let install = || {
         ensure_fork_reset()?;
         let mut writer = Writer::try_lock().ok_or(-os::EBUSY)?;
         signal::install(&mut writer)?;
-        let site = site_for(&mut writer, addr)?;
+        let site = unsafe { site_for(&mut writer, addr) }?;
         let tail = site.tail(kind)?;
         let entry = writer.retain(Entry {
             owner,
@@ -261,10 +261,10 @@ unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) 
         })?;
         tail.store(from_ref(entry).cast_mut(), Release);
         let code = &site.code;
-        if let Err(err) = code.write(true) {
+        if let Err(err) = unsafe { code.write(true) } {
             // If rollback is denied, keep a callback-free executable site.
             if code.armed.load(Relaxed) {
-                let _ = code.write(false);
+                let _ = unsafe { code.write(false) };
             }
             tail.store(null_mut(), Release);
             return Err(err);
@@ -278,6 +278,7 @@ unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) 
 // A reader can hold the callback before the runtime counts it in Link.active.
 // Drain outside the writer lock before destroy lets the runtime unmap the link.
 #[no_mangle]
+#[allow(unsafe_code)]
 extern "C" fn bpftime_trap_retire(owner: usize, addr: usize, self_cb: *const c_void) {
     for e in sites()
         .filter(|s| s.code.addr == addr)
@@ -325,6 +326,7 @@ fn busy_detach_keeps_probe_active() {
 #[no_mangle]
 /// # Safety
 /// Use a live probe site and valid callback or result storage for this owner.
+#[allow(unsafe_code)]
 pub unsafe extern "C" fn bpftime_trap_detach(
     owner: usize,
     addr: usize,
@@ -339,7 +341,11 @@ pub unsafe extern "C" fn bpftime_trap_detach(
         let was_enabled = first.enabled.load(Relaxed);
         targets.for_each(Entry::disable);
         let active = entries(s).any(|e| e.enabled.load(Relaxed));
-        let result = if active { Ok(()) } else { s.code.write(false) };
+        let result = if active {
+            Ok(())
+        } else {
+            unsafe { s.code.write(false) }
+        };
         // Keep a failed single-id detach retryable while the probe is armed.
         if result.is_err() && id != 0 && s.code.armed.load(Relaxed) {
             first.enabled.store(was_enabled, SeqCst);
@@ -360,15 +366,13 @@ pub unsafe extern "C" fn bpftime_trap_detach(
             // A callback may itself need the writer lock.
             drop(guard);
             let drained = batch.iter().all(|e| e.quiesce(&mut yields));
-            if !drained && (id == 0 || !was_enabled) {
-                return Err(-os::EBUSY);
-            }
+            return_if!(!drained && (id == 0 || !was_enabled), Err(-os::EBUSY));
             // On contention the disabled nodes stay linked for a later retry.
             guard = Writer::try_lock().ok_or(-os::EBUSY)?;
             if !drained {
                 // Another detach may have unlinked this entry while we waited.
                 if entries(s).any(|entry| core::ptr::eq(entry, first)) {
-                    let result = s.code.write(true);
+                    let result = unsafe { s.code.write(true) };
                     first.enabled.store(s.code.armed.load(Relaxed), SeqCst);
                     result?;
                 }
@@ -386,6 +390,7 @@ pub unsafe extern "C" fn bpftime_trap_detach(
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod tests {
     use super::*;
     static IN_CALLBACK: AtomicBool = AtomicBool::new(false);

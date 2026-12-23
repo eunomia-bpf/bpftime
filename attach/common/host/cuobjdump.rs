@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt, path::*};
 
 pub fn extractor(get: fn(&str) -> Option<OsString>, valid: fn(&Path) -> bool) -> PathBuf {

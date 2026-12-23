@@ -1,6 +1,8 @@
+#![allow(unsafe_code)]
 //! CUDA IPC state is process-local. The slab contains only the export handle,
 //! slot and generation. Never carry a context or stream across processes.
 use crate::gdr;
+use bpftime_runtime::{return_if, some_or_return};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -53,9 +55,7 @@ pub struct View {
 impl Drop for View {
     fn drop(&mut self) {
         // Unit tests publish a synthetic address without linking the driver.
-        if cfg!(all(test, not(native))) {
-            return;
-        }
+        return_if!(cfg!(all(test, not(native))));
         unsafe {
             let pushed = self.ctx != 0 && cuCtxPushCurrent_v2(self.ctx) == 0;
             self.mapping.get_mut().clear();
@@ -85,9 +85,7 @@ impl View {
             unreachable!("unexpected device import");
         }
         self.imported = true;
-        if !per_thread && cuInit(0) != 0 {
-            return false;
-        }
+        return_if!(!per_thread && cuInit(0) != 0, false);
         let prev = current().unwrap_or_default();
         // Only try retained contexts and the caller's current context.
         // Restore the previous context before returning to the caller.
@@ -143,26 +141,25 @@ impl View {
         if !write
             && gdr_limit != 0
             && len as u64 <= gdr_limit
-            && (*self.mapping.get()).copy(self.base, total, offset, host, len)
+            && unsafe { (*self.mapping.get()).copy(self.base, total, offset, host, len) }
         {
             return true;
         }
-        let Some(addr) = self.base.checked_add(offset as u64) else {
-            return false;
-        };
-        if self.ctx != 0 && cuCtxPushCurrent_v2(self.ctx) != 0 {
-            return false;
-        }
+        let addr = some_or_return!(self.base.checked_add(offset as u64), false);
+        return_if!(
+            self.ctx != 0 && unsafe { cuCtxPushCurrent_v2(self.ctx) } != 0,
+            false
+        );
         let rc = match (write, self.stream) {
-            (true, 0) => cuMemcpyHtoD_v2(addr, host, len),
-            (false, 0) => cuMemcpyDtoH_v2(host, addr, len),
-            (true, s) => cuMemcpyHtoDAsync_v2(addr, host, len, s),
-            (false, s) => cuMemcpyDtoHAsync_v2(host, addr, len, s),
+            (true, 0) => unsafe { cuMemcpyHtoD_v2(addr, host, len) },
+            (false, 0) => unsafe { cuMemcpyDtoH_v2(host, addr, len) },
+            (true, s) => unsafe { cuMemcpyHtoDAsync_v2(addr, host, len, s) },
+            (false, s) => unsafe { cuMemcpyDtoHAsync_v2(host, addr, len, s) },
         };
-        let ok = rc == 0 && (self.stream == 0 || cuStreamSynchronize(self.stream) == 0);
+        let ok = rc == 0 && (self.stream == 0 || unsafe { cuStreamSynchronize(self.stream) } == 0);
         if self.ctx != 0 {
             let mut previous = 0;
-            cuCtxPopCurrent_v2(&mut previous);
+            unsafe { cuCtxPopCurrent_v2(&mut previous) };
         }
         fence(if write { Release } else { Acquire });
         ok
@@ -230,18 +227,14 @@ impl Slot {
     }
 }
 pub fn allocate(slot: &mut usize, token: u64, size: usize, handle: &mut Handle) -> bool {
-    if token == 0 || token & (BUSY | CLOSING) != 0 {
-        return false;
-    }
+    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, false);
     // A dup may keep an earlier allocation alive after its fd is reused.
     for i in 0..SLOTS {
         let index = (*slot + i) % SLOTS;
         if let Some(ok) = VIEWS[index].initialize(token, |v| {
             *slot = index;
             v.ctx = current().unwrap_or_default();
-            let Some(base) = output(|p| cuMemAlloc_v2(p, size)) else {
-                return false;
-            };
+            let base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
             v.base = base;
             // The allocation belongs to this view even if export fails.
             unsafe { cuMemsetD8_v2(base, 0, size) == 0 && cuIpcGetMemHandle(handle, base) == 0 }
@@ -259,21 +252,18 @@ pub fn with_view<T>(
     per_thread: bool,
     f: impl FnOnce(&View) -> T,
 ) -> Option<T> {
-    if token == 0 || token & (BUSY | CLOSING) != 0 {
-        return None;
-    }
+    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
     let s = VIEWS.get(slot)?;
     let old = s.token.load(Acquire);
     if old != token {
-        if !import || old & (BUSY | CLOSING) != 0 {
-            return None;
-        }
+        return_if!(!import || old & (BUSY | CLOSING) != 0, None);
         if old != 0 {
             s.release(old);
         }
-        if !s.initialize(token, |v| v.import(handle, per_thread))? {
-            return None;
-        }
+        return_if!(
+            !s.initialize(token, |v| v.import(handle, per_thread))?,
+            None
+        );
     }
     // Pin before checking the generation again: close or reuse may have
     // raced the first load. Never resurrect a view whose last user left.
@@ -321,12 +311,10 @@ pub fn output<T: Default>(call: impl FnOnce(&mut T) -> i32) -> Option<T> {
     (call(&mut value) == 0).then_some(value)
 }
 
-#[forbid(unsafe_code)]
 fn preferred_device() -> Option<i32> {
     let value = std::env::var("BPFTIME_CUDA_DEVICE").ok()?;
     value.parse().ok().filter(|&i| i >= 0)
 }
-#[forbid(unsafe_code)]
 fn primary(index: i32) -> Option<(i32, usize)> {
     let dev = output(|p| cuDeviceGet(p, index))?;
     let ctx = output(|p| cuDevicePrimaryCtxRetain(p, dev))?;
@@ -336,9 +324,7 @@ fn current() -> Option<usize> {
     output(|p| cuCtxGetCurrent(p))
 }
 pub fn ensure_context() {
-    if current().is_some_and(|c| c != 0) {
-        return;
-    }
+    return_if!(current().is_some_and(|c| c != 0));
     let index = preferred_device().unwrap_or(0);
     if cuInit(0) == 0 {
         if let Some((_, ctx)) = primary(index) {
@@ -363,7 +349,6 @@ pub fn map_context() {
     }
 }
 
-#[forbid(unsafe_code)]
 pub fn compute_capability() -> Option<i32> {
     let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR

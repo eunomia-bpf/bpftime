@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-23: enforce Rust safety across the workspace**
+  > 编译器的 warning 是不是可以开启？一堆 forbid 之类的也没必要，应该整个模块和编译器开启？
+
+  Every member inherits `unsafe_code = "deny"` and `unsafe_op_in_unsafe_fn = "deny"`
+  from `[workspace.lints]`. Scope exceptions to the boundary that
+  needs them. Even there, unsafe operations require explicit blocks. This
+  replaces scattered prohibitions and preserves the SHM lock policy in #1274.
+
 - **2026-12-22: share Rust code through Cargo dependencies (#1836)**
 
   > code shared across crates MUST go through explicit Cargo crate boundaries and public Rust APIs, never reaching into another crate's private files via relative path attributes

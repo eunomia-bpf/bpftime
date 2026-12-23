@@ -8,15 +8,16 @@ thread_local! {
 struct Alloc;
 #[global_allocator]
 static ALLOC: Alloc = Alloc;
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Alloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if FAIL_ALLOC.replace(false) {
             return std::ptr::null_mut();
         }
-        System.alloc(l)
+        unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
+        unsafe { System.dealloc(p, l) }
     }
 }
 

@@ -82,11 +82,13 @@ pub fn maps() -> Vec<MapDescriptor> {
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 extern "C" fn bpftime_helper_allowed(id: i32) -> bool {
     HELPERS.with_borrow(|h| h.contains_key(&id))
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_helper_proto(
     id: i32,
     result: *mut Return,
@@ -97,20 +99,22 @@ unsafe extern "C" fn bpftime_helper_proto(
             return ptr::null();
         };
         // The caller supplies writable storage, not necessarily valid enum values.
-        result.write(p.result);
-        args.write(p.args);
+        unsafe { result.write(p.result) };
+        unsafe { args.write(p.args) };
         p.name.as_ptr()
     })
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 extern "C" fn bpftime_map_supported(ty: u32) -> bool {
     matches!(ty, 1 | 2 | 27) // hash, array, ring buffer
 }
 
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verifier_error(out: *mut String, data: *const u8, len: usize) -> bool {
-    out.write(String::from_utf8_lossy(slice::from_raw_parts(data, len)).into_owned());
+    unsafe { out.write(String::from_utf8_lossy(slice::from_raw_parts(data, len)).into_owned()) };
     false
 }
 
@@ -143,10 +147,12 @@ extern "C" {
     ) -> bool;
 }
 
+#[allow(unsafe_code)]
 pub fn verify(code: &[u64], section: &CStr) -> Result<(), String> {
     unsafe { verify_raw(code.as_ptr(), code.len(), section) }
 }
 
+#[allow(unsafe_code)]
 unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), String> {
     if n == 0 {
         return Err("Empty program".into());
@@ -169,7 +175,7 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
         ..Options::default()
     };
     let mut error = String::new();
-    let ok = MAPS.with_borrow(|maps| {
+    let ok = MAPS.with_borrow(|maps| unsafe {
         bpftime_prevail(
             code,
             n,
@@ -185,6 +191,7 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
 
 // Preload callbacks and instruction bytes are borrowed for this call only.
 #[no_mangle]
+#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verify_program(
     code: *const u64,
     n: usize,
@@ -200,7 +207,7 @@ unsafe extern "C" fn bpftime_verify_program(
     for group in 1..=3 {
         for i in 0.. {
             let mut id = 0;
-            let name = helper(group, i, &mut id);
+            let name = unsafe { helper(group, i, &mut id) };
             if name.is_null() {
                 break;
             }
@@ -213,7 +220,7 @@ unsafe extern "C" fn bpftime_verify_program(
                         _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
                     };
                     Prototype {
-                        name: CStr::from_ptr(name).to_owned(),
+                        name: unsafe { CStr::from_ptr(name) }.to_owned(),
                         result: Return::Integer,
                         args,
                     }
@@ -224,19 +231,19 @@ unsafe extern "C" fn bpftime_verify_program(
     HELPERS.replace(helpers);
     let mut maps = BTreeMap::new();
     for i in 0..n {
-        let insn = code.add(i).read_unaligned();
+        let insn = unsafe { code.add(i).read_unaligned() };
         if matches!(insn & 0xf0ff, 0x1018 | 0x2018) {
             let fd = (insn >> 32) as i32;
             let mut attr = [0; 4];
-            if map(fd, &mut attr) {
+            if unsafe { map(fd, &mut attr) } {
                 let [ty, key, value, max] = attr;
                 maps.insert(fd, [fd as u32, ty, key, value, max].into());
             }
         }
     }
     set_maps(maps.into_values().collect());
-    if let Err(err) = verify_raw(code, n, CStr::from_ptr(section)) {
-        report(err.as_ptr(), err.len());
+    if let Err(err) = unsafe { verify_raw(code, n, CStr::from_ptr(section)) } {
+        unsafe { report(err.as_ptr(), err.len()) };
         return false;
     }
     true

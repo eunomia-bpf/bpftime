@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use bpftime_runtime::bpftime_callback_state;
 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -8,10 +9,10 @@ macro_rules! wrap {
         #[no_mangle]
         unsafe extern "C" fn $wrapper($($arg: $ty),*) -> $ret {
             extern "C" { fn $real($($arg: $ty),*) -> $ret; }
-            if (*bpftime_callback_state()).signal_depth != 0 {
+            if unsafe { bpftime_callback_state().as_ref() }.is_some_and(|s| s.signal_depth != 0) {
                 CALLS.fetch_add(1, SeqCst);
             }
-            $real($($arg),*)
+            unsafe { $real($($arg),*) }
         }
     };
 }
@@ -30,10 +31,11 @@ unsafe extern "C" fn audit_calls(control: bool) -> u32 {
             fn free(p: Ptr);
         }
         let state = bpftime_callback_state();
-        (*state).signal_depth += 1;
-        let p = core::hint::black_box(malloc(32));
-        (*state).signal_depth -= 1;
-        free(p);
+        bpftime_runtime::return_if!(state.is_null(), 0);
+        unsafe { (*state).signal_depth += 1 };
+        let p = core::hint::black_box(unsafe { malloc(32) });
+        unsafe { (*state).signal_depth -= 1 };
+        unsafe { free(p) };
     }
     CALLS.swap(0, SeqCst)
 }

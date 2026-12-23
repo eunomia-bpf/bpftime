@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use bpftime_perf_event::support::*;
 use bpftime_runtime::*;
 use std::{
@@ -53,13 +54,13 @@ fn head(p: Ptr) -> *mut u64 {
     p.wrapping_add(1024).cast()
 }
 unsafe fn records(p: Ptr, size: usize) -> (Vec<(u32, u32)>, u64) {
-    let mut offset = *head(p).add(1);
-    let end = *head(p);
+    let mut offset = unsafe { *head(p).add(1) };
+    let end = unsafe { *head(p) };
     let mut samples = vec![];
     let mut lost = 0;
     while offset < end {
         let start = offset as usize % size;
-        let word = |i| p.add(page() + (start + i) % size).cast::<u32>().read();
+        let word = |i| unsafe { p.add(page() + (start + i) % size).cast::<u32>().read() };
         assert_eq!(start % 8, 0);
         let len = word(4) >> 16;
         match word(0) {

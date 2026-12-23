@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use std::{os::unix::fs::chown, time::Duration};
 
@@ -60,9 +61,7 @@ fn detach_pid(pid: i32, context: &str) -> i32 {
 }
 
 pub fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
-    if geteuid() != 0 {
-        return None;
-    }
+    return_if!(geteuid() != 0, None);
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let id = |key: &str| {
         let line = status.lines().find_map(|l| l.strip_prefix(key))?;

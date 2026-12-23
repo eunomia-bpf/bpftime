@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use linux::{OwnedFd, EBUSY, O_CLOEXEC};
 
@@ -17,7 +18,7 @@ extern "C" {
 }
 unsafe fn socket(server: bool) -> Option<OwnedFd> {
     let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
-    let fd = OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32)?;
+    let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
     addr[..2].copy_from_slice(&1u16.to_ne_bytes());
@@ -43,11 +44,11 @@ fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
     true
 }
 pub(super) unsafe fn forward_refresh(data: Args) -> bool {
-    if !data.is_null() && strnlen(data, MAX) > MAX - REFRESH_PREFIX.len() {
+    if !data.is_null() && unsafe { strnlen(data, MAX) } > MAX - REFRESH_PREFIX.len() {
         return false;
     }
-    socket(false).is_some_and(|fd| {
-        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, bytes(data));
+    unsafe { socket(false) }.is_some_and(|fd| {
+        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, unsafe { bytes(data) });
         linux!(48, 210, fd.as_raw(), 1, 0, 0, 0, 0);
         ok
     })
@@ -79,9 +80,7 @@ fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
         rc = update();
     }
     PENDING.store(false, SeqCst);
-    if rc == 0 {
-        return b"ok\n";
-    }
+    return_if!(rc == 0, b"ok\n");
     let err = if rc == BUSY { -EBUSY } else { rc };
     message(buf, [prefix, err.format_into(&mut NumBuffer::new()), "\n"])
 }
@@ -101,9 +100,7 @@ fn serve(client: OwnedFd) {
                 .into_iter()
                 .all(|opt| linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) == 0)
     };
-    if !allowed {
-        return;
-    }
+    return_if!(!allowed);
     let mut req = [0u8; MAX + 1];
     let mut n = 0;
     while n <= MAX {
@@ -133,10 +130,10 @@ fn serve(client: OwnedFd) {
 unsafe extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(SeqCst) {
         let fd = linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0);
-        if let Some(client) = OwnedFd::from_raw(fd as i32) {
+        if let Some(client) = unsafe { OwnedFd::from_raw(fd as i32) } {
             serve(client);
         } else if fd != EINTR && LISTENER.load(SeqCst) >= 0 {
-            usleep(10000);
+            unsafe { usleep(10000) };
         }
     }
     null_mut()
@@ -147,18 +144,18 @@ pub(super) fn stop_agent_ipc() {
 }
 pub(super) unsafe fn start_agent_ipc() -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if !bpftime_agent_injected.load(SeqCst) && !(*agent_config()).enable_agent_ipc
+    if !bpftime_agent_injected.load(SeqCst) && !unsafe { (*agent_config()).enable_agent_ipc }
         || STARTED.swap(true, SeqCst)
     {
         return false;
     }
-    let Some(fd) = socket(true) else { return false };
+    let fd = some_or_return!(unsafe { socket(true) }, false);
     LISTENER.store(fd.into_raw(), SeqCst);
     let mut tid = 0;
-    if pthread_create(&mut tid, null_mut(), worker, null_mut()) != 0 {
+    if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0 {
         stop_agent_ipc();
         return false;
     }
-    pthread_detach(tid);
+    unsafe { pthread_detach(tid) };
     true
 }

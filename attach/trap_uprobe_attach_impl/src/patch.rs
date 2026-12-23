@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use os::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
@@ -27,31 +28,23 @@ struct Page {
 
 // Return the original permissions and the number of contiguous readable
 // bytes from addr. Adjacent mappings can have different write/execute bits.
-#[forbid(unsafe_code)]
 fn mapping(addr: usize) -> Option<(i32, usize)> {
     let maps = OwnedFd::open(c"/proc/self/maps", 0)?;
     read_mapping(addr, |buf| maps.read(buf))
 }
 
-#[forbid(unsafe_code)]
 fn read_mapping(addr: usize, fill: impl FnMut(&mut [u8]) -> usize) -> Option<(i32, usize)> {
     let mut prot = None;
     let mut end = addr as u64;
     bpftime_attach_common::headers::<512>(fill, |lo, hi, [r, w, x, _], _| {
-        if hi <= end {
-            return false;
-        }
-        if lo > end {
-            return true;
-        }
+        return_if!(hi <= end, false);
+        return_if!(lo > end, true);
         prot.get_or_insert_with(|| {
             (i32::from(r == b'r') * PROT_READ)
                 | (i32::from(w == b'w') * PROT_WRITE)
                 | (i32::from(x == b'x') * PROT_EXEC)
         });
-        if r != b'r' {
-            return true;
-        }
+        return_if!(r != b'r', true);
         end = hi;
         false
     });
@@ -90,9 +83,7 @@ impl Page {
 pub fn slot(size: u32, insn: Option<Instruction>) -> Result<MappedRegion, i32> {
     let size = size as usize;
     let n = insn.map_or(0, |i| i.len);
-    if n.saturating_add(4) > size {
-        return Err(-os::EIO);
-    }
+    return_if!(n.saturating_add(4) > size, Err(-os::EIO));
     let page = MappedRegion::writable(size)?;
     let p = page.as_ptr();
     // Both words fit in the fresh page; the breakpoint need not be aligned.
@@ -118,7 +109,6 @@ pub struct Code {
 }
 
 impl Code {
-    #[forbid(unsafe_code)]
     pub fn new(addr: usize, insn: Instruction, prot: i32) -> Result<Self, i32> {
         let size = page_size()?;
         let len = size as usize;
@@ -154,9 +144,7 @@ impl Code {
     // Track actual instruction and permission state separately. Even a
     // successful retry must propagate the original restoration error.
     pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
-        if arm && self.armed.load(Relaxed) {
-            return Ok(());
-        }
+        return_if!(arm && self.armed.load(Relaxed), Ok(()));
         let mut writable = 0;
         let mut result = self.pages().try_for_each(|page| {
             page.set(PROT_WRITE)?;
@@ -165,7 +153,7 @@ impl Code {
         });
         if result.is_ok() {
             let i = self.insn;
-            patch(self.addr, if arm { i.trap } else { i.orig }, i.len);
+            unsafe { patch(self.addr, if arm { i.trap } else { i.orig }, i.len) };
             self.armed.store(arm, Relaxed);
         }
         for page in self.pages().take(writable) {
@@ -183,7 +171,8 @@ impl Code {
 // instruction can span distinct mappings, so read each byte independently.
 pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
     let (prot, limit) = mapping(addr).ok_or(-os::EIO)?;
-    let byte = |i: usize| (addr != 0 && i < limit).then(|| ((addr + i) as *const u8).read());
+    let byte =
+        |i: usize| (addr != 0 && i < limit).then(|| unsafe { ((addr + i) as *const u8).read() });
     #[cfg(target_arch = "x86_64")]
     let insn = arch::decode(byte);
     #[cfg(not(target_arch = "x86_64"))]
@@ -192,17 +181,12 @@ pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[forbid(unsafe_code)]
 fn instruction(addr: usize, byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
     let alignment = if cfg!(target_arch = "aarch64") { 4 } else { 2 };
-    if !addr.is_multiple_of(alignment) {
-        return None;
-    }
+    return_if!(!addr.is_multiple_of(alignment), None);
     let lo = [byte(0)?, byte(1)?];
     #[cfg(target_arch = "riscv64")]
-    if lo[0] & 3 != 3 {
-        return arch::decode(u16::from_ne_bytes(lo).into());
-    }
+    return_if!(lo[0] & 3 != 3, arch::decode(u16::from_ne_bytes(lo).into()));
     arch::decode(u32::from_ne_bytes([lo[0], lo[1], byte(2)?, byte(3)?]))
 }
 #[cfg(target_arch = "x86_64")]
@@ -217,17 +201,21 @@ unsafe fn flush(addr: usize, len: usize) {
         fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
     }
     #[cfg(target_arch = "aarch64")]
-    __clear_cache(addr, addr + len);
+    unsafe {
+        __clear_cache(addr, addr + len)
+    };
     #[cfg(target_arch = "riscv64")]
-    __riscv_flush_icache(addr, addr + len, 0);
+    unsafe {
+        __riscv_flush_icache(addr, addr + len, 0)
+    };
 }
 
 unsafe fn patch(addr: usize, data: u32, len: usize) {
     #[cfg(target_arch = "riscv64")]
     if len == 2 || addr & 3 != 0 {
         let half = |p, v| {
-            AtomicU16::from_ptr(p as *mut u16).store(v, Release);
-            flush(addr, len);
+            unsafe { AtomicU16::from_ptr(p as *mut u16) }.store(v, Release);
+            unsafe { flush(addr, len) };
         };
         if len == 4 {
             // Every intermediate fetch must see a complete compressed trap.
@@ -241,8 +229,10 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
     type Word = AtomicU8;
     #[cfg(not(target_arch = "x86_64"))]
     type Word = AtomicU32;
-    Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
-    flush(addr, len);
+    unsafe {
+        Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
+        flush(addr, len);
+    }
 }
 
 #[test]

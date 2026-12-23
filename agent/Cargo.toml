@@ -15,8 +15,8 @@ bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
 bpftime_runtime = { path = "../runtime", features = ["std"] }
 bpftime_attach_base = { path = "../attach/base_attach_impl" }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bpftime_inline_hook"))'] }
+[lints]
+workspace = true
 
 [features]
 default = ["bpftime_frida"]

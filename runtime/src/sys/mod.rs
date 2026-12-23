@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Platform calls and raw views of preallocated shared storage.
 mod atomic;
 mod bpf;

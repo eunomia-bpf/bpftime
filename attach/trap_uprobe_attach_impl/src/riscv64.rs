@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 use super::Instruction;
 
 pub type Gprs = Regs;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 use core::ffi::CStr;
 use core::ptr;
@@ -34,55 +35,52 @@ fn complete_map_file_names_only() {
 /// Supply a terminated name and a writable path buffer.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_uprobe_path(name: Str, buf: *mut Path) -> Str {
-    if name.is_null() || buf.is_null() {
-        return ptr::null();
-    }
+    return_if!(name.is_null() || buf.is_null(), ptr::null());
     // The caller may pass the same storage for input and output.
-    let Some((pid, lo, hi)) = map_file(cstr(name)) else {
-        return name;
-    };
-    if pid == getpid() as u32 && lo < hi && maps::resolve(lo, hi, &mut *buf) {
+    let (pid, lo, hi) = some_or_return!(map_file(unsafe { cstr(name) }), name);
+    if pid == unsafe { getpid() } as u32 && lo < hi && maps::resolve(lo, hi, unsafe { &mut *buf }) {
         buf.cast()
     } else {
         ptr::null()
     }
 }
 unsafe fn cstr<'a>(name: Str) -> &'a CStr {
-    name.as_ref().map_or(c"", |_| CStr::from_ptr(name))
+    unsafe { name.as_ref() }.map_or(c"", |_| unsafe { CStr::from_ptr(name) })
 }
 
 /// # Safety
 /// Non-null names must be valid C strings.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_local_symbol(name: Str) -> Addr {
-    name.as_ref()
-        .map_or(ptr::null_mut(), |_| lookup(cstr(name), true) as Addr)
+    unsafe { name.as_ref() }.map_or(ptr::null_mut(), |_| {
+        lookup(unsafe { cstr(name) }, true) as Addr
+    })
 }
 
 #[no_mangle]
 unsafe extern "C" fn get_module_base_addr(name: Str) -> Addr {
-    lookup(cstr(name), false) as Addr
+    lookup(unsafe { cstr(name) }, false) as Addr
 }
 
 #[no_mangle]
 unsafe extern "C" fn resolve_function_addr_by_module_offset(name: Str, offset: usize) -> Addr {
-    maps::offset(cstr(name), offset, lookup).unwrap_or(0) as Addr
+    maps::offset(unsafe { cstr(name) }, offset, lookup).unwrap_or(0) as Addr
 }
 
 #[no_mangle]
 unsafe extern "C" fn module_mapped_extent(name: Str) -> usize {
-    maps::ranges(cstr(name), None)
+    maps::ranges(unsafe { cstr(name) }, None)
 }
 
 #[no_mangle]
 unsafe extern "C" fn module_contains_address(name: Str, addr: usize) -> bool {
-    maps::ranges(cstr(name), Some(addr)) != 0
+    maps::ranges(unsafe { cstr(name) }, Some(addr)) != 0
 }
 
 unsafe fn is_module_mapped(p: Str) -> bool {
-    let name = cstr(p);
+    let name = unsafe { cstr(p) };
     match map_file(name) {
-        Some((pid, lo, hi)) => pid == getpid() as u32 && lo < hi && mapped_range(lo, hi),
+        Some((pid, lo, hi)) => pid == unsafe { getpid() } as u32 && lo < hi && mapped_range(lo, hi),
         None => lookup(name, false) != 0,
     }
 }
@@ -99,47 +97,45 @@ fn mapped_range(lo: u64, hi: u64) -> bool {
 /// # Safety
 /// A non-null name must be a valid C string.
 pub unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
-    name.is_null() || *name == 0 || is_module_mapped(name)
+    name.is_null() || unsafe { *name } == 0 || unsafe { is_module_mapped(name) }
 }
 /// # Safety
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-    if arg.is_null() || out.is_null() {
-        return -22;
-    }
-    let bytes = cstr(arg).to_bytes();
+    return_if!(arg.is_null() || out.is_null(), -22);
+    let bytes = unsafe { cstr(arg) }.to_bytes();
     let mut small = [0; 256];
     // A map_files name can expand to a full pathname.
     if bytes.len() < small.len() && !bytes.starts_with(b"/proc/") {
-        return bpftime_uprobe_target(arg, small.as_mut_ptr(), out);
+        return unsafe { bpftime_uprobe_target(arg, small.as_mut_ptr(), out) };
     }
     let mut large = LongPath::default();
     let Some(path) = large.get() else {
-        *out = ptr::null_mut();
+        unsafe { *out = ptr::null_mut() };
         return -12;
     };
-    bpftime_uprobe_target(arg, path.as_mut_ptr(), out)
+    unsafe { bpftime_uprobe_target(arg, path.as_mut_ptr(), out) }
 }
 /// # Safety
 /// Supply disjoint input, address slot and space for the terminated module
 /// name (4096 bytes for map_files, which may expand during resolution).
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_uprobe_target(arg: Str, path: *mut u8, out: *mut Addr) -> i32 {
-    target::parse(arg, path, out, |path, key| {
-        let module = bpftime_uprobe_path(path.cast(), path.cast());
-        if module.is_null() {
-            return Err(-2);
-        }
-        if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
-            let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
-            Ok(resolve_function_addr_by_module_offset(module, offset))
-        } else {
-            #[cfg(feature = "inline-hook")]
-            return Ok(find(Some(CStr::from_ptr(module)), Some(key)) as Addr);
-            #[cfg(not(feature = "inline-hook"))]
-            Err(-22)
-        }
-    })
+    unsafe {
+        target::parse(arg, path, out, |path, key| {
+            let module = bpftime_uprobe_path(path.cast(), path.cast());
+            return_if!(module.is_null(), Err(-2));
+            if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
+                let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
+                Ok(resolve_function_addr_by_module_offset(module, offset))
+            } else {
+                #[cfg(feature = "inline-hook")]
+                return Ok(find(Some(CStr::from_ptr(module)), Some(key)) as Addr);
+                #[cfg(not(feature = "inline-hook"))]
+                Err(-22)
+            }
+        })
+    }
 }
 
 #[cfg(not(feature = "inline-hook"))]
@@ -166,15 +162,13 @@ mod loader {
     }
 
     unsafe extern "C" fn capture(m: &elf::Module, _: usize, data: Addr) -> i32 {
-        let b = &mut *data.cast::<Batch>();
+        let b = unsafe { &mut *data.cast::<Batch>() };
         if b.skip > 0 {
             b.skip -= 1;
             return 0;
         }
-        let Some(slot) = b.bases.get_mut(b.count) else {
-            return 1;
-        };
-        let name = cstr(m.name).to_bytes_with_nul();
+        let slot = some_or_return!(b.bases.get_mut(b.count), 1);
+        let name = unsafe { cstr(m.name) }.to_bytes_with_nul();
         let exe = b.count == 0 && name.len() == 1 && b.exe > 0;
         let len = if exe { b.exe } else { name.len() };
         let Some(dst) = b.path.split_off_mut(..len) else {
@@ -189,7 +183,7 @@ mod loader {
         let mut base = usize::MAX;
         if !b.symbols {
             for i in 0..m.count {
-                let p = elf::program(&*m.headers.add(i as usize));
+                let p = elf::program(unsafe { &*m.headers.add(i as usize) });
                 if p.kind == 1 {
                     // PT_LOAD
                     base = base.min(m.bias.wrapping_add(p.vaddr).wrapping_sub(p.offset));
@@ -208,9 +202,7 @@ mod loader {
             let dst = path.as_mut_ptr();
             let n =
                 unsafe { linux!(267, 78, -100isize, src, dst, path.len(), 0, 0) }.max(0) as usize;
-            let Some(end) = path.get_mut(n) else {
-                return usize::MAX;
-            };
+            let end = some_or_return!(path.get_mut(n), usize::MAX);
             *end = 0;
             exe = n + 1;
         }
@@ -228,18 +220,14 @@ mod loader {
 
     #[no_mangle]
     unsafe extern "C" fn find_module_export_by_name(module: Str, symbol: Str) -> Addr {
-        if symbol.is_null() {
-            return ptr::null_mut();
-        }
-        if cstr(module).is_empty() {
-            return dlsym(ptr::null_mut(), symbol);
-        }
-        let handle = dlopen(module, 1 | 4); // RTLD_LAZY | RTLD_NOLOAD
-        if handle.is_null() {
-            return ptr::null_mut();
-        }
-        let p = dlsym(handle, symbol);
-        dlclose(handle);
+        return_if!(symbol.is_null(), ptr::null_mut());
+        return_if!(unsafe { cstr(module) }.is_empty(), unsafe {
+            dlsym(ptr::null_mut(), symbol)
+        });
+        let handle = unsafe { dlopen(module, 1 | 4) }; // RTLD_LAZY | RTLD_NOLOAD
+        return_if!(handle.is_null(), ptr::null_mut());
+        let p = unsafe { dlsym(handle, symbol) };
+        unsafe { dlclose(handle) };
         p
     }
 
@@ -292,7 +280,6 @@ fn lookup(name: &CStr, symbol: bool) -> usize {
 
 // An unqualified symbol searches every image. An empty module names the executable.
 #[cfg(feature = "inline-hook")]
-#[forbid(unsafe_code)]
 fn find(module: Option<&CStr>, sym: Option<&CStr>) -> usize {
     let module = module.map_or(c"", |m| if m.is_empty() { c"/proc/self/exe" } else { m });
     let mut pc = 0;
@@ -304,7 +291,6 @@ fn find(module: Option<&CStr>, sym: Option<&CStr>) -> usize {
 }
 
 #[cfg(feature = "inline-hook")]
-#[forbid(unsafe_code)]
 fn lookup(name: &CStr, sym: bool) -> usize {
     find((!sym).then_some(name), sym.then_some(name))
 }

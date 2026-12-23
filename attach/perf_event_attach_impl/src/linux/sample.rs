@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use super::*;
 
 impl State {
@@ -110,9 +111,7 @@ impl State {
         let clients = pids.get(..registered).unwrap_or_default();
         for main in [true, false] {
             for &t in tasks.iter() {
-                if self.wall.len() == 2048 {
-                    return;
-                }
+                return_if!(self.wall.len() == 2048);
                 if (t.pid == t.tid) == main && (t.spec.target > 0 || clients.contains(&t.pid)) {
                     self.wall.push(t);
                 }
@@ -166,9 +165,7 @@ impl Entry {
             attr[11] = stack as u64;
             fd = open(&attr);
         }
-        if fd < 0 {
-            return Err(0);
-        }
+        return_if!(fd < 0, Err(0));
         let min = min_ring_pages(stack, page);
         loop {
             let size = pages * page;
@@ -203,7 +200,6 @@ pub(super) fn min_ring_pages(stack: u32, page: usize) -> usize {
 }
 pub(super) const SP: usize = if cfg!(target_arch = "x86_64") { 7 } else { 31 };
 const PC: usize = SP + 1;
-#[forbid(unsafe_code)]
 fn words<const N: usize>(bytes: &mut &[u8]) -> Option<[u64; N]> {
     let head = bytes.split_off(..N * 8)?;
     Some(head.as_chunks().0.first_chunk()?.map(u64::from_ne_bytes))
@@ -211,7 +207,6 @@ fn words<const N: usize>(bytes: &mut &[u8]) -> Option<[u64; N]> {
 
 type Regs = [u64; REGS];
 pub(super) type Frame<'a> = (Task, Regs, u64, &'a [u8]);
-#[forbid(unsafe_code)]
 pub(super) fn registers(r: Regs, period: u64) -> [u64; REGS + 3] {
     // perf register order -> bpf_perf_event_data (pt_regs, period, addr).
     #[cfg(target_arch = "x86_64")]
@@ -234,7 +229,6 @@ pub(super) fn registers(r: Regs, period: u64) -> [u64; REGS + 3] {
     }
 }
 impl Task {
-    #[forbid(unsafe_code)]
     fn wall<'a>(&self, now: u64, buf: &'a mut [u8]) -> Option<Frame<'a>> {
         let (pid, tid) = (self.pid, self.tid);
         let mut line = [0; 256];
@@ -262,7 +256,6 @@ impl Task {
     }
 }
 impl Entry {
-    #[forbid(unsafe_code)]
     fn sample<'a>(&self, mut rest: &'a [u8]) -> Option<Frame<'a>> {
         let [_, ip, ids, time, abi] = words(&mut rest)?;
         let mut task = self.task;
@@ -295,9 +288,7 @@ fn advance(cursor: &mut usize, len: usize) -> usize {
 impl State {
     pub(super) fn drain(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
         let n = self.entries.len();
-        if n == 0 {
-            return;
-        }
+        return_if!(n == 0);
         let start = advance(&mut self.cursor, n);
         let mut left = 256;
         let (before, after) = self.entries.split_at_mut(start);
@@ -350,13 +341,10 @@ impl State {
             }
         }
     }
-    #[forbid(unsafe_code)]
     pub(super) fn sample_wall(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
         let now = clock(1);
         let n = self.wall.len();
-        if n == 0 || now == 0 {
-            return;
-        }
+        return_if!(n == 0 || now == 0);
         let stack = &mut self.scratch[..stack_bytes().min(8192) as usize];
         let main = self.wall.partition_point(|t| t.pid == t.tid);
         let (mut left, mut background) = (256, 16);

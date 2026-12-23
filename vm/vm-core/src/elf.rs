@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The ELF64 subset emitted for a single native program. Both ends check it:
 //! the producer can decline unsupported output, the consumer rejects bad input.
-#![forbid(unsafe_code)]
 
 fn field<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
     bytes.get(off..)?.first_chunk().copied()

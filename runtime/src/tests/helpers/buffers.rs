@@ -37,7 +37,7 @@ fn xdp_adjustments() {
 
 unsafe fn map(ty: i32, key_size: u32, value_size: u32, max_ents: u32) -> i32 {
     let attr = crate::tests::attr(ty, key_size, value_size, max_ents);
-    let fd = bpftime_maps_create(-1, c"test".as_ptr(), attr);
+    let fd = unsafe { bpftime_maps_create(-1, c"test".as_ptr(), attr) };
     assert!(fd >= 0, "{fd}");
     fd
 }
@@ -47,9 +47,7 @@ fixture!(shared, ring_tail_wrap, || unsafe {
     extern "C" fn drain(ctx: Ptr, data: Ptr, len: usize) -> i32 {
         unsafe {
             let next = &mut *ctx.cast::<u64>();
-            if len != 48 || data.cast::<u64>().read() != *next {
-                return -1;
-            }
+            return_if!(len != 48 || data.cast::<u64>().read() != *next, -1);
             *next += 1;
         }
         0
@@ -95,9 +93,9 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     // The test backend supplies only frames. The runtime owns the walk,
     // byte limits, stack map storage and collision policy.
     unsafe extern "C" fn walk(obj: Ptr, out: *mut u64, cap: usize) -> i32 {
-        let frames = &*obj.cast::<std::vec::Vec<u64>>();
+        let frames = unsafe { &*obj.cast::<std::vec::Vec<u64>>() };
         let n = frames.len().min(cap);
-        copy_nonoverlapping(frames.as_ptr(), out, n);
+        unsafe { copy_nonoverlapping(frames.as_ptr(), out, n) };
         n as i32
     }
     // Install only a stack provider. No program or VM is needed for a walk.

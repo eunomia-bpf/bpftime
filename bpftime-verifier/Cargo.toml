@@ -9,3 +9,6 @@ crate-type = ["rlib"]
 
 [build-dependencies]
 bpftime_build = { path = "../tools/build" }
+
+[lints]
+workspace = true

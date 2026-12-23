@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
 #[cfg(not(all(test, native_tests)))]
@@ -55,59 +56,54 @@ unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
     if !matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2) || name == 0 {
         return None;
     }
-    let path = CStr::from_ptr(name as Name);
+    let path = unsafe { CStr::from_ptr(name as Name) };
     if nr != READLINKAT {
         let writable = nr == OPENAT && utils::writable(c as i32);
         let mut out = [0; 4096];
         if utils::redirect(path, writable, &mut out).is_some() {
-            return Some(raw(nr, AT_FDCWD, out.as_ptr() as i64, c, d, e, f));
+            return Some(unsafe { raw(nr, AT_FDCWD, out.as_ptr() as i64, c, d, e, f) });
         }
     }
-    if matches!(nr, ACCESS | ACCESS2) {
-        return None;
-    }
+    return_if!(matches!(nr, ACCESS | ACCESS2), None);
     let link = maps::parse(path.to_bytes())?;
     let mut out = Resolution::EMPTY;
-    if rootless_map_files::resolve(link, &mut out).is_none() {
-        return Some(-1);
-    }
+    return_if!(
+        rootless_map_files::resolve(link, &mut out).is_none(),
+        Some(-1)
+    );
     if nr == READLINKAT {
         let name = CStr::from_bytes_until_nul(&out.logical).ok()?;
         let n = name.count_bytes().min(d as usize);
-        if c == 0 {
-            return Some(-14);
-        }
-        core::ptr::copy_nonoverlapping(out.logical.as_ptr(), c as *mut u8, n);
+        return_if!(c == 0, Some(-14));
+        unsafe { core::ptr::copy_nonoverlapping(out.logical.as_ptr(), c as *mut u8, n) };
         return Some(n as i64);
     }
-    Some(raw(nr, fd, out.accessible.as_ptr() as i64, c, d, e, f))
+    Some(unsafe { raw(nr, fd, out.accessible.as_ptr() as i64, c, d, e, f) })
 }
 unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
     let [a, b, c, ..] = args;
-    if nr == BPF && a == 36 {
-        return -22;
-    }
+    return_if!(nr == BPF && a == 36, -22);
     if nr == STATFS
         && a != 0
         && b != 0
         && matches!(
-            CStr::from_ptr(a as Name).to_bytes(),
+            unsafe { CStr::from_ptr(a as Name) }.to_bytes(),
             b"/sys/kernel/tracing" | b"/sys/kernel/debug/tracing"
         )
     {
         // Linux statfs on both supported LP64 targets.
         let mut stat = [0i64; 15];
         stat[0] = 0x74726163;
-        (b as *mut [i64; 15]).write_unaligned(stat);
+        unsafe { (b as *mut [i64; 15]).write_unaligned(stat) };
         return 0;
     }
-    if let Some(rc) = redirected(nr, args) {
+    if let Some(rc) = unsafe { redirected(nr, args) } {
         return rc;
     }
     // Like the preload entry points, workers must enter the kernel unlocked.
     #[cfg(all(feature = "context", any(not(test), native_tests)))]
     match nr {
-        BPF => return context::bpf::handle(a as i32, b as Ptr, c as usize, _tid).into(),
+        BPF => return unsafe { context::bpf::handle(a as i32, b as Ptr, c as usize, _tid) }.into(),
         CLOSE => return context::fd::close_local(a as i32).into(),
         DUP => return context::fd::dup_local(a as i32, None).into(),
         33 if X86 && a as i32 != b as i32 => {
@@ -117,7 +113,7 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], _tid: u32) -> i64 {
         FCNTL => return context::fd::dup_local(a as i32, Some((b as i32, c))).into(),
         _ => {}
     }
-    passthrough(nr, args)
+    unsafe { passthrough(nr, args) }
 }
 fn send(fd: i64, mut resp: Response) {
     loop {
@@ -147,7 +143,7 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
     };
     loop {
         let mut req = Request::default();
-        match raw(IOCTL, fd, RECV, &raw mut req as i64, 0, 0, 0) {
+        match unsafe { raw(IOCTL, fd, RECV, &raw mut req as i64, 0, 0, 0) } {
             -4 | -2 => continue,
             n if n < 0 => return null_mut(),
             _ => {}
@@ -158,10 +154,10 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
         };
         // Never dereference child pointers or mutate the parent's fd table
         // on behalf of a forked process that inherited the filter.
-        if raw(TGKILL, owner as i64, req.pid.into(), 0, 0, 0, 0) != 0 {
+        if unsafe { raw(TGKILL, owner as i64, req.pid.into(), 0, 0, 0, 0) } != 0 {
             resp.flags = CONTINUE;
         } else {
-            let result = dispatch(req.nr.into(), req.args, req.pid);
+            let result = unsafe { dispatch(req.nr.into(), req.args, req.pid) };
             if (-4095..0).contains(&result) {
                 resp.error = result as i32
             } else {
@@ -189,7 +185,6 @@ macro_rules! filter {
           $($rule)* ALLOW]
     };
 }
-#[forbid(unsafe_code)]
 const FILTER: &[Insn] = filter! {
     BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
     CLOSE, DUP, DUP3;
@@ -223,9 +218,10 @@ fn listen() -> Option<i32> {
     for _ in 0..4 {
         let mut tid = 0;
         unsafe {
-            if pthread_create(&mut tid, null_mut(), worker, owner) != 0 {
-                return None;
-            }
+            return_if!(
+                pthread_create(&mut tid, null_mut(), worker, owner) != 0,
+                None
+            );
             pthread_detach(tid);
         }
     }
@@ -233,16 +229,12 @@ fn listen() -> Option<i32> {
         len: FILTER.len() as u16,
         filter: FILTER.as_ptr(),
     };
-    if unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0 {
-        return None;
-    }
+    return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
     let fd = unsafe { raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0) };
     (fd >= 0).then_some(fd as i32)
 }
 pub(super) fn install() -> bool {
-    if !utils::present(c"BPFTIME_GO_SECCOMP") {
-        return false;
-    }
+    return_if!(!utils::present(c"BPFTIME_GO_SECCOMP"), false);
     let fd = listen();
     LISTENER.store(fd.unwrap_or(-2), Release);
     wake_word(LISTENER.as_ptr().cast(), i32::MAX);

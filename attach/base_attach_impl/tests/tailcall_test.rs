@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 use bpftime_perf_event::support::*;
 use bpftime_runtime::*;
 use std::sync::atomic::Ordering::*;

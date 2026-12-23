@@ -1,6 +1,8 @@
+#![allow(unsafe_code)]
 //! Kernel-shared arrays use the same slab header across processes. Only the
 //! opening process owns the descriptor, mmap and device registration.
 use super::device;
+use bpftime_runtime::return_if;
 use std::{
     ffi::c_void,
     mem::size_of_val,
@@ -83,9 +85,7 @@ impl Array {
     fn with_view<T>(&self, f: impl FnOnce(&mut View) -> T) -> Result<T, i32> {
         let mut slot = VIEWS[self.slot as usize].lock().unwrap();
         if let Slot::Open(v) = &mut *slot {
-            if v.token == self.token {
-                return Ok(f(v));
-            }
+            return_if!(v.token == self.token, Ok(f(v)));
         }
         *slot = Slot::Empty;
         let fd = bpf_map_get_fd_by_id(self.id);
@@ -102,12 +102,8 @@ impl Array {
         let mut view = unsafe {
             let owned = OwnedFd::from_raw_fd(fd);
             let rc = bpf_obj_get_info_by_fd(fd, &mut info, &mut len);
-            if rc < 0 {
-                return Err(rc);
-            }
-            if info[2..5] != [4, self.size, self.count] {
-                return Err(-22);
-            }
+            return_if!(rc < 0, Err(rc));
+            return_if!(info[2..5] != [4, self.size, self.count], Err(-22));
             let bytes = (self.size as usize)
                 .next_multiple_of(8)
                 .checked_mul(self.count as usize)
@@ -129,14 +125,12 @@ impl Array {
         Ok(result)
     }
     pub unsafe fn address(p: *mut Self) -> u64 {
-        let array = &*p;
-        if !array.external {
-            return device::device_pointer(array.data(p));
-        }
+        let array = unsafe { &*p };
+        return_if!(!array.external, device::device_pointer(array.data(p)));
         array
             .with_view(|v| {
-                v.registered =
-                    v.registered || (v.base != 0 && cuMemHostRegister_v2(v.base, v.bytes, 3) == 0);
+                v.registered = v.registered
+                    || (v.base != 0 && (unsafe { cuMemHostRegister_v2(v.base, v.bytes, 3) }) == 0);
                 if v.registered {
                     device::device_pointer(v.base as _)
                 } else {
@@ -146,32 +140,26 @@ impl Array {
             .unwrap_or(0)
     }
     pub unsafe fn access(p: *mut Self, i: u32, op: Op) -> Result<*mut u8, i32> {
-        let array = &*p;
-        if i >= array.count {
-            return Err(-2);
-        }
+        let array = unsafe { &*p };
+        return_if!(i >= array.count, Err(-2));
         let size = array.size as usize;
         let direct = |base: *mut u8| {
-            let p = base.add(i as usize * size);
+            let p = unsafe { base.add(i as usize * size) };
             match op {
                 Op::Lookup => (),
-                Op::Update(src, _) => ptr::copy(src, p, size),
-                Op::Delete => p.write_bytes(0, size),
+                Op::Update(src, _) => unsafe { ptr::copy(src, p, size) },
+                Op::Delete => unsafe { p.write_bytes(0, size) },
             }
             Ok(p)
         };
-        if !array.external {
-            return direct(array.data(p));
-        }
+        return_if!(!array.external, direct(array.data(p)));
         array.with_view(|v| {
-            if v.base != 0 {
-                return direct(v.base as _);
-            }
+            return_if!(v.base != 0, direct(v.base as _));
             let fd = v.fd.as_raw_fd();
             let rc = match op {
-                Op::Lookup => bpf_map_lookup_elem(fd, &i, array.data(p)),
-                Op::Update(src, flags) => bpf_map_update_elem(fd, &i, src, flags),
-                Op::Delete => bpf_map_delete_elem(fd, &i),
+                Op::Lookup => unsafe { bpf_map_lookup_elem(fd, &i, array.data(p)) },
+                Op::Update(src, flags) => unsafe { bpf_map_update_elem(fd, &i, src, flags) },
+                Op::Delete => unsafe { bpf_map_delete_elem(fd, &i) },
             };
             (rc >= 0).then(|| array.data(p)).ok_or(rc)
         })?

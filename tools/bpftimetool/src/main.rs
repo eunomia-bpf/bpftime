@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     std::process::exit(bpftimetool::cli::main(

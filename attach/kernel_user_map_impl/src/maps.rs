@@ -35,13 +35,11 @@ struct Map {
     slots: u32,
     next: AtomicUsize,
 }
-#[forbid(unsafe_code)]
 fn stride(size: u32) -> usize {
     (size as usize + 7) & !7
 }
 // Local arrays store dense elements. Kernel lookups rotate through aligned
 // copies, targeting 256 KiB while retaining at least 16 full-width values.
-#[forbid(unsafe_code)]
 fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && (a.kernel_bpf_map_id as i32) <= 0 {
         return (a.value_size as usize * a.max_ents as usize, 0, 1);
@@ -58,16 +56,12 @@ fn layout(a: Attr) -> (usize, usize, i32) {
     (width, slots, cpus)
 }
 
-#[forbid(unsafe_code)]
 fn size(a: Attr) -> usize {
-    if a.ty == PERF {
-        return size_of::<perf::Perf>();
-    }
+    return_if!(a.ty == PERF, size_of::<perf::Perf>());
     let (width, slots, _) = layout(a);
     size_of::<Map>().saturating_add(width.saturating_mul(slots.max(1)))
 }
 
-#[forbid(unsafe_code)]
 fn map(slot: u32, a: Attr) -> Map {
     let id = a.kernel_bpf_map_id as i32;
     let (bytes, slots, cpus) = layout(a);
@@ -129,7 +123,6 @@ static LOCAL: [Local; SLOTS] = [const {
 // Bound the child scan before a pin or retirement can become visible.
 static LOCAL_END: AtomicUsize = AtomicUsize::new(0);
 
-#[forbid(unsafe_code)]
 fn local_slot(slot: u32) -> Option<&'static Local> {
     let i = slot as usize;
     let slot = LOCAL.get(i)?;
@@ -146,7 +139,7 @@ unsafe fn after_fork() {
         if slot.users.load(Relaxed) != 0 {
             if matches!(slot.handle.load(Relaxed), 0 | BUSY) {
                 // Publication may have been interrupted mid-write.
-                slot.array.get().write(MappedRegion::default());
+                unsafe { slot.array.get().write(MappedRegion::default()) };
                 slot.handle.store(0, Relaxed);
             }
             slot.users.store(0, Relaxed);
@@ -180,9 +173,7 @@ impl Local {
     }
 
     fn clear(&self, handle: u64) {
-        if handle == 0 {
-            return;
-        }
+        return_if!(handle == 0);
         self.set_region(MappedRegion::default());
         let fd = (handle as u32 - 1) as i32;
         if Fd::query(fd).is_some_and(|info| info.id == (handle >> 32) as i32) {
@@ -210,16 +201,14 @@ impl Local {
     // A different process may have recycled the shared slot without
     // running destroy here. Retire both the mapping and the descriptor.
     #[inline(always)]
-    #[forbid(unsafe_code)]
     fn get_or_open(&self, id: i32, open: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let cached = self.handle.load(SeqCst);
         // A warm hit needs only the published id and fd. Validate before close.
-        if cached == BUSY {
-            return Err(-EBUSY);
-        }
-        if cached != 0 && (cached >> 32) as i32 == id {
-            return Ok((cached as u32 - 1) as i32);
-        }
+        return_if!(cached == BUSY, Err(-EBUSY));
+        return_if!(
+            cached != 0 && (cached >> 32) as i32 == id,
+            Ok((cached as u32 - 1) as i32)
+        );
         self.handle
             .compare_exchange(cached, BUSY, SeqCst, Acquire)
             .map_err(|_| -EBUSY)?;
@@ -236,7 +225,6 @@ impl Local {
     }
 }
 
-#[forbid(unsafe_code)]
 impl Map {
     fn lookup_slot<T>(&self, size: u32, f: impl FnOnce(usize) -> Result<T, i32>) -> Result<T, i32> {
         let n = match self.ty {
@@ -316,27 +304,23 @@ enum Operation {
 // the original libbpf error. Keep the descriptor pinned through the last use.
 #[inline(always)]
 unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32> {
-    if matches!(ty, PERF | ARRAY) && k.is_null() {
-        return Err(-EINVAL);
-    }
-    let index = || k.cast::<u32>().read_unaligned();
+    return_if!(matches!(ty, PERF | ARRAY) && k.is_null(), Err(-EINVAL));
+    let index = || unsafe { k.cast::<u32>().read_unaligned() };
     if ty == PERF {
         let i = index();
-        return (i <= i32::MAX as u32 && i < (*p.cast::<perf::Perf>()).count)
+        return (i <= i32::MAX as u32 && i < unsafe { (*p.cast::<perf::Perf>()).count })
             .then_some(p.cast())
             .ok_or(-EINVAL);
     }
-    if matches!(op, Update(v, _) if v.is_null()) {
-        return Err(-EINVAL);
-    }
-    let m = &*p.cast::<Map>();
+    return_if!(matches!(op, Update(v, _) if v.is_null()), Err(-EINVAL));
+    let m = unsafe { &*p.cast::<Map>() };
     let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
     let (pin, fd);
     let (base, size, count, step, mapped) = if m.ty == ARRAY && m.id <= 0 {
         (values, m.size, m.count, m.size as usize, None)
     } else {
         (pin, fd) = m.local()?;
-        let MappedRegion(base, size, count) = *pin.0.array.get();
+        let &MappedRegion(base, size, count) = unsafe { &*pin.0.array.get() };
         if m.ty != ARRAY || base.is_null() {
             // Let the kernel validate keys, including invalid non-null addresses.
             let size = if m.ty == ARRAY { size } else { m.size };
@@ -344,47 +328,45 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
             return match op {
                 Lookup => m.lookup_slot(size, |offset| {
                     let dst = values.wrapping_add(offset);
-                    status(bpf_map_lookup_elem(fd, k, dst), dst)
+                    status(unsafe { bpf_map_lookup_elem(fd, k, dst) }, dst)
                 }),
-                Update(v, flags) => status(bpf_map_update_elem(fd, k, v, flags), null_mut()),
-                Delete => status(bpf_map_delete_elem(fd, k), null_mut()),
+                Update(v, flags) => {
+                    status(unsafe { bpf_map_update_elem(fd, k, v, flags) }, null_mut())
+                }
+                Delete => status(unsafe { bpf_map_delete_elem(fd, k) }, null_mut()),
             };
         }
         (base, size, count, stride(size), Some(pin.0))
     };
     let i = index();
-    if i >= count {
-        return Err(-ENOENT);
-    }
+    return_if!(i >= count, Err(-ENOENT));
     let dst = base.wrapping_add((i as usize).checked_mul(step).ok_or(-EINVAL)?);
     match op {
         Lookup => return Ok(dst),
         _ if mapped.is_some_and(|l| l.readonly.load(Relaxed)) => return Err(-EPERM),
-        Update(v, _) => dst.copy_from(v, size as usize),
-        Delete => dst.write_bytes(0, size as usize),
+        Update(v, _) => unsafe { dst.copy_from(v, size as usize) },
+        Delete => unsafe { dst.write_bytes(0, size as usize) },
     }
     Ok(null_mut())
 }
 
 unsafe fn next(ty: i32, p: Ptr, k: Key, out: *mut u8) -> i32 {
     let count = match ty {
-        PERF => (*p.cast::<perf::Perf>()).count,
-        ARRAY => (*p.cast::<Map>()).count,
+        PERF => unsafe { (*p.cast::<perf::Perf>()).count },
+        ARRAY => unsafe { (*p.cast::<Map>()).count },
         _ => {
-            return (*p.cast::<Map>())
-                .local()
-                .map_or_else(|e| e, |(_pin, fd)| bpf_map_get_next_key(fd, k, out));
+            return unsafe { (*p.cast::<Map>()).local() }.map_or_else(
+                |e| e,
+                |(_pin, fd)| unsafe { bpf_map_get_next_key(fd, k, out) },
+            );
         }
     };
-    if out.is_null() {
-        return -EINVAL;
-    }
-    let key = (!k.is_null()).then(|| k.cast::<u32>().read_unaligned());
-    let write = |i| out.cast::<u32>().write_unaligned(i);
+    return_if!(out.is_null(), -EINVAL);
+    let key = (!k.is_null()).then(|| unsafe { k.cast::<u32>().read_unaligned() });
+    let write = |i| unsafe { out.cast::<u32>().write_unaligned(i) };
     next_index(ty, count, key).map(write).err().unwrap_or(0)
 }
 
-#[forbid(unsafe_code)]
 fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
     match key {
         Some(i) if i >= count && ty == PERF => Err(-EINVAL),
@@ -473,7 +455,7 @@ pub(super) mod tests {
         let len = VALUE_SIZE.get().1;
         let dst = [value as usize, len];
         let src = [key as usize, len];
-        let rc = process_vm_readv(getpid(), &dst, 1, &src, 1, 0);
+        let rc = unsafe { process_vm_readv(getpid(), &dst, 1, &src, 1, 0) };
         -i32::from(rc != len as isize)
     }
 

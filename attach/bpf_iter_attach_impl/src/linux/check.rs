@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Synthetic tasks have no kernel pointer graph. Only allow direct loads from
 //! known objects. CO-RE helper reads use the fault-safe runtime path.
-#![forbid(unsafe_code)]
 use super::{offset_of, TaskStruct};
+use bpftime_runtime::{return_if, some_or_return};
 fn populated(start: usize, end: usize) -> bool {
     [
         (offset_of!(TaskStruct, pid), 4),
@@ -36,13 +36,9 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
     let mut regs = REACH | (CTX << 4);
     let mut payload = false;
     for (pc, w) in code.as_chunks::<8>().0.iter().enumerate() {
-        let Some(state) = states.get_mut(pc) else {
-            return false;
-        };
+        let state = some_or_return!(states.get_mut(pc), false);
         if payload {
-            if *state != 0 || w[0] != 0 {
-                return false;
-            }
+            return_if!(*state != 0 || w[0] != 0, false);
             payload = false;
             continue;
         }
@@ -57,9 +53,7 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
         }
         let d = (w[1] & 15) * 4;
         let s = (w[1] >> 4) * 4;
-        if d > 40 || s > 40 {
-            return false;
-        }
+        return_if!(d > 40 || s > 40, false);
         let off = i16::from_le_bytes([w[2], w[3]]);
         let src = (regs >> s) & 15;
         let mut result = 0;
@@ -71,18 +65,12 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
         };
         match op & 7 {
             1 => {
-                if !matches!(op & 0xe0, 0x60 | 0x80) {
-                    return false;
-                }
+                return_if!(!matches!(op & 0xe0, 0x60 | 0x80), false);
                 if s == 40 {
-                    if off < -512 || off > -width {
-                        return false;
-                    }
+                    return_if!(off < -512 || off > -width, false);
                 } else {
                     let end = i32::from(off) + i32::from(width);
-                    if off < 0 {
-                        return false;
-                    }
+                    return_if!(off < 0, false);
                     match src {
                         CTX if end <= 16 => {
                             if width == 8 {
@@ -100,9 +88,10 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
                 }
             }
             2 | 3 => {
-                if d != 40 || off < -512 || off > -width || op & 0xe0 != 0x60 {
-                    return false;
-                }
+                return_if!(
+                    d != 40 || off < -512 || off > -width || op & 0xe0 != 0x60,
+                    false
+                );
                 continue;
             }
             5 | 6 => {
@@ -111,9 +100,7 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
                     continue;
                 }
                 if op == 0x85 {
-                    if s != 0 {
-                        return false;
-                    }
+                    return_if!(s != 0, false);
                     regs &= !0xffffff;
                     continue;
                 }
@@ -122,9 +109,7 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
                 if off < 0 || (op != 0x05 && !matches!(op >> 4, 1..=7 | 10..=13)) {
                     return false;
                 }
-                let Some(branch) = states.get_mut(pc + 1 + off as usize) else {
-                    return false;
-                };
+                let branch = some_or_return!(states.get_mut(pc + 1 + off as usize), false);
                 let mut taken = regs;
                 if (regs >> d) & 15 == MAYBE_TASK && w[4..] == [0; 4] {
                     if op == 0x15 {
@@ -143,9 +128,7 @@ pub(super) fn loads(code: &[u8], states: &mut [u64]) -> bool {
             _ if op == 0xbf && off == 0 => result = src,
             _ => {}
         }
-        if d == 40 {
-            return false;
-        }
+        return_if!(d == 40, false);
         regs = (regs & !(15 << d)) | (result << d);
     }
     !payload

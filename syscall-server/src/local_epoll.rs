@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#![forbid(unsafe_code)]
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering::*};
@@ -57,12 +56,8 @@ fn live(owner: u64) -> bool {
 
 pub fn create(fd: i32) -> i32 {
     let session = bpftime_generation();
-    let Some(slot) = INSTANCES.get(fd as usize) else {
-        return -EINVAL;
-    };
-    if session == 0 || fd as usize >= bpftime_capacity() {
-        return -EINVAL;
-    }
+    let slot = some_or_return!(INSTANCES.get(fd as usize), -EINVAL);
+    return_if!(session == 0 || fd as usize >= bpftime_capacity(), -EINVAL);
     let old = slot.load(Acquire);
     let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
     if (old & 1 != 0 && high(old) == session as u32)
@@ -88,9 +83,7 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
         true => map_type(fd) == RINGBUF,
         false => !bpftime_perf_data(fd).is_null(),
     };
-    let Some(owner) = owner(ep).filter(|_| valid()) else {
-        return -EINVAL;
-    };
+    let owner = some_or_return!(owner(ep).filter(|_| valid()), -EINVAL);
     // Close can cancel an ADD while data is being published. Never wait
     // for an interrupted writer. A fork child can reclaim its parent's claim.
     let pid = PUBLISHING | getpid() as u32;
@@ -107,9 +100,10 @@ pub fn add(fd: i32, ep: i32, data: u64, ring: bool) -> i32 {
         }
         e.owner.store(owner, Release);
         e.data.store(data, Release);
-        if valid() && live(owner) && replace(&e.source, claim, pair(fd, next(old))) {
-            return 0;
-        }
+        return_if!(
+            valid() && live(owner) && replace(&e.source, claim, pair(fd, next(old))),
+            0
+        );
         e.source.store(pair(EMPTY, next(old)), Release);
         return -EBADF;
     }
@@ -125,9 +119,7 @@ pub fn on_close(fd: i32) {
 // so registrations can follow a surviving alias.
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn on_replace(fd: i32, ring: Ptr) {
-    if fd < 0 || close(fd) {
-        return;
-    }
+    return_if!(fd < 0 || close(fd));
     let mut alias = None;
     for e in &ENTRIES {
         let mut old = e.source.load(Acquire);
@@ -147,9 +139,7 @@ pub fn on_replace(fd: i32, ring: Ptr) {
             } else {
                 ring
             };
-            if ring.is_null() {
-                return EMPTY;
-            }
+            return_if!(ring.is_null(), EMPTY);
             (0..bpftime_capacity() as i32)
                 .find(|&i| i != fd && bpftime_map_storage(i).cast() == ring)
                 .unwrap_or(EMPTY)
@@ -160,9 +150,7 @@ pub fn on_replace(fd: i32, ring: Ptr) {
 
 #[cfg(target_os = "linux")]
 pub fn poll(owner: u64, max: i32, mut emit: impl FnMut(usize, u64)) -> i32 {
-    if !live(owner) {
-        return -EBADF;
-    }
+    return_if!(!live(owner), -EBADF);
     let mut n = 0;
     for e in &ENTRIES {
         let src = e.source.load(Acquire);

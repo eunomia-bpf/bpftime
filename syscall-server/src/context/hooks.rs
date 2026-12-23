@@ -2,7 +2,6 @@
 use super::*;
 const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
-#[forbid(unsafe_code)]
 fn denied<'a>(file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
     match errno() {
         1 | 13 => maps::parse(file()?.to_bytes()),
@@ -11,13 +10,13 @@ fn denied<'a>(file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
 }
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let mut path = [0; 4096];
-    let name = || optional_cstr(file);
+    let name = || unsafe { optional_cstr(file) };
     let cwd = AT_FDCWD as i32;
     let at = dir.unwrap_or(cwd);
     let write = utils::writable(flags);
     let open = |dir, name| match dir {
-        Some(d) => openat::call(d, name, flags, mode),
-        None => open::call(name, flags, mode),
+        Some(d) => unsafe { openat::call(d, name, flags, mode) },
+        None => unsafe { open::call(name, flags, mode) },
     };
     if active() && utils::redirect_at(at, name(), write, &mut path).is_some() {
         return native(open(dir.map(|_| cwd), path.as_ptr().cast()));
@@ -31,18 +30,18 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
     native(fd)
 }
 #[cfg_attr(
-    all(test, not(native_tests)),
-    allow(dead_code, reason = "fopen needs the linked runtime")
+    not(any(all(feature = "preload", not(test)), all(test, native_tests))),
+    allow(dead_code, reason = "fopen needs preload or linked tests")
 )]
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
-    let name = || optional_cstr(file);
-    let mode = optional_cstr(flags).map(rootless_map_files::fopen_mode);
+    let name = || unsafe { optional_cstr(file) };
+    let mode = unsafe { optional_cstr(flags) }.map(rootless_map_files::fopen_mode);
     let write = mode.is_some_and(|(_, flags)| utils::writable(flags));
     if active() && utils::redirect_at(AT_FDCWD as i32, name(), write, &mut path).is_some() {
-        return fopen::call(path.as_ptr().cast(), flags);
+        return unsafe { fopen::call(path.as_ptr().cast(), flags) };
     }
-    let stream = fopen::call(file, flags);
+    let stream = unsafe { fopen::call(file, flags) };
     if stream.is_null() {
         if let Some(link) = denied(name) {
             return rootless_map_files::fopen_map_files(link, mode);
@@ -60,7 +59,7 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
                 _ => null_mut(),
             }
         } else if let Some(event) = core::ptr::NonNull::new(bpftime_perf_data(fd)) {
-            or_return!(perf_mapping(event.as_ptr(), len))
+            or_return!(unsafe { perf_mapping(event.as_ptr(), len) })
         } else if ty == ARRAY_MAP {
             bpftime_get_array_map_raw_data(fd)
         } else {
@@ -68,14 +67,14 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
         };
         return_if!(!ptr.is_null(), ptr as i64);
     }
-    native(mmap::call(addr, len, prot, flags, fd, offset) as i64)
+    native(unsafe { mmap::call(addr, len, prot, flags, fd, offset) } as i64)
 }
 unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
     if init() && !addr.is_null() && len != 0 && bpftime_global_shm_is_initialized() && in_shm(addr)
     {
         0
     } else {
-        native(munmap::call(addr, len))
+        native(unsafe { munmap::call(addr, len) })
     }
 }
 fn create(flags: i32) -> i32 {
@@ -90,34 +89,34 @@ unsafe fn ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 {
     if active() && !kernel() && op == 1 && !ev.is_null() {
         let ring = map_type(fd) == RINGBUF;
         if (ring || !bpftime_perf_data(fd).is_null())
-            && local_epoll::add(fd, ep, (*ev).data, ring) == 0
+            && local_epoll::add(fd, ep, unsafe { (*ev).data }, ring) == 0
         {
             return 0;
         }
     }
-    native(epoll_ctl::call(ep, op, fd, ev))
+    native(unsafe { epoll_ctl::call(ep, op, fd, ev) })
 }
 unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
     if !active() || kernel() || local_epoll::owner(ep).is_none() {
-        return native(epoll_wait::call(ep, ev, max, timeout));
+        return native(unsafe { epoll_wait::call(ep, ev, max, timeout) });
     }
     with_stop_mask(timeout != 0, |mask| {
         let start = clock(1);
         loop {
             perf::poll(false);
-            let rc = native(epoll_wait::call(ep, ev, max, 0));
+            let rc = native(unsafe { epoll_wait::call(ep, ev, max, 0) });
             return_if!(rc != 0, rc);
             let expired =
                 timeout >= 0 && clock(1).wrapping_sub(start) >= timeout as u64 * 1_000_000;
-            let rc = wait_masked(ep, ev, max, i32::from(!expired), mask);
+            let rc = unsafe { wait_masked(ep, ev, max, i32::from(!expired), mask) };
             return_if!(expired || rc != 0, rc);
         }
     })
 }
 unsafe fn limit(pid: i64, resource: i64, new: i64, old: i64) -> i64 {
-    let rc = original(PRLIMIT64, [pid, resource, new, old, 0, 0]);
+    let rc = unsafe { original(PRLIMIT64, [pid, resource, new, old, 0, 0]) };
     if rc == -1 && resource == 8 && new != 0 && !kernel() && (pid == 0 || pid == getpid().into()) {
-        return original(PRLIMIT64, [pid, resource, 0, old, 0, 0]);
+        return unsafe { original(PRLIMIT64, [pid, resource, 0, old, 0, 0]) };
     }
     rc
 }
@@ -126,12 +125,12 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
         let write = n == OPENAT && utils::writable(c as i32);
-        let name = optional_cstr(b as Name);
+        let name = unsafe { optional_cstr(b as Name) };
         if utils::redirect_at(AT_FDCWD as i32, name, write, &mut path).is_some() {
-            return original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]);
+            return unsafe { original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]) };
         }
     }
-    let host = || original(n, args);
+    let host = || unsafe { original(n, args) };
     if matches!(n, CLOSE | DUP | DUP3 | FCNTL) || (X86 && n == 33) {
         return_if!(STATE.load(Acquire) != 2, host());
     } else {
@@ -139,20 +138,22 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
     }
     let fd = a as i32;
     match n {
-        BPF => bpf::handle(fd, b as Ptr, c as usize, 0).into(),
-        PERF_EVENT_OPEN => perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64).into(),
-        PRLIMIT64 => limit(a, b, c, d),
-        SETRLIMIT => limit(0, a, b, 0),
-        CLOSE => fd::close_handle(fd).into(),
-        OPENAT => open_file(Some(fd), b as Name, c as i32, d as u32).into(),
-        IOCTL => perf::control(fd, b as u64, c as u64).into(),
-        EPOLL_CREATE1 => create(fd).into(),
-        EPOLL_CTL => ctl(fd, b as i32, c as i32, d as *mut Event).into(),
-        EPOLL_WAIT | EPOLL_PWAIT if n >= 0 && (n == EPOLL_WAIT || e == 0) => {
-            wait(fd, b as *mut Event, c as i32, d as i32).into()
+        BPF => unsafe { bpf::handle(fd, b as Ptr, c as usize, 0) }.into(),
+        PERF_EVENT_OPEN => {
+            unsafe { perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64) }.into()
         }
-        MMAP => mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f),
-        MUNMAP => unmap(a as Ptr, b as usize).into(),
+        PRLIMIT64 => unsafe { limit(a, b, c, d) },
+        SETRLIMIT => unsafe { limit(0, a, b, 0) },
+        CLOSE => fd::close_handle(fd).into(),
+        OPENAT => unsafe { open_file(Some(fd), b as Name, c as i32, d as u32) }.into(),
+        IOCTL => unsafe { perf::control(fd, b as u64, c as u64) }.into(),
+        EPOLL_CREATE1 => create(fd).into(),
+        EPOLL_CTL => unsafe { ctl(fd, b as i32, c as i32, d as *mut Event) }.into(),
+        EPOLL_WAIT | EPOLL_PWAIT if n >= 0 && (n == EPOLL_WAIT || e == 0) => {
+            unsafe { wait(fd, b as *mut Event, c as i32, d as i32) }.into()
+        }
+        MMAP => unsafe { mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f) },
+        MUNMAP => unsafe { unmap(a as Ptr, b as usize) }.into(),
         DUP => fd::dup(fd, None).unwrap_or_else(host),
         33 if X86 => fd::dup2(fd, b as i32).into(),
         DUP3 => fd::dup3(fd, b as i32, c as i32).into(),
@@ -171,7 +172,7 @@ macro_rules! alias {
 }
 alias! {
     bpftime_syscall_server__dispatch_raw_syscall(n: i64, a: i64, b: i64, c: i64, d: i64,
-        e: i64, f: i64, _: i64, _: i64, _: i64) -> i64 = dispatch(n, [a, b, c, d, e, f]);
+        e: i64, f: i64, _: i64, _: i64, _: i64) -> i64 = unsafe { dispatch(n, [a, b, c, d, e, f]) };
 }
 #[cfg(all(feature = "preload", not(test)))]
 mod exports {
@@ -179,24 +180,24 @@ mod exports {
     alias! {
         // Linux LP64 places integer varargs in the same slots as fixed arguments.
         syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 =
-            edge(dispatch(n, [a, b, c, d, e, f]));
+            edge(unsafe { dispatch(n, [a, b, c, d, e, f]) });
         close(fd: i32) -> i32 = posix(fd::close_handle(fd));
         epoll_create1(f: i32) -> i32 = posix(create(f));
         epoll_create(size: i32) -> i32 = posix(if size > 0 {create(0)} else {-EINVAL});
-        epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = posix(ctl(ep, op, fd, ev));
-        epoll_wait(ep: i32, ev: *mut Event, n: i32, t: i32) -> i32 = posix(wait(ep, ev, n, t));
-        ioctl(fd: i32, req: u64, arg: u64) -> i32 = posix(perf::control(fd, req, arg));
-        mmap(a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr = edge(mapping(a, n, p, f, fd, o)) as Ptr;
-        mmap64(a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr = edge(mapping(a, n, p, f, fd, o)) as Ptr;
-        munmap(a: Ptr, n: usize) -> i32 = posix(unmap(a, n));
-        fopen(p: Name, m: Name) -> Ptr = bpftime_fopen(p, m);
-        fopen64(p: Name, m: Name) -> Ptr = bpftime_fopen(p, m);
-        _IO_new_fopen(p: Name, m: Name) -> Ptr = bpftime_fopen(p, m);
+        epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = posix(unsafe { ctl(ep, op, fd, ev) });
+        epoll_wait(ep: i32, ev: *mut Event, n: i32, t: i32) -> i32 = posix(unsafe { wait(ep, ev, n, t) });
+        ioctl(fd: i32, req: u64, arg: u64) -> i32 = posix(unsafe { perf::control(fd, req, arg) });
+        mmap(a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr = edge(unsafe { mapping(a, n, p, f, fd, o) }) as Ptr;
+        mmap64(a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr = edge(unsafe { mapping(a, n, p, f, fd, o) }) as Ptr;
+        munmap(a: Ptr, n: usize) -> i32 = posix(unsafe { unmap(a, n) });
+        fopen(p: Name, m: Name) -> Ptr = unsafe { bpftime_fopen(p, m) };
+        fopen64(p: Name, m: Name) -> Ptr = unsafe { bpftime_fopen(p, m) };
+        _IO_new_fopen(p: Name, m: Name) -> Ptr = unsafe { bpftime_fopen(p, m) };
         dup2(fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to));
         dup3(fd: i32, to: i32, f: i32) -> i32 = posix(fd::dup3(fd, to, f));
-        bpf(cmd: i32, p: Ptr, n: usize) -> i32 = posix(super::bpf::handle(cmd, p, n, 0));
+        bpf(cmd: i32, p: Ptr, n: usize) -> i32 = posix(unsafe { super::bpf::handle(cmd, p, n, 0) });
         perf_event_open(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 =
-            posix(perf::event(p, pid, cpu, group, flags));
+            posix(unsafe { perf::event(p, pid, cpu, group, flags) });
     }
 
     // Preserve libc cancellation points and return values (including
@@ -206,8 +207,9 @@ mod exports {
             alias! { $(
                 $name($($arg: $ty),*) -> $ret = {
                     $(if let Some(rc) = $emulate { return edge(rc) as $ret; })?
-                    match symbol!(address!($name), ($($ty),*) -> $ret) {
-                        Some(call) => call($($arg),*),
+                    let p = address!($name);
+                    match unsafe { symbol!(p, ($($ty),*) -> $ret) } {
+                        Some(call) => unsafe { call($($arg),*) },
                         None => posix(-ENOSYS) as $ret,
                     }
                 };
@@ -232,11 +234,11 @@ mod exports {
             unsafe extern "C" fn $name($($dir: i32,)? path: Name, flags: i32, mut args: ...) -> i32 {
                 const TMPFILE: i32 = 0o20000000 | DIRECTORY as i32;
                 let mode = if flags & 0o100 != 0 || flags & TMPFILE == TMPFILE {
-                    args.next_arg::<u32>()
+                    unsafe { args.next_arg::<u32>() }
                 } else {
                     0
                 };
-                posix(open_file(None$(.or(Some($dir)))?, path, flags, mode))
+                posix(unsafe { open_file(None$(.or(Some($dir)))?, path, flags, mode) })
             }
         };
     }
@@ -249,7 +251,7 @@ mod exports {
         bpftime_syscall_server__poll_gpu_ringbuf_map(fd: i32, ctx: Ptr,
             cb: unsafe extern "C" fn(*const u8, u64, *mut ())) -> i32 = {
             if !init() { return posix(-ENOSYS); }
-            posix(bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(fd, ctx, cb))
+            posix(unsafe { bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(fd, ctx, cb) })
         };
     }
 }
