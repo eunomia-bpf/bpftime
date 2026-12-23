@@ -17,18 +17,44 @@ pub unsafe fn read_key(key: Key) -> u32 {
     key.cast::<u32>().read_unaligned()
 }
 
-/// Retain the allocation pointer: a borrow of the header covers only the header.
-pub(crate) struct View<'a, T>(&'a T, *mut u8);
-impl<T> View<'_, T> {
-    /// Requires a live aligned header and its trailing storage throughout the borrow.
-    pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
-        Some(Self(base.cast::<T>().as_ref()?, base))
+/// Check a typed range before doing pointer arithmetic. The caller still
+/// owns initialization, publication and the lifetime of any resulting borrow.
+#[inline]
+pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Option<*mut T> {
+    return_if!(len < size_of::<T>() || len > bytes.checked_sub(off)?, None);
+    let p = base.wrapping_add(off).cast::<T>();
+    (!base.is_null() && p.is_aligned()).then_some(p)
+}
+
+/// Keep the allocation pointer and remaining byte count alongside the header borrow.
+pub(crate) struct View<'a, T>(&'a T, Data, usize);
+impl<'a, T> View<'a, T> {
+    /// Keep the published session and initialized object live for `'a`.
+    pub(crate) unsafe fn new(base: Data) -> Option<Self> {
+        let (start, len) = super::shm::state_mapping()?;
+        Self::from_region(start, len, base.addr().checked_sub(start.addr())?)
     }
-    /// Requires len aligned, initialized elements valid for shared access here.
-    pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> &[U] {
-        core::slice::from_raw_parts(self.offset(offset).cast(), len)
+    /// # Safety
+    /// A non-null base must map `bytes` bytes for `'a`. If the header
+    /// fits at `off`, it must be initialized and shareable for that lifetime.
+    pub(super) unsafe fn from_region(base: Data, bytes: usize, off: usize) -> Option<Self> {
+        return_if!(bytes > isize::MAX as usize, None);
+        let header = span::<T>(base, bytes, off, size_of::<T>())?;
+        Some(Self(&*header, header.cast(), bytes - off))
     }
-    pub(crate) fn offset(&self, bytes: usize) -> *mut u8 {
+    /// # Safety
+    /// An in-bounds range must contain initialized `U`s shared for `'a`.
+    /// The view checks alignment and the entire trailing range before borrowing.
+    pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> Option<&'a [U]> {
+        let bytes = len.checked_mul(size_of::<U>())?;
+        return_if!(
+            offset < size_of::<T>() || bytes > self.2.checked_sub(offset)?,
+            None
+        );
+        let p = self.offset(offset).cast::<U>();
+        p.is_aligned().then(|| core::slice::from_raw_parts(p, len))
+    }
+    pub(crate) fn offset(&self, bytes: usize) -> Data {
         self.1.wrapping_add(bytes)
     }
 }
@@ -41,7 +67,7 @@ impl<T> core::ops::Deref for View<'_, T> {
 impl crate::shm::ring::Ring {
     /// Copy one part of a reserved split record from non-overlapping storage.
     #[inline]
-    pub unsafe fn write(&self, base: *mut u8, pos: u64, src: *const u8, len: usize) {
+    pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
         let (off, first) = self.span(pos);
         ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
         if len > first {
@@ -51,11 +77,11 @@ impl crate::shm::ring::Ring {
 }
 #[forbid(unsafe_code)]
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
-    n.checked_add(align.checked_sub(1)?)
-        .map(|v| v & !(align - 1))
+    let mask = align.checked_sub(1)?;
+    Some(n.checked_add(mask)? & !mask)
 }
 #[inline(always)]
-pub unsafe fn atom8<'a>(p: *const u8) -> &'a AtomicU8 {
+pub unsafe fn atom8<'a>(p: Key) -> &'a AtomicU8 {
     AtomicU8::from_ptr(p.cast_mut())
 }
 #[inline(always)]
@@ -64,7 +90,7 @@ pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
 }
 impl crate::BloomFilter {
     /// The mask covers the mapped bit array. The input spans value_size live bytes.
-    pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
+    pub(crate) unsafe fn apply(&self, value: Key, flags: Option<u64>) -> i64 {
         use super::EINVAL;
         use crate::map::bloom_filter::CHUNK;
         return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
@@ -83,8 +109,7 @@ impl crate::BloomFilter {
         if len <= CHUNK {
             return self.probe(bits, core::iter::once(read(0)), flags.is_some());
         }
-        let chunks = (0..len).step_by(CHUNK).map(read);
-        self.probe(bits, chunks, flags.is_some())
+        self.probe(bits, (0..len).step_by(CHUNK).map(read), flags.is_some())
     }
 }
 macro_rules! accessors {
@@ -103,9 +128,8 @@ accessors!(load32, store32, u32, AtomicU32);
 accessors!(load64, store64, u64, AtomicU64);
 #[inline(always)]
 pub unsafe fn store_i32(slot: *mut i32, value: i32) {
-    if !slot.is_null() {
-        store32(slot.cast(), value as u32);
-    }
+    return_if!(slot.is_null());
+    store32(slot.cast(), value as u32);
 }
 
 // Slot reuse requires matching atomic widths, even for comparisons. Local
@@ -131,27 +155,24 @@ macro_rules! chunks {
     };
 }
 #[inline(always)]
-pub unsafe fn atomic_load_bytes(src: *const u8, dst: *mut u8, len: usize) {
+pub unsafe fn atomic_load_bytes(src: Key, dst: Data, len: usize) {
     chunks!(i, src, dst, len, |word, out| {
         out.write_unaligned(word.load(Relaxed));
     });
 }
 #[inline(always)]
-pub unsafe fn atomic_store_bytes(dst: *mut u8, src: *const u8, len: usize) {
+pub unsafe fn atomic_store_bytes(dst: Data, src: Key, len: usize) {
+    let zero = src.is_null();
     chunks!(i, dst, src, len, |word, input| {
-        let value = if src.is_null() {
-            0
-        } else {
-            input.read_unaligned()
-        };
+        let value = if zero { 0 } else { input.read_unaligned() };
         word.store(value, Relaxed);
     });
 }
-pub unsafe fn atomic_zero_bytes(dst: *mut u8, len: usize) {
+pub unsafe fn atomic_zero_bytes(dst: Data, len: usize) {
     atomic_store_bytes(dst, core::ptr::null(), len);
 }
 #[inline(always)]
-pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
+pub unsafe fn atomic_cmp_bytes(a: Key, b: Key, len: usize) -> bool {
     chunks!(i, a, b, len, |word, other| {
         return_if!(word.load(Relaxed) != other.read_unaligned(), false);
     });
@@ -160,7 +181,7 @@ pub unsafe fn atomic_cmp_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
 
 // Compare big-endian prefix bits up to the first differing bit.
 #[inline(always)]
-pub unsafe fn atomic_prefix(node: *const u8, key: *const u8, len: usize, limit: usize) -> usize {
+pub unsafe fn atomic_prefix(node: Key, key: Key, len: usize, limit: usize) -> usize {
     chunks!(i, node, key, len, |word, other| {
         return_if!(i * 8 >= limit, limit);
         let diff = (word.load(Relaxed) ^ other.read_unaligned()).to_be();

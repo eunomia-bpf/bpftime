@@ -36,7 +36,7 @@ export!(unsafe fn bpftime_attach_perf_to_bpf(perf: i32, prog: i32) -> i32 => att
 export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u64,
     ret: bool, aux: usize) -> i32 =>
     probe_event(fd, pid, name, value, 6 + ret as i32, aux));
-export!(unsafe fn bpftime_add_custom_perf_event(ty: i32, name: Name) -> i32 => event(-1, ty, name, None));
+export!(unsafe fn bpftime_add_custom_perf_event(ty: i32, name: Name) -> i32 => event(-1, ty, name_bytes(name), None));
 export!(unsafe fn bpftime_map_lookup_elem(fd: i32, k: *const u8) -> *const u8 => lookup(fd, k, true));
 export!(unsafe fn bpftime_map_update_elem(fd: i32, k: *const u8, v: *const u8, flags: u64) -> i64 =>
     bpftime_map_update_elem_with_origin(fd, k, v, flags, true));
@@ -88,7 +88,8 @@ export!(unsafe fn bpftime_ctx_destroy(ctx: Ptr) => { close_context(ctx); });
 export!(fn bpftime_attach_ctx_create() -> Ptr => create_context());
 export!(unsafe fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 => ctx_run(ctx, action, fd));
 export!(unsafe fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 => {
-    return_if!(name_bytes(name).len() >= 40, -sys::ENAMETOOLONG);
+    let name = name_bytes(name);
+    return_if!(name.len() >= 40, -sys::ENAMETOOLONG);
     Init::Map(name, attr).install(fd)
 });
 export!(fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 => map_value_size(fd).unwrap_or(0));
