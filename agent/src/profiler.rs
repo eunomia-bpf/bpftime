@@ -23,8 +23,7 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
             update_session(DETACH, null());
         }
     }
-    let flag = getenv(c"BPFTIME_ROCM_ATTACH".as_ptr());
-    if flag.is_null() || CStr::from_ptr(flag) != c"1" {
+    if bytes(getenv(c"BPFTIME_ROCM_ATTACH".as_ptr())) != b"1" {
         return null_mut();
     }
     configure_rocm_profiler(version, client, init, fini)

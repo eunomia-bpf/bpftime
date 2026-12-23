@@ -5,12 +5,11 @@ use bpftime_kernel_user_map as _;
 
 use bpftime_runtime::*;
 use core::ffi::{c_char, c_void, CStr};
+use core::fmt::NumBuffer;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
 
-#[cfg(target_os = "linux")]
-use bpftime_attach_base::linux;
-use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks, tls};
+use bpftime_attach_base::{suppress_callbacks, tls};
 #[cfg(target_os = "linux")]
 mod dlopen;
 mod loader;
@@ -18,7 +17,7 @@ use loader::*;
 #[cfg(target_os = "linux")]
 mod ipc;
 #[cfg(target_os = "linux")]
-use {dlopen::*, ipc::*};
+use {bpftime_attach_base::linux, bpftime_syscall_trace::*, dlopen::*, ipc::*};
 mod session;
 
 use session::*;
@@ -30,17 +29,14 @@ static ACTIVE: AtomicI32 = AtomicI32::new(0);
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
-    fn snprintf(buf: *mut u8, size: usize, fmt: Args, ...) -> i32;
     fn getpid() -> i32;
     fn pthread_self() -> usize;
+    #[cfg(not(test))]
     fn sched_yield() -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
 }
-
-#[cfg(target_os = "linux")]
-use bpftime_syscall_trace::*;
 
 #[cfg(not(target_os = "linux"))]
 fn start_agent_ipc() {}
@@ -58,10 +54,10 @@ fn active_here() -> bool {
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".fini_array")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_term_func")]
-static FINI: extern "C" fn() = bpftime_agent_exit;
+static FINI: extern "C" fn() = fini;
 
-#[no_mangle]
-extern "C" fn bpftime_agent_exit() {
+#[cfg(not(test))]
+extern "C" fn fini() {
     unsafe {
         #[cfg(target_os = "linux")]
         stop_agent_ipc();
@@ -77,7 +73,7 @@ extern "C" fn bpftime_agent_exit() {
             sched_yield();
             true
         }) {
-            process_attach_callbacks_suppressed.store(true, Release);
+            bpftime_attach_base::process_attach_callbacks_suppressed.store(true, Release);
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
             if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
@@ -150,6 +146,16 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
     Some(())
 }
 
+#[forbid(unsafe_code)]
+fn message<'a>(buf: &'a mut [u8], parts: [&str; 3]) -> &'a [u8] {
+    let len = parts.map(str::len).iter().sum();
+    let out = buf.get_mut(..len).unwrap_or_default();
+    for (dst, byte) in out.iter_mut().zip(parts.into_iter().flat_map(str::bytes)) {
+        *dst = byte;
+    }
+    out
+}
+
 unsafe fn arm(ctx: Ptr) -> i32 {
     let old = suppress_callbacks(true);
     let mut failed = 0;
@@ -161,16 +167,14 @@ unsafe fn arm(ctx: Ptr) -> i32 {
         return if rc < 0 { rc } else { -11 };
     }
     ACTIVE.store(pid, Release);
-    let mut buf = [0u8; 80];
-    let (level, line): (_, &[u8]) = if failed == 0 {
-        (2, b"Attach successfully")
+    if failed == 0 {
+        log_emit(2, b"Attach successfully");
     } else {
-        let fmt = c"Attach finished with %d handler(s) not instantiated";
-        let len = buf.len();
-        let n = snprintf(buf.as_mut_ptr(), len, fmt.as_ptr(), failed);
-        (3, buf.get(..n as usize).unwrap_or_default())
-    };
-    log_emit(level, line);
+        let mut digits = NumBuffer::new();
+        let n = failed.format_into(&mut digits);
+        let parts = ["Attach finished with ", n, " handler(s) not instantiated"];
+        log_emit(3, message(&mut [0; 80], parts));
+    }
     0
 }
 
@@ -216,7 +220,7 @@ unsafe extern "C" fn bpftime_agent_control(data: Args) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_agent_main(data: Args, resident: *mut i32) {
+unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
     bpftime_agent_injected.store(true, Release);
     *resident = 0;
     *resident = start_agent(data).into();
@@ -281,9 +285,9 @@ extern "C" fn start_preload() {
 
 #[cfg(target_os = "linux")]
 #[no_mangle]
-unsafe extern "C" fn _bpftime__setup_syscall_trace_callback(hook: *mut c_void) {
-    if !hook.is_null() && !skip_agent(None) {
-        install_syscall_hook(&mut *hook.cast());
+unsafe extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_ffi::Hook>) {
+    if let Some(hook) = hook.filter(|_| !skip_agent(None)) {
+        install_syscall_hook(hook);
         start_agent(c"".as_ptr());
     }
 }

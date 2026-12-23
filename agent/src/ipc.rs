@@ -3,7 +3,6 @@ use super::*;
 
 const MAX: usize = 16384;
 const REFRESH_PREFIX: &[u8] = b"refresh ";
-const CLOEXEC: i32 = 0x80000;
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
 pub(super) static PENDING: AtomicBool = AtomicBool::new(false);
 type Worker = unsafe extern "C" fn(Ptr) -> Ptr;
@@ -20,7 +19,7 @@ fn close(fd: i32) {
     }
 }
 unsafe fn socket(server: bool) -> i32 {
-    let flags = 1 | CLOEXEC | if server { 0 } else { 0x800 };
+    let flags = 1 | linux::O_CLOEXEC | if server { 0 } else { 0x800 };
     let fd = linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32;
     if fd < 0 {
         return -1;
@@ -28,12 +27,13 @@ unsafe fn socket(server: bool) -> i32 {
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
     addr[..2].copy_from_slice(&1u16.to_ne_bytes());
-    let p = addr.as_mut_ptr();
-    let len = 3 + snprintf(p.add(3), 29, c"bpftime-agent-%d".as_ptr(), getpid());
+    let mut digits = NumBuffer::new();
+    let name = ["bpftime-agent-", getpid().format_into(&mut digits), ""];
+    let len = 3 + message(&mut addr[3..], name).len();
     let rc = if server {
-        linux!(49, 200, fd, p, len, 0, 0, 0)
+        linux!(49, 200, fd, addr.as_ptr(), len, 0, 0, 0)
     } else {
-        linux!(42, 203, fd, p, len, 0, 0, 0)
+        linux!(42, 203, fd, addr.as_ptr(), len, 0, 0, 0)
     };
     if rc == 0 && (!server || linux!(50, 201, fd, 8, 0, 0, 0, 0) == 0) {
         return fd;
@@ -55,10 +55,9 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
     if !data.is_null() && strnlen(data, MAX) > MAX - REFRESH_PREFIX.len() {
         return false;
     }
-    let fd = socket(false);
-    if fd < 0 {
+    let fd @ 0.. = socket(false) else {
         return false;
-    }
+    };
     let ok = send(fd, REFRESH_PREFIX) && send(fd, bytes(data));
     linux!(48, 210, fd, 1, 0, 0, 0, 0);
     close(fd);
@@ -67,22 +66,19 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
 
 fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
     let req = request.to_bytes();
-    let p = buf.as_mut_ptr();
     if req == b"status" {
-        let Some(epoch) = read_agent_epoch() else {
-            return b"epoch_seq=missing\n";
+        let mut digits = NumBuffer::new();
+        return match read_agent_epoch() {
+            Some(epoch) => message(buf, ["epoch_seq=", epoch.format_into(&mut digits), "\n"]),
+            None => b"epoch_seq=missing\n",
         };
-        let n = unsafe { snprintf(p, 64, c"epoch_seq=%llu\n".as_ptr(), epoch) };
-        return buf.get(..n as usize).unwrap_or_default();
     }
-    let (op, args, fmt) = match req {
-        b"detach" | b"try_detach" | b"try detach" => (DETACH, null(), c"err detach %d\n"),
-        _ if req.starts_with(REFRESH_PREFIX) => (
-            REFRESH,
-            request.as_ptr().wrapping_add(REFRESH_PREFIX.len()),
-            c"err refresh %d\n",
-        ),
-        _ => return b"unknown\n",
+    let (op, args, prefix) = match req {
+        b"detach" | b"try_detach" | b"try detach" => (DETACH, null(), "err detach "),
+        _ => match request.to_bytes_with_nul().strip_prefix(REFRESH_PREFIX) {
+            Some(args) => (REFRESH, args.as_ptr().cast(), "err refresh "),
+            None => return b"unknown\n",
+        },
     };
     PENDING.store(true, SeqCst);
     // Only refresh has a deadline. Detach waits for ownership.
@@ -97,20 +93,18 @@ fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
     if rc == 0 {
         return b"ok\n";
     }
-    let n = unsafe { snprintf(p, 64, fmt.as_ptr(), if rc == BUSY { -16 } else { rc }) };
-    buf.get(..n as usize).unwrap_or_default()
+    let err = if rc == BUSY { -16 } else { rc };
+    message(buf, [prefix, err.format_into(&mut NumBuffer::new()), "\n"])
 }
 fn recv(fd: i32, buf: &mut [u8], flags: i32) -> isize {
-    let len = buf.len();
-    unsafe { linux!(45, 207, fd, buf.as_mut_ptr(), len, flags, 0, 0) }
+    unsafe { linux!(45, 207, fd, buf.as_mut_ptr(), buf.len(), flags, 0, 0) }
 }
 fn serve(fd: i32) {
     let mut cred = [0u32; 3];
     let timeout = [1i64, 0];
     let mut len = core::mem::size_of_val(&cred) as u32;
     // SO_PEERCRED permits only root or the same effective uid.
-    let peer = cred.as_mut_ptr();
-    if unsafe { linux!(55, 209, fd, 1, 17, peer, &raw mut len, 0) } != 0
+    if unsafe { linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) } != 0
         || cred[1] != 0 && cred[1] != unsafe { geteuid() }
         || [21, 20]
             .iter()
@@ -146,7 +140,7 @@ fn serve(fd: i32) {
 }
 unsafe extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(SeqCst) {
-        let fd = linux!(288, 242, sock, 0, 0, CLOEXEC, 0, 0) as i32;
+        let fd = linux!(288, 242, sock, 0, 0, linux::O_CLOEXEC, 0, 0) as i32;
         if fd >= 0 {
             serve(fd);
             close(fd);
@@ -156,7 +150,7 @@ unsafe extern "C" fn worker(_: Ptr) -> Ptr {
     }
     null_mut()
 }
-pub(super) unsafe fn stop_agent_ipc() {
+pub(super) fn stop_agent_ipc() {
     close(LISTENER.swap(-1, SeqCst));
 }
 pub(super) unsafe fn start_agent_ipc() -> bool {
@@ -166,10 +160,7 @@ pub(super) unsafe fn start_agent_ipc() -> bool {
     {
         return false;
     }
-    let fd = socket(true);
-    if fd < 0 {
-        return false;
-    }
+    let fd @ 0.. = socket(true) else { return false };
     LISTENER.store(fd, SeqCst);
     let mut tid = 0;
     if pthread_create(&mut tid, null_mut(), worker, null_mut()) != 0 {
