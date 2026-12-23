@@ -15,7 +15,7 @@ struct Invocation {
 
 // GumReplaceOptions has 40 bytes of instrumentation before replacement_data on LP64.
 #[repr(C)]
-struct Options([u64; 5], Target);
+struct Options([u64; 5], Handle);
 
 #[repr(C)]
 #[derive(Default)]
@@ -34,26 +34,24 @@ impl Drop for Object {
     }
 }
 
-type OnCall = unsafe extern "C" fn(&Invocation, Target);
+type OnCall = unsafe extern "C" fn(&Invocation, Handle);
 unsafe extern "C" {
-    #[link_name = "gum_interceptor_get_current_invocation"]
-    safe fn current() -> Option<Context>;
+    safe fn gum_interceptor_get_current_invocation() -> Option<Context>;
     #[link_name = "gum_invocation_context_get_nth_argument"]
     fn nth(ctx: Context, n: u32) -> Ptr;
-    #[link_name = "gum_invocation_context_get_return_value"]
-    fn retval(ctx: Context) -> Ptr;
+    fn gum_invocation_context_get_return_value(ctx: Context) -> Ptr;
     fn gum_init_embedded();
     fn gum_interceptor_obtain() -> Object;
     fn gum_backtracer_make_fuzzy() -> Option<Object>;
     fn gum_backtracer_make_accurate() -> Option<Object>;
     fn gum_backtracer_generate(tracer: Handle, cpu: *const u64, array: &mut ReturnAddresses);
-    fn gum_invocation_context_get_replacement_data(ctx: Context) -> Target;
+    fn gum_invocation_context_get_replacement_data(ctx: Context) -> Handle;
     #[link_name = "gum_interceptor_replace"]
     fn replace(gum: Handle, at: Ptr, hook: Ptr, out: *mut Ptr, opt: &Options) -> i32;
     fn gum_interceptor_revert(gum: Handle, addr: Ptr);
     #[link_name = "gum_make_call_listener"]
-    fn call_listener(on: Option<OnCall>, off: OnCall, data: Target, drop: Ptr) -> Option<Object>;
-    fn gum_make_probe_listener(enter: OnCall, data: Target, destroy: Ptr) -> Option<Object>;
+    fn call_listener(on: Option<OnCall>, off: OnCall, data: Handle, drop: Ptr) -> Option<Object>;
+    fn gum_make_probe_listener(enter: OnCall, data: Handle, destroy: Ptr) -> Option<Object>;
     fn gum_interceptor_attach(gum: Handle, addr: Ptr, listener: Handle, options: Ptr) -> i32;
     pub(super) fn gum_interceptor_flush(gum: Handle) -> i32;
     fn gum_interceptor_detach(gum: Handle, listener: Handle);
@@ -62,7 +60,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _: u64) -> u64 {
-    let Some(ctx) = current() else {
+    let Some(ctx) = gum_interceptor_get_current_invocation() else {
         let unsupported = if cfg!(target_os = "macos") { -102 } else { -95 };
         return if ID == 183 { -22 } else { unsupported } as u64;
     };
@@ -70,8 +68,8 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _
     unsafe {
         let (dst, value) = match ID {
             183 => (out, nth(ctx, arg as u32)),
-            184 => (arg, retval(ctx)),
-            _ => return retval(ctx) as u64,
+            184 => (arg, gum_invocation_context_get_return_value(ctx)),
+            _ => return gum_invocation_context_get_return_value(ctx) as u64,
         };
         (dst as *mut u64).write_unaligned(value as u64);
     }
@@ -120,10 +118,10 @@ fn registers(cpu: &Cpu) -> Regs {
     regs
 }
 
-unsafe extern "C" fn dispatch<const KIND: i32>(ctx: &Invocation, entry: Target) {
+unsafe extern "C" fn dispatch<const KIND: i32>(ctx: &Invocation, entry: Handle) {
     unsafe { invoke(ctx, entry, KIND, Override::default()) };
 }
-unsafe fn invoke(ctx: &Invocation, entry: Target, phase: i32, cb: Override) {
+unsafe fn invoke(ctx: &Invocation, entry: Handle, phase: i32, cb: Override) {
     unsafe {
         let Some(state) = enter() else { return };
         let cpu = ctx.cpu.as_ref();
@@ -139,17 +137,15 @@ unsafe fn invoke(ctx: &Invocation, entry: Target, phase: i32, cb: Override) {
     }
 }
 unsafe extern "C" fn override_handler() -> Ptr {
-    let ctx = some_or_return!(current(), null_mut());
-    let mut result: Option<u64> = None;
+    let ctx = some_or_return!(gum_interceptor_get_current_invocation(), null_mut());
+    let mut result = None;
     let cb = Override::capture(&mut result);
     unsafe {
         let entry = gum_invocation_context_get_replacement_data(ctx);
         invoke(ctx.as_ref(), entry, OVERRIDE, cb);
-    }
-    if let Some(v) = result {
-        return v as Ptr;
-    }
-    unsafe {
+        if let Some(v) = result {
+            return v as Ptr;
+        }
         let original: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr =
             mem::transmute(ctx.as_ref().function);
         let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| nth(ctx, i));
@@ -161,21 +157,19 @@ impl Manager {
     pub fn new(fuzzy: bool) -> Self {
         unsafe {
             gum_init_embedded();
+            let gum = gum_interceptor_obtain();
+            let make = [gum_backtracer_make_accurate, gum_backtracer_make_fuzzy];
             Self {
-                gum: gum_interceptor_obtain(),
-                tracer: if fuzzy {
-                    gum_backtracer_make_fuzzy()
-                } else {
-                    gum_backtracer_make_accurate()
-                },
-                points: Points::default(),
+                gum,
+                tracer: make[usize::from(fuzzy)](),
+                points: Points::new(),
             }
         }
     }
 }
 
 impl Hooks {
-    pub(super) fn arm(&mut self, gum: Handle, entry: Target, addr: Ptr, kind: i32) -> i32 {
+    pub(super) fn arm(&mut self, gum: Handle, entry: Handle, addr: Ptr, kind: i32) -> i32 {
         let check = |status| match status {
             0 | ENOMEM | -17 => status,
             _ => -22,

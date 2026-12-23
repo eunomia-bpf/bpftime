@@ -3,7 +3,7 @@
 use super::syscall_ffi::{self as ffi, Link, Trace};
 use super::syscall_table::*;
 use bpftime_attach_common::linux::{EINVAL, EOPNOTSUPP};
-use bpftime_runtime::return_if;
+use bpftime_runtime::{return_if, some_or_return};
 
 const SYSCALLS: usize = 512;
 const GLOBAL: usize = SYSCALLS * 2;
@@ -47,7 +47,7 @@ impl Trace {
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if let Some(_guard) = self.begin(self.active(key)) {
+        if let Some(_guard) = ffi::begin(self.event(key).is_some()) {
             self.process(key, 0);
         }
     }
@@ -118,14 +118,13 @@ impl Trace {
         return_if!(!(0..SYSCALLS as i64).contains(&call[0]), original());
         let nr = call[0] as i32;
         let key = nr as usize * 2;
-        let active = |k| self.active(k);
+        let active = |k| self.event(k).is_some();
         let [enter, exit] = [0, 1].map(|i| Self::channels(key + i).any(active));
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
-        let Some(guard) = self.begin(enter || exit || fork || exiting && active(EXIT_EVENT)) else {
-            return original();
-        };
+        let active_call = enter || exit || fork || exiting && active(EXIT_EVENT);
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
+        let _guard = some_or_return!(ffi::begin(active_call), original());
         ffi::preserve_errno(|| {
             if exiting {
                 if active(EXIT_EVENT) {
@@ -133,7 +132,7 @@ impl Trace {
                 }
                 return original();
             }
-            let phase = |key, ret| guard.with_override(|| self.phase(key, call, ret));
+            let phase = |key, ret| ffi::with_override(|| self.phase(key, call, ret));
             if let Some(value) = enter.then(|| phase(key, None)).flatten() {
                 return value;
             }

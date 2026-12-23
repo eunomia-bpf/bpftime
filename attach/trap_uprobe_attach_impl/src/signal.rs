@@ -3,7 +3,7 @@
 use super::*;
 use bpftime_attach_base::enter;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, return_if, Callbacks, Override};
+use bpftime_runtime::{bpftime_callback_state, return_if, Override};
 use core::cell::Cell;
 use core::ptr::NonNull;
 use os::*;
@@ -98,34 +98,31 @@ fn reset_slots() {
     }
 }
 
-fn read_regs(read: impl FnOnce(&arch::Regs, bool) -> Option<u64>) -> Option<u64> {
+fn value(arg: Option<u32>) -> Option<u64> {
     let s = current()?;
-    // Only lend the live stack snapshot to this helper call.
-    read(unsafe { s.regs.get()?.as_ref() }, s.returning.get())
+    let r = unsafe { s.regs.get()?.as_ref() };
+    match arg {
+        Some(i) => arch::arg(r, i as usize),
+        None => s.returning.get().then(|| arch::retval(r)),
+    }
 }
-
-fn return_value() -> Option<u64> {
-    read_regs(|regs, returning| returning.then(|| arch::retval(regs)))
-}
-
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
     unsafe { register_helpers(reg, state, [get_arg, get_ret, retval]) }
 }
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    let value = read_regs(|regs, _| arch::arg(regs, n as u32 as usize));
-    let v = some_or_return!(value, -EINVAL as u64);
+    let v = some_or_return!(value(Some(n as u32)), -EINVAL as u64);
     unsafe { (out as *mut u64).write(v) };
     0
 }
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
-    let v = some_or_return!(return_value(), -EOPNOTSUPP as u64);
+    let v = some_or_return!(value(None), -EOPNOTSUPP as u64);
     unsafe { (out as *mut u64).write(v) };
     0
 }
 extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    return_value().unwrap_or(-EOPNOTSUPP as u64)
+    value(None).unwrap_or(-EOPNOTSUPP as u64)
 }
 
 unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> bool {
@@ -161,29 +158,22 @@ unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
     value.is_some()
 }
 
-struct Trap<'a>(&'a Tls, *mut Callbacks);
-impl Drop for Trap<'_> {
-    fn drop(&mut self) {
-        let p = self.1;
-        if !p.is_null() {
-            let depth = unsafe { (*p).signal_depth };
-            if depth == 1 {
-                release(self.0);
-            }
-            unsafe { (*p).signal_depth = depth.wrapping_sub(1) };
+unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
+    let tls = unsafe { &*tls!("trap_slot", Tls) };
+    let state = bpftime_callback_state();
+    unsafe {
+        return_if!(state.is_null(), handle(sig, info, ctx, tls, false));
+        let depth = &raw mut (*state).signal_depth;
+        let old = depth.read();
+        depth.write(old.wrapping_add(1));
+        handle(sig, info, ctx, tls, old == 0);
+        if old == 0 {
+            release(tls);
         }
+        depth.write(old);
     }
 }
-
-unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let state = bpftime_callback_state();
-    let outer = !state.is_null()
-        && unsafe {
-            (*state).signal_depth = (*state).signal_depth.wrapping_add(1);
-            (*state).signal_depth == 1
-        };
-    let tls = unsafe { &*tls!("trap_slot", Tls) };
-    let _trap = Trap(tls, state);
+unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, tls: &Tls, outer: bool) {
     let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
     let pc = arch::pc(r);
     if unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0) {
@@ -215,8 +205,9 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
     }
 
     // Forward the original signal frame for host and non-breakpoint traps.
-    let previous = unsafe { PREVIOUS.load(Acquire).as_ref() };
-    let Some(old) = previous else { return };
+    let Some(old) = (unsafe { PREVIOUS.load(Acquire).as_ref() }) else {
+        return;
+    };
     match old.sa_sigaction {
         SIG_IGN => (),
         SIG_DFL => unsafe {

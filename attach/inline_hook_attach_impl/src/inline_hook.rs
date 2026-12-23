@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
 use bpftime_attach_base::{enter, register_helpers, release};
 use bpftime_attach_common::{uprobe, Addr};
@@ -31,7 +32,6 @@ const OPS: Ops = Ops {
 
 /// # Safety
 /// Register once with a live attachment context.
-#[allow(unsafe_code)]
 pub unsafe fn register(ctx: Addr) -> i32 {
     OPS.install(ctx, &TYPES, ctx, Some(|| {}))
 }
@@ -45,11 +45,11 @@ struct Patch {
 }
 static PATCHES: Points<Patch> = Points::new();
 
-#[allow(unsafe_code)]
 unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
     return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
     let leave = (kind == LEAVE).then_some(dispatch::<LEAVE> as Callback);
-    let arm = |patch: &mut Patch, calls: &Dispatch, first: bool| {
+    let arm = |patch: &mut Patch, calls: &Dispatch, previous: Option<i32>| {
+        let first = previous.is_none();
         return_if!(patch.fault < 0, (patch.fault, true));
         let h = patch.handle;
         if !h.is_null() {
@@ -81,7 +81,6 @@ unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -
         .attach((pc, 0), kind, (run, ctx), arm)
         .unwrap_or_else(|e| e)
 }
-#[allow(unsafe_code)]
 extern "C" fn detach(_: Addr, id: i32) -> i32 {
     unsafe {
         PATCHES.detach(id, |p, kind, last| {
@@ -93,11 +92,9 @@ extern "C" fn detach(_: Addr, id: i32) -> i32 {
 }
 /// # Safety
 /// Exclude control operations and all affected execution, including pending returns.
-#[allow(unsafe_code)]
 pub unsafe fn reclaim_quiescent() -> i32 {
     PATCHES.reclaim(|p| ih_reclaim_quiescent(p.handle))
 }
-#[allow(unsafe_code)]
 unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
     let c = &mut *data.cast::<Context>();
     c.override_value = value;
@@ -123,7 +120,6 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
     r
 }
 
-#[allow(unsafe_code)]
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
     let Some(state) = enter() else { return };
     let saved = replace(&mut (*state).cpu_context, c.cast());
@@ -137,7 +133,6 @@ unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
     (*state).depth = 0;
 }
 
-#[allow(unsafe_code)]
 unsafe fn current<'a>() -> Option<&'a Context> {
     let state = bpftime_callback_state().as_ref()?;
     let context = state.cpu_context;
@@ -146,7 +141,6 @@ unsafe fn current<'a>() -> Option<&'a Context> {
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
-#[allow(unsafe_code)]
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let c = some_or_return!(current(), 0);
     return_if!(frames.is_null() || c.ip == 0, 0);
@@ -194,7 +188,6 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     n as i32
 }
 
-#[allow(unsafe_code)]
 unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
     const INVALID: u64 = -22i64 as u64;
     let c = some_or_return!(current(), INVALID);
@@ -209,12 +202,10 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u6
     0
 }
 
-#[allow(unsafe_code)]
 unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
     register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
 #[cfg(all(test, feature = "native-tests"))]
 #[path = "../tests/live_test.rs"]
-#[allow(unsafe_code)]
 mod live;

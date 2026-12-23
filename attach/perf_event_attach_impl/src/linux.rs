@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 pub use bpftime_attach_common::{linux, linux::raw};
 pub mod os;
 mod sample;
@@ -18,7 +19,6 @@ type Ptr = *mut u8;
 type Name = *const c_char;
 type Comm = [c_char; 16];
 use bpftime_runtime::*;
-#[allow(unsafe_code)]
 unsafe extern "C" {
     safe fn getpagesize() -> i32;
 }
@@ -37,12 +37,9 @@ fn ring_pages(stack: u32, page: usize) -> usize {
     (pages as usize).max(min).min(1024).next_power_of_two()
 }
 fn comm_ptr(name: &Comm) -> Name {
-    match name[0] {
-        0 => null(),
-        _ => name.as_ptr(),
-    }
+    return_if!(name[0] == 0, null());
+    name.as_ptr()
 }
-#[allow(unsafe_code)]
 unsafe fn drain_async() -> usize {
     let raw_ring = bpftime_async_ring();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
@@ -111,7 +108,6 @@ struct Spec {
     rate: u64,
     freq: bool,
 }
-#[allow(unsafe_code)]
 impl Spec {
     fn key(&self) -> (i32, i64, i32) {
         (self.prog, self.config, self.target)
@@ -170,22 +166,19 @@ pub struct Sampler {
     busy: AtomicBool,
     state: UnsafeCell<State>,
 }
-pub fn bpftime_perf_event_new() -> *mut Sampler {
-    // Every field admits the zero-filled initial representation.
-    map(size_of::<Sampler>(), -1).max(0) as *mut Sampler
-}
-/// # Safety
-/// The caller owns the sampler and has stopped all users.
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
-    if !s.is_null() {
-        release_samples();
-        unsafe { s.drop_in_place() };
-        unsafe { unmap(s, size_of::<Sampler>()) };
-    }
-}
-#[allow(unsafe_code)]
+// The existing busy flag gives one poller exclusive access to the collector.
+unsafe impl Sync for Sampler {}
 impl Sampler {
+    // The collector starts with empty tables, counters and scratch space.
+    pub const fn empty() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+    pub fn finish(&'static self) {
+        return_if!(self.busy.swap(true, Acquire));
+        release_samples();
+        // No further access is possible once busy stays set.
+        unsafe { self.state.get().drop_in_place() };
+    }
     fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         return_if!(self.busy.swap(true, Acquire), T::default());
         // Only the thread that acquired busy may borrow the state.
@@ -199,66 +192,59 @@ impl Sampler {
     pub fn tls(&self, pid: i32, tid: i32) -> u64 {
         self.with(|v| v.tls.resolve(pid, tid))
     }
-}
-/// # Safety
-/// Keep the sampler and the runtime session live during dispatch.
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_perf_event_poll(s: *mut Sampler, only_async: bool) -> usize {
-    let s = some_or_return!(unsafe { s.as_ref() }, 0);
-    s.with(|v| {
-        let count = unsafe { drain_async() };
-        return_if!(only_async, count);
-        let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {
-            let Task { pid, tid, spec, .. } = task;
-            let mut data = registers(regs, if spec.freq { 0 } else { spec.rate });
-            let sample = PerfSample {
-                pid,
-                tid,
-                fsbase: tls.resolve(pid, tid),
-                stack_rsp: regs[SP] as usize,
-                stack_data: match stack {
-                    [] => null(),
-                    _ => stack.as_ptr(),
-                },
-                stack_len: stack.len(),
-                comm: comm_ptr(name),
-                ktime_ns: time,
-                ..PerfSample::default()
+    /// # Safety
+    /// Keep the runtime session live during dispatch.
+    pub unsafe fn poll(&self, only_async: bool) -> usize {
+        self.with(|v| {
+            let count = unsafe { drain_async() };
+            return_if!(only_async, count);
+            let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {
+                let Task { pid, tid, spec, .. } = task;
+                let mut data = registers(regs, if spec.freq { 0 } else { spec.rate });
+                let sample = PerfSample {
+                    pid,
+                    tid,
+                    fsbase: tls.resolve(pid, tid),
+                    stack_rsp: regs[SP] as usize,
+                    stack_data: stack.first().map_or(null(), core::ptr::from_ref),
+                    stack_len: stack.len(),
+                    comm: comm_ptr(name),
+                    ktime_ns: time,
+                    ..PerfSample::default()
+                };
+                unsafe { exec_sample(spec.prog, 0, &sample, &mut data) };
             };
-            unsafe { exec_sample(spec.prog, 0, &sample, &mut data) };
-        };
-        v.drain(emit);
-        let now = clock(1);
-        return_if!(now.wrapping_sub(v.last) < 5_000_000, count);
-        v.last = now;
-        v.specs.clear();
-        let mut fd = bpftime_next_live(0);
-        while fd >= 0 {
-            if let Some(spec) = unsafe { Spec::from_link(fd) } {
-                v.specs.find_or_push(|s| s.key() == spec.key(), spec);
+            v.drain(emit);
+            let now = clock(1);
+            return_if!(now.wrapping_sub(v.last) < 5_000_000, count);
+            v.last = now;
+            v.specs.clear();
+            for fd in live_fds() {
+                if let Some(spec) = unsafe { Spec::from_link(fd) } {
+                    v.specs.find_or_push(|s| s.key() == spec.key(), spec);
+                }
             }
-            fd = bpftime_next_live(fd + 1);
-        }
-        if v.specs.is_empty() {
-            if v.entries.len() + v.wall.len() != 0 {
-                v.entries.clear();
-                v.wall.clear();
-                v.activity.clear();
-                v.tls.cache.clear();
-                v.tls.scans.clear();
-                (v.cursor, v.wall_cursor, v.reconciled) = (0, 0, 0);
+            if v.specs.is_empty() {
+                if v.entries.len() + v.wall.len() != 0 {
+                    v.entries.clear();
+                    v.wall.clear();
+                    v.activity.clear();
+                    v.tls.cache.clear();
+                    v.tls.scans.clear();
+                    (v.cursor, v.wall_cursor, v.reconciled) = (0, 0, 0);
+                }
+                return count;
             }
-            return count;
-        }
-        if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
-            v.reconciled = now;
-            refresh_samples();
-            v.reconcile(now);
-        }
-        v.drain(emit);
-        v.sample_wall(emit);
-        count
-    })
+            if v.reconciled == 0 || now.wrapping_sub(v.reconciled) >= SECOND / 2 {
+                v.reconciled = now;
+                refresh_samples();
+                v.reconcile(now);
+            }
+            v.drain(emit);
+            v.sample_wall(emit);
+            count
+        })
+    }
 }
 
 #[cfg(test)]

@@ -12,11 +12,10 @@ pub use platform::bpftime_uprobe_parse;
 #[allow(unsafe_code)]
 mod entry;
 use bpftime_attach_common::Addr as Ptr;
+use bpftime_runtime::UPROBE_TYPES as TYPES;
 use core::mem::MaybeUninit;
 use core::ptr::{null_mut, NonNull};
 use entry::Object;
-type Target = entry::Handle;
-use bpftime_runtime::UPROBE_TYPES as TYPES;
 const OVERRIDE: i32 = 1008;
 
 #[derive(Default)]
@@ -81,22 +80,20 @@ impl Manager {
     /// detach. Exclude other callers during detach_address and drop.
     pub unsafe fn attach(&mut self, addr: Ptr, ty: i32, run: Run, data: Ptr) -> Result<i32, i32> {
         return_if!(addr.is_null(), Err(-22));
-        return_if!(
-            !TYPES.contains(&ty),
-            Err(if cfg!(target_os = "macos") { -45 } else { -95 })
-        );
-        let arm = |h: &mut Hooks, d: &Dispatch, first: bool| {
+        let unsupported = if cfg!(target_os = "macos") { -45 } else { -95 };
+        return_if!(!TYPES.contains(&ty), Err(unsupported));
+        let arm = |h: &mut Hooks, d: &Dispatch, previous: Option<i32>| {
             let replaced = !h.replacement.is_null();
-            return_if!(!first && (ty >= OVERRIDE) != replaced, (-17, false));
+            let conflict = previous.is_some() && (ty >= OVERRIDE) != replaced;
+            return_if!(conflict, (-17, false));
             return_if!(replaced, (0, false));
             (h.arm(self.gum.0, NonNull::from(d).cast(), addr, ty), false)
         };
         unsafe { self.points.attach((addr, 0), ty, (run, data), arm) }
     }
     pub fn detach(&mut self, id: i32) -> Result<(), i32> {
-        let gum = self.gum.0;
         let disarm = |h: &mut Hooks, ty, last: bool| {
-            h.disarm(gum, (!last).then_some(ty));
+            h.disarm(self.gum.0, (!last).then_some(ty));
             0
         };
         let rc = unsafe { self.points.detach(id, disarm) };

@@ -102,8 +102,9 @@ fn attach<R, F: Fn(usize, &[u8]) -> R>(t: &Fixture<'_, F>, kind: i32, p: Probe) 
     id
 }
 
+// Each fixture owns a separate table, as the context writer does in production.
 fn detach(t: &Trace, id: i32) {
-    assert_eq!(t.detach(id), 0);
+    assert_eq!(t.remove(id), 0);
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
@@ -282,17 +283,17 @@ fn detach_reports_busy_while_callback_is_pinned() {
     thread::scope(|scope| {
         scope.spawn(move || {
             start.recv().unwrap();
-            assert_eq!(slots.detach(id), -linux::EBUSY);
+            assert_eq!(slots.remove(id), -linux::EBUSY);
             checked.send(()).unwrap();
         });
         t.dispatch(&call(11), || 0);
     });
-    assert_eq!(t.detach(id), 0);
-    assert_eq!(t.detach(id), -linux::ENOENT);
-    let next = attach(&t, 2, DEFAULT);
-    assert_ne!(next, id);
-    assert_eq!(t.detach(id), -linux::ENOENT);
     let ids: Vec<_> = (1..CAPACITY).map(|_| attach(&t, 2, DEFAULT)).collect();
+    assert_eq!(t.remove(id), 0);
+    assert_eq!(t.remove(id), -linux::ENOENT);
+    let next = attach(&t, 2, DEFAULT);
+    assert_eq!((next - id) as usize, CAPACITY);
+    assert_eq!(t.remove(id), -linux::ENOENT);
     extern "C" fn extra(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
         0
     }

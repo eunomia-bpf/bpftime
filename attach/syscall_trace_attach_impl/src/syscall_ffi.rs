@@ -12,7 +12,7 @@ use bpftime_attach_common::syscall_entry;
 use bpftime_runtime::{
     bpftime_backend, bpftime_callback_state, return_if, Dispatch, Ops, Override, Points, Run,
 };
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, ptr::null_mut};
 
 // CLONE_VM | CLONE_SETTLS can return in a child with its own TLS.
@@ -25,7 +25,10 @@ impl Drop for Guard {
         }
     }
 }
-
+pub(super) fn begin(active: bool) -> Option<Guard> {
+    active.then(|| unsafe { enter() })??;
+    Some(Guard)
+}
 pub(super) struct Link(Run, Addr);
 impl Link {
     pub fn run<T>(&self, data: &mut [T]) {
@@ -37,7 +40,6 @@ const CAPACITY: usize = 1024;
 pub struct Trace {
     points: Points<usize>,
     events: [AtomicPtr<Dispatch>; EXIT_EVENT + 3],
-    used: AtomicUsize,
 }
 
 // The trampoline can outlive the instance. Clearing CURRENT on teardown
@@ -64,11 +66,7 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
         detach: Some(bpftime_trace_detach),
         parse: Some(bpftime_trace_event),
         free: Some(release),
-        mapped: None,
-        destroy: Some(release),
-        signal: false,
-        helpers: None,
-        stack: None,
+        ..Ops::default()
     };
     // A linked device factory can already own kprobe and kretprobe.
     let free = bpftime_backend(ctx, 8).is_null();
@@ -86,7 +84,7 @@ unsafe extern "C" fn bpftime_trace_arm(_: Addr, f: Run, p: Addr, e: Addr, k: i32
     unsafe { INSTANCE.attach(k, Probe::from_word(e.addr()), (f, p)) }
 }
 extern "C" fn bpftime_trace_detach(_: Addr, id: i32) -> i32 {
-    INSTANCE.detach(id)
+    INSTANCE.remove(id)
 }
 
 extern "C" {
@@ -126,22 +124,24 @@ pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
     ret
 }
 
-impl Guard {
-    pub fn with_override(&self, run: impl FnOnce()) -> Option<i64> {
-        let mut value = None;
-        let state = bpftime_callback_state();
-        return_if!(state.is_null(), None);
-        let slot = unsafe { &*(&raw mut (*state).override_cb).cast::<Cell<Override>>() };
-        let old = slot.replace(Override::capture(&mut value));
-        run();
-        slot.set(old);
-        value.map(|v| v as i64)
-    }
+pub(super) fn with_override(run: impl FnOnce()) -> Option<i64> {
+    let mut value = None;
+    let state = bpftime_callback_state();
+    return_if!(state.is_null(), None);
+    let slot = unsafe { &*(&raw mut (*state).override_cb).cast::<Cell<Override>>() };
+    let old = slot.replace(Override::capture(&mut value));
+    run();
+    slot.set(old);
+    value.map(|v| v as i64)
 }
 impl Trace {
-    pub(super) fn begin(&self, active: bool) -> Option<Guard> {
-        active.then(|| unsafe { enter() })??;
-        Some(Guard)
+    fn route(&self, key: usize, abi: i32, ptr: *mut Dispatch, primary: bool) {
+        if primary {
+            self.events[key].store(ptr, Release);
+        }
+        if abi == 4 {
+            self.events[EXIT_EVENT + 1 + (key & 1)].store(ptr, Release);
+        }
     }
     /// # Safety
     /// Serialize updates with the owner and keep callback data live through detach.
@@ -150,49 +150,31 @@ impl Trace {
             Ok(channel) => channel,
             Err(rc) => return rc,
         };
-        return_if!(self.used.load(Relaxed) == CAPACITY, -linux::ENOSPC);
-        let arm = |slot: &mut usize, d: &Dispatch, _: bool| {
+        let full = unsafe { self.points.link_count() } >= CAPACITY;
+        return_if!(full, -linux::ENOSPC);
+        let arm = |slot: &mut usize, d: &Dispatch, _: Option<i32>| {
             *slot = key;
-            let ptr = core::ptr::from_ref(d).cast_mut();
-            self.events[key].store(ptr, Release);
-            if abi == 4 {
-                self.events[EXIT_EVENT + 1 + (key & 1)].store(ptr, Release);
-            }
+            self.route(key, abi.into(), core::ptr::from_ref(d).cast_mut(), true);
             (0, false)
         };
-        let id = unsafe {
-            self.points
-                .attach((null_mut(), key as i32), abi.into(), link, arm)
-        };
-        id.inspect(|_| {
-            self.used.fetch_add(1, Relaxed);
-        })
-        .unwrap_or_else(|e| e)
+        let target = (null_mut(), key as i32);
+        unsafe { self.points.attach(target, abi.into(), link, arm) }.unwrap_or_else(|e| e)
     }
-    fn detach(&self, id: i32) -> i32 {
-        let rc = unsafe {
-            self.points.detach(id, |key, abi, last| {
-                if abi == 4 {
-                    self.events[EXIT_EVENT + 1 + (*key & 1)].store(null_mut(), Release);
-                }
-                if last {
-                    self.events[*key].store(null_mut(), Release);
-                }
-                0
-            })
-        };
-        if rc == 0 {
-            self.used.fetch_sub(1, Relaxed);
-        }
-        rc
+    pub fn detach(&self, id: i32) -> i32 {
+        bpftime_runtime::with_attach_writer(|| self.remove(id)).unwrap_or(-linux::EBUSY)
     }
-    pub(super) fn active(&self, key: usize) -> bool {
-        self.events
-            .get(key)
-            .is_some_and(|s| !s.load(Acquire).is_null())
+    fn remove(&self, id: i32) -> i32 {
+        let disarm = |key: &mut usize, abi, last| {
+            self.route(*key, abi, null_mut(), last);
+            0
+        };
+        unsafe { self.points.detach(id, disarm) }
+    }
+    pub(super) fn event(&self, key: usize) -> Option<&Dispatch> {
+        unsafe { self.events.get(key)?.load(Acquire).as_ref() }
     }
     pub(super) fn visit(&self, key: usize, mut run: impl FnMut(Link, u8)) {
-        if let Some(d) = unsafe { self.events.get(key).and_then(|s| s.load(Acquire).as_ref()) } {
+        if let Some(d) = self.event(key) {
             d.visit(|ty, f, data| {
                 if key <= EXIT_EVENT || ty == 4 {
                     run(Link(f, data), ty as u8);

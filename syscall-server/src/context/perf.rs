@@ -11,35 +11,16 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn poll(only_async: bool) {
-    use bpftime_perf_event::{
-        bpftime_perf_event_drop, bpftime_perf_event_new, bpftime_perf_event_poll, Sampler,
-    };
-    const BUSY: *mut Sampler = MAP_FAILED.cast();
-    static SAMPLER: AtomicPtr<Sampler> = AtomicPtr::new(null_mut());
-    extern "C" fn finish() {
-        let sampler = SAMPLER.swap(BUSY, AcqRel);
-        if sampler != BUSY && !sampler.is_null() {
-            unsafe { bpftime_perf_event_drop(sampler) };
-        }
-    }
-
     let only_async = only_async || !CLOCK.load(Acquire);
     return_if!(only_async && bpftime_async_ring().is_null());
-    let mut sampler = SAMPLER.load(Acquire);
-    if sampler.is_null() {
-        let claim = SAMPLER.compare_exchange(null_mut(), BUSY, AcqRel, Acquire);
-        return_if!(claim.is_err());
-        sampler = bpftime_perf_event_new();
-        if sampler.is_null() || atexit(finish) != 0 {
-            unsafe { bpftime_perf_event_drop(sampler) };
-            SAMPLER.store(null_mut(), Release);
-            return;
-        }
-        SAMPLER.store(sampler, Release);
-    }
-    if sampler != BUSY {
-        unsafe { bpftime_perf_event_poll(sampler, only_async) };
-    }
+    unsafe { SAMPLER.poll(only_async) };
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+static SAMPLER: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
+pub(super) fn finish() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    SAMPLER.finish();
 }
 
 fn resolve(name: &CStr, out: &mut Resolution) -> Name {

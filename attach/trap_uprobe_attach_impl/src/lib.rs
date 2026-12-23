@@ -5,8 +5,9 @@ use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
 use bpftime_attach_common::Addr as Ptr;
 #[cfg(test)]
 use bpftime_runtime::with_attach_writer;
-use bpftime_runtime::{return_if, some_or_return, Ops, Register, Run};
-use bpftime_runtime::{Dispatch, Points, UPROBE_TYPES};
+use bpftime_runtime::{
+    return_if, some_or_return, Dispatch, Ops, Points, Register, Run, UPROBE_TYPES,
+};
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
 use patch::{Code, Instruction};
@@ -43,7 +44,7 @@ fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
 // and its continuation survive forever. Publish the dispatch pointer once
 // arming succeeds, so a failed first install never pins an empty target.
 static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
-static POINTS: Points<Option<(&'static Code, i32)>> = Points::new();
+static POINTS: Points<Option<&'static Code>> = Points::new();
 
 #[allow(unsafe_code)]
 fn code_for(pc: usize) -> Option<&'static Code> {
@@ -53,28 +54,22 @@ fn code_for(pc: usize) -> Option<&'static Code> {
 
 #[allow(unsafe_code)]
 unsafe fn arm(addr: usize, calls: &Dispatch) -> Result<&'static Code, i32> {
-    let old = code_for(addr);
-    if let Some(code) = old {
-        code.repair()?;
-    }
-    let code = if let Some(code) = old.filter(|c| c.armed.load(Relaxed)) {
-        code
-    } else {
+    let mut old = code_for(addr);
+    old.map(Code::repair).transpose()?;
+    if !old.is_some_and(|c| c.armed.get()) {
         let (insn, prot) = unsafe { patch::decode(addr) }?;
-        if let Some(code) = old.filter(|c| c.insn == insn) {
-            code
-        } else {
+        if old.is_none_or(|c| c.insn != insn) {
             let code = retain(Code::new(addr, insn, prot)?)?;
             CODE.store(from_ref(code).cast_mut(), Release);
-            code
+            old = Some(code);
         }
-    };
-    if let Err(rc) = unsafe { code.write(true) } {
-        if code.armed.load(Relaxed) {
+    }
+    let code = old.ok_or(-os::EIO)?;
+    unsafe { code.write(true) }.inspect_err(|_| {
+        if code.armed.get() {
             let _ = unsafe { code.write(false) };
         }
-        return Err(rc);
-    }
+    })?;
     code.calls.store(from_ref(calls).cast_mut(), Release);
     Ok(code)
 }
@@ -112,11 +107,9 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
             detach: Some(bpftime_trap_remove),
             parse: Some(bpftime_uprobe_parse),
             free: Some(release),
-            mapped: None,
-            destroy: None,
             signal: true,
             helpers: Some(signal::helpers),
-            stack: None,
+            ..Ops::default()
         }
         .install(ctx, &UPROBE_TYPES, ctx, Some(|| {}))
     }
@@ -124,23 +117,18 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    return_if!(
-        addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
-        -os::EINVAL
-    );
+    let invalid = addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty);
+    return_if!(invalid, -os::EINVAL);
     if let Err(e) = signal::install() {
         return e;
     }
-    let install = |slot: &mut Option<(&'static Code, i32)>, calls: &Dispatch, first: bool| {
-        if !first {
-            let exclusive = ty >= OVERRIDE || slot.is_some_and(|(_, k)| k >= OVERRIDE);
-            return (if exclusive { -os::EEXIST } else { 0 }, false);
+    let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
+        if let Some(kind) = previous {
+            let conflict = ty.max(kind) >= OVERRIDE;
+            return (if conflict { -os::EEXIST } else { 0 }, false);
         }
-        let result = unsafe { arm(addr as usize, calls) };
-        if let Ok(code) = result {
-            *slot = Some((code, ty));
-        }
-        (result.err().unwrap_or(0), false)
+        let rc = unsafe { arm(addr as usize, calls) }.map(|code| *slot = Some(code));
+        (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
 }
@@ -151,7 +139,7 @@ extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
     unsafe {
         POINTS.detach(id, |slot, _, last| {
             return_if!(!last, 0);
-            let (code, _) = some_or_return!(*slot, -os::ENOENT);
+            let code = some_or_return!(*slot, -os::ENOENT);
             code.write(false).err().unwrap_or(0)
         })
     }
@@ -181,7 +169,7 @@ fn busy_detach_keeps_probe_active() {
     let code = code_for(addr).unwrap();
     let result = tests::calls(addr).with_lease(|| probes::remove(id));
     assert_eq!(result, -os::EBUSY);
-    assert!(code.armed.load(SeqCst));
+    assert!(code.armed.get());
     assert_eq!(add_one(7), 8);
     detach(id);
     assert_eq!(HITS.load(Relaxed), 1);
@@ -372,14 +360,14 @@ mod tests {
         assert!(!IN_CALLBACK.load(SeqCst));
         detach(first);
         detach(second);
-        assert!(code.armed.load(Relaxed));
+        assert!(code.armed.get());
         assert_eq!(remove(first), -os::ENOENT);
         assert_eq!(remove(second), -os::ENOENT);
         let hits = HITS.load(Relaxed);
         assert_eq!(add_two(41), 43);
         assert_eq!(HITS.swap(hits, Relaxed), hits + 1);
         detach(other);
-        assert!(!code.armed.load(Relaxed));
+        assert!(!code.armed.get());
         assert_eq!(remove(other), -os::ENOENT);
     }
 

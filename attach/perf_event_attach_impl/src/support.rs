@@ -80,7 +80,7 @@ impl Drop for Session {
 }
 
 pub struct Collector {
-    sampler: *mut Sampler,
+    sampler: Sampler,
     ctx: *mut std::ffi::c_void,
 }
 // Only one thread polls. Workers execute already-loaded programs through the shared context.
@@ -88,18 +88,18 @@ unsafe impl Sync for Collector {}
 impl Default for Collector {
     fn default() -> Self {
         let ctx = bpftime_attach_ctx_create();
-        let sampler = bpftime_perf_event_new();
-        assert!(!ctx.is_null() && !sampler.is_null());
+        let sampler = Sampler::empty();
+        assert!(!ctx.is_null());
         assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
         Self { sampler, ctx }
     }
 }
 impl Collector {
     pub fn sampler(&self) -> &Sampler {
-        unsafe { &*self.sampler }
+        &self.sampler
     }
     pub fn poll(&self, only_async: bool) -> usize {
-        unsafe { bpftime_perf_event_poll(self.sampler, only_async) }
+        unsafe { self.sampler.poll(only_async) }
     }
     pub fn program(&self, fd: i32) -> *mut ProgState {
         let prog = bpftime_program(self.ctx, fd);
@@ -123,10 +123,8 @@ impl Collector {
 }
 impl Drop for Collector {
     fn drop(&mut self) {
-        unsafe {
-            bpftime_perf_event_drop(self.sampler);
-            bpftime_ctx_destroy(self.ctx);
-        }
+        release_samples();
+        bpftime_ctx_destroy(self.ctx);
     }
 }
 

@@ -19,13 +19,6 @@ pub struct Instruction {
     pub emulate: bool,
 }
 
-#[derive(Default)]
-struct Page {
-    base: usize,
-    size: u32,
-    prot: i32,
-}
-
 // Return the original permissions and the number of contiguous readable
 // bytes from addr. Adjacent mappings can have different write/execute bits.
 fn mapping(addr: usize) -> Option<(i32, usize)> {
@@ -71,26 +64,6 @@ pub fn page_size() -> Result<u32, i32> {
     (size >= 4).then_some(size as u32).ok_or(-os::EIO)
 }
 
-impl Page {
-    fn set(&self, extra: i32) -> bool {
-        unsafe { mprotect(self.base as Ptr, self.size as usize, self.prot | extra) == 0 }
-    }
-}
-
-// Restore only the successfully opened prefix, in acquisition order.
-// Even a successful retry must propagate the first restoration error.
-struct Writable<'a>(&'a [Page], &'a mut bool);
-impl Drop for Writable<'_> {
-    fn drop(&mut self) {
-        for page in self.0 {
-            if !page.set(0) {
-                *self.1 = true;
-                page.set(0);
-            }
-        }
-    }
-}
-
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
 pub fn slot(size: u32, insn: Option<Instruction>) -> Result<MappedRegion, i32> {
@@ -118,9 +91,11 @@ pub struct Code {
     pub addr: usize,
     pub insn: Instruction,
     pub slot: Option<MappedRegion>,
-    pages: [Page; 2],
-    pub armed: AtomicBool,
-    dirty: AtomicBool,
+    base: usize,
+    size: usize,
+    prot: [i32; 2],
+    pub armed: core::cell::Cell<bool>,
+    dirty: core::cell::Cell<bool>,
 }
 
 impl Code {
@@ -128,11 +103,10 @@ impl Code {
         let size = page_size()?;
         let len = size as usize;
         let base = addr & !(len - 1);
-        let mut pages = [Page { base, size, prot }, Page::default()];
-        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > len {
-            let base = base.checked_add(len).ok_or(-os::EIO)?;
-            let (prot, _) = mapping(base).ok_or(-os::EIO)?;
-            pages[1] = Page { base, size, prot };
+        let mut prot = [prot, -1];
+        if addr - base + insn.len > len {
+            let next = base.checked_add(len).ok_or(-os::EIO)?;
+            prot[1] = mapping(next).ok_or(-os::EIO)?.0;
         }
         let slot = (!insn.emulate)
             .then(|| slot(size, Some(insn)))
@@ -143,39 +117,50 @@ impl Code {
             addr,
             insn,
             slot,
-            pages,
-            armed: AtomicBool::new(false),
-            dirty: AtomicBool::new(false),
+            base,
+            size: len,
+            prot,
+            armed: Default::default(),
+            dirty: Default::default(),
         })
     }
     pub fn matches(&self, pc: usize) -> bool {
         let slot = self.slot.as_ref();
         pc == self.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + self.insn.len)
     }
-    fn pages(&self) -> &[Page] {
-        &self.pages[..1 + usize::from(self.pages[1].size != 0)]
+    fn set(&self, i: usize, extra: i32) -> bool {
+        let page = (self.base + i * self.size) as Ptr;
+        unsafe { mprotect(page, self.size, self.prot[i] | extra) == 0 }
+    }
+    fn pages(&self) -> core::ops::Range<usize> {
+        0..1 + usize::from(self.prot[1] >= 0)
     }
     pub fn repair(&self) -> Result<(), i32> {
-        if self.dirty.load(Relaxed) {
-            return_if!(!self.pages().iter().all(|p| p.set(0)), Err(-os::EIO));
-            self.dirty.store(false, Relaxed);
+        if self.dirty.get() {
+            return_if!(!self.pages().all(|i| self.set(i, 0)), Err(-os::EIO));
+            self.dirty.set(false);
         }
         Ok(())
     }
     // Track actual instruction and permission state separately.
     pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
-        return_if!(arm == self.armed.load(Relaxed), self.repair());
-        let pages = self.pages();
-        let n = pages.iter().take_while(|p| p.set(PROT_WRITE)).count();
-        let mut failed = n != pages.len();
-        let writable = Writable(&pages[..n], &mut failed);
-        if n == pages.len() {
+        return_if!(arm == self.armed.get(), self.repair());
+        let writable = |&i: &usize| self.set(i, PROT_WRITE);
+        let n = self.pages().take_while(writable).count();
+        let mut failed = n != self.pages().len();
+        if !failed {
             let i = self.insn;
             unsafe { patch(self.addr, if arm { i.trap } else { i.orig }, i.len) };
-            self.armed.store(arm, Relaxed);
+            self.armed.set(arm);
         }
-        drop(writable);
-        self.dirty.store(failed, Relaxed);
+        // Restore the opened prefix in acquisition order. Report even a retried failure.
+        for i in 0..n {
+            if !self.set(i, 0) {
+                failed = true;
+                self.set(i, 0);
+            }
+        }
+        self.dirty.set(failed);
         (!failed).then_some(()).ok_or(-os::EIO)
     }
 }

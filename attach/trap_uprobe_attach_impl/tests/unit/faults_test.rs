@@ -122,7 +122,7 @@ fn failed_disarm() {
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
         assert_eq!(probes::remove(id), -os::EIO);
-        assert_eq!(!code_for(addr).unwrap().armed.load(Relaxed), expected);
+        assert_eq!(!code_for(addr).unwrap().armed.get(), expected);
         check(addr, 1);
     }
     deny(Fault::None);

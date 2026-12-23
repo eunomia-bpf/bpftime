@@ -201,7 +201,7 @@ pub fn bpftime_next_live(start: i32) -> i32 {
 }
 // Reload the table after callbacks that can release descriptors.
 #[inline]
-pub(crate) fn live_fds() -> impl Iterator<Item = i32> {
+pub fn live_fds() -> impl Iterator<Item = i32> {
     let mut start = 0;
     core::iter::from_fn(move || {
         let fd = bpftime_next_live(start);

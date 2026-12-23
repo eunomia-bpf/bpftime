@@ -13,7 +13,7 @@ pub(super) fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
     for (to, from) in task.comm.iter_mut().take(15).zip(comm) {
         *to = *from;
     }
-    if let Some(file) = File::open(pid, tid, c"status") {
+    if let Some(file) = proc_file(pid, tid, c"status") {
         fields(&file, |line| {
             if let Some(v) = field(line, b"voluntary_ctxt_switches:") {
                 task.nvcsw = v;
@@ -49,7 +49,7 @@ fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
 fn field(line: &[u8], key: &[u8]) -> Option<u64> {
     number(line.strip_prefix(key)?.trim_ascii(), 10)
 }
-fn fields(file: &File, visit: impl FnMut(&[u8]) -> bool) {
+fn fields(file: &linux::OwnedFd, visit: impl FnMut(&[u8]) -> bool) {
     scan(|b| file.read(b), visit)
 }
 // Skip long records, including continuations that resemble field names.
@@ -69,7 +69,8 @@ pub(super) fn pidfd(fd: u32) -> Result<i32, i32> {
     }
     let fmt = c"/proc/self/fdinfo/%d";
     unsafe { snprintf(path.as_mut_ptr(), path.len(), fmt.as_ptr(), fd) };
-    let file = File::open_path(CStr::from_bytes_until_nul(&path).map_err(|_| -9)?).ok_or(-9)?;
+    let file =
+        linux::OwnedFd::open(CStr::from_bytes_until_nul(&path).map_err(|_| -9)?, 0).ok_or(-9)?;
     let mut result = Err(-22);
     fields(&file, |line| {
         if line.starts_with(b"Pid:") {
@@ -117,7 +118,7 @@ pub(super) fn pidfd(fd: u32) -> Result<i32, i32> {
 pub(super) unsafe fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
     if target < 0 {
         let tid = -target;
-        if let Some(file) = File::open(tid, 0, c"status") {
+        if let Some(file) = proc_file(tid, 0, c"status") {
             fields(&file, |line| {
                 if let Some(pid) = field(line, b"Tgid:").filter(|&v| v > 0) {
                     run(pid as i32, tid);

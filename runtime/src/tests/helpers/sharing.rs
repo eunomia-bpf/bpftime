@@ -286,13 +286,13 @@ fixture!(isolated, concurrent_registration, || unsafe {
 #[cfg(map_fixtures)]
 fixture!(isolated, destroy_excludes_attached_program, || unsafe {
     extern "C" fn destroy(_: Ptr) {
-        current(|| assert!(context().is_null()));
+        READERS.with_lease(|| assert!(context().is_null()));
     }
     let ctx = create_context();
     let mut ops: Ops = core::mem::zeroed();
     ops.destroy = Some(destroy);
     assert_eq!(ops.publish(ctx, &[2], null_mut(), None::<fn()>), 0);
-    current(|| {
+    READERS.with_lease(|| {
         let close = || bpftime_attach_ctx_destroy(context());
         assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
         bpftime_ctx_destroy(ctx);

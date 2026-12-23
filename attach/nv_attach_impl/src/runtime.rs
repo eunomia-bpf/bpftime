@@ -526,11 +526,8 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
         detach: Some(detach),
         parse: Some(if enabled { parse } else { unavailable }),
         free: Some(free_event),
-        mapped: None,
         destroy: Some(destroy),
-        signal: false,
-        helpers: None,
-        stack: None,
+        ..Ops::default()
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
     let rc = unsafe { ops.register(ctx, crate::HOOKS.types, obj) };
