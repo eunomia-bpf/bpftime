@@ -16,7 +16,9 @@ extern "C" {
 }
 
 fn active() -> Ptr {
-    unsafe { bpftime_callback_state().as_ref() }.map_or(null_mut(), |s| s.signal)
+    let state = bpftime_callback_state();
+    return_if!(state.is_null(), null_mut());
+    unsafe { (*state).signal }
 }
 type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {

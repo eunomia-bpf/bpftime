@@ -37,7 +37,7 @@ unsafe fn wait(pid: i32) -> i32 {
     status
 }
 
-unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
+pub(crate) unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
     let pid = unsafe { fork() };
     if pid == 0 {
         unsafe { _exit(i32::from(!body())) }
