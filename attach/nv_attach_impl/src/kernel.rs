@@ -96,30 +96,33 @@ impl Array {
                 fd
             });
         }
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        // bpf_map_info through map_flags.
-        let mut info = [0u32; 6];
+        // Own the newly opened fd before any fallible query.
+        let mut info = [0u32; 6]; // bpf_map_info through map_flags
         let mut len = size_of_val(&info) as u32;
-        let rc = unsafe { bpf_obj_get_info_by_fd(fd, &mut info, &mut len) };
-        if rc < 0 {
-            return Err(rc);
-        }
-        if info[2] != 4 || info[3] != self.size || info[4] != self.count {
-            return Err(-22);
-        }
-        let bytes = (self.size as usize)
-            .next_multiple_of(8)
-            .checked_mul(self.count as usize)
-            .and_then(|n| n.checked_next_multiple_of(getpagesize() as usize))
-            .ok_or(-7)?;
-        // A read-only descriptor falls back to descriptor operations.
-        let addr = unsafe { mmap(ptr::null_mut(), bytes, 3, 1, fd, 0) } as usize;
-        let mut view = View {
-            token: self.token,
-            fd: owned,
-            bytes,
-            base: if addr == usize::MAX { 0 } else { addr },
-            registered: false,
+        let mut view = unsafe {
+            let owned = OwnedFd::from_raw_fd(fd);
+            let rc = bpf_obj_get_info_by_fd(fd, &mut info, &mut len);
+            if rc < 0 {
+                return Err(rc);
+            }
+            if info[2..5] != [4, self.size, self.count] {
+                return Err(-22);
+            }
+            let bytes = (self.size as usize)
+                .next_multiple_of(8)
+                .checked_mul(self.count as usize)
+                .and_then(|n| n.checked_next_multiple_of(getpagesize() as usize))
+                .ok_or(-7)?;
+            // Read-only descriptors fall back to descriptor operations.
+            let addr = mmap(ptr::null_mut(), bytes, 3, 1, fd, 0) as usize;
+            let base = if addr == usize::MAX { 0 } else { addr };
+            View {
+                token: self.token,
+                fd: owned,
+                bytes,
+                base,
+                registered: false,
+            }
         };
         let result = f(&mut view);
         *slot = Slot::Open(view);
@@ -132,14 +135,13 @@ impl Array {
         }
         array
             .with_view(|v| {
-                if v.base == 0 {
-                    return 0;
+                v.registered =
+                    v.registered || (v.base != 0 && cuMemHostRegister_v2(v.base, v.bytes, 3) == 0);
+                if v.registered {
+                    device::device_pointer(v.base as _)
+                } else {
+                    0
                 }
-                v.registered = v.registered || cuMemHostRegister_v2(v.base, v.bytes, 3) == 0;
-                if !v.registered {
-                    return 0;
-                }
-                device::device_pointer(v.base as _)
             })
             .unwrap_or(0)
     }

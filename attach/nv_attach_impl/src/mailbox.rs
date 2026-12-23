@@ -136,53 +136,6 @@ pub unsafe extern "C" fn bpftime_gpu_destroy_attach_state(ctx: Option<Box<Contex
     }
 }
 
-unsafe fn serve(m: *mut Mailbox) {
-    if (*m).request.load(Acquire) != 1 {
-        return;
-    }
-    (*m).request.store(0, Release);
-    let fd = (*m).map as i32;
-    let bytes = &(*m).key;
-    let key = bytes.as_ptr();
-    let result = match (*m).op {
-        1 => {
-            let p = bpftime_map_lookup_elem_with_origin(fd, key, false) as u64;
-            let mut kind = 0i32;
-            if p == 0
-                || (cuPointerGetAttribute((&raw mut kind).cast(), 2, p) == 0
-                    && matches!(kind, 2 | 4))
-            {
-                p
-            } else {
-                let segment = SEGMENT.lock().unwrap();
-                segment.and_then(|s| s.translate(p as usize)).unwrap_or(0) as u64
-            }
-        }
-        2 => {
-            let value = (*m).value.as_ptr();
-            bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) as u64
-        }
-        3 => bpftime_map_delete_elem_with_origin(fd, key, false) as u64,
-        6 => {
-            let len = u32::from_ne_bytes(*bytes[1000..].first_chunk().unwrap());
-            let args = bytes[1008..].as_chunks::<8>().0;
-            let arg = |i: usize| u64::from_ne_bytes(args[i]);
-            trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2))
-        }
-        14 => ((std::process::id() as u64) << 32) | gettid() as u64,
-        501 => {
-            if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(&bytes[..10000]) {
-                log(2, &text.to_string_lossy());
-            }
-            0
-        }
-        _ => 0,
-    };
-    (*m).result = result;
-    fence(SeqCst);
-    (*m).response.store(1, SeqCst);
-    fence(SeqCst);
-}
 static STOP: AtomicBool = AtomicBool::new(false);
 static WATCHER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 extern "C" fn stop() {
@@ -203,11 +156,61 @@ pub unsafe extern "C" fn bpftime_gpu_start_watcher(ctx: &Context) {
         return;
     }
     let host = ctx.host as usize;
+    // Only this watcher may service this mailbox. Keep the raw pointer
+    // inside the callback, scoped to the lifetime promised by the caller.
+    let serve = move || {
+        let m = host as *mut Mailbox;
+        if (*m).request.load(Acquire) != 1 {
+            return;
+        }
+        (*m).request.store(0, Release);
+        let fd = (*m).map as i32;
+        let bytes = &(*m).key;
+        let key = bytes.as_ptr();
+        let result = match (*m).op {
+            1 => {
+                let p = bpftime_map_lookup_elem_with_origin(fd, key, false) as u64;
+                let mut kind = 0i32;
+                if p == 0
+                    || (cuPointerGetAttribute((&raw mut kind).cast(), 2, p) == 0
+                        && matches!(kind, 2 | 4))
+                {
+                    p
+                } else {
+                    let segment = SEGMENT.lock().unwrap();
+                    segment.and_then(|s| s.translate(p as usize)).unwrap_or(0) as u64
+                }
+            }
+            2 => {
+                let value = (*m).value.as_ptr();
+                bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) as u64
+            }
+            3 => bpftime_map_delete_elem_with_origin(fd, key, false) as u64,
+            6 => {
+                let len = u32::from_ne_bytes(*bytes[1000..].first_chunk().unwrap());
+                let args = bytes[1008..].as_chunks::<8>().0;
+                let arg = |i: usize| u64::from_ne_bytes(args[i]);
+                trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2))
+            }
+            14 => ((std::process::id() as u64) << 32) | gettid() as u64,
+            501 => {
+                if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(&bytes[..10000]) {
+                    log(2, &text.to_string_lossy());
+                }
+                0
+            }
+            _ => 0,
+        };
+        (*m).result = result;
+        fence(SeqCst);
+        (*m).response.store(1, SeqCst);
+        fence(SeqCst);
+    };
     STOP.store(false, Release);
     *watcher = thread::Builder::new()
         .spawn(move || {
             while !STOP.load(Acquire) {
-                serve(host as *mut Mailbox);
+                serve();
                 thread::sleep(Duration::from_millis(1));
             }
         })

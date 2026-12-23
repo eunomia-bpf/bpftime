@@ -37,7 +37,8 @@ unsafe extern "C" {
     pub fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
     pub fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
     pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
-    fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: *mut u8, flags: u32) -> i32;
+    // Address translation only. This query does not access the host bytes.
+    safe fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: *mut u8, flags: u32) -> i32;
 }
 
 #[derive(Default)]
@@ -88,46 +89,44 @@ impl View {
             return false;
         }
         let prev = current().unwrap_or_default();
-        let open =
-            || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, handle, 1) }).filter(|&p| p != 0);
-        if per_thread {
-            self.ctx = prev;
-            self.base = open().unwrap_or(0);
-            return self.base != 0;
-        }
-        if let Some(ptr) = (prev != 0).then(open).flatten() {
-            self.base = ptr;
-            self.ctx = prev;
-        } else {
-            let preferred = preferred_device();
-            let mut count = 0;
-            if cuDeviceGetCount(&mut count) != 0 {
-                count = 0;
+        // Only try retained contexts and the caller's current context.
+        // Restore the previous context before returning to the caller.
+        unsafe {
+            let open = || output(|p| cuIpcOpenMemHandle_v2(p, handle, 1)).filter(|&p| p != 0);
+            if per_thread {
+                self.ctx = prev;
+                self.base = open().unwrap_or(0);
+                return self.base != 0;
             }
-            for index in preferred
-                .into_iter()
-                .chain((0..count.max(1)).filter(|&i| Some(i) != preferred))
-            {
-                let Some((dev, ctx)) = primary(index) else {
-                    continue;
-                };
-                if let Some(ptr) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
-                    self.base = ptr;
-                    self.ctx = ctx;
-                    self.retained = dev + 1;
-                    break;
-                }
-                unsafe {
+            if let Some(ptr) = (prev != 0).then(open).flatten() {
+                self.base = ptr;
+                self.ctx = prev;
+            } else {
+                let preferred = preferred_device();
+                let count = output(|p| cuDeviceGetCount(p)).unwrap_or(0).max(1);
+                for index in preferred
+                    .into_iter()
+                    .chain((0..count).filter(|&i| Some(i) != preferred))
+                {
+                    let Some((dev, ctx)) = primary(index) else {
+                        continue;
+                    };
+                    if let Some(ptr) = (cuCtxSetCurrent(ctx) == 0).then(open).flatten() {
+                        self.base = ptr;
+                        self.ctx = ctx;
+                        self.retained = dev + 1;
+                        break;
+                    }
                     cuCtxSetCurrent(prev);
                     cuDevicePrimaryCtxRelease_v2(dev);
                 }
             }
+            // A blocking default-stream copy can deadlock with an active kernel.
+            if self.base != 0 {
+                self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or_default();
+            }
+            cuCtxSetCurrent(prev);
         }
-        // A blocking default-stream copy can deadlock with an active kernel.
-        if self.base != 0 {
-            self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or_default();
-        }
-        unsafe { cuCtxSetCurrent(prev) };
         self.stream != 0
     }
 
@@ -334,8 +333,7 @@ fn primary(index: i32) -> Option<(i32, usize)> {
     Some((dev, ctx))
 }
 fn current() -> Option<usize> {
-    let mut ctx = 0;
-    (cuCtxGetCurrent(&mut ctx) == 0).then_some(ctx)
+    output(|p| cuCtxGetCurrent(p))
 }
 pub fn ensure_context() {
     if current().is_some_and(|c| c != 0) {
@@ -367,15 +365,12 @@ pub fn map_context() {
 
 #[forbid(unsafe_code)]
 pub fn compute_capability() -> Option<i32> {
-    let mut dev = 0;
-    if cuCtxGetDevice(&mut dev) != 0 {
-        dev = default_device()?;
-    }
+    let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
     let attr = |id| output(|p| cuDeviceGetAttribute(p, id, dev));
     Some(10 * attr(75)? + attr(76)?)
 }
 
-pub unsafe fn device_pointer(host: *mut u8) -> u64 {
+pub fn device_pointer(host: *mut u8) -> u64 {
     output(|p| cuMemHostGetDevicePointer_v2(p, host, 0)).unwrap_or(0)
 }
