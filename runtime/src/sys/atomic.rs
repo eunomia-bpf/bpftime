@@ -70,19 +70,17 @@ impl crate::shm::ring::Ring {
     #[inline]
     pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
         let (off, first) = self.span(pos);
-        unsafe { ptr::copy_nonoverlapping(src, base.add(off), len.min(first)) };
-        if len > first {
-            unsafe { ptr::copy_nonoverlapping(src.add(first), base, len - first) };
+        unsafe {
+            ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
+            if len > first {
+                ptr::copy_nonoverlapping(src.add(first), base, len - first);
+            }
         }
     }
 }
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
     let mask = align.checked_sub(1)?;
     Some(n.checked_add(mask)? & !mask)
-}
-#[inline(always)]
-pub unsafe fn atom8<'a>(p: Key) -> &'a AtomicU8 {
-    unsafe { AtomicU8::from_ptr(p.cast_mut()) }
 }
 #[inline(always)]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
@@ -179,25 +177,32 @@ pub unsafe fn atomic_zero_bytes(dst: Data, len: usize) {
     unsafe { atomic_store_bytes(dst, core::ptr::null(), len) };
 }
 #[inline(always)]
-pub unsafe fn atomic_cmp_bytes(a: Key, b: Key, len: usize) -> bool {
+pub unsafe fn atomic_cmp_bytes(a: Key, key: &[u8]) -> bool {
+    let (b, len) = (key.as_ptr(), key.len());
     chunks!(i, a, b, len, |word, other| {
-        return_if!(
-            word.load(Relaxed) != unsafe { other.read_unaligned() },
-            false
-        );
+        let value = word.load(Relaxed);
+        return_if!(value != unsafe { other.read_unaligned() }, false);
     });
     true
 }
 
-// Compare big-endian prefix bits up to the first differing bit.
+// Compare big-endian prefix bits. Writers must use the same atomic widths.
 #[inline(always)]
-pub unsafe fn atomic_prefix(node: Key, key: Key, len: usize, limit: usize) -> usize {
-    chunks!(i, node, key, len, |word, other| {
-        return_if!(i * 8 >= limit, limit);
-        let diff = (word.load(Relaxed) ^ unsafe { other.read_unaligned() }).to_be();
-        return_if!(diff != 0, limit.min(i * 8 + diff.leading_zeros() as usize));
-    });
-    limit
+pub unsafe fn atomic_prefix(node: &[AtomicU8], key: &[u8], bits: u32) -> usize {
+    let limit = bits as usize;
+    let compare = |len: usize| {
+        let (node, key) = (node.as_ptr(), key.as_ptr());
+        chunks!(i, node, key, len, |word, other| {
+            return_if!(i * 8 >= limit, limit);
+            let diff = (word.load(Relaxed) ^ unsafe { other.read_unaligned() }).to_be();
+            return_if!(diff != 0, limit.min(i * 8 + diff.leading_zeros() as usize));
+        });
+        limit
+    };
+    match key.len().min(node.len()) {
+        4 => compare(4),
+        n => compare(n),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -209,13 +214,13 @@ mod tests {
             for len in 0..=24 {
                 unsafe {
                     let dst = shared.as_mut_ptr().cast::<u8>().add(offset);
-                    let src = local.as_mut_ptr().add(1);
-                    super::atomic_store_bytes(dst, src, len);
-                    assert!(super::atomic_cmp_bytes(dst, src, len));
+                    let src = &mut local[1..1 + len];
+                    super::atomic_store_bytes(dst, src.as_ptr(), len);
+                    assert!(super::atomic_cmp_bytes(dst, src));
                     for i in 0..len {
-                        src.add(i).write(1);
-                        assert!(!super::atomic_cmp_bytes(dst, src, len));
-                        src.add(i).write(0);
+                        src[i] = 1;
+                        assert!(!super::atomic_cmp_bytes(dst, src));
+                        src[i] = 0;
                     }
                 }
             }
