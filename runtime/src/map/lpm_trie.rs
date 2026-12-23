@@ -161,14 +161,8 @@ impl View<'_, Header> {
 #[inline(always)]
 #[allow(unsafe_code)]
 fn prefix_match(data: &[AtomicU8], key: &[u8], bits: u32) -> usize {
-    let len = key.len().min(data.len());
-    // SAFETY: both spans cover len bytes. Preserve the writer's atomic widths.
-    let compare =
-        |n| unsafe { atomic_prefix(data.as_ptr().cast(), key.as_ptr(), n, bits as usize) };
-    match len {
-        4 => compare(4),
-        n => compare(n),
-    }
+    // SAFETY: node publication uses the same atomic widths as the comparison.
+    unsafe { atomic_prefix(data, key, bits) }
 }
 impl View<'_, Header> {
     fn node_offset(&self, idx: u32) -> usize {

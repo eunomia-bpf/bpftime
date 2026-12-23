@@ -52,6 +52,20 @@ pub(crate) unsafe fn table() -> &'static [AtomicU64] {
         .map_or(&[], |h| h.table())
 }
 impl<'a> View<'a, Header> {
+    // Ring geometry is immutable after publication. Validate once on attach.
+    fn valid_ring(&self) -> bool {
+        let off = self.ring;
+        return_if!(off == 0, true);
+        return_if!(off < self.first + 16, false);
+        // The acquired magic publishes the ring. Check its extent before borrowing.
+        let Some([r]) = (unsafe { self.slice::<AsyncRing>(off, 1) }) else {
+            return false;
+        };
+        r.capacity.is_power_of_two()
+            && r.mask == r.capacity - 1
+            && r.capacity <= 512
+            && AsyncRing::size(r.capacity as usize, r.max_stack_bytes as usize) <= self.size - off
+    }
     pub(crate) fn table(&self) -> &'a [AtomicU64] {
         // Header::valid checks the complete table before BASE is published.
         unsafe { self.slice(size_of::<Header>(), self.count) }.unwrap_or_default()
@@ -104,8 +118,7 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     };
     let mb = cfg.shm_memory_size as usize;
     let size = if created { mb << 20 } else { 0 };
-    let (mapping, dev, ino) =
-        unsafe { map(Fd(fd), size, size_of::<Header>() + 8) }.map_err(|_| rollback())?;
+    let (mapping, dev, ino) = map(Fd(fd), size, size_of::<Header>() + 8).map_err(|_| rollback())?;
     let Mapping(p, len) = mapping;
     extern "C" {
         fn getpagesize() -> i32;
@@ -114,11 +127,13 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     let h = p.cast::<Header>();
     // An opener may race the creator. Read only magic before its release.
     let ok = if created {
-        unsafe { create(h, len, page, cfg) }.is_some()
+        unsafe { create(&mapping, page, cfg) }.is_some()
     } else {
-        (unsafe { (*h).magic.load(Acquire) }) == MAGIC
-            && unsafe { (*h).valid(len, page) }
-            && unsafe { valid_ring(&*h, p) }
+        unsafe {
+            (*h).magic.load(Acquire) == MAGIC
+                && View::<Header>::from_region(p, len, 0)
+                    .is_some_and(|h| h.valid(len, page) && h.valid_ring())
+        }
     };
     if !ok {
         drop(mapping);
@@ -133,9 +148,12 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     unsafe { crate::bind_log_ring(&raw mut (*h).log) };
     Ok(())
 }
-unsafe fn create(p: *mut Header, len: usize, page: usize, cfg: RuntimeConfig) -> Option<()> {
-    // Openers may already read magic. Write only the unpublished fields.
-    unsafe {
+// Only the exclusive creator can initialize the unpublished fields.
+unsafe fn create(mapping: &Mapping, page: usize, cfg: RuntimeConfig) -> Option<()> {
+    let Mapping(base, len) = *mapping;
+    let p = base.cast::<Header>();
+    // Openers may already read magic. Never borrow the whole header mutably.
+    let h = unsafe {
         (*p).count = (cfg.max_fd_count + 1) & !1;
         (*p).first = segment::layout((*p).count);
         return_if!((*p).first + 8 > len, None);
@@ -143,13 +161,10 @@ unsafe fn create(p: *mut Header, len: usize, page: usize, cfg: RuntimeConfig) ->
         (*p).config = cfg;
         (*p).page = page;
         (*p).cpus = super::platform::bpftime_possible_cpus() as u32;
-    }
-    // The creator owns this mapping before BASE and LENGTH are published.
-    let h = unsafe { View::<Header>::from_region(p.cast(), len, 0) }?;
-    return_if!(
-        !(unsafe { h.lock.init() }) || !h.vcpus().iter().all(|v| unsafe { v.init() }),
-        None
-    );
+        View::<Header>::from_region(base, len, 0)?
+    };
+    let ready = unsafe { h.lock.init() && h.vcpus().iter().all(|v| v.init()) };
+    return_if!(!ready, None);
     let at = h.words();
     at(h.first)?.store(((len - h.first) & !7) as u64, Release);
     let cfg = &h.config;
@@ -160,25 +175,16 @@ unsafe fn create(p: *mut Header, len: usize, page: usize, cfg: RuntimeConfig) ->
         let bytes = cfg.async_tail_call_stack_size as usize;
         let size = AsyncRing::size(n, bytes);
         let r = h.allocate(size, 8)?.cast::<AsyncRing>();
-        unsafe { (*r).init(&h, n as u32, rules) };
-        let slots = unsafe { core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n) };
-        return_if!(!slots.iter().all(|s| unsafe { s.lock.init() }), None);
-        unsafe { (*p).ring = r.addr() - p.addr() };
+        // The private allocation covers the ring followed by n zeroed slots.
+        unsafe {
+            (*r).init(&h, n as u32, rules);
+            let slots = core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n);
+            return_if!(!slots.iter().all(|s| s.lock.init()), None);
+            (*p).ring = r.addr() - base.addr();
+        }
     }
     unsafe { (*p).magic.store(MAGIC, Release) };
     Some(())
-}
-// Ring geometry is immutable after publication. Validate once on attach.
-unsafe fn valid_ring(h: &Header, p: Data) -> bool {
-    let off = h.ring;
-    return_if!(off == 0, true);
-    return_if!(off < h.first + 16, false);
-    let len = size_of::<AsyncRing>();
-    let r = unsafe { &*some_or_return!(span::<AsyncRing>(p, h.size, off, len), false) };
-    r.capacity.is_power_of_two()
-        && r.mask == r.capacity - 1
-        && r.capacity <= 512
-        && AsyncRing::size(r.capacity as usize, r.max_stack_bytes as usize) <= h.size - h.ring
 }
 pub(crate) fn with_ring<T>(default: T, f: impl FnOnce(View<'_, AsyncRing>) -> T) -> T {
     // Both creation and attach establish the full slot and stack extents.
@@ -216,17 +222,12 @@ unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn shm_open(path: *const u8, flags: i32, ...) -> i32;
     fn shm_unlink(path: *const u8) -> i32;
-    fn ftruncate(fd: i32, len: i64) -> i32;
+    safe fn ftruncate(fd: i32, len: i64) -> i32;
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     safe fn fstat(fd: i32, stat: &mut [i64; 18]) -> i32;
     pub fn munmap(addr: Data, len: usize) -> i32;
-    #[link_name = "close"]
-    fn close_fd(fd: i32) -> i32;
+    pub safe fn close(fd: i32) -> i32;
     fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Data;
-}
-#[cfg(target_os = "macos")]
-pub fn close(fd: i32) -> i32 {
-    unsafe { close_fd(fd) }
 }
 struct Fd(i32);
 impl Drop for Fd {
@@ -266,7 +267,7 @@ const MAP_FAILED: i32 = -1;
 const BAD_SIZE: i32 = -2;
 /// Consume fd, including on failure. A name can become visible before
 /// ftruncate and mmap alone would allow SIGBUS on the first header access.
-unsafe fn map(file: Fd, create: usize, min: usize) -> Result<(Mapping, u64, u64), i32> {
+fn map(file: Fd, create: usize, min: usize) -> Result<(Mapping, u64, u64), i32> {
     let fd = file.0;
     return_if!(fd < 0, Err(-super::EBADF));
     // Only a confirmed bad size is stale. A transient OS failure is not.
@@ -275,7 +276,7 @@ unsafe fn map(file: Fd, create: usize, min: usize) -> Result<(Mapping, u64, u64)
         #[cfg(target_os = "linux")]
         let rc = unsafe { raw(if X86 { 77 } else { 46 }, [fd as usize, create, 0, 0, 0, 0]) };
         #[cfg(target_os = "macos")]
-        let rc = unsafe { ftruncate(fd, create as i64) };
+        let rc = ftruncate(fd, create as i64);
         return_if!(rc != 0, Err(MAP_FAILED));
     }
     let (len, dev, ino) = file.info().ok_or(MAP_FAILED)?;
@@ -341,8 +342,9 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
 mod linux {
     use super::super::helpers::at;
     use super::{raw, Data, X86};
+    use bpftime_attach_common::linux::OwnedFd;
     use core::ffi::CStr;
-    pub fn open(path: &CStr, flags: usize, mode: usize) -> isize {
+    fn open(path: &CStr, flags: usize, mode: usize) -> isize {
         unsafe { at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode) }
     }
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
@@ -383,19 +385,17 @@ mod linux {
     fn flock(name: &[u8], op: usize) -> Option<i32> {
         let path = crate::shm::session::lock_path(name.strip_prefix(b"/").unwrap_or(name));
         let fd = open(CStr::from_bytes_until_nul(&path).ok()?, 0o102, 0o666);
-        return_if!(fd < 0, None);
         unsafe {
+            let file = OwnedFd::from_raw(fd as i32)?;
             raw(if X86 { 91 } else { 52 }, [fd as usize, 0o666, 0, 0, 0, 0]);
             loop {
                 match raw(FLOCK, [fd as usize, op, 0, 0, 0, 0]) {
-                    0 => return Some(fd as i32),
+                    0 => return Some(file.into_raw()),
                     -4 if op == 2 => continue,
-                    _ => break,
+                    _ => return None,
                 }
             }
         }
-        drop(super::Fd(fd as i32));
-        None
     }
     pub fn unlock(fd: i32) {
         return_if!(fd < 0);

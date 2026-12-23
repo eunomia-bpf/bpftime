@@ -150,17 +150,12 @@ core::arch::global_asm!(
 #[inline]
 fn local() -> Option<&'static Local> {
     // Only this thread and its signal handlers see the aligned TLS word.
-    unsafe {
-        let guard = &*crate::tls!("bpftime_guard", AtomicPtr<Local>);
-        let p = guard.load(Acquire);
-        if p.is_null() {
-            claim(guard)
-        } else {
-            bound(p)
-        }
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
+    let mut p = guard.load(Acquire);
+    if p.is_null() {
+        p = claim(guard);
     }
-}
-unsafe fn bound(p: *mut Local) -> Option<&'static Local> {
+    // Only a claimed slot can be dereferenced, including after a lost claim.
     return_if!(p == core::ptr::dangling_mut(), None);
     unsafe { p.as_ref() }
 }
@@ -172,16 +167,16 @@ fn next_owner(old: u64, tid: u32) -> u64 {
 // The guard is private to this thread and can only contain a slot it owns,
 // null, or the in-progress/disabled sentinel.
 #[cold]
-unsafe fn claim(guard: &AtomicPtr<Local>) -> Option<&'static Local> {
+fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
     if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
     {
-        return unsafe { bound(p) };
+        return p;
     }
     let key = core::ptr::from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
     let tid = match super::helpers::tid() as i32 {
         t @ 1.. => t as u32,
-        _ => return None,
+        _ => return null_mut(),
     };
     let first = ((key >> 12) ^ (key >> 3)) % THREADS.len();
     for slot in THREADS.iter().cycle().skip(first).take(THREADS.len()) {
@@ -219,10 +214,10 @@ unsafe fn claim(guard: &AtomicPtr<Local>) -> Option<&'static Local> {
             }
         }
         guard.store(p, Release);
-        return Some(unsafe { &*p });
+        return p;
     }
     // At live capacity, keep this guard disabled to avoid scanning on every event.
-    None
+    null_mut()
 }
 #[cfg(all(
     test,
@@ -232,13 +227,12 @@ unsafe fn claim(guard: &AtomicPtr<Local>) -> Option<&'static Local> {
 pub(crate) fn fill_slots() {
     let guards = [const { AtomicPtr::new(null_mut()) }; THREADS.len()];
     for guard in &guards {
-        let Some(local) = (unsafe { claim(guard) }) else {
-            panic!("early slot exhaustion")
-        };
-        unsafe { (*local.callbacks.get()).depth = 1 };
+        let p = claim(guard);
+        assert!(!p.is_null(), "early slot exhaustion");
+        unsafe { (*(*p).callbacks.get()).depth = 1 };
     }
     let exhausted = AtomicPtr::new(null_mut());
-    assert!(unsafe { claim(&exhausted) }.is_none());
+    assert!(claim(&exhausted).is_null());
     assert_eq!(exhausted.load(Acquire), core::ptr::dangling_mut());
 }
 pub fn tls() -> *mut ThreadState {

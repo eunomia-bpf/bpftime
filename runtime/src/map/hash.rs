@@ -127,7 +127,7 @@ impl View<'_, Map> {
         let mut word = [0; 8];
         let hash = if len <= 8 {
             match len {
-                1 => word[0] = unsafe { crate::sys::atom8(key) }.load(Relaxed),
+                1 => unsafe { atomic_load_bytes(key, word.as_mut_ptr(), 1) },
                 4 if key.cast::<u32>().is_aligned() => {
                     word[..4].copy_from_slice(&unsafe { load32(key.cast()) }.to_ne_bytes())
                 }
@@ -149,7 +149,7 @@ impl View<'_, Map> {
             match len {
                 4 => (unsafe { load32(p.cast()) }) == u32::from_ne_bytes([a, b, c, d]),
                 8 => (unsafe { load64(p.cast()) }) == u64::from_ne_bytes(word),
-                0..8 => unsafe { atomic_cmp_bytes(p, word.as_ptr(), len) },
+                0..8 => unsafe { atomic_cmp_bytes(p, &word[..len]) },
                 // The caller's key may be changing while we read the slot.
                 _ => {
                     let mut part = [0; 8];
@@ -160,8 +160,9 @@ impl View<'_, Map> {
                         return_if!(got != u64::from_ne_bytes(part), false);
                         off += 8;
                     }
-                    unsafe { atomic_load_bytes(key.add(off), part.as_mut_ptr(), len - off) };
-                    unsafe { atomic_cmp_bytes(p.add(off), part.as_ptr(), len - off) }
+                    let tail = &mut part[..len % 8];
+                    unsafe { atomic_load_bytes(key.add(off), tail.as_mut_ptr(), tail.len()) };
+                    unsafe { atomic_cmp_bytes(p.add(off), tail) }
                 }
             }
         };
