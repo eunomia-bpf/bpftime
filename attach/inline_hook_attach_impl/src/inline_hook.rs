@@ -18,6 +18,7 @@ const TYPES: [i32; 4] = [ENTRY, LEAVE, FILTER, REPLACE];
 use tests::{ih_detach, ih_set_leave};
 use verihook::{
     ih_attach, ih_enable, ih_reclaim_quiescent, Callback, Context, Options, IH_LIVE, IH_QUIESCENT,
+    IH_STACK_FRAME,
 };
 #[cfg(any(not(test), feature = "native-tests"))]
 use verihook::{ih_detach, ih_set_leave};
@@ -270,19 +271,28 @@ unsafe extern "C" fn attach(owner: Addr, run: Run, ctx: Addr, pc: Addr, kind: i3
         site.edit(|state| {
             let handle = &mut state.handle;
             let rc = if handle.is_null() {
+                let env_enabled = |name: Str| {
+                    let val = getenv(name);
+                    !val.is_null() && core::ffi::CStr::from_ptr(val) == c"1"
+                };
+                let stack_frame = if env_enabled(c"BPFTIME_INLINE_HOOK_STACK_FRAME".as_ptr()) {
+                    IH_STACK_FRAME
+                } else {
+                    0
+                };
                 let mut options = Options {
                     entry: Some(dispatch::<ENTRY>),
                     leave,
                     replace: Some(dispatch::<FILTER>),
                     user: ptr::from_ref(site).cast_mut().cast(),
-                    flags: IH_LIVE,
+                    flags: IH_LIVE | stack_frame,
                 };
                 let mut rc = ih_attach(pc, &options, handle);
-                if rc == -95 && handle.is_null() && {
-                    let mode = getenv(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr());
-                    !mode.is_null() && core::ffi::CStr::from_ptr(mode) == c"1"
-                } {
-                    options.flags = IH_QUIESCENT;
+                if rc == -95
+                    && handle.is_null()
+                    && env_enabled(c"BPFTIME_INLINE_HOOK_QUIESCENT".as_ptr())
+                {
+                    options.flags = IH_QUIESCENT | stack_frame;
                     rc = ih_attach(pc, &options, handle);
                 }
                 if !handle.is_null() {
@@ -566,7 +576,9 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     // A tail call can leave another pending return stub even in the saved PC.
     let (mut cursor, mut min_sp, mut n) = (usize::MAX, c.sp as usize, 1);
     for frame in rest {
+        let raw = pc;
         pc = verihook::resolve_return_pc(pc as usize, min_sp, &mut cursor) as u64;
+        let resolved_stub = pc != raw;
         #[cfg(target_arch = "aarch64")]
         // XPACLRI is a no-op on machines without pointer authentication.
         core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
@@ -576,6 +588,13 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
         let mut record = [0; 2];
         let valid = fp >= c.sp && fp.is_multiple_of(16);
         return_if!(n == cap || !valid || !read(fp, &mut record), n as i32);
+        // Under IH_STACK_FRAME, resolving the stub already recovers the caller PC;
+        // step past the trampoline's 16-byte FP record so the caller is not emitted twice.
+        if resolved_stub && record[1] == pc {
+            fp = if record[0] > fp { record[0] } else { 0 };
+            let valid = fp >= c.sp && fp.is_multiple_of(16);
+            return_if!(!valid || !read(fp, &mut record), n as i32);
+        }
         min_sp = (fp as usize).saturating_add(1);
         pc = record[1];
         fp = if record[0] > fp { record[0] } else { 0 };

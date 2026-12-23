@@ -435,27 +435,35 @@ fn stack_helpers_follow_the_probed_callers() {
     const FD: i32 = 7;
     type Frames = [u64; 7];
     const USER: u64 = 256;
-    type Capture = (Frames, i64, i64);
+    type Capture = (Frames, i64, i64, u64);
+    #[cfg(target_arch = "x86_64")]
+    const CARRIER_IDX: usize = 0; // pt_regs.r15
+    #[cfg(target_arch = "aarch64")]
+    const CARRIER_IDX: usize = 28; // user_pt_regs.regs[28]
     unsafe extern "C" fn run(data: Addr, regs: Addr, _: usize, _: *mut u64) -> i32 {
         let mut frames = Frames::default();
         let dst = frames.as_mut_ptr() as u64;
         let bytes = bpftime_get_stack(regs as u64, dst, size_of::<Frames>(), USER, 0);
         let id = get_stackid(regs as u64, FD as u64, USER, 0, 0);
-        (*data.cast::<Vec<Capture>>()).push((frames, bytes, id));
+        let carrier = regs.cast::<u64>().add(CARRIER_IDX).read();
+        (*data.cast::<Vec<Capture>>()).push((frames, bytes, id, carrier));
         0
     }
     // Keep the global attachment registry and shared memory local to this case.
     let thread = thread::current();
     let case = thread.name().unwrap();
     if std::env::var("BPFTIME_TEST_CHILD").as_deref() != Ok(case) {
-        let name = format!("inline-stack-{}", std::process::id());
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", case, "--nocapture"])
-            .env("BPFTIME_TEST_CHILD", case)
-            .env("BPFTIME_GLOBAL_SHM_NAME", name)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        for (i, sf) in ["0", "1"].iter().enumerate() {
+            let name = format!("inline-stack-{}-{i}", std::process::id());
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", case, "--nocapture"])
+                .env("BPFTIME_TEST_CHILD", case)
+                .env("BPFTIME_GLOBAL_SHM_NAME", name)
+                .env("BPFTIME_INLINE_HOOK_STACK_FRAME", sf)
+                .status()
+                .unwrap();
+            assert!(status.success(), "stack_trace child failed for sf={sf}");
+        }
         return;
     }
     unsafe {
@@ -473,6 +481,8 @@ fn stack_helpers_follow_the_probed_callers() {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(register(ctx), 0);
         let pc = inline_nested as Addr;
+        let stack_frame = std::env::var("BPFTIME_INLINE_HOOK_STACK_FRAME").as_deref() == Ok("1");
+        let mut baseline_carrier = None;
         for (depth, probe_outer) in [(1, false), (1, true), (4, true)] {
             let outer = Probe::default();
             let caller = probe_outer.then(|| outer.link(&outer, stack_caller as Addr, LEAVE));
@@ -492,13 +502,21 @@ fn stack_helpers_follow_the_probed_callers() {
             }
             reclaim(0);
             assert_eq!((entries.len(), leaves.len()), (depth, depth));
+            if !probe_outer {
+                baseline_carrier = Some(entries[0].3);
+            } else if stack_frame {
+                // With IH_STACK_FRAME, active outer/recursive return probes must not
+                // repurpose r15 (x86_64) / x28 (aarch64) as a TLS carrier.
+                let base = baseline_carrier.unwrap();
+                assert!(entries.iter().all(|e| e.3 == base));
+            }
             for (level, (entry, leave)) in entries.iter().zip(leaves.iter().rev()).enumerate() {
                 let mut expected = Frames::default();
                 expected[0] = pc as u64;
                 expected[1..1 + level].fill(stack_recursive as Addr as u64);
                 expected[level + 1] = stack_inner as Addr as u64;
                 expected[level + 2] = stack_outer as Addr as u64;
-                for &(frames, bytes, id) in [entry, leave] {
+                for &(frames, bytes, id, _) in [entry, leave] {
                     assert_eq!(bytes, ((level + 3) * 8) as i64);
                     assert_eq!(frames, expected);
                     assert!(id >= 0, "stack ID {id}");

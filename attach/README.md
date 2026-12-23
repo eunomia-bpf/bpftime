@@ -102,4 +102,9 @@ Entry-only calls reserve no return frame. Adding a leave probe enables
 return tracking without repatching. Nonlocal unwinding through a pending
 return probe is unsupported. On x86, active shadow stacks prevent installing
 return probes.
+Set `BPFTIME_INLINE_HOOK_STACK_FRAME=1` to pass `IH_STACK_FRAME` when attaching
+sites, so active return probes save the caller return address in a 16-byte stack
+frame with plain CFA/FP/RA `.eh_frame` (compatible with eBPF DWARF stack-delta
+unwinders without using `r15`/`x28` as a TLS carrier). Keep it unset for targets
+that read stack-passed arguments or require an unchanged stack pointer at entry.
 See the [integration limits](../third_party/bpftime-inline-hook/docs/bpftime-integration.md).
