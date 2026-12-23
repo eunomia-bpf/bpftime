@@ -9,7 +9,8 @@ macro_rules! wrap {
         #[no_mangle]
         unsafe extern "C" fn $wrapper($($arg: $ty),*) -> $ret {
             extern "C" { fn $real($($arg: $ty),*) -> $ret; }
-            if unsafe { bpftime_callback_state().as_ref() }.is_some_and(|s| s.signal_depth != 0) {
+            let state = bpftime_callback_state();
+            if !state.is_null() && unsafe { (*state).signal_depth.load(Relaxed) != 0 } {
                 CALLS.fetch_add(1, SeqCst);
             }
             unsafe { $real($($arg),*) }
@@ -32,9 +33,12 @@ unsafe extern "C" fn audit_calls(control: bool) -> u32 {
         }
         let state = bpftime_callback_state();
         bpftime_runtime::return_if!(state.is_null(), 0);
-        unsafe { (*state).signal_depth += 1 };
+        let depth = unsafe { &(*state).signal_depth };
+        depth.fetch_add(1, Relaxed);
+        compiler_fence(SeqCst);
         let p = core::hint::black_box(unsafe { malloc(32) });
-        unsafe { (*state).signal_depth -= 1 };
+        compiler_fence(SeqCst);
+        depth.fetch_sub(1, Relaxed);
         unsafe { free(p) };
     }
     CALLS.swap(0, SeqCst)

@@ -65,9 +65,10 @@ fn valid(bindings: &[(i32, u64); 3]) -> bool {
 pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
     // The active callback owns both the override and its data.
     unsafe {
-        let state = some_or_return!(bpftime_callback_state().as_ref(), -EINVAL as u64);
-        let cb = &state.override_cb;
-        some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v);
+        let state = bpftime_callback_state();
+        return_if!(state.is_null(), -EINVAL as u64);
+        let set = some_or_return!((*state).override_cb.set, -EINVAL as u64);
+        set((*state).override_cb.data, ctx, v);
     }
     0
 }
@@ -76,13 +77,17 @@ fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
     unsafe { current_link().cast::<Link>().as_ref() }.map(read)
 }
 pub(crate) fn callback(want_ip: bool) -> Option<u64> {
-    let (c, sample) = unsafe { (bpftime_callback_state().as_ref()?, sample()) };
-    if let Some(s) = sample.filter(|_| c.signal_depth == 0 || c.depth == 0) {
+    // A trap can update other fields even while we read the atomic counter.
+    let p = bpftime_callback_state();
+    return_if!(p.is_null(), None);
+    let signal_depth = unsafe { (*core::ptr::addr_of!((*p).signal_depth)).load(Relaxed) };
+    let depth = unsafe { core::ptr::addr_of!((*p).depth).read() };
+    if let Some(s) = unsafe { sample() }.filter(|_| signal_depth == 0 || depth == 0) {
         return_if!(want_ip, Some(s.func_ip));
         return s.has_cookie.then_some(s.attach_cookie);
     }
     return_if!(!want_ip, link(|l| l.cookie)?);
-    Some(c.ip as u64)
+    Some(unsafe { core::ptr::addr_of!((*p).ip).read() } as u64)
 }
 // Local objects are mapped at setup. They must never alias shared payloads.
 pub(crate) fn local<T>(n: usize) -> *mut T {
@@ -746,4 +751,4 @@ fn uprobe_parser_receives_module_and_offset() {
 
 #[cfg(test)]
 #[path = "../tests/helpers/mod.rs"]
-mod tests;
+pub(crate) mod tests;
