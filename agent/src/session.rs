@@ -4,7 +4,7 @@ use bpftime_runtime::return_if;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 pub const IDLE: u8 = 0;
-const STARTING: u8 = 1;
+pub const STARTING: u8 = 1;
 pub const READY: u8 = 2;
 pub const UPDATING: u8 = 3;
 const EXITING: u8 = 4;
@@ -17,6 +17,10 @@ static UPDATER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn state() -> u8 {
     STATE.load(SeqCst)
+}
+
+pub fn is_updater(tid: usize) -> bool {
+    UPDATER.load(SeqCst) == tid
 }
 
 pub fn child(pid: i32) -> bool {

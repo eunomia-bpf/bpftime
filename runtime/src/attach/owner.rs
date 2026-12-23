@@ -686,7 +686,7 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
         }
         0
     };
-    return_if!(late, with_shm_lock(apply).max(0));
+    return_if!(late, with_shm_lock(apply));
     apply();
     return_if!(kind != 0, 0);
     let slots = c.slots().iter().take(n);

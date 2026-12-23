@@ -5,8 +5,6 @@ use super::*;
 #[cfg(not(test))]
 use crate::context::hooks::dispatch as passthrough;
 use bpftime_vm::Insn;
-#[cfg(test)]
-use core::sync::atomic::AtomicI32;
 use core::sync::atomic::Ordering::*;
 use rootless_map_files::Resolution;
 
@@ -120,6 +118,7 @@ fn send(fd: i64, mut resp: Response) {
     }
 }
 unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
+    let _worker = crate::context::Starting::worker();
     let fd = loop {
         match LISTENER.load(Acquire) {
             -2 => return null_mut(),

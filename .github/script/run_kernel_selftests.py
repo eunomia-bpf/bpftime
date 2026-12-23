@@ -6,7 +6,7 @@ Makefile. test_progs (with upstream test_loader.c) and bench execute unmodified;
 test_maps links a minimal per-subtest dispatcher against Makefile-built
 map_tests/*.test.o because upstream test_maps.c aborts on the first failure.
 """
-import argparse, collections, contextlib, json, os, signal, socket, subprocess, sys, tempfile, time
+import argparse, collections, contextlib, json, os, signal, subprocess, sys, tempfile
 
 def _group(specs):
     return {n: val for val, names in specs for n in names.split()}
@@ -206,23 +206,6 @@ def parse_bench_hits(out):
     return None
 
 
-def refresh_agent(pid, deadline):
-    while time.monotonic() < deadline:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(5.0)
-            try:
-                s.connect(f"\0bpftime-agent-{pid}")
-                s.sendall(b"refresh \n")
-                # The agent reads the request until EOF; without SHUT_WR it waits
-                # for its 1 s receive timeout before attaching.
-                s.shutdown(socket.SHUT_WR)
-                if s.recv(128).decode(errors="replace").strip().startswith("ok"):
-                    return True
-            except OSError:
-                time.sleep(0.1)
-    return False
-
-
 def run_bench_one(bench, name, mode, a, kernel=False):
     cpu = str(min(os.sched_getaffinity(0)) if os.sched_getaffinity(0) else 0)
     cmd = (["sudo", "-n"] if kernel and os.geteuid() != 0 else []) + [
@@ -233,17 +216,11 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     if not kernel:
         env.update(btf_env())
         preload = os.path.abspath(a.syscall_server) + (":" + os.path.abspath(a.agent) if mode == "uprobe" else "")
-        if mode == "uprobe":
-            env["BPFTIME_ENABLE_AGENT_IPC"] = "1"
         env.update(LD_PRELOAD=preload, BPFTIME_GLOBAL_SHM_NAME=shm,
                    BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
     rm_quiet("/dev/shm/" + shm)
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    refreshed = None
     try:
-        if not kernel and mode == "uprobe":
-            time.sleep(0.6)
-            refreshed = refresh_agent(proc.pid, time.monotonic() + max(a.warmup + a.duration, 5))
         out, err = proc.communicate(timeout=a.warmup + a.duration + 30)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
@@ -252,9 +229,6 @@ def run_bench_one(bench, name, mode, a, kernel=False):
         rm_quiet("/dev/shm/" + shm)
     hits = parse_bench_hits(out + "\n" + err)
     result = {"rc": rc, "hits_m_per_s": hits, "ok": rc == 0 and hits is not None and hits > 0.0}
-    if refreshed is not None:
-        result["refresh_ok"] = refreshed
-        result["ok"] &= refreshed
     if not result["ok"]:
         result["stderr_tail"] = "\n".join(err.splitlines()[-20:])
     return result

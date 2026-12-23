@@ -7,7 +7,7 @@ use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
 use core::ffi::{c_char, c_void, CStr};
 use core::fmt::NumBuffer;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 
 use bpftime_attach_base::suppress_callbacks;
 #[cfg(target_os = "linux")]
@@ -30,6 +30,8 @@ type Args = *const c_char;
 type Ptr = *mut c_void;
 static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
+static SYNC_REQ: AtomicU64 = AtomicU64::new(0);
+static SYNC_DONE: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 #[allow(unsafe_code)]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
@@ -40,6 +42,8 @@ unsafe extern "C" {
     safe fn pthread_self() -> usize;
     #[cfg(not(test))]
     safe fn sched_yield() -> i32;
+    #[cfg(not(test))]
+    safe fn usleep(usec: u32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
@@ -92,6 +96,7 @@ extern "C" fn fini() {
 const REFRESH: i32 = 0;
 const DETACH: i32 = 1;
 const LATE: i32 = 2;
+const SYNC_REFRESH: i32 = 3;
 
 #[allow(unsafe_code)]
 unsafe fn detach(ctx: Ptr) -> i32 {
@@ -101,11 +106,19 @@ unsafe fn detach(ctx: Ptr) -> i32 {
 }
 
 #[allow(unsafe_code)]
-fn refresh(data: &[u8]) -> i32 {
+fn refresh(data: &[u8], ipc: bool) -> i32 {
     let rc = with_shm_lock(|| {
         let ctx = PRELOAD_CTX.load(Acquire);
         if ctx.is_null() {
-            if let Err(rc) = unsafe { open_shm() } {
+            let opened = unsafe { open_shm() };
+            // open_shm() serializes bootstrap() inside with_shm_lock before returning.
+            if skip_agent(None) {
+                if opened.is_ok() {
+                    unsafe { bpftime_destroy_global_shm() };
+                }
+                return INVALID;
+            }
+            if let Err(rc) = opened {
                 return rc;
             }
         }
@@ -138,7 +151,7 @@ fn refresh(data: &[u8]) -> i32 {
         INVALID
     });
     #[cfg(target_os = "linux")]
-    if rc == 0 {
+    if rc == 0 && ipc {
         start_agent_ipc();
     }
     rc
@@ -209,20 +222,111 @@ unsafe fn arm(ctx: Ptr) -> i32 {
 }
 
 #[allow(unsafe_code)]
-fn update_session(op: i32, data: &[u8]) -> i32 {
+fn update_session_once(op: i32, data: &[u8]) -> i32 {
     return_if!(op != LATE && child(getpid()), INVALID);
     update(pthread_self(), || {
         #[cfg(target_os = "linux")]
         let _scope = enter_loader();
         let ctx = PRELOAD_CTX.load(Acquire);
         match op {
-            REFRESH => refresh(data),
+            REFRESH => refresh(data, true),
+            SYNC_REFRESH => refresh(data, false),
             DETACH => unsafe { detach(ctx) },
             LATE if active_here() => unsafe { bpftime_attach_ctx_attach_uninstantiated(ctx) },
             LATE => 0,
             _ => INVALID,
         }
     })
+}
+
+fn update_session(op: i32, data: &[u8]) -> i32 {
+    let before = SYNC_REQ.load(SeqCst);
+    let rc = update_session_once(op, data);
+    if op == DETACH {
+        if rc == 0 {
+            // Cancel stale pre-detach sync requests so they cannot re-arm probes.
+            SYNC_DONE.fetch_max(before, SeqCst);
+        }
+        return rc;
+    }
+    let req = SYNC_REQ.load(SeqCst);
+    if SYNC_DONE.load(SeqCst) < req {
+        sync_local_agent(req, false);
+    }
+    rc
+}
+
+// Wait is strictly bounded (no unbounded waits per project policy); any remaining
+// SYNC_REQ > SYNC_DONE is still drained by the active updater on completion.
+#[allow(unsafe_code)]
+fn sync_local_agent(target: u64, wait: bool) {
+    let pid = getpid();
+    return_if!(child(pid));
+    #[cfg(target_os = "linux")]
+    let _scope = enter_loader();
+    let busy_state = || matches!(state(), STARTING | UPDATING);
+    let wait_state = || {
+        #[cfg(not(test))]
+        for i in 0..216 {
+            if SYNC_DONE.load(SeqCst) >= target || !busy_state() {
+                break;
+            }
+            if i < 16 {
+                sched_yield();
+            } else {
+                // Give a concurrent Frida patch ~1 ms per step, <= 200 ms total.
+                usleep(1000);
+            }
+        }
+    };
+    for _ in 0..64 {
+        return_if!(SYNC_DONE.load(SeqCst) >= target);
+        let goal = SYNC_REQ.load(SeqCst);
+        let mut init_rc = 0;
+        let init = || {
+            init_rc = refresh(&[], false);
+            init_rc == 0 || (init_rc < 0 && !PRELOAD_CTX.load(Acquire).is_null())
+        };
+        match start(pid, init) {
+            Ok(_) => {
+                if init_rc == 0 {
+                    SYNC_DONE.fetch_max(goal, SeqCst);
+                } else if init_rc == -11 {
+                    if !wait || is_updater(pthread_self()) {
+                        return_if!(busy_state());
+                    }
+                    wait_state();
+                } else {
+                    // Fatal refresh error (e.g. filtered out): do not strand
+                    // this goal for later retries.
+                    SYNC_DONE.fetch_max(goal, SeqCst);
+                    return;
+                }
+            }
+            Err(READY) => {
+                let op = if active_here() { LATE } else { SYNC_REFRESH };
+                let rc = update_session_once(op, &[]);
+                if rc == 0 {
+                    SYNC_DONE.fetch_max(goal, SeqCst);
+                } else if rc == BUSY || rc == -11 {
+                    if !wait || is_updater(pthread_self()) {
+                        return_if!(busy_state());
+                    }
+                    wait_state();
+                } else {
+                    SYNC_DONE.fetch_max(goal, SeqCst);
+                    return;
+                }
+            }
+            Err(STARTING | UPDATING) => {
+                if !wait || is_updater(pthread_self()) {
+                    return_if!(busy_state());
+                }
+                wait_state();
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 #[inline(never)]
@@ -238,6 +342,11 @@ fn set_override(name: &CStr, value: &[u8]) {
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_agent_control(data: Args) {
+    if data.is_null() {
+        let target = SYNC_REQ.fetch_add(1, SeqCst) + 1;
+        sync_local_agent(target, true);
+        return;
+    }
     bpftime_agent_injected.store(true, Release);
     return_if!(update_session(REFRESH, unsafe { bytes(data) }) != BUSY);
     #[cfg(target_os = "linux")]
@@ -259,11 +368,12 @@ unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
 // residency flag. Only the winning initializer may publish a context.
 #[allow(unsafe_code)]
 unsafe fn start_agent(data: Args) -> bool {
+    let data = if data.is_null() { c"".as_ptr() } else { data };
     let pid = getpid();
-    return_if!(child(pid) || skip_agent(None), false);
+    return_if!(child(pid), false);
     #[cfg(target_os = "linux")]
     let _scope = enter_loader();
-    let init = || match refresh(unsafe { bytes(data) }) {
+    let init = || match refresh(unsafe { bytes(data) }, true) {
         0 => true,
         // Failed teardown pins both the mapping and the injected library. Keep
         // the session available for refresh, detach and exit even if IPC fails.
@@ -283,7 +393,7 @@ unsafe fn start_agent(data: Args) -> bool {
         unsafe { control(data) };
         return false;
     }
-    match start(pid, init) {
+    let ready = match start(pid, init) {
         Ok(ready) => ready,
         Err(READY | UPDATING) => {
             if options(unsafe { bytes(data) }, false, set_override) {
@@ -295,7 +405,14 @@ unsafe fn start_agent(data: Args) -> bool {
             true
         }
         _ => false,
+    };
+    if matches!(state(), READY | IDLE) {
+        let req = SYNC_REQ.load(SeqCst);
+        if SYNC_DONE.load(SeqCst) < req {
+            sync_local_agent(req, false);
+        }
     }
+    ready
 }
 
 // Linux waits for the hooked main, after the VM factories have registered.

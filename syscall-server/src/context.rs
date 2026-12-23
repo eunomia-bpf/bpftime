@@ -51,6 +51,7 @@ const ENOSYS: i32 = 38;
 const MAP_FAILED: Ptr = (-1isize) as Ptr;
 static STATE: AtomicI32 = AtomicI32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
+static CONTROL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 // The caller supplies readable ABI bytes and a zeroed, plain-data destination.
 // Short inputs keep their zero tail. The source need not be aligned.
 unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) -> usize {
@@ -138,6 +139,11 @@ fn init() -> bool {
     init_once(&STATE, starting, || {
         let _guard = Starting::enter();
         return_if!(!resolve_all() || atexit(disable) != 0, false);
+        // RTLD_DEFAULT is null on Linux.
+        CONTROL.store(
+            unsafe { dlsym(null_mut(), c"bpftime_agent_control".as_ptr()) },
+            Release,
+        );
         unsafe { unsetenv(c"LD_PRELOAD".as_ptr()) };
         KERNEL.store(utils::with_kernel(), Relaxed);
         log_output::setup_from_env(false);
@@ -153,23 +159,77 @@ pub(super) unsafe fn configure() {
     apply_config(config);
     config.external_btf = utils::with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
 }
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(
+    ".pushsection .tbss,\"awT\",%nobits",
+    ".balign 4",
+    ".globl bpftime_syscall_starting",
+    ".hidden bpftime_syscall_starting",
+    ".type bpftime_syscall_starting,%tls_object",
+    "bpftime_syscall_starting: .zero 4",
+    ".popsection"
+);
 // Recursive startup bypasses emulation on the initializing thread.
-static STARTER: AtomicPtr<ThreadState> = AtomicPtr::new(null_mut());
-fn starting() -> bool {
-    let owner = STARTER.load(Acquire);
-    !owner.is_null() && owner == helper_tls()
+fn starting_depth() -> &'static core::sync::atomic::AtomicU32 {
+    // SAFETY: the per-thread TLS slot holds an aligned AtomicU32.
+    unsafe {
+        &*bpftime_attach_common::tls!("bpftime_syscall_starting", core::sync::atomic::AtomicU32)
+    }
 }
-pub(super) struct Starting;
+// High bit marks a seccomp notification worker; low 31 bits nest startup depth.
+#[cfg_attr(
+    not(all(
+        feature = "notifier",
+        any(all(not(test), feature = "preload"), all(test, native_tests)),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+const WORKER_BIT: u32 = 1 << 31;
+fn starting() -> bool {
+    (starting_depth().load(Relaxed) & !WORKER_BIT) != 0
+}
+pub(super) struct Starting(bool);
 impl Starting {
     pub(super) fn enter() -> Self {
-        STARTER.store(helper_tls(), Release);
-        Self
+        starting_depth().fetch_add(1, Relaxed);
+        Self(false)
+    }
+    #[cfg(all(
+        feature = "notifier",
+        any(all(not(test), feature = "preload"), all(test, native_tests)),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn worker() -> Self {
+        starting_depth().fetch_or(WORKER_BIT, Relaxed);
+        Self(true)
     }
 }
 impl Drop for Starting {
     fn drop(&mut self) {
-        STARTER.store(null_mut(), Release)
+        if self.0 {
+            starting_depth().fetch_and(!WORKER_BIT, Relaxed);
+        } else {
+            starting_depth().fetch_sub(1, Relaxed);
+        }
     }
+}
+pub(super) fn notify_local_agent() {
+    #[cfg(all(
+        feature = "notifier",
+        any(all(not(test), feature = "preload"), all(test, native_tests)),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    return_if!((starting_depth().load(Relaxed) & WORKER_BIT) != 0);
+    return_if!(kernel());
+    let p = CONTROL.load(Acquire);
+    return_if!(p.is_null());
+    let _guard = Starting::enter();
+    let control: unsafe extern "C" fn(Name) = unsafe { core::mem::transmute(p) };
+    unsafe { control(null()) };
 }
 pub(super) fn active() -> bool {
     return_if!(starting() || !init(), false);

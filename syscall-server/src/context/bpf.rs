@@ -263,8 +263,11 @@ pub(super) fn entries() -> impl Iterator<Item = (i32, i32)> {
 }
 pub(super) fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
     let fd = fd::with_fd(make);
-    if fd >= 0 && entry(fd).is_some() {
-        LAST_ENTRY.fetch_max(fd, Release);
+    if fd >= 0 {
+        if entry(fd).is_some() {
+            LAST_ENTRY.fetch_max(fd, Release);
+        }
+        notify_local_agent();
     }
     fd
 }
