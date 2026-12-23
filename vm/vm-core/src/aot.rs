@@ -4,14 +4,8 @@ use super::{elf::Object, patch::Helpers, Jit, Ptr, Vm};
 use core::ptr::{self, NonNull};
 
 unsafe extern "C" {
-    fn mmap(
-        addr: *mut u8,
-        len: usize,
-        prot: i32,
-        flags: i32,
-        fd: i32,
-        offset: i64,
-    ) -> Option<NonNull<u8>>;
+    fn mmap(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+        -> Option<NonNull<u8>>;
     fn mprotect(addr: NonNull<u8>, len: usize, prot: i32) -> i32;
     fn munmap(addr: NonNull<u8>, len: usize) -> i32;
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -47,8 +41,12 @@ impl Drop for Image {
 
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
-fn layout(obj: &Object) -> Option<(usize, usize)> {
-    let next = obj.text.len().checked_next_multiple_of(8)?;
+fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
+    bytes.get_mut(offset..)?.first_chunk_mut()
+}
+
+fn relocate(obj: &Object, helpers: &Helpers) -> Option<(Image, usize)> {
+    let mut next = obj.text.len().checked_next_multiple_of(8)?;
     let mut size = next;
     // x86-64 uses only absolute operands, so relocation needs just one pass.
     if !cfg!(target_arch = "x86_64") {
@@ -57,24 +55,13 @@ fn layout(obj: &Object) -> Option<(usize, usize)> {
             Some(())
         })?;
     }
-    Some((next, size))
-}
-
-fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
-    bytes.get_mut(offset..)?.first_chunk_mut()
-}
-
-fn relocate(
-    obj: &Object,
-    helpers: &Helpers,
-    bytes: &mut [u8],
-    mut next: usize,
-    used: &mut u64,
-) -> Option<usize> {
+    let mut image = Image::writable(size)?;
+    // Only this private mapping is writable, and only until publication.
+    let bytes = unsafe { image.0.as_mut() };
     bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
-    obj.relocate(|off, id, branch| {
+    let offset = obj.relocate(|off, id, branch| {
         let (slot, addr) = helpers.target(id)?;
-        *used |= 1 << slot;
+        image.1 |= 1 << slot;
         let dest = if branch {
             let delta = next.checked_sub(off)?;
             let end = next.checked_add(VENEER)?;
@@ -105,7 +92,8 @@ fn relocate(
         };
         *at(bytes, dest)? = (addr as u64).to_le_bytes();
         Some(())
-    })
+    })?;
+    Some((image, offset))
 }
 
 impl Vm {
@@ -120,15 +108,8 @@ impl Vm {
         let copy = Image::writable(len)?;
         unsafe { ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len) };
         let obj = Object::parse(unsafe { copy.0.as_ref() })?;
-        let (next, size) = layout(&obj)?;
-        let mut image = Image::writable(size)?;
-        let offset = relocate(
-            &obj,
-            &self.helpers,
-            unsafe { image.0.as_mut() },
-            next,
-            &mut image.1,
-        )?;
+        let (image, offset) = relocate(&obj, &self.helpers)?;
+        let size = image.0.len();
         let start = image.0.cast::<u8>();
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         unsafe {

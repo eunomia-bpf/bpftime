@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::{
-    free, message, patch::*, with_error, Backend, Diagnostic, ErrorOut, Jit, Ptr, Slot, Vm,
-};
+use super::{free, message, patch::*, Backend, ErrorOut, Jit, Ptr, Slot, Vm};
 use core::ffi::{c_char, CStr};
 use core::fmt::NumBuffer;
 use core::ptr::NonNull;
+
+// uBPF returns malloc-owned strings. Only an explicit char ** transfers ownership.
+#[repr(transparent)]
+struct OwnedError(NonNull<c_char>);
+
+impl Drop for OwnedError {
+    fn drop(&mut self) {
+        unsafe { free(self.0.as_ptr().cast()) }
+    }
+}
 
 extern "C" {
     pub fn ubpf_create() -> Option<Backend>;
@@ -20,10 +28,11 @@ extern "C" {
     pub fn ubpf_exec(vm: Backend, mem: Ptr, len: usize, out: NonNull<u64>) -> i32;
     pub fn ubpf_unload_code(vm: Backend);
     pub fn ubpf_register(vm: Backend, id: u32, name: NonNull<c_char>, func: Ptr) -> i32;
-    fn ubpf_load(vm: Backend, code: NonNull<Insn>, len: u32, error: &mut Diagnostic) -> i32;
+    fn ubpf_load(vm: Backend, code: NonNull<Insn>, len: u32, error: &mut Option<OwnedError>)
+        -> i32;
     pub fn ubpf_set_instruction_limit(vm: Backend, limit: u32, prev: Option<&mut u32>) -> i32;
     fn ubpf_set_jit_code_size(vm: Backend, size: usize) -> i32;
-    fn ubpf_compile(vm: Backend, error: &mut Diagnostic) -> Jit;
+    fn ubpf_compile(vm: Backend, error: &mut Option<OwnedError>) -> Jit;
 }
 
 fn diagnostic(error: PatchError, out: ErrorOut) {
@@ -79,11 +88,8 @@ impl Vm {
             message(error, c"No large program buffer available");
             return -1;
         };
-        // SAFETY: the claim grants exclusive access until release below.
-        let buf = unsafe { &mut *slot.storage.get() };
-        let rc = self.load_into(code, buf, error);
-        slot.release();
-        rc
+        // The claim keeps the buffer exclusive through the load.
+        self.load_into(code, unsafe { &mut *slot.0.storage.get() }, error)
     }
 
     fn load_into(&mut self, code: &[[u8; 8]], buf: &mut [Insn], error: ErrorOut) -> i32 {
@@ -97,30 +103,31 @@ impl Vm {
             diagnostic(reason, error);
             return -22;
         }
+        let mut err = None;
         let len = size_of_val(words) as u32;
-        let ptr = NonNull::from(words).cast();
-        unsafe { with_error(error, |e| ubpf_load(self.raw, ptr, len, e)) }
+        let rc = unsafe { ubpf_load(self.raw, NonNull::from(words).cast(), len, &mut err) };
+        if let (Some(out), Some(reason)) = (error, err) {
+            out.write(Some(core::mem::ManuallyDrop::new(reason).0));
+        }
+        rc
     }
 
     pub fn compile(&mut self) -> Jit {
-        unsafe {
-            with_error(None, |error| {
-                let mut size = 64 * 1024;
-                loop {
-                    ubpf_set_jit_code_size(self.raw, size);
-                    let jit = ubpf_compile(self.raw, error);
-                    if jit.is_some() || size >= 4 * 1024 * 1024 {
-                        return jit;
-                    }
-                    let reason = (*error)?;
-                    if CStr::from_ptr(reason.as_ptr()) != c"Target buffer too small" {
-                        return None;
-                    }
-                    *error = None;
-                    free(reason.as_ptr().cast());
-                    size *= 2;
-                }
-            })
+        let mut size = 64 * 1024;
+        loop {
+            let mut err = None;
+            let jit = unsafe {
+                ubpf_set_jit_code_size(self.raw, size);
+                ubpf_compile(self.raw, &mut err)
+            };
+            if jit.is_some() || size >= 4 * 1024 * 1024 {
+                return jit;
+            }
+            let reason = err?;
+            if unsafe { CStr::from_ptr(reason.0.as_ptr()) } != c"Target buffer too small" {
+                return None;
+            }
+            size *= 2;
         }
     }
 }

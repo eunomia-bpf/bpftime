@@ -2,17 +2,18 @@
 #![allow(unsafe_code)]
 use crate::{Addr, Str};
 use bpftime_runtime::*;
+use core::ffi::{c_void, CStr};
+use core::mem::transmute;
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
-use core::{ffi::c_void, mem::transmute, ptr::null_mut};
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86.rs"]
 mod x86;
-#[cfg(target_arch = "x86_64")]
-use x86::setup_syscall_tracer;
 
-type Main = unsafe extern "C" fn(i32, *mut Str, *mut Str) -> i32;
-type Start = unsafe extern "C" fn(Main, i32, *mut Str, Addr, Addr, Addr, Addr) -> i32;
+type Args = *mut Str;
+type Main = unsafe extern "C" fn(i32, Args, Args) -> i32;
+type Start = unsafe extern "C" fn(Main, i32, Args, Addr, Addr, Addr, Addr) -> i32;
 
 extern "C" {
     fn getenv(name: Str) -> Str;
@@ -73,83 +74,77 @@ bpftime_attach_common::syscall_entry! {
 unsafe extern "C" fn __libc_start_main(
     main: Main,
     argc: i32,
-    argv: *mut Str,
+    argv: Args,
     init: Addr,
     fini: Addr,
     rtld_fini: Addr,
     stack: Addr,
 ) -> i32 {
     MAIN.store(main as Addr, Release);
-    let next = unsafe { dlsym(-1isize as Addr, c"__libc_start_main".as_ptr()) };
-    let start = unsafe { transmute::<Addr, Start>(next) };
-    let entry: Main = bpftime_hooked_main;
-    unsafe { start(entry, argc, argv, init, fini, rtld_fini, stack) }
+    unsafe {
+        let start: Start = transmute(dlsym(-1isize as Addr, c"__libc_start_main".as_ptr()));
+        let entry: Main = bpftime_hooked_main;
+        start(entry, argc, argv, init, fini, rtld_fini, stack)
+    }
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: *mut Str, envp: *mut Str) -> i32 {
-    unsafe { bpftime_agent_main(c"".as_ptr(), &mut 0) };
-    unsafe { transmute::<Addr, Main>(MAIN.load(Acquire))(argc, argv, envp) }
+unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: Args, envp: Args) -> i32 {
+    unsafe {
+        bpftime_agent_main(c"".as_ptr(), &mut 0);
+        transmute::<Addr, Main>(MAIN.load(Acquire))(argc, argv, envp)
+    }
+}
+
+// The environment is stable during loader setup. Never retain its storage.
+fn variable(name: &CStr) -> Str {
+    unsafe { getenv(name.as_ptr()) }
 }
 
 fn log(level: i32, message: &[u8]) {
-    // The environment is stable during loader setup. Never retain its storage.
-    unsafe {
-        let output = getenv(c"BPFTIME_LOG_OUTPUT".as_ptr());
-        if !output.is_null() && *output != 0 {
-            log_emit(level, message);
-        }
+    let output = variable(c"BPFTIME_LOG_OUTPUT");
+    if !output.is_null() && unsafe { *output } != 0 {
+        unsafe { log_emit(level, message) };
     }
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
-    unsafe { *resident = 1 };
-    let path = match unsafe { getenv(c"AGENT_SO".as_ptr()) } {
+    if !resident.is_null() {
+        unsafe { resident.write(1) };
+    }
+    let path = match variable(c"AGENT_SO") {
         p if !p.is_null() => p,
-        _ if !data.is_null() && (unsafe { *data }) != 0 => data,
+        _ if !data.is_null() && unsafe { *data } != 0 => data,
         _ => return log(4, b"Missing AGENT_SO"),
     };
     // Preload must share libc with the host to preserve its pthread key slots.
     let injected = MAIN.load(Acquire).is_null();
-    let handle = if injected && unsafe { getenv(c"BPFTIME_AGENT_USE_DLOPEN".as_ptr()) }.is_null() {
+    let handle = if injected && variable(c"BPFTIME_AGENT_USE_DLOPEN").is_null() {
         unsafe { dlmopen(-1, path, 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
     } else {
         unsafe { dlopen(path, 2) }
     };
-    if handle.is_null() {
-        return log(4, b"Failed to open agent");
-    }
-    if let Some(flag) = unsafe {
-        dlsym(handle, c"bpftime_agent_injected".as_ptr())
-            .cast::<AtomicBool>()
-            .as_ref()
-    } {
+    return_if!(handle.is_null(), log(4, b"Failed to open agent"));
+    let symbol = |name: &CStr| unsafe { dlsym(handle, name.as_ptr()) };
+    let flag = symbol(c"bpftime_agent_injected").cast::<AtomicBool>();
+    if let Some(flag) = unsafe { flag.as_ref() } {
         flag.store(injected, Release);
     }
-    let setup = unsafe { dlsym(handle, c"_bpftime__setup_syscall_trace_callback".as_ptr()) };
+    let setup = symbol(c"_bpftime__setup_syscall_trace_callback");
     let mut hook = get_call_hook();
     if setup.is_null() {
-        hook = unsafe {
-            dlsym(
-                handle,
-                c"bpftime_syscall_server__dispatch_raw_syscall".as_ptr(),
-            )
-        };
+        hook = symbol(c"bpftime_syscall_server__dispatch_raw_syscall");
         return_if!(hook.is_null(), log(5, b"No syscall callback entry point"));
     } else {
-        unsafe { transmute::<Addr, unsafe extern "C" fn(*mut Addr)>(setup)(&mut hook) };
+        unsafe { transmute::<Addr, unsafe extern "C" fn(&mut Addr)>(setup)(&mut hook) };
     }
     set_call_hook(hook);
-    if !unsafe { getenv(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER".as_ptr()) }.is_null() {
+    if !variable(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER").is_null() {
         log(2, b"Rootless opt-out: skipping text-segment syscall tracer");
     } else {
         #[cfg(target_arch = "x86_64")]
-        let available = unsafe { setup_syscall_tracer() };
-        #[cfg(not(target_arch = "x86_64"))]
-        let available = setup_syscall_tracer();
-        if !available {
-            log(4, b"Syscall tracing unavailable");
-        }
+        return_if!(unsafe { x86::setup_syscall_tracer() });
+        log(4, b"Syscall tracing unavailable");
     }
 }
