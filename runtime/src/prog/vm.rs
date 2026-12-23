@@ -96,7 +96,7 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     const KERNEL: &[HelperEntry] = entries! {
         probe_read,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        get_numa_node_id => sys::helpers::node,
+        get_numa_node_id => sys::os::node,
         get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
         probe_read_kernel => probe_read, probe_read_user => probe_read,
         ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,

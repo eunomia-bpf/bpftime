@@ -56,7 +56,7 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
     #[cfg(target_os = "linux")]
     let cpu = {
         let mut id = 0;
-        return_if!(!super::helpers::cpu(Some(&mut id), None), -1);
+        return_if!(!super::os::cpu(Some(&mut id), None), -1);
         id as i32
     };
     #[cfg(target_os = "macos")] // XNU has no sched_getcpu(); this is the SDK query.
