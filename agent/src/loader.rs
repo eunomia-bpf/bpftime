@@ -32,17 +32,14 @@ pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
         return cfg.invalid_process_filter;
     }
     #[cfg(target_os = "linux")]
-    let mut path = [0u8; 4096];
-    #[cfg(target_os = "linux")]
-    let exe = read_exe(&mut path);
-    #[cfg(target_os = "macos")]
-    let exe = &[];
-    #[cfg(target_os = "linux")]
     let default = || unsafe { bytes(program_invocation_short_name) };
     #[cfg(target_os = "macos")]
     let default = || unsafe { bytes(getprogname()) };
     let name = argv.map_or_else(default, CStr::to_bytes);
-    filtered(deny, allow, name, exe)
+    #[cfg(target_os = "linux")]
+    return filtered(deny, allow, name, read_exe(&mut [0; 4096]));
+    #[cfg(target_os = "macos")]
+    filtered(deny, allow, name, &[])
 }
 
 #[forbid(unsafe_code)]
