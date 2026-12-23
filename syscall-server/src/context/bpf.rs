@@ -95,7 +95,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
         let fd = unsafe { forward(CREATE, core::ptr::from_mut(map).cast(), n) };
         return fd::create(fd, |fd| {
             let info = or_return!(query(fd));
-            return_if!(is_map(info.id), 0);
+            return_if!(is_map(info.id), fd);
             let mut a = attrs!(info);
             a.ty = ty.wrapping_add(if ty == map.ty { 1000 } else { 0 });
             a.kernel_bpf_map_id = info.id as u32;
