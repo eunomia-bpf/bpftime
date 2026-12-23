@@ -23,7 +23,8 @@ pub(super) fn preload_ready() -> bool {
 }
 
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
-    unsafe { p.as_ref() }.map_or(&[], |_| unsafe { CStr::from_ptr(p) }.to_bytes())
+    return_if!(p.is_null(), &[]);
+    unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
     let cfg = unsafe { &*agent_config() };
@@ -73,21 +74,26 @@ fn process_filter() {
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     " .balign 4",
+    ".globl loader_nesting",
+    ".hidden loader_nesting",
     "loader_nesting: .zero 4",
     ".popsection"
 );
 
-pub(super) fn loader_depth(delta: i32) -> i32 {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let p = tls!("loader_nesting", i32);
-        p.replace((*p).wrapping_add(delta))
+#[cfg(target_os = "linux")]
+#[inline(always)]
+pub(super) fn enter_loader() -> (impl Drop, bool) {
+    use core::cell::Cell;
+    struct Scope(&'static Cell<i32>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().wrapping_sub(1));
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = delta;
-        0
-    }
+    // Static TLS lives for the calling thread. The Cell keeps the guard on that thread.
+    let depth = unsafe { &*tls!("loader_nesting", Cell<i32>) };
+    let old = depth.replace(depth.get().wrapping_add(1));
+    (Scope(depth), old == 0)
 }
 pub(super) const CONTROL: &CStr = c"bpftime_agent_control";
 type Control = unsafe extern "C" fn(Args);

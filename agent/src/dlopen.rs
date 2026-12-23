@@ -7,11 +7,12 @@ use core::{arch::naked_asm, mem::transmute};
 #[cfg(not(test))]
 mod startup {
     use super::*;
-    type Main = unsafe extern "C" fn(i32, *mut Args, *mut Args) -> i32;
-    type Start = unsafe extern "C" fn(Main, i32, *mut Args, Ptr, Ptr, Ptr, Ptr) -> i32;
+    type Argv = *mut Args;
+    type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
+    type Start = unsafe extern "C" fn(Main, i32, Argv, Ptr, Ptr, Ptr, Ptr) -> i32;
     static MAIN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     #[no_mangle]
-    unsafe extern "C" fn bpftime_hooked_main(n: i32, v: *mut Args, e: *mut Args) -> i32 {
+    unsafe extern "C" fn bpftime_hooked_main(n: i32, v: Argv, e: Argv) -> i32 {
         start_preload();
         unsafe { transmute::<Ptr, Main>(MAIN.load(Acquire))(n, v, e) }
     }
@@ -19,7 +20,7 @@ mod startup {
     unsafe extern "C" fn __libc_start_main(
         main: Main,
         n: i32,
-        v: *mut Args,
+        v: Argv,
         i: Ptr,
         f: Ptr,
         r: Ptr,
@@ -84,7 +85,6 @@ struct Entry {
 }
 unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: bool) -> Option<Args> {
     let (info, path) = buf.split_at_mut_checked(dirs.size)?;
-    let info_len = info.len();
     let ptr = info.as_mut_ptr();
     if origin {
         let dir = if unsafe { bytes(*map.cast::<Args>().add(1)) }.is_empty() {
@@ -98,13 +98,16 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
         return expand(name.to_bytes(), dir, path);
     }
     let count = dirs.count as usize;
-    (count <= info_len.checked_sub(size_of::<Dirs>())? / size_of::<Entry>()).then_some(())?;
-    let header = ptr.cast::<Dirs>();
-    let entries = unsafe { header.add(1) }.cast::<Entry>();
-    unsafe { header.write(dirs) };
-    (unsafe { dlinfo(map, 4, ptr.cast()) } == 0).then_some(())?;
+    (count <= info.len().checked_sub(size_of::<Dirs>())? / size_of::<Entry>()).then_some(())?;
+    // The mapping is page aligned and the checked header precedes count entries.
+    let entries = unsafe {
+        let header = ptr.cast::<Dirs>();
+        header.write(dirs);
+        (dlinfo(map, 4, ptr.cast()) == 0).then_some(())?;
+        core::slice::from_raw_parts(header.add(1).cast::<Entry>(), count)
+    };
     let file = name.to_bytes_with_nul();
-    for entry in unsafe { core::slice::from_raw_parts(entries, count) } {
+    for entry in entries {
         let dir = unsafe { bytes(entry.name) };
         if entry.name.is_null() || entry.flags & 0x40 != 0 || dir.len() + file.len() >= MAX {
             continue;
@@ -115,7 +118,7 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
         tail[1..=file.len()].copy_from_slice(file);
         let p = path.as_ptr();
         if unsafe { linux!(269, 48, -100isize, p, 0, 0, 0, 0) } == 0
-            && !wrong_arch(unsafe { CStr::from_ptr(p.cast()) })
+            && !wrong_arch(CStr::from_bytes_until_nul(path).ok()?)
         {
             return Some(p.cast());
         }
@@ -124,15 +127,14 @@ unsafe fn resolve(map: Ptr, dirs: Dirs, buf: &mut [u8], name: &CStr, origin: boo
 }
 
 unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
-    return_if!(name.is_null(), unsafe { open(name, flags) });
+    let fallback = || unsafe { open(name, flags) };
+    return_if!(name.is_null(), fallback());
     let filename = unsafe { CStr::from_ptr(name) };
     let file = filename.to_bytes();
     let origin =
         file.windows(7).any(|w| w == b"$ORIGIN") || file.windows(9).any(|w| w == b"${ORIGIN}");
     if !origin {
-        return_if!(file.contains(&b'/') || flags & NOLOAD != 0, unsafe {
-            open(name, flags)
-        });
+        return_if!(file.contains(&b'/') || flags & NOLOAD != 0, fallback());
         // Only the loader knows every alias of a loaded object, including DT_SONAME.
         let handle = unsafe { open(name, flags | NOLOAD) };
         return_if!(!handle.is_null(), handle);
@@ -151,16 +153,17 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
                 || dirs.size < core::mem::size_of::<Dirs>()
                 || dirs.size > isize::MAX as usize - MAX)
     {
-        return unsafe { open(name, flags) };
+        return fallback();
     }
     // Keep both PATH_MAX buffers off the host stack.
     let len = MAX + dirs.size;
-    let Ok(mem) = linux::MappedRegion::writable(len) else {
-        return unsafe { open(name, flags) };
-    };
-    let buf = unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), len) };
-    let path = unsafe { resolve(map, dirs, buf, filename, origin) }.unwrap_or(name);
-    unsafe { open(path, flags) }
+    let mem = some_or_return!(linux::MappedRegion::writable(len).ok(), fallback());
+    // Keep the private mapping alive until the loader consumes the path.
+    unsafe {
+        let buf = core::slice::from_raw_parts_mut(mem.as_ptr(), len);
+        let path = resolve(map, dirs, buf, filename, origin).unwrap_or(name);
+        open(path, flags)
+    }
 }
 
 // Capture the original caller before a prologue can change its return address.
@@ -176,20 +179,18 @@ unsafe extern "C" fn dlopen(_: Args, _: i32) -> Ptr {
 }
 unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     static NEXT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    let refresh = loader_depth(1) == 0 && !name.is_null() && flags & NOLOAD == 0 && active_here();
+    let (_scope, outer) = enter_loader();
+    let refresh = outer && !name.is_null() && flags & NOLOAD == 0 && active_here();
     let mut open = NEXT.load(Acquire);
     if open.is_null() {
         open = next(c"dlopen");
         NEXT.store(open, Release);
     }
-    let open = unsafe { transmute::<Ptr, Option<Open>>(open) };
-    let h = open.map_or(null_mut(), |f| unsafe {
-        open_by_name(f, name, flags, caller)
-    });
+    let open = some_or_return!(unsafe { transmute::<Ptr, Option<Open>>(open) }, null_mut());
+    let h = unsafe { open_by_name(open, name, flags, caller) };
     if refresh && !h.is_null() && !PENDING.load(SeqCst) {
-        unsafe { update_session(LATE, null()) };
+        update_session(LATE, &[]);
     }
-    loader_depth(-1);
     h
 }
 
