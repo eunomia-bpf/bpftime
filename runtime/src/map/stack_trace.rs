@@ -4,7 +4,6 @@ use crate::{
     sys::{EBUSY, EEXIST, EINVAL, ENOENT},
 };
 use core::{
-    mem::MaybeUninit,
     ptr,
     sync::atomic::{AtomicU64, Ordering::*},
 };
@@ -67,9 +66,9 @@ pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
     return_if!(!claim(state, current), -EBUSY);
     if !out.is_null() {
         // The caller's output may be unaligned and initially uninitialized.
-        let dst = core::slice::from_raw_parts_mut(out.cast::<MaybeUninit<[u8; 8]>>(), slot.len());
-        for (d, v) in dst.iter_mut().zip(slot) {
-            d.write(v.load(Acquire).to_ne_bytes());
+        for (i, v) in slot.iter().enumerate() {
+            let word = v.load(Acquire);
+            crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8);
         }
     }
     state.store(0, Release);

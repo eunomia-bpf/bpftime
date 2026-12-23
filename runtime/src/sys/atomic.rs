@@ -65,15 +65,28 @@ pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
     AtomicU64::from_ptr(p.cast_mut())
 }
 impl crate::ffi::BloomFilter {
-    /// The mask covers the mapped bit array. The caller supplies one stable input value.
+    /// The mask covers the mapped bit array. The input spans value_size live bytes.
     pub(crate) unsafe fn apply(&self, value: *const u8, flags: Option<u64>) -> i64 {
         use super::EINVAL;
+        use crate::map::bloom_filter::CHUNK;
         return_if!(flags.is_some_and(|f| f != 0), -EINVAL);
         return_if!(self.bits.is_null() || value.is_null(), -EINVAL);
         return_if!(self.value_size == 0 || self.nr_hashes == 0, -EINVAL);
         let bits = core::slice::from_raw_parts(self.bits.cast(), (self.bit_mask >> 3) as usize + 1);
-        let key = core::slice::from_raw_parts(value, self.value_size as usize);
-        self.probe(bits, key, flags.is_some())
+        // Snapshot short inputs once for all seeds. Stream longer values
+        // through the same fixed-size buffer, zero-padding only the tail.
+        let len = self.value_size as usize;
+        let read = |off: usize| {
+            let mut chunk = [0u8; CHUNK];
+            let n = (len - off).min(chunk.len());
+            atomic_load_bytes(value.add(off), chunk.as_mut_ptr(), n);
+            chunk
+        };
+        if len <= CHUNK {
+            return self.probe(bits, core::iter::once(read(0)), flags.is_some());
+        }
+        let chunks = (0..len).step_by(CHUNK).map(read);
+        self.probe(bits, chunks, flags.is_some())
     }
 }
 macro_rules! accessors {

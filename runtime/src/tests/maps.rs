@@ -219,6 +219,83 @@ fn race(n: usize, work: impl Fn(usize) + Sync, foreground: impl FnOnce()) {
         foreground();
     });
 }
+fixture!(in_shm, live_map_inputs_during_updates, || unsafe {
+    // Both possible keys exist. A lookup must use the same word to select
+    // its bucket and to compare the slot, even while that word changes.
+    for (ty, width) in [(HASH, 4), (LPM_TRIE, 8)] {
+        create(1, attr(ARRAY, 4, width, 1));
+        create(FD, attr(ty, width, 4, 16));
+        let keys = if ty == HASH {
+            [[0, 0], [u32::MAX, 0]]
+        } else {
+            [[32, 0], [32, u32::MAX]]
+        };
+        assert_eq!(put(1, &0, &keys[0], ANY, false), 0);
+        let key = lookup(1, &0, false);
+        assert!(!key.is_null());
+        let data = key.add(width as usize - 4);
+        for k in keys {
+            assert_eq!(put(FD, &k, &0, ANY, false), 0);
+        }
+        race(
+            1,
+            |_| {
+                let p = lookup(1, &0, false).cast_mut().add(width as usize - 4);
+                store32(p.cast(), u32::MAX);
+                store32(p.cast(), 0);
+            },
+            || {
+                for _ in 0..1000 {
+                    assert_eq!(bpftime_map_update_elem(FD, key, data, EXIST), 0);
+                    assert!(matches!(
+                        read::<u32>(bpftime_map_lookup_elem(FD, key)),
+                        0 | u32::MAX
+                    ));
+                    let mut next = [0u32; 2];
+                    let rc = next_key(FD, key, out(&mut next));
+                    assert!(
+                        rc == -ENOENT as i32 || (ty == HASH && rc == 0 && keys.contains(&next))
+                    );
+                    assert_eq!(bpftime_map_delete_elem_with_origin(FD, key, false), 0);
+                    for k in keys {
+                        if lookup(FD, &k, false).is_null() {
+                            assert_eq!(put(FD, &k, &0, NOEXIST, false), 0);
+                        }
+                    }
+                }
+            },
+        );
+        bpftime_close(FD);
+        bpftime_close(1);
+    }
+});
+
+fixture!(in_shm, wide_map_inputs_and_outputs, || unsafe {
+    for (ty, width) in [(HASH, 517usize), (LPM_TRIE, 260)] {
+        create(FD, attr(ty, width as u32, 519, 4));
+        let mut key = [0xabu8; 517];
+        key[..4].copy_from_slice(&(((width - 4) * 8) as u32).to_ne_bytes());
+        let mut value = [0x55u8; 519];
+        for byte in [0, 1] {
+            key[width - 1] = byte;
+            value[518] = byte;
+            assert_eq!(put(FD, &key, &value, NOEXIST, false), 0);
+        }
+        let mut next = [0; 517];
+        assert_eq!(next_key(FD, null(), out(&mut next)), 0);
+        assert_eq!(&next[..width - 1], &key[..width - 1]);
+        for byte in [0, 1] {
+            key[width - 1] = byte;
+            value[518] = byte;
+            let mut got = [0u8; 519];
+            assert_eq!(map_lookup_copy(FD, ptr(&key), out(&mut got), got.len()), 0);
+            assert_eq!(got, value);
+            assert_eq!(delete(FD, &key, false), 0);
+        }
+        bpftime_close(FD);
+    }
+});
+
 fixture!(
     in_shm,
     nested_maps_reject_empty_ids_and_never_alias_recycled_slots,
@@ -279,6 +356,47 @@ fixture!(
         }
     }
 );
+
+fixture!(in_shm, bloom_live_array_value_during_updates, || unsafe {
+    for size in [8, 519] {
+        create(1, attr(ARRAY, 4, size, 1));
+        create(
+            FD,
+            MapAttr {
+                flags: 64, // Fixed seed for the negative check.
+                ..attr(BLOOM_FILTER, 0, size, 1024)
+            },
+        );
+        let live = bpftime_map_lookup_elem(1, ptr(&0u32));
+        assert!(!live.is_null());
+        let insert = || bpftime_map_update_elem(FD, null(), live, ANY);
+        let peek = || bpftime_map_apply(FD, 6, null(), live.cast_mut(), ANY, true);
+        // Only the final byte changes, so every observed value is a member
+        // once both have been inserted, even across multiple hash blocks.
+        let zero = [0u8; 519];
+        let mut other = zero;
+        other[size as usize - 1] = 1;
+        assert_eq!(insert(), 0);
+        assert_eq!(put(1, &0, &other, ANY, false), 0);
+        assert_eq!(peek(), -ENOENT);
+        assert_eq!(insert(), 0);
+        race(
+            1,
+            |_| {
+                assert_eq!(put(1, &0, &zero, ANY, false), 0);
+                assert_eq!(put(1, &0, &other, ANY, false), 0);
+            },
+            || {
+                for _ in 0..1000 {
+                    assert_eq!(peek(), 0);
+                    assert_eq!(insert(), 0);
+                }
+            },
+        );
+        bpftime_close(FD);
+        bpftime_close(1);
+    }
+});
 
 fixture!(in_shm, bloom_validation_flags_and_distribution, || unsafe {
     for (size, n, extra, rc) in [
