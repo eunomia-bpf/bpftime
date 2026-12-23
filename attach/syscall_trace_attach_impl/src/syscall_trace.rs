@@ -63,12 +63,11 @@ impl Slots {
             .any(|stripe| stripe.get(i).is_none_or(|n| n.load(SeqCst) != 0))
     }
 
-    pub fn attach(&self, kind: i32, data: Option<&Probe>, store: impl FnOnce(usize)) -> i32 {
+    pub fn attach(&self, kind: i32, p: Probe, store: impl FnOnce(usize)) -> i32 {
         return_if!(
             !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE),
             -EOPNOTSUPP
         );
-        let Some(p) = data else { return -EINVAL };
         let nr = p.nr;
         let key = match p.event {
             1.. if kind != TRACEPOINT => return -EOPNOTSUPP,
@@ -101,7 +100,7 @@ impl Slots {
         -ENOSPC
     }
 
-    pub fn detach(&self, id: i32, clear: impl FnOnce(usize)) -> i32 {
+    pub fn detach(&self, id: i32) -> i32 {
         return_if!(id <= 0, -ENOENT);
         let i = (id as usize - 1) % CAPACITY;
         let slot = &self.entries[i];
@@ -114,11 +113,7 @@ impl Slots {
             return -ENOENT;
         }
         self.update_counts(word, u32::MAX);
-        // Never destroy a callback on a dispatching thread. If pinned,
-        // its next writer (or the owner destructor) releases it.
-        if !self.pinned(i) {
-            clear(i);
-        }
+        // The next writer checks pins before overwriting the borrowed link.
         slot.store(0, Release);
         0
     }

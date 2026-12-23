@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Linux integration tests run serially because the runtime owns one global session.
 use std::env;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -22,14 +23,20 @@ extern "C" {
 }
 
 fn with_symbol(path: &str, name: &CStr, run: impl FnOnce(Ptr)) {
+    struct Library(Ptr);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            assert_eq!(unsafe { dlclose(self.0) }, 0);
+        }
+    }
     let path = CString::new(path).unwrap();
     unsafe {
         let handle = dlopen(path.as_ptr(), 2); // RTLD_NOW
         assert!(!handle.is_null(), "{path:?}");
-        let symbol = dlsym(handle, name.as_ptr());
+        let handle = Library(handle);
+        let symbol = dlsym(handle.0, name.as_ptr());
         assert!(!symbol.is_null(), "{name:?}");
         run(symbol);
-        assert_eq!(dlclose(handle), 0);
     }
 }
 
@@ -102,20 +109,7 @@ fn process_filter_shell() {
 
 #[test]
 fn process_filter_keeps_syscall_hook() {
-    extern "C" fn original(
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-    ) -> i64 {
-        0
-    }
+    bpftime_attach_common::syscall_entry! { original(_args) { 0 } }
     let exe = env::current_exe().unwrap();
     env::set_var(DENY, exe.file_name().unwrap());
     env::remove_var(ALLOW);

@@ -56,32 +56,28 @@ fn resolve_tracepoints_and_probes() {
 }
 
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Trace {
-    unsafe extern "C" fn run<R, F>(data: Addr, i: usize, ctx: Addr, len: usize)
+    unsafe fn run<R, F>(data: *mut Link, i: usize, ctx: Addr, len: usize)
     where
         F: Fn(usize, &[u8]) -> R,
     {
         let f = unsafe { &*data.cast::<F>() };
         f(i, unsafe { core::slice::from_raw_parts(ctx.cast(), len) });
     }
-    extern "C" fn store(_: Addr, _: usize, _: Addr) {}
     Trace {
         callbacks: core::ptr::from_ref(callback).cast_mut().cast(),
-        orig: AtomicPtr::new(null_mut()),
-        store,
         run: run::<R, F>,
         slots: unsafe { core::mem::zeroed() },
     }
 }
 
 fn attach(t: &Trace, kind: i32, p: Probe) -> i32 {
-    let id = unsafe { bpftime_trace_attach(t, kind, Some(&p), null_mut()) };
+    let id = t.slots.attach(kind, p, |_| {});
     assert!(id > 0);
     id
 }
 
 fn detach(t: &Trace, id: i32) {
-    let ptr = core::ptr::from_ref(t).cast_mut().cast();
-    assert_eq!(unsafe { bpftime_trace_detach(ptr, id) }, 0);
+    assert_eq!(t.detach(id), 0);
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
@@ -252,7 +248,9 @@ fn reentry_detach_and_trampoline_teardown() {
     syscall_entry! {
         original(_call) { CALLS.fetch_add(1, Relaxed) + 1 }
     }
-    let dispatch = || _bpftime__syscall_dispatcher(11, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut hook: Hook = Some(original);
+    install_syscall_hook(&mut hook);
+    let dispatch = || hook.unwrap()(11, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     let nested = RefCell::new(Vec::new());
     let id = Cell::new(0);
     let record = |_, _: &[u8]| {
@@ -260,7 +258,7 @@ fn reentry_detach_and_trampoline_teardown() {
         nested.borrow_mut().push(n);
         if n == 3 {
             let key = id.get();
-            thread::spawn(move || with_current(|t| detach(t, key)).unwrap())
+            thread::spawn(move || with_current(|t| detach(t.unwrap(), key)))
                 .join()
                 .unwrap();
         }
@@ -268,8 +266,7 @@ fn reentry_detach_and_trampoline_teardown() {
     assert!(CURRENT.load(Acquire).is_null());
     let mut t = trace(&record);
     id.set(attach(&t, 2, DEFAULT));
-    t.orig.store(original as *mut (), Release);
-    unsafe { bpftime_trace_set_global(&mut t) };
+    CURRENT.store(&raw mut t, Release);
     assert_eq!(CURRENT.load(Acquire), &raw mut t);
     assert_eq!(dispatch(), 2);
     assert_eq!(CALLS.load(Relaxed), 2);

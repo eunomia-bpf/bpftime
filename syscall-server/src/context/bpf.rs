@@ -39,10 +39,10 @@ syscall_attrs! {
         name: [u8; 16], ifindex: u32, vmlinux: u32, netns: [u64; 2],
         btf: u32, key_type: u32, value_type: u32, btf_vmlinux_id: u32, extra: u64,
     }
-    Query { fd: i32, size: u32, data: Ptr }
-    Element { fd: i32, key: Ptr, value: Ptr, flags: u64 }
+    Query { fd: i32, size: u32, data: *mut u8 }
+    Element { fd: i32, key: *mut u8, value: *mut u8, flags: u64 }
     Batch {
-        input: Ptr, output: Ptr, keys: Ptr, values: Ptr,
+        input: *mut u8, output: *mut u8, keys: *mut u8, values: *mut u8,
         count: u32, fd: i32, elem_flags: u64, flags: u64,
     }
     Link {
@@ -152,13 +152,13 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
     match cmd {
         LOOKUP => {
             let len = or_return!(map_value_size(fd)) as usize;
-            unsafe { map_lookup_copy(fd, key.cast(), value.cast(), len) }
+            unsafe { map_lookup_copy(fd, key, value, len) }
         }
         UPDATE => unsafe { fd::change(fd, key, Some(value), a.flags) },
         DELETE => unsafe { fd::change(fd, key, None, 0) },
         _ => {
             let op = if cmd == NEXT_KEY { 4 } else { 3 };
-            (unsafe { bpftime_map_apply(fd, op, key.cast(), value.cast(), 0, true) }) as i32
+            (unsafe { bpftime_map_apply(fd, op, key, value, 0, true) }) as i32
         }
     }
 }
@@ -176,9 +176,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     }
     let key = |i: u32| b.keys.wrapping_add(i as usize * ks);
     let value = |i: u32| b.values.wrapping_add(i as usize * vs);
-    let next =
-        |prev: Ptr, i| unsafe { bpftime_map_apply(fd, 4, prev.cast(), key(i).cast(), 0, true) }
-            as i32;
+    let next = |prev, i| unsafe { bpftime_map_apply(fd, 4, prev, key(i), 0, true) } as i32;
     b.count = 0;
     if cmd == POP_BATCH {
         // Snapshot keys first. Deletion invalidates the iteration cursor.
@@ -189,9 +187,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
             walked += 1;
         }
         for i in 0..walked {
-            let rc =
-                unsafe { bpftime_map_apply(fd, 3, key(i).cast(), value(b.count).cast(), 0, true) }
-                    as i32;
+            let rc = unsafe { bpftime_map_apply(fd, 3, key(i), value(b.count), 0, true) } as i32;
             if rc == -ENOENT {
                 continue;
             }
@@ -223,7 +219,7 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
             if end != 0 {
                 break 'page;
             }
-            end = unsafe { map_lookup_copy(fd, key(i).cast(), value(i).cast(), vs) };
+            end = unsafe { map_lookup_copy(fd, key(i), value(i), vs) };
             match end {
                 0 => break,
                 rc if rc == -ENOENT && attempt < 3 => continue,
@@ -366,7 +362,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             rc
         }
         LOAD => {
-            let fd = unsafe { program::load(arg, p, n, size) };
+            let fd = unsafe { program::load(&mut *arg.cast(), p, n, size) };
             if fd >= 0 {
                 // Loading the compiler can change errno on a successful request.
                 unsafe { *__errno_location() = 0 };
@@ -374,7 +370,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             fd
         }
         INFO => unsafe { info(&*arg.cast()) },
-        TEST_RUN => unsafe { program::test(arg, out) }.unwrap_or_else(host),
+        TEST_RUN => unsafe { program::test(&*arg.cast(), out) }.unwrap_or_else(host),
         RAW_TRACE => {
             let name = unsafe { optional_cstr(storage[0] as Name) };
             return_if!(name != Some(c"sys_enter"), host());

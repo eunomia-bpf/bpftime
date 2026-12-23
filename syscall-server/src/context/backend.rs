@@ -5,7 +5,6 @@ use super::*;
 fn provider(name: &CStr) -> Ptr {
     unsafe extern "C" {
         fn dlopen(name: Name, flags: i32) -> Ptr;
-        fn dlclose(handle: Ptr) -> i32;
     }
     static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     // SAFETY: the winning dlopen reference lives for the process. Only
@@ -14,28 +13,34 @@ fn provider(name: &CStr) -> Ptr {
         let mut handle = MODULE.load(Acquire);
         if handle.is_null() {
             handle = dlopen(c"$ORIGIN/libbpftime-syscall-backends.so".as_ptr(), 2);
-            return_if!(handle.is_null(), null_mut());
-            if let Err(old) = MODULE.compare_exchange(null_mut(), handle, AcqRel, Acquire) {
-                dlclose(handle);
-                handle = old;
+            let Some(module) = bpftime_attach_common::linux::DlHandle::from_raw(handle) else {
+                return null_mut();
+            };
+            match MODULE.compare_exchange(null_mut(), handle, AcqRel, Acquire) {
+                Ok(_) => core::mem::forget(module),
+                Err(old) => handle = old,
             }
         }
         dlsym(handle, name.as_ptr())
     }
 }
 #[cfg(feature = "llvm-aot")]
-pub(super) unsafe fn compile(fd: i32, code: Ptr, n: usize, name: Name, ty: i32) -> i32 {
+pub(super) unsafe fn compile(fd: i32, code: *const u8, n: usize, name: &CStr, ty: i32) -> i32 {
     type Publish = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
     let p = provider(c"bpftime_compile_prog");
     let Some(compile) = (unsafe { symbol!(p, (i32, *const u8, usize, Name, i32, Publish) -> i32) })
     else {
         return -ENOSYS;
     };
-    unsafe { compile(fd, code.cast(), n, name, ty, bpftime_publish_prog) }
+    unsafe { compile(fd, code, n, name.as_ptr(), ty, bpftime_publish_prog) }
 }
 
 #[cfg(feature = "verifier")]
-pub(super) unsafe fn verify(kind: i32, code: Ptr, count: usize) -> Result<(), i32> {
+pub(super) unsafe fn verify(
+    kind: i32,
+    code: *const bpftime_vm::Insn,
+    count: usize,
+) -> Result<(), i32> {
     let section = match kind {
         1 => c"uprobe",
         2 => c"kprobe/",

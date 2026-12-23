@@ -90,9 +90,10 @@ pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> P
     };
     let fd = posix(open_backing(link, oflag, 0o666));
     return_if!(fd < 0, null_mut());
-    let fp = unsafe { fdopen(fd, flags.as_ptr()) };
-    if fp.is_null() {
-        drop(Fd(fd.into()));
+    let fd = Fd(fd.into());
+    let fp = unsafe { fdopen(fd.0 as i32, flags.as_ptr()) };
+    if !fp.is_null() {
+        core::mem::forget(fd);
     }
     fp
 }

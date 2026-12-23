@@ -101,15 +101,15 @@ pub(crate) fn split(addr: usize) -> usize {
 fn split_branch() {
     let _guard = REGISTRY.lock().unwrap();
     let p = split(branch as *const () as usize);
-    let before = bpftime_trap_count(0);
+    let before = SPLITS.load(Relaxed);
     HITS.store(0, Relaxed);
     arm(p, ENTRY, count);
-    assert_eq!(bpftime_trap_count(0), before + 1);
+    assert_eq!(SPLITS.load(Relaxed), before + 1);
     assert_eq!(branch(0, 0), 2);
     assert_eq!(branch(5, 0), 1);
     assert_eq!(HITS.load(Relaxed), 2);
     detach(p, ENTRY);
-    assert_eq!(bpftime_trap_count(0), before + 2);
+    assert_eq!(SPLITS.load(Relaxed), before + 2);
     assert_eq!(branch(0, 0), 2);
     assert_eq!(HITS.load(Relaxed), 2);
 }
@@ -118,7 +118,7 @@ fn split_branch() {
 fn concurrent_three_phase_patch() {
     let _guard = REGISTRY.lock().unwrap();
     let p = split(inc as *const () as usize);
-    let before = bpftime_trap_count(0);
+    let before = SPLITS.load(Relaxed);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {
         let mut arg = 0u64;
@@ -136,7 +136,7 @@ fn concurrent_three_phase_patch() {
         |i, _| assert_eq!(inc(42 + i, 0), 43 + i),
         || cycles(p, record, false),
     );
-    assert_eq!(bpftime_trap_count(0), before + 400);
+    assert_eq!(SPLITS.load(Relaxed), before + 400);
     assert_eq!(SEEN.load(Relaxed), 15);
     assert_eq!(inc(99, 0), 100);
 }

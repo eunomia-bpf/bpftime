@@ -40,7 +40,7 @@ fn link(prog: i32, target: i32) -> i32 {
     };
     unsafe { bpf(LINK, &mut attr) }
 }
-fn ptr<T>(v: &mut T) -> Ptr {
+fn ptr<T>(v: &mut T) -> *mut u8 {
     core::ptr::from_mut(v).cast()
 }
 fn element<K, V>(fd: i32, key: &mut K, value: &mut V) -> Element {

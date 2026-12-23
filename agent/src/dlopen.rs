@@ -41,7 +41,6 @@ const MAX: usize = 4096;
 extern "C" {
     fn dladdr1(addr: Ptr, info: &mut elf::DlInfo, map: &mut Ptr, flag: i32) -> i32;
     fn dlinfo(map: Ptr, request: i32, out: Ptr) -> i32;
-    fn dlclose(h: Ptr) -> i32;
 }
 pub(super) fn read_exe(buf: &mut [u8]) -> &[u8] {
     let path = c"/proc/self/exe".as_ptr();
@@ -156,17 +155,12 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Ptr {
     }
     // Keep both PATH_MAX buffers off the host stack.
     let len = MAX + dirs.size;
-    let mem = unsafe { linux!(9, 222, 0, len, 3, 0x22, -1isize, 0) };
-    return_if!(mem < 0, unsafe { open(name, flags) });
-    let path = core::ptr::NonNull::new(mem as *mut u8)
-        .and_then(|p| {
-            let buf = unsafe { core::slice::from_raw_parts_mut(p.as_ptr(), len) };
-            unsafe { resolve(map, dirs, buf, filename, origin) }
-        })
-        .unwrap_or(name);
-    let h = unsafe { open(path, flags) };
-    unsafe { linux!(11, 215, mem, len, 0, 0, 0, 0) };
-    h
+    let Ok(mem) = linux::MappedRegion::writable(len) else {
+        return unsafe { open(name, flags) };
+    };
+    let buf = unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), len) };
+    let path = unsafe { resolve(map, dirs, buf, filename, origin) }.unwrap_or(name);
+    unsafe { open(path, flags) }
 }
 
 // Capture the original caller before a prologue can change its return address.
@@ -205,10 +199,9 @@ pub(super) fn resident() -> Ptr {
         let name = info.name;
         let file = unsafe { bytes(name) };
         return_if!(file.is_empty() || file == unsafe { bytes(*own) }, 0);
-        let h = unsafe { dlopen(name, NOLOAD | 2) };
-        return_if!(h.is_null(), 0);
-        *found = unsafe { dlsym(h, CONTROL.as_ptr()) };
-        unsafe { dlclose(h) };
+        let h = unsafe { linux::DlHandle::from_raw(dlopen(name, NOLOAD | 2)) };
+        let Some(h) = h else { return 0 };
+        *found = unsafe { dlsym(h.as_raw(), CONTROL.as_ptr()) };
         (!found.is_null() && *found != bpftime_agent_control as Ptr).into()
     }
     let mut info = elf::DlInfo::default();

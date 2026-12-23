@@ -3,17 +3,17 @@ use super::*;
 use bpftime_vm::Insn;
 
 syscall_attrs! {
-    Load {
+    pub(super) Load {
         ty: i32, count: u32, code: *const Insn, license: Name,
         level: u32, log_size: u32, log: *mut u8, version: u32, flags: u32,
         name: [u8; 16], ifindex: u32, attach: u32, btf: u32,
         // Function and line info (record sizes, pointers and counts).
         debug_info: [u32; 8], attach_btf_id: u32, attach_btf_obj_fd: u32,
     }
-    Run {
+    pub(super) Run {
         fd: i32, retval: u32, data_len: u32, data_capacity: u32,
-        data: Ptr, data_out: Ptr, repeat: u32, duration: u32,
-        ctx_len: u32, ctx_capacity: u32, ctx: Ptr, ctx_out: Ptr, flags: u32,
+        data: *mut u8, data_out: *mut u8, repeat: u32, duration: u32,
+        ctx_len: u32, ctx_capacity: u32, ctx: *mut u8, ctx_out: *mut u8, flags: u32,
     }
 }
 
@@ -40,20 +40,19 @@ fn matches_name(name: &CStr) -> bool {
         }
     })
 }
-unsafe fn publish(fd: i32, code: Ptr, n: usize, name: &CStr, ty: i32) -> i32 {
+unsafe fn publish(fd: i32, code: *const Insn, n: usize, name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]
     if n != 0 && unsafe { (*bpftime_config()).jit_enabled } {
         let label = name.to_bytes();
         if !(cfg!(feature = "cuda") && label.starts_with(b"cuda__")
             || cfg!(feature = "rocm") && label.ends_with(b"__rocm"))
         {
-            return unsafe { backend::compile(fd, code, n, name.as_ptr(), ty) };
+            return unsafe { backend::compile(fd, code.cast(), n, name, ty) };
         }
     }
     unsafe { bpftime_progs_create(fd, code.cast(), n, name.as_ptr(), ty) }
 }
-pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32 {
-    let a = unsafe { &mut *arg.cast::<Load>() };
+pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) -> i32 {
     let count = a.count as usize;
     let code = a.code;
     return_if!(count != 0 && code.is_null(), -EFAULT);
@@ -80,7 +79,7 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
                 }
                 unsafe { buf.0.cast::<Insn>().add(i).write(insn) };
             }
-            unsafe { publish(fd, buf.0, count, name, a.ty) }
+            unsafe { publish(fd, buf.0.cast(), count, name, a.ty) }
         });
     }
     #[cfg(all(
@@ -105,8 +104,8 @@ pub(super) unsafe fn load(arg: Ptr, original: Ptr, n: usize, size: usize) -> i32
         }
     }
     #[cfg(feature = "verifier")]
-    or_return!(unsafe { backend::verify(a.ty, code as Ptr, count) });
-    fd::with_fd(|fd| unsafe { publish(fd, code as Ptr, count, name, a.ty) })
+    or_return!(unsafe { backend::verify(a.ty, code, count) });
+    fd::with_fd(|fd| unsafe { publish(fd, code, count, name, a.ty) })
 }
 
 pub(super) unsafe fn execute(
@@ -164,8 +163,7 @@ pub(super) unsafe fn execute(
     unsafe { rs_prog_unload(&mut prog, true) };
     result
 }
-pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
-    let a = unsafe { &*arg.cast::<Run>() };
+pub(super) unsafe fn test(a: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     return_if!(!is_program(a.fd), None);
     let ctx = a.ctx_len != 0;
     if a.flags != 0 || !(if ctx { a.data_out } else { a.ctx_out }).is_null() {
@@ -179,7 +177,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     return_if!(p.is_null() && len != 0, Some(-EFAULT));
     let buf = or_return!(Buffer::new(len as usize).map_err(Some));
     if len != 0 {
-        unsafe { copy_nonoverlapping(p, buf.0, buf.1) }
+        unsafe { copy_nonoverlapping(p, buf.0.cast(), buf.1) }
     }
     let run = unsafe { execute(a.fd, buf.0, buf.1, a.repeat.max(1)) };
     let (retval, time) = or_return!(run.map_err(Some));
@@ -188,7 +186,7 @@ pub(super) unsafe fn test(arg: Ptr, out: impl Fn(usize, u32)) -> Option<i32> {
     return_if!(ctx && dst.is_null(), Some(0));
     let copied = if !ctx && cap == 0 { len } else { len.min(cap) };
     if !dst.is_null() && copied != 0 {
-        unsafe { copy_nonoverlapping(buf.0, dst, copied as usize) }
+        unsafe { copy_nonoverlapping(buf.0.cast(), dst, copied as usize) }
     }
     out(if ctx { 44 } else { 12 }, len);
     Some(if copied < len { -ENOSPC } else { 0 })

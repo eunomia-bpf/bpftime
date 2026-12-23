@@ -11,13 +11,14 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn poll(only_async: bool) {
-    static SAMPLER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    const BUSY: *mut bpftime_perf_event::Sampler = MAP_FAILED.cast();
+    static SAMPLER: AtomicPtr<bpftime_perf_event::Sampler> = AtomicPtr::new(null_mut());
     static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     extern "C" fn finish() {
-        let sampler = SAMPLER.swap(MAP_FAILED, AcqRel);
-        if sampler != MAP_FAILED && !sampler.is_null() {
+        let sampler = SAMPLER.swap(BUSY, AcqRel);
+        if sampler != BUSY && !sampler.is_null() {
             unsafe {
-                bpftime_perf_event_drop(sampler.cast());
+                bpftime_perf_event_drop(sampler);
                 bpftime_ctx_destroy(CTX.load(Acquire))
             }
         }
@@ -28,14 +29,14 @@ pub(super) fn poll(only_async: bool) {
     let mut sampler = SAMPLER.load(Acquire);
     if sampler.is_null()
         && SAMPLER
-            .compare_exchange(null_mut(), MAP_FAILED, AcqRel, Acquire)
+            .compare_exchange(null_mut(), BUSY, AcqRel, Acquire)
             .is_ok()
     {
         let ctx = bpftime_attach_ctx_create();
-        sampler = bpftime_perf_event_new().cast();
+        sampler = bpftime_perf_event_new();
         if ctx.is_null() || sampler.is_null() || atexit(finish) != 0 {
             unsafe {
-                bpftime_perf_event_drop(sampler.cast());
+                bpftime_perf_event_drop(sampler);
                 bpftime_ctx_destroy(ctx);
             }
             SAMPLER.store(null_mut(), Release);
@@ -44,8 +45,8 @@ pub(super) fn poll(only_async: bool) {
         CTX.store(ctx, Release);
         SAMPLER.store(sampler, Release);
     }
-    if !sampler.is_null() && sampler != MAP_FAILED {
-        unsafe { bpftime_perf_event_poll(sampler.cast(), CTX.load(Acquire).cast(), only_async) };
+    if !sampler.is_null() && sampler != BUSY {
+        unsafe { bpftime_perf_event_poll(sampler, CTX.load(Acquire).cast(), only_async) };
     }
 }
 

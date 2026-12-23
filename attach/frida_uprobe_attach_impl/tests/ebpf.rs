@@ -255,23 +255,8 @@ unsafe fn shm() {
 }
 
 #[cfg(trap)]
-#[repr(C)]
-struct Call(Run, Ptr, usize);
-
-#[cfg(trap)]
-use bpftime_trap::{bpftime_trap_attach, bpftime_trap_detach};
-
-#[cfg(trap)]
-unsafe fn trap_hook(addr: Ptr, id: i32, kind: i32, cb: &mut Call) {
-    let data = std::ptr::from_mut(cb).cast();
-    assert_eq!(bpftime_trap_attach(1, id, addr as usize, kind, data), id);
-}
-
-#[cfg(trap)]
-unsafe fn unhook(addr: Ptr, id: i32) {
-    let mut removed = false;
-    assert_eq!(bpftime_trap_detach(1, addr as usize, id, &mut removed), 0);
-    assert!(removed);
+fn unhook(addr: Ptr, id: i32) {
+    assert_eq!(bpftime_trap::try_detach(1, addr as usize, id), (0, true));
 }
 
 // Exercise the server compiler and the consumer without a shared session.
@@ -340,7 +325,7 @@ unsafe fn probes(signal: bool, libc: bool) {
     let mut hooks = (!signal).then(|| Manager::new(false));
     let count = if libc { 2 } else { 3 };
     #[cfg(trap)]
-    let mut calls = {
+    let calls = {
         let words = if cfg!(target_arch = "x86_64") {
             21
         } else if cfg!(target_arch = "riscv64") {
@@ -348,7 +333,8 @@ unsafe fn probes(signal: bool, libc: bool) {
         } else {
             34
         };
-        [0, 1, 0].map(|i| Call(run, (&raw mut probes[i]).cast(), words * size_of::<u64>()))
+        let size = words * size_of::<u64>();
+        [0, 1, 0].map(|i| (run as Run, (&raw mut probes[i]).cast(), size))
     };
     for (i, kind) in [6, 7, 6].into_iter().take(count).enumerate() {
         let id = i as i32 + 1;
@@ -357,7 +343,10 @@ unsafe fn probes(signal: bool, libc: bool) {
             if i == 2 {
                 assert_eq!(bpftime_rs_load(&mut *probes[0].state, true, null()), 0);
             }
-            trap_hook(addr, id, kind, &mut calls[i]);
+            assert_eq!(
+                bpftime_trap::attach(1, id, addr as usize, kind, calls[i]),
+                id
+            );
         }
         #[cfg(frida)]
         if let Some(m) = &mut hooks {
@@ -440,8 +429,11 @@ unsafe fn admission() {
     let mut p = Program::new(&mut code);
     p.load(null());
     p.signal = true;
-    let mut cb = Call(run, (&raw mut p).cast(), 0);
-    trap_hook(target as Ptr, 1, 6, &mut cb);
+    let cb: bpftime_trap::Call = (run, (&raw mut p).cast(), 0);
+    assert_eq!(
+        bpftime_trap::attach(1, 1, target as *const () as usize, 6, cb),
+        1
+    );
     assert_eq!(call(), 35);
     unhook(target as Ptr, 1);
     assert_eq!((p.hits, p.error), (1, -95));
@@ -469,8 +461,8 @@ unsafe fn trap_links() {
             // Remove the one admitted link, then check the manager for any stray entries.
             assert_eq!(bpftime_ctx_run(ctx, 3, 2), if id == 173 { 0 } else { -2 });
             assert_eq!(
-                bpftime_trap_detach(ctx as usize, addr as usize, 0, &mut false),
-                -2
+                bpftime_trap::try_detach(ctx as usize, addr as usize, 0),
+                (-2, false)
             );
         });
         assert_eq!(text(), before);

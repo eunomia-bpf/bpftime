@@ -1,7 +1,7 @@
 # Trap based uprobe attach backend
 
 The `#![no_std]` Rust engine implements entry, return, override and replacement
-probes. `bpftime_trap_uprobe_register` registers the backend with a C attach context.
+probes. `bpftime_trap::register` registers the backend with a C attach context.
 The build selects traps on riscv64. The x86_64 and aarch64 decoders support
 a subset of entry instructions and leave the platform defaults unchanged.
 

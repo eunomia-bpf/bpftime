@@ -385,22 +385,17 @@ fn tracepoint_ids() {
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
         assert_eq!(unsafe { bpftime_trace_register(ctx) }, 0);
-        let t = unsafe { bpftime_backend(ctx, 2) };
-        assert!(!t.is_null());
+        let t = unsafe { bpftime_backend(ctx, 2).cast::<Trace>().as_ref() }.unwrap();
         let mut calls = 0i32;
-        let mut link = (count as Run, (&raw mut calls).cast::<c_void>());
-        let id = check(unsafe {
-            bpftime_trace_attach(&*t.cast(), 2, Some(probe), (&raw mut link).cast())
-        });
+        let id = check(unsafe { t.attach(2, *probe, (count, (&raw mut calls).cast())) });
         let mut args = [0; 10];
         args[0] = READ;
-        bpftime_trace_dispatch(unsafe { &*t.cast() }, &args);
+        t.dispatch(&args, || -38);
         assert_eq!(calls, 1);
-        assert_eq!(unsafe { bpftime_trace_detach(t, id) }, 0);
+        assert_eq!(t.detach(id), 0);
         unsafe { bpftime_ctx_destroy(ctx) };
     }
 
-    let parse = bpftime_trace_parse;
     let base = 0x40000000;
     let read = base + 2 * (READ as i32 + 1);
     let start = std::sync::Barrier::new(16);
@@ -408,14 +403,13 @@ fn tracepoint_ids() {
         for _ in 0..16 {
             s.spawn(|| {
                 start.wait();
-                assert_eq!(parse("syscalls/sys_enter_read", None), read);
+                assert_eq!(synthetic("syscalls/sys_enter_read"), read);
             });
         }
     });
     for (id, nr) in [(base, -1), (read, READ as i32)] {
         for exit in [0, 1] {
-            let mut probe = Probe::default();
-            assert_eq!(parse(&(id + exit).to_string(), Some(&mut probe)), 0);
+            let probe = parse(&(id + exit).to_string()).unwrap();
             assert_eq!((probe.nr, probe.enter), (nr, exit == 0));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if nr >= 0 {
@@ -430,7 +424,7 @@ fn tracepoint_ids() {
         "2147483648",
         "999999999999999999999999999999",
     ] {
-        assert_eq!(parse(bad, Some(&mut Probe::default())), -EINVAL)
+        assert_eq!(parse(bad).err().unwrap(), -EINVAL)
     }
     let id = |root: &str, event: &str| {
         let path = CString::new(format!("/sys/kernel/{root}tracing/events/{event}/id")).unwrap();
@@ -453,7 +447,7 @@ fn tracepoint_ids() {
         "sched/sched_process_exit",
         "syscalls/sys_enter_nonexistent_bpftime",
     ] {
-        let mut expected = parse(event, None);
+        let mut expected = synthetic(event);
         if expected == 0 {
             let path = format!("/sys/kernel/tracing/events/{event}/id");
             expected = 1024
@@ -478,20 +472,7 @@ fn tracepoint_ids() {
 #[test]
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
-    extern "C" fn success(
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-    ) -> i64 {
-        0
-    }
+    bpftime_attach_common::syscall_entry! { success(_args) { 0 } }
     unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
         let src = data.cast::<u64>();
         let mut dst = 0u64;
@@ -506,23 +487,25 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
     session(|| unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_backend(ctx, 2);
-        ORIGINAL.store(success as *mut (), Relaxed);
+        let t = &*bpftime_backend(ctx, 2).cast::<Trace>();
+        let mut hook: Hook = Some(success);
+        install_syscall_hook(&mut hook);
         bpftime_trace_start();
         let mut value = 1u64;
-        let mut cb = (probe as Run, (&raw mut value).cast::<c_void>());
+        let cb = (probe as Run, (&raw mut value).cast());
         for enter in [true, false] {
             // Native syscall probe: number, entry flag, event and ABI.
             let spec = Probe {
                 enter,
                 ..Probe::default()
             };
-            assert!(bpftime_trace_attach(&*t.cast(), 2, Some(&spec), (&raw mut cb).cast()) >= 0);
+            assert!(t.attach(2, spec, cb) >= 0);
         }
         let saved = *__errno_location();
-        assert_eq!(bpftime_trace_dispatch(&*t.cast(), &[0; 10]), 0);
+        assert_eq!(hook.unwrap()(0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0);
         assert_eq!(*__errno_location(), saved);
         assert_eq!(value, 3);
+        bpftime_trace_end();
         bpftime_ctx_destroy(ctx);
     });
 }
