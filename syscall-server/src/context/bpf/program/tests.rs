@@ -418,7 +418,7 @@ fn syscall_entry_layouts() {
                 let mut key = 0u32;
                 let mut value = [0u32; 38];
                 let address = if raw {
-                    (*bpftime_config()).task_offsets & 0xffff
+                    core::mem::offset_of!(TaskStruct, stack) as u64
                 } else {
                     text
                 };
@@ -448,8 +448,10 @@ fn syscall_entry_layouts() {
                 assert_ne!(data, 0);
                 if raw {
                     assert_eq!(read(addr), data + 4096)
+                } else if X86 {
+                    assert_eq!(data >> 24, btf::FSBASE as u64);
                 } else {
-                    assert_eq!(data, probe(text, 8))
+                    assert_eq!(((data >> 10) & 4095) * 8, btf::TP_VALUE as u64);
                 }
                 release(attached);
                 lookup(&mut value);
@@ -461,50 +463,5 @@ fn syscall_entry_layouts() {
                 release(fd);
             }
         }
-    })
-}
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-unsafe fn probe(addr: u64, n: isize) -> u64 {
-    let mut out = 0u64;
-    assert_eq!(
-        bpftime_runtime::probe(&raw mut out as usize, n as usize, addr as usize),
-        0
-    );
-    out
-}
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[test]
-fn published_task_offsets() {
-    isolated(&["loader"], |_| unsafe {
-        bpftime_initialize_global_shm(0);
-        let lib = std::env::var("BPFTIME_TEST_LIB").unwrap();
-        let path = std::path::Path::new(&lib).with_file_name("bpftime-runtime-options-test-helper");
-        assert!(std::process::Command::new(path)
-            .env("LD_PRELOAD", lib)
-            .status()
-            .unwrap()
-            .success());
-        let offsets = (*bpftime_config()).task_offsets;
-        if offsets >> 32 != u32::MAX as u64 {
-            let task = current_task();
-            assert_ne!(task, 0);
-            let read = |shift: u32, n| probe(task + ((offsets >> shift) & 65535), n);
-            assert_eq!(
-                read(32, 4),
-                raw(if X86 { 186 } else { 178 }, 0, 0, 0, 0, 0, 0) as u64
-            );
-            assert_eq!(read(48, 4), getpid() as u64);
-            let tp: u64;
-            #[cfg(target_arch = "x86_64")]
-            core::arch::asm!("mov {},fs:[0]",out(reg)tp,options(nostack,readonly));
-            #[cfg(target_arch = "aarch64")]
-            core::arch::asm!("mrs {},tpidr_el0",out(reg)tp,options(nostack,nomem));
-            assert_eq!(read(16, 8), tp);
-            let stack = read(0, 8);
-            assert_ne!(stack, 0);
-            assert_eq!(*((stack + 4096) as *const u64), 0);
-        }
-        bpftime_destroy_global_shm();
-        bpftime_remove_global_shm();
     })
 }

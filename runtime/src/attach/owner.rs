@@ -60,33 +60,10 @@ struct Link<'a> {
 fn valid(bindings: &[(i32, u64); 3]) -> bool {
     bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
-#[repr(C)]
-struct SignalHooks {
-    ip: unsafe extern "C" fn(*mut bool) -> u64,
-    set: unsafe extern "C" fn(u64, u64) -> u64,
-}
-// Only copy values out of the current thread's callback record.
-fn callbacks<T>(read: impl FnOnce(&sys::task::Callbacks) -> T) -> T {
-    unsafe { read(&*sys::task::bpftime_callback_state()) }
-}
-#[forbid(unsafe_code)]
-pub(crate) fn callback_active() -> bool {
-    callbacks(|c| c.depth != 0)
-}
-#[cfg(target_os = "linux")]
-pub(super) fn event_generation(config: &mut u32) -> u64 {
-    let c = unsafe { &*bpftime_config() };
-    let bytes = c.probe_read_window_bytes.min(512);
-    *config = (bytes + 1) | (c.probe_read_lookbehind_bytes.min(bytes) << 13);
-    callbacks(|c| c.generation)
-}
 pub(super) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
-    let (signal, set, data) = callbacks(|c| (c.signal, c.override_cb.set, c.override_cb.data));
-    if !signal.is_null() {
-        let hooks = ATTACH.load(Acquire).cast::<SignalHooks>();
-        return hooks.as_ref().map_or(-EINVAL as u64, |h| (h.set)(ctx, v));
-    }
-    some_or_return!(set, -EINVAL as u64)(data, ctx, v);
+    let state = some_or_return!(sys::task::bpftime_callback_state().as_ref(), -EINVAL as u64);
+    let cb = &state.override_cb;
+    some_or_return!(cb.set, -EINVAL as u64)(cb.data, ctx, v);
     0
 }
 fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
@@ -94,16 +71,13 @@ fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
     unsafe { current_link().cast::<Link>().as_ref() }.map(read)
 }
 pub(crate) fn callback(want_ip: bool) -> Option<u64> {
-    let (signal, depth, ip) = callbacks(|c| (c.signal, c.signal_depth != 0 && c.depth != 0, c.ip));
-    if let Some(s) = unsafe { sample() }.filter(|_| signal.is_null() && !depth) {
+    let c = unsafe { sys::task::bpftime_callback_state().as_ref()? };
+    if let Some(s) = unsafe { sample() }.filter(|_| c.signal_depth == 0 || c.depth == 0) {
         return_if!(want_ip, Some(s.func_ip));
         return s.has_cookie.then_some(s.attach_cookie);
     }
     return_if!(!want_ip, link(|l| l.cookie)?);
-    return_if!(signal.is_null(), Some(ip as u64));
-    // The installed table remains live for this callback only.
-    let hooks = ATTACH.load(Acquire).cast::<SignalHooks>();
-    unsafe { Some((hooks.as_ref()?.ip)(&mut true)) }
+    Some(c.ip as u64)
 }
 // Local objects are mapped at setup. They must never alias shared payloads.
 pub(super) fn local<T>(n: usize) -> *mut T {
@@ -306,7 +280,7 @@ impl Context {
 
 // The high half identifies the process generation. A child can invalidate
 // every inherited count without walking slots another thread was replacing.
-static FORK_GENERATION: AtomicU32 = AtomicU32::new(0);
+
 #[derive(Default)]
 struct ExecutionCount(AtomicU64);
 #[forbid(unsafe_code)]
@@ -316,7 +290,7 @@ impl ExecutionCount {
         self.0.fetch_add(1, SeqCst);
     }
     fn acquire(&self, exclusive: bool) -> bool {
-        let generation = u64::from(FORK_GENERATION.load(Relaxed));
+        let generation = u64::from(PROCESS.fork_gen.load(Relaxed));
         let old = self.0.load(Relaxed);
         let inherited = old >> 32 != generation;
         return_if!(!inherited && (!exclusive || old as u32 != 0), false);
@@ -325,7 +299,7 @@ impl ExecutionCount {
     }
     fn busy(&self) -> bool {
         let word = self.0.load(SeqCst);
-        word as u32 != 0 && (word >> 32) as u32 == FORK_GENERATION.load(Relaxed)
+        word as u32 != 0 && (word >> 32) as u32 == PROCESS.fork_gen.load(Relaxed)
     }
 }
 pub(crate) struct LeaseFrame {
@@ -333,10 +307,7 @@ pub(crate) struct LeaseFrame {
     prev: *mut LeaseFrame,
 }
 pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
-fn leases() -> &'static AtomicPtr<LeaseFrame> {
-    // The lease stack lives in static TLS and is accessed only by this thread.
-    unsafe { &(*sys::helpers::local()).leases }
-}
+use sys::task::leases;
 #[forbid(unsafe_code)]
 impl<'a> Execution<'a> {
     fn enter(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
@@ -345,20 +316,25 @@ impl<'a> Execution<'a> {
     }
     fn push(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
         let head = leases();
-        let prev = head.load(Acquire);
+        let prev = head.map_or(null_mut(), |h| h.load(Acquire).cast());
         let frame = slot.insert(LeaseFrame { count, prev });
-        head.store(frame, Release);
+        if let Some(h) = head {
+            h.store(core::ptr::from_mut(frame).cast(), Release);
+        }
         Self(frame, &count.0)
     }
 }
 #[forbid(unsafe_code)]
 impl Drop for Execution<'_> {
     fn drop(&mut self) {
-        leases().store(self.0.prev, Release);
+        if let Some(h) = leases() {
+            h.store(self.0.prev.cast(), Release);
+        }
         self.1.fetch_sub(1, AcqRel);
     }
 }
-pub(super) unsafe fn after_fork() {
+pub(crate) unsafe extern "C" fn after_fork() {
+    sys::task::reset_identity();
     // Drop the inherited mapping without touching parent backends or PID.
     #[cfg(target_os = "linux")]
     if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
@@ -367,12 +343,14 @@ pub(super) unsafe fn after_fork() {
         segment::close_session();
     }
     ADMISSION.store(0, Relaxed);
-    FORK_GENERATION.fetch_add(1, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.
-    let mut p = leases().load(Acquire);
+    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire).cast::<LeaseFrame>());
     while let Some(frame) = p.as_ref() {
         (*frame.count).pin();
         p = frame.prev;
+    }
+    if let Some(k) = kernel() {
+        (k.after_fork)();
     }
 }
 #[no_mangle]
@@ -515,12 +493,12 @@ pub(crate) fn create_program(fd: i32) -> Program {
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
     let l = &*data.cast::<Link>();
-    let t = platform::tls();
+    let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
     let mut frame = None;
     let _lease = Execution::enter(&l.active, &mut frame);
     return_if!(!valid(&l.bindings), MISSING);
     let prev = t.entry.replace((mem as u64, n, data));
-    let rc = bpftime_rs_exec(l.program, mem, n, out, l.backend.ops.signal, data);
+    let rc = with_window(|| bpftime_rs_exec(l.program, mem, n, out, l.backend.ops.signal, data));
     t.entry.set(prev);
     rc
 }

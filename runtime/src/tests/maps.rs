@@ -1056,11 +1056,12 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || unsafe {
     bpftime_destroy_global_shm();
     assert_eq!(bpftime_capacity(), 0);
     assert_eq!(vcpu_slot_count(), 0);
-    assert!(execution_tls().enter(false));
+    let exec = execution_tls().unwrap_or_else(|| panic!("missing execution slot"));
+    assert!(exec.enter(false));
     let cpu = my_sched_getcpu();
-    let host = platform::current_cpu(platform::tls());
+    let host = platform::current_cpu(exec);
     let perf = bpftime_get_perf_output_cpu();
-    execution_tls().leave();
+    exec.leave();
     assert!(host >= 0);
     assert_eq!(cpu, host);
     assert_eq!(perf, host);
@@ -1105,7 +1106,8 @@ fixture!(in_shm, concurrent_executions_on_one_cpu, || unsafe {
         }
         1
     }
-    let cpu = platform::current_cpu(platform::tls());
+    let exec = execution_tls().unwrap_or_else(|| panic!("missing execution slot"));
+    let cpu = platform::current_cpu(exec);
     with_cpu_probe(overlap as Ptr, |run| {
         parallel(2, |_| {
             pin(cpu);
@@ -1121,7 +1123,8 @@ fixture!(in_shm, cpu_identity_across_migration, || unsafe {
     bpftime_initialize_global_shm(2);
     let mut allowed = [0u64; 16];
     assert_eq!(sched_getaffinity(0, 128, allowed.as_mut_ptr()), 0);
-    let first = platform::current_cpu(platform::tls());
+    let exec = execution_tls().unwrap_or_else(|| panic!("missing execution slot"));
+    let first = platform::current_cpu(exec);
     let Some(next) =
         (0..1024).find(|&i| i != first && allowed[i as usize / 64] & (1 << (i % 64)) != 0)
     else {
@@ -1150,23 +1153,24 @@ fixture!(in_shm, dead_vcpu_owner_and_borrowed_slot, || unsafe {
     });
     assert_eq!(try_lease_vcpu(0), 0);
     release_vcpu(0);
-    let cpu = platform::current_cpu(platform::tls());
+    let exec = execution_tls().unwrap_or_else(|| panic!("missing execution slot"));
+    let cpu = platform::current_cpu(exec);
     let slots = bpftime_possible_cpus();
     pin(cpu);
-    assert!(execution_tls().enter(false));
+    assert!(exec.enter(false));
     assert_eq!(my_sched_getcpu(), cpu);
     assert_eq!(bpftime_get_perf_output_cpu(), cpu);
-    execution_tls().leave();
+    exec.leave();
     assert_eq!(try_lease_vcpu(cpu), cpu);
-    assert!(execution_tls().enter(false));
+    assert!(exec.enter(false));
     let borrowed = if slots > 1 { (cpu + 1) % slots } else { -1 };
     assert_eq!(my_sched_getcpu(), borrowed);
     assert_eq!(
         bpftime_get_perf_output_cpu(),
         if borrowed < 0 { cpu } else { borrowed }
     );
-    assert_eq!(platform::current_cpu(platform::tls()), cpu);
-    execution_tls().leave();
+    assert_eq!(platform::current_cpu(exec), cpu);
+    exec.leave();
     release_vcpu(cpu);
 });
 

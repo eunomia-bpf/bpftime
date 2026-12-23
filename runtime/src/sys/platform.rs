@@ -4,7 +4,8 @@
  * All rights reserved.
  */
 //! Per-thread execution state. Cells allow nested execution without holding exclusive borrows.
-use crate::ffi::*;
+use super::shm::{release_vcpu, ring_unlock};
+use crate::{try_lease_vcpu, vcpu_slot_count};
 use core::{
     cell::Cell,
     ffi::c_void,
@@ -34,21 +35,11 @@ pub struct Tls {
     hint: Cell<u32>,
     pub(crate) hits: Cell<[u8; TC_HITS]>,
     pub(crate) dirty: Cell<bool>,
-    initialized: Cell<bool>,
     pub(crate) entry: Cell<(u64, usize, *const c_void)>,
     pub(crate) tail: Cell<(bool, u64)>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
-#[inline]
-#[forbid(unsafe_code)]
-pub fn tls() -> &'static Tls {
-    let t = super::helpers::execution();
-    if !t.initialized.get() {
-        t.init();
-        t.initialized.set(true);
-    }
-    t
-}
+pub use super::task::execution as tls;
 pub fn bpftime_possible_cpus() -> i32 {
     if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) {
         return n;
@@ -81,7 +72,7 @@ pub(crate) fn current_cpu(t: &Tls) -> i32 {
 }
 #[forbid(unsafe_code)]
 pub fn my_sched_getcpu() -> i32 {
-    let t = tls();
+    let t = some_or_return!(tls(), -1);
     match t.cpu.get() {
         cpu @ 0.. => return cpu,
         LEASE_EXHAUSTED => return -1,
@@ -116,7 +107,7 @@ pub fn bpftime_vcpu_slot_count() -> i32 {
 }
 #[forbid(unsafe_code)]
 impl Tls {
-    fn init(&self) {
+    pub(super) fn init(&self) {
         self.cpu.set(OUTSIDE_EXEC);
         self.real.set(LAZY_UNSET);
         self.slot.set(-1);

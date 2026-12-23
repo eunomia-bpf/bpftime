@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MIT
-use super::helpers::{local, tls};
-use crate::ffi::{bpftime_config, identity, live_identity};
-use core::sync::atomic::{AtomicU64, Ordering::*};
+use super::platform;
+use crate::TaskStruct;
+use core::{
+    cell::UnsafeCell,
+    ffi::{c_char, c_void},
+    ptr::null_mut,
+    sync::atomic::{
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*,
+    },
+};
 pub const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
 pub fn tp() -> u64 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-        )
-    ))]
+    #[cfg(target_os = "linux")]
     unsafe {
         let p: u64;
         #[cfg(target_arch = "x86_64")]
@@ -25,27 +25,13 @@ pub fn tp() -> u64 {
         core::arch::asm!("mv {}, tp",out(reg)p,options(nomem,nostack));
         p
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-        )
-    )))]
+    #[cfg(target_os = "macos")]
     {
         0
     }
 }
 
 pub const SIZE: usize = 65536;
-static SHARED_TASK: [AtomicU64; SIZE / 8] = [const { AtomicU64::new(0) }; SIZE / 8];
-
-#[forbid(unsafe_code)]
-pub fn offset(src: usize) -> usize {
-    src.wrapping_sub(SHARED_TASK.as_ptr() as usize)
-}
-
 // Callers also load register words directly at stack + 4096.
 pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
@@ -67,131 +53,210 @@ pub struct Callbacks {
     pub cpu_context: *const u64,
     pub next_callback: *mut core::ffi::c_void,
 }
-// One atomic snapshot of the four byte offsets shared by the server.
-fn offsets() -> u64 {
-    unsafe { super::load64(&raw const (*bpftime_config()).task_offsets) }
-}
-#[forbid(unsafe_code)]
-fn decode(word: u64) -> [usize; 4] {
-    let [mut stack, off, pid, tgid] = [0, 16, 32, 48].map(|shift| (word >> shift) as u16 as usize);
-    if stack.abs_diff(off) < 8 {
-        stack = SIZE;
-    }
-    if pid.max(tgid) > SIZE - 4 || pid.abs_diff(tgid) < 4 {
-        return [stack, off, SIZE, SIZE];
-    }
-    [stack, off, pid, tgid]
-}
-#[forbid(unsafe_code)]
-pub fn tp_offset() -> i64 {
-    return_if!(!SUPPORTED, -1);
-    decode(offsets())[1] as i64
-}
 
-// The active callback owns its sample for the duration of the probe.
-fn thread_fields(ids: bool) -> (u64, u64) {
-    unsafe {
-        let base = (*tls()).sample.as_ref().map_or_else(tp, |s| s.fsbase);
-        (base, if ids { identity() } else { 0 })
-    }
+pub(crate) struct Process {
+    pub pid: AtomicI32,
+    pub host_pid: AtomicU32,
+    pub comm: AtomicPtr<c_char>,
+    pub path: UnsafeCell<[c_char; 4097]>,
+    pub cgroup: AtomicU64,
+    pub dev: AtomicU64,
+    pub ino: AtomicU64,
+    pub fork_gen: AtomicU32,
+    pub fork_ready: AtomicBool,
 }
-
-// Clip the read, never the field. Later fields win on overlap.
-#[forbid(unsafe_code)]
-fn render(dst: &mut [u8], start: usize, fields: &[(usize, &[u8])]) {
-    dst.fill(0);
-    for &(offset, bytes) in fields {
-        if offset + bytes.len() > SIZE {
-            continue;
+// Only the winner of the comm claim writes path, before publishing the basename.
+unsafe impl Sync for Process {}
+pub(crate) static PROCESS: Process = unsafe { core::mem::zeroed() };
+impl Process {
+    // Credentials may change even between events on the same thread.
+    pub fn uid_gid(&self) -> u64 {
+        unsafe extern "C" {
+            safe fn getuid() -> u32;
+            safe fn getgid() -> u32;
         }
-        let out = dst.iter_mut().skip(offset.saturating_sub(start));
-        let input = bytes.iter().skip(start.saturating_sub(offset));
-        for (to, from) in out.zip(input) {
-            *to = *from;
-        }
+        (u64::from(getgid()) << 32) | u64::from(getuid())
     }
 }
+record!(PerfSample {
+    pid: i32, tid: i32, fsbase: u64, stack_rsp: usize, stack_data: *const u8, stack_len: usize, comm: *const c_char, ktime_ns: u64,
+    has_cookie: bool, attach_cookie: u64, func_ip: u64,
+});
+record!(StackBounds {
+    lo: usize,
+    hi: usize
+});
+record!(ProbeWindow {
+    base: usize,
+    len: usize,
+    prev: usize,
+    storage: [u8; 512]
+});
+pub struct ThreadState {
+    pub task: TaskStruct,
+    pub sample: *const PerfSample,
+    pub caller: u32,
+    pub depth: u32,
+    pub cache: *mut *const u8,
+    pub(crate) tid: u32,
+    pub(crate) host_tid: u32,
+    pub(crate) random: u64,
+    pub(crate) pushing: bool,
+    pub(crate) window: *mut ProbeWindow,
+    pub(crate) stack: StackBounds,
+    pub(crate) iter: *mut u8,
+}
+struct Local {
+    helpers: UnsafeCell<ThreadState>,
+    scratch: UnsafeCell<i32>,
+    execution: platform::Tls,
+    callbacks: UnsafeCell<Callbacks>,
+    leases: AtomicPtr<c_void>,
+}
+pub(crate) struct ThreadSlot {
+    owner: AtomicUsize,
+    state: UnsafeCell<Local>,
+}
+// Only the thread with this guard address uses state. Zero is the unowned tag.
+unsafe impl Sync for ThreadSlot {}
+pub(crate) static THREADS: [ThreadSlot; 16384] = [const { unsafe { core::mem::zeroed() } }; 16384];
 
-// Configuration changes under the session lifecycle lock, with readers quiescent.
-// This is the layout of the published image, including the words to retire.
-static PUBLISHED: AtomicU64 = AtomicU64::new(0);
-
+// A fresh TLS guard distinguishes a recycled thread pointer from a nested
+// callback. A signal interrupting the initial claim must skip tracing.
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(
+    ".pushsection .tbss,\"awT\",%nobits",
+    ".balign 8",
+    ".hidden bpftime_guard",
+    ".global bpftime_guard",
+    ".type bpftime_guard,%tls_object",
+    ".size bpftime_guard,8",
+    "bpftime_guard:",
+    ".zero 8",
+    ".popsection"
+);
+#[cfg(target_os = "macos")]
+core::arch::global_asm!(
+    ".tbss _bpftime_guard_data, 8, 3",
+    ".section __DATA,__thread_vars,thread_local_variables",
+    ".p2align 3",
+    ".private_extern _bpftime_guard",
+    "_bpftime_guard:",
+    ".quad __tlv_bootstrap, 0, _bpftime_guard_data",
+    ".text"
+);
+#[inline]
+fn local() -> Option<&'static Local> {
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
+    let p = guard.load(Acquire);
+    let p = if p.is_null() { claim(guard) } else { p };
+    return_if!(p == core::ptr::dangling_mut(), None);
+    // A published slot is private to this thread until it exits.
+    unsafe { p.as_ref() }
+}
 #[cold]
-#[forbid(unsafe_code)]
-fn publish(old: u64, layout: u64) {
-    let [prev_stack, _, _, prev_tgid] = decode(old);
-    let [stack, _, _, tgid] = decode(layout);
-    let id = if tgid < SIZE { live_identity() } else { 0 };
-    let pointer = (ZERO_STACK.as_ptr() as usize).to_ne_bytes();
-    let process = ((id >> 32) as u32).to_ne_bytes();
-    // Render even retired words from the new layout. Concurrent first callers
-    // publish identical words once, including a zero PID half next to TGID.
-    for (at, len) in [(prev_stack, 8), (prev_tgid, 4), (stack, 8), (tgid, 4)] {
-        for i in at / 8..(at + len).div_ceil(8) {
-            let Some(word) = SHARED_TASK.get(i) else {
+fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
+    if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
+    {
+        return p;
+    }
+    let key = core::ptr::from_ref(guard) as usize;
+    let first = (key >> 12) % THREADS.len();
+    for slot in THREADS.iter().cycle().skip(first).take(THREADS.len()) {
+        if let Err(owner) = slot.owner.compare_exchange(0, key, AcqRel, Relaxed) {
+            if owner != key {
                 continue;
-            };
-            let value = |stack, tgid| {
-                let mut bytes = [0; 8];
-                render(&mut bytes, i * 8, &[(stack, &pointer), (tgid, &process)]);
-                u64::from_ne_bytes(bytes)
-            };
-            let new = value(stack, tgid);
-            if old == layout {
-                word.store(new, Release); // Single surviving thread after fork.
-            } else {
-                let previous = if new == 0 {
-                    word.load(Acquire)
-                } else {
-                    value(prev_stack, prev_tgid)
-                };
-                if previous != new {
-                    let _ = word.compare_exchange(previous, new, Release, Acquire);
-                }
             }
         }
+        // A recycled address or a newly claimed child slot inherits no state.
+        let p = slot.state.get();
+        unsafe {
+            p.write_bytes(0, 1);
+            (*p).execution.init();
+        }
+        guard.store(p, Release);
+        return p;
     }
-    PUBLISHED.store(layout, Release);
+    // Only a fork can free slots. Keep the guard set to skip further scans.
+    core::ptr::dangling_mut()
 }
-
-#[forbid(unsafe_code)]
-pub fn after_fork() {
-    let old = PUBLISHED.load(Acquire);
-    if old != 0 {
-        publish(old, old);
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn claim_remaining_slots<const N: usize>() {
+    // Distinct guard addresses exercise exhaustion without requiring N more OS threads.
+    let guards = [const { AtomicPtr::new(null_mut()) }; N];
+    for guard in &guards {
+        let p = claim(guard);
+        assert!(!p.is_null() && p != core::ptr::dangling_mut());
     }
+    let exhausted = AtomicPtr::new(null_mut());
+    assert_eq!(claim(&exhausted), core::ptr::dangling_mut());
+    assert_eq!(exhausted.load(Acquire), core::ptr::dangling_mut());
 }
-
-#[forbid(unsafe_code)]
+pub fn tls() -> *mut ThreadState {
+    local().map_or(null_mut(), |t| t.helpers.get())
+}
 pub fn current() -> u64 {
     return_if!(!SUPPORTED, 0);
-    let layout = offsets();
-    let old = PUBLISHED.load(Acquire);
-    if old != layout {
-        publish(old, layout);
+    // The active callback owns both the task bytes and the optional sample.
+    unsafe {
+        // External CO-RE offsets may extend beyond the compact task.
+        return_if!((*crate::bpftime_config()).external_btf, 0);
+        let t = tls();
+        return_if!(t.is_null(), 0);
+        let p = &raw mut (*t).task;
+        let id = crate::identity();
+        let base = (*t).sample.as_ref().map_or_else(tp, |s| s.fsbase);
+        (*p).pid = id as u32;
+        (*p).tgid = (id >> 32) as u32;
+        (*p).thread.fsbase = base;
+        (*p).thread.uw.tp_value = base;
+        (*p).stack = ZERO_STACK.as_ptr() as usize;
+        (*p).group_leader = p as usize;
+        crate::comm((&raw mut (*p).comm).cast(), 16);
+        p as u64
     }
-    SHARED_TASK.as_ptr() as u64
 }
-
-#[forbid(unsafe_code)]
-pub fn read(src: usize, n: usize, dst: &mut [u8]) -> bool {
-    let start = offset(src);
-    return_if!(start >= SIZE || n > SIZE - start, false);
-    let dst = some_or_return!(dst.get_mut(..n), false);
-    let [stack, off, pid, tgid] = decode(offsets());
-    let (base, id) = thread_fields(pid < SIZE);
-    let fields: [(usize, &[u8]); 4] = [
-        (stack, &(ZERO_STACK.as_ptr() as usize).to_ne_bytes()),
-        (pid, &(id as u32).to_ne_bytes()),
-        (tgid, &((id >> 32) as u32).to_ne_bytes()),
-        (off, &base.to_ne_bytes()),
-    ];
-    render(dst, start, &fields);
-    true
+pub fn execution() -> Option<&'static platform::Tls> {
+    Some(&local()?.execution)
 }
-/// # Safety
-/// Only the calling thread may access its callback state.
+pub(crate) fn leases() -> Option<&'static AtomicPtr<c_void>> {
+    Some(&local()?.leases)
+}
+pub(crate) fn scratch() -> *mut i32 {
+    local().map_or(null_mut(), |t| t.scratch.get())
+}
+pub(crate) fn active() -> bool {
+    local().is_some_and(|t| unsafe { (*t.callbacks.get()).depth != 0 })
+}
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_callback_state() -> *mut Callbacks {
-    &raw mut (*local()).callbacks
+pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
+    local().map_or(null_mut(), |t| t.callbacks.get())
+}
+// Called only by the child fork handler.
+pub(crate) unsafe fn reset_identity() {
+    // The survivor keeps its active callback, execution scope and pinned frames.
+    PROCESS.pid.store(0, Relaxed);
+    PROCESS.host_pid.store(0, Relaxed);
+    PROCESS.comm.store(null_mut(), Relaxed);
+    PROCESS.cgroup.store(0, Relaxed);
+    PROCESS.ino.store(0, Relaxed);
+    PROCESS.dev.store(0, Relaxed);
+    PROCESS.fork_gen.fetch_add(1, Relaxed);
+    let t = local();
+    let survivor = t.map_or(core::ptr::null(), core::ptr::from_ref);
+    for slot in &THREADS {
+        if !core::ptr::eq(slot.state.get(), survivor) && slot.owner.load(Relaxed) != 0 {
+            slot.owner.store(0, Relaxed);
+        }
+    }
+    if let Some(t) = t {
+        t.helpers.get().write_bytes(0, 1);
+    } else {
+        let guard = &*crate::tls!("bpftime_guard", AtomicPtr<Local>);
+        let _ = guard.compare_exchange(core::ptr::dangling_mut(), null_mut(), Release, Relaxed);
+    }
 }

@@ -22,7 +22,7 @@ const GENERATION: u64 = u32::MAX as u64 & !STATE;
 // Publish ownership in the same CAS as BUSY. A crash cannot leave a gap
 // between taking the slot and identifying its writer.
 fn busy(word: u64) -> u64 {
-    (crate::ffi::local_pid() as u64) << 32 | (word & GENERATION) | SLOT_BUSY
+    (crate::sys::helpers::local_pid() as u64) << 32 | (word & GENERATION) | SLOT_BUSY
 }
 fn next(word: u64) -> u64 {
     word.wrapping_add(STATE + 1) & GENERATION

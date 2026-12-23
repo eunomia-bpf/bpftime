@@ -165,8 +165,8 @@ pub(super) unsafe fn execute(
     prog.fd = fd;
     let result = if bpftime_load_program(&mut prog) < 0 {
         Err(-EINVAL)
-    } else {
-        let outer = execution_tls().enter(false);
+    } else if let Some(cpu) = execution_tls() {
+        let outer = cpu.enter(false);
         let tls = helper_tls();
         let mut head = null();
         let prev = core::ptr::replace(&raw mut (*tls).cache, &raw mut head);
@@ -183,10 +183,12 @@ pub(super) unsafe fn execute(
         (*tls).cache = prev;
         drop_targets(head.cast());
         if outer {
-            execution_tls().leave()
+            cpu.leave()
         }
         let time = elapsed.min(u32::MAX.into()) as u32;
         (rc >= 0).then_some((retval as u32, time)).ok_or(-EINVAL)
+    } else {
+        Err(-ENOSPC)
     };
     bpftime_rs_prog_unload(&mut prog, true);
     result

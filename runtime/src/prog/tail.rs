@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: MIT
-use super::helpers::{active, tls};
-use crate::{ffi::*, prog::helpers::algorithms};
+#[cfg(target_os = "linux")]
+use super::ring_stack;
+use super::{
+    async_flags, attached_program, bpftime_async_ring, bpftime_map_lookup_elem_with_origin,
+    bpftime_rs_exec, callback, clock, comm, create_program, destroy_program, fd_ticket, is_program,
+    kernel_run, local_identity, map_type, ring_slot, trigger, Execution, LeaseFrame, ProgState,
+    Ptr, PROG_ARRAY,
+};
+use crate::{
+    prog::helpers::algorithms,
+    sys::{
+        self, platform,
+        task::{active, tls},
+    },
+};
 use core::{
     ptr::copy_nonoverlapping,
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -47,12 +60,14 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let fd = entry.cast::<i32>().read_unaligned();
     let user = is_program(fd);
     let t = tls();
+    return_if!(t.is_null(), -1);
+    let cpu = some_or_return!(platform::tls(), -1);
     let depth = (*t).depth;
     return_if!(
         user && depth >= if (*t).sample.is_null() { 32 } else { 128 },
         -1
     );
-    let (base, len, link) = super::platform::tls().entry.get();
+    let (base, len, link) = cpu.entry.get();
     let n = algorithms::tail_context(ctx, base, len, user);
     let mut scratch = [0u8; 64];
     let (next, len) = if n <= scratch.len() {
@@ -82,11 +97,11 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     } else {
         let rc = kernel_run(fd, next, len, &mut ret);
         #[cfg(target_os = "linux")]
-        super::shm::close(fd);
+        sys::shm::close(fd);
         rc
     };
     return_if!(rc < 0, -1);
-    super::platform::tls().tail.set((true, ret));
+    cpu.tail.set((true, ret));
     0
 }
 pub unsafe fn offload(
@@ -97,10 +112,12 @@ pub unsafe fn offload(
     flags: u8,
 ) -> bool {
     let t = tls();
+    return_if!(t.is_null(), false);
+    let cpu = some_or_return!(platform::tls(), false);
     // Replay owns the original sample and stack until the nested chain returns.
     return_if!(
         !(*t).sample.is_null()
-            || !super::task::SUPPORTED
+            || !sys::task::SUPPORTED
             || flags & 4 == 0
             || (*t).pushing
             || (*p).fd < 0
@@ -112,10 +129,9 @@ pub unsafe fn offload(
     let raw_ring = bpftime_async_ring();
     let ring = some_or_return!(raw_ring.as_ref(), false);
     (*t).pushing = true;
-    let cpu = execution_tls();
     let mut i = cpu.slot.get();
-    if i < 0 && cpu.cpu.get() == super::platform::LAZY_UNSET {
-        i = cpu.claim(super::platform::LAZY_UNSET);
+    if i < 0 && cpu.cpu.get() == platform::LAZY_UNSET {
+        i = cpu.claim(platform::LAZY_UNSET);
     }
 
     let slot = ring_slot(raw_ring, i);
@@ -139,7 +155,7 @@ pub unsafe fn offload(
         (*s).attach_cookie = cookie.unwrap_or(0);
         (*s).has_cookie = cookie.is_some() as u8;
         (*s).func_ip = callback(true).unwrap_or(0);
-        (*s).fsbase = super::task::tp();
+        (*s).fsbase = sys::task::tp();
         (*s).stack_len = 0;
         (*s).stack_rsp = 0;
         #[cfg(target_os = "linux")]
@@ -154,9 +170,9 @@ pub unsafe fn offload(
                     sp,
                     (*s).fsbase as usize,
                     ring.max_stack_bytes as usize,
-                    FORK_STATUS == 0,
+                    sys::task::PROCESS.fork_ready.load(Relaxed),
                 );
-                if len > 0 && super::helpers::probe_copy(0, stack as usize, sp, len, false) == 0 {
+                if len > 0 && sys::helpers::probe_copy(0, stack as usize, sp, len, false) == 0 {
                     (*s).stack_len = len as u32
                 }
             }

@@ -2,39 +2,36 @@
 //! A descriptor is one atomic (program slot + signed target). Only owned
 //! references cross the descriptor lookup. Slots never move, even after close.
 use super::*;
-use core::{cell::UnsafeCell, sync::atomic::AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32};
 pub(super) const PROGRAM: i32 = i32::MIN;
 const MAX: usize = 1 << 20; // MAX_MAX_FD_COUNT
 const WRITING: u32 = u32::MAX;
 struct Slot {
     refs: AtomicU32,
-    value: UnsafeCell<(*mut ProgState, Layout)>,
+    value: AtomicPtr<ProgState>,
 }
-// Only the writer with the exclusive WRITING claim may change value.
-// A positive reference count keeps the compiled program immutable.
-unsafe impl Sync for Slot {}
 static SLOTS: [Slot; MAX] = [const {
     Slot {
         refs: AtomicU32::new(0),
-        value: UnsafeCell::new((null_mut(), Layout::EMPTY)),
+        value: AtomicPtr::new(null_mut()),
     }
 }; MAX];
 static FDS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 
 pub(super) struct Lease(usize, &'static Slot);
 impl Lease {
-    pub(super) fn new(p: *mut ProgState, l: Layout) -> Option<Self> {
+    pub(super) fn new(p: *mut ProgState) -> Option<Self> {
         let (i, s) = SLOTS.iter().enumerate().find(|(_, s)| {
             s.refs
                 .compare_exchange(0, WRITING, Acquire, Relaxed)
                 .is_ok()
         })?;
-        unsafe { *s.value.get() = (p, l) }
+        s.value.store(p, Relaxed);
         s.refs.store(1, Release);
         Some(Self(i, s))
     }
-    pub(super) fn program(&self) -> (*mut ProgState, Layout) {
-        unsafe { *self.1.value.get() }
+    pub(super) fn program(&self) -> *mut ProgState {
+        self.1.value.load(Relaxed)
     }
     pub(super) fn publish(self, fd: i32, target: i32) {
         if let Some(cell) = FDS.get(fd as usize) {
@@ -61,7 +58,7 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let p = self.program().0;
+        let p = self.program();
         if self.1.refs.fetch_sub(1, AcqRel) == 1 {
             unsafe { iter_release(p) }
         }

@@ -71,5 +71,4 @@ pub const ENOTSUP: i64 = if cfg!(target_os = "macos") { 45 } else { 95 };
 pub const EOPNOTSUPP: i64 = if cfg!(target_os = "macos") { 102 } else { 95 };
 
 pub(crate) mod shm;
-pub(crate) mod tail;
 pub(crate) mod task;

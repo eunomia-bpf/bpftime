@@ -1,138 +1,34 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_attach_common::btf::{with_btf, Btf, VMLINUX};
-
-#[derive(Clone, Copy)]
-pub(super) struct Layout {
-    pub size: usize,
-    pub pid: usize,
-    pub comm: usize,
-    tgid: usize,
-    state: usize,
-    state_width: usize,
-    vol: usize,
-    invol: usize,
-    runtime: usize,
-}
-
-impl Layout {
-    pub const EMPTY: Self = Self {
-        size: 0,
-        pid: 0,
-        tgid: 0,
-        state: 0,
-        state_width: 0,
-        vol: 0,
-        invol: 0,
-        runtime: 0,
-        comm: 0,
+#[forbid(unsafe_code)]
+pub(super) fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
+    let mut buf = [0; 512];
+    let (comm, state) = stat(read(pid, tid, c"stat", &mut buf))?;
+    let mut task = TaskStruct {
+        pid: tid as u32,
+        tgid: pid as u32,
+        __state: state,
+        ..Default::default()
     };
-    #[forbid(unsafe_code)]
-    pub fn populated(&self, start: usize, end: usize) -> bool {
-        end <= self.size
-            && [
-                (self.pid, 4),
-                (self.tgid, 4),
-                (self.comm, 16),
-                (self.state, self.state_width),
-                (self.vol, 8),
-                (self.invol, 8),
-                (self.runtime, 8),
-            ]
-            .into_iter()
-            .any(|(off, width)| start >= off && end <= off + width)
+    for (to, from) in task.comm.iter_mut().take(15).zip(comm) {
+        *to = *from;
     }
-    pub unsafe fn resolve(id: u32) -> Result<Self, i32> {
-        extern "C" {
-            fn getenv(name: *const c_char) -> *const c_char;
-        }
-        if id == 0 {
-            return Err(-38);
-        }
-        let path = getenv(c"BPFTIME_BTF_PATH".as_ptr());
-        let path = if path.is_null() || *path == 0 {
-            VMLINUX
-        } else {
-            CStr::from_ptr(path)
-        };
-        // Without a matching function ID leave other iterator kinds to the server.
-        Self::resolve_path(path, id)
-    }
-    fn resolve_path(path: &CStr, id: u32) -> Result<Self, i32> {
-        with_btf(path, |b| Self::from_btf(b, id)).unwrap_or(Err(-38))
-    }
-    #[forbid(unsafe_code)]
-    fn from_btf(b: &Btf<'_>, id: u32) -> Result<Self, i32> {
-        if b.function(c"bpf_iter_task") != Some(id as usize) {
-            return Err(-38);
-        }
-        let task = b.structure(c"task_struct").ok_or(-95)?;
-        Self::fields(b, task).ok_or(-95)
-    }
-    #[forbid(unsafe_code)]
-    fn fields(b: &Btf<'_>, id: usize) -> Option<Self> {
-        let size = b.size(id).filter(|&v| v <= 65536)?;
-        let field = |base: usize, ty, name: &CStr, width: usize| {
-            let (offset, member) = b.member(ty, name)?;
-            let off = base.checked_add(offset)?;
-            (b.size(member)? == width && off.checked_add(width)? <= size).then_some(off)
-        };
-        let (se, ty) = b.member(id, c"se")?;
-        let (state, state_width) = field(0, id, c"__state", 4)
-            .map(|o| (o, 4))
-            .or_else(|| field(0, id, c"state", 8).map(|o| (o, 8)))?;
-        Some(Self {
-            size,
-            pid: field(0, id, c"pid", 4)?,
-            tgid: field(0, id, c"tgid", 4)?,
-            comm: field(0, id, c"comm", 16)?,
-            state,
-            state_width,
-            vol: field(0, id, c"nvcsw", 8)?,
-            invol: field(0, id, c"nivcsw", 8)?,
-            runtime: field(se, ty, c"sum_exec_runtime", 8)?,
+    if let Some(file) = File::open(pid, tid, c"status") {
+        fields(&file, |line| {
+            if let Some(v) = field(line, b"voluntary_ctxt_switches:") {
+                task.nvcsw = v;
+            }
+            if let Some(v) = field(line, b"nonvoluntary_ctxt_switches:") {
+                task.nivcsw = v;
+            }
         })
     }
-    #[forbid(unsafe_code)]
-    pub fn snapshot(&self, task: &mut [u8], pid: i32, tid: i32) -> bool {
-        let mut buf = [0; 512];
-        let Some((comm, state)) = stat(read(pid, tid, c"stat", &mut buf)) else {
-            return false;
-        };
-        task.fill(0);
-        // All offsets and widths were checked against the mapping in fields().
-        let mut put = |off: usize, data: &[u8]| {
-            if let Some(dst) = task.get_mut(off..off + data.len()) {
-                dst.copy_from_slice(data)
-            }
-        };
-        put(self.comm, comm.get(..15).unwrap_or(comm));
-        put(self.pid, &tid.to_ne_bytes());
-        put(self.tgid, &pid.to_ne_bytes());
-        if self.state_width == 8 {
-            put(self.state, &u64::from(state).to_ne_bytes());
-        } else {
-            put(self.state, &state.to_ne_bytes());
-        }
-        if let Some(file) = File::open(pid, tid, c"status") {
-            fields(&file, |line| {
-                if let Some(v) = field(line, b"voluntary_ctxt_switches:") {
-                    put(self.vol, &v.to_ne_bytes())
-                }
-                if let Some(v) = field(line, b"nonvoluntary_ctxt_switches:") {
-                    put(self.invol, &v.to_ne_bytes())
-                }
-            })
-        }
-        if let Some(v) = read(pid, tid, c"schedstat", &mut buf)
-            .split(|&b| b == b' ')
-            .next()
-            .and_then(|s| number(s, 10))
-        {
-            put(self.runtime, &v.to_ne_bytes())
-        }
-        true
-    }
+    task.se.sum_exec_runtime = read(pid, tid, c"schedstat", &mut buf)
+        .split(|&b| b == b' ')
+        .next()
+        .and_then(|s| number(s, 10))
+        .unwrap_or(0);
+    Some(task)
 }
 #[forbid(unsafe_code)]
 fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
@@ -261,9 +157,4 @@ fn proc_records() {
         |line| seen += field(line, b"Pid:").unwrap(),
     );
     assert_eq!(seen, 123);
-}
-
-#[test]
-fn missing_btf_leaves_iterator_dispatch_to_the_server() {
-    assert!(matches!(Layout::resolve_path(c"/dev/null", 1), Err(-38)));
 }
