@@ -17,15 +17,9 @@ extern "C" {
     fn dlsym(handle: usize, name: Str) -> usize;
     fn dlclose(handle: usize) -> i32;
     pub fn free(p: *mut c_void);
+    fn ptx_regex(pattern: Str, point: Str) -> bool;
     fn ptx_free(s: *mut c_char);
-    fn ptx_compile(
-        words: *const u64,
-        n: usize,
-        sm: Str,
-        name: Str,
-        guard: bool,
-        args: bool,
-    ) -> *mut c_char;
+    fn ptx_compile(words: *const u64, n: usize, sm: Str, name: Str, guard: bool) -> *mut c_char;
 }
 pub struct Library(usize);
 impl Library {
@@ -93,14 +87,17 @@ impl Pass {
             })
             .collect()
     }
-    #[forbid(unsafe_code)]
     pub fn matches(&self, ty: i32, kernel: &str) -> bool {
         let prefix = match ty {
             8 => "kprobe/",
             9 => "kretprobe/",
             _ => "",
         };
-        CString::new(format!("{prefix}{kernel}")).is_ok_and(|s| self.config.matches(ty, &s))
+        CString::new(format!("{prefix}{kernel}")).is_ok_and(|s| {
+            self.config.matches(ty, |pattern| unsafe {
+                ptx_regex(pattern.as_ptr(), s.as_ptr())
+            })
+        })
     }
     fn apply(&self, input: &CStr) -> Option<(String, bool)> {
         for shift in 20..=26 {
@@ -121,7 +118,7 @@ impl Pass {
 
 pub struct Compiler {
     _lib: Library,
-    pub create: unsafe extern "C" fn() -> usize,
+    pub create: extern "C" fn() -> usize,
     pub destroy: unsafe extern "C" fn(usize),
     pub compile: unsafe extern "C" fn(usize, Str, *const Str, i32) -> i32,
     pub error: unsafe extern "C" fn(usize) -> Str,
@@ -198,7 +195,7 @@ pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     // Only the LLVM compiler returns owned text across this boundary.
     // Release it with the matching allocator even on invalid UTF-8.
     let body = unsafe {
-        let p = NonNull::new(ptx_compile(ptr, n, name.as_ptr(), entry, false, false))?;
+        let p = NonNull::new(ptx_compile(ptr, n, name.as_ptr(), entry, false))?;
         let text = CStr::from_ptr(p.as_ptr())
             .to_str()
             .ok()

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Shared by the host and the standalone passes. Only the plugin boundary
 //! needs NUL-terminated JSON buffers.
-use std::ffi::{c_char, CStr, CString};
+#![forbid(unsafe_code)]
+use std::ffi::{CStr, CString};
 use std::fmt::Write;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -55,12 +56,10 @@ impl Config {
             excludes: patterns("excludes")?,
         })
     }
-    pub fn matches(&self, kind: i32, point: &CStr) -> bool {
-        unsafe extern "C" {
-            fn ptx_regex(pattern: *const c_char, point: *const c_char) -> bool;
-        }
-        let hit = |p: &CString| unsafe { ptx_regex(p.as_ptr(), point.as_ptr()) };
-        self.kind == kind && self.includes.iter().any(hit) && !self.excludes.iter().any(hit)
+    pub fn matches(&self, kind: i32, hit: impl Fn(&CStr) -> bool) -> bool {
+        self.kind == kind
+            && self.includes.iter().any(|p| hit(p))
+            && !self.excludes.iter().any(|p| hit(p))
     }
 }
 
@@ -95,4 +94,20 @@ pub fn parse_response(raw: &str) -> Option<(String, bool)> {
         return None;
     };
     (!out.contains('\0')).then_some((out, flag))
+}
+
+pub fn headers<'a>(lines: impl Iterator<Item = &'a str>, len: usize, keep_first: bool) -> String {
+    let mut out = String::with_capacity(len);
+    let mut seen = [!keep_first; 4];
+    for line in lines {
+        let prefixes = [".version", ".target", ".address_size", "//"];
+        if let Some(i) = prefixes.iter().position(|p| line.starts_with(p)) {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }

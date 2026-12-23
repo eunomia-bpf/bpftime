@@ -29,7 +29,7 @@ extern "C" {
         gum: usize,
         target: usize,
         hook: usize,
-        original: *mut usize,
+        original: &mut usize,
         options: Addr,
     ) -> i32;
     fn gum_invocation_context_get_nth_argument(ic: usize, n: u32) -> usize;
@@ -39,7 +39,7 @@ extern "C" {
         len: usize,
     ) -> *mut [usize; 3];
     fn _frida_g_object_unref(object: usize);
-    fn cudaStreamIsCapturing(stream: usize, status: *mut i32) -> i32;
+    fn cudaStreamIsCapturing(stream: usize, status: &mut i32) -> i32;
     fn cuMemcpyDtoD_v2(dst: u64, src: u64, n: usize) -> i32;
     fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, n: usize, stream: usize) -> i32;
 }
@@ -54,7 +54,7 @@ macro_rules! original {
         std::mem::transmute::<usize, $ty>(p)
     }};
 }
-type GetName = unsafe extern "C" fn(*mut Str, usize) -> i32;
+type GetName = unsafe extern "C" fn(&mut Str, usize) -> i32;
 pub struct Hooks {
     pub function_name: Option<GetName>,
     pub kernel_name: Option<GetName>,
@@ -71,9 +71,11 @@ impl Hooks {
         if gum == 0 {
             return None;
         }
+        // Both optional driver queries return a borrowed C string.
+        let get_name = |name| unsafe { symbol::<GetName>(0, name) };
         let mut hooks = Self {
-            function_name: unsafe { symbol(0, c"cuFuncGetName") },
-            kernel_name: unsafe { symbol(0, c"cuKernelGetName") },
+            function_name: get_name(c"cuFuncGetName"),
+            kernel_name: get_name(c"cuKernelGetName"),
             gum,
             listeners: vec![],
         };
@@ -83,6 +85,7 @@ impl Hooks {
         ok.then_some(hooks)
     }
     fn attach(&mut self) -> bool {
+        let export = |name: &CStr| unsafe { gum_module_find_global_export_by_name(name.as_ptr()) };
         for (i, name) in [
             c"__cudaRegisterFatBinary",
             c"__cudaRegisterFunction",
@@ -101,7 +104,7 @@ impl Hooks {
             let addr = if i == 0 {
                 unsafe { symbol(usize::MAX, name) }.unwrap_or(0)
             } else {
-                unsafe { gum_module_find_global_export_by_name(name.as_ptr()) }
+                export(name)
             };
             if addr == 0 {
                 continue;
@@ -133,7 +136,7 @@ impl Hooks {
             if slot.load(Acquire) != 0 {
                 continue;
             }
-            let addr = unsafe { gum_module_find_global_export_by_name(name.as_ptr()) };
+            let addr = export(name);
             if addr == 0 {
                 continue;
             }

@@ -48,46 +48,33 @@ macro_rules! function {
 
 fn run(id: usize, ptx: &str, name: &str, words: &[u64]) -> (String, bool) {
     let raw = CString::new(request(ptx.into(), name.into(), words)).unwrap();
-    let mut out = vec![0 as c_char; 1 << 20];
-    unsafe {
-        let process = function!(
+    let mut out = vec![0u8; 1 << 20];
+    let process = unsafe {
+        function!(
             id,
             c"process_input",
-            extern "C" fn(*const c_char, i32, *mut c_char) -> i32
-        );
-        assert_eq!(process(raw.as_ptr(), out.len() as i32, out.as_mut_ptr()), 0);
-        let parse = function!(
-            id,
-            c"ptx_response",
-            extern "C" fn(*const c_char, *mut bool) -> *mut c_char
-        );
-        let mut modified = false;
-        let p = parse(out.as_ptr(), &mut modified);
-        assert!(!p.is_null());
-        let text = CStr::from_ptr(p).to_str().unwrap().to_owned();
-        function!(id, c"ptx_free", extern "C" fn(*mut c_char))(p);
-        (text, modified)
-    }
+            unsafe extern "C" fn(*const c_char, i32, *mut u8) -> i32
+        )
+    };
+    assert_eq!(
+        unsafe { process(raw.as_ptr(), out.len() as i32, out.as_mut_ptr()) },
+        0
+    );
+    parse_response(CStr::from_bytes_until_nul(&out).unwrap().to_str().unwrap()).unwrap()
 }
 
 fn matches_config(raw: &str, kind: i32, point: &str) -> bool {
-    let cfg = CString::new(raw).unwrap();
     let point = CString::new(point).unwrap();
-    unsafe {
-        let p = function!(
+    let regex = unsafe {
+        function!(
             ENTRY,
-            c"ptx_parse",
-            extern "C" fn(*const c_char) -> *mut c_void
-        )(cfg.as_ptr());
-        assert!(!p.is_null());
-        let hit = function!(
-            ENTRY,
-            c"ptx_matches",
-            extern "C" fn(*mut c_void, i32, *const c_char) -> bool
-        )(p, kind, point.as_ptr());
-        function!(ENTRY, c"ptx_drop", extern "C" fn(*mut c_void))(p);
-        hit
-    }
+            c"ptx_regex",
+            unsafe extern "C" fn(*const c_char, *const c_char) -> bool
+        )
+    };
+    Config::parse(raw)
+        .unwrap()
+        .matches(kind, |p| unsafe { regex(p.as_ptr(), point.as_ptr()) })
 }
 
 #[test]
@@ -320,23 +307,9 @@ fn exit_only() {
         let compile = function!(
             ENTRY,
             c"ptx_compile",
-            extern "C" fn(
-                *const u64,
-                usize,
-                *const c_char,
-                *const c_char,
-                bool,
-                bool,
-            ) -> *mut c_char
+            extern "C" fn(*const u64, usize, *const c_char, *const c_char, bool) -> *mut c_char
         );
-        let p = compile(
-            &EXIT,
-            1,
-            c"sm_60".as_ptr(),
-            c"__probe__".as_ptr(),
-            true,
-            false,
-        );
+        let p = compile(&EXIT, 1, c"sm_60".as_ptr(), c"__probe__".as_ptr(), true);
         assert!(!p.is_null());
         let s = CStr::from_ptr(p).to_str().unwrap();
         assert!(s.contains("ret") && !s.contains(".version") && !s.contains(".target"));

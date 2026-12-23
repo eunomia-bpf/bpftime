@@ -17,29 +17,22 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString},
     mem::size_of_val,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock, Weak,
     },
     time::{Duration, Instant},
 };
-extern "C" fn release(_: Addr) {}
 
 extern "C" {
-    fn cuModuleLoadDataEx(
-        module: *mut usize,
-        image: *const u8,
-        count: u32,
-        opts: *const i32,
-        vals: *mut usize,
-    ) -> i32;
+    fn cuModuleLoadData(module: &mut usize, image: *const u8) -> i32;
     #[cfg(any(not(test), native))]
     fn cuModuleUnload(module: usize) -> i32;
-    fn cuModuleGetGlobal_v2(ptr: *mut u64, len: *mut usize, module: usize, name: Str) -> i32;
-    fn cuModuleGetFunction(out: *mut usize, module: usize, name: Str) -> i32;
+    fn cuModuleGetGlobal_v2(ptr: &mut u64, len: &mut usize, module: usize, name: Str) -> i32;
+    fn cuModuleGetFunction(out: &mut usize, module: usize, name: Str) -> i32;
     fn cuCtxSynchronize() -> i32;
-    fn cuEventCreate(event: *mut usize, flags: u32) -> i32;
+    fn cuEventCreate(event: &mut usize, flags: u32) -> i32;
     fn cuEventRecord(event: usize, stream: usize) -> i32;
     fn cuEventQuery(event: usize) -> i32;
     #[cfg(any(not(test), native))]
@@ -79,7 +72,7 @@ impl Module {
             return None;
         }
         let data = image.as_ptr();
-        let handle = output(|p| unsafe { cuModuleLoadDataEx(p, data, 0, null(), null_mut()) })?;
+        let handle = output(|p| unsafe { cuModuleLoadData(p, data) })?;
         (handle != 0).then_some(())?;
         let module = Self(handle);
         if mailbox != 0 {
@@ -230,11 +223,11 @@ fn missing<'a>(
 }
 impl Runtime {
     pub unsafe fn record(&self, stream: usize) {
-        let Some(event) = output(|p| unsafe { cuEventCreate(p, 2) }).filter(|&e| e != 0) else {
+        let Some(event) = output(|p| cuEventCreate(p, 2)).filter(|&e| e != 0) else {
             return;
         };
         let event = Event(event);
-        if unsafe { cuEventRecord(event.0, stream) } == 0 {
+        if cuEventRecord(event.0, stream) == 0 {
             self.session.events.lock().unwrap().insert(stream, event);
         }
     }
@@ -421,11 +414,14 @@ impl Runtime {
         if let Some(pair) = find(&name) {
             return Some(pair);
         }
-        let raw = unsafe { __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut()) };
-        let raw = std::ptr::NonNull::new(raw)?.as_ptr();
-        let result = find(unsafe { CStr::from_ptr(raw) });
-        unsafe { passes::free(raw.cast()) };
-        result
+        // The demangler allocates a NUL-terminated string with malloc.
+        unsafe {
+            let raw = __cxa_demangle(name.as_ptr(), null_mut(), null_mut(), null_mut());
+            let raw = std::ptr::NonNull::new(raw)?;
+            let result = find(CStr::from_ptr(raw.as_ptr()));
+            passes::free(raw.as_ptr().cast());
+            result
+        }
     }
     fn run(&self, name: &CStr, dims: &[i32; 7]) -> Option<()> {
         let mut probes = self.pipeline.probes.values();
@@ -521,26 +517,25 @@ pub extern "C" fn bpftime_gpu_is_nv_backend(obj: Addr) -> bool {
 /// attach state and its mailbox live while the link is active.
 #[no_mangle]
 pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
-    ctx: *const Context,
+    ctx: Option<&Context>,
     event: Addr,
     obj: Addr,
     code: *const u8,
     n: usize,
     program: Str,
     ty: i32,
-    out: *mut i32,
+    out: Option<&mut i32>,
 ) -> i32 {
     if !bpftime_gpu_is_nv_backend(obj)
-        || ctx.is_null()
         || code.is_null()
         || program.is_null()
-        || out.is_null()
         || n == 0
         || n > isize::MAX as usize / 8
     {
         return -22;
     }
-    let Some(kernels) = event.cast::<Vec<String>>().as_ref() else {
+    let kernels = event.cast::<Vec<String>>().as_ref();
+    let (Some(ctx), Some(out), Some(kernels)) = (ctx, out, kernels) else {
         return -22;
     };
     let Some(_guard) = Guard::enter() else {
@@ -562,8 +557,10 @@ pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
     let Some(r) = backend.as_mut() else {
         return -19;
     };
-    let words = (0..n)
-        .map(|i| code.cast::<u64>().add(i).read_unaligned())
+    let words = std::slice::from_raw_parts(code.cast::<[u8; 8]>(), n)
+        .iter()
+        .copied()
+        .map(u64::from_ne_bytes)
         .collect();
     let id = r.next_id;
     r.next_id += 1;
@@ -582,13 +579,15 @@ pub unsafe extern "C" fn bpftime_gpu_instantiate_link(
     );
     publish_probes(obj, true);
     r.maps = maps;
-    r.mailbox = (*ctx).device;
+    r.mailbox = ctx.device;
     r.bootstrap(images);
     *out = id;
     0
 }
 
-unsafe extern "C" fn factory(ctx: Addr) -> Addr {
+/// # Safety
+/// Pass a live attach context that owns the registered backend until teardown.
+pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
     let ready = Compiler::load().and_then(|compiler| {
         Some(Runtime {
             hooks: Hooks::install()?,
@@ -613,7 +612,7 @@ unsafe extern "C" fn factory(ctx: Addr) -> Addr {
         attach: Some(arm),
         detach: Some(detach),
         parse: Some(if enabled { parse } else { unavailable }),
-        free: Some(if enabled { free_event } else { release }),
+        free: Some(free_event),
         mapped: None,
         destroy: Some(destroy),
         signal: false,
@@ -629,25 +628,22 @@ unsafe extern "C" fn factory(ctx: Addr) -> Addr {
     *current = Arc::downgrade(&runtime);
     Arc::into_raw(runtime).cast_mut().cast()
 }
-#[no_mangle]
-pub static bpftime_cuda_factory: unsafe extern "C" fn(Addr) -> Addr = factory;
 
 /// # Safety
 /// Provide a NUL-terminated `name` and an aligned, readable `dims` array
 /// of seven `i32` values for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn bpftime_cuda_run(name: Str, dims: *const [i32; 7]) -> i32 {
-    if name.is_null() || dims.is_null() {
+pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
+    if name.is_null() {
         return 1;
     }
     let ctx = bpftime_attach_ctx_create();
     if ctx.is_null() {
         return 1;
     }
-    let obj = factory(ctx);
+    let obj = bpftime_cuda_factory(ctx);
     let ok = !obj.is_null()
         && bpftime_attach_ctx_init_from_handlers(ctx, null_mut()) == 0
-        && read(|r| r.run(CStr::from_ptr(name), &*dims)).is_some();
+        && read(|r| r.run(CStr::from_ptr(name), dims)).is_some();
     bpftime_ctx_destroy(ctx);
     i32::from(!ok)
 }
@@ -701,7 +697,7 @@ fn backend_can_register_again_after_teardown() {
         for _ in 0..2 {
             let ctx = bpftime_attach_ctx_create();
             assert!(!ctx.is_null());
-            let obj = factory(ctx);
+            let obj = bpftime_cuda_factory(ctx);
             assert!(bpftime_gpu_is_nv_backend(obj));
             assert!((*obj.cast::<Backend>()).read().unwrap().is_some());
             bpftime_ctx_destroy(ctx);

@@ -76,11 +76,12 @@ The module transforms eBPF instructions into PTX code by:
 
 ### Communication Channel
 
-Communication between CPU and GPU happens through:
-
-1. A shared memory pointer (`constData`)
-2. Map information structures in constant memory
-3. Synchronization mechanisms for safe access
+Each patched module receives the same pinned mailbox address in
+`constData`. The device lock at byte 8 of `CommSharedMem` protects the
+request through response consumption across modules on one GPU. The host
+zeroes the mailbox once and uses the request and response flags for
+handoff. Device-scope atomics do not serialize separate GPUs.
+The `map_info` constant array supplies map metadata and direct buffers.
 
 ### Memory Capture
 

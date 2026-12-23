@@ -25,7 +25,7 @@ $(obj)/compiler.o: pass/compiler.cpp | $(obj)
 	$(CXX) $(CXXFLAGS) -I$(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
 $(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(root)/tools/bpftimetool/src/json.rs $(shell find $(root)/vm/llvm-jit/compiler -name '*.rs' -o -name Cargo.toml) | $(obj)
 	+$(cargo) --manifest-path pass/Cargo.toml --target-dir $(obj)
-	$(LD) -r -u ptx_process -u ptx_config -u ptx_request -u ptx_response -u ptx_parse -u ptx_matches -u ptx_drop -u ptx_filter -u ptx_compiled -u ptx_compile -u ptx_free -o $@ $(obj)/release/libptxpass.a
+	$(LD) -r -u ptx_process -u ptx_config -u ptx_compile -u ptx_free -o $@ $(obj)/release/libptxpass.a
 	objcopy -R .llvmbc -R .llvmcmd --wildcard --keep-global-symbol='ptx_*' --keep-global-symbol=DW.ref.rust_eh_personality $@
 $(word 1,$(plugins)): id := 0
 $(word 2,$(plugins)): id := 1

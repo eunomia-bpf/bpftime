@@ -1,22 +1,8 @@
-#include <__clang_cuda_builtin_vars.h>
-#include <atomic>
-#include <chrono>
-#include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <cuda_runtime.h>
-#include <iostream>
-#include <iterator>
-#include <ostream>
-#include <stdio.h>
-#include <string>
-#include <thread>
-#include <vector>
 
-/* clang++-17 -S ./default_trampoline.cu -Wall --cuda-gpu-arch=sm_60 -O2
- * -L/usr/local/cuda/lib64/ -lcudart*/
 // Match MAX in src/mailbox.rs and regenerate trampoline_ptx.h after layout changes.
 static constexpr int GPU_HELPER_MAX_BUF = 1 << 20;
 
@@ -66,16 +52,10 @@ union HelperCallResponse {
 		uint64_t result;
 	} get_tid_pgid;
 };
-/**
- * 我们在这块结构体里放两个标志位和一个简单的参数字段
- * - flag1: device -> host 的信号，“我有请求要处理”
- * - flag2: host   -> device 的信号，“我处理完了”
- * - paramA: 设备端写入的参数，让主机端使用
- */
 struct CommSharedMem {
 	volatile int flag1;
 	volatile int flag2;
-	int occupy_flag;
+	int comm_lock;
 	volatile int request_id;
 	volatile long map_id;
 	HelperCallRequest req;
@@ -83,12 +63,15 @@ struct CommSharedMem {
 	uint64_t time_sum[8];
 };
 
-// Match the host mailbox offsets in src/mailbox.rs.
+// Every module receives the same constData. Only threads on the same
+// device contend for this word. The host zeroes it before publication.
+static_assert(offsetof(CommSharedMem, comm_lock) == 8);
+static_assert(offsetof(CommSharedMem, req) == 24);
+static_assert(offsetof(CommSharedMem, resp) == 2097184);
 static_assert(sizeof(HelperCallRequest) == 2 * (1 << 20) + sizeof(uint64_t),
 	      "HelperCallRequest size changed: update the host struct's "
 	      "MAX and regenerate trampoline_ptx.h");
 
-const int BPF_MAP_TYPE_GPU_HASH_MAP = 1501; // non-per-thread, single-copy shared hashmap
 // IPC-based GPU maps (for x86 with CUDA IPC support)
 const int BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP = 1502;
 const int BPF_MAP_TYPE_GPU_ARRAY_MAP = 1503; // non-per-thread, single-copy
@@ -118,21 +101,6 @@ __device__ __forceinline__ uint64_t read_globaltimer()
 
 __constant__ uintptr_t constData;
 __constant__ MapBasicInfo map_info[1024];
-__device__ int __bpftime_comm_lock = 0;
-extern "C" __device__ void spin_lock(volatile int *lock)
-{
-	while (atomicCAS((int *)lock, 0, 1) == 1) {
-	}
-	// printf("lock acquired by %d\n", threadIdx.x + blockIdx.x *
-	// blockDim.x);
-}
-
-extern "C" __device__ void spin_unlock(int *lock)
-{
-	atomicExch(lock, 0);
-	// printf("lock released by %d\n", threadIdx.x + blockIdx.x *
-	// blockDim.x);
-}
 // All threads share the single request buffer in CommSharedMem, so the caller's
 // payload is written by fill_request inside the critical section that hands it
 // to the host; writing it before taking the lock lets a concurrent caller
@@ -150,24 +118,28 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 		bool lane_is_active = (active_mask >> active_lane) & 1;
 
 		if (lane_is_active && lane_id == active_lane) {
-			spin_lock(&__bpftime_comm_lock);
+			while (atomicCAS(&g_data->comm_lock, 0, 1) != 0) {
+			}
+			// CUDA's legacy atomics are relaxed. Order the payload
+			// after acquisition and the response read before release.
+			__threadfence();
 			fill_request(g_data->req);
 
 			int val;
 			g_data->request_id = req_id;
 			g_data->map_id = map_id;
 
-			asm volatile(".reg .pred p0;                   \n\t"
-					"membar.sys;                      \n\t"
-					"st.global.u32 [%1], 1;           \n\t"
-					"spin_wait:                       \n\t"
-					"membar.sys;                      \n\t"
+			asm volatile(".reg .pred p0;\n\t"
+					"membar.sys;\n\t"
+					"st.global.u32 [%1], 1;\n\t"
+					"spin_wait:\n\t"
+					"membar.sys;\n\t"
 					// volatile will force the read from memory, not cache
-					"ld.volatile.global.u32 %0, [%2];          \n\t"
-					"setp.eq.u32 p0, %0, 0;           \n\t"
-					"@p0 bra spin_wait;               \n\t"
-					"st.global.u32 [%2], 0;           \n\t"
-					"membar.sys;                      \n\t"
+					"ld.volatile.global.u32 %0, [%2];\n\t"
+					"setp.eq.u32 p0, %0, 0;\n\t"
+					"@p0 bra spin_wait;\n\t"
+					"st.global.u32 [%2], 0;\n\t"
+					"membar.sys;\n\t"
 					: "=r"(val)
 					: "l"(&g_data->flag1),
 					"l"(&g_data->flag2)
@@ -175,7 +147,8 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 
 			my_resp = g_data->resp;
 
-			spin_unlock(&__bpftime_comm_lock);
+			__threadfence();
+			atomicExch(&g_data->comm_lock, 0);
 		}
 
 		__syncwarp(active_mask);
@@ -183,10 +156,10 @@ __device__ HelperCallResponse make_helper_call(long map_id, int req_id,
 
 	return my_resp;
 }
-extern "C" __device__ inline void simple_memcpy(void *dst, void *src, int sz)
+static __device__ void simple_memcpy(void *dst, const void *src, int sz)
 {
 	for (int i = 0; i < sz; i++)
-		((char *)dst)[i] = ((char *)src)[i];
+		((char *)dst)[i] = ((const char *)src)[i];
 }
 
 __device__ uint64_t getGlobalThreadId()
@@ -210,43 +183,33 @@ __device__ void *array_map_offset(uint64_t idx, const MapBasicInfo &info,
 			getGlobalThreadId() * info.value_size);
 }
 
+static __device__ __forceinline__ void *
+array_value(const MapBasicInfo &info, uint64_t map, uint64_t key)
+{
+	switch (info.map_type) {
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
+	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
+		return array_map_offset(*(const uint32_t *)key, info, map);
+	case BPF_MAP_TYPE_GPU_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
+	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
+		return (char *)info.extra_buffer +
+		       (uint64_t)*(const uint32_t *)key * info.value_size;
+	default:
+		return nullptr;
+	}
+}
+
 extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0001(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
 	const auto &map_info = ::map_info[map];
-	// IPC-based per-thread array map
-	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto offset = array_map_offset(real_key, map_info, map);
-		return (uint64_t)offset;
+	if (auto *value = array_value(map_info, map, key)) {
+		if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP ||
+		    map_info.map_type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP)
+			__threadfence_system();
+		return (uintptr_t)value;
 	}
-	// Fast-path for non-per-thread GPU array map: single shared copy on
-	// device-visible UVA
-	if (map_info.map_type == BPF_MAP_TYPE_GPU_ARRAY_MAP ||
-	    map_info.map_type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto base = (char *)map_info.extra_buffer;
-		// printf("real_key=%u, base=%lx, value_size=%lu, mapfd=%d\n",real_key,(uintptr_t)base,(unsigned long)map_info.value_size,(int)map);
-		return (uint64_t)(uintptr_t)(base +
-					     (uint64_t)real_key *
-						     map_info.value_size);
-	}
-	// HOST-based per-thread array map (for Tegra)
-	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto offset = array_map_offset(real_key, map_info, map);
-		asm("membar.sys;"); // Ensure CPU writes are visible to GPU
-		return (uint64_t)offset;
-	}
-	// HOST-based non-per-thread GPU array map (for Tegra)
-	if (map_info.map_type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto base = (char *)map_info.extra_buffer;
-		asm("membar.sys;"); // Ensure CPU writes are visible to GPU
-		return (uint64_t)(uintptr_t)(base + (uint64_t)real_key * map_info.value_size);
-	}
-	// printf("helper1 map %ld keysize=%d valuesize=%d\n", map,
-	//        map_info.key_size, map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_LOOKUP,
 		[&](HelperCallRequest &req) {
@@ -262,48 +225,12 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0002(
 	uint64_t map, uint64_t key, uint64_t value, uint64_t flags, uint64_t a)
 {
 	const auto &map_info = ::map_info[map];
-	// IPC-based per-thread array map
-	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto offset = array_map_offset(real_key, map_info, map);
-		simple_memcpy(offset, (void *)(uintptr_t)value,
-			      map_info.value_size);
+	if (auto *dst = array_value(map_info, map, key)) {
+		simple_memcpy(dst, (const void *)value, map_info.value_size);
+		if (map_info.map_type != BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP)
+			__threadfence_system();
 		return 0;
 	}
-	// Fast-path for non-per-thread GPU array map: memcpy overwrite, system
-	// fence for visibility
-	if (map_info.map_type == BPF_MAP_TYPE_GPU_ARRAY_MAP ||
-	    map_info.map_type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto base = (char *)map_info.extra_buffer;
-		auto dst =
-			(void *)(uintptr_t)(base + (uint64_t)real_key *
-							   map_info.value_size);
-		simple_memcpy(dst, (void *)(uintptr_t)value,
-			      map_info.value_size);
-		asm("membar.sys;                      \n\t");
-		return 0;
-	}
-	// HOST-based per-thread array map (for Tegra)
-	if (map_info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto offset = array_map_offset(real_key, map_info, map);
-		simple_memcpy(offset, (void *)(uintptr_t)value,
-			      map_info.value_size);
-		asm("membar.sys;"); // Ensure GPU writes are visible to CPU
-		return 0;
-	}
-	// HOST-based non-per-thread GPU array map (for Tegra)
-	if (map_info.map_type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP) {
-		auto real_key = *(uint32_t *)(uintptr_t)key;
-		auto base = (char *)map_info.extra_buffer;
-		auto dst = (void *)(uintptr_t)(base + (uint64_t)real_key * map_info.value_size);
-		simple_memcpy(dst, (void *)(uintptr_t)value, map_info.value_size);
-		asm("membar.sys;"); // Ensure GPU writes are visible to CPU
-		return 0;
-	}
-	// printf("helper2 map %ld keysize=%d
-	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_UPDATE,
 		[&](HelperCallRequest &req) {
@@ -322,8 +249,6 @@ extern "C" __noinline__ __device__ uint64_t _bpf_helper_ext_0003(
 	uint64_t map, uint64_t key, uint64_t a, uint64_t b, uint64_t c)
 {
 	const auto &map_info = ::map_info[map];
-	// printf("helper3 map %ld keysize=%d
-	// valuesize=%d\n",map,map_info.key_size,map_info.value_size);
 	HelperCallResponse resp = make_helper_call(
 		(long)map, (int)HelperOperation::MAP_DELETE,
 		[&](HelperCallRequest &req) {
@@ -338,7 +263,6 @@ extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0006(uint64_t fmt, uint64_t fmt_size, uint64_t arg1,
 		     uint64_t arg2, uint64_t arg3)
 {
-	// printf("Calling 0006 fmt %s\n",(char*)fmt);
 	HelperCallResponse resp = make_helper_call(
 		0, (int)HelperOperation::TRACE_PRINTK,
 		[&](HelperCallRequest &req) {
@@ -481,13 +405,13 @@ _bpf_helper_ext_0505(uint64_t x, uint64_t y, uint64_t z, uint64_t, uint64_t)
 extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0506(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
-	asm("membar.sys;                      \n\t");
+	asm("membar.sys;\n\t");
 	return 0;
 }
 extern "C" __noinline__ __device__ uint64_t
 _bpf_helper_ext_0507(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
-	asm("exit;                      \n\t");
+	asm("exit;\n\t");
 	return 0;
 }
 extern "C" __noinline__ __device__ uint64_t
@@ -528,158 +452,83 @@ _bpf_helper_ext_0511(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
     return (uint64_t)lane_id;
 }
 
-extern "C" __global__ void bpf_main(void *mem, size_t sz)
-{
-	printf("kernel function entered, mem=%lx, memsz=%ld\n", (uintptr_t)mem,
-	       sz);
-	char buf[16] = "aaa";
-	printf("setup function, const data=%lx\n", constData);
-	auto result = _bpf_helper_ext_0001(1ull << 32, (uintptr_t)buf, 0, 0, 0);
-	_bpf_helper_ext_0002(1ull << 32, (uintptr_t)buf, (uintptr_t)buf, 0, 0);
-	_bpf_helper_ext_0003(1ull << 32, (uintptr_t)buf, 0, 0, 0);
-	const char msg[] = "Message from bpf: %d, %lx";
-	_bpf_helper_ext_0006((uint64_t)(uintptr_t)msg, sizeof(msg), 10, 20, 0);
+#ifndef __CUDA_ARCH__
+#include "../trampoline_ptx.h"
+#include <cuda.h>
+#include <chrono>
+#include <cstring>
+#include <string>
 
-	printf("call done\n");
-	printf("got response %d at %d\n", *(int *)result,
-	       threadIdx.x + blockIdx.x * blockDim.x);
-	*(int *)mem = 123;
-}
-
-static std::atomic<bool> should_exit;
-void signal_handler(int)
-{
-	should_exit.store(true);
-}
+// Launch the actual bundled trampoline twice, in independent modules.
+// A zero-sized key lets helper 3 send just the module's map id.
 int main()
 {
-	signal(SIGINT, signal_handler);
-
-	// 1. 先在主机上分配一块普通内存
-	CommSharedMem *hostMem = (CommSharedMem *)malloc(sizeof(CommSharedMem));
-	if (!hostMem) {
-		std::cerr << "Failed to allocate hostMem\n";
-		return -1;
-	}
-
-	// 2. 注册成 pinned memory (可被GPU直接访问)
-	cudaError_t err = cudaHostRegister(hostMem, sizeof(CommSharedMem),
-					   cudaHostRegisterMapped);
-	if (err != cudaSuccess) {
-		std::cerr
-			<< "cudaHostRegister error: " << cudaGetErrorString(err)
-			<< "\n";
-		free(hostMem);
-		return -1;
-	}
-
-	// 3. 获取对应的设备指针(这样DeviceKernel就能直接访问这个地址)
-	CommSharedMem *devPtr = nullptr;
-	err = cudaHostGetDevicePointer((void **)&devPtr, (void *)hostMem, 0);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostGetDevicePointer error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	printf("dev ptr should be %lx, host ptr is %lx\n", (uintptr_t)devPtr,
-	       (uintptr_t)hostMem);
-	err = cudaMemcpyToSymbol(constData, &devPtr, sizeof(CommSharedMem *));
-	if (err != cudaSuccess) {
-		std::cerr << "cudaMemcpyToSymbol error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	int buf = 11223344;
-	err = cudaHostRegister((void *)&buf, sizeof(buf),
-			       cudaHostRegisterMapped);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostRegister(2) error: "
-			  << cudaGetErrorString(err) << " " << err << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	char *devPtrStr = nullptr;
-	err = cudaHostGetDevicePointer((void **)&devPtrStr, (void *)&buf, 0);
-	if (err != cudaSuccess) {
-		std::cerr << "cudaHostGetDevicePointer(2) error: "
-			  << cudaGetErrorString(err) << "\n";
-		cudaHostUnregister(hostMem);
-		free(hostMem);
-		return -1;
-	}
-	// 初始化标志位
-	memset(hostMem, 0, sizeof(*hostMem));
-	// 4. 启动一个线程, 模拟host侧的处理逻辑
-	std::thread hostThread([&]() {
-		std::cout << "[Host Thread] Start waiting...\n";
-
-		// 这里简单用轮询，检测到flag1=1就处理
-		while (!should_exit.load()) {
-			if (hostMem->flag1 == 1) {
-				// 清掉flag1防止重复处理
-				hostMem->flag1 = 0;
-				// 假设处理数据 paramA
-				std::cout
-					<< "[Host Thread] Got request: req_id="
-					<< hostMem->request_id
-					<< ", handling...\n";
-				if (hostMem->request_id == 1) {
-					std::cout << "call map_lookup="
-						  << hostMem->req.map_lookup.key
-						  << std::endl;
-					// strcpy(hostMem->resp.map_lookup.value,
-					//        "your value");
-					hostMem->resp.map_lookup.value =
-						reinterpret_cast<uintptr_t>(
-							devPtrStr);
-				}
-				// std::atomic_thread_fence(std::memory_order_seq_cst);
-
-				// 处理完后, 把 flag2=1, 让设备端退出自旋
-				hostMem->flag2 = 1;
-
-				// 在实际开发中，可以加个内存栅栏，比如：
-				std::atomic_thread_fence(
-					std::memory_order_seq_cst);
-
-				// 处理一次就退出本线程循环
-				// break;
-				std::cout << "handle done, timesum = "
-					  << hostMem->time_sum[1] << std::endl;
-			}
-
-			// 为了演示，这里短暂休眠，避免100%占用CPU
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(10));
-		}
-
-		std::cout << "[Host Thread] Done.\n";
-	});
-	std::vector<MapBasicInfo> local_map_info(256);
-
-	local_map_info[1].enabled = true;
-	local_map_info[1].key_size = 16;
-	local_map_info[1].value_size = 16;
-	cudaMemcpyToSymbol(map_info, local_map_info.data(),
-			   sizeof(MapBasicInfo) * local_map_info.size());
-	// 5. 启动核函数 (只发1个block,1个thread做演示)
-	bpf_main<<<1, 1>>>(hostMem, sizeof(*hostMem));
-
-	// 等待核函数执行完毕
-	cudaDeviceSynchronize();
-
-	// 等待host线程结束
-	hostThread.join();
-
-	// 6. 收尾：解绑 pinned memory 并释放
-	cudaHostUnregister(hostMem);
-	free(hostMem);
-
-	std::cout << "All done.\n";
-	return 0;
+#define CHECK(call) do { if ((call) != 0) return 1; } while (0)
+	CHECK(cudaFree(nullptr));
+	CommSharedMem *host = nullptr;
+	CHECK(cudaHostAlloc(&host, sizeof(*host), cudaHostAllocMapped));
+	std::memset(host, 0, sizeof(*host));
+	void *device = nullptr;
+	CHECK(cudaHostGetDevicePointer(&device, host, 0));
+	const std::string ptx = std::string(TRAMPOLINE_PTX) + R"(
+.visible .global .align 8 .u64 reply;
+.visible .entry probe(.param .u64 id) {
+	.reg .b64 %map, %zero, %result;
+	ld.param.u64 %map, [id];
+	mov.u64 %zero, 0;
+	call (%result), _bpf_helper_ext_0003, (%map, %zero, %zero, %zero, %zero);
+	st.global.u64 [reply], %result;
+	ret;
 }
+)";
+	CUmodule modules[2];
+	CUstream streams[2];
+	CUfunction probes[2];
+	for (int i = 0; i < 2; ++i) {
+		CHECK(cuModuleLoadData(&modules[i], ptx.c_str()));
+		CUdeviceptr data;
+		CHECK(cuModuleGetGlobal(&data, nullptr, modules[i], "constData"));
+		CHECK(cuMemcpyHtoD(data, &device, sizeof(device)));
+		CHECK(cuModuleGetFunction(&probes[i], modules[i], "probe"));
+		CHECK(cuStreamCreate(&streams[i], CU_STREAM_NON_BLOCKING));
+	}
+	for (uint64_t i = 0; i < 2; ++i) {
+		void *args[] = { &i };
+		CHECK(cuLaunchKernel(probes[i], 1, 1, 1, 1, 1, 1, 0,
+				     streams[i], args, nullptr));
+	}
+	using namespace std::chrono;
+	auto deadline = steady_clock::now() + seconds(5);
+	unsigned seen = 0;
+	for (int i = 0; i < 2; ++i) {
+		while (!__atomic_load_n(&host->flag1, __ATOMIC_ACQUIRE))
+			if (steady_clock::now() > deadline)
+				return 1;
+		auto id = host->map_id;
+		if (__atomic_load_n(&host->comm_lock, __ATOMIC_RELAXED) != 1 ||
+		    host->request_id != 3 || id < 0 || id > 1)
+			return 1;
+		seen |= 1u << id;
+		host->flag1 = 0;
+		host->resp.map_delete.result = id + 1;
+		__atomic_store_n(&host->flag2, 1, __ATOMIC_RELEASE);
+	}
+	for (int i = 0; i < 2; ++i) {
+		while (cuStreamQuery(streams[i]) == CUDA_ERROR_NOT_READY)
+			if (steady_clock::now() > deadline)
+				return 1;
+		CHECK(cuStreamSynchronize(streams[i]));
+		CUdeviceptr reply;
+		uint64_t result = 0;
+		CHECK(cuModuleGetGlobal(&reply, nullptr, modules[i], "reply"));
+		CHECK(cuMemcpyDtoH(&result, reply, sizeof(result)));
+		if (result != uint64_t(i + 1))
+			return 1;
+		CHECK(cuStreamDestroy(streams[i]));
+		CHECK(cuModuleUnload(modules[i]));
+	}
+	bool ok = seen == 3 && !host->comm_lock && !host->flag2;
+	CHECK(cudaFreeHost(host));
+	return ok ? 0 : 1;
+}
+#endif

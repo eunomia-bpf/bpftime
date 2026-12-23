@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::*;
 use std::ops::Range;
 
@@ -198,14 +199,7 @@ fn memory(line: &str) -> bool {
             .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
-pub fn compile(
-    words: &[u64],
-    sm: &CStr,
-    name: &CStr,
-    guard: bool,
-    args: bool,
-    line: &str,
-) -> Option<String> {
+pub fn compile(words: &[u64], sm: &CStr, name: &CStr, guard: bool, line: &str) -> Option<String> {
     use llvmbpf_compiler::{emit_llvm_ir_with_options, Options};
 
     // Device helpers take map fds. Other pseudo loads need device addresses.
@@ -224,36 +218,7 @@ pub fn compile(
     };
     let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let ir = CString::new(emit_llvm_ir_with_options(&bytes, &options)?).ok()?;
-    unsafe extern "C" {
-        fn ptx_emit(
-            ir: *const c_char,
-            sm: *const c_char,
-            name: *const c_char,
-            args: bool,
-            line: *const u8,
-            length: usize,
-            out: *mut std::ffi::c_void,
-            write: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
-        );
-    }
-    unsafe extern "C" fn receive(out: *mut std::ffi::c_void, data: *const u8, len: usize) {
-        if let Ok(s) = std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
-            *out.cast::<String>() = compiled(s);
-        }
-    }
-    let mut ptx = String::new();
-    unsafe {
-        ptx_emit(
-            ir.as_ptr(),
-            sm.as_ptr(),
-            name.as_ptr(),
-            args,
-            line.as_ptr(),
-            line.len(),
-            (&mut ptx as *mut String).cast(),
-            receive,
-        )
-    }
+    let ptx = abi::emit(&ir, sm, name, line);
     if ptx.is_empty() {
         None
     } else if guard {
@@ -264,14 +229,7 @@ pub fn compile(
 }
 
 fn probe(words: &[u64], name: &str, line: &str) -> Option<String> {
-    compile(
-        words,
-        c"sm_61",
-        &CString::new(name).ok()?,
-        false,
-        false,
-        line,
-    )
+    compile(words, c"sm_61", &CString::new(name).ok()?, false, line)
 }
 
 pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {

@@ -23,17 +23,17 @@ struct Info {
     flags: u32,
     kind: u32,
 }
-type PinV2 = unsafe extern "C" fn(usize, u64, usize, u32, *mut Handle) -> i32;
+type PinV2 = unsafe extern "C" fn(usize, u64, usize, u32, &mut Handle) -> i32;
 struct Api {
     _lib: Library,
     open: extern "C" fn() -> usize,
     close: unsafe extern "C" fn(usize) -> i32,
-    pin: unsafe extern "C" fn(usize, u64, usize, u64, u32, *mut Handle) -> i32,
+    pin: unsafe extern "C" fn(usize, u64, usize, u64, u32, &mut Handle) -> i32,
     pin_v2: Option<PinV2>,
     unpin: unsafe extern "C" fn(usize, Handle) -> i32,
-    map: unsafe extern "C" fn(usize, Handle, *mut usize, usize) -> i32,
+    map: unsafe extern "C" fn(usize, Handle, &mut usize, usize) -> i32,
     unmap: unsafe extern "C" fn(usize, Handle, usize, usize) -> i32,
-    info: unsafe extern "C" fn(usize, Handle, *mut Info) -> i32,
+    info: unsafe extern "C" fn(usize, Handle, &mut Info) -> i32,
     copy: unsafe extern "C" fn(Handle, *mut u8, usize, usize) -> i32,
 }
 fn api() -> Option<&'static Api> {

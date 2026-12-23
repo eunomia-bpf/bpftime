@@ -34,7 +34,7 @@ try {
 }
 
 static bool make_probe(llvm::Module &module, const std::string &name,
-		       bool with_arguments, std::string_view text)
+		       std::string_view text)
 {
 	using namespace llvm;
 	auto *body = module.getFunction("bpf_main");
@@ -43,19 +43,12 @@ static bool make_probe(llvm::Module &module, const std::string &name,
 	body->setLinkage(GlobalValue::InternalLinkage);
 	body->setName("");
 	IRBuilder<> b(module.getContext());
-	SmallVector<Type *, 2> params;
-	if (with_arguments)
-		params = { b.getPtrTy(1), b.getInt64Ty() };
-	auto *type = FunctionType::get(b.getVoidTy(), params, false);
+	auto *type = FunctionType::get(b.getVoidTy(), false);
 	auto *probe = Function::Create(type, GlobalValue::ExternalLinkage, name,
 				       module);
 	b.SetInsertPoint(BasicBlock::Create(module.getContext(), "", probe));
 	Value *ctx = ConstantPointerNull::get(b.getPtrTy());
-	Value *len = b.getInt64(0);
-	if (with_arguments) {
-		ctx = b.CreateAddrSpaceCast(probe->getArg(0), b.getPtrTy());
-		len = probe->getArg(1);
-	} else if (!text.empty()) {
+	if (!text.empty()) {
 		// Keep the captured line outside the program's 512-byte frame.
 		ctx = b.CreateAlloca(b.getInt64Ty(),
 				     b.getInt64(text.size() / 8 + 1));
@@ -68,7 +61,7 @@ static bool make_probe(llvm::Module &module, const std::string &name,
 							   i / 8));
 		}
 	}
-	auto *call = b.CreateCall(body, { ctx, len });
+	auto *call = b.CreateCall(body, { ctx, b.getInt64(0) });
 	b.CreateRetVoid();
 	InlineFunctionInfo info;
 	if (!InlineFunction(*call, info).isSuccess())
@@ -78,7 +71,7 @@ static bool make_probe(llvm::Module &module, const std::string &name,
 }
 
 extern "C" void ptx_emit(const char *source, const char *sm, const char *name,
-                         bool args, const char *line, size_t length, void *result,
+                         const char *line, size_t length, void *result,
                          void (*write)(void *, const char *, size_t)) noexcept
 try {
 	// dlmopen gives the pass its own libc. Threads created by the host
@@ -129,7 +122,7 @@ try {
 	builder.crossRegisterProxies(loops, functions, sccs, modules);
 	builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
 		.run(*module, modules);
-	if (!make_probe(*module, name, args, { line, length }))
+	if (!make_probe(*module, name, { line, length }))
 		return;
 
 	llvm::legacy::PassManager passes;

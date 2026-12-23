@@ -7,7 +7,6 @@ use bpftime_runtime::{
     trace_printk,
 };
 use std::{
-    ptr,
     sync::{
         atomic::{fence, AtomicBool, AtomicI32, Ordering::*},
         Mutex, Once,
@@ -21,7 +20,7 @@ const MAX: usize = 1 << 20;
 pub struct Mailbox {
     pub request: AtomicI32,
     pub response: AtomicI32,
-    occupied: i32,
+    comm_lock: i32,
     pub op: i32,
     map: i64,
     key: [u8; MAX],
@@ -31,7 +30,9 @@ pub struct Mailbox {
     time: [u64; 8],
 }
 const _: () = assert!(
-    std::mem::offset_of!(Mailbox, value) == 1048600
+    std::mem::offset_of!(Mailbox, comm_lock) == 8
+        && std::mem::offset_of!(Mailbox, key) == 24
+        && std::mem::offset_of!(Mailbox, value) == 1048600
         && std::mem::offset_of!(Mailbox, result) == 2097184
 );
 pub struct Context {
@@ -40,8 +41,8 @@ pub struct Context {
 }
 
 extern "C" {
-    fn cudaHostAlloc(host: *mut *mut Mailbox, bytes: usize, flags: u32) -> i32;
-    fn cudaHostGetDevicePointer(out: *mut usize, base: Addr, flags: u32) -> i32;
+    fn cudaHostAlloc(host: &mut *mut Mailbox, bytes: usize, flags: u32) -> i32;
+    fn cudaHostGetDevicePointer(out: &mut usize, base: Addr, flags: u32) -> i32;
     fn cudaFreeHost(host: *mut Mailbox) -> i32;
     fn cudaSetDeviceFlags(flags: u32) -> i32;
     fn cudaGetLastError() -> i32;
@@ -111,29 +112,27 @@ pub unsafe extern "C" fn bpftime_gpu_unregister_host_memory(base: Addr) {
 /// Keep any registered shared memory mapped until unregistration. Release
 /// each non-null result once with `bpftime_gpu_destroy_attach_state`.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> *mut Context {
+pub unsafe extern "C" fn bpftime_gpu_create_attach_state() -> Option<Box<Context>> {
     let host = device::output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2));
-    let Some(host) = host.filter(|p| !p.is_null()) else {
-        return ptr::null_mut();
-    };
+    let host = host.filter(|p| !p.is_null())?;
     host.write_bytes(0, 1);
     let Some(device) = device::output(|p| cudaHostGetDevicePointer(p, host.cast(), 0)) else {
         cudaFreeHost(host);
-        return ptr::null_mut();
+        return None;
     };
     if bpftime_global_shm_is_initialized() {
         register();
     }
-    Box::into_raw(Box::new(Context { host, device }))
+    Some(Box::new(Context { host, device }))
 }
 /// # Safety
 /// Pass null or an owned state from `bpftime_gpu_create_attach_state` once
 /// all device access to its mailbox has stopped.
 #[no_mangle]
-pub unsafe extern "C" fn bpftime_gpu_destroy_attach_state(ctx: *mut Context) {
-    if !ctx.is_null() {
+pub unsafe extern "C" fn bpftime_gpu_destroy_attach_state(ctx: Option<Box<Context>>) {
+    if let Some(ctx) = ctx {
         stop();
-        cudaFreeHost(Box::from_raw(ctx).host);
+        cudaFreeHost(ctx.host);
     }
 }
 
@@ -143,7 +142,8 @@ unsafe fn serve(m: *mut Mailbox) {
     }
     (*m).request.store(0, Release);
     let fd = (*m).map as i32;
-    let key = (&raw const (*m).key).cast::<u8>();
+    let bytes = &(*m).key;
+    let key = bytes.as_ptr();
     let result = match (*m).op {
         1 => {
             let p = bpftime_map_lookup_elem_with_origin(fd, key, false) as u64;
@@ -159,19 +159,19 @@ unsafe fn serve(m: *mut Mailbox) {
             }
         }
         2 => {
-            let value = (&raw const (*m).value).cast();
+            let value = (*m).value.as_ptr();
             bpftime_map_update_elem_with_origin(fd, key, value, (*m).flags, false) as u64
         }
         3 => bpftime_map_delete_elem_with_origin(fd, key, false) as u64,
         6 => {
-            let len = key.add(1000).cast::<u32>().read();
-            let args = key.add(1008).cast::<u64>();
-            trace_printk(key as u64, len as u64, *args, *args.add(1), *args.add(2))
+            let len = u32::from_ne_bytes(*bytes[1000..].first_chunk().unwrap());
+            let args = bytes[1008..].as_chunks::<8>().0;
+            let arg = |i: usize| u64::from_ne_bytes(args[i]);
+            trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2))
         }
         14 => ((std::process::id() as u64) << 32) | gettid() as u64,
         501 => {
-            let bytes = std::slice::from_raw_parts(key, 10000);
-            if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(bytes) {
+            if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(&bytes[..10000]) {
                 log(2, &text.to_string_lossy());
             }
             0
