@@ -124,7 +124,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
                 btf_key_type_id: $m.key_type,
                 btf_value_type_id: $m.value_type,
                 btf_vmlinux_value_type_id: $m.vmlinux,
-                ..zeroed()
+                ..MapAttr::default()
             }
         };
     }
@@ -133,7 +133,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
         if map.ty == GPU_KERNEL_SHARED_ARRAY_MAP {
             map.ty = ARRAY_MAP;
         }
-        let fd = forward(CREATE, (map as *mut Map).cast(), n);
+        let fd = forward(CREATE, core::ptr::from_mut(map).cast(), n);
         return fd::create(fd, |fd| {
             let info = or_return!(query(fd));
             if is_map(info.id) {
@@ -312,20 +312,21 @@ const RAW_TRACEPOINT_PROG: i32 = 17;
 // Bound the search by attachments made here, not the shared table capacity.
 // Always resolve the live link again, including after fd reuse.
 static LAST_ENTRY: AtomicI32 = AtomicI32::new(-1);
-fn program_type(fd: i32) -> Option<i32> {
-    Some(unsafe { bpftime_handler(fd, 3).cast::<Handler>().as_ref()?.ty })
+// Copy only the fields needed for dispatch. No handler borrow escapes the lookup.
+fn fields<T>(fd: i32, kind: i32, read: impl FnOnce(&Handler) -> T) -> Option<T> {
+    unsafe { bpftime_handler(fd, kind).as_ref() }.map(read)
 }
+#[forbid(unsafe_code)]
 pub(super) fn entry(fd: i32) -> Option<(i32, i32)> {
-    let link = unsafe { bpftime_handler(fd, 2).cast::<Handler>().as_ref()? };
-    let (prog, target) = (link.ty, link.id);
-    match program_type(prog)? {
-        RAW_TRACEPOINT_PROG if target == SYS_ENTER => Some((prog, target)),
-        TRACEPOINT_PROG => {
-            let event = unsafe { bpftime_handler(target, 4).cast::<Handler>().as_ref()? };
-            (event.ty == 2 && event.value == u64::from(utils::BPF_ENTRY)).then_some((prog, target))
-        }
-        _ => None,
-    }
+    let (prog, target) = fields(fd, 2, |h| (h.ty, h.id))?;
+    let matched = match fields(prog, 3, |h| h.ty)? {
+        RAW_TRACEPOINT_PROG => target == SYS_ENTER,
+        TRACEPOINT_PROG => fields(target, 4, |h| {
+            h.ty == 2 && h.value == u64::from(utils::BPF_ENTRY)
+        })?,
+        _ => false,
+    };
+    matched.then_some((prog, target))
 }
 pub(super) fn entries() -> impl Iterator<Item = (i32, i32)> {
     (3..=LAST_ENTRY.load(Acquire)).filter_map(entry)
@@ -336,20 +337,6 @@ pub(super) fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
         LAST_ENTRY.fetch_max(fd, Release);
     }
     fd
-}
-
-unsafe fn raw_trace(arg: Ptr) -> Option<i32> {
-    let name = arg.cast::<Name>().read();
-    if name.is_null() || CStr::from_ptr(name) != c"sys_enter" {
-        return None;
-    }
-    let prog = arg.add(8).cast::<i32>().read();
-    if program_type(prog) != Some(RAW_TRACEPOINT_PROG) {
-        return Some(-EINVAL);
-    }
-    let mut link = [prog, SYS_ENTER, 0];
-    let p = link.as_mut_ptr().cast();
-    Some(attach(|fd| bpftime_link_create(fd, p)))
 }
 
 fn regs() -> u64 {
@@ -372,7 +359,7 @@ unsafe fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw {
-            let event = bpftime_handler(target, 4).cast::<Handler>();
+            let event = bpftime_handler(target, 4);
             if event.is_null()
                 || !AtomicBool::from_ptr((&raw const (*event).enabled).cast_mut()).load(Acquire)
             {
@@ -470,7 +457,19 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         }
         INFO => info(&*arg.cast()),
         TEST_RUN => program::test(arg, out).unwrap_or_else(host),
-        RAW_TRACE => raw_trace(arg).unwrap_or_else(host),
+        RAW_TRACE => {
+            let name = storage[0] as Name;
+            if name.is_null() || CStr::from_ptr(name) != c"sys_enter" {
+                return host();
+            }
+            let [a, b, c, d, ..] = storage[1].to_ne_bytes();
+            let prog = i32::from_ne_bytes([a, b, c, d]);
+            if fields(prog, 3, |h| h.ty) != Some(RAW_TRACEPOINT_PROG) {
+                return -EINVAL;
+            }
+            let mut link = [prog, SYS_ENTER, 0];
+            attach(|fd| bpftime_link_create(fd, link.as_mut_ptr().cast()))
+        }
         #[cfg(all(
             feature = "bpftime_kernel_user_map",
             any(target_arch = "x86_64", target_arch = "aarch64")

@@ -179,7 +179,7 @@ fn handle_slots() {
                 if slot == fd {
                     is_map(slot) as i32
                 } else {
-                    bpftime_is_epoll_handler(slot)
+                    local_epoll::is_epoll(slot)
                 }
             };
             assert_eq!(live(), 1);

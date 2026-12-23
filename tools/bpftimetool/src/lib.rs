@@ -53,7 +53,7 @@ fn name(fd: i32) -> Result<String> {
     unsafe {
         let p = bpftime_handler_name(fd);
         ensure!(!p.is_null(), "null input");
-        Ok(std::str::from_utf8(CStr::from_ptr(p).to_bytes())?.to_owned())
+        Ok(CStr::from_ptr(p).to_str()?.to_owned())
     }
 }
 
@@ -67,7 +67,7 @@ fn publish(fd: i32, def: Option<&shm_json::Definition>) -> Result<()> {
         match d {
             Map(n, a) => bpftime_maps_create(fd, n.as_ptr(), *a),
             Program(n, t, b) => bpftime_progs_create(fd, b.as_ptr(), b.len() / 8, n.as_ptr(), *t),
-            Link(p, t) => bpftime_link_create(fd, [*p as u32, *t as u32, 0].as_mut_ptr().cast()),
+            Link(p, t) => bpftime_link_create(fd, [*p, *t, 0].as_mut_ptr().cast()),
             Event(ty, id, name, value, aux, enabled) => {
                 // decode already sign-extends sample_type and tracepoint_id.
                 let name = name.as_ref().map_or(null(), |s| s.as_ptr());
@@ -116,8 +116,7 @@ macro_rules! json_entry {
 json_entry! { bpftime_import_global_shm_from_json() |file| shm_json::read(Path::new(file)) }
 json_entry! { bpftime_export_global_shm_to_json() |file| shm_json::export(Path::new(file), |_| {}) }
 json_entry! { bpftime_import_shm_handler_from_json(fd) |json|
-    std::str::from_utf8(json.as_bytes()).map_err(Into::into)
-        .and_then(|s| shm_json::import(s, Some(fd)))
+    shm_json::load(fd, json)
 }
 
 #[cfg(feature = "cli")]
@@ -135,8 +134,7 @@ mod executable {
 
     pub fn log(minimum: i32, level: i32, msg: std::fmt::Arguments) {
         if level >= minimum {
-            let text = msg.to_string();
-            unsafe { log_emit(level, text.as_bytes()) }
+            bpftime_standalone::message(level, msg.to_string().as_bytes());
         }
     }
 
@@ -223,9 +221,10 @@ mod executable {
 
 #[cfg(feature = "verifier")]
 fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+    type Snapshot = std::ptr::NonNull<std::ffi::c_void>;
     extern "C" {
-        fn bpftime_snapshot_maps(rows: *const [u32; 5], n: usize) -> *mut std::ffi::c_void;
-        fn bpftime_finish_maps(p: *mut std::ffi::c_void, commit: bool) -> bool;
+        fn bpftime_snapshot_maps(rows: *const [u32; 5], n: usize) -> Option<Snapshot>;
+        fn bpftime_finish_maps(p: Snapshot, commit: bool) -> bool;
     }
     let mut rows = Vec::new();
     for (&fd, d) in plan {
@@ -239,10 +238,9 @@ fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Res
     let oom = || io::Error::from_raw_os_error(12);
     // finish consumes the snapshot on either outcome.
     unsafe {
-        let maps = bpftime_snapshot_maps(rows.as_ptr(), rows.len());
-        let maps = std::ptr::NonNull::new(maps).ok_or_else(oom)?;
+        let maps = bpftime_snapshot_maps(rows.as_ptr(), rows.len()).ok_or_else(oom)?;
         let result = publish();
-        if !bpftime_finish_maps(maps.as_ptr(), result.is_ok()) {
+        if !bpftime_finish_maps(maps, result.is_ok()) {
             return Err(oom().into());
         }
         result

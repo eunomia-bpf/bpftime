@@ -51,15 +51,20 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             let code = core::slice::from_raw_parts(p.filter, p.len as usize);
             assert_eq!((a, b), (1, 8));
             assert!(code.len() >= 4);
-            assert_eq!((code[0].code, code[0].k), (0x20, 4));
-            assert_eq!(
-                (code[1].code, code[1].k, code[1].yes),
-                (0x15, if X86 { 0xc000003e } else { 0xc00000b7 }, 1)
-            );
-            for rule in [code[2], code[code.len() - 1]] {
-                assert_eq!((rule.code, rule.k), (6, 0x7fff0000))
+            let fields = |i: &Insn| {
+                (
+                    u16::from_ne_bytes([i.code, i.regs]),
+                    i.off.to_ne_bytes(),
+                    i.imm as u32,
+                )
+            };
+            assert_eq!(fields(&code[0]), (0x20, [0, 0], 4));
+            let arch = if X86 { 0xc000003e } else { 0xc00000b7 };
+            assert_eq!(fields(&code[1]), (0x15, [1, 0], arch));
+            for rule in [&code[2], &code[code.len() - 1]] {
+                assert_eq!(fields(rule), (6, [0, 0], 0x7fff0000))
             }
-            assert!(code.iter().all(|i| i.k != 0x80000000));
+            assert!(code.iter().all(|i| i.imm != i32::MIN));
             42
         }
         (IOCTL, RECV) => {
