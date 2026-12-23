@@ -24,44 +24,11 @@
 
 #if defined(BPFTIME_CUSTOM_START)
 
-static long
-raw_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
-{
-	long ret;
-	register long r10 __asm__("r10") = a3;
-	register long r8 __asm__("r8") = a4;
-	register long r9 __asm__("r9") = a5;
-	__asm__ volatile("syscall"
-			 : "=a"(ret)
-			 : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10),
-			   "r"(r8), "r"(r9)
-			 : "rcx", "r11", "memory");
-	return ret;
-}
+#include "raw_syscall.h"
 
-static int
-raw_open(const char *path)
+static void raw_exit(int code)
 {
-	return (int)raw_syscall(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0,
-				0, 0);
-}
-
-static int
-raw_read(int fd, char *buf, int size)
-{
-	return (int)raw_syscall(SYS_read, fd, (long)buf, size, 0, 0, 0);
-}
-
-static void
-raw_write(const char *buf, int size)
-{
-	(void)raw_syscall(SYS_write, STDOUT_FILENO, (long)buf, size, 0, 0, 0);
-}
-
-static void
-raw_exit(int code)
-{
-	(void)raw_syscall(SYS_exit_group, code, 0, 0, 0, 0, 0);
+	kernel_call(SYS_exit_group, code, 0, 0, 0, 0, 0);
 }
 
 /* Freestanding entry: the dynamic loader still runs LD_PRELOAD constructors
@@ -70,10 +37,11 @@ void
 _start(void)
 {
 	char buf[4096];
-	int fd = raw_open("/proc/self/status");
+	long fd = kernel_call(SYS_openat, AT_FDCWD, (long)"/proc/self/status",
+			      O_RDONLY, 0, 0, 0);
 	if (fd < 0)
 		raw_exit(3);
-	int n = raw_read(fd, buf, (int)sizeof(buf) - 1);
+	long n = kernel_call(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
 	if (n <= 0)
 		raw_exit(4);
 	buf[n] = '\0';
@@ -91,8 +59,9 @@ _start(void)
 		int end = i;
 		while (end < n && buf[end] != '\n')
 			end++;
-		raw_write(buf + i, end - i);
-		raw_write("\n", 1);
+		buf[end] = '\n';
+		kernel_call(SYS_write, STDOUT_FILENO, (long)&buf[i], end - i + 1,
+			    0, 0, 0);
 		found = 1;
 	}
 	raw_exit(found ? 0 : 5);

@@ -1,4 +1,0 @@
-{
-    global: bpftime_compile_prog; bpftime_verify_program;
-    local: *;
-};

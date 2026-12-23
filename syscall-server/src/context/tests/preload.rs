@@ -3,10 +3,23 @@
 use super::*;
 use std::os::unix::process::CommandExt;
 
+// Linux x86_64 statvfs layout, including the unused fields and padding.
+#[repr(C)]
+#[derive(Default)]
+struct Statvfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    _rest: [u64; 9],
+}
+unsafe extern "C" {
+    safe fn geteuid() -> u32;
+    fn statvfs(path: Name, stat: &mut Statvfs) -> i32;
+}
+
 fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
-    unsafe extern "C" {
-        safe fn geteuid() -> u32;
-    }
     let lib = env::var("BPFTIME_TEST_LIB").unwrap();
     let path = std::path::Path::new(&lib).with_file_name(format!("bpftime-{name}-helper"));
     let shm = format!("preload-{}", getpid());
@@ -73,20 +86,6 @@ fn constructor() {
 
 #[test]
 fn seccomp_fastpath() {
-    // Linux x86_64 statvfs layout, including the unused fields and padding.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Statvfs {
-        f_bsize: u64,
-        f_frsize: u64,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        _rest: [u64; 9],
-    }
-    unsafe extern "C" {
-        fn statvfs(path: *const c_char, stat: *mut Statvfs) -> i32;
-    }
     let mut stat = Statvfs::default();
     if unsafe { statvfs(c"/dev/shm".as_ptr(), &mut stat) } == 0
         && stat.f_bavail * stat.f_frsize < 8 * 1024 * 1024

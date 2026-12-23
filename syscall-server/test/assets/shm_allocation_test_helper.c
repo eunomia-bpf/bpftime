@@ -13,15 +13,12 @@
 #include <sys/time.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/perf_event.h>
+#include "preload_test.h"
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 static int global_shm_exists(void)
 {
@@ -117,58 +114,53 @@ static int trigger_startup_wait(void)
 	}
 	return 105;
 }
+static int check_cached_fd(int fd, int uncached, int inherited)
+{
+	if (!fd_is_cached_synthetic_file(fd))
+		return uncached;
+	if ((fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0)
+		return inherited;
+	return 0;
+}
+
 static int trigger_synthetic_file_caching(void)
 {
-	int fd = open("/sys/bus/event_source/devices/uprobe/type",
-		      O_RDONLY | O_CLOEXEC, 0);
+	const char *type = "/sys/bus/event_source/devices/uprobe/type";
+	int flags = O_RDONLY | O_CLOEXEC;
+	char buf[64];
+	int fd = open(type, flags, 0);
 	if (fd < 0) {
 		perror("open");
 		return 11;
 	}
-	if (!fd_is_cached_synthetic_file(fd)) {
-		close(fd);
-		return 12;
-	}
-	if ((fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0) {
-		close(fd);
-		return 13;
-	}
-	char buf[64];
-	if (read(fd, buf, sizeof(buf)) < 0) {
+	int error = check_cached_fd(fd, 12, 13);
+	if (!error && read(fd, buf, sizeof(buf)) < 0) {
 		perror("read");
-		close(fd);
-		return 14;
+		error = 14;
 	}
 	close(fd);
+	if (error)
+		return error;
 	FILE *fp = fopen("/sys/bus/event_source/devices/uprobe/format/retprobe",
 			 "re");
 	if (fp == NULL) {
 		perror("fopen");
 		return 15;
 	}
-	fd = fileno(fp);
-	if (!fd_is_cached_synthetic_file(fd)) {
-		fclose(fp);
-		return 16;
-	}
-	if ((fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0) {
-		fclose(fp);
-		return 17;
-	}
-	if (fgets(buf, sizeof(buf), fp) == NULL && ferror(fp)) {
+	error = check_cached_fd(fileno(fp), 16, 17);
+	if (!error && !fgets(buf, sizeof(buf), fp) && ferror(fp)) {
 		perror("fgets");
-		fclose(fp);
-		return 18;
+		error = 18;
 	}
 	fclose(fp);
+	if (error)
+		return error;
 	// LFS callers such as libbpf use the 64-bit names.
-	fd = open64("/sys/bus/event_source/devices/uprobe/type",
-		    O_RDONLY | O_CLOEXEC);
+	fd = open64(type, flags);
 	if (fd < 0 || !fd_is_cached_synthetic_file(fd))
 		return 19;
 	close(fd);
-	fd = openat64(AT_FDCWD, "/sys/bus/event_source/devices/uprobe/type",
-		      O_RDONLY | O_CLOEXEC);
+	fd = openat64(AT_FDCWD, type, flags);
 	if (fd < 0 || !fd_is_cached_synthetic_file(fd))
 		return 20;
 	close(fd);
@@ -182,27 +174,20 @@ static int fd_is_eventfd(int fd)
 }
 static int check_perf_dummy_passthrough(void)
 {
-	struct perf_event_attr dummy;
-	memset(&dummy, 0, sizeof(dummy));
-	dummy.type = PERF_TYPE_SOFTWARE;
-	dummy.size = sizeof(dummy);
-	dummy.config = PERF_COUNT_SW_DUMMY;
-	dummy.ksymbol = 1;
-	int dummy_fd = syscall(__NR_perf_event_open, &dummy, -1, 0, -1, 0);
+	int dummy_fd = open_software_event((struct perf_event_attr){
+		.config = PERF_COUNT_SW_DUMMY,
+		.ksymbol = 1,
+	});
 	if (dummy_fd >= 0) {
-		if (fd_is_eventfd(dummy_fd)) {
-			close(dummy_fd);
-			return 21;
-		}
+		int emulated = fd_is_eventfd(dummy_fd);
 		close(dummy_fd);
+		if (emulated)
+			return 21;
 	}
-	struct perf_event_attr bpf_out;
-	memset(&bpf_out, 0, sizeof(bpf_out));
-	bpf_out.type = PERF_TYPE_SOFTWARE;
-	bpf_out.size = sizeof(bpf_out);
-	bpf_out.config = PERF_COUNT_SW_BPF_OUTPUT;
-	bpf_out.sample_type = PERF_SAMPLE_RAW;
-	int out_fd = syscall(__NR_perf_event_open, &bpf_out, -1, 0, -1, 0);
+	int out_fd = open_software_event((struct perf_event_attr){
+		.config = PERF_COUNT_SW_BPF_OUTPUT,
+		.sample_type = PERF_SAMPLE_RAW,
+	});
 	if (out_fd < 0)
 		return 22;
 	int ok = fd_is_eventfd(out_fd);
@@ -211,13 +196,10 @@ static int check_perf_dummy_passthrough(void)
 }
 static int trigger_perf_mmap(void)
 {
-	struct perf_event_attr attr;
-	memset(&attr, 0, sizeof(attr));
-	attr.type = PERF_TYPE_SOFTWARE;
-	attr.size = sizeof(attr);
-	attr.config = PERF_COUNT_SW_CPU_CLOCK;
-	attr.sample_type = PERF_SAMPLE_RAW;
-	int fd = syscall(__NR_perf_event_open, &attr, -1, 0, -1, 0);
+	int fd = open_software_event((struct perf_event_attr){
+		.config = PERF_COUNT_SW_CPU_CLOCK,
+		.sample_type = PERF_SAMPLE_RAW,
+	});
 	if (fd < 0) {
 		perror("perf_event_open");
 		return 2;
@@ -291,6 +273,13 @@ static int agent_ipc(const char *req, char *resp, size_t cap)
 	close(fd);
 	return connected;
 }
+static int agent_ok(const char *req)
+{
+	char response[32];
+	return agent_ipc(req, response, sizeof(response)) == 1 &&
+	       !strcmp(response, "ok\n");
+}
+
 static int check_agent_policy(void)
 {
 	if (getenv("BPFTIME_TEST_FRIDA")) {
@@ -348,26 +337,22 @@ static int check_agent_policy(void)
 			result = 10;
 		if (lock_fd >= 0)
 			close(lock_fd);
-		agent_ipc("refresh ", response, sizeof(response));
-		if (!result && strcmp(response, "ok\n") != 0)
+		if (!agent_ok("refresh ") && !result)
 			result = 11;
-		agent_ipc("detach", response, sizeof(response));
-		if (!result && strcmp(response, "ok\n") != 0)
+		if (!agent_ok("detach") && !result)
 			result = 7;
 	}
 	return result;
 }
 static int detach_wait(void)
 {
-	char response[32], byte;
-	if (agent_ipc("detach", response, sizeof(response)) != 1 ||
-	    strcmp(response, "ok\n") || write(1, "x", 1) != 1)
+	char byte;
+	if (!agent_ok("detach") || write(1, "x", 1) != 1)
 		return 1;
 	ssize_t n = read(0, &byte, 1);
 	if (n == 0)
 		return 0;
-	return n != 1 || agent_ipc("refresh ", response, sizeof(response)) != 1 ||
-	       strcmp(response, "ok\n");
+	return n != 1 || !agent_ok("refresh ");
 }
 static int fork_wait(void)
 {
@@ -390,15 +375,9 @@ static int fork_wait(void)
 		_exit(3);
 	_exit(read(0, &byte, 1) != 1 || write(1, &byte, 1) != 1);
 }
-struct subcmd {
-	const char *name;
-	int (*run)(void);
-};
 int main(int argc, char **argv)
 {
-	if (argc != 2)
-		return 64;
-	static const struct subcmd commands[] = {
+	static const struct test_case cases[] = {
 		{ "agent-policy", check_agent_policy },
 		{ "detach-wait", detach_wait },
 		{ "fork-wait", fork_wait },
@@ -411,8 +390,5 @@ int main(int argc, char **argv)
 		{ "check-sigusr1", check_sigusr1_default },
 		{ "agent-dlopen", check_agent_dlopen },
 	};
-	for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i)
-		if (strcmp(argv[1], commands[i].name) == 0)
-			return commands[i].run();
-	return 64;
+	return run_case(argc, argv, cases, ARRAY_SIZE(cases));
 }

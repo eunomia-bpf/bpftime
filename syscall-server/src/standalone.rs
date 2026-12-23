@@ -123,12 +123,13 @@ unsafe extern "C" {
     safe fn atexit(f: extern "C" fn()) -> i32;
 }
 
+// SAFETY: a non-null argument must remain a valid C string for the borrow.
+unsafe fn optional_cstr<'a>(p: Name) -> Option<&'a CStr> {
+    (!p.is_null()).then(|| CStr::from_ptr(p))
+}
 fn with_env<T>(key: &CStr, read: impl FnOnce(Option<&CStr>) -> T) -> T {
     // Borrow the environment string only for this callback, before any updates.
-    let value = unsafe {
-        let p = getenv(key.as_ptr());
-        (!p.is_null()).then(|| CStr::from_ptr(p))
-    };
+    let value = unsafe { optional_cstr(getenv(key.as_ptr())) };
     read(value)
 }
 fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {

@@ -40,11 +40,13 @@ fn instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
     (id & 1 != 0 && high(id) == bpftime_generation() as u32).then_some((slot, id))
 }
 
+// A runtime handler takes precedence over an epoll instance on fd reuse.
+fn epoll_instance(fd: i32) -> Option<(&'static AtomicU64, u64)> {
+    instance(fd).filter(|_| bpftime_handler(fd, 0).is_null())
+}
 pub fn owner(fd: i32) -> Option<u64> {
-    let (_, id) = instance(fd)?;
-    bpftime_handler(fd, 0)
-        .is_null()
-        .then_some(pair(fd, id as u32))
+    let (_, id) = epoll_instance(fd)?;
+    Some(pair(fd, id as u32))
 }
 pub extern "C" fn is_epoll(fd: i32) -> i32 {
     owner(fd).is_some().into()
@@ -74,8 +76,7 @@ pub fn create(fd: i32) -> i32 {
 
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub fn close(fd: i32) -> bool {
-    instance(fd)
-        .is_some_and(|(slot, id)| bpftime_handler(fd, 0).is_null() && replace(slot, id, id & !1))
+    epoll_instance(fd).is_some_and(|(slot, id)| replace(slot, id, id & !1))
 }
 
 fn next(old: u64) -> u32 {

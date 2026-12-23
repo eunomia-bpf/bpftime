@@ -3,6 +3,7 @@ use super::*;
 use bpftime_vm::Insn;
 
 #[repr(C)]
+#[derive(Default)]
 struct Load {
     ty: i32,
     count: u32,

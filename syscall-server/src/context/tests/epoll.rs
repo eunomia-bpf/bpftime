@@ -6,7 +6,6 @@ unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
     fn sigpending(mask: &mut Mask) -> i32;
-    fn raise(sig: i32) -> i32;
 }
 fn source(rb: bool) -> i32 {
     if rb {

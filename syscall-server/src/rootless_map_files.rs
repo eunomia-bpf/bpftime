@@ -66,20 +66,30 @@ pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
         io(Io::Open(name, flags.into(), mode.into())) as i32
     })
 }
-pub(super) fn fopen_map_files(link: maps::Link, flags: Option<&CStr>) -> Ptr {
-    let Some(flags) = flags else {
+#[forbid(unsafe_code)]
+pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
+    let mut create = 0;
+    let mut flags = 0;
+    for byte in mode.to_bytes() {
+        match byte {
+            b'w' => create = 0o1100,                // O_CREAT | O_TRUNC
+            b'a' if create == 0 => create = 0o2100, // O_CREAT | O_APPEND
+            b'+' => flags |= 2,                     // O_RDWR
+            b'e' => flags |= CLOEXEC,
+            _ => {}
+        }
+    }
+    if create != 0 && flags & 2 == 0 {
+        flags |= 1; // O_WRONLY
+    }
+    (mode, create | flags)
+}
+
+pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> Ptr {
+    let Some((flags, oflag)) = mode else {
         posix(-EINVAL);
         return null_mut();
     };
-    let mode = flags.to_bytes();
-    let has = |c| mode.contains(&c);
-    let create = match (has(b'w'), has(b'a')) {
-        (true, _) => 0o1100, // O_CREAT | O_TRUNC
-        (_, true) => 0o2100, // O_CREAT | O_APPEND
-        _ => 0,
-    };
-    let access = if has(b'+') { 2 } else { i32::from(create != 0) };
-    let oflag = create | access | if has(b'e') { CLOEXEC } else { 0 };
     let fd = posix(open_backing(link, oflag, 0o666));
     if fd < 0 {
         return null_mut();
