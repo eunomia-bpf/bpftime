@@ -187,8 +187,8 @@ fn lifecycle_contexts_and_errno() {
     let t = trace(&record);
     let ids = [1, 2, 3].map(|event| attach(&t, 2, Probe { event, ..DEFAULT }));
     assert_eq!(t.dispatch(&call(CLONE), || 123), 123);
-    bpftime_trace_process(&t, true);
-    bpftime_trace_process(&t, false);
+    t.lifecycle(EXEC_EVENT);
+    t.lifecycle(EXIT_EVENT);
     for nr in [EXIT, EXIT_GROUP] {
         errno.set(16);
         t.dispatch(&call(nr), || 0);
@@ -251,19 +251,8 @@ fn overrides_and_failed_exit_preserve_errno() {
 fn reentry_detach_and_trampoline_teardown() {
     use core::sync::atomic::AtomicI64;
     static CALLS: AtomicI64 = AtomicI64::new(0);
-    extern "C" fn original(
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-        _: i64,
-    ) -> i64 {
-        CALLS.fetch_add(1, Relaxed) + 1
+    syscall_entry! {
+        original(_call) { CALLS.fetch_add(1, Relaxed) + 1 }
     }
     let dispatch = || _bpftime__syscall_dispatcher(11, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     let nested = RefCell::new(Vec::new());
@@ -273,7 +262,7 @@ fn reentry_detach_and_trampoline_teardown() {
         nested.borrow_mut().push(n);
         if n == 3 {
             let key = id.get();
-            thread::spawn(move || unsafe { detach(&*CURRENT.load(Acquire), key) })
+            thread::spawn(move || with_current(|t| detach(t, key)).unwrap())
                 .join()
                 .unwrap();
         }

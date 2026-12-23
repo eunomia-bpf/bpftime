@@ -23,9 +23,9 @@ pub use headers::{headers, lines, number};
 
 #[cfg(target_os = "linux")]
 pub fn read_maps<const N: usize>(visit: impl FnMut(&mut [u8]) -> bool) {
-    linux::with_file(c"/proc/self/maps", 0, |fd| {
-        lines::<N>(|buf| linux::read(fd, buf), visit);
-    });
+    if let Some(fd) = linux::OwnedFd::open(c"/proc/self/maps", 0) {
+        lines::<N>(|buf| fd.read(buf), visit);
+    }
 }
 
 #[cfg(target_os = "linux")]

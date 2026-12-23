@@ -2,15 +2,14 @@
 use super::{getenv, log, Addr, Str};
 use crate::trampoline::{write_page, COUNT};
 use crate::x86_decode::{next_patch, SLOT};
+use bpftime_attach_common::linux::MappedRegion;
 use core::{ffi::CStr, ops::Range, slice};
 
 const PAGE: usize = 4096;
 const LOW_SIZE: usize = (COUNT * SLOT + 12).next_multiple_of(PAGE);
 
 extern "C" {
-    fn mmap(p: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, off: isize) -> *mut u8;
     fn mprotect(p: *mut u8, length: usize, prot: i32) -> i32;
-    fn munmap(p: *mut u8, length: usize) -> i32;
     fn realpath(path: Str, buf: *mut u8) -> Str;
     fn syscall_hooker_asm();
     fn syscall_addr();
@@ -52,15 +51,13 @@ pub(super) unsafe extern "C" fn setup_syscall_tracer() -> bool {
         } else {
             (LOW_SIZE, 3, 0x100022)
         };
-        let p = mmap(addr as *mut u8, len, prot, flags, -1, 0);
-        if p as isize == -1 {
+        // Older kernels may ignore MAP_FIXED_NOREPLACE.
+        let Some(map) =
+            MappedRegion::map(addr, len, prot, flags, -1).filter(|m| m.as_ptr() as usize == addr)
+        else {
             continue;
-        }
-        if p as usize != addr {
-            // Older kernels may ignore MAP_FIXED_NOREPLACE.
-            munmap(p, len);
-            continue;
-        }
+        };
+        let p = map.as_ptr();
         let (perm, message): (_, &[u8]) = if addr == 0 {
             write_page(p, &jump);
             (4, b"Page zero setted up..")
@@ -72,11 +69,10 @@ pub(super) unsafe extern "C" fn setup_syscall_tracer() -> bool {
             (5, b"Using rootless low syscall trampoline")
         };
         if mprotect(p, len, perm) != 0 {
-            munmap(p, len);
             return false;
         }
         log(2, message);
-        break addr;
+        break map.leak(); // Rewritten calls need the trampoline for process lifetime.
     };
     let mut buf = [0; 4096];
     let excluded = if !path.is_null() && realpath(path, buf.as_mut_ptr()).is_null() {

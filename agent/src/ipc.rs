@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use linux::{OwnedFd, EBUSY, O_CLOEXEC};
 
+const EINTR: isize = -4;
 const MAX: usize = 16384;
 const REFRESH_PREFIX: &[u8] = b"refresh ";
 static LISTENER: AtomicI32 = AtomicI32::new(-1);
@@ -13,17 +15,9 @@ extern "C" {
     fn geteuid() -> u32;
     fn strnlen(p: Args, limit: usize) -> usize;
 }
-fn close(fd: i32) {
-    if fd >= 0 {
-        unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
-    }
-}
-unsafe fn socket(server: bool) -> i32 {
-    let flags = 1 | linux::O_CLOEXEC | if server { 0 } else { 0x800 };
-    let fd = linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32;
-    if fd < 0 {
-        return -1;
-    }
+unsafe fn socket(server: bool) -> Option<OwnedFd> {
+    let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
+    let fd = OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32)?;
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
     addr[..2].copy_from_slice(&1u16.to_ne_bytes());
@@ -31,20 +25,17 @@ unsafe fn socket(server: bool) -> i32 {
     let name = ["bpftime-agent-", getpid().format_into(&mut digits), ""];
     let len = 3 + message(&mut addr[3..], name).len();
     let rc = if server {
-        linux!(49, 200, fd, addr.as_ptr(), len, 0, 0, 0)
+        linux!(49, 200, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0)
     } else {
-        linux!(42, 203, fd, addr.as_ptr(), len, 0, 0, 0)
+        linux!(42, 203, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0)
     };
-    if rc == 0 && (!server || linux!(50, 201, fd, 8, 0, 0, 0, 0) == 0) {
-        return fd;
-    }
-    close(fd);
-    -1
+    (rc == 0 && (!server || linux!(50, 201, fd.as_raw(), 8, 0, 0, 0, 0) == 0)).then_some(fd)
 }
-fn send(fd: i32, mut data: &[u8]) -> bool {
+fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
+    let fd = fd.as_raw();
     while !data.is_empty() {
         match unsafe { linux!(44, 206, fd, data.as_ptr(), data.len(), 0x4000, 0, 0) } {
-            -4 => continue, // EINTR, MSG_NOSIGNAL
+            EINTR => continue, // MSG_NOSIGNAL
             n if n > 0 => data = &data[n as usize..],
             _ => return false,
         }
@@ -55,13 +46,11 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
     if !data.is_null() && strnlen(data, MAX) > MAX - REFRESH_PREFIX.len() {
         return false;
     }
-    let fd @ 0.. = socket(false) else {
-        return false;
-    };
-    let ok = send(fd, REFRESH_PREFIX) && send(fd, bytes(data));
-    linux!(48, 210, fd, 1, 0, 0, 0, 0);
-    close(fd);
-    ok
+    socket(false).is_some_and(|fd| {
+        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, bytes(data));
+        linux!(48, 210, fd.as_raw(), 1, 0, 0, 0, 0);
+        ok
+    })
 }
 
 fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
@@ -93,65 +82,68 @@ fn reply<'a>(request: &CStr, buf: &'a mut [u8; 64]) -> &'a [u8] {
     if rc == 0 {
         return b"ok\n";
     }
-    let err = if rc == BUSY { -16 } else { rc };
+    let err = if rc == BUSY { -EBUSY } else { rc };
     message(buf, [prefix, err.format_into(&mut NumBuffer::new()), "\n"])
 }
-fn recv(fd: i32, buf: &mut [u8], flags: i32) -> isize {
-    unsafe { linux!(45, 207, fd, buf.as_mut_ptr(), buf.len(), flags, 0, 0) }
-}
-fn serve(fd: i32) {
+fn serve(client: OwnedFd) {
+    let fd = client.as_raw();
+    let recv = |buf: &mut [u8], flags| unsafe {
+        linux!(45, 207, fd, buf.as_mut_ptr(), buf.len(), flags, 0, 0)
+    };
     let mut cred = [0u32; 3];
     let timeout = [1i64, 0];
     let mut len = core::mem::size_of_val(&cred) as u32;
     // SO_PEERCRED permits only root or the same effective uid.
-    if unsafe { linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) } != 0
-        || cred[1] != 0 && cred[1] != unsafe { geteuid() }
-        || [21, 20]
-            .iter()
-            .any(|&opt| unsafe { linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) } != 0)
-    {
+    let allowed = unsafe {
+        linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) == 0
+            && (cred[1] == 0 || cred[1] == geteuid())
+            && [21, 20]
+                .into_iter()
+                .all(|opt| linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) == 0)
+    };
+    if !allowed {
         return;
     }
     let mut req = [0u8; MAX + 1];
     let mut n = 0;
     while n <= MAX {
-        match recv(fd, &mut req[n..], 0) {
-            -4 => continue,
+        match recv(&mut req[n..], 0) {
+            EINTR => continue,
             0 => {
                 while n > 0 && matches!(req[n - 1], 0 | 10 | 13) {
                     n -= 1;
                 }
                 req[n] = 0;
                 let request = CStr::from_bytes_with_nul(&req[..=n]).unwrap_or(c"");
-                send(fd, reply(request, &mut [0; 64]));
+                send(&client, reply(request, &mut [0; 64]));
                 return;
             }
             k if k > 0 => n += k as usize,
             _ => return,
         }
     }
-    send(fd, b"err too_large\n");
+    send(&client, b"err too_large\n");
     unsafe { linux!(48, 210, fd, 1, 0, 0, 0, 0) };
     for _ in 0..16 {
-        if recv(fd, &mut req, 0x40) <= 0 {
+        if recv(&mut req, 0x40) <= 0 {
             break;
         }
     }
 }
 unsafe extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(SeqCst) {
-        let fd = linux!(288, 242, sock, 0, 0, linux::O_CLOEXEC, 0, 0) as i32;
-        if fd >= 0 {
-            serve(fd);
-            close(fd);
-        } else if fd != -4 && LISTENER.load(SeqCst) >= 0 {
+        let fd = linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0);
+        if let Some(client) = OwnedFd::from_raw(fd as i32) {
+            serve(client);
+        } else if fd != EINTR && LISTENER.load(SeqCst) >= 0 {
             usleep(10000);
         }
     }
     null_mut()
 }
 pub(super) fn stop_agent_ipc() {
-    close(LISTENER.swap(-1, SeqCst));
+    // Only the thread that takes the listener back owns it.
+    drop(unsafe { OwnedFd::from_raw(LISTENER.swap(-1, SeqCst)) });
 }
 pub(super) unsafe fn start_agent_ipc() -> bool {
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -160,8 +152,8 @@ pub(super) unsafe fn start_agent_ipc() -> bool {
     {
         return false;
     }
-    let fd @ 0.. = socket(true) else { return false };
-    LISTENER.store(fd, SeqCst);
+    let Some(fd) = socket(true) else { return false };
+    LISTENER.store(fd.into_raw(), SeqCst);
     let mut tid = 0;
     if pthread_create(&mut tid, null_mut(), worker, null_mut()) != 0 {
         stop_agent_ipc();

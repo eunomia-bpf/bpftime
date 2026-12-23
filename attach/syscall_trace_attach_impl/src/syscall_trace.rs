@@ -3,6 +3,7 @@
 
 use super::syscall_ffi::{self as ffi, Trace};
 use super::syscall_table::*;
+use bpftime_attach_common::linux::{EINVAL, ENOENT, ENOSPC, EOPNOTSUPP};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 const SYSCALLS: usize = 512;
@@ -64,18 +65,18 @@ impl Slots {
 
     pub fn attach(&self, kind: i32, data: Option<&Probe>, store: impl FnOnce(usize)) -> i32 {
         if !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE) {
-            return -95;
+            return -EOPNOTSUPP;
         }
-        let Some(p) = data else { return -22 };
+        let Some(p) = data else { return -EINVAL };
         let nr = p.nr;
         let key = match p.event {
-            1.. if kind != TRACEPOINT => return -95,
+            1.. if kind != TRACEPOINT => return -EOPNOTSUPP,
             0 if (-1..SYSCALLS as i32).contains(&nr) => {
                 let base = if nr == -1 { GLOBAL } else { nr as usize * 2 };
                 base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !p.enter))
             }
             1..=3 => GLOBAL + 1 + p.event as usize,
-            _ => return -22,
+            _ => return -EINVAL,
         };
         let abi = if kind == TRACEPOINT { TRACE } else { p.abi };
         for (i, slot) in self.entries.iter().enumerate() {
@@ -96,12 +97,12 @@ impl Slots {
             slot.store(word, Release);
             return id as i32;
         }
-        -28
+        -ENOSPC
     }
 
     pub fn detach(&self, id: i32, clear: impl FnOnce(usize)) -> i32 {
         if id <= 0 {
-            return -2;
+            return -ENOENT;
         }
         let i = (id as usize - 1) % CAPACITY;
         let slot = &self.entries[i];
@@ -111,7 +112,7 @@ impl Slots {
                 .compare_exchange(word, RESERVED, SeqCst, Relaxed)
                 .is_err()
         {
-            return -2;
+            return -ENOENT;
         }
         self.update_counts(word, u32::MAX);
         // Never destroy a callback on a dispatching thread. If pinned,
@@ -158,28 +159,25 @@ impl Trace {
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if self.slots.count(key) != 0 && ffi::begin() {
+        if let Some(_guard) = self.begin(self.slots.count(key) != 0) {
             self.process(key, 0);
-            ffi::leave();
         }
     }
 
-    fn phase(&self, key: usize, call: &[i64; 10], ret: Option<i64>) -> Option<i64> {
-        self.with_override(|| {
-            for event in [key, GLOBAL + (key & 1)] {
-                self.slots.visit(event, |i, abi| {
-                    if abi != TRACE {
-                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        self.kprobe(i, abi, call, ret);
-                    } else if let Some(value) = ret {
-                        self.run(i, &mut [0, call[0], value]);
-                    } else {
-                        let [nr, a, b, c, d, e, f, ..] = *call;
-                        self.run(i, &mut [0, nr, a, b, c, d, e, f]);
-                    }
-                });
-            }
-        })
+    fn phase(&self, key: usize, call: &[i64; 10], ret: Option<i64>) {
+        for event in [key, GLOBAL + (key & 1)] {
+            self.slots.visit(event, |i, abi| {
+                if abi != TRACE {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    self.kprobe(i, abi, call, ret);
+                } else if let Some(value) = ret {
+                    self.run(i, &mut [0, call[0], value]);
+                } else {
+                    let [nr, a, b, c, d, e, f, ..] = *call;
+                    self.run(i, &mut [0, nr, a, b, c, d, e, f]);
+                }
+            });
+        }
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -232,30 +230,28 @@ impl Trace {
         let [enter, exit] = [0, 1].map(|i| active(key + i) || active(GLOBAL + i));
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
-        if !(enter || exit || fork || exiting && active(EXIT_EVENT)) || !ffi::begin() {
+        let Some(guard) = self.begin(enter || exit || fork || exiting && active(EXIT_EVENT)) else {
             return original();
-        }
+        };
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
-        let result = ffi::preserve_errno(|| {
+        ffi::preserve_errno(|| {
             if exiting {
                 if active(EXIT_EVENT) {
                     self.process(EXIT_EVENT, 0);
                 }
                 return original();
             }
-            if let Some(value) = enter.then(|| self.phase(key, call, None)).flatten() {
+            let phase = |key, ret| guard.with_override(|| self.phase(key, call, ret));
+            if let Some(value) = enter.then(|| phase(key, None)).flatten() {
                 return value;
             }
             let ret = original();
             if fork && ret > 0 {
                 self.process(FORK_EVENT, ret as i32);
             }
-            if exit {
-                return self.phase(key + 1, call, Some(ret)).unwrap_or(ret);
-            }
-            ret
-        });
-        ffi::leave();
-        result
+            exit.then(|| phase(key + 1, Some(ret)))
+                .flatten()
+                .unwrap_or(ret)
+        })
     }
 }

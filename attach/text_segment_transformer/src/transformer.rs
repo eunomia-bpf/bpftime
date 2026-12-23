@@ -12,7 +12,6 @@ use x86::setup_syscall_tracer;
 
 type Main = unsafe extern "C" fn(i32, *mut Str, *mut Str) -> i32;
 type Start = unsafe extern "C" fn(Main, i32, *mut Str, Addr, Addr, Addr, Addr) -> i32;
-type Hook = unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
 
 extern "C" {
     fn getenv(name: Str) -> Str;
@@ -62,24 +61,11 @@ extern "C" fn setup_syscall_tracer() -> bool {
     false
 }
 
-#[no_mangle]
-unsafe extern "C" fn syscall_hooker_cxx(
-    nr: i64,
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    e: i64,
-    f: i64,
-    ip: i64,
-    sp: i64,
-    bp: i64,
-) -> i64 {
-    let hook = get_call_hook();
-    if hook.is_null() {
-        return -38; // ENOSYS on architectures without a trampoline
+bpftime_attach_common::syscall_entry! {
+    #[no_mangle]
+    syscall_hooker_cxx(call) {
+        unsafe { bpftime_attach_common::linux::invoke(get_call_hook().cast(), &call) }
     }
-    transmute::<Addr, Hook>(hook)(nr, a, b, c, d, e, f, ip, sp, bp)
 }
 
 #[no_mangle]
@@ -118,13 +104,11 @@ fn log(level: i32, message: &[u8]) {
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
     *resident = 1;
-    let mut path = getenv(c"AGENT_SO".as_ptr());
-    if path.is_null() {
-        if data.is_null() || *data == 0 {
-            return log(4, b"Missing AGENT_SO");
-        }
-        path = data;
-    }
+    let path = match getenv(c"AGENT_SO".as_ptr()) {
+        p if !p.is_null() => p,
+        _ if !data.is_null() && *data != 0 => data,
+        _ => return log(4, b"Missing AGENT_SO"),
+    };
     // Preload must share libc with the host to preserve its pthread key slots.
     let injected = MAIN.load(Acquire).is_null();
     let handle = if injected && getenv(c"BPFTIME_AGENT_USE_DLOPEN".as_ptr()).is_null() {

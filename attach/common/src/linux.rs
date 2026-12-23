@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: MIT
 use super::{elf, Id, Path};
-pub use crate::sys::raw;
+pub use crate::sys::{
+    invoke, raw, Hook, MappedRegion, OwnedFd, EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC,
+    ENOSYS, EOPNOTSUPP,
+};
 use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
 
-pub fn with_file<T>(path: &CStr, flags: i32, visit: impl FnOnce(i32) -> T) -> Option<T> {
-    let flags = flags | O_CLOEXEC;
-    let fd = unsafe { linux!(257, 56, -100isize, path.as_ptr(), flags, 0, 0, 0) } as i32;
-    if fd < 0 {
-        return None;
+impl OwnedFd {
+    pub fn open(path: &CStr, flags: i32) -> Option<Self> {
+        let flags = flags | O_CLOEXEC;
+        let p = path.as_ptr();
+        unsafe { Self::from_raw(linux!(257, 56, -100isize, p, flags, 0, 0, 0) as i32) }
     }
-    let result = visit(fd);
-    unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
-    Some(result)
+    pub fn read(&self, buf: &mut [u8]) -> usize {
+        read(self.as_raw(), buf)
+    }
+}
+
+pub fn with_file<T>(path: &CStr, flags: i32, visit: impl FnOnce(i32) -> T) -> Option<T> {
+    OwnedFd::open(path, flags).map(|fd| visit(fd.as_raw()))
 }
 
 pub fn read(fd: i32, buf: &mut [u8]) -> usize {
@@ -23,23 +30,14 @@ pub fn read(fd: i32, buf: &mut [u8]) -> usize {
 // Retry an unusually long module name outside the loader lock. Most
 // batches fit on the stack and need no mapping.
 #[derive(Default)]
-pub struct LongPath(*mut Path);
+pub struct LongPath(Option<MappedRegion>);
 impl LongPath {
     pub fn get(&mut self) -> Option<&mut Path> {
+        if self.0.is_none() {
+            self.0 = MappedRegion::writable(size_of::<Path>()).ok();
+        }
         // Private anonymous storage, borrowed only until the next mutable access.
-        unsafe {
-            if self.0.is_null() {
-                self.0 = linux!(9, 222, 0, 4096, 3, 0x22, -1isize, 0).max(0) as *mut Path;
-            }
-            self.0.as_mut()
-        }
-    }
-}
-impl Drop for LongPath {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { linux!(11, 215, self.0, 4096, 0, 0, 0, 0) };
-        }
+        unsafe { self.0.as_ref()?.as_ptr().cast::<Path>().as_mut() }
     }
 }
 
@@ -59,16 +57,16 @@ pub fn id(path: &CStr) -> Option<Id> {
 }
 
 pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
+    // The private view outlives the file but not its mapping.
     unsafe {
-        let (p, n) = with_file(path, 0, |fd| {
-            let n = stat(fd, c"")?[6] as isize;
-            let p = (n >= 64).then(|| linux!(9, 222, 0, n, 1, 2, fd, 0).max(0) as *mut u8)?;
-            (!p.is_null()).then_some((p, n as usize))
-        })??;
-        let bytes = core::slice::from_raw_parts(p, n);
+        let fd = OwnedFd::open(path, 0)?;
+        let len = stat(fd.as_raw(), c"")?[6] as usize;
+        (64..=isize::MAX as usize).contains(&len).then_some(())?;
+        let map = MappedRegion::map(0, len, 1, 2, fd.as_raw())?;
+        drop(fd);
+        let ptr = core::ptr::NonNull::new(map.as_ptr())?;
+        let bytes = core::slice::from_raw_parts(ptr.as_ptr(), len);
         let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
-        let pc = elf::symbol(bytes, name.to_bytes_with_nul()).and_then(|v| bias.checked_add(v));
-        linux!(11, 215, p, n, 0, 0, 0, 0);
-        pc
+        bias.checked_add(elf::symbol(bytes, name.to_bytes_with_nul())?)
     }
 }

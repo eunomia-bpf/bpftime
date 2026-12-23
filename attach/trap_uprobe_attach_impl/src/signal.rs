@@ -18,7 +18,7 @@ fn disposition() -> Result<SigAction, i32> {
 
 pub(super) fn install(writer: &mut Writer) -> Result<(), i32> {
     if TRAMPOLINE.load(Relaxed) == 0 {
-        TRAMPOLINE.store(patch::slot(None)?, Release);
+        TRAMPOLINE.store(patch::slot(patch::page_size()?, None)?.leak(), Release);
     }
     let old = disposition()?;
     let handler = on_trap as *const () as usize;
@@ -223,11 +223,10 @@ unsafe fn run(site: &Site, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> 
 
 #[forbid(unsafe_code)]
 fn resume(code: &Code, r: &mut arch::Gprs) {
-    if code.slot != 0 {
-        arch::set_pc(r, code.slot)
-    }
-    #[cfg(target_arch = "riscv64")]
-    if code.insn.emulate {
+    if let Some(slot) = &code.slot {
+        arch::set_pc(r, slot.as_ptr() as usize);
+    } else {
+        #[cfg(target_arch = "riscv64")]
         arch::emulate(r, code.insn, code.addr)
     }
 }
@@ -253,7 +252,10 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         }
     } else if let Some(site) = sites().find(|site| {
         let c = &site.code;
-        pc == c.addr || (c.slot != 0 && pc == c.slot + c.insn.len)
+        pc == c.addr
+            || c.slot
+                .as_ref()
+                .is_some_and(|m| pc == m.as_ptr() as usize + c.insn.len)
     }) {
         let code = &site.code;
         if code.addr != pc {

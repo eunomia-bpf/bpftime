@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Linux LP64 interfaces used by the trap backend.
-use super::{null_mut, Ptr};
-
-pub const ENOENT: i32 = 2;
-pub const EIO: i32 = 5;
-pub const ENOMEM: i32 = 12;
-pub const EBUSY: i32 = 16;
-pub const EEXIST: i32 = 17;
-pub const EINVAL: i32 = 22;
-pub const EOPNOTSUPP: i32 = 95;
+use super::Ptr;
+pub use bpftime_attach_common::linux::{EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, EOPNOTSUPP};
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
-pub const MAP_PRIVATE: i32 = 2;
-pub const MAP_ANONYMOUS: i32 = 0x20;
-pub const MAP_FAILED: Ptr = usize::MAX as _;
 pub const SIGTRAP: i32 = 5;
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
@@ -51,25 +41,11 @@ pub struct UContext {
     pub regs: super::arch::Gprs,
 }
 
-pub fn map(len: usize, prot: i32) -> Ptr {
-    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    unsafe { mmap(null_mut(), len, prot, flags, -1, 0) }
-}
-
-pub fn writable(size: usize) -> Result<Ptr, i32> {
-    let p = map(size, PROT_READ | PROT_WRITE);
-    (p != MAP_FAILED && !p.is_null())
-        .then_some(p)
-        .ok_or(-ENOMEM)
-}
-
 unsafe extern "C" {
     #[link_name = "sched_yield"]
     pub safe fn yield_now() -> i32;
     pub fn sigaction(sig: i32, action: *const SigAction, old: *mut SigAction) -> i32;
     pub fn raise(sig: i32) -> i32;
     pub safe fn getpagesize() -> i32;
-    pub fn mmap(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Ptr;
-    pub fn munmap(addr: Ptr, len: usize) -> i32;
     pub fn mprotect(addr: Ptr, len: usize, prot: i32) -> i32;
 }
