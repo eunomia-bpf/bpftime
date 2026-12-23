@@ -5,19 +5,21 @@ use super::syscall_table::{Probe, DEFAULT};
 use super::syscall_trace::{Slots, CAPACITY, EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Str};
 use bpftime_attach_base::{enter, release};
-use bpftime_attach_common::linux;
+pub use bpftime_attach_common::linux::Hook;
+use bpftime_attach_common::linux::{self, OwnedFd};
+use bpftime_attach_common::syscall_entry;
 use bpftime_runtime::{bpftime_backend, bpftime_callback_state, Ops, Override, Run};
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, mem::MaybeUninit, ptr::null_mut};
 
-pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
-
-pub fn begin() -> bool {
-    unsafe { enter().is_some() }
-}
-pub fn leave() {
-    if let Some(state) = unsafe { bpftime_callback_state().as_mut() } {
-        state.depth = 0;
+// CLONE_VM | CLONE_SETTLS can return in a child with its own TLS.
+// Look up the current thread's state separately for each phase and on drop.
+pub(super) struct Dispatch;
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        if let Some(state) = unsafe { bpftime_callback_state().as_mut() } {
+            state.depth = 0;
+        }
     }
 }
 
@@ -47,7 +49,7 @@ pub unsafe fn bpftime_trace_start() {
     let trace = (&raw mut INSTANCE).cast::<Trace>();
     (*trace).orig.store(ORIGINAL.load(SeqCst), SeqCst);
     bpftime_trace_set_global(trace);
-    bpftime_trace_process(&*trace, true);
+    (*trace).lifecycle(EXEC_EVENT);
 }
 
 // A preload has one context. Its link pointers live until successful detach.
@@ -114,8 +116,7 @@ const O_DIRECTORY: i32 = 0x4000;
 const O_DIRECTORY: i32 = 0x10000;
 
 pub fn tracefs_available() -> bool {
-    let path = c"/sys/kernel/tracing/events/syscalls";
-    linux::with_file(path, O_DIRECTORY, |_| ()).is_some()
+    OwnedFd::open(c"/sys/kernel/tracing/events/syscalls", O_DIRECTORY).is_some()
 }
 
 #[forbid(unsafe_code)]
@@ -128,35 +129,31 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
         return Some(1024 + (hash % 100_000_000) as i32);
     }
     let mut buf = [0; 16];
-    let n = linux::with_file(path, 0, |fd| linux::read(fd, &mut buf))?;
+    let n = OwnedFd::open(path, 0)?.read(&mut buf);
     let text = core::str::from_utf8(buf.get(..n)?).ok()?;
-    let id = text.trim_ascii().parse().ok()?;
-    (id >= 0).then_some(id)
+    text.trim_ascii().parse().ok().filter(|&id| id >= 0)
 }
 
 pub use bpftime_attach_common::sys::tid;
 
 pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
-    let slot = unsafe { &*__errno_location() };
-    let saved = slot.get();
+    let saved = unsafe { (*__errno_location()).get() };
     let ret = run();
-    slot.set(saved);
+    unsafe { (*__errno_location()).set(saved) };
     ret
 }
 
-impl Trace {
+impl Dispatch {
     pub fn with_override(&self, run: impl FnOnce()) -> Option<i64> {
         unsafe extern "C" fn set(out: Addr, _: u64, value: u64) {
             out.cast::<Option<i64>>().write(Some(value as i64));
         }
         let mut value = None;
-        let slot = unsafe {
-            let state = bpftime_callback_state();
-            if state.is_null() {
-                return None;
-            }
-            &*(&raw mut (*state).override_cb).cast::<Cell<Override>>()
-        };
+        let state = bpftime_callback_state();
+        if state.is_null() {
+            return None;
+        }
+        let slot = unsafe { &*(&raw mut (*state).override_cb).cast::<Cell<Override>>() };
         let old = slot.replace(Override {
             set: Some(set),
             data: (&raw mut value).cast(),
@@ -165,7 +162,12 @@ impl Trace {
         slot.set(old);
         value
     }
-
+}
+impl Trace {
+    pub(super) fn begin(&self, active: bool) -> Option<Dispatch> {
+        active.then(|| unsafe { enter() })??;
+        Some(Dispatch)
+    }
     pub fn run<T>(&self, index: usize, data: &mut [T]) {
         let len = size_of_val(data);
         unsafe { (self.run)(self.callbacks, index, data.as_mut_ptr().cast(), len) };
@@ -187,40 +189,21 @@ pub unsafe extern "C" fn bpftime_trace_detach(t: Addr, id: i32) -> i32 {
         .detach(id, |i| (t.store)(t.callbacks, i, null_mut()))
 }
 
-fn bpftime_trace_process(t: &Trace, exec: bool) {
-    t.lifecycle(if exec { EXEC_EVENT } else { EXIT_EVENT });
-}
-
 pub fn bpftime_trace_dispatch(t: &Trace, call: &[i64; 10]) -> i64 {
     let orig = t.orig.load(Acquire);
-    t.dispatch(call, || invoke(orig, call))
+    t.dispatch(call, || unsafe { linux::invoke(orig, call) })
 }
 
-fn invoke(orig: *mut (), call: &[i64; 10]) -> i64 {
-    let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
-    // Linux function pointers fit in one pointer word. Only Hook values
-    // from the owner or the setup entry point are stored here.
-    let hook = unsafe { core::mem::transmute::<*mut (), Hook>(orig) };
-    hook.map_or(-38, |fptr| fptr(nr, a, b, c, d, e, f, ip, sp, bp))
+// The owner keeps the trace alive through dispatch and detach.
+fn with_current<T>(run: impl FnOnce(&Trace) -> T) -> Option<T> {
+    unsafe { CURRENT.load(Acquire).as_ref() }.map(run)
 }
 
-#[no_mangle]
-extern "C" fn _bpftime__syscall_dispatcher(
-    nr: i64,
-    a: i64,
-    b: i64,
-    c: i64,
-    d: i64,
-    e: i64,
-    f: i64,
-    ip: i64,
-    sp: i64,
-    bp: i64,
-) -> i64 {
-    let call = [nr, a, b, c, d, e, f, ip, sp, bp];
-    match unsafe { CURRENT.load(Acquire).as_ref() } {
-        Some(t) => bpftime_trace_dispatch(t, &call),
-        None => invoke(ORIGINAL.load(Acquire), &call),
+syscall_entry! {
+    #[no_mangle]
+    _bpftime__syscall_dispatcher(call) {
+        with_current(|t| bpftime_trace_dispatch(t, &call))
+            .unwrap_or_else(|| unsafe { linux::invoke(ORIGINAL.load(Acquire), &call) })
     }
 }
 
@@ -240,7 +223,7 @@ fn linux_open_flags() {
 
 pub fn bpftime_trace_end() {
     if let Some(t) = unsafe { CURRENT.swap(null_mut(), AcqRel).as_ref() } {
-        bpftime_trace_process(t, false);
+        t.lifecycle(EXIT_EVENT);
     }
 }
 
@@ -248,9 +231,7 @@ pub fn bpftime_trace_end() {
 pub fn install_syscall_hook(hook: &mut Hook) {
     let orig = hook.map_or(null_mut(), |f| f as *mut ());
     ORIGINAL.store(orig, Release);
-    if let Some(t) = unsafe { CURRENT.load(Acquire).as_ref() } {
-        t.orig.store(orig, Release);
-    }
+    with_current(|t| t.orig.store(orig, Release));
     *hook = Some(_bpftime__syscall_dispatcher);
 }
 

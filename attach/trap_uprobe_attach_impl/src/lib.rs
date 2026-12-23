@@ -3,6 +3,7 @@
 use bpftime_attach_base::{register_helpers, release};
 use bpftime_runtime::{Ops, Register, Run};
 
+use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
 use core::ffi::c_void;
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
@@ -54,21 +55,18 @@ impl Writer {
             END.store(0, Release);
             NEXT.store(0, Release);
             let size = layout.size().max(65536);
-            let p = os::writable(size)?.cast::<T>();
-            if !p.is_aligned() {
+            let arena = MappedRegion::writable(size)?;
+            if !arena.as_ptr().cast::<T>().is_aligned() {
                 return Err(-os::ENOMEM);
             }
-            addr = p as usize;
+            addr = arena.leak();
             end = addr + size;
         }
         NEXT.store(addr + layout.size(), Release);
         END.store(end, Release);
         // The cursor reserves aligned, disjoint storage before publication.
-        let p = addr as *mut T;
-        Ok(unsafe {
-            p.write(value);
-            &*p
-        })
+        let slot = addr as *mut core::mem::MaybeUninit<T>;
+        Ok(unsafe { (*slot).write(value) })
     }
 }
 
@@ -207,12 +205,12 @@ unsafe extern "C" fn bpftime_trap_arm(owner: Ptr, run: Run, data: Ptr, addr: Ptr
     attach(owner as usize, id, addr as usize, ty, call)
 }
 #[cfg_attr(trap_fixture, no_mangle)]
-unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
+extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     let owner = p as usize;
     for s in sites().filter(|s| s.targets(owner, id).next().is_some()) {
         let addr = s.code.addr;
         let mut removed = false;
-        let rc = bpftime_trap_detach(owner, addr, id, &mut removed);
+        let rc = unsafe { bpftime_trap_detach(owner, addr, id, &mut removed) };
         if id != 0 {
             return rc;
         }
@@ -222,7 +220,7 @@ unsafe extern "C" fn bpftime_trap_remove(p: Ptr, id: i32) -> i32 {
     }
     -os::ENOENT
 }
-unsafe extern "C" fn bpftime_trap_destroy(p: Ptr) {
+extern "C" fn bpftime_trap_destroy(p: Ptr) {
     bpftime_trap_remove(p, 0);
 }
 // Register before the first writer can publish a probe. The child must reset
@@ -238,17 +236,15 @@ fn ensure_fork_reset() -> Result<(), i32> {
         ERROR.store(unsafe { pthread_atfork(0, 0, state::after_fork) }, Relaxed);
     }
     unsafe { pthread_once(&raw mut ONCE, register) };
-    match ERROR.load(Relaxed) {
-        0 => Ok(()),
-        err => Err(-err),
-    }
+    let err = ERROR.load(Relaxed);
+    (err == 0).then_some(()).ok_or(-err)
 }
 
 unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) -> i32 {
     if addr == 0 || !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) {
         return -os::EINVAL;
     }
-    let result = (|| {
+    let install = || {
         ensure_fork_reset()?;
         let mut writer = Writer::try_lock().ok_or(-os::EBUSY)?;
         signal::install(&mut writer)?;
@@ -265,18 +261,18 @@ unsafe fn attach(owner: usize, id: i32, addr: usize, kind: i32, callback: Call) 
         })?;
         tail.store(from_ref(entry).cast_mut(), Release);
         let code = &site.code;
-        if code.write(true).is_err() {
+        if let Err(err) = code.write(true) {
             // If rollback is denied, keep a callback-free executable site.
             if code.armed.load(Relaxed) {
                 let _ = code.write(false);
             }
             tail.store(null_mut(), Release);
-            return Err(-os::EIO);
+            return Err(err);
         }
         entry.enabled.store(true, SeqCst);
-        Ok(id)
-    })();
-    result.unwrap_or_else(|e| e)
+        Ok(())
+    };
+    install().err().unwrap_or(id)
 }
 
 // A reader can hold the callback before the runtime counts it in Link.active.
@@ -342,14 +338,12 @@ pub unsafe extern "C" fn bpftime_trap_detach(
         let first = *targets.peek().ok_or(-os::ENOENT)?;
         let was_enabled = first.enabled.load(Relaxed);
         targets.for_each(Entry::disable);
-        let mut rc = 0;
-        if !entries(s).any(|e| e.enabled.load(Relaxed)) && s.code.write(false).is_err() {
-            // Keep a failed single-id detach retryable while the probe is armed.
-            if id != 0 && s.code.armed.load(Relaxed) {
-                first.enabled.store(was_enabled, SeqCst);
-                return Err(-os::EIO);
-            }
-            rc = -os::EIO;
+        let active = entries(s).any(|e| e.enabled.load(Relaxed));
+        let result = if active { Ok(()) } else { s.code.write(false) };
+        // Keep a failed single-id detach retryable while the probe is armed.
+        if result.is_err() && id != 0 && s.code.armed.load(Relaxed) {
+            first.enabled.store(was_enabled, SeqCst);
+            return result;
         }
 
         // Bound stack space and share one wait budget across all batches.
@@ -386,9 +380,9 @@ pub unsafe extern "C" fn bpftime_trap_detach(
             }
         }
         *removed = true;
-        Ok(rc)
+        result
     };
-    detach().unwrap_or_else(|e| e)
+    detach().err().unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -49,10 +49,9 @@ const RWX: i32 = RX | PROT_WRITE;
 fn target(cross: bool) -> usize {
     unsafe {
         let page = os::getpagesize() as usize;
-        let p = os::map(3 * page, 0);
-        assert_ne!(p, MAP_FAILED);
+        let base = MappedRegion::map(0, 3 * page, 0, 0x22, -1).unwrap().leak();
         // Keep the RX page distinct from any preceding read-only mapping.
-        let p = p.add(page);
+        let p = (base + page) as Ptr;
         assert_eq!(os::mprotect(p, 2 * page, PROT_READ | PROT_WRITE), 0);
         let addr = p as usize + if cross { page - 2 } else { 0 };
         core::ptr::copy_nonoverlapping(ORIGINAL.as_ptr(), addr as *mut u8, ORIGINAL.len());

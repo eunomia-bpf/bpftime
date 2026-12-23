@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-#[cfg(test)]
-use os::MAP_FAILED;
 use os::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 #[cfg(test)]
@@ -23,7 +21,7 @@ pub struct Instruction {
 #[derive(Default)]
 struct Page {
     base: usize,
-    size: usize,
+    size: u32,
     prot: i32,
 }
 
@@ -31,10 +29,8 @@ struct Page {
 // bytes from addr. Adjacent mappings can have different write/execute bits.
 #[forbid(unsafe_code)]
 fn mapping(addr: usize) -> Option<(i32, usize)> {
-    use bpftime_attach_common::linux::{read, with_file};
-    with_file(c"/proc/self/maps", 0, |fd| {
-        read_mapping(addr, |buf| read(fd, buf))
-    })?
+    let maps = OwnedFd::open(c"/proc/self/maps", 0)?;
+    read_mapping(addr, |buf| maps.read(buf))
 }
 
 #[forbid(unsafe_code)]
@@ -77,27 +73,28 @@ fn mapping_ignores_pathname_continuations() {
     );
 }
 
-fn page_size() -> Result<usize, i32> {
+pub fn page_size() -> Result<u32, i32> {
     let size = os::getpagesize();
-    (size >= 4).then_some(size as usize).ok_or(-os::EIO)
+    (size >= 4).then_some(size as u32).ok_or(-os::EIO)
 }
 
 impl Page {
     fn set(&self, extra: i32) -> Result<(), i32> {
-        let rc = unsafe { mprotect(self.base as Ptr, self.size, self.prot | extra) };
+        let rc = unsafe { mprotect(self.base as Ptr, self.size as usize, self.prot | extra) };
         (rc == 0).then_some(()).ok_or(-os::EIO)
     }
 }
 
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
-pub fn slot(insn: Option<Instruction>) -> Result<usize, i32> {
-    let size = page_size()?;
+pub fn slot(size: u32, insn: Option<Instruction>) -> Result<MappedRegion, i32> {
+    let size = size as usize;
     let n = insn.map_or(0, |i| i.len);
-    if n > size - 4 {
+    if n.saturating_add(4) > size {
         return Err(-os::EIO);
     }
-    let p = os::writable(size)?;
+    let page = MappedRegion::writable(size)?;
+    let p = page.as_ptr();
     // Both words fit in the fresh page; the breakpoint need not be aligned.
     unsafe {
         if let Some(i) = insn {
@@ -105,18 +102,16 @@ pub fn slot(insn: Option<Instruction>) -> Result<usize, i32> {
         }
         p.add(n).cast::<u32>().write_unaligned(arch::BREAK);
         flush(p as usize, n + 4);
-        if mprotect(p, size, PROT_READ | PROT_EXEC) != 0 {
-            os::munmap(p, size);
-            return Err(-os::EIO);
-        }
+        (mprotect(p.cast(), size, PROT_READ | PROT_EXEC) == 0)
+            .then_some(page)
+            .ok_or(-os::EIO)
     }
-    Ok(p as usize)
 }
 
 pub struct Code {
     pub addr: usize,
     pub insn: Instruction,
-    pub slot: usize,
+    pub slot: Option<MappedRegion>,
     pages: [Page; 2],
     pub armed: AtomicBool,
     dirty: AtomicBool,
@@ -126,14 +121,17 @@ impl Code {
     #[forbid(unsafe_code)]
     pub fn new(addr: usize, insn: Instruction, prot: i32) -> Result<Self, i32> {
         let size = page_size()?;
-        let base = addr & !(size - 1);
+        let len = size as usize;
+        let base = addr & !(len - 1);
         let mut pages = [Page { base, size, prot }, Page::default()];
-        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > size {
-            let base = base.checked_add(size).ok_or(-os::EIO)?;
+        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > len {
+            let base = base.checked_add(len).ok_or(-os::EIO)?;
             let (prot, _) = mapping(base).ok_or(-os::EIO)?;
             pages[1] = Page { base, size, prot };
         }
-        let slot = if insn.emulate { 0 } else { slot(Some(insn))? };
+        let slot = (!insn.emulate)
+            .then(|| slot(size, Some(insn)))
+            .transpose()?;
         Ok(Self {
             addr,
             insn,
@@ -251,8 +249,8 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
 fn decode_at_unreadable_boundary() {
     unsafe {
         let size = os::getpagesize() as usize;
-        let ptr = os::map(2 * size, PROT_READ | PROT_WRITE);
-        assert_ne!(ptr, MAP_FAILED);
+        let pages = MappedRegion::writable(2 * size).unwrap();
+        let ptr = pages.as_ptr().cast::<c_void>();
         let end = ptr.add(size);
         assert_eq!(mprotect(end, size, 0), 0);
         // Each suffix needs more bytes on x86. On RISC-V, 0x83 starts a 32-bit instruction.
@@ -264,6 +262,5 @@ fn decode_at_unreadable_boundary() {
         // The second page is now readable but belongs to a different mapping.
         assert_eq!(mprotect(end, size, PROT_READ), 0);
         assert!(mapping(end as usize - 1).unwrap().1 > size);
-        assert_eq!(os::munmap(ptr, 2 * size), 0);
     }
 }

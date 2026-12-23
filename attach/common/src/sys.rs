@@ -30,3 +30,84 @@ macro_rules! linux {
 pub fn tid() -> i32 {
     unsafe { linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32 }
 }
+
+// Both ends of the trampoline use the same ten-word C ABI.
+#[macro_export]
+macro_rules! syscall_entry {
+    ($(#[$attr:meta])* $name:ident($call:ident) $body:block) => {
+        $(#[$attr])*
+        extern "C" fn $name(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64,
+                            ip: i64, sp: i64, bp: i64) -> i64 {
+            let $call = [nr, a, b, c, d, e, f, ip, sp, bp];
+            $body
+        }
+    };
+}
+
+pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
+
+/// # Safety
+/// The pointer must be null or a live syscall hook with the trampoline ABI.
+#[inline]
+pub unsafe fn invoke(ptr: *mut (), call: &[i64; 10]) -> i64 {
+    let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
+    let hook = core::mem::transmute::<*mut (), Hook>(ptr);
+    hook.map_or(-ENOSYS, |hook| hook(nr, a, b, c, d, e, f, ip, sp, bp))
+}
+
+pub const ENOENT: i32 = 2;
+pub const EIO: i32 = 5;
+pub const ENOMEM: i32 = 12;
+pub const EBUSY: i32 = 16;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+pub const ENOSPC: i32 = 28;
+pub const ENOSYS: i64 = 38;
+pub const EOPNOTSUPP: i32 = 95;
+
+#[repr(transparent)]
+pub struct OwnedFd(i32);
+impl OwnedFd {
+    /// # Safety
+    /// A nonnegative result must transfer sole ownership of an open descriptor.
+    pub unsafe fn from_raw(fd: i32) -> Option<Self> {
+        (fd >= 0).then(|| Self(fd))
+    }
+    pub fn as_raw(&self) -> i32 {
+        self.0
+    }
+    pub fn into_raw(self) -> i32 {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        unsafe { linux!(3, 57, self.0, 0, 0, 0, 0, 0) };
+    }
+}
+
+pub struct MappedRegion(*mut u8, usize);
+impl MappedRegion {
+    /// # Safety
+    /// Fixed mappings must not replace live storage. Page zero is a valid trampoline.
+    pub unsafe fn map(addr: usize, len: usize, prot: i32, flags: i32, fd: i32) -> Option<Self> {
+        let p = linux!(9, 222, addr, len, prot, flags, fd, 0);
+        (p >= 0).then(|| Self(p as *mut u8, len))
+    }
+    pub fn writable(len: usize) -> Result<Self, i32> {
+        unsafe { Self::map(0, len, 3, 0x22, -1) }
+            .filter(|m| !m.0.is_null())
+            .ok_or(-ENOMEM)
+    }
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.0
+    }
+    pub fn leak(self) -> usize {
+        core::mem::ManuallyDrop::new(self).0 as usize
+    }
+}
+impl Drop for MappedRegion {
+    fn drop(&mut self) {
+        unsafe { linux!(11, 215, self.0, self.1, 0, 0, 0, 0) };
+    }
+}
