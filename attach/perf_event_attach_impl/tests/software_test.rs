@@ -8,6 +8,7 @@ use std::{
     ffi::CStr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::{null, null_mut},
+    sync::{Barrier, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +22,12 @@ unsafe extern "C" {
     fn munmap(addr: Ptr, n: usize) -> i32;
     safe fn gettid() -> i32;
     fn syscall(n: i64, ...) -> i64;
+}
+
+// Hold this across environment changes and teardown of the process-wide SHM session.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn kernel_map_id(fd: &OwnedFd) -> u32 {
@@ -84,10 +91,11 @@ unsafe fn records(p: Ptr, size: usize) -> (Vec<(u32, u32)>, u64) {
 
 #[test]
 fn concurrent_nonblocking_producers_and_size_limit() {
+    let _guard = serial();
     let _s = Session::new("");
     let fd = event(0);
     let p = buffer(fd, 1 << 20, 0);
-    let start = std::sync::Barrier::new(4);
+    let start = Barrier::new(4);
     let before = bpftime_shm_lock_trylock_skips();
     let produce = |i| {
         start.wait();
@@ -126,6 +134,7 @@ fn concurrent_nonblocking_producers_and_size_limit() {
 
 #[test]
 fn wrapped_and_shared_mappings() {
+    let _guard = serial();
     let s = Session::new("");
     let fd = event(0);
     unsafe {
@@ -164,6 +173,7 @@ fn wrapped_and_shared_mappings() {
 
 #[test]
 fn exhausted_shared_memory() {
+    let _guard = serial();
     env::set_var("BPFTIME_SHM_MEMORY_MB", "1");
     env::set_var("BPFTIME_MAX_FD_COUNT", "128");
     let _s = Session::new("");
@@ -174,6 +184,7 @@ fn exhausted_shared_memory() {
 
 #[test]
 fn fork_skips_contention_and_recovers_dead_writer() {
+    let _guard = serial();
     let _s = Session::new("");
     let fd = event(0);
     let p = buffer(fd, 65536, 0);
@@ -211,6 +222,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
 
 #[test]
 fn helper_preserves_affinity_and_errno() {
+    let _guard = serial();
     let _s = Session::new("");
     let data = [0u8; 65535];
     let output =
@@ -262,6 +274,7 @@ fn helper_preserves_affinity_and_errno() {
 
 #[test]
 fn sample_routes_task_stack_and_remote_memory_helpers() {
+    let _guard = serial();
     let _s = Session::new("");
     let stack = 0x8877665544332211u64;
     let mut sample = PerfSample {
@@ -333,6 +346,7 @@ fn thread_bases_in_anonymous_and_named_mappings() {
                 syscall(157, 0x53564d41, 0, v.lo, v.hi - v.lo, c"tls test".as_ptr()) == 0
             })
     }
+    let _guard = serial();
     let _s = Session::new("");
     for (workers, named) in [(16, false), (4, true)] {
         let (rx, tx) = UnixDatagram::pair().unwrap();
@@ -411,7 +425,7 @@ fn ticks(c: &Collector, n: usize, ms: u64) {
 fn target(workers: usize, busy: bool) -> Child {
     let child = Child::stopped(|| {
         let n = workers + usize::from(busy && workers > 0);
-        let ready = std::sync::Barrier::new(n + 1);
+        let ready = Barrier::new(n + 1);
         let run = |main, spin| {
             ready.wait();
             if main {
@@ -435,6 +449,7 @@ fn target(workers: usize, busy: bool) -> Child {
 
 #[test]
 fn wall_clock_subscription_replacement_and_independent_rates() {
+    let _guard = serial();
     let _s = Session::new("");
     let (a, b) = (target(0, false), target(0, false));
     let (old, fd) = count_on(&a, 50, false);
@@ -460,6 +475,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
 
 #[test]
 fn wall_clock_prioritizes_main_thread() {
+    let _guard = serial();
     let _s = Session::new("");
     let child = target(511, false);
     let (out, _) = count_on(&child, 100, true);
@@ -471,6 +487,7 @@ fn wall_clock_prioritizes_main_thread() {
 
 #[test]
 fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
+    let _guard = serial();
     // Software CPU clock, user IP/TID, registers and 4 KiB stack.
     let x86 = cfg!(target_arch = "x86_64");
     let kind = 1u64 | (96 << 32);
@@ -550,6 +567,7 @@ fn mmapable_array_uses_kernel_stride() {
     extern "C" {
         fn bpf_map_update_elem(fd: i32, k: &u32, v: &u32, flags: u64) -> i32;
     }
+    let _guard = serial();
     let _session = Session::new("");
     let owner = match kernel_map(2, c"stride_array", 8, 1 << 10) {
         // BPF_F_MMAPABLE
