@@ -1,40 +1,44 @@
 // SPDX-License-Identifier: MIT
-#include "bpftime_shm.h"
-#include "../event.h"
-#include <linux/bpf.h>
+#include "../probe.h"
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <execinfo.h>
 #include <iterator>
 #include <thread>
 
-static int walk(void *, uint64_t *frames, size_t capacity)
+// Leave room for the entry patch. Both functions return invalid results
+// if the replacement probe did not run.
+__attribute__((noinline, patchable_function_entry(16))) static uint64_t stack_id()
 {
-	return backtrace(reinterpret_cast<void **>(frames), capacity);
+	asm volatile("nop");
+	return UINT64_MAX;
+}
+
+__attribute__((noinline, patchable_function_entry(16))) static uint64_t stack_bytes()
+{
+	asm volatile("nop");
+	return 0;
 }
 
 static constexpr uint32_t entries = 4096;
 
-static bool measure(const char *name, const bench_event &src, int count,
-		    bool stack_id)
+static bool measure(const char *name, uint64_t (*probe)(), int count,
+		    bool is_id)
 {
 	const auto start = std::chrono::steady_clock::now();
 	uint64_t result = 0;
 	for (int i = 0; i < count; ++i) {
-		if (src.run(src.data, nullptr, 0, &result) ||
-		    (stack_id ? result >= entries : result == 0 || result > 256))
+		result = probe();
+		if (is_id ? result >= entries : result == 0 || result > 256)
 			return false;
 	}
 	const auto elapsed = std::chrono::steady_clock::now() - start;
 	std::printf("RESULT %s %.2f ns/op %s=%llu\n", name,
 		    std::chrono::duration<double, std::nano>(elapsed).count() / count,
-		    stack_id ? "stack_id" : "frames",
-		    (unsigned long long)(stack_id ? result : result / sizeof(uint64_t)));
+		    is_id ? "stack_id" : "frames",
+		    (unsigned long long)(is_id ? result : result / sizeof(uint64_t)));
 	return true;
 }
 
-static bool run(int map, int count)
+static bool load(int map, const char *path, const char *count)
 {
 	const bpf_insn id_code[] = {
 		{ BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, map },
@@ -51,71 +55,51 @@ static bool run(int map, int count)
 		{ BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_stack },
 		{ BPF_JMP | BPF_EXIT },
 	};
-	bench_event id{ nullptr, nullptr, -1, -1, -1 }, stack = id;
-	auto *ctx = bpftime_attach_ctx_create();
-	if (!ctx)
-		return false;
-	int failed = 0;
-	bool ok = bench_load(ctx, &id, 2001, "stack_id",
-			     reinterpret_cast<const ebpf_inst *>(id_code),
-			     std::size(id_code), walk) &&
-		  bench_load(ctx, &stack, 2002, "stack",
-			     reinterpret_cast<const ebpf_inst *>(stack_code),
-			     std::size(stack_code), walk) &&
-		  !bpftime_attach_ctx_init_from_handlers(ctx, &failed) &&
-		  !failed && id.run && stack.run;
-	uint64_t key = 0, bytes = 0;
-	ok = ok && !id.run(id.data, nullptr, 0, &key) &&
-	     key < entries && bpftime_map_lookup_elem(map, &key) &&
-	     !stack.run(stack.data, nullptr, 0, &bytes) && bytes > 0 && bytes <= 256 &&
-	     measure("get_stackid", id, count, true) &&
-	     measure("get_stack", stack, count, false);
-	if (ok) {
-		std::thread threads[4];
-		bool passed[4] = {};
-		for (int i = 0; i < 4; ++i)
-			threads[i] = std::thread([&, i] {
-				passed[i] = measure("MT get_stackid", id, count, true) &&
-					    measure("MT get_stack", stack, count, false);
-			});
-		for (auto &t : threads)
-			t.join();
-		for (bool result : passed)
-			ok &= result;
-	}
-	// Action 3 detaches one link before its event goes out of scope.
-	if (id.run && bpftime_ctx_run(ctx, 3, id.link))
-		ok = false;
-	if (stack.run && bpftime_ctx_run(ctx, 3, stack.link))
-		ok = false;
-	bpftime_ctx_destroy(ctx);
-	bench_close(&stack);
-	bench_close(&id);
-	return ok;
+	// bpftime's replacement uprobe returns the BPF result to the caller.
+	constexpr unsigned replace = 1009;
+	int id = bpf_prog_load(BPF_PROG_TYPE_KPROBE, "stack_id", "GPL",
+			       id_code, std::size(id_code), nullptr);
+	int stack = bpf_prog_load(BPF_PROG_TYPE_KPROBE, "stack", "GPL",
+				  stack_code, std::size(stack_code), nullptr);
+	uint32_t key;
+	uint64_t frames[127];
+	probe ids, bytes;
+	return ids.attach(id, reinterpret_cast<const void *>(stack_id),
+			  replace) &&
+	       bytes.attach(stack, reinterpret_cast<const void *>(stack_bytes),
+			    replace) &&
+	       launch("start", path, count, "run") &&
+	       !bpf_map_get_next_key(map, nullptr, &key) &&
+	       !bpf_map_lookup_elem(map, &key, frames);
 }
 
 int main(int argc, char **argv)
 {
-	int count = argc > 1 ? std::atoi(argv[1]) : 50000;
-	char name[64];
-	std::snprintf(name, sizeof(name), "bpftime-stack-%d", getpid());
-	if (count <= 0 || setenv("BPFTIME_GLOBAL_SHM_NAME", name, 1))
+	const char *iters = argc > 1 ? argv[1] : "50000";
+	int count = std::atoi(iters);
+	if (count <= 0)
 		return 1;
-	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
-	if (!bpftime_global_shm_is_initialized())
-		return 1;
-	bpftime_config()->enable_kernel_helper_group = true;
-	int map = bpftime_maps_create(-1, "stacks",
-		{ .type = BPF_MAP_TYPE_STACK_TRACE, .key_size = 4,
-		  .value_size = 127 * sizeof(uint64_t), .max_ents = entries });
-	bool ok = map >= 0 && run(map, count);
-	if (map >= 0) {
-		bpftime_close(map);
-		close(map);
+	if (argc < 3)
+		return !launch("load", argv[0], iters, "load");
+	if (!std::strcmp(argv[2], "load")) {
+		int map = bpf_map_create(BPF_MAP_TYPE_STACK_TRACE, "stacks", 4,
+					 127 * sizeof(uint64_t), entries, nullptr);
+		return map < 0 || !load(map, argv[0], iters);
 	}
-	bpftime_destroy_global_shm();
-	bpftime_remove_global_shm();
-	if (!ok)
-		std::fprintf(stderr, "Stack helper benchmark failed\n");
-	return ok ? 0 : 1;
+	if (!measure("get_stackid", stack_id, count, true) ||
+	    !measure("get_stack", stack_bytes, count, false))
+		return 1;
+	std::thread threads[4];
+	bool passed[4] = {};
+	for (int i = 0; i < 4; ++i)
+		threads[i] = std::thread([&, i] {
+			passed[i] = measure("MT get_stackid", stack_id, count, true) &&
+				    measure("MT get_stack", stack_bytes, count, false);
+		});
+	for (auto &t : threads)
+		t.join();
+	for (bool result : passed)
+		if (!result)
+			return 1;
+	return 0;
 }

@@ -109,12 +109,14 @@ jobs:
           PROBE_CHECK: ${{ inputs.probe_check || '0' }}
         run: |
           LLVM_CONFIG=llvm-config-17 make install FEATURES=llvm-aot
-          make benchmark
+          make -C benchmark native
           make -C benchmark/syscall
 
       - name: run micro-benchmarks
         run: |
-          # run micro-benchmarks
+          build/benchmark/lpm-trie-bench/lpm-trie-bench --load --smoke
+          build/benchmark/stackid-bench/stackid-bench 1000
+          build/benchmark/trap-uprobe/trap-uprobe-bench 1000 2
           python3 benchmark/uprobe/benchmark.py --iter 3
           # run remove to avoid conflict with the previous run
           sudo target/release/bpftimetool remove
