@@ -150,7 +150,7 @@ pub(crate) mod algorithms {
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
     use crate::sys::{
-        helpers::{
+        os::{
             inode,
             procfs::{pid_namespace, proc_bytes},
         },

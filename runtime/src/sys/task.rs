@@ -174,7 +174,7 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
     }
     let key = core::ptr::from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
-    let tid = match super::helpers::tid() as i32 {
+    let tid = match super::os::tid() as i32 {
         t @ 1.. => t as u32,
         _ => return null_mut(),
     };
@@ -187,7 +187,7 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
             if old != 0 {
                 // Only ESRCH proves death. Compare the generation too in case
                 // another claimant recycled this TID during tgkill.
-                let nr = if super::helpers::X86 { 234 } else { 131 };
+                let nr = if super::os::X86 { 234 } else { 131 };
                 let args = [crate::local_pid() as usize, old as u32 as usize, 0, 0, 0, 0];
                 if old as u32 == tid || unsafe { super::raw(nr, args) } != -3 {
                     continue;
@@ -298,8 +298,7 @@ pub(crate) unsafe fn reset_identity() {
         if slot.state.get() == survivor {
             unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
-            slot.owner
-                .store(next_owner(old, super::helpers::tid()), Relaxed);
+            slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
         } else if old != 0 {
             slot.owner.store(0, Relaxed);
         }

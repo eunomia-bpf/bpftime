@@ -13,7 +13,7 @@ pub struct Seq {
 
 use super::{adapters::format_output, valid_buffer};
 use crate::local;
-use crate::sys::{self, helpers::probe_copy, task::tls, EFAULT, EINVAL};
+use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL};
 pub(crate) const EOVERFLOW: i64 = 75;
 
 fn active_seq(seq: Option<u64>) -> Result<*mut Seq, i64> {

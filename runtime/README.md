@@ -220,7 +220,7 @@ empty (silent) unless set at build time. Abrupt exit can lose pending records.
 ### Probe memory safety
 
 [helper/adapters.rs](src/helper/adapters.rs) selects synthetic, local, captured stack or remote sample
-memory. For checked Linux transfers, [sys/helpers.rs](src/sys/helpers.rs)
+memory. For checked Linux transfers, [sys/os.rs](src/sys/os.rs)
 uses raw `process_vm_readv` / `process_vm_writev`. A short transfer of the
 requested bytes or a bad address returns `-EFAULT` without changing host
 signal handling. `probe_write_user` rejects sample replay and invalidates

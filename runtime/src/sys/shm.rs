@@ -215,7 +215,7 @@ pub(crate) unsafe fn release_vcpu(cpu: i32) {
     })
 }
 #[cfg(target_os = "linux")]
-use super::{helpers::X86, raw};
+use super::{os::X86, raw};
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     safe fn kill(pid: i32, sig: i32) -> i32;
@@ -295,7 +295,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         fn dup(fd: i32) -> i32;
     }
     let mut buf = *b"/bpftime-00000000\0";
-    let pid = crate::sys::helpers::local_pid();
+    let pid = crate::sys::os::local_pid();
     for i in 0..8 {
         buf[9 + i] = b"0123456789abcdef"[((pid >> (4 * i)) & 15) as usize];
     }
@@ -340,7 +340,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
 }
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::helpers::at;
+    use super::super::os::at;
     use super::{raw, Data, X86};
     use bpftime_attach_common::linux::OwnedFd;
     use core::ffi::CStr;

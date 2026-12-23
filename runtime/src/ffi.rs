@@ -120,7 +120,7 @@ mod tests {
             let t = tls();
             assert!(!t.is_null());
             let mut task = crate::TaskStruct {
-                pid: sys::helpers::getpid() as u32,
+                pid: sys::os::getpid() as u32,
                 ..Default::default()
             };
             let mut buf = [0x55u8; 8];

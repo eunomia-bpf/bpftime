@@ -52,7 +52,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
         assert_eq!(current_task(), 0);
         assert!(with_window(|| sys::task::bpftime_callback_state().is_null()));
         child(|| {
-            check(sys::helpers::tid(), process::id(), sys::task::tp());
+            check(sys::os::tid(), process::id(), sys::task::tp());
             true
         });
     }).join().unwrap();
@@ -70,7 +70,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
         let exec = execution_tls().unwrap();
         assert!(exec.enter(false));
         override_vcpu(i as i32);
-        check(sys::helpers::tid(), process::id(), sys::task::tp());
+        check(sys::os::tid(), process::id(), sys::task::tp());
         let sample = PerfSample {
             pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64, ..Default::default()
         };
@@ -79,7 +79,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
         (*t).sample = &sample;
         check(i + 1, 123, sample.fsbase);
         (*t).sample = core::ptr::null();
-        check(sys::helpers::tid(), process::id(), sys::task::tp());
+        check(sys::os::tid(), process::id(), sys::task::tp());
         assert!(callback_active());
         assert_eq!(my_sched_getcpu(), i as i32);
         assert_eq!(sys::task::scratch(), slot);

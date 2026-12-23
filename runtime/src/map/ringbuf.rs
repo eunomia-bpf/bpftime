@@ -57,7 +57,7 @@ impl Claim {
 #[cfg(target_os = "linux")]
 pub fn abandoned(owner: u64) -> bool {
     owner & 1 != 0
-        && owner >> 32 == crate::sys::helpers::procfs::pid_namespace()
+        && owner >> 32 == crate::sys::os::procfs::pid_namespace()
         && crate::sys::shm::dead((owner as u32 >> 1) as i32)
 }
 #[cfg(not(target_os = "linux"))]

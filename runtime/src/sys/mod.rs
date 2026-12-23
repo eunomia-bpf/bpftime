@@ -11,8 +11,8 @@ unsafe extern "C" {
     #[link_name = "arc4random"]
     pub(crate) safe fn bloom_seed() -> u32;
 }
-pub(crate) mod helpers;
 pub(crate) mod lock;
+pub(crate) mod os;
 pub(crate) mod platform;
 pub(crate) use atomic::*;
 pub(crate) use bpf::*;
@@ -29,7 +29,7 @@ pub(crate) fn bloom_seed() -> u32 {
     let rc = unsafe { bpftime_attach_common::linux!(318, 278, addr, 4, GRND_NONBLOCK, 0, 0, 0) };
     return_if!(rc == 4, seed);
     // Reuse the clock, sequence and stack mix when nonblocking entropy is unavailable.
-    helpers::seed(seed.into(), addr as u64) as u32
+    os::seed(seed.into(), addr as u64) as u32
 }
 
 // Linux UAPI errno values returned through the C ABI, never host errno.

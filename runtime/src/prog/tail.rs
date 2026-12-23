@@ -148,7 +148,7 @@ pub unsafe fn offload(
             (*s).pid = (id >> 32) as i32;
             (*s).tid = id as i32;
             (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
-            (*s).ktime_ns = clock(sys::helpers::MONOTONIC);
+            (*s).ktime_ns = clock(sys::os::MONOTONIC);
             (*s).comm = [0; 16];
             comm((*s).comm.as_mut_ptr(), 16);
             let cookie = callback(false);
@@ -172,7 +172,7 @@ pub unsafe fn offload(
                     (*s).stack_rsp = sp;
                     let cache = sys::task::PROCESS.fork_ready.load(Relaxed);
                     let len = (*t).stack.bytes(sp, (*s).fsbase as usize, max, cache);
-                    if len > 0 && sys::helpers::probe_copy(0, stack as usize, sp, len, false) == 0 {
+                    if len > 0 && sys::os::probe_copy(0, stack as usize, sp, len, false) == 0 {
                         (*s).stack_len = len as u32;
                     }
                 }
