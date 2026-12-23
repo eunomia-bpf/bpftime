@@ -175,15 +175,17 @@ impl View<'_, Map> {
     fn tables(&self) -> (&[Bucket], &[AtomicU64]) {
         // SAFETY: the aligned bitmap immediately follows the fixed bucket table.
         unsafe {
-            let buckets = self.slice(size_of::<Map>(), self.num_buckets as usize);
+            let count = self.num_buckets as usize;
+            let buckets = some_or_return!(self.slice(size_of::<Map>(), count), (&[], &[]));
             let start = size_of::<Map>() + core::mem::size_of_val(buckets);
             let words = (self.max_elements as usize).div_ceil(64);
-            (buckets, self.slice(start, words))
+            let bitmap = some_or_return!(self.slice(start, words), (&[], &[]));
+            (buckets, bitmap)
         }
     }
     fn slot(&self, i: u32) -> Option<&Slot> {
         return_if!(i >= self.max_elements, None);
-        unsafe { self.slice(self.slot_offset(i), 1) }.first()
+        unsafe { self.slice(self.slot_offset(i), 1) }?.first()
     }
     fn shared_bucket(&self, i: u32, staged: bool) -> usize {
         return_if!(i >= self.max_elements || (staged && self.lru == 0), 0);
