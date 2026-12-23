@@ -7,7 +7,7 @@ use bpftime_runtime::*;
 use core::ffi::{c_char, c_void, CStr};
 use core::fmt::NumBuffer;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 
 use bpftime_attach_base::{suppress_callbacks, tls};
 #[cfg(target_os = "linux")]
@@ -24,13 +24,15 @@ use session::*;
 type Args = *const c_char;
 type Ptr = *mut c_void;
 static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ACTIVE: AtomicI32 = AtomicI32::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
-extern "C" {
-    fn getpid() -> i32;
-    fn pthread_self() -> usize;
+unsafe extern "C" {
+    safe fn getpid() -> i32;
+    safe fn pthread_self() -> usize;
+    #[cfg(target_os = "linux")]
+    fn pthread_setcancelstate(state: i32, old: *mut i32) -> i32;
     #[cfg(not(test))]
     fn sched_yield() -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
@@ -43,11 +45,6 @@ fn start_agent_ipc() {}
 #[cfg(not(target_os = "linux"))]
 fn forward_refresh(_: Args) -> bool {
     false
-}
-
-fn active_here() -> bool {
-    let pid = ACTIVE.load(Acquire);
-    pid != 0 && pid == unsafe { getpid() }
 }
 
 #[cfg(not(test))]
@@ -64,6 +61,9 @@ extern "C" fn fini() {
         if state() == IDLE || child(getpid()) {
             return;
         }
+        // Block new callbacks before exit waits for the updater. In-flight
+        // callbacks can finish, and suppression stays set even on timeout.
+        bpftime_attach_base::process_attach_callbacks_suppressed.store(true, Release);
         let clock = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
         let start = clock();
         if exit(pthread_self(), || {
@@ -73,7 +73,6 @@ extern "C" fn fini() {
             sched_yield();
             true
         }) {
-            bpftime_attach_base::process_attach_callbacks_suppressed.store(true, Release);
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
             if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
@@ -90,7 +89,7 @@ const DETACH: i32 = 1;
 const LATE: i32 = 2;
 
 unsafe fn detach(ctx: Ptr) -> i32 {
-    ACTIVE.store(0, Release);
+    ACTIVE.store(false, Release);
     // Refresh reuses this mapping. Keep its PID registered until exit.
     core::ptr::NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
 }
@@ -166,7 +165,7 @@ unsafe fn arm(ctx: Ptr) -> i32 {
         bpftime_attach_ctx_destroy_all(ctx);
         return if rc < 0 { rc } else { -11 };
     }
-    ACTIVE.store(pid, Release);
+    ACTIVE.store(true, Release);
     if failed == 0 {
         log_emit(2, b"Attach successfully");
     } else {
@@ -178,18 +177,56 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     0
 }
 
-unsafe fn update_session(op: i32, data: Args) -> i32 {
-    if child(getpid()) {
+// The runtime unmaps the segment at fork. Only a single-threaded fork
+// can reuse the private backend without inheriting locks from lost threads.
+#[cfg(target_os = "linux")]
+unsafe fn reopen_child(ctx: Ptr, pid: i32) -> i32 {
+    // Resolve optionally to retain the older glibc baseline.
+    let single = dlsym(null_mut(), c"__libc_single_threaded".as_ptr()).cast::<u8>();
+    if single.as_ref() != Some(&1) {
         return INVALID;
     }
-    update(pthread_self(), || {
+    with_shm_lock(|| {
+        // Rebuild programs before running callbacks against a new mapping.
+        if detach(ctx) != 0 || open_shm().is_err() {
+            return INVALID;
+        }
+        let rc = arm(ctx);
+        if rc == 0 {
+            OWNER.store(pid, SeqCst);
+        } else {
+            bpftime_destroy_global_shm();
+        }
+        rc
+    })
+}
+
+unsafe fn update_session(op: i32, data: Args) -> i32 {
+    let pid = getpid();
+    let inherited = child(pid);
+    if inherited && (op != LATE || bpftime_global_shm_is_initialized()) {
+        return INVALID;
+    }
+    // A cancelled updater would leave the session permanently busy.
+    #[cfg(target_os = "linux")]
+    let previous = {
+        const PTHREAD_CANCEL_DISABLE: i32 = 1;
+        let mut old = 0;
+        if pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old) != 0 {
+            return INVALID;
+        }
+        old
+    };
+    let result = update(pthread_self(), || {
         loader_depth(1);
         let ctx = PRELOAD_CTX.load(Acquire);
         let rc = match op {
             REFRESH => with_shm_lock(|| attach(data)),
             DETACH => detach(ctx),
-            LATE if active_here() => bpftime_attach_ctx_attach_uninstantiated(ctx),
-            LATE => 0,
+            LATE if !ACTIVE.load(Acquire) => 0,
+            #[cfg(target_os = "linux")]
+            LATE if inherited => reopen_child(ctx, pid),
+            LATE if !inherited => bpftime_attach_ctx_attach_uninstantiated(ctx),
             _ => INVALID,
         };
         if op == REFRESH && rc == 0 {
@@ -197,7 +234,10 @@ unsafe fn update_session(op: i32, data: Args) -> i32 {
         }
         loader_depth(-1);
         rc
-    })
+    });
+    #[cfg(target_os = "linux")]
+    pthread_setcancelstate(previous, null_mut());
+    result
 }
 
 #[inline(never)]

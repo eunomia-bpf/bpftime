@@ -12,7 +12,7 @@ pub const BUSY: i32 = 1;
 pub const INVALID: i32 = -22; // -EINVAL
 
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
-static OWNER: AtomicI32 = AtomicI32::new(0);
+pub(super) static OWNER: AtomicI32 = AtomicI32::new(0);
 static UPDATER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn state() -> u8 {

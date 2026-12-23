@@ -199,7 +199,10 @@ unsafe extern "C" fn dlopen(_: Args, _: i32) -> Ptr {
 }
 unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     static NEXT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    let refresh = loader_depth(1) == 0 && !name.is_null() && flags & NOLOAD == 0 && active_here();
+    // ACTIVE survives fork. update_session checks child(pid) before using
+    // the inherited context, so this flag need only track whether probes are armed.
+    let refresh =
+        loader_depth(1) == 0 && !name.is_null() && flags & NOLOAD == 0 && ACTIVE.load(Acquire);
     let mut open = NEXT.load(Acquire);
     if open.is_null() {
         open = next(c"dlopen");

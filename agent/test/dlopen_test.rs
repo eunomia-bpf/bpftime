@@ -151,6 +151,13 @@ impl Helper {
         self.expect("done");
     }
 
+    fn fork(&mut self) -> i32 {
+        self.send(b'f');
+        let mut pid = String::new();
+        self.1.read_line(&mut pid).unwrap();
+        pid.trim().parse().unwrap()
+    }
+
     fn finish(mut self) {
         self.send(b'q');
         assert!(self.0.wait().unwrap().success());
@@ -233,6 +240,49 @@ fn unmapped_probe_preserves_active_links() {
     child.step(b'c');
     assert_eq!((A.hits(), B.hits()), (3, 2));
     child.finish();
+}
+
+#[test]
+fn first_load_after_fork() {
+    let _session = Session::new();
+    A.attach("libc.so.6", c"getpgid");
+    B.target();
+    let clients = unsafe { pid_slots(false) }.unwrap();
+    let registered = || {
+        clients
+            .iter()
+            .map(|p| p.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&p| p > 0)
+    };
+    let mut parent = Helper::start(&mut preloaded(HELPER), TARGET);
+    let pid = parent.0.id() as i32;
+    let child = parent.fork();
+    assert!(registered().eq([pid, child]));
+    assert_eq!((A.hits(), B.hits()), (2, 1));
+    let grandchild = parent.fork();
+    assert!(registered().eq([pid, child, grandchild]));
+    assert_eq!((A.hits(), B.hits()), (3, 2));
+    parent.step(b'q'); // Grandchild exits.
+    assert!(registered().eq([pid, child]));
+    parent.step(b'q'); // Child exits.
+    assert!(registered().eq([pid]));
+    parent.step(b'n');
+    assert_eq!((A.hits(), B.hits()), (4, 3));
+    parent.finish();
+    assert!(registered().next().is_none());
+
+    // With a listener thread, only the parent's startup getpgid should count.
+    let mut parent = Helper::start(preloaded(HELPER).env(IPC, "1"), TARGET);
+    let pid = parent.0.id() as i32;
+    let startup = (A.hits(), B.hits());
+    assert_eq!(startup, (5, 3));
+    parent.fork();
+    assert!(registered().eq([pid]));
+    assert_eq!((A.hits(), B.hits()), startup);
+    parent.step(b'q');
+    parent.request(b"try_detach");
+    parent.finish();
+    assert!(registered().next().is_none());
 }
 
 #[test]

@@ -5,13 +5,21 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 typedef int (*target_fn_t)(int);
+
+static target_fn_t load_target(const char *path)
+{
+	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	return h ? (target_fn_t)dlsym(h, "bpftime_dlopen_target_func") : NULL;
+}
 
 int main(int argc, char **argv)
 {
@@ -47,33 +55,45 @@ int main(int argc, char **argv)
 		if (step == 'n') {
 			/* By bare name: found through this program's RUNPATH. */
 			errno = EDOM;
-			void *handle = dlopen(strrchr(lib_path, '/') + 1,
-					      RTLD_NOW | RTLD_LOCAL);
-			if (!handle || errno != EDOM)
+			fn = load_target(strrchr(lib_path, '/') + 1);
+			if (!fn || errno != EDOM)
 				return 74;
-			fn = (target_fn_t)dlsym(handle,
-						"bpftime_dlopen_target_func");
 		}
-		if (step == 'l') {
-			void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-			if (!handle)
+		if (step == 'l' || step == 'f') {
+			if (step == 'l' && !(fn = load_target(lib_path)))
 				return 69;
-			fn = (target_fn_t)dlsym(handle,
-						"bpftime_dlopen_target_func");
+			int listener = -1;
+			for (int fd = 3; fd < 32; fd++) {
+				int listening;
+				socklen_t len = sizeof(listening);
+				if (!getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN,
+						&listening, &len) && listening)
+					listener = fd;
+			}
 			pid_t child = fork();
 			if (child < 0)
 				return 70;
 			if (child == 0) {
 				alarm(5);
-				void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-				_exit(h ? 0 : 71);
+				if (listener >= 0 && fcntl(listener, F_GETFD) != -1)
+					_exit(75);
+				fn = load_target(lib_path);
+				if (step == 'l')
+					_exit(fn ? 0 : 71);
+				if (!fn || fn(10) != 11 || getpgid(0) < 0)
+					return 71;
+				/* Keep the child live for PID checks. Its parent
+				 * waits below while it handles the next command. */
+				printf("%d\n", getpid());
+				fflush(stdout);
+				continue;
 			}
 			int status = 0;
 			if (waitpid(child, &status, 0) != child ||
 			    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 				return 72;
 		}
-		if (!fn || fn(10) != 11 || getpgid(0) < 0)
+		if (step != 'f' && (!fn || fn(10) != 11 || getpgid(0) < 0))
 			return 73;
 		puts("done");
 		fflush(stdout);
