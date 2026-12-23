@@ -104,7 +104,8 @@ impl Code {
         let len = size as usize;
         let base = addr & !(len - 1);
         let mut prot = [prot, -1];
-        if addr - base + insn.len > len {
+        // INT3 replaces only the first byte, even when decoding spans two pages.
+        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > len {
             let next = base.checked_add(len).ok_or(-os::EIO)?;
             prot[1] = mapping(next).ok_or(-os::EIO)?.0;
         }

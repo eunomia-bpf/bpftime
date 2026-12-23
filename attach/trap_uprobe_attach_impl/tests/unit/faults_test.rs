@@ -143,6 +143,8 @@ fn cross_page_permissions() {
     let _guard = REGISTRY.lock().unwrap();
     probes::HITS.store(0, Relaxed);
     let addr = target(true);
+    #[cfg(target_arch = "x86_64")]
+    WATCH.set((addr + 2, WATCH.get().1, Fault::Write));
     let id = arm(addr, ENTRY, count);
     check(addr, 1);
     detach(id);
