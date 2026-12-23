@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+struct frida_link;
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,13 +13,17 @@ struct override_return_set_callback {
 	void *ctx;
 };
 
-// The native test fixture only needs the prefix through generation.
+// The runtime owns this view for the lifetime of the calling thread.
 struct bpftime_callbacks {
 	struct override_return_set_callback override_cb;
 	uintptr_t ip;
 	unsigned depth;
 	bool suppressed;
 	uint64_t generation;
+	struct signal_callback_context *signal;
+	unsigned signal_depth;
+	void *cpu_context;
+	struct frida_link *next_callback;
 };
 struct bpftime_callbacks *bpftime_callback_state(void);
 
@@ -27,6 +32,8 @@ struct bpftime_callbacks *bpftime_callback_state(void);
 #define current_thread_attach_event_generation bpftime_callback_state()->generation
 #define current_thread_attach_callback_depth bpftime_callback_state()->depth
 #define current_thread_attach_callbacks_suppressed bpftime_callback_state()->suppressed
+#define current_signal_callback bpftime_callback_state()->signal
+#define signal_handler_depth bpftime_callback_state()->signal_depth
 
 #ifdef __cplusplus
 }

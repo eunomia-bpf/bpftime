@@ -1,38 +1,24 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::linux::{OwnedFd, ENOMEM};
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 
 pub fn map(len: usize, fd: isize) -> isize {
     let flags = if fd < 0 { 0x22 } else { 1 };
     unsafe { linux!(9, 222, 0, len, 3, flags, fd, 0) }
 }
-// Keep the kernel error for the perf ring's EPERM-only retry. The common
-// MappedRegion::map returns None for every failure.
-pub(super) struct Mapping<T> {
-    pub base: NonNull<T>,
-    pub len: usize,
+pub(super) unsafe fn unmap<T>(p: *mut T, len: usize) {
+    unsafe { linux!(11, 215, p, len, 0, 0, 0, 0) };
 }
-impl<T> Mapping<T> {
-    pub fn new(len: usize, fd: isize) -> Result<Self, i32> {
-        let layout = core::alloc::Layout::array::<T>(len).map_err(|_| -ENOMEM)?;
-        let addr = map(layout.size(), fd);
-        let base = NonNull::new(addr.max(0) as *mut T).ok_or(addr as i32)?;
-        Ok(Self { base, len })
-    }
-}
-impl<T> Drop for Mapping<T> {
-    fn drop(&mut self) {
-        let bytes = self.len * size_of::<T>();
-        unsafe { linux!(11, 215, self.base.as_ptr(), bytes, 0, 0, 0, 0) };
-    }
+pub(super) fn close(fd: isize) {
+    unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
 }
 
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
-pub(super) struct Table<T> {
-    storage: Option<Mapping<T>>,
+pub(super) struct Table<T: 'static> {
+    storage: Option<&'static mut [MaybeUninit<T>]>,
     len: usize,
 }
 // Only push extends the initialized prefix. The private mapping stays
@@ -40,21 +26,22 @@ pub(super) struct Table<T> {
 impl<T> Deref for Table<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.storage.as_ref().map_or(&[], |m| unsafe {
-            core::slice::from_raw_parts(m.base.as_ptr(), self.len)
-        })
+        let buf = self.storage.as_deref().unwrap_or_default();
+        unsafe { buf[..self.len].assume_init_ref() }
     }
 }
 impl<T> DerefMut for Table<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        self.storage.as_mut().map_or(&mut [], |m| unsafe {
-            core::slice::from_raw_parts_mut(m.base.as_ptr(), self.len)
-        })
+        let buf = self.storage.as_deref_mut().unwrap_or_default();
+        unsafe { buf[..self.len].assume_init_mut() }
     }
 }
 impl<T> Drop for Table<T> {
     fn drop(&mut self) {
         self.clear();
+        if let Some(buf) = self.storage.take() {
+            unsafe { unmap(buf.as_mut_ptr(), size_of_val(buf)) }
+        }
     }
 }
 impl<T> Table<T> {
@@ -62,19 +49,23 @@ impl<T> Table<T> {
         self.truncate(0);
     }
     pub fn push(&mut self, value: T) -> Option<&mut T> {
-        if self.storage.as_ref().is_none_or(|m| self.len == m.len) {
+        if self.len == self.storage.as_deref().unwrap_or_default().len() {
             let cap = self.len.checked_mul(2)?.max(64);
-            let new = Mapping::new(cap, -1).ok()?;
-            // Move the initialized prefix before dropping its old mapping.
-            if let Some(old) = &self.storage {
-                unsafe { old.base.copy_to_nonoverlapping(new.base, self.len) };
+            let bytes = core::alloc::Layout::array::<T>(cap).ok()?.size();
+            let addr = map(bytes, -1);
+            let ptr = (addr > 0).then_some(addr as *mut MaybeUninit<T>)?;
+            // Move the initialized prefix before releasing the previous mapping.
+            unsafe {
+                if let Some(old) = self.storage.take() {
+                    old.as_ptr().copy_to_nonoverlapping(ptr, old.len());
+                    unmap(old.as_mut_ptr(), size_of_val(old));
+                }
+                self.storage = Some(core::slice::from_raw_parts_mut(ptr, cap));
             }
-            self.storage = Some(new);
         }
-        let base = self.storage.as_ref()?.base;
-        unsafe { base.add(self.len).write(value) };
+        let next = self.storage.as_deref_mut()?.get_mut(self.len)?;
         self.len += 1;
-        self.last_mut()
+        Some(next.write(value))
     }
     pub fn find_or_push(&mut self, matches: impl Fn(&T) -> bool, value: T) -> Option<&mut T> {
         match self.iter().position(matches) {
@@ -113,7 +104,7 @@ pub(super) fn ticks(s: &[u8]) -> Option<u64> {
 
 fn path(pid: i32, tid: i32, file: &CStr) -> [u8; 64] {
     extern "C" {
-        fn snprintf(buf: Ptr, n: usize, fmt: Name, ...) -> i32;
+        fn snprintf(buf: *mut u8, n: usize, fmt: Name, ...) -> i32;
     }
     let mut buf = [0; 64];
     let (out, f) = (buf.as_mut_ptr(), file.as_ptr());
@@ -126,17 +117,23 @@ fn path(pid: i32, tid: i32, file: &CStr) -> [u8; 64] {
     }
     buf
 }
-pub struct File(OwnedFd);
+pub struct File(isize);
+impl Drop for File {
+    fn drop(&mut self) {
+        close(self.0)
+    }
+}
 impl File {
     pub fn open(pid: i32, tid: i32, file: &CStr) -> Option<Self> {
         return_if!(pid == 0, Self::open_path(c"/proc"));
         Self::open_path(CStr::from_bytes_until_nul(&path(pid, tid, file)).ok()?)
     }
     pub fn open_path(path: &CStr) -> Option<Self> {
-        OwnedFd::open(path, 0).map(Self)
+        let fd = unsafe { linux!(257, 56, -100isize, path.as_ptr(), 0x80000, 0, 0, 0) };
+        (fd >= 0).then(|| Self(fd))
     }
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        self.0.read(buf)
+        linux::read(self.0 as i32, buf)
     }
 }
 pub fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {
@@ -158,7 +155,7 @@ pub fn ids(pid: i32, mut visit: impl FnMut(i32)) {
     let mut buf = [0u8; 4096];
     loop {
         let len = buf.len();
-        let n = unsafe { linux!(217, 61, dir.0.as_raw(), buf.as_mut_ptr(), len, 0, 0, 0) };
+        let n = unsafe { linux!(217, 61, dir.0, buf.as_mut_ptr(), len, 0, 0, 0) };
         let Some(mut data) = buf.get(..n as usize).filter(|_| n > 0) else {
             break;
         };
@@ -196,7 +193,7 @@ pub(super) fn tid_offset() -> Option<usize> {
     unsafe {
         let base: *const u8;
         core::arch::asm!("mov {}, fs:[0]",out(reg)base);
-        if !base.is_null() && base.add(16).cast::<usize>().read() == base.addr() {
+        if !base.is_null() && base.add(16).cast::<*const u8>().read() == base {
             let id = bpftime_attach_common::sys::tid();
             return core::iter::once(0x2d0)
                 .chain((0x100..=0x600).step_by(4))

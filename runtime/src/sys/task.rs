@@ -33,8 +33,7 @@ pub const SIZE: usize = 65536;
 // Callers also load register words directly at stack + 4096.
 pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
-// The native fixture shares the prefix through generation in attach_callback.h.
-// Pointers are owned by the active callback.
+// C layout in attach_callback.h. Pointers are owned by the active callback.
 #[repr(C)]
 pub struct Override {
     pub set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
@@ -48,7 +47,7 @@ pub struct Callbacks {
     pub suppressed: bool,
     pub generation: u64,
     pub signal: *mut core::ffi::c_void,
-    pub signal_depth: AtomicU32,
+    pub signal_depth: u32,
     pub cpu_context: *const u64,
     pub next_callback: *mut core::ffi::c_void,
 }
@@ -148,14 +147,6 @@ core::arch::global_asm!(
     ".quad __tlv_bootstrap, 0, _bpftime_guard_data",
     ".text"
 );
-// Odd values are never readable. A tagged slot retains its provenance so
-// child reset can preserve the reservation before initialization completes.
-const _: () = assert!(align_of::<Local>() >= 2);
-const IN_PROGRESS: *mut Local = core::ptr::without_provenance_mut(1);
-const EXHAUSTED: *mut Local = core::ptr::without_provenance_mut(3);
-// Child reset cancels an unpinned claim, but must leave an outer reset alone.
-const CLAIMING: *mut Local = core::ptr::without_provenance_mut(5);
-
 #[inline]
 fn local() -> Option<&'static Local> {
     // Only this thread and its signal handlers see the aligned TLS word.
@@ -165,7 +156,7 @@ fn local() -> Option<&'static Local> {
         p = claim(guard);
     }
     // Only a claimed slot can be dereferenced, including after a lost claim.
-    return_if!(p.addr() & 1 != 0, None);
+    return_if!(p == core::ptr::dangling_mut(), None);
     unsafe { p.as_ref() }
 }
 #[cfg(target_os = "linux")]
@@ -173,43 +164,19 @@ fn next_owner(old: u64, tid: u32) -> u64 {
     ((old >> 32) + 1) << 32 | u64::from(tid)
 }
 
+// The guard is private to this thread and can only contain a slot it owns,
+// null, or the in-progress/disabled sentinel.
 #[cold]
 fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
-    loop {
-        if let Err(p) = guard.compare_exchange(null_mut(), CLAIMING, AcqRel, Acquire) {
-            return p;
-        }
-        let p = reserve(guard).map_or(EXHAUSTED, |s| s.state.get());
-        // Pin before the first write. Reset may already have released this
-        // reservation and another child thread may own it. Never undo its CAS.
-        if let Err(current) = pin(guard, p) {
-            if current.is_null() {
-                continue;
-            }
-            return current;
-        }
-        return_if!(p == EXHAUSTED, p);
-        // Leave the helper TID zero until first use, even if fork interrupts publication.
-        unsafe {
-            p.write_bytes(0, 1);
-            (*p).execution.init();
-        }
-        guard.store(p, Release);
+    if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
+    {
         return p;
     }
-}
-
-fn pin(guard: &AtomicPtr<Local>, p: *mut Local) -> Result<*mut Local, *mut Local> {
-    // EXHAUSTED is already odd and stays cached until the next child reset.
-    guard.compare_exchange(CLAIMING, p.map_addr(|a| a | 1), AcqRel, Acquire)
-}
-
-fn reserve(guard: &AtomicPtr<Local>) -> Option<&'static ThreadSlot> {
     let key = core::ptr::from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
     let tid = match super::helpers::tid() as i32 {
         t @ 1.. => t as u32,
-        _ => return None,
+        _ => return null_mut(),
     };
     let first = ((key >> 12) ^ (key >> 3)) % THREADS.len();
     for slot in THREADS.iter().cycle().skip(first).take(THREADS.len()) {
@@ -237,9 +204,20 @@ fn reserve(guard: &AtomicPtr<Local>) -> Option<&'static ThreadSlot> {
         if tag.compare_exchange(old, next, AcqRel, Relaxed).is_err() {
             continue;
         }
-        return Some(slot);
+        let p = slot.state.get();
+        unsafe {
+            p.write_bytes(0, 1);
+            (*p).execution.init();
+            #[cfg(target_os = "linux")]
+            {
+                (*(*p).helpers.get()).tid = tid;
+            }
+        }
+        guard.store(p, Release);
+        return p;
     }
-    None
+    // At live capacity, keep this guard disabled to avoid scanning on every event.
+    null_mut()
 }
 #[cfg(all(
     test,
@@ -250,12 +228,12 @@ pub(crate) fn fill_slots() {
     let guards = [const { AtomicPtr::new(null_mut()) }; THREADS.len()];
     for guard in &guards {
         let p = claim(guard);
-        assert_ne!(p, EXHAUSTED, "early slot exhaustion");
+        assert!(!p.is_null(), "early slot exhaustion");
         unsafe { (*(*p).callbacks.get()).depth = 1 };
     }
     let exhausted = AtomicPtr::new(null_mut());
-    assert_eq!(claim(&exhausted), EXHAUSTED);
-    assert_eq!(exhausted.load(Acquire), EXHAUSTED);
+    assert!(claim(&exhausted).is_null());
+    assert_eq!(exhausted.load(Acquire), core::ptr::dangling_mut());
 }
 pub fn tls() -> *mut ThreadState {
     local().map_or(null_mut(), |t| t.helpers.get())
@@ -302,20 +280,8 @@ pub fn bpftime_callback_state() -> *mut Callbacks {
 extern "C" fn fixture_state() -> *mut Callbacks {
     bpftime_callback_state()
 }
-fn begin_reset(guard: &AtomicPtr<Local>) -> (*mut Local, bool) {
-    // Only the reset that takes ownership may reopen the guard after the scan.
-    match guard.try_update(AcqRel, Acquire, |p| {
-        (p.is_null() || p == CLAIMING || p == EXHAUSTED).then_some(IN_PROGRESS)
-    }) {
-        Ok(_) => (null_mut(), true),
-        Err(p) => (p, false),
-    }
-}
-
 // Called only by the child fork handler.
 pub(crate) unsafe fn reset_identity() {
-    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
-    let (raw, acquired) = begin_reset(guard);
     // The survivor keeps its active callback, execution scope and pinned frames.
     PROCESS.pid.store(0, Relaxed);
     PROCESS.host_pid.store(0, Relaxed);
@@ -323,143 +289,20 @@ pub(crate) unsafe fn reset_identity() {
     PROCESS.cgroup.store(0, Relaxed);
     PROCESS.ino.store(0, Relaxed);
     PROCESS.dev.store(0, Relaxed);
-    PROCESS.fork_gen.fetch_add(1, AcqRel);
-    unsafe { reset_slots(&THREADS, raw) };
-    if acquired {
-        guard.store(null_mut(), Release);
-    }
-}
-
-// Called with the surviving thread's guard held for the entire scan.
-unsafe fn reset_slots(slots: &[ThreadSlot], raw: *mut Local) {
-    // Untag the pinned slot. IN_PROGRESS (a nested reset) maps to null.
-    let survivor = raw.map_addr(|a| a & !1);
-    for slot in slots {
+    PROCESS.fork_gen.fetch_add(1, Relaxed);
+    // Do not claim a parent's slot just to discard it.
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
+    let survivor = guard.load(Acquire);
+    for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
         if slot.state.get() == survivor {
-            // A tagged survivor may be partway through zeroing Local.
-            if raw == survivor {
-                unsafe { (*survivor).helpers.get().write_bytes(0, 1) };
-            }
+            unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
-            let _ = slot.owner.compare_exchange(
-                old,
-                next_owner(old, super::helpers::tid()),
-                Relaxed,
-                Relaxed,
-            );
+            slot.owner
+                .store(next_owner(old, super::helpers::tid()), Relaxed);
         } else if old != 0 {
-            let _ = slot.owner.compare_exchange(old, 0, Relaxed, Relaxed);
+            slot.owner.store(0, Relaxed);
         }
     }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::{attach::owner::tests::child, sys::helpers::tid};
-
-    fn isolated(run: impl FnOnce(&AtomicPtr<Local>)) {
-        unsafe {
-            child(|| {
-                reset_identity();
-                run(&*crate::tls!("bpftime_guard", AtomicPtr<Local>));
-                true
-            });
-        }
-    }
-
-    fn candidate(guard: &AtomicPtr<Local>) -> &'static ThreadSlot {
-        reserve(guard).unwrap_or_else(|| panic!("no free thread slot"))
-    }
-
-    fixture!(isolated, reset_interrupts_unpublished_claim, |guard| {
-        guard.store(CLAIMING, Release);
-        let first = candidate(guard);
-        let pending = candidate(guard);
-        let p = pending.state.get();
-        unsafe {
-            (*(*p).callbacks.get()).depth = 7;
-            child(|| {
-                reset_identity();
-                assert_eq!(pin(guard, p), Err(null_mut()));
-                assert_eq!(pending.owner.load(Acquire), 0);
-                assert_eq!((*(*p).callbacks.get()).depth, 7);
-
-                // The child's lease lookup can win the retry before claim resumes.
-                let lease = leases().unwrap_or_else(|| panic!("missing child slot"));
-                assert_eq!(pin(guard, p), Err(first.state.get()));
-                let current = &*first.state.get();
-                assert_eq!(bpftime_callback_state(), current.callbacks.get());
-                core::ptr::eq(lease, &current.leases) && first.owner.load(Acquire) as u32 == tid()
-            });
-        }
-    });
-
-    fn pinned(guard: &AtomicPtr<Local>) -> &'static ThreadSlot {
-        guard.store(CLAIMING, Release);
-        let slot = candidate(guard);
-        assert!(pin(guard, slot.state.get()).is_ok());
-        slot
-    }
-
-    fixture!(isolated, reset_preserves_initializing_slot, |guard| {
-        let slot = pinned(guard);
-        let p = slot.state.get();
-        // Pause the zero-fill immediately before the cached TID.
-        let split = core::mem::offset_of!(Local, helpers) + core::mem::offset_of!(ThreadState, tid);
-        let parent = tid();
-        unsafe {
-            (*(*p).helpers.get()).tid = parent;
-            p.cast::<u8>().write_bytes(0, split);
-            child(|| {
-                reset_identity();
-                assert_eq!((*(*p).helpers.get()).tid, parent);
-                assert_eq!(slot.owner.load(Acquire) as u32, tid());
-                assert_eq!(guard.load(Acquire), p.map_addr(|a| a | 1));
-                assert!(bpftime_callback_state().is_null() && leases().is_none());
-                p.cast::<u8>()
-                    .add(split)
-                    .write_bytes(0, size_of::<Local>() - split);
-                (*p).execution.init();
-                guard.store(p, Release);
-                (*tls()).tid == 0 && tid() != parent
-            });
-        }
-        // Repeat reset here so a live sibling can probe the same candidate.
-        unsafe { reset_identity() };
-        crate::tests::parallel(1, |_| {
-            assert!(!core::ptr::eq(candidate(guard), slot));
-        });
-    });
-
-    fixture!(isolated, reset_just_before_publication, |guard| {
-        let p = pinned(guard).state.get();
-        PROCESS.fork_ready.store(true, Release);
-        unsafe {
-            p.write_bytes(0, 1);
-            (*p).execution.init();
-            child(|| {
-                reset_identity();
-                guard.store(p, Release);
-                assert_eq!((*tls()).tid, 0);
-                crate::identity() as u32 == tid() && (*tls()).tid == tid()
-            });
-        }
-    });
-
-    fixture!(isolated, reset_nested_keeps_guard, |guard| {
-        assert!(guard.load(Acquire).is_null());
-        let (raw, acquired) = begin_reset(guard);
-        assert!(acquired);
-        let (head, tail) = THREADS.split_at(THREADS.len() / 2);
-        unsafe { reset_slots(head, raw) };
-        unsafe { reset_identity() };
-        assert_eq!(guard.load(Acquire), IN_PROGRESS);
-        assert!(bpftime_callback_state().is_null() && leases().is_none());
-        unsafe { reset_slots(tail, raw) };
-        guard.store(null_mut(), Release);
-        assert!(!bpftime_callback_state().is_null());
-        assert_eq!(unsafe { (*tls()).tid }, 0);
-    });
+    let _ = guard.compare_exchange(core::ptr::dangling_mut(), null_mut(), Release, Relaxed);
 }

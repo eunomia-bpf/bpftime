@@ -18,9 +18,8 @@ use core::{cell::Cell, ffi::CStr, mem::MaybeUninit, ptr::null_mut};
 pub(super) struct Dispatch;
 impl Drop for Dispatch {
     fn drop(&mut self) {
-        let state = bpftime_callback_state();
-        if !state.is_null() {
-            unsafe { (*state).depth = 0 };
+        if let Some(state) = unsafe { bpftime_callback_state().as_mut() } {
+            state.depth = 0;
         }
     }
 }

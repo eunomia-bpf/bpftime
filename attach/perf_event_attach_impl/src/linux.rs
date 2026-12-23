@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-use bpftime_attach_common::Str as Name;
 pub use bpftime_attach_common::{linux, linux::raw};
 pub mod os;
 mod sample;
@@ -7,7 +6,7 @@ mod tls;
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, CStr},
-    ptr::{null, NonNull},
+    ptr::null,
     sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
 };
 use os::*;
@@ -16,6 +15,7 @@ use tls::Tls;
 
 const SECOND: u64 = 1_000_000_000;
 type Ptr = *mut u8;
+type Name = *const c_char;
 type Comm = [c_char; 16];
 use bpftime_runtime::*;
 #[allow(unsafe_code)]
@@ -70,8 +70,8 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
             let n = s.ctx_len as usize;
             if s.target_ticket != 0 && n > 0 && n <= s.ctx_buf.len() {
                 let mut data = s.ctx_buf;
-                let prev =
-                    unsafe { core::mem::replace(&mut (*tls).depth, s.tail_call_depth.into()) };
+                let depth = unsafe { &raw mut (*tls).depth };
+                let prev = unsafe { depth.replace(s.tail_call_depth.into()) };
                 let vcpu = ring.real_ncpu as i32 + i;
                 let saved = override_vcpu(if s.tail_call_depth > 0 { vcpu } else { -1 });
                 let sample = PerfSample {
@@ -92,7 +92,7 @@ unsafe fn drain_async(ctx: Ptr) -> usize {
                 };
                 let fd = s.target_prog_fd;
                 unsafe { exec_sample(ctx.cast(), fd, s.target_ticket, &sample, &mut data[..n]) };
-                unsafe { (*tls).depth = prev };
+                unsafe { depth.write(prev) };
                 restore_vcpu(saved);
             }
             drained += 1;
@@ -178,9 +178,9 @@ pub fn bpftime_perf_event_new() -> *mut Sampler {
 /// The caller owns the sampler and has stopped all users.
 #[allow(unsafe_code)]
 pub unsafe fn bpftime_perf_event_drop(s: *mut Sampler) {
-    if let Some(base) = NonNull::new(s) {
-        let mapping = Mapping { base, len: 1 };
-        unsafe { mapping.base.drop_in_place() };
+    if !s.is_null() {
+        unsafe { s.drop_in_place() };
+        unsafe { unmap(s, size_of::<Sampler>()) };
     }
 }
 #[allow(unsafe_code)]

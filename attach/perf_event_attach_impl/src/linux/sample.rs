@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::linux::OwnedFd;
 
 impl State {
     pub(super) fn reconcile(&mut self, now: u64) {
@@ -123,9 +122,10 @@ impl State {
 
 pub(super) struct Entry {
     task: Task,
-    ring: Mapping<u8>,
-    _fd: OwnedFd,
+    fd: isize,
+    base: Ptr,
     page: usize,
+    size: usize,
     tail: u64,
     clock: bool,
     name: Comm,
@@ -134,6 +134,12 @@ pub(super) struct Entry {
 const MASK: u64 = 0xff0fff;
 #[cfg(target_arch = "aarch64")]
 const MASK: u64 = (1 << 33) - 1;
+impl Drop for Entry {
+    fn drop(&mut self) {
+        unsafe { unmap(self.base, self.page + self.size) };
+        close(self.fd);
+    }
+}
 impl Entry {
     fn open(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Self, i32> {
         let s = task.spec;
@@ -159,24 +165,29 @@ impl Entry {
             attr[11] = stack as u64;
             fd = open(&attr);
         }
-        let fd = unsafe { OwnedFd::from_raw(fd as i32) }.ok_or(0)?;
+        return_if!(fd < 0, Err(0));
         let min = min_ring_pages(stack, page);
-        let ring = loop {
-            match Mapping::new((pages + 1) * page, fd.as_raw() as isize) {
-                Ok(ring) => break ring,
-                Err(-1) if pages > min => pages /= 2,
-                Err(err) => return Err(err),
+        loop {
+            let size = pages * page;
+            let base = map(page + size, fd);
+            if base > 0 {
+                return Ok(Self {
+                    task,
+                    fd,
+                    base: base as Ptr,
+                    page,
+                    size,
+                    tail: 0,
+                    clock,
+                    name: comm(task.pid, task.tid),
+                });
             }
-        };
-        Ok(Self {
-            task,
-            ring,
-            _fd: fd,
-            page,
-            tail: 0,
-            clock,
-            name: comm(task.pid, task.tid),
-        })
+            if base != -1 || pages <= min {
+                close(fd);
+                return Err(base as i32);
+            }
+            pages /= 2;
+        }
     }
 }
 
@@ -287,16 +298,14 @@ impl State {
             }
             // The collector owns the mapping. Only copy published bytes before releasing tail.
             // perf_event_mmap_page publishes data_head and data_tail at 1024.
-            let base = e.ring.base.as_ptr();
-            let size = e.ring.len - e.page;
-            let [published, consumed] = unsafe { &*base.add(1024).cast::<[AtomicU64; 2]>() };
+            let [published, consumed] = unsafe { &*e.base.add(1024).cast::<[AtomicU64; 2]>() };
             let head = published.load(Acquire);
             let read = |tail: u64, out: &mut [u8]| {
-                let pos = tail as usize & (size - 1);
-                let (a, b) = out.split_at_mut(out.len().min(size - pos));
+                let pos = tail as usize & (e.size - 1);
+                let (a, b) = out.split_at_mut(out.len().min(e.size - pos));
                 // Borrow only published ranges. The producer owns the rest.
                 unsafe {
-                    let ring = base.add(e.page);
+                    let ring = e.base.add(e.page);
                     a.copy_from_slice(core::slice::from_raw_parts(ring.add(pos), a.len()));
                     b.copy_from_slice(core::slice::from_raw_parts(ring, b.len()));
                 }
@@ -312,7 +321,7 @@ impl State {
                 read(e.tail, &mut header);
                 let [a, b, c, d, _, _, lo, hi] = header;
                 let len = u16::from_ne_bytes([lo, hi]) as usize;
-                if len < 8 || len > size || len as u64 > head - e.tail {
+                if len < 8 || len > e.size || len as u64 > head - e.tail {
                     e.tail = head;
                     break;
                 }
