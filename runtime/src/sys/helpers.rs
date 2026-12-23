@@ -25,6 +25,14 @@ pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
     super::raw(nr, [dir, path.as_ptr() as usize, a, b, 0, 0])
 }
 #[cfg(target_os = "linux")]
+pub(crate) fn single_threaded() -> bool {
+    // procfs counts "." and ".." plus one directory per live thread.
+    bpftime_attach_common::linux::stat(-100, c"/proc/self/task").is_some_and(|st| {
+        let links = if X86 { st[2] } else { st[2] >> 32 };
+        links == 3
+    })
+}
+#[cfg(target_os = "linux")]
 pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
     let st = some_or_return!(bpftime_attach_common::linux::stat(-100, path), 0);
     if let Some(d) = dev {

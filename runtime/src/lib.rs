@@ -174,14 +174,14 @@ pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
 static START: unsafe extern "C" fn() = startup;
 unsafe extern "C" fn startup() {
     extern "C" {
-        fn pthread_atfork(a: usize, b: usize, c: unsafe extern "C" fn()) -> i32;
+        fn pthread_atfork(a: extern "C" fn(), b: usize, c: unsafe extern "C" fn()) -> i32;
     }
     #[cfg(target_os = "linux")]
     sys::helpers::init_vdso();
     defaults();
     PROCESS
         .fork_ready
-        .store(pthread_atfork(0, 0, after_fork) == 0, Release);
+        .store(pthread_atfork(before_fork, 0, after_fork) == 0, Release);
 }
 
 #[cfg(test)]

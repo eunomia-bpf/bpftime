@@ -3,11 +3,13 @@
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-use bpftime_runtime::*;
+use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
 use core::ffi::{c_char, c_void, CStr};
 use core::fmt::NumBuffer;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering::*};
+#[cfg(target_os = "linux")]
+use core::sync::atomic::AtomicI32;
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 
 use bpftime_attach_base::{suppress_callbacks, tls};
 #[cfg(target_os = "linux")]
@@ -24,7 +26,6 @@ use session::*;
 type Args = *const c_char;
 type Ptr = *mut c_void;
 static PRELOAD_CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ACTIVE: AtomicI32 = AtomicI32::new(0);
 #[no_mangle]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
@@ -61,7 +62,15 @@ extern "C" fn fini() {
     unsafe {
         #[cfg(target_os = "linux")]
         stop_agent_ipc();
-        if state() == IDLE || child(getpid()) {
+        let pid = getpid();
+        if state() == IDLE {
+            return;
+        }
+        if child(pid) {
+            // Never wait on an inherited updater or tear down parent backends.
+            if ACTIVE.swap(0, AcqRel) == pid && bpftime_global_shm_is_initialized() {
+                leave_shm(pid, false);
+            }
             return;
         }
         let clock = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
@@ -73,11 +82,12 @@ extern "C" fn fini() {
             sched_yield();
             true
         }) {
+            ACTIVE.store(0, Release);
             bpftime_attach_base::process_attach_callbacks_suppressed.store(true, Release);
             #[cfg(target_os = "linux")]
             bpftime_trace_end();
             if !PRELOAD_CTX.load(Acquire).is_null() && bpftime_global_shm_is_initialized() {
-                leave_shm(getpid(), false);
+                leave_shm(pid, false);
             }
         }
     }
@@ -179,7 +189,7 @@ unsafe fn arm(ctx: Ptr) -> i32 {
 }
 
 unsafe fn update_session(op: i32, data: Args) -> i32 {
-    if child(getpid()) {
+    if op != LATE && child(getpid()) {
         return INVALID;
     }
     update(pthread_self(), || {
