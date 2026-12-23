@@ -6,7 +6,7 @@ use crate::sys::platform::tls;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 impl vm::ProgState {
     pub fn reset(&mut self, aot: bool) {
-        self.signal_ready = false;
+        self.signal_ready.store(false, Release);
         self.aot = aot;
         self.async_bits = 0;
         self.async_cache.store(0, Relaxed);

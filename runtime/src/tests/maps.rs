@@ -574,6 +574,32 @@ fn program(name: &CStr, code: &mut [u64], run: impl FnOnce(&mut ProgState)) {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fixture! { in_shm, signal_load_with_live_program, || unsafe {
+    let vm = (*bpftime_config()).vm_name.as_ptr();
+    for backend in [null(), vm] {
+        program(c"signal", &mut [0xb7 | (42 << 32), 0x95], |p| {
+            bpftime_rs_prog_init(p, vm);
+            assert_eq!(bpftime_rs_load(p, false, backend), 0);
+            let shared = ptr(p) as usize;
+            parallel(2, |writer| {
+                let p = &*(shared as *const ProgState);
+                let mut result = 0;
+                if writer == 1 {
+                    assert_eq!(rs_exec(p, null_mut(), 0, &mut result, true, null()), -ENOTSUP as i32);
+                    assert_eq!(rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
+                    assert_eq!(rs_exec(p, null_mut(), 0, &mut result, true, null()), 0);
+                } else {
+                    for _ in 0..1024 {
+                        assert_eq!(rs_exec(p, null_mut(), 0, &mut result, false, null()), 0);
+                    }
+                }
+                assert_eq!(result, 42);
+            });
+        });
+    }
+}}
+
 fixture! { in_shm, device_helpers_bypass_host_registration, || unsafe {
     let vm = (*bpftime_config()).vm_name.as_ptr();
     for (name, id, jit) in [
