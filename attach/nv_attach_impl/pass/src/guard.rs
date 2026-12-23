@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use std::fmt::Write;
 
 const BASE: &str = "%rd_ptx_instr_base";

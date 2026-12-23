@@ -100,7 +100,10 @@ impl View {
             self.ctx = prev;
         } else {
             let preferred = preferred_device();
-            let count = output(|n| cuDeviceGetCount(n)).unwrap_or_default();
+            let mut count = 0;
+            if cuDeviceGetCount(&mut count) != 0 {
+                count = 0;
+            }
             for index in preferred
                 .into_iter()
                 .chain((0..count.max(1)).filter(|&i| Some(i) != preferred))
@@ -331,7 +334,8 @@ fn primary(index: i32) -> Option<(i32, usize)> {
     Some((dev, ctx))
 }
 fn current() -> Option<usize> {
-    output(|p| cuCtxGetCurrent(p))
+    let mut ctx = 0;
+    (cuCtxGetCurrent(&mut ctx) == 0).then_some(ctx)
 }
 pub fn ensure_context() {
     if current().is_some_and(|c| c != 0) {
@@ -363,7 +367,10 @@ pub fn map_context() {
 
 #[forbid(unsafe_code)]
 pub fn compute_capability() -> Option<i32> {
-    let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
+    let mut dev = 0;
+    if cuCtxGetDevice(&mut dev) != 0 {
+        dev = default_device()?;
+    }
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
     let attr = |id| output(|p| cuDeviceGetAttribute(p, id, dev));
     Some(10 * attr(75)? + attr(76)?)

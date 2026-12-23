@@ -101,7 +101,7 @@ extern "C" {
         cb: unsafe extern "C" fn(&Module, usize, *mut ()) -> i32,
         data: *mut (),
     ) -> i32;
-    fn dladdr(addr: usize, info: *mut DlInfo) -> i32;
+    fn dladdr(addr: usize, info: &mut DlInfo) -> i32;
 }
 #[derive(Default)]
 pub struct Images {
@@ -118,14 +118,15 @@ impl Images {
     // Copy loader-owned storage before taking the runtime lock.
     pub fn dynamic_symbol(addr: usize) -> Option<CString> {
         let mut info = DlInfo::default();
-        if addr == 0
-            || unsafe { dladdr(addr, &mut info) } == 0
-            || info.addr != addr
-            || info.name.is_null()
-        {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr(info.name) };
+        // dladdr fills info and owns the returned NUL-terminated name.
+        let name = unsafe {
+            (addr != 0
+                && dladdr(addr, &mut info) != 0
+                && info.addr == addr
+                && !info.name.is_null())
+            .then_some(())?;
+            CStr::from_ptr(info.name)
+        };
         (!name.is_empty()).then(|| name.to_owned())
     }
     #[forbid(unsafe_code)]
@@ -150,11 +151,11 @@ impl Images {
 unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
     let images = &mut *data.cast::<Images>();
     let path = if m.path.is_null() || *m.path == 0 {
-        c"/proc/self/exe".as_ptr()
+        c"/proc/self/exe"
     } else {
-        m.path
+        CStr::from_ptr(m.path)
     };
-    let path = OsStr::from_bytes(CStr::from_ptr(path).to_bytes());
+    let path = OsStr::from_bytes(path.to_bytes());
     let Some(mut elf) = File::open(path).ok().and_then(open) else {
         return 0;
     };
@@ -164,7 +165,9 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
     }
     // Inspect only readable PT_LOAD extents, including wrapper targets.
     let headers = std::slice::from_raw_parts(m.headers, m.count as usize);
-    let available = |addr: usize| {
+    // Borrow only the readable part of this image until the callback returns.
+    let mapped = |addr: usize, size: usize| {
+        (addr != 0 && size <= isize::MAX as usize).then_some(())?;
         headers
             .iter()
             .map(host::program)
@@ -175,37 +178,35 @@ unsafe extern "C" fn collect(m: &Module, _: usize, data: *mut ()) -> i32 {
                     .checked_sub(addr.checked_sub(start)?)
                     .filter(|&n| n > 0)
             })
-            .unwrap_or(0)
+            .and_then(|n| {
+                let len = n.min(size);
+                addr.checked_add(len)?;
+                Some(std::slice::from_raw_parts(addr as *const u8, len))
+            })
     };
-    let mut send = |addr: usize, size: usize| {
-        if size < 16 {
-            return;
-        }
-        let bytes = std::slice::from_raw_parts(addr as *const u8, size.min(MAX_FATBIN));
-        let bytes = fatbin(bytes);
-        if !bytes.is_empty() {
-            images.bins.push(bytes.to_vec())
+    let mut send = |bytes: &[u8]| {
+        let bin = fatbin(bytes);
+        if !bin.is_empty() {
+            images.bins.push(bin.to_vec());
         }
     };
     elf.named(|name, offset, len| {
-        if offset == 0 || len == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment") {
+        if offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment") {
             return;
         }
         let Some(addr) = m.base.checked_add(offset) else {
             return;
         };
-        if len > available(addr) || len > isize::MAX as usize {
+        let Some(bytes) = mapped(addr, len).filter(|b| b.len() == len) else {
             return;
-        }
+        };
         if name == c".nv_fatbin" {
-            return send(addr, len);
+            return send(bytes);
         }
-        let bytes = std::slice::from_raw_parts(addr as *const u8, len);
         for w in bytes.windows(24).step_by(8) {
             if word(w, 0, 4) == 0x466243b1 {
-                let p = word(w, 8, 8);
-                if p != 0 {
-                    send(p, available(p))
+                if let Some(bin) = mapped(word(w, 8, 8), MAX_FATBIN) {
+                    send(bin);
                 }
             }
         }

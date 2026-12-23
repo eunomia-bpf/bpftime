@@ -200,19 +200,11 @@ pub fn trampoline(body: &str) -> String {
         .rsplit_once(")\";")
         .unwrap()
         .0;
-    let prefixes = [".version", ".target", ".address_size", "//"];
-    let mut seen = [false; 4];
-    let mut out = String::with_capacity(code.len() + body.len());
-    for line in code.lines().chain(body.lines()) {
-        if let Some(i) = prefixes.iter().position(|p| line.starts_with(p)) {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    crate::protocol::headers(
+        code.lines().chain(body.lines()),
+        code.len() + body.len(),
+        true,
+    )
 }
 
 #[test]

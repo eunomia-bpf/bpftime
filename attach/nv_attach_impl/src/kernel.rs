@@ -9,13 +9,13 @@ use std::{
     sync::Mutex,
 };
 
-extern "C" {
-    fn bpf_map_get_fd_by_id(id: u32) -> i32;
-    fn bpf_obj_get_info_by_fd(fd: i32, info: *mut u32, len: *mut u32) -> i32;
-    fn bpf_map_lookup_elem(fd: i32, key: *const u8, value: *mut u8) -> i32;
-    fn bpf_map_update_elem(fd: i32, key: *const u8, value: *const u8, flags: u64) -> i32;
-    fn bpf_map_delete_elem(fd: i32, key: *const u8) -> i32;
-    fn getpagesize() -> i32;
+unsafe extern "C" {
+    safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
+    fn bpf_obj_get_info_by_fd(fd: i32, info: &mut [u32; 6], len: &mut u32) -> i32;
+    fn bpf_map_lookup_elem(fd: i32, key: &u32, value: *mut u8) -> i32;
+    fn bpf_map_update_elem(fd: i32, key: &u32, value: *const u8, flags: u64) -> i32;
+    fn bpf_map_delete_elem(fd: i32, key: &u32) -> i32;
+    safe fn getpagesize() -> i32;
     pub fn mmap(
         p: *mut c_void,
         len: usize,
@@ -88,7 +88,7 @@ impl Array {
             }
         }
         *slot = Slot::Empty;
-        let fd = unsafe { bpf_map_get_fd_by_id(self.id) };
+        let fd = bpf_map_get_fd_by_id(self.id);
         if fd < 0 {
             return Err(if fd == -1 {
                 -std::io::Error::last_os_error().raw_os_error().unwrap_or(1)
@@ -100,17 +100,17 @@ impl Array {
         // bpf_map_info through map_flags.
         let mut info = [0u32; 6];
         let mut len = size_of_val(&info) as u32;
-        let rc = unsafe { bpf_obj_get_info_by_fd(fd, info.as_mut_ptr(), &mut len) };
+        let rc = unsafe { bpf_obj_get_info_by_fd(fd, &mut info, &mut len) };
         if rc < 0 {
             return Err(rc);
         }
-        if info[3] != self.size || info[4] != self.count {
+        if info[2] != 4 || info[3] != self.size || info[4] != self.count {
             return Err(-22);
         }
         let bytes = (self.size as usize)
             .next_multiple_of(8)
             .checked_mul(self.count as usize)
-            .and_then(|n| n.checked_next_multiple_of(unsafe { getpagesize() } as usize))
+            .and_then(|n| n.checked_next_multiple_of(getpagesize() as usize))
             .ok_or(-7)?;
         // A read-only descriptor falls back to descriptor operations.
         let addr = unsafe { mmap(ptr::null_mut(), bytes, 3, 1, fd, 0) } as usize;
@@ -143,15 +143,14 @@ impl Array {
             })
             .unwrap_or(0)
     }
-    pub unsafe fn access(p: *mut Self, key: *const u8, op: Op) -> Result<*mut u8, i32> {
+    pub unsafe fn access(p: *mut Self, i: u32, op: Op) -> Result<*mut u8, i32> {
         let array = &*p;
-        let i = key.cast::<u32>().read_unaligned();
         if i >= array.count {
             return Err(-2);
         }
         let size = array.size as usize;
-        let direct = |base: *mut u8, stride| {
-            let p = base.add(i as usize * stride);
+        let direct = |base: *mut u8| {
+            let p = base.add(i as usize * size);
             match op {
                 Op::Lookup => (),
                 Op::Update(src, _) => ptr::copy(src, p, size),
@@ -160,17 +159,17 @@ impl Array {
             Ok(p)
         };
         if !array.external {
-            return direct(array.data(p), size);
+            return direct(array.data(p));
         }
         array.with_view(|v| {
             if v.base != 0 {
-                return direct(v.base as _, size);
+                return direct(v.base as _);
             }
             let fd = v.fd.as_raw_fd();
             let rc = match op {
-                Op::Lookup => bpf_map_lookup_elem(fd, key, array.data(p)),
-                Op::Update(src, flags) => bpf_map_update_elem(fd, key, src, flags),
-                Op::Delete => bpf_map_delete_elem(fd, key),
+                Op::Lookup => bpf_map_lookup_elem(fd, &i, array.data(p)),
+                Op::Update(src, flags) => bpf_map_update_elem(fd, &i, src, flags),
+                Op::Delete => bpf_map_delete_elem(fd, &i),
             };
             (rc >= 0).then(|| array.data(p)).ok_or(rc)
         })?
