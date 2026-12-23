@@ -6,12 +6,12 @@ use crate::{
     runtime::{self, cuLaunchKernel},
     Addr, OnDrop, Str,
 };
-use bpftime_attach_common::{elf::MAGIC, maps};
+use bpftime_attach_common::maps;
 use bpftime_runtime::return_if;
 use std::{
     ffi::CStr,
     ptr::null_mut,
-    sync::atomic::{AtomicUsize, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 
 type Callback = unsafe extern "C" fn(usize, usize);
@@ -41,6 +41,20 @@ extern "C" {
     fn cudaStreamIsCapturing(stream: usize, status: &mut i32) -> i32;
 }
 const UNKNOWN: i32 = 999;
+const REG_FATBIN: usize = 0;
+const REG_FUNC: usize = 1;
+const REG_VAR: usize = 2;
+const REG_END: usize = 3;
+const MEMCPY_TO_SYM: usize = 4;
+const MEMCPY_TO_SYM_ASYNC: usize = 5;
+const MOD_LOAD_DATA: usize = 6;
+const MOD_LOAD_DATA_EX: usize = 7;
+const MOD_GET_FUNC: usize = 8;
+const MOD_UNLOAD: usize = 9;
+const LIB_LOAD_DATA: usize = 10;
+const LIB_GET_KERNEL: usize = 11;
+const KERN_GET_FUNC: usize = 12;
+const LIB_UNLOAD: usize = 13;
 static ORIGINAL: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 // Derive the original ABI from the replacement, including the argument
 // prefixes that differ between graph operations.
@@ -77,6 +91,10 @@ impl Hooks {
             c"cuModuleLoadDataEx",
             c"cuModuleGetFunction",
             c"cuModuleUnload",
+            c"cuLibraryLoadData",
+            c"cuLibraryGetKernel",
+            c"cuKernelGetFunction",
+            c"cuLibraryUnload",
         ];
         let replacements = [
             (c"cudaLaunchKernel", launch::<0> as *const ()),
@@ -110,7 +128,7 @@ impl Hooks {
             gum_interceptor_begin_transaction(gum);
             let _transaction = OnDrop(|| gum_interceptor_end_transaction(gum));
             for (i, name) in notifications.iter().enumerate() {
-                let addr = if i == 0 {
+                let addr = if i == REG_FATBIN {
                     symbol(usize::MAX, name).unwrap_or(0)
                 } else {
                     export(name)
@@ -118,7 +136,8 @@ impl Hooks {
                 if addr == 0 {
                     continue;
                 }
-                let on_leave: Option<Callback> = (i == 0 || i >= 6).then_some(leave);
+                let on_leave: Option<Callback> =
+                    (i == REG_FATBIN || i >= MOD_LOAD_DATA).then_some(leave);
                 let listener = gum_make_call_listener(enter, on_leave, i, null_mut());
                 return_if!(listener == 0, None);
                 hooks.listeners.push(listener);
@@ -178,33 +197,70 @@ fn fatbin_len(addr: usize) -> usize {
         .map_or(0, |end| (end - addr).min(elf::MAX_FATBIN))
 }
 #[allow(unsafe_code)]
+unsafe fn extract_fatbin(addr: usize) -> ptx::Sources {
+    match fatbin_len(addr) {
+        0 => ptx::Sources::new(),
+        len => ptx::extract(elf::fatbin(unsafe {
+            std::slice::from_raw_parts(addr as *const u8, len)
+        })),
+    }
+}
+#[allow(unsafe_code)]
+unsafe fn extract_driver_image(addr: usize) -> Option<ptx::Sources> {
+    let len = fatbin_len(addr);
+    if len == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+    match ptx::classify_image(bytes) {
+        ptx::Image::Fatbin(slice) => Some(ptx::extract(slice)),
+        ptx::Image::FatbinWrapper(inner) => Some(unsafe { extract_fatbin(inner) }),
+        ptx::Image::Elf => {
+            static WARNED_ELF: AtomicBool = AtomicBool::new(false);
+            if !WARNED_ELF.swap(true, Relaxed) {
+                crate::log(3, "Native cubin module cannot be instrumented");
+            }
+            Some(ptx::Sources::new())
+        }
+        ptx::Image::Ptx(slice) => Some(ptx::Sources::from([("module.ptx".into(), slice.to_vec())])),
+        ptx::Image::Unknown => None,
+    }
+}
+#[allow(unsafe_code)]
 unsafe extern "C" fn enter(ic: usize, kind: usize) {
     let arg = |i| unsafe { gum_invocation_context_get_nth_argument(ic, i) };
     match kind {
-        1 | 2 if arg(3) != 0 => runtime::write(|r| {
+        REG_FUNC | REG_VAR if arg(3) != 0 => runtime::write(|r| {
             let name = unsafe { CStr::from_ptr(arg(3) as Str) };
-            r.register(arg(0), arg(1), name, kind == 2)
+            r.register(arg(0), arg(1), name, kind == REG_VAR)
         }),
-        3 => runtime::write(|r| r.end_registration(arg(0))),
-        4 | 5 => {
-            let stream = (kind == 5).then(|| arg(5));
+        REG_END => runtime::write(|r| r.end_registration(arg(0))),
+        MEMCPY_TO_SYM | MEMCPY_TO_SYM_ASYNC => {
+            let stream = (kind == MEMCPY_TO_SYM_ASYNC).then(|| arg(5));
             let (src, kind) = (arg(1) as u64, arg(4) as i32);
             with_symbol(arg(0), arg(2), arg(3), |dst, n| unsafe {
                 device::copy(dst, src, n, true, kind, stream)
             });
         }
         _ => unsafe {
+            let saved = match kind {
+                REG_FATBIN | MOD_UNLOAD | LIB_UNLOAD => [arg(0), 0, 0],
+                MOD_GET_FUNC | LIB_GET_KERNEL => [arg(0), arg(1), arg(2)],
+                MOD_LOAD_DATA | MOD_LOAD_DATA_EX | LIB_LOAD_DATA | KERN_GET_FUNC => {
+                    [arg(0), arg(1), 0]
+                }
+                _ => return,
+            };
             let p =
                 gum_invocation_context_get_listener_invocation_data(ic, size_of::<[usize; 3]>());
             return_if!(p.is_null());
-            let image = if matches!(kind, 0 | 9) { 0 } else { arg(1) };
-            let name = if kind == 8 { arg(2) } else { 0 };
-            p.write([arg(0), image, name]);
+            p.write(saved);
         },
     }
 }
 #[allow(unsafe_code)]
 unsafe extern "C" fn leave(ic: usize, kind: usize) {
+    return_if!(!runtime::hook_enabled());
     // Frida keeps the three words from enter alive through this callback.
     let (result, [out, image, name]) = unsafe {
         let result = gum_invocation_context_get_return_value(ic);
@@ -214,40 +270,35 @@ unsafe extern "C" fn leave(ic: usize, kind: usize) {
     };
     return_if!(out == 0);
     // CUDA owns the image until return. Never read past its mapping.
-    let fatbin = |addr| match fatbin_len(addr) {
-        0 => ptx::Sources::new(),
-        len => ptx::extract(elf::fatbin(unsafe {
-            std::slice::from_raw_parts(addr as *const u8, len)
-        })),
-    };
-    runtime::write(|r| {
-        let ptr = out as *const usize;
-        if kind == 0 {
-            return_if!(result == 0);
-            let data = unsafe { ptr.add(1).read_unaligned() };
-            return_if!(data == 0);
-            return r.begin_registration(result, fatbin(data));
-        }
-        return_if!(result as i32 != 0);
-        return_if!(kind == 9, r.driver_unload(out));
-        return_if!(image == 0);
-        let handle = unsafe { ptr.read_unaligned() };
-        if kind == 8 {
+    if kind == REG_FATBIN {
+        return_if!(result == 0);
+        let data = unsafe { (out as *const usize).add(1).read_unaligned() };
+        return_if!(data == 0);
+        let sources = unsafe { extract_fatbin(data) };
+        runtime::write(|r| r.begin_registration(result, sources));
+        return;
+    }
+    return_if!(result as i32 != 0);
+    if kind == MOD_UNLOAD || kind == LIB_UNLOAD {
+        runtime::driver_unload(out);
+        return;
+    }
+    return_if!(image == 0);
+    let handle = unsafe { (out as *const usize).read_unaligned() };
+    match kind {
+        MOD_GET_FUNC | LIB_GET_KERNEL => {
             return_if!(name == 0);
-            return r.driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
+            runtime::driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
         }
-        const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
-        let sources = match unsafe { (image as *const u32).read_unaligned() } {
-            elf::FATBIN_MAGIC => fatbin(image),
-            CUBIN => ptx::Sources::new(),
-            _ => {
-                let text = unsafe { CStr::from_ptr(image as Str) }.to_bytes();
-                return_if!(!text.windows(b".version".len()).any(|w| w == b".version"));
-                ptx::Sources::from([("module.ptx".into(), text.into())])
-            }
-        };
-        r.driver_load(handle, sources);
-    });
+        KERN_GET_FUNC => runtime::driver_alias_function(image, handle),
+        MOD_LOAD_DATA | MOD_LOAD_DATA_EX | LIB_LOAD_DATA => {
+            let Some(sources) = (unsafe { extract_driver_image(image) }) else {
+                return;
+            };
+            runtime::driver_load(handle, sources);
+        }
+        _ => {}
+    }
 }
 
 #[derive(Clone, Copy)]

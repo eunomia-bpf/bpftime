@@ -1,7 +1,161 @@
 //! Adapt PTX before computing its cache key. Preserve target modifiers and
 //! leave the version alone on architectures that need no upgrade.
+#![forbid(unsafe_code)]
 use crate::temp;
 use bpftime_runtime::{return_if, some_or_return};
+
+pub const MAX_PTX_HEADER: usize = 4096;
+pub const MAX_PTX_BYTES: usize = 64 << 20;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Image<'a> {
+    Fatbin(&'a [u8]),
+    FatbinWrapper(usize),
+    Elf,
+    Ptx(&'a [u8]),
+    Unknown,
+}
+
+pub fn classify_image(bytes: &[u8]) -> Image<'_> {
+    if bytes.len() < 4 {
+        return Image::Unknown;
+    }
+    match u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) {
+        0xba55ed50 => match crate::elf::fatbin(bytes) {
+            [] => Image::Unknown,
+            slice => Image::Fatbin(slice),
+        },
+        0x466243b1 => {
+            if bytes.len() < 16 {
+                return Image::Unknown;
+            }
+            let mut raw = [0u8; size_of::<usize>()];
+            raw.copy_from_slice(&bytes[8..8 + size_of::<usize>()]);
+            match usize::from_le_bytes(raw) {
+                0 => Image::Unknown,
+                ptr => Image::FatbinWrapper(ptr),
+            }
+        }
+        0x464c457f => Image::Elf,
+        _ => extract_ptx(bytes).map_or(Image::Unknown, Image::Ptx),
+    }
+}
+
+fn is_control_byte(b: u8) -> bool {
+    (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f
+}
+
+fn extract_ptx(bytes: &[u8]) -> Option<&[u8]> {
+    let header = &bytes[..bytes.len().min(MAX_PTX_HEADER)];
+    let mut i = 0;
+    loop {
+        while matches!(header.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        if header[i..].starts_with(b"//") {
+            i += 2;
+            loop {
+                let &b = header.get(i)?;
+                i += 1;
+                if b == b'\n' {
+                    break;
+                }
+                if is_control_byte(b) {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if header[i..].starts_with(b"/*") {
+            i += 2;
+            loop {
+                let &b = header.get(i)?;
+                if b == b'*' && header.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+                if is_control_byte(b) {
+                    return None;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let rest = &header[i..];
+    if !rest.starts_with(b".version") || !matches!(rest.get(b".version".len()), Some(b' ' | b'\t'))
+    {
+        return None;
+    }
+    let body = &bytes[..bytes.len().min(MAX_PTX_BYTES)];
+    let nul = body.iter().position(|&b| b == 0)?;
+    Some(&bytes[..nul])
+}
+
+#[test]
+fn classifies_ptx_and_leading_comments() {
+    let ptx = b".version 8.0\n.target sm_90\n";
+    let mut terminated = ptx.to_vec();
+    terminated.push(0);
+    assert_eq!(classify_image(&terminated), Image::Ptx(ptx.as_slice()));
+
+    let mut commented = b"// header\n\t/* block */\n.version 8.0\n.target sm_90\n".to_vec();
+    commented.push(0);
+    let body = &commented[..commented.len() - 1];
+    assert_eq!(classify_image(&commented), Image::Ptx(body));
+}
+
+#[test]
+fn classifies_ptx_larger_than_header_probe() {
+    let mut bytes = b".version 8.0\n.target sm_90\n".to_vec();
+    bytes.resize(bytes.len() + (16 << 10), b';');
+    bytes.push(0);
+    let body = &bytes[..bytes.len() - 1];
+    assert_eq!(classify_image(&bytes), Image::Ptx(body));
+}
+
+#[test]
+fn rejects_unterminated_and_non_ptx_buffers() {
+    assert_eq!(
+        classify_image(b".version 8.0\n.target sm_90\n"),
+        Image::Unknown
+    );
+    assert_eq!(classify_image(b"\x01\x02.version 8.0\0"), Image::Unknown);
+    assert_eq!(
+        classify_image(b"// bad\x01\n.version 8.0\0"),
+        Image::Unknown
+    );
+    assert_eq!(
+        classify_image(b"/* unclosed\n.version 8.0\0"),
+        Image::Unknown
+    );
+    assert_eq!(
+        classify_image(b"/* bad\x01 */\n.version 8.0\0"),
+        Image::Unknown
+    );
+    assert_eq!(classify_image(b""), Image::Unknown);
+    assert_eq!(classify_image(b"\x7fEL"), Image::Unknown);
+    assert_eq!(classify_image(b"\x7fELF"), Image::Elf);
+}
+
+#[test]
+fn classifies_fatbin_and_wrapper() {
+    let mut fatbin = vec![0u8; 24];
+    fatbin[..4].copy_from_slice(&0xba55ed50u32.to_le_bytes());
+    fatbin[6..8].copy_from_slice(&16u16.to_le_bytes());
+    fatbin[8..16].copy_from_slice(&8u64.to_le_bytes());
+    assert_eq!(classify_image(&fatbin), Image::Fatbin(&fatbin[..24]));
+    assert_eq!(classify_image(&fatbin[..20]), Image::Unknown);
+
+    let mut wrapper = vec![0u8; 16];
+    wrapper[..4].copy_from_slice(&0x466243b1u32.to_le_bytes());
+    wrapper[8..8 + size_of::<usize>()].copy_from_slice(&0x1234usize.to_le_bytes());
+    assert_eq!(classify_image(&wrapper), Image::FatbinWrapper(0x1234));
+    assert_eq!(classify_image(&wrapper[..12]), Image::Unknown);
+    wrapper[8..8 + size_of::<usize>()].fill(0);
+    assert_eq!(classify_image(&wrapper), Image::Unknown);
+}
 
 fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) {
     let Some(pos) = ptx.windows(directive.len()).position(|w| w == directive) else {
