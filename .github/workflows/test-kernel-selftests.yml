@@ -48,22 +48,32 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'eunomia-bpf/bpftime'
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-24.04"') }}
     timeout-minutes: 60
+    container:
+      image: ubuntu:24.04
+      options: --privileged --shm-size=1g
+    defaults:
+      run:
+        shell: bash
     env:
       ASSET: linux-v6.6-selftests-x86_64.tar.zst
     steps:
+      - name: Install dependencies
+        run: |
+          SUDO=""
+          [ "$(id -u)" -eq 0 ] || SUDO=sudo
+          # The fallback build_kernel_selftests.sh calls sudo directly.
+          packages=(build-essential python3 libelf-dev zlib1g-dev xz-utils curl tar zstd git ca-certificates sudo)
+          if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
+            $SUDO apt-get update -y
+            $SUDO apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+          $SUDO mkdir -p "$HOME/.config" && $SUDO chown -R "$(id -u):$(id -g)" "$HOME/.config"
       - uses: actions/checkout@v4
       - name: Initialize required submodules
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/bpftool third_party/ubpf third_party/bpftime-inline-hook
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
-      - name: Install dependencies
-        run: |
-          packages=(build-essential python3 libelf-dev zlib1g-dev xz-utils curl tar zstd)
-          if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
-            sudo apt-get update -y
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-          fi
-          sudo mkdir -p "$HOME/.config" && sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
       - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime
         run: make release
