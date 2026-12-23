@@ -249,7 +249,12 @@ fn missing_storage_fails_before_access() {
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
         assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
         assert!(stack_map(-1).is_none());
-        assert_eq!(probe_read_str(null_mut(), 1, &0), -sys::EINVAL);
+        let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
+            sys::EINVAL
+        } else {
+            crate::prog::helpers::algorithms::EFAULT
+        };
+        assert_eq!(bpf_probe_read_str(0, 1, c"".as_ptr() as u64, 0, 0), -err);
     }
 }
 
