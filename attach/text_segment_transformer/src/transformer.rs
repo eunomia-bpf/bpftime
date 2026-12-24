@@ -15,8 +15,6 @@ extern "C" {
     fn dlsym(handle: Addr, name: Str) -> Addr;
     fn dlopen(name: Str, flags: i32) -> Addr;
     fn dlmopen(ns: isize, name: Str, flags: i32) -> Addr;
-    #[cfg(target_arch = "x86_64")]
-    fn call_orig_syscall();
 }
 
 // Keep the two exported TLS slots even on architectures without a trampoline.
@@ -34,6 +32,17 @@ core::arch::global_asm!(
     .popsection
 "#
 );
+
+// Ordinary calls can use the same kernel ABI as the other Linux backends.
+#[cfg(target_arch = "x86_64")]
+bpftime_attach_common::syscall_entry! {
+    #[no_mangle]
+    call_orig_syscall(call) {
+        let [nr, a, b, c, d, e, f, ..] = call;
+        let args = [a, b, c, d, e, f].map(|v| v as usize);
+        unsafe { bpftime_attach_common::sys::raw(nr as usize, args) as i64 }
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(call_orig_syscall as Addr);

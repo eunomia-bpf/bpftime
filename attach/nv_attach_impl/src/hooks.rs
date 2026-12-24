@@ -1,7 +1,7 @@
 //! CUDA registration notifications and process-wide replacement trampolines.
 use crate::{device, elf, passes::symbol, ptx, runtime, Addr, OnDrop, Str};
 use bpftime_attach_common::{elf::MAGIC, linux::DlHandle, maps};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::return_if;
 use std::{
     ffi::CStr,
     ptr::null_mut,
@@ -162,15 +162,14 @@ impl Drop for Hooks {
     }
 }
 
-fn readable_mapping_end(data: &[u8], addr: usize) -> Option<usize> {
-    let (v, _) = maps::find(data, addr)?;
-    (v.perms[0] == b'r').then_some(v.hi as usize)
-}
-
 #[test]
 fn readable_mapping_with_non_utf8_path() {
-    let line = b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff";
-    assert_eq!(readable_mapping_end(line, 0x1800), Some(0x2000));
+    use std::io::Read;
+    let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
+                      2000-3000 r--p 00000000 00:01 43 /next\n"[..];
+    let fill = |buf: &mut [u8]| input.read(buf).unwrap();
+    let (_, len) = maps::readable(0x1800, 1, fill).unwrap();
+    assert_eq!(0x1800 + len, 0x2000);
 }
 
 type Arguments = [usize; 3];
@@ -220,9 +219,9 @@ unsafe extern "C" fn leave(ic: usize, kind: usize) {
     // readable mapping containing the wrapper's data.
     runtime::write(|r| {
         let fatbin = |addr| {
-            let data = std::fs::read("/proc/self/maps").unwrap_or_default();
-            let end = some_or_return!(readable_mapping_end(&data, addr), ptx::Sources::new());
-            let len = (end - addr).min(elf::MAX_FATBIN);
+            let (_, readable) = maps::readable(addr, 1, maps::reader()).unwrap_or_default();
+            return_if!(readable == 0, ptx::Sources::new());
+            let len = readable.min(elf::MAX_FATBIN);
             let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
             ptx::extract(elf::fatbin(bytes))
         };

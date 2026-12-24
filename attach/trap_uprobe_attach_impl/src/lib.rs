@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
+use bpftime_attach_common::linux::MappedRegion;
 use bpftime_attach_common::{register_helpers, Addr as Ptr};
 #[cfg(test)]
 use bpftime_runtime::with_attach_writer;
@@ -17,9 +17,9 @@ mod patch;
 mod signal;
 mod state;
 
-const ENTRY: i32 = 6;
-const RETURN: i32 = 7;
-const OVERRIDE: i32 = 1008;
+const ENTRY: i32 = UPROBE_TYPES[0];
+const RETURN: i32 = UPROBE_TYPES[1];
+const OVERRIDE: i32 = UPROBE_TYPES[2];
 #[cfg(test)]
 const REPLACE: i32 = 1009;
 #[cfg(all(test, target_arch = "riscv64"))]

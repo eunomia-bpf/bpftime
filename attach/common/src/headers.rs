@@ -8,31 +8,26 @@ pub fn lines<const N: usize>(
 ) {
     let mut buf = [0; N];
     let mut used = 0;
-    while let Some(rest) = buf.get_mut(used..) {
-        let n = fill(rest);
-        if n == 0 || n > rest.len() {
-            break;
-        }
+    while used < N {
+        let n = fill(&mut buf[used..]);
+        return_if!(n == 0 || n > N - used);
         let end = used + n;
-        let Some(mut tail) = buf.get_mut(..end) else {
-            break;
-        };
-        while let Some(bytes) = tail.get(used..) {
-            let len = match bytes.iter().position(|&b| b == b'\n') {
-                Some(i) => used + i + 1,
-                None if tail.len() == N => N,
-                None => break,
-            };
-            let Some((line, rest)) = tail.split_at_mut_checked(len) else {
-                return;
-            };
-            return_if!(visit(line));
-            tail = rest;
-            used = 0;
+        let mut start = 0;
+
+        // Search only the new bytes. A full window with no newline is
+        // delivered as a fragment, leaving the next read the entire buffer.
+        while let Some(i) = buf[used..end].iter().position(|&b| b == b'\n') {
+            used += i + 1;
+            return_if!(visit(&mut buf[start..used]));
+            start = used;
         }
-        used = tail.len();
-        if used != 0 && used < end {
-            buf.copy_within(end - used..end, 0);
+
+        used = end - start;
+        if used == N {
+            return_if!(visit(&mut buf));
+            used = 0;
+        } else if start != 0 && used != 0 {
+            buf.copy_within(start..end, 0);
         }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use bpftime_attach_common::maps;
 use os::{EIO, EOPNOTSUPP, PROT_EXEC, PROT_READ, PROT_WRITE};
 
 #[cfg(test)]
@@ -18,31 +19,6 @@ pub struct Instruction {
     pub emulate: bool,
 }
 
-// Return the original permissions and the number of contiguous readable
-// bytes from addr. Adjacent mappings can have different write/execute bits.
-fn mapping(addr: usize) -> Option<(i32, usize)> {
-    let maps = OwnedFd::open(c"/proc/self/maps", 0)?;
-    read_mapping(addr, |buf| maps.read(buf))
-}
-
-fn read_mapping(addr: usize, fill: impl FnMut(&mut [u8]) -> usize) -> Option<(i32, usize)> {
-    let mut prot = None;
-    let mut end = addr as u64;
-    bpftime_attach_common::headers::<512>(fill, |lo, hi, [r, w, x, _], _| {
-        return_if!(hi <= end, false);
-        return_if!(lo > end, true);
-        prot.get_or_insert_with(|| {
-            (i32::from(r == b'r') * PROT_READ)
-                | (i32::from(w == b'w') * PROT_WRITE)
-                | (i32::from(x == b'x') * PROT_EXEC)
-        });
-        return_if!(r != b'r', true);
-        end = hi;
-        false
-    });
-    prot.map(|prot| (prot, end as usize - addr))
-}
-
 #[test]
 fn mapping_ignores_pathname_continuations() {
     use std::io::Read;
@@ -53,8 +29,8 @@ fn mapping_ignores_pathname_continuations() {
     input[512..512 + tail.len()].copy_from_slice(tail);
     let mut bytes = &input[..];
     assert_eq!(
-        read_mapping(0x1000, |buf| bytes.read(buf).unwrap()),
-        Some((0, 0))
+        maps::readable(0x1000, 4, |buf| bytes.read(buf).unwrap()),
+        Some(([0, 0], 0))
     );
 }
 
@@ -113,13 +89,6 @@ impl Code {
         }
         let size = usize::try_from(os::getpagesize()).map_err(|_| -EIO)?;
         return_if!(size < 4, Err(-EIO));
-        let base = addr & !(size - 1);
-        let mut prot = [prot, -1];
-        // INT3 replaces only the first byte, even when decoding spans two pages.
-        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > size {
-            let next = base.checked_add(size).ok_or(-EIO)?;
-            prot[1] = mapping(next).ok_or(-EIO)?.0;
-        }
         let code = retain(Self {
             older: unsafe { CODE.load(Acquire).as_ref() },
             calls: AtomicPtr::default(),
@@ -144,7 +113,9 @@ impl Code {
     // the right instruction already in place only repairs page permissions.
     pub unsafe fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
         let arm = !calls.is_null();
-        let pages = 1 + usize::from(self.prot[1] >= 0);
+        // INT3 replaces only the first byte, even when decoding spans two pages.
+        let split = (self.addr & (self.size - 1)) + self.insn.len > self.size;
+        let pages = 1 + usize::from(!cfg!(target_arch = "x86_64") && split);
         let change = arm != self.armed.get();
         let writable = |&i: &usize| !change || self.set(i, PROT_WRITE);
         let n = (0..pages).take_while(writable).count();
@@ -173,8 +144,8 @@ impl Code {
 
 // Keep the permissions from the same scan that bounds the fetch. A split
 // instruction can span distinct mappings, so read each byte independently.
-pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
-    let (prot, limit) = mapping(addr).ok_or(-EIO)?;
+pub unsafe fn decode(addr: usize) -> Result<(Instruction, [i32; 2]), i32> {
+    let (prot, limit) = maps::readable(addr, 4, maps::reader()).ok_or(-EIO)?;
     let valid = addr != 0 && addr.is_multiple_of(arch::ALIGN);
     return_if!(!valid, Err(-EOPNOTSUPP));
     let byte = |i| unsafe { ((addr + i) as *const u8).read() };
@@ -241,6 +212,8 @@ fn decode_at_unreadable_boundary() {
 
         // The second page is now readable but belongs to a different mapping.
         assert_eq!(mprotect(end, size, PROT_READ), 0);
-        assert!(mapping(end as usize - 1).unwrap().1 > size);
+        let (prot, readable) = maps::readable(end as usize - 1, 4, maps::reader()).unwrap();
+        assert!(readable > size);
+        assert_eq!(prot, [PROT_READ | PROT_WRITE, PROT_READ]);
     }
 }

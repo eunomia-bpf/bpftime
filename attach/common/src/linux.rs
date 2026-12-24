@@ -9,6 +9,16 @@ use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
 
+/// Change protections without writing the host thread's errno.
+///
+/// # Safety
+/// The caller owns the page-aligned range and must restore host permissions
+/// before giving up exclusive access to the code being patched.
+#[inline]
+pub unsafe fn mprotect(addr: Addr, len: usize, prot: i32) -> i32 {
+    unsafe { linux!(10, 226, addr, len, prot, 0, 0, 0) as i32 }
+}
+
 extern "C" {
     fn dlopen(path: super::Str, flags: i32) -> super::Addr;
     fn dlclose(handle: super::Addr) -> i32;
@@ -130,7 +140,7 @@ pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
         let ptr = core::ptr::NonNull::new(map.as_ptr())?;
         let bytes = core::slice::from_raw_parts(ptr.as_ptr(), len);
         let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
-        bias.checked_add(elf::symbol(bytes, name.to_bytes_with_nul())?)
+        bias.checked_add(elf::lookup(bytes, name.to_bytes_with_nul(), false)?)
     }
 }
 
