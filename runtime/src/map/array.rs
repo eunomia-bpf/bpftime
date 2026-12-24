@@ -28,13 +28,17 @@ pub fn stride(value_size: u32) -> usize {
 impl MapPlan {
     #[inline(always)]
     fn slot(&self, d: ShmSlice, key: u32, cpu: i32) -> Result<Data, i64> {
-        let per_cpu = self.ty == PERCPU_ARRAY;
-        let offset = if per_cpu { self.cpu_offset(cpu)? } else { 0 };
-        return_if!(self.size == 0, Err(-EINVAL));
+        let size = self.size as usize;
+        let (width, offset) = if self.ty == PERCPU_ARRAY {
+            (self.width(), self.cpu_offset(cpu)?)
+        } else {
+            (size, 0)
+        };
+        return_if!(size == 0, Err(-EINVAL));
         return_if!(key >= self.entries || d.0.is_empty(), Err(-ENOENT));
-        let off = key as usize * self.width() + offset;
-        let slot = d.range(off, self.size as usize);
-        (!slot.0.is_empty()).then(|| slot.ptr()).ok_or(-EINVAL)
+        let off = key as usize * width + offset;
+        return_if!(off.saturating_add(size) > d.0.len(), Err(-EINVAL));
+        Ok(d.ptr().wrapping_add(off))
     }
     fn fd_slot<'a>(&self, d: ShmSlice<'a>, key: u32) -> Option<&'a AtomicI32> {
         return_if!(self.ty != ARRAY_OF_MAPS && key > i32::MAX as u32, None);
@@ -51,17 +55,8 @@ impl MapPlan {
             (ARRAY | ARRAY_OF_MAPS, _) | (PERCPU_ARRAY, -1) => &mut 0,
             _ => err,
         };
-        if kind == ARRAY {
-            return_if!(key >= self.entries || self.size == 0, core::ptr::null_mut());
-            let off = key as usize * self.size as usize;
-            return_if!(
-                off.saturating_add(self.size as usize) > d.0.len(),
-                core::ptr::null_mut()
-            );
-            return d.ptr().wrapping_add(off);
-        }
-        if kind == PERCPU_ARRAY {
-            return_if!(k.is_null(), fail(err, -ENOENT));
+        if matches!(kind, ARRAY | PERCPU_ARRAY) {
+            return_if!(kind == PERCPU_ARRAY && k.is_null(), fail(err, -ENOENT));
             return self.slot(d, key, cpu).unwrap_or_else(|rc| fail(err, rc));
         }
         let slot = some_or_return!(self.fd_slot(d, key), fail(err, -EINVAL));

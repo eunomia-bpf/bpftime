@@ -4,13 +4,13 @@
 //! validated plan, mapped for the entire operation, and valid key/value spans.
 use crate::map::dispatch::{self, *};
 use crate::{
-    map::{array, bloom_filter, hash, lpm_trie::Header as Trie, stack_trace, Data, Key},
+    map::{array, bloom_filter, hash, stack_trace, Data, Key},
     shm::{lock::ShmLock, segment},
-    sys::{self, fail, ShmSlice, EFAULT, EINVAL, EOPNOTSUPP},
+    sys::{self, fail, ShmSlice, View, EFAULT, EINVAL, EOPNOTSUPP},
     *,
 };
 use core::sync::atomic::{Ordering::*, *};
-use segment::Header;
+use segment::{Slab, Trie};
 use sys::{E2BIG, ENOENT, ENOMEM};
 #[derive(Clone, Copy, Default)]
 pub struct MapOps {
@@ -43,27 +43,6 @@ pub unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
     unsafe { OPS[ty as usize] = Some(ops) };
     0
 }
-record! { Slab {
-    refs: AtomicU32, seed: u32, state: AtomicU64, offset: usize, locks: usize, plan: MapPlan,
-}, Default }
-impl Slab {
-    pub(crate) fn retain(&self) {
-        self.refs.fetch_add(1, AcqRel);
-    }
-    // The locks and data follow the header, outside the extent of &Slab.
-    #[inline(always)]
-    fn base(&self) -> Data {
-        segment::base().with_addr(core::ptr::from_ref(self).addr())
-    }
-    #[inline(always)]
-    pub(crate) fn data(&self) -> Data {
-        self.base().wrapping_add(self.offset)
-    }
-    pub(crate) fn bytes(&self) -> ShmSlice<'_> {
-        // The published slab extent includes the plan's entire data region.
-        unsafe { ShmSlice::new(self.data(), self.plan.bytes) }
-    }
-}
 fn ops(p: &MapPlan) -> Option<MapOps> {
     return_if!(p.backend == DEVICE_MAP, device().map(|d| d.maps));
     return_if!(p.backend != EXTENSION, None);
@@ -71,12 +50,12 @@ fn ops(p: &MapPlan) -> Option<MapOps> {
     // SAFETY: registration excludes dispatch. Copy only a checked slot.
     unsafe { OPS[p.ty as usize] }
 }
-pub(super) fn create(header: &Header, h: &mut Handler, fd: i32) -> Result<(), i32> {
+pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Result<(), i32> {
     if h.id < 0 {
         h.id = 0;
     } else {
-        let old = get(h.id, 1).ok_or(-sys::EBADF)?;
-        let slab = unsafe { old.slab() }.ok_or(-sys::EBADF)?;
+        let old = header.handler(h.id, 1).ok_or(-sys::EBADF)?;
+        let slab = unsafe { header.slab(old) }.ok_or(-sys::EBADF)?;
         (h.attr, h.name, h.ty) = (old.attr, old.name, old.ty);
         // A descriptor move must retain the original GPU allocation and IPC
         // handle. Only external descriptor-backed maps need a new binding.
@@ -90,23 +69,7 @@ pub(super) fn create(header: &Header, h: &mut Handler, fd: i32) -> Result<(), i3
     }
     let (a, page) = (h.attr, header.page);
     let (size, n) = (a.value_size, a.max_ents as usize);
-    let mut plan = dispatch::plan(a, page, fd)?;
-    let mut trie = None;
-    plan.bytes = match plan.backend {
-        HASH => hash::layout(&plan, None).ok_or(-E2BIG as i32)?,
-        ARRAY | QUEUE => n.checked_mul(plan.width()).ok_or(-E2BIG as i32)?,
-        LPM_TRIE => {
-            let (header, len) = Trie::layout(&plan).ok_or(INVALID)?;
-            trie = Some(header);
-            len
-        }
-        STACK_TRACE => n.checked_mul(size as usize + 8).ok_or(INVALID)?,
-        KERNEL_USER_ARRAY => unsafe { (kernel().ok_or(-EOPNOTSUPP as i32)?.size)(a) },
-        RINGBUF => 2 * (page + n),
-        BLOOM_FILTER => (bloom_filter::bits_needed(a.max_ents, plan.hashes.into()) / 8) as usize,
-        EXTENSION if !header.config().allow_non_buildin_map_types => return Err(-EOPNOTSUPP as i32),
-        _ => 0,
-    };
+    let plan = dispatch::plan(a, page, fd)?;
     // A backend may retry a smaller allocation until one reservation succeeds.
     let locks = match plan.backend {
         HASH => hash::STRIPES,
@@ -117,77 +80,86 @@ pub(super) fn create(header: &Header, h: &mut Handler, fd: i32) -> Result<(), i3
     let offset =
         sys::align_up(size_of::<Slab>() + locks * size_of::<ShmLock>(), align).ok_or(INVALID)?;
     let mut slab = None;
+    let oom = -ENOMEM as i32;
     let mut reserve = |bytes| {
-        return_if!(slab.is_some(), null_mut());
-        let len = some_or_return!(offset.checked_add(bytes), null_mut());
-        let mem = some_or_return!(segment::allocate(len, page), null_mut());
+        return_if!(slab.is_some(), Err(oom));
+        let len = offset.checked_add(bytes).ok_or(oom)?;
+        let mem = header.allocate(len, page).ok_or(oom)?;
         let m = unsafe { &mut *mem.cast::<Slab>() };
         (m.refs, m.offset, m.locks) = (1.into(), offset, locks);
         m.plan = MapPlan { bytes, ..plan };
+        if plan.backend == BLOOM_FILTER && a.flags & 64 == 0 {
+            m.seed = sys::bloom_seed();
+        }
+        // End the exclusive header borrow before projecting the trailing locks.
+        let m = unsafe { View::<Slab>::from_region(mem, len, 0) }.ok_or(oom)?;
         let locks = m.locks();
         for (i, l) in locks.iter().enumerate() {
             if !unsafe { l.init() } {
                 locks[..i].iter().for_each(|prev| unsafe { prev.destroy() });
                 segment::deallocate(mem);
-                return null_mut();
+                return Err(oom);
             }
         }
-        slab.insert(m).data()
+        Ok(slab.insert(m).data())
     };
-    let mut rc = if plan.backend == DEVICE_MAP {
-        let hooks = device().ok_or(-EOPNOTSUPP as i32)?;
-        unsafe { (hooks.create)(fd, &a, &mut reserve) }
-    } else {
-        reserve(plan.bytes);
-        0
-    };
-    let m = slab.ok_or(if rc < 0 { rc } else { -ENOMEM as i32 })?;
-    h.len = m.offset + m.plan.bytes;
-    h.offset = m.base().addr() - segment::base().addr();
-    let d = m.data();
-    // The reservation is private and sized for the selected backend until publication.
-    unsafe {
-        match plan.backend {
-            HASH => hash::init(d, &plan),
-            ARRAY if matches!(plan.ty, PERF_EVENT_ARRAY | PROG_ARRAY) => {
-                d.write_bytes(255, plan.bytes)
+    // Size and initialize each private reservation together, before publication.
+    let mut rc = 0;
+    match plan.backend {
+        HASH => unsafe { hash::create(&plan, reserve)? },
+        ARRAY | QUEUE => {
+            let bytes = n.checked_mul(plan.width()).ok_or(-E2BIG as i32)?;
+            let data = reserve(bytes)?;
+            if matches!(plan.ty, PERF_EVENT_ARRAY | PROG_ARRAY) {
+                unsafe { data.write_bytes(255, bytes) };
             }
-            LPM_TRIE => d.cast::<Trie>().write(trie.ok_or(INVALID)?),
-            BLOOM_FILTER if a.flags & 64 == 0 => m.seed = sys::bloom_seed(),
-            KERNEL_USER_ARRAY => (kernel().ok_or(-EOPNOTSUPP as i32)?.init)(fd, a, d.cast()),
-            EXTENSION => {
-                let alloc = ops(&plan).and_then(|o| o.alloc);
-                rc = alloc.map_or(0, |f| f(fd, h.name.as_ptr(), a));
-            }
-            _ => {}
         }
+        LPM_TRIE => {
+            let (trie, bytes) = Trie::layout(&plan).ok_or(INVALID)?;
+            unsafe { reserve(bytes)?.cast::<Trie>().write(trie) };
+        }
+        DEVICE_MAP => {
+            let hooks = device().ok_or(-EOPNOTSUPP as i32)?;
+            let mut allocate = |n| reserve(n).unwrap_or_default();
+            rc = unsafe { (hooks.create)(fd, &a, &mut allocate) };
+        }
+        KERNEL_USER_ARRAY => {
+            let k = kernel().ok_or(-EOPNOTSUPP as i32)?;
+            let bytes = unsafe { (k.size)(a) };
+            unsafe { (k.init)(fd, a, reserve(bytes)?.cast()) };
+        }
+        EXTENSION if !header.config().allow_non_buildin_map_types => return Err(-EOPNOTSUPP as i32),
+        EXTENSION => {
+            reserve(0)?;
+            if let Some(alloc) = ops(&plan).and_then(|o| o.alloc) {
+                rc = unsafe { alloc(fd, h.name.as_ptr(), a) };
+            }
+        }
+        STACK_TRACE => {
+            reserve(n.checked_mul(size as usize + 8).ok_or(INVALID)?)?;
+        }
+        RINGBUF => {
+            reserve(2 * (page + n))?;
+        }
+        BLOOM_FILTER => {
+            reserve((bloom_filter::bits_needed(a.max_ents, plan.hashes.into()) / 8) as usize)?;
+        }
+        _ => return Err(INVALID),
     }
+    let m = slab.ok_or(if rc < 0 { rc } else { oom })?;
+    h.len = m.len();
+    h.offset = m.offset(0).addr() - header.offset(0).addr();
     return_if!(rc >= 0, Ok(()));
     m.locks().iter().for_each(|l| unsafe { l.destroy() });
-    segment::deallocate(m.base());
+    segment::deallocate(m.offset(0));
     Err(rc)
-}
-impl Handler {
-    #[inline(always)]
-    pub(super) unsafe fn slab_in(&self, seg: &'static segment::Mapped) -> Option<&'static Slab> {
-        let m = unsafe { &*seg.payload_in::<Slab>(self.offset, self.len)? };
-        // The published length covers the header, aligned locks and all map data.
-        return_if!(m.offset & 7 != 0, None);
-        let room = m.offset.checked_sub(size_of::<Slab>())?;
-        let lock_bytes = m.locks.checked_mul(size_of::<ShmLock>())?;
-        (lock_bytes <= room && m.plan.bytes <= self.len.checked_sub(m.offset)?).then_some(m)
-    }
-    #[inline(always)]
-    pub(super) unsafe fn slab(&self) -> Option<&Slab> {
-        unsafe { self.slab_in(segment::mapped()?) }
-    }
 }
 fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
     if refs.fetch_sub(1, AcqRel) == 1 {
         destroy()
     }
 }
-pub(crate) unsafe fn release_map(m: &Slab) {
+pub(crate) unsafe fn release_map(m: View<'_, Slab>) {
     // The final reference exclusively owns the backend allocation and its locks.
     release_ref(&m.refs, || unsafe {
         if m.plan.backend == KERNEL_USER_ARRAY {
@@ -199,7 +171,7 @@ pub(crate) unsafe fn release_map(m: &Slab) {
             free(m.plan.id)
         }
         m.locks().iter().for_each(|l| l.destroy());
-        segment::deallocate(m.base());
+        segment::deallocate(m.offset(0));
     });
 }
 #[test]
@@ -213,81 +185,55 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
     }
 }
 #[inline(always)]
-unsafe fn map_view(fd: i32) -> Option<(&'static segment::Mapped, &'static Slab, Data)> {
+pub(crate) unsafe fn map_slab(fd: i32) -> Option<View<'static, Slab>> {
     let seg = segment::mapped()?;
-    return_if!(crate::shm::handler_manager::live(seg.table, fd) == 0, None);
-    let h = unsafe { &*seg.slot(fd) };
-    return_if!(h.kind != 1, None);
-    let s = unsafe { h.slab_in(seg)? };
-    Some((seg, s, seg.offset(h.offset + s.offset)))
+    unsafe { seg.slab(seg.handler(fd, 1)?) }
 }
-#[inline(always)]
-pub(crate) unsafe fn map_slab(fd: i32) -> Option<&'static Slab> {
-    Some(unsafe { map_view(fd)? }.1)
-}
+
 // Project metadata while the descriptor is live. No borrow of the slab escapes.
 #[inline(always)]
-fn slab_fields<T: Default>(fd: i32, f: impl FnOnce(&Slab) -> T) -> T {
-    unsafe { map_slab(fd) }.map(f).unwrap_or_default()
+fn slab_fields<T: Default>(fd: i32, read: impl FnOnce(View<'_, Slab>) -> T) -> T {
+    unsafe { map_slab(fd) }.map(read).unwrap_or_default()
 }
-impl Slab {
-    pub(crate) fn locks(&self) -> &[ShmLock] {
-        // SAFETY: reserve places exactly self.locks aligned locks after the header.
-        return_if!(self.locks == 0, &[]);
-        let start = self.base().wrapping_add(size_of::<Self>());
-        unsafe { core::slice::from_raw_parts(start.cast(), self.locks) }
-    }
-    fn trace(&self) -> StackTraceMap<'_> {
-        // The slab bounds cover every row, including its state word.
-        let rows = unsafe { core::slice::from_raw_parts(self.data().cast(), self.plan.bytes / 8) };
-        StackTraceMap(&self.plan, rows)
-    }
-    pub(crate) fn descriptors(&self, ty: i32) -> Option<&[AtomicI32]> {
+impl<'a> View<'a, Slab> {
+    pub(crate) fn descriptors(&self, ty: i32) -> Option<&'a [AtomicI32]> {
         let n = self.plan.entries as usize;
-        return_if!(!matches!(ty, PROG_ARRAY | 4) || self.plan.ty != ty, None);
+        return_if!(!matches!(ty, PROG_ARRAY | PERF_EVENT_ARRAY), None);
+        return_if!(self.plan.ty != ty, None);
         return_if!(self.plan.bytes != n * 4, None);
         // Both descriptor arrays store aligned 32-bit entries.
-        Some(unsafe { core::slice::from_raw_parts(self.data().cast(), n) })
+        unsafe { self.slice(self.offset, n) }
     }
     #[inline(always)]
-    unsafe fn lookup(
-        &self,
-        seg: &'static segment::Mapped,
-        d: Data,
-        id: i32,
-        k: Key,
-        cpu: i32,
-        err: &mut i32,
-    ) -> Data {
+    unsafe fn lookup(&self, id: i32, k: Key, cpu: i32, err: &mut i32) -> Data {
         let p = &self.plan;
+        let d = self.data();
         let sys = cpu == -1;
         match p.route(0, sys, false) {
             Err(rc) => fail(err, rc),
-            Ok(ARRAY) => unsafe { p.array_lookup(ShmSlice::new(d, p.bytes), k, cpu, err) },
-            Ok(HASH) => unsafe { hash::lookup_in(seg, d, k, null_mut(), p.slots == 0 && p.lru) },
+            Ok(ARRAY) => unsafe { p.array_lookup(self.bytes(), k, cpu, err) },
+            Ok(HASH) => unsafe { hash::lookup_in(self, k, null_mut(), p.slots == 0 && p.lru) },
             Ok(PERCPU_HASH) => {
                 return_if!(k.is_null(), fail(err, -ENOENT));
                 let off = some_or_return!(p.cpu_offset(cpu).ok(), fail(err, -EINVAL));
-                let base = unsafe { hash::lookup_in(seg, d, k, null_mut(), p.lru) };
+                let base = unsafe { hash::lookup_in(self, k, null_mut(), p.lru) };
                 return_if!(base.is_null(), fail(err, -ENOENT));
                 base.wrapping_add(off)
             }
             Ok(HASH_OF_MAPS) => unsafe {
                 let mut inner = 0i32;
-                let hit = hash::lookup(d, k, (&raw mut inner).cast(), false);
+                let hit = hash::lookup_in(self, k, (&raw mut inner).cast(), false);
                 return_if!(hit.is_null() || inner == 0, null_mut());
                 return_if!(!sys, inner as usize as Data);
                 array::descriptor(inner, &mut 0)
             },
             Ok(LPM_TRIE) => unsafe {
-                let h = some_or_return!(Trie::at(d), fail(err, -EINVAL));
-                let prefix = some_or_return!(h.prefix(k), fail(err, -EINVAL));
-                *err = 0;
-                h.lookup(k, prefix, err)
+                let h = some_or_return!(Trie::at(self), fail(err, -EINVAL));
+                h.lookup(k, err)
             },
             Ok(QUEUE) => unsafe { self.queue(null_mut(), 0, 0) }.unwrap_or_default(),
             Ok(STACK_TRACE) if !k.is_null() => {
-                stack_trace::lookup(&self.trace(), unsafe { sys::read_key(k) }).cast()
+                stack_trace::lookup(self, unsafe { sys::read_key(k) }).cast()
             }
             Ok(KERNEL_USER_ARRAY) => {
                 kernel().map_or(null_mut(), |o| unsafe { (o.lookup)(p.ty, d.cast(), k) })
@@ -302,35 +248,26 @@ impl Slab {
     }
 }
 pub fn bpftime_map_storage(fd: i32) -> Data {
-    slab_fields(fd, |m| match (m.plan.backend, m.plan.bytes) {
-        (DEVICE_MAP, 0) => null_mut(),
+    slab_fields(fd, |m| match m.plan.backend {
+        DEVICE_MAP if m.plan.bytes == 0 => null_mut(),
         _ => m.data(),
     })
 }
 pub fn with_map_lock<T>(fd: i32, index: usize, use_lock: impl FnOnce(&ShmLock) -> T) -> Option<T> {
     slab_fields(fd, |m| m.locks().get(index).map(use_lock))
 }
-pub(crate) struct StackTraceMap<'a>(&'a MapPlan, &'a [AtomicU64]);
-impl StackTraceMap<'_> {
-    pub(crate) fn entries(&self) -> u32 {
-        self.0.entries
-    }
-    pub(crate) fn slot(&self, key: u32) -> Option<(&AtomicU64, &[AtomicU64])> {
-        return_if!(key >= self.entries(), None);
-        let stride = 1 + self.0.size as usize / 8;
-        let start = key as usize * stride;
-        self.1.get(start..start + stride)?.split_first()
-    }
-}
+pub(crate) use hash::StackTraceMap;
 pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
-    let m = unsafe { map_slab(fd) }?;
-    (m.plan.ty == STACK_TRACE).then(|| m.trace())
+    unsafe { map_slab(fd) }.filter(|m| m.plan.ty == STACK_TRACE)
 }
 pub fn ring_view(fd: i32) -> RingView {
     slab_fields(fd, |m| {
         return_if!(m.plan.ty != RINGBUF, RingView::default());
         let page = (m.plan.bytes / 2).saturating_sub(m.plan.entries as usize);
-        return_if!(page < 8 || page & 7 != 0, RingView::default());
+        return_if!(
+            page < 8 + size_of::<shm::ring::Claims>() || page & 7 != 0,
+            RingView::default()
+        );
         let p = m.data();
         RingView {
             data: p.wrapping_add(2 * page),
@@ -344,14 +281,15 @@ pub fn map_info(fd: i32) -> Result<(MapAttr, [c_char; 72]), i32> {
     handler_fields(fd, 1, |h| (h.attr, h.name)).ok_or(MISSING)
 }
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
-    let p = unsafe { map_slab(fd) }.ok_or(MISSING)?.plan;
-    let threads = match p.backend {
-        DEVICE_MAP => match device().map_or(0, |d| unsafe { (d.threads)(fd) }) {
-            0 => get(fd, 1).ok_or(MISSING)?.attr.gpu_thread_count,
-            n => n,
-        },
-        _ => 0,
-    };
+    let seg = segment::mapped().ok_or(MISSING)?;
+    let h = seg.handler(fd, 1).ok_or(MISSING)?;
+    let gpu_threads = h.attr.gpu_thread_count;
+    let p = unsafe { seg.slab(h) }.ok_or(MISSING)?.plan;
+    let threads = device()
+        .filter(|_| p.backend == DEVICE_MAP)
+        .map(|d| unsafe { (d.threads)(fd) })
+        .filter(|&n| n != 0)
+        .unwrap_or(gpu_threads);
     dispatch::value_size(p.ty, p.size, p.ncpu, threads)
 }
 pub(crate) fn array_data(fd: i32) -> Data {
@@ -363,17 +301,13 @@ pub(crate) fn array_data(fd: i32) -> Data {
 #[inline(always)]
 pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
     let cpu = if sys { -1 } else { i32::MIN };
-    let Some((seg, m, d)) = (unsafe { map_view(fd) }) else {
-        return null_mut();
-    };
-    unsafe { m.lookup(seg, d, fd, k, cpu, &mut 0) }
+    let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
+    unsafe { m.lookup(fd, k, cpu, &mut 0) }
 }
 pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Data {
-    let Some((seg, m, d)) = (unsafe { map_view(fd) }) else {
-        return null_mut();
-    };
+    let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
     return_if!(cpu >= m.plan.ncpu, null_mut());
-    unsafe { m.lookup(seg, d, fd, k, cpu as i32, &mut 0) }
+    unsafe { m.lookup(fd, k, cpu as i32, &mut 0) }
 }
 #[inline(always)]
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
@@ -390,25 +324,23 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
             p.update(m.bytes(), k, v, f, sys)
         },
         HASH => unsafe {
-            return_if!(op == 4, hash::next_key(d, k, v) as i64);
-            hash::mutate(m, k, v, (op == 1).then_some(f), sys)
+            return_if!(op == 4, hash::next_key(&m, k, v) as i64);
+            hash::mutate(&m, k, v, (op == 1).then_some(f), sys)
         },
         LPM_TRIE => unsafe {
-            let trie = some_or_return!(Trie::at(d), -EINVAL);
+            let trie = some_or_return!(Trie::at(&m), -EINVAL);
             if op == 4 {
                 return_if!(v.is_null(), -EINVAL);
                 return_if!(!k.is_null(), -sys::ENOENT);
                 return trie.first_key(v) as i64;
             }
             let _guard = status!(some_or_return!(m.locks().first(), -EINVAL).acquire());
-            return_if!(op == 1, trie.update(k, v, f));
-            trie.delete(k)
+            trie.change(k, v, (op == 1).then_some(f))
         },
         STACK_TRACE => unsafe {
-            let h = &m.trace();
-            return_if!(op == 4, stack_trace::next_key(h, k.cast(), v.cast()));
+            return_if!(op == 4, stack_trace::next_key(&m, k.cast(), v.cast()));
             return_if!(k.is_null(), -EINVAL);
-            stack_trace::remove(h, sys::read_key(k), v.cast())
+            stack_trace::remove(&m, sys::read_key(k), v.cast())
         },
         QUEUE => unsafe { m.queue(v, op, f) }.err().unwrap_or(0),
         BLOOM_FILTER => {
@@ -446,15 +378,15 @@ pub fn bpftime_map_refs(fd: i32) -> u32 {
     slab_fields(fd, |m| m.refs.load(Acquire))
 }
 pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: &mut i32) -> Key {
-    let (seg, m, d) = some_or_return!(unsafe { map_view(fd) }, fail(err, -sys::ENOENT));
-    unsafe { m.lookup(seg, d, fd, k, -1, err) }
+    let m = some_or_return!(unsafe { map_slab(fd) }, fail(err, -sys::ENOENT));
+    unsafe { m.lookup(fd, k, -1, err) }
 }
 
 /// Copy a syscall result while matching the shared slot's atomic widths.
 pub unsafe fn map_lookup_copy(fd: i32, k: Key, out: Data, len: usize) -> i32 {
-    let (seg, m, d) = some_or_return!(unsafe { map_view(fd) }, MISSING);
+    let m = some_or_return!(unsafe { map_slab(fd) }, MISSING);
     let mut err = 0;
-    let src = unsafe { m.lookup(seg, d, fd, k, -1, &mut err) };
+    let src = unsafe { m.lookup(fd, k, -1, &mut err) };
     return_if!(src.is_null(), if err < 0 { err } else { MISSING });
     return_if!(out.is_null(), -EFAULT as i32);
     let p = &m.plan;
@@ -510,9 +442,10 @@ pub(crate) fn kernel() -> Option<&'static KernelHooks> {
     unsafe { KERNEL.load(Acquire).as_ref() }
 }
 pub unsafe fn bpftime_shared_perf_event_output(fd: i32, data: Key, len: usize) -> i32 {
-    return_if!(map_type(fd) != 1004, INVALID);
-    kernel().map_or(-sys::ENOTSUP as i32, |k| {
-        (unsafe { (k.output)(bpftime_map_storage(fd).cast(), data, len) }) as i32
+    let m = some_or_return!(unsafe { map_slab(fd) }, INVALID);
+    return_if!(m.plan.ty != 1004, INVALID);
+    kernel().map_or(-sys::ENOTSUP as i32, |k| unsafe {
+        (k.output)(m.data().cast(), data, len) as i32
     })
 }
 pub(crate) unsafe fn kernel_run(fd: i32, ctx: crate::Ptr, len: usize, out: &mut u64) -> i64 {

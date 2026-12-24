@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Fixed-size log records on the shared byte ring. Producers never retry.
 //! The position tag distinguishes committed records from earlier laps.
-record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } }
+pub use crate::shm::ring::LogRing;
+#[cfg(test)]
+use crate::shm::ring::{BUSY, STRIDE};
+#[cfg(test)]
+use core::sync::atomic::{AtomicU64, Ordering::*};
 // Caller-owned copy. Negative levels denote raw trace text.
 record! { LogRecord { level: i32, len: u32, data: [u8; 1008] }, Clone, Copy }
 impl LogRecord {
@@ -11,12 +15,7 @@ impl LogRecord {
         data: [0; MAX],
     };
 }
-use crate::shm::ring::{Ring, Wrap};
-use core::mem::size_of_val;
-use core::sync::atomic::{AtomicU64, Ordering::*};
-const STRIDE: usize = 1024;
-pub const MAX: usize = STRIDE - 16;
-const BUSY: u64 = u64::MAX;
+pub const MAX: usize = crate::shm::ring::STRIDE - 16;
 
 pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
     let logger: &[u8] = if console {
@@ -52,74 +51,6 @@ pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
     global.unwrap_or(2)
 }
 
-impl LogRing {
-    pub fn slots(&self) -> usize {
-        self.data.len() / (STRIDE / 8)
-    }
-    fn slot(&self, pos: u64) -> &[AtomicU64; STRIDE / 8] {
-        let slots = self.data.as_chunks::<{ STRIDE / 8 }>().0;
-        &slots[(pos as usize / STRIDE) % slots.len()]
-    }
-    pub fn push(&self, level: i32, bytes: &[u8]) -> Option<()> {
-        let pos = self.head.load(Acquire);
-        return_if!(!pos.is_multiple_of(STRIDE as u64), None);
-        let ring = Ring::new(size_of_val(&self.data))?;
-        let slot = ring
-            .reserve(pos, self.tail.load(Acquire), STRIDE, Wrap::Pad)
-            .ok()?;
-        self.head
-            .compare_exchange(pos, slot.end, AcqRel, Relaxed)
-            .ok()?;
-        let [tag, kind, words @ ..] = self.slot(pos);
-        // A producer that died here costs at most one slot. Never overwrite
-        // a suspended writer or let a late writer claim a newer generation.
-        let old = tag.load(Acquire);
-        return_if!(old > pos, None);
-        tag.compare_exchange(old, BUSY, Acquire, Relaxed).ok()?;
-        kind.store(level as u64, Relaxed);
-        let mut input = bytes.iter().copied();
-        for word in words.iter().take(bytes.len().div_ceil(8)) {
-            let buf = core::array::from_fn(|_| input.next().unwrap_or(0));
-            word.store(u64::from_ne_bytes(buf), Relaxed);
-        }
-        tag.store(pos + 1 + bytes.len().min(MAX) as u64, Release);
-        Some(())
-    }
-    pub fn drain(&self, records: &mut [LogRecord]) -> usize {
-        let mut count = 0;
-        let mut pos = self.tail.load(Acquire);
-        let end = self.head.load(Acquire);
-        // Snapshot a bounded batch. Competing readers copy atomic words
-        // before advancing the tail. Only the winner returns the copy.
-        for _ in 0..self.slots() {
-            return_if!(pos >= end || count == records.len(), count);
-            let [tag, kind, words @ ..] = self.slot(pos);
-            let len = tag.load(Acquire).wrapping_sub(pos).wrapping_sub(1);
-            let level = kind.load(Relaxed) as i32;
-            let mut data = [0; MAX];
-            if let Some(out) = data.get_mut(..len as usize) {
-                let input = words.iter().flat_map(|w| w.load(Relaxed).to_ne_bytes());
-                out.iter_mut().zip(input).for_each(|(b, c)| *b = c);
-            } else if end - pos <= STRIDE as u64 {
-                break;
-            }
-            let next = pos.wrapping_add(STRIDE as u64);
-            let advanced = self.tail.compare_exchange(pos, next, AcqRel, Relaxed);
-            return_if!(advanced.is_err(), count);
-            if len <= MAX as u64 {
-                let record = some_or_return!(records.get_mut(count), count);
-                *record = LogRecord {
-                    level,
-                    len: len as u32,
-                    data,
-                };
-                count += 1;
-            }
-            pos = next;
-        }
-        count
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,8 +1,8 @@
 //! Fixed-slot chains. Only full LRU replacement can touch two stripes.
 //! Immutable geometry, atomic control words and bounded key/value spans.
 
-use crate::map::{copy_bytes, Data, Key};
-use crate::sys::{align_up, ShmSlice, View, E2BIG, EAGAIN, EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM};
+use crate::map::{Data, Key};
+use crate::sys::{ShmSlice, View, E2BIG, EAGAIN, EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM};
 use crate::Slab;
 use core::ptr::null_mut;
 use core::sync::atomic::{Ordering::*, *};
@@ -97,15 +97,16 @@ impl<'a> View<'a, Map> {
         } else {
             (hash_words(len, key.blocks()), [0; 8])
         };
-        let expected32 = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+        let expected32 = u32::from_ne_bytes(word.as_chunks::<4>().0[0]);
         let expected64 = u64::from_ne_bytes(word);
         let matches = move |i| {
+            // Probes always use key_size. slots_valid covers aligned 4/8-byte loads.
             let off = self.slot_offset(i) + size_of::<Slot>();
-            if len == 4 && self.key_size == 4 {
+            if len == 4 {
                 let p = self.offset(off).cast::<u32>();
                 return unsafe { AtomicU32::from_ptr(p).load(Relaxed) } == expected32;
             }
-            if len == 8 && self.key_size == 8 {
+            if len == 8 {
                 let p = self.offset(off).cast::<u64>();
                 return unsafe { AtomicU64::from_ptr(p).load(Relaxed) } == expected64;
             }
@@ -117,17 +118,13 @@ impl<'a> View<'a, Map> {
     }
     #[inline(always)]
     fn slots_valid(&self) -> bool {
-        let Some(span) = (self.max_elements as usize).checked_mul(self.elem_stride) else {
-            return false;
-        };
-        let Some(end) = self.slots_offset.checked_add(span) else {
-            return false;
-        };
+        let end = (self.max_elements as usize)
+            .checked_mul(self.elem_stride)
+            .and_then(|span| self.slots_offset.checked_add(span));
         self.slots_offset >= size_of::<Map>()
-            && self.slots_offset & 7 == 0
-            && self.elem_stride & 7 == 0
+            && (self.slots_offset | self.elem_stride) & 7 == 0
             && size_of::<Slot>() + self.key_size as usize <= self.elem_stride
-            && end <= self.len()
+            && end.is_some_and(|n| n <= self.len())
     }
     #[inline(always)]
     #[allow(unsafe_code)]
@@ -136,21 +133,18 @@ impl<'a> View<'a, Map> {
     }
     #[inline(always)]
     #[allow(unsafe_code)]
-    fn tables(&self) -> (&[Bucket], &[AtomicU64]) {
+    fn bitmap(&self) -> &[AtomicU64] {
         // SAFETY: the aligned bitmap immediately follows the fixed bucket table.
-        unsafe {
-            let n = self.num_buckets as usize;
-            let start = size_of::<Map>() + n * size_of::<Bucket>();
-            let words = (self.max_elements as usize).div_ceil(64);
-            let buckets = self.slice(size_of::<Map>(), n);
-            buckets.zip(self.slice(start, words)).unwrap_or_default()
-        }
+        let start = size_of::<Map>() + self.num_buckets as usize * size_of::<Bucket>();
+        let words = (self.max_elements as usize).div_ceil(64);
+        unsafe { self.slice(start, words) }.unwrap_or_default()
     }
     #[allow(unsafe_code)]
     #[inline(always)]
     fn slot(&self, i: u32) -> Option<&Slot> {
         return_if!(i >= self.max_elements, None);
-        unsafe { self.slice(self.slot_offset(i), 1) }?.first()
+        // All callers validate the aligned slot extent before walking the chain.
+        Some(unsafe { &*self.offset(self.slot_offset(i)).cast::<Slot>() })
     }
     fn shared_bucket(&self, key: ShmSlice) -> usize {
         self.bucket_index(hash_words(key.0.len(), key.blocks()))
@@ -209,7 +203,7 @@ impl<'a> View<'a, Map> {
     fn alloc_slot(&self, b: usize) -> Option<(u32, u32, &Slot)> {
         let first = self.first.load(Acquire);
         let start = first as u32 as usize;
-        for (w, word) in self.tables().1.iter().enumerate().skip(start) {
+        for (w, word) in self.bitmap().iter().enumerate().skip(start) {
             let mut bits = word.load(Acquire);
             if bits == 0 {
                 let old = (first & TAG_MASK) | w as u64;
@@ -238,7 +232,7 @@ impl<'a> View<'a, Map> {
         None
     }
     fn free_slot(&self, i: u32, slot: &Slot) {
-        if let Some(word) = self.tables().1.get(i as usize / 64) {
+        if let Some(word) = self.bitmap().get(i as usize / 64) {
             word.fetch_or(1 << (i % 64), Release);
         }
         self.first.update(Release, Relaxed, |old| {
@@ -249,7 +243,6 @@ impl<'a> View<'a, Map> {
     // Return the incoming link so erase and CLOCK replacement unlink identically.
     #[inline(always)]
     fn find<'b>(&'b self, bucket: &'b Bucket, matches: impl Fn(u32) -> bool) -> Option<Link<'b>> {
-        return_if!(!self.slots_valid(), None);
         let mut link = &bucket.head_idx;
         for _ in 0..self.max_elements {
             let idx = link.load(Acquire);
@@ -260,11 +253,12 @@ impl<'a> View<'a, Map> {
         None
     }
     fn link(&self, b: usize, i: u32) -> Option<&AtomicU32> {
-        self.find(self.tables().0.get(b)?, |idx| idx == i)
+        self.find(self.buckets().get(b)?, |idx| idx == i)
             .map(|x| x.0)
     }
     // Called under this stripe, including after a second interrupted repair.
     // A lost claim race or an already recycled slot belongs to another stripe.
+    #[cold]
     fn recover(&self, locks: &Stripes, stripe: usize) -> Result<bool, i64> {
         let stripe = stripe % STRIPES;
         let log = self.journal(stripe);
@@ -279,7 +273,7 @@ impl<'a> View<'a, Map> {
             log.store(0, Release);
             return Ok(false);
         }
-        let bucket = self.tables().0.get(b).ok_or(-EINVAL)?;
+        let bucket = self.buckets().get(b).ok_or(-EINVAL)?;
         if pending & MOVE != 0 {
             let dest = self.shared_bucket(self.staged(i));
             let peer = if stripe == b % STRIPES { dest } else { b } % STRIPES;
@@ -292,7 +286,7 @@ impl<'a> View<'a, Map> {
                 if self.link(b, i).is_none() && self.link(dest, i).is_none() {
                     // Death may have interrupted the unlink before invalidating readers.
                     bucket.del_gen.fetch_add(1, Release);
-                    self.publish_move(self.tables().0.get(dest).ok_or(-EINVAL)?, i, slot);
+                    self.publish_move(self.buckets().get(dest).ok_or(-EINVAL)?, i, slot);
                 }
                 self.journal(b).store(0, Release);
                 self.journal(dest).store(0, Release);
@@ -312,13 +306,6 @@ impl<'a> View<'a, Map> {
         log.store(0, Release);
         Ok(orphan)
     }
-    fn write(&self, locks: &Stripes, b: usize, f: impl FnOnce(&Bucket) -> i64) -> i64 {
-        let lock = some_or_return!(locks.get(b % STRIPES), -EINVAL);
-        let bucket = some_or_return!(self.tables().0.get(b), -EINVAL);
-        let _guard = status!(lock.acquire_stripe(&bucket.del_gen));
-        status!(self.recover(locks, b));
-        f(bucket)
-    }
     fn visible(&self, i: u32, state: u32) -> bool {
         return_if!(state & 3 != SLOT_FILLED, false);
         let pending = self.journal((state >> 2) as usize).load(Acquire);
@@ -328,7 +315,6 @@ impl<'a> View<'a, Map> {
             || pending & MOVE != 0 && self.link(self.shared_bucket(self.staged(i)), i).is_some()
     }
     #[inline(always)]
-    #[allow(unsafe_code)]
     fn find_slot(
         &self,
         hash: u64,
@@ -341,10 +327,7 @@ impl<'a> View<'a, Map> {
             let generation = bh.del_gen.load(Acquire);
             let mut idx = bh.head_idx.load(Acquire);
             for _ in 0..self.max_elements {
-                if idx >= self.max_elements {
-                    break;
-                }
-                let slot = unsafe { &*self.offset(self.slot_offset(idx)).cast::<Slot>() };
+                let Some(slot) = self.slot(idx) else { break };
                 let state = slot.load();
                 if state & 3 != SLOT_FILLED {
                     continue 'retry;
@@ -369,79 +352,70 @@ impl<'a> View<'a, Map> {
     }
 }
 // Geometry is validated once at creation, then immutable in shared memory.
-pub(crate) fn layout(p: &crate::MapPlan, init: Option<&mut Map>) -> Option<usize> {
+// The reservation must return private, zeroed and aligned storage of the requested size.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn create(
+    p: &crate::MapPlan,
+    reserve: impl FnOnce(usize) -> Result<Data, i32>,
+) -> Result<(), i32> {
     let (n, k, v, lru) = (p.entries as usize, p.key as usize, p.width(), p.lru);
     let limit = u32::MAX as usize;
-    return_if!(n > limit / 2 || k.max(v) > limit, None);
+    let overflow = -E2BIG as i32;
+    return_if!(n > limit / 2 || k.max(v) > limit, Err(overflow));
     let buckets = next_pow2(n);
-    let key = 8 + align_up(k, 8)?;
-    let bank = align_up(v, 8)?;
+    // Key and value sizes are bounded by u32::MAX above.
+    let key = 8 + k.next_multiple_of(8);
+    let bank = v.next_multiple_of(8);
     let single = !lru && matches!(v, 1 | 2 | 4 | 8);
     let stride = key * (1 + lru as usize) + bank * (2 - single as usize);
     let slots = size_of::<Map>() + (buckets + n.div_ceil(64)) * 8;
-    let total = slots.checked_add(n.checked_mul(stride)?)?;
-    if let Some(m) = init {
-        (m.key_size, m.value_size, m.lru) = (k as u32, v as u32, lru as u32);
-        (m.num_buckets, m.max_elements) = (buckets as u32, n as u32);
-        (m.slots_offset, m.val_offset, m.elem_stride, m.bank_size) = (slots, key, stride, bank);
-    }
-    Some(total)
-}
-#[allow(unsafe_code)]
-pub(crate) unsafe fn init(base: Data, p: &crate::MapPlan) {
+    let bytes = n.checked_mul(stride).ok_or(overflow)?;
+    let total = slots.checked_add(bytes).ok_or(overflow)?;
+    let base = reserve(total)?;
     // The allocator zeroed all counters and journals in the private reservation.
-    let n = p.entries as usize;
     let m = unsafe { &mut *base.cast::<Map>() };
-    layout(p, Some(m));
-    let view = unsafe { View::<Map>::new(base) };
-    let (buckets, words) = view.as_ref().map(View::tables).unwrap_or_default();
-    for b in buckets {
+    (m.key_size, m.value_size, m.lru) = (k as u32, v as u32, lru as u32);
+    (m.num_buckets, m.max_elements) = (buckets as u32, n as u32);
+    (m.slots_offset, m.val_offset, m.elem_stride, m.bank_size) = (slots, key, stride, bank);
+    let view = unsafe { View::<Map>::from_region(base, total, 0) }.ok_or(-EINVAL as i32)?;
+    for b in view.buckets() {
         b.head_idx.store(END_IDX, Relaxed)
     }
-    for (i, w) in words.iter().enumerate() {
+    for (i, w) in view.bitmap().iter().enumerate() {
         w.store(u64::MAX >> (64 - (n - i * 64).min(64)), Relaxed);
     }
+    Ok(())
 }
 #[cfg(test)]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn count(base: Data) -> u64 {
     let m = some_or_return!(unsafe { View::<Map>::new(base) }, 0);
+    return_if!(!m.slots_valid(), 0);
     (0..m.max_elements)
         .filter(|&i| m.slot(i).is_some_and(|slot| m.visible(i, slot.load())))
         .count() as u64
 }
 #[allow(unsafe_code)]
 #[inline(always)]
+pub(crate) unsafe fn lookup_in(slab: &View<'_, Slab>, key: Key, out: Data, mark: bool) -> Data {
+    unsafe { probe(slab.payload::<Map>(), key, out, mark) }
+}
+#[cfg(test)]
+#[allow(unsafe_code)]
 pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data {
-    let m = some_or_return!(unsafe { View::<Map>::new(base) }, null_mut());
-    unsafe { lookup_view(&m, key, out, mark) }
+    unsafe { probe(View::<Map>::new(base), key, out, mark) }
 }
 #[allow(unsafe_code)]
 #[inline(always)]
-pub(crate) unsafe fn lookup_in(
-    seg: &'static crate::shm::segment::Mapped,
-    base: Data,
-    key: Key,
-    out: Data,
-    mark: bool,
-) -> Data {
-    let (start, len) = seg.region();
-    let off = some_or_return!(base.addr().checked_sub(start.addr()), null_mut());
-    let m = some_or_return!(
-        unsafe { View::<Map>::from_region(start, len, off) },
-        null_mut()
-    );
-    unsafe { lookup_view(&m, key, out, mark) }
-}
-#[allow(unsafe_code)]
-#[inline(always)]
-unsafe fn lookup_view(m: &View<'_, Map>, key: Key, out: Data, mark: bool) -> Data {
+unsafe fn probe(view: Option<View<'_, Map>>, key: Key, out: Data, mark: bool) -> Data {
+    let m = some_or_return!(view, null_mut());
     return_if!(key.is_null(), null_mut());
+    // Either end can be a live map value. ShmSlice copies one atomic word at a time.
     let find = |len| {
         let (hash, _, matches) = m.probe(unsafe { ShmSlice::new(key, len) });
         m.find_slot(hash, matches, |src| {
             if !out.is_null() {
-                unsafe { copy_bytes(out, src.ptr(), src.0.len()) }
+                unsafe { ShmSlice::new(out, src.0.len()) }.copy(src)
             }
         })
     };
@@ -455,8 +429,15 @@ unsafe fn lookup_view(m: &View<'_, Map>, key: Key, out: Data, mark: bool) -> Dat
     value.ptr()
 }
 #[allow(unsafe_code)]
-pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sys: bool) -> i64 {
-    let this = some_or_return!(unsafe { View::<Map>::new(m.data()) }, -EINVAL);
+pub(crate) unsafe fn mutate(
+    m: &View<'_, Slab>,
+    key: Key,
+    value: Data,
+    op: Option<u64>,
+    sys: bool,
+) -> i64 {
+    let this = some_or_return!(unsafe { m.payload::<Map>() }, -EINVAL);
+    return_if!(!this.slots_valid(), -EINVAL);
     let locks = m.locks();
     let p = &m.plan;
     let erase = op.is_none();
@@ -483,28 +464,34 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
         hash_words(dst.0.len(), dst.blocks()) == hash
     };
     let log = this.journal(b);
-    if erase {
-        return this.write(locks, b, |bucket| {
-            let (link, idx, slot) = some_or_return!(this.find(bucket, matches), -ENOENT);
+    let lock = some_or_return!(locks.get(b % STRIPES), -EINVAL);
+    let bucket = some_or_return!(this.buckets().get(b), -EINVAL);
+    let mut retries = 3u8;
+    loop {
+        let guard = status!(lock.acquire_stripe(&bucket.del_gen));
+        if log.load(Acquire) != 0 {
+            status!(this.recover(locks, b));
+        }
+        let hit = this.find(bucket, matches);
+        if erase {
+            let (link, idx, slot) = some_or_return!(hit, -ENOENT);
             if !value.is_null() {
-                unsafe { copy_bytes(value, this.value_of(idx, slot.load()).ptr(), size) };
+                unsafe { ShmSlice::new(value, size) }.copy(this.value_of(idx, slot.load()));
             }
             log.store(record(idx, b), Release);
             slot.unlink(bucket, link);
             this.free_slot(idx, slot);
             log.store(0, Release);
-            0
-        });
-    }
-    let value = unsafe { ShmSlice::new(value, size) };
-    let fill = |dst: ShmSlice| {
-        if size < value_size {
-            dst.clear();
+            return 0;
         }
-        dst.range(offset, size).copy(value);
-    };
-    let upsert = |bucket: &Bucket| {
-        if let Some((_, idx, slot)) = this.find(bucket, matches) {
+        let value = unsafe { ShmSlice::new(value, size) };
+        let fill = |dst: ShmSlice| {
+            if size < value_size {
+                dst.clear();
+            }
+            dst.range(offset, size).copy(value);
+        };
+        if let Some((_, idx, slot)) = hit {
             return_if!(flags == 1, -EEXIST);
             let state = slot.load();
             if matches!(size, 1 | 2 | 4 | 8) || size < value_size && size < 8 {
@@ -529,23 +516,20 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
             return 0;
         }
         return_if!(flags == 2, -ENOENT);
-        let (claim, tag, slot) = some_or_return!(this.alloc_slot(b), -E2BIG);
-        fill(this.value_of(claim, tag));
-        let rc = if store_key(this.key_of(claim)) {
-            slot.publish(bucket, claim, tag);
-            0
-        } else {
-            this.free_slot(claim, slot);
-            -EBUSY
-        };
-        log.store(0, Release);
-        rc
-    };
-    let mut retries = 3u8;
-    loop {
+        if let Some((claim, tag, slot)) = this.alloc_slot(b) {
+            fill(this.value_of(claim, tag));
+            let rc = if store_key(this.key_of(claim)) {
+                slot.publish(bucket, claim, tag);
+                0
+            } else {
+                this.free_slot(claim, slot);
+                -EBUSY
+            };
+            log.store(0, Release);
+            return rc;
+        }
         // Drop the insertion guard before selecting the LRU victim stripe.
-        let rc = this.write(locks, b, upsert);
-        return_if!(rc != -E2BIG, rc);
+        drop(guard);
         // A different stripe can be the first writer to need the orphan.
         // Never wait for an unrelated live owner.
         if locks.iter().enumerate().any(|(i, lock)| {
@@ -556,7 +540,7 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
         }) {
             continue;
         }
-        return_if!(this.lru == 0, rc);
+        return_if!(this.lru == 0, -E2BIG);
         return_if!(!sys && retries == 0, -ENOMEM);
         retries = retries.saturating_sub(1);
         let rc = replace(&this, locks, b, matches, |i, tag| {
@@ -592,7 +576,7 @@ fn replace(
             let next = start.wrapping_add(scanned as u64 + 1);
             this.clock.store(next, Relaxed);
         }
-        let (buckets, _) = this.tables();
+        let buckets = this.buckets();
         let bucket = some_or_return!(buckets.get(b), -EINVAL);
         let dst = some_or_return!(buckets.get(dest), -EINVAL);
         let (a, z) = (b % STRIPES, dest % STRIPES);
@@ -618,8 +602,8 @@ fn replace(
     -ENOMEM
 }
 #[allow(unsafe_code)]
-pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
-    let this = some_or_return!(unsafe { View::<Map>::new(base) }, -EINVAL as i32);
+pub(crate) unsafe fn next_key(slab: &View<'_, Slab>, key: Key, next_key: Data) -> i32 {
+    let this = some_or_return!(unsafe { slab.payload::<Map>() }, -EINVAL as i32);
     return_if!(next_key.is_null() || !this.slots_valid(), -EINVAL as i32);
     let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
@@ -639,7 +623,7 @@ pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
             }
             let same = matches(idx);
             if !same {
-                unsafe { copy_bytes(out, this.key_of(idx).ptr(), key_size) };
+                unsafe { ShmSlice::new(out, key_size) }.copy(this.key_of(idx));
             }
             fence(Acquire);
             if state != slot.load() {
@@ -666,4 +650,94 @@ pub fn next_prime(mut n: usize) -> usize {
         return_if!(d > n / d, n);
         n = some_or_return!(n.checked_add(1), n);
     }
+}
+
+pub(crate) struct BloomFilter<'a> {
+    pub bits: crate::sys::ShmSlice<'a>,
+    pub seed: u32,
+    pub nr_hashes: u32,
+    pub algo: u8,
+}
+
+impl BloomFilter<'_> {
+    pub(crate) fn test_bit(&self, hash: u32, set: bool) -> bool {
+        let byte = some_or_return!(self.bits.0.get((hash >> 3) as usize), false);
+        let bit = 1 << (hash & 7);
+        if set {
+            byte.fetch_or(bit, Release);
+            true
+        } else {
+            byte.load(Acquire) & bit != 0
+        }
+    }
+}
+
+// Direct-mapped stack rows have one publication word before the frame data.
+// Zero is vacant. A claimed row remains invisible through replacement.
+pub(crate) type StackTraceMap<'a> = View<'a, Slab>;
+const WRITING: u64 = u64::MAX;
+fn claim(state: &AtomicU64, current: u64) -> bool {
+    current != WRITING
+        && state
+            .compare_exchange(current, WRITING, AcqRel, Acquire)
+            .is_ok()
+}
+
+impl View<'_, Slab> {
+    #[allow(unsafe_code)]
+    fn row(&self, key: u32) -> Option<(&AtomicU64, &[AtomicU64])> {
+        return_if!(
+            self.plan.ty != crate::map::dispatch::STACK_TRACE || key >= self.plan.entries,
+            None
+        );
+        let stride = 1 + self.plan.size as usize / 8;
+        let off = self.offset + key as usize * stride * 8;
+        // Each aligned row includes its own state word.
+        unsafe { self.slice(off, stride) }?.split_first()
+    }
+    pub(crate) fn fill_row(&self, id: u32, frames: &[u64], fast: bool, reuse: bool) -> i64 {
+        let (state, slot) = some_or_return!(self.row(id), -EINVAL);
+        let n = frames.len().min(slot.len());
+        let old = state.load(Acquire);
+        return_if!(old == WRITING, -EBUSY);
+        if old != 0 {
+            let equal = || {
+                state.load(Acquire) == n as u64 + 1
+                    && slot.iter().zip(frames).all(|(v, &f)| v.load(Acquire) == f)
+            };
+            return_if!(fast || equal(), id.into());
+            return_if!(!reuse, -EEXIST);
+        }
+        return_if!(!claim(state, old), -EBUSY);
+        for (i, v) in slot.iter().enumerate() {
+            v.store(frames.get(i).copied().unwrap_or(0), Relaxed);
+        }
+        state.store(n as u64 + 1, Release);
+        id as i64
+    }
+}
+pub(crate) fn lookup_row(m: &StackTraceMap, key: u32) -> *mut u64 {
+    let (state, slot) = some_or_return!(m.row(key), null_mut());
+    match state.load(Acquire) {
+        0 | WRITING => null_mut(),
+        _ => slot.as_ptr().cast_mut().cast(),
+    }
+}
+#[allow(unsafe_code)]
+pub(crate) unsafe fn remove_row(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
+    let (state, slot) = some_or_return!(m.row(key), -ENOENT);
+    let current = state.load(Acquire);
+    return_if!(current == 0, -ENOENT);
+    return_if!(!claim(state, current), -EBUSY);
+    if !out.is_null() {
+        // The caller's output may be unaligned and initially uninitialized.
+        for (i, v) in slot.iter().enumerate() {
+            let word = v.load(Acquire);
+            unsafe {
+                crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8)
+            };
+        }
+    }
+    state.store(0, Release);
+    0
 }

@@ -3,16 +3,14 @@
 use super::storage;
 use crate::{
     helper::{render, valid_buffer},
-    map::{perf, Data, Key},
+    map::{Data, Key},
     prog::instruction_bytes,
     shm::{
         handler_manager as hm,
         lock::{self, ShmLock},
-        pid_set,
-        ring::{Ring, Wrap},
-        segment, session,
+        pid_set, segment, session,
     },
-    sys::{shm::payload, EBUSY, EINVAL, ENOMEM, ENOSPC},
+    sys::{shm::payload, EBUSY, ENOMEM, ENOSPC},
     *,
 };
 use core::mem::MaybeUninit;
@@ -94,12 +92,14 @@ pub fn bpftime_generation() -> u64 {
 }
 pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
     return_if!(!advance, read_agent_epoch().unwrap_or(u64::MAX - 1));
-    let n = mapped().map_or(0, |m| m.epoch.fetch_add(1, AcqRel).wrapping_add(1));
+    let view = mapped();
+    let n = view.map_or(0, |m| m.epoch.fetch_add(1, AcqRel).wrapping_add(1));
     session::GENERATION.fetch_add(1, AcqRel);
-    let slots = table();
+    let view = some_or_return!(view, n);
+    let slots = view.table;
     for i in 0..slots.len() as i32 {
         if hm::claim_reset(slots, i) {
-            clear(i, false);
+            view.clear(i, false);
             hm::clear(slots, i)
         }
     }
@@ -207,11 +207,7 @@ pub(crate) fn fd_ticket(fd: i32) -> u64 {
 }
 #[inline(always)]
 pub(crate) fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
-    let m = mapped()?;
-    return_if!(hm::live(m.table, fd) == 0, None);
-    // LIVE publishes the slot until its owner closes it.
-    let h = unsafe { &*m.slot(fd) };
-    (kind == 0 || h.kind == kind).then_some(h)
+    mapped()?.handler(fd, kind)
 }
 // Only copied fields escape this lookup. Never borrow a slot across a callback.
 #[inline]
@@ -279,54 +275,56 @@ pub unsafe fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None)
 }
 pub(crate) fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
-    let t = table();
-    return_if!(!hm::claim_live(t, fd));
+    let Some(view) = mapped() else { return };
+    return_if!(!hm::claim_live(view.table, fd));
     let release = link_owner.map_or(cascade, |pid| pid != 0 && pid == local_pid());
     // Removing an event only unlinks its dependents. It cannot close itself.
     if cascade || link_owner.is_none() {
-        clear(fd, cascade);
+        view.clear(fd, cascade);
     }
-    hm::clear(t, fd);
+    hm::clear(view.table, fd);
     if release {
         unsafe { bpftime_release_fd(fd) }
     }
 }
-#[inline(never)]
-fn dispose(h: &Handler) {
-    match h.kind {
-        1 => unsafe { h.slab().map_or((), |m| storage::release_map(m)) },
-        3 => {
-            segment::deallocate(h.data());
-            object(h).map_or((), |(p, _)| segment::deallocate(p))
-        }
-        4 => unsafe {
-            if let Some(p) = h.perf() {
-                let event = &*p;
-                segment::deallocate(event.buffer().unwrap_or_default().0);
-                event.write_lock.destroy();
-                segment::deallocate(p.cast())
+impl Mapped {
+    #[inline(never)]
+    fn dispose(&self, h: &Handler) {
+        match h.kind {
+            1 => unsafe { self.slab(h).map_or((), |m| storage::release_map(m)) },
+            3 => {
+                segment::deallocate(h.data());
+                object(h).map_or((), |(p, _)| segment::deallocate(p))
             }
-            release_name(h.spill);
-        },
-        _ => {}
+            4 => unsafe {
+                if let Some(p) = h.perf() {
+                    let event = &*p;
+                    segment::deallocate(event.buffer().unwrap_or_default().0);
+                    event.write_lock.destroy();
+                    segment::deallocate(p.cast())
+                }
+                release_name(h.spill);
+            },
+            _ => {}
+        }
     }
-}
-// Only a successful LIVE or reset claim reaches here. BUSY excludes reuse
-// through disposal, including reentry from an external map's free callback.
-fn clear(fd: i32, cascade: bool) {
-    let Some(m) = mapped() else { return };
-    let h = unsafe { &*m.slot(fd) };
-    dispose(h);
-    return_if!(!cascade);
-    if h.kind == 2 && is_perf_event(h.id) {
-        unpublish(h.id, true, None)
-    }
-    return_if!(!matches!(h.kind, 3 | 4));
-    let program = h.kind == 3;
-    let link = |l: &Handler| (if program { l.ty } else { l.id }, l.owner);
-    for i in live_fds() {
-        if let Some((_, owner)) = handler_fields(i, 2, link).filter(|&(target, _)| target == fd) {
-            unpublish(i, program, Some(owner))
+    // Only a successful LIVE or reset claim reaches here. BUSY excludes reuse
+    // through disposal, including reentry from an external map's free callback.
+    fn clear(&self, fd: i32, cascade: bool) {
+        let h = unsafe { &*self.slot(fd) };
+        self.dispose(h);
+        return_if!(!cascade);
+        if h.kind == 2 && is_perf_event(h.id) {
+            unpublish(h.id, true, None)
+        }
+        return_if!(!matches!(h.kind, 3 | 4));
+        let program = h.kind == 3;
+        let link = |l: &Handler| (if program { l.ty } else { l.id }, l.owner);
+        for i in live_fds() {
+            if let Some((_, owner)) = handler_fields(i, 2, link).filter(|&(target, _)| target == fd)
+            {
+                unpublish(i, program, Some(owner))
+            }
         }
     }
 }
@@ -366,8 +364,8 @@ impl Handler {
         return_if!(self.kind == 1, storage::create(view, self, fd));
         return_if!(self.kind != 4 || self.ty != 1 || self.custom, Ok(()));
         self.len = size_of::<PerfData>();
-        let mem = segment::allocate(self.len, 8).ok_or(-ENOMEM as i32)?;
-        self.offset = mem.addr() - base().addr();
+        let mem = view.allocate(self.len, 8).ok_or(-ENOMEM as i32)?;
+        self.offset = mem.addr() - view.offset(0).addr();
         // Fresh, aligned and private until the slot is published.
         unsafe {
             let p = &mut *mem.cast::<PerfData>();
@@ -382,12 +380,12 @@ impl Handler {
         let t = view.table;
         let replace = explicit && self.kind == 1 && hm::claim_live(t, fd);
         if replace {
-            clear(fd, true)
+            view.clear(fd, true)
         }
         let ticket = hm::prepare(t, fd, replace);
         if ticket == 0 {
             if self.kind == 3 {
-                dispose(&self)
+                view.dispose(&self)
             }
             return -sys::EEXIST as i32;
         }
@@ -396,7 +394,7 @@ impl Handler {
         status!(result);
         if !owned {
             self.spill = -1; // The event caller releases its private name.
-            dispose(&self);
+            view.dispose(&self);
             return -EBUSY as i32;
         }
         let event = self.kind == 4;
@@ -409,56 +407,40 @@ impl Handler {
 // Private to the preload boundary. Prepare the alias while the previous
 // handler still owns its resources. Nothing after a successful dup3 can fail.
 pub unsafe fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: Dup) -> i32 {
-    let ring = (map_type(to) == RINGBUF).then(|| bpftime_map_storage(to));
     let view = some_or_return!(mapped(), -ENOSPC as i32);
     hm::replace(view.table, to, |live| {
         return_if!(fd < 0, -sys::EBADF);
         let mut alias = Handler::new(1, &[]);
         alias.id = fd;
         status!(storage::create(view, &mut alias, to));
-        let rc = dup(fd, to, flags, ring.unwrap_or_default().cast());
+        // BUSY stabilizes the previous payload until dup commits.
+        let old = live.then(|| unsafe { &*view.slot(to) });
+        let ring = old.filter(|h| h.kind == 1 && h.ty == RINGBUF);
+        let data = ring.and_then(|h| unsafe { view.slab(h) }).map(|m| m.data());
+        let rc = dup(fd, to, flags, data.unwrap_or_default().cast());
         if rc < 0 {
-            dispose(&alias);
+            view.dispose(&alias);
             return rc;
         }
         if live {
-            clear(to, true);
+            view.clear(to, true);
         }
         unsafe { view.slot(to).write(alias) };
         rc
     })
 }
-record! { PerfData {
-    cpu: i32, config: i64, sample_type: i32, sample_period_or_freq: AtomicU64,
-    is_freq: AtomicBool, target_pid: AtomicI32, pagesize: usize, mapping: PerfMapping,
-    lost_records: AtomicU64, write_lock: ShmLock,
-} }
+pub use shm::perf::{perf_mapping, PerfData, PerfMapping};
 pub fn bpftime_perf_data(fd: i32) -> *mut PerfData {
     get(fd, 4).and_then(Handler::perf).unwrap_or_default()
 }
 pub unsafe fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: bool) -> i32 {
-    let p = some_or_return!(unsafe { bpftime_perf_data(fd).as_ref() }, INVALID);
+    let h = some_or_return!(get(fd, 4), INVALID);
+    let p = some_or_return!(h.perf(), INVALID);
+    let p = unsafe { &*p };
     p.sample_period_or_freq.store(period, Relaxed);
     p.is_freq.store(freq, Relaxed);
     p.target_pid.store(pid, Relaxed);
-    set_event_enabled(fd, on)
-}
-/// # Safety
-/// Keep the event and its shared segment live through the returned mapping.
-pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i64> {
-    let p = unsafe { event.as_ref() }.ok_or(-EINVAL)?;
-    return_if!(p.pagesize < 1056, Err(-EINVAL));
-    let m = &p.mapping;
-    if m.len.load(Acquire) == 0 {
-        let _guard = p.write_lock.acquire().map_err(|_| -EBUSY)?;
-        if m.len.load(Acquire) == 0 {
-            let off = segment::perf_mapping(p.pagesize, bytes)?;
-            m.offset.store(off, Relaxed);
-            m.len.store(bytes, Release);
-        }
-    }
-    let (b, len) = p.buffer().ok_or(-EINVAL)?;
-    (bytes <= len).then_some(b).ok_or(-EINVAL)
+    perf_set_enabled(Some(&h.enabled), on)
 }
 pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, n: usize) -> i32 {
     let h = some_or_return!(get(fd, 4), INVALID);
@@ -471,62 +453,10 @@ pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, n: usize) -> i32 {
     };
     unsafe { ring.output(&p.lost_records, buf, n) }
 }
-impl PerfData {
-    // The nonzero length release-publishes the mapping and both metadata words.
-    fn buffer(&self) -> Option<(Data, usize)> {
-        let len = self.mapping.len.load(Acquire);
-        let b = payload::<u64>(self.mapping.offset.load(Relaxed), len)?;
-        Some((b.cast(), len))
-    }
-    pub(super) fn ring(&self) -> Option<PerfRing<'_>> {
-        let page = self.pagesize;
-        return_if!(page < 1056, None);
-        let (b, len) = self.buffer()?;
-        let capacity = len.checked_sub(page)?;
-        let [head, tail] = unsafe { &*b.add(1024).cast::<[AtomicU64; 2]>() };
-        Some(PerfRing {
-            head,
-            tail,
-            base: b.wrapping_add(page),
-            capacity,
-        })
-    }
-}
 pub(crate) fn perf_set_enabled(enabled: Option<&AtomicBool>, value: bool) -> i32 {
     let flag = some_or_return!(enabled, INVALID);
     flag.store(value, Release);
     0
-}
-record! { PerfMapping { offset: AtomicUsize, len: AtomicUsize } }
-// The producer owns the write lock while appending either record type.
-pub(crate) struct PerfRing<'a> {
-    pub(crate) head: &'a AtomicU64,
-    pub(crate) tail: &'a AtomicU64,
-    pub(crate) base: Data,
-    pub(crate) capacity: usize,
-}
-impl PerfRing<'_> {
-    pub(crate) unsafe fn append<T>(&self, make: impl FnOnce(u16) -> T, buf: Key, n: usize) -> i32 {
-        let (base, head, tail) = (self.base, self.head, self.tail);
-        let ring = some_or_return!(Ring::new(self.capacity), INVALID);
-        return_if!(n > 0 && buf.is_null(), INVALID);
-        let len = some_or_return!(shm::perf::record_size::<T>(n), -sys::E2BIG as i32);
-        let pos = head.load(Acquire);
-        let slot = status!(ring.reserve(pos, tail.load(Acquire), len.into(), Wrap::Split));
-        let header = make(len);
-        unsafe {
-            ring.write(base, pos, (&raw const header).cast(), size_of::<T>());
-            ring.write(base, pos + size_of::<T>() as u64, buf, n);
-        }
-        head.store(slot.end, Release);
-        0
-    }
-    pub(crate) unsafe fn output(&self, lost: &AtomicU64, buf: Key, n: usize) -> i32 {
-        unsafe {
-            perf::flush_lost(lost, |v| self.append(|len| perf::lost(len, v), buf, 0));
-            perf::sample_result(lost, self.append(perf::sample, buf, n))
-        }
-    }
 }
 // The caller supplies capacity initialized, lock-free atomic int32 slots.
 pub fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
