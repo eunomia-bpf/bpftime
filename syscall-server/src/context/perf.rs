@@ -62,9 +62,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         if uprobe {
             let mut path = [[0; 4096]; 2];
             let name = resolve(name, &mut path);
-            return fd::with_fd(|fd| unsafe {
-                bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)
-            });
+            return unsafe { bpftime_uprobe_create(-1, pid, name, a.offset, is_ret, counter) };
         }
         let name = name.to_bytes();
         #[cfg(feature = "rocm")]
@@ -73,12 +71,12 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             let mut buf = [0; 2048];
             let len = join(&mut buf, &[prefix.as_bytes(), symbol]);
             let name = some_or_return!(len.and_then(|_| cstr(&buf)), -36);
-            return fd::with_fd(|fd| custom_event(fd, 1018, name));
+            return custom_event(-1, 1018, name);
         }
         let ty = 8 + i32::from(is_ret);
         let offset = a.offset;
         let create = |fd, probe| unsafe { probe_event(fd, 0, probe, offset, ty, counter) };
-        return_if!(!kernel(), fd::with_fd(|fd| create(fd, a.name)));
+        return_if!(!kernel(), create(-1, a.name));
         let cuda = name.starts_with(b"cuda_") && size <= size_of::<Attr>();
         return_if!(!cuda, forward(p));
         let probe = a.name.wrapping_add(5);
@@ -89,14 +87,14 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
     let make =
         |fd, target, name, value, aux| unsafe { probe_event(fd, target, name, value, a.ty, aux) };
     match a.ty {
-        2 if !kernel() => fd::with_fd(|fd| {
+        2 if !kernel() => {
             let id = utils::tracepoint_id(a.config as u32);
-            let rc = make(fd, pid, null(), id as i32 as u64, 0);
-            if rc >= 0 && id == utils::BPF_ENTRY && enabled {
+            let fd = make(-1, pid, null(), id as i32 as u64, 0);
+            if fd >= 0 && id == utils::BPF_ENTRY && enabled {
                 set_event_enabled(fd, true);
             }
-            rc
-        }),
+            fd
+        }
         1 if matches!(a.config, 0 | 1 | 10) => {
             let args = [0, (CLOEXEC | 0o4000).into(), 0, 0, 0, 0];
             let fd = unsafe { original(EVENTFD2, args) } as i32;
@@ -110,7 +108,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             }
             fd
         }
-        1008 | 1009 => fd::with_fd(|fd| make(fd, pid, a.name, a.offset, 0)),
+        1008 | 1009 => make(-1, pid, a.name, a.offset, 0),
         _ => forward(p),
     }
 }
@@ -123,8 +121,7 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
                 return_if!(rc >= 0, rc);
             }
             0x40042408 if perf => {
-                let attach = |link| attach_link(link, fd, arg as i32, None, getpid());
-                return bpf::attach(attach).min(0);
+                return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
             }
             0x80082407 if !bpftime_perf_data(fd).is_null() => {
                 return_if!(arg == 0, -EFAULT);
@@ -134,5 +131,5 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
             _ => {}
         }
     }
-    native(unsafe { ioctl::call(fd, request, arg) })
+    unsafe { original(IOCTL, [fd.into(), request as i64, arg as i64, 0, 0, 0]) as i32 }
 }

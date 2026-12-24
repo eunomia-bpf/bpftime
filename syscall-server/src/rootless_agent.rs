@@ -3,25 +3,23 @@
 //! Preload-only entry points. Neither the constructor nor the libc
 //! interposer belongs in executables that only use the log consumer.
 use super::*;
-use core::sync::atomic::{AtomicBool, Ordering::*};
-
-static ARMED: AtomicBool = AtomicBool::new(false);
+use core::sync::atomic::Ordering::*;
 
 fn arm(refresh: bool) {
-    use seccomp_notifier::enabled;
-    return_if!((!refresh && !enabled()) || ARMED.swap(true, AcqRel));
+    let enabled = || bpftime_runtime::env(c"BPFTIME_GO_SECCOMP", |v| v.is_some());
+    return_if!(!enabled());
+    // A single install claim protects both the config refresh and startup.
+    let claim = LISTENER.compare_exchange(u32::MAX, seccomp_notifier::STARTING, AcqRel, Acquire);
+    return_if!(claim.is_err());
     if refresh {
         unsafe { bootstrap(&mut *agent_config().cast_mut()) };
-        if !enabled() {
-            ARMED.store(false, Release);
-            return;
-        }
     }
-    // Complete SHM startup before any worker can re-enter the dispatch path.
     if context::active() {
+        // Complete SHM startup before any worker can re-enter dispatch.
         seccomp_notifier::install();
     } else {
-        log_output::message(
+        LISTENER.store((-2i32).cast_unsigned(), Release);
+        message(
             4,
             b"rootless: syscall server prewarm failed; skipping seccomp",
         );
@@ -43,4 +41,4 @@ unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
     arm(true)
 }
 
-bpftime_attach_common::preload_main!(context::dlsym, before = arm(false));
+bpftime_attach_common::preload_main!(context::dlsym, before = constructor());
