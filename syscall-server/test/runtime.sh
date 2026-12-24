@@ -7,7 +7,7 @@ export SERVER=$out/libbpftime-syscall-server.so AGENT=$out/libbpftime-agent.so
 export DEFAULT_LOGGER_OUTPUT_PATH=${DEFAULT_LOGGER_OUTPUT_PATH:-} VERIFIER=${VERIFIER:-0}
 cc "$src/shm_allocation_test_helper.c" -ldl -o "$SHM_HELPER"
 cc "$src/map_syscall_test_helper.c" -pthread -o "$MAP_HELPER"
-cc -fPIC -Iruntime/include -I"$out/include" -Iattach/base_attach_impl -c "$src/runtime_fixture.c" -o "$out/runtime_fixture.o"
+cc -fPIC -Iruntime/include -I"$out/include" -Iattach/common/include -c "$src/runtime_fixture.c" -o "$out/runtime_fixture.o"
 cc -fPIC -Iruntime/include -I"$out/include" -c tools/fuzz/map_ops_fuzzer.c -o "$out/map_ops_fuzzer.o"
 ar crs "$out/libbpftime_map_replay.a" "$out/runtime_fixture.o" "$out/map_ops_fuzzer.o"
 cargo rustc --locked --offline -p bpftime_runtime --profile test --lib -- \

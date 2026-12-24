@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_attach_base::{register_helpers, release};
 use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
-use bpftime_attach_common::Addr as Ptr;
+use bpftime_attach_common::{register_helpers, Addr as Ptr};
 #[cfg(test)]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
@@ -70,7 +69,6 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
             attach: Some(bpftime_trap_arm),
             detach: Some(bpftime_trap_remove),
             parse: Some(bpftime_uprobe_parse),
-            free: Some(release),
             signal: true,
             helpers: Some(signal::helpers),
             ..Ops::default()

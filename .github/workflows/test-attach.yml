@@ -106,7 +106,8 @@ jobs:
           export RUSTFLAGS="-C instrument-coverage"
           make build
           cargo test -p bpftime_perf_event --features native-tests --locked --offline --no-run
-          cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_base
+          cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_common
+          cargo test --locked --offline -p bpftime_attach_common --features native-tests --test tailcall -- --test-threads=1
           cargo test --locked --offline -p bpftime_agent --features uprobes --test preload -- --test-threads=1
       - name: Generate coverage
         run: bash .github/script/coverage.sh build target/debug

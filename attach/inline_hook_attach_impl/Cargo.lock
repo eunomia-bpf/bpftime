@@ -3,14 +3,6 @@
 version = 4
 
 [[package]]
-name = "bpftime_attach_base"
-version = "0.1.0"
-dependencies = [
- "bpftime_attach_common",
- "bpftime_runtime",
-]
-
-[[package]]
 name = "bpftime_attach_common"
 version = "0.1.0"
 
@@ -22,7 +14,6 @@ version = "0.1.0"
 name = "bpftime_inline_hook"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
  "bpftime_syscall_trace",
@@ -41,7 +32,6 @@ dependencies = [
 name = "bpftime_syscall_trace"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
 ]

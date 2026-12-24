@@ -31,25 +31,10 @@ fn complete_map_file_names_only() {
     assert_eq!(map_file(c"/proc/0/map_files/ab-10000000000000000"), None);
 }
 
-/// Ordinary paths borrow the input. A resolved `map_files` path borrows the buffer.
-pub fn path<'a>(name: &'a CStr, buf: &'a mut Path) -> Option<&'a CStr> {
-    match map_file(name) {
-        Some(range) => resolve(range, buf),
-        None => Some(name),
-    }
-}
-
-pub fn local_symbol(name: &CStr) -> Option<usize> {
-    let addr = lookup(name, true);
-    (addr != 0).then_some(addr)
-}
+pub use maps::offset as module_offset;
 
 pub fn module_base(name: &CStr) -> usize {
-    lookup(name, false)
-}
-
-pub fn module_offset(name: &CStr, offset: usize) -> Option<usize> {
-    maps::offset(name, offset, lookup)
+    maps::image(name, None)
 }
 
 pub fn module_mapped_extent(name: &CStr) -> usize {
@@ -117,179 +102,24 @@ pub fn target(arg: &CStr, path: &mut [u8]) -> Result<usize, i32> {
             module_offset(module, offset).ok_or(-2)
         } else {
             #[cfg(feature = "inline-hook")]
-            return Ok(find(Some(module), Some(key)));
+            return Ok(maps::image(module, Some(key)));
             #[cfg(not(feature = "inline-hook"))]
             Err(-22)
         }
     })
 }
 
-#[cfg(not(feature = "inline-hook"))]
-pub use loader::module_export;
-
-#[cfg(not(feature = "inline-hook"))]
+#[test]
 #[allow(unsafe_code)]
-mod loader {
-    use super::*;
-    #[cfg(test)]
-    use linux::{id, symbol};
-
+fn lookup_failures_preserve_errno() {
     extern "C" {
-        fn dlsym(handle: Addr, symbol: Str) -> Addr;
+        fn __errno_location() -> *mut i32;
     }
-
-    // Copy names and load addresses only. Open the files outside the loader lock.
-    struct Batch<'a> {
-        skip: usize,
-        exe: usize,
-        path: &'a mut [u8],
-        bases: &'a mut [usize],
-        count: usize,
-        symbols: bool,
+    let missing = c"/proc/self/exe/missing";
+    unsafe {
+        *__errno_location() = 123;
+        assert_eq!(linux::id(missing), None);
+        assert_eq!(linux::symbol(missing, 0, c"missing"), None);
+        assert_eq!(*__errno_location(), 123);
     }
-
-    unsafe extern "C" fn capture(m: &elf::Module, _: usize, data: Addr) -> i32 {
-        let b = unsafe { &mut *data.cast::<Batch>() };
-        if b.skip > 0 {
-            b.skip -= 1;
-            return 0;
-        }
-        let slot = some_or_return!(b.bases.get_mut(b.count), 1);
-        let name = if m.name.is_null() {
-            c""
-        } else {
-            unsafe { CStr::from_ptr(m.name) }
-        };
-        let name = name.to_bytes_with_nul();
-        let exe = b.count == 0 && name.len() == 1 && b.exe > 0;
-        let len = if exe { b.exe } else { name.len() };
-        let Some(dst) = b.path.split_off_mut(..len) else {
-            if b.count == 0 {
-                b.count = usize::MAX;
-            }
-            return 1;
-        };
-        if dst.len() == name.len() {
-            dst.copy_from_slice(name);
-        }
-        let mut base = usize::MAX;
-        if !b.symbols {
-            for i in 0..m.count {
-                let p = elf::program(unsafe { &*m.headers.add(i as usize) });
-                if p.kind == 1 {
-                    // PT_LOAD
-                    base = base.min(m.bias.wrapping_add(p.vaddr).wrapping_sub(p.offset));
-                }
-            }
-        }
-        *slot = if base == usize::MAX { m.bias } else { base };
-        b.count += 1;
-        0
-    }
-
-    pub(super) fn batch(skip: usize, path: &mut [u8], bases: &mut [usize], symbols: bool) -> usize {
-        let mut exe = 0;
-        if skip == 0 {
-            let src = c"/proc/self/exe".as_ptr();
-            let dst = path.as_mut_ptr();
-            let n =
-                unsafe { linux!(267, 78, -100isize, src, dst, path.len(), 0, 0) }.max(0) as usize;
-            let end = some_or_return!(path.get_mut(n), usize::MAX);
-            *end = 0;
-            exe = n + 1;
-        }
-        let mut batch = Batch {
-            exe,
-            skip,
-            path,
-            bases,
-            count: 0,
-            symbols,
-        };
-        unsafe { elf::dl_iterate_phdr(capture, (&raw mut batch).cast()) };
-        batch.count
-    }
-
-    /// An empty module searches the global scope. Only query already loaded images.
-    pub fn module_export(module: &CStr, symbol: &CStr) -> Option<usize> {
-        let addr = unsafe {
-            if module.is_empty() {
-                dlsym(core::ptr::null_mut(), symbol.as_ptr())
-            } else {
-                // RTLD_LAZY | RTLD_NOLOAD
-                let handle = linux::DlHandle::open(module, 1 | 4)?;
-                dlsym(handle.as_raw(), symbol.as_ptr())
-            }
-        };
-        (!addr.is_null()).then_some(addr as usize)
-    }
-
-    #[test]
-    fn lookup_failures_preserve_errno() {
-        extern "C" {
-            fn __errno_location() -> *mut i32;
-        }
-        let missing = c"/proc/self/exe/missing";
-        unsafe {
-            *__errno_location() = 123;
-            assert_eq!(id(missing), None);
-            assert_eq!(symbol(missing, 0, c"missing"), None);
-            assert_eq!(module_export(missing, c"missing"), None);
-            assert_eq!(*__errno_location(), 123);
-        }
-    }
-}
-#[cfg(not(feature = "inline-hook"))]
-fn lookup(name: &CStr, symbol: bool) -> usize {
-    let mut small = [0; 512];
-    let mut path = &mut small[..];
-    let mut large = LongPath::default();
-    let mut addrs = [0; 16];
-    let mut skip = 0;
-    loop {
-        let n = loader::batch(skip, path, &mut addrs, symbol);
-        if n == usize::MAX && path.len() < 4096 {
-            let Some(buf) = large.get() else { return 0 };
-            path = buf;
-            continue;
-        }
-        let Some(bases @ [_, ..]) = addrs.get(..n) else {
-            return 0;
-        };
-        skip += n;
-        let names = path.split_inclusive(|&b| b == 0);
-        for (&base, bytes) in bases.iter().zip(names) {
-            let p = CStr::from_bytes_with_nul(bytes).unwrap_or(c"");
-            if symbol {
-                if let Some(addr) = linux::symbol(p, base, name) {
-                    return addr;
-                }
-            } else if name.is_empty() || maps::matches(p, name) {
-                return base;
-            }
-        }
-    }
-}
-
-// An unqualified symbol searches every image. An empty module names the executable.
-#[cfg(feature = "inline-hook")]
-fn find(module: Option<&CStr>, sym: Option<&CStr>) -> usize {
-    let module = module.map_or(c"", |m| if m.is_empty() { c"/proc/self/exe" } else { m });
-    let mut pc = 0;
-    maps::image(module, |path, base| {
-        pc = sym.map_or(base, |name| linux::symbol(path, base, name).unwrap_or(0));
-        pc != 0
-    });
-    pc
-}
-
-#[cfg(feature = "inline-hook")]
-fn lookup(name: &CStr, sym: bool) -> usize {
-    find((!sym).then_some(name), sym.then_some(name))
-}
-
-#[cfg(feature = "inline-hook")]
-pub fn module_export(module: &CStr, symbol: &CStr) -> Option<usize> {
-    let addr = find((!module.is_empty()).then_some(module), Some(symbol));
-    (addr != 0).then_some(addr)
 }

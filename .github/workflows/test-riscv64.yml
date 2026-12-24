@@ -7,7 +7,7 @@ on:
     paths:
       - ".github/workflows/test-riscv64.yml"
       - ".github/actions/ccache/**"
-      - "attach/base_attach_impl/**"
+      - "attach/common/**"
       - "attach/trap_uprobe_attach_impl/**"
       - "agent/**"
       - "syscall-server/**"
@@ -24,7 +24,7 @@ on:
     paths:
       - ".github/workflows/test-riscv64.yml"
       - ".github/actions/ccache/**"
-      - "attach/base_attach_impl/**"
+      - "attach/common/**"
       - "attach/trap_uprobe_attach_impl/**"
       - "agent/**"
       - "syscall-server/**"

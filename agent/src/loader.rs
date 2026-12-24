@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks};
+use bpftime_attach_common::process_attach_callbacks_suppressed;
 
 unsafe extern "C" {
     pub(super) safe fn getpid() -> i32;
@@ -190,9 +190,9 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
 
 unsafe fn arm(ctx: Ptr) -> i32 {
     return_if!(STATE.load(Acquire) == EXITING, INVALID);
-    let old = unsafe { suppress_callbacks(true) };
+    let old = suppress_callbacks(true);
     let failed = ctx_run(ctx, 0, -1);
-    unsafe { suppress_callbacks(old) };
+    suppress_callbacks(old);
     let pid = getpid();
     if failed < 0 || STATE.load(Acquire) == EXITING || !bpftime_agent_pid(pid, true) {
         bpftime_attach_ctx_destroy_all(ctx);

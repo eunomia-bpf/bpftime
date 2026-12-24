@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 include!("common.rs");
-use bpftime_attach_base::{enter, process_attach_callbacks_suppressed};
+use bpftime_attach_common::process_attach_callbacks_suppressed;
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::uprobe;
 
@@ -108,11 +108,11 @@ unsafe fn observe() {
         assert_eq!(b.regs[2], 2 * i + j);
     }
     assert_eq!(unsafe { (*state).generation }, generation + 200);
-    assert!(unsafe { enter() }.is_some());
+    assert!(enter_callback().is_some());
     assert_eq!(call(1, 2), 4);
     unsafe { (*state).depth = 0 };
     suppress();
-    assert!(unsafe { enter() }.is_none());
+    assert!(enter_callback().is_none());
     assert_eq!(call(3, 4), 10);
     unsafe { process_attach_callbacks_suppressed.store(false, Relaxed) };
     assert_eq!((a.hits, b.hits), (102, 101));
@@ -324,15 +324,11 @@ fn resolve() {
     assert_eq!(hit.regs[..2], [1, 2]);
     manager.detach(id).unwrap();
     #[cfg(target_os = "macos")]
-    let find_function = |name| manager.find_function(name).unwrap().as_ptr();
-    #[cfg(target_os = "linux")]
-    let find_function = |name| {
-        uprobe::module_export(c"", name)
-            .or_else(|| uprobe::local_symbol(name))
-            .unwrap() as Ptr
-    };
-    assert_eq!(find_function(c"probe_target"), TARGET);
-    assert_eq!(find_function(c"malloc"), malloc as Ptr);
+    {
+        let find_function = |name| manager.find_function(name).unwrap().as_ptr();
+        assert_eq!(find_function(c"probe_target"), TARGET);
+        assert_eq!(find_function(c"malloc"), malloc as Ptr);
+    }
 
     #[cfg(target_os = "linux")]
     let (base, end) = (uprobe::module_base(c""), uprobe::module_mapped_extent(c""));
@@ -354,6 +350,14 @@ fn resolve() {
     {
         let exe = std::env::current_exe().unwrap();
         let path = CString::new(exe.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            bpftime_attach_common::linux::symbol(&path, base, c"probe_target"),
+            Some(TARGET as usize)
+        );
+        assert_eq!(
+            unsafe { dlsym(null_mut(), c"malloc".as_ptr()) },
+            malloc as Ptr
+        );
         for p in [c"/proc/self/exe", &path] {
             assert_eq!(resolve(p, offset), TARGET);
             assert!(resolve(p, usize::MAX).is_null());
@@ -402,7 +406,10 @@ unsafe fn mappings() {
     let (lo, hi) = (ro as usize, ro as usize + 2 * n);
     let range = CString::new(format!("/proc/{pid}/map_files/{lo:x}-{hi:x}")).unwrap();
     let mut buf = [0; 4096];
-    assert_eq!(uprobe::path(&range, &mut buf), Some(name.as_c_str()));
+    assert!(bpftime_attach_common::maps::resolve(
+        lo as u64, hi as u64, &mut buf
+    ));
+    assert_eq!(CStr::from_bytes_until_nul(&buf).unwrap(), name.as_c_str());
     let spec = CString::new(format!("{}:{}", range.to_str().unwrap(), n + 0x123)).unwrap();
     let pc = std::thread::Builder::new()
         .stack_size(16 * 1024)

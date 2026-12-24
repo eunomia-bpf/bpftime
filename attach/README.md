@@ -6,7 +6,9 @@ Inline and Frida share dispatch across compatible types at one address.
 Frida detaches each listener when its last member leaves. Gum cannot combine
 `gum_interceptor_replace` with `gum_interceptor_attach` at one address, so
 mixing override or replacement with entry or return probes returns `-EEXIST`.
-The C++ adapter in `base_attach_impl/` uses `runtime/include/bpftime_attach_ops.h`.
+The runtime guards callback entry and suppression. `common/` provides helper
+registration and target resolution. Native callers use
+`common/include/attach_callback.h` and `common/include/bpftime_pt_regs.h`.
 
 ## Choosing a backend
 
@@ -21,8 +23,8 @@ The C++ adapter in `base_attach_impl/` uses `runtime/include/bpftime_attach_ops.
 | `nv_attach_impl` and `rocm_attach_impl` | Device instrumentation with the matching GPU and SDK |
 | `simple_attach_impl` | Header-only helper for a single string-configured callback |
 
-Frida and Trap share the Linux loader resolver in `common/src/uprobe.rs` (feature `uprobe`).
-The standalone inline backend selects the maps-based resolver with the `inline-hook` feature.
+On Linux, Frida, Trap and inline hooks share the `/proc/self/maps` resolver in `common/`.
+The `inline-hook` feature also enables ELF symbol lookup for named targets.
 
 ## Syscall interception
 

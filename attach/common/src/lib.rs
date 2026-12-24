@@ -27,6 +27,7 @@ macro_rules! some_or_return {
 }
 
 mod tls;
+pub use tls::process_attach_callbacks_suppressed;
 #[cfg(target_os = "linux")]
 #[macro_use]
 pub mod sys;
@@ -42,6 +43,27 @@ pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];
 #[cfg(target_os = "linux")]
 type Id = [u64; 3];
+
+pub type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+
+/// # Safety
+/// The registration callback must accept the supplied context and helper addresses.
+#[allow(unsafe_code)]
+pub unsafe fn register_helpers(
+    reg: unsafe extern "C" fn(Addr, u32, Str, Addr) -> i32,
+    ctx: Addr,
+    [arg, ret, value]: [Helper; 3],
+) -> i32 {
+    for (id, name, f) in [
+        (183, c"bpf_get_func_arg", arg),
+        (184, c"bpf_get_func_ret_id", ret),
+        (186, c"bpf_get_retval", value),
+    ] {
+        let rc = unsafe { reg(ctx, id, name.as_ptr(), f as Addr) };
+        return_if!(rc != 0, rc);
+    }
+    0
+}
 
 // The loader and VM must agree on which programs bypass host compilation.
 pub fn device_program(name: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
@@ -91,16 +113,19 @@ fn maps_window_handles_short_reads_and_long_paths() {
 
 #[cfg(target_os = "linux")]
 mod proc_maps {
+    use super::linux::{id, EXE};
     use super::maps::{decode, parse, Vma};
-    use super::{linux::id, read_maps, LongPath, Path};
+    use super::{read_maps, LongPath, Path};
     use core::ffi::CStr;
 
-    const EXE: &CStr = c"/proc/self/exe";
-
-    pub fn matches(path: &CStr, name: &CStr) -> bool {
-        path == name
-            || path.to_bytes().rsplit(|&b| b == b'/').next() == Some(name.to_bytes())
-            || id(name).is_some_and(|wanted| id(path) == Some(wanted))
+    fn matcher(name: &CStr) -> impl Fn(&CStr) -> bool + '_ {
+        let name = if name.is_empty() { EXE } else { name };
+        let wanted = id(name);
+        move |path| {
+            path == name
+                || path.to_bytes().rsplit(|&b| b == b'/').next() == Some(name.to_bytes())
+                || wanted.is_some_and(|i| id(path) == Some(i))
+        }
     }
 
     // A full window can end in the pathname. Keep the parsed header and
@@ -160,7 +185,7 @@ mod proc_maps {
     }
 
     pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
-        let target = if name.is_empty() { EXE } else { name };
+        let matches = matcher(name);
         let (mut start, mut end) = (u64::MAX, 0);
         scan(None, |v, path| {
             if v.perms[0] != b'r'
@@ -173,7 +198,7 @@ mod proc_maps {
             if let Some(end) = path.iter_mut().find(|b| b.is_ascii_whitespace()) {
                 *end = 0;
             }
-            if CStr::from_bytes_until_nul(path).is_ok_and(|p| matches(p, target)) {
+            if CStr::from_bytes_until_nul(path).is_ok_and(&matches) {
                 start = start.min(v.lo);
                 end = end.max(v.hi);
                 return addr.is_some();
@@ -183,7 +208,7 @@ mod proc_maps {
         end.saturating_sub(start) as usize
     }
 
-    pub fn offset(name: &CStr, off: usize, lookup: fn(&CStr, bool) -> usize) -> Option<usize> {
+    pub fn offset(name: &CStr, off: usize) -> Option<usize> {
         let target = if name.is_empty() { EXE } else { name };
         let wanted = id(target);
         let mut result = None;
@@ -203,19 +228,27 @@ mod proc_maps {
         });
         // Base-relative fallback must reject overflow and holes between VMAs.
         result.or_else(|| {
-            let base = lookup(target, false);
+            let base = image(target, None);
             let addr = base.checked_add(off)?;
             (base != 0 && ranges(target, Some(addr)) != 0).then_some(addr)
         })
     }
 
-    pub fn image(name: &CStr, mut visit: impl FnMut(&CStr, usize) -> bool) {
+    // An empty module names the executable.
+    pub fn image(name: &CStr, symbol: Option<&CStr>) -> usize {
+        let matches = matcher(name);
+        let mut pc = 0;
         scan(None, |v, bytes| {
             return_if!(v.offset != 0 || v.perms[0] != b'r', false);
-            decode(bytes).is_some_and(|path| {
-                (name.is_empty() || matches(path, name)) && visit(path, v.lo as usize)
-            })
+            let path = some_or_return!(decode(bytes), false);
+            return_if!(!matches(path), false);
+            let base = v.lo as usize;
+            pc = symbol.map_or(base, |key| {
+                super::linux::symbol(path, base, key).unwrap_or(0)
+            });
+            pc != 0
         });
+        pc
     }
 
     #[test]

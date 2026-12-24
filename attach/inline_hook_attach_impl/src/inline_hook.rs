@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use bpftime_attach_base::{enter, register_helpers, release};
-use bpftime_attach_common::{uprobe, Addr};
+use bpftime_attach_common::{register_helpers, uprobe, Addr};
 use bpftime_runtime::{
-    bpftime_callback_state, return_if, some_or_return, Dispatch, Ops, Override, Points, Register,
-    Run,
+    bpftime_callback_state, enter_callback, return_if, some_or_return, Dispatch, Ops, Override,
+    Points, Register, Run,
 };
 use core::mem::{replace, size_of_val};
 use core::ptr;
@@ -18,22 +17,19 @@ const FILTER: i32 = 1008;
 const REPLACE: i32 = 1009;
 use bpftime_runtime::UPROBE_TYPES as TYPES;
 
-const OPS: Ops = Ops {
-    attach: Some(attach),
-    detach: Some(detach),
-    parse: Some(uprobe::bpftime_uprobe_parse),
-    free: Some(release),
-    mapped: Some(uprobe::bpftime_uprobe_mapped),
-    destroy: None,
-    signal: false,
-    helpers: Some(helpers),
-    stack: Some(stack),
-};
-
 /// # Safety
 /// Register once with a live attachment context.
 pub unsafe fn register(ctx: Addr) -> i32 {
-    OPS.install(ctx, &TYPES, ctx, Some(|| {}))
+    Ops {
+        attach: Some(attach),
+        detach: Some(detach),
+        parse: Some(uprobe::bpftime_uprobe_parse),
+        mapped: Some(uprobe::bpftime_uprobe_mapped),
+        helpers: Some(helpers),
+        stack: Some(stack),
+        ..Ops::default()
+    }
+    .install(ctx, &TYPES, ctx, Some(|| {}))
 }
 
 // Only the context writer updates patches. A disabled patch and its
@@ -121,7 +117,9 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
 }
 
 unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
-    let Some(state) = enter() else { return };
+    let Some(state) = enter_callback() else {
+        return;
+    };
     let saved = replace(&mut (*state).cpu_context, c.cast());
     let cb = Override {
         set: Some(set_result),
