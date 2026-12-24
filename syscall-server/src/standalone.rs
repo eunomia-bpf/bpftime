@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 use bpftime_runtime::*;
 use core::ffi::CStr;
-#[cfg(target_os = "linux")]
 use core::{ffi::c_void, ptr::null_mut};
 #[cfg_attr(all(test, not(feature = "context")), allow(dead_code))]
 mod local_epoll;
@@ -13,7 +12,6 @@ use sys::*;
 mod log_output;
 pub use log_output::{bpftime_setup_cli_logging, message};
 
-#[cfg(target_os = "linux")]
 type Ptr = *mut c_void;
 const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
@@ -52,10 +50,8 @@ fn posix(rc: i32) -> i32 {
 #[allow(unsafe_code)]
 extern "C" fn bpftime_epoll_create() -> i32 {
     // The allocator must see the local epoll slots before choosing a descriptor.
-    let fd = unsafe {
-        bpftime_epoll_hook(Some(local_epoll::is_epoll));
-        bpftime_reserve_fd()
-    };
+    unsafe { bpftime_epoll_hook(Some(local_epoll::is_epoll)) };
+    let fd = bpftime_reserve_fd();
     return_if!(fd < 0, posix(if fd == -ENOSPC { fd } else { -EINVAL }));
     return_if!(local_epoll::create(fd) >= 0, fd);
     unsafe { bpftime_release_fd(fd) };
@@ -64,7 +60,7 @@ extern "C" fn bpftime_epoll_create() -> i32 {
 #[no_mangle]
 #[allow(unsafe_code)]
 extern "C" fn bpftime_add_ringbuf_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
-    posix(local_epoll::add(fd, ep, data, true))
+    posix(local_epoll::add(fd, ep, || data, true))
 }
 
 #[cfg(target_os = "linux")]
@@ -76,30 +72,6 @@ struct Event {
     data: u64,
 }
 
-// The caller owns the signal guard and supplies space for max events.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-unsafe fn wait_masked(fd: i32, out: *mut Event, max: i32, ms: i32, mask: Option<&Mask>) -> i32 {
-    return_if!(ms < -1 || max <= 0, -EINVAL);
-    let owner = some_or_return!(local_epoll::owner(fd), -EBADF);
-    return_if!(out.is_null(), -14);
-    let start = if ms > 0 { clock(1) } else { 0 };
-    loop {
-        let count = local_epoll::poll(owner, max, |i, data| unsafe {
-            out.add(i).write(Event { events: 1, data })
-        });
-        return_if!(count != 0 || ms == 0, count);
-        if unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) } < 0 {
-            return failure();
-        }
-        return_if!(expired(start, ms), 0);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn expired(start: u64, ms: i32) -> bool {
-    ms >= 0 && clock(1).wrapping_sub(start) >= ms as u64 * 1_000_000
-}
 type Path = [u8; 4096];
 fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
     bpftime_runtime::env(key, |v| read(v.filter(|s| !s.is_empty())))
@@ -114,18 +86,39 @@ fn with_stop_mask(block: bool, f: impl FnOnce(Option<&Mask>) -> i32) -> i32 {
     let mut stop = [0; 16];
     stop[0] = (1 << 1) | (1 << 14);
     let mut old = [0; 16];
-    if !block || pthread_sigmask(0, Some(&stop), Some(&mut old)) != 0 {
-        return f(None);
-    }
+    let blocked = block && pthread_sigmask(0, Some(&stop), Some(&mut old)) == 0;
+    return_if!(!blocked, f(None));
     let rc = f(Some(&old));
     pthread_sigmask(2, Some(&old), None);
     rc
+}
+
+// The caller supplies space for max events for the duration of the wait.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+unsafe fn wait_local(ep: u64, out: *mut Event, max: i32, ms: i32, host: impl Fn() -> i32) -> i32 {
+    return_if!(ms < -1 || max <= 0, -EINVAL);
+    return_if!(out.is_null(), -14);
+    let deadline = (ms > 0).then(|| clock(1) + ms as u64 * 1_000_000);
+    with_stop_mask(ms != 0, |mask| loop {
+        return_if!(!local_epoll::live(ep), -EBADF);
+        let rc = host();
+        return_if!(!local_epoll::live(ep), -EBADF);
+        return_if!(rc != 0, rc);
+        let n = local_epoll::poll(ep, max, |i, data| unsafe {
+            out.add(i).write(Event { events: 1, data })
+        });
+        let expired = deadline.is_some_and(|end| clock(1) >= end);
+        return_if!(n != 0 || ms == 0 || expired, n);
+        let rc = unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) };
+        return_if!(rc < 0, failure());
+    })
 }
 #[cfg(target_os = "linux")]
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_epoll_wait(fd: i32, out: *mut Event, max: i32, timeout: i32) -> i32 {
-    with_stop_mask(timeout != 0, |mask| {
-        posix(unsafe { wait_masked(fd, out, max, timeout, mask) })
-    })
+    return_if!(timeout < -1 || max <= 0, posix(-EINVAL));
+    let ep = some_or_return!(local_epoll::owner(fd), posix(-EBADF));
+    posix(unsafe { wait_local(ep, out, max, timeout, || 0) })
 }

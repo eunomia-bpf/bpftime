@@ -55,43 +55,37 @@ extern "C" fn terminal(fd: i32) -> i32 {
 
 fn writable(fd: i64) -> bool {
     let mut p = PollFd(fd as i32, 4, 0);
-    let n = io(Io::Poll(&mut p, &mut [0; 2]));
-    let PollFd(_, _, revents) = p;
-    n == 1 && revents & (4 | 8 | 16 | 32) == 4
+    io(Io::Poll(&mut p, &mut [0; 2])) == 1 && p.2 & (4 | 8 | 16 | 32) == 4
 }
 
 impl Output {
-    fn open_log(&mut self) -> Option<()> {
+    fn open_log(&mut self, required: usize) -> Option<()> {
+        let [base, first, second] = &self.paths;
+        let path = cstr(base)?;
+        if required > 0 {
+            let old = cstr(first)?;
+            return_if!(!matches!(io(Io::Rename(old, cstr(second)?)), 0 | -2), None);
+            return_if!(io(Io::Rename(path, old)) != 0, None);
+            self.file = None;
+        }
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
-        let path = cstr(&self.paths[0])?;
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
         return_if!(io(Io::Lock(fd.0)) != 0, None);
         let st = Stat::fd(fd.0).filter(|s| s.kind() == REG)?;
         return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
         self.remaining = CAP.saturating_sub(st.size());
+        return_if!(self.remaining < required, None);
         self.file = Some(fd);
         Some(())
     }
-    fn rotate(&mut self) -> bool {
-        let ok = match self.paths.each_ref().map(|p| cstr(p)) {
-            [Some(p), Some(a), Some(b)] => {
-                matches!(io(Io::Rename(a, b)), 0 | -2) && io(Io::Rename(p, a)) == 0
-            }
-            _ => false,
-        };
-        self.file = None;
-        ok && self.open_log().is_some()
-    }
+
     fn setup(&mut self, target: &[u8]) -> Option<()> {
         return_if!(target.is_empty(), None);
         if target == b"console" {
             return_if!(self.standalone, Some(()));
             self.kind = Stat::fd(2)?.kind();
-            return match self.kind {
-                SOCKET | REG | PIPE => Some(()),
-                TTY => (terminal(2) != 0).then_some(()),
-                _ => None,
-            };
+            let supported = matches!(self.kind, SOCKET | REG | PIPE);
+            return (supported || (self.kind == TTY && terminal(2) != 0)).then_some(());
         }
         let [path, first, second] = &mut self.paths;
         let n = match target {
@@ -106,13 +100,11 @@ impl Output {
         for i in 1..n {
             if path[i] == b'/' {
                 path[i] = 0;
-                if let Ok(dir) = CStr::from_bytes_with_nul(&path[..=i]) {
-                    io(Io::Mkdir(dir, 0o755));
-                }
+                io(Io::Mkdir(cstr(&path[..=i])?, 0o755));
                 path[i] = b'/';
             }
         }
-        self.open_log()
+        self.open_log(0)
     }
 
     // Hold a read reference for exactly one batch. A reader disconnecting
@@ -127,88 +119,77 @@ impl Output {
         };
         (Stat::fd(fd.0)?.kind() == self.kind).then_some(fd)
     }
-    fn emit(&mut self, console: i64, level: i32, data: &[u8]) -> bool {
+    fn flush(&mut self, count: usize, minimum: i32) {
+        return_if!(count == 0);
         const LEVELS: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
-        let mut line = [0; 1040];
-        let mut bytes = data;
-        if level >= 0 {
-            let label = some_or_return!(LEVELS.get(level as usize), true);
-            let parts = [b"[".as_slice(), label.as_bytes(), b"] ", data, b"\n"];
-            let n = some_or_return!(join(&mut line, &parts), false);
-            bytes = &line[..n];
-        }
-        let n = bytes.len();
-        if self.file.is_some() && n > self.remaining && (!self.rotate() || n > self.remaining) {
-            ENABLED.store(false, Release);
-            return false;
-        }
-        let fd = self.file.as_ref().map_or(console, |f| f.0);
-        let written = match self.kind {
-            SOCKET => io(Io::Send(fd, bytes)),
-            PIPE | TTY if !writable(fd) => return false,
-            _ => io(Io::Write(fd, bytes)),
-        };
-        let complete = written == n as i64;
-        if complete {
-            self.remaining = self.remaining.saturating_sub(n);
-        } else if self.file.is_some() || (written < 0 && !matches!(written, -11 | -4)) {
-            ENABLED.store(false, Release);
-            self.file = None;
-        }
-        complete
-    }
-
-    fn flush(&mut self, count: usize) {
         let need = matches!(self.kind, PIPE | TTY | REG);
         let private = need.then(|| self.private_fd()).flatten();
         return_if!(need && private.is_none());
-        let fd = private.as_ref().map_or(2, |f| f.0);
+        let mut line = [0; 1040];
         for i in 0..count {
-            let Some(&r) = self.batch.get(i) else { break };
-            if r.level >= 0 && r.level < self.minimum {
-                continue;
+            let r = self.batch[i];
+            // Both the startup writer and LogRing::drain bound the record length.
+            let data = &r.data[..r.len as usize];
+            let bytes = match r.level {
+                ..0 => data,
+                level if (minimum..LEVELS.len() as i32).contains(&level) => {
+                    let label = LEVELS[level as usize].as_bytes();
+                    let parts = [b"[".as_slice(), label, b"] ", data, b"\n"];
+                    // A bounded record plus the longest label fits in line.
+                    let len = join(&mut line, &parts).unwrap_or_default();
+                    &line[..len]
+                }
+                _ => continue,
+            };
+            let n = bytes.len();
+            if self.file.is_some() && n > self.remaining && self.open_log(n).is_none() {
+                return self.disable();
             }
-            if let Some(data) = r.data.get(..r.len as usize) {
-                return_if!(!self.emit(fd, r.level, data));
+            let fd = self.file.as_ref().or(private.as_ref()).map_or(2, |f| f.0);
+            let written = match self.kind {
+                SOCKET => io(Io::Send(fd, bytes)),
+                PIPE | TTY if !writable(fd) => return,
+                _ => io(Io::Write(fd, bytes)),
+            };
+            if written != n as i64 {
+                return_if!(self.file.is_none() && (written >= 0 || matches!(written, -11 | -4)));
+                return self.disable();
             }
+            self.remaining = self.remaining.saturating_sub(n);
         }
+    }
+
+    fn disable(&mut self) {
+        ENABLED.store(false, Release);
+        self.file = None;
     }
 }
 #[allow(unsafe_code)]
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
     if bpftime_global_shm_is_initialized() {
-        unsafe { log_emit(level, bytes) }
-        return;
+        return unsafe { log_emit(level, bytes) };
     }
     with_output(|out| {
-        let data = &bytes[..bytes.len().min(Record::EMPTY.data.len())];
-        if out.standalone {
-            out.emit(2, level, data);
-        } else if let Some(r) = out.batch.get_mut(out.staged) {
-            r.level = level;
-            r.len = data.len() as u32;
-            r.data[..data.len()].copy_from_slice(data);
-            out.staged += 1;
-        }
+        return_if!(out.staged >= out.batch.len());
+        let record = &mut out.batch[out.staged];
+        let data = &bytes[..bytes.len().min(record.data.len())];
+        (record.level, record.len) = (level, data.len() as u32);
+        record.data[..data.len()].copy_from_slice(data);
+        return_if!(out.standalone, out.flush(1, 0));
+        out.staged += 1;
     });
 }
 pub(super) fn drain(final_batch: bool) {
     return_if!(!ENABLED.load(Acquire));
     with_output(|out| {
-        // At most one full ring plus the startup records, even at exit.
-        let mut left = 65536 / (8 + size_of::<Record>());
-        while left > 0 {
-            let staged = core::mem::take(&mut out.staged);
-            let Some(dst) = out.batch.get_mut(staged..) else {
-                return;
-            };
-            let limit = left.min(dst.len());
-            let n = drain_logs(&mut dst[..limit]);
-            return_if!(staged + n == 0);
-            out.flush(staged + n);
-            left = left.saturating_sub(n);
-            return_if!(!final_batch || !ENABLED.load(Acquire));
+        // Drain at most one full ring plus the startup records, even at exit.
+        let staged = core::mem::take(&mut out.staged);
+        let n = drain_logs(&mut out.batch[staged..]);
+        out.flush(staged + n, out.minimum);
+        if final_batch && staged > 0 && ENABLED.load(Acquire) {
+            let n = drain_logs(&mut out.batch[..staged]);
+            out.flush(n, out.minimum);
         }
     });
 }
@@ -222,21 +203,21 @@ pub(super) fn setup_from_env(standalone: bool) -> i32 {
         let target = value.unwrap_or(default.as_bytes());
         let level = log_level(target == b"console");
         setup(target, level, standalone);
+        return_if!(!ENABLED.load(Acquire), 6);
         level
     })
 }
 
 pub fn bpftime_setup_cli_logging() -> i32 {
-    let level = setup_from_env(true);
-    return_if!(!ENABLED.load(Acquire), 6);
-    level
+    setup_from_env(true)
 }
 
 pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
-        ENABLED.store(false, Release);
-        (out.file, out.staged, out.kind) = (None, 0, 0);
-        (out.standalone, out.minimum) = (standalone, minimum);
+        out.disable();
+        (out.staged, out.kind) = (0, 0);
+        out.standalone = standalone;
+        out.minimum = minimum;
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
         if enabled && standalone {

@@ -8,64 +8,62 @@ pub(super) use crate::context::tests::probe_syscall as raw;
 use bpftime_perf_event as _;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
+#[cfg(any(test, feature = "context"))]
+use core::sync::atomic::{AtomicI32, Ordering::*};
+
 pub(super) const DARWIN: bool = cfg!(target_os = "macos");
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
+
+#[cfg(all(test, target_os = "macos"))]
+unsafe extern "C" {
+    fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
+    fn __ulock_wake(op: u32, addr: *mut u32, value: u64) -> i32;
+}
 // Recheck the predicate even after EINTR, EAGAIN or a spurious wake.
-#[cfg(any(test, feature = "context"))]
+#[cfg(any(test, all(feature = "context", target_os = "linux")))]
 pub(super) fn wait_word(word: *mut u32, expected: u32) {
-    #[cfg(target_os = "linux")]
     unsafe {
+        #[cfg(target_os = "linux")]
         raw(FUTEX, word as i64, 128, expected.into(), 0, 0, 0);
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        extern "C" {
-            fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
-        }
+        #[cfg(target_os = "macos")]
         __ulock_wait(0x01000001, word, expected.into(), 0);
     }
 }
-#[cfg(any(test, feature = "context"))]
+#[cfg(any(test, all(feature = "context", target_os = "linux")))]
 pub(super) fn wake_word(word: *mut u32, count: i32) {
-    #[cfg(target_os = "linux")]
     unsafe {
+        #[cfg(target_os = "linux")]
         raw(FUTEX, word as i64, 129, count.into(), 0, 0, 0);
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        extern "C" {
-            fn __ulock_wake(op: u32, addr: *mut u32, value: u64) -> i32;
-        }
-        let flags = if count == 1 { 0 } else { 0x100 };
-        __ulock_wake(0x01000001 | flags, word, 0);
+        #[cfg(target_os = "macos")]
+        __ulock_wake(if count == 1 { 0x01000001 } else { 0x01000101 }, word, 0);
     }
 }
 // Only the winner runs setup. A failed attempt allows a later call to retry,
 // but callers already waiting for it must observe the published result.
 #[cfg(any(test, all(feature = "context", target_os = "linux")))]
 pub(super) fn init_once(
-    state: &core::sync::atomic::AtomicI32,
+    state: &AtomicI32,
     recursive: impl FnOnce() -> bool,
     setup: impl FnOnce() -> bool,
 ) -> bool {
-    use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-    let mut current = state.load(Acquire);
-    if current == 0 {
-        let Err(observed) = state.compare_exchange(0, 1, AcqRel, Acquire) else {
-            let ready = setup();
-            state.store(if ready { 2 } else { 0 }, Release);
-            wake_word(state.as_ptr().cast(), i32::MAX);
-            return ready;
-        };
-        current = observed;
+    // A child can take over an incomplete setup inherited across fork.
+    let current = state.load(Acquire);
+    bpftime_runtime::return_if!(current > 0, current == 2);
+    let busy = -super::getpid();
+    let claim = |old| (old == current && old != busy).then_some(busy);
+    if state.try_update(AcqRel, Acquire, claim).is_ok() {
+        let ready = setup();
+        let result = if ready { 2 } else { 0 };
+        let published = state.compare_exchange(busy, result, Release, Relaxed);
+        wake_word(state.as_ptr().cast(), i32::MAX);
+        return ready && published.is_ok();
     }
     // A recursive call from setup cannot wait on itself.
-    bpftime_runtime::return_if!(current == 1 && recursive(), false);
-    while current == 1 {
-        wait_word(state.as_ptr().cast(), 1);
-        current = state.load(Acquire);
+    bpftime_runtime::return_if!(recursive(), false);
+    while state.load(Acquire) == busy {
+        wait_word(state.as_ptr().cast(), busy as u32);
     }
-    current == 2
+    state.load(Acquire) == 2
 }
 
 #[test]
@@ -105,13 +103,12 @@ fn concurrent_init_waits_for_setup() {
 }
 
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) static LISTENER: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+pub(super) static LISTENER: AtomicI32 = AtomicI32::new(-1);
 
 // Process-local mutex. Preserve the contended state on the slow path
 // so each owner wakes another sleeper even if a new caller acquired first.
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
-    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     // 0 free, 1 held, 2 contended.
     if word.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
         while word.swap(2, Acquire) != 0 {
@@ -131,14 +128,6 @@ macro_rules! numbers {
         $(pub const $name: i64 = if X86 { $x86 } else { $generic };)*
     };
 }
-numbers! {
-    FLOCK: 73, 32; RENAMEAT: 264, 38; MKDIRAT: 258, 34;
-    PPOLL: 271, 73; SENDTO: 44, 206;
-    OPENAT: 257, 56; FSTATAT: 262, 79; FSTAT: 5, 80;
-    CLOSE: 3, 57; WRITE: 1, 64; FCNTL: 72, 25; IOCTL: 16, 29;
-    READ: 0, 63; READLINKAT: 267, 78; FTRUNCATE: 77, 46; LSEEK: 8, 62;
-    GETDENTS64: 217, 61; GETRANDOM: 318, 278; FCHMOD: 91, 52; UNLINKAT: 263, 35;
-}
 pub(super) const AT_FDCWD: i64 = -100;
 pub(super) const CLOEXEC: i32 = 0o2000000;
 const ARM64: bool = cfg!(target_arch = "aarch64");
@@ -151,10 +140,8 @@ pub(super) const NOFOLLOW: i64 = if ARM64 { 0o100000 } else { 0o400000 };
 pub(super) struct Stat(pub(super) [u64; 18]);
 impl Stat {
     pub fn kind(&self) -> u32 {
-        #[cfg(target_os = "macos")]
-        let mode = self.0[0] >> 32;
-        #[cfg(not(target_os = "macos"))]
-        let mode = self.0[if X86 { 3 } else { 2 }];
+        let linux = self.0[if X86 { 3 } else { 2 }];
+        let mode = if DARWIN { self.0[0] >> 32 } else { linux };
         mode as u32 & 0o170000
     }
     pub fn size(&self) -> usize {
@@ -177,13 +164,14 @@ impl Stat {
 // Each row binds a typed file operation to its kernel arguments. In
 // particular the caller never supplies a separate buffer length.
 macro_rules! file_ops {
-    ($($op:ident($($arg:ident: $ty:ty),*) => $args:expr;)*) => {
+    ($($op:ident($($arg:ident: $ty:ty),*) => $nr:ident($x:literal, $g:literal) $args:expr;)*) => {
+        numbers! { $($nr: $x, $g;)* }
         #[cfg_attr(not(any(test, feature = "context")), allow(dead_code))]
         pub(super) enum Io<'a> { $($op($($ty),*)),* }
         #[cfg(not(target_os = "macos"))]
         #[inline]
         pub(super) fn io(op: Io<'_>) -> i64 {
-            let [nr, a, b, c, d] = match op { $(Io::$op($($arg),*) => $args),* };
+            let (nr, [a, b, c, d]) = match op { $(Io::$op($($arg),*) => ($nr, $args)),* };
             // SAFETY: all paths are terminated, output buffers are exclusive
             // and the kernel consumes these borrows synchronously.
             unsafe { raw(nr, a, b, c, d, 0, 0) }
@@ -191,26 +179,34 @@ macro_rules! file_ops {
     };
 }
 file_ops! {
-    Open(p: &'a CStr, f: i64, m: i64) => [OPENAT, AT_FDCWD, p.as_ptr() as i64, f, m];
-    Close(fd: i64) => [CLOSE, fd, 0, 0, 0];
-    Stat(fd: i64, st: &'a mut Stat) => [FSTAT, fd, &raw mut *st as i64, 0, 0];
-    StatAt(p: &'a CStr, st: &'a mut Stat, f: i64) => [FSTATAT, AT_FDCWD, p.as_ptr() as i64, &raw mut *st as i64, f];
-    Read(fd: i64, s: &'a mut [u8]) => [READ, fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
-    Link(p: &'a CStr, s: &'a mut [u8]) => [READLINKAT, AT_FDCWD, p.as_ptr() as i64, s.as_mut_ptr() as i64, s.len() as i64];
-    Entries(fd: i64, s: &'a mut [u8]) => [GETDENTS64, fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
-    Random(n: &'a mut u32) => [GETRANDOM, &raw mut *n as i64, 4, 0, 0];
-    Write(fd: i64, s: &'a [u8]) => [WRITE, fd, s.as_ptr() as i64, s.len() as i64, 0];
-    Send(fd: i64, s: &'a [u8]) => [SENDTO, fd, s.as_ptr() as i64, s.len() as i64, 0x4000 | 0x40]; // NOSIGNAL | DONTWAIT
-    Mkdir(p: &'a CStr, m: i64) => [MKDIRAT, AT_FDCWD, p.as_ptr() as i64, m, 0];
-    Unlink(fd: i64, p: &'a CStr, f: i64) => [UNLINKAT, fd, p.as_ptr() as i64, f, 0];
-    Rename(p: &'a CStr, q: &'a CStr) => [RENAMEAT, AT_FDCWD, p.as_ptr() as i64, AT_FDCWD, q.as_ptr() as i64];
-    Lock(fd: i64) => [FLOCK, fd, 2 | 4, 0, 0];
-    Dup(fd: i64) => [FCNTL, fd, 1030, 3, 0];
-    Truncate(fd: i64) => [FTRUNCATE, fd, 0, 0, 0];
-    Rewind(fd: i64) => [LSEEK, fd, 0, 0, 0];
-    ReadOnly(fd: i64) => [FCHMOD, fd, 0o400, 0, 0];
-    Terminal(fd: i32, buf: &'a mut [u64; 8]) => [IOCTL, fd.into(), 0x5401, buf.as_mut_ptr() as i64, 0];
-    Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => [PPOLL, &raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
+    Open(p: &'a CStr, f: i64, m: i64) => OPENAT(257, 56) [AT_FDCWD, p.as_ptr() as i64, f, m];
+    Close(fd: i64) => CLOSE(3, 57) [fd, 0, 0, 0];
+    Stat(fd: i64, st: &'a mut Stat) => FSTAT(5, 80) [fd, &raw mut *st as i64, 0, 0];
+    StatAt(p: &'a CStr, st: &'a mut Stat, f: i64) => FSTATAT(262, 79)
+        [AT_FDCWD, p.as_ptr() as i64, &raw mut *st as i64, f];
+    Read(fd: i64, s: &'a mut [u8]) => READ(0, 63) [fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
+    Link(p: &'a CStr, s: &'a mut [u8]) => READLINKAT(267, 78)
+        [AT_FDCWD, p.as_ptr() as i64, s.as_mut_ptr() as i64, s.len() as i64];
+    Entries(fd: i64, s: &'a mut [u8]) => GETDENTS64(217, 61)
+        [fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
+    Random(n: &'a mut u32) => GETRANDOM(318, 278) [&raw mut *n as i64, 4, 0, 0];
+    Write(fd: i64, s: &'a [u8]) => WRITE(1, 64) [fd, s.as_ptr() as i64, s.len() as i64, 0];
+    // MSG_NOSIGNAL | MSG_DONTWAIT
+    Send(fd: i64, s: &'a [u8]) => SENDTO(44, 206)
+        [fd, s.as_ptr() as i64, s.len() as i64, 0x4000 | 0x40];
+    Mkdir(p: &'a CStr, m: i64) => MKDIRAT(258, 34) [AT_FDCWD, p.as_ptr() as i64, m, 0];
+    Unlink(fd: i64, p: &'a CStr, f: i64) => UNLINKAT(263, 35) [fd, p.as_ptr() as i64, f, 0];
+    Rename(p: &'a CStr, q: &'a CStr) => RENAMEAT(264, 38)
+        [AT_FDCWD, p.as_ptr() as i64, AT_FDCWD, q.as_ptr() as i64];
+    Lock(fd: i64) => FLOCK(73, 32) [fd, 2 | 4, 0, 0];
+    Dup(fd: i64) => FCNTL(72, 25) [fd, 1030, 3, 0];
+    Truncate(fd: i64) => FTRUNCATE(77, 46) [fd, 0, 0, 0];
+    Rewind(fd: i64) => LSEEK(8, 62) [fd, 0, 0, 0];
+    ReadOnly(fd: i64) => FCHMOD(91, 52) [fd, 0o400, 0, 0];
+    Terminal(fd: i32, buf: &'a mut [u64; 8]) => IOCTL(16, 29)
+        [fd.into(), 0x5401, buf.as_mut_ptr() as i64, 0];
+    Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => PPOLL(271, 73)
+        [&raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
 }
 #[repr(C)]
 pub(super) struct PollFd(pub i32, pub i16, pub i16);
@@ -291,16 +287,13 @@ pub(super) fn io(op: Io<'_>) -> i64 {
     rc
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-mod linux {
-    use super::X86;
-    numbers! {
-        GETPID: 39, 172; FUTEX: 202, 98; STATX: 332, 291; ACCESS: 269, 48;
-        PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
-        MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
-        EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
-    }
-    pub const ACCESS2: i64 = 439;
-    pub const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");
+numbers! {
+    FUTEX: 202, 98; GETPID: 39, 172; EVENTFD2: 290, 19; STATX: 332, 291; ACCESS: 269, 48;
+    PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
+    MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
+    EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) use linux::*;
+pub(super) const ACCESS2: i64 = 439;
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
+pub(super) const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");

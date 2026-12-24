@@ -175,8 +175,9 @@ impl Sampler {
     pub const fn empty() -> Self {
         unsafe { core::mem::zeroed() }
     }
+    // A busy collector still owns its session. The owner retries on return.
     pub fn finish(&'static self) {
-        return_if!(self.busy.swap(true, Acquire));
+        return_if!(self.busy.swap(true, AcqRel));
         release_samples();
         // No further access is possible once busy stays set.
         unsafe { self.state.get().drop_in_place() };
@@ -185,7 +186,9 @@ impl Sampler {
         return_if!(self.busy.swap(true, Acquire), T::default());
         // Only the thread that acquired busy may borrow the state.
         let result = f(unsafe { &mut *self.state.get() });
-        self.busy.store(false, Release);
+        // Acquire a concurrent finish request before the caller checks for
+        // shutdown. If we release first, finish itself takes ownership.
+        self.busy.swap(false, AcqRel);
         result
     }
     pub fn counts(&self) -> (usize, usize) {
@@ -197,7 +200,14 @@ impl Sampler {
     /// # Safety
     /// Keep the runtime session live during dispatch.
     pub unsafe fn poll(&self, only_async: bool) -> usize {
+        unsafe { self.poll_if(only_async, || true) }
+    }
+    /// # Safety
+    /// Keep the runtime session live until finish succeeds.
+    pub unsafe fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
         self.with(|v| {
+            // Check admission inside the same guard that excludes finish.
+            return_if!(!active(), 0);
             let count = unsafe { drain_async() };
             return_if!(only_async, count);
             let emit = |tls: &mut Tls, (task, regs, time, stack): Frame, name: &Comm| {

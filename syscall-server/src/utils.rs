@@ -11,32 +11,23 @@ unsafe extern "C" {
     safe fn cuInit(flags: u32) -> i32;
 }
 
-pub(super) static OWNER: AtomicI32 = AtomicI32::new(-1);
-extern "C" fn detach() {
-    let pid = getpid();
-    if pid == OWNER.load(Acquire) {
-        log_output::drain(true);
-        leave_shm(pid, true)
-    }
-}
-fn initialize() -> i32 {
-    let _guard = context::starting_guard();
-    let pid = getpid();
+pub(super) fn initialize(pid: i32) -> Option<()> {
     message(2, b"Starting syscall server..");
     message(2, b"Initialize syscall server");
-    OWNER.store(pid, Release);
+
     // Startup owns the bootstrap configuration until the session is published.
+    // The lifecycle guard covers both membership and the initial epoch.
+    // Rejoining an active session must preserve its live handlers.
     let name = unsafe {
         let cfg = &mut *agent_config().cast_mut();
         bootstrap(cfg);
         CStr::from_ptr(cfg.global_shm_name.as_ptr())
     };
-    let _lock = some_or_return!(lifecycle_lock(name.to_bytes(), false), -5);
+    let _lock = lifecycle_lock(name.to_bytes(), false)?;
     let external_btf = with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
-    let reset = or_return!(unsafe { open_server_shm(pid, external_btf) });
-    atexit(detach);
+    let reset = unsafe { open_server_shm(pid, external_btf) }.ok()?;
     #[cfg(feature = "cuda")]
-    return_if!(cuInit(0) != 0, -5);
+    return_if!(cuInit(0) != 0, None);
     if reset {
         unsafe { bpftime_epoch(true) };
     } else {
@@ -48,32 +39,7 @@ fn initialize() -> i32 {
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     message(1, b"Set environment variable BPFTIME_USED");
     message(2, b"bpftime-syscall-server started");
-    0
-}
-
-// Positive values denote startup in progress (owner PID) or not yet started.
-// A child may take over an incomplete initialization inherited across fork.
-pub(super) fn bpftime_start_up() -> i32 {
-    static STATE: AtomicI32 = AtomicI32::new(i32::MAX);
-    let result = loop {
-        let state = STATE.load(Acquire);
-        if state <= 0 {
-            break state;
-        }
-        let pid = getpid();
-        if state == pid {
-            wait_word(STATE.as_ptr().cast(), pid as u32);
-        } else if STATE.compare_exchange(state, pid, AcqRel, Acquire).is_ok() {
-            let rc = initialize();
-            STATE.store(rc, Release);
-            wake_word(STATE.as_ptr().cast(), i32::MAX);
-            break rc;
-        }
-    };
-    if log_output::ENABLED.load(Acquire) && getpid() == OWNER.load(Acquire) {
-        log_output::drain(false)
-    }
-    result
+    Some(())
 }
 
 fn sample(path: &CStr, buf: &mut [u8]) -> Result<usize, i64> {
@@ -97,8 +63,8 @@ pub(super) fn decimal(n: u32, digits: &mut NumBuffer<u32>) -> &[u8] {
 }
 fn read_number(path: &CStr, prefix: &[u8]) -> Result<u32, i64> {
     let mut buf = [0; 32];
-    sample(path, &mut buf)?;
-    buf.strip_prefix(prefix).and_then(number).ok_or(-5)
+    let len = sample(path, &mut buf)?;
+    buf[..len].strip_prefix(prefix).and_then(number).ok_or(-5)
 }
 // Keep dispatch and synthetic files on the first successful sysfs value.
 pub(super) struct Pmu(&'static CStr, i32, AtomicI32);
@@ -116,10 +82,9 @@ impl Pmu {
         return_if!(current >= 0, current);
         #[cfg(all(test, not(native_tests)))]
         let name = &pmu_tests::fixture(name);
-        let value = match Stat::path(name, 0) {
-            Err(_) => *fallback,
-            Ok(_) => read_number(name, self.prefix()).map_or_else(|e| e as i32, |v| v as i32),
-        };
+        let value = Stat::path(name, 0).map_or(*fallback, |_| {
+            read_number(name, self.prefix()).map_or_else(|e| e as i32, |v| v as i32)
+        });
         return_if!(value < 0, value);
         let result = cached.compare_exchange(-1, value, Relaxed, Relaxed);
         result.err().unwrap_or(value)
@@ -138,7 +103,7 @@ fn trace(path: &[u8]) -> Option<&[u8]> {
         .or_else(|| path.strip_prefix(DEBUG))
 }
 fn event_list(path: &[u8]) -> bool {
-    matches!(trace(path), Some(b"kprobe_events" | b"uprobe_events"))
+    matches!(path, b"kprobe_events" | b"uprobe_events")
 }
 const BASE: u32 = 0x40000000;
 const fn syscall_entry(nr: u32) -> u32 {
@@ -167,27 +132,21 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
             .map(|s| (s, 0))
             .or_else(|| event.strip_prefix(b"syscalls/sys_exit_").map(|s| (s, 1)))?,
     };
-    let table = include_bytes!(concat!(env!("OUT_DIR"), "/syscalls"));
-    let mut umount = None;
-    for row in table.split(|&b| b == b'\n') {
-        let mut fields = row.splitn(2, |&b| b == b' ');
-        let key = fields.next()?;
-        if key == name || (name == b"umount" && key == b"umount2") {
-            let nr = number(fields.next()?)?;
-            return_if!(nr >= (i32::MAX as u32 - BASE) / 2 - 1, None);
-            let id = syscall_entry(nr) + exit;
-            return_if!(key == name, Some(id));
-            umount = Some(id);
-        }
-    }
-    umount
+    let table = include_str!(concat!(env!("OUT_DIR"), "/syscalls"));
+    let lookup = |key: &[u8]| {
+        let mut rows = table.lines().filter_map(|line| line.split_once(' '));
+        number(rows.find(|(n, _)| n.as_bytes() == key)?.1.as_bytes())
+    };
+    let alias = (name == b"umount").then_some(b"umount2".as_slice());
+    let nr = lookup(name).or_else(|| alias.and_then(lookup))?;
+    (nr < (i32::MAX as u32 - BASE) / 2 - 1).then(|| syscall_entry(nr) + exit)
 }
 pub(super) fn content(path: &CStr, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
-    if event_list(p) {
-        return matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0);
-    }
     if let Some(relative) = trace(p) {
+        if event_list(relative) {
+            return matches!(sample(path, &mut []), Err(-1 | -2 | -13)).then_some(0);
+        }
         let event = relative.strip_prefix(b"events/")?.strip_suffix(b"/id")?;
         return_if!(read_number(path, b"").is_ok_and(|n| n != 0), None);
         let id = syscall_id(event).unwrap_or_else(|| {
@@ -254,18 +213,16 @@ fn rewrite(data: &mut [u8], next: &mut u64) {
         let Some((field, [b' ', tail @ ..])) = line.split_at_mut_checked(16) else {
             continue;
         };
-        let mut fields = tail.splitn(2, |&b| b == b' ');
-        let Some(name) = fields.nth(1) else { continue };
-        let mut addr = match name.split(|&b| matches!(b, b' ' | b'\t')).next() {
+        let mut addr = match tail.split(u8::is_ascii_whitespace).nth(1) {
+            None => continue,
             Some(b"x86_fsbase_write_task") => FS,
             Some(b"tls_set") => TLS,
             _ => {
-                let value = *next;
-                *next = next.wrapping_add(256);
-                while matches!(*next, FS | TLS) {
-                    *next = next.wrapping_add(256);
-                }
-                value
+                // Skip the two fixed addresses together.
+                let addr = *next;
+                let step = if addr == FS - 256 { 3 } else { 1 };
+                *next = addr.wrapping_add(step * 256);
+                addr
             }
         };
         for b in field.iter_mut().rev() {
@@ -299,10 +256,9 @@ fn symbols(path: &CStr, dst: &Fd) -> Option<()> {
             return write(dst, FALLBACK);
         };
         let data = buf.get_mut(..left + n)?;
-        let end = if n == 0 {
-            left
-        } else {
-            data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+        let end = match n {
+            0 => left,
+            _ => data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1),
         };
         let (lines, tail) = data.split_at_mut_checked(end)?;
         rewrite(lines, &mut next);
@@ -336,33 +292,28 @@ fn directory<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
 }
 extern "C" fn cleanup() {
     directory(|path, owner, pid| {
-        return_if!(*owner != pid);
-        let Some(path) = cstr(path) else { return };
+        return_if!(*owner != pid, None);
+        let path = cstr(path)?;
         if let Ok(fd) = open_cstr(path, DIRECTORY | NOFOLLOW, 0) {
             let mut buf = [0; 4096];
             while let n @ 1.. = io(Io::Entries(fd.0, &mut buf)) {
-                let Some(mut data) = buf.get(..n as usize) else {
-                    break;
-                };
+                let mut data = buf.get(..n as usize)?;
                 // linux_dirent64: reclen at 16, d_name at 19.
-                while let Some(&[lo, hi]) = data.get(16..18) {
-                    let size = u16::from_ne_bytes([lo, hi]) as usize;
-                    let Some((entry, tail)) = data.split_at_checked(size) else {
-                        break;
-                    };
-                    let Some(name) = entry.get(19..).and_then(cstr) else {
-                        break;
-                    };
+                let mut next = || {
+                    let size = u16::from_ne_bytes(data.get(16..18)?.try_into().ok()?);
+                    cstr(data.split_off(..usize::from(size))?.get(19..)?)
+                };
+                while let Some(name) = next() {
                     if name.to_bytes().starts_with(b"_") {
                         io(Io::Unlink(fd.0, name, 0));
                     }
-                    data = tail;
                 }
             }
         }
         io(Io::Unlink(AT_FDCWD, path, 0x200));
         *owner = 0;
-    })
+        Some(())
+    });
 }
 
 pub(super) fn with_kernel() -> bool {
@@ -377,8 +328,9 @@ fn kallsyms(path: &[u8]) -> bool {
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let p = path.to_bytes();
-    return_if!(writable && event_list(p), None);
+    return_if!(writable && trace(p).is_some_and(event_list), None);
     let kall = kallsyms(p);
+    // Explicit paths bypass synthetic file creation, including on overflow.
     let mut override_path = |key| env(key, |v| v.map(|s| append(out, 0, s).map(drop)));
     let mut data = [0; 32];
     let bytes = if kall {
@@ -388,28 +340,26 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         let mut buf = [0; 1024];
         let n = sample(path, &mut buf).ok()?;
         return_if!(n == 0 || !hidden(buf.get(..n)?), None);
-        &[][..]
+        None
     } else if p == b"/sys/kernel/btf/vmlinux" {
         if let Some(result) = override_path(c"BPFTIME_BTF_PATH") {
             return result;
         }
         return_if!(with_kernel(), None);
-        btf::VMLINUX
+        Some(btf::VMLINUX)
     } else {
         let n = content(path, &mut data)?;
-        data.get(..n)?
+        Some(data.get(..n)?)
     };
     directory(|dir, owner, pid| {
         if *owner != pid {
-            let n = env(c"TMPDIR", |tmp| {
-                let mut digits = NumBuffer::new();
-                let id = decimal(pid as u32, &mut digits);
-                let root = tmp.unwrap_or(b"/tmp");
-                join(dir, &[root, b"/bpftime-synthetic-fs-", id, b"-"])
-            })?;
             let mut rand = 0;
             return_if!(io(Io::Random(&mut rand)) != 4, None);
-            append(dir, n, decimal(rand, &mut NumBuffer::new()))?;
+            let mut digits = NumBuffer::new();
+            let id = decimal(pid as u32, &mut digits);
+            let base = env(c"TMPDIR", |v| append(dir, 0, v.unwrap_or(b"/tmp")))?;
+            let n = base + join(&mut dir[base..], &[b"/bpftime-synthetic-fs-", id, b"-"])?;
+            append(dir, n, decimal(rand, &mut digits))?;
             return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
             if *owner == 0 {
                 atexit(cleanup);
@@ -418,10 +368,8 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         let base = cstr(dir)?.to_bytes();
         let end = join(out, &[base, b"/", p])?;
-        for b in &mut out[base.len() + 1..end] {
-            if *b == b'/' {
-                *b = b'_'
-            }
+        for b in out[base.len() + 1..end].iter_mut().filter(|b| **b == b'/') {
+            *b = b'_';
         }
         // Only a completed, read-only file is reusable. The directory itself
         // is the cache index, so there is no second table to invalidate.
@@ -429,11 +377,7 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         let cached = Stat::path(name, 0x100).is_ok_and(|st| st.kind() == 0o100000);
         return_if!(cached, Some(()));
         let fd = sys::open_cstr(name, 1 | 0o100 | 0o200, 0o600).ok()?;
-        let ok = if kall {
-            symbols(path, &fd)
-        } else {
-            write(&fd, bytes)
-        };
+        let ok = bytes.map_or_else(|| symbols(path, &fd), |buf| write(&fd, buf));
         if ok.is_none() || io(Io::ReadOnly(fd.0)) != 0 {
             io(Io::Unlink(AT_FDCWD, name, 0));
             return None;

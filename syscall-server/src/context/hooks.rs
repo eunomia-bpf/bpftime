@@ -11,21 +11,17 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
     let mut path = [0; 4096];
     let name = || unsafe { optional_cstr(file) };
     let cwd = AT_FDCWD as i32;
-    let open = |dir, name| unsafe {
-        match dir {
-            Some(d) => openat::call(d, name, flags, mode),
-            None => open::call(name, flags, mode),
-        }
+    let open = |dir, name| match dir {
+        Some(d) => unsafe { openat::call(d, name, flags, mode) },
+        None => unsafe { open::call(name, flags, mode) },
     };
     let at = dir.unwrap_or(cwd);
     if active() && utils::redirect_at(at, name(), utils::writable(flags), &mut path).is_some() {
         return native(open(dir.map(|_| cwd), path.as_ptr().cast()));
     }
     let fd = open(dir, file);
-    match denied(fd < 0, name) {
-        Some(link) => rootless_map_files::open_backing(link, flags, mode),
-        None => native(fd),
-    }
+    let link = some_or_return!(denied(fd < 0, name), native(fd));
+    rootless_map_files::open_backing(link, flags, mode)
 }
 #[cfg_attr(
     not(any(all(feature = "preload", not(test)), all(test, native_tests))),
@@ -41,19 +37,17 @@ pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
         return open(path.as_ptr().cast());
     }
     let stream = open(file);
-    denied(stream.is_null(), name).map_or(stream, |link| {
-        rootless_map_files::fopen_map_files(link, mode)
-    })
+    let link = some_or_return!(denied(stream.is_null(), name), stream);
+    rootless_map_files::fopen_map_files(link, mode)
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
         let ptr = match (map_type(fd), prot) {
             (RINGBUF, 3) => ring_view(fd).tail.cast(),
             (RINGBUF, 1) => ring_view(fd).head.cast(),
-            (RINGBUF, _) => null_mut(),
-            (ty, _) => match core::ptr::NonNull::new(bpftime_perf_data(fd)) {
+            (ARRAY_MAP, _) => bpftime_get_array_map_raw_data(fd),
+            _ => match core::ptr::NonNull::new(bpftime_perf_data(fd)) {
                 Some(event) => or_return!(unsafe { perf_mapping(event.as_ptr(), len) }),
-                None if ty == ARRAY_MAP => bpftime_get_array_map_raw_data(fd),
                 None => null_mut(),
             },
         };
@@ -62,44 +56,32 @@ unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset:
     native(unsafe { mmap::call(addr, len, prot, flags, fd, offset) } as i64)
 }
 unsafe fn unmap(addr: Ptr, len: usize) -> i32 {
-    let valid = init() && !addr.is_null() && len != 0;
-    let shared = valid && bpftime_global_shm_is_initialized();
-    return_if!(shared && in_shm(addr), 0);
+    return_if!(init() && len != 0 && in_shm(addr), 0);
     native(unsafe { munmap::call(addr, len) })
 }
 fn create(flags: i32) -> i32 {
     let local = active() && !kernel();
     let fd = native(unsafe { epoll_create1::call(flags) });
-    if local && fd >= 0 {
-        local_epoll::create(fd);
-    }
+    return_if!(!local || fd < 0, fd);
+    local_epoll::create(fd);
     fd
 }
 unsafe fn ctl(ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 {
     if active() && !kernel() && op == 1 && !ev.is_null() {
-        let ring = map_type(fd) == RINGBUF;
-        if ring || !bpftime_perf_data(fd).is_null() {
-            let data = unsafe { (*ev).data };
-            return_if!(local_epoll::add(fd, ep, data, ring) == 0, 0);
-        }
+        let rc = local_epoll::add(fd, ep, || unsafe { (*ev).data }, false);
+        return_if!(rc == 0 || rc == -EBADF, rc);
     }
     native(unsafe { epoll_ctl::call(ep, op, fd, ev) })
 }
 unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
     let host = |t| native(unsafe { epoll_wait::call(ep, ev, max, t) });
-    let local = active() && !kernel() && local_epoll::owner(ep).is_some();
-    return_if!(!local, host(timeout));
-    with_stop_mask(timeout != 0, |mask| {
-        let start = clock(1);
-        loop {
-            perf::poll(false);
-            let rc = host(0);
-            return_if!(rc != 0, rc);
-            let expired = expired(start, timeout);
-            let rc = unsafe { wait_masked(ep, ev, max, i32::from(!expired), mask) };
-            return_if!(expired || rc != 0, rc);
-        }
-    })
+    return_if!(!active() || kernel(), host(timeout));
+    let id = some_or_return!(local_epoll::owner(ep), host(timeout));
+    let poll = || {
+        perf::poll(false);
+        host(0)
+    };
+    unsafe { wait_local(id, ev, max, timeout, poll) }
 }
 /// # Safety
 /// Pointer arguments must satisfy the ABI of the selected syscall.
@@ -158,32 +140,50 @@ bpftime_attach_common::syscall_entry! {
         unsafe { dispatch(n, [a, b, c, d, e, f]) }
     }
 }
+// Bind each eagerly resolved libc signature to all of its preload names.
+macro_rules! originals {
+    ($([$name:ident $(, $alias:ident)*] $args:tt -> $ret:ty = $fail:expr $(=> $body:expr)?;)*) => {
+        $(original!($name $args -> $ret = $fail);)*
+        pub(super) fn resolve_all() -> bool { true $(&& !$name::address().is_null())* }
+        $(alias!([$name $(, $alias)*] $args -> $ret $(= $body)?);)*
+    };
+}
+macro_rules! alias {
+    ($names:tt $args:tt -> $ret:ty) => {};
+    ($([$($name:ident),+] $args:tt -> $ret:ty = $body:expr);+ $(;)?) => { $($(
+        #[cfg(all(feature = "preload", not(test)))]
+        #[no_mangle]
+        unsafe extern "C" fn $name $args -> $ret { $body }
+    )+)+ };
+}
+originals! {
+    // Linux LP64 places integer varargs in the same slots as fixed arguments.
+    [syscall](n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 = -1 =>
+        edge(unsafe { dispatch(n, [a, b, c, d, e, f]) });
+    [close](fd: i32) -> i32 = -1 => posix(fd::close_handle(fd));
+    [epoll_create1](f: i32) -> i32 = -1 => posix(create(f));
+    [epoll_ctl](ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = -1 =>
+        posix(unsafe { ctl(ep, op, fd, ev) });
+    [epoll_wait](ep: i32, ev: *mut Event, n: i32, t: i32) -> i32 = -1 =>
+        posix(unsafe { wait(ep, ev, n, t) });
+    [ioctl](fd: i32, req: u64, arg: u64) -> i32 = -1 =>
+        posix(unsafe { perf::control(fd, req, arg) });
+    [mmap, mmap64](a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr = MAP_FAILED =>
+        edge(unsafe { mapping(a, n, p, f, fd, o) }) as Ptr;
+    [munmap](a: Ptr, n: usize) -> i32 = -1 => posix(unsafe { unmap(a, n) });
+    [fopen, fopen64, _IO_new_fopen](p: Name, m: Name) -> Ptr = null_mut() =>
+        unsafe { bpftime_fopen(p, m) };
+    [open](path: Name, flags: i32, mode: u32) -> i32 = -1;
+    [openat](fd: i32, path: Name, flags: i32, mode: u32) -> i32 = -1;
+}
 #[cfg(all(feature = "preload", not(test)))]
 mod exports {
     use super::*;
-    macro_rules! alias {
-        ($([$($name:ident),+] $args:tt -> $ret:ty = $body:expr;)*) => { $($(
-            #[no_mangle]
-            unsafe extern "C" fn $name $args -> $ret { $body }
-        )+)* };
-    }
     alias! {
-        // Linux LP64 places integer varargs in the same slots as fixed arguments.
-        [syscall](n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 =
-            edge(unsafe { dispatch(n, [a, b, c, d, e, f]) });
-        [close](fd: i32) -> i32 = posix(fd::close_handle(fd));
-        [epoll_create1](f: i32) -> i32 = posix(create(f));
         [epoll_create](size: i32) -> i32 = posix(if size > 0 {create(0)} else {-EINVAL});
-        [epoll_ctl](ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = posix(unsafe { ctl(ep, op, fd, ev) });
-        [epoll_wait](ep: i32, ev: *mut Event, n: i32, t: i32) -> i32 = posix(unsafe { wait(ep, ev, n, t) });
-        [ioctl](fd: i32, req: u64, arg: u64) -> i32 = posix(unsafe { perf::control(fd, req, arg) });
-        [mmap, mmap64](a: Ptr, n: usize, p: i32, f: i32, fd: i32, o: i64) -> Ptr =
-            edge(unsafe { mapping(a, n, p, f, fd, o) }) as Ptr;
-        [munmap](a: Ptr, n: usize) -> i32 = posix(unsafe { unmap(a, n) });
-        [fopen, fopen64, _IO_new_fopen](p: Name, m: Name) -> Ptr = unsafe { bpftime_fopen(p, m) };
         [dup2](fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to));
         [dup3](fd: i32, to: i32, f: i32) -> i32 = posix(fd::dup3(fd, to, f));
-        [bpf](cmd: i32, p: Ptr, n: usize) -> i32 = posix(unsafe { super::bpf::handle(cmd, p, n, 0) });
+        [bpf](cmd: i32, p: Ptr, n: usize) -> i32 = posix(unsafe { bpf::handle(cmd, p, n, 0) });
         [perf_event_open](p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 =
             posix(unsafe { perf::event(p, pid, cpu, group, flags) });
     }
@@ -192,13 +192,14 @@ mod exports {
     // negative F_GETOWN results) unless duplicating a map or iterator link.
     macro_rules! passthrough {
         ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(= $emulate:expr)?;)*) => {
-            alias! { $(
-                [$name]($($arg: $ty),*) -> $ret = {
+            $(
+                original!($name($($arg: $ty),*) -> $ret = -1);
+                #[no_mangle]
+                unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
                     $(if let Some(rc) = $emulate { return edge(rc) as $ret; })?
-                    let p = address!($name);
-                    unsafe { original_call!(p, ($($arg: $ty),*) -> $ret, -1) }
-                };
-            )* }
+                    unsafe { $name::call($($arg),*) }
+                }
+            )*
         };
     }
     passthrough! {
@@ -216,7 +217,9 @@ mod exports {
     macro_rules! open_hook {
         ($name:ident $(, $dir:ident)?) => {
             #[no_mangle]
-            unsafe extern "C" fn $name($($dir: i32,)? path: Name, flags: i32, mut args: ...) -> i32 {
+            unsafe extern "C" fn $name(
+                $($dir: i32,)? path: Name, flags: i32, mut args: ...
+            ) -> i32 {
                 const TMPFILE: i32 = 0o20000000 | DIRECTORY as i32;
                 let create = flags & 0o100 != 0 || flags & TMPFILE == TMPFILE;
                 let mode = if create { unsafe { args.next_arg::<u32>() } } else { 0 };
