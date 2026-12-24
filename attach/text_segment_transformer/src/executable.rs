@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: MIT
+use bpftime_attach_common::maps;
 use core::ops::Range;
-
-fn mapping(line: &[u8]) -> Option<(Range<usize>, i32, &[u8])> {
-    let (v, path) = bpftime_attach_common::maps::parse(line)?;
-    if v.lo == 0 || v.perms[2] != b'x' || matches!(path, b"" | b"[stack]" | b"[vsyscall]") {
-        return None;
-    }
-    Some((v.lo as usize..v.hi as usize, v.prot(), path))
-}
 
 pub fn mappings<'a>(
     excluded: &'a [u8],
@@ -15,28 +8,25 @@ pub fn mappings<'a>(
 ) -> impl FnMut(&mut [u8]) -> bool + 'a {
     // Only the first window contains the header. Compare the pathname
     // incrementally so even a very long excluded path needs no allocation.
-    let mut continuation = false;
-    let mut pending = None;
-    let mut rest = Some(excluded);
-    move |chunk| {
+    let mut rest = None;
+    maps::records(move |v, offset, chunk| {
         let line = chunk.strip_suffix(b"\n");
         let bytes = line.unwrap_or(chunk);
-        if continuation {
-            rest = rest.and_then(|path| path.strip_prefix(bytes));
-        } else {
-            pending = mapping(bytes).map(|(range, perm, path)| {
-                rest = excluded.strip_prefix(path);
-                (range, perm)
-            });
+        if offset == 0 {
+            rest = Some(excluded);
         }
-        continuation = line.is_none();
-        if !continuation && !matches!(rest, Some([])) {
-            if let Some((range, perm)) = pending.take() {
-                visit(range, perm);
-            }
+        rest = rest.and_then(|path| path.strip_prefix(bytes));
+
+        if line.is_some()
+            && !matches!(rest, Some([]))
+            && v.lo != 0
+            && v.perms[2] == b'x'
+            && !(offset == 0 && matches!(bytes, b"" | b"[stack]" | b"[vsyscall]"))
+        {
+            visit(v.lo as usize..v.hi as usize, maps::prot(v.perms));
         }
         false
-    }
+    })
 }
 
 #[test]

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-use super::arch;
+use super::{arch, Code};
 use core::{cell::Cell, ptr::NonNull, sync::atomic::AtomicBool};
 
 #[derive(Clone, Copy)]
 pub struct Frame {
-    pub function: usize,
+    // Code records outlive detach. A null site denotes an unused, zeroed frame.
+    pub site: Option<&'static Code>,
     pub ret: u64,
     pub sp: u64,
 }
@@ -19,11 +20,11 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub fn watch(&self, function: usize, sp: u64, ra: &mut u64) {
+    pub fn watch(&self, code: &'static Code, sp: u64, ra: &mut u64) {
         let pending = self.pending.get();
         if let Some(slot) = self.stack.get(pending) {
-            let ret = *ra;
-            slot.set(Frame { function, ret, sp });
+            let site = Some(code);
+            slot.set(Frame { site, ret: *ra, sp });
             self.pending.set(pending + 1);
             *ra = super::signal::trampoline as *const () as u64;
         }

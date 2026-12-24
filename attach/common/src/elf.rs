@@ -116,6 +116,10 @@ pub struct Symbol<'a> {
     pub defined: bool,
 }
 
+fn table<B>(read: impl FnOnce(usize, usize) -> Option<B>, s: &[u8], w: usize) -> Option<B> {
+    read(word(s, 8 + 2 * w, w), word(s, 8 + 3 * w, w))
+}
+
 // Accept either borrowed slices from a mapped file or positional reads. In
 // particular, the latter never have to load a host executable's device images.
 impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
@@ -137,17 +141,13 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
         })
     }
 
-    fn table(&mut self, index: usize) -> Option<B> {
-        let s = self.headers.as_ref().chunks_exact(self.stride).nth(index)?;
-        let w = self.width;
-        (self.read)(word(s, 8 + 2 * w, w), word(s, 8 + 3 * w, w))
-    }
-
     pub fn named(&mut self, mut visit: impl FnMut(&CStr, usize, usize)) -> Option<()> {
-        let names = self.table(self.names)?;
+        let sections = self.headers.as_ref().chunks_exact(self.stride);
         let w = self.width;
-        for s in self.headers.as_ref().chunks_exact(self.stride) {
-            if let Some(n) = name(names.as_ref(), s) {
+        let names = table(&mut self.read, sections.clone().nth(self.names)?, w)?;
+        for s in sections {
+            let tail = names.as_ref().get(word(s, 0, 4)..).unwrap_or_default();
+            if let Ok(n) = CStr::from_bytes_until_nul(tail) {
                 visit(n, word(s, 8 + w, w), word(s, 8 + 3 * w, w))
             }
         }
@@ -168,29 +168,29 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
         mut f: impl FnMut(Symbol) -> bool,
     ) -> Option<usize> {
         let w = if FIXED { 8 } else { self.width };
-        for i in 0..self.headers.as_ref().len() / self.stride {
-            let s = &self.headers.as_ref()[i * self.stride..];
+        let info = if w == 8 { 4 } else { 12 };
+        let sections = self.headers.as_ref().chunks_exact(self.stride);
+        let mut load = |s: &[u8]| table(&mut self.read, s, w);
+        for s in sections.clone() {
             let kind = word(s, 4, 4);
             if kind != 11 && (dynsym || kind != 2) {
                 continue;
             }
             let stride = word(s, 16 + 5 * w, w);
-            let link = word(s, 8 + 4 * w, 4);
+            let link = sections.clone().nth(word(s, 8 + 4 * w, 4));
             if dynsym {
-                let strings = self.headers.as_ref().chunks_exact(self.stride).nth(link)?;
-                (stride == 24 && word(strings, 4, 4) == 3).then_some(())?;
-            }
-            if stride < 8 + 2 * w || (FIXED && stride != 24) {
+                (stride == 24 && word(link?, 4, 4) == 3).then_some(())?;
+            } else if stride < 8 + 2 * w || (FIXED && stride != 24) {
                 continue;
             }
-            let (Some(strings), Some(syms)) = (self.table(link), self.table(i)) else {
+            let (Some(strings), Some(syms)) = (link.and_then(&mut load), load(s)) else {
                 return_if!(dynsym, None);
                 continue;
             };
             for sym in syms.as_ref().chunks_exact(stride) {
-                let info = if w == 8 { 4 } else { 12 };
+                let defined = sym[info + 2..info + 4] != [0, 0];
                 let Some(name) = strings.as_ref().get(word(sym, 0, 4)..) else {
-                    return_if!(dynsym && sym[6..8] != [0, 0], None);
+                    return_if!(dynsym && defined, None);
                     continue;
                 };
                 let value = word(sym, w, w);
@@ -199,7 +199,7 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
                     value,
                     size: word(sym, 2 * w, w),
                     kind: sym[info] & 15,
-                    defined: sym[info + 2..info + 4] != [0, 0],
+                    defined,
                 }) {
                     return Some(value);
                 }
@@ -211,18 +211,13 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
 
 /// Match a NUL-terminated name. Dynamic lookup also accepts data such as __environ.
 pub fn lookup(file: &[u8], name: &[u8], dynamic: bool) -> Option<usize> {
-    let first = *name.first()?;
     name.strip_suffix(&[0])?;
+
     let mut sections = Sections::open(file.first_chunk()?, |off, len| file.get(off..)?.get(..len))?;
     (sections.width == 8 && sections.stride == 64).then_some(())?;
     sections.find::<true>(dynamic, |s| {
         s.defined
             && (dynamic || (s.value != 0 && matches!(s.kind, 0 | 2)))
-            && s.name.first() == Some(&first)
             && s.name.starts_with(name)
     })
-}
-
-pub fn symbol(file: &[u8], name: &[u8]) -> Option<usize> {
-    lookup(file, name, false)
 }

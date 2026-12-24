@@ -81,7 +81,7 @@ fn restored(addr: usize, prot: i32) {
         unsafe { core::slice::from_raw_parts(addr as *const u8, ORIGINAL.len()) },
         ORIGINAL
     );
-    assert_eq!(mapping(addr).unwrap().0, prot);
+    assert_eq!(maps::readable(addr, 1, maps::reader()).unwrap().0[0], prot);
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn failed_arm_and_rollback() {
         }
         deny(Fault::None);
         let id = arm(addr, ENTRY, count);
-        assert_eq!(mapping(addr).unwrap().0, RX);
+        assert_eq!(maps::readable(addr, 1, maps::reader()).unwrap().0[0], RX);
         check(addr, 1);
         detach(id);
         restored(addr, RX);
@@ -149,5 +149,8 @@ fn cross_page_permissions() {
     check(addr, 1);
     detach(id);
     restored(addr, RX);
-    assert_eq!(mapping(addr + 2).unwrap().0, RWX);
+    assert_eq!(
+        maps::readable(addr + 2, 1, maps::reader()).unwrap().0[0],
+        RWX
+    );
 }

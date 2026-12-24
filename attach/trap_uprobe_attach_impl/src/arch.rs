@@ -5,10 +5,13 @@
 mod isa;
 pub use isa::*;
 
+// AArch64 and RISC-V already have the register order expected by the callbacks.
+// Their naturally aligned full-width patches both use a single word store.
 #[cfg(not(target_arch = "x86_64"))]
-pub type Gprs = Regs;
-#[cfg(not(target_arch = "x86_64"))]
-pub use core::convert::identity as snapshot;
+pub use {
+    core::{convert::identity as snapshot, sync::atomic::AtomicU32 as Word},
+    isa::{Regs as Gprs, RESULT as RETVAL},
+};
 
 pub fn arg(r: &Regs, n: usize) -> Option<u64> {
     Some(r[*ARGS.get(n)?])

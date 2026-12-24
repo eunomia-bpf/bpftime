@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 //! Linux LP64 interfaces used by the trap backend.
 use super::Ptr;
-pub use bpftime_attach_common::linux::{EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP};
+pub use bpftime_attach_common::linux::{mprotect, EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP};
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
@@ -52,7 +52,6 @@ unsafe extern "C" {
     pub fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
     #[cfg(target_arch = "aarch64")]
     pub fn __clear_cache(begin: usize, end: usize);
-    pub fn mprotect(addr: Ptr, len: usize, prot: i32) -> i32;
 }
 
 #[cfg(test)]

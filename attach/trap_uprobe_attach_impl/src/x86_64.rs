@@ -26,23 +26,19 @@ pub fn snapshot(r: Gprs) -> Regs {
 pub fn decode(word: u32) -> Option<(usize, bool)> {
     let bytes = word.to_le_bytes();
     let prefix = usize::from(matches!(bytes[0], 0x40..=0x4f));
-    let op = bytes[prefix];
-    let len = match op {
-        0x50..=0x57 | 0x90 => 1,
-        0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1 => {
-            let modrm = bytes[prefix + 1];
-            let mode = modrm >> 6;
-            let rm = modrm & 7;
-            let sib = mode != 3 && rm == 4;
-            // RIP-relative, no base, disp32, or LEA without memory.
-            let no_base = mode == 0 && (rm == 5 || sib && bytes[prefix + 2] & 7 == 5);
-            crate::return_if!(no_base || mode == 2 || mode == 3 && op == 0x8d, None);
-            2 + usize::from(sib) + usize::from(mode == 1) + usize::from(matches!(op, 0x83 | 0xc1))
+    let len = match bytes[prefix] {
+        0x50..=0x57 | 0x90 => prefix + 1,
+        op @ (0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1) => {
+            // RIP-relative, no base and disp32 forms cannot fit in four bytes.
+            // LEA without a memory operand is invalid even when it fits.
+            crate::return_if!(op == 0x8d && bytes[prefix + 1] >= 0xc0, None);
+            let end = bpftime_attach_common::modrm_end(&bytes, prefix + 1)?;
+            end + usize::from(matches!(op, 0x83 | 0xc1))
         }
         _ if bytes == [0xf3, 0x0f, 0x1e, 0xfa] => 4,
         _ => return None,
     };
-    Some((prefix + len, false))
+    Some((len, false))
 }
 
 #[test]
