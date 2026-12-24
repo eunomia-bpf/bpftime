@@ -15,6 +15,17 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-24: keep all generic SHM concurrent data structures and locks inside `runtime/src/shm/`**
+  > 直接用现有的 runtime/src/shm/ 做通用 SHM 并发数据结构层，把 runtime/src/map/ 退化成极薄的 BPF 语义适配层：对，明确记住，不允许其他自己做数据结构。也不允许除了我们指定的原语以外其他自己造锁。这样验证也简单
+
+  `runtime/src/shm/` is the single home for reusable SHM concurrent data structures (one shared ring buffer and one shared SHM hash table) and approved lock primitives (`shm/lock.rs`, `sys/lock.rs`). `runtime/src/map/` stays a thin BPF map semantics adapter. No other module may roll its own concurrent data structure or custom lock primitive outside these designated primitives, keeping both implementation and Lean 4 formal verification single-source and tractable.
+
+- **2026-12-24: forbid gaming line counts by stripping blank lines, comments, or counting generated artifacts**
+  > 去空行注释以后记住都不算，空行注释恢复
+  > 明确通知所有人禁止头间耍滑
+
+  Line-count reductions must come strictly from real hand-written production code logic (removing redundant mechanisms, state machines, or duplicated logic). Stripping blank lines or useful comments, deleting tests, altering `rustfmt` rules, or counting regenerated artifacts toward a hand-written LOC target is forbidden; stripped blank lines and comments must be restored.
+
 - **2026-12-24: forbid patching kernel tests or examples and forbid new background mechanisms**
   > 去补充机制，不允许改 kernek test。
   > 记录，严格禁止改kernel test，或者对任何example 打补丁导致和上游不兼容。如果现在有任何类似的都砍掉
