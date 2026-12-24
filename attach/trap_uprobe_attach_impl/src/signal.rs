@@ -167,10 +167,10 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         let old = depth.read();
         depth.write(old.wrapping_add(1));
         handle(sig, info, ctx, tls, old == 0);
+        depth.write(old);
         if old == 0 {
             release(tls);
         }
-        depth.write(old);
     }
 }
 unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, tls: &Tls, outer: bool) {

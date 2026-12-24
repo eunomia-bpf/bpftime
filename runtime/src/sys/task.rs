@@ -210,10 +210,12 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
         unsafe {
             p.write_bytes(0, 1);
             (*p).execution.init();
-            #[cfg(target_os = "linux")]
-            {
-                (*(*p).helpers.get()).tid = tid;
-            }
+        }
+        // A fork can clear the owner before this claim publishes. Restore
+        // it with this thread's TID before exposing the initialized slot.
+        #[cfg(target_os = "linux")]
+        if tag.load(Acquire) == 0 {
+            let _ = tag.compare_exchange(0, next_owner(old, super::os::tid()), AcqRel, Relaxed);
         }
         guard.store(p, Release);
         return p;
