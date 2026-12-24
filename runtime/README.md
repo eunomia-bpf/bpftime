@@ -51,8 +51,8 @@ sys/ -> shm/ -> map/ -> {handler/, helper/} -> prog/ -> attach/ -> ffi.rs
 | [shm/](src/shm/) | Session lifetime, allocation, slot publication, concurrent storage and lock policy |
 | [map/](src/map/) | Validate BPF attributes and flags, translate keys, CPU slots, descriptors and record formats |
 | [handler/](src/handler/) | Create and retire objects, bind backends and route descriptor operations |
-| [helper/](src/helper/) | Implement BPF helpers, VM register adapters, sequence output and the ufunc registry |
-| [prog/](src/prog/) | Audit instructions and map references, load programs and coordinate execution and tail calls |
+| [helper/](src/helper/) | Implement BPF helpers, VM register adapters and sequence output. Both ufunc IDs retain their return values for an empty registry. |
+| [prog/](src/prog/) | Audit instructions and map references, load programs and coordinate execution. Live callbacks and sample replay both allow up to 128 userspace tail calls. |
 | [attach.rs](src/attach.rs) and [attach/](src/attach/) | Publish backend registrations, manage local context ownership and connect events to programs |
 | [ffi.rs](src/ffi.rs) | Validate foreign inputs, translate results and expose the minimal public C ABI |
 

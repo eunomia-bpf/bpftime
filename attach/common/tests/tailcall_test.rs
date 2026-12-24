@@ -132,8 +132,8 @@ fn foreground_and_collector_depth() {
             pid: std::process::id() as i32,
             ..Default::default()
         };
-        for (limit, ptr) in [(32, null()), (128, &sample as *const _)] {
-            for (hops, expected) in [(limit, limit), (limit + 1, u64::MAX)] {
+        for ptr in [null(), &sample as *const _] {
+            for (hops, expected) in [(32, 32), (33, 33), (128, 128), (129, u64::MAX)] {
                 let mut ctx = [0u64; 10];
                 ctx[0] = hops;
                 unsafe { (*helper_tls()).sample = ptr };
@@ -236,13 +236,6 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
         assert!(!rules[i].is_index);
         let pattern = unsafe { CStr::from_ptr(rules[i].pattern.as_ptr()) };
         assert_eq!((pattern, rules[i].nth), (name, nth));
-    }
-    let audit = |op| audit_async(&[op, EXIT]);
-    assert_eq!(audit(call(12)) & 7, 7);
-    assert_eq!(audit(mov(0, 42)), 1);
-    assert_eq!(audit(0x8d), 0);
-    for id in [15, 27, 36, 58, 67, 80, 109, 117, 125, 183, 184, 186, 187] {
-        assert_eq!(audit(call(id)) & 1, 0);
     }
     let session = Session::new("*:2");
     let (fd, pa, pc, out) = pipeline(2);

@@ -2,7 +2,6 @@
 pub(crate) mod adapters;
 #[cfg(target_os = "linux")]
 pub(crate) mod iter;
-pub(crate) mod ufunc;
 
 use crate::sys::{EINVAL, ENOSPC};
 use core::iter::Peekable;
@@ -44,12 +43,12 @@ pub(crate) mod identity {
         range
     }
 
-    pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    super::adapters::vm_helper!(cgroup_id => {
         return_if!(!PROCESS.fork_ready.load(Relaxed), 0);
         let id = procfs::cached(&PROCESS.cgroup, read_cgroup);
         return_if!(id == u64::MAX, 0);
         id
-    }
+    });
 
     // Groups may be arbitrarily long. Match only line starts and stream
     // past other fields without allocating or truncating at read boundaries.
@@ -136,8 +135,8 @@ pub fn render(
     mut emit: impl FnMut(u8, usize),
 ) -> Result<(), i64> {
     let mut fmt = bytes.peekable();
-    let mut free = 512;
     let mut scratch = [0; 512];
+    let mut free = scratch.len();
     while let Some(c) = fmt.next() {
         return_if!(c == 0, Ok(()));
         return_if!(matches!(c, 1..=8 | 14..=31 | 127), Err(-EINVAL));

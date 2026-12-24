@@ -1,27 +1,14 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Program loading, execution, relocation and async eligibility.
-use super::{
-    audit::{self, Insn},
-    instruction_bytes,
-};
-use crate::{
-    helper::algorithms::map_fd,
-    map::Key,
-    shm::segment,
-    sys::{self, platform},
-    *,
-};
+use super::{audit, instruction_bytes, tail};
+use crate::helper::adapters::words as instructions;
+use crate::{helper::algorithms::map_fd, map::Key, *};
+use bpftime_vm::*;
 use core::sync::atomic::{Ordering::*, *};
-// The caller supplies count readable ebpf_inst words. Copy each word by
-// value: the async audit can also read shared memory, never a Rust slice.
-unsafe fn instructions(p: Key, n: usize) -> impl ExactSizeIterator<Item = Insn> + Clone {
-    (0..n).map(move |i| unsafe { p.cast::<Insn>().add(i).read_unaligned() })
-}
-pub fn audit_async(words: &[u64]) -> u8 {
-    let code = unsafe { instructions(words.as_ptr().cast(), words.len()) };
-    audit::inspect(code, &[], false).1
-}
+
+const UNSUPPORTED: i32 = -sys::ENOTSUP as i32;
+
 record!(ProgState {
     owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: AtomicNative,
     loaded: bool, signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
@@ -30,9 +17,31 @@ record!(ProgState {
 pub(crate) type Program = *mut ProgState;
 type AtomicNative = AtomicPtr<c_void>;
 type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-use bpftime_vm::*;
 
 impl ProgState {
+    unsafe fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
+        let groups = GROUPS.into_iter().zip(enabled).filter(|&(_, on)| on);
+        for h in groups.flat_map(|(group, _)| group) {
+            unsafe { register_helper(self, h.id, h.name, h.func as Ptr) };
+        }
+    }
+
+    pub fn reset(&mut self, aot: bool) {
+        self.signal_ready.store(false, Release);
+        self.aot = aot;
+        self.async_bits = 0;
+        self.async_cache.store(0, Relaxed);
+    }
+
+    // The low four bits hold the eligibility flags for this array generation.
+    pub fn flags(&self, gen: u64, compute: impl FnOnce() -> u8) -> u8 {
+        let old = self.async_cache.load(Acquire);
+        return_if!(old >> 4 == gen, old as u8 & 15);
+        let flags = compute() & 15;
+        self.async_cache.store(gen << 4 | flags as u64, Release);
+        flags
+    }
+
     fn native(&self) -> Native {
         // Only a null pointer or a live VM entry with the C signature is published.
         unsafe { core::mem::transmute::<Ptr, Native>(self.native.load(Acquire)) }
@@ -69,31 +78,35 @@ pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
 }
 
 vm_helper!(tail_call(ctx, array, index, _, _) =>
-    (unsafe { super::tail::run(ctx, map_fd(array), index as i32) }) as u64);
-pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
-    macro_rules! entry {
-        ($id:ident) => { entry!($id => $id) };
-        ($id:ident => $f:path) => { entry!($id as $id => $f) };
-        ($id:ident as $name:ident => $f:path) => {
-            entry!(@emit helper::$id, concat!("bpf_",stringify!($name)), $f)
-        };
-        ($id:literal, $f:ident) => {entry!(@emit $id, stringify!($f), $f)};
-        (@emit $id:expr, $name:expr, $f:path) => {
-            HelperEntry {
-                id: $id as u32,
-                name: concat!($name, "\0").as_ptr().cast(),
-                // Erase the signature for registration only. The VM supplies the registers.
-                func: $f as *const (),
-            }
-        };
-    }
-    // The UAPI id normally determines both the public name and the implementation.
-    macro_rules! entries {
-        ($($(#[$attr:meta])* $id:ident $(as $alias:ident)? $(=> $f:path)?),* $(,)?) => {
-            &[$($(#[$attr])* entry!($id $(as $alias)? $(=> $f)?)),*]
+    (unsafe { tail::run(ctx, map_fd(array), index as i32) }) as u64);
+
+// The UAPI id normally determines both the public name and the implementation.
+// Keep the historical string aliases and the two private ufunc IDs explicit.
+macro_rules! entries {
+    (@one $id:ident) => { entries!(@one $id => $id) };
+    (@one $id:ident => $f:path) => { entries!(@one $id as $id => $f) };
+    (@one $id:ident as $name:ident => $f:path) => {
+        entries!(@emit helper::$id, concat!("bpf_", stringify!($name)), $f)
+    };
+    (@private $($id:literal => $f:ident),*) => {
+        &[$(entries!(@emit $id, stringify!($f), $f)),*]
+    };
+    (@emit $id:expr, $name:expr, $f:path) => {
+        HelperEntry {
+            id: $id as u32,
+            name: concat!($name, "\0").as_ptr().cast(),
+            // Erase the signature for registration only. The VM supplies the registers.
+            func: $f as *const (),
         }
-    }
-    const KERNEL: &[HelperEntry] = entries! {
+    };
+    ($($(#[$attr:meta])* $id:ident $(as $alias:ident)? $(=> $f:path)?),* $(,)?) => {
+        &[$($(#[$attr])* entries!(@one $id $(as $alias)? $(=> $f)?)),*]
+    };
+}
+
+// Kernel, shared maps, then ufuncs. Both loaders use this same order.
+const GROUPS: [&[HelperEntry]; 3] = [
+    entries! {
         probe_read,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         get_numa_node_id,
@@ -118,18 +131,18 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
         ktime_get_coarse_ns, ringbuf_reserve, ringbuf_submit, ringbuf_discard,
         perf_event_output => bpf_perf_event_output, ringbuf_output, ringbuf_query,
         tail_call, get_attach_cookie, get_func_ip,
-    };
-    const MAPS: &[HelperEntry] = entries! {
+    },
+    entries! {
         map_lookup_elem, map_update_elem, map_delete_elem, map_push_elem,
         map_pop_elem, map_peek_elem, map_lookup_percpu_elem,
-    };
-    const UFUNC: &[HelperEntry] = &[
-        entry!(1001, __ebpf_call_find_ufunc_id),
-        entry!(1000, __ebpf_call_ufunc_dispatcher),
-    ];
-    // The public group numbers start at one. Zero and unknown groups are empty.
-    const GROUPS: [&[HelperEntry]; 4] = [&[], KERNEL, MAPS, UFUNC];
-    GROUPS.get(group as usize).copied().unwrap_or_default()
+    },
+    entries! { @private 1001 => __ebpf_call_find_ufunc_id, 1000 => __ebpf_call_ufunc_dispatcher },
+];
+
+pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
+    // Public group numbers are one-based. Zero and unknown groups are empty.
+    let index = group.wrapping_sub(1) as usize;
+    GROUPS.get(index).copied().unwrap_or_default()
 }
 
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
@@ -152,16 +165,10 @@ unsafe fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
     rc
 }
 
-unsafe fn register_groups(p: &mut ProgState, groups: impl Iterator<Item = u32>) {
-    for h in groups.flat_map(helper_entries) {
-        unsafe { register_helper(p, h.id, h.name, h.func as Ptr) };
-    }
-}
-
 pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
     let vm = unsafe { (*config_ptr()).vm_name.as_ptr() };
     unsafe { rs_prog_init(p, vm) };
-    unsafe { register_groups(p, 1..=2) };
+    unsafe { p.register_groups([true, true, false]) };
     vm
 }
 
@@ -251,20 +258,26 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
 }
 
 pub(crate) unsafe fn async_flags(p: &ProgState) -> u8 {
-    let t = some_or_return!(unsafe { tls().as_ref() }, 0);
-    return_if!(!t.sample.is_null() || !t.iter.is_null(), 0);
     let gen = async_generation();
     return_if!(gen == 0, 0);
+    let t = some_or_return!(unsafe { tls().as_ref() }, 0);
+    return_if!(!t.sample.is_null() || !t.iter.is_null(), 0);
+
     p.flags(gen, || unsafe { chain_flags(p) })
 }
+
 // Follow tail calls through at most sixteen distinct program arrays.
 // A kernel fd or an incomplete chain makes the whole chain ineligible.
 unsafe fn chain_flags(p: &ProgState) -> u8 {
     let bits = p.async_bits;
-    let entry = matches_rule(unsafe { name_bytes(p.name) }, -1, |_, _| true);
+    let ring = some_or_return!(sys::shm::ring(), 0);
+    let rules = ring.rules.iter().take(ring.rule_count as usize);
+    let matches = |name: &[u8], index| rules.clone().any(|r| r.matches(name, index));
+    let entry = matches(unsafe { name_bytes(p.name) }, -1);
     let entries = |fd| unsafe { map_slab(fd) }?.descriptors(PROG_ARRAY);
-    let (code, ty, _) = some_or_return!(unsafe { program(p.fd, -1) }, 0);
-    let device = u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3;
+    let h = some_or_return!(get(p.fd, 3), 0);
+    let code = some_or_return!(unsafe { program(h) }, 0);
+    let device = u8::from(bits & 4 != 0 && matches!(h.ty, 2 | 7)) << 3;
     let ok = bits & 1 != 0;
     let result = device | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2);
     return_if!(bits & 2 == 0, result);
@@ -287,17 +300,15 @@ unsafe fn chain_flags(p: &ProgState) -> u8 {
         let slots = array.iter().map(|s| s.load(Acquire)).enumerate();
         for (i, item) in slots.filter(|&(_, fd)| fd != -1) {
             let fd = (-2i32).wrapping_sub(item);
-            let (next, _, hit) = some_or_return!(unsafe { program(fd, i as i32) }, device);
+            let target = some_or_return!(get(fd, 3), device);
+            let next = some_or_return!(unsafe { program(target) }, device);
             let flags = audit::inspect(next.clone(), &[], false).1;
             return_if!(flags & 1 == 0, device);
             return_if!(flags & 2 != 0 && !enqueue(next, &mut work), device);
-            matched |= hit;
+            matched |= matches(unsafe { name_bytes(target.name.as_ptr()) }, i as i32);
         }
     }
     result | u8::from(matched)
-}
-pub(crate) fn current_link() -> *const c_void {
-    platform::tls().map_or(core::ptr::null(), |t| t.entry.get().2)
 }
 pub unsafe fn rs_exec(
     prog: &ProgState,
@@ -307,15 +318,15 @@ pub unsafe fn rs_exec(
     signal: bool,
     link: *const c_void,
 ) -> i32 {
-    let unsupported = -sys::ENOTSUP as i32;
     if signal {
-        return_if!(!prog.signal_ready.load(Acquire), unsupported);
-        let f = some_or_return!(prog.native(), unsupported);
-        *out = unsafe { f(ctx, len) };
+        return_if!(!prog.signal_ready.load(Acquire), UNSUPPORTED);
+        let run = some_or_return!(prog.native(), UNSUPPORTED);
+        *out = unsafe { run(ctx, len) };
         return 0;
     }
     return_if!(prog.is_device(), INVALID);
-    let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
+    let fail = |rc| unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) };
+    let t = some_or_return!(sys::platform::tls(), fail(-sys::ENOSPC as i32));
     let flags = unsafe { async_flags(prog) };
     // Only the outermost invocation may offload or release the shared vCPU.
     let entry = flags & 2 != 0;
@@ -341,7 +352,7 @@ pub unsafe fn rs_exec(
     }
     t.entry.set(saved);
     return_if!(rc == 0 || prog.exec_error_logged.load(Relaxed) != 0, rc);
-    unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) }
+    fail(rc)
 }
 #[cfg(target_os = "linux")]
 pub unsafe fn iter_release(p: Program) {
@@ -359,23 +370,6 @@ pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
     let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
     unsafe { ((*t).sample, (*t).iter) = saved };
     rc
-}
-fn matches_rule(name: &[u8], index: i32, mut hit: impl FnMut(usize, u8) -> bool) -> bool {
-    sys::shm::ring().is_some_and(|r| {
-        // Count every matching rule, even after a previous rule fired.
-        let rules = r.rules.iter().take(r.rule_count as usize).enumerate();
-        rules
-            .filter(|(_, rule)| rule.matches(name, index))
-            .fold(false, |matched, (i, rule)| matched | hit(i, rule.nth))
-    })
-}
-pub(crate) fn trigger(t: &platform::Tls, name: &[u8], index: i32) -> bool {
-    let hits: &core::cell::Cell<[u8]> = &t.hits;
-    matches_rule(name, index, |i, nth| {
-        let counter = some_or_return!(hits.as_slice_of_cells().get(i), false);
-        counter.set(counter.get().saturating_add(1));
-        counter.get() >= nth
-    })
 }
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     return_if!(!is_map(fd as i32), u64::MAX);
@@ -399,35 +393,33 @@ extern "C" fn map_val(map: u64) -> u64 {
     return_if!(size <= 512, first::<64>(fd, size));
     first::<512>(fd, size)
 }
-unsafe fn program(
-    fd: i32,
-    idx: i32,
-) -> Option<(impl ExactSizeIterator<Item = Insn> + Clone, i32, bool)> {
-    let h = get(fd, 3)?;
+// The live handler must cover all instruction words. Copy each by value:
+// the async audit can also read shared memory, never a Rust slice.
+unsafe fn program(h: &Handler) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
     let code = h.data();
     return_if!(instruction_bytes(code, h.aux)? > h.len, None);
-    let hit = idx >= 0 && matches_rule(unsafe { name_bytes(h.name.as_ptr()) }, idx, |_, _| true);
-    Some((unsafe { instructions(code, h.aux) }, h.ty, hit))
+    Some(unsafe { instructions(code, h.aux) })
 }
 pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
     return_if!(!is_map(fd), 0);
     live_fds()
-        .filter_map(|i| unsafe { program(i, -1) })
-        .any(|(code, _, _)| audit::map_fds(code, true).any(|map| map == fd))
+        .filter_map(|i| get(i, 3))
+        .filter_map(|h| unsafe { program(h) })
+        .any(|code| audit::map_fds(code, true).any(|map| map == fd))
         .into()
 }
 extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
-    segment::bounds(addr, n)
+    shm::segment::bounds(addr, n)
 }
 pub unsafe fn load_program(p: &mut ProgState) -> i32 {
     p.ticket = fd_ticket(p.fd);
     let cfg = unsafe { &*config_ptr() };
     let groups = [
-        cfg.enable_kernel_helper_group.then_some(1),
-        cfg.enable_shm_maps_helper_group.then_some(2),
-        cfg.enable_ufunc_helper_group.then_some(3),
+        cfg.enable_kernel_helper_group,
+        cfg.enable_shm_maps_helper_group,
+        cfg.enable_ufunc_helper_group,
     ];
-    unsafe { register_groups(p, groups.into_iter().flatten()) };
+    unsafe { p.register_groups(groups) };
     #[cfg(feature = "llvm-aot")]
     if cfg.jit_enabled && !p.is_device() {
         if let Some(h) = get(p.fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {

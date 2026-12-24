@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: MIT
 pub(crate) use bpftime_vm::Insn;
+use core::borrow::Borrow;
 
-// Keep the original PC for diagnostics. The second word of LDDW is
-// payload even when it resembles another instruction.
-fn instructions<T: core::borrow::Borrow<Insn>>(
+// The second LDDW word is payload even when it resembles an instruction.
+// Enumerate before skipping it so rejections retain their original PC.
+fn opcodes<T: Borrow<Insn>>(
     words: impl Iterator<Item = T>,
+    select: impl Fn(u8) -> bool,
 ) -> impl Iterator<Item = (usize, T)> {
     let mut words = words.enumerate();
-    core::iter::from_fn(move || {
-        let next = words.next()?;
-        if next.1.borrow().code == 0x18 {
+    core::iter::from_fn(move || loop {
+        let (pc, insn) = words.next()?;
+        let code = insn.borrow().code;
+        if code == 0x18 {
             words.next();
         }
-        Some(next)
+        return_if!(select(code), Some((pc, insn)));
     })
 }
 
 // LDDW pseudo map fd (1) and map value (2) both retain the map.
 pub fn map_fds(words: impl Iterator<Item = Insn>, values: bool) -> impl Iterator<Item = i32> {
-    instructions(words).filter_map(move |(_, i)| {
-        (i.code == 0x18 && (i.src() == 1 || values && i.src() == 2)).then_some(i.imm)
-    })
+    opcodes(words, |code| code == 0x18)
+        .filter_map(move |(_, i)| (i.src() == 1 || values && i.src() == 2).then_some(i.imm))
 }
 
 // Only the program's private instruction copy is rewritten, before any audit.
 pub fn neutralize(code: &mut [Insn]) {
-    for (_, i) in instructions(code.iter_mut()) {
-        if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
+    for (_, i) in opcodes(code.iter_mut(), |code| code == 0x85) {
+        if (i.src(), i.imm) == (0, 0xbad2310) {
             *i = bpftime_vm::insn(0x95, 0, 0, 0);
         }
     }
@@ -49,16 +51,16 @@ pub(crate) fn inspect(
     let required = if signal { SIGNAL_SAFE } else { REGISTERED };
     let mut rejected = insns.len();
     let mut bits = if rejected == 0 { 0 } else { ELIGIBLE };
-    for (pc, call) in instructions(insns) {
+    for (pc, call) in opcodes(insns, |code| matches!(code, 0x85 | 0x8d)) {
         // CALLX ends the ordinary audit but cannot enter a signal callback.
-        match call.code {
-            0x8d => return (if signal { rejected.min(pc) } else { rejected }, 0),
-            0x85 if call.src() == 0 => (),
-            0x85 if signal => {
+        if call.code == 0x8d {
+            return (if signal { rejected.min(pc) } else { rejected }, 0);
+        }
+        if call.src() != 0 {
+            if signal {
                 rejected = rejected.min(pc);
-                continue;
             }
-            _ => continue,
+            continue;
         }
         if flags.get(call.imm as usize).copied().unwrap_or(0) & required == 0 {
             rejected = rejected.min(pc);
@@ -79,18 +81,14 @@ pub(crate) fn inspect(
 // uBPF native code has no instruction budget. JA32 uses imm, other jumps use
 // off. CALL, CALLX and EXIT do not branch by offset.
 pub(crate) fn ubpf_jit_safe(mut insns: impl Iterator<Item = Insn>) -> bool {
-    insns.all(|i| {
-        return_if!(
-            matches!(i.code & 7, 5 | 6) && !matches!(i.code & 0xf0, 0x80 | 0x90),
-            if i.code == 6 { i.imm >= 0 } else { i.off >= 0 }
-        );
+    insns.all(|i| match i.code {
+        6 => i.imm >= 0,
+        op if matches!(op & 7, 5 | 6) && !matches!(op & 0xf0, 0x80 | 0x90) => i.off >= 0,
         // x86-64 fetch-ALU clobbers the r0 address in RAX during cmpxchg
         // retries. XCHG and CMPXCHG use single instructions.
-        !(cfg!(target_arch = "x86_64")
-            && matches!(i.code, 0xc3 | 0xdb)
-            && i.regs & 15 == 0
-            && i.imm & 1 != 0
-            && !matches!(i.imm, 0xe1 | 0xf1))
+        #[cfg(target_arch = "x86_64")]
+        0xc3 | 0xdb if i.regs & 15 == 0 => i.imm & 1 == 0 || matches!(i.imm, 0xe1 | 0xf1),
+        _ => true,
     })
 }
 
@@ -117,6 +115,14 @@ fn call_admission() {
     let indirect = || [word(0x8d, 0), word(0x85, -1)].into_iter();
     assert_eq!(inspect(indirect(), &[], false), (2, 0));
     assert_eq!(inspect(indirect(), &[], true), (0, 0));
+
+    let audit = |op| inspect([op, word(0x95, 0)].into_iter(), &[], false).1;
+    assert_eq!(audit(word(0x85, 12)) & 7, 7);
+    assert_eq!(audit(word(0xb7, 42)), 1);
+    assert_eq!(audit(word(0x8d, 0)), 0);
+    for id in [15, 27, 36, 58, 67, 80, 109, 117, 125, 183, 184, 186, 187] {
+        assert_eq!(audit(word(0x85, id)) & 1, 0);
+    }
 }
 #[test]
 #[cfg(target_arch = "x86_64")]
