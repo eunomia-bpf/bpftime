@@ -31,9 +31,8 @@ pub(super) fn reserve(min: i32) -> i32 {
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
     let rc = make(fd);
-    if rc < 0 {
-        release(fd);
-    }
+    return_if!(rc >= 0, rc);
+    release(fd);
     rc
 }
 pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
@@ -56,15 +55,14 @@ pub(super) fn create_available(
 }
 
 fn dispose(fd: i32) {
-    local_epoll::on_close(fd);
+    local_epoll::on_replace(fd, null_mut());
     unsafe { bpftime_close(fd) }
 }
 
 // Serialize replacement and retrieval of the previous owned inner fd.
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 fn outer(fd: i32) -> Option<MapAttr> {
-    let (a, _) = map_info(fd).ok()?;
-    matches!(a.ty, 12 | 13).then_some(a)
+    handler_fields(fd, 1, |h| h.attr).filter(|a| matches!(a.ty, 12 | 13))
 }
 pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, flags: u64) -> i32 {
     let op = if value.is_some() { 1 } else { 2 };
@@ -132,21 +130,20 @@ fn referenced(fd: i32) -> bool {
     (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
-pub(super) fn close_handle(fd: i32) -> i32 {
-    return_if!(fd < 0 || pass_through(), native(unsafe { close::call(fd) }));
-    close_local(fd)
-}
-pub(crate) fn close_local(fd: i32) -> i32 {
+// A worker already owns the operation. Only a direct caller can delegate
+// it back to the filter. A plain close or dup never starts the session.
+pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
+    let host = || native(unsafe { close::call(fd) });
+    return_if!(!worker && (fd < 0 || pass_through()), host());
     #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
     bpftime_bpf_iter::close(fd);
-    let host = local_epoll::close(fd) || !has_handler(fd, 0);
-    return_if!(host, native(unsafe { close::call(fd) }));
+    return_if!(local_epoll::close(fd) || !has_handler(fd, 0), host());
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);
         return_if!(word.load(Acquire) & bit != 0, -EBADF);
         if referenced(fd) {
             return_if!(word.fetch_or(bit, SeqCst) & bit != 0, -EBADF);
-            local_epoll::on_close(fd);
+            local_epoll::on_replace(fd, null_mut());
             fence(SeqCst);
             return_if!(referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0, 0);
         }
@@ -156,13 +153,12 @@ pub(crate) fn close_local(fd: i32) -> i32 {
         || (is_perf_event(fd) && bpf::entries().any(|(_, target)| target == fd));
     release_inner(fd);
     dispose(fd);
-    if detach || program {
-        fence(SeqCst);
-        if detach {
-            reap(true);
-        }
-        reap(false);
+    return_if!(!detach && !program, 0);
+    fence(SeqCst);
+    if detach {
+        reap(true);
     }
+    reap(false);
     0
 }
 fn reap(programs: bool) {
@@ -179,8 +175,8 @@ fn reap(programs: bool) {
         }
     }
 }
-pub(super) fn dup2(fd: i32, to: i32) -> i32 {
-    return_if!(fd != to, dup3(fd, to, 0));
+pub(super) fn dup2(fd: i32, to: i32, worker: bool) -> i32 {
+    return_if!(fd != to, dup3(fd, to, 0, worker));
     let rc = fcntl(fd, 1, 0);
     return_if!(rc < 0, rc);
     fd
@@ -198,11 +194,8 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
 fn replace(fd: i32, to: i32, flags: i32) -> i32 {
     unsafe { original(DUP3, [fd.into(), to.into(), flags.into(), 0, 0, 0]) as i32 }
 }
-pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
-    return_if!(pass_through(), replace(fd, to, flags));
-    dup3_local(fd, to, flags)
-}
-pub(crate) fn dup3_local(fd: i32, to: i32, flags: i32) -> i32 {
+pub(super) fn dup3(fd: i32, to: i32, flags: i32, worker: bool) -> i32 {
+    return_if!(!worker && pass_through(), replace(fd, to, flags));
     if !kernel() && is_map(fd) {
         return_if!(fd == to || flags & !CLOEXEC != 0, -EINVAL);
         return_if!(to < 0, -EBADF);
@@ -210,18 +203,17 @@ pub(crate) fn dup3_local(fd: i32, to: i32, flags: i32) -> i32 {
     }
     host_dup3(fd, to, flags, null_mut())
 }
-pub(super) fn dup(fd: i32, fcntl_args: Option<(i32, i64)>) -> Option<i64> {
-    matches!(fcntl_args, None | Some((0 | DUP_CLOEXEC, _))).then_some(())?;
-    (!kernel() && !pass_through()).then(|| dup_local(fd, fcntl_args).into())
-}
-pub(crate) fn dup_local(fd: i32, fcntl_args: Option<(i32, i64)>) -> i32 {
-    let (cmd, arg) = fcntl_args.unwrap_or((0, 0));
+pub(super) fn dup(fd: i32, args: Option<(i32, i64)>, worker: bool) -> Option<i32> {
+    matches!(args, None | Some((0 | DUP_CLOEXEC, _))).then_some(())?;
+    return_if!(!worker && (kernel() || pass_through()), None);
+    let (cmd, arg) = args.unwrap_or_default();
     // Only a map slot collision can require a higher floor for plain dup.
-    let acquire = |min| match (fcntl_args, min) {
-        (None, 0) => unsafe { original(DUP, [fd.into(), 0, 0, 0, 0, 0]) as i32 },
+    let acquire = |min| match args {
+        None if min == 0 => unsafe { original(DUP, [fd.into(), 0, 0, 0, 0, 0]) as i32 },
         _ => fcntl(fd, cmd, min),
     };
-    return_if!(kernel() || !is_map(fd), acquire(arg));
-    create_available(arg, acquire, |to| unsafe { maps_dup(fd, to) })
+    return_if!(kernel() || !is_map(fd), Some(acquire(arg)));
+    let install = |to| unsafe { maps_dup(fd, to) };
+    Some(create_available(arg, acquire, install))
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

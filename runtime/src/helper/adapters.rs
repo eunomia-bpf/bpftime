@@ -654,7 +654,7 @@ pub(crate) extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
 #[cold]
-pub(crate) fn host_errno() -> i32 {
+pub fn host_errno() -> i32 {
     unsafe { *sys::errno() }
 }
 

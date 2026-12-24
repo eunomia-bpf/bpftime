@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_vm::Insn;
 
 syscall_attrs! {
     pub(super) Load {
@@ -29,15 +28,13 @@ fn matches_name(name: &CStr) -> bool {
     // regcomp requires the terminator, which is outside the byte view returned by env.
     let mut storage = [0u64; 32];
     let re = storage.as_mut_ptr().cast();
-    unsafe {
-        let pattern = getenv(c"BPFTIME_NOT_LOAD_PATTERN".as_ptr());
-        return_if!(pattern.is_null() || *pattern == 0, false);
-        return_if!(regcomp(re, pattern, 1) != 0, false);
-        let mut m = [0; 2];
-        let rc = regexec(re, name.as_ptr(), 1, &mut m, 0);
-        regfree(re);
-        rc == 0 && m == [0, name.count_bytes() as i32]
-    }
+    let pattern = unsafe { getenv(c"BPFTIME_NOT_LOAD_PATTERN".as_ptr()) };
+    return_if!(pattern.is_null() || unsafe { *pattern } == 0, false);
+    return_if!(unsafe { regcomp(re, pattern, 1) } != 0, false);
+    let mut m = [0; 2];
+    let rc = unsafe { regexec(re, name.as_ptr(), 1, &mut m, 0) };
+    unsafe { regfree(re) };
+    rc == 0 && m == [0, name.count_bytes() as i32]
 }
 unsafe fn publish(fd: i32, code: *const Insn, n: usize, name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]
@@ -50,7 +47,9 @@ unsafe fn publish(fd: i32, code: *const Insn, n: usize, name: &CStr, ty: i32) ->
     }
     unsafe { bpftime_progs_create(fd, code.cast(), n, name.as_ptr(), ty) }
 }
-pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) -> i32 {
+pub(super) unsafe fn load(arg: *mut Load, original: Ptr, n: usize, size: usize) -> i32 {
+    let a = unsafe { &mut *arg };
+    let ty = a.ty;
     let (count, code) = (a.count as usize, a.code);
     return_if!(count != 0 && code.is_null(), -EFAULT);
     let mut label = [0; 17];
@@ -63,7 +62,7 @@ pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) ->
             let stub = [0xb7u64, 0x95];
             (a.code, a.count) = (stub.as_ptr().cast(), 2);
             a.debug_info.fill(0);
-            unsafe { forward(LOAD, core::ptr::from_mut(a).cast(), size) }
+            unsafe { forward(LOAD, arg.cast(), size) }
         } else {
             unsafe { forward(LOAD, original, n) }
         };
@@ -76,7 +75,7 @@ pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) ->
                 }
                 unsafe { dst.cast::<Insn>().add(i).write(insn) };
             }
-            unsafe { publish(fd, dst.cast(), count, name, a.ty) }
+            unsafe { publish(fd, dst.cast(), count, name, ty) }
         });
     }
     #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
@@ -90,10 +89,8 @@ pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) ->
         return_if!(a.log.is_null() || a.log_size == 0, -EINVAL);
         let msg = b"invalid func bpf_find_vma#180\n";
         let len = msg.len().min(a.log_size as usize - 1);
-        unsafe {
-            copy_nonoverlapping(msg.as_ptr(), a.log, len);
-            a.log.add(len).write(0);
-        }
+        unsafe { copy_nonoverlapping(msg.as_ptr(), a.log, len) };
+        unsafe { a.log.add(len).write(0) };
         return -EINVAL;
     }
     #[cfg(feature = "verifier")]
@@ -132,10 +129,8 @@ pub(super) unsafe fn execute(fd: i32, mem: Ptr, len: usize, repeat: u32) -> RunR
         let ok = (0..repeat)
             .all(|_| unsafe { rs_exec(&prog, mem, len, &mut retval, false, null_mut()) >= 0 });
         let elapsed = clock(1).wrapping_sub(start) / u64::from(repeat.max(1));
-        unsafe {
-            (*tls).cache = prev;
-            drop_targets(head.cast())
-        };
+        unsafe { (*tls).cache = prev };
+        unsafe { drop_targets(head.cast()) };
         if outer {
             cpu.leave()
         }
@@ -174,7 +169,5 @@ pub(super) unsafe fn test(a: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     Some(if copied < len { -ENOSPC } else { 0 })
 }
 
-#[cfg(all(test, native_tests))]
-use super::handler_fields as fields;
 #[cfg(all(test, native_tests))]
 mod tests;

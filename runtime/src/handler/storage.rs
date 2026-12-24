@@ -262,9 +262,6 @@ pub fn ring_view(fd: i32) -> RingView {
         }
     })
 }
-pub fn map_info(fd: i32) -> Result<(MapAttr, [c_char; 72]), i32> {
-    handler_fields(fd, 1, |h| (h.attr, h.name)).ok_or(MISSING)
-}
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
     let (h, m) = unsafe { segment::mapped().and_then(|s| s.entry(fd)) }.ok_or(MISSING)?;
     let (p, fallback) = (m.plan, h.attr.gpu_thread_count);

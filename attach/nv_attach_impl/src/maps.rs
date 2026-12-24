@@ -29,8 +29,8 @@ const E2BIG: i32 = -7;
 const HEADER: usize = 24; // head, tail, dirty and padding
 
 use bpftime_runtime::{
-    bpftime_map_storage, bpftime_mode, clock, config_ptr, hash_bytes, hash_next_prime, map_info,
-    map_is_gpu, map_type, state_mapping, with_map_lock, MapAttr,
+    bpftime_map_storage, bpftime_mode, clock, config_ptr, handler_fields, hash_bytes,
+    hash_next_prime, map_is_gpu, map_type, state_mapping, with_map_lock, MapAttr,
 };
 
 // Keep each thread's atomic header aligned, matching the device writer.
@@ -438,7 +438,7 @@ pub unsafe fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
 pub unsafe fn descriptors() -> Vec<Info> {
     let imported = bpftime_mode() == 1;
     let describe = |id| {
-        let (a, _) = map_info(id).ok()?;
+        let a = handler_fields(id, 1, |h| h.attr)?;
         let mut desc = Info {
             enabled: 1,
             key: a.key_size,

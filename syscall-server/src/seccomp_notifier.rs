@@ -2,13 +2,8 @@
 #![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
-#[cfg(not(test))]
-use crate::context::hooks::dispatch as passthrough;
 use bpftime_vm::Insn;
-#[cfg(test)]
-use core::sync::atomic::AtomicI32;
 use core::sync::atomic::Ordering::*;
-use rootless_map_files::Resolution;
 
 const TGKILL: i64 = if X86 { 234 } else { 131 };
 const PRCTL: i64 = if X86 { 157 } else { 167 };
@@ -26,7 +21,7 @@ const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24)
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-use tests::{passthrough, pthread_create, pthread_detach, raw};
+use tests::{pthread_create, pthread_detach, raw};
 #[cfg(not(test))]
 type Worker = unsafe extern "C" fn(Ptr) -> Ptr;
 #[cfg(not(test))]
@@ -35,33 +30,8 @@ unsafe extern "C" {
     fn pthread_detach(tid: usize) -> i32;
 }
 
-unsafe fn redirected(nr: i64, [fd, name, c, d, e, f]: [i64; 6]) -> Option<i64> {
-    matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX | ACCESS | ACCESS2).then_some(())?;
-    let path = unsafe { context::optional_cstr(name as Name) }?;
-    let forward = |dir, path: &Path| unsafe { raw(nr, dir, path.as_ptr() as i64, c, d, e, f) };
-    if nr != READLINKAT {
-        let writable = nr == OPENAT && utils::writable(c as i32);
-        let mut out = [0; 4096];
-        if utils::redirect(path, writable, &mut out).is_some() {
-            return Some(forward(AT_FDCWD, &out));
-        }
-    }
-    return_if!(matches!(nr, ACCESS | ACCESS2), None);
-    let link = maps::parse(path.to_bytes())?;
-    let mut out = Resolution::EMPTY;
-    let resolved = rootless_map_files::resolve(link, &mut out);
-    return_if!(resolved.is_none(), Some(-1));
-    if nr == READLINKAT {
-        let name = cstr(&out.logical)?;
-        let n = name.count_bytes().min(d as usize);
-        return_if!(c == 0, Some(-14));
-        unsafe { core::ptr::copy_nonoverlapping(out.logical.as_ptr(), c as *mut u8, n) };
-        return Some(n as i64);
-    }
-    Some(forward(fd, &out.accessible))
-}
 unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
-    let [a, b, c, ..] = args;
+    let [a, b, c, d, e, f] = args;
     return_if!(nr == BPF && a == 36, -22);
     let tracing = |s: &CStr| s == c"/sys/kernel/tracing" || s == c"/sys/kernel/debug/tracing";
     if nr == STATFS && b != 0 && unsafe { context::optional_cstr(a as Name) }.is_some_and(tracing) {
@@ -71,25 +41,20 @@ unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
         unsafe { (b as *mut [i64; 15]).write_unaligned(stat) };
         return 0;
     }
-    if let Some(rc) = unsafe { redirected(nr, args) } {
-        return rc;
+    let dispatch = || unsafe { context::hooks::dispatch(nr, args, tid) };
+    let map_file = matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX);
+    return_if!(!map_file, dispatch());
+    let path = unsafe { context::optional_cstr(b as Name) };
+    let link = some_or_return!(path.and_then(|p| maps::parse(p.to_bytes())), dispatch());
+    let mut out = [[0; 4096]; 2];
+    let (name, path) = some_or_return!(rootless_map_files::resolve(link, &mut out), -1);
+    if nr == READLINKAT {
+        let n = name.count_bytes().min(d as usize);
+        return_if!(c == 0, -14);
+        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr().cast(), c as *mut u8, n) };
+        return n as i64;
     }
-    // Like the preload entry points, workers must enter the kernel unlocked.
-    use context::fd;
-    let (fd, to) = (a as i32, b as i32);
-    // The kernel supplies the arguments using the native syscall ABI.
-    unsafe {
-        match nr {
-            CLOSE => fd::close_local(fd),
-            DUP => fd::dup_local(fd, None),
-            33 if X86 && fd != to => fd::dup3_local(fd, to, 0),
-            DUP3 => fd::dup3_local(fd, to, c as i32),
-            FCNTL => fd::dup_local(fd, Some((to, c))),
-            BPF => context::bpf::handle(fd, b as Ptr, c as usize, tid),
-            _ => return passthrough(nr, args),
-        }
-        .into()
-    }
+    unsafe { raw(nr, a, path.as_ptr() as i64, c, d, e, f) }
 }
 fn send(fd: i64, mut resp: Response) {
     loop {
@@ -154,20 +119,16 @@ macro_rules! filter {
 }
 const FILTER: &[Insn] = filter! {
     BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
-    CLOSE, DUP, DUP3;
+    CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
     #[cfg(target_arch = "x86_64")] eq(33, 0, 1), // dup2
     #[cfg(target_arch = "x86_64")] NOTIFY,
     // ioctl: only the perf '$' family.
     eq(IOCTL, 0, 5), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, 0, 1), NOTIFY, ALLOW,
     // mmap: anonymous mappings and fd -1 stay native.
     eq(MMAP, 0, 6), load(40), Insn::classic(0x45, 3, 0, 0x20), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
-    eq(MUNMAP, 0, 1), NOTIFY,
     eq(FCNTL, 0, 5), load(24), eq(0, 2, 0), eq(1030, 1, 0), ALLOW, NOTIFY,
-    eq(EPOLL_CREATE1, 0, 1), NOTIFY,
-    eq(EPOLL_CTL, 0, 1), NOTIFY,
     #[cfg(target_arch = "x86_64")] eq(232, 0, 1),
     #[cfg(target_arch = "x86_64")] NOTIFY,
-    eq(EPOLL_PWAIT, 0, 1), NOTIFY,
     // Only MEMLOCK compatibility requires notification.
     eq(PRLIMIT64, 0, 4), load(24), eq(8, 0, 1), NOTIFY, ALLOW,
     eq(SETRLIMIT, 0, 4), load(16), eq(8, 0, 1), NOTIFY, ALLOW,
@@ -179,11 +140,9 @@ fn listen() -> Option<i32> {
     let owner = getpid() as Ptr;
     for _ in 0..4 {
         let mut tid = 0;
-        unsafe {
-            let rc = pthread_create(&mut tid, null_mut(), worker, owner);
-            return_if!(rc != 0, None);
-            pthread_detach(tid);
-        }
+        let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, owner) };
+        return_if!(rc != 0, None);
+        unsafe { pthread_detach(tid) };
     }
     let (len, filter) = (FILTER.len() as u16, FILTER.as_ptr());
     let program = Program { len, filter };

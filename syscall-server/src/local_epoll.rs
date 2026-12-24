@@ -115,11 +115,6 @@ pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32
     -ENOSPC
 }
 
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub fn on_close(fd: i32) {
-    on_replace(fd, null_mut())
-}
-
 // A busy replacement slot is hidden from lookup. Keep its old ring identity
 // so registrations can follow a surviving alias.
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
