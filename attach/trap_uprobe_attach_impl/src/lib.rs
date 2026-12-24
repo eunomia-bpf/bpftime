@@ -82,30 +82,20 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    return_if!(
-        addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
-        -os::EINVAL
-    );
+    let invalid = addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty);
+    return_if!(invalid, -os::EINVAL);
     if let Err(e) = signal::install() {
         return e;
     }
     // A failed permission restore can leave only a retryable removal.
     // Check before Points can share the site, even for the same probe type.
     let old = code_for(addr as usize);
-    return_if!(
-        old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
-        -os::EIO
-    );
+    let retry = old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null());
+    return_if!(retry, -os::EIO);
     let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
         if let Some(kind) = previous {
-            return (
-                if ty.max(kind) >= OVERRIDE {
-                    -os::EEXIST
-                } else {
-                    0
-                },
-                false,
-            );
+            let conflict = ty.max(kind) >= OVERRIDE;
+            return (if conflict { -os::EEXIST } else { 0 }, false);
         }
         let site = unsafe { Code::prepare(addr as usize, old) };
         let rc =
