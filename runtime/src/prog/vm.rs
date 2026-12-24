@@ -96,7 +96,7 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     const KERNEL: &[HelperEntry] = entries! {
         probe_read,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        get_numa_node_id => sys::os::node,
+        get_numa_node_id,
         get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
         probe_read_kernel => probe_read, probe_read_user => probe_read,
         ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
@@ -127,12 +127,9 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
         entry!(1001, __ebpf_call_find_ufunc_id),
         entry!(1000, __ebpf_call_ufunc_dispatcher),
     ];
-    match group {
-        1 => KERNEL,
-        2 => MAPS,
-        3 => UFUNC,
-        _ => &[],
-    }
+    // The public group numbers start at one. Zero and unknown groups are empty.
+    const GROUPS: [&[HelperEntry]; 4] = [&[], KERNEL, MAPS, UFUNC];
+    GROUPS.get(group as usize).copied().unwrap_or_default()
 }
 
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
@@ -154,18 +151,22 @@ unsafe fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
     log_named(ring, 4, fmt, unsafe { name_bytes(p.name) }, rc as u64);
     rc
 }
+
+unsafe fn register_groups(p: &mut ProgState, groups: impl Iterator<Item = u32>) {
+    for h in groups.flat_map(helper_entries) {
+        unsafe { register_helper(p, h.id, h.name, h.func as Ptr) };
+    }
+}
+
 pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
     let vm = unsafe { (*config_ptr()).vm_name.as_ptr() };
     unsafe { rs_prog_init(p, vm) };
-    for h in helper_entries(1).iter().chain(helper_entries(2)) {
-        unsafe { register_helper(p, h.id, h.name, h.func as Ptr) };
-    }
+    unsafe { register_groups(p, 1..=2) };
     vm
 }
 
 pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
     p.reset(true);
-    p.loaded = false;
     p.set_native(None);
     let vm = p.vm.cast::<Vm>();
     let entry = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
@@ -194,59 +195,61 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
     let len = some_or_return!(state.code_len(), INVALID);
     let vm = state.vm.cast::<Vm>();
-    let device = state.is_device();
+    let unsupported = -sys::ENOTSUP as i32;
+    let msg = c"Program %s JIT failed, trap rejected";
+    let reject_trap = |state: &ProgState| unsafe { program_error(state, msg, unsupported, false) };
+
     if signal {
         return_if!(state.signal_ready.load(Acquire), 0);
         return_if!(!state.loaded, INVALID);
-        let unsupported = -sys::ENOTSUP as i32;
         let vm = some_or_return!(unsafe { vm.as_ref() }, unsupported);
         // AOT also needs an audit of the relocated helper implementations.
-        let external = device || (state.aot && !vm.aot_signal_safe(signal_safe));
-        let jit = (!state.aot).then_some(Vm::NAME.to_bytes());
-        let words = unsafe { instructions(state.data, state.count) };
-        let (pc, _) = audit::validate(words, &state.helpers, true, jit, external);
-        if (pc as usize) < state.count {
-            unsafe { log_emit(4, name_bytes(state.name)) };
-            return unsupported;
-        }
-        let mut entry = state.native();
-        if pc >= 0 && jit.is_some() && entry.is_none() {
-            entry = vm.compile();
-            state.set_native(entry);
-        }
-        if pc >= 0 && entry.is_some() {
-            state.signal_ready.store(true, Release);
+        let external = state.is_device() || (state.aot && !vm.aot_signal_safe(signal_safe));
+        return_if!(external, reject_trap(state));
+    } else {
+        let p = unsafe { &mut *p };
+        p.reset(false);
+        // Device backends consume the original instructions and resolve their own helpers.
+        if p.is_device() {
+            p.set_native(None);
+            p.loaded = true;
             return 0;
         }
-        let msg = c"Program %s JIT failed, trap rejected";
-        return unsafe { program_error(state, msg, unsupported, false) };
+        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
+        return_if!(rc < 0, unsafe {
+            program_error(p, c"Program %s load failed (%d)", rc, false)
+        });
     }
 
-    let p = unsafe { &mut *p };
-    p.reset(false);
-    p.loaded = false;
-    // Device backends consume the original instructions and resolve their own helpers.
-    if !device {
-        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
-        if rc < 0 {
-            return unsafe { program_error(p, c"Program %s load failed (%d)", rc, false) };
-        }
+    // Both paths audit the same private bytecode. Only the initial load may
+    // mutate ordinary fields. Signal promotion publishes through atomics.
+    let state = unsafe { &*p };
+    let words = unsafe { instructions(state.data, state.count) };
+    let (pc, bits) = audit::inspect(words.clone(), &state.helpers, signal);
+    if pc < state.count {
+        unsafe { log_emit(4, name_bytes(state.name)) };
+        return if signal { unsupported } else { INVALID };
     }
-    let jit = (!backend.is_null()).then_some(Vm::NAME.to_bytes());
-    let words = unsafe { instructions(p.data, p.count) };
-    let (pc, bits) = audit::validate(words, &p.helpers, false, jit, device);
-    p.async_bits = bits;
-    if (pc as usize) < p.count {
-        unsafe { log_emit(4, name_bytes(p.name)) };
-        return INVALID;
+    let jit = !state.aot && (signal || !backend.is_null());
+    let safe = jit && audit::ubpf_jit_safe(words);
+    return_if!(signal && jit && !safe, reject_trap(state));
+    if !signal || state.native().is_none() {
+        let entry = unsafe { vm.as_ref() }
+            .filter(|_| safe)
+            .and_then(Vm::compile);
+        return_if!(signal && entry.is_none(), reject_trap(state));
+        state.set_native(entry);
     }
-    p.loaded = true;
-    p.set_native(match jit {
-        Some(_) if pc >= 0 => unsafe { vm.as_ref() }.and_then(Vm::compile),
-        _ => None,
-    });
+    if signal {
+        state.signal_ready.store(true, Release);
+    } else {
+        let p = unsafe { &mut *p };
+        p.async_bits = bits;
+        p.loaded = true;
+    }
     0
 }
+
 pub(crate) unsafe fn async_flags(p: &ProgState) -> u8 {
     let t = some_or_return!(unsafe { tls().as_ref() }, 0);
     return_if!(!t.sample.is_null() || !t.iter.is_null(), 0);
@@ -269,25 +272,20 @@ unsafe fn chain_flags(p: &ProgState) -> u8 {
     let mut work = [-1; 16];
     let enqueue = |code, work: &mut [i32]| {
         for map in audit::map_fds(code, false) {
-            if map < 0 || work.contains(&map) || entries(map).is_none() {
-                continue;
+            if map >= 0 && !work.contains(&map) && entries(map).is_some() {
+                *some_or_return!(work.iter_mut().find(|v| **v == -1), false) = map;
             }
-            *some_or_return!(work.iter_mut().find(|v| **v == -1), false) = map;
         }
         true
     };
     return_if!(!enqueue(code, &mut work) || work[0] == -1, device);
-    for head in 0..work.len() {
-        let map = work[head];
-        if map == -1 {
-            break;
-        }
+    // Enqueuing only fills the unused suffix, so an empty cell ends the walk.
+    let mut head = 0;
+    while let Some(&map @ 0..) = work.get(head) {
+        head += 1;
         let Some(array) = entries(map) else { continue };
-        for (i, fd) in array.iter().enumerate() {
-            let item = fd.load(Acquire);
-            if item == -1 {
-                continue;
-            }
+        let slots = array.iter().map(|s| s.load(Acquire)).enumerate();
+        for (i, item) in slots.filter(|&(_, fd)| fd != -1) {
             let fd = (-2i32).wrapping_sub(item);
             let (next, _, hit) = some_or_return!(unsafe { program(fd, i as i32) }, device);
             let flags = audit::inspect(next.clone(), &[], false).1;
@@ -317,22 +315,31 @@ pub unsafe fn rs_exec(
         return 0;
     }
     return_if!(prog.is_device(), INVALID);
+    let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
     let flags = unsafe { async_flags(prog) };
+    // Only the outermost invocation may offload or release the shared vCPU.
+    let entry = flags & 2 != 0;
+    let outer = t.enter(!entry && flags & 1 != 0);
+    let saved = t.entry.get();
     // Tail calls inherit the link borrowed by the enclosing callback.
-    let link = if link.is_null() { current_link() } else { link };
-    let rc = crate::prog::execute(
-        (ctx as u64, len, link),
-        flags,
-        || unsafe { super::tail::offload(prog, ctx, len, None, flags) },
-        |val| match prog.native() {
-            Some(f) => {
-                *val = unsafe { f(ctx, len) };
-                0
-            }
-            None => unsafe { ebpf_exec(prog.vm.cast(), ctx, len, val) },
-        },
-        |val| *out = val,
-    );
+    let link = if link.is_null() { saved.2 } else { link };
+    t.entry.set((ctx as u64, len, link));
+
+    let mut val = 0;
+    let mut rc = 0;
+    if !(outer && entry && unsafe { super::tail::offload(prog, ctx, len, None, flags) }) {
+        if let Some(f) = prog.native() {
+            val = unsafe { f(ctx, len) };
+        } else {
+            rc = unsafe { ebpf_exec(prog.vm.cast(), ctx, len, &mut val) };
+        }
+        val = t.tail.take().unwrap_or(val);
+    }
+    *out = val;
+    if outer {
+        t.leave();
+    }
+    t.entry.set(saved);
     return_if!(rc == 0 || prog.exec_error_logged.load(Relaxed) != 0, rc);
     unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) }
 }
@@ -366,7 +373,6 @@ pub(crate) fn trigger(t: &platform::Tls, name: &[u8], index: i32) -> bool {
     let hits: &core::cell::Cell<[u8]> = &t.hits;
     matches_rule(name, index, |i, nth| {
         let counter = some_or_return!(hits.as_slice_of_cells().get(i), false);
-        t.dirty.set(true);
         counter.set(counter.get().saturating_add(1));
         counter.get() >= nth
     })
@@ -417,14 +423,11 @@ pub unsafe fn load_program(p: &mut ProgState) -> i32 {
     p.ticket = fd_ticket(p.fd);
     let cfg = unsafe { &*config_ptr() };
     let groups = [
-        (1, cfg.enable_kernel_helper_group),
-        (2, cfg.enable_shm_maps_helper_group),
-        (3, cfg.enable_ufunc_helper_group),
+        cfg.enable_kernel_helper_group.then_some(1),
+        cfg.enable_shm_maps_helper_group.then_some(2),
+        cfg.enable_ufunc_helper_group.then_some(3),
     ];
-    let enabled = groups.into_iter().filter(|&(_, on)| on);
-    for h in enabled.flat_map(|(id, _)| helper_entries(id)) {
-        unsafe { register_helper(p, h.id, h.name, h.func as Ptr) };
-    }
+    unsafe { register_groups(p, groups.into_iter().flatten()) };
     #[cfg(feature = "llvm-aot")]
     if cfg.jit_enabled && !p.is_device() {
         if let Some(h) = get(p.fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {

@@ -57,15 +57,25 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let (depth, local) = unsafe { ((*t).depth, (*t).sample.is_null()) };
     return_if!(user && depth >= if local { 32 } else { 128 }, -1);
     let (base, len, link) = cpu.entry.get();
-    let n = crate::helper::algorithms::tail_context(ctx, base, len, user);
+    // Share large register contexts (including writes) only with userspace targets.
+    // Kernel targets and short aliases use a zero-padded copy. Outside the entry
+    // region the verifier must guarantee 64 readable bytes on the replacement
+    // BPF stack, since r1 carries no size (#699).
     let mut scratch = [0u8; 64];
-    let (next, len) = if n <= scratch.len() {
+    let remaining = len.saturating_sub(ctx.wrapping_sub(base) as usize);
+    let n = match (ctx, remaining) {
+        (0, _) => 0,
+        (_, 0) => scratch.len(),
+        (_, n) if user => n,
+        (_, n) => n.min(scratch.len()),
+    };
+    let (next, len) = if n > scratch.len() {
+        (ctx as Ptr, n)
+    } else {
         if n > 0 {
             unsafe { copy_nonoverlapping(ctx as Key, scratch.as_mut_ptr(), n) }
         }
         (scratch.as_mut_ptr().cast(), scratch.len())
-    } else {
-        (ctx as Ptr, n)
     };
     let mut ret = 0;
     let rc = if user {
@@ -92,7 +102,7 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
         rc
     };
     return_if!(rc < 0, -1);
-    cpu.tail.set((true, ret));
+    cpu.tail.set(Some(ret));
     0
 }
 pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, flags: u8) -> bool {
@@ -114,13 +124,14 @@ pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, fla
         i = cpu.claim(platform::LAZY_UNSET);
     }
 
+    // Hold one validated ring view throughout the reservation. The lease
+    // and empty slot give this producer the payload; keep the frame raw
+    // because other threads can still read its atomic flags.
     let slot = ring
         .slot(i as u32)
         .zip(ring.flags(i as u32))
         .filter(|(_, (_, ready, _))| ready.load(Acquire) == 0);
-    let count = if let Some((slot, (_, ready, executing))) = slot {
-        // The lease and empty slot give this producer the payload. Keep the
-        // frame raw because other threads can still read its atomic flags.
+    if let Some((slot, (_, ready, executing))) = slot {
         let s = unsafe { &raw mut (*slot).frame };
         unsafe {
             if n != 0 {
@@ -134,7 +145,6 @@ pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, fla
             (*s).tid = id as i32;
             (*s).tail_call_depth = if index.is_some() { (*t).depth as u8 } else { 0 };
             (*s).ktime_ns = clock(sys::os::MONOTONIC);
-            (*s).comm = [0; 16];
             comm((*s).comm.as_mut_ptr(), 16);
             let cookie = callback(false);
             (*s).attach_cookie = cookie.unwrap_or(0);
@@ -145,21 +155,19 @@ pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, fla
             (*s).stack_rsp = 0;
         }
         #[cfg(target_os = "linux")]
-        if flags & 8 != 0 && ring.max_stack_bytes != 0 {
-            let stack = ring_stack(ring.offset(0).cast(), i);
+        {
             let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
-            let off = sp_index * 8;
-            if n >= off + 8 {
-                let max = ring.max_stack_bytes as usize;
+            let max = ring.max_stack_bytes as usize;
+            if flags & 8 != 0 && max != 0 && n >= (sp_index + 1) * 8 {
                 // The saved SP fits in ctx. Only the kernel reads the user stack.
-                unsafe {
-                    let sp = ctx.byte_add(off).cast::<usize>().read_unaligned();
-                    (*s).stack_rsp = sp;
-                    let cache = sys::task::PROCESS.fork_ready.load(Relaxed);
-                    let len = (*t).stack.bytes(sp, (*s).fsbase as usize, max, cache);
-                    if len > 0 && sys::os::probe_copy(0, stack as usize, sp, len, false) == 0 {
-                        (*s).stack_len = len as u32;
-                    }
+                let sp = unsafe { ctx.cast::<usize>().add(sp_index).read_unaligned() };
+                unsafe { (*s).stack_rsp = sp };
+                let cache = PROCESS.fork_ready.load(Relaxed);
+                let len = unsafe { (*t).stack.bytes(sp, (*s).fsbase as usize, max, cache) };
+                let stack = ring_stack(ring.offset(0).cast(), i);
+                if len > 0 && unsafe { sys::os::probe_copy(0, stack as usize, sp, len, false) } == 0
+                {
+                    unsafe { (*s).stack_len = len as u32 };
                 }
             }
         }
@@ -170,11 +178,10 @@ pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, fla
         if p.ticket != fd_ticket(p.fd) {
             ready.store(0, Release);
         }
-        &ring.enqueued
+        ring.enqueued.fetch_add(1, Relaxed);
     } else {
-        &ring.sync_fallbacks
-    };
-    count.fetch_add(1, Relaxed);
+        ring.sync_fallbacks.fetch_add(1, Relaxed);
+    }
     unsafe { (*t).pushing = false };
     slot.is_some()
 }

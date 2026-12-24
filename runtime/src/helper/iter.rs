@@ -18,9 +18,9 @@ use bpftime_attach_common::linux::MappedRegion;
 pub(crate) const EOVERFLOW: i64 = 75;
 
 fn active_seq() -> Result<*mut Seq, i64> {
-    let p = unsafe { tls().as_ref() }.ok_or(-sys::EOPNOTSUPP)?.iter;
-    return_if!(p.is_null(), Err(-sys::EOPNOTSUPP));
-    Ok(p.cast())
+    // A null cursor and an unavailable thread slot both mean no active sweep.
+    let p = unsafe { tls().as_ref() }.map_or(core::ptr::null_mut(), |t| t.iter);
+    (!p.is_null()).then_some(p.cast()).ok_or(-sys::EOPNOTSUPP)
 }
 
 // The sweep owns the cursor. Only advance it after a complete transfer.
@@ -50,10 +50,8 @@ pub(crate) extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64
 
 pub(crate) extern "C" fn seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: u64) -> i64 {
     append(seq, |out, remaining| {
-        return_if!(
-            size == 0 || !valid_buffer(fmt, size) || !valid_args(len),
-            -EINVAL
-        );
+        return_if!(size == 0 || !valid_buffer(fmt, size), -EINVAL);
+        return_if!(!valid_args(len), -EINVAL);
         // Snapshot format and arguments before parsing, even for a mutable source.
         let mut args = [0u64; 12];
         let words = args.as_mut_ptr() as usize;
@@ -61,13 +59,13 @@ pub(crate) extern "C" fn seq_printf(seq: u64, fmt: u64, size: u64, data: u64, le
         return_if!(len != 0 && read(words, data, len) != 0, -EFAULT);
 
         let mut short = [0u8; 1024];
-        let large = size as usize > short.len();
-        let region = status!(large
-            .then(|| MappedRegion::writable(size as usize))
-            .transpose());
-        let text = region
-            .as_ref()
-            .map_or(short.as_mut_ptr(), MappedRegion::as_ptr);
+        let region;
+        let text = if size as usize > short.len() {
+            region = status!(MappedRegion::writable(size as usize));
+            region.as_ptr()
+        } else {
+            short.as_mut_ptr()
+        };
         return_if!(read(text as usize, fmt, size) != 0, -EFAULT);
         return_if!(unsafe { *text.add(size as usize - 1) } != 0, -EINVAL);
         let cap = remaining as u64 + 1;
@@ -84,18 +82,12 @@ pub(crate) unsafe extern "C" fn copy_from_user_task(
     flags: u64,
 ) -> i64 {
     let s = status!(active_seq());
-    let (seq_task, seq_tid) = unsafe { ((*s).task, (*s).tid) };
-    return_if!(
-        flags != 0 || task == 0 || task != seq_task as usize,
-        -EINVAL
-    );
+    let (owner, tid) = unsafe { ((*s).task, (*s).tid) };
+    return_if!(flags != 0 || task == 0 || task != owner as usize, -EINVAL);
     return_if!(!valid_buffer(dst as u64, n as u64), -EINVAL);
-    let tid = unsafe { (*seq_task).pid } as i32;
-    return_if!(tid <= 0 || tid != seq_tid, -EINVAL);
+    return_if!(tid <= 0 || unsafe { (*owner).pid } != tid as u32, -EINVAL);
     let n = n as usize;
-    return_if!(
-        n == 0 || unsafe { probe_copy(tid, dst, src, n, false) } == 0,
-        0
-    );
+    return_if!(n == 0, 0);
+    return_if!(unsafe { probe_copy(tid, dst, src, n, false) } == 0, 0);
     unsafe { clear_fault(dst, n, true) }
 }

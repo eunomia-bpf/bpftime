@@ -14,17 +14,11 @@ use core::{
 const LEASE_EXHAUSTED: i32 = -3; // Set while a lease is being taken.
 const OUTSIDE_EXEC: i32 = -2;
 pub(crate) const LAZY_UNSET: i32 = -1;
-const MAX_CPU_COUNT: i64 = 1024; // BPFTIME_MAX_CPU_COUNT, kept in lockstep.
+const MAX_CPU_COUNT: isize = 1024; // BPFTIME_MAX_CPU_COUNT, kept in lockstep.
 pub(crate) const TC_HITS: usize = 16; // async_tail_call_ring::MAX_RULES.
-#[cfg(target_os = "linux")]
-const SC_NPROCESSORS_CONF: i32 = 83; // glibc.
-#[cfg(target_os = "macos")]
-const SC_NPROCESSORS_CONF: i32 = 57; // Darwin.
-extern "C" {
-    #[cfg(target_os = "macos")]
-    fn pthread_cpu_number_np(cpu: *mut usize) -> i32;
-    fn sysconf(name: i32) -> isize;
-}
+
+// _SC_NPROCESSORS_CONF on glibc and Darwin.
+const SC_NPROCESSORS_CONF: i32 = if cfg!(target_os = "linux") { 83 } else { 57 };
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
 pub struct Tls {
     pub(crate) cpu: Cell<i32>,
@@ -34,35 +28,28 @@ pub struct Tls {
     pub(crate) slot: Cell<i32>,
     hint: Cell<u32>,
     pub(crate) hits: Cell<[u8; TC_HITS]>,
-    pub(crate) dirty: Cell<bool>,
     pub(crate) entry: Cell<(u64, usize, *const c_void)>,
-    pub(crate) tail: Cell<(bool, u64)>,
+    pub(crate) tail: Cell<Option<u64>>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 pub use super::task::execution as tls;
 pub fn bpftime_possible_cpus() -> i32 {
-    if let n @ 1.. = POSSIBLE_CPUS.load(Ordering::Relaxed) {
-        return n;
-    }
-    let n = unsafe { sysconf(SC_NPROCESSORS_CONF) }.clamp(1, MAX_CPU_COUNT as isize) as i32;
+    let cached = POSSIBLE_CPUS.load(Ordering::Relaxed);
+    return_if!(cached > 0, cached);
+    let n = super::os::sysconf(SC_NPROCESSORS_CONF).clamp(1, MAX_CPU_COUNT) as i32;
     POSSIBLE_CPUS.store(n, Ordering::Relaxed);
     n
 }
 #[inline]
 pub(crate) fn current_cpu(t: &Tls) -> i32 {
-    if let c @ 0.. = t.real.get() {
-        return c;
-    }
+    let cached = t.real.get();
+    return_if!(cached >= 0, cached);
     #[cfg(target_os = "linux")]
-    let cpu = {
-        let mut id = 0;
-        return_if!(!super::os::cpu(Some(&mut id), None), -1);
-        id as i32
-    };
+    let cpu = super::os::cpu().0;
     #[cfg(target_os = "macos")] // XNU has no sched_getcpu(); this is the SDK query.
     let cpu = {
         let mut n = 0usize;
-        return_if!(unsafe { pthread_cpu_number_np(&mut n) } != 0, -1);
+        return_if!(super::os::pthread_cpu_number_np(&mut n) != 0, -1);
         n as i32
     };
     if t.cpu.get() != OUTSIDE_EXEC && cpu >= 0 {
@@ -80,9 +67,7 @@ pub fn my_sched_getcpu() -> i32 {
     }
     let cpu = current_cpu(t);
     if vcpu_slot_count() == 0 {
-        if cpu >= 0 {
-            t.cpu.set(cpu);
-        }
+        t.cpu.set(cpu.max(LAZY_UNSET));
         return cpu;
     }
     return_if!(
@@ -125,24 +110,20 @@ impl Tls {
         return_if!(self.cpu.get() != OUTSIDE_EXEC, false);
         self.cpu.set(LAZY_UNSET);
         self.prefer_async.set(prefer);
-        self.slot.set(-1);
-        if self.dirty.replace(false) {
-            self.hits.set([0; TC_HITS]);
-        }
+        // All sixteen rule counters belong to this outer execution.
+        self.hits.set([0; TC_HITS]);
         true
     }
-}
-impl Tls {
+
     pub fn leave(&self) {
-        if let i @ 0.. = self.slot.get() {
+        if let i @ 0.. = self.slot.replace(-1) {
             unsafe { ring_unlock(i) }
-            self.slot.set(-1);
         }
         if self.leased.get() {
             unsafe { release_vcpu(self.cpu.get()) }
             self.leased.set(false);
         }
-        self.prefer_async.set(false);
+        // enter overwrites the preference before a fresh claim.
         self.init();
     }
 }

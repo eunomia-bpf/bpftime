@@ -23,14 +23,10 @@ export!(unsafe fn bpftime_link_create(fd: i32, args: *mut c_void) -> i32 => {
     return_if!(args.is_null(), INVALID);
     let [prog, target, ty] = unsafe { args.cast::<[u32; 3]>().read_unaligned() };
     // Non-perf targets can be ifindices. Only BPF_PERF_EVENT has a cookie.
-    return_if!(!is_program(prog as i32), -sys::EBADF);
-    let cookie = if ty == 41 {
-        return_if!(!is_perf_event(target as i32), -sys::EBADF);
-        Some(unsafe { args.cast::<u64>().add(2).read_unaligned() })
-    } else {
-        None
-    };
-    Handler::link(fd, prog as i32, target as i32, 0, cookie)
+    let (prog, target) = (prog as i32, target as i32);
+    return_if!(!is_program(prog) || (ty == 41 && !is_perf_event(target)), -sys::EBADF);
+    let cookie = (ty == 41).then(|| unsafe { args.cast::<u64>().add(2).read_unaligned() });
+    Handler::link(fd, prog, target, 0, cookie)
 });
 export!(fn bpftime_attach_perf_to_bpf(perf: i32, prog: i32) -> i32 => attach_link(-1, perf, prog, None, 0));
 export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u64,
@@ -52,14 +48,10 @@ export!(unsafe fn bpftime_rs_prog_init(p: Program, backend: Name) => {
     if let Some(p) = unsafe { p.as_mut() } { unsafe { rs_prog_init(p, backend) } }
 });
 export!(unsafe fn bpftime_rs_load(p: Program, signal: bool, backend: Name) -> i32 => unsafe { rs_load(p, signal, backend) });
-export!(unsafe fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i32 => {
-    let p = some_or_return!(unsafe { p.as_mut() }, INVALID);
-    unsafe { rs_prog_unload(p, destroy) }
-});
-export!(unsafe fn bpftime_load_program(p: Program) -> i32 => {
-    let p = some_or_return!(unsafe { p.as_mut() }, INVALID);
-    unsafe { load_program(p) }
-});
+export!(unsafe fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i32 =>
+    unsafe { p.as_mut().map_or(INVALID, |p| rs_prog_unload(p, destroy)) });
+export!(unsafe fn bpftime_load_program(p: Program) -> i32 =>
+    unsafe { p.as_mut().map_or(INVALID, |p| load_program(p)) });
 export!(unsafe fn bpftime_rs_exec(p: *const ProgState, ctx: Ptr, len: usize, out: *mut u64, signal: bool, link: *const c_void) -> i32 => {
     let p = some_or_return!(unsafe { p.as_ref() }, INVALID);
     let out = some_or_return!(unsafe { out.as_mut() }, if signal { -ENOTSUP as i32 } else { INVALID });
