@@ -367,7 +367,7 @@ fn exit_during_update() {
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
-            std::thread::spawn(|| fini()).join().unwrap();
+            std::thread::spawn(fini).join().unwrap();
             assert!(!registered());
             let ctx = CTX.load(Acquire);
             assert_eq!(unsafe { arm(ctx) }, INVALID);
