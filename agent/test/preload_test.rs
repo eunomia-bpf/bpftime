@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 //! Linux integration tests run serially because the runtime owns one global session.
 use std::env;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::process::{self, Command};
 
 #[cfg(feature = "uprobes")]
@@ -13,6 +13,8 @@ mod dlopen;
 const PRELOAD: &str = env!("PRELOAD");
 const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
+const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
+const SHM: &str = "BPFTIME_GLOBAL_SHM_NAME";
 type Ptr = *mut c_void;
 
 use bpftime_runtime::*;
@@ -30,29 +32,27 @@ fn with_symbol(path: &str, name: &CStr, run: impl FnOnce(Ptr)) {
         }
     }
     let path = CString::new(path).unwrap();
-    unsafe {
-        let handle = dlopen(path.as_ptr(), 2); // RTLD_NOW
-        assert!(!handle.is_null(), "{path:?}");
-        let handle = Library(handle);
-        let symbol = dlsym(handle.0, name.as_ptr());
-        assert!(!symbol.is_null(), "{name:?}");
-        run(symbol);
-    }
+    let handle = unsafe { dlopen(path.as_ptr(), 2) }; // RTLD_NOW
+    assert!(!handle.is_null(), "{path:?}");
+    let handle = Library(handle);
+    let symbol = unsafe { dlsym(handle.0, name.as_ptr()) };
+    assert!(!symbol.is_null(), "{name:?}");
+    run(symbol);
 }
 
 struct Session;
 
 impl Session {
-    fn new() -> Self {
-        env::set_var(
-            "BPFTIME_GLOBAL_SHM_NAME",
-            format!("bpftime-preload-{}", process::id()),
-        );
-        unsafe {
-            bpftime_initialize_global_shm(0);
-            assert!(bpftime_global_shm_is_initialized());
-        }
+    fn named(label: &str) -> Self {
+        env::set_var(SHM, format!("bpftime-{label}-{}", process::id()));
         Self
+    }
+
+    fn new() -> Self {
+        let session = Self::named("preload");
+        unsafe { bpftime_initialize_global_shm(0) };
+        assert!(bpftime_global_shm_is_initialized());
+        session
     }
 }
 
@@ -65,31 +65,30 @@ impl Drop for Session {
     }
 }
 
-fn preloaded(exe: &str) -> Command {
+fn preloaded(exe: &str, library: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.env("LD_PRELOAD", PRELOAD)
+    cmd.env("LD_PRELOAD", library)
         .env_remove(DENY)
         .env_remove(ALLOW)
         .env_remove("BPFTIME_USED")
-        .env_remove("BPFTIME_ENABLE_AGENT_IPC");
+        .env_remove(IPC);
     cmd
 }
 
 #[test]
 fn process_filter_shell() {
     fn drain() -> usize {
-        let mut logs = [LogRecord::EMPTY; 64];
-        drain_logs(&mut logs)
+        drain_logs(&mut [LogRecord::EMPTY; 64])
     }
     let _session = Session::new();
     drain();
+    let log = env::temp_dir().join(format!("bpftime-filter-{}.log", process::id()));
     for filter in [
         None,
         Some((DENY, "sh")),
         Some((ALLOW, "definitely-not-a-shell")),
     ] {
-        let log = env::temp_dir().join(format!("bpftime-filter-{}.log", process::id()));
-        let mut shell = preloaded("/bin/sh");
+        let mut shell = preloaded("/bin/sh", PRELOAD);
         if let Some((key, val)) = filter {
             shell.env(key, val);
         }
@@ -113,15 +112,12 @@ fn process_filter_keeps_syscall_hook() {
     let exe = env::current_exe().unwrap();
     env::set_var(DENY, exe.file_name().unwrap());
     env::remove_var(ALLOW);
-    with_symbol(
-        PRELOAD,
-        c"_bpftime__setup_syscall_trace_callback",
-        |symbol| {
-            let setup: unsafe extern "C" fn(&mut Ptr) = unsafe { std::mem::transmute(symbol) };
-            let mut hook = original as Ptr;
-            unsafe { setup(&mut hook) };
-            assert_eq!(hook, original as Ptr);
-        },
-    );
+    let callback = c"_bpftime__setup_syscall_trace_callback";
+    with_symbol(PRELOAD, callback, |symbol| {
+        let setup: unsafe extern "C" fn(&mut Ptr) = unsafe { std::mem::transmute(symbol) };
+        let mut hook = original as Ptr;
+        unsafe { setup(&mut hook) };
+        assert_eq!(hook, original as Ptr);
+    });
     env::remove_var(DENY);
 }

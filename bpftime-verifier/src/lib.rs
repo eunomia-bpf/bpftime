@@ -200,9 +200,12 @@ unsafe extern "C" fn bpftime_verify_program(
     map: unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool,
     report: unsafe extern "C" fn(*const u8, usize),
 ) -> bool {
+    use Argument::{Anything, ReadableOrNull, Unused};
+
     if code.is_null() || section.is_null() {
         return false;
     }
+
     let mut helpers = BTreeMap::new();
     for group in 1..=3 {
         for i in 0.. {
@@ -211,24 +214,19 @@ unsafe extern "C" fn bpftime_verify_program(
             if name.is_null() {
                 break;
             }
-            helpers.insert(
-                id,
-                (group == 3).then(|| {
-                    use Argument::{Anything, ReadableOrNull, Unused};
-                    let args = match id {
-                        1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
-                        _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
-                    };
-                    Prototype {
-                        name: unsafe { CStr::from_ptr(name) }.to_owned(),
-                        result: Return::Integer,
-                        args,
-                    }
-                }),
-            );
+            let prototype = (group == 3).then(|| Prototype {
+                name: unsafe { CStr::from_ptr(name) }.to_owned(),
+                result: Return::Integer,
+                args: match id {
+                    1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
+                    _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
+                },
+            });
+            helpers.insert(id, prototype);
         }
     }
     HELPERS.replace(helpers);
+
     let mut maps = BTreeMap::new();
     for i in 0..n {
         let insn = unsafe { code.add(i).read_unaligned() };
@@ -242,11 +240,10 @@ unsafe extern "C" fn bpftime_verify_program(
         }
     }
     set_maps(maps.into_values().collect());
-    if let Err(err) = unsafe { verify_raw(code, n, CStr::from_ptr(section)) } {
-        unsafe { report(err.as_ptr(), err.len()) };
-        return false;
-    }
-    true
+
+    unsafe { verify_raw(code, n, CStr::from_ptr(section)) }
+        .inspect_err(|err| unsafe { report(err.as_ptr(), err.len()) })
+        .is_ok()
 }
 
 /// Prepare descriptors before publishing handlers. Commit with `set_maps`
