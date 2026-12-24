@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use super::{return_if, Write};
+use std::fmt::Write;
 
 const BASE: &str = "%rd_ptx_instr_base";
 const ADDR: &str = "%rd_ptx_instr_addr";
@@ -10,12 +10,14 @@ fn registers(line: &str, regs: &mut Vec<(String, u32)>) {
         return;
     };
     let mut fields = decl.split_whitespace();
-    return_if!(fields.next() != Some(".reg"));
-    let width = match fields.next() {
-        Some(".b8" | ".s8" | ".u8") => 8,
-        Some(".b16" | ".s16" | ".u16" | ".f16") => 16,
-        Some(".b32" | ".s32" | ".u32" | ".f32") => 32,
-        Some(".b64" | ".s64" | ".u64" | ".f64" | ".f64x2") => 64,
+    let (Some(".reg"), Some(ty)) = (fields.next(), fields.next()) else {
+        return;
+    };
+    let width = match ty {
+        ".b8" | ".s8" | ".u8" => 8,
+        ".b16" | ".s16" | ".u16" | ".f16" => 16,
+        ".b32" | ".s32" | ".u32" | ".f32" => 32,
+        ".b64" | ".s64" | ".u64" | ".f64" | ".f64x2" => 64,
         _ => return,
     };
     let names = fields.flat_map(|s| s.split(','));
@@ -46,14 +48,10 @@ fn instrument(lines: &str, out: &mut String) {
     }
     let mut pop = String::new();
     if !regs.is_empty() {
-        let _ = writeln!(
-            out,
-            "\t.local .align 8 .b8 {AREA}[{}];\n\t.reg .b64 {BASE};\n\t.reg .b64 {ADDR};",
-            regs.len() * 8
-        );
-        let base = format!("\tmov.u64 {BASE}, {AREA};\n");
-        out.push_str(&base);
-        pop.push_str(&base);
+        let _ = writeln!(out, "\t.local .align 8 .b8 {AREA}[{}];", regs.len() * 8);
+        let _ = writeln!(out, "\t.reg .b64 {BASE};\n\t.reg .b64 {ADDR};");
+        let _ = writeln!(pop, "\tmov.u64 {BASE}, {AREA};");
+        out.push_str(&pop);
         let address = |i: usize| format!("\tadd.u64 {ADDR}, {BASE}, {};\n", i * 8);
         for (i, (name, width)) in regs.iter().enumerate() {
             out.push_str(&address(i));
