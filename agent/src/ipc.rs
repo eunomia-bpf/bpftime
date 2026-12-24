@@ -21,12 +21,11 @@ unsafe extern "C" {
     fn pthread_create(t: &mut usize, attr: Ptr, start: Worker, arg: Ptr) -> i32;
     fn pthread_detach(t: usize) -> i32;
     fn pthread_atfork(before: Ptr, parent: Ptr, child: extern "C" fn()) -> i32;
-    safe fn usleep(us: u32) -> i32;
     safe fn geteuid() -> u32;
 }
 
 fn socket(server: bool) -> Option<OwnedFd> {
-    let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
+    let flags = 1 | O_CLOEXEC | 0x800; // SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
     let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
@@ -136,14 +135,10 @@ extern "C" fn worker(_: Ptr) -> Ptr {
 }
 
 pub(super) extern "C" fn stop_agent_ipc() {
-    // Only the thread taking back the listener can close it. A fork child
-    // must never shut down the shared socket in its parent.
+    // Only the thread taking back the listener can close it.
+    // Nonblocking accept lets the worker observe STOPPED on its next poll.
+    // A fork child closes only its own copy of the listener.
     let fd = LISTENER.swap(STOPPED, AcqRel);
-    return_if!(fd < 0 || cookie(fd) != Some(COOKIE.load(Acquire)));
-    if !child(getpid()) {
-        // Wake a blocked accept. Closing alone leaves the syscall's reference live.
-        unsafe { linux!(48, 210, fd, 2, 0, 0, 0, 0) };
-    }
     drop(unsafe { OwnedFd::from_raw(fd) });
 }
 

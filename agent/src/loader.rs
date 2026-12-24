@@ -5,7 +5,7 @@ use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callback
 
 unsafe extern "C" {
     pub(super) safe fn pthread_self() -> usize;
-    safe fn sched_yield() -> i32;
+    pub(super) safe fn usleep(us: u32) -> i32;
     pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
@@ -97,7 +97,7 @@ pub(super) extern "C" fn fini() {
         let start = now();
         let other = || matches!(UPDATER.load(SeqCst), tid if tid != 0 && tid != pthread_self());
         while other() && start != 0 && now().wrapping_sub(start) < 1_000_000_000 {
-            sched_yield();
+            usleep(1000);
         }
     }
     let active = ACTIVE.swap(0, AcqRel);
