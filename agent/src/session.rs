@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use bpftime_runtime::return_if;
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use super::*;
 
 pub const IDLE: u8 = 0;
 const STARTING: u8 = 1;
@@ -15,6 +14,9 @@ static STATE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicI32 = AtomicI32::new(0);
 static UPDATER: AtomicUsize = AtomicUsize::new(0);
 
+fn transition(from: u8, to: u8) -> Result<u8, u8> {
+    STATE.compare_exchange(from, to, SeqCst, SeqCst)
+}
 pub fn state() -> u8 {
     STATE.load(SeqCst)
 }
@@ -26,25 +28,25 @@ pub fn child(pid: i32) -> bool {
 
 // Only the winning loader may publish a context. Exit takes precedence.
 pub fn start(pid: i32, init: impl FnOnce() -> bool) -> Result<bool, u8> {
-    STATE.compare_exchange(IDLE, STARTING, SeqCst, SeqCst)?;
+    transition(IDLE, STARTING)?;
     OWNER.store(pid, SeqCst);
     let ok = init();
     if !ok {
         OWNER.store(0, SeqCst);
     }
     let next = if ok { READY } else { IDLE };
-    let _ = STATE.compare_exchange(STARTING, next, SeqCst, SeqCst);
+    let _ = transition(STARTING, next);
     Ok(ok)
 }
 
 pub fn update(tid: usize, apply: impl FnOnce() -> i32) -> i32 {
-    if let Err(state) = STATE.compare_exchange(READY, UPDATING, SeqCst, SeqCst) {
+    if let Err(state) = transition(READY, UPDATING) {
         return if state == UPDATING { BUSY } else { INVALID };
     }
     UPDATER.store(tid, SeqCst);
     let rc = apply();
     UPDATER.store(0, SeqCst);
-    let _ = STATE.compare_exchange(UPDATING, READY, SeqCst, SeqCst);
+    let _ = transition(UPDATING, READY);
     rc
 }
 
@@ -55,17 +57,14 @@ pub fn exit(tid: usize, mut wait: impl FnMut() -> bool) -> bool {
         return_if!(current == EXITING, false);
         if current == UPDATING && UPDATER.load(SeqCst) != tid {
             return_if!(!wait(), false);
-        } else if STATE
-            .compare_exchange(current, EXITING, SeqCst, SeqCst)
-            .is_ok()
-        {
-            return true;
+            continue;
         }
+        return_if!(transition(current, EXITING).is_ok(), true);
     }
 }
 
 // The first force_reinit wins. Apply overrides only after admission.
-pub fn options(args: &[u8], apply: bool, mut set: impl FnMut(&core::ffi::CStr, &[u8])) -> bool {
+pub fn options(args: &[u8], apply: bool) -> bool {
     return_if!(apply && !cfg!(feature = "cuda"), false);
     for arg in args.split(|b| matches!(b, b';' | b' ' | b'\t')) {
         if !apply {
@@ -73,9 +72,9 @@ pub fn options(args: &[u8], apply: bool, mut set: impl FnMut(&core::ffi::CStr, &
                 return matches!(v, b"1" | b"true" | b"yes");
             }
         } else if let Some(v) = arg.strip_prefix(b"cuda_late_ptx_dir=") {
-            set(c"BPFTIME_CUDA_LATE_PTX_DIR", v);
+            set_override(c"BPFTIME_CUDA_LATE_PTX_DIR", v);
         } else if let Some(v) = arg.strip_prefix(b"cuda_disable_cuobjdump=") {
-            set(c"BPFTIME_CUDA_DISABLE_CUOBJDUMP", v);
+            set_override(c"BPFTIME_CUDA_DISABLE_CUOBJDUMP", v);
         }
     }
     false
