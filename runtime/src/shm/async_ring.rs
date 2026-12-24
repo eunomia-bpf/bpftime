@@ -40,10 +40,8 @@ pub fn bpftime_async_ring() -> *mut AsyncRing {
     ring().map_or(null_mut(), |r| r.offset(0).cast())
 }
 pub fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
-    ring().map_or(null_mut(), |r| {
-        return_if!(p != r.offset(0).cast(), null_mut());
-        r.slot(i as u32).unwrap_or_default()
-    })
+    let r = ring().filter(|r| r.offset(0).cast() == p);
+    r.and_then(|r| r.slot(i as u32)).unwrap_or_default()
 }
 pub fn ring_stack(p: *mut AsyncRing, i: i32) -> *mut u8 {
     ring().map_or(null_mut(), |r| {

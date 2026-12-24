@@ -116,10 +116,9 @@ pub fn deallocate(p: *mut u8) {
     let off = p.addr().wrapping_sub(h.offset(0).addr());
     return_if!(off < h.first + 16 || off >= h.size);
     let Some(owner) = h.word(off - 8) else { return };
-    let Some(word) = h.word(owner.load(Relaxed) as usize) else {
-        return;
-    };
-    word.store(word.load(Acquire) & !1, Release);
+    if let Some(word) = h.word(owner.load(Relaxed) as usize) {
+        word.store(word.load(Acquire) & !1, Release);
+    }
 }
 // Publish the relative offset only after both perf metadata words are initialized.
 pub fn perf_mapping(page: usize, bytes: usize) -> Result<usize, i64> {

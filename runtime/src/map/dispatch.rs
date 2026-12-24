@@ -44,7 +44,11 @@ const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
-    matches!(t,DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
+    matches!(t, DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP)
+        || matches!(
+            t,
+            PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP
+        )
 }
 pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
     let (t, key, size, n) = (a.ty, a.key_size, a.value_size, a.max_ents);
