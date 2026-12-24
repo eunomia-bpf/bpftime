@@ -96,9 +96,8 @@ impl Mapped {
     }
     pub(crate) fn slot(&self, fd: i32) -> *mut Handler {
         let start = size_of::<Header>() + core::mem::size_of_val(self.table);
-        self.offset(start)
-            .cast::<Handler>()
-            .wrapping_add(fd as usize)
+        let slots = self.offset(start).cast::<Handler>();
+        slots.wrapping_add(fd as usize)
     }
     fn async_ring(&self) -> Option<View<'static, AsyncRing>> {
         let off = self.ring.load(Relaxed);

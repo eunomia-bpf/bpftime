@@ -134,12 +134,12 @@ fixture! { in_shm, per_cpu_helper_and_delete_bounds, || unsafe {
     let values: Vec<_> = (0..n as u64).map(|i| 0x1000 + i).collect();
     let populate = || assert_eq!(put(FD, &0, &values[..], ANY, true), 0);
     let get = |k: &u32, i| map_lookup_percpu_elem(FD as u64, ptr(k) as u64, i, 0, 0);
-    for ty in [PERCPU_ARRAY, PERCPU_HASH, LRU_PERCPU_HASH, ARRAY] {
+    for ty in [PERCPU_ARRAY, PERCPU_HASH, LRU_PERCPU_HASH, ARRAY, HASH, LRU_HASH] {
         with_maps(&[(FD, attr(ty, 4, 8, 2))], || {
             populate();
             for (i, &v) in values.iter().enumerate() {
                 let p = get(&0, i as u64);
-                assert_eq!(p != 0, ty != ARRAY);
+                assert_eq!(p != 0, matches!(ty, PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH));
                 if p != 0 { assert_eq!(read::<u64>(p as _), v) }
             }
             assert_eq!((get(&0, n as u64), get(&3, 0)), (0, 0));

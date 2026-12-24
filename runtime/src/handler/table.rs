@@ -175,11 +175,8 @@ pub fn leave_shm(pid: i32, server: bool) {
 }
 pub unsafe fn open_shm() -> Result<Name, i32> {
     unsafe { initialize_global_shm(1, false) }?;
-    Ok(mapped()
-        .ok_or(INVALID)?
-        .config()
-        .logger_output_path
-        .as_ptr())
+    let config = mapped().ok_or(INVALID)?.config();
+    Ok(config.logger_output_path.as_ptr())
 }
 pub fn with_shm_lock(apply: impl FnOnce() -> i32) -> i32 {
     #[cfg(target_os = "linux")]
@@ -202,6 +199,7 @@ pub fn live_fds() -> impl Iterator<Item = i32> {
         fd = bpftime_next_live(fd + 1);
         (fd >= 0).then_some(fd)
     })
+    .fuse()
 }
 #[inline]
 pub(crate) fn fd_ticket(fd: i32) -> u64 {
@@ -420,6 +418,7 @@ pub unsafe fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: Dup) -> i32 {
     let ring = (map_type(to) == RINGBUF).then(|| bpftime_map_storage(to));
     let view = some_or_return!(mapped(), -ENOSPC as i32);
     hm::replace(view.table, to, |live| {
+        return_if!(fd < 0, -sys::EBADF);
         let mut alias = Handler::new(1, &[]);
         alias.id = fd;
         status!(storage::create(view, &mut alias, to));
@@ -570,14 +569,15 @@ pub fn drain_logs(out: &mut [LogRecord]) -> usize {
 pub(crate) unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(null_mut()), false);
-    session::INITIALIZED.store(false, Release);
-    unsafe {
-        if let Some(d) = storage::device().filter(|_| mapped().is_some()) {
-            (d.before_unmap)(base());
+    if session::INITIALIZED.swap(false, AcqRel) {
+        unsafe {
+            if let Some(d) = storage::device().filter(|_| mapped().is_some()) {
+                (d.before_unmap)(base());
+            }
+            segment::close_session();
         }
-        segment::close_session();
-        MODE.store(0, Release);
     }
+    MODE.store(0, Release);
     true
 }
 type Reserve = fn(i32) -> i32;
