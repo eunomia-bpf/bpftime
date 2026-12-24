@@ -70,7 +70,9 @@ thread_local! {
 
 /// A missing prototype selects the engine's Linux definition for that id.
 pub fn set_helpers(helpers: impl IntoIterator<Item = (i32, Option<Prototype>)>) {
-    HELPERS.replace(helpers.into_iter().collect());
+    let mut table = BTreeMap::new();
+    table.extend(helpers);
+    HELPERS.replace(table);
 }
 
 pub fn set_maps(maps: Vec<MapDescriptor>) {
@@ -118,23 +120,6 @@ unsafe extern "C" fn bpftime_verifier_error(out: *mut String, data: *const u8, l
     false
 }
 
-// Matches ebpf_verifier_options_t in config.hpp.
-#[repr(C)]
-#[derive(Default)]
-struct Options {
-    check_termination: bool,
-    assume_assertions: bool,
-    print_invariants: bool,
-    print_failures: bool,
-    no_simplify: bool,
-    mock_map_fds: bool,
-    strict: bool,
-    print_line_info: bool,
-    allow_division_by_zero: bool,
-    setup_constraints: bool,
-    dump_btf_types_json: bool,
-}
-
 extern "C" {
     fn bpftime_prevail(
         code: *const u64,
@@ -142,7 +127,7 @@ extern "C" {
         section: *const c_char,
         maps: *const MapDescriptor,
         count: usize,
-        options: *const Options,
+        options: *const c_void,
         error: *mut c_void,
     ) -> bool;
 }
@@ -163,25 +148,13 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
         let name = section.to_string_lossy();
         return Err(format!("Unsupported section by bpftime: {name}"));
     }
-    let options = Options {
-        check_termination: true,
-        print_invariants: true,
-        print_failures: true,
-        no_simplify: true,
-        print_line_info: true,
-        ..Options::default()
-    };
     let mut error = String::new();
-    let ok = MAPS.with_borrow(|maps| unsafe {
-        bpftime_prevail(
-            code,
-            n,
-            section.as_ptr(),
-            maps.as_ptr(),
-            maps.len(),
-            &options,
-            ptr::from_mut(&mut error).cast(),
-        )
+    let out = ptr::from_mut(&mut error).cast();
+    let section = section.as_ptr();
+    let ok = MAPS.with_borrow(|maps| {
+        let (data, count) = (maps.as_ptr(), maps.len());
+        // Null selects the native bpftime policy.
+        unsafe { bpftime_prevail(code, n, section, data, count, ptr::null(), out) }
     });
     ok.then_some(()).ok_or(error)
 }
@@ -203,14 +176,11 @@ unsafe extern "C" fn bpftime_verify_program(
         return false;
     }
 
-    let mut helpers = BTreeMap::new();
-    for group in 1..=3 {
-        for i in 0.. {
+    set_helpers((1..=3).flat_map(|group| {
+        (0..).map_while(move |i| {
             let mut id = 0;
             let name = unsafe { helper(group, i, &mut id) };
-            if name.is_null() {
-                break;
-            }
+            (!name.is_null()).then_some(())?;
             let prototype = (group == 3).then(|| Prototype {
                 name: unsafe { CStr::from_ptr(name) }.to_owned(),
                 result: Return::Integer,
@@ -219,10 +189,9 @@ unsafe extern "C" fn bpftime_verify_program(
                     _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
                 },
             });
-            helpers.insert(id, prototype);
-        }
-    }
-    HELPERS.replace(helpers);
+            Some((id, prototype))
+        })
+    }));
 
     let mut maps = BTreeMap::new();
     for i in 0..n {

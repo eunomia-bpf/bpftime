@@ -3,11 +3,19 @@
 use super::*;
 // Supply the callback suppression flag normally provided by the preload library.
 use bpftime_attach_base as _;
-use fixture::ipc::*;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering::Acquire;
-use std::{fs, io::ErrorKind, ops::Deref};
+use std::time::Duration;
+
+const HELPER: &str = env!("HELPER");
+const TARGET: &str = env!("TARGET_LIB");
 
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
@@ -87,6 +95,77 @@ impl Counter {
     }
 }
 
+fn reader(stream: UnixStream, seconds: u64) -> BufReader<UnixStream> {
+    let timeout = Duration::from_secs(seconds);
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    BufReader::new(stream)
+}
+
+fn reply(socket: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    socket.read_line(&mut line).unwrap();
+    line
+}
+
+struct Helper(process::Child, BufReader<UnixStream>);
+
+impl Helper {
+    fn launch(ipc: Option<&str>) -> Self {
+        let mut cmd = preloaded(HELPER, PRELOAD);
+        cmd.envs(ipc.map(|enabled| (IPC, enabled)));
+        Self::start(cmd, TARGET)
+    }
+
+    fn start(mut cmd: Command, path: impl AsRef<OsStr>) -> Self {
+        // Keep the child's input open across the original parent's exit.
+        let (local, remote) = UnixStream::pair().unwrap();
+        let remote = OwnedFd::from(remote);
+        cmd.stdin(remote.try_clone().unwrap()).stdout(remote);
+        let process = cmd.arg(path).spawn().unwrap();
+        let mut child = Self(process, reader(local, 10));
+        assert_eq!(reply(&mut child.1), "ready\n");
+        child
+    }
+
+    fn command(&mut self, byte: u8) -> String {
+        self.1.get_mut().write_all(&[byte]).unwrap();
+        reply(&mut self.1)
+    }
+
+    fn step(&mut self, command: u8) {
+        assert_eq!(self.command(command), "done\n");
+    }
+
+    fn wait(&mut self) {
+        let status = self.0.wait().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    fn finish(mut self) {
+        assert!(self.command(b'q').is_empty());
+        self.wait();
+    }
+
+    fn connect(&self) -> io::Result<UnixStream> {
+        let name = format!("bpftime-agent-{}", self.0.id());
+        UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
+    }
+
+    fn request(&self, command: &[u8]) {
+        let mut stream = self.connect().unwrap();
+        stream.write_all(command).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(reply(&mut reader(stream, 2)), "ok\n");
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn refresh_after_missing_segment() {
     drop(session());
@@ -114,7 +193,7 @@ fn truncated_segment_has_no_listener() {
     drop(shm);
     let child = Helper::launch(Some("1"));
     let error = child.connect().unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     child.finish();
 }
 
@@ -257,7 +336,7 @@ fn bare_name_uses_caller_runpath_twice() {
 #[cfg(target_arch = "x86_64")]
 mod transformer {
     use super::*;
-    use std::{os::unix::process::CommandExt, process::Command, ptr::null};
+    use std::{os::unix::process::CommandExt, ptr::null};
 
     fn transform(exe: &str) -> Command {
         let mut cmd = preloaded(exe, env!("TRANSFORMER"));

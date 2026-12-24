@@ -21,15 +21,19 @@ type Args = *const c_char;
 type Ptr = *mut c_void;
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-fn message<'a>(buf: &'a mut [u8], prefix: &str, n: i32, suffix: &str) -> &'a [u8] {
-    let mut digits = core::fmt::NumBuffer::new();
+fn join<'a>(buf: &'a mut [u8], parts: [&[u8]; 3]) -> Option<&'a [u8]> {
     let mut len = 0;
-    for part in [prefix, n.format_into(&mut digits), suffix] {
-        let dst = some_or_return!(buf.get_mut(len..len + part.len()), &[]);
-        dst.copy_from_slice(part.as_bytes());
+    for part in parts {
+        buf.get_mut(len..len + part.len())?.copy_from_slice(part);
         len += part.len();
     }
-    &buf[..len]
+    Some(&buf[..len])
+}
+
+fn message<'a>(buf: &'a mut [u8], prefix: &str, n: i32, suffix: &str) -> &'a [u8] {
+    let mut digits = core::fmt::NumBuffer::new();
+    let parts = [prefix, n.format_into(&mut digits), suffix];
+    join(buf, parts.map(str::as_bytes)).unwrap_or_default()
 }
 
 fn detach(ctx: Ptr) -> i32 {

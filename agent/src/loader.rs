@@ -86,8 +86,7 @@ pub(super) extern "C" fn fini() {
     // Raw clone children do not run pthread_atfork callbacks.
     #[cfg(target_os = "linux")]
     stop_agent_ipc();
-    let previous = STATE.swap(EXITING, AcqRel);
-    return_if!(previous == IDLE);
+    return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
     let pid = getpid();
     let active = ACTIVE.swap(0, AcqRel);

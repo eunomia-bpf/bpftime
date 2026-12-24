@@ -113,13 +113,10 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
 
     entries.iter().find_map(|entry| {
         return_if!(entry.name.is_null() || entry.flags & 0x40 != 0, None);
-        let mut dst = &mut *path;
-        for part in [unsafe { bytes(entry.name) }, b"/", file] {
-            dst.split_off_mut(..part.len())?.copy_from_slice(part);
-        }
-        let p = CStr::from_bytes_until_nul(path).ok()?;
+        let dir = unsafe { bytes(entry.name) };
+        let p = CStr::from_bytes_with_nul(join(path, [dir, b"/", file])?).ok()?;
         let mut header = [0; 64];
-        let n = linux::with_file(p, 0x800, |fd| linux::read(fd, &mut header))?;
+        let n = linux::OwnedFd::open(p, 0x800)?.read(&mut header);
         return_if!(elf::wrong_arch(header.get(..n)?), None);
         Some(unsafe { open(p.as_ptr(), flags) })
     })
