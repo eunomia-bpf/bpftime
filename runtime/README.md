@@ -74,8 +74,10 @@ The first static `DeviceHooks` table owns device state through teardown.
 The NVIDIA backend registers at load time and accepts repeated registration
 of that same table. Static map-only consumers link with `-u bpftime_nv_init`
 to pull the initializer from the archive before map creation. Device maps
-share `MapOps` element dispatch with external maps and keep their own slab
-lifetime. CPU-only builds reject device map creation with `-EOPNOTSUPP`.
+receive a typed `DeviceOp` through one callback and keep their own slab
+lifetime. Creation publishes the effective thread count in `MapAttr` after
+reservation retries. The unified device header requires matching SHM versions.
+CPU-only builds reject device map creation with `-EOPNOTSUPP`.
 
 ## Shared memory and lock policy
 

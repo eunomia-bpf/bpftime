@@ -21,13 +21,20 @@ pub struct MapOps {
     pub delete: Option<unsafe extern "C" fn(i32, Key, bool) -> i64>,
     pub next: Option<unsafe extern "C" fn(i32, Key, Data, bool) -> i32>,
 }
-/// Built-in device maps own their slab and use only the element callbacks
-/// of `maps`. The attach state lives until the context resets after detach.
+/// Borrow the key and any value or output buffer only during element access.
+/// Next accepts a null key, lookup returns a borrowed pointer into live storage.
+pub enum DeviceOp {
+    Lookup,
+    Update(Key, u64),
+    Delete,
+    Next(Data),
+}
+
+/// Built-in device maps own their slab. Attach state lives through detach.
 pub struct DeviceHooks {
-    pub maps: MapOps,
-    pub create: unsafe fn(i32, &MapAttr, &mut dyn FnMut(usize) -> Data) -> i32,
+    pub access: unsafe fn(i32, Key, DeviceOp) -> Result<Data, i32>,
+    pub create: unsafe fn(i32, &mut MapAttr, &mut dyn FnMut(usize) -> Data) -> i32,
     pub destroy: unsafe fn(Data),
-    pub threads: unsafe fn(i32) -> u64,
     pub before_unmap: unsafe fn(Data),
     pub types: &'static [i32],
     pub owns: fn(crate::Ptr) -> bool,
@@ -45,7 +52,6 @@ pub(crate) unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
     0
 }
 fn ops(p: &MapPlan) -> Option<MapOps> {
-    return_if!(p.backend == DEVICE_MAP, device().map(|d| d.maps));
     return_if!(p.backend != EXTENSION, None);
     return_if!(!(0..MAP_TYPE_MAX).contains(&p.ty), None);
     // SAFETY: registration excludes dispatch. Copy only a checked slot.
@@ -110,7 +116,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
         DEVICE_MAP => {
             let hooks = device().ok_or(unsupported)?;
             let mut allocate = |n| reserve(n).unwrap_or_default();
-            unsafe { (hooks.create)(fd, &a, &mut allocate) }
+            unsafe { (hooks.create)(fd, &mut h.attr, &mut allocate) }
         }
         KERNEL_USER_ARRAY => {
             let k = kernel().ok_or(unsupported)?;
@@ -225,14 +231,24 @@ impl<'a> View<'a, Slab> {
             Ok(KERNEL_USER_ARRAY) => kernel().map_or(null_mut(), |o| unsafe {
                 (o.lookup)(p.ty, self.data().cast(), k)
             }),
-            Ok(DEVICE_MAP | EXTENSION) => match ops(p).and_then(|o| o.lookup) {
+            Ok(DEVICE_MAP) => device()
+                .and_then(|d| unsafe { (d.access)(id, k, DeviceOp::Lookup) }.ok())
+                .unwrap_or_default(),
+            Ok(EXTENSION) => match ops(p).and_then(|o| o.lookup) {
                 Some(f) => unsafe { f(id, k, sys) },
-                None if p.backend == DEVICE_MAP => null_mut(),
                 None => fail(err, -EOPNOTSUPP),
             },
             _ => fail(err, -EOPNOTSUPP),
         }
     }
+}
+/// Project the validated payload extent together with the type that selected it.
+/// The caller keeps the descriptor live while accessing the returned storage.
+pub fn device_storage(fd: i32) -> Option<(i32, Data, usize)> {
+    let (h, m) = unsafe { segment::mapped()?.entry(fd) }?;
+    return_if!(h.attr.ty != h.ty, None);
+    (m.plan.backend == DEVICE_MAP && m.plan.ty == h.ty && dispatch::is_gpu(h.ty))
+        .then(|| (h.ty, m.data(), m.plan.bytes))
 }
 pub fn bpftime_map_storage(fd: i32) -> Data {
     slab_fields(fd, |m| match m.plan.backend {
@@ -265,11 +281,8 @@ pub fn ring_view(fd: i32) -> RingView {
 }
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
     let (h, m) = unsafe { segment::mapped().and_then(|s| s.entry(fd)) }.ok_or(MISSING)?;
-    let (p, fallback) = (m.plan, h.attr.gpu_thread_count);
-    let gpu = device().filter(|_| p.backend == DEVICE_MAP);
-    let n = gpu.map(|d| unsafe { (d.threads)(fd) });
-    let threads = n.filter(|&n| n != 0).unwrap_or(fallback);
-    dispatch::value_size(p.ty, p.size, p.ncpu, threads)
+    let p = m.plan;
+    dispatch::value_size(p.ty, p.size, p.ncpu, h.attr.gpu_thread_count)
 }
 pub(crate) fn array_data(fd: i32) -> Data {
     slab_fields(fd, |m| match m.plan.backend {
@@ -333,7 +346,16 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
                 _ => (o.delete)(p.ty, d.cast(), k),
             }
         },
-        DEVICE_MAP | EXTENSION => unsafe {
+        DEVICE_MAP => {
+            let hooks = some_or_return!(device(), -EOPNOTSUPP);
+            let op = match op {
+                1 => DeviceOp::Update(v, f),
+                4 => DeviceOp::Next(v),
+                _ => DeviceOp::Delete,
+            };
+            unsafe { (hooks.access)(id, k, op) }.map_or_else(i64::from, |_| 0)
+        }
+        EXTENSION => unsafe {
             let ops = some_or_return!(ops(p), -EOPNOTSUPP);
             match op {
                 1 => ops.update.map(|fun| fun(id, k, v, f, sys)),

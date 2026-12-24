@@ -83,7 +83,7 @@ pub(crate) const MAGIC: u64 = {
         Layout::new::<AsyncRing>(),
         Layout::new::<AsyncSlot>(),
     ];
-    let mut tag = 0x42504654494d4508_u64;
+    let mut tag = 0x42504654494d4509_u64;
     while let [l, tail @ ..] = rest {
         tag = (tag ^ l.size() as u64).wrapping_mul(0x100000001b3);
         tag = (tag ^ l.align() as u64).wrapping_mul(0x100000001b3);

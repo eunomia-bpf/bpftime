@@ -24,12 +24,18 @@ pub(crate) const KERNEL_USER_ARRAY: i32 = 1002;
 const KERNEL_USER_PERF_EVENT_ARRAY: i32 = 1004;
 const KERNEL_USER_PERCPU_ARRAY: i32 = 1006;
 // Preserve the shared plan tag for the device family (first map type).
-pub(crate) const DEVICE_MAP: i32 = 1501;
-const PERGPUTD_ARRAY_MAP: i32 = 1502;
-pub const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
-const PERGPUTD_ARRAY_HOST_MAP: i32 = 1512;
-const GPU_ARRAY_HOST_MAP: i32 = 1513;
-const GPU_RINGBUF_MAP: i32 = 1527;
+pub mod gpu {
+    pub const HASH: i32 = 1501;
+    pub const PER_THREAD: i32 = 1502;
+    pub const DEVICE: i32 = 1503;
+    pub const KERNEL: i32 = 1504;
+    pub const PER_THREAD_HOST: i32 = 1512;
+    pub const HOST: i32 = 1513;
+    pub const RING: i32 = 1527;
+    pub const ARRAYS: [i32; 5] = [PER_THREAD, DEVICE, KERNEL, PER_THREAD_HOST, HOST];
+}
+pub(crate) use gpu::HASH as DEVICE_MAP;
+pub use gpu::KERNEL as GPU_KERNEL_SHARED_ARRAY_MAP;
 pub(crate) const MAP_TYPE_MAX: i32 = 2048;
 
 // Extension callbacks own their state by id, without an SHM implementation pointer.
@@ -43,7 +49,7 @@ const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
-    matches!(t, DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
+    matches!(t, gpu::HASH | gpu::RING) || gpu::ARRAYS.contains(&t)
 }
 /// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
 pub(crate) fn stride(size: u32) -> usize {
@@ -177,7 +183,7 @@ impl MapPlan {
 pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> Result<u32, i32> {
     let (width, count) = match t {
         PERCPU_ARRAY | PERCPU_HASH | LRU_PERCPU_HASH => (stride(size) as u64, u64::from(ncpu)),
-        PERGPUTD_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP => (u64::from(size), gpu_threads),
+        gpu::PER_THREAD | gpu::PER_THREAD_HOST => (u64::from(size), gpu_threads),
         _ => return Ok(size),
     };
     width

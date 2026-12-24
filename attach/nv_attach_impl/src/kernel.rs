@@ -1,18 +1,10 @@
 #![allow(unsafe_code)]
 //! Kernel-shared arrays use the same slab header across processes. Only the
 //! opening process owns the descriptor, mmap and device registration.
-use crate::{
-    device,
-    maps::{Data, Key},
-    Addr,
-};
-use bpftime_runtime::return_if;
-use std::{
-    mem::size_of_val,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    ptr,
-    sync::Mutex,
-};
+use crate::{device, maps::*, Addr};
+use bpftime_runtime::{return_if, DeviceOp as Op};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::{mem::size_of_val, ptr, sync::Mutex};
 
 unsafe extern "C" {
     safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
@@ -55,34 +47,21 @@ enum Slot {
 }
 static VIEWS: [Mutex<Slot>; device::SLOTS] = [const { Mutex::new(Slot::Empty) }; device::SLOTS];
 
-#[repr(C)]
-pub(crate) struct Array {
-    pub kind: u32,
-    pub creator: i32,
-    pub offset: usize,
-    pub size: u32,
-    pub count: u32,
-    pub slot: u32,
-    pub id: u32,
-    pub external: bool,
-    pub token: u64,
-}
-
-impl Array {
+impl Map {
     pub(crate) fn close(&self) {
-        let mut view = VIEWS[self.slot as usize].lock().unwrap();
+        let mut view = VIEWS[self.slot].lock().unwrap();
         if matches!(&*view, Slot::Open(v) if v.token == self.token) {
             *view = Slot::Empty;
         }
     }
 
     fn with_view<T>(&self, f: impl FnOnce(&mut View) -> T) -> Result<T, i32> {
-        let mut slot = VIEWS[self.slot as usize].lock().unwrap();
+        let mut slot = VIEWS[self.slot].lock().unwrap();
         if let Slot::Open(v) = &mut *slot {
             return_if!(v.token == self.token, Ok(f(v)));
         }
         *slot = Slot::Empty;
-        let fd = bpf_map_get_fd_by_id(self.id);
+        let fd = bpf_map_get_fd_by_id(self.kernel_id);
         let errno = || -std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
         return_if!(fd == -1, Err(errno()));
         return_if!(fd < 0, Err(fd));
@@ -92,10 +71,11 @@ impl Array {
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let rc = unsafe { bpf_obj_get_info_by_fd(fd, &mut info, &mut len) };
         return_if!(rc < 0, Err(rc));
-        return_if!(info[2..5] != [4, self.size, self.count], Err(-22));
+        let expected = [4, self.stride as u32, self.entries as u32];
+        return_if!(info[2..5] != expected, Err(-22));
 
-        let stride = (self.size as usize).next_multiple_of(8);
-        let len = stride.checked_mul(self.count as usize).ok_or(-7)?;
+        let stride = self.stride.next_multiple_of(8);
+        let len = stride.checked_mul(self.entries).ok_or(-7)?;
         let page = getpagesize() as usize;
         let bytes = len.checked_next_multiple_of(page).ok_or(-7)?;
 
@@ -114,7 +94,7 @@ impl Array {
     }
 
     pub(crate) fn address(&self, data: Data) -> u64 {
-        return_if!(!self.external, device::device_pointer(data));
+        return_if!(self.kernel_id == 0, device::device_pointer(data));
         self.with_view(|v| {
             v.registered = v.registered
                 || (v.base != 0 && (unsafe { cuMemHostRegister_v2(v.base, v.bytes, 3) }) == 0);
@@ -124,12 +104,10 @@ impl Array {
         .unwrap_or(0)
     }
 
-    pub(crate) unsafe fn access(&self, data: Data, i: u32, op: Op) -> Result<Data, i32> {
-        return_if!(i >= self.count, Err(-2));
-        let size = self.size as usize;
-        let offset = i as usize * size;
-        let direct = |base: Data| Ok(unsafe { op.direct(base.wrapping_add(offset), size) });
-        return_if!(!self.external, direct(data));
+    pub(crate) unsafe fn kernel_access(&self, data: Data, i: u32, op: Op) -> Result<Data, i32> {
+        return_if!(i as usize >= self.entries, Err(-2));
+        let direct = |base| Ok(unsafe { self.direct(&op, base, i as usize * self.stride) });
+        return_if!(self.kernel_id == 0, direct(data));
         self.with_view(|v| {
             return_if!(v.base != 0, direct(v.base as _));
             let fd = v.fd.as_raw_fd();
@@ -142,32 +120,14 @@ impl Array {
             (rc >= 0).then_some(data).ok_or(rc)
         })?
     }
-}
 
-pub(crate) enum Op {
-    Lookup,
-    Update(Key, u64),
-    Delete,
-    Next(Data),
-}
-
-impl Op {
-    pub(crate) unsafe fn direct(&self, p: Data, size: usize) -> Data {
-        match *self {
-            Op::Update(src, _) => unsafe { ptr::copy(src, p, size) },
-            Op::Delete => unsafe { p.write_bytes(0, size) },
+    pub(super) unsafe fn direct(&self, op: &Op, data: Data, off: usize) -> Data {
+        let p = data.wrapping_add(off);
+        match *op {
+            Op::Update(src, _) => unsafe { ptr::copy(src, p, self.stride) },
+            Op::Delete => unsafe { p.write_bytes(0, self.stride) },
             _ => (),
         }
         p
-    }
-
-    pub unsafe fn next(key: Key, out: Data, count: usize) -> Result<Data, i32> {
-        return_if!(out.is_null(), Err(-22));
-        let index = || unsafe { key.cast::<u32>().read_unaligned() as usize };
-        let i = (!key.is_null()).then(index).filter(|&i| i < count);
-        let next = i.map_or(0, |n| n + 1);
-        return_if!(next != 0 && next == count, Err(-2));
-        unsafe { out.cast::<u32>().write_unaligned(next as u32) };
-        Ok(out)
     }
 }
