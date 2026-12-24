@@ -282,7 +282,7 @@ fixture!(
         create(FD, attr(LRU_PERCPU_HASH, 4, 3, 2));
         let n = bpftime_map_value_size_from_syscall(FD) as usize / 8;
         assert!(n > 0);
-        let buf = vec![0x010203u64; n];
+        let buf = vec![u64::MAX; n];
         let update = |k: u32, f| put(FD, &k, &buf[..], f, true);
         assert_eq!(update(1, NOEXIST), 0);
         assert_eq!(update(2, ANY), 0);
@@ -305,6 +305,7 @@ fixture!(
         restore_vcpu(saved);
         let mut values = buf.clone();
         assert_eq!(take(&1, &mut values[..]), 0);
+        assert_eq!(values[cpu].to_ne_bytes(), [4, 5, 6, 0, 0, 0, 0, 0]);
         let base = bpftime_map_storage(FD);
         for k in 4..2000 {
             assert_eq!(update(k, ANY), 0)

@@ -179,10 +179,8 @@ impl<'a> View<'a, Map> {
                 let tag = Slot::next_tag(old, b);
                 let state = &slot.state;
                 let writing = tag | SLOT_WRITING;
-                if state
-                    .compare_exchange(old, writing, AcqRel, Relaxed)
-                    .is_ok()
-                {
+                let claim = state.compare_exchange(old, writing, AcqRel, Relaxed);
+                if claim.is_ok() {
                     word.fetch_and(!(1 << bit), Relaxed);
                     return Some((i, tag, slot));
                 }
@@ -430,8 +428,11 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
             return_if!(flags == 1, -EEXIST);
             let state = slot.load();
             let dst = this.value_of(idx, state);
-            if matches!(size, 1 | 2 | 4 | 8) || size < value_size && size <= 8 {
+            if matches!(size, 1 | 2 | 4 | 8) {
                 dst.range(offset, size).copy(value);
+            } else if size < value_size && size < 8 {
+                // Publish an odd-sized CPU slice as one zero-padded stride.
+                dst.range(offset, 8).copy(value);
             } else {
                 let next = state.wrapping_add(GENERATION) ^ BANK;
                 this.value_of(idx, next).range(0, size).copy(value);
