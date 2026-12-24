@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MIT
 fn main() {
     bpftime_build::cuda::link();
-    if cfg!(feature = "uprobes") {
-        fixtures();
-    }
     bpftime_build::output::library("bpftime-agent");
-    println!(
-        "cargo:rustc-env=PRELOAD={}/libbpftime-agent.so",
-        bpftime_build::output::profile().display()
-    );
-}
+    let profile = bpftime_build::output::profile();
+    let dir = profile.display();
+    println!("cargo:rustc-env=PRELOAD={dir}/libbpftime-agent.so");
+    if !cfg!(feature = "uprobes") {
+        return;
+    }
 
-fn fixtures() {
+    println!("cargo:rustc-env=TRANSFORMER={dir}/libbpftime-agent-transformer.so");
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     let out = std::env::var("OUT_DIR").unwrap();
     for (var, name, flags) in [
         (
@@ -29,20 +28,9 @@ fn fixtures() {
         let src = format!("test/assets/{name}.c");
         println!("cargo:rerun-if-changed={src}");
         let path = format!("{out}/{name}.so");
-        assert!(
-            std::process::Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-                .arg(src)
-                .args(flags)
-                .arg("-o")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let mut cmd = std::process::Command::new(&cc);
+        cmd.arg(src).args(flags).arg("-o").arg(&path);
+        assert!(cmd.status().unwrap().success());
         println!("cargo:rustc-env={var}={path}");
     }
-    println!(
-        "cargo:rustc-env=TRANSFORMER={}/libbpftime-agent-transformer.so",
-        bpftime_build::output::profile().display()
-    );
 }

@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, TryReserveError};
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::{ptr, slice};
+use std::{mem::MaybeUninit, ptr, slice};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +72,11 @@ thread_local! {
 pub fn set_helpers(helpers: impl IntoIterator<Item = (i32, Option<Prototype>)>) {
     let mut table = BTreeMap::new();
     table.extend(helpers);
-    HELPERS.replace(table);
+    HELPERS.set(table);
 }
 
 pub fn set_maps(maps: Vec<MapDescriptor>) {
-    MAPS.replace(maps);
+    MAPS.set(maps);
 }
 
 pub fn maps() -> Vec<MapDescriptor> {
@@ -91,18 +91,18 @@ extern "C" fn bpftime_helper_allowed(id: i32) -> bool {
 
 #[no_mangle]
 #[allow(unsafe_code)]
-unsafe extern "C" fn bpftime_helper_proto(
+extern "C" fn bpftime_helper_proto(
     id: i32,
-    result: *mut Return,
-    args: *mut [Argument; 5],
+    result: &mut MaybeUninit<Return>,
+    args: &mut MaybeUninit<[Argument; 5]>,
 ) -> *const c_char {
     HELPERS.with_borrow(|helpers| {
         let Some(Some(p)) = helpers.get(&id) else {
             return ptr::null();
         };
         // The caller supplies writable storage, not necessarily valid enum values.
-        unsafe { result.write(p.result) };
-        unsafe { args.write(p.args) };
+        result.write(p.result);
+        args.write(p.args);
         p.name.as_ptr()
     })
 }
@@ -115,8 +115,8 @@ extern "C" fn bpftime_map_supported(ty: u32) -> bool {
 
 #[no_mangle]
 #[allow(unsafe_code)]
-unsafe extern "C" fn bpftime_verifier_error(out: *mut String, data: *const u8, len: usize) -> bool {
-    unsafe { out.write(String::from_utf8_lossy(slice::from_raw_parts(data, len)).into_owned()) };
+unsafe extern "C" fn bpftime_verifier_error(out: &mut String, data: *const u8, len: usize) -> bool {
+    *out = String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, len) }).into_owned();
     false
 }
 

@@ -351,7 +351,7 @@ fn exit_during_update() {
     };
     assert_eq!(
         run(STARTING, || {
-            assert!(unsafe { bpftime_add_custom_perf_event(9999, c"missing".as_ptr()) } >= 0);
+            assert!(custom_event(-1, 9999, c"missing") >= 0);
             let rc = refresh(b"");
             assert!(registered());
             let mut logs = [LogRecord::EMPTY; 8];

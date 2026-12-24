@@ -75,9 +75,8 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
 
     // RTLD_DI_SERINFOSIZE supplies both the storage size and entry count.
     let mut dirs = Dirs::default();
-    if !origin {
-        (unsafe { dlinfo(map, 5, (&raw mut dirs).cast()) } == 0).then_some(())?;
-    }
+    let size_out = (&raw mut dirs).cast();
+    return_if!(!origin && unsafe { dlinfo(map, 5, size_out) } != 0, None);
 
     // Keep the private mapping alive until the loader consumes the path.
     let size = if origin { MAX } else { dirs.size };
@@ -90,10 +89,10 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
     if origin {
         let dir = if unsafe { bytes(*map.cast::<Args>().add(1)) }.is_empty() {
             let exe = read_exe(info);
-            (exe.len() < MAX).then_some(())?;
+            return_if!(exe.len() >= MAX, None);
             exe.rsplitn(2, |&b| b == b'/').nth(1)?
         } else {
-            (unsafe { dlinfo(map, 6, ptr.cast()) } == 0).then_some(())?;
+            return_if!(unsafe { dlinfo(map, 6, ptr.cast()) } != 0, None);
             CStr::from_bytes_until_nul(info).ok()?.to_bytes()
         };
         expand(file, dir, path)?;
@@ -107,7 +106,7 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
     let entries = unsafe {
         let header = ptr.cast::<Dirs>();
         header.write(dirs);
-        (dlinfo(map, 4, ptr.cast()) == 0).then_some(())?;
+        return_if!(dlinfo(map, 4, ptr.cast()) != 0, None);
         core::slice::from_raw_parts(header.add(1).cast::<Entry>(), count)
     };
 

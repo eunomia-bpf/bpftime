@@ -10,7 +10,6 @@ use std::os::fd::OwnedFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
-use std::ptr::null_mut;
 use std::sync::atomic::Ordering::Acquire;
 use std::time::Duration;
 
@@ -67,8 +66,7 @@ impl Counter {
     fn link(self, perf: i32) {
         assert!(perf >= 0);
         // BPF_PERF_EVENT with zero flags and cookie.
-        let args = [(self.0 + 1) as u32, perf as u32, 41, 0, 0, 0];
-        assert!(unsafe { bpftime_link_create(-1, args.as_ptr().cast_mut().cast()) } >= 0);
+        assert!(attach_link(-1, perf, self.0 + 1, Some(0), 0) >= 0);
     }
 
     fn probe(self, path: &CStr, offset: u64) {
@@ -289,8 +287,7 @@ fn pending_main_program_probe() {
     let ctx = bpftime_attach_ctx_create();
     assert!(!ctx.is_null());
     assert!(unsafe { bpftime_frida::register(ctx) } >= 0);
-    let rc = unsafe { bpftime_attach_ctx_init_from_handlers(ctx, null_mut()) };
-    assert_eq!(rc, 0);
+    assert_eq!(ctx_run(ctx, 0, -1), 0);
     A.probe(c"", module(target as Ptr).1);
     assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
     assert_eq!(target(1), 2);
