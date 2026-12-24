@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
-use bpftime_attach_common::{return_if, some_or_return};
 use std::ffi::{c_char, CStr, CString};
 use std::fmt::Write;
 
 #[allow(unsafe_code)]
 mod abi;
 pub mod guard;
-pub use bpftime_host::{
-    json,
-    protocol::{parse_response, request, Config},
-};
+pub use bpftime_host::json;
+pub use bpftime_host::protocol::{parse_response, request, Config};
 use bpftime_host::{protocol, Result};
 mod patch;
 use json::Json;
@@ -24,10 +21,11 @@ pub const CONFIGS: [&str; 3] = [
 
 pub fn validate(ptx: &str, rules: &Json) -> bool {
     let required = |key| matches!(rules.get(key), Some(Json::Bool(true)));
-    let entry = || ptx.contains(".visible .entry");
-    let ret = || ptx.contains("\n    ret;") || ptx.contains("\n\tret;");
-    return_if!(required("require_entry") && !entry(), false);
-    return_if!(required("require_ret") && !ret(), false);
+    if required("require_entry") && !ptx.contains(".visible .entry")
+        || required("require_ret") && !ptx.contains("\n    ret;") && !ptx.contains("\n\tret;")
+    {
+        return false;
+    }
 
     let version = |s: &str| s.split_whitespace().next()?.parse::<f64>().ok();
     let directive = ptx.lines().find_map(|line| line.strip_prefix(".version"));
