@@ -3,24 +3,11 @@
 use super::*;
 // Supply the callback suppression flag normally provided by the preload library.
 use bpftime_attach_base as _;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::{
-    fs::symlink,
-    net::{SocketAddr, UnixStream},
-};
+use fixture::ipc::*;
 use std::path::{Path, PathBuf};
-use std::process::Child;
-use std::time::Duration;
-
-const HELPER: &str = env!("HELPER");
-const TARGET: &str = env!("TARGET_LIB");
-
-fn shm_path() -> PathBuf {
-    Path::new("/dev/shm").join(env::var(SHM).unwrap())
-}
+use std::ptr::null_mut;
+use std::sync::atomic::Ordering::Acquire;
+use std::{fs, io::ErrorKind, ops::Deref};
 
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
@@ -62,13 +49,11 @@ impl Counter {
             0x95, // return 0
         ];
         let prog = self.0 + 1;
-        unsafe {
-            assert_eq!(bpftime_maps_create(self.0, name.as_ptr(), attr), self.0);
-            assert_eq!(
-                bpftime_progs_create(prog, code.as_ptr().cast(), code.len(), name.as_ptr(), kind),
-                prog
-            );
-        }
+        let map = unsafe { bpftime_maps_create(self.0, name.as_ptr(), attr) };
+        assert_eq!(map, self.0);
+        let insns = code.as_ptr().cast();
+        let fd = unsafe { bpftime_progs_create(prog, insns, code.len(), name.as_ptr(), kind) };
+        assert_eq!(fd, prog);
     }
 
     fn link(self, perf: i32) {
@@ -95,103 +80,25 @@ impl Counter {
     }
 
     fn hits(self) -> u64 {
-        let zero = 0u32;
-        let mut value = 0u64;
-        let rc = unsafe {
-            map_lookup_copy(self.0, (&raw const zero).cast(), (&raw mut value).cast(), 8)
-        };
+        let mut value = [0; 8];
+        let rc = unsafe { map_lookup_copy(self.0, [0; 4].as_ptr(), value.as_mut_ptr(), 8) };
         assert_eq!(rc, 0);
-        value
-    }
-}
-
-fn helper_command() -> Command {
-    preloaded(HELPER, PRELOAD)
-}
-
-fn reader(stream: UnixStream, seconds: u64) -> BufReader<UnixStream> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(seconds)))
-        .unwrap();
-    BufReader::new(stream)
-}
-
-struct Helper {
-    process: Child,
-    socket: BufReader<UnixStream>,
-}
-
-impl Helper {
-    fn start(cmd: &mut Command, path: impl AsRef<OsStr>) -> Self {
-        // Keep the child's input open across the original parent's exit.
-        let (local, remote) = UnixStream::pair().unwrap();
-        let socket = reader(local, 10);
-        let remote = std::os::fd::OwnedFd::from(remote);
-        let process = cmd
-            .arg(path)
-            .stdin(remote.try_clone().unwrap())
-            .stdout(remote)
-            .spawn()
-            .unwrap();
-        let mut helper = Self { process, socket };
-        helper.expect("ready");
-        helper
-    }
-
-    fn expect(&mut self, expected: &str) {
-        let mut line = String::new();
-        self.socket.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end_matches('\n'), expected);
-    }
-
-    fn send(&mut self, command: u8) {
-        self.socket.get_mut().write_all(&[command]).unwrap();
-    }
-
-    fn step(&mut self, command: u8) {
-        self.send(command);
-        self.expect("done");
-    }
-
-    fn finish(mut self) {
-        self.send(b'q');
-        assert!(self.process.wait().unwrap().success());
-    }
-
-    fn connect(&self) -> std::io::Result<UnixStream> {
-        let name = format!("bpftime-agent-{}", self.process.id());
-        UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
-    }
-
-    fn request(&self, command: &[u8]) {
-        let mut stream = self.connect().unwrap();
-        stream.write_all(command).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(reader(stream, 2).lines().next().unwrap().unwrap(), "ok");
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        u64::from_ne_bytes(value)
     }
 }
 
 #[test]
 fn refresh_after_missing_segment() {
-    drop(Session::new());
-    let mut child = Helper::start(helper_command().env(IPC, "1"), TARGET);
+    drop(session());
+    let mut child = Helper::launch(Some("1"));
     child.step(b'l');
     child.request(b"detach");
-    child.send(b'u');
-    child.expect("unset");
+    assert_eq!(child.command(b'u'), "unset\n");
 
-    let _session = Session::new();
+    let _session = session();
     A.target();
     child.request(b"refresh ");
-    child.send(b'u');
-    child.expect("1");
+    assert_eq!(child.command(b'u'), "1\n");
     assert_eq!(A.hits(), 0);
     child.step(b'c');
     assert_eq!(A.hits(), 1);
@@ -200,16 +107,14 @@ fn refresh_after_missing_segment() {
 
 #[test]
 fn truncated_segment_has_no_listener() {
-    let _session = Session::new();
+    let path = session();
     unsafe { bpftime_destroy_global_shm() };
-    let shm = fs::File::options().write(true).open(shm_path()).unwrap();
+    let shm = fs::File::options().write(true).open(&*path).unwrap();
     shm.set_len(1).unwrap();
     drop(shm);
-    let child = Helper::start(helper_command().env(IPC, "1"), TARGET);
-    assert_eq!(
-        child.connect().unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionRefused
-    );
+    let child = Helper::launch(Some("1"));
+    let error = child.connect().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
     child.finish();
 }
 
@@ -217,31 +122,26 @@ fn truncated_segment_has_no_listener() {
 fn forked_probes() {
     let pid = process::id() as i32;
     for (ipc, active) in [("0", true), ("1", false)] {
-        let _session = Session::named("fork");
-        let path = shm_path();
+        let path = named_session("fork");
         assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
         A.attach("libc.so.6", c"getpgid");
         B.target();
-        let mut child = Helper::start(helper_command().env(IPC, ipc), TARGET);
+        let mut child = Helper::launch(Some(ipc));
         assert_eq!((A.hits(), B.hits()), (1, 0));
+
         child.step(b'f');
-        assert!(child.process.wait().unwrap().success());
+        child.wait();
         assert!(child.connect().is_err(), "inherited IPC listener");
         leave_shm(pid, true);
+
         let clients = unsafe { pid_slots(false) }.unwrap();
-        let peers = || {
-            clients
-                .iter()
-                .filter(|s| s.load(std::sync::atomic::Ordering::Acquire) > 0)
-                .count()
-        };
+        let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
         assert_eq!(peers(), usize::from(active));
         assert_eq!(path.exists(), active);
         assert_eq!(A.hits(), if active { 2 } else { 1 });
         child.step(b'n');
         assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
-        child.send(b'q');
-        assert!(child.socket.fill_buf().unwrap().is_empty());
+        child.finish();
         assert_eq!(peers(), 0);
         assert!(!path.exists());
     }
@@ -249,10 +149,10 @@ fn forked_probes() {
 
 #[test]
 fn unmapped_probe_preserves_active_links() {
-    let _session = Session::new();
+    let _session = session();
     A.attach("libc.so.6", c"getpgid");
     B.target();
-    let mut child = Helper::start(&mut helper_command(), TARGET);
+    let mut child = Helper::launch(None);
     assert_eq!((A.hits(), B.hits()), (1, 0));
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
@@ -263,9 +163,9 @@ fn unmapped_probe_preserves_active_links() {
 
 #[test]
 fn link_registered_after_startup() {
-    let _session = Session::new();
+    let _session = session();
     A.attach("libc.so.6", c"getpgid");
-    let mut child = Helper::start(&mut helper_command(), TARGET);
+    let mut child = Helper::launch(None);
     assert_eq!(A.hits(), 1);
     B.target();
     child.step(b'l');
@@ -273,28 +173,20 @@ fn link_registered_after_startup() {
     child.finish();
 }
 
-struct Alias(PathBuf);
-
-impl Alias {
-    fn new(path: &str) -> Self {
-        let link = env::temp_dir().join(format!("bpftime-alias-{}.so", process::id()));
-        symlink(path, &link).unwrap();
-        Self(link)
-    }
-}
-
-impl Drop for Alias {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+fn alias(path: &str) -> impl Deref<Target = PathBuf> {
+    let link = env::temp_dir().join(format!("bpftime-alias-{}.so", process::id()));
+    std::os::unix::fs::symlink(path, &link).unwrap();
+    DropGuard::new(link, |path| {
+        let _ = fs::remove_file(path);
+    })
 }
 
 #[test]
 fn canonical_links_through_symlink() {
-    let _session = Session::new();
-    let alias = Alias::new(TARGET);
+    let _session = session();
+    let alias = alias(TARGET);
     A.target();
-    let mut child = Helper::start(&mut helper_command(), &alias.0);
+    let mut child = Helper::start(preloaded(HELPER, PRELOAD), &*alias);
     assert_eq!(A.hits(), 0);
     child.step(b'l');
     assert_eq!(A.hits(), 1);
@@ -313,39 +205,35 @@ fn pending_main_program_probe() {
         std::hint::black_box(value) + 1
     }
 
-    let _session = Session::new();
+    let _session = session();
     A.create(2);
-    unsafe {
-        let ctx = bpftime_attach_ctx_create();
-        assert!(!ctx.is_null());
-        assert!(bpftime_frida::register(ctx) >= 0);
-        assert_eq!(
-            bpftime_attach_ctx_init_from_handlers(ctx, std::ptr::null_mut()),
-            0
-        );
-        A.probe(c"", module(target as Ptr).1);
-        assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
-        assert_eq!(target(1), 2);
-        assert_eq!(A.hits(), 1);
-        assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
-        assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
-        bpftime_ctx_destroy(ctx);
-    }
+    let ctx = bpftime_attach_ctx_create();
+    assert!(!ctx.is_null());
+    assert!(unsafe { bpftime_frida::register(ctx) } >= 0);
+    let rc = unsafe { bpftime_attach_ctx_init_from_handlers(ctx, null_mut()) };
+    assert_eq!(rc, 0);
+    A.probe(c"", module(target as Ptr).1);
+    assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
+    assert_eq!(target(1), 2);
+    assert_eq!(A.hits(), 1);
+    assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
+    assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
+    bpftime_ctx_destroy(ctx);
 }
 
 #[test]
 fn origin_is_relative_to_caller_even_when_filtered() {
-    let _session = Session::new();
-    let preload = Alias::new(PRELOAD);
+    let _session = session();
+    let preload = alias(PRELOAD);
     A.target();
-    let name = Path::new(TARGET).file_name().unwrap().to_str().unwrap();
+    let name = Path::new(TARGET).file_name().unwrap();
     for origin in ["$ORIGIN", "${ORIGIN}"] {
-        let mut cmd = preloaded(HELPER, &preload.0);
+        let mut cmd = preloaded(HELPER, &*preload);
         cmd.env_remove("LD_LIBRARY_PATH");
         if origin == "${ORIGIN}" {
             cmd.env(DENY, Path::new(HELPER).file_name().unwrap());
         }
-        let mut child = Helper::start(&mut cmd, format!("{origin}/{name}"));
+        let mut child = Helper::start(cmd, Path::new(origin).join(name));
         child.step(b'l');
         child.finish();
         assert_eq!(A.hits(), 1);
@@ -354,9 +242,11 @@ fn origin_is_relative_to_caller_even_when_filtered() {
 
 #[test]
 fn bare_name_uses_caller_runpath_twice() {
-    let _session = Session::new();
+    let _session = session();
     B.target();
-    let mut child = Helper::start(helper_command().env_remove("LD_LIBRARY_PATH"), TARGET);
+    let mut cmd = preloaded(HELPER, PRELOAD);
+    cmd.env_remove("LD_LIBRARY_PATH");
+    let mut child = Helper::start(cmd, TARGET);
     for hits in 1..=2 {
         child.step(b'n');
         assert_eq!(B.hits(), hits);
@@ -367,7 +257,7 @@ fn bare_name_uses_caller_runpath_twice() {
 #[cfg(target_arch = "x86_64")]
 mod transformer {
     use super::*;
-    use std::os::unix::process::CommandExt;
+    use std::{os::unix::process::CommandExt, process::Command, ptr::null};
 
     fn transform(exe: &str) -> Command {
         let mut cmd = preloaded(exe, env!("TRANSFORMER"));
@@ -378,12 +268,10 @@ mod transformer {
 
     #[test]
     fn preserves_host_pthread_keys() {
-        let _session = Session::new();
-        let status = transform(env!("PTHREAD_HELPER"))
-            .env("BPFTIME_SKIP_TEXT_SEGMENT_TRACER", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let _session = session();
+        let mut cmd = transform(env!("PTHREAD_HELPER"));
+        cmd.env("BPFTIME_SKIP_TEXT_SEGMENT_TRACER", "1");
+        assert!(cmd.status().unwrap().success());
     }
 
     #[test]
@@ -391,11 +279,11 @@ mod transformer {
         extern "C" {
             fn prctl(option: i32, ...) -> i32;
         }
-        let _session = Session::new();
+        let _session = session();
         A.create(5); // BPF_PROG_TYPE_TRACEPOINT
-        const SYS_GETPGID: i32 = 121;
+        const SYS_GETPGID: u64 = 121;
         let enter = 0x40000000 + 2 * (SYS_GETPGID + 1);
-        A.link(unsafe { probe_event(-1, -1, core::ptr::null(), enter as u64, 2, 0) });
+        A.link(unsafe { probe_event(-1, -1, null(), enter, 2, 0) });
         let mut cmd = transform(HELPER);
         cmd.env_remove("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
         unsafe {
@@ -405,7 +293,7 @@ mod transformer {
                 Ok(())
             });
         }
-        let child = Helper::start(&mut cmd, TARGET);
+        let child = Helper::start(cmd, TARGET);
         assert!(A.hits() >= 1);
         child.finish();
     }
