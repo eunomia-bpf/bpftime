@@ -4,8 +4,6 @@ use super::*;
 use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks};
 
 unsafe extern "C" {
-    pub(super) safe fn pthread_self() -> usize;
-    pub(super) safe fn usleep(us: u32) -> i32;
     pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
@@ -88,25 +86,17 @@ pub(super) extern "C" fn fini() {
     // Raw clone children do not run pthread_atfork callbacks.
     #[cfg(target_os = "linux")]
     stop_agent_ipc();
-    let previous = STATE.swap(EXITING, SeqCst);
+    let previous = STATE.swap(EXITING, AcqRel);
     return_if!(previous == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
     let pid = getpid();
-    if previous == UPDATING && !child(pid) {
-        let now = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
-        let start = now();
-        let other = || matches!(UPDATER.load(SeqCst), tid if tid != 0 && tid != pthread_self());
-        while other() && start != 0 && now().wrapping_sub(start) < 1_000_000_000 {
-            usleep(1000);
-        }
-    }
     let active = ACTIVE.swap(0, AcqRel);
 
     // A fork child owns at most its own slot, never the parent's trace.
-    let published = OWNER.load(Acquire) == pid;
-    return_if!(!published && active != pid);
+    let owner = OWNER.load(Acquire) == pid;
+    return_if!(!owner && active != pid);
     #[cfg(target_os = "linux")]
-    if published {
+    if owner {
         bpftime_trace_end();
     }
     leave_shm(pid, false);
@@ -181,7 +171,16 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
     (unsafe { bpftime_rocm_register(ctx) } >= 0).then_some(())?;
     #[cfg(target_os = "linux")]
     (unsafe { bpftime_trace_register(ctx) } >= 0).then_some(())?;
-    (unsafe { arm(ctx) } == 0).then_some(())
+    (unsafe { arm(ctx) } == 0).then_some(())?;
+
+    // A shared PID slot can survive execve. Start the trace once per new context,
+    // including a first attach deferred until a refresh finds shared memory.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        bpftime_trace_start()
+    };
+    unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+    Some(())
 }
 
 unsafe fn arm(ctx: Ptr) -> i32 {
@@ -205,15 +204,6 @@ unsafe fn arm(ctx: Ptr) -> i32 {
         let msg = message(&mut buf, "Attach finished with ", failed, suffix);
         unsafe { log_emit(3, msg) };
     }
-
-    // A shared PID slot can survive execve. Publish ownership after trace start.
-    return_if!(OWNER.load(Acquire) >= 0, 0);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        bpftime_trace_start()
-    };
-    OWNER.store(pid, Release);
-    unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     0
 }
 
@@ -390,40 +380,4 @@ fn exit_during_update() {
     assert_eq!(bpftime_attach_ctx_destroy(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { bpftime_destroy_global_shm() };
     unsafe { bpftime_remove_global_shm() };
-
-    STATE.store(IDLE, SeqCst);
-    let (ready, started) = std::sync::mpsc::channel();
-    let (finish, waiting) = std::sync::mpsc::channel();
-    assert_eq!(run(STARTING, || 0), 0);
-    let worker = std::thread::spawn(move || {
-        run(UPDATING, || {
-            ready.send(()).unwrap();
-            while STATE.load(Acquire) != EXITING {
-                std::thread::yield_now();
-            }
-            // Keep the update active long enough to expose an early return.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            finish.send(()).unwrap();
-            0
-        })
-    });
-    started.recv().unwrap();
-    assert_eq!(run(UPDATING, || unreachable!()), BUSY);
-    fini();
-    assert_eq!(STATE.load(Acquire), EXITING);
-    waiting.try_recv().expect("exit returned during update");
-    assert_eq!(worker.join().unwrap(), 0);
-    assert_eq!(STATE.load(Acquire), EXITING);
-
-    STATE.store(IDLE, SeqCst);
-    assert_eq!(run(STARTING, || 0), 0);
-    run(UPDATING, || {
-        assert!(child(getpid() + 1));
-        assert_eq!(run(UPDATING, || unreachable!()), BUSY);
-        fini();
-        0
-    });
-    fini();
-    assert_eq!(run(UPDATING, || unreachable!()), INVALID);
-    assert_eq!(STATE.load(Acquire), EXITING);
 }
