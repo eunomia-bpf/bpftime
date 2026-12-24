@@ -12,6 +12,7 @@ pub fn insert(slots: &[AtomicI32], pid: i32) -> bool {
                 _ => {}
             }
         }
+        // Rescan on a lost race so a second writer cannot insert a duplicate.
         let slot = some_or_return!(free, false);
         return_if!(slot.compare_exchange(0, pid, AcqRel, Acquire).is_ok(), true);
     }

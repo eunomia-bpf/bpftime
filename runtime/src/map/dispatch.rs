@@ -119,6 +119,15 @@ impl MapPlan {
         stride(self.size) * self.slots as usize
     }
 
+    // Private vCPU slots never cross the syscall boundary.
+    pub(crate) fn hash_range(&self, all: bool) -> Result<(usize, usize), i64> {
+        Ok(match (self.slots, all) {
+            (0, _) => (0, self.size as usize),
+            (_, true) => (0, self.ncpu as usize * stride(self.size)),
+            _ => (self.cpu_offset(i32::MIN)?, self.size as usize),
+        })
+    }
+
     /// Validate fd access and select the map family for this operation.
     /// op: 0=lookup, 1=update, 2=delete, 3=lookup_and_delete, 4=next_key, 5=push, 6=peek, 7=pop.
     pub(crate) fn route(&self, op: u32, sys: bool, out: bool) -> Result<i32, i64> {

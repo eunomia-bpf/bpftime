@@ -101,11 +101,11 @@ impl Mapped {
 }
 pub fn deallocate(p: *mut u8) {
     let Some(h) = mapped() else { return };
+    let off = p.addr().wrapping_sub(h.offset(0).addr());
+    return_if!(off < h.arena.start + 16 || off >= h.arena.end);
     let Ok(_guard) = h.lock.acquire_with_retries(255) else {
         return;
     };
-    let off = p.addr().wrapping_sub(h.offset(0).addr());
-    return_if!(off < h.arena.start + 16 || off >= h.arena.end);
     let Some(owner) = h.word(off - 8) else { return };
     if let Some(word) = h.word(owner.load(Relaxed) as usize) {
         word.store(word.load(Acquire) & !1, Release);
@@ -137,10 +137,8 @@ pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
             let idx = start.wrapping_add(i) & s.mask;
             let (lock, ready, executing) = s.flags(idx)?;
             let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
-            if !available() {
-                continue;
-            }
-            let Some(guard) = lock.take().filter(|_| available()) else {
+            let take = || lock.take().filter(|_| available());
+            let Some(guard) = available().then(take).flatten() else {
                 continue;
             };
             if ready.load(Acquire) != 0 {

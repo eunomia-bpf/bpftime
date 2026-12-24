@@ -39,6 +39,7 @@ pub fn abandoned(owner: u64) -> bool {
 fn abandoned(_: u64) -> bool {
     false
 }
+type Gap<'a> = Option<(u64, &'a Claim)>;
 impl Claims {
     // The CAS selects both the end (in eight-byte units) and the winner.
     // Before replacing it, any producer can finish recording that end.
@@ -121,12 +122,7 @@ impl Claims {
         }
     }
     // A dying writer can publish via head or tag. Recheck both before skipping.
-    pub fn recover(
-        &self,
-        pos: u64,
-        head: &AtomicU64,
-        tag: &AtomicU64,
-    ) -> Option<Option<(u64, &Claim)>> {
+    pub fn recover(&self, pos: u64, head: &AtomicU64, tag: &AtomicU64) -> Option<Gap<'_>> {
         return_if!(self.position() <= pos, None);
         let ready = || {
             let end = tag.load(Acquire);

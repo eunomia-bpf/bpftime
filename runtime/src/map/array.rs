@@ -17,6 +17,7 @@ use crate::sys::{
 };
 use crate::{bump_generation, MapPlan};
 use core::sync::atomic::{Ordering::*, *};
+// Userspace program fds are encoded below the empty-entry sentinel (-1).
 const fn prog_entry(fd: i32) -> i32 {
     (-2i32).wrapping_sub(fd)
 }
@@ -26,10 +27,8 @@ pub fn stride(value_size: u32) -> usize {
 }
 impl MapPlan {
     fn slot(&self, d: ShmSlice, key: u32, cpu: i32) -> Result<Data, i64> {
-        let offset = match self.ty {
-            PERCPU_ARRAY => self.cpu_offset(cpu)?,
-            _ => 0,
-        };
+        let per_cpu = self.ty == PERCPU_ARRAY;
+        let offset = if per_cpu { self.cpu_offset(cpu)? } else { 0 };
         return_if!(self.size == 0, Err(-EINVAL));
         return_if!(key >= self.entries || d.0.is_empty(), Err(-ENOENT));
         let off = key as usize * self.width() + offset;

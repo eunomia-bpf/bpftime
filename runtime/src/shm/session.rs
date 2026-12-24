@@ -11,7 +11,7 @@ pub fn lock_path(name: &[u8]) -> [u8; 256] {
     let name = if name.is_empty() { b"default" } else { name };
     let prefix = b"/tmp/bpftime-shm-";
     let suffix = b".lock";
-    let n = name.len().min(path.len() - prefix.len() - suffix.len() - 1);
+    let n = path.len() - prefix.len() - suffix.len() - 1;
     let clean = name.iter().take(n).map(|&c| match c {
         b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
         _ => b'_',
@@ -24,10 +24,8 @@ pub fn lock_path(name: &[u8]) -> [u8; 256] {
 // Accept one POSIX SHM component, with or without a leading slash.
 pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
     let name = name.strip_prefix(b"/").unwrap_or(name);
-    return_if!(
-        matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.len() > 255,
-        -sys::EINVAL as i32
-    );
+    let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
+    return_if!(invalid || name.len() > 255, -sys::EINVAL as i32);
     #[cfg(target_os = "linux")]
     let prefix = b"/dev/shm/";
     #[cfg(not(target_os = "linux"))]

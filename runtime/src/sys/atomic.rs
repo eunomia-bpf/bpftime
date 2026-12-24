@@ -7,6 +7,7 @@ pub fn fail(err: &mut i32, code: i64) -> Data {
     *err = code as i32;
     ptr::null_mut()
 }
+/// A null four-byte key restarts iteration at the first entry.
 pub unsafe fn read_key(key: Key) -> u32 {
     return_if!(key.is_null(), u32::MAX);
     let mut n = 0u32;
