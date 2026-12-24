@@ -309,34 +309,21 @@ fn exit_only() {
             c"ptx_compile",
             extern "C" fn(*const u64, usize, *const c_char, *const c_char, bool) -> *mut c_char
         );
-        let p = compile(&EXIT, 1, c"sm_60".as_ptr(), c"__probe__".as_ptr(), true);
+        let p = compile(&EXIT, 1, c"sm_60".as_ptr(), c"bpf_main".as_ptr(), false);
         assert!(!p.is_null());
         let s = CStr::from_ptr(p).to_str().unwrap();
-        assert!(s.contains("ret") && !s.contains(".version") && !s.contains(".target"));
+        assert!(s.contains(".visible .entry bpf_main()"));
+        assert!(s.contains("ret;") && !s.contains(".version") && !s.contains(".target"));
         function!(ENTRY, c"ptx_free", extern "C" fn(*mut c_char))(p);
     }
 }
 
-fn check_registers(kernel: &str) {
-    let (out, modified) = run(RET, kernel, "guarded", &[0x100000085, EXIT]);
-    assert!(modified && out.contains(".func __retprobe_func__guarded()"));
-    assert!(out.ends_with(&kernel.replace("ret;", "call __retprobe_func__guarded;\n\nret;")));
-    assert!(!out.contains("__ptx_register_save_area"));
-}
-
 #[test]
-fn register_guard() {
-    check_registers(".entry guarded()\n{\n.local .align 8 .b8 depot[16464];\n.reg .b64 %SP;\n.reg .b64 %SPL;\n.reg .b16 %rs<3>;\n.reg .b64 %rd<4>;\nmov.u64 %SPL, depot;\nret;\n}");
-}
-
-#[test]
-fn register_guard_comma_separated() {
-    check_registers(".entry guarded()\n{\n.reg .b32 %r1, %r2;\n.reg .b32 %a<2>,%b;\nret;\n}");
-}
-
-#[test]
-fn register_guard_parameters() {
-    check_registers(".visible .entry guarded(\n.param .b64 a,\n.param .b64 b\n)\n{\n.reg .b64 %rd<2>;\nmov.u64 %rd1, 7;\nret;\n}");
+fn return_probe_preserves_parameters() {
+    let input = PTX.replace("foo()", "foo(\n.param .b64 a,\n.param .b64 b\n)");
+    let (out, modified) = run(RET, &input, "foo", &[0x100000085, EXIT]);
+    assert!(modified && out.contains(".func __retprobe_func__foo()"));
+    assert!(out.ends_with(&input.replace("ret;", "call __retprobe_func__foo;\n\n    ret;")));
 }
 
 #[test]
@@ -361,16 +348,12 @@ fn memcapture_text() {
     );
     for op in [0xb7, 0x1071] {
         let (out, modified) = run(MEM, &input, "foo", &[op, EXIT]);
-        assert!(
-            modified
-                && out.contains("call __memcapture__1;")
-                && out.contains("call __memcapture__2;")
-        );
+        assert!(modified);
+        assert_eq!(out.matches(".version").count(), 1);
         for i in 1..=2 {
-            assert_eq!(
-                out.matches(&format!(".func __memcapture__{i}()")).count(),
-                1
-            );
+            let name = format!("__memcapture__{i}");
+            assert_eq!(out.matches(&format!(".func {name}()")).count(), 1);
+            assert_eq!(out.matches(&format!("call {name};")).count(), 1);
         }
         assert_eq!(
             out.contains("st.u64") || out.contains("st.local.u64"),

@@ -172,10 +172,13 @@ fn extracted_ptx_preserves_latin1_line_info() {
 
 pub(crate) fn trampoline(body: &str) -> String {
     let header = include_str!("../trampoline_ptx.h");
-    let (_, start) = header.split_once("R\"(").unwrap();
-    let (code, _) = start.rsplit_once(")\";").unwrap();
-    let lines = code.lines().chain(body.lines());
-    crate::protocol::headers(lines, code.len() + body.len(), true)
+    let (_, body_start) = header.split_once("R\"(").unwrap();
+    let (code, _) = body_start.rsplit_once(")\";").unwrap();
+    crate::protocol::headers(
+        code.lines().chain(body.lines()),
+        code.len() + body.len(),
+        true,
+    )
 }
 
 #[test]
