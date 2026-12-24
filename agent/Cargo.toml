@@ -14,6 +14,7 @@ bpftime_trap = { path = "../attach/trap_uprobe_attach_impl", optional = true }
 bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
 bpftime_runtime = { path = "../runtime", features = ["std"] }
 bpftime_attach_base = { path = "../attach/base_attach_impl" }
+bpftime_attach_common = { path = "../attach/common" }
 
 [lints]
 workspace = true
@@ -31,7 +32,6 @@ path = "test/preload_test.rs"
 required-features = ["preload"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bpftime_attach_common = { path = "../attach/common" }
 bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }
 
 [build-dependencies]
