@@ -49,9 +49,19 @@ pub(super) fn query(fd: i32) -> Option<Info> {
     let mut len = size_of::<Info>() as u32;
     (unsafe { bpf_obj_get_info_by_fd(fd, &mut info, &mut len) } == 0).then_some(info)
 }
-// Shared ABI: type, width, size, count, id, CPUs, slot, copies, cursor.
+// Shared header followed by dense array elements or rotating lookup copies.
 #[repr(C)]
-struct Map(i32, usize, u32, u32, i32, i32, u32, u32, AtomicUsize);
+struct Map {
+    ty: i32,
+    width: usize,
+    value_size: u32,
+    max_entries: u32,
+    id: i32,
+    cpus: i32,
+    slot: u32,
+    copies: u32,
+    cursor: AtomicUsize,
+}
 fn stride(size: u32) -> usize {
     (size as usize + 7) & !7
 }
@@ -69,27 +79,57 @@ fn layout(a: Attr) -> (usize, usize, i32) {
 }
 fn map(slot: u32, a: Attr) -> Map {
     let id = a.kernel_bpf_map_id as i32;
-    let (bytes, slots, cpus) = layout(a);
-    let (ty, mut size, mut count) = (a.ty, a.value_size, a.max_ents);
-    if id > 0 && (ty != ARRAY || size == 0 || count == 0) {
-        if let Some([_, _, _, width, n, _]) = open(id).ok().and_then(|fd| query(fd.as_raw())) {
-            size = width;
-            count = if ty == ARRAY { n } else { count };
+    let (width, copies, cpus) = layout(a);
+    let mut m = Map {
+        ty: a.ty,
+        width,
+        value_size: a.value_size,
+        max_entries: a.max_ents,
+        id,
+        cpus,
+        slot,
+        copies: copies as u32,
+        cursor: AtomicUsize::new(0),
+    };
+    if id > 0 && (m.ty != ARRAY || m.value_size == 0 || m.max_entries == 0) {
+        if let Some([_, _, _, size, count, _]) = open(id).ok().and_then(|fd| query(fd.as_raw())) {
+            m.value_size = size;
+            if m.ty == ARRAY {
+                m.max_entries = count;
+            }
         }
     }
-    let next = AtomicUsize::new(0);
-    Map(ty, bytes, size, count, id, cpus, slot, slots as u32, next)
+    m
 }
-// Publish id and fd+1 together. Only BUSY or the last retiring pin writes
-// the mapping. Readers pin before loading the handle and keep it through use.
 const BUSY: u64 = u64::MAX;
 const RETIRED: u32 = 1 << 31;
-type Array = (Option<MappedRegion>, u32, u32, bool);
-const EMPTY: Array = (None, 0, 0, false);
-struct Local(AtomicU64, AtomicU32, UnsafeCell<Array>);
+struct Array {
+    region: Option<MappedRegion>,
+    value_size: u32,
+    max_entries: u32,
+    readonly: bool,
+}
+const EMPTY: Array = Array {
+    region: None,
+    value_size: 0,
+    max_entries: 0,
+    readonly: false,
+};
+struct Local {
+    handle: AtomicU64, // Publish id and fd+1 together.
+    users: AtomicU32,
+    array: UnsafeCell<Array>,
+}
+// Only BUSY or the last retiring pin writes the mapping. Readers pin before
+// loading the handle and keep it through use.
 unsafe impl Sync for Local {}
-static LOCAL: [Local; SLOTS] =
-    [const { Local(AtomicU64::new(0), AtomicU32::new(0), UnsafeCell::new(EMPTY)) }; SLOTS];
+static LOCAL: [Local; SLOTS] = [const {
+    Local {
+        handle: AtomicU64::new(0),
+        users: AtomicU32::new(0),
+        array: UnsafeCell::new(EMPTY),
+    }
+}; SLOTS];
 static LOCAL_END: AtomicUsize = AtomicUsize::new(0);
 fn local_slot(slot: u32) -> Option<&'static Local> {
     let i = slot as usize;
@@ -102,22 +142,22 @@ fn local_slot(slot: u32) -> Option<&'static Local> {
 struct Pin(&'static Local);
 impl Drop for Pin {
     fn drop(&mut self) {
-        let Pin(slot @ Local(_, users, _)) = *self;
-        slot.reset_if(users.fetch_sub(1, AcqRel) == RETIRED + 1);
+        let Pin(slot) = *self;
+        slot.reset_if(slot.users.fetch_sub(1, AcqRel) == RETIRED + 1);
     }
 }
 impl Local {
     fn retire(&self) {
-        self.reset_if(self.1.fetch_or(RETIRED, AcqRel) == 0);
+        self.reset_if(self.users.fetch_or(RETIRED, AcqRel) == 0);
     }
     fn reset_if(&self, last: bool) {
         return_if!(!last);
-        self.clear(self.0.swap(0, Relaxed));
-        self.1.store(0, Release);
+        self.clear(self.handle.swap(0, Relaxed));
+        self.users.store(0, Release);
     }
     fn clear(&self, h: u64) {
         return_if!(h == 0);
-        unsafe { *self.2.get() = EMPTY };
+        unsafe { *self.array.get() = EMPTY };
         let fd = (h as u32 - 1) as i32;
         // A host may have reused the descriptor number.
         if query(fd).is_some_and(|i| i[1] == (h >> 32) as u32) {
@@ -125,43 +165,51 @@ impl Local {
         }
     }
     fn get_or_open(&self, id: i32, make: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
-        let Local(handle, users, _) = self;
-        let h = handle.load(SeqCst);
+        let h = self.handle.load(SeqCst);
         return_if!(h == BUSY, Err(-EBUSY));
         return_if!(h != 0 && (h >> 32) as i32 == id, Ok((h as u32 - 1) as i32));
-        let claim = handle.compare_exchange(h, BUSY, SeqCst, Acquire);
+        let claim = self.handle.compare_exchange(h, BUSY, SeqCst, Acquire);
         claim.map_err(|_| -EBUSY)?;
-        if h != 0 && users.load(SeqCst) > 1 {
-            handle.store(h, Release);
+        if h != 0 && self.users.load(SeqCst) > 1 {
+            self.handle.store(h, Release);
             return Err(-EBUSY);
         }
         self.clear(h);
         let fd = make().map(Fd::into_raw);
         let h = fd.map_or(0, |f| ((id as u64) << 32) | (f as u64 + 1));
-        handle.store(h, Release);
+        self.handle.store(h, Release);
         fd
     }
 }
 impl Map {
     fn local(&self) -> Result<(Pin, i32), i32> {
-        let Map(ty, _, size, _, id, _, slot, ..) = *self;
-        let l @ Local(_, users, region) = local_slot(slot).ok_or(-ENOSPC)?;
-        users
+        let local = local_slot(self.slot).ok_or(-ENOSPC)?;
+        local
+            .users
             .try_update(SeqCst, Acquire, |n| (n < RETIRED - 1).then_some(n + 1))
             .map_err(|_| -EBUSY)?;
-        let pin = Pin(l);
-        let fd = l.get_or_open(id, || {
-            let fd = open(id)?;
-            if ty == ARRAY {
+        let pin = Pin(local);
+        let fd = local.get_or_open(self.id, || {
+            let fd = open(self.id)?;
+            if self.ty == ARRAY {
                 let raw = fd.as_raw();
-                let array = query(raw).map(|[_, _, _, size, count, flags]| {
-                    let ro = flags & 128 != 0; // BPF_F_RDONLY_PROG
-                    let len = stride(size) * count as usize; // u32 operands fit LP64
-                    let prot = if ro { 1 } else { 3 };
+                let array = query(raw).map(|[_, _, _, value_size, max_entries, flags]| {
+                    let readonly = flags & 128 != 0; // BPF_F_RDONLY_PROG
+                    let len = stride(value_size) * max_entries as usize; // u32 operands fit LP64
+                    let prot = if readonly { 1 } else { 3 };
                     let region = unsafe { MappedRegion::map(0, len, prot, 1, raw) };
-                    (region.filter(|m| !m.as_ptr().is_null()), size, count, ro)
+                    Array {
+                        region: region.filter(|m| !m.as_ptr().is_null()),
+                        value_size,
+                        max_entries,
+                        readonly,
+                    }
                 });
-                unsafe { *region.get() = array.unwrap_or((None, size, 0, false)) };
+                let array = array.unwrap_or(Array {
+                    value_size: self.value_size,
+                    ..EMPTY
+                });
+                unsafe { *local.array.get() = array };
             }
             Ok(fd)
         })?;
@@ -178,47 +226,62 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
     return_if!(matches!(ty, PERF | ARRAY) && k.is_null(), Err(-EINVAL));
     let index = || unsafe { k.cast::<u32>().read_unaligned() };
     if ty == PERF {
-        let (i, count) = (index(), unsafe { (*p.cast::<Perf>()).1 });
+        let (i, count) = (index(), unsafe { (*p.cast::<Perf>()).cpu_count });
         return_if!(i > i32::MAX as u32 || i >= count, Err(-EINVAL));
         return Ok(p.cast());
     }
     return_if!(matches!(op, Update(v, _) if v.is_null()), Err(-EINVAL));
     let m = unsafe { &*p.cast::<Map>() };
-    let Map(kind, bytes, size, count, id, cpus, _, slots, ref cursor) = *m;
     let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
     let (pin, fd);
-    let (base, size, count, step, ro) = if kind == ARRAY && id <= 0 {
-        (values, size, count, size as usize, false)
+    let (base, size, count, step, ro) = if m.ty == ARRAY && m.id <= 0 {
+        (
+            values,
+            m.value_size,
+            m.max_entries,
+            m.value_size as usize,
+            false,
+        )
     } else {
         (pin, fd) = m.local()?;
-        let Pin(Local(_, _, array)) = pin;
-        let (region, width, n, ro) = unsafe { &*array.get() };
-        let Some(region) = region else {
-            let size = if kind == ARRAY { *width } else { size };
+        let Pin(local) = pin;
+        let array = unsafe { &*local.array.get() };
+        let Some(region) = &array.region else {
             let mut dst = null_mut();
             let rc = match op {
                 Update(v, f) => unsafe { bpf_map_update_elem(fd, k, v, f) },
                 Delete => unsafe { bpf_map_delete_elem(fd, k) },
                 Lookup => {
-                    let slots = slots as usize;
-                    let need = stride(size).saturating_mul(cpus as usize);
-                    let total = bytes.saturating_mul(slots);
+                    let size = if m.ty == ARRAY {
+                        array.value_size
+                    } else {
+                        m.value_size
+                    };
+                    let copies = m.copies as usize;
+                    let need = stride(size).saturating_mul(m.cpus as usize);
+                    let total = m.width.saturating_mul(copies);
                     let fits =
-                        (1..=bytes).contains(&need) && (1..=isize::MAX as usize).contains(&total);
+                        (1..=m.width).contains(&need) && (1..=isize::MAX as usize).contains(&total);
                     return_if!(!fits, Err(-EINVAL));
-                    let cur = cursor.fetch_add(1, Relaxed);
-                    dst = values.wrapping_add(cur % slots * bytes);
+                    let cur = m.cursor.fetch_add(1, Relaxed);
+                    dst = values.wrapping_add(cur % copies * m.width);
                     let rc = unsafe { bpf_map_lookup_elem(fd, k, dst) };
                     if rc != 0 {
                         let next = cur.wrapping_add(1);
-                        let _ = cursor.compare_exchange(next, cur, Relaxed, Relaxed);
+                        let _ = m.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
                     }
                     rc
                 }
             };
             return (rc == 0).then_some(dst).ok_or(rc);
         };
-        (region.as_ptr(), *width, *n, stride(*width), *ro)
+        (
+            region.as_ptr(),
+            array.value_size,
+            array.max_entries,
+            stride(array.value_size),
+            array.readonly,
+        )
     };
     let i = index();
     return_if!(i >= count, Err(-ENOENT));
@@ -243,8 +306,8 @@ pub(super) static HOOKS: KernelHooks = unsafe {
     KernelHooks {
         size: |a| {
             return_if!(a.ty == PERF, size_of::<Perf>());
-            let (width, slots, _) = layout(a);
-            size_of::<Map>().saturating_add(width.saturating_mul(slots.max(1)))
+            let (width, copies, _) = layout(a);
+            size_of::<Map>().saturating_add(width.saturating_mul(copies.max(1)))
         },
         init: |slot, a, p| {
             let (slot, id) = (slot as u32, a.kernel_bpf_map_id as i32);
@@ -256,7 +319,7 @@ pub(super) static HOOKS: KernelHooks = unsafe {
         drop: |ty, p| {
             if ty == PERF {
                 perf::destroy(&*p.cast());
-            } else if let Some(l) = local_slot((*p.cast::<Map>()).6) {
+            } else if let Some(l) = local_slot((*p.cast::<Map>()).slot) {
                 l.retire();
             }
         },
@@ -265,8 +328,8 @@ pub(super) static HOOKS: KernelHooks = unsafe {
         delete: |t, p, k| access(t, p, k, Delete).err().map_or(0, i64::from),
         next: |ty, p, k, out| {
             let count = match ty {
-                PERF => (*p.cast::<Perf>()).1,
-                ARRAY => (*p.cast::<Map>()).3,
+                PERF => (*p.cast::<Perf>()).cpu_count,
+                ARRAY => (*p.cast::<Map>()).max_entries,
                 _ => {
                     let local = (*p.cast::<Map>()).local();
                     return local.map_or_else(|e| e, |(_pin, fd)| bpf_map_get_next_key(fd, k, out));
@@ -289,12 +352,12 @@ pub(super) static HOOKS: KernelHooks = unsafe {
         after_fork: || {
             // No other thread survives. Forget interrupted writes without dropping them.
             let used = LOCAL.iter().take(LOCAL_END.load(Relaxed));
-            for Local(handle, users, array) in used.filter(|l| l.1.load(Relaxed) != 0) {
-                if matches!(handle.load(Relaxed), 0 | BUSY) {
-                    array.get().write(EMPTY);
-                    handle.store(0, Relaxed);
+            for local in used.filter(|l| l.users.load(Relaxed) != 0) {
+                if matches!(local.handle.load(Relaxed), 0 | BUSY) {
+                    local.array.get().write(EMPTY);
+                    local.handle.store(0, Relaxed);
                 }
-                users.store(0, Relaxed);
+                local.users.store(0, Relaxed);
             }
         },
     }
@@ -419,9 +482,8 @@ pub(super) mod tests {
             assert_ne!(p as isize, -1);
             (HOOKS.init)(slot, a, p);
             let m = &*p.cast::<Map>();
-            let Map(_, bytes, _, _, _, _, _, slots, _) = *m;
-            assert_eq!(bytes, width);
-            assert_eq!(len, size_of::<Map>() + width * slots as usize);
+            assert_eq!(m.width, width);
+            assert_eq!(len, size_of::<Map>() + width * m.copies as usize);
             drop(m.local().unwrap()); // Publish the descriptor before racing lookups.
             assert!(width.is_multiple_of(8));
             let map = AtomicPtr::new(p);
@@ -438,8 +500,7 @@ pub(super) mod tests {
     #[test]
     fn concurrent_nested_lookups_preserve_live_results() {
         with_map(14, HASH, 8, 8, |m, get| {
-            let Map(.., slots, _) = *m;
-            assert_eq!(slots, 256);
+            assert_eq!(m.copies, 256);
             let barrier = Barrier::new(16);
             thread::scope(|scope| {
                 for id in 0..16u64 {
@@ -476,7 +537,7 @@ pub(super) mod tests {
                 assert!(get(bad.cast()).is_none());
                 assert_eq!(errno(), EFAULT);
             }
-            assert_eq!(m.8.load(Relaxed), 1);
+            assert_eq!(m.cursor.load(Relaxed), 1);
             assert_eq!(live[0].load(Relaxed), key);
         });
     }
@@ -486,8 +547,7 @@ pub(super) mod tests {
         const WIDTH: usize = 96 * 1024;
         for (ty, size) in [(HASH, 96 * 1024), (PERCPU, 24 * 1024 - 1)] {
             with_map(16, ty, size, WIDTH, |m, get| {
-                let Map(.., slots, _) = *m;
-                assert_eq!(slots, 16);
+                assert_eq!(m.copies, 16);
                 let [a, b] =
                     [0x35u8, 0x87].map(|byte| get(std::vec![byte; WIDTH].as_ptr()).unwrap());
                 assert_eq!(b.as_ptr().addr() - a.as_ptr().addr(), WIDTH);
@@ -515,7 +575,7 @@ pub(super) mod tests {
                     })
                 });
                 assert_eq!(parent[0].load(Relaxed), 1023);
-                assert_eq!(m.8.load(Relaxed), 1025);
+                assert_eq!(m.cursor.load(Relaxed), 1025);
             });
         }
     }
@@ -526,16 +586,16 @@ pub(super) mod tests {
         let (pin, fd) = m.local().unwrap();
         thread::spawn(move || {
             child_succeeds(|| {
-                LOCAL[m.6 as usize].retire();
+                LOCAL[m.slot as usize].retire();
                 m.local().is_ok()
             })
         })
         .join()
         .unwrap();
         assert_eq!(query(fd).unwrap()[1], 41);
-        let Pin(Local(_, users, _)) = pin;
-        assert_eq!(users.load(Acquire), 1);
-        pin.0.retire();
+        let Pin(local) = pin;
+        assert_eq!(local.users.load(Acquire), 1);
+        local.retire();
         drop(pin);
     }
 
@@ -544,10 +604,9 @@ pub(super) mod tests {
         let m = map(12, attr(HASH, 4, 2));
         let (pin, fd) = m.local().unwrap();
         thread::spawn(move || {
-            let Map(ty, bytes, size, count, _, cpus, slot, slots, next) = m;
-            let next = Map(ty, bytes, size, count, 42, cpus, slot, slots, next);
+            let next = Map { id: 42, ..m };
             assert_eq!(next.local().err(), Some(-EBUSY));
-            LOCAL[next.6 as usize].retire();
+            LOCAL[next.slot as usize].retire();
             assert_eq!(next.local().err(), Some(-EBUSY));
         })
         .join()
@@ -555,7 +614,7 @@ pub(super) mod tests {
         assert_eq!(query(fd).unwrap()[1], 41);
         assert_eq!(INFO_FD.take(), Some(fd));
         drop(pin);
-        assert_eq!(LOCAL[12].0.load(Acquire), 0);
+        assert_eq!(LOCAL[12].handle.load(Acquire), 0);
         assert_eq!(INFO_FD.take(), Some(fd));
     }
 
@@ -580,7 +639,7 @@ pub(super) mod tests {
         assert_eq!(slot.get_or_open(next, || Err(-ENOENT)), Err(-ENOENT));
         assert_eq!(INFO_FD.take(), Some(old));
         assert_ne!(std::fs::read_link(path).ok(), Some(before));
-        assert_eq!(slot.0.load(Acquire), 0);
+        assert_eq!(slot.handle.load(Acquire), 0);
     }
 
     #[test]
@@ -612,7 +671,7 @@ pub(super) mod tests {
         let slot = &LOCAL[9];
         let published = slot
             .get_or_open(41, || {
-                assert_eq!(slot.0.load(Acquire), BUSY);
+                assert_eq!(slot.handle.load(Acquire), BUSY);
                 let reader = thread::spawn(|| LOCAL[9].get_or_open(41, || Err(-ENOENT)));
                 assert_eq!(reader.join().unwrap(), Err(-EBUSY));
                 open(41)
