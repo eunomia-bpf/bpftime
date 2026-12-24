@@ -16,6 +16,10 @@ const BPF: i64 = if cfg!(target_arch = "x86_64") {
     280
 };
 
+unsafe fn bpf<T>(cmd: i32, attr: &mut T) -> i64 {
+    unsafe { syscall(BPF, cmd, attr as *mut T, size_of_val(attr)) }
+}
+
 fn main() {
     const TOKEN_CREATE: i32 = 36;
     const PROG_LOAD: i32 = 5;
@@ -30,7 +34,7 @@ fn main() {
         let errno = __errno_location();
         let probe = syscall(BPF, TOKEN_CREATE, 0u64, 0usize);
         let probe_error = *errno;
-        let fd = syscall(BPF, PROG_LOAD, attr.as_mut_ptr(), size_of_val(&attr));
+        let fd = bpf(PROG_LOAD, &mut attr);
         let load_error = *errno;
         assert_eq!((probe, probe_error), (-1, 22));
         assert!(fd >= 0, "load failed with errno {load_error}");
@@ -53,8 +57,7 @@ fn check_dup() {
     const F_GETFL: i32 = 3;
     const ENOSPC: i32 = 28;
     let map = |entries: u32| unsafe {
-        let attr = [2u32, 4, 4, entries]; // Array of u32.
-        let fd = syscall(BPF, 0, attr.as_ptr(), size_of_val(&attr)) as i32;
+        let fd = bpf(0, &mut [2u32, 4, 4, entries]) as i32; // Array of u32.
         assert!(fd >= 0);
         OwnedFd::from_raw_fd(fd)
     };
@@ -79,8 +82,8 @@ fn check_dup() {
         let to = dst.as_raw_fd();
         let lookup = |fd: i32, key: u32| {
             let mut value = 0u32;
-            let attr = [fd as u64, &raw const key as u64, &raw mut value as u64, 0];
-            syscall(BPF, 1, attr.as_ptr(), size_of_val(&attr))
+            let mut attr = [fd as u64, &raw const key as u64, &raw mut value as u64, 0];
+            bpf(1, &mut attr)
         };
         assert_eq!((dup3(fd, to, 1), *__errno_location()), (-1, 22));
         assert_eq!(lookup(to, 1), 0); // Only the original map has key 1.

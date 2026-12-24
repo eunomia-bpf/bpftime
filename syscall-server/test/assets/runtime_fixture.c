@@ -8,24 +8,19 @@ atomic_bool process_attach_callbacks_suppressed;
 bool enter_callback(void) { return bpftime_enter_callback(); }
 
 static _Thread_local unsigned allocations;
-void *__real_malloc(size_t);
-void *__real_calloc(size_t, size_t);
-void *__real_realloc(void *, size_t);
-void *__wrap_malloc(size_t n)
-{
-	allocations++;
-	return __real_malloc(n);
-}
-void *__wrap_calloc(size_t n, size_t size)
-{
-	allocations++;
-	return __real_calloc(n, size);
-}
-void *__wrap_realloc(void *p, size_t n)
-{
-	allocations++;
-	return __real_realloc(p, n);
-}
+
+#define COUNT_ALLOC(name, params, args) \
+	void *__real_##name params; \
+	void *__wrap_##name params \
+	{ \
+		allocations++; \
+		return __real_##name args; \
+	}
+
+COUNT_ALLOC(malloc, (size_t n), (n))
+COUNT_ALLOC(calloc, (size_t n, size_t size), (n, size))
+COUNT_ALLOC(realloc, (void *p, size_t n), (p, n))
+
 unsigned allocation_count(void) { return allocations; }
 
 // Keep the platform-specific context layout on the native side.
