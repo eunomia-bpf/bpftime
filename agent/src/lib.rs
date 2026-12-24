@@ -78,7 +78,7 @@ fn exit(tid: usize, mut wait: impl FnMut() -> bool) -> bool {
         let current = STATE.load(Acquire);
         return_if!(current == EXITING, false);
         if matches!(current, IDLE | READY | STARTING) || current == tid {
-            return_if!(transition(current, EXITING).is_ok(), true);
+            return_if!(transition(current, EXITING).is_ok(), current != STARTING);
         }
         return_if!(!wait(), false);
     }
