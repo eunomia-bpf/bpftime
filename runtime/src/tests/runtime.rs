@@ -323,7 +323,9 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         p.ty = dispatch::PERCPU_ARRAY;
         p.size = 8;
         p.entries = 4;
+        err = 123;
         assert!(p.array_lookup(d, key(&0), -1, &mut err).is_null());
+        assert_eq!(err, 123);
         assert!(p.array_lookup(d, key(&0), 0, &mut err).is_null());
         assert_eq!(err, -EINVAL as i32);
         assert_eq!(p.update(d, key(&0), v, 0, false), -EINVAL);

@@ -46,8 +46,8 @@ impl MapPlan {
     pub(crate) unsafe fn array_lookup(&self, d: ShmSlice, k: Key, cpu: i32, err: &mut i32) -> Data {
         let key = unsafe { read_key(k) };
         let kind = self.ty;
-        let err = match kind {
-            ARRAY | ARRAY_OF_MAPS => &mut 0,
+        let err = match (kind, cpu) {
+            (ARRAY | ARRAY_OF_MAPS, _) | (PERCPU_ARRAY, -1) => &mut 0,
             _ => err,
         };
         if matches!(kind, ARRAY | PERCPU_ARRAY) {
