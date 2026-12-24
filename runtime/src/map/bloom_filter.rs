@@ -1,9 +1,9 @@
 //! Bloom filter operations over caller-owned atomic bits.
 use crate::{
-    sys::{EINVAL, ENOENT},
+    sys::{ShmSlice, EINVAL, ENOENT},
     BloomFilter,
 };
-use core::sync::atomic::{AtomicU8, Ordering::*};
+use core::sync::atomic::Ordering::*;
 // Two hash blocks keep successive reads on the same eight-byte alignment.
 pub(crate) const CHUNK: usize = 24;
 
@@ -48,28 +48,30 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
         .clamp(64, 1 << 31)
         .next_power_of_two()
 }
-impl BloomFilter {
-    pub(crate) fn probe(
-        &self,
-        bits: &[AtomicU8],
-        chunks: impl Iterator<Item = [u8; CHUNK]> + Clone,
-        push: bool,
-    ) -> i64 {
+impl BloomFilter<'_> {
+    pub(crate) fn apply(&self, value: ShmSlice, flags: Option<u64>) -> i64 {
+        return_if!(
+            flags.is_some_and(|f| f != 0) || self.bits.0.is_empty(),
+            -EINVAL
+        );
+        let len = value.0.len() as u32;
+        let input = value.snapshot::<CHUNK>();
         for i in 0..self.nr_hashes {
+            let chunks = input.clone();
             let hash = if self.algo != 0 {
-                jhash(chunks.clone(), self.value_size, self.seed.wrapping_add(i))
+                jhash(chunks, len, self.seed.wrapping_add(i))
             } else {
                 let mut h = self.seed.wrapping_add(i.wrapping_mul(0x9e3779b9));
-                for byte in chunks.clone().flatten().take(self.value_size as usize) {
+                for byte in chunks.flatten().take(len as usize) {
                     h = h.wrapping_mul(33).wrapping_add(byte as u32);
                 }
                 h = (h ^ (h >> 16)).wrapping_mul(0x85ebca6b);
                 h = (h ^ (h >> 13)).wrapping_mul(0xc2b2ae35);
                 h ^ (h >> 16)
-            } & self.bit_mask;
-            let byte = some_or_return!(bits.get((hash >> 3) as usize), -EINVAL);
+            } & (self.bits.0.len() as u32 * 8 - 1);
+            let byte = some_or_return!(self.bits.0.get((hash >> 3) as usize), -EINVAL);
             let bit = 1 << (hash & 7);
-            if push {
+            if flags.is_some() {
                 byte.fetch_or(bit, Release);
             } else if byte.load(Acquire) & bit == 0 {
                 return -ENOENT;

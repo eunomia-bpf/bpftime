@@ -10,15 +10,10 @@ pub(crate) enum Wrap {
     /// Split the record across the end, keeping one byte free.
     Split,
 }
-pub(crate) struct Reservation {
-    pub offset: usize,
-    pub padding: usize,
-    pub end: u64,
-}
+record! { Reservation { offset:usize, padding:usize, end:u64 } }
 impl Ring {
-    pub fn new(data: *const u8, tail: *const u64, head: *const u64, cap: usize) -> Option<Self> {
-        (!data.is_null() && !tail.is_null() && !head.is_null() && cap.is_power_of_two())
-            .then_some(Self(cap))
+    pub fn new(cap: usize) -> Option<Self> {
+        cap.is_power_of_two().then_some(Self(cap))
     }
     pub fn record_size(header: usize, payload: usize) -> Option<usize> {
         align_up(header.checked_add(payload)?, 8)
@@ -38,16 +33,15 @@ impl Ring {
         wrap: Wrap,
     ) -> Result<Reservation, i64> {
         let (offset, remaining) = self.span(head);
-        let (padding, limit, invalid) = match wrap {
-            Wrap::Pad if size > self.0 => return Err(-E2BIG),
-            Wrap::Pad => (
-                if size > remaining { remaining } else { 0 },
-                self.0,
-                -ENOSPC,
-            ),
-            Wrap::Split if size > self.0 => return Err(-ENOSPC),
-            Wrap::Split => (0, self.0 - 1, -EINVAL),
+        let split = matches!(wrap, Wrap::Split);
+        return_if!(size > self.0, Err(if split { -ENOSPC } else { -E2BIG }));
+        let limit = self.0 - usize::from(split);
+        let padding = if !split && size > remaining {
+            remaining
+        } else {
+            0
         };
+        let invalid = if split { -EINVAL } else { -ENOSPC };
         let start = head.checked_add(padding as u64).ok_or(invalid)?;
         let used = start.checked_sub(tail).ok_or(invalid)?;
         return_if!(size > limit || used > (limit - size) as u64, Err(-ENOSPC));

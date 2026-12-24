@@ -145,13 +145,6 @@ fn init() -> bool {
         true
     })
 }
-/// # Safety
-/// The caller must hold the lifecycle lock for exclusive access to the startup configuration.
-pub(super) unsafe fn configure() {
-    let config = unsafe { &mut *bpftime_config() };
-    apply_config(config);
-    config.external_btf = utils::with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
-}
 // Recursive startup bypasses emulation on the initializing thread.
 static STARTER: AtomicPtr<ThreadState> = AtomicPtr::new(null_mut());
 fn starting() -> bool {

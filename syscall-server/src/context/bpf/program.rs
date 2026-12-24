@@ -113,7 +113,7 @@ pub(super) unsafe fn execute(
     len: usize,
     repeat: u32,
 ) -> Result<(u32, u32), i32> {
-    let h = handler_fields(fd, 3, |h| *h).ok_or(-EINVAL)?;
+    let h = handler_fields(fd, 3, |h| h.snapshot()).ok_or(-EINVAL)?;
     let insns = h.data();
     return_if!(
         insns.is_null() || h.aux == 0 || h.len / 8 != h.aux,

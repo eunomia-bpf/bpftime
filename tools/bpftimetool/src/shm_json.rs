@@ -238,7 +238,10 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         }
         4 => {
             info(format_args!("{EVENT} found at {fd}"));
-            record.insert("enabled".into(), Bool(h.enabled));
+            record.insert(
+                "enabled".into(),
+                Bool(h.enabled.load(core::sync::atomic::Ordering::Acquire)),
+            );
             let perf = perf_type(ty);
             let mut a = match ty {
                 1 => object!["cpu"=>id, "config"=>h.value as i64, "sample_type"=>h.aux as i32],

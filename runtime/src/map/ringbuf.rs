@@ -18,19 +18,6 @@ pub fn record_size(size: usize) -> Result<usize, i64> {
     return_if!(size >= DISCARD as usize, Err(-E2BIG));
     Ring::record_size(HEADER, size).ok_or(-E2BIG)
 }
-pub fn ring(data: *const u8, tail: *const u64, head: *const u64, size: u32) -> Option<Ring> {
-    let cap = size as usize;
-    (data as usize).checked_add(cap)?;
-    return_if!(
-        !data.cast::<u32>().is_aligned()
-            || !tail.is_aligned()
-            || !head.is_aligned()
-            || cap < HEADER,
-        None
-    );
-    Ring::new(data, tail, head, cap)
-}
-
 // The private cursor and in-flight claims fit in the producer page after
 // the mapped head. Only the interval from reserve to BUSY needs a slot.
 const SLOTS: usize = 128;
@@ -38,17 +25,8 @@ const SHIFT: u32 = SLOTS.trailing_zeros() - 3;
 const fn position(cursor: u64) -> u64 {
     (cursor >> SHIFT) & !7
 }
-#[repr(C)]
-pub struct Claims {
-    cursor: AtomicU64,
-    slots: [Claim; SLOTS],
-}
-#[repr(C)]
-pub struct Claim {
-    pub owner: AtomicU64,
-    pub start: AtomicU64,
-    end: AtomicU64,
-}
+record! { Claims { cursor:AtomicU64, slots:[Claim;SLOTS] } }
+record! { Claim { owner:AtomicU64, start:AtomicU64, end:AtomicU64 } }
 impl Claim {
     pub fn release(&self) {
         self.owner.store(0, Release);
@@ -146,9 +124,21 @@ impl Claims {
             }
         }
     }
-    pub fn gap(&self, pos: u64) -> Option<(u64, &Claim)> {
+    // A dying writer can publish via head or tag. Recheck both before skipping.
+    pub fn recover(
+        &self,
+        pos: u64,
+        head: &AtomicU64,
+        tag: &AtomicU64,
+    ) -> Option<Option<(u64, &Claim)>> {
+        return_if!(self.position() <= pos, None);
+        let ready = || {
+            let end = tag.load(Acquire);
+            end > pos && end & 7 == 0
+        };
+        return_if!(ready(), Some(None));
         self.confirm();
-        self.slots.iter().find_map(|c| {
+        let gap = self.slots.iter().find_map(|c| {
             let end = c.end.load(Acquire);
             let owner = c.owner.load(Acquire);
             (end > pos
@@ -156,6 +146,7 @@ impl Claims {
                 && abandoned(owner)
                 && c.owner.load(Acquire) == owner)
                 .then_some((end, c))
-        })
+        })?;
+        (!ready() && head.load(Acquire) == pos).then_some(Some(gap))
     }
 }

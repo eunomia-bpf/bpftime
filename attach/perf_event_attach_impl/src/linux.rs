@@ -120,9 +120,11 @@ impl Spec {
         matches!(sw.config, 0 | 1).then_some(Self {
             prog,
             config: sw.config,
-            target: sw.target_pid,
-            rate: sw.sample_period_or_freq,
-            freq: sw.is_freq,
+            target: sw.target_pid.load(core::sync::atomic::Ordering::Acquire),
+            rate: sw
+                .sample_period_or_freq
+                .load(core::sync::atomic::Ordering::Acquire),
+            freq: sw.is_freq.load(core::sync::atomic::Ordering::Acquire),
         })
     }
 }

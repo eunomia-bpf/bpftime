@@ -390,6 +390,8 @@ fn fork_and_owner_death() {
     let (c, ring) = (Collector::default(), session.ring());
     let reopen = || unsafe {
         bpftime_destroy_global_shm();
+        assert_eq!(bpftime_mode(), 0);
+        assert!(state_mapping().is_none());
         bpftime_initialize_global_shm(1);
     };
     Child::start(|| {

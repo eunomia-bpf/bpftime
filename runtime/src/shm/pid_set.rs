@@ -4,33 +4,25 @@ use core::sync::atomic::{AtomicI32, Ordering::*};
 // A full table lets the caller reclaim dead processes and retry.
 pub fn insert(slots: &[AtomicI32], pid: i32) -> bool {
     loop {
-        let mut rest = slots.iter();
-        let empty = loop {
-            let slot = some_or_return!(rest.next(), false);
+        let mut free = None;
+        for slot in slots {
             match slot.load(Acquire) {
-                current if current == pid => return true,
-                0 => break slot,
+                old if old == pid => return true,
+                0 if free.is_none() => free = Some(slot),
                 _ => {}
             }
-        };
-        // After the first vacancy only duplicates matter. Rescan on a lost race.
-        return_if!(
-            rest.any(|s| s.load(Acquire) == pid)
-                || empty.compare_exchange(0, pid, AcqRel, Acquire).is_ok(),
-            true
-        );
+        }
+        let slot = some_or_return!(free, false);
+        return_if!(slot.compare_exchange(0, pid, AcqRel, Acquire).is_ok(), true);
     }
 }
 
 // Racing inserts and removals can transiently leave more than one match.
 pub fn remove(slots: &[AtomicI32], pid: i32) -> bool {
-    let mut removed = false;
-    for slot in slots {
-        if slot.load(Acquire) == pid && slot.compare_exchange(pid, 0, AcqRel, Acquire).is_ok() {
-            removed = true;
-        }
-    }
-    removed
+    slots.iter().fold(false, |removed, slot| {
+        removed
+            | (slot.load(Acquire) == pid && slot.compare_exchange(pid, 0, AcqRel, Acquire).is_ok())
+    })
 }
 
 // Only probe for stale PIDs on a full table. Never evict a reused slot.
