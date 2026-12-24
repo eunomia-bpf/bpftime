@@ -10,12 +10,12 @@ all: ../trampoline_ptx.h test
 ../trampoline_ptx.h: default_trampoline-cuda-nvptx64-nvidia-cuda-$(PTX_TARGET_ARCH).s
 	@echo "Generating trampoline_ptx.h..."
 	@echo 'static const char TRAMPOLINE_PTX[] = R"(' > $@
-	@cat $< >> $@
+	@sed 's/[[:blank:]]*$$//' $< >> $@
 	@echo ')";' >> $@
 	@echo "Generated $@"
 
 default_trampoline-cuda-nvptx64-nvidia-cuda-$(PTX_TARGET_ARCH).s: default_trampoline.cu
-	$(CLANG) --cuda-device-only -S $< -Wall --cuda-gpu-arch=$(PTX_TARGET_ARCH) -O2 $(CLANG_FLAGS)
+	$(CLANG) --cuda-device-only -S $< -Wall --cuda-gpu-arch=$(PTX_TARGET_ARCH) -Oz $(CLANG_FLAGS)
 
 # compile it to exec for test
 test: default_trampoline.cu ../trampoline_ptx.h
