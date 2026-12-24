@@ -255,18 +255,18 @@ def validate_decisions(text: str) -> list[str]:
     return errors
 
 
-
-
 TEST_PATCH_RE = re.compile(
     r"(?:-fpatchable-function-entry\b"
-    r"|sed\s+-i\b[^\n]*\bexample/"
-    r"|\b(?:patch|git\s+apply)\b[^\n]*(?:\bexample/|selftests/bpf)"
+    r"|sed\s+-i\b[^\n]*(?:\bexample/|selftests/bpf|\$KS/)"
+    r"|\b(?:patch|git\s+apply)\b[^\n]*(?:\bexample/|selftests/bpf|\$KS/)"
     r"|progs/pyperf180\.c)"
 )
 BG_THREAD_RE = re.compile(
     r"\b(?:std::thread::spawn|thread::spawn|std::thread::Builder|thread::Builder|pthread_create)\s*[(<:]"
 )
 RUSTFMT_SKIP_RE = re.compile(r"#!?\[\s*(?:core::)?rustfmt::skip\s*\]")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(.*\btest\b.*\)\s*\]")
 DIFF_EXEMPT = {
     ".github/scripts/check_pr_template.py",
     ".github/pull_request_template.md",
@@ -274,86 +274,164 @@ DIFF_EXEMPT = {
 }
 
 
-def _is_rust_test_file(path: str) -> bool:
+def _is_test_file(path: str) -> bool:
     parts = path.split("/")
     return (
         "tests" in parts
         or "unit-test" in parts
         or path.endswith("_test.rs")
         or path.endswith("/tests.rs")
+        or path.endswith("_test.cpp")
+        or path.endswith("_test.c")
     )
+
+
+def _rust_cfg_test_lines(path: Path) -> set[int]:
+    """Return 1-based line numbers belonging to #[cfg(...test...)] items/blocks."""
+    if not path.is_file():
+        return set()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    test_lines: set[int] = set()
+    pending_attr = False
+    in_item = False
+    brace_depth = 0
+    seen_brace = False
+    for lineno, raw in enumerate(lines, 1):
+        code = raw.split("//", 1)[0]
+        stripped = code.strip()
+        if not in_item:
+            if CFG_TEST_RE.search(code):
+                pending_attr = True
+                test_lines.add(lineno)
+                continue
+            if pending_attr:
+                test_lines.add(lineno)
+                if not stripped or stripped.startswith("#["):
+                    continue
+                opens = code.count("{")
+                closes = code.count("}")
+                if opens > 0:
+                    brace_depth = opens - closes
+                    seen_brace = True
+                    pending_attr = False
+                    if brace_depth > 0:
+                        in_item = True
+                elif ";" in code:
+                    pending_attr = False
+                else:
+                    in_item = True
+                    seen_brace = False
+                    brace_depth = 0
+        else:
+            test_lines.add(lineno)
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > 0:
+                seen_brace = True
+            brace_depth += opens - closes
+            if seen_brace and brace_depth <= 0:
+                in_item = False
+                seen_brace = False
+                brace_depth = 0
+            elif not seen_brace and ";" in code:
+                in_item = False
+    return test_lines
+
+
+def _git_diff_cmd(base_rev: str, extra: list[str]) -> tuple[str | None, str | None]:
+    try:
+        out = subprocess.check_output(
+            ["git", "diff", *extra, f"{base_rev}...HEAD"],
+            text=True,
+            errors="replace",
+            stderr=subprocess.PIPE,
+        )
+        return out, None
+    except subprocess.CalledProcessError as exc:
+        msg = (exc.stderr or str(exc)).strip()
+        return None, f"Failed to run git diff against base {base_rev!r}: {msg}"
 
 
 def validate_diff(base_rev: str) -> list[str]:
     """Enforce hard repository policy rules from DECISIONS.md on the git diff."""
     errors: list[str] = []
-    status_out = subprocess.check_output(
-        ["git", "diff", "--name-status", f"{base_rev}...HEAD"],
-        text=True,
-    )
+    status_out, err = _git_diff_cmd(base_rev, ["--name-status", "--no-renames"])
+    if err:
+        return [err]
+    assert status_out is not None
     for raw in status_out.splitlines():
         if not raw.strip():
             continue
         parts = raw.split("\t")
         st = parts[0]
-        path = parts[-1]
-        if path in ("rustfmt.toml", ".rustfmt.toml"):
+        for path in parts[1:]:
+            if Path(path).name in ("rustfmt.toml", ".rustfmt.toml"):
+                errors.append(
+                    f"Forbidden rustfmt configuration change: {path} "
+                    "(DECISIONS.md forbids modifying fmt rules)."
+                )
+        if st == "D" and parts[1].startswith("attach/rocm_attach_impl/"):
             errors.append(
-                f"Forbidden rustfmt configuration change: {path} "
-                "(DECISIONS.md forbids modifying fmt rules)."
-            )
-        if st == "D" and path.startswith("attach/rocm_attach_impl/"):
-            errors.append(
-                f"Forbidden deletion under attach/rocm_attach_impl/: {path} "
+                f"Forbidden deletion under attach/rocm_attach_impl/: {parts[1]} "
                 "(DECISIONS.md: ROCm must not be removed)."
             )
 
-    diff_out = subprocess.check_output(
-        ["git", "diff", "-U0", f"{base_rev}...HEAD"],
-        text=True,
-        errors="replace",
-    )
+    diff_out, err = _git_diff_cmd(base_rev, ["-U0", "--no-renames"])
+    if err:
+        return [err]
+    assert diff_out is not None
     cur_file = ""
-    in_cfg_test = False
+    new_lineno = 0
+    cfg_test_cache: dict[str, set[int]] = {}
     for line in diff_out.splitlines():
+        if line.startswith("diff --git "):
+            cur_file = ""
+            new_lineno = 0
+            continue
         if line.startswith("+++ b/"):
             cur_file = line[6:]
-            in_cfg_test = False
             continue
-        if line.startswith("@@ "):
-            in_cfg_test = False
+        if line.startswith("+++ /dev/null"):
+            cur_file = ""
+            continue
+        if m := HUNK_RE.match(line):
+            new_lineno = int(m.group(1))
             continue
         if not line.startswith("+") or line.startswith("+++"):
             continue
+        lineno = new_lineno
+        new_lineno += 1
+        if not cur_file or cur_file in DIFF_EXEMPT:
+            continue
         added = line[1:]
         stripped = added.lstrip()
-        if cur_file in DIFF_EXEMPT:
-            continue
+        code = added.split("//", 1)[0]
+        is_comment = stripped.startswith(("//", "/*", "*"))
         if cur_file.endswith(".rs"):
-            if stripped.startswith("#[cfg(test)]"):
-                in_cfg_test = True
-            if not stripped.startswith("//") and RUSTFMT_SKIP_RE.search(added):
+            if not is_comment and RUSTFMT_SKIP_RE.search(code):
                 errors.append(
-                    f"Forbidden rustfmt::skip attribute added in {cur_file}: {stripped[:80]!r}"
+                    f"Forbidden rustfmt::skip attribute added in {cur_file}:{lineno}: {stripped[:80]!r}"
                 )
-            in_prod_rt_or_attach = (
-                cur_file.startswith("runtime/src/")
-                or (cur_file.startswith("attach/") and "/src/" in cur_file)
-            )
-            if (
-                in_prod_rt_or_attach
-                and not _is_rust_test_file(cur_file)
-                and not in_cfg_test
-                and not stripped.startswith("//")
-                and BG_THREAD_RE.search(added)
-            ):
+        in_prod_rt_or_attach = (
+            cur_file.startswith("runtime/src/")
+            or (cur_file.startswith("attach/") and "/src/" in cur_file)
+        )
+        is_src_lang = cur_file.endswith((".rs", ".c", ".cc", ".cpp", ".h", ".hpp"))
+        if in_prod_rt_or_attach and is_src_lang and not _is_test_file(cur_file) and not is_comment:
+            if cur_file.endswith(".rs"):
+                if cur_file not in cfg_test_cache:
+                    cfg_test_cache[cur_file] = _rust_cfg_test_lines(Path(cur_file))
+                in_cfg_test = lineno in cfg_test_cache[cur_file]
+            else:
+                in_cfg_test = False
+            if not in_cfg_test and BG_THREAD_RE.search(code):
                 errors.append(
-                    f"Forbidden background thread spawn added in production code {cur_file}: {stripped[:80]!r}"
+                    f"Forbidden background thread spawn added in production code {cur_file}:{lineno}: {stripped[:80]!r}"
                 )
-        if cur_file.startswith(".github/") or cur_file.startswith("scripts/"):
+        if (cur_file.startswith(".github/") or cur_file.startswith("scripts/")) and not cur_file.endswith(".md"):
             if not stripped.startswith("#") and TEST_PATCH_RE.search(added):
                 errors.append(
-                    f"Forbidden kernel-selftest or example patch pattern added in {cur_file}: {stripped[:80]!r}"
+                    f"Forbidden kernel-selftest or example patch pattern added in {cur_file}:{lineno}: {stripped[:80]!r}"
                 )
     return errors
 
@@ -395,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return 1
-    target = args.decisions if args.decisions and not body_mode else args.template
+    target = args.template if body_mode else (args.decisions or args.diff_base)
     print(f"PASS: Markdown policy check satisfied for {target}.")
     return 0
 
