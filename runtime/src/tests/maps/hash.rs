@@ -20,9 +20,7 @@ fixture!(in_shm, fixed_capacity_flags_and_large_keys, || unsafe {
     let n = crate::map::hash::next_pow2(10) as u64;
     assert!(n > 10);
     create(FD, attr(HASH, 4, 8, 10));
-    let k = (0..)
-        .find(|&k| hash(k) % n == n - 1)
-        .unwrap_or_else(|| unreachable!());
+    let k = (0..).find(|&k| hash(k) % n == n - 1).unwrap();
     assert_eq!(put(FD, &k, &0x123456789abcdef0u64, ANY, false), 0);
     let mut first = 0u32;
     assert_eq!(next_key(FD, null(), out(&mut first)), 0);
@@ -57,29 +55,25 @@ fixture!(in_shm, fixed_capacity_flags_and_large_keys, || unsafe {
 fixture!(in_shm, striped_publication_erase_and_refill, || unsafe {
     create(FD, attr(HASH, 4, 8, 64));
     let observations = AtomicU32::new(0);
-    race(
-        4,
-        |i| {
-            for j in 0..48 {
-                let k = (j + i as u32 * 13) % 48;
-                let p = lookup(FD, &k, false);
-                if !p.is_null() {
-                    let v = read::<u64>(p);
-                    assert!(v == encode(k, 0) || v == encode(k, 1));
-                    observations.fetch_add(1, Relaxed);
-                }
+    let observe = |i| {
+        for j in 0..48 {
+            let k = (j + i * 13) % 48;
+            let p = lookup(FD, &k, false);
+            if !p.is_null() {
+                let v = read::<u64>(p);
+                assert!(v == encode(k, 0) || v == encode(k, 1));
+                observations.fetch_add(1, Relaxed);
             }
-        },
-        || {
-            parallel(4, |w| {
-                for round in 0..200 {
-                    for k in w * 12..w * 12 + 12 {
-                        retry_busy(|| put(FD, &k, &encode(k, round & 1), ANY, true));
-                    }
-                }
-            })
-        },
-    );
+        }
+    };
+    let publish = |w| {
+        for round in 0..200 {
+            for k in w * 12..w * 12 + 12 {
+                retry_busy(|| put(FD, &k, &encode(k, round & 1), ANY, true));
+            }
+        }
+    };
+    race(4, observe, || parallel(4, publish));
     assert!(observations.load(Relaxed) > 0);
     assert_eq!(count(), 48);
     for k in 0..48 {
@@ -148,8 +142,8 @@ fixture!(
         for kind in [HASH, LRU_HASH] {
             create(FD, attr(kind, 4, size, 65));
             let mut collisions = (0..).filter(|&k| hash(k).is_multiple_of(128));
-            let first = collisions.next().unwrap_or_else(|| unreachable!());
-            let second = collisions.next().unwrap_or_else(|| unreachable!());
+            let mut next = || collisions.next().unwrap();
+            let [first, second] = [next(), next()];
             assert_eq!(insert(first), 0);
             assert_eq!(insert(second), 0);
             fault(ptr(&first), false);
@@ -158,10 +152,7 @@ fixture!(
             assert_eq!(core::slice::from_raw_parts(saved, value.len()), value);
             fault(ptr(&first), true);
             for _ in 0..66 {
-                fault(
-                    ptr(&collisions.next().unwrap_or_else(|| unreachable!())),
-                    false,
-                );
+                fault(ptr(&next()), false);
             }
             assert_eq!(count(), 2);
             assert_eq!(keys(FD, 2).len(), 2);
@@ -222,56 +213,47 @@ fixture!(
             create(FD, attr(LRU_HASH, 4, 8, cap));
             let last = AtomicU32::new(cap - 1);
             let insert = |k: u32| assert_eq!(put(FD, &k, &1u64, ANY, false), 0);
-            for k in 0..cap {
-                insert(k)
-            }
-            race(
-                1,
-                |_| {
-                    let k = last.load(Relaxed);
-                    for d in 0..cap {
-                        lookup(FD, &(k - d), false);
-                    }
-                },
-                || {
-                    for k in cap..cap + 200_000 {
-                        insert(k);
-                        last.store(k, Relaxed)
-                    }
-                },
-            );
+            (0..cap).for_each(insert);
+            let touch = |_| {
+                let k = last.load(Relaxed);
+                for d in 0..cap {
+                    lookup(FD, &(k - d), false);
+                }
+            };
+            race(1, touch, || {
+                for k in cap..cap + 200_000 {
+                    insert(k);
+                    last.store(k, Relaxed)
+                }
+            });
             bpftime_close(FD);
         }
         create(FD, attr(LRU_HASH, 4, 65536, 64));
         let value = vec![0x5au8; 65536];
         let update = |k: u32, f, sys| put(FD, &k, &value[..], f, sys);
-        let mut victims = (0..).filter(|&k| hash(k) & 63 == 0).take(63);
-        let writer = victims.clone().next().unwrap_or_else(|| unreachable!());
-        let mut candidate = 0;
-        for k in &mut victims {
-            assert_eq!(update(k, ANY, true), 0);
-            candidate = k
-        }
-        let mut stream = (candidate + 1..).filter(|&k| hash(k) & 63 == 1);
-        let first_key = stream.next().unwrap_or_else(|| unreachable!());
-        assert_eq!(update(first_key, ANY, true), 0);
+        let stripe = |start, index| (start..).filter(move |&k| hash(k) & 63 == index);
+        let victims = stripe(0, 0).take(63);
+        let writer = victims.clone().next().unwrap();
+        let last = victims
+            .inspect(|&k| assert_eq!(update(k, ANY, true), 0))
+            .last()
+            .unwrap();
+        let mut stream = stripe(last + 1, 1);
+        assert_eq!(update(stream.next().unwrap(), ANY, true), 0);
         let started = AtomicBool::new(false);
-        race(
-            1,
-            |_| {
-                update(writer, EXIST, true);
-                started.store(true, Relaxed)
-            },
-            || {
-                while !started.load(Relaxed) {
-                    thread::yield_now()
-                }
-                for k in stream.take(1000) {
-                    let rc = update(k, ANY, false);
-                    assert!(rc == 0 || rc == -EBUSY);
-                }
-            },
-        );
+        let write = |_| {
+            update(writer, EXIST, true);
+            started.store(true, Relaxed)
+        };
+        race(1, write, || {
+            while !started.load(Relaxed) {
+                thread::yield_now()
+            }
+            for k in stream.take(1000) {
+                let rc = update(k, ANY, false);
+                assert!(rc == 0 || rc == -EBUSY);
+            }
+        });
     }
 );
 

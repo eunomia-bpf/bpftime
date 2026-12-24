@@ -51,8 +51,6 @@ unsafe extern "C" fn exit(h: &Helpers, _: Ptr, _: usize, _: *mut u64) -> i32 {
 
 #[test]
 fn late_injection() {
-    let ready = std::sync::Barrier::new(5);
-    let stop = std::sync::atomic::AtomicBool::new(false);
     let name = concat!(env!("BPFTIME_TRAP_MODULE"), "\0").as_ptr().cast();
     assert!(unsafe { dlopen(name, 6) }.is_null()); // RTLD_NOW | RTLD_NOLOAD
     struct Library(Ptr);
@@ -64,23 +62,13 @@ fn late_injection() {
     // Keep the fixture loaded until all scoped workers have joined.
     let library = std::cell::OnceCell::new();
     let helpers = std::cell::OnceCell::new();
-    thread::scope(|s| unsafe {
-        let workers = [0, 1, 2, 3].map(|i| {
-            let (ready, stop) = (&ready, &stop);
-            s.spawn(move || {
-                ready.wait();
-                while !stop.load(Relaxed) {
-                    let p = std::hint::black_box(Box::new([0u8; 128]));
-                    assert_eq!(
-                        std::hint::black_box(target as extern "C" fn(u64, u64) -> u64)(41, i),
-                        42
-                    );
-                    drop(p);
-                }
-            })
-        });
-        ready.wait();
-        let guard = common::Stop(&stop);
+    let work = |i, _| {
+        let _p = std::hint::black_box(Box::new([0u8; 128]));
+        let call = std::hint::black_box(target as extern "C" fn(u64, u64) -> u64);
+        assert_eq!(call(41, i), 42);
+    };
+    let owner = target as Ptr;
+    let (ids, remove, audit) = common::under_load(work, || unsafe {
         let dso = library.get_or_init(|| {
             let handle = dlopen(name, 2);
             assert!(!handle.is_null());
@@ -100,7 +88,6 @@ fn late_injection() {
             ret: load!(c"bpftime_trap_get_func_ret", Helper),
             set: load!(c"set_result", Set),
         });
-        let owner = target as Ptr;
         let add = load!(c"bpftime_trap_arm", Add);
         let remove = load!(
             c"bpftime_trap_remove",
@@ -112,15 +99,14 @@ fn late_injection() {
             id
         });
         thread::sleep(Duration::from_millis(250));
-        drop(guard);
-        for worker in workers {
-            worker.join().unwrap();
-        }
+        (ids, remove, audit)
+    });
+    unsafe {
         for id in ids {
             assert_eq!(remove(owner, id), 0);
         }
         assert_eq!(WORKERS.load(Relaxed), 15);
         assert!(RETURNS.load(Relaxed) > 0);
         assert_eq!(audit(false), 0);
-    });
+    }
 }
