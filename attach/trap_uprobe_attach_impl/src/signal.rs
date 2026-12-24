@@ -83,10 +83,11 @@ fn claim(tls: &Tls) -> Option<&'static Slot> {
 
 fn release(tls: &Tls) {
     #[cfg(test)]
-    assert_eq!(unsafe { (*bpftime_callback_state()).signal_depth }, 0);
-    let Some(slot) = tls.take() else { return };
-    return_if!(slot.pending.get() != 0, tls.set(Some(slot)));
-    slot.owned.store(false, Release);
+    assert_eq!(unsafe { (*bpftime_callback_state()).signal_depth }, 1);
+    if let Some(slot) = tls.get().filter(|s| s.pending.get() == 0) {
+        tls.set(None);
+        slot.owned.store(false, Release);
+    }
 }
 
 fn reset_slots() {
@@ -171,11 +172,13 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         let old = (*state).signal_depth;
         (*state).signal_depth = old.wrapping_add(1);
         handle(sig, info, ctx, old == 0);
-        // Restore nesting before making the outermost return stack reusable.
-        (*state).signal_depth = old;
+        // Release while this handler is still counted, so a nested signal
+        // cannot see the slot unset while return frames are pending.
         if old == 0 {
             release(tls());
+            core::sync::atomic::compiler_fence(SeqCst);
         }
+        (*state).signal_depth = old;
     }
 }
 
@@ -258,7 +261,10 @@ fn fork_reclaims_sibling_slots() {
     .unwrap();
     for tls in &held {
         assert!(tls.get().unwrap().owned.load(Relaxed));
+        // release() runs while the outermost handler still counts its depth.
+        unsafe { (*bpftime_callback_state()).signal_depth = 1 };
         release(tls);
+        unsafe { (*bpftime_callback_state()).signal_depth = 0 };
     }
     probes::detach(id);
 }

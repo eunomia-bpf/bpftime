@@ -69,9 +69,10 @@ a subset of entry instructions and leave the platform defaults unchanged.
   between phases. Every intermediate state is a trapping compressed
   instruction, so no hart can fetch a torn non-trapping word.
 - Re-entrancy: if a callback invokes a probed function, the nested hit runs
-  the original instruction without callbacks instead of recursing. Each handler
-  restores the previous signal depth before the outermost one releases an
-  idle slot. Pending return frames keep the slot on the interrupted thread.
+  the original instruction without callbacks instead of recursing. The
+  outermost handler releases an idle slot while its own depth is still counted,
+  then restores the previous depth. Pending return frames keep the slot on the
+  interrupted thread and are never cleared transiently.
 
 ## Limitations
 
