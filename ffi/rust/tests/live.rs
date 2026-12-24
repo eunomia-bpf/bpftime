@@ -7,6 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 use std::{
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -130,25 +131,37 @@ fn live_probes_under_load() {
             user: ptr::null_mut(),
         };
         let mut site = ptr::null_mut();
-        let stop = AtomicBool::new(false);
-        let ready = AtomicUsize::new(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
         let before = unsafe { (call as *const [u8; 12]).read() };
-        thread::scope(|scope| {
-            let _stop = StopOnDrop(&stop);
-            for i in 0..4u64 {
-                let (ready, stop) = (&ready, &stop);
-                scope.spawn(move || {
+        // Join every worker via pthread_join before ih_reclaim_quiescent removes
+        // execute permission from the target page; std::thread::scope can return
+        // while scoped workers are still exiting their Rust epilogue on this page.
+        let mut workers = Vec::with_capacity(4);
+        for i in 0..4u64 {
+            let ready = Arc::clone(&ready);
+            let stop = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                assert_eq!(unsafe { call(i) }, i + 1);
+                ready.fetch_add(1, Release);
+                while !stop.load(Acquire) {
                     assert_eq!(unsafe { call(i) }, i + 1);
-                    ready.fetch_add(1, Release);
-                    while !stop.load(Acquire) {
-                        assert_eq!(unsafe { call(i) }, i + 1);
-                    }
-                });
-            }
+                }
+            }));
+        }
+        {
+            let _stop = StopOnDrop(&stop);
             wait_until(|| ready.load(Acquire) == 4);
             let entries = ENTRIES.load(Relaxed);
             let leaves = LEAVES.load(Relaxed);
-            let rc = unsafe { ih_attach(call as *mut c_void, &opts, &raw mut site) };
+            let mut rc = -16;
+            for _ in 0..8 {
+                rc = unsafe { ih_attach(call as *mut c_void, &opts, &raw mut site) };
+                if rc != -16 {
+                    break;
+                }
+                thread::yield_now();
+            }
             assert_eq!(rc, 0);
             wait_until(|| ENTRIES.load(Relaxed) > entries && LEAVES.load(Relaxed) > leaves);
             unsafe {
@@ -166,7 +179,10 @@ fn live_probes_under_load() {
                 assert_eq!(CONTROL_RETURNS.load(Relaxed), returns + 1);
                 assert_eq!(ih_detach(site), 0);
             }
-        });
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
         unsafe {
             assert_eq!(ih_reclaim_quiescent(site), 0);
             assert_eq!((call as *const [u8; 12]).read(), before);
