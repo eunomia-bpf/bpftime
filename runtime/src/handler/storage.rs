@@ -93,9 +93,11 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
         }
         // End the exclusive header borrow before projecting the trailing locks.
         let m = unsafe { View::<Slab>::from_region(mem, len, 0) }.ok_or(oom)?;
-        if let Some(i) = m.locks().iter().position(|l| !unsafe { l.init() }) {
-            m.discard(i);
-            return Err(oom);
+        for lock in m.locks() {
+            if !unsafe { lock.init() } {
+                m.discard();
+                return Err(oom);
+            }
         }
         (h.offset, h.len) = (off, len);
         Ok(slab.insert(m).data())
@@ -131,7 +133,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
     };
     let m = slab.ok_or(if rc < 0 { rc } else { oom })?;
     return_if!(rc >= 0, Ok(()));
-    m.discard(m.locks);
+    m.discard();
     Err(rc)
 }
 fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
@@ -150,7 +152,7 @@ pub(crate) unsafe fn release_map(m: View<'_, Slab>) {
         } else if let Some(free) = ops(&m.plan).and_then(|o| o.free) {
             free(m.plan.id)
         }
-        m.discard(m.locks);
+        m.discard();
     });
 }
 #[test]
@@ -174,8 +176,9 @@ fn slab_fields<T: Default>(fd: i32, read: impl FnOnce(View<'_, Slab>) -> T) -> T
     unsafe { map_slab(fd) }.map(read).unwrap_or_default()
 }
 impl<'a> View<'a, Slab> {
-    fn discard(&self, initialized: usize) {
-        for lock in self.locks().iter().take(initialized) {
+    fn discard(&self) {
+        // destroy skips uninitialized locks on partial allocation failure.
+        for lock in self.locks() {
             unsafe { lock.destroy() };
         }
         segment::deallocate(self.offset(0));
@@ -188,7 +191,7 @@ impl<'a> View<'a, Slab> {
         unsafe { self.slice(self.offset, n) }
     }
     #[inline(always)]
-    unsafe fn lookup(&self, id: i32, k: Key, cpu: i32, err: &mut i32) -> Data {
+    pub(crate) unsafe fn lookup(&self, id: i32, k: Key, cpu: i32, err: &mut i32) -> Data {
         let p = &self.plan;
         let sys = cpu == -1;
         match p.route(0, sys, false) {
@@ -246,12 +249,10 @@ pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
 #[inline(always)]
 pub fn ring_view(fd: i32) -> RingView {
     slab_fields(fd, |m| {
-        return_if!(m.plan.ty != RINGBUF, RingView::default());
         let page = (m.plan.bytes / 2).saturating_sub(m.plan.entries as usize);
-        return_if!(
-            page < 8 + size_of::<shm::ring::Claims>() || page & 7 != 0,
-            RingView::default()
-        );
+        let min = 8 + size_of::<shm::ring::Claims>();
+        let valid = m.plan.ty == RINGBUF && page >= min && page & 7 == 0;
+        return_if!(!valid, RingView::default());
         let p = m.data();
         RingView {
             data: p.wrapping_add(2 * page),
@@ -284,25 +285,18 @@ pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
     let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
     unsafe { m.lookup(fd, k, cpu, &mut 0) }
 }
-pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Data {
-    let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
-    return_if!(cpu >= m.plan.ncpu, null_mut());
-    unsafe { m.lookup(fd, k, cpu as i32, &mut 0) }
-}
 #[inline(always)]
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
     let m = some_or_return!(unsafe { map_slab(id) }, -ENOENT);
     let p = &m.plan;
     let d = m.data();
     match status!(p.route(op, sys, !v.is_null())) {
-        ARRAY => unsafe {
-            return_if!(op == 4, array::next_key(p.entries, k, v));
-            if matches!(p.ty, PERF_EVENT_ARRAY | PROG_ARRAY) {
-                return p.fd_store(m.bytes(), k, (op == 1).then_some(v));
-            }
-            return_if!(op != 1, -EINVAL);
-            p.update(m.bytes(), k, v, f, sys)
+        ARRAY | STACK_TRACE if op == 4 => unsafe { array::next_key(&m, k, v) },
+        ARRAY if matches!(p.ty, PERF_EVENT_ARRAY | PROG_ARRAY) => unsafe {
+            p.fd_store(m.bytes(), k, (op == 1).then_some(v))
         },
+        ARRAY if op == 1 => unsafe { p.update(m.bytes(), k, v, f, sys) },
+        ARRAY => -EINVAL,
         HASH => unsafe {
             return_if!(op == 4, hash::next_key(&m, k, v) as i64);
             hash::mutate(&m, k, v, (op == 1).then_some(f), sys)
@@ -318,7 +312,6 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
             trie.change(k, v, (op == 1).then_some(f))
         },
         STACK_TRACE => unsafe {
-            return_if!(op == 4, stack_trace::next_key(&m, k.cast(), v.cast()));
             return_if!(k.is_null(), -EINVAL);
             stack_trace::remove(&m, sys::read_key(k), v.cast())
         },
@@ -418,14 +411,4 @@ pub struct KernelHooks {
 pub(crate) fn kernel() -> Option<&'static KernelHooks> {
     // Only install_kernel_hooks publishes a static reference.
     unsafe { KERNEL.load(Acquire).as_ref() }
-}
-pub unsafe fn bpftime_shared_perf_event_output(fd: i32, data: Key, len: usize) -> i32 {
-    let m = some_or_return!(unsafe { map_slab(fd) }, INVALID);
-    return_if!(m.plan.ty != 1004, INVALID);
-    kernel().map_or(-sys::ENOTSUP as i32, |k| unsafe {
-        (k.output)(m.data().cast(), data, len) as i32
-    })
-}
-pub(crate) unsafe fn kernel_run(fd: i32, ctx: crate::Ptr, len: usize, out: &mut u64) -> i64 {
-    kernel().map_or(-sys::ENOTSUP, |k| unsafe { (k.run)(fd, ctx, len, out) })
 }

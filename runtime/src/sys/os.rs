@@ -205,7 +205,7 @@ pub fn clock(id: i32) -> Option<u64> {
 }
 
 pub const MONOTONIC: i32 = if cfg!(target_os = "linux") { 1 } else { 6 };
-fn mix(mut z: u64) -> u64 {
+pub(crate) fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
     z ^ (z >> 31)

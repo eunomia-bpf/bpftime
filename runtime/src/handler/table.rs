@@ -96,11 +96,13 @@ pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
     let epoch = mapped().map(|m| (m, m.epoch.fetch_add(1, AcqRel).wrapping_add(1)));
     session::GENERATION.fetch_add(1, AcqRel);
     let (view, n) = some_or_return!(epoch, 0);
-    for i in (0..view.table.len() as i32).filter(|&i| hm::claim_reset(view.table, i)) {
-        view.clear(i, false);
-        hm::clear(view.table, i)
+    for (i, slot) in view.table.iter().enumerate() {
+        if hm::claim_reset(slot) {
+            view.clear(i as i32, false);
+            hm::clear(slot);
+        }
     }
-    if let Some(r) = sys::shm::ring() {
+    if let Some(r) = view.queue.as_ref() {
         r.prog_array_gen.fetch_add(1, AcqRel);
         for (_, ready, _) in (0..r.capacity).filter_map(|i| r.flags(i)) {
             ready.swap(0, AcqRel);
@@ -143,7 +145,7 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
     let reset = h.created || h.idle();
     if reset && !h.created && h.managed.load(Acquire) {
         let name = unsafe { name_bytes(shm_name()) };
-        return_if!(!sys::shm::unlink_current(name), Err(-EBUSY as i32));
+        return_if!(!sys::shm::unlink_current(h, name), Err(-EBUSY as i32));
         h = open(4)?; // SHM_CREATE_ONLY
     }
     return_if!(!pid_set::add(&h.servers, pid), Err(-ENOSPC as i32));
@@ -166,7 +168,7 @@ pub fn leave_shm(pid: i32, server: bool) {
         // Recheck membership and inode under the nonblocking startup guard.
         let name = unsafe { name_bytes(shm_name()) };
         if let Some(_guard) = sys::shm::try_unlink_lock(name).filter(|_| h.idle()) {
-            sys::shm::unlink_current(name);
+            sys::shm::unlink_current(h, name);
         }
     }
 }
@@ -219,7 +221,7 @@ pub fn bpftime_reserve_fd() -> i32 {
     // Registration excludes dispatch. The hooks take only descriptor numbers.
     let (reserve, epoll) = unsafe { (RESERVE, EPOLL) };
     let table = table();
-    let free = |fd| hm::is_free(table, fd);
+    let free = |fd: i32| table.get(fd as usize).is_some_and(hm::is_free);
     let full = -ENOSPC as i32;
     let Some(reserve) = reserve else {
         return (3..table.len() as i32)
@@ -274,13 +276,16 @@ pub unsafe fn bpftime_unpublish(fd: i32) {
 }
 pub(crate) fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
     let Some(view) = mapped() else { return };
-    return_if!(!hm::claim_live(view.table, fd));
+    let Some(slot) = view.table.get(fd as usize) else {
+        return;
+    };
+    return_if!(!hm::claim_live(slot));
     let release = link_owner.map_or(cascade, |pid| pid != 0 && pid == local_pid());
     // Removing an event only unlinks its dependents. It cannot close itself.
     if cascade || link_owner.is_none() {
         view.clear(fd, cascade);
     }
-    hm::clear(view.table, fd);
+    hm::clear(slot);
     if release {
         unsafe { bpftime_release_fd(fd) }
     }
@@ -346,13 +351,12 @@ impl Handler {
     }
     fn install_fd(id: i32, make: impl FnOnce(&Mapped) -> Result<Self, i32>) -> i32 {
         let view = some_or_return!(mapped(), MISSING);
-        let explicit = id >= 0;
-        let fd = if explicit { id } else { bpftime_reserve_fd() };
+        let fd = if id < 0 { bpftime_reserve_fd() } else { id };
         return_if!(fd < 0, fd);
         // Automatic reservations already checked this table before accepting the fd.
-        return_if!(fd as usize >= view.table.len(), -ENOSPC as i32);
-        let rc = make(view).map_or_else(|e| e, |h| h.publish(view, fd, explicit));
-        if rc < 0 && !explicit {
+        let slot = some_or_return!(view.table.get(fd as usize), -ENOSPC as i32);
+        let rc = make(view).map_or_else(|e| e, |h| h.publish(view, slot, fd, id >= 0));
+        if rc < 0 && id < 0 {
             unsafe { bpftime_release_fd(fd) }
         }
         rc
@@ -373,19 +377,18 @@ impl Handler {
         segment::deallocate(mem);
         Err(-ENOMEM as i32)
     }
-    fn publish(mut self, view: &Mapped, fd: i32, explicit: bool) -> i32 {
-        let t = view.table;
-        let replace = explicit && self.kind == 1 && hm::claim_live(t, fd);
+    fn publish(mut self, view: &Mapped, slot: &AtomicU64, fd: i32, explicit: bool) -> i32 {
+        let replace = explicit && self.kind == 1 && hm::claim_live(slot);
         if replace {
             view.clear(fd, true)
         }
-        let ticket = hm::prepare(t, fd, replace);
+        let ticket = hm::prepare(slot, replace);
         if ticket == 0 && self.kind == 3 {
             view.dispose(&self)
         }
         return_if!(ticket == 0, -sys::EEXIST as i32);
         let result = self.prepare(view, fd);
-        let owned = hm::finish(t, fd, ticket, result.is_ok());
+        let owned = hm::finish(slot, ticket, result.is_ok());
         status!(result);
         if !owned {
             self.spill = -1; // The event caller releases its private name.
@@ -394,7 +397,7 @@ impl Handler {
         }
         let event = self.kind == 4;
         unsafe { view.slot(fd).write(self) };
-        return_if!(hm::installed(t, fd) && hm::publish(t, fd, ticket), fd);
+        return_if!(hm::installed(slot) && hm::publish(slot, ticket), fd);
         return_if!(event, -sys::ECANCELED);
         -EBUSY as i32
     }
