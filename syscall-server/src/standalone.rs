@@ -31,13 +31,10 @@ unsafe extern "C" {
     fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: &[i64; 2], mask: Option<&Mask>) -> i32;
 }
 
-#[allow(unsafe_code)]
-fn errno() -> i32 {
-    unsafe { *__errno_location() }
-}
 #[cfg(target_os = "linux")]
-fn failure() -> i32 {
-    -errno().max(1)
+fn native<T: From<i32> + PartialEq>(rc: T) -> T {
+    return_if!(rc == (-1).into(), (-host_errno().max(1)).into());
+    rc
 }
 #[allow(unsafe_code)]
 fn posix(rc: i32) -> i32 {
@@ -111,7 +108,7 @@ unsafe fn wait_local(ep: u64, out: *mut Event, max: i32, ms: i32, host: impl Fn(
         let expired = deadline.is_some_and(|end| clock(1) >= end);
         return_if!(n != 0 || ms == 0 || expired, n);
         let rc = unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) };
-        return_if!(rc < 0, failure());
+        return_if!(rc < 0, native(rc));
     })
 }
 #[cfg(target_os = "linux")]

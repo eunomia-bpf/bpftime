@@ -165,13 +165,13 @@ fn registration_lifetime() {
         }
         let (registered, other) = (ring(), ring());
         add(ep, registered, 7);
-        local_epoll::on_close(registered);
+        local_epoll::on_replace(registered, null_mut());
         assert_eq!(maps_dup(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
         // Cancel the outer ADD while publishing and install a ready registration.
         let cancel = || {
-            local_epoll::on_close(registered);
+            local_epoll::on_replace(registered, null_mut());
             add(ep, other, 11);
             assert_eq!(poll(&mut ev), 1);
             10
@@ -181,7 +181,7 @@ fn registration_lifetime() {
         assert_eq!({ ev[0].data }, 11);
         let stale = local_epoll::owner(ep).unwrap();
         let close_during_add = || {
-            local_epoll::on_close(ep);
+            local_epoll::on_replace(ep, null_mut());
             42
         };
         assert_eq!(local_epoll::add(other, ep, close_during_add, true), -EBADF);
@@ -298,7 +298,7 @@ fn stop_signals() {
 fn signal_close_during_ctl() {
     static TARGET: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn retire(_: i32) {
-        let rc = fd::close_handle(TARGET.load(Relaxed));
+        let rc = fd::close_handle(TARGET.load(Relaxed), false);
         TARGET.store(if rc == 0 { -1 } else { -2 }, Release);
     }
     session(|| unsafe {

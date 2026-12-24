@@ -128,27 +128,12 @@ pub(super) fn comm(pid: i32, tid: i32) -> [c_char; 16] {
     buf.map(|b| b as c_char)
 }
 pub fn ids(pid: i32, mut visit: impl FnMut(i32)) {
-    let Some(dir) = proc_file(pid, 0, c"task") else {
-        return;
-    };
-    let mut buf = [0u8; 4096];
-    loop {
-        let len = buf.len();
-        let n = unsafe { linux!(217, 61, dir.as_raw(), buf.as_mut_ptr(), len, 0, 0, 0) };
-        let Some(mut data) = buf.get(..n as usize).filter(|_| n > 0) else {
-            break;
-        };
-        while let Some(header) = data.first_chunk::<19>() {
-            let size = u16::from_ne_bytes([header[16], header[17]]) as usize;
-            let Some(name) = data.get(19..size) else {
-                break;
-            };
-            let name = name.split(|&b| b == 0).next().unwrap_or_default();
-            if let Some(id) = number(name, 10).filter(|&id| id > 0) {
+    if let Some(dir) = proc_file(pid, 0, c"task") {
+        dir.entries(|name| {
+            if let Some(id) = number(name.to_bytes(), 10).filter(|&id| id > 0) {
                 visit(id as i32)
             }
-            data = &data[size..];
-        }
+        });
     }
 }
 pub fn same_uid(pid: i32, uid: u32) -> bool {

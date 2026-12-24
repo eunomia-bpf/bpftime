@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use rootless_map_files::Resolution;
 
 // Only the Linux x86_64 and arm64 backends provide a software sampler.
 #[cfg(not(linux_sampler))]
@@ -23,18 +22,17 @@ pub(super) fn poll(only_async: bool) {
 #[cfg(linux_sampler)]
 pub(super) static SAMPLER: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
 
-fn resolve(name: &CStr, out: &mut Resolution) -> Name {
+fn resolve(name: &CStr, out: &mut [Path; 2]) -> Name {
     let bytes = name.to_bytes();
     let link = maps::parse(bytes);
     let path = name.as_ptr();
     return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), path);
-    match io(Io::Link(name, &mut out.logical[..4095])) {
-        1.. if out.logical[0] == b'/' => out.logical.as_ptr().cast(),
-        -1 | -13 if link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()) => {
-            out.logical.as_ptr().cast()
-        }
-        _ => path,
+    match io(Io::Link(name, &mut out[0][..4095])) {
+        1.. if out[0][0] == b'/' => {}
+        -1 | -13 if link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()) => {}
+        _ => return path,
     }
+    out[0].as_ptr().cast()
 }
 syscall_attrs! {
     Attr {
@@ -62,7 +60,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         let bit = if uprobe { &utils::URET } else { &utils::KRET };
         let is_ret = a.config & 1u64.wrapping_shl(bit.read() as u32) != 0;
         if uprobe {
-            let mut path = Resolution::EMPTY;
+            let mut path = [[0; 4096]; 2];
             let name = resolve(name, &mut path);
             return fd::with_fd(|fd| unsafe {
                 bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)

@@ -14,11 +14,7 @@ pub fn parse(path: &[u8]) -> Option<Link> {
     (pid > 0).then_some((pid, range(parts.next()?.strip_prefix(b"map_files/")?)?))
 }
 
-#[repr(C)]
-pub struct File {
-    pub dev: u64,
-    pub ino: u64,
-}
+pub type File = [u64; 3]; // inode, major, minor as parsed from /proc/<pid>/maps
 
 // Keep filenames as bytes, including embedded spaces and non-UTF-8 names.
 fn mapping(line: &mut [u8], out: &mut [u8]) -> Option<File> {
@@ -30,10 +26,7 @@ fn mapping(line: &mut [u8], out: &mut [u8]) -> Option<File> {
     }
     let bytes = maps::decode(line.get_mut(start..end)?)?.to_bytes_with_nul();
     out.get_mut(..bytes.len())?.copy_from_slice(bytes);
-    let [ino, major, minor] = v.id;
-    let dev =
-        ((major & 4095) << 8) | ((major & !4095) << 32) | (minor & 255) | ((minor & !255) << 12);
-    Some(File { dev, ino })
+    Some(v.id)
 }
 
 pub fn scan(wanted: Range, out: &mut [u8], read: impl FnMut(&mut [u8]) -> usize) -> Option<File> {
@@ -55,6 +48,6 @@ fn split_escaped_name() {
         buf[..chunk.len()].copy_from_slice(chunk);
         chunk.len()
     });
-    assert_eq!(file.map(|f| f.ino), Some(42));
+    assert_eq!(file, Some([42, 8, 1]));
     assert_eq!(&path, b"/a\nb\xff\0");
 }

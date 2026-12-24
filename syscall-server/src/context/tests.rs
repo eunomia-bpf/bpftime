@@ -78,7 +78,7 @@ pub(crate) fn fail(rc: i32, error: i32) {
     assert_eq!((rc, errno), (-1, Some(error)));
 }
 pub(super) unsafe fn call(n: i64, args: [i64; 6]) -> i32 {
-    edge(unsafe { hooks::dispatch(n, args) }) as i32
+    edge(unsafe { hooks::dispatch(n, args, 0) }) as i32
 }
 pub(crate) fn release(fd: i32) {
     let rc = unsafe { call(CLOSE, [fd.into(), 0, 0, 0, 0, 0]) };

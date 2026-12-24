@@ -3,20 +3,14 @@
 //! One context per process. Handler results use the kernel convention until
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
+// Preserve negative kernel error codes at the raw dispatch boundary.
+use bpftime_runtime::status as or_return;
+use bpftime_vm::Insn;
 use core::{
     mem::zeroed,
     ptr::{copy_nonoverlapping, null},
     sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::*},
 };
-// Preserve negative kernel error codes at the raw dispatch boundary.
-macro_rules! or_return {
-    ($result:expr) => {
-        match $result {
-            Ok(v) => v,
-            Err(e) => return e,
-        }
-    };
-}
 // Keep the kernel field order and C alignment for every syscall attribute.
 macro_rules! syscall_attrs {
     ($($vis:vis $name:ident { $($fields:tt)* })*) => {$(
@@ -59,10 +53,6 @@ fn kernel() -> bool {
     KERNEL.load(Relaxed)
 }
 
-fn native<T: From<i32> + PartialEq>(rc: T) -> T {
-    return_if!(rc == (-1).into(), failure().into());
-    rc
-}
 #[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 fn edge(rc: i64) -> i64 {
     return_if!((-4095..0).contains(&rc), posix(rc as i32) as i64);
@@ -114,10 +104,9 @@ extern "C" fn disable() {
     // Remove the PID even if exit interrupts a poll. Unlinking the name
     // leaves the existing mapping valid until the process is gone.
     let pid = OWNER.swap(-1, AcqRel);
-    if pid == getpid() {
-        log_output::drain(true);
-        leave_shm(pid, true);
-    }
+    return_if!(pid != getpid());
+    log_output::drain(true);
+    leave_shm(pid, true);
 }
 
 // Both setup phases bypass recursive calls on the initializing thread.

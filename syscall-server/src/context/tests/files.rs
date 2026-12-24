@@ -98,7 +98,7 @@ fn memfd() {
 fn mappings() {
     session(|| unsafe {
         let page = getpagesize() as i64;
-        let map = |fd: i32, n, prot, off| hooks::dispatch(MMAP, [0, n, prot, 1, fd.into(), off]);
+        let map = |fd: i32, n, prot, off| hooks::dispatch(MMAP, [0, n, prot, 1, fd.into(), off], 0);
         let unmap = |p, n| assert_eq!(call(MUNMAP, [p, n, 0, 0, 0, 0]), 0);
         let array_page = |fd| {
             let addr = map(fd, page, 3, 0);
@@ -269,7 +269,7 @@ fn tracefs_event_lists() {
                 let path = format!("{base}/{probe}");
                 let name = CString::new(path.as_str()).unwrap();
                 if File::open(&path).is_ok() {
-                    assert!(utils::content(&name, &mut [0; 32]).is_none());
+                    assert!(utils::content(&name, false, &mut [0; 32]).is_none());
                     continue;
                 }
                 let mut file = open_at(&name);
@@ -324,26 +324,19 @@ fn backing_paths() {
                 assert!(matches!(e.raw_os_error(), Some(1 | 13)))
             }
             let path = CString::new(path).unwrap();
-            let mut out = zeroed();
+            let mut out = [[0; 4096]; 2];
             let link = maps::parse(path.as_bytes()).unwrap();
-            rootless_map_files::resolve(link, &mut out).unwrap();
-            let text = |s: &Path| {
-                CStr::from_bytes_until_nul(s)
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_string()
-            };
-            assert_eq!(text(&out.logical), name);
-            let a = fs::metadata(text(&out.accessible)).unwrap();
+            let (logical, accessible) = rootless_map_files::resolve(link, &mut out).unwrap();
+            assert_eq!(logical.to_bytes(), name.as_bytes());
+            let a = fs::metadata(accessible.to_str().unwrap()).unwrap();
             let b = f.metadata().unwrap();
             assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
             let fd = check(rootless_map_files::open_backing(link, 0, 0));
             let mut buf = Vec::new();
             File::from_raw_fd(fd).read_to_end(&mut buf).unwrap();
             assert_eq!(buf, data);
-            let mode = rootless_map_files::fopen_mode(c"re");
-            stream(rootless_map_files::fopen_map_files(link, Some(mode)), data);
+            stream(fopen::call(accessible.as_ptr(), c"re".as_ptr()), data);
+            stream(hooks::bpftime_fopen(path.as_ptr(), c"re".as_ptr()), data);
             if pid == "self" {
                 continue;
             }
@@ -431,7 +424,7 @@ fn tracepoint_ids() {
     let id = |root: &str, event: &str| {
         let path = CString::new(format!("/sys/kernel/{root}tracing/events/{event}/id")).unwrap();
         let mut buf = [0; 32];
-        let n = utils::content(&path, &mut buf)?;
+        let n = utils::content(&path, false, &mut buf)?;
         assert_eq!(buf[n - 1], b'\n');
         core::str::from_utf8(&buf[..n - 1])
             .unwrap()

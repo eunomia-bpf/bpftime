@@ -91,7 +91,7 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
     fd::create_available(3, |min| fd::reserve(min as i32), make)
 }
 unsafe fn info(q: &Query) -> i32 {
-    if let Ok((a, name)) = map_info(q.fd) {
+    if let Some((a, name)) = handler_fields(q.fd, 1, |h| (h.attr, h.name)) {
         return_if!(q.data.is_null(), -EFAULT);
         let mut out = map_fields!(q, a, to_info);
         out.name = core::array::from_fn(|i| if i < 15 { name[i] as u8 } else { 0 });
@@ -121,7 +121,7 @@ unsafe fn single(cmd: i32, a: &Element) -> i32 {
 
 unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
     let fd = b.fd;
-    let ks = or_return!(map_info(fd)).0.key_size as usize;
+    let ks = some_or_return!(handler_fields(fd, 1, |h| h.attr.key_size), -ENOENT) as usize;
     let vs = or_return!(map_value_size(fd)) as usize;
     let missing = b.keys.is_null() || (cmd != DELETE_BATCH && b.values.is_null());
     return_if!(b.count > 0 && missing, -EFAULT);
@@ -179,10 +179,9 @@ unsafe fn batch(cmd: i32, b: &mut Batch) -> i32 {
         return if walked < want { -ENOENT } else { 0 };
     }
     b.count = walked;
-    if walked != 0 {
-        return_if!(b.output.is_null(), -EFAULT);
-        unsafe { core::ptr::copy(prev, b.output, ks) };
-    }
+    return_if!(walked == 0, end);
+    return_if!(b.output.is_null(), -EFAULT);
+    unsafe { core::ptr::copy(prev, b.output, ks) };
     end
 }
 // A raw tracepoint has no perf event fd. Keep the attachment in the
@@ -231,11 +230,9 @@ fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         let stack = if raw { stack } else { 0 };
         let mut ctx = [stack, BPF as u64, cmd as u64, p as u64, n as u64, 0, 0, 0];
         let len = if raw { 16 } else { size_of_val(&ctx) };
-        unsafe {
-            let saved = core::ptr::replace(&raw mut (*tls).caller, tid);
-            let _ = program::execute(prog, ctx.as_mut_ptr().cast(), len, 1);
-            (*tls).caller = saved;
-        }
+        let saved = unsafe { core::ptr::replace(&raw mut (*tls).caller, tid) };
+        let _ = unsafe { program::execute(prog, ctx.as_mut_ptr().cast(), len, 1) };
+        unsafe { (*tls).caller = saved };
     }
 }
 pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
@@ -259,9 +256,8 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
     let size = n.min(size_of_val(&storage));
 
     let out = |offset: usize, v: u32| {
-        if size >= offset + 4 {
-            unsafe { p.add(offset).cast::<u32>().write_unaligned(v) }
-        }
+        return_if!(size < offset + 4);
+        unsafe { p.add(offset).cast::<u32>().write_unaligned(v) }
     };
     // A short selector must not silently become an unrestricted sweep.
     match cmd {
@@ -285,54 +281,51 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
     }
     let arg = storage.as_mut_ptr().cast::<c_void>();
     // The selected layout fits the aligned, zero-filled storage.
-    unsafe {
-        match cmd {
-            CREATE => create(&mut *arg.cast(), size),
-            LOOKUP..=NEXT_KEY | POP => single(cmd, &*arg.cast()),
-            LOOKUP_BATCH..=DELETE_BATCH => {
-                let b = &mut *arg.cast::<Batch>();
-                let rc = batch(cmd, b);
-                out(32, b.count);
-                rc
-            }
-            LOAD => {
-                let fd = program::load(&mut *arg.cast(), p, n, size);
-                return_if!(fd < 0, fd);
-                // Loading the compiler can change errno on a successful request.
-                *__errno_location() = 0;
-                fd
-            }
-            INFO => info(&*arg.cast()),
-            TEST_RUN => program::test(&*arg.cast(), out).unwrap_or_else(host),
-            RAW_TRACE => {
-                let raw = &*arg.cast::<RawTrace>();
-                return_if!(optional_cstr(raw.name) != Some(c"sys_enter"), host());
-                let prog = raw.prog;
-                let ty = handler_fields(prog, 3, |h| h.ty);
-                return_if!(ty != Some(RAW_TRACEPOINT_PROG), -EINVAL);
-                let mut link = [prog, SYS_ENTER, 0];
-                attach(|fd| bpftime_link_create(fd, link.as_mut_ptr().cast()))
-            }
-            ATTACH | LINK => {
-                let l = &*arg.cast::<Link>();
-                // BPF_PROG_ATTACH reverses the first two fields of BPF_LINK_CREATE.
-                let target = if cmd == ATTACH { l.prog } else { l.target };
-                return_if!(mirror && !is_perf_event(target), host());
-                if cmd == ATTACH {
-                    return attach(|fd| attach_link(fd, target, l.target, None, 0));
-                }
-                #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
-                if !mirror && l.kind == 28 {
-                    return_if!(l.flags != 0 || l.target != 0, -EINVAL);
-                    let rc = fd::with_fd(|fd| {
-                        bpftime_bpf_iter::link(fd, l.prog, l.cookie, l.iter_info_len)
-                    });
-                    return_if!(rc != -ENOSYS, rc);
-                }
-                // The runtime validates both fds and reads the perf cookie.
-                attach(|fd| bpftime_link_create(fd, arg))
-            }
-            _ => host(),
+    match cmd {
+        CREATE => unsafe { create(&mut *arg.cast(), size) },
+        LOOKUP..=NEXT_KEY | POP => unsafe { single(cmd, &*arg.cast()) },
+        LOOKUP_BATCH..=DELETE_BATCH => {
+            let b = unsafe { &mut *arg.cast::<Batch>() };
+            let rc = unsafe { batch(cmd, b) };
+            out(32, b.count);
+            rc
         }
+        LOAD => {
+            let fd = unsafe { program::load(arg.cast(), p, n, size) };
+            return_if!(fd < 0, fd);
+            // Loading the compiler can change errno on a successful request.
+            unsafe { *__errno_location() = 0 };
+            fd
+        }
+        INFO => unsafe { info(&*arg.cast()) },
+        TEST_RUN => unsafe { program::test(&*arg.cast(), out) }.unwrap_or_else(host),
+        RAW_TRACE => {
+            let raw = unsafe { &*arg.cast::<RawTrace>() };
+            let name = unsafe { optional_cstr(raw.name) };
+            return_if!(name != Some(c"sys_enter"), host());
+            let ty = handler_fields(raw.prog, 3, |h| h.ty);
+            return_if!(ty != Some(RAW_TRACEPOINT_PROG), -EINVAL);
+            let mut link = [raw.prog, SYS_ENTER, 0];
+            attach(|fd| unsafe { bpftime_link_create(fd, link.as_mut_ptr().cast()) })
+        }
+        ATTACH | LINK => {
+            let l = unsafe { &*arg.cast::<Link>() };
+            // BPF_PROG_ATTACH reverses the first two fields of BPF_LINK_CREATE.
+            let target = if cmd == ATTACH { l.prog } else { l.target };
+            return_if!(mirror && !is_perf_event(target), host());
+            if cmd == ATTACH {
+                return attach(|fd| attach_link(fd, target, l.target, None, 0));
+            }
+            #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+            if !mirror && l.kind == 28 {
+                return_if!(l.flags != 0 || l.target != 0, -EINVAL);
+                let rc =
+                    fd::with_fd(|fd| bpftime_bpf_iter::link(fd, l.prog, l.cookie, l.iter_info_len));
+                return_if!(rc != -ENOSYS, rc);
+            }
+            // The runtime validates both fds and reads the perf cookie.
+            attach(|fd| unsafe { bpftime_link_create(fd, arg) })
+        }
+        _ => host(),
     }
 }

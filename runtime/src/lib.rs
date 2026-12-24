@@ -29,6 +29,7 @@ extern crate bpftime_attach_common;
 pub use bpftime_attach_common::{return_if, some_or_return};
 
 // Preserve the negative status when a fallible operation reaches an ABI callback.
+#[macro_export]
 macro_rules! status {
     ($result:expr) => {
         match $result {
