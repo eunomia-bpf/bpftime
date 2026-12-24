@@ -158,6 +158,8 @@ fn mappings() {
         for no_segment in [false, true] {
             if no_segment {
                 bpftime_destroy_global_shm();
+                assert_eq!(bpftime_mode(), 0);
+                assert!(state_mapping().is_none());
                 bpftime_remove_global_shm();
                 bpftime_initialize_global_shm(2);
                 assert!(bpftime_global_shm_is_initialized());

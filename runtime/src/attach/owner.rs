@@ -415,7 +415,7 @@ unsafe extern "C" fn register(p: Ptr, id: u32, name: Name, f: Ptr) -> i32 {
 // Snapshot the handler before callbacks can release or reuse its descriptor.
 fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
     let ticket = fd_ticket(fd);
-    let h = handler_fields(fd, kind, |h| *h).ok_or(MISSING)?;
+    let h = handler_fields(fd, kind, |h| h.snapshot()).ok_or(MISSING)?;
     return_if!(!matches!(h.kind, 2..=4), Err(MISSING));
     return_if!(ticket == 0 || ticket != fd_ticket(fd), Err(MISSING));
     Ok((ticket, h))
@@ -690,7 +690,7 @@ fn initialize(action: i32) -> i32 {
         1 => 2,
         _ => 3,
     };
-    let (n, epoch) = segment::with_mapped((0, 0), |h| (h.count, h.epoch.load(Acquire)));
+    let (n, epoch) = segment::mapped().map_or((0, 0), |h| (h.count, h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
     let changed = epoch != CTX.epoch.get();
     return_if!(late && changed, 0);

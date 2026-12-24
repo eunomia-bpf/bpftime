@@ -101,7 +101,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             let id = utils::tracepoint_id(a.config as u32);
             let rc = unsafe { probe_event(fd, pid, core::ptr::null(), (id as i32) as u64, 2, 0) };
             if rc >= 0 && id == utils::BPF_ENTRY && enabled {
-                unsafe { set_event_enabled(fd, true) };
+                set_event_enabled(fd, true);
             }
             rc
         }),
@@ -131,7 +131,7 @@ pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
         let perf = is_perf_event(fd);
         match request {
             0x2400 | 0x2401 if !kernel() || perf => {
-                let rc = unsafe { set_event_enabled(fd, request == 0x2400) };
+                let rc = set_event_enabled(fd, request == 0x2400);
                 return_if!(rc >= 0, rc);
             }
             0x40042408 if perf => {

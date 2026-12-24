@@ -221,7 +221,7 @@ fn forked_probes() {
     let path = Path::new("/dev/shm").join(name);
     for (ipc, active) in [("0", true), ("1", false)] {
         let _session = Session;
-        assert_eq!(unsafe { open_server_shm(pid) }, Ok(true));
+        assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
         A.attach("libc.so.6", c"getpgid");
         B.target();
         let mut child = Helper::start(preloaded(HELPER).env(IPC, ipc), TARGET);

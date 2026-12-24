@@ -134,7 +134,7 @@ fixture!(in_shm, exit_between_claim_and_busy_header, || unsafe {
         assert_eq!(ring_view(FD).claim(13).map(|(_, slot, _)| slot.end), Ok(24));
     });
     let data = ring_view(FD).head.cast::<u8>().add(get_page() as usize);
-    assert_eq!(load32(data.cast()), 0);
+    assert_eq!(AtomicU32::from_ptr(data.cast()).load(Relaxed), 0);
     reserve(5).submit(b"later");
     assert!(bpftime_ready(FD));
     assert_eq!(poll(), [b"later".to_vec()]);

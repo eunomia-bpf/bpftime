@@ -51,3 +51,28 @@ pub const EOPNOTSUPP: i64 = if cfg!(target_os = "macos") { 102 } else { 95 };
 
 pub(crate) mod shm;
 pub(crate) mod task;
+
+use crate::map::{Data, Key};
+use core::{ptr, sync::atomic::AtomicU64};
+pub(crate) use shm::{span, View};
+impl crate::shm::ring::Ring {
+    /// Copy one part of a reserved split record from non-overlapping storage.
+    #[inline]
+    pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
+        let (off, first) = self.span(pos);
+        unsafe {
+            ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
+            if len > first {
+                ptr::copy_nonoverlapping(src.add(first), base, len - first);
+            }
+        }
+    }
+}
+pub fn align_up(n: usize, align: usize) -> Option<usize> {
+    let mask = align.checked_sub(1)?;
+    Some(n.checked_add(mask)? & !mask)
+}
+#[inline(always)]
+pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {
+    unsafe { AtomicU64::from_ptr(p.cast_mut()) }
+}

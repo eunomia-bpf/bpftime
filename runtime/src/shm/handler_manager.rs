@@ -8,7 +8,7 @@
 //! reset can revoke their ticket. BUSY protects in-place writes and teardown.
 //! RESERVED holds a complete payload that reset can reclaim before publish.
 
-use crate::sys::ENOSPC;
+use crate::sys::{EBUSY, ENOSPC};
 use core::sync::atomic::{AtomicU64, Ordering::*};
 const SLOT_FREE: u64 = 0;
 const SLOT_RESERVED: u64 = 1;
@@ -27,16 +27,17 @@ fn next(word: u64) -> u64 {
     word.wrapping_add(STATE + 1) & GENERATION
 }
 pub fn is_free(table: &[AtomicU64], fd: i32) -> bool {
-    table
-        .get(fd as usize)
-        .is_some_and(|slot| slot.load(Acquire) & STATE == SLOT_FREE)
+    let slot = some_or_return!(table.get(fd as usize), false);
+    slot.load(Acquire) & STATE == SLOT_FREE
 }
 pub fn live(table: &[AtomicU64], fd: i32) -> u64 {
-    table
-        .get(fd as usize)
-        .map(|s| s.load(Acquire))
-        .filter(|w| w & STATE == SLOT_LIVE)
-        .unwrap_or(0)
+    let slot = some_or_return!(table.get(fd as usize), 0);
+    let w = slot.load(Acquire);
+    if w & STATE == SLOT_LIVE {
+        w
+    } else {
+        0
+    }
 }
 
 /// Scan in fd order, skipping free slots and writers still initializing payloads.
@@ -82,9 +83,8 @@ fn transition(table: &[AtomicU64], fd: i32, from: u64, to: u64) -> Option<u64> {
         SLOT_PREPARING if from == SLOT_BUSY => next(old) | to,
         _ => old & GENERATION | to,
     };
-    slot.compare_exchange(old, next, AcqRel, Acquire)
-        .ok()
-        .map(|_| next)
+    slot.compare_exchange(old, next, AcqRel, Acquire).ok()?;
+    Some(next)
 }
 pub fn claim_live(table: &[AtomicU64], fd: i32) -> bool {
     transition(table, fd, SLOT_LIVE, SLOT_BUSY).is_some()
@@ -95,16 +95,16 @@ pub fn claim_live(table: &[AtomicU64], fd: i32) -> bool {
 pub fn replace(table: &[AtomicU64], fd: i32, apply: impl FnOnce(bool) -> i32) -> i32 {
     let slot = some_or_return!(table.get(fd as usize), -ENOSPC as i32);
     let live = claim_live(table, fd);
-    if !live && transition(table, fd, SLOT_FREE, SLOT_BUSY).is_none() {
-        return -crate::sys::EBUSY as i32;
-    }
+    let claim = || transition(table, fd, SLOT_FREE, SLOT_BUSY);
+    return_if!(!live && claim().is_none(), -EBUSY as i32);
     let rc = apply(live);
     let old = slot.load(Acquire);
+    let prior = old & GENERATION | if live { SLOT_LIVE } else { SLOT_FREE };
     slot.store(
         if rc >= 0 {
             next(old) | SLOT_LIVE
         } else {
-            old & GENERATION | if live { SLOT_LIVE } else { SLOT_FREE }
+            prior
         },
         Release,
     );

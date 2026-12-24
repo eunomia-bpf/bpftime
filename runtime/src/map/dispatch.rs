@@ -6,7 +6,7 @@ use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 pub(crate) const HASH: i32 = 1;
 pub const ARRAY: i32 = 2;
 pub const PROG_ARRAY: i32 = 3;
-const PERF_EVENT_ARRAY: i32 = 4;
+pub(crate) const PERF_EVENT_ARRAY: i32 = 4;
 pub(crate) const PERCPU_HASH: i32 = 5;
 pub(crate) const PERCPU_ARRAY: i32 = 6;
 pub(crate) const STACK_TRACE: i32 = 7;
@@ -27,7 +27,6 @@ const KERNEL_USER_PERCPU_ARRAY: i32 = 1006;
 // Preserve the shared plan tag for the device family (first map type).
 pub(crate) const DEVICE_MAP: i32 = 1501;
 const PERGPUTD_ARRAY_MAP: i32 = 1502;
-const GPU_ARRAY_MAP: i32 = 1503;
 pub const GPU_KERNEL_SHARED_ARRAY_MAP: i32 = 1504;
 const PERGPUTD_ARRAY_HOST_MAP: i32 = 1512;
 const GPU_ARRAY_HOST_MAP: i32 = 1513;
@@ -45,16 +44,7 @@ const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
-    [
-        DEVICE_MAP,
-        PERGPUTD_ARRAY_MAP,
-        GPU_ARRAY_MAP,
-        GPU_KERNEL_SHARED_ARRAY_MAP,
-        PERGPUTD_ARRAY_HOST_MAP,
-        GPU_ARRAY_HOST_MAP,
-        GPU_RINGBUF_MAP,
-    ]
-    .contains(&t)
+    matches!(t,DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
 }
 pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
     let (t, key, size, n) = (a.ty, a.key_size, a.value_size, a.max_ents);
@@ -84,16 +74,7 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
         // The syscall path copies exactly one 32-bit inner map id.
         HASH_OF_MAPS | ARRAY_OF_MAPS if size != 4 => invalid,
         PROG_ARRAY | PERF_EVENT_ARRAY if key != 4 || size != 4 => invalid,
-        ARRAY | PERCPU_ARRAY | PERF_EVENT_ARRAY | PROG_ARRAY | ARRAY_OF_MAPS => {
-            plan.array_kind = match t {
-                PERCPU_ARRAY => 1,
-                PERF_EVENT_ARRAY => 2,
-                PROG_ARRAY => 3,
-                ARRAY_OF_MAPS => 4,
-                _ => 0,
-            };
-            ARRAY
-        }
+        ARRAY | PERCPU_ARRAY | PERF_EVENT_ARRAY | PROG_ARRAY | ARRAY_OF_MAPS => ARRAY,
         LRU_PERCPU_HASH if bad_access(NO_PREALLOC | NO_COMMON_LRU | ZERO_SEED) => invalid,
         // Preserve hashtab.c error precedence and the kernel's internal ENOTSUPP.
         LRU_PERCPU_HASH if flags & NO_PREALLOC != 0 => -524,
@@ -104,7 +85,7 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
             let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
             if width > limit
                 || width.checked_mul(plan.ncpu as usize).map_or(0, |total| {
-                    hash::required_size(n as usize, key as usize, total, 1)
+                    hash::required_size(n as usize, key as usize, total, true)
                 }) == 0
             {
                 -E2BIG as i32
@@ -135,30 +116,26 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
-    let mut plan = plan.layout();
-    if plan.bytes == 0 && (plan.backend == HASH || (plan.backend == ARRAY && !empty)) {
+    let width = plan.width();
+    plan.bytes = match plan.backend {
+        HASH => hash::required_size(n as usize, key as usize, width, plan.lru),
+        ARRAY | QUEUE => (n as usize).checked_mul(width).unwrap_or(0),
+        _ => return plan,
+    };
+    if plan.bytes == 0 && (plan.backend == HASH || !empty) {
         plan.backend = -E2BIG as i32;
     }
     plan
 }
 impl MapPlan {
     pub(crate) fn width(&self) -> usize {
-        if self.slots != 0 || self.array_kind == 1 {
+        if self.slots != 0 || self.ty == PERCPU_ARRAY {
             stride(self.size)
                 .checked_mul(self.slots as usize)
                 .unwrap_or(0)
         } else {
             self.size as usize
         }
-    }
-    pub(crate) fn layout(mut self) -> Self {
-        let n = self.entries as usize;
-        self.bytes = match self.backend {
-            HASH => hash::required_size(n, self.key as usize, self.width(), self.lru.into()),
-            ARRAY | QUEUE => n.checked_mul(self.width()).unwrap_or(0),
-            _ => return self,
-        };
-        self
     }
 }
 

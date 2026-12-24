@@ -2,40 +2,25 @@
 use crate::sys::{self, shm};
 use crate::AsyncRule;
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+use core::sync::atomic::{AtomicBool, AtomicU64};
+pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
-pub fn generation() -> u64 {
-    GENERATION.fetch_add(1, Relaxed).wrapping_add(1)
-}
-
-// Publish the new session before any live handlers disappear.
-pub fn epoch(word: Option<&AtomicU64>, advance: bool) -> u64 {
-    match (word, advance) {
-        (Some(n), true) => n.fetch_add(1, AcqRel).wrapping_add(1),
-        (Some(n), false) => n.load(Acquire),
-        (None, true) => 0,
-        (None, false) => u64::MAX - 1,
-    }
-}
 #[cfg(target_os = "linux")]
 pub fn lock_path(name: &[u8]) -> [u8; 256] {
     let mut path = [0; 256];
     let name = if name.is_empty() { b"default" } else { name };
     let prefix = b"/tmp/bpftime-shm-";
     let suffix = b".lock";
-    let clean = name
-        .iter()
-        .copied()
-        .take(path.len() - prefix.len() - suffix.len() - 1)
-        .map(|c| match c {
-            b'_' | b'-' | b'.' => c,
-            _ if c.is_ascii_alphanumeric() => c,
-            _ => b'_',
-        });
-    let bytes = prefix.iter().copied().chain(clean).chain(*suffix);
-    for (out, c) in path.iter_mut().zip(bytes) {
-        *out = c;
+    let n = name.len().min(path.len() - prefix.len() - suffix.len() - 1);
+    let clean = name.iter().take(n).map(|&c| match c {
+        b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
+        _ => b'_',
+    });
+    for (dst, c) in path
+        .iter_mut()
+        .zip(prefix.iter().copied().chain(clean).chain(*suffix))
+    {
+        *dst = c;
     }
     path
 }
@@ -47,11 +32,10 @@ pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
         matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.len() > 255,
         -sys::EINVAL as i32
     );
-    let prefix: &[u8] = if cfg!(target_os = "linux") {
-        b"/dev/shm/"
-    } else {
-        b"/"
-    };
+    #[cfg(target_os = "linux")]
+    let prefix = b"/dev/shm/";
+    #[cfg(not(target_os = "linux"))]
+    let prefix = b"/";
     let mut path = [0; 265];
     for (dst, src) in path.iter_mut().zip(prefix.iter().chain(name)) {
         *dst = *src;
@@ -81,25 +65,21 @@ pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
             let pattern = pattern.trim_ascii();
             return_if!(pattern.is_empty(), None);
             let mut r = AsyncRule {
-                is_index: false,
                 prog_index: -1,
-                nth: 0,
-                pattern: [0; 32],
+                ..Default::default()
             };
             for d in digits.iter().filter(|d| d.is_ascii_digit()) {
                 r.nth = r.nth.saturating_mul(10).saturating_add(d - b'0').min(32);
             }
-            if let [b'#', num @ ..] = pattern {
-                if !num.is_empty() {
-                    return_if!(!num.iter().all(u8::is_ascii_digit), None);
-                    r.prog_index = core::str::from_utf8(num).ok()?.parse::<i32>().ok()?;
-                    r.is_index = true;
-                    r.nth = r.nth.max(1);
-                    return Some(r);
+            if let Some(num) = pattern.strip_prefix(b"#").filter(|n| !n.is_empty()) {
+                return_if!(!num.iter().all(u8::is_ascii_digit), None);
+                r.prog_index = core::str::from_utf8(num).ok()?.parse().ok()?;
+                r.is_index = true;
+                r.nth = r.nth.max(1);
+            } else {
+                for (dst, &src) in r.pattern.iter_mut().take(31).zip(pattern) {
+                    *dst = src as _;
                 }
-            }
-            for (dst, &src) in r.pattern.iter_mut().take(31).zip(pattern) {
-                *dst = src as _;
             }
             Some(r)
         })

@@ -39,22 +39,18 @@ fn initialize() -> i32 {
     };
     let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
     return_if!(lock.0 < 0, -5);
-    let reset = or_return!(unsafe { open_server_shm(pid) });
+    let external_btf = with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
+    let reset = or_return!(unsafe { open_server_shm(pid, external_btf) });
     atexit(detach);
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, -5);
-    if !reset {
+    if reset {
+        unsafe { bpftime_epoch(true) };
+    } else {
         message(
             1,
             b"start_up: attaching to active syscall-server session; preserving live handlers",
         );
-    }
-    // The lifecycle lock protects the new epoch and its initial configuration.
-    unsafe {
-        if reset {
-            bpftime_epoch(true);
-        }
-        context::configure();
     }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     message(1, b"Set environment variable BPFTIME_USED");
