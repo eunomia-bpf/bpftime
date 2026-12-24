@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use core::sync::atomic::AtomicI32;
 use linux::{OwnedFd, EBUSY, O_CLOEXEC};
 
 const EINTR: isize = -4;
@@ -24,20 +23,17 @@ fn socket(server: bool) -> Option<OwnedFd> {
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
     addr[..2].copy_from_slice(&1u16.to_ne_bytes());
-    let mut digits = NumBuffer::new();
-    let name = ["bpftime-agent-", getpid().format_into(&mut digits), ""];
-    let len = 3 + message(&mut addr[3..], name).len();
+    let len = 3 + message(&mut addr[3..], "bpftime-agent-", getpid(), "").len();
     let raw = fd.as_raw();
     // The address lives through bind/connect and the returned socket owns raw.
-    let ok = unsafe {
-        if server {
-            linux!(49, 200, raw, addr.as_ptr(), len, 0, 0, 0) == 0
-                && linux!(50, 201, raw, 8, 0, 0, 0, 0) == 0
-        } else {
-            linux!(42, 203, raw, addr.as_ptr(), len, 0, 0, 0) == 0
-        }
-    };
-    ok.then_some(fd)
+    let p = addr.as_ptr();
+    match server {
+        true => unsafe {
+            linux!(49, 200, raw, p, len, 0, 0, 0) == 0 && linux!(50, 201, raw, 8, 0, 0, 0, 0) == 0
+        },
+        false => unsafe { linux!(42, 203, raw, p, len, 0, 0, 0) == 0 },
+    }
+    .then_some(fd)
 }
 fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
     let fd = fd.as_raw();
@@ -64,60 +60,56 @@ pub(super) unsafe fn forward_refresh(data: Args) -> bool {
 
 fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
     if req == b"status" {
-        let mut digits = NumBuffer::new();
-        return match read_agent_epoch() {
-            Some(epoch) => message(buf, ["epoch_seq=", epoch.format_into(&mut digits), "\n"]),
-            None => b"epoch_seq=missing\n",
-        };
+        let epoch = some_or_return!(read_agent_epoch(), b"epoch_seq=missing\n");
+        return message(buf, "epoch_seq=", epoch, "\n");
     }
-    let (op, args, prefix) = match req {
-        b"detach" | b"try_detach" | b"try detach" => (DETACH, &[][..], "err detach "),
-        _ => match req.strip_prefix(REFRESH_PREFIX) {
-            Some(args) if !args.contains(&0) => (REFRESH, args, "err refresh "),
-            _ => return b"unknown\n",
-        },
+    let (args, prefix) = match req {
+        b"detach" | b"try_detach" | b"try detach" => (None, "err detach "),
+        _ if req.starts_with(REFRESH_PREFIX) && !req.contains(&0) => {
+            (req.strip_prefix(REFRESH_PREFIX), "err refresh ")
+        }
+        _ => return b"unknown\n",
     };
     PENDING.store(true, SeqCst);
     // Only refresh has a deadline. Detach waits for ownership.
-    let update = || update_session(op, args);
+    let update = || update_session(args);
     let mut rc = update();
     let mut retries = 0..100;
-    while rc == BUSY && !req.starts_with(b"try") && (op == DETACH || retries.next().is_some()) {
+    while rc == BUSY && !req.starts_with(b"try") && (args.is_none() || retries.next().is_some()) {
         usleep(10000);
         rc = update();
     }
     PENDING.store(false, SeqCst);
     return_if!(rc == 0, b"ok\n");
     let err = if rc == BUSY { -EBUSY } else { rc };
-    message(buf, [prefix, err.format_into(&mut NumBuffer::new()), "\n"])
+    message(buf, prefix, err, "\n")
 }
 fn serve(client: OwnedFd) {
     let fd = client.as_raw();
     let recv = |buf: &mut [u8], flags| unsafe {
         linux!(45, 207, fd, buf.as_mut_ptr(), buf.len(), flags, 0, 0)
     };
-    let mut cred = [0u32; 3];
-    let timeout = [1i64, 0];
-    let mut len = core::mem::size_of_val(&cred) as u32;
+    let (mut cred, timeout) = ([0u32; 3], [1i64, 0]);
+    let mut len = size_of_val(&cred) as u32;
     // SO_PEERCRED permits only root or the same effective uid.
-    let allowed = unsafe {
-        linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) == 0
-            && (cred[1] == 0 || cred[1] == geteuid())
-            && [21, 20]
-                .into_iter()
-                .all(|opt| linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) == 0)
-    };
-    return_if!(!allowed);
+    unsafe {
+        return_if!(linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) != 0);
+        return_if!(cred[1] != 0 && cred[1] != geteuid());
+        for opt in [21, 20] {
+            return_if!(linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) != 0);
+        }
+    }
     let mut req = [0u8; MAX + 1];
     let mut n = 0;
     while n <= MAX {
         match recv(&mut req[n..], 0) {
             EINTR => continue,
             0 => {
-                while n > 0 && matches!(req[n - 1], 0 | 10 | 13) {
-                    n -= 1;
-                }
-                send(&client, reply(&req[..n], &mut [0; 64]));
+                let end = req[..n].iter().rposition(|b| !matches!(b, 0 | 10 | 13));
+                send(
+                    &client,
+                    reply(&req[..end.map_or(0, |i| i + 1)], &mut [0; 64]),
+                );
                 return;
             }
             k if k > 0 => n += k as usize,
@@ -127,9 +119,7 @@ fn serve(client: OwnedFd) {
     send(&client, b"err too_large\n");
     unsafe { linux!(48, 210, fd, 1, 0, 0, 0, 0) };
     for _ in 0..16 {
-        if recv(&mut req, 0x40) <= 0 {
-            break;
-        }
+        return_if!(recv(&mut req, 0x40) <= 0);
     }
 }
 extern "C" fn worker(_: Ptr) -> Ptr {
@@ -151,19 +141,17 @@ pub(super) fn start_agent_ipc() -> bool {
     let enabled =
         bpftime_agent_injected.load(SeqCst) || unsafe { (*agent_config()).enable_agent_ipc };
     return_if!(!enabled || STARTED.swap(true, SeqCst), false);
-    let Some(fd) = socket(true) else {
-        STARTED.store(false, Release);
-        return false;
-    };
-    LISTENER.store(fd.into_raw(), SeqCst);
-    let mut tid = 0;
-    if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0 {
+    if let Some(fd) = socket(true) {
+        LISTENER.store(fd.into_raw(), SeqCst);
+        let mut tid = 0;
+        if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } == 0 {
+            unsafe { pthread_detach(tid) };
+            return true;
+        }
         stop_agent_ipc();
-        STARTED.store(false, Release);
-        return false;
     }
-    unsafe { pthread_detach(tid) };
-    true
+    STARTED.store(false, Release);
+    false
 }
 
 #[test]
