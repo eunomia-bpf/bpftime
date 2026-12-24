@@ -1,54 +1,54 @@
 #include "rocm_attach_impl.hpp"
+#include <luthier/Common/NeverDestroyed.h>
+#include <algorithm>
 #include <atomic>
-#include <climits>
-#include <map>
 #include <cerrno>
+#include <climits>
 
 namespace bpftime::attach
 {
 namespace
 {
-struct registry {
-	std::mutex mutex;
-	std::map<int, std::shared_ptr<const rocm_probe>> probes;
-	uint64_t generation = 0;
-	int next_id = 1;
-	std::atomic<bool> active{ false };
-};
-registry &probes()
+std::mutex registry_mutex;
+std::atomic<bool> active;
+int next_id = 1;
+
+// IDs increase under registry_mutex. Keep probes in dispatch order so a
+// snapshot copies the vector once, retaining detached probes until completion.
+rocm_probe_snapshot &registry()
 {
-	static auto *r = new registry;
-	return *r;
+	static luthier::NeverDestroyed<rocm_probe_snapshot> live;
+	return *live;
 }
 } // namespace
+
 bool has_rocm_probes() noexcept
 {
-	return probes().active.load();
+	return active.load();
 }
+
 rocm_probe_snapshot snapshot_rocm_probes()
 {
-	auto &r = probes();
-	std::lock_guard lock(r.mutex);
-	rocm_probe_snapshot result{ r.generation, {} };
-	for (auto &[id, probe] : r.probes)
-		result.probes.push_back(probe);
-	return result;
+	std::lock_guard lock(registry_mutex);
+	return registry();
 }
+
 rocm_attach_impl::~rocm_attach_impl()
 {
 	while (!ids.empty())
 		detach_by_id(*ids.begin());
 }
+
 int rocm_attach_impl::detach_by_id(int id)
 {
 	std::lock_guard lock(mutex);
 	if (!ids.erase(id))
 		return -ENOENT;
-	auto &r = probes();
-	std::lock_guard registry_lock(r.mutex);
-	r.probes.erase(id);
-	++r.generation;
-	r.active.store(!r.probes.empty());
+	std::lock_guard guard(registry_mutex);
+	auto &live = registry();
+	live.probes.erase(std::ranges::lower_bound(live.probes, id, {}, &rocm_probe::id));
+	++live.generation;
+	active.store(!live.probes.empty());
 	return 0;
 }
 
@@ -57,25 +57,21 @@ int rocm_attach_impl::attach(const rocm_attach_data &data)
 	if (data.func_name.empty())
 		return -EINVAL;
 	std::lock_guard lock(mutex);
-	auto &r = probes();
-	std::lock_guard registry_lock(r.mutex);
-	if (r.next_id == INT_MAX)
+	std::lock_guard guard(registry_mutex);
+	if (next_id == INT_MAX)
 		return -EOVERFLOW;
-	const int id = r.next_id++;
-	auto probe = std::make_shared<rocm_probe>();
-	probe->id = id;
-	probe->kernel = data.func_name;
-	probe->at_return = data.is_ret_probe;
-	probe->entry = "bpftime_rocm_probe_" + std::to_string(id);
-	probe->maps = data.maps;
-	auto ir = compile_rocm_ebpf(data.instructions, probe->entry, probe->maps);
+
+	const int id = next_id++;
+	auto entry = "bpftime_rocm_probe_" + std::to_string(id);
+	auto ir = compile_rocm_ebpf(data.instructions, entry, data.maps);
 	if (!ir)
 		return -EINVAL;
-	probe->ir = std::move(*ir);
+	auto &live = registry();
+	live.probes.push_back(std::make_shared<rocm_probe>(
+		id, data.func_name, data.is_ret_probe, std::move(entry), std::move(*ir), data.maps));
 	ids.insert(id);
-	r.probes.emplace(id, std::move(probe));
-	++r.generation;
-	r.active.store(true);
+	++live.generation;
+	active.store(true);
 	return id;
 }
 } // namespace bpftime::attach

@@ -2,24 +2,14 @@
 #include "rocm_helper_channel.hpp"
 #include <luthier/HSA/Agent.h>
 #include <luthier/HSA/MemoryPool.h>
-#include <chrono>
+#include <algorithm>
 #include <cerrno>
 #include <spdlog/spdlog.h>
 #include <thread>
 
 namespace bpftime::attach
 {
-namespace
-{
-llvm::Error hsa_check(hsa_status_t status)
-{
-	if (status == HSA_STATUS_SUCCESS)
-		return llvm::Error::success();
-	return llvm::make_error<llvm::StringError>(
-		"ROCm map memory setup failed",
-		llvm::inconvertibleErrorCode());
-}
-} // namespace
+using namespace luthier::hsa;
 
 void *rocm_helper_channel::thread_main(void *arg)
 {
@@ -27,114 +17,56 @@ void *rocm_helper_channel::thread_main(void *arg)
 	return nullptr;
 }
 
-rocm_helper_channel::rocm_helper_channel(
-	const luthier::hsa::ApiTableContainer<CoreApiTable> &core,
-	const luthier::hsa::ApiTableContainer<AmdExtTable> &api,
-	hsa_agent_t agent, const rocm_map_binding &first)
-	: amd(api)
+rocm_helper_channel::rocm_helper_channel(const ApiTableContainer<CoreApiTable> &core,
+				       const ApiTableContainer<AmdExtTable> &api,
+				       hsa_agent_t gpu, const rocm_map_binding &first)
+	: amd(api), init_status(setup(core, gpu, first))
 {
-	init_status = setup(core, agent, first);
 }
 
-int rocm_helper_channel::setup(
-	const luthier::hsa::ApiTableContainer<CoreApiTable> &core,
-	hsa_agent_t agent, const rocm_map_binding &first)
+int rocm_helper_channel::setup(const ApiTableContainer<CoreApiTable> &core,
+			       hsa_agent_t gpu, const rocm_map_binding &first)
 {
-	if (!amd.tableSupportsFunction<hsa_amd_memory_lock_to_pool>() ||
-	    !amd.tableSupportsFunction<hsa_amd_memory_unlock>() ||
-	    !amd.tableSupportsFunction<hsa_amd_memory_pool_allocate>() ||
-	    !amd.tableSupportsFunction<hsa_amd_memory_pool_free>() ||
-	    !amd.tableSupportsFunction<hsa_amd_agents_allow_access>() ||
-	    !amd.tableSupportsFunction<hsa_amd_agent_iterate_memory_pools>() ||
-	    !amd.tableSupportsFunction<hsa_amd_memory_pool_get_info>() ||
-	    !amd.tableSupportsFunction<hsa_amd_agent_memory_pool_get_info>())
+	// HSA tables grow by appending slots. The lock entry follows all
+	// pool, access and unlock functions used below in the AMD table.
+	if (!amd.tableSupportsFunction<hsa_amd_memory_lock_to_pool>())
 		return -ENOTSUP;
+
 	llvm::SmallVector<hsa_agent_t> cpus;
-	if (auto error = luthier::hsa::getAllAgentsWithDeviceType<
-		    HSA_DEVICE_TYPE_CPU>(core, cpus)) {
-		SPDLOG_WARN("ROCm helper channel: {}",
-			    llvm::toString(std::move(error)));
+	if (llvm::errorToBool(getAllAgentsWithDeviceType<HSA_DEVICE_TYPE_CPU>(core, cpus)))
 		return -EIO;
-	}
+
 	hsa_amd_memory_pool_t pool{};
+	auto consider = [&](hsa_amd_memory_pool_t p) -> llvm::Error {
+		if (!llvm::expectedToOptional(memoryPoolIsGlobal(amd, p)).value_or(false))
+			return llvm::Error::success();
+		constexpr auto fine = HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED |
+				      HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED;
+		uint32_t flags, hops;
+		bool alloc, access;
+		LUTHIER_RETURN_ON_ERROR(memoryPoolGetGlobalFlags(amd, p).moveInto(flags));
+		LUTHIER_RETURN_ON_ERROR(memoryPoolGetRuntimeAllocAllowed(amd, p).moveInto(alloc));
+		LUTHIER_RETURN_ON_ERROR(agentCanAccessMemoryPool(amd, gpu, p).moveInto(access));
+		if (!(flags & fine) || !alloc || !access)
+			return llvm::Error::success();
+
+		// Every hop must support coherent system-scope channel atomics.
+		LUTHIER_RETURN_ON_ERROR(agentMemoryPoolGetNumLinkHops(amd, gpu, p).moveInto(hops));
+		llvm::SmallVector<hsa_amd_memory_pool_link_info_t> links(hops);
+		if (hops && amd.callFunction<hsa_amd_agent_memory_pool_get_info>(
+				    gpu, p, HSA_AMD_AGENT_MEMORY_POOL_INFO_LINK_INFO,
+				    links.data()) != HSA_STATUS_SUCCESS)
+			return llvm::createStringError("Cannot query ROCm memory links");
+		if (std::ranges::all_of(links, [](const auto &link) {
+			return link.atomic_support_32bit && link.atomic_support_64bit &&
+			       link.coherent_support;
+		}))
+			pool = p;
+		return llvm::Error::success();
+	};
 	for (auto cpu : cpus) {
-		auto error = luthier::hsa::agentIterateMemoryPools(
-			amd, cpu,
-			[&](hsa_amd_memory_pool_t candidate) -> llvm::Error {
-				hsa_amd_segment_t segment{};
-				uint32_t flags = 0, hops = 0;
-				bool alloc = false;
-				hsa_amd_memory_pool_access_t access{};
-				if (amd.callFunction<
-					    hsa_amd_memory_pool_get_info>(
-					    candidate,
-					    HSA_AMD_MEMORY_POOL_INFO_SEGMENT,
-					    &segment) !=
-					    HSA_STATUS_SUCCESS ||
-				    segment != HSA_AMD_SEGMENT_GLOBAL)
-					return llvm::Error::success();
-				if (auto error = hsa_check(
-					    amd.callFunction<
-						    hsa_amd_memory_pool_get_info>(
-						    candidate,
-						    HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS,
-						    &flags));
-				    error)
-					return error;
-				if (auto error = hsa_check(
-					    amd.callFunction<
-						    hsa_amd_memory_pool_get_info>(
-						    candidate,
-						    HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED,
-						    &alloc));
-				    error)
-					return error;
-				if (auto error = hsa_check(
-					    amd.callFunction<
-						    hsa_amd_agent_memory_pool_get_info>(
-						    agent, candidate,
-						    HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS,
-						    &access));
-				    error)
-					return error;
-				if (!(flags &
-				      (HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED |
-				       HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED)) ||
-				    !alloc ||
-				    access ==
-					    HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED)
-					return llvm::Error::success();
-				if (auto error = hsa_check(
-					    amd.callFunction<
-						    hsa_amd_agent_memory_pool_get_info>(
-						    agent, candidate,
-						    HSA_AMD_AGENT_MEMORY_POOL_INFO_NUM_LINK_HOPS,
-						    &hops));
-				    error)
-					return error;
-				std::vector<hsa_amd_memory_pool_link_info_t>
-					links(hops);
-				if (hops) {
-					if (auto error = hsa_check(
-						    amd.callFunction<
-							    hsa_amd_agent_memory_pool_get_info>(
-							    agent, candidate,
-							    HSA_AMD_AGENT_MEMORY_POOL_INFO_LINK_INFO,
-							    links.data()));
-					    error)
-						return error;
-				}
-				for (const auto &link : links)
-					if (!link.atomic_support_32bit ||
-					    !link.atomic_support_64bit ||
-					    !link.coherent_support)
-						return llvm::Error::success();
-				pool = candidate;
-				return llvm::Error::success();
-			});
-		if (error) {
-			SPDLOG_WARN("ROCm helper channel: {}",
-				    llvm::toString(std::move(error)));
+		if (auto error = agentIterateMemoryPools(amd, cpu, consider)) {
+			SPDLOG_WARN("ROCm helper channel: {}", llvm::toString(std::move(error)));
 			return -EIO;
 		}
 		if (pool.handle)
@@ -142,88 +74,54 @@ int rocm_helper_channel::setup(
 	}
 	if (!pool.handle)
 		return -ENOENT;
+
 	uint64_t frequency = 0;
-	if (auto error = hsa_check(core.callFunction<hsa_agent_get_info>(
-		    agent,
-		    static_cast<hsa_agent_info_t>(
-			    HSA_AMD_AGENT_INFO_TIMESTAMP_FREQUENCY),
-		    &frequency));
-	    error) {
-		SPDLOG_WARN("ROCm helper channel: {}",
-			    llvm::toString(std::move(error)));
+	constexpr auto clock = static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_TIMESTAMP_FREQUENCY);
+	if (core.callFunction<hsa_agent_get_info>(gpu, clock, &frequency) != HSA_STATUS_SUCCESS)
 		return -EIO;
-	}
 	if (!frequency || frequency > UINT64_MAX / 5)
 		return -EINVAL;
-	void *allocation = nullptr;
-	if (auto error = hsa_check(amd.callFunction<
-		    hsa_amd_memory_pool_allocate>(
-		    pool, sizeof(*data), 0, &allocation));
-	    error) {
-		SPDLOG_WARN("ROCm helper channel: {}",
-			    llvm::toString(std::move(error)));
+
+	auto allocation = llvm::expectedToOptional(memoryPoolAllocate(amd, pool, sizeof(*data)));
+	if (!allocation)
 		return -EIO;
-	}
-	data = new (allocation) rocm_channel_data{};
+	data = new (*allocation) rocm_channel_data{};
 	data->timeout_ticks = frequency * 5;
-	if (auto error = hsa_check(amd.callFunction<
-		    hsa_amd_agents_allow_access>(1, &agent, nullptr, data));
-	    error) {
-		SPDLOG_WARN("ROCm helper channel: {}",
-			    llvm::toString(std::move(error)));
-		amd.callFunction<hsa_amd_memory_pool_free>(data);
-		data = nullptr;
+	if (llvm::errorToBool(agentsAllowAccess(amd, gpu, data)) ||
+	    amd.callFunction<hsa_amd_memory_lock_to_pool>(first.segment_base, first.segment_size,
+							&gpu, 1, pool, 0, &device_base) != HSA_STATUS_SUCCESS)
 		return -EIO;
-	}
-	if (auto error = hsa_check(amd.callFunction<
-		    hsa_amd_memory_lock_to_pool>(first.segment_base,
-						 first.segment_size, &agent, 1,
-						 pool, 0, &device_base));
-	    error) {
-		SPDLOG_WARN("ROCm helper channel: {}",
-			    llvm::toString(std::move(error)));
-		amd.callFunction<hsa_amd_memory_pool_free>(data);
-		data = nullptr;
-		return -EIO;
-	}
+
 	host_base = first.segment_base;
 	segment_size = first.segment_size;
 	const int rc = pthread_create(&worker, nullptr, &thread_main, this);
-	if (rc != 0) {
-		SPDLOG_WARN("ROCm helper channel: cannot start worker thread");
-		amd.callFunction<hsa_amd_memory_unlock>(host_base);
-		amd.callFunction<hsa_amd_memory_pool_free>(data);
-		data = nullptr;
-		return -rc;
-	}
-	worker_started = true;
-	return 0;
+	worker_started = rc == 0;
+	return -rc;
 }
 
 rocm_helper_channel::~rocm_helper_channel()
 {
-	if (!data)
-		return;
-	__atomic_store_n(&data->stopped, 1, __ATOMIC_RELEASE);
-	if (worker_started)
+	// A failed channel is reset immediately by its owner. Only successful
+	// locks publish host_base, so a failed worker start also unlocks it.
+	if (worker_started) {
+		__atomic_store_n(&data->stopped, 1, __ATOMIC_RELEASE);
 		pthread_join(worker, nullptr);
+	}
 	if (host_base)
 		amd.callFunction<hsa_amd_memory_unlock>(host_base);
-	amd.callFunction<hsa_amd_memory_pool_free>(data);
+	if (data)
+		amd.callFunction<hsa_amd_memory_pool_free>(data);
 }
 
 int rocm_helper_channel::bind(const rocm_map_binding &map)
 {
-	const unsigned count =
-		__atomic_load_n(&data->map_count, __ATOMIC_ACQUIRE);
+	const unsigned count = __atomic_load_n(&data->map_count, __ATOMIC_ACQUIRE);
 	for (unsigned i = 0; i < count; ++i)
-		if (maps[i].fd == map.fd &&
-		    maps[i].info.extra_buffer == map.info.extra_buffer)
+		if (maps[i].fd == map.fd && maps[i].info.extra_buffer == map.info.extra_buffer)
 			return int(i + 1);
 	if (count == rocm_max_maps || map.segment_base != host_base ||
 	    map.segment_size != segment_size || !map.invoke ||
-	    map.info.value_size <= 0 ||
-	    map.info.value_size > int(rocm_max_value_size))
+	    map.info.value_size <= 0 || map.info.value_size > int(rocm_max_value_size))
 		return -EINVAL;
 	maps[count] = map;
 	data->value_sizes[count] = map.info.value_size;
@@ -233,35 +131,32 @@ int rocm_helper_channel::bind(const rocm_map_binding &map)
 
 void rocm_helper_channel::serve() noexcept
 {
+	using namespace std::chrono_literals;
+	const auto host = reinterpret_cast<uint64_t>(host_base);
+	const auto device = reinterpret_cast<uint64_t>(device_base);
+	auto dispatch = [&]() -> uint64_t {
+		const auto op = data->operation;
+		const auto count = __atomic_load_n(&data->map_count, __ATOMIC_ACQUIRE);
+		if (data->map >= count || op < 1 || op > 3)
+			return op == 1 ? 0 : uint64_t(-EINVAL);
+		const auto &map = maps[data->map];
+		const auto result = map.invoke(op, data->key, data->value, data->flags);
+		if (op != 1 || !result)
+			return result;
+
+		// A lookup may only expose a whole value within the locked segment.
+		const uint64_t size = map.info.value_size;
+		if (result < host || size > segment_size || result - host > segment_size - size)
+			return 0;
+		return device + (result - host);
+	};
+
 	while (active()) {
-		if (__atomic_load_n(&data->state, __ATOMIC_ACQUIRE) !=
-		    rocm_request) {
-			std::this_thread::sleep_for(
-				std::chrono::microseconds(20));
+		if (__atomic_load_n(&data->state, __ATOMIC_ACQUIRE) != rocm_request) {
+			std::this_thread::sleep_for(20us);
 			continue;
 		}
-		const auto op = data->operation;
-		uint64_t result = op == 1 ? 0 : uint64_t(-EINVAL);
-		if (data->map <
-			    __atomic_load_n(&data->map_count, __ATOMIC_ACQUIRE) &&
-		    op >= 1 && op <= 3) {
-			const auto &binding = maps[data->map];
-			result = binding.invoke(op, data->key, data->value,
-						data->flags);
-			if (op == 1 && result) {
-				const auto base =
-					reinterpret_cast<uint64_t>(host_base);
-				const uint64_t size = binding.info.value_size;
-				if (result < base || size > segment_size ||
-				    result - base > segment_size - size)
-					result = 0;
-				else
-					result = reinterpret_cast<uint64_t>(
-							 device_base) +
-						 result - base;
-			}
-		}
-		data->result = result;
+		data->result = dispatch();
 		__atomic_store_n(&data->state, rocm_response, __ATOMIC_RELEASE);
 	}
 }
