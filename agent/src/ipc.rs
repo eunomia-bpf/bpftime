@@ -126,13 +126,11 @@ extern "C" fn worker(_: Ptr) -> Ptr {
 pub(super) extern "C" fn stop_agent_ipc() {
     // Only the thread taking back the listener can close it.
     // A fork child closes only its own copy of the listener.
-    let fd = LISTENER.swap(STOPPED, AcqRel);
-    return_if!(fd < 0);
-    if !child(getpid()) {
-        // Wake a blocked accept. Closing alone leaves the syscall's reference live.
-        unsafe { linux!(48, 210, fd, 2, 0, 0, 0, 0) };
-    }
-    drop(unsafe { OwnedFd::from_raw(fd) });
+    let raw = LISTENER.swap(STOPPED, AcqRel);
+    let fd = unsafe { OwnedFd::from_raw(raw) };
+    return_if!(fd.is_none() || child(getpid()));
+    // Wake a blocked accept. Closing alone leaves the syscall's reference live.
+    unsafe { linux!(48, 210, raw, 2, 0, 0, 0, 0) };
 }
 
 pub(super) fn start_agent_ipc() -> bool {
@@ -143,11 +141,9 @@ pub(super) fn start_agent_ipc() -> bool {
 
     // Only the winner of bind can start a worker.
     let fd = some_or_return!(socket(true), false);
+    let rc = unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) };
+    return_if!(rc != 0, false);
     let raw = fd.as_raw();
-    return_if!(
-        unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) } != 0,
-        false
-    );
 
     // Shutdown may have won during bind. Only publish to an available slot.
     let transfer = |from, to| LISTENER.compare_exchange(from, to, AcqRel, Acquire);
