@@ -12,14 +12,15 @@ use std::os::unix::{
     net::{SocketAddr, UnixStream},
 };
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Child;
 use std::time::Duration;
 
 const HELPER: &str = env!("HELPER");
 const TARGET: &str = env!("TARGET_LIB");
-const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
 
-extern "C" {}
+fn shm_path() -> PathBuf {
+    Path::new("/dev/shm").join(env::var(SHM).unwrap())
+}
 
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
@@ -104,38 +105,47 @@ impl Counter {
     }
 }
 
-struct Helper(Child, BufReader<UnixStream>);
+fn helper_command() -> Command {
+    preloaded(HELPER, PRELOAD)
+}
+
+fn reader(stream: UnixStream, seconds: u64) -> BufReader<UnixStream> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(seconds)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+struct Helper {
+    process: Child,
+    socket: BufReader<UnixStream>,
+}
 
 impl Helper {
-    fn start(cmd: &mut Command, path: impl AsRef<std::ffi::OsStr>) -> Self {
-        let (reader, writer) = UnixStream::pair().unwrap();
-        reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let child = cmd
+    fn start(cmd: &mut Command, path: impl AsRef<OsStr>) -> Self {
+        // Keep the child's input open across the original parent's exit.
+        let (local, remote) = UnixStream::pair().unwrap();
+        let socket = reader(local, 10);
+        let remote = std::os::fd::OwnedFd::from(remote);
+        let process = cmd
             .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(std::os::fd::OwnedFd::from(writer))
+            .stdin(remote.try_clone().unwrap())
+            .stdout(remote)
             .spawn()
             .unwrap();
-        let mut helper = Self(child, BufReader::new(reader));
+        let mut helper = Self { process, socket };
         helper.expect("ready");
         helper
     }
 
     fn expect(&mut self, expected: &str) {
         let mut line = String::new();
-        self.1.read_line(&mut line).unwrap();
+        self.socket.read_line(&mut line).unwrap();
         assert_eq!(line.trim_end_matches('\n'), expected);
     }
 
     fn send(&mut self, command: u8) {
-        self.0
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(&[command])
-            .unwrap();
+        self.socket.get_mut().write_all(&[command]).unwrap();
     }
 
     fn step(&mut self, command: u8) {
@@ -145,39 +155,33 @@ impl Helper {
 
     fn finish(mut self) {
         self.send(b'q');
-        assert!(self.0.wait().unwrap().success());
+        assert!(self.process.wait().unwrap().success());
     }
 
     fn connect(&self) -> std::io::Result<UnixStream> {
-        let name = format!("bpftime-agent-{}", self.0.id());
+        let name = format!("bpftime-agent-{}", self.process.id());
         UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
     }
 
     fn request(&self, command: &[u8]) {
         let mut stream = self.connect().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         stream.write_all(command).unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(
-            BufReader::new(stream).lines().next().unwrap().unwrap(),
-            "ok"
-        );
+        assert_eq!(reader(stream, 2).lines().next().unwrap().unwrap(), "ok");
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
 #[test]
 fn refresh_after_missing_segment() {
     drop(Session::new());
-    let mut child = Helper::start(preloaded(HELPER).env(IPC, "1"), TARGET);
+    let mut child = Helper::start(helper_command().env(IPC, "1"), TARGET);
     child.step(b'l');
     child.request(b"detach");
     child.send(b'u');
@@ -198,14 +202,10 @@ fn refresh_after_missing_segment() {
 fn truncated_segment_has_no_listener() {
     let _session = Session::new();
     unsafe { bpftime_destroy_global_shm() };
-    let path = Path::new("/dev/shm").join(env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap());
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_len(1)
-        .unwrap();
-    let child = Helper::start(preloaded(HELPER).env(IPC, "1"), TARGET);
+    let shm = fs::File::options().write(true).open(shm_path()).unwrap();
+    shm.set_len(1).unwrap();
+    drop(shm);
+    let child = Helper::start(helper_command().env(IPC, "1"), TARGET);
     assert_eq!(
         child.connect().unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
@@ -216,21 +216,16 @@ fn truncated_segment_has_no_listener() {
 #[test]
 fn forked_probes() {
     let pid = process::id() as i32;
-    let name = format!("bpftime-fork-{pid}");
-    env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
-    let path = Path::new("/dev/shm").join(name);
     for (ipc, active) in [("0", true), ("1", false)] {
-        let _session = Session;
+        let _session = Session::named("fork");
+        let path = shm_path();
         assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
         A.attach("libc.so.6", c"getpgid");
         B.target();
-        let mut child = Helper::start(preloaded(HELPER).env(IPC, ipc), TARGET);
+        let mut child = Helper::start(helper_command().env(IPC, ipc), TARGET);
         assert_eq!((A.hits(), B.hits()), (1, 0));
         child.step(b'f');
-        // Keep the child's input open across the original parent's exit.
-        let input = child.0.stdin.take();
-        assert!(child.0.wait().unwrap().success());
-        child.0.stdin = input;
+        assert!(child.process.wait().unwrap().success());
         assert!(child.connect().is_err(), "inherited IPC listener");
         leave_shm(pid, true);
         let clients = unsafe { pid_slots(false) }.unwrap();
@@ -246,7 +241,7 @@ fn forked_probes() {
         child.step(b'n');
         assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
         child.send(b'q');
-        assert!(child.1.fill_buf().unwrap().is_empty());
+        assert!(child.socket.fill_buf().unwrap().is_empty());
         assert_eq!(peers(), 0);
         assert!(!path.exists());
     }
@@ -257,7 +252,7 @@ fn unmapped_probe_preserves_active_links() {
     let _session = Session::new();
     A.attach("libc.so.6", c"getpgid");
     B.target();
-    let mut child = Helper::start(&mut preloaded(HELPER), TARGET);
+    let mut child = Helper::start(&mut helper_command(), TARGET);
     assert_eq!((A.hits(), B.hits()), (1, 0));
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
@@ -270,7 +265,7 @@ fn unmapped_probe_preserves_active_links() {
 fn link_registered_after_startup() {
     let _session = Session::new();
     A.attach("libc.so.6", c"getpgid");
-    let mut child = Helper::start(&mut preloaded(HELPER), TARGET);
+    let mut child = Helper::start(&mut helper_command(), TARGET);
     assert_eq!(A.hits(), 1);
     B.target();
     child.step(b'l');
@@ -299,7 +294,7 @@ fn canonical_links_through_symlink() {
     let _session = Session::new();
     let alias = Alias::new(TARGET);
     A.target();
-    let mut child = Helper::start(&mut preloaded(HELPER), &alias.0);
+    let mut child = Helper::start(&mut helper_command(), &alias.0);
     assert_eq!(A.hits(), 0);
     child.step(b'l');
     assert_eq!(A.hits(), 1);
@@ -345,9 +340,8 @@ fn origin_is_relative_to_caller_even_when_filtered() {
     A.target();
     let name = Path::new(TARGET).file_name().unwrap().to_str().unwrap();
     for origin in ["$ORIGIN", "${ORIGIN}"] {
-        let mut cmd = preloaded(HELPER);
-        cmd.env_remove("LD_LIBRARY_PATH")
-            .env("LD_PRELOAD", &preload.0);
+        let mut cmd = preloaded(HELPER, &preload.0);
+        cmd.env_remove("LD_LIBRARY_PATH");
         if origin == "${ORIGIN}" {
             cmd.env(DENY, Path::new(HELPER).file_name().unwrap());
         }
@@ -362,7 +356,7 @@ fn origin_is_relative_to_caller_even_when_filtered() {
 fn bare_name_uses_caller_runpath_twice() {
     let _session = Session::new();
     B.target();
-    let mut child = Helper::start(preloaded(HELPER).env_remove("LD_LIBRARY_PATH"), TARGET);
+    let mut child = Helper::start(helper_command().env_remove("LD_LIBRARY_PATH"), TARGET);
     for hits in 1..=2 {
         child.step(b'n');
         assert_eq!(B.hits(), hits);
@@ -376,9 +370,8 @@ mod transformer {
     use std::os::unix::process::CommandExt;
 
     fn transform(exe: &str) -> Command {
-        let mut cmd = preloaded(exe);
-        cmd.env("LD_PRELOAD", env!("TRANSFORMER"))
-            .env("AGENT_SO", PRELOAD)
+        let mut cmd = preloaded(exe, env!("TRANSFORMER"));
+        cmd.env("AGENT_SO", PRELOAD)
             .env_remove("BPFTIME_AGENT_USE_DLOPEN");
         cmd
     }
