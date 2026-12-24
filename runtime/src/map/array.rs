@@ -26,6 +26,7 @@ pub fn stride(value_size: u32) -> usize {
     (value_size as usize + 7) & !7
 }
 impl MapPlan {
+    #[inline(always)]
     fn slot(&self, d: ShmSlice, key: u32, cpu: i32) -> Result<Data, i64> {
         let per_cpu = self.ty == PERCPU_ARRAY;
         let offset = if per_cpu { self.cpu_offset(cpu)? } else { 0 };
@@ -42,6 +43,7 @@ impl MapPlan {
         slot.is_aligned()
             .then(|| unsafe { AtomicI32::from_ptr(slot) })
     }
+    #[inline(always)]
     pub(crate) unsafe fn array_lookup(&self, d: ShmSlice, k: Key, cpu: i32, err: &mut i32) -> Data {
         let key = unsafe { read_key(k) };
         let kind = self.ty;
