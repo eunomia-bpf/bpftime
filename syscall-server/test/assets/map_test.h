@@ -1,34 +1,21 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <linux/bpf.h>
-#include <stdint.h>
+#include "preload_test.h"
 
-// The preload test calls libc. The seccomp test issues the instruction directly.
-static inline int map_create(int type, unsigned key_size, unsigned value_size,
-			     unsigned max_entries, unsigned flags)
-{
-	union bpf_attr attr = {
-		.map_type = type, .key_size = key_size, .value_size = value_size,
-		.max_entries = max_entries, .map_flags = flags,
-	};
-	return bpf_call(BPF_MAP_CREATE, &attr);
-}
+// Extra create fields are needed only for maps with an inner template.
+#define map_create(type, ks, vs, count, options, ...) \
+	bpf_call(BPF_MAP_CREATE, &(union bpf_attr){ \
+		.map_type = (type), .key_size = (ks), .value_size = (vs), \
+		.max_entries = (count), .map_flags = (options), __VA_ARGS__ })
 
-static inline int map_element(int cmd, int fd, const void *key, const void *value,
-			      uint64_t flags)
-{
-	union bpf_attr attr = {
-		.map_fd = fd, .key = (uintptr_t)key,
-		.value = (uintptr_t)value, .flags = flags,
-	};
-	return bpf_call(cmd, &attr);
-}
+#define u64_array(count) map_create(BPF_MAP_TYPE_ARRAY, 4, 8, count, 0)
 
-static inline int map_update(int fd, const void *key, const void *value, uint64_t flags)
-{
-	return map_element(BPF_MAP_UPDATE_ELEM, fd, key, value, flags);
-}
+#define map_element(cmd, fd, k, v, options) \
+	bpf_call(cmd, &(union bpf_attr){ .map_fd = (fd), .key = (uintptr_t)(k), \
+		.value = (uintptr_t)(v), .flags = (options) })
 
+#define map_update(fd, key, value, flags) \
+	map_element(BPF_MAP_UPDATE_ELEM, fd, key, value, flags)
 #define map_lookup(fd, key, out) map_element(BPF_MAP_LOOKUP_ELEM, fd, key, out, 0)
 #define map_lookup_and_delete(fd, key, out) \
 	map_element(BPF_MAP_LOOKUP_AND_DELETE_ELEM, fd, key, out, 0)
