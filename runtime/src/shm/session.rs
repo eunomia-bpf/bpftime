@@ -16,12 +16,8 @@ pub fn lock_path(name: &[u8]) -> [u8; 256] {
         b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
         _ => b'_',
     });
-    for (dst, c) in path
-        .iter_mut()
-        .zip(prefix.iter().copied().chain(clean).chain(*suffix))
-    {
-        *dst = c;
-    }
+    let bytes = prefix.iter().copied().chain(clean).chain(*suffix);
+    path.iter_mut().zip(bytes).for_each(|(d, b)| *d = b);
     path
 }
 
@@ -89,30 +85,22 @@ impl AsyncRule {
     pub fn matches(&self, name: &[u8], index: i32) -> bool {
         return_if!((self.nth == 0) != (index < 0), false);
         return_if!(self.is_index, self.prog_index == index);
-        // '*' is the only wildcard. Backtrack to the last star on mismatch.
-        let mut p = self.pattern.as_slice();
-        let mut text = name;
-        let mut star = None;
-        while let Some((&c, tail)) = text.split_first() {
-            match p.split_first() {
-                Some((&b, rest)) if b.to_ne_bytes()[0] == b'*' => {
-                    p = rest;
-                    star = Some((p, tail));
-                }
-                Some((&b, rest)) if b.to_ne_bytes()[0] == c => {
-                    p = rest;
-                    text = tail;
-                }
-                _ => {
-                    let (pat, retry) = some_or_return!(star, false);
-                    p = pat;
-                    text = retry;
-                    star = retry.get(1..).map(|r| (pat, r));
-                }
-            }
+        // Anchor the ends, then consume the literal runs between stars in order.
+        let bytes = self.pattern.map(|b| b as u8);
+        let pattern = bytes.split(|&b| b == 0).next().unwrap_or_default();
+        let mut parts = pattern.split(|&b| b == b'*');
+        let prefix = parts.next().unwrap_or_default();
+        let Some(suffix) = parts.next_back() else {
+            return name == prefix;
+        };
+        let text = name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix));
+        let mut rest = some_or_return!(text, false);
+        for part in parts.filter(|s| !s.is_empty()) {
+            let pos = rest.windows(part.len()).position(|s| s == part);
+            rest = some_or_return!(pos.and_then(|i| rest.get(i + part.len()..)), false);
         }
-        p.iter()
-            .take_while(|&&b| b != 0)
-            .all(|&b| b.to_ne_bytes()[0] == b'*')
+        true
     }
 }

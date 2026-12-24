@@ -8,7 +8,7 @@ use super::{
 use crate::{
     helper::algorithms::map_fd,
     map::Key,
-    shm::{handler_manager, segment},
+    shm::segment,
     sys::{self, platform},
     *,
 };
@@ -254,18 +254,51 @@ pub(crate) unsafe fn async_flags(p: &ProgState) -> u8 {
     return_if!(!t.sample.is_null() || !t.iter.is_null(), 0);
     let gen = async_generation();
     return_if!(gen == 0, 0);
-    p.flags(gen, || {
-        handler_manager::async_flags(
-            p.fd,
-            p.async_bits,
-            matches_rule(unsafe { name_bytes(p.name) }, -1, |_, _| true),
-            |f, i| unsafe { program(f, i) },
-            |f| {
-                let slots = unsafe { map_slab(f) }?.descriptors(PROG_ARRAY)?;
-                Some(slots.iter().map(|v| v.load(Acquire)))
-            },
-        )
-    })
+    p.flags(gen, || unsafe { chain_flags(p) })
+}
+// Follow tail calls through at most sixteen distinct program arrays.
+// A kernel fd or an incomplete chain makes the whole chain ineligible.
+unsafe fn chain_flags(p: &ProgState) -> u8 {
+    let bits = p.async_bits;
+    let entry = matches_rule(unsafe { name_bytes(p.name) }, -1, |_, _| true);
+    let entries = |fd| unsafe { map_slab(fd) }?.descriptors(PROG_ARRAY);
+    let (code, ty, _) = some_or_return!(unsafe { program(p.fd, -1) }, 0);
+    let device = u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3;
+    let ok = bits & 1 != 0;
+    let result = device | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2);
+    return_if!(bits & 2 == 0, result);
+    let mut matched = false;
+    let mut work = [-1; 16];
+    let enqueue = |code, work: &mut [i32]| {
+        for map in audit::map_fds(code, false) {
+            if map < 0 || work.contains(&map) || entries(map).is_none() {
+                continue;
+            }
+            *some_or_return!(work.iter_mut().find(|v| **v == -1), false) = map;
+        }
+        true
+    };
+    return_if!(!enqueue(code, &mut work) || work[0] == -1, device);
+    for head in 0..work.len() {
+        let map = work[head];
+        if map == -1 {
+            break;
+        }
+        let Some(array) = entries(map) else { continue };
+        for (i, fd) in array.iter().enumerate() {
+            let item = fd.load(Acquire);
+            if item == -1 {
+                continue;
+            }
+            let fd = (-2i32).wrapping_sub(item);
+            let (next, _, hit) = some_or_return!(unsafe { program(fd, i as i32) }, device);
+            let flags = audit::inspect(next.clone(), &[], false).1;
+            return_if!(flags & 1 == 0, device);
+            return_if!(flags & 2 != 0 && !enqueue(next, &mut work), device);
+            matched |= hit;
+        }
+    }
+    result | u8::from(matched)
 }
 pub(crate) fn current_link() -> *const c_void {
     platform::tls().map_or(core::ptr::null(), |t| t.entry.get().2)

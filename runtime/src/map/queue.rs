@@ -1,66 +1,44 @@
 //! The existing map lock covers both the data and the packed head/count.
 use super::{dispatch::STACK, Data};
-use crate::{
-    sys::{ShmSlice, E2BIG, EINVAL, ENOENT},
-    MapPlan,
-};
-use core::sync::atomic::{AtomicU64, Ordering::*};
-impl MapPlan {
-    pub(crate) fn front<'a>(&self, data: ShmSlice<'a>, state: u64) -> Option<ShmSlice<'a>> {
-        let (head, count) = (state as u32, (state >> 32) as u32);
-        return_if!(
-            head >= self.entries || count == 0 || count > self.entries,
-            None
-        );
-        let i = if self.ty == STACK {
-            self.index(head, count - 1)
-        } else {
-            head
-        };
-        Some(data.range(i as usize * self.size as usize, self.size as usize))
-    }
-    fn index(&self, head: u32, offset: u32) -> u32 {
-        let sum = head as u64 + offset as u64;
-        sum.checked_sub(self.entries as u64).unwrap_or(sum) as u32
-    }
+use crate::sys::{atomic_load_bytes, atomic_store_bytes, E2BIG, EINVAL, ENOENT};
+use crate::Slab;
+use core::sync::atomic::Ordering::*;
+impl Slab {
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn queue(
-        &self,
-        data: ShmSlice,
-        state: &AtomicU64,
-        value: Data,
-        op: u32,
-        flags: u64,
-    ) -> i64 {
+    pub(crate) unsafe fn queue(&self, value: Data, op: u32, flags: u64) -> Result<Data, i64> {
+        let lock = self.locks().first().ok_or(-EINVAL)?;
+        let _guard = lock.acquire().map_err(i64::from)?;
+        let (p, state) = (&self.plan, &self.state);
         let old = state.load(Acquire);
         let (head, count) = (old as u32, (old >> 32) as u32);
-        let (next, n) = if matches!(op, 1 | 5) {
-            return_if!(
-                value.is_null()
-                    || !matches!(flags, 0 | 2)
-                    || head >= self.entries
-                    || count > self.entries,
-                -EINVAL
-            );
-            let full = count == self.entries;
-            return_if!(full && flags != 2, -E2BIG);
-            let size = self.size as usize;
-            let dst = data.range(self.index(head, count) as usize * size, size);
-            unsafe { crate::sys::atomic_store_bytes(dst.ptr(), value, dst.0.len()) };
-            if full {
-                (self.index(head, 1), count)
-            } else {
-                (head, count + 1)
-            }
+        let push = matches!(op, 1 | 5);
+        let invalid = head >= p.entries || count > p.entries;
+        let full = count == p.entries;
+        let stack = p.ty == STACK;
+        let (offset, advance, n) = if push {
+            return_if!(invalid || value.is_null() || flags & !2 != 0, Err(-EINVAL));
+            return_if!(full && flags != 2, Err(-E2BIG));
+            (count, full, count + u32::from(!full))
         } else {
-            let src = some_or_return!(self.front(data, old), -ENOENT);
-            if !value.is_null() {
-                unsafe { crate::sys::atomic_load_bytes(src.ptr(), value, src.0.len()) }
-            }
-            return_if!(op == 6, 0);
-            (self.index(head, u32::from(self.ty != STACK)), count - 1)
+            return_if!(invalid || count == 0, Err(-ENOENT));
+            (if stack { count - 1 } else { 0 }, !stack, count - 1)
         };
-        state.store((n as u64) << 32 | next as u64, Release);
-        0
+        let index = |i: u32| {
+            let sum = head as u64 + i as u64;
+            sum.checked_sub(p.entries as u64).unwrap_or(sum)
+        };
+        let size = p.size as usize;
+        let p = self.bytes().range(index(offset) as usize * size, size);
+        return_if!(p.0.is_empty(), Err(-EINVAL));
+        return_if!(op == 0, Ok(p.ptr()));
+        if push {
+            unsafe { atomic_store_bytes(p.ptr(), value, size) };
+        } else if !value.is_null() {
+            unsafe { atomic_load_bytes(p.ptr(), value, size) }
+        }
+        if op != 6 {
+            state.store((n as u64) << 32 | index(advance.into()), Release);
+        }
+        Ok(p.ptr())
     }
 }

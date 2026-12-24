@@ -3,6 +3,7 @@
 //! quiesces the registry for the duration of an import.
 use crate::{json::Json, Result};
 use bpftime_runtime::*;
+use std::sync::atomic::Ordering::Acquire;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsStr},
@@ -238,10 +239,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         }
         4 => {
             info(format_args!("{EVENT} found at {fd}"));
-            record.insert(
-                "enabled".into(),
-                Bool(h.enabled.load(core::sync::atomic::Ordering::Acquire)),
-            );
+            record.insert("enabled".into(), Bool(h.enabled.load(Acquire)));
             let perf = perf_type(ty);
             let mut a = match ty {
                 1 => object!["cpu"=>id, "config"=>h.value as i64, "sample_type"=>h.aux as i32],
@@ -278,10 +276,8 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
     let valid = bpftime_capacity() as i32 > 0 && !path.as_os_str().is_empty();
     ensure!(valid, "invalid export");
     let mut records = BTreeMap::new();
-    let mut fd = bpftime_next_live(0);
-    while fd >= 0 {
+    for fd in live_fds() {
         records.insert(fd.to_string(), encode(fd, &info)?);
-        fd = bpftime_next_live(fd + 1);
     }
     return_if!(records.is_empty(), write_snapshot(path, "null"));
     let mut out = String::new();
