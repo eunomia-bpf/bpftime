@@ -3,7 +3,6 @@ use crate::{
     sys::{ShmSlice, EINVAL, ENOENT},
     BloomFilter,
 };
-use core::sync::atomic::Ordering::*;
 // Two hash blocks keep successive reads on the same eight-byte alignment.
 pub(crate) const CHUNK: usize = 24;
 
@@ -66,13 +65,7 @@ impl BloomFilter<'_> {
                 h = (h ^ (h >> 13)).wrapping_mul(0xc2b2ae35);
                 h ^ (h >> 16)
             } & (self.bits.0.len() as u32 * 8 - 1);
-            let byte = some_or_return!(self.bits.0.get((hash >> 3) as usize), -EINVAL);
-            let bit = 1 << (hash & 7);
-            if flags.is_some() {
-                byte.fetch_or(bit, Release);
-            } else if byte.load(Acquire) & bit == 0 {
-                return -ENOENT;
-            }
+            return_if!(!self.test_bit(hash, flags.is_some()), -ENOENT);
         }
         0
     }

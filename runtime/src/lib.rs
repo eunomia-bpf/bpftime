@@ -133,7 +133,11 @@ pub use sys::task::{
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::Release;
-use map::{BloomFilter, MapPlan};
+use map::MapPlan;
+use shm::hash::BloomFilter;
+#[cfg(test)]
+use shm::perf::PerfRing;
+pub use shm::segment::Slab;
 use sys::{
     os::local_pid,
     task::{tls, PROCESS},

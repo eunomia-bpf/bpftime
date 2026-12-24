@@ -19,6 +19,7 @@ pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Optio
 /// Keep the allocation pointer and remaining byte count alongside the header borrow.
 pub(crate) struct View<'a, T>(&'a T, Data, usize);
 impl<'a, T> View<'a, T> {
+    #[cfg(test)]
     /// Keep the published session and initialized object live for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn new(base: Data) -> Option<Self> {
@@ -38,10 +39,9 @@ impl<'a, T> View<'a, T> {
     pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> Option<&'a [U]> {
         return_if!(offset < size_of::<T>(), None);
         let bytes = len.checked_mul(size_of::<U>())?;
-        return_if!(bytes > self.2.checked_sub(offset)?, None);
-        let p = self.offset(offset).cast::<U>();
-        p.is_aligned()
-            .then(|| unsafe { core::slice::from_raw_parts(p, len) })
+        // An empty trailing array still requires U alignment but occupies no bytes.
+        let p = crate::sys::span::<[U; 0]>(self.1, self.2, offset, bytes)?.cast::<U>();
+        Some(unsafe { core::slice::from_raw_parts(p, len) })
     }
     #[inline(always)]
     pub(crate) fn offset(&self, bytes: usize) -> Data {
@@ -112,10 +112,6 @@ impl Mapped {
     pub(crate) fn payload_in<T>(&self, off: usize, len: usize) -> Option<*mut T> {
         return_if!(off < self.arena.start + 16, None);
         span(self.region.ptr, self.region.len, off, len)
-    }
-    #[inline(always)]
-    pub(crate) fn region(&self) -> (Data, usize) {
-        (self.region.ptr, self.region.len)
     }
     #[inline(always)]
     pub(crate) fn offset(&self, off: usize) -> Data {

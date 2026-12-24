@@ -1,19 +1,8 @@
 //! Lock-free stack traces over caller-owned storage; frame inputs may be unaligned.
 use crate::{
-    sys::{EBUSY, EEXIST, EINVAL, ENOENT},
+    sys::{EINVAL, ENOENT},
     StackTraceMap,
 };
-use core::{
-    ptr,
-    sync::atomic::{AtomicU64, Ordering::*},
-};
-const WRITING: u64 = u64::MAX;
-fn claim(state: &AtomicU64, current: u64) -> bool {
-    current != WRITING
-        && state
-            .compare_exchange(current, WRITING, AcqRel, Acquire)
-            .is_ok()
-}
 fn combine(seed: u64, value: u64) -> u64 {
     seed ^ value
         .wrapping_add(0x9e3779b97f4a7c15)
@@ -26,59 +15,18 @@ pub(crate) fn hash_frames(count: usize, read: impl Fn(usize) -> u64) -> u64 {
 pub(crate) fn fill(m: &StackTraceMap, frames: &[u64], flags: u64) -> i64 {
     let frame = |i| frames.get(i).copied().unwrap_or(0);
     let id = hash_frames(frames.len(), frame)
-        .checked_rem(m.entries() as u64)
+        .checked_rem(m.plan.entries as u64)
         .unwrap_or(0) as u32;
-    let (state, slot) = some_or_return!(m.slot(id), -EINVAL);
-    let n = frames.len().min(slot.len());
-    let old = state.load(Acquire);
-    return_if!(old == WRITING, -EBUSY);
-    if old != 0 {
-        let equal = || {
-            state.load(Acquire) == n as u64 + 1
-                && slot.iter().zip(frames).all(|(v, &f)| v.load(Acquire) == f)
-        };
-        return_if!(flags & 512 != 0 || equal(), id.into());
-        return_if!(flags & 1024 == 0, -EEXIST);
-    }
-    return_if!(!claim(state, old), -EBUSY);
-    for (i, v) in slot.iter().enumerate() {
-        v.store(frame(i), Relaxed);
-    }
-    state.store(n as u64 + 1, Release);
-    id as i64
+    m.fill_row(id, frames, flags & 512 != 0, flags & 1024 != 0)
 }
-pub(crate) fn lookup(m: &StackTraceMap, key: u32) -> *mut u64 {
-    let (state, slot) = some_or_return!(m.slot(key), ptr::null_mut());
-    match state.load(Acquire) {
-        0 | WRITING => ptr::null_mut(),
-        _ => slot.as_ptr().cast_mut().cast(),
-    }
-}
-#[allow(unsafe_code)]
-pub(crate) unsafe fn remove(m: &StackTraceMap, key: u32, out: *mut u64) -> i64 {
-    let (state, slot) = some_or_return!(m.slot(key), -ENOENT);
-    let current = state.load(Acquire);
-    return_if!(current == 0, -ENOENT);
-    return_if!(!claim(state, current), -EBUSY);
-    if !out.is_null() {
-        // The caller's output may be unaligned and initially uninitialized.
-        for (i, v) in slot.iter().enumerate() {
-            let word = v.load(Acquire);
-            unsafe {
-                crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8)
-            };
-        }
-    }
-    state.store(0, Release);
-    0
-}
+pub(crate) use crate::shm::hash::{lookup_row as lookup, remove_row as remove};
 #[allow(unsafe_code)]
 pub(crate) unsafe fn next_key(m: &StackTraceMap, key: *const u32, next: *mut u32) -> i64 {
     return_if!(next.is_null(), -EINVAL);
     let k = unsafe { crate::sys::read_key(key.cast()) };
-    return_if!(!key.is_null() && k >= m.entries(), -ENOENT);
+    return_if!(!key.is_null() && k >= m.plan.entries, -ENOENT);
     let start = k.wrapping_add(1); // A null key starts at zero.
-    let found = (start..m.entries()).find(|&i| !lookup(m, i).is_null());
+    let found = (start..m.plan.entries).find(|&i| !lookup(m, i).is_null());
     unsafe { next.write_unaligned(some_or_return!(found, -ENOENT)) };
     0
 }

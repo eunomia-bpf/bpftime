@@ -48,9 +48,9 @@ sys/ -> shm/ -> map/ -> {handler/, helper/} -> prog/ -> attach/ -> ffi.rs
 | Under `src/` | Responsibility |
 | --- | --- |
 | [sys/](src/sys/) | OS calls, mapping and atomic access, pthread primitives, CPU and thread access |
-| [shm/](src/shm/) | Session lifetime, segment layout, allocation, slot publication, ring geometry and lock policy |
-| [map/](src/map/) | Validate map attributes, choose storage, implement each family's operations |
-| [handler/](src/handler/) | Resolve descriptors to live objects, manage their backing storage and route operations |
+| [shm/](src/shm/) | Session lifetime, allocation, slot publication, concurrent storage and lock policy |
+| [map/](src/map/) | Validate BPF attributes and flags, translate keys, CPU slots, descriptors and record formats |
+| [handler/](src/handler/) | Create and retire objects, bind backends and route descriptor operations |
 | [helper/](src/helper/) | Implement BPF helpers, VM register adapters, sequence output and the ufunc registry |
 | [prog/](src/prog/) | Audit instructions and map references, load programs and coordinate execution and tail calls |
 | [attach.rs](src/attach.rs) and [attach/](src/attach/) | Publish backend registrations, manage local context ownership and connect events to programs |
@@ -65,7 +65,7 @@ Device-specific registration belongs in the [external backends](../attach/README
 Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 
 **Current boundary.** [ffi.rs](src/ffi.rs) owns native entry points. Execution lives in
-[prog/vm.rs](src/prog/vm.rs), with map storage and link ownership in
+[prog/vm.rs](src/prog/vm.rs), with map dispatch and link ownership in
 [handler/storage.rs](src/handler/storage.rs) and [attach/owner.rs](src/attach/owner.rs).
 One attachment context owns backend registrations and merged dispatch.
 The software sampler uses the program table directly, without creating a context.
@@ -101,8 +101,10 @@ mapping addresses and driver handles local. The interface above `sys/shm.rs`
 must expose bounded views and atomics. Validate alignment, offset and length
 against the live mapping without overflow before projecting a field. Never
 hand out a mutable slice over concurrently shared bytes or perform raw
-pointer arithmetic in `shm/`. The existing [`sys::View`](src/sys/mod.rs)
-still requires its caller to prove layout and lifetime.
+pointer arithmetic in `shm/`. A live descriptor resolves through
+[`Mapped::handler`](src/shm/handler_manager.rs) and [`Mapped::slab`](src/shm/segment.rs).
+The slab view keeps the allocation pointer and length for the trailing locks
+and payload. Keep the descriptor live or retain the allocation through use.
 
 ### L0 first, L1 only where writers need exclusion
 
