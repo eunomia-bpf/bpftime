@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -253,19 +255,125 @@ def validate_decisions(text: str) -> list[str]:
     return errors
 
 
+
+
+TEST_PATCH_RE = re.compile(
+    r"(?:-fpatchable-function-entry\b"
+    r"|sed\s+-i\b[^\n]*\bexample/"
+    r"|\b(?:patch|git\s+apply)\b[^\n]*(?:\bexample/|selftests/bpf)"
+    r"|progs/pyperf180\.c)"
+)
+BG_THREAD_RE = re.compile(
+    r"\b(?:std::thread::spawn|thread::spawn|std::thread::Builder|thread::Builder|pthread_create)\s*[(<:]"
+)
+RUSTFMT_SKIP_RE = re.compile(r"#!?\[\s*(?:core::)?rustfmt::skip\s*\]")
+DIFF_EXEMPT = {
+    ".github/scripts/check_pr_template.py",
+    ".github/pull_request_template.md",
+    "DECISIONS.md",
+}
+
+
+def _is_rust_test_file(path: str) -> bool:
+    parts = path.split("/")
+    return (
+        "tests" in parts
+        or "unit-test" in parts
+        or path.endswith("_test.rs")
+        or path.endswith("/tests.rs")
+    )
+
+
+def validate_diff(base_rev: str) -> list[str]:
+    """Enforce hard repository policy rules from DECISIONS.md on the git diff."""
+    errors: list[str] = []
+    status_out = subprocess.check_output(
+        ["git", "diff", "--name-status", f"{base_rev}...HEAD"],
+        text=True,
+    )
+    for raw in status_out.splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        st = parts[0]
+        path = parts[-1]
+        if path in ("rustfmt.toml", ".rustfmt.toml"):
+            errors.append(
+                f"Forbidden rustfmt configuration change: {path} "
+                "(DECISIONS.md forbids modifying fmt rules)."
+            )
+        if st == "D" and path.startswith("attach/rocm_attach_impl/"):
+            errors.append(
+                f"Forbidden deletion under attach/rocm_attach_impl/: {path} "
+                "(DECISIONS.md: ROCm must not be removed)."
+            )
+
+    diff_out = subprocess.check_output(
+        ["git", "diff", "-U0", f"{base_rev}...HEAD"],
+        text=True,
+        errors="replace",
+    )
+    cur_file = ""
+    in_cfg_test = False
+    for line in diff_out.splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = line[6:]
+            in_cfg_test = False
+            continue
+        if line.startswith("@@ "):
+            in_cfg_test = False
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        added = line[1:]
+        stripped = added.lstrip()
+        if cur_file in DIFF_EXEMPT:
+            continue
+        if cur_file.endswith(".rs"):
+            if stripped.startswith("#[cfg(test)]"):
+                in_cfg_test = True
+            if not stripped.startswith("//") and RUSTFMT_SKIP_RE.search(added):
+                errors.append(
+                    f"Forbidden rustfmt::skip attribute added in {cur_file}: {stripped[:80]!r}"
+                )
+            in_prod_rt_or_attach = (
+                cur_file.startswith("runtime/src/")
+                or (cur_file.startswith("attach/") and "/src/" in cur_file)
+            )
+            if (
+                in_prod_rt_or_attach
+                and not _is_rust_test_file(cur_file)
+                and not in_cfg_test
+                and not stripped.startswith("//")
+                and BG_THREAD_RE.search(added)
+            ):
+                errors.append(
+                    f"Forbidden background thread spawn added in production code {cur_file}: {stripped[:80]!r}"
+                )
+        if cur_file.startswith(".github/") or cur_file.startswith("scripts/"):
+            if not stripped.startswith("#") and TEST_PATCH_RE.search(added):
+                errors.append(
+                    f"Forbidden kernel-selftest or example patch pattern added in {cur_file}: {stripped[:80]!r}"
+                )
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Validate PR Markdown description against template via CommonMark AST.")
     ap.add_argument("--template", type=Path, help="repository pull request template (required for PR body validation)")
     ap.add_argument("--body-file", type=Path)
     ap.add_argument("--github-event", type=Path)
     ap.add_argument("--decisions", type=Path, help="DECISIONS.md to validate for verbatim human quotes first")
+    ap.add_argument("--diff-base", help="Git base commit/ref to validate PR diff against hard DECISIONS.md rules")
     args = ap.parse_args(argv)
 
     errors: list[str] = []
     if args.decisions:
         errors.extend(validate_decisions(args.decisions.read_text(encoding="utf-8")))
+    if args.diff_base:
+        errors.extend(validate_diff(args.diff_base))
 
-    body_mode = args.body_file is not None or args.github_event is not None or not args.decisions
+    body_mode = args.body_file is not None or args.github_event is not None or (not args.decisions and not args.diff_base)
     if body_mode:
         if args.template is None:
             ap.error("--template is required when validating a PR body")

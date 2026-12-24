@@ -15,6 +15,35 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-24: forbid patching kernel tests or examples and forbid new background mechanisms**
+  > 去补充机制，不允许改 kernek test。
+  > 记录，严格禁止改kernel test，或者对任何example 打补丁导致和上游不兼容。如果现在有任何类似的都砍掉
+  > 要写进 decision 和 pr check。包括禁止任何后台机制，包括我说的别的
+
+  Upstream Linux kernel selftests and upstream-compatible examples must build and run unmodified (no source patches, no CI `sed -i`/`patch` rewrites, no custom compiler flags such as `-fpatchable-function-entry=5`). When a test exposes a runtime or hooking gap, fix the runtime or hooking library instead of altering the test. Production code under `runtime/src/` and `attach/*/src/` must not introduce unapproved background threads, daemons, or helper mechanisms. Enforced by `.github/scripts/check_pr_template.py`.
+
+- **2026-12-24: forbid changing rustfmt rules to compress line counts**
+  > 03 你觉得还能怎么不牺牲fmt和可读性压缩？禁止任何修改 fmt 规则
+
+  Code size reductions must come from eliminating redundant logic and unnecessary state machines, never from adding or editing `rustfmt.toml` / `.rustfmt.toml` or inserting `#[rustfmt::skip]` to squeeze formatting. Enforced by `.github/scripts/check_pr_template.py`.
+
+- **2026-12-24: enforce uniform Rust-to-Lean 4 formalization across all layers including FFI**
+  > inline hooj 还有啥问题；形式化怎么接入，要按照inline hook 一样的方式，必须是 rust lean 无界证明
+  > 不。我要求任何一行代码不管在哪里都必须一致的形式化规则，ffi 全部需要形式化，我前掉很多遍了，所有代码必须都要，没的补充完整。去补充形式化。
+  > 我觉得以后不要有 core 和 ffi 的分别，重名名这些dir
+
+  Formal verification follows the source-bound Rust-to-Lean 4 unbounded proof approach consistently across all code, including FFI and platform adapter layers, rather than leaving an unverified FFI split.
+
+- **2026-12-23: keep directory layout stable, keep ROCm, keep lock-free LPM trie, and keep single-purpose PRs**
+  > 然后以后目录布局也不允许大改。
+  > 我觉得不改目录布局但是每一个文件夹里面的都得清晰啊
+  > rocm 不可以移除。
+  > LPM trie 也很高频吧，也还是要尽可能无锁
+  > 1899 只允许处理一个东西
+  > 不要and
+
+  Preserve the repository directory layout while keeping files within each folder clear and minimal; keep `attach/rocm_attach_impl/` intact (enforced by `.github/scripts/check_pr_template.py`); keep the hot-path `lpm_trie` lookup lock-free; keep every pull request strictly scoped to a single independent change.
+
 - **2026-12-23: share one attachment context and merge identical points (#1893)**
   > 对，你来做，至少减少 500 行。attach 单 ctx，runtime 允许多个 prog attach 到同一个东西上面，自动合并相同的 attach point
   > 还是要支持比如说多个uprobe 挂在一个行数上面，不过是不是应该是runtjme 支持？

@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,4 +36,5 @@ jobs:
           python3 .github/scripts/check_pr_template.py \
             --template .github/pull_request_template.md \
             --decisions DECISIONS.md \
+            --diff-base "${{ github.event.pull_request.base.sha }}" \
             --github-event "$GITHUB_EVENT_PATH"
