@@ -11,7 +11,7 @@ pub struct Seq {
     pub tid: i32,
 }
 
-use super::adapters::{clear_fault, snprintf, valid_args, vm_helper};
+use super::adapters::{clear_fault, snprintf, valid_args};
 use super::valid_buffer;
 use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL};
 use bpftime_attach_common::linux::MappedRegion;
@@ -27,7 +27,8 @@ fn active_seq() -> Result<*mut Seq, i64> {
 fn append(seq: u64, write: impl FnOnce(usize, usize) -> i64) -> i64 {
     let s = status!(active_seq());
     return_if!(seq != s as u64, -EINVAL);
-    let (out, used) = unsafe { ((*s).out, (*s).used) };
+    let out = unsafe { (*s).out };
+    let used = unsafe { (*s).used };
     let remaining = CAP.saturating_sub(used);
     let n = write(out.wrapping_add(used) as usize, remaining);
     return_if!(n <= 0, n);
@@ -48,9 +49,18 @@ pub(crate) extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64
     }) as u64
 }
 
-vm_helper!(pub(crate) seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: u64) -> i64 => {
+pub(crate) unsafe extern "C" fn seq_printf(
+    seq: u64,
+    fmt: u64,
+    size: u64,
+    data: u64,
+    len: u64,
+) -> i64 {
     append(seq, |out, remaining| {
-        return_if!(size == 0 || !valid_buffer(fmt, size) || !valid_args(len), -EINVAL);
+        return_if!(
+            size == 0 || !valid_buffer(fmt, size) || !valid_args(len),
+            -EINVAL
+        );
         // Snapshot format and arguments before parsing, even for a mutable source.
         let mut args = [0u64; 12];
         let words = args.as_mut_ptr() as usize;
@@ -59,26 +69,40 @@ vm_helper!(pub(crate) seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: 
 
         let mut short = [0u8; 1024];
         let large = size as usize > short.len();
-        let region = status!(large.then(|| MappedRegion::writable(size as usize)).transpose());
-        let text = region.as_ref().map_or(short.as_mut_ptr(), MappedRegion::as_ptr);
+        let region = status!(large
+            .then(|| MappedRegion::writable(size as usize))
+            .transpose());
+        let text = region
+            .as_ref()
+            .map_or(short.as_mut_ptr(), MappedRegion::as_ptr);
         return_if!(read(text as usize, fmt, size) != 0, -EFAULT);
         return_if!(unsafe { *text.add(size as usize - 1) } != 0, -EINVAL);
         let cap = remaining as u64 + 1;
         let n = unsafe { snprintf(out as u64, cap, text as u64, words as u64, len) } as i64;
         n - i64::from(n > 0)
     })
-});
+}
 
-vm_helper!(pub(crate) copy_from_user_task(
-    dst: usize, n: u32, src: usize, task: usize, flags: u64
-) -> i64 => {
+pub(crate) unsafe extern "C" fn copy_from_user_task(
+    dst: usize,
+    n: u32,
+    src: usize,
+    task: usize,
+    flags: u64,
+) -> i64 {
     let s = status!(active_seq());
     let (seq_task, seq_tid) = unsafe { ((*s).task, (*s).tid) };
-    return_if!(flags != 0 || task == 0 || task != seq_task as usize, -EINVAL);
+    return_if!(
+        flags != 0 || task == 0 || task != seq_task as usize,
+        -EINVAL
+    );
     return_if!(!valid_buffer(dst as u64, n as u64), -EINVAL);
     let tid = unsafe { (*seq_task).pid } as i32;
     return_if!(tid <= 0 || tid != seq_tid, -EINVAL);
     let n = n as usize;
-    return_if!(n == 0 || unsafe { probe_copy(tid, dst, src, n, false) } == 0, 0);
+    return_if!(
+        n == 0 || unsafe { probe_copy(tid, dst, src, n, false) } == 0,
+        0
+    );
     unsafe { clear_fault(dst, n, true) }
-});
+}

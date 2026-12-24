@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::{null_mut, Ptr};
 use core::ffi::{c_void, CStr};
-use core::sync::atomic::{Ordering::*, *};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 
 // By-value ebpf_ufunc_func_info with integer type tags.
 record! { Ufunc {
