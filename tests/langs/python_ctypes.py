@@ -2,6 +2,12 @@ import ctypes
 import gc
 import sys
 from concurrent.futures import ThreadPoolExecutor
+import verihook
+
+hooks = verihook.load(sys.argv[2])
+assert ctypes.sizeof(verihook.Context) == 368 and ctypes.sizeof(verihook.Options) == 40
+assert hooks.ih_attach(None, None, None) == -22
+assert hooks.ih_saved_return_pc() == 0
 
 lib = ctypes.CDLL(sys.argv[1])
 lib.start_mode.restype = lib.finish_mode.restype = None

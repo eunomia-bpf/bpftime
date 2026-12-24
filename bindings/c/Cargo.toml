@@ -1,0 +1,16 @@
+[package]
+name = "inline-hook"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "../../build.rs"
+license = "MIT"
+repository = "https://github.com/eunomia-bpf/verihook"
+description = "Linux and macOS inline and slot callbacks with a C ABI"
+keywords = ["instrumentation", "tracing", "linux", "no-std"]
+categories = ["no-std", "os::linux-apis"]
+[lib]
+path = "../../src/lib.rs"
+crate-type = ["staticlib", "cdylib"]
+test = false
+bench = false

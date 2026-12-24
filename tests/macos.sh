@@ -5,7 +5,7 @@ dir=$2
 lib=$dir/libinline_hook
 otool -L "$lib.dylib"
 test "$(otool -L "$lib.dylib" | awk 'NR>2 {print $1}')" = /usr/lib/libSystem.B.dylib
-expected=$(grep -o 'ih_[a-z_]*' ffi/exports.map | LC_ALL=C sort)
+expected=$(grep -o 'ih_[a-z_]*' bindings/c/exports.map | LC_ALL=C sort)
 exports=$(nm -gUj "$lib.dylib" | sed 's/^_//' | LC_ALL=C sort)
 printf '%s\n' "$exports"
 test "$exports" = "$expected"

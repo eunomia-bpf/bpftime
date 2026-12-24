@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+
+	"github.com/eunomia-bpf/verihook/bindings/go"
 )
 
 //go:noinline
@@ -29,6 +31,12 @@ func grow(depth int) byte {
 }
 
 func main() {
+	if pc, cursor := verihook.ResolveReturnPC(42, 0, ^uintptr(0)); pc != 42 || cursor != ^uintptr(0) || verihook.SavedReturnPC() != 0 {
+		panic("return state outside callback")
+	}
+	if s, rc := verihook.Attach(nil, verihook.Options{Flags: verihook.Live}); rc != -22 || s.Valid() {
+		panic("null attach")
+	}
 	for _, mode := range []int{0, 8, 16} {
 		C.start_mode(C.int(mode))
 		var workers sync.WaitGroup

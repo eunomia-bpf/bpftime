@@ -12,15 +12,15 @@ An implementation of `base_attach_impl` can keep one `ih_site*` and one
 callback bundle per resolved function address. Continue resolving ELF file offsets,
 symbols and modules in bpftime; this library accepts process virtual addresses.
 A Rust attach backend can depend directly on the same implementation as the
-C libraries. In [bpftime #1687](https://github.com/eunomia-bpf/bpftime/pull/1687),
-`attach/inline_hook_attach_impl/Cargo.toml` uses the following dependency.
+C libraries. Point the dependency in `attach/inline_hook_attach_impl/Cargo.toml`
+at the root of the submodule.
 
 ```toml
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
+verihook = { path = "../../third_party/bpftime-inline-hook" }
 ```
 
-When updating the submodule across the core package rename, run
+When moving to the root crate, run
 `cargo build --offline --release -p bpftime_inline_hook` once in bpftime and
 commit the resulting `Cargo.lock` update with the submodule pin. Subsequent
 builds can use `--locked`.
@@ -163,8 +163,9 @@ instruction streams.
 In a multithreaded process, one cooperative `IH_LIVE` attach can deliver up
 to 16 internal real-time signals to each sibling thread, one per attempt.
 The handler uses `SA_RESTART`, but Linux does not restart `epoll_wait`,
-`poll` or `nanosleep` after a signal interrupts them. Sibling threads should
-handle `EINTR` from these calls (see
+`poll`, `select`, `nanosleep`, `clock_nanosleep`, `io_getevents`, `sigtimedwait`
+or socket receives with `SO_RCVTIMEO` after a signal interrupts them.
+Sibling threads should handle `EINTR` and early returns from `sleep` (see
 [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html)).
 
 Allow up to 1024 sibling slots per attempt, eight scans per attempt and 16
@@ -197,7 +198,9 @@ cannot prove that no thread is between the target branch and the counter
 increment, or still in the final instructions after a decrement. Only the caller
 can establish final quiescence. Exclude future entries, parked target functions,
 return stubs, signal handlers, and threads executing the shared dispatcher before
-calling reclaim. Otherwise leave the site mapped. An in-flight return produces
+calling reclaim. Reclaim temporarily removes execute permission from the entire
+target page, including for `IH_LIVE`. Quiesce unrelated code on that page too,
+including thread exit paths. Otherwise leave the site mapped. An in-flight return produces
 `-16`; that check supplements the external proof and does not replace it.
 Keep the target DSO, backend DSO, callbacks and user data alive until reclaim.
 

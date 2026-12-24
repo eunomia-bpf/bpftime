@@ -30,8 +30,8 @@ shared() {
     cc -O2 -shared -fPIC -Iinclude "$src/native.c" "${link[@]}" "$@"
 }
 shared -o "$out/libfixture.so"
-CGO_LDFLAGS="-L$out -lfixture -Wl,-rpath,$out" go run "$src/go_goroutines/main.go"
-python3 "$src/python_ctypes.py" "$out/libfixture.so"
+(cd "$src/go_goroutines" && CGO_LDFLAGS="-L$dir -Wl,-rpath,$dir -L$out -lfixture -Wl,-rpath,$out" go run .)
+PYTHONPATH=bindings/python python3 -B "$src/python_ctypes.py" "$out/libfixture.so" "$dir/libinline_hook.so"
 shared -DNODE -I/usr/include/node -o "$out/probe.node"
 node "$src/node_v8.mjs" "$out/probe.node"
 jdk=$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")

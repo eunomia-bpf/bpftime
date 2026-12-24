@@ -1,8 +1,8 @@
 # Keep the Lean module name independent of the crates.io package name.
 [scenario.inline-hook-core]
-package = "verihook-core"
+package = "verihook-proofs"
 backend = "lean"
-output-dir = "../verification"
+output-dir = "../../verification"
 aeneas-args = ["-sequential"]
 default-opaques = false
 exclude = [

@@ -7,7 +7,7 @@ if [ -n "$configs" ]; then
     printf 'Remove rustfmt overrides:\n%s\n' "$configs" >&2
     exit 1
 fi
-if grep -rn 'rustfmt::skip' core/ ffi/ fuzz/; then
+if grep -rn 'rustfmt::skip' src/ bindings/ fuzz/; then
     exit 1
 else
     test "$?" -eq 1

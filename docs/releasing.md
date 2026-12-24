@@ -3,9 +3,9 @@
 ## One-time setup
 
 For the first release, set the repository secret `CARGO_REGISTRY_TOKEN` to a
-crates.io token that can publish new crates. Once both names exist, configure
+crates.io token that can publish new crates. After the initial release, configure
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) in the settings
-of **each** crate, `verihook-core` and `verihook`. Select GitHub, owner
+of `verihook`. Select GitHub, owner
 `eunomia-bpf`, repository `verihook`, workflow `release.yml`, and leave the
 environment blank. Remove the token secret to use short-lived OIDC credentials.
 A configured token always takes precedence.
@@ -17,12 +17,11 @@ published checksums.
 
 ## Cut a release
 
-1. Set matching versions in `core/Cargo.toml` and `ffi/rust/Cargo.toml`.
-   Update the workspace core dependency, the C library and CMake versions,
+1. Set matching versions in `Cargo.toml` and `bindings/c/Cargo.toml`.
+   Update the CMake version,
    installation examples and `Cargo.lock`. Commit and wait for CI.
-2. Run `./tests/package.sh` on a clean checkout. It packages both crates together
-   and builds and tests them outside the workspace. The runtime uses the
-   unpacked core through a temporary Cargo patch.
+2. Run `./tests/package.sh` on a clean checkout. It builds and tests
+   the packaged Rust crate outside the workspace.
 3. To rehearse, run **Release** manually on the release commit with version
    `vX.Y.Z` and **dry_run** enabled. This uploads SDK artifacts only.
 4. Tag the tested commit and push the tag, for example
@@ -32,6 +31,6 @@ published checksums.
 The workflow builds `verihook-vX.Y.Z-<target>.tar.gz` for
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
 `x86_64-apple-darwin` and `aarch64-apple-darwin`. Linux AArch64 requires LSE.
-It publishes the core before the runtime and skips versions already on crates.io.
+It skips versions already on crates.io.
 Check the release assets and `SHA256SUMS`, the four public download tests and,
 when enabled, `brew test eunomia-bpf/tap/verihook`.

@@ -11,7 +11,7 @@ test "$needed" = "$(printf '%s\n' "$loader" libc.so.6)"
 nm -D --defined-only "$lib.so"
 readelf --dyn-syms --wide "$lib.so"
 exports=$(nm -D --defined-only --format=just-symbols "$lib.so" | LC_ALL=C sort)
-expected=$(sed -n '/global:/,/local:/p' ffi/exports.map | grep -o 'ih_[a-z_]*' | LC_ALL=C sort)
+expected=$(sed -n '/global:/,/local:/p' bindings/c/exports.map | grep -o 'ih_[a-z_]*' | LC_ALL=C sort)
 test "$exports" = "$expected"
 # The shared link rejects undefined references. An archive defers resolution
 # until the consumer link, so also inspect all members for the panic sentinel.

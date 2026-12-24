@@ -33,11 +33,11 @@ jobs:
         with:
           fetch-depth: 0
       - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt
-      - name: Check both versions and the release commit
+      - name: Check the version and the release commit
         run: |
           cargo metadata --locked --no-deps --format-version 1 | jq -e --arg tag "$TAG" '
-            [.packages[] | select(.name == "verihook-core" or .name == "verihook")]
-            | length == 2 and all(.[]; "v" + .version == $tag)'
+            [.packages[] | select(.name == "verihook")]
+            | length == 1 and all(.[]; "v" + .version == $tag)'
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
@@ -104,7 +104,7 @@ jobs:
       - id: auth
         if: steps.registry.outputs.configured != 'true'
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish the core before the runtime
+      - name: Publish verihook
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         working-directory: ${{ runner.temp }}
@@ -124,15 +124,7 @@ jobs:
               *) echo "Unexpected status $code for $1" >&2; exit 1 ;;
             esac
           }
-          publish verihook-core core
-          for attempt in {1..30}; do
-            code=$(status verihook-core)
-            if [ "$code" = 200 ]; then break; fi
-            test "$code" = 404
-            sleep 10
-          done
-          test "$code" = 200
-          publish verihook ffi/rust
+          publish verihook .
 
   publish-release:
     if: ${{ !inputs.dry_run }}

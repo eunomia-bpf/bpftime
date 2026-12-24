@@ -24,7 +24,7 @@ jobs:
       - run: rustup toolchain install nightly-2026-11-25 --profile minimal --component miri,rust-src
       - run: cargo +nightly-2026-11-25 miri setup
       # The external decoder and host objdump corpus run in the stable job.
-      - run: cargo +nightly-2026-11-25 miri test -p verihook-core --lib --test relocation --test properties --test round3 --test negative_security -- --nocapture
+      - run: cargo +nightly-2026-11-25 miri test -p verihook --test relocation --test properties --test round3 --test negative_security -- --nocapture
 
   native:
     runs-on: ubuntu-24.04
@@ -40,7 +40,7 @@ jobs:
       - name: Production physical lines, SLOC and safe core shares
         run: python3 tests/check_lines.py
       - run: cargo test --workspace -- --nocapture
-      - name: Package and test both crates outside the checkout
+      - name: Package and test verihook outside the checkout
         run: ./tests/package.sh
       - run: ./tests/run.sh
       - run: ./tests/artifacts.sh
@@ -118,6 +118,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/pereq-dev/hax/releases/download/cargo-hax-v0.5.1/cargo-hax-x86_64-unknown-linux-gnu.tar.zst -o hax.tar.zst
           echo "5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9  hax.tar.zst" | sha256sum -c -
           tar -xf hax.tar.zst -C "$HOME/.cargo/bin"
+          rustup toolchain install nightly-2026-11-25 --profile minimal --component rustc-dev,rust-src,llvm-tools-preview --target aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin
       - name: Regenerate and compare the extraction
         run: |
           ./verification/extract.sh

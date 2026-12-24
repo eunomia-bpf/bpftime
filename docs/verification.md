@@ -1,7 +1,28 @@
 # Verification scope
 
-The Lean 4.36 package checks both instruction sets and the extracted safe
-core.
+Lean 4.36 checks both instruction sets and two complementary extractions.
+
+* [Runtime](../verification/InlineHookCore/Runtime.lean) contains Charon control
+  flow for the entire Rust library on Linux and macOS, x86-64 and AArch64.
+  All 20 Rust source files contribute. Each of the 592 distinct bodies carries
+  a kernel-checked proof that its entry exists and all successor indices are
+  in bounds. Identical bodies share a definition across targets.
+  [Flow](../verification/InlineHookCore/Verification/Flow.lean) permits every
+  branch and unwind edge. [RuntimeOrder](../verification/InlineHookCore/Verification/RuntimeOrder.lean)
+  proves call ordering on arbitrary paths, including loops, in the actual
+  graphs. Statements and operands are recorded as disassembly. This semantics
+  tracks control transfers and calls only. It does not interpret the operand
+  strings or establish raw-pointer validity, kernel behavior or atomic effects.
+* Aeneas gives executable Rust value semantics to the safe functions in
+  `src/engine/`. The extraction manifest points at the production module.
+  [Quiesce](../verification/InlineHookCore/Verification/Quiesce.lean) derives
+  snapshot completeness from distinct live acknowledgements and the kernel
+  count, checks slot ownership and drain histories, and proves the cleanup
+  and RX error rules. It also checks Linux write and BTI flags, unique status
+  selection, VMA association and exact token bytes. These proofs assume
+  faithful procfs records, line splitting and numeric conversion.
+  The two extractions do not establish an end-to-end refinement of unsafe
+  execution to the safe functions.
 
 ## Production source budget
 
@@ -13,25 +34,25 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`core/src/*.rs`) | 2,784 | 2,426 |
-| ABI Rust (`ffi/rust/src/*.rs`) | 1,849 | 1,607 |
-| Assembly and macros (`ffi/rust/src/*.S`, `ffi/rust/src/dispatch.h`) | 658 | 598 |
-| Build script (`ffi/rust/build.rs`) | 37 | 36 |
-| Public header (`include/inline_hook.h`) | 86 | 33 |
-| Total | 5,414 | 4,700 |
-| Safe core share | 51.42% | 51.62% |
+| Safe core (`src/engine/*.rs`) | 2,840 | 2,467 |
+| ABI Rust (`src/*.rs`) | 1,809 | 1,567 |
+| Assembly and macros (`src/*.S`, `src/dispatch.h`) | 658 | 598 |
+| Build script (`build.rs`) | 37 | 35 |
+| Public header (`bindings/c/inline_hook.h`) | 86 | 33 |
+| Total | 5,430 | 4,700 |
+| Safe core share | 52.30% | 52.49% |
 
 CI caps production at **4,700 SLOC** and the FFI at 2,250 SLOC including
 assembly, macros and the build script. The safe core must contribute at least
 51% of production SLOC including the public header in the denominator.
-The Linux signal handshake contributes 265 FFI SLOC. The theorem audit
-checks direct references to all 153 extracted functions.
+The Linux signal handshake contributes 263 FFI SLOC. The theorem audit
+checks direct references to all 160 extracted value functions.
 The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
 labels count. Both totals use the same production files, including every
-tracked file under `ffi/rust/src/`. Tests, fuzz inputs and proofs are outside this
+tracked file under `src/`. Tests, fuzz inputs and proofs are outside this
 budget. The [counter](../tests/check_lines.py) prints the per-file breakdown.
 
 ## What the top-level theorem guarantees
@@ -303,9 +324,9 @@ See [test conditions](results.md#round-9-late-loading-and-live-return-probes).
 
 ## Reproduction
 
-Use cargo-hax 0.5.1 with the pinned Aeneas backend. The extraction runs
-sequentially with a 3,900,000 KiB virtual memory limit. For the exact tool
-versions, caches and dependency sources see [CI](../.github/workflows/ci.yml).
+Use cargo-hax 0.5.1 with the pinned Aeneas backend. The value extraction
+runs sequentially with a 3,900,000 KiB virtual memory limit. Install the
+four Rust targets for nightly-2026-11-25 as in [CI](../.github/workflows/ci.yml).
 
 ```sh
 python3 tests/check_proofs.py
@@ -328,7 +349,7 @@ declaration whose transitive dependencies include axioms other than
 `propext`, `Classical.choice` and `Quot.sound`. The instruction interpreters
 use Std. The extraction retains its pinned translation libraries.
 
-The audit finds 128 of 128 functions in theorem statements and reaches all 128
+The audit finds all 160 value functions in theorem statements and reaches all 160
 through dependencies. It counts extracted functions after filtering generated trait,
 match and loop helpers. It counts names in theorem types separately from
 functions reached through the extracted definitions they reference. It
@@ -644,14 +665,14 @@ the intended operation and target remains open.
 
 ## Release linkage and trusted boundary
 
-All crates use `no_std`. The core forbids unsafe code. Both ABI packages
-compile the same sources and depend only on the local core. Direct Rust
+Both ABI packages compile the same `no_std` sources in `src/` with no
+external runtime dependencies. The engine module forbids unsafe code. Direct Rust
 consumers supply the panic handler and control final link settings. The
 following checks cover the standalone C libraries. Their panic handler references the
 deliberately undefined `ih_unreachable_panic`. Release LTO must eliminate
 every reachable path to it for the shared link with `--no-undefined` to
 succeed. An archive alone does not resolve references. The tests inspect
-the symbol tables and link the archive into real executables using all eight
+the symbol tables and link the archive into real executables using all ten
 APIs. This evidence applies to the optimized artifacts, not debug builds,
 undefined behavior, hardware faults or user callbacks.
 
@@ -665,7 +686,7 @@ readelf --debug-dump=frames target/aarch64-unknown-linux-gnu/release/libinline_h
 ```
 
 Both shared objects export exactly the ten functions in
-[exports.map](../ffi/exports.map). The artifact checks require only libc
+[exports.map](../bindings/c/exports.map). The artifact checks require only libc
 and the platform loader, initial-exec TLS without `__tls_get_addr`, and
 GLIBC versions 2.2.5 or 2.14 on x86-64 and 2.17 on AArch64. TLS contains
 a guard and depth at offsets 0 and 8. A common 592-byte layout on both

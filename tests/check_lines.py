@@ -30,12 +30,12 @@ def strip_comment(match):
 
 
 def audit_unsafe_and_complexity():
-    core_lib = Path("core/src/lib.rs").read_text()
-    ffi_lib = Path("ffi/rust/src/lib.rs").read_text()
+    core_lib = Path("src/engine/mod.rs").read_text()
+    ffi_lib = Path("src/lib.rs").read_text()
     if "#![forbid(unsafe_code)]" not in core_lib:
-        raise SystemExit("core/src/lib.rs must declare #![forbid(unsafe_code)]")
+        raise SystemExit("src/engine/mod.rs must declare #![forbid(unsafe_code)]")
     if "#![deny(unsafe_op_in_unsafe_fn)]" not in ffi_lib:
-        raise SystemExit("ffi/rust/src/lib.rs must declare #![deny(unsafe_op_in_unsafe_fn)]")
+        raise SystemExit("src/lib.rs must declare #![deny(unsafe_op_in_unsafe_fn)]")
 
     max_cc = 0
     max_fn = ""
@@ -44,7 +44,7 @@ def audit_unsafe_and_complexity():
         r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:extern\s+\"C\"\s+)?fn\s+(\w+)",
         re.M,
     )
-    for path in sorted(Path("ffi/rust/src").glob("*.rs")):
+    for path in sorted(Path("src").glob("*.rs")):
         text = path.read_text()
         total_ufn += len(re.findall(r"\bunsafe\s+(?:extern\s+\"C\"\s+)?fn\b", text))
         total_ublk += len(re.findall(r"\bunsafe\s*\{", text))
@@ -71,20 +71,20 @@ def audit_unsafe_and_complexity():
 
 
 print("Physical  SLOC  File")
-core_lines, core_sloc = measure("core/src/*.rs")
-ffi_lines, ffi_sloc = measure("ffi/rust/src/*", "ffi/rust/build.rs")
-header_lines, header_sloc = measure("include/inline_hook.h")
+core_lines, core_sloc = measure("src/engine/*.rs")
+ffi_lines, ffi_sloc = measure(":(glob)src/*", "build.rs")
+header_lines, header_sloc = measure("bindings/c/inline_hook.h")
 abi_lines, abi_sloc = ffi_lines + header_lines, ffi_sloc + header_sloc
 lines = core_lines + abi_lines
 sloc = core_sloc + abi_sloc
 print(f"{lines:8} {sloc:5}  Total")
 print(f"{core_lines:8} {core_sloc:5}  Safe core "
       f"({core_lines / lines:.2%} physical, {core_sloc / sloc:.2%} SLOC)")
-print(f"{ffi_lines:8} {ffi_sloc:5}  Unverified FFI (including assembly and build script)")
+print(f"{ffi_lines:8} {ffi_sloc:5}  Platform boundary (including assembly and build script)")
 audit_unsafe_and_complexity()
 if sloc > 4700:
     raise SystemExit("Production exceeds 4,700 SLOC")
 if ffi_sloc > 2250:
-    raise SystemExit("Unverified FFI exceeds 2,250 SLOC")
+    raise SystemExit("Platform boundary exceeds 2,250 SLOC")
 if 100 * core_sloc < 51 * sloc:
     raise SystemExit("Safe core is below 51% of production SLOC")

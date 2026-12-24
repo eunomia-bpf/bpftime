@@ -14,9 +14,6 @@ dependencies = [
 [[package]]
 name = "inline-hook"
 version = "0.1.0"
-dependencies = [
- "verihook-core",
-]
 
 [[package]]
 name = "lazy_static"
@@ -28,12 +25,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "verihook"
 version = "0.1.0"
 dependencies = [
- "verihook-core",
+ "iced-x86",
 ]
 
 [[package]]
-name = "verihook-core"
+name = "verihook-proofs"
 version = "0.1.0"
-dependencies = [
- "iced-x86",
-]

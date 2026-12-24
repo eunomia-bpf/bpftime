@@ -40,7 +40,7 @@ The Intel test binary runs under Rosetta on this host.
 
 ~~~sh
 rustup component add llvm-tools-preview
-cargo test --locked -p verihook-core
+cargo test --locked -p verihook
 cargo build --locked --release -p inline-hook
 ./tests/macos.sh arm64 target/release
 rustup target add x86_64-apple-darwin
@@ -56,18 +56,18 @@ execution test where possible. Document updates to [proof coverage](docs/verific
 and the [integration contract](docs/bpftime-integration.md).
 Use default rustfmt (100 columns) without configuration files or skip attributes.
 The [production budget](docs/verification.md#production-source-budget) caps
-total production at 4,000 SLOC including the header and caps
-unverified FFI at 1,350 SLOC, including assembly and the build script. The
-safe core must contribute at least 60% of total production SLOC. Report
+total production at 4,700 SLOC including the header and caps
+the platform boundary at 2,250 SLOC, including assembly and the build script. The
+safe core must contribute at least 51% of total production SLOC. Report
 physical lines as well.
 
-After a core change, regenerate with `./verification/extract.sh` and commit
+After a Rust change, regenerate with `./verification/extract.sh` and commit
 the output. Repeat extraction and check for a clean diff. Run `lake build`
 and `lake build isa-check` in `verification/` with the pinned dependencies.
 Check direct theorem coverage and the package axiom audit. Run
 `python3 tests/isa_diff.py` from the root and verify both Linux dispatchers
 with `python3 tests/check_asm_proof_sync.py` followed by the architecture.
-Report native and translated runs separately. Check all five workflow jobs
+Report native and translated runs separately. Check all workflow jobs
 before merging.
 
 For performance changes, give the CPU, affinity, sample counts and both

@@ -1,8 +1,24 @@
+[package]
+name = "verihook"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98.1"
+license = "MIT"
+repository = "https://github.com/eunomia-bpf/verihook"
+documentation = "https://docs.rs/verihook"
+readme = "README.md"
+description = "In-process entry and return callbacks for Linux and macOS on x86-64 and AArch64"
+keywords = ["instrumentation", "tracing", "hooks", "no-std"]
+categories = ["no-std", "development-tools::profiling"]
+include = ["/src/**", "/build.rs", "/tests/*.rs", "/tests/linux/*.rs", "/README.md", "/LICENSE"]
+
+[dev-dependencies]
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
+
 [workspace]
-members = ["core", "ffi", "ffi/rust"]
+members = ["bindings/c", ".cargo/lean"]
 resolver = "2"
-[workspace.dependencies]
-verihook-core = { version = "0.1.0", path = "core" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"
