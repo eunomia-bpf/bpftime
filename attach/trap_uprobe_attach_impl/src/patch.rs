@@ -80,8 +80,7 @@ fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
 static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
 
 pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
-    let first = unsafe { CODE.load(Acquire).as_ref() };
-    core::iter::successors(first, |c| c.older).find(|c| {
+    core::iter::successors(unsafe { CODE.load(Acquire).as_ref() }, |c| c.older).find(|c| {
         let slot = c.slot.as_ref();
         pc == c.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + c.insn.len)
     })
@@ -183,10 +182,7 @@ pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
 }
 
 pub(super) fn instruction(limit: usize, byte: impl Fn(usize) -> u8) -> Option<Instruction> {
-    let mut word = [0; 4];
-    for (i, dst) in word.iter_mut().take(limit).enumerate() {
-        *dst = byte(i);
-    }
+    let mut word = core::array::from_fn(|i| if i < limit { byte(i) } else { 0 });
     let (len, emulate) = arch::decode(u32::from_ne_bytes(word))?;
     // The relocation slot stores one word. Never copy a partial instruction.
     word.get_mut(len..)?.fill(0);
