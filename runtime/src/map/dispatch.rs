@@ -125,7 +125,8 @@ impl MapPlan {
     // -1 requests the whole syscall value. Only helpers can select a private vCPU.
     #[inline(always)]
     pub(crate) fn slot_offset(&self, row: u32, cpu: i32) -> Result<usize, i64> {
-        if self.slots == 0 && self.ty != PERCPU_ARRAY {
+        if self.slots == 0 {
+            return_if!(self.ty == PERCPU_ARRAY, Err(-EINVAL));
             return Ok(row as usize * self.size as usize);
         }
         let cpu = match cpu {
