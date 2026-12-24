@@ -138,16 +138,11 @@ impl Vm {
     // Slots are never reused. Replacing a helper invalidates its old slot.
     pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
         self.image.as_ref().is_some_and(|(image, _)| {
-            let mut used = image.1;
-            for (id, addr) in &self.helpers.slots {
-                if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
-                    return false;
-                }
-                used >>= 1;
-            }
-
-            // The map-value callback cannot run in a signal handler.
-            used == 0
+            // The bit above the slots marks the map-value callback, unsafe in a signal handler.
+            let slots = &self.helpers.slots;
+            slots.iter().enumerate().all(|(i, &(id, addr))| {
+                image.1 & (1 << i) == 0 || id.is_some_and(|n| check(n, addr as Ptr))
+            }) && image.1 >> slots.len() == 0
         })
     }
 }
