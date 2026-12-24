@@ -50,6 +50,20 @@ impl OwnedFd {
         let p = path.as_ptr();
         unsafe { Self::from_raw(linux!(257, 56, -100isize, p, flags, 0, 0, 0) as i32) }
     }
+    pub fn entries(&self, mut visit: impl FnMut(&CStr)) {
+        let mut buf = [0u8; 4096];
+        let fd = self.as_raw();
+        while let n @ 1.. = unsafe { linux!(217, 61, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) } {
+            let mut data = buf.get(..n as usize).unwrap_or_default();
+            // linux_dirent64: reclen at 16, d_name at 19.
+            core::iter::from_fn(|| {
+                let len = u16::from_ne_bytes(data.get(16..18)?.try_into().ok()?);
+                CStr::from_bytes_until_nul(data.split_off(..usize::from(len))?.get(19..)?).ok()
+            })
+            .for_each(&mut visit);
+        }
+    }
+
     pub fn read(&self, buf: &mut [u8]) -> usize {
         read(self.as_raw(), buf)
     }
@@ -85,11 +99,12 @@ pub fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
     (rc == 0).then_some(st)
 }
 pub fn id(path: &CStr) -> Option<Id> {
-    let st = stat(-100, path)?;
-    let d = st[0];
+    stat(-100, path).map(|st| stat_id(&st))
+}
+pub fn stat_id(&[d, ino, ..]: &[u64; 18]) -> Id {
     let major = (d >> 8 & 0xfff) | (d >> 32 & 0xfffff000);
     let minor = (d & 0xff) | (d >> 12 & 0xffffff00);
-    Some([st[1], major, minor])
+    [ino, major, minor]
 }
 
 pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {

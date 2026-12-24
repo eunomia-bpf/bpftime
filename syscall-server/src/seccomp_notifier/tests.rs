@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use crate::context::tests::{isolated, setrlimit, signal, PROBE};
+use core::sync::atomic::AtomicI32;
 use std::{
     cell::{Cell, RefCell},
     env, format, fs, thread,
@@ -29,10 +30,7 @@ pub(super) unsafe fn pthread_create(
         0
     })
 }
-pub(super) fn pthread_detach(_: usize) {}
-pub(super) fn passthrough(_: i64, _: [i64; 6]) -> i64 {
-    -38
-}
+pub(super) unsafe fn pthread_detach(_: usize) {}
 
 pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     let trace = CASE.load(Relaxed) == 2;
@@ -107,18 +105,20 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
 
 #[test]
 fn dup_without_f_dupfd() {
-    crate::context::tests::session(|| unsafe {
+    crate::context::tests::session(|| {
         let deny = Insn::classic(6, 0, 0, 0x50001); // SECCOMP_RET_ERRNO | EPERM
         let rules = [load(0), eq(FCNTL, 0, 3), load(24), eq(0, 0, 1), deny, ALLOW];
         let p = Program {
             len: rules.len() as u16,
             filter: rules.as_ptr(),
         };
-        assert_eq!(sys::raw(PRCTL, 38, 1, 0, 0, 0, 0), 0);
-        assert_eq!(sys::raw(SECCOMP, 1, 0, &raw const p as i64, 0, 0, 0), 0);
+        assert_eq!(unsafe { sys::raw(PRCTL, 38, 1, 0, 0, 0, 0) }, 0);
+        let filter = &raw const p as i64;
+        assert_eq!(unsafe { sys::raw(SECCOMP, 1, 0, filter, 0, 0, 0) }, 0);
         let args = [2, 0, 0, 0, 0, 0];
-        assert_eq!(context::hooks::dispatch(FCNTL, args), -1);
-        for fd in [context::hooks::dispatch(DUP, args), dispatch(DUP, args, 1)] {
+        let direct = |nr| unsafe { context::hooks::dispatch(nr, args, 0) };
+        assert_eq!(direct(FCNTL), -1);
+        for fd in [direct(DUP), unsafe { dispatch(DUP, args, 1) }] {
             assert!(fd >= 0);
             crate::context::tests::release(fd as i32);
         }

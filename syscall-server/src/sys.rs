@@ -187,8 +187,6 @@ file_ops! {
     Read(fd: i64, s: &'a mut [u8]) => READ(0, 63) [fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
     Link(p: &'a CStr, s: &'a mut [u8]) => READLINKAT(267, 78)
         [AT_FDCWD, p.as_ptr() as i64, s.as_mut_ptr() as i64, s.len() as i64];
-    Entries(fd: i64, s: &'a mut [u8]) => GETDENTS64(217, 61)
-        [fd, s.as_mut_ptr() as i64, s.len() as i64, 0];
     Random(n: &'a mut u32) => GETRANDOM(318, 278) [&raw mut *n as i64, 4, 0, 0];
     Write(fd: i64, s: &'a [u8]) => WRITE(1, 64) [fd, s.as_ptr() as i64, s.len() as i64, 0];
     // MSG_NOSIGNAL | MSG_DONTWAIT
@@ -258,32 +256,32 @@ pub(super) fn io(op: Io<'_>) -> i64 {
     type Name = *const core::ffi::c_char;
     unsafe extern "C" {
         fn open(path: Name, flags: i32, ...) -> i32;
-        fn close(fd: i32) -> i32;
+        safe fn close(fd: i32) -> i32;
         fn write(fd: i32, buf: *const core::ffi::c_void, len: usize) -> isize;
         fn mkdir(path: Name, mode: u16) -> i32;
         fn rename(from: Name, to: Name) -> i32;
-        fn flock(fd: i32, flags: i32) -> i32;
+        safe fn flock(fd: i32, flags: i32) -> i32;
         #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
-        fn fstat(fd: i32, st: *mut Stat) -> i32;
+        safe fn fstat(fd: i32, st: &mut Stat) -> i32;
         #[cfg_attr(target_arch = "x86_64", link_name = "lstat$INODE64")]
         fn lstat(path: Name, st: *mut Stat) -> i32;
     }
     // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW | CLOEXEC
     const LOG_FLAGS: i32 = 1 | 0x200 | 8 | 4 | 0x100 | 0x1000000;
-    let rc = unsafe {
-        match op {
-            Io::Open(p, f, m) if f & 0o2000 != 0 => open(p.as_ptr(), LOG_FLAGS, m as i32) as i64,
-            Io::Close(fd) => close(fd as i32) as i64,
-            Io::Write(fd, s) => write(fd as i32, s.as_ptr().cast(), s.len()) as i64,
-            Io::Mkdir(p, m) => mkdir(p.as_ptr(), m as u16) as i64,
-            Io::Rename(p, q) => rename(p.as_ptr(), q.as_ptr()) as i64,
-            Io::Lock(fd) => flock(fd as i32, 2 | 4) as i64,
-            Io::Stat(fd, st) => fstat(fd as i32, st) as i64,
-            Io::StatAt(p, st, _) => lstat(p.as_ptr(), st) as i64,
-            _ => return -78,
+    let rc = match op {
+        Io::Open(p, f, m) if f & 0o2000 != 0 => {
+            unsafe { open(p.as_ptr(), LOG_FLAGS, m as i32) }.into()
         }
+        Io::Close(fd) => close(fd as i32).into(),
+        Io::Write(fd, s) => (unsafe { write(fd as i32, s.as_ptr().cast(), s.len()) }) as i64,
+        Io::Mkdir(p, m) => unsafe { mkdir(p.as_ptr(), m as u16) }.into(),
+        Io::Rename(p, q) => unsafe { rename(p.as_ptr(), q.as_ptr()) }.into(),
+        Io::Lock(fd) => flock(fd as i32, 2 | 4).into(),
+        Io::Stat(fd, st) => fstat(fd as i32, st).into(),
+        Io::StatAt(p, st, _) => unsafe { lstat(p.as_ptr(), st) }.into(),
+        _ => return -78,
     };
-    bpftime_runtime::return_if!(rc < 0, -i64::from(super::errno()));
+    bpftime_runtime::return_if!(rc < 0, -i64::from(super::host_errno()));
     rc
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
@@ -292,8 +290,7 @@ numbers! {
     PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
     MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
     EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
+    ACCESS2: 439, 439;
 }
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) const ACCESS2: i64 = 439;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 pub(super) const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");

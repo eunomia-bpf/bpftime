@@ -4,7 +4,7 @@ const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
 // Delay inspecting the caller's path until emulation or a permission failure.
 fn denied<'a>(failed: bool, file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
-    return_if!(!failed || !matches!(errno(), 1 | 13), None);
+    return_if!(!failed || !matches!(host_errno(), 1 | 13), None);
     maps::parse(file()?.to_bytes())
 }
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
@@ -30,15 +30,23 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut path = [0; 4096];
     let name = || unsafe { optional_cstr(file) };
-    let mode = unsafe { optional_cstr(flags) }.map(rootless_map_files::fopen_mode);
-    let write = mode.is_some_and(|(_, flags)| utils::writable(flags));
+    // Leave O_CREAT, O_TRUNC, O_APPEND, O_RDWR and CLOEXEC to libc.
+    let mode = unsafe { optional_cstr(flags) };
+    let write = mode.is_some_and(|m| m.to_bytes().iter().any(|b| matches!(b, b'w' | b'a' | b'+')));
     let open = |path| unsafe { fopen::call(path, flags) };
     if active() && utils::redirect_at(AT_FDCWD as i32, name(), write, &mut path).is_some() {
         return open(path.as_ptr().cast());
     }
     let stream = open(file);
     let link = some_or_return!(denied(stream.is_null(), name), stream);
-    rootless_map_files::fopen_map_files(link, mode)
+    // fdopen assumes ownership only on success. Reopening through fopen
+    // keeps descriptor ownership entirely within libc.
+    let mut buf = [[0; 4096]; 2];
+    let Some((_, path)) = rootless_map_files::resolve(link, &mut buf) else {
+        posix(rootless_map_files::EACCES);
+        return null_mut();
+    };
+    open(path.as_ptr())
 }
 unsafe fn mapping(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
     if active() && !kernel() && fd >= 0 {
@@ -85,21 +93,28 @@ unsafe fn wait(ep: i32, ev: *mut Event, max: i32, timeout: i32) -> i32 {
 }
 /// # Safety
 /// Pointer arguments must satisfy the ABI of the selected syscall.
-pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
+/// Like the preload entry points, workers must enter the kernel unlocked.
+/// The kernel supplies the arguments using the native syscall ABI.
+pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
     let [a, b, c, d, e, f] = args;
+    let host = || unsafe { original(n, args) };
+    let fd = a as i32;
+    let worker = tid != 0;
     if matches!(n, OPENAT | FSTATAT | STATX | ACCESS | ACCESS2) {
         let mut path = [0; 4096];
         let write = n == OPENAT && utils::writable(c as i32);
         let name = unsafe { optional_cstr(b as Name) };
-        if utils::redirect_at(AT_FDCWD as i32, name, write, &mut path).is_some() {
-            return unsafe { original(n, [AT_FDCWD, path.as_ptr() as i64, c, d, e, f]) };
+        if name.is_some_and(|p| utils::redirect(p, write, &mut path).is_some()) {
+            let name = path.as_ptr() as i64;
+            return_if!(worker, unsafe { raw(n, AT_FDCWD, name, c, d, e, f) });
+            return unsafe { original(n, [AT_FDCWD, name, c, d, e, f]) };
         }
     }
-    let host = || unsafe { original(n, args) };
     let fd_op = matches!(n, CLOSE | DUP | DUP3 | FCNTL) || (X86 && n == 33);
-    return_if!(fd_op && STATE.load(Acquire) != 2, host());
+    #[cfg(all(test, native_tests, linux_sampler, feature = "notifier"))]
+    return_if!(worker && !fd_op && n != BPF, -i64::from(ENOSYS));
+    return_if!(fd_op && !worker && STATE.load(Acquire) != 2, host());
     return_if!(!fd_op && !init(), host());
-    let fd = a as i32;
     let limit = |pid, resource, new, old| {
         let call = |value| unsafe { original(PRLIMIT64, [pid, resource, value, old, 0, 0]) };
         let rc = call(new);
@@ -107,37 +122,35 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6]) -> i64 {
         return_if!(pid == 0 || pid == i64::from(getpid()), call(0));
         rc
     };
-    // Forward pointer arguments according to the syscall ABI.
-    unsafe {
-        match n {
-            PRLIMIT64 => return limit(a, b, c, d),
-            SETRLIMIT => return limit(0, a, b, 0),
-            CLOSE => fd::close_handle(fd),
-            EPOLL_CREATE1 => create(fd),
-            DUP => return fd::dup(fd, None).unwrap_or_else(host),
-            33 if X86 => fd::dup2(fd, b as i32),
-            DUP3 => fd::dup3(fd, b as i32, c as i32),
-            FCNTL => return fd::dup(fd, Some((b as i32, c))).unwrap_or_else(host),
-            fd::MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0),
-            BPF => bpf::handle(fd, b as Ptr, c as usize, 0),
-            PERF_EVENT_OPEN => perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64),
-            OPENAT => open_file(Some(fd), b as Name, c as i32, d as u32),
-            IOCTL => perf::control(fd, b as u64, c as u64),
-            EPOLL_CTL => ctl(fd, b as i32, c as i32, d as *mut Event),
-            EPOLL_WAIT | EPOLL_PWAIT if n >= 0 && (n == EPOLL_WAIT || e == 0) => {
-                wait(fd, b as *mut Event, c as i32, d as i32)
-            }
-            MMAP => return mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f),
-            MUNMAP => unmap(a as Ptr, b as usize),
-            _ => return host(),
-        }
-        .into()
+    match n {
+        PRLIMIT64 => return limit(a, b, c, d),
+        SETRLIMIT => return limit(0, a, b, 0),
+        CLOSE => fd::close_handle(fd, worker),
+        EPOLL_CREATE1 => create(fd),
+        DUP => return fd::dup(fd, None, worker).map_or_else(host, i64::from),
+        33 if X86 => fd::dup2(fd, b as i32, worker),
+        DUP3 => fd::dup3(fd, b as i32, c as i32, worker),
+        FCNTL => return fd::dup(fd, Some((b as i32, c)), worker).map_or_else(host, i64::from),
+        fd::MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0),
+        // Forward pointer arguments according to the syscall ABI.
+        BPF => unsafe { bpf::handle(fd, b as Ptr, c as usize, tid) },
+        PERF_EVENT_OPEN => unsafe { perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64) },
+        OPENAT => unsafe { open_file(Some(fd), b as Name, c as i32, d as u32) },
+        IOCTL => unsafe { perf::control(fd, b as u64, c as u64) },
+        EPOLL_CTL => unsafe { ctl(fd, b as i32, c as i32, d as *mut Event) },
+        EPOLL_WAIT | EPOLL_PWAIT if n >= 0 && (n == EPOLL_WAIT || e == 0) => unsafe {
+            wait(fd, b as *mut Event, c as i32, d as i32)
+        },
+        MMAP => return unsafe { mapping(a as Ptr, b as usize, c as i32, d as i32, e as i32, f) },
+        MUNMAP => unsafe { unmap(a as Ptr, b as usize) },
+        _ => return host(),
     }
+    .into()
 }
 bpftime_attach_common::syscall_entry! {
     #[no_mangle] bpftime_syscall_server__dispatch_raw_syscall(call) {
         let [n, a, b, c, d, e, f, ..] = call;
-        unsafe { dispatch(n, [a, b, c, d, e, f]) }
+        unsafe { dispatch(n, [a, b, c, d, e, f], 0) }
     }
 }
 // Bind each eagerly resolved libc signature to all of its preload names.
@@ -159,8 +172,8 @@ macro_rules! alias {
 originals! {
     // Linux LP64 places integer varargs in the same slots as fixed arguments.
     [syscall](n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 = -1 =>
-        edge(unsafe { dispatch(n, [a, b, c, d, e, f]) });
-    [close](fd: i32) -> i32 = -1 => posix(fd::close_handle(fd));
+        edge(unsafe { dispatch(n, [a, b, c, d, e, f], 0) });
+    [close](fd: i32) -> i32 = -1 => posix(fd::close_handle(fd, false));
     [epoll_create1](f: i32) -> i32 = -1 => posix(create(f));
     [epoll_ctl](ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = -1 =>
         posix(unsafe { ctl(ep, op, fd, ev) });
@@ -179,58 +192,38 @@ originals! {
 #[cfg(all(feature = "preload", not(test)))]
 mod exports {
     use super::*;
+    original!(dup(fd: i32) -> i32 = -1);
+    original!(fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = -1);
+    original!(fcntl64(fd: i32, cmd: i32, arg: i64) -> i32 = -1);
     alias! {
         [epoll_create](size: i32) -> i32 = posix(if size > 0 {create(0)} else {-EINVAL});
-        [dup2](fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to));
-        [dup3](fd: i32, to: i32, f: i32) -> i32 = posix(fd::dup3(fd, to, f));
+        [dup2](fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to, false));
+        [dup3](fd: i32, to: i32, f: i32) -> i32 = posix(fd::dup3(fd, to, f, false));
         [bpf](cmd: i32, p: Ptr, n: usize) -> i32 = posix(unsafe { bpf::handle(cmd, p, n, 0) });
         [perf_event_open](p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 =
             posix(unsafe { perf::event(p, pid, cpu, group, flags) });
-    }
 
-    // Preserve libc cancellation points and return values (including
-    // negative F_GETOWN results) unless duplicating a map or iterator link.
-    macro_rules! passthrough {
-        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(= $emulate:expr)?;)*) => {
-            $(
-                original!($name($($arg: $ty),*) -> $ret = -1);
-                #[no_mangle]
-                unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
-                    $(if let Some(rc) = $emulate { return edge(rc) as $ret; })?
-                    unsafe { $name::call($($arg),*) }
-                }
-            )*
-        };
-    }
-    passthrough! {
-        dup(fd: i32) -> i32 = fd::dup(fd, None);
-        fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)));
-        fcntl64(fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)));
-        read(fd: i32, buf: Ptr, n: usize) -> isize;
-        write(fd: i32, buf: *const c_void, n: usize) -> isize;
-        socket(domain: i32, ty: i32, protocol: i32) -> i32;
-        prctl(op: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
-        fstat(fd: i32, out: Ptr) -> i32;
-        stat(path: Name, out: Ptr) -> i32;
+        // Preserve libc cancellation points and return values (including
+        // negative F_GETOWN results) unless duplicating a map or iterator link.
+        [dup](fd: i32) -> i32 = fd::dup(fd, None, false).map_or_else(|| unsafe { dup::call(fd) }, posix);
+        [fcntl](fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)), false)
+            .map_or_else(|| unsafe { fcntl::call(fd, cmd, arg) }, posix);
+        [fcntl64](fd: i32, cmd: i32, arg: i64) -> i32 = fd::dup(fd, Some((cmd, arg)), false)
+            .map_or_else(|| unsafe { fcntl64::call(fd, cmd, arg) }, posix);
     }
 
     macro_rules! open_hook {
-        ($name:ident $(, $dir:ident)?) => {
-            #[no_mangle]
-            unsafe extern "C" fn $name(
-                $($dir: i32,)? path: Name, flags: i32, mut args: ...
-            ) -> i32 {
+        ($names:tt $(, $dir:ident)?) => {
+            alias! { $names($($dir: i32,)? path: Name, flags: i32, mut args: ...) -> i32 = {
                 const TMPFILE: i32 = 0o20000000 | DIRECTORY as i32;
                 let create = flags & 0o100 != 0 || flags & TMPFILE == TMPFILE;
                 let mode = if create { unsafe { args.next_arg::<u32>() } } else { 0 };
                 posix(unsafe { open_file(None$(.or(Some($dir)))?, path, flags, mode) })
-            }
+            }; }
         };
     }
-    open_hook!(open);
-    open_hook!(open64);
-    open_hook!(openat, dir);
-    open_hook!(openat64, dir);
+    open_hook!([open, open64]);
+    open_hook!([openat, openat64], dir);
     #[cfg(feature = "cuda")]
     alias! {
         [bpftime_syscall_server__poll_gpu_ringbuf_map](fd: i32, ctx: Ptr,

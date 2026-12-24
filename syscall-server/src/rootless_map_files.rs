@@ -1,101 +1,47 @@
 // SPDX-License-Identifier: MIT
-#![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::linux::OwnedFd;
 use maps::File;
 
-#[repr(C)]
-pub(super) struct Resolution {
-    pub logical: Path,
-    pub accessible: Path,
-}
-
-impl Resolution {
-    pub const EMPTY: Self = Self {
-        logical: [0; 4096],
-        accessible: [0; 4096],
-    };
-}
-
-unsafe extern "C" {
-    fn fdopen(fd: i32, flags: Name) -> Ptr;
-}
 const EPERM: i32 = -1;
-const EACCES: i32 = -13;
-
-fn stat(path: &Path) -> Result<File, i32> {
-    let [dev, ino, ..] = Stat::path(cstr(path).ok_or(-EINVAL)?, 0)?.0;
-    Ok(File { dev, ino })
-}
+pub(super) const EACCES: i32 = -13;
 
 fn pick_file(
     f: File,
     root: Result<File, i32>,
-    local: impl FnOnce() -> Option<File>,
+    local_stat: impl FnOnce() -> Option<File>,
 ) -> Option<bool> {
-    let same = |st: File| match f.ino {
-        0 => st.dev == f.dev,
-        ino => ino == st.ino,
-    };
-    match root {
-        Ok(st) => same(st).then_some(false),
-        Err(EPERM | EACCES) => same(local()?).then_some(true),
-        _ => None,
-    }
+    let local = matches!(root, Err(EPERM | EACCES));
+    let st = if local { local_stat()? } else { root.ok()? };
+    // A known inode takes precedence across mount namespaces.
+    return_if!(f[0] != 0, (st[0] == f[0]).then_some(local));
+    (st[1..] == f[1..]).then_some(local)
 }
 
-pub(super) fn resolve((pid, range): maps::Link, out: &mut Resolution) -> Option<()> {
-    let path = &mut out.accessible;
+// Keep the logical name for readlink and probes, and the accessible path for open/stat.
+pub(super) fn resolve(
+    (pid, range): maps::Link,
+    [logical, path]: &mut [Path; 2],
+) -> Option<(&CStr, &CStr)> {
     let mut digits = core::fmt::NumBuffer::new();
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
     let base = join(path, &[b"/proc/", pid])?;
     append(path, base, b"/maps")?;
     let file = {
         let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan(range, &mut out.logical, |buf| fd.read(buf).unwrap_or(0))?
+        maps::scan(range, logical, |buf| fd.read(buf).unwrap_or(0))?
     };
-    let name = cstr(&out.logical)?;
+    let name = cstr(logical)?;
     join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
-    if pick_file(file, stat(path), || stat(&out.logical).ok())? {
-        *path = out.logical;
-    }
-    Some(())
+    let stat = |p| Stat::path(p, 0).map(|s| bpftime_attach_common::linux::stat_id(&s.0));
+    let root = cstr(path)?;
+    let local = pick_file(file, stat(root), || stat(name).ok())?;
+    Some((name, if local { name } else { root }))
 }
 
 pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
-    let mut out = Resolution::EMPTY;
-    return_if!(resolve(link, &mut out).is_none(), EACCES);
-    let name = some_or_return!(cstr(&out.accessible), -EINVAL);
-    io(Io::Open(name, flags.into(), mode.into())) as i32
-}
-pub(super) fn fopen_mode(mode: &CStr) -> (&CStr, i32) {
-    let (mut create, mut flags) = (0, 0);
-    for byte in mode.to_bytes() {
-        match byte {
-            b'w' => create = 0o1100,                // O_CREAT | O_TRUNC
-            b'a' if create == 0 => create = 0o2100, // O_CREAT | O_APPEND
-            b'+' => flags |= 2,                     // O_RDWR
-            b'e' => flags |= CLOEXEC,
-            _ => {}
-        }
-    }
-    let write_only = create != 0 && flags & 2 == 0;
-    (mode, create | flags | i32::from(write_only))
-}
-
-pub(super) fn fopen_map_files(link: maps::Link, mode: Option<(&CStr, i32)>) -> Ptr {
-    let (flags, oflag) = some_or_return!(mode, {
-        posix(-EINVAL);
-        null_mut()
-    });
-    let rc = posix(open_backing(link, oflag, 0o666));
-    // fdopen assumes ownership only on success.
-    let fd = some_or_return!(unsafe { OwnedFd::from_raw(rc) }, null_mut());
-    let fp = unsafe { fdopen(fd.as_raw(), flags.as_ptr()) };
-    if !fp.is_null() {
-        fd.into_raw();
-    }
-    fp
+    let mut buf = [[0; 4096]; 2];
+    let (_, path) = some_or_return!(resolve(link, &mut buf), EACCES);
+    io(Io::Open(path, flags.into(), mode.into())) as i32
 }
 
 #[cfg(target_os = "linux")]
@@ -118,9 +64,9 @@ fn exact_links_and_file_identity() {
         assert!(maps::parse(s.as_bytes()).is_none());
     }
     let choose = |rc, dev, ino, want| {
-        let st = File { dev, ino };
+        let st = [ino, dev, 0];
         let root = if rc == 0 { Ok(st) } else { Err(rc) };
-        pick_file(File { dev: 1, ino: want }, root, || Some(File { dev, ino }))
+        pick_file([want, 1, 0], root, || Some(st))
     };
     for dev in [1, 2] {
         assert_eq!(choose(0, dev, 42, 42), Some(false));

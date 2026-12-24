@@ -89,7 +89,7 @@ fn reserved_handles() {
         for ty in [2, 7, 5] {
             let p = prog(ty, &code);
             reserved(p);
-            assert_eq!(fields(p, 3, |h| h.ty), Some(ty));
+            assert_eq!(handler_fields(p, 3, |h| h.ty), Some(ty));
             release(p);
         }
         let count = fd_count();
@@ -112,7 +112,7 @@ fn uprobe_links() {
         let path = CString::new(std::format!("/{}", "x".repeat(2046))).unwrap();
         let fd = uprobe(&path, getpid());
         reserved(fd);
-        assert!(fields(fd, 4, |h| h.spill).unwrap() >= 0);
+        assert!(handler_fields(fd, 4, |h| h.spill).unwrap() >= 0);
         assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), path.as_c_str());
         let count = fd_count();
         let attach = |prog: i32| call(IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
