@@ -3,9 +3,9 @@
 #[cfg(target_os = "linux")]
 use crate::ring_stack;
 use crate::{
-    async_flags, attached_program, bpftime_async_ring, callback, clock, comm, create_program,
-    destroy_program, fd_ticket, is_program, kernel_run, local_identity, lookup, map_type,
-    ring_slot, rs_exec, trigger, ProgState, Ptr, PROG_ARRAY,
+    async_flags, attached_program, callback, clock, comm, create_program, destroy_program,
+    fd_ticket, is_program, kernel, local_identity, map_slab, rs_exec, trigger, ProgState, Ptr,
+    PROG_ARRAY,
 };
 use crate::{
     map::Key,
@@ -49,8 +49,9 @@ unsafe fn target(fd: i32, cache: *mut Key, mut run: impl FnMut(&ProgState) -> i6
     rc
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
-    return_if!(map_type(map) != PROG_ARRAY, -1);
-    let entry = unsafe { lookup(map, (&raw const index).cast(), true) };
+    let slab = some_or_return!(unsafe { map_slab(map) }, -1);
+    return_if!(slab.plan.ty != PROG_ARRAY, -1);
+    let entry = unsafe { slab.lookup(map, (&raw const index).cast(), -1, &mut 0) };
     return_if!(entry.is_null(), -1);
     let fd = unsafe { sys::read_key(entry) as i32 };
     let user = is_program(fd);
@@ -86,7 +87,10 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
             })
         }
     } else {
-        let rc = unsafe { kernel_run(fd, next, len, &mut ret) };
+        let rc = match kernel() {
+            Some(k) => unsafe { (k.run)(fd, next, len, &mut ret) },
+            None => -1,
+        };
         #[cfg(target_os = "linux")]
         sys::shm::close(fd);
         rc
@@ -115,15 +119,14 @@ pub unsafe fn offload(
         let name = unsafe { crate::name_bytes(p.name) };
         return_if!(!trigger(cpu, name, idx), false);
     }
-    let raw_ring = bpftime_async_ring();
-    let ring = some_or_return!(unsafe { raw_ring.as_ref() }, false);
+    let ring = some_or_return!(sys::shm::ring(), false);
     unsafe { (*t).pushing = true };
     let mut i = cpu.slot.get();
     if i < 0 && cpu.cpu.get() == platform::LAZY_UNSET {
         i = cpu.claim(platform::LAZY_UNSET);
     }
 
-    let slot = ring_slot(raw_ring, i);
+    let slot = ring.slot(i as u32).unwrap_or_default();
     let ok = !slot.is_null() && unsafe { (*slot).frame.ready.load(Acquire) } == 0;
     let count = if ok {
         // The lease and empty slot give this producer the payload. Keep the
@@ -153,7 +156,7 @@ pub unsafe fn offload(
         }
         #[cfg(target_os = "linux")]
         if flags & 8 != 0 && ring.max_stack_bytes != 0 {
-            let stack = ring_stack(raw_ring, i);
+            let stack = ring_stack(ring.offset(0).cast(), i);
             let sp_index = if cfg!(target_arch = "x86_64") { 19 } else { 31 };
             let off = sp_index * 8;
             if n >= off + 8 {

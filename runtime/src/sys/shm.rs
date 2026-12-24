@@ -59,7 +59,7 @@ pub(crate) struct Mapped {
     region: Mapping,
     header: &'static Header,
     handlers: *mut Handler,
-    queue: Option<View<'static, AsyncRing>>,
+    pub queue: Option<View<'static, AsyncRing>>,
     pub table: crate::shm::handler_manager::Slots<'static>,
     pub created: bool,
     pub arena: core::ops::Range<usize>,
@@ -78,9 +78,8 @@ pub fn created() -> bool {
     mapped().is_some_and(|m| m.created)
 }
 #[cfg(target_os = "linux")]
-pub fn unlink_current(name: &[u8]) -> bool {
-    let m = some_or_return!(mapped(), false);
-    let (fd, _) = session::acquire(name, 3);
+pub fn unlink_current(m: &Mapped, name: &[u8]) -> bool {
+    let (fd, _) = session::acquire(name, 2);
     return_if!(fd < 0, false);
     let info = Fd(fd).info();
     info.is_some_and(|(_, id)| m.region.identity == id) && session::file(name, unlink) == 0
@@ -125,8 +124,7 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     if mode == 0 {
         session::file(name, unlink);
     }
-    let access = if mode == 1 { 2 } else { i32::from(mode == 3) };
-    let (fd, created) = session::acquire(name, access);
+    let (fd, created) = session::acquire(name, mode);
     return_if!(fd < 0, Err(fd));
     let mb = cfg.shm_memory_size as usize;
     let size = if created { mb << 20 } else { 0 };
@@ -177,11 +175,9 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
             return_if!(off < first + 16, None);
             let r = unsafe { View::<AsyncRing>::from_region(p, len, off) }?;
             let n = r.capacity;
-            let valid = n.is_power_of_two()
-                && n <= 512
-                && r.mask == n - 1
-                && AsyncRing::size(n as usize, r.max_stack_bytes as usize) <= r.2;
-            return_if!(!valid, None);
+            return_if!(!n.is_power_of_two() || n > 512 || r.mask != n - 1, None);
+            let bytes = AsyncRing::size(n as usize, r.max_stack_bytes as usize);
+            return_if!(bytes > r.len(), None);
             m.queue = Some(r);
         }
         if created {
@@ -344,7 +340,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         let (fd, _) = crate::shm::session::acquire(name, 0);
         assert!(fd >= 0);
         #[cfg(target_os = "linux")]
-        let (ro, _) = crate::shm::session::acquire(name, 3);
+        let (ro, _) = crate::shm::session::acquire(name, 2);
         assert!(crate::bpftime_rs_shm_remove(buf.as_ptr().cast()));
         assert_eq!(map(Fd(dup(fd)), 0, 1), Err(BAD_SIZE));
         assert_eq!(map(Fd(-1), 0, 1), Err(-super::EBADF));

@@ -504,7 +504,7 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
 }}
 
 fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
-    let bucket = |a: &[u64], n| (stack_trace::hash_frames(a.len(), |i| a[i]) % n) as u32;
+    let bucket = |a: &[u64], n| (stack_trace::hash_frames(a) % n) as u32;
     let check = |h: &StackTraceMap, id, a: &[u64]| {
         let p = stack_trace::lookup(h, id);
         assert!(!p.is_null());
@@ -741,7 +741,7 @@ fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
         if reset {
             // Leave a complete payload at RESERVED, as if the publisher died.
             let slots = segment::table();
-            assert!(hm::claim_live(slots, 3) && hm::installed(slots, 3));
+            assert!(hm::claim_live(&slots[3]) && hm::installed(&slots[3]));
             assert!(bpftime_handler(3, 0).is_null());
             assert_eq!(bpftime_reserve_fd(), 4);
             bpftime_epoch(true);

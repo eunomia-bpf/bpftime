@@ -36,18 +36,17 @@ pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
     CStr::from_bytes_until_nul(&path).map_or(-sys::EINVAL as i32, op)
 }
 
-// segment_mode: only the exclusive creator sizes or rolls back a mapping.
+// Only the exclusive creator sizes or rolls back a mapping. Mode 2 is
+// used for read-only status checks and never reaches mapping setup.
 pub fn acquire(name: &[u8], mode: i32) -> (i32, bool) {
-    let mut created = false;
+    let mut create = !matches!(mode, 1 | 2);
     let fd = file(name, |path| {
-        if matches!(mode, 0 | 1) {
-            let fd = shm::segment(path, true, false);
-            created = fd >= 0;
-            return_if!(mode != 1 || fd != -sys::EEXIST as i32, fd);
-        }
-        shm::segment(path, false, mode == 3)
+        let fd = shm::segment(path, create, mode == 2);
+        return_if!(mode != 3 || fd != -sys::EEXIST as i32, fd);
+        create = false;
+        shm::segment(path, false, false)
     });
-    (fd, created)
+    (fd, create && fd >= 0)
 }
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')

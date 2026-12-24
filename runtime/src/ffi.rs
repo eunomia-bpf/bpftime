@@ -9,7 +9,7 @@ export!(unsafe fn bpftime_rs_config_defaults(vm: Name, log: Name) -> RuntimeConf
     crate::config::defaults(unsafe { name_bytes(vm) }, unsafe { name_bytes(log) }));
 export!(unsafe fn bpftime_rs_shm_remove(name: Name) -> bool => session::file(unsafe { name_bytes(name) }, sys::shm::unlink) == 0);
 export!(unsafe fn bpftime_rs_shm_status(name: Name) -> i32 => {
-    let (fd, _) = session::acquire(unsafe { name_bytes(name) }, 3);
+    let (fd, _) = session::acquire(unsafe { name_bytes(name) }, 2);
     return_if!(fd < 0, fd);
     sys::shm::close(fd)
 });

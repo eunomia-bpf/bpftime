@@ -38,14 +38,13 @@ impl super::segment::Mapped {
     }
 }
 
-fn status(table: Slots<'_>, fd: i32) -> Option<u64> {
-    Some(table.get(fd as usize)?.load(Acquire))
-}
-pub fn is_free(table: Slots<'_>, fd: i32) -> bool {
-    status(table, fd).is_some_and(|w| w & STATE == FREE)
+pub fn is_free(slot: &AtomicU64) -> bool {
+    slot.load(Acquire) & STATE == FREE
 }
 pub fn live(table: Slots<'_>, fd: i32) -> u64 {
-    status(table, fd).filter(|w| w & STATE == LIVE).unwrap_or(0)
+    let word = some_or_return!(table.get(fd as usize), 0).load(Acquire);
+    return_if!(word & STATE != LIVE, 0);
+    word
 }
 
 /// Scan in fd order, skipping free slots and writers still initializing payloads.
@@ -55,16 +54,15 @@ pub fn next_live(table: Slots<'_>, start: usize) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 /// Advance the generation on teardown or replacement, including same-epoch reuse.
-fn transition(table: Slots<'_>, fd: i32, from: u64, to: impl FnOnce(u64) -> u64) -> Option<u64> {
-    let slot = table.get(fd as usize)?;
+fn transition(slot: &AtomicU64, from: u64, to: impl FnOnce(u64) -> u64) -> Option<u64> {
     let old = slot.load(Acquire);
     return_if!(old & STATE != from, None);
     let word = to(old);
     slot.compare_exchange(old, word, AcqRel, Acquire).ok()?;
     Some(word)
 }
-pub fn claim_live(table: Slots<'_>, fd: i32) -> bool {
-    transition(table, fd, LIVE, busy).is_some()
+pub fn claim_live(slot: &AtomicU64) -> bool {
+    transition(slot, LIVE, busy).is_some()
 }
 
 /// Keep the old payload intact and exclude reset until the host decides
@@ -80,26 +78,24 @@ pub fn replace(table: Slots<'_>, fd: i32, apply: impl FnOnce(bool) -> i32) -> i3
     rc
 }
 
-pub fn prepare(table: Slots<'_>, fd: i32, replacing: bool) -> u64 {
+pub fn prepare(slot: &AtomicU64, replacing: bool) -> u64 {
     let from = if replacing { BUSY } else { FREE };
     let generation = if replacing { next } else { |w| w & GENERATION };
-    transition(table, fd, from, |w| generation(w) | PREPARING).unwrap_or(0)
+    transition(slot, from, |w| generation(w) | PREPARING).unwrap_or(0)
 }
 
 /// Only a matching ticket can install the payload or abandon preparation.
-pub fn finish(table: Slots<'_>, fd: i32, ticket: u64, install: bool) -> bool {
-    let slot = some_or_return!(table.get(fd as usize), false);
+pub fn finish(slot: &AtomicU64, ticket: u64, install: bool) -> bool {
     let next = if install { busy(ticket) } else { next(ticket) };
     ticket & STATE == PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
 }
-pub fn installed(table: Slots<'_>, fd: i32) -> bool {
-    transition(table, fd, BUSY, |w| w & GENERATION | RESERVED).is_some()
+pub fn installed(slot: &AtomicU64) -> bool {
+    transition(slot, BUSY, |w| w & GENERATION | RESERVED).is_some()
 }
 
 /// Cancel private preparation or take exclusive ownership of a complete payload.
 /// Teardown advances the generation before any delayed publisher can reuse the fd.
-pub fn claim_reset(table: Slots<'_>, fd: i32) -> bool {
-    let slot = some_or_return!(table.get(fd as usize), false);
+pub fn claim_reset(slot: &AtomicU64) -> bool {
     slot.try_update(AcqRel, Acquire, |word| match word & STATE {
         PREPARING => Some(next(word)),
         // Payload may be partially written or already disposed. Never drop it twice.
@@ -110,29 +106,28 @@ pub fn claim_reset(table: Slots<'_>, fd: i32) -> bool {
     .is_ok_and(|word| matches!(word & STATE, RESERVED | LIVE))
 }
 
-pub fn clear(table: Slots<'_>, fd: i32) {
-    transition(table, fd, BUSY, next);
+pub fn clear(slot: &AtomicU64) {
+    transition(slot, BUSY, next);
 }
-pub fn publish(table: Slots<'_>, fd: i32, ticket: u64) -> bool {
-    let slot = some_or_return!(table.get(fd as usize), false);
+pub fn publish(slot: &AtomicU64, ticket: u64) -> bool {
     let from = ticket & !STATE | RESERVED;
     let to = ticket & !STATE | LIVE;
     slot.compare_exchange(from, to, Release, Acquire).is_ok()
 }
 #[test]
 fn cancelled_writer_cannot_install_over_a_new_reservation() {
-    let table = [AtomicU64::new(0)];
-    let old = prepare(&table, 0, false);
-    assert!(!claim_reset(&table, 0));
-    assert!(!publish(&table, 0, old));
-    let new = prepare(&table, 0, false);
+    let slot = &AtomicU64::new(0);
+    let old = prepare(slot, false);
+    assert!(!claim_reset(slot));
+    assert!(!publish(slot, old));
+    let new = prepare(slot, false);
     assert_ne!(old, new);
-    assert!(!finish(&table, 0, old, true));
-    assert!(!finish(&table, 0, old, false));
-    assert!(finish(&table, 0, new, true));
-    assert!(!claim_reset(&table, 0));
-    assert!(!publish(&table, 0, old));
-    assert!(installed(&table, 0));
-    assert!(publish(&table, 0, new));
-    assert!(!publish(&table, 0, new));
+    assert!(!finish(slot, old, true));
+    assert!(!finish(slot, old, false));
+    assert!(finish(slot, new, true));
+    assert!(!claim_reset(slot));
+    assert!(!publish(slot, old));
+    assert!(installed(slot));
+    assert!(publish(slot, new));
+    assert!(!publish(slot, new));
 }

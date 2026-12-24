@@ -56,7 +56,8 @@ pub(crate) fn bump_generation() {
     let _ = ring().map_or(0, |r| r.prog_array_gen.fetch_add(1, AcqRel));
 }
 pub(crate) fn vcpu_slot_count() -> i32 {
-    mapped().map_or(0, |m| m.cpus as i32) + ring().map_or(0, |r| r.capacity as i32)
+    let m = some_or_return!(mapped(), 0);
+    m.cpus as i32 + m.queue.as_ref().map_or(0, |r| r.capacity as i32)
 }
 pub(crate) fn try_lease_vcpu(cpu: i32) -> i32 {
     mapped().map_or(-1, |h| lock::try_lease_slot(h.vcpus(), cpu))

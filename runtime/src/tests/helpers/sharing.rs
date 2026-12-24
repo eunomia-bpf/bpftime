@@ -89,7 +89,7 @@ fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     assert!(!valid(&bindings));
     assert_eq!(open(), 7);
     assert!(!valid(&bindings));
-    child(|| handler_manager::claim_live(slots, 7));
+    child(|| handler_manager::claim_live(&slots[7]));
     bpftime_epoch(true);
     assert_eq!(open(), 7);
 });

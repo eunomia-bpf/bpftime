@@ -130,36 +130,32 @@ impl Mapped {
         let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
         let guard = self.lock.try_lock_bounded(255)?;
-        let mut i = self.arena.start;
-        while let Some(word) = self.word(i) {
-            let mut span = word.load(Acquire) as usize;
-            if span & 7 == 1 && span > 1 {
-                i = i.checked_add(span - 1)?;
+        let mut start = self.arena.start;
+        let mut end = start;
+        while let Some(word) = self.word(end) {
+            let value = word.load(Acquire) as usize;
+            let span = value & !1;
+            return_if!(span < 8 || span & 7 != 0 || span > size - end, None);
+            end += span;
+            if value & 1 != 0 {
+                start = end;
                 continue;
             }
-            return_if!(span < 8 || span & 7 != 0 || span > size - i, None);
-            while let Some(next) = self.word(i + span) {
-                let next = next.load(Acquire) as usize;
-                if next & 7 != 0 || next < 8 || next > size - i - span {
-                    break;
-                }
-                span += next;
+            let off = align_up(start + 16, align)?;
+            let tail = align_up(off.checked_add(bytes)?, 8)?;
+            if tail > end {
+                continue;
             }
-            word.store(span as u64, Release);
-            let off = align_up(i + 16, align)?;
-            if off <= i + span && bytes <= i + span - off {
-                let used = align_up(off + bytes - i, 8)?;
-                if used < span {
-                    self.word(i + used)?.store((span - used) as u64, Release);
-                }
-                word.store((used | 1) as u64, Release);
-                self.word(off - 8)?.store(i as u64, Relaxed);
-                drop(guard);
-                // The busy span is private until publication. Fault in its pages unlocked.
-                unsafe { self.offset(off).write_bytes(0, bytes) };
-                return Some(off);
+            if tail < end {
+                self.word(tail)?.store((end - tail) as u64, Release);
             }
-            i += span;
+            self.word(start)?
+                .store(((tail - start) | 1) as u64, Release);
+            self.word(off - 8)?.store(start as u64, Relaxed);
+            drop(guard);
+            // The busy span is private until publication. Fault in its pages unlocked.
+            unsafe { self.offset(off).write_bytes(0, bytes) };
+            return Some(off);
         }
         None
     }

@@ -276,12 +276,12 @@ fn missing_storage_fails_before_access() {
 fn attach_scan_skips_reserved_slots() {
     use handler_manager::*;
     let slots = &[0, 0, 2, 2].map(AtomicU64::new);
-    let ticket = prepare(slots, 1, false);
-    assert!(finish(slots, 1, ticket, true) && installed(slots, 1));
+    let ticket = prepare(&slots[1], false);
+    assert!(finish(&slots[1], ticket, true) && installed(&slots[1]));
     for (start, expected) in [(usize::MAX, -1), (0, 2), (3, 3), (4, -1)] {
         assert_eq!(next_live(slots, start), expected);
     }
-    assert!(publish(slots, 1, ticket));
+    assert!(publish(&slots[1], ticket));
     assert_eq!(next_live(slots, 0), 1);
 }
 
@@ -290,22 +290,22 @@ fn reset_invalidates_unpublished_ticket() {
     use handler_manager::*;
     let slots = &[const { AtomicU64::new(0) }; 128];
     let reserve = || {
-        let t = prepare(slots, 3, false);
+        let t = prepare(&slots[3], false);
         assert_ne!(t, 0);
-        assert!(finish(slots, 3, t, true) && installed(slots, 3));
+        assert!(finish(&slots[3], t, true) && installed(&slots[3]));
         t
     };
     let old = reserve();
-    assert!(!is_free(slots, 3));
+    assert!(!is_free(&slots[3]));
     assert_eq!(live(slots, 3), 0);
-    assert!(claim_reset(slots, 3));
-    clear(slots, 3);
-    assert!(is_free(slots, 3));
+    assert!(claim_reset(&slots[3]));
+    clear(&slots[3]);
+    assert!(is_free(&slots[3]));
     let next = reserve();
-    assert!(!publish(slots, 3, old));
-    assert!(publish(slots, 3, next));
-    assert!(claim_reset(slots, 3));
-    clear(slots, 3);
+    assert!(!publish(&slots[3], old));
+    assert!(publish(&slots[3], next));
+    assert!(claim_reset(&slots[3]));
+    clear(&slots[3]);
 }
 
 #[test]

@@ -64,16 +64,9 @@ record! { Map {
 pub(crate) fn next_pow2(n: usize) -> usize {
     n.checked_next_power_of_two().unwrap_or(usize::MAX / 2 + 1)
 }
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 fn hash_words(len: usize, words: impl Iterator<Item = [u8; 8]>) -> u64 {
     words.fold(0x9e37_79b9_7f4a_7c15u64 ^ len as u64, |h, w| {
-        mix64(h ^ u64::from_ne_bytes(w))
+        crate::sys::os::mix((h ^ u64::from_ne_bytes(w)).wrapping_add(0x9e37_79b9_7f4a_7c15))
     })
 }
 pub fn hash_bytes(key: &[u8]) -> u64 {
@@ -235,11 +228,10 @@ impl<'a> View<'a, Map> {
     #[inline(always)]
     fn search<'b, T>(
         &'b self,
-        b: usize,
+        bucket: &'b Bucket,
         reader: bool,
         visit: impl Fn(Link<'b>, u32) -> Option<T>,
     ) -> Option<T> {
-        let bucket = self.buckets().get(b)?;
         'retry: loop {
             let generation = reader.then(|| bucket.del_gen.load(Acquire));
             let mut link = &bucket.head_idx;
@@ -269,7 +261,8 @@ impl<'a> View<'a, Map> {
         }
     }
     fn link(&self, b: usize, i: u32) -> Option<&AtomicU32> {
-        self.search(b, false, |(link, idx, _), _| (idx == i).then_some(link))
+        let bucket = self.buckets().get(b)?;
+        self.search(bucket, false, |e, _| (e.1 == i).then_some(e.0))
     }
     // Called under this stripe, including after a second interrupted repair.
     // A lost claim race or an already recycled slot belongs to another stripe.
@@ -381,7 +374,7 @@ pub(crate) unsafe fn lookup(view: Option<View<'_, Map>>, key: Key, out: Data, ma
     // Either end can be a live map value. ShmSlice copies one atomic word at a time.
     let key = unsafe { Input::new(key, m.key_size as usize) };
     let (hash, probe) = Probe::new(key);
-    let bucket = m.bucket_index(hash);
+    let bucket = some_or_return!(m.buckets().get(m.bucket_index(hash)), null_mut());
     let found = m.search(
         bucket,
         true,
@@ -440,14 +433,18 @@ pub(crate) unsafe fn mutate(
     let log = this.journal(b);
     let lock = some_or_return!(locks.get(b % STRIPES), -EINVAL);
     let bucket = some_or_return!(this.buckets().get(b), -EINVAL);
-    let matches = |i| probe.matches(this.key_of(i));
+    let find = || {
+        this.search(bucket, false, |entry, _| {
+            probe.matches(this.key_of(entry.1)).then_some(entry)
+        })
+    };
     let mut retries = 3u8;
     'retry: loop {
         let guard = status!(lock.acquire_stripe(&bucket.del_gen));
         if log.load(Acquire) != 0 {
             status!(this.recover(locks, b));
         }
-        let hit = this.search(b, false, |entry, _| matches(entry.1).then_some(entry));
+        let hit = find();
         if erase {
             let (link, idx, slot) = some_or_return!(hit, -ENOENT);
             if !value.is_null() {
@@ -539,8 +536,7 @@ pub(crate) unsafe fn mutate(
             return_if!(matches!(_second, Some(None)), -EBUSY);
             let source = this.journal(src);
             let pending = source.load(Acquire) != 0 || log.load(Acquire) != 0;
-            let exists = || this.search(b, false, |(_, i, _), _| matches(i).then_some(()));
-            let valid = !pending && slot.load() == state && exists().is_none();
+            let valid = !pending && slot.load() == state && find().is_none();
             let Some(link) = valid.then(|| this.link(src, i)).flatten() else {
                 continue 'retry;
             };
@@ -571,8 +567,10 @@ pub(crate) unsafe fn next_key(slab: &View<'_, Slab>, key: Key, next_key: Data) -
     let (hash, probe) = current.unzip();
     let matches = |i| probe.as_ref().is_some_and(|p| p.matches(this.key_of(i)));
     let after = |(_, i, _), _| matches(i).then_some(i + 1);
-    let find = |h| this.search(this.bucket_index(h), true, after);
-    let first = hash.and_then(find).unwrap_or(0);
+    let bucket = hash.and_then(|h| this.buckets().get(this.bucket_index(h)));
+    let first = bucket
+        .and_then(|b| this.search(b, true, after))
+        .unwrap_or(0);
     for idx in first..this.max_elements {
         let slot = some_or_return!(this.slot(idx), -ENOENT as i32);
         let visible = || Some(slot.load()).filter(|&s| this.visible(idx, s));
@@ -674,10 +672,8 @@ pub(crate) unsafe fn remove_row(m: &StackTraceMap, key: u32, out: *mut u64) -> i
     if !out.is_null() {
         // The caller's output may be unaligned and initially uninitialized.
         for (i, v) in slot.iter().enumerate() {
-            let word = v.load(Acquire);
-            unsafe {
-                crate::sys::atomic_store_bytes(out.add(i).cast(), (&raw const word).cast(), 8)
-            };
+            let word = v.load(Acquire).to_ne_bytes();
+            unsafe { crate::sys::atomic_store_bytes(out.add(i).cast(), word.as_ptr(), 8) };
         }
     }
     state.store(0, Release);

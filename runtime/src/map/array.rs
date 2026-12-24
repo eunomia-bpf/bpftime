@@ -94,14 +94,23 @@ impl MapPlan {
         0
     }
 }
-pub(crate) unsafe fn next_key(max_entries: u32, key: Key, next_key: Data) -> i64 {
-    return_if!(next_key.is_null(), -EINVAL);
-    // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
-    // slots are still visited.
+pub(crate) unsafe fn next_key(m: &crate::sys::View<'_, crate::Slab>, key: Key, out: Data) -> i64 {
+    return_if!(out.is_null(), -EINVAL);
+    let n = m.plan.entries;
     let index = unsafe { read_key(key) };
-    let next = if index >= max_entries { 0 } else { index + 1 };
-    return_if!(next != 0 && next == max_entries, -ENOENT);
-    unsafe { next_key.cast::<u32>().write_unaligned(next) };
+    let next = if m.plan.backend == STACK_TRACE {
+        return_if!(!key.is_null() && index >= n, -ENOENT);
+        let start = index.wrapping_add(1); // A null key starts at zero.
+        let found = (start..n).find(|&i| !super::stack_trace::lookup(m, i).is_null());
+        some_or_return!(found, -ENOENT)
+    } else {
+        // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
+        // slots are still visited.
+        let next = if index >= n { 0 } else { index + 1 };
+        return_if!(next != 0 && next == n, -ENOENT);
+        next
+    };
+    unsafe { out.cast::<u32>().write_unaligned(next) };
     0
 }
 impl MapPlan {
