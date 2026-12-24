@@ -111,13 +111,6 @@ def main() -> int:
         print(f"::group::{name}", flush=True)
         start, ok = time.monotonic(), True
         if path not in built:
-            if path == "bpf_features/lpm_trie_demo":
-                # clang rejects this flag for the BPF target here.
-                makefile = os.path.join(root, "example", path, "Makefile")
-                with open(makefile) as f:
-                    text = f.read()
-                with open(makefile, "w") as f:
-                    f.write(text.replace("-mllvm -bpf-stack-size=8192", ""))
             ok = subprocess.run(["make", "-C", f"example/{path}", f"-j{min(os.cpu_count() or 1, 4)}"],
                                 env=env).returncode == 0
             if ok:
