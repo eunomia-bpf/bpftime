@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Shared perf event state and sample admission.
 use super::lock::ShmLock;
-use super::ring::{Ring, Wrap};
+use super::ring::Ring;
 use crate::map::{perf, Data, Key};
-use crate::sys::shm::{mapped, payload};
+use crate::sys::shm::mapped;
 use crate::sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM};
 use crate::INVALID;
 use core::sync::atomic::{Ordering::*, *};
@@ -57,10 +57,8 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i
         let _guard = p.write_lock.acquire().map_err(|_| -EBUSY)?;
         if m.len.load(Acquire) == 0 {
             let capacity = bytes.saturating_sub(page);
-            return_if!(
-                bytes > isize::MAX as usize || Ring::new(capacity).is_none(),
-                Err(-EINVAL)
-            );
+            return_if!(bytes > isize::MAX as usize, Err(-EINVAL));
+            return_if!(!capacity.is_power_of_two(), Err(-EINVAL));
             let h = mapped().ok_or(-ENOMEM)?;
             let off = h.allocate(bytes, page).ok_or(-ENOMEM)?;
             // Publish the relative offset only after both metadata words are initialized.
@@ -78,7 +76,7 @@ impl PerfData {
     // The nonzero length release-publishes the mapping and both metadata words.
     pub(crate) fn buffer(&self) -> Option<(Data, usize)> {
         let len = self.mapping.len.load(Acquire);
-        let b = payload::<u64>(self.mapping.offset.load(Relaxed), len)?;
+        let b = mapped()?.payload::<u64>(self.mapping.offset.load(Relaxed), len)?;
         Some((b.cast(), len))
     }
     #[allow(unsafe_code)]
@@ -112,13 +110,14 @@ impl PerfRing<'_> {
         return_if!(n > 0 && buf.is_null(), INVALID);
         let len = some_or_return!(record_size::<T>(n), -E2BIG as i32);
         let pos = head.load(Acquire);
-        let slot = status!(ring.reserve(pos, tail.load(Acquire), len.into(), Wrap::Split));
+        return_if!(len as usize > self.capacity, -crate::sys::ENOSPC as i32);
+        let end = status!(ring.end(pos, tail.load(Acquire), len.into(), 1));
         let header = make(len);
         unsafe {
             ring.write(base, pos, (&raw const header).cast(), size_of::<T>());
             ring.write(base, pos + size_of::<T>() as u64, buf, n);
         }
-        head.store(slot.end, Release);
+        head.store(end, Release);
         0
     }
     #[allow(unsafe_code)]
@@ -126,11 +125,9 @@ impl PerfRing<'_> {
         // Contending producers can still report losses under our write lock.
         // Subtract only the losses we successfully published.
         let pending = lost.load(Acquire);
-        if pending != 0 {
-            let rc = unsafe { self.append(|len| perf::lost(len, pending), buf, 0) };
-            if rc == 0 {
-                lost.fetch_sub(pending, AcqRel);
-            }
+        let report = |len| perf::lost(len, pending);
+        if pending != 0 && unsafe { self.append(report, buf, 0) } == 0 {
+            lost.fetch_sub(pending, AcqRel);
         }
         // Oversize is a caller error. Other failures count as dropped samples.
         let rc = unsafe { self.append(perf::sample, buf, n) };

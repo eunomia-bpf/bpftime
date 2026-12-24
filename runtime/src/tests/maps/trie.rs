@@ -5,7 +5,9 @@ fn ip(bits: u32, bytes: [u8; 4]) -> [u32; 2] {
     [bits, u32::from_ne_bytes(bytes)]
 }
 fn count() -> u64 {
-    unsafe { crate::map::lpm_trie::entry_count(bpftime_map_storage(FD)) }
+    let slab = unsafe { map_slab(FD) }.unwrap();
+    let trie = unsafe { segment::Trie::at(&slab) }.unwrap();
+    trie.n_entries.load(Relaxed)
 }
 
 fixture!(

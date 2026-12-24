@@ -55,21 +55,16 @@ pub fn next_live(table: Slots<'_>, start: usize) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 /// Advance the generation on teardown or replacement, including same-epoch reuse.
-fn transition(table: Slots<'_>, fd: i32, from: u64, to: u64) -> Option<u64> {
+fn transition(table: Slots<'_>, fd: i32, from: u64, to: impl FnOnce(u64) -> u64) -> Option<u64> {
     let slot = table.get(fd as usize)?;
     let old = slot.load(Acquire);
     return_if!(old & STATE != from, None);
-    let next = match to {
-        BUSY => busy(old),
-        FREE => next(old),
-        PREPARING if from == BUSY => next(old) | to,
-        _ => old & GENERATION | to,
-    };
-    slot.compare_exchange(old, next, AcqRel, Acquire).ok()?;
-    Some(next)
+    let word = to(old);
+    slot.compare_exchange(old, word, AcqRel, Acquire).ok()?;
+    Some(word)
 }
 pub fn claim_live(table: Slots<'_>, fd: i32) -> bool {
-    transition(table, fd, LIVE, BUSY).is_some()
+    transition(table, fd, LIVE, busy).is_some()
 }
 
 /// Keep the old payload intact and exclude reset until the host decides
@@ -87,7 +82,8 @@ pub fn replace(table: Slots<'_>, fd: i32, apply: impl FnOnce(bool) -> i32) -> i3
 
 pub fn prepare(table: Slots<'_>, fd: i32, replacing: bool) -> u64 {
     let from = if replacing { BUSY } else { FREE };
-    transition(table, fd, from, PREPARING).unwrap_or(0)
+    let generation = if replacing { next } else { |w| w & GENERATION };
+    transition(table, fd, from, |w| generation(w) | PREPARING).unwrap_or(0)
 }
 
 /// Only a matching ticket can install the payload or abandon preparation.
@@ -97,7 +93,7 @@ pub fn finish(table: Slots<'_>, fd: i32, ticket: u64, install: bool) -> bool {
     ticket & STATE == PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
 }
 pub fn installed(table: Slots<'_>, fd: i32) -> bool {
-    transition(table, fd, BUSY, RESERVED).is_some()
+    transition(table, fd, BUSY, |w| w & GENERATION | RESERVED).is_some()
 }
 
 /// Cancel private preparation or take exclusive ownership of a complete payload.
@@ -115,7 +111,7 @@ pub fn claim_reset(table: Slots<'_>, fd: i32) -> bool {
 }
 
 pub fn clear(table: Slots<'_>, fd: i32) {
-    transition(table, fd, BUSY, FREE);
+    transition(table, fd, BUSY, next);
 }
 pub fn publish(table: Slots<'_>, fd: i32, ticket: u64) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
