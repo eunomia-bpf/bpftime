@@ -157,14 +157,11 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
     if n == 0 {
         return Err("Empty program".into());
     }
-    if !["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"]
-        .iter()
-        .any(|s| section.to_bytes().starts_with(s.as_bytes()))
-    {
-        return Err(format!(
-            "Unsupported section by bpftime: {}",
-            section.to_string_lossy()
-        ));
+    let prefixes = ["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"];
+    let name = section.to_bytes();
+    if !prefixes.iter().any(|s| name.starts_with(s.as_bytes())) {
+        let name = section.to_string_lossy();
+        return Err(format!("Unsupported section by bpftime: {name}"));
     }
     let options = Options {
         check_termination: true,
@@ -232,10 +229,10 @@ unsafe extern "C" fn bpftime_verify_program(
         let insn = unsafe { code.add(i).read_unaligned() };
         if matches!(insn & 0xf0ff, 0x1018 | 0x2018) {
             let fd = (insn >> 32) as i32;
-            let mut attr = [0; 4];
-            if unsafe { map(fd, &mut attr) } {
-                let [ty, key, value, max] = attr;
-                maps.insert(fd, [fd as u32, ty, key, value, max].into());
+            let mut row = [fd as u32, 0, 0, 0, 0];
+            let [_, attr @ ..] = &mut row;
+            if unsafe { map(fd, attr) } {
+                maps.insert(fd, row.into());
             }
         }
     }
@@ -253,11 +250,10 @@ pub fn snapshot_maps(rows: &[[u32; 5]]) -> Result<Vec<MapDescriptor>, TryReserve
         let mut next = Vec::new();
         next.try_reserve_exact(maps.len().saturating_add(rows.len()))?;
         next.extend_from_slice(maps);
-        for &row in rows {
-            if let Some(old) = next.iter_mut().find(|m| m.fd == row[0] as i32) {
-                *old = row.into();
-            } else {
-                next.push(row.into());
+        for descriptor in rows.iter().copied().map(MapDescriptor::from) {
+            match next.iter_mut().find(|m| m.fd == descriptor.fd) {
+                Some(old) => *old = descriptor,
+                None => next.push(descriptor),
             }
         }
         Ok(next)
