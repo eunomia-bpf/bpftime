@@ -36,7 +36,7 @@ fn present(key: &CStr) -> bool {
 }
 
 // Keep arbitrary path bytes. Reject oversized values instead of truncating.
-fn copy(out: &mut [c_char], value: &[u8]) -> bool {
+pub(crate) fn copy(out: &mut [c_char], value: &[u8]) -> bool {
     out.fill(0);
     return_if!(value.len() >= out.len(), false);
     for (dst, &src) in out.iter_mut().zip(value) {

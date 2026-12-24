@@ -204,7 +204,10 @@ fn perf_event_admission() {
         assert_eq!(perf_set_enabled(Some(&enabled), value), 0);
         assert_eq!(enabled.load(Relaxed), value);
     }
-    assert_eq!(shm::perf::admit(usize::MAX, 0), -sys::E2BIG as i32);
+    assert_eq!(
+        shm::perf::admit(usize::MAX, None::<()>),
+        Err(-sys::E2BIG as i32)
+    );
 }
 #[test]
 fn split_sample_preserves_slack_and_wraps_the_raw_size() {
@@ -244,15 +247,9 @@ fn missing_storage_fails_before_access() {
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
-        let (p, d, state) = (
-            MapPlan::default(),
-            sys::ShmSlice::default(),
-            AtomicU64::new(0),
-        );
-        assert_eq!(
-            p.queue(d, &state, core::ptr::from_mut(&mut 1u8), 5, 0),
-            -sys::EINVAL
-        );
+        let empty = Slab::default();
+        let rc = empty.queue(&mut 1u8, 5, 0);
+        assert_eq!(rc, Err(-sys::EINVAL));
         assert!(stack_map(-1).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
             sys::EINVAL
@@ -319,9 +316,8 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         for kind in [dispatch::PROG_ARRAY, dispatch::ARRAY_OF_MAPS] {
             p.ty = kind;
             for cpu in [-1, 0] {
-                assert!(p
-                    .array_lookup(sys::ShmSlice::default(), key(&0), cpu, &mut err)
-                    .is_null());
+                let empty = Default::default();
+                assert!(p.array_lookup(empty, key(&0), cpu, &mut err).is_null());
             }
         }
         p.ty = dispatch::PERCPU_ARRAY;
@@ -330,14 +326,11 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         assert!(p.array_lookup(d, key(&0), -1, &mut err).is_null());
         assert!(p.array_lookup(d, key(&0), 0, &mut err).is_null());
         assert_eq!(err, -EINVAL as i32);
-        assert_eq!(p.array_update(d, key(&0), v, 0, false), -EINVAL);
+        assert_eq!(p.update(d, key(&0), v, 0, false), -EINVAL);
         p.ncpu = 1;
         p.slots = 1;
-        assert_eq!(
-            p.array_update(d, core::ptr::null(), v, 0, false),
-            -sys::ENOENT
-        );
-        assert_eq!(p.array_update(d, core::ptr::null(), v, 3, false), -EINVAL);
+        assert_eq!(p.update(d, core::ptr::null(), v, 0, false), -sys::ENOENT);
+        assert_eq!(p.update(d, core::ptr::null(), v, 3, false), -EINVAL);
         assert_eq!(host_errno(), before);
     }
 }

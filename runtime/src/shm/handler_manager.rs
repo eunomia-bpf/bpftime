@@ -10,200 +10,106 @@
 
 use crate::sys::{EBUSY, ENOSPC};
 use core::sync::atomic::{AtomicU64, Ordering::*};
-const SLOT_FREE: u64 = 0;
-const SLOT_RESERVED: u64 = 1;
-const SLOT_LIVE: u64 = 2;
-const SLOT_BUSY: u64 = 3;
-const SLOT_PREPARING: u64 = 7;
+pub(crate) type Slots<'a> = &'a [AtomicU64];
+const FREE: u64 = 0;
+const RESERVED: u64 = 1;
+const LIVE: u64 = 2;
+const BUSY: u64 = 3;
+const PREPARING: u64 = 7;
 const STATE: u64 = 7;
 const GENERATION: u64 = u32::MAX as u64 & !STATE;
 
 // Publish ownership in the same CAS as BUSY. A crash cannot leave a gap
 // between taking the slot and identifying its writer.
 fn busy(word: u64) -> u64 {
-    (crate::sys::os::local_pid() as u64) << 32 | (word & GENERATION) | SLOT_BUSY
+    (crate::sys::os::local_pid() as u64) << 32 | (word & GENERATION) | BUSY
 }
 fn next(word: u64) -> u64 {
     word.wrapping_add(STATE + 1) & GENERATION
 }
-pub fn is_free(table: &[AtomicU64], fd: i32) -> bool {
+pub fn is_free(table: Slots<'_>, fd: i32) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
-    slot.load(Acquire) & STATE == SLOT_FREE
+    slot.load(Acquire) & STATE == FREE
 }
-pub fn live(table: &[AtomicU64], fd: i32) -> u64 {
-    let slot = some_or_return!(table.get(fd as usize), 0);
-    let w = slot.load(Acquire);
-    if w & STATE == SLOT_LIVE {
-        w
-    } else {
-        0
-    }
+pub fn live(table: Slots<'_>, fd: i32) -> u64 {
+    let word = table.get(fd as usize).map_or(0, |s| s.load(Acquire));
+    return_if!(word & STATE == LIVE, word);
+    0
 }
 
 /// Scan in fd order, skipping free slots and writers still initializing payloads.
-pub fn next_live(table: &[AtomicU64], start: usize) -> i32 {
-    let rest = some_or_return!(table.get(start..), -1);
-    rest.iter()
-        .position(|slot| slot.load(Acquire) & STATE == SLOT_LIVE)
-        .map_or(-1, |i| (start + i) as i32)
-}
-// Hook-backed handles must own a kernel descriptor. Standalone handles
-// count down from the high end, skipping process-local epoll slots.
-pub fn allocate(
-    table: &[AtomicU64],
-    reserve: Option<impl Fn(i32) -> i32>,
-    release: impl Fn(i32),
-    epoll: impl Fn(i32) -> bool,
-) -> i32 {
-    let full = -ENOSPC as i32;
-    let Some(reserve) = reserve else {
-        return (3..table.len() as i32)
-            .rev()
-            .find(|&fd| is_free(table, fd) && !epoll(fd))
-            .unwrap_or(full);
-    };
-    let mut floor = 3;
-    loop {
-        let fd = reserve(floor);
-        return_if!(fd < 0, -1);
-        return_if!(is_free(table, fd), fd);
-        release(fd);
-        return_if!(fd as usize >= table.len(), full);
-        floor = fd + 1;
-    }
+pub fn next_live(table: Slots<'_>, start: usize) -> i32 {
+    (start..table.len())
+        .find(|&i| live(table, i as i32) != 0)
+        .map_or(-1, |i| i as i32)
 }
 /// Advance the generation on teardown or replacement, including same-epoch reuse.
-fn transition(table: &[AtomicU64], fd: i32, from: u64, to: u64) -> Option<u64> {
+fn transition(table: Slots<'_>, fd: i32, from: u64, to: u64) -> Option<u64> {
     let slot = table.get(fd as usize)?;
     let old = slot.load(Acquire);
     return_if!(old & STATE != from, None);
     let next = match to {
-        SLOT_BUSY => busy(old),
-        SLOT_FREE => next(old),
-        SLOT_PREPARING if from == SLOT_BUSY => next(old) | to,
+        BUSY => busy(old),
+        FREE => next(old),
+        PREPARING if from == BUSY => next(old) | to,
         _ => old & GENERATION | to,
     };
     slot.compare_exchange(old, next, AcqRel, Acquire).ok()?;
     Some(next)
 }
-pub fn claim_live(table: &[AtomicU64], fd: i32) -> bool {
-    transition(table, fd, SLOT_LIVE, SLOT_BUSY).is_some()
+pub fn claim_live(table: Slots<'_>, fd: i32) -> bool {
+    transition(table, fd, LIVE, BUSY).is_some()
 }
 
 /// Keep the old payload intact and exclude reset until the host decides
 /// whether to replace the descriptor. Only a dead writer may be displaced.
-pub fn replace(table: &[AtomicU64], fd: i32, apply: impl FnOnce(bool) -> i32) -> i32 {
+pub fn replace(table: Slots<'_>, fd: i32, apply: impl FnOnce(bool) -> i32) -> i32 {
     let slot = some_or_return!(table.get(fd as usize), -ENOSPC as i32);
-    let live = claim_live(table, fd);
-    let claim = || transition(table, fd, SLOT_FREE, SLOT_BUSY);
-    return_if!(!live && claim().is_none(), -EBUSY as i32);
-    let rc = apply(live);
     let old = slot.load(Acquire);
-    let prior = old & GENERATION | if live { SLOT_LIVE } else { SLOT_FREE };
-    slot.store(
-        if rc >= 0 {
-            next(old) | SLOT_LIVE
-        } else {
-            prior
-        },
-        Release,
-    );
+    return_if!(!matches!(old & STATE, FREE | LIVE), -EBUSY as i32);
+    let claim = slot.compare_exchange(old, busy(old), AcqRel, Acquire);
+    return_if!(claim.is_err(), -EBUSY as i32);
+    let rc = apply(old & STATE == LIVE);
+    slot.store(if rc < 0 { old } else { next(old) | LIVE }, Release);
     rc
 }
 
-pub fn prepare(table: &[AtomicU64], fd: i32, replacing: bool) -> u64 {
-    let from = if replacing { SLOT_BUSY } else { SLOT_FREE };
-    transition(table, fd, from, SLOT_PREPARING).unwrap_or(0)
+pub fn prepare(table: Slots<'_>, fd: i32, replacing: bool) -> u64 {
+    let from = if replacing { BUSY } else { FREE };
+    transition(table, fd, from, PREPARING).unwrap_or(0)
 }
 
 /// Only a matching ticket can install the payload or abandon preparation.
-pub fn finish(table: &[AtomicU64], fd: i32, ticket: u64, install: bool) -> bool {
+pub fn finish(table: Slots<'_>, fd: i32, ticket: u64, install: bool) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
     let next = if install { busy(ticket) } else { next(ticket) };
-    ticket & STATE == SLOT_PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
+    ticket & STATE == PREPARING && slot.compare_exchange(ticket, next, AcqRel, Acquire).is_ok()
 }
-pub fn installed(table: &[AtomicU64], fd: i32) -> bool {
-    transition(table, fd, SLOT_BUSY, SLOT_RESERVED).is_some()
+pub fn installed(table: Slots<'_>, fd: i32) -> bool {
+    transition(table, fd, BUSY, RESERVED).is_some()
 }
 
 /// Cancel private preparation or take exclusive ownership of a complete payload.
 /// Teardown advances the generation before any delayed publisher can reuse the fd.
-pub fn claim_reset(table: &[AtomicU64], fd: i32) -> bool {
+pub fn claim_reset(table: Slots<'_>, fd: i32) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
-    let mut word = slot.load(Acquire);
-    loop {
-        let target = match word & STATE {
-            SLOT_PREPARING => next(word),
-            // Payload may be partially written or already disposed. Never drop it twice.
-            SLOT_BUSY if crate::sys::shm::dead((word >> 32) as i32) => next(word),
-            SLOT_RESERVED | SLOT_LIVE => busy(word),
-            _ => return false,
-        };
-        match slot.compare_exchange_weak(word, target, AcqRel, Acquire) {
-            Ok(_) => return target & STATE == SLOT_BUSY,
-            Err(current) => word = current,
-        }
-    }
+    slot.try_update(AcqRel, Acquire, |word| match word & STATE {
+        PREPARING => Some(next(word)),
+        // Payload may be partially written or already disposed. Never drop it twice.
+        BUSY if crate::sys::shm::dead((word >> 32) as i32) => Some(next(word)),
+        RESERVED | LIVE => Some(busy(word)),
+        _ => None,
+    })
+    .is_ok_and(|word| matches!(word & STATE, RESERVED | LIVE))
 }
 
-// Follow tail calls through at most sixteen distinct program arrays.
-// A kernel fd or an incomplete chain makes the whole chain ineligible.
-pub fn async_flags<
-    I: ExactSizeIterator<Item = crate::prog::audit::Insn> + Clone,
-    E: Iterator<Item = i32>,
->(
-    fd: i32,
-    bits: u8,
-    entry: bool,
-    program: impl Fn(i32, i32) -> Option<(I, i32, bool)>,
-    entries: impl Fn(i32) -> Option<E>,
-) -> u8 {
-    use crate::prog::audit;
-    let (code, ty, _) = some_or_return!(program(fd, -1), 0);
-    let device = u8::from(bits & 4 != 0 && matches!(ty, 2 | 7)) << 3;
-    let ok = bits & 1 != 0;
-    let result = device | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2);
-    return_if!(bits & 2 == 0, result);
-    let mut matched = false;
-    let mut work = [-1; 16];
-    let mut tail = 0;
-    let enqueue = |code: I, work: &mut [i32], tail: &mut usize| {
-        for map in audit::map_fds(code, false) {
-            if map < 0 || work.contains(&map) || entries(map).is_none() {
-                continue;
-            }
-            let next = some_or_return!(work.get_mut(*tail), false);
-            *next = map;
-            *tail += 1;
-        }
-        true
-    };
-    return_if!(!enqueue(code, &mut work, &mut tail) || tail == 0, device);
-    let mut head = 0;
-    while head < tail {
-        let map = *some_or_return!(work.get(head), device);
-        head += 1;
-        let Some(array) = entries(map) else { continue };
-        for (i, item) in array.enumerate().filter(|&(_, item)| item != -1) {
-            let (next, _, hit) =
-                some_or_return!(program((-2i32).wrapping_sub(item), i as i32), device);
-            let flags = audit::inspect(next.clone(), &[], false).1;
-            return_if!(
-                flags & 1 == 0 || (flags & 2 != 0 && !enqueue(next, &mut work, &mut tail)),
-                device
-            );
-            matched |= hit;
-        }
-    }
-    result | u8::from(matched)
+pub fn clear(table: Slots<'_>, fd: i32) {
+    transition(table, fd, BUSY, FREE);
 }
-pub fn clear(table: &[AtomicU64], fd: i32) {
-    transition(table, fd, SLOT_BUSY, SLOT_FREE);
-}
-pub fn publish(table: &[AtomicU64], fd: i32, ticket: u64) -> bool {
+pub fn publish(table: Slots<'_>, fd: i32, ticket: u64) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
-    let from = ticket & !STATE | SLOT_RESERVED;
-    let to = ticket & !STATE | SLOT_LIVE;
+    let from = ticket & !STATE | RESERVED;
+    let to = ticket & !STATE | LIVE;
     slot.compare_exchange(from, to, Release, Acquire).is_ok()
 }
 #[test]

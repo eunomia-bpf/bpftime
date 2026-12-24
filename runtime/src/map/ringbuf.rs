@@ -7,10 +7,7 @@
 //! BPF ring protocol over caller-owned preallocated shared memory.
 use crate::shm::ring::{Reservation, Ring, Wrap};
 use crate::sys::{E2BIG, EBUSY, ENOSPC};
-use core::sync::atomic::{
-    AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
-};
+use core::sync::atomic::{AtomicU64, Ordering::*};
 pub const BUSY: u32 = 1 << 31;
 pub const DISCARD: u32 = 1 << 30;
 pub const HEADER: usize = 8;
@@ -113,11 +110,10 @@ impl Claims {
                 continue;
             }
             let next = (slot.end << SHIFT) | index as u64;
-            if self
+            let won = self
                 .cursor
-                .compare_exchange_weak(cursor, next, AcqRel, Acquire)
-                .is_ok()
-            {
+                .compare_exchange_weak(cursor, next, AcqRel, Acquire);
+            if won.is_ok() {
                 // Helpers need an RMW only if we stop between the CAS and this store.
                 claim.end.store(slot.end, Release);
                 return Ok((slot, claim));

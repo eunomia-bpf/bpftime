@@ -37,13 +37,9 @@ impl<'a> ShmSlice<'a> {
     }
     // Snapshot a short key once for all probes. Wide inputs stream in bounded blocks.
     pub fn snapshot<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
-        let short = (self.0.len() <= N).then(|| self.blocks().next()).flatten();
-        let rest = if short.is_some() {
-            Self::default()
-        } else {
-            self
-        };
-        short.into_iter().chain(rest.blocks())
+        let mut blocks = self.blocks();
+        let short = (self.0.len() <= N).then(|| blocks.next()).flatten();
+        short.into_iter().chain(blocks)
     }
     pub fn store(self, src: &[u8]) {
         unsafe { atomic_store_bytes(self.ptr(), src.as_ptr(), self.0.len().min(src.len())) }

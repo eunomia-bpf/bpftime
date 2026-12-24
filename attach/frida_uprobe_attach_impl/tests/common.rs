@@ -57,7 +57,7 @@ unsafe fn publish_program(name: &CStr, code: &[u64]) {
 
 #[cfg(target_os = "linux")]
 unsafe fn link(event: i32, fd: i32) {
-    assert_eq!(unsafe { set_event_enabled(event, true) }, 0);
+    assert_eq!(set_event_enabled(event, true), 0);
     assert_eq!(attach_link(fd, event, 0, None, 0), fd);
 }
 

@@ -89,9 +89,7 @@ pub fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
 }
 
 fn ready(name: &OsStr) -> bool {
-    let fd = lifecycle_lock(name.as_bytes(), true);
-    lifecycle_unlock(fd);
-    fd >= 0
+    lifecycle_lock(name.as_bytes(), true).is_some()
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);

@@ -5,12 +5,14 @@ pub(crate) use crate::sys::shm::{base, close_session, mapped, table, Mapped};
 pub use crate::sys::shm::{created, state_mapping};
 use crate::sys::{align_up, EINVAL, ENOMEM};
 use crate::{AsyncRing, AsyncSlot, Handler, LogRing, MapPlan, PerfData, RuntimeConfig, Slab};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering::*, *};
+pub(crate) type Pids = [AtomicI32; 1024];
 // The table geometry alone cannot detect incompatible out-of-line payloads.
 // Bump the seed for format changes that preserve sizes and alignments.
 pub(crate) const MAGIC: u64 = {
     use core::alloc::Layout;
-    let layouts = [
+    let mut rest: &[Layout] = &[
         Layout::new::<Header>(),
         Layout::new::<Handler>(),
         Layout::new::<Slab>(),
@@ -22,23 +24,22 @@ pub(crate) const MAGIC: u64 = {
         Layout::new::<AsyncRing>(),
         Layout::new::<AsyncSlot>(),
     ];
-    let mut tag = 0x42504654494d4507_u64;
-    let mut i = 0;
-    while i < layouts.len() {
-        tag = (tag ^ layouts[i].size() as u64).wrapping_mul(0x100000001b3);
-        tag = (tag ^ layouts[i].align() as u64).wrapping_mul(0x100000001b3);
-        i += 1;
+    let mut tag = 0x42504654494d4508_u64;
+    while let [l, tail @ ..] = rest {
+        tag = (tag ^ l.size() as u64).wrapping_mul(0x100000001b3);
+        tag = (tag ^ l.align() as u64).wrapping_mul(0x100000001b3);
+        rest = tail;
     }
     tag
 };
 // The status words and Handler entries follow the fixed header.
 record! { Header {
     magic: AtomicU64, size: usize, first: usize, lock: ShmLock, epoch: AtomicU64,
-    config: core::cell::UnsafeCell<RuntimeConfig>, log: LogRing,
-    clients: [AtomicI32;1024], servers: [AtomicI32;1024], cpus: u32, managed: AtomicBool,
+    config: UnsafeCell<RuntimeConfig>, log: LogRing,
+    clients: Pids, servers: Pids, cpus: u32, managed: AtomicBool,
     page: usize, vcpu: [ShmLock;1024], names: [Spill;32], count: usize, ring: AtomicUsize,
 } }
-record! { Spill { state: AtomicU32, name: core::cell::UnsafeCell<[u8;2048]> } }
+record! { Spill { state: AtomicU32, name: UnsafeCell<[core::ffi::c_char;2048]> } }
 pub fn bounds(addr: u64, n: u64) -> bool {
     let (p, len) = some_or_return!(state_mapping(), false);
     let off = addr.wrapping_sub(p as u64);
@@ -74,10 +75,8 @@ impl Mapped {
     // Publish the tail before setting the busy bit so owner death leaves a chain.
     pub fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.size;
-        return_if!(
-            !align.is_power_of_two() || bytes == 0 || bytes.max(align) > size,
-            None
-        );
+        return_if!(!align.is_power_of_two() || align > size, None);
+        return_if!(bytes == 0 || bytes > size, None);
         let mut i = self.first;
         while let Some(word) = self.word(i) {
             let mut span = word.load(Acquire) as usize;
@@ -110,12 +109,16 @@ impl Mapped {
     }
 }
 pub fn deallocate(p: *mut u8) {
-    let h = some_or_return!(mapped(), ());
-    let _guard = some_or_return!(h.lock.acquire_with_retries(255).ok(), ());
+    let Some(h) = mapped() else { return };
+    let Ok(_guard) = h.lock.acquire_with_retries(255) else {
+        return;
+    };
     let off = p.addr().wrapping_sub(h.offset(0).addr());
     return_if!(off < h.first + 16 || off >= h.size);
-    let back = some_or_return!(h.word(off - 8), ());
-    let word = some_or_return!(h.word(back.load(Relaxed) as usize), ());
+    let Some(owner) = h.word(off - 8) else { return };
+    let Some(word) = h.word(owner.load(Relaxed) as usize) else {
+        return;
+    };
     word.store(word.load(Acquire) & !1, Release);
 }
 // Publish the relative offset only after both perf metadata words are initialized.
@@ -143,15 +146,13 @@ pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
         for i in 0..s.capacity {
             let idx = start.wrapping_add(i) & s.mask;
             let (lock, ready, executing) = s.flags(idx)?;
-            let occupied =
-                || ready.load(Acquire) != 0 && !(reclaim && executing.load(Relaxed) != 0);
-            if occupied() {
+            let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
+            if !available() {
                 continue;
             }
-            let Some(guard) = lock.take() else { continue };
-            if occupied() {
+            let Some(guard) = lock.take().filter(|_| available()) else {
                 continue;
-            }
+            };
             if ready.load(Acquire) != 0 {
                 executing.store(0, Relaxed);
                 ready.store(0, Release);
