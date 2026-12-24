@@ -4,12 +4,7 @@
 #![allow(clippy::unwrap_used)]
 extern crate std;
 use super::{dispatch::*, stack_trace, Data, Key};
-use crate::{
-    shm::segment,
-    sys::*,
-    tests::{attr, parallel, parallel_rounds, retry_busy, workers},
-    *,
-};
+use crate::{shm::segment, sys::*, tests::*, *};
 use core::{
     ffi::CStr,
     ptr::{null, null_mut},
@@ -38,8 +33,8 @@ fn in_shm(run: impl FnOnce()) {
     in_segment(&[], run);
 }
 fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
-    let Some(mut cmd) = crate::tests::reexec() else {
-        return crate::tests::with_shm(run);
+    let Some(mut cmd) = reexec() else {
+        return with_segment(false, run);
     };
     // Avoid exhausting /dev/shm with parallel 16 MiB segments.
     static SEGMENT: Mutex<()> = Mutex::new(());
@@ -357,42 +352,24 @@ mod ring;
 mod trie;
 
 extern "C" {
-    fn getpagesize() -> i32;
     fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
     fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-    fn munmap(p: *mut u8, len: usize) -> i32;
-    fn fork() -> i32;
-    fn _exit(status: i32) -> !;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn prctl(op: i32, ...) -> i32;
-    fn signal(sig: i32, handler: usize) -> usize;
-    fn raise(sig: i32) -> i32;
     fn alarm(seconds: u32) -> u32;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 }
 
 fn child(run: impl FnOnce()) -> i32 {
     unsafe {
-        let pid = fork();
-        assert!(pid >= 0);
-        if pid == 0 {
+        fork_run(|| {
             alarm(90);
-            _exit(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() as i32)
-        }
-        pid
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_ok()
+        })
     }
 }
 fn run_child(sig: i32, run: impl FnOnce()) {
     wait(child(run), sig);
 }
 fn wait(pid: i32, sig: i32) {
-    let mut status = 0;
-    while unsafe { waitpid(pid, &mut status, 0) } != pid {
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(4));
-    }
-    assert_eq!(status & !128, sig);
+    assert_eq!(crate::tests::wait(pid) & !128, sig);
 }
 
 // A protected second page faults partway through the copy, with the write lock held.
@@ -410,11 +387,9 @@ unsafe fn kill_on_fault(run: impl FnOnce()) {
 unsafe fn fault(k: Key, erase: bool) {
     unsafe {
         kill_on_fault(|| {
-            let page = getpagesize() as usize;
-            let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
-            assert_ne!(buf as isize, -1);
-            assert_eq!(mprotect(buf.add(page), page, 0), 0);
-            bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
+            pages(1, |buf, _| {
+                bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf as Data, ANY, true);
+            });
         })
     };
 }
