@@ -16,6 +16,7 @@ harness = false
 cuda = ["dep:bpftime_host"]
 
 [dependencies]
+bpftime_standalone = { path = "../../syscall-server/standalone" }
 bpftime_host = { path = "../../attach/common/host", optional = true }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
 

@@ -12,27 +12,37 @@ impl LogRecord {
 }
 pub const MAX: usize = STRIDE - 16;
 
-pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
+pub const LOG_LEVELS: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
+
+// The launcher honors the last setting even if unknown. Ring consumers
+// ignore unrecognized levels and accept an empty name as the global level.
+pub fn level<const CLI: bool>(spec: &[u8], console: bool) -> i32 {
     let logger = if console { "stderr" } else { "bpftime_logger" };
+    let trim = if CLI { str::trim } else { str::trim_ascii };
     let mut global = None;
     for entry in spec.rsplit(|&b| b == b',') {
-        let mut parts = entry.rsplitn(2, |&b| b == b'=');
-        let value = parts.next().unwrap_or_default().trim_ascii();
-        let name = parts.next().unwrap_or_default().trim_ascii();
-        let levels = ["trace", "debug", "info", "warn", "err", "critical", "off"];
-        let mut names = levels
-            .into_iter()
-            .enumerate()
-            .chain([(3, "warning"), (4, "error")]);
-        let matches = |(_, s): &(usize, &str)| value.eq_ignore_ascii_case(s.as_bytes());
-        let Some((i, _)) = names.find(matches) else {
+        let mut parts = entry.splitn(2, |&b| b == b'=');
+        let first = parts.next().unwrap_or_default();
+        let value = parts.next();
+        let name = core::str::from_utf8(first).map(trim);
+        let local = value.is_some() && name.is_ok_and(|s| s.eq_ignore_ascii_case(logger));
+        if !local && value.is_some() && (CLI || name != Ok("")) {
+            continue;
+        }
+        let Ok(value) = core::str::from_utf8(value.unwrap_or(first)).map(trim) else {
             continue;
         };
-        let n = i as i32;
-        return_if!(name.eq_ignore_ascii_case(logger.as_bytes()), n);
-        if name.is_empty() {
-            global.get_or_insert(n);
-        }
+        let matches = |s: &str| value.eq_ignore_ascii_case(s);
+        let n = match LOG_LEVELS.into_iter().position(matches) {
+            Some(i) => i as i32,
+            None if matches("warn") => 3,
+            None if matches("err") => 4,
+            None if matches("off") => 6,
+            None if CLI => 2,
+            None => continue,
+        };
+        return_if!(local, n);
+        global.get_or_insert(n);
     }
     global.unwrap_or(2)
 }

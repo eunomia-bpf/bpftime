@@ -461,7 +461,7 @@ pub(crate) fn bind_log_ring(ring: *mut LogRing) -> bool {
     DRAINS.load(Ordering::SeqCst) == 0
 }
 pub fn log_level(console: bool) -> i32 {
-    let level = |s: &[u8]| logger::level(s, console);
+    let level = |s: &[u8]| logger::level::<false>(s, console);
     [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"]
         .into_iter()
         .find_map(|key| env(key, |v| v.filter(|s| !s.is_empty()).map(level)))

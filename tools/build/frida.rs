@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-use std::{env, path::PathBuf, process::Command};
+use crate::native::{link_static, out, run};
+use std::{env, path::Path, process::Command};
 
 pub fn link(kind: &str) {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -10,34 +11,24 @@ pub fn link(kind: &str) {
     // invalid PC and crashes the target, so the injector stays on 16.1.2.
     let version = if kind == "core" { "16.1.2" } else { "17.27.6" };
     let kit = format!("{name}-devkit-{version}-{os}-{arch}.tar.xz");
-    let archive = PathBuf::from("../../third_party/frida").join(&kit);
-    println!("cargo:rerun-if-changed={}", archive.display());
+    let archive = format!("../../third_party/frida/{kit}");
+    println!("cargo:rerun-if-changed={archive}");
     assert!(
-        archive.exists(),
+        Path::new(&archive).exists(),
         "Missing {kit}. Run make deps before building offline."
     );
-    let out = env::var("OUT_DIR").unwrap();
-    assert!(Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .args(["-C", &out])
-        .status()
-        .unwrap()
-        .success());
-    println!("cargo:rustc-link-search=native={out}");
-    println!("cargo:rustc-link-lib=static={name}");
+
+    run(Command::new("tar").args(["-xf", &archive, "-C"]).arg(out()));
+    link_static(&name);
     println!("cargo:rustc-link-lib=dl");
+
     if os == "macos" {
         if kind == "core" {
             println!("cargo:rustc-link-lib=framework=AppKit");
         }
-        for lib in [
-            "framework=Foundation",
-            "framework=CoreFoundation",
-            "bsm",
-            "resolv",
-        ] {
-            println!("cargo:rustc-link-lib={lib}");
-        }
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=bsm");
+        println!("cargo:rustc-link-lib=resolv");
     }
 }

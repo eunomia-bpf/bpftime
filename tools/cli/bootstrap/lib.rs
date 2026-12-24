@@ -53,23 +53,18 @@ unsafe extern "C" fn bpftime_frida_bootstrap(data: Text, stay: *mut i32) {
         dprintf(2, c"bpftime: %s\n".as_ptr(), dlerror());
         return;
     }
-    struct Library(Handle);
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe { dlclose(self.0) };
-        }
-    }
-    let guard = Library(library);
     let entry = dlsym(library, c"bpftime_agent_main".as_ptr());
+    let mut resident = 0;
     if entry.is_null() {
         dprintf(2, c"bpftime: %s\n".as_ptr(), dlerror());
-        return;
+    } else {
+        let start: unsafe extern "C" fn(Text, *mut i32) = core::mem::transmute(entry);
+        start(arg.as_ptr().cast(), &mut resident);
     }
-    let start: unsafe extern "C" fn(Text, *mut i32) = core::mem::transmute(entry);
-    let mut resident = 0;
-    start(arg.as_ptr().cast(), &mut resident);
-    if resident != 0 {
-        core::mem::forget(guard);
+
+    // Release the handle on lookup failure or when the entry declines residency.
+    if resident == 0 {
+        dlclose(library);
     }
 }
 

@@ -11,6 +11,7 @@ use sys::*;
 #[cfg_attr(test, allow(dead_code, reason = "preload-only test helpers"))]
 mod log_output;
 pub use log_output::{bpftime_setup_cli_logging, message};
+pub type LogFile = log_output::Output<0>;
 
 type Ptr = *mut c_void;
 const EBADF: i32 = 9;

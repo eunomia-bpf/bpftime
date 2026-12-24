@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-use bpftime_runtime::return_if;
+use bpftime_runtime::{log_threshold, return_if, LOG_LEVELS};
+use bpftime_standalone::LogFile;
+use std::sync::{Mutex, OnceLock};
 use std::{
     collections::{HashSet, VecDeque},
     env::{self, var_os},
@@ -9,17 +11,48 @@ use std::{
     os::unix::prelude::*,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
-    sync::atomic::{Ordering::*, *},
+    sync::atomic::{AtomicI32, Ordering::Relaxed},
 };
 
-#[macro_use]
-mod log;
+static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
+static LEVEL: OnceLock<OsString> = OnceLock::new();
+
+fn configured(value: Option<OsString>, default: impl Into<OsString>) -> OsString {
+    value
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.into())
+}
+
+fn output() -> OsString {
+    let default = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default();
+    configured(var_os("BPFTIME_LOG_OUTPUT"), default)
+}
+
+macro_rules! log {
+    ($level:literal, $($arg:tt)*) => {
+        emit($level, format_args!($($arg)*))
+    };
+}
+fn emit(level: &str, msg: impl std::fmt::Display) {
+    let spec = LEVEL.get().map_or(&[][..], |s| s.as_bytes());
+    let console = output() == "console";
+    let minimum = log_threshold::<true>(spec, console);
+    return_if!(!LOG_LEVELS[minimum as usize..].contains(&level));
+    let line = format_args!("[{level}] {msg}\n");
+    if console {
+        let _ = io::stderr().write_fmt(line);
+    } else {
+        let mut slot = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take_if(|out| out.write_file(line.to_string().as_bytes()).is_none());
+    }
+}
+
 #[cfg(frida)]
 mod frida;
 #[cfg(frida)]
 use frida::attach;
 #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
-mod static_loader;
+use frida::static_loader;
 mod trace;
 
 type CliResult<T> = Result<T, String>;
@@ -27,9 +60,12 @@ type Exit = CliResult<i32>;
 type Vars = Vec<(&'static str, OsString)>;
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
-fn proc_ids(dir: impl AsRef<Path>) -> impl Iterator<Item = (i32, PathBuf)> {
+fn proc_ids(dir: impl AsRef<Path>, field: &str) -> impl Iterator<Item = (i32, Vec<u8>)> + '_ {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    entries.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
+    entries.filter_map(move |e| {
+        let id = e.file_name().to_str()?.parse().ok()?;
+        Some((id, fs::read(e.path().join(field)).ok()?))
+    })
 }
 
 const INT: i32 = 2;
@@ -44,7 +80,9 @@ type EnvPtr = *mut *mut c_char;
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
     #[link_name = "_NSGetEnviron"]
-    fn environ() -> *mut EnvPtr;
+    safe fn env_slot() -> *mut EnvPtr;
+    #[cfg(target_os = "linux")]
+    static mut environ: EnvPtr;
     fn signal(sig: i32, handler: usize) -> usize;
     safe fn kill(pid: i32, sig: i32) -> i32;
     safe fn raise(sig: i32) -> i32;
@@ -67,31 +105,34 @@ extern "C" fn forward(sig: i32) {
     }
 }
 
-fn library(install: &Path, name: &str) -> CliResult<PathBuf> {
+fn libraries(install: PathBuf) -> impl Fn(&str) -> CliResult<PathBuf> {
     let file = |n: &str| format!("libbpftime-{n}{}", env::consts::DLL_SUFFIX);
-    #[cfg(target_os = "linux")]
-    if let Ok(exe) = env::current_exe() {
-        let built = |root: &&Path| {
-            let has = |n: &str| root.join(n).join(file(n)).exists();
-            has("agent") && has("syscall-server")
-        };
-        if let Some(root) = exe.ancestors().skip(1).take(6).find(built) {
+    // Resolve both libraries against the same build tree for paired launches.
+    let exe = env::current_exe().unwrap_or_default();
+    let built = |root: &&Path| {
+        let has = |n: &str| root.join(n).join(file(n)).exists();
+        cfg!(target_os = "linux") && has("agent") && has("syscall-server")
+    };
+    let mut roots = exe.ancestors().skip(1).take(6);
+    let root = roots.find(built).map(Path::to_owned);
+
+    move |name| {
+        let filename = file(name);
+        if let Some(root) = &root {
             let dir = match name {
                 "agent-transformer" => "attach/text_segment_transformer",
                 _ => name,
             };
-            let path = root.join(dir).join(file(name));
+            let path = root.join(dir).join(&filename);
             if path.exists() {
                 log!("info", "Using {name} from build tree: {}", path.display());
                 return Ok(path);
             }
         }
+        let path = install.join(filename);
+        return_if!(path.exists(), Ok(path));
+        Err(format!("Library not found for {name}: {}", path.display()))
     }
-    let path = install.join(file(name));
-    if !path.exists() {
-        return Err(format!("Library not found for {name}: {}", path.display()));
-    }
-    Ok(path)
 }
 
 #[cfg(not(frida))]
@@ -100,24 +141,19 @@ fn attach(_: i32, _: &Path, _: &OsStr) -> CliResult<()> {
 }
 
 fn spawn_error(cmd: &Command, e: io::Error) -> i32 {
-    use io::ErrorKind::*;
+    use io::ErrorKind::{NotFound, OutOfMemory, WouldBlock};
     if matches!(e.kind(), WouldBlock | OutOfMemory) {
         log!("error", "fork failed: {e}");
         return 1;
     }
     let name = cmd.get_program().to_string_lossy();
     log!("error", "exec failed for {name}: {e}");
-    match e.kind() {
-        NotFound => 127,
-        _ => 126,
-    }
+    return_if!(e.kind() == NotFound, 127);
+    126
 }
 
 #[cfg(target_os = "linux")]
-fn environ() -> *mut EnvPtr {
-    extern "C" {
-        static mut environ: EnvPtr;
-    }
+fn env_slot() -> *mut EnvPtr {
     &raw mut environ
 }
 
@@ -125,7 +161,7 @@ fn environ() -> *mut EnvPtr {
 fn inherited() -> Vec<CString> {
     // Snapshot before starting any worker threads. Even entries without '=' survive.
     unsafe {
-        let mut p = *environ();
+        let mut p = *env_slot();
         let mut entries = Vec::new();
         while let Some(&entry) = p.as_ref().filter(|s| !s.is_null()) {
             entries.push(CStr::from_ptr(entry).to_owned());
@@ -175,17 +211,21 @@ fn child_env(cmd: &mut Command, mut entries: Vec<CString>, vars: &[(&str, OsStri
     unsafe {
         cmd.pre_exec(move || {
             let _keep_alive = &entries;
-            *environ() = envp.as_mut_ptr().cast();
+            *env_slot() = envp.as_mut_ptr().cast();
             Ok(())
         });
     }
     len
 }
 
+fn clear_forwarding() {
+    CHILD.store(0, Relaxed);
+}
+
 struct Forwarding;
 impl Drop for Forwarding {
     fn drop(&mut self) {
-        CHILD.store(0, Relaxed);
+        clear_forwarding();
     }
 }
 
@@ -201,11 +241,11 @@ fn exit_code(status: ExitStatus) -> i32 {
 
 fn run(mut cmd: Command, vars: Vars) -> Exit {
     child_env(&mut cmd, inherited(), &vars);
-    let result = match spawn(&mut cmd) {
-        Ok((mut child, _forward)) => child.wait(),
+    // Drop the forwarding guard as soon as wait returns, before reporting the status.
+    let status = match spawn(&mut cmd) {
+        Ok((mut child, _forward)) => child.wait().map_err(|e| format!("wait: {e}"))?,
         Err(e) => return Ok(spawn_error(&cmd, e)),
     };
-    let status = result.map_err(|e| format!("wait: {e}"))?;
     match (status.signal(), status.code()) {
         (Some(sig), _) => log!("error", "Program exited by signal {sig}"),
         (_, Some(code)) if code != 0 => log!("error", "Program exited abnormally, code={code}"),
@@ -249,7 +289,7 @@ fn usage(sub: &str) -> OsString {
         "detach" | "trace" => 15,
         _ => 28,
     };
-    let common = format!(
+    let mut common = format!(
         "\n\nOptional arguments:
   {:width$}shows help message and exits\x20
   {:width$}prints version information and exits \n",
@@ -257,7 +297,7 @@ fn usage(sub: &str) -> OsString {
     );
     if sub.is_empty() {
         let mut text = OsString::from("Usage: ");
-        text.push(env::args_os().next().unwrap_or_default());
+        text.extend(env::args_os().take(1));
         let names: Vec<_> = COMMANDS.iter().map(|row| row.0).collect();
         let names = names.join(",");
         text.push(format!(
@@ -282,7 +322,7 @@ fn usage(sub: &str) -> OsString {
     let position = "\n\nPositional arguments:\n  ";
     let command = "COMMAND                     Command to run [nargs: 0 or more] ";
     let more = "\nFor more information and options, please see https://eunomia.dev/bpftime\n\n";
-    let intro = format!("Usage: {sub} {flags}");
+    let mut intro = format!("Usage: {sub} {flags}");
     match sub {
         "attach" => format!("{intro} [--enable-syscall-trace] PID\n\n{desc}\
             {position}PID                         {common}{syscall}{more}"),
@@ -295,17 +335,16 @@ fn usage(sub: &str) -> OsString {
             {position}{command}{common}{syscall}  --rocm                      Load bpftime-agent as a ROCprofiler SDK tool for ROCm kernel interception \n{more}"),
         _ => {
             use std::fmt::Write;
-            let (mut usage, mut options) = (intro, common);
             for &(key, var, value, doc) in LOAD {
                 let suffix = if value { " VAR" } else { "" };
-                write!(usage, " [{key}{suffix}]").unwrap();
-                write!(options, "  {key:28}").unwrap();
+                write!(intro, " [{key}{suffix}]").unwrap();
+                write!(common, "  {key:28}").unwrap();
                 if key != "--fuzzy-backtracer" {
-                    write!(options, "Same as {var}, ").unwrap();
+                    write!(common, "Same as {var}, ").unwrap();
                 }
-                writeln!(options, "{doc} ").unwrap();
+                writeln!(common, "{doc} ").unwrap();
             }
-            format!("{usage} COMMAND\n\n{desc}{position}{command}{options}{more}")
+            format!("{intro} COMMAND\n\n{desc}{position}{command}{common}{more}")
         }
     }.into()
 }
@@ -324,7 +363,7 @@ fn number(value: &OsStr) -> Exit {
         return Err(invalid(format!("pattern '{digits}' not found")));
     }
     i32::from_str_radix(digits, radix).map_err(|e| {
-        use std::num::IntErrorKind::*;
+        use std::num::IntErrorKind::{NegOverflow, PosOverflow};
         invalid(match e.kind() {
             PosOverflow | NegOverflow => format!("'{digits}' not representable"),
             _ => format!("pattern '{digits}' does not match to the end"),
@@ -359,6 +398,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     let mut seen = HashSet::new();
     let mut args: VecDeque<_> = input.iter().map(OsString::as_os_str).collect();
     let mut short: &[u8] = &[];
+
     while let Some(arg) = args.pop_front() {
         let text = arg.to_string_lossy();
         let sub = opts.sub;
@@ -443,7 +483,17 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
 fn launch(input: &[OsString]) -> Exit {
     let mut opts = parse(input)?;
     let sub = opts.sub;
-    log::setup(&opts.vars);
+    // Use the same override as the child without changing the process environment.
+    LEVEL.get_or_init(|| {
+        let spd = opts.vars.iter().find(|(k, _)| *k == "SPDLOG_LEVEL");
+        let value = spd.map_or_else(|| var_os("SPDLOG_LEVEL"), |(_, v)| Some(v.clone()));
+        configured(value, var_os("BPFTIME_LOG_LEVEL").unwrap_or_default())
+    });
+    let mut log = LogFile::EMPTY;
+    if log.setup(output().as_bytes()).is_some() {
+        *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
+    }
+
     if let Some(text) = opts.output {
         let _ = io::stdout().write_all(text.as_bytes());
         return Ok(0);
@@ -452,9 +502,10 @@ fn launch(input: &[OsString]) -> Exit {
     return_if!(sub == "attach" && opts.pid.is_none(), Err(missing.into()));
     let home = || var_os("HOME").map(default_install);
     let install = opts.install.or_else(home).ok_or("-i: required.\n")?;
-    let lib = |name| library(&install, name);
-    let pair = |name| lib("agent").and_then(|arg| lib(name).map(|path| (path, arg)));
+    let lib = libraries(install);
+
     let mut target = opts.pid.unwrap_or(-1);
+    let pair = |name| lib("agent").and_then(|arg| lib(name).map(|path| (path, arg)));
     let (path, arg) = match sub {
         "" if !input.is_empty() => return Ok(0),
         "" => Default::default(),
@@ -477,47 +528,43 @@ fn launch(input: &[OsString]) -> Exit {
     if sub == "attach" {
         return attach(target, &path, arg.as_os_str()).map(|_| 0);
     }
+
     let Some(exe) = opts.args.pop_front() else {
         let _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);
     };
     let mut cmd = child_command(exe).map_err(|e| format!("SIGPIPE: {e}"))?;
     cmd.args(opts.args);
-    let mut vars = opts.vars;
-    match sub {
-        #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
-        "load" => {
-            if let Some(images) = static_loader::images(&cmd, &path) {
-                return Ok(static_loader::run(cmd, images, vars));
-            }
+    return_if!(sub == "trace", trace::run(target, &arg, path, cmd));
+    #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
+    if sub == "load" {
+        if let Some(images) = static_loader::images(&cmd, &path) {
+            return Ok(static_loader::run(cmd, images, opts.vars));
         }
-        "trace" => return trace::run(target, &arg, path, cmd),
-        _ if opts.rocm => {
-            let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
-            if path.as_os_str().as_bytes().contains(&b':') {
-                return Err("ROCm agent path cannot contain ':'".into());
-            }
-            let mut list = var_os("ROCP_TOOL_LIBRARIES").unwrap_or_default();
-            if !list.is_empty() && !list.as_bytes().ends_with(b":") {
-                list.push(":")
-            }
-            if !env::split_paths(&list).any(|p| p == path) {
-                list.push(path);
-                list.push(":")
-            }
-            vars.push(("ROCP_TOOL_LIBRARIES", list));
-            vars.push(("BPFTIME_ROCM_ATTACH", "1".into()));
+    }
+    if opts.rocm {
+        let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
+        if path.as_os_str().as_bytes().contains(&b':') {
+            return Err("ROCm agent path cannot contain ':'".into());
         }
+        let mut list = var_os("ROCP_TOOL_LIBRARIES").unwrap_or_default();
+        if !list.is_empty() && !list.as_bytes().ends_with(b":") {
+            list.push(":")
+        }
+        if !env::split_paths(&list).any(|p| p == path) {
+            list.push(path);
+            list.push(":")
+        }
+        opts.vars.push(("ROCP_TOOL_LIBRARIES", list));
+        opts.vars.push(("BPFTIME_ROCM_ATTACH", "1".into()));
+    } else {
         #[cfg(target_os = "linux")]
-        "start" if var_os("BPFTIME_ENABLE_AGENT_IPC").is_none() => {
-            vars.push(("BPFTIME_ENABLE_AGENT_IPC", "1".into()));
+        if sub == "start" && var_os("BPFTIME_ENABLE_AGENT_IPC").is_none() {
+            opts.vars.push(("BPFTIME_ENABLE_AGENT_IPC", "1".into()));
         }
-        _ => (),
+        opts.vars.extend(preload(path, arg));
     }
-    if !opts.rocm {
-        vars.extend(preload(path, arg));
-    }
-    run(cmd, vars)
+    run(cmd, opts.vars)
 }
 
 fn main() {

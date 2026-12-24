@@ -4,8 +4,12 @@ use super::*;
 use bpftime_runtime::some_or_return;
 use std::ptr::null_mut;
 
-pub type Handle = *mut c_void;
-pub type Text = *const c_char;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "static_loader.rs"]
+pub mod static_loader;
+
+type Handle = *mut c_void;
+type Text = *const c_char;
 #[repr(C)]
 struct Error {
     domain: u32,
@@ -18,7 +22,7 @@ extern "C" {
     fn frida_deinit();
     fn frida_injector_new() -> Injector;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub fn frida_injector_new_inprocess() -> Injector;
+    fn frida_injector_new_inprocess() -> Injector;
     fn frida_injector_close_sync(injector: Handle, cancel: Handle, error: *mut *mut Error);
     fn frida_unref(obj: Handle);
     #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
@@ -46,23 +50,15 @@ extern "C" {
     ) -> u32;
 }
 
-pub fn with_frida<T>(run: impl FnOnce() -> T) -> T {
-    unsafe {
-        frida_init();
-        let result = run();
-        frida_deinit();
-        result
-    }
+fn with_frida<T>(run: impl FnOnce() -> T) -> T {
+    unsafe { frida_init() };
+    let result = run();
+    unsafe { frida_deinit() };
+    result
 }
 
 #[repr(transparent)]
-pub struct Injector(Handle);
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl Injector {
-    pub fn handle(&self) -> Handle {
-        self.0
-    }
-}
+struct Injector(Handle);
 impl Drop for Injector {
     fn drop(&mut self) {
         unsafe {
@@ -72,7 +68,7 @@ impl Drop for Injector {
     }
 }
 
-pub fn call(
+fn call(
     injector: &Injector,
     pid: i32,
     entry: &CStr,
@@ -112,9 +108,9 @@ fn wait_thread(pid: i32) -> i32 {
         "aarch64" => &[73, 72, 101, 115, 22, 242, 260, 133, 441],
         _ => return pid,
     };
-    proc_ids(format!("/proc/{pid}/task"))
-        .find_map(|(tid, path)| {
-            let line = fs::read_to_string(path.join("syscall")).ok()?;
+    proc_ids(format!("/proc/{pid}/task"), "syscall")
+        .find_map(|(tid, line)| {
+            let line = std::str::from_utf8(&line).ok()?;
             let call = line.split_whitespace().next()?.parse().ok()?;
             wait.contains(&call).then_some(tid)
         })

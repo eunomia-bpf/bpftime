@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: MIT
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
-use crate::{json::Json, Result};
-use bpftime_runtime::*;
-use std::sync::atomic::Ordering::Acquire;
+use crate::{publish, write_and_close, Result};
+use bpftime_host::json::Json::{self, Array, Bool, Null, Number, Object, Text};
+use bpftime_runtime::{bpftime_capacity, bpftime_possible_cpus, has_handler, live_fds, MapAttr};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsStr},
-    fs::{self, OpenOptions},
-    io,
+    fs,
+    io::{
+        self,
+        ErrorKind::{AlreadyExists, NotFound},
+    },
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
-use Json::*;
+use Definition::{Event, Link, Map, Program};
 
 const MAP: &str = "bpf_map_handler";
 const PROGRAM: &str = "bpf_prog_handler";
@@ -25,7 +28,6 @@ pub enum Definition {
     Event(i32, i32, Option<CString>, u64, usize, bool),
     Link(i32, i32),
 }
-use Definition::*;
 pub type Plan = BTreeMap<i32, Definition>;
 
 fn validate(a: MapAttr) -> Result<MapAttr> {
@@ -49,6 +51,7 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
         30 => k == 0,
         _ => false,
     };
+    // An empty array of maps can return key zero forever during iteration.
     let valid = valid && n != 0 && (a.ty == 27 || v != 0);
     ensure!(valid, "unsupported map type or invalid dimensions");
     Ok(a)
@@ -98,10 +101,9 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
         PROGRAM => {
             let ty = a.num("type")?;
             let hex = a.text("insns")?;
-            let valid = ty >= 0
-                && hex.len() % 16 == 0
-                && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                && hex.len() / 16 == a.num::<usize>("cnt")?;
+            let length = a.num::<usize>("cnt")?.checked_mul(16);
+            let valid =
+                ty >= 0 && length == Some(hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit());
             ensure!(valid, "invalid program type or bytecode length");
             let mut code = Vec::with_capacity(hex.len() / 2);
             for i in (0..hex.len()).step_by(16) {
@@ -163,6 +165,7 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
         _ => return Err("expected an fd-keyed object".into()),
     };
     let free = |fd| (3..capacity).contains(&fd) && !has_handler(fd, 0);
+
     let mut plan = Plan::new();
     let mut links = BTreeSet::new();
     let mut legacy = BTreeMap::new();
@@ -176,6 +179,7 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
         }
         plan.insert(fd, def);
     }
+
     // Reserve explicit ids before synthesizing legacy links in fd order.
     let mut slots = 3..capacity;
     for (p, targets) in legacy {
@@ -188,33 +192,8 @@ fn import(input: &str, single: Option<i32>) -> Result<()> {
             }
         }
     }
-    let matches = |fd: i32, kind| match plan.get(&fd) {
-        Some(def) => matches!((def, kind), (Program(..), 3) | (Event(..), 4)),
-        None => (3..capacity).contains(&fd) && has_handler(fd, kind),
-    };
-    for (p, t) in links {
-        let valid = matches(p, 3) && matches(t, 4);
-        ensure!(valid, "link must reference a program and a perf event");
-    }
-    // Publish links last. Stable fd order lets rollback replay the same prefix.
-    let rows = plan.iter();
-    let links = |(_, d): &(_, &Definition)| matches!(d, Link(..));
-    let ordered = rows.clone().filter(|r| !links(r)).chain(rows.filter(links));
-    let publish = || {
-        for (i, (&fd, def)) in ordered.clone().enumerate() {
-            if let Err(e) = crate::publish(fd, Some(def)) {
-                for (&id, _) in ordered.take(i) {
-                    crate::publish(id, None)?;
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
-    };
-    #[cfg(feature = "verifier")]
-    return crate::with_maps(&plan, publish);
-    #[cfg(not(feature = "verifier"))]
-    publish()
+
+    publish(&plan)
 }
 
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
@@ -239,7 +218,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
         }
         4 => {
             info(format_args!("{EVENT} found at {fd}"));
-            record.insert("enabled".into(), Bool(h.enabled.load(Acquire)));
+            record.insert("enabled".into(), Bool(h.enabled.into_inner()));
             let perf = perf_type(ty);
             let mut a = match ty {
                 1 => object!["cpu"=>id, "config"=>h.value as i64, "sample_type"=>h.aux as i32],
@@ -279,27 +258,26 @@ pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
     for fd in live_fds() {
         records.insert(fd.to_string(), encode(fd, &info)?);
     }
-    return_if!(records.is_empty(), write_snapshot(path, "null"));
+    if records.is_empty() {
+        return Ok(write_snapshot(path, "null")?);
+    }
     let mut out = String::new();
     Object(records).write(&mut out, 0);
-    write_snapshot(path, &out)
+    Ok(write_snapshot(path, &out)?)
 }
 
-fn write_snapshot(path: &Path, out: &str) -> Result<()> {
-    let mut opts = OpenOptions::new();
+fn write_snapshot(path: &Path, out: &str) -> io::Result<()> {
+    let mut opts = fs::File::options();
     opts.write(true);
-    let write = |file| crate::write_and_close(file, out.as_bytes());
+    let write = |file| write_and_close(file, out.as_bytes());
     let target = match path.is_symlink().then(|| path.canonicalize()) {
         None => path.to_owned(),
-        Some(Ok(p)) => p,
-        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(write(opts.create(true).open(path)?)?)
-        }
-        Some(Err(e)) => return Err(e.into()),
+        Some(Err(e)) if e.kind() == NotFound => return write(opts.create(true).open(path)?),
+        Some(p) => p?,
     };
     let meta = target.metadata().ok();
     if meta.as_ref().is_some_and(|m| !m.is_file()) {
-        return Ok(write(opts.open(target)?)?);
+        return write(opts.open(target)?);
     }
     // Replace regular files atomically without replacing the symlink itself.
     opts.create_new(true)
@@ -307,9 +285,8 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
     for i in 0..64 {
         let temp = target.with_file_name(format!(".bpftime-export-{}-{i}", std::process::id()));
         let file = match opts.open(&temp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == AlreadyExists => continue,
+            result => result?,
         };
         let replace = || {
             if let Some(m) = meta {
@@ -318,15 +295,39 @@ fn write_snapshot(path: &Path, out: &str) -> Result<()> {
             write(file)?;
             fs::rename(&temp, target)
         };
-        return Ok(replace().inspect_err(|_| {
+        return replace().inspect_err(|_| {
             let _ = fs::remove_file(temp);
-        })?);
+        });
     }
-    Err("no free export filename".into())
+    Err(io::Error::other("no free export filename"))
 }
 
 pub fn read(path: &Path) -> Result<()> {
     import(&fs::read_to_string(path)?, None)
+}
+
+#[test]
+fn map_import_guards() -> Result<()> {
+    let accepts = |ty, key, value, entries| -> Result<bool> {
+        let map = Json::parse(&format!(
+            r#"{{"type":"bpf_map_handler","name":"m","attr":{{
+                "map_type":{ty},"key_size":{key},"value_size":{value},"max_entries":{entries}
+            }}}}"#
+        ))?;
+        Ok(decode(&map, 3, &mut BTreeMap::new()).is_ok())
+    };
+    // HASH and ARRAY require both dimensions. RINGBUF requires neither.
+    for ty in [1, 2] {
+        assert!(accepts(ty, 4, 4, 1)?);
+        assert!(!accepts(ty, 0, 4, 1)?);
+        assert!(!accepts(ty, 4, 0, 1)?);
+    }
+    assert!(accepts(27, 0, 0, 4096)?);
+    assert!(!accepts(12, 4, 4, 0)?);
+    assert!(accepts(12, 4, 4, 1)?);
+    assert_eq!(accepts(3, 4, 4, 1)?, cfg!(feature = "libbpf"));
+    assert_eq!(accepts(7, 4, 8, 1)?, cfg!(feature = "libbpf"));
+    Ok(())
 }
 
 #[test]

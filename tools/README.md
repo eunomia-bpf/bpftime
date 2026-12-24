@@ -213,12 +213,9 @@ session is live.
 
 ## Development and Testing Tools
 
-### Docker Support
-Multiple Dockerfiles for different environments:
-
-- `Dockerfile.ubuntu`: Ubuntu 22.04 based development environment
-- `Dockerfile.fedora`: Fedora based environment  
-- `Dockerfile.arm`: ARM64 cross-compilation environment
+The [CI image definitions](../.github/ci-images/) list the packages used by
+the Ubuntu and Fedora jobs. For ARM64 builds, see the
+[ARM64 runtime workflow](../.github/workflows/test-runtime-arm64.yml).
 
 ## Integration Examples
 

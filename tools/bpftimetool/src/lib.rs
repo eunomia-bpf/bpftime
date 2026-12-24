@@ -14,7 +14,7 @@ use bpftime_nv_attach_impl as _;
 use bpftime_trap as _;
 #[cfg(feature = "cli")]
 pub mod cli;
-use bpftime_host::{json, Result};
+use bpftime_host::Result;
 mod shm_json;
 
 pub use bpftime_runtime::bpftime_unpublish;
@@ -35,7 +35,7 @@ extern "C" {
 // Copy the descriptor and any bytecode while the registry is quiescent.
 #[allow(unsafe_code)]
 fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Handler, Vec<u64>)> {
-    let h = handler_fields(fd, kind, |h| h.snapshot()).ok_or_else(missing)?;
+    let h = handler_fields(fd, kind, Handler::snapshot).ok_or_else(missing)?;
     return_if!(h.kind != 3, Ok((h, Vec::new())));
     let code = h.data();
     let valid = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len);
@@ -48,40 +48,63 @@ fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Han
 
 #[allow(unsafe_code)]
 fn name(fd: i32) -> Result<String> {
-    let label = unsafe {
-        let p = bpftime_handler_name(fd);
-        ensure!(!p.is_null(), "null input");
-        CStr::from_ptr(p)
-    };
-    Ok(label.to_str()?.to_owned())
+    let p = bpftime_handler_name(fd);
+    ensure!(!p.is_null(), "null input");
+    Ok(unsafe { CStr::from_ptr(p) }.to_str()?.to_owned())
 }
 
-// None undoes an earlier publication in the same import.
 #[allow(unsafe_code)]
-fn publish(fd: i32, def: Option<&shm_json::Definition>) -> Result<()> {
-    let rc = unsafe {
-        let Some(d) = def else {
-            bpftime_unpublish(fd);
-            return Ok(());
-        };
-        match d {
-            Map(n, a) => bpftime_maps_create(fd, n.as_ptr(), *a),
-            Program(n, t, b) => bpftime_progs_create(fd, b.as_ptr(), b.len() / 8, n.as_ptr(), *t),
-            Link(p, t) => bpftime_link_create(fd, [*p, *t, 0].as_mut_ptr().cast()),
+fn publish(plan: &shm_json::Plan) -> Result<()> {
+    #[cfg(feature = "verifier")]
+    let maps = {
+        let mut rows = Vec::new();
+        for (&fd, def) in plan {
+            if let Map(_, a) = def {
+                rows.push([fd as u32, a.ty as u32, a.key_size, a.value_size, a.max_ents]);
+            }
+        }
+        (!rows.is_empty())
+            .then(|| bpftime_verifier::snapshot_maps(&rows))
+            .transpose()
+            .map_err(|_| io::Error::from_raw_os_error(12))?
+    };
+
+    // Publish links last. Stable fd order lets rollback replay the same prefix.
+    let rows = plan.iter();
+    let link = |(_, d): &(_, &shm_json::Definition)| matches!(d, Link(..));
+    let ordered = rows.clone().filter(|r| !link(r)).chain(rows.filter(link));
+    for (i, (&fd, def)) in ordered.clone().enumerate() {
+        let rc = match def {
+            Map(n, a) => unsafe { bpftime_maps_create(fd, n.as_ptr(), *a) },
+            Program(n, t, b) => unsafe {
+                bpftime_progs_create(fd, b.as_ptr(), b.len() / 8, n.as_ptr(), *t)
+            },
+            // Both endpoints are live now. The runtime checks their kinds.
+            Link(p, t) if *p >= 3 && *t >= 3 => attach_link(fd, *t, *p, None, 0),
+            Link(..) => -22,
             Event(ty, id, name, value, aux, enabled) => {
                 // decode already sign-extends sample_type and tracepoint_id.
                 let name = name.as_ref().map_or(null(), |s| s.as_ptr());
-                let r = probe_event(fd, *id, name, *value, *ty, *aux);
-                if r == fd {
+                let rc = unsafe { probe_event(fd, *id, name, *value, *ty, *aux) };
+                if rc == fd {
                     set_event_enabled(fd, *enabled);
                 }
-                r
+                rc
             }
+        };
+        if rc != fd {
+            // Undo only earlier publications from this import.
+            for (&id, _) in ordered.take(i) {
+                bpftime_unpublish(id);
+            }
+            return Err(io::Error::from_raw_os_error(-rc).into());
         }
-    };
-    (rc == fd)
-        .then_some(())
-        .ok_or_else(|| io::Error::from_raw_os_error(-rc).into())
+    }
+    #[cfg(feature = "verifier")]
+    if let Some(maps) = maps {
+        bpftime_verifier::set_maps(maps);
+    }
+    Ok(())
 }
 
 // File's destructor ignores delayed write errors. Check close before renaming.
@@ -125,7 +148,7 @@ json_entry! { bpftime_import_shm_handler_from_json(fd) |json|
 #[allow(unsafe_code)]
 mod executable {
     use super::*;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::Ordering::Acquire;
     pub fn shm_path() -> std::ffi::OsString {
         let name = unsafe { CStr::from_ptr((*agent_config()).global_shm_name.as_ptr()) };
         std::ffi::OsString::from_iter([OsStr::new("/dev/shm/"), OsStr::from_bytes(name.to_bytes())])
@@ -143,13 +166,13 @@ mod executable {
 
     pub fn open(create: bool) -> Result<()> {
         unsafe { bpftime_initialize_global_shm(if create { 3 } else { 1 }) };
-        if !bpftime_global_shm_is_initialized() {
-            let path = shm_path();
-            let path = path.to_string_lossy();
-            return Err(format!("Failed to access {path}. Check permissions and ensure the server is running.\nIf the segment is corrupt, stop all users before running rm -f {path} and restarting the server.").into());
-        }
-        Ok(())
+        return_if!(bpftime_global_shm_is_initialized(), Ok(()));
+        let path = shm_path();
+        let path = path.to_string_lossy();
+        Err(format!("Failed to access {path}. Check permissions and ensure the server is running.\n\
+            If the segment is corrupt, stop all users before running rm -f {path} and restarting the server.").into())
     }
+
     pub fn remove(fd: Option<i32>) -> Result<()> {
         unsafe {
             let Some(fd) = fd else {
@@ -157,12 +180,10 @@ mod executable {
                 return Ok(());
             };
             open(false)?;
-            for slot in pid_slots(true).unwrap_or_default() {
-                let pid = slot.load(Ordering::Acquire);
-                if pid > 0 && (kill(pid, 0) == 0 || *errno() == 1) {
-                    return Err("Error: a bpftime loader is still running; program ids are its file descriptors, so stop it first".into());
-                }
-            }
+            let slots = pid_slots(true).unwrap_or_default();
+            let active = |pid| pid > 0 && (kill(pid, 0) == 0 || *errno() == 1);
+            let busy = slots.iter().map(|s| s.load(Acquire)).any(active);
+            ensure!(!busy, "Error: a bpftime loader is still running; program ids are its file descriptors, so stop it first");
             ensure!(
                 is_program(fd),
                 "Error: {fd} is not a program id; list ids with bpftimetool export"
@@ -175,7 +196,12 @@ mod executable {
     pub fn run(fd: i32, mode: &str, data: &mut [u8], repeat: i32) -> Result<(u128, u64)> {
         ensure!(fd < bpftime_capacity() as i32, "Invalid id {fd} not exist");
         let (h, mut words) = snapshot(fd, 3, || format!("Invalid id {fd} not a bpf program"))?;
-        let (rc, status, nanos, value) = unsafe {
+        let loaded;
+        let ready;
+        let ok;
+        let nanos;
+        let mut value = 0;
+        unsafe {
             let mut p: ProgState = std::mem::zeroed();
             p.owner = (&raw const p).cast();
             p.name = h.name.as_ptr();
@@ -184,34 +210,27 @@ mod executable {
             p.cuda = cfg!(feature = "cuda");
             p.rocm = cfg!(feature = "rocm");
             let vm = bpftime_init_standalone(&mut p);
-            let rc = match mode {
-                "AOT" => {
-                    let aot = bpftime_aot(fd, null(), 0);
-                    if aot.is_null() {
-                        rs_prog_unload(&mut p, true);
-                        return Err("AOT instructions not found".into());
-                    }
-                    bpftime_rs_prog_aot(&mut p, aot, h.aot_len as usize)
-                }
-                "JIT" => rs_load(&mut p, false, vm),
-                _ => rs_load(&mut p, false, null()),
+            // Borrow AOT bytes only after VM setup. All modes share one unload.
+            loaded = if mode == "AOT" {
+                let aot = bpftime_aot(fd, null(), 0);
+                (!aot.is_null()).then(|| bpftime_rs_prog_aot(&mut p, aot, h.aot_len as usize))
+            } else {
+                let backend = if mode == "JIT" { vm } else { null() };
+                Some(rs_load(&mut p, false, backend))
             };
-            let mut value = 0;
+
             let buf = data.as_mut_ptr().cast();
             let start = std::time::Instant::now();
-            let mut status = rc;
-            for _ in 0..repeat {
-                if status < 0 {
-                    break;
-                }
-                status = rs_exec(&p, buf, data.len(), &mut value, false, null());
-            }
-            let nanos = start.elapsed().as_nanos() / repeat as u128;
+            ready = matches!(loaded, Some(0..));
+            ok = ready
+                && (0..repeat)
+                    .all(|_| rs_exec(&p, buf, data.len(), &mut value, false, null()) >= 0);
+            nanos = start.elapsed().as_nanos() / repeat as u128;
             rs_prog_unload(&mut p, true);
-            (rc, status, nanos, value)
-        };
-        ensure!(rc >= 0, "Failed to load eBPF program in {mode} mode");
-        ensure!(status >= 0, "Failed to execute eBPF program");
+        }
+        ensure!(loaded.is_some(), "AOT instructions not found");
+        ensure!(ready, "Failed to load eBPF program in {mode} mode");
+        ensure!(ok, "Failed to execute eBPF program");
         Ok((nanos, value))
     }
 
@@ -220,23 +239,6 @@ mod executable {
         let name = std::ffi::CString::new(name.as_bytes())?;
         Ok(unsafe { bpftime_nv_attach_impl::bpftime_cuda_run(name.as_ptr(), dims) })
     }
-}
-
-#[cfg(feature = "verifier")]
-#[allow(unsafe_code)]
-fn with_maps(plan: &shm_json::Plan, publish: impl FnOnce() -> Result<()>) -> Result<()> {
-    let mut rows = Vec::new();
-    for (&fd, d) in plan {
-        if let Map(_, a) = d {
-            rows.push([fd as u32, a.ty as u32, a.key_size, a.value_size, a.max_ents]);
-        }
-    }
-    return_if!(rows.is_empty(), publish());
-    let maps =
-        bpftime_verifier::snapshot_maps(&rows).map_err(|_| io::Error::from_raw_os_error(12))?;
-    publish()?;
-    bpftime_verifier::set_maps(maps);
-    Ok(())
 }
 
 #[cfg(feature = "verifier")]

@@ -96,3 +96,43 @@ fn inherited_launch_state() {
         assert!(text.lines().any(|line| line == blocked));
     }
 }
+
+#[test]
+fn log_rotation_locks_the_new_generation() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = env::temp_dir().join(format!("bpftime-cli-log-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
+    let mode = dir.metadata().unwrap().mode() & 0o777;
+    let path = dir.join("nested/child/log");
+    let mut out = LogFile::EMPTY;
+    let target = path.as_os_str().as_bytes();
+    out.setup(target).unwrap();
+    for parent in path.ancestors().skip(1).take(2) {
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, mode);
+    }
+    fs::File::create(&path).unwrap().set_len(5 << 20).unwrap();
+
+    out.write_file(b"rotated\n").unwrap();
+    assert_eq!(path.with_extension("1").metadata().unwrap().len(), 5 << 20);
+    assert_eq!(fs::read(&path).unwrap(), b"rotated\n");
+    let mut other = LogFile::EMPTY;
+    assert!(other.setup(target).is_none());
+    drop(out);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn default_log_output() {
+    let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
+    // A concurrent fork can keep the lock alive until exec.
+    let mut file = LogFile::EMPTY;
+    file.setup(path.as_os_str().as_bytes()).unwrap();
+    for value in [None, Some(OsString::new())] {
+        assert_eq!(configured(value.clone(), "console"), "console");
+        assert_eq!(configured(value, path.to_str().unwrap()), path);
+        file.write_file(b"fallback\n").unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(configured(Some(path.clone().into()), "console"), path);
+}

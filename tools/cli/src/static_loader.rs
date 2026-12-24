@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Linux x86-64 startup for the launcher's own static child.
-use super::*;
+use super::{call, frida_injector_new_inprocess, with_frida, Handle, Injector, Text};
+use crate::{child_env, clear_forwarding, exit_code, inherited, spawn, spawn_error, Vars};
 use bpftime_attach_common::{elf, maps};
-use bpftime_runtime::some_or_return;
-use frida::*;
-use std::{io::Read, ptr::null_mut, sync::mpsc};
+use bpftime_runtime::{return_if, some_or_return};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr,
+    Ordering::{Acquire, Release},
+};
+use std::{
+    env::{self, var_os},
+    ffi::{c_void, CStr, CString, OsStr},
+    fs,
+    io::{self, Read},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    ptr::null_mut,
+    sync::mpsc,
+};
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Regs = [usize; 27];
@@ -18,8 +36,10 @@ const EFLAGS: usize = 18;
 const RSP: usize = 19;
 const FS_BASE: usize = 21;
 
+// Linux iovec consists of a pointer and a size, both one word on x86-64.
 #[repr(C)]
-struct Iovec(usize, usize);
+struct Iovec(*mut Regs, usize);
+
 // Non-Copy ownership of one boxed job across the GLib callback boundary.
 #[repr(transparent)]
 struct Task(Handle);
@@ -31,8 +51,6 @@ unsafe extern "C" {
     safe fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
     fn access(path: Text, mode: i32) -> i32;
     fn getenv(name: Text) -> Text;
-    #[link_name = "process_vm_writev"]
-    fn vm_write(pid: i32, src: &Iovec, n: usize, dst: &Iovec, m: usize, flags: usize) -> isize;
     fn frida_get_main_context() -> Handle;
     fn _frida_g_main_context_iteration(ctx: Handle, block: i32) -> i32;
     fn _frida_g_main_context_invoke(ctx: Handle, cb: extern "C" fn(Task) -> i32, data: Task);
@@ -49,6 +67,7 @@ unsafe extern "C" {
 fn check(ok: bool, msg: &'static str) -> Result<()> {
     ok.then_some(()).ok_or(msg)
 }
+
 // Keep pointer-bearing requests paired with the buffer the kernel expects.
 enum Request<'a> {
     Get(&'a mut Regs),
@@ -60,13 +79,11 @@ enum Request<'a> {
     Continue,
     Detach(usize),
 }
-use Request::*;
+use Request::{Continue, Detach, Get, Peek, Poke, Set, Signal, Xstate};
 fn pt(pid: i32, request: Request) -> Option<usize> {
     // Each arm supplies the storage for its own request. Only PEEKDATA
     // may return -1 without an error.
-    let call = |op, addr: usize, data: usize| unsafe {
-        __real_ptrace(op, pid, addr as Handle, data as Handle)
-    };
+    let call = |op, addr: usize, data: usize| unsafe { __real_ptrace(op, pid, addr, data) };
     let rc = match request {
         Get(r) => call(12, 0, r.as_mut_ptr() as usize),
         Set(r) => call(SETREGS, 0, r.as_ptr() as usize),
@@ -81,24 +98,30 @@ fn pt(pid: i32, request: Request) -> Option<usize> {
             return (v != -1 || *errno == 0).then_some(v as usize);
         },
         Xstate(buf, restore) => {
-            let mut area = Iovec(buf.as_mut_ptr() as usize, buf.len());
+            let mut area = io::IoSliceMut::new(buf);
             let op = if restore { SETREGSET } else { 0x4204 };
-            return (call(op, 514, &raw mut area as usize) == 0).then_some(area.1);
+            return (call(op, 514, &raw mut area as usize) == 0).then_some(area.len());
         }
     };
     (rc == 0).then_some(0)
 }
+
 fn regs(pid: i32) -> Option<Regs> {
     let mut r = [0; 27];
     pt(pid, Get(&mut r)).map(|_| r)
 }
+
 fn wait(pid: i32) -> Result<ExitStatus> {
     let mut status = 0;
     while waitpid(pid, &mut status, 0) != pid {
-        let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
-        check(interrupted, "cannot wait for child")?;
+        let kind = io::Error::last_os_error().kind();
+        check(kind == io::ErrorKind::Interrupted, "cannot wait for child")?;
     }
-    Ok(ExitStatus::from_raw(status))
+    let status = ExitStatus::from_raw(status);
+    if status.stopped_signal().is_none() {
+        clear_forwarding();
+    }
+    Ok(status)
 }
 
 struct Image {
@@ -107,7 +130,7 @@ struct Image {
     base: usize,
     value: usize,
     // PT_LOAD memory range and end of file-backed data.
-    loads: Vec<(std::ops::Range<usize>, usize)>,
+    loads: Vec<elf::Program>,
 }
 
 fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
@@ -122,20 +145,16 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     let mut headers = vec![[0; size_of::<elf::Phdr>()]; count];
     f.read_exact_at(headers.as_flattened_mut(), offset).ok()?;
     let mut loads = Vec::new();
-    let mut base = None;
     for ph in headers.iter().map(elf::program) {
         (ph.offset.checked_add(ph.filesz)? <= file.len() as usize).then_some(())?;
         return_if!(ph.kind == 3 && name.is_none(), None); // PT_INTERP uses ordinary preload.
         if ph.kind == 1 {
             (ph.filesz <= ph.memsz).then_some(())?;
-            let start = ph.vaddr;
-            let end = start.checked_add(ph.memsz)?;
-            loads.push((start..end, start + ph.filesz));
-            if ph.offset == 0 {
-                base = Some(start & !(getpagesize() as usize - 1));
-            }
+            ph.vaddr.checked_add(ph.memsz)?;
+            loads.push(ph);
         }
     }
+    let first = loads.iter().rfind(|ph| ph.offset == 0)?;
     let value = if let Some(name) = name {
         let mut data = Vec::new();
         f.read_to_end(&mut data).ok()?;
@@ -146,51 +165,50 @@ fn load(path: &Path, name: Option<&CStr>) -> Option<Image> {
     Some(Image {
         file,
         path: path.canonicalize().unwrap_or_default(),
-        base: base?,
+        base: first.vaddr & !(getpagesize() as usize - 1),
         value,
         loads,
     })
 }
 
-type Region<'a> = (maps::Vma, &'a [u8]);
-fn read_maps(pid: i32, data: &mut Vec<u8>) -> Result<Vec<Region<'_>>> {
-    let err = "cannot read child mappings";
-    data.clear();
-    let mut file = fs::File::open(format!("/proc/{pid}/maps")).map_err(|_| err)?;
-    file.read_to_end(data).map_err(|_| err)?;
-    data.strip_suffix(b"\n")
-        .ok_or(err)?
-        .split(|&b| b == b'\n')
-        .map(|line| maps::parse(line).ok_or(err))
-        .collect()
+fn read_maps(pid: i32) -> Result<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/maps")).map_err(|_| "cannot read child mappings")
 }
 
 // Overlay mounts can disagree on device number. Require the canonical path then.
-fn resolve(maps: &[Region], img: &Image, size: usize, perm: usize) -> Result<Option<usize>> {
-    let same = |(vma, path): &Region| {
-        let [ino, major, minor] = vma.id;
+fn resolve(data: &[u8], img: &Image, size: usize, perm: i32) -> Result<Option<usize>> {
+    let same = |v: &maps::Vma, path: &[u8]| {
+        let [ino, major, minor] = v.id;
         ino == img.file.ino()
             && (gnu_dev_makedev(major as u32, minor as u32) == img.file.dev()
-                || !path.is_empty() && *path == img.path.as_os_str().as_bytes())
+                || !path.is_empty() && path == img.path.as_os_str().as_bytes())
     };
-    let first = |r: &&Region| r.0.offset == 0 && same(r) && r.0.lo as usize >= img.base;
-    let base = some_or_return!(maps.iter().find(first), Ok(None));
+    let err = "cannot read child mappings";
+    let lines = data.strip_suffix(b"\n").ok_or(err)?.split(|&b| b == b'\n');
+    // Validate the entire snapshot even after locating the first matching mapping.
+    let mut bias = None;
+    for line in lines {
+        let (v, path) = maps::parse(line).ok_or(err)?;
+        if bias.is_none() && v.offset == 0 && same(&v, path) {
+            bias = (v.lo as usize).checked_sub(img.base);
+        }
+    }
+    let bias = some_or_return!(bias, Ok(None));
     let err = "injection address is outside its mapped extent";
-    let bias = base.0.lo as usize - img.base;
     let v = img.value;
     let addr = bias.checked_add(v).ok_or(err)?;
     let page = getpagesize() as usize;
-    let valid = img.loads.iter().any(|(range, file_end)| {
-        range.contains(&v)
-            && size <= range.end - v
-            && maps.iter().any(|r @ (m, _)| {
-                m.has(addr, size)
-                    && m.perms[perm] != b'-'
-                    && (same(r)
-                        || m.id[0] == 0
-                            && v >= *file_end
-                            && m.lo as usize / page >= (bias + file_end).div_ceil(page))
-            })
+    let (m, path) = maps::find(data, addr).ok_or(err)?;
+    check(
+        m.has(addr, size) && bpftime_attach_common::maps::prot(m.perms) & perm != 0,
+        err,
+    )?;
+    let file = same(&m, path);
+    let valid = img.loads.iter().any(|ph| {
+        let end = ph.vaddr + ph.filesz;
+        let fits = v >= ph.vaddr && size <= (ph.vaddr + ph.memsz).saturating_sub(v);
+        fits && (file
+            || v >= end && m.id[0] == 0 && m.lo as usize / page >= (bias + end).div_ceil(page))
     });
     valid.then_some(Some(addr)).ok_or(err)
 }
@@ -213,16 +231,17 @@ unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: Handle, data: Handl
         // SETREGSET carries NT_PRSTATUS in an iovec, SETREGS takes it directly.
         let regs_to_set = unsafe {
             let area = data.cast::<Iovec>();
-            let regset = req == SETREGSET && addr as usize == 1 && (*area).1 >= size_of::<Regs>();
             match req {
                 SETREGS => data.cast::<Regs>().as_mut(),
-                _ if regset => ((*area).0 as Handle).cast::<Regs>().as_mut(),
+                SETREGSET if addr as usize == 1 && (*area).1 >= size_of::<Regs>() => {
+                    (*area).0.as_mut()
+                }
                 _ => None,
             }
         };
         if let Some(r) = regs_to_set.filter(|r| r[FS_BASE] == 0) {
             if let Some(now) = regs(pid).filter(|v| v[FS_BASE] != 0) {
-                if let Err(e) = set_env(job, 0, &mut Vec::new()) {
+                if let Err(e) = set_env(job, 0) {
                     eprintln!("bpftime: bootstrap: {e}");
                     job.failed.store(true, Release);
                     unsafe { *__errno_location() = 5 }; // EIO
@@ -235,15 +254,12 @@ unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: Handle, data: Handl
     unsafe { __real_ptrace(req, pid, addr, data) }
 }
 
-fn set_env<'a>(job: &Bootstrap, value: usize, data: &'a mut Vec<u8>) -> Result<Vec<Region<'a>>> {
-    let maps = read_maps(job.pid, data)?;
-    if let Some(addr) = resolve(&maps, &job.images.libc, 8, 1)? {
-        let src = Iovec(&raw const value as usize, 8);
-        if unsafe { vm_write(job.pid, &src, 1, &Iovec(addr, 8), 1, 0) } != 8 {
-            return Err("cannot set injected libc environment");
-        }
-    } else if value != 0 {
-        return Err("injected libc is absent");
+fn set_env(job: &Bootstrap, value: usize) -> Result<Vec<u8>> {
+    let maps = read_maps(job.pid)?;
+    if let Some(addr) = resolve(&maps, &job.images.libc, 8, 2)? {
+        pt(job.pid, Poke(addr, value)).ok_or("cannot set injected libc environment")?;
+    } else {
+        check(value == 0, "injected libc is absent")?;
     }
     Ok(maps)
 }
@@ -253,13 +269,12 @@ fn start(job: &Bootstrap) -> Result<()> {
         flag.store(true, Release);
     }
     // The injector and flag live until the synchronous bootstrap completes.
-    let injector = &job.injector;
+    let obj = job.injector.0;
     let name = c"uninjected".as_ptr();
-    let obj = injector.handle();
     unsafe { _frida_g_signal_connect_data(obj, name, finished, &job.finished, null_mut(), 0) };
     ACTIVE.store(std::ptr::from_ref(job).cast_mut(), Release);
     let entry = c"bpftime_static_loader_bootstrap";
-    let result = call(injector, job.pid, entry, &job.images.path);
+    let result = call(&job.injector, job.pid, entry, &job.images.path);
     while result.is_ok() && !job.failed.load(Acquire) && !job.finished.load(Acquire) {
         unsafe { _frida_g_main_context_iteration(frida_get_main_context(), 1) };
     }
@@ -278,8 +293,8 @@ struct Saved {
     code: Option<(usize, usize)>,
     stack: Option<(usize, usize)>,
     signal: usize,
-    reaped: Option<ExitStatus>,
-    running: bool,
+    // Once continued, only a new stop permits restoration.
+    resumed: Option<Result<ExitStatus>>,
 }
 
 fn restore(saved: &mut Saved, pid: i32) {
@@ -304,7 +319,7 @@ fn restore(saved: &mut Saved, pid: i32) {
         apply("PTRACE_SETREGSET (NT_X86_XSTATE)", state);
     }
     let mut back = [0; 27];
-    if let Some(ref orig) = saved.orig {
+    if let Some(orig) = &saved.orig {
         if apply("PTRACE_SETREGS", Set(orig)) && apply("PTRACE_GETREGS", Get(&mut back)) {
             // The fixed EFLAGS bit may differ from the exec stop.
             back[EFLAGS] = (back[EFLAGS] & !2) | (orig[EFLAGS] & 2);
@@ -325,38 +340,41 @@ fn initialize(saved: &mut Saved, job: &Bootstrap, argc: usize, envc: usize) -> R
     let pid = job.pid;
     let orig = regs(pid).ok_or("cannot save initial registers")?;
     saved.orig = Some(orig);
+
     let mut state = vec![0; 65536]; // NT_X86_XSTATE
     let len = pt(pid, Xstate(&mut state, false))
         .filter(|n| (512..state.len()).contains(n))
         .ok_or("cannot save complete initial extended registers")?;
     state.truncate(len);
     saved.xstate = state;
-    let mut data = Vec::new();
-    let maps = read_maps(pid, &mut data)?;
+    let maps = read_maps(pid)?;
     let entry = orig[RIP];
-    let target = resolve(&maps, &job.images.program, 1, 2)?;
+    let target = resolve(&maps, &job.images.program, 1, 4)?;
     let valid = entry != 0 && orig[FS_BASE] == 0 && target == Some(entry);
     check(valid, "unexpected static executable entry state")?;
+
     // Check argc, argv, envp and the scratch word below the red zone.
     let bad = "invalid initial stack or child state";
     let words = argc + envc + 3;
     let rsp = orig[RSP];
     let scratch = (rsp.checked_sub(144).ok_or(bad)? & !15) + 8;
-    let valid = maps
-        .iter()
-        .any(|(v, _)| v.perms.starts_with(b"rw") && v.has(scratch, 8) && v.has(rsp, words * 8));
+    let (stack, _) = maps::find(&maps, scratch).ok_or(bad)?;
+    let valid = bpftime_attach_common::maps::prot(stack.perms) & 3 == 3
+        && stack.has(scratch, 8)
+        && stack.has(rsp, words * 8);
     check(valid && pt(pid, Peek(rsp)) == Some(argc), bad)?;
     check(pt(pid, Peek(rsp + (words - 1) * 8)) == Some(0), bad)?;
     let code = entry & !7;
     let text = pt(pid, Peek(code)).ok_or(bad)?;
     let stack = pt(pid, Peek(scratch)).ok_or(bad)?;
     start(job)?;
-    let maps = set_env(job, rsp + (argc + 2) * 8, &mut data)?;
+    let maps = set_env(job, rsp + (argc + 2) * 8)?;
     let bad = "invalid injected entry or thread state";
-    let start = resolve(&maps, &job.images.server, 1, 2)?.ok_or(bad)?;
+    let start = resolve(&maps, &job.images.server, 1, 4)?.ok_or(bad)?;
     check(start != 0, bad)?;
     let mut call = regs(pid).ok_or(bad)?;
     check(pt(pid, Peek(code)) == Some(text) && call[FS_BASE] != 0, bad)?;
+
     // Return to an int3 at the original entry after the constructor.
     let mut trap = text.to_ne_bytes();
     trap[entry - code] = 0xcc;
@@ -371,14 +389,11 @@ fn initialize(saved: &mut Saved, job: &Bootstrap, argc: usize, envc: usize) -> R
     call[15] = usize::MAX; // orig_rax
     let activated = pt(pid, Set(&call)).and_then(|_| pt(pid, Continue));
     activated.ok_or("cannot activate static loader")?;
-    saved.running = true;
-    let status = wait(pid)?;
+    let status = wait(pid);
+    saved.resumed = Some(status);
     let bad = "static loader entry did not return normally";
-    let Some(sig) = status.stopped_signal() else {
-        saved.reaped = Some(status);
-        return Err(bad);
-    };
-    saved.running = false;
+    let sig = status?.stopped_signal().ok_or(bad)?;
+    saved.resumed = None;
     let mut info = [0i32; 32];
     // PTRACE_GETSIGINFO: forward externally delivered signals.
     if pt(pid, Signal(&mut info)).is_some() && info[2] <= 0 {
@@ -396,10 +411,11 @@ pub struct Images {
 }
 
 fn execute(mut cmd: Command, envc: usize, images: Images) -> Result<i32> {
-    let (mut child, _forward) = match spawn(&mut cmd) {
-        Ok(child) => child,
+    let (mut child, forward) = match spawn(&mut cmd) {
+        Ok(pair) => pair,
         Err(e) => return Ok(spawn_error(&cmd, e)),
     };
+    let argc = cmd.get_args().len() + 1;
     let pid = child.id() as i32;
     let status = wait(pid)?;
     let sig = some_or_return!(status.stopped_signal(), Ok(exit_code(status)));
@@ -412,14 +428,16 @@ fn execute(mut cmd: Command, envc: usize, images: Images) -> Result<i32> {
     };
     let mut saved = Saved::default();
     let stop = check(sig == SIGTRAP, "unexpected exec stop");
-    let argc = cmd.get_args().len() + 1;
     if let Err(e) = stop.and_then(|_| initialize(&mut saved, &job, argc, envc)) {
         eprintln!("bpftime: static loader: {e}; resuming application")
     }
-    if !saved.running {
-        restore(&mut saved, pid);
+    match saved.resumed {
+        None => restore(&mut saved, pid),
+        Some(Ok(status)) => return Ok(exit_code(status)),
+        Some(Err(_)) => (), // No confirmed stop. Fall through to the ordinary wait.
     }
-    let status = saved.reaped.map_or_else(|| child.wait(), Ok);
+    let status = child.wait();
+    drop(forward);
     let status = status.map_err(|_| "cannot wait for application")?;
     Ok(exit_code(status))
 }

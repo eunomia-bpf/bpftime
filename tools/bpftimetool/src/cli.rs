@@ -3,7 +3,9 @@ use crate::{executable as exec, shm_json, Result};
 use bpftime_runtime::return_if;
 use std::io::{self, Write};
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
-use Command::*;
+#[cfg(feature = "cuda")]
+use Command::Cuda;
+use Command::{Export, Help, Import, Load, Remove, Run};
 
 const COMMANDS: &str = if cfg!(feature = "cuda") {
     "export,import,load,remove,run,run-on-cuda"
@@ -12,7 +14,7 @@ const COMMANDS: &str = if cfg!(feature = "cuda") {
 };
 const HELP: &str = "\nOptional arguments:\n  -h, --help  shows help message and exits \n";
 
-fn usage(program: &OsStr, cmd: &str) -> String {
+fn usage(program: &str, cmd: &str) -> String {
     let head = format!("Usage: {cmd} [--help]");
     let pos = "\n\nPositional arguments:\n";
     match cmd {
@@ -23,25 +25,10 @@ fn usage(program: &OsStr, cmd: &str) -> String {
         #[cfg(feature="cuda")]
         "run-on-cuda" => format!("{head} program count dimensions{pos}  program     \n  count       [nargs=0..1] \n  dimensions  gridX gridY gridZ blockX blockY blockZ (all six required) [nargs=0..6] \n{HELP}"),
         _ => {
-            let program = program.to_string_lossy();
             let names: String = COMMANDS.split(',').map(|name| format!("  {name:10} \n")).collect();
             format!("Usage: {program} [--help] {{{COMMANDS}}}\n\nInspect and manage userspace eBPF objects\n{HELP}\nSubcommands:\n{names}")
         }
     }
-}
-
-// Match the original parser's nearest subcommand suggestion (lexical tie break).
-fn distance(name: &str, input: &[u8]) -> usize {
-    let mut row: Vec<_> = (0..=name.len()).collect();
-    for (i, &a) in input.iter().enumerate() {
-        let mut diagonal = i;
-        row[0] = i + 1;
-        for (j, b) in name.bytes().enumerate() {
-            let cost = (diagonal + usize::from(a != b)).min(row[j].min(row[j + 1]) + 1);
-            diagonal = std::mem::replace(&mut row[j + 1], cost);
-        }
-    }
-    row[name.len()]
 }
 
 fn help(arg: &[u8]) -> bool {
@@ -73,14 +60,34 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
     let mut args = args.iter().map(AsRef::as_ref);
     let first = args.next().ok_or("a command is required")?;
     return_if!(help(first.as_bytes()), Ok(Help("")));
+    let name = first.to_string_lossy();
+    ensure!(!option(first), "Unknown argument: {name}");
     let cmd = first.to_str().unwrap_or_default();
-    let names = COMMANDS.split(',');
-    if !names.clone().any(|s| s == cmd) {
-        let name = first.to_string_lossy();
-        ensure!(!option(first), "Unknown argument: {name}");
-        let guess = names.min_by_key(|s| distance(s, first.as_bytes())).unwrap();
-        return Err(format!("Failed to parse '{name}', did you mean '{guess}'").into());
-    }
+    let (max, field) = match cmd {
+        "run" => (2, "data_file"),
+        "load" => (2, "JSON"),
+        "remove" => (0, ""),
+        "export" | "import" => (1, "filename"),
+        #[cfg(feature = "cuda")]
+        "run-on-cuda" => (8, "program"),
+        _ => return Err(format!("Failed to parse '{name}'").into()),
+    };
+
+    // Numeric errors are reported only after help and arity checks.
+    let mut error = None;
+    let mut number = |arg: &OsStr, key: &str, min: u32| {
+        let s = arg.to_string_lossy();
+        let max = i32::MAX as u32;
+        let n = s.trim_ascii_start().parse::<u32>().unwrap_or(u32::MAX);
+        if !(min..=max).contains(&n) && error.is_none() {
+            error = Some(format!(
+                "invalid {key} '{s}'; expected an integer from {min} to {max}"
+            ));
+        }
+        n as i32
+    };
+
+    // Split only recognized long options. Keep paths and JSON byte-for-byte.
     let mut args = args.flat_map(|arg| {
         let raw = arg.as_bytes();
         let inline = match cmd {
@@ -88,84 +95,67 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
             "remove" => raw.starts_with(b"--prog="),
             _ => false,
         };
-        raw.splitn(1 + usize::from(inline), |&b| b == b'=')
+        raw.splitn(if inline { 2 } else { 1 }, |&b| b == b'=')
             .map(OsStr::from_bytes)
     });
-    let mut pos = vec![];
-    let (mut prog, mut repeat, mut mode) = (None, None, None);
-    // Numeric errors are reported only after help and arity checks.
-    let mut error = None;
-    let mut number = |arg: &OsStr, key: &str, min: u32| {
-        let s = arg.to_string_lossy();
-        let max = i32::MAX as u32;
-        let n = s.trim_ascii_start().parse::<u32>().ok();
-        if let Some(n) = n.filter(|n| (min..=max).contains(n)) {
-            return n as i32;
-        }
-        error.get_or_insert_with(|| {
-            format!("invalid {key} '{s}'; expected an integer from {min} to {max}")
-        });
-        0
-    };
+    let mut pos = Vec::with_capacity(max);
     let mut id = 0;
+    let (mut prog, mut repeat, mut mode) = (None, None, None);
     while let Some(arg) = args.next() {
         let raw = arg.as_bytes();
         return_if!(help(raw), Ok(Help(cmd)));
-        let legacy = (cmd == "run" && pos.len() == 2).then_some(raw);
-        let key = raw.strip_prefix(b"--").or(legacy);
-        let mut value = |name: &str, duplicate: bool| -> Result<_> {
+        let text = arg.to_string_lossy();
+        let legacy = (cmd == "run" && pos.len() == 2).then_some(&*text);
+        let key = text.strip_prefix("--").or(legacy).unwrap_or_default();
+        let mut value = |duplicate: bool| -> Result<_> {
             ensure!(!duplicate, "Duplicate argument");
             let v = args
                 .next()
-                .ok_or_else(|| format!("Too few arguments for '--{name}'."))?;
-            ensure!(name == "type" || !option(v), "Too few arguments");
+                .ok_or_else(|| format!("Too few arguments for '--{key}'."))?;
+            ensure!(key == "type" || !option(v), "Too few arguments");
             Ok(v)
         };
         match (cmd, key) {
-            ("remove", Some(b"prog")) => {
-                prog = Some(number(value("prog", prog.is_some())?, "prog", 0))
-            }
-            ("run", Some(b"repeat")) => {
-                repeat = Some(number(value("repeat", repeat.is_some())?, "repeat", 1))
-            }
-            ("run", Some(b"type")) => {
-                let v = value("type", mode.is_some())?.to_string_lossy();
+            ("remove", "prog") => prog = Some(number(value(prog.is_some())?, key, 0)),
+            ("run", "repeat") => repeat = Some(number(value(repeat.is_some())?, key, 1)),
+            ("run", "type") => {
+                let v = value(mode.is_some())?.to_string_lossy();
                 mode = Some(["JIT", "AOT", "INTERPRET"].into_iter().find(|&s| s == v)
                     .ok_or_else(|| format!("Invalid argument \"{v}\" - allowed options: {{JIT, AOT, INTERPRET}}"))?);
             }
             _ => {
-                ensure!(!option(arg), "Unknown argument: {}", arg.to_string_lossy());
-                match (cmd, pos.len()) {
-                    ("remove", _) => {
-                        let suggestion = ", did you mean --prog VAR";
-                        let hint = if prog.is_none() { suggestion } else { "" };
-                        return Err(format!("Zero positional arguments expected{hint}").into());
+                ensure!(!option(arg), "Unknown argument: {text}");
+                if cmd == "remove" {
+                    return Err(if prog.is_some() {
+                        "Zero positional arguments expected"
+                    } else {
+                        "Zero positional arguments expected, did you mean --prog VAR"
                     }
-                    ("load", 0) => id = number(arg, "fd", 0),
-                    ("run", 0) => id = number(arg, "id", 0),
-                    ("load" | "run", 1) | ("export" | "import", 0) => {}
-                    #[cfg(feature = "cuda")]
-                    ("run-on-cuda", 0..=7) => {}
-                    _ => {
-                        let text = arg.to_string_lossy();
-                        let msg = "Maximum number of positional arguments exceeded";
-                        return Err(format!("{msg}, failed to parse '{text}'").into());
-                    }
+                    .into());
+                }
+                ensure!(
+                    pos.len() < max,
+                    "Maximum number of positional arguments exceeded, failed to parse '{text}'"
+                );
+                if pos.is_empty() && matches!(cmd, "run" | "load") {
+                    id = number(arg, if cmd == "run" { "id" } else { "fd" }, 0);
                 }
                 pos.push(arg);
             }
         }
     }
-    let missing = |field: &str| format!("{field}: 1 argument(s) expected. 0 provided.");
-    let (n, ty) = (repeat.unwrap_or(1), mode.unwrap_or("JIT"));
+
     let command = match (cmd, pos.as_slice()) {
         ("remove", _) => Remove(prog),
         ("export", [path]) => Export(Path::new(*path)),
         ("import", [path]) => Import(Path::new(*path)),
         ("load", [_, json]) => Load(id, json),
-        ("run", [_, path]) => Run(id, Path::new(*path), n, ty),
-        ("run", _) => return Err(missing("data_file").into()),
-        ("load", _) => return Err(missing("JSON").into()),
+        ("run", [_, path]) => Run(
+            id,
+            Path::new(*path),
+            repeat.unwrap_or(1),
+            mode.unwrap_or("JIT"),
+        ),
         #[cfg(feature = "cuda")]
         ("run-on-cuda", [program, values @ ..]) => {
             let mut dims = [1; 7];
@@ -177,9 +167,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> Result<Command<'_>> {
             }
             Cuda(program, dims)
         }
-        #[cfg(feature = "cuda")]
-        ("run-on-cuda", _) => return Err(missing("program").into()),
-        _ => return Err(missing("filename").into()),
+        _ => return Err(format!("{field}: 1 argument(s) expected. 0 provided.").into()),
     };
     error.map_or(Ok(command), |e| Err(e.into()))
 }
@@ -199,7 +187,7 @@ fn run(id: i32, path: &Path, repeat: i32, mode: &str) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
+fn dispatch(program: &str, cmd: Command, minimum: i32) -> Result<i32> {
     let error = |msg: std::fmt::Arguments| exec::log(minimum, 4, msg);
     if matches!(cmd, Import(_) | Load(..)) {
         exec::open(true)?;
@@ -217,9 +205,8 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
                 path.as_os_str() != device,
                 "Error: Output file cannot be the shared memory device file.\n\
                     Hint: export outputs to JSON file, not to shared memory itself.\n\
-                    Current shared memory: {}\nExample: {} export /tmp/output.json",
-                device.to_string_lossy(),
-                program.to_string_lossy()
+                    Current shared memory: {}\nExample: {program} export /tmp/output.json",
+                device.to_string_lossy()
             );
             exec::open(false)?;
             shm_json::export(path, |msg| exec::log(minimum, 2, msg))
@@ -243,6 +230,7 @@ fn dispatch(program: &OsStr, cmd: Command, minimum: i32) -> Result<i32> {
 }
 
 pub fn main(program: &OsStr, args: &[impl AsRef<OsStr>], minimum: i32) -> i32 {
+    let program = &program.to_string_lossy();
     match parse(args) {
         Err(e) => eprint!("Error: {e}\n{}", usage(program, "")),
         Ok(cmd) => match dispatch(program, cmd, minimum) {
