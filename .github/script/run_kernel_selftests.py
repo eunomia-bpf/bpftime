@@ -22,7 +22,7 @@ TEST_PROGS_MANIFEST = _group([
         verifier_and verifier_basic_stack verifier_bounds_deduction
         verifier_bounds_mix_sign_unsign verifier_cgroup_inv_retcode
         verifier_cgroup_skb verifier_const_or verifier_ctx_sk_msg
-        verifier_helper_value_access verifier_leak_ptr verifier_loops1
+        verifier_helper_value_access verifier_iterating_callbacks verifier_leak_ptr verifier_loops1
         verifier_map_in_map verifier_map_ptr_mixing verifier_meta_access
         verifier_netfilter_retcode verifier_regalloc verifier_reg_equal
         verifier_search_pruning verifier_stack_ptr verifier_value
