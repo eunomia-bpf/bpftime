@@ -8,7 +8,6 @@ pub fn link() {
     let release = crate::output::profile().with_file_name("release");
     let arg = |s: &str| println!("cargo:rustc-link-arg={s}");
     println!("cargo:rerun-if-env-changed=BPFTIME_CUDA_ROOT");
-    println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
     let cuda = env::var("BPFTIME_CUDA_ROOT").unwrap_or_else(|_| "/usr/local/cuda".to_owned());
     for dir in ["lib64", "lib", "lib64/stubs", "lib/stubs"] {
         arg(&format!("-L{cuda}/{dir}"));
@@ -21,7 +20,7 @@ pub fn link() {
         println!("cargo:rerun-if-changed={file}");
         arg(&file);
     }
-    let llvm = Command::new(env::var_os("LLVM_CONFIG").unwrap_or_else(|| "llvm-config".into()))
+    let llvm = Command::new(crate::native::program("LLVM_CONFIG", "llvm-config"))
         .args(["--ldflags", "--libs", "--system-libs"])
         .output()
         .unwrap();

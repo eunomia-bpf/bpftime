@@ -152,9 +152,16 @@ fn log_levels() {
         ("other=off, warn", 3),
         ("stderr=unknown", 2),
     ] {
-        assert_eq!(logger::level(spec.as_bytes(), true), expected, "{spec}");
+        assert_eq!(
+            logger::level::<false>(spec.as_bytes(), true),
+            expected,
+            "{spec}"
+        );
     }
-    assert_eq!(logger::level(b"stderr=off,bpftime_logger=trace", false), 0);
+    assert_eq!(
+        logger::level::<false>(b"stderr=off,bpftime_logger=trace", false),
+        0
+    );
 }
 
 #[test]

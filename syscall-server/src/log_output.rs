@@ -14,7 +14,7 @@ use bpftime_runtime::LogRecord as Record;
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
-struct Output {
+pub struct Output<const N: usize> {
     paths: [Path; 3],
     file: Option<Fd>,
     remaining: usize,
@@ -22,20 +22,11 @@ struct Output {
     standalone: bool,
     minimum: i32,
     staged: usize,
-    batch: [Record; 64],
+    batch: [Record; N],
 }
-static mut OUTPUT: Output = Output {
-    paths: [[0; 4096]; 3],
-    file: None,
-    remaining: 0,
-    kind: 0,
-    standalone: false,
-    minimum: 0,
-    staged: 0,
-    batch: [Record::EMPTY; 64],
-};
+static mut OUTPUT: Output<64> = Output::EMPTY;
 #[allow(unsafe_code)]
-fn with_output(f: impl FnOnce(&mut Output)) {
+fn with_output(f: impl FnOnce(&mut Output<64>)) {
     // Nested writes skip the batch. Only the winner borrows the buffer.
     let output = &raw mut OUTPUT;
     try_with(&BUSY, || f(unsafe { &mut *output }))
@@ -55,7 +46,18 @@ fn writable(fd: i64) -> bool {
     io(Io::Poll(&mut p, &mut [0; 2])) == 1 && p.2 & (4 | 8 | 16 | 32) == 4
 }
 
-impl Output {
+impl<const N: usize> Output<N> {
+    pub const EMPTY: Self = Self {
+        paths: [[0; 4096]; 3],
+        file: None,
+        remaining: 0,
+        kind: 0,
+        standalone: false,
+        minimum: 0,
+        staged: 0,
+        batch: [Record::EMPTY; N],
+    };
+
     fn open_log(&mut self, required: usize) -> Option<()> {
         let [base, first, second] = &self.paths;
         let path = cstr(base)?;
@@ -76,14 +78,16 @@ impl Output {
         Some(())
     }
 
-    fn setup(&mut self, target: &[u8]) -> Option<()> {
-        return_if!(target.is_empty(), None);
+    pub fn setup(&mut self, target: &[u8]) -> Option<()> {
+        return_if!(target.is_empty() || target.contains(&0), None);
         if target == b"console" {
+            return_if!(N == 0, None);
             return_if!(self.standalone, Some(()));
             self.kind = Stat::fd(2)?.kind();
             let supported = matches!(self.kind, SOCKET | REG | PIPE);
             return (supported || (self.kind == TTY && terminal(2) != 0)).then_some(());
         }
+        self.file = None;
         let [path, first, second] = &mut self.paths;
         let n = match target {
             [b'~', tail @ ..] if tail.starts_with(b"/") => {
@@ -104,6 +108,23 @@ impl Output {
         self.open_log(0)
     }
 
+    // The launcher writes full lines directly and observes changes since open.
+    pub fn write_file(&mut self, bytes: &[u8]) -> Option<()> {
+        let fd = self.file.as_ref()?.0;
+        let n = bytes.len();
+        return_if!(n > CAP, None);
+        if N == 0 {
+            self.remaining = CAP.saturating_sub(Stat::fd(fd)?.size());
+        }
+        if n > self.remaining {
+            self.open_log(n)?;
+        }
+        let fd = self.file.as_ref()?.0;
+        (io(Io::Write(fd, bytes)) == n as i64).then_some(())?;
+        self.remaining -= n;
+        Some(())
+    }
+
     // Hold a read reference for exactly one batch. A reader disconnecting
     // after ppoll cannot raise SIGPIPE, and stderr's flags never change.
     fn private_fd(&self) -> Option<Fd> {
@@ -118,7 +139,6 @@ impl Output {
     }
     fn flush(&mut self, count: usize, minimum: i32) {
         return_if!(count == 0);
-        const LEVELS: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
         let need = matches!(self.kind, PIPE | TTY | REG);
         let private = need.then(|| self.private_fd()).flatten();
         return_if!(need && private.is_none());
@@ -129,8 +149,8 @@ impl Output {
             let data = &r.data[..r.len as usize];
             let bytes = match r.level {
                 ..0 => data,
-                level if (minimum..LEVELS.len() as i32).contains(&level) => {
-                    let label = LEVELS[level as usize].as_bytes();
+                level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
+                    let label = LOG_LEVELS[level as usize].as_bytes();
                     let parts = [b"[".as_slice(), label, b"] ", data, b"\n"];
                     // A bounded record plus the longest label fits in line.
                     let len = join(&mut line, &parts).unwrap_or_default();
@@ -139,20 +159,20 @@ impl Output {
                 _ => continue,
             };
             let n = bytes.len();
-            if self.file.is_some() && n > self.remaining && self.open_log(n).is_none() {
-                return self.disable();
+            if self.file.is_some() {
+                return_if!(self.write_file(bytes).is_none(), self.disable());
+                continue;
             }
-            let fd = self.file.as_ref().or(private.as_ref()).map_or(2, |f| f.0);
+            let fd = private.as_ref().map_or(2, |f| f.0);
             let written = match self.kind {
                 SOCKET => io(Io::Send(fd, bytes)),
                 PIPE | TTY if !writable(fd) => return,
                 _ => io(Io::Write(fd, bytes)),
             };
             if written != n as i64 {
-                return_if!(self.file.is_none() && (written >= 0 || matches!(written, -11 | -4)));
+                return_if!(written >= 0 || matches!(written, -11 | -4));
                 return self.disable();
             }
-            self.remaining = self.remaining.saturating_sub(n);
         }
     }
 
