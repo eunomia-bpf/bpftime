@@ -355,7 +355,7 @@ fixture! { in_shm, bloom_validation_flags_and_distribution, || unsafe {
             nr_hashes: 5,
             seed: bloom_seed(), algo, bits: ShmSlice::new(bits.as_mut_ptr(), bits.len()),
         };
-        let apply = |i, flags| h.apply(ShmSlice::new(ptr(&sample(i)),8), flags);
+        let apply = |i, flags| h.apply(crate::sys::Input::new(ptr(&sample(i)),8), flags);
         for flags in [Some(ANY), None] {
             for i in 0..4000 { assert_eq!(apply(i, flags), 0) }
         }

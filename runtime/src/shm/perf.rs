@@ -58,11 +58,11 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i
         if m.len.load(Acquire) == 0 {
             let capacity = bytes.saturating_sub(page);
             return_if!(
-                bytes > isize::MAX as usize || !capacity.is_power_of_two(),
+                bytes > isize::MAX as usize || Ring::new(capacity).is_none(),
                 Err(-EINVAL)
             );
             let h = mapped().ok_or(-ENOMEM)?;
-            let off = h.allocate(bytes, page).ok_or(-ENOMEM)?.addr() - h.offset(0).addr();
+            let off = h.allocate(bytes, page).ok_or(-ENOMEM)?;
             // Publish the relative offset only after both metadata words are initialized.
             for (i, v) in [(1040, page), (1048, capacity)] {
                 h.word(off + i).ok_or(-EINVAL)?.store(v as u64, Relaxed);

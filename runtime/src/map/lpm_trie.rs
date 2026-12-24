@@ -21,7 +21,7 @@
 //! and indices keep every path panic-free.
 use super::{Data, Key};
 use crate::shm::segment::{Trie, MAX_DATA, TRIE_MAGIC};
-use crate::sys::{atomic_load_bytes, fail, View, EINVAL};
+use crate::sys::{fail, Input, View, EINVAL};
 
 const BPF_NOEXIST: u64 = 1; // linux/bpf.h update flags.
 const BPF_EXIST: u64 = 2;
@@ -32,12 +32,12 @@ impl Trie {
     #[allow(unsafe_code)]
     unsafe fn snapshot<'a>(&self, key: Key, buf: &'a mut [u8]) -> Option<(&'a [u8], u32)> {
         return_if!(key.is_null(), None);
-        let mut n = 0u32;
-        unsafe { atomic_load_bytes(key, (&raw mut n).cast(), 4) };
-        return_if!(n > self.max_prefixlen, None);
-        let data = buf.get_mut(..self.data_size as usize)?;
-        unsafe { atomic_load_bytes(key.add(4), data.as_mut_ptr(), data.len()) };
-        Some((data, n))
+        let bytes = buf.get_mut(..self.data_size as usize + 4)?;
+        let input = unsafe { Input::new(key, bytes.len()) };
+        input.read(0, bytes);
+        let (prefix, data) = bytes.split_first_chunk::<4>()?;
+        let n = u32::from_ne_bytes(*prefix);
+        (n <= self.max_prefixlen).then_some((data, n))
     }
     /// # Safety
     /// The slab must contain a published trie for `'a`.
@@ -50,7 +50,7 @@ impl Trie {
 impl View<'_, Trie> {
     #[allow(unsafe_code)]
     pub(crate) unsafe fn lookup(&self, key: Key, err: &mut i32) -> Data {
-        let mut buf = [0; MAX_DATA];
+        let mut buf = [0; MAX_DATA + 4];
         let (key, prefix) =
             some_or_return!(unsafe { self.snapshot(key, &mut buf) }, fail(err, -EINVAL));
         *err = 0;
@@ -63,11 +63,10 @@ impl View<'_, Trie> {
             update.is_some_and(|f| value.is_null() || f > BPF_EXIST),
             -EINVAL
         );
-        let mut buf = [0; MAX_DATA];
+        let mut buf = [0; MAX_DATA + 4];
         let (key, prefix) = some_or_return!(unsafe { self.snapshot(key, &mut buf) }, -EINVAL);
         let flags = update.unwrap_or_default();
-        let value =
-            update.map(|_| unsafe { crate::sys::ShmSlice::new(value, self.value_size as usize) });
+        let value = update.map(|_| unsafe { Input::new(value, self.value_size as usize) });
         self.modify(key, prefix, value, flags != BPF_EXIST, flags != BPF_NOEXIST)
     }
 }
