@@ -22,11 +22,8 @@ impl Slot {
     pub fn watch(&self, function: usize, sp: u64, ra: &mut u64) {
         let pending = self.pending.get();
         if let Some(slot) = self.stack.get(pending) {
-            slot.set(Frame {
-                function,
-                ret: *ra,
-                sp,
-            });
+            let ret = *ra;
+            slot.set(Frame { function, ret, sp });
             self.pending.set(pending + 1);
             *ra = super::signal::trampoline as *const () as u64;
         }
