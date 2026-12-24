@@ -113,6 +113,7 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
     Ok(plan)
 }
 impl MapPlan {
+    #[inline(always)]
     pub(crate) fn width(&self) -> usize {
         // LP64, at most 1024 physical and 512 async slots per value.
         return_if!(self.slots == 0, self.size as usize);
@@ -130,6 +131,7 @@ impl MapPlan {
 
     /// Validate fd access and select the map family for this operation.
     /// op: 0=lookup, 1=update, 2=delete, 3=lookup_and_delete, 4=next_key, 5=push, 6=peek, 7=pop.
+    #[inline(always)]
     pub(crate) fn route(&self, op: u32, sys: bool, out: bool) -> Result<i32, i64> {
         let deny = match op {
             0 | 4 | 6 => WRONLY,

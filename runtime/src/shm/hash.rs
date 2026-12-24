@@ -88,6 +88,7 @@ impl<'a> View<'a, Map> {
     // Keep the first word for the whole probe. Short keys need no second
     // read or tail comparison, even when a lookup retries after slot reuse.
     #[inline(always)]
+    #[allow(unsafe_code)]
     fn probe<'b>(&'b self, key: ShmSlice<'b>) -> (u64, [u8; 8], impl Fn(u32) -> bool + Copy + 'b) {
         let len = key.0.len();
         let (hash, word) = if (1..=8).contains(&len) {
@@ -96,12 +97,42 @@ impl<'a> View<'a, Map> {
         } else {
             (hash_words(len, key.blocks()), [0; 8])
         };
+        let expected32 = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+        let expected64 = u64::from_ne_bytes(word);
         let matches = move |i| {
+            let off = self.slot_offset(i) + size_of::<Slot>();
+            if len == 4 && self.key_size == 4 {
+                let p = self.offset(off).cast::<u32>();
+                return unsafe { AtomicU32::from_ptr(p).load(Relaxed) } == expected32;
+            }
+            if len == 8 && self.key_size == 8 {
+                let p = self.offset(off).cast::<u64>();
+                return unsafe { AtomicU64::from_ptr(p).load(Relaxed) } == expected64;
+            }
             let other = self.key_of(i);
             return_if!(len <= 8, other.word() == word);
             other.blocks::<8>().eq(key.blocks())
         };
         (hash, word, matches)
+    }
+    #[inline(always)]
+    fn slots_valid(&self) -> bool {
+        let Some(span) = (self.max_elements as usize).checked_mul(self.elem_stride) else {
+            return false;
+        };
+        let Some(end) = self.slots_offset.checked_add(span) else {
+            return false;
+        };
+        self.slots_offset >= size_of::<Map>()
+            && self.slots_offset & 7 == 0
+            && self.elem_stride & 7 == 0
+            && size_of::<Slot>() + self.key_size as usize <= self.elem_stride
+            && end <= self.len()
+    }
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn buckets(&self) -> &[Bucket] {
+        unsafe { self.slice(size_of::<Map>(), self.num_buckets as usize) }.unwrap_or_default()
     }
     #[inline(always)]
     #[allow(unsafe_code)]
@@ -129,10 +160,12 @@ impl<'a> View<'a, Map> {
         let src = self.value_of(i, state ^ BANK).range(0, size);
         self.value_of(i, state).range(off, size).copy(src);
     }
+    #[inline(always)]
     fn slot_offset(&self, i: u32) -> usize {
         self.slots_offset + i as usize * self.elem_stride
     }
     #[allow(unsafe_code)]
+    #[inline(always)]
     fn bytes(&self, off: usize, n: usize) -> ShmSlice<'a> {
         // All offsets follow the aligned map header and the validated slot geometry.
         ShmSlice(unsafe { self.slice(off, n) }.unwrap_or_default())
@@ -164,6 +197,7 @@ impl<'a> View<'a, Map> {
         self.key_of(i).copy(self.staged(i));
         slot.publish(dest, i, tag);
     }
+    #[inline(always)]
     fn bucket_index(&self, hash: u64) -> usize {
         hash as usize & (self.num_buckets as usize - 1)
     }
@@ -215,6 +249,7 @@ impl<'a> View<'a, Map> {
     // Return the incoming link so erase and CLOCK replacement unlink identically.
     #[inline(always)]
     fn find<'b>(&'b self, bucket: &'b Bucket, matches: impl Fn(u32) -> bool) -> Option<Link<'b>> {
+        return_if!(!self.slots_valid(), None);
         let mut link = &bucket.head_idx;
         for _ in 0..self.max_elements {
             let idx = link.load(Acquire);
@@ -293,18 +328,23 @@ impl<'a> View<'a, Map> {
             || pending & MOVE != 0 && self.link(self.shared_bucket(self.staged(i)), i).is_some()
     }
     #[inline(always)]
+    #[allow(unsafe_code)]
     fn find_slot(
         &self,
         hash: u64,
         matches: impl Fn(u32) -> bool,
         copy: impl Fn(ShmSlice),
     ) -> Option<(u32, &Slot, ShmSlice<'a>)> {
-        let bh = self.tables().0.get(self.bucket_index(hash))?;
+        let bh = self.buckets().get(self.bucket_index(hash))?;
+        return_if!(!self.slots_valid(), None);
         'retry: loop {
             let generation = bh.del_gen.load(Acquire);
             let mut idx = bh.head_idx.load(Acquire);
             for _ in 0..self.max_elements {
-                let Some(slot) = self.slot(idx) else { break };
+                if idx >= self.max_elements {
+                    break;
+                }
+                let slot = unsafe { &*self.offset(self.slot_offset(idx)).cast::<Slot>() };
                 let state = slot.load();
                 if state & 3 != SLOT_FILLED {
                     continue 'retry;
@@ -374,6 +414,28 @@ pub(crate) unsafe fn count(base: Data) -> u64 {
 #[inline(always)]
 pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data {
     let m = some_or_return!(unsafe { View::<Map>::new(base) }, null_mut());
+    unsafe { lookup_view(&m, key, out, mark) }
+}
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn lookup_in(
+    seg: &'static crate::shm::segment::Mapped,
+    base: Data,
+    key: Key,
+    out: Data,
+    mark: bool,
+) -> Data {
+    let (start, len) = seg.region();
+    let off = some_or_return!(base.addr().checked_sub(start.addr()), null_mut());
+    let m = some_or_return!(
+        unsafe { View::<Map>::from_region(start, len, off) },
+        null_mut()
+    );
+    unsafe { lookup_view(&m, key, out, mark) }
+}
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn lookup_view(m: &View<'_, Map>, key: Key, out: Data, mark: bool) -> Data {
     return_if!(key.is_null(), null_mut());
     let find = |len| {
         let (hash, _, matches) = m.probe(unsafe { ShmSlice::new(key, len) });

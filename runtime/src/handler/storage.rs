@@ -51,9 +51,11 @@ impl Slab {
         self.refs.fetch_add(1, AcqRel);
     }
     // The locks and data follow the header, outside the extent of &Slab.
+    #[inline(always)]
     fn base(&self) -> Data {
         segment::base().with_addr(core::ptr::from_ref(self).addr())
     }
+    #[inline(always)]
     pub(crate) fn data(&self) -> Data {
         self.base().wrapping_add(self.offset)
     }
@@ -166,14 +168,18 @@ pub(super) fn create(header: &Header, h: &mut Handler, fd: i32) -> Result<(), i3
     Err(rc)
 }
 impl Handler {
-    pub(super) unsafe fn slab(&self) -> Option<&Slab> {
-        let m = unsafe { &*sys::shm::payload::<Slab>(self.offset, self.len)? };
+    #[inline(always)]
+    pub(super) unsafe fn slab_in(&self, seg: &'static segment::Mapped) -> Option<&'static Slab> {
+        let m = unsafe { &*seg.payload_in::<Slab>(self.offset, self.len)? };
         // The published length covers the header, aligned locks and all map data.
         return_if!(m.offset & 7 != 0, None);
         let room = m.offset.checked_sub(size_of::<Slab>())?;
-        (m.locks <= room / size_of::<ShmLock>()
-            && m.plan.bytes <= self.len.checked_sub(m.offset)?)
-        .then_some(m)
+        let lock_bytes = m.locks.checked_mul(size_of::<ShmLock>())?;
+        (lock_bytes <= room && m.plan.bytes <= self.len.checked_sub(m.offset)?).then_some(m)
+    }
+    #[inline(always)]
+    pub(super) unsafe fn slab(&self) -> Option<&Slab> {
+        unsafe { self.slab_in(segment::mapped()?) }
     }
 }
 fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
@@ -207,10 +213,20 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
     }
 }
 #[inline(always)]
+unsafe fn map_view(fd: i32) -> Option<(&'static segment::Mapped, &'static Slab, Data)> {
+    let seg = segment::mapped()?;
+    return_if!(crate::shm::handler_manager::live(seg.table, fd) == 0, None);
+    let h = unsafe { &*seg.slot(fd) };
+    return_if!(h.kind != 1, None);
+    let s = unsafe { h.slab_in(seg)? };
+    Some((seg, s, seg.offset(h.offset + s.offset)))
+}
+#[inline(always)]
 pub(crate) unsafe fn map_slab(fd: i32) -> Option<&'static Slab> {
-    unsafe { get(fd, 1)?.slab() }
+    Some(unsafe { map_view(fd)? }.1)
 }
 // Project metadata while the descriptor is live. No borrow of the slab escapes.
+#[inline(always)]
 fn slab_fields<T: Default>(fd: i32, f: impl FnOnce(&Slab) -> T) -> T {
     unsafe { map_slab(fd) }.map(f).unwrap_or_default()
 }
@@ -234,18 +250,25 @@ impl Slab {
         Some(unsafe { core::slice::from_raw_parts(self.data().cast(), n) })
     }
     #[inline(always)]
-    unsafe fn lookup(&self, id: i32, k: Key, cpu: i32, err: &mut i32) -> Data {
+    unsafe fn lookup(
+        &self,
+        seg: &'static segment::Mapped,
+        d: Data,
+        id: i32,
+        k: Key,
+        cpu: i32,
+        err: &mut i32,
+    ) -> Data {
         let p = &self.plan;
-        let d = self.data();
         let sys = cpu == -1;
         match p.route(0, sys, false) {
             Err(rc) => fail(err, rc),
             Ok(ARRAY) => unsafe { p.array_lookup(ShmSlice::new(d, p.bytes), k, cpu, err) },
-            Ok(HASH) => unsafe { hash::lookup(d, k, null_mut(), p.slots == 0 && p.lru) },
+            Ok(HASH) => unsafe { hash::lookup_in(seg, d, k, null_mut(), p.slots == 0 && p.lru) },
             Ok(PERCPU_HASH) => {
                 return_if!(k.is_null(), fail(err, -ENOENT));
                 let off = some_or_return!(p.cpu_offset(cpu).ok(), fail(err, -EINVAL));
-                let base = unsafe { hash::lookup(d, k, null_mut(), true) };
+                let base = unsafe { hash::lookup_in(seg, d, k, null_mut(), p.lru) };
                 return_if!(base.is_null(), fail(err, -ENOENT));
                 base.wrapping_add(off)
             }
@@ -337,15 +360,20 @@ pub(crate) fn array_data(fd: i32) -> Data {
         m.data()
     })
 }
+#[inline(always)]
 pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
     let cpu = if sys { -1 } else { i32::MIN };
-    slab_fields(fd, |m| unsafe { m.lookup(fd, k, cpu, &mut 0) })
+    let Some((seg, m, d)) = (unsafe { map_view(fd) }) else {
+        return null_mut();
+    };
+    unsafe { m.lookup(seg, d, fd, k, cpu, &mut 0) }
 }
 pub(crate) unsafe fn map_lookup_percpu(fd: i32, k: Key, cpu: u32) -> Data {
-    slab_fields(fd, |m| {
-        return_if!(cpu >= m.plan.ncpu, null_mut());
-        unsafe { m.lookup(fd, k, cpu as i32, &mut 0) }
-    })
+    let Some((seg, m, d)) = (unsafe { map_view(fd) }) else {
+        return null_mut();
+    };
+    return_if!(cpu >= m.plan.ncpu, null_mut());
+    unsafe { m.lookup(seg, d, fd, k, cpu as i32, &mut 0) }
 }
 #[inline(always)]
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
@@ -418,14 +446,15 @@ pub fn bpftime_map_refs(fd: i32) -> u32 {
     slab_fields(fd, |m| m.refs.load(Acquire))
 }
 pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: &mut i32) -> Key {
-    unsafe { some_or_return!(map_slab(fd), fail(err, -sys::ENOENT)).lookup(fd, k, -1, err) }
+    let (seg, m, d) = some_or_return!(unsafe { map_view(fd) }, fail(err, -sys::ENOENT));
+    unsafe { m.lookup(seg, d, fd, k, -1, err) }
 }
 
 /// Copy a syscall result while matching the shared slot's atomic widths.
 pub unsafe fn map_lookup_copy(fd: i32, k: Key, out: Data, len: usize) -> i32 {
-    let m = some_or_return!(unsafe { map_slab(fd) }, MISSING);
+    let (seg, m, d) = some_or_return!(unsafe { map_view(fd) }, MISSING);
     let mut err = 0;
-    let src = unsafe { m.lookup(fd, k, -1, &mut err) };
+    let src = unsafe { m.lookup(seg, d, fd, k, -1, &mut err) };
     return_if!(src.is_null(), if err < 0 { err } else { MISSING });
     return_if!(out.is_null(), -EFAULT as i32);
     let p = &m.plan;

@@ -18,12 +18,15 @@ pub unsafe fn read_key(key: Key) -> u32 {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ShmSlice<'a>(pub &'a [AtomicU8]);
 impl<'a> ShmSlice<'a> {
+    #[inline(always)]
     pub unsafe fn new(p: Key, len: usize) -> Self {
         Self(unsafe { core::slice::from_raw_parts(p.cast(), len) })
     }
+    #[inline(always)]
     pub fn ptr(self) -> Data {
         self.0.as_ptr().cast_mut().cast()
     }
+    #[inline(always)]
     pub fn range(self, off: usize, len: usize) -> Self {
         Self(self.0.get(off..off.saturating_add(len)).unwrap_or_default())
     }
