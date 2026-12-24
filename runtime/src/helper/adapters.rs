@@ -670,8 +670,12 @@ unsafe fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
 
 vm_helper!(pub(crate) map_lookup_elem(m, k, _, _, _) =>
     (unsafe { lookup(map_fd(m), k as Key, false) }) as u64);
-vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) =>
-    (unsafe { map_lookup_percpu(map_fd(m), k as Key, u32::try_from(c).unwrap_or(u32::MAX)) }) as u64);
+vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) => {
+    let fd = map_fd(m);
+    let slab = some_or_return!(unsafe { map_slab(fd) }, 0);
+    return_if!(c >= u64::from(slab.plan.ncpu), 0);
+    unsafe { slab.lookup(fd, k as Key, c as i32, &mut 0) as u64 }
+});
 vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => unsafe { map_op(1, m, k, v, f) });
 vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => unsafe { map_op(2, m, k, 0, 0) });
 vm_helper!(pub(crate) map_push_elem(m, v, f, _, _) => unsafe { map_op(5, m, v, v, f) });
@@ -686,12 +690,14 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     let (data, size) = (d as Key, sz as usize);
     // The BPF helper exposes only success or -1, even for detailed runtime errors.
     let result = |rc: i32| u64::from(rc < 0).wrapping_neg();
-    let ty = map_type(fd);
+    let slab = some_or_return!(unsafe { map_slab(fd) }, u64::MAX);
     #[cfg(target_os = "linux")]
-    return_if!(ty == 1004, result(unsafe { bpftime_shared_perf_event_output(fd, data, size) }));
-    return_if!(ty != 4, u64::MAX);
+    if slab.plan.ty == 1004 {
+        let hooks = some_or_return!(kernel(), u64::MAX);
+        return result(unsafe { (hooks.output)(slab.data().cast(), data, size) } as i32);
+    }
+    let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
     let cpu = bpftime_get_perf_output_cpu() as usize;
-    let slots = some_or_return!(unsafe { map_slab(fd) }.and_then(|m| m.descriptors(ty)), u64::MAX);
     let event = some_or_return!(slots.get(cpu), u64::MAX).load(Acquire);
     result(unsafe { bpftime_perf_event_output(event, data, size) })
 });

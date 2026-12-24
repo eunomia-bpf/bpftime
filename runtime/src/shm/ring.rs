@@ -306,9 +306,6 @@ record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } 
 pub(crate) const STRIDE: usize = 1024;
 pub(crate) const LOG_BUSY: u64 = u64::MAX;
 impl LogRing {
-    pub fn slots(&self) -> usize {
-        self.data.len() / (STRIDE / 8)
-    }
     fn slot(&self, pos: u64) -> &[AtomicU64; STRIDE / 8] {
         let slots = self.data.as_chunks::<{ STRIDE / 8 }>().0;
         &slots[(pos as usize / STRIDE) % slots.len()]
@@ -316,7 +313,7 @@ impl LogRing {
     pub fn push(&self, level: i32, bytes: &[u8]) -> Option<()> {
         let pos = self.head.load(Acquire);
         return_if!(!pos.is_multiple_of(STRIDE as u64), None);
-        let ring = Ring::new(core::mem::size_of_val(&self.data))?;
+        let ring = Ring(core::mem::size_of_val(&self.data));
         let end = ring.end(pos, self.tail.load(Acquire), STRIDE, 0).ok()?;
         self.head.compare_exchange(pos, end, AcqRel, Relaxed).ok()?;
         let [tag, kind, words @ ..] = self.slot(pos);
@@ -336,9 +333,10 @@ impl LogRing {
         let mut count = 0;
         let start = self.tail.load(Acquire);
         let end = self.head.load(Acquire);
+        let slots = core::mem::size_of_val(&self.data) / STRIDE;
         // Snapshot a bounded batch. Competing readers copy atomic words
         // before advancing the tail. Only the winner returns the copy.
-        for pos in (start..end).step_by(STRIDE).take(self.slots()) {
+        for pos in (start..end).step_by(STRIDE).take(slots) {
             let record = some_or_return!(records.get_mut(count), count);
             let [tag, kind, words @ ..] = self.slot(pos);
             let len = tag.load(Acquire).wrapping_sub(pos).wrapping_sub(1);
