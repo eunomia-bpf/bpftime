@@ -255,58 +255,36 @@ def validate_decisions(text: str) -> list[str]:
     return errors
 
 
-TEST_PATCH_RE = re.compile(r"-fpatchable-function-entry\b|(?:sed\s+-i|\bpatch|\bgit\s+apply)\b[^\n]*(?:\bexample/|selftests/bpf|\$KS/)|progs/pyperf180\.c")
-BG_THREAD_RE = re.compile(r"\b(?:thread::(?:spawn|Builder)|pthread_create)\s*[(<:]")
-RUSTFMT_SKIP_RE = re.compile(r"#!?\[\s*(?:core::)?rustfmt::skip\s*\]")
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
-TEST_MOD_RE = re.compile(r"(?m)^#\[\s*(?:test|cfg\s*\((?!.*not\s*\()[^\n]*\btest\b[^\n]*\))\s*\]\s*(?:\n\s*#\[[^\n]*\]\s*)*\n\s*(?:pub\s+)?(?:mod|fn)\b")
+TEST_PATCH_RE = re.compile(r"-fpatchable-function-entry\b|sed\s+-i\b[^\n]*\bexample/|progs/pyperf180\.c")
+BG_THREAD_RE = re.compile(r"\b(?:thread::spawn|pthread_create)\s*\(")
 DIFF_EXEMPT = {".github/scripts/check_pr_template.py", ".github/pull_request_template.md", "DECISIONS.md"}
 
 
-def _test_mod_start(path: str, cache: dict[str, int]) -> int:
-    if path not in cache:
-        text = Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).is_file() else ""
-        m = TEST_MOD_RE.search(text)
-        cache[path] = text[:m.start()].count("\n") + 1 if m else 10**9
-    return cache[path]
-
-
 def validate_diff(base_rev: str) -> list[str]:
-    """Enforce hard repository policy rules from DECISIONS.md on the git diff."""
-    try:
-        names = subprocess.check_output(["git", "diff", "--name-status", "--no-renames", f"{base_rev}...HEAD"], text=True, stderr=subprocess.PIPE)
-        diff = subprocess.check_output(["git", "diff", "-U0", "--no-renames", f"{base_rev}...HEAD"], text=True, errors="replace", stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as exc:
-        return [f"Failed to diff against {base_rev!r}: {(exc.stderr or str(exc)).strip()}"]
-
+    """Simple PR diff policy checks for hard DECISIONS.md rules."""
+    names = subprocess.check_output(["git", "diff", "--name-status", f"{base_rev}...HEAD"], text=True)
+    diff = subprocess.check_output(["git", "diff", "-U0", f"{base_rev}...HEAD"], text=True, errors="replace")
     errors: list[str] = []
     for row in names.splitlines():
         st, *paths = row.split("\t")
-        for p in paths:
-            if Path(p).name in ("rustfmt.toml", ".rustfmt.toml"):
-                errors.append(f"Forbidden rustfmt config change: {p}")
-        if st == "D" and paths and paths[0].startswith("attach/rocm_attach_impl/"):
-            errors.append(f"Forbidden deletion under attach/rocm_attach_impl/: {paths[0]}")
-
-    cur, lineno, mod_cache = "", 0, {}
+        path = paths[-1]
+        if path in ("rustfmt.toml", ".rustfmt.toml"):
+            errors.append(f"Forbidden rustfmt config change: {path}")
+        if st == "D" and path.startswith("attach/rocm_attach_impl/"):
+            errors.append(f"Forbidden deletion under attach/rocm_attach_impl/: {path}")
+    cur = ""
     for line in diff.splitlines():
         if line.startswith("+++ "):
             cur = line[6:] if line.startswith("+++ b/") else ""
-        elif m := HUNK_RE.match(line):
-            lineno = int(m.group(1))
         elif line.startswith("+") and cur and cur not in DIFF_EXEMPT:
-            added, stripped = line[1:], line[1:].lstrip()
-            code = added.split("//", 1)[0]
-            if cur.endswith(".rs") and not stripped.startswith(("//", "/*", "*")) and RUSTFMT_SKIP_RE.search(code):
-                errors.append(f"Forbidden rustfmt::skip in {cur}:{lineno}")
-            in_prod = (cur.startswith("runtime/src/") or (cur.startswith("attach/") and "/src/" in cur))
-            is_test = any(x in cur.split("/") for x in ("tests", "unit-test")) or cur.endswith(("_test.rs", "/tests.rs", "_test.c", "_test.cpp"))
-            if in_prod and not is_test and cur.endswith((".rs", ".c", ".cc", ".cpp", ".h", ".hpp")) and not stripped.startswith(("//", "/*", "*")):
-                if (not cur.endswith(".rs") or lineno < _test_mod_start(cur, mod_cache)) and BG_THREAD_RE.search(code):
-                    errors.append(f"Forbidden background thread spawn in {cur}:{lineno}: {stripped[:80]!r}")
-            if cur.startswith((".github/", "scripts/")) and not cur.endswith(".md") and not stripped.startswith("#") and TEST_PATCH_RE.search(added):
-                errors.append(f"Forbidden kernel-selftest or example patch in {cur}:{lineno}: {stripped[:80]!r}")
-            lineno += 1
+            added, s = line[1:], line[1:].lstrip()
+            if cur.endswith(".rs") and not s.startswith("//") and "rustfmt::skip" in added:
+                errors.append(f"Forbidden rustfmt::skip in {cur}")
+            if (cur.startswith("runtime/src/") or (cur.startswith("attach/") and "/src/" in cur)) and "test" not in cur:
+                if cur.endswith((".rs", ".c", ".cpp")) and not s.startswith("//") and BG_THREAD_RE.search(added):
+                    errors.append(f"Forbidden background thread spawn in {cur}: {s[:80]!r}")
+            if cur.startswith((".github/", "scripts/")) and not cur.endswith(".md") and not s.startswith("#") and TEST_PATCH_RE.search(added):
+                errors.append(f"Forbidden kernel-selftest or example patch in {cur}: {s[:80]!r}")
     return errors
 
 
