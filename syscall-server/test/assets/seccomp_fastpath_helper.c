@@ -19,17 +19,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "raw_syscall.h"
-#include <linux/bpf.h>
-#include <linux/perf_event.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
-#include <unistd.h>
 
 static long raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5,
 			long a6)
@@ -42,11 +37,7 @@ static long raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5,
 	return ret;
 }
 
-static int bpf_call(int cmd, union bpf_attr *attr)
-{
-	return raw_syscall(__NR_bpf, cmd, (long)attr, sizeof(*attr), 0, 0, 0);
-}
-
+#define TEST_SYSCALL raw_syscall
 #include "map_test.h"
 
 static int failures;
@@ -56,21 +47,19 @@ static int failures;
 	int passed = (expr); \
 	report(#name, passed, errno); \
 } while (0)
-#define FAILS(name, call, err) CHECK(name, (call) == -1 && errno == (err))
+#define FAILS(name, call, err) CHECK(name, FAILED_WITH(call, err))
 #define raw_close(fd) raw_syscall(__NR_close, fd, 0, 0, 0, 0, 0)
 #define raw_unmap(p, n) raw_syscall(__NR_munmap, (long)(p), n, 0, 0, 0, 0)
 
 static void report(const char *name, int ok, int err)
 {
-	if (!ok)
-		failures++;
-	printf("check=%s=%d errno=%d\n", name, ok ? 0 : 1, err);
+	failures += !ok;
+	printf("check=%s=%d errno=%d\n", name, !ok, err);
 }
 
-static int raw_fcntl(int fd, int cmd, long arg)
-{
-	return raw_syscall(__NR_fcntl, fd, cmd, arg, 0, 0, 0);
-}
+#define raw_fcntl(fd, cmd, arg) raw_syscall(__NR_fcntl, fd, cmd, arg, 0, 0, 0)
+#define trace_open(call, path, flags) \
+	call(__NR_openat, (long)AT_FDCWD, (long)(path), (long)(flags), 0L, 0L, 0L)
 
 static int raw_memlock(pid_t pid, const struct rlimit *limit, struct rlimit *old)
 {
@@ -83,10 +72,9 @@ static int same_limit(struct rlimit a, struct rlimit b)
 	return a.rlim_cur == b.rlim_cur && a.rlim_max == b.rlim_max;
 }
 
-static void *anonymous_page(void)
+static void *raw_mmap(int fd, size_t size, int flags)
 {
-	return (void *)raw_syscall(__NR_mmap, 0, 4096, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return (void *)raw_syscall(__NR_mmap, 0, size, PROT_READ | PROT_WRITE, flags, fd, 0);
 }
 
 int main(int argc, char **argv)
@@ -99,19 +87,15 @@ int main(int argc, char **argv)
 		const int flags[] = { O_WRONLY | O_CLOEXEC, O_RDWR | O_CLOEXEC };
 		int ok = 1;
 		for (unsigned i = 0; i < 2; ++i) {
-			int read_fd = (int)syscall(__NR_openat, (long)AT_FDCWD,
-				(long)paths[i], (long)(O_RDONLY | O_CLOEXEC), 0L);
+			int read_fd = trace_open(syscall, paths[i], O_RDONLY | O_CLOEXEC);
 			if (read_fd < 0) { ok = 0; continue; }
 			close(read_fd);
 			for (unsigned j = 0; j < 2; ++j) {
-				int native = (int)raw_syscall(__NR_openat,
-					AT_FDCWD, (long)paths[i], flags[j], 0, 0, 0);
+				int native = trace_open(raw_syscall, paths[i], flags[j]);
 				int native_error = errno;
-				int redirected = (int)syscall(__NR_openat,
-					(long)AT_FDCWD, (long)paths[i], (long)flags[j], 0L);
-				int redirected_error = errno;
+				int redirected = trace_open(syscall, paths[i], flags[j]);
 				ok &= (native >= 0) == (redirected >= 0);
-				if (native < 0) ok &= native_error == redirected_error;
+				if (native < 0) ok &= native_error == errno;
 				else raw_close(native);
 				if (redirected >= 0) close(redirected);
 			}
@@ -149,84 +133,62 @@ int main(int argc, char **argv)
 	}
 
 	/* Anonymous mmap/munmap: allowed directly in-kernel. */
-	{
-		void *p = anonymous_page();
-		int ok = p != MAP_FAILED;
-		if (ok) {
-			memset(p, 0xA5, 4096);
-			ok = ((unsigned char *)p)[1023] == 0xA5;
-			ok &= !raw_unmap(p, 4096);
-		}
-		CHECK(anon_mmap_munmap, ok);
-	}
+	unsigned char *page = raw_mmap(-1, 4096, MAP_PRIVATE | MAP_ANONYMOUS);
+	if (page != MAP_FAILED)
+		memset(page, 0xA5, 4096);
+	int intact = page != MAP_FAILED && page[1023] == 0xA5;
+	CHECK(anon_mmap_munmap, page != MAP_FAILED && !raw_unmap(page, 4096) && intact);
 
 	/* mremap is no longer trapped (no emulated handler): kernel handles
 	 * it and the relocated contents must survive. */
-	{
-		void *p = anonymous_page();
-		int ok = p != MAP_FAILED;
-		if (ok) {
-			((unsigned char *)p)[0] = 0x5A;
-			void *q = (void *)raw_syscall(
-				__NR_mremap, (long)p, 4096, 8192,
-				MREMAP_MAYMOVE, 0, 0);
-			ok = q != MAP_FAILED && ((unsigned char *)q)[0] == 0x5A;
-			if (q == MAP_FAILED)
-				raw_unmap(p, 4096);
-			else
-				raw_unmap(q, 8192);
-		}
-		CHECK(mremap, ok);
+	page = raw_mmap(-1, 4096, MAP_PRIVATE | MAP_ANONYMOUS);
+	unsigned char *moved = MAP_FAILED;
+	if (page != MAP_FAILED) {
+		page[0] = 0x5A;
+		moved = (void *)raw_syscall(__NR_mremap, (long)page, 4096, 8192,
+					    MREMAP_MAYMOVE, 0, 0);
+		if (moved == MAP_FAILED)
+			raw_unmap(page, 4096);
 	}
+	CHECK(mremap, moved != MAP_FAILED && moved[0] == 0x5A);
+	if (moved != MAP_FAILED)
+		raw_unmap(moved, 8192);
 
 	/* brk left the filter: a raw brk(0)/brk(same) round trip runs in the
 	 * kernel, and ordinary malloc/free must keep working. */
-	{
-		long current = raw_syscall(__NR_brk, 0, 0, 0, 0, 0, 0);
-		long again = raw_syscall(__NR_brk, current, 0, 0, 0, 0, 0);
-		CHECK(brk_raw, current > 0 && again == current);
-	}
+	long current = raw_syscall(__NR_brk, 0, 0, 0, 0, 0, 0);
+	long again = raw_syscall(__NR_brk, current, 0, 0, 0, 0, 0);
+	CHECK(brk_raw, current > 0 && again == current);
+
 	/* libc malloc/free (brk-based on small arenas, mmap for large ones)
 	 * must keep working with the filter installed. */
-	{
-		void *p = malloc(1UL << 20);
-		int ok = p != NULL;
-		if (ok) {
-			memset(p, 0x3C, 1UL << 20);
-			ok = ((unsigned char *)p)[(1UL << 20) - 1] == 0x3C;
-		}
-		free(p);
-		CHECK(brk_malloc, ok);
-	}
+	const size_t size = 1UL << 20;
+	unsigned char *block = malloc(size);
+	if (block)
+		memset(block, 0x3C, size);
+	CHECK(brk_malloc, block && block[size - 1] == 0x3C);
+	free(block);
 
 	int pipefds[2];
-	if (pipe(pipefds) != 0) {
-		CHECK(pipe_setup, 0);
-		return 1;
-	}
+	REQUIRE(!pipe(pipefds), 1, CHECK(pipe_setup, 0));
 
 	/* F_GETFL/F_SETFL: non-DUPFD fcntls run in-kernel. */
-	{
-		long fl = raw_fcntl(pipefds[0], F_GETFL, 0);
-		int ok = fl >= 0;
-		if (ok) {
-			long r = raw_fcntl(pipefds[0], F_SETFL, fl | O_NONBLOCK);
-			ok = r == 0;
-			fl = raw_fcntl(pipefds[0], F_GETFL, 0);
-			ok = ok && fl >= 0 && (fl & O_NONBLOCK);
-			raw_fcntl(pipefds[0], F_SETFL, fl & ~O_NONBLOCK);
-		}
-		CHECK(fcntl_getfl_setfl, ok);
+	long flags = raw_fcntl(pipefds[0], F_GETFL, 0);
+	int nonblocking = 0;
+	if (flags >= 0) {
+		int rc = raw_fcntl(pipefds[0], F_SETFL, flags | O_NONBLOCK);
+		flags = raw_fcntl(pipefds[0], F_GETFL, 0);
+		nonblocking = !rc && flags >= 0 && (flags & O_NONBLOCK);
+		raw_fcntl(pipefds[0], F_SETFL, flags & ~O_NONBLOCK);
 	}
+	CHECK(fcntl_getfl_setfl, nonblocking);
 
 	/* FIONREAD on a pipe is a non-perf ioctl type: in-kernel. */
-	{
-		const char msg[7] = "abcdefg";
-		ssize_t written = write(pipefds[1], msg, sizeof(msg));
-		int ready = -1;
-		long r = raw_syscall(__NR_ioctl, pipefds[0], FIONREAD, (long)&ready, 0, 0, 0);
-		CHECK(ioctl_fionread, written == sizeof(msg) && !r && ready == sizeof(msg));
-	}
+	const char msg[7] = "abcdefg";
+	ssize_t written = write(pipefds[1], msg, sizeof(msg));
+	int ready = -1;
+	long rc = raw_syscall(__NR_ioctl, pipefds[0], FIONREAD, (long)&ready, 0, 0, 0);
+	CHECK(ioctl_fionread, written == sizeof(msg) && !rc && ready == sizeof(msg));
 
 	/* A BPF map comes from the emulated bpf() trap; its fd is a fake
 	 * kernel fd. Successful creation proves the filter is installed and
@@ -251,9 +213,9 @@ int main(int argc, char **argv)
 		 * the child must run in-kernel for the child only and must NOT
 		 * destroy the parent's emulated map_fd. */
 		int gate[2], status = 0, fork_ok = 0;
-		if (pipe(gate))
+		pid_t child;
+		if (fork_with_gate(gate, &child))
 			_exit(3);
-		pid_t child = fork();
 		if (child == 0) {
 			char byte;
 			raw_close(gate[1]);
@@ -269,10 +231,7 @@ int main(int argc, char **argv)
 		if (child > 0) {
 			FAILS(memlock_foreign_pid, raw_memlock(child, &unlimited, NULL), EPERM);
 			raw_syscall(__NR_write, gate[1], (long)"x", 1, 0, 0, 0);
-			pid_t waited;
-			do {
-				waited = waitpid(child, &status, 0);
-			} while (waited < 0 && errno == EINTR);
+			pid_t waited = TEMP_FAILURE_RETRY(waitpid(child, &status, 0));
 			uint64_t after_fork = 0;
 			fork_ok = waited == child && WIFEXITED(status) && !WEXITSTATUS(status) &&
 				  !map_lookup(map_fd, &key, &after_fork) && after_fork == value;
@@ -286,37 +245,26 @@ int main(int argc, char **argv)
 		 * fd would fail with ENODEV. */
 		const uint32_t ring_size = 256U * 1024U;
 		int rb_fd = map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, ring_size, 0);
-		int mmap_ok = 0;
-		if (rb_fd >= 0) {
-			void *page = (void *)raw_syscall(
-				__NR_mmap, 0, ring_size,
-				PROT_READ | PROT_WRITE, MAP_SHARED, rb_fd, 0);
-			mmap_ok = page != MAP_FAILED;
-			if (mmap_ok)
-				raw_unmap(page, ring_size);
+		void *ring = rb_fd < 0 ? MAP_FAILED : raw_mmap(rb_fd, ring_size, MAP_SHARED);
+		CHECK(mmap_ringbuf_map, ring != MAP_FAILED);
+		if (ring != MAP_FAILED)
+			raw_unmap(ring, ring_size);
+		if (rb_fd >= 0)
 			close(rb_fd);
-		}
-		CHECK(mmap_ringbuf_map, mmap_ok);
 		close(map_fd);
 	}
 
 	/* Software perf event fd: PERF_EVENT_IOC_ENABLE has type '$' (0x24)
 	 * and must trap; the emulated enable returns 0 where a kernel ioctl
 	 * on the fake fd would return ENOTTY. */
-	{
-		struct perf_event_attr attr = {
-			.type = PERF_TYPE_SOFTWARE, .size = sizeof(attr),
-			.config = PERF_COUNT_SW_CPU_CLOCK,
-		};
-		int perf_fd = raw_syscall(__NR_perf_event_open, (long)&attr, -1, 0, -1, 0, 0);
-		int ok = perf_fd >= 0;
-		if (ok) {
-			ok = !raw_syscall(__NR_ioctl, perf_fd, PERF_EVENT_IOC_ENABLE, 0, 0, 0, 0);
-			ok &= !raw_syscall(__NR_ioctl, perf_fd, PERF_EVENT_IOC_DISABLE, 0, 0, 0, 0);
-			close(perf_fd);
-		}
-		CHECK(ioctl_perf_event_enable, ok);
+	int perf_fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK);
+	int enabled = 0;
+	if (perf_fd >= 0) {
+		enabled = !raw_syscall(__NR_ioctl, perf_fd, PERF_EVENT_IOC_ENABLE, 0, 0, 0, 0);
+		enabled &= !raw_syscall(__NR_ioctl, perf_fd, PERF_EVENT_IOC_DISABLE, 0, 0, 0, 0);
+		close(perf_fd);
 	}
+	CHECK(ioctl_perf_event_enable, enabled);
 
 	close(pipefds[0]);
 	close(pipefds[1]);

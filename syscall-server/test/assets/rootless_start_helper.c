@@ -22,57 +22,57 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#if defined(BPFTIME_CUSTOM_START)
-
+#ifdef BPFTIME_CUSTOM_START
 #include "raw_syscall.h"
+#define status_call kernel_call
+#else
+#define status_call syscall
+#endif
 
-static void raw_exit(int code)
-{
-	kernel_call(SYS_exit_group, code, 0, 0, 0, 0, 0);
-}
-
-/* Freestanding entry: the dynamic loader still runs LD_PRELOAD constructors
- * before transferring here, but glibc __libc_start_main is never invoked. */
-void
-_start(void)
+// Use the same status snapshot and field selection in both startup modes.
+static int report_status(void)
 {
 	char buf[4096];
-	long fd = kernel_call(SYS_openat, AT_FDCWD, (long)"/proc/self/status",
-			      O_RDONLY, 0, 0, 0);
+	long fd = status_call(SYS_openat, AT_FDCWD, (long)"/proc/self/status", O_RDONLY, 0, 0, 0);
 	if (fd < 0)
-		raw_exit(3);
-	long n = kernel_call(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+		return 3;
+	long n = status_call(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
 	if (n <= 0)
-		raw_exit(4);
-	buf[n] = '\0';
+		return 4;
 
-	static const char needle[] = "Seccomp";
+	buf[n] = '\n';
 	int found = 0;
 	for (long start = 0, end; start < n; start = end + 1) {
 		end = start;
-		while (end < n && buf[end] != '\n')
+		while (buf[end] != '\n')
 			end++;
+
 		long j = 0;
-		while (start + j < end && needle[j] && buf[start + j] == needle[j])
+		while (j < 7 && buf[start + j] == "Seccomp"[j])
 			j++;
-		if (!needle[j]) {
-			buf[end] = '\n';
-			kernel_call(SYS_write, STDOUT_FILENO, (long)&buf[start],
+		if (j == 7) {
+			status_call(SYS_write, STDOUT_FILENO, (long)&buf[start],
 				    end - start + 1, 0, 0, 0);
 			found = 1;
 		}
 	}
-	raw_exit(found ? 0 : 5);
+	return found ? 0 : 5;
+}
+
+#ifdef BPFTIME_CUSTOM_START
+
+/* Freestanding entry: the dynamic loader still runs LD_PRELOAD constructors
+ * before transferring here, but glibc __libc_start_main is never invoked. */
+void _start(void)
+{
+	kernel_call(SYS_exit_group, report_status(), 0, 0, 0, 0, 0);
 }
 
 #else
 
-#include <stdio.h>
 #include <dlfcn.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <pthread.h>
-#include "preload_test.h"
 #include "map_test.h"
 
 static pthread_barrier_t ready;
@@ -90,77 +90,61 @@ static void *early_dup(void *unused)
 static void *create_map(void *unused)
 {
 	(void)unused;
-	int fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
+	int fd = u64_array(1);
 	if (fd < 0)
 		return (void *)(intptr_t)1;
 	close(fd);
 	return NULL;
 }
 
-int
-main(int argc, char **argv)
+static int inject(const char *path)
 {
-	if (argc == 3 && strcmp(argv[1], "inject") == 0) {
-		int enable = getenv("BPFTIME_GO_SECCOMP") != NULL;
-		unsetenv("BPFTIME_GO_SECCOMP");
-		void *server = dlopen(argv[2], RTLD_NOW | RTLD_NODELETE);
-		if (!server)
-			_exit(6);
-		void (*entry)(const char *, int *) =
-			dlsym(server, "bpftime_syscall_server_main");
-		if (!entry)
-			_exit(7);
-		pthread_t early;
-		if (enable) {
-			server_dup = dlsym(server, "dup");
-			if (!server_dup || pthread_barrier_init(&ready, NULL, 2) ||
-			    pthread_create(&early, NULL, early_dup, NULL))
-				_exit(11);
-			setenv("BPFTIME_GO_SECCOMP", "1", 1);
-		}
-		int resident = 0;
-		entry("", &resident);
-		if (resident != 1)
-			_exit(8);
-		if (enable) {
-			pthread_t thread;
-			void *result = NULL;
-			/* The early thread has no filter. Both copies must be usable
-			 * through the notification worker after the original closes. */
-			map_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0);
-			pthread_barrier_wait(&ready);
-			int copy = server_dup(map_fd);
-			if (pthread_join(early, NULL) || close(map_fd))
-				_exit(9);
-			uint32_t key = 0;
-			uint64_t value = 42, seen = 0;
-			if (map_update(alias, &key, &value, BPF_ANY) ||
-			    map_lookup(copy, &key, &seen) || seen != value ||
-			    close(alias) || close(copy))
-				_exit(12);
-			if (pthread_create(&thread, NULL, create_map, NULL) ||
-			    pthread_join(thread, &result) || result)
-				_exit(10);
-		}
-		dlclose(server);
-	}
+	int enable = getenv("BPFTIME_GO_SECCOMP") != NULL;
+	unsetenv("BPFTIME_GO_SECCOMP");
+	void *server = dlopen(path, RTLD_NOW | RTLD_NODELETE);
+	REQUIRE(server, 6);
+	void (*entry)(const char *, int *) = dlsym(server, "bpftime_syscall_server_main");
+	REQUIRE(entry, 7);
 
-	FILE *status = fopen("/proc/self/status", "r");
-	if (status == NULL)
-		_exit(3);
-	char line[256];
-	int found = 0;
-	while (fgets(line, sizeof(line), status) != NULL) {
-		if (strncmp(line, "Seccomp", 7) == 0) {
-			fputs(line, stdout);
-			found = 1;
-		}
+	pthread_t early;
+	if (enable) {
+		server_dup = dlsym(server, "dup");
+		REQUIRE(server_dup && !pthread_barrier_init(&ready, NULL, 2), 11);
+		REQUIRE(!pthread_create(&early, NULL, early_dup, NULL), 11);
+		setenv("BPFTIME_GO_SECCOMP", "1", 1);
 	}
+	int resident = 0;
+	entry("", &resident);
+	REQUIRE(resident == 1, 8);
+
+	if (enable) {
+		/* The early thread has no filter. Both copies must be usable
+		 * through the notification worker after the original closes. */
+		map_fd = u64_array(1);
+		pthread_barrier_wait(&ready);
+		int copy = server_dup(map_fd);
+		REQUIRE(!pthread_join(early, NULL) && !close(map_fd), 9);
+		uint32_t key = 0;
+		uint64_t value = 42, seen = 0;
+		REQUIRE(!map_update(alias, &key, &value, BPF_ANY), 12);
+		REQUIRE(!map_lookup(copy, &key, &seen) && seen == value, 12);
+		REQUIRE(!close(alias) && !close(copy), 12);
+
+		pthread_t thread;
+		void *result = NULL;
+		REQUIRE(!pthread_create(&thread, NULL, create_map, NULL), 10);
+		REQUIRE(!pthread_join(thread, &result) && !result, 10);
+	}
+	dlclose(server);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	int error = argc == 3 && !strcmp(argv[1], "inject") ? inject(argv[2]) : 0;
 	/* Like Go, skip glibc teardown while detached seccomp workers
 	 * still use the context. This tests startup only. */
-	if (found)
-		fflush(stdout);
-	_exit(found ? 0 : 5);
+	_exit(error ? error : report_status());
 }
 
 #endif

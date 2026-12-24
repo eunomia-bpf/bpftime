@@ -11,7 +11,6 @@
 #include <sys/file.h>
 #include <sys/un.h>
 #include <sys/time.h>
-#include <errno.h>
 #include <fcntl.h>
 #include "preload_test.h"
 #include <limits.h>
@@ -20,37 +19,26 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
-#define REQUIRE_IO(expr, op, code) do { \
-	if (!(expr)) { perror(op); return (code); } \
-} while (0)
+enum fd_kind { SYNTHETIC, EVENTFD };
 
-static int global_shm_exists(void)
-{
-	const char *shm_name = getenv("BPFTIME_GLOBAL_SHM_NAME");
-	char path[512];
-	REQUIRE(shm_name && *shm_name, 0);
-	int n = snprintf(path, sizeof(path), "/dev/shm/%s", shm_name);
-	return n >= 0 && (size_t)n < sizeof(path) && !access(path, F_OK);
-}
 // Reads the /proc/self/fd symlink of `fd` into target (NUL-terminated).
-static int read_fd_link(int fd, char *target, size_t cap)
+static int fd_matches(int fd, enum fd_kind kind)
 {
-	char proc_path[64];
+	char proc_path[64], target[PATH_MAX];
 	int n = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
 	REQUIRE(n >= 0 && (size_t)n < sizeof(proc_path), 0);
-	ssize_t len = readlink(proc_path, target, cap - 1);
+	ssize_t len = readlink(proc_path, target, sizeof(target) - 1);
 	REQUIRE_IO(len >= 0, "readlink", 0);
 	target[len] = '\0';
-	return 1;
+
+	if (kind == EVENTFD)
+		return !strcmp(target, "anon_inode:[eventfd]");
+
+	// Synthetic files are materialized once as regular 0400 files in a private
+	// per-process directory.
+	return strstr(target, "/bpftime-synthetic-fs-") && !strstr(target, " (deleted)");
 }
-// Synthetic files are materialized once as regular 0400 files in a private
-// per-process directory.
-static int fd_is_cached_synthetic_file(int fd)
-{
-	char target[PATH_MAX];
-	return read_fd_link(fd, target, sizeof(target)) &&
-	       strstr(target, "/bpftime-synthetic-fs-") && !strstr(target, " (deleted)");
-}
+
 // The interposer falls back to the host libc path when startup SHM allocation
 // fails.
 static int trigger_startup(void)
@@ -58,10 +46,7 @@ static int trigger_startup(void)
 	int fd = open("/dev/null", O_RDONLY);
 	REQUIRE(fd >= 0, 101);
 	char byte;
-	if (read(fd, &byte, 0) != 0) {
-		close(fd);
-		return 102;
-	}
+	REQUIRE(read(fd, &byte, 0) == 0, 102, close(fd));
 	fd = syscall(__NR_memfd_create, "bpftime-shm-allocation-test", 0);
 	REQUIRE(fd >= 0, 104);
 	close(fd);
@@ -70,7 +55,8 @@ static int trigger_startup(void)
 	fclose(file);
 	return 100;
 }
-static int trigger_startup_ok(void)
+
+static int trigger_startup_ok(int wait)
 {
 	// The first successful open includes the console capability probe.
 	errno = EDOM;
@@ -78,12 +64,15 @@ static int trigger_startup_ok(void)
 	REQUIRE(fd >= 0, 101);
 	int open_errno = errno;
 	REQUIRE(!close(fd) && open_errno == EDOM && errno == EDOM, 106);
-	return getenv("BPFTIME_USED") && global_shm_exists() ? 0 : 102;
-}
-static int trigger_startup_wait(void)
-{
-	int err = trigger_startup_ok();
-	REQUIRE(!err, err);
+
+	const char *shm = getenv("BPFTIME_GLOBAL_SHM_NAME");
+	char path[512];
+	REQUIRE(getenv("BPFTIME_USED") && shm && *shm, 102);
+	int n = snprintf(path, sizeof(path), "/dev/shm/%s", shm);
+	REQUIRE(n >= 0 && (size_t)n < sizeof(path) && !access(path, F_OK), 102);
+	if (!wait)
+		return 0;
+
 	const char *ready_file = getenv("BPFTIME_HELPER_READY_FILE"),
 		   *release_file = getenv("BPFTIME_HELPER_RELEASE_FILE");
 	REQUIRE(ready_file && release_file, 103);
@@ -97,6 +86,7 @@ static int trigger_startup_wait(void)
 	}
 	return 105;
 }
+
 static int trigger_synthetic_file_caching(void)
 {
 	const char *type = "/sys/bus/event_source/devices/uprobe/type";
@@ -105,46 +95,41 @@ static int trigger_synthetic_file_caching(void)
 	char buf[64];
 	int fd = open(type, flags, 0);
 	REQUIRE_IO(fd >= 0, "open", 11);
-	REQUIRE(fd_is_cached_synthetic_file(fd), 12);
+	REQUIRE(fd_matches(fd, SYNTHETIC), 12);
 	REQUIRE(fcntl(fd, F_GETFD) & FD_CLOEXEC, 13);
 	REQUIRE_IO(read(fd, buf, sizeof(buf)) >= 0, "read", 14);
 	close(fd);
 	FILE *fp = fopen(retprobe, "re");
 	REQUIRE_IO(fp, "fopen", 15);
-	REQUIRE(fd_is_cached_synthetic_file(fileno(fp)), 16);
+	REQUIRE(fd_matches(fileno(fp), SYNTHETIC), 16);
 	REQUIRE(fcntl(fileno(fp), F_GETFD) & FD_CLOEXEC, 17);
 	REQUIRE_IO(fgets(buf, sizeof(buf), fp) || !ferror(fp), "fgets", 18);
 	fclose(fp);
 	// LFS callers such as libbpf use the 64-bit names.
 	fd = open64(type, flags);
-	REQUIRE(fd >= 0 && fd_is_cached_synthetic_file(fd), 19);
+	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 19);
 	close(fd);
 	fd = openat64(AT_FDCWD, type, flags);
-	REQUIRE(fd >= 0 && fd_is_cached_synthetic_file(fd), 20);
+	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 20);
 	close(fd);
 	return 0;
 }
-static int fd_is_eventfd(int fd)
-{
-	char target[128];
-	return read_fd_link(fd, target, sizeof(target)) &&
-	       strcmp(target, "anon_inode:[eventfd]") == 0;
-}
+
 static int check_perf_dummy_passthrough(void)
 {
-	int dummy_fd = software_event(.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1);
-	if (dummy_fd >= 0) {
-		int emulated = fd_is_eventfd(dummy_fd);
-		close(dummy_fd);
-		REQUIRE(!emulated, 21);
+	int fd = software_event(.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1);
+	if (fd >= 0) {
+		REQUIRE(!fd_matches(fd, EVENTFD), 21, close(fd));
+		close(fd);
 	}
-	int out_fd = software_event(.config = PERF_COUNT_SW_BPF_OUTPUT,
-				    .sample_type = PERF_SAMPLE_RAW);
-	REQUIRE(out_fd >= 0, 22);
-	int ok = fd_is_eventfd(out_fd);
-	close(out_fd);
-	return ok ? 0 : 23;
+
+	fd = software_event(.config = PERF_COUNT_SW_BPF_OUTPUT, .sample_type = PERF_SAMPLE_RAW);
+	REQUIRE(fd >= 0, 22);
+	REQUIRE(fd_matches(fd, EVENTFD), 23, close(fd));
+	close(fd);
+	return 0;
 }
+
 static int trigger_perf_mmap(void)
 {
 	int fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK,
@@ -155,18 +140,18 @@ static int trigger_perf_mmap(void)
 	errno = E2BIG;
 	void *buffer =
 		mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (buffer != MAP_FAILED || errno != ENOMEM) {
-		fprintf(stderr, "mmap=%p errno=%d\n", buffer, errno);
-		return 3;
-	}
+	REQUIRE(buffer == MAP_FAILED && errno == ENOMEM, 3,
+		fprintf(stderr, "mmap=%p errno=%d\n", buffer, errno));
 	return 0;
 }
+
 static int check_sigusr1_default(void)
 {
 	struct sigaction action;
 	REQUIRE(!sigaction(SIGUSR1, NULL, &action), 105);
 	return action.sa_handler == SIG_DFL ? 100 : 106;
 }
+
 static int check_agent_dlopen(void)
 {
 	const char *path = getenv("BPFTIME_TEST_AGENT_LIBRARY");
@@ -182,6 +167,7 @@ static int check_agent_dlopen(void)
 	REQUIRE(!dlclose(agent), 111);
 	return check_sigusr1_default();
 }
+
 static volatile sig_atomic_t host_signal_seen;
 static void host_signal(int sig)
 {
@@ -192,10 +178,12 @@ __attribute__((constructor)) static void install_host_signal(void)
 	if (getenv("BPFTIME_TEST_HOST_SIGNAL"))
 		signal(SIGUSR1, host_signal);
 }
-static int agent_ipc(const char *req, char *resp, size_t cap)
+
+// A NULL request only probes connectivity. Include the NUL for an exact reply.
+static int ipc(const char *req, const char *expected, size_t length)
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	REQUIRE(fd >= 0, -1);
+	REQUIRE(fd >= 0, req ? 0 : -1);
 	struct timeval timeout = { 2, 0 };
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -204,21 +192,17 @@ static int agent_ipc(const char *req, char *resp, size_t cap)
 	int connected =
 		connect(fd, (struct sockaddr *)&addr,
 			offsetof(struct sockaddr_un, sun_path) + 1 + len) == 0;
-	memset(resp, 0, cap);
+	char resp[32] = { 0 };
 	if (connected && req &&
 	    (send(fd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req) ||
 	     shutdown(fd, SHUT_WR) != 0 ||
-	     recv(fd, resp, cap - 1, MSG_WAITALL) <= 0))
+	     recv(fd, resp, sizeof(resp) - 1, MSG_WAITALL) <= 0))
 		resp[0] = '\0';
 	close(fd);
-	return connected;
+	return connected && (!req || !strncmp(resp, expected, length));
 }
-static int agent_ok(const char *req)
-{
-	char response[32];
-	return agent_ipc(req, response, sizeof(response)) == 1 &&
-	       !strcmp(response, "ok\n");
-}
+
+#define ipc_ok(req) ipc(req, "ok\n", sizeof("ok\n"))
 
 static int check_agent_policy(void)
 {
@@ -247,8 +231,7 @@ static int check_agent_policy(void)
 		threads += entry->d_name[0] != '.';
 	closedir(tasks);
 	REQUIRE(threads == 1 + enabled, 4);
-	char response[32];
-	int connected = agent_ipc(NULL, response, sizeof(response));
+	int connected = ipc(NULL, NULL, 0);
 	REQUIRE(connected >= 0, 5);
 	if (!enabled || !connected)
 		return connected != enabled;
@@ -259,30 +242,32 @@ static int check_agent_policy(void)
 		 getenv("BPFTIME_GLOBAL_SHM_NAME"));
 	int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
 	int locked = lock_fd >= 0 && !flock(lock_fd, LOCK_EX);
-	agent_ipc("refresh ", response, sizeof(response));
+	int rejected = ipc("refresh ", "err refresh", 11);
 	if (lock_fd >= 0)
 		close(lock_fd);
-	int refreshed = agent_ok("refresh ");
-	int detached = agent_ok("detach");
+	int refreshed = ipc_ok("refresh ");
+	int detached = ipc_ok("detach");
 	REQUIRE(locked, 9);
-	REQUIRE(!strncmp(response, "err refresh", 11), 10);
+	REQUIRE(rejected, 10);
 	REQUIRE_IO(refreshed, "open", 11);
 	return detached ? 0 : 7;
 }
+
 static int detach_wait(void)
 {
 	char byte;
-	REQUIRE(agent_ok("detach") && write(1, "x", 1) == 1, 1);
+	REQUIRE(ipc_ok("detach") && write(1, "x", 1) == 1, 1);
 	ssize_t n = read(0, &byte, 1);
-	return n != 0 && (n != 1 || !agent_ok("refresh "));
+	return n != 0 && (n != 1 || !ipc_ok("refresh "));
 }
+
 static int fork_wait(void)
 {
 	// Only the parent reads stdin until it exits and closes the pipe.
 	int gate[2];
 	char byte;
-	REQUIRE(!pipe(gate), 1);
-	pid_t pid = fork();
+	pid_t pid;
+	REQUIRE(!fork_with_gate(gate, &pid), 1);
 	REQUIRE(pid >= 0, 2);
 	if (pid) {
 		close(gate[0]);
@@ -295,20 +280,21 @@ static int fork_wait(void)
 		_exit(3);
 	_exit(read(0, &byte, 1) != 1 || write(1, &byte, 1) != 1);
 }
+
 int main(int argc, char **argv)
 {
-	static const struct test_case cases[] = {
-		{ "agent-policy", check_agent_policy },
-		{ "detach-wait", detach_wait },
-		{ "fork-wait", fork_wait },
-		{ "startup", trigger_startup },
-		{ "startup-ok", trigger_startup_ok },
-		{ "startup-wait", trigger_startup_wait },
-		{ "synthetic-fs", trigger_synthetic_file_caching },
-		{ "perf-mmap", trigger_perf_mmap },
-		{ "perf-dummy", check_perf_dummy_passthrough },
-		{ "check-sigusr1", check_sigusr1_default },
-		{ "agent-dlopen", check_agent_dlopen },
-	};
-	return run_case(argc, argv, cases, ARRAY_SIZE(cases));
+	REQUIRE(argc == 2, 64);
+
+	RUN_CASE("agent-policy", check_agent_policy());
+	RUN_CASE("detach-wait", detach_wait());
+	RUN_CASE("fork-wait", fork_wait());
+	RUN_CASE("startup", trigger_startup());
+	RUN_CASE("startup-ok", trigger_startup_ok(0));
+	RUN_CASE("startup-wait", trigger_startup_ok(1));
+	RUN_CASE("synthetic-fs", trigger_synthetic_file_caching());
+	RUN_CASE("perf-mmap", trigger_perf_mmap());
+	RUN_CASE("perf-dummy", check_perf_dummy_passthrough());
+	RUN_CASE("check-sigusr1", check_sigusr1_default());
+	RUN_CASE("agent-dlopen", check_agent_dlopen());
+	return 64;
 }
