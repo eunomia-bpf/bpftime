@@ -36,12 +36,9 @@ static mut OUTPUT: Output = Output {
 };
 #[allow(unsafe_code)]
 fn with_output(f: impl FnOnce(&mut Output)) {
-    if !BUSY.swap(true, Acquire) {
-        // Only the successful exchange may borrow the batch, including setup.
-        let output = &raw mut OUTPUT;
-        f(unsafe { &mut *output });
-        BUSY.store(false, Release);
-    }
+    // Nested writes skip the batch. Only the winner borrows the buffer.
+    let output = &raw mut OUTPUT;
+    try_with(&BUSY, || f(unsafe { &mut *output }))
 }
 
 // The compiled logger probes stdout before accepting the configured sink.
@@ -280,9 +277,7 @@ mod tests {
                 }
                 "busy" => {
                     message(2, b"first");
-                    BUSY.store(true, Release);
-                    message(2, b"busy");
-                    BUSY.store(false, Release);
+                    with_output(|_| message(2, b"busy"));
                     message(2, b"last");
                     drain(false);
                     "[info] first\n[info] last\n"

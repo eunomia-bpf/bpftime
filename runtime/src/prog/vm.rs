@@ -138,11 +138,9 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
     let slot = some_or_return!(p.helpers.get_mut(id as usize), INVALID);
     // The live VM retains the supplied label and function until destruction.
-    let rc = unsafe {
-        let vm = some_or_return!(p.vm.cast::<Vm>().as_mut(), -1);
-        let name = if name.is_null() { c"".as_ptr() } else { name };
-        vm.register(id, CStr::from_ptr(name), func)
-    };
+    let vm = some_or_return!(unsafe { p.vm.cast::<Vm>().as_mut() }, -1);
+    let name = if name.is_null() { c"".as_ptr() } else { name };
+    let rc = unsafe { vm.register(id, CStr::from_ptr(name), func) };
     if rc == 0 {
         p.signal_ready.store(false, Release);
         *slot = audit::registered(signal_safe(id, func.cast()));

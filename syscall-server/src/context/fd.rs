@@ -2,7 +2,7 @@
 //! Each live handle reserves a host descriptor. Links retain their
 //! programs, which in turn retain the maps used by their instructions.
 use super::*;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64};
+use core::sync::atomic::{fence, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
 
@@ -56,11 +56,13 @@ pub(super) fn create_available(
 
 fn dispose(fd: i32) {
     local_epoll::on_replace(fd, null_mut());
-    unsafe { bpftime_close(fd) }
+    bpftime_close(fd)
 }
 
 // Serialize replacement and retrieval of the previous owned inner fd.
+// The guard never spans disposal, which can re-enter descriptor handling.
 static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
+
 fn outer(fd: i32) -> Option<MapAttr> {
     handler_fields(fd, 1, |h| h.attr).filter(|a| matches!(a.ty, 12 | 13))
 }
@@ -76,14 +78,14 @@ pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, fla
         let src = unsafe { value.cast::<i32>().read_unaligned() };
         return_if!(!is_map(src), -EBADF);
         // Both duplication paths reserve the destination before installing a map.
-        new = with_fd(|to| unsafe { maps_dup(src, to) });
+        new = with_fd(|to| maps_dup(src, to));
         return_if!(new < 0, new);
     }
-    let (old, rc) = with_lock(&INNER_LOCK, || {
-        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
-        let replacement = value.map_or(null_mut(), |_| (&raw mut new).cast());
-        (old, apply(replacement))
-    });
+    let replacement = value.map_or(null_mut(), |_| (&raw mut new).cast());
+    let guard = lock(&INNER_LOCK, 1);
+    let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
+    let rc = apply(replacement);
+    drop(guard);
     dispose_inner(if rc < 0 { new } else { old });
     rc
 }
@@ -101,10 +103,11 @@ fn release_inner(fd: i32) {
     let key = buf.as_ref().map_or(stack.as_mut_ptr(), |m| m.as_ptr());
     let mut prev = null_mut();
     // Both cursors use the key-sized storage above.
-    while let Some(old) = with_lock(&INNER_LOCK, || unsafe {
-        (bpftime_map_apply(fd, 4, prev, key, 0, false) == 0)
-            .then(|| bpftime_map_lookup_elem_with_origin(fd, key, false) as i32)
-    }) {
+    loop {
+        let guard = lock(&INNER_LOCK, 1);
+        return_if!(unsafe { bpftime_map_apply(fd, 4, prev, key, 0, false) } != 0);
+        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
+        drop(guard);
         prev = key;
         dispose_inner(old);
     }
@@ -115,7 +118,7 @@ pub(super) fn pass_through() -> bool {
     // A plain close or dup must never wait for startup or drain the log.
     return_if!(STATE.load(Acquire) != 2, true);
     return_if!(!bpftime_global_shm_is_initialized(), true);
-    return_if!(LISTENER.load(Acquire) < 0, false);
+    return_if!(LISTENER.load(Acquire).cast_signed() < 0, false);
     // Threads predating installation still see the real pid. The filter
     // answers this tagged getpid locally, including on inheriting threads.
     let pid = unsafe { raw(GETPID, FILTER_PROBE, 0, 0, 0, 0, 0) };
@@ -187,7 +190,7 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     // A runtime dup already hid its destination. Only a host dup leaves a live map.
     local_epoll::on_replace(to, ring);
     if !kernel() && is_map(to) {
-        unsafe { bpftime_unpublish(to) };
+        bpftime_unpublish(to);
     }
     rc
 }
@@ -213,7 +216,7 @@ pub(super) fn dup(fd: i32, args: Option<(i32, i64)>, worker: bool) -> Option<i32
         _ => fcntl(fd, cmd, min),
     };
     return_if!(kernel() || !is_map(fd), Some(acquire(arg)));
-    let install = |to| unsafe { maps_dup(fd, to) };
+    let install = |to| maps_dup(fd, to);
     Some(create_available(arg, acquire, install))
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

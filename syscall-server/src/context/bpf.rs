@@ -218,8 +218,7 @@ fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     let tls = helper_tls();
     // An active execution already has a tail-call cache on this thread.
     return_if!(tls.is_null() || !unsafe { (*tls).cache }.is_null());
-    let enabled =
-        |id| id <= 0 || id == tid as i32 || (tid == 0 && id == unsafe { identity() as i32 });
+    let enabled = |id| id <= 0 || id == tid as i32 || (tid == 0 && id == identity() as i32);
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw && !enabled_event_target(target).is_some_and(enabled) {

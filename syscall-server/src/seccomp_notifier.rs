@@ -69,13 +69,8 @@ fn send(fd: i64, mut resp: Response) {
     }
 }
 unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
-    let fd = loop {
-        match LISTENER.load(Acquire) {
-            -2 => return null_mut(),
-            -1 => wait_word(LISTENER.as_ptr().cast(), (-1i32) as u32),
-            n => break i64::from(n),
-        }
-    };
+    let fd = i64::from(wait_while(&LISTENER, u32::MAX).cast_signed());
+    return_if!(fd < 0, null_mut());
     loop {
         let mut req = Request::default();
         match unsafe { raw(IOCTL, fd, RECV, &raw mut req as i64, 0, 0, 0) } {
@@ -156,8 +151,8 @@ pub(super) fn enabled() -> bool {
 pub(super) fn install() -> bool {
     return_if!(!enabled(), false);
     let fd = listen();
-    LISTENER.store(fd.unwrap_or(-2), Release);
-    wake_word(LISTENER.as_ptr().cast(), i32::MAX);
+    LISTENER.store(fd.unwrap_or(-2).cast_unsigned(), Release);
+    wake(&LISTENER, true);
     return_if!(fd.is_none(), false);
     log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
     true

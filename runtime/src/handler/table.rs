@@ -5,11 +5,7 @@ use crate::{
     helper::{render, valid_buffer},
     map::{Data, Key},
     prog::instruction_bytes,
-    shm::{
-        handler_manager as hm,
-        lock::{self, ShmLock},
-        pid_set, segment, session,
-    },
+    shm::{handler_manager as hm, pid_set, segment, session},
     sys::{EBUSY, ENOMEM, ENOSPC},
     *,
 };
@@ -72,15 +68,12 @@ pub(crate) unsafe fn defaults() {
 }
 pub(crate) unsafe fn initialize_global_shm(mode: i32, external_btf: bool) -> Result<(), i32> {
     // The lifecycle owner has quiesced all users of both configs and the mapping.
-    unsafe {
-        return_if!(!detach_global_shm(), Err(-EBUSY as i32));
-        defaults();
-
-        session::GENERATION.fetch_add(1, AcqRel);
-        let mut cfg = (&raw const LOCAL).read().assume_init();
-        cfg.external_btf = external_btf;
-        sys::shm::start(mode, name_bytes(shm_name()), cfg)?;
-    }
+    return_if!(!unsafe { detach_global_shm() }, Err(-EBUSY as i32));
+    unsafe { defaults() };
+    session::GENERATION.fetch_add(1, AcqRel);
+    let mut cfg = unsafe { (&raw const LOCAL).read().assume_init() };
+    cfg.external_btf = external_btf;
+    unsafe { sys::shm::start(mode, name_bytes(shm_name()), cfg) }?;
     MODE.store(mode, Release);
     session::INITIALIZED.store(true, Release);
     Ok(())
@@ -271,7 +264,7 @@ pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
     segment::deallocate(old);
     view.offset(off)
 }
-pub unsafe fn bpftime_unpublish(fd: i32) {
+pub fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None)
 }
 pub(crate) fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
@@ -299,15 +292,15 @@ impl Mapped {
                 segment::deallocate(h.data());
                 object(h).map_or((), |(p, _)| segment::deallocate(p))
             }
-            4 => unsafe {
+            4 => {
                 if let Some(p) = h.perf() {
-                    let event = &*p;
+                    let event = unsafe { &*p };
                     segment::deallocate(event.buffer().unwrap_or_default().0);
-                    event.write_lock.destroy();
+                    unsafe { event.write_lock.destroy() };
                     segment::deallocate(p.cast())
                 }
                 release_name(h.spill);
-            },
+            }
             _ => {}
         }
     }
@@ -368,12 +361,10 @@ impl Handler {
         self.offset = view.allocate(self.len, 8).ok_or(-ENOMEM as i32)?;
         let mem = view.offset(self.offset);
         // Fresh, aligned and private until the slot is published.
-        unsafe {
-            let p = &mut *mem.cast::<PerfData>();
-            (p.cpu, p.config, p.sample_type) = (self.id, self.value as i64, self.aux as i32);
-            (p.target_pid, p.pagesize) = ((-1).into(), view.page);
-            return_if!(p.write_lock.init(), Ok(()));
-        }
+        let p = unsafe { &mut *mem.cast::<PerfData>() };
+        (p.cpu, p.config, p.sample_type) = (self.id, self.value as i64, self.aux as i32);
+        (p.target_pid, p.pagesize) = ((-1).into(), view.page);
+        return_if!(unsafe { p.write_lock.init() }, Ok(()));
         segment::deallocate(mem);
         Err(-ENOMEM as i32)
     }
@@ -445,7 +436,7 @@ pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, n: usize) -> i32 {
     let p = some_or_return!(h.perf(), -sys::ENOTSUP as i32);
     let p = unsafe { &*p };
     let ring = status!(shm::perf::admit(n, p.ring()));
-    let Some(_guard) = p.write_lock.try_lock_bounded(128) else {
+    let Ok(_guard) = p.write_lock.acquire_with_retries(128) else {
         p.lost_records.fetch_add(1, Relaxed);
         return -EBUSY as i32;
     };
@@ -494,12 +485,10 @@ pub(crate) unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(null_mut()), false);
     if session::INITIALIZED.swap(false, AcqRel) {
-        unsafe {
-            if let Some((d, h)) = storage::device().zip(mapped()) {
-                (d.before_unmap)(h.offset(0));
-            }
-            segment::close_session();
+        if let Some((d, h)) = storage::device().zip(mapped()) {
+            unsafe { (d.before_unmap)(h.offset(0)) };
         }
+        unsafe { segment::close_session() };
     }
     MODE.store(0, Release);
     true
@@ -533,7 +522,7 @@ pub unsafe extern "C" fn bpftime_publish_prog(
         Ok(h)
     })
 }
-pub unsafe fn maps_dup(old: i32, new: i32) -> i32 {
+pub fn maps_dup(old: i32, new: i32) -> i32 {
     return_if!(old == new && new >= 0, INVALID);
     return_if!(!is_map(old), -sys::EBADF);
     let mut h = Handler::new(1, &[]);
@@ -602,12 +591,6 @@ pub fn map_type(fd: i32) -> i32 {
 pub fn set_event_enabled(fd: i32, value: bool) -> i32 {
     let h = some_or_return!(get(fd, 4), MISSING);
     perf_set_enabled(Some(&h.enabled), value)
-}
-pub fn bpftime_shm_lock_try_acquire(m: &ShmLock) -> bool {
-    m.take().map(core::mem::forget).is_some()
-}
-pub fn bpftime_shm_lock_trylock_skips() -> u64 {
-    lock::SHM_TRYLOCK_SKIPS.load(Relaxed)
 }
 pub fn bpftime_capacity() -> usize {
     table().len()

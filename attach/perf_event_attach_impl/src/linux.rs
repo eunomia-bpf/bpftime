@@ -47,19 +47,17 @@ unsafe fn drain_async() -> usize {
     return_if!(tls.is_null(), 0);
     let mut drained = 0;
     for i in 0..ring.capacity as i32 {
-        let Some(slot) = (unsafe { ring_slot(raw_ring, i).as_ref() }) else {
-            continue;
-        };
-        let s = &slot.frame;
-        if s.ready.load(Acquire) == 0 {
+        // Until we hold the lease a producer may still be writing the payload.
+        let slot = ring_slot(raw_ring, i);
+        if slot.is_null() {
             continue;
         }
-        let Some(_guard) = slot.lock.take() else {
+        let lock = unsafe { &(*slot).lock };
+        let Some(_guard) = lock.take_if(|| unsafe { (*slot).frame.ready.load(Acquire) } != 0)
+        else {
             continue;
         };
-        if s.ready.load(Acquire) == 0 {
-            continue;
-        }
+        let s = unsafe { &(*slot).frame };
         if s.executing.load(Relaxed) != 0 {
             ring.dead_skipped.fetch_add(1, Relaxed);
         } else {
@@ -183,13 +181,8 @@ impl Sampler {
         unsafe { self.state.get().drop_in_place() };
     }
     fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        return_if!(self.busy.swap(true, Acquire), T::default());
         // Only the thread that acquired busy may borrow the state.
-        let result = f(unsafe { &mut *self.state.get() });
-        // Acquire a concurrent finish request before the caller checks for
-        // shutdown. If we release first, finish itself takes ownership.
-        self.busy.swap(false, AcqRel);
-        result
+        try_with(&self.busy, || f(unsafe { &mut *self.state.get() }))
     }
     pub fn counts(&self) -> (usize, usize) {
         self.with(|v| (v.entries.len(), v.activity.len()))

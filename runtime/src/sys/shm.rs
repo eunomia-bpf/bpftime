@@ -2,11 +2,10 @@
 //! Map a POSIX segment at setup. Only the exclusive creator sizes it.
 
 use crate::map::Data;
-use crate::shm::{lock, segment, session};
+use crate::shm::{lock::ShmLock, segment, session};
 use crate::{AsyncRing, AsyncSlot, Handler, RuntimeConfig};
 use core::ptr;
 use core::sync::atomic::{Ordering::*, *};
-use lock::ShmLock;
 use segment::{Header, MAGIC};
 /// Check a typed range before doing pointer arithmetic. The caller owns
 /// initialization, publication and the lifetime of the resulting borrow.
@@ -33,7 +32,7 @@ impl<'a, T> View<'a, T> {
         return_if!(offset < size_of::<T>(), None);
         let bytes = len.checked_mul(size_of::<U>())?;
         // An empty trailing array still requires U alignment but occupies no bytes.
-        let p = crate::sys::span::<[U; 0]>(self.1, self.2, offset, bytes)?.cast::<U>();
+        let p = span::<[U; 0]>(self.1, self.2, offset, bytes)?.cast::<U>();
         Some(unsafe { core::slice::from_raw_parts(p, len) })
     }
     #[inline(always)]
@@ -213,11 +212,9 @@ unsafe fn create(h: &Mapped) -> Option<()> {
     let off = h.allocate(bytes, 8)?;
     let r = h.offset(off).cast::<AsyncRing>();
     // The private allocation covers the ring followed by n zeroed slots.
-    unsafe {
-        (*r).init(h, n as u32, rules);
-        let slots = core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n);
-        return_if!(!slots.iter().all(|s| s.lock.init()), None);
-    }
+    unsafe { (*r).init(h, n as u32, rules) };
+    let slots = unsafe { core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n) };
+    return_if!(!slots.iter().all(|s| unsafe { s.lock.init() }), None);
     h.ring.store(off, Relaxed);
     Some(())
 }
@@ -244,8 +241,8 @@ pub(crate) unsafe fn ring_unlock(i: i32) {
 }
 /// Caller owns the corresponding vCPU lease on this thread.
 pub(crate) unsafe fn release_vcpu(cpu: i32) {
-    if let Some(h) = mapped() {
-        lock::release_slot(h.vcpus(), cpu, |m| unsafe { m.release() })
+    if let Some(lock) = mapped().and_then(|h| h.vcpus().get(cpu as usize)) {
+        unsafe { lock.release() }
     }
 }
 #[cfg(target_os = "linux")]
@@ -260,8 +257,13 @@ unsafe extern "C" {
     #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
     safe fn fstat(fd: i32, stat: &mut [i64; 18]) -> i32;
     pub fn munmap(addr: Data, len: usize) -> i32;
-    pub safe fn close(fd: i32) -> i32;
+    #[link_name = "close"]
+    fn libc_close(fd: i32) -> i32;
     fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Data;
+}
+#[cfg(target_os = "macos")]
+pub fn close(fd: i32) -> i32 {
+    unsafe { libc_close(fd) }
 }
 struct Fd(i32);
 impl Drop for Fd {
@@ -279,9 +281,7 @@ struct Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // Only successful mappings transfer ownership here.
-        unsafe {
-            munmap(self.ptr, self.len);
-        }
+        unsafe { munmap(self.ptr, self.len) };
     }
 }
 impl Fd {
@@ -420,14 +420,11 @@ mod posix {
         let fd = open(CStr::from_bytes_until_nul(&path).ok()?, 0o102, 0o666) as i32;
         return_if!(fd < 0, None);
         let file = Fd(fd);
-        unsafe {
-            linux!(91, 52, fd, 0o666, 0, 0, 0, 0);
-            loop {
-                match linux!(73, 32, fd, op, 0, 0, 0, 0) {
-                    0 => return Some(FileLock(file)),
-                    -4 if op == 2 => continue,
-                    _ => return None,
-                }
+        unsafe { linux!(91, 52, fd, 0o666, 0, 0, 0, 0) };
+        loop {
+            match unsafe { linux!(73, 32, fd, op, 0, 0, 0, 0) } {
+                -4 if op == 2 => continue,
+                rc => return (rc == 0).then(|| FileLock(file)),
             }
         }
     }

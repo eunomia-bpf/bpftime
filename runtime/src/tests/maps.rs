@@ -102,9 +102,7 @@ fn preserves_errno<T>(f: impl FnOnce() -> T) -> T {
 fn with_maps(maps: &[(i32, MapAttr)], run: impl FnOnce()) {
     maps.iter().for_each(|&(fd, a)| create(fd, a));
     run();
-    maps.iter()
-        .rev()
-        .for_each(|&(fd, _)| unsafe { bpftime_close(fd) });
+    maps.iter().rev().for_each(|&(fd, _)| bpftime_close(fd));
 }
 
 fixture! { in_shm, helper_errors_and_fd_truncation, || unsafe {
@@ -1047,6 +1045,7 @@ fixture! { in_shm, dead_vcpu_owner_and_borrowed_slot, || unsafe {
     };
     check(cpu);
     assert_eq!(try_lease_vcpu(cpu), cpu);
+    release_vcpu(-1);
     check(if slots > 1 { (cpu + 1) % slots } else { -1 });
     release_vcpu(cpu);
 }}

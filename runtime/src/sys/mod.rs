@@ -54,18 +54,19 @@ pub(crate) mod task;
 
 use crate::map::{Data, Key};
 use core::{ptr, sync::atomic::AtomicU64};
-pub(crate) use shm::{span, View};
+#[cfg(test)]
+pub(crate) use shm::span;
+pub(crate) use shm::View;
+
 impl crate::shm::ring::Ring {
     /// Copy one part of a reserved split record from non-overlapping storage.
     #[inline]
     pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
         return_if!(len == 0);
         let (off, first) = self.span(pos);
-        unsafe {
-            ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
-            if len > first {
-                ptr::copy_nonoverlapping(src.add(first), base, len - first);
-            }
+        unsafe { ptr::copy_nonoverlapping(src, base.add(off), len.min(first)) };
+        if len > first {
+            unsafe { ptr::copy_nonoverlapping(src.add(first), base, len - first) };
         }
     }
 }
