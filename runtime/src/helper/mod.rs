@@ -5,34 +5,9 @@ pub(crate) mod iter;
 pub(crate) mod ufunc;
 
 use crate::sys::{EINVAL, ENOSPC};
-pub(crate) mod algorithms {
-    use crate::sys::EFAULT;
-    pub fn prandom(s: &mut u64) -> u32 {
-        *s ^= *s >> 12;
-        *s ^= *s << 25;
-        *s ^= *s >> 27;
-        s.wrapping_mul(0x2545F4914F6CDD1D) as u32
-    }
-    pub fn checksum(seed: i32, words: impl Iterator<Item = u16>) -> i64 {
-        match words.fold(seed, |sum, w| sum.wrapping_add(w as i32)) {
-            n @ 0.. => n as i64,
-            _ => -crate::sys::EINVAL,
-        }
-    }
-    pub fn strncmp(size: usize, read: impl Fn(usize) -> (u8, u8)) -> i64 {
-        // Amortize the length check without loading past a NUL at a page boundary.
-        let compare = |i| {
-            let (x, y) = read(i);
-            (x == 0 || x != y).then_some(x as i64 - y as i64)
-        };
-        let end = size & !3;
-        (0..end)
-            .step_by(4)
-            .find_map(|i| (i..i + 4).find_map(compare))
-            .or_else(|| (end..size).find_map(compare))
-            .unwrap_or(0)
-    }
+use core::iter::Peekable;
 
+pub(crate) mod algorithms {
     // A userspace target shares large register contexts (including writes).
     // Kernel targets and short aliases use a zero-padded 64-byte copy. Outside
     // the entry region, the verifier must ensure a replacement BPF stack
@@ -51,111 +26,16 @@ pub(crate) mod algorithms {
     pub const TLS_SET: usize = 0xffff_ffff_8120_0800;
     pub const STUB_SIZE: usize = 128;
 
-    pub fn tp_stub(addr: usize) -> Option<(usize, [u8; 8])> {
-        if addr.wrapping_sub(FSBASE) < STUB_SIZE {
-            // mov %rsi, disp32(%rdi)
-            let [a, b, c, d] = (crate::btf::FSBASE as u32).to_le_bytes();
-            Some((addr - FSBASE, [0x48, 0x89, 0xb7, a, b, c, d, 0]))
-        } else if addr.wrapping_sub(TLS_SET) < STUB_SIZE {
-            // ldr x0, [x0, #imm12 * 8]
-            let insn = 0xf940_0000_u64 | ((crate::btf::TP_VALUE as u64 / 8) << 10);
-            Some((addr - TLS_SET, insn.to_le_bytes()))
-        } else {
-            None
-        }
-    }
-
-    // Stack walks repeatedly read adjacent words. Only the current outer
-    // callback (including nested tail calls) may reuse this snapshot. Stores
-    // outside probe_write_user need not be visible until the next event.
-    #[cfg(target_os = "linux")]
-    impl crate::sys::task::ProbeWindow {
-        pub fn hit(&mut self, src: usize, size: usize) -> Option<&[u8]> {
-            let offset = src.checked_sub(self.base)?;
-            return_if!(size > self.len.checked_sub(offset)?, None);
-            self.prev = src;
-            self.storage.get(offset..offset + size)
-        }
-
-        // Keep the syscall and its iovecs off the stack on hits.
-        #[inline(never)]
-        pub fn refill(
-            &mut self,
-            bytes: usize,
-            pre: usize,
-            src: usize,
-            size: usize,
-            fill: impl FnOnce(&mut [u8], usize) -> usize,
-        ) -> Option<i64> {
-            let backward = src < self.prev;
-            self.prev = src;
-            self.len = 0;
-            // Widen only within this 4 KiB page. Oversized and straddling
-            // reads fall back to a single exact transfer.
-            let page = src & 4095;
-            let reverse = bytes.saturating_sub(pre);
-            let bias = if backward && pre != 0 { reverse } else { pre };
-            let behind = bias.min(page).min(bytes.checked_sub(size)?);
-            let fetch = bytes.min(4096 - page + behind);
-            return_if!(behind + size > fetch, None);
-            let n = fill(self.storage.get_mut(..fetch)?, behind);
-            return_if!(n < behind + size || n > fetch, Some(-EFAULT));
-            self.base = src - behind;
-            self.len = n;
-            Some(0)
-        }
-    }
-    pub fn probe_string(
-        size: usize,
-        src: usize,
-        page: usize,
-        read: impl Fn(usize, &mut [u8]) -> bool,
-        write: impl Fn(usize, &[u8]) -> bool,
-    ) -> i64 {
-        let mut scratch = [0; 256];
-        let mut copied = 0;
-        while copied < size {
-            // Never touch the next page before checking this one for NUL.
-            let addr = src.wrapping_add(copied);
-            let n = (size - copied)
-                .min(page - (addr & (page - 1)))
-                .min(scratch.len());
-            let chunk = some_or_return!(scratch.get_mut(..n), -EFAULT);
-            if addr < src || !read(addr, chunk) {
-                static ZEROS: [u8; 256] = [0; 256];
-                for i in (0..size).step_by(ZEROS.len()) {
-                    if !write(i, ZEROS.get(..size - i).unwrap_or(&ZEROS)) {
-                        break;
-                    }
-                }
-                return -EFAULT;
-            }
-            if let Some(last) = chunk.last_mut().filter(|_| copied + n == size) {
-                *last = 0;
-            }
-            let nul = core::ffi::CStr::from_bytes_until_nul(chunk);
-            let out = nul.map_or(&*chunk, |s| s.to_bytes_with_nul());
-            return_if!(!write(copied, out), -EFAULT);
-            copied += out.len();
-            return_if!(nul.is_ok(), copied as i64);
-        }
-        copied as i64
-    }
-
     // Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
     pub fn map_fd(raw: u64) -> i32 {
         i32::try_from(raw).unwrap_or(-1)
     }
 }
+
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::sys::{
-        os::{
-            inode,
-            procfs::{pid_namespace, proc_bytes},
-        },
-        task::PROCESS,
-    };
+    use crate::sys::os::{inode, procfs};
+    use crate::PROCESS;
     use core::ffi::CStr;
     use core::sync::atomic::Ordering::*;
 
@@ -164,32 +44,19 @@ pub(crate) mod identity {
     #[cold]
     #[inline(never)]
     pub fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
-        let mut buf = [0; 159];
-        let mut n = 0;
-        for b in proc_bytes::<4096>(c"/proc/self/maps")? {
-            if b != b'\n' {
-                if let Some(dst) = buf.get_mut(n) {
-                    *dst = b;
-                    n += 1;
-                }
-                continue;
-            }
-            let line = buf.get(..n)?;
-            n = 0;
-            let (lo, hi, perms) =
-                bpftime_attach_common::maps::header(&mut line.split(|&b| b == b' '))?;
+        let read = procfs::proc_reader(c"/proc/self/maps")?;
+        let mut range = None;
+        bpftime_attach_common::headers::<4096>(read, |lo, hi, perms, line| {
             let (lo, hi) = (lo as usize, hi as usize);
-            if (lo..hi).contains(&sp) && perms[0] == b'r' {
-                return_if!(tp > sp && tp <= hi && tp - sp <= 64 << 20, Some((lo, tp)));
-                return line.ends_with(b"[stack]").then_some((lo, hi));
-            }
-        }
-        None
+            return_if!(!(lo..hi).contains(&sp) || perms[0] != b'r', false);
+            let worker = tp > sp && tp <= hi && tp - sp <= 64 << 20;
+            let end = if worker { tp } else { hi };
+            range = (worker || line.ends_with(b"[stack]\n")).then_some((lo, end));
+            true
+        });
+        range
     }
-    pub fn own_namespace(dev: u64, ino: u64) -> bool {
-        let cached = pid_namespace();
-        cached != u64::MAX && ino == cached && dev == PROCESS.dev.load(Relaxed)
-    }
+
     pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
         return_if!(!PROCESS.fork_ready.load(Relaxed), 0);
         let mut id = PROCESS.cgroup.load(Acquire);
@@ -197,11 +64,8 @@ pub(crate) mod identity {
             id = read_cgroup().unwrap_or(u64::MAX);
             PROCESS.cgroup.store(id, Release);
         }
-        if id == u64::MAX {
-            0
-        } else {
-            id
-        }
+        return_if!(id == u64::MAX, 0);
+        id
     }
 
     // Groups may be arbitrarily long. Match only line starts and stream
@@ -215,13 +79,14 @@ pub(crate) mod identity {
         }
         None
     }
+
     #[cold]
     #[inline(never)]
     fn read_cgroup() -> Option<u64> {
         // Only the unified hierarchy has a v2 ID. Reject truncated files.
         let mut path = [0; 4100];
         let mut left = path.len() - 1;
-        let file = proc_bytes::<512>(c"/proc/self/cgroup")?;
+        let file = procfs::proc_bytes::<512>(c"/proc/self/cgroup")?;
         let mut bytes = file.take(left).inspect(|_| left -= 1);
         field(&mut bytes, b"0::/")?;
         let suffix = bytes.by_ref().take_while(|&b| b != b'\n');
@@ -233,45 +98,51 @@ pub(crate) mod identity {
         let name = CStr::from_bytes_until_nul(&path).ok()?;
         (left > 0).then(|| inode(name, None))
     }
+
     fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
+        return_if!(root.is_empty(), None);
         let mut path = [0; 1024 + b"/thread-self/status".len()];
         for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
             *dst = b;
         }
-        let mut bytes = proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
+        let mut bytes = procfs::proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
-        let mut pid = 0i32;
-        let mut start = true;
         let line = bytes.take_while(|&b| b != b'\n');
-        for b in line.skip_while(u8::is_ascii_whitespace) {
-            match b {
-                b'+' if start => (),
-                b'0'..=b'9' => pid = pid.checked_mul(10)?.checked_add((b - b'0') as i32)?,
-                0 | b' ' | b'\t' => break,
-                _ => return None,
-            }
-            start = false;
+        let mut line = line.skip_while(u8::is_ascii_whitespace).peekable();
+        if line.peek() == Some(&b'+') {
+            line.next();
         }
+        let pid = super::decimal(&mut line, i32::MAX as usize).ok()?;
+        return_if!(!matches!(line.next(), None | Some(0 | b' ' | b'\t')), None);
         (pid > 0).then_some(pid as u32)
     }
-    pub fn translate(root: &[u8], local: u64) -> u64 {
-        let root = CStr::from_bytes_until_nul(root)
-            .ok()
-            .filter(|p| !p.is_empty());
-        let lookup = |suffix, fallback| {
-            root.and_then(|p| nspid(p.to_bytes(), suffix))
-                .unwrap_or(fallback)
-        };
+
+    pub fn translate(root: &[u8], local: u64, cache: bool) -> u64 {
+        let root = CStr::from_bytes_until_nul(root).unwrap_or(c"").to_bytes();
         let mut pid = PROCESS.host_pid.load(Relaxed);
         if pid == 0 {
-            pid = lookup(b"/self/status".as_slice(), (local >> 32) as u32);
-            if PROCESS.fork_ready.load(Relaxed) {
+            pid = nspid(root, b"/self/status").unwrap_or((local >> 32) as u32);
+            if cache {
                 PROCESS.host_pid.store(pid, Relaxed);
             }
         }
-        let tid = lookup(b"/thread-self/status", local as u32);
-        (u64::from(pid) << 32) | u64::from(tid)
+        let tid = nspid(root, b"/thread-self/status").unwrap_or(local as u32);
+        super::pair(pid, tid)
     }
+}
+
+fn pair(pid: u32, tid: u32) -> u64 {
+    (u64::from(pid) << 32) | u64::from(tid)
+}
+
+fn decimal(input: &mut Peekable<impl Iterator<Item = u8>>, max: usize) -> Result<usize, i64> {
+    let mut n = 0;
+    while let Some(&b) = input.peek().filter(|b| b.is_ascii_digit()) {
+        input.next();
+        n = n * 10 + usize::from(b - b'0');
+        return_if!(n > max, Err(-EINVAL));
+    }
+    Ok(n)
 }
 
 // Parse only kernel bprintf conversions. Consume bytes lazily through the
@@ -283,33 +154,17 @@ pub fn render(
     mut string: impl FnMut(u64, &mut [u8]) -> usize,
     mut emit: impl FnMut(u8, usize),
 ) -> Result<(), i64> {
-    fn number(
-        fmt: &mut core::iter::Peekable<impl Iterator<Item = u8>>,
-        trace: bool,
-    ) -> Result<usize, i64> {
-        let mut n = 0i32;
-        while let Some(b) = fmt.next_if(u8::is_ascii_digit) {
-            n = n
-                .checked_mul(10)
-                .and_then(|v| v.checked_add((b - b'0') as i32))
-                .ok_or(-EINVAL)?;
-        }
-        return_if!(trace && n > 256, Err(-EINVAL));
-        Ok(n as usize)
-    }
     let mut fmt = bytes.peekable();
     let mut free = 512;
     let mut scratch = [0; 512];
     while let Some(c) = fmt.next() {
-        match c {
-            0 => return Ok(()),
-            1..=8 | 14..=31 | 127 => return Err(-EINVAL),
-            b'%' if fmt.next_if_eq(&b'%').is_none() => (),
-            _ => {
-                emit(c, 1);
-                continue;
-            }
+        return_if!(c == 0, Ok(()));
+        return_if!(matches!(c, 1..=8 | 14..=31 | 127), Err(-EINVAL));
+        if c != b'%' || fmt.next_if_eq(&b'%').is_some() {
+            emit(c, 1);
+            continue;
         }
+
         let arg = args.next().ok_or(-EINVAL)?;
         let mut alternate = false;
         let (mut zero, mut left, mut sign) = (false, false, b"".as_slice());
@@ -323,23 +178,21 @@ pub fn render(
                 _ => (),
             }
         }
-        let width = number(&mut fmt, trace)?;
-        let precision = if trace && fmt.next_if_eq(&b'.').is_some() {
-            Some(number(&mut fmt, trace)?)
-        } else {
-            None
-        };
-        let long = if fmt.next_if_eq(&b'l').is_some() {
+
+        let width = decimal(&mut fmt, if trace { 256 } else { i32::MAX as usize })?;
+        let precision = (trace && fmt.next_if_eq(&b'.').is_some())
+            .then(|| decimal(&mut fmt, 256))
+            .transpose()?;
+        let length = fmt.next_if(|b| matches!(b, b'l' | b'z'));
+        if length == Some(b'l') {
             fmt.next_if_eq(&b'l');
-            true
-        } else {
-            fmt.next_if_eq(&b'z').is_some()
-        };
+        }
         let spec = fmt.next().ok_or(-EINVAL)?;
-        return_if!(
-            alternate && !matches!(spec, b'x' | b'X' | b'o'),
-            Err(-EINVAL)
-        );
+        let long = length.is_some();
+        let octal = spec == b'o';
+        let hex = matches!(spec, b'x' | b'X');
+        return_if!(alternate && !hex && !octal, Err(-EINVAL));
+
         let mut prefix: &[u8] = b"";
         let mut zeros = 0;
         let value: &[u8] = match spec {
@@ -347,50 +200,38 @@ pub fn render(
                 return_if!(free == 0, Err(-ENOSPC));
                 let n = string(arg, scratch.get_mut(..free).ok_or(-EINVAL)?);
                 free = free.saturating_sub(n + 1);
-                zero = false;
-                scratch
-                    .get(..n.min(precision.unwrap_or(n)))
-                    .ok_or(-EINVAL)?
+                let len = n.min(precision.unwrap_or(n));
+                scratch.get(..len).ok_or(-EINVAL)?
             }
-            b'c' if !long => {
-                zero = false;
-                scratch[0] = arg as u8;
-                &scratch[..1]
-            }
+            b'c' if !long => &[arg as u8],
             b'p' if long || (!trace && fmt.peek().is_some_and(u8::is_ascii_alphanumeric)) => {
                 return Err(-EINVAL)
             }
             b'p' if arg == 0 => b"(nil)",
             b'i' | b'd' | b'u' | b'x' | b'X' | b'o' | b'p' => {
-                let mut v = arg;
-                if !long && spec != b'p' {
-                    v = arg as u32 as u64;
-                }
-                let radix = match spec {
-                    b'x' | b'X' | b'p' => 16,
-                    b'o' => 8,
-                    _ => 10,
-                };
+                let wide = long || spec == b'p';
+                let mut v = if wide { arg } else { arg as u32 as u64 };
+                let base = if octal { 8 } else { 10 };
+                let radix = if hex || spec == b'p' { 16 } else { base };
                 if matches!(spec, b'i' | b'd') {
                     let signed = if long { v as i64 } else { v as i32 as i64 };
                     prefix = if signed < 0 { b"-" } else { sign };
                     v = signed.unsigned_abs();
-                } else if spec == b'p' || (alternate && radix == 16 && v != 0) {
+                } else if spec == b'p' || (alternate && hex && v != 0) {
                     prefix = if spec == b'X' { b"0X" } else { b"0x" };
                 }
                 let letters = if spec == b'X' { b'A' } else { b'a' };
-                let mut n = 0;
-                while v != 0 || (n == 0 && precision != Some(0)) {
+                let mut start = scratch.len();
+                while v != 0 || (start == scratch.len() && precision != Some(0)) {
+                    start -= 1;
                     let d = (v % radix) as u8;
-                    *scratch.get_mut(n).ok_or(-EINVAL)? =
+                    *scratch.get_mut(start).ok_or(-EINVAL)? =
                         if d < 10 { b'0' + d } else { letters + (d - 10) };
-                    n += 1;
                     v /= radix;
                 }
-                let digits = scratch.get_mut(..n).ok_or(-EINVAL)?;
-                digits.reverse();
-                zeros = precision.unwrap_or(0).saturating_sub(n);
-                if alternate && spec == b'o' && zeros == 0 && digits.first() != Some(&b'0') {
+                let digits = scratch.get(start..).ok_or(-EINVAL)?;
+                zeros = precision.unwrap_or(0).saturating_sub(digits.len());
+                if alternate && octal && zeros == 0 && digits.first() != Some(&b'0') {
                     zeros = 1
                 }
                 zero &= precision.is_none();
@@ -398,20 +239,14 @@ pub fn render(
             }
             _ => return Err(-EINVAL),
         };
+
+        zero &= !matches!(spec, b's' | b'c');
         let pad = width.saturating_sub(prefix.len() + zeros + value.len());
-        if !left && !zero {
-            emit(b' ', pad);
-        }
-        for &b in prefix {
-            emit(b, 1);
-        }
+        emit(b' ', if left || zero { 0 } else { pad });
+        prefix.iter().for_each(|&b| emit(b, 1));
         emit(b'0', zeros + if zero && !left { pad } else { 0 });
-        for &b in value {
-            emit(b, 1);
-        }
-        if left {
-            emit(b' ', pad);
-        }
+        value.iter().for_each(|&b| emit(b, 1));
+        emit(b' ', if left { pad } else { 0 });
     }
     Err(-EINVAL)
 }
@@ -422,19 +257,10 @@ pub fn render(
 // Rationale: helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
 include!(concat!(env!("OUT_DIR"), "/bpf_func_id.rs"));
 
-// A head before buffer_start relocates the whole packet there. Keep the
-// Ethernet header and the entire source and destination inside the buffer.
-pub fn head(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
-    let start = data.checked_add_signed(delta.into())?;
-    (lo <= data && data <= end && end <= hi && start <= end.checked_sub(14)?).then_some(start)
-}
-pub fn tail(data: u64, end: u64, lo: u64, hi: u64, delta: i32) -> Option<u64> {
-    end.checked_add_signed(delta.into())
-        .filter(|v| (data.max(lo)..=hi).contains(v))
-}
 pub fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
+
 #[cfg(target_os = "linux")]
 impl crate::sys::task::StackBounds {
     pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
