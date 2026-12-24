@@ -59,6 +59,7 @@ impl RingView {
             && off + 2 * HEADER <= self.cap as usize
             && ringbuf::abandoned(self.tag(off + HEADER).load(Acquire))
         {
+            // A final submit may have raced the owner check.
             let last = header.load(Acquire);
             return_if!(last == len, (len & !BUSY) | DISCARD);
             return last;
@@ -69,17 +70,16 @@ impl RingView {
 pub unsafe fn ring_reserve(fd: i32, size: u64) -> Result<Data, i64> {
     let r = ring_view(fd);
     let (ring, slot, claim) = r.claim(size as usize)?;
+    // Only the reserving writer touches the fd before releasing the header.
     let publish = |off: usize, len| {
         let [header, id] = unsafe { &*r.data.add(off).cast::<[AtomicU32; 2]>() };
         id.store(fd as u32, Relaxed);
         header.store(len, Release);
     };
-    let off = if slot.padding == 0 {
-        slot.offset
-    } else {
+    let off = ring.offset((slot.offset + slot.padding) as u64);
+    if slot.padding != 0 {
         publish(slot.offset, (slot.padding - HEADER) as u32 | DISCARD);
-        0
-    };
+    }
     #[cfg(target_os = "linux")]
     if size != 0 {
         r.tag(off + HEADER)
@@ -87,6 +87,7 @@ pub unsafe fn ring_reserve(fd: i32, size: u64) -> Result<Data, i64> {
     }
     publish(off, size as u32 | BUSY);
     let (_, _, head, claims) = r.parts().ok_or(-EINVAL)?;
+    // Publish directly when there is no gap. Otherwise leave a ready end tag.
     if head.load(Acquire) == claim.start.load(Relaxed) {
         head.store(slot.end, Release);
     } else {
@@ -107,6 +108,8 @@ pub(crate) unsafe fn publish_record(header: *mut u32, discard: i32) {
     let len = h.load(Acquire) & !BUSY;
     h.store(len | if discard != 0 { DISCARD } else { 0 }, Release);
 }
+/// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
+/// or negative callback and return the count or that negative error.
 pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
     let r = ring_view(fd);
     let ((ring, tail, head, claims), callback) = some_or_return!(r.parts().zip(cb), INVALID);

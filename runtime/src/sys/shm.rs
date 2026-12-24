@@ -8,6 +8,8 @@ use core::ptr;
 use core::sync::atomic::{Ordering::*, *};
 use lock::ShmLock;
 use segment::{Header, MAGIC};
+/// Check a typed range before doing pointer arithmetic. The caller owns
+/// initialization, publication and the lifetime of the resulting borrow.
 pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Option<*mut T> {
     return_if!(len < size_of::<T>() || len > bytes.checked_sub(off)?, None);
     let p = base.wrapping_add(off).cast::<T>();
@@ -27,6 +29,8 @@ impl<'a, T> View<'a, T> {
         let header = span::<T>(base, bytes, off, size_of::<T>())?;
         Some(Self(unsafe { &*header }, header.cast(), bytes - off))
     }
+    /// The caller guarantees that an in-bounds range contains initialized
+    /// elements that may be shared for the view's lifetime.
     pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> Option<&'a [U]> {
         return_if!(offset < size_of::<T>(), None);
         let bytes = len.checked_mul(size_of::<U>())?;
@@ -74,8 +78,7 @@ pub fn unlink_current(name: &[u8]) -> bool {
     let (fd, _) = session::acquire(name, 3);
     return_if!(fd < 0, false);
     let info = Fd(fd).info();
-    info.is_some_and(|(_, dev, ino)| m.region.identity == (dev, ino))
-        && session::file(name, unlink) == 0
+    info.is_some_and(|(_, id)| m.region.identity == id) && session::file(name, unlink) == 0
 }
 pub fn base() -> Data {
     mapped().map_or(ptr::null_mut(), |m| m.region.ptr)
@@ -86,6 +89,7 @@ pub fn state_mapping() -> Option<(Data, usize)> {
 pub(crate) fn table() -> crate::shm::handler_manager::Slots<'static> {
     mapped().map_or(&[], |m| m.table)
 }
+/// Relative payloads cannot wrap into the fixed header or slot table.
 pub(crate) fn payload<T>(off: usize, len: usize) -> Option<*mut T> {
     let m = mapped()?;
     return_if!(off < m.arena.start + 16, None);
@@ -130,9 +134,8 @@ impl Mapped {
 /// Requires quiescence, including all borrows, leases and concurrent startup.
 pub unsafe fn close_session() {
     let p = BASE.swap(ptr::null_mut(), AcqRel);
-    if !p.is_null() {
-        unsafe { p.drop_in_place() };
-    }
+    return_if!(p.is_null());
+    unsafe { p.drop_in_place() };
 }
 /// Keep session users quiescent until startup completes.
 pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<(), i32> {
@@ -288,7 +291,7 @@ impl Drop for Mapping {
 }
 impl Fd {
     // The supported Linux and Darwin ABIs are all LP64.
-    fn info(&self) -> Option<(usize, u64, u64)> {
+    fn info(&self) -> Option<(usize, (u64, u64))> {
         let fd = self.0;
         let mut stat = [0i64; 18];
         #[cfg(target_os = "macos")]
@@ -300,7 +303,7 @@ impl Fd {
         );
         return_if!(rc != 0, None);
         let len = usize::try_from(stat[size]).ok()?;
-        Some((len, stat[0] as u64, stat[1] as u64))
+        Some((len, (stat[0] as u64, stat[1] as u64)))
     }
 }
 const MAP_FAILED: i32 = -1;
@@ -319,19 +322,15 @@ fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
         let rc = ftruncate(fd, create as i64);
         return_if!(rc != 0, Err(MAP_FAILED));
     }
-    let (len, dev, ino) = file.info().ok_or(MAP_FAILED)?;
+    let (len, identity) = file.info().ok_or(MAP_FAILED)?;
     return_if!(len == 0 || len < min.max(create), Err(BAD_SIZE));
     #[cfg(target_os = "macos")]
-    let p = unsafe { mmap(ptr::null_mut(), len, 3, 1, fd, 0) };
+    let ptr = unsafe { mmap(ptr::null_mut(), len, 3, 1, fd, 0) };
     #[cfg(target_os = "linux")]
-    let p = (unsafe { linux!(9, 222, 0, len, 3, 1, fd, 0) }) as Data;
-    let failed = p.is_null() || p.addr() >= (-4095isize) as usize;
+    let ptr = (unsafe { linux!(9, 222, 0, len, 3, 1, fd, 0) }) as Data;
+    let failed = ptr.is_null() || ptr.addr() >= (-4095isize) as usize;
     return_if!(failed, Err(MAP_FAILED));
-    Ok(Mapping {
-        ptr: p,
-        len,
-        identity: (dev, ino),
-    })
+    Ok(Mapping { ptr, len, identity })
 }
 #[test]
 fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
@@ -392,11 +391,8 @@ mod posix {
     }
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
         // O_NOFOLLOW matches shm_open. open() always supplies O_CLOEXEC.
-        let nofollow = if cfg!(target_arch = "aarch64") {
-            0o100000
-        } else {
-            0o400000
-        };
+        let arm = cfg!(target_arch = "aarch64");
+        let nofollow = if arm { 0o100000 } else { 0o400000 };
         let flags = if create { 0o302 } else { 2 * usize::from(!ro) };
         open(path, flags | nofollow, 0o600) as i32
     }
