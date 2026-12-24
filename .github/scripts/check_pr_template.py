@@ -259,7 +259,7 @@ TEST_PATCH_RE = re.compile(r"-fpatchable-function-entry\b|(?:sed\s+-i|\bpatch|\b
 BG_THREAD_RE = re.compile(r"\b(?:thread::(?:spawn|Builder)|pthread_create)\s*[(<:]")
 RUSTFMT_SKIP_RE = re.compile(r"#!?\[\s*(?:core::)?rustfmt::skip\s*\]")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
-TEST_MOD_RE = re.compile(r"(?m)^#\[\s*cfg\s*\([^\n]*\btest\b[^\n]*\)\s*\]\s*(?:\n\s*#\[[^\n]*\]\s*)*\n\s*(?:pub\s+)?mod\b")
+TEST_MOD_RE = re.compile(r"(?m)^#\[\s*(?:test|cfg\s*\((?!.*not\s*\()[^\n]*\btest\b[^\n]*\))\s*\]\s*(?:\n\s*#\[[^\n]*\]\s*)*\n\s*(?:pub\s+)?(?:mod|fn)\b")
 DIFF_EXEMPT = {".github/scripts/check_pr_template.py", ".github/pull_request_template.md", "DECISIONS.md"}
 
 
