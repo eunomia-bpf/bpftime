@@ -1,14 +1,31 @@
 // SPDX-License-Identifier: MIT
 use super::{task::PROCESS, EFAULT};
-#[cfg(target_os = "linux")]
-use bpftime_attach_common::linux;
-#[cfg(target_os = "linux")]
-use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[cfg(target_os = "linux")]
+use {bpftime_attach_common::linux, core::ffi::CStr};
 
 unsafe extern "C" {
+    pub(super) safe fn sysconf(name: i32) -> isize;
     pub(crate) safe fn getpid() -> i32;
+    pub(crate) safe fn getuid() -> u32;
+    pub(crate) safe fn getgid() -> u32;
 }
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    pub(crate) safe fn getprogname() -> crate::Name;
+    pub(super) safe fn pthread_cpu_number_np(cpu: &mut usize) -> i32;
+    safe fn pthread_threadid_np(t: usize, id: &mut u64) -> i32;
+    safe fn clock_gettime(id: i32, ts: &mut [u64; 2]) -> i32;
+    static mach_task_self_: u32;
+    fn mach_vm_read_overwrite(
+        task: u32,
+        src: usize,
+        len: usize,
+        dst: usize,
+        copied: &mut usize,
+    ) -> i32;
+}
+
 pub fn local_pid() -> i32 {
     let p = PROCESS.pid.load(Relaxed);
     return_if!(p != 0, p);
@@ -21,10 +38,10 @@ pub fn local_pid() -> i32 {
 #[cfg(target_os = "linux")]
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(target_os = "linux")]
-pub unsafe fn at(nr: usize, path: &CStr, a: usize, b: usize) -> isize {
-    let dir = (-100isize) as usize;
-    unsafe { super::raw(nr, [dir, path.as_ptr() as usize, a, b, 0, 0]) }
+pub(super) fn thread_dead(tid: u32) -> bool {
+    unsafe { linux!(234, 131, local_pid(), tid, 0, 0, 0, 0) == -3 }
 }
+
 #[cfg(target_os = "linux")]
 pub(crate) fn single_threaded() -> bool {
     // procfs counts "." and ".." plus one directory per live thread.
@@ -34,36 +51,23 @@ pub(crate) fn single_threaded() -> bool {
     })
 }
 #[cfg(target_os = "linux")]
-pub fn inode(path: &CStr, dev: Option<&mut u64>) -> u64 {
-    let st = some_or_return!(linux::stat(-100, path), 0);
-    if let Some(d) = dev {
-        *d = st[0]
-    } else if st[if X86 { 3 } else { 2 }] & 0o170000 != 0o040000 {
-        return 0;
-    }
-    st[1]
+pub fn directory_inode(path: &CStr) -> Option<u64> {
+    let st = linux::stat(-100, path)?;
+    let mode = st[if X86 { 3 } else { 2 }];
+    (mode & 0o170000 == 0o040000).then_some(st[1])
 }
+
+#[cfg(target_os = "linux")]
 pub fn tid() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        bpftime_attach_common::sys::tid() as u32
-    }
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn pthread_threadid_np(t: usize, id: *mut u64) -> i32;
-        }
-        let mut id = 0;
-        unsafe { pthread_threadid_np(0, &mut id) };
-        id as u32
-    }
+    bpftime_attach_common::sys::tid() as u32
 }
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub extern "C" fn node() -> u64 {
-    let mut n = 0;
-    cpu(None, Some(&mut n));
-    n as u64
+#[cfg(target_os = "macos")]
+pub fn tid() -> u32 {
+    let mut id = 0;
+    pthread_threadid_np(0, &mut id);
+    id as u32
 }
+
 #[cfg(target_os = "linux")]
 pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
     // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
@@ -79,16 +83,6 @@ pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: b
     return_if!(dst == 0 || src == 0 || (write && pid != 0), -EFAULT);
     #[cfg(target_os = "macos")]
     let ok = {
-        extern "C" {
-            static mach_task_self_: u32;
-            fn mach_vm_read_overwrite(
-                task: u32,
-                src: usize,
-                len: usize,
-                dst: usize,
-                copied: &mut usize,
-            ) -> i32;
-        }
         let mut copied = 0;
         (unsafe { mach_vm_read_overwrite(mach_task_self_, src, size, dst, &mut copied) } == 0)
             && copied == size
@@ -127,10 +121,8 @@ mod vdso {
         // The PT_LOAD covering the ELF header can already be relocated.
         // Translate virtual addresses relative to it, including symbol values.
         let mut programs = headers.iter().map(elf::program);
-        let Some(load) = programs.clone().find(|p| p.kind == 1 && p.offset == 0) else {
-            return;
-        };
-        let Some(ph) = programs.find(|p| p.kind == 2) else {
+        let load = programs.clone().find(|p| p.kind == 1 && p.offset == 0);
+        let (Some(load), Some(ph)) = (load, programs.find(|p| p.kind == 2)) else {
             return;
         };
         let address = |vaddr: usize| {
@@ -142,7 +134,7 @@ mod vdso {
         };
         let table = |tag| address(dynamic.iter().find(|d| d[0] == tag)?[1]);
         // DT_HASH.nchain counts the entries in DT_SYMTAB.
-        let (Some(hash), Some(strings), Some(symbols)) = (table(4), table(5), table(6)) else {
+        let [Some(hash), Some(strings), Some(symbols)] = [4, 5, 6].map(table) else {
             return;
         };
         let symbols = unsafe {
@@ -167,39 +159,34 @@ mod vdso {
 pub(crate) use vdso::init as init_vdso;
 
 #[cfg(target_os = "linux")]
-pub fn cpu(cpu: Option<&mut u32>, node: Option<&mut u32>) -> bool {
-    let addr = vdso::CPU.load(Relaxed);
-    unsafe {
-        if addr == 0 {
-            let cpu = cpu.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-            let node = node.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-            return linux!(309, 168, cpu, node, 0, 0, 0, 0) == 0;
-        }
-        let f: unsafe extern "C" fn(Option<&mut u32>, Option<&mut u32>, usize) -> i32 =
-            core::mem::transmute(addr);
-        f(cpu, node, 0) == 0
-    }
+pub fn cpu() -> (i32, u32) {
+    // getcpu reports both values in one call. The CPU and NUMA helpers
+    // use different failure sentinels, including on the raw fallback.
+    let (mut cpu, mut node) = (0u32, 0u32);
+    type GetCpu = unsafe extern "C" fn(&mut u32, &mut u32, usize) -> i32;
+    // Like a nullable C function pointer, zero selects the raw syscall.
+    let f: Option<GetCpu> = unsafe { core::mem::transmute(vdso::CPU.load(Relaxed)) };
+    let rc = match f {
+        Some(f) => unsafe { f(&mut cpu, &mut node, 0) },
+        None => unsafe { linux!(309, 168, &raw mut cpu, &raw mut node, 0, 0, 0, 0) as i32 },
+    };
+    return_if!(rc != 0, (-1, 0));
+    (cpu as i32, node)
 }
 
 pub fn clock(id: i32) -> Option<u64> {
     let mut ts = [0; 2];
     #[cfg(target_os = "linux")]
-    let rc = unsafe {
-        let addr = vdso::CLOCK.load(Relaxed);
-        if addr == 0 {
-            linux!(228, 113, id, &raw mut ts, 0, 0, 0, 0) as i32
-        } else {
-            let f: unsafe extern "C" fn(i32, &mut [u64; 2]) -> i32 = core::mem::transmute(addr);
-            f(id, &mut ts)
+    let rc = {
+        type Clock = unsafe extern "C" fn(i32, &mut [u64; 2]) -> i32;
+        let f: Option<Clock> = unsafe { core::mem::transmute(vdso::CLOCK.load(Relaxed)) };
+        match f {
+            Some(f) => unsafe { f(id, &mut ts) },
+            None => unsafe { linux!(228, 113, id, &raw mut ts, 0, 0, 0, 0) as i32 },
         }
     };
     #[cfg(target_os = "macos")]
-    let rc = {
-        unsafe extern "C" {
-            safe fn clock_gettime(id: i32, ts: &mut [u64; 2]) -> i32;
-        }
-        clock_gettime(id, &mut ts)
-    };
+    let rc = clock_gettime(id, &mut ts);
     let [sec, ns] = ts;
     (rc == 0).then(|| sec.wrapping_mul(1_000_000_000).wrapping_add(ns))
 }
@@ -224,6 +211,19 @@ pub fn seed(counter: u64, stack: u64) -> u64 {
 pub(crate) mod procfs {
     use super::*;
     use core::sync::atomic::Ordering::{Acquire, Release};
+
+    // readlinkat leaves the terminator to the caller. Reject a possibly
+    // truncated basename and let a later call retry the lookup.
+    pub fn basename(path: &mut [core::ffi::c_char; 4097]) -> Option<usize> {
+        let exe = c"/proc/self/exe".as_ptr();
+        let p = path.as_mut_ptr();
+        let n = unsafe { linux!(267, 78, -100isize, exe, p, 4096, 0, 0) } as usize;
+        return_if!(n >= 4096, None);
+        path[n] = 0;
+        let slash = path[..n].iter().rposition(|&b| b == b'/' as _);
+        Some(slash.map_or(0, |i| i + 1))
+    }
+
     pub(crate) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         let file = linux::OwnedFd::open(path, 0o4000)?; // O_NONBLOCK
@@ -236,34 +236,40 @@ pub(crate) mod procfs {
             }
         })
     }
+
     pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
         let mut read = proc_reader(path)?;
         let mut buf = [0; N];
-        let (mut pos, mut end) = (0, 0);
+        let mut pending = 0..0;
         Some(core::iter::from_fn(move || {
-            if pos == end {
-                end = read(&mut buf);
-                return_if!(end == 0, None);
-                pos = 0;
+            if pending.is_empty() {
+                pending = 0..read(&mut buf);
             }
-            pos += 1;
-            buf.get(pos - 1).copied()
+            buf.get(pending.next()?).copied()
         }))
     }
-    pub fn pid_namespace() -> u64 {
-        let mut cached = PROCESS.ino.load(Acquire);
-        if cached == 0 {
-            let mut device = 0;
-            cached = inode(c"/proc/self/ns/pid", Some(&mut device));
-            if cached == 0 || cached == u64::MAX {
-                cached = u64::MAX; // A failed lookup must not overwrite a concurrent success's device.
-            } else {
-                PROCESS.dev.store(device, Relaxed);
-            }
-            PROCESS.ino.store(cached, Release);
-        }
-        cached
+
+    // Both procfs identities are process-wide until fork. Zero means
+    // uninitialized and MAX caches a failed lookup, including under seccomp.
+    pub fn cached(slot: &AtomicU64, read: impl FnOnce() -> Option<u64>) -> u64 {
+        let old = slot.load(Acquire);
+        return_if!(old != 0, old);
+        let value = read().unwrap_or(u64::MAX);
+        slot.store(value, Release);
+        value
     }
+
+    pub fn pid_namespace() -> u64 {
+        cached(&PROCESS.ino, || {
+            // Publish the device before the inode. A failed lookup must not
+            // overwrite a concurrent success's device.
+            let [dev, ino, ..] = linux::stat(-100, c"/proc/self/ns/pid")?;
+            return_if!(ino == 0 || ino == u64::MAX, None);
+            PROCESS.dev.store(dev, Relaxed);
+            Some(ino)
+        })
+    }
+
     #[test]
     fn failed_proc_open_preserves_errno() {
         let before = unsafe { *crate::sys::errno() };

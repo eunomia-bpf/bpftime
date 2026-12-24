@@ -26,12 +26,9 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 // Ignore padding after NUL so lookup can compare whole words.
 fn name(bytes: impl Iterator<Item = u8>) -> [u64; 8] {
-    let mut key = [[0; 8]; 8];
-    let out = key.as_flattened_mut();
-    for (dst, byte) in out.iter_mut().zip(bytes.take_while(|&b| b != 0)) {
-        *dst = byte;
-    }
-    key.map(u64::from_ne_bytes)
+    let mut name = bytes.take_while(|&b| b != 0).fuse();
+    let word = |_| core::array::from_fn(|_| name.next().unwrap_or(0));
+    core::array::from_fn(word).map(u64::from_ne_bytes)
 }
 
 pub fn register(id: u64, f: Ufunc) {

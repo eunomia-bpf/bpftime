@@ -55,7 +55,10 @@ vm_helper!(ktime_get_boot_ns => {
     #[cfg(target_os = "macos")]
     clock(sys::os::MONOTONIC)
 });
-vm_helper!(get_current_uid_gid => PROCESS.uid_gid());
+// Credentials may change even between events on the same thread.
+vm_helper!(get_current_uid_gid => pair(sys::os::getgid(), sys::os::getuid()));
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+vm_helper!(get_numa_node_id => sys::os::cpu().1.into());
 vm_helper!(get_smp_processor_id => my_sched_getcpu().max(0) as u64);
 
 #[cold]
@@ -100,17 +103,12 @@ pub(crate) unsafe extern "C" fn csum_diff(
 
 pub(crate) unsafe extern "C" fn strncmp(a: Key, size: u64, b: Key) -> i64 {
     return_if!(a.is_null() || b.is_null(), -EINVAL);
-    // Amortize the length check without loading past a NUL at a page boundary.
-    let compare = |i| {
+    // A byte past the first NUL can belong to an unmapped page.
+    for i in 0..size as usize {
         let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
-        (x == 0 || x != y).then_some(x as i64 - y as i64)
-    };
-    let end = size as usize & !3;
-    (0..end)
-        .step_by(4)
-        .find_map(|i| (i..i + 4).find_map(compare))
-        .or_else(|| (end..size as usize).find_map(compare))
-        .unwrap_or(0)
+        return_if!(x == 0 || x != y, x as i64 - y as i64);
+    }
+    0
 }
 
 // One snapshot per outer event, shared by nested tail calls. The backing
@@ -118,12 +116,8 @@ pub(crate) unsafe extern "C" fn strncmp(a: Key, size: u64, b: Key) -> i64 {
 pub(crate) fn with_window<T>(run: impl FnOnce() -> T) -> T {
     let t = tls();
     return_if!(t.is_null(), run());
-    let mut window = ProbeWindow {
-        base: 0,
-        len: 0,
-        prev: 0,
-        storage: [0; 512],
-    };
+    // An empty span has no previous read and no initialized prefix.
+    let mut window = ProbeWindow::default();
     let saved = unsafe { (&raw mut (*t).window).replace(&raw mut window) };
     let result = run();
     unsafe { (*t).window = saved };
@@ -199,26 +193,28 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, trace: bool) -> i64 
     return_if!(size == 0, 0);
     let stub = synthetic(src);
     // Exact trace reads and synthetic strings need no replay context.
-    let t = unsafe { (!trace && !stub).then(tls).and_then(|p| p.as_ref()) };
-    let iter = t.is_some_and(|t| !t.iter.is_null());
+    let contextual = !trace && !stub;
+    let t = unsafe { contextual.then(tls).and_then(|p| p.as_ref()) };
     let sample = t.and_then(|t| unsafe { t.sample.as_ref() });
-    let checked = !trace
-        && if stub {
-            check_destination()
-        } else {
-            iter || checked_read()
-        };
+    let iter = t.is_some_and(|t| !t.iter.is_null());
+    let checked = match (trace, stub) {
+        (true, _) => false,
+        (_, true) => check_destination(),
+        _ => iter || checked_read(),
+    };
 
-    if !trace && !stub && !checked && sample.is_none_or(|s| s.pid <= 0) {
+    if contextual && !checked && sample.is_none_or(|s| s.pid <= 0) {
         return_if!(dst == 0 || src == 0, -EINVAL);
         // Unchecked local strings may overlap. Stop at NUL without reading the last byte.
         return unsafe { copy_string(dst as Data, src as Key, size, false) } as i64;
     }
+    // A callback or replay uses the same translation and window as a fixed-size read.
+    let exact = !contextual || iter || sample.is_none() && !callback_active();
     return_if!(dst < 4096 || synthetic(dst), -EFAULT);
     return_if!(!valid_buffer(dst as u64, size as u64), -EFAULT);
     // Check for NUL before crossing even the shortest synthetic window.
-    let exact = trace || stub || iter || sample.is_none() && !callback_active();
     let page = if stub { STUB_SIZE } else { 4096 };
+    // All three paths write only the supplied scratch buffer.
     let mut scratch = [0u8; 256];
 
     let mut copied = 0;
@@ -226,10 +222,9 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, trace: bool) -> i64 
     loop {
         // Never touch the next page before checking this one for NUL.
         let addr = some_or_return!(src.checked_add(copied), fault());
+        let left = size - copied;
+        let n = left.min(scratch.len()).min(page - addr % page);
         let buf = scratch.as_mut_ptr() as usize;
-        let left = (size - copied).min(scratch.len());
-        let n = left.min(page - addr % page);
-        // All three paths write only the supplied scratch buffer.
         let rc = unsafe {
             match (stub, exact) {
                 (true, _) => synthetic_read(buf, n, addr, false),
@@ -239,22 +234,17 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, trace: bool) -> i64 
         };
         return_if!(rc != 0, fault());
         let chunk = some_or_return!(scratch.get_mut(..n), -EFAULT);
-        if copied + n == size {
+        if n == left {
             *some_or_return!(chunk.last_mut(), -EFAULT) = 0;
         }
         let nul = chunk.iter().position(|&b| b == 0);
         let len = nul.map_or(n, |i| i + 1);
-        let src = chunk.as_ptr() as usize;
-        let rc = unsafe { transfer_local(dst + copied, src, len, checked, true) };
+        let rc =
+            unsafe { transfer_local(dst + copied, chunk.as_ptr() as usize, len, checked, true) };
         return_if!(rc != 0, rc);
         copied += len;
         return_if!(nul.is_some(), copied as i64);
     }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    safe fn getprogname() -> Name;
 }
 
 // BPF supplies readable format/argument storage and a writable destination.
@@ -366,17 +356,16 @@ pub fn identity() -> u64 {
 
 fn pid_tgid(translate: bool) -> u64 {
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
-    if translate {
-        if let Some(s) = unsafe { sample() }.filter(|s| s.pid > 0) {
-            return pair(s.pid as u32, s.tid as u32);
-        }
-    }
     let t = tls();
+    return_if!(t.is_null(), pair(local_pid() as u32, sys::os::tid()));
+    if let Some(s) = unsafe { (*t).sample.as_ref() }.filter(|s| translate && s.pid > 0) {
+        return pair(s.pid as u32, s.tid as u32);
+    }
     let pid = local_pid() as u32;
-    return_if!(t.is_null(), pair(pid, sys::os::tid()));
-    let cache = PROCESS.fork_ready.load(Relaxed);
-    let (caller, mut tid) = unsafe { ((*t).caller, (*t).tid) };
+    let caller = unsafe { (*t).caller };
     return_if!(caller != 0, pair(pid, caller));
+    let cache = PROCESS.fork_ready.load(Relaxed);
+    let mut tid = unsafe { (*t).tid };
     if tid == 0 || !cache {
         tid = sys::os::tid();
         unsafe { (*t).tid = tid };
@@ -409,27 +398,25 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
     let mut name = replay.map_or_else(|| cache.load(Acquire), |s| s.comm.cast_mut());
     #[cfg(target_os = "macos")]
     if name.is_null() {
-        name = getprogname().cast_mut();
+        name = sys::os::getprogname().cast_mut();
         cache.store(name, Release);
     }
     #[cfg(target_os = "linux")]
     {
         let path = PROCESS.path.get().cast::<c_char>();
         if name.is_null() {
-            if let Err(p) = cache.compare_exchange(null_mut(), path, Acquire, Acquire) {
-                name = p;
-            } else {
-                // The CAS reserves this fixed buffer until the release store.
-                let nr = if sys::os::X86 { 267 } else { 78 }; // readlinkat
-                let n = unsafe { sys::os::at(nr, c"/proc/self/exe", path as usize, 4096) } as usize;
-                if n < 4096 {
-                    let bytes = unsafe { &mut *PROCESS.path.get() };
-                    bytes[n] = 0;
-                    let slash = bytes[..n].iter().rposition(|&b| b == b'/' as c_char);
-                    name = path.wrapping_add(slash.map_or(0, |i| i + 1));
+            name = match cache.compare_exchange(null_mut(), path, Acquire, Acquire) {
+                Err(p) => p,
+                Ok(_) => {
+                    // Only the winner owns the path buffer until publication.
+                    let offset = unsafe { procfs::basename(&mut *PROCESS.path.get()) };
+                    let p = offset.map_or(null_mut(), |off| {
+                        PROCESS.path.get().cast::<c_char>().wrapping_add(off)
+                    });
+                    cache.store(p, Release);
+                    p
                 }
-                cache.store(name, Release);
-            }
+            };
         }
         if name == path {
             let mut buf = [0; 31];
