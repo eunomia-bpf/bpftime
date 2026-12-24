@@ -39,6 +39,8 @@ pub struct UContext {
     stack: [usize; 3],
     #[cfg(not(target_arch = "x86_64"))]
     mask_and_padding: [u64; 17],
+    #[cfg(target_arch = "aarch64")]
+    fault_address: u64,
     pub regs: super::arch::Gprs,
 }
 
@@ -46,6 +48,10 @@ unsafe extern "C" {
     pub fn sigaction(sig: i32, action: *const SigAction, old: *mut SigAction) -> i32;
     pub fn raise(sig: i32) -> i32;
     pub safe fn getpagesize() -> i32;
+    #[cfg(target_arch = "riscv64")]
+    pub fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
+    #[cfg(target_arch = "aarch64")]
+    pub fn __clear_cache(begin: usize, end: usize);
     pub fn mprotect(addr: Ptr, len: usize, prot: i32) -> i32;
 }
 
