@@ -10,11 +10,8 @@ use bpftime_runtime::{
 };
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
-use patch::{Code, Instruction};
+use patch::{code_for, Code};
 
-#[cfg_attr(target_arch = "riscv64", path = "riscv64.rs")]
-#[cfg_attr(target_arch = "x86_64", path = "x86_64.rs")]
-#[cfg_attr(target_arch = "aarch64", path = "aarch64.rs")]
 mod arch;
 mod os;
 mod patch;
@@ -36,46 +33,10 @@ static FAILURES: AtomicU64 = AtomicU64::new(0);
 // Signal dispositions and continuation records outlive detach.
 #[allow(unsafe_code)]
 fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
-    let p = bpftime_runtime::local(value)?;
-    Ok(unsafe { p.as_ref() })
+    Ok(unsafe { bpftime_runtime::local(value)?.as_ref() })
 }
 
-// Displaced instructions can still be executing after detach. Only the code
-// and its continuation survive forever. Publish the dispatch pointer once
-// arming succeeds, so a failed first install never pins an empty target.
-static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
 static POINTS: Points<Option<&'static Code>> = Points::new();
-
-#[allow(unsafe_code)]
-fn code_for(pc: usize) -> Option<&'static Code> {
-    let first = unsafe { CODE.load(Acquire).as_ref() };
-    core::iter::successors(first, |c| c.older).find(|c| c.matches(pc))
-}
-
-#[allow(unsafe_code)]
-unsafe fn arm(
-    addr: usize,
-    calls: &Dispatch,
-    mut old: Option<&'static Code>,
-) -> Result<&'static Code, i32> {
-    old.map(Code::repair).transpose()?;
-    if !old.is_some_and(|c| c.armed.get()) {
-        let (insn, prot) = unsafe { patch::decode(addr) }?;
-        if old.is_none_or(|c| c.insn != insn) {
-            let code = retain(Code::new(addr, insn, prot)?)?;
-            CODE.store(from_ref(code).cast_mut(), Release);
-            old = Some(code);
-        }
-    }
-    let code = old.ok_or(-os::EIO)?;
-    unsafe { code.write(true) }.inspect_err(|_| {
-        if code.armed.get() {
-            let _ = unsafe { code.write(false) };
-        }
-    })?;
-    code.calls.store(from_ref(calls).cast_mut(), Release);
-    Ok(code)
-}
 
 #[cfg(test)]
 use bpftime_attach_common::Str;
@@ -117,6 +78,7 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
         .install(ctx, &UPROBE_TYPES, ctx, Some(|| {}))
     }
 }
+
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
@@ -128,15 +90,16 @@ unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty
     // A failed permission restore can leave only a retryable removal.
     // Check before Points can share the site, even for the same probe type.
     let old = code_for(addr as usize);
-    if old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()) {
-        return -os::EIO;
-    }
+    let retry = old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null());
+    return_if!(retry, -os::EIO);
     let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
         if let Some(kind) = previous {
             let conflict = ty.max(kind) >= OVERRIDE;
             return (if conflict { -os::EEXIST } else { 0 }, false);
         }
-        let rc = unsafe { arm(addr as usize, calls, old) }.map(|code| *slot = Some(code));
+        let site = unsafe { Code::prepare(addr as usize, old) };
+        let rc =
+            site.and_then(|code| unsafe { slot.insert(code).write(from_ref(calls).cast_mut()) });
         (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
@@ -149,11 +112,7 @@ extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
         POINTS.detach(id, |slot, _, last| {
             return_if!(!last, 0);
             let code = some_or_return!(*slot, -os::ENOENT);
-            if let Err(e) = code.write(false) {
-                return e;
-            }
-            code.calls.store(null_mut(), Release);
-            0
+            code.write(null_mut()).err().unwrap_or(0)
         })
     }
 }

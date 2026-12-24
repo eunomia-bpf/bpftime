@@ -1,32 +1,33 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_base::enter;
-use bpftime_attach_common::tls;
+use bpftime_attach_base::{enter, tls};
 use bpftime_runtime::{bpftime_callback_state, return_if, Override};
 use core::cell::Cell;
-use core::ptr::NonNull;
 use os::*;
 use state::Slot;
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
-pub(super) static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
-fn disposition() -> Result<SigAction, i32> {
+// A return probe always lands on the same breakpoint in executable text.
+#[unsafe(naked)]
+pub(super) extern "C" fn trampoline() {
+    core::arch::naked_asm!(".long {}", const arch::BREAK);
+}
+
+// Only a host disposition needs saving. None means our handler is installed.
+fn disposition() -> Result<Option<SigAction>, i32> {
     let mut old = SigAction::default();
     let rc = unsafe { sigaction(SIGTRAP, null(), &mut old) };
-    (rc == 0).then_some(old).ok_or(-EIO)
+    return_if!(rc != 0, Err(-EIO));
+    Ok((old.sa_sigaction != on_trap as *const () as usize).then_some(old))
 }
 
 pub(super) fn install() -> Result<(), i32> {
-    if TRAMPOLINE.load(Relaxed) == 0 {
-        unsafe { bpftime_runtime::signal_fork_reset(reset_slots) }?;
-        TRAMPOLINE.store(patch::slot(patch::page_size()?, None)?.leak(), Release);
-    }
-    let old = disposition()?;
+    let old = some_or_return!(disposition()?, Ok(()));
+    unsafe { bpftime_runtime::signal_fork_reset(reset_slots) }?;
     let mut action = SigAction::default();
     action.sa_sigaction = on_trap as *const () as usize;
-    return_if!(old.sa_sigaction == action.sa_sigaction, Ok(()));
     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
     PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
     let rc = unsafe { sigaction(SIGTRAP, &action, null_mut()) };
@@ -41,8 +42,7 @@ static UNINSTALL: extern "C" fn() = uninstall;
 #[cfg(not(test))]
 extern "C" fn uninstall() {
     let prev = PREVIOUS.load(Acquire);
-    let handler = on_trap as *const () as usize;
-    if !prev.is_null() && disposition().is_ok_and(|a| a.sa_sigaction == handler) {
+    if !prev.is_null() && matches!(disposition(), Ok(None)) {
         unsafe { sigaction(SIGTRAP, prev, null_mut()) };
     }
 }
@@ -63,164 +63,167 @@ core::arch::global_asm!(
 // access it too, so never borrow its contents exclusively.
 type Tls = Cell<Option<&'static Slot>>;
 
-fn claim(tls: &Tls) -> Option<&'static Slot> {
-    let current = tls.get();
-    return_if!(current.is_some(), current);
-    for slot in &SLOTS.0 {
-        let claimed = slot.owned.compare_exchange(false, true, Acquire, Relaxed);
-        if claimed.is_ok() {
-            tls.set(Some(slot));
-            return Some(slot);
-        }
-    }
-    #[cfg(test)]
-    EXHAUSTED.fetch_add(1, Relaxed);
-    None
-}
-fn release(tls: &Tls) {
-    if let Some(slot) = tls.get().filter(|s| s.idle()) {
-        tls.set(None);
-        slot.owned.store(false, Release);
-    }
+fn tls() -> &'static Tls {
+    unsafe { &*tls!("trap_slot", Tls) }
 }
 
-pub(super) fn current() -> Option<&'static Slot> {
-    unsafe { (*tls!("trap_slot", Tls)).get() }
+fn claim(tls: &Tls) -> Option<&'static Slot> {
+    return_if!(tls.get().is_some(), tls.get());
+    let slot = SLOTS.0.iter().find(|s| {
+        let claim = s.owned.compare_exchange(false, true, Acquire, Relaxed);
+        claim.is_ok()
+    });
+    #[cfg(test)]
+    if slot.is_none() {
+        EXHAUSTED.fetch_add(1, Relaxed);
+    }
+    tls.set(slot);
+    slot
+}
+
+fn release(tls: &Tls) {
+    #[cfg(test)]
+    assert_eq!(unsafe { (*bpftime_callback_state()).signal_depth }, 0);
+    let Some(slot) = tls.take() else { return };
+    return_if!(slot.pending.get() != 0, tls.set(Some(slot)));
+    slot.owned.store(false, Release);
 }
 
 fn reset_slots() {
-    let current = current();
+    let current = tls().get();
     // The owner vanished at fork. Reinitialize before allowing reuse.
     for slot in &SLOTS.0 {
         if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
-            slot.reset();
+            slot.pending.set(0);
+            slot.regs.set(None);
+            slot.owned.store(false, Release);
         }
     }
 }
 
 fn value(arg: Option<u32>) -> Option<u64> {
-    let s = current()?;
-    let r = unsafe { s.regs.get()?.as_ref() };
+    // Only the synchronous callback publishes a live snapshot.
+    let (r, returning) = unsafe { tls().get()?.regs.get()?.as_ref() };
     match arg {
         Some(i) => arch::arg(r, i as usize),
-        None => s.returning.get().then(|| arch::retval(r)),
+        None => returning.then(|| arch::retval(r)),
     }
 }
+
 pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
     unsafe { register_helpers(reg, state, [get_arg, get_ret, retval]) }
 }
+
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
     let v = some_or_return!(value(Some(n as u32)), -EINVAL as u64);
     unsafe { (out as *mut u64).write(v) };
     0
 }
+
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
     let v = some_or_return!(value(None), -EOPNOTSUPP as u64);
     unsafe { (out as *mut u64).write(v) };
     0
 }
+
 extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     value(None).unwrap_or(-EOPNOTSUPP as u64)
 }
 
-unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, ret: Option<usize>) -> bool {
+unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
     // Successful trap targets are never reclaimed while a signal can arrive.
     let calls = some_or_return!(unsafe { code.calls.load(Acquire).as_ref() }, false);
     let state = some_or_return!(unsafe { enter() }, false);
-    let returning = ret.is_some();
-    let addr = code.addr;
-    let regs = arch::snapshot(r, ret.unwrap_or(addr));
-    s.regs.set(Some(NonNull::from(&regs)));
-    s.returning.set(returning);
+    let snapshot = (arch::snapshot(*r), kind == RETURN);
+    s.regs.set(Some((&snapshot).into()));
     let mut value = None;
-    let kind = if returning { RETURN } else { ENTRY };
     let cb = Override::capture(&mut value);
-    let watch_return = unsafe { calls.invoke(state, || regs, kind, addr, cb) };
-    if !returning && (watch_return || value.is_some()) {
-        let sp = arch::sp(r);
+    let watch = unsafe { calls.invoke(state, || snapshot.0, kind, code.addr, cb) };
+    s.regs.set(None);
+    if kind == ENTRY && (watch || value.is_some()) {
+        let sp = r[arch::SP];
         // At an x86 function entry the return address is on the caller's stack.
         #[cfg(target_arch = "x86_64")]
         let ra = unsafe { &mut *(sp as *mut u64) };
         #[cfg(not(target_arch = "x86_64"))]
-        let ra = arch::ra(r);
-        if watch_return {
-            s.watch(addr, sp, ra);
+        let ra = &mut r[arch::RA];
+        if watch {
+            s.watch(code.addr, sp, ra);
         }
         if let Some(value) = value {
-            let ret = *ra;
-            arch::finish(r, value, ret);
+            r[arch::PC] = *ra;
+            r[arch::RESULT] = value;
+            if cfg!(target_arch = "x86_64") {
+                r[arch::SP] += 8;
+            }
         }
     }
-    s.regs.set(None);
     unsafe { (*state).depth = 0 };
     value.is_some()
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let tls = unsafe { &*tls!("trap_slot", Tls) };
     let state = bpftime_callback_state();
     unsafe {
-        return_if!(state.is_null(), handle(sig, info, ctx, tls, false));
-        let depth = &raw mut (*state).signal_depth;
-        let old = depth.read();
-        depth.write(old.wrapping_add(1));
-        handle(sig, info, ctx, tls, old == 0);
+        return_if!(state.is_null(), handle(sig, info, ctx, false));
+        let old = (*state).signal_depth;
+        (*state).signal_depth = old.wrapping_add(1);
+        handle(sig, info, ctx, old == 0);
+        // Restore nesting before making the outermost return stack reusable.
+        (*state).signal_depth = old;
         if old == 0 {
-            release(tls);
+            release(tls());
         }
-        depth.write(old);
     }
 }
-unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, tls: &Tls, outer: bool) {
-    let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
-    let pc = arch::pc(r);
-    if unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0) {
-        if pc == TRAMPOLINE.load(Acquire) {
-            let Some(slot) = tls.get() else { return };
-            let Some(frame) = slot.pop(arch::sp(r)) else {
-                return;
-            };
-            let ret = frame.ret as usize;
-            arch::set_pc(r, ret);
-            if let Some(site) = code_for(frame.function).filter(|_| outer) {
-                unsafe { run(site, r, slot, Some(ret)) };
-            }
-            return;
-        }
-        if let Some(code) = code_for(pc) {
-            if code.addr != pc {
-                arch::set_pc(r, code.addr + code.insn.len)
-            } else if !outer || !claim(tls).is_some_and(|s| unsafe { run(code, r, s, None) }) {
-                if let Some(slot) = &code.slot {
-                    arch::set_pc(r, slot.as_ptr() as usize);
-                } else {
-                    #[cfg(target_arch = "riscv64")]
-                    arch::emulate(r, code.insn, code.addr)
-                }
-            }
-            return;
-        }
-    }
 
-    // Forward the original signal frame for host and non-breakpoint traps.
-    let Some(old) = (unsafe { PREVIOUS.load(Acquire).as_ref() }) else {
-        return;
-    };
-    match old.sa_sigaction {
-        SIG_IGN => (),
-        SIG_DFL => unsafe {
-            sigaction(sig, old, null_mut());
-            raise(sig);
-        },
-        p if old.sa_flags & SA_SIGINFO != 0 => {
-            let f: extern "C" fn(i32, *mut SigInfo, Ptr) = unsafe { core::mem::transmute(p) };
-            f(sig, info, ctx)
+unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
+    let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
+    // INT3 reports the following byte. Other architectures report the trap.
+    let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
+    unsafe {
+        if info.as_ref().is_none_or(|i| i.si_code > 0) {
+            if pc == trampoline as *const () as usize {
+                let Some(slot) = tls().get() else { return };
+                let sp = r[arch::SP];
+                let Some(frame) = slot.pop(sp) else { return };
+                r[arch::PC] = frame.ret;
+                if let Some(code) = code_for(frame.function).filter(|_| outer) {
+                    run(code, r, slot, RETURN);
+                }
+                return;
+            }
+            if let Some(code) = code_for(pc) {
+                r[arch::PC] = pc as u64;
+                if code.addr != pc {
+                    r[arch::PC] = (code.addr + code.insn.len) as u64;
+                } else if !outer || !claim(tls()).is_some_and(|s| run(code, r, s, ENTRY)) {
+                    if let Some(slot) = &code.slot {
+                        r[arch::PC] = slot.as_ptr() as u64;
+                    } else {
+                        #[cfg(target_arch = "riscv64")]
+                        arch::emulate(r, code.insn, pc);
+                    }
+                }
+                return;
+            }
         }
-        p => {
-            let f: extern "C" fn(i32) = unsafe { core::mem::transmute(p) };
-            f(sig)
+        // Forward the original signal frame for host and non-breakpoint traps.
+        let prev = PREVIOUS.load(Acquire);
+        let Some(old) = prev.as_ref() else { return };
+        type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
+        match old.sa_sigaction {
+            SIG_IGN => (),
+            SIG_DFL => {
+                sigaction(sig, old, null_mut());
+                raise(sig);
+            }
+            p if old.sa_flags & SA_SIGINFO != 0 => {
+                core::mem::transmute::<usize, SigHandler>(p)(sig, info, ctx)
+            }
+            p => core::mem::transmute::<usize, extern "C" fn(i32)>(p)(sig),
         }
     }
 }

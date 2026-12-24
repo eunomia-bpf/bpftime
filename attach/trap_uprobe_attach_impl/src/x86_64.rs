@@ -1,81 +1,53 @@
 // SPDX-License-Identifier: MIT
-use super::Instruction;
 pub type Regs = [u64; 21];
 pub type Gprs = [u64; 23];
+pub type Word = core::sync::atomic::AtomicU8;
+pub const ALIGN: usize = 1;
 pub const BREAK: u32 = 0xcc;
 
-pub fn pc(r: &Gprs) -> usize {
-    (r[16] as usize).wrapping_sub(1)
-}
-pub fn set_pc(r: &mut Gprs, ip: usize) {
-    r[16] = ip as u64
-}
-pub fn sp(r: &Gprs) -> u64 {
-    r[15]
-}
-pub fn snapshot(r: &Gprs, ip: usize) -> Regs {
-    let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, _, flags, cs, ..] =
-        *r;
-    let ip = ip as u64;
+pub const PC: usize = 16;
+pub const SP: usize = 15;
+pub const RESULT: usize = 13;
+// x86 pt_regs orders AX differently from the signal frame.
+pub const RETVAL: usize = 10;
+pub const ARGS: &[usize] = &[14, 13, 12, 11, 9, 8];
+
+pub fn snapshot(r: Gprs) -> Regs {
+    let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, ip, flags, cs, ..] =
+        r;
     let ss = cs >> 48;
     let cs = cs & 0xffff;
     [
         r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, cs, flags, sp, ss,
     ]
 }
-pub fn arg(r: &Regs, n: usize) -> Option<u64> {
-    [14, 13, 12, 11, 9, 8].get(n).map(|&i| r[i])
-}
-pub fn retval(r: &Regs) -> u64 {
-    r[10]
-}
-pub fn finish(r: &mut Gprs, value: u64, ret: u64) {
-    r[16] = ret;
-    r[15] += 8;
-    r[13] = value;
-}
 
 // Only relocate complete, position-independent entry instructions.
-pub fn decode(byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
-    let first = byte(0)?;
-    let prefix = usize::from(matches!(first, 0x40..=0x4f));
-    let op = if prefix == 0 { first } else { byte(1)? };
-    let len = prefix
-        + match op {
-            0x50..=0x57 | 0x90 => 1,
-            0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1 => {
-                let modrm = byte(prefix + 1)?;
-                let mode = modrm >> 6;
-                let rm = modrm & 7;
-                let sib = mode != 3 && rm == 4;
-                let disp = match mode {
-                    0 if rm == 5 => return None,                 // RIP-relative
-                    0 if sib && byte(prefix + 2)? & 7 == 5 => 4, // no base
-                    1 => 1,
-                    2 => 4,
-                    3 if op == 0x8d => return None, // LEA requires memory
-                    _ => 0,
-                };
-                2 + usize::from(sib) + disp + usize::from(matches!(op, 0x83 | 0xc1))
-            }
-            0xf3 if prefix == 0 && [byte(1)?, byte(2)?, byte(3)?] == [0x0f, 0x1e, 0xfa] => 4,
-            _ => return None,
-        };
-    // The relocation slot stores one word. Never copy a partial instruction.
-    let mut bytes = [0; 4];
-    for (i, dst) in bytes.get_mut(..len)?.iter_mut().enumerate() {
-        *dst = byte(i)?;
-    }
-    Some(Instruction {
-        orig: u32::from_le_bytes(bytes),
-        len,
-        trap: BREAK,
-        emulate: false,
-    })
+pub fn decode(word: u32) -> Option<(usize, bool)> {
+    let bytes = word.to_le_bytes();
+    let prefix = usize::from(matches!(bytes[0], 0x40..=0x4f));
+    let op = bytes[prefix];
+    let len = match op {
+        0x50..=0x57 | 0x90 => 1,
+        0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1 => {
+            let modrm = bytes[prefix + 1];
+            let mode = modrm >> 6;
+            let rm = modrm & 7;
+            let sib = mode != 3 && rm == 4;
+            // RIP-relative, no base, disp32, or LEA without memory.
+            let no_base = mode == 0 && (rm == 5 || sib && bytes[prefix + 2] & 7 == 5);
+            crate::return_if!(no_base || mode == 2 || mode == 3 && op == 0x8d, None);
+            2 + usize::from(sib) + usize::from(mode == 1) + usize::from(matches!(op, 0x83 | 0xc1))
+        }
+        _ if bytes == [0xf3, 0x0f, 0x1e, 0xfa] => 4,
+        _ => return None,
+    };
+    Some((prefix + len, false))
 }
+
 #[test]
 fn compiler_prologues() {
-    let decode_bytes = |bytes: &[u8]| decode(|i| bytes.get(i).copied());
+    let decode_bytes = |bytes: &[u8]| crate::patch::instruction(bytes.len(), |i| bytes[i]);
     for bytes in [
         &[0x48, 0x8d, 0x04, 0x7e][..], // simple_add: lea rax, [rsi+rdi*2]
         &[0x48, 0x8d, 0x47, 1],        // late target: lea rax, [rdi+1]
