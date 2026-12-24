@@ -92,6 +92,10 @@ macro_rules! original {
 pub(super) mod hooks;
 use hooks::*;
 unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
+    // Keep internal forwards inside the server once its own threads are filtered.
+    return_if!(LISTENER.load(Acquire).cast_signed() >= 0, unsafe {
+        raw(n, a, b, c, d, e, f)
+    });
     native(unsafe { syscall::call(n, a, b, c, d, e, f) })
 }
 

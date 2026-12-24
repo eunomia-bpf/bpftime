@@ -3,12 +3,16 @@
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
 use bpftime_vm::Insn;
+use context::hooks::dispatch;
 use core::sync::atomic::Ordering::*;
 
 const TGKILL: i64 = if X86 { 234 } else { 131 };
 const PRCTL: i64 = if X86 { 157 } else { 167 };
 const SECCOMP: i64 = if X86 { 317 } else { 277 };
-const STATFS: i64 = if X86 { 137 } else { 43 };
+pub(super) const STARTING: u32 = (-3i32).cast_unsigned();
+const NEW_LISTENER: i64 = 8;
+const TSYNC: i64 = 1;
+const TSYNC_ESRCH: i64 = 16;
 const CONTINUE: u32 = 1;
 const RECV: i64 = 0xc0502100;
 const SEND: i64 = 0xc0182101;
@@ -21,55 +25,31 @@ const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24)
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-use tests::{pthread_create, pthread_detach, raw};
-#[cfg(not(test))]
-type Worker = unsafe extern "C" fn(Ptr) -> Ptr;
-#[cfg(not(test))]
+use tests::{raw, spawn};
 unsafe extern "C" {
-    fn pthread_create(tid: &mut usize, attr: Ptr, entry: Worker, arg: Ptr) -> i32;
-    fn pthread_detach(tid: usize) -> i32;
+    static __ehdr_start: u8;
+    static etext: u8;
+}
+#[cfg(not(test))]
+fn spawn() -> Option<()> {
+    type Worker = extern "C" fn(Ptr) -> Ptr;
+    unsafe extern "C" {
+        fn pthread_create(tid: &mut usize, attr: Ptr, entry: Worker, arg: Ptr) -> i32;
+        fn pthread_detach(tid: usize) -> i32;
+    }
+    let mut tid = 0;
+    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
+    return_if!(rc != 0, None);
+    unsafe { pthread_detach(tid) };
+    Some(())
 }
 
-unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
-    let [a, b, c, d, e, f] = args;
-    return_if!(nr == BPF && a == 36, -22);
-    let tracing = |s: &CStr| s == c"/sys/kernel/tracing" || s == c"/sys/kernel/debug/tracing";
-    if nr == STATFS && b != 0 && unsafe { context::optional_cstr(a as Name) }.is_some_and(tracing) {
-        // Linux statfs on both supported LP64 targets.
-        let mut stat = [0i64; 15];
-        stat[0] = 0x74726163;
-        unsafe { (b as *mut [i64; 15]).write_unaligned(stat) };
-        return 0;
-    }
-    let dispatch = || unsafe { context::hooks::dispatch(nr, args, tid) };
-    let map_file = matches!(nr, OPENAT | FSTATAT | READLINKAT | STATX);
-    return_if!(!map_file, dispatch());
-    let path = unsafe { context::optional_cstr(b as Name) };
-    let link = some_or_return!(path.and_then(|p| maps::parse(p.to_bytes())), dispatch());
-    let mut out = [[0; 4096]; 2];
-    let (name, path) = some_or_return!(rootless_map_files::resolve(link, &mut out), -1);
-    if nr == READLINKAT {
-        let n = name.count_bytes().min(d as usize);
-        return_if!(c == 0, -14);
-        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr().cast(), c as *mut u8, n) };
-        return n as i64;
-    }
-    unsafe { raw(nr, a, path.as_ptr() as i64, c, d, e, f) }
-}
-fn send(fd: i64, mut resp: Response) {
-    loop {
-        match retry(|| unsafe { raw(IOCTL, fd, SEND, &raw mut resp as i64, 0, 0, 0) }) {
-            // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
-            -22 if resp.flags == CONTINUE => {
-                (resp.flags, resp.error, resp.val) = (0, -38, 0);
-            }
-            0 | -2 => return,
-            _ => return message(4, b"seccomp response SEND failed"),
-        }
-    }
-}
-unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
-    let fd = i64::from(wait_while(&LISTENER, u32::MAX).cast_signed());
+// Keep both bounds local even when the executable exports etext.
+core::arch::global_asm!(".hidden __ehdr_start", ".hidden etext");
+
+extern "C" fn worker(_: Ptr) -> Ptr {
+    let owner = i64::from(getpid());
+    let fd = i64::from(wait_while(&LISTENER, STARTING).cast_signed());
     return_if!(fd < 0, null_mut());
     loop {
         let mut req = Request::default();
@@ -83,7 +63,7 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
             id: req.id,
             ..Response::default()
         };
-        if unsafe { raw(TGKILL, owner as i64, req.pid.into(), 0, 0, 0, 0) } != 0 {
+        if unsafe { raw(TGKILL, owner, req.pid.into(), 0, 0, 0, 0) } != 0 {
             resp.flags = CONTINUE;
         } else {
             match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
@@ -91,7 +71,18 @@ unsafe extern "C" fn worker(owner: Ptr) -> Ptr {
                 rc => resp.val = rc,
             }
         }
-        send(fd, resp);
+        let send = |r: &mut Response| {
+            retry(|| unsafe { raw(IOCTL, fd, SEND, core::ptr::from_mut(r) as i64, 0, 0, 0) })
+        };
+        let mut rc = send(&mut resp);
+        // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
+        if rc == -22 && resp.flags == CONTINUE {
+            (resp.flags, resp.error) = (0, -38);
+            rc = send(&mut resp);
+        }
+        if !matches!(rc, 0 | -2) {
+            message(4, b"seccomp response SEND failed");
+        }
     }
 }
 
@@ -101,55 +92,61 @@ const fn load(offset: u32) -> Insn {
 const fn eq(value: i64, yes: u8, no: u8) -> Insn {
     Insn::classic(0x15, yes, no, value as u32)
 }
+const CHECK: u8 = u8::MAX;
 const NOTIFY: Insn = Insn::classic(6, 0, 0, 0x7fc00000);
 const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
 const ARCH: i64 = if X86 { 0xc000003e } else { 0xc00000b7 };
-// Expand the unconditional prefix in place, preserving instruction order.
+// Only notification candidates need the instruction pointer check. Other
+// syscalls keep the kernel's unconditional-allow fast path.
 macro_rules! filter {
     ($($nr:ident),+; $($rule:tt)*) => {
-        &[load(4), eq(ARCH, 1, 0), ALLOW, load(0),
-          $(eq($nr, 0, 1), NOTIFY,)+
-          $($rule)* ALLOW]
+        [load(4), eq(ARCH, 1, 0), ALLOW, load(0), $(eq($nr, CHECK, 0),)+ $($rule)*]
     };
 }
-const FILTER: &[Insn] = filter! {
-    BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
-    CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
-    #[cfg(target_arch = "x86_64")] eq(33, 0, 1), // dup2
-    #[cfg(target_arch = "x86_64")] NOTIFY,
-    // ioctl: only the perf '$' family.
-    eq(IOCTL, 0, 5), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, 0, 1), NOTIFY, ALLOW,
-    // mmap: anonymous mappings and fd -1 stay native.
-    eq(MMAP, 0, 6), load(40), Insn::classic(0x45, 3, 0, 0x20), load(48), eq(-1, 1, 0), NOTIFY, ALLOW,
-    eq(FCNTL, 0, 5), load(24), eq(0, 2, 0), eq(1030, 1, 0), ALLOW, NOTIFY,
-    #[cfg(target_arch = "x86_64")] eq(232, 0, 1),
-    #[cfg(target_arch = "x86_64")] NOTIFY,
-    // Only MEMLOCK compatibility requires notification.
-    eq(PRLIMIT64, 0, 4), load(24), eq(8, 0, 1), NOTIFY, ALLOW,
-    eq(SETRLIMIT, 0, 4), load(16), eq(8, 0, 1), NOTIFY, ALLOW,
-    // Only the tagged getpid probe returns zero (SECCOMP_RET_ERRNO | 0).
-    eq(GETPID, 0, 5), load(16), eq(FILTER_PROBE, 0, 3),
-    load(20), eq(FILTER_PROBE >> 32, 0, 1), Insn::classic(6, 0, 0, 0x50000),
-};
 fn listen() -> Option<i32> {
-    let owner = getpid() as Ptr;
     for _ in 0..4 {
-        let mut tid = 0;
-        let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, owner) };
-        return_if!(rc != 0, None);
-        unsafe { pthread_detach(tid) };
+        spawn()?;
     }
-    let (len, filter) = (FILTER.len() as u16, FILTER.as_ptr());
+    let start = &raw const __ehdr_start as u64;
+    let end = &raw const etext as u64;
+    let mut code = filter! {
+        BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
+        CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
+        #[cfg(target_arch = "x86_64")] eq(33, CHECK, 0), // dup2
+        #[cfg(target_arch = "x86_64")] eq(232, CHECK, 0), // epoll_wait
+        // ioctl: only the perf '$' family.
+        eq(IOCTL, 0, 4), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, CHECK, 0), ALLOW,
+        // mmap: anonymous mappings and fd -1 stay native.
+        eq(MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, 0x20), load(48), eq(-1, 0, CHECK), ALLOW,
+        eq(FCNTL, 0, 4), load(24), eq(0, CHECK, 0), eq(1030, CHECK, 0), ALLOW,
+        // Only MEMLOCK compatibility requires notification.
+        eq(PRLIMIT64, 0, 3), load(24), eq(8, CHECK, 0), ALLOW,
+        eq(SETRLIMIT, 0, 2), load(16), eq(8, CHECK, 0), ALLOW,
+        // Server raw calls service the notification without re-entering the
+        // listener. Compare both halves even if the image crosses 4 GiB.
+        load(12), Insn::classic(0x25, 3, 0, (start >> 32) as u32), eq((start >> 32) as i64, 0, 7),
+        load(8), Insn::classic(0x35, 0, 5, start as u32),
+        load(12), Insn::classic(0x25, 3, 0, (end >> 32) as u32), eq((end >> 32) as i64, 0, 3),
+        load(8), Insn::classic(0x35, 0, 1, end as u32), NOTIFY, ALLOW,
+    };
+    // Resolve each CHECK directly to the shared IP test (no jump stubs).
+    let guard = code.len() - 12;
+    for (i, rule) in code[..guard].iter_mut().enumerate() {
+        let target = |j| if j == CHECK { (guard - i - 1) as u8 } else { j };
+        rule.off = i16::from_ne_bytes(rule.off.to_ne_bytes().map(target));
+    }
+    let (len, filter) = (code.len() as u16, code.as_ptr());
     let program = Program { len, filter };
     return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
-    let fd = unsafe { raw(SECCOMP, 1, 8, &raw const program as i64, 0, 0, 0) };
+    let set = |flags| unsafe { raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0) };
+    // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
+    let fd = match set(NEW_LISTENER | TSYNC | TSYNC_ESRCH) {
+        -22 | -3 => set(NEW_LISTENER), // old kernel or divergent sibling
+        rc => rc,
+    };
     (fd >= 0).then_some(fd as i32)
 }
-pub(super) fn enabled() -> bool {
-    bpftime_runtime::env(c"BPFTIME_GO_SECCOMP", |v| v.is_some())
-}
 pub(super) fn install() -> bool {
-    return_if!(!enabled(), false);
     let fd = listen();
     LISTENER.store(fd.unwrap_or(-2).cast_unsigned(), Release);
     wake(&LISTENER, true);
