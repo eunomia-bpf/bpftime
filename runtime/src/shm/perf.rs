@@ -8,15 +8,15 @@ use crate::sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM};
 use crate::INVALID;
 use core::sync::atomic::{Ordering::*, *};
 /// Include the raw prefix and alignment slack in the 16-bit perf header size.
-pub fn record_size<T>(payload: usize) -> Option<u16> {
+pub(crate) fn record_size<T>(payload: usize) -> Option<u16> {
     u16::try_from(Ring::record_size(size_of::<T>(), payload)?).ok()
 }
 
-pub fn admit<T>(size: usize, ring: Option<T>) -> Result<T, i32> {
+pub(crate) fn admit<T>(size: usize, ring: Option<T>) -> Result<T, i32> {
     record_size::<perf::PerfSampleRaw>(size).ok_or(-E2BIG as i32)?;
     ring.ok_or(0)
 }
-pub fn finish(idx: i32, rc: i32, release: impl FnOnce(i32)) -> i32 {
+pub(crate) fn finish(idx: i32, rc: i32, release: impl FnOnce(i32)) -> i32 {
     // After installation, reset owns the spill cell and may already
     // have handed it to another event. Only undo a private reservation.
     return_if!(rc == -ECANCELED, -EBUSY as i32);

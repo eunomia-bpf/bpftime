@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
-pub type Regs = [u64; 21];
-pub type Gprs = [u64; 23];
-pub type Word = core::sync::atomic::AtomicU8;
-pub const ALIGN: usize = 1;
-pub const BREAK: u32 = 0xcc;
+pub(crate) type Regs = [u64; 21];
+pub(crate) type Gprs = [u64; 23];
+pub(crate) type Word = core::sync::atomic::AtomicU8;
+pub(crate) const ALIGN: usize = 1;
+pub(crate) const BREAK: u32 = 0xcc;
 
-pub const PC: usize = 16;
-pub const SP: usize = 15;
-pub const RESULT: usize = 13;
+pub(crate) const PC: usize = 16;
+pub(crate) const SP: usize = 15;
+pub(crate) const RESULT: usize = 13;
 // x86 pt_regs orders AX differently from the signal frame.
-pub const RETVAL: usize = 10;
-pub const ARGS: &[usize] = &[14, 13, 12, 11, 9, 8];
+pub(crate) const RETVAL: usize = 10;
+pub(crate) const ARGS: &[usize] = &[14, 13, 12, 11, 9, 8];
 
-pub fn snapshot(r: Gprs) -> Regs {
+pub(crate) fn snapshot(r: Gprs) -> Regs {
     let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, ip, flags, cs, ..] =
         r;
     let ss = cs >> 48;
@@ -23,7 +23,7 @@ pub fn snapshot(r: Gprs) -> Regs {
 }
 
 // Only relocate complete, position-independent entry instructions.
-pub fn decode(word: u32) -> Option<(usize, bool)> {
+pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
     let bytes = word.to_le_bytes();
     let prefix = usize::from(matches!(bytes[0], 0x40..=0x4f));
     let len = match bytes[prefix] {

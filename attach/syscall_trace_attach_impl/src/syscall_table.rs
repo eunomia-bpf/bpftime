@@ -25,7 +25,7 @@ pub struct Probe {
     pub abi: u8,
 }
 
-pub const DEFAULT: Probe = Probe {
+pub(crate) const DEFAULT: Probe = Probe {
     nr: -1,
     enter: true,
     event: 0,

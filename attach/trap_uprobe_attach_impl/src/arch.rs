@@ -3,7 +3,7 @@
 #[cfg_attr(target_arch = "x86_64", path = "x86_64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "aarch64.rs")]
 mod isa;
-pub use isa::*;
+pub(crate) use isa::*;
 
 // AArch64 and RISC-V already have the register order expected by the callbacks.
 // Their naturally aligned full-width patches both use a single word store.
@@ -13,10 +13,10 @@ pub use {
     isa::{Regs as Gprs, RESULT as RETVAL},
 };
 
-pub fn arg(r: &Regs, n: usize) -> Option<u64> {
+pub(crate) fn arg(r: &Regs, n: usize) -> Option<u64> {
     Some(r[*ARGS.get(n)?])
 }
 
-pub fn retval(r: &Regs) -> u64 {
+pub(crate) fn retval(r: &Regs) -> u64 {
     r[RETVAL]
 }

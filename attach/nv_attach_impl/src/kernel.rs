@@ -56,7 +56,7 @@ enum Slot {
 static VIEWS: [Mutex<Slot>; device::SLOTS] = [const { Mutex::new(Slot::Empty) }; device::SLOTS];
 
 #[repr(C)]
-pub struct Array {
+pub(crate) struct Array {
     pub kind: u32,
     pub creator: i32,
     pub offset: usize,
@@ -69,7 +69,7 @@ pub struct Array {
 }
 
 impl Array {
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut view = VIEWS[self.slot as usize].lock().unwrap();
         if matches!(&*view, Slot::Open(v) if v.token == self.token) {
             *view = Slot::Empty;
@@ -113,7 +113,7 @@ impl Array {
         Ok(result)
     }
 
-    pub fn address(&self, data: Data) -> u64 {
+    pub(crate) fn address(&self, data: Data) -> u64 {
         return_if!(!self.external, device::device_pointer(data));
         self.with_view(|v| {
             v.registered = v.registered
@@ -124,7 +124,7 @@ impl Array {
         .unwrap_or(0)
     }
 
-    pub unsafe fn access(&self, data: Data, i: u32, op: Op) -> Result<Data, i32> {
+    pub(crate) unsafe fn access(&self, data: Data, i: u32, op: Op) -> Result<Data, i32> {
         return_if!(i >= self.count, Err(-2));
         let size = self.size as usize;
         let offset = i as usize * size;
@@ -144,7 +144,7 @@ impl Array {
     }
 }
 
-pub enum Op {
+pub(crate) enum Op {
     Lookup,
     Update(Key, u64),
     Delete,
@@ -152,7 +152,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub unsafe fn direct(&self, p: Data, size: usize) -> Data {
+    pub(crate) unsafe fn direct(&self, p: Data, size: usize) -> Data {
         match *self {
             Op::Update(src, _) => unsafe { ptr::copy(src, p, size) },
             Op::Delete => unsafe { p.write_bytes(0, size) },

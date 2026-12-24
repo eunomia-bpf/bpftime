@@ -9,11 +9,11 @@ use core::iter::Peekable;
 pub(crate) mod algorithms {
     // The rootless symbol table reserves 128 bytes at each function.
     pub const FSBASE: usize = 0xffff_ffff_8120_0700;
-    pub const TLS_SET: usize = 0xffff_ffff_8120_0800;
-    pub const STUB_SIZE: usize = 128;
+    pub(crate) const TLS_SET: usize = 0xffff_ffff_8120_0800;
+    pub(crate) const STUB_SIZE: usize = 128;
 
     // Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
-    pub fn map_fd(raw: u64) -> i32 {
+    pub(crate) fn map_fd(raw: u64) -> i32 {
         i32::try_from(raw).unwrap_or(-1)
     }
 }
@@ -29,7 +29,7 @@ pub(crate) mod identity {
     // may extend to the end of the readable mapping without a nearby TP.
     #[cold]
     #[inline(never)]
-    pub fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
+    pub(crate) fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
         let read = procfs::proc_reader(c"/proc/self/maps")?;
         let mut range = None;
         bpftime_attach_common::headers::<4096>(read, |lo, hi, perms, line| {
@@ -98,7 +98,7 @@ pub(crate) mod identity {
         (pid > 0).then_some(pid as u32)
     }
 
-    pub fn translate(root: &[u8], local: u64, cache: bool) -> u64 {
+    pub(crate) fn translate(root: &[u8], local: u64, cache: bool) -> u64 {
         let root = CStr::from_bytes_until_nul(root).unwrap_or(c"").to_bytes();
         let mut pid = PROCESS.host_pid.load(Relaxed);
         if pid == 0 {
@@ -127,7 +127,7 @@ fn decimal(input: &mut Peekable<impl Iterator<Item = u8>>, max: usize) -> Result
 
 // Parse only kernel bprintf conversions. Consume bytes lazily through the
 // first NUL, including when the bound extends past the readable mapping.
-pub fn render(
+pub(crate) fn render(
     bytes: impl Iterator<Item = u8>,
     mut args: impl Iterator<Item = u64>,
     trace: bool,
@@ -237,13 +237,13 @@ pub fn render(
 // Rationale: helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
 include!(concat!(env!("OUT_DIR"), "/bpf_func_id.rs"));
 
-pub fn valid_buffer(addr: u64, len: u64) -> bool {
+pub(crate) fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
 
 #[cfg(target_os = "linux")]
 impl crate::sys::task::StackBounds {
-    pub fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
+    pub(crate) fn bytes(&mut self, sp: usize, tp: usize, max: usize, cache: bool) -> usize {
         return_if!(sp == 0, 0);
         if !cache || !(self.lo..self.hi).contains(&sp) {
             return_if!(cache && self.lo == usize::MAX, 0);
@@ -254,7 +254,7 @@ impl crate::sys::task::StackBounds {
 }
 
 #[cfg(target_os = "linux")]
-pub fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
+pub(crate) fn contains(base: usize, len: usize, addr: usize, size: usize) -> bool {
     addr >= base && size <= len && addr - base <= len - size
 }
 #[cfg(test)]

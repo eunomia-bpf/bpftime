@@ -49,9 +49,9 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     Some(Symbol { start, end, name })
 }
 
-pub const FATBIN_MAGIC: u32 = 0xba55ed50;
-pub const MAX_FATBIN: usize = 512 << 20;
-pub fn fatbin(bytes: &[u8]) -> &[u8] {
+pub(crate) const FATBIN_MAGIC: u32 = 0xba55ed50;
+pub(crate) const MAX_FATBIN: usize = 512 << 20;
+pub(crate) fn fatbin(bytes: &[u8]) -> &[u8] {
     let mut data = bytes;
     while data.len() >= 16 && word(data, 0, 4) == FATBIN_MAGIC as usize {
         let header = word(data, 6, 2);
@@ -64,20 +64,20 @@ pub fn fatbin(bytes: &[u8]) -> &[u8] {
 }
 
 #[derive(Default)]
-pub struct Images {
+pub(crate) struct Images {
     pub bins: Vec<Vec<u8>>,
     symbols: Vec<Symbol>,
 }
 #[allow(unsafe_code)]
 impl Images {
-    pub fn scan() -> Self {
+    pub(crate) fn scan() -> Self {
         let mut images = Self::default();
         unsafe { host::dl_iterate_phdr(collect, (&raw mut images).cast()) };
         images.symbols.sort_unstable_by_key(|s| s.start);
         images
     }
     // Copy loader-owned storage before taking the runtime lock.
-    pub fn dynamic_symbol(addr: usize) -> Option<CString> {
+    pub(crate) fn dynamic_symbol(addr: usize) -> Option<CString> {
         let addr = addr as crate::Addr;
         let mut info = host::DlInfo::default();
         // dladdr fills info and owns the returned NUL-terminated name.

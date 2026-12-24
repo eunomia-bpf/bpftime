@@ -7,11 +7,11 @@ use core::{
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
-pub const SUPPORTED: bool = cfg!(all(
+pub(crate) const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
-pub fn tp() -> u64 {
+pub(crate) fn tp() -> u64 {
     #[cfg(target_os = "linux")]
     unsafe {
         let p: u64;
@@ -29,7 +29,7 @@ pub fn tp() -> u64 {
     }
 }
 
-pub const SIZE: usize = 65536;
+pub(crate) const SIZE: usize = 65536;
 // Callers also load register words directly at stack + 4096.
 pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 

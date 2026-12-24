@@ -4,18 +4,18 @@
 use super::Ptr;
 pub use bpftime_attach_common::linux::{mprotect, EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP};
 pub const PROT_READ: i32 = 1;
-pub const PROT_WRITE: i32 = 2;
-pub const PROT_EXEC: i32 = 4;
-pub const SIGTRAP: i32 = 5;
-pub const SIG_DFL: usize = 0;
-pub const SIG_IGN: usize = 1;
-pub const SA_SIGINFO: i32 = 4;
-pub const SA_RESTART: i32 = 0x10000000;
-pub const SA_NODEFER: i32 = 0x40000000;
+pub(crate) const PROT_WRITE: i32 = 2;
+pub(crate) const PROT_EXEC: i32 = 4;
+pub(crate) const SIGTRAP: i32 = 5;
+pub(crate) const SIG_DFL: usize = 0;
+pub(crate) const SIG_IGN: usize = 1;
+pub(crate) const SA_SIGINFO: i32 = 4;
+pub(crate) const SA_RESTART: i32 = 0x10000000;
+pub(crate) const SA_NODEFER: i32 = 0x40000000;
 
 #[derive(Default)]
 #[repr(C)]
-pub struct SigAction {
+pub(crate) struct SigAction {
     pub sa_sigaction: usize,
     mask: [u64; 16],
     pub sa_flags: i32,
@@ -26,14 +26,14 @@ pub struct SigAction {
 // x86 stores the signal mask after mcontext. On arm64 and riscv64 the mask
 // precedes mcontext, which is aligned to 16 bytes for the vector registers.
 #[repr(C)]
-pub struct SigInfo {
+pub(crate) struct SigInfo {
     signo: i32,
     errno: i32,
     pub si_code: i32,
 }
 
 #[repr(C)]
-pub struct UContext {
+pub(crate) struct UContext {
     flags: usize,
     link: Ptr,
     stack: [usize; 3],
@@ -55,4 +55,4 @@ unsafe extern "C" {
 }
 
 #[cfg(test)]
-pub use bpftime_attach_common::linux::EBUSY;
+pub(crate) use bpftime_attach_common::linux::EBUSY;

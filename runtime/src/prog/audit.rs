@@ -35,7 +35,7 @@ pub fn neutralize(code: &mut [Insn]) {
 }
 const REGISTERED: u8 = 1;
 const SIGNAL_SAFE: u8 = 2;
-pub fn registered(safe: bool) -> u8 {
+pub(crate) fn registered(safe: bool) -> u8 {
     REGISTERED | (u8::from(safe) * SIGNAL_SAFE)
 }
 

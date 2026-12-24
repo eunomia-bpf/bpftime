@@ -4,7 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Acquire};
 use std::{os::unix::fs::chown, time::Duration};
 
-pub fn shm_path() -> CliResult<PathBuf> {
+pub(crate) fn shm_path() -> CliResult<PathBuf> {
     // Startup fills this NUL-terminated field before main. Trace never reloads it.
     let name = unsafe { CStr::from_ptr((*agent_config()).global_shm_name.as_ptr()) }.to_bytes();
     let name = OsStr::from_bytes(name.strip_prefix(b"/").unwrap_or(name));
@@ -60,7 +60,7 @@ fn detach_pid(pid: i32, context: &str) -> i32 {
     i32::from(result.is_err())
 }
 
-pub fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
     return_if!(geteuid() != 0, None);
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let id = |key: &str| {
@@ -93,7 +93,7 @@ extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Relaxed)
 }
 
-pub fn detach_all(slots: &[AtomicI32]) -> i32 {
+pub(crate) fn detach_all(slots: &[AtomicI32]) -> i32 {
     // Snapshot the runtime's client table before sending any requests.
     let pids: Vec<_> = slots
         .iter()

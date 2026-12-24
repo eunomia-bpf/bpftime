@@ -22,7 +22,7 @@ const PROGRAM: &str = "bpf_prog_handler";
 const LINK: &str = "bpf_link_handler";
 const EVENT: &str = "bpf_perf_event_handler";
 
-pub enum Definition {
+pub(crate) enum Definition {
     Map(CString, MapAttr),
     Program(CString, i32, Vec<u8>),
     Event(i32, i32, Option<CString>, u64, usize, bool),
@@ -150,7 +150,7 @@ fn decode(v: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Def
     })
 }
 
-pub fn load(fd: i32, json: &OsStr) -> Result<()> {
+pub(crate) fn load(fd: i32, json: &OsStr) -> Result<()> {
     import(json.to_str().ok_or("invalid JSON")?, Some(fd))
 }
 
@@ -251,7 +251,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
     Ok(Object(record))
 }
 
-pub fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
+pub(crate) fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
     let valid = bpftime_capacity() as i32 > 0 && !path.as_os_str().is_empty();
     ensure!(valid, "invalid export");
     let mut records = BTreeMap::new();
@@ -302,7 +302,7 @@ fn write_snapshot(path: &Path, out: &str) -> io::Result<()> {
     Err(io::Error::other("no free export filename"))
 }
 
-pub fn read(path: &Path) -> Result<()> {
+pub(crate) fn read(path: &Path) -> Result<()> {
     import(&fs::read_to_string(path)?, None)
 }
 

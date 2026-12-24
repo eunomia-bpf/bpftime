@@ -403,7 +403,7 @@ fn initialize(saved: &mut Saved, job: &Bootstrap, argc: usize, envc: usize) -> R
     check(regs(pid).is_some_and(|r| r[RIP] == entry + 1), bad)
 }
 
-pub struct Images {
+pub(crate) struct Images {
     program: Image,
     server: Image,
     libc: Image,
@@ -450,7 +450,7 @@ fn executable(name: &OsStr) -> Option<PathBuf> {
     })
 }
 
-pub fn images(cmd: &Command, server_path: &Path) -> Option<Images> {
+pub(crate) fn images(cmd: &Command, server_path: &Path) -> Option<Images> {
     let program = load(&executable(cmd.get_program())?, None)?;
     let path = CString::new(server_path.as_os_str().as_bytes()).ok()?;
     let libraries = || {
@@ -473,7 +473,7 @@ pub fn images(cmd: &Command, server_path: &Path) -> Option<Images> {
     })
 }
 
-pub fn run(mut cmd: Command, images: Images, mut vars: Vars) -> i32 {
+pub(crate) fn run(mut cmd: Command, images: Images, mut vars: Vars) -> i32 {
     // Omit LD_PRELOAD so unsetenv cannot compact envp before auxv.
     let mut entries = inherited();
     entries.retain(|e| !e.as_bytes().starts_with(b"LD_PRELOAD="));

@@ -52,7 +52,7 @@ pub(super) static LISTENER: AtomicU32 = AtomicU32::new(u32::MAX);
 // Linux syscall numbers for x86-64 and the generic ABI, respectively.
 macro_rules! numbers {
     ($($name:ident: $x86:literal, $generic:literal;)*) => {
-        $(pub const $name: i64 = if X86 { $x86 } else { $generic };)*
+        $(pub(crate) const $name: i64 = if X86 { $x86 } else { $generic };)*
     };
 }
 pub(super) const AT_FDCWD: i64 = -100;
@@ -66,15 +66,15 @@ pub(super) const NOFOLLOW: i64 = if ARM64 { 0o100000 } else { 0o400000 };
 #[derive(Default)]
 pub(super) struct Stat(pub(super) [u64; 18]);
 impl Stat {
-    pub fn kind(&self) -> u32 {
+    pub(crate) fn kind(&self) -> u32 {
         let linux = self.0[if X86 { 3 } else { 2 }];
         let mode = if DARWIN { self.0[0] >> 32 } else { linux };
         mode as u32 & 0o170000
     }
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.0[if DARWIN { 12 } else { 6 }] as usize
     }
-    pub fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         let mask = if DARWIN { 0xffffffff } else { u64::MAX };
         self.0[0] & mask == other.0[0] & mask && self.0[1] == other.0[1]
     }
@@ -137,7 +137,7 @@ file_ops! {
 pub(super) struct PollFd(pub i32, pub i16, pub i16);
 pub(super) struct Fd(pub i64);
 impl Fd {
-    pub fn new(fd: i64) -> Result<Self, i64> {
+    pub(crate) fn new(fd: i64) -> Result<Self, i64> {
         (fd >= 0).then(|| Self(fd)).ok_or(fd)
     }
     #[cfg(any(test, feature = "context"))]

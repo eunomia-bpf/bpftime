@@ -117,7 +117,7 @@ fn wait_thread(pid: i32) -> i32 {
         .unwrap_or(pid)
 }
 
-pub fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
+pub(crate) fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
     log!("info", "Injecting to {pid}");
     let result = with_frida(|| {
         let injector = unsafe { frida_injector_new() };

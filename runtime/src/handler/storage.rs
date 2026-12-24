@@ -38,7 +38,8 @@ pub struct DeviceHooks {
 
 // Registration copies the callbacks before use. Never retain a caller's table.
 static mut OPS: [Option<MapOps>; MAP_TYPE_MAX as usize] = [None; MAP_TYPE_MAX as usize];
-pub unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
+#[cfg(test)]
+pub(crate) unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
     return_if!(!(0..MAP_TYPE_MAX).contains(&ty), -1);
     unsafe { OPS[ty as usize] = Some(ops) };
     0

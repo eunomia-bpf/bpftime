@@ -57,7 +57,7 @@ macro_rules! replacement {
     };
 }
 type GetName = unsafe extern "C" fn(&mut Str, usize) -> i32;
-pub struct Hooks {
+pub(crate) struct Hooks {
     pub function_name: Option<GetName>,
     pub kernel_name: Option<GetName>,
     gum: usize,
@@ -67,7 +67,7 @@ pub struct Hooks {
 
 #[allow(unsafe_code)]
 impl Hooks {
-    pub fn install() -> Option<Self> {
+    pub(crate) fn install() -> Option<Self> {
         let notifications = [
             c"__cudaRegisterFatBinary",
             c"__cudaRegisterFunction",
