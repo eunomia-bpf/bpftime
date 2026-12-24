@@ -826,15 +826,15 @@ def «engine_abi_ALL_SIGNALS» : Body := ⟨[
 def «engine_abi_ARCH_PRCTL» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 158usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:254 verihook::engine::abi::ARM_ARGS (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:253 verihook::engine::abi::ARM_ARGS (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_ARM_ARGS» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 0usize, const 1usize, const 2usize, const 3usize, const 4usize, const 5usize]; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:198 verihook::engine::abi::ARM_CARRIER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:197 verihook::engine::abi::ARM_CARRIER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_ARM_CARRIER» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 28usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:197 verihook::engine::abi::ARM_LINK (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:196 verihook::engine::abi::ARM_LINK (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_ARM_LINK» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 30usize; return;"⟩], by decide +kernel⟩
 
@@ -854,7 +854,7 @@ def «engine_abi_AT_FDCWD» : Body := ⟨[
 def «engine_abi_AT_HWCAP» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 16usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:386 verihook::engine::abi::AT_HWCAP2 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:385 verihook::engine::abi::AT_HWCAP2 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_AT_HWCAP2» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 26usize; return;"⟩], by decide +kernel⟩
 
@@ -862,7 +862,7 @@ def «engine_abi_AT_HWCAP2» : Body := ⟨[
 def «engine_abi_AT_PAGESZ» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 6usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:376 verihook::engine::abi::CLOCK_GETTIME (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:375 verihook::engine::abi::CLOCK_GETTIME (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_CLOCK_GETTIME» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 228usize, const 113usize]; return;"⟩], by decide +kernel⟩
 
@@ -898,7 +898,7 @@ def «engine_abi_EEXIST» : Body := ⟨[
 def «engine_abi_EINVAL» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const -22i32; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:389 verihook::engine::abi::EIO (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:388 verihook::engine::abi::EIO (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_EIO» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const -5i32; return;"⟩], by decide +kernel⟩
 
@@ -930,47 +930,47 @@ def «engine_abi_EOPNOTSUPP» : Body := ⟨[
 def «engine_abi_ERANGE» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const -34i32; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:385 verihook::engine::abi::ESRCH (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:384 verihook::engine::abi::ESRCH (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_ESRCH» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const -3isize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:196 verihook::engine::abi::FAST_LINK (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:195 verihook::engine::abi::FAST_LINK (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FAST_LINK» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 9usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:169 verihook::engine::abi::FRAME_ARM (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:168 verihook::engine::abi::FRAME_ARM (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FRAME_ARM» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 800usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:168 verihook::engine::abi::FRAME_X86 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:167 verihook::engine::abi::FRAME_X86 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FRAME_X86» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 256usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:375 verihook::engine::abi::FUTEX (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:374 verihook::engine::abi::FUTEX (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FUTEX» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 202usize, const 98usize]; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:383 verihook::engine::abi::FUTEX_WAIT_PRIVATE (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:382 verihook::engine::abi::FUTEX_WAIT_PRIVATE (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FUTEX_WAIT_PRIVATE» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 128usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:384 verihook::engine::abi::FUTEX_WAKE_PRIVATE (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:383 verihook::engine::abi::FUTEX_WAKE_PRIVATE (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_FUTEX_WAKE_PRIVATE» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 129usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:373 verihook::engine::abi::GETDENTS64 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:372 verihook::engine::abi::GETDENTS64 (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_GETDENTS64» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 217usize, const 61usize]; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:371 verihook::engine::abi::GETPID (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:370 verihook::engine::abi::GETPID (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_GETPID» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 39usize, const 172usize]; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:372 verihook::engine::abi::GETTID (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:371 verihook::engine::abi::GETTID (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_GETTID» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 186usize, const 178usize]; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:387 verihook::engine::abi::HWCAP2_BTI (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:386 verihook::engine::abi::HWCAP2_BTI (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_HWCAP2_BTI» : Body := ⟨[
   ⟨"Assert", [1, 2], "storage_live(_0); storage_live(_1); storage_live(_2); _1 = cast<u32>(const 17i32); _2 = move _1 < const 64u32; assert assert(move _2 == true) (overflow) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = const 1usize wrap.<< const 17i32; return;"⟩,
@@ -982,7 +982,7 @@ def «engine_abi_HWCAP_PACA» : Body := ⟨[
   ⟨"Return", [], "_0 = const 1usize wrap.<< const 30i32; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:253 verihook::engine::abi::INTEL_ARGS (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:252 verihook::engine::abi::INTEL_ARGS (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_INTEL_ARGS» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 5usize, const 4usize, const 1usize, const 10usize, const 8usize, const 9usize]; return;"⟩], by decide +kernel⟩
 
@@ -1002,7 +1002,7 @@ def «engine_abi_MAP_PRIVATE_ANON» : Body := ⟨[
 def «engine_abi_MAP_PRIVATE_ANON_FIXED_NOREPLACE» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 1048610usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:388 verihook::engine::abi::PROT_BTI (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:387 verihook::engine::abi::PROT_BTI (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_PROT_BTI» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 16usize; return;"⟩], by decide +kernel⟩
 
@@ -1022,11 +1022,11 @@ def «engine_abi_PT_LOAD» : Body := ⟨[
 def «engine_abi_READ» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 1usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:170 verihook::engine::abi::RETURN_PC (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:169 verihook::engine::abi::RETURN_PC (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_RETURN_PC» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 4usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:370 verihook::engine::abi::RT_SIGACTION (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:369 verihook::engine::abi::RT_SIGACTION (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_RT_SIGACTION» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 13usize, const 134usize]; return;"⟩], by decide +kernel⟩
 
@@ -1042,19 +1042,19 @@ def «engine_abi_RWX» : Body := ⟨[
 def «engine_abi_RX» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 5usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:381 verihook::engine::abi::SA_RESTART (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:380 verihook::engine::abi::SA_RESTART (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_SA_RESTART» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 268435456usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:382 verihook::engine::abi::SA_RESTORER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:381 verihook::engine::abi::SA_RESTORER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_SA_RESTORER» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 67108864usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:380 verihook::engine::abi::SA_SIGINFO (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:379 verihook::engine::abi::SA_SIGINFO (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_SA_SIGINFO» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 4usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:377 verihook::engine::abi::SCHED_YIELD (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:376 verihook::engine::abi::SCHED_YIELD (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_SCHED_YIELD» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 24usize, const 124usize]; return;"⟩], by decide +kernel⟩
 
@@ -1062,7 +1062,7 @@ def «engine_abi_SCHED_YIELD» : Body := ⟨[
 def «engine_abi_SHSTK_STATUS» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 20485usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:379 verihook::engine::abi::SIGNAL_PC (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:378 verihook::engine::abi::SIGNAL_PC (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_SIGNAL_PC» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 168usize, const 440usize]; return;"⟩], by decide +kernel⟩
 
@@ -1082,11 +1082,11 @@ def «engine_abi_SIG_SETMASK» : Body := ⟨[
 def «engine_abi_SITE_ORIGINAL_OFFSET» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 40usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:172 verihook::engine::abi::STACK_FRAME_BYTES (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:171 verihook::engine::abi::STACK_FRAME_BYTES (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_STACK_FRAME_BYTES» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 16usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:171 verihook::engine::abi::STACK_RETURN (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:170 verihook::engine::abi::STACK_RETURN (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_STACK_RETURN» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 1usize; return;"⟩], by decide +kernel⟩
 
@@ -1118,7 +1118,7 @@ def «engine_abi_SYS_OPENAT» : Body := ⟨[
 def «engine_abi_SYS_READ» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 4usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:374 verihook::engine::abi::TGKILL (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:373 verihook::engine::abi::TGKILL (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_TGKILL» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = [const 234usize, const 131usize]; return;"⟩], by decide +kernel⟩
 
@@ -1126,11 +1126,11 @@ def «engine_abi_TGKILL» : Body := ⟨[
 def «engine_abi_VM_PROT_COPY» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 16usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:199 verihook::engine::abi::X86_CARRIER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:198 verihook::engine::abi::X86_CARRIER (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_X86_CARRIER» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 0usize; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:200 verihook::engine::abi::X86_RESULT (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:199 verihook::engine::abi::X86_RESULT (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_X86_RESULT» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = const 13usize; return;"⟩], by decide +kernel⟩
 
@@ -1148,11 +1148,11 @@ def «engine_abi_accepted_address» : Body := ⟨[
   ⟨"Goto", [6], "storage_dead(_5); _0 = const false; goto bb6;"⟩,
   ⟨"Return", [], "storage_dead(_4); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:353 verihook::engine::abi::addr (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:352 verihook::engine::abi::addr (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_addr» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = copy (*self).addr; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:260 verihook::engine::abi::cache_lines (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:259 verihook::engine::abi::cache_lines (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_cache_lines» : Body := ⟨[
   ⟨"Assert", [1, 4], "storage_live(_0); storage_live(_5); storage_live(_6); storage_live(_11); storage_live(_14); storage_live(data); storage_live(_3); storage_live(_4); _4 = copy ctr; _5 = cast<u32>(const 16i32); _6 = move _5 < const 64u32; assert assert(move _6 == true) (overflow) -> bb1 (unwind: bb4);"⟩,
   ⟨"Assert", [2, 4], "_3 = move _4 wrap.>> const 16i32; storage_dead(_4); data = move _3 & const 15usize; storage_dead(_3); fake_read(data); storage_live(instruction); storage_live(_8); _8 = copy ctr; instruction = move _8 & const 15usize; storage_dead(_8); fake_read(instruction); storage_live(_9); storage_live(_10); _10 = copy data; _11 = copy _10 < const 64usize; assert assert(move _11 == true) (overflow) -> bb2 (unwind: bb4);"⟩,
@@ -1160,7 +1160,7 @@ def «engine_abi_cache_lines» : Body := ⟨[
   ⟨"Return", [], "_12 = const 4usize wrap.<< move _13; storage_dead(_13); _0 = (move _9, move _12); storage_dead(_12); storage_dead(_9); storage_dead(instruction); storage_dead(data); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:133 verihook::engine::abi::check_leave (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:132 verihook::engine::abi::check_leave (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_check_leave» : Body := ⟨[
   ⟨"Switch", [1, 4], "storage_live(_0); storage_live(_3); storage_live(_4); _4 = copy rc; _3 = move _4 == const 0isize; if move _3 -> bb1 else -> bb4;"⟩,
   ⟨"Switch", [2, 3], "storage_dead(_4); storage_live(_5); storage_live(_6); storage_live(_7); _7 = copy status; _6 = move _7 & const 1usize; storage_dead(_7); _5 = move _6 != const 0usize; if move _5 -> bb2 else -> bb3;"⟩,
@@ -1178,7 +1178,7 @@ def «engine_abi_check_leave» : Body := ⟨[
   ⟨"Goto", [14], "storage_dead(_12); storage_dead(_10); storage_dead(_8); goto bb14;"⟩,
   ⟨"Return", [], "storage_dead(_5); storage_dead(_3); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:203 verihook::engine::abi::fast_frame (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:202 verihook::engine::abi::fast_frame (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_fast_frame» : Body := ⟨[
   ⟨"Switch", [1, 5], "storage_live(_0); storage_live(args); storage_live(_5); _5 = copy entry; if move _5 -> bb1 else -> bb5;"⟩,
   ⟨"Switch", [2, 3], "storage_live(_6); _6 = copy arm; if move _6 -> bb2 else -> bb3;"⟩,
@@ -1204,14 +1204,14 @@ def «engine_abi_fast_frame» : Body := ⟨[
   ⟨"Goto", [22], "storage_dead(_14); goto bb22;"⟩,
   ⟨"Return", [], "storage_dead(_11); fake_read(sp); storage_live(_15); _15 = copy args; storage_live(_16); _16 = copy result; storage_live(_17); _17 = copy sp; _0 = (move _15, move _16, move _17); storage_dead(_17); storage_dead(_16); storage_dead(_15); storage_dead(sp); storage_dead(result); storage_dead(args); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:308 verihook::engine::abi::fast_gpr (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:307 verihook::engine::abi::fast_gpr (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_fast_gpr» : Body := ⟨[
   ⟨"Switch", [1, 2], "storage_live(_0); storage_live(_2); _2 = copy arm; if move _2 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_0 = (const 29usize, const 31usize); goto bb3;"⟩,
   ⟨"Goto", [3], "_0 = (const 6usize, const 7usize); goto bb3;"⟩,
   ⟨"Return", [], "storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:185 verihook::engine::abi::fast_sp_offset (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:184 verihook::engine::abi::fast_sp_offset (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_fast_sp_offset» : Body := ⟨[
   ⟨"Switch", [1, 5], "storage_live(_0); storage_live(_5); _5 = copy stack_return; if move _5 -> bb1 else -> bb5;"⟩,
   ⟨"Switch", [2, 3], "storage_live(_6); _6 = copy arm; if move _6 -> bb2 else -> bb3;"⟩,
@@ -1223,11 +1223,11 @@ def «engine_abi_fast_sp_offset» : Body := ⟨[
   ⟨"Return", [], "storage_dead(_5); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:359 verihook::engine::abi::flags (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:358 verihook::engine::abi::flags (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_flags» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = copy (*self).flags; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:231 verihook::engine::abi::intel_context (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:230 verihook::engine::abi::intel_context (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_intel_context» : Body := ⟨[
   ⟨"Switch", [1, 3], "storage_live(_0); storage_live(r15); r15 = copy r[const 0usize]; storage_live(r14); r14 = copy r[const 1usize]; storage_live(r13); r13 = copy r[const 2usize]; storage_live(r12); r12 = copy r[const 3usize]; storage_live(r10); r10 = copy r[const 4usize]; storage_live(r9); r9 = copy r[const 5usize]; storage_live(r8); r8 = copy r[const 6usize]; storage_live(di); di = copy r[const 7usize]; storage_live(si); si = copy r[const 8usize]; storage_live(bp); bp = copy r[const 9usize]; storage_live(bx); bx = copy r[const 10usize]; storage_live(dx); dx = copy r[const 11usize]; storage_live(cx); cx = copy r[const 12usize]; storage_live(ax); ax = copy r[const 13usize]; storage_live(flags); flags = copy r[const 14usize]; storage_live(r11); r11 = copy r[const 15usize]; storage_live(_21); _21 = copy di; storage_live(_22); _22 = copy si; storage_live(_23); _23 = copy dx; storage_live(_24); _24 = copy cx; storage_live(_25); _25 = copy r8; storage_live(_26); _26 = copy r9; (*c).args = [move _21, move _22, move _23, move _24, move _25, move _26, const 0u64, const 0u64]; storage_dead(_26); storage_dead(_25); storage_dead(_24); storage_dead(_23); storage_dead(_22); storage_dead(_21); storage_live(_27); _27 = copy ax; (*c).retval = move _27; storage_dead(_27); storage_live(_28); storage_live(_29); _29 = copy returning; if move _29 -> bb1 else -> bb3;"⟩,
   ⟨"core::num::wrapping_sub", [2, 7], "storage_live(_30); _30 = copy sp; _28 = core::num::{u64}::wrapping_sub(move _30, const 8u64) -> bb2 (unwind: bb7);"⟩,
@@ -1238,15 +1238,15 @@ def «engine_abi_intel_context» : Body := ⟨[
   ⟨"Return", [], "storage_dead(_37); storage_dead(_33); storage_dead(_40); storage_dead(_39); storage_dead(_34); storage_dead(_32); _0 = (); storage_dead(r11); storage_dead(flags); storage_dead(ax); storage_dead(cx); storage_dead(dx); storage_dead(bx); storage_dead(bp); storage_dead(si); storage_dead(di); storage_dead(r8); storage_dead(r9); storage_dead(r10); storage_dead(r12); storage_dead(r13); storage_dead(r14); storage_dead(r15); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:175 verihook::engine::abi::is_return (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:174 verihook::engine::abi::is_return (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_is_return» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); storage_live(_2); _2 = copy site; _0 = move _2 <= read STACK_RETURN; storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:180 verihook::engine::abi::is_stack_return (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:179 verihook::engine::abi::is_stack_return (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_is_stack_return» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); storage_live(_2); _2 = copy site; _0 = move _2 == read STACK_RETURN; storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:393 verihook::engine::abi::linux_flags (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:392 verihook::engine::abi::linux_flags (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_linux_flags» : Body := ⟨[
   ⟨"Switch", [1, 6], "storage_live(_0); storage_live(_3); _3 = copy guarded; if move _3 -> bb1 else -> bb6;"⟩,
   ⟨"Switch", [2, 3], "storage_live(_4); switch copy flags -> 5usize: bb2, 7usize: bb2, otherwise: bb3;"⟩,
@@ -1257,7 +1257,7 @@ def «engine_abi_linux_flags» : Body := ⟨[
   ⟨"Goto", [7], "_0 = copy flags; goto bb7;"⟩,
   ⟨"Return", [], "storage_dead(_4); storage_dead(_3); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:115 verihook::engine::abi::mach_protection (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:114 verihook::engine::abi::mach_protection (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_mach_protection» : Body := ⟨[
   ⟨"Switch", [1, 4], "storage_live(_0); storage_live(_3); _3 = copy copy; if move _3 -> bb1 else -> bb4;"⟩,
   ⟨"Switch", [2, 3], "storage_live(_4); storage_live(_5); storage_live(_6); _6 = copy flags; _5 = move _6 & const 2usize; storage_dead(_6); _4 = move _5 != const 0usize; if move _4 -> bb2 else -> bb3;"⟩,
@@ -1273,7 +1273,7 @@ def «engine_abi_map_flags» : Body := ⟨[
   ⟨"Goto", [3], "_0 = const 34usize; goto bb3;"⟩,
   ⟨"Return", [], "storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:333 verihook::engine::abi::new (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:332 verihook::engine::abi::new (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_new» : Body := ⟨[
   ⟨"verihook::engine::layout::pages", [1, 23], "storage_live(_0); storage_live(_13); storage_live(_29); storage_live(_9); storage_live(_10); _10 = copy at; storage_live(_11); _11 = copy len; storage_live(_12); _12 = copy page; _9 = pages(move _10, move _11, move _12) -> bb1 (unwind: bb23);"⟩,
   ⟨"Switch", [2, 21], "storage_dead(_12); storage_dead(_11); storage_dead(_10); _13 = @discriminant(_9); switch move _13 -> 0isize: bb2, otherwise: bb21;"⟩,
@@ -1300,22 +1300,22 @@ def «engine_abi_new» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:256 verihook::engine::abi::open_args (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:255 verihook::engine::abi::open_args (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_open_args» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); storage_live(_2); _2 = copy name; _0 = [read AT_FDCWD, move _2, read CLOEXEC, const 0usize, const 0usize, const 0usize]; storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:143 verihook::engine::abi::osxsave (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:142 verihook::engine::abi::osxsave (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_osxsave» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); storage_live(_2); storage_live(_3); _3 = copy ecx; _2 = move _3 & const 134217728u32; storage_dead(_3); _0 = move _2 != const 0u32; storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:365 verihook::engine::abi::page_disjoint (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:364 verihook::engine::abi::page_disjoint (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_page_disjoint» : Body := ⟨[
   ⟨"verihook::engine::abi::new", [1, 3], "storage_live(_0); storage_live(_6); storage_live(_7); storage_live(_8); _8 = copy at; storage_live(_9); _9 = copy len; storage_live(_10); _10 = copy lo; storage_live(_11); _11 = copy hi; storage_live(_12); _12 = copy page; _7 = verihook::engine::abi::{VerifiedProtect}::new(move _8, move _9, read RW, move _10, move _11, move _12) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some", [2, 3], "_6 = &_7; storage_dead(_12); storage_dead(_11); storage_dead(_10); storage_dead(_9); storage_dead(_8); _0 = is_some<'5, VerifiedProtect>[{built_in impl Sized for VerifiedProtect}](move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "storage_dead(_6); storage_dead(_7); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:286 verihook::engine::abi::read_step (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:285 verihook::engine::abi::read_step (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_read_step» : Body := ⟨[
   ⟨"Switch", [1, 2], "storage_live(_0); storage_live(_14); storage_live(_5); storage_live(_6); _6 = copy result; _5 = move _6 < const 0isize; if move _5 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [21], "storage_dead(_6); storage_live(_7); storage_live(_8); _8 = copy result; _7 = cast<i32>(move _8); storage_dead(_8); _0 = Read::Failed { _0: move _7 }; storage_dead(_7); storage_dead(_5); goto bb21;"⟩,
@@ -1341,7 +1341,7 @@ def «engine_abi_read_step» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:123 verihook::engine::abi::revert (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:122 verihook::engine::abi::revert (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_revert» : Body := ⟨[
   ⟨"Switch", [1, 2], "storage_live(_0); storage_live(_3); storage_live(_4); _4 = copy flags; storage_live(_5); _5 = copy observed; _3 = move _4 == move _5; if move _3 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [9], "storage_dead(_5); storage_dead(_4); _0 = Option::None {  }; goto bb9;"⟩,
@@ -1354,7 +1354,7 @@ def «engine_abi_revert» : Body := ⟨[
   ⟨"Goto", [9], "storage_dead(_8); storage_dead(_6); goto bb9;"⟩,
   ⟨"Return", [], "storage_dead(_3); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:244 verihook::engine::abi::select (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:243 verihook::engine::abi::select (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_select» : Body := ⟨[
   ⟨"Switch", [1, 2, 3], "storage_live(_0); switch copy mode -> 8u64: bb1, 16u64: bb2, otherwise: bb3;"⟩,
   ⟨"Goto", [4], "_0 = copy fast; goto bb4;"⟩,
@@ -1362,22 +1362,22 @@ def «engine_abi_select» : Body := ⟨[
   ⟨"Goto", [4], "_0 = copy full; goto bb4;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:303 verihook::engine::abi::signal_args (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:302 verihook::engine::abi::signal_args (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_signal_args» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); storage_live(_4); _4 = copy how; storage_live(_5); _5 = copy set; storage_live(_6); _6 = copy old; _0 = [move _4, move _5, move _6, read SIGSET_SIZE, const 0usize, const 0usize]; storage_dead(_6); storage_dead(_5); storage_dead(_4); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:316 verihook::engine::abi::sigprocmask (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:315 verihook::engine::abi::sigprocmask (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_sigprocmask» : Body := ⟨[
   ⟨"Switch", [1, 2], "storage_live(_0); storage_live(_2); _2 = copy arm; if move _2 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_0 = read ARM_SIGPROCMASK; goto bb3;"⟩,
   ⟨"Goto", [3], "_0 = read INTEL_SIGPROCMASK; goto bb3;"⟩,
   ⟨"Return", [], "storage_dead(_2); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:356 verihook::engine::abi::size (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:355 verihook::engine::abi::size (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_size» : Body := ⟨[
   ⟨"Return", [], "storage_live(_0); _0 = copy (*self).size; return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:107 verihook::engine::abi::slot_write (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:106 verihook::engine::abi::slot_write (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_slot_write» : Body := ⟨[
   ⟨"Switch", [1, 2, 3], "storage_live(_0); switch copy permissions -> 1usize: bb1, 3usize: bb2, otherwise: bb3;"⟩,
   ⟨"Goto", [4], "_0 = core::result::Result::Ok { _0: const true }; goto bb4;"⟩,
@@ -1392,7 +1392,7 @@ def «engine_abi_text_write» : Body := ⟨[
   ⟨"Goto", [3], "_0 = read RW; goto bb3;"⟩,
   ⟨"Return", [], "storage_dead(_3); return;"⟩], by decide +kernel⟩
 
--- src/engine/abi.rs:147 verihook::engine::abi::xsave_mask (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
+-- src/engine/abi.rs:146 verihook::engine::abi::xsave_mask (LinuxX86, LinuxArm, DarwinX86, DarwinArm)
 def «engine_abi_xsave_mask» : Body := ⟨[
   ⟨"verihook::engine::abi::osxsave", [1, 5], "storage_live(_0); storage_live(_3); storage_live(_4); _4 = copy ecx; _3 = osxsave(move _4) -> bb1 (unwind: bb5);"⟩,
   ⟨"Switch", [2, 3], "if move _3 -> bb2 else -> bb3;"⟩,

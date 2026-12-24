@@ -134,9 +134,8 @@ fn live_probes_under_load() {
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicUsize::new(0));
         let before = unsafe { (call as *const [u8; 12]).read() };
-        // Join every worker via pthread_join before ih_reclaim_quiescent removes
-        // execute permission from the target page; std::thread::scope can return
-        // while scoped workers are still exiting their Rust epilogue on this page.
+        // Join every worker before reclaim so no call can enter the site or
+        // return through its trampoline while the original bytes are restored.
         let mut workers = Vec::with_capacity(4);
         for i in 0..4u64 {
             let ready = Arc::clone(&ready);

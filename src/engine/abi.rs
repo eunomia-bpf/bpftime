@@ -95,8 +95,7 @@ pub fn accepted_address(result: usize, hint: usize, exact: bool) -> bool {
 
 /// Live text stays executable through write and restore; quiescent text
 /// changes use non-executable RW.
-pub fn text_write(live: bool, restore: bool) -> usize {
-    let _ = restore;
+pub fn text_write(live: bool, _restore: bool) -> usize {
     if live {
         RWX
     } else {

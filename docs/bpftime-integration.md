@@ -198,10 +198,12 @@ cannot prove that no thread is between the target branch and the counter
 increment, or still in the final instructions after a decrement. Only the caller
 can establish final quiescence. Exclude future entries, parked target functions,
 return stubs, signal handlers, and threads executing the shared dispatcher before
-calling reclaim. Reclaim temporarily removes execute permission from the entire
-target page, including for `IH_LIVE`. Quiesce unrelated code on that page too,
-including thread exit paths. Otherwise leave the site mapped. An in-flight return produces
-`-16`; that check supplements the external proof and does not replace it.
+calling reclaim. For `IH_LIVE`, reclaim restores the original bytes under RWX,
+so unrelated code on the same page can keep running. For `IH_QUIESCENT`,
+reclaim uses RW, so quiesce all code on the affected pages, including thread
+exit paths. If you cannot establish quiescence, leave the site mapped.
+An in-flight return produces `-16`. This check alone cannot establish
+quiescence.
 Keep the target DSO, backend DSO, callbacks and user data alive until reclaim.
 
 Hook execution, enable and detach work in a fork child with the calling

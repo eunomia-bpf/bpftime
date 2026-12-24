@@ -47,7 +47,7 @@ def aarch64.target.closure := Std.U64 × Std.U32
 def aarch64.validate.closure := Unit
 
 /-- [inline_hook_core::abi::Context]
-    Source: 'src/engine/abi.rs', lines 157:0-166:1
+    Source: 'src/engine/abi.rs', lines 156:0-165:1
     Visibility: public -/
 structure abi.Context where
   args : Array Std.U64 8#usize
@@ -60,21 +60,21 @@ structure abi.Context where
   gpr : Array Std.U64 32#usize
 
 /-- [inline_hook_core::abi::Transfer]
-    Source: 'src/engine/abi.rs', lines 267:0-270:1
+    Source: 'src/engine/abi.rs', lines 266:0-269:1
     Visibility: public -/
 structure abi.Transfer where
   dest : Std.Usize
   carrier : Std.U64
 
 /-- [inline_hook_core::abi::Registers]
-    Source: 'src/engine/abi.rs', lines 273:0-276:1
+    Source: 'src/engine/abi.rs', lines 272:0-275:1
     Visibility: public -/
 structure abi.Registers where
   x : Array Std.U64 31#usize
   flags : Std.U64
 
 /-- [inline_hook_core::abi::Read]
-    Source: 'src/engine/abi.rs', lines 280:0-284:1
+    Source: 'src/engine/abi.rs', lines 279:0-283:1
     Visibility: public -/
 @[discriminant isize]
 inductive abi.Read where
@@ -83,7 +83,7 @@ inductive abi.Read where
 | Failed : Std.I32 → abi.Read
 
 /-- [inline_hook_core::abi::VerifiedProtect]
-    Source: 'src/engine/abi.rs', lines 326:0-330:1
+    Source: 'src/engine/abi.rs', lines 325:0-329:1
     Visibility: public -/
 structure abi.VerifiedProtect where
   addr : Std.Usize

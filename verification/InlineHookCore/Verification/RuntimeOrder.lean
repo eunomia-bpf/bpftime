@@ -241,7 +241,7 @@ theorem take_before_release_darwin :
       27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
   · decide +kernel
 
-theorem change_before_disable :
+theorem lifecycle_toggle_before_change :
     Requires toggle_2 10 "verihook::change" "verihook::engine::lifecycle::toggle" := by
   refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
   · exact [0, 1, 2, 3, 4, 5, 42, 43, 44, 45, 46, 47]

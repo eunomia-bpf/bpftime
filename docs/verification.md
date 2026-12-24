@@ -91,8 +91,9 @@ The only logical dependencies reported for this theorem are `propext`,
   mask selection. Kernel enforcement of the requested access remains trusted.
 * Every install and reclaim step carries a successful extracted preflight
   for its actual window. `Installation.window_safe` rules out overflow and
-  overlap with active code on every page touched. Live installation also
-  checks this condition because reclamation will later remove execute.
+  overlap with active code on every page touched. Both modes run the same
+  preflight on install and reclaim. `IH_LIVE` keeps execute permission (RWX)
+  during both writes, while `IH_QUIESCENT` uses RW.
   `BoundaryGuarantees` includes the protection and resource invariants below.
 * A non-null leave must pass the extracted `abi::check_leave` on attach and
   callback replacement. With a faithful kernel status query an enabled
