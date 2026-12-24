@@ -21,11 +21,10 @@ macro_rules! vm_helper {
     ($name:ident => $body:expr) => {
         pub(crate) extern "C" fn $name(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 { $body }
     };
-    ($vis:vis $name:ident($($arg:tt),*) => $body:expr) => {
-        vm_helper!($vis $name($($arg: u64),*) -> u64 => $body);
-    };
-    ($vis:vis $name:ident($($arg:tt: $ty:ty),*) -> $ret:ty => $body:expr) => {
-        $vis unsafe extern "C" fn $name($($arg: $ty),*) -> $ret { $body }
+    ($vis:vis $name:ident($a:tt, $b:tt, $c:tt, $d:tt, $e:tt) => $body:expr) => {
+        $vis unsafe extern "C" fn $name($a: u64, $b: u64, $c: u64, $d: u64, $e: u64) -> u64 {
+            $body
+        }
     };
 }
 pub(crate) use vm_helper;
@@ -81,13 +80,19 @@ unsafe fn word<T: Copy>(addr: u64, i: usize) -> T {
     unsafe { (addr as *const T).add(i).read_unaligned() }
 }
 
-pub(crate) unsafe extern "C" fn csum_diff(from: Key, n: i32, to: Key, m: i32, seed: i32) -> i64 {
-    return_if!((n | m) & 3 != 0, -EINVAL);
+pub(crate) unsafe extern "C" fn csum_diff(
+    from: Key,
+    from_size: i32,
+    to: Key,
+    to_size: i32,
+    seed: i32,
+) -> i64 {
+    return_if!((from_size | to_size) & 3 != 0, -EINVAL);
     let words = |p: Key, len: i32| {
         let count = if p.is_null() { 0 } else { len.max(0) / 2 };
         (0..count).map(move |i| unsafe { word::<u16>(p as u64, i as usize) })
     };
-    let sum = words(from, n).map(|v| !v).chain(words(to, m));
+    let sum = words(from, from_size).map(|v| !v).chain(words(to, to_size));
     let result = sum.fold(seed, |s, w| s.wrapping_add(w as i32));
     return_if!(result < 0, -EINVAL);
     result as i64
@@ -360,31 +365,34 @@ pub unsafe fn identity() -> u64 {
 
 unsafe fn pid_tgid(translate: bool) -> u64 {
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
-    if let Some(s) = unsafe { sample() }.filter(|s| translate && s.pid > 0) {
-        return pair(s.pid as u32, s.tid as u32);
+    if translate {
+        if let Some(s) = unsafe { sample() }.filter(|s| s.pid > 0) {
+            return pair(s.pid as u32, s.tid as u32);
+        }
     }
     let t = tls();
     let pid = local_pid() as u32;
     return_if!(t.is_null(), pair(pid, sys::os::tid()));
     let cache = PROCESS.fork_ready.load(Relaxed);
-    unsafe {
-        return_if!((*t).caller != 0, pair(pid, (*t).caller));
-        if (*t).tid == 0 || !cache {
-            (*t).tid = sys::os::tid();
-        }
-        let id = pair(pid, (*t).tid);
-        #[cfg(target_os = "linux")]
-        if translate {
-            let tid = (*t).host_tid;
-            return_if!(tid != 0 && cache, pair(PROCESS.host_pid.load(Acquire), tid));
-            let root = &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>();
-            let id = helper::identity::translate(root, id, cache);
-            return_if!(!cache, id);
-            (*t).host_tid = id as u32;
-            return id;
-        }
-        id
+    let caller = unsafe { (*t).caller };
+    return_if!(caller != 0, pair(pid, caller));
+    let mut tid = unsafe { (*t).tid };
+    if tid == 0 || !cache {
+        tid = sys::os::tid();
+        unsafe { (*t).tid = tid };
     }
+    let id = pair(pid, tid);
+    #[cfg(target_os = "linux")]
+    if translate {
+        let tid = unsafe { (*t).host_tid };
+        return_if!(tid != 0 && cache, pair(PROCESS.host_pid.load(Acquire), tid));
+        let root = unsafe { &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>() };
+        let id = helper::identity::translate(root, id, cache);
+        return_if!(!cache, id);
+        unsafe { (*t).host_tid = id as u32 };
+        return id;
+    }
+    id
 }
 
 pub use sys::task::current as current_task;
@@ -446,13 +454,11 @@ unsafe fn copy_string(dst: Data, src: Key, size: usize, pad: bool) -> usize {
 
 // Zero-fill any unused output, including the terminator of a command name.
 unsafe fn copy_padded(dst: Data, size: usize, src: Key, len: usize) {
-    unsafe {
-        if len != 0 && !core::ptr::eq(src, dst) {
-            copy(src, dst, len);
-        }
-        if len < size {
-            dst.add(len).write_bytes(0, size - len);
-        }
+    if len != 0 && !core::ptr::eq(src, dst) {
+        unsafe { copy(src, dst, len) };
+    }
+    if len < size {
+        unsafe { dst.add(len).write_bytes(0, size - len) };
     }
 }
 
@@ -533,7 +539,13 @@ pub(crate) fn overlaps<T>(dst: usize, len: usize, table: &T) -> bool {
     dst < start.saturating_add(size_of::<T>()) && start < dst.saturating_add(len)
 }
 
-vm_helper!(pub(crate) probe_write_user(dst: usize, src: usize, n: isize, _: u64, _: u64) -> i64 => {
+pub(crate) unsafe extern "C" fn probe_write_user(
+    dst: usize,
+    src: usize,
+    n: isize,
+    _: u64,
+    _: u64,
+) -> i64 {
     let t = some_or_return!(unsafe { tls().as_ref() }, -sys::EPERM);
     return_if!(!t.sample.is_null() || !t.iter.is_null(), -sys::EPERM);
     if let Some(w) = unsafe { t.window.as_mut() } {
@@ -547,7 +559,7 @@ vm_helper!(pub(crate) probe_write_user(dst: usize, src: usize, n: isize, _: u64,
     return_if!(overlaps(dst, n, &PROCESS), -EFAULT);
     let checked = !matches!(option_env!("BPFTIME_CHECK_WRITE"), Some("0"));
     unsafe { transfer_local(dst, src, n, checked, true) }
-});
+}
 
 pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u64, _: u64) -> i64 {
     unsafe { probe_string(dst, n, src as usize, false) }
@@ -568,7 +580,13 @@ pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u6
     stack_trace::fill(&h, frames, flags)
 }
 
-vm_helper!(pub bpftime_get_stack(_: u64, addr: u64, size: usize, flags: u64, _: u64) -> i64 => {
+pub unsafe extern "C" fn bpftime_get_stack(
+    _: u64,
+    addr: u64,
+    size: usize,
+    flags: u64,
+    _: u64,
+) -> i64 {
     return_if!(flags & (256 | 2048) != 256, -sys::ENOTSUP);
     return_if!(!valid_buffer(addr, size as u64), -EFAULT);
     let dst = addr as Data;
@@ -584,14 +602,18 @@ vm_helper!(pub bpftime_get_stack(_: u64, addr: u64, size: usize, flags: u64, _: 
     unsafe { copy_padded(dst, size, buf.as_ptr().wrapping_add(skip).cast(), len) };
     return_if!(n > 0 && skip > n as usize, -EFAULT);
     len as i64
-});
+}
 
 // Six words as in example/xdp-counter/userspace_xdp.h, including metadata.
 type Packet = *mut [u64; 6];
-vm_helper!(pub(crate) xdp_adjust_head(p: Packet, delta: i32) -> i64 =>
-    unsafe { adjust(p, delta, false) });
-vm_helper!(pub(crate) xdp_adjust_tail(p: Packet, delta: i32) -> i64 =>
-    unsafe { adjust(p, delta, true) });
+
+pub(crate) unsafe extern "C" fn xdp_adjust_head(p: Packet, delta: i32) -> i64 {
+    unsafe { adjust(p, delta, false) }
+}
+
+pub(crate) unsafe extern "C" fn xdp_adjust_tail(p: Packet, delta: i32) -> i64 {
+    unsafe { adjust(p, delta, true) }
+}
 
 unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
     return_if!(p.is_null(), -EINVAL);
