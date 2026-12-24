@@ -57,7 +57,7 @@ TEST_PROGS_MANIFEST = _group([
 BENCH_MANIFEST = _group([
     (("pass", "baseline", "userspace counter/call baseline"),
      "count-global count-local trig-uprobe-base"),
-    (("pass", "uprobe", "bpftime uprobe/uretprobe (-fpatchable-function-entry=5)"),
+    (("pass", "uprobe", "bpftime uprobe/uretprobe (unmodified upstream bench)"),
      "trig-uprobe-with-nop trig-uretprobe-with-nop trig-uprobe-without-nop trig-uretprobe-without-nop"),
     (("blocked", "syscall", "self-process syscall() interposition order"),
      "strncmp-no-helper strncmp-helper"),

@@ -8,38 +8,17 @@ sudo apt-get install -y --no-install-recommends build-essential python3 libelf-d
   bc bison flex dwarves xz-utils curl tar zstd
 
 linux=$(mktemp -d "$RUNNER_TEMP/linux-src.XXXXXXXX")
+# Use unmodified upstream Linux 6.6.69 LTS (includes upstream fix 100888fb6d8a).
 if ! curl -fSL --retry 5 --retry-delay 5 \
-  "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz" | \
+  "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.69.tar.xz" | \
   tar -xJ --strip-components=1 -C "$linux"; then
   rm -rf "$linux" && mkdir -p "$linux"
   curl -fSL --retry 5 --retry-delay 5 \
-    "https://github.com/torvalds/linux/archive/refs/tags/v6.6.tar.gz" | \
+    "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/snapshot/linux-6.6.69.tar.gz" | \
     tar -xz --strip-components=1 -C "$linux"
 fi
 ks=tools/testing/selftests/bpf
 KS="$linux/$ks"
-# v6.6 pyperf180 crashes clang 18's BPF backend ("Branch target out of
-# insn range"). Backport the upstream stable fix (torvalds/linux
-# 100888fb6d8a, shipped in linux-6.6.y): cap the loop unroll count for
-# BPF cpu versions below v4, whose 16-bit branch offsets are the limit.
-python3 - "$KS/progs/pyperf180.c" <<'PY'
-import pathlib, sys
-path = pathlib.Path(sys.argv[1])
-text = path.read_text()
-if "UNROLL_COUNT" not in text:
-    guard = (
-        "#ifdef __BPF_CPU_VERSION__\n"
-        "#if __BPF_CPU_VERSION__ < 4\n"
-        "#define UNROLL_COUNT 90\n"
-        "#endif\n"
-        "#elif __clang_major__ == 18\n"
-        "#define UNROLL_COUNT 90\n"
-        "#endif\n\n"
-    )
-    path.write_text(
-        text.replace('#include "pyperf.h"',
-                     guard + '#include "pyperf.h"', 1))
-PY
 KB="$RUNNER_TEMP/linux-build"
 mkdir -p "$KS/tools/build/bpftool" "$KS/tools/sbin"
 JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
@@ -62,7 +41,7 @@ MAKE_ARGS=(-o "$KS/bpf_testmod.ko" -o "$KS/tools/sbin/bpftool"
   VMLINUX_BTF="$KB/vmlinux" -j"$JOBS")
 make -C "$KS" test_progs "${MAKE_ARGS[@]}"
 make -C "$KS" test_maps "${MAKE_ARGS[@]}"
-make -C "$KS" bench CC="gcc -fpatchable-function-entry=5" "${MAKE_ARGS[@]}"
+make -C "$KS" bench "${MAKE_ARGS[@]}"
 
 # Link the per-case map runner while the kernel headers and objects are available.
 PYTHONPATH=.github/script python3 - "$KS" <<'PYTHON'
