@@ -2,14 +2,12 @@
 use crate::patch::Instruction;
 
 pub type Regs = [u64; 32];
-pub type Word = core::sync::atomic::AtomicU32;
 pub const ALIGN: usize = 2;
 pub const BREAK: u32 = 0x00100073;
 pub const COMPRESSED: u32 = 0x9002;
 pub const PC: usize = 0;
 pub const SP: usize = 2;
 pub const RA: usize = 1;
-pub use RESULT as RETVAL;
 pub const RESULT: usize = 10;
 pub const ARGS: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
 

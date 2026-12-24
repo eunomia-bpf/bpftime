@@ -133,7 +133,7 @@ extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
     value(None).unwrap_or(-EOPNOTSUPP as u64)
 }
 
-unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
+unsafe fn run(code: &'static Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
     // Successful trap targets are never reclaimed while a signal can arrive.
     let calls = some_or_return!(unsafe { code.calls.load(Acquire).as_ref() }, false);
     let state = some_or_return!(enter_callback(), false);
@@ -151,7 +151,7 @@ unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
         #[cfg(not(target_arch = "x86_64"))]
         let ra = &mut r[arch::RA];
         if watch {
-            s.watch(code.addr, sp, ra);
+            s.watch(code, sp, ra);
         }
         if let Some(value) = value {
             r[arch::PC] = *ra;
@@ -189,33 +189,38 @@ unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
     unsafe {
         if info.as_ref().is_none_or(|i| i.si_code > 0) {
             if pc == trampoline as *const () as usize {
-                let Some(slot) = tls().get() else { return };
-                let sp = r[arch::SP];
-                let Some(frame) = slot.pop(sp) else { return };
+                let slot = some_or_return!(tls().get());
+                let frame = some_or_return!(slot.pop(r[arch::SP]));
                 r[arch::PC] = frame.ret;
-                if let Some(code) = code_for(frame.function).filter(|_| outer) {
+
+                // Resume the saved site directly. A detached site has no calls,
+                // even if the same address now holds different instructions.
+                if let Some(code) = frame.site.filter(|_| outer) {
                     run(code, r, slot, RETURN);
                 }
                 return;
             }
             if let Some(code) = code_for(pc) {
-                r[arch::PC] = pc as u64;
                 if code.addr != pc {
                     r[arch::PC] = (code.addr + code.insn.len) as u64;
-                } else if !outer || !claim(tls()).is_some_and(|s| run(code, r, s, ENTRY)) {
-                    if let Some(slot) = &code.slot {
-                        r[arch::PC] = slot.as_ptr() as u64;
-                    } else {
-                        #[cfg(target_arch = "riscv64")]
-                        arch::emulate(r, code.insn, pc);
-                    }
+                    return;
+                }
+
+                // The callback sees the entry PC. An override installs the caller's PC.
+                r[arch::PC] = pc as u64;
+                return_if!(outer && claim(tls()).is_some_and(|s| run(code, r, s, ENTRY)));
+                if let Some(slot) = &code.slot {
+                    r[arch::PC] = slot.as_ptr() as u64;
+                } else {
+                    #[cfg(target_arch = "riscv64")]
+                    arch::emulate(r, code.insn, pc);
                 }
                 return;
             }
         }
+
         // Forward the original signal frame for host and non-breakpoint traps.
-        let prev = PREVIOUS.load(Acquire);
-        let Some(old) = prev.as_ref() else { return };
+        let old = some_or_return!(PREVIOUS.load(Acquire).as_ref());
         type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
         match old.sa_sigaction {
             SIG_IGN => (),

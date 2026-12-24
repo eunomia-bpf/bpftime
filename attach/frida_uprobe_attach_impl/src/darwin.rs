@@ -11,9 +11,6 @@ extern "C" {
     fn stat(path: Str, st: &mut [u64; 18]) -> i32;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_name(index: u32) -> Str;
-    fn gum_find_function(name: Str) -> Option<Handle>;
-    #[link_name = "gum_module_find_global_export_by_name"]
-    fn global_export(name: Str) -> usize;
     fn gum_process_get_main_module() -> Option<Handle>;
     fn gum_module_get_path(module: Handle) -> Str;
     fn gum_module_load(name: Str, error: Ptr) -> Option<Object>;
@@ -60,12 +57,6 @@ extern "C" fn visit(details: &&Range, query: &mut Query) -> i32 {
 }
 
 impl Manager {
-    pub fn find_function(&self, name: &CStr) -> Option<Handle> {
-        return_if!(name.is_empty(), None);
-        let name = name.as_ptr();
-        unsafe { gum_find_function(name).or_else(|| NonNull::new(global_export(name) as Ptr)) }
-    }
-
     pub fn main_range(&self) -> Option<(usize, usize)> {
         // The main module is borrowed from Gum for the process lifetime.
         unsafe {

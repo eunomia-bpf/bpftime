@@ -27,6 +27,7 @@ fn page_zero_layout() {
 core::arch::global_asm!(
     r#"
     .text
+    .hidden call_orig_syscall
     .globl syscall_hooker_asm
     .type syscall_hooker_asm,@function
     syscall_hooker_asm:
@@ -46,65 +47,52 @@ core::arch::global_asm!(
     jne syscall_addr
     movl $1, %fs:(%rcx)
     # Save the application stack for the trace context and final return.
-    movq %rsp, %r11
     pushq %rbp
-    pushq %r11
     movq %rsp, %rbp
     andq $-16, %rsp
-    pushq %rax
     pushq %rdi
     pushq %rsi
     pushq %rdx
     pushq %r10
     pushq %r8
     pushq %r9
-    movq 48(%rsp), %rdi
-    movq 40(%rsp), %rsi
-    movq 32(%rsp), %rdx
-    movq 24(%rsp), %rcx
-    movq 16(%rsp), %r8
-    movq 8(%rsp), %r9
+
     # Stack arguments in reverse order: frame pointer, SP, PC, sixth argument.
-    subq $8, %rsp
-    pushq 8(%rbp)
-    movq 0(%rbp), %r11
-    leaq 8(%r11), %r11
+    pushq (%rbp)
+    leaq 16(%rbp), %r11
     pushq %r11
-    movq 0(%rbp), %r11
-    pushq (%r11)
-    pushq 32(%rsp)
+    pushq 8(%rbp)
+    pushq %r9
+
+    # Shift the live arguments before inserting the syscall number.
+    movq %r8, %r9
+    movq %r10, %r8
+    movq %rdx, %rcx
+    movq %rsi, %rdx
+    movq %rdi, %rsi
+    movq %rax, %rdi
     call syscall_hooker_cxx
     movq bpftime_syscall_dispatch_active@gottpoff(%rip), %rcx
     movl $0, %fs:(%rcx)
-    movq %rax, %r11
-    movq 80(%rsp), %rdi
-    movq 72(%rsp), %rsi
-    movq 64(%rsp), %rdx
-    movq 56(%rsp), %r10
-    movq 48(%rsp), %r8
-    movq 40(%rsp), %r9
-    movq %r11, %rax
-    movq 0(%rbp), %rcx
-    movq 8(%rbp), %rbp
-    movq %rcx, %rsp
+
+    addq $32, %rsp
+    popq %r9
+    popq %r8
+    popq %r10
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    leave
     ret
     .size syscall_hooker_asm, .-syscall_hooker_asm
-    .globl call_orig_syscall
-    .type call_orig_syscall,@function
-    call_orig_syscall:
-    movq %rdi, %rax
-    movq %rsi, %rdi
-    movq %rdx, %rsi
-    movq %rcx, %rdx
-    movq %r8, %r10
-    movq %r9, %r8
-    movq 8(%rsp),%r9
+
+    # A changed child stack cannot return through a Rust call frame.
     .globl syscall_addr
     .hidden syscall_addr
     syscall_addr:
     syscall
     ret
-    .size call_orig_syscall, .-call_orig_syscall
+
     # Remove the inserted call frame before restoring the signal context.
     handle_rt_sigreturn:
     addq $8, %rsp
@@ -112,10 +100,9 @@ core::arch::global_asm!(
     ud2
     # Both processes share the stack until exec. Save the continuation in TLS.
     handle_vfork:
-    movq (%rsp), %r11
+    popq %r11
     movq bpftime_vfork_return_ip@gottpoff(%rip), %rcx
     movq %r11, %fs:(%rcx)
-    addq $8, %rsp
     syscall
     movq bpftime_vfork_return_ip@gottpoff(%rip), %rcx
     jmp *%fs:(%rcx)
