@@ -34,44 +34,8 @@ try {
 	return false;
 }
 
-static bool make_probe(llvm::Module &module, const std::string &name,
-		       std::string_view text)
-{
-	using namespace llvm;
-	auto *body = module.getFunction("bpf_main");
-	if (!body)
-		return false;
-	body->setLinkage(GlobalValue::InternalLinkage);
-	body->setName("");
-	IRBuilder<> b(module.getContext());
-	auto *type = FunctionType::get(b.getVoidTy(), false);
-	auto *probe = Function::Create(type, GlobalValue::ExternalLinkage, name,
-				       module);
-	b.SetInsertPoint(BasicBlock::Create(module.getContext(), "", probe));
-	Value *ctx = ConstantPointerNull::get(b.getPtrTy());
-	if (!text.empty()) {
-		// Keep the captured line outside the program's 512-byte frame.
-		// Use individual word stores to preserve st.u64 in the emitted PTX.
-		auto *word = b.getInt64Ty();
-		ctx = b.CreateAlloca(word, b.getInt64(text.size() / 8 + 1));
-		for (size_t i = 0; i <= text.size(); i += 8) {
-			uint64_t bits = 0;
-			auto chunk = text.substr(i, 8);
-			memcpy(&bits, chunk.data(), chunk.size());
-			b.CreateStore(b.getInt64(bits), b.CreateConstGEP1_64(word, ctx, i / 8));
-		}
-	}
-	auto *call = b.CreateCall(body, { ctx, b.getInt64(0) });
-	b.CreateRetVoid();
-	InlineFunctionInfo info;
-	if (!InlineFunction(*call, info).isSuccess())
-		return false;
-	body->eraseFromParent();
-	return true;
-}
-
 extern "C" void ptx_emit(const char *source, const char *sm, const char *name,
-                         const char *line, size_t length, void *result,
+                         const char *lines, size_t length, void *result,
                          void (*write)(void *, const char *, size_t)) noexcept
 try {
 	// dlmopen gives the pass its own libc. Threads created by the host
@@ -118,8 +82,46 @@ try {
 		LLVMConsumeError(err);
 		return;
 	}
-	if (!make_probe(*module, name, { line, length }))
+	// Optimize the program once. Each capture site gets its own context
+	// and function, but all sites share the same module and target machine.
+	using namespace llvm;
+	auto *body = module->getFunction("bpf_main");
+	if (!body)
 		return;
+	body->setName("");
+	IRBuilder<> b(context);
+	auto *type = FunctionType::get(b.getVoidTy(), false);
+	StringRef sites(lines, length);
+	unsigned index = 0;
+	do {
+		auto [text, rest] = sites.split('\n');
+		auto symbol = length ? name + std::to_string(++index) : std::string(name);
+		auto *probe = Function::Create(type, GlobalValue::ExternalLinkage,
+					       symbol, *module);
+		if (symbol == "bpf_main")
+			probe->setCallingConv(CallingConv::PTX_Kernel);
+		b.SetInsertPoint(BasicBlock::Create(context, "", probe));
+		Value *ctx = ConstantPointerNull::get(b.getPtrTy());
+		if (!text.empty()) {
+			// Keep the captured line outside the program's 512-byte frame.
+			// Use individual word stores to preserve st.u64 in the emitted PTX.
+			auto *word = b.getInt64Ty();
+			ctx = b.CreateAlloca(word, b.getInt64(text.size() / 8 + 1));
+			for (size_t i = 0; i <= text.size(); i += 8) {
+				uint64_t bits = 0;
+				auto chunk = text.substr(i, 8);
+				memcpy(&bits, chunk.data(), chunk.size());
+				b.CreateStore(b.getInt64(bits), b.CreateConstGEP1_64(word, ctx, i / 8));
+			}
+		}
+		auto *call = b.CreateCall(body, { ctx });
+		b.CreateRetVoid();
+		InlineFunctionInfo info;
+		if (!InlineFunction(*call, info).isSuccess())
+			return;
+		sites = rest;
+	} while (!sites.empty());
+	body->eraseFromParent();
 
 	LLVMMemoryBufferRef ptx = nullptr;
 	char *error = nullptr;

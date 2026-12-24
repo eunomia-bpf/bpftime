@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use ptxpass::{guard::guard, json::Json, *};
+use ptxpass::{json::Json, *};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -317,35 +317,26 @@ fn exit_only() {
     }
 }
 
+fn check_registers(kernel: &str) {
+    let (out, modified) = run(RET, kernel, "guarded", &[0x100000085, EXIT]);
+    assert!(modified && out.contains(".func __retprobe_func__guarded()"));
+    assert!(out.ends_with(&kernel.replace("ret;", "call __retprobe_func__guarded;\n\nret;")));
+    assert!(!out.contains("__ptx_register_save_area"));
+}
+
 #[test]
 fn register_guard() {
-    let out = guard(".func __memcapture__15\n{\n.local .align 8 .b8 depot[16464];\n.reg .b64 %SP;\n.reg .b64 %SPL;\n.reg .b16 %rs<3>;\n.reg .b64 %rd<4>;\nmov.u64 %SPL, depot;\nret;\n}");
-    assert!(out.contains("__ptx_register_save_area[56]"));
-    for reg in ["%rs0", "%rs1", "%rs2", "%rd0", "%rd1", "%rd2", "%rd3"] {
-        assert!(
-            out.contains(&format!("], {reg};"))
-                && out.contains(&format!("{reg}, [%rd_ptx_instr_addr]"))
-        );
-    }
-    assert!(!out.contains("], %SP;") && !out.contains("], %SPL;"));
+    check_registers(".entry guarded()\n{\n.local .align 8 .b8 depot[16464];\n.reg .b64 %SP;\n.reg .b64 %SPL;\n.reg .b16 %rs<3>;\n.reg .b64 %rd<4>;\nmov.u64 %SPL, depot;\nret;\n}");
 }
 
 #[test]
 fn register_guard_comma_separated() {
-    let out = guard(".func guarded()\n{\n.reg .b32 %r1, %r2;\n.reg .b32 %a<2>,%b;\nret;\n}");
-    assert!(out.contains("__ptx_register_save_area[40]"));
-    for reg in ["%r1", "%r2", "%a0", "%a1", "%b"] {
-        assert!(out.contains(&format!("st.local.u32 [%rd_ptx_instr_addr], {reg};")));
-        assert!(out.contains(&format!("ld.local.u32 {reg}, [%rd_ptx_instr_addr];")));
-    }
+    check_registers(".entry guarded()\n{\n.reg .b32 %r1, %r2;\n.reg .b32 %a<2>,%b;\nret;\n}");
 }
 
 #[test]
 fn register_guard_parameters() {
-    let out = guard(".visible .func guarded(\n.param .b64 a,\n.param .b64 b\n)\n{\n.reg .b64 %rd<2>;\nmov.u64 %rd1, 7;\nret;\n}");
-    assert!(out.contains("__ptx_register_save_area[16]"));
-    assert!(out.contains("st.local.u64 [%rd_ptx_instr_addr], %rd0;"));
-    assert!(out.contains("ld.local.u64 %rd1, [%rd_ptx_instr_addr];"));
+    check_registers(".visible .entry guarded(\n.param .b64 a,\n.param .b64 b\n)\n{\n.reg .b64 %rd<2>;\nmov.u64 %rd1, 7;\nret;\n}");
 }
 
 #[test]
@@ -375,6 +366,12 @@ fn memcapture_text() {
                 && out.contains("call __memcapture__1;")
                 && out.contains("call __memcapture__2;")
         );
+        for i in 1..=2 {
+            assert_eq!(
+                out.matches(&format!(".func __memcapture__{i}()")).count(),
+                1
+            );
+        }
         assert_eq!(
             out.contains("st.u64") || out.contains("st.local.u64"),
             op == 0x1071
