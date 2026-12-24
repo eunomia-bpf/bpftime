@@ -248,6 +248,12 @@ fn missing_storage_fails_before_access() {
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
         let empty = Slab::default();
+        let empty = sys::View::<Slab>::from_region(
+            (&raw const empty).cast_mut().cast(),
+            size_of::<Slab>(),
+            0,
+        )
+        .unwrap_or_else(|| unreachable!());
         let rc = empty.queue(&mut 1u8, 5, 0);
         assert_eq!(rc, Err(-sys::EINVAL));
         assert!(stack_map(-1).is_none());

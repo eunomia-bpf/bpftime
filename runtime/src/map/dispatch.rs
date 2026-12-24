@@ -113,6 +113,18 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
     Ok(plan)
 }
 impl MapPlan {
+    // -1 requests the whole syscall value. Only helpers can select a private vCPU.
+    #[inline(always)]
+    pub(crate) fn cpu_offset(&self, cpu: i32) -> Result<usize, i64> {
+        let cpu = match cpu {
+            -1 => 0,
+            i32::MIN => platform::my_sched_getcpu(),
+            i => i,
+        } as u32;
+        return_if!(cpu >= self.slots, Err(-EINVAL));
+        Ok(cpu as usize * stride(self.size))
+    }
+
     #[inline(always)]
     pub(crate) fn width(&self) -> usize {
         // LP64, at most 1024 physical and 512 async slots per value.

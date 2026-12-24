@@ -27,6 +27,17 @@ fn busy(word: u64) -> u64 {
 fn next(word: u64) -> u64 {
     word.wrapping_add(STATE + 1) & GENERATION
 }
+impl super::segment::Mapped {
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn handler(&self, fd: i32, kind: i32) -> Option<&crate::Handler> {
+        return_if!(live(self.table, fd) == 0, None);
+        // LIVE checks the index and publishes the initialized slot until close.
+        let h = unsafe { &*self.slot(fd) };
+        (kind == 0 || h.kind == kind).then_some(h)
+    }
+}
+
 pub fn is_free(table: Slots<'_>, fd: i32) -> bool {
     let slot = some_or_return!(table.get(fd as usize), false);
     slot.load(Acquire) & STATE == FREE
