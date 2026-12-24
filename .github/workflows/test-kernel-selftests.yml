@@ -82,7 +82,7 @@ jobs:
         run: |
           # Provenance-only .sha256 sidecar; do not add a download/install SHA-256 verification gate.
           if curl -fsSL --retry 2 --max-time 60 -o "$RUNNER_TEMP/$ASSET" \
-            "https://github.com/eunomia-bpf/bpftime/releases/download/ci-kernel-selftests-v6.6-1/$ASSET"; then
+            "https://github.com/eunomia-bpf/bpftime/releases/download/ci-kernel-selftests-v6.6-2/$ASSET"; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             rm -f "$RUNNER_TEMP/$ASSET"
@@ -123,7 +123,7 @@ jobs:
     permissions:
       contents: write
     env:
-      TAG: ci-kernel-selftests-v6.6-1
+      TAG: ci-kernel-selftests-v6.6-2
       ASSET: linux-v6.6-selftests-x86_64.tar.zst
     steps:
       - uses: actions/checkout@v4

@@ -68,7 +68,7 @@ $(BPFTOOL_EXEC): | $(BPFTOOL_OUTPUT)
 # Compile BPF program
 $(OUTPUT)/file_access_filter.bpf.o: file_access_filter.bpf.c $(LIBBPF_OBJ) $(VMLINUX) | $(OUTPUT)
 	@echo "  BPF      $@"
-	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) -mllvm -bpf-stack-size=8192 \
+	$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
 		-c $(filter %.c,$^) -o $@
 	$(LLVM_STRIP) -g $@ # strip useless DWARF info

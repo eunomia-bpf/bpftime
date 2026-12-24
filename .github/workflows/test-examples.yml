@@ -133,15 +133,6 @@ jobs:
         run: |
           JOBS=$(nproc); [ "$JOBS" -gt 4 ] && JOBS=4
           mkdir -p build
-          # Fix clang BPF compilation issues for examples that use unsupported flags
-          echo "Fixing clang BPF compilation flags..."
-
-          # Fix lpm_trie_demo Makefile - remove unsupported -bpf-stack-size flag
-          if [ -f "example/bpf_features/lpm_trie_demo/Makefile" ]; then
-            sed -i 's/-mllvm -bpf-stack-size=8192//g' example/bpf_features/lpm_trie_demo/Makefile
-            echo "Fixed lpm_trie_demo Makefile clang flags"
-          fi
-
           # Build examples with error handling
           echo "Building examples..."
 
