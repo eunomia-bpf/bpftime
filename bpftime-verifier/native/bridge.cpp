@@ -35,7 +35,8 @@ try {
 	// Use the native layout for bpftime's policy. Omitted flags are false.
 	static constexpr ebpf_verifier_options_t policy{
 		.check_termination = true,
-		.print_invariants = true, .print_failures = true,
+		.print_invariants = true,
+		.print_failures = true,
 		.no_simplify = true,
 		.print_line_info = true,
 	};
@@ -50,8 +51,11 @@ try {
 	if (auto *err = std::get_if<std::string>(&result))
 		return bpftime_verifier_error(error, err->data(), err->size());
 	std::ostringstream out;
-	return ebpf_verify_program(out, std::get<InstructionSeq>(result), prog.info, options ? options : &policy, nullptr)
-		|| bpftime_verifier_error(error, out.view().data(), out.view().size());
+	return ebpf_verify_program(out, std::get<InstructionSeq>(result),
+				   prog.info, options ? options : &policy,
+				   nullptr) ||
+	       bpftime_verifier_error(error, out.view().data(),
+				      out.view().size());
 } catch (const std::exception &e) {
 	return bpftime_verifier_error(error, e.what(), std::strlen(e.what()));
 } catch (...) {
