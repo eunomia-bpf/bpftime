@@ -1,145 +1,73 @@
 // SPDX-License-Identifier: MIT
-use super::Instruction;
+use crate::patch::Instruction;
 
-pub type Gprs = Regs;
 pub type Regs = [u64; 32];
+pub type Word = core::sync::atomic::AtomicU32;
+pub const ALIGN: usize = 2;
 pub const BREAK: u32 = 0x00100073;
 pub const COMPRESSED: u32 = 0x9002;
+pub const PC: usize = 0;
+pub const SP: usize = 2;
+pub const RA: usize = 1;
+pub use RESULT as RETVAL;
+pub const RESULT: usize = 10;
+pub const ARGS: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
 
-pub fn pc(r: &Regs) -> usize {
-    r[0] as usize
-}
-pub fn sp(r: &Regs) -> u64 {
-    r[2]
-}
-pub fn ra(r: &mut Regs) -> &mut u64 {
-    &mut r[1]
-}
-pub fn set_pc(r: &mut Regs, addr: usize) {
-    r[0] = addr as u64
-}
-pub fn snapshot(r: &Regs, ip: usize) -> Regs {
-    let mut copy = *r;
-    set_pc(&mut copy, ip);
-    copy
-}
-pub fn arg(r: &Regs, n: usize) -> Option<u64> {
-    r[10..18].get(n).copied()
-}
-pub fn retval(r: &Regs) -> u64 {
-    r[10]
-}
-pub fn finish(r: &mut Regs, value: u64, ret: u64) {
-    r[10] = value;
-    r[0] = ret;
-}
-
-pub fn decode(orig: u32) -> Option<Instruction> {
-    let half = orig & 0xffff;
-    if half & 3 != 3 {
-        let branch = matches!(half & 0xe003, 0xa001 | 0xc001 | 0xe001);
-        let jump = half & 0xe07f == 0x8002 && half & 0xf80 != 0;
-        return (half != COMPRESSED).then_some(Instruction {
-            orig: half,
-            len: 2,
-            trap: COMPRESSED,
-            emulate: branch || jump,
-        });
+pub fn decode(word: u32) -> Option<(usize, bool)> {
+    if word & 3 == 3 {
+        let relative = matches!(word & 127, 0x17 | 0x6f | 0x67 | 0x63);
+        return (word != BREAK).then_some((4, relative));
     }
-    (orig != BREAK).then_some(Instruction {
-        orig,
-        len: 4,
-        trap: BREAK,
-        emulate: matches!(orig & 127, 0x17 | 0x6f | 0x67 | 0x63),
-    })
+    let branch = matches!(word & 0xe003, 0xa001 | 0xc001 | 0xe001);
+    let jump = word & 0xe07f == 0x8002 && word & 0xf80 != 0;
+    (word & 0xffff != COMPRESSED).then_some((2, branch || jump))
 }
 
-fn signed(v: u32, bits: u32) -> u64 {
-    ((v << (32 - bits)) as i32 >> (32 - bits)) as u64
-}
-
-pub fn emulate(r: &mut Regs, i: Instruction, pc: usize) {
-    let w = i.orig;
+pub fn emulate(r: &mut Regs, insn: Instruction, pc: usize) {
+    let w = insn.orig;
     let pc = pc as u64;
-    let next = pc + i.len as u64;
+    let next = pc + insn.len as u64;
     // Slot zero holds PC in ucontext. Reads of x0 must still return zero.
-    let read = |reg: u32| if reg == 0 { 0 } else { r[(reg & 31) as usize] };
-    let field = |from: u32, mask: u32, to: u32| ((w >> from) & mask) << to;
-    let relative = |imm, bits| pc.wrapping_add(signed(imm, bits));
-    let mut rd = (w as usize >> 7) & 31;
-    let mut link = next;
-    let target = if i.len == 2 {
-        rd = 0;
-        match w >> 13 {
-            5 => {
-                // C.J
-                let imm = field(12, 1, 11)
-                    | field(11, 1, 4)
-                    | field(9, 3, 8)
-                    | field(8, 1, 10)
-                    | field(7, 1, 6)
-                    | field(6, 1, 7)
-                    | field(3, 7, 1)
-                    | field(2, 1, 5);
-                relative(imm, 12)
+    r[0] = 0;
+    // Immediate bits in descending order, sign extended from the first bit.
+    // All branch and jump displacements are multiples of two.
+    let relative = |bits: &[u32]| {
+        let offset = bits.iter().fold(0, |v, i| (v << 1) | ((w >> i) & 1));
+        let shift = 32 - bits.len();
+        pc.wrapping_add(((offset << shift) as i32 >> (shift - 1)) as u64)
+    };
+    let rd = (w as usize >> 7) & 31;
+    let a = r[(w as usize >> 15) & 31];
+    let b = r[(w as usize >> 20) & 31];
+    let (dest, value, target) = match (insn.len, w & 127) {
+        // C.J, C.BEQZ / C.BNEZ and C.JR / C.JALR
+        (2, _) => match w >> 13 {
+            5 => (0, 0, relative(&[12, 8, 10, 9, 6, 7, 2, 11, 5, 4, 3])),
+            6 | 7 if (r[8 + (rd & 7)] == 0) == (w >> 13 == 6) => {
+                (0, 0, relative(&[12, 6, 5, 2, 11, 10, 4, 3]))
             }
-            6 | 7 => {
-                // C.BEQZ / C.BNEZ
-                let imm = field(12, 1, 8)
-                    | field(10, 3, 3)
-                    | field(5, 3, 6)
-                    | field(3, 3, 1)
-                    | field(2, 1, 5);
-                if (read(8 + ((w >> 7) & 7)) == 0) == (w >> 13 == 6) {
-                    relative(imm, 9)
-                } else {
-                    next
-                }
-            }
-            _ => {
-                // C.JR / C.JALR
-                rd = ((w >> 12) & 1) as usize;
-                read((w >> 7) & 31) & !1
-            }
+            6 | 7 => (0, 0, next),
+            _ => ((w >> 12 & 1) as usize, next, r[rd] & !1),
+        },
+        (_, 0x17) => (rd, pc.wrapping_add((w & !4095) as i32 as u64), next), // AUIPC
+        (_, 0x6f) => {
+            // JAL
+            let bits = [
+                31, 19, 18, 17, 16, 15, 14, 13, 12, 20, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21,
+            ];
+            (rd, next, relative(&bits))
         }
-    } else {
-        let a = read((w >> 15) & 31);
-        match w & 127 {
-            0x17 => {
-                // AUIPC
-                link = pc.wrapping_add((w & !4095) as i32 as u64);
-                next
-            }
-            0x6f => {
-                // JAL
-                let imm =
-                    field(31, 1, 20) | field(12, 255, 12) | field(20, 1, 11) | field(21, 1023, 1);
-                relative(imm, 21)
-            }
-            0x67 => a.wrapping_add((w as i32 >> 20) as u64) & !1, // JALR
-            _ => {
-                rd = 0;
-                let b = read((w >> 20) & 31);
-                let take = match (w >> 12) & 7 {
-                    0 => a == b,
-                    1 => a != b,
-                    4 => (a as i64) < (b as i64),
-                    5 => (a as i64) >= (b as i64),
-                    6 => a < b,
-                    7 => a >= b,
-                    _ => false,
-                };
-                let imm = field(31, 1, 12) | field(7, 1, 11) | field(25, 63, 5) | field(8, 15, 1);
-                if take {
-                    relative(imm, 13)
-                } else {
-                    next
-                }
-            }
+        (_, 0x67) => (rd, next, a.wrapping_add((w as i32 >> 20) as u64) & !1), // JALR
+        _ => {
+            // BEQ/BNE, signed BLT/BGE, then unsigned BLTU/BGEU.
+            let lt = (a as i64) < (b as i64);
+            let conditions = [a == b, a != b, false, false, lt, !lt, a < b, a >= b];
+            let take = conditions[(w >> 12 & 7) as usize];
+            let bits = [31, 7, 30, 29, 28, 27, 26, 25, 11, 10, 9, 8];
+            (0, 0, if take { relative(&bits) } else { next })
         }
     };
-    if rd != 0 {
-        r[rd] = link;
-    }
-    r[0] = target;
+    // A write to x0 is discarded by the PC update.
+    r[dest] = value;
+    r[PC] = target;
 }

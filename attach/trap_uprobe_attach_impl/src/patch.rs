@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use os::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use os::{EIO, EOPNOTSUPP, PROT_EXEC, PROT_READ, PROT_WRITE};
 
 #[cfg(test)]
 use faults::mprotect;
@@ -15,7 +15,6 @@ mod faults;
 pub struct Instruction {
     pub orig: u32,
     pub len: usize,
-    pub trap: u32,
     pub emulate: bool,
 }
 
@@ -59,39 +58,41 @@ fn mapping_ignores_pathname_continuations() {
     );
 }
 
-pub fn page_size() -> Result<u32, i32> {
-    let size = os::getpagesize();
-    (size >= 4).then_some(size as u32).ok_or(-os::EIO)
-}
-
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
-pub fn slot(size: u32, insn: Option<Instruction>) -> Result<MappedRegion, i32> {
-    let size = size as usize;
-    let n = insn.map_or(0, |i| i.len);
-    return_if!(n.saturating_add(4) > size, Err(-os::EIO));
-    let page = MappedRegion::writable(size)?;
+fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
+    let page = MappedRegion::writable(8)?;
     let p = page.as_ptr();
     // Both words fit in the fresh page; the breakpoint need not be aligned.
     unsafe {
-        if let Some(i) = insn {
-            p.cast::<u32>().write(i.orig);
-        }
-        p.add(n).cast::<u32>().write_unaligned(arch::BREAK);
-        flush(p as usize, n + 4);
-        (mprotect(p.cast(), size, PROT_READ | PROT_EXEC) == 0)
+        p.cast::<u32>().write(insn.orig);
+        p.add(insn.len).cast::<u32>().write_unaligned(arch::BREAK);
+        flush(p as usize, 8);
+        (mprotect(p.cast(), 8, PROT_READ | PROT_EXEC) == 0)
             .then_some(page)
-            .ok_or(-os::EIO)
+            .ok_or(-EIO)
     }
 }
 
+// Displaced instructions can still be executing after detach. Only the code
+// and its continuation survive forever. Publish the dispatch pointer once
+// arming succeeds, so a failed first install never pins an empty target.
+static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
+
+pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
+    let first = unsafe { CODE.load(Acquire).as_ref() };
+    core::iter::successors(first, |c| c.older).find(|c| {
+        let slot = c.slot.as_ref();
+        pc == c.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + c.insn.len)
+    })
+}
+
 pub struct Code {
-    pub older: Option<&'static Code>,
+    older: Option<&'static Code>,
     pub calls: AtomicPtr<Dispatch>,
     pub addr: usize,
     pub insn: Instruction,
     pub slot: Option<MappedRegion>,
-    base: usize,
     size: usize,
     prot: [i32; 2],
     pub armed: core::cell::Cell<bool>,
@@ -99,59 +100,59 @@ pub struct Code {
 }
 
 impl Code {
-    pub fn new(addr: usize, insn: Instruction, prot: i32) -> Result<Self, i32> {
-        let size = page_size()?;
-        let len = size as usize;
-        let base = addr & !(len - 1);
+    pub unsafe fn prepare(addr: usize, old: Option<&'static Self>) -> Result<&'static Self, i32> {
+        // Repair a failed rollback before reading the instruction again.
+        if let Some(code) = old {
+            return_if!(code.armed.get(), Ok(code));
+            if code.dirty.get() {
+                unsafe { code.write(null_mut()) }?;
+            }
+        }
+        let (insn, prot) = unsafe { decode(addr) }?;
+        if let Some(code) = old.filter(|code| code.insn == insn) {
+            return Ok(code);
+        }
+        let size = usize::try_from(os::getpagesize()).map_err(|_| -EIO)?;
+        return_if!(size < 4, Err(-EIO));
+        let base = addr & !(size - 1);
         let mut prot = [prot, -1];
         // INT3 replaces only the first byte, even when decoding spans two pages.
-        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > len {
-            let next = base.checked_add(len).ok_or(-os::EIO)?;
-            prot[1] = mapping(next).ok_or(-os::EIO)?.0;
+        if !cfg!(target_arch = "x86_64") && addr - base + insn.len > size {
+            let next = base.checked_add(size).ok_or(-EIO)?;
+            prot[1] = mapping(next).ok_or(-EIO)?.0;
         }
-        let slot = (!insn.emulate)
-            .then(|| slot(size, Some(insn)))
-            .transpose()?;
-        Ok(Self {
+        let code = retain(Self {
             older: unsafe { CODE.load(Acquire).as_ref() },
             calls: AtomicPtr::default(),
             addr,
             insn,
-            slot,
-            base,
-            size: len,
+            slot: (!insn.emulate).then(|| slot(insn)).transpose()?,
+            size,
             prot,
             armed: Default::default(),
             dirty: Default::default(),
-        })
+        })?;
+        CODE.store(from_ref(code).cast_mut(), Release);
+        Ok(code)
     }
-    pub fn matches(&self, pc: usize) -> bool {
-        let slot = self.slot.as_ref();
-        pc == self.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + self.insn.len)
-    }
+
     fn set(&self, i: usize, extra: i32) -> bool {
-        let page = (self.base + i * self.size) as Ptr;
+        let page = ((self.addr & !(self.size - 1)) + i * self.size) as Ptr;
         unsafe { mprotect(page, self.size, self.prot[i] | extra) == 0 }
     }
-    fn pages(&self) -> core::ops::Range<usize> {
-        0..1 + usize::from(self.prot[1] >= 0)
-    }
-    pub fn repair(&self) -> Result<(), i32> {
-        if self.dirty.get() {
-            return_if!(!self.pages().all(|i| self.set(i, 0)), Err(-os::EIO));
-            self.dirty.set(false);
-        }
-        Ok(())
-    }
-    // Track actual instruction and permission state separately.
-    pub unsafe fn write(&self, arm: bool) -> Result<(), i32> {
-        return_if!(arm == self.armed.get(), self.repair());
-        let writable = |&i: &usize| self.set(i, PROT_WRITE);
-        let n = self.pages().take_while(writable).count();
-        let mut failed = n != self.pages().len();
-        if !failed {
-            let i = self.insn;
-            unsafe { patch(self.addr, if arm { i.trap } else { i.orig }, i.len) };
+
+    // Track actual instruction and permission state separately. A retry with
+    // the right instruction already in place only repairs page permissions.
+    pub unsafe fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
+        let arm = !calls.is_null();
+        let pages = 1 + usize::from(self.prot[1] >= 0);
+        let change = arm != self.armed.get();
+        let writable = |&i: &usize| !change || self.set(i, PROT_WRITE);
+        let n = (0..pages).take_while(writable).count();
+        let mut failed = n != pages;
+        if change && !failed {
+            let data = if arm { arch::BREAK } else { self.insn.orig };
+            unsafe { patch(self.addr, data, self.insn.len) };
             self.armed.set(arm);
         }
         // Restore the opened prefix in acquisition order. Report even a retried failure.
@@ -162,48 +163,45 @@ impl Code {
             }
         }
         self.dirty.set(failed);
-        (!failed).then_some(()).ok_or(-os::EIO)
+        if !failed {
+            self.calls.store(calls, Release);
+        } else if arm && self.armed.get() {
+            let _ = unsafe { self.write(null_mut()) };
+        }
+        (!failed).then_some(()).ok_or(-EIO)
     }
 }
 
 // Keep the permissions from the same scan that bounds the fetch. A split
 // instruction can span distinct mappings, so read each byte independently.
 pub unsafe fn decode(addr: usize) -> Result<(Instruction, i32), i32> {
-    let (prot, limit) = mapping(addr).ok_or(-os::EIO)?;
-    let byte =
-        |i: usize| (addr != 0 && i < limit).then(|| unsafe { ((addr + i) as *const u8).read() });
-    #[cfg(target_arch = "x86_64")]
-    let insn = arch::decode(byte);
-    #[cfg(not(target_arch = "x86_64"))]
-    let insn = instruction(addr, byte);
-    Ok((insn.ok_or(-os::EOPNOTSUPP)?, prot))
+    let (prot, limit) = mapping(addr).ok_or(-EIO)?;
+    let valid = addr != 0 && addr.is_multiple_of(arch::ALIGN);
+    return_if!(!valid, Err(-EOPNOTSUPP));
+    let byte = |i| unsafe { ((addr + i) as *const u8).read() };
+    Ok((instruction(limit, byte).ok_or(-EOPNOTSUPP)?, prot))
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn instruction(addr: usize, byte: impl Fn(usize) -> Option<u8>) -> Option<Instruction> {
-    let alignment = if cfg!(target_arch = "aarch64") { 4 } else { 2 };
-    return_if!(!addr.is_multiple_of(alignment), None);
-    let lo = [byte(0)?, byte(1)?];
-    #[cfg(target_arch = "riscv64")]
-    return_if!(lo[0] & 3 != 3, arch::decode(u16::from_ne_bytes(lo).into()));
-    arch::decode(u32::from_ne_bytes([lo[0], lo[1], byte(2)?, byte(3)?]))
-}
-#[cfg(target_arch = "x86_64")]
-fn flush(_: usize, _: usize) {}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn flush(addr: usize, len: usize) {
-    extern "C" {
-        #[cfg(target_arch = "aarch64")]
-        fn __clear_cache(begin: usize, end: usize);
-        #[cfg(target_arch = "riscv64")]
-        fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
+pub(super) fn instruction(limit: usize, byte: impl Fn(usize) -> u8) -> Option<Instruction> {
+    let mut word = [0; 4];
+    for (i, dst) in word.iter_mut().take(limit).enumerate() {
+        *dst = byte(i);
     }
+    let (len, emulate) = arch::decode(u32::from_ne_bytes(word))?;
+    // The relocation slot stores one word. Never copy a partial instruction.
+    word.get_mut(len..)?.fill(0);
+    let orig = u32::from_ne_bytes(word);
+    (len <= limit).then_some(Instruction { orig, len, emulate })
+}
+
+// RISC-V needs the Linux all-hart flush. Generic __clear_cache can be a no-op.
+unsafe fn flush(_addr: usize, _len: usize) {
+    #[cfg(not(target_arch = "x86_64"))]
     unsafe {
         #[cfg(target_arch = "aarch64")]
-        __clear_cache(addr, addr + len);
+        os::__clear_cache(_addr, _addr + _len);
         #[cfg(target_arch = "riscv64")]
-        __riscv_flush_icache(addr, addr + len, 0);
+        os::__riscv_flush_icache(_addr, _addr + _len, 0);
     }
 }
 
@@ -221,14 +219,12 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
             half(addr, arch::COMPRESSED as u16);
             half(addr + 2, (data >> 16) as u16);
         }
-        return half(addr, data as u16);
+        let compressed = len == 2 && data == arch::BREAK;
+        let low = if compressed { arch::COMPRESSED } else { data };
+        return half(addr, low as u16);
     }
-    #[cfg(target_arch = "x86_64")]
-    type Word = AtomicU8;
-    #[cfg(not(target_arch = "x86_64"))]
-    type Word = AtomicU32;
     unsafe {
-        Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
+        arch::Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
         flush(addr, len);
     }
 }

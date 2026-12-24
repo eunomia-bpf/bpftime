@@ -27,13 +27,13 @@ a subset of entry instructions and leave the platform defaults unchanged.
      (`auipc/jal/jalr/branches/c.j/c.jr/c.jalr/c.beqz/c.bnez`).
    Because the instruction is never restored in place, no event is lost when
    many threads hit the probe at once.
-4. uretprobes replace the return address (`ra`) with a trampoline that
-   consists of a breakpoint. The original return address is kept on a
+4. uretprobes replace the return address (`ra`) with a single breakpoint
+   in the backend’s executable text. The original return address is kept on a
    per-thread shadow stack; when the trampoline traps, the return callbacks
    run and the pc is set to the real return address.
-5. Filter / replace attaches call `arch::finish()` on the saved registers,
-   which writes the return value register and returns to the caller without
-   executing the function body.
+5. Filter and replacement probes write the result and caller PC into the
+   saved registers. On x86-64 they also pop the return address from the
+   saved stack pointer. Execution resumes without entering the function body.
 
 ## Host process contract
 
@@ -69,7 +69,9 @@ a subset of entry instructions and leave the platform defaults unchanged.
   between phases. Every intermediate state is a trapping compressed
   instruction, so no hart can fetch a torn non-trapping word.
 - Re-entrancy: if a callback invokes a probed function, the nested hit runs
-  the original instruction without callbacks instead of recursing.
+  the original instruction without callbacks instead of recursing. Each handler
+  restores the previous signal depth before the outermost one releases an
+  idle slot. Pending return frames keep the slot on the interrupted thread.
 
 ## Limitations
 
@@ -135,7 +137,8 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `src/lib.rs`, `src/patch.rs` | Probe registration, code patches and page permissions |
 | `../common/src/target.rs` | Target parsing (`addr` or `module:offset`) |
 | `../common/src/uprobe.rs` | Symbol and module resolution |
-| `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
+| `src/signal.rs`, `src/state.rs` | SIGTRAP dispatch, return stack and helpers |
+| `src/arch.rs` | Shared register access and architecture selection |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
 | `tests/unit/` | Native API, probe dispatch and patch failure tests |
 | `tests/late_test.rs`, `tests/common/audit.rs` | Late injection and signal safety checks |
