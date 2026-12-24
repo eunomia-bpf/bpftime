@@ -6,7 +6,7 @@ produced by the syscall server. See [example/main.c](example/main.c).
 
 ## Build
 
-The core requires a current stable Rust compiler and has no crate dependencies.
+The core uses stable Rust and shares ELF readers with `bpftime_attach_common`.
 From the repository root, build the standalone uBPF configuration with
 
 ```sh

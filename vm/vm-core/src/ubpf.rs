@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::{patch::PatchError::*, *};
+use bpftime_attach_common::{return_if, some_or_return};
 use core::slice::from_raw_parts;
 
 // uBPF returns malloc-owned strings. Only an explicit char ** transfers ownership.
@@ -48,31 +49,28 @@ impl Drop for Vm {
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
-    let create = || {
-        check(!name.is_null() && unsafe { CStr::from_ptr(name) } == Vm::NAME)?;
-        let (slot, storage) = claim(&VMS)?;
-        let raw = unsafe { ubpf_create() }?;
-        unsafe { ubpf_set_error_print(raw, silent) };
-        unsafe { ubpf_set_instruction_limit(raw, 1_000_000, None) };
+    return_if!(name.is_null(), null_mut());
+    return_if!(unsafe { CStr::from_ptr(name) } != Vm::NAME, null_mut());
+    let (slot, storage) = some_or_return!(claim(&VMS), null_mut());
+    let raw = some_or_return!(unsafe { ubpf_create() }, null_mut());
+    unsafe { ubpf_set_error_print(raw, silent) };
+    unsafe { ubpf_set_instruction_limit(raw, 1_000_000, None) };
 
-        // The claim grants exclusive storage and moves into the initialized VM.
-        let vm = Vm {
-            slot,
-            raw,
-            helpers: Helpers::new(),
-            image: None,
-        };
-        Some(unsafe { (*storage).write(vm) } as *mut Vm)
+    // The claim grants exclusive storage and moves into the initialized VM.
+    let vm = Vm {
+        slot,
+        raw,
+        helpers: Helpers::new(),
+        image: None,
     };
-    create().unwrap_or(null_mut())
+    unsafe { (*storage).write(vm) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
-    if !vm.is_null() {
-        // Move ownership out before Drop makes the slot available for reuse.
-        drop(unsafe { vm.read() });
-    }
+    return_if!(vm.is_null());
+    // Move ownership out before Drop makes the slot available for reuse.
+    drop(unsafe { vm.read() });
 }
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
@@ -99,9 +97,8 @@ pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error
 
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-    let (Some(v), Some(out)) = (unsafe { vm.as_ref() }, NonNull::new(out)) else {
-        return -1;
-    };
+    let v = some_or_return!(unsafe { vm.as_ref() }, -1);
+    let out = some_or_return!(NonNull::new(out), -1);
     if let Some((_, entry)) = &v.image {
         unsafe { out.write(entry(mem, len)) };
         return 0;
@@ -117,17 +114,14 @@ pub extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) ->
 impl Vm {
     /// The backend retains the helper name and function until destruction.
     pub unsafe fn register(&mut self, id: u32, name: &CStr, func: Ptr) -> i32 {
-        let Some((slot, target)) = self.helpers.register(id) else {
-            return -1;
-        };
+        let (slot, target) = some_or_return!(self.helpers.register(id), -1);
         let rc = unsafe { ubpf_register(self.raw, slot, name.as_ptr(), func) };
-        if rc == 0 {
-            *target = func as usize;
-            if name == c"bpf_tail_call" {
-                return unsafe { ubpf_set_unwind_function_index(self.raw, slot) };
-            }
+        return_if!(rc != 0, rc);
+        *target = func as usize;
+        if name == c"bpf_tail_call" {
+            return unsafe { ubpf_set_unwind_function_index(self.raw, slot) };
         }
-        rc
+        0
     }
 
     pub fn unload(&mut self) {
@@ -147,9 +141,7 @@ impl Vm {
             Some(Some((_, storage))) => unsafe { &mut **storage },
             Some(None) => return fail(error, c"No large program buffer available", -1),
         };
-        let Some(words) = buf.get_mut(..code.len()).filter(|s| !s.is_empty()) else {
-            return -22;
-        };
+        let words = some_or_return!(buf.get_mut(..code.len()), -22);
 
         // The caller's bytecode need not be aligned for Insn. Its eight bytes
         // are exactly the native instruction layout and all bit patterns are valid.
@@ -187,9 +179,7 @@ impl Vm {
             let mut err = None;
             unsafe { ubpf_set_jit_code_size(self.raw, 1 << shift) };
             let jit = unsafe { ubpf_compile(self.raw, &mut err) };
-            if jit.is_some() || shift == 22 {
-                return jit;
-            }
+            return_if!(jit.is_some() || shift == 22, jit);
             let reason = err?;
             check(unsafe { CStr::from_ptr(reason.0.as_ptr()) } == c"Target buffer too small")?;
         }
