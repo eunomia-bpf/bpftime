@@ -7,11 +7,12 @@ use std::{
     io::{Read, Write},
     os::unix::prelude::*,
     path::PathBuf,
-    process::Command,
-    process::{Child, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     string::String,
 };
 
+const SHM: &str = env!("SHM_HELPER");
+const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
 const LOG: &str = "BPFTIME_LOG_OUTPUT";
 const LEVEL: &str = "SPDLOG_LEVEL";
 const START: &str = "Starting syscall server";
@@ -44,13 +45,13 @@ fn helper(path: &str, mode: &str, lib: &str) -> Command {
         .env("LD_PRELOAD", lib)
         .env("HOME", dir())
         .env("TMPDIR", dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env_remove(LOG)
         .env_remove(LEVEL)
         .env_remove("BPFTIME_LOG_LEVEL")
         .env_remove("BPFTIME_USED")
-        .env_remove("BPFTIME_GO_SECCOMP")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("BPFTIME_GO_SECCOMP");
     unsafe {
         cmd.pre_exec(|| {
             alarm(10);
@@ -60,16 +61,19 @@ fn helper(path: &str, mode: &str, lib: &str) -> Command {
     cmd
 }
 fn server(mode: &str) -> Command {
-    helper(env!("SHM_HELPER"), mode, env!("SERVER"))
+    helper(SHM, mode, env!("SERVER"))
 }
 fn check(result: Output, code: i32) -> String {
     assert_eq!(result.status.code(), Some(code), "{result:?}");
-    String::from_utf8([result.stdout, result.stderr].concat()).unwrap()
+    let out = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+    assert!(!out.contains("cannot be preloaded"), "{out}");
+    out
 }
 fn run(cmd: &mut Command, code: i32) -> String {
-    let out = check(cmd.output().unwrap(), code);
-    assert!(!out.contains("cannot be preloaded"), "{cmd:?} {out}");
-    out
+    check(cmd.output().unwrap(), code)
+}
+fn finish(child: Child) -> String {
+    check(child.wait_with_output().unwrap(), 0)
 }
 fn logging(out: String, msg: &str, visible: bool) {
     if visible {
@@ -190,9 +194,7 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
 
 fixture!(session, unpublished_and_borrowed_segments, || unsafe {
     clear();
-    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap();
-    let path = format!("/dev/shm/{name}");
-    let file = fs::File::create_new(&path).unwrap();
+    let file = fs::File::create_new(shm_path()).unwrap();
     for (len, magic) in [(0, ""), (4096, ""), (4096, "legacy")] {
         file.set_len(len).unwrap();
         file.write_all_at(magic.as_bytes(), 0).unwrap();
@@ -215,16 +217,16 @@ fixture!(session, unpublished_and_borrowed_segments, || unsafe {
 fixture!(session, agent_signals_and_ipc, || {
     for option in [None, Some(""), Some("0"), Some("1"), Some("frida")] {
         for host in [false, true] {
-            let mut cmd = helper(env!("SHM_HELPER"), "agent-policy", AGENT);
+            let mut cmd = helper(SHM, "agent-policy", AGENT);
             cmd.env_remove("BPFTIME_TEST_HOST_SIGNAL")
-                .env_remove("BPFTIME_ENABLE_AGENT_IPC")
+                .env_remove(IPC)
                 .env_remove("BPFTIME_TEST_FRIDA");
             if host {
                 cmd.env("BPFTIME_TEST_HOST_SIGNAL", "1");
             }
             cmd.envs(option.map(|v| match v {
                 "frida" => ("BPFTIME_TEST_FRIDA", "1"),
-                _ => ("BPFTIME_ENABLE_AGENT_IPC", v),
+                _ => (IPC, v),
             }));
             run(&mut cmd, 0);
         }
@@ -232,7 +234,7 @@ fixture!(session, agent_signals_and_ipc, || {
 });
 
 fn agent() {
-    let mut cmd = helper(env!("SHM_HELPER"), "check-sigusr1", AGENT);
+    let mut cmd = helper(SHM, "check-sigusr1", AGENT);
     let start = Instant::now();
     assert!(run(cmd.env("HOME", "/proc/bpftime-unwritable-home"), 100).is_empty());
     assert!(start.elapsed() < Duration::from_millis(500));
@@ -240,7 +242,7 @@ fn agent() {
 fixture!(session, missing_and_locked_segments, || {
     clear();
     agent();
-    let mut cmd = helper(env!("SHM_HELPER"), "agent-dlopen", "");
+    let mut cmd = helper(SHM, "agent-dlopen", "");
     cmd.env_remove("LD_PRELOAD")
         .env("BPFTIME_TEST_AGENT_LIBRARY", AGENT);
     assert!(run(&mut cmd, 100).is_empty());
@@ -295,17 +297,12 @@ fn waiting() -> Child {
 fn release(srv: Child) {
     let path = dir().join("release");
     fs::write(&path, []).unwrap();
-    logging(check(srv.wait_with_output().unwrap(), 0), STARTED, CONSOLE);
+    logging(finish(srv), STARTED, CONSOLE);
     fs::remove_file(path).unwrap();
 }
 fn live(server: bool, add: bool) {
-    unsafe {
-        assert!(update_pid(
-            pid_slots(server).unwrap(),
-            process::id() as i32,
-            add
-        ));
-    }
+    let slots = unsafe { pid_slots(server) }.unwrap();
+    assert!(update_pid(slots, process::id() as i32, add));
 }
 fixture!(session, live_peers_keep_segment, || {
     for server in [false, true] {
@@ -318,18 +315,22 @@ fixture!(session, live_peers_keep_segment, || {
     }
 });
 
-fn server_exits_first() -> Child {
+fn echo_peer() -> Child {
+    waiting_peer("/bin/cat", "-", &mut [0])
+}
+fn waiting_peer(path: &str, mode: &str, ready: &mut [u8]) -> Child {
     clear();
     let srv = waiting();
+    let mut cmd = helper(path, mode, AGENT);
+    // The IPC worker makes fork-wait a multi-threaded parent.
+    if path == SHM {
+        cmd.env(IPC, "1");
+    }
+    let mut peer = cmd.stdin(Stdio::piped()).spawn().unwrap();
     // An echoed byte proves the preloaded child has reached main. EOF lets it exit.
-    let mut peer = helper("/bin/cat", "-", AGENT)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
-    release_with_peer(srv, peer, &mut [0])
-}
-fn release_with_peer(srv: Child, mut peer: Child, ready: &mut [u8]) -> Child {
+    if path != SHM {
+        peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    }
     peer.stdout.as_mut().unwrap().read_exact(ready).unwrap();
     assert!(unsafe { pid_slots(false) }
         .unwrap()
@@ -340,14 +341,14 @@ fn release_with_peer(srv: Child, mut peer: Child, ready: &mut [u8]) -> Child {
     peer
 }
 fixture!(session, last_peer_exit, || {
-    check(server_exits_first().wait_with_output().unwrap(), 0);
+    finish(echo_peer());
     assert!(!exists());
 });
 fixture!(session, last_peer_preserves_replacement, || {
-    let peer = server_exits_first();
+    let peer = echo_peer();
     clear();
     let replacement = waiting();
-    check(peer.wait_with_output().unwrap(), 0);
+    finish(peer);
     assert!(exists());
     release(replacement);
     assert!(!exists());
@@ -355,26 +356,15 @@ fixture!(session, last_peer_preserves_replacement, || {
 fn shm_path() -> String {
     format!("/dev/shm/{}", env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap())
 }
-fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
-    clear();
-    let srv = waiting();
-    let peer = helper(env!("SHM_HELPER"), mode, AGENT)
-        // The IPC worker makes fork-wait a multi-threaded parent.
-        .env("BPFTIME_ENABLE_AGENT_IPC", "1")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    release_with_peer(srv, peer, ready)
-}
 fixture!(session, last_peer_detached, || {
     for restart in [false, true] {
-        let mut peer = waiting_peer("detach-wait", &mut [0]);
+        let mut peer = waiting_peer(SHM, "detach-wait", &mut [0]);
         let old = fs::File::open(shm_path()).unwrap();
         let next = restart.then(waiting);
         if restart {
             peer.stdin.as_mut().unwrap().write_all(b"r").unwrap();
         }
-        check(peer.wait_with_output().unwrap(), 0);
+        finish(peer);
         if let Some(srv) = next {
             let same = old.metadata().unwrap().ino() == fs::metadata(shm_path()).unwrap().ino();
             release(srv);
@@ -385,7 +375,7 @@ fixture!(session, last_peer_detached, || {
 });
 fixture!(session, last_peer_fork, || {
     let mut pid = [0; 4];
-    let mut peer = waiting_peer("fork-wait", &mut pid);
+    let mut peer = waiting_peer(SHM, "fork-wait", &mut pid);
     let pid = i32::from_ne_bytes(pid);
     let mut input = peer.stdin.take().unwrap();
     input.write_all(b"p").unwrap();
@@ -393,21 +383,20 @@ fixture!(session, last_peer_fork, || {
     // Check the child's mappings while it is still alive, then require its reply.
     let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     input.write_all(b"c").unwrap();
-    assert_eq!(check(peer.wait_with_output().unwrap(), 0), "c");
+    assert_eq!(finish(peer), "c");
     assert!(!maps.contains(&shm_path()));
     assert!(!exists());
 });
 fixture!(session, last_peer_killed, || {
-    let mut peer = server_exits_first();
+    let mut peer = echo_peer();
     peer.kill().unwrap();
     assert_eq!(peer.wait().unwrap().signal(), Some(9));
     assert!(exists());
-    let path = shm_path();
-    let old = fs::File::open(&path).unwrap();
+    let old = fs::File::open(shm_path()).unwrap();
     let srv = waiting();
     assert_ne!(
         old.metadata().unwrap().ino(),
-        fs::metadata(path).unwrap().ino()
+        fs::metadata(shm_path()).unwrap().ino()
     );
     release(srv);
     assert!(!exists());

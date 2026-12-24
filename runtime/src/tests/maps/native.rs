@@ -74,7 +74,7 @@ fixture!(in_shm, replay_map_operations, || unsafe {
     }
 });
 
-fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
+fixture!(in_shm, preempted_scratch_and_helper_bounds, || {
     static ACTIVE: AtomicU32 = AtomicU32::new(0);
     static OVERLAP: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" fn scratch(token: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
@@ -98,29 +98,14 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || unsafe {
     create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
     let cpu = platform::current_cpu(platform::tls().unwrap_or_else(|| panic!()));
     let workers = bpftime_possible_cpus().min(4) as u32;
-    let mut code = [0x1161u64, 502 << 32 | 0x85, 0x95];
-    let mut p: ProgState = core::mem::zeroed();
-    p.data = code.as_mut_ptr().cast();
-    p.count = code.len();
-    p.name = c"scratch".as_ptr();
-    let vm = (*bpftime_config()).vm_name.as_ptr();
-    rs_prog_init(&mut p, vm);
-    let mut register = |id| register_helper(&mut p, id, c"scratch".as_ptr(), scratch as Ptr);
-    assert_eq!(register(1024), -EINVAL as i32);
-    assert_eq!(register(502), 0);
-    assert_eq!(bpftime_rs_load(&mut p, false, vm), 0);
-    let prog = ptr(&p) as usize;
-    parallel(workers, |t| {
-        pin(cpu);
-        for i in 0..16 {
-            let mut token = 0x10000 + t * 256 + i;
-            let mut result = 0;
-            let ctx = out(&mut token).cast();
-            let rc = bpftime_rs_exec(prog as _, ctx, 4, &mut result, false, null());
-            assert_eq!(rc, 0);
-            assert_eq!(result, u64::from(token));
-        }
+    with_cpu_probe(c"scratch", 502, scratch, |run| {
+        parallel(workers, |t| {
+            pin(cpu);
+            for i in 0..16 {
+                let token = 0x10000 + t as i32 * 256 + i;
+                assert_eq!(run(token), token as u64);
+            }
+        });
     });
     assert!(workers == 1 || OVERLAP.load(Relaxed));
-    bpftime_rs_prog_unload(&mut p, true);
 });

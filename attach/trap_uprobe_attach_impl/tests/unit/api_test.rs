@@ -22,7 +22,6 @@ type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {
     addr: Ptr,
     id: Cell<i32>,
-    direct: bool,
     hook: RefCell<Option<Rc<Hook>>>,
 }
 
@@ -35,17 +34,11 @@ unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
         -os::EINVAL
     );
     let probe = unsafe { &*data.cast::<Probe>() };
-    let Some(hook) = probe.hook.borrow().clone() else {
-        return -os::ENOENT;
-    };
+    let hook = some_or_return!(probe.hook.borrow().clone(), -os::ENOENT);
     unsafe { (*state).signal = data };
     let regs = unsafe { &*regs.cast::<arch::Regs>() };
     let arg = |i| arch::arg(regs, i).unwrap();
-    let out = if probe.direct {
-        None
-    } else {
-        unsafe { out.as_mut() }
-    };
+    let out = unsafe { out.as_mut() };
     let rc = hook(arg(0), arg(1), arch::retval(regs), n, out);
     if rc < 0 {
         FAILURES.fetch_add(1, Relaxed);
@@ -57,27 +50,25 @@ unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
 #[derive(Default)]
 struct Manager {
     probes: RefCell<Vec<Rc<Probe>>>,
-    next: Cell<i32>,
 }
 impl Drop for Manager {
     fn drop(&mut self) {
         for p in self.probes.get_mut().drain(..) {
-            if active().is_null() {
-                let _ = probes::remove(p.id.get());
-            } else {
+            let rc = probes::remove(p.id.get());
+            if !active().is_null() {
                 // Native data stays live until the caller retries after dispatch.
-                assert_eq!(probes::remove(p.id.get()), -os::EBUSY);
+                assert_eq!(rc, -os::EBUSY);
                 p.hook.borrow_mut().take();
             }
         }
     }
 }
 impl Manager {
-    fn detach(&self, addr: Ptr, id: i32) -> i32 {
+    fn detach(&self, matches: impl Fn(&Probe) -> bool) -> i32 {
         return_if!(!active().is_null(), -os::EOPNOTSUPP);
         let mut rc = -os::ENOENT;
         self.probes.borrow_mut().retain(|p| {
-            if p.addr != addr || id != 0 && p.id.get() != id {
+            if !matches(p) {
                 return true;
             }
             rc = probes::remove(p.id.get());
@@ -86,11 +77,7 @@ impl Manager {
         rc
     }
     fn remove_id(&self, id: i32) -> i32 {
-        let addr = {
-            let probes = self.probes.borrow();
-            probes.iter().find(|p| p.id.get() == id).map(|p| p.addr)
-        };
-        addr.map_or(-os::ENOENT, |p| self.detach(p, id))
+        self.detach(|p| p.id.get() == id)
     }
     fn attach(
         &self,
@@ -112,14 +99,12 @@ impl Manager {
         let p = Rc::new(Probe {
             addr,
             id: Cell::new(0),
-            direct: spec.is_none(),
             hook: RefCell::new(Some(Rc::new(hook))),
         });
         let data = Rc::as_ptr(&p).cast_mut().cast();
         let rc = unsafe { bpftime_trap_arm(null_mut(), run, data, addr, kind) };
         if rc >= 0 {
             p.id.set(rc);
-            self.next.set(rc);
             self.probes.borrow_mut().push(p);
         }
         rc
@@ -186,27 +171,28 @@ fn attach_and_revert() {
     let p = trap_add as Ptr;
     for kind in [ENTRY, RETURN] {
         for by_id in [true, false] {
-            let m = Rc::<Manager>::default();
-            let [a, b] = [(); 2].map(|_| Rc::new(Capture::default()));
+            let m = Manager::default();
+            let [a, b] = <[Rc<Capture>; 2]>::default();
             let first = a.watch(&m, p, kind);
             assert_eq!(trap_add(2333, 6666), 11332);
             a.check(kind, 1, 2333, 6666);
             let second = b.watch(&m, p, kind);
             assert_ne!(first, second);
-            assert_eq!(trap_add(2333, 6666), 11332);
-            a.check(kind, 2, 2333, 6666);
-            b.check(kind, 1, 2333, 6666);
+            let check = || {
+                assert_eq!(trap_add(2333, 6666), 11332);
+                a.check(kind, 2, 2333, 6666);
+                b.check(kind, 1, 2333, 6666);
+            };
+            check();
             if by_id {
                 m.remove(first);
                 m.remove(second);
                 assert!(m.remove_id(second) < 0);
             } else {
-                assert_eq!(m.detach(p, 0), 0);
-                assert!(m.detach(p, 0) < 0);
+                assert_eq!(m.detach(|probe| probe.addr == p), 0);
+                assert!(m.detach(|probe| probe.addr == p) < 0);
             }
-            assert_eq!(trap_add(2333, 6666), 11332);
-            a.check(kind, 2, 2333, 6666);
-            b.check(kind, 1, 2333, 6666);
+            check();
         }
     }
 }
@@ -215,8 +201,8 @@ fn attach_and_revert() {
 fn mixed_and_independent() {
     let _guard = REGISTRY.lock().unwrap();
     let p = trap_add as Ptr;
-    let m = Rc::<Manager>::default();
-    let [a, b] = [(); 2].map(|_| Rc::new(Capture::default()));
+    let m = Manager::default();
+    let [a, b] = <[Rc<Capture>; 2]>::default();
     let one = a.watch(&m, p, ENTRY);
     let two = b.watch(&m, p, RETURN);
     assert_ne!(one, two);
@@ -232,7 +218,7 @@ fn mixed_and_independent() {
         }
     }
     m.remove(two);
-    let other = Rc::new(Manager::default());
+    let other = Manager::default();
     b.watch(&other, p, ENTRY);
     trap_add(1, 2);
     a.check(ENTRY, 101, 1, 2);
@@ -255,8 +241,8 @@ fn recursive_returns() {
         }
     }
     let _guard = REGISTRY.lock().unwrap();
-    let m = Rc::<Manager>::default();
-    let [a, b] = [(); 2].map(|_| Rc::new(Capture::default()));
+    let m = Manager::default();
+    let [a, b] = <[Rc<Capture>; 2]>::default();
     a.watch(&m, recurse as Ptr, ENTRY);
     b.watch(&m, recurse as Ptr, RETURN);
     assert_eq!(recurse(20), 210);
@@ -272,7 +258,7 @@ fn noop(_: u64, _: u64, _: u64, _: usize, _: Option<&mut u64>) -> i32 {
 #[test]
 fn override_and_conflicts() {
     let _guard = REGISTRY.lock().unwrap();
-    let m = Rc::<Manager>::default();
+    let m = Manager::default();
     let p = trap_filter as Ptr;
     let (a, b) = (0xabce, 0x1234);
     #[inline(never)]
@@ -295,7 +281,7 @@ fn override_and_conflicts() {
         if by_id {
             m.remove(id)
         } else {
-            assert_eq!(m.detach(p, 0), 0);
+            assert_eq!(m.detach(|probe| probe.addr == p), 0);
         }
         assert_eq!(trap_filter(1, 2), 1 << 32 | 2);
         assert_eq!(trap_filter(a, b), a << 32 | b);
@@ -325,7 +311,7 @@ fn parse(spec: &CStr) -> Result<(usize, String), i32> {
 #[test]
 fn unified_interface() {
     let _guard = REGISTRY.lock().unwrap();
-    let m = Rc::<Manager>::default();
+    let m = Manager::default();
     let p = sum as Ptr;
     let spec = CString::new((p as usize).to_string()).unwrap();
     assert_eq!(parse(&spec).unwrap().0, p as usize);
@@ -378,14 +364,15 @@ fn manager_lifetime() {
     let error = result.clone();
     let id = m.probe(p, ENTRY, move |_, _, _| {
         let m = owner.upgrade().unwrap();
-        error.set(m.remove_id(m.next.get()));
+        let id = m.probes.borrow().last().unwrap().id.get();
+        error.set(m.remove_id(id));
     });
     assert_eq!(sum(41, 1), 42);
     assert_eq!(result.get(), -95);
     m.remove(id);
     let id = m.probe(p, ENTRY, |_, _, _| {});
     assert_eq!(probes::remove(id), 0);
-    assert_eq!(m.detach(p, 0), -2);
+    assert_eq!(m.detach(|probe| probe.addr == p), -2);
     drop(m);
     assert_eq!(sum(41, 1), 42);
 }

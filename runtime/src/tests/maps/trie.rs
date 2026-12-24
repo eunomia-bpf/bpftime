@@ -32,10 +32,7 @@ fixture!(
             assert_eq!(bytes(second), vb);
             assert_eq!(first, lookup(FD, &a, false));
             let other = thread::spawn(move || lookup(FD, &a, false) as usize);
-            let addr = other
-                .join()
-                .unwrap_or_else(|_| panic!("lookup thread failed"));
-            assert_eq!(addr, first as usize);
+            assert_eq!(other.join().unwrap(), first as usize);
             let updated = store(&a, 55);
             assert_eq!(bytes(first), updated);
             bpftime_close(FD);
@@ -112,38 +109,33 @@ fixture!(in_shm, lock_free_lookup_during_prefix_churn, || unsafe {
     ];
     let skips = bpftime_shm_lock_trylock_skips();
     let seen = AtomicBool::new(false);
-    race(
-        4,
-        |_| {
-            for (k, allowed) in &probes {
-                let start = Instant::now();
-                let v = read::<u32>(lookup(FD, k, false));
-                // A reader delayed across recycling may see another published value.
-                assert!(
-                    allowed.contains(&v)
-                        || (start.elapsed() >= Duration::from_micros(20)
-                            && [8, 16, 17, 24, 28, 32, 1024].contains(&v)),
-                    "{k:?}: {v}"
-                );
+    let read_prefixes = |_| {
+        for (k, allowed) in &probes {
+            let start = Instant::now();
+            let v = read::<u32>(lookup(FD, k, false));
+            // A reader delayed across recycling may see another published value.
+            assert!(
+                allowed.contains(&v)
+                    || (start.elapsed() >= Duration::from_micros(20)
+                        && [8, 16, 17, 24, 28, 32, 1024].contains(&v)),
+                "{k:?}: {v}"
+            );
+        }
+        seen.store(true, Relaxed);
+    };
+    race(4, read_prefixes, || {
+        for round in 0..20_000 {
+            for (k, v) in churn {
+                add(k, v)
             }
-            seen.store(true, Relaxed);
-        },
-        || {
-            for round in 0..20_000 {
-                for (k, v) in churn {
-                    add(k, v)
-                }
-                for i in 0..churn.len() {
-                    let j = if round % 2 == 1 {
-                        i
-                    } else {
-                        churn.len() - 1 - i
-                    };
-                    assert_eq!(delete(FD, &churn[j].0, false), 0);
-                }
+            let erase = |(k, _)| assert_eq!(delete(FD, &k, false), 0);
+            if round % 2 == 1 {
+                churn.into_iter().for_each(erase);
+            } else {
+                churn.into_iter().rev().for_each(erase);
             }
-        },
-    );
+        }
+    });
     assert!(seen.load(Relaxed));
     assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
     assert_eq!(count(), 2);
@@ -156,17 +148,13 @@ fixture!(in_shm, same_process_readers_and_wide_keys, || unsafe {
     assert_eq!(put(FD, &ip(16, [192, 168, 0, 0]), &1, ANY, true), 0);
     assert_eq!(put(FD, &sub, &2, ANY, true), 0);
     let skips = bpftime_shm_lock_trylock_skips();
-    race(
-        1,
-        |_| assert_eq!(put(FD, &sub, &2, EXIST, false), 0),
-        || {
-            parallel(8, |_| {
-                for _ in 0..50_000 {
-                    assert_eq!(read::<u32>(lookup(FD, &ip(32, [192, 168, 1, 7]), false)), 2);
-                }
-            })
-        },
-    );
+    let write = |_| assert_eq!(put(FD, &sub, &2, EXIST, false), 0);
+    let read_subnet = |_| {
+        for _ in 0..50_000 {
+            assert_eq!(read::<u32>(lookup(FD, &ip(32, [192, 168, 1, 7]), false)), 2);
+        }
+    };
+    race(1, write, || parallel(8, read_subnet));
     assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
     bpftime_close(FD);
     create(FD, attr(LPM_TRIE, 16, 4, 512));
@@ -184,29 +172,25 @@ fixture!(in_shm, same_process_readers_and_wide_keys, || unsafe {
     assert_eq!(put(FD, &base, &1, ANY, true), 0);
     assert_eq!(put(FD, &sub, &2, ANY, true), 0);
     let seq = AtomicU32::new(0);
-    race(
-        1,
-        |_| {
-            let i = seq.fetch_add(1, Relaxed);
-            let k = key(80, 99, 0x7e0000000000 + ((i as u64 % 64) << 16));
-            assert_eq!(put(FD, &k, &(i + 10), ANY, true), 0);
-            assert_eq!(delete(FD, &k, true), 0);
-            assert_eq!(put(FD, &sub, &2, EXIST, true), 0);
-        },
-        || {
-            parallel(4, |_| {
-                for i in 0..40_000 {
-                    assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
-                    if i % 256 == 0 {
-                        let mut next = [0u32; 4];
-                        if next_key(FD, null(), out(&mut next)) == 0 {
-                            assert!(next[0] <= 96);
-                        }
-                    }
+    let churn = |_| {
+        let i = seq.fetch_add(1, Relaxed);
+        let k = key(80, 99, 0x7e0000000000 + ((i as u64 % 64) << 16));
+        assert_eq!(put(FD, &k, &(i + 10), ANY, true), 0);
+        assert_eq!(delete(FD, &k, true), 0);
+        assert_eq!(put(FD, &sub, &2, EXIST, true), 0);
+    };
+    let read_wide = |_| {
+        for i in 0..40_000 {
+            assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
+            if i % 256 == 0 {
+                let mut next = [0u32; 4];
+                if next_key(FD, null(), out(&mut next)) == 0 {
+                    assert!(next[0] <= 96);
                 }
-            })
-        },
-    );
+            }
+        }
+    };
+    race(1, churn, || parallel(4, read_wide));
 });
 
 fixture!(

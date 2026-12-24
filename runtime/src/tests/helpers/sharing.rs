@@ -173,24 +173,23 @@ fn pid_set() {
 }
 
 fixture!(isolated, reentry_skips_once, || unsafe {
-    let lock = ShmLock::default();
-    assert!(lock.init());
-    let before = bpftime_shm_lock_trylock_skips();
-    preserves_errno(0, || {
-        assert!(bpftime_shm_lock_try_acquire(&lock));
-        assert!(lock.acquire_with_retries(1).is_err());
+    crate::tests::with_lock(|lock| {
+        let before = bpftime_shm_lock_trylock_skips();
+        preserves_errno(0, || {
+            assert!(bpftime_shm_lock_try_acquire(lock));
+            assert!(lock.acquire_with_retries(1).is_err());
+        });
+        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
+        lock.release();
     });
-    assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
-    lock.release();
-    lock.destroy();
 });
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::tests::{fork, kill, mmap, munmap};
     extern "C" {
         fn getppid() -> i32;
-        fn kill(pid: i32, sig: i32) -> i32;
         fn pause() -> i32;
         fn usleep(us: u32) -> i32;
         fn unshare(flags: i32) -> i32;

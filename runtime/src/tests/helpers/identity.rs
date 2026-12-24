@@ -181,9 +181,7 @@ mod linux {
             len: u16,
             insns: *const Insn,
         }
-        extern "C" {
-            fn prctl(op: i32, ...) -> i32;
-        }
+        use crate::tests::prctl;
         let prog = Program {
             len: N as u16,
             insns: insns.as_ptr(),
@@ -192,30 +190,23 @@ mod linux {
             && unsafe { prctl(22, 2usize, &prog) } == 0
     }
 
-    unsafe fn deny([a, b, c]: [u32; 3], errno: u32) -> bool {
+    const LOAD_NR: Insn = Insn::classic(0x20, 0, 0, 0);
+    const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
+
+    unsafe fn deny(calls: [u32; 3], errno: u32) -> bool {
+        let [a, b, c] = calls.map(|nr| Insn::classic(0x15, 0, 1, nr));
         let fail = Insn::classic(6, 0, 0, 0x50000 | errno);
-        unsafe {
-            filter([
-                Insn::classic(0x20, 0, 0, 0),
-                Insn::classic(0x15, 0, 1, a),
-                fail,
-                Insn::classic(0x15, 0, 1, b),
-                fail,
-                Insn::classic(0x15, 0, 1, c),
-                fail,
-                Insn::classic(6, 0, 0, 0x7fff0000),
-            ])
-        }
+        unsafe { filter([LOAD_NR, a, fail, b, fail, c, fail, ALLOW]) }
     }
 
     unsafe fn only_exit() -> bool {
         unsafe {
             filter([
-                Insn::classic(0x20, 0, 0, 0),
+                LOAD_NR,
                 Insn::classic(0x15, 2, 0, if X86 { 231 } else { 94 }),
                 Insn::classic(0x15, 1, 0, if X86 { 60 } else { 93 }),
                 Insn::classic(6, 0, 0, 0x80000000),
-                Insn::classic(6, 0, 0, 0x7fff0000),
+                ALLOW,
             ])
         }
     }
@@ -299,10 +290,7 @@ fixture!(isolated, cold_and_cached_on_guarded_stack, || unsafe {
         unsafe { _exit(i32::from(read() != 0 || read() != 0)) }
     }
     for f in [pid as unsafe extern "C" fn(), comm] {
-        let child = fork();
-        if child == 0 {
-            guarded_stack(f);
-        }
+        let child = crate::tests::fork_run(|| guarded_stack(f));
         let status = wait(child);
         if status == 77 << 8 {
             std::eprintln!("SKIP: guarded-stack setup unavailable (exit 77)");

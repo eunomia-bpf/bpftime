@@ -12,6 +12,7 @@ use crate::{
 };
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicU32, AtomicU64};
+
 // Use the current test name so the subprocess cannot silently select zero cases after a rename.
 pub(crate) fn reexec() -> Option<std::process::Command> {
     use std::{env, process::Command, thread};
@@ -20,20 +21,107 @@ pub(crate) fn reexec() -> Option<std::process::Command> {
     return_if!(env::var("BPFTIME_TEST_CHILD").as_deref() == Ok(case), None);
     let mut cmd = Command::new(env::current_exe().unwrap_or_else(|e| panic!("{e}")));
     cmd.args(["--exact", case, "--nocapture"])
-        .env("BPFTIME_TEST_CHILD", case);
+        .env("BPFTIME_TEST_CHILD", case)
+        .stdout(std::process::Stdio::null());
     Some(cmd)
 }
-pub(crate) fn parallel(n: u32, work: impl Fn(u32) + Sync) {
-    let start = std::sync::Barrier::new(n as usize);
-    std::thread::scope(|s| {
-        for i in 0..n {
-            let (work, start) = (&work, &start);
-            s.spawn(move || {
-                start.wait();
-                work(i);
-            });
+
+pub(crate) fn with_segment(unlink: bool, run: impl FnOnce()) {
+    unsafe {
+        bpftime_initialize_global_shm(0);
+        assert!(bpftime_global_shm_is_initialized());
+        // Unlink private mappings immediately. Children inherit them until process exit.
+        if unlink {
+            bpftime_remove_global_shm();
         }
-    });
+        run();
+        bpftime_destroy_global_shm();
+    }
+}
+
+extern "C" {
+    pub(crate) fn fork() -> i32;
+    pub(crate) fn kill(pid: i32, sig: i32) -> i32;
+    pub(crate) fn prctl(op: i32, ...) -> i32;
+    pub(crate) fn signal(sig: i32, handler: usize) -> usize;
+    pub(crate) fn raise(sig: i32) -> i32;
+    pub(crate) fn _exit(status: i32) -> !;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    pub(crate) fn getpagesize() -> i32;
+    pub(crate) fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    pub(crate) fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    pub(crate) fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+// Guard both ends so a partial copy reaches an inaccessible page.
+pub(crate) unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
+    let n = unsafe { getpagesize() } as usize;
+    const ANON: i32 = if cfg!(target_os = "linux") {
+        0x20
+    } else {
+        0x1000
+    };
+    let p = unsafe { mmap(core::ptr::null_mut(), (count + 2) * n, 0, ANON | 2, -1, 0) };
+    assert_ne!(p as isize, -1);
+    assert_eq!(unsafe { mprotect(p.add(n), count * n, 3) }, 0);
+    body(unsafe { p.add(n) } as usize, n);
+    assert_eq!(unsafe { munmap(p, (count + 2) * n) }, 0);
+}
+
+pub(crate) unsafe fn fork_run(body: impl FnOnce() -> bool) -> i32 {
+    let pid = unsafe { fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        unsafe { _exit(i32::from(!body())) }
+    }
+    pid
+}
+
+pub(crate) fn wait(pid: i32) -> i32 {
+    let mut status = 0;
+    assert!(pid > 0);
+    loop {
+        let rc = unsafe { waitpid(pid, &mut status, 0) };
+        if rc >= 0 {
+            assert_eq!(rc, pid);
+            return status;
+        }
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(4));
+    }
+}
+
+pub(crate) unsafe fn preserves_errno<T>(value: i32, f: impl FnOnce() -> T) -> T {
+    let p = unsafe { sys::errno() }.cast_mut();
+    unsafe { *p = value };
+    let result = f();
+    assert_eq!(unsafe { *p }, value);
+    result
+}
+
+pub(crate) fn with_lock(run: impl FnOnce(&ShmLock)) {
+    let lock = ShmLock::default();
+    assert!(unsafe { lock.init() });
+    run(&lock);
+    unsafe { lock.destroy() }
+}
+
+pub(crate) fn parallel(n: u32, work: impl Fn(u32) + Sync) {
+    workers(n, work, || {});
+}
+
+pub(crate) fn workers(n: u32, work: impl Fn(u32) + Sync, main: impl FnOnce()) {
+    let ready = std::sync::Barrier::new(n as usize + 1);
+    std::thread::scope(|scope| {
+        let run = |i| {
+            ready.wait();
+            work(i);
+        };
+        for i in 0..n {
+            scope.spawn(move || run(i));
+        }
+        ready.wait();
+        main()
+    })
 }
 
 pub(crate) fn attr(ty: i32, key_size: u32, value_size: u32, max_ents: u32) -> MapAttr {
@@ -70,12 +158,12 @@ fn log_levels() {
 }
 
 #[test]
-fn log_level_precedence() -> std::io::Result<()> {
-    use std::{env, process::Command};
-    if let Ok(expected) = env::var("BPFTIME_TEST_LOG_LEVEL") {
+fn log_level_precedence() {
+    let Some(mut cmd) = reexec() else {
+        let expected = std::env::var("BPFTIME_TEST_LOG_LEVEL").unwrap_or_default();
         assert_eq!(Ok(log_level(true)), expected.parse());
-        return Ok(());
-    }
+        return;
+    };
     // Isolate the environment from parallel tests.
     let spd = "SPDLOG_LEVEL";
     let fallback = "BPFTIME_LOG_LEVEL";
@@ -85,19 +173,11 @@ fn log_level_precedence() -> std::io::Result<()> {
         (&[(spd, "warn"), (fallback, "INFO")], "3"),
         (&[(spd, ""), (fallback, "DEBUG")], "1"),
     ] {
-        assert!(
-            Command::new(env::current_exe()?)
-                .args(["--exact", "tests::log_level_precedence"])
-                .env_remove(spd)
-                .env_remove(fallback)
-                .envs(vars.iter().copied())
-                .env("BPFTIME_TEST_LOG_LEVEL", expected)
-                .status()?
-                .success(),
-            "{vars:?}"
-        );
+        cmd.env_remove(spd).env_remove(fallback);
+        cmd.envs(vars.iter().copied())
+            .env("BPFTIME_TEST_LOG_LEVEL", expected);
+        assert!(cmd.status().is_ok_and(|s| s.success()), "{vars:?}");
     }
-    Ok(())
 }
 
 #[test]
@@ -163,11 +243,8 @@ fn inherited_owner_is_replaced_once() {
     assert_eq!(count.load(Relaxed), 4);
     assert_eq!(word.load(Relaxed), 0);
 }
-#[test]
-fn serialized_updates() {
-    let lock = ShmLock::default();
+fixture!(with_lock, serialized_updates, |lock| {
     let count = AtomicU32::new(0);
-    assert!(unsafe { lock.init() });
     parallel(4, |_| {
         let increment = || {
             count.store(count.load(Relaxed) + 1, Relaxed);
@@ -178,13 +255,10 @@ fn serialized_updates() {
         }
     });
     assert_eq!(count.load(Relaxed), 4000);
-    unsafe { lock.destroy() }
-}
-#[test]
-fn bounded_retries_and_reacquire() {
+});
+
+fixture!(with_lock, bounded_retries_and_reacquire, |lock| {
     use std::{sync::mpsc, time::Duration};
-    let lock = ShmLock::default();
-    assert!(unsafe { lock.init() });
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
         let held = lock.acquire();
@@ -203,8 +277,7 @@ fn bounded_retries_and_reacquire() {
     });
     assert!(lock.acquire().is_ok());
     assert!(lock.acquire_with_retries(1).is_ok());
-    unsafe { lock.destroy() }
-}
+});
 
 #[test]
 fn perf_event_admission() {
@@ -247,13 +320,10 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
 
 #[test]
 fn missing_storage_fails_before_access() {
-    use core::ptr::null_mut;
+    use core::ptr::{null, null_mut};
     unsafe {
         assert_eq!(bpftime_rs_prog_unload(null_mut(), false), INVALID);
-        assert_eq!(
-            bpftime_rs_load(null_mut(), false, core::ptr::null()),
-            INVALID
-        );
+        assert_eq!(bpftime_rs_load(null_mut(), false, null()), INVALID);
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(

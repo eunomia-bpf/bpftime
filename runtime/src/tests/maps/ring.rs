@@ -16,8 +16,9 @@ pub(super) struct Reservation {
     len: usize,
 }
 impl Reservation {
-    // SAFETY: data is a fresh reservation of len bytes in the live FD ring.
-    unsafe fn new(data: NonNull<u8>, len: usize) -> Self {
+    fn claim(len: usize) -> Result<Self, i64> {
+        // SAFETY: data is a fresh reservation of len bytes in the live FD ring.
+        let data = NonNull::new(unsafe { ring_reserve(FD, len as u64)? }).unwrap();
         let page = get_page() as usize;
         let producer = ring_view(FD).head.cast::<u8>();
         assert!(!producer.is_null());
@@ -25,11 +26,9 @@ impl Reservation {
         let offset = data.addr().get().saturating_sub(base.addr());
         assert!(offset >= HEADER && offset.is_multiple_of(8));
         assert!(offset <= page && len <= page - offset);
-        assert_eq!(
-            unsafe { read::<i32>(base.add(offset - size_of::<i32>())) },
-            FD
-        );
-        Self { data, len }
+        let owner = unsafe { base.add(offset - size_of::<i32>()) };
+        assert_eq!(unsafe { read::<i32>(owner) }, FD);
+        Ok(Self { data, len })
     }
 
     pub(super) fn submit(self, bytes: &[u8]) {
@@ -45,12 +44,9 @@ impl Reservation {
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {
-    unsafe {
-        let data = NonNull::new(ring_reserve(FD, len as u64).unwrap_or(null_mut()))
-            .unwrap_or_else(|| panic!("failed to reserve {len} bytes"));
-        Reservation::new(data, len)
-    }
+    Reservation::claim(len).unwrap()
 }
+
 pub(super) fn poll() -> Vec<Vec<u8>> {
     extern "C" fn collect(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32 {
         unsafe {
@@ -89,28 +85,21 @@ fixture!(in_shm, last_header_wrap_discard_and_busy_order, || unsafe {
     assert_eq!(poll(), [vec![0x22; 16], vec![0x33; 12]]);
     assert!(!bpftime_ready(FD));
 });
-fn submit_pair(slot: Reservation, id: u64, seq: u64) {
-    let mut bytes = vec![0; slot.len];
-    bytes[..8].copy_from_slice(&id.to_ne_bytes());
-    bytes[8..16].copy_from_slice(&seq.to_ne_bytes());
-    slot.submit(&bytes);
-}
 fn produce(id: u64, n: u64) {
     for seq in 0..n {
         let size = [16, 24, 48, 100, 200][((id + seq) % 5) as usize];
         let deadline = Instant::now() + Duration::from_secs(90);
-        loop {
-            match unsafe { ring_reserve(FD, size) } {
-                Ok(p) => {
-                    let data = NonNull::new(p).unwrap_or_else(|| panic!("null reservation"));
-                    submit_pair(unsafe { Reservation::new(data, size as usize) }, id, seq);
-                    break;
-                }
+        let slot = loop {
+            match Reservation::claim(size) {
+                Ok(slot) => break slot,
                 Err(e) => assert_eq!(e, -ENOSPC),
             }
             assert!(Instant::now() < deadline);
             thread::yield_now();
-        }
+        };
+        let mut bytes = [0; 200];
+        bytes[..16].copy_from_slice([id, seq].map(u64::to_ne_bytes).as_flattened());
+        slot.submit(&bytes[..size]);
     }
 }
 fn drain(n: usize) -> Vec<[u64; 2]> {

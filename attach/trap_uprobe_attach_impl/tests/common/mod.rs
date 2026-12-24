@@ -12,9 +12,37 @@ pub fn probe_point() {
     }
 }
 
-pub struct Stop<'a>(pub &'a core::sync::atomic::AtomicBool);
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::thread;
+
+struct Stop<'a>(&'a AtomicBool);
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+        self.0.store(true, Relaxed);
     }
+}
+
+pub fn under_load<T>(call: impl Fn(u64, u64) + Sync, exercise: impl FnOnce() -> T) -> T {
+    let stop = AtomicBool::new(false);
+    let ready = std::sync::Barrier::new(5);
+    let calls = AtomicUsize::new(0);
+    let result = thread::scope(|s| {
+        let worker = |id| {
+            ready.wait();
+            let mut i = 0;
+            while !stop.load(Relaxed) {
+                call(id, i);
+                calls.fetch_add(1, Relaxed);
+                i += 1;
+            }
+        };
+        for i in 0..4 {
+            s.spawn(move || worker(i));
+        }
+        ready.wait();
+        let _stop = Stop(&stop);
+        exercise()
+    });
+    assert!(calls.load(Relaxed) > 0);
+    result
 }

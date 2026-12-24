@@ -30,6 +30,12 @@ fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Tuple fields drop in order, so teardown finishes before the next test enters.
+fn session() -> (Session, MutexGuard<'static, ()>) {
+    let guard = serial();
+    (Session::new(""), guard)
+}
+
 fn kernel_map_id(fd: &OwnedFd) -> u32 {
     // BPF_OBJ_GET_INFO_BY_FD starts with the map type and ID.
     let mut info = [0u32; 64];
@@ -91,8 +97,7 @@ unsafe fn records(p: Ptr, size: usize) -> (Vec<(u32, u32)>, u64) {
 
 #[test]
 fn concurrent_nonblocking_producers_and_size_limit() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let fd = event(0);
     let p = buffer(fd, 1 << 20, 0);
     let start = Barrier::new(4);
@@ -187,8 +192,7 @@ fn exhausted_shared_memory() {
 
 #[test]
 fn fork_skips_contention_and_recovers_dead_writer() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let fd = event(0);
     let p = buffer(fd, 65536, 0);
     let perf = bpftime_perf_data(fd);
@@ -225,8 +229,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
 
 #[test]
 fn helper_preserves_affinity_and_errno() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let data = [0u8; 65535];
     let output =
         |fd: i32, n| unsafe { bpf_perf_event_output(0, fd as u64, 0, data.as_ptr() as u64, n) };
@@ -277,8 +280,7 @@ fn helper_preserves_affinity_and_errno() {
 
 #[test]
 fn sample_routes_task_stack_and_remote_memory_helpers() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let stack = 0x8877665544332211u64;
     let mut sample = PerfSample {
         pid: std::process::id() as i32,
@@ -341,16 +343,12 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
 fn thread_bases_in_anonymous_and_named_mappings() {
     use std::os::unix::net::UnixDatagram;
     fn name_mapping(fs: usize) -> bool {
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        maps.lines()
-            .map(|s| bpftime_attach_common::maps::parse(s.as_bytes()).unwrap().0)
-            .find(|v| v.has(fs, 1))
-            .is_some_and(|v| unsafe {
-                syscall(157, 0x53564d41, 0, v.lo, v.hi - v.lo, c"tls test".as_ptr()) == 0
-            })
+        let maps = std::fs::read("/proc/self/maps").unwrap();
+        bpftime_attach_common::maps::find(&maps, fs).is_some_and(|(v, _)| unsafe {
+            syscall(157, 0x53564d41, 0, v.lo, v.hi - v.lo, c"tls test".as_ptr()) == 0
+        })
     }
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     for (workers, named) in [(16, false), (4, true)] {
         let (rx, tx) = UnixDatagram::pair().unwrap();
         let child = Child::start(|| {
@@ -358,9 +356,8 @@ fn thread_bases_in_anonymous_and_named_mappings() {
                 let fs: usize;
                 unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) fs) };
                 let ok = !named || name_mapping(fs);
-                let tid = gettid();
-                tx.send(format!("{tid} {}", if ok { fs } else { 0 }).as_bytes())
-                    .unwrap();
+                let pair = [gettid() as u64, if ok { fs as u64 } else { 0 }];
+                tx.send(pair.map(u64::to_ne_bytes).as_flattened()).unwrap();
                 thread::park();
             };
             with_workers(workers, |_| report(), report);
@@ -370,10 +367,10 @@ fn thread_bases_in_anonymous_and_named_mappings() {
         // sampler caches the whole process scan on the first lookup.
         let mut threads = Vec::new();
         for _ in 0..=workers {
-            let mut msg = [0; 64];
-            let n = rx.recv(&mut msg).unwrap();
-            let (tid, fs) = str::from_utf8(&msg[..n]).unwrap().split_once(' ').unwrap();
-            threads.push((tid.parse::<i32>().unwrap(), fs.parse::<u64>().unwrap()));
+            let mut pair = [[0; 8]; 2];
+            assert_eq!(rx.recv(pair.as_flattened_mut()).unwrap(), 16);
+            let [tid, fs] = pair.map(u64::from_ne_bytes);
+            threads.push((tid as i32, fs));
         }
         let c = Collector::default();
         for (tid, fs) in threads {
@@ -452,8 +449,7 @@ fn target(workers: usize, busy: bool) -> Child {
 
 #[test]
 fn wall_clock_subscription_replacement_and_independent_rates() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let (a, b) = (target(0, false), target(0, false));
     let (old, fd) = count_on(&a, 50, false);
     let c = Collector::default();
@@ -478,8 +474,7 @@ fn wall_clock_subscription_replacement_and_independent_rates() {
 
 #[test]
 fn wall_clock_prioritizes_main_thread() {
-    let _guard = serial();
-    let _s = Session::new("");
+    let _session = session();
     let child = target(511, false);
     let (out, _) = count_on(&child, 100, true);
     ticks(&Collector::default(), 40, 15);
@@ -570,8 +565,7 @@ fn mmapable_array_uses_kernel_stride() {
     extern "C" {
         fn bpf_map_update_elem(fd: i32, k: &u32, v: &u32, flags: u64) -> i32;
     }
-    let _guard = serial();
-    let _session = Session::new("");
+    let _session = session();
     let owner = match kernel_map(2, c"stride_array", 8, 1 << 10) {
         // BPF_F_MMAPABLE
         Err(e) if matches!(e.raw_os_error(), Some(1 | 13 | 19 | 38)) => {
