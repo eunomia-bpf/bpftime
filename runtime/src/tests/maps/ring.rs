@@ -16,17 +16,17 @@ pub(super) struct Reservation {
     len: usize,
 }
 impl Reservation {
-    fn claim(len: usize) -> Result<Self, i64> {
+    fn try_reserve(len: usize) -> Result<Self, i64> {
+        let p = unsafe { ring_reserve(FD, len as u64) }?;
         // SAFETY: data is a fresh reservation of len bytes in the live FD ring.
-        let data = NonNull::new(unsafe { ring_reserve(FD, len as u64)? }).unwrap();
+        let data = NonNull::new(p).unwrap_or_else(|| panic!("null reservation"));
         let page = get_page() as usize;
-        let producer = ring_view(FD).head.cast::<u8>();
-        assert!(!producer.is_null());
-        let base = unsafe { producer.add(page) };
-        let offset = data.addr().get().saturating_sub(base.addr());
+        let ring = ring_view(FD);
+        assert!(!ring.head.is_null());
+        let offset = data.addr().get().saturating_sub(ring.data.addr());
         assert!(offset >= HEADER && offset.is_multiple_of(8));
         assert!(offset <= page && len <= page - offset);
-        let owner = unsafe { base.add(offset - size_of::<i32>()) };
+        let owner = ring.data.wrapping_add(offset - size_of::<i32>());
         assert_eq!(unsafe { read::<i32>(owner) }, FD);
         Ok(Self { data, len })
     }
@@ -44,18 +44,16 @@ impl Reservation {
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {
-    Reservation::claim(len).unwrap()
+    Reservation::try_reserve(len).unwrap()
 }
-
 pub(super) fn poll() -> Vec<Vec<u8>> {
-    extern "C" fn collect(ctx: *mut c_void, data: *mut c_void, len: usize) -> i32 {
-        unsafe {
-            (*ctx.cast::<Vec<Vec<u8>>>())
-                .push(core::slice::from_raw_parts(data.cast(), len).to_vec())
-        }
+    type Records = Vec<Vec<u8>>;
+    extern "C" fn collect(ctx: Ptr, data: Ptr, len: usize) -> i32 {
+        let bytes = unsafe { core::slice::from_raw_parts(data.cast(), len) };
+        unsafe { (*ctx.cast::<Records>()).push(bytes.to_vec()) };
         0
     }
-    let mut records = Vec::new();
+    let mut records = Records::new();
     let n = unsafe { bpftime_poll_from_ringbuf(FD, out(&mut records).cast(), Some(collect)) };
     assert_eq!(n, records.len() as i32);
     records
@@ -85,21 +83,24 @@ fixture!(in_shm, last_header_wrap_discard_and_busy_order, || unsafe {
     assert_eq!(poll(), [vec![0x22; 16], vec![0x33; 12]]);
     assert!(!bpftime_ready(FD));
 });
+fn yield_before(deadline: Instant) {
+    assert!(Instant::now() < deadline);
+    thread::yield_now();
+}
 fn produce(id: u64, n: u64) {
     for seq in 0..n {
         let size = [16, 24, 48, 100, 200][((id + seq) % 5) as usize];
         let deadline = Instant::now() + Duration::from_secs(90);
         let slot = loop {
-            match Reservation::claim(size) {
+            match Reservation::try_reserve(size) {
                 Ok(slot) => break slot,
                 Err(e) => assert_eq!(e, -ENOSPC),
             }
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
+            yield_before(deadline);
         };
-        let mut bytes = [0; 200];
+        let mut bytes = vec![0; size];
         bytes[..16].copy_from_slice([id, seq].map(u64::to_ne_bytes).as_flattened());
-        slot.submit(&bytes[..size]);
+        slot.submit(&bytes);
     }
 }
 fn drain(n: usize) -> Vec<[u64; 2]> {
@@ -108,11 +109,10 @@ fn drain(n: usize) -> Vec<[u64; 2]> {
     while got.len() < n {
         for record in poll() {
             assert!(record.len() >= 16);
-            let (words, _) = record.as_chunks::<8>();
-            got.push([u64::from_ne_bytes(words[0]), u64::from_ne_bytes(words[1])]);
+            let words = record.as_chunks::<8>().0;
+            got.push([words[0], words[1]].map(u64::from_ne_bytes));
         }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
+        yield_before(deadline);
     }
     got.sort_unstable();
     got
@@ -122,7 +122,7 @@ fixture!(in_shm, exit_between_claim_and_busy_header, || unsafe {
     run_child(0, || {
         assert_eq!(ring_view(FD).claim(13).map(|(_, slot, _)| slot.end), Ok(24));
     });
-    let data = ring_view(FD).head.cast::<u8>().add(get_page() as usize);
+    let data = ring_view(FD).data;
     assert_eq!(AtomicU32::from_ptr(data.cast()).load(Relaxed), 0);
     reserve(5).submit(b"later");
     assert!(bpftime_ready(FD));
@@ -134,7 +134,7 @@ fixture!(in_shm, nested_reservations_and_real_exhaustion, || unsafe {
     assert!(with_map_lock(FD, 0, |_| ()).is_none());
     kill_on_fault(|| {
         let page = get_page() as usize;
-        let data = ring_view(FD).head.cast::<u8>().add(page);
+        let data = ring_view(FD).data;
         assert_eq!(mprotect(data, page, 0), 0);
         let _ = ring_reserve(FD, 80);
     });
@@ -164,12 +164,7 @@ fixture!(
                 produce(id, 400);
             })
         });
-        let got = thread::scope(|s| {
-            for id in 0..4 {
-                s.spawn(move || produce(id, 1200));
-            }
-            drain(6400)
-        });
+        let got = workers(4, |id| produce(id.into(), 1200), || drain(6400));
         for pid in children {
             wait(pid, 0)
         }

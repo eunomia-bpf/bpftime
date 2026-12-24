@@ -84,28 +84,26 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || {
             OVERLAP.store(true, Relaxed);
         }
         let words = unsafe { core::slice::from_raw_parts(p, 64) };
-        for (i, w) in words.iter().enumerate() {
-            w.store(token ^ i as u64, Relaxed);
+        let mut entries = words.iter().zip((0u64..).map(|i| token ^ i));
+        for (w, value) in entries.clone() {
+            w.store(value, Relaxed);
         }
         thread::sleep(Duration::from_millis(5));
-        let ok = words
-            .iter()
-            .enumerate()
-            .all(|(i, w)| w.load(Relaxed) == token ^ i as u64);
+        let ok = entries.all(|(w, value)| w.load(Relaxed) == value);
         ACTIVE.fetch_sub(1, Relaxed);
         token * u64::from(ok)
     }
     create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
-    let cpu = platform::current_cpu(platform::tls().unwrap_or_else(|| panic!()));
+    let cpu = platform::current_cpu(execution_tls().unwrap());
     let workers = bpftime_possible_cpus().min(4) as u32;
     with_cpu_probe(c"scratch", 502, scratch, |run| {
         parallel(workers, |t| {
             pin(cpu);
             for i in 0..16 {
-                let token = 0x10000 + t as i32 * 256 + i;
-                assert_eq!(run(token), token as u64);
+                let mut token = 0x10000 + t as i32 * 256 + i;
+                assert_eq!(run(&mut token), token as u32 as u64);
             }
         });
+        assert!(workers == 1 || OVERLAP.load(Relaxed));
     });
-    assert!(workers == 1 || OVERLAP.load(Relaxed));
 });

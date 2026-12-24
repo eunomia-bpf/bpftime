@@ -2,15 +2,13 @@
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
 // A full table lets the caller reclaim dead processes and retry.
-pub fn insert(slots: &[AtomicI32], pid: i32) -> bool {
+fn insert(slots: &[AtomicI32], pid: i32) -> bool {
     loop {
         let mut free = None;
         for slot in slots {
-            match slot.load(Acquire) {
-                old if old == pid => return true,
-                0 if free.is_none() => free = Some(slot),
-                _ => {}
-            }
+            let old = slot.load(Acquire);
+            return_if!(old == pid, true);
+            free = free.or((old == 0).then_some(slot));
         }
         // Rescan on a lost race so a second writer cannot insert a duplicate.
         let slot = some_or_return!(free, false);
@@ -28,6 +26,7 @@ pub fn remove(slots: &[AtomicI32], pid: i32) -> bool {
 
 // Only probe for stale PIDs on a full table. Never evict a reused slot.
 pub fn add(slots: &[AtomicI32], pid: i32) -> bool {
+    return_if!(pid <= 0, false);
     return_if!(insert(slots, pid), true);
     for slot in slots {
         let old = slot.load(Acquire);

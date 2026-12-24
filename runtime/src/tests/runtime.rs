@@ -109,7 +109,7 @@ pub(crate) fn parallel(n: u32, work: impl Fn(u32) + Sync) {
     workers(n, work, || {});
 }
 
-pub(crate) fn workers(n: u32, work: impl Fn(u32) + Sync, main: impl FnOnce()) {
+pub(crate) fn workers<T>(n: u32, work: impl Fn(u32) + Sync, main: impl FnOnce() -> T) -> T {
     let ready = std::sync::Barrier::new(n as usize + 1);
     std::thread::scope(|scope| {
         let run = |i| {
@@ -427,4 +427,19 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         assert_eq!(p.update(d, core::ptr::null(), v, 3, false), -EINVAL);
         assert_eq!(host_errno(), before);
     }
+}
+
+pub(crate) fn parallel_rounds(n: u32, rounds: u32, work: impl Fn(u32, u32) + Sync) {
+    parallel(n, |worker| {
+        for i in 0..rounds {
+            work(worker, i);
+        }
+    });
+}
+
+pub(crate) fn with_shm(run: impl FnOnce()) {
+    unsafe { bpftime_initialize_global_shm(0) };
+    assert!(bpftime_global_shm_is_initialized());
+    run();
+    unsafe { bpftime_destroy_global_shm() }
 }
