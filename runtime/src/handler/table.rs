@@ -302,7 +302,7 @@ fn dispose(h: &Handler) {
         4 => unsafe {
             if let Some(p) = h.perf() {
                 let event = &*p;
-                segment::deallocate(event.buffer().unwrap_or_default());
+                segment::deallocate(event.buffer().unwrap_or_default().0);
                 event.write_lock.destroy();
                 segment::deallocate(p.cast())
             }
@@ -457,8 +457,8 @@ pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i
             m.len.store(bytes, Release);
         }
     }
-    return_if!(bytes > m.len.load(Relaxed), Err(-EINVAL));
-    Ok(base().wrapping_add(m.offset.load(Relaxed)))
+    let (b, len) = p.buffer().ok_or(-EINVAL)?;
+    (bytes <= len).then_some(b).ok_or(-EINVAL)
 }
 pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, n: usize) -> i32 {
     let h = some_or_return!(get(fd, 4), INVALID);
@@ -473,19 +473,21 @@ pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, n: usize) -> i32 {
 }
 impl PerfData {
     // The nonzero length release-publishes the mapping and both metadata words.
-    fn buffer(&self) -> Option<Data> {
+    fn buffer(&self) -> Option<(Data, usize)> {
         let len = self.mapping.len.load(Acquire);
-        payload::<u64>(self.mapping.offset.load(Relaxed), len).map(|p| p.cast())
+        let b = payload::<u64>(self.mapping.offset.load(Relaxed), len)?;
+        Some((b.cast(), len))
     }
     pub(super) fn ring(&self) -> Option<PerfRing<'_>> {
-        return_if!(self.pagesize < 1056, None);
-        let b = self.buffer()?;
-        let capacity = self.mapping.len.load(Relaxed).checked_sub(self.pagesize)?;
+        let page = self.pagesize;
+        return_if!(page < 1056, None);
+        let (b, len) = self.buffer()?;
+        let capacity = len.checked_sub(page)?;
         let [head, tail] = unsafe { &*b.add(1024).cast::<[AtomicU64; 2]>() };
         Some(PerfRing {
             head,
             tail,
-            base: b.wrapping_add(self.pagesize),
+            base: b.wrapping_add(page),
             capacity,
         })
     }
