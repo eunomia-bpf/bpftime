@@ -5,7 +5,6 @@ use std::fmt::Write;
 
 #[allow(unsafe_code)]
 mod abi;
-pub mod guard;
 pub use bpftime_host::json;
 pub use bpftime_host::protocol::{parse_response, request, Config};
 use bpftime_host::{protocol, Result};
@@ -69,7 +68,7 @@ pub fn headers(ptx: &str, keep_first: bool) -> String {
 }
 
 fn compiled(ptx: &str) -> String {
-    let body = headers(ptx, false).replacen(".visible .func bpf_main()", "", 1);
+    let body = headers(ptx, false);
     // Only discard complete helper declarations. Keep text preceding an
     // extern in the same statement, including labels and directives.
     let mut out = String::with_capacity(body.len());

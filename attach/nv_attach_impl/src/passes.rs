@@ -158,19 +158,16 @@ pub(crate) struct Probe {
 pub(crate) type Probes = BTreeMap<i32, Probe>;
 
 pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
-    let name = CString::new(sm).ok()?;
+    let arch = CString::new(sm).ok()?;
     let entry = c"bpf_main".as_ptr();
     // Only the LLVM compiler returns owned text across this boundary.
     // Release it with the matching allocator even on invalid UTF-8.
-    let body = unsafe {
-        let raw = ptx_compile(words.as_ptr(), words.len(), name.as_ptr(), entry, false);
+    let text = unsafe {
+        let raw = ptx_compile(words.as_ptr(), words.len(), arch.as_ptr(), entry, false);
         return_if!(raw.is_null(), None);
         let _text = OnDrop(|| ptx_free(raw));
-        let text = CStr::from_ptr(raw).to_str().ok()?;
-        return_if!(text.is_empty(), None);
-        format!(".visible .entry bpf_main {text}")
+        ptx::trampoline(CStr::from_ptr(raw).to_str().ok()?)
     };
-    let text = ptx::trampoline(&body);
     let code = ptx::rewrite(text.into_bytes(), sm.as_bytes());
     if ptx::debug() {
         let _ = std::fs::write("/tmp/directly-run.ptx", &code);
