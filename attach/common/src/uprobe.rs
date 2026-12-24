@@ -135,7 +135,6 @@ mod loader {
     use linux::{id, symbol};
 
     extern "C" {
-        fn dlopen(path: Str, flags: i32) -> Addr;
         fn dlsym(handle: Addr, symbol: Str) -> Addr;
     }
 
@@ -218,7 +217,7 @@ mod loader {
                 dlsym(core::ptr::null_mut(), symbol.as_ptr())
             } else {
                 // RTLD_LAZY | RTLD_NOLOAD
-                let handle = linux::DlHandle::from_raw(dlopen(module.as_ptr(), 1 | 4))?;
+                let handle = linux::DlHandle::open(module, 1 | 4)?;
                 dlsym(handle.as_raw(), symbol.as_ptr())
             }
         };

@@ -1,21 +1,27 @@
 //! NVIDIA host runtime. The loader, mailbox and maps share native Rust types.
 // Each handle is constructed only after a successful acquisition.
 macro_rules! release_handle {
-    ($name:ident, $release:path) => {
+    ($(#[$attr:meta])* $name:ident: $ty:ty, $release:ident) => {
+        struct $name { raw: $ty }
+        $(#[$attr])*
         impl Drop for $name {
             fn drop(&mut self) {
-                unsafe { $release(self.0) };
+                extern "C" { fn $release(handle: $ty) -> i32; }
+                unsafe { $release(self.raw) };
             }
         }
     };
 }
+
 // Keep paired releases local to acquisitions, including early returns.
 struct OnDrop<F: FnMut()>(F);
+
 impl<F: FnMut()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         (self.0)()
     }
 }
+
 mod device;
 mod elf;
 mod gdr;
@@ -87,6 +93,7 @@ mod native;
 extern "C" {
     fn mkdtemp(template: *mut u8) -> *mut u8;
 }
+
 #[allow(unsafe_code)]
 fn temp() -> Option<PathBuf> {
     let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";

@@ -14,14 +14,14 @@ int process_input(const char *input, int length, char *out)
 }
 }
 #else
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/MC/TargetRegistry.h>
-#include <llvm/Passes/PassBuilder.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
-#include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <locale.h>
 #include <regex>
@@ -50,15 +50,14 @@ static bool make_probe(llvm::Module &module, const std::string &name,
 	Value *ctx = ConstantPointerNull::get(b.getPtrTy());
 	if (!text.empty()) {
 		// Keep the captured line outside the program's 512-byte frame.
-		ctx = b.CreateAlloca(b.getInt64Ty(),
-				     b.getInt64(text.size() / 8 + 1));
+		// Use individual word stores to preserve st.u64 in the emitted PTX.
+		auto *word = b.getInt64Ty();
+		ctx = b.CreateAlloca(word, b.getInt64(text.size() / 8 + 1));
 		for (size_t i = 0; i <= text.size(); i += 8) {
-			uint64_t word = 0;
+			uint64_t bits = 0;
 			auto chunk = text.substr(i, 8);
-			memcpy(&word, chunk.data(), chunk.size());
-			b.CreateStore(b.getInt64(word),
-				      b.CreateConstGEP1_64(b.getInt64Ty(), ctx,
-							   i / 8));
+			memcpy(&bits, chunk.data(), chunk.size());
+			b.CreateStore(b.getInt64(bits), b.CreateConstGEP1_64(word, ctx, i / 8));
 		}
 	}
 	auto *call = b.CreateCall(body, { ctx, b.getInt64(0) });
@@ -84,59 +83,53 @@ try {
 		return;
 
 	// Registration mutates the global target registry.
-	static const auto init = [] {
+	static auto *target = [] {
 		LLVMInitializeNVPTXTargetInfo();
 		LLVMInitializeNVPTXTarget();
 		LLVMInitializeNVPTXTargetMC();
 		LLVMInitializeNVPTXAsmPrinter();
-		return true;
+		return LLVMGetTargetFromName("nvptx64");
 	}();
-	(void)init;
-	llvm::Triple triple("nvptx64-nvidia-cuda");
-	std::string error;
-	auto *target =
-		llvm::TargetRegistry::lookupTarget("nvptx64", triple, error);
 	if (!target)
 		return;
-#if LLVM_VERSION_MAJOR >= 21
-	const auto &target_triple = triple;
-#else
-	const auto &target_triple = triple.str();
-#endif
-	std::unique_ptr<llvm::TargetMachine> machine(
-		target->createTargetMachine(target_triple, sm, "", {},
-					    llvm::Reloc::Static));
+
+	// The C API accepts the same triple and assembly file type across LLVM
+	// versions. Give each compilation its own machine for the requested SM.
+	const char *triple = "nvptx64-nvidia-cuda";
+	auto machine = LLVMCreateTargetMachine(target, triple, sm, "",
+		LLVMCodeGenLevelDefault, LLVMRelocStatic, LLVMCodeModelDefault);
 	if (!machine)
 		return;
-	module->setTargetTriple(target_triple);
-	module->setDataLayout(machine->createDataLayout());
-	llvm::PassBuilder builder(machine.get());
-	llvm::LoopAnalysisManager loops;
-	llvm::FunctionAnalysisManager functions;
-	llvm::CGSCCAnalysisManager sccs;
-	llvm::ModuleAnalysisManager modules;
-	builder.registerLoopAnalyses(loops);
-	builder.registerFunctionAnalyses(functions);
-	builder.registerCGSCCAnalyses(sccs);
-	builder.registerModuleAnalyses(modules);
-	builder.crossRegisterProxies(loops, functions, sccs, modules);
-	builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
-		.run(*module, modules);
+	auto cleanup = llvm::make_scope_exit([&] { LLVMDisposeTargetMachine(machine); });
+
+	// The module copies the layout. Release the temporary before running passes.
+	auto ir = wrap(module.get());
+	LLVMSetTarget(ir, triple);
+	auto layout = LLVMCreateTargetDataLayout(machine);
+	LLVMSetModuleDataLayout(ir, layout);
+	LLVMDisposeTargetData(layout);
+
+	// Let LLVM register and connect the analysis managers for its O2 pipeline.
+	auto options = LLVMCreatePassBuilderOptions();
+	auto err = LLVMRunPasses(ir, "default<O2>", machine, options);
+	LLVMDisposePassBuilderOptions(options);
+	if (err) {
+		LLVMConsumeError(err);
+		return;
+	}
 	if (!make_probe(*module, name, { line, length }))
 		return;
 
-	llvm::legacy::PassManager passes;
-	llvm::SmallString<0> ptx;
-	llvm::raw_svector_ostream out(ptx);
-#if LLVM_VERSION_MAJOR >= 18
-	constexpr auto assembly = llvm::CodeGenFileType::AssemblyFile;
-#else
-	constexpr auto assembly = llvm::CGFT_AssemblyFile;
-#endif
-	if (machine->addPassesToEmitFile(passes, out, nullptr, assembly))
+	LLVMMemoryBufferRef ptx = nullptr;
+	char *error = nullptr;
+	if (LLVMTargetMachineEmitToMemoryBuffer(machine, ir, LLVMAssemblyFile,
+					       &error, &ptx)) {
+		LLVMDisposeMessage(error);
 		return;
-	passes.run(*module);
-	write(result, ptx.data(), ptx.size());
+	}
+	// The receiver copies the bytes synchronously while the buffer is live.
+	write(result, LLVMGetBufferStart(ptx), LLVMGetBufferSize(ptx));
+	LLVMDisposeMemoryBuffer(ptx);
 } catch (...) {
 	// An empty result reports a failed compilation across the C boundary.
 }

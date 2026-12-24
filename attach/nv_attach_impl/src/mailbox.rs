@@ -37,17 +37,18 @@ const _: () = assert!(
         && std::mem::offset_of!(Mailbox, value) == 1048600
         && std::mem::offset_of!(Mailbox, result) == 2097184
 );
-struct Pinned(*mut Mailbox);
-release_handle!(Pinned, cudaFreeHost);
+release_handle!(Pinned: *mut Mailbox, cudaFreeHost);
 pub struct Context {
     host: Pinned,
     pub device: usize,
 }
+
 impl Context {
     pub fn host(&self) -> *mut Mailbox {
-        self.host.0
+        self.host.raw
     }
 }
+
 impl Drop for Context {
     fn drop(&mut self) {
         stop(); // Join before the pinned allocation is released.
@@ -57,7 +58,6 @@ impl Drop for Context {
 unsafe extern "C" {
     safe fn cudaHostAlloc(host: &mut *mut Mailbox, bytes: usize, flags: u32) -> i32;
     safe fn cudaHostGetDevicePointer(out: &mut usize, base: Addr, flags: u32) -> i32;
-    fn cudaFreeHost(host: *mut Mailbox) -> i32;
     safe fn cudaSetDeviceFlags(flags: u32) -> i32;
     safe fn cudaGetLastError() -> i32;
     fn cudaHostRegister(p: Addr, bytes: usize, flags: u32) -> i32;
@@ -72,6 +72,7 @@ struct Segment {
     device: usize,
     len: usize,
 }
+
 impl Segment {
     fn translate(self, p: usize) -> Option<usize> {
         let offset = p.checked_sub(self.host)?;
@@ -79,6 +80,7 @@ impl Segment {
         self.device.checked_add(offset)
     }
 }
+
 fn device_address(base: Addr) -> Option<usize> {
     output(|p| cudaHostGetDevicePointer(p, base, 0))
 }
@@ -105,6 +107,7 @@ pub unsafe fn register() -> bool {
     });
     true
 }
+
 pub unsafe fn release(state: Addr) {
     drop(unsafe { Box::from_raw(state.cast::<Context>()) });
 }
@@ -123,9 +126,9 @@ extern "C" fn stop() {
 pub unsafe fn create() -> Option<Box<Context>> {
     let host = output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2))?;
     return_if!(host.is_null(), None);
-    let host = Pinned(host);
-    unsafe { host.0.write_bytes(0, 1) };
-    let device = device_address(host.0.cast())?;
+    let host = Pinned { raw: host };
+    unsafe { host.raw.write_bytes(0, 1) };
+    let device = device_address(host.raw.cast())?;
     if bpftime_global_shm_is_initialized() {
         unsafe { register() };
     }
@@ -146,12 +149,12 @@ pub unsafe fn create() -> Option<Box<Context>> {
         let result = match op {
             1 => {
                 let p = unsafe { lookup(fd, key, false) } as u64;
-                let mut kind = 0i32;
-                let attribute = (&raw mut kind).cast();
-                if p == 0
-                    || (unsafe { cuPointerGetAttribute(attribute, 2, p) } == 0
-                        && matches!(kind, 2 | 4))
-                {
+                let kind = || {
+                    output(|v: &mut i32| unsafe {
+                        cuPointerGetAttribute((&raw mut *v).cast(), 2, p)
+                    })
+                };
+                if p == 0 || matches!(kind(), Some(2 | 4)) {
                     p
                 } else {
                     let segment = SEGMENT.lock().unwrap();
@@ -183,20 +186,20 @@ pub unsafe fn create() -> Option<Box<Context>> {
         fence(SeqCst);
     };
     STOP.store(false, Release);
-    *watcher = thread::Builder::new()
-        .spawn(move || {
-            while !STOP.load(Acquire) {
-                serve();
-                thread::sleep(Duration::from_millis(1));
-            }
-        })
-        .ok();
+    let watch = move || {
+        while !STOP.load(Acquire) {
+            serve();
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    *watcher = thread::Builder::new().spawn(watch).ok();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         unsafe { atexit(stop) };
     });
     Some(ctx)
 }
+
 pub unsafe fn before_unmap(base: *mut u8) {
     stop();
     crate::device::release_views();
