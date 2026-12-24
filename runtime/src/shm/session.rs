@@ -1,53 +1,36 @@
 // SPDX-License-Identifier: MIT
-use crate::sys::{self, shm};
 use crate::AsyncRule;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
-pub fn lock_path(name: &[u8]) -> [u8; 256] {
-    let name = if name.is_empty() { b"default" } else { name };
-    let prefix = b"/tmp/bpftime-shm-";
-    let suffix = b".lock";
-    let n = 255 - prefix.len() - suffix.len();
-    let clean = name.iter().take(n).map(|&c| match c {
-        b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
-        _ => b'_',
-    });
-    path(prefix.iter().copied().chain(clean).chain(*suffix))
-}
-fn path<const N: usize>(bytes: impl Iterator<Item = u8>) -> [u8; N] {
-    let mut dst = [0; N];
-    dst.iter_mut().zip(bytes).for_each(|(d, b)| *d = b);
-    dst
-}
-
 // Accept one POSIX SHM component, with or without a leading slash.
-pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
+// Lock files keep their sanitized /tmp names and 255-byte path limit.
+pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8], lock: bool) -> Result<&'a CStr, i32> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
-    let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
-    return_if!(invalid || name.len() > 255, -sys::EINVAL as i32);
-    #[cfg(target_os = "linux")]
-    let prefix = b"/dev/shm/";
-    #[cfg(not(target_os = "linux"))]
-    let prefix = b"/";
-    let path = path::<265>(prefix.iter().chain(name).copied());
-    CStr::from_bytes_until_nul(&path).map_or(-sys::EINVAL as i32, op)
+    let out = buf.iter_mut();
+    if lock {
+        let name = if name.is_empty() { b"default" } else { name };
+        let prefix = b"/tmp/bpftime-shm-";
+        let suffix = b".lock\0";
+        let n = 256 - prefix.len() - suffix.len();
+        let clean = name.iter().take(n).map(|&c| match c {
+            b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
+            _ => b'_',
+        });
+        let bytes = prefix.iter().copied().chain(clean).chain(*suffix);
+        out.zip(bytes).for_each(|(d, b)| *d = b);
+    } else {
+        let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
+        return_if!(invalid || name.len() > 255, Err(crate::INVALID));
+        let linux = cfg!(target_os = "linux");
+        let prefix: &[u8] = if linux { b"/dev/shm/" } else { b"/" };
+        let bytes = prefix.iter().chain(name).chain(&[0]);
+        out.zip(bytes).for_each(|(d, b)| *d = *b);
+    }
+    CStr::from_bytes_until_nul(buf).map_err(|_| crate::INVALID)
 }
 
-// Only the exclusive creator sizes or rolls back a mapping. Mode 2 is
-// used for read-only status checks and never reaches mapping setup.
-pub fn acquire(name: &[u8], mode: i32) -> (i32, bool) {
-    let mut create = !matches!(mode, 1 | 2);
-    let fd = file(name, |path| {
-        let fd = shm::segment(path, create, mode == 2);
-        return_if!(mode != 3 || fd != -sys::EEXIST as i32, fd);
-        create = false;
-        shm::segment(path, false, false)
-    });
-    (fd, create && fd >= 0)
-}
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')
         .filter_map(|part| {
