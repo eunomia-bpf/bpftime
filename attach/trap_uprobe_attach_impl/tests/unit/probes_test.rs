@@ -4,7 +4,7 @@
 pub(super) mod common;
 use super::*;
 use arch::Regs;
-use bpftime_attach_base::Helper;
+use bpftime_attach_common::Helper;
 use std::thread;
 use std::time::{Duration, Instant};
 

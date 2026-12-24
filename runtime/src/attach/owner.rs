@@ -141,7 +141,7 @@ impl Ops {
     /// Adapters supplying an initializer manage their own grouped Points.
     pub unsafe fn install<F: FnOnce()>(&self, c: Ptr, ids: &[i32], p: Ptr, init: Option<F>) -> i32 {
         return_if!(self.attach.is_none() || self.detach.is_none(), INVALID);
-        return_if!(self.parse.is_none() || self.free.is_none(), INVALID);
+        return_if!(self.parse.is_none(), INVALID);
         self.publish(c, ids, p, init)
     }
     fn publish(&self, ctx: Ptr, types: &[i32], obj: Ptr, init: Option<impl FnOnce()>) -> i32 {

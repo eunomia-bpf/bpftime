@@ -63,7 +63,7 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         attach: Some(arm),
         detach: Some(detach),
         parse: Some(bpftime_uprobe_parse),
-        free: Some(bpftime_attach_base::release),
+        free: None,
         mapped: Some(platform::bpftime_uprobe_mapped),
         destroy: Some(destroy),
         signal: false,

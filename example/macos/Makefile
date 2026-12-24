@@ -1,7 +1,7 @@
 ROOT := ../..
 OUT ?= $(ROOT)/target/release
 CPPFLAGS += -I$(ROOT)/runtime/include -I$(OUT)/include \
-            -I$(ROOT)/vm/compat/include -I$(ROOT)/attach/base_attach_impl \
+            -I$(ROOT)/vm/compat/include -I$(ROOT)/attach/common/include \
             -I$(ROOT)/attach/frida_uprobe_attach_impl/include
 CXXFLAGS += -std=c++20
 LDLIBS += -ldl -lpthread -lm

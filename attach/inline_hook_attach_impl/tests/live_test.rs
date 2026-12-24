@@ -341,13 +341,15 @@ fn map_files_and_self_resolution() {
         unsafe {
             if !module.is_empty() {
                 let name = CString::new(module).unwrap();
-                assert!(OPS.mapped.unwrap()(null_mut(), name.as_ptr()));
+                assert!(uprobe::bpftime_uprobe_mapped(null_mut(), name.as_ptr()));
             }
             let mut addr = null_mut();
             let spec = CString::new(format!("{module}:inline_sum")).unwrap();
-            assert_eq!(OPS.parse.unwrap()(null_mut(), spec.as_ptr(), &mut addr), 0);
+            assert_eq!(
+                uprobe::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
+                0
+            );
             assert_eq!(addr, pc);
-            OPS.free.unwrap()(addr);
         }
     }
 }

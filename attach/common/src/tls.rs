@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 // Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
 // accesses so the first callback never needs a dynamic TLS allocation.
 #[macro_export]
@@ -23,4 +24,21 @@ macro_rules! tls {
             "ldr x8, [x0]", "blr x8", lateout("x0") ptr, clobber_abi("C"));
         ptr
     }}
+}
+
+// Native clients can supply the suppression flag declared in attach_callback.h.
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(
+    ".pushsection .bss",
+    ".weak process_attach_callbacks_suppressed",
+    "process_attach_callbacks_suppressed: .zero 1",
+    ".popsection"
+);
+#[cfg(target_os = "macos")]
+core::arch::global_asm!(
+    ".zerofill __DATA,__bss,_process_attach_callbacks_suppressed,1,0",
+    ".globl _process_attach_callbacks_suppressed"
+);
+extern "C" {
+    pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
 }

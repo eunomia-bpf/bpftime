@@ -5,12 +5,12 @@ pub use super::syscall_table::{parse, synthetic};
 use super::syscall_table::{Probe, DEFAULT};
 use super::syscall_trace::{EXEC_EVENT, EXIT_EVENT};
 use super::{Addr, Str};
-use bpftime_attach_base::{enter, release};
 pub use bpftime_attach_common::linux::Hook;
 use bpftime_attach_common::linux::{self, OwnedFd};
 use bpftime_attach_common::syscall_entry;
 use bpftime_runtime::{
-    bpftime_backend, bpftime_callback_state, return_if, Dispatch, Ops, Override, Points, Run,
+    bpftime_backend, bpftime_callback_state, enter_callback, return_if, Dispatch, Ops, Override,
+    Points, Run,
 };
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, ptr::null_mut};
@@ -26,7 +26,7 @@ impl Drop for Guard {
     }
 }
 pub(super) fn begin(active: bool) -> Option<Guard> {
-    active.then(|| unsafe { enter() })??;
+    active.then(enter_callback)??;
     Some(Guard)
 }
 pub(super) struct Link(Run, Addr);
@@ -65,7 +65,6 @@ pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
         attach: Some(bpftime_trace_arm),
         detach: Some(bpftime_trace_detach),
         parse: Some(bpftime_trace_event),
-        free: Some(release),
         ..Ops::default()
     };
     // A linked device factory can already own kprobe and kretprobe.

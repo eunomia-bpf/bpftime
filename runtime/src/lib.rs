@@ -130,7 +130,8 @@ pub use sys::platform::{
 pub use sys::shm::lock as lifecycle_lock;
 pub use sys::task::tls as helper_tls;
 pub use sys::task::{
-    bpftime_callback_state, Callbacks, Override, PerfSample, ThreadState, ZERO_STACK,
+    bpftime_callback_state, enter_callback, suppress_callbacks, Callbacks, Override, PerfSample,
+    ThreadState, ZERO_STACK,
 };
 
 use core::ffi::{c_char, c_void, CStr};
