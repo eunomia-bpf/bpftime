@@ -136,10 +136,10 @@ fn pair(pid: u32, tid: u32) -> u64 {
 }
 
 fn decimal(input: &mut Peekable<impl Iterator<Item = u8>>, max: usize) -> Result<usize, i64> {
-    let mut n = 0;
+    let mut n = 0usize;
     while let Some(&b) = input.peek().filter(|b| b.is_ascii_digit()) {
         input.next();
-        n = n * 10 + usize::from(b - b'0');
+        n = n.saturating_mul(10).saturating_add(usize::from(b - b'0'));
         return_if!(n > max, Err(-EINVAL));
     }
     Ok(n)
