@@ -73,9 +73,7 @@ pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
                 r.is_index = true;
                 r.nth = r.nth.max(1);
             } else {
-                for (dst, &src) in r.pattern.iter_mut().take(31).zip(pattern) {
-                    *dst = src as _;
-                }
+                crate::config::copy(&mut r.pattern, pattern.get(..31).unwrap_or(pattern));
             }
             Some(r)
         })
@@ -90,13 +88,9 @@ impl AsyncRule {
         let pattern = bytes.split(|&b| b == 0).next().unwrap_or_default();
         let mut parts = pattern.split(|&b| b == b'*');
         let prefix = parts.next().unwrap_or_default();
-        let Some(suffix) = parts.next_back() else {
-            return name == prefix;
-        };
-        let text = name
-            .strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(suffix));
-        let mut rest = some_or_return!(text, false);
+        let suffix = some_or_return!(parts.next_back(), name == prefix);
+        let text = some_or_return!(name.strip_prefix(prefix), false);
+        let mut rest = some_or_return!(text.strip_suffix(suffix), false);
         for part in parts.filter(|s| !s.is_empty()) {
             let pos = rest.windows(part.len()).position(|s| s == part);
             rest = some_or_return!(pos.and_then(|i| rest.get(i + part.len()..)), false);

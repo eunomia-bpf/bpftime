@@ -388,6 +388,8 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
         (_, true) => (0, p.ncpu as usize * super::array::stride(p.size)),
         _ => (status!(p.cpu_offset(i32::MIN)), p.size as usize),
     };
+    let value_size = this.value_size as usize;
+    return_if!(offset + size > value_size, -EINVAL);
     let key = unsafe { ShmSlice::new(key, this.key_size as usize) };
     let words = key.snapshot::<8>();
     let hash = hash_words(key.0.len(), words.clone());
@@ -414,8 +416,6 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
             0
         });
     }
-    let value_size = this.value_size as usize;
-    return_if!(offset + size > value_size, -EINVAL);
     let value = unsafe { ShmSlice::new(value, size) };
     let fill = |dst: ShmSlice| {
         if size < value_size {

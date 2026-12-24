@@ -8,10 +8,9 @@ pub fn fail(err: &mut i32, code: i64) -> Data {
     ptr::null_mut()
 }
 pub unsafe fn read_key(key: Key) -> u32 {
-    let mut n = u32::MAX;
-    if !key.is_null() {
-        unsafe { atomic_load_bytes(key, (&raw mut n).cast(), 4) }
-    }
+    return_if!(key.is_null(), u32::MAX);
+    let mut n = 0u32;
+    unsafe { atomic_load_bytes(key, (&raw mut n).cast(), 4) };
     n
 }
 /// The caller establishes the live extent once. Preserve the same atomic
@@ -29,11 +28,14 @@ impl<'a> ShmSlice<'a> {
         Self(self.0.get(off..off.saturating_add(len)).unwrap_or_default())
     }
     pub fn blocks<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
-        self.0.chunks(N).map(|s| {
+        let (full, tail) = self.0.as_chunks::<N>();
+        let read = |s: &[AtomicU8]| {
             let mut word = [0; N];
             unsafe { atomic_load_bytes(s.as_ptr().cast(), word.as_mut_ptr(), s.len()) };
             word
-        })
+        };
+        let blocks = full.iter().map(move |w| read(w));
+        blocks.chain(tail.chunks(N).map(read))
     }
     // Snapshot a short key once for all probes. Wide inputs stream in bounded blocks.
     pub fn snapshot<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
