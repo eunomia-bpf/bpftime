@@ -160,7 +160,7 @@ pub fn leave_shm(pid: i32, server: bool) {
         return_if!(!h.idle());
         // Recheck membership and inode under the nonblocking startup guard.
         let name = unsafe { name_bytes(shm_name()) };
-        if let Some(_guard) = sys::shm::try_unlink_lock(name).filter(|_| h.idle()) {
+        if let Some(_guard) = sys::shm::flock(name, 2 | 4).filter(|_| h.idle()) {
             sys::shm::unlink_current(h, name);
         }
     }

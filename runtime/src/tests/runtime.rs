@@ -443,10 +443,3 @@ pub(crate) fn parallel_rounds(n: u32, rounds: u32, work: impl Fn(u32, u32) + Syn
         }
     });
 }
-
-pub(crate) fn with_shm(run: impl FnOnce()) {
-    unsafe { bpftime_initialize_global_shm(0) };
-    assert!(bpftime_global_shm_is_initialized());
-    run();
-    unsafe { bpftime_destroy_global_shm() }
-}
