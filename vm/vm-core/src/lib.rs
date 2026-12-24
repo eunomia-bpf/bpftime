@@ -11,11 +11,12 @@
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
-use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::ptr::{copy_nonoverlapping, null_mut, NonNull};
+use core::sync::atomic::{AtomicBool, Ordering::*};
 
 #[cfg(any(feature = "std", panic = "unwind"))]
 extern crate std;
+
 #[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 #[panic_handler]
 #[allow(unsafe_code)]
@@ -23,6 +24,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
         fn __bpftime_nostd_panic_forbidden() -> !;
     }
+
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
@@ -30,199 +32,97 @@ mod aot;
 pub mod elf;
 mod patch;
 mod ubpf;
+
+use patch::Helpers;
 pub use patch::{insn, Insn};
-use ubpf::*;
+pub use ubpf::*;
+
+type Ptr = *mut c_void;
 
 type Backend = NonNull<c_void>;
-type Ptr = *mut c_void;
+type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
+
 type Diagnostic = Option<NonNull<c_char>>;
+
 // A C caller need not initialize the diagnostic slot before passing it in.
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
+
 type Jit = Option<aot::Entry>;
-type Resolve = Option<extern "C" fn(u32) -> u64>;
+
+type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
 #[derive(Default)]
 struct Lddw {
     fd: Resolve,
     idx: Resolve,
-    val: Option<extern "C" fn(u64) -> u64>,
+    val: Resolve<u64>,
     var: Resolve,
     code: Resolve,
 }
 
-extern "C" {
-    fn free(p: Ptr);
-    fn strdup(s: *const c_char) -> Diagnostic;
+fn check(valid: bool) -> Option<()> {
+    valid.then_some(())
 }
 
 // A slot stays reserved from before initialization until its last use.
 // The C owner publishes the handle and serializes destruction with all users.
-struct Slot<T> {
-    taken: AtomicBool,
-    storage: UnsafeCell<T>,
-}
+struct Slot<T>(AtomicBool, UnsafeCell<T>);
 
 // SAFETY: Only the successful claimant accesses storage. Release after the
 // last access pairs with the next claim, even when a backend fails to start.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for Slot<T> {}
 
-impl<T> Slot<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            taken: AtomicBool::new(false),
-            storage: UnsafeCell::new(value),
-        }
-    }
-
-    fn claim(pool: &'static [Self]) -> Option<Claim<T>> {
-        let slot = pool.iter().find(|s| {
-            !s.taken.load(Ordering::Relaxed)
-                && s.taken
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-        })?;
-        Some(Claim(slot))
-    }
+const fn slot<T>(value: T) -> Slot<T> {
+    Slot(AtomicBool::new(false), UnsafeCell::new(value))
 }
 
-struct Claim<T: 'static>(&'static Slot<T>);
+// Skip busy slots with a relaxed read. Only the successful exchange
+// needs to acquire the previous owner's writes.
+fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, *mut T)> {
+    pool.iter().find_map(|Slot(taken, storage)| {
+        check(!taken.load(Relaxed))?;
+        taken.compare_exchange(false, true, Acquire, Relaxed).ok()?;
 
-impl<T> Drop for Claim<T> {
+        Some((Claim(taken), storage.get()))
+    })
+}
+
+struct Claim(&'static AtomicBool);
+
+impl Drop for Claim {
     fn drop(&mut self) {
-        self.0.taken.store(false, Ordering::Release);
+        self.0.store(false, Release);
     }
 }
 
-const MAX_VMS: usize = 1024;
-static VMS: [Slot<MaybeUninit<Vm>>; MAX_VMS] =
-    [const { Slot::new(MaybeUninit::uninit()) }; MAX_VMS];
+static VMS: [Slot<MaybeUninit<Vm>>; 1024] = [const { slot(MaybeUninit::uninit()) }; 1024];
+
+// uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
+const MAX_INSNS: usize = 65_535;
+
+const EMPTY: Insn = insn(0, 0, 0, 0);
+static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { slot([EMPTY; MAX_INSNS]) }; 4];
 
 // Keep dispatch data together ahead of the cold helper table.
 #[repr(C)]
 pub struct Vm {
     raw: Backend,
-    helpers: patch::Helpers,
+    helpers: Helpers,
     image: Option<(aot::Image, aot::Entry)>,
-    slot: Claim<MaybeUninit<Vm>>,
-}
-
-// Only an explicit char ** request requires a caller-owned, freeable copy.
-#[allow(unsafe_code)]
-fn message(out: ErrorOut, reason: &CStr) {
-    if let Some(out) = out {
-        out.write(unsafe { strdup(reason.as_ptr()) });
-    }
-}
-
-impl Drop for Vm {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        self.image = None;
-        unsafe { ubpf_destroy(self.raw) };
-        // The slot claim drops last, after all backend access.
-    }
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn ebpf_create(name: *const c_char) -> *mut Vm {
-    if name.is_null() || unsafe { CStr::from_ptr(name) } != Vm::NAME {
-        return null_mut();
-    }
-    let Some(slot) = Slot::claim(&VMS) else {
-        return null_mut();
-    };
-    let Some(raw) = (unsafe { ubpf_create() }) else {
-        return null_mut();
-    };
-    // The claim grants exclusive storage and moves into the initialized VM.
-    unsafe {
-        ubpf_set_error_print(raw, silent);
-        ubpf_set_instruction_limit(raw, 1_000_000, None);
-        (*slot.0.storage.get()).write(Vm {
-            slot,
-            raw,
-            helpers: patch::Helpers::new(),
-            image: None,
-        })
-    }
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
-    if !vm.is_null() {
-        // Move ownership out before Drop makes the slot available for reuse.
-        drop(unsafe { vm.read() });
-    }
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, error: ErrorOut) -> i32 {
-    let (rc, reason) = match (unsafe { vm.as_mut() }, instruction_count(len)) {
-        (None, _) => (-1, c"VM instance is null"),
-        _ if code.is_null() => (-1, c"Null bytecode"),
-        (_, Err(err)) => err,
-        (Some(v), Ok(n)) => {
-            let code = unsafe { core::slice::from_raw_parts(code.cast(), n) };
-            return v.load(code, error);
-        }
-    };
-    message(error, reason);
-    rc
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-    let (Some(v), Some(out)) = (unsafe { vm.as_ref() }, NonNull::new(out)) else {
-        return -1;
-    };
-    if let Some((_, entry)) = &v.image {
-        unsafe { out.write(entry(mem, len)) };
-        return 0;
-    }
-    unsafe { ubpf_exec(v.raw, mem, len, out) }
+    slot: Claim,
 }
 
 impl Vm {
     pub const NAME: &'static CStr = c"ubpf";
 
-    /// The backend retains the helper name and function until destruction.
-    #[allow(unsafe_code)]
-    pub unsafe fn register(&mut self, id: u32, name: &CStr, func: Ptr) -> i32 {
-        let Some((slot, target)) = self.helpers.register(id) else {
-            return -1;
-        };
-        let rc = unsafe { ubpf_register(self.raw, slot, NonNull::from(name).cast(), func) };
-        if rc != 0 {
-            return rc;
-        }
-        *target = func as usize;
-        if name == c"bpf_tail_call" {
-            return unsafe { ubpf_set_unwind_function_index(self.raw, slot) };
-        }
-        0
-    }
-
-    #[allow(unsafe_code)]
-    pub fn unload(&mut self) {
-        self.image = None;
-        unsafe { ubpf_unload_code(self.raw) }
-    }
-
-    #[allow(unsafe_code)]
-    pub fn set_data_bounds_check(&mut self, check: BoundsFn) -> i32 {
-        unsafe { ubpf_register_data_bounds_check(self.raw, null_mut(), check) }
-    }
-
+    /// Map-value loads resolve the descriptor or index before adding
+    /// the signed offset from the second word of the instruction.
     pub fn set_lddw_helpers(
         &mut self,
         fd: Resolve,
         idx: Resolve,
-        val: Option<extern "C" fn(u64) -> u64>,
+        val: Resolve<u64>,
         var: Resolve,
         code: Resolve,
     ) {
@@ -237,26 +137,19 @@ impl Vm {
 
     // Slots are never reused. Replacing a helper invalidates its old slot.
     pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
-        let Some((image, _)) = &self.image else {
-            return false;
-        };
-        let mut used = image.1;
-        for (id, addr) in self.helpers.ids.iter().zip(&self.helpers.targets) {
-            if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
-                return false;
+        self.image.as_ref().is_some_and(|(image, _)| {
+            let mut used = image.1;
+            for (id, addr) in &self.helpers.slots {
+                if used & 1 != 0 && !id.is_some_and(|n| check(n, *addr as Ptr)) {
+                    return false;
+                }
+                used >>= 1;
             }
-            used >>= 1;
-        }
-        used == 0 // The map-value callback cannot run in a signal handler.
+
+            // The map-value callback cannot run in a signal handler.
+            used == 0
+        })
     }
-}
-
-type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
-
-#[no_mangle]
-#[allow(unsafe_code)]
-pub extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) -> bool {
-    vm.is_some_and(|v| unsafe { ubpf_toggle_bounds_check(v.raw, enable) })
 }
 
 #[cfg(all(
