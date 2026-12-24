@@ -4,7 +4,6 @@ use crate::{Addr, Str};
 use bpftime_runtime::*;
 use core::ffi::{c_void, CStr};
 use core::mem::transmute;
-use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 
 #[cfg(target_arch = "x86_64")]
@@ -39,7 +38,7 @@ core::arch::global_asm!(
 #[cfg(target_arch = "x86_64")]
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(call_orig_syscall as Addr);
 #[cfg(not(target_arch = "x86_64"))]
-static HOOK: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static HOOK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 // Retain the existing LP64 exports for consumers of the original header.
 #[export_name = "_ZN7bpftime13get_call_hookEv"]

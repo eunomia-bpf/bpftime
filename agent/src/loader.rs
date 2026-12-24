@@ -4,6 +4,8 @@ use super::*;
 use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks};
 
 unsafe extern "C" {
+    pub(super) safe fn pthread_self() -> usize;
+    safe fn sched_yield() -> i32;
     pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
@@ -86,9 +88,18 @@ pub(super) extern "C" fn fini() {
     // Raw clone children do not run pthread_atfork callbacks.
     #[cfg(target_os = "linux")]
     stop_agent_ipc();
-    return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
+    let previous = STATE.swap(EXITING, SeqCst);
+    return_if!(previous == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
     let pid = getpid();
+    if previous == UPDATING && !child(pid) {
+        let now = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
+        let start = now();
+        let other = || matches!(UPDATER.load(SeqCst), tid if tid != 0 && tid != pthread_self());
+        while other() && start != 0 && now().wrapping_sub(start) < 1_000_000_000 {
+            sched_yield();
+        }
+    }
     let active = ACTIVE.swap(0, AcqRel);
 
     // A fork child owns at most its own slot, never the parent's trace.
@@ -174,19 +185,25 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
 }
 
 unsafe fn arm(ctx: Ptr) -> i32 {
+    return_if!(STATE.load(Acquire) == EXITING, INVALID);
     let old = unsafe { suppress_callbacks(true) };
     let failed = ctx_run(ctx, 0, -1);
     unsafe { suppress_callbacks(old) };
     let pid = getpid();
-    if failed < 0 || !bpftime_agent_pid(pid, true) {
+    if failed < 0 || STATE.load(Acquire) == EXITING || !bpftime_agent_pid(pid, true) {
         bpftime_attach_ctx_destroy_all(ctx);
         return if failed < 0 { failed } else { -11 };
     }
 
     ACTIVE.store(pid, Release);
-    // ctx_run already logs the count, descriptor and error for failed handlers.
+    // The profiler also needs a completion marker after partial attachment.
     if failed == 0 {
         unsafe { log_emit(2, b"Attach successfully") };
+    } else {
+        let suffix = " handler(s) not instantiated";
+        let mut buf = [0; 64];
+        let msg = message(&mut buf, "Attach finished with ", failed, suffix);
+        unsafe { log_emit(3, msg) };
     }
 
     // A shared PID slot can survive execve. Publish ownership after trace start.
@@ -204,12 +221,11 @@ unsafe fn arm(ctx: Ptr) -> i32 {
 pub(super) unsafe extern "C" fn bpftime_agent_control(data: Args) {
     bpftime_agent_injected.store(true, Release);
     let args = unsafe { bytes(data) };
-    let rc = update_session(Some(args));
-    return_if!(!matches!(rc, 0 | BUSY));
+    let _rc = update_session(Some(args));
     #[cfg(target_os = "linux")]
-    {
+    if matches!(_rc, 0 | BUSY) {
         start_agent_ipc();
-        return_if!(rc == 0);
+        return_if!(_rc == 0);
         forward_refresh(args);
     }
 }
@@ -329,8 +345,8 @@ fn exit_during_update() {
         return;
     }
 
-    // Pause the initial publisher before arming. Exit must also reclaim a
-    // real PID slot registered after it observed the incomplete startup.
+    // An unsupported event leaves one failed handler in a real shared session.
+    // Exit must reject a later arm and reclaim a racing PID publication.
     let pid = getpid();
     std::env::set_var(
         "BPFTIME_GLOBAL_SHM_NAME",
@@ -346,8 +362,21 @@ fn exit_during_update() {
     };
     assert_eq!(
         run(STARTING, || {
-            std::thread::spawn(|| fini()).join().unwrap();
+            assert!(unsafe { bpftime_add_custom_perf_event(9999, c"missing".as_ptr()) } >= 0);
             let rc = refresh(b"");
+            assert!(registered());
+            let mut logs = [LogRecord::EMPTY; 8];
+            let n = drain_logs(&mut logs);
+            assert!(logs[..n].iter().any(|log| log.level == 3
+                && &log.data[..log.len as usize]
+                    == b"Attach finished with 1 handler(s) not instantiated"));
+
+            std::thread::spawn(|| fini()).join().unwrap();
+            assert!(!registered());
+            let ctx = CTX.load(Acquire);
+            assert_eq!(unsafe { arm(ctx) }, INVALID);
+            assert!(!registered());
+            assert!(bpftime_agent_pid(pid, true));
             assert!(registered());
             #[cfg(target_os = "linux")]
             assert!(!start_agent_ipc());
@@ -358,6 +387,7 @@ fn exit_during_update() {
     assert_eq!(STATE.load(Acquire), EXITING);
     assert_eq!(ACTIVE.load(Acquire), 0);
     assert!(!registered());
+    assert_eq!(bpftime_attach_ctx_destroy(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { bpftime_destroy_global_shm() };
     unsafe { bpftime_remove_global_shm() };
 
@@ -368,7 +398,12 @@ fn exit_during_update() {
     let worker = std::thread::spawn(move || {
         run(UPDATING, || {
             ready.send(()).unwrap();
-            waiting.recv().unwrap();
+            while STATE.load(Acquire) != EXITING {
+                std::thread::yield_now();
+            }
+            // Keep the update active long enough to expose an early return.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            finish.send(()).unwrap();
             0
         })
     });
@@ -376,7 +411,7 @@ fn exit_during_update() {
     assert_eq!(run(UPDATING, || unreachable!()), BUSY);
     fini();
     assert_eq!(STATE.load(Acquire), EXITING);
-    finish.send(()).unwrap();
+    waiting.try_recv().expect("exit returned during update");
     assert_eq!(worker.join().unwrap(), 0);
     assert_eq!(STATE.load(Acquire), EXITING);
 

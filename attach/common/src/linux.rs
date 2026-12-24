@@ -103,13 +103,13 @@ pub type Start = unsafe extern "C" fn(Main, i32, Argv, Addr, Addr, Addr, Addr) -
 macro_rules! preload_main {
     ($lookup:path $(, before = $prepare:expr)? $(, main = $original:ident, $skip:expr, $init:expr)?) => {
         $(
-            use $crate::linux::Argv;
-            static $original: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+            static $original: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
+                core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
             #[no_mangle]
-            unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: Argv, envp: Argv) -> i32 {
+            unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: $crate::linux::Argv, envp: $crate::linux::Argv) -> i32 {
                 $init;
-                let main: $crate::linux::Main = unsafe { transmute($original.load(Acquire)) };
+                let main: $crate::linux::Main = unsafe { core::mem::transmute($original.load(core::sync::atomic::Ordering::Acquire)) };
                 unsafe { main(argc, argv, envp) }
             }
         )?
@@ -129,9 +129,9 @@ macro_rules! preload_main {
             let start = $crate::some_or_return!(start, -1);
             $($prepare;)?
             $(
-                $original.store(main as $crate::Addr, Release);
+                $original.store(main as $crate::Addr, core::sync::atomic::Ordering::Release);
                 let arg = (argc > 0 && !argv.is_null() && !unsafe { (*argv).is_null() })
-                    .then(|| unsafe { CStr::from_ptr(*argv) });
+                    .then(|| unsafe { core::ffi::CStr::from_ptr(*argv) });
                 let main = if $skip(arg) { main } else { bpftime_hooked_main };
             )?
             unsafe { start(main, argc, argv, init, fini, rtld_fini, stack) }
