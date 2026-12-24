@@ -80,39 +80,34 @@ fn layout(a: Attr) -> (usize, usize, i32) {
 fn map(slot: u32, a: Attr) -> Map {
     let id = a.kernel_bpf_map_id as i32;
     let (width, copies, cpus) = layout(a);
-    let mut m = Map {
+    let complete = a.ty == ARRAY && a.value_size != 0 && a.max_ents != 0;
+    let fetch = || query(open(id).ok()?.as_raw());
+    let info = (id > 0 && !complete).then(fetch).flatten();
+    Map {
         ty: a.ty,
         width,
-        value_size: a.value_size,
-        max_entries: a.max_ents,
+        value_size: info.map_or(a.value_size, |i| i[3]),
+        max_entries: info.filter(|_| a.ty == ARRAY).map_or(a.max_ents, |i| i[4]),
         id,
         cpus,
         slot,
         copies: copies as u32,
         cursor: AtomicUsize::new(0),
-    };
-    if id > 0 && (m.ty != ARRAY || m.value_size == 0 || m.max_entries == 0) {
-        if let Some([_, _, _, size, count, _]) = open(id).ok().and_then(|fd| query(fd.as_raw())) {
-            m.value_size = size;
-            if m.ty == ARRAY {
-                m.max_entries = count;
-            }
-        }
     }
-    m
 }
+
 const BUSY: u64 = u64::MAX;
 const RETIRED: u32 = 1 << 31;
 struct Array {
     region: Option<MappedRegion>,
-    value_size: u32,
-    max_entries: u32,
+    size: Option<u32>,
+    count: u32,
     readonly: bool,
 }
 const EMPTY: Array = Array {
     region: None,
-    value_size: 0,
-    max_entries: 0,
+    size: None,
+    count: 0,
     readonly: false,
 };
 struct Local {
@@ -191,24 +186,17 @@ impl Map {
         let pin = Pin(local);
         let fd = local.get_or_open(self.id, || {
             let fd = open(self.id)?;
-            if self.ty == ARRAY {
-                let raw = fd.as_raw();
-                let array = query(raw).map(|[_, _, _, value_size, max_entries, flags]| {
-                    let readonly = flags & 128 != 0; // BPF_F_RDONLY_PROG
-                    let len = stride(value_size) * max_entries as usize; // u32 operands fit LP64
-                    let prot = if readonly { 1 } else { 3 };
-                    let region = unsafe { MappedRegion::map(0, len, prot, 1, raw) };
-                    Array {
-                        region: region.filter(|m| !m.as_ptr().is_null()),
-                        value_size,
-                        max_entries,
-                        readonly,
-                    }
-                });
-                let array = array.unwrap_or(Array {
-                    value_size: self.value_size,
-                    ..EMPTY
-                });
+            return_if!(self.ty != ARRAY, Ok(fd));
+            let raw = fd.as_raw();
+            if let Some([_, _, _, size, count, flags]) = query(raw) {
+                let mut array = EMPTY;
+                array.size = Some(size);
+                array.count = count;
+                array.readonly = flags & 128 != 0; // BPF_F_RDONLY_PROG
+                let len = stride(size) * count as usize; // u32 operands fit LP64
+                let prot = if array.readonly { 1 } else { 3 };
+                array.region = unsafe { MappedRegion::map(0, len, prot, 1, raw) }
+                    .filter(|m| !m.as_ptr().is_null());
                 unsafe { *local.array.get() = array };
             }
             Ok(fd)
@@ -226,74 +214,61 @@ unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32>
     return_if!(matches!(ty, PERF | ARRAY) && k.is_null(), Err(-EINVAL));
     let index = || unsafe { k.cast::<u32>().read_unaligned() };
     if ty == PERF {
-        let (i, count) = (index(), unsafe { (*p.cast::<Perf>()).cpu_count });
+        let i = index();
+        let count = unsafe { (*p.cast::<Perf>()).cpu_count };
         return_if!(i > i32::MAX as u32 || i >= count, Err(-EINVAL));
         return Ok(p.cast());
     }
     return_if!(matches!(op, Update(v, _) if v.is_null()), Err(-EINVAL));
     let m = unsafe { &*p.cast::<Map>() };
     let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
-    let (pin, fd);
-    let (base, size, count, step, ro) = if m.ty == ARRAY && m.id <= 0 {
-        (
-            values,
-            m.value_size,
-            m.max_entries,
-            m.value_size as usize,
-            false,
-        )
-    } else {
-        (pin, fd) = m.local()?;
-        let Pin(local) = pin;
-        let array = unsafe { &*local.array.get() };
-        let Some(region) = &array.region else {
-            let mut dst = null_mut();
-            let rc = match op {
-                Update(v, f) => unsafe { bpf_map_update_elem(fd, k, v, f) },
-                Delete => unsafe { bpf_map_delete_elem(fd, k) },
-                Lookup => {
-                    let size = if m.ty == ARRAY {
-                        array.value_size
-                    } else {
-                        m.value_size
-                    };
-                    let copies = m.copies as usize;
-                    let need = stride(size).saturating_mul(m.cpus as usize);
-                    let total = m.width.saturating_mul(copies);
-                    let fits =
-                        (1..=m.width).contains(&need) && (1..=isize::MAX as usize).contains(&total);
-                    return_if!(!fits, Err(-EINVAL));
-                    let cur = m.cursor.fetch_add(1, Relaxed);
-                    dst = values.wrapping_add(cur % copies * m.width);
-                    let rc = unsafe { bpf_map_lookup_elem(fd, k, dst) };
-                    if rc != 0 {
-                        let next = cur.wrapping_add(1);
-                        let _ = m.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
-                    }
-                    rc
-                }
-            };
-            return (rc == 0).then_some(dst).ok_or(rc);
-        };
-        (
-            region.as_ptr(),
-            array.value_size,
-            array.max_entries,
-            stride(array.value_size),
-            array.readonly,
-        )
+    let dense = |base: *mut u8, size: u32, count, step, readonly: bool| {
+        let i = index();
+        return_if!(i >= count, Err(-ENOENT));
+        let dst = base.wrapping_add(i as usize * step);
+        match op {
+            Lookup => return Ok(dst),
+            _ if readonly => return Err(-EPERM),
+            Update(v, _) => unsafe { dst.copy_from(v, size as usize) },
+            Delete => unsafe { dst.write_bytes(0, size as usize) },
+        }
+        Ok(null_mut())
     };
-    let i = index();
-    return_if!(i >= count, Err(-ENOENT));
-    let dst = base.wrapping_add((i as usize) * step);
-    match op {
-        Lookup => return Ok(dst),
-        _ if ro => return Err(-EPERM),
-        Update(v, _) => unsafe { dst.copy_from(v, size as usize) },
-        Delete => unsafe { dst.write_bytes(0, size as usize) },
+    if ty == ARRAY && m.id <= 0 {
+        let size = m.value_size;
+        return dense(values, size, m.max_entries, size as usize, false);
     }
-    Ok(null_mut())
+
+    let (pin, fd) = m.local()?;
+    let a = unsafe { &*pin.0.array.get() };
+    let size = a.size.unwrap_or(m.value_size);
+    if let Some(region) = &a.region {
+        return dense(region.as_ptr(), size, a.count, stride(size), a.readonly);
+    }
+    let mut dst = null_mut();
+    let rc = match op {
+        Update(v, f) => unsafe { bpf_map_update_elem(fd, k, v, f) },
+        Delete => unsafe { bpf_map_delete_elem(fd, k) },
+        Lookup => {
+            let copies = m.copies as usize;
+            let need = stride(size).saturating_mul(m.cpus as usize);
+            let total = m.width.saturating_mul(copies);
+            return_if!(!(1..=m.width).contains(&need), Err(-EINVAL));
+            return_if!(!(1..=isize::MAX as usize).contains(&total), Err(-EINVAL));
+            let cur = m.cursor.fetch_add(1, Relaxed);
+            dst = values.wrapping_add(cur % copies * m.width);
+            let rc = unsafe { bpf_map_lookup_elem(fd, k, dst) };
+            if rc != 0 {
+                // Roll back only if no other reader moved on.
+                let next = cur.wrapping_add(1);
+                let _ = m.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
+            }
+            rc
+        }
+    };
+    (rc == 0).then_some(dst).ok_or(rc)
 }
+
 fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
     match key {
         Some(i) if i >= count && ty == PERF => Err(-EINVAL),
@@ -309,12 +284,9 @@ pub(super) static HOOKS: KernelHooks = unsafe {
             let (width, copies, _) = layout(a);
             size_of::<Map>().saturating_add(width.saturating_mul(copies.max(1)))
         },
-        init: |slot, a, p| {
-            let (slot, id) = (slot as u32, a.kernel_bpf_map_id as i32);
-            match a.ty {
-                PERF => p.cast::<Perf>().write(perf::new(slot, id)),
-                _ => p.cast::<Map>().write(map(slot, a)),
-            }
+        init: |slot, a, p| match a.ty {
+            PERF => p.cast::<Perf>().write(perf::new(slot as u32, a)),
+            _ => p.cast::<Map>().write(map(slot as u32, a)),
         },
         drop: |ty, p| {
             if ty == PERF {
@@ -345,7 +317,7 @@ pub(super) static HOOKS: KernelHooks = unsafe {
             let sz = size_of::<RunOpts>();
             let mut opts = RunOpts(sz, [0; 3], ctx, null_mut(), len as u32, 0, 0, [0; 5]);
             let rc = bpf_prog_test_run_opts(fd, &mut opts);
-            return_if!(rc < 0, -i64::from(errno()));
+            return_if!(rc < 0, rc.into());
             *out = opts.6.into();
             0
         },
