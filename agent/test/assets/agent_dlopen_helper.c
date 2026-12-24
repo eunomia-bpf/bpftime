@@ -32,12 +32,17 @@ int main(int argc, char **argv)
 	fclose(maps);
 	if (getpgid(0) < 0)
 		return 68;
-	puts("ready");
-	fflush(stdout);
 
 	target_fn_t fn = NULL;
-	char step = 0;
-	while (read(STDIN_FILENO, &step, 1) == 1 && step != 'q') {
+	const char *reply = "ready";
+	for (;;) {
+		puts(reply);
+		fflush(stdout);
+		char step;
+		if (read(STDIN_FILENO, &step, 1) != 1 || step == 'q')
+			return 0;
+
+		reply = "done";
 		if (step == 'f') {
 			pid_t child = fork();
 			if (child < 0)
@@ -47,32 +52,29 @@ int main(int argc, char **argv)
 			alarm(10);
 			if (getpgid(0) < 0)
 				return 68;
-			puts("done");
-			fflush(stdout);
 			continue;
 		}
 		if (step == 'u') {
 			const char *used = getenv("BPFTIME_USED");
-			puts(used ? used : "unset");
-			fflush(stdout);
+			reply = used ? used : "unset";
 			continue;
 		}
-		if (step == 'n') {
-			/* By bare name: found through this program's RUNPATH. */
-			errno = EDOM;
-			void *handle = dlopen(strrchr(lib_path, '/') + 1,
-					      RTLD_NOW | RTLD_LOCAL);
-			if (!handle || errno != EDOM)
+		if (step == 'n' || step == 'l') {
+			const char *path = lib_path;
+			if (step == 'n') {
+				/* By bare name: found through this program's RUNPATH. */
+				const char *slash = strrchr(lib_path, '/');
+				path = slash ? slash + 1 : lib_path;
+				errno = EDOM;
+			}
+			void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			if (!handle)
+				return step == 'n' ? 74 : 69;
+			if (step == 'n' && errno != EDOM)
 				return 74;
-			fn = (target_fn_t)dlsym(handle,
-						"bpftime_dlopen_target_func");
+			fn = (target_fn_t)dlsym(handle, "bpftime_dlopen_target_func");
 		}
 		if (step == 'l') {
-			void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-			if (!handle)
-				return 69;
-			fn = (target_fn_t)dlsym(handle,
-						"bpftime_dlopen_target_func");
 			pid_t child = fork();
 			if (child < 0)
 				return 70;
@@ -88,8 +90,5 @@ int main(int argc, char **argv)
 		}
 		if (!fn || fn(10) != 11 || getpgid(0) < 0)
 			return 73;
-		puts("done");
-		fflush(stdout);
 	}
-	return 0;
 }
