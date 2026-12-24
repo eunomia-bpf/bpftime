@@ -11,10 +11,6 @@ pub fn map(len: usize, fd: isize) -> isize {
 pub(super) unsafe fn unmap<T>(p: *mut T, len: usize) {
     unsafe { linux!(11, 215, p, len, 0, 0, 0, 0) };
 }
-pub(super) fn close(fd: isize) {
-    unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
-}
-
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
 pub(super) struct Table<T: 'static> {
@@ -49,7 +45,7 @@ impl<T> Table<T> {
         self.truncate(0);
     }
     pub fn push(&mut self, value: T) -> Option<&mut T> {
-        if self.len == self.storage.as_deref().unwrap_or_default().len() {
+        if self.len == self.storage.as_deref().map_or(0, <[_]>::len) {
             let cap = self.len.checked_mul(2)?.max(64);
             let bytes = core::alloc::Layout::array::<T>(cap).ok()?.size();
             let addr = map(bytes, -1);
@@ -77,9 +73,7 @@ impl<T> Table<T> {
         let mut n = 0;
         for i in 0..self.len {
             if keep(&self[i]) {
-                if i != n {
-                    self.swap(i, n);
-                }
+                self.swap(i, n);
                 n += 1;
             }
         }
@@ -117,27 +111,12 @@ fn path(pid: i32, tid: i32, file: &CStr) -> [u8; 64] {
     }
     buf
 }
-pub struct File(isize);
-impl Drop for File {
-    fn drop(&mut self) {
-        close(self.0)
-    }
-}
-impl File {
-    pub fn open(pid: i32, tid: i32, file: &CStr) -> Option<Self> {
-        return_if!(pid == 0, Self::open_path(c"/proc"));
-        Self::open_path(CStr::from_bytes_until_nul(&path(pid, tid, file)).ok()?)
-    }
-    pub fn open_path(path: &CStr) -> Option<Self> {
-        let fd = unsafe { linux!(257, 56, -100isize, path.as_ptr(), 0x80000, 0, 0, 0) };
-        (fd >= 0).then(|| Self(fd))
-    }
-    pub fn read(&self, buf: &mut [u8]) -> usize {
-        linux::read(self.0 as i32, buf)
-    }
+pub fn proc_file(pid: i32, tid: i32, file: &CStr) -> Option<linux::OwnedFd> {
+    return_if!(pid == 0, linux::OwnedFd::open(c"/proc", 0));
+    linux::OwnedFd::open(CStr::from_bytes_until_nul(&path(pid, tid, file)).ok()?, 0)
 }
 pub fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {
-    let n = File::open(pid, tid, file).map_or(0, |f| f.read(buf));
+    let n = proc_file(pid, tid, file).map_or(0, |f| f.read(buf));
     buf.get(..n).unwrap_or_default()
 }
 pub(super) fn comm(pid: i32, tid: i32) -> [c_char; 16] {
@@ -149,13 +128,13 @@ pub(super) fn comm(pid: i32, tid: i32) -> [c_char; 16] {
     buf.map(|b| b as c_char)
 }
 pub fn ids(pid: i32, mut visit: impl FnMut(i32)) {
-    let Some(dir) = File::open(pid, 0, c"task") else {
+    let Some(dir) = proc_file(pid, 0, c"task") else {
         return;
     };
     let mut buf = [0u8; 4096];
     loop {
         let len = buf.len();
-        let n = unsafe { linux!(217, 61, dir.0, buf.as_mut_ptr(), len, 0, 0, 0) };
+        let n = unsafe { linux!(217, 61, dir.as_raw(), buf.as_mut_ptr(), len, 0, 0, 0) };
         let Some(mut data) = buf.get(..n as usize).filter(|_| n > 0) else {
             break;
         };

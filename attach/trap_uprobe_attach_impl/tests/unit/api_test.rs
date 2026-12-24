@@ -21,9 +21,9 @@ fn active() -> Ptr {
 type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {
     addr: Ptr,
-    id: i32,
+    id: Cell<i32>,
     direct: bool,
-    hook: Rc<Hook>,
+    hook: RefCell<Option<Rc<Hook>>>,
 }
 
 // These API cases invoke probes on their registering thread. Keep the active
@@ -35,7 +35,9 @@ unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
         -os::EINVAL
     );
     let probe = unsafe { &*data.cast::<Probe>() };
-    let hook = probe.hook.clone();
+    let Some(hook) = probe.hook.borrow().clone() else {
+        return -os::ENOENT;
+    };
     unsafe { (*state).signal = data };
     let regs = unsafe { &*regs.cast::<arch::Regs>() };
     let arg = |i| arch::arg(regs, i).unwrap();
@@ -45,6 +47,9 @@ unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
         unsafe { out.as_mut() }
     };
     let rc = hook(arg(0), arg(1), arch::retval(regs), n, out);
+    if rc < 0 {
+        FAILURES.fetch_add(1, Relaxed);
+    }
     unsafe { (*state).signal = null_mut() };
     rc
 }
@@ -56,32 +61,34 @@ struct Manager {
 }
 impl Drop for Manager {
     fn drop(&mut self) {
-        let active = active();
-        while let Some(p) = self.probes.get_mut().pop() {
-            if self.detach(p.addr, 0) != 0 {
-                retire(self.owner(), p.addr as usize, active);
+        for p in self.probes.get_mut().drain(..) {
+            if active().is_null() {
+                let _ = probes::remove(p.id.get());
+            } else {
+                // Native data stays live until the caller retries after dispatch.
+                assert_eq!(probes::remove(p.id.get()), -os::EBUSY);
+                p.hook.borrow_mut().take();
             }
         }
     }
 }
 impl Manager {
-    fn owner(&self) -> usize {
-        from_ref(self) as usize
-    }
     fn detach(&self, addr: Ptr, id: i32) -> i32 {
         return_if!(!active().is_null(), -os::EOPNOTSUPP);
-        let (rc, removed) = try_detach(self.owner(), addr as usize, id);
-        if removed {
-            self.probes
-                .borrow_mut()
-                .retain(|p| p.addr != addr || id != 0 && p.id != id);
-        }
+        let mut rc = -os::ENOENT;
+        self.probes.borrow_mut().retain(|p| {
+            if p.addr != addr || id != 0 && p.id.get() != id {
+                return true;
+            }
+            rc = probes::remove(p.id.get());
+            rc != 0
+        });
         rc
     }
     fn remove_id(&self, id: i32) -> i32 {
         let addr = {
             let probes = self.probes.borrow();
-            probes.iter().find(|p| p.id == id).map(|p| p.addr)
+            probes.iter().find(|p| p.id.get() == id).map(|p| p.addr)
         };
         addr.map_or(-os::ENOENT, |p| self.detach(p, id))
     }
@@ -102,21 +109,17 @@ impl Manager {
                 Ok((pc, _)) => pc as Ptr,
             };
         }
-        let id = self.next.get() + 1;
-        self.next.set(id);
         let p = Rc::new(Probe {
             addr,
-            id,
+            id: Cell::new(0),
             direct: spec.is_none(),
-            hook: Rc::new(hook),
+            hook: RefCell::new(Some(Rc::new(hook))),
         });
-        let call: Call = (
-            run,
-            Rc::as_ptr(&p).cast_mut().cast(),
-            size_of::<arch::Regs>(),
-        );
-        let rc = unsafe { attach(self.owner(), id, addr as usize, kind, call) };
+        let data = Rc::as_ptr(&p).cast_mut().cast();
+        let rc = unsafe { bpftime_trap_arm(null_mut(), run, data, addr, kind) };
         if rc >= 0 {
+            p.id.set(rc);
+            self.next.set(rc);
             self.probes.borrow_mut().push(p);
         }
         rc
@@ -365,7 +368,7 @@ fn manager_lifetime() {
     let m = Rc::<Manager>::default();
     for kind in [ENTRY, RETURN, OVERRIDE] {
         assert_eq!(
-            unsafe { bpftime_trap_arm(m.owner() as Ptr, run, null_mut(), p, kind) },
+            unsafe { bpftime_trap_arm(null_mut(), run, null_mut(), p, kind) },
             -22
         );
     }
@@ -381,7 +384,7 @@ fn manager_lifetime() {
     assert_eq!(result.get(), -95);
     m.remove(id);
     let id = m.probe(p, ENTRY, |_, _, _| {});
-    assert_eq!(try_detach(m.owner(), p as usize, id), (0, true));
+    assert_eq!(probes::remove(id), 0);
     assert_eq!(m.detach(p, 0), -2);
     drop(m);
     assert_eq!(sum(41, 1), 42);
@@ -408,7 +411,6 @@ fn callback_errors_and_self_teardown() {
     m.remove(id);
 
     // Self-destruction retires this site without disarming it.
-    let owner_id = m.owner();
     let owner = Cell::new(Some(m.clone()));
     let values = Rc::new([42u64; 64]);
     let weak = Rc::downgrade(&values);
@@ -420,6 +422,7 @@ fn callback_errors_and_self_teardown() {
         }
         OBSERVED.store(values[0], Relaxed);
     });
+    let data = m.probes.borrow()[0].clone();
     drop(m);
     assert_eq!(target(41), 42);
     assert_eq!(OBSERVED.load(Relaxed), 42);
@@ -427,7 +430,7 @@ fn callback_errors_and_self_teardown() {
     assert_eq!(target(42), 43);
     assert_eq!(HITS.load(Relaxed), 1);
     // Unlink the retired entry before other tests reuse this probe site.
-    assert_eq!(try_detach(owner_id, addr as usize, 0), (0, true));
+    assert_eq!(probes::remove(data.id.get()), 0);
 }
 
 #[test]

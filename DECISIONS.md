@@ -15,6 +15,12 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-23: share one attachment context and merge identical points (#1893)**
+  > 对，你来做，至少减少 500 行。attach 单 ctx，runtime 允许多个 prog attach 到同一个东西上面，自动合并相同的 attach point
+  > 还是要支持比如说多个uprobe 挂在一个行数上面，不过是不是应该是runtjme 支持？
+
+  One process-wide context supersedes the #1615 mutual destruction protocol. The runtime groups links by backend and parsed target. Removal returns `-EBUSY` during callbacks. Fork preparation still makes a bounded acquisition (128 attempts on `WRITER`). Only the acquiring thread releases it in the parent. The child resets the writer and retains the caller’s leases on success. On timeout it disables dispatch and drops the shared session without traversing incomplete lists.
+
 - **2026-12-23: replace weak GPU symbols with backend registration (#1796)**
 
   > runtime/src/attach/owner.rs ... 最大设计违背（#1796 Wave 2）：最核心的通用 runtime/ 里硬编码了 16 个 GPU/CUDA 弱符号钩子 ... 干嘛还没解决? 现在就并行开!!!

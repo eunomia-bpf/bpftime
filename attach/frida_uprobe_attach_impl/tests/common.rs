@@ -44,7 +44,7 @@ unsafe fn session(run: impl FnOnce(Ptr)) {
     let ctx = bpftime_attach_ctx_create();
     assert!(!ctx.is_null());
     run(ctx);
-    unsafe { bpftime_ctx_destroy(ctx) };
+    bpftime_ctx_destroy(ctx);
     unsafe { bpftime_destroy_global_shm() };
     assert!(unsafe { bpftime_rs_shm_remove(name.as_ptr()) });
 }

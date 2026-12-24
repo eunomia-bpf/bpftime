@@ -55,29 +55,56 @@ fn resolve_tracepoints_and_probes() {
     }
 }
 
-fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Trace {
-    unsafe fn run<R, F>(data: *mut Link, i: usize, ctx: Addr, len: usize)
-    where
-        F: Fn(usize, &[u8]) -> R,
-    {
-        let f = unsafe { &*data.cast::<F>() };
-        f(i, unsafe { core::slice::from_raw_parts(ctx.cast(), len) });
-    }
-    Trace {
-        callbacks: core::ptr::from_ref(callback).cast_mut().cast(),
-        run: run::<R, F>,
-        slots: unsafe { core::mem::zeroed() },
+struct Fixture<'a, F> {
+    trace: Trace,
+    next: Cell<usize>,
+    links: std::boxed::Box<[(usize, &'a F)]>,
+}
+impl<F> core::ops::Deref for Fixture<'_, F> {
+    type Target = Trace;
+    fn deref(&self) -> &Trace {
+        &self.trace
     }
 }
-
-fn attach(t: &Trace, kind: i32, p: Probe) -> i32 {
-    let id = t.slots.attach(kind, p, |_| {});
+impl<F> Drop for Fixture<'_, F> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.points.clear(None, |_| {});
+            assert_eq!(self.points.reclaim(|_| 0), 0);
+        }
+    }
+}
+fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
+    Fixture {
+        trace: unsafe { core::mem::zeroed() },
+        next: Cell::new(0),
+        links: (0..=CAPACITY).map(|i| (i, callback)).collect(),
+    }
+}
+fn attach<R, F: Fn(usize, &[u8]) -> R>(t: &Fixture<'_, F>, kind: i32, p: Probe) -> i32 {
+    unsafe extern "C" fn run<R, F: Fn(usize, &[u8]) -> R>(
+        data: Addr,
+        ctx: Addr,
+        len: usize,
+        _: *mut u64,
+    ) -> i32 {
+        let (index, callback) = unsafe { *data.cast::<(usize, &F)>() };
+        callback(index, unsafe {
+            core::slice::from_raw_parts(ctx.cast(), len)
+        });
+        0
+    }
+    let index = t.next.get();
+    t.next.set(index + 1);
+    let data = core::ptr::from_ref(&t.links[index]).cast_mut().cast();
+    let id = unsafe { t.attach(kind, p, (run::<R, F>, data)) };
     assert!(id > 0);
     id
 }
 
+// Each fixture owns a separate table, as the context writer does in production.
 fn detach(t: &Trace, id: i32) {
-    assert_eq!(t.detach(id), 0);
+    assert_eq!(t.remove(id), 0);
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
@@ -252,19 +279,31 @@ fn detach_reports_busy_while_callback_is_pinned() {
     };
     let t = trace(&record);
     let id = attach(&t, 2, DEFAULT);
-    let slots = &t.slots;
+    let slots = &t.trace;
     thread::scope(|scope| {
         scope.spawn(move || {
             start.recv().unwrap();
-            assert_eq!(slots.detach(id), -linux::EBUSY);
+            assert_eq!(slots.remove(id), -linux::EBUSY);
             checked.send(()).unwrap();
         });
         t.dispatch(&call(11), || 0);
     });
-    assert_eq!(t.detach(id), 0);
-    assert_eq!(t.detach(id), -linux::ENOENT);
+    let ids: Vec<_> = (1..CAPACITY).map(|_| attach(&t, 2, DEFAULT)).collect();
+    assert_eq!(t.remove(id), 0);
+    assert_eq!(t.remove(id), -linux::ENOENT);
     let next = attach(&t, 2, DEFAULT);
     assert_eq!((next - id) as usize, CAPACITY);
+    assert_eq!(t.remove(id), -linux::ENOENT);
+    extern "C" fn extra(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
+        0
+    }
+    assert_eq!(
+        unsafe { t.attach(2, DEFAULT, (extra, null_mut())) },
+        -linux::ENOSPC
+    );
+    for id in ids {
+        detach(&t, id);
+    }
     detach(&t, next);
 }
 
@@ -296,8 +335,8 @@ fn reentry_detach_and_trampoline_teardown() {
     assert!(CURRENT.load(Acquire).is_null());
     let mut t = trace(&record);
     id.set(attach(&t, 2, DEFAULT));
-    CURRENT.store(&raw mut t, Release);
-    assert_eq!(CURRENT.load(Acquire), &raw mut t);
+    CURRENT.store(&raw mut t.trace, Release);
+    assert_eq!(CURRENT.load(Acquire), &raw mut t.trace);
     assert_eq!(dispatch(), 2);
     assert_eq!(CALLS.load(Relaxed), 2);
     assert_eq!(*nested.borrow(), [1]);

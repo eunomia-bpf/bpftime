@@ -35,6 +35,7 @@ pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
 // C layout in attach_callback.h. Pointers are owned by the active callback.
 #[repr(C)]
+#[derive(Default)]
 pub struct Override {
     pub set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
     pub data: *mut core::ffi::c_void,
@@ -114,6 +115,7 @@ struct Local {
     execution: platform::Tls,
     callbacks: UnsafeCell<Callbacks>,
     leases: AtomicPtr<c_void>,
+    fork_locked: core::cell::Cell<bool>,
 }
 pub(crate) struct ThreadSlot {
     owner: AtomicU64,
@@ -261,6 +263,9 @@ pub fn current() -> u64 {
 }
 pub fn execution() -> Option<&'static platform::Tls> {
     Some(&local()?.execution)
+}
+pub(crate) fn fork_locked() -> Option<&'static core::cell::Cell<bool>> {
+    Some(&local()?.fork_locked)
 }
 pub(crate) fn leases() -> Option<&'static AtomicPtr<c_void>> {
     Some(&local()?.leases)

@@ -67,6 +67,9 @@ Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 **Current boundary.** [ffi.rs](src/ffi.rs) owns native entry points. Execution lives in
 [prog/vm.rs](src/prog/vm.rs), with map storage and link ownership in
 [handler/storage.rs](src/handler/storage.rs) and [attach/owner.rs](src/attach/owner.rs).
+One attachment context owns backend registrations and merged dispatch.
+The software sampler uses the program table directly, without creating a context.
+
 The first static `DeviceHooks` table owns device state through teardown.
 The NVIDIA backend registers at load time and accepts repeated registration
 of that same table. Static map-only consumers link with `-u bpftime_nv_init`

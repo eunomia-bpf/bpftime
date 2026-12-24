@@ -56,6 +56,8 @@ struct bpftime_attach_ops {
 	int (*generate_stack)(void *self, uint64_t *frames, size_t max_frames);
 };
 
+// Each successful create acquires the same process context. Balance each
+// with destroy. Detach-all and destroy-all affect all users of the context.
 bpftime_attach_ctx *bpftime_attach_ctx_create(void) BPFTIME_ATTACH_NOEXCEPT;
 // If detaching fails, return the error and leave the context live for retry.
 int bpftime_attach_ctx_destroy(bpftime_attach_ctx *ctx) BPFTIME_ATTACH_NOEXCEPT;

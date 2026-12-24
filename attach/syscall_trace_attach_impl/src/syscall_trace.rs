@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use super::syscall_ffi::{self as ffi, Trace};
+use super::syscall_ffi::{self as ffi, Link, Trace};
 use super::syscall_table::*;
-use bpftime_attach_common::linux::{EBUSY, EINVAL, ENOENT, ENOSPC, EOPNOTSUPP};
-use bpftime_runtime::return_if;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use bpftime_attach_common::linux::{EINVAL, EOPNOTSUPP};
+use bpftime_runtime::{return_if, some_or_return};
 
 const SYSCALLS: usize = 512;
 const GLOBAL: usize = SYSCALLS * 2;
-pub const CAPACITY: usize = 1024;
+
 const FORK_EVENT: usize = GLOBAL + 2;
 pub const EXEC_EVENT: usize = GLOBAL + 3;
 pub const EXIT_EVENT: usize = GLOBAL + 4;
@@ -19,157 +18,57 @@ const KPROBE: i32 = 8;
 const KRETPROBE: i32 = 9;
 const TRACE: u8 = 5;
 
-// Only writers change an entry: zero is free, one is reserved, and a
-// published word contains the attachment id, event key and ABI. Stripe
-// reader counts by stack page so threads need not dirty the same cache line.
-const RESERVED: u64 = 1;
-const STRIPES: usize = 8;
-#[repr(C)]
-pub struct Slots {
-    entries: [AtomicU64; CAPACITY],
-    readers: [[AtomicU32; CAPACITY]; STRIPES],
-    counts: [AtomicU32; EXIT_EVENT + 1],
-    used: AtomicU32,
-    next: AtomicU32,
-}
-
-const _: () =
-    assert!(core::mem::size_of::<Slots>() == 45088 && core::mem::align_of::<Slots>() == 8);
-
-fn channels(word: u64) -> (usize, Option<usize>) {
-    let key = (word as u32 >> 8) as usize;
-    let alias =
-        (word as u8 == 4 && ACCEPT >= 0).then_some((ACCEPT as usize).wrapping_mul(2) | (key & 1));
-    (key, alias.filter(|&k| k != key))
-}
-
-impl Slots {
-    fn count(&self, key: usize) -> u32 {
-        self.counts.get(key).map_or(0, |n| n.load(Acquire))
-    }
-
-    fn update_counts(&self, word: u64, delta: u32) {
-        let (key, alias) = channels(word);
-        for index in core::iter::once(key).chain(alias) {
-            if let Some(n) = self.counts.get(index) {
-                n.fetch_add(delta, Release);
-            }
-        }
-    }
-
-    fn pinned(&self, i: usize) -> bool {
-        self.readers
-            .iter()
-            .any(|stripe| stripe.get(i).is_none_or(|n| n.load(SeqCst) != 0))
-    }
-
-    pub fn attach(&self, kind: i32, p: Probe, store: impl FnOnce(usize)) -> i32 {
-        return_if!(
-            !matches!(kind, TRACEPOINT | KPROBE | KRETPROBE),
-            -EOPNOTSUPP
-        );
-        let nr = p.nr;
-        let key = match p.event {
-            1.. if kind != TRACEPOINT => return -EOPNOTSUPP,
-            0 if (-1..SYSCALLS as i32).contains(&nr) => {
+impl Probe {
+    pub(super) fn channel(self, kind: i32) -> Result<(usize, u8), i32> {
+        let nr = self.nr;
+        let key = match (kind, self.event) {
+            (TRACEPOINT | KPROBE | KRETPROBE, 0) => {
+                return_if!(!(-1..SYSCALLS as i32).contains(&nr), Err(-EINVAL));
                 let base = if nr == -1 { GLOBAL } else { nr as usize * 2 };
-                base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !p.enter))
+                base + usize::from(kind == KRETPROBE || (kind == TRACEPOINT && !self.enter))
             }
-            1..=3 => GLOBAL + 1 + p.event as usize,
-            _ => return -EINVAL,
+            (TRACEPOINT, 1..=3) => GLOBAL + 1 + self.event as usize,
+            (TRACEPOINT, _) => return Err(-EINVAL),
+            _ => return Err(-EOPNOTSUPP),
         };
-        let abi = if kind == TRACEPOINT { TRACE } else { p.abi };
-        for (i, slot) in self.entries.iter().enumerate() {
-            if slot.compare_exchange(0, RESERVED, SeqCst, Relaxed).is_err() {
-                continue;
-            }
-            if self.pinned(i) {
-                slot.store(0, Release);
-                continue;
-            }
-            // Keep live ids distinct even after the generation wraps.
-            let generation = self.next.fetch_add(1, Relaxed) % (i32::MAX as u32 / CAPACITY as u32);
-            let id = generation * CAPACITY as u32 + i as u32 + 1;
-            let word = (u64::from(id) << 32) | ((key as u64) << 8) | u64::from(abi);
-            store(i);
-            self.used.fetch_max(i as u32 + 1, Relaxed);
-            self.update_counts(word, 1);
-            slot.store(word, Release);
-            return id as i32;
-        }
-        -ENOSPC
-    }
-
-    pub fn detach(&self, id: i32) -> i32 {
-        return_if!(id <= 0, -ENOENT);
-        let i = (id as usize - 1) % CAPACITY;
-        let slot = &self.entries[i];
-        let word = slot.load(Relaxed);
-        if (word >> 32) as i32 != id
-            || slot
-                .compare_exchange(word, RESERVED, SeqCst, Relaxed)
-                .is_err()
-        {
-            return -ENOENT;
-        }
-        if self.pinned(i) {
-            slot.store(word, Release);
-            return -EBUSY;
-        }
-        self.update_counts(word, u32::MAX);
-        slot.store(0, Release);
-        0
-    }
-
-    fn visit(&self, key: usize, mut run: impl FnMut(usize, u8)) {
-        return_if!(self.count(key) == 0);
-        let stripe = (core::ptr::from_ref(&key) as usize >> 12) % STRIPES;
-        let slots = self.entries.iter().zip(&self.readers[stripe]);
-        for (i, (slot, readers)) in slots.take(self.used.load(Relaxed) as usize).enumerate() {
-            let word = slot.load(Acquire);
-            let (primary, alias) = channels(word);
-            if word <= RESERVED || (primary != key && alias != Some(key)) {
-                continue;
-            }
-            // Either detach sees this pin, or the recheck sees the
-            // unpublication. No callback storage is read before the recheck.
-            readers.fetch_add(1, SeqCst);
-            if slot.load(SeqCst) == word {
-                run(i, word as u8);
-            }
-            readers.fetch_sub(1, Release);
-        }
+        Ok((key, if kind == TRACEPOINT { TRACE } else { self.abi }))
     }
 }
 
 impl Trace {
     fn process(&self, key: usize, child: i32) {
         let tid = ffi::tid();
-        self.slots.visit(key, |i, _| {
+        self.visit(key, |i, _| {
             let mut ctx = [0i32; 12];
             [ctx[1], ctx[6], ctx[11]] = [tid, tid, child];
             let words = if key == FORK_EVENT { ctx.len() } else { 2 };
-            self.run(i, &mut ctx[..words]);
+            i.run(&mut ctx[..words]);
         });
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if let Some(_guard) = self.begin(self.slots.count(key) != 0) {
+        if let Some(_guard) = ffi::begin(self.event(key).is_some()) {
             self.process(key, 0);
         }
     }
 
+    // __sys_accept4 is also called by accept, with a zero flags argument.
+    fn channels(key: usize) -> impl Iterator<Item = usize> {
+        let phase = key & 1;
+        let alias = (key as i32 / 2 == ACCEPT).then_some(EXIT_EVENT + 1 + phase);
+        core::iter::once(key).chain(alias).chain([GLOBAL + phase])
+    }
     fn phase(&self, key: usize, call: &[i64; 10], ret: Option<i64>) {
-        for event in [key, GLOBAL + (key & 1)] {
-            self.slots.visit(event, |i, abi| {
+        for event in Self::channels(key) {
+            self.visit(event, |i, abi| {
                 if abi != TRACE {
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     self.kprobe(i, abi, call, ret);
                 } else if let Some(value) = ret {
-                    self.run(i, &mut [0, call[0], value]);
+                    i.run(&mut [0, call[0], value]);
                 } else {
                     let [nr, a, b, c, d, e, f, ..] = *call;
-                    self.run(i, &mut [0, nr, a, b, c, d, e, f]);
+                    i.run(&mut [0, nr, a, b, c, d, e, f]);
                 }
             });
         }
@@ -177,7 +76,7 @@ impl Trace {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(never)]
-    fn kprobe(&self, i: usize, abi: u8, call: &[i64; 10], ret: Option<i64>) {
+    fn kprobe(&self, i: Link, abi: u8, call: &[i64; 10], ret: Option<i64>) {
         let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
         // bpftime_pt_regs.h word offsets: function arguments, syscall argument
         // four (r10 rather than cx on x86), and the return register.
@@ -212,21 +111,20 @@ impl Trace {
             [r[p1], r[p2], r[p3], r[sys4], r[p5], r[p6]] = [a, b, c, d, e, f];
             regs[p1] = inner.as_mut_ptr() as i64;
         }
-        self.run(i, &mut regs);
+        i.run(&mut regs);
     }
 
     pub fn dispatch(&self, call: &[i64; 10], original: impl FnOnce() -> i64) -> i64 {
         return_if!(!(0..SYSCALLS as i64).contains(&call[0]), original());
         let nr = call[0] as i32;
         let key = nr as usize * 2;
-        let active = |k| self.slots.count(k) != 0;
-        let [enter, exit] = [0, 1].map(|i| active(key + i) || active(GLOBAL + i));
+        let active = |k| self.event(k).is_some();
+        let [enter, exit] = [0, 1].map(|i| Self::channels(key + i).any(active));
         let fork = [CLONE, CLONE3, FORK, VFORK].contains(&nr) && active(FORK_EVENT);
         let exiting = nr == EXIT || nr == EXIT_GROUP;
-        let Some(guard) = self.begin(enter || exit || fork || exiting && active(EXIT_EVENT)) else {
-            return original();
-        };
+        let active_call = enter || exit || fork || exiting && active(EXIT_EVENT);
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
+        let _guard = some_or_return!(ffi::begin(active_call), original());
         ffi::preserve_errno(|| {
             if exiting {
                 if active(EXIT_EVENT) {
@@ -234,7 +132,7 @@ impl Trace {
                 }
                 return original();
             }
-            let phase = |key, ret| guard.with_override(|| self.phase(key, call, ret));
+            let phase = |key, ret| ffi::with_override(|| self.phase(key, call, ret));
             if let Some(value) = enter.then(|| phase(key, None)).flatten() {
                 return value;
             }

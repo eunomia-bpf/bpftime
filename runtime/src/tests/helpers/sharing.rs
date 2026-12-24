@@ -10,6 +10,74 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
         .collect()
 }
 
+fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
+    shared(|| unsafe {
+        extern "C" fn parse(_: Ptr, _: Name, _: *mut Ptr) -> i32 {
+            0
+        }
+        extern "C" fn free(_: Ptr) {}
+        extern "C" fn attach(_: Ptr, _: Run, _: Ptr, _: Ptr, ty: i32) -> i32 {
+            ty
+        }
+        extern "C" fn detach(_: Ptr, ty: i32) -> i32 {
+            // Close the earlier link after refresh has already visited it.
+            if ty == 9 {
+                unsafe { bpftime_close(7) };
+            }
+            0
+        }
+        let ctx = create_context();
+        let ops = Ops {
+            parse: Some(parse),
+            free: Some(free),
+            attach: Some(attach),
+            detach: Some(detach),
+            ..Ops::default()
+        };
+        assert_eq!(ops.register(ctx, &[8, 9], null_mut()), 0);
+        let code = [0xb7u64, 0x95];
+        assert_eq!(
+            bpftime_progs_create(4, code.as_ptr().cast(), 2, c"test".as_ptr(), 2),
+            4
+        );
+        for fd in [5, 6] {
+            assert_eq!(custom_event(fd, fd + 3, c"test"), fd);
+            assert_eq!(attach_link(fd + 2, fd, 4, None, 0), fd + 2);
+        }
+        let points = backend(8).unwrap().points.as_ref().unwrap();
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(points.link_count(), 2);
+        test(ctx, points);
+        assert_eq!(close_context(ctx), 0);
+    });
+}
+
+fixture!(
+    with_links,
+    close_during_refresh_detaches_both_links,
+    |ctx, points| unsafe {
+        bpftime_close(8);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        assert_eq!(points.link_count(), 0);
+    }
+);
+
+fixture!(
+    with_links,
+    busy_destroy_preserves_tail_target_and_detach_retry,
+    |ctx, points| {
+        // Link 7 detaches first. Keep link 8 active through both reset paths.
+        let target = points.targets().find(|p| p.key.1 == 9).unwrap();
+        target.calls.with_lease(|| {
+            assert_eq!(ctx_run(ctx, 5, -1), -EBUSY as i32);
+            assert_eq!(close_context(ctx), -EBUSY as i32);
+            assert_eq!(attached_program(4, |p| p.fd), Some(4));
+        });
+        assert_eq!(ctx_run(ctx, 3, 8), 0);
+    }
+);
+
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
     let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
@@ -253,71 +321,52 @@ mod linux {
     );
 }
 
-// Both context lifecycle tests reach the VM through bpftime_ctx_run.
-// Only the native runtime test binary links uBPF.
-#[cfg(map_fixtures)]
-fixture!(
-    shared,
-    fork_preserves_only_callers_busy_context,
-    || unsafe {
-        unsafe extern "C" fn parse(ctx: Ptr, _: Name, _: *mut Ptr) -> i32 {
-            unsafe { child(|| bpftime_attach_ctx_detach_all(ctx) == -EBUSY as i32) };
-            thread::spawn(|| unsafe {
-                child(|| {
-                    let ctx = GLOBAL.load(Acquire).cast();
-                    bpftime_ctx_run(ctx, 2, -1) == 0
-                        && bpftime_attach_ctx_detach_all(ctx) == 0
-                        && bpftime_attach_ctx_destroy(ctx) == 0
-                        && GLOBAL.load(Acquire).is_null()
-                });
-            })
-            .join()
-            .unwrap();
-            assert_eq!(unsafe { bpftime_attach_ctx_detach_all(ctx) }, -EBUSY as i32);
-            0
+fixture!(shared, fork_excludes_writers, || unsafe {
+    child(|| !WRITER.busy() && bpftime_global_shm_is_initialized());
+    before_fork();
+    assert!(create_context().is_null());
+    let inert = || {
+        FROZEN.load(Acquire) && !bpftime_global_shm_is_initialized() && create_context().is_null()
+    };
+    thread::spawn(move || child(inert)).join().unwrap();
+    assert!(WRITER.busy());
+    parent_fork();
+    assert!(!WRITER.busy());
+});
+
+fixture!(isolated, concurrent_registration, || unsafe {
+    let ops: Ops = core::mem::zeroed();
+    let ctx = create_context();
+    assert!(!ctx.is_null());
+    crate::tests::parallel(8, |i| {
+        let ptr = context();
+        let ty = i as i32;
+        let obj = core::ptr::without_provenance_mut(i as usize + 1);
+        let publish = || ops.publish(ptr, &[ty, ty + 10], obj, None::<fn()>);
+        while publish() == -EBUSY as i32 {
+            thread::yield_now();
         }
-        let ctx = bpftime_attach_ctx_create().cast::<Context>();
-        (*ctx).backends[0].ops.parse = Some(parse);
-        (*ctx).backends[0].object = ctx.cast();
-        assert_eq!((*ctx).registry.publish(&[2], 0), 0);
-        assert_eq!(probe_event(7, 1, core::ptr::null(), 1, 2, 0), 7);
-        assert_eq!(bpftime_ctx_run(ctx.cast(), 0, -1), 0);
-        assert_eq!(bpftime_attach_ctx_destroy(ctx.cast()), 0);
-        bpftime_close(7);
-    }
-);
+        assert_eq!(bpftime_backend(ptr, ty + 10), obj);
+    });
+    assert_eq!((*ctx.cast::<Context>()).backends().count(), 8);
+});
 
 #[cfg(map_fixtures)]
 fixture!(isolated, destroy_excludes_attached_program, || unsafe {
-    unsafe extern "C" fn destroy(_: Ptr) {
-        // The last reader check has already run when the backend is released.
-        thread::spawn(|| {
-            let mut frame = None;
-            assert!(attached_program(-1, &mut frame).1.is_none());
-        })
-        .join()
-        .unwrap();
+    extern "C" fn destroy(_: Ptr) {
+        READERS.with_lease(|| assert!(context().is_null()));
     }
-    let ctx = bpftime_attach_ctx_create().cast::<Context>();
-    (*ctx).len = 1;
-    (*ctx).backends[0].ops.destroy = Some(destroy);
-    // Pause at the handoff, before the context has any reader leases.
-    ADMISSION.fetch_add(1, Acquire);
-    let loaded = GLOBAL.load(Acquire);
-    let rc = thread::spawn(|| bpftime_attach_ctx_destroy(GLOBAL.load(Acquire).cast()))
-        .join()
-        .unwrap();
-    assert_eq!(rc, -EBUSY as i32);
-    assert_eq!(GLOBAL.load(Acquire), loaded);
-    ADMISSION.fetch_sub(1, Release);
-
-    let mut frame = None;
-    let lease = attached_program(-1, &mut frame).1.unwrap();
-    thread::spawn(|| bpftime_ctx_destroy(GLOBAL.load(Acquire).cast()))
-        .join()
-        .unwrap();
-    assert_eq!(GLOBAL.load(Acquire), ctx);
-    drop(lease);
-    bpftime_ctx_destroy(ctx.cast());
-    assert!(GLOBAL.load(Acquire).is_null());
+    let ctx = create_context();
+    let mut ops: Ops = core::mem::zeroed();
+    ops.destroy = Some(destroy);
+    assert_eq!(ops.publish(ctx, &[2], null_mut(), None::<fn()>), 0);
+    READERS.with_lease(|| {
+        let close = || bpftime_attach_ctx_destroy(context());
+        assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
+        bpftime_ctx_destroy(ctx);
+        assert_eq!(context(), ctx);
+        assert_eq!(CTX.backends().count(), 1);
+    });
+    bpftime_ctx_destroy(ctx);
+    assert!(context().is_null());
 });
