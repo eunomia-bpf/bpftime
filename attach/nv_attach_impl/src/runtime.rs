@@ -108,7 +108,7 @@ struct Session {
     registrations: HashMap<usize, Vec<usize>>,
     changed: HashSet<String>,
     events: Mutex<HashMap<usize, Event>>,
-    driver_modules: HashMap<usize, Vec<Module>>,
+    driver_modules: HashMap<usize, Vec<Arc<Module>>>,
     driver_functions: HashMap<usize, (usize, Option<usize>)>,
     images: Images,
     loaded: bool,
@@ -125,6 +125,24 @@ impl Session {
             };
         }
         probes.insert(id, probe);
+    }
+    fn evict_driver(&mut self, handle: usize) -> Option<Vec<Arc<Module>>> {
+        let evicted = self.driver_modules.remove(&handle);
+        if evicted.is_some() {
+            self.driver_functions
+                .retain(|_, (owner, _)| *owner != handle);
+        }
+        evicted
+    }
+    // Outer None means the handle was never recorded; inner None is unpatched.
+    fn driver_target(&self, func: usize, kern: usize) -> Option<Option<usize>> {
+        let key = if func != 0 { func } else { kern };
+        if key != 0 {
+            if let Some((_, target)) = self.driver_functions.get(&key) {
+                return Some(*target);
+            }
+        }
+        None
     }
 }
 pub struct Runtime {
@@ -159,6 +177,9 @@ fn active() -> Option<(impl Drop, Arc<Backend>)> {
     let owner = ACTIVE.lock().ok()?.upgrade()?;
     Some((guard, owner))
 }
+pub fn hook_enabled() -> bool {
+    HAS_PROBES.load(Ordering::Acquire) && unsafe { &*tls!("nv_entered", Cell<u8>) }.get() == 0
+}
 pub fn read<T>(f: impl FnOnce(&Runtime) -> Option<T>) -> Option<T> {
     // Zero skips the loader lookup for callbacks without a host symbol.
     read_symbol(0, |r, _| f(r))
@@ -178,7 +199,9 @@ pub fn write(f: impl FnOnce(&mut Runtime)) {
     let Some((_guard, owner)) = active() else {
         return;
     };
-    let mut runtime = owner.write().unwrap();
+    let Ok(mut runtime) = owner.write() else {
+        return;
+    };
     if let Some(r) = runtime.as_mut().filter(|r| !r.pipeline.probes.is_empty()) {
         f(r)
     }
@@ -187,7 +210,6 @@ pub fn write(f: impl FnOnce(&mut Runtime)) {
 enum Origin {
     Existing,
     Fatbin(usize),
-    Driver(usize),
 }
 fn missing<'a>(
     probes: &'a Probes,
@@ -245,14 +267,7 @@ impl Runtime {
         }
         let s = &mut self.session;
         let images = self.pipeline.compile(sources, &mut s.changed)?;
-        // Driver handles own their patched copies, including module globals.
-        // Never reuse a module across independent dynamic loads.
         let load = |image: &Arc<[u8]>| Module::load(image, self.mailbox, &self.maps);
-        if let Origin::Driver(handle) = origin {
-            let modules = images.iter().map(load).collect::<Option<_>>()?;
-            s.driver_modules.insert(handle, modules);
-            return Some(());
-        }
         let mut ids = Vec::with_capacity(images.len());
         for image in images {
             if let Some(&id) = s.pool.get(&image) {
@@ -338,28 +353,10 @@ impl Runtime {
             s.functions.get(name.as_ref()).copied()
         })
     }
-    pub fn driver_load(&mut self, handle: usize, sources: Sources) {
-        self.driver_unload(handle);
-        self.session.driver_modules.insert(handle, vec![]);
-        let _ = self.ingest(sources, Origin::Driver(handle));
-    }
-    pub fn driver_unload(&mut self, module: usize) {
-        self.session.driver_modules.remove(&module);
-        self.session
-            .driver_functions
-            .retain(|_, (owner, _)| *owner != module);
-    }
-    pub fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
-        let s = &mut self.session;
-        if let Some(modules) = s.driver_modules.get(&module) {
-            let target = modules.iter().find_map(|m| m.function(name));
-            s.driver_functions.insert(f, (module, target));
-        }
-    }
     pub unsafe fn driver(&self, func: usize, kern: usize) -> Option<usize> {
         let s = &self.session;
-        if let Some((_, target)) = s.driver_functions.get(&func) {
-            return *target;
+        if let Some(target) = s.driver_target(func, kern) {
+            return target;
         }
         return_if!(!s.loaded, None);
         let (get, arg) = match (func, kern) {
@@ -393,6 +390,115 @@ impl Runtime {
             let _name = OnDrop(|| passes::free(raw.cast()));
             find(CStr::from_ptr(raw))
         })
+    }
+}
+
+pub fn driver_load(handle: usize, sources: Sources) {
+    let Some((_guard, owner)) = active() else {
+        return;
+    };
+    let compiled = {
+        let Ok(runtime) = owner.read() else {
+            return;
+        };
+        let Some(r) = runtime.as_ref().filter(|r| !r.pipeline.probes.is_empty()) else {
+            return;
+        };
+        if sources.is_empty() {
+            Some((Vec::new(), HashSet::new(), 0, Vec::new()))
+        } else {
+            let mut changed = HashSet::new();
+            r.pipeline
+                .compile(sources, &mut changed)
+                .map(|images| (images, changed, r.mailbox, r.maps.clone()))
+        }
+    };
+    let (modules, changed) = match compiled {
+        Some((images, changed, mailbox, maps)) => {
+            match images
+                .iter()
+                .map(|image| Module::load(image, mailbox, &maps).map(Arc::new))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(modules) => (modules, changed),
+                None => (Vec::new(), HashSet::new()),
+            }
+        }
+        None => (Vec::new(), HashSet::new()),
+    };
+    let evicted = {
+        let Ok(mut runtime) = owner.write() else {
+            return;
+        };
+        let Some(r) = runtime.as_mut().filter(|r| !r.pipeline.probes.is_empty()) else {
+            return;
+        };
+        let evicted = r.session.evict_driver(handle);
+        r.session.driver_modules.insert(handle, modules);
+        r.session.changed.extend(changed);
+        evicted
+    };
+    drop(evicted);
+}
+pub fn driver_unload(handle: usize) {
+    let Some((_guard, owner)) = active() else {
+        return;
+    };
+    let evicted = {
+        let Ok(mut runtime) = owner.write() else {
+            return;
+        };
+        let Some(r) = runtime.as_mut() else {
+            return;
+        };
+        r.session.evict_driver(handle)
+    };
+    drop(evicted);
+}
+pub fn driver_function(owner_handle: usize, func_handle: usize, name: &CStr) {
+    let Some((_guard, owner)) = active() else {
+        return;
+    };
+    let modules = {
+        let Ok(runtime) = owner.read() else {
+            return;
+        };
+        let Some(r) = runtime.as_ref() else {
+            return;
+        };
+        let Some(modules) = r.session.driver_modules.get(&owner_handle) else {
+            return;
+        };
+        modules.clone()
+    };
+    let target = modules.iter().find_map(|m| m.function(name));
+    {
+        let Ok(mut runtime) = owner.write() else {
+            return;
+        };
+        let Some(r) = runtime.as_mut() else {
+            return;
+        };
+        if r.session.driver_modules.contains_key(&owner_handle) {
+            r.session
+                .driver_functions
+                .insert(func_handle, (owner_handle, target));
+        }
+    }
+    drop(modules);
+}
+pub fn driver_alias_function(kernel_handle: usize, func_handle: usize) {
+    let Some((_guard, owner)) = active() else {
+        return;
+    };
+    let Ok(mut runtime) = owner.write() else {
+        return;
+    };
+    let Some(r) = runtime.as_mut() else {
+        return;
+    };
+    if let Some(&entry) = r.session.driver_functions.get(&kernel_handle) {
+        r.session.driver_functions.insert(func_handle, entry);
     }
 }
 
@@ -435,6 +541,7 @@ unsafe extern "C" fn destroy(obj: Addr) {
             *current = Weak::new()
         }
     }
+    let _guard = enter();
     if let Some(r) = owner.write().unwrap().as_mut() {
         r.clear()
     };
@@ -597,13 +704,52 @@ fn second_probe_preserves_driver_modules_and_functions() {
     };
     session.add_probe(&mut probes, 1, probe("k"));
     session.loaded = true;
-    session.driver_modules.insert(10, vec![Module(11)]);
+    session
+        .driver_modules
+        .insert(10, vec![Arc::new(Module(11))]);
     session.driver_functions.insert(20, (10, Some(21)));
     session.add_probe(&mut probes, 2, probe("other"));
     assert_eq!(probes.len(), 2);
     assert!(!session.loaded);
     assert_eq!(session.driver_modules[&10][0].0, 11);
     assert_eq!(session.driver_functions[&20], (10, Some(21)));
+}
+
+#[cfg(all(test, not(native)))]
+#[test]
+fn evict_driver_removes_library_kernels_and_aliases() {
+    let mut session = Session::default();
+    session
+        .driver_modules
+        .insert(10, vec![Arc::new(Module(11))]);
+    session
+        .driver_modules
+        .insert(20, vec![Arc::new(Module(21))]);
+    session.driver_functions.insert(100, (10, Some(101)));
+    session.driver_functions.insert(102, (10, Some(101)));
+    session.driver_functions.insert(200, (20, Some(201)));
+    let evicted = session.evict_driver(10);
+    assert_eq!(evicted.map(|modules| modules[0].0), Some(11));
+    assert!(!session.driver_modules.contains_key(&10));
+    assert!(!session.driver_functions.contains_key(&100));
+    assert!(!session.driver_functions.contains_key(&102));
+    assert_eq!(session.driver_modules[&20][0].0, 21);
+    assert_eq!(session.driver_functions[&200], (20, Some(201)));
+}
+
+#[cfg(all(test, not(native)))]
+#[test]
+fn driver_target_resolves_patched_unpatched_and_graph_v2_handles() {
+    let mut session = Session::default();
+    session.driver_functions.insert(7, (10, Some(70)));
+    session.driver_functions.insert(8, (10, None));
+    assert_eq!(session.driver_target(7, 0), Some(Some(70)));
+    assert_eq!(session.driver_target(8, 0), Some(None));
+    assert_eq!(session.driver_target(8, 7), Some(None));
+    assert_eq!(session.driver_target(0, 7), Some(Some(70)));
+    assert_eq!(session.driver_target(0, 8), Some(None));
+    assert_eq!(session.driver_target(0, 0), None);
+    assert_eq!(session.driver_target(9, 0), None);
 }
 
 #[test]
