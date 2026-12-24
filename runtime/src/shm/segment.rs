@@ -37,7 +37,7 @@ record! { Header {
     magic: AtomicU64, size: usize, first: usize, lock: ShmLock, epoch: AtomicU64,
     config: UnsafeCell<RuntimeConfig>, log: LogRing,
     clients: Pids, servers: Pids, cpus: u32, managed: AtomicBool,
-    page: usize, vcpu: [ShmLock;1024], names: [Spill;32], count: usize, ring: AtomicUsize,
+    page: usize, vcpu: [ShmLock;1024], names: [Spill;32], count: AtomicUsize, ring: AtomicUsize,
 } }
 record! { Spill { state: AtomicU32, name: UnsafeCell<[core::ffi::c_char;2048]> } }
 pub fn bounds(addr: u64, n: u64) -> bool {
@@ -54,15 +54,6 @@ impl Header {
         // Only the creator writes config, before release-publishing magic.
         unsafe { &*self.config.get() }
     }
-    pub fn valid(&self, len: usize, page: usize) -> bool {
-        self.size == len
-            && self.page == page
-            && self.count <= 1048576
-            && self.count & 1 == 0
-            && layout(self.count) == self.first
-            && self.first + 8 <= len
-            && self.cpus <= 1024
-    }
     pub fn vcpus(&self) -> &[ShmLock] {
         self.vcpu.get(..self.cpus as usize).unwrap_or_default()
     }
@@ -74,10 +65,10 @@ impl Mapped {
     // Each span includes its length word. Merge free neighbours before splitting.
     // Publish the tail before setting the busy bit so owner death leaves a chain.
     pub fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
-        let size = self.size;
+        let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size, None);
         return_if!(bytes == 0 || bytes > size, None);
-        let mut i = self.first;
+        let mut i = self.arena.start;
         while let Some(word) = self.word(i) {
             let mut span = word.load(Acquire) as usize;
             if span & 7 == 1 && span > 1 {
@@ -114,7 +105,7 @@ pub fn deallocate(p: *mut u8) {
         return;
     };
     let off = p.addr().wrapping_sub(h.offset(0).addr());
-    return_if!(off < h.first + 16 || off >= h.size);
+    return_if!(off < h.arena.start + 16 || off >= h.arena.end);
     let Some(owner) = h.word(off - 8) else { return };
     if let Some(word) = h.word(owner.load(Relaxed) as usize) {
         word.store(word.load(Acquire) & !1, Release);

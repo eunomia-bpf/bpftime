@@ -690,7 +690,7 @@ fn initialize(action: i32) -> i32 {
         1 => 2,
         _ => 3,
     };
-    let (n, epoch) = segment::mapped().map_or((0, 0), |h| (h.count, h.epoch.load(Acquire)));
+    let (n, epoch) = segment::mapped().map_or((0, 0), |h| (h.table.len(), h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
     let changed = epoch != CTX.epoch.get();
     return_if!(late && changed, 0);

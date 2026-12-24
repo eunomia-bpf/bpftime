@@ -358,7 +358,7 @@ impl Handler {
         let explicit = id >= 0;
         let fd = if explicit { id } else { bpftime_reserve_fd() };
         return_if!(fd < 0, fd);
-        let rc = if fd as usize >= view.count {
+        let rc = if fd as usize >= view.table.len() {
             -ENOSPC as i32
         } else {
             make().map_or_else(|e| e, |h| h.publish(view, fd, explicit))
