@@ -56,6 +56,7 @@ static BASE: AtomicPtr<Mapped> = AtomicPtr::new(ptr::null_mut());
 pub(crate) struct Mapped {
     region: Mapping,
     header: &'static Header,
+    queue: Option<View<'static, AsyncRing>>,
     pub table: crate::shm::handler_manager::Slots<'static>,
     pub created: bool,
     pub arena: core::ops::Range<usize>,
@@ -103,18 +104,6 @@ impl Mapped {
         let start = size_of::<Header>() + core::mem::size_of_val(self.table);
         let slots = self.offset(start).cast::<Handler>();
         slots.wrapping_add(fd as usize)
-    }
-    fn async_ring(&self, off: usize) -> Option<View<'static, AsyncRing>> {
-        return_if!(off < self.arena.start + 16, None);
-        unsafe { View::from_region(self.region.ptr, self.region.len, off) }
-    }
-    fn valid_ring(&self, off: usize) -> bool {
-        return_if!(off == 0, true);
-        let r = some_or_return!(self.async_ring(off), false);
-        r.capacity.is_power_of_two()
-            && r.mask == r.capacity - 1
-            && r.capacity <= 512
-            && AsyncRing::size(r.capacity as usize, r.max_stack_bytes as usize) <= r.2
     }
     // Only aligned words in the arena, never the header or handler table.
     pub(crate) fn word(&self, off: usize) -> Option<&AtomicU64> {
@@ -177,26 +166,40 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         &*raw
     };
     // Use the same count for validation, table bounds and the arena boundary.
-    let count = h.count.load(Relaxed);
-    return_if!(h.size != len || h.page != page, Err(rollback()));
+    let (count, first, size) = (h.count.load(Acquire), h.first, h.size);
+    return_if!(size != len || h.page != page, Err(rollback()));
     return_if!(h.cpus > 1024, Err(rollback()));
     return_if!(count > 1048576 || count & 1 != 0, Err(rollback()));
-    let first = segment::layout(count);
-    return_if!(first != h.first || first + 8 > len, Err(rollback()));
+    let valid = first == segment::layout(count) && first <= len - 8;
+    return_if!(!valid, Err(rollback()));
     let table = unsafe { core::slice::from_raw_parts(raw.add(1).cast(), count) };
-    let m = Mapped {
+    let mut m = Mapped {
         region,
+        queue: None,
         header: h,
         arena: first..len,
         table,
         created,
     };
+    let off = if created {
+        unsafe { create(&m) }.ok_or_else(rollback)?
+    } else {
+        h.ring.load(Acquire)
+    };
+    if off != 0 {
+        return_if!(off < first + 16, Err(rollback()));
+        let r = unsafe { View::<AsyncRing>::from_region(p, len, off) }.ok_or_else(rollback)?;
+        let n = r.capacity;
+        let valid = n.is_power_of_two()
+            && n <= 512
+            && r.mask == n - 1
+            && AsyncRing::size(n as usize, r.max_stack_bytes as usize) <= r.2;
+        return_if!(!valid, Err(rollback()));
+        m.queue = Some(r);
+    }
     if created {
-        let ring = unsafe { create(&m) }.ok_or_else(rollback)?;
-        h.ring.store(ring, Relaxed);
+        h.ring.store(off, Relaxed);
         h.magic.store(MAGIC, Release);
-    } else if !m.valid_ring(h.ring.load(Relaxed)) {
-        return Err(rollback());
     }
     let local = (&raw mut LIVE).cast::<Mapped>();
     unsafe { local.write(m) };
@@ -225,10 +228,9 @@ unsafe fn create(h: &Mapped) -> Option<usize> {
         Some(r.addr() - h.region.ptr.addr())
     }
 }
-pub(crate) fn ring() -> Option<View<'static, AsyncRing>> {
+pub(crate) fn ring() -> Option<&'static View<'static, AsyncRing>> {
     // Both creation and attach establish the full slot and stack extents.
-    let h = mapped()?;
-    h.async_ring(h.ring.load(Relaxed))
+    mapped()?.queue.as_ref()
 }
 impl View<'_, AsyncRing> {
     pub(crate) fn slot(&self, i: u32) -> Option<*mut AsyncSlot> {
@@ -243,7 +245,7 @@ impl View<'_, AsyncRing> {
 }
 /// Caller owns the corresponding slot lease on this thread.
 pub(crate) unsafe fn ring_unlock(i: i32) {
-    if let Some((lock, ..)) = ring().as_ref().and_then(|r| r.flags(i as u32)) {
+    if let Some((lock, ..)) = ring().and_then(|r| r.flags(i as u32)) {
         unsafe { lock.release() }
     }
 }

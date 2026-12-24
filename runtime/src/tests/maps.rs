@@ -691,7 +691,18 @@ fixture! { in_shm, duplicate_queue_recovers_after_owner_death, || unsafe {
 
 #[test]
 fn handler_bounds() {
-    in_segment(&[("BPFTIME_MAX_FD_COUNT", "128")], || unsafe {
+    let vars = [
+        ("BPFTIME_MAX_FD_COUNT", "128"),
+        ("BPFTIME_ASYNC_EXEC", "*:1"),
+    ];
+    in_segment(&vars, || unsafe {
+        let h = segment::mapped().unwrap();
+        let ring = bpftime_async_ring();
+        assert!(!ring.is_null());
+        // A peer changing header metadata cannot redirect this session's views.
+        h.count.store(0, Relaxed);
+        h.ring.store(0, Relaxed);
+        assert_eq!(bpftime_async_ring(), ring);
         assert_eq!(bpftime_capacity(), 128);
         let probe = |fd| probe_event(fd, 0, c"test".as_ptr(), 0, 8, 0);
         assert_eq!(probe(0), 0);
