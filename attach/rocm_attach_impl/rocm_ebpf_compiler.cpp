@@ -18,9 +18,9 @@ extern "C" {
 
 namespace bpftime::attach
 {
-std::optional<std::string> compile_rocm_ebpf(const std::vector<ebpf_inst> &code,
-					     const std::string &entry,
-					     const std::vector<rocm_map_binding> &maps)
+std::optional<std::string>
+compile_rocm_ebpf(const std::vector<ebpf_inst> &code, const std::string &entry,
+		  const std::vector<rocm_map_binding> &maps)
 {
 	auto reject = [](const char *reason) {
 		SPDLOG_WARN("ROCm eBPF compilation failed: {}", reason);
@@ -36,24 +36,36 @@ std::optional<std::string> compile_rocm_ebpf(const std::vector<ebpf_inst> &code,
 		const auto &i = code[pc];
 		const auto cls = i.code & EBPF_CLS_MASK;
 		if ((cls == EBPF_CLS_LDX && i.src_reg == 10) ||
-		    ((cls == EBPF_CLS_ST || cls == EBPF_CLS_STX) && i.dst_reg == 10)) {
+		    ((cls == EBPF_CLS_ST || cls == EBPF_CLS_STX) &&
+		     i.dst_reg == 10)) {
 			// Size bits 3:4 encode W, H, B, DW, including atomics.
 			constexpr int widths[] = { 4, 2, 1, 8 };
-			if (i.off < -512 || i.off + widths[(i.code >> 3) & 3] > 0)
+			if (i.off < -512 ||
+			    i.off + widths[(i.code >> 3) & 3] > 0)
 				return reject("Stack access out of bounds");
 		} else if (i.code == EBPF_OP_LDDW && i.src_reg) {
-			if (i.src_reg != 1 || pc + 1 == code.size() || code[pc + 1].imm)
-				return reject("Invalid or unsupported map relocation");
-			auto map = std::ranges::find(maps, i.imm, &rocm_map_binding::fd);
+			if (i.src_reg != 1 || pc + 1 == code.size() ||
+			    code[pc + 1].imm)
+				return reject("Invalid or unsupported "
+					      "map relocation");
+			auto map = std::ranges::find(maps, i.imm,
+						     &rocm_map_binding::fd);
 			if (map == maps.end() || !map->invoke)
 				return reject("Map is not retained");
 			const auto &m = map->info;
-			if (!m.enabled || (m.map_type != 1 && m.map_type != 2) || m.key_size != 4 ||
-			    m.max_entries <= 0 || m.value_size <= 0 || m.value_size > int(rocm_max_value_size))
-				return reject("Expected Hash or Array with value size <= 4096");
+			if (!m.enabled ||
+			    (m.map_type != 1 && m.map_type != 2) ||
+			    m.key_size != 4 || m.max_entries <= 0 ||
+			    m.value_size <= 0 ||
+			    m.value_size > int(rocm_max_value_size))
+				return reject("Expected Hash or Array with "
+					      "value size <= 4096");
 		} else if (i.code == EBPF_OP_CALL &&
-			   (i.src_reg || (i.imm != rocm_test_println_id && (i.imm < 1 || i.imm > 3)))) {
-			return reject("Supported helpers are map operations 1/2/3 and bpf_test_println (506)");
+			   (i.src_reg || (i.imm != rocm_test_println_id &&
+					  (i.imm < 1 || i.imm > 3)))) {
+			return reject(
+				"Supported helpers are map operations 1/2/3 "
+				"and bpf_test_println (506)");
 		}
 	}
 
@@ -62,7 +74,8 @@ std::optional<std::string> compile_rocm_ebpf(const std::vector<ebpf_inst> &code,
 	options.context_only = true;
 	llvmbpf_buffer ir{};
 	auto bytes = reinterpret_cast<const uint8_t *>(code.data());
-	if (llvmbpf_emit_with_options(bytes, code.size() * sizeof(ebpf_inst), 0, &options, &ir))
+	if (llvmbpf_emit_with_options(bytes, code.size() * sizeof(ebpf_inst), 0,
+				      &options, &ir))
 		return reject("Cannot emit eBPF IR");
 	std::string result(reinterpret_cast<const char *>(ir.data), ir.len);
 	llvmbpf_compiler_free(ir);
@@ -106,11 +119,15 @@ create_rocm_module(const rocm_probe_snapshot &probes, llvm::LLVMContext &ctx,
 			if (!name.consume_front("__llvmbpf_pseudo_map_fd_"))
 				continue;
 			uint32_t fd = 0;
-			auto slot = channel && !name.getAsInteger(16, fd) ? maps.find(fd) : maps.end();
+			auto slot = channel && !name.getAsInteger(16, fd) ?
+					    maps.find(fd) :
+					    maps.end();
 			if (slot == maps.end())
-				return createStringError("Unbound ROCm map relocation");
+				return createStringError(
+					"Unbound ROCm map relocation");
 			auto *id = builder.getInt64(slot->second);
-			global.replaceAllUsesWith(ConstantExpr::getIntToPtr(id, global.getType()));
+			global.replaceAllUsesWith(ConstantExpr::getIntToPtr(
+				id, global.getType()));
 			global.eraseFromParent();
 		}
 
@@ -118,14 +135,19 @@ create_rocm_module(const rocm_probe_snapshot &probes, llvm::LLVMContext &ctx,
 		// before representing their values in the eBPF ABI's 64-bit
 		// registers.
 		for (auto &f : *bpf) {
-			for (auto &inst : make_early_inc_range(instructions(f))) {
+			for (auto &inst :
+			     make_early_inc_range(instructions(f))) {
 				auto *a = dyn_cast<AllocaInst>(&inst);
 				if (!a || a->getAddressSpace() != 0)
 					continue;
 				builder.SetInsertPoint(a);
-				auto *local = builder.CreateAlloca(a->getAllocatedType(), 5, a->getArraySize());
+				auto *local = builder.CreateAlloca(
+					a->getAllocatedType(), 5,
+					a->getArraySize());
 				local->setAlignment(a->getAlign());
-				a->replaceAllUsesWith(builder.CreateAddrSpaceCast(local, a->getType()));
+				a->replaceAllUsesWith(
+					builder.CreateAddrSpaceCast(
+						local, a->getType()));
 				a->eraseFromParent();
 			}
 		}

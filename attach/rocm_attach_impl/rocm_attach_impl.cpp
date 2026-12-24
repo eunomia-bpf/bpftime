@@ -1,5 +1,4 @@
 #include "rocm_attach_impl.hpp"
-#include <luthier/Common/NeverDestroyed.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -17,7 +16,7 @@ int next_id = 1;
 // snapshot copies the vector once, retaining detached probes until completion.
 rocm_probe_snapshot &registry()
 {
-	static luthier::NeverDestroyed<rocm_probe_snapshot> live;
+	static auto *live = new rocm_probe_snapshot{};
 	return *live;
 }
 } // namespace
@@ -46,7 +45,8 @@ int rocm_attach_impl::detach_by_id(int id)
 		return -ENOENT;
 	std::lock_guard guard(registry_mutex);
 	auto &live = registry();
-	live.probes.erase(std::ranges::lower_bound(live.probes, id, {}, &rocm_probe::id));
+	live.probes.erase(
+		std::ranges::lower_bound(live.probes, id, {}, &rocm_probe::id));
 	++live.generation;
 	active.store(!live.probes.empty());
 	return 0;
@@ -68,7 +68,8 @@ int rocm_attach_impl::attach(const rocm_attach_data &data)
 		return -EINVAL;
 	auto &live = registry();
 	live.probes.push_back(std::make_shared<rocm_probe>(
-		id, data.func_name, data.is_ret_probe, std::move(entry), std::move(*ir), data.maps));
+		id, data.func_name, data.is_ret_probe, std::move(entry),
+		std::move(*ir), data.maps));
 	ids.insert(id);
 	++live.generation;
 	active.store(true);
