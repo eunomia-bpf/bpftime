@@ -118,6 +118,12 @@ fn set(args: &[u8], key: &'static [u8], name: &CStr) {
     }
 }
 
+fn detach(ctx: Ptr) -> i32 {
+    ACTIVE.store(0, Release);
+    // Refresh reuses this mapping. Keep its PID registered until exit.
+    core::ptr::NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
+}
+
 pub(super) fn update_session(data: Option<&[u8]>) -> i32 {
     return_if!(child(getpid()), INVALID);
     let apply = || data.map_or_else(|| detach(CTX.load(Acquire)), refresh);
@@ -244,12 +250,11 @@ unsafe fn start_agent(data: Args) -> bool {
     let rc = run(STARTING, || {
         let rc = refresh(args);
         // A failed teardown pins the library. A co-preloaded server can create SHM later.
-        let pinned = !CTX.load(Acquire).is_null();
+        let rc = if CTX.load(Acquire).is_null() { rc } else { 0 };
         #[cfg(target_os = "linux")]
-        if pinned || rc == -linux::ENOENT && !bpftime_agent_injected.load(Acquire) {
+        if rc == 0 || rc == -linux::ENOENT && !bpftime_agent_injected.load(Acquire) {
             return_if!(start_agent_ipc(), 0);
         }
-        return_if!(pinned, 0);
         rc
     });
     return_if!(rc != BUSY, rc == 0);

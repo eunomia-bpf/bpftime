@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering::Acquire;
 use std::time::Duration;
 
-const HELPER: &str = env!("HELPER");
-const TARGET: &str = env!("TARGET_LIB");
+const HELPER: &str = env!("agent_dlopen_helper");
+const TARGET: &str = env!("agent_dlopen_target");
 
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
@@ -345,7 +345,7 @@ mod transformer {
     #[test]
     fn preserves_host_pthread_keys() {
         let _session = session();
-        let mut cmd = transform(env!("PTHREAD_HELPER"));
+        let mut cmd = transform(env!("transformer_pthread_key_helper"));
         cmd.env("BPFTIME_SKIP_TEXT_SEGMENT_TRACER", "1");
         assert!(cmd.status().unwrap().success());
     }

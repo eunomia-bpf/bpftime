@@ -70,9 +70,7 @@ thread_local! {
 
 /// A missing prototype selects the engine's Linux definition for that id.
 pub fn set_helpers(helpers: impl IntoIterator<Item = (i32, Option<Prototype>)>) {
-    let mut table = BTreeMap::new();
-    table.extend(helpers);
-    HELPERS.set(table);
+    HELPERS.set(helpers.into_iter().collect());
 }
 
 pub fn set_maps(maps: Vec<MapDescriptor>) {
