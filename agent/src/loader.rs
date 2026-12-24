@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use bpftime_attach_base::{process_attach_callbacks_suppressed, suppress_callbacks};
 
 unsafe extern "C" {
     pub(super) safe fn getpid() -> i32;
-    pub(super) safe fn pthread_self() -> usize;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
-    #[cfg(not(test))]
-    safe fn sched_yield() -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
@@ -17,18 +15,21 @@ unsafe extern "C" {
     #[cfg(target_os = "macos")]
     fn getprogname() -> Args;
 }
+
 pub(super) fn next(symbol: &CStr) -> Ptr {
     unsafe { dlsym(usize::MAX as Ptr, symbol.as_ptr()) }
 }
+
 pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
     unsafe { CStr::from_ptr(p) }.to_bytes()
 }
+
 pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
     let cfg = unsafe { &*agent_config() };
-    let lists = [&cfg.allow_process, &cfg.deny_process];
-    let [allow, deny] = lists.map(|s| unsafe { bytes(s.as_ptr()) });
     return_if!(cfg.invalid_process_filter, true);
+    let [allow, deny] =
+        [&cfg.allow_process, &cfg.deny_process].map(|s| unsafe { bytes(s.as_ptr()) });
     return_if!(allow.is_empty() && deny.is_empty(), false);
     #[cfg(target_os = "linux")]
     let fallback = unsafe { program_invocation_short_name };
@@ -69,43 +70,43 @@ fn process_filter() {
 
 pub(super) const CONTROL: &CStr = c"bpftime_agent_control";
 type Control = unsafe extern "C" fn(Args);
-use bpftime_attach_base::suppress_callbacks;
+
 #[no_mangle]
 pub(super) static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
+
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".fini_array")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_term_func")]
 static FINI: extern "C" fn() = fini;
-#[cfg(not(test))]
-extern "C" fn fini() {
-    return_if!(STATE.load(Acquire) == IDLE);
+
+// Trace end takes the published trace and leave_shm removes only our PID.
+// A publisher overtaken by exit repeats this after its last write.
+pub(super) extern "C" fn fini() {
+    // Raw clone children do not run pthread_atfork callbacks.
+    #[cfg(target_os = "linux")]
+    stop_agent_ipc();
+    return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
+    unsafe { process_attach_callbacks_suppressed.store(true, Release) };
     let pid = getpid();
-    if child(pid) {
-        // Never wait on an inherited updater or tear down parent backends.
-        return_if!(ACTIVE.swap(0, AcqRel) != pid);
-    } else {
-        let clock = || clock(if cfg!(target_os = "macos") { 6 } else { 1 });
-        let start = clock();
-        let wait = || clock().wrapping_sub(start) < 1_000_000_000 && sched_yield() == 0;
-        let drained = exit(pthread_self(), || start != 0 && wait());
-        STATE.store(EXITING, Release);
-        #[cfg(target_os = "linux")]
-        stop_agent_ipc();
-        ACTIVE.store(0, Release);
-        unsafe { bpftime_attach_base::process_attach_callbacks_suppressed.store(true, Release) };
-        return_if!(!drained);
-        #[cfg(target_os = "linux")]
+    let active = ACTIVE.swap(0, AcqRel);
+
+    // A fork child owns at most its own slot, never the parent's trace.
+    let published = OWNER.load(Acquire) == pid;
+    return_if!(!published && active != pid);
+    #[cfg(target_os = "linux")]
+    if published {
         bpftime_trace_end();
-        return_if!(CTX.load(Acquire).is_null());
     }
     leave_shm(pid, false);
 }
 
+// The first force_reinit wins. Apply overrides only after admission.
 fn values<'a>(args: &'a [u8], key: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
     args.split(|b| matches!(b, b';' | b' ' | b'\t'))
         .filter_map(|s| s.strip_prefix(key))
 }
+
 #[cfg(feature = "cuda")]
 #[inline(never)]
 fn set(args: &[u8], key: &'static [u8], name: &CStr) {
@@ -116,15 +117,17 @@ fn set(args: &[u8], key: &'static [u8], name: &CStr) {
         unsafe { setenv(name.as_ptr(), buf.as_ptr().cast(), 1) };
     }
 }
+
 pub(super) fn update_session(data: Option<&[u8]>) -> i32 {
     return_if!(child(getpid()), INVALID);
     let apply = || data.map_or_else(|| detach(CTX.load(Acquire)), refresh);
-    run(pthread_self(), apply)
+    run(UPDATING, apply)
 }
+
 fn refresh(_data: &[u8]) -> i32 {
-    with_shm_lock(|| unsafe {
+    with_shm_lock(|| {
         let ctx = CTX.load(Acquire);
-        if let Some(Err(rc)) = ctx.is_null().then(|| open_shm()) {
+        if let Some(Err(rc)) = ctx.is_null().then(|| unsafe { open_shm() }) {
             return rc;
         }
         #[cfg(feature = "cuda")]
@@ -136,67 +139,67 @@ fn refresh(_data: &[u8]) -> i32 {
         // The last registered backend distinguishes a pinned partial setup.
         if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
             let rc = detach(ctx);
-            return if rc == 0 { arm(ctx) } else { rc };
+            return_if!(rc != 0, rc);
+            return unsafe { arm(ctx) };
         }
         let rc = bpftime_attach_ctx_destroy(ctx);
         return_if!(rc < 0, rc);
         let ctx = bpftime_attach_ctx_create();
         CTX.store(ctx, Release);
-        return_if!(!ctx.is_null() && initialize(ctx).is_some(), 0);
+        return_if!(!ctx.is_null() && unsafe { initialize(ctx) }.is_some(), 0);
         // Busy callbacks pin both the mapping and the context for a retry.
         let rc = bpftime_attach_ctx_destroy(ctx);
         return_if!(rc < 0, rc);
         CTX.store(null_mut(), Release);
-        bpftime_destroy_global_shm();
+        unsafe { bpftime_destroy_global_shm() };
         INVALID
     })
 }
+
 unsafe fn initialize(ctx: Ptr) -> Option<()> {
     // Registration and initial arming share exclusive access to the new context.
-    unsafe {
-        #[cfg(feature = "bpftime_frida")]
-        (bpftime_frida::register(ctx) >= 0).then_some(())?;
-        #[cfg(feature = "bpftime_inline_hook")]
-        (bpftime_inline_hook::register(ctx) >= 0).then_some(())?;
-        #[cfg(feature = "bpftime_trap")]
-        (bpftime_trap::register(ctx) >= 0).then_some(())?;
-        #[cfg(feature = "cuda")]
-        core::ptr::NonNull::new(bpftime_nv_attach_impl::bpftime_cuda_factory(ctx))?;
-        #[cfg(feature = "rocm")]
-        (bpftime_rocm_register(ctx) >= 0).then_some(())?;
-        #[cfg(target_os = "linux")]
-        (bpftime_trace_register(ctx) >= 0).then_some(())?;
-        (arm(ctx) == 0).then_some(())
-    }
+    #[cfg(feature = "bpftime_frida")]
+    (unsafe { bpftime_frida::register(ctx) } >= 0).then_some(())?;
+    #[cfg(feature = "bpftime_inline_hook")]
+    (unsafe { bpftime_inline_hook::register(ctx) } >= 0).then_some(())?;
+    #[cfg(feature = "bpftime_trap")]
+    (unsafe { bpftime_trap::register(ctx) } >= 0).then_some(())?;
+    #[cfg(feature = "cuda")]
+    core::ptr::NonNull::new(unsafe { bpftime_nv_attach_impl::bpftime_cuda_factory(ctx) })?;
+    #[cfg(feature = "rocm")]
+    (unsafe { bpftime_rocm_register(ctx) } >= 0).then_some(())?;
+    #[cfg(target_os = "linux")]
+    (unsafe { bpftime_trace_register(ctx) } >= 0).then_some(())?;
+    (unsafe { arm(ctx) } == 0).then_some(())
 }
+
 unsafe fn arm(ctx: Ptr) -> i32 {
-    unsafe {
-        let (old, mut failed) = (suppress_callbacks(true), 0);
-        let rc = bpftime_attach_ctx_init_from_handlers(ctx, &mut failed);
-        suppress_callbacks(old);
-        let pid = getpid();
-        if rc < 0 || !bpftime_agent_pid(pid, true) {
-            bpftime_attach_ctx_destroy_all(ctx);
-            return if rc < 0 { rc } else { -11 };
-        }
-        ACTIVE.store(pid, Release);
-        if failed == 0 {
-            log_emit(2, b"Attach successfully");
-        } else {
-            let mut buf = [0; 80];
-            let suffix = " handler(s) not instantiated";
-            let msg = message(&mut buf, "Attach finished with ", failed, suffix);
-            log_emit(3, msg);
-        }
-        // Negative until first publication. A shared PID slot can survive execve.
-        if OWNER.swap(pid, AcqRel) < 0 {
-            #[cfg(target_os = "linux")]
-            bpftime_trace_start();
-            setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
-        }
-        0
+    let old = unsafe { suppress_callbacks(true) };
+    let failed = ctx_run(ctx, 0, -1);
+    unsafe { suppress_callbacks(old) };
+    let pid = getpid();
+    if failed < 0 || !bpftime_agent_pid(pid, true) {
+        bpftime_attach_ctx_destroy_all(ctx);
+        return if failed < 0 { failed } else { -11 };
     }
+
+    ACTIVE.store(pid, Release);
+    // ctx_run already logs the count, descriptor and error for failed handlers.
+    if failed == 0 {
+        unsafe { log_emit(2, b"Attach successfully") };
+    }
+
+    // A shared PID slot can survive execve. Publish ownership after trace start.
+    return_if!(OWNER.load(Acquire) >= 0, 0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        bpftime_trace_start()
+    };
+    OWNER.store(pid, Release);
+    unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+    0
 }
+
 #[no_mangle]
 pub(super) unsafe extern "C" fn bpftime_agent_control(data: Args) {
     bpftime_agent_injected.store(true, Release);
@@ -210,6 +213,7 @@ pub(super) unsafe extern "C" fn bpftime_agent_control(data: Args) {
         forward_refresh(args);
     }
 }
+
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
     bpftime_agent_injected.store(true, Release);
@@ -226,20 +230,22 @@ unsafe fn start_agent(data: Args) -> bool {
     let other = next(CONTROL);
     #[cfg(target_os = "linux")]
     let other = if other.is_null() { resident() } else { other };
+    // Only the matching control symbol from another loaded object is callable.
     if !other.is_null() && other != bpftime_agent_control as Ptr {
         unsafe { core::mem::transmute::<Ptr, Control>(other)(data) };
         return false;
     }
+
     let rc = run(STARTING, || {
         let rc = refresh(args);
         // A failed teardown pins the library. A co-preloaded server can create SHM later.
-        let pinned = rc == 0 || !CTX.load(Acquire).is_null();
+        let pinned = !CTX.load(Acquire).is_null();
         #[cfg(target_os = "linux")]
         if pinned || rc == -linux::ENOENT && !bpftime_agent_injected.load(Acquire) {
             return_if!(start_agent_ipc(), 0);
         }
         return_if!(pinned, 0);
-        INVALID
+        rc
     });
     return_if!(rc != BUSY, rc == 0);
     #[cfg(target_os = "linux")]
@@ -256,18 +262,21 @@ unsafe fn start_agent(data: Args) -> bool {
 #[used]
 #[link_section = "__DATA,__mod_init_func"]
 static INIT: extern "C" fn() = start_preload;
+
 #[cfg(not(test))]
 pub(super) extern "C" fn start_preload() {
     // The Darwin initializer can run before the runtime snapshots the environment.
     #[cfg(target_os = "macos")]
-    unsafe {
-        let cfg = agent_config();
-        bootstrap(&mut *cfg.cast_mut());
-        return_if!(skip_agent(None) || bpftime_rs_shm_status((*cfg).global_shm_name.as_ptr()) != 0);
+    {
+        let cfg = unsafe { &mut *agent_config().cast_mut() };
+        bootstrap(cfg);
+        let name = cfg.global_shm_name.as_ptr();
+        return_if!(skip_agent(None) || unsafe { bpftime_rs_shm_status(name) } != 0);
     }
     bpftime_agent_injected.store(false, Release);
     unsafe { start_agent(c"".as_ptr()) };
 }
+
 #[cfg(target_os = "linux")]
 #[no_mangle]
 extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_ffi::Hook>) {
@@ -276,6 +285,7 @@ extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_f
         unsafe { start_agent(c"".as_ptr()) };
     }
 }
+
 #[cfg(feature = "cuda")]
 #[no_mangle]
 unsafe extern "C" fn __cudaRegisterFatBinary(fatbin: Ptr) -> Ptr {
@@ -283,6 +293,7 @@ unsafe extern "C" fn __cudaRegisterFatBinary(fatbin: Ptr) -> Ptr {
     return_if!(orig.is_null(), null_mut());
     unsafe { core::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> Ptr>(orig)(fatbin) }
 }
+
 #[cfg(all(feature = "rocm", not(test)))]
 #[no_mangle]
 unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client: Ptr) -> Ptr {
@@ -299,7 +310,85 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
     extern "C" fn fini() {
         update_session(None);
     }
-    let enabled = env(c"BPFTIME_ROCM_ATTACH", |v| v == Some(b"1"));
-    return_if!(!enabled, null_mut());
+    return_if!(env(c"BPFTIME_ROCM_ATTACH", |v| v != Some(b"1")), null_mut());
     unsafe { configure_rocm_profiler(version, client, init, fini) }
+}
+
+#[test]
+fn exit_during_update() {
+    extern crate std;
+    // Shutdown permanently closes the listener. Isolate it from the concurrent
+    // bind/retry test and the test runner's process-wide runtime state.
+    if std::env::var_os("BPFTIME_TEST_EXIT").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "loader::exit_during_update"])
+            .env("BPFTIME_TEST_EXIT", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    // Pause the initial publisher before arming. Exit must also reclaim a
+    // real PID slot registered after it observed the incomplete startup.
+    let pid = getpid();
+    std::env::set_var(
+        "BPFTIME_GLOBAL_SHM_NAME",
+        std::format!("bpftime-exit-{pid}"),
+    );
+    unsafe { bpftime_initialize_global_shm(0) };
+    assert!(bpftime_global_shm_is_initialized());
+    let registered = || {
+        unsafe { pid_slots(false) }
+            .unwrap()
+            .iter()
+            .any(|slot| slot.load(Acquire) == pid)
+    };
+    assert_eq!(
+        run(STARTING, || {
+            std::thread::spawn(|| fini()).join().unwrap();
+            let rc = refresh(b"");
+            assert!(registered());
+            #[cfg(target_os = "linux")]
+            assert!(!start_agent_ipc());
+            rc
+        }),
+        0
+    );
+    assert_eq!(STATE.load(Acquire), EXITING);
+    assert_eq!(ACTIVE.load(Acquire), 0);
+    assert!(!registered());
+    unsafe { bpftime_destroy_global_shm() };
+    unsafe { bpftime_remove_global_shm() };
+
+    STATE.store(IDLE, SeqCst);
+    let (ready, started) = std::sync::mpsc::channel();
+    let (finish, waiting) = std::sync::mpsc::channel();
+    assert_eq!(run(STARTING, || 0), 0);
+    let worker = std::thread::spawn(move || {
+        run(UPDATING, || {
+            ready.send(()).unwrap();
+            waiting.recv().unwrap();
+            0
+        })
+    });
+    started.recv().unwrap();
+    assert_eq!(run(UPDATING, || unreachable!()), BUSY);
+    fini();
+    assert_eq!(STATE.load(Acquire), EXITING);
+    finish.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), 0);
+    assert_eq!(STATE.load(Acquire), EXITING);
+
+    STATE.store(IDLE, SeqCst);
+    assert_eq!(run(STARTING, || 0), 0);
+    run(UPDATING, || {
+        assert!(child(getpid() + 1));
+        assert_eq!(run(UPDATING, || unreachable!()), BUSY);
+        fini();
+        0
+    });
+    fini();
+    assert_eq!(run(UPDATING, || unreachable!()), INVALID);
+    assert_eq!(STATE.load(Acquire), EXITING);
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::{elf, Id, Path};
+use super::{elf, Addr, Id, Path};
 pub use crate::sys::{
     invoke, raw, Hook, MappedRegion, OwnedFd, EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC,
     ENOSYS, EOPNOTSUPP,
@@ -105,4 +105,50 @@ pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
         let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
         bias.checked_add(elf::symbol(bytes, name.to_bytes_with_nul())?)
     }
+}
+
+pub type Argv = *mut super::Str;
+pub type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
+pub type Start = unsafe extern "C" fn(Main, i32, Argv, Addr, Addr, Addr, Addr) -> i32;
+
+/// Resolve RTLD_NEXT in the interposing object. The server prepares before
+/// libc startup. The other libraries defer initialization until host main.
+#[macro_export]
+macro_rules! preload_main {
+    ($lookup:path $(, before = $prepare:expr)? $(, main = $original:ident, $skip:expr, $init:expr)?) => {
+        $(
+            use $crate::linux::Argv;
+            static $original: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+            #[no_mangle]
+            unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: Argv, envp: Argv) -> i32 {
+                $init;
+                let main: $crate::linux::Main = unsafe { transmute($original.load(Acquire)) };
+                unsafe { main(argc, argv, envp) }
+            }
+        )?
+
+        #[no_mangle]
+        unsafe extern "C" fn __libc_start_main(
+            main: $crate::linux::Main,
+            argc: i32,
+            argv: $crate::linux::Argv,
+            init: $crate::Addr,
+            fini: $crate::Addr,
+            rtld_fini: $crate::Addr,
+            stack: $crate::Addr,
+        ) -> i32 {
+            let symbol = unsafe { $lookup(usize::MAX as $crate::Addr, c"__libc_start_main".as_ptr()) };
+            let start: Option<$crate::linux::Start> = unsafe { core::mem::transmute(symbol) };
+            let start = $crate::some_or_return!(start, -1);
+            $($prepare;)?
+            $(
+                $original.store(main as $crate::Addr, Release);
+                let arg = (argc > 0 && !argv.is_null() && !unsafe { (*argv).is_null() })
+                    .then(|| unsafe { CStr::from_ptr(*argv) });
+                let main = if $skip(arg) { main } else { bpftime_hooked_main };
+            )?
+            unsafe { start(main, argc, argv, init, fini, rtld_fini, stack) }
+        }
+    };
 }
