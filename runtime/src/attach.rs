@@ -85,27 +85,28 @@ impl Dispatch {
         let [entry, ret, filter, replacement] = UPROBE_TYPES;
         let mut leave = false;
         // The adapter owns this callback frame until all phases finish.
-        self.with_lease(|| unsafe {
-            let previous = (&raw mut (*state).ip).replace(ip);
+        self.with_lease(|| {
             let set = cb.set.take();
-            let saved = core::mem::replace(&mut (*state).override_cb, cb);
+            // SAFETY: save values, never a borrow spanning a nested callback.
+            let previous = unsafe { (&raw mut (*state).ip).replace(ip) };
+            let saved = unsafe { (&raw mut (*state).override_cb).replace(cb) };
             let extra = (kind == entry && set.is_some()).then_some(filter);
             for phase in core::iter::once(kind).chain(extra) {
                 if phase == filter {
-                    (*state).override_cb.set = set;
+                    unsafe { (*state).override_cb.set = set };
                 }
                 self.each(|ty, run, data| {
                     leave |= ty == ret;
                     return_if!(ty != phase && !(phase == filter && ty == replacement));
                     let (mut copy, mut out) = (regs(), 0);
-                    let rc = run(data, copy.as_mut_ptr().cast(), size_of_val(&copy), &mut out);
+                    let ctx = copy.as_mut_ptr().cast();
+                    let rc = unsafe { run(data, ctx, size_of_val(&copy), &mut out) };
                     if ty == replacement && rc >= 0 {
-                        override_value(0, out);
+                        unsafe { override_value(0, out) };
                     }
                 });
             }
-            (*state).override_cb = saved;
-            (*state).ip = previous;
+            unsafe { ((*state).override_cb, (*state).ip) = (saved, previous) };
         });
         leave
     }
@@ -143,38 +144,36 @@ impl<T: Default> Points<T> {
         let id = self.serial.get().checked_add(1).ok_or(-ENOMEM as i32)?;
         let existing = self.targets().find(|p| p.key == key);
         let m = local(Member(AtomicPtr::default(), id, ty, callback))?.as_ptr();
-        unsafe {
-            let ptr = match existing {
-                Some(p) => p.into(),
-                None => local(Target {
-                    key,
-                    ..Default::default()
-                })
-                .inspect_err(|_| discard(m))?,
-            };
-            let p = ptr.as_ref();
-            let d = &p.calls;
-            let last = d.members().last().map(|(_, m)| m);
-            let (rc, retained) = if last.is_none() && d.active.busy() {
-                (-EBUSY as i32, false)
-            } else if d.members().any(|(_, m)| m.2 == ty) {
-                (0, false)
-            } else {
-                arm(&mut *p.state.get(), d, last.map(|m| m.2))
-            };
-            match (existing, rc >= 0 || retained) {
-                (None, true) => p.next.set(self.first.replace(ptr.as_ptr())),
-                (None, false) => discard(ptr.as_ptr()),
-                _ => {}
-            }
-            if rc < 0 {
-                discard(m);
-                return Err(rc);
-            }
-            last.map_or(&d.head, |m| &m.0).store(m, Release);
-            self.serial.set(id);
-            Ok(id)
+        let ptr = match existing {
+            Some(p) => p.into(),
+            None => local(Target {
+                key,
+                ..Default::default()
+            })
+            .inspect_err(|_| unsafe { discard(m) })?,
+        };
+        let p = unsafe { ptr.as_ref() };
+        let d = &p.calls;
+        let last = d.members().last().map(|(_, m)| m);
+        let (rc, retained) = if last.is_none() && d.active.busy() {
+            (-EBUSY as i32, false)
+        } else if d.members().any(|(_, m)| m.2 == ty) {
+            (0, false)
+        } else {
+            arm(unsafe { &mut *p.state.get() }, d, last.map(|m| m.2))
+        };
+        match (existing, rc >= 0 || retained) {
+            (None, true) => p.next.set(self.first.replace(ptr.as_ptr())),
+            (None, false) => unsafe { discard(ptr.as_ptr()) },
+            _ => {}
         }
+        if rc < 0 {
+            unsafe { discard(m) };
+            return Err(rc);
+        }
+        last.map_or(&d.head, |m| &m.0).store(m, Release);
+        self.serial.set(id);
+        Ok(id)
     }
     pub unsafe fn detach(&self, id: i32, disarm: impl FnOnce(&mut T, i32, bool) -> i32) -> i32 {
         for p in self.targets() {
@@ -212,12 +211,10 @@ impl<T: Default> Points<T> {
                 continue;
             }
             found = true;
-            unsafe {
-                disarm(&mut *p.state.get());
-                while let Some(m) = cursor.as_ref() {
-                    let p = core::mem::replace(&mut cursor, m.0.load(Relaxed));
-                    discard(p);
-                }
+            disarm(unsafe { &mut *p.state.get() });
+            while let Some(m) = unsafe { cursor.as_ref() } {
+                let p = core::mem::replace(&mut cursor, m.0.load(Relaxed));
+                unsafe { discard(p) };
             }
         }
         found.then_some(()).ok_or(MISSING)

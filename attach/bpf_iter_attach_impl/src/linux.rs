@@ -19,7 +19,7 @@ use bpftime_runtime::{btf::ITER_TASK, TaskStruct};
 use core::mem::offset_of;
 use registry::{Lease, PROGRAM};
 type Ptr = *mut u8;
-use bpftime_attach_common::linux::MappedRegion;
+use bpftime_attach_common::linux::{MappedRegion, OwnedFd};
 #[allow(unsafe_code)]
 fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
     let pid = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
@@ -123,9 +123,8 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
         task: null_mut(),
         tid: 0,
     };
-    let cursor = &raw mut seq;
     let mut meta = Meta {
-        seq: cursor,
+        seq: null_mut(),
         session: SESSION.fetch_add(1, Relaxed),
         number: 0,
     };
@@ -139,10 +138,11 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
         };
         return_if!(tid > 0 && task.is_none());
         let task_ptr = task.as_mut().map_or(null_mut(), core::ptr::from_mut);
-        unsafe {
-            (*cursor).tid = tid;
-            (*cursor).task = task_ptr;
-        }
+        seq.tid = tid;
+        seq.task = task_ptr;
+        // Refresh both pointers after updating the cursor for this record.
+        let cursor = &raw mut seq;
+        meta.seq = cursor;
         let mut ctx = Context {
             meta: &raw mut meta,
             task: task_ptr.cast(),
@@ -155,22 +155,19 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     return_if!(rc < 0, Err(rc));
     // A fresh anonymous descriptor starts at offset zero. Positional writes
     // leave it there, ready for read(2), even on a partial write.
-    let fd = unsafe { linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0) };
-    return_if!(fd < 0, Err(fd as i32));
-    let used = unsafe { (*cursor).used };
+    let fd = unsafe { linux!(319, 279, c"iter/task".as_ptr(), 1, 0, 0, 0, 0) } as i32;
+    let file = unsafe { OwnedFd::from_raw(fd) }.ok_or(fd)?;
     let mut done = 0;
-    while done < used {
-        let n = unsafe { linux!(18, 68, fd, buf.as_ptr().add(done), used - done, done, 0, 0) };
+    while done < seq.used {
+        let src = buf.as_ptr().wrapping_add(done);
+        let n = unsafe { linux!(18, 68, fd, src, seq.used - done, done, 0, 0) };
         if n == -4 {
             continue;
         }
-        if n <= 0 {
-            unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) };
-            return Err(if n == 0 { -5 } else { n as i32 });
-        }
+        return_if!(n <= 0, Err(if n == 0 { -5 } else { n as i32 }));
         done += n as usize;
     }
-    Ok(fd as i32)
+    Ok(file.into_raw())
 }
 
 /// # Safety

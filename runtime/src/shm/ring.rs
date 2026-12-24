@@ -120,7 +120,7 @@ impl RingView {
         let (ref ring, tail, _, claims) = parts;
         #[cfg(target_os = "linux")]
         let owner = (crate::sys::os::procfs::pid_namespace() << 32)
-            | ((unsafe { crate::local_identity() } as u32 as u64) << 1)
+            | ((crate::local_identity() as u32 as u64) << 1)
             | 1;
         #[cfg(not(target_os = "linux"))]
         let owner = 1;

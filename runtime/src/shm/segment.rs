@@ -129,7 +129,7 @@ impl Mapped {
     pub fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
-        let guard = self.lock.try_lock_bounded(255)?;
+        let guard = self.lock.acquire_with_retries(255).ok()?;
         let mut start = self.arena.start;
         let mut end = start;
         while let Some(word) = self.word(end) {
@@ -164,7 +164,7 @@ pub fn deallocate(p: *mut u8) {
     let Some(h) = mapped() else { return };
     let off = p.addr().wrapping_sub(h.offset(0).addr());
     return_if!(off < h.arena.start + 16 || off >= h.arena.end);
-    let guard = h.lock.try_lock_bounded(255);
+    let guard = h.lock.acquire_with_retries(255).ok();
     let owner = guard.as_ref().and_then(|_| h.word(off - 8));
     if let Some(word) = owner.and_then(|o| h.word(o.load(Relaxed) as usize)) {
         word.store(word.load(Acquire) & !1, Release);
@@ -183,7 +183,7 @@ pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
         let (lock, ready, executing) = s.flags(idx)?;
         let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
         return_if!(!available(), None);
-        let guard = lock.take().filter(|_| available())?;
+        let guard = lock.take_if(available)?;
         if ready.load(Acquire) != 0 {
             executing.store(0, Relaxed);
             ready.store(0, Release);

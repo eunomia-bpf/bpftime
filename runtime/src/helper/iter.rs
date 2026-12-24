@@ -27,8 +27,7 @@ fn active_seq() -> Result<*mut Seq, i64> {
 fn append(seq: u64, write: impl FnOnce(usize, usize) -> i64) -> i64 {
     let s = status!(active_seq());
     return_if!(seq != s as u64, -EINVAL);
-    let out = unsafe { (*s).out };
-    let used = unsafe { (*s).used };
+    let (out, used) = unsafe { ((*s).out, (*s).used) };
     let remaining = CAP.saturating_sub(used);
     let n = write(out.wrapping_add(used) as usize, remaining);
     return_if!(n <= 0, n);
@@ -49,13 +48,7 @@ pub(crate) extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64
     }) as u64
 }
 
-pub(crate) unsafe extern "C" fn seq_printf(
-    seq: u64,
-    fmt: u64,
-    size: u64,
-    data: u64,
-    len: u64,
-) -> i64 {
+pub(crate) extern "C" fn seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: u64) -> i64 {
     append(seq, |out, remaining| {
         return_if!(
             size == 0 || !valid_buffer(fmt, size) || !valid_args(len),
