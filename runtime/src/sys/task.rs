@@ -37,8 +37,8 @@ pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 #[repr(C)]
 #[derive(Default)]
 pub struct Override {
-    pub set: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64, u64)>,
-    pub data: *mut core::ffi::c_void,
+    pub set: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+    pub data: *mut c_void,
 }
 #[repr(C)]
 pub struct Callbacks {
@@ -47,10 +47,10 @@ pub struct Callbacks {
     pub depth: u32,
     pub suppressed: bool,
     pub generation: u64,
-    pub signal: *mut core::ffi::c_void,
+    pub signal: *mut c_void,
     pub signal_depth: u32,
     pub cpu_context: *const u64,
-    pub next_callback: *mut core::ffi::c_void,
+    pub next_callback: *mut c_void,
 }
 
 pub(crate) struct Process {
@@ -68,16 +68,6 @@ pub(crate) struct Process {
 // Only the winner of the comm claim writes path, before publishing the basename.
 unsafe impl Sync for Process {}
 pub(crate) static PROCESS: Process = unsafe { core::mem::zeroed() };
-impl Process {
-    // Credentials may change even between events on the same thread.
-    pub fn uid_gid(&self) -> u64 {
-        unsafe extern "C" {
-            safe fn getuid() -> u32;
-            safe fn getgid() -> u32;
-        }
-        (u64::from(getgid()) << 32) | u64::from(getuid())
-    }
-}
 record!(PerfSample {
     pid: i32, tid: i32, fsbase: u64, stack_rsp: usize, stack_data: *const u8, stack_len: usize, comm: *const c_char, ktime_ns: u64,
     has_cookie: bool, attach_cookie: u64, func_ip: u64,
@@ -88,10 +78,10 @@ record!(StackBounds {
     hi: usize
 });
 record!(ProbeWindow {
-    base: usize,
-    len: usize,
-    prev: usize,
-    storage: [u8; 512]
+    base: usize = 0,
+    len: usize = 0,
+    prev: usize = 0,
+    storage: [u8; 512] = [0; 512]
 });
 pub struct ThreadState {
     pub task: TaskStruct,
@@ -153,10 +143,8 @@ core::arch::global_asm!(
 fn local() -> Option<&'static Local> {
     // Only this thread and its signal handlers see the aligned TLS word.
     let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
-    let mut p = guard.load(Acquire);
-    if p.is_null() {
-        p = claim(guard);
-    }
+    let p = guard.load(Acquire);
+    let p = if p.is_null() { claim(guard) } else { p };
     // Only a claimed slot can be dereferenced, including after a lost claim.
     return_if!(p == core::ptr::dangling_mut(), None);
     unsafe { p.as_ref() }
@@ -176,24 +164,23 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
     }
     let key = core::ptr::from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
-    let tid = match super::os::tid() as i32 {
-        t @ 1.. => t as u32,
-        _ => return null_mut(),
-    };
+    let tid = super::os::tid();
+    #[cfg(target_os = "linux")]
+    return_if!(tid as i32 <= 0, null_mut());
+    // Darwin claims by TLS address and leaves TID lookup lazy.
+    #[cfg(target_os = "macos")]
+    let tid = 0;
     let first = ((key >> 12) ^ (key >> 3)) % THREADS.len();
-    for slot in THREADS.iter().cycle().skip(first).take(THREADS.len()) {
+    let (before, after) = THREADS.split_at(first);
+    for slot in after.iter().chain(before) {
         let tag = &slot.owner;
         let old = tag.load(Acquire);
         #[cfg(target_os = "linux")]
         let next = {
-            if old != 0 {
-                // Only ESRCH proves death. Compare the generation too in case
-                // another claimant recycled this TID during tgkill.
-                let nr = if super::os::X86 { 234 } else { 131 };
-                let args = [crate::local_pid() as usize, old as u32 as usize, 0, 0, 0, 0];
-                if old as u32 == tid || unsafe { super::raw(nr, args) } != -3 {
-                    continue;
-                }
+            // Only ESRCH proves death. Compare the generation too in case
+            // another claimant recycled this TID during tgkill.
+            if old != 0 && (old as u32 == tid || !super::os::thread_dead(old as u32)) {
+                continue;
             }
             next_owner(old, tid)
         };
@@ -210,10 +197,7 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
         unsafe {
             p.write_bytes(0, 1);
             (*p).execution.init();
-            #[cfg(target_os = "linux")]
-            {
-                (*(*p).helpers.get()).tid = tid;
-            }
+            (*(*p).helpers.get()).tid = tid;
         }
         guard.store(p, Release);
         return p;

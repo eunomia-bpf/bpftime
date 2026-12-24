@@ -377,20 +377,16 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
 #[cfg(target_os = "linux")]
 mod posix {
     use super::{linux, Data, Fd};
-    use crate::sys::os::{at, X86};
+    use bpftime_attach_common::linux::O_CLOEXEC;
     use core::ffi::CStr;
-    fn open(path: &CStr, flags: usize, mode: usize) -> isize {
-        unsafe { at(if X86 { 257 } else { 56 }, path, flags | 0o2000000, mode) }
+    pub(super) fn open(path: &CStr, flags: i32, mode: u32) -> i32 {
+        // Unlike OwnedFd::open, creation needs a mode and a precise -EEXIST.
+        let flags = flags | O_CLOEXEC;
+        unsafe { linux!(257, 56, -100isize, path.as_ptr(), flags, mode, 0, 0) as i32 }
     }
-    pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-        // O_NOFOLLOW matches shm_open. open() always supplies O_CLOEXEC.
-        let arm = cfg!(target_arch = "aarch64");
-        let nofollow = if arm { 0o100000 } else { 0o400000 };
-        let flags = if create { 0o302 } else { 2 * usize::from(!ro) };
-        open(path, flags | nofollow, 0o600) as i32
-    }
+
     pub fn unlink(path: &CStr) -> i32 {
-        unsafe { at(if X86 { 263 } else { 35 }, path, 0, 0) as i32 }
+        unsafe { linux!(263, 35, -100isize, path.as_ptr(), 0, 0, 0, 0) as i32 }
     }
     pub unsafe fn munmap(p: Data, len: usize) {
         unsafe { linux!(11, 215, p, len, 0, 0, 0, 0) };
@@ -417,7 +413,7 @@ mod posix {
     }
     fn flock(name: &[u8], op: usize) -> Option<FileLock> {
         let path = crate::shm::session::lock_path(name.strip_prefix(b"/").unwrap_or(name));
-        let fd = open(CStr::from_bytes_until_nul(&path).ok()?, 0o102, 0o666) as i32;
+        let fd = open(CStr::from_bytes_until_nul(&path).ok()?, 0o102, 0o666);
         return_if!(fd < 0, None);
         let file = Fd(fd);
         unsafe { linux!(91, 52, fd, 0o666, 0, 0, 0, 0) };
@@ -435,22 +431,28 @@ pub use posix::*;
 pub fn dead(pid: i32) -> bool {
     kill(pid, 0) < 0 && crate::host_errno() == 3
 }
-#[cfg(target_os = "macos")]
+// O_NOFOLLOW matches shm_open. Only the exclusive creator supplies O_CREAT.
 pub fn segment(path: &core::ffi::CStr, create: bool, ro: bool) -> i32 {
-    let flags = if create { 0xa02 } else { 2 * usize::from(!ro) };
-    unsafe {
-        let fd = shm_open(path.as_ptr().cast(), flags as i32, 0o600u32);
-        if fd < 0 {
-            -*super::errno()
-        } else if fcntl(fd, 2, 1i32) < 0 {
-            let e = -*super::errno();
-            drop(Fd(fd));
-            e
-        } else {
-            fd
-        }
+    let access = 2 * i32::from(!ro || create);
+    #[cfg(target_os = "linux")]
+    {
+        let arm = cfg!(target_arch = "aarch64");
+        let nofollow = if arm { 0o100000 } else { 0o400000 };
+        let flags = access | nofollow | if create { 0o300 } else { 0 };
+        posix::open(path, flags, 0o600)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let flags = access | if create { 0xa00 } else { 0 };
+        let fd = unsafe { shm_open(path.as_ptr().cast(), flags, 0o600u32) };
+        return_if!(fd < 0, -crate::host_errno());
+        return_if!(unsafe { fcntl(fd, 2, 1i32) } >= 0, fd);
+        let error = -crate::host_errno();
+        drop(Fd(fd));
+        error
     }
 }
+
 #[cfg(target_os = "macos")]
 pub fn unlink(path: &core::ffi::CStr) -> i32 {
     unsafe { shm_unlink(path.as_ptr().cast()) }

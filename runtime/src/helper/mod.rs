@@ -8,19 +8,6 @@ use crate::sys::{EINVAL, ENOSPC};
 use core::iter::Peekable;
 
 pub(crate) mod algorithms {
-    // A userspace target shares large register contexts (including writes).
-    // Kernel targets and short aliases use a zero-padded 64-byte copy. Outside
-    // the entry region, the verifier must ensure a replacement BPF stack
-    // context has 64 readable bytes: r1 carries no size (#699).
-    pub fn tail_context(ctx: u64, base: u64, len: usize, user: bool) -> usize {
-        match (ctx, len.saturating_sub(ctx.wrapping_sub(base) as usize)) {
-            (0, _) => 0,
-            (_, 0) => 64,
-            (_, n) if user => n,
-            (_, n) => n.min(64),
-        }
-    }
-
     // The rootless symbol table reserves 128 bytes at each function.
     pub const FSBASE: usize = 0xffff_ffff_8120_0700;
     pub const TLS_SET: usize = 0xffff_ffff_8120_0800;
@@ -34,7 +21,7 @@ pub(crate) mod algorithms {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::sys::os::{inode, procfs};
+    use crate::sys::os::{directory_inode, procfs};
     use crate::PROCESS;
     use core::ffi::CStr;
     use core::sync::atomic::Ordering::*;
@@ -59,11 +46,7 @@ pub(crate) mod identity {
 
     pub(crate) extern "C" fn cgroup_id(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
         return_if!(!PROCESS.fork_ready.load(Relaxed), 0);
-        let mut id = PROCESS.cgroup.load(Acquire);
-        if id == 0 {
-            id = read_cgroup().unwrap_or(u64::MAX);
-            PROCESS.cgroup.store(id, Release);
-        }
+        let id = procfs::cached(&PROCESS.cgroup, read_cgroup);
         return_if!(id == u64::MAX, 0);
         id
     }
@@ -96,7 +79,8 @@ pub(crate) mod identity {
         }
         bytes.for_each(drop);
         let name = CStr::from_bytes_until_nul(&path).ok()?;
-        (left > 0).then(|| inode(name, None))
+        return_if!(left == 0, None);
+        directory_inode(name)
     }
 
     fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
@@ -109,9 +93,7 @@ pub(crate) mod identity {
         field(&mut bytes, b"NSpid:")?;
         let line = bytes.take_while(|&b| b != b'\n');
         let mut line = line.skip_while(u8::is_ascii_whitespace).peekable();
-        if line.peek() == Some(&b'+') {
-            line.next();
-        }
+        line.next_if_eq(&b'+');
         let pid = super::decimal(&mut line, i32::MAX as usize).ok()?;
         return_if!(!matches!(line.next(), None | Some(0 | b' ' | b'\t')), None);
         (pid > 0).then_some(pid as u32)
@@ -137,8 +119,7 @@ fn pair(pid: u32, tid: u32) -> u64 {
 
 fn decimal(input: &mut Peekable<impl Iterator<Item = u8>>, max: usize) -> Result<usize, i64> {
     let mut n = 0usize;
-    while let Some(&b) = input.peek().filter(|b| b.is_ascii_digit()) {
-        input.next();
+    while let Some(b) = input.next_if(u8::is_ascii_digit) {
         n = n.saturating_mul(10).saturating_add(usize::from(b - b'0'));
         return_if!(n > max, Err(-EINVAL));
     }

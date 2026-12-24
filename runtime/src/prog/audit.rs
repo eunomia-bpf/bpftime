@@ -1,29 +1,33 @@
 // SPDX-License-Identifier: MIT
 pub(crate) use bpftime_vm::Insn;
 
-// LDDW pseudo map fd (1) and map value (2) both retain the map.
-// Its second word is payload even when it resembles an instruction.
-pub fn map_fds(mut words: impl Iterator<Item = Insn>, values: bool) -> impl Iterator<Item = i32> {
-    core::iter::from_fn(move || loop {
-        let i = words.next()?;
-        if i.code == 0x18 {
+// Keep the original PC for diagnostics. The second word of LDDW is
+// payload even when it resembles another instruction.
+fn instructions<T: core::borrow::Borrow<Insn>>(
+    words: impl Iterator<Item = T>,
+) -> impl Iterator<Item = (usize, T)> {
+    let mut words = words.enumerate();
+    core::iter::from_fn(move || {
+        let next = words.next()?;
+        if next.1.borrow().code == 0x18 {
             words.next();
-            return_if!(i.src() == 1 || (values && i.src() == 2), Some(i.imm));
         }
+        Some(next)
+    })
+}
+
+// LDDW pseudo map fd (1) and map value (2) both retain the map.
+pub fn map_fds(words: impl Iterator<Item = Insn>, values: bool) -> impl Iterator<Item = i32> {
+    instructions(words).filter_map(move |(_, i)| {
+        (i.code == 0x18 && (i.src() == 1 || values && i.src() == 2)).then_some(i.imm)
     })
 }
 
 // Only the program's private instruction copy is rewritten, before any audit.
 pub fn neutralize(code: &mut [Insn]) {
-    let mut words = code.iter_mut();
-    while let Some(i) = words.next() {
-        if i.code == 0x18 {
-            words.next(); // LDDW payload
-        } else if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
-            *i = Insn {
-                code: 0x95,
-                ..Insn::default()
-            };
+    for (_, i) in instructions(code.iter_mut()) {
+        if i.code == 0x85 && i.src() == 0 && i.imm == 0xbad2310 {
+            *i = bpftime_vm::insn(0x95, 0, 0, 0);
         }
     }
 }
@@ -45,14 +49,9 @@ pub(crate) fn inspect(
     let required = if signal { SIGNAL_SAFE } else { REGISTERED };
     let mut rejected = insns.len();
     let mut bits = if rejected == 0 { 0 } else { ELIGIBLE };
-    let mut words = insns.enumerate();
-    while let Some((pc, call)) = words.next() {
+    for (pc, call) in instructions(insns) {
+        // CALLX ends the ordinary audit but cannot enter a signal callback.
         match call.code {
-            0x18 => {
-                words.next(); // LDDW payload
-                continue;
-            }
-            // CALLX ends the ordinary audit but cannot enter a signal callback.
             0x8d => return (if signal { rejected.min(pc) } else { rejected }, 0),
             0x85 if call.src() == 0 => (),
             0x85 if signal => {
@@ -75,21 +74,6 @@ pub(crate) fn inspect(
         }
     }
     (rejected, bits)
-}
-
-// Return the rejected PC, count on success or -1 if host JIT is unavailable.
-pub fn validate(
-    words: impl ExactSizeIterator<Item = Insn> + Clone,
-    helpers: &[u8],
-    signal: bool,
-    vm: Option<&[u8]>,
-    external: bool,
-) -> (i64, u8) {
-    // Unaudited native and device code cannot enter traps.
-    return_if!(external, (-1, 0));
-    let (pc, bits) = inspect(words.clone(), helpers, signal);
-    let fallback = vm.is_some() && pc == words.len() && !ubpf_jit_safe(words);
-    (if fallback { -1 } else { pc as i64 }, bits)
 }
 
 // uBPF native code has no instruction budget. JA32 uses imm, other jumps use
