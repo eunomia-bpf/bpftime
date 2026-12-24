@@ -30,28 +30,26 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
         }
         _ => {}
     }
-    let matches: Vec<i32> = proc_ids("/proc")
-        .filter(|_| cfg!(target_os = "linux"))
-        .filter_map(|(pid, path)| {
-            let name = fs::read(path.join("comm")).ok()?;
-            (name.split(|&c| c == b'\n').next()? == comm.as_bytes()).then_some(pid)
-        })
-        .collect();
-    let name = comm.to_string_lossy();
+    let mut matches = Vec::new();
+    for (pid, line) in proc_ids("/proc", "comm").filter(|_| cfg!(target_os = "linux")) {
+        if line.split(|&b| b == b'\n').next() == Some(comm.as_bytes()) {
+            matches.push(pid);
+        }
+    }
+    let query = format!("--pidof {}", comm.to_string_lossy());
     let count = matches.len();
-    return_if!(
-        count == 0,
-        Err(format!("trace: no process matched --pidof {name}"))
-    );
+    if matches.is_empty() {
+        return Err(format!("trace: no process matched {query}"));
+    }
     if let [pid] = matches.as_slice() {
-        log!("info", "Resolved --pidof {name} -> pid {pid}");
+        log!("info", "Resolved {query} -> pid {pid}");
         return Ok(*pid);
     }
     for p in matches {
         log!("error", "matched pid={p}")
     }
     Err(format!(
-        "trace: --pidof {name} matched {count} processes, please specify --pid instead"
+        "trace: {query} matched {count} processes, please specify --pid instead"
     ))
 }
 

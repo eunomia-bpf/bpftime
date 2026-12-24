@@ -106,7 +106,7 @@ pub use handler::{ring::*, storage::*, table::*};
 pub use helper::adapters::*;
 #[cfg(target_os = "linux")]
 pub use helper::iter::{Seq, CAP};
-pub use logger::{LogRecord, LogRing};
+pub use logger::{level as log_threshold, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{
     is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
 };

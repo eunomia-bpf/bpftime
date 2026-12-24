@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Acquire};
 use std::{os::unix::fs::chown, time::Duration};
 
 pub fn shm_path() -> CliResult<PathBuf> {
@@ -21,10 +22,9 @@ unsafe extern "C" {
 
 pub(super) fn ipc_socket() -> io::Result<UnixStream> {
     // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC. A successful call transfers ownership.
-    let stream = match socket(1, 1 | 0x80000, 0) {
-        ..0 => return Err(io::Error::last_os_error()),
-        fd => unsafe { UnixStream::from_raw_fd(fd) },
-    };
+    let fd = socket(1, 1 | 0x80000, 0);
+    return_if!(fd < 0, Err(io::Error::last_os_error()));
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
     let timeout = Some(Duration::from_secs(10));
     stream.set_write_timeout(timeout)?;
     stream.set_read_timeout(timeout)?;
@@ -88,10 +88,6 @@ pub fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
     Some((uid, gid))
 }
 
-fn ready(name: &OsStr) -> bool {
-    lifecycle_lock(name.as_bytes(), true).is_some()
-}
-
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Relaxed)
@@ -112,7 +108,13 @@ pub fn detach_all(slots: &[AtomicI32]) -> i32 {
 }
 
 pub fn follow(pid: i32, agent: &Path, mut child: Child, shm: &Path, data: &str) -> Exit {
-    let mut running = || matches!(child.try_wait(), Ok(None));
+    let ready = |name: &OsStr| lifecycle_lock(name.as_bytes(), true).is_some();
+    let mut running = || {
+        return_if!(matches!(child.try_wait(), Ok(None)), true);
+        clear_forwarding();
+        false
+    };
+
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
     handle(&[INT, TERM], Some(interrupt));
     for _ in 0..60 {
@@ -135,6 +137,7 @@ pub fn follow(pid: i32, agent: &Path, mut child: Child, shm: &Path, data: &str) 
     if INTERRUPTED.load(Relaxed) && running() {
         kill(child.id() as i32, INT);
         let _ = child.wait();
+        clear_forwarding();
     }
     rc
 }
