@@ -206,6 +206,7 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
         assert_eq!(releases, expected);
     }
 }
+#[inline(always)]
 pub(crate) unsafe fn map_slab(fd: i32) -> Option<&'static Slab> {
     unsafe { get(fd, 1)?.slab() }
 }
@@ -239,7 +240,7 @@ impl Slab {
         let sys = cpu == -1;
         match p.route(0, sys, false) {
             Err(rc) => fail(err, rc),
-            Ok(ARRAY) => unsafe { p.array_lookup(self.bytes(), k, cpu, err) },
+            Ok(ARRAY) => unsafe { p.array_lookup(ShmSlice::new(d, p.bytes), k, cpu, err) },
             Ok(HASH) => unsafe { hash::lookup(d, k, null_mut(), p.slots == 0 && p.lru) },
             Ok(PERCPU_HASH) => {
                 return_if!(k.is_null(), fail(err, -ENOENT));
