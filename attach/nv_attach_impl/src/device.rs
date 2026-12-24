@@ -1,7 +1,11 @@
 #![allow(unsafe_code)]
 //! CUDA IPC state is process-local. The slab contains only the export handle,
 //! slot and generation. Never carry a context or stream across processes.
-use crate::{gdr, maps::Data, OnDrop};
+use crate::{
+    gdr,
+    maps::{Data, Map},
+    OnDrop,
+};
 use bpftime_runtime::{return_if, some_or_return};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
@@ -55,21 +59,20 @@ pub unsafe fn copy(
     kind: i32,
     stream: Option<usize>,
 ) -> i32 {
-    let (dst, src) = match write {
-        true => (device, other),
-        false => (other, device),
-    };
     // The caller supplies live endpoints of the indicated kind through completion.
-    unsafe {
-        match (kind, write, stream) {
-            (3, _, Some(s)) => cuMemcpyDtoDAsync_v2(dst, src, n, s),
-            (3, _, None) => cuMemcpyDtoD_v2(dst, src, n),
-            (1 | 4, true, Some(s)) => cuMemcpyHtoDAsync_v2(dst, src as _, n, s),
-            (1 | 4, true, None) => cuMemcpyHtoD_v2(dst, src as _, n),
-            (2 | 4, false, Some(s)) => cuMemcpyDtoHAsync_v2(dst as _, src, n, s),
-            (2 | 4, false, None) => cuMemcpyDtoH_v2(dst as _, src, n),
-            _ => 999,
-        }
+    // Host copies have a fixed direction. Only device-to-device copies
+    // need to swap the two addresses for a read.
+    let host = other as Data;
+    match (kind, write, stream) {
+        (1 | 4, true, Some(s)) => unsafe { cuMemcpyHtoDAsync_v2(device, host, n, s) },
+        (1 | 4, true, None) => unsafe { cuMemcpyHtoD_v2(device, host, n) },
+        (2 | 4, false, Some(s)) => unsafe { cuMemcpyDtoHAsync_v2(host, device, n, s) },
+        (2 | 4, false, None) => unsafe { cuMemcpyDtoH_v2(host, device, n) },
+        (3, true, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(device, other, n, s) },
+        (3, false, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(other, device, n, s) },
+        (3, true, None) => unsafe { cuMemcpyDtoD_v2(device, other, n) },
+        (3, false, None) => unsafe { cuMemcpyDtoD_v2(other, device, n) },
+        _ => 999,
     }
 }
 
@@ -82,6 +85,7 @@ pub struct View {
     imported: bool,
     mapping: UnsafeCell<gdr::Mapping>,
 }
+
 impl Drop for View {
     fn drop(&mut self) {
         // Unit tests publish a synthetic address without linking the driver.
@@ -92,13 +96,11 @@ impl Drop for View {
             if self.stream != 0 {
                 cuStreamDestroy_v2(self.stream);
             }
-            if self.base != 0 {
-                if self.imported {
-                    cuIpcCloseMemHandle(self.base);
-                } else {
-                    cuMemFree_v2(self.base);
-                }
-            }
+            match (self.base, self.imported) {
+                (0, _) => 0,
+                (p, true) => cuIpcCloseMemHandle(p),
+                (p, false) => cuMemFree_v2(p),
+            };
             drop(context);
             if self.retained != 0 {
                 cuDevicePrimaryCtxRelease_v2(self.retained - 1);
@@ -117,26 +119,25 @@ impl View {
         }))
     }
 
-    fn import(&mut self, handle: Handle, per_thread: bool) -> bool {
+    fn import(&mut self, map: &Map) -> bool {
         if cfg!(all(test, not(native))) {
             unreachable!("unexpected device import");
         }
+        let per_thread = map.per_thread();
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
         let prev = current().unwrap_or_default();
         // Only try retained contexts and the caller's current context.
         // Restore the previous context before returning to the caller.
         unsafe {
-            let open = || output(|p| cuIpcOpenMemHandle_v2(p, handle, 1)).filter(|&p| p != 0);
-            if per_thread {
-                self.ctx = prev;
+            let open = || output(|p| cuIpcOpenMemHandle_v2(p, map.handle, 1)).filter(|&p| p != 0);
+            self.ctx = prev;
+            if per_thread || prev != 0 {
                 self.base = open().unwrap_or(0);
-                return self.base != 0;
+                return_if!(per_thread, self.base != 0);
             }
-            if let Some(ptr) = (prev != 0).then(open).flatten() {
-                self.base = ptr;
-                self.ctx = prev;
-            } else {
+            if self.base == 0 {
+                self.ctx = 0;
                 let preferred = preferred_device();
                 let count = output(|p| cuDeviceGetCount(p)).unwrap_or(0).max(1);
                 let rest = (0..count).filter(|&i| Some(i) != preferred);
@@ -161,21 +162,17 @@ impl View {
     }
 
     // The runtime map lock serializes transfers, including lazy mapping setup.
-    pub unsafe fn transfer(
-        &self,
-        offset: usize,
-        len: usize,
-        host: Data,
-        write: bool,
-        total: usize,
-        gdr_limit: u64,
-    ) -> bool {
-        if !write
-            && gdr_limit != 0
-            && len as u64 <= gdr_limit
-            && unsafe { (*self.mapping.get()).copy(self.base, total, offset, host, len) }
-        {
-            return true;
+    pub unsafe fn transfer(&self, map: &Map, offset: usize, host: Data, write: bool) -> bool {
+        let len = map.stride;
+        if !write && option_env!("NV_GDRCOPY") == Some("1") {
+            let cfg = unsafe { &*bpftime_runtime::config_ptr() };
+            let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
+            if cfg.enable_gpu_gdrcopy
+                && (limit == 0 || len as u64 <= limit)
+                && unsafe { (*self.mapping.get()).copy(map, self.base, offset, host) }
+            {
+                return true;
+            }
         }
         let addr = some_or_return!(self.base.checked_add(offset as u64), false);
         let stream = (self.stream != 0).then_some(self.stream);
@@ -196,7 +193,7 @@ pub const SLOTS: usize = 1 << 20;
 struct Slot {
     token: AtomicU64,
     users: AtomicUsize,
-    view: UnsafeCell<View>,
+    view: UnsafeCell<std::mem::MaybeUninit<View>>,
 }
 // SAFETY: BUSY gives the initializer exclusive access. A published view owns
 // one reference until release. Only the last reference can clear the view.
@@ -205,26 +202,19 @@ static VIEWS: [Slot; SLOTS] = [const {
     Slot {
         token: AtomicU64::new(0),
         users: AtomicUsize::new(0),
-        view: UnsafeCell::new(View {
-            base: 0,
-            ctx: 0,
-            stream: 0,
-            retained: 0,
-            imported: false,
-            mapping: UnsafeCell::new(gdr::Mapping::EMPTY),
-        }),
+        view: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
     }
 }; SLOTS];
 impl Slot {
     // None means another generation owns this slot. Only the winner can
     // mutate the view, and the borrow ends before publication.
     fn initialize(&self, token: u64, init: impl FnOnce(&mut View) -> bool) -> Option<bool> {
-        self.token
-            .compare_exchange(0, token | BUSY, AcqRel, Acquire)
-            .ok()?;
-        let keep = init(unsafe { &mut *self.view.get() });
-        self.users.store(1, Release);
         let busy = token | BUSY;
+        self.token.compare_exchange(0, busy, AcqRel, Acquire).ok()?;
+        // BUSY owns the storage until publication, including failed imports.
+        let view = unsafe { (&mut *self.view.get()).write(View::default()) };
+        let keep = init(view);
+        self.users.store(1, Release);
         let publish = || self.token.compare_exchange(busy, token, Release, Relaxed);
         let published = keep && publish().is_ok();
         if !published {
@@ -232,13 +222,16 @@ impl Slot {
         }
         Some(published)
     }
+
     fn unpin(&self) {
         if self.users.fetch_sub(1, AcqRel) == 1 {
-            unsafe { *self.view.get() = View::default() };
+            unsafe { (*self.view.get()).assume_init_drop() };
             self.token.store(0, Release);
         }
     }
+
     fn release(&self, token: u64) {
+        return_if!(token == 0);
         let old = self.token.try_update(AcqRel, Acquire, |old| {
             (old == token || old == token | BUSY).then_some(old | CLOSING)
         });
@@ -247,42 +240,39 @@ impl Slot {
         }
     }
 }
-pub fn allocate(slot: &mut usize, token: u64, size: usize, handle: &mut Handle) -> bool {
+
+pub fn allocate(map: &mut Map) -> bool {
+    let token = map.token;
+    let size = map.stride * map.entries;
     return_if!(token == 0 || token & (BUSY | CLOSING) != 0, false);
     // A dup may keep an earlier allocation alive after its fd is reused.
     for i in 0..SLOTS {
-        let index = (*slot + i) % SLOTS;
+        let index = (map.slot + i) % SLOTS;
         if let Some(ok) = VIEWS[index].initialize(token, |v| {
-            *slot = index;
+            map.slot = index;
             v.ctx = current().unwrap_or_default();
             let base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
             v.base = base;
             // The allocation belongs to this view even if export fails.
-            unsafe { cuMemsetD8_v2(base, 0, size) == 0 && cuIpcGetMemHandle(handle, base) == 0 }
+            unsafe {
+                cuMemsetD8_v2(base, 0, size) == 0 && cuIpcGetMemHandle(&mut map.handle, base) == 0
+            }
         }) {
             return ok;
         }
     }
     false
 }
-pub fn with_view<T>(
-    slot: usize,
-    token: u64,
-    import: bool,
-    handle: Handle,
-    per_thread: bool,
-    f: impl FnOnce(&View) -> T,
-) -> Option<T> {
+
+pub fn with_view<T>(map: &Map, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
+    let token = map.token;
     return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
-    let s = VIEWS.get(slot)?;
+    let s = VIEWS.get(map.slot)?;
     let old = s.token.load(Acquire);
     if old != token {
         return_if!(!import || old & (BUSY | CLOSING) != 0, None);
-        if old != 0 {
-            s.release(old);
-        }
-        s.initialize(token, |v| v.import(handle, per_thread))?
-            .then_some(())?;
+        s.release(old);
+        s.initialize(token, |v| v.import(map))?.then_some(())?;
     }
     // Pin before checking the generation again: close or reuse may have
     // raced the first load. Never resurrect a view whose last user left.
@@ -291,20 +281,19 @@ pub fn with_view<T>(
         .ok()?;
     let _pin = OnDrop(|| s.unpin());
     return_if!(s.token.load(Acquire) != token, None);
-    let result = f(unsafe { &*s.view.get() });
+    let result = f(unsafe { (*s.view.get()).assume_init_ref() });
     (s.token.load(Acquire) == token).then_some(result)
 }
+
 pub fn release(slot: usize, token: u64) {
     if let Some(s) = VIEWS.get(slot) {
         s.release(token)
     }
 }
+
 pub fn release_views() {
     for s in &VIEWS {
-        let token = s.token.load(Acquire) & !(BUSY | CLOSING);
-        if token != 0 {
-            s.release(token)
-        }
+        s.release(s.token.load(Acquire) & !(BUSY | CLOSING));
     }
 }
 
@@ -334,19 +323,20 @@ fn preferred_device() -> Option<i32> {
     let value = std::env::var("BPFTIME_CUDA_DEVICE").ok()?;
     value.parse().ok().filter(|&i| i >= 0)
 }
+
 fn primary(index: i32) -> Option<(i32, usize)> {
     let dev = output(|p| cuDeviceGet(p, index))?;
-    let ctx = output(|p| cuDevicePrimaryCtxRetain(p, dev))?;
-    Some((dev, ctx))
+    output(|p| cuDevicePrimaryCtxRetain(p, dev)).map(|ctx| (dev, ctx))
 }
+
 fn current() -> Option<usize> {
     output(|p| cuCtxGetCurrent(p))
 }
+
 pub fn ensure_context() {
     return_if!(current().is_some_and(|c| c != 0));
-    let index = preferred_device().unwrap_or(0);
     return_if!(cuInit(0) != 0);
-    if let Some((_, ctx)) = primary(index) {
+    if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
         unsafe { cuCtxSetCurrent(ctx) };
     }
 }
@@ -355,13 +345,13 @@ fn default_device() -> Option<i32> {
     (cuInit(0) == 0).then_some(())?;
     output(|p| cuDeviceGet(p, 0))
 }
+
 pub fn map_context() {
     static CTX: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
-        if let Some(dev) = default_device() {
-            *ctx = output(|p| cuCtxCreate_v2(p, 0, dev)).unwrap_or_default();
-        }
+        let create = |dev| output(|p| cuCtxCreate_v2(p, 0, dev));
+        *ctx = default_device().and_then(create).unwrap_or_default();
     } else if current().is_some_and(|c| c != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }

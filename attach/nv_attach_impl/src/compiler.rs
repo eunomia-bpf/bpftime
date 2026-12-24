@@ -13,15 +13,6 @@ extern "C" {
     fn nvPTXCompilerGetCompiledProgram(handle: usize, out: *mut u8) -> i32;
 }
 
-struct Handle(usize);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { nvPTXCompilerDestroy(&mut self.0) };
-        }
-    }
-}
-
 type Output = Result<Vec<u8>, CString>;
 
 #[no_mangle]
@@ -43,38 +34,46 @@ pub extern "C" fn nv_attach_impl_destroy_compiler(_output: Option<Box<Output>>) 
 /// previous borrowed outputs before compiling again.
 #[no_mangle]
 pub unsafe extern "C" fn nv_attach_impl_compile(
-    output: Option<&mut Output>, ptx: *const c_char, args: *const *const c_char, count: i32,
+    output: Option<&mut Output>,
+    ptx: *const c_char,
+    args: *const *const c_char,
+    count: i32,
 ) -> i32 {
     let Some(out) = output else { return -1 };
     if ptx.is_null() || count < 0 || (count > 0 && args.is_null()) {
         *out = Ok(Vec::new());
         return -1;
     }
-    let mut h = Handle(0);
+    let mut handle = 0;
     let ptx = CStr::from_ptr(ptx);
-    let created = nvPTXCompilerCreate(&mut h.0, ptx.count_bytes(), ptx.as_ptr()) == 0;
+    let created = nvPTXCompilerCreate(&mut handle, ptx.count_bytes(), ptx.as_ptr()) == 0;
     // Pair the size and read on this private handle, before it is dropped.
     let read = |size: unsafe extern "C" fn(usize, &mut usize) -> i32,
                 get: unsafe extern "C" fn(usize, *mut u8) -> i32| {
         let mut n = 0;
-        (size(h.0, &mut n) == 0 && n != 0).then_some(())?;
+        (size(handle, &mut n) == 0 && n != 0).then_some(())?;
         let mut bytes = vec![0; n];
-        (get(h.0, bytes.as_mut_ptr()) == 0).then_some(bytes)
+        (get(handle, bytes.as_mut_ptr()) == 0).then_some(bytes)
     };
-    *out = if h.0 == 0 {
+    *out = if handle == 0 {
         Err(CString::default())
-    } else if created && nvPTXCompilerCompile(h.0, count, args) == 0 {
-        read(nvPTXCompilerGetCompiledProgramSize, nvPTXCompilerGetCompiledProgram).ok_or_else(CString::default)
+    } else if created && nvPTXCompilerCompile(handle, count, args) == 0 {
+        read(
+            nvPTXCompilerGetCompiledProgramSize,
+            nvPTXCompilerGetCompiledProgram,
+        )
+        .ok_or_else(CString::default)
     } else {
-        let mut log = read(nvPTXCompilerGetErrorLogSize, nvPTXCompilerGetErrorLog).unwrap_or_default();
+        let mut log =
+            read(nvPTXCompilerGetErrorLogSize, nvPTXCompilerGetErrorLog).unwrap_or_default();
         log.truncate(log.iter().position(|&c| c == 0).unwrap_or(log.len()));
         Err(CString::new(log).unwrap_or_default())
     };
-    if out.is_ok() {
-        0
-    } else {
-        -1
+
+    if handle != 0 {
+        nvPTXCompilerDestroy(&mut handle);
     }
+    -i32::from(out.is_err())
 }
 
 #[no_mangle]
@@ -87,11 +86,13 @@ pub extern "C" fn nv_attach_impl_get_error_log(output: Option<&Output>) -> *cons
 
 #[no_mangle]
 pub extern "C" fn nv_attach_impl_get_compiled_program(
-    output: Option<&Output>, data: Option<&mut *const u8>, len: Option<&mut usize>,
+    output: Option<&Output>,
+    data: Option<&mut *const u8>,
+    len: Option<&mut usize>,
 ) -> i32 {
-    let (Some(out), Some(data), Some(len)) = (output, data, len) else {
-        return -1;
-    };
+    let Some(out) = output else { return -1 };
+    let Some(data) = data else { return -1 };
+    let Some(len) = len else { return -1 };
     let bytes = out.as_deref().unwrap_or_default();
     *data = bytes.as_ptr();
     *len = bytes.len();

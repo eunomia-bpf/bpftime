@@ -9,11 +9,28 @@ use core::ffi::CStr;
 
 pub const O_CLOEXEC: i32 = 0x80000;
 
+extern "C" {
+    fn dlopen(path: super::Str, flags: i32) -> super::Addr;
+    fn dlclose(handle: super::Addr) -> i32;
+}
+
 pub struct DlHandle(super::Addr);
+
+// SAFETY: The loader reference is process-wide. Only the loader accesses
+// the opaque pointer, and Drop releases the reference exactly once.
+unsafe impl Send for DlHandle {}
+unsafe impl Sync for DlHandle {}
 
 impl DlHandle {
     /// # Safety
+    /// The library must be safe to initialize here and unload on any thread.
+    pub unsafe fn open(path: &CStr, flags: i32) -> Option<Self> {
+        unsafe { Self::from_raw(dlopen(path.as_ptr(), flags)) }
+    }
+
+    /// # Safety
     /// Transfer one successful dlopen reference, or pass null on failure.
+    /// The library must be safe to unload on any thread.
     pub unsafe fn from_raw(handle: super::Addr) -> Option<Self> {
         (!handle.is_null()).then(|| Self(handle))
     }
@@ -23,9 +40,6 @@ impl DlHandle {
 }
 impl Drop for DlHandle {
     fn drop(&mut self) {
-        extern "C" {
-            fn dlclose(handle: super::Addr) -> i32;
-        }
         unsafe { dlclose(self.0) };
     }
 }

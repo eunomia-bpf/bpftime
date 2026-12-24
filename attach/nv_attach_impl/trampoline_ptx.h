@@ -14,6 +14,16 @@ static const char TRAMPOLINE_PTX[] = R"(
 	.param .b64 vprintf_param_1
 )
 ;
+.func  (.param .b64 func_retval0) _ZL16make_helper_call15HelperOperationmmmmm
+(
+	.param .b32 _ZL16make_helper_call15HelperOperationmmmmm_param_0,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_1,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_2,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_3,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_4,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_5
+)
+;
 .visible .const .align 8 .u64 constData;
 .visible .const .align 8 .b8 map_info[40960];
 .global .align 1 .b8 _$_str[139] = {87, 65, 82, 78, 73, 78, 71, 58, 32, 103, 101, 116, 71, 108, 111, 98, 97, 108, 84, 104, 114, 101, 97, 100, 73, 100, 40, 37, 108, 117, 41, 32, 101, 120, 99, 101, 101, 100, 115, 32, 109, 97, 120, 95, 116, 104, 114, 101, 97, 100, 95, 99, 111, 117, 110, 116, 32, 40, 37, 108, 117, 41, 32, 111, 102, 32, 109, 97, 112, 32, 37, 108, 117, 44, 32, 112, 108, 101, 97, 115, 101, 32, 115, 101, 116, 32, 66, 80, 70, 84, 73, 77, 69, 95, 77, 65, 80, 95, 71, 80, 85, 95, 84, 72, 82, 69, 65, 68, 95, 67, 79, 85, 78, 84, 32, 97, 116, 32, 115, 121, 115, 99, 97, 108, 108, 45, 115, 101, 114, 118, 101, 114, 32, 115, 105, 100, 101, 10, 0};
@@ -21,8 +31,8 @@ static const char TRAMPOLINE_PTX[] = R"(
                                         // @_Z17getGlobalThreadIdv
 .visible .func  (.param .b64 func_retval0) _Z17getGlobalThreadIdv()
 {
-	.reg .b32 	%r<18>;
-	.reg .b64 	%rd<8>;
+	.reg .b32 	%r<15>;
+	.reg .b64 	%rd<10>;
 
 // %bb.0:
 	mov.u32 	%r1, %ctaid.x;
@@ -37,19 +47,18 @@ static const char TRAMPOLINE_PTX[] = R"(
 	mov.u32 	%r10, %ntid.z;
 	mov.u32 	%r11, %tid.z;
 	mad.lo.s32 	%r12, %r9, %r10, %r11;
-	mov.u32 	%r13, %nctaid.x;
-	mul.lo.s32 	%r14, %r13, %r2;
-	mov.u32 	%r15, %nctaid.y;
-	mul.lo.s32 	%r16, %r15, %r6;
-	cvt.s64.s32 	%rd1, %r12;
-	mul.wide.s32 	%rd2, %r16, %r14;
+	cvt.u64.u32 	%rd1, %r12;
+	mov.u32 	%r13, %nctaid.y;
+	mul.wide.u32 	%rd2, %r6, %r13;
 	mul.lo.s64 	%rd3, %rd2, %rd1;
-	mul.lo.s32 	%r17, %r8, %r14;
-	cvt.s64.s32 	%rd4, %r17;
-	cvt.s64.s32 	%rd5, %r4;
-	add.s64 	%rd6, %rd4, %rd5;
-	add.s64 	%rd7, %rd6, %rd3;
-	st.param.b64 	[func_retval0+0], %rd7;
+	cvt.u64.u32 	%rd4, %r8;
+	add.s64 	%rd5, %rd3, %rd4;
+	mov.u32 	%r14, %nctaid.x;
+	mul.wide.u32 	%rd6, %r2, %r14;
+	mul.lo.s64 	%rd7, %rd6, %rd5;
+	cvt.u64.u32 	%rd8, %r4;
+	add.s64 	%rd9, %rd7, %rd8;
+	st.param.b64 	[func_retval0+0], %rd9;
 	ret;
                                         // -- End function
 }
@@ -64,74 +73,59 @@ static const char TRAMPOLINE_PTX[] = R"(
 	.reg .b64 	%SP;
 	.reg .b64 	%SPL;
 	.reg .pred 	%p<2>;
-	.reg .b32 	%r<20>;
-	.reg .b64 	%rd<26>;
+	.reg .b32 	%r<3>;
+	.reg .b64 	%rd<21>;
 
 // %bb.0:
 	mov.u64 	%SPL, __local_depot1;
 	cvta.local.u64 	%SP, %SPL;
 	ld.param.u64 	%rd7, [_Z16array_map_offsetmRK12MapBasicInfom_param_1];
 	ld.param.u64 	%rd6, [_Z16array_map_offsetmRK12MapBasicInfom_param_0];
-	ld.u64 	%rd25, [%rd7+32];
-	mov.u32 	%r1, %ctaid.x;
-	mov.u32 	%r2, %ntid.x;
-	mov.u32 	%r3, %tid.x;
-	mad.lo.s32 	%r4, %r1, %r2, %r3;
-	mov.u32 	%r5, %ctaid.y;
-	mov.u32 	%r6, %ntid.y;
-	mov.u32 	%r7, %tid.y;
-	mad.lo.s32 	%r8, %r5, %r6, %r7;
-	mov.u32 	%r9, %ctaid.z;
-	mov.u32 	%r10, %ntid.z;
-	mov.u32 	%r11, %tid.z;
-	mad.lo.s32 	%r12, %r9, %r10, %r11;
-	mov.u32 	%r13, %nctaid.x;
-	mul.lo.s32 	%r14, %r13, %r2;
-	mov.u32 	%r15, %nctaid.y;
-	mul.lo.s32 	%r16, %r15, %r6;
-	cvt.s64.s32 	%rd10, %r12;
-	mul.wide.s32 	%rd11, %r16, %r14;
-	mul.lo.s64 	%rd12, %rd11, %rd10;
-	mul.lo.s32 	%r17, %r8, %r14;
-	cvt.s64.s32 	%rd13, %r17;
-	cvt.s64.s32 	%rd14, %r4;
-	add.s64 	%rd15, %rd13, %rd14;
-	add.s64 	%rd3, %rd15, %rd12;
-	setp.gt.u64 	%p1, %rd25, %rd3;
+	{ // callseq 0, 0
+	.reg .b32 temp_param_reg;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_Z17getGlobalThreadIdv,
+	(
+	);
+	ld.param.b64 	%rd10, [retval0+0];
+	} // callseq 0
+	ld.u64 	%rd20, [%rd7+32];
+	setp.gt.u64 	%p1, %rd20, %rd10;
 	@%p1 bra 	$L__BB1_2;
 // %bb.1:
 	ld.param.u64 	%rd8, [_Z16array_map_offsetmRK12MapBasicInfom_param_2];
 	add.u64 	%rd9, %SP, 0;
 	add.u64 	%rd1, %SPL, 0;
-	st.local.u64 	[%rd1], %rd3;
-	st.local.u64 	[%rd1+8], %rd25;
+	st.local.u64 	[%rd1], %rd10;
+	st.local.u64 	[%rd1+8], %rd20;
 	st.local.u64 	[%rd1+16], %rd8;
-	mov.u64 	%rd16, _$_str;
-	cvta.global.u64 	%rd17, %rd16;
-	{ // callseq 0, 0
+	mov.u64 	%rd11, _$_str;
+	cvta.global.u64 	%rd12, %rd11;
+	{ // callseq 1, 0
 	.reg .b32 temp_param_reg;
 	.param .b64 param0;
-	st.param.b64 	[param0+0], %rd17;
+	st.param.b64 	[param0+0], %rd12;
 	.param .b64 param1;
 	st.param.b64 	[param1+0], %rd9;
 	.param .b32 retval0;
-	call.uni (retval0), 
-	vprintf, 
+	call.uni (retval0),
+	vprintf,
 	(
-	param0, 
+	param0,
 	param1
 	);
-	ld.param.b32 	%r18, [retval0+0];
-	} // callseq 0
-	ld.u64 	%rd25, [%rd7+32];
+	ld.param.b32 	%r1, [retval0+0];
+	} // callseq 1
+	ld.u64 	%rd20, [%rd7+32];
 $L__BB1_2:
-	ld.u64 	%rd19, [%rd7+24];
-	ld.s32 	%rd20, [%rd7+8];
-	mul.lo.s64 	%rd21, %rd25, %rd6;
-	add.s64 	%rd22, %rd21, %rd3;
-	mul.lo.s64 	%rd23, %rd22, %rd20;
-	add.s64 	%rd24, %rd23, %rd19;
-	st.param.b64 	[func_retval0+0], %rd24;
+	mul.lo.s64 	%rd14, %rd20, %rd6;
+	add.s64 	%rd15, %rd14, %rd10;
+	ld.u64 	%rd16, [%rd7+24];
+	ld.s32 	%rd17, [%rd7+8];
+	mul.lo.s64 	%rd18, %rd15, %rd17;
+	add.s64 	%rd19, %rd16, %rd18;
+	st.param.b64 	[func_retval0+0], %rd19;
 	ret;
                                         // -- End function
 }
@@ -144,228 +138,286 @@ $L__BB1_2:
 	.param .b64 _bpf_helper_ext_0001_param_4
 )                                       // @_bpf_helper_ext_0001
 {
-	.local .align 8 .b8 	__local_depot2[24];
-	.reg .b64 	%SP;
-	.reg .b64 	%SPL;
-	.reg .pred 	%p<19>;
-	.reg .b16 	%rs<6>;
-	.reg .b32 	%r<55>;
-	.reg .b64 	%rd<85>;
+	.reg .pred 	%p<7>;
+	.reg .b32 	%r<12>;
+	.reg .b64 	%rd<33>;
 
 // %bb.0:
-	mov.u64 	%SPL, __local_depot2;
-	cvta.local.u64 	%SP, %SPL;
-	ld.param.u64 	%rd31, [_bpf_helper_ext_0001_param_1];
-	ld.param.u64 	%rd30, [_bpf_helper_ext_0001_param_0];
-	mul.lo.s64 	%rd34, %rd30, 40;
-	mov.u64 	%rd35, map_info;
-	add.s64 	%rd36, %rd35, %rd34;
-	ld.const.u32 	%r1, [%rd36+16];
-	mov.u64 	%rd83, 0;
-	add.s32 	%r11, %r1, -1502;
-	setp.gt.u32 	%p1, %r11, 11;
-	mov.u32 	%r51, 1;
-	@%p1 bra 	$L__BB2_7;
+	ld.param.u64 	%rd9, [_bpf_helper_ext_0001_param_1];
+	ld.param.u64 	%rd8, [_bpf_helper_ext_0001_param_0];
+	mul.lo.s64 	%rd11, %rd8, 40;
+	mov.u64 	%rd12, map_info;
+	add.s64 	%rd13, %rd12, %rd11;
+	ld.const.u32 	%r1, [%rd13+16];
+	mov.u64 	%rd32, 0;
+	add.s32 	%r2, %r1, -1502;
+	setp.gt.u32 	%p1, %r2, 11;
+	mov.b32 	%r11, 1;
+	@%p1 bra 	$L__BB2_5;
 // %bb.1:
-	shl.b32 	%r13, %r51, %r11;
-	and.b32  	%r14, %r13, 2054;
-	setp.ne.s32 	%p2, %r14, 0;
-	@%p2 bra 	$L__BB2_6;
+	shl.b32 	%r4, %r11, %r2;
+	and.b32  	%r5, %r4, 2054;
+	setp.ne.s32 	%p2, %r5, 0;
+	@%p2 bra 	$L__BB2_4;
 	bra.uni 	$L__BB2_2;
-$L__BB2_6:
-	ld.const.u64 	%rd40, [%rd36+24];
-	ld.u32 	%rd41, [%rd31];
-	ld.const.s32 	%rd42, [%rd36+8];
-	mul.lo.s64 	%rd43, %rd42, %rd41;
-	add.s64 	%rd83, %rd40, %rd43;
-	bra.uni 	$L__BB2_7;
+$L__BB2_4:
+	ld.const.u64 	%rd17, [%rd13+24];
+	ld.u32 	%rd18, [%rd9];
+	ld.const.s32 	%rd19, [%rd13+8];
+	mul.lo.s64 	%rd20, %rd19, %rd18;
+	add.s64 	%rd32, %rd17, %rd20;
+	bra.uni 	$L__BB2_5;
 $L__BB2_2:
-	and.b32  	%r17, %r13, 1025;
-	setp.ne.s32 	%p3, %r17, 0;
+	and.b32  	%r8, %r4, 1025;
+	setp.ne.s32 	%p3, %r8, 0;
 	@%p3 bra 	$L__BB2_3;
-	bra.uni 	$L__BB2_7;
+	bra.uni 	$L__BB2_5;
 $L__BB2_3:
-	ld.u32 	%rd2, [%rd31];
-	ld.const.u64 	%rd3, [%rd36+32];
-	mov.u32 	%r18, %ctaid.x;
-	mov.u32 	%r19, %ntid.x;
-	mov.u32 	%r20, %tid.x;
-	mad.lo.s32 	%r21, %r18, %r19, %r20;
-	mov.u32 	%r22, %ctaid.y;
-	mov.u32 	%r23, %ntid.y;
-	mov.u32 	%r24, %tid.y;
-	mad.lo.s32 	%r25, %r22, %r23, %r24;
-	mov.u32 	%r26, %ctaid.z;
-	mov.u32 	%r27, %ntid.z;
-	mov.u32 	%r28, %tid.z;
-	mad.lo.s32 	%r29, %r26, %r27, %r28;
-	mov.u32 	%r30, %nctaid.x;
-	mul.lo.s32 	%r31, %r30, %r19;
-	mov.u32 	%r32, %nctaid.y;
-	mul.lo.s32 	%r33, %r32, %r23;
-	cvt.s64.s32 	%rd47, %r29;
-	mul.wide.s32 	%rd48, %r33, %r31;
-	mul.lo.s64 	%rd49, %rd48, %rd47;
-	mul.lo.s32 	%r34, %r25, %r31;
-	cvt.s64.s32 	%rd50, %r34;
-	cvt.s64.s32 	%rd51, %r21;
-	add.s64 	%rd52, %rd50, %rd51;
-	add.s64 	%rd4, %rd52, %rd49;
-	setp.gt.u64 	%p4, %rd3, %rd4;
-	@%p4 bra 	$L__BB2_5;
-// %bb.4:
-	add.u64 	%rd33, %SP, 0;
-	add.u64 	%rd1, %SPL, 0;
-	st.local.u64 	[%rd1], %rd4;
-	st.local.u64 	[%rd1+8], %rd3;
-	st.local.u64 	[%rd1+16], %rd30;
-	mov.u64 	%rd53, _$_str;
-	cvta.global.u64 	%rd54, %rd53;
-	{ // callseq 1, 0
+	cvta.const.u64 	%rd23, %rd12;
+	add.s64 	%rd24, %rd23, %rd11;
+	ld.u32 	%rd25, [%rd9];
+	{ // callseq 2, 0
 	.reg .b32 temp_param_reg;
 	.param .b64 param0;
-	st.param.b64 	[param0+0], %rd54;
+	st.param.b64 	[param0+0], %rd25;
 	.param .b64 param1;
-	st.param.b64 	[param1+0], %rd33;
-	.param .b32 retval0;
-	call.uni (retval0), 
-	vprintf, 
+	st.param.b64 	[param1+0], %rd24;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd8;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_Z16array_map_offsetmRK12MapBasicInfom,
 	(
-	param0, 
-	param1
+	param0,
+	param1,
+	param2
 	);
-	ld.param.b32 	%r35, [retval0+0];
-	} // callseq 1
+	ld.param.b64 	%rd32, [retval0+0];
+	} // callseq 2
 $L__BB2_5:
-	ld.const.u64 	%rd59, [%rd36+24];
-	ld.const.s32 	%rd60, [%rd36+8];
-	mul.lo.s64 	%rd61, %rd3, %rd2;
-	add.s64 	%rd62, %rd61, %rd4;
-	mul.lo.s64 	%rd63, %rd62, %rd60;
-	add.s64 	%rd83, %rd63, %rd59;
-$L__BB2_7:
-	setp.eq.s64 	%p5, %rd83, 0;
-	@%p5 bra 	$L__BB2_10;
-// %bb.8:
-	and.b32  	%r37, %r1, -2;
-	setp.ne.s32 	%p6, %r37, 1512;
+	setp.eq.s64 	%p4, %rd32, 0;
+	@%p4 bra 	$L__BB2_8;
+// %bb.6:
+	and.b32  	%r9, %r1, -2;
+	setp.ne.s32 	%p5, %r9, 1512;
+	@%p5 bra 	$L__BB2_8;
+// %bb.7:
+	membar.sys;
+$L__BB2_8:
+	setp.ne.s64 	%p6, %rd32, 0;
 	@%p6 bra 	$L__BB2_10;
 // %bb.9:
-	membar.sys;
+	mov.u64 	%rd28, 0;
+	{ // callseq 3, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r11;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd8;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd9;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd28;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd28;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd28;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd32, [retval0+0];
+	} // callseq 3
 $L__BB2_10:
-	setp.ne.s64 	%p7, %rd83, 0;
-	@%p7 bra 	$L__BB2_23;
-	bra.uni 	$L__BB2_11;
-$L__BB2_23:
-	st.param.b64 	[func_retval0+0], %rd83;
+	st.param.b64 	[func_retval0+0], %rd32;
 	ret;
-$L__BB2_11:
-	ld.const.u64 	%rd74, [constData];
-	mov.u32 	%r39, %tid.x;
-	and.b32  	%r2, %r39, 31;
-	add.s64 	%rd15, %rd74, 24;
-	add.s64 	%rd75, %rd74, 4;
-	add.s64 	%rd13, %rd36, 4;
-	add.s64 	%rd14, %rd31, 3;
-	mov.u32 	%r38, 0;
-	mov.u64 	%rd83, 0;
-	mov.u32 	%r52, %r38;
-	bra.uni 	$L__BB2_12;
-$L__BB2_21:                             //   in Loop: Header=BB2_12 Depth=1
-	st.volatile.u32 	[%rd74+12], %r51;
-	st.volatile.u64 	[%rd74+16], %rd30;
+                                        // -- End function
+}
+.func  (.param .b64 func_retval0) _ZL16make_helper_call15HelperOperationmmmmm(
+	.param .b32 _ZL16make_helper_call15HelperOperationmmmmm_param_0,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_1,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_2,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_3,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_4,
+	.param .b64 _ZL16make_helper_call15HelperOperationmmmmm_param_5
+)                                       // -- Begin function _ZL16make_helper_call15HelperOperationmmmmm
+                                        // @_ZL16make_helper_call15HelperOperationmmmmm
+{
+	.reg .pred 	%p<20>;
+	.reg .b16 	%rs<5>;
+	.reg .b32 	%r<20>;
+	.reg .b64 	%rd<62>;
+
+// %bb.0:
+	ld.param.u64 	%rd34, [_ZL16make_helper_call15HelperOperationmmmmm_param_5];
+	ld.param.u64 	%rd33, [_ZL16make_helper_call15HelperOperationmmmmm_param_4];
+	ld.param.u64 	%rd32, [_ZL16make_helper_call15HelperOperationmmmmm_param_3];
+	ld.param.u64 	%rd31, [_ZL16make_helper_call15HelperOperationmmmmm_param_2];
+	ld.param.u64 	%rd30, [_ZL16make_helper_call15HelperOperationmmmmm_param_1];
+	ld.param.u32 	%r7, [_ZL16make_helper_call15HelperOperationmmmmm_param_0];
+	ld.const.u64 	%rd1, [constData];
+	mov.u32 	%r9, %tid.x;
+	and.b32  	%r1, %r9, 31;
+	add.s64 	%rd2, %rd1, 24;
+	cvt.u32.u64 	%r2, %rd31;
+	mul.lo.s64 	%rd36, %rd30, 40;
+	mov.u64 	%rd37, map_info;
+	add.s64 	%rd38, %rd37, %rd36;
+	add.s64 	%rd3, %rd38, 4;
+	add.s64 	%rd4, %rd38, 8;
+	add.s64 	%rd5, %rd1, 1048600;
+	mov.b32 	%r10, 1;
+	shl.b32 	%r3, %r10, %r1;
+	mov.u64 	%rd60, 0;
+	mov.b32 	%r19, 0;
+	setp.eq.s32 	%p1, %r7, 2;
+	setp.eq.s32 	%p18, %r7, 1;
+	setp.eq.s32 	%p19, %r7, 14;
+	setp.eq.s32 	%p8, %r7, 6;
+$L__BB3_1:                              // =>This Loop Header: Depth=1
+                                        //     Child Loop BB3_4 Depth 2
+                                        //     Child Loop BB3_9 Depth 2
+                                        //     Child Loop BB3_17 Depth 2
+                                        //     Child Loop BB3_11 Depth 2
+                                        //     Child Loop BB3_14 Depth 2
+                                        //     Child Loop BB3_20 Depth 2
+	setp.ne.s32 	%p2, %r19, 32;
+	@%p2 bra 	$L__BB3_3;
+	bra.uni 	$L__BB3_2;
+$L__BB3_3:                              //   in Loop: Header=BB3_1 Depth=1
 	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd74], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r48, [%rd75];
-	setp.eq.u32 p0, %r48, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd75], 0;
-	membar.sys;
-	
+	activemask.b32 %r5;
 	// end inline asm
-	ld.u64 	%rd83, [%rd74+2097184];
+	setp.ne.s32 	%p3, %r1, %r19;
+	and.b32  	%r12, %r5, %r3;
+	setp.eq.s32 	%p4, %r12, 0;
+	or.pred  	%p5, %p3, %p4;
+	@%p5 bra 	$L__BB3_25;
+$L__BB3_4:                              //   Parent Loop BB3_1 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add.s64 	%rd39, %rd1, 8;
+	atom.cas.b32 	%r13, [%rd39], 0, 1;
+	setp.ne.s32 	%p6, %r13, 0;
+	@%p6 bra 	$L__BB3_4;
+// %bb.5:                               //   in Loop: Header=BB3_1 Depth=1
 	membar.gl;
-	atom.exch.b32 	%r50, [%rd69], 0;
-$L__BB2_22:                             //   in Loop: Header=BB2_12 Depth=1
-	bar.warp.sync 	%r4;
-	add.s32 	%r52, %r52, 1;
-	setp.ne.s32 	%p18, %r52, 32;
-	@%p18 bra 	$L__BB2_12;
-	bra.uni 	$L__BB2_23;
-$L__BB2_12:                             // =>This Loop Header: Depth=1
-                                        //     Child Loop BB2_13 Depth 2
-                                        //     Child Loop BB2_17 Depth 2
-                                        //     Child Loop BB2_20 Depth 2
-	// begin inline asm
-	activemask.b32 %r4;
-	// end inline asm
-	shr.u32 	%r41, %r4, %r52;
-	and.b32  	%r42, %r41, 1;
-	setp.eq.b32 	%p8, %r42, 1;
-	not.pred 	%p9, %p8;
-	setp.ne.s32 	%p10, %r2, %r52;
-	or.pred  	%p11, %p10, %p9;
-	@%p11 bra 	$L__BB2_22;
-$L__BB2_13:                             //   Parent Loop BB2_12 Depth=1
+	add.s32 	%r14, %r7, -1;
+	setp.lt.u32 	%p7, %r14, 3;
+	@%p7 bra 	$L__BB3_10;
+	bra.uni 	$L__BB3_6;
+$L__BB3_10:                             //   in Loop: Header=BB3_1 Depth=1
+	ld.const.s32 	%rd9, [%rd3];
+	setp.eq.s64 	%p13, %rd9, 0;
+	mov.u64 	%rd54, 0;
+	@%p13 bra 	$L__BB3_12;
+$L__BB3_11:                             //   Parent Loop BB3_1 Depth=1
                                         // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd69, %rd74, 8;
-	atom.cas.b32 	%r43, [%rd69], 0, 1;
-	setp.ne.s32 	%p12, %r43, 0;
-	@%p12 bra 	$L__BB2_13;
-// %bb.14:                              //   in Loop: Header=BB2_12 Depth=1
+	add.s64 	%rd47, %rd31, %rd54;
+	ld.u8 	%rs3, [%rd47];
+	add.s64 	%rd48, %rd2, %rd54;
+	st.u8 	[%rd48], %rs3;
+	add.s64 	%rd54, %rd54, 1;
+	setp.lt.u64 	%p14, %rd54, %rd9;
+	@%p14 bra 	$L__BB3_11;
+$L__BB3_12:                             //   in Loop: Header=BB3_1 Depth=1
+	mov.u64 	%rd59, %rd30;
+	@!%p1 bra 	$L__BB3_19;
+	bra.uni 	$L__BB3_13;
+$L__BB3_13:                             //   in Loop: Header=BB3_1 Depth=1
+	ld.const.s32 	%rd14, [%rd4];
+	setp.eq.s64 	%p15, %rd14, 0;
+	mov.u64 	%rd55, 0;
+	@%p15 bra 	$L__BB3_15;
+$L__BB3_14:                             //   Parent Loop BB3_1 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add.s64 	%rd50, %rd32, %rd55;
+	ld.u8 	%rs4, [%rd50];
+	add.s64 	%rd51, %rd5, %rd55;
+	st.u8 	[%rd51], %rs4;
+	add.s64 	%rd55, %rd55, 1;
+	setp.lt.u64 	%p16, %rd55, %rd14;
+	@%p16 bra 	$L__BB3_14;
+$L__BB3_15:                             //   in Loop: Header=BB3_1 Depth=1
+	st.u64 	[%rd1+2097176], %rd33;
+	mov.u64 	%rd59, %rd30;
+	bra.uni 	$L__BB3_19;
+$L__BB3_6:                              //   in Loop: Header=BB3_1 Depth=1
+	@%p8 bra 	$L__BB3_16;
+// %bb.7:                               //   in Loop: Header=BB3_1 Depth=1
+	mov.u64 	%rd59, 0;
+	setp.ne.s32 	%p9, %r7, 501;
+	@%p9 bra 	$L__BB3_19;
+// %bb.8:                               //   in Loop: Header=BB3_1 Depth=1
+	mov.u64 	%rd57, %rd30;
+	mov.u64 	%rd58, %rd2;
+$L__BB3_9:                              //   Parent Loop BB3_1 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add.s64 	%rd23, %rd57, 1;
+	ld.u8 	%rs1, [%rd57];
+	add.s64 	%rd24, %rd58, 1;
+	st.u8 	[%rd58], %rs1;
+	setp.ne.s16 	%p10, %rs1, 0;
+	mov.u64 	%rd57, %rd23;
+	mov.u64 	%rd58, %rd24;
+	@%p10 bra 	$L__BB3_9;
+	bra.uni 	$L__BB3_19;
+$L__BB3_16:                             //   in Loop: Header=BB3_1 Depth=1
+	setp.eq.s64 	%p11, %rd31, 0;
+	mov.u64 	%rd56, 0;
+	@%p11 bra 	$L__BB3_18;
+$L__BB3_17:                             //   Parent Loop BB3_1 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	add.s64 	%rd43, %rd30, %rd56;
+	ld.u8 	%rs2, [%rd43];
+	add.s64 	%rd44, %rd2, %rd56;
+	st.u8 	[%rd44], %rs2;
+	add.s64 	%rd56, %rd56, 1;
+	setp.lt.u64 	%p12, %rd56, %rd31;
+	@%p12 bra 	$L__BB3_17;
+$L__BB3_18:                             //   in Loop: Header=BB3_1 Depth=1
+	st.u32 	[%rd1+1024], %r2;
+	st.u64 	[%rd1+1032], %rd32;
+	st.u64 	[%rd1+1040], %rd33;
+	st.u64 	[%rd1+1048], %rd34;
+	mov.u64 	%rd59, 0;
+$L__BB3_19:                             //   in Loop: Header=BB3_1 Depth=1
+	st.volatile.u32 	[%rd1+12], %r7;
+	st.volatile.u64 	[%rd1+16], %rd59;
+	membar.sys;
+	st.volatile.u32 	[%rd1], %r10;
+$L__BB3_20:                             //   Parent Loop BB3_1 Depth=1
+                                        // =>  This Inner Loop Header: Depth=2
+	membar.sys;
+	ld.volatile.u32 	%r16, [%rd1+4];
+	setp.eq.s32 	%p17, %r16, 0;
+	@%p17 bra 	$L__BB3_20;
+// %bb.21:                              //   in Loop: Header=BB3_1 Depth=1
+	mov.b32 	%r17, 0;
+	st.volatile.u32 	[%rd1+4], %r17;
+	membar.sys;
+	ld.u64 	%rd60, [%rd1+2097184];
+	@%p18 bra 	$L__BB3_24;
+// %bb.22:                              //   in Loop: Header=BB3_1 Depth=1
+	@%p19 bra 	$L__BB3_24;
+// %bb.23:                              //   in Loop: Header=BB3_1 Depth=1
+	cvt.s64.s32 	%rd60, %rd60;
+$L__BB3_24:                             //   in Loop: Header=BB3_1 Depth=1
 	membar.gl;
-	ld.const.u32 	%r44, [%rd13];
-	setp.lt.s32 	%p13, %r44, 1;
-	@%p13 bra 	$L__BB2_21;
-// %bb.15:                              //   in Loop: Header=BB2_12 Depth=1
-	cvt.u64.u32 	%rd17, %r44;
-	cvt.u32.u64 	%r46, %rd17;
-	setp.lt.u32 	%p14, %r46, 4;
-	mov.u32 	%r53, %r38;
-	@%p14 bra 	$L__BB2_18;
-// %bb.16:                              //   in Loop: Header=BB2_12 Depth=1
-	and.b64  	%rd18, %rd17, 4294967292;
-	mov.u64 	%rd80, 0;
-$L__BB2_17:                             //   Parent Loop BB2_12 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd71, %rd14, %rd80;
-	ld.u8 	%rs1, [%rd71+-3];
-	add.s64 	%rd72, %rd15, %rd80;
-	st.u8 	[%rd72], %rs1;
-	ld.u8 	%rs2, [%rd71+-2];
-	st.u8 	[%rd72+1], %rs2;
-	ld.u8 	%rs3, [%rd71+-1];
-	st.u8 	[%rd72+2], %rs3;
-	ld.u8 	%rs4, [%rd71];
-	st.u8 	[%rd72+3], %rs4;
-	add.s64 	%rd80, %rd80, 4;
-	cvt.u32.u64 	%r53, %rd80;
-	cvt.u32.u64 	%r47, %rd18;
-	setp.ne.s32 	%p15, %r47, %r53;
-	@%p15 bra 	$L__BB2_17;
-$L__BB2_18:                             //   in Loop: Header=BB2_12 Depth=1
-	and.b32  	%r54, %r46, 3;
-	setp.eq.s32 	%p16, %r54, 0;
-	@%p16 bra 	$L__BB2_21;
-// %bb.19:                              //   in Loop: Header=BB2_12 Depth=1
-	cvt.u64.u32 	%rd73, %r53;
-	add.s64 	%rd82, %rd15, %rd73;
-	add.s64 	%rd81, %rd31, %rd73;
-$L__BB2_20:                             //   Parent Loop BB2_12 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	.pragma "nounroll";
-	ld.u8 	%rs5, [%rd81];
-	st.u8 	[%rd82], %rs5;
-	add.s64 	%rd82, %rd82, 1;
-	add.s64 	%rd81, %rd81, 1;
-	add.s32 	%r54, %r54, -1;
-	setp.ne.s32 	%p17, %r54, 0;
-	@%p17 bra 	$L__BB2_20;
-	bra.uni 	$L__BB2_21;
+	atom.exch.b32 	%r18, [%rd39], 0;
+$L__BB3_25:                             //   in Loop: Header=BB3_1 Depth=1
+	bar.warp.sync 	%r5;
+	add.s32 	%r19, %r19, 1;
+	bra.uni 	$L__BB3_1;
+$L__BB3_2:
+	st.param.b64 	[func_retval0+0], %rd60;
+	ret;
                                         // -- End function
 }
 	// .globl	_bpf_helper_ext_0002    // -- Begin function _bpf_helper_ext_0002
@@ -377,330 +429,120 @@ $L__BB2_20:                             //   Parent Loop BB2_12 Depth=1
 	.param .b64 _bpf_helper_ext_0002_param_4
 )                                       // @_bpf_helper_ext_0002
 {
-	.local .align 8 .b8 	__local_depot3[24];
-	.reg .b64 	%SP;
-	.reg .b64 	%SPL;
-	.reg .pred 	%p<28>;
-	.reg .b16 	%rs<16>;
-	.reg .b32 	%r<75>;
-	.reg .b64 	%rd<128>;
+	.reg .pred 	%p<8>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<10>;
+	.reg .b64 	%rd<44>;
 
 // %bb.0:
-	mov.u64 	%SPL, __local_depot3;
-	cvta.local.u64 	%SP, %SPL;
-	ld.param.u64 	%rd55, [_bpf_helper_ext_0002_param_1];
-	ld.param.u64 	%rd54, [_bpf_helper_ext_0002_param_0];
-	mul.lo.s64 	%rd60, %rd54, 40;
-	mov.u64 	%rd61, map_info;
-	add.s64 	%rd62, %rd61, %rd60;
-	ld.const.u32 	%r1, [%rd62+16];
-	mov.u64 	%rd115, 0;
-	add.s32 	%r21, %r1, -1502;
-	setp.gt.u32 	%p1, %r21, 11;
-	@%p1 bra 	$L__BB3_7;
+	ld.param.u64 	%rd11, [_bpf_helper_ext_0002_param_1];
+	ld.param.u64 	%rd10, [_bpf_helper_ext_0002_param_0];
+	mul.lo.s64 	%rd15, %rd10, 40;
+	mov.u64 	%rd16, map_info;
+	add.s64 	%rd17, %rd16, %rd15;
+	ld.const.u32 	%r1, [%rd17+16];
+	mov.u64 	%rd41, 0;
+	add.s32 	%r2, %r1, -1502;
+	setp.gt.u32 	%p1, %r2, 11;
+	@%p1 bra 	$L__BB4_5;
 // %bb.1:
-	mov.u32 	%r22, 1;
-	shl.b32 	%r23, %r22, %r21;
-	and.b32  	%r24, %r23, 2054;
-	setp.ne.s32 	%p2, %r24, 0;
-	@%p2 bra 	$L__BB3_6;
-	bra.uni 	$L__BB3_2;
-$L__BB3_6:
-	ld.const.u64 	%rd66, [%rd62+24];
-	ld.u32 	%rd67, [%rd55];
-	ld.const.s32 	%rd68, [%rd62+8];
-	mul.lo.s64 	%rd69, %rd68, %rd67;
-	add.s64 	%rd115, %rd66, %rd69;
-	bra.uni 	$L__BB3_7;
-$L__BB3_2:
-	and.b32  	%r27, %r23, 1025;
-	setp.ne.s32 	%p3, %r27, 0;
-	@%p3 bra 	$L__BB3_3;
-	bra.uni 	$L__BB3_7;
-$L__BB3_3:
-	ld.u32 	%rd2, [%rd55];
-	ld.const.u64 	%rd3, [%rd62+32];
-	mov.u32 	%r28, %ctaid.x;
-	mov.u32 	%r29, %ntid.x;
-	mov.u32 	%r30, %tid.x;
-	mad.lo.s32 	%r31, %r28, %r29, %r30;
-	mov.u32 	%r32, %ctaid.y;
-	mov.u32 	%r33, %ntid.y;
-	mov.u32 	%r34, %tid.y;
-	mad.lo.s32 	%r35, %r32, %r33, %r34;
-	mov.u32 	%r36, %ctaid.z;
-	mov.u32 	%r37, %ntid.z;
-	mov.u32 	%r38, %tid.z;
-	mad.lo.s32 	%r39, %r36, %r37, %r38;
-	mov.u32 	%r40, %nctaid.x;
-	mul.lo.s32 	%r41, %r40, %r29;
-	mov.u32 	%r42, %nctaid.y;
-	mul.lo.s32 	%r43, %r42, %r33;
-	cvt.s64.s32 	%rd73, %r39;
-	mul.wide.s32 	%rd74, %r43, %r41;
-	mul.lo.s64 	%rd75, %rd74, %rd73;
-	mul.lo.s32 	%r44, %r35, %r41;
-	cvt.s64.s32 	%rd76, %r44;
-	cvt.s64.s32 	%rd77, %r31;
-	add.s64 	%rd78, %rd76, %rd77;
-	add.s64 	%rd4, %rd78, %rd75;
-	setp.gt.u64 	%p4, %rd3, %rd4;
-	@%p4 bra 	$L__BB3_5;
-// %bb.4:
-	add.u64 	%rd59, %SP, 0;
-	add.u64 	%rd1, %SPL, 0;
-	st.local.u64 	[%rd1], %rd4;
-	st.local.u64 	[%rd1+8], %rd3;
-	st.local.u64 	[%rd1+16], %rd54;
-	mov.u64 	%rd79, _$_str;
-	cvta.global.u64 	%rd80, %rd79;
-	{ // callseq 2, 0
+	mov.b32 	%r3, 1;
+	shl.b32 	%r4, %r3, %r2;
+	and.b32  	%r5, %r4, 2054;
+	setp.ne.s32 	%p2, %r5, 0;
+	@%p2 bra 	$L__BB4_4;
+	bra.uni 	$L__BB4_2;
+$L__BB4_4:
+	ld.const.u64 	%rd21, [%rd17+24];
+	ld.u32 	%rd22, [%rd11];
+	ld.const.s32 	%rd23, [%rd17+8];
+	mul.lo.s64 	%rd24, %rd23, %rd22;
+	add.s64 	%rd41, %rd21, %rd24;
+	bra.uni 	$L__BB4_5;
+$L__BB4_2:
+	and.b32  	%r8, %r4, 1025;
+	setp.ne.s32 	%p3, %r8, 0;
+	@%p3 bra 	$L__BB4_3;
+	bra.uni 	$L__BB4_5;
+$L__BB4_3:
+	cvta.const.u64 	%rd27, %rd16;
+	add.s64 	%rd28, %rd27, %rd15;
+	ld.u32 	%rd29, [%rd11];
+	{ // callseq 4, 0
 	.reg .b32 temp_param_reg;
 	.param .b64 param0;
-	st.param.b64 	[param0+0], %rd80;
+	st.param.b64 	[param0+0], %rd29;
 	.param .b64 param1;
-	st.param.b64 	[param1+0], %rd59;
-	.param .b32 retval0;
-	call.uni (retval0), 
-	vprintf, 
+	st.param.b64 	[param1+0], %rd28;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd10;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_Z16array_map_offsetmRK12MapBasicInfom,
 	(
-	param0, 
-	param1
+	param0,
+	param1,
+	param2
 	);
-	ld.param.b32 	%r45, [retval0+0];
-	} // callseq 2
-$L__BB3_5:
-	ld.const.u64 	%rd85, [%rd62+24];
-	ld.const.s32 	%rd86, [%rd62+8];
-	mul.lo.s64 	%rd87, %rd3, %rd2;
-	add.s64 	%rd88, %rd87, %rd4;
-	mul.lo.s64 	%rd89, %rd88, %rd86;
-	add.s64 	%rd115, %rd89, %rd85;
-$L__BB3_7:
-	ld.param.u64 	%rd56, [_bpf_helper_ext_0002_param_2];
-	setp.eq.s64 	%p5, %rd115, 0;
-	@%p5 bra 	$L__BB3_17;
-// %bb.8:
-	ld.const.u32 	%r47, [%rd62+8];
-	setp.lt.s32 	%p6, %r47, 1;
-	@%p6 bra 	$L__BB3_15;
+	ld.param.b64 	%rd41, [retval0+0];
+	} // callseq 4
+$L__BB4_5:
+	ld.param.u64 	%rd12, [_bpf_helper_ext_0002_param_2];
+	setp.eq.s64 	%p4, %rd41, 0;
+	@%p4 bra 	$L__BB4_10;
+// %bb.6:
+	ld.const.s32 	%rd5, [%rd17+8];
+	setp.eq.s64 	%p5, %rd5, 0;
+	mov.u64 	%rd42, 0;
+	@%p5 bra 	$L__BB4_8;
+$L__BB4_7:                              // =>This Inner Loop Header: Depth=1
+	add.s64 	%rd35, %rd12, %rd42;
+	ld.u8 	%rs1, [%rd35];
+	add.s64 	%rd36, %rd41, %rd42;
+	st.u8 	[%rd36], %rs1;
+	add.s64 	%rd42, %rd42, 1;
+	setp.lt.u64 	%p6, %rd42, %rd5;
+	@%p6 bra 	$L__BB4_7;
+$L__BB4_8:
+	setp.eq.s32 	%p7, %r1, 1502;
+	mov.u64 	%rd43, 0;
+	@%p7 bra 	$L__BB4_11;
 // %bb.9:
-	cvt.u64.u32 	%rd8, %r47;
-	cvt.u32.u64 	%r49, %rd8;
-	and.b32  	%r69, %r49, 3;
-	setp.lt.u32 	%p7, %r49, 4;
-	mov.u32 	%r68, 0;
-	@%p7 bra 	$L__BB3_12;
-// %bb.10:
-	and.b64  	%rd9, %rd8, 4294967292;
-	add.s64 	%rd10, %rd56, 3;
-	mov.u64 	%rd116, 0;
-	cvt.u32.u64 	%r50, %rd9;
-$L__BB3_11:                             // =>This Inner Loop Header: Depth=1
-	add.s64 	%rd94, %rd10, %rd116;
-	ld.u8 	%rs1, [%rd94+-3];
-	add.s64 	%rd95, %rd115, %rd116;
-	st.u8 	[%rd95], %rs1;
-	ld.u8 	%rs2, [%rd94+-2];
-	st.u8 	[%rd95+1], %rs2;
-	ld.u8 	%rs3, [%rd94+-1];
-	st.u8 	[%rd95+2], %rs3;
-	ld.u8 	%rs4, [%rd94];
-	st.u8 	[%rd95+3], %rs4;
-	add.s64 	%rd116, %rd116, 4;
-	cvt.u32.u64 	%r68, %rd116;
-	setp.ne.s32 	%p8, %r50, %r68;
-	@%p8 bra 	$L__BB3_11;
-$L__BB3_12:
-	setp.eq.s32 	%p9, %r69, 0;
-	@%p9 bra 	$L__BB3_15;
-// %bb.13:
-	cvt.u64.u32 	%rd96, %r68;
-	add.s64 	%rd118, %rd115, %rd96;
-	add.s64 	%rd117, %rd56, %rd96;
-$L__BB3_14:                             // =>This Inner Loop Header: Depth=1
-	.pragma "nounroll";
-	ld.u8 	%rs5, [%rd117];
-	st.u8 	[%rd118], %rs5;
-	add.s64 	%rd118, %rd118, 1;
-	add.s64 	%rd117, %rd117, 1;
-	add.s32 	%r69, %r69, -1;
-	setp.ne.s32 	%p10, %r69, 0;
-	@%p10 bra 	$L__BB3_14;
-$L__BB3_15:
-	setp.eq.s32 	%p11, %r1, 1502;
-	mov.u64 	%rd127, 0;
-	@%p11 bra 	$L__BB3_37;
-// %bb.16:
 	membar.sys;
-	bra.uni 	$L__BB3_37;
-$L__BB3_17:
-	ld.param.u64 	%rd57, [_bpf_helper_ext_0002_param_3];
-	ld.const.u64 	%rd112, [constData];
-	mov.u32 	%r52, %tid.x;
-	and.b32  	%r7, %r52, 31;
-	add.s64 	%rd26, %rd112, 24;
-	add.s64 	%rd21, %rd112, 1048600;
-	add.s64 	%rd113, %rd112, 4;
-	add.s64 	%rd23, %rd62, 4;
-	add.s64 	%rd24, %rd62, 8;
-	add.s64 	%rd25, %rd55, 3;
-	add.s64 	%rd27, %rd56, 3;
-	mov.u32 	%r51, 0;
-	mov.u64 	%rd126, 0;
-	mov.u32 	%r70, %r51;
-	bra.uni 	$L__BB3_18;
-$L__BB3_34:                             //   in Loop: Header=BB3_18 Depth=1
-	st.u64 	[%rd112+2097176], %rd57;
-	mov.u32 	%r66, 2;
-	st.volatile.u32 	[%rd112+12], %r66;
-	st.volatile.u64 	[%rd112+16], %rd54;
-	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd112], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r65, [%rd113];
-	setp.eq.u32 p0, %r65, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd113], 0;
-	membar.sys;
-	
-	// end inline asm
-	ld.u64 	%rd126, [%rd112+2097184];
-	membar.gl;
-	atom.exch.b32 	%r67, [%rd103], 0;
-$L__BB3_35:                             //   in Loop: Header=BB3_18 Depth=1
-	bar.warp.sync 	%r9;
-	add.s32 	%r70, %r70, 1;
-	setp.ne.s32 	%p27, %r70, 32;
-	@%p27 bra 	$L__BB3_18;
-	bra.uni 	$L__BB3_36;
-$L__BB3_18:                             // =>This Loop Header: Depth=1
-                                        //     Child Loop BB3_19 Depth 2
-                                        //     Child Loop BB3_23 Depth 2
-                                        //     Child Loop BB3_26 Depth 2
-                                        //     Child Loop BB3_30 Depth 2
-                                        //     Child Loop BB3_33 Depth 2
-	// begin inline asm
-	activemask.b32 %r9;
-	// end inline asm
-	shr.u32 	%r54, %r9, %r70;
-	and.b32  	%r55, %r54, 1;
-	setp.eq.b32 	%p12, %r55, 1;
-	not.pred 	%p13, %p12;
-	setp.ne.s32 	%p14, %r7, %r70;
-	or.pred  	%p15, %p14, %p13;
-	@%p15 bra 	$L__BB3_35;
-$L__BB3_19:                             //   Parent Loop BB3_18 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd103, %rd112, 8;
-	atom.cas.b32 	%r56, [%rd103], 0, 1;
-	setp.ne.s32 	%p16, %r56, 0;
-	@%p16 bra 	$L__BB3_19;
-// %bb.20:                              //   in Loop: Header=BB3_18 Depth=1
-	membar.gl;
-	ld.const.u32 	%r57, [%rd23];
-	setp.lt.s32 	%p17, %r57, 1;
-	@%p17 bra 	$L__BB3_27;
-// %bb.21:                              //   in Loop: Header=BB3_18 Depth=1
-	cvt.u64.u32 	%rd30, %r57;
-	cvt.u32.u64 	%r59, %rd30;
-	setp.lt.u32 	%p18, %r59, 4;
-	mov.u32 	%r71, %r51;
-	@%p18 bra 	$L__BB3_24;
-// %bb.22:                              //   in Loop: Header=BB3_18 Depth=1
-	and.b64  	%rd31, %rd30, 4294967292;
-	mov.u64 	%rd120, 0;
-$L__BB3_23:                             //   Parent Loop BB3_18 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd105, %rd25, %rd120;
-	ld.u8 	%rs6, [%rd105+-3];
-	add.s64 	%rd106, %rd26, %rd120;
-	st.u8 	[%rd106], %rs6;
-	ld.u8 	%rs7, [%rd105+-2];
-	st.u8 	[%rd106+1], %rs7;
-	ld.u8 	%rs8, [%rd105+-1];
-	st.u8 	[%rd106+2], %rs8;
-	ld.u8 	%rs9, [%rd105];
-	st.u8 	[%rd106+3], %rs9;
-	add.s64 	%rd120, %rd120, 4;
-	cvt.u32.u64 	%r71, %rd120;
-	cvt.u32.u64 	%r60, %rd31;
-	setp.ne.s32 	%p19, %r60, %r71;
-	@%p19 bra 	$L__BB3_23;
-$L__BB3_24:                             //   in Loop: Header=BB3_18 Depth=1
-	and.b32  	%r72, %r59, 3;
-	setp.eq.s32 	%p20, %r72, 0;
-	@%p20 bra 	$L__BB3_27;
-// %bb.25:                              //   in Loop: Header=BB3_18 Depth=1
-	cvt.u64.u32 	%rd107, %r71;
-	add.s64 	%rd122, %rd26, %rd107;
-	add.s64 	%rd121, %rd55, %rd107;
-$L__BB3_26:                             //   Parent Loop BB3_18 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	.pragma "nounroll";
-	ld.u8 	%rs10, [%rd121];
-	st.u8 	[%rd122], %rs10;
-	add.s64 	%rd122, %rd122, 1;
-	add.s64 	%rd121, %rd121, 1;
-	add.s32 	%r72, %r72, -1;
-	setp.ne.s32 	%p21, %r72, 0;
-	@%p21 bra 	$L__BB3_26;
-$L__BB3_27:                             //   in Loop: Header=BB3_18 Depth=1
-	ld.const.u32 	%r61, [%rd24];
-	setp.lt.s32 	%p22, %r61, 1;
-	@%p22 bra 	$L__BB3_34;
-// %bb.28:                              //   in Loop: Header=BB3_18 Depth=1
-	cvt.u64.u32 	%rd40, %r61;
-	cvt.u32.u64 	%r63, %rd40;
-	setp.lt.u32 	%p23, %r63, 4;
-	mov.u32 	%r73, 0;
-	@%p23 bra 	$L__BB3_31;
-// %bb.29:                              //   in Loop: Header=BB3_18 Depth=1
-	and.b64  	%rd41, %rd40, 4294967292;
-	mov.u64 	%rd123, 0;
-$L__BB3_30:                             //   Parent Loop BB3_18 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd109, %rd27, %rd123;
-	ld.u8 	%rs11, [%rd109+-3];
-	add.s64 	%rd110, %rd21, %rd123;
-	st.u8 	[%rd110], %rs11;
-	ld.u8 	%rs12, [%rd109+-2];
-	st.u8 	[%rd110+1], %rs12;
-	ld.u8 	%rs13, [%rd109+-1];
-	st.u8 	[%rd110+2], %rs13;
-	ld.u8 	%rs14, [%rd109];
-	st.u8 	[%rd110+3], %rs14;
-	add.s64 	%rd123, %rd123, 4;
-	cvt.u32.u64 	%r73, %rd123;
-	cvt.u32.u64 	%r64, %rd41;
-	setp.ne.s32 	%p24, %r64, %r73;
-	@%p24 bra 	$L__BB3_30;
-$L__BB3_31:                             //   in Loop: Header=BB3_18 Depth=1
-	and.b32  	%r74, %r63, 3;
-	setp.eq.s32 	%p25, %r74, 0;
-	@%p25 bra 	$L__BB3_34;
-// %bb.32:                              //   in Loop: Header=BB3_18 Depth=1
-	cvt.u64.u32 	%rd111, %r73;
-	add.s64 	%rd125, %rd21, %rd111;
-	add.s64 	%rd124, %rd56, %rd111;
-$L__BB3_33:                             //   Parent Loop BB3_18 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	.pragma "nounroll";
-	ld.u8 	%rs15, [%rd124];
-	st.u8 	[%rd125], %rs15;
-	add.s64 	%rd125, %rd125, 1;
-	add.s64 	%rd124, %rd124, 1;
-	add.s32 	%r74, %r74, -1;
-	setp.ne.s32 	%p26, %r74, 0;
-	@%p26 bra 	$L__BB3_33;
-	bra.uni 	$L__BB3_34;
-$L__BB3_36:
-	cvt.s64.s32 	%rd127, %rd126;
-$L__BB3_37:
-	st.param.b64 	[func_retval0+0], %rd127;
+	bra.uni 	$L__BB4_11;
+$L__BB4_10:
+	ld.param.u64 	%rd13, [_bpf_helper_ext_0002_param_3];
+	mov.b32 	%r9, 2;
+	mov.u64 	%rd39, 0;
+	{ // callseq 5, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r9;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd10;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd11;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd12;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd13;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd39;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd43, [retval0+0];
+	} // callseq 5
+$L__BB4_11:
+	st.param.b64 	[func_retval0+0], %rd43;
 	ret;
                                         // -- End function
 }
@@ -713,127 +555,44 @@ $L__BB3_37:
 	.param .b64 _bpf_helper_ext_0003_param_4
 )                                       // @_bpf_helper_ext_0003
 {
-	.reg .pred 	%p<12>;
-	.reg .b16 	%rs<6>;
-	.reg .b32 	%r<26>;
-	.reg .b64 	%rd<40>;
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<8>;
 
 // %bb.0:
-	ld.param.u64 	%rd21, [_bpf_helper_ext_0003_param_1];
-	ld.param.u64 	%rd20, [_bpf_helper_ext_0003_param_0];
-	ld.const.u64 	%rd31, [constData];
-	mov.u32 	%r11, %tid.x;
-	and.b32  	%r1, %r11, 31;
-	add.s64 	%rd6, %rd31, 24;
-	add.s64 	%rd32, %rd31, 4;
-	mul.lo.s64 	%rd23, %rd20, 40;
-	mov.u64 	%rd24, map_info;
-	add.s64 	%rd25, %rd24, %rd23;
-	add.s64 	%rd4, %rd25, 4;
-	add.s64 	%rd5, %rd21, 3;
-	mov.u32 	%r10, 0;
-	mov.u64 	%rd39, 0;
-	mov.u32 	%r23, %r10;
-	bra.uni 	$L__BB4_1;
-$L__BB4_10:                             //   in Loop: Header=BB4_1 Depth=1
-	mov.u32 	%r21, 3;
-	st.volatile.u32 	[%rd31+12], %r21;
-	st.volatile.u64 	[%rd31+16], %rd20;
-	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd31], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r20, [%rd32];
-	setp.eq.u32 p0, %r20, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd32], 0;
-	membar.sys;
-	
-	// end inline asm
-	ld.u64 	%rd39, [%rd31+2097184];
-	membar.gl;
-	atom.exch.b32 	%r22, [%rd26], 0;
-$L__BB4_11:                             //   in Loop: Header=BB4_1 Depth=1
-	bar.warp.sync 	%r3;
-	add.s32 	%r23, %r23, 1;
-	setp.ne.s32 	%p11, %r23, 32;
-	@%p11 bra 	$L__BB4_1;
-	bra.uni 	$L__BB4_12;
-$L__BB4_1:                              // =>This Loop Header: Depth=1
-                                        //     Child Loop BB4_2 Depth 2
-                                        //     Child Loop BB4_6 Depth 2
-                                        //     Child Loop BB4_9 Depth 2
-	// begin inline asm
-	activemask.b32 %r3;
-	// end inline asm
-	shr.u32 	%r13, %r3, %r23;
-	and.b32  	%r14, %r13, 1;
-	setp.eq.b32 	%p1, %r14, 1;
-	not.pred 	%p2, %p1;
-	setp.ne.s32 	%p3, %r1, %r23;
-	or.pred  	%p4, %p3, %p2;
-	@%p4 bra 	$L__BB4_11;
-$L__BB4_2:                              //   Parent Loop BB4_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd26, %rd31, 8;
-	atom.cas.b32 	%r15, [%rd26], 0, 1;
-	setp.ne.s32 	%p5, %r15, 0;
-	@%p5 bra 	$L__BB4_2;
-// %bb.3:                               //   in Loop: Header=BB4_1 Depth=1
-	membar.gl;
-	ld.const.u32 	%r16, [%rd4];
-	setp.lt.s32 	%p6, %r16, 1;
-	@%p6 bra 	$L__BB4_10;
-// %bb.4:                               //   in Loop: Header=BB4_1 Depth=1
-	cvt.u64.u32 	%rd8, %r16;
-	cvt.u32.u64 	%r18, %rd8;
-	setp.lt.u32 	%p7, %r18, 4;
-	mov.u32 	%r24, %r10;
-	@%p7 bra 	$L__BB4_7;
-// %bb.5:                               //   in Loop: Header=BB4_1 Depth=1
-	and.b64  	%rd9, %rd8, 4294967292;
-	mov.u64 	%rd36, 0;
-$L__BB4_6:                              //   Parent Loop BB4_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd28, %rd5, %rd36;
-	ld.u8 	%rs1, [%rd28+-3];
-	add.s64 	%rd29, %rd6, %rd36;
-	st.u8 	[%rd29], %rs1;
-	ld.u8 	%rs2, [%rd28+-2];
-	st.u8 	[%rd29+1], %rs2;
-	ld.u8 	%rs3, [%rd28+-1];
-	st.u8 	[%rd29+2], %rs3;
-	ld.u8 	%rs4, [%rd28];
-	st.u8 	[%rd29+3], %rs4;
-	add.s64 	%rd36, %rd36, 4;
-	cvt.u32.u64 	%r24, %rd36;
-	cvt.u32.u64 	%r19, %rd9;
-	setp.ne.s32 	%p8, %r19, %r24;
-	@%p8 bra 	$L__BB4_6;
-$L__BB4_7:                              //   in Loop: Header=BB4_1 Depth=1
-	and.b32  	%r25, %r18, 3;
-	setp.eq.s32 	%p9, %r25, 0;
-	@%p9 bra 	$L__BB4_10;
-// %bb.8:                               //   in Loop: Header=BB4_1 Depth=1
-	cvt.u64.u32 	%rd30, %r24;
-	add.s64 	%rd38, %rd6, %rd30;
-	add.s64 	%rd37, %rd21, %rd30;
-$L__BB4_9:                              //   Parent Loop BB4_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	.pragma "nounroll";
-	ld.u8 	%rs5, [%rd37];
-	st.u8 	[%rd38], %rs5;
-	add.s64 	%rd38, %rd38, 1;
-	add.s64 	%rd37, %rd37, 1;
-	add.s32 	%r25, %r25, -1;
-	setp.ne.s32 	%p10, %r25, 0;
-	@%p10 bra 	$L__BB4_9;
-	bra.uni 	$L__BB4_10;
-$L__BB4_12:
-	cvt.s64.s32 	%rd34, %rd39;
-	st.param.b64 	[func_retval0+0], %rd34;
+	ld.param.u64 	%rd1, [_bpf_helper_ext_0003_param_0];
+	ld.param.u64 	%rd2, [_bpf_helper_ext_0003_param_1];
+	ld.param.u64 	%rd3, [_bpf_helper_ext_0003_param_2];
+	ld.param.u64 	%rd4, [_bpf_helper_ext_0003_param_3];
+	ld.param.u64 	%rd5, [_bpf_helper_ext_0003_param_4];
+	mov.b32 	%r1, 3;
+	{ // callseq 6, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r1;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd1;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd2;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd3;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd4;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd5;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd6, [retval0+0];
+	} // callseq 6
+	st.param.b64 	[func_retval0+0], %rd6;
 	ret;
                                         // -- End function
 }
@@ -846,96 +605,44 @@ $L__BB4_12:
 	.param .b64 _bpf_helper_ext_0006_param_4
 )                                       // @_bpf_helper_ext_0006
 {
-	.reg .pred 	%p<9>;
-	.reg .b16 	%rs<2>;
-	.reg .b32 	%r<16>;
-	.reg .b64 	%rd<28>;
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<8>;
 
 // %bb.0:
-	ld.param.u64 	%rd13, [_bpf_helper_ext_0006_param_4];
-	ld.param.u64 	%rd12, [_bpf_helper_ext_0006_param_3];
-	ld.param.u64 	%rd11, [_bpf_helper_ext_0006_param_2];
-	ld.param.u64 	%rd10, [_bpf_helper_ext_0006_param_1];
-	ld.param.u64 	%rd9, [_bpf_helper_ext_0006_param_0];
-	ld.const.u64 	%rd20, [constData];
-	mov.u32 	%r7, %tid.x;
-	and.b32  	%r1, %r7, 31;
-	add.s64 	%rd2, %rd20, 24;
-	add.s64 	%rd21, %rd20, 4;
-	cvt.u32.u64 	%r2, %rd10;
-	mov.u32 	%r15, 0;
-	mov.u64 	%rd27, 0;
-	setp.eq.s64 	%p6, %rd10, 0;
-	mov.u32 	%r13, 6;
-	bra.uni 	$L__BB5_1;
-$L__BB5_6:                              //   in Loop: Header=BB5_1 Depth=1
-	st.u32 	[%rd20+1024], %r2;
-	st.u64 	[%rd20+1032], %rd11;
-	st.u64 	[%rd20+1040], %rd12;
-	st.u64 	[%rd20+1048], %rd13;
-	st.volatile.u32 	[%rd20+12], %r13;
-	mov.u64 	%rd22, 0;
-	st.volatile.u64 	[%rd20+16], %rd22;
-	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd20], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r12, [%rd21];
-	setp.eq.u32 p0, %r12, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd21], 0;
-	membar.sys;
-	
-	// end inline asm
-	ld.u64 	%rd27, [%rd20+2097184];
-	membar.gl;
-	atom.exch.b32 	%r14, [%rd15], 0;
-$L__BB5_7:                              //   in Loop: Header=BB5_1 Depth=1
-	bar.warp.sync 	%r4;
-	add.s32 	%r15, %r15, 1;
-	setp.ne.s32 	%p8, %r15, 32;
-	@%p8 bra 	$L__BB5_1;
-	bra.uni 	$L__BB5_8;
-$L__BB5_1:                              // =>This Loop Header: Depth=1
-                                        //     Child Loop BB5_2 Depth 2
-                                        //     Child Loop BB5_5 Depth 2
-	// begin inline asm
-	activemask.b32 %r4;
-	// end inline asm
-	shr.u32 	%r9, %r4, %r15;
-	and.b32  	%r10, %r9, 1;
-	setp.eq.b32 	%p1, %r10, 1;
-	not.pred 	%p2, %p1;
-	setp.ne.s32 	%p3, %r1, %r15;
-	or.pred  	%p4, %p3, %p2;
-	@%p4 bra 	$L__BB5_7;
-$L__BB5_2:                              //   Parent Loop BB5_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd15, %rd20, 8;
-	atom.cas.b32 	%r11, [%rd15], 0, 1;
-	setp.ne.s32 	%p5, %r11, 0;
-	@%p5 bra 	$L__BB5_2;
-// %bb.3:                               //   in Loop: Header=BB5_1 Depth=1
-	membar.gl;
-	@%p6 bra 	$L__BB5_6;
-// %bb.4:                               //   in Loop: Header=BB5_1 Depth=1
-	mov.u64 	%rd26, 0;
-$L__BB5_5:                              //   Parent Loop BB5_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd17, %rd9, %rd26;
-	ld.u8 	%rs1, [%rd17];
-	add.s64 	%rd18, %rd2, %rd26;
-	st.u8 	[%rd18], %rs1;
-	add.s64 	%rd19, %rd26, 1;
-	and.b64  	%rd26, %rd19, 4294967295;
-	setp.lt.u64 	%p7, %rd26, %rd10;
-	@%p7 bra 	$L__BB5_5;
-	bra.uni 	$L__BB5_6;
-$L__BB5_8:
-	cvt.s64.s32 	%rd24, %rd27;
-	st.param.b64 	[func_retval0+0], %rd24;
+	ld.param.u64 	%rd1, [_bpf_helper_ext_0006_param_0];
+	ld.param.u64 	%rd2, [_bpf_helper_ext_0006_param_1];
+	ld.param.u64 	%rd3, [_bpf_helper_ext_0006_param_2];
+	ld.param.u64 	%rd4, [_bpf_helper_ext_0006_param_3];
+	ld.param.u64 	%rd5, [_bpf_helper_ext_0006_param_4];
+	mov.b32 	%r1, 6;
+	{ // callseq 7, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r1;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd1;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd2;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd3;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd4;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd5;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd6, [retval0+0];
+	} // callseq 7
+	st.param.b64 	[func_retval0+0], %rd6;
 	ret;
                                         // -- End function
 }
@@ -948,67 +655,94 @@ $L__BB5_8:
 	.param .b64 _bpf_helper_ext_0014_param_4
 )                                       // @_bpf_helper_ext_0014
 {
-	.reg .pred 	%p<7>;
-	.reg .b32 	%r<15>;
-	.reg .b64 	%rd<14>;
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<8>;
 
 // %bb.0:
-	ld.const.u64 	%rd8, [constData];
-	mov.u32 	%r6, %tid.x;
-	and.b32  	%r1, %r6, 31;
-	add.s64 	%rd9, %rd8, 4;
-	mov.u32 	%r14, 0;
-	mov.u64 	%rd6, 0;
-	add.s64 	%rd7, %rd8, 8;
-	mov.u32 	%r12, 14;
-	mov.u64 	%rd13, %rd6;
-	bra.uni 	$L__BB6_1;
-$L__BB6_4:                              //   in Loop: Header=BB6_1 Depth=1
-	bar.warp.sync 	%r3;
-	add.s32 	%r14, %r14, 1;
-	setp.ne.s32 	%p6, %r14, 32;
-	@%p6 bra 	$L__BB6_1;
-	bra.uni 	$L__BB6_5;
-$L__BB6_1:                              // =>This Loop Header: Depth=1
-                                        //     Child Loop BB6_2 Depth 2
-	// begin inline asm
-	activemask.b32 %r3;
-	// end inline asm
-	shr.u32 	%r8, %r3, %r14;
-	and.b32  	%r9, %r8, 1;
-	setp.eq.b32 	%p1, %r9, 1;
-	not.pred 	%p2, %p1;
-	setp.ne.s32 	%p3, %r1, %r14;
-	or.pred  	%p4, %p3, %p2;
-	@%p4 bra 	$L__BB6_4;
-$L__BB6_2:                              //   Parent Loop BB6_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	atom.cas.b32 	%r10, [%rd7], 0, 1;
-	setp.ne.s32 	%p5, %r10, 0;
-	@%p5 bra 	$L__BB6_2;
-// %bb.3:                               //   in Loop: Header=BB6_1 Depth=1
-	membar.gl;
-	st.volatile.u32 	[%rd8+12], %r12;
-	st.volatile.u64 	[%rd8+16], %rd6;
-	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd8], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r11, [%rd9];
-	setp.eq.u32 p0, %r11, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd9], 0;
-	membar.sys;
-	
-	// end inline asm
-	ld.u64 	%rd13, [%rd8+2097184];
-	membar.gl;
-	atom.exch.b32 	%r13, [%rd7], 0;
-	bra.uni 	$L__BB6_4;
-$L__BB6_5:
-	st.param.b64 	[func_retval0+0], %rd13;
+	ld.param.u64 	%rd1, [_bpf_helper_ext_0014_param_0];
+	ld.param.u64 	%rd2, [_bpf_helper_ext_0014_param_1];
+	ld.param.u64 	%rd3, [_bpf_helper_ext_0014_param_2];
+	ld.param.u64 	%rd4, [_bpf_helper_ext_0014_param_3];
+	ld.param.u64 	%rd5, [_bpf_helper_ext_0014_param_4];
+	mov.b32 	%r1, 14;
+	{ // callseq 8, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r1;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd1;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd2;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd3;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd4;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd5;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd6, [retval0+0];
+	} // callseq 8
+	st.param.b64 	[func_retval0+0], %rd6;
+	ret;
+                                        // -- End function
+}
+	// .globl	_bpf_helper_ext_0501    // -- Begin function _bpf_helper_ext_0501
+.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0501(
+	.param .b64 _bpf_helper_ext_0501_param_0,
+	.param .b64 _bpf_helper_ext_0501_param_1,
+	.param .b64 _bpf_helper_ext_0501_param_2,
+	.param .b64 _bpf_helper_ext_0501_param_3,
+	.param .b64 _bpf_helper_ext_0501_param_4
+)                                       // @_bpf_helper_ext_0501
+{
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<8>;
+
+// %bb.0:
+	ld.param.u64 	%rd1, [_bpf_helper_ext_0501_param_0];
+	ld.param.u64 	%rd2, [_bpf_helper_ext_0501_param_1];
+	ld.param.u64 	%rd3, [_bpf_helper_ext_0501_param_2];
+	ld.param.u64 	%rd4, [_bpf_helper_ext_0501_param_3];
+	ld.param.u64 	%rd5, [_bpf_helper_ext_0501_param_4];
+	mov.b32 	%r1, 501;
+	{ // callseq 9, 0
+	.reg .b32 temp_param_reg;
+	.param .b32 param0;
+	st.param.b32 	[param0+0], %r1;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], %rd1;
+	.param .b64 param2;
+	st.param.b64 	[param2+0], %rd2;
+	.param .b64 param3;
+	st.param.b64 	[param3+0], %rd3;
+	.param .b64 param4;
+	st.param.b64 	[param4+0], %rd4;
+	.param .b64 param5;
+	st.param.b64 	[param5+0], %rd5;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_ZL16make_helper_call15HelperOperationmmmmm,
+	(
+	param0,
+	param1,
+	param2,
+	param3,
+	param4,
+	param5
+	);
+	ld.param.b64 	%rd6, [retval0+0];
+	} // callseq 9
+	st.param.b64 	[func_retval0+0], %rd6;
 	ret;
                                         // -- End function
 }
@@ -1021,280 +755,102 @@ $L__BB6_5:
 	.param .b64 _bpf_helper_ext_0025_param_4
 )                                       // @_bpf_helper_ext_0025
 {
-	.reg .pred 	%p<10>;
-	.reg .b16 	%rs<6>;
-	.reg .b32 	%r<42>;
-	.reg .b64 	%rd<69>;
+	.reg .pred 	%p<6>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<8>;
+	.reg .b64 	%rd<51>;
 
 // %bb.0:
-	ld.param.u64 	%rd17, [_bpf_helper_ext_0025_param_1];
-	mul.lo.s64 	%rd20, %rd17, 40;
-	mov.u64 	%rd21, map_info;
-	add.s64 	%rd22, %rd21, %rd20;
-	ld.const.u32 	%r9, [%rd22+16];
-	setp.ne.s32 	%p1, %r9, 1527;
-	@%p1 bra 	$L__BB7_14;
-// %bb.1:
-	mov.u32 	%r12, %ctaid.x;
-	mov.u32 	%r13, %ntid.x;
-	mov.u32 	%r14, %tid.x;
-	mad.lo.s32 	%r15, %r12, %r13, %r14;
-	mov.u32 	%r16, %ctaid.y;
-	mov.u32 	%r17, %ntid.y;
-	mov.u32 	%r18, %tid.y;
-	mad.lo.s32 	%r19, %r16, %r17, %r18;
-	mov.u32 	%r20, %ctaid.z;
-	mov.u32 	%r21, %ntid.z;
-	mov.u32 	%r22, %tid.z;
-	mad.lo.s32 	%r23, %r20, %r21, %r22;
-	mov.u32 	%r24, %nctaid.x;
-	mul.lo.s32 	%r25, %r24, %r13;
-	mov.u32 	%r26, %nctaid.y;
-	mul.lo.s32 	%r27, %r26, %r17;
-	cvt.s64.s32 	%rd28, %r23;
-	mul.wide.s32 	%rd29, %r27, %r25;
-	mul.lo.s64 	%rd30, %rd29, %rd28;
-	mul.lo.s32 	%r28, %r19, %r25;
-	cvt.s64.s32 	%rd31, %r28;
-	cvt.s64.s32 	%rd32, %r15;
-	add.s64 	%rd33, %rd31, %rd32;
-	add.s64 	%rd1, %rd33, %rd30;
-	ld.const.u64 	%rd37, [%rd22+32];
-	setp.ge.u64 	%p2, %rd1, %rd37;
-	mov.u64 	%rd68, 1;
-	@%p2 bra 	$L__BB7_15;
-// %bb.2:
-	ld.const.v2.u32 	{%r29, %r30}, [%rd22+8];
-	cvt.s64.s32 	%rd2, %r30;
-	cvt.s64.s32 	%rd42, %r29;
-	add.s64 	%rd3, %rd42, 8;
-	mul.lo.s64 	%rd43, %rd3, %rd2;
-	add.s64 	%rd44, %rd43, 31;
-	and.b64  	%rd45, %rd44, -8;
-	mul.lo.s64 	%rd46, %rd45, %rd1;
-	ld.const.u64 	%rd47, [%rd22+24];
-	add.s64 	%rd4, %rd47, %rd46;
-	ld.u64 	%rd48, [%rd4+8];
-	ld.u64 	%rd49, [%rd4];
-	sub.s64 	%rd50, %rd48, %rd49;
-	setp.eq.s64 	%p3, %rd50, %rd2;
-	mov.u64 	%rd68, 2;
-	@%p3 bra 	$L__BB7_15;
+	ld.param.u64 	%rd11, [_bpf_helper_ext_0025_param_1];
+	mul.lo.s64 	%rd14, %rd11, 40;
+	mov.u64 	%rd15, map_info;
+	add.s64 	%rd16, %rd15, %rd14;
+	ld.const.u32 	%r1, [%rd16+16];
+	setp.eq.s32 	%p1, %r1, 1527;
+	@%p1 bra 	$L__BB9_2;
+	bra.uni 	$L__BB9_1;
+$L__BB9_2:
+	{ // callseq 11, 0
+	.reg .b32 temp_param_reg;
+	.param .b64 retval0;
+	call.uni (retval0),
+	_Z17getGlobalThreadIdv,
+	(
+	);
+	ld.param.b64 	%rd22, [retval0+0];
+	} // callseq 11
+	ld.const.u64 	%rd26, [%rd16+32];
+	setp.ge.u64 	%p2, %rd22, %rd26;
+	mov.u64 	%rd50, 1;
+	@%p2 bra 	$L__BB9_7;
 // %bb.3:
-	ld.param.u64 	%rd19, [_bpf_helper_ext_0025_param_4];
-	mov.u32 	%r31, 1;
-	st.u32 	[%rd4+16], %r31;
-	add.s64 	%rd51, %rd4, 8;
-	atom.add.u64 	%rd5, [%rd51], 1;
-	or.b64  	%rd52, %rd5, %rd2;
-	and.b64  	%rd53, %rd52, -4294967296;
-	setp.ne.s64 	%p4, %rd53, 0;
-	@%p4 bra 	$L__BB7_5;
-	bra.uni 	$L__BB7_4;
-$L__BB7_5:
-	rem.u64 	%rd65, %rd5, %rd2;
-	bra.uni 	$L__BB7_6;
-$L__BB7_14:
-	mov.u64 	%rd24, _$_str1;
-	cvta.global.u64 	%rd25, %rd24;
-	mov.u64 	%rd26, 0;
-	{ // callseq 3, 0
+	ld.const.v2.u32 	{%r4, %r5}, [%rd16+8];
+	cvt.s64.s32 	%rd31, %r4;
+	add.s64 	%rd2, %rd31, 8;
+	cvt.s64.s32 	%rd3, %r5;
+	mul.lo.s64 	%rd32, %rd2, %rd3;
+	add.s64 	%rd33, %rd32, 31;
+	and.b64  	%rd34, %rd33, -8;
+	ld.const.u64 	%rd35, [%rd16+24];
+	mul.lo.s64 	%rd36, %rd34, %rd22;
+	add.s64 	%rd4, %rd35, %rd36;
+	ld.u64 	%rd37, [%rd4+8];
+	ld.u64 	%rd38, [%rd4];
+	sub.s64 	%rd39, %rd37, %rd38;
+	setp.eq.s64 	%p3, %rd39, %rd3;
+	mov.u64 	%rd50, 2;
+	@%p3 bra 	$L__BB9_7;
+// %bb.4:
+	ld.param.u64 	%rd13, [_bpf_helper_ext_0025_param_4];
+	ld.param.u64 	%rd12, [_bpf_helper_ext_0025_param_3];
+	add.s64 	%rd5, %rd4, 16;
+	mov.b32 	%r6, 1;
+	st.u32 	[%rd4+16], %r6;
+	add.s64 	%rd41, %rd4, 8;
+	atom.add.u64 	%rd42, [%rd41], 1;
+	rem.u64 	%rd43, %rd42, %rd3;
+	mul.lo.s64 	%rd44, %rd43, %rd2;
+	add.s64 	%rd45, %rd4, %rd44;
+	st.u64 	[%rd45+24], %rd13;
+	add.s64 	%rd6, %rd45, 32;
+	setp.eq.s64 	%p4, %rd13, 0;
+	mov.u64 	%rd49, 0;
+	@%p4 bra 	$L__BB9_6;
+$L__BB9_5:                              // =>This Inner Loop Header: Depth=1
+	add.s64 	%rd46, %rd12, %rd49;
+	ld.u8 	%rs1, [%rd46];
+	add.s64 	%rd47, %rd6, %rd49;
+	st.u8 	[%rd47], %rs1;
+	add.s64 	%rd49, %rd49, 1;
+	setp.lt.u64 	%p5, %rd49, %rd13;
+	@%p5 bra 	$L__BB9_5;
+$L__BB9_6:
+	mov.b32 	%r7, 0;
+	st.u32 	[%rd5], %r7;
+	mov.u64 	%rd50, 0;
+	bra.uni 	$L__BB9_7;
+$L__BB9_1:
+	mov.u64 	%rd18, _$_str1;
+	cvta.global.u64 	%rd19, %rd18;
+	mov.u64 	%rd20, 0;
+	{ // callseq 10, 0
 	.reg .b32 temp_param_reg;
 	.param .b64 param0;
-	st.param.b64 	[param0+0], %rd25;
+	st.param.b64 	[param0+0], %rd19;
 	.param .b64 param1;
-	st.param.b64 	[param1+0], %rd26;
+	st.param.b64 	[param1+0], %rd20;
 	.param .b32 retval0;
-	call.uni (retval0), 
-	vprintf, 
+	call.uni (retval0),
+	vprintf,
 	(
-	param0, 
+	param0,
 	param1
 	);
-	ld.param.b32 	%r10, [retval0+0];
-	} // callseq 3
-	mov.u64 	%rd68, 1;
-$L__BB7_15:
-	st.param.b64 	[func_retval0+0], %rd68;
-	ret;
-$L__BB7_4:
-	cvt.u32.u64 	%r32, %rd2;
-	cvt.u32.u64 	%r33, %rd5;
-	rem.u32 	%r34, %r33, %r32;
-	cvt.u64.u32 	%rd65, %r34;
-$L__BB7_6:
-	mul.lo.s64 	%rd54, %rd65, %rd3;
-	add.s64 	%rd55, %rd4, %rd54;
-	st.u64 	[%rd55+24], %rd19;
-	cvt.u32.u64 	%r1, %rd19;
-	setp.lt.s32 	%p5, %r1, 1;
-	mov.u32 	%r38, 0;
-	@%p5 bra 	$L__BB7_13;
-// %bb.7:
-	ld.param.u64 	%rd18, [_bpf_helper_ext_0025_param_3];
-	add.s64 	%rd9, %rd55, 32;
-	and.b32  	%r40, %r1, 3;
-	setp.lt.u32 	%p6, %r1, 4;
-	mov.u32 	%r41, %r38;
-	@%p6 bra 	$L__BB7_10;
-// %bb.8:
-	cvt.u64.u32 	%rd57, %r1;
-	and.b64  	%rd10, %rd57, 4294967292;
-	mov.u64 	%rd66, 0;
-	cvt.u32.u64 	%r36, %rd10;
-$L__BB7_9:                              // =>This Inner Loop Header: Depth=1
-	and.b64  	%rd58, %rd66, 4294967295;
-	add.s64 	%rd59, %rd18, %rd66;
-	ld.u8 	%rs1, [%rd59];
-	add.s64 	%rd60, %rd9, %rd58;
-	st.u8 	[%rd60], %rs1;
-	ld.u8 	%rs2, [%rd59+1];
-	st.u8 	[%rd60+1], %rs2;
-	ld.u8 	%rs3, [%rd59+2];
-	st.u8 	[%rd60+2], %rs3;
-	ld.u8 	%rs4, [%rd59+3];
-	st.u8 	[%rd60+3], %rs4;
-	add.s64 	%rd66, %rd66, 4;
-	cvt.u32.u64 	%r41, %rd66;
-	setp.ne.s32 	%p7, %r36, %r41;
-	@%p7 bra 	$L__BB7_9;
-$L__BB7_10:
-	setp.eq.s32 	%p8, %r40, 0;
-	@%p8 bra 	$L__BB7_13;
-// %bb.11:
-	cvt.u64.u32 	%rd61, %r41;
-	add.s64 	%rd67, %rd18, %rd61;
-$L__BB7_12:                             // =>This Inner Loop Header: Depth=1
-	.pragma "nounroll";
-	cvt.u64.u32 	%rd62, %r41;
-	ld.u8 	%rs5, [%rd67];
-	add.s64 	%rd63, %rd9, %rd62;
-	st.u8 	[%rd63], %rs5;
-	add.s32 	%r41, %r41, 1;
-	add.s64 	%rd67, %rd67, 1;
-	add.s32 	%r40, %r40, -1;
-	setp.ne.s32 	%p9, %r40, 0;
-	@%p9 bra 	$L__BB7_12;
-$L__BB7_13:
-	st.u32 	[%rd4+16], %r38;
-	mov.u64 	%rd68, 0;
-	bra.uni 	$L__BB7_15;
-                                        // -- End function
-}
-	// .globl	_bpf_helper_ext_0501    // -- Begin function _bpf_helper_ext_0501
-.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0501(
-	.param .b64 _bpf_helper_ext_0501_param_0,
-	.param .b64 _bpf_helper_ext_0501_param_1,
-	.param .b64 _bpf_helper_ext_0501_param_2,
-	.param .b64 _bpf_helper_ext_0501_param_3,
-	.param .b64 _bpf_helper_ext_0501_param_4
-)                                       // @_bpf_helper_ext_0501
-{
-	.reg .pred 	%p<9>;
-	.reg .b16 	%rs<6>;
-	.reg .b32 	%r<15>;
-	.reg .b64 	%rd<28>;
-
-// %bb.0:
-	ld.param.u64 	%rd11, [_bpf_helper_ext_0501_param_0];
-	ld.const.u64 	%rd18, [constData];
-	mov.u32 	%r6, %tid.x;
-	and.b32  	%r1, %r6, 31;
-	add.s64 	%rd2, %rd18, 24;
-	add.s64 	%rd19, %rd18, 4;
-	add.s64 	%rd4, %rd11, 1;
-	mov.u32 	%r14, 0;
-	mov.u64 	%rd27, 0;
-	mov.u16 	%rs4, 0;
-	mov.u32 	%r12, 501;
-	bra.uni 	$L__BB8_1;
-$L__BB8_6:                              //   in Loop: Header=BB8_1 Depth=1
-	add.s64 	%rd20, %rd2, %rd26;
-	st.u8 	[%rd20], %rs4;
-	st.volatile.u32 	[%rd18+12], %r12;
-	st.volatile.u64 	[%rd18+16], %rd14;
-	// begin inline asm
-	.reg .pred p0;
-	membar.sys;
-	st.global.u32 [%rd18], 1;
-	spin_wait:
-	membar.sys;
-	ld.volatile.global.u32 %r11, [%rd19];
-	setp.eq.u32 p0, %r11, 0;
-	@p0 bra spin_wait;
-	st.global.u32 [%rd19], 0;
-	membar.sys;
-	
-	// end inline asm
-	ld.u64 	%rd27, [%rd18+2097184];
-	membar.gl;
-	atom.exch.b32 	%r13, [%rd13], 0;
-$L__BB8_7:                              //   in Loop: Header=BB8_1 Depth=1
-	bar.warp.sync 	%r3;
-	add.s32 	%r14, %r14, 1;
-	setp.ne.s32 	%p8, %r14, 32;
-	@%p8 bra 	$L__BB8_1;
-	bra.uni 	$L__BB8_8;
-$L__BB8_1:                              // =>This Loop Header: Depth=1
-                                        //     Child Loop BB8_2 Depth 2
-                                        //     Child Loop BB8_5 Depth 2
-	// begin inline asm
-	activemask.b32 %r3;
-	// end inline asm
-	shr.u32 	%r8, %r3, %r14;
-	and.b32  	%r9, %r8, 1;
-	setp.eq.b32 	%p1, %r9, 1;
-	not.pred 	%p2, %p1;
-	setp.ne.s32 	%p3, %r1, %r14;
-	or.pred  	%p4, %p3, %p2;
-	@%p4 bra 	$L__BB8_7;
-$L__BB8_2:                              //   Parent Loop BB8_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd13, %rd18, 8;
-	atom.cas.b32 	%r10, [%rd13], 0, 1;
-	setp.ne.s32 	%p5, %r10, 0;
-	@%p5 bra 	$L__BB8_2;
-// %bb.3:                               //   in Loop: Header=BB8_1 Depth=1
-	membar.gl;
-	ld.u8 	%rs5, [%rd11];
-	setp.eq.s16 	%p6, %rs5, 0;
-	mov.u64 	%rd14, 0;
-	mov.u64 	%rd26, %rd14;
-	@%p6 bra 	$L__BB8_6;
-// %bb.4:                               //   in Loop: Header=BB8_1 Depth=1
-	mov.u64 	%rd26, 0;
-$L__BB8_5:                              //   Parent Loop BB8_1 Depth=1
-                                        // =>  This Inner Loop Header: Depth=2
-	add.s64 	%rd16, %rd2, %rd26;
-	st.u8 	[%rd16], %rs5;
-	add.s64 	%rd17, %rd4, %rd26;
-	ld.u8 	%rs5, [%rd17];
-	setp.ne.s16 	%p7, %rs5, 0;
-	add.s64 	%rd26, %rd26, 1;
-	@%p7 bra 	$L__BB8_5;
-	bra.uni 	$L__BB8_6;
-$L__BB8_8:
-	cvt.s64.s32 	%rd23, %rd27;
-	st.param.b64 	[func_retval0+0], %rd23;
-	ret;
-                                        // -- End function
-}
-	// .globl	_bpf_helper_ext_0502    // -- Begin function _bpf_helper_ext_0502
-.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0502(
-	.param .b64 _bpf_helper_ext_0502_param_0,
-	.param .b64 _bpf_helper_ext_0502_param_1,
-	.param .b64 _bpf_helper_ext_0502_param_2,
-	.param .b64 _bpf_helper_ext_0502_param_3,
-	.param .b64 _bpf_helper_ext_0502_param_4
-)                                       // @_bpf_helper_ext_0502
-{
-	.reg .b64 	%rd<2>;
-
-// %bb.0:
-	// begin inline asm
-	mov.u64 %rd1, %globaltimer;
-	// end inline asm
-	st.param.b64 	[func_retval0+0], %rd1;
+	ld.param.b32 	%r2, [retval0+0];
+	} // callseq 10
+	mov.u64 	%rd50, 1;
+$L__BB9_7:
+	st.param.b64 	[func_retval0+0], %rd50;
 	ret;
                                         // -- End function
 }
@@ -1388,48 +944,6 @@ $L__BB8_8:
 	ret;
                                         // -- End function
 }
-	// .globl	_bpf_helper_ext_0506    // -- Begin function _bpf_helper_ext_0506
-.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0506(
-	.param .b64 _bpf_helper_ext_0506_param_0,
-	.param .b64 _bpf_helper_ext_0506_param_1,
-	.param .b64 _bpf_helper_ext_0506_param_2,
-	.param .b64 _bpf_helper_ext_0506_param_3,
-	.param .b64 _bpf_helper_ext_0506_param_4
-)                                       // @_bpf_helper_ext_0506
-{
-	.reg .b64 	%rd<2>;
-
-// %bb.0:
-	// begin inline asm
-	membar.sys;
-	
-	// end inline asm
-	mov.u64 	%rd1, 0;
-	st.param.b64 	[func_retval0+0], %rd1;
-	ret;
-                                        // -- End function
-}
-	// .globl	_bpf_helper_ext_0507    // -- Begin function _bpf_helper_ext_0507
-.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0507(
-	.param .b64 _bpf_helper_ext_0507_param_0,
-	.param .b64 _bpf_helper_ext_0507_param_1,
-	.param .b64 _bpf_helper_ext_0507_param_2,
-	.param .b64 _bpf_helper_ext_0507_param_3,
-	.param .b64 _bpf_helper_ext_0507_param_4
-)                                       // @_bpf_helper_ext_0507
-{
-	.reg .b64 	%rd<2>;
-
-// %bb.0:
-	// begin inline asm
-	exit;
-	
-	// end inline asm
-	mov.u64 	%rd1, 0;
-	st.param.b64 	[func_retval0+0], %rd1;
-	ret;
-                                        // -- End function
-}
 	// .globl	_bpf_helper_ext_0508    // -- Begin function _bpf_helper_ext_0508
 .visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0508(
 	.param .b64 _bpf_helper_ext_0508_param_0,
@@ -1457,6 +971,25 @@ $L__BB8_8:
 	st.u64 	[%rd4], %rd6;
 	mov.u64 	%rd7, 0;
 	st.param.b64 	[func_retval0+0], %rd7;
+	ret;
+                                        // -- End function
+}
+	// .globl	_bpf_helper_ext_0502    // -- Begin function _bpf_helper_ext_0502
+.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0502(
+	.param .b64 _bpf_helper_ext_0502_param_0,
+	.param .b64 _bpf_helper_ext_0502_param_1,
+	.param .b64 _bpf_helper_ext_0502_param_2,
+	.param .b64 _bpf_helper_ext_0502_param_3,
+	.param .b64 _bpf_helper_ext_0502_param_4
+)                                       // @_bpf_helper_ext_0502
+{
+	.reg .b64 	%rd<2>;
+
+// %bb.0:
+	// begin inline asm
+	mov.u64 %rd1, %globaltimer;
+	// end inline asm
+	st.param.b64 	[func_retval0+0], %rd1;
 	ret;
                                         // -- End function
 }
@@ -1519,6 +1052,48 @@ $L__BB8_8:
 	mov.u32 %r1, %laneid;
 	// end inline asm
 	cvt.u64.u32 	%rd1, %r1;
+	st.param.b64 	[func_retval0+0], %rd1;
+	ret;
+                                        // -- End function
+}
+	// .globl	_bpf_helper_ext_0506    // -- Begin function _bpf_helper_ext_0506
+.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0506(
+	.param .b64 _bpf_helper_ext_0506_param_0,
+	.param .b64 _bpf_helper_ext_0506_param_1,
+	.param .b64 _bpf_helper_ext_0506_param_2,
+	.param .b64 _bpf_helper_ext_0506_param_3,
+	.param .b64 _bpf_helper_ext_0506_param_4
+)                                       // @_bpf_helper_ext_0506
+{
+	.reg .b64 	%rd<2>;
+
+// %bb.0:
+	// begin inline asm
+	membar.sys;
+
+	// end inline asm
+	mov.u64 	%rd1, 0;
+	st.param.b64 	[func_retval0+0], %rd1;
+	ret;
+                                        // -- End function
+}
+	// .globl	_bpf_helper_ext_0507    // -- Begin function _bpf_helper_ext_0507
+.visible .func  (.param .b64 func_retval0) _bpf_helper_ext_0507(
+	.param .b64 _bpf_helper_ext_0507_param_0,
+	.param .b64 _bpf_helper_ext_0507_param_1,
+	.param .b64 _bpf_helper_ext_0507_param_2,
+	.param .b64 _bpf_helper_ext_0507_param_3,
+	.param .b64 _bpf_helper_ext_0507_param_4
+)                                       // @_bpf_helper_ext_0507
+{
+	.reg .b64 	%rd<2>;
+
+// %bb.0:
+	// begin inline asm
+	exit;
+
+	// end inline asm
+	mov.u64 	%rd1, 0;
 	st.param.b64 	[func_retval0+0], %rd1;
 	ret;
                                         // -- End function

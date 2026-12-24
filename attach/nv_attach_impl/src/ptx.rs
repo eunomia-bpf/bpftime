@@ -3,33 +3,28 @@
 use crate::temp;
 use bpftime_runtime::{return_if, some_or_return};
 
-fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) {
-    let Some(pos) = ptx.windows(directive.len()).position(|w| w == directive) else {
-        return;
-    };
-    let mut start = pos + directive.len();
-    while matches!(ptx.get(start), Some(b' ' | b'\t')) {
-        start += 1;
-    }
-    let end = ptx[start..]
-        .iter()
-        .position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
-        .map_or(ptx.len(), |n| start + n);
-    if start != end {
-        ptx.splice(start..end, value.iter().copied());
-    }
+pub fn find(ptx: &[u8], directive: &[u8]) -> Option<usize> {
+    ptx.windows(directive.len()).position(|w| w == directive)
 }
+
+fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) -> Option<()> {
+    let pos = find(ptx, directive)? + directive.len();
+    let s = &ptx[pos..];
+    let first = s.iter().position(|b| !matches!(b, b' ' | b'\t'))?;
+    let token = s[first..].split(|c| b" \t\n\r,".contains(c)).next()?;
+    if !token.is_empty() {
+        ptx.splice(ptx.subslice_range(token)?, value.iter().copied());
+    }
+    Some(())
+}
+
 pub fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     return_if!(sm.is_empty(), ptx);
-    let arch = sm
-        .strip_prefix(b"sm_")
-        .unwrap_or_default()
-        .iter()
-        .copied()
-        .take_while(u8::is_ascii_digit)
-        .fold(0u32, |n, d| {
-            n.saturating_mul(10).saturating_add((d - b'0') as u32)
-        });
+    let suffix = sm.strip_prefix(b"sm_").unwrap_or_default();
+    let digits = suffix.iter().take_while(|d| d.is_ascii_digit());
+    let arch = digits.fold(0u32, |n, d| {
+        n.saturating_mul(10).saturating_add((d - b'0') as u32)
+    });
     let version = match arch {
         120.. => Some(b"8.7"),
         103.. => Some(b"8.8"),
@@ -37,11 +32,12 @@ pub fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
         _ => None,
     };
     if let Some(v) = version {
-        replace(&mut ptx, b".version", v)
+        replace(&mut ptx, b".version", v);
     }
     replace(&mut ptx, b".target", sm);
     ptx
 }
+
 #[test]
 fn keeps_modifiers_and_upgrades_version() {
     let input = b".version 8.1\n.target\tsm_61, texmode_independent\n";
@@ -67,23 +63,19 @@ fn rewrites_ptx_with_non_utf8_line_info() {
     );
 }
 
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, env, fs, path::Path};
 pub type Sources = BTreeMap<String, Vec<u8>>;
 pub fn arch() -> String {
     if let Some(sm) = setting("BPFTIME_SM_ARCH") {
         return sm;
     }
-    let Some(sm) = crate::device::compute_capability().filter(|&n| n != 0) else {
-        return "sm_61".into();
-    };
+    let sm = crate::device::compute_capability().filter(|&n| n != 0);
+    let sm = some_or_return!(sm, "sm_61".into());
     let sm = format!("sm_{sm}");
     env::set_var("BPFTIME_SM_ARCH", &sm);
     sm
 }
+
 pub fn setting(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
@@ -94,15 +86,15 @@ fn sources(dir: &Path) -> Sources {
         .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))
         .collect()
 }
+
 pub fn debug() -> bool {
     bpftime_runtime::log_level(false) <= 1
 }
+
 pub fn extract(bytes: &[u8]) -> Sources {
-    if let Some(dir) = setting("BPFTIME_CUDA_LATE_PTX_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-    {
-        return sources(&dir);
+    let dir = setting("BPFTIME_CUDA_LATE_PTX_DIR");
+    if let Some(path) = dir.as_deref().map(Path::new).filter(|p| p.is_dir()) {
+        return sources(path);
     }
     if bytes.is_empty()
         || setting("BPFTIME_CUDA_DISABLE_CUOBJDUMP").is_some_and(|s| s.starts_with('1'))
@@ -151,24 +143,17 @@ pub fn transform<T>(
 }
 
 pub fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
-    let directive = b".entry";
-    ptx.windows(directive.len())
-        .enumerate()
-        .filter_map(move |(i, word)| {
-            return_if!(word != directive, None);
-            let tail = &ptx[i + directive.len()..];
-            let s = tail.trim_ascii_start();
-            let name = s
-                .split(|c| !c.is_ascii_alphanumeric() && !b"_.$".contains(c))
-                .next()?;
-            if s.len() == tail.len()
-                || name.first()?.is_ascii_digit()
-                || !s[name.len()..].trim_ascii_start().starts_with(b"(")
-            {
-                return None;
-            }
-            std::str::from_utf8(name).ok()
-        })
+    let invalid = |c: &u8| !c.is_ascii_alphanumeric() && !b"_.$".contains(c);
+    ptx.windows(6).enumerate().filter_map(move |(i, word)| {
+        return_if!(word != b".entry", None);
+        let tail = &ptx[i + 6..];
+        let s = tail.trim_ascii_start();
+        let name = s.split(invalid).next()?;
+        return_if!(s.len() == tail.len(), None);
+        return_if!(name.first()?.is_ascii_digit(), None);
+        s[name.len()..].trim_ascii_start().strip_prefix(b"(")?;
+        std::str::from_utf8(name).ok()
+    })
 }
 
 #[test]
@@ -184,6 +169,7 @@ fn extracted_ptx_preserves_latin1_line_info() {
     let (out, ()) = transform(body, |s| Some((trampoline(&s), ()))).unwrap();
     assert!(out.ends_with(input));
 }
+
 pub fn trampoline(body: &str) -> String {
     let header = include_str!("../trampoline_ptx.h");
     let (_, body_start) = header.split_once("R\"(").unwrap();

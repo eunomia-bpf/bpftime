@@ -19,12 +19,9 @@ type Block = Option<Vec<u8>>;
 fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
     let n = symbols.partition_point(|s| s.start <= addr);
     // Skip interior labels, but never extend a zero-sized symbol to the next one.
-    symbols[..n]
-        .iter()
-        .rev()
-        .find(|s| s.start == addr || s.end > s.start)
-        .filter(|s| s.start == addr || addr < s.end)
-        .map(|s| s.name.as_c_str())
+    let mut prev = symbols[..n].iter().rev();
+    let s = prev.find(|s| s.start == addr || s.end > s.start)?;
+    (s.start == addr || addr < s.end).then_some(&s.name)
 }
 
 fn open(
@@ -46,13 +43,10 @@ fn open(
 fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     // NOTYPE, OBJECT (CUDA globals), FUNC. Ignore ARM mapping symbols.
     (s.value != 0 && s.kind <= 2 && !matches!(s.name.first()?, 0 | b'$')).then_some(())?;
-    let name = CStr::from_bytes_until_nul(s.name).ok()?;
+    let name = CStr::from_bytes_until_nul(s.name).ok()?.to_owned();
     let start = base.checked_add(s.value)?;
-    Some(Symbol {
-        start,
-        end: start.checked_add(s.size)?,
-        name: name.to_owned(),
-    })
+    let end = start.checked_add(s.size)?;
+    Some(Symbol { start, end, name })
 }
 
 pub const FATBIN_MAGIC: u32 = 0xba55ed50;
@@ -138,21 +132,20 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
     };
     elf.named(|name, offset, len| {
         return_if!(offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment"));
-        let Some(addr) = m.bias.checked_add(offset) else {
-            return;
-        };
-        let Some(bytes) = mapped(addr, len) else {
-            return;
-        };
+        let section = m
+            .bias
+            .checked_add(offset)
+            .and_then(|addr| mapped(addr, len));
+        let Some(bytes) = section else { return };
         return_if!(bytes.len() != len);
         return_if!(name == c".nv_fatbin", send(bytes));
-        for w in bytes.windows(24).step_by(8) {
-            if word(w, 0, 4) == 0x466243b1 {
-                if let Some(bin) = mapped(word(w, 8, 8), MAX_FATBIN) {
-                    send(bin);
-                }
-            }
-        }
+        let wrappers = bytes
+            .windows(24)
+            .step_by(8)
+            .filter(|w| word(w, 0, 4) == 0x466243b1);
+        wrappers
+            .filter_map(|w| mapped(word(w, 8, 8), MAX_FATBIN))
+            .for_each(&mut send);
     });
     0
 }

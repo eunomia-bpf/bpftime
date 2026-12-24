@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
+use bpftime_attach_common::{return_if, some_or_return};
 use std::ffi::{c_char, CStr, CString};
 use std::fmt::Write;
 
@@ -23,16 +24,14 @@ pub const CONFIGS: [&str; 3] = [
 
 pub fn validate(ptx: &str, rules: &Json) -> bool {
     let required = |key| matches!(rules.get(key), Some(Json::Bool(true)));
-    if required("require_entry") && !ptx.contains(".visible .entry")
-        || required("require_ret") && !ptx.contains("\n    ret;") && !ptx.contains("\n\tret;")
-    {
-        return false;
-    }
+    let entry = || ptx.contains(".visible .entry");
+    let ret = || ptx.contains("\n    ret;") || ptx.contains("\n\tret;");
+    return_if!(required("require_entry") && !entry(), false);
+    return_if!(required("require_ret") && !ret(), false);
+
     let version = |s: &str| s.split_whitespace().next()?.parse::<f64>().ok();
-    let have = ptx
-        .lines()
-        .find_map(|line| line.strip_prefix(".version"))
-        .and_then(version);
+    let directive = ptx.lines().find_map(|line| line.strip_prefix(".version"));
+    let have = directive.and_then(version);
     let want = rules.text("ptx_version_min").ok().and_then(version);
     !matches!((have, want), (Some(a), Some(b)) if a < b)
 }
@@ -72,25 +71,17 @@ pub fn headers(ptx: &str, keep_first: bool) -> String {
 }
 
 fn compiled(ptx: &str) -> String {
-    let mut out = headers(ptx, false);
-    out = out.replacen(".visible .func bpf_main()", "", 1);
-    let mut start = 0;
-    while let Some(i) = out[start..].find(".extern") {
-        let begin = start + i;
-        let Some(len) = out[begin..].find(';') else {
-            break;
-        };
-        let end = begin + len + 1;
-        let decl = &out[begin..end];
-        if decl.split_whitespace().nth(1) == Some(".func")
+    let body = headers(ptx, false).replacen(".visible .func bpf_main()", "", 1);
+    // Only discard complete helper declarations. Keep text preceding an
+    // extern in the same statement, including labels and directives.
+    let mut out = String::with_capacity(body.len());
+    for statement in body.split_inclusive(';') {
+        let (prefix, decl) = statement.split_once(".extern").unwrap_or((statement, ""));
+        let helper = decl.ends_with(';')
+            && decl.split_whitespace().next() == Some(".func")
             && decl.contains("func_retval0")
-            && decl.contains("_bpf_helper_ext_")
-        {
-            out.replace_range(begin..end, "");
-            start = begin;
-        } else {
-            start = end;
-        }
+            && decl.contains("_bpf_helper_ext_");
+        out.push_str(if helper { prefix } else { statement });
     }
     out
 }
