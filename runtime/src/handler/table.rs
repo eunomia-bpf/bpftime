@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{Ordering::*, *};
 type Epoll = extern "C" fn(i32) -> i32;
 type Dup = fn(i32, i32, i32, Ptr) -> i32;
-use segment::{base, mapped, table, Mapped};
+use segment::{mapped, table, Mapped};
 record! { Handler {
     kind: i32, ty: i32, id: i32, owner: i32, value: u64, aux: usize, offset: usize, len: usize,
     spill: i32, enabled: AtomicBool, custom: bool, has_cookie: bool, name: [c_char; 72],
@@ -253,23 +253,26 @@ pub(crate) fn object(h: &Handler) -> Option<(Data, usize)> {
     let len = h.aot_len as usize;
     Some((payload(h.value as usize, len)?, len))
 }
-fn store(bytes: &[u8]) -> Option<usize> {
-    let dst = segment::allocate(bytes.len(), 8)?;
+fn store(view: &Mapped, bytes: &[u8]) -> Option<usize> {
+    let off = view.allocate(bytes.len(), 8)?;
     // The fresh reservation is private until the handler publishes its offset.
+    let dst = view.offset(off);
     unsafe { dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    Some(dst.addr() - base().addr())
+    Some(off)
 }
 pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
-    let (old, _) = object(some_or_return!(get(fd, 3), null_mut())).unwrap_or_default();
+    let view = some_or_return!(mapped(), null_mut());
+    let h = some_or_return!(view.handler(fd, 3), null_mut());
+    let (old, _) = object(h).unwrap_or_default();
     return_if!(src.is_null(), old);
     return_if!(!valid_buffer(src as u64, len as u64), null_mut());
     // The writer owns this live program slot through replacement.
-    let slot = some_or_return!(mapped(), null_mut()).slot(fd);
+    let slot = view.slot(fd);
     let bytes = unsafe { core::slice::from_raw_parts(src, len) };
-    let off = some_or_return!(store(bytes), null_mut());
+    let off = some_or_return!(store(view, bytes), null_mut());
     unsafe { ((*slot).value, (*slot).aot_len) = (off as u64, len as u64) };
     segment::deallocate(old);
-    base().wrapping_add(off)
+    view.offset(off)
 }
 pub unsafe fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None)
@@ -319,11 +322,10 @@ impl Mapped {
         }
         return_if!(!matches!(h.kind, 3 | 4));
         let program = h.kind == 3;
-        let link = |l: &Handler| (if program { l.ty } else { l.id }, l.owner);
         for i in live_fds() {
-            if let Some((_, owner)) = handler_fields(i, 2, link).filter(|&(target, _)| target == fd)
-            {
-                unpublish(i, program, Some(owner))
+            let target = |l: &&Handler| (if program { l.ty } else { l.id }) == fd;
+            if let Some(link) = get(i, 2).filter(target) {
+                unpublish(i, program, Some(link.owner))
             }
         }
     }
@@ -345,16 +347,16 @@ impl Handler {
         h.install(fd)
     }
     pub(crate) fn install(self, fd: i32) -> i32 {
-        Self::install_fd(fd, || Ok(self))
+        Self::install_fd(fd, |_| Ok(self))
     }
-    fn install_fd(id: i32, make: impl FnOnce() -> Result<Self, i32>) -> i32 {
+    fn install_fd(id: i32, make: impl FnOnce(&Mapped) -> Result<Self, i32>) -> i32 {
         let view = some_or_return!(mapped(), MISSING);
         let explicit = id >= 0;
         let fd = if explicit { id } else { bpftime_reserve_fd() };
         return_if!(fd < 0, fd);
         // Automatic reservations already checked this table before accepting the fd.
         return_if!(fd as usize >= view.table.len(), -ENOSPC as i32);
-        let rc = make().map_or_else(|e| e, |h| h.publish(view, fd, explicit));
+        let rc = make(view).map_or_else(|e| e, |h| h.publish(view, fd, explicit));
         if rc < 0 && !explicit {
             unsafe { bpftime_release_fd(fd) }
         }
@@ -364,8 +366,8 @@ impl Handler {
         return_if!(self.kind == 1, storage::create(view, self, fd));
         return_if!(self.kind != 4 || self.ty != 1 || self.custom, Ok(()));
         self.len = size_of::<PerfData>();
-        let mem = view.allocate(self.len, 8).ok_or(-ENOMEM as i32)?;
-        self.offset = mem.addr() - view.offset(0).addr();
+        self.offset = view.allocate(self.len, 8).ok_or(-ENOMEM as i32)?;
+        let mem = view.offset(self.offset);
         // Fresh, aligned and private until the slot is published.
         unsafe {
             let p = &mut *mem.cast::<PerfData>();
@@ -497,8 +499,8 @@ pub(crate) unsafe fn detach_global_shm() -> bool {
     return_if!(!bind_log_ring(null_mut()), false);
     if session::INITIALIZED.swap(false, AcqRel) {
         unsafe {
-            if let Some(d) = storage::device().filter(|_| mapped().is_some()) {
-                (d.before_unmap)(base());
+            if let Some((d, h)) = storage::device().zip(mapped()) {
+                (d.before_unmap)(h.offset(0));
             }
             segment::close_session();
         }
@@ -523,11 +525,12 @@ pub unsafe extern "C" fn bpftime_publish_prog(
     let name = unsafe { name_bytes(name) };
     return_if!(name.len() >= 40, -sys::ENAMETOOLONG);
     return_if!(!valid_buffer(object as u64, object_len as u64), INVALID);
-    Handler::install_fd(fd, || {
+    Handler::install_fd(fd, |view| {
         let mut h = Handler::new(3, name);
         (h.ty, h.aux, h.len, h.aot_len) = (ty, n, len, object_len as u64);
         // Both validated spans remain live until publication returns.
-        let save = |p, n| store(unsafe { core::slice::from_raw_parts(p, n) }).ok_or(-ENOMEM as i32);
+        let save =
+            |p, n| store(view, unsafe { core::slice::from_raw_parts(p, n) }).ok_or(-ENOMEM as i32);
         h.offset = save(code, len)?;
         if object_len > 0 {
             h.value =

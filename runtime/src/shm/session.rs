@@ -7,18 +7,20 @@ pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 pub fn lock_path(name: &[u8]) -> [u8; 256] {
-    let mut path = [0; 256];
     let name = if name.is_empty() { b"default" } else { name };
     let prefix = b"/tmp/bpftime-shm-";
     let suffix = b".lock";
-    let n = path.len() - prefix.len() - suffix.len() - 1;
+    let n = 255 - prefix.len() - suffix.len();
     let clean = name.iter().take(n).map(|&c| match c {
         b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
         _ => b'_',
     });
-    let bytes = prefix.iter().copied().chain(clean).chain(*suffix);
-    path.iter_mut().zip(bytes).for_each(|(d, b)| *d = b);
-    path
+    path(prefix.iter().copied().chain(clean).chain(*suffix))
+}
+fn path<const N: usize>(bytes: impl Iterator<Item = u8>) -> [u8; N] {
+    let mut dst = [0; N];
+    dst.iter_mut().zip(bytes).for_each(|(d, b)| *d = b);
+    dst
 }
 
 // Accept one POSIX SHM component, with or without a leading slash.
@@ -30,10 +32,7 @@ pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
     let prefix = b"/dev/shm/";
     #[cfg(not(target_os = "linux"))]
     let prefix = b"/";
-    let mut path = [0; 265];
-    for (dst, src) in path.iter_mut().zip(prefix.iter().chain(name)) {
-        *dst = *src;
-    }
+    let path = path::<265>(prefix.iter().chain(name).copied());
     CStr::from_bytes_until_nul(&path).map_or(-sys::EINVAL as i32, op)
 }
 
