@@ -11,10 +11,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 #[path = "x86.rs"]
 mod x86;
 
-type Args = *mut Str;
-type Main = unsafe extern "C" fn(i32, Args, Args) -> i32;
-type Start = unsafe extern "C" fn(Main, i32, Args, Addr, Addr, Addr, Addr) -> i32;
-
 extern "C" {
     fn getenv(name: Str) -> Str;
     fn dlsym(handle: Addr, name: Str) -> Addr;
@@ -40,7 +36,6 @@ core::arch::global_asm!(
 "#
 );
 
-static MAIN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 #[cfg(target_arch = "x86_64")]
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(call_orig_syscall as Addr);
 #[cfg(not(target_arch = "x86_64"))]
@@ -70,31 +65,9 @@ bpftime_attach_common::syscall_entry! {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn __libc_start_main(
-    main: Main,
-    argc: i32,
-    argv: Args,
-    init: Addr,
-    fini: Addr,
-    rtld_fini: Addr,
-    stack: Addr,
-) -> i32 {
-    MAIN.store(main as Addr, Release);
-    unsafe {
-        let start: Start = transmute(dlsym(-1isize as Addr, c"__libc_start_main".as_ptr()));
-        let entry: Main = bpftime_hooked_main;
-        start(entry, argc, argv, init, fini, rtld_fini, stack)
-    }
-}
-
-#[no_mangle]
-unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: Args, envp: Args) -> i32 {
-    unsafe {
-        bpftime_agent_main(c"".as_ptr(), &mut 0);
-        transmute::<Addr, Main>(MAIN.load(Acquire))(argc, argv, envp)
-    }
-}
+bpftime_attach_common::preload_main!(dlsym, main = MAIN, |_| false, unsafe {
+    bpftime_agent_main(c"".as_ptr(), &mut 0)
+});
 
 // The environment is stable during loader setup. Never retain its storage.
 fn variable(name: &CStr) -> Str {
