@@ -63,19 +63,19 @@ fn child(pid: i32) -> bool {
 // Both entry points publish through the same claim. Exit always wins the release.
 fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
     let transition = |from, to| STATE.compare_exchange(from, to, AcqRel, Acquire);
-    let init = owner == STARTING;
+    let from = if owner == STARTING { IDLE } else { READY };
     let mut old = 0;
     const PTHREAD_CANCEL_DISABLE: i32 = cfg!(target_os = "linux") as i32;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old);
-    let result = match transition(if init { IDLE } else { READY }, owner) {
-        Ok(_) => {
-            if init {
+    let result = match transition(from, owner) {
+        Ok(previous) => {
+            if previous == IDLE {
                 OWNER.store(getpid(), Release);
             }
             // Exit can take the session between the claim and publication.
             let claimed = STATE.load(Acquire) == owner;
             let rc = if claimed { apply() } else { INVALID };
-            let next = if init && rc != 0 { IDLE } else { READY };
+            let next = if rc == 0 { READY } else { previous };
             if transition(owner, next).is_err() {
                 // Exit cannot wait on a partially initialized context. Finish
                 // any publication that raced shutdown on the owning thread.
