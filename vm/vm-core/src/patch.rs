@@ -4,7 +4,7 @@ use super::Lddw;
 use PatchError::*;
 
 #[derive(Debug, PartialEq)]
-pub enum PatchError {
+pub(crate) enum PatchError {
     Invalid(usize, &'static str),
     MissingHelper(usize, u32),
 }
@@ -54,7 +54,7 @@ pub struct Helpers {
 }
 
 impl Helpers {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: [(None, 0); 63],
             count: 0,
@@ -77,7 +77,7 @@ impl Helpers {
         self.slots.iter().position(|&(key, _)| key == Some(id))
     }
 
-    pub fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
+    pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
             return Some((63, self.lddw.val? as usize));
         };

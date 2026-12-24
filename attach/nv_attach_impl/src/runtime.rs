@@ -111,7 +111,7 @@ impl Session {
     }
 }
 
-pub struct Runtime {
+pub(crate) struct Runtime {
     hooks: Hooks,
     pipeline: Pipeline,
     next_id: i32,
@@ -180,7 +180,7 @@ fn missing<'a>(
 }
 
 impl Runtime {
-    pub unsafe fn launched(&self, stream: usize, rc: i32) -> i32 {
+    pub(crate) unsafe fn launched(&self, stream: usize, rc: i32) -> i32 {
         return_if!(rc != 0, rc);
         let raw = some_or_return!(handle(|p| cuEventCreate(p, 2)), rc);
         let event = Event { raw };
@@ -296,7 +296,7 @@ impl Runtime {
         }
     }
 
-    pub fn host(&self, addr: usize, symbol: Option<&CStr>) -> Option<usize> {
+    pub(crate) fn host(&self, addr: usize, symbol: Option<&CStr>) -> Option<usize> {
         let s = &self.session;
         s.registered.get(&addr).copied().or_else(|| {
             s.loaded.then_some(())?;
@@ -305,7 +305,7 @@ impl Runtime {
         })
     }
 
-    pub fn driver_load(&mut self, handle: usize, sources: Sources) {
+    pub(crate) fn driver_load(&mut self, handle: usize, sources: Sources) {
         self.driver_unload(handle);
         // Driver handles own their patched copies, including module globals.
         // Never reuse a module across independent dynamic loads.
@@ -320,13 +320,13 @@ impl Runtime {
         }
     }
 
-    pub fn driver_unload(&mut self, module: usize) {
+    pub(crate) fn driver_unload(&mut self, module: usize) {
         let s = &mut self.session;
         s.driver_modules.remove(&module);
         s.driver_functions.retain(|_, (owner, _)| *owner != module);
     }
 
-    pub fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
+    pub(crate) fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
         let s = &mut self.session;
         if let Some(modules) = s.driver_modules.get(&module) {
             let target = modules.iter().find_map(|m| m.function(name));
@@ -334,7 +334,7 @@ impl Runtime {
         }
     }
 
-    pub unsafe fn driver(&self, func: usize, kern: usize) -> Option<usize> {
+    pub(crate) unsafe fn driver(&self, func: usize, kern: usize) -> Option<usize> {
         let s = &self.session;
         if let Some((_, target)) = s.driver_functions.get(&func) {
             return *target;
@@ -359,7 +359,7 @@ impl Runtime {
         }
     }
 
-    pub fn global(&self, addr: usize, symbol: Option<&CStr>) -> Option<(u64, usize)> {
+    pub(crate) fn global(&self, addr: usize, symbol: Option<&CStr>) -> Option<(u64, usize)> {
         let s = &self.session;
         if let Some(pair) = s.globals.get(&addr) {
             return Some(*pair);
@@ -433,11 +433,11 @@ fn publish_probes(obj: Addr, present: bool) {
     }
 }
 
-pub fn owns(obj: Addr) -> bool {
+pub(crate) fn owns(obj: Addr) -> bool {
     !obj.is_null() && ACTIVE.lock().unwrap().as_ptr() == obj.cast()
 }
 // The runtime owns this state through detach and releases it on context reset.
-pub unsafe fn attach(
+pub(crate) unsafe fn attach(
     state: &Cell<Addr>,
     event: Addr,
     obj: Addr,

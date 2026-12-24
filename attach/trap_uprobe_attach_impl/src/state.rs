@@ -30,7 +30,7 @@ impl Slot {
         }
     }
 
-    pub fn pop(&self, sp: u64) -> Option<Frame> {
+    pub(crate) fn pop(&self, sp: u64) -> Option<Frame> {
         let stack = self.stack.get(..self.pending.get())?;
         let index = stack.iter().rposition(|f| f.get().sp.wrapping_add(8) >= sp);
         self.pending.set(index.unwrap_or(0));

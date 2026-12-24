@@ -28,7 +28,7 @@ pub(super) struct Tls {
     buf: [u8; 131072],
 }
 impl Tls {
-    pub fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
+    pub(crate) fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
         return_if!(pid <= 0 || tid <= 0, 0);
         let key = |v: &&(i32, i32, u64)| (v.0, v.1) == (pid, tid);
         if let Some(v) = self.cache.iter().find(key) {

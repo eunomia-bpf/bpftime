@@ -9,8 +9,8 @@ const SYSCALLS: usize = 512;
 const GLOBAL: usize = SYSCALLS * 2;
 
 const FORK_EVENT: usize = GLOBAL + 2;
-pub const EXEC_EVENT: usize = GLOBAL + 3;
-pub const EXIT_EVENT: usize = GLOBAL + 4;
+pub(crate) const EXEC_EVENT: usize = GLOBAL + 3;
+pub(crate) const EXIT_EVENT: usize = GLOBAL + 4;
 // Attach types and probe ABIs match the public headers. A tracepoint has
 // no register ABI, so give it a distinct tag after the five kprobe ABIs.
 const TRACEPOINT: i32 = 2;

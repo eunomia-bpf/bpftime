@@ -158,13 +158,13 @@ mod executable {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    pub fn log(minimum: i32, level: i32, msg: std::fmt::Arguments) {
+    pub(crate) fn log(minimum: i32, level: i32, msg: std::fmt::Arguments) {
         if level >= minimum {
             bpftime_standalone::message(level, msg.to_string().as_bytes());
         }
     }
 
-    pub fn open(create: bool) -> Result<()> {
+    pub(crate) fn open(create: bool) -> Result<()> {
         unsafe { bpftime_initialize_global_shm(if create { 3 } else { 1 }) };
         return_if!(bpftime_global_shm_is_initialized(), Ok(()));
         let path = shm_path();
@@ -193,7 +193,7 @@ mod executable {
         Ok(())
     }
 
-    pub fn run(fd: i32, mode: &str, data: &mut [u8], repeat: i32) -> Result<(u128, u64)> {
+    pub(crate) fn run(fd: i32, mode: &str, data: &mut [u8], repeat: i32) -> Result<(u128, u64)> {
         ensure!(fd < bpftime_capacity() as i32, "Invalid id {fd} not exist");
         let (h, mut words) = snapshot(fd, 3, || format!("Invalid id {fd} not a bpf program"))?;
         let loaded;

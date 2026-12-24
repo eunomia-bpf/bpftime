@@ -12,7 +12,7 @@ use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct Handle(pub [u8; 64]);
+pub(crate) struct Handle(pub [u8; 64]);
 
 // SAFETY: the safe calls take scalar inputs and, where applicable, write
 // one result to a borrowed slot without retaining it. Calls that consume
@@ -51,7 +51,7 @@ unsafe extern "C" {
 
 // A map or symbol copy always has a device endpoint. Some(0) still
 // requests the asynchronous entry point on the default stream.
-pub unsafe fn copy(
+pub(crate) unsafe fn copy(
     device: u64,
     other: u64,
     n: usize,
@@ -77,7 +77,7 @@ pub unsafe fn copy(
 }
 
 #[derive(Default)]
-pub struct View {
+pub(crate) struct View {
     pub base: u64,
     ctx: usize,
     stream: usize,
@@ -162,7 +162,13 @@ impl View {
     }
 
     // The runtime map lock serializes transfers, including lazy mapping setup.
-    pub unsafe fn transfer(&self, map: &Map, offset: usize, host: Data, write: bool) -> bool {
+    pub(crate) unsafe fn transfer(
+        &self,
+        map: &Map,
+        offset: usize,
+        host: Data,
+        write: bool,
+    ) -> bool {
         let len = map.stride;
         if !write && option_env!("NV_GDRCOPY") == Some("1") {
             let cfg = unsafe { &*bpftime_runtime::config_ptr() };
@@ -189,7 +195,7 @@ impl View {
 
 const BUSY: u64 = 1;
 const CLOSING: u64 = 2;
-pub const SLOTS: usize = 1 << 20;
+pub(crate) const SLOTS: usize = 1 << 20;
 struct Slot {
     token: AtomicU64,
     users: AtomicUsize,
@@ -241,7 +247,7 @@ impl Slot {
     }
 }
 
-pub fn allocate(map: &mut Map) -> bool {
+pub(crate) fn allocate(map: &mut Map) -> bool {
     let token = map.token;
     let size = map.stride * map.entries;
     return_if!(token == 0 || token & (BUSY | CLOSING) != 0, false);
@@ -264,7 +270,7 @@ pub fn allocate(map: &mut Map) -> bool {
     false
 }
 
-pub fn with_view<T>(map: &Map, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
+pub(crate) fn with_view<T>(map: &Map, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
     let token = map.token;
     return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
     let s = VIEWS.get(map.slot)?;
@@ -291,14 +297,14 @@ pub fn release(slot: usize, token: u64) {
     }
 }
 
-pub fn release_views() {
+pub(crate) fn release_views() {
     for s in &VIEWS {
         s.release(s.token.load(Acquire) & !(BUSY | CLOSING));
     }
 }
 
 #[cfg(all(test, not(native)))]
-pub fn publish_test_view(slot: usize, token: u64, base: u64) {
+pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
     let s = &VIEWS[slot];
     assert!(s
         .initialize(token, |v| {
@@ -309,12 +315,12 @@ pub fn publish_test_view(slot: usize, token: u64, base: u64) {
 }
 
 #[cfg(all(test, not(native)))]
-pub fn view_released(slot: usize) -> bool {
+pub(crate) fn view_released(slot: usize) -> bool {
     VIEWS[slot].token.load(Acquire) == 0 && VIEWS[slot].users.load(Acquire) == 0
 }
 
 // CUDA out parameters are meaningful only on success.
-pub fn output<T: Default>(call: impl FnOnce(&mut T) -> i32) -> Option<T> {
+pub(crate) fn output<T: Default>(call: impl FnOnce(&mut T) -> i32) -> Option<T> {
     let mut value = T::default();
     (call(&mut value) == 0).then_some(value)
 }
@@ -333,7 +339,7 @@ fn current() -> Option<usize> {
     output(|p| cuCtxGetCurrent(p))
 }
 
-pub fn ensure_context() {
+pub(crate) fn ensure_context() {
     return_if!(current().is_some_and(|c| c != 0));
     return_if!(cuInit(0) != 0);
     if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
@@ -346,7 +352,7 @@ fn default_device() -> Option<i32> {
     output(|p| cuDeviceGet(p, 0))
 }
 
-pub fn map_context() {
+pub(crate) fn map_context() {
     static CTX: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
@@ -357,13 +363,13 @@ pub fn map_context() {
     }
 }
 
-pub fn compute_capability() -> Option<i32> {
+pub(crate) fn compute_capability() -> Option<i32> {
     let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
     let attr = |id| output(|p| cuDeviceGetAttribute(p, id, dev));
     Some(10 * attr(75)? + attr(76)?)
 }
 
-pub fn device_pointer(host: *mut u8) -> u64 {
+pub(crate) fn device_pointer(host: *mut u8) -> u64 {
     output(|p| cuMemHostGetDevicePointer_v2(p, host, 0)).unwrap_or(0)
 }
