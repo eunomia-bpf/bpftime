@@ -75,8 +75,9 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
 
     // RTLD_DI_SERINFOSIZE supplies both the storage size and entry count.
     let mut dirs = Dirs::default();
-    let size_out = (&raw mut dirs).cast();
-    return_if!(!origin && unsafe { dlinfo(map, 5, size_out) } != 0, None);
+    if !origin {
+        (unsafe { dlinfo(map, 5, (&raw mut dirs).cast()) } == 0).then_some(())?;
+    }
 
     // Keep the private mapping alive until the loader consumes the path.
     let size = if origin { MAX } else { dirs.size };
@@ -89,10 +90,10 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
     if origin {
         let dir = if unsafe { bytes(*map.cast::<Args>().add(1)) }.is_empty() {
             let exe = read_exe(info);
-            return_if!(exe.len() >= MAX, None);
+            (exe.len() < MAX).then_some(())?;
             exe.rsplitn(2, |&b| b == b'/').nth(1)?
         } else {
-            return_if!(unsafe { dlinfo(map, 6, ptr.cast()) } != 0, None);
+            (unsafe { dlinfo(map, 6, ptr.cast()) } == 0).then_some(())?;
             CStr::from_bytes_until_nul(info).ok()?.to_bytes()
         };
         expand(file, dir, path)?;
@@ -103,19 +104,20 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
     let count = dirs.count as usize;
     (count <= info.len().checked_sub(size_of::<Dirs>())? / size_of::<Entry>()).then_some(())?;
     // The mapping is page aligned and the checked header precedes count entries.
-    let entries = unsafe {
-        let header = ptr.cast::<Dirs>();
-        header.write(dirs);
-        return_if!(dlinfo(map, 4, ptr.cast()) != 0, None);
-        core::slice::from_raw_parts(header.add(1).cast::<Entry>(), count)
-    };
+    let header = ptr.cast::<Dirs>();
+    unsafe { header.write(dirs) };
+    (unsafe { dlinfo(map, 4, ptr.cast()) } == 0).then_some(())?;
+    let entries = unsafe { core::slice::from_raw_parts(header.add(1).cast::<Entry>(), count) };
 
     entries.iter().find_map(|entry| {
         return_if!(entry.name.is_null() || entry.flags & 0x40 != 0, None);
-        let dir = unsafe { bytes(entry.name) };
-        let p = CStr::from_bytes_with_nul(join(path, [dir, b"/", file])?).ok()?;
+        let mut dst = &mut *path;
+        for part in [unsafe { bytes(entry.name) }, b"/", file] {
+            dst.split_off_mut(..part.len())?.copy_from_slice(part);
+        }
+        let p = CStr::from_bytes_until_nul(path).ok()?;
         let mut header = [0; 64];
-        let n = linux::OwnedFd::open(p, 0x800)?.read(&mut header);
+        let n = linux::with_file(p, 0x800, |fd| linux::read(fd, &mut header))?;
         return_if!(elf::wrong_arch(header.get(..n)?), None);
         Some(unsafe { open(p.as_ptr(), flags) })
     })

@@ -9,15 +9,11 @@ use crate::{
 };
 use crate::{
     map::Key,
-    sys::{
-        self, platform,
-        task::{active, tls},
-    },
+    sys::{platform, task::active},
+    *,
 };
-use core::{
-    ptr::copy_nonoverlapping,
-    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
-};
+use core::{ptr::copy_nonoverlapping, sync::atomic::Ordering::*};
+
 /// # Safety
 /// Supply the head of a live, exclusively owned program cache.
 pub unsafe fn drop_targets(mut p: *const ProgState) {
@@ -99,21 +95,13 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     cpu.tail.set((true, ret));
     0
 }
-pub unsafe fn offload(
-    p: *const ProgState,
-    ctx: Ptr,
-    n: usize,
-    index: Option<i32>,
-    flags: u8,
-) -> bool {
-    let t = tls();
-    return_if!(t.is_null() || p.is_null(), false);
-    let cpu = some_or_return!(platform::tls(), false);
-    // Replay owns the original sample and stack until the nested chain returns.
-    return_if!(unsafe { !(*t).sample.is_null() }, false);
+pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, flags: u8) -> bool {
     return_if!(!sys::task::SUPPORTED || flags & 4 == 0, false);
-    return_if!(unsafe { (*t).pushing }, false);
-    let p = unsafe { &*p };
+    let t = tls();
+    return_if!(t.is_null(), false);
+    // Replay owns the original sample and stack until the nested chain returns.
+    return_if!(unsafe { (*t).pushing || !(*t).sample.is_null() }, false);
+    let cpu = some_or_return!(platform::tls(), false);
     return_if!(p.fd < 0 || n > 320 || (ctx.is_null() && n != 0), false);
     if let Some(idx) = index {
         let name = unsafe { crate::name_bytes(p.name) };
@@ -126,9 +114,11 @@ pub unsafe fn offload(
         i = cpu.claim(platform::LAZY_UNSET);
     }
 
-    let slot = ring.slot(i as u32).unwrap_or_default();
-    let ok = !slot.is_null() && unsafe { (*slot).frame.ready.load(Acquire) } == 0;
-    let count = if ok {
+    let slot = ring
+        .slot(i as u32)
+        .zip(ring.flags(i as u32))
+        .filter(|(_, (_, ready, _))| ready.load(Acquire) == 0);
+    let count = if let Some((slot, (_, ready, executing))) = slot {
         // The lease and empty slot give this producer the payload. Keep the
         // frame raw because other threads can still read its atomic flags.
         let s = unsafe { &raw mut (*slot).frame };
@@ -173,8 +163,7 @@ pub unsafe fn offload(
                 }
             }
         }
-        let ready = unsafe { &(*s).ready };
-        unsafe { (*s).executing.store(0, Relaxed) };
+        executing.store(0, Relaxed);
         ready.swap(1, AcqRel);
         // Still holding the lease. Either reset cleared ready or our swap
         // acquired its invalidation and we must discard this old target.
@@ -187,5 +176,5 @@ pub unsafe fn offload(
     };
     count.fetch_add(1, Relaxed);
     unsafe { (*t).pushing = false };
-    ok
+    slot.is_some()
 }

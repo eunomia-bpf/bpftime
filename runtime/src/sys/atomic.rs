@@ -171,22 +171,19 @@ mod tests {
         let mut local = [0u8; 33];
         for offset in 0..8 {
             for len in 0..=24 {
-                unsafe {
-                    let dst = shared.as_mut_ptr().cast::<u8>().add(offset);
-                    let src = &mut local[1..1 + len];
-                    let data = super::ShmSlice::new(dst, len);
-                    data.store(src);
-                    let same = |s: &[u8]| {
-                        data.input()
-                            .blocks::<8>()
-                            .eq(super::Input::new(s.as_ptr(), len).blocks())
-                    };
-                    assert!(same(src));
-                    for i in 0..len {
-                        src[i] = 1;
-                        assert!(!same(src));
-                        src[i] = 0;
-                    }
+                let dst = shared.as_mut_ptr().cast::<u8>().wrapping_add(offset);
+                let src = &mut local[1..1 + len];
+                let data = unsafe { super::ShmSlice::new(dst, len) };
+                data.store(src);
+                let same = |s: &[u8]| {
+                    let other = unsafe { super::ShmSlice::new(s.as_ptr(), s.len()) };
+                    data.input().blocks::<8>().eq(other.input().blocks())
+                };
+                assert!(same(src));
+                for i in 0..len {
+                    src[i] = 1;
+                    assert!(!same(src));
+                    src[i] = 0;
                 }
             }
         }

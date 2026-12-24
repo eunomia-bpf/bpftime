@@ -10,7 +10,7 @@ use crate::{
     *,
 };
 use algorithms::{map_fd, STUB_SIZE};
-use core::ptr::{copy, copy_nonoverlapping};
+use core::ptr::copy;
 use core::sync::atomic::Ordering::*;
 #[cfg(target_os = "linux")]
 use sys::os::{procfs, transfer};
@@ -36,7 +36,7 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     if size == 8 && _ino == procfs::pid_namespace() && _ino != u64::MAX
         && _dev == PROCESS.dev.load(Relaxed)
     {
-        let id = unsafe { local_identity() };
+        let id = local_identity();
         unsafe { (dst as *mut [u32; 2]).write_unaligned([id as u32, (id >> 32) as u32]) };
         return 0;
     }
@@ -171,7 +171,8 @@ unsafe fn refill(w: &mut ProbeWindow, dst: usize, size: usize, behind: usize, fe
     let local = [[base, behind], [dst, size], [base + end, fetch - end]];
     let got = unsafe { transfer(local_pid(), &local, [w.base, fetch], false) };
     return_if!(got < end || got > fetch, -EFAULT);
-    unsafe { copy_nonoverlapping(dst as Key, w.storage.as_mut_ptr().add(behind), size) };
+    let cached = w.storage.as_mut_ptr().wrapping_add(behind);
+    unsafe { cached.copy_from_nonoverlapping(dst as Key, size) };
     w.len = got;
     0
 }
@@ -328,7 +329,7 @@ use sys::os::probe_copy;
 #[cfg(not(target_os = "linux"))]
 vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
-vm_helper!(pub(crate) get_prandom_u32(_, _, _, _, _) => {
+vm_helper!(get_prandom_u32 => {
     let t = tls();
     return_if!(t.is_null(), 0);
     let state = unsafe { &mut (*t).random };
@@ -355,15 +356,15 @@ fn sample_clock(id: i32) -> u64 {
 }
 vm_helper!(ktime_get_tai_ns => clock(if cfg!(target_os = "linux") { 11 } else { 0 }));
 
-pub(crate) unsafe fn local_identity() -> u64 {
-    unsafe { pid_tgid(false) }
+pub(crate) fn local_identity() -> u64 {
+    pid_tgid(false)
 }
-vm_helper!(pub(crate) get_current_pid_tgid(_, _, _, _, _) => unsafe { identity() });
-pub unsafe fn identity() -> u64 {
-    unsafe { pid_tgid(true) }
+vm_helper!(get_current_pid_tgid => identity());
+pub fn identity() -> u64 {
+    pid_tgid(true)
 }
 
-unsafe fn pid_tgid(translate: bool) -> u64 {
+fn pid_tgid(translate: bool) -> u64 {
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
     if translate {
         if let Some(s) = unsafe { sample() }.filter(|s| s.pid > 0) {
@@ -374,9 +375,8 @@ unsafe fn pid_tgid(translate: bool) -> u64 {
     let pid = local_pid() as u32;
     return_if!(t.is_null(), pair(pid, sys::os::tid()));
     let cache = PROCESS.fork_ready.load(Relaxed);
-    let caller = unsafe { (*t).caller };
+    let (caller, mut tid) = unsafe { ((*t).caller, (*t).tid) };
     return_if!(caller != 0, pair(pid, caller));
-    let mut tid = unsafe { (*t).tid };
     if tid == 0 || !cache {
         tid = sys::os::tid();
         unsafe { (*t).tid = tid };

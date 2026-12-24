@@ -22,7 +22,7 @@ fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
         extern "C" fn detach(_: Ptr, ty: i32) -> i32 {
             // Close the earlier link after refresh has already visited it.
             if ty == 9 {
-                unsafe { bpftime_close(7) };
+                bpftime_close(7);
             }
             0
         }
@@ -178,7 +178,7 @@ fixture!(isolated, reentry_skips_once, || unsafe {
     let before = bpftime_shm_lock_trylock_skips();
     preserves_errno(0, || {
         assert!(bpftime_shm_lock_try_acquire(&lock));
-        assert!(lock.try_lock_bounded(1).is_none());
+        assert!(lock.acquire_with_retries(1).is_err());
     });
     assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
     lock.release();
@@ -304,7 +304,7 @@ mod linux {
                     let mut info = [0; 16];
                     assert_eq!(waitid(1, pid, &mut info, 4 | 0x01000000), 0);
                     assert_eq!(info[1] as u32, 2); // CLD_KILLED
-                    assert!(lock.try_lock_bounded(1).is_some());
+                    assert!(lock.acquire_with_retries(1).is_ok());
                     assert_eq!(wait(pid), 9);
                 } else {
                     match lock.acquire() {

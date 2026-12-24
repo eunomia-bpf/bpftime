@@ -3,7 +3,7 @@
 use super::*;
 use bpftime_attach_common::{linux::OwnedFd, number as parse_number};
 use core::fmt::NumBuffer;
-use core::sync::atomic::{AtomicI32, Ordering::*};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 
 unsafe extern "C" {
     fn setenv(key: Name, value: Name, overwrite: i32) -> i32;
@@ -258,22 +258,13 @@ fn symbols(src: &Fd, prefix: &[u8], dst: &Fd) -> Option<()> {
 
 // Only the owner of LOCK accesses the path and its creator PID.
 static mut DIR: (Path, i32) = ([0; 4096], 0);
-static LOCK: AtomicI32 = AtomicI32::new(0);
+static LOCK: AtomicU32 = AtomicU32::new(0);
 fn directory<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
     let pid = getpid();
-    // A negative owner PID records contention without losing fork recovery.
-    if LOCK.compare_exchange(0, pid, Acquire, Relaxed).is_err() {
-        while LOCK.swap(-pid, Acquire).unsigned_abs() == pid as u32 {
-            wait_word(LOCK.as_ptr().cast(), (-pid) as u32);
-        }
-    }
+    let _guard = lock(&LOCK, pid as u32);
     let dir = &raw mut DIR;
     let (path, owner) = unsafe { &mut *dir };
-    let result = f(path, owner, pid);
-    if LOCK.swap(0, Release) == -pid {
-        wake_word(LOCK.as_ptr().cast(), 1);
-    }
-    result
+    f(path, owner, pid)
 }
 extern "C" fn cleanup() {
     directory(|path, owner, pid| {

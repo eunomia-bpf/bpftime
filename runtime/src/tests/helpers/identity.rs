@@ -2,17 +2,17 @@
 use super::*;
 
 #[cfg(any(target_os = "linux", map_fixtures))]
-unsafe fn comm_into(buf: &mut [u8]) -> u64 {
+fn comm_into(buf: &mut [u8]) -> u64 {
     unsafe { get_current_comm(buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0) }
 }
 fn identity() -> u64 {
-    unsafe { get_current_pid_tgid(0, 0, 0, 0, 0) }
+    get_current_pid_tgid(0, 0, 0, 0, 0)
 }
 
 #[cfg(target_os = "linux")]
 const X86: bool = cfg!(target_arch = "x86_64");
 
-unsafe fn native() -> u64 {
+fn native() -> u64 {
     #[cfg(target_os = "macos")]
     let tid = {
         extern "C" {
@@ -97,7 +97,7 @@ mod linux {
         }
         let comm = || {
             let mut buf = [0u8; 256];
-            assert_eq!(unsafe { comm_into(&mut buf) }, 0);
+            assert_eq!(comm_into(&mut buf), 0);
             buf
         };
         #[cfg(map_fixtures)]
@@ -290,12 +290,12 @@ fixture!(isolated, cold_and_cached_on_guarded_stack, || unsafe {
         fn guarded_stack(run: unsafe extern "C" fn()) -> !;
     }
     unsafe extern "C" fn pid() {
-        let expected = unsafe { native() };
+        let expected = native();
         unsafe { _exit(i32::from(identity() != expected || identity() != expected)) }
     }
     unsafe extern "C" fn comm() {
         let mut buf = [0u8; 16];
-        let mut read = || unsafe { comm_into(&mut buf) };
+        let mut read = || comm_into(&mut buf);
         unsafe { _exit(i32::from(read() != 0 || read() != 0)) }
     }
     for f in [pid as unsafe extern "C" fn(), comm] {

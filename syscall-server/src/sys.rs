@@ -8,75 +8,17 @@ pub(super) use crate::context::tests::probe_syscall as raw;
 use bpftime_perf_event as _;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use bpftime_perf_event::raw;
-#[cfg(any(test, feature = "context"))]
-use core::sync::atomic::{AtomicI32, Ordering::*};
 
 pub(super) const DARWIN: bool = cfg!(target_os = "macos");
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
 
-#[cfg(all(test, target_os = "macos"))]
-unsafe extern "C" {
-    fn __ulock_wait(op: u32, addr: *mut u32, value: u64, timeout: u32) -> i32;
-    fn __ulock_wake(op: u32, addr: *mut u32, value: u64) -> i32;
-}
-// Recheck the predicate even after EINTR, EAGAIN or a spurious wake.
-#[cfg(any(test, all(feature = "context", target_os = "linux")))]
-pub(super) fn wait_word(word: *mut u32, expected: u32) {
-    unsafe {
-        #[cfg(target_os = "linux")]
-        raw(FUTEX, word as i64, 128, expected.into(), 0, 0, 0);
-        #[cfg(target_os = "macos")]
-        __ulock_wait(0x01000001, word, expected.into(), 0);
-    }
-}
-#[cfg(any(test, all(feature = "context", target_os = "linux")))]
-pub(super) fn wake_word(word: *mut u32, count: i32) {
-    unsafe {
-        #[cfg(target_os = "linux")]
-        raw(FUTEX, word as i64, 129, count.into(), 0, 0, 0);
-        #[cfg(target_os = "macos")]
-        __ulock_wake(if count == 1 { 0x01000001 } else { 0x01000101 }, word, 0);
-    }
-}
-// Only the winner runs setup. A failed attempt allows a later call to retry,
-// but callers already waiting for it must observe the published result.
-#[cfg(any(test, all(feature = "context", target_os = "linux")))]
-pub(super) fn init_once(
-    state: &AtomicI32,
-    recursive: impl FnOnce() -> bool,
-    setup: impl FnOnce() -> bool,
-) -> bool {
-    // A child can take over an incomplete setup inherited across fork.
-    let current = state.load(Acquire);
-    bpftime_runtime::return_if!(current > 0, current == 2);
-    let busy = -super::getpid();
-    let claim = |old| (old == current && old != busy).then_some(busy);
-    if state.try_update(AcqRel, Acquire, claim).is_ok() {
-        let ready = setup();
-        let result = if ready { 2 } else { 0 };
-        let published = state.compare_exchange(busy, result, Release, Relaxed);
-        wake_word(state.as_ptr().cast(), i32::MAX);
-        return ready && published.is_ok();
-    }
-    // A recursive call from setup cannot wait on itself.
-    bpftime_runtime::return_if!(recursive(), false);
-    while state.load(Acquire) == busy {
-        wait_word(state.as_ptr().cast(), busy as u32);
-    }
-    state.load(Acquire) == 2
-}
-
 #[test]
 fn concurrent_init_waits_for_setup() {
-    extern crate std;
-    use std::{
-        sync::{atomic::AtomicI32, mpsc},
-        thread,
-        time::Duration,
-    };
+    use bpftime_runtime::init_once;
+    use std::{sync::mpsc, thread, time::Duration};
 
     for ready in [true, false] {
-        let state = AtomicI32::new(0);
+        let state = AtomicU32::new(0);
         thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let setup = || {
@@ -102,25 +44,10 @@ fn concurrent_init_waits_for_setup() {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", feature = "context")))]
+use core::sync::atomic::AtomicU32;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) static LISTENER: AtomicI32 = AtomicI32::new(-1);
-
-// Process-local mutex. Preserve the contended state on the slow path
-// so each owner wakes another sleeper even if a new caller acquired first.
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) fn with_lock<T>(word: &core::sync::atomic::AtomicU32, f: impl FnOnce() -> T) -> T {
-    // 0 free, 1 held, 2 contended.
-    if word.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
-        while word.swap(2, Acquire) != 0 {
-            wait_word(word.as_ptr(), 2);
-        }
-    }
-    let result = f();
-    if word.swap(0, Release) == 2 {
-        wake_word(word.as_ptr(), 1);
-    }
-    result
-}
+pub(super) static LISTENER: AtomicU32 = AtomicU32::new(u32::MAX);
 
 // Linux syscall numbers for x86-64 and the generic ABI, respectively.
 macro_rules! numbers {
@@ -286,7 +213,7 @@ pub(super) fn io(op: Io<'_>) -> i64 {
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 numbers! {
-    FUTEX: 202, 98; GETPID: 39, 172; EVENTFD2: 290, 19; STATX: 332, 291; ACCESS: 269, 48;
+    GETPID: 39, 172; EVENTFD2: 290, 19; STATX: 332, 291; ACCESS: 269, 48;
     PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
     MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
     EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;

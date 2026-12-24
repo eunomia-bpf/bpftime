@@ -32,7 +32,7 @@ export!(unsafe fn bpftime_link_create(fd: i32, args: *mut c_void) -> i32 => {
     };
     Handler::link(fd, prog as i32, target as i32, 0, cookie)
 });
-export!(unsafe fn bpftime_attach_perf_to_bpf(perf: i32, prog: i32) -> i32 => attach_link(-1, perf, prog, None, 0));
+export!(fn bpftime_attach_perf_to_bpf(perf: i32, prog: i32) -> i32 => attach_link(-1, perf, prog, None, 0));
 export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u64,
     ret: bool, aux: usize) -> i32 =>
     unsafe { probe_event(fd, pid, name, value, 6 + ret as i32, aux) });
@@ -46,7 +46,7 @@ export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => handler_fiel
 export!(fn bpftime_handler_name(fd: i32) -> Name => handler_fields(fd, 0, Handler::label).unwrap_or(core::ptr::null()));
 export!(fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => handler_fields(fd, kind, Handler::data).unwrap_or(null_mut()));
 export!(unsafe fn bpftime_aot(fd: i32, src: Key, len: usize) -> *mut u8 => unsafe { aot(fd, src, len) });
-export!(unsafe fn bpftime_close(fd: i32) => unpublish(fd, true, None));
+export!(fn bpftime_close(fd: i32) => unpublish(fd, true, None));
 export!(unsafe fn bpftime_poll_from_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 => unsafe { poll_ringbuf(fd, ctx, cb) });
 export!(unsafe fn bpftime_rs_prog_init(p: Program, backend: Name) => {
     if let Some(p) = unsafe { p.as_mut() } { unsafe { rs_prog_init(p, backend) } }

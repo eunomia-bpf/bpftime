@@ -228,14 +228,16 @@ pub(super) unsafe extern "C" fn bpftime_agent_control(data: Args) {
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
     bpftime_agent_injected.store(true, Release);
-    *resident = unsafe { start_agent(data) }.into();
+    // Defer reading the loader's optional string until after process admission.
+    *resident = start_agent(|| (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) })).into();
 }
 
-// The loader supplies a nullable, NUL-terminated argument and a writable
-// residency flag. Only the winning initializer may publish a context.
-unsafe fn start_agent(data: Args) -> bool {
+// Only the winning initializer may publish a context.
+fn start_agent<'a>(args: impl FnOnce() -> Option<&'a CStr>) -> bool {
     return_if!(child(getpid()) || skip_agent(None), false);
-    let args = unsafe { bytes(data) };
+    let data = args();
+    let args = data.map_or(&[][..], CStr::to_bytes);
+    let data = data.map_or(core::ptr::null(), CStr::as_ptr);
     #[cfg(target_os = "linux")]
     return_if!(forward_refresh(args), false);
     let other = next(CONTROL);
@@ -284,7 +286,7 @@ pub(super) extern "C" fn start_preload() {
         return_if!(skip_agent(None) || unsafe { bpftime_rs_shm_status(name) } != 0);
     }
     bpftime_agent_injected.store(false, Release);
-    unsafe { start_agent(c"".as_ptr()) };
+    start_agent(|| Some(c""));
 }
 
 #[cfg(target_os = "linux")]
@@ -292,7 +294,7 @@ pub(super) extern "C" fn start_preload() {
 extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_ffi::Hook>) {
     if let Some(hook) = hook.filter(|_| !skip_agent(None)) {
         install_syscall_hook(hook);
-        unsafe { start_agent(c"".as_ptr()) };
+        start_agent(|| Some(c""));
     }
 }
 

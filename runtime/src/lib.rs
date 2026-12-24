@@ -118,9 +118,11 @@ pub use map::MapAttr;
 pub use prog::{tail::drop_targets, vm::*};
 pub use shm::{
     async_ring::*,
+    lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
     segment::{created as bpftime_created, state_mapping},
     session::rules as async_rules,
 };
+pub use sys::lock::{init_once, lock, try_with, wait_while, wake};
 pub use sys::platform::{
     bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
 };
@@ -174,13 +176,13 @@ unsafe extern "C" fn startup() {
         fn pthread_atfork(a: extern "C" fn(), b: extern "C" fn(), c: unsafe extern "C" fn())
             -> i32;
     }
+    #[cfg(target_os = "linux")]
     unsafe {
-        #[cfg(target_os = "linux")]
-        sys::os::init_vdso();
-        defaults();
-        let rc = pthread_atfork(before_fork, parent_fork, after_fork);
-        PROCESS.fork_ready.store(rc == 0, Release);
-    }
+        sys::os::init_vdso()
+    };
+    unsafe { defaults() };
+    let rc = unsafe { pthread_atfork(before_fork, parent_fork, after_fork) };
+    PROCESS.fork_ready.store(rc == 0, Release);
 }
 
 #[cfg(test)]

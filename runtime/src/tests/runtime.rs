@@ -109,30 +109,26 @@ fn bounded_reentry_and_slot_exhaustion() {
     }
     let slots = [ShmLock::default(), ShmLock::default()];
     // Stable storage until the last lease is returned.
-    unsafe {
-        for m in &slots {
-            assert!(!m.ready());
-            assert!(m.init());
-        }
-        let before = bpftime_shm_lock_trylock_skips();
-        let guard = slots[1].try_lock_bounded(0);
-        assert!(guard.is_some());
-        assert!(slots[1].init());
-        assert_eq!(slots[1].with_lock(false, || 7), 7);
-        assert_eq!(slots[1].with_lock(true, || 7), -crate::sys::EBUSY);
-        assert_eq!(lock::try_lease_slot(&slots, 3), 0);
-        lock::release_slot(&slots, -1, |m| m.release());
-        assert_eq!(lock::try_lease_slot(&slots, 1), -1);
-        assert_eq!(bpftime_shm_lock_trylock_skips() - before, 2);
-        drop(guard);
-        assert_eq!(lock::try_lease_slot(&slots, 3), 1);
-        for i in 0..2 {
-            lock::release_slot(&slots, i, |m| m.release());
-            let m = &slots[i as usize];
-            assert!(m.try_lock_bounded(1).is_some());
-            m.destroy();
-            assert!(!m.ready());
-        }
+    for m in &slots {
+        assert!(!m.ready());
+        assert!(unsafe { m.init() });
+    }
+    let before = bpftime_shm_lock_trylock_skips();
+    let guard = slots[1].acquire_with_retries(0);
+    assert!(guard.is_ok());
+    assert!(unsafe { slots[1].init() });
+    assert_eq!(slots[1].with_lock(false, || 7), 7);
+    assert_eq!(slots[1].with_lock(true, || 7), -crate::sys::EBUSY);
+    assert_eq!(lock::try_lease_slot(&slots, 3), 0);
+    assert_eq!(lock::try_lease_slot(&slots, 1), -1);
+    assert_eq!(bpftime_shm_lock_trylock_skips() - before, 2);
+    drop(guard);
+    assert_eq!(lock::try_lease_slot(&slots, 3), 1);
+    for m in &slots {
+        unsafe { m.release() };
+        assert!(m.acquire_with_retries(1).is_ok());
+        unsafe { m.destroy() };
+        assert!(!m.ready());
     }
 }
 pub(crate) fn retry_busy(mut op: impl FnMut() -> i64) {
@@ -152,6 +148,20 @@ pub(crate) fn retry_busy(mut op: impl FnMut() -> i64) {
         rc = op();
     }
     assert_eq!(rc, 0);
+}
+// The child inherits the parent's contended word, but none of its waiters.
+#[test]
+fn inherited_owner_is_replaced_once() {
+    let word = AtomicU32::new(17 | (1 << 31));
+    let count = AtomicU32::new(0);
+    parallel(4, |_| {
+        let _guard = lock(&word, 23);
+        let before = count.load(Relaxed);
+        std::thread::yield_now();
+        count.store(before + 1, Relaxed);
+    });
+    assert_eq!(count.load(Relaxed), 4);
+    assert_eq!(word.load(Relaxed), 0);
 }
 #[test]
 fn serialized_updates() {

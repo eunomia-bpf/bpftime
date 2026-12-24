@@ -9,7 +9,7 @@ use bpftime_vm::Insn;
 use core::{
     mem::zeroed,
     ptr::{copy_nonoverlapping, null},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*},
 };
 // Keep the kernel field order and C alignment for every syscall attribute.
 macro_rules! syscall_attrs {
@@ -40,7 +40,7 @@ use bpftime_attach_common::linux::{MappedRegion, EEXIST, ENOENT};
 const ENOSYS: i32 = 38;
 const MAP_FAILED: Ptr = (-1isize) as Ptr;
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
-static STATE: AtomicI32 = AtomicI32::new(0);
+static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
 // The caller supplies readable ABI bytes and a zeroed, plain-data destination.
 // Short inputs keep their zero tail. The source need not be aligned.
@@ -110,7 +110,7 @@ extern "C" fn disable() {
 }
 
 // Both setup phases bypass recursive calls on the initializing thread.
-fn start(state: &AtomicI32, setup: impl FnOnce() -> bool) -> bool {
+fn start(state: &AtomicU32, setup: impl FnOnce() -> bool) -> bool {
     // Use the native thread identity even when no helper slot is available.
     static STARTER: AtomicUsize = AtomicUsize::new(0);
     let recursive = || STARTER.load(Acquire) == pthread_self();
@@ -135,7 +135,7 @@ fn init() -> bool {
 }
 
 pub(super) fn active() -> bool {
-    static SHM: AtomicI32 = AtomicI32::new(0);
+    static SHM: AtomicU32 = AtomicU32::new(0);
     let open = || {
         return_if!(STATE.load(Acquire) != 2, false);
         // Startup diagnostics belong to this process even if opening SHM fails.
