@@ -412,3 +412,9 @@ pub(crate) fn kernel() -> Option<&'static KernelHooks> {
     // Only install_kernel_hooks publishes a static reference.
     unsafe { KERNEL.load(Acquire).as_ref() }
 }
+pub unsafe fn bpftime_shared_perf_event_output(fd: i32, data: Key, len: usize) -> i32 {
+    let slab = some_or_return!(unsafe { map_slab(fd) }, INVALID);
+    return_if!(slab.plan.ty != 1004, INVALID);
+    let hooks = some_or_return!(kernel(), -sys::ENOTSUP as i32);
+    unsafe { (hooks.output)(slab.data().cast(), data, len) as i32 }
+}
