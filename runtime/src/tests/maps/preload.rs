@@ -256,7 +256,7 @@ fixture!(session, dead_allocator_owner, || unsafe {
     let epoch = bpftime_epoch(true);
     assert!(epoch > 0);
     run_child(9, || {
-        let h = crate::shm::segment::header().unwrap();
+        let h = crate::shm::segment::mapped().unwrap();
         assert!(bpftime_shm_lock_try_acquire(&h.lock));
         raise(9);
     });

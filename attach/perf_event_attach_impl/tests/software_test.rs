@@ -8,7 +8,7 @@ use std::{
     ffi::CStr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr::{null, null_mut},
-    sync::{Barrier, Mutex, MutexGuard},
+    sync::{atomic::Ordering::Acquire, Barrier, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -112,7 +112,7 @@ fn concurrent_nonblocking_producers_and_size_limit() {
     });
     let accepted: BTreeSet<_> = writes.into_iter().flatten().collect();
     let perf = bpftime_perf_data(fd);
-    let pending = unsafe { (*perf).lost_records };
+    let pending = unsafe { (*perf).lost_records.load(Acquire) };
     let (samples, lost) = unsafe { records(p, 1 << 20) };
     let busy = 1024 - accepted.len() as u64;
     assert!(bpftime_ready(fd) && !accepted.is_empty());
@@ -126,7 +126,10 @@ fn concurrent_nonblocking_producers_and_size_limit() {
         assert_eq!(bpftime_perf_event_output(fd, data.as_ptr(), 65516), 0);
         assert!(bpftime_ready(fd));
         let expected = 65528 + 32 * u64::from(pending > 0);
-        assert_eq!((*head(p) - prev, (*perf).lost_records), (expected, 0));
+        assert_eq!(
+            (*head(p) - prev, (*perf).lost_records.load(Acquire)),
+            (expected, 0)
+        );
         let oversized = preserves_errno(|| bpftime_perf_event_output(fd, data.as_ptr(), 65517));
         assert_eq!(oversized, -7);
     }
@@ -149,13 +152,13 @@ fn wrapped_and_shared_mappings() {
         }
         let fd = event(0);
         let meta = bpftime_perf_data(fd);
-        assert_eq!((*meta).mapping.len, 0);
+        assert_eq!((*meta).mapping.len.load(Acquire), 0);
         let p = buffer(fd, 2 * page(), 0);
         assert_eq!(p as usize % page(), 0);
         let path = format!("/dev/shm/{}", s.0.to_str().unwrap());
         let mut options = std::fs::File::options();
         let file = options.read(true).write(true).open(path).unwrap();
-        let offset = (*meta).mapping.offset;
+        let offset = (*meta).mapping.offset.load(Acquire);
         let alias = mmap(null_mut(), 3 * page(), 3, 1, file.as_raw_fd(), offset);
         assert_ne!(alias as isize, -1);
         *head(p) = 99;
@@ -166,7 +169,7 @@ fn wrapped_and_shared_mappings() {
         assert_eq!(munmap(alias, 3 * page()), 0);
         buffer(fd, 4 * page(), -22);
         assert_eq!(buffer(fd, 2 * page(), 0), p);
-        assert_eq!((*meta).mapping.len, 3 * page());
+        assert_eq!((*meta).mapping.len.load(Acquire), 3 * page());
         assert_eq!((*head(p), *head(p).add(1), *p.add(page())), (99, 77, 0x35));
     }
 }
@@ -194,10 +197,10 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     let before = bpftime_shm_lock_trylock_skips();
     assert_eq!(preserves_errno(|| write(fd, 0, 0)), -16);
     assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
-    assert_eq!(unsafe { (*perf).lost_records }, 1);
+    assert_eq!(unsafe { (*perf).lost_records.load(Acquire) }, 1);
     drop(guard);
     assert_eq!(write(fd, 1, 10), 0);
-    assert_eq!(unsafe { (*perf).lost_records }, 0);
+    assert_eq!(unsafe { (*perf).lost_records.load(Acquire) }, 0);
     Child::start(|| assert_eq!(write(fd, 2, 20), 0)).finish();
     drop(Child::stopped(|| {
         let _guard = lock.acquire().unwrap();
@@ -214,7 +217,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     }
     let guard = lock.acquire().unwrap();
     assert!(bpftime_ready(fd));
-    assert_eq!(unsafe { (*perf).mapping.len }, page() + 65536);
+    assert_eq!(unsafe { (*perf).mapping.len.load(Acquire) }, page() + 65536);
     assert_eq!(buffer(fd, 65536, 0), p);
     buffer(fd, 131072, -22);
     drop(guard);
@@ -414,7 +417,7 @@ fn count_on(child: &Child, rate: u64, main: bool) -> (i32, i32) {
     (out, subscribe(child, rate, program, 0))
 }
 fn disable(fd: i32) {
-    assert_eq!(unsafe { set_event_enabled(fd, false) }, 0);
+    assert_eq!(set_event_enabled(fd, false), 0);
 }
 fn ticks(c: &Collector, n: usize, ms: u64) {
     for _ in 0..n {

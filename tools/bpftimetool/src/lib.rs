@@ -35,7 +35,7 @@ extern "C" {
 // Copy the descriptor and any bytecode while the registry is quiescent.
 #[allow(unsafe_code)]
 fn snapshot(fd: i32, kind: i32, missing: impl FnOnce() -> String) -> Result<(Handler, Vec<u64>)> {
-    let h = handler_fields(fd, kind, |h| *h).ok_or_else(missing)?;
+    let h = handler_fields(fd, kind, |h| h.snapshot()).ok_or_else(missing)?;
     return_if!(h.kind != 3, Ok((h, Vec::new())));
     let code = h.data();
     let valid = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len);

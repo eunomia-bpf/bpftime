@@ -11,10 +11,13 @@ export!(unsafe fn bpftime_rs_shm_remove(name: Name) -> bool => session::file(uns
 export!(unsafe fn bpftime_rs_shm_status(name: Name) -> i32 => {
     let (fd, _) = session::acquire(unsafe { name_bytes(name) }, 3);
     return_if!(fd < 0, fd);
+    #[cfg(target_os="macos")]
+    unsafe { sys::shm::close(fd) }
+    #[cfg(target_os="linux")]
     sys::shm::close(fd)
 });
 export!(fn bpftime_global_shm_is_initialized() -> bool => session::INITIALIZED.load(Acquire));
-export!(unsafe fn bpftime_initialize_global_shm(mode: i32) => { let _ = unsafe { initialize_global_shm(mode) }; });
+export!(unsafe fn bpftime_initialize_global_shm(mode: i32) => { let _ = unsafe { initialize_global_shm(mode,false) }; });
 export!(unsafe fn bpftime_destroy_global_shm() => { unsafe { detach_global_shm() }; });
 export!(unsafe fn bpftime_remove_global_shm() => { unsafe { bpftime_rs_shm_remove(shm_name()) }; });
 export!(unsafe fn bpftime_progs_create(fd: i32, code: *const u8, n: usize, name: Name, ty: i32) -> i32 =>
@@ -30,7 +33,7 @@ export!(unsafe fn bpftime_link_create(fd: i32, args: *mut c_void) -> i32 => {
     } else {
         None
     };
-    Init::Link(prog as i32, target as i32, 0, cookie).install(fd)
+    Handler::link(fd,prog as i32,target as i32,0,cookie)
 });
 export!(unsafe fn bpftime_attach_perf_to_bpf(perf: i32, prog: i32) -> i32 => attach_link(-1, perf, prog, None, 0));
 export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u64,
@@ -46,7 +49,7 @@ export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => handler_fiel
 export!(fn bpftime_handler_name(fd: i32) -> Name => handler_fields(fd, 0, Handler::label).unwrap_or(core::ptr::null()));
 export!(fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => handler_fields(fd, kind, Handler::data).unwrap_or(null_mut()));
 export!(unsafe fn bpftime_aot(fd: i32, src: Key, len: usize) -> *mut u8 => unsafe { aot(fd, src, len) });
-export!(unsafe fn bpftime_close(fd: i32) => unsafe { close_handler(fd) });
+export!(unsafe fn bpftime_close(fd: i32) => unpublish(fd,true,None));
 export!(unsafe fn bpftime_poll_from_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 => unsafe { poll_ringbuf(fd, ctx, cb) });
 export!(unsafe fn bpftime_rs_prog_init(p: Program, backend: Name) => {
     if let Some(p) = unsafe { p.as_mut() } { unsafe { rs_prog_init(p, backend) } }
@@ -91,7 +94,9 @@ export!(fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 => ctx_run(ctx
 export!(unsafe fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 => {
     let name = unsafe { name_bytes(name) };
     return_if!(name.len() >= 40, -sys::ENAMETOOLONG);
-    Init::Map(name, attr).install(fd)
+    let mut h=Handler::new(1,name);
+    (h.id,h.ty,h.attr)=(-1,attr.ty,attr);
+    h.install(fd)
 });
 export!(fn bpftime_map_value_size_from_syscall(fd: i32) -> u32 => map_value_size(fd).unwrap_or(0));
 export!(fn bpftime_get_array_map_raw_data(fd: i32) -> *mut u8 => array_data(fd));

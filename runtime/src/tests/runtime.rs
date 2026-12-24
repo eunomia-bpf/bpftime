@@ -3,7 +3,7 @@
 extern crate std;
 use super::*;
 use crate::{
-    map::{dispatch, hash, perf, queue},
+    map::{dispatch, hash, perf},
     shm::{
         handler_manager,
         lock::{self, ShmLock},
@@ -244,7 +244,15 @@ fn missing_storage_fails_before_access() {
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
-        assert_eq!(queue::push(null_mut(), &1, 0), -sys::EINVAL);
+        let (p, d, state) = (
+            MapPlan::default(),
+            sys::ShmSlice::default(),
+            AtomicU64::new(0),
+        );
+        assert_eq!(
+            p.queue(d, &state, core::ptr::from_mut(&mut 1u8), 5, 0),
+            -sys::EINVAL
+        );
         assert!(stack_map(-1).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
             sys::EINVAL
@@ -294,12 +302,12 @@ fn reset_invalidates_unpublished_ticket() {
 #[test]
 fn array_key_and_cpu_bounds_preserve_errno() {
     let data = &mut [0u64; 4];
-    let d = data.as_mut_ptr().cast();
+    let d = unsafe { sys::ShmSlice::new(data.as_mut_ptr().cast(), 32) };
     let v = (&99u64 as *const u64).cast();
     let key = |k: &u32| core::ptr::from_ref(k).cast();
     let mut err = 123;
     let mut p = MapPlan {
-        array_kind: 4,
+        ty: dispatch::ARRAY_OF_MAPS,
         size: 4,
         entries: 2,
         ..Default::default()
@@ -308,13 +316,15 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         let before = host_errno();
         assert!(p.array_lookup(d, key(&2), 0, &mut err).is_null());
         assert_eq!(err, 123);
-        for kind in [3, 4] {
-            p.array_kind = kind;
+        for kind in [dispatch::PROG_ARRAY, dispatch::ARRAY_OF_MAPS] {
+            p.ty = kind;
             for cpu in [-1, 0] {
-                assert!(p.array_lookup(null_mut(), key(&0), cpu, &mut err).is_null());
+                assert!(p
+                    .array_lookup(sys::ShmSlice::default(), key(&0), cpu, &mut err)
+                    .is_null());
             }
         }
-        p.array_kind = 1;
+        p.ty = dispatch::PERCPU_ARRAY;
         p.size = 8;
         p.entries = 4;
         assert!(p.array_lookup(d, key(&0), -1, &mut err).is_null());

@@ -56,12 +56,7 @@ impl LogRing {
         core::mem::size_of_val(&self.data) / STRIDE
     }
     fn ring(&self) -> Option<Ring> {
-        Ring::new(
-            self.data.as_ptr().cast(),
-            self.tail.as_ptr(),
-            self.head.as_ptr(),
-            core::mem::size_of_val(&self.data),
-        )
+        Ring::new(core::mem::size_of_val(&self.data))
     }
     fn slot(&self, offset: usize) -> Option<(&AtomicU64, &AtomicU64, &[AtomicU64])> {
         match self.data.get(offset / 8..offset / 8 + STRIDE / 8)? {

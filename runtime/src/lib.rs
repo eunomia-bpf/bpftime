@@ -133,7 +133,7 @@ pub use sys::task::{
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::Release;
-use map::{BloomFilter, MapPlan, QueueStackMap};
+use map::{BloomFilter, MapPlan};
 use sys::{
     os::local_pid,
     task::{tls, PROCESS},

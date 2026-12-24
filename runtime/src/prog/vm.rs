@@ -323,7 +323,7 @@ pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
     rc
 }
 fn matches_rule(name: &[u8], index: i32, mut hit: impl FnMut(usize, u8) -> bool) -> bool {
-    sys::shm::with_ring(false, |r| {
+    sys::shm::ring().is_some_and(|r| {
         // Count every matching rule, even after a previous rule fired.
         let rules = r.rules.iter().take(r.rule_count as usize).enumerate();
         rules
@@ -366,7 +366,7 @@ unsafe fn program(
     fd: i32,
     idx: i32,
 ) -> Option<(impl ExactSizeIterator<Item = Insn> + Clone, i32, bool)> {
-    let h = unsafe { get(fd, 3) }?;
+    let h = get(fd, 3)?;
     let code = h.data();
     return_if!(instruction_bytes(code, h.aux)? > h.len, None);
     let hit = idx >= 0 && matches_rule(unsafe { name_bytes(h.name.as_ptr()) }, idx, |_, _| true);
@@ -396,7 +396,7 @@ pub unsafe fn load_program(p: &mut ProgState) -> i32 {
     }
     #[cfg(feature = "llvm-aot")]
     if cfg.jit_enabled && !p.is_device() {
-        if let Some(h) = unsafe { get(p.fd, 3) }.filter(|h| h.value != 0 || h.aot_len != 0) {
+        if let Some(h) = get(p.fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {
             let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
             return unsafe { bpftime_rs_prog_aot(p, bytes, len) };
         }

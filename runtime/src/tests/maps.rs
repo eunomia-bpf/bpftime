@@ -221,8 +221,8 @@ fixture! { in_shm, live_map_inputs_during_updates, || unsafe {
             for k in keys { assert_eq!(put(FD, &k, &0, ANY, false), 0) }
             let flip = |_| {
                 let p = lookup(1, &0, false).cast_mut().add(width as usize - 4);
-                store32(p.cast(), u32::MAX);
-                store32(p.cast(), 0);
+                AtomicU32::from_ptr(p.cast()).store(u32::MAX,Release);
+                AtomicU32::from_ptr(p.cast()).store(0,Release);
             };
             race(1, flip, || for _ in 0..1000 {
                 assert_eq!(bpftime_map_update_elem(FD, key, data, EXIST), 0);
@@ -352,10 +352,10 @@ fixture! { in_shm, bloom_validation_flags_and_distribution, || unsafe {
     for algo in [0, 1] {
         let mut bits = vec![0; 65536 / 8];
         let h = BloomFilter {
-            value_size: 8, nr_hashes: 5, bit_mask: 65535,
-            seed: bloom_seed(), algo, bits: bits.as_mut_ptr(),
+            nr_hashes: 5,
+            seed: bloom_seed(), algo, bits: ShmSlice::new(bits.as_mut_ptr(), bits.len()),
         };
-        let apply = |i, flags| h.apply(ptr(&sample(i)), flags);
+        let apply = |i, flags| h.apply(ShmSlice::new(ptr(&sample(i)),8), flags);
         for flags in [Some(ANY), None] {
             for i in 0..4000 { assert_eq!(apply(i, flags), 0) }
         }
@@ -798,7 +798,7 @@ fn concurrent_segment_allocations_reclaim_full_capacity() {
 
 fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
     // A full-sized segment with the old fixed marker passes the geometry checks.
-    store64(segment::base().cast(), 0x42504654494d4506);
+    segment::mapped().unwrap().magic.store(0x42504654494d4506, Release);
     for mode in [1, 3] {
         bpftime_initialize_global_shm(mode);
         assert!(!bpftime_global_shm_is_initialized());
