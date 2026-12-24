@@ -15,13 +15,13 @@ unsafe extern "C" fn ptx_compile(
     n: usize,
     sm: *const c_char,
     name: *const c_char,
-    guard: bool,
+    _guard: bool, // Keep the host's existing C calling convention.
 ) -> *mut c_char {
     if data.is_null() || sm.is_null() || name.is_null() || n > isize::MAX as usize / 8 {
         return ptr::null_mut();
     }
     let words = slice::from_raw_parts(data, n);
-    patch::compile(words, CStr::from_ptr(sm), CStr::from_ptr(name), guard, "")
+    patch::compile(words, CStr::from_ptr(sm), CStr::from_ptr(name), "")
         .and_then(|s| CString::new(s).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
 }
@@ -55,13 +55,13 @@ unsafe extern "C" fn ptx_process(id: i32, input: *const c_char, len: i32, out: *
     result.map_or_else(|e| e, |s| copy(&s, out, len))
 }
 
-pub(super) fn emit(ir: &CStr, sm: &CStr, name: &CStr, line: &str) -> String {
+pub(super) fn emit(ir: &CStr, sm: &CStr, name: &CStr, sites: &str) -> Option<String> {
     extern "C" {
         fn ptx_emit(
             ir: *const c_char,
             sm: *const c_char,
             name: *const c_char,
-            line: *const u8,
+            sites: *const u8,
             length: usize,
             out: *mut c_void,
             write: unsafe extern "C" fn(*mut c_void, *const u8, usize),
@@ -75,6 +75,6 @@ pub(super) fn emit(ir: &CStr, sm: &CStr, name: &CStr, line: &str) -> String {
     let mut ptx = String::new();
     let out = (&raw mut ptx).cast();
     let [ir, sm, name] = [ir, sm, name].map(CStr::as_ptr);
-    unsafe { ptx_emit(ir, sm, name, line.as_ptr(), line.len(), out, receive) }
-    ptx
+    unsafe { ptx_emit(ir, sm, name, sites.as_ptr(), sites.len(), out, receive) }
+    (!ptx.is_empty()).then_some(ptx)
 }
