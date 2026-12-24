@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::{elf::Object, patch::Helpers, Jit, Ptr, Vm};
+use super::{check, elf::Object, Jit, Ptr, Vm};
 use core::ptr::{self, NonNull};
 
 unsafe extern "C" {
@@ -13,29 +13,19 @@ unsafe extern "C" {
 }
 
 pub struct Image(NonNull<[u8]>, pub u64);
-const VENEER: usize = if cfg!(target_arch = "riscv64") {
-    24
-} else {
-    16
-};
+const RISCV: bool = cfg!(target_arch = "riscv64");
+const VENEER: usize = if RISCV { 24 } else { 16 };
 
-impl Image {
-    fn writable(len: usize) -> Option<Self> {
-        if !cfg!(target_os = "linux") || len == 0 || len > isize::MAX as usize {
-            return None;
-        }
-        let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }?; // RW, private anonymous
-        if p.as_ptr() as isize == -1 {
-            return None;
-        }
-        Some(Self(NonNull::slice_from_raw_parts(p, len), 0))
-    }
+fn writable(len: usize) -> Option<Image> {
+    check(cfg!(target_os = "linux") && (1..=isize::MAX as usize).contains(&len))?;
+    let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }?; // RW, private anonymous
+    check(p.as_ptr() as isize != -1)?;
+    Some(Image(NonNull::slice_from_raw_parts(p, len), 0))
 }
+
 impl Drop for Image {
     fn drop(&mut self) {
-        unsafe {
-            munmap(self.0.cast(), self.0.len());
-        }
+        unsafe { munmap(self.0.cast(), self.0.len()) };
     }
 }
 
@@ -45,80 +35,65 @@ fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
     bytes.get_mut(offset..)?.first_chunk_mut()
 }
 
-fn relocate(obj: &Object, helpers: &Helpers) -> Option<(Image, usize)> {
-    let mut next = obj.text.len().checked_next_multiple_of(8)?;
-    let mut size = next;
-    // x86-64 uses only absolute operands, so relocation needs just one pass.
-    if !cfg!(target_arch = "x86_64") {
-        obj.relocate(|_, _, branch| {
-            size = size.checked_add(if branch { VENEER } else { 0 })?;
-            Some(())
-        })?;
-    }
-    let mut image = Image::writable(size)?;
-    // Only this private mapping is writable, and only until publication.
-    let bytes = unsafe { image.0.as_mut() };
-    bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
-    let offset = obj.relocate(|off, id, branch| {
-        let (slot, addr) = helpers.target(id)?;
-        image.1 |= 1 << slot;
-        let dest = if branch {
-            let delta = next.checked_sub(off)?;
-            let end = next.checked_add(VENEER)?;
-            let stub = bytes.get_mut(next..end)?;
-            if cfg!(target_arch = "riscv64") {
-                if delta >= 0x7fff_f800 {
-                    return None;
-                }
-                // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
-                *at(stub, 0)? = 0x0102_b283_0000_0297u64.to_le_bytes();
-                *at(stub, 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
-                let pair = at(bytes, off)?;
-                let high = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64 & 0xfff) << 52);
-                *pair = (u64::from_le_bytes(*pair) | high).to_le_bytes();
-            } else {
-                // AArch64 B/BL has a 26-bit word displacement.
-                if delta >= 1 << 27 {
-                    return None;
-                }
-                *at(stub, 0)? = 0xd61f0200_58000050u64.to_le_bytes();
-                let insn = at(bytes, off)?;
-                *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
-            }
-            next = end;
-            next - 8
-        } else {
-            off
-        };
-        *at(bytes, dest)? = (addr as u64).to_le_bytes();
-        Some(())
-    })?;
-    Some((image, offset))
-}
-
 impl Vm {
     /// The input may be shared. It must remain readable through the private copy.
     pub unsafe fn load_aot_object(&mut self, src: *const u8, len: usize) -> Jit {
         // Invalidate the entry on failure, but keep the old mapping alive through the copy.
         let _previous = self.image.take();
-        if src.is_null() || len < 64 {
-            return None;
-        }
+        check(!src.is_null() && len >= 64)?;
         // Never re-read shared bytes after checking their structure.
-        let copy = Image::writable(len)?;
+        let copy = writable(len)?;
         unsafe { ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len) };
         let obj = Object::parse(unsafe { copy.0.as_ref() })?;
-        let (image, offset) = relocate(&obj, &self.helpers)?;
-        let size = image.0.len();
+
+        let mut next = obj.text.len().checked_next_multiple_of(8)?;
+        let mut size = next;
+        // x86-64 uses only absolute operands, so relocation needs just one pass.
+        if !cfg!(target_arch = "x86_64") {
+            obj.relocate(|_, _, branch| {
+                size = size.checked_add(if branch { VENEER } else { 0 })?;
+                Some(())
+            })?;
+        }
+        let mut image = writable(size)?;
+        // Only this private mapping is writable, and only until publication.
+        let bytes = unsafe { image.0.as_mut() };
+        bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
+        let offset = obj.relocate(|off, id, branch| {
+            let (slot, addr) = self.helpers.target(id)?;
+            image.1 |= 1 << slot;
+            let dest = if branch {
+                let delta = next.checked_sub(off)?;
+                if RISCV {
+                    check(delta < 0x7fff_f800)?;
+                    // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
+                    *at(bytes, next)? = 0x0102_b283_0000_0297u64.to_le_bytes();
+                    *at(bytes, next + 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
+                    let pair = at(bytes, off)?;
+                    let imm = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64) << 52);
+                    *pair = (u64::from_le_bytes(*pair) | imm).to_le_bytes();
+                } else {
+                    // AArch64 B/BL has a 26-bit word displacement.
+                    check(delta < 1 << 27)?;
+                    *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
+                    let insn = at(bytes, off)?;
+                    *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
+                }
+                next += VENEER;
+                next - 8
+            } else {
+                off
+            };
+            *at(bytes, dest)? = (addr as u64).to_le_bytes();
+            Some(())
+        })?;
         let start = image.0.cast::<u8>();
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         unsafe {
             __clear_cache(start, start.add(size))
         };
         // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
-        if unsafe { mprotect(start, size, 5) } != 0 {
-            return None;
-        }
+        check(unsafe { mprotect(start, size, 5) } == 0)?;
         let entry = unsafe { core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset)) };
         self.image = Some((image, entry));
         Some(entry)

@@ -30,13 +30,14 @@ exceeds uBPF's limit of 65,535 instructions.
 
 Callers own each error returned by `ebpf_load` or `ebpf_compile` and must
 release it with `free`, even after destroying the VM. The core uses `strdup`
-only for requested adapter diagnostics. It passes backend errors through
+for fixed messages and uBPF's formatter for instruction diagnostics, only
+when the caller requests them. It passes backend errors through
 or frees them when discarded, including intermediate compilation failures.
 The runtime requests no diagnostics. Native backends still allocate their
 own storage and error strings.
 
-- `src/lib.rs` exposes the C entry points and owns the VM handle.
-- `src/ubpf.rs` binds the native uBPF API.
+- `src/lib.rs` owns the VM handle and the shared pool reservation logic.
+- `src/ubpf.rs` implements the C entry points and binds the native uBPF API.
 - `src/patch.rs` remaps helper calls and resolves LDDW pairs on a private copy
   of the program. Local calls keep their signed offsets.
 

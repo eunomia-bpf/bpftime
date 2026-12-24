@@ -20,6 +20,7 @@ pub struct Insn {
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
+// The caller's bytecode can be unaligned. Copy its bytes into this native layout.
 const _: () = assert!(size_of::<Insn>() == 8 && align_of::<Insn>() == 4);
 
 pub const fn insn(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
@@ -32,16 +33,6 @@ pub const fn insn(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
 }
 
 impl Insn {
-    // The caller's bytecode need not be aligned for Insn.
-    pub(super) const fn decode([code, regs, a, b, c, d, e, f]: [u8; 8]) -> Self {
-        insn(
-            code,
-            regs,
-            i16::from_ne_bytes([a, b]),
-            i32::from_ne_bytes([c, d, e, f]),
-        )
-    }
-
     /// Encode a classic BPF sock_filter (u16 opcode, jt, jf, u32 k) in the
     /// same eight bytes. The register and offset fields have no eBPF meaning here.
     pub const fn classic(op: u16, jt: u8, jf: u8, k: u32) -> Self {
@@ -57,8 +48,7 @@ impl Insn {
 // uBPF has 64 slots. Slot zero is reserved by the bpftime adapter.
 // Registration order determines the slot, including repeated public IDs.
 pub struct Helpers {
-    pub ids: [Option<u32>; 63],
-    pub targets: [usize; 63],
+    pub slots: [(Option<u32>, usize); 63],
     count: usize,
     pub lddw: Lddw,
 }
@@ -66,25 +56,25 @@ pub struct Helpers {
 impl Helpers {
     pub fn new() -> Self {
         Self {
-            ids: [None; 63],
-            targets: [0; 63],
+            slots: [(None, 0); 63],
             count: 0,
             lddw: Lddw::default(),
         }
     }
+
     pub fn register(&mut self, id: u32) -> Option<(u32, &mut usize)> {
         // A failed re-registration at capacity must not reuse the old slot.
         if let Some(old) = self.slot(id) {
-            *self.ids.get_mut(old)? = None;
+            self.slots.get_mut(old)?.0 = None;
         }
-        let target = self.targets.get_mut(self.count)?;
-        *self.ids.get_mut(self.count)? = Some(id);
+        let (key, target) = self.slots.get_mut(self.count)?;
+        *key = Some(id);
         self.count += 1;
         Some((self.count as u32, target))
     }
 
     fn slot(&self, id: u32) -> Option<usize> {
-        self.ids.iter().position(|&key| key == Some(id))
+        self.slots.iter().position(|&(key, _)| key == Some(id))
     }
 
     pub fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
@@ -92,43 +82,39 @@ impl Helpers {
             return Some((63, self.lddw.val? as usize));
         };
         let slot = self.slot(id)?;
-        let addr = *self.targets.get(slot)?;
+        let addr = self.slots.get(slot)?.1;
         (addr != 0).then_some((slot, addr))
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
+        let lddw = &self.lddw;
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
             let src = insn.src();
+            let id = insn.imm as u32;
+            let invalid = |msg| Invalid(pc, msg);
             match (insn.code, src) {
                 // Local calls contain signed relative offsets, not helper IDs.
+                (0x85, 0) if insn.imm < 0 => return Err(invalid("invalid call immediate")),
                 (0x85, 0) => {
-                    if insn.imm < 0 {
-                        return Err(Invalid(pc, "invalid call immediate"));
-                    }
-                    let id = insn.imm as u32;
                     let slot = self.slot(id).ok_or(MissingHelper(pc, id))?;
                     insn.imm = slot as i32 + 1;
                 }
                 (0x18, _) => {
-                    let (_, hi) = words.next().ok_or(Invalid(pc, "truncated lddw"))?;
-                    let id = insn.imm as u32;
-                    let h = &self.lddw;
-                    let value = match src {
+                    let (_, hi) = words.next().ok_or(invalid("truncated lddw"))?;
+                    let map = if src <= 2 { lddw.fd } else { lddw.idx };
+                    let resolve = match src {
                         0 => continue, // Both immediate halves are already in place.
-                        1 | 2 | 5 | 6 => {
-                            let map = if src <= 2 { h.fd } else { h.idx };
-                            let resolve = map.ok_or(Invalid(pc, "missing lddw map resolver"))?;
-                            if src == 1 || src == 5 {
-                                resolve(id)
-                            } else {
-                                let val = h.val.ok_or(Invalid(pc, "missing lddw map_val"))?;
-                                val(resolve(id)).wrapping_add_signed(hi.imm as i64)
-                            }
-                        }
-                        3 => h.var.ok_or(Invalid(pc, "missing lddw var_addr"))?(id),
-                        4 => h.code.ok_or(Invalid(pc, "missing lddw code_addr"))?(id),
-                        _ => return Err(Invalid(pc, "unsupported lddw src_reg")),
+                        1 | 2 | 5 | 6 => map.ok_or(invalid("missing lddw map resolver"))?,
+                        3 => lddw.var.ok_or(invalid("missing lddw var_addr"))?,
+                        4 => lddw.code.ok_or(invalid("missing lddw code_addr"))?,
+                        _ => return Err(invalid("unsupported lddw src_reg")),
+                    };
+                    let value = if matches!(src, 2 | 6) {
+                        let val = lddw.val.ok_or(invalid("missing lddw map_val"))?;
+                        val(resolve(id)).wrapping_add_signed(hi.imm as i64)
+                    } else {
+                        resolve(id)
                     };
                     insn.regs &= !(15 << SRC_SHIFT);
                     insn.imm = value as i32;
