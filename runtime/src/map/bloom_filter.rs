@@ -50,10 +50,7 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
 }
 impl BloomFilter<'_> {
     pub(crate) fn apply(&self, value: ShmSlice, flags: Option<u64>) -> i64 {
-        return_if!(
-            flags.is_some_and(|f| f != 0) || self.bits.0.is_empty(),
-            -EINVAL
-        );
+        return_if!(flags.unwrap_or(0) != 0 || self.bits.0.is_empty(), -EINVAL);
         let len = value.0.len() as u32;
         let input = value.snapshot::<CHUNK>();
         for i in 0..self.nr_hashes {

@@ -4,7 +4,7 @@ pub(crate) type Key = *const u8;
 pub(crate) mod array;
 pub(crate) mod bloom_filter;
 pub(crate) mod dispatch;
-pub(crate) mod hash;
+pub(crate) use crate::shm::hash;
 pub(crate) mod lpm_trie;
 pub(crate) mod perf;
 pub(crate) mod queue;
@@ -19,7 +19,7 @@ mod tests;
 // other operand as private, so transfer one word at a time through the stack.
 #[inline]
 #[allow(unsafe_code)]
-unsafe fn copy_bytes(dst: Data, src: Key, len: usize) {
+pub(crate) unsafe fn copy_bytes(dst: Data, src: Key, len: usize) {
     use crate::sys::ShmSlice;
     unsafe { ShmSlice::new(dst, len).copy(ShmSlice::new(src, len)) }
 }

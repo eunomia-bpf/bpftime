@@ -1,5 +1,6 @@
 pub(crate) mod async_ring;
 pub(crate) mod handler_manager;
+pub(crate) mod hash;
 pub(crate) mod lock;
 pub(crate) mod perf;
 pub(crate) mod pid_set;

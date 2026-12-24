@@ -220,11 +220,10 @@ impl Slab {
         let start = self.base().wrapping_add(size_of::<Self>());
         unsafe { core::slice::from_raw_parts(start.cast(), self.locks) }
     }
-    fn trace(&self) -> Option<StackTraceMap<'_>> {
-        return_if!(self.plan.ty != STACK_TRACE, None);
+    fn trace(&self) -> StackTraceMap<'_> {
         // The slab bounds cover every row, including its state word.
         let rows = unsafe { core::slice::from_raw_parts(self.data().cast(), self.plan.bytes / 8) };
-        Some(StackTraceMap(&self.plan, rows))
+        StackTraceMap(&self.plan, rows)
     }
     pub(crate) fn descriptors(&self, ty: i32) -> Option<&[AtomicI32]> {
         let n = self.plan.entries as usize;
@@ -264,8 +263,7 @@ impl Slab {
             },
             Ok(QUEUE) => unsafe { self.queue(null_mut(), 0, 0) }.unwrap_or_default(),
             Ok(STACK_TRACE) if !k.is_null() => {
-                let h = some_or_return!(self.trace(), null_mut());
-                stack_trace::lookup(&h, unsafe { sys::read_key(k) }).cast()
+                stack_trace::lookup(&self.trace(), unsafe { sys::read_key(k) }).cast()
             }
             Ok(KERNEL_USER_ARRAY) => {
                 kernel().map_or(null_mut(), |o| unsafe { (o.lookup)(p.ty, d.cast(), k) })
@@ -301,7 +299,8 @@ impl StackTraceMap<'_> {
     }
 }
 pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
-    unsafe { map_slab(fd) }?.trace()
+    let m = unsafe { map_slab(fd) }?;
+    (m.plan.ty == STACK_TRACE).then(|| m.trace())
 }
 pub fn ring_view(fd: i32) -> RingView {
     slab_fields(fd, |m| {
@@ -377,7 +376,7 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
             trie.delete(k)
         },
         STACK_TRACE => unsafe {
-            let h = &some_or_return!(m.trace(), -EINVAL);
+            let h = &m.trace();
             return_if!(op == 4, stack_trace::next_key(h, k.cast(), v.cast()));
             return_if!(k.is_null(), -EINVAL);
             stack_trace::remove(h, sys::read_key(k), v.cast())

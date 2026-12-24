@@ -1,7 +1,7 @@
 //! Fixed-slot chains. Only full LRU replacement can touch two stripes.
 //! Immutable geometry, atomic control words and bounded key/value spans.
 
-use super::{Data, Key};
+use crate::map::{copy_bytes, Data, Key};
 use crate::sys::{align_up, ShmSlice, View, E2BIG, EAGAIN, EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM};
 use crate::Slab;
 use core::ptr::null_mut;
@@ -85,8 +85,8 @@ pub fn hash_bytes(key: &[u8]) -> u64 {
     )
 }
 impl<'a> View<'a, Map> {
-    // Snapshot short keys once. A wide key can change while we hold the
-    // stripe, so hash the exact words published and reject a changed bucket.
+    // Keep the first word for the whole probe. Short keys need no second
+    // read or tail comparison, even when a lookup retries after slot reuse.
     fn probe<'b>(&'b self, key: ShmSlice<'b>) -> (u64, impl Fn(u32) -> bool + 'b) {
         let mut words = key.blocks::<8>();
         let first = words.next();
@@ -175,15 +175,14 @@ impl<'a> View<'a, Map> {
                 bits &= bits - 1;
                 let i = w as u32 * 64 + bit;
                 let slot = self.slot(i)?;
-                let old = slot.state.load(Acquire);
+                let state = &slot.state;
+                let old = state.load(Acquire);
                 if old & 3 != SLOT_FREE {
                     continue;
                 }
                 self.journal(b).store(record(i, b), Release);
                 let tag = Slot::next_tag(old, b);
-                let state = &slot.state;
-                let writing = tag | SLOT_WRITING;
-                let claim = state.compare_exchange(old, writing, AcqRel, Relaxed);
+                let claim = state.compare_exchange(old, tag | SLOT_WRITING, AcqRel, Relaxed);
                 if claim.is_ok() {
                     word.fetch_and(!(1 << bit), Relaxed);
                     return Some((i, tag, slot));
@@ -368,7 +367,7 @@ pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data
     let (hash, matches) = m.probe(key);
     let found = m.find_slot(hash, matches, |src| {
         if !out.is_null() {
-            unsafe { super::copy_bytes(out, src.ptr(), src.0.len()) }
+            unsafe { copy_bytes(out, src.ptr(), src.0.len()) }
         }
     });
     let (_, slot, value) = some_or_return!(found, null_mut());
@@ -387,11 +386,7 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
     }
     return_if!(flags > 2 || !erase && value.is_null(), -EINVAL);
     return_if!(key.is_null(), if erase { -ENOENT } else { -EINVAL });
-    let (offset, size) = match (p.slots, sys || erase) {
-        (0, _) => (0, p.size as usize),
-        (_, true) => (0, p.ncpu as usize * super::array::stride(p.size)),
-        _ => (status!(p.cpu_offset(i32::MIN)), p.size as usize),
-    };
+    let (offset, size) = status!(p.hash_range(sys || erase));
     let value_size = this.value_size as usize;
     return_if!(offset + size > value_size, -EINVAL);
     let key = unsafe { ShmSlice::new(key, this.key_size as usize) };
@@ -399,6 +394,8 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
     let hash = hash_words(key.0.len(), words.clone());
     let b = this.bucket_index(hash);
     let matches = |i| this.key_of(i).blocks().eq(words.clone());
+    // A caller may change a wide key after we select the stripe. Check the
+    // exact words published before linking the slot into the bucket.
     let store_key = |dst: ShmSlice| {
         let written = dst.0.chunks(8).zip(words.clone()).map(|(d, w)| {
             ShmSlice(d).store(&w);
@@ -411,7 +408,7 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
         return this.write(locks, b, |bucket| {
             let (link, idx, slot) = some_or_return!(this.find(bucket, matches), -ENOENT);
             if !value.is_null() {
-                unsafe { super::copy_bytes(value, this.value_of(idx, slot.load()).ptr(), size) };
+                unsafe { copy_bytes(value, this.value_of(idx, slot.load()).ptr(), size) };
             }
             log.store(record(idx, b), Release);
             slot.unlink(bucket, link);
@@ -564,7 +561,7 @@ pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
             }
             let same = matches(idx);
             if !same {
-                unsafe { super::copy_bytes(out, this.key_of(idx).ptr(), key_size) };
+                unsafe { copy_bytes(out, this.key_of(idx).ptr(), key_size) };
             }
             fence(Acquire);
             if state != slot.load() {

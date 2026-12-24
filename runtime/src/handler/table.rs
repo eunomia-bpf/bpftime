@@ -264,17 +264,15 @@ fn store(bytes: &[u8]) -> Option<usize> {
     Some(dst.addr() - base().addr())
 }
 pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
-    let old = object(some_or_return!(get(fd, 3), null_mut()));
-    return_if!(src.is_null(), old.map_or(null_mut(), |o| o.0));
+    let (old, _) = object(some_or_return!(get(fd, 3), null_mut())).unwrap_or_default();
+    return_if!(src.is_null(), old);
     return_if!(!valid_buffer(src as u64, len as u64), null_mut());
     // The writer owns this live program slot through replacement.
     let slot = some_or_return!(mapped(), null_mut()).slot(fd);
     let bytes = unsafe { core::slice::from_raw_parts(src, len) };
     let off = some_or_return!(store(bytes), null_mut());
     unsafe { ((*slot).value, (*slot).aot_len) = (off as u64, len as u64) };
-    if let Some((p, _)) = old {
-        segment::deallocate(p)
-    }
+    segment::deallocate(old);
     base().wrapping_add(off)
 }
 pub unsafe fn bpftime_unpublish(fd: i32) {
@@ -304,9 +302,7 @@ fn dispose(h: &Handler) {
         4 => unsafe {
             if let Some(p) = h.perf() {
                 let event = &*p;
-                if let Some(b) = event.buffer() {
-                    segment::deallocate(b)
-                }
+                segment::deallocate(event.buffer().unwrap_or_default());
                 event.write_lock.destroy();
                 segment::deallocate(p.cast())
             }
@@ -358,11 +354,9 @@ impl Handler {
         let explicit = id >= 0;
         let fd = if explicit { id } else { bpftime_reserve_fd() };
         return_if!(fd < 0, fd);
-        let rc = if fd as usize >= view.table.len() {
-            -ENOSPC as i32
-        } else {
-            make().map_or_else(|e| e, |h| h.publish(view, fd, explicit))
-        };
+        // Automatic reservations already checked this table before accepting the fd.
+        return_if!(fd as usize >= view.table.len(), -ENOSPC as i32);
+        let rc = make().map_or_else(|e| e, |h| h.publish(view, fd, explicit));
         if rc < 0 && !explicit {
             unsafe { bpftime_release_fd(fd) }
         }
