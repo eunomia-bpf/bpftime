@@ -54,7 +54,7 @@ fn transition(from: usize, to: usize) -> Result<usize, usize> {
 // Both entry points publish through the same claim. Exit always wins the release.
 fn run(owner: usize, apply: impl FnOnce() -> i32) -> i32 {
     let (init, mut old) = (owner == STARTING, 0);
-    pthread_setcancelstate(1, &mut old);
+    pthread_setcancelstate(i32::from(cfg!(target_os = "linux")), &mut old);
     let result = match transition(if init { IDLE } else { READY }, owner) {
         Ok(_) => {
             if init {
