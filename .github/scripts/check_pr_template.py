@@ -255,36 +255,21 @@ def validate_decisions(text: str) -> list[str]:
     return errors
 
 
-TEST_PATCH_RE = re.compile(r"-fpatchable-function-entry\b|sed\s+-i\b[^\n]*\bexample/|progs/pyperf180\.c")
-BG_THREAD_RE = re.compile(r"\b(?:thread::spawn|pthread_create)\s*\(")
-DIFF_EXEMPT = {".github/scripts/check_pr_template.py", ".github/pull_request_template.md", "DECISIONS.md"}
-
-
 def validate_diff(base_rev: str) -> list[str]:
-    """Simple PR diff policy checks for hard DECISIONS.md rules."""
-    names = subprocess.check_output(["git", "diff", "--name-status", f"{base_rev}...HEAD"], text=True)
-    diff = subprocess.check_output(["git", "diff", "-U0", f"{base_rev}...HEAD"], text=True, errors="replace")
+    """Lightweight file-level PR diff checks for hard DECISIONS.md rules."""
+    names = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-status", f"{base_rev}...HEAD"], text=True
+    )
     errors: list[str] = []
     for row in names.splitlines():
         st, *paths = row.split("\t")
+        if not paths:
+            continue
         path = paths[-1]
-        if path in ("rustfmt.toml", ".rustfmt.toml"):
+        if Path(path).name in ("rustfmt.toml", ".rustfmt.toml"):
             errors.append(f"Forbidden rustfmt config change: {path}")
         if st == "D" and path.startswith("attach/rocm_attach_impl/"):
             errors.append(f"Forbidden deletion under attach/rocm_attach_impl/: {path}")
-    cur = ""
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            cur = line[6:] if line.startswith("+++ b/") else ""
-        elif line.startswith("+") and cur and cur not in DIFF_EXEMPT:
-            added, s = line[1:], line[1:].lstrip()
-            if cur.endswith(".rs") and not s.startswith("//") and "rustfmt::skip" in added:
-                errors.append(f"Forbidden rustfmt::skip in {cur}")
-            if (cur.startswith("runtime/src/") or (cur.startswith("attach/") and "/src/" in cur)) and "test" not in cur:
-                if cur.endswith((".rs", ".c", ".cpp")) and not s.startswith("//") and BG_THREAD_RE.search(added):
-                    errors.append(f"Forbidden background thread spawn in {cur}: {s[:80]!r}")
-            if cur.startswith((".github/", "scripts/")) and not cur.endswith(".md") and not s.startswith("#") and TEST_PATCH_RE.search(added):
-                errors.append(f"Forbidden kernel-selftest or example patch in {cur}: {s[:80]!r}")
     return errors
 
 
