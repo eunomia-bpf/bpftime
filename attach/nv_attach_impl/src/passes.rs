@@ -162,12 +162,13 @@ pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let entry = c"bpf_main".as_ptr();
     // Only the LLVM compiler returns owned text across this boundary.
     // Release it with the matching allocator even on invalid UTF-8.
-    let text = unsafe {
+    let (body, release) = unsafe {
         let raw = ptx_compile(words.as_ptr(), words.len(), arch.as_ptr(), entry, false);
         return_if!(raw.is_null(), None);
-        let _text = OnDrop(|| ptx_free(raw));
-        ptx::trampoline(CStr::from_ptr(raw).to_str().ok()?)
+        (CStr::from_ptr(raw), OnDrop(move || ptx_free(raw)))
     };
+    let text = ptx::trampoline(body.to_str().ok()?);
+    drop(release);
     let code = ptx::rewrite(text.into_bytes(), sm.as_bytes());
     if ptx::debug() {
         let _ = std::fs::write("/tmp/directly-run.ptx", &code);
