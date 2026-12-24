@@ -25,17 +25,6 @@ unsafe extern "C" {
     safe fn geteuid() -> u32;
 }
 
-fn message<'a>(buf: &'a mut [u8], prefix: &str, n: impl Into<i128>, suffix: &str) -> &'a [u8] {
-    let mut digits = core::fmt::NumBuffer::new();
-    let mut len = 0;
-    for part in [prefix, n.into().format_into(&mut digits), suffix] {
-        let dst = some_or_return!(buf.get_mut(len..len + part.len()), &[]);
-        dst.copy_from_slice(part.as_bytes());
-        len += part.len();
-    }
-    &buf[..len]
-}
-
 fn socket(server: bool) -> Option<OwnedFd> {
     let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
     let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
@@ -68,36 +57,25 @@ fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
 
 pub(super) fn forward_refresh(data: &[u8]) -> bool {
     return_if!(data.len() > MAX - REFRESH_PREFIX.len(), false);
-    socket(false).is_some_and(|fd| {
-        let ok = send(&fd, REFRESH_PREFIX) && send(&fd, data);
-        unsafe { linux!(48, 210, fd.as_raw(), 1, 0, 0, 0, 0) };
-        ok
-    })
+    // Dropping this one-shot connection terminates the request.
+    socket(false).is_some_and(|fd| send(&fd, REFRESH_PREFIX) && send(&fd, data))
 }
 
 fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
-    if req == b"status" {
-        let epoch = some_or_return!(read_agent_epoch(), b"epoch_seq=missing\n");
-        return message(buf, "epoch_seq=", epoch, "\n");
-    }
-    let args = req.strip_prefix(REFRESH_PREFIX);
-    let prefix = match req {
-        b"detach" | b"try_detach" | b"try detach" => "err detach ",
-        _ if args.is_some() && !req.contains(&0) => "err refresh ",
-        _ => return b"unknown\n",
-    };
+    let args = req.strip_prefix(REFRESH_PREFIX).filter(|s| !s.contains(&0));
+    return_if!(args.is_none() && req != b"detach", b"unknown\n");
     PENDING.store(true, SeqCst);
     // Only refresh has a deadline. Detach waits for ownership.
     let mut rc = update_session(args);
     let mut retries = 0..100;
-    while rc == BUSY && !req.starts_with(b"try") && (args.is_none() || retries.next().is_some()) {
+    while rc == BUSY && (args.is_none() || retries.next().is_some()) {
         usleep(10000);
         rc = update_session(args);
     }
     PENDING.store(false, SeqCst);
     return_if!(rc == 0, b"ok\n");
-    let err = if rc == BUSY { -EBUSY } else { rc };
-    message(buf, prefix, err, "\n")
+    let prefix = args.map_or("err detach ", |_| "err refresh ");
+    message(buf, prefix, if rc == BUSY { -EBUSY } else { rc }, "\n")
 }
 
 fn serve(client: OwnedFd) {

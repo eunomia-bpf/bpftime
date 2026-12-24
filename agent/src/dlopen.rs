@@ -30,8 +30,7 @@ pub(super) fn read_exe(buf: &mut [u8]) -> &[u8] {
 }
 
 // The input includes the terminating NUL, which is copied like any other byte.
-fn expand(mut rest: &[u8], origin: &[u8], path: &mut [u8]) -> Option<Args> {
-    let mut out = &mut *path;
+fn expand(mut rest: &[u8], origin: &[u8], mut out: &mut [u8]) -> Option<()> {
     let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     while let Some((byte, tail)) = rest.split_first() {
         let plain = rest.strip_prefix(b"$ORIGIN");
@@ -41,7 +40,7 @@ fn expand(mut rest: &[u8], origin: &[u8], path: &mut [u8]) -> Option<Args> {
         out.split_off_mut(..part.len())?.copy_from_slice(part);
         rest = token.unwrap_or(tail);
     }
-    Some(path.as_ptr().cast())
+    Some(())
 }
 
 #[repr(C)]
@@ -97,7 +96,8 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
             (unsafe { dlinfo(map, 6, ptr.cast()) } == 0).then_some(())?;
             CStr::from_bytes_until_nul(info).ok()?.to_bytes()
         };
-        let expanded = expand(file, dir, path)?;
+        expand(file, dir, path)?;
+        let expanded = path.as_ptr().cast();
         return Some(unsafe { open(expanded, flags) });
     }
 
@@ -119,9 +119,7 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
         }
         let p = CStr::from_bytes_until_nul(path).ok()?;
         let mut header = [0; 64];
-        let exists = unsafe { linux!(269, 48, -100isize, p.as_ptr(), 0, 0, 0, 0) };
-        return_if!(exists != 0, None);
-        let n = linux::with_file(p, 0x800, |fd| linux::read(fd, &mut header)).unwrap_or(0);
+        let n = linux::with_file(p, 0x800, |fd| linux::read(fd, &mut header))?;
         return_if!(elf::wrong_arch(header.get(..n)?), None);
         Some(unsafe { open(p.as_ptr(), flags) })
     })
@@ -140,12 +138,7 @@ unsafe extern "C" fn dlopen(_: Args, _: i32) -> Ptr {
 }
 
 unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
-    static NEXT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    let mut open = NEXT.load(Acquire);
-    if open.is_null() {
-        open = next(c"dlopen");
-        NEXT.store(open, Release);
-    }
+    let open = next(c"dlopen");
     let open = some_or_return!(unsafe { transmute::<Ptr, Option<Open>>(open) }, null_mut());
 
     // Static TLS keeps nested loader calls on this thread out of the retry path.
