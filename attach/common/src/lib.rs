@@ -78,16 +78,20 @@ pub fn device_program(name: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
 pub fn modrm_end(code: &[u8], i: usize) -> Option<usize> {
     let m = *code.get(i)?;
     let mode = m >> 6;
-    let sib = mode != 3 && m & 7 == 4;
+    let sib = (mode != 3) & (m & 7 == 4);
     let base = if sib { *code.get(i + 1)? } else { m } & 7;
 
-    let displacement = match (mode, base) {
+    let end = i + 1 + usize::from(sib) + displacement(mode, base);
+    (end <= code.len()).then_some(end)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn displacement(mode: u8, base: u8) -> usize {
+    match (mode, base) {
         (0, 5) | (2, _) => 4,
         (1, _) => 1,
         _ => 0,
-    };
-    let end = i + 1 + usize::from(sib) + displacement;
-    (end <= code.len()).then_some(end)
+    }
 }
 
 mod headers;

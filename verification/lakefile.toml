@@ -1,0 +1,100 @@
+name = "bpftime"
+version = "0.1.0"
+defaultTargets = ["Audit"]
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-cfd79c8"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.46"
+
+[[lean_lib]]
+name = "BpftimeRuntime"
+srcDir = "runtime"
+
+[[lean_lib]]
+name = "BpftimeVerifier"
+srcDir = "bpftime-verifier"
+
+[[lean_lib]]
+name = "BpftimeVm"
+srcDir = "vm/vm-core"
+
+[[lean_lib]]
+name = "BpftimeTrap"
+srcDir = "attach/trap_uprobe_attach_impl"
+
+[[lean_lib]]
+name = "BpftimeTextSegmentTransformer"
+srcDir = "attach/text_segment_transformer"
+
+[[lean_lib]]
+name = "BpftimeAttachCommon"
+srcDir = "attach/common/lean"
+
+[[lean_lib]]
+name = "BpftimeSyscallServerRs"
+srcDir = "syscall-server/lean"
+
+[[lean_lib]]
+name = "BpftimeNvAttachImpl"
+srcDir = "attach/nv_attach_impl"
+
+[[lean_lib]]
+name = "BpftimeKernelUserMap"
+srcDir = "attach/kernel_user_map_impl"
+
+[[lean_lib]]
+name = "BpftimePerfEvent"
+srcDir = "attach/perf_event_attach_impl"
+
+[[lean_lib]]
+name = "Bpftimetool"
+srcDir = "tools/bpftimetool"
+
+[[lean_lib]]
+name = "BpftimeObject"
+srcDir = "tools/object"
+
+[[lean_lib]]
+name = "BpftimeAgent"
+srcDir = "agent"
+
+[[lean_lib]]
+name = "Bpftime"
+srcDir = "tools/cli"
+
+[[lean_lib]]
+name = "BpftimeSyscallTrace"
+srcDir = "attach/syscall_trace_attach_impl"
+
+[[lean_lib]]
+name = "BpftimeStandalone"
+srcDir = "syscall-server/standalone"
+
+[[lean_lib]]
+name = "BpftimeHost"
+srcDir = "attach/common/host"
+
+[[lean_lib]]
+name = "BpftimeBpfIter"
+srcDir = "attach/bpf_iter_attach_impl"
+
+[[lean_lib]]
+name = "BpftimeBuild"
+srcDir = "tools/build"
+
+[[lean_lib]]
+name = "BpftimeFrida"
+srcDir = "attach/frida_uprobe_attach_impl"
+
+[[lean_lib]]
+name = "Primitives"
+
+[[lean_lib]]
+name = "Audit"

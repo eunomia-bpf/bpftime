@@ -2,7 +2,9 @@
 use crate::perf::{self, Perf};
 use bpftime_attach_common::linux::OwnedFd as Fd;
 use bpftime_attach_common::{linux::*, Addr as Ptr};
-use bpftime_runtime::{bpftime_possible_cpus, return_if, KernelHooks, MapAttr as Attr};
+use bpftime_runtime::{
+    bpftime_possible_cpus, percpu_stride as stride, return_if, KernelHooks, MapAttr as Attr,
+};
 use core::sync::atomic::{Ordering::*, *};
 use core::{cell::UnsafeCell, ptr::null_mut};
 type Key = *const u8;
@@ -61,9 +63,6 @@ struct Map {
     slot: u32,
     copies: u32,
     cursor: AtomicUsize,
-}
-fn stride(size: u32) -> usize {
-    (size as usize + 7) & !7
 }
 fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && a.kernel_bpf_map_id as i32 <= 0 {

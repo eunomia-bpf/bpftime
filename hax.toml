@@ -1,0 +1,384 @@
+[tools]
+aeneas = "build-cfd79c8"
+charon = "nightly-2026.12.03"
+
+[versions]
+lean = "leanprover/lean4:v4.36.0"
+hax-lean-lib = "v0.3.46"
+
+[scenario.bpftime-runtime]
+package = "bpftime_runtime"
+backend = "lean"
+project-files = false
+output-dir = "../verification/runtime"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = [
+  "--include=core::num::_::checked_next_multiple_of",
+  "--include=core::num::_::next_multiple_of",
+  "--include=core::num::_::is_multiple_of",
+  "--include=core::bool::_::then_some",
+  "--opaque=crate::attach",
+  "--opaque=crate::handler",
+  "--include=crate::handler::table::Handler",
+  "--opaque=crate::sys::shm",
+  "--include=crate::sys::shm::View",
+  "--include=crate::sys::shm::_::deref",
+  "--opaque=crate::name_bytes",
+  "--opaque=crate::shm::session::acquire",
+  "--opaque=crate::ffi::bpftime_rs_shm_remove",
+  "--opaque=crate::config::copy",
+  "--opaque=crate::shm::pid_set::insert",
+  "--opaque=crate::prog::vm",
+  "--opaque=crate::sys::platform",
+  "--opaque=crate::shm::segment::Header",
+  "--opaque=crate::sys::lock::RawLock",
+  "--opaque=crate::sys::lock::ShmLockGuard",
+  "--opaque=crate::shm::lock::_::retry",
+  "--opaque=crate::helper::adapters::map_op",
+  "--opaque=crate::helper::adapters::commit",
+  "--opaque=crate::helper::adapters::format_output",
+  "--opaque=crate::helper::adapters::probe",
+  "--opaque=crate::helper::adapters::probe_string",
+  "--opaque=crate::helper::adapters::sample_clock",
+  "--opaque=crate::helper::adapters::pid_tgid",
+  "--opaque=crate::sys::os::clock",
+]
+include = [
+  "crate::btf::FSBASE",
+  "crate::btf::ITER_TASK",
+  "crate::btf::TP_VALUE",
+  "crate::ffi::bpftime_add_custom_perf_event",
+  "crate::ffi::bpftime_aot",
+  "crate::ffi::bpftime_handler",
+  "crate::ffi::bpftime_handler_data",
+  "crate::ffi::bpftime_handler_name",
+  "crate::ffi::bpftime_remove_global_shm",
+  "crate::ffi::bpftime_attach_ctx_attach_uninstantiated",
+  "crate::ffi::bpftime_attach_ctx_create",
+  "crate::ffi::bpftime_attach_ctx_destroy",
+  "crate::ffi::bpftime_attach_ctx_destroy_all",
+  "crate::ffi::bpftime_attach_ctx_detach_all",
+  "crate::ffi::bpftime_attach_ctx_init_from_handlers",
+  "crate::ffi::bpftime_attach_perf_to_bpf",
+  "crate::ffi::bpftime_close",
+  "crate::ffi::bpftime_config",
+  "crate::ffi::bpftime_ctx_destroy",
+  "crate::ffi::bpftime_ctx_run",
+  "crate::ffi::bpftime_destroy_global_shm",
+  "crate::ffi::bpftime_get_array_map_raw_data",
+  "crate::ffi::bpftime_global_shm_is_initialized",
+  "crate::ffi::bpftime_initialize_global_shm",
+  "crate::ffi::bpftime_link_create",
+  "crate::ffi::bpftime_load_program",
+  "crate::ffi::bpftime_map_apply",
+  "crate::ffi::bpftime_map_delete_elem_with_origin",
+  "crate::ffi::bpftime_map_lookup_elem",
+  "crate::ffi::bpftime_map_lookup_elem_with_origin",
+  "crate::ffi::bpftime_map_update_elem",
+  "crate::ffi::bpftime_map_update_elem_with_origin",
+  "crate::ffi::bpftime_map_value_size_from_syscall",
+  "crate::ffi::bpftime_maps_create",
+  "crate::ffi::bpftime_progs_create",
+  "crate::ffi::bpftime_rs_config_defaults",
+  "crate::ffi::bpftime_rs_exec",
+  "crate::ffi::bpftime_rs_load",
+  "crate::ffi::bpftime_rs_prog_init",
+  "crate::ffi::bpftime_rs_prog_unload",
+  "crate::ffi::bpftime_rs_shm_status",
+  "crate::ffi::bpftime_shm_open",
+  "crate::ffi::bpftime_uprobe_create",
+  "crate::helper::adapters::bpf_probe_read_str",
+  "crate::helper::adapters::get_attach_cookie",
+  "crate::helper::adapters::get_current_pid_tgid",
+  "crate::helper::adapters::get_func_ip",
+  "crate::helper::adapters::ktime_get_coarse_ns",
+  "crate::helper::adapters::ktime_get_ns",
+  "crate::helper::adapters::ktime_get_tai_ns",
+  "crate::helper::adapters::map_delete_elem",
+  "crate::helper::adapters::map_peek_elem",
+  "crate::helper::adapters::map_pop_elem",
+  "crate::helper::adapters::map_push_elem",
+  "crate::helper::adapters::map_update_elem",
+  "crate::helper::adapters::probe_read",
+  "crate::helper::adapters::ringbuf_discard",
+  "crate::helper::adapters::ringbuf_submit",
+  "crate::helper::adapters::set_retval",
+  "crate::helper::adapters::snprintf",
+  "crate::helper::adapters::trace_vprintk",
+  "crate::helper::algorithms::map_fd",
+  "crate::helper::adapters::valid_args",
+  "crate::helper::contains",
+  "crate::helper::pair",
+  "crate::helper::valid_buffer",
+  "crate::logger::MAX",
+  "crate::shm::ring::position",
+  "crate::map::MapPlan::width",
+  "crate::map::array::prog_entry",
+  "crate::map::dispatch::stride",
+  "crate::map::bloom_filter::bits_needed",
+  "crate::map::dispatch::is_gpu",
+  "crate::map::dispatch::plan",
+  "crate::map::dispatch::value_size",
+  "crate::shm::segment::bit",
+  "crate::map::perf::lost",
+  "crate::map::perf::sample",
+  "crate::map::ringbuf::record_size",
+  "crate::map::stack_trace::combine",
+  "crate::prog::audit::registered",
+  "crate::prog::audit::inspect",
+  "crate::prog::audit::ubpf_jit_safe",
+  "crate::shm::handler_manager::next",
+  "crate::shm::hash::_::load",
+  "crate::shm::hash::_::next_tag",
+  "crate::shm::hash::_::store",
+  "crate::sys::os::mix",
+  "crate::shm::hash::next_pow2",
+  "crate::shm::hash::record",
+  "crate::shm::lock::DEFAULT_TRYLOCK_ATTEMPTS",
+  "crate::shm::perf::finish",
+  "crate::shm::lock::skipped",
+  "crate::shm::pid_set::add",
+  "crate::shm::pid_set::remove",
+  "crate::shm::ring::Ring",
+  "crate::shm::ring::_::new",
+  "crate::shm::ring::_::record_size",
+  "crate::shm::ring::_::span",
+  "crate::shm::ring::_::end",
+  "crate::shm::ring::query",
+  "crate::shm::segment::layout",
+  "crate::sys::align_up",
+  "crate::sys::lock::RawLock::acquire",
+  "crate::sys::shm::View::bucket_index",
+  "crate::sys::shm::View::slot_offset",
+]
+
+[scenario.bpftime-verifier]
+package = "bpftime-verifier"
+backend = "lean"
+project-files = false
+output-dir = "../verification/bpftime-verifier"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = [
+  "--opaque=crate::_::fmt",
+  "--opaque=crate::HELPERS",
+  "--opaque=crate::MAPS",
+  "--opaque=crate::verify_raw",
+]
+include = ["crate"]
+exclude = [
+  "crate::maps",
+  "crate::bpftime_verify_program",
+  "crate::snapshot_maps",
+  "crate::bpftime_prevail",
+]
+
+[scenario.bpftime-vm]
+package = "bpftime_vm"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/vm/vm-core"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = ["--opaque=crate::Vm", "--include=core::bool::_::then_some"]
+include = [
+  "crate::aot::at",
+  "crate::ubpf::ebpf_destroy",
+  "crate::check",
+  "crate::patch::_::classic",
+  "crate::patch::_::src",
+  "crate::patch::insn",
+]
+
+[scenario.bpftime-trap]
+package = "bpftime_trap"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/trap_uprobe_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::arch::isa::decode", "crate::arch::isa::snapshot", "crate::arch::retval"]
+
+[scenario.bpftime-text-segment-transformer]
+package = "bpftime_text_segment_transformer"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/text_segment_transformer"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = ["--rustc-arg=-Zno-link", "--opaque=crate::transformer::HOOK"]
+include = [
+  "crate::trampoline::COUNT",
+  "crate::transformer::get_call_hook",
+  "crate::transformer::set_call_hook",
+  "crate::x86_decode::SLOT",
+]
+
+[scenario.bpftime-attach-common]
+package = "bpftime_attach_common"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/common/lean"
+charon-args = ["--include=core::bool::_::then_some"]
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = [
+  "crate::device_program",
+  "crate::elf::word",
+  "crate::elf::program",
+  "crate::maps::prot",
+  "crate::modrm_end",
+  "crate::sys::EINVAL",
+  "crate::sys::ENOENT",
+]
+
+[scenario.bpftime-syscall-server-rs]
+package = "bpftime_syscall_server_rs"
+backend = "lean"
+project-files = false
+output-dir = "../verification/syscall-server/lean"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = [
+  "--rustc-arg=-Zno-link",
+  "--opaque=crate::local_epoll::owner",
+  "--opaque=crate::log_output::drain",
+]
+include = [
+  "crate::local_epoll::high",
+  "crate::local_epoll::is_epoll",
+  "crate::local_epoll::pair",
+  "crate::log_output::finish",
+  "crate::utils::syscall_entry",
+]
+
+[scenario.bpftime-nv-attach-impl]
+package = "bpftime-nv-attach-impl"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/nv_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::runtime::unavailable"]
+
+[scenario.bpftime-kernel-user-map]
+package = "bpftime_kernel_user_map"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/kernel_user_map_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = ["--include=core::bool::_::then_some"]
+include = ["crate::maps::next_index", "crate::maps::layout"]
+
+[scenario.bpftime-perf-event]
+package = "bpftime_perf_event"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/perf_event_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::linux::sample::advance", "crate::linux::sample::min_ring_pages"]
+
+[scenario.bpftimetool]
+package = "bpftimetool"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/tools/bpftimetool"
+aeneas-args = ["-sequential"]
+default-opaques = false
+no-default-features = true
+features = ["libbpf"]
+include = ["crate::shm_json::perf_type"]
+
+[scenario.bpftime-object]
+package = "bpftime-object"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/tools/object"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = [
+  "crate::bpftime_object_close",
+  "crate::bpftime_object_open",
+]
+
+[scenario.bpftime-agent]
+package = "bpftime_agent"
+backend = "lean"
+project-files = false
+output-dir = "../verification/agent"
+aeneas-args = ["-sequential"]
+default-opaques = false
+charon-args = ["--rustc-arg=-Zno-link", "--opaque=crate::loader::start_agent"]
+include = ["crate::child", "crate::loader::bpftime_agent_main"]
+
+[scenario.bpftime]
+package = "bpftime"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/tools/cli"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::trace::linux::interrupt"]
+
+[scenario.bpftime-syscall-trace]
+package = "bpftime_syscall_trace"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/syscall_trace_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::syscall_table::_::from_word", "crate::syscall_table::_::word"]
+
+[scenario.bpftime-standalone]
+package = "bpftime_standalone"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/syscall-server/standalone"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::local_epoll::high", "crate::local_epoll::is_epoll", "crate::local_epoll::pair"]
+charon-args = ["--opaque=crate::local_epoll::owner"]
+
+[scenario.bpftime-host]
+package = "bpftime_host"
+backend = "lean"
+project-files = false
+output-dir = "../../../verification/attach/common/host"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::protocol::_::matches"]
+
+[scenario.bpftime-bpf-iter]
+package = "bpftime_bpf_iter"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/bpf_iter_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::linux::registry::PROGRAM", "crate::linux::registry::_::program"]
+
+[scenario.bpftime-build]
+package = "bpftime_build"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/tools/build"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = ["crate::native::out"]
+
+[scenario.bpftime-frida]
+package = "bpftime_frida"
+backend = "lean"
+project-files = false
+output-dir = "../../verification/attach/frida_uprobe_attach_impl"
+aeneas-args = ["-sequential"]
+default-opaques = false
+include = [
+  "crate::OVERRIDE",
+  "crate::entry::ENOMEM",
+  "crate::entry::LEAVE",
+  "crate::entry::registers",
+]
