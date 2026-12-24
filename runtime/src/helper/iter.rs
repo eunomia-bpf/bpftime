@@ -12,7 +12,7 @@ pub struct Seq {
 }
 
 use super::{adapters::format_output, valid_buffer};
-use crate::local;
+use crate::local_bytes;
 use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL};
 pub(crate) const EOVERFLOW: i64 = 75;
 
@@ -60,11 +60,10 @@ pub(crate) unsafe extern "C" fn seq_printf(
     let size = size as usize;
     let large = size > short.len();
     let text = if large {
-        local::<u8>(size)
+        status!(local_bytes::<u8>(size)).as_ptr()
     } else {
         short.as_mut_ptr()
     };
-    return_if!(text.is_null(), -sys::ENOMEM);
     let used = unsafe { (*s).used };
     let remaining = CAP.saturating_sub(used);
     let n = if unsafe { probe_copy(0, text as usize, fmt as usize, size, false) } != 0 {

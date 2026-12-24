@@ -74,25 +74,20 @@ export!(unsafe fn bpftime_attach_ctx_register_ops(ctx: Ptr, types: *const i32, n
     unsafe { ops.register(ctx, types, obj) }
 });
 export!(unsafe fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 => {
-    let r = unsafe { ctx_run(ctx, 0, -1) };
+    let r = ctx_run(ctx, 0, -1);
     if let Some(f) = unsafe { failed.as_mut() } {
         *f = r.max(0);
     }
     r.min(0)
 });
-export!(unsafe fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => unsafe { ctx_run(ctx, 1, -1) });
-export!(unsafe fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => unsafe { ctx_run(ctx, 4, -1) });
-export!(unsafe fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => unsafe { ctx_run(ctx, 5, -1) });
-export!(unsafe fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => {
-    return_if!(ctx.is_null(), 0);
-    let rc = unsafe { bpftime_attach_ctx_destroy_all(ctx) };
-    return_if!(rc < 0, rc);
-    unsafe { close_context(ctx) }
-});
-export!(unsafe fn bpftime_ctx_destroy(ctx: Ptr) => { unsafe { close_context(ctx) }; });
+export!(fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => ctx_run(ctx, 1, -1));
+export!(fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => ctx_run(ctx, 4, -1));
+export!(fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => ctx_run(ctx, 5, -1));
+export!(fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => close_context(ctx));
+export!(fn bpftime_ctx_destroy(ctx: Ptr) => { close_context(ctx); });
 
 export!(fn bpftime_attach_ctx_create() -> Ptr => create_context());
-export!(unsafe fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 => unsafe { ctx_run(ctx, action, fd) });
+export!(fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 => ctx_run(ctx, action, fd));
 export!(unsafe fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 => {
     let name = unsafe { name_bytes(name) };
     return_if!(name.len() >= 40, -sys::ENAMETOOLONG);

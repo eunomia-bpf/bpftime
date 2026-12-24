@@ -19,26 +19,7 @@ use bpftime_runtime::{btf::ITER_TASK, TaskStruct};
 use core::mem::offset_of;
 use registry::{Lease, PROGRAM};
 type Ptr = *mut u8;
-struct Buffer(Ptr, usize);
-impl Buffer {
-    fn new(n: usize) -> Result<Self, i32> {
-        let p = map(n, -1);
-        if p <= 0 {
-            Err(-12)
-        } else {
-            Ok(Self(p as Ptr, n))
-        }
-    }
-}
-#[allow(unsafe_code)]
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        unsafe {
-            linux!(11, 215, self.0, self.1, 0, 0, 0, 0);
-        }
-    }
-}
-
+use bpftime_attach_common::linux::MappedRegion;
 #[allow(unsafe_code)]
 fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
     let pid = unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) } as i32;
@@ -62,18 +43,18 @@ unsafe fn prepare(fd: i32, btf: u32, code: u64, n: usize, name: &CStr) -> Result
     return_if!(n == 0 || n > 1 << 20, Err(-22));
     // Validate the exact private bytes handed to the VM, never the caller's
     // mutable mapping. The second half holds temporary control-flow states.
-    let memory = Buffer::new(n * 16)?;
+    let memory = MappedRegion::writable(n * 16)?;
     // The mapping is page-aligned and zero-filled. The slices are disjoint.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(memory.0, n * 8) };
+    let bytes = unsafe { core::slice::from_raw_parts_mut(memory.as_ptr(), n * 8) };
     from_caller(code, bytes)?;
-    let states = unsafe { core::slice::from_raw_parts_mut(memory.0.add(n * 8).cast(), n) };
+    let states = unsafe { core::slice::from_raw_parts_mut(memory.as_ptr().add(n * 8).cast(), n) };
     return_if!(!check::loads(bytes, states), Err(-95));
     let p = unsafe { iter_prepare(fd, name, bytes) }?;
     let Some(owner) = Lease::new(p) else {
         unsafe { iter_release(p) };
         return Err(-28);
     };
-    let id = unsafe { bpftime_progs_create(fd, memory.0, n, name.as_ptr(), 26) };
+    let id = unsafe { bpftime_progs_create(fd, memory.as_ptr(), n, name.as_ptr(), 26) };
     if id >= 0 {
         owner.publish(id, PROGRAM)
     }
@@ -135,9 +116,9 @@ struct Context {
 unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     static SESSION: AtomicU64 = AtomicU64::new(1);
     let p = owner.program();
-    let buf = Buffer::new(CAP + 8)?;
+    let buf = MappedRegion::writable(CAP + 8)?;
     let mut seq = Seq {
-        out: buf.0,
+        out: buf.as_ptr(),
         used: 0,
         task: null_mut(),
         tid: 0,
@@ -179,7 +160,7 @@ unsafe fn sweep(owner: &Lease, target: i32) -> Result<i32, i32> {
     let used = unsafe { (*cursor).used };
     let mut done = 0;
     while done < used {
-        let n = unsafe { linux!(18, 68, fd, buf.0.add(done), used - done, done, 0, 0) };
+        let n = unsafe { linux!(18, 68, fd, buf.as_ptr().add(done), used - done, done, 0, 0) };
         if n == -4 {
             continue;
         }

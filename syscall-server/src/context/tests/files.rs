@@ -393,7 +393,7 @@ fn tracepoint_ids() {
         t.dispatch(&args, || -38);
         assert_eq!(calls, 1);
         assert_eq!(t.detach(id), 0);
-        unsafe { bpftime_ctx_destroy(ctx) };
+        bpftime_ctx_destroy(ctx);
     }
 
     let base = 0x40000000;

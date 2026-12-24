@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 //! Linux LP64 interfaces used by the trap backend.
 use super::Ptr;
-pub use bpftime_attach_common::linux::{EBUSY, EEXIST, EINVAL, EIO, ENOENT, ENOMEM, EOPNOTSUPP};
+pub use bpftime_attach_common::linux::{EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP};
 pub const PROT_READ: i32 = 1;
 pub const PROT_WRITE: i32 = 2;
 pub const PROT_EXEC: i32 = 4;
@@ -43,10 +43,11 @@ pub struct UContext {
 }
 
 unsafe extern "C" {
-    #[link_name = "sched_yield"]
-    pub safe fn yield_now() -> i32;
     pub fn sigaction(sig: i32, action: *const SigAction, old: *mut SigAction) -> i32;
     pub fn raise(sig: i32) -> i32;
     pub safe fn getpagesize() -> i32;
     pub fn mprotect(addr: Ptr, len: usize, prot: i32) -> i32;
 }
+
+#[cfg(test)]
+pub use bpftime_attach_common::linux::EBUSY;

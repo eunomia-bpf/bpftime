@@ -97,14 +97,9 @@ impl State {
             if self.entries.iter().any(|e| e.task.key() == t.key()) {
                 continue;
             }
-            match Entry::open(t, page, pages, stack) {
-                Ok(e) => {
-                    if self.entries.push(e).is_none() {
-                        break;
-                    }
-                }
-                Err(-1) => break,
-                _ => {}
+            let opened = Entry::open(t, page, pages, stack);
+            if let Err(-1) = opened.and_then(|e| self.entries.push(e).ok_or(-1)) {
+                break;
             }
         }
         self.wall.clear();
@@ -122,7 +117,7 @@ impl State {
 
 pub(super) struct Entry {
     task: Task,
-    fd: isize,
+    _fd: linux::OwnedFd,
     base: Ptr,
     page: usize,
     size: usize,
@@ -137,7 +132,6 @@ const MASK: u64 = (1 << 33) - 1;
 impl Drop for Entry {
     fn drop(&mut self) {
         unsafe { unmap(self.base, self.page + self.size) };
-        close(self.fd);
     }
 }
 impl Entry {
@@ -165,15 +159,15 @@ impl Entry {
             attr[11] = stack as u64;
             fd = open(&attr);
         }
-        return_if!(fd < 0, Err(0));
+        let fd = unsafe { linux::OwnedFd::from_raw(fd as i32) }.ok_or(0)?;
         let min = min_ring_pages(stack, page);
         loop {
             let size = pages * page;
-            let base = map(page + size, fd);
+            let base = map(page + size, fd.as_raw() as isize);
             if base > 0 {
                 return Ok(Self {
                     task,
-                    fd,
+                    _fd: fd,
                     base: base as Ptr,
                     page,
                     size,
@@ -183,7 +177,6 @@ impl Entry {
                 });
             }
             if base != -1 || pages <= min {
-                close(fd);
                 return Err(base as i32);
             }
             pages /= 2;

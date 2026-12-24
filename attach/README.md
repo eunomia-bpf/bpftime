@@ -1,10 +1,12 @@
 # bpftime attach backends
 
-Rust backends depend on the runtime and register a shared `Ops` value
-with their context. The context copies the operations. The backend owns
-the callback data until the last detach. The C++ adapter in
-`base_attach_impl/` uses the layout in `runtime/include/bpftime_attach_ops.h`
-for native clients and device backends.
+Backends register `Ops` with the process-wide attachment context.
+The runtime groups links by backend, parsed target and event type.
+Inline and Frida share dispatch across compatible types at one address.
+Frida detaches each listener when its last member leaves. Gum cannot combine
+`gum_interceptor_replace` with `gum_interceptor_attach` at one address, so
+mixing override or replacement with entry or return probes returns `-EEXIST`.
+The C++ adapter in `base_attach_impl/` uses `runtime/include/bpftime_attach_ops.h`.
 
 ## Choosing a backend
 
@@ -65,8 +67,7 @@ The `no_std` backend registers all four probe types through
 `module:decimal_file_offset` or `module:symbol`. An empty module denotes
 the main executable. Both `self` and the current numeric PID work in
 `/proc/<pid>/map_files/<range>`. Keep modules mapped through reclamation.
-The backend shares one patch per address
-(1024 retained sites and 1024 links per process). Links run in registration order.
+One patch serves each address. Links run in registration order within each phase.
 An explicit override, including zero, skips the original and return probe.
 A successful replacement supplies its program result. Each callback sees
 a fresh register snapshot. The backend does not save or restore `errno`, so
@@ -86,17 +87,11 @@ the existing malloc loader, then start its single-threaded client with
 `BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=$PWD/target/inline-hook/release/libbpftime-agent.so example/malloc/victim`.
 Never infer quiescence from a failed live patch.
 
-Adding a link to an active site publishes it without waiting for readers.
-After a successful fork preparation, the child retains only the calling
-thread's active reader. If preparation times out, the child skips callbacks.
-Active callbacks make detach return `-EBUSY` for retry. The last successful
-detach disables the site and reattachment reuses it. Only call
-`bpftime_inline_hook::reclaim_quiescent()` after detaching all links and
+A child retains only the caller’s leases. Fork preparation timeout disables dispatch until exec.
+Retry `-EBUSY` after active callbacks exit. The last detach disables the
+patch for reuse. Call `bpftime_inline_hook::reclaim_quiescent()` only after
 excluding all target-page execution, parked calls, signal handlers and
-pending returns. Otherwise leave the sites resident. Final context destruction
-drains its callbacks without unmapping code. A callback can destroy its
-own context. Retired links become reusable once readers drain, without
-requiring page reclamation.
+pending returns. Otherwise leave disabled patches resident.
 
 Entry-only calls reserve no return frame. Adding a leave probe enables
 return tracking without repatching. Nonlocal unwinding through a pending

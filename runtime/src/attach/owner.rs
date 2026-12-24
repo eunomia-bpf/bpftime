@@ -1,63 +1,59 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Backend objects and private data remain live through the last detach.
-use super::AttachRegistry;
-use crate::{
-    handler::storage,
-    map::{Data, Key},
-    prog::instruction_bytes,
-    shm::segment,
-    sys::{self, platform, EFAULT, EINVAL},
-    *,
-};
-use core::{
-    cell::Cell,
-    fmt::Write,
-    ptr::{copy_nonoverlapping, NonNull},
-    sync::atomic::{Ordering::*, *},
-};
-use sys::{EBUSY, ENOMEM, ENOTSUP};
+use crate::*;
+use core::cell::{Cell, UnsafeCell};
+use core::fmt::Write;
+use core::ptr::{copy_nonoverlapping, NonNull};
+use core::sync::atomic::{Ordering::*, *};
+use handler::storage;
+use map::{Data, Key};
+use prog::instruction_bytes;
+use shm::segment;
+use sys::{platform, EBUSY, EFAULT, EINVAL, ENOMEM, ENOTSUP};
 #[path = "ops.rs"]
 mod ops;
 pub use ops::{Ops, Register, Run};
 struct Backend {
+    types: core::ops::Range<usize>,
     ops: Ops,
     object: Ptr,
+    points: Option<Points<i32>>,
 }
 struct Context {
-    registry: AttachRegistry,
-    backends: [Backend; 64],
-    len: usize,
-    busy: ExecutionCount,
-    readers: ExecutionCount,
-    epoch: Cell<u64>,
+    len: AtomicUsize,
+    types: [AtomicI32; 64],
+    backends: [UnsafeCell<Backend>; 64],
+    users: AtomicUsize,
     device: Cell<Ptr>,
-    slots: AtomicPtr<u8>,
-    slot_len: AtomicUsize,
+    epoch: Cell<u64>,
+    slots: AtomicPtr<Slot>,
+    count: AtomicUsize,
 }
-// Only the busy writer touches the cells. Readers see just published.
-// The mapping starts zeroed, including the Empty discriminant.
-struct Slot<'a> {
+// WRITER owns the cells. Readers acquire the published lengths before
+// using the immutable registry or a slot's published program.
+unsafe impl Sync for Context {}
+static CTX: Context = unsafe { core::mem::zeroed() };
+struct Slot {
     published: AtomicPtr<ProgState>,
     ticket: Cell<u64>,
-    owner: Cell<Owner<'a>>,
+    owner: Cell<Owner>,
 }
 #[repr(u8)]
 #[derive(Clone, Copy)]
-enum Owner<'a> {
+enum Owner {
     Empty(i32) = 0,
     Program(Program),
-    Event(&'a Backend, Ptr),
-    Link(NonNull<Link<'a>>, i32),
+    Event(&'static Backend, Ptr),
+    Link(NonNull<Link>, i32),
 }
-struct Link<'a> {
+struct Link {
     bindings: [(i32, u64); 3],
     program: Program,
-    backend: &'a Backend,
+    backend: &'static Backend,
     cookie: Option<u64>,
-    ctx: &'a Context,
-    active: ExecutionCount,
 }
+pub use super::{Dispatch, Points, UPROBE_TYPES};
 fn valid(bindings: &[(i32, u64); 3]) -> bool {
     bindings.iter().all(|&(fd, ticket)| ticket == fd_ticket(fd))
 }
@@ -83,102 +79,141 @@ pub(crate) fn callback(want_ip: bool) -> Option<u64> {
     return_if!(!want_ip, link(|l| l.cookie)?);
     Some(c.ip as u64)
 }
-// Local objects are mapped at setup. They must never alias shared payloads.
-pub(crate) fn local<T>(n: usize) -> *mut T {
+// Fresh private mapping, including optional trailing program data.
+pub fn local<T>(value: T) -> Result<NonNull<T>, i32> {
+    // All supported targets map at least 4 KiB pages.
+    return_if!(align_of::<T>() > 4096, Err(INVALID));
+    let p = local_bytes::<T>(size_of::<T>())?;
+    unsafe { p.write(value) };
+    Ok(p)
+}
+pub(crate) fn local_bytes<T>(n: usize) -> Result<NonNull<T>, i32> {
     extern "C" {
         fn mmap(p: Data, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Data;
     }
-    let linux = cfg!(target_os = "linux");
-    let flags = if linux { 0x22 } else { 0x1002 };
+    let flags = if cfg!(target_os = "linux") {
+        0x22
+    } else {
+        0x1002
+    };
     let p = unsafe { mmap(null_mut(), n, 3, flags, -1, 0) };
-    return_if!(p as isize == -1, null_mut());
-    p.cast()
+    return_if!(p as isize == -1, Err(-ENOMEM as i32));
+    NonNull::new(p.cast()).ok_or(-ENOMEM as i32)
 }
-// Count only the handoff from GLOBAL to Context.readers. Close admission
-// for the final reader check and unpublish, never across backend callbacks.
-static ADMISSION: AtomicU32 = AtomicU32::new(0);
-const CLOSED: u32 = 1 << 31;
-static GLOBAL: AtomicPtr<Context> = AtomicPtr::new(null_mut());
-// A link pins the context, but a reader lease also pins the slot mapping.
-fn current<T>(
-    frame: &mut Option<LeaseFrame>,
-    use_ctx: impl FnOnce(Option<&Context>) -> T,
-) -> (T, Option<Execution<'_>>) {
-    let active = link(|l| core::ptr::from_ref(l.ctx));
-    let ptr = active.or_else(|| {
-        (ADMISSION.fetch_add(1, Acquire) & CLOSED == 0).then(|| GLOBAL.load(Acquire).cast_const())
-    });
-    // Admission or the active callback protects this handoff.
-    let c = ptr.and_then(|p| unsafe { p.as_ref() });
-    let lease = c.map(|c| Execution::enter(&c.readers, frame));
-    if active.is_none() {
-        ADMISSION.fetch_sub(1, Release);
-    }
-    (use_ctx(c), lease)
+static WRITER: ExecutionCount = ExecutionCount(AtomicU64::new(0));
+static READERS: ExecutionCount = ExecutionCount(AtomicU64::new(0));
+fn context() -> Ptr {
+    return_if!(CTX.users.load(SeqCst) == 0, null_mut());
+    (&raw const CTX).cast_mut().cast()
 }
-fn backend(c: Option<&Context>, ty: i32) -> Option<&Backend> {
-    let c = c?;
-    c.backends.get(c.registry.lookup(ty) as usize)
+pub fn with_attach_writer<T>(f: impl FnOnce() -> T) -> Option<T> {
+    WRITER.acquire(true).then(|| WRITER.scope(f))
+}
+fn live(ctx: Ptr) -> bool {
+    !ctx.is_null() && ctx == context()
+}
+fn backend(ty: i32) -> Option<&'static Backend> {
+    CTX.backends()
+        .find(|b| b.types.clone().any(|i| CTX.types[i].load(Relaxed) == ty))
 }
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
-    current(&mut None, |ctx| {
+    READERS.with_lease(|| {
         let active = link(|l| stack(l.backend)).flatten();
-        let provider = active.or_else(|| backend(ctx, 6).and_then(stack));
+        let provider = active.or_else(|| CTX.backends().find_map(stack));
         let (walk, object) = some_or_return!(provider, -ENOTSUP as i32);
         let n = unsafe { walk(object, out.as_mut_ptr(), out.len()) };
         return_if!(n > out.len() as i32, -EFAULT as i32);
         n
     })
-    .0
 }
 pub(crate) fn create_context() -> Ptr {
-    let c = local::<Context>(size_of::<Context>());
-    return_if!(c.is_null(), null_mut());
-    GLOBAL.store(c, Release);
-    c.cast()
+    with_attach_writer(|| {
+        CTX.users.fetch_add(1, Release);
+        context()
+    })
+    .unwrap_or(null_mut())
 }
 impl Ops {
-    /// # Safety
-    /// The context must be exclusive. Keep the object and callbacks valid through detach.
+    /// Keep the context, object and callbacks live through detach.
     pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        let c = some_or_return!(unsafe { ctx.cast::<Context>().as_mut() }, INVALID);
-        c.register(*self, types, obj)
+        unsafe { self.install(ctx, types, obj, None::<fn()>) }
+    }
+    /// Adapters supplying an initializer manage their own grouped Points.
+    pub unsafe fn install<F: FnOnce()>(&self, c: Ptr, ids: &[i32], p: Ptr, init: Option<F>) -> i32 {
+        return_if!(self.attach.is_none() || self.detach.is_none(), INVALID);
+        return_if!(self.parse.is_none() || self.free.is_none(), INVALID);
+        self.publish(c, ids, p, init)
+    }
+    fn publish(&self, ctx: Ptr, types: &[i32], obj: Ptr, init: Option<impl FnOnce()>) -> i32 {
+        with_attach_writer(|| {
+            return_if!(!live(ctx) || types.is_empty(), INVALID);
+            let c = &CTX;
+            let duplicate = !obj.is_null() && c.backends().any(|b| b.object == obj);
+            return_if!(duplicate, -sys::EEXIST as i32);
+            let start = c.backends().last().map_or(0, |b| b.types.end);
+            for (i, &ty) in types.iter().enumerate() {
+                let exists = backend(ty).is_some() || types[..i].contains(&ty);
+                return_if!(exists, -sys::EEXIST as i32);
+                some_or_return!(c.types.get(start + i), -ENOMEM as i32).store(ty, Relaxed);
+            }
+            let n = c.len.load(Relaxed);
+            let slot = some_or_return!(c.backends.get(n), -ENOMEM as i32);
+            let b = Backend {
+                ops: *self,
+                object: obj,
+                types: start..start + types.len(),
+                points: init.is_none().then(Points::new),
+            };
+            if let Some(f) = init {
+                f();
+            }
+            // WRITER initializes one unpublished slot. A single release publishes all aliases.
+            unsafe { slot.get().write(b) };
+            c.len.store(n + 1, Release);
+            0
+        })
+        .unwrap_or(-EBUSY as i32)
     }
 }
+fn prepare(fd: i32, desc @ (ticket, h): &(u64, Handler), late: bool) -> Result<Owner, i32> {
+    let s = CTX.slots().get(fd as usize).ok_or(MISSING)?;
+    let (old, owner) = (s.ticket.get(), s.owner.get());
+    return_if!(old != 0 && old != *ticket, Err(MISSING));
+    s.ticket.set(*ticket);
+    return_if!(!matches!(owner, Owner::Empty(_)), Ok(owner));
+    let result = match h.kind {
+        3 => load_handler(fd, desc).map(Owner::Program),
+        4 if h.ty != 1 => backend(h.ty)
+            .ok_or(MISSING)
+            .and_then(|b| b.parse(h, late).map(|p| Owner::Event(b, p))),
+        2 => CTX.attach(fd, *ticket, h, late),
+        _ => Ok(Owner::Empty(0)),
+    };
+    s.owner.set(result.unwrap_or_else(Owner::Empty));
+    if let Ok(Owner::Program(p)) = result {
+        s.published.store(p, Release);
+    }
+    result
+}
 impl Context {
-    fn backends(&self) -> impl Iterator<Item = &Backend> {
-        self.backends.iter().take(self.len)
+    fn slots(&self) -> &[Slot] {
+        let n = self.count.load(SeqCst);
+        return_if!(n == 0, &[]);
+        // Either the writer or a reader lease pins this mapping.
+        unsafe { core::slice::from_raw_parts(self.slots.load(Acquire), n) }
     }
-    fn prepare(&self, fd: i32, desc: &(u64, Handler), late: bool) -> Result<Owner<'_>, i32> {
-        let (ticket, h) = desc;
-        let s = self.slots().get(fd as usize).ok_or(MISSING)?;
-        let (old, owner) = (s.ticket.get(), s.owner.get());
-        return_if!(old != 0 && old != *ticket, Err(MISSING));
-        s.ticket.set(*ticket);
-        return_if!(!matches!(owner, Owner::Empty(_)), Ok(owner));
-        let result = match h.kind {
-            3 => load(Some(self), fd, Code::Handler(desc)).map(Owner::Program),
-            4 if h.ty != 1 => backend(Some(self), h.ty)
-                .ok_or(MISSING)
-                .and_then(|b| b.parse(h, late)),
-            2 => self.attach(fd, *ticket, h, late),
-            _ => Ok(Owner::Empty(0)),
-        };
-        s.owner.set(result.unwrap_or_else(Owner::Empty));
-        if let Ok(Owner::Program(p)) = result {
-            s.published.store(p, Release);
-        }
-        result
+    fn backends(&'static self) -> impl ExactSizeIterator<Item = &'static Backend> {
+        let n = self.len.load(SeqCst);
+        self.backends.iter().take(n).map(|b| unsafe { &*b.get() })
     }
-    fn attach(&self, fd: i32, ticket: u64, h: &Handler, late: bool) -> Result<Owner<'_>, i32> {
+    fn attach(&self, fd: i32, ticket: u64, h: &Handler, late: bool) -> Result<Owner, i32> {
         let (prog, event) = (handler(h.ty, 3)?, handler(h.id, 4)?);
-        self.prepare(h.ty, &prog, late)?;
-        let Owner::Event(backend, data) = self.prepare(h.id, &event, late)? else {
+        let pair = (prepare(h.ty, &prog, late)?, prepare(h.id, &event, late)?);
+        let (Owner::Program(program), Owner::Event(backend, data)) = pair else {
             return Err(MISSING);
         };
-        let program = self.program(h.ty);
-        return_if!(program.is_null(), Err(MISSING));
+        return_if!(prog.0 != fd_ticket(h.ty), Err(MISSING));
         let (ty, obj) = (event.1.ty, backend.object);
         let device = storage::device().filter(|d| d.types.contains(&ty) && (d.owns)(obj));
         // Finish signal compilation before handing the link to the backend.
@@ -189,120 +224,47 @@ impl Context {
                 return_if!(rc < 0, Err(rc));
             }
         }
-        let attach = backend.ops.attach.ok_or(MISSING)?;
-        let link = Link {
+
+        let ptr = local(Link {
             bindings: [(fd, ticket), (h.ty, prog.0), (h.id, event.0)],
-            ctx: self,
+            cookie: h.has_cookie.then_some(h.value),
             program,
             backend,
-            cookie: h.has_cookie.then_some(h.value),
-            active: ExecutionCount::default(),
-        };
-        let ptr = NonNull::new(local::<Link>(size_of::<Link>())).ok_or(-ENOMEM as i32)?;
-        // Failed attach retains no callback. Success transfers ownership to the slot.
+        })?;
         unsafe {
-            ptr.write(link);
+            // Failed attach retains no callback. Success transfers ownership to the slot.
             let id = match device {
                 Some(d) => (d.attach)(&self.device, data, obj, &*program, ty),
-                None => attach(obj, run, ptr.as_ptr().cast(), data, ty),
+                None => backend.attach(data, ty, ptr.as_ptr().cast()),
             };
             return_if!(id >= 0, Ok(Owner::Link(ptr, id)));
-            sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
+            super::discard(ptr.as_ptr());
             Err(id)
         }
     }
-    fn register(&mut self, ops: Ops, types: &[i32], obj: Ptr) -> i32 {
-        let first = some_or_return!(types.first(), INVALID);
-        return_if!(ops.attach.is_none() || ops.detach.is_none(), INVALID);
-        return_if!(ops.parse.is_none() || ops.free.is_none(), INVALID);
-        let duplicate = !obj.is_null() && self.backends().any(|b| b.object == obj);
-        return_if!(duplicate, -sys::EEXIST as i32);
-        let Some(b) = self.backends.get_mut(self.len) else {
-            return_if!(self.registry.lookup(*first) >= 0, -sys::EEXIST as i32);
-            return -ENOMEM as i32;
-        };
-        *b = Backend { ops, object: obj };
-        let rc = self.registry.publish(types, self.len as u32);
-        return_if!(rc != 0, rc);
-        self.len += 1;
-        0
-    }
 }
-pub unsafe fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
-    backend(unsafe { ctx.cast::<Context>().as_ref() }, ty).map_or(null_mut(), |b| b.object)
+pub fn bpftime_backend(ctx: Ptr, ty: i32) -> Ptr {
+    READERS.with_lease(|| {
+        return_if!(!live(ctx), null_mut());
+        backend(ty).map_or(null_mut(), |b| b.object)
+    })
 }
-pub unsafe fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
-    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, null_mut());
-    let mut frame = None;
-    let _lease = Execution::enter(&c.readers, &mut frame);
-    c.program(fd)
+pub fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
+    return_if!(!live(ctx), null_mut());
+    attached_program(fd, |p| core::ptr::from_ref(p).cast_mut()).unwrap_or(null_mut())
 }
-impl Context {
-    fn shutdown(&self, close: bool) {
-        // Detach drains patched kernels before releasing their mailbox.
-        unsafe {
-            if close {
-                let destroy = |b: &Backend| b.ops.destroy.map_or((), |f| f(b.object));
-                self.backends().for_each(destroy);
-            }
-            let state = self.device.replace(null_mut());
-            if let Some(d) = storage::device().filter(|_| !state.is_null()) {
-                (d.release)(state);
-            }
-        }
-    }
-    fn grow(&self, n: usize) -> Result<(), i32> {
-        let len = self.slot_len.load(Acquire);
-        return_if!(n <= len, Ok(()));
-        // Withdraw only the length. A reader pinned before this SC store
-        // keeps the mapping busy. Later readers see zero or the new length.
-        self.slot_len.store(0, SeqCst);
-        let busy = len != 0 && self.readers.busy();
-        let bytes = n * size_of::<Slot>();
-        let p = if busy { null_mut() } else { local::<u8>(bytes) };
-        if p.is_null() {
-            self.slot_len.store(len, Release);
-            return Err(if busy { -EBUSY as i32 } else { -ENOMEM as i32 });
-        }
-        if len != 0 {
-            let old = self.slots.load(Acquire);
-            let used = len * size_of::<Slot>();
-            unsafe {
-                copy_nonoverlapping(old, p, used);
-                sys::shm::munmap(old, used);
-            }
-        }
-        self.slots.store(p, Release);
-        self.slot_len.store(n, Release);
-        Ok(())
-    }
-    fn slots(&self) -> &[Slot<'_>] {
-        let len = self.slot_len.load(SeqCst);
-        return_if!(len == 0, &[]);
-        let ptr = self.slots.load(Acquire);
-        // The writer or a reader lease keeps this mapping live.
-        unsafe { core::slice::from_raw_parts(ptr.cast(), len) }
-    }
-    fn program(&self, fd: i32) -> Program {
-        let slot = some_or_return!(self.slots().get(fd as usize), null_mut());
-        let p = slot.published.load(SeqCst);
-        let prog = some_or_return!(unsafe { p.as_ref() }, null_mut());
-        return_if!(prog.ticket != fd_ticket(fd), null_mut());
-        p
-    }
-}
-
 // The high half identifies the process generation. A child can invalidate
 // every inherited count without walking slots another thread was replacing.
 
 #[derive(Default)]
-struct ExecutionCount(AtomicU64);
+pub(super) struct ExecutionCount(AtomicU64);
 impl ExecutionCount {
     fn pin(&self) {
         return_if!(self.acquire(false));
         self.0.fetch_add(1, SeqCst);
     }
     fn acquire(&self, exclusive: bool) -> bool {
+        return_if!(exclusive && FROZEN.load(Relaxed), false);
         let generation = u64::from(PROCESS.fork_gen.load(Relaxed));
         let old = self.0.load(Relaxed);
         let inherited = old >> 32 != generation;
@@ -310,115 +272,132 @@ impl ExecutionCount {
         let first = (generation << 32) | 1;
         self.0.compare_exchange(old, first, SeqCst, Relaxed).is_ok()
     }
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         let word = self.0.load(SeqCst);
         word as u32 != 0 && (word >> 32) as u32 == PROCESS.fork_gen.load(Relaxed)
     }
-}
-pub(crate) struct LeaseFrame {
-    count: *const ExecutionCount,
-    prev: Ptr,
-}
-pub(crate) struct Execution<'a>(&'a LeaseFrame, &'a AtomicU64);
-use sys::task::leases;
-impl<'a> Execution<'a> {
-    fn enter(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
-        count.pin();
-        Self::push(count, slot)
+    pub(super) fn with_lease<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.pin();
+        self.scope(f)
     }
-    fn push(count: &'a ExecutionCount, slot: &'a mut Option<LeaseFrame>) -> Self {
+    // Publish only after the frame reaches its final stack address.
+    fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
         let head = leases();
         let prev = head.map_or(null_mut(), |h| h.load(Acquire));
-        let frame = slot.insert(LeaseFrame { count, prev });
+        let frame = LeaseFrame(self, prev, head);
         if let Some(h) = head {
-            h.store(core::ptr::from_mut(frame).cast(), Release);
+            h.store((&raw const frame).cast_mut().cast(), Release);
         }
-        Self(frame, &count.0)
+        f()
     }
 }
-impl Drop for Execution<'_> {
+use sys::task::{fork_locked, leases};
+struct LeaseFrame<'a>(&'a ExecutionCount, Ptr, Option<&'static AtomicPtr<c_void>>);
+impl Drop for LeaseFrame<'_> {
     fn drop(&mut self) {
-        if let Some(h) = leases() {
-            h.store(self.0.prev, Release);
+        let LeaseFrame(count, prev, head) = self;
+        if let Some(h) = head {
+            h.store(*prev, Release);
         }
-        self.1.fetch_sub(1, AcqRel);
+        count.0.fetch_sub(1, AcqRel);
     }
 }
 // Published after arming, withdrawn before detach or exit. The fork handler
 // and the loader share this PID so neither can revive a detached session.
 pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
 
-#[cfg(target_os = "linux")]
 static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) extern "C" fn before_fork() {
-    // Check the parent, including threads that never entered a callback.
-    #[cfg(target_os = "linux")]
-    SINGLE_THREADED.store(
-        ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::os::single_threaded(),
-        Relaxed,
-    );
+// The signal backend owns the return stacks. Reset only that pool in the
+// existing child callback, even when the context could not be acquired.
+static RESET_STACKS: AtomicPtr<()> = AtomicPtr::new(null_mut());
+pub unsafe fn signal_fork_reset(reset: fn()) -> Result<(), i32> {
+    return_if!(!PROCESS.fork_ready.load(Acquire), Err(-ENOTSUP as i32));
+    RESET_STACKS.store(reset as *mut (), Release);
+    Ok(())
 }
-
-pub(crate) unsafe extern "C" fn after_fork() {
-    unsafe { sys::task::reset_identity() };
+pub(super) static FROZEN: AtomicBool = AtomicBool::new(false);
+// Multiple threads can prepare a fork concurrently. Only the winner may unlock.
+pub(crate) extern "C" fn before_fork() {
+    let Some(locked) = fork_locked() else { return };
+    locked.set((0..128).any(|_| WRITER.acquire(true)));
     #[cfg(target_os = "linux")]
-    if bpftime_mode() == 1 && !GLOBAL.load(Acquire).is_null() {
-        // The inherited mapping is already live. Join its atomic peer set
-        // without opening the segment again or entering a backend.
-        let pid = local_pid();
-        if ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0
+    if locked.get() {
+        let active = ACTIVE_PRELOAD_PID.load(Acquire) != 0;
+        SINGLE_THREADED.store(active && sys::os::single_threaded(), Relaxed);
+    }
+}
+pub(crate) extern "C" fn parent_fork() {
+    if fork_locked().is_some_and(|locked| locked.replace(false)) {
+        WRITER.0.store(0, Release);
+    }
+}
+pub(crate) unsafe extern "C" fn after_fork() {
+    let locked = fork_locked().is_some_and(Cell::get);
+    parent_fork();
+    unsafe { sys::task::reset_identity() };
+    let reset = RESET_STACKS.load(Acquire);
+    if !reset.is_null() {
+        unsafe { core::mem::transmute::<*mut (), fn()>(reset)() };
+    }
+    let preload = cfg!(target_os = "linux") && bpftime_mode() == 1 && !context().is_null();
+    if !locked || preload {
+        let active = ACTIVE_PRELOAD_PID.swap(0, AcqRel);
+        if locked
+            && active != 0
             && SINGLE_THREADED.load(Relaxed)
             && bpftime_global_shm_is_initialized()
-            && bpftime_agent_pid(pid, true)
+            && bpftime_agent_pid(local_pid(), true)
         {
-            ACTIVE_PRELOAD_PID.store(pid, Release);
+            ACTIVE_PRELOAD_PID.store(local_pid(), Release);
         } else {
-            // Detached or unable to join. Keep the child inert.
+            // Never traverse a partially published target or owner table.
+            FROZEN.store(true, Release);
+            CTX.users.store(0, Release);
+            CTX.len.store(0, Release);
+            CTX.count.store(0, Release);
             bind_log_ring(null_mut());
             shm::session::INITIALIZED.store(false, Release);
             unsafe { segment::close_session() };
         }
     }
-    ADMISSION.store(0, Relaxed);
     // Re-pin each surviving frame, including nested leases on the same count.
     let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
-    while let Some(frame) = unsafe { p.cast::<LeaseFrame>().as_ref() } {
-        unsafe { (*frame.count).pin() };
-        p = frame.prev;
-    }
-    if let Some(k) = kernel() {
-        unsafe { (k.after_fork)() };
+    unsafe {
+        while let Some(LeaseFrame(count, prev, _)) = p.cast::<LeaseFrame>().as_ref() {
+            count.pin();
+            p = *prev;
+        }
+        if let Some(k) = kernel() {
+            (k.after_fork)();
+        }
     }
 }
-pub unsafe fn exec_sample<T>(ctx: Ptr, fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
-    return_if!(ctx.is_null());
+pub unsafe fn exec_sample<T>(fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
     let t = tls();
     return_if!(t.is_null());
     // Keep only the sample field's address across nested callbacks.
-    let (c, slot) = unsafe { (&*ctx.cast::<Context>(), &raw mut (*t).sample) };
-    let old = unsafe { slot.replace(sample) };
-    for retry in [false, true] {
-        if retry {
-            pass(c, 2, -1);
+    unsafe {
+        let slot = &raw mut (*t).sample;
+        let old = slot.replace(sample);
+        let mut exec = |p: &ProgState| {
+            return_if!(ticket != 0 && p.ticket != ticket);
+            let ctx = data.as_mut_ptr().cast();
+            rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut());
+        };
+        if attached_program(fd, &mut exec).is_none() {
+            refresh_samples();
+            attached_program(fd, exec);
         }
-        let mut frame = None;
-        let _lease = Execution::enter(&c.readers, &mut frame);
-        if let Some(p) = unsafe { c.program(fd).as_ref() } {
-            if ticket == 0 || p.ticket == ticket {
-                let ctx = data.as_mut_ptr().cast();
-                unsafe { rs_exec(p, ctx, size_of_val(data), &mut 0, false, null_mut()) };
-            }
-            break;
-        }
+        slot.write(old);
     }
-    unsafe { slot.write(old) };
 }
-pub(crate) fn attached_program(
-    fd: i32,
-    frame: &mut Option<LeaseFrame>,
-) -> (*const ProgState, Option<Execution<'_>>) {
-    current(frame, |c| c.map_or(core::ptr::null(), |c| c.program(fd)))
+pub(crate) fn attached_program<T>(fd: i32, f: impl FnOnce(&ProgState) -> T) -> Option<T> {
+    READERS.with_lease(|| {
+        let slot = CTX.slots().get(fd as usize)?;
+        let prog = unsafe { slot.published.load(SeqCst).as_ref()? };
+        (prog.ticket == fd_ticket(fd)).then(|| f(prog))
+    })
 }
 pub(crate) unsafe fn destroy_program(owner: Key) {
     return_if!(owner.is_null());
@@ -441,151 +420,164 @@ fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
     return_if!(ticket == 0 || ticket != fd_ticket(fd), Err(MISSING));
     Ok((ticket, h))
 }
-enum Code<'a> {
-    Handler(&'a (u64, Handler)),
-    #[cfg(target_os = "linux")]
-    Iterator(&'a CStr, &'a [u8]),
+fn load_handler(fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
+    return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
+    load(fd, Some(*ticket), (h.name.as_ptr(), 40), (h.data(), h.aux))
 }
 // Compile the iterator's validated private copy before publishing the descriptor.
 #[cfg(target_os = "linux")]
 pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
-    load(None, fd, Code::Iterator(name, code))
+    let n = code.len();
+    return_if!(n == 0 || !n.is_multiple_of(8), Err(INVALID));
+    let name = (name.as_ptr(), name.to_bytes().len().min(39));
+    load(fd, None, name, (code.as_ptr(), n / 8))
 }
-fn load(c: Option<&Context>, fd: i32, code: Code<'_>) -> Result<Program, i32> {
-    let (ticket, name, name_len, data, count) = match code {
-        Code::Handler((ticket, h)) => {
-            let data: Key = h.data();
-            return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
-            (Some(*ticket), h.name.as_ptr(), 40, data, h.aux)
-        }
-        #[cfg(target_os = "linux")]
-        Code::Iterator(name, bytes) => {
-            let n = bytes.len();
-            return_if!(n == 0 || !n.is_multiple_of(8), Err(INVALID));
-            let len = name.to_bytes().len().min(39);
-            (None, name.as_ptr(), len, bytes.as_ptr(), n / 8)
-        }
-    };
-    let bytes = instruction_bytes(data, count)
-        .filter(|&n| n <= u32::MAX as usize)
-        .ok_or(INVALID)?;
-    let p = local::<ProgState>(size_of::<ProgState>() + 40 + bytes);
-    return_if!(p.is_null(), Err(-ENOMEM as i32));
+fn load(fd: i32, t: Option<u64>, name: (Name, usize), code: (Key, usize)) -> Result<Program, i32> {
+    let (data, n) = code;
+    let bytes = instruction_bytes(data, n).ok_or(INVALID)?;
+    return_if!(bytes > u32::MAX as usize, Err(INVALID));
+    let p = local_bytes::<ProgState>(size_of::<ProgState>() + 40 + bytes)?.as_ptr();
     // Both sources cover the copy. Only this fresh private mapping is writable.
     unsafe {
         let owner = p.cast();
         let label = p.add(1).cast::<c_char>();
         let prog = &mut *p;
-        copy_nonoverlapping(name, label, name_len);
-        prog.name = label;
-        prog.owner = owner;
-        prog.count = count;
+        copy_nonoverlapping(name.0, label, name.1);
+        (prog.name, prog.owner, prog.count) = (label, owner, n);
         prog.data = label.add(40).cast();
         copy_nonoverlapping(data, prog.data, bytes);
-        prog.cuda = storage::device().is_some_and(|d| {
-            d.types
-                .iter()
-                .find_map(|&ty| backend(c, ty))
-                .is_some_and(|b| (d.owns)(b.object))
-        });
+        prog.cuda = t.is_some()
+            && storage::device().is_some_and(|d| {
+                let b = d.types.iter().find_map(|&ty| backend(ty));
+                b.is_some_and(|b| (d.owns)(b.object))
+            });
         rs_prog_init(prog, (*config_ptr()).vm_name.as_ptr());
         prog.fd = fd;
         // Helpers borrow the unpublished VM synchronously.
-        let error = c.into_iter().flat_map(Context::backends).find_map(|b| {
+        let helpers = |b: &Backend| {
             let rc = b.ops.helpers?(b.object, register, p.cast());
             (rc < 0).then_some(rc)
-        });
+        };
+        let error = t.and_then(|_| CTX.backends().find_map(helpers));
         let rc = error.unwrap_or_else(|| load_program(&mut *p));
-        return_if!(
-            rc >= 0 && ticket.is_none_or(|t| t != 0 && t == fd_ticket(fd)),
-            Ok(p)
-        );
+        return_if!(rc >= 0 && t.is_none_or(|id| id == fd_ticket(fd)), Ok(p));
         destroy_program(owner);
         Err(if rc < 0 { rc } else { MISSING })
     }
 }
 pub(crate) fn create_program(fd: i32) -> Program {
     let h = some_or_return!(handler(fd, 3).ok(), null_mut());
-    let code = Code::Handler(&h);
-    current(&mut None, |c| load(c, fd, code).unwrap_or(null_mut())).0
+    READERS.with_lease(|| load_handler(fd, &h).unwrap_or(null_mut()))
 }
 unsafe extern "C" fn run(data: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
-    let l = some_or_return!(unsafe { data.cast::<Link>().as_ref() }, INVALID);
-    let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
-    let mut frame = None;
-    let _lease = Execution::enter(&l.active, &mut frame);
-    return_if!(!valid(&l.bindings), MISSING);
-    let signal = l.backend.ops.signal;
-    let missing = if signal { -ENOTSUP as i32 } else { INVALID };
-    let out = some_or_return!(unsafe { out.as_mut() }, missing);
-    let prev = t.entry.replace((mem as u64, n, data));
-    let rc = unsafe { with_window(|| rs_exec(&*l.program, mem, n, out, signal, data)) };
-    t.entry.set(prev);
-    rc
+    // The backend pins the link and output for this invocation.
+    unsafe {
+        return_if!(FROZEN.load(Relaxed), MISSING);
+        let l = some_or_return!(data.cast::<Link>().as_ref(), INVALID);
+        let t = some_or_return!(platform::tls(), -sys::ENOSPC as i32);
+        return_if!(!valid(&l.bindings), MISSING);
+        let signal = l.backend.ops.signal;
+        let missing = if signal { -ENOTSUP as i32 } else { INVALID };
+        let out = some_or_return!(out.as_mut(), missing);
+        let prev = t.entry.replace((mem as u64, n, data));
+        let rc = with_window(|| rs_exec(&*l.program, mem, n, out, signal, data));
+        t.entry.set(prev);
+        rc
+    }
 }
 struct Message<'a>(core::slice::IterMut<'a, u8>);
-impl Message<'_> {
-    fn append(&mut self, bytes: &[u8]) -> core::fmt::Result {
-        for &b in bytes {
-            *self.0.next().ok_or(core::fmt::Error)? = b;
+impl Write for Message<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for byte in s.bytes() {
+            *self.0.next().ok_or(core::fmt::Error)? = byte;
         }
         Ok(())
     }
 }
-impl Write for Message<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.append(s.as_bytes())
-    }
-}
 impl Backend {
-    fn parse(&self, h: &Handler, late: bool) -> Result<Owner<'_>, i32> {
+    fn attach(&self, target: Ptr, ty: i32, data: Ptr) -> i32 {
+        unsafe extern "C" fn dispatch(p: Ptr, mem: Ptr, n: usize, out: *mut u64) -> i32 {
+            let mut rc = MISSING;
+            unsafe {
+                let d = some_or_return!(p.cast::<Dispatch>().as_ref(), INVALID);
+                let out = some_or_return!(out.as_mut(), INVALID);
+                d.visit(|_, f, ctx| {
+                    let mut value = 0;
+                    let status = f(ctx, mem, n, &mut value);
+                    if status >= 0 {
+                        (rc, *out) = (status, value);
+                    }
+                });
+            }
+            rc
+        }
+        let arm = some_or_return!(self.ops.attach, MISSING);
+        unsafe {
+            let points = some_or_return!(&self.points, arm(self.object, run, data, target, ty));
+            let install = |id: &mut i32, calls: &Dispatch, _| {
+                let p = core::ptr::from_ref(calls).cast_mut().cast();
+                *id = arm(self.object, dispatch, p, target, ty);
+                (*id, false)
+            };
+            status!(points.attach((target, ty), ty, (run, data), install))
+        }
+    }
+    fn detach(&self, id: i32, device: bool) -> i32 {
+        let remove = some_or_return!(self.ops.detach, INVALID);
+        unsafe {
+            let detach = |id| remove(self.object, id);
+            let points = self.points.as_ref().filter(|_| !device);
+            some_or_return!(points, detach(id)).detach(id, |handle, _, _| detach(*handle))
+        }
+    }
+
+    fn parse(&self, h: &Handler, late: bool) -> Result<Ptr, i32> {
         let (obj, mut arg) = (self.object, h.label());
         let mut buf = [0u8; 2070];
         if !h.custom && !matches!(h.ty, 8 | 9) {
-            let mut text = Message(buf.iter_mut());
+            let mut tail = buf.as_mut_slice();
             if h.ty != 2 {
-                // The handler owns the label, including spilled names.
-                let bytes = unsafe {
+                let label = unsafe {
                     let mapped = self.ops.mapped;
                     return_if!(late && mapped.is_some_and(|f| !f(obj, arg)), Err(MISSING));
                     name_bytes(arg)
                 };
-                return_if!(bytes.len() >= 2048, Err(MISSING));
-                text.append(bytes).map_err(|_| MISSING)?;
-                text.write_char(':').map_err(|_| MISSING)?;
+                let n = label.len();
+                return_if!(n >= 2048, Err(MISSING));
+                tail[..n].copy_from_slice(label);
+                tail[n] = b':';
+                tail = &mut tail[n + 1..];
             }
-            write!(text, "{}", h.value).map_err(|_| MISSING)?;
+            write!(Message(tail.iter_mut()), "{}", h.value).map_err(|_| MISSING)?;
             arg = buf.as_ptr().cast()
         }
         let mut data = null_mut();
         let rc = unsafe { self.ops.parse.ok_or(MISSING)?(obj, arg, &mut data) };
-        return_if!(rc < 0, Err(rc));
-        Ok(Owner::Event(self, data))
+        (rc >= 0).then_some(data).ok_or(rc)
     }
 }
-impl Slot<'_> {
-    fn unpublish(&self) -> bool {
-        return_if!(!matches!(self.owner.get(), Owner::Program(_)), false);
-        self.published.store(null_mut(), SeqCst);
-        self.ticket.set(0);
-        true
-    }
-    fn detach(&self, action: i32, retiring: bool) -> i32 {
+impl Slot {
+    fn detach(&self, action: i32) -> i32 {
         let Owner::Link(ptr, id) = self.owner.get() else {
             return if action == 3 { MISSING } else { 0 };
         };
         // Only a successful detach or final backend destruction drains the link.
         let rc = unsafe {
             let l = ptr.as_ref();
-            let remove = action != 0 || !valid(&l.bindings);
-            return_if!((remove || retiring) && l.active.busy(), -EBUSY as i32);
-            return_if!(!remove, 0);
-            some_or_return!(l.backend.ops.detach, INVALID)(l.backend.object, id)
+            if action == 0 {
+                let slots = CTX.slots();
+                if l.bindings
+                    .iter()
+                    .all(|&(fd, t)| slots.get(fd as usize).is_some_and(|s| s.ticket.get() == t))
+                {
+                    return 0;
+                }
+            }
+            l.backend.detach(id, (*l.program).is_device())
         };
         if rc >= 0 {
             self.clear();
         }
-        return_if!(action == 6 && rc != -EBUSY as i32, 0);
         rc
     }
     fn clear(&self) {
@@ -594,12 +586,7 @@ impl Slot<'_> {
         // are unpublished and all readers have drained before reclamation.
         unsafe {
             match self.owner.replace(Owner::Empty(0)) {
-                Owner::Link(ptr, _) => {
-                    while ptr.as_ref().active.busy() {
-                        core::hint::spin_loop()
-                    }
-                    sys::shm::munmap(ptr.as_ptr().cast(), size_of::<Link>());
-                }
+                Owner::Link(ptr, _) => super::discard(ptr.as_ptr()),
                 Owner::Event(b, data) => b.ops.free.map_or((), |free| free(data)),
                 Owner::Program(p) => destroy_program(p.cast()),
                 Owner::Empty(_) => {}
@@ -607,64 +594,97 @@ impl Slot<'_> {
         }
     }
 }
-fn quiescent(c: &Context, close: bool) -> bool {
-    return_if!(!close, !c.readers.busy());
-    let gate = ADMISSION.compare_exchange(0, CLOSED, Acquire, Relaxed);
-    return_if!(gate.is_err(), false);
-    let idle = !c.readers.busy();
-    if idle {
-        let ptr = core::ptr::from_ref(c).cast_mut();
-        let _ = GLOBAL.compare_exchange(ptr, null_mut(), AcqRel, Acquire);
-    }
-    // A rejected reader may still be subtracting its count.
-    ADMISSION.fetch_and(!CLOSED, Release);
-    idle
-}
-fn reset(c: &Context, action: i32) -> i32 {
+fn reset(action: i32, resize: bool) -> i32 {
     let (refresh, close) = (action == 0, action == 6);
-    let slots = c.slots();
-    let (mut retiring, mut changed) = (false, false);
-    if refresh {
+    let slots = CTX.slots();
+    let retire = || {
         for (i, s) in slots.iter().enumerate() {
             let t = s.ticket.get();
-            if t == 0 || t != fd_ticket(i as i32) {
-                changed |= t != 0 || !matches!(s.owner.get(), Owner::Empty(_));
+            if t != 0 && (!refresh || t != fd_ticket(i as i32)) {
                 s.ticket.set(0);
-                retiring |= s.unpublish();
+                s.published.store(null_mut(), SeqCst);
             }
         }
-        return_if!(!changed, 0);
+    };
+    if refresh {
+        // Snapshot once. A close during detach belongs to the next refresh.
+        retire();
     }
     for s in slots {
-        let rc = s.detach(action, retiring);
+        let rc = s.detach(action);
         return_if!(rc < 0, rc);
     }
     return_if!(action == 4, 0);
-    // A reader pins before withdrawal or sees the empty publication.
-    if refresh {
-        return_if!(retiring && c.readers.busy(), -EBUSY as i32);
-    } else {
-        for slot in slots {
-            slot.unpublish();
-        }
-        return_if!(!quiescent(c, close), -EBUSY as i32);
-        c.shutdown(close);
+    if !refresh {
+        // Surviving links need their tickets and tail-call targets until detach succeeds.
+        retire();
     }
-    let retired = slots.iter().filter(|s| !refresh || s.ticket.get() == 0);
+    let retired = slots
+        .iter()
+        .filter(|s| s.ticket.get() == 0 && !matches!(s.owner.get(), Owner::Empty(0)));
+    return_if!(refresh && retired.clone().next().is_none(), 0);
+    // Withdraw first. A racing reader pins the old publication or sees null.
+    let backends = CTX.backends();
+    if close {
+        CTX.len.store(0, SeqCst);
+    }
+    let unmap = (close || resize) && !slots.is_empty();
+    if unmap {
+        CTX.count.store(0, SeqCst);
+    }
+    if READERS.busy() {
+        CTX.len.store(backends.len(), Release);
+        CTX.count.store(slots.len(), Release);
+        return -EBUSY as i32;
+    }
+    // Detach drains patched kernels before releasing their mailbox.
+    if close {
+        CTX.users.store(0, Release);
+    }
+    if !refresh {
+        unsafe {
+            for b in backends {
+                if let Some(points) = &b.points {
+                    points.reclaim(|_| 0);
+                }
+                if let Some(f) = b.ops.destroy.filter(|_| close) {
+                    f(b.object);
+                }
+            }
+            let state = CTX.device.replace(null_mut());
+            if let Some(d) = storage::device().filter(|_| !state.is_null()) {
+                (d.release)(state);
+            }
+        }
+    }
     retired.for_each(Slot::clear);
+    if unmap {
+        unsafe { sys::shm::munmap(CTX.slots.load(Relaxed).cast(), size_of_val(slots)) };
+    }
     0
 }
-fn pass(c: &Context, action: i32, fd: i32) -> i32 {
-    let late = action == 1;
-    return_if!(!c.busy.acquire(true), if late { 0 } else { -EBUSY as i32 });
-    let mut frame = None;
-    let _guard = Execution::push(&c.busy, &mut frame);
-    if action == 3 {
-        let s = some_or_return!(c.slots().get(fd as usize), MISSING);
+pub fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
+    return_if!(ctx.is_null() || action >= 6, INVALID);
+    update(ctx, action, fd)
+}
+fn update(ctx: Ptr, action: i32, fd: i32) -> i32 {
+    let busy = if action == 1 { 0 } else { -EBUSY as i32 };
+    with_attach_writer(|| {
+        return_if!(ctx != context(), INVALID);
+        if action == 6 && CTX.users.load(Relaxed) > 1 {
+            CTX.users.fetch_sub(1, Release);
+            return 0;
+        }
+        return_if!(action >= 4, reset(action, false));
+        return_if!(action != 3, initialize(action));
+        let s = some_or_return!(CTX.slots().get(fd as usize), MISSING);
         return_if!(s.ticket.get() != fd_ticket(fd), MISSING);
-        return s.detach(action, false);
-    }
-    return_if!(action >= 4, reset(c, action));
+        s.detach(action)
+    })
+    .unwrap_or(busy)
+}
+fn initialize(action: i32) -> i32 {
+    let late = action == 1;
     let kind = match action {
         0 => 0,
         1 => 2,
@@ -672,23 +692,28 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
     };
     let (n, epoch) = segment::with_mapped((0, 0), |h| (h.count, h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
-    let changed = epoch != c.epoch.get();
+    let changed = epoch != CTX.epoch.get();
     return_if!(late && changed, 0);
-    let rc = reset(c, if changed { 5 } else { 0 });
+    let grow = CTX.count.load(Relaxed) < n;
+    let rc = reset(if grow || changed { 5 } else { 0 }, grow);
     return_if!(rc < 0, rc);
-    c.epoch.set(epoch);
-    status!(c.grow(n));
+    if grow {
+        let ptr = status!(local_bytes(n * size_of::<Slot>()));
+        CTX.slots.store(ptr.as_ptr(), Release);
+        CTX.count.store(n, Release);
+    }
+    CTX.epoch.set(epoch);
     let apply = || {
         return_if!(late && read_agent_epoch() != Some(epoch), 0);
         for fd in live_fds() {
-            let _ = handler(fd, kind).and_then(|desc| c.prepare(fd, &desc, late));
+            let _ = handler(fd, kind).and_then(|desc| prepare(fd, &desc, late));
         }
         0
     };
     return_if!(late, with_shm_lock(apply).max(0));
     apply();
     return_if!(kind != 0, 0);
-    let slots = c.slots().iter().take(n);
+    let slots = CTX.slots().iter().take(n);
     let errors = slots.enumerate().filter_map(|(i, s)| match s.owner.get() {
         Owner::Empty(rc) if rc < 0 => Some((i, rc)),
         _ => None,
@@ -704,26 +729,19 @@ fn pass(c: &Context, action: i32, fd: i32) -> i32 {
         write!(text, "{sep}{i} ({rc})")
     });
     let n = logger::MAX - text.0.len();
-    unsafe { log_emit(3, bytes.get(..n).unwrap_or_default()) };
+    unsafe { log_emit(3, &bytes[..n]) };
     failures
 }
-pub unsafe fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {
-    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, INVALID);
-    pass(c, action, fd)
+pub fn refresh_samples() {
+    with_attach_writer(|| initialize(2));
 }
-pub(crate) unsafe fn close_context(ctx: Ptr) -> i32 {
-    let c = some_or_return!(unsafe { ctx.cast::<Context>().as_ref() }, 0);
-    let rc = pass(c, 6, -1);
-    return_if!(rc < 0, rc);
-    // The context is unpublished and all readers have drained.
-    unsafe {
-        let len = c.slot_len.load(Acquire);
-        if len != 0 {
-            sys::shm::munmap(c.slots.load(Acquire), len * size_of::<Slot>());
-        }
-        sys::shm::munmap(ctx.cast(), size_of::<Context>());
-    }
-    0
+pub fn release_samples() {
+    // The sampler only owns the table while no context handles exist.
+    with_attach_writer(|| context().is_null().then(|| reset(6, false)));
+}
+pub(crate) fn close_context(ctx: Ptr) -> i32 {
+    return_if!(ctx.is_null(), 0);
+    update(ctx, 6, -1)
 }
 #[test]
 fn uprobe_parser_receives_module_and_offset() {

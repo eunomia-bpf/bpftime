@@ -526,11 +526,8 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
         detach: Some(detach),
         parse: Some(if enabled { parse } else { unavailable }),
         free: Some(free_event),
-        mapped: None,
         destroy: Some(destroy),
-        signal: false,
-        helpers: None,
-        stack: None,
+        ..Ops::default()
     };
     let obj = Arc::as_ptr(&runtime).cast_mut().cast();
     let rc = unsafe { ops.register(ctx, crate::HOOKS.types, obj) };
@@ -542,7 +539,11 @@ pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
 }
 
 struct AttachContext(Addr);
-release_handle!(AttachContext, bpftime_ctx_destroy);
+impl Drop for AttachContext {
+    fn drop(&mut self) {
+        bpftime_ctx_destroy(self.0);
+    }
+}
 impl AttachContext {
     fn new() -> Option<Self> {
         let ctx = bpftime_attach_ctx_create();

@@ -96,10 +96,7 @@ fn failed_arm_and_rollback() {
     ] {
         let addr = target(false);
         deny(fault);
-        assert_eq!(
-            probes::try_attach(addr, ENTRY, addr, ENTRY, count),
-            -os::EIO
-        );
+        assert_eq!(probes::try_attach(addr, ENTRY, count), -os::EIO);
         check(addr, 0);
         match fault {
             Fault::Rollback => {}
@@ -107,10 +104,10 @@ fn failed_arm_and_rollback() {
             _ => restored(addr, RX),
         }
         deny(Fault::None);
-        arm(addr, ENTRY, count);
+        let id = arm(addr, ENTRY, count);
         assert_eq!(mapping(addr).unwrap().0, RX);
         check(addr, 1);
-        detach(addr, ENTRY);
+        detach(id);
         restored(addr, RX);
         probes::HITS.store(0, Relaxed);
     }
@@ -121,12 +118,22 @@ fn failed_disarm() {
     let _guard = REGISTRY.lock().unwrap();
     probes::HITS.store(0, Relaxed);
     let addr = target(false);
-    arm(addr, ENTRY, count);
+    let id = arm(addr, ENTRY, count);
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
-        assert_eq!(try_detach(addr, addr, ENTRY), (-os::EIO, expected));
+        assert_eq!(probes::remove(id), -os::EIO);
+        assert_eq!(!code_for(addr).unwrap().armed.get(), expected);
         check(addr, 1);
     }
+    deny(Fault::None);
+    // The failed removal still owns its ID for retry, but the site is disarmed.
+    for kind in [ENTRY, RETURN] {
+        assert_eq!(probes::try_attach(addr, kind, count), -os::EIO);
+    }
+    detach(id);
+    let ret = arm(addr, RETURN, count);
+    check(addr, 2);
+    detach(ret);
     restored(addr, RX);
 }
 
@@ -136,9 +143,11 @@ fn cross_page_permissions() {
     let _guard = REGISTRY.lock().unwrap();
     probes::HITS.store(0, Relaxed);
     let addr = target(true);
-    arm(addr, ENTRY, count);
+    #[cfg(target_arch = "x86_64")]
+    WATCH.set((addr + 2, WATCH.get().1, Fault::Write));
+    let id = arm(addr, ENTRY, count);
     check(addr, 1);
-    detach(addr, ENTRY);
+    detach(id);
     restored(addr, RX);
     assert_eq!(mapping(addr + 2).unwrap().0, RWX);
 }

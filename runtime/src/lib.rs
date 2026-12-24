@@ -166,17 +166,16 @@ static START: unsafe extern "C" fn() = startup;
 #[allow(unsafe_code)]
 unsafe extern "C" fn startup() {
     extern "C" {
-        fn pthread_atfork(a: extern "C" fn(), b: usize, c: unsafe extern "C" fn()) -> i32;
+        fn pthread_atfork(a: extern "C" fn(), b: extern "C" fn(), c: unsafe extern "C" fn())
+            -> i32;
     }
-    #[cfg(target_os = "linux")]
     unsafe {
-        sys::os::init_vdso()
-    };
-    unsafe { defaults() };
-    PROCESS.fork_ready.store(
-        (unsafe { pthread_atfork(before_fork, 0, after_fork) }) == 0,
-        Release,
-    );
+        #[cfg(target_os = "linux")]
+        sys::os::init_vdso();
+        defaults();
+        let rc = pthread_atfork(before_fork, parent_fork, after_fork);
+        PROCESS.fork_ready.store(rc == 0, Release);
+    }
 }
 
 #[cfg(test)]

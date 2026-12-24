@@ -5,7 +5,7 @@ use crate::ring_stack;
 use crate::{
     async_flags, attached_program, bpftime_async_ring, callback, clock, comm, create_program,
     destroy_program, fd_ticket, is_program, kernel_run, local_identity, lookup, map_type,
-    ring_slot, rs_exec, trigger, Execution, LeaseFrame, ProgState, Ptr, PROG_ARRAY,
+    ring_slot, rs_exec, trigger, ProgState, Ptr, PROG_ARRAY,
 };
 use crate::{
     map::Key,
@@ -27,32 +27,26 @@ pub unsafe fn drop_targets(mut p: *const ProgState) {
     }
 }
 // Only a test-run scope retains newly loaded targets, never a host callback.
-unsafe fn target(
-    fd: i32,
-    cache: *mut Key,
-    frame: &mut Option<LeaseFrame>,
-) -> (*const ProgState, bool, Option<Execution<'_>>) {
-    let (mut p, lease) = if cache.is_null() {
-        attached_program(fd, frame)
-    } else {
-        (unsafe { (*cache).cast() }, None)
-    };
-    while let Some(prog) = unsafe { p.as_ref() } {
-        return_if!(
-            prog.fd == fd && prog.ticket == fd_ticket(fd),
-            (p, false, lease)
-        );
-        p = prog.next.cast();
-    }
-    return_if!(active(), (p, false, None));
-    let new = create_program(fd);
-    if !new.is_null() && !cache.is_null() {
-        unsafe {
-            (*new).next = *cache;
-            *cache = new.cast();
+unsafe fn target(fd: i32, cache: *mut Key, mut run: impl FnMut(&ProgState) -> i64) -> i64 {
+    if let Some(head) = unsafe { cache.as_ref() } {
+        let mut p = head.cast::<ProgState>();
+        while let Some(prog) = unsafe { p.as_ref() } {
+            return_if!(prog.fd == fd && prog.ticket == fd_ticket(fd), run(prog));
+            p = prog.next.cast();
         }
+    } else if let Some(rc) = attached_program(fd, &mut run) {
+        return rc;
     }
-    (new, cache.is_null(), None)
+    return_if!(active(), -1);
+    let p = create_program(fd);
+    let prog = some_or_return!(unsafe { p.as_mut() }, -1);
+    if let Some(head) = unsafe { cache.as_mut() } {
+        prog.next = core::mem::replace(head, p.cast());
+        return run(prog);
+    }
+    let rc = run(prog);
+    unsafe { drop_targets(p) };
+    rc
 }
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     return_if!(map_type(map) != PROG_ARRAY, -1);
@@ -78,21 +72,19 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     };
     let mut ret = 0;
     let rc = if user {
-        let mut frame = None;
-        let (p, owned, _lease) = unsafe { target(fd, (*t).cache, &mut frame) };
-        let prog = some_or_return!(unsafe { p.as_ref() }, -1);
         // Nested calls share the thread state. Keep only the program borrowed.
-        unsafe { (*t).depth = depth + 1 };
-        let rc = if unsafe { offload(prog, next, len, Some(index), async_flags(prog)) } {
-            0
-        } else {
-            unsafe { rs_exec(prog, next, len, &mut ret, false, link) }
-        };
-        unsafe { (*t).depth = depth };
-        if owned {
-            unsafe { drop_targets(p) }
+        unsafe {
+            target(fd, (*t).cache, |prog| {
+                (*t).depth = depth + 1;
+                let rc = if offload(prog, next, len, Some(index), async_flags(prog)) {
+                    0
+                } else {
+                    rs_exec(prog, next, len, &mut ret, false, link)
+                };
+                (*t).depth = depth;
+                rc as i64
+            })
         }
-        rc as i64
     } else {
         let rc = unsafe { kernel_run(fd, next, len, &mut ret) };
         #[cfg(target_os = "linux")]

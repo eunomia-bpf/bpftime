@@ -5,7 +5,7 @@ type Name = *const core::ffi::c_char;
 pub type Run = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 pub type Register = unsafe extern "C" fn(Ptr, u32, Name, Ptr) -> i32;
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Ops {
     pub attach: Option<unsafe extern "C" fn(Ptr, Run, Ptr, Ptr, i32) -> i32>,
     pub detach: Option<unsafe extern "C" fn(Ptr, i32) -> i32>,

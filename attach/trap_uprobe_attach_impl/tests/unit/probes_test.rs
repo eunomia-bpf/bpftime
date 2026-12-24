@@ -10,23 +10,40 @@ use std::time::{Duration, Instant};
 
 pub(super) type Callback = fn(&Regs) -> i32;
 
-pub(super) fn try_attach(owner: usize, id: i32, addr: usize, kind: i32, cb: Callback) -> i32 {
+pub(super) fn try_attach(addr: usize, kind: i32, cb: Callback) -> i32 {
     unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
         return_if!(data.is_null() || regs.is_null(), -os::EINVAL);
         set_result(123);
         let callback: Callback = unsafe { core::mem::transmute(data) };
         callback(unsafe { &*regs.cast() })
     }
-    let call: Call = (run, cb as Ptr, size_of::<Regs>());
-    unsafe { attach(owner, id, addr, kind, call) }
+    with_attach_writer(|| unsafe {
+        bpftime_trap_arm(null_mut(), run, cb as Ptr, addr as Ptr, kind)
+    })
+    .unwrap_or(-os::EBUSY)
+}
+pub(super) fn remove(id: i32) -> i32 {
+    with_attach_writer(|| bpftime_trap_remove(null_mut(), id)).unwrap_or(-os::EBUSY)
 }
 
-pub(super) fn arm(addr: usize, kind: i32, cb: Callback) {
-    assert_eq!(try_attach(addr, kind, addr, kind, cb), kind);
+fn retry(mut op: impl FnMut() -> i32) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rc = op();
+        if rc != -os::EBUSY {
+            return rc;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
 }
-
-pub(super) fn detach(addr: usize, id: i32) {
-    assert_eq!(try_detach(addr, addr, id), (0, true));
+pub(super) fn arm(addr: usize, kind: i32, cb: Callback) -> i32 {
+    let id = retry(|| try_attach(addr, kind, cb));
+    assert!(id > 0, "arm returned {id}");
+    id
+}
+pub(super) fn detach(id: i32) {
+    assert_eq!(retry(|| remove(id)), 0);
 }
 
 pub(super) static HITS: AtomicU64 = AtomicU64::new(0);
@@ -74,14 +91,15 @@ fn under_load(call: impl Fn(u64, u64) + Sync, exercise: impl FnOnce()) {
 
 fn cycles(addr: usize, cb: Callback, both: bool) {
     for _ in 0..200 {
-        arm(addr, ENTRY, cb);
-        if both {
-            arm(addr, RETURN, count);
-        }
+        let entry = arm(addr, ENTRY, cb);
+        let leave = both.then(|| arm(addr, RETURN, count));
         for _ in 0..200 {
             thread::yield_now();
         }
-        detach(addr, 0);
+        detach(entry);
+        if let Some(id) = leave {
+            detach(id);
+        }
     }
 }
 
@@ -97,7 +115,7 @@ fn get_func_ip_reports_probe_address() {
     static IP: AtomicU64 = AtomicU64::new(0);
     let addr = add_one as *const () as usize;
     for kind in [ENTRY, RETURN, OVERRIDE, REPLACE] {
-        arm(addr, kind, |_| {
+        let id = arm(addr, kind, |_| {
             let helpers = bpftime_runtime::helper_entries(1);
             let entry = helpers.iter().find(|h| h.id == 173).unwrap();
             let get_func_ip: Helper = unsafe { core::mem::transmute(entry.func) };
@@ -105,7 +123,7 @@ fn get_func_ip_reports_probe_address() {
             0
         });
         add_one(41);
-        detach(addr, kind);
+        detach(id);
         assert_eq!(IP.swap(0, Relaxed), addr as u64, "kind {kind}");
     }
 }
@@ -135,14 +153,14 @@ fn hot_detach() {
         || {
             for _ in 0..50 {
                 HITS.store(0, Relaxed);
-                arm(addr, ENTRY, count);
-                arm(addr, RETURN, count);
+                let entry_id = arm(addr, ENTRY, count);
+                let return_id = arm(addr, RETURN, count);
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while HITS.load(Relaxed) == 0 && Instant::now() < deadline {
                     thread::yield_now();
                 }
-                detach(addr, ENTRY);
-                detach(addr, RETURN);
+                detach(entry_id);
+                detach(return_id);
                 assert!(HITS.load(Relaxed) > 0);
             }
         },
@@ -157,11 +175,11 @@ fn contention() {
     static EXITS: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
     let addr = mix as *const () as usize;
-    arm(addr, ENTRY, |r| {
+    let entry_id = arm(addr, ENTRY, |r| {
         SUM_ARGS.fetch_add(arch::arg(r, 0).unwrap(), Relaxed);
         count(r)
     });
-    arm(addr, RETURN, |r| {
+    let return_id = arm(addr, RETURN, |r| {
         SUM_RET.fetch_add(arch::retval(r), Relaxed);
         EXITS.fetch_add(1, Relaxed);
         0
@@ -177,7 +195,8 @@ fn contention() {
             rets.fetch_add(r, Relaxed);
         }
     });
-    detach(addr, 0);
+    detach(entry_id);
+    detach(return_id);
     assert_eq!(HITS.load(Relaxed), 160_000);
     assert_eq!(EXITS.load(Relaxed), 160_000);
     assert_eq!(SUM_ARGS.load(Relaxed), args.load(Relaxed));
@@ -201,8 +220,8 @@ fn allocator_stress_and_slot_reuse() {
     let addr = allocate as *const () as usize;
     static EXITS: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
-    arm(addr, ENTRY, count);
-    arm(addr, RETURN, |_| {
+    let entry_id = arm(addr, ENTRY, count);
+    let return_id = arm(addr, RETURN, |_| {
         EXITS.fetch_add(1, Relaxed);
         0
     });
@@ -220,7 +239,8 @@ fn allocator_stress_and_slot_reuse() {
             }
         });
     }
-    detach(addr, 0);
+    detach(entry_id);
+    detach(return_id);
     assert_eq!(HITS.load(Relaxed), 2560);
     assert_eq!(EXITS.load(Relaxed), 2560);
     assert_eq!(EXHAUSTED.load(Relaxed), before);
@@ -237,14 +257,14 @@ fn recursive_malloc() {
     }
     static EXITS: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
-    arm(addr, ENTRY, |r| {
+    let entry_id = arm(addr, ENTRY, |r| {
         if arch::arg(r, 0) == Some(12345) {
             count(r);
         }
         unsafe { free(core::hint::black_box(malloc(64))) };
         0
     });
-    arm(addr, RETURN, |r| {
+    let return_id = arm(addr, RETURN, |r| {
         if arch::retval(r) != 0 {
             EXITS.fetch_add(1, Relaxed);
         }
@@ -260,8 +280,8 @@ fn recursive_malloc() {
             once()
         }
     });
-    detach(addr, ENTRY);
-    detach(addr, RETURN);
+    detach(entry_id);
+    detach(return_id);
     assert!(HITS.load(Relaxed) >= 4000);
     assert!(EXITS.load(Relaxed) >= 4000);
     once();
@@ -273,14 +293,14 @@ fn reentry() {
     static RESULT: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
     let addr = add_one as *const () as usize;
-    arm(addr, ENTRY, |r| {
+    let entry_id = arm(addr, ENTRY, |r| {
         RESULT.store(add_one(arch::arg(r, 0).unwrap() * 10), Relaxed);
         count(r)
     });
     assert_eq!(add_one(1), 2);
     assert_eq!(HITS.load(Relaxed), 1);
     assert_eq!(RESULT.load(Relaxed), 11);
-    detach(addr, ENTRY);
+    detach(entry_id);
 }
 
 #[test]
@@ -298,7 +318,7 @@ fn chain_sigtrap() {
         assert_eq!(os::sigaction(os::SIGTRAP, &action, &mut saved), 0);
         HITS.store(0, Relaxed);
         let addr = add_one as *const () as usize;
-        arm(addr, ENTRY, count);
+        let entry_id = arm(addr, ENTRY, count);
         assert_eq!(add_one(1), 2);
         assert_eq!(HITS.load(Relaxed), 1);
         assert_eq!(HOST.load(Relaxed), 0);
@@ -306,7 +326,7 @@ fn chain_sigtrap() {
         assert_eq!(HOST.load(Relaxed), 1);
         assert_eq!(add_one(2), 3);
         assert_eq!(HITS.load(Relaxed), 2);
-        detach(addr, 0);
+        detach(entry_id);
         assert_eq!(add_one(3), 4);
         assert_eq!(HITS.load(Relaxed), 2);
         os::raise(os::SIGTRAP);

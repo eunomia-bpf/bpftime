@@ -13,9 +13,11 @@ a subset of entry instructions and leave the platform defaults unchanged.
    instruction sits at a 2-byte boundary, a three-phase protocol via
    `c.ebreak` (0x9002) ensures every intermediate state is a valid trap.
 2. The breakpoint raises `SIGTRAP`. The handler looks the faulting pc up in
-   a lock-free list of retained probe sites, builds a kernel style `pt_regs`
+   retained breakpoint records, builds a kernel style `pt_regs`
    from the `ucontext_t`, and runs the attached callbacks or eBPF programs
-   on the interrupted thread.
+   on the interrupted thread. Trap, inline and Frida use the same runtime
+   point registry and dispatch lease. The process fork handler resets the
+   return stacks of vanished threads and preserves the caller’s frames.
 3. The original instruction is then either
    - executed out of line: it was copied into an executable slot followed
      by another breakpoint. The handler redirects the pc to the slot, the
@@ -47,7 +49,7 @@ a subset of entry instructions and leave the platform defaults unchanged.
   on first access. Late loading requires
   the loader to have enough static TLS space for these small fields; otherwise
   `dlopen` fails before any breakpoint is installed.
-- Runtime-managed BPF links call `prepare_for_signal_execution()` before
+- Runtime-managed BPF links call `rs_load(program, true, ...)` before
   installing a trap. Every helper number and concrete implementation must match the runtime
   list of audited helpers; unaudited helpers return `-ENOTSUP` at admission.
   Currently accepted built-ins are function IP, attach cookie, return override
@@ -82,9 +84,9 @@ a subset of entry instructions and leave the platform defaults unchanged.
   function (C++ exceptions, `backtrace()` from inside it) sees the
   trampoline instead of the caller. This is the same limitation the frida
   backend and kernel uretprobes have.
-- Probe sites, out-of-line slots and detached entries are kept alive for
-  the lifetime of the process so that a signal handler racing with a
-  detach can never touch freed memory.
+- Breakpoint records, out-of-line slots and published dispatch heads survive
+  detach so delayed traps can resume. Removal returns `-EBUSY` while a
+  callback holds a lease. Successful removal frees the callback record.
 - Slot or return-stack exhaustion skips only the affected probe operation and
   resumes the original instruction. A thread exiting with pending return
   probes can retain a pool slot; no per-thread VMA is created in the handler.

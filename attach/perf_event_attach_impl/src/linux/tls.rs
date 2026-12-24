@@ -59,7 +59,7 @@ impl Tls {
         }
     }
     fn scan(&mut self, pid: i32, off: usize) {
-        let Some(file) = File::open(pid, 0, c"maps") else {
+        let Some(file) = proc_file(pid, 0, c"maps") else {
             return;
         };
         let fill = |buf: &mut [u8]| file.read(buf);

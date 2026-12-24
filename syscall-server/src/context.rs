@@ -132,7 +132,8 @@ unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
 }
 
 extern "C" fn disable() {
-    STATE.store(-1, Release)
+    STATE.store(-1, Release);
+    perf::finish();
 }
 fn init() -> bool {
     init_once(&STATE, starting, || {
