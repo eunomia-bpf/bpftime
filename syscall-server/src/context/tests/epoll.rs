@@ -113,12 +113,19 @@ fn invalid_timeout_and_reuse_during_wait() {
     session(|| unsafe {
         let ep = create();
         let mut event = Event::default();
-        // A ready host event keeps this regression bounded if validation is lost.
-        let fd = check(eventfd(1, CLOEXEC));
-        event.events = 1;
-        assert_eq!(ctl(ep, fd, &mut event), 0);
-        fail(wait(ep, &mut event, -2), EINVAL);
         let owner = local_epoll::owner(ep).unwrap();
+        // A negative hook timeout must survive an empty first poll.
+        let polled = core::cell::Cell::new(false);
+        let ready = || i32::from(polled.replace(true));
+        assert_eq!(wait_local(owner, &mut event, 1, -2, ready), 1);
+
+        // Keep the standalone wait bounded even if it loses validation.
+        let fd = ring();
+        add(ep, fd, 7);
+        submit(fd);
+        fail(bpftime_epoll_wait(ep, &mut event, 1, -2), EINVAL);
+        assert_eq!(wait(ep, &mut event, -2), 1);
+
         let host = || {
             release(ep);
             assert_eq!(create(), ep);
