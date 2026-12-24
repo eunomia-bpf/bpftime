@@ -43,21 +43,4 @@ unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
     arm(true)
 }
 
-#[no_mangle]
-unsafe extern "C" fn __libc_start_main(
-    main: Ptr,
-    argc: i32,
-    argv: Ptr,
-    init: Ptr,
-    fini: Ptr,
-    rtld_fini: Ptr,
-    end: Ptr,
-) -> i32 {
-    let start = unsafe {
-        let next = context::dlsym(context::NEXT, c"__libc_start_main".as_ptr());
-        symbol!(next, (Ptr, i32, Ptr, Ptr, Ptr, Ptr, Ptr) -> i32)
-    };
-    let start = some_or_return!(start, -1);
-    arm(false);
-    unsafe { start(main, argc, argv, init, fini, rtld_fini, end) }
-}
+bpftime_attach_common::preload_main!(context::dlsym, before = arm(false));
