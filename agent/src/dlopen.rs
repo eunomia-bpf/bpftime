@@ -148,7 +148,7 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     let scan = outer && !name.is_null() && flags & NOLOAD == 0 && active();
     let h = unsafe { open_by_name(open, name, flags, caller) }
         .unwrap_or_else(|| unsafe { open(name, flags) });
-    if scan && !h.is_null() && !PENDING.load(Acquire) {
+    if scan && !h.is_null() {
         run(UPDATING, || {
             return_if!(!active(), 0);
             bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))

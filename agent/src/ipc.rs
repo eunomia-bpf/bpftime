@@ -11,9 +11,7 @@ const REFRESH_PREFIX: &[u8] = b"refresh ";
 const AVAILABLE: i32 = -1;
 const STOPPED: i32 = -2;
 
-static COOKIE: AtomicU64 = AtomicU64::new(0);
 static LISTENER: AtomicI32 = AtomicI32::new(AVAILABLE);
-pub(super) static PENDING: AtomicBool = AtomicBool::new(false);
 
 type Worker = extern "C" fn(Ptr) -> Ptr;
 
@@ -22,10 +20,12 @@ unsafe extern "C" {
     fn pthread_detach(t: usize) -> i32;
     fn pthread_atfork(before: Ptr, parent: Ptr, child: extern "C" fn()) -> i32;
     safe fn geteuid() -> u32;
+    safe fn usleep(us: u32) -> i32;
 }
 
 fn socket(server: bool) -> Option<OwnedFd> {
-    let flags = 1 | O_CLOEXEC | 0x800; // SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
+    // Block in accept4 while idle. Only the forwarding client uses SOCK_NONBLOCK.
+    let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
     let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
     // sockaddr_un, abstract address with no trailing NUL.
     let mut addr = [0u8; 32];
@@ -63,7 +63,6 @@ pub(super) fn forward_refresh(data: &[u8]) -> bool {
 fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
     let args = req.strip_prefix(REFRESH_PREFIX).filter(|s| !s.contains(&0));
     return_if!(args.is_none() && req != b"detach", b"unknown\n");
-    PENDING.store(true, SeqCst);
     // Only refresh has a deadline. Detach waits for ownership.
     let mut rc = update_session(args);
     let mut retries = 0..100;
@@ -71,7 +70,6 @@ fn reply<'a>(req: &[u8], buf: &'a mut [u8; 64]) -> &'a [u8] {
         usleep(10000);
         rc = update_session(args);
     }
-    PENDING.store(false, SeqCst);
     return_if!(rc == 0, b"ok\n");
     let prefix = args.map_or("err detach ", |_| "err refresh ");
     message(buf, prefix, if rc == BUSY { -EBUSY } else { rc }, "\n")
@@ -113,17 +111,8 @@ fn serve(client: OwnedFd) {
     }
 }
 
-// SO_COOKIE distinguishes the listener from a host fd reusing its number.
-fn cookie(fd: i32) -> Option<u64> {
-    let mut id = 0u64;
-    let mut n = size_of::<u64>() as u32;
-    let rc = unsafe { linux!(55, 209, fd, 1, 57, &raw mut id, &raw mut n, 0) };
-    (rc == 0 && id != 0).then_some(id)
-}
-
 extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(Acquire) {
-        return_if!(cookie(sock) != Some(COOKIE.load(Acquire)), null_mut());
         let fd = unsafe { linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0) };
         if let Some(client) = unsafe { OwnedFd::from_raw(fd as i32) } {
             serve(client);
@@ -136,9 +125,13 @@ extern "C" fn worker(_: Ptr) -> Ptr {
 
 pub(super) extern "C" fn stop_agent_ipc() {
     // Only the thread taking back the listener can close it.
-    // Nonblocking accept lets the worker observe STOPPED on its next poll.
     // A fork child closes only its own copy of the listener.
     let fd = LISTENER.swap(STOPPED, AcqRel);
+    return_if!(fd < 0);
+    if !child(getpid()) {
+        // Wake a blocked accept. Closing alone leaves the syscall's reference live.
+        unsafe { linux!(48, 210, fd, 2, 0, 0, 0, 0) };
+    }
     drop(unsafe { OwnedFd::from_raw(fd) });
 }
 
@@ -151,10 +144,10 @@ pub(super) fn start_agent_ipc() -> bool {
     // Only the winner of bind can start a worker.
     let fd = some_or_return!(socket(true), false);
     let raw = fd.as_raw();
-    let id = some_or_return!(cookie(raw), false);
-    let register = || unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) };
-    return_if!(COOKIE.load(Acquire) == 0 && register() != 0, false);
-    COOKIE.store(id, Release);
+    return_if!(
+        unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) } != 0,
+        false
+    );
 
     // Shutdown may have won during bind. Only publish to an available slot.
     let transfer = |from, to| LISTENER.compare_exchange(from, to, AcqRel, Acquire);
@@ -173,7 +166,6 @@ pub(super) fn start_agent_ipc() -> bool {
 fn bind_failure_allows_retry() {
     let occupied = socket(true).unwrap();
     assert!(!start_agent_ipc());
-    assert_eq!(COOKIE.load(Acquire), 0);
     assert_eq!(LISTENER.load(Acquire), AVAILABLE);
     drop(occupied);
     assert!(start_agent_ipc());
