@@ -114,6 +114,10 @@ extern "C" fn bpftime_map_supported(ty: u32) -> bool {
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verifier_error(out: &mut String, data: *const u8, len: usize) -> bool {
+    if data.is_null() || len == 0 {
+        out.clear();
+        return false;
+    }
     *out = String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, len) }).into_owned();
     false
 }
