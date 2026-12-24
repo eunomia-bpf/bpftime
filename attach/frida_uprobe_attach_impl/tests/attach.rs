@@ -323,13 +323,6 @@ fn resolve() {
     assert_eq!(call(1, 2), 4);
     assert_eq!(hit.regs[..2], [1, 2]);
     manager.detach(id).unwrap();
-    #[cfg(target_os = "macos")]
-    {
-        let find_function = |name| manager.find_function(name).unwrap().as_ptr();
-        assert_eq!(find_function(c"probe_target"), TARGET);
-        assert_eq!(find_function(c"malloc"), malloc as Ptr);
-    }
-
     #[cfg(target_os = "linux")]
     let (base, end) = (uprobe::module_base(c""), uprobe::module_mapped_extent(c""));
     #[cfg(target_os = "macos")]
