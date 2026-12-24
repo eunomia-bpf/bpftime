@@ -47,14 +47,8 @@ impl Vm {
         let obj = Object::parse(unsafe { copy.0.as_ref() })?;
 
         let mut next = obj.text.len().checked_next_multiple_of(8)?;
-        let mut size = next;
-        // x86-64 uses only absolute operands, so relocation needs just one pass.
-        if !cfg!(target_arch = "x86_64") {
-            obj.relocate(|_, _, branch| {
-                size = size.checked_add(if branch { VENEER } else { 0 })?;
-                Some(())
-            })?;
-        }
+        // Validate and apply each relocation just once, including on branch targets.
+        let size = next.checked_add(obj.veneers().checked_mul(VENEER)?)?;
         let mut image = writable(size)?;
         // Only this private mapping is writable, and only until publication.
         let bytes = unsafe { image.0.as_mut() };
