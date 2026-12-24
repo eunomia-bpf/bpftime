@@ -59,6 +59,7 @@ impl crate::shm::ring::Ring {
     /// Copy one part of a reserved split record from non-overlapping storage.
     #[inline]
     pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
+        return_if!(len == 0);
         let (off, first) = self.span(pos);
         unsafe {
             ptr::copy_nonoverlapping(src, base.add(off), len.min(first));
@@ -69,8 +70,7 @@ impl crate::shm::ring::Ring {
     }
 }
 pub fn align_up(n: usize, align: usize) -> Option<usize> {
-    let mask = align.checked_sub(1)?;
-    Some(n.checked_add(mask)? & !mask)
+    n.checked_next_multiple_of(align)
 }
 #[inline(always)]
 pub(crate) unsafe fn atom64<'a>(p: *const u64) -> &'a AtomicU64 {

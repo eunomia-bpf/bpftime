@@ -4,7 +4,6 @@
 record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } }
 // Caller-owned copy. Negative levels denote raw trace text.
 record! { LogRecord { level: i32, len: u32, data: [u8; 1008] }, Clone, Copy }
-use crate::shm::ring::{Ring, Wrap};
 impl LogRecord {
     pub const EMPTY: Self = Self {
         level: 0,
@@ -12,6 +11,8 @@ impl LogRecord {
         data: [0; MAX],
     };
 }
+use crate::shm::ring::{Ring, Wrap};
+use core::mem::size_of_val;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 const STRIDE: usize = 1024;
 pub const MAX: usize = STRIDE - 16;
@@ -53,28 +54,23 @@ pub(crate) fn level(spec: &[u8], console: bool) -> i32 {
 
 impl LogRing {
     pub fn slots(&self) -> usize {
-        core::mem::size_of_val(&self.data) / STRIDE
+        self.data.len() / (STRIDE / 8)
     }
-    fn ring(&self) -> Option<Ring> {
-        Ring::new(core::mem::size_of_val(&self.data))
-    }
-    fn slot(&self, offset: usize) -> Option<(&AtomicU64, &AtomicU64, &[AtomicU64])> {
-        match self.data.get(offset / 8..offset / 8 + STRIDE / 8)? {
-            [tag, level, words @ ..] => Some((tag, level, words)),
-            _ => None,
-        }
+    fn slot(&self, pos: u64) -> &[AtomicU64; STRIDE / 8] {
+        let slots = self.data.as_chunks::<{ STRIDE / 8 }>().0;
+        &slots[(pos as usize / STRIDE) % slots.len()]
     }
     pub fn push(&self, level: i32, bytes: &[u8]) -> Option<()> {
-        let ring = self.ring()?;
         let pos = self.head.load(Acquire);
         return_if!(!pos.is_multiple_of(STRIDE as u64), None);
+        let ring = Ring::new(size_of_val(&self.data))?;
         let slot = ring
             .reserve(pos, self.tail.load(Acquire), STRIDE, Wrap::Pad)
             .ok()?;
-        let (tag, kind, words) = self.slot(slot.offset)?;
         self.head
             .compare_exchange(pos, slot.end, AcqRel, Relaxed)
             .ok()?;
+        let [tag, kind, words @ ..] = self.slot(pos);
         // A producer that died here costs at most one slot. Never overwrite
         // a suspended writer or let a late writer claim a newer generation.
         let old = tag.load(Acquire);
@@ -90,22 +86,14 @@ impl LogRing {
         Some(())
     }
     pub fn drain(&self, records: &mut [LogRecord]) -> usize {
-        let Some(ring) = self.ring() else { return 0 };
         let mut count = 0;
         let mut pos = self.tail.load(Acquire);
         let end = self.head.load(Acquire);
         // Snapshot a bounded batch. Competing readers copy atomic words
         // before advancing the tail. Only the winner returns the copy.
         for _ in 0..self.slots() {
-            let Some(record) = records.get_mut(count) else {
-                break;
-            };
-            if pos >= end {
-                break;
-            }
-            let Some((tag, kind, words)) = self.slot(ring.offset(pos)) else {
-                break;
-            };
+            return_if!(pos >= end || count == records.len(), count);
+            let [tag, kind, words @ ..] = self.slot(pos);
             let len = tag.load(Acquire).wrapping_sub(pos).wrapping_sub(1);
             let level = kind.load(Relaxed) as i32;
             let mut data = [0; MAX];
@@ -116,14 +104,10 @@ impl LogRing {
                 break;
             }
             let next = pos.wrapping_add(STRIDE as u64);
-            if self
-                .tail
-                .compare_exchange(pos, next, AcqRel, Relaxed)
-                .is_err()
-            {
-                break;
-            }
+            let advanced = self.tail.compare_exchange(pos, next, AcqRel, Relaxed);
+            return_if!(advanced.is_err(), count);
             if len <= MAX as u64 {
+                let record = some_or_return!(records.get_mut(count), count);
                 *record = LogRecord {
                     level,
                     len: len as u32,

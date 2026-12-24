@@ -25,27 +25,17 @@ impl Ring {
         let offset = self.offset(pos);
         (offset, self.0 - offset)
     }
-    pub fn reserve(
-        &self,
-        head: u64,
-        tail: u64,
-        size: usize,
-        wrap: Wrap,
-    ) -> Result<Reservation, i64> {
+    pub fn reserve(&self, head: u64, tail: u64, n: usize, wrap: Wrap) -> Result<Reservation, i64> {
         let (offset, remaining) = self.span(head);
         let split = matches!(wrap, Wrap::Split);
-        return_if!(size > self.0, Err(if split { -ENOSPC } else { -E2BIG }));
+        return_if!(n > self.0, Err(if split { -ENOSPC } else { -E2BIG }));
         let limit = self.0 - usize::from(split);
-        let padding = if !split && size > remaining {
-            remaining
-        } else {
-            0
-        };
+        let padding = remaining * usize::from(!split && n > remaining);
         let invalid = if split { -EINVAL } else { -ENOSPC };
         let start = head.checked_add(padding as u64).ok_or(invalid)?;
         let used = start.checked_sub(tail).ok_or(invalid)?;
-        return_if!(size > limit || used > (limit - size) as u64, Err(-ENOSPC));
-        let end = start.checked_add(size as u64).ok_or(invalid)?;
+        return_if!(n > limit || used > (limit - n) as u64, Err(-ENOSPC));
+        let end = start.checked_add(n as u64).ok_or(invalid)?;
         Ok(Reservation {
             offset,
             padding,

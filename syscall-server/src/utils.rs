@@ -12,12 +12,6 @@ unsafe extern "C" {
 }
 
 pub(super) static OWNER: AtomicI32 = AtomicI32::new(-1);
-struct Lifecycle(i32);
-impl Drop for Lifecycle {
-    fn drop(&mut self) {
-        lifecycle_unlock(self.0)
-    }
-}
 extern "C" fn detach() {
     let pid = getpid();
     if pid == OWNER.load(Acquire) {
@@ -37,8 +31,7 @@ fn initialize() -> i32 {
         bootstrap(cfg);
         CStr::from_ptr(cfg.global_shm_name.as_ptr())
     };
-    let lock = Lifecycle(lifecycle_lock(name.to_bytes(), false));
-    return_if!(lock.0 < 0, -5);
+    let _lock = some_or_return!(lifecycle_lock(name.to_bytes(), false), -5);
     let external_btf = with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
     let reset = or_return!(unsafe { open_server_shm(pid, external_btf) });
     atexit(detach);

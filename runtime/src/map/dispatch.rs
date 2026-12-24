@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
-use super::{array::stride, hash};
+use super::array::stride;
 use super::{MapAttr, MapPlan};
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 pub(crate) const HASH: i32 = 1;
@@ -46,10 +46,11 @@ const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
     matches!(t,DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
 }
-pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
+pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
     let (t, key, size, n) = (a.ty, a.key_size, a.value_size, a.max_ents);
     let flags = a.flags;
     let mut plan = MapPlan {
+        id,
         ty: t,
         key,
         size,
@@ -69,45 +70,34 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
             || flags & PROG_ACCESS == PROG_ACCESS
     };
     let empty = size == 0 || n == 0;
-    plan.backend = match t {
-        t if !(0..MAP_TYPE_MAX).contains(&t) => -EOPNOTSUPP as i32,
-        // The syscall path copies exactly one 32-bit inner map id.
-        HASH_OF_MAPS | ARRAY_OF_MAPS if size != 4 => invalid,
-        PROG_ARRAY | PERF_EVENT_ARRAY if key != 4 || size != 4 => invalid,
-        ARRAY | PERCPU_ARRAY | PERF_EVENT_ARRAY | PROG_ARRAY | ARRAY_OF_MAPS => ARRAY,
-        LRU_PERCPU_HASH if bad_access(NO_PREALLOC | NO_COMMON_LRU | ZERO_SEED) => invalid,
+    if t == LRU_PERCPU_HASH {
+        let allowed = NO_PREALLOC | NO_COMMON_LRU | ZERO_SEED;
+        return_if!(bad_access(allowed), Err(invalid));
         // Preserve hashtab.c error precedence and the kernel's internal ENOTSUPP.
-        LRU_PERCPU_HASH if flags & NO_PREALLOC != 0 => -524,
-        LRU_PERCPU_HASH if flags & NO_COMMON_LRU != 0 => -ENOTSUP as i32,
-        LRU_PERCPU_HASH if empty || key == 0 || flags & NUMA != 0 => invalid,
-        LRU_PERCPU_HASH => {
-            let width = stride(size);
-            let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
-            if width > limit
-                || width.checked_mul(plan.ncpu as usize).map_or(0, |total| {
-                    hash::required_size(n as usize, key as usize, total, true)
-                }) == 0
-            {
-                -E2BIG as i32
-            } else {
-                HASH
-            }
-        }
-        HASH | PERCPU_HASH | LRU_HASH | HASH_OF_MAPS => HASH,
-        QUEUE | STACK | BLOOM_FILTER if key != 0 || empty => invalid,
-        QUEUE | STACK if bad_access(0) => invalid,
+        return_if!(flags & NO_PREALLOC != 0, Err(-524));
+        return_if!(flags & NO_COMMON_LRU != 0, Err(-ENOTSUP as i32));
+        return_if!(empty || key == 0 || flags & NUMA != 0, Err(invalid));
+        let limit = 32768usize.checked_next_multiple_of(page).unwrap_or(0);
+        return_if!(stride(size) > limit, Err(-E2BIG as i32));
+    }
+    plan.backend = match t {
+        t if !(0..MAP_TYPE_MAX).contains(&t) => return Err(-EOPNOTSUPP as i32),
+        // The syscall path copies exactly one 32-bit inner map id.
+        HASH_OF_MAPS | ARRAY_OF_MAPS if size != 4 => return Err(invalid),
+        PROG_ARRAY | PERF_EVENT_ARRAY if key != 4 || size != 4 => return Err(invalid),
+        ARRAY | PERCPU_ARRAY | PERF_EVENT_ARRAY | PROG_ARRAY | ARRAY_OF_MAPS => ARRAY,
+        HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH | HASH_OF_MAPS => HASH,
+        QUEUE | STACK | BLOOM_FILTER if key != 0 || empty => return Err(invalid),
+        QUEUE | STACK if bad_access(0) => return Err(invalid),
         QUEUE | STACK => QUEUE,
-        BLOOM_FILTER if a.map_extra > 15 => invalid,
+        BLOOM_FILTER if a.map_extra > 15 => return Err(invalid),
         BLOOM_FILTER => {
-            plan.hashes = if a.map_extra == 0 {
-                5
-            } else {
-                a.map_extra as u8
-            };
+            let n = a.map_extra as u8;
+            plan.hashes = if n == 0 { 5 } else { n };
             BLOOM_FILTER
         }
-        RINGBUF if !n.is_power_of_two() => invalid,
-        STACK_TRACE if key != 4 || !size.is_multiple_of(8) || n == 0 => invalid,
+        RINGBUF if !n.is_power_of_two() => return Err(invalid),
+        STACK_TRACE if key != 4 || !size.is_multiple_of(8) || n == 0 => return Err(invalid),
         KERNEL_USER_HASH
         | KERNEL_USER_ARRAY
         | KERNEL_USER_PERF_EVENT_ARRAY
@@ -116,49 +106,40 @@ pub(crate) fn plan(a: MapAttr, page: usize) -> MapPlan {
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
-    let width = plan.width();
-    plan.bytes = match plan.backend {
-        HASH => hash::required_size(n as usize, key as usize, width, plan.lru),
-        ARRAY | QUEUE => (n as usize).checked_mul(width).unwrap_or(0),
-        _ => return plan,
-    };
-    if plan.bytes == 0 && (plan.backend == HASH || !empty) {
-        plan.backend = -E2BIG as i32;
-    }
-    plan
+    Ok(plan)
 }
 impl MapPlan {
     pub(crate) fn width(&self) -> usize {
-        if self.slots != 0 || self.ty == PERCPU_ARRAY {
-            stride(self.size)
-                .checked_mul(self.slots as usize)
-                .unwrap_or(0)
-        } else {
-            self.size as usize
-        }
+        // LP64, at most 1024 physical and 512 async slots per value.
+        return_if!(self.slots == 0, self.size as usize);
+        stride(self.size) * self.slots as usize
     }
-}
 
-/// Validate fd access flags and map-family compatibility for a map operation.
-/// op: 0=lookup, 1=update, 2=delete, 3=lookup_and_delete, 4=next_key, 5=push, 6=peek, 7=pop.
-pub(crate) fn check_op(op: u32, t: i32, backend: i32, flags: u64, sys: bool, out: bool) -> i32 {
-    let deny = match op {
-        0 | 4 | 6 => WRONLY,
-        1 | 2 | 5 => RDONLY,
-        3 | 7 => FD_ACCESS,
-        _ => return -EINVAL as i32,
-    };
-    return_if!(sys && flags & deny != 0, -EPERM as i32);
-    let require_out = if out { 0 } else { -EINVAL as i32 };
-    match op {
-        1 | 2 if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => -EINVAL as i32,
-        3 if backend == STACK_TRACE => 0,
-        5 | 6 if backend == BLOOM_FILTER => 0,
-        5 if backend == QUEUE => 0,
-        3 | 6 | 7 if backend == QUEUE => require_out,
-        3 if backend == HASH && t != HASH_OF_MAPS => require_out,
-        3 | 5..=7 => -ENOTSUP as i32,
-        _ => 0,
+    /// Validate fd access and select the map family for this operation.
+    /// op: 0=lookup, 1=update, 2=delete, 3=lookup_and_delete, 4=next_key, 5=push, 6=peek, 7=pop.
+    pub(crate) fn route(&self, op: u32, sys: bool, out: bool) -> Result<i32, i64> {
+        let deny = match op {
+            0 | 4 | 6 => WRONLY,
+            1 | 2 | 5 => RDONLY,
+            3 | 7 => FD_ACCESS,
+            _ => return Err(-EINVAL),
+        };
+        return_if!(sys && self.flags & deny != 0, Err(-EPERM));
+        let t = self.ty;
+        match (self.backend, op) {
+            (_, 1 | 2) if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => Err(-EINVAL),
+            // Only lookups distinguish hash variants. Mutations share one striped table.
+            (HASH, 0) if t == HASH_OF_MAPS => Ok(t),
+            (HASH, 0) if !sys && self.slots != 0 => Ok(PERCPU_HASH),
+            (HASH, 3) if t != HASH_OF_MAPS => out.then_some(HASH).ok_or(-EINVAL),
+            (QUEUE, 3 | 6 | 7) => out.then_some(QUEUE).ok_or(-EINVAL),
+            (QUEUE, 2 | 4) => Err(-EINVAL),
+            (STACK_TRACE, 1) => Err(-ENOTSUP),
+            (STACK_TRACE, 3) | (QUEUE, 5) | (BLOOM_FILTER, 5 | 6) => Ok(self.backend),
+            (_, 3 | 5..=7) => Err(-ENOTSUP),
+            (BLOOM_FILTER, 0 | 2 | 4) => Err(-EOPNOTSUPP),
+            _ => Ok(self.backend),
+        }
     }
 }
 pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> Result<u32, i32> {
@@ -181,7 +162,13 @@ fn op_policy_and_value_sizing() {
         (3, HASH, HASH, 0, true, false, EINVAL),
         (7, BLOOM_FILTER, BLOOM_FILTER, 0, false, true, ENOTSUP),
     ] {
-        assert_eq!(check_op(op, ty, backend, flags, sys, out), -error as i32);
+        let plan = MapPlan {
+            ty,
+            backend,
+            flags,
+            ..Default::default()
+        };
+        assert_eq!(plan.route(op, sys, out), Err(-error));
     }
     assert_eq!(value_size(PERCPU_ARRAY, 5, 4, 0), Ok(32));
     assert_eq!(value_size(1502, 8, 0, 16), Ok(128));

@@ -124,7 +124,7 @@ pub use sys::platform::{
     bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
 };
 #[cfg(target_os = "linux")]
-pub use sys::shm::{lock as lifecycle_lock, unlock as lifecycle_unlock};
+pub use sys::shm::lock as lifecycle_lock;
 pub use sys::task::tls as helper_tls;
 pub use sys::task::{
     bpftime_callback_state, Callbacks, Override, PerfSample, ThreadState, ZERO_STACK,
