@@ -35,6 +35,16 @@ extern "C" bool bpftime_prevail(const uint64_t *code, size_t n, const char *sect
 				const EbpfMapDescriptor *maps, size_t count,
 				const ebpf_verifier_options_t *options, void *error) noexcept
 try {
+	// Use the native layout for bpftime's policy. Omitted flags are false.
+	static constexpr ebpf_verifier_options_t policy{
+		.check_termination = true,
+		.print_invariants = true,
+		.print_failures = true,
+		.no_simplify = true,
+		.print_line_info = true,
+	};
+	if (!options)
+		options = &policy;
 	static_assert(sizeof(ebpf_inst) == sizeof(uint64_t));
 	raw_program prog;
 	prog.section = section;
