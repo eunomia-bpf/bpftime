@@ -5,7 +5,7 @@ fn hash(k: u32) -> u64 {
     hash_bytes(&k.to_ne_bytes())
 }
 fn count() -> u64 {
-    unsafe { crate::map::hash::count(bpftime_map_storage(FD)) }
+    unsafe { crate::map::hash::count(&map_slab(FD).unwrap()) }
 }
 fn encode(k: u32, phase: u32) -> u64 {
     let (hi, lo) = if phase == 0 {

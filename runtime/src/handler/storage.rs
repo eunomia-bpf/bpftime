@@ -54,8 +54,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
     if h.id < 0 {
         h.id = 0;
     } else {
-        let old = header.handler(h.id, 1).ok_or(-sys::EBADF)?;
-        let slab = unsafe { header.slab(old) }.ok_or(-sys::EBADF)?;
+        let (old, slab) = unsafe { header.entry(h.id) }.ok_or(-sys::EBADF)?;
         (h.attr, h.name, h.ty) = (old.attr, old.name, old.ty);
         // A descriptor move must retain the original GPU allocation and IPC
         // handle. Only external descriptor-backed maps need a new binding.
@@ -80,6 +79,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
         sys::align_up(size_of::<Slab>() + locks * size_of::<ShmLock>(), align).ok_or(INVALID)?;
     let mut slab = None;
     let oom = -ENOMEM as i32;
+    let unsupported = -EOPNOTSUPP as i32;
     let mut reserve = |bytes| {
         return_if!(slab.is_some(), Err(oom));
         let len = offset.checked_add(bytes).ok_or(oom)?;
@@ -93,56 +93,46 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
         }
         // End the exclusive header borrow before projecting the trailing locks.
         let m = unsafe { View::<Slab>::from_region(mem, len, 0) }.ok_or(oom)?;
-        let locks = m.locks();
-        if let Some(i) = locks.iter().position(|l| !unsafe { l.init() }) {
-            locks[..i].iter().for_each(|prev| unsafe { prev.destroy() });
-            segment::deallocate(mem);
+        if let Some(i) = m.locks().iter().position(|l| !unsafe { l.init() }) {
+            m.discard(i);
             return Err(oom);
         }
-        h.offset = off;
-        h.len = len;
+        (h.offset, h.len) = (off, len);
         Ok(slab.insert(m).data())
     };
     // Size and initialize each private reservation together, before publication.
-    let mut rc = 0;
-    match plan.backend {
-        HASH => unsafe { hash::create(&plan, reserve)? },
-        ARRAY | QUEUE | STACK_TRACE | RINGBUF | BLOOM_FILTER => {
+    let rc = match plan.backend {
+        HASH => return unsafe { hash::create(&plan, reserve) },
+        LPM_TRIE => return unsafe { Trie::create(&plan, reserve) },
+        DEVICE_MAP => {
+            let hooks = device().ok_or(unsupported)?;
+            let mut allocate = |n| reserve(n).unwrap_or_default();
+            unsafe { (hooks.create)(fd, &a, &mut allocate) }
+        }
+        KERNEL_USER_ARRAY => {
+            let k = kernel().ok_or(unsupported)?;
+            let data = reserve(unsafe { (k.size)(a) })?;
+            unsafe { (k.init)(fd, a, data.cast()) };
+            0
+        }
+        EXTENSION if !header.config().allow_non_buildin_map_types => return Err(unsupported),
+        EXTENSION => {
+            reserve(0)?;
+            let alloc = ops(&plan).and_then(|o| o.alloc);
+            alloc.map_or(0, |f| unsafe { f(fd, h.name.as_ptr(), a) })
+        }
+        _ => {
             let data = reserve(plan.bytes)?;
             if matches!(plan.ty, PERF_EVENT_ARRAY | PROG_ARRAY) {
                 unsafe { data.write_bytes(255, plan.bytes) };
             }
+            0
         }
-        LPM_TRIE => {
-            let (trie, bytes) = Trie::layout(&plan).ok_or(INVALID)?;
-            unsafe { reserve(bytes)?.cast::<Trie>().write(trie) };
-        }
-        DEVICE_MAP => {
-            let hooks = device().ok_or(-EOPNOTSUPP as i32)?;
-            let mut allocate = |n| reserve(n).unwrap_or_default();
-            rc = unsafe { (hooks.create)(fd, &a, &mut allocate) };
-        }
-        KERNEL_USER_ARRAY => {
-            let k = kernel().ok_or(-EOPNOTSUPP as i32)?;
-            let bytes = unsafe { (k.size)(a) };
-            unsafe { (k.init)(fd, a, reserve(bytes)?.cast()) };
-        }
-        EXTENSION if !header.config().allow_non_buildin_map_types => return Err(-EOPNOTSUPP as i32),
-        EXTENSION => {
-            reserve(0)?;
-            if let Some(alloc) = ops(&plan).and_then(|o| o.alloc) {
-                rc = unsafe { alloc(fd, h.name.as_ptr(), a) };
-            }
-        }
-        _ => return Err(INVALID),
-    }
-    if rc < 0 {
-        if let Some(m) = slab {
-            m.discard();
-        }
-        return Err(rc);
-    }
-    slab.map(drop).ok_or(oom)
+    };
+    let m = slab.ok_or(if rc < 0 { rc } else { oom })?;
+    return_if!(rc >= 0, Ok(()));
+    m.discard(m.locks);
+    Err(rc)
 }
 fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
     if refs.fetch_sub(1, AcqRel) == 1 {
@@ -160,7 +150,7 @@ pub(crate) unsafe fn release_map(m: View<'_, Slab>) {
         } else if let Some(free) = ops(&m.plan).and_then(|o| o.free) {
             free(m.plan.id)
         }
-        m.discard();
+        m.discard(m.locks);
     });
 }
 #[test]
@@ -175,8 +165,7 @@ fn duplicate_and_link_hold_the_gpu_view_until_final_release() {
 }
 #[inline(always)]
 pub(crate) unsafe fn map_slab(fd: i32) -> Option<View<'static, Slab>> {
-    let seg = segment::mapped()?;
-    unsafe { seg.slab(seg.handler(fd, 1)?) }
+    unsafe { segment::mapped()?.entry(fd) }.map(|(_, m)| m)
 }
 
 // Project metadata while the descriptor is live. No borrow of the slab escapes.
@@ -185,8 +174,10 @@ fn slab_fields<T: Default>(fd: i32, read: impl FnOnce(View<'_, Slab>) -> T) -> T
     unsafe { map_slab(fd) }.map(read).unwrap_or_default()
 }
 impl<'a> View<'a, Slab> {
-    fn discard(&self) {
-        self.locks().iter().for_each(|l| unsafe { l.destroy() });
+    fn discard(&self, initialized: usize) {
+        for lock in self.locks().iter().take(initialized) {
+            unsafe { lock.destroy() };
+        }
         segment::deallocate(self.offset(0));
     }
     pub(crate) fn descriptors(&self, ty: i32) -> Option<&'a [AtomicI32]> {
@@ -199,7 +190,6 @@ impl<'a> View<'a, Slab> {
     #[inline(always)]
     unsafe fn lookup(&self, id: i32, k: Key, cpu: i32, err: &mut i32) -> Data {
         let p = &self.plan;
-        let d = self.data();
         let sys = cpu == -1;
         match p.route(0, sys, false) {
             Err(rc) => fail(err, rc),
@@ -209,13 +199,13 @@ impl<'a> View<'a, Slab> {
                 return_if!(local && k.is_null(), fail(err, -ENOENT));
                 let off = some_or_return!(p.slot_offset(0, cpu).ok(), fail(err, -EINVAL));
                 let mark = !sys || p.slots == 0;
-                let base = unsafe { hash::lookup_in(self, k, null_mut(), mark) };
+                let base = unsafe { hash::lookup(self.payload(), k, null_mut(), mark) };
                 return_if!(local && base.is_null(), fail(err, -ENOENT));
                 base.wrapping_add(off)
             }
             Ok(HASH_OF_MAPS) => unsafe {
                 let mut inner = 0i32;
-                let hit = hash::lookup_in(self, k, (&raw mut inner).cast(), false);
+                let hit = hash::lookup(self.payload(), k, (&raw mut inner).cast(), false);
                 return_if!(hit.is_null() || inner == 0, null_mut());
                 return_if!(!sys, inner as usize as Data);
                 array::descriptor(inner, &mut 0)
@@ -228,9 +218,9 @@ impl<'a> View<'a, Slab> {
             Ok(STACK_TRACE) if !k.is_null() => {
                 stack_trace::lookup(self, unsafe { sys::read_key(k) }).cast()
             }
-            Ok(KERNEL_USER_ARRAY) => {
-                kernel().map_or(null_mut(), |o| unsafe { (o.lookup)(p.ty, d.cast(), k) })
-            }
+            Ok(KERNEL_USER_ARRAY) => kernel().map_or(null_mut(), |o| unsafe {
+                (o.lookup)(p.ty, self.data().cast(), k)
+            }),
             Ok(DEVICE_MAP | EXTENSION) => match ops(p).and_then(|o| o.lookup) {
                 Some(f) => unsafe { f(id, k, sys) },
                 None if p.backend == DEVICE_MAP => null_mut(),
@@ -275,21 +265,17 @@ pub fn map_info(fd: i32) -> Result<(MapAttr, [c_char; 72]), i32> {
     handler_fields(fd, 1, |h| (h.attr, h.name)).ok_or(MISSING)
 }
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
-    let seg = segment::mapped().ok_or(MISSING)?;
-    let h = seg.handler(fd, 1).ok_or(MISSING)?;
-    let gpu_threads = h.attr.gpu_thread_count;
-    let p = unsafe { seg.slab(h) }.ok_or(MISSING)?.plan;
-    let threads = device()
-        .filter(|_| p.backend == DEVICE_MAP)
-        .map(|d| unsafe { (d.threads)(fd) })
-        .filter(|&n| n != 0)
-        .unwrap_or(gpu_threads);
+    let (h, m) = unsafe { segment::mapped().and_then(|s| s.entry(fd)) }.ok_or(MISSING)?;
+    let (p, fallback) = (m.plan, h.attr.gpu_thread_count);
+    let gpu = device().filter(|_| p.backend == DEVICE_MAP);
+    let n = gpu.map(|d| unsafe { (d.threads)(fd) });
+    let threads = n.filter(|&n| n != 0).unwrap_or(fallback);
     dispatch::value_size(p.ty, p.size, p.ncpu, threads)
 }
 pub(crate) fn array_data(fd: i32) -> Data {
-    slab_fields(fd, |m| {
-        return_if!(m.plan.backend != ARRAY || m.plan.bytes == 0, null_mut());
-        m.data()
+    slab_fields(fd, |m| match m.plan.backend {
+        ARRAY if m.plan.bytes != 0 => m.data(),
+        _ => null_mut(),
     })
 }
 #[inline(always)]
@@ -406,10 +392,8 @@ pub unsafe fn install_device_hooks(hooks: &'static DeviceHooks) -> bool {
     // Repeated polls only need a load once the backend is registered.
     let current = DEVICE.load(Acquire);
     return_if!(!current.is_null(), current == ptr);
-    DEVICE
-        .compare_exchange(current, ptr, Release, Acquire)
-        .err()
-        .is_none_or(|p| p == ptr)
+    let installed = DEVICE.compare_exchange(current, ptr, Release, Acquire);
+    installed.err().is_none_or(|p| p == ptr)
 }
 pub(crate) fn device() -> Option<&'static DeviceHooks> {
     // The first static table stays installed through context teardown.

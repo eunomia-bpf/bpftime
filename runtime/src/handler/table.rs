@@ -10,7 +10,7 @@ use crate::{
         lock::{self, ShmLock},
         pid_set, segment, session,
     },
-    sys::{shm::payload, EBUSY, ENOMEM, ENOSPC},
+    sys::{EBUSY, ENOMEM, ENOSPC},
     *,
 };
 use core::mem::MaybeUninit;
@@ -31,11 +31,12 @@ impl Handler {
         }
     }
     pub fn data(&self) -> Data {
-        payload(self.offset, self.len).unwrap_or_default()
+        let m = some_or_return!(mapped(), null_mut());
+        m.payload(self.offset, self.len).unwrap_or_default()
     }
     fn perf(&self) -> Option<*mut PerfData> {
         return_if!(self.ty != 1 || self.custom, None);
-        payload(self.offset, self.len)
+        mapped()?.payload(self.offset, self.len)
     }
     pub(crate) fn label(&self) -> Name {
         mapped()
@@ -92,16 +93,12 @@ pub fn bpftime_generation() -> u64 {
 }
 pub unsafe fn bpftime_epoch(advance: bool) -> u64 {
     return_if!(!advance, read_agent_epoch().unwrap_or(u64::MAX - 1));
-    let view = mapped();
-    let n = view.map_or(0, |m| m.epoch.fetch_add(1, AcqRel).wrapping_add(1));
+    let epoch = mapped().map(|m| (m, m.epoch.fetch_add(1, AcqRel).wrapping_add(1)));
     session::GENERATION.fetch_add(1, AcqRel);
-    let view = some_or_return!(view, n);
-    let slots = view.table;
-    for i in 0..slots.len() as i32 {
-        if hm::claim_reset(slots, i) {
-            view.clear(i, false);
-            hm::clear(slots, i)
-        }
+    let (view, n) = some_or_return!(epoch, 0);
+    for i in (0..view.table.len() as i32).filter(|&i| hm::claim_reset(view.table, i)) {
+        view.clear(i, false);
+        hm::clear(view.table, i)
     }
     if let Some(r) = sys::shm::ring() {
         r.prog_array_gen.fetch_add(1, AcqRel);
@@ -138,8 +135,8 @@ impl segment::Header {
 // The server holds the exclusive lifecycle guard through configuration.
 #[cfg(target_os = "linux")]
 pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32> {
-    let open = |mode| unsafe {
-        initialize_global_shm(mode, external_btf)?;
+    let open = |mode| {
+        unsafe { initialize_global_shm(mode, external_btf) }?;
         mapped().ok_or(INVALID)
     };
     let mut h = open(3)?; // SHM_CREATE_OR_OPEN
@@ -194,12 +191,11 @@ pub fn bpftime_next_live(start: i32) -> i32 {
 // Reload the table after callbacks that can release descriptors.
 #[inline]
 pub fn live_fds() -> impl Iterator<Item = i32> {
-    let mut fd = -1;
+    let mut current = Some(-1);
     core::iter::from_fn(move || {
-        fd = bpftime_next_live(fd + 1);
-        (fd >= 0).then_some(fd)
+        current = Some(bpftime_next_live(current? + 1)).filter(|&fd| fd >= 0);
+        current
     })
-    .fuse()
 }
 #[inline]
 pub(crate) fn fd_ticket(fd: i32) -> u64 {
@@ -251,14 +247,14 @@ fn release_name(idx: i32) {
 }
 pub(crate) fn object(h: &Handler) -> Option<(Data, usize)> {
     let len = h.aot_len as usize;
-    Some((payload(h.value as usize, len)?, len))
+    Some((mapped()?.payload(h.value as usize, len)?, len))
 }
-fn store(view: &Mapped, bytes: &[u8]) -> Option<usize> {
-    let off = view.allocate(bytes.len(), 8)?;
+unsafe fn store(view: &Mapped, src: Key, len: usize) -> Result<usize, i32> {
+    let off = view.allocate(len, 8).ok_or(-ENOMEM as i32)?;
     // The fresh reservation is private until the handler publishes its offset.
     let dst = view.offset(off);
-    unsafe { dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    Some(off)
+    unsafe { dst.copy_from_nonoverlapping(src, len) };
+    Ok(off)
 }
 pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
     let view = some_or_return!(mapped(), null_mut());
@@ -268,8 +264,7 @@ pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
     return_if!(!valid_buffer(src as u64, len as u64), null_mut());
     // The writer owns this live program slot through replacement.
     let slot = view.slot(fd);
-    let bytes = unsafe { core::slice::from_raw_parts(src, len) };
-    let off = some_or_return!(store(view, bytes), null_mut());
+    let off = some_or_return!(unsafe { store(view, src, len) }.ok(), null_mut());
     unsafe { ((*slot).value, (*slot).aot_len) = (off as u64, len as u64) };
     segment::deallocate(old);
     view.offset(off)
@@ -322,9 +317,9 @@ impl Mapped {
         }
         return_if!(!matches!(h.kind, 3 | 4));
         let program = h.kind == 3;
-        for i in live_fds() {
-            let target = |l: &&Handler| (if program { l.ty } else { l.id }) == fd;
-            if let Some(link) = get(i, 2).filter(target) {
+        let target = |l: &&Handler| (if program { l.ty } else { l.id }) == fd;
+        for i in 0..self.table.len() as i32 {
+            if let Some(link) = self.handler(i, 2).filter(target) {
                 unpublish(i, program, Some(link.owner))
             }
         }
@@ -385,12 +380,10 @@ impl Handler {
             view.clear(fd, true)
         }
         let ticket = hm::prepare(t, fd, replace);
-        if ticket == 0 {
-            if self.kind == 3 {
-                view.dispose(&self)
-            }
-            return -sys::EEXIST as i32;
+        if ticket == 0 && self.kind == 3 {
+            view.dispose(&self)
         }
+        return_if!(ticket == 0, -sys::EEXIST as i32);
         let result = self.prepare(view, fd);
         let owned = hm::finish(t, fd, ticket, result.is_ok());
         status!(result);
@@ -529,12 +522,10 @@ pub unsafe extern "C" fn bpftime_publish_prog(
         let mut h = Handler::new(3, name);
         (h.ty, h.aux, h.len, h.aot_len) = (ty, n, len, object_len as u64);
         // Both validated spans remain live until publication returns.
-        let save =
-            |p, n| store(view, unsafe { core::slice::from_raw_parts(p, n) }).ok_or(-ENOMEM as i32);
-        h.offset = save(code, len)?;
+        h.offset = unsafe { store(view, code, len) }?;
         if object_len > 0 {
-            h.value =
-                save(object, object_len).inspect_err(|_| segment::deallocate(h.data()))? as u64;
+            let saved = unsafe { store(view, object, object_len) };
+            h.value = saved.inspect_err(|_| segment::deallocate(h.data()))? as u64;
         }
         Ok(h)
     })
@@ -619,7 +610,7 @@ pub fn bpftime_capacity() -> usize {
     table().len()
 }
 pub fn in_shm(p: *const c_void) -> bool {
-    p.cast::<u8>() != segment::base() && segment::bounds(p as u64, 1)
+    state_mapping().is_some_and(|(base, n)| (1..n).contains(&p.addr().wrapping_sub(base.addr())))
 }
 pub(crate) fn log_named(ring: &LogRing, level: i32, fmt: &CStr, name: &[u8], value: u64) {
     let mut buf = [0; crate::logger::MAX];

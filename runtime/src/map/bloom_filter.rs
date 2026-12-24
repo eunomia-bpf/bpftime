@@ -20,27 +20,18 @@ fn jhash(chunks: impl Iterator<Item = [u8; CHUNK]>, mut len: u32, seed: u32) -> 
                 break 'input;
             }
             len -= 12;
-            a = a.wrapping_sub(c) ^ c.rotate_left(4);
-            c = c.wrapping_add(b);
-            b = b.wrapping_sub(a) ^ a.rotate_left(6);
-            a = a.wrapping_add(c);
-            c = c.wrapping_sub(b) ^ b.rotate_left(8);
-            b = b.wrapping_add(a);
-            a = a.wrapping_sub(c) ^ c.rotate_left(16);
-            c = c.wrapping_add(b);
-            b = b.wrapping_sub(a) ^ a.rotate_left(19);
-            a = a.wrapping_add(c);
-            c = c.wrapping_sub(b) ^ b.rotate_left(4);
-            b = b.wrapping_add(a);
+            // Each step rotates the three accumulators. Six steps restore their order.
+            for shift in [4, 6, 8, 16, 19, 4] {
+                let mixed = a.wrapping_sub(c) ^ c.rotate_left(shift);
+                (a, b, c) = (b, c.wrapping_add(b), mixed);
+            }
         }
     }
-    c = (c ^ b).wrapping_sub(b.rotate_left(14));
-    a = (a ^ c).wrapping_sub(c.rotate_left(11));
-    b = (b ^ a).wrapping_sub(a.rotate_left(25));
-    c = (c ^ b).wrapping_sub(b.rotate_left(16));
-    a = (a ^ c).wrapping_sub(c.rotate_left(4));
-    b = (b ^ a).wrapping_sub(a.rotate_left(14));
-    (c ^ b).wrapping_sub(b.rotate_left(24))
+    for shift in [14, 11, 25, 16, 4, 14, 24] {
+        let mixed = (c ^ b).wrapping_sub(b.rotate_left(shift));
+        (a, b, c) = (b, mixed, a);
+    }
+    b
 }
 pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
     ((entries as u64 * hashes as u64).saturating_mul(7) / 5)

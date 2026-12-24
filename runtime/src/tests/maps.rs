@@ -150,7 +150,7 @@ fixture! { in_shm, per_cpu_helper_and_delete_bounds, || unsafe {
     let mut buf = vec![0xdeadbeefcafeu64; n + 1];
     assert_eq!(take(&0, &mut buf[..]), 0);
     assert_eq!((&buf[..n], buf[n]), (&values[..], 0xdeadbeefcafe));
-    assert!(crate::map::hash::lookup(bpftime_map_storage(FD), ptr(&0), null_mut(), false).is_null());
+    assert!(crate::map::hash::lookup(map_slab(FD).unwrap().payload(), ptr(&0), null_mut(), false).is_null());
 }}
 
 fixture! { in_shm, access_flags_depend_on_origin, || unsafe {

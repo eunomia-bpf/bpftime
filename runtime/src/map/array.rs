@@ -28,8 +28,8 @@ impl MapPlan {
         return_if!(size == 0, Err(-EINVAL));
         return_if!(key >= self.entries || d.0.is_empty(), Err(-ENOENT));
         let off = self.slot_offset(key, cpu)?;
-        let row = d.range(off, size);
-        (!row.0.is_empty()).then(|| row.ptr()).ok_or(-EINVAL)
+        return_if!(d.0.len().saturating_sub(off) < size, Err(-EINVAL));
+        Ok(d.ptr().wrapping_add(off))
     }
     fn fd_slot<'a>(&self, d: ShmSlice<'a>, key: u32) -> Option<&'a AtomicI32> {
         return_if!(self.ty != ARRAY_OF_MAPS && key > i32::MAX as u32, None);

@@ -19,13 +19,6 @@ pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Optio
 /// Keep the allocation pointer and remaining byte count alongside the header borrow.
 pub(crate) struct View<'a, T>(&'a T, Data, usize);
 impl<'a, T> View<'a, T> {
-    #[cfg(test)]
-    /// Keep the published session and initialized object live for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn new(base: Data) -> Option<Self> {
-        let (start, len) = state_mapping()?;
-        unsafe { Self::from_region(start, len, base.addr().checked_sub(start.addr())?) }
-    }
     // The caller guarantees initialized, live storage for the header and any typed slices.
     #[inline(always)]
     pub(crate) unsafe fn from_region(base: Data, bytes: usize, off: usize) -> Option<Self> {
@@ -93,24 +86,16 @@ pub fn unlink_current(name: &[u8]) -> bool {
     info.is_some_and(|(_, id)| m.region.identity == id) && session::file(name, unlink) == 0
 }
 #[inline(always)]
-pub fn base() -> Data {
-    mapped().map_or(ptr::null_mut(), |m| m.region.ptr)
-}
-#[inline(always)]
 pub fn state_mapping() -> Option<(Data, usize)> {
     mapped().map(|m| (m.region.ptr, m.region.len))
 }
 pub(crate) fn table() -> crate::shm::handler_manager::Slots<'static> {
     mapped().map_or(&[], |m| m.table)
 }
-/// Relative payloads cannot wrap into the fixed header or slot table.
-#[inline(always)]
-pub(crate) fn payload<T>(off: usize, len: usize) -> Option<*mut T> {
-    mapped()?.payload_in(off, len)
-}
 impl Mapped {
+    /// Relative payloads cannot wrap into the fixed header or slot table.
     #[inline(always)]
-    pub(crate) fn payload_in<T>(&self, off: usize, len: usize) -> Option<*mut T> {
+    pub(crate) fn payload<T>(&self, off: usize, len: usize) -> Option<*mut T> {
         return_if!(off < self.arena.start + 16, None);
         span(self.region.ptr, self.region.len, off, len)
     }
@@ -126,14 +111,6 @@ impl Mapped {
     pub(crate) fn word(&self, off: usize) -> Option<&AtomicU64> {
         return_if!(off < self.arena.start, None);
         unsafe { span::<AtomicU64>(self.region.ptr, self.region.len, off, 8)?.as_ref() }
-    }
-    pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
-        let guard = self.lock.acquire_with_retries(255).ok()?;
-        let off = self.reserve(bytes, align)?;
-        drop(guard);
-        // The busy span is private until publication. Fault in its pages unlocked.
-        unsafe { self.offset(off).write_bytes(0, bytes) };
-        Some(off)
     }
 }
 /// Requires quiescence, including all borrows, leases and concurrent startup.
@@ -151,81 +128,82 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     let access = if mode == 1 { 2 } else { i32::from(mode == 3) };
     let (fd, created) = session::acquire(name, access);
     return_if!(fd < 0, Err(fd));
-    let rollback = || {
+    let mb = cfg.shm_memory_size as usize;
+    let size = if created { mb << 20 } else { 0 };
+    // The mapping owns the memory. Only the exclusive creator owns the name.
+    let open = |region: Mapping| {
+        let Mapping { ptr: p, len, .. } = region;
+        extern "C" {
+            fn getpagesize() -> i32;
+        }
+        let page = unsafe { getpagesize() } as usize;
+        let raw = p.cast::<Header>();
+        // Openers may already read magic. Never borrow the whole header mutably.
+        let h = unsafe {
+            if created {
+                let count = (cfg.max_fd_count + 1) & !1;
+                (*raw).count = count.into();
+                (*raw).first = segment::layout(count);
+                (*raw).size = len;
+                (*raw).config = core::cell::UnsafeCell::new(cfg);
+                (*raw).page = page;
+                (*raw).cpus = super::platform::bpftime_possible_cpus() as u32;
+            } else if (*raw).magic.load(Acquire) != MAGIC {
+                return None;
+            }
+            &*raw
+        };
+        // Use the same count for validation, table bounds and the arena boundary.
+        let (count, first, size) = (h.count.load(Acquire), h.first, h.size);
+        return_if!(size != len || h.page != page || h.cpus > 1024, None);
+        return_if!(count > 1048576 || count & 1 != 0, None);
+        return_if!(first != segment::layout(count) || first > len - 8, None);
+        let table = unsafe { core::slice::from_raw_parts(raw.add(1).cast(), count) };
+        let mut m = Mapped {
+            region,
+            queue: None,
+            header: h,
+            // Keep the original mapping provenance, separate from the status words.
+            handlers: p.wrapping_add(first).cast::<Handler>().wrapping_sub(count),
+            arena: first..len,
+            table,
+            created,
+        };
+        if created {
+            unsafe { create(&m) }?;
+        }
+        let off = h.ring.load(Acquire);
+        if off != 0 {
+            return_if!(off < first + 16, None);
+            let r = unsafe { View::<AsyncRing>::from_region(p, len, off) }?;
+            let n = r.capacity;
+            let valid = n.is_power_of_two()
+                && n <= 512
+                && r.mask == n - 1
+                && AsyncRing::size(n as usize, r.max_stack_bytes as usize) <= r.2;
+            return_if!(!valid, None);
+            m.queue = Some(r);
+        }
+        if created {
+            h.magic.store(MAGIC, Release);
+        }
+        Some(m)
+    };
+    let region = map(Fd(fd), size, size_of::<Header>() + 8).ok();
+    let m = region.and_then(open).ok_or_else(|| {
         if created {
             session::file(name, unlink);
         }
         crate::INVALID
-    };
-    let mb = cfg.shm_memory_size as usize;
-    let size = if created { mb << 20 } else { 0 };
-    let region = map(Fd(fd), size, size_of::<Header>() + 8).map_err(|_| rollback())?;
-    let Mapping { ptr: p, len, .. } = region;
-    extern "C" {
-        fn getpagesize() -> i32;
-    }
-    let page = unsafe { getpagesize() } as usize;
-    let raw = p.cast::<Header>();
-    // Openers may already read magic. Never borrow the whole header mutably.
-    let h = unsafe {
-        if created {
-            let count = (cfg.max_fd_count + 1) & !1;
-            (*raw).count = count.into();
-            (*raw).first = segment::layout(count);
-            (*raw).size = len;
-            (*raw).config = core::cell::UnsafeCell::new(cfg);
-            (*raw).page = page;
-            (*raw).cpus = super::platform::bpftime_possible_cpus() as u32;
-        } else if (*raw).magic.load(Acquire) != MAGIC {
-            return Err(rollback());
-        }
-        &*raw
-    };
-    // Use the same count for validation, table bounds and the arena boundary.
-    let (count, first, size) = (h.count.load(Acquire), h.first, h.size);
-    return_if!(size != len || h.page != page, Err(rollback()));
-    return_if!(h.cpus > 1024, Err(rollback()));
-    return_if!(count > 1048576 || count & 1 != 0, Err(rollback()));
-    let valid = first == segment::layout(count) && first <= len - 8;
-    return_if!(!valid, Err(rollback()));
-    let table = unsafe { core::slice::from_raw_parts(raw.add(1).cast(), count) };
-    let mut m = Mapped {
-        region,
-        queue: None,
-        header: h,
-        // Keep the original mapping provenance, separate from the status words.
-        handlers: p.wrapping_add(first).cast::<Handler>().wrapping_sub(count),
-        arena: first..len,
-        table,
-        created,
-    };
-    let off = if created {
-        unsafe { create(&m) }.ok_or_else(rollback)?
-    } else {
-        h.ring.load(Acquire)
-    };
-    if off != 0 {
-        return_if!(off < first + 16, Err(rollback()));
-        let r = unsafe { View::<AsyncRing>::from_region(p, len, off) }.ok_or_else(rollback)?;
-        let n = r.capacity;
-        let valid = n.is_power_of_two()
-            && n <= 512
-            && r.mask == n - 1
-            && AsyncRing::size(n as usize, r.max_stack_bytes as usize) <= r.2;
-        return_if!(!valid, Err(rollback()));
-        m.queue = Some(r);
-    }
-    if created {
-        h.ring.store(off, Relaxed);
-        h.magic.store(MAGIC, Release);
-    }
+    })?;
+    let h = m.header;
     let local = (&raw mut LIVE).cast::<Mapped>();
     unsafe { local.write(m) };
     BASE.store(local, Release);
     crate::bind_log_ring((&raw const h.log).cast_mut());
     Ok(())
 }
-unsafe fn create(h: &Mapped) -> Option<usize> {
+unsafe fn create(h: &Mapped) -> Option<()> {
     let ready = unsafe { h.lock.init() && h.vcpus().iter().all(|v| v.init()) };
     return_if!(!ready, None);
     h.word(h.arena.start)?
@@ -233,19 +211,19 @@ unsafe fn create(h: &Mapped) -> Option<usize> {
     let cfg = h.config();
     let spec = unsafe { crate::name_bytes(cfg.async_tail_call_rules.as_ptr()) };
     let mut rules = session::rules(spec).peekable();
-    return_if!(rules.peek().is_none(), Some(0));
+    return_if!(rules.peek().is_none(), Some(()));
     let n = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
-    let bytes = cfg.async_tail_call_stack_size as usize;
-    let size = AsyncRing::size(n, bytes);
-    let off = h.allocate(size, 8)?;
+    let bytes = AsyncRing::size(n, cfg.async_tail_call_stack_size as usize);
+    let off = h.allocate(bytes, 8)?;
     let r = h.offset(off).cast::<AsyncRing>();
     // The private allocation covers the ring followed by n zeroed slots.
     unsafe {
         (*r).init(h, n as u32, rules);
         let slots = core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n);
         return_if!(!slots.iter().all(|s| s.lock.init()), None);
-        Some(off)
     }
+    h.ring.store(off, Relaxed);
+    Some(())
 }
 pub(crate) fn ring() -> Option<&'static View<'static, AsyncRing>> {
     // Both creation and attach establish the full slot and stack extents.
@@ -316,13 +294,11 @@ impl Fd {
         let fd = self.0;
         let mut stat = [0i64; 18];
         #[cfg(target_os = "macos")]
-        let (rc, size) = (fstat(fd, &mut stat), 12);
+        let rc = fstat(fd, &mut stat) as isize;
         #[cfg(target_os = "linux")]
-        let (rc, size) = (
-            unsafe { linux!(5, 80, fd, stat.as_mut_ptr(), 0, 0, 0, 0) },
-            6,
-        );
+        let rc = unsafe { linux!(5, 80, fd, stat.as_mut_ptr(), 0, 0, 0, 0) };
         return_if!(rc != 0, None);
+        let size = if cfg!(target_os = "macos") { 12 } else { 6 };
         let len = usize::try_from(stat[size]).ok()?;
         Some((len, (stat[0] as u64, stat[1] as u64)))
     }

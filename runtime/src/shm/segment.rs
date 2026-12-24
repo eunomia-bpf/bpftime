@@ -2,7 +2,7 @@
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
 use super::lock::ShmLock;
 use crate::map::Data;
-pub(crate) use crate::sys::shm::{base, close_session, mapped, table, Mapped};
+pub(crate) use crate::sys::shm::{close_session, mapped, table, Mapped};
 pub use crate::sys::shm::{created, state_mapping};
 use crate::sys::{
     align_up, atomic_prefix, atomic_store_bytes, fail, ShmSlice, View, EBUSY, EEXIST, EINVAL,
@@ -17,19 +17,23 @@ record! { Slab {
 }, Default }
 
 impl Mapped {
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn entry(&self, fd: i32) -> Option<(&Handler, View<'_, Slab>)> {
+        let h = self.handler(fd, 1)?;
+        Some((h, unsafe { self.slab(h)? }))
+    }
     /// The caller keeps the map live or holds its exclusive teardown claim.
     #[inline(always)]
     #[allow(unsafe_code)]
     pub(crate) unsafe fn slab(&self, h: &Handler) -> Option<View<'_, Slab>> {
-        let base = self.payload_in::<Slab>(h.offset, h.len)?;
+        let base = self.payload::<Slab>(h.offset, h.len)?;
         // Retain the allocation pointer. A pointer derived from &Slab cannot
         // address the aligned locks and payload that follow the header.
         let m = unsafe { View::<Slab>::from_region(base.cast(), h.len, 0)? };
         return_if!(m.offset & 7 != 0 || m.locks > super::hash::STRIPES, None);
-        return_if!(
-            m.offset < size_of::<Slab>() + m.locks * size_of::<ShmLock>(),
-            None
-        );
+        let header = size_of::<Slab>() + m.locks * size_of::<ShmLock>();
+        return_if!(m.offset < header, None);
         (m.plan.bytes <= h.len.checked_sub(m.offset)?).then_some(m)
     }
 }
@@ -121,10 +125,11 @@ pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
 impl Mapped {
     // Each span includes its length word. Merge free neighbours before splitting.
     // Publish the tail before setting the busy bit so owner death leaves a chain.
-    pub fn reserve(&self, bytes: usize, align: usize) -> Option<usize> {
+    #[allow(unsafe_code)]
+    pub fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.arena.end;
-        return_if!(!align.is_power_of_two() || align > size, None);
-        return_if!(bytes == 0 || bytes > size, None);
+        return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
+        let guard = self.lock.try_lock_bounded(255)?;
         let mut i = self.arena.start;
         while let Some(word) = self.word(i) {
             let mut span = word.load(Acquire) as usize;
@@ -149,6 +154,9 @@ impl Mapped {
                 }
                 word.store((used | 1) as u64, Release);
                 self.word(off - 8)?.store(i as u64, Relaxed);
+                drop(guard);
+                // The busy span is private until publication. Fault in its pages unlocked.
+                unsafe { self.offset(off).write_bytes(0, bytes) };
                 return Some(off);
             }
             i += span;
@@ -160,11 +168,9 @@ pub fn deallocate(p: *mut u8) {
     let Some(h) = mapped() else { return };
     let off = p.addr().wrapping_sub(h.offset(0).addr());
     return_if!(off < h.arena.start + 16 || off >= h.arena.end);
-    let Ok(_guard) = h.lock.acquire_with_retries(255) else {
-        return;
-    };
-    let Some(owner) = h.word(off - 8) else { return };
-    if let Some(word) = h.word(owner.load(Relaxed) as usize) {
+    let guard = h.lock.try_lock_bounded(255);
+    let owner = guard.as_ref().and_then(|_| h.word(off - 8));
+    if let Some(word) = owner.and_then(|o| h.word(o.load(Relaxed) as usize)) {
         word.store(word.load(Acquire) & !1, Release);
     }
 }
@@ -200,8 +206,7 @@ const NIL: u32 = u32::MAX;
 const FLAG_IM: u32 = 1; // Intermediate node: no value.
 const LOOKUP_ATTEMPTS: u32 = 8;
 record! { NodeHdr { child: [AtomicU32; 2], prefixlen: AtomicU32, flags: AtomicU32 } }
-const NODE_HDR_SIZE: usize = size_of::<NodeHdr>();
-const _: () = assert!(NODE_HDR_SIZE == 16);
+const _: () = assert!(size_of::<NodeHdr>() == 16);
 impl NodeHdr {
     fn intermediate(&self) -> bool {
         self.flags.load(Acquire) & FLAG_IM != 0
@@ -218,34 +223,30 @@ record! { Trie {
     val_off: usize, stride: usize, ring_off: usize,
 }, Default }
 impl Trie {
-    /// Checked geometry and total size; malformed parameters return `None`.
-    pub(crate) fn layout(plan: &crate::MapPlan) -> Option<(Self, usize)> {
-        let (key_size, value_size, max_entries) = (plan.key, plan.size, plan.entries);
+    /// As for the hash table, reserve returns private zeroed storage of the requested size.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn create(
+        p: &MapPlan,
+        reserve: impl FnOnce(usize) -> Result<Data, i32>,
+    ) -> Result<(), i32> {
+        let invalid = crate::INVALID;
         // Mirrors map_init and the public LPM creation limits.
-        return_if!(!(5..=4 + MAX_DATA as u32).contains(&key_size), None);
-        return_if!(value_size == 0 || max_entries == 0, None);
-        let data_size = key_size - 4;
-        let pool_size = max_entries.checked_mul(2)?;
-        let nodes_off = size_of::<Self>();
-        let val_off = align_up(NODE_HDR_SIZE + data_size as usize, 8)?;
-        let stride = align_up(val_off + value_size as usize, 8)?;
-        let ring_off = nodes_off.checked_add((pool_size as usize).checked_mul(stride)?)?;
-        let total = ring_off.checked_add((pool_size as usize).checked_mul(4)?)?;
-        let h = Self {
-            magic: TRIE_MAGIC,
-            root: NIL.into(),
-            value_size,
-            max_entries,
-            data_size,
-            max_prefixlen: data_size * 8,
-            pool_size,
-            nodes_off,
-            val_off,
-            stride,
-            ring_off,
-            ..Self::default()
-        };
-        Some((h, total))
+        return_if!(!(5..=4 + MAX_DATA as u32).contains(&p.key), Err(invalid));
+        return_if!(p.size == 0 || p.entries == 0, Err(invalid));
+        let pool = p.entries.checked_mul(2).ok_or(invalid)?;
+        let data = p.key - 4;
+        let value = (size_of::<NodeHdr>() + data as usize).next_multiple_of(8);
+        let stride = (value + p.size as usize).next_multiple_of(8);
+        let bytes = (pool as usize).checked_mul(stride + 4).ok_or(invalid)?;
+        let len = size_of::<Self>().checked_add(bytes).ok_or(invalid)?;
+        let base = reserve(len)?;
+        let h = unsafe { &mut *base.cast::<Self>() };
+        (h.magic, h.root) = (TRIE_MAGIC, NIL.into());
+        (h.value_size, h.max_entries, h.pool_size) = (p.size, p.entries, pool);
+        (h.data_size, h.max_prefixlen) = (data, data * 8);
+        (h.nodes_off, h.val_off, h.stride) = (size_of::<Self>(), value, stride);
+        h.ring_off = len - pool as usize * 4;
+        Ok(())
     }
 }
 #[inline(always)]
@@ -262,7 +263,7 @@ impl View<'_, Trie> {
         let off = self.node_offset(idx);
         // SAFETY: each stride holds an aligned header followed by data_size atomic key bytes.
         unsafe {
-            let data = self.slice(off + NODE_HDR_SIZE, self.data_size as usize)?;
+            let data = self.slice(off + size_of::<NodeHdr>(), self.data_size as usize)?;
             Some((idx, self.slice(off, 1)?.first()?, data))
         }
     }
@@ -383,53 +384,46 @@ impl View<'_, Trie> {
     ) -> i64 {
         let mut link = &self.root;
         let mut parent = None;
-        let (node, at, exact) = loop {
+        let (node, at, hit) = loop {
             let Some(node @ (idx, n, data)) = self.node(link.load(Relaxed)) else {
-                break (None, 0, false);
+                break (None, 0, None);
             };
             let plen = n.prefixlen.load(Relaxed);
             let at = atomic_prefix(data, key, plen.min(key_prefix));
             if at != plen as usize || plen == key_prefix {
-                break (Some(node), at, at == plen as usize);
+                break (Some(node), at, (at == plen as usize).then_some((idx, n)));
             }
-            parent = Some((link, idx, n));
-            link = &n.child[bit(key, at)];
+            let side = bit(key, at);
+            parent = Some((link, idx, n, &n.child[side ^ 1]));
+            link = &n.child[side];
         };
-        let hit = node.filter(|_| exact);
-        let Some(value) = value else {
-            let (idx, n, _) = some_or_return!(hit.filter(|(_, n, _)| !n.intermediate()), -ENOENT);
+        let count = self.n_entries.load(Relaxed);
+        if let Some((idx, n)) = hit.filter(|(_, n)| !n.intermediate()) {
+            if let Some(value) = value {
+                return_if!(!replace, -EEXIST);
+                some_or_return!(self.value(idx), -EINVAL).copy(value);
+                return 0;
+            }
             let [left, right] = n.child.each_ref().map(|c| c.load(Relaxed));
-            let branching = left != NIL && right != NIL;
+            let branching = left.max(right) != NIL;
             let child = left.min(right); // NIL sorts last.
-            let parent = parent.filter(|(_, _, n)| child == NIL && n.intermediate());
-            if branching {
-                // Keep the branching prefix, dropping only its value.
-                n.flags.store(FLAG_IM, Release);
-            } else if let Some((link, _, parent)) = parent {
-                let sibling = usize::from(parent.child[0].load(Relaxed) == idx);
-                link.store(parent.child[sibling].load(Relaxed), Release);
-            } else {
-                link.store(child, Release);
+            let parent = parent.filter(|(_, _, n, _)| child == NIL && n.intermediate());
+            // Keep a branching prefix, or promote the remaining child or sibling.
+            match parent {
+                Some((incoming, _, _, sibling)) => incoming.store(sibling.load(Relaxed), Release),
+                None if branching => n.flags.store(FLAG_IM, Release),
+                None => link.store(child, Release),
             }
             // Restore capacity before a dying writer can publish either node for reuse.
-            let count = self.n_entries.load(Relaxed);
             self.n_entries.store(count - 1, Release);
-            if let Some((_, p, _)) = parent {
-                self.free(p);
-            }
-            if !branching {
+            let retired = [parent.map(|p| p.1), (!branching).then_some(idx)];
+            for idx in retired.into_iter().flatten() {
                 self.free(idx);
             }
 
             return 0;
-        };
-        if let Some((idx, _, _)) = hit.filter(|(_, n, _)| !n.intermediate()) {
-            return_if!(!replace, -EEXIST);
-            some_or_return!(self.value(idx), -EINVAL).copy(value);
-            return 0;
         }
-        return_if!(!insert, -ENOENT);
-        let count = self.n_entries.load(Relaxed);
+        let value = some_or_return!(value.filter(|_| insert), -ENOENT);
         return_if!(count >= self.max_entries as u64, -ENOSPC);
 
         // Initialize both links once, before publishing the node.
@@ -443,9 +437,9 @@ impl View<'_, Trie> {
             ShmSlice(data).store(key);
             Some(idx)
         };
-        let (link, top) = if let Some((idx, n, _)) = hit {
-            some_or_return!(self.value(idx), -EINVAL).copy(value);
-            (&n.flags, 0) // Promote an intermediate node in place.
+        let (leaf, top) = if let Some((idx, n)) = hit {
+            link = &n.flags; // Promote an intermediate node in place.
+            (idx, 0)
         } else {
             let mut children = [NIL; 2];
             if let Some((idx, _, data)) = node.filter(|_| at == key_prefix as usize) {
@@ -454,18 +448,20 @@ impl View<'_, Trie> {
                 children[((byte >> (7 - at % 8)) & 1) as usize] = idx;
             }
             let leaf = some_or_return!(build(key_prefix, 0, children), -ENOMEM);
-            some_or_return!(self.value(leaf), -EINVAL).copy(value);
-            let mut top = leaf;
-            if let Some((idx, _, _)) = node.filter(|_| at < key_prefix as usize) {
+            let top = if let Some((idx, _, _)) = node.filter(|_| at < key_prefix as usize) {
                 let mut links = [idx; 2];
                 links[bit(key, at)] = leaf;
-                top = some_or_return!(build(at as u32, FLAG_IM, links), {
+                some_or_return!(build(at as u32, FLAG_IM, links), {
                     self.free(leaf);
                     -ENOMEM
-                });
-            }
-            (link, top)
+                })
+            } else {
+                leaf
+            };
+            (leaf, top)
         };
+        some_or_return!(self.value(leaf), -EINVAL).copy(value);
+
         // The caller serializes writers. Count before publishing so an
         // interrupted insertion can only overcount, never exceed capacity.
         self.n_entries.store(count + 1, Relaxed);

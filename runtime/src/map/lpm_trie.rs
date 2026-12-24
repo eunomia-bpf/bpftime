@@ -70,10 +70,3 @@ impl View<'_, Trie> {
         self.modify(key, prefix, value, flags != BPF_EXIST, flags != BPF_NOEXIST)
     }
 }
-#[cfg(test)]
-#[allow(unsafe_code)]
-pub(crate) unsafe fn entry_count(base: Data) -> u64 {
-    unsafe { View::<Trie>::new(base) }.map_or(0, |h| {
-        h.n_entries.load(core::sync::atomic::Ordering::Relaxed)
-    })
-}

@@ -246,7 +246,13 @@ fn missing_storage_fails_before_access() {
         );
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
-        assert!(hash::lookup(null_mut(), &1, null_mut(), false).is_null());
+        assert!(hash::lookup(
+            sys::View::from_region(null_mut(), 0, 0),
+            &1,
+            null_mut(),
+            false
+        )
+        .is_null());
         let empty = Slab::default();
         let empty = sys::View::<Slab>::from_region(
             (&raw const empty).cast_mut().cast(),
