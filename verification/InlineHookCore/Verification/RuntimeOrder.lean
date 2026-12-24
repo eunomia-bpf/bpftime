@@ -181,4 +181,70 @@ theorem linux_flags_before_address_2 :
   · exact [0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
   · decide +kernel
 
+-- Linux target coverage shares the same control-flow bodies.
+theorem guard_before_callback_linux :
+    Requires route_2 37 "Indirect" "core::sync::atomic::store" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+      20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+      40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55]
+  · decide +kernel
+
+theorem header_before_visit_arm :
+    Requires got_find_2 25 "verihook::got::visit" "verihook::engine::got::header_address" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+      31, 32, 33, 34, 35, 36, 37, 38, 39]
+  · decide +kernel
+
+theorem install_query_before_reinstall :
+    Requires os_quiesce_install 19 "core::result::map_err" "verihook::os::quiesce::action" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 35, 37, 38]
+  · decide +kernel
+
+theorem install_query_before_reinstall_2 :
+    Requires os_quiesce_install_2 19 "core::result::map_err" "verihook::os::quiesce::action" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 35, 37, 38]
+  · decide +kernel
+
+theorem install_action_after_probe :
+    Requires os_quiesce_install 13 "verihook::os::quiesce::action" "core::iter::adapters::rev::next" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 38]
+  · decide +kernel
+
+theorem open_before_close :
+    Requires os_with_proc 8 "verihook::os::syscall" "verihook::engine::abi::open_args" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 17, 18, 19]
+  · decide +kernel
+
+theorem read_before_unmap :
+    Requires os_with_maps 5 "verihook::os::unmap" "verihook::os::read_proc" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 12, 13, 14, 15, 16, 17, 18]
+  · decide +kernel
+
+theorem take_before_release :
+    Requires toggle_2 22 "verihook::release" "verihook::engine::registry::take" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
+  · decide +kernel
+
+theorem take_before_release_darwin :
+    Requires toggle 22 "verihook::release" "verihook::engine::registry::take" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
+  · decide +kernel
+
+theorem change_before_disable :
+    Requires toggle_2 10 "verihook::change" "verihook::engine::lifecycle::toggle" := by
+  refine ⟨by decide +kernel, fun _ path => precedes _ _ _ ?_ ?_ path⟩
+  · exact [0, 1, 2, 3, 4, 5, 42, 43, 44, 45, 46, 47]
+  · decide +kernel
+
 end Flow.Runtime

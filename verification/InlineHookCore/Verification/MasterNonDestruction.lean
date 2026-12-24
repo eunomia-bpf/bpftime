@@ -82,7 +82,7 @@ theorem footprint (m : Memory) (w : PatchWindow) (data : BitVec (w.len * 8)) :
 def Permissions (h : Hook) (restore : Bool) :=
   abi.RW &&& 4#usize = 0#usize ∧ abi.RX &&& 2#usize = 0#usize ∧
   (h.got = 0#usize → abi.text_write h.plan.live restore =
-    ok (if h.plan.live && !restore then 7#usize else 3#usize))
+    ok (if h.plan.live then 7#usize else 3#usize))
 
 theorem permissions (h : Hook) (restore : Bool) : Permissions h restore := by
   obtain ⟨a,b,c⟩ := text_wx h.plan.live restore

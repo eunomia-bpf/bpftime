@@ -675,17 +675,15 @@ def abi.accepted_address
   else ok false
 
 /-- [inline_hook_core::abi::text_write]:
-    Source: 'src/engine/abi.rs', lines 97:0-103:1
+    Source: 'src/engine/abi.rs', lines 98:0-105:1
     Visibility: public -/
 def abi.text_write (live : Bool) (restore : Bool) : RustM Std.Usize := do
   if live
-  then if restore
-       then ok abi.RW
-       else ok abi.RWX
+  then ok abi.RWX
   else ok abi.RW
 
 /-- [inline_hook_core::abi::slot_write]:
-    Source: 'src/engine/abi.rs', lines 105:0-111:1
+    Source: 'src/engine/abi.rs', lines 107:0-113:1
     Visibility: public -/
 def abi.slot_write
   (permissions : Std.Usize) : RustM (core.result.Result Bool Error) := do
@@ -695,7 +693,7 @@ def abi.slot_write
   | _ => ok (core.result.Result.Err Error.Unsupported)
 
 /-- [inline_hook_core::abi::mach_protection]:
-    Source: 'src/engine/abi.rs', lines 113:0-119:1
+    Source: 'src/engine/abi.rs', lines 115:0-121:1
     Visibility: public -/
 def abi.mach_protection
   (flags : Std.Usize) (copy : Bool) : RustM Std.Usize := do
@@ -708,7 +706,7 @@ def abi.mach_protection
   else ok flags
 
 /-- [inline_hook_core::abi::revert]:
-    Source: 'src/engine/abi.rs', lines 121:0-129:1
+    Source: 'src/engine/abi.rs', lines 123:0-131:1
     Visibility: public -/
 def abi.revert
   (flags : Std.Usize) (observed : Std.Usize) :
@@ -725,7 +723,7 @@ def abi.revert
       else ok (core.option.Option.Some abi.READ)
 
 /-- [inline_hook_core::abi::check_leave]:
-    Source: 'src/engine/abi.rs', lines 131:0-139:1
+    Source: 'src/engine/abi.rs', lines 133:0-141:1
     Visibility: public -/
 def abi.check_leave
   (rc : Std.Isize) (status : Std.Usize) :
@@ -762,14 +760,14 @@ def abi.check_leave
     else ok (core.result.Result.Ok ())
 
 /-- [inline_hook_core::abi::osxsave]:
-    Source: 'src/engine/abi.rs', lines 141:0-143:1
+    Source: 'src/engine/abi.rs', lines 143:0-145:1
     Visibility: public -/
 def abi.osxsave (ecx : Std.U32) : RustM Bool := do
   let i ← lift (ecx &&& 134217728#u32)
   ok (i != 0#u32)
 
 /-- [inline_hook_core::abi::xsave_mask]:
-    Source: 'src/engine/abi.rs', lines 145:0-151:1
+    Source: 'src/engine/abi.rs', lines 147:0-153:1
     Visibility: public -/
 def abi.xsave_mask (ecx : Std.U32) (xcr0 : Std.U32) : RustM Std.U32 := do
   let b ← abi.osxsave ecx
@@ -778,44 +776,44 @@ def abi.xsave_mask (ecx : Std.U32) (xcr0 : Std.U32) : RustM Std.U32 := do
   else ok 0#u32
 
 /-- [inline_hook_core::abi::FRAME_X86]
-    Source: 'src/engine/abi.rs', lines 166:0-166:33
+    Source: 'src/engine/abi.rs', lines 168:0-168:33
     Visibility: public -/
 @[global_simps, irreducible] def abi.FRAME_X86 : Std.Usize := 256#usize
 
 /-- [inline_hook_core::abi::FRAME_ARM]
-    Source: 'src/engine/abi.rs', lines 167:0-167:33
+    Source: 'src/engine/abi.rs', lines 169:0-169:33
     Visibility: public -/
 @[global_simps, irreducible] def abi.FRAME_ARM : Std.Usize := 800#usize
 
 /-- [inline_hook_core::abi::RETURN_PC]
-    Source: 'src/engine/abi.rs', lines 168:0-168:31
+    Source: 'src/engine/abi.rs', lines 170:0-170:31
     Visibility: public -/
 @[global_simps, irreducible] def abi.RETURN_PC : Std.Usize := 4#usize
 
 /-- [inline_hook_core::abi::STACK_RETURN]
-    Source: 'src/engine/abi.rs', lines 169:0-169:34
+    Source: 'src/engine/abi.rs', lines 171:0-171:34
     Visibility: public -/
 @[global_simps, irreducible] def abi.STACK_RETURN : Std.Usize := 1#usize
 
 /-- [inline_hook_core::abi::STACK_FRAME_BYTES]
-    Source: 'src/engine/abi.rs', lines 170:0-170:40
+    Source: 'src/engine/abi.rs', lines 172:0-172:40
     Visibility: public -/
 @[global_simps, irreducible] def abi.STACK_FRAME_BYTES : Std.Usize := 16#usize
 
 /-- [inline_hook_core::abi::is_return]:
-    Source: 'src/engine/abi.rs', lines 173:0-175:1
+    Source: 'src/engine/abi.rs', lines 175:0-177:1
     Visibility: public -/
 def abi.is_return (site : Std.Usize) : RustM Bool := do
   ok (site <= abi.STACK_RETURN)
 
 /-- [inline_hook_core::abi::is_stack_return]:
-    Source: 'src/engine/abi.rs', lines 178:0-180:1
+    Source: 'src/engine/abi.rs', lines 180:0-182:1
     Visibility: public -/
 def abi.is_stack_return (site : Std.Usize) : RustM Bool := do
   ok (site = abi.STACK_RETURN)
 
 /-- [inline_hook_core::abi::fast_frame]:
-    Source: 'src/engine/abi.rs', lines 201:0-226:1
+    Source: 'src/engine/abi.rs', lines 203:0-228:1
     Visibility: public -/
 def abi.fast_frame
   (arm : Bool) (entry : Bool) (vector : Bool) :
@@ -847,7 +845,7 @@ def abi.fast_frame
     else ok (args, result, 16#usize)
 
 /-- [inline_hook_core::abi::fast_sp_offset]:
-    Source: 'src/engine/abi.rs', lines 183:0-193:1
+    Source: 'src/engine/abi.rs', lines 185:0-195:1
     Visibility: public -/
 def abi.fast_sp_offset
   (arm : Bool) (entry : Bool) (vector : Bool) (stack_return : Bool) :
@@ -861,32 +859,32 @@ def abi.fast_sp_offset
        ok i
 
 /-- [inline_hook_core::abi::FAST_LINK]
-    Source: 'src/engine/abi.rs', lines 194:0-194:31
+    Source: 'src/engine/abi.rs', lines 196:0-196:31
     Visibility: public -/
 @[global_simps, irreducible] def abi.FAST_LINK : Std.Usize := 9#usize
 
 /-- [inline_hook_core::abi::ARM_LINK]
-    Source: 'src/engine/abi.rs', lines 195:0-195:31
+    Source: 'src/engine/abi.rs', lines 197:0-197:31
     Visibility: public -/
 @[global_simps, irreducible] def abi.ARM_LINK : Std.Usize := 30#usize
 
 /-- [inline_hook_core::abi::ARM_CARRIER]
-    Source: 'src/engine/abi.rs', lines 196:0-196:34
+    Source: 'src/engine/abi.rs', lines 198:0-198:34
     Visibility: public -/
 @[global_simps, irreducible] def abi.ARM_CARRIER : Std.Usize := 28#usize
 
 /-- [inline_hook_core::abi::X86_CARRIER]
-    Source: 'src/engine/abi.rs', lines 197:0-197:33
+    Source: 'src/engine/abi.rs', lines 199:0-199:33
     Visibility: public -/
 @[global_simps, irreducible] def abi.X86_CARRIER : Std.Usize := 0#usize
 
 /-- [inline_hook_core::abi::X86_RESULT]
-    Source: 'src/engine/abi.rs', lines 198:0-198:33
+    Source: 'src/engine/abi.rs', lines 200:0-200:33
     Visibility: public -/
 @[global_simps, irreducible] def abi.X86_RESULT : Std.Usize := 13#usize
 
 /-- [inline_hook_core::abi::intel_context]:
-    Source: 'src/engine/abi.rs', lines 229:0-238:1
+    Source: 'src/engine/abi.rs', lines 231:0-240:1
     Visibility: public -/
 def abi.intel_context
   (c : abi.Context) (r : Array Std.U64 16#usize) (sp : Std.U64)
@@ -937,7 +935,7 @@ def abi.intel_context
     }
 
 /-- [inline_hook_core::abi::select]:
-    Source: 'src/engine/abi.rs', lines 242:0-248:1
+    Source: 'src/engine/abi.rs', lines 244:0-250:1
     Visibility: public -/
 def abi.select
   (mode : Std.U64) (full : Std.Usize) (fast : Std.Usize) (integer : Std.Usize)
@@ -950,21 +948,21 @@ def abi.select
   | _ => ok full
 
 /-- [inline_hook_core::abi::INTEL_ARGS]
-    Source: 'src/engine/abi.rs', lines 251:0-251:55
+    Source: 'src/engine/abi.rs', lines 253:0-253:55
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.INTEL_ARGS : Array Std.Usize 6#usize :=
   Array.make 6#usize [ 5#usize, 4#usize, 1#usize, 10#usize, 8#usize, 9#usize ]
 
 /-- [inline_hook_core::abi::ARM_ARGS]
-    Source: 'src/engine/abi.rs', lines 252:0-252:52
+    Source: 'src/engine/abi.rs', lines 254:0-254:52
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.ARM_ARGS : Array Std.Usize 6#usize :=
   Array.make 6#usize [ 0#usize, 1#usize, 2#usize, 3#usize, 4#usize, 5#usize ]
 
 /-- [inline_hook_core::abi::open_args]:
-    Source: 'src/engine/abi.rs', lines 254:0-256:1
+    Source: 'src/engine/abi.rs', lines 256:0-258:1
     Visibility: public -/
 def abi.open_args
   («name» : Std.Usize) : RustM (Array Std.Usize 6#usize) := do
@@ -975,7 +973,7 @@ def abi.open_args
       ])
 
 /-- [inline_hook_core::abi::cache_lines]:
-    Source: 'src/engine/abi.rs', lines 258:0-262:1
+    Source: 'src/engine/abi.rs', lines 260:0-264:1
     Visibility: public -/
 def abi.cache_lines (ctr : Std.Usize) : RustM (Std.Usize × Std.Usize) := do
   let i ← ctr >>> 16#i32
@@ -986,7 +984,7 @@ def abi.cache_lines (ctr : Std.Usize) : RustM (Std.Usize × Std.Usize) := do
   ok (i1, i2)
 
 /-- [inline_hook_core::abi::read_step]:
-    Source: 'src/engine/abi.rs', lines 284:0-298:1
+    Source: 'src/engine/abi.rs', lines 286:0-300:1
     Visibility: public -/
 def abi.read_step
   («at» : Std.Usize) (capacity : Std.Usize) (result : Std.Isize) (all : Bool)
@@ -1031,7 +1029,7 @@ def abi.read_step
                else ok (abi.Read.Done «end»)
 
 /-- [inline_hook_core::abi::signal_args]:
-    Source: 'src/engine/abi.rs', lines 301:0-303:1
+    Source: 'src/engine/abi.rs', lines 303:0-305:1
     Visibility: public -/
 def abi.signal_args
   (how : Std.Usize) (set : Std.Usize) (old : Std.Usize) :
@@ -1040,7 +1038,7 @@ def abi.signal_args
   ok (Array.make 6#usize [ how, set, old, abi.SIGSET_SIZE, 0#usize, 0#usize ])
 
 /-- [inline_hook_core::abi::fast_gpr]:
-    Source: 'src/engine/abi.rs', lines 306:0-312:1
+    Source: 'src/engine/abi.rs', lines 308:0-314:1
     Visibility: public -/
 def abi.fast_gpr (arm : Bool) : RustM (Std.Usize × Std.Usize) := do
   if arm
@@ -1048,7 +1046,7 @@ def abi.fast_gpr (arm : Bool) : RustM (Std.Usize × Std.Usize) := do
   else ok (6#usize, 7#usize)
 
 /-- [inline_hook_core::abi::sigprocmask]:
-    Source: 'src/engine/abi.rs', lines 314:0-320:1
+    Source: 'src/engine/abi.rs', lines 316:0-322:1
     Visibility: public -/
 def abi.sigprocmask (arm : Bool) : RustM Std.Usize := do
   if arm
@@ -1119,7 +1117,7 @@ def layout.pages
   else ok (core.result.Result.Err Error.Invalid)
 
 /-- [inline_hook_core::abi::{inline_hook_core::abi::VerifiedProtect}::new]:
-    Source: 'src/engine/abi.rs', lines 331:4-349:5
+    Source: 'src/engine/abi.rs', lines 333:4-351:5
     Visibility: public -/
 def abi.VerifiedProtect.new
   («at» : Std.Usize) (len : Std.Usize) (flags : Std.Usize) (lo : Std.Usize)
@@ -1157,28 +1155,28 @@ def abi.VerifiedProtect.new
   | core.result.Result.Err _ => ok core.option.Option.None
 
 /-- [inline_hook_core::abi::{inline_hook_core::abi::VerifiedProtect}::addr]:
-    Source: 'src/engine/abi.rs', lines 351:4-353:5
+    Source: 'src/engine/abi.rs', lines 353:4-355:5
     Visibility: public -/
 def abi.VerifiedProtect.impl.addr
   (self : abi.VerifiedProtect) : RustM Std.Usize := do
   ok self.addr
 
 /-- [inline_hook_core::abi::{inline_hook_core::abi::VerifiedProtect}::size]:
-    Source: 'src/engine/abi.rs', lines 354:4-356:5
+    Source: 'src/engine/abi.rs', lines 356:4-358:5
     Visibility: public -/
 def abi.VerifiedProtect.impl.size
   (self : abi.VerifiedProtect) : RustM Std.Usize := do
   ok self.size
 
 /-- [inline_hook_core::abi::{inline_hook_core::abi::VerifiedProtect}::flags]:
-    Source: 'src/engine/abi.rs', lines 357:4-359:5
+    Source: 'src/engine/abi.rs', lines 359:4-361:5
     Visibility: public -/
 def abi.VerifiedProtect.impl.flags
   (self : abi.VerifiedProtect) : RustM Std.Usize := do
   ok self.flags
 
 /-- [inline_hook_core::abi::page_disjoint]:
-    Source: 'src/engine/abi.rs', lines 363:0-365:1
+    Source: 'src/engine/abi.rs', lines 365:0-367:1
     Visibility: public -/
 def abi.page_disjoint
   («at» : Std.Usize) (len : Std.Usize) (lo : Std.Usize) (hi : Std.Usize)
@@ -1189,123 +1187,123 @@ def abi.page_disjoint
   core.option.Option.is_some o
 
 /-- [inline_hook_core::abi::RT_SIGACTION]
-    Source: 'src/engine/abi.rs', lines 368:0-368:47
+    Source: 'src/engine/abi.rs', lines 370:0-370:47
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.RT_SIGACTION : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 13#usize, 134#usize ]
 
 /-- [inline_hook_core::abi::GETPID]
-    Source: 'src/engine/abi.rs', lines 369:0-369:41
+    Source: 'src/engine/abi.rs', lines 371:0-371:41
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.GETPID : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 39#usize, 172#usize ]
 
 /-- [inline_hook_core::abi::GETTID]
-    Source: 'src/engine/abi.rs', lines 370:0-370:42
+    Source: 'src/engine/abi.rs', lines 372:0-372:42
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.GETTID : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 186#usize, 178#usize ]
 
 /-- [inline_hook_core::abi::GETDENTS64]
-    Source: 'src/engine/abi.rs', lines 371:0-371:45
+    Source: 'src/engine/abi.rs', lines 373:0-373:45
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.GETDENTS64 : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 217#usize, 61#usize ]
 
 /-- [inline_hook_core::abi::TGKILL]
-    Source: 'src/engine/abi.rs', lines 372:0-372:42
+    Source: 'src/engine/abi.rs', lines 374:0-374:42
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.TGKILL : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 234#usize, 131#usize ]
 
 /-- [inline_hook_core::abi::FUTEX]
-    Source: 'src/engine/abi.rs', lines 373:0-373:40
+    Source: 'src/engine/abi.rs', lines 375:0-375:40
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.FUTEX : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 202#usize, 98#usize ]
 
 /-- [inline_hook_core::abi::CLOCK_GETTIME]
-    Source: 'src/engine/abi.rs', lines 374:0-374:49
+    Source: 'src/engine/abi.rs', lines 376:0-376:49
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.CLOCK_GETTIME : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 228#usize, 113#usize ]
 
 /-- [inline_hook_core::abi::SCHED_YIELD]
-    Source: 'src/engine/abi.rs', lines 375:0-375:46
+    Source: 'src/engine/abi.rs', lines 377:0-377:46
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.SCHED_YIELD : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 24#usize, 124#usize ]
 
 /-- [inline_hook_core::abi::SIGNAL_PC]
-    Source: 'src/engine/abi.rs', lines 377:0-377:45
+    Source: 'src/engine/abi.rs', lines 379:0-379:45
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.SIGNAL_PC : Array Std.Usize 2#usize :=
   Array.make 2#usize [ 168#usize, 440#usize ]
 
 /-- [inline_hook_core::abi::SA_SIGINFO]
-    Source: 'src/engine/abi.rs', lines 378:0-378:32
+    Source: 'src/engine/abi.rs', lines 380:0-380:32
     Visibility: public -/
 @[global_simps, irreducible] def abi.SA_SIGINFO : Std.Usize := 4#usize
 
 /-- [inline_hook_core::abi::SA_RESTART]
-    Source: 'src/engine/abi.rs', lines 379:0-379:41
+    Source: 'src/engine/abi.rs', lines 381:0-381:41
     Visibility: public -/
 @[global_simps, irreducible] def abi.SA_RESTART : Std.Usize := 268435456#usize
 
 /-- [inline_hook_core::abi::SA_RESTORER]
-    Source: 'src/engine/abi.rs', lines 380:0-380:42
+    Source: 'src/engine/abi.rs', lines 382:0-382:42
     Visibility: public -/
 @[global_simps, irreducible] def abi.SA_RESTORER : Std.Usize := 67108864#usize
 
 /-- [inline_hook_core::abi::FUTEX_WAIT_PRIVATE]
-    Source: 'src/engine/abi.rs', lines 381:0-381:42
+    Source: 'src/engine/abi.rs', lines 383:0-383:42
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.FUTEX_WAIT_PRIVATE : Std.Usize := 128#usize
 
 /-- [inline_hook_core::abi::FUTEX_WAKE_PRIVATE]
-    Source: 'src/engine/abi.rs', lines 382:0-382:42
+    Source: 'src/engine/abi.rs', lines 384:0-384:42
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.FUTEX_WAKE_PRIVATE : Std.Usize := 129#usize
 
 /-- [inline_hook_core::abi::ESRCH]
-    Source: 'src/engine/abi.rs', lines 383:0-383:28
+    Source: 'src/engine/abi.rs', lines 385:0-385:28
     Visibility: public -/
 @[global_simps, irreducible] def abi.ESRCH : Std.Isize := (-3)#isize
 
 /-- [inline_hook_core::abi::AT_HWCAP2]
-    Source: 'src/engine/abi.rs', lines 384:0-384:32
+    Source: 'src/engine/abi.rs', lines 386:0-386:32
     Visibility: public -/
 @[global_simps, irreducible] def abi.AT_HWCAP2 : Std.Usize := 26#usize
 
 /-- [inline_hook_core::abi::HWCAP2_BTI]
-    Source: 'src/engine/abi.rs', lines 385:0-385:38
+    Source: 'src/engine/abi.rs', lines 387:0-387:38
     Visibility: public -/
 @[global_simps, irreducible]
 def abi.HWCAP2_BTI : RustM Std.Usize := 1#usize <<< 17#i32
 
 /-- [inline_hook_core::abi::PROT_BTI]
-    Source: 'src/engine/abi.rs', lines 386:0-386:33
+    Source: 'src/engine/abi.rs', lines 388:0-388:33
     Visibility: public -/
 @[global_simps, irreducible] def abi.PROT_BTI : Std.Usize := 16#usize
 
 /-- [inline_hook_core::abi::EIO]
-    Source: 'src/engine/abi.rs', lines 387:0-387:24
+    Source: 'src/engine/abi.rs', lines 389:0-389:24
     Visibility: public -/
 @[global_simps, irreducible] def abi.EIO : Std.I32 := (-5)#i32
 
 /-- [inline_hook_core::abi::linux_flags]:
-    Source: 'src/engine/abi.rs', lines 391:0-397:1
+    Source: 'src/engine/abi.rs', lines 393:0-399:1
     Visibility: public -/
 def abi.linux_flags
   (flags : Std.Usize) (guarded : Bool) : RustM Std.Usize := do

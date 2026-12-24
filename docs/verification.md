@@ -84,8 +84,9 @@ The only logical dependencies reported for this theorem are `propext`,
   backup and the outcome of protection and pointer exchange operations.
   Fresh mappings, stack spills, TLS and output arguments are separate.
 * Generated pages use RW and RX masks. The extracted permission policy
-  selects RW for quiescent text changes and restoration. Live text install
-  requests RWX. Failed restoration can prolong that exposure until recovery.
+  selects RW for quiescent text changes and restoration. Live text writes
+  and restores stay executable under RWX. Failed restoration can prolong
+  that exposure until recovery.
   A failed post-write restore retains a disabled handle. The theorem checks
   mask selection. Kernel enforcement of the requested access remains trusted.
 * Every install and reclaim step carries a successful extracted preflight
@@ -780,8 +781,8 @@ disjoint from host allocator state and errno. Linux procfs reads use
 O_CLOEXEC and temporary mappings of 1 MiB for maps and 32 MiB for smaps
 on BTI-capable Linux AArch64. Kernel behavior, loader pointer validity and
 system-library internals remain trusted.
-Quiescent text writes and fresh code use RW then RX. Live installation
-explicitly requires transient RWX. On x86-64, aligned 5–8 byte single-instruction
+Quiescent text writes and fresh code use RW then RX. Live installation and
+its restoration explicitly require transient RWX. On x86-64, aligned 5–8 byte single-instruction
 windows publish via one hardware-atomic qword store (`AtomicSafe`, zero caller
 quiescence obligation). For Linux cooperative publication on either ISA,
 `CompleteSnapshot` requires exactly one saved PC per live thread other than

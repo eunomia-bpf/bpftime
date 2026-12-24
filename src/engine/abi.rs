@@ -93,9 +93,11 @@ pub fn accepted_address(result: usize, hint: usize, exact: bool) -> bool {
     result != 0 && (!exact || result == hint)
 }
 
-/// Only live text replacement requires a temporary executable write.
+/// Live text stays executable through write and restore; quiescent text
+/// changes use non-executable RW.
 pub fn text_write(live: bool, restore: bool) -> usize {
-    if live && !restore {
+    let _ = restore;
+    if live {
         RWX
     } else {
         RW

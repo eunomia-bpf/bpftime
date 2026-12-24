@@ -158,9 +158,9 @@ theorem map_private : abi.map_flags true = ok 1048610#usize ∧ abi.map_flags fa
   simp [abi.map_flags]
 
 theorem text_wx (live restore : Bool) :
-    abi.text_write live restore = ok (if live && !restore then 7#usize else 3#usize) ∧
+    abi.text_write live restore = ok (if live then 7#usize else 3#usize) ∧
     abi.RW &&& 4#usize = 0#usize ∧ abi.RX &&& 2#usize = 0#usize := by
-  cases live <;> cases restore <;> simp [abi.text_write,abi.RWX,abi.RW,abi.RX] <;> decide +kernel
+  cases live <;> simp [abi.text_write,abi.RWX,abi.RW,abi.RX] <;> decide +kernel
 
 theorem relro (p : Usize) (change : Bool) (h : abi.slot_write p = ok (.Ok change)) :
     (p.val = 1 ∧ change = true) ∨ (p.val = 3 ∧ change = false) := by

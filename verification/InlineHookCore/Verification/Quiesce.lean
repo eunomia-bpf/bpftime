@@ -98,14 +98,14 @@ theorem poisoned (e : I32) :
   split <;> simp_all
   contradiction
 
--- The modifier cannot grant execute to RW data. The temporary RWX exception
--- is confined to a live store. Reclamation and ordinary writes use RW.
+-- The modifier cannot grant execute to RW data. A live target keeps execute
+-- through write and restore; quiescent reclamation alone uses RW.
 theorem write_flags (live restore guarded : Bool) :
     (do let f ← abi.text_write live restore; abi.linux_flags f guarded) =
-      ok (if live && !restore then if guarded then 23#usize else 7#usize else 3#usize) := by
-  cases live <;> cases restore <;> cases guarded <;>
-    simp [abi.text_write, abi.linux_flags, abi.RW, abi.RWX, abi.PROT_BTI]
-  rfl
+      ok (if live then if guarded then 23#usize else 7#usize else 3#usize) := by
+  cases live <;> cases guarded
+  all_goals simp [abi.text_write, abi.linux_flags, abi.RW, abi.RWX, abi.PROT_BTI]
+  decide +kernel
 
 theorem rx_flags (guarded : Bool) :
     abi.linux_flags abi.RX guarded = ok (if guarded then 21#usize else 5#usize) ∧
