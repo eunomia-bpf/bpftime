@@ -15,11 +15,12 @@ fixture!(
     inline_values_are_distinct_stable_and_shared,
     || unsafe {
         let (a, b) = (ip(32, [10, 0, 0, 1]), ip(32, [10, 0, 0, 2]));
-        for size in [1, 64, 256, 2048] {
-            create(FD, attr(LPM_TRIE, 8, size, 64));
+        let maps = [1, 64, 256, 2048].map(|n| attr(LPM_TRIE, 8, n, 64));
+        each_map(maps, |map| {
+            let size = map.value_size;
             let store = |key: &[u32; 2], seed: u8| {
                 let bytes: Vec<_> = (0..size).map(|i| seed.wrapping_add(i as u8)).collect();
-                assert_eq!(put(FD, key, &bytes[..], ANY, false), 0);
+                assert_put_any(FD, key, &bytes[..], false);
                 bytes
             };
             let (va, vb) = (store(&a, 7), store(&b, 99));
@@ -35,8 +36,7 @@ fixture!(
             assert_eq!(other.join().unwrap(), first as usize);
             let updated = store(&a, 55);
             assert_eq!(bytes(first), updated);
-            bpftime_close(FD);
-        }
+        });
         create(FD, attr(LPM_TRIE, 8, 32, 64));
         bpftime_destroy_global_shm();
         run_child(0, || {
@@ -45,7 +45,7 @@ fixture!(
             assert!(is_map(FD));
             let k = ip(24, [192, 168, 1, 0]);
             let v = core::array::from_fn::<_, 32, _>(|i| 17 + i as u8);
-            assert_eq!(put(FD, &k, &v, ANY, false), 0);
+            assert_put_any(FD, &k, &v, false);
             let p = lookup(FD, &k, false);
             assert_eq!(read::<[u8; 32]>(p), v);
         });
@@ -92,7 +92,7 @@ fixture!(in_shm, prefix_boundaries_and_first_key, || unsafe {
 
 fixture!(in_shm, lock_free_lookup_during_prefix_churn, || unsafe {
     create(FD, attr(LPM_TRIE, 8, 4, 1024));
-    let add = |k, v: u32| assert_eq!(put(FD, &k, &v, ANY, false), 0);
+    let add = |k, v: u32| assert_put_any(FD, &k, &v, false);
     add(ip(8, [10, 0, 0, 0]), 8);
     add(ip(16, [10, 1, 0, 0]), 16);
     let churn = [
@@ -109,7 +109,7 @@ fixture!(in_shm, lock_free_lookup_during_prefix_churn, || unsafe {
     ];
     let skips = bpftime_shm_lock_trylock_skips();
     let seen = AtomicBool::new(false);
-    let read_prefixes = |_| {
+    let reader = |_| {
         for (k, allowed) in &probes {
             let start = Instant::now();
             let v = read::<u32>(lookup(FD, k, false));
@@ -123,16 +123,15 @@ fixture!(in_shm, lock_free_lookup_during_prefix_churn, || unsafe {
         }
         seen.store(true, Relaxed);
     };
-    race(4, read_prefixes, || {
-        for round in 0..20_000 {
+    race(4, reader, || {
+        let mut order = churn.each_ref();
+        for _ in 0..20_000 {
             for (k, v) in churn {
                 add(k, v)
             }
-            let erase = |(k, _)| assert_eq!(delete(FD, &k, false), 0);
-            if round % 2 == 1 {
-                churn.into_iter().for_each(erase);
-            } else {
-                churn.into_iter().rev().for_each(erase);
+            order.reverse();
+            for (k, _) in order {
+                assert_eq!(delete(FD, k, false), 0);
             }
         }
     });
@@ -145,16 +144,13 @@ fixture!(in_shm, lock_free_lookup_during_prefix_churn, || unsafe {
 fixture!(in_shm, same_process_readers_and_wide_keys, || unsafe {
     create(FD, attr(LPM_TRIE, 8, 4, 100));
     let sub = ip(24, [192, 168, 1, 0]);
-    assert_eq!(put(FD, &ip(16, [192, 168, 0, 0]), &1, ANY, true), 0);
-    assert_eq!(put(FD, &sub, &2, ANY, true), 0);
+    assert_put_any(FD, &ip(16, [192, 168, 0, 0]), &1, true);
+    assert_put_any(FD, &sub, &2, true);
     let skips = bpftime_shm_lock_trylock_skips();
-    let write = |_| assert_eq!(put(FD, &sub, &2, EXIST, false), 0);
-    let read_subnet = |_| {
-        for _ in 0..50_000 {
-            assert_eq!(read::<u32>(lookup(FD, &ip(32, [192, 168, 1, 7]), false)), 2);
-        }
-    };
-    race(1, write, || parallel(8, read_subnet));
+    let update = |_| assert_eq!(put(FD, &sub, &2, EXIST, false), 0);
+    let probe = ip(32, [192, 168, 1, 7]);
+    let read_ip = |_, _| assert_eq!(read::<u32>(lookup(FD, &probe, false)), 2);
+    race(1, update, || parallel_rounds(8, 50_000, read_ip));
     assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
     bpftime_close(FD);
     create(FD, attr(LPM_TRIE, 16, 4, 512));
@@ -169,28 +165,24 @@ fixture!(in_shm, same_process_readers_and_wide_keys, || unsafe {
     let base = key(48, 42, 0x7f0000000000);
     let sub = key(80, 42, 0x7f0012340000);
     let probe = key(96, 42, 0x7f0012340567);
-    assert_eq!(put(FD, &base, &1, ANY, true), 0);
-    assert_eq!(put(FD, &sub, &2, ANY, true), 0);
+    assert_put_any(FD, &base, &1, true);
+    assert_put_any(FD, &sub, &2, true);
     let seq = AtomicU32::new(0);
     let churn = |_| {
         let i = seq.fetch_add(1, Relaxed);
         let k = key(80, 99, 0x7e0000000000 + ((i as u64 % 64) << 16));
-        assert_eq!(put(FD, &k, &(i + 10), ANY, true), 0);
+        assert_put_any(FD, &k, &(i + 10), true);
         assert_eq!(delete(FD, &k, true), 0);
         assert_eq!(put(FD, &sub, &2, EXIST, true), 0);
     };
-    let read_wide = |_| {
-        for i in 0..40_000 {
-            assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
-            if i % 256 == 0 {
-                let mut next = [0u32; 4];
-                if next_key(FD, null(), out(&mut next)) == 0 {
-                    assert!(next[0] <= 96);
-                }
-            }
+    let check = |_, i| {
+        assert!(matches!(read::<u32>(lookup(FD, &probe, false)), 1 | 2));
+        let mut next = [0u32; 4];
+        if i % 256 == 0 && next_key(FD, null(), out(&mut next)) == 0 {
+            assert!(next[0] <= 96);
         }
     };
-    race(1, churn, || parallel(4, read_wide));
+    race(1, churn, || parallel_rounds(4, 40_000, check));
 });
 
 fixture!(
@@ -201,7 +193,7 @@ fixture!(
         assert!(size >= 8192);
         create(FD, attr(LPM_TRIE, 8, size, 8));
         let bytes = vec![0x5au8; size as usize];
-        let add = |k, f| bpftime_map_update_elem_with_origin(FD, ptr(&k), bytes.as_ptr(), f, false);
+        let add = |k, f| put(FD, &k, &bytes[..], f, false);
         let (base, sub) = (ip(8, [10, 0, 0, 0]), ip(16, [10, 1, 0, 0]));
         assert_eq!(add(base, ANY), 0);
         fault(ptr(&sub), false);

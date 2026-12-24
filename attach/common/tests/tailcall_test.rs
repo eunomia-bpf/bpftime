@@ -55,10 +55,10 @@ fn user_tail_calls_and_thread_local_slots() {
     };
     with_workers(targets.len(), check, || {});
     let missing = |key: i32, expected| {
-        let mut err = 0;
+        assert!(preserves_errno(|| element(pa, key)).is_null());
         let k = (&raw const key).cast();
-        assert!(preserves_errno(|| unsafe { bpftime_map_lookup(pa, k, &mut err) }).is_null());
-        assert_eq!(err, expected);
+        let copy = || unsafe { map_lookup_copy(pa, k, [0u8; 4].as_mut_ptr(), 4) };
+        assert_eq!(preserves_errno(copy), expected);
     };
     missing(4, -22);
     missing(2, -2);
@@ -397,20 +397,19 @@ fn fork_and_owner_death() {
     assert_eq!(get(out, 0), 1234);
     let lock = |i| {
         let slot = ring_slot(bpftime_async_ring(), i);
-        assert!(unsafe { bpftime_shm_lock_try_acquire(&(*slot).lock) });
-        slot
+        let held = unsafe { slot.as_ref() }.unwrap().lock.take().unwrap();
+        (slot, held)
     };
     drop(Child::stopped(|| {
         reopen();
-        lock(0);
+        let _held = lock(0);
         stop();
     }));
-    let owner = thread::spawn(move || {
-        lock(1);
-    });
+    // Leave the mutex owned when the worker exits.
+    let owner = thread::spawn(move || std::mem::forget(lock(1)));
     owner.join().unwrap();
     for i in [0, 1] {
-        unsafe { (*lock(i)).lock.release() };
+        drop(lock(i));
     }
     let prepare = |frame: &mut AsyncFrame, executing| {
         frame.ctx_len = 8;
@@ -420,16 +419,15 @@ fn fork_and_owner_death() {
     };
     let producer = Child::stopped(|| {
         reopen();
-        let slot = unsafe { &mut *lock(0) };
+        let (slot, _held) = lock(0);
         stop();
-        let frame = &mut slot.frame;
+        let frame = unsafe { &mut (*slot).frame };
         frame.ctx_buf[..8].copy_from_slice(&555u64.to_ne_bytes());
         prepare(frame, 0);
         frame.tail_call_depth = 1;
         let values = element(pc, 0).cast_mut().cast::<u64>();
         unsafe { values.add(session.ring().real_ncpu as usize).write(555) };
         frame.ready.store(1, Release);
-        unsafe { slot.lock.release() };
     });
     pause_ms(250);
     for _ in 0..32 {
@@ -443,7 +441,8 @@ fn fork_and_owner_death() {
     assert_eq!(get(out, 0), 2109);
     drop(Child::stopped(|| {
         reopen();
-        let frame = unsafe { &mut (*lock(2)).frame };
+        let (slot, _held) = lock(2);
+        let frame = unsafe { &mut (*slot).frame };
         prepare(frame, 1);
         frame.ready.store(1, Release);
         stop();
