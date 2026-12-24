@@ -16,10 +16,8 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
         let dst = (word >> 8) & 15 == reg;
         let src = (word >> 12) & 15 == reg;
         let x = op & 8 != 0 && src;
-        let off = (word >> 16) as i16 as isize;
         let next = pc + 1;
-        let class = op & 7;
-        let (read, stop) = match class {
+        let (read, stop) = match op & 7 {
             4 | 7 => (x || dst && op & 0xf0 != 0xb0, dst),
             0 if op == 0x18 => (false, dst),
             0 => (reg == 6 || src, reg == 0),
@@ -28,19 +26,20 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
             3 => (dst || src || reg == 0 && matches!(op, 0xdb | 0xc3), false),
             _ if op & 0xf0 == 0x80 => ((1..=5).contains(&reg), reg <= 5),
             _ if op & 0xf0 == 0x90 => (reg == 0, true),
-            _ => {
+            class => {
                 // Only an unconditional JMP32 stores the displacement in imm.
                 let jump = op & 0xf0 == 0;
-                let delta = if jump && class == 6 {
-                    (word >> 32) as i32 as isize
-                } else {
-                    off
+                let delta = match (class, jump) {
+                    (6, true) => (word >> 32) as i32,
+                    _ => (word >> 16) as i16 as i32,
                 };
-                todo.push(next.wrapping_add_signed(delta));
+                todo.push(next.wrapping_add_signed(delta as isize));
                 (!jump && (dst || x), jump)
             }
         };
-        return_if!(read, true);
+        if read {
+            return true;
+        }
         if !stop {
             todo.push(next + usize::from(op == 0x18))
         }
@@ -54,17 +53,17 @@ fn in_comment(prefix: &str) -> bool {
 }
 
 pub fn kernel(ptx: &str, name: &str) -> Option<Range<usize>> {
-    return_if!(name.is_empty(), None);
+    if name.is_empty() {
+        return None;
+    }
     let (i, params) = ptx.match_indices(".entry").find_map(|(i, _)| {
         let tail = &ptx[i + 6..];
         let params = tail.trim_start().strip_prefix(name)?.trim_start();
         (tail.starts_with(char::is_whitespace) && params.starts_with('(') && !in_comment(&ptx[..i]))
             .then_some((i, params))
     })?;
-    let start = ptx[..i]
-        .trim_end()
-        .strip_suffix(".visible")
-        .map_or(i, str::len);
+    let visible = ptx[..i].trim_end().strip_suffix(".visible");
+    let start = visible.map_or(i, str::len);
     let body = params.split_once(')')?.1;
     let end = body_end(body, 0)?;
     Some(start..ptx.len() - body.len() + end)
@@ -77,11 +76,11 @@ pub(super) fn body_end(body: &str, mut depth: usize) -> Option<usize> {
         if in_comment(&body[..pos]) {
             continue;
         }
-        depth = match brace {
-            "{" => depth + 1,
-            _ => depth.checked_sub(1)?,
-        };
-        return_if!(depth == 0, Some(pos + 1));
+        match brace {
+            "{" => depth += 1,
+            "}" if depth == 1 => return Some(pos + 1),
+            _ => depth = depth.checked_sub(1)?,
+        }
     }
     None
 }
@@ -103,16 +102,12 @@ fn returns(body: &str, name: &str) -> String {
         // predicate on the original instruction.
         let trimmed = prefix.trim_end();
         let mut tokens = trimmed.rsplit([' ', '\t', '\n', '\r', ':']);
-        let pred = tokens.next().unwrap_or_default();
-        let before = if pred.starts_with('@') {
-            &trimmed[..trimmed.len() - pred.len()]
-        } else {
-            prefix
+        let before = match tokens.next() {
+            Some(pred) if pred.starts_with('@') => &trimmed[..trimmed.len() - pred.len()],
+            _ => prefix,
         };
-        let indent = before
-            .trim_end()
-            .strip_suffix(':')
-            .map_or(before, |l| l.trim_end_matches(ident));
+        let label = before.trim_end().strip_suffix(':');
+        let indent = label.map_or(before, |l| l.trim_end_matches(ident));
         out.push_str(&body[last..prefix.len()]);
         let _ = writeln!(out, "call {name};");
         out.push_str(&indent[indent.trim_end().len()..]);
@@ -131,9 +126,9 @@ fn memory(line: &str) -> Option<()> {
         "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "b8", "b16", "b32", "b64", "b128",
         "f16", "f16x2", "f32", "f64",
     ];
-    return_if!(!matches!(op, "ld" | "st") || !TYPES.contains(&ty), None);
-    let valid = matches!(space, "const" | "global" | "local" | "param" | "");
-    (valid && !dest.is_empty() && !source.is_empty()).then_some(())
+    let valid_op = matches!(op, "ld" | "st") && TYPES.contains(&ty);
+    let valid_space = matches!(space, "const" | "global" | "local" | "param" | "");
+    (valid_op && valid_space && !dest.is_empty() && !source.is_empty()).then_some(())
 }
 
 pub fn compile(words: &[u64], sm: &CStr, name: &CStr, guard: bool, line: &str) -> Option<String> {
@@ -141,7 +136,9 @@ pub fn compile(words: &[u64], sm: &CStr, name: &CStr, guard: bool, line: &str) -
 
     // Device helpers take map fds. Other pseudo loads need device addresses.
     let unsupported = |word: &u64| word & 0xff == 0x18 && (word >> 12) & 15 > 1;
-    return_if!(words.iter().any(unsupported), None);
+    if words.iter().any(unsupported) {
+        return None;
+    }
     extern "C" fn map_fd(_: u8, id: u32) -> u64 {
         id.into()
     }
@@ -163,7 +160,9 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
     let (mut ptx, target, words) = parse_request(raw).map_err(|_| 64)?;
     let config = Json::parse(CONFIGS.get(id).ok_or(64)?).map_err(|_| 64)?;
     let rules = config.field("validation").map_err(|_| 64)?;
-    return_if!(!validate(&ptx, rules), Err(66));
+    if !validate(&ptx, rules) {
+        return Err(66);
+    }
 
     if id == 2 {
         let text = reads(&words, 1);
@@ -180,7 +179,9 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
                 let _ = writeln!(body, "call {name};");
             }
         }
-        return_if!(count == 0, Ok(response(ptx, false)));
+        if count == 0 {
+            return Ok(response(ptx, false));
+        }
         return Ok(response(format!("{functions}\n{body}"), true));
     }
 
@@ -189,7 +190,9 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
     let name = format!("{prefix}{target}");
     let mut patched = false;
     if entry {
-        return_if!(words.is_empty(), Ok(response(ptx, false)));
+        if words.is_empty() {
+            return Ok(response(ptx, false));
+        }
         let params = config.field("parameters").map_err(|_| 64)?;
         let stub = params.text("stub_name").map_err(|_| 64)?;
         for op in ["call", "call.uni"] {
@@ -201,7 +204,9 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
         }
     }
     if !patched {
-        let range = some_or_return!(kernel(&ptx, &target), Ok(response(ptx, false)));
+        let Some(range) = kernel(&ptx, &target) else {
+            return Ok(response(ptx, false));
+        };
         if entry {
             let i = range.start + ptx[range].find('{').ok_or(66)? + 1;
             let at = i + usize::from(ptx[i..].starts_with('\n'));

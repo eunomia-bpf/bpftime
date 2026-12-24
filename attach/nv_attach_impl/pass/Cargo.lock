@@ -3,10 +3,6 @@
 version = 4
 
 [[package]]
-name = "bpftime_attach_common"
-version = "0.1.0"
-
-[[package]]
 name = "bpftime_host"
 version = "0.1.0"
 
@@ -25,7 +21,6 @@ version = "0.1.0"
 name = "ptxpass"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_host",
  "llvmbpf-compiler",
 ]
