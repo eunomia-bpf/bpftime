@@ -51,8 +51,17 @@ impl MapPlan {
             (ARRAY | ARRAY_OF_MAPS, _) | (PERCPU_ARRAY, -1) => &mut 0,
             _ => err,
         };
-        if matches!(kind, ARRAY | PERCPU_ARRAY) {
-            return_if!(kind == PERCPU_ARRAY && k.is_null(), fail(err, -ENOENT));
+        if kind == ARRAY {
+            return_if!(key >= self.entries || self.size == 0, core::ptr::null_mut());
+            let off = key as usize * self.size as usize;
+            return_if!(
+                off.saturating_add(self.size as usize) > d.0.len(),
+                core::ptr::null_mut()
+            );
+            return d.ptr().wrapping_add(off);
+        }
+        if kind == PERCPU_ARRAY {
+            return_if!(k.is_null(), fail(err, -ENOENT));
             return self.slot(d, key, cpu).unwrap_or_else(|rc| fail(err, rc));
         }
         let slot = some_or_return!(self.fd_slot(d, key), fail(err, -EINVAL));

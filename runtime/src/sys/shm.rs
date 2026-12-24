@@ -10,6 +10,7 @@ use lock::ShmLock;
 use segment::{Header, MAGIC};
 /// Check a typed range before doing pointer arithmetic. The caller owns
 /// initialization, publication and the lifetime of the resulting borrow.
+#[inline(always)]
 pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Option<*mut T> {
     return_if!(len < size_of::<T>() || len > bytes.checked_sub(off)?, None);
     let p = base.wrapping_add(off).cast::<T>();
@@ -19,18 +20,21 @@ pub(crate) fn span<T>(base: Data, bytes: usize, off: usize, len: usize) -> Optio
 pub(crate) struct View<'a, T>(&'a T, Data, usize);
 impl<'a, T> View<'a, T> {
     /// Keep the published session and initialized object live for `'a`.
+    #[inline(always)]
     pub(crate) unsafe fn new(base: Data) -> Option<Self> {
         let (start, len) = state_mapping()?;
         unsafe { Self::from_region(start, len, base.addr().checked_sub(start.addr())?) }
     }
     // The caller guarantees initialized, live storage for the header and any typed slices.
-    pub(super) unsafe fn from_region(base: Data, bytes: usize, off: usize) -> Option<Self> {
+    #[inline(always)]
+    pub(crate) unsafe fn from_region(base: Data, bytes: usize, off: usize) -> Option<Self> {
         return_if!(bytes > isize::MAX as usize, None);
         let header = span::<T>(base, bytes, off, size_of::<T>())?;
         Some(Self(unsafe { &*header }, header.cast(), bytes - off))
     }
     /// The caller guarantees that an in-bounds range contains initialized
     /// elements that may be shared for the view's lifetime.
+    #[inline(always)]
     pub(crate) unsafe fn slice<U>(&self, offset: usize, len: usize) -> Option<&'a [U]> {
         return_if!(offset < size_of::<T>(), None);
         let bytes = len.checked_mul(size_of::<U>())?;
@@ -39,8 +43,13 @@ impl<'a, T> View<'a, T> {
         p.is_aligned()
             .then(|| unsafe { core::slice::from_raw_parts(p, len) })
     }
+    #[inline(always)]
     pub(crate) fn offset(&self, bytes: usize) -> Data {
         self.1.wrapping_add(bytes)
+    }
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.2
     }
 }
 impl<T> core::ops::Deref for View<'_, T> {
@@ -67,6 +76,7 @@ impl core::ops::Deref for Mapped {
         self.header
     }
 }
+#[inline(always)]
 pub(crate) fn mapped() -> Option<&'static Mapped> {
     unsafe { BASE.load(Acquire).as_ref() }
 }
@@ -81,9 +91,11 @@ pub fn unlink_current(name: &[u8]) -> bool {
     let info = Fd(fd).info();
     info.is_some_and(|(_, id)| m.region.identity == id) && session::file(name, unlink) == 0
 }
+#[inline(always)]
 pub fn base() -> Data {
     mapped().map_or(ptr::null_mut(), |m| m.region.ptr)
 }
+#[inline(always)]
 pub fn state_mapping() -> Option<(Data, usize)> {
     mapped().map(|m| (m.region.ptr, m.region.len))
 }
@@ -91,15 +103,25 @@ pub(crate) fn table() -> crate::shm::handler_manager::Slots<'static> {
     mapped().map_or(&[], |m| m.table)
 }
 /// Relative payloads cannot wrap into the fixed header or slot table.
+#[inline(always)]
 pub(crate) fn payload<T>(off: usize, len: usize) -> Option<*mut T> {
-    let m = mapped()?;
-    return_if!(off < m.arena.start + 16, None);
-    span(m.region.ptr, m.region.len, off, len)
+    mapped()?.payload_in(off, len)
 }
 impl Mapped {
+    #[inline(always)]
+    pub(crate) fn payload_in<T>(&self, off: usize, len: usize) -> Option<*mut T> {
+        return_if!(off < self.arena.start + 16, None);
+        span(self.region.ptr, self.region.len, off, len)
+    }
+    #[inline(always)]
+    pub(crate) fn region(&self) -> (Data, usize) {
+        (self.region.ptr, self.region.len)
+    }
+    #[inline(always)]
     pub(crate) fn offset(&self, off: usize) -> Data {
         self.region.ptr.wrapping_add(off)
     }
+    #[inline(always)]
     pub(crate) fn slot(&self, fd: i32) -> *mut Handler {
         let start = size_of::<Header>() + core::mem::size_of_val(self.table);
         let slots = self.offset(start).cast::<Handler>();

@@ -205,7 +205,7 @@ pub fn live_fds() -> impl Iterator<Item = i32> {
 pub(crate) fn fd_ticket(fd: i32) -> u64 {
     hm::live(table(), fd)
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn get(fd: i32, kind: i32) -> Option<&'static Handler> {
     let m = mapped()?;
     return_if!(hm::live(m.table, fd) == 0, None);
