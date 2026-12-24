@@ -15,38 +15,38 @@ static CASE: AtomicI32 = AtomicI32::new(0);
 static CONTINUED: AtomicI32 = AtomicI32::new(0);
 static READS: AtomicI32 = AtomicI32::new(0);
 static WRITES: AtomicI32 = AtomicI32::new(0);
-pub(super) unsafe fn pthread_create(
-    _: &mut usize,
-    _: Ptr,
-    entry: unsafe extern "C" fn(Ptr) -> Ptr,
-    arg: Ptr,
-) -> i32 {
+pub(super) fn spawn() -> Option<()> {
     WORKERS.with_borrow_mut(|workers| {
-        return_if!(CASE.load(Relaxed) == 1 && workers.len() == 1, 11);
-        let owner = arg as usize;
-        workers.push(thread::spawn(move || {
-            unsafe { entry(owner as Ptr) };
+        return_if!(CASE.load(Relaxed) == 1 && workers.len() == 1, None);
+        workers.push(thread::spawn(|| {
+            worker(null_mut());
         }));
-        0
+        Some(())
     })
 }
-pub(super) unsafe fn pthread_detach(_: usize) {}
 
 pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    let trace = CASE.load(Relaxed) == 2;
+    let case = CASE.load(Relaxed);
+    let trace = case == 2;
     match (n, b) {
-        (PRCTL, _) => {
-            if CASE.load(Relaxed) == 0 {
-                -13
-            } else {
-                0
-            }
-        }
+        (PRCTL, _) if case == 0 => -13,
+        (PRCTL, _) => 0,
         (SECCOMP, _) => {
             let p = unsafe { &*(c as *const Program) };
             let code = unsafe { core::slice::from_raw_parts(p.filter, p.len as usize) };
-            assert_eq!((a, b), (1, 8));
-            assert!(code.len() >= 4);
+            // Retry on unsupported flags or a divergent sibling filter.
+            if INDEX.replace(1) == 0 {
+                assert_eq!((a, b), (1, 0x19));
+                return_if!(trace, -22);
+                return_if!(case == 4, -3);
+            } else {
+                assert!(trace || case == 4);
+                assert_eq!((a, b), (1, 8));
+            }
+            let guard = code.len() - 12;
+            assert!(code[..guard]
+                .iter()
+                .all(|i| !i.off.to_ne_bytes().contains(&CHECK)));
             let fields = |i: &Insn| {
                 (
                     u16::from_ne_bytes([i.code, i.regs]),
@@ -70,15 +70,9 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             if trace {
                 let &mode = some_or_return!([0, 1, 2, 0o1000, 0o100].get(i), -9);
                 r.id = i as u64;
-                r.pid = unsafe { sys::raw(if X86 { 186 } else { 178 }, 0, 0, 0, 0, 0, 0) } as u32;
-                r.args = [
-                    AT_FDCWD,
-                    c"/sys/kernel/tracing/kprobe_events".as_ptr() as i64,
-                    mode,
-                    0,
-                    0,
-                    0,
-                ];
+                r.pid = bpftime_attach_common::sys::tid() as u32;
+                let path = c"/sys/kernel/tracing/kprobe_events";
+                r.args = [AT_FDCWD, path.as_ptr() as i64, mode, 0, 0, 0];
             } else if i == 0 {
                 r.id = 123;
                 r.args[1] = 1; // The failed owner check must prevent a dereference.
@@ -127,12 +121,14 @@ fn dup_without_f_dupfd() {
 
 #[test]
 fn installation() {
-    isolated(&["denied", "partial", "tracefs", "log"], |mode| unsafe {
+    let modes = ["denied", "partial", "tracefs", "esrch", "log"];
+    isolated(&modes, |mode| unsafe {
         env::set_var("BPFTIME_GO_SECCOMP", "1");
         let path = format!("/tmp/seccomp-log-{}", getpid());
         let case = match mode {
             "denied" => 0,
             "partial" => 1,
+            "esrch" => 4,
             "tracefs" => {
                 PROBE.store(-1, Relaxed);
                 2
@@ -147,6 +143,7 @@ fn installation() {
             }
         };
         CASE.store(case, Relaxed);
+        LISTENER.store(STARTING, Release);
         assert_eq!(install(), case >= 2);
         WORKERS.with_borrow_mut(|w| {
             assert_eq!(w.len(), if case == 1 { 1 } else { 4 });
@@ -163,6 +160,7 @@ fn installation() {
             fs::remove_file(path).unwrap();
             assert!(!log_output::ENABLED.load(Acquire));
         }
-        assert_eq!(LISTENER.load(Acquire), if case < 2 { -2 } else { 42 });
+        let fd = LISTENER.load(Acquire).cast_signed();
+        assert_eq!(fd, if case < 2 { -2 } else { 42 });
     })
 }

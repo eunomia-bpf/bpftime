@@ -71,6 +71,7 @@ void _start(void)
 #else
 
 #include <dlfcn.h>
+#include <linux/seccomp.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include "map_test.h"
@@ -83,6 +84,16 @@ static void *early_dup(void *unused)
 {
 	(void)unused;
 	pthread_barrier_wait(&ready);
+	/* The kernel validates the listener + TSYNC + TSYNC_ESRCH flags
+	 * before reading the program. Only old kernels return EINVAL. */
+	if (!FAILED_WITH(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0x19, NULL), EINVAL)) {
+		/* RTLD_LOCAL leaves syscall() bound to libc. Only the listener
+		 * can read the emulated array behind this /dev/null descriptor. */
+		uint32_t key = 0;
+		uint64_t value = 1;
+		if (map_lookup(map_fd, &key, &value) || value != 0)
+			return (void *)(intptr_t)1;
+	}
 	alias = server_dup(map_fd);
 	return NULL;
 }
@@ -108,6 +119,7 @@ static int inject(const char *path)
 
 	pthread_t early;
 	if (enable) {
+		alarm(10);
 		server_dup = dlsym(server, "dup");
 		REQUIRE(server_dup && !pthread_barrier_init(&ready, NULL, 2), 11);
 		REQUIRE(!pthread_create(&early, NULL, early_dup, NULL), 11);
@@ -118,12 +130,12 @@ static int inject(const char *path)
 	REQUIRE(resident == 1, 8);
 
 	if (enable) {
-		/* The early thread has no filter. Both copies must be usable
-		 * through the notification worker after the original closes. */
+		/* Both copies must be usable after the original closes. */
 		map_fd = u64_array(1);
 		pthread_barrier_wait(&ready);
 		int copy = server_dup(map_fd);
-		REQUIRE(!pthread_join(early, NULL) && !close(map_fd), 9);
+		void *result = NULL;
+		REQUIRE(!pthread_join(early, &result) && !result && !close(map_fd), 9);
 		uint32_t key = 0;
 		uint64_t value = 42, seen = 0;
 		REQUIRE(!map_update(alias, &key, &value, BPF_ANY), 12);
@@ -131,7 +143,6 @@ static int inject(const char *path)
 		REQUIRE(!close(alias) && !close(copy), 12);
 
 		pthread_t thread;
-		void *result = NULL;
 		REQUIRE(!pthread_create(&thread, NULL, create_map, NULL), 10);
 		REQUIRE(!pthread_join(thread, &result) && !result, 10);
 	}

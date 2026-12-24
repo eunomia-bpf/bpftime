@@ -213,11 +213,9 @@ pub(super) fn io(op: Io<'_>) -> i64 {
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 numbers! {
-    GETPID: 39, 172; EVENTFD2: 290, 19; STATX: 332, 291; ACCESS: 269, 48;
+    STATFS: 137, 43; EVENTFD2: 290, 19; STATX: 332, 291; ACCESS: 269, 48;
     PERF_EVENT_OPEN: 298, 241; BPF: 321, 280; DUP: 32, 23; DUP3: 292, 24;
     MMAP: 9, 222; MUNMAP: 11, 215; PRLIMIT64: 302, 261; SETRLIMIT: 160, 164;
     EPOLL_CREATE1: 291, 20; EPOLL_CTL: 233, 21; EPOLL_PWAIT: 281, 22;
     ACCESS2: 439, 439;
 }
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) const FILTER_PROBE: i64 = i64::from_le_bytes(*b"bpftime?");

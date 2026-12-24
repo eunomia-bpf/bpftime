@@ -87,8 +87,8 @@ unsafe fn create(map: &mut Map, n: usize) -> i32 {
     return_if!(map.ty == 0, -EINVAL);
     map_fields!(map, a, from);
     a.map_extra = map.extra;
-    let make = |fd| unsafe { bpftime_maps_create(fd, map.name.as_ptr(), a) };
-    fd::create_available(3, |min| fd::reserve(min as i32), make)
+    // Automatic reservations skip occupied slots through the server's fd hook.
+    unsafe { bpftime_maps_create(-1, map.name.as_ptr(), a) }
 }
 unsafe fn info(q: &Query) -> i32 {
     if let Some((a, name)) = handler_fields(q.fd, 1, |h| (h.attr, h.name)) {
@@ -207,8 +207,7 @@ pub(super) fn entry(fd: i32) -> Option<(i32, i32)> {
 pub(super) fn entries() -> impl Iterator<Item = (i32, i32)> {
     (3..=LAST_ENTRY.load(Acquire)).filter_map(entry)
 }
-pub(super) fn attach(make: impl FnOnce(i32) -> i32) -> i32 {
-    let fd = fd::with_fd(make);
+pub(super) fn attach(fd: i32) -> i32 {
     return_if!(fd < 0 || entry(fd).is_none(), fd);
     LAST_ENTRY.fetch_max(fd, Release);
     fd
@@ -236,6 +235,7 @@ fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
 }
 pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
     let host = || unsafe { forward(cmd, p, n) };
+    return_if!(cmd == TOKEN && tid != 0, -EINVAL);
     return_if!(!active(), host());
     return_if!(cmd == LINK && tid == 0 && fd::pass_through(), host());
     let mirror = kernel();
@@ -305,7 +305,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             let ty = handler_fields(raw.prog, 3, |h| h.ty);
             return_if!(ty != Some(RAW_TRACEPOINT_PROG), -EINVAL);
             let mut link = [raw.prog, SYS_ENTER, 0];
-            attach(|fd| unsafe { bpftime_link_create(fd, link.as_mut_ptr().cast()) })
+            attach(unsafe { bpftime_link_create(-1, link.as_mut_ptr().cast()) })
         }
         ATTACH | LINK => {
             let l = unsafe { &*arg.cast::<Link>() };
@@ -313,7 +313,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             let target = if cmd == ATTACH { l.prog } else { l.target };
             return_if!(mirror && !is_perf_event(target), host());
             if cmd == ATTACH {
-                return attach(|fd| attach_link(fd, target, l.target, None, 0));
+                return attach(attach_link(-1, target, l.target, None, 0));
             }
             #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
             if !mirror && l.kind == 28 {
@@ -323,7 +323,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
                 return_if!(rc != -ENOSYS, rc);
             }
             // The runtime validates both fds and reads the perf cookie.
-            attach(|fd| unsafe { bpftime_link_create(fd, arg) })
+            attach(unsafe { bpftime_link_create(-1, arg) })
         }
         _ => host(),
     }

@@ -225,7 +225,7 @@ pub fn bpftime_reserve_fd() -> i32 {
     let mut floor = 3;
     loop {
         let fd = reserve(floor);
-        return_if!(fd < 0, -1);
+        return_if!(fd < 0, fd);
         return_if!(free(fd), fd);
         unsafe { bpftime_release_fd(fd) };
         return_if!(fd as usize >= table.len(), full);
