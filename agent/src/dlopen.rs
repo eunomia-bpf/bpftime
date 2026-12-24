@@ -149,7 +149,7 @@ unsafe extern "C" fn intercept(name: Args, flags: i32, caller: Ptr) -> Ptr {
     // Only the outer loader call retries links. Session ownership excludes reentrant updates.
     let busy = unsafe { &*tls!("loader_nesting", core::cell::Cell<bool>) };
     let outer = !busy.replace(true);
-    let active = || ACTIVE.load(Acquire) == getpid();
+    let active = || matches!(ACTIVE.load(Acquire), pid if pid != 0 && pid == getpid());
     let scan = outer && !name.is_null() && flags & NOLOAD == 0 && active();
     let h = unsafe {
         let open: Option<Open> = transmute(next(c"dlopen"));
