@@ -12,25 +12,15 @@ fn main() {
     println!("cargo:rustc-env=TRANSFORMER={dir}/libbpftime-agent-transformer.so");
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     let out = std::env::var("OUT_DIR").unwrap();
-    for (var, name, flags) in [
-        (
-            "HELPER",
-            "agent_dlopen_helper",
-            &["-ldl", "-Wl,-rpath,$ORIGIN"][..],
-        ),
-        ("TARGET_LIB", "agent_dlopen_target", &["-shared", "-fPIC"]),
-        (
-            "PTHREAD_HELPER",
-            "transformer_pthread_key_helper",
-            &["-pthread"],
-        ),
-    ] {
+    let build = |name: &str, flags: &[&str]| {
         let src = format!("test/assets/{name}.c");
         println!("cargo:rerun-if-changed={src}");
         let path = format!("{out}/{name}.so");
         let mut cmd = std::process::Command::new(&cc);
-        cmd.arg(src).args(flags).arg("-o").arg(&path);
-        assert!(cmd.status().unwrap().success());
-        println!("cargo:rustc-env={var}={path}");
-    }
+        bpftime_build::native::run(cmd.arg(src).args(flags).arg("-o").arg(&path));
+        println!("cargo:rustc-env={name}={path}");
+    };
+    build("agent_dlopen_helper", &["-ldl", "-Wl,-rpath,$ORIGIN"]);
+    build("agent_dlopen_target", &["-shared", "-fPIC"]);
+    build("transformer_pthread_key_helper", &["-pthread"]);
 }
