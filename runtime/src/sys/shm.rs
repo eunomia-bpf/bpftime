@@ -54,6 +54,7 @@ pub(crate) struct Mapped {
     header: &'static Header,
     pub table: crate::shm::handler_manager::Slots<'static>,
     pub created: bool,
+    pub arena: core::ops::Range<usize>,
 }
 impl core::ops::Deref for Mapped {
     type Target = Header;
@@ -87,7 +88,7 @@ pub(crate) fn table() -> crate::shm::handler_manager::Slots<'static> {
 }
 pub(crate) fn payload<T>(off: usize, len: usize) -> Option<*mut T> {
     let m = mapped()?;
-    return_if!(off < m.first + 16, None);
+    return_if!(off < m.arena.start + 16, None);
     span(m.region.ptr, m.region.len, off, len)
 }
 impl Mapped {
@@ -99,24 +100,22 @@ impl Mapped {
         let slots = self.offset(start).cast::<Handler>();
         slots.wrapping_add(fd as usize)
     }
-    fn async_ring(&self) -> Option<View<'static, AsyncRing>> {
-        let off = self.ring.load(Relaxed);
-        return_if!(off < self.first + 16, None);
-        unsafe { View::from_region(self.region.ptr, self.size, off) }
+    fn async_ring(&self, off: usize) -> Option<View<'static, AsyncRing>> {
+        return_if!(off < self.arena.start + 16, None);
+        unsafe { View::from_region(self.region.ptr, self.region.len, off) }
     }
-    fn valid_ring(&self) -> bool {
-        let off = self.ring.load(Relaxed);
+    fn valid_ring(&self, off: usize) -> bool {
         return_if!(off == 0, true);
-        let r = some_or_return!(self.async_ring(), false);
+        let r = some_or_return!(self.async_ring(off), false);
         r.capacity.is_power_of_two()
             && r.mask == r.capacity - 1
             && r.capacity <= 512
-            && AsyncRing::size(r.capacity as usize, r.max_stack_bytes as usize) <= self.size - off
+            && AsyncRing::size(r.capacity as usize, r.max_stack_bytes as usize) <= r.2
     }
     // Only aligned words in the arena, never the header or handler table.
     pub(crate) fn word(&self, off: usize) -> Option<&AtomicU64> {
-        return_if!(off < self.first, None);
-        unsafe { span::<AtomicU64>(self.region.ptr, self.size, off, 8)?.as_ref() }
+        return_if!(off < self.arena.start, None);
+        unsafe { span::<AtomicU64>(self.region.ptr, self.region.len, off, 8)?.as_ref() }
     }
     pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<Data> {
         let guard = self.lock.acquire_with_retries(255).ok()?;
@@ -162,8 +161,9 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
     // Openers may already read magic. Never borrow the whole header mutably.
     let h = unsafe {
         if created {
-            (*raw).count = (cfg.max_fd_count + 1) & !1;
-            (*raw).first = segment::layout((*raw).count);
+            let count = (cfg.max_fd_count + 1) & !1;
+            (*raw).count = count.into();
+            (*raw).first = segment::layout(count);
             (*raw).size = len;
             (*raw).config = core::cell::UnsafeCell::new(cfg);
             (*raw).page = page;
@@ -173,12 +173,18 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         }
         &*raw
     };
-    return_if!(!h.valid(len, page), Err(rollback()));
-    // valid checks count, alignment and the complete trailing table.
-    let table = unsafe { core::slice::from_raw_parts(raw.add(1).cast(), h.count) };
+    // Use the same count for validation, table bounds and the arena boundary.
+    let count = h.count.load(Relaxed);
+    return_if!(h.size != len || h.page != page, Err(rollback()));
+    return_if!(h.cpus > 1024, Err(rollback()));
+    return_if!(count > 1048576 || count & 1 != 0, Err(rollback()));
+    let first = segment::layout(count);
+    return_if!(first != h.first || first + 8 > len, Err(rollback()));
+    let table = unsafe { core::slice::from_raw_parts(raw.add(1).cast(), count) };
     let m = Mapped {
         region,
         header: h,
+        arena: first..len,
         table,
         created,
     };
@@ -186,7 +192,7 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         let ring = unsafe { create(&m) }.ok_or_else(rollback)?;
         h.ring.store(ring, Relaxed);
         h.magic.store(MAGIC, Release);
-    } else if !m.valid_ring() {
+    } else if !m.valid_ring(h.ring.load(Relaxed)) {
         return Err(rollback());
     }
     let local = (&raw mut LIVE).cast::<Mapped>();
@@ -198,8 +204,8 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
 unsafe fn create(h: &Mapped) -> Option<usize> {
     let ready = unsafe { h.lock.init() && h.vcpus().iter().all(|v| v.init()) };
     return_if!(!ready, None);
-    h.word(h.first)?
-        .store(((h.size - h.first) & !7) as u64, Release);
+    h.word(h.arena.start)?
+        .store((h.arena.len() & !7) as u64, Release);
     let cfg = h.config();
     let spec = unsafe { crate::name_bytes(cfg.async_tail_call_rules.as_ptr()) };
     let mut rules = session::rules(spec).peekable();
@@ -218,7 +224,8 @@ unsafe fn create(h: &Mapped) -> Option<usize> {
 }
 pub(crate) fn ring() -> Option<View<'static, AsyncRing>> {
     // Both creation and attach establish the full slot and stack extents.
-    mapped()?.async_ring()
+    let h = mapped()?;
+    h.async_ring(h.ring.load(Relaxed))
 }
 impl View<'_, AsyncRing> {
     pub(crate) fn slot(&self, i: u32) -> Option<*mut AsyncSlot> {

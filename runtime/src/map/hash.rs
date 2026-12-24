@@ -88,9 +88,13 @@ impl<'a> View<'a, Map> {
     // Snapshot short keys once. A wide key can change while we hold the
     // stripe, so hash the exact words published and reject a changed bucket.
     fn probe<'b>(&'b self, key: ShmSlice<'b>) -> (u64, impl Fn(u32) -> bool + 'b) {
-        let words = key.snapshot::<8>();
-        let hash = hash_words(key.0.len(), words.clone());
-        (hash, move |i| self.key_of(i).blocks().eq(words.clone()))
+        let mut words = key.blocks::<8>();
+        let first = words.next();
+        let hash = hash_words(key.0.len(), first.into_iter().chain(words.clone()));
+        (hash, move |i| {
+            let mut other = self.key_of(i).blocks();
+            other.next() == first && (key.0.len() <= 8 || other.eq(words.clone()))
+        })
     }
     #[allow(unsafe_code)]
     fn tables(&self) -> (&[Bucket], &[AtomicU64]) {
