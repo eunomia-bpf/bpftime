@@ -97,7 +97,7 @@ fn with_stop_mask(block: bool, f: impl FnOnce(Option<&Mask>) -> i32) -> i32 {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 unsafe fn wait_local(ep: u64, out: *mut Event, max: i32, ms: i32, host: impl Fn() -> i32) -> i32 {
-    return_if!(ms < -1 || max <= 0, -EINVAL);
+    return_if!(max <= 0, -EINVAL);
     return_if!(out.is_null(), -14);
     let deadline = (ms > 0).then(|| clock(1) + ms as u64 * 1_000_000);
     with_stop_mask(ms != 0, |mask| loop {
