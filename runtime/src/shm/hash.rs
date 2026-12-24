@@ -620,7 +620,7 @@ fn replace(
 #[allow(unsafe_code)]
 pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
     let this = some_or_return!(unsafe { View::<Map>::new(base) }, -EINVAL as i32);
-    return_if!(next_key.is_null(), -EINVAL as i32);
+    return_if!(next_key.is_null() || !this.slots_valid(), -EINVAL as i32);
     let mut tmp = [0u8; 256];
     let key_size = this.key_size as usize;
     let out = tmp.get_mut(..key_size).map_or(next_key, <[u8]>::as_mut_ptr);
