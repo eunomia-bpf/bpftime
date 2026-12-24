@@ -19,21 +19,12 @@ macro_rules! symbol {
 mod context;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod maps;
-#[cfg(all(
-    feature = "preload",
-    not(test),
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(linux_sampler, feature = "preload", not(test)))]
 mod rootless_agent;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod rootless_map_files;
-#[cfg(all(
-    feature = "notifier",
-    any(all(not(test), feature = "preload"), all(test, native_tests)),
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(linux_sampler, feature = "notifier"))]
+#[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 mod seccomp_notifier;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod utils;

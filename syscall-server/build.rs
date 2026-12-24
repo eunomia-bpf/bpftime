@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
-use std::{env, path::PathBuf, process::Command};
+use bpftime_build::native::{out, run};
+use std::{env, process::Command};
 
 fn main() {
     bpftime_build::cuda::link();
     bpftime_build::output::library("bpftime-syscall-server");
     println!("cargo:rustc-link-arg-cdylib=-Wl,--wrap=isatty");
+    // Match the Linux targets with software sampling and iterator support.
+    println!("cargo:rustc-check-cfg=cfg(linux_sampler)");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let linux = env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux";
+    if linux && matches!(arch.as_str(), "x86_64" | "aarch64") {
+        println!("cargo:rustc-cfg=linux_sampler");
+    }
     println!("cargo:rustc-check-cfg=cfg(native_tests)");
     println!("cargo:rerun-if-env-changed=BPFTIME_TEST_RSP");
     if let Ok(path) = env::var("BPFTIME_TEST_RSP") {
@@ -12,19 +20,8 @@ fn main() {
         println!("cargo:rustc-cfg=native_tests");
         println!("cargo:rustc-link-arg=@{path}");
     }
-    println!("cargo:rerun-if-env-changed=DEFAULT_LOGGER_OUTPUT_PATH");
-    println!(
-        "cargo:rustc-env=DEFAULT_LOGGER_OUTPUT_PATH={}",
-        env::var("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default()
-    );
     let script = "generate_syscall_id_table.sh";
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-env-changed=CC");
-    let table = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("syscalls");
-    assert!(Command::new("bash")
-        .arg(script)
-        .arg(&table)
-        .status()
-        .unwrap()
-        .success());
+    run(Command::new("bash").arg(script).arg(out().join("syscalls")));
 }
