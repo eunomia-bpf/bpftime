@@ -50,6 +50,7 @@ dependencies = [
 name = "bpftime_vm"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_build",
 ]
 

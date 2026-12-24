@@ -30,7 +30,6 @@ mod tls;
 #[cfg(target_os = "linux")]
 #[macro_use]
 pub mod sys;
-#[cfg(target_os = "linux")]
 pub mod elf;
 #[cfg(target_os = "linux")]
 pub mod linux;

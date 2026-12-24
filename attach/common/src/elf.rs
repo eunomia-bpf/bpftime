@@ -5,6 +5,7 @@ use core::ffi::CStr;
 pub const MAGIC: &[u8; 4] = b"\x7fELF";
 
 /// Reject only confirmed mismatches before calling the real loader.
+#[cfg(target_os = "linux")]
 pub fn wrong_arch(h: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     let machine = 62;
@@ -29,6 +30,12 @@ pub fn word(b: &[u8], off: usize, width: usize) -> usize {
     }
 }
 
+/// Section and symbol records both start with a string table offset.
+pub fn name<'a>(strings: &'a [u8], record: &[u8]) -> Option<&'a CStr> {
+    let tail = strings.get(word(record.first_chunk::<4>()?, 0, 4)..)?;
+    CStr::from_bytes_until_nul(tail).ok()
+}
+
 pub type Phdr = [u8; 56];
 
 /// Shared prefix of Linux dl_phdr_info.
@@ -48,6 +55,7 @@ pub struct DlInfo {
     pub name: Str,
     pub addr: Addr,
 }
+#[cfg(target_os = "linux")]
 extern "C" {
     pub fn dladdr(addr: Addr, info: &mut DlInfo) -> i32;
     pub fn dl_iterate_phdr(
@@ -139,8 +147,7 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
         let names = self.table(self.names)?;
         let w = self.width;
         for s in self.headers.as_ref().chunks_exact(self.stride) {
-            let tail = names.as_ref().get(word(s, 0, 4)..).unwrap_or_default();
-            if let Ok(n) = CStr::from_bytes_until_nul(tail) {
+            if let Some(n) = name(names.as_ref(), s) {
                 visit(n, word(s, 8 + w, w), word(s, 8 + 3 * w, w))
             }
         }
