@@ -56,9 +56,11 @@ impl<'a> Object<'a> {
             let flags = field(s, 8..16)?;
             let linked = sections.get(field(s, 40..44)?)?;
             let label = name(names, s)?;
-            if kind != 4 {
-                check(!matches!(kind, 9 | 19) && !matches!(label, b".rela.text" | b".rela.ltext"))?;
-            }
+            check(!matches!(kind, 9 | 19))?;
+            check(kind == 4 || !matches!(label, b".rela.text" | b".rela.ltext"))?;
+
+            // SHT_NOBITS has no file payload. Bounds-check every other section here.
+            let bytes = if kind == 8 { &[] } else { contents(s)? };
 
             // Only executable PROGBITS may contribute instructions.
             if flags & 4 != 0 {
@@ -67,13 +69,12 @@ impl<'a> Object<'a> {
                     (1, b".ltext", 0x1000_0006) if cfg!(target_arch = "x86_64") => {}
                     _ => return None,
                 }
-                let text = contents(s)?;
-                if !text.is_empty() {
-                    check(field(s, 24..32)? >= 64 && code.replace((i, text)).is_none())?;
+                if !bytes.is_empty() {
+                    check(field(s, 24..32)? >= 64 && code.replace((i, bytes)).is_none())?;
                 }
             } else if matches!(kind, 2 | 4) {
                 let info = field(s, 44..48)?;
-                let (items, tail) = contents(s)?.as_chunks::<24>();
+                let (items, tail) = bytes.as_chunks::<24>();
                 check(tail.is_empty() && field(s, 56..64)? == 24)?;
                 if kind == 2 {
                     check(info <= items.len() && sym.replace((items, strtab(linked)?)).is_none())?;
@@ -85,8 +86,6 @@ impl<'a> Object<'a> {
                         check(!items.is_empty() && rela.replace((info, items)).is_none())?;
                     }
                 }
-            } else if kind != 8 {
-                contents(s)?;
             }
         }
 
@@ -115,6 +114,16 @@ impl<'a> Object<'a> {
             strings,
             relocs,
         })
+    }
+
+    // Each supported branch needs one veneer. Only AArch64 mixes absolute
+    // operands and branches. Sizing never needs to resolve a symbol or read text.
+    pub(super) fn veneers(&self) -> usize {
+        let branch = |r: &&[u8; 24]| {
+            cfg!(target_arch = "riscv64")
+                || (cfg!(target_arch = "aarch64") && field(*r, 8..12) != Some(257))
+        };
+        self.relocs.iter().filter(branch).count()
     }
 
     pub fn relocate(
@@ -151,10 +160,10 @@ impl<'a> Object<'a> {
             let id = if symbol == b"__lddw_helper_map_val" {
                 None
             } else {
-                let digits: &[u8; 4] = symbol.strip_prefix(b"_bpf_helper_ext_")?.try_into().ok()?;
-                Some(digits.iter().try_fold(0u32, |n, &b| {
-                    b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0'))
-                })?)
+                let digits = symbol.strip_prefix(b"_bpf_helper_ext_")?;
+                // Unsigned decimal parsing also accepts a leading plus. The ABI requires four digits.
+                check(digits.len() == 4 && digits[0].is_ascii_digit())?;
+                Some(core::str::from_utf8(digits).ok()?.parse().ok()?)
             };
             apply(off, id, branch)?;
         }

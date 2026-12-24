@@ -28,11 +28,10 @@ Larger loads borrow one of four static buffers until the backend copies the
 program. Loads fail without waiting if all four are busy or the program
 exceeds uBPF's limit of 65,535 instructions.
 
-Callers own each error returned by `ebpf_load` or `ebpf_compile` and must
-release it with `free`, even after destroying the VM. The core uses `strdup`
-for fixed messages and uBPF's formatter for instruction diagnostics, only
-when the caller requests them. It passes backend errors through
-or frees them when discarded, including intermediate compilation failures.
+Callers own each error returned by `ebpf_load` and must release it with
+`free`, even after destroying the VM. The adapter uses uBPF's formatter for
+requested diagnostics. It passes backend errors through or frees them when
+discarded, including intermediate compilation failures.
 The runtime requests no diagnostics. Native backends still allocate their
 own storage and error strings.
 
@@ -53,10 +52,12 @@ shared library fall back to bytecode for uBPF.
 
 On Linux x86-64, AArch64 and RISC-V 64, `ebpf_load_aot_object` checks ELF64 headers,
 section and symbol ranges, the `bpf_main` entry and helper relocations on a
-private snapshot. It binds process-local addresses before changing the code
-mapping from writable to executable. The entry lasts until the next AOT
-load, unload or VM destruction. A malformed object fails to load. ELF
-validation cannot establish the safety of arbitrary native instructions.
+private snapshot. The loader sizes branch stubs from the relocation table,
+then resolves each symbol once per relocation. It binds process-local
+addresses before changing the code mapping from writable to executable.
+The entry lasts until the next AOT load, unload or VM destruction.
+A malformed object fails to load. ELF validation cannot establish the
+safety of arbitrary native instructions.
 Use trusted programs and restrict write access to the session.
 
 ## Development Guide

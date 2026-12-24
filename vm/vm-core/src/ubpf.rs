@@ -17,7 +17,6 @@ type ErrorPrint = unsafe extern "C" fn(Ptr, *const c_char, ...) -> i32;
 
 extern "C" {
     pub(super) fn free(p: Ptr);
-    fn strdup(s: *const c_char) -> Diagnostic;
     fn ubpf_error(fmt: *const c_char, ...) -> Diagnostic;
     fn ubpf_create() -> Option<Backend>;
     fn ubpf_destroy(vm: Backend);
@@ -79,7 +78,7 @@ pub unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
 // Only an explicit char ** request requires a caller-owned, freeable copy.
 fn fail(out: ErrorOut, reason: &CStr, rc: i32) -> i32 {
     if let Some(out) = out {
-        out.write(unsafe { strdup(reason.as_ptr()) });
+        out.write(unsafe { ubpf_error(c"%s".as_ptr(), reason.as_ptr()) });
     }
     rc
 }
@@ -141,17 +140,13 @@ impl Vm {
     }
 
     pub(super) fn load(&mut self, code: &[[u8; 8]], error: ErrorOut) -> i32 {
-        if code.len() <= 256 {
-            return self.load_into(code, &mut [EMPTY; 256], error);
-        }
-        let Some((_claim, storage)) = claim(&LARGE) else {
-            return fail(error, c"No large program buffer available", -1);
+        // Keep the claim alive until uBPF has copied the patched instructions.
+        let large = (code.len() > 256).then(|| claim(&LARGE));
+        let buf: &mut [Insn] = match &large {
+            None => &mut [EMPTY; 256],
+            Some(Some((_, storage))) => unsafe { &mut **storage },
+            Some(None) => return fail(error, c"No large program buffer available", -1),
         };
-        // The claim keeps the buffer exclusive through the load.
-        self.load_into(code, unsafe { &mut *storage }, error)
-    }
-
-    fn load_into(&mut self, code: &[[u8; 8]], buf: &mut [Insn], error: ErrorOut) -> i32 {
         let Some(words) = buf.get_mut(..code.len()).filter(|s| !s.is_empty()) else {
             return -22;
         };
