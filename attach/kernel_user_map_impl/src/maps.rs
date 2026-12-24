@@ -69,7 +69,7 @@ fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && a.kernel_bpf_map_id as i32 <= 0 {
         return (a.value_size as usize * a.max_ents as usize, 0, 1);
     }
-    let cpus = match (a.ty == PERCPU).then(|| libbpf_num_possible_cpus()) {
+    let cpus = match (a.ty == PERCPU).then(libbpf_num_possible_cpus) {
         None => 1,
         Some(n) if n > 0 => n,
         _ => bpftime_possible_cpus().max(1),
