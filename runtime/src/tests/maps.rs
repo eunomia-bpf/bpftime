@@ -7,7 +7,10 @@ use super::{dispatch::*, stack_trace};
 use crate::{
     shm::segment,
     sys::*,
-    tests::{attr, parallel, retry_busy},
+    tests::{
+        _exit, attr, getpagesize, kill, mmap, mprotect, munmap, parallel, prctl, raise, retry_busy,
+        signal, workers,
+    },
     *,
 };
 use core::{
@@ -18,7 +21,7 @@ use core::{
 use stack_trace::{fill, remove};
 use std::{
     format, process,
-    sync::{Barrier, Mutex},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
     vec,
@@ -41,12 +44,7 @@ fn in_shm(run: impl FnOnce()) {
 }
 fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
     let Some(mut cmd) = crate::tests::reexec() else {
-        unsafe {
-            bpftime_initialize_global_shm(0);
-            assert!(bpftime_global_shm_is_initialized());
-            run();
-            return bpftime_destroy_global_shm();
-        }
+        return crate::tests::with_segment(false, run);
     };
     // Avoid exhausting /dev/shm with parallel 16 MiB segments.
     static SEGMENT: Mutex<()> = Mutex::new(());
@@ -56,7 +54,6 @@ fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
         .env("BPFTIME_GLOBAL_SHM_NAME", &name)
         .env("BPFTIME_SHM_MEMORY_MB", "16")
         .envs(vars.iter().copied())
-        .stdout(process::Stdio::null())
         .status()
         .unwrap();
     let _ = std::fs::remove_file(format!("/dev/shm/{name}"));
@@ -90,12 +87,7 @@ unsafe fn read<T: Copy + Default>(p: *const u8) -> T {
     value
 }
 fn preserves_errno<T>(f: impl FnOnce() -> T) -> T {
-    unsafe {
-        *errno().cast_mut() = 33; // EDOM
-        let result = f();
-        assert_eq!(*errno(), 33);
-        result
-    }
+    unsafe { crate::tests::preserves_errno(33, f) } // EDOM
 }
 
 // Each row owns its maps until the next row reuses the descriptors.
@@ -185,20 +177,14 @@ fixture! { in_shm, access_flags_depend_on_origin, || unsafe {
 }}
 
 // Stop background readers even when the foreground assertion fails.
-fn race(n: usize, work: impl Fn(usize) + Sync, foreground: impl FnOnce()) {
-    let ready = Barrier::new(n + 1);
+fn race(n: u32, work: impl Fn(u32) + Sync, foreground: impl FnOnce()) {
     let stop = AtomicBool::new(false);
-    thread::scope(|s| {
-        for i in 0..n {
-            let (ready, stop, work) = (&ready, &stop, &work);
-            s.spawn(move || {
-                ready.wait();
-                while !stop.load(Relaxed) {
-                    work(i)
-                }
-            });
+    let repeat = |i| {
+        while !stop.load(Relaxed) {
+            work(i)
         }
-        ready.wait();
+    };
+    workers(n, repeat, || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(foreground));
         stop.store(true, Relaxed);
         result.unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -374,42 +360,24 @@ mod ring;
 mod trie;
 
 extern "C" {
-    fn getpagesize() -> i32;
     fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
     fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-    fn munmap(p: *mut u8, len: usize) -> i32;
-    fn fork() -> i32;
-    fn _exit(status: i32) -> !;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn prctl(op: i32, ...) -> i32;
-    fn signal(sig: i32, handler: usize) -> usize;
-    fn raise(sig: i32) -> i32;
     fn alarm(seconds: u32) -> u32;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 }
 
 fn child(run: impl FnOnce()) -> i32 {
     unsafe {
-        let pid = fork();
-        assert!(pid >= 0);
-        if pid == 0 {
+        crate::tests::fork_run(|| {
             alarm(90);
-            _exit(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() as i32)
-        }
-        pid
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_ok()
+        })
     }
 }
 fn run_child(sig: i32, run: impl FnOnce()) {
     wait(child(run), sig);
 }
 fn wait(pid: i32, sig: i32) {
-    let mut status = 0;
-    while unsafe { waitpid(pid, &mut status, 0) } != pid {
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(4));
-    }
-    assert_eq!(status & !128, sig);
+    assert_eq!(crate::tests::wait(pid) & !128, sig);
 }
 
 // A protected second page faults partway through the copy, with the write lock held.
@@ -427,11 +395,10 @@ unsafe fn kill_on_fault(run: impl FnOnce()) {
 unsafe fn fault(k: *const u8, erase: bool) {
     unsafe {
         kill_on_fault(|| {
-            let page = getpagesize() as usize;
-            let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
-            assert_ne!(buf as isize, -1);
-            assert_eq!(mprotect(buf.add(page), page, 0), 0);
-            bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
+            crate::tests::pages(1, |buf, _| {
+                let op = if erase { 3 } else { 1 };
+                bpftime_map_apply(FD, op, k, buf as *mut u8, ANY, true);
+            });
         })
     };
 }
@@ -967,13 +934,20 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || {
     exec.leave();
 });
 
-type CpuProbe = extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-fn with_cpu_probe(helper: CpuProbe, test: impl FnOnce(&(dyn Fn(i32) -> u64 + Sync))) {
-    let mut code = [0x1161, 500 << 32 | 0x85, 0x95];
-    program(c"cpu_probe", &mut code, |p| unsafe {
+type CpuProbe = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+fn with_cpu_probe(
+    name: &CStr,
+    id: u32,
+    helper: CpuProbe,
+    test: impl FnOnce(&(dyn Fn(i32) -> u64 + Sync)),
+) {
+    let mut code = [0x1161, (id as u64) << 32 | 0x85, 0x95];
+    program(name, &mut code, |p| unsafe {
         let vm = (*bpftime_config()).vm_name.as_ptr();
         bpftime_rs_prog_init(p, vm);
-        assert_eq!(register_helper(p, 500, p.name, helper as Ptr), 0);
+        let mut register = |slot| register_helper(p, slot, name.as_ptr(), helper as Ptr);
+        assert_eq!(register(1024), -EINVAL as i32);
+        assert_eq!(register(id), 0);
         assert_eq!(bpftime_rs_load(p, false, vm), 0);
         let prog = ptr(p) as usize;
         test(&|mut arg| {
@@ -998,7 +972,7 @@ fixture! { in_shm, concurrent_executions_on_one_cpu, || {
         1
     }
     let cpu = platform::current_cpu(execution_tls().unwrap());
-    with_cpu_probe(overlap, |run| parallel(2, |_| {
+    with_cpu_probe(c"cpu_probe", 500, overlap, |run| parallel(2, |_| {
         pin(cpu);
         assert_eq!(run(0), 1, "BPF executions did not overlap");
     }));
@@ -1021,7 +995,7 @@ fixture! { in_shm, cpu_identity_across_migration, || unsafe {
         return std::eprintln!("SKIP: Migration requires two CPUs");
     };
     pin(first);
-    with_cpu_probe(migrate, |run| for (from, to) in [(first, next), (next, first)] {
+    with_cpu_probe(c"cpu_probe", 500, migrate, |run| for (from, to) in [(first, next), (next, first)] {
         assert_eq!(run(to), (from as u64) << 32 | from as u64);
     });
 }}

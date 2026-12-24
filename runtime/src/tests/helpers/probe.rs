@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use crate::tests::pages;
 
 unsafe fn read(dst: usize, src: usize, len: isize) -> i64 {
     unsafe { probe(dst, len as usize, src) }
 }
 pub(super) unsafe fn write(dst: usize, src: usize, len: isize) -> i64 {
     unsafe { probe_write_user(dst, src, len, 0, 0) }
-}
-
-unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
-    let n = unsafe { getpagesize() } as usize;
-    const ANON: i32 = if cfg!(target_os = "linux") {
-        0x20
-    } else {
-        0x1000
-    };
-    let p = unsafe { mmap(null_mut(), (count + 2) * n, 0, ANON | 2, -1, 0) };
-    assert_ne!(p as isize, -1);
-    assert_eq!(unsafe { mprotect(p.add(n), count * n, 3) }, 0);
-    body(unsafe { p.add(n) } as usize, n);
-    assert_eq!(unsafe { munmap(p, (count + 2) * n) }, 0);
 }
 
 #[cfg(all(
@@ -194,10 +181,7 @@ fixture!(isolated, preserves_sigsegv_handlers, || unsafe {
     extern "C" fn second(_: i32) {
         COUNT.fetch_add(2, SeqCst);
     }
-    extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-        fn raise(sig: i32) -> i32;
-    }
+    use crate::tests::{raise, signal};
     let probe = || {
         let mut dst = 0i32;
         read((&raw mut dst) as usize, (&1i32 as *const _) as usize, 4) == 0 && dst == 1
@@ -312,38 +296,34 @@ mod window {
     fixture!(checked, snapshots_and_write_invalidation, || unsafe {
         pages(1, |s, _| {
             let mut dst = [0u64; 4];
-            let d = dst.as_mut_ptr() as usize;
             let src = s as *mut [u64; 4];
+            let check = |dst: &mut [u64; 4], len, expected: &[u64]| {
+                assert_eq!(read(dst.as_mut_ptr() as usize, s, len), 0);
+                assert_eq!(&dst[..expected.len()], expected);
+            };
             src.write([7, 8, 0, 0]);
-            assert_eq!(read(d, s, 16), 0);
-            assert_eq!(&dst[..2], &[7, 8]);
+            check(&mut dst, 16, &[7, 8]);
             event(|| {
                 assert_eq!(preserves_errno(12345, || read(1, s, 16)), -EFAULT);
                 src.write([1, 2, 3, 4]);
-                assert_eq!(read(d, s, 16), 0);
-                assert_eq!(&dst[..2], &[1, 2]);
+                check(&mut dst, 16, &[1, 2]);
                 assert_eq!(read(0, s, 16), -EFAULT);
             });
             for len in [16, 32] {
                 src.write([1, 2, 3, 4]);
                 event(|| {
-                    assert_eq!(read(d, s, len), 0);
-                    assert_eq!(dst[0], 1);
+                    check(&mut dst, len, &[1]);
                     (*src)[0] = 99;
                     dst.fill(0);
-                    assert_eq!(read(d, s, len), 0);
-                    assert_eq!(dst[0], 1);
+                    check(&mut dst, len, &[1]);
                 });
-                assert_eq!(read(d, s, len), 0);
-                assert_eq!(dst[0], 99);
+                check(&mut dst, len, &[99]);
                 (*src)[0] = 77;
                 event(|| {
-                    assert_eq!(read(d, s, len), 0);
-                    assert_eq!(dst[0], 77);
+                    check(&mut dst, len, &[77]);
                     let next = [33u64, 44];
                     assert_eq!(write(s, next.as_ptr() as usize, 16), 0);
-                    assert_eq!(read(d, s, 16), 0);
-                    assert_eq!(&dst[..2], &next);
+                    check(&mut dst, 16, &next);
                 });
             }
         })
