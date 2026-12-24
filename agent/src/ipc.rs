@@ -140,19 +140,18 @@ pub(super) fn start_agent_ipc() -> bool {
     return_if!(!enabled || LISTENER.load(Acquire) >= 0, false);
     // Only the winner of bind can start a worker.
     let fd = some_or_return!(socket(true), false);
-    COOKIE.store(some_or_return!(cookie(fd.as_raw()), false), Release);
+    let id = some_or_return!(cookie(fd.as_raw()), false);
+    let register = || unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) };
+    return_if!(COOKIE.load(Acquire) == 0 && register() != 0, false);
+    COOKIE.store(id, Release);
     LISTENER.store(fd.into_raw(), Release);
     let mut tid = 0;
-    unsafe {
-        if pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) == 0
-            && pthread_create(&mut tid, null_mut(), worker, null_mut()) == 0
-        {
-            pthread_detach(tid);
-            return true;
-        }
+    if unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0 {
+        stop_agent_ipc();
+        return false;
     }
-    stop_agent_ipc();
-    false
+    pthread_detach(tid);
+    true
 }
 
 #[test]
