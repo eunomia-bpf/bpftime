@@ -38,23 +38,22 @@ pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
 
 // segment_mode: only the exclusive creator sizes or rolls back a mapping.
 pub fn acquire(name: &[u8], mode: i32) -> (i32, bool) {
-    let mut create = matches!(mode, 0 | 1);
+    let mut created = false;
     let fd = file(name, |path| {
-        if create {
+        if matches!(mode, 0 | 1) {
             let fd = shm::segment(path, true, false);
+            created = fd >= 0;
             return_if!(mode != 1 || fd != -sys::EEXIST as i32, fd);
-            create = false;
         }
         shm::segment(path, false, mode == 3)
     });
-    (fd, create && fd >= 0)
+    (fd, created)
 }
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')
         .filter_map(|part| {
-            let mut fields = part.rsplitn(2, |&c| c == b':');
-            let last = fields.next()?;
-            let (pattern, digits) = fields.next().map_or((last, &[][..]), |p| (p, last));
+            let split = part.iter().rposition(|&c| c == b':').unwrap_or(part.len());
+            let (pattern, digits) = part.split_at(split);
             let pattern = pattern.trim_ascii();
             return_if!(pattern.is_empty(), None);
             let mut r = AsyncRule {
