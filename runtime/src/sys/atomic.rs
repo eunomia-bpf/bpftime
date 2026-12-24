@@ -8,11 +8,10 @@ pub fn fail(err: &mut i32, code: i64) -> Data {
     ptr::null_mut()
 }
 /// A null four-byte key restarts iteration at the first entry.
+#[inline(always)]
 pub unsafe fn read_key(key: Key) -> u32 {
     return_if!(key.is_null(), u32::MAX);
-    let mut n = 0u32;
-    unsafe { atomic_load_bytes(key, (&raw mut n).cast(), 4) };
-    n
+    unsafe { key.cast::<u32>().read_unaligned() }
 }
 /// The caller establishes the live extent once. Preserve the same atomic
 /// widths for reads, writes and comparisons, including unaligned tails.
@@ -27,6 +26,23 @@ impl<'a> ShmSlice<'a> {
     }
     pub fn range(self, off: usize, len: usize) -> Self {
         Self(self.0.get(off..off.saturating_add(len)).unwrap_or_default())
+    }
+    #[inline(always)]
+    pub fn word(self) -> [u8; 8] {
+        let p = self.ptr();
+        // A caller's key may be unaligned or a live map value.
+        unsafe {
+            match self.0.len() {
+                4 if p.cast::<u32>().is_aligned() => {
+                    let n = AtomicU32::from_ptr(p.cast()).load(Relaxed);
+                    (n.to_le() as u64).to_le_bytes()
+                }
+                8 if p.cast::<u64>().is_aligned() => {
+                    AtomicU64::from_ptr(p.cast()).load(Relaxed).to_ne_bytes()
+                }
+                _ => self.blocks().next().unwrap_or_default(),
+            }
+        }
     }
     pub fn blocks<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
         let (full, tail) = self.0.as_chunks::<N>();

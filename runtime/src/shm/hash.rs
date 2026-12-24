@@ -87,15 +87,23 @@ pub fn hash_bytes(key: &[u8]) -> u64 {
 impl<'a> View<'a, Map> {
     // Keep the first word for the whole probe. Short keys need no second
     // read or tail comparison, even when a lookup retries after slot reuse.
-    fn probe<'b>(&'b self, key: ShmSlice<'b>) -> (u64, impl Fn(u32) -> bool + 'b) {
-        let mut words = key.blocks::<8>();
-        let first = words.next();
-        let hash = hash_words(key.0.len(), first.into_iter().chain(words.clone()));
-        (hash, move |i| {
-            let mut other = self.key_of(i).blocks();
-            other.next() == first && (key.0.len() <= 8 || other.eq(words.clone()))
-        })
+    #[inline(always)]
+    fn probe<'b>(&'b self, key: ShmSlice<'b>) -> (u64, [u8; 8], impl Fn(u32) -> bool + Copy + 'b) {
+        let len = key.0.len();
+        let (hash, word) = if (1..=8).contains(&len) {
+            let word = key.word();
+            (hash_words(len, core::iter::once(word)), word)
+        } else {
+            (hash_words(len, key.blocks()), [0; 8])
+        };
+        let matches = move |i| {
+            let other = self.key_of(i);
+            return_if!(len <= 8, other.word() == word);
+            other.blocks::<8>().eq(key.blocks())
+        };
+        (hash, word, matches)
     }
+    #[inline(always)]
     #[allow(unsafe_code)]
     fn tables(&self) -> (&[Bucket], &[AtomicU64]) {
         // SAFETY: the aligned bitmap immediately follows the fixed bucket table.
@@ -108,6 +116,7 @@ impl<'a> View<'a, Map> {
         }
     }
     #[allow(unsafe_code)]
+    #[inline(always)]
     fn slot(&self, i: u32) -> Option<&Slot> {
         return_if!(i >= self.max_elements, None);
         unsafe { self.slice(self.slot_offset(i), 1) }?.first()
@@ -128,10 +137,12 @@ impl<'a> View<'a, Map> {
         // All offsets follow the aligned map header and the validated slot geometry.
         ShmSlice(unsafe { self.slice(off, n) }.unwrap_or_default())
     }
+    #[inline(always)]
     fn key_of(&self, i: u32) -> ShmSlice<'a> {
         let off = self.slot_offset(i) + size_of::<Slot>();
         self.bytes(off, self.key_size as usize)
     }
+    #[inline(always)]
     fn value_of(&self, i: u32, state: u32) -> ShmSlice<'a> {
         let bank = if state & BANK == 0 { 0 } else { self.bank_size };
         let off = self.slot_offset(i) + self.val_offset + bank;
@@ -360,16 +371,23 @@ pub(crate) unsafe fn count(base: Data) -> u64 {
         .count() as u64
 }
 #[allow(unsafe_code)]
+#[inline(always)]
 pub(crate) unsafe fn lookup(base: Data, key: Key, out: Data, mark: bool) -> Data {
     let m = some_or_return!(unsafe { View::<Map>::new(base) }, null_mut());
     return_if!(key.is_null(), null_mut());
-    let key = unsafe { ShmSlice::new(key, m.key_size as usize) };
-    let (hash, matches) = m.probe(key);
-    let found = m.find_slot(hash, matches, |src| {
-        if !out.is_null() {
-            unsafe { copy_bytes(out, src.ptr(), src.0.len()) }
-        }
-    });
+    let find = |len| {
+        let (hash, _, matches) = m.probe(unsafe { ShmSlice::new(key, len) });
+        m.find_slot(hash, matches, |src| {
+            if !out.is_null() {
+                unsafe { copy_bytes(out, src.ptr(), src.0.len()) }
+            }
+        })
+    };
+    let found = match m.key_size {
+        4 => find(4),
+        8 => find(8),
+        n => find(n as usize),
+    };
     let (_, slot, value) = some_or_return!(found, null_mut());
     slot.touch(mark && m.lru != 0);
     value.ptr()
@@ -390,18 +408,17 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
     let value_size = this.value_size as usize;
     return_if!(offset + size > value_size, -EINVAL);
     let key = unsafe { ShmSlice::new(key, this.key_size as usize) };
-    let words = key.snapshot::<8>();
-    let hash = hash_words(key.0.len(), words.clone());
+    let (hash, word, matches) = this.probe(key);
     let b = this.bucket_index(hash);
-    let matches = |i| this.key_of(i).blocks().eq(words.clone());
     // A caller may change a wide key after we select the stripe. Check the
     // exact words published before linking the slot into the bucket.
     let store_key = |dst: ShmSlice| {
-        let written = dst.0.chunks(8).zip(words.clone()).map(|(d, w)| {
-            ShmSlice(d).store(&w);
-            w
-        });
-        hash_words(key.0.len(), written) == hash
+        if key.0.len() <= 8 {
+            dst.store(&word);
+            return true;
+        }
+        dst.copy(key);
+        hash_words(dst.0.len(), dst.blocks()) == hash
     };
     let log = this.journal(b);
     if erase {
@@ -428,12 +445,11 @@ pub(crate) unsafe fn mutate(m: &Slab, key: Key, value: Data, op: Option<u64>, sy
         if let Some((_, idx, slot)) = this.find(bucket, matches) {
             return_if!(flags == 1, -EEXIST);
             let state = slot.load();
-            let dst = this.value_of(idx, state);
-            if matches!(size, 1 | 2 | 4 | 8) {
-                dst.range(offset, size).copy(value);
-            } else if size < value_size && size < 8 {
+            if matches!(size, 1 | 2 | 4 | 8) || size < value_size && size < 8 {
                 // Publish an odd-sized CPU slice as one zero-padded stride.
-                dst.range(offset, 8).copy(value);
+                let width = if size.is_power_of_two() { size } else { 8 };
+                let dst = this.value_of(idx, state).range(offset, width);
+                dst.store(&value.word());
             } else {
                 let next = state.wrapping_add(GENERATION) ^ BANK;
                 this.value_of(idx, next).range(0, size).copy(value);
@@ -547,10 +563,10 @@ pub(crate) unsafe fn next_key(base: Data, key: Key, next_key: Data) -> i32 {
     let key_size = this.key_size as usize;
     let out = tmp.get_mut(..key_size).map_or(next_key, <[u8]>::as_mut_ptr);
     let current = (!key.is_null()).then(|| this.probe(unsafe { ShmSlice::new(key, key_size) }));
-    let matches = |i| current.as_ref().is_some_and(|(_, test)| test(i));
+    let matches = |i| current.as_ref().is_some_and(|(_, _, test)| test(i));
     let first = current
         .as_ref()
-        .and_then(|(hash, _)| this.find_slot(*hash, matches, |_| {}))
+        .and_then(|(hash, ..)| this.find_slot(*hash, matches, |_| {}))
         .map_or(0, |(i, _, _)| i + 1);
     for idx in first..this.max_elements {
         let slot = some_or_return!(this.slot(idx), -ENOENT as i32);
