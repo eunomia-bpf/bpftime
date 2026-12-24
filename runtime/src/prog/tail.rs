@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-#[cfg(target_os = "linux")]
-use crate::ring_stack;
-use crate::{
-    async_flags, attached_program, callback, clock, comm, create_program, destroy_program,
-    fd_ticket, is_program, kernel, local_identity, map_slab, rs_exec, trigger, ProgState, Ptr,
-    PROG_ARRAY,
-};
 use crate::{
     map::Key,
-    sys::{platform, task::active},
+    sys::{platform, platform::LAZY_UNSET},
     *,
 };
 use core::{ptr::copy_nonoverlapping, sync::atomic::Ordering::*};
@@ -22,6 +15,7 @@ pub unsafe fn drop_targets(mut p: *const ProgState) {
         unsafe { destroy_program(prog.owner) };
     }
 }
+
 // Only a test-run scope retains newly loaded targets, never a host callback.
 unsafe fn target(fd: i32, cache: *mut Key, mut run: impl FnMut(&ProgState) -> i64) -> i64 {
     if let Some(head) = unsafe { cache.as_ref() } {
@@ -33,7 +27,7 @@ unsafe fn target(fd: i32, cache: *mut Key, mut run: impl FnMut(&ProgState) -> i6
     } else if let Some(rc) = attached_program(fd, &mut run) {
         return rc;
     }
-    return_if!(active(), -1);
+    return_if!(sys::task::active(), -1);
     let p = create_program(fd);
     let prog = some_or_return!(unsafe { p.as_mut() }, -1);
     if let Some(head) = unsafe { cache.as_mut() } {
@@ -44,6 +38,7 @@ unsafe fn target(fd: i32, cache: *mut Key, mut run: impl FnMut(&ProgState) -> i6
     unsafe { drop_targets(p) };
     rc
 }
+
 pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let slab = some_or_return!(unsafe { map_slab(map) }, -1);
     return_if!(slab.plan.ty != PROG_ARRAY, -1);
@@ -54,28 +49,27 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     let t = tls();
     return_if!(t.is_null(), -1);
     let cpu = some_or_return!(platform::tls(), -1);
-    let (depth, local) = unsafe { ((*t).depth, (*t).sample.is_null()) };
-    return_if!(user && depth >= if local { 32 } else { 128 }, -1);
+    let depth = unsafe { (*t).depth };
+    return_if!(user && depth >= 128, -1);
     let (base, len, link) = cpu.entry.get();
-    // Share large register contexts (including writes) only with userspace targets.
-    // Kernel targets and short aliases use a zero-padded copy. Outside the entry
-    // region the verifier must guarantee 64 readable bytes on the replacement
-    // BPF stack, since r1 carries no size (#699).
+    // A userspace target shares large register contexts (including writes).
+    // Kernel targets and short aliases use a zero-padded 64-byte copy. Outside
+    // the entry region, the verifier must ensure a replacement BPF stack
+    // context has 64 readable bytes: r1 carries no size (#699).
     let mut scratch = [0u8; 64];
     let remaining = len.saturating_sub(ctx.wrapping_sub(base) as usize);
-    let n = match (ctx, remaining) {
-        (0, _) => 0,
-        (_, 0) => scratch.len(),
-        (_, n) if user => n,
-        (_, n) => n.min(scratch.len()),
-    };
-    let (next, len) = if n > scratch.len() {
-        (ctx as Ptr, n)
+    let size = scratch.len();
+    let (next, len) = if user && ctx != 0 && remaining > size {
+        (ctx as Ptr, remaining)
     } else {
-        if n > 0 {
-            unsafe { copy_nonoverlapping(ctx as Key, scratch.as_mut_ptr(), n) }
+        if ctx != 0 {
+            let n = match remaining {
+                0 => size,
+                n => n.min(size),
+            };
+            unsafe { copy_nonoverlapping(ctx as Key, scratch.as_mut_ptr(), n) };
         }
-        (scratch.as_mut_ptr().cast(), scratch.len())
+        (scratch.as_mut_ptr().cast(), size)
     };
     let mut ret = 0;
     let rc = if user {
@@ -105,23 +99,34 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     cpu.tail.set(Some(ret));
     0
 }
+
 pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, flags: u8) -> bool {
     return_if!(!sys::task::SUPPORTED || flags & 4 == 0, false);
-    let t = tls();
-    return_if!(t.is_null(), false);
-    // Replay owns the original sample and stack until the nested chain returns.
-    return_if!(unsafe { (*t).pushing || !(*t).sample.is_null() }, false);
-    let cpu = some_or_return!(platform::tls(), false);
     return_if!(p.fd < 0 || n > 320 || (ctx.is_null() && n != 0), false);
-    if let Some(idx) = index {
-        let name = unsafe { crate::name_bytes(p.name) };
-        return_if!(!trigger(cpu, name, idx), false);
-    }
+    let cpu = some_or_return!(platform::tls(), false);
+    let t = tls();
+    // Replay owns the original sample and stack until the nested chain returns.
+    return_if!(t.is_null() || unsafe { !(*t).sample.is_null() }, false);
+    return_if!(unsafe { (*t).pushing }, false);
     let ring = some_or_return!(sys::shm::ring(), false);
+    if let Some(idx) = index {
+        let name = unsafe { name_bytes(p.name) };
+        let hits: &core::cell::Cell<[u8]> = &cpu.hits;
+        let rules = ring.rules.iter().take(ring.rule_count as usize);
+        // Count every matching rule, even after a previous rule fired.
+        let mut triggered = false;
+        for (rule, counter) in rules.zip(hits.as_slice_of_cells()) {
+            if rule.matches(name, idx) {
+                counter.set(counter.get().saturating_add(1));
+                triggered |= counter.get() >= rule.nth;
+            }
+        }
+        return_if!(!triggered, false);
+    }
     unsafe { (*t).pushing = true };
     let mut i = cpu.slot.get();
-    if i < 0 && cpu.cpu.get() == platform::LAZY_UNSET {
-        i = cpu.claim(platform::LAZY_UNSET);
+    if i < 0 && cpu.cpu.get() == LAZY_UNSET {
+        i = cpu.claim(LAZY_UNSET);
     }
 
     // Hold one validated ring view throughout the reservation. The lease

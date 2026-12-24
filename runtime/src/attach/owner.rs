@@ -66,8 +66,9 @@ pub(crate) unsafe extern "C" fn override_value(ctx: u64, v: u64) -> u64 {
     0
 }
 fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
+    let link = execution_tls()?.entry.get().2;
     // run pins the link for the TLS entry's lifetime. Never return a borrowed link.
-    unsafe { current_link().cast::<Link>().as_ref() }.map(read)
+    unsafe { link.cast::<Link>().as_ref() }.map(read)
 }
 pub(crate) fn callback(want_ip: bool) -> Option<u64> {
     let (c, sample) = unsafe { (bpftime_callback_state().as_ref()?, sample()) };

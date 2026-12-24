@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-use super::{algorithms, pair, ufunc, valid_buffer};
-use crate::{
-    logger,
-    map::{ringbuf::HEADER, stack_trace, Data, Key},
-    shm::{self, segment},
-    sys::{self, platform, EFAULT, EINVAL},
-    *,
-};
+use super::{algorithms, pair, valid_buffer};
+use crate::*;
 use algorithms::{map_fd, STUB_SIZE};
 use core::ptr::copy;
 use core::sync::atomic::Ordering::*;
+use map::{ringbuf::HEADER, stack_trace, Data, Key};
+use sys::os::probe_copy;
 #[cfg(target_os = "linux")]
 use sys::os::{procfs, transfer};
 use sys::task::{active as callback_active, ProbeWindow};
+use sys::{platform, EFAULT, EINVAL};
 
 // Helpers that ignore all five registers need no verified inputs.
 macro_rules! vm_helper {
@@ -22,9 +19,11 @@ macro_rules! vm_helper {
         pub(crate) extern "C" fn $name(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 { $body }
     };
     ($vis:vis $name:ident($a:tt, $b:tt, $c:tt, $d:tt, $e:tt) => $body:expr) => {
-        $vis unsafe extern "C" fn $name($a: u64, $b: u64, $c: u64, $d: u64, $e: u64) -> u64 {
-            $body
-        }
+        vm_helper!($vis $name($a: u64, $b: u64, $c: u64, $d: u64, $e: u64) -> u64 => $body);
+    };
+    // Typed helpers keep their C arity, widths and signedness.
+    ($vis:vis $name:ident($($arg:tt: $ty:ty),+) -> $ret:ty => $body:expr) => {
+        $vis unsafe extern "C" fn $name($($arg: $ty),+) -> $ret { $body }
     };
 }
 pub(crate) use vm_helper;
@@ -79,37 +78,40 @@ fn prng_seed(state: &u64) -> u64 {
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
 // lazily, since the first NUL can precede the end of the supplied bound.
-unsafe fn word<T: Copy>(addr: u64, i: usize) -> T {
-    unsafe { (addr as *const T).add(i).read_unaligned() }
+unsafe fn word<T: Copy>(p: Key, i: usize) -> T {
+    unsafe { p.cast::<T>().add(i).read_unaligned() }
 }
 
-pub(crate) unsafe extern "C" fn csum_diff(
-    from: Key,
-    from_size: i32,
-    to: Key,
-    to_size: i32,
-    seed: i32,
-) -> i64 {
+// Each consumed word must be readable and valid as T. No slice borrows the source.
+pub(crate) unsafe fn words<T: Copy>(p: Key, n: usize) -> impl ExactSizeIterator<Item = T> + Clone {
+    (0..n).map(move |i| unsafe { word(p, i) })
+}
+
+vm_helper!(pub(crate) csum_diff(
+    from: Key, from_size: i32, to: Key, to_size: i32, seed: i32
+) -> i64 => {
     return_if!((from_size | to_size) & 3 != 0, -EINVAL);
-    let words = |p: Key, len: i32| {
-        let count = if p.is_null() { 0 } else { len.max(0) / 2 };
-        (0..count).map(move |i| unsafe { word::<u16>(p as u64, i as usize) })
+    let halves = |p: Key, len: i32| {
+        let n = if p.is_null() { 0 } else { len.max(0) / 2 };
+        unsafe { words::<u16>(p, n as usize) }
     };
-    let sum = words(from, from_size).map(|v| !v).chain(words(to, to_size));
+    let inverted = halves(from, from_size).map(|v| !v);
+    let sum = inverted.chain(halves(to, to_size));
     let result = sum.fold(seed, |s, w| s.wrapping_add(w as i32));
     return_if!(result < 0, -EINVAL);
     result as i64
-}
+});
 
-pub(crate) unsafe extern "C" fn strncmp(a: Key, size: u64, b: Key) -> i64 {
+vm_helper!(pub(crate) strncmp(a: Key, size: u64, b: Key) -> i64 => {
     return_if!(a.is_null() || b.is_null(), -EINVAL);
     // A byte past the first NUL can belong to an unmapped page.
     for i in 0..size as usize {
-        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        let x = unsafe { *a.add(i) };
+        let y = unsafe { *b.add(i) };
         return_if!(x == 0 || x != y, x as i64 - y as i64);
     }
     0
-}
+});
 
 // One snapshot per outer event, shared by nested tail calls. The backing
 // bytes live only for this call instead of reserving 512 bytes in every slot.
@@ -193,26 +195,26 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, trace: bool) -> i64 
     return_if!(size == 0, 0);
     let stub = synthetic(src);
     // Exact trace reads and synthetic strings need no replay context.
-    let contextual = !trace && !stub;
-    let t = unsafe { contextual.then(tls).and_then(|p| p.as_ref()) };
-    let sample = t.and_then(|t| unsafe { t.sample.as_ref() });
+    let ordinary = !trace && !stub;
+    let t = ordinary.then(tls).and_then(|p| unsafe { p.as_ref() });
     let iter = t.is_some_and(|t| !t.iter.is_null());
+    let sample = t.and_then(|t| unsafe { t.sample.as_ref() });
     let checked = match (trace, stub) {
         (true, _) => false,
         (_, true) => check_destination(),
         _ => iter || checked_read(),
     };
 
-    if contextual && !checked && sample.is_none_or(|s| s.pid <= 0) {
+    if ordinary && !checked && sample.is_none_or(|s| s.pid <= 0) {
         return_if!(dst == 0 || src == 0, -EINVAL);
         // Unchecked local strings may overlap. Stop at NUL without reading the last byte.
         return unsafe { copy_string(dst as Data, src as Key, size, false) } as i64;
     }
     // A callback or replay uses the same translation and window as a fixed-size read.
-    let exact = !contextual || iter || sample.is_none() && !callback_active();
     return_if!(dst < 4096 || synthetic(dst), -EFAULT);
     return_if!(!valid_buffer(dst as u64, size as u64), -EFAULT);
     // Check for NUL before crossing even the shortest synthetic window.
+    let exact = !ordinary || iter || sample.is_none() && !callback_active();
     let page = if stub { STUB_SIZE } else { 4096 };
     // All three paths write only the supplied scratch buffer.
     let mut scratch = [0u8; 256];
@@ -222,19 +224,17 @@ unsafe fn probe_string(dst: usize, size: usize, src: usize, trace: bool) -> i64 
     loop {
         // Never touch the next page before checking this one for NUL.
         let addr = some_or_return!(src.checked_add(copied), fault());
-        let left = size - copied;
-        let n = left.min(scratch.len()).min(page - addr % page);
         let buf = scratch.as_mut_ptr() as usize;
-        let rc = unsafe {
-            match (stub, exact) {
-                (true, _) => synthetic_read(buf, n, addr, false),
-                (_, true) => probe_copy(0, buf, addr, n, false),
-                _ => probe(buf, n, addr),
-            }
+        let n = (size - copied).min(scratch.len()).min(page - addr % page);
+        // All three paths write only the supplied scratch buffer.
+        let rc = match (stub, exact) {
+            (true, _) => unsafe { synthetic_read(buf, n, addr, false) },
+            (_, true) => unsafe { probe_copy(0, buf, addr, n, false) },
+            _ => unsafe { probe(buf, n, addr) },
         };
         return_if!(rc != 0, fault());
         let chunk = some_or_return!(scratch.get_mut(..n), -EFAULT);
-        if n == left {
+        if n == size - copied {
             *some_or_return!(chunk.last_mut(), -EFAULT) = 0;
         }
         let nul = chunk.iter().position(|&b| b == 0);
@@ -263,24 +263,21 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
     // Finish reading all inputs before touching a possibly overlapping destination.
     // Only oversized, non-aliasing output needs a second pass.
     let cap = (size as usize).saturating_sub(1);
-    let overlaps = |p: u64, n: u64| {
-        n != 0 && size != 0 && p < dst.saturating_add(size) && dst < p.saturating_add(n)
-    };
+    let aliases = |p, n| size != 0 && n != 0 && intersects(dst, size, p, n);
     let mut out = buf.as_mut_ptr();
     let mut available = buf.len();
     loop {
         let mut used = 0usize;
-        let mut alias = overlaps(data, len);
-        let mut input = 0..limit as usize;
-        let bytes = input.by_ref().map(|i| unsafe { word(fmt, i) });
-        let args = (0..len as usize / 8).map(|i| unsafe { word(data, i) });
+        let mut alias = aliases(data, len);
+        let mut bytes = unsafe { words(fmt as Key, limit as usize) };
+        let args = unsafe { words(data as Key, len as usize / 8) };
         let string = |arg: u64, buf: &mut [u8]| {
             let p = buf.as_mut_ptr() as usize;
             let n = unsafe { probe_string(p, buf.len(), arg as usize, trace) };
-            alias |= n > 0 && overlaps(arg, n as u64);
+            alias |= n > 0 && aliases(arg, n as u64);
             (n - 1).max(0) as usize
         };
-        status!(helper::render(bytes, args, trace, string, |b, n| {
+        status!(helper::render(&mut bytes, args, trace, string, |b, n| {
             if n != 0 && used < available {
                 unsafe { out.add(used).write_bytes(b, n.min(available - used)) };
             }
@@ -294,7 +291,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
         let n = used.min(cap);
         let dst = dst as Data;
         if n > available {
-            return_if!(alias || overlaps(fmt, input.start as u64), -EINVAL);
+            return_if!(alias || aliases(fmt, limit - bytes.len() as u64), -EINVAL);
             out = dst;
             available = cap;
             continue;
@@ -308,14 +305,12 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
 
 vm_helper!(pub trace_printk(fmt, size, a, b, c) =>
     unsafe { trace_vprintk(fmt, size, [a, b, c].as_ptr() as u64, 24) });
-pub(crate) unsafe extern "C" fn trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    (unsafe { format_output(0, size, fmt, data, len, true) }) as u64
-}
+vm_helper!(pub(crate) trace_vprintk(fmt: u64, size: u64, data: u64, len: u64) -> u64 =>
+    (unsafe { format_output(0, size, fmt, data, len, true) }) as u64);
 vm_helper!(pub(crate) snprintf(dst, size, fmt, data, len) =>
     (unsafe { format_output(dst, size, fmt, data, len, false) }) as u64);
 #[cfg(target_os = "linux")]
 pub(crate) use super::iter::{copy_from_user_task, seq_printf, seq_write};
-use sys::os::probe_copy;
 #[cfg(not(target_os = "linux"))]
 vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
@@ -423,8 +418,7 @@ pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
             let read = procfs::proc_reader(c"/proc/self/comm").map_or(0, |mut read| read(&mut buf));
             let n = read - usize::from(buf.get(read.wrapping_sub(1)) == Some(&b'\n'));
             unsafe { copy_padded(dst.cast(), size, buf.as_ptr(), n.min(size - 1)) };
-            return_if!(read == 0, -sys::ENOENT);
-            return 0;
+            return if read == 0 { -sys::ENOENT } else { 0 };
         }
     }
     unsafe { copy_string(dst.cast(), name.cast(), size, true) };
@@ -497,10 +491,8 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     #[cfg(target_os = "linux")]
     {
         // A replay's task and stack remain local even for a remote PID.
-        let task = core::ptr::from_ref(&t.task) as usize;
-        let stack = crate::ZERO_STACK.as_ptr() as usize;
-        if helper::contains(task, size_of::<TaskStruct>(), src, n)
-            || helper::contains(stack, sys::task::SIZE, src, n)
+        if helper::contains(&raw const t.task as usize, size_of::<TaskStruct>(), src, n)
+            || helper::contains(ZERO_STACK.as_ptr() as usize, sys::task::SIZE, src, n)
         {
             return read(src, check_destination());
         }
@@ -522,17 +514,15 @@ vm_helper!(pub(crate) probe_read(dst, n, src, _, _) =>
     (unsafe { probe(dst as usize, n as usize, src as usize) }) as u64);
 
 pub(crate) fn overlaps<T>(dst: usize, len: usize, table: &T) -> bool {
-    let start = core::ptr::from_ref(table) as usize;
-    dst < start.saturating_add(size_of::<T>()) && start < dst.saturating_add(len)
+    let start = core::ptr::from_ref(table) as u64;
+    intersects(dst as u64, len as u64, start, size_of::<T>() as u64)
 }
 
-pub(crate) unsafe extern "C" fn probe_write_user(
-    dst: usize,
-    src: usize,
-    n: isize,
-    _: u64,
-    _: u64,
-) -> i64 {
+fn intersects(a: u64, len: u64, b: u64, size: u64) -> bool {
+    a < b.saturating_add(size) && b < a.saturating_add(len)
+}
+
+vm_helper!(pub(crate) probe_write_user(dst: usize, src: usize, n: isize, _: u64, _: u64) -> i64 => {
     let t = some_or_return!(unsafe { tls().as_ref() }, -sys::EPERM);
     return_if!(!t.sample.is_null() || !t.iter.is_null(), -sys::EPERM);
     if let Some(w) = unsafe { t.window.as_mut() } {
@@ -546,17 +536,16 @@ pub(crate) unsafe extern "C" fn probe_write_user(
     return_if!(overlaps(dst, n, &PROCESS), -EFAULT);
     let checked = !matches!(option_env!("BPFTIME_CHECK_WRITE"), Some("0"));
     unsafe { transfer_local(dst, src, n, checked, true) }
-}
+});
 
-pub unsafe extern "C" fn bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u64, _: u64) -> i64 {
-    unsafe { probe_string(dst, n, src as usize, false) }
-}
+vm_helper!(pub bpf_probe_read_str(dst: usize, n: usize, src: u64, _: u64, _: u64) -> i64 =>
+    unsafe { probe_string(dst, n, src as usize, false) });
 
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
 vm_helper!(pub(crate) set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
 
-pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
+vm_helper!(pub get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 => {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);
     let mut buf = [0; 127];
     let n = walk_stack(&mut buf);
@@ -565,15 +554,9 @@ pub unsafe extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u6
     let frames = some_or_return!(buf.get(skip..n as usize), -EINVAL);
     let h = some_or_return!(unsafe { stack_map(map_fd(map)) }, -EINVAL);
     stack_trace::fill(&h, frames, flags)
-}
+});
 
-pub unsafe extern "C" fn bpftime_get_stack(
-    _: u64,
-    addr: u64,
-    size: usize,
-    flags: u64,
-    _: u64,
-) -> i64 {
+vm_helper!(pub bpftime_get_stack(_: u64, addr: u64, size: usize, flags: u64, _: u64) -> i64 => {
     return_if!(flags & (256 | 2048) != 256, -sys::ENOTSUP);
     return_if!(!valid_buffer(addr, size as u64), -EFAULT);
     let dst = addr as Data;
@@ -589,18 +572,16 @@ pub unsafe extern "C" fn bpftime_get_stack(
     unsafe { copy_padded(dst, size, buf.as_ptr().wrapping_add(skip).cast(), len) };
     return_if!(n > 0 && skip > n as usize, -EFAULT);
     len as i64
-}
+});
 
 // Six words as in example/xdp-counter/userspace_xdp.h, including metadata.
 type Packet = *mut [u64; 6];
 
-pub(crate) unsafe extern "C" fn xdp_adjust_head(p: Packet, delta: i32) -> i64 {
-    unsafe { adjust(p, delta, false) }
-}
+vm_helper!(pub(crate) xdp_adjust_head(p: Packet, delta: i32) -> i64 =>
+    unsafe { adjust(p, delta, false) });
 
-pub(crate) unsafe extern "C" fn xdp_adjust_tail(p: Packet, delta: i32) -> i64 {
-    unsafe { adjust(p, delta, true) }
-}
+vm_helper!(pub(crate) xdp_adjust_tail(p: Packet, delta: i32) -> i64 =>
+    unsafe { adjust(p, delta, true) });
 
 unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
     return_if!(p.is_null(), -EINVAL);
@@ -706,8 +687,8 @@ vm_helper!(pub(crate) ringbuf_reserve(rb, size, _, _, _) =>
 unsafe fn commit(data: u64, discard: i32) -> u64 {
     let header = data.wrapping_sub(HEADER as u64);
     return_if!(!header.is_multiple_of(8), INVALID as u64);
-    return_if!(!segment::bounds(header, HEADER as u64), INVALID as u64);
-    unsafe { bpftime_ringbuf_submit(word(header, 1), data as Data, discard) };
+    return_if!(!shm::segment::bounds(header, HEADER as u64), INVALID as u64);
+    unsafe { bpftime_ringbuf_submit(word(header as Key, 1), data as Data, discard) };
     0
 }
 
@@ -799,26 +780,10 @@ mod synthetic_tests {
     }
 }
 
-type Callback = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
-
-vm_helper!(pub(crate) __ebpf_call_find_ufunc_id(name, _, _, _, _) => {
-    return_if!(name == 0, u64::MAX);
-    ufunc::find(|i| unsafe { word(name, i) })
-});
-
-vm_helper!(pub(crate) __ebpf_call_ufunc_dispatcher(id, args, _, _, _) => {
-    let slot = some_or_return!(ufunc::SLOTS.get(id as usize), u64::MAX);
-    let p = slot.func.load(Acquire);
-    return_if!(p.is_null(), 0);
-    let mask = slot.mask.load(Relaxed);
-    return_if!(mask == 255 || (args == 0 && mask & 31 != 0), u64::MAX);
-
-    // Trusted BPF argument words and the registered five-register C ABI.
-    let [a, b, c, d, e] = core::array::from_fn(|i| {
-        return_if!(mask & (1 << i) == 0, null_mut());
-        unsafe { word::<u64>(args, i) as Ptr }
-    });
-    let result = unsafe { core::mem::transmute::<Ptr, Callback>(p)(a, b, c, d, e) };
-    return_if!(mask & 32 == 0, 0);
-    result as u64
+// Keep both private helper IDs and the empty-registry results. Name lookup
+// always misses. Dispatch distinguishes an empty slot from an invalid ID.
+vm_helper!(pub(crate) __ebpf_call_find_ufunc_id(_, _, _, _, _) => u64::MAX);
+vm_helper!(pub(crate) __ebpf_call_ufunc_dispatcher(id, _, _, _, _) => {
+    return_if!(id >= 32768, u64::MAX);
+    0
 });
