@@ -65,6 +65,7 @@ static BASE: AtomicPtr<Mapped> = AtomicPtr::new(ptr::null_mut());
 pub(crate) struct Mapped {
     region: Mapping,
     header: &'static Header,
+    handlers: *mut Handler,
     queue: Option<View<'static, AsyncRing>>,
     pub table: crate::shm::handler_manager::Slots<'static>,
     pub created: bool,
@@ -119,23 +120,20 @@ impl Mapped {
     }
     #[inline(always)]
     pub(crate) fn slot(&self, fd: i32) -> *mut Handler {
-        let start = size_of::<Header>() + core::mem::size_of_val(self.table);
-        let slots = self.offset(start).cast::<Handler>();
-        slots.wrapping_add(fd as usize)
+        self.handlers.wrapping_add(fd as usize)
     }
     // Only aligned words in the arena, never the header or handler table.
     pub(crate) fn word(&self, off: usize) -> Option<&AtomicU64> {
         return_if!(off < self.arena.start, None);
         unsafe { span::<AtomicU64>(self.region.ptr, self.region.len, off, 8)?.as_ref() }
     }
-    pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<Data> {
+    pub(crate) fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let guard = self.lock.acquire_with_retries(255).ok()?;
         let off = self.reserve(bytes, align)?;
         drop(guard);
         // The busy span is private until publication. Fault in its pages unlocked.
-        let p = self.offset(off);
-        unsafe { p.write_bytes(0, bytes) };
-        Some(p)
+        unsafe { self.offset(off).write_bytes(0, bytes) };
+        Some(off)
     }
 }
 /// Requires quiescence, including all borrows, leases and concurrent startup.
@@ -195,6 +193,8 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         region,
         queue: None,
         header: h,
+        // Keep the original mapping provenance, separate from the status words.
+        handlers: p.wrapping_add(first).cast::<Handler>().wrapping_sub(count),
         arena: first..len,
         table,
         created,
@@ -237,13 +237,14 @@ unsafe fn create(h: &Mapped) -> Option<usize> {
     let n = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
     let bytes = cfg.async_tail_call_stack_size as usize;
     let size = AsyncRing::size(n, bytes);
-    let r = h.allocate(size, 8)?.cast::<AsyncRing>();
+    let off = h.allocate(size, 8)?;
+    let r = h.offset(off).cast::<AsyncRing>();
     // The private allocation covers the ring followed by n zeroed slots.
     unsafe {
         (*r).init(h, n as u32, rules);
         let slots = core::slice::from_raw_parts(r.add(1).cast::<AsyncSlot>(), n);
         return_if!(!slots.iter().all(|s| s.lock.init()), None);
-        Some(r.addr() - h.region.ptr.addr())
+        Some(off)
     }
 }
 pub(crate) fn ring() -> Option<&'static View<'static, AsyncRing>> {

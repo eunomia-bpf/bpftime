@@ -44,12 +44,10 @@ pub fn ring_slot(p: *mut AsyncRing, i: i32) -> *mut AsyncSlot {
     r.and_then(|r| r.slot(i as u32)).unwrap_or_default()
 }
 pub fn ring_stack(p: *mut AsyncRing, i: i32) -> *mut u8 {
-    ring().map_or(null_mut(), |r| {
-        let bytes = r.max_stack_bytes as usize;
-        return_if!(p != r.offset(0).cast() || bytes == 0, null_mut());
-        return_if!(i as u32 >= r.capacity, null_mut());
-        r.offset(AsyncRing::size(r.capacity as usize, 0) + i as usize * bytes)
-    })
+    let r = some_or_return!(ring().filter(|r| r.offset(0).cast() == p), null_mut());
+    let bytes = r.max_stack_bytes as usize;
+    return_if!(bytes == 0 || r.slot(i as u32).is_none(), null_mut());
+    r.offset(AsyncRing::size(r.capacity as usize, 0) + i as usize * bytes)
 }
 pub(crate) fn async_generation() -> u64 {
     ring().map_or(0, |r| r.prog_array_gen.load(Acquire))

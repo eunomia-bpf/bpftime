@@ -21,24 +21,15 @@ use core::sync::atomic::{Ordering::*, *};
 const fn prog_entry(fd: i32) -> i32 {
     (-2i32).wrapping_sub(fd)
 }
-/// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
-pub fn stride(value_size: u32) -> usize {
-    (value_size as usize + 7) & !7
-}
 impl MapPlan {
     #[inline(always)]
-    fn slot(&self, d: ShmSlice, key: u32, cpu: i32) -> Result<Data, i64> {
+    pub(crate) fn slot(&self, d: ShmSlice, key: u32, cpu: i32) -> Result<Data, i64> {
         let size = self.size as usize;
-        let (width, offset) = if self.ty == PERCPU_ARRAY {
-            (self.width(), self.cpu_offset(cpu)?)
-        } else {
-            (size, 0)
-        };
         return_if!(size == 0, Err(-EINVAL));
         return_if!(key >= self.entries || d.0.is_empty(), Err(-ENOENT));
-        let off = key as usize * width + offset;
-        return_if!(off.saturating_add(size) > d.0.len(), Err(-EINVAL));
-        Ok(d.ptr().wrapping_add(off))
+        let off = self.slot_offset(key, cpu)?;
+        let row = d.range(off, size);
+        (!row.0.is_empty()).then(|| row.ptr()).ok_or(-EINVAL)
     }
     fn fd_slot<'a>(&self, d: ShmSlice<'a>, key: u32) -> Option<&'a AtomicI32> {
         return_if!(self.ty != ARRAY_OF_MAPS && key > i32::MAX as u32, None);
@@ -51,12 +42,9 @@ impl MapPlan {
     pub(crate) unsafe fn array_lookup(&self, d: ShmSlice, k: Key, cpu: i32, err: &mut i32) -> Data {
         let key = unsafe { read_key(k) };
         let kind = self.ty;
-        let err = match (kind, cpu) {
-            (ARRAY | ARRAY_OF_MAPS, _) | (PERCPU_ARRAY, -1) => &mut 0,
-            _ => err,
-        };
+        let silent = matches!(kind, ARRAY | ARRAY_OF_MAPS) || kind == PERCPU_ARRAY && cpu == -1;
+        let err = if silent { &mut 0 } else { err };
         if matches!(kind, ARRAY | PERCPU_ARRAY) {
-            return_if!(kind == PERCPU_ARRAY && k.is_null(), fail(err, -ENOENT));
             return self.slot(d, key, cpu).unwrap_or_else(|rc| fail(err, rc));
         }
         let slot = some_or_return!(self.fd_slot(d, key), fail(err, -EINVAL));
@@ -98,11 +86,8 @@ impl MapPlan {
         return_if!(flags > 2, -EINVAL);
         return_if!(k.is_null(), if per_cpu { -ENOENT } else { -EINVAL });
         return_if!(self.entries == 0 || d.0.is_empty() || v.is_null(), -EINVAL);
-        let dst = match self.slot(d, unsafe { read_key(k) }, cpu) {
-            Ok(slot) => slot,
-            Err(rc) if rc == -ENOENT => return -E2BIG,
-            Err(rc) => return rc,
-        };
+        let dst = self.slot(d, unsafe { read_key(k) }, cpu);
+        let dst = status!(dst.map_err(|e| if e == -ENOENT { -E2BIG } else { e }));
         return_if!(flags == 1, -EEXIST);
         let store = |off, n| unsafe { atomic_store_bytes(dst.add(off), v.add(off), n) };
         self.copy_parts(all, store);

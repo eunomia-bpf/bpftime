@@ -38,14 +38,14 @@ impl super::segment::Mapped {
     }
 }
 
+fn status(table: Slots<'_>, fd: i32) -> Option<u64> {
+    Some(table.get(fd as usize)?.load(Acquire))
+}
 pub fn is_free(table: Slots<'_>, fd: i32) -> bool {
-    let slot = some_or_return!(table.get(fd as usize), false);
-    slot.load(Acquire) & STATE == FREE
+    status(table, fd).is_some_and(|w| w & STATE == FREE)
 }
 pub fn live(table: Slots<'_>, fd: i32) -> u64 {
-    let word = table.get(fd as usize).map_or(0, |s| s.load(Acquire));
-    return_if!(word & STATE == LIVE, word);
-    0
+    status(table, fd).filter(|w| w & STATE == LIVE).unwrap_or(0)
 }
 
 /// Scan in fd order, skipping free slots and writers still initializing payloads.

@@ -25,14 +25,19 @@ impl Mapped {
         // Retain the allocation pointer. A pointer derived from &Slab cannot
         // address the aligned locks and payload that follow the header.
         let m = unsafe { View::<Slab>::from_region(base.cast(), h.len, 0)? };
-        let room = m.offset.checked_sub(size_of::<Slab>())?;
-        return_if!(m.offset & 7 != 0, None);
-        return_if!(m.locks > room / size_of::<ShmLock>(), None);
+        return_if!(m.offset & 7 != 0 || m.locks > super::hash::STRIPES, None);
+        return_if!(
+            m.offset < size_of::<Slab>() + m.locks * size_of::<ShmLock>(),
+            None
+        );
         (m.plan.bytes <= h.len.checked_sub(m.offset)?).then_some(m)
     }
 }
 
 impl<'a> View<'a, Slab> {
+    pub(crate) fn writer(&self) -> Result<super::lock::ShmLockGuard<'_>, i64> {
+        Ok(self.locks().first().ok_or(-EINVAL)?.acquire()?)
+    }
     pub(crate) fn retain(&self) {
         self.refs.fetch_add(1, AcqRel);
     }
@@ -108,8 +113,10 @@ impl Header {
         self.vcpu.get(..self.cpus as usize).unwrap_or_default()
     }
 }
+#[cfg(test)]
 pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
-    mapped()?.allocate(bytes, align)
+    let m = mapped()?;
+    Some(m.offset(m.allocate(bytes, align)?))
 }
 impl Mapped {
     // Each span includes its length word. Merge free neighbours before splitting.
@@ -169,25 +176,20 @@ pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
         hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));
     }
     let start = hint.replace(hint.get().wrapping_add(1));
-    for reclaim in [false, true] {
-        for i in 0..s.capacity {
-            let idx = start.wrapping_add(i) & s.mask;
-            let (lock, ready, executing) = s.flags(idx)?;
-            let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
-            let take = || lock.take().filter(|_| available());
-            let Some(guard) = available().then(take).flatten() else {
-                continue;
-            };
-            if ready.load(Acquire) != 0 {
-                executing.store(0, Relaxed);
-                ready.store(0, Release);
-                s.dead_skipped.fetch_add(1, Relaxed);
-            }
-            core::mem::forget(guard);
-            return Some((idx as i32, s.real_ncpu.wrapping_add(idx) as i32));
+    super::ring::scan(start as usize, s.capacity as usize).find_map(|(idx, reclaim)| {
+        let idx = idx as u32;
+        let (lock, ready, executing) = s.flags(idx)?;
+        let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
+        return_if!(!available(), None);
+        let guard = lock.take().filter(|_| available())?;
+        if ready.load(Acquire) != 0 {
+            executing.store(0, Relaxed);
+            ready.store(0, Release);
+            s.dead_skipped.fetch_add(1, Relaxed);
         }
-    }
-    None
+        core::mem::forget(guard);
+        Some((idx as i32, s.real_ncpu.wrapping_add(idx) as i32))
+    })
 }
 
 // Fixed nodes and a FIFO of retired indices share the trie allocation.
@@ -251,12 +253,7 @@ fn bit(data: &[u8], index: usize) -> usize {
     data.get(index / 8)
         .map_or(0, |b| ((b >> (7 - index % 8)) & 1) as usize)
 }
-#[inline(always)]
-#[allow(unsafe_code)]
-fn prefix_match(data: &[AtomicU8], key: &[u8], bits: u32) -> usize {
-    // SAFETY: node publication uses the same atomic widths as the comparison.
-    unsafe { atomic_prefix(data, key, bits) }
-}
+// Node publication uses the same atomic widths as the comparison.
 impl View<'_, Trie> {
     #[allow(unsafe_code)]
     #[inline(always)]
@@ -336,11 +333,11 @@ impl View<'_, Trie> {
             let plen = n.prefixlen.load(Acquire);
             return_if!(plen > prefix, NIL);
             let child = if let Ok(word) = ipv4 {
-                let node = u32::from_be_bytes(ShmSlice(data).word().as_chunks::<4>().0[0]);
+                let node = u32::from_be_bytes(ShmSlice(data).input().word().as_chunks::<4>().0[0]);
                 return_if!((node ^ word).leading_zeros() < plen, NIL);
                 (word.wrapping_shl(plen) >> 31) as usize
             } else {
-                return_if!(prefix_match(data, key, plen) < plen as usize, NIL);
+                return_if!(atomic_prefix(data, key, plen) < plen as usize, NIL);
                 bit(key, plen as usize)
             };
             if !n.intermediate() {
@@ -368,7 +365,7 @@ impl View<'_, Trie> {
             *found = idx;
             let prefix = n.prefixlen.load(Acquire);
             unsafe { atomic_store_bytes(out, (&raw const prefix).cast(), 4) };
-            unsafe { ShmSlice::new(out.add(4), data.len()) }.copy(ShmSlice(data));
+            unsafe { ShmSlice::new(out.add(4), data.len()) }.copy(ShmSlice(data).input());
             NIL
         })
         .map_or_else(|err| err as i32, |_| 0)
@@ -380,7 +377,7 @@ impl View<'_, Trie> {
         &self,
         key: &[u8],
         key_prefix: u32,
-        value: Option<ShmSlice>,
+        value: Option<crate::sys::Input>,
         insert: bool,
         replace: bool,
     ) -> i64 {
@@ -391,7 +388,7 @@ impl View<'_, Trie> {
                 break (None, 0, false);
             };
             let plen = n.prefixlen.load(Relaxed);
-            let at = prefix_match(data, key, plen.min(key_prefix));
+            let at = atomic_prefix(data, key, plen.min(key_prefix));
             if at != plen as usize || plen == key_prefix {
                 break (Some(node), at, at == plen as usize);
             }

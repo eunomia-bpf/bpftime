@@ -69,16 +69,21 @@ pub(crate) unsafe fn publish_record(header: *mut u32, discard: i32) {
 /// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
 /// or negative callback and return the count or that negative error.
 pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
-    let r = ring_view(fd);
-    let ((ring, tail, head, claims), callback) = some_or_return!(r.parts().zip(cb), INVALID);
+    return_if!(cb.is_none(), INVALID);
+    consume(ring_view(fd), ctx, cb)
+}
+// Readiness observes the same BUSY and recovery decisions without advancing either cursor.
+#[inline(always)]
+fn consume(r: RingView, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
+    let (ring, tail, head, claims) = some_or_return!(r.parts(), INVALID);
     let mut cons = tail.load(Acquire);
     let mut count = 0i32;
     while cons.is_multiple_of(8) {
         let (off, remaining) = ring.span(cons);
         if cons >= head.load(Acquire) {
-            if let Some((next, claim)) =
-                some_or_return!(claims.recover(cons, head, r.tag(off)), count)
-            {
+            let gap = some_or_return!(claims.recover(cons, head, r.tag(off)), count);
+            return_if!(cb.is_none(), 1);
+            if let Some((next, claim)) = gap {
                 cons = next;
                 head.store(cons, Release);
                 claim.release();
@@ -89,6 +94,7 @@ pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>)
         }
         let len = r.record(off);
         return_if!(len & BUSY != 0, count);
+        let callback = some_or_return!(cb, 1);
         let size = (len & !DISCARD) as usize;
         let n = ringbuf::record_size(size).ok().filter(|&n| n <= remaining);
         cons = some_or_return!(n.and_then(|n| cons.checked_add(n as u64)), count);
@@ -109,11 +115,5 @@ pub fn bpftime_ready(fd: i32) -> bool {
             .ring()
             .is_some_and(|r| r.head.load(Acquire) != r.tail.load(Acquire));
     }
-    let r = ring_view(fd);
-    let (ring, tail, head, claims) = some_or_return!(r.parts(), false);
-    let pos = tail.load(Acquire);
-    return_if!(pos & 7 != 0, false);
-    let off = ring.offset(pos);
-    return_if!(pos < head.load(Acquire), r.record(off) & BUSY == 0);
-    claims.recover(pos, head, r.tag(off)).is_some()
+    consume(ring_view(fd), core::ptr::null_mut(), None) > 0
 }

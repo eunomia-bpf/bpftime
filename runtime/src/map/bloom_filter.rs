@@ -1,6 +1,6 @@
 //! Bloom filter operations over caller-owned atomic bits.
 use crate::{
-    sys::{ShmSlice, EINVAL, ENOENT},
+    sys::{Input, EINVAL, ENOENT},
     BloomFilter,
 };
 // Two hash blocks keep successive reads on the same eight-byte alignment.
@@ -48,9 +48,9 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
         .next_power_of_two()
 }
 impl BloomFilter<'_> {
-    pub(crate) fn apply(&self, value: ShmSlice, flags: Option<u64>) -> i64 {
+    pub(crate) fn apply(&self, value: Input, flags: Option<u64>) -> i64 {
         return_if!(flags.unwrap_or(0) != 0 || self.bits.0.is_empty(), -EINVAL);
-        let len = value.0.len() as u32;
+        let len = value.len() as u32;
         let input = value.snapshot::<CHUNK>();
         for i in 0..self.nr_hashes {
             let chunks = input.clone();

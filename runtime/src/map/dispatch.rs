@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Resolve map families, access policy, and userspace sizing before touching SHM.
-use super::array::stride;
 use super::{MapAttr, MapPlan};
 use crate::sys::{platform, E2BIG, EINVAL, ENOTSUP, EOPNOTSUPP, EPERM};
 pub(crate) const HASH: i32 = 1;
@@ -44,11 +43,11 @@ const FD_ACCESS: u64 = RDONLY | WRONLY;
 const ZERO_SEED: u64 = 64;
 const PROG_ACCESS: u64 = 128 | 256;
 pub fn is_gpu(t: i32) -> bool {
-    matches!(t, DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP)
-        || matches!(
-            t,
-            PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP
-        )
+    matches!(t, DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
+}
+/// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
+pub(crate) fn stride(size: u32) -> usize {
+    (size as usize).next_multiple_of(8)
 }
 pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
     let (t, key, size, n) = (a.ty, a.key_size, a.value_size, a.max_ents);
@@ -110,35 +109,40 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
+    let entries = n as usize;
+    plan.bytes = match plan.backend {
+        ARRAY | QUEUE => entries
+            .checked_mul(plan.width(plan.slots))
+            .ok_or(-E2BIG as i32)?,
+        STACK_TRACE => entries.checked_mul(size as usize + 8).ok_or(invalid)?,
+        RINGBUF => 2 * (page + entries),
+        BLOOM_FILTER => (super::bloom_filter::bits_needed(n, plan.hashes.into()) / 8) as usize,
+        _ => 0,
+    };
     Ok(plan)
 }
 impl MapPlan {
     // -1 requests the whole syscall value. Only helpers can select a private vCPU.
     #[inline(always)]
-    pub(crate) fn cpu_offset(&self, cpu: i32) -> Result<usize, i64> {
+    pub(crate) fn slot_offset(&self, row: u32, cpu: i32) -> Result<usize, i64> {
+        if self.slots == 0 && self.ty != PERCPU_ARRAY {
+            return Ok(row as usize * self.size as usize);
+        }
         let cpu = match cpu {
             -1 => 0,
             i32::MIN => platform::my_sched_getcpu(),
             i => i,
         } as u32;
         return_if!(cpu >= self.slots, Err(-EINVAL));
-        Ok(cpu as usize * stride(self.size))
+        // The reservation covers entries * slots * stride.
+        Ok((row as usize * self.slots as usize + cpu as usize) * stride(self.size))
     }
 
     #[inline(always)]
-    pub(crate) fn width(&self) -> usize {
+    pub(crate) fn width(&self, slots: u32) -> usize {
         // LP64, at most 1024 physical and 512 async slots per value.
-        return_if!(self.slots == 0, self.size as usize);
-        stride(self.size) * self.slots as usize
-    }
-
-    // Private vCPU slots never cross the syscall boundary.
-    pub(crate) fn hash_range(&self, all: bool) -> Result<(usize, usize), i64> {
-        Ok(match (self.slots, all) {
-            (0, _) => (0, self.size as usize),
-            (_, true) => (0, self.ncpu as usize * stride(self.size)),
-            _ => (self.cpu_offset(i32::MIN)?, self.size as usize),
-        })
+        return_if!(slots == 0, self.size as usize);
+        stride(self.size) * slots as usize
     }
 
     /// Validate fd access and select the map family for this operation.
@@ -157,9 +161,9 @@ impl MapPlan {
             (_, 1 | 2) if !sys && matches!(t, ARRAY_OF_MAPS | HASH_OF_MAPS) => Err(-EINVAL),
             // Only lookups distinguish hash variants. Mutations share one striped table.
             (HASH, 0) if t == HASH_OF_MAPS => Ok(t),
-            (HASH, 0) if !sys && self.slots != 0 => Ok(PERCPU_HASH),
-            (HASH, 3) if t != HASH_OF_MAPS => out.then_some(HASH).ok_or(-EINVAL),
-            (QUEUE, 3 | 6 | 7) => out.then_some(QUEUE).ok_or(-EINVAL),
+            (HASH, 3) | (QUEUE, 3 | 6 | 7) if t != HASH_OF_MAPS => {
+                out.then_some(self.backend).ok_or(-EINVAL)
+            }
             (QUEUE, 2 | 4) => Err(-EINVAL),
             (STACK_TRACE, 1) => Err(-ENOTSUP),
             (STACK_TRACE, 3) | (QUEUE, 5) | (BLOOM_FILTER, 5 | 6) => Ok(self.backend),
