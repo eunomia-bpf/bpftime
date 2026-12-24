@@ -2,7 +2,7 @@
 #![allow(unsafe_code)]
 use super::probes::common;
 use super::*;
-use bpftime_attach_common::{elf, uprobe};
+use bpftime_attach_common::{elf, linux::symbol, uprobe};
 use bpftime_runtime::bpftime_callback_state;
 use std::{
     cell::{Cell, RefCell},
@@ -444,6 +444,7 @@ fn targets_and_symbols() {
         (c"/bin/ls:", -22),
         (c"not-a-number", -22),
         (c"/proc/1/map_files/0-0:1", -2),
+        (c"/proc/1/map_files/1000-2000:1", -2),
     ] {
         assert_eq!(parse(spec).unwrap_err(), err);
     }
@@ -454,25 +455,16 @@ fn targets_and_symbols() {
     let spec = CString::new(format!("{path}:{}", addr - base)).unwrap();
     let (pc, module) = parse(&spec).unwrap();
     assert_eq!((pc, module.as_str()), (addr, path));
-    let mut buf = [0; 4096];
-    let libc = c"/usr/lib/libc.so.6";
-    assert_eq!(uprobe::path(libc, &mut buf), Some(libc));
-    assert_eq!(uprobe::path(c"/proc/1/map_files/1000-2000", &mut buf), None);
-    assert_eq!(uprobe::module_export(c"", c"trap_add"), None);
-    assert_eq!(uprobe::local_symbol(c"trap_add"), Some(addr));
-    assert_eq!(uprobe::local_symbol(c"__trap_does_not_exist"), None);
+    assert_eq!(symbol(&name, base, c"trap_add"), Some(addr));
+    assert_eq!(symbol(&name, base, c"__trap_does_not_exist"), None);
     let alloc = c"malloc";
-    let p = uprobe::module_export(c"", alloc).unwrap();
+    let p = unsafe { dlsym(null_mut(), alloc.as_ptr()) } as usize;
     let mut info = elf::DlInfo::default();
     let file = unsafe {
-        assert_eq!(p, dlsym(null_mut(), alloc.as_ptr()) as usize);
         assert_ne!(elf::dladdr(p as Ptr, &mut info), 0);
         assert!(!info.file.is_null());
         CStr::from_ptr(info.file)
     };
-    assert_eq!(uprobe::module_export(file, alloc), Some(p));
-    assert_eq!(uprobe::module_export(file, c"__no_such__"), None);
-    assert_eq!(uprobe::module_export(c"/no/such/lib.so", alloc), None);
     assert!(!info.base.is_null());
     assert_eq!(uprobe::module_base(file), info.base as usize);
     assert!(p > info.base as usize);

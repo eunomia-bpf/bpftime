@@ -32,7 +32,7 @@ on:
       - ".github/script/run_gpu_example.sh"
       - ".github/script/run_gpu_examples.py"
       - "attach/nv_attach_impl/**"
-      - "attach/base_attach_impl/**"
+      - "attach/common/**"
       - "runtime/**"
       - "tools/cli/**"
       - "tools/bpftimetool/**"

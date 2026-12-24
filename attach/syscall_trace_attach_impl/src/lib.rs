@@ -2,7 +2,7 @@
 #![no_std]
 #![cfg(target_os = "linux")]
 extern crate bpftime_runtime;
-pub use bpftime_attach_base::process_attach_callbacks_suppressed;
+pub use bpftime_attach_common::process_attach_callbacks_suppressed;
 use bpftime_attach_common::{Addr, Str};
 pub mod syscall_ffi;
 pub use syscall_ffi::{

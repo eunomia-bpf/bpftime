@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_base::{enter, tls};
-use bpftime_runtime::{bpftime_callback_state, return_if, Override};
+use bpftime_attach_common::tls;
+use bpftime_runtime::{bpftime_callback_state, enter_callback, return_if, Override};
 use core::cell::Cell;
 use os::*;
 use state::Slot;
@@ -136,7 +136,7 @@ extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
 unsafe fn run(code: &Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
     // Successful trap targets are never reclaimed while a signal can arrive.
     let calls = some_or_return!(unsafe { code.calls.load(Acquire).as_ref() }, false);
-    let state = some_or_return!(unsafe { enter() }, false);
+    let state = some_or_return!(enter_callback(), false);
     let snapshot = (arch::snapshot(*r), kind == RETURN);
     s.regs.set(Some((&snapshot).into()));
     let mut value = None;

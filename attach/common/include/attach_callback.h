@@ -27,14 +27,6 @@ struct bpftime_callbacks {
 };
 struct bpftime_callbacks *bpftime_callback_state(void);
 
-#define curr_thread_override_return_callback bpftime_callback_state()->override_cb
-#define current_thread_attach_func_ip bpftime_callback_state()->ip
-#define current_thread_attach_event_generation bpftime_callback_state()->generation
-#define current_thread_attach_callback_depth bpftime_callback_state()->depth
-#define current_thread_attach_callbacks_suppressed bpftime_callback_state()->suppressed
-#define current_signal_callback bpftime_callback_state()->signal
-#define signal_handler_depth bpftime_callback_state()->signal_depth
-
 #ifdef __cplusplus
 }
 #else

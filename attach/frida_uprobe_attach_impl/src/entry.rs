@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_attach_base::{enter, register_helpers};
-use bpftime_runtime::{bpftime_callback_state, some_or_return, Override, Register};
+use bpftime_attach_common::register_helpers;
+use bpftime_runtime::{bpftime_callback_state, enter_callback, some_or_return, Override, Register};
 use core::{mem, ptr};
 
 const LEAVE: i32 = 7;
@@ -123,7 +123,9 @@ unsafe extern "C" fn dispatch<const KIND: i32>(ctx: &Invocation, entry: Handle) 
 }
 unsafe fn invoke(ctx: &Invocation, entry: Handle, phase: i32, cb: Override) {
     unsafe {
-        let Some(state) = enter() else { return };
+        let Some(state) = enter_callback() else {
+            return;
+        };
         let cpu = ctx.cpu.as_ref();
         if phase != LEAVE {
             (*state).cpu_context = cpu.as_ptr();

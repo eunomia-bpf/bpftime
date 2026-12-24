@@ -84,7 +84,7 @@ The codebase is organized into distinct components that interact through well-de
    - Injected via `LD_PRELOAD`; links the `attach/` implementations and the `runtime` target but stays outside `runtime/`
 
 5. **`attach/`** - Event attachment mechanisms
-   - `base_attach_impl/`: Abstract interface for all attach types
+   - `common/` provides shared attach helpers and native headers
    - `frida_uprobe_attach_impl/`: Dynamic instrumentation via Frida
    - `syscall_trace_attach_impl/`: Syscall interception
    - `nv_attach_impl/`: CUDA/GPU event attachment
@@ -106,9 +106,9 @@ The codebase is organized into distinct components that interact through well-de
    - Consistent interface for create/destroy/access
    - Enables cross-process object sharing
 
-3. **Modular Attach System**: New event sources added by implementing `base_attach_impl`
-   - Each attach type provides its own helpers
-   - Supports custom context preparation
+3. **Modular Attach System**
+   - Backends register `Ops` with the runtime and prepare their own event contexts.
+   - `attach/common` provides shared helper registration and target resolution.
 
 4. **VM Abstraction**: Multiple VM backends through common interface
    - Switch between interpreter/JIT/AOT transparently
@@ -119,7 +119,7 @@ The codebase is organized into distinct components that interact through well-de
 - `bpftime_runtime_rs.h (generated)`: Main runtime API
 - `runtime/include/bpftime_shm.h`: Shared memory management
 - `vm/vm-core/include/ebpf-vm.h`: VM interface
-- `attach/base_attach_impl/base_attach_impl.hpp`: Attach interface
+- `attach/common/include/attach_callback.h` defines the native callback interface.
 - `syscall-server/syscall_server_main.cpp`: Top-level syscall emulation entry
 
 ### Development Workflow

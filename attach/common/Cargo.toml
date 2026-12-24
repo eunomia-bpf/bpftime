@@ -1,5 +1,6 @@
 [package]
 name = "bpftime_attach_common"
+build = "../../tools/build/native_tests.rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -7,6 +8,16 @@ publish.workspace = true
 [features]
 uprobe = []
 inline-hook = ["uprobe"]
+native-tests = ["bpftime_perf_event/native-tests"]
+
+[[test]]
+name = "tailcall"
+path = "tests/tailcall_test.rs"
+required-features = ["native-tests"]
+
+[dev-dependencies]
+bpftime_perf_event = { path = "../perf_event_attach_impl" }
+bpftime_runtime = { path = "../../runtime" }
 
 [lints]
 workspace = true

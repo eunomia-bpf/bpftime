@@ -77,8 +77,8 @@ pub fn read(fd: i32, buf: &mut [u8]) -> usize {
     unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
 }
 
-// Retry an unusually long module name outside the loader lock. Most
-// batches fit on the stack and need no mapping.
+// Most maps records fit in the stack window. Only long paths and map_files
+// resolution need a separate mapping.
 #[derive(Default)]
 pub struct LongPath(Option<MappedRegion>);
 impl LongPath {
@@ -98,8 +98,20 @@ pub fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
     let rc = unsafe { linux!(262, 79, fd, path.as_ptr(), st.as_mut_ptr(), flags, 0, 0) };
     (rc == 0).then_some(st)
 }
+
+pub(crate) const EXE: &CStr = c"/proc/self/exe";
+
 pub fn id(path: &CStr) -> Option<Id> {
-    stat(-100, path).map(|st| stat_id(&st))
+    // QEMU user mode redirects open of /proc/self/exe to the guest, but a
+    // pathname stat can identify the emulator. O_PATH needs no read access.
+    let st = if path == EXE {
+        const O_PATH: i32 = 0x200000;
+        let fd = OwnedFd::open(path, O_PATH)?;
+        stat(fd.as_raw(), c"")?
+    } else {
+        stat(-100, path)?
+    };
+    Some(stat_id(&st))
 }
 pub fn stat_id(&[d, ino, ..]: &[u64; 18]) -> Id {
     let major = (d >> 8 & 0xfff) | (d >> 32 & 0xfffff000);

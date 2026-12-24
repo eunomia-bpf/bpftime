@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026, eunomia-bpf org
 use super::*;
-// Supply the callback suppression flag normally provided by the preload library.
-use bpftime_attach_base as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;

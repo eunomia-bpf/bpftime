@@ -22,7 +22,6 @@ members = [
     "tools/cli",
     "tools/bpftimetool",
     "attach/common",
-    "attach/base_attach_impl",
     "attach/frida_uprobe_attach_impl",
     "attach/trap_uprobe_attach_impl",
     "attach/syscall_trace_attach_impl",

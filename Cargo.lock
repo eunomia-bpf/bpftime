@@ -37,7 +37,6 @@ name = "bpftime_agent"
 version = "0.1.0"
 dependencies = [
  "bpftime-nv-attach-impl",
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_build",
  "bpftime_frida",
@@ -48,17 +47,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "bpftime_attach_base"
+name = "bpftime_attach_common"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_perf_event",
  "bpftime_runtime",
 ]
-
-[[package]]
-name = "bpftime_attach_common"
-version = "0.1.0"
 
 [[package]]
 name = "bpftime_bpf_iter"
@@ -77,7 +71,6 @@ version = "0.1.0"
 name = "bpftime_frida"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_build",
  "bpftime_runtime",
@@ -141,7 +134,6 @@ dependencies = [
 name = "bpftime_syscall_trace"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
 ]
@@ -159,7 +151,6 @@ dependencies = [
 name = "bpftime_trap"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_base",
  "bpftime_attach_common",
  "bpftime_runtime",
 ]

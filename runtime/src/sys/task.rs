@@ -279,6 +279,25 @@ pub(crate) fn active() -> bool {
 pub fn bpftime_callback_state() -> *mut Callbacks {
     local().map_or(null_mut(), |t| t.callbacks.get())
 }
+/// The outermost callback resets depth when it returns.
+#[inline]
+pub fn enter_callback() -> Option<*mut Callbacks> {
+    unsafe {
+        return_if!(
+            bpftime_attach_common::process_attach_callbacks_suppressed.load(Acquire),
+            None
+        );
+        let state = local()?.callbacks.get();
+        return_if!((*state).suppressed || (*state).depth != 0, None);
+        (*state).depth = 1;
+        (*state).generation = (*state).generation.wrapping_add(1);
+        Some(state)
+    }
+}
+/// Return the previous suppression flag for restoration after loading.
+pub fn suppress_callbacks(value: bool) -> bool {
+    local().is_none_or(|t| unsafe { (&raw mut (*t.callbacks.get()).suppressed).replace(value) })
+}
 // Only the native fixture calls bpftime_enter_callback().
 #[cfg(all(test, map_fixtures))]
 #[export_name = "bpftime_callback_state"]
