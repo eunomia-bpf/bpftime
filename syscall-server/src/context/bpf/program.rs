@@ -56,7 +56,7 @@ pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) ->
     let mut label = [0; 17];
     label[..16].copy_from_slice(&a.name);
     let name = cstr(&label).unwrap_or(c"");
-    let insns = (0..count).map(|i| unsafe { code.add(i).read_unaligned() });
+    let mut insns = (0..count).map(|i| unsafe { code.add(i).read_unaligned() });
     if kernel() {
         let fd = if matches_name(name) {
             // Only the userspace copy executes the original program in this mode.
@@ -79,46 +79,38 @@ pub(super) unsafe fn load(a: &mut Load, original: Ptr, n: usize, size: usize) ->
             unsafe { publish(fd, dst.cast(), count, name, a.ty) }
         });
     }
-    #[cfg(all(
-        feature = "bpftime_kernel_user_map",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
     if a.ty == 26 && a.attach == 28 && a.attach_btf_id != 0 && a.attach_btf_obj_fd == 0 {
         let rc = fd::with_fd(|fd| unsafe {
             bpftime_bpf_iter::load(fd, a.attach_btf_id, a.code as u64, a.count, name)
         });
         return_if!(rc != -ENOSYS, rc);
     }
-    for insn in insns {
-        if insn.code == 0x85 && insn.src() == 0 && insn.imm == 180 {
-            if !a.log.is_null() && a.log_size != 0 {
-                let msg = b"invalid func bpf_find_vma#180\n";
-                let len = msg.len().min(a.log_size as usize - 1);
-                unsafe {
-                    copy_nonoverlapping(msg.as_ptr(), a.log, len);
-                    a.log.add(len).write(0)
-                }
-            }
-            return -EINVAL;
+    if insns.any(|insn| insn.code == 0x85 && insn.src() == 0 && insn.imm == 180) {
+        return_if!(a.log.is_null() || a.log_size == 0, -EINVAL);
+        let msg = b"invalid func bpf_find_vma#180\n";
+        let len = msg.len().min(a.log_size as usize - 1);
+        unsafe {
+            copy_nonoverlapping(msg.as_ptr(), a.log, len);
+            a.log.add(len).write(0);
         }
+        return -EINVAL;
     }
     #[cfg(feature = "verifier")]
     or_return!(unsafe { backend::verify(a.ty, code, count) });
     fd::with_fd(|fd| unsafe { publish(fd, code, count, name, a.ty) })
 }
 
-pub(super) unsafe fn execute(
-    fd: i32,
-    mem: Ptr,
-    len: usize,
-    repeat: u32,
-) -> Result<(u32, u32), i32> {
-    let h = handler_fields(fd, 3, |h| h.snapshot()).ok_or(-EINVAL)?;
+// Return the program result and the average execution time in nanoseconds.
+type RunResult = Result<(u32, u32), i32>;
+pub(super) unsafe fn execute(fd: i32, mem: Ptr, len: usize, repeat: u32) -> RunResult {
+    let h = handler_fields(fd, 3, Handler::snapshot).ok_or(-EINVAL)?;
     let insns = h.data();
-    return_if!(
-        insns.is_null() || h.aux == 0 || h.len / 8 != h.aux,
-        Err(-EINVAL)
-    );
+    let valid = !insns.is_null() && h.aux != 0 && h.len / 8 == h.aux;
+    return_if!(!valid, Err(-EINVAL));
+    let cpu = execution_tls().ok_or(-ENOSPC)?;
+    let tls = helper_tls();
+    return_if!(tls.is_null(), Err(-ENOSPC));
     // The VM may relocate instructions. Never modify the shared handler.
     let code = MappedRegion::writable(h.len)?;
     unsafe { copy_nonoverlapping(insns, code.as_ptr().cast(), h.len) };
@@ -131,10 +123,8 @@ pub(super) unsafe fn execute(
     prog.fd = fd;
     let result = if unsafe { load_program(&mut prog) } < 0 {
         Err(-EINVAL)
-    } else if let (Some(cpu), Some(tls)) = (execution_tls(), core::ptr::NonNull::new(helper_tls()))
-    {
+    } else {
         let outer = cpu.enter(false);
-        let tls = tls.as_ptr();
         let mut head = null();
         let prev = unsafe { core::ptr::replace(&raw mut (*tls).cache, &raw mut head) };
         let mut retval = 0;
@@ -151,8 +141,6 @@ pub(super) unsafe fn execute(
         }
         let time = elapsed.min(u32::MAX.into()) as u32;
         ok.then_some((retval as u32, time)).ok_or(-EINVAL)
-    } else {
-        Err(-ENOSPC)
     };
     unsafe { rs_prog_unload(&mut prog, true) };
     result

@@ -5,18 +5,10 @@ use super::*;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 const DUP_CLOEXEC: i32 = 1030;
+
 // Reservations must close through the original libc entry, just like release.
-struct Reserved(i32);
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        host_close(self.0);
-    }
-}
 pub(super) fn release(fd: i32) {
-    drop(Reserved(fd));
-}
-fn host_close(fd: i32) -> i32 {
-    unsafe { close::call(fd) }
+    unsafe { close::call(fd) };
 }
 // Only scalar commands are valid here. Other fcntl requests may use pointers.
 pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
@@ -25,8 +17,9 @@ pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
 }
 pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     return_if!(fd < 0 || fd >= min, fd);
-    let fd = Reserved(fd);
-    fcntl(fd.0, if cloexec { DUP_CLOEXEC } else { 0 }, min.into())
+    let to = fcntl(fd, if cloexec { DUP_CLOEXEC } else { 0 }, min.into());
+    release(fd);
+    to
 }
 pub(super) fn reserve(min: i32) -> i32 {
     let fd = native(unsafe { openat::call(AT_FDCWD as i32, c"/dev/null".as_ptr(), CLOEXEC, 0) });
@@ -37,10 +30,10 @@ pub(super) fn reserve(min: i32) -> i32 {
 }
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
-    let fd = Reserved(fd);
-    let rc = make(fd.0);
-    return_if!(rc < 0, rc);
-    core::mem::forget(fd);
+    let rc = make(fd);
+    if rc < 0 {
+        release(fd);
+    }
     rc
 }
 pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
@@ -62,11 +55,6 @@ pub(super) fn create_available(
     }
 }
 
-// Both callers hold a new reservation for the destination.
-fn duplicate_map(src: i32, to: i32) -> i32 {
-    unsafe { maps_dup(src, to) }
-}
-
 fn dispose(fd: i32) {
     local_epoll::on_close(fd);
     unsafe { bpftime_close(fd) }
@@ -79,13 +67,9 @@ fn outer(fd: i32) -> Option<MapAttr> {
     matches!(a.ty, 12 | 13).then_some(a)
 }
 pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, flags: u64) -> i32 {
-    let apply = |value: Option<*mut u8>| unsafe {
-        match value {
-            Some(v) => bpftime_map_update_elem(fd, key, v, flags) as i32,
-            None => bpftime_map_delete_elem_with_origin(fd, key, true) as i32,
-        }
-    };
-    let attr = some_or_return!(outer(fd), apply(value));
+    let op = if value.is_some() { 1 } else { 2 };
+    let apply = |v: *mut u8| unsafe { bpftime_map_apply(fd, op, key, v, flags, true) as i32 };
+    let attr = some_or_return!(outer(fd), apply(value.unwrap_or_default()));
     let mut new = 0;
     if let Some(value) = value {
         return_if!(attr.flags & 8 != 0, -1);
@@ -93,21 +77,21 @@ pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, fla
         return_if!(value.is_null(), -EFAULT);
         let src = unsafe { value.cast::<i32>().read_unaligned() };
         return_if!(!is_map(src), -EBADF);
-        new = with_fd(|to| duplicate_map(src, to));
+        // Both duplication paths reserve the destination before installing a map.
+        new = with_fd(|to| unsafe { maps_dup(src, to) });
         return_if!(new < 0, new);
     }
     let (old, rc) = with_lock(&INNER_LOCK, || {
         let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
-        let replacement = value.map(|_| (&raw mut new).cast());
+        let replacement = value.map_or(null_mut(), |_| (&raw mut new).cast());
         (old, apply(replacement))
     });
     dispose_inner(if rc < 0 { new } else { old });
     rc
 }
 fn dispose_inner(fd: i32) {
-    if fd > 0 {
-        dispose(fd);
-    }
+    return_if!(fd <= 0);
+    dispose(fd)
 }
 fn release_inner(fd: i32) {
     let Some(attr) = outer(fd) else { return };
@@ -118,12 +102,10 @@ fn release_inner(fd: i32) {
     let Ok(buf) = buffer(len) else { return };
     let key = buf.as_ref().map_or(stack.as_mut_ptr(), |m| m.as_ptr());
     let mut prev = null_mut();
-    while let Some(old) = with_lock(&INNER_LOCK, || {
-        // Both cursors use the key-sized storage above.
-        unsafe {
-            (bpftime_map_apply(fd, 4, prev, key, 0, false) == 0)
-                .then(|| bpftime_map_lookup_elem_with_origin(fd, key, false) as i32)
-        }
+    // Both cursors use the key-sized storage above.
+    while let Some(old) = with_lock(&INNER_LOCK, || unsafe {
+        (bpftime_map_apply(fd, 4, prev, key, 0, false) == 0)
+            .then(|| bpftime_map_lookup_elem_with_origin(fd, key, false) as i32)
     }) {
         prev = key;
         dispose_inner(old);
@@ -135,37 +117,36 @@ pub(super) fn pass_through() -> bool {
     // A plain close or dup must never wait for startup or drain the log.
     return_if!(STATE.load(Acquire) != 2, true);
     return_if!(!bpftime_global_shm_is_initialized(), true);
-    if LISTENER.load(Acquire) >= 0 {
-        // Threads predating installation still see the real pid. The filter
-        // answers this tagged getpid locally, including on inheriting threads.
-        let pid = unsafe { raw(GETPID, FILTER_PROBE, 0, 0, 0, 0, 0) };
-        return pid != i64::from(utils::OWNER.load(Acquire));
-    }
-    false
+    return_if!(LISTENER.load(Acquire) < 0, false);
+    // Threads predating installation still see the real pid. The filter
+    // answers this tagged getpid locally, including on inheriting threads.
+    let pid = unsafe { raw(GETPID, FILTER_PROBE, 0, 0, 0, 0, 0) };
+    pid != i64::from(OWNER.load(Acquire))
+}
+#[cfg(any(native_tests, feature = "context"))]
+pub(crate) fn deferred(fd: i32) -> bool {
+    let word = some_or_return!(DEFERRED.get(fd as usize >> 6), false);
+    word.load(Acquire) & (1 << (fd & 63)) != 0
 }
 fn referenced(fd: i32) -> bool {
     (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
 pub(super) fn close_handle(fd: i32) -> i32 {
-    return_if!(pass_through(), native(host_close(fd)));
+    return_if!(fd < 0 || pass_through(), native(unsafe { close::call(fd) }));
     close_local(fd)
 }
 pub(crate) fn close_local(fd: i32) -> i32 {
-    #[cfg(all(
-        feature = "bpftime_kernel_user_map",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
+    #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
     bpftime_bpf_iter::close(fd);
-    if local_epoll::close(fd) || !has_handler(fd, 0) {
-        return native(host_close(fd));
-    }
+    let host = local_epoll::close(fd) || !has_handler(fd, 0);
+    return_if!(host, native(unsafe { close::call(fd) }));
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);
         return_if!(word.load(Acquire) & bit != 0, -EBADF);
         if referenced(fd) {
-            local_epoll::on_close(fd);
             return_if!(word.fetch_or(bit, SeqCst) & bit != 0, -EBADF);
+            local_epoll::on_close(fd);
             fence(SeqCst);
             return_if!(referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0, 0);
         }
@@ -206,8 +187,11 @@ pub(super) fn dup2(fd: i32, to: i32) -> i32 {
 }
 fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let rc = replace(fd, to, flags);
-    if rc >= 0 {
-        local_epoll::on_replace(to, ring);
+    return_if!(rc < 0, rc);
+    // A runtime dup already hid its destination. Only a host dup leaves a live map.
+    local_epoll::on_replace(to, ring);
+    if !kernel() && is_map(to) {
+        unsafe { bpftime_unpublish(to) };
     }
     rc
 }
@@ -219,17 +203,12 @@ pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     dup3_local(fd, to, flags)
 }
 pub(crate) fn dup3_local(fd: i32, to: i32, flags: i32) -> i32 {
-    let enabled = !kernel();
-    if enabled && is_map(fd) {
+    if !kernel() && is_map(fd) {
         return_if!(fd == to || flags & !CLOEXEC != 0, -EINVAL);
         return_if!(to < 0, -EBADF);
         return unsafe { bpftime_map_dup3(fd, to, flags, host_dup3) };
     }
-    let rc = host_dup3(fd, to, flags, null_mut());
-    if rc >= 0 && enabled && is_map(to) {
-        unsafe { bpftime_unpublish(to) };
-    }
-    rc
+    host_dup3(fd, to, flags, null_mut())
 }
 pub(super) fn dup(fd: i32, fcntl_args: Option<(i32, i64)>) -> Option<i64> {
     matches!(fcntl_args, None | Some((0 | DUP_CLOEXEC, _))).then_some(())?;
@@ -238,14 +217,11 @@ pub(super) fn dup(fd: i32, fcntl_args: Option<(i32, i64)>) -> Option<i64> {
 pub(crate) fn dup_local(fd: i32, fcntl_args: Option<(i32, i64)>) -> i32 {
     let (cmd, arg) = fcntl_args.unwrap_or((0, 0));
     // Only a map slot collision can require a higher floor for plain dup.
-    let acquire = |min| {
-        if fcntl_args.is_none() && min == 0 {
-            unsafe { original(DUP, [fd.into(), 0, 0, 0, 0, 0]) as i32 }
-        } else {
-            fcntl(fd, cmd, min)
-        }
+    let acquire = |min| match (fcntl_args, min) {
+        (None, 0) => unsafe { original(DUP, [fd.into(), 0, 0, 0, 0, 0]) as i32 },
+        _ => fcntl(fd, cmd, min),
     };
     return_if!(kernel() || !is_map(fd), acquire(arg));
-    create_available(arg, acquire, |to| duplicate_map(fd, to))
+    create_available(arg, acquire, |to| unsafe { maps_dup(fd, to) })
 }
 pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

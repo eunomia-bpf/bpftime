@@ -3,7 +3,6 @@ use super::*;
 use std::time::Duration;
 unsafe extern "C" {
     safe fn eventfd(init: u32, flags: i32) -> i32;
-    fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
     fn sigpending(mask: &mut Mask) -> i32;
 }
@@ -30,7 +29,7 @@ fn submit(fd: i32) {
     }
 }
 fn add(ep: i32, fd: i32, id: u64) {
-    assert_eq!(local_epoll::add(fd, ep, id, map_type(fd) == RINGBUF), 0);
+    assert_eq!(local_epoll::add(fd, ep, || id, map_type(fd) == RINGBUF), 0);
 }
 pub(crate) fn mask() -> Mask {
     let mut m = [0; 16];
@@ -110,6 +109,28 @@ fn wait(ep: i32, ev: &mut Event, t: i32) -> i32 {
 }
 
 #[test]
+fn invalid_timeout_and_reuse_during_wait() {
+    session(|| unsafe {
+        let ep = create();
+        let mut event = Event::default();
+        // A ready host event keeps this regression bounded if validation is lost.
+        let fd = check(eventfd(1, CLOEXEC));
+        event.events = 1;
+        assert_eq!(ctl(ep, fd, &mut event), 0);
+        fail(wait(ep, &mut event, -2), EINVAL);
+        let owner = local_epoll::owner(ep).unwrap();
+        let host = || {
+            release(ep);
+            assert_eq!(create(), ep);
+            1
+        };
+        assert_eq!(wait_local(owner, &mut event, 1, 0, host), -EBADF);
+        release(ep);
+        release(fd);
+    })
+}
+
+#[test]
 fn registration_lifetime() {
     session(|| unsafe {
         let ep = check(bpftime_epoll_create());
@@ -141,7 +162,23 @@ fn registration_lifetime() {
         assert_eq!(maps_dup(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
-        local_epoll::on_close(ep);
+        // Cancel the outer ADD while publishing and install a ready registration.
+        let cancel = || {
+            local_epoll::on_close(registered);
+            add(ep, other, 11);
+            assert_eq!(poll(&mut ev), 1);
+            10
+        };
+        assert_eq!(local_epoll::add(registered, ep, cancel, true), -EBADF);
+        assert_eq!(poll(&mut ev), 1);
+        assert_eq!({ ev[0].data }, 11);
+        let stale = local_epoll::owner(ep).unwrap();
+        let close_during_add = || {
+            local_epoll::on_close(ep);
+            42
+        };
+        assert_eq!(local_epoll::add(other, ep, close_during_add, true), -EBADF);
+        assert_eq!(local_epoll::poll(stale, 1, |_, _| panic!()), -EBADF);
         assert_eq!(maps_dup(other, ep), ep);
         assert_eq!(local_epoll::is_epoll(ep), 0);
         assert_eq!(map_type(ep), RINGBUF);

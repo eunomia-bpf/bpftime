@@ -9,37 +9,26 @@ generate_linux_table() {
     set -f
     set -- ${CC:-cc}
     printf '#include <sys/syscall.h>\n' | "$@" -E -dM - | \
-    awk '$1 == "#define" && $2 ~ /^__NR_[A-Za-z0-9_]+$/ && $2 != "__NR_syscalls" && $2 != "__NR_arch_specific_syscall" {
+    awk '$1 == "#define" && $2 ~ /^__NR_[A-Za-z0-9_]+$/ &&
+         $2 !~ /^__NR_(syscalls|arch_specific_syscall)$/ {
         printf "\"%s\" %s\n", substr($2, 6), $2
     }' | { printf '#include <sys/syscall.h>\n'; cat; } | "$@" -E -P - | \
     awk '
         /^"[^"]+"[ \t]+[0-9()+ \-]+$/ {
-            name = $1
-            gsub(/^"|"$/, "", name)
-            sub(/^"[^"]+"[ \t]+/, "")
-            expr = $0
-            gsub(/[() \t]/, "", expr)
-            if (expr ~ /^[0-9]+$/) {
-                print name, expr
-            } else if (expr ~ /^[0-9]+\+[0-9]+$/) {
-                split(expr, parts, "+")
-                print name, parts[1] + parts[2]
-            }
+            name = substr($1, 2, length($1) - 2)
+            $1 = ""
+            gsub(/[() \t]/, "")
+            if (!/^[0-9]+(\+[0-9]+)?$/) next
+            split($0, parts, "+")
+            print name, parts[1] + parts[2]
         }
     '
 }
 
-if [ "$(uname)" = "Linux" ]; then
-    {
-        printf 'static const char* table=R"(\n'
-        generate_linux_table
-        printf ')";\n'
-    } > "$1"
-elif [ "$(uname)" = "Darwin" ]; then
-    echo "static const char* table=R\"(`
-    echo '#include <sys/syscall.h>' | \
-    gcc -E -dM - | grep '#define SYS_.*[0-9]$' | \
-    sed 's/#define SYS_//' | \
-    awk '{print $1, $2}'
-    `)\";" > "$1"
-fi
+case "$(uname)" in
+    Linux) generate_linux_table > "$1" ;;
+    Darwin)
+        echo '#include <sys/syscall.h>' | gcc -E -dM - |
+        awk '/^#define SYS_.*[0-9]$/ {print substr($2, 5), $3}' > "$1"
+        ;;
+esac
