@@ -448,7 +448,8 @@ pub(crate) fn perf_set_enabled(enabled: Option<&AtomicBool>, value: bool) -> i32
     0
 }
 // The caller supplies capacity initialized, lock-free atomic int32 slots.
-pub fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
+#[cfg(test)]
+pub(crate) fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
     return_if!(pid <= 0, false);
     return_if!(insert, pid_set::add(slots, pid));
     pid_set::remove(slots, pid)

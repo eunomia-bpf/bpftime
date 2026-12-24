@@ -63,13 +63,17 @@ impl<T> Table<T> {
         self.len += 1;
         Some(next.write(value))
     }
-    pub fn find_or_push(&mut self, matches: impl Fn(&T) -> bool, value: T) -> Option<&mut T> {
+    pub(crate) fn find_or_push(
+        &mut self,
+        matches: impl Fn(&T) -> bool,
+        value: T,
+    ) -> Option<&mut T> {
         match self.iter().position(matches) {
             Some(i) => self.get_mut(i),
             None => self.push(value),
         }
     }
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut n = 0;
         for i in 0..self.len {
             if keep(&self[i]) {

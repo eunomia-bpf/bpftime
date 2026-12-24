@@ -3,7 +3,7 @@
 use crate::temp;
 use bpftime_runtime::{return_if, some_or_return};
 
-pub fn find(ptx: &[u8], directive: &[u8]) -> Option<usize> {
+pub(crate) fn find(ptx: &[u8], directive: &[u8]) -> Option<usize> {
     ptx.windows(directive.len()).position(|w| w == directive)
 }
 
@@ -18,7 +18,7 @@ fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) -> Option<()> {
     Some(())
 }
 
-pub fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
+pub(crate) fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     return_if!(sm.is_empty(), ptx);
     let suffix = sm.strip_prefix(b"sm_").unwrap_or_default();
     let digits = suffix.iter().take_while(|d| d.is_ascii_digit());
@@ -64,8 +64,8 @@ fn rewrites_ptx_with_non_utf8_line_info() {
 }
 
 use std::{collections::BTreeMap, env, fs, path::Path};
-pub type Sources = BTreeMap<String, Vec<u8>>;
-pub fn arch() -> String {
+pub(crate) type Sources = BTreeMap<String, Vec<u8>>;
+pub(crate) fn arch() -> String {
     if let Some(sm) = setting("BPFTIME_SM_ARCH") {
         return sm;
     }
@@ -76,7 +76,7 @@ pub fn arch() -> String {
     sm
 }
 
-pub fn setting(key: &str) -> Option<String> {
+pub(crate) fn setting(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
@@ -87,11 +87,11 @@ fn sources(dir: &Path) -> Sources {
         .collect()
 }
 
-pub fn debug() -> bool {
+pub(crate) fn debug() -> bool {
     bpftime_runtime::log_level(false) <= 1
 }
 
-pub fn extract(bytes: &[u8]) -> Sources {
+pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let dir = setting("BPFTIME_CUDA_LATE_PTX_DIR");
     if let Some(path) = dir.as_deref().map(Path::new).filter(|p| p.is_dir()) {
         return sources(path);
@@ -124,7 +124,7 @@ pub fn extract(bytes: &[u8]) -> Sources {
 
 // The pass protocol uses JSON strings. For non-UTF-8 PTX, map each byte to
 // the same code point while in JSON, then recover the bytes before compilation.
-pub fn transform<T>(
+pub(crate) fn transform<T>(
     source: Vec<u8>,
     patch: impl FnOnce(String) -> Option<(String, T)>,
 ) -> Option<(Vec<u8>, T)> {
@@ -142,7 +142,7 @@ pub fn transform<T>(
     }
 }
 
-pub fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
+pub(crate) fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
     let invalid = |c: &u8| !c.is_ascii_alphanumeric() && !b"_.$".contains(c);
     ptx.windows(6).enumerate().filter_map(move |(i, word)| {
         return_if!(word != b".entry", None);
@@ -170,7 +170,7 @@ fn extracted_ptx_preserves_latin1_line_info() {
     assert!(out.ends_with(input));
 }
 
-pub fn trampoline(body: &str) -> String {
+pub(crate) fn trampoline(body: &str) -> String {
     let header = include_str!("../trampoline_ptx.h");
     let (_, body_start) = header.split_once("R\"(").unwrap();
     let (code, _) = body_start.rsplit_once(")\";").unwrap();

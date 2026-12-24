@@ -19,7 +19,7 @@ use std::{
 
 const MAX: usize = 1 << 20;
 #[repr(C)]
-pub struct Mailbox {
+pub(crate) struct Mailbox {
     pub request: AtomicI32,
     pub response: AtomicI32,
     comm_lock: i32,
@@ -38,13 +38,13 @@ const _: () = assert!(
         && std::mem::offset_of!(Mailbox, result) == 2097184
 );
 release_handle!(Pinned: *mut Mailbox, cudaFreeHost);
-pub struct Context {
+pub(crate) struct Context {
     host: Pinned,
     pub device: usize,
 }
 
 impl Context {
-    pub fn host(&self) -> *mut Mailbox {
+    pub(crate) fn host(&self) -> *mut Mailbox {
         self.host.raw
     }
 }
@@ -85,7 +85,7 @@ fn device_address(base: Addr) -> Option<usize> {
     output(|p| cudaHostGetDevicePointer(p, base, 0))
 }
 static SEGMENT: Mutex<Option<Segment>> = Mutex::new(None);
-pub unsafe fn register() -> bool {
+pub(crate) unsafe fn register() -> bool {
     let mut segment = SEGMENT.lock().unwrap();
     return_if!(segment.is_some(), true);
     let (base, len) = some_or_return!(state_mapping(), false);
@@ -108,7 +108,7 @@ pub unsafe fn register() -> bool {
     true
 }
 
-pub unsafe fn release(state: Addr) {
+pub(crate) unsafe fn release(state: Addr) {
     drop(unsafe { Box::from_raw(state.cast::<Context>()) });
 }
 
@@ -123,7 +123,7 @@ extern "C" fn stop() {
     }
 }
 // The context owns the pinned mailbox until all patched kernels have drained.
-pub unsafe fn create() -> Option<Box<Context>> {
+pub(crate) unsafe fn create() -> Option<Box<Context>> {
     let host = output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2))?;
     return_if!(host.is_null(), None);
     let host = Pinned { raw: host };
@@ -200,7 +200,7 @@ pub unsafe fn create() -> Option<Box<Context>> {
     Some(ctx)
 }
 
-pub unsafe fn before_unmap(base: *mut u8) {
+pub(crate) unsafe fn before_unmap(base: *mut u8) {
     stop();
     crate::device::release_views();
     if SEGMENT.lock().unwrap().take().is_some() {

@@ -13,7 +13,7 @@ use os::mprotect;
 mod faults;
 
 #[derive(Clone, Copy, PartialEq)]
-pub struct Instruction {
+pub(crate) struct Instruction {
     pub orig: u32,
     pub len: usize,
     pub emulate: bool,
@@ -62,7 +62,7 @@ pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
     })
 }
 
-pub struct Code {
+pub(crate) struct Code {
     older: Option<&'static Code>,
     pub calls: AtomicPtr<Dispatch>,
     pub addr: usize,
@@ -75,7 +75,10 @@ pub struct Code {
 }
 
 impl Code {
-    pub unsafe fn prepare(addr: usize, old: Option<&'static Self>) -> Result<&'static Self, i32> {
+    pub(crate) unsafe fn prepare(
+        addr: usize,
+        old: Option<&'static Self>,
+    ) -> Result<&'static Self, i32> {
         // Repair a failed rollback before reading the instruction again.
         if let Some(code) = old {
             return_if!(code.armed.get(), Ok(code));
@@ -111,7 +114,7 @@ impl Code {
 
     // Track actual instruction and permission state separately. A retry with
     // the right instruction already in place only repairs page permissions.
-    pub unsafe fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
+    pub(crate) unsafe fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
         let arm = !calls.is_null();
         // INT3 replaces only the first byte, even when decoding spans two pages.
         let split = (self.addr & (self.size - 1)) + self.insn.len > self.size;

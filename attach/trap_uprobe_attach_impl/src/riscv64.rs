@@ -3,15 +3,15 @@ use crate::patch::Instruction;
 
 pub type Regs = [u64; 32];
 pub const ALIGN: usize = 2;
-pub const BREAK: u32 = 0x00100073;
-pub const COMPRESSED: u32 = 0x9002;
-pub const PC: usize = 0;
-pub const SP: usize = 2;
+pub(crate) const BREAK: u32 = 0x00100073;
+pub(crate) const COMPRESSED: u32 = 0x9002;
+pub(crate) const PC: usize = 0;
+pub(crate) const SP: usize = 2;
 pub const RA: usize = 1;
 pub const RESULT: usize = 10;
-pub const ARGS: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
+pub(crate) const ARGS: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
 
-pub fn decode(word: u32) -> Option<(usize, bool)> {
+pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
     if word & 3 == 3 {
         let relative = matches!(word & 127, 0x17 | 0x6f | 0x67 | 0x63);
         return (word != BREAK).then_some((4, relative));
@@ -21,7 +21,7 @@ pub fn decode(word: u32) -> Option<(usize, bool)> {
     (word & 0xffff != COMPRESSED).then_some((2, branch || jump))
 }
 
-pub fn emulate(r: &mut Regs, insn: Instruction, pc: usize) {
+pub(crate) fn emulate(r: &mut Regs, insn: Instruction, pc: usize) {
     let w = insn.orig;
     let pc = pc as u64;
     let next = pc + insn.len as u64;

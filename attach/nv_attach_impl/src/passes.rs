@@ -44,7 +44,7 @@ macro_rules! load_library {
 pub(crate) use load_library;
 // The named export must have the destination ABI. The caller owns the
 // library and keeps it loaded for the lifetime of the returned function.
-pub unsafe fn symbol<T: Copy>(lib: Addr, name: &CStr) -> Option<T> {
+pub(crate) unsafe fn symbol<T: Copy>(lib: Addr, name: &CStr) -> Option<T> {
     const { assert!(size_of::<T>() == size_of::<Addr>()) }
     unsafe {
         let p = dlsym(lib, name.as_ptr());
@@ -58,7 +58,7 @@ fn text(buf: &[u8]) -> Option<&str> {
 
 type Print = unsafe extern "C" fn(i32, *mut u8);
 type Process = unsafe extern "C" fn(Str, i32, *mut u8) -> i32;
-pub struct Pass {
+pub(crate) struct Pass {
     _lib: DlHandle,
     config: Config,
     process: Process,
@@ -109,7 +109,7 @@ impl Pass {
     }
 }
 
-load_library!(pub Compiler {
+load_library!(pub(crate) Compiler {
     create: extern "C" fn() -> usize => c"nv_attach_impl_create_compiler",
     destroy: unsafe extern "C" fn(usize) -> () => c"nv_attach_impl_destroy_compiler",
     compile: unsafe extern "C" fn(usize, Str, *const Str, i32) -> i32 => c"nv_attach_impl_compile",
@@ -119,13 +119,13 @@ load_library!(pub Compiler {
 });
 
 impl Compiler {
-    pub fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         let path = ptx::setting("BPFTIME_PTX_COMPILER_LIB");
         let path = CString::new(path.as_deref().or(option_env!("NV_COMPILER"))?).ok()?;
         Self::open(&path, 2)
     }
 
-    pub fn build(&self, source: &[u8], sm: &str, opt: bool) -> Option<Vec<u8>> {
+    pub(crate) fn build(&self, source: &[u8], sm: &str, opt: bool) -> Option<Vec<u8>> {
         let ptx = CString::new(source).ok()?;
         let arch = CString::new(format!("--gpu-name={sm}")).ok()?;
         let args = [arch.as_ptr(), c"--verbose".as_ptr(), c"-O3".as_ptr()];
@@ -149,15 +149,15 @@ impl Compiler {
     }
 }
 
-pub struct Probe {
+pub(crate) struct Probe {
     pub program: CString,
     pub kernels: Vec<String>,
     pub words: Vec<u64>,
     pub pass: usize,
 }
-pub type Probes = BTreeMap<i32, Probe>;
+pub(crate) type Probes = BTreeMap<i32, Probe>;
 
-pub fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
+pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let name = CString::new(sm).ok()?;
     let entry = c"bpf_main".as_ptr();
     // Only the LLVM compiler returns owned text across this boundary.
@@ -194,12 +194,12 @@ fn cached<K: Eq + std::hash::Hash, V: Clone>(
 type Response = (String, bool);
 type Binary = Arc<[u8]>;
 #[derive(Default)]
-pub struct Cache {
+pub(crate) struct Cache {
     patches: Mutex<HashMap<(usize, CString), Response>>,
     compiled: Mutex<HashMap<Vec<u8>, Binary>>,
 }
 
-pub struct Pipeline {
+pub(crate) struct Pipeline {
     passes: Vec<Pass>,
     pub compiler: Compiler,
     pub probes: Probes,
@@ -216,7 +216,7 @@ impl Pipeline {
         }
     }
 
-    pub fn select(&self, ty: i32, kernel: &str) -> Option<usize> {
+    pub(crate) fn select(&self, ty: i32, kernel: &str) -> Option<usize> {
         let prefix = match ty {
             8 => "kprobe/",
             9 => "kretprobe/",
@@ -227,7 +227,7 @@ impl Pipeline {
         self.passes.iter().position(|p| p.config.matches(ty, hit))
     }
 
-    pub fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
+    pub(crate) fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
         let mut changed = HashSet::new();
         for probe in self.probes.values() {
             for kernel in &probe.kernels {

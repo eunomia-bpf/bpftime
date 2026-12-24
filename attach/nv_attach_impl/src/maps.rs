@@ -42,7 +42,7 @@ fn ring_thread_bytes(stride: usize, entries: usize) -> Option<usize> {
 }
 
 #[repr(C)]
-pub struct Map {
+pub(crate) struct Map {
     kind: u32,
     creator: i32,
     pub(super) token: u64,
@@ -57,11 +57,11 @@ pub struct Map {
 }
 
 impl Map {
-    pub fn device_address(&self, imported: bool) -> u64 {
+    pub(crate) fn device_address(&self, imported: bool) -> u64 {
         self.view(imported, |v| v.base).unwrap_or(0)
     }
 
-    pub fn per_thread(&self) -> bool {
+    pub(crate) fn per_thread(&self) -> bool {
         self.kind == PER_THREAD
     }
 
@@ -194,7 +194,7 @@ impl Map {
 // Matches the device constant array, including both padding regions.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub struct Info {
+pub(crate) struct Info {
     enabled: u32,
     key: u32,
     size: u32,
@@ -206,7 +206,7 @@ pub struct Info {
 }
 const _: () = assert!(size_of::<Info>() * 1024 == 40960);
 // The runtime lends the unpublished slot for synchronous reservation retries.
-pub unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> Data) -> i32 {
+pub(crate) unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> Data) -> i32 {
     return_if!(id as usize >= device::SLOTS, EBADF);
     let kind = a.ty as u32;
     let creator = std::process::id() as i32;
@@ -373,7 +373,7 @@ unsafe fn live<'a>(id: i32, expected: Option<u32>) -> Option<Storage<'a>> {
 }
 // Only the final release reaches here. Importers close hash views without
 // retiring the creator's allocation.
-pub unsafe fn destroy(data: Data) {
+pub(crate) unsafe fn destroy(data: Data) {
     // The common prefix selects which allocation the runtime is releasing.
     unsafe {
         let h = &*data.cast::<Header>();
@@ -415,7 +415,7 @@ pub unsafe extern "C" fn next_key(id: i32, key: Key, out: Data, _sys: bool) -> i
 
 /// # Safety
 /// Keep the map storage for `id` mapped and live throughout the call.
-pub unsafe fn thread_count(id: i32) -> u64 {
+pub(crate) unsafe fn thread_count(id: i32) -> u64 {
     match unsafe { live(id, None) } {
         Some(Regular(m, _)) => m.threads as u64,
         _ => 0,
@@ -435,7 +435,7 @@ pub unsafe fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
     0
 }
 
-pub unsafe fn descriptors() -> Vec<Info> {
+pub(crate) unsafe fn descriptors() -> Vec<Info> {
     let imported = bpftime_mode() == 1;
     let describe = |id| {
         let a = handler_fields(id, 1, |h| h.attr)?;

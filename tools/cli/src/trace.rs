@@ -9,7 +9,7 @@ mod linux;
 use linux::*;
 
 #[allow(unsafe_code)]
-pub fn detach() -> i32 {
+pub(crate) fn detach() -> i32 {
     unsafe { bpftime_initialize_global_shm(1) }; // SHM_OPEN_ONLY
     return_if!(!bpftime_global_shm_is_initialized(), 0);
     #[cfg(target_os = "linux")]
@@ -21,7 +21,7 @@ pub fn detach() -> i32 {
     }
 }
 
-pub fn target(pid: i32, comm: &OsStr) -> Exit {
+pub(crate) fn target(pid: i32, comm: &OsStr) -> Exit {
     match (pid > 0, comm.is_empty()) {
         (true, true) => return Ok(pid),
         (true, false) => return Err("trace: --pid and --pidof are mutually exclusive".into()),
@@ -56,7 +56,7 @@ pub fn target(pid: i32, comm: &OsStr) -> Exit {
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 mod cuda;
 
-pub fn run(pid: i32, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
+pub(crate) fn run(pid: i32, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
     let data = "force_reinit=1";
     #[cfg(target_os = "linux")]
     let shm = shm_path()?;
