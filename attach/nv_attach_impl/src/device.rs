@@ -139,7 +139,7 @@ impl View {
             if self.base == 0 {
                 self.ctx = 0;
                 let preferred = preferred_device();
-                let count = output(|p| cuDeviceGetCount(p)).unwrap_or(0).max(1);
+                let count = output(cuDeviceGetCount).unwrap_or(0).max(1);
                 let rest = (0..count).filter(|&i| Some(i) != preferred);
                 for (dev, ctx) in preferred.into_iter().chain(rest).filter_map(primary) {
                     if let Some(ptr) = (cuCtxSetCurrent(ctx) == 0).then(open).flatten() {
@@ -336,7 +336,7 @@ fn primary(index: i32) -> Option<(i32, usize)> {
 }
 
 fn current() -> Option<usize> {
-    output(|p| cuCtxGetCurrent(p))
+    output(cuCtxGetCurrent)
 }
 
 pub(crate) fn ensure_context() {
@@ -364,7 +364,7 @@ pub(crate) fn map_context() {
 }
 
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
+    let dev = output(cuCtxGetDevice).or_else(default_device)?;
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
     let attr = |id| output(|p| cuDeviceGetAttribute(p, id, dev));
     Some(10 * attr(75)? + attr(76)?)
