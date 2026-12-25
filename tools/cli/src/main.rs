@@ -6,10 +6,8 @@ use bpftime_runtime::{log_threshold, return_if};
 #[cfg(test)]
 use bpftime_standalone::LogFile;
 use bpftimetool::ffi::{kill_pid, set_signal, spawn_setup};
-#[cfg(target_os = "linux")]
-use bpftimetool::LOG_WARN;
 use bpftimetool::{
-    is_help, is_option as option, parse_int as number, split_long, LOG_ERR, LOG_INFO,
+    is_help, is_option as option, parse_int as number, split_long, LOG_ERR, LOG_INFO, LOG_WARN,
 };
 use std::collections::{HashSet, VecDeque};
 use std::env::{self, var_os};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Frida library injection and GLib main-context dispatch for `attach`, `trace`, and static `load`.
 use super::*;
-use bpftimetool::ffi::{frida_inject, frida_with, kill_pid};
+use bpftimetool::ffi::{frida_inject, frida_with};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "static_loader.rs"]
