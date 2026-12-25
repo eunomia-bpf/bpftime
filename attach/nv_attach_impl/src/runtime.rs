@@ -14,7 +14,7 @@ use crate::{
 use bpftime_runtime::{
     bpftime_attach_ctx_create, bpftime_attach_ctx_init_from_handlers, bpftime_ctx_destroy, Ops, Run,
 };
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{config_ptr, return_if, some_or_return};
 use std::{
     cell::Cell,
     collections::{hash_map::Entry, HashMap, HashSet},
@@ -160,9 +160,7 @@ pub fn read_symbol<T>(
 }
 
 pub fn write(f: impl FnOnce(&mut Runtime)) {
-    let Some((_guard, owner)) = active() else {
-        return;
-    };
+    let (_guard, owner) = some_or_return!(active());
     let mut runtime = owner.write().unwrap();
     if let Some(r) = runtime.as_mut().filter(|r| !r.pipeline.probes.is_empty()) {
         f(r)
@@ -460,13 +458,22 @@ pub(crate) unsafe fn attach(
         let kernel = kernels.first().map_or("", String::as_str);
         some_or_return!(r.pipeline.select(ty, kernel), -1)
     };
-    let maps = unsafe { maps::descriptors() };
+    // The runtime keeps the descriptor table and configuration live through attach.
+    let (maps, mode) = unsafe { (maps::descriptors(), (*config_ptr()).verifier_mode) };
+    // The live program supplies possibly unaligned instructions and a C name.
+    let code = unsafe { std::slice::from_raw_parts(p.data.cast::<[u8; 8]>(), p.count) };
+    let words: Vec<_> = code.iter().copied().map(u64::from_ne_bytes).collect();
+    let valid = |code: &[u64]| maps::admit(code, &maps, mode);
+    return_if!(!valid(&words), -22);
     let images = Images::scan();
     let mut backend = owner.write().unwrap();
     let r = some_or_return!(backend.as_mut(), -19);
-    // The live program supplies possibly unaligned instructions and a C name.
-    let code = unsafe { std::slice::from_raw_parts(p.data.cast::<[u8; 8]>(), p.count) };
-    let words = code.iter().copied().map(u64::from_ne_bytes).collect();
+    // Rebuilt probes share this snapshot. An fd can now name a smaller map.
+    let mut probes = r.pipeline.probes.values();
+    return_if!(
+        mode == maps::STRICT && probes.any(|p| !valid(&p.words)),
+        -22
+    );
     let id = r.next_id;
     r.next_id += 1;
     if r.session.loaded {
@@ -561,22 +568,26 @@ pub unsafe fn bpftime_cuda_run(name: Str, dims: &[i32; 7]) -> i32 {
     i32::from(ran.is_none())
 }
 
+#[cfg(test)]
+fn probe(kernels: &[&str]) -> passes::Probe {
+    passes::Probe {
+        program: c"probe".to_owned(),
+        kernels: kernels.iter().map(|&k| k.into()).collect(),
+        words: vec![],
+        pass: 0,
+    }
+}
+
 #[cfg(all(test, not(native)))]
 #[test]
 fn second_probe_preserves_driver_modules_and_functions() {
     let mut session = Session::default();
     let mut probes = Probes::new();
-    let probe = |kernel: &str| passes::Probe {
-        program: c"probe".to_owned(),
-        kernels: vec![kernel.into()],
-        words: vec![],
-        pass: 0,
-    };
-    session.add_probe(&mut probes, 1, probe("k"));
+    session.add_probe(&mut probes, 1, probe(&["k"]));
     session.loaded = true;
     session.driver_modules.insert(10, vec![Module { raw: 11 }]);
     session.driver_functions.insert(20, (10, Some(21)));
-    session.add_probe(&mut probes, 2, probe("other"));
+    session.add_probe(&mut probes, 2, probe(&["other"]));
     assert_eq!(probes.len(), 2);
     assert!(!session.loaded);
     assert_eq!(session.driver_modules[&10][0].raw, 11);
@@ -585,16 +596,7 @@ fn second_probe_preserves_driver_modules_and_functions() {
 
 #[test]
 fn reports_only_unpatched_probe_kernels() {
-    let mut probes = Probes::new();
-    probes.insert(
-        1,
-        passes::Probe {
-            program: c"probe".to_owned(),
-            kernels: vec!["first".into(), "late".into()],
-            words: vec![],
-            pass: 0,
-        },
-    );
+    let probes = Probes::from([(1, probe(&["first", "late"]))]);
     let patched = HashSet::from(["first".into()]);
     assert_eq!(
         missing(&probes, &patched).collect::<Vec<_>>(),

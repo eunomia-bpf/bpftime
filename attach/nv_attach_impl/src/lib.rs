@@ -37,7 +37,7 @@ mod runtime;
 pub use maps::bpftime_gpu_poll_ringbuf;
 pub use runtime::{bpftime_cuda_factory, bpftime_cuda_run};
 
-use bpftime_runtime::{install_device_hooks, DeviceHooks, MapOps};
+use bpftime_runtime::{install_device_hooks, DeviceHooks};
 
 // Map-only static consumers link with -u bpftime_nv_init to pull this slot.
 // Ordinary unit tests link without the CUDA driver.
@@ -61,17 +61,9 @@ pub fn register() -> bool {
 }
 
 static HOOKS: DeviceHooks = DeviceHooks {
-    maps: MapOps {
-        alloc: None,
-        free: None,
-        lookup: Some(maps::lookup),
-        update: Some(maps::update),
-        delete: Some(maps::delete),
-        next: Some(maps::next_key),
-    },
+    access: maps::Map::access,
     create: maps::create,
     destroy: maps::destroy,
-    threads: maps::thread_count,
     before_unmap: mailbox::before_unmap,
     types: &[8, 9],
     owns: runtime::owns,

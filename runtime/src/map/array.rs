@@ -94,22 +94,28 @@ impl MapPlan {
         0
     }
 }
-pub(crate) unsafe fn next_key(m: &crate::sys::View<'_, crate::Slab>, key: Key, out: Data) -> i64 {
-    return_if!(out.is_null(), -EINVAL);
-    let n = m.plan.entries;
+/// # Safety
+/// Supply a readable key (or null) and a writable output word.
+pub unsafe fn next_array_key(key: Key, out: Data, n: u32) -> Result<Data, i32> {
+    return_if!(out.is_null(), Err(-EINVAL as i32));
     let index = unsafe { read_key(key) };
-    let next = if m.plan.backend == STACK_TRACE {
-        return_if!(!key.is_null() && index >= n, -ENOENT);
-        let start = index.wrapping_add(1); // A null key starts at zero.
-        let found = (start..n).find(|&i| !super::stack_trace::lookup(m, i).is_null());
-        some_or_return!(found, -ENOENT)
-    } else {
-        // Out-of-range restarts at 0; only the last index reports -ENOENT; empty
-        // slots are still visited.
-        let next = if index >= n { 0 } else { index + 1 };
-        return_if!(next != 0 && next == n, -ENOENT);
-        next
-    };
+    // Out-of-range restarts at 0; only the last index reports -ENOENT.
+    let next = if index >= n { 0 } else { index + 1 };
+    return_if!(next != 0 && next == n, Err(-ENOENT as i32));
+    unsafe { out.cast::<u32>().write_unaligned(next) };
+    Ok(out)
+}
+pub(crate) unsafe fn next_key(m: &crate::sys::View<'_, crate::Slab>, key: Key, out: Data) -> i64 {
+    let n = m.plan.entries;
+    if m.plan.backend != STACK_TRACE {
+        return unsafe { next_array_key(key, out, n) }.map_or_else(i64::from, |_| 0);
+    }
+    return_if!(out.is_null(), -EINVAL);
+    let index = unsafe { read_key(key) };
+    return_if!(!key.is_null() && index >= n, -ENOENT);
+    let start = index.wrapping_add(1); // A null key starts at zero.
+    let found = (start..n).find(|&i| !super::stack_trace::lookup(m, i).is_null());
+    let next = some_or_return!(found, -ENOENT);
     unsafe { out.cast::<u32>().write_unaligned(next) };
     0
 }

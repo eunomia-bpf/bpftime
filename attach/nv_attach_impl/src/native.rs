@@ -3,7 +3,7 @@
 use crate::{
     device,
     mailbox::*,
-    maps,
+    maps::{self, test_map},
     passes::{self, Compiler},
 };
 use bpftime_attach_common::elf::MAGIC;
@@ -12,7 +12,7 @@ use bpftime_runtime::{
     bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,
     bpftime_map_lookup_elem_with_origin as lookup_elem, bpftime_map_storage,
     bpftime_map_update_elem_with_origin as update_elem, bpftime_map_value_size_from_syscall,
-    bpftime_maps_create, bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
+    bpftime_maps_create, bpftime_rs_shm_remove, gpu::*, in_shm, maps_dup, state_mapping, MapAttr,
 };
 use std::{
     ffi::{CStr, CString},
@@ -143,18 +143,12 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     };
     let baseline = objects();
     assert!((1..=2).contains(&baseline));
-    let mut a = MapAttr {
-        ty: 1513,
-        key_size: 4,
-        value_size: 4,
-        max_ents: u32::MAX,
-        ..Default::default()
-    };
+    let mut a = test_map(HOST, 4, u32::MAX, 0);
     assert!(create(7, a) < 0);
     assert!(bpftime_map_storage(7).is_null());
     assert_eq!(objects(), baseline);
     a.max_ents = 2;
-    for kind in [1513, 1512] {
+    for kind in [HOST, PER_THREAD_HOST] {
         a.ty = kind;
         assert_eq!(create(7, a), 7);
         assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
@@ -196,16 +190,6 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     }
 });
 
-fn array() -> MapAttr {
-    MapAttr {
-        ty: 1503,
-        key_size: 4,
-        value_size: 8,
-        max_ents: 16,
-        gpu_thread_count: 1024,
-        ..Default::default()
-    }
-}
 unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
     unsafe extern "C" fn emit(data: *const u8, len: u64, ctx: *mut ()) {
         if len == 8 {
@@ -213,11 +197,7 @@ unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
         }
     }
 
-    let a = MapAttr {
-        ty: 1527,
-        gpu_thread_count: 1,
-        ..array()
-    };
+    let a = test_map(RING, 8, 16, 1);
     assert_eq!(create(7, a), 7);
     let ring = maps::descriptors()[7].buffer as *mut u64;
     assert!(!ring.is_null());
@@ -266,7 +246,7 @@ unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
     assert_eq!(device::cuInit(0), 0);
-    let a = array();
+    let a = test_map(DEVICE, 8, 16, 1024);
     assert_eq!(create(7, a), 7);
     let key = std::ptr::from_ref(&0u32).cast();
     let value = std::ptr::from_ref(&42u64).cast();
@@ -289,17 +269,15 @@ unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
         bpftime_close(fd)
     }
 });
-unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
-    let a = MapAttr {
-        value_size: 1 << 20,
-        max_ents: 256,
-        ..array()
-    };
+#[test]
+fn gpu_close_releases_device_buffer() {
+    let _state = State::new();
+    let a = test_map(DEVICE, 1 << 20, 256, 1024);
     assert_eq!(create(7, a), 7);
     let before = available();
     bpftime_close(7);
     assert!(available() >= before + (128 << 20));
-});
+}
 #[test]
 fn gpu_import_lives_until_final_close() {
     unsafe {
@@ -313,7 +291,7 @@ fn gpu_import_lives_until_final_close() {
             None
         } else {
             let state = State::new();
-            assert_eq!(create(7, array()), 7);
+            assert_eq!(create(7, test_map(DEVICE, 8, 16, 1024)), 7);
             Some(state)
         };
         let p = maps::descriptors()[7].buffer;
@@ -339,11 +317,11 @@ fn gpu_import_lives_until_final_close() {
     }
 }
 unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
-    assert_eq!(create(7, array()), 7);
+    assert_eq!(create(7, test_map(DEVICE, 8, 16, 1024)), 7);
     let map = &*bpftime_map_storage(7).cast::<maps::Map>();
     let p = map.device_address(false);
     assert!(live(p));
-    maps::release(map, true);
+    map.release_view(true);
     assert_eq!(map.device_address(false), 0);
     assert!(!live(p));
     assert_eq!(map.device_address(false), 0);

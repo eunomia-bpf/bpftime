@@ -1,13 +1,10 @@
 #![allow(unsafe_code)]
 //! CUDA IPC state is process-local. The slab contains only the export handle,
 //! slot and generation. Never carry a context or stream across processes.
-use crate::{
-    gdr,
-    maps::{Data, Map},
-    OnDrop,
-};
-use bpftime_runtime::{return_if, some_or_return};
+use crate::{gdr, maps::*, OnDrop};
+use bpftime_runtime::{gpu::PER_THREAD, return_if, some_or_return};
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
 
 #[derive(Clone, Copy)]
@@ -41,12 +38,12 @@ unsafe extern "C" {
     pub fn cuIpcCloseMemHandle(ptr: u64) -> i32;
     fn cuMemcpyDtoD_v2(dst: u64, src: u64, n: usize) -> i32;
     fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, n: usize, stream: usize) -> i32;
-    fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, len: usize) -> i32;
+    fn cuMemcpyDtoH_v2(dst: Data, src: u64, len: usize) -> i32;
     pub fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
-    fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
+    fn cuMemcpyDtoHAsync_v2(dst: Data, src: u64, len: usize, stream: usize) -> i32;
     fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
     // Address translation only. This query does not access the host bytes.
-    safe fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: *mut u8, flags: u32) -> i32;
+    safe fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: Data, flags: u32) -> i32;
 }
 
 // A map or symbol copy always has a device endpoint. Some(0) still
@@ -123,7 +120,7 @@ impl View {
         if cfg!(all(test, not(native))) {
             unreachable!("unexpected device import");
         }
-        let per_thread = map.per_thread();
+        let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
         let prev = current().unwrap_or_default();
@@ -162,25 +159,19 @@ impl View {
     }
 
     // The runtime map lock serializes transfers, including lazy mapping setup.
-    pub(crate) unsafe fn transfer(
-        &self,
-        map: &Map,
-        offset: usize,
-        host: Data,
-        write: bool,
-    ) -> bool {
+    pub(super) unsafe fn transfer(&self, map: &Map, off: usize, host: Data, write: bool) -> bool {
         let len = map.stride;
         if !write && option_env!("NV_GDRCOPY") == Some("1") {
             let cfg = unsafe { &*bpftime_runtime::config_ptr() };
             let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
             if cfg.enable_gpu_gdrcopy
                 && (limit == 0 || len as u64 <= limit)
-                && unsafe { (*self.mapping.get()).copy(map, self.base, offset, host) }
+                && unsafe { (*self.mapping.get()).copy(map, self.base, off, host) }
             {
                 return true;
             }
         }
-        let addr = some_or_return!(self.base.checked_add(offset as u64), false);
+        let addr = some_or_return!(self.base.checked_add(off as u64), false);
         let stream = (self.stream != 0).then_some(self.stream);
         let ok = unsafe {
             let context = self.push();
@@ -199,7 +190,7 @@ pub(crate) const SLOTS: usize = 1 << 20;
 struct Slot {
     token: AtomicU64,
     users: AtomicUsize,
-    view: UnsafeCell<std::mem::MaybeUninit<View>>,
+    view: UnsafeCell<MaybeUninit<View>>,
 }
 // SAFETY: BUSY gives the initializer exclusive access. A published view owns
 // one reference until release. Only the last reference can clear the view.
@@ -208,13 +199,14 @@ static VIEWS: [Slot; SLOTS] = [const {
     Slot {
         token: AtomicU64::new(0),
         users: AtomicUsize::new(0),
-        view: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+        view: UnsafeCell::new(MaybeUninit::uninit()),
     }
 }; SLOTS];
 impl Slot {
     // None means another generation owns this slot. Only the winner can
     // mutate the view, and the borrow ends before publication.
     fn initialize(&self, token: u64, init: impl FnOnce(&mut View) -> bool) -> Option<bool> {
+        return_if!(token == 0 || token & (BUSY | CLOSING) != 0, Some(false));
         let busy = token | BUSY;
         self.token.compare_exchange(0, busy, AcqRel, Acquire).ok()?;
         // BUSY owns the storage until publication, including failed imports.
@@ -250,7 +242,6 @@ impl Slot {
 pub(crate) fn allocate(map: &mut Map) -> bool {
     let token = map.token;
     let size = map.stride * map.entries;
-    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, false);
     // A dup may keep an earlier allocation alive after its fd is reused.
     for i in 0..SLOTS {
         let index = (map.slot + i) % SLOTS;
@@ -270,33 +261,44 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
     false
 }
 
-pub(crate) fn with_view<T>(map: &Map, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
-    let token = map.token;
-    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
-    let s = VIEWS.get(map.slot)?;
-    let old = s.token.load(Acquire);
-    if old != token {
-        return_if!(!import || old & (BUSY | CLOSING) != 0, None);
-        s.release(old);
-        s.initialize(token, |v| v.import(map))?.then_some(())?;
+impl Map {
+    pub(super) fn release_view(&self, retire: bool) {
+        return_if!(!self.device());
+        if retire {
+            self.retired.store(true, Release);
+        }
+        if let Some(s) = VIEWS.get(self.slot) {
+            s.release(self.token)
+        }
     }
-    // Pin before checking the generation again: close or reuse may have
-    // raced the first load. Never resurrect a view whose last user left.
-    s.users
-        .try_update(Acquire, Relaxed, |n| (n != 0).then_some(n + 1))
-        .ok()?;
-    let _pin = OnDrop(|| s.unpin());
-    return_if!(s.token.load(Acquire) != token, None);
-    let result = f(unsafe { (*s.view.get()).assume_init_ref() });
-    (s.token.load(Acquire) == token).then_some(result)
-}
 
-pub fn release(slot: usize, token: u64) {
-    if let Some(s) = VIEWS.get(slot) {
-        s.release(token)
+    pub(super) fn view<T>(&self, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
+        let token = self.token;
+        return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
+        let s = VIEWS.get(self.slot)?;
+        let live = || {
+            return_if!(!self.retired.load(Acquire), true);
+            s.release(token);
+            false
+        };
+        return_if!(!live(), None);
+        let old = s.token.load(Acquire);
+        if old != token {
+            return_if!(!import || old & (BUSY | CLOSING) != 0, None);
+            s.release(old);
+            s.initialize(token, |v| v.import(self))?.then_some(())?;
+        }
+        // Pin before checking the generation again: close or reuse may have
+        // raced the first load. Never resurrect a view whose last user left.
+        s.users
+            .try_update(Acquire, Relaxed, |n| (n != 0).then_some(n + 1))
+            .ok()?;
+        let _pin = OnDrop(|| s.unpin());
+        return_if!(s.token.load(Acquire) != token, None);
+        let result = f(unsafe { (*s.view.get()).assume_init_ref() });
+        (live() && s.token.load(Acquire) == token).then_some(result)
     }
 }
-
 pub(crate) fn release_views() {
     for s in &VIEWS {
         s.release(s.token.load(Acquire) & !(BUSY | CLOSING));
@@ -304,19 +306,27 @@ pub(crate) fn release_views() {
 }
 
 #[cfg(all(test, not(native)))]
-pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
-    let s = &VIEWS[slot];
-    assert!(s
-        .initialize(token, |v| {
-            v.base = base;
-            true
-        })
-        .unwrap());
-}
-
-#[cfg(all(test, not(native)))]
-pub(crate) fn view_released(slot: usize) -> bool {
-    VIEWS[slot].token.load(Acquire) == 0 && VIEWS[slot].users.load(Acquire) == 0
+#[test]
+fn address_during_transfer_and_retirement() {
+    let attr = test_map(bpftime_runtime::gpu::DEVICE, 8, 1, 1);
+    let map = Map::new(7, 4, &attr).unwrap();
+    let slot = &VIEWS[map.slot];
+    let released = || slot.token.load(Acquire) == 0 && slot.users.load(Acquire) == 0;
+    let publish = |v: &mut View| {
+        v.base = 0x1000;
+        true
+    };
+    assert!(slot.initialize(map.token, publish).unwrap());
+    let address = || map.device_address(true);
+    let result = map.view(false, |v| {
+        std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
+        map.release_view(true);
+        assert_eq!(address(), 0);
+        assert!(!released());
+        assert_eq!(v.base, 0x1000);
+    });
+    assert_eq!(result, None);
+    assert!(released());
 }
 
 // CUDA out parameters are meaningful only on success.
@@ -370,6 +380,6 @@ pub(crate) fn compute_capability() -> Option<i32> {
     Some(10 * attr(75)? + attr(76)?)
 }
 
-pub(crate) fn device_pointer(host: *mut u8) -> u64 {
+pub(crate) fn device_pointer(host: Data) -> u64 {
     output(|p| cuMemHostGetDevicePointer_v2(p, host, 0)).unwrap_or(0)
 }
