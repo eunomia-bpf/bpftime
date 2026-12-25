@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
 #[inline(never)]

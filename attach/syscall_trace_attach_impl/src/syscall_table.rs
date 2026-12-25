@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 
 use crate::syscall_ffi::{read_id, tracefs_available};
 use bpftime_attach_common::linux::{EEXIST, EINVAL, ENOENT};

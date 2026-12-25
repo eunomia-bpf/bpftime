@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use bpftime_attach_common::maps;
 use core::ops::Range;
 

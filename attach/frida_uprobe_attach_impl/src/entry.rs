@@ -4,7 +4,8 @@ use bpftime_attach_common::register_helpers;
 use bpftime_runtime::{bpftime_callback_state, enter_callback, some_or_return, Override, Register};
 use core::{mem, ptr};
 
-const LEAVE: i32 = 7;
+const ENTRY: i32 = UPROBE_TYPES[0];
+const LEAVE: i32 = UPROBE_TYPES[1];
 const ENOMEM: i32 = -12;
 
 #[repr(C)]
@@ -40,10 +41,10 @@ unsafe extern "C" {
     #[link_name = "gum_invocation_context_get_nth_argument"]
     fn nth(ctx: Context, n: u32) -> Ptr;
     fn gum_invocation_context_get_return_value(ctx: Context) -> Ptr;
-    fn gum_init_embedded();
-    fn gum_interceptor_obtain() -> Object;
-    fn gum_backtracer_make_fuzzy() -> Option<Object>;
-    fn gum_backtracer_make_accurate() -> Option<Object>;
+    safe fn gum_init_embedded();
+    safe fn gum_interceptor_obtain() -> Object;
+    safe fn gum_backtracer_make_fuzzy() -> Option<Object>;
+    safe fn gum_backtracer_make_accurate() -> Option<Object>;
     fn gum_backtracer_generate(tracer: Handle, cpu: *const u64, array: &mut ReturnAddresses);
     fn gum_invocation_context_get_replacement_data(ctx: Context) -> Handle;
     #[link_name = "gum_interceptor_replace"]
@@ -85,6 +86,16 @@ pub(super) unsafe extern "C" fn stack(m: Ptr, frames: *mut u64, cap: usize) -> i
 }
 
 impl Manager {
+    pub fn new(fuzzy: bool) -> Self {
+        gum_init_embedded();
+        let make = [gum_backtracer_make_accurate, gum_backtracer_make_fuzzy];
+        Self {
+            gum: gum_interceptor_obtain(),
+            tracer: make[usize::from(fuzzy)](),
+            points: Points::new(),
+        }
+    }
+
     pub fn stack(&self, frames: &mut [u64]) -> usize {
         let tracer = some_or_return!(&self.tracer, 0);
         return_if!(frames.is_empty(), 0);
@@ -99,10 +110,9 @@ impl Manager {
 }
 
 type Cpu = [u64; if cfg!(target_arch = "x86_64") { 17 } else { 34 }];
-type Regs = [u64; if cfg!(target_arch = "x86_64") { 21 } else { 34 }];
 
 #[cfg(target_arch = "x86_64")]
-fn registers(cpu: &Cpu) -> Regs {
+fn registers(cpu: &Cpu) -> [u64; 21] {
     let [ip, r15, r14, r13, r12, r11, r10, r9, r8, di, si, bp, sp, bx, dx, cx, ax] = *cpu;
     [
         r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, 0x33, 0, sp, 0x2b,
@@ -110,7 +120,7 @@ fn registers(cpu: &Cpu) -> Regs {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn registers(cpu: &Cpu) -> Regs {
+fn registers(cpu: &Cpu) -> [u64; 34] {
     // pc, sp, nzcv, x0..x28, fp, lr -> x0..x30, sp, pc, pstate.
     let mut regs = [0; 34];
     regs[..31].copy_from_slice(&cpu[3..]);
@@ -123,9 +133,7 @@ unsafe extern "C" fn dispatch<const KIND: i32>(ctx: &Invocation, entry: Handle) 
 }
 unsafe fn invoke(ctx: &Invocation, entry: Handle, phase: i32, cb: Override) {
     unsafe {
-        let Some(state) = enter_callback() else {
-            return;
-        };
+        let state = some_or_return!(enter_callback());
         let cpu = ctx.cpu.as_ref();
         if phase != LEAVE {
             (*state).cpu_context = cpu.as_ptr();
@@ -155,58 +163,45 @@ unsafe extern "C" fn override_handler() -> Ptr {
     }
 }
 
-impl Manager {
-    pub fn new(fuzzy: bool) -> Self {
-        unsafe {
-            gum_init_embedded();
-            let gum = gum_interceptor_obtain();
-            let make = [gum_backtracer_make_accurate, gum_backtracer_make_fuzzy];
-            Self {
-                gum,
-                tracer: make[usize::from(fuzzy)](),
-                points: Points::new(),
-            }
-        }
-    }
-}
-
 impl Hooks {
-    pub(super) fn arm(&mut self, gum: Handle, entry: Handle, addr: Ptr, kind: i32) -> i32 {
-        let check = |status| match status {
-            0 | ENOMEM | -17 => status,
-            _ => -22,
+    pub(super) fn arm(&mut self, gum: Handle, d: &Dispatch, pc: Ptr, ty: i32) -> i32 {
+        let data = NonNull::from(d).cast();
+        let check = |s| {
+            if matches!(s, 0 | ENOMEM | -17) {
+                s
+            } else {
+                -22
+            }
         };
         unsafe {
-            if kind >= OVERRIDE {
-                let options = Options([0; 5], entry);
+            if ty >= OVERRIDE {
                 let hook = override_handler as Ptr;
-                let rc = check(replace(gum, addr, hook, null_mut(), &options));
-                return_if!(rc != 0, rc);
-                self.replacement = addr;
-            } else {
-                let slot = &mut self.listeners[usize::from(kind == LEAVE)];
-                let listener = if kind == LEAVE {
-                    call_listener(None, dispatch::<LEAVE>, entry, null_mut())
-                } else {
-                    gum_make_probe_listener(dispatch::<6>, entry, null_mut())
-                };
-                let listener = some_or_return!(listener, ENOMEM);
-                let rc = check(gum_interceptor_attach(gum, addr, listener.0, null_mut()));
-                return_if!(rc != 0, rc);
-                *slot = Some(listener);
+                let rc = replace(gum, pc, hook, null_mut(), &Options([0; 5], data));
+                self.replacement = NonNull::new(pc).filter(|_| rc == 0);
+                return check(rc);
             }
+            let leave = ty == LEAVE;
+            let listener = if leave {
+                call_listener(None, dispatch::<LEAVE>, data, null_mut())
+            } else {
+                gum_make_probe_listener(dispatch::<ENTRY>, data, null_mut())
+            };
+            let listener = some_or_return!(listener, ENOMEM);
+            let rc = gum_interceptor_attach(gum, pc, listener.0, null_mut());
+            self.listeners[usize::from(leave)] = (rc == 0).then_some(listener);
+            check(rc)
         }
-        0
     }
+
     pub(super) fn disarm(&mut self, gum: Handle, kind: Option<i32>) {
         unsafe {
-            for (ty, slot) in TYPES.into_iter().zip(&mut self.listeners) {
+            for (ty, slot) in UPROBE_TYPES.into_iter().zip(&mut self.listeners) {
                 if let Some(listener) = slot.take_if(|_| kind.is_none_or(|k| k == ty)) {
                     gum_interceptor_detach(gum, listener.0);
                 }
             }
-            if kind.is_none() && !self.replacement.is_null() {
-                gum_interceptor_revert(gum, mem::take(&mut self.replacement));
+            if let Some(pc) = self.replacement.take_if(|_| kind.is_none()) {
+                gum_interceptor_revert(gum, pc.as_ptr());
             }
         }
     }

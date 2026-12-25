@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 use crate::maps::*;
-use bpftime_attach_common::{linux, linux::*, Addr as Ptr, Str};
+use bpftime_attach_common::{linux::*, Addr as Ptr, Str};
 use bpftime_runtime::{return_if, MapAttr};
 use bpftime_vm::{insn as I, Insn};
 use core::ptr::null_mut;
 use core::sync::atomic::{Ordering::*, *};
 unsafe extern "C" {
-    safe fn sysconf(name: i32) -> i64;
     pub(super) fn bpf_map_create(ty: i32, name: Str, k: u32, v: u32, n: u32, opts: Ptr) -> i32;
     fn bpf_btf_load(data: &Btf, size: usize, opts: Ptr) -> i32;
     fn bpf_prog_load(t: i32, n: Str, l: Str, p: *const Insn, len: usize, o: &mut LoadOpts) -> i32;
@@ -14,7 +13,6 @@ unsafe extern "C" {
     fn user_ring_buffer__free(rb: Ptr);
     fn user_ring_buffer__reserve(rb: Ptr, size: u32) -> *mut u8;
     fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
-    fn ioctl(fd: i32, request: usize, ...) -> i32;
 }
 type Registry = [(AtomicI32, AtomicPtr<core::ffi::c_void>); 64];
 const fn empty() -> Registry {
@@ -50,9 +48,7 @@ fn cold_registry_converges_and_releases_losers() {
     let made = AtomicUsize::new(0);
     let freed = AtomicUsize::new(0);
     let make = || Ok((made.fetch_add(1, Relaxed) + 1) as Ptr);
-    let free = |_| {
-        freed.fetch_add(1, Relaxed);
-    };
+    let free = |_| _ = freed.fetch_add(1, Relaxed);
     let registry = empty();
     std::thread::scope(|scope| {
         let workers = [(); 16].map(|_| {
@@ -70,13 +66,14 @@ fn cold_registry_converges_and_releases_losers() {
         free(first as Ptr);
     });
     let registry = empty();
-    for k in [0, -1] {
-        assert_eq!(ring(&registry, k, make, free), Err(-EPERM));
-    }
+    assert!([0, -1]
+        .into_iter()
+        .all(|k| ring(&registry, k, make, free) == Err(-EPERM)));
     assert_eq!(ring(&registry, 7, || Err(-ENOMEM), free), Err(-ENOMEM));
-    for k in [7].into_iter().chain(1001..1064) {
-        assert!(ring(&registry, k, make, free).is_ok());
-    }
+    assert!([7]
+        .into_iter()
+        .chain(1001..1064)
+        .all(|k| ring(&registry, k, make, free).is_ok()));
     assert_eq!(ring(&registry, 9999, make, free), Err(-ENOMEM));
     for (_, handle) in &registry {
         let p = handle.load(Relaxed);
@@ -140,7 +137,7 @@ pub(super) fn destroy(m: &Perf) {
     let fd = event.load(Relaxed);
     unsafe {
         if pid == getpid() {
-            ioctl(fd, 0x2401, 0);
+            ioctl_arg(fd, 0x2401, 0);
         }
         drop(OwnedFd::from_raw(fd));
     }
@@ -150,20 +147,13 @@ pub(super) fn destroy(m: &Perf) {
 #[derive(Default)]
 struct LoadOpts {
     sz: usize,
-    attempts: i32,
-    expected_attach_type: u32,
-    prog_btf_fd: u32,
-    prog_flags: u32,
-    prog_ifindex: u32,
-    kern_version: u32,
-    attach_btf_id: u32,
-    attach_prog_fd: u32,
-    attach_btf_obj_fd: u32,
-    fd_array: *const i32,
+    _meta: [u32; 10],
+    _fd_array: usize,
     func_info: *const core::ffi::c_void,
     func_info_cnt: u32,
     func_info_rec_size: u32,
 }
+const _: () = assert!(size_of::<LoadOpts>() == 72);
 fn setup(slot: u32, id: i32) -> Option<i32> {
     let [event, owner] = DAEMONS.get(slot as usize)?;
     let mut name = [0u8; 22];
@@ -174,20 +164,19 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
     // PERF_COUNT_SW_CPU_CLOCK, period 10,000, raw samples, CLOEXEC.
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
     let info = [[0, 9], [CALLBACK as u32, 7]];
-    let prog_name = c"transporter".as_ptr();
-    let license = c"GPL".as_ptr();
+    let (prog_name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
     unsafe {
         let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
         let rb = OwnedFd::from_raw(fd)?;
         let ring_id = query(rb.as_raw())?[1] as i32;
         let perf = open(id).ok()?;
-        let fd = linux!(298, 241, attr.as_ptr(), 0, -1isize, -1isize, 8, 0);
+        let fd = perf_event_open(&attr, 0, -1, -1, 8);
         let ev = OwnedFd::from_raw(fd as i32)?;
         let btf = OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>(), null_mut()))?;
         let code = program(rb.as_raw(), perf.as_raw());
         let mut opts = LoadOpts {
             sz: size_of::<LoadOpts>(),
-            prog_btf_fd: btf.as_raw() as u32,
+            _meta: [0, 0, btf.as_raw() as u32, 0, 0, 0, 0, 0, 0, 0],
             func_info: info.as_ptr().cast(),
             func_info_cnt: info.len() as u32,
             func_info_rec_size: size_of::<[u32; 2]>() as u32,
@@ -196,7 +185,8 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
         let fd = bpf_prog_load(7, prog_name, license, code.as_ptr(), code.len(), &mut opts);
         let program = OwnedFd::from_raw(fd)?;
         let e = ev.as_raw();
-        (ioctl(e, 0x40042408, program.as_raw()) >= 0 && ioctl(e, 0x2400, 0) >= 0).then_some(())?;
+        (ioctl_arg(e, 0x40042408, program.as_raw() as usize) >= 0 && ioctl_arg(e, 0x2400, 0) >= 0)
+            .then_some(())?;
         event.store(ev.into_raw(), Relaxed);
         owner.store(getpid(), Release);
         Some(ring_id)

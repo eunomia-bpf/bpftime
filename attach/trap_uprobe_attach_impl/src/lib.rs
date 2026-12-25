@@ -15,13 +15,13 @@ mod arch;
 mod os;
 mod patch;
 mod signal;
-mod state;
 
 const ENTRY: i32 = UPROBE_TYPES[0];
 const RETURN: i32 = UPROBE_TYPES[1];
 const OVERRIDE: i32 = UPROBE_TYPES[2];
 #[cfg(test)]
-const REPLACE: i32 = 1009;
+const REPLACE: i32 = UPROBE_TYPES[3];
+
 #[cfg(all(test, target_arch = "riscv64"))]
 static SPLITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -37,8 +37,6 @@ fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
 
 static POINTS: Points<Option<&'static Code>> = Points::new();
 
-#[cfg(test)]
-use bpftime_attach_common::Str;
 #[cfg(test)]
 #[path = "../tests/unit/api_test.rs"]
 mod api;
@@ -80,24 +78,33 @@ pub unsafe fn register(ctx: Ptr) -> i32 {
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    let invalid = addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty);
-    return_if!(invalid, -os::EINVAL);
+    return_if!(
+        addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
+        -os::EINVAL
+    );
     if let Err(e) = signal::install() {
         return e;
     }
     // A failed permission restore can leave only a retryable removal.
     // Check before Points can share the site, even for the same probe type.
     let old = code_for(addr as usize);
-    let retry = old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null());
-    return_if!(retry, -os::EIO);
+    return_if!(
+        old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
+        -os::EIO
+    );
     let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
         if let Some(kind) = previous {
-            let conflict = ty.max(kind) >= OVERRIDE;
-            return (if conflict { -os::EEXIST } else { 0 }, false);
+            return (
+                if ty.max(kind) >= OVERRIDE {
+                    -os::EEXIST
+                } else {
+                    0
+                },
+                false,
+            );
         }
-        let site = unsafe { Code::prepare(addr as usize, old) };
-        let rc =
-            site.and_then(|code| unsafe { slot.insert(code).write(from_ref(calls).cast_mut()) });
+        let rc = unsafe { Code::prepare(addr as usize, old) }
+            .and_then(|c| unsafe { slot.insert(c).write(from_ref(calls).cast_mut()) });
         (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
@@ -124,23 +131,19 @@ mod probes;
 #[cfg(test)]
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-fn address(f: extern "C" fn(u64) -> u64) -> usize {
-    f as usize
-}
-
 #[test]
 fn busy_detach_keeps_probe_active() {
     let _registry = REGISTRY.lock().unwrap();
     use probes::{add_one, arm, count, detach, HITS};
-    let addr = address(add_one);
+    let addr = add_one as Ptr as usize;
     HITS.store(0, Relaxed);
     let id = arm(addr, ENTRY, count);
     let code = code_for(addr).unwrap();
-    let result = tests::calls(addr).with_lease(|| probes::remove(id));
-    assert_eq!(result, -os::EBUSY);
-    assert!(code.armed.get());
-    assert_eq!(add_one(7), 8);
+    assert_eq!(
+        tests::calls(addr).with_lease(|| probes::remove(id)),
+        -os::EBUSY
+    );
+    assert!(code.armed.get() && add_one(7) == 8);
     detach(id);
     assert_eq!(HITS.load(Relaxed), 1);
 }
@@ -150,22 +153,36 @@ fn busy_detach_keeps_probe_active() {
 mod tests {
     use super::*;
     use probes::{detach, remove};
-    static RELEASE: AtomicBool = AtomicBool::new(false);
-    static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
-    static HITS: AtomicUsize = AtomicUsize::new(0);
-    extern "C" {
+    unsafe extern "C" {
         pub(super) fn fork() -> i32;
-        fn alarm(seconds: u32) -> u32;
+        safe fn alarm(seconds: u32) -> u32;
         fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
         pub(super) fn _exit(status: i32) -> !;
     }
 
     pub(super) fn wait_for_child(pid: i32) {
-        assert!(pid > 0);
         let mut status = 0;
-        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
-        assert_eq!(status, 0);
+        assert!(pid > 0 && unsafe { waitpid(pid, &mut status, 0) } == pid && status == 0);
     }
+
+    pub(super) fn in_forked_child(check: impl FnOnce() -> bool + Send) {
+        std::thread::scope(|s| {
+            s.spawn(move || unsafe {
+                let pid = fork();
+                if pid == 0 {
+                    alarm(2);
+                    _exit(i32::from(!check()));
+                }
+                wait_for_child(pid);
+            })
+            .join()
+            .unwrap();
+        });
+    }
+
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
+    use probes::HITS;
 
     fn wait_for_detach(_: &arch::Regs) -> i32 {
         IN_CALLBACK.store(true, SeqCst);
@@ -176,15 +193,15 @@ mod tests {
         0
     }
 
-    fn entered(regs: &arch::Regs) -> i32 {
-        if arch::arg(regs, 0) == Some(41) && add_one(1) == 2 {
+    fn entered(r: &arch::Regs) -> i32 {
+        if arch::arg(r, 0) == Some(41) && add_one(1) == 2 {
             HITS.fetch_add(1, Relaxed);
         }
         0
     }
 
-    fn returned(regs: &arch::Regs) -> i32 {
-        if arch::retval(regs) == 42 {
+    fn returned(r: &arch::Regs) -> i32 {
+        if arch::retval(r) == 42 {
             HITS.fetch_add(1, Relaxed);
         }
         0
@@ -210,110 +227,88 @@ mod tests {
     }
 
     pub(super) fn calls(addr: usize) -> &'static Dispatch {
-        unsafe {
-            code_for(addr)
-                .unwrap()
-                .calls
-                .load(Acquire)
-                .as_ref()
-                .unwrap()
-        }
+        unsafe { code_for(addr).unwrap().calls.load(Acquire).as_ref() }.unwrap()
     }
 
     #[test]
     fn retire_after_fork_discards_inherited_readers_and_writer() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = address(add_two);
+        let addr = add_two as Ptr as usize;
         let id = probes::arm(addr, ENTRY, probes::count);
         calls(addr).with_lease(|| {
             with_attach_writer(|| {
-                std::thread::spawn(move || unsafe {
-                    let pid = fork();
-                    if pid == 0 {
-                        alarm(2);
-                        let before = probes::HITS.load(Relaxed);
-                        let ok = add_two(40) == 42
-                            && probes::HITS.load(Relaxed) == before
-                            && with_attach_writer(|| ()).is_none();
-                        _exit(i32::from(!ok));
-                    }
-                    wait_for_child(pid);
-                })
-                .join()
-                .unwrap();
+                in_forked_child(|| {
+                    let b = HITS.load(Relaxed);
+                    add_two(40) == 42
+                        && HITS.load(Relaxed) == b
+                        && with_attach_writer(|| ()).is_none()
+                });
                 assert!(with_attach_writer(|| ()).is_none());
             })
             .unwrap();
             assert_eq!(remove(id), -os::EBUSY);
         });
-        let before = probes::HITS.load(Relaxed);
-        assert_eq!(add_two(40), 42);
-        assert_eq!(probes::HITS.load(Relaxed), before + 1);
-        assert_eq!(remove(id), 0);
+        let b = HITS.load(Relaxed);
+        assert_eq!(
+            (add_two(40), HITS.load(Relaxed), remove(id)),
+            (42, b + 1, 0)
+        );
     }
 
     #[test]
     fn fork_preserves_only_calling_thread_frames_until_unwind() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = address(add_two);
         static FORK_PID: AtomicI32 = AtomicI32::new(-1);
         static ID: AtomicI32 = AtomicI32::new(0);
-        unsafe {
-            let id = probes::arm(addr, ENTRY, |_| {
-                let addr = address(add_two);
-                let pid = calls(addr).with_lease(|| fork());
-                if pid == 0 {
-                    alarm(2);
-                    // The nested lease has unwound, but dispatch still owns one.
-                    if remove(ID.load(Relaxed)) != -os::EBUSY {
-                        _exit(1);
+        let addr = add_two as Ptr as usize;
+        let id = probes::arm(addr, ENTRY, |_: &arch::Regs| unsafe {
+            let pid = calls(add_two as Ptr as usize).with_lease(|| fork());
+            if pid == 0 {
+                alarm(2);
+                // The nested lease has unwound, but dispatch still owns one.
+                if remove(ID.load(Relaxed)) != -os::EBUSY {
+                    _exit(1);
+                }
+            }
+            FORK_PID.store(pid, Relaxed);
+            0
+        });
+        ID.store(id, Relaxed);
+        // Fork with a second thread holding a lease on this exact point.
+        let (done, ready) = (AtomicBool::new(false), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                calls(addr).with_lease(|| {
+                    ready.wait();
+                    while !done.load(Acquire) {
+                        std::thread::yield_now();
                     }
-                }
-                FORK_PID.store(pid, Relaxed);
-                0
+                })
             });
-            ID.store(id, Relaxed);
-            // Fork with a second thread holding a lease on this exact point.
-            let done = AtomicBool::new(false);
-            let ready = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    calls(addr).with_lease(|| {
-                        ready.wait();
-                        while !done.load(Acquire) {
-                            std::thread::yield_now();
-                        }
-                    })
-                });
-                ready.wait();
-                let result = add_two(40);
-                let pid = FORK_PID.load(Relaxed);
-                if pid == 0 {
-                    _exit(i32::from(result != 42 || remove(id) != 0));
-                }
-                done.store(true, Release);
-                wait_for_child(pid);
-                assert_eq!(result, 42);
-            });
-            assert_eq!(remove(id), 0);
-        }
+            ready.wait();
+            let (result, pid) = (add_two(40), FORK_PID.load(Relaxed));
+            if pid == 0 {
+                unsafe { _exit(i32::from(result != 42 || remove(id) != 0)) };
+            }
+            done.store(true, Release);
+            wait_for_child(pid);
+            assert_eq!(result, 42);
+        });
+        assert_eq!(remove(id), 0);
     }
 
     #[test]
     fn retained_records_have_independent_aligned_storage() {
         let _registry = REGISTRY.lock().unwrap();
-        let first = retain(42_u64).unwrap();
-        let second = retain([1u64; 8192]).unwrap();
-        assert!(from_ref(first).is_aligned());
-        assert!(from_ref(second).is_aligned());
-        assert_eq!(*first, 42);
-        assert_eq!(second[8191], 1);
+        let (first, second) = (retain(42_u64).unwrap(), retain([1u64; 8192]).unwrap());
+        assert!(from_ref(first).is_aligned() && from_ref(second).is_aligned());
+        assert_eq!((*first, second[8191]), (42, 1));
     }
 
     #[test]
     fn detach_drains_active_callback_and_preserves_other_owner() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = address(add_two);
+        let addr = add_two as Ptr as usize;
         let first = probes::arm(addr, ENTRY, wait_for_detach);
         let second = probes::arm(addr, ENTRY, wait_for_detach);
         let other = probes::arm(addr, ENTRY, entered);
@@ -322,61 +317,50 @@ mod tests {
         while !IN_CALLBACK.load(SeqCst) && !caller.is_finished() {
             std::thread::yield_now();
         }
-        assert!(IN_CALLBACK.load(SeqCst));
         let busy = remove(first);
         RELEASE.store(true, Release);
-        assert_eq!(caller.join().unwrap(), 42);
-        assert_eq!(busy, -os::EBUSY);
-        assert!(!IN_CALLBACK.load(SeqCst));
+        assert_eq!(
+            (caller.join().unwrap(), busy, IN_CALLBACK.load(SeqCst)),
+            (42, -os::EBUSY, false)
+        );
         detach(first);
         detach(second);
         assert!(code.armed.get());
-        assert_eq!(remove(first), -os::ENOENT);
-        assert_eq!(remove(second), -os::ENOENT);
+        assert_eq!((remove(first), remove(second)), (-os::ENOENT, -os::ENOENT));
         let hits = HITS.load(Relaxed);
-        assert_eq!(add_two(41), 43);
-        assert_eq!(HITS.swap(hits, Relaxed), hits + 1);
+        assert_eq!((add_two(41), HITS.swap(hits, Relaxed)), (43, hits + 1));
         detach(other);
-        assert!(!code.armed.get());
-        assert_eq!(remove(other), -os::ENOENT);
+        assert!(!code.armed.get() && remove(other) == -os::ENOENT);
     }
 
     #[test]
     fn entry_return_override_and_restore() {
         let _registry = REGISTRY.lock().unwrap();
-        let addr = address(add_one);
+        let addr = add_one as Ptr as usize;
         #[cfg(target_arch = "riscv64")]
-        let addr = probes::riscv::split(addr);
-        #[cfg(target_arch = "riscv64")]
-        let before = SPLITS.load(Relaxed);
-        let attach = |kind| {
-            let cb = if kind == RETURN { returned } else { entered };
-            probes::try_attach(addr, kind, cb)
-        };
+        let (addr, before) = (probes::riscv::split(addr), SPLITS.load(Relaxed));
+        let attach = |k| probes::try_attach(addr, k, if k == RETURN { returned } else { entered });
+        let hits = HITS.load(Relaxed);
         let entry = attach(ENTRY);
         assert!(entry > 0);
         with_attach_writer(|| {
-            assert_eq!(attach(RETURN), -os::EBUSY);
-            assert_eq!(remove(entry), -os::EBUSY);
+            assert_eq!((attach(RETURN), remove(entry)), (-os::EBUSY, -os::EBUSY))
         })
         .unwrap();
         let leave = attach(RETURN);
-        assert!(leave > 0 && leave != entry);
-        assert_eq!(attach(OVERRIDE), -os::EEXIST);
+        assert!(leave > 0 && leave != entry && attach(OVERRIDE) == -os::EEXIST);
         probes::workers(4, |_| {
             for _ in 0..100 {
                 assert_eq!(add_one(41), 42);
             }
         });
-        assert_eq!(HITS.load(Relaxed), 800);
+        assert_eq!(HITS.load(Relaxed) - hits, 800);
         detach(entry);
         detach(leave);
         let filter = attach(OVERRIDE);
-        assert!(filter > 0);
-        assert_eq!(add_one(41), 123);
+        assert!(filter > 0 && add_one(41) == 123);
         detach(filter);
-        assert_eq!(add_one(41), 42);
-        assert_eq!(HITS.load(Relaxed), 801);
+        assert_eq!((add_one(41), HITS.load(Relaxed) - hits), (42, 801));
         #[cfg(target_arch = "riscv64")]
         assert_eq!(SPLITS.load(Relaxed), before + 4);
     }

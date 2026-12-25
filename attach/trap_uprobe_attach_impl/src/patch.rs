@@ -43,7 +43,8 @@ fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
     unsafe {
         p.cast::<u32>().write(insn.orig);
         p.add(insn.len).cast::<u32>().write_unaligned(arch::BREAK);
-        flush(p as usize, 8);
+        // SAFETY: `p` points to the 8-byte mapped continuation page.
+        os::flush_icache(p as usize, 8);
         (mprotect(p.cast(), 8, PROT_READ | PROT_EXEC) == 0)
             .then_some(page)
             .ok_or(-EIO)
@@ -164,23 +165,13 @@ pub(super) fn instruction(limit: usize, byte: impl Fn(usize) -> u8) -> Option<In
     (len <= limit).then_some(Instruction { orig, len, emulate })
 }
 
-// RISC-V needs the Linux all-hart flush. Generic __clear_cache can be a no-op.
-unsafe fn flush(_addr: usize, _len: usize) {
-    #[cfg(not(target_arch = "x86_64"))]
-    unsafe {
-        #[cfg(target_arch = "aarch64")]
-        os::__clear_cache(_addr, _addr + _len);
-        #[cfg(target_arch = "riscv64")]
-        os::__riscv_flush_icache(_addr, _addr + _len, 0);
-    }
-}
-
 unsafe fn patch(addr: usize, data: u32, len: usize) {
     #[cfg(target_arch = "riscv64")]
     if len == 2 || addr & 3 != 0 {
         let half = |p, v| unsafe {
             AtomicU16::from_ptr(p as *mut u16).store(v, Release);
-            flush(addr, len);
+            // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
+            os::flush_icache(addr, len);
         };
         if len == 4 {
             // Every intermediate fetch must see a complete compressed trap.
@@ -195,7 +186,8 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
     }
     unsafe {
         arch::Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
-        flush(addr, len);
+        // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
+        os::flush_icache(addr, len);
     }
 }
 
@@ -209,9 +201,7 @@ fn decode_at_unreadable_boundary() {
         assert_eq!(mprotect(end, size, 0), 0);
         // Each suffix needs more bytes on x86. On RISC-V, 0x83 starts a 32-bit instruction.
         end.sub(3).cast::<[u8; 3]>().write([0x48, 0x83, 0x48]);
-        for k in 0..=3 {
-            assert!(decode(end as usize - k).is_err());
-        }
+        assert!((0..=3).all(|k| decode(end as usize - k).is_err()));
 
         // The second page is now readable but belongs to a different mapping.
         assert_eq!(mprotect(end, size, PROT_READ), 0);

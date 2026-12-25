@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 #[cfg(target_os = "linux")]
 pub use super::proc_maps::*;
 use core::ffi::CStr;

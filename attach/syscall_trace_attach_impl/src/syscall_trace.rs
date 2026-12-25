@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 
 use super::syscall_ffi::{self as ffi, Link, Trace};
 use super::syscall_table::*;
@@ -41,8 +42,7 @@ impl Trace {
         self.visit(key, |i, _| {
             let mut ctx = [0i32; 12];
             [ctx[1], ctx[6], ctx[11]] = [tid, tid, child];
-            let words = if key == FORK_EVENT { ctx.len() } else { 2 };
-            i.run(&mut ctx[..words]);
+            i.run(&mut ctx[..if key == FORK_EVENT { 12 } else { 2 }]);
         });
     }
 

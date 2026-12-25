@@ -14,8 +14,7 @@ pub(super) fn try_attach(addr: usize, kind: i32, cb: Callback) -> i32 {
     unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
         return_if!(data.is_null() || regs.is_null(), -os::EINVAL);
         set_result(123);
-        let callback: Callback = unsafe { core::mem::transmute(data) };
-        callback(unsafe { &*regs.cast() })
+        unsafe { core::mem::transmute::<Ptr, Callback>(data)(&*regs.cast()) }
     }
     with_attach_writer(|| unsafe {
         bpftime_trap_arm(null_mut(), run, cb as Ptr, addr as Ptr, kind)
@@ -47,7 +46,7 @@ pub(super) fn detach(id: i32) {
 }
 
 static EXITS: AtomicU64 = AtomicU64::new(0);
-
+pub(super) static HITS: AtomicU64 = AtomicU64::new(0);
 fn count_exit(_: &Regs) -> i32 {
     EXITS.fetch_add(1, Relaxed);
     0
@@ -57,7 +56,6 @@ fn reset_counts() {
     EXITS.store(0, Relaxed);
 }
 
-pub(super) static HITS: AtomicU64 = AtomicU64::new(0);
 pub(super) fn count(_: &Regs) -> i32 {
     HITS.fetch_add(1, Relaxed);
     0
@@ -68,12 +66,8 @@ pub(super) fn count(_: &Regs) -> i32 {
 pub(super) mod riscv;
 
 pub(super) fn workers(n: u64, work: impl Fn(u64) + Sync) {
-    thread::scope(|s| {
-        let work = &work;
-        for i in 0..n {
-            s.spawn(move || work(i));
-        }
-    });
+    let w = &work;
+    thread::scope(|s| (0..n).for_each(|i| _ = s.spawn(move || w(i))));
 }
 
 use common::under_load;
@@ -82,13 +76,9 @@ fn cycles(addr: usize, cb: Callback, both: bool) {
     for _ in 0..200 {
         let entry = arm(addr, ENTRY, cb);
         let leave = both.then(|| arm(addr, RETURN, count));
-        for _ in 0..200 {
-            thread::yield_now();
-        }
+        (0..200).for_each(|_| thread::yield_now());
         detach(entry);
-        if let Some(id) = leave {
-            detach(id);
-        }
+        leave.into_iter().for_each(detach);
     }
 }
 
@@ -102,13 +92,17 @@ pub(super) extern "C" fn add_one(x: u64) -> u64 {
 fn get_func_ip_reports_probe_address() {
     let _guard = REGISTRY.lock().unwrap();
     static IP: AtomicU64 = AtomicU64::new(0);
-    let addr = address(add_one);
+    let addr = add_one as Ptr as usize;
     for kind in [ENTRY, RETURN, OVERRIDE, REPLACE] {
         let id = arm(addr, kind, |_| {
-            let helpers = bpftime_runtime::helper_entries(1);
-            let entry = helpers.iter().find(|h| h.id == 173).unwrap();
-            let get_func_ip: Helper = unsafe { core::mem::transmute(entry.func) };
-            IP.store(unsafe { get_func_ip(0, 0, 0, 0, 0) }, Relaxed);
+            let entry = bpftime_runtime::helper_entries(1)
+                .iter()
+                .find(|h| h.id == 173)
+                .unwrap();
+            unsafe {
+                let get_func_ip: Helper = core::mem::transmute(entry.func);
+                IP.store(get_func_ip(0, 0, 0, 0, 0), Relaxed);
+            }
             0
         });
         add_one(41);
@@ -122,7 +116,7 @@ fn concurrent_patch() {
     let _guard = REGISTRY.lock().unwrap();
     under_load(
         |_, _| assert_eq!(add_one(42), 43),
-        || cycles(address(add_one), count, true),
+        || cycles(add_one as Ptr as usize, count, true),
     );
     assert_eq!(add_one(99), 100);
 }
@@ -136,7 +130,7 @@ extern "C" fn mix(a: u64, b: u64) -> u64 {
 #[test]
 fn hot_detach() {
     let _guard = REGISTRY.lock().unwrap();
-    let addr = mix as *const () as usize;
+    let addr = mix as Ptr as usize;
     under_load(
         |_, i| assert_eq!(mix(i, i + 1), i ^ ((i + 1) << 1)),
         || {
@@ -162,7 +156,7 @@ fn contention() {
     static SUM_ARGS: AtomicU64 = AtomicU64::new(0);
     static SUM_RET: AtomicU64 = AtomicU64::new(0);
     reset_counts();
-    let addr = mix as *const () as usize;
+    let addr = mix as Ptr as usize;
     let entry_id = arm(addr, ENTRY, |r| {
         SUM_ARGS.fetch_add(arch::arg(r, 0).unwrap(), Relaxed);
         count(r)
@@ -184,8 +178,10 @@ fn contention() {
     });
     detach(entry_id);
     detach(return_id);
-    assert_eq!(HITS.load(Relaxed), 160_000);
-    assert_eq!(EXITS.load(Relaxed), 160_000);
+    assert_eq!(
+        (HITS.load(Relaxed), EXITS.load(Relaxed)),
+        (160_000, 160_000)
+    );
     assert_eq!(SUM_ARGS.load(Relaxed), args.load(Relaxed));
     assert_eq!(SUM_RET.load(Relaxed), rets.load(Relaxed));
 }
@@ -193,7 +189,6 @@ fn contention() {
 extern "C" {
     fn malloc(size: usize) -> Ptr;
     fn free(p: Ptr);
-    fn dlsym(handle: Ptr, name: Str) -> Ptr;
 }
 #[inline(never)]
 extern "C" fn allocate(n: usize) -> Ptr {
@@ -204,7 +199,7 @@ extern "C" fn allocate(n: usize) -> Ptr {
 #[test]
 fn allocator_stress_and_slot_reuse() {
     let _guard = REGISTRY.lock().unwrap();
-    let addr = allocate as *const () as usize;
+    let addr = allocate as Ptr as usize;
     reset_counts();
     let entry_id = arm(addr, ENTRY, count);
     let return_id = arm(addr, RETURN, count_exit);
@@ -217,22 +212,22 @@ fn allocator_stress_and_slot_reuse() {
     let before = EXHAUSTED.load(Relaxed);
     for _ in 0..160 {
         workers(8, |_| {
-            for _ in 0..2 {
-                unsafe { free(allocate(32)) }
-            }
+            [(); 2]
+                .into_iter()
+                .for_each(|_| unsafe { free(allocate(32)) })
         });
     }
     detach(entry_id);
     detach(return_id);
-    assert_eq!(HITS.load(Relaxed), 2560);
-    assert_eq!(EXITS.load(Relaxed), 2560);
+    assert_eq!((HITS.load(Relaxed), EXITS.load(Relaxed)), (2560, 2560));
     assert_eq!(EXHAUSTED.load(Relaxed), before);
 }
 
 #[test]
 fn recursive_malloc() {
     let _guard = REGISTRY.lock().unwrap();
-    let addr = unsafe { dlsym(null_mut(), c"malloc".as_ptr()) } as usize;
+    let addr =
+        unsafe { bpftime_attach_common::linux::dlsym(null_mut(), c"malloc".as_ptr()) } as usize;
     assert_ne!(addr, 0);
     // Some libc entry instructions cannot be relocated.
     if unsafe { patch::decode(addr) }.is_err() {
@@ -257,15 +252,10 @@ fn recursive_malloc() {
         assert!(!p.is_null());
         free(p);
     };
-    workers(4, |_| {
-        for _ in 0..1000 {
-            once()
-        }
-    });
+    workers(4, |_| (0..1000).for_each(|_| once()));
     detach(entry_id);
     detach(return_id);
-    assert!(HITS.load(Relaxed) >= 4000);
-    assert!(EXITS.load(Relaxed) >= 4000);
+    assert!(HITS.load(Relaxed) >= 4000 && EXITS.load(Relaxed) >= 4000);
     once();
 }
 
@@ -274,14 +264,14 @@ fn reentry() {
     let _guard = REGISTRY.lock().unwrap();
     static RESULT: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
-    let addr = address(add_one);
-    let entry_id = arm(addr, ENTRY, |r| {
+    let entry_id = arm(add_one as Ptr as usize, ENTRY, |r| {
         RESULT.store(add_one(arch::arg(r, 0).unwrap() * 10), Relaxed);
         count(r)
     });
-    assert_eq!(add_one(1), 2);
-    assert_eq!(HITS.load(Relaxed), 1);
-    assert_eq!(RESULT.load(Relaxed), 11);
+    assert_eq!(
+        (add_one(1), HITS.load(Relaxed), RESULT.load(Relaxed)),
+        (2, 1, 11)
+    );
     detach(entry_id);
 }
 
@@ -293,26 +283,26 @@ fn chain_sigtrap() {
         HOST.fetch_add(1, Relaxed);
     }
     unsafe {
-        let mut action: os::SigAction = core::mem::zeroed();
-        let mut saved = core::mem::zeroed();
-        action.sa_sigaction = host as *const () as usize;
+        let (mut action, mut saved) = (os::SigAction::default(), os::SigAction::default());
+        action.sa_sigaction = host as Ptr as usize;
         action.sa_flags = os::SA_SIGINFO;
-        assert_eq!(os::sigaction(os::SIGTRAP, &action, &mut saved), 0);
+        let sa = |a: &os::SigAction, old| os::sigaction(os::SIGTRAP, (&raw const *a).cast(), old);
+        assert_eq!(sa(&action, (&raw mut saved).cast()), 0);
         HITS.store(0, Relaxed);
-        let addr = address(add_one);
-        let entry_id = arm(addr, ENTRY, count);
-        assert_eq!(add_one(1), 2);
-        assert_eq!(HITS.load(Relaxed), 1);
-        assert_eq!(HOST.load(Relaxed), 0);
+        let entry_id = arm(add_one as Ptr as usize, ENTRY, count);
+        assert_eq!(
+            (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
+            (2, 1, 0)
+        );
         os::raise(os::SIGTRAP);
-        assert_eq!(HOST.load(Relaxed), 1);
-        assert_eq!(add_one(2), 3);
-        assert_eq!(HITS.load(Relaxed), 2);
+        assert_eq!(
+            (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
+            (1, 3, 2)
+        );
         detach(entry_id);
-        assert_eq!(add_one(3), 4);
-        assert_eq!(HITS.load(Relaxed), 2);
+        assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
         os::raise(os::SIGTRAP);
         assert_eq!(HOST.load(Relaxed), 2);
-        assert_eq!(os::sigaction(os::SIGTRAP, &saved, null_mut()), 0);
+        assert_eq!(sa(&saved, null_mut()), 0);
     }
 }

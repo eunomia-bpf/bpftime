@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::{Addr, Str};
 use core::ffi::CStr;
 
@@ -56,13 +57,7 @@ pub struct DlInfo {
     pub addr: Addr,
 }
 #[cfg(target_os = "linux")]
-extern "C" {
-    pub fn dladdr(addr: Addr, info: &mut DlInfo) -> i32;
-    pub fn dl_iterate_phdr(
-        visit: unsafe extern "C" fn(&Module, usize, Addr) -> i32,
-        data: Addr,
-    ) -> i32;
-}
+pub use crate::raw::{dl_iterate_phdr, dladdr};
 
 pub struct Program {
     pub kind: usize,

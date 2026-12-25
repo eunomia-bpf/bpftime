@@ -41,8 +41,7 @@ enum Query {
     Contains(usize, bool),
 }
 
-extern "C" fn visit(details: &&Range, query: &mut Query) -> i32 {
-    let [base, size] = **details;
+extern "C" fn visit(&&[base, size]: &&Range, query: &mut Query) -> i32 {
     match query {
         Query::Contains(addr, found) => {
             *found = *addr >= base && *addr - base < size;
@@ -60,11 +59,11 @@ impl Manager {
     pub fn main_range(&self) -> Option<(usize, usize)> {
         // The main module is borrowed from Gum for the process lifetime.
         unsafe {
-            let module = gum_process_get_main_module()?;
-            let base = gum_module_get_range(module)?.as_ref()[0];
-            let mut ranges = Query::Extent(usize::MAX, 0);
-            gum_module_enumerate_ranges(module, 1, visit, &mut ranges);
-            match ranges {
+            let m = gum_process_get_main_module()?;
+            let base = gum_module_get_range(m)?.as_ref()[0];
+            let mut r = Query::Extent(usize::MAX, 0);
+            gum_module_enumerate_ranges(m, 1, visit, &mut r);
+            match r {
                 Query::Extent(lo, hi) if base != 0 && hi > lo => Some((base, hi - lo)),
                 _ => None,
             }
@@ -77,22 +76,26 @@ impl Manager {
 fn resolve(module: &mut [u8], key: &CStr) -> Result<usize, i32> {
     let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
     let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
-    let m = unsafe {
+    unsafe {
         let main = gum_process_get_main_module().ok_or(-2)?;
         let exe = nonempty(gum_module_get_path(main)).ok_or(-2)?;
-        let is_main = name.is_empty() || same_file(name, exe);
-        let path = if is_main { exe } else { name }.as_ptr();
-        gum_module_load(path, null_mut())
+        let path = if name.is_empty() || same_file(name, exe) {
+            exe
+        } else {
+            name
+        }
+        .as_ptr();
+        let m = gum_module_load(path, null_mut())
             .or_else(|| gum_process_find_module_by_name(path))
-            .ok_or(-2)?
-    };
-    let base = unsafe { gum_module_get_range(m.0).ok_or(-2)?.as_ref()[0] };
-    return_if!(base == 0, Err(-2));
-    let pc = base.checked_add(offset).ok_or(-2)?;
-    let mut query = Query::Contains(pc, false);
-    unsafe { gum_module_enumerate_ranges(m.0, 1, visit, &mut query) };
-    return_if!(matches!(query, Query::Contains(_, true)), Ok(pc));
-    Err(-2)
+            .ok_or(-2)?;
+        let base = gum_module_get_range(m.0).ok_or(-2)?.as_ref()[0];
+        return_if!(base == 0, Err(-2));
+        let pc = base.checked_add(offset).ok_or(-2)?;
+        let mut query = Query::Contains(pc, false);
+        gum_module_enumerate_ranges(m.0, 1, visit, &mut query);
+        return_if!(matches!(query, Query::Contains(_, true)), Ok(pc));
+        Err(-2)
+    }
 }
 
 pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {

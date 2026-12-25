@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#![deny(unsafe_code)]
 // Short-circuit validation without evaluating the error path on success.
 #[doc(hidden)]
 #[macro_export]
@@ -24,14 +25,14 @@ macro_rules! some_or_return {
     };
 }
 
-mod tls;
-pub use tls::process_attach_callbacks_suppressed;
-#[cfg(target_os = "linux")]
 #[macro_use]
-pub mod sys;
+pub mod raw;
+#[cfg(target_os = "linux")]
+pub use raw as sys;
+pub use raw::{process_attach_callbacks_suppressed, register_helpers, Helper};
 pub mod elf;
 #[cfg(target_os = "linux")]
-pub mod linux;
+pub use raw as linux;
 pub mod maps;
 pub mod target;
 #[cfg(all(target_os = "linux", feature = "uprobe"))]
@@ -41,27 +42,6 @@ pub type Str = *const core::ffi::c_char;
 pub type Path = [u8; 4096];
 #[cfg(target_os = "linux")]
 type Id = [u64; 3];
-
-pub type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-
-/// # Safety
-/// The registration callback must accept the supplied context and helper addresses.
-#[allow(unsafe_code)]
-pub unsafe fn register_helpers(
-    reg: unsafe extern "C" fn(Addr, u32, Str, Addr) -> i32,
-    ctx: Addr,
-    [arg, ret, value]: [Helper; 3],
-) -> i32 {
-    for (id, name, f) in [
-        (183, c"bpf_get_func_arg", arg),
-        (184, c"bpf_get_func_ret_id", ret),
-        (186, c"bpf_get_retval", value),
-    ] {
-        let rc = unsafe { reg(ctx, id, name.as_ptr(), f as Addr) };
-        return_if!(rc != 0, rc);
-    }
-    0
-}
 
 // The loader and VM must agree on which programs bypass host compilation.
 pub fn device_program(name: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
@@ -99,9 +79,7 @@ pub use linux::LongPath;
 #[test]
 fn maps_window_handles_short_reads_and_long_paths() {
     let mut input = [b'x'; 1610];
-    for i in [4, 1545, 1609] {
-        input[i] = b'\n';
-    }
+    let _ = [4, 1545, 1609].map(|i| input[i] = b'\n');
     let mut remaining = &input[..];
     let mut lengths = [0; 3];
     let mut line = 0;

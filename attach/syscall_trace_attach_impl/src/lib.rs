@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![deny(unsafe_code)]
 #![no_std]
 #![cfg(target_os = "linux")]
 extern crate bpftime_runtime;

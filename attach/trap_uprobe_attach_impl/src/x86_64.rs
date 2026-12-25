@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 pub(crate) type Regs = [u64; 21];
 pub(crate) type Gprs = [u64; 23];
 pub(crate) type Word = core::sync::atomic::AtomicU8;
@@ -15,8 +16,7 @@ pub(crate) const ARGS: &[usize] = &[14, 13, 12, 11, 9, 8];
 pub(crate) fn snapshot(r: Gprs) -> Regs {
     let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, ip, flags, cs, ..] =
         r;
-    let ss = cs >> 48;
-    let cs = cs & 0xffff;
+    let (ss, cs) = (cs >> 48, cs & 0xffff);
     [
         r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, cs, flags, sp, ss,
     ]

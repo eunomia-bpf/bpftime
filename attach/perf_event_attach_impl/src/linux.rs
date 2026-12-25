@@ -582,7 +582,8 @@ fn open_event(tid: i32, fields: [u64; 6]) -> Result<OwnedFd, i32> {
     let [config, rate, sample, flags, mask, size] = fields;
     let kind = 1 | (96 << 32);
     let attr = [kind, config, rate, sample, 0, flags, 0, 0, 0, 0, mask, size];
-    sys::perf_event_open(tid, &attr)
+    let fd = unsafe { sys::perf_event_open(&attr, tid, -1, -1, 8) } as i32;
+    unsafe { OwnedFd::from_raw(fd) }.ok_or(fd)
 }
 const X86: bool = cfg!(target_arch = "x86_64");
 const MASK: u64 = if X86 { 0xff0fff } else { (1 << 33) - 1 };

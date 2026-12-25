@@ -10,12 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 #[path = "x86.rs"]
 mod x86;
 
-extern "C" {
-    fn getenv(name: Str) -> Str;
-    fn dlsym(handle: Addr, name: Str) -> Addr;
-    fn dlopen(name: Str, flags: i32) -> Addr;
-    fn dlmopen(ns: isize, name: Str, flags: i32) -> Addr;
-}
+use bpftime_attach_common::linux::{dlmopen, dlopen, dlsym, getenv};
 
 // Keep the two exported TLS slots even on architectures without a trampoline.
 core::arch::global_asm!(
