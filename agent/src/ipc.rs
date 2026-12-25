@@ -8,10 +8,10 @@ const MAX: usize = 16384;
 const REFRESH_PREFIX: &[u8] = b"refresh ";
 
 // A failed start can retry. Shutdown permanently closes admission.
-const AVAILABLE: i32 = -1;
-const STOPPED: i32 = -2;
+pub(super) const AVAILABLE: i32 = -1;
+pub(super) const STOPPED: i32 = -2;
 
-static LISTENER: AtomicI32 = AtomicI32::new(AVAILABLE);
+pub(super) static LISTENER: AtomicI32 = AtomicI32::new(AVAILABLE);
 
 type Worker = extern "C" fn(Ptr) -> Ptr;
 
@@ -23,7 +23,7 @@ unsafe extern "C" {
     safe fn usleep(us: u32) -> i32;
 }
 
-fn socket(server: bool) -> Option<OwnedFd> {
+pub(super) fn socket(server: bool) -> Option<OwnedFd> {
     // Block in accept4 while idle. Only the forwarding client uses SOCK_NONBLOCK.
     let flags = 1 | O_CLOEXEC | if server { 0 } else { 0x800 };
     let fd = unsafe { OwnedFd::from_raw(linux!(41, 198, 1, flags, 0, 0, 0, 0) as i32) }?;
@@ -156,17 +156,4 @@ pub(super) fn start_agent_ipc() -> bool {
     return_if!(rc != 0, false);
     unsafe { pthread_detach(tid) };
     true
-}
-
-#[test]
-fn bind_failure_allows_retry() {
-    let occupied = socket(true).unwrap();
-    assert!(!start_agent_ipc());
-    assert_eq!(LISTENER.load(Acquire), AVAILABLE);
-    drop(occupied);
-    assert!(start_agent_ipc());
-    stop_agent_ipc();
-    assert!(!start_agent_ipc());
-    assert_eq!(LISTENER.load(Acquire), STOPPED);
-    assert!(socket(false).is_none());
 }
