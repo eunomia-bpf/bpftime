@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use crate::patch::Instruction;
 
 pub type Regs = [u64; 32];

@@ -2,26 +2,6 @@
 #![allow(unsafe_code)]
 pub(crate) const COUNT: usize = 512;
 
-// Rust cannot dereference a null pointer, even when page zero is mapped.
-// The destination must be writable for COUNT NOPs and the entire jump.
-pub(crate) unsafe fn write_page(page: *mut u8, jump: &[u8; 13]) {
-    unsafe {
-        core::arch::asm!("rep stosb", "mov rcx, 13", "rep movsb",
-        inout("rdi") page => _, inout("rcx") COUNT => _,
-        in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
-    };
-}
-
-#[test]
-fn page_zero_layout() {
-    let mut page = [0; 4096];
-    let jump = [0x50, 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xe0];
-    unsafe { write_page(page.as_mut_ptr(), &jump) };
-    assert_eq!(&page[..COUNT], &[0x90; COUNT]);
-    assert_eq!(&page[COUNT..COUNT + 13], &jump);
-    assert_eq!(page[COUNT + 13], 0);
-}
-
 // Keep the syscall ABI and initial-exec recursion guard in one assembly block.
 #[cfg(not(test))]
 core::arch::global_asm!(

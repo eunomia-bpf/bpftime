@@ -36,8 +36,7 @@ fn resolve_tracepoints_and_probes() {
             assert_eq!((p.nr, p.enter), (nr, enter));
         }
         let path = CString::new(format!("/sys/kernel/tracing/events/{name}/id")).unwrap();
-        let id = read_id(&path, tracefs_available()).unwrap();
-        let p = parse(&id.to_string()).unwrap();
+        let p = parse(&read_id(&path, tracefs_available()).unwrap().to_string()).unwrap();
         assert_eq!((p.nr, p.enter, p.event), (nr, enter, kind));
     }
     for (name, abi) in [
@@ -50,9 +49,8 @@ fn resolve_tracepoints_and_probes() {
         let call = name.rsplit('_').next().unwrap();
         assert_eq!((p.nr, p.abi), (number(call), abi));
     }
-    for bad in ["", "not-a-tracepoint", "123suffix"] {
-        assert!(matches!(parse(bad), Err(-22)));
-    }
+    let bad = ["", "not-a-tracepoint", "123suffix"];
+    assert!(bad.into_iter().all(|s| matches!(parse(s), Err(-22))));
 }
 
 struct Fixture<'a, F> {
@@ -165,16 +163,14 @@ fn direct_arguments_and_accept_alias() {
         let record = |i, b: &[u8]| frames.borrow_mut().push((i, words(b)));
         let t = trace(&record);
         let ids = [8, 9].map(|kind| attach(&t, kind, p));
-        let numbers = [p.nr, ACCEPT];
-        let calls = &numbers[..if p.abi == 4 && ACCEPT >= 0 { 2 } else { 1 }];
+        let calls = &[p.nr, ACCEPT][..if p.abi == 4 && ACCEPT >= 0 { 2 } else { 1 }];
         let mut originals = 0;
         for (i, &nr) in calls.iter().enumerate() {
             let result = t.dispatch(&call(nr), || {
                 originals += 1;
                 originals
             });
-            assert_eq!(result, i as i64 + 1);
-            assert_eq!(originals, result);
+            assert_eq!((result, originals), (i as i64 + 1, result));
             let frames = frames.take();
             let [(enter, r), (exit, ret)] = frames.as_array::<2>().unwrap();
             assert_eq!((*enter, *exit), (0, 1));
@@ -192,16 +188,14 @@ fn direct_arguments_and_accept_alias() {
             }
         }
         ids.into_iter().for_each(|id| detach(&t, id));
-        for &nr in calls {
-            t.dispatch(&call(nr), || 0);
-        }
+        calls.iter().for_each(|&nr| _ = t.dispatch(&call(nr), || 0));
         assert!(frames.take().is_empty());
     }
 }
 
 #[test]
 fn lifecycle_contexts_and_errno() {
-    let errno = unsafe { &*__errno_location() };
+    let errno = bpftime_attach_common::linux::errno_slot();
     let events = RefCell::new(Vec::new());
     let record = |i, b: &[u8]| {
         events.borrow_mut().push((i, b.to_vec()));
@@ -229,7 +223,7 @@ fn lifecycle_contexts_and_errno() {
 
 #[test]
 fn overrides_and_failed_exit_preserve_errno() {
-    let errno = unsafe { &*__errno_location() };
+    let errno = bpftime_attach_common::linux::errno_slot();
     for phase in [Some(true), Some(false), None] {
         let calls = RefCell::new(Vec::new());
         let mut originals = 0;
@@ -259,8 +253,7 @@ fn overrides_and_failed_exit_preserve_errno() {
             originals += 1;
             1
         });
-        assert_eq!(errno.get(), 16);
-        assert_eq!(result, phase.map_or(1, |_| 42));
+        assert_eq!((errno.get(), result), (16, phase.map_or(1, |_| 42)));
         assert_eq!(originals, i32::from(phase != Some(true)));
         let expected: &[usize] = if phase.is_some() { &[0] } else { &[0, 1] };
         assert_eq!(calls.take(), expected);
@@ -301,9 +294,7 @@ fn detach_reports_busy_while_callback_is_pinned() {
         unsafe { t.attach(2, DEFAULT, (extra, null_mut())) },
         -linux::ENOSPC
     );
-    for id in ids {
-        detach(&t, id);
-    }
+    ids.into_iter().for_each(|id| detach(&t, id));
     detach(&t, next);
 }
 
@@ -324,12 +315,14 @@ fn reentry_detach_and_trampoline_teardown() {
         nested.borrow_mut().push(n);
         if n == 3 {
             let key = id.get();
-            with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY));
-            thread::spawn(move || {
-                with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY))
-            })
-            .join()
-            .unwrap();
+            let check = move || unsafe {
+                assert_eq!(
+                    CURRENT.load(Acquire).as_ref().unwrap().detach(key),
+                    -linux::EBUSY
+                );
+            };
+            check();
+            thread::spawn(check).join().unwrap();
         }
     };
     assert!(CURRENT.load(Acquire).is_null());
@@ -337,8 +330,7 @@ fn reentry_detach_and_trampoline_teardown() {
     id.set(attach(&t, 2, DEFAULT));
     CURRENT.store(&raw mut t.trace, Release);
     assert_eq!(CURRENT.load(Acquire), &raw mut t.trace);
-    assert_eq!(dispatch(), 2);
-    assert_eq!(CALLS.load(Relaxed), 2);
+    assert_eq!((dispatch(), CALLS.load(Relaxed)), (2, 2));
     assert_eq!(*nested.borrow(), [1]);
     assert_eq!(dispatch(), 4);
     detach(&t, id.get());
@@ -346,8 +338,7 @@ fn reentry_detach_and_trampoline_teardown() {
     assert_eq!(nested.take(), [1, 3]);
     bpftime_trace_end();
     assert!(CURRENT.load(Acquire).is_null());
-    assert_eq!(dispatch(), 6);
-    assert_eq!(CALLS.load(Relaxed), 6);
+    assert_eq!((dispatch(), CALLS.load(Relaxed)), (6, 6));
     ORIGINAL.store(null_mut(), Release);
     assert_eq!(dispatch(), -38);
 }

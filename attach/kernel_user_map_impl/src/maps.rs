@@ -14,8 +14,6 @@ pub(super) const EPERM: i32 = 1;
 #[cfg(test)]
 pub(super) use tests::{bpf_map_lookup_elem, libbpf_num_possible_cpus, open};
 unsafe extern "C" {
-    pub(super) safe fn getpid() -> i32;
-    fn __errno_location() -> *const i32;
     fn bpf_obj_get_info_by_fd(fd: i32, info: &mut Info, size: &mut u32) -> i32;
     fn bpf_prog_test_run_opts(fd: i32, opts: &mut RunOpts) -> i32;
     #[cfg(not(test))]
@@ -27,9 +25,6 @@ unsafe extern "C" {
     fn bpf_map_update_elem(fd: i32, key: Key, value: Key, flags: u64) -> i32;
     fn bpf_map_delete_elem(fd: i32, key: Key) -> i32;
     fn bpf_map_get_next_key(fd: i32, key: Key, out: *mut u8) -> i32;
-}
-pub(super) fn errno() -> i32 {
-    unsafe { *__errno_location() }
 }
 #[cfg(not(test))]
 pub(super) fn open(id: i32) -> Result<Fd, i32> {
@@ -168,8 +163,9 @@ impl Local {
         let h = self.handle.load(SeqCst);
         return_if!(h == BUSY, Err(-EBUSY));
         return_if!(h != 0 && (h >> 32) as i32 == id, Ok((h as u32 - 1) as i32));
-        let claim = self.handle.compare_exchange(h, BUSY, SeqCst, Acquire);
-        claim.map_err(|_| -EBUSY)?;
+        self.handle
+            .compare_exchange(h, BUSY, SeqCst, Acquire)
+            .map_err(|_| -EBUSY)?;
         if h != 0 && self.users.load(SeqCst) > 1 {
             self.handle.store(h, Release);
             return Err(-EBUSY);
@@ -194,14 +190,17 @@ impl Map {
             return_if!(self.ty != ARRAY, Ok(fd));
             let raw = fd.as_raw();
             if let Some([_, _, _, size, count, flags]) = query(raw) {
-                let mut array = EMPTY;
-                array.size = Some(size);
-                array.count = count;
-                array.readonly = flags & 128 != 0; // BPF_F_RDONLY_PROG
+                let readonly = flags & 128 != 0; // BPF_F_RDONLY_PROG
                 let len = stride(size) * count as usize; // u32 operands fit LP64
-                let prot = if array.readonly { 1 } else { 3 };
-                array.region = unsafe { MappedRegion::map(0, len, prot, 1, raw) }
+                let prot = if readonly { 1 } else { 3 };
+                let region = unsafe { MappedRegion::map(0, len, prot, 1, raw) }
                     .filter(|m| !m.as_ptr().is_null());
+                let array = Array {
+                    region,
+                    size: Some(size),
+                    count,
+                    readonly,
+                };
                 unsafe { *local.array.get() = array };
             }
             Ok(fd)
@@ -356,13 +355,9 @@ pub(super) mod tests {
     extern crate std;
     use super::*;
     use core::ffi::c_void;
-    use std::{
-        fs::File,
-        io::{Read, Write},
-        os::fd::{AsRawFd, FromRawFd, IntoRawFd},
-        sync::Barrier,
-        thread,
-    };
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    use std::{fs::File, sync::Barrier, thread};
 
     const HASH: i32 = 1001;
 
@@ -383,8 +378,7 @@ pub(super) mod tests {
 
     pub(crate) fn open(id: i32) -> Result<Fd, i32> {
         let (_, path) = DEVICES.into_iter().find(|d| d.0 == id).ok_or(-ENOENT)?;
-        let file = File::open(path).unwrap();
-        Ok(unsafe { Fd::from_raw(file.into_raw_fd()) }.unwrap())
+        Ok(unsafe { Fd::from_raw(File::open(path).unwrap().into_raw_fd()) }.unwrap())
     }
 
     fn attr(ty: i32, value_size: u32, max_ents: u32) -> Attr {
@@ -403,20 +397,13 @@ pub(super) mod tests {
 
     // Echo the key via a kernel copy so a bad address produces a real EFAULT.
     pub(crate) unsafe fn bpf_map_lookup_elem(_: i32, key: Key, value: *mut u8) -> i32 {
+        type Iov = [usize; 2];
         extern "C" {
-            fn process_vm_readv(
-                pid: i32,
-                dst: &[usize; 2],
-                n: usize,
-                src: &[usize; 2],
-                m: usize,
-                flags: usize,
-            ) -> isize;
+            fn process_vm_readv(pid: i32, d: &Iov, n: usize, s: &Iov, m: usize, f: usize) -> isize;
         }
         let len = VALUE_SIZE.get().1;
         let dst = [value as usize, len];
-        let src = [key as usize, len];
-        let rc = unsafe { process_vm_readv(getpid(), &dst, 1, &src, 1, 0) };
+        let rc = unsafe { process_vm_readv(getpid(), &dst, 1, &[key as usize, len], 1, 0) };
         -i32::from(rc != len as isize)
     }
 
@@ -433,10 +420,8 @@ pub(super) mod tests {
                 (HOOKS.after_fork)();
                 _exit(i32::from(!check()));
             }
-            assert!(pid > 0);
             let mut status = 0;
-            assert_eq!(waitpid(pid, &mut status, 0), pid);
-            assert_eq!(status, 0);
+            assert!(pid > 0 && waitpid(pid, &mut status, 0) == pid && status == 0);
         }
     }
 
@@ -465,8 +450,7 @@ pub(super) mod tests {
             assert!(width.is_multiple_of(8));
             let map = AtomicPtr::new(p);
             run(m, &|key| {
-                let dst = (HOOKS.lookup)(ty, map.load(Relaxed), key);
-                let words = dst.cast::<AtomicU64>();
+                let words = (HOOKS.lookup)(ty, map.load(Relaxed), key).cast::<AtomicU64>();
                 (!words.is_null() && words.is_aligned())
                     .then(|| core::slice::from_raw_parts(words, width / 8))
             });
@@ -514,8 +498,7 @@ pub(super) mod tests {
                 assert!(get(bad.cast()).is_none());
                 assert_eq!(errno(), EFAULT);
             }
-            assert_eq!(m.cursor.load(Relaxed), 1);
-            assert_eq!(live[0].load(Relaxed), key);
+            assert_eq!((m.cursor.load(Relaxed), live[0].load(Relaxed)), (1, key));
         });
     }
 
@@ -588,8 +571,7 @@ pub(super) mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(query(fd).unwrap()[1], 41);
-        assert_eq!(INFO_FD.take(), Some(fd));
+        assert_eq!((query(fd).unwrap()[1], INFO_FD.take()), (41, Some(fd)));
         drop(pin);
         assert_eq!(LOCAL[12].handle.load(Acquire), 0);
         assert_eq!(INFO_FD.take(), Some(fd));
