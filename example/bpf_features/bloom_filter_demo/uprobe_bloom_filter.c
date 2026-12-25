@@ -14,6 +14,7 @@
 #include <sys/syscall.h>
 #include <linux/bpf.h>
 #include "uprobe_bloom_filter.skel.h"
+#include "../../common/bpftime_example.h"
 
 #define warn(...) fprintf(stderr, __VA_ARGS__)
 
@@ -25,19 +26,6 @@
 #define STAT_SYSTEM_EVENTS 4
 #define STAT_BLOOM_HITS 5
 #define STAT_BLOOM_MISSES 6
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile sig_atomic_t stop;
-
-static void sig_int(int signo)
-{
-	stop = 1;
-}
 
 // Get statistics data
 static uint64_t get_stat(int stats_fd, uint32_t index)
@@ -151,7 +139,8 @@ int main(int argc, char **argv)
 	int err;
 	int bloom_fd, stats_fd;
 
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_verbose = true;
+	libbpf_set_print(bpftime_example_libbpf_print_fn);
 
 	skel = uprobe_bloom_filter_bpf__open();
 	if (!skel) {
@@ -188,14 +177,14 @@ int main(int argc, char **argv)
 	printf("Please start target program to trigger bloom filter test\n");
 	printf("Press Ctrl+C to stop monitoring\n\n");
 
-	if (signal(SIGINT, sig_int) == SIG_ERR) {
+	if (signal(SIGINT, bpftime_example_sig_handler) == SIG_ERR) {
 		warn("Cannot set signal handler\n");
 		err = 1;
 		goto cleanup;
 	}
 
 	int iteration = 0;
-	while (!stop) {
+	while (!bpftime_example_exiting) {
 		iteration++;
 
 		// Display statistics every 5 seconds

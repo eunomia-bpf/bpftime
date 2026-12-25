@@ -18,6 +18,7 @@
 #include <inttypes.h>
 #include <errno.h>
 #include "./.output/host_map_test.skel.h"
+#include "../../common/bpftime_example.h"
 
 #define warn(...) fprintf(stderr, __VA_ARGS__)
 
@@ -42,19 +43,6 @@ static uint64_t get_gpu_thread_count(void)
 #ifndef HOST_MAP_MAX_ENTRIES
 #define HOST_MAP_MAX_ENTRIES 10
 #endif
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 static int print_stat(struct host_map_test_bpf *obj)
 {
@@ -192,11 +180,10 @@ int main(int argc, char **argv)
 	printf("      Per-thread storage in Host memory, each thread has its own slot\n");
 
 	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_setup(true, true);
 
 	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	
 
 	/* Load and verify BPF application */
 	skel = host_map_test_bpf__open();
@@ -222,7 +209,7 @@ int main(int argc, char **argv)
 	printf("Run vec_add with bpftime agent in another terminal.\n");
 	printf("Press Ctrl-C to exit.\n\n");
 
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		sleep(1);
 		print_stat(skel);
 	}

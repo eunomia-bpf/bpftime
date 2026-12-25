@@ -11,13 +11,8 @@
 #include <bpf/bpf.h>
 #include "usm_file_deny.h"
 #include "usm_file_deny.skel.h"
+#include "../common/bpftime_example.h"
 
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 int main(int argc, char **argv)
 {
@@ -29,8 +24,7 @@ int main(int argc, char **argv)
 	int err;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	bpftime_example_setup_signals(true);
 
 	skel = usm_file_deny_bpf__open_and_load();
 	if (!skel) {
@@ -60,7 +54,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to attach BPF skeleton\n");
 		goto cleanup;
 	}
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		__u32 zero = 0;
 		__u64 count = 0;
 

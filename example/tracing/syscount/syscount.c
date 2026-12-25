@@ -11,6 +11,7 @@
 #include <bpf/bpf.h>
 #include "syscount.h"
 #include "syscount.skel.h"
+#include "../../common/bpftime_example.h"
 #include "errno_helpers.h"
 #include "syscall_helpers.h"
 
@@ -97,14 +98,6 @@ static int get_int(const char *arg, int *ret, int min, int max)
 	if (ret)
 		*ret = val;
 	return 0;
-}
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
-{
-	if (level == LIBBPF_DEBUG && !env.verbose)
-		return 0;
-
-	return vfprintf(stderr, format, args);
 }
 
 static int compar_count(const void *dx, const void *dy)
@@ -400,7 +393,8 @@ int main(int argc, char **argv)
 		goto free_names;
 	}
 
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_verbose = env.verbose;
+	libbpf_set_print(bpftime_example_libbpf_print_fn);
 
 	obj = syscount_bpf__open_opts(&open_opts);
 	if (!obj) {

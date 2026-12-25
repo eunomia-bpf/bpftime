@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include "./.output/tailcall_minimal.skel.h"
+#include "../../common/bpftime_example.h"
 #include <inttypes.h>
 #include <dlfcn.h>
 #include <gnu/lib-names.h>
@@ -97,19 +98,6 @@
 # endif
 #endif
 
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
-
 static long my_bpf_syscall(long cmd, union bpf_attr *attr, unsigned long size)
 {
 	void* libc_handle = dlopen(LIBC_SO, RTLD_LAZY);
@@ -190,11 +178,10 @@ int main(int argc, char **argv)
 	int err;
 
 	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_setup(true, true);
 
 	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	
 
 	/* Load and verify BPF application */
 	skel = tailcall_minimal_bpf__open();
@@ -225,7 +212,7 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 	unsigned i = 0;
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		sleep(1);
 		i++;
 		printf("See /sys/kernel/debug/tracing/trace_pipe for output (%u)\n",

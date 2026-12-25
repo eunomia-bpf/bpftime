@@ -6,12 +6,7 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <unistd.h>
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
+#include "../common/bpftime_example.h"
 
 int main(int argc, char **argv)
 {
@@ -21,7 +16,8 @@ int main(int argc, char **argv)
 				  "\n");
 		return 1;
 	}
-    libbpf_set_print(libbpf_print_fn);
+    bpftime_example_verbose = true;
+    libbpf_set_print(bpftime_example_libbpf_print_fn);
 	LIBBPF_OPTS(bpf_object_open_opts , opts,
 	);
 	if (argc == 4)

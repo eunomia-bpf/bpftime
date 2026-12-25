@@ -5,76 +5,8 @@
 
 set -e
 
-# Color definitions
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-# Print colored messages
-print_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
-}
-
-print_success() {
-    echo -e "${GREEN}[SUCCESS]${NC} $1"
-}
-
-print_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# Check dependencies
-check_dependencies() {
-    print_info "Checking dependencies..."
-
-    if ! command -v clang &>/dev/null; then
-        print_error "clang is not installed"
-        exit 1
-    fi
-
-    if ! command -v llvm-strip &>/dev/null; then
-        print_error "llvm-strip is not installed"
-        exit 1
-    fi
-
-    # Check bpftime build files
-    if [[ ! -f "../../build/syscall-server/libbpftime-syscall-server.so" ]]; then
-        print_warning "bpftime server library file not found"
-        print_info "Please run 'make build' in bpftime root directory first"
-        exit 1
-    fi
-
-    if [[ ! -f "../../build/agent/libbpftime-agent.so" ]]; then
-        print_warning "bpftime agent library file not found"
-        print_info "Please run 'make build' in bpftime root directory first"
-        exit 1
-    fi
-
-    print_success "Dependencies check completed"
-}
-
-# Build project
-build_project() {
-    print_info "Building project..."
-
-    if ! make clean; then
-        print_error "Clean failed"
-        exit 1
-    fi
-
-    if ! make; then
-        print_error "Build failed"
-        exit 1
-    fi
-
-    print_success "Build completed"
-}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/run_common.sh"
 
 # Check build status
 check_build_status() {
@@ -199,13 +131,6 @@ show_usage() {
     echo "Other scripts:"
     echo "  ./run_queue_demo.sh  - Dedicated Queue functionality test"
     echo "  ./run_stack_demo.sh  - Dedicated Stack functionality test"
-}
-
-# Clean function
-clean_project() {
-    print_info "Cleaning project..."
-    make clean
-    print_success "Clean completed"
 }
 
 # Main function

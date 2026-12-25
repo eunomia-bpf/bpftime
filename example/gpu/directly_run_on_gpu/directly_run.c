@@ -14,22 +14,10 @@
 #include <stdlib.h>
 #include <errno.h>
 #include "directly_run.skel.h"
+#include "../../common/bpftime_example.h"
 #include <inttypes.h>
 
 #define warn(...) fprintf(stderr, __VA_ARGS__)
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 int main(int argc, char **argv)
 {
@@ -37,11 +25,10 @@ int main(int argc, char **argv)
 	int err;
 
 	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_setup(true, true);
 
 	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	
 
 	/* Load and verify BPF application */
 	skel = directly_run_bpf__open();
@@ -142,7 +129,7 @@ int main(int argc, char **argv)
         int fd_gemmC = bpf_map__fd(skel->maps.gemm_C);
         uint32_t key0 = 0;
         for (;;) {
-            if (exiting) break;
+            if (bpftime_example_exiting) break;
             /* VecAdd: print C[0] */
             if (fd_vecC >= 0) {
                 uint32_t val32 = 0;

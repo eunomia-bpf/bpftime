@@ -9,14 +9,8 @@
 #include <unistd.h>
 #include <stdint.h>
 #include "./.output/gpu_shared_map.skel.h"
+#include "../../common/bpftime_example.h"
 #define warn(...) fprintf(stderr, __VA_ARGS__)
-
-static volatile int exiting;
-
-static void sig_handler(int sig)
-{
-	exiting = 1;
-}
 
 int main()
 {
@@ -25,8 +19,7 @@ int main()
 
 	libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	bpftime_example_setup_signals(true);
 
 	skel = gpu_shared_map_bpf__open();
 	if (!skel) {
@@ -46,7 +39,7 @@ int main()
 
 	// Observe-only: no server-side writeback; rely on agent/device-side
 	// updates
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		uint32_t key = 0;
 		uint64_t value = 0;
 		int mapfd = bpf_map__fd(skel->maps.counter);

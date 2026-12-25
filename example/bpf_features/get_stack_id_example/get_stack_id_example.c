@@ -10,22 +10,10 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include "get_stack_id_example.skel.h"
+#include "../../common/bpftime_example.h"
 #include "./get_stack_id_example.h"
 
 #define MAX_STACK_DEPTH 20
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
 
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
@@ -72,11 +60,10 @@ int main(int argc, char **argv)
 	struct ring_buffer *rb = NULL;
 
 	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_setup(true, true);
 
 	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	
 
 	/* Load and verify BPF application */
 	skel = get_stack_id_example_bpf__open();
@@ -113,7 +100,7 @@ int main(int argc, char **argv)
 
 	/* Process events */
 	printf("Successfully started! Tracing malloc/free in ./victim...\n");
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		err = ring_buffer__poll(rb, 100 /* timeout, ms */);
 		if (err == -EINTR) {
 			err = 0;

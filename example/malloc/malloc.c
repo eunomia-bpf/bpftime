@@ -1,45 +1,19 @@
 // SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
 /* Copyright (c) 2020 Facebook */
-#include <signal.h>
-#include <stdio.h>
-#include <time.h>
-#include <stdint.h>
-#include <sys/resource.h>
-#include <bpf/libbpf.h>
-#include <bpf/bpf.h>
-#include <unistd.h>
-#include <stdlib.h>
-#include "malloc.skel.h"
 #include <inttypes.h>
+#include "malloc.skel.h"
+#include "../common/bpftime_example.h"
 #define warn(...) fprintf(stderr, __VA_ARGS__)
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 static int print_stat(struct malloc_bpf *obj)
 {
-	time_t t;
-	struct tm *tm;
 	char ts[16];
 	uint32_t key, *prev_key = NULL;
 	uint64_t value;
 	int err = 0;
 	int fd = bpf_map__fd(obj->maps.libc_malloc_calls_total);
 
-	time(&t);
-	tm = localtime(&t);
-	strftime(ts, sizeof(ts), "%H:%M:%S", tm);
-
+	bpftime_example_format_timestamp(ts, sizeof(ts));
 	printf("%-9s\n", ts);
 
 	while (1) {
@@ -78,26 +52,10 @@ int main(int argc, char **argv)
 	struct malloc_bpf *skel;
 	int err;
 
-	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
-
-	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
-
-	/* Load and verify BPF application */
-	skel = malloc_bpf__open();
-	if (!skel) {
-		fprintf(stderr, "Failed to open and load BPF skeleton\n");
-		return 1;
-	}
-
-	/* Load & verify BPF programs */
-	err = malloc_bpf__load(skel);
-	if (err) {
-		fprintf(stderr, "Failed to load and verify BPF skeleton\n");
-		goto cleanup;
-	}
+	(void)argc;
+	(void)argv;
+	bpftime_example_setup(true, true);
+	BPFTIME_EXAMPLE_OPEN_LOAD(malloc_bpf, skel, err, cleanup);
 	LIBBPF_OPTS(bpf_uprobe_opts, attach_opts, .func_name = "malloc",
 		    .retprobe = false);
 	struct bpf_link *attach = bpf_program__attach_uprobe_opts(
@@ -107,13 +65,11 @@ int main(int argc, char **argv)
 		err = -1;
 		goto cleanup;
 	}
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		sleep(1);
 		print_stat(skel);
 	}
 cleanup:
-	/* Clean up */
 	malloc_bpf__destroy(skel);
-
 	return err < 0 ? -err : 0;
 }

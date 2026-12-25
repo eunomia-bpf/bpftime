@@ -13,6 +13,7 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include "file_access_filter.skel.h"
+#include "../../common/bpftime_example.h"
 
 // Type definitions
 typedef uint32_t u32;
@@ -37,19 +38,6 @@ struct event_data {
 	u32 allowed;
 };
 
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
 int main(int argc, char **argv)
 {
 	struct file_access_filter_bpf *skel;
@@ -59,7 +47,8 @@ int main(int argc, char **argv)
 	printf("====================================\n\n");
 
 	// Set up libbpf errors and debug info callback
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_verbose = true;
+	libbpf_set_print(bpftime_example_libbpf_print_fn);
 
 	// Bump RLIMIT_MEMLOCK to allow BPF sub-system to do anything
 	struct rlimit rlim_new = {
@@ -81,8 +70,7 @@ int main(int argc, char **argv)
 	}
 
 	// Clean up handler
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	bpftime_example_setup_signals(true);
 
 	// Open and load BPF application
 	skel = file_access_filter_bpf__open();
@@ -148,7 +136,7 @@ int main(int argc, char **argv)
 	printf("Press Ctrl+C to stop\n\n");
 
 	// Main event loop
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		struct event_data event;
 
 		// Try to pop event from queue

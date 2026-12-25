@@ -5,13 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "./.output/cutlass_launch_counter.skel.h"
-
-static volatile bool exiting = false;
-
-static void handle_signal(int)
-{
-	exiting = true;
-}
+#include "../../../common/bpftime_example.h"
 
 static int read_stat(struct cutlass_launch_counter_bpf *obj, uint64_t *value_out)
 {
@@ -26,10 +20,8 @@ static int read_stat(struct cutlass_launch_counter_bpf *obj, uint64_t *value_out
 
 static void print_value(uint64_t value)
 {
-	time_t t = time(NULL);
-	struct tm *tm = localtime(&t);
 	char ts[16];
-	strftime(ts, sizeof(ts), "%H:%M:%S", tm);
+	bpftime_example_format_timestamp(ts, sizeof(ts));
 	printf("%s CUTLASS launches: %lu\n", ts, value);
 	fflush(stdout);
 }
@@ -51,8 +43,7 @@ int main(int argc, char **argv)
 	int err = 0;
 
 	libbpf_set_print(NULL);
-	signal(SIGINT, handle_signal);
-	signal(SIGTERM, handle_signal);
+	bpftime_example_setup_signals(true);
 
 	skel = cutlass_launch_counter_bpf__open();
 	if (!skel) {
@@ -71,7 +62,7 @@ int main(int argc, char **argv)
 	}
 
 	uint64_t last_value = (uint64_t)-1;
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		uint64_t value = 0;
 		if (read_stat(skel, &value) == 0 && value != last_value) {
 			print_value(value);

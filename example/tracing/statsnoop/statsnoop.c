@@ -15,13 +15,13 @@
 #include <bpf/bpf.h>
 #include "statsnoop.h"
 #include "statsnoop.skel.h"
+#include "../../common/bpftime_example.h"
 #include <fcntl.h>
 
 #define PERF_BUFFER_PAGES 16
 #define PERF_POLL_TIMEOUT_MS 100
 #define warn(...) fprintf(stderr, __VA_ARGS__)
 
-static volatile sig_atomic_t exiting = 0;
 
 static pid_t target_pid = 0;
 static bool trace_failed_only = false;
@@ -84,19 +84,6 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 	return 0;
 }
 
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	if (level == LIBBPF_DEBUG && !verbose)
-		return 0;
-	return vfprintf(stderr, format, args);
-}
-
-static void sig_int(int signo)
-{
-	exiting = 1;
-}
-
 static void handle_event(void *ctx, int cpu, void *data, __u32 data_sz)
 {
 	static __u64 start_timestamp = 0;
@@ -143,7 +130,8 @@ int main(int argc, char **argv)
 	if (err)
 		return err;
 
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_verbose = verbose;
+	libbpf_set_print(bpftime_example_libbpf_print_fn);
 
 	obj = statsnoop_bpf__open_opts(&open_opts);
 	if (!obj) {
@@ -174,7 +162,7 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	if (signal(SIGINT, sig_int) == SIG_ERR) {
+	if (signal(SIGINT, bpftime_example_sig_handler) == SIG_ERR) {
 		warn("can't set signal handler: %s\n", strerror(errno));
 		err = 1;
 		goto cleanup;
@@ -185,7 +173,7 @@ int main(int argc, char **argv)
 	printf("%-7s %-20s %-4s %-4s %-s\n", "PID", "COMM", "RET", "ERR",
 	       "PATH");
 
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		err = perf_buffer__poll(pb, PERF_POLL_TIMEOUT_MS);
 		if (err < 0 && err != -EINTR) {
 			warn("error polling perf buffer: %s\n", strerror(-err));

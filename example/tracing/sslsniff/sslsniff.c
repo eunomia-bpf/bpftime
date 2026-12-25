@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "sslsniff.skel.h"
+#include "../../common/bpftime_example.h"
 #include "sslsniff.h"
 
 #define INVALID_UID -1
@@ -51,7 +52,6 @@
 #define ATTACH_URETPROBE_CHECKED(skel, binary_path, sym_name, prog_name)  \
 	__ATTACH_UPROBE_CHECKED(skel, binary_path, sym_name, prog_name, true)
 
-volatile sig_atomic_t exiting = 0;
 
 const char *argp_program_version = "sslsniff 0.1";
 const char *argp_program_bug_address = "https://github.com/iovisor/bcc/tree/master/libbpf-tools";
@@ -181,19 +181,8 @@ static struct argp argp = {
 	argp_program_doc
 };
 
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-						   va_list args) {
-	if (level == LIBBPF_DEBUG && !verbose)
-		return 0;
-	return vfprintf(stderr, format, args);
-}
-
 static void handle_lost_events(void *ctx, int cpu, __u64 lost_cnt) {
 	warn("lost %llu events on CPU #%d\n", lost_cnt, cpu);
-}
-
-static void sig_int(int signo) { 
-	exiting = 1;
 }
 
 bool ssllib_type(const char *input_str, char *lib_type, size_t lib_type_size, char *lib_path, size_t lib_path_size) {
@@ -427,7 +416,8 @@ int main(int argc, char **argv) {
 	if (err)
 		return err;
 
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_verbose = verbose;
+	libbpf_set_print(bpftime_example_libbpf_print_fn);
 
 	obj = sslsniff_bpf__open_opts(&open_opts);
 	if (!obj) {
@@ -488,7 +478,7 @@ int main(int argc, char **argv) {
 		goto cleanup;
 	}
 
-	if (signal(SIGINT, sig_int) == SIG_ERR) {
+	if (signal(SIGINT, bpftime_example_sig_handler) == SIG_ERR) {
 		warn("can't set signal handler: %s\n", strerror(errno));
 		err = 1;
 		goto cleanup;
@@ -505,7 +495,7 @@ int main(int argc, char **argv) {
 	}
 	printf("\n");
 	fflush(stdout);
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		err = perf_buffer__poll(pb, PERF_POLL_TIMEOUT_MS);
 		if (err < 0 && err != -EINTR) {
 			warn("error polling perf buffer: %s\n", strerror(-err));

@@ -7,6 +7,7 @@
 #include <bpf/libbpf.h>
 #include "goroutine.h"
 #include "goroutine.skel.h"
+#include "../../common/bpftime_example.h"
 
 static struct env {
 	bool verbose;
@@ -57,20 +58,6 @@ static const struct argp argp = {
 	.parser = parse_arg,
 	.doc = argp_program_doc,
 };
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
-{
-	if (level == LIBBPF_DEBUG && !env.verbose)
-		return 0;
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting = false;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
@@ -159,11 +146,10 @@ int main(int argc, char **argv)
 		return err;
 
 	/* Set up libbpf errors and debug info callback */
-	libbpf_set_print(libbpf_print_fn);
+	bpftime_example_setup(env.verbose, true);
 
 	/* Cleaner handling of Ctrl-C */
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	
 
 	/* Load and verify BPF application */
 	skel = goroutine_bpf__open();
@@ -197,7 +183,7 @@ int main(int argc, char **argv)
 	/* Process events */
 	printf("%-8s %-5s %-16s %-7s %-7s %s\n",
 	       "TIME", "EVENT", "COMM", "PID", "PPID", "FILENAME/EXIT CODE");
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		err = ring_buffer__poll(rb, 100 /* timeout, ms */);
 		/* Ctrl-C will cause -EINTR */
 		if (err == -EINTR) {

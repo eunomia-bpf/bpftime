@@ -13,26 +13,15 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#define BPFTIME_EXAMPLE_GPU_RINGBUF
 #include "./.output/kernel_trace.skel.h"
+#include "../../common/bpftime_example.h"
 
 struct kernel_trace_event {
 	unsigned long long block_x, block_y, block_z;
 	unsigned long long thread_x, thread_y, thread_z;
 	unsigned long long globaltimer;
 };
-
-static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
-			   va_list args)
-{
-	return vfprintf(stderr, format, args);
-}
-
-static volatile bool exiting;
-
-static void sig_handler(int sig)
-{
-	exiting = true;
-}
 
 struct poll_state {
 	uint64_t events;
@@ -62,9 +51,8 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 
-	libbpf_set_print(libbpf_print_fn);
-	signal(SIGINT, sig_handler);
-	signal(SIGTERM, sig_handler);
+	bpftime_example_setup(true, true);
+	
 
 	skel = kernel_trace_bpf__open();
 	if (!skel) {
@@ -100,7 +88,7 @@ int main(int argc, char **argv)
 	int map_fd = bpf_map__fd(skel->maps.events);
 	struct poll_state state = {};
 
-	while (!exiting) {
+	while (!bpftime_example_exiting) {
 		int polled = poll_fn(map_fd, &state, poll_callback);
 		if (polled < 0) {
 			fprintf(stderr, "poll failed: %d\n", polled);

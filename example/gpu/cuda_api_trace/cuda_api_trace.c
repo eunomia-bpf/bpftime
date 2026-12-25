@@ -8,13 +8,7 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include "cuda_api_trace.skel.h"
-
-static volatile bool exiting;
-
-static void sig_handler(int sig)
-{
-    exiting = true;
-}
+#include "../../common/bpftime_example.h"
 
 static int print_counts(struct cuda_api_trace_bpf *skel)
 {
@@ -46,8 +40,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "failed to open CUDA API trace skeleton\n");
         return 1;
     }
-    signal(SIGINT, sig_handler);
-    signal(SIGTERM, sig_handler);
+    bpftime_example_setup_signals(true);
     if ((err = cuda_api_trace_bpf__load(skel)) != 0) {
         fprintf(stderr, "failed to load CUDA API trace skeleton: %d\n", err);
         goto cleanup;
@@ -66,7 +59,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     printf("attached to %s:cudaLaunchKernel\n", library);
-    while (!exiting) {
+    while (!bpftime_example_exiting) {
         sleep(1);
         if ((err = print_counts(skel)) != 0) {
             goto cleanup;
