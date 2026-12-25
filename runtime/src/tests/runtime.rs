@@ -443,3 +443,259 @@ pub(crate) fn parallel_rounds(n: u32, rounds: u32, work: impl Fn(u32, u32) + Syn
         }
     });
 }
+
+#[test]
+fn iterative_128_hop_tail_call_fits_small_stack() {
+    use core::ptr::null;
+    fn insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+        u64::from(op)
+            | (u64::from(dst) << 8)
+            | (u64::from(src) << 12)
+            | (u64::from(off as u16) << 16)
+            | (u64::from(imm as u32) << 32)
+    }
+    let modes: &[bool] = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    with_segment(true, || {
+        for (i, &jit) in modes.iter().enumerate() {
+            let (pa_id, prog_id) = (100 + i as i32 * 2, 101 + i as i32 * 2);
+            let attr = MapAttr {
+                ty: PROG_ARRAY,
+                key_size: 4,
+                value_size: 4,
+                max_ents: 4,
+                ..Default::default()
+            };
+            let pa = unsafe { bpftime_maps_create(pa_id, c"pa".as_ptr(), attr) };
+            assert!(pa >= 0, "maps_create: {pa}");
+            // Decrement remaining hops (ctx[0]), increment completed (ctx[1]), tail-call self.
+            let mut code = [
+                insn(0x79, 6, 1, 0, 0),
+                insn(0x15, 6, 0, 10, 0),
+                insn(0x07, 6, 0, 0, -1),
+                insn(0x7b, 1, 6, 0, 0),
+                insn(0x79, 7, 1, 8, 0),
+                insn(0x07, 7, 0, 0, 1),
+                insn(0x7b, 1, 7, 8, 0),
+                insn(0xb7, 2, 0, 0, pa),
+                insn(0xb7, 3, 0, 0, 0),
+                insn(0x85, 0, 0, 0, 12),
+                insn(0xb7, 0, 0, 0, -1),
+                insn(0x95, 0, 0, 0, 0),
+                insn(0x79, 0, 1, 8, 0),
+                insn(0x95, 0, 0, 0, 0),
+            ];
+            let fd = unsafe {
+                bpftime_progs_create(
+                    prog_id,
+                    code.as_ptr().cast(),
+                    code.len(),
+                    c"chain".as_ptr(),
+                    7,
+                )
+            };
+            assert!(fd >= 0, "progs_create: {fd}");
+            let (mut key, mut val) = (0i32, fd);
+            let rc = unsafe {
+                apply(
+                    pa,
+                    1,
+                    (&raw mut key).cast(),
+                    (&raw mut val).cast(),
+                    0,
+                    false,
+                )
+            };
+            assert_eq!(rc, 0, "apply update failed: {rc}");
+            let mut p: ProgState = unsafe { core::mem::zeroed() };
+            p.name = c"chain".as_ptr();
+            p.data = code.as_mut_ptr().cast();
+            p.count = code.len();
+            unsafe {
+                let vm = (*config_ptr()).vm_name.as_ptr();
+                bpftime_rs_prog_init(&mut p, vm);
+                p.fd = fd;
+                p.ticket = fd_ticket(fd);
+                for h in helper_entries(1).iter().chain(helper_entries(2)) {
+                    register_helper(&mut p, h.id, h.name, h.func as Ptr);
+                }
+                assert_eq!(
+                    bpftime_rs_load(&mut p, false, if jit { vm } else { null() }),
+                    0
+                );
+            }
+            let p_addr = (&raw const p) as usize;
+            let handle = std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let p = unsafe { &*(p_addr as *const ProgState) };
+                    let mut cache: *const u8 = p_addr as *const u8;
+                    let t = tls();
+                    let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
+                    for (hops, expected) in [(32u64, 32u64), (128, 128), (129, u64::MAX)] {
+                        let mut ctx = [hops, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                        let mut out = 0u64;
+                        let rc = unsafe {
+                            rs_exec(
+                                p,
+                                ctx.as_mut_ptr().cast(),
+                                size_of_val(&ctx),
+                                &mut out,
+                                false,
+                                null(),
+                            )
+                        };
+                        assert_eq!(
+                            (rc, out, ctx[1]),
+                            (0, expected, hops),
+                            "jit={jit} hops={hops}"
+                        );
+                    }
+                    unsafe { (*t).cache = saved };
+                })
+                .unwrap_or_else(|e| panic!("thread failed: {e:?}"));
+            handle
+                .join()
+                .unwrap_or_else(|e| panic!("thread failed: {e:?}"));
+            unsafe { bpftime_rs_prog_unload(&mut p, true) };
+            bpftime_close(fd);
+            bpftime_close(pa);
+        }
+    });
+}
+
+#[test]
+fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
+    use core::ptr::null;
+    fn insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+        u64::from(op)
+            | (u64::from(dst) << 8)
+            | (u64::from(src) << 12)
+            | (u64::from(off as u16) << 16)
+            | (u64::from(imm as u32) << 32)
+    }
+    with_segment(true, || {
+        let attr = MapAttr {
+            ty: PROG_ARRAY,
+            key_size: 4,
+            value_size: 4,
+            max_ents: 4,
+            ..Default::default()
+        };
+        let pa = unsafe { bpftime_maps_create(120, c"pa_err".as_ptr(), attr) };
+        assert!(pa >= 0);
+        // Caller tries slot 0 (empty first, then OOB target); falls back to r0 = 42.
+        let mut caller_code = [
+            insn(0xb7, 2, 0, 0, pa),
+            insn(0xb7, 3, 0, 0, 0),
+            insn(0x85, 0, 0, 0, 12),
+            insn(0xb7, 0, 0, 0, 42),
+            insn(0x95, 0, 0, 0, 0),
+        ];
+        // Target reads past the 64-byte context in interpreter mode.
+        let mut bad_code = [
+            insn(0xb7, 1, 0, 0, 0),
+            insn(0x79, 0, 1, 0, 0),
+            insn(0x95, 0, 0, 0, 0),
+        ];
+        let cfd = unsafe {
+            bpftime_progs_create(
+                121,
+                caller_code.as_ptr().cast(),
+                caller_code.len(),
+                c"caller".as_ptr(),
+                7,
+            )
+        };
+        let bfd = unsafe {
+            bpftime_progs_create(
+                122,
+                bad_code.as_ptr().cast(),
+                bad_code.len(),
+                c"bad_target".as_ptr(),
+                7,
+            )
+        };
+        assert!(cfd >= 0 && bfd >= 0);
+        let init =
+            |p: &mut ProgState, name: *const core::ffi::c_char, code: &mut [u64], fd: i32| unsafe {
+                *p = core::mem::zeroed();
+                p.name = name;
+                p.data = code.as_mut_ptr().cast();
+                p.count = code.len();
+                let vm = (*config_ptr()).vm_name.as_ptr();
+                bpftime_rs_prog_init(p, vm);
+                p.fd = fd;
+                p.ticket = fd_ticket(fd);
+                for h in helper_entries(1).iter().chain(helper_entries(2)) {
+                    register_helper(p, h.id, h.name, h.func as Ptr);
+                }
+                assert_eq!(bpftime_rs_load(p, false, null()), 0);
+            };
+        let (mut caller, mut bad): (ProgState, ProgState) =
+            unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+        init(&mut caller, c"caller".as_ptr(), &mut caller_code, cfd);
+        init(&mut bad, c"bad_target".as_ptr(), &mut bad_code, bfd);
+        assert!(bpftime_vm::ebpf_toggle_bounds_check(
+            unsafe { bad.vm.cast::<bpftime_vm::Vm>().as_mut() },
+            true
+        ));
+        let mut ctx = [0u64; 10];
+        let mut out = 0u64;
+        // Pre-execution failure (empty PROG_ARRAY slot) resumes caller with r0 = 42.
+        let rc = unsafe {
+            rs_exec(
+                &caller,
+                ctx.as_mut_ptr().cast(),
+                size_of_val(&ctx),
+                &mut out,
+                false,
+                null(),
+            )
+        };
+        assert_eq!((rc, out), (0, 42));
+        // Point slot 0 at bad_target; runtime fault logs against bad_target, not caller.
+        let (mut key, mut val) = (0i32, bfd);
+        assert_eq!(
+            unsafe {
+                apply(
+                    pa,
+                    1,
+                    (&raw mut key).cast(),
+                    (&raw mut val).cast(),
+                    0,
+                    false,
+                )
+            },
+            0
+        );
+
+        let mut cache: *const u8 = (&raw const bad).cast();
+        let t = tls();
+        let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
+        let rc = unsafe {
+            rs_exec(
+                &caller,
+                ctx.as_mut_ptr().cast(),
+                size_of_val(&ctx),
+                &mut out,
+                false,
+                null(),
+            )
+        };
+        unsafe { (*t).cache = saved };
+        assert!(rc < 0, "expected runtime fault from target, got rc={rc}");
+        assert_eq!(caller.exec_error_logged.load(Relaxed), 0);
+        assert_eq!(bad.exec_error_logged.load(Relaxed), 1);
+        unsafe {
+            bpftime_rs_prog_unload(&mut caller, true);
+            bpftime_rs_prog_unload(&mut bad, true);
+        }
+        bpftime_close(bfd);
+        bpftime_close(cfd);
+        bpftime_close(pa);
+    });
+}
