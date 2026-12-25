@@ -62,7 +62,7 @@ fn user_tail_calls_and_thread_local_slots() {
     };
     missing(4, -22);
     missing(2, -2);
-    unsafe { bpftime_close(targets[0]) };
+    bpftime_close(targets[0]);
     assert!(element(pa, 0).is_null());
     missing(0, -2);
     delete(pa, 1);
@@ -132,14 +132,14 @@ fn foreground_and_collector_depth() {
             pid: std::process::id() as i32,
             ..Default::default()
         };
-        for ptr in [null(), &sample as *const _] {
-            for (hops, expected) in [(32, 32), (33, 33), (128, 128), (129, u64::MAX)] {
-                let mut ctx = [0u64; 10];
-                ctx[0] = hops;
-                unsafe { (*helper_tls()).sample = ptr };
-                assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
-            }
-            unsafe { (*helper_tls()).sample = null() };
+        for ptr in [None, Some(&sample)] {
+            with_sample(ptr, || {
+                for (hops, expected) in [(32, 32), (33, 33), (128, 128), (129, u64::MAX)] {
+                    let mut ctx = [0u64; 10];
+                    ctx[0] = hops;
+                    assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
+                }
+            });
         }
     }
 }
@@ -181,7 +181,7 @@ fn kernel_target() {
     let entry = caller(code, pa, None);
     let c = Collector::default();
     assert_eq!(c.run(entry, &mut [111u32, 222]), 0);
-    assert_eq!(unsafe { kernel_value(&kernel, 111) }, 222);
+    assert_eq!(kernel_value(&kernel, 111), 222);
 }
 
 fn sum(fd: i32) -> u64 {
@@ -248,7 +248,7 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
     c.run(fd, &mut 77u64);
     assert_eq!(ring.enqueued.load(Acquire), 2);
     let (leaf, _) = queued_target(ring, pa, 2);
-    unsafe { bpftime_close(leaf) };
+    bpftime_close(leaf);
     let code = leaf_code(pc, out);
     assert_eq!(prog_at(leaf, c"replacement", 2, &code), leaf);
     assert_eq!(c.poll(true), 1);
