@@ -1,7 +1,7 @@
 // Shared assembly dispatcher definitions for Linux ELF (x86_64/aarch64)
 // and Darwin Mach-O (x86_64/arm64). Every constant below is machine-checked
 // against `src/engine/abi.rs`, `src/lib.rs`, and the Lean 4 proofs
-// by `tests/check_asm_proof_sync.py`.
+// by `tests/checks/check_asm_proof_sync.py`.
 //
 // TLS block layout (`Tls`, 592 bytes, initial-exec / Mach-O TLV):
 //   [  0 .. 223] : Frames.returns[0..28]    (28 * 8 B saved return PCs)

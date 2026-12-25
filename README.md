@@ -203,7 +203,7 @@ Control plane notes: `ih_detach` logically disables callbacks in ~45 ns while re
 
 [`universal_non_destruction`](docs/verification.md#what-the-top-level-theorem-guarantees) covers each step of a retained-slot trace. It connects extracted Rust decisions to byte containment, saved return links, callback visibility and quiescent reclamation. The graph construction checks RC11 and Arm order constraints for linearized observations. Full binary refinement and arbitrary hardware reorderings remain open. Executing CPUs need [synchronization after code changes](docs/verification.md#publication-instruction-fetch-and-nesting).
 
-Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI modes on x86-64. QEMU AArch64 repeats the C++ unwind checks. Exceptions may leave observed functions. C callbacks must return normally. Darwin checks cover Mach-O text and TLS, with exception behavior outside that evidence.
+Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI modes on x86-64. QEMU AArch64 repeats the C++ unwind checks. Exceptions may leave observed functions. C callbacks must return normally. Darwin CI checks Mach-O text, `__eh_frame`, `__compact_unwind`, TLS, and C++ exception / `longjmp` unwinding across arm64 and Rosetta x86-64.
 
 ```text
 +-------------------------------------------------------------------+
@@ -231,7 +231,7 @@ Linux CI runs C, C++, Rust, Go, Python, Node and OpenJDK across all three ABI mo
 | Safety Property | Verification / Enforcement | Scope & Boundary |
 | :--- | :--- | :--- |
 | **Instruction Decoding & Relocation** | Lean 4 proofs + `3,731,090` native ELF instructions matched vs `iced-x86` + `16,075` concrete ISA steps (`x86-64` & `AArch64`) + `6,400` upstream `x86lean`/`LNSym` branch vectors | Unsupported/unsafe forms (`FF /2`, `FF /3`, out-of-range branches) rejected fail-closed before patching |
-| **Dispatcher Machine Code** | `tests/check_asm_proof_sync.py` verifies `889` x86-64 bytes and `258` AArch64 words (20 + 15 ELF `.eh_frame` ranges), including TLS-carrier and `IH_STACK_FRAME` return-stub CFI | Darwin Mach-O text, `__eh_frame`, `__compact_unwind` & TLS checked on both ISAs; macOS C++/`longjmp` unwind & Linux syscall-boundary tests in CI |
+| **Dispatcher Machine Code** | `tests/checks/check_asm_proof_sync.py` verifies `889` x86-64 bytes and `258` AArch64 words (20 + 15 ELF `.eh_frame` ranges), including TLS-carrier and `IH_STACK_FRAME` return-stub CFI | Darwin Mach-O text, `__eh_frame`, `__compact_unwind` & TLS checked on both ISAs; macOS C++/`longjmp` unwind & Linux syscall-boundary tests in CI |
 | **Memory & Rust UB Freedom** | `#![forbid(unsafe_code)]` core, Miri tests on core, `32,775` deterministic fuzz inputs, reproducible offline builds | Assembly/C ABI & OS syscalls sit outside Miri |
 | **Concurrency, Signals & Reclaim** | Lean 4 linearized trace, graph and pinning proofs + 16-thread `160,000`-cycle live CMODX & `fork`/signal stress tests | Caller must serialize cold ops and ensure quiescence before `ih_reclaim_quiescent` |
 | **Production Code Discipline** | Official default 100-col `rustfmt` (zero overrides/skips), `4,700` production SLOC (`52.49%` safe core, `#![deny(unsafe_op_in_unsafe_fn)]`, max FFI CC `15`), Clippy `-D warnings` | See [`docs/verification.md`](docs/verification.md) for the complete theorem list, assumptions, and open TCB work |
@@ -273,10 +273,39 @@ taskset -c 0 ./benchmarks/run.sh
 
 ---
 
+## Repository Layout
+
+```text
+verihook/
+├── src/                    # no_std Rust crate (verihook)
+│   ├── engine/             # #![forbid(unsafe_code)] verified core (decoder, relocator, planner, lifecycle)
+│   ├── lib.rs              # C11 / Rust runtime entrypoints & #![deny(unsafe_op_in_unsafe_fn)] FFI boundary
+│   ├── linux.rs, darwin.rs # OS memory protection, procfs/Mach-VM inspection, cache maintenance
+│   ├── got.rs, quiesce.rs  # ELF GOT lookup & Linux cooperative live-quiesce handshake
+│   └── x86_64.S, aarch64.S # Byte-verified assembly dispatchers & unwind stubs (+ dispatch.h)
+├── bindings/               # C (inline-hook cdylib/staticlib, inline_hook.h, exports.map), Go (cgo), Python (ctypes)
+├── include/                # C header entrypoint (symlink -> bindings/c/inline_hook.h)
+├── verification/           # Lean 4 proofs (Aeneas safe-core value semantics + Charon MIR call-order dominance)
+├── tests/                  # Integration & verification harnesses
+│   ├── *.rs, linux/        # Cargo Rust unit, property, differential, relocation & live Linux tests
+│   ├── c/                  # C/C++/assembly fixtures for Linux and macOS (dylib/static, unwind, GOT, live)
+│   ├── checks/             # Python proof-sync, source-budget, axiom, and concrete ISA conformance scripts
+│   ├── langs/              # Cross-language unwind & interop matrix (C, C++, libunwind, Rust, Go, Python, Node, JNI)
+│   └── *.sh                # Top-level test, ABI, format, reproducibility, macOS, and packaging runners
+├── fuzz/                   # Deterministic relocation & validation fuzz harness
+├── benchmarks/             # x86-64 / AArch64 latency & Frida Gum comparison benchmarks
+├── examples/               # Standalone C11 hook & SDK smoke examples
+├── packaging/              # Relocatable SDK & Homebrew formula templates
+└── docs/                   # Formal verification scope, benchmarks, integration, reproducibility & release guides
+```
+
+---
+
 ## Documentation
 
 - [Formal Verification & Proof Scope](docs/verification.md) — Lean 4 theorems, extraction coverage, axiom audit, and explicit TCB boundary
 - [Benchmarks & Platform Test Results](docs/results.md) — Full x86-64, Armv9 Cortex-X925, QEMU AArch64, and macOS Apple Silicon / Rosetta data
 - [Embedding & `bpftime` Integration Guide](docs/bpftime-integration.md) — Register mapping, recovery handles, `fork`, signals, and `no_std` Rust embedding
 - [Reproducible Offline Builds](docs/reproducibility.md) — Byte-identical build verification across targets
+- [Releasing](docs/releasing.md) — Supported release targets, crates.io publishing, SDK archives, and Homebrew tap updates
 - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [MIT License](LICENSE)

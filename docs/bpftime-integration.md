@@ -78,7 +78,7 @@ the entry argument registers, result, IP and SP have portable values. Both modes
 also expose the live frame pointer in `gpr[6]` (x86) or `gpr[29]` (arm64), and
 live SP in `gpr[7]` or `gpr[31]`. Return callbacks retain the original entry SP
 in the separate `sp` field. Other GPR slots and flags remain zero.
-See [calling conventions](../README.md#calling-conventions) for restrictions.
+See [calling-convention tiers](../README.md#core-features--primitives) for restrictions.
 
 Convert the full callback snapshot into bpftime's existing `pt_regs` rather than
 forwarding the original through a C function-pointer cast. On x86, `gpr[0..16]`

@@ -11,7 +11,7 @@ case "$arch" in
   *) exit 2 ;;
 esac
 "$cc" -std=c11 -Wall -Wextra -Werror -pedantic -x c -fsyntax-only include/inline_hook.h
-"$cc" -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/got_dso.c -o target/libgot_fixture.so
+"$cc" -shared -fPIC -fno-builtin -Wl,-z,now,-z,relro tests/c/got_dso.c -o target/libgot_fixture.so
 
 run_case() {
   name=$1
@@ -29,21 +29,21 @@ execute() {
 }
 for link in so a; do
   echo "Testing $arch .$link"
-  run_case leave tests/leave.c
-  run_case fast tests/fast.c
-  run_case capacity tests/capacity.c
-  run_case integration tests/integration.c tests/fixture.S
-  run_case negative_security tests/negative_security.c tests/fixture.S
-  run_case got tests/got.c tests/got_call.S
-  run_case boundary_safety tests/boundary_safety.c
-  run_case stack_frame_unwind tests/stack_frame_unwind.c
-  run_case stack_frame_unwind_fp -fno-omit-frame-pointer tests/stack_frame_unwind.c
+  run_case leave tests/c/leave.c
+  run_case fast tests/c/fast.c
+  run_case capacity tests/c/capacity.c
+  run_case integration tests/c/integration.c tests/c/fixture.S
+  run_case negative_security tests/c/negative_security.c tests/c/fixture.S
+  run_case got tests/c/got.c tests/c/got_call.S
+  run_case boundary_safety tests/c/boundary_safety.c
+  run_case stack_frame_unwind tests/c/stack_frame_unwind.c
+  run_case stack_frame_unwind_fp -fno-omit-frame-pointer tests/c/stack_frame_unwind.c
   if [ "$arch" = native ]; then
-    run_case hotpatch tests/hotpatch.c tests/hotpatch.S
-    run_case live tests/live.c
+    run_case hotpatch tests/c/hotpatch.c tests/c/hotpatch.S
+    run_case live tests/c/live.c
   fi
 done
-"$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -DLATE_LOAD tests/leave.c -pthread -ldl -o target/late
+"$cc" -O2 -Wall -Wextra -Iinclude -fPIE -pie -DLATE_LOAD tests/c/leave.c -pthread -ldl -o target/late
 # Reserve static TLS before loading the hook library, as in a late-loading host.
 "$cc" -O2 -shared -fPIC -ftls-model=initial-exec -x c -o target/libtls_fixture.so - <<'EOF'
 static _Thread_local volatile unsigned char storage[1000];

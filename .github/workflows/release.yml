@@ -42,8 +42,8 @@ jobs:
             test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
       - run: cargo fmt --all -- --check
-      - run: python3 tests/check_proofs.py
-      - run: python3 tests/check_lines.py
+      - run: python3 tests/checks/check_proofs.py
+      - run: python3 tests/checks/check_lines.py
       - run: ./tests/package.sh
 
   build:

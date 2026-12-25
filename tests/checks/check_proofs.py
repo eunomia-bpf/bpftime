@@ -3,7 +3,7 @@ import os
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "verification"
+ROOT = Path(__file__).resolve().parents[2] / "verification"
 FORBIDDEN = re.compile(r"\b(sorry|admit|axiom|opaque|(?:native|bv)_decide)\b")
 TOKEN = re.compile(r"""--[^\n]*|/-|r(\#*)"(?s:.*?)"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\u00ab[^\u00bb]*\u00bb""")
 BLOCK = re.compile(r"/-|-/")

@@ -4,7 +4,7 @@ import re
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "verification/InlineHookCore/Isa/PublicRules.lean"
 PINS = {
     "X86": "jyh/x86lean/a27d5c2c185610c1b7aba965b9c9bb9c23b08512",

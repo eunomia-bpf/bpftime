@@ -21,7 +21,7 @@ On Linux, use Rust 1.98.1 and run from the repository root.
 ./tests/check_format.sh
 cargo fmt --all -- --check
 rustfmt --edition 2021 --check fuzz/input.rs
-python3 tests/check_lines.py
+python3 tests/checks/check_lines.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --nocapture
 ./tests/run.sh
@@ -65,8 +65,8 @@ After a Rust change, regenerate with `./verification/extract.sh` and commit
 the output. Repeat extraction and check for a clean diff. Run `lake build`
 and `lake build isa-check` in `verification/` with the pinned dependencies.
 Check direct theorem coverage and the package axiom audit. Run
-`python3 tests/isa_diff.py` from the root and verify both Linux dispatchers
-with `python3 tests/check_asm_proof_sync.py` followed by the architecture.
+`python3 tests/checks/isa_diff.py` from the root and verify both Linux dispatchers
+with `python3 tests/checks/check_asm_proof_sync.py` followed by the architecture.
 Report native and translated runs separately. Check all workflow jobs
 before merging.
 

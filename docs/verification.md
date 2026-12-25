@@ -27,20 +27,20 @@ Lean 4.36 checks both instruction sets and two complementary extractions.
 ## Production source budget
 
 Run `./tests/check_format.sh`, `cargo fmt --all -- --check` and
-`rustfmt --edition 2021 --check fuzz/input.rs` before `python3 tests/check_lines.py`.
+`rustfmt --edition 2021 --check fuzz/input.rs` before `python3 tests/checks/check_lines.py`.
 The workspace uses rustfmt defaults (100 columns). CI rejects both `rustfmt.toml`
 and `.rustfmt.toml` anywhere in the checkout and rejects rustfmt skip attributes.
 The fuzz driver is compiled directly with rustc, so it needs its own format check.
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`src/engine/*.rs`) | 2,840 | 2,467 |
+| Safe core (`src/engine/*.rs`) | 2,841 | 2,467 |
 | ABI Rust (`src/*.rs`) | 1,809 | 1,567 |
 | Assembly and macros (`src/*.S`, `src/dispatch.h`) | 658 | 598 |
 | Build script (`build.rs`) | 37 | 35 |
 | Public header (`bindings/c/inline_hook.h`) | 86 | 33 |
-| Total | 5,430 | 4,700 |
-| Safe core share | 52.30% | 52.49% |
+| Total | 5,431 | 4,700 |
+| Safe core share | 52.31% | 52.49% |
 
 CI caps production at **4,700 SLOC** and the FFI at 2,250 SLOC including
 assembly, macros and the build script. The safe core must contribute at least
@@ -53,7 +53,7 @@ comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
 once. Braces, attributes, preprocessor directives, assembler directives and
 labels count. Both totals use the same production files, including every
 tracked file under `src/`. Tests, fuzz inputs and proofs are outside this
-budget. The [counter](../tests/check_lines.py) prints the per-file breakdown.
+budget. The [counter](../tests/checks/check_lines.py) prints the per-file breakdown.
 
 ## What the top-level theorem guarantees
 
@@ -178,7 +178,7 @@ transition premises are distinct from the Lean kernel dependency audit.
 
 [PublicRules](../verification/InlineHookCore/Isa/PublicRules.lean) embeds
 Apache-2.0 definitions from pinned x86lean and LNSym sources. CI checks
-33 excerpts and 17 source file digests in [the source check](../tests/public_isa.py).
+33 excerpts and 17 source file digests in [the source check](../tests/checks/public_isa.py).
 It compares constructor signatures against x86lean syntax and the order and bit
 width of eight Arm records against the LNSym decoder. The x86 subset uses
 64-bit registers with high-byte selection disabled. The effective addresses
@@ -272,11 +272,11 @@ vector literals, guard operations and FXSAVE/FXRSTOR. Fault cases include
 UD2, misaligned MOVAPS, an unallocated Arm word and BRK. The x86 fixture
 initializes FS before the comparison. PAC authentication, XSAVE hardware
 variants and exhaustive opcode coverage remain outside this test.
-Run `python3 tests/isa_diff.py aarch64` on Arm Linux for native execution.
+Run `python3 tests/checks/isa_diff.py aarch64` on Arm Linux for native execution.
 
 ### Independent branch vectors
 
-[The branch check](../tests/isa_spec.py) verifies SHA-256 digests before
+[The branch check](../tests/checks/isa_spec.py) verifies SHA-256 digests before
 running selected upstream Lean definitions with a scalar state adapter.
 It checks the local decoder output and steps, including condition selection,
 destination, flags and fault status, at five signed displacements per width.
@@ -331,18 +331,18 @@ runs sequentially with a 3,900,000 KiB virtual memory limit. Install the
 four Rust targets for nightly-2026-11-25 as in [CI](../.github/workflows/ci.yml).
 
 ```sh
-python3 tests/check_proofs.py
-python3 tests/public_isa.py
+python3 tests/checks/check_proofs.py
+python3 tests/checks/public_isa.py
 ./verification/extract.sh
 git diff --exit-code -- verification
 (cd verification && lake build && lake build isa-check)
-python3 tests/check_asm_proof_sync.py x86_64
-python3 tests/check_asm_proof_sync.py aarch64
-python3 tests/isa_diff.py
-python3 tests/isa_spec.py
+python3 tests/checks/check_asm_proof_sync.py x86_64
+python3 tests/checks/check_asm_proof_sync.py aarch64
+python3 tests/checks/isa_diff.py
+python3 tests/checks/isa_spec.py
 ```
 
-[The source gate](../tests/check_proofs.py) scans the Lean package recursively
+[The source gate](../tests/checks/check_proofs.py) scans the Lean package recursively
 before dependency installation. It skips line comments and nested block
 comments, including documentation. The separate dependency audit in the
 [package root](../verification/InlineHookCore.lean) covers the generated
@@ -723,7 +723,7 @@ inspects all 24 FDE ranges and compares initial rules on all three
 return stubs and their Intel alternatives against the Lean rows. Mach-O checks cover text, TLS, `__TEXT,__eh_frame` DWARF CIE/FDE unwind rows, and
 `__LD,__compact_unwind` DWARF mode flags on both `x86_64-apple-darwin` and
 `aarch64-apple-darwin`, synced against `darwinUnwindRow` and `darwinCompactUnwindMode`
-in Lean 4. Native macOS CI (`tests/macos_unwind.cpp`) exercises C++ exception
+in Lean 4. Native macOS CI (`tests/c/macos_unwind.cpp`) exercises C++ exception
 unwinding (shallow and deep recursion exceeding TLS depth) and `setjmp`/`longjmp`
 across all three ABI modes (`Full`, `IH_FAST_ABI`, `IH_INT_ONLY`).
 Edge assembly stubs (`ih_tls_address`, `ih_bridge`, `ih_return_offset`,

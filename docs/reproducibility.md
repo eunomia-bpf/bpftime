@@ -51,10 +51,10 @@ proof replay, prefetch the archives and package caches using the
 | cargo-hax Linux x86-64 | 0.5.1 | 5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9 |
 | Aeneas | build-cfd79c8 | [backend pin](../verification/lakefile.toml) |
 | hax-lean | v0.3.46 | [library pin](../verification/lakefile.toml) |
-| jyh/x86lean | a27d5c2c185610c1b7aba965b9c9bb9c23b08512 | [source SHA-256 table](../tests/public_isa.py) |
-| leanprover/LNSym | 9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e | [source SHA-256 table](../tests/public_isa.py) |
+| jyh/x86lean | a27d5c2c185610c1b7aba965b9c9bb9c23b08512 | [source SHA-256 table](../tests/checks/public_isa.py) |
+| leanprover/LNSym | 9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e | [source SHA-256 table](../tests/checks/public_isa.py) |
 
-The network check runs python3 tests/public_isa.py. It compares each marked
+The network check runs python3 tests/checks/public_isa.py. It compares each marked
 excerpt against hash-verified upstream files after removing comments and
 tactic registrations. The checked-in excerpts compile offline. Keep the
 generated Lake manifest, package directories, mathlib objects and extraction

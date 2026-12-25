@@ -2,3 +2,5 @@
 /benchmarks/vendor/
 /benchmarks/out/
 /verification/lake-manifest.json
+__pycache__/
+*.pyc

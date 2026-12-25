@@ -257,7 +257,7 @@ first-touch effects. No upstream workload was measured.
 ./tests/check_format.sh
 cargo fmt --all -- --check
 rustfmt --edition 2021 --check fuzz/input.rs
-python3 tests/check_lines.py
+python3 tests/checks/check_lines.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p verihook-core -- --nocapture
 ./tests/run.sh
