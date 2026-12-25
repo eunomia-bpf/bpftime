@@ -12,6 +12,7 @@ pub(super) const AVAILABLE: i32 = -1;
 pub(super) const STOPPED: i32 = -2;
 
 pub(super) static LISTENER: AtomicI32 = AtomicI32::new(AVAILABLE);
+static COOKIE: AtomicU64 = AtomicU64::new(0);
 
 type Worker = extern "C" fn(Ptr) -> Ptr;
 
@@ -19,7 +20,6 @@ unsafe extern "C" {
     fn pthread_create(t: &mut usize, attr: Ptr, start: Worker, arg: Ptr) -> i32;
     fn pthread_detach(t: usize) -> i32;
     fn pthread_atfork(before: Ptr, parent: Ptr, child: extern "C" fn()) -> i32;
-    safe fn geteuid() -> u32;
     safe fn usleep(us: u32) -> i32;
 }
 
@@ -31,15 +31,14 @@ pub(super) fn socket(server: bool) -> Option<OwnedFd> {
     let mut addr = [0u8; 32];
     addr[..2].copy_from_slice(&1u16.to_ne_bytes());
     let len = 3 + message(&mut addr[3..], "bpftime-agent-", getpid(), "").len();
-    let raw = fd.as_raw();
     // The address lives through bind/connect and the returned socket owns raw.
     if !server {
-        let rc = unsafe { linux!(42, 203, raw, addr.as_ptr(), len, 0, 0, 0) };
+        let rc = unsafe { linux!(42, 203, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0) };
         return (rc == 0).then_some(fd);
     }
-    let rc = unsafe { linux!(49, 200, raw, addr.as_ptr(), len, 0, 0, 0) };
+    let rc = unsafe { linux!(49, 200, fd.as_raw(), addr.as_ptr(), len, 0, 0, 0) };
     return_if!(rc != 0, None);
-    (unsafe { linux!(50, 201, raw, 8, 0, 0, 0, 0) } == 0).then_some(fd)
+    (unsafe { linux!(50, 201, fd.as_raw(), 8, 0, 0, 0, 0) } == 0).then_some(fd)
 }
 
 fn send(fd: &OwnedFd, mut data: &[u8]) -> bool {
@@ -85,7 +84,7 @@ fn serve(client: OwnedFd) {
     let mut cred = [0u32; 3];
     let mut len = core::mem::size_of_val(&cred) as u32;
     let rc = unsafe { linux!(55, 209, fd, 1, 17, cred.as_mut_ptr(), &raw mut len, 0) };
-    return_if!(rc != 0 || cred[1] != 0 && cred[1] != geteuid());
+    return_if!(rc != 0 || cred[1] != 0 && cred[1] != linux::euid());
     let timeout = [1i64, 0];
     for opt in [21, 20] {
         return_if!(unsafe { linux!(54, 208, fd, 1, opt, timeout.as_ptr(), 16, 0) } != 0);
@@ -111,8 +110,15 @@ fn serve(client: OwnedFd) {
     }
 }
 
+fn cookie(fd: i32) -> Option<u64> {
+    let mut value = (0u64, 8u32);
+    (unsafe { linux!(55, 209, fd, 1, 57, &raw mut value.0, &raw mut value.1, 0) } == 0)
+        .then_some(value.0)
+}
+
 extern "C" fn worker(_: Ptr) -> Ptr {
     while let sock @ 0.. = LISTENER.load(Acquire) {
+        return_if!(cookie(sock) != Some(COOKIE.load(Acquire)), null_mut());
         let fd = unsafe { linux!(288, 242, sock, 0, 0, O_CLOEXEC, 0, 0) };
         if let Some(client) = unsafe { OwnedFd::from_raw(fd as i32) } {
             serve(client);
@@ -127,31 +133,31 @@ pub(super) extern "C" fn stop_agent_ipc() {
     // Only the thread taking back the listener can close it.
     // A fork child closes only its own copy of the listener.
     let raw = LISTENER.swap(STOPPED, AcqRel);
-    let fd = unsafe { OwnedFd::from_raw(raw) };
-    return_if!(fd.is_none() || child(getpid()));
+    return_if!(cookie(raw) != Some(COOKIE.load(Acquire)));
+    let _fd = unsafe { OwnedFd::from_raw(raw) };
+    return_if!(child(getpid()));
     // Wake a blocked accept. Closing alone leaves the syscall's reference live.
     unsafe { linux!(48, 210, raw, 2, 0, 0, 0, 0) };
 }
 
 pub(super) fn start_agent_ipc() -> bool {
-    return_if!(LISTENER.load(Acquire) != AVAILABLE, false);
     let enabled =
         bpftime_agent_injected.load(Acquire) || unsafe { (*agent_config()).enable_agent_ipc };
-    return_if!(!enabled, false);
+    return_if!(LISTENER.load(Acquire) != AVAILABLE || !enabled, false);
 
     // Only the winner of bind can start a worker.
     let fd = some_or_return!(socket(true), false);
+    COOKIE.store(some_or_return!(cookie(fd.as_raw()), false), Release);
     let rc = unsafe { pthread_atfork(null_mut(), null_mut(), stop_agent_ipc) };
     return_if!(rc != 0, false);
-    let raw = fd.as_raw();
 
     // Shutdown may have won during bind. Only publish to an available slot.
     let transfer = |from, to| LISTENER.compare_exchange(from, to, AcqRel, Acquire);
-    return_if!(transfer(AVAILABLE, raw).is_err(), false);
+    return_if!(transfer(AVAILABLE, fd.as_raw()).is_err(), false);
     let mut tid = 0;
     let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
     // On failure the local fd closes on return, unless shutdown took it first.
-    return_if!(rc != 0 && transfer(raw, AVAILABLE).is_ok(), false);
+    return_if!(rc != 0 && transfer(fd.as_raw(), AVAILABLE).is_ok(), false);
     fd.into_raw();
     return_if!(rc != 0, false);
     unsafe { pthread_detach(tid) };

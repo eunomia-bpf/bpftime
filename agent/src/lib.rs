@@ -20,19 +20,16 @@ use loader::*;
 
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-fn join<'a>(buf: &'a mut [u8], parts: [&[u8]; 3]) -> Option<&'a [u8]> {
-    let mut len = 0;
-    for part in parts {
-        buf.get_mut(len..len + part.len())?.copy_from_slice(part);
-        len += part.len();
-    }
-    Some(&buf[..len])
-}
-
 fn message<'a>(buf: &'a mut [u8], prefix: &str, n: i32, suffix: &str) -> &'a [u8] {
     let mut digits = core::fmt::NumBuffer::new();
-    let parts = [prefix, n.format_into(&mut digits), suffix];
-    join(buf, parts.map(str::as_bytes)).unwrap_or_default()
+    let mut len = 0;
+    for part in [prefix, n.format_into(&mut digits), suffix].map(str::as_bytes) {
+        let end = len + part.len();
+        let dst = some_or_return!(buf.get_mut(len..end), &[]);
+        dst.copy_from_slice(part);
+        len = end;
+    }
+    &buf[..len]
 }
 
 // Startup and refresh both have a single publisher. Exit takes the session
@@ -56,11 +53,9 @@ fn child(pid: i32) -> bool {
 // Both entry points publish through the same claim. Exit always wins the release.
 fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
     let transition = |from, to| STATE.compare_exchange(from, to, AcqRel, Acquire);
-    let from = if owner == STARTING { IDLE } else { READY };
     let mut old = 0;
-    const PTHREAD_CANCEL_DISABLE: i32 = cfg!(target_os = "linux") as i32;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old);
-    let result = match transition(from, owner) {
+    pthread_setcancelstate(cfg!(target_os = "linux") as i32, &mut old);
+    let result = match transition(if owner == STARTING { IDLE } else { READY }, owner) {
         Ok(previous) => {
             if previous == IDLE {
                 OWNER.store(getpid(), Release);
@@ -68,9 +63,9 @@ fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
             // Exit can take the session between the claim and publication.
             let claimed = STATE.load(Acquire) == owner;
             let rc = if claimed { apply() } else { INVALID };
+            // Exit cannot wait on a partially initialized context. Finish
+            // any publication that raced shutdown on the owning thread.
             if transition(owner, if rc == 0 { READY } else { previous }).is_err() {
-                // Exit cannot wait on a partially initialized context. Finish
-                // any publication that raced shutdown on the owning thread.
                 fini();
             }
             rc
