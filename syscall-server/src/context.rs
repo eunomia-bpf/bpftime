@@ -105,8 +105,7 @@ extern "C" fn disable() {
     STATE.store(1, Release);
     #[cfg(linux_sampler)]
     perf::SAMPLER.finish();
-    // Remove the PID even if exit interrupts a poll. Unlinking the name
-    // leaves the existing mapping valid until the process is gone.
+    // Remove the PID even if exit interrupts a poll; SHM persists until next startup.
     let pid = OWNER.swap(-1, AcqRel);
     return_if!(pid != getpid());
     log_output::drain(true);

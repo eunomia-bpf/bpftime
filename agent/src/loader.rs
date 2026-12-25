@@ -131,35 +131,33 @@ pub(super) fn update_session(data: Option<&[u8]>) -> i32 {
 }
 
 fn refresh(_data: &[u8]) -> i32 {
-    with_shm_lock(|| {
-        let ctx = CTX.load(Acquire);
-        if let Some(Err(rc)) = ctx.is_null().then(|| unsafe { open_shm() }) {
-            return rc;
-        }
-        #[cfg(feature = "cuda")]
-        {
-            set(_data, b"cuda_late_ptx_dir=", c"BPFTIME_CUDA_LATE_PTX_DIR");
-            let key = b"cuda_disable_cuobjdump=";
-            set(_data, key, c"BPFTIME_CUDA_DISABLE_CUOBJDUMP");
-        }
-        // The last registered backend distinguishes a pinned partial setup.
-        if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
-            let rc = detach(ctx);
-            return_if!(rc != 0, rc);
-            return unsafe { arm(ctx) };
-        }
-        let rc = bpftime_attach_ctx_destroy(ctx);
-        return_if!(rc < 0, rc);
-        let ctx = bpftime_attach_ctx_create();
-        CTX.store(ctx, Release);
-        return_if!(!ctx.is_null() && unsafe { initialize(ctx) }.is_some(), 0);
-        // Busy callbacks pin both the mapping and the context for a retry.
-        let rc = bpftime_attach_ctx_destroy(ctx);
-        return_if!(rc < 0, rc);
-        CTX.store(null_mut(), Release);
-        unsafe { bpftime_destroy_global_shm() };
-        INVALID
-    })
+    let ctx = CTX.load(Acquire);
+    if let Some(Err(rc)) = ctx.is_null().then(|| unsafe { open_shm() }) {
+        return rc;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        set(_data, b"cuda_late_ptx_dir=", c"BPFTIME_CUDA_LATE_PTX_DIR");
+        let key = b"cuda_disable_cuobjdump=";
+        set(_data, key, c"BPFTIME_CUDA_DISABLE_CUOBJDUMP");
+    }
+    // The last registered backend distinguishes a pinned partial setup.
+    if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
+        let rc = detach(ctx);
+        return_if!(rc != 0, rc);
+        return unsafe { arm(ctx) };
+    }
+    let rc = bpftime_attach_ctx_destroy(ctx);
+    return_if!(rc < 0, rc);
+    let ctx = bpftime_attach_ctx_create();
+    CTX.store(ctx, Release);
+    return_if!(!ctx.is_null() && unsafe { initialize(ctx) }.is_some(), 0);
+    // Busy callbacks pin both the mapping and the context for a retry.
+    let rc = bpftime_attach_ctx_destroy(ctx);
+    return_if!(rc < 0, rc);
+    CTX.store(null_mut(), Release);
+    unsafe { bpftime_destroy_global_shm() };
+    INVALID
 }
 
 unsafe fn initialize(ctx: Ptr) -> Option<()> {

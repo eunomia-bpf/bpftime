@@ -678,16 +678,11 @@ fn initialize(action: i32) -> i32 {
         CTX.count.store(n, Release);
     }
     CTX.epoch.set(epoch);
-    let apply = || {
-        return_if!(late && read_agent_epoch() != Some(epoch), 0);
-        for fd in live_fds() {
-            let _ = handler(fd, kind).and_then(|desc| prepare(fd, &desc, late));
-        }
-        0
-    };
-    return_if!(late, with_shm_lock(apply).max(0));
-    apply();
-    return_if!(kind != 0, 0);
+    return_if!(late && read_agent_epoch() != Some(epoch), 0);
+    for fd in live_fds() {
+        let _ = handler(fd, kind).and_then(|desc| prepare(fd, &desc, late));
+    }
+    return_if!(late || kind != 0, 0);
     let slots = CTX.slots().iter().take(n);
     let errors = slots.enumerate().filter_map(|(i, s)| match s.owner.get() {
         Owner::Empty(rc) if rc < 0 => Some((i, rc)),

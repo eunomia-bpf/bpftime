@@ -212,13 +212,13 @@ fn forked_probes() {
         let clients = unsafe { pid_slots(false) }.unwrap();
         let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
         assert_eq!(peers(), usize::from(active));
-        assert_eq!(path.exists(), active);
+        assert!(path.exists());
         assert_eq!(A.hits(), if active { 2 } else { 1 });
         child.step(b'n');
         assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
         child.finish();
         assert_eq!(peers(), 0);
-        assert!(!path.exists());
+        assert!(path.exists());
     }
 }
 

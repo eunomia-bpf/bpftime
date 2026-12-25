@@ -1434,3 +1434,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Supersedes the 2026-12-19 `#1405` placement entry keeping `tools/object/` and the `bpftime-object` crate: its sole callers (`example/attach_implementation/controller/controller.cpp` and `example/attach_implementation/benchmark/ebpf_controller/controller.cpp`) now call libbpf (`bpf_object__open`, `bpf_object__next_program`, `bpf_program__insns`, `bpf_program__insn_cnt`, `bpf_object__close`) directly, removing the `bpftime-object` workspace member, `Cargo.lock` entry, and `cargo rustc --emit=obj` step.
   - Folds `attach/simple_attach_impl/include/simple_attach.h` into `runtime/include/bpftime_attach_ops.h` and `vm/compat/include/ebpf_inst.h` into `vm/vm-core/include/ebpf-vm.h`.
   - `attach/rocm_attach_impl/{CMakeLists.txt,rocm_probe.hpp}` updates only the include directory and header name (`<ebpf_inst.h>` to `<ebpf-vm.h>`), keeping ROCm behavior and targets functionally intact.
+- **2026-12-25: forbid exit-time SHM unlink and delete `/tmp/bpftime-shm-*.lock` lifecycle lock files**.
+
+  > 非常建议把 agent 禁止自 unlink 写死（架构边界更干净，1 行生效）；如果要再删 leave_shm 里整段退出 flock+unlink（~15 行）立刻去, 写进 decision.
+  >
+  > /tmp/bpftime-shm-*.lock 不需要, rename 也不需要, 把类似的一大串东西都删掉. 必须 runtime 也要确保不会创建别的文件, 只是 open shm, close shm? 去做, 大幅度的减少代码, 越多越发
+
+  - Neither `agent` nor `syscall-server` unlinks `/dev/shm/<name>` on process exit; `leave_shm` only removes the exiting process's own PID slot (zero `SeqCst` fence, zero `h.idle()` scan, zero `flock`, zero `unlink`).
+  - `/tmp/bpftime-shm-*.lock`, `FileLock`, `lifecycle_lock`, `with_shm_lock`, and `rename()` are removed; `runtime/` creates no files other than `/dev/shm/<name>` (open/close SHM only).
+  - SHM cleanup happens only at the next `syscall-server` startup (`open_server_shm` resets an idle managed segment via `O_CREAT | O_EXCL`) or via explicit `bpftime remove` (`bpftime_remove_global_shm`).
+  - Supersedes the lifecycle file-lock and exit-time `TRY_EXCLUSIVE` unlink decisions in #597, #639, #935, #1950, and the 2026-11-26 L0–L3 lock inventory above (all preserved verbatim).

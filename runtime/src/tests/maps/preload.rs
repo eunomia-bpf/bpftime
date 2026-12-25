@@ -152,7 +152,7 @@ fixture!(session, startup_failure_and_log_sinks, || {
         cmd.env(LOG, "console").env("BPFTIME_LOG_LEVEL", fallback);
         cmd.envs(level.map(|v| (LEVEL, v)));
         logging(run(&mut cmd, 0), START, visible);
-        assert!(!exists());
+        assert!(exists());
     }
 });
 
@@ -163,7 +163,7 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
         if mode == "synthetic-fs" {
             logging(out, STARTED, CONSOLE);
         }
-        assert!(!exists(), "{mode}");
+        assert!(exists(), "{mode}");
     }
     assert!(!fs::read_dir(dir()).unwrap().any(|e| e
         .unwrap()
@@ -179,7 +179,7 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
         for msg in [START, STARTED, "[debug]"] {
             assert!(text.contains(msg), "{text}");
         }
-        assert!(!exists());
+        assert!(exists());
     }
     for n in [1, 2] {
         let rotated = log.with_added_extension(format!("{n}"));
@@ -234,19 +234,13 @@ fn agent() {
     assert!(run(cmd.env("HOME", "/proc/bpftime-unwritable-home"), 100).is_empty());
     assert!(start.elapsed() < Duration::from_millis(500));
 }
-fixture!(session, missing_and_locked_segments, || {
+fixture!(session, missing_segments, || {
     clear();
     agent();
     let mut cmd = helper(env!("SHM_HELPER"), "agent-dlopen", "");
     cmd.env_remove("LD_PRELOAD")
         .env("BPFTIME_TEST_AGENT_LIBRARY", AGENT);
     assert!(run(&mut cmd, 100).is_empty());
-    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap();
-    let path = format!("/tmp/bpftime-shm-{name}.lock");
-    let lock = fs::File::create(&path).unwrap();
-    lock.lock().unwrap();
-    agent();
-    fs::remove_file(path).unwrap();
 });
 
 fixture!(session, dead_allocator_owner, || unsafe {
@@ -333,15 +327,13 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
 }
 fixture!(session, last_peer_exit, || {
     check(server_exits_first().wait_with_output().unwrap(), 0);
-    assert!(!exists());
-});
-fixture!(session, last_peer_preserves_replacement, || {
-    let peer = server_exits_first();
-    clear();
-    let replacement = waiting();
-    check(peer.wait_with_output().unwrap(), 0);
     assert!(exists());
-    release(replacement);
+    let old = fs::File::open(shm_path()).unwrap();
+    let srv = waiting();
+    assert!(!same_segment(&old));
+    release(srv);
+    assert!(exists());
+    clear();
     assert!(!exists());
 });
 fn shm_path() -> String {
@@ -364,7 +356,7 @@ fixture!(session, last_peer_detached, || {
             release(srv);
             assert!(same);
         }
-        assert!(!exists());
+        assert!(exists());
     }
 });
 fixture!(session, last_peer_fork, || {
@@ -379,7 +371,7 @@ fixture!(session, last_peer_fork, || {
     input.write_all(b"c").unwrap();
     assert_eq!(check(peer.wait_with_output().unwrap(), 0), "c");
     assert!(!maps.contains(&shm_path()));
-    assert!(!exists());
+    assert!(exists());
 });
 fn kill_peer(mut peer: Child) {
     peer.kill().unwrap();
@@ -392,7 +384,7 @@ fixture!(session, last_peer_killed, || {
     let srv = waiting();
     assert!(!same_segment(&old));
     release(srv);
-    assert!(!exists());
+    assert!(exists());
 });
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {

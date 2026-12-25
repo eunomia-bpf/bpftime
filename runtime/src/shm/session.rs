@@ -4,30 +4,19 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
-// Accept one POSIX SHM component, with or without a leading slash.
-// Lock files keep their sanitized /tmp names and 255-byte path limit.
-pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8], lock: bool) -> Result<&'a CStr, i32> {
+// Decision: runtime only names /dev/shm/<name>; no /tmp lock files.
+pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8]) -> Result<&'a CStr, i32> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
-    let out = buf.iter_mut();
-    if lock {
-        let name = if name.is_empty() { b"default" } else { name };
-        let prefix = b"/tmp/bpftime-shm-";
-        let suffix = b".lock\0";
-        let n = 256 - prefix.len() - suffix.len();
-        let clean = name.iter().take(n).map(|&c| match c {
-            b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
-            _ => b'_',
-        });
-        let bytes = prefix.iter().copied().chain(clean).chain(*suffix);
-        out.zip(bytes).for_each(|(d, b)| *d = b);
+    let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
+    return_if!(invalid || name.len() > 255, Err(crate::INVALID));
+    let prefix: &[u8] = if cfg!(target_os = "linux") {
+        b"/dev/shm/"
     } else {
-        let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
-        return_if!(invalid || name.len() > 255, Err(crate::INVALID));
-        let linux = cfg!(target_os = "linux");
-        let prefix: &[u8] = if linux { b"/dev/shm/" } else { b"/" };
-        let bytes = prefix.iter().chain(name).chain(&[0]);
-        out.zip(bytes).for_each(|(d, b)| *d = *b);
-    }
+        b"/"
+    };
+    buf.iter_mut()
+        .zip(prefix.iter().chain(name).chain(&[0]))
+        .for_each(|(d, b)| *d = *b);
     CStr::from_bytes_until_nul(buf).map_err(|_| crate::INVALID)
 }
 
