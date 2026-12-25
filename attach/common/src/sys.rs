@@ -30,8 +30,42 @@ macro_rules! linux {
 }
 
 #[inline]
+pub fn pid() -> i32 {
+    unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) as i32 }
+}
+
+#[inline]
+pub fn euid() -> u32 {
+    unsafe { linux!(107, 175, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+#[inline]
 pub fn tid() -> i32 {
     unsafe { linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32 }
+}
+
+#[inline]
+pub fn nofile_limit() -> Option<usize> {
+    let mut limit = [0usize; 2];
+    let rc = unsafe { linux!(97, 163, 7, limit.as_mut_ptr(), 0, 0, 0, 0) };
+    (rc == 0).then_some(limit[0])
+}
+
+#[inline]
+pub fn vm_read(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
+    let len = buf.len();
+    let [local, remote] = [buf.as_mut_ptr() as usize, addr as usize].map(|base| [base, len]);
+    let n = unsafe { linux!(310, 270, pid, local.as_ptr(), 1, remote.as_ptr(), 1, 0) };
+    n == len as isize
+}
+
+#[inline]
+pub fn perf_event_open(tid: i32, attr: &[u64; 12]) -> Result<OwnedFd, i32> {
+    if attr[0] >> 32 > core::mem::size_of_val(attr) as u64 {
+        return Err(-EINVAL);
+    }
+    let fd = unsafe { linux!(298, 241, attr.as_ptr(), tid, -1isize, -1isize, 8, 0) } as i32;
+    unsafe { OwnedFd::from_raw(fd) }.ok_or(fd)
 }
 
 // Both ends of the trampoline use the same ten-word C ABI.
@@ -94,8 +128,21 @@ impl MappedRegion {
     /// # Safety
     /// Fixed mappings must not replace live storage. Page zero is a valid trampoline.
     pub unsafe fn map(addr: usize, len: usize, prot: i32, flags: i32, fd: i32) -> Option<Self> {
-        let p = unsafe { linux!(9, 222, addr, len, prot, flags, fd, 0) };
-        (p >= 0).then(|| Self(p as *mut u8, len))
+        unsafe { Self::try_map(addr, len, prot, flags, fd, 0) }.ok()
+    }
+    /// # Safety
+    /// As for [Self::map], preserving the kernel error for retries.
+    pub unsafe fn try_map(
+        at: usize,
+        n: usize,
+        prot: i32,
+        mode: i32,
+        fd: i32,
+        off: usize,
+    ) -> Result<Self, i32> {
+        let p = unsafe { linux!(9, 222, at, n, prot, mode, fd, off) };
+        return_if!(p < 0, Err(p as i32));
+        Ok(Self(p as *mut u8, n))
     }
     pub fn writable(len: usize) -> Result<Self, i32> {
         unsafe { Self::map(0, len, 3, 0x22, -1) }

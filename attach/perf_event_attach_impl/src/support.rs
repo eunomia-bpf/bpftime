@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Shared fixtures for the serial native perf and tail-call suites.
-extern crate std;
 use crate::*;
 use bpftime_kernel_user_map as _;
 use bpftime_runtime::*;
-use std::{
-    env,
-    ffi::{c_char, CStr, CString},
-    format,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    ptr::{null, null_mut},
-    thread,
-    time::Duration,
-    vec::Vec,
-};
+pub(crate) use std::ffi::{CStr, CString};
+pub(crate) use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+pub(crate) use std::ptr::{null, null_mut};
+pub(crate) use std::{env, thread, time::Duration};
 
 pub type Ptr = *mut u8;
-pub type Name = *const c_char;
+pub use bpftime_attach_common::Str as Name;
 extern "C" {
     pub fn __errno_location() -> *mut i32;
     fn fork() -> i32;
@@ -29,26 +22,37 @@ extern "C" {
 }
 
 pub fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
-    unsafe { *__errno_location() = 33 };
-    let result = run();
-    assert_eq!(unsafe { *__errno_location() }, 33);
-    result
+    unsafe {
+        let e = __errno_location();
+        *e = 33;
+        let result = run();
+        assert_eq!(*e, 33);
+        result
+    }
 }
 
-// These fixtures use four-byte kernel keys and values.
-pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result<OwnedFd> {
+// Owns a kernel BPF map created with four-byte keys and values.
+pub struct KernelMap(OwnedFd, i32);
+impl AsRawFd for KernelMap {
+    fn as_raw_fd(&self) -> i32 {
+        self.0.as_raw_fd()
+    }
+}
+
+pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result<KernelMap> {
     // The extensible options prefix ends with map_flags at offset 28.
     let opts = [32u64, 0, 0, u64::from(flags) << 32];
     let ptr = if flags == 0 { null() } else { opts.as_ptr() };
-    let fd = unsafe { bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr) };
-    (fd >= 0)
-        .then(|| unsafe { OwnedFd::from_raw_fd(fd) })
-        .ok_or_else(std::io::Error::last_os_error)
+    unsafe {
+        let fd = bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr);
+        return_if!(fd < 0, Err(std::io::Error::last_os_error()));
+        Ok(KernelMap(OwnedFd::from_raw_fd(fd), kind))
+    }
 }
 
-/// # Safety
-/// The descriptor must refer to a map with four-byte keys and values.
-pub unsafe fn kernel_value(map: &OwnedFd, key: u32) -> u32 {
+pub fn kernel_value(map: &KernelMap, key: u32) -> u32 {
+    // Only single-value hash (1) and array (2) maps write exactly four bytes.
+    assert!(matches!(map.1, 1 | 2));
     let mut value = 0;
     let rc = unsafe { bpf_map_lookup_elem(map.as_raw_fd(), &key, &mut value) };
     assert_eq!(rc, 0);
@@ -72,37 +76,28 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        unsafe {
-            bpftime_destroy_global_shm();
-            bpftime_rs_shm_remove(self.0.as_ptr());
-        }
+        unsafe { bpftime_destroy_global_shm() };
+        unsafe { bpftime_rs_shm_remove(self.0.as_ptr()) };
     }
 }
 
-pub struct Collector {
-    sampler: Sampler,
-    ctx: *mut std::ffi::c_void,
-}
+pub struct Collector(pub Sampler, bpftime_attach_common::Addr);
 // Only one thread polls. Workers execute already-loaded programs through the shared context.
 unsafe impl Sync for Collector {}
 impl Default for Collector {
     fn default() -> Self {
         let ctx = bpftime_attach_ctx_create();
-        let sampler = Sampler::empty();
         assert!(!ctx.is_null());
         assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
-        Self { sampler, ctx }
+        Self(Sampler::empty(), ctx)
     }
 }
 impl Collector {
-    pub fn sampler(&self) -> &Sampler {
-        &self.sampler
-    }
     pub fn poll(&self, only_async: bool) -> usize {
-        unsafe { self.sampler.poll(only_async) }
+        unsafe { self.0.poll_if(only_async, || true) }
     }
     pub fn program(&self, fd: i32) -> *mut ProgState {
-        let prog = bpftime_program(self.ctx, fd);
+        let prog = bpftime_program(self.1, fd);
         assert!(!prog.is_null());
         prog
     }
@@ -112,8 +107,7 @@ impl Collector {
         }
     }
     pub fn run<T>(&self, fd: i32, ctx: &mut T) -> u64 {
-        let prog = self.program(fd);
-        let mut value = 0xdead;
+        let (prog, mut value) = (self.program(fd), 0xdead);
         let data = std::ptr::from_mut(ctx).cast();
         let rc =
             unsafe { bpftime_rs_exec(prog, data, size_of::<T>(), &mut value, false, null_mut()) };
@@ -124,7 +118,7 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         release_samples();
-        bpftime_ctx_destroy(self.ctx);
+        bpftime_ctx_destroy(self.1);
     }
 }
 
@@ -157,8 +151,10 @@ pub fn get(fd: i32, key: i32) -> u64 {
     unsafe { *element(fd, key).cast::<u64>().as_ref().unwrap() }
 }
 pub fn delete(fd: i32, key: i32) {
-    let rc = unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) };
-    assert_eq!(rc, 0);
+    assert_eq!(
+        unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) },
+        0
+    );
 }
 pub fn returning_zero(name: &CStr, kind: i32, mut code: Vec<u64>) -> i32 {
     code.extend([mov(0, 0), EXIT]);
@@ -218,11 +214,8 @@ pub fn with_workers(n: usize, run: impl Fn(usize) + Sync, main: impl FnOnce()) {
 }
 
 // Stopping in the child lets the parent observe a precise point in a write.
-pub struct Child(i32);
+pub struct Child(pub(crate) i32);
 impl Child {
-    pub fn pid(&self) -> i32 {
-        self.0
-    }
     pub fn start(f: impl FnOnce()) -> Self {
         let pid = unsafe { fork() };
         assert!(pid >= 0);
@@ -240,9 +233,7 @@ impl Child {
     fn wait(&mut self, flags: i32) -> i32 {
         let mut status = 0;
         assert_eq!(unsafe { waitpid(self.0, &mut status, flags) }, self.0);
-        if status & 255 != 127 {
-            self.0 = 0;
-        }
+        self.0 = if status & 255 == 127 { self.0 } else { 0 };
         status
     }
     pub fn finish(mut self) {
@@ -254,10 +245,9 @@ impl Child {
 }
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.0 > 0 {
-            self.signal(9);
-            assert_eq!(self.wait(0), 9);
-        }
+        return_if!(self.0 == 0);
+        self.signal(9);
+        assert_eq!(self.wait(0), 9);
     }
 }
 pub fn stop() {
@@ -265,4 +255,14 @@ pub fn stop() {
 }
 pub fn pause_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
+}
+pub fn with_sample(sample: Option<&PerfSample>, f: impl FnOnce()) {
+    let tls = core::ptr::NonNull::new(helper_tls()).expect("helper tls");
+    let slot = unsafe { &raw mut (*tls.as_ptr()).sample };
+    let prev = unsafe { slot.replace(sample.map_or(null(), core::ptr::from_ref)) };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    unsafe { slot.write(prev) };
+    if let Err(e) = res {
+        std::panic::resume_unwind(e);
+    }
 }
