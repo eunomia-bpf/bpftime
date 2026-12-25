@@ -1,33 +1,36 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_runtime::{return_if, Dispatch, Ops, Points, Run};
+use bpftime_runtime::{bpftime_config, return_if, Dispatch, Ops, Points, Run, UPROBE_TYPES};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-mod darwin;
+#[path = "darwin.rs"]
+mod platform;
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::uprobe as platform;
-#[cfg(target_os = "macos")]
-use darwin as platform;
 pub use platform::bpftime_uprobe_parse;
 #[allow(unsafe_code)]
 mod entry;
 use bpftime_attach_common::Addr as Ptr;
-use bpftime_runtime::UPROBE_TYPES as TYPES;
 use core::mem::MaybeUninit;
 use core::ptr::{null_mut, NonNull};
 use entry::Object;
-const OVERRIDE: i32 = 1008;
+const OVERRIDE: i32 = UPROBE_TYPES[2];
 
 #[derive(Default)]
 struct Hooks {
     listeners: [Option<Object>; 2],
-    replacement: Ptr,
+    replacement: Option<entry::Handle>,
 }
 pub struct Manager {
     tracer: Option<Object>,
     gum: Object,
     points: Points<Hooks>,
 }
+
+// Decision: single uninitialized ELF .bss slot for the process-wide Frida
+// manager; initialized once in register() and torn down by Ops::destroy so no
+// static constructor or heap wrapper is emitted.
+static mut MANAGER: MaybeUninit<Manager> = MaybeUninit::uninit();
 
 /// # Safety
 /// Register once with a live attachment context.
@@ -43,10 +46,8 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     unsafe extern "C" fn destroy(m: Ptr) {
         unsafe { m.cast::<Manager>().drop_in_place() };
     }
-    let manager =
-        unsafe { Manager::new((*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer) };
-    static mut MANAGER: MaybeUninit<Manager> = MaybeUninit::uninit();
-    let m = (&raw mut MANAGER).cast::<Manager>();
+
+    let manager = Manager::new(unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer });
     #[cfg(target_os = "linux")]
     unsafe {
         // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
@@ -59,18 +60,19 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         #[cfg(target_arch = "aarch64")]
         gum_module_registry_obtain();
     }
+
+    let m = (&raw mut MANAGER).cast::<Manager>();
     let ops = Ops {
         attach: Some(arm),
         detach: Some(detach),
         parse: Some(bpftime_uprobe_parse),
-        free: None,
         mapped: Some(platform::bpftime_uprobe_mapped),
         destroy: Some(destroy),
-        signal: false,
         helpers: Some(entry::helpers),
         stack: Some(entry::stack),
+        ..Ops::default()
     };
-    unsafe { ops.install(ctx, &TYPES, m.cast(), Some(|| m.write(manager))) }
+    unsafe { ops.install(ctx, &UPROBE_TYPES, m.cast(), Some(|| m.write(manager))) }
 }
 
 #[allow(unsafe_code)]
@@ -81,13 +83,13 @@ impl Manager {
     pub unsafe fn attach(&mut self, addr: Ptr, ty: i32, run: Run, data: Ptr) -> Result<i32, i32> {
         return_if!(addr.is_null(), Err(-22));
         let unsupported = if cfg!(target_os = "macos") { -45 } else { -95 };
-        return_if!(!TYPES.contains(&ty), Err(unsupported));
+        return_if!(!UPROBE_TYPES.contains(&ty), Err(unsupported));
         let arm = |h: &mut Hooks, d: &Dispatch, previous: Option<i32>| {
-            let replaced = !h.replacement.is_null();
-            let conflict = previous.is_some() && (ty >= OVERRIDE) != replaced;
-            return_if!(conflict, (-17, false));
-            return_if!(replaced, (0, false));
-            (h.arm(self.gum.0, NonNull::from(d).cast(), addr, ty), false)
+            if let Some(prev) = previous {
+                return_if!((prev >= OVERRIDE) != (ty >= OVERRIDE), (-17, false));
+                return_if!(ty >= OVERRIDE, (0, false));
+            }
+            (h.arm(self.gum.0, d, addr, ty), false)
         };
         unsafe { self.points.attach((addr, 0), ty, (run, data), arm) }
     }

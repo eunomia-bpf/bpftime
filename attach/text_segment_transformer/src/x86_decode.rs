@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! Allocation-free x86-64 scan. Length and safety are independent: knowing
 //! where an instruction ends does not imply it preserves the syscall number.
 
@@ -209,8 +210,7 @@ mod tests {
     fn resynchronizes_after_overlong_prefixes_but_ignores_a_truncated_operand() {
         let bytes = [&[0x66; 16][..], &[0x90], &STUB].concat();
         assert_eq!(scan(&bytes), Some((22, Some((18, 0x10270)))));
-        let tail = [0xb8, 0x0f, 5];
-        assert_eq!(next_patch(&tail, 0, core::ptr::null()), None);
+        assert_eq!(next_patch(&[0xb8, 0x0f, 5], 0, core::ptr::null()), None);
     }
 
     #[test]

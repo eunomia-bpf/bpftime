@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-use super::{log, variable, Addr, Str};
-use crate::trampoline::{write_page, COUNT};
+use super::{log, variable, Addr};
+use crate::trampoline::COUNT;
 use crate::x86_decode::{next_patch, SLOT};
-use bpftime_attach_common::linux::{mprotect, MappedRegion};
+use bpftime_attach_common::linux::{mprotect, realpath, write_page, MappedRegion};
 use bpftime_runtime::{return_if, some_or_return};
 use core::{ffi::CStr, slice};
 
@@ -10,7 +10,6 @@ const PAGE: usize = 4096;
 const LOW_SIZE: usize = (COUNT * SLOT + 12).next_multiple_of(PAGE);
 
 extern "C" {
-    fn realpath(path: Str, buf: &mut [u8; 4096]) -> Str;
     fn syscall_hooker_asm();
     fn syscall_addr();
 }
@@ -43,7 +42,7 @@ pub(super) unsafe extern "C" fn setup_syscall_tracer() -> bool {
             .filter(|m| m.as_ptr() as usize == addr)
     };
     let (map, len, perm, message): (_, _, _, &[u8]) = if let Some(page) = exact(0, PAGE, 7, 0x32) {
-        unsafe { write_page(page.as_ptr(), &jump) };
+        unsafe { write_page(page.as_ptr(), COUNT, &jump) };
         (page, PAGE, 4, b"Page zero setted up..")
     } else {
         let mut addresses = (0x10000..0x10000000usize).step_by(0x10000);

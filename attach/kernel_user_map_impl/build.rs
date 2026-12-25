@@ -12,16 +12,12 @@ fn main() {
         .filter(|p| p.extension().is_some_and(|e| e == "c"))
         .collect();
     sources.sort();
-    bpftime_build::native::archive(
-        "bpf",
-        "CC",
-        &[
-            "-fvisibility=hidden",
-            "-I../../third_party/libbpf/include",
-            "-I../../third_party/libbpf/include/uapi",
-        ],
-        &sources,
-    );
+    let flags = [
+        "-fvisibility=hidden",
+        "-I../../third_party/libbpf/include",
+        "-I../../third_party/libbpf/include/uapi",
+    ];
+    bpftime_build::native::archive("bpf", "CC", &flags, &sources);
     println!("cargo:rustc-link-lib=elf");
     println!("cargo:rustc-link-lib=z");
 }

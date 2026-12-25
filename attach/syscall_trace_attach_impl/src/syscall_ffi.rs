@@ -26,8 +26,7 @@ impl Drop for Guard {
     }
 }
 pub(super) fn begin(active: bool) -> Option<Guard> {
-    active.then(enter_callback)??;
-    Some(Guard)
+    active.then(enter_callback)?.map(|_| Guard)
 }
 pub(super) struct Link(Run, Addr);
 impl Link {
@@ -86,10 +85,6 @@ extern "C" fn bpftime_trace_detach(_: Addr, id: i32) -> i32 {
     INSTANCE.remove(id)
 }
 
-extern "C" {
-    fn __errno_location() -> *mut Cell<i32>;
-}
-
 // On Linux ARM, 0x10000 is O_DIRECT.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_DIRECTORY: i32 = 0x4000;
@@ -117,9 +112,10 @@ pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
 pub use bpftime_attach_common::sys::tid;
 
 pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
-    let saved = unsafe { (*__errno_location()).get() };
+    let slot = linux::errno_slot();
+    let saved = slot.get();
     let ret = run();
-    unsafe { (*__errno_location()).set(saved) };
+    slot.set(saved);
     ret
 }
 
@@ -170,7 +166,7 @@ impl Trace {
         unsafe { self.points.detach(id, disarm) }
     }
     pub(super) fn event(&self, key: usize) -> Option<&Dispatch> {
-        unsafe { self.events.get(key)?.load(Acquire).as_ref() }
+        unsafe { self.events[key].load(Acquire).as_ref() }
     }
     pub(super) fn visit(&self, key: usize, mut run: impl FnMut(Link, u8)) {
         if let Some(d) = self.event(key) {
@@ -184,18 +180,12 @@ impl Trace {
 }
 
 // The owner keeps the trace alive through dispatch and detach.
-fn with_current<T>(run: impl FnOnce(Option<&Trace>) -> T) -> T {
-    run(unsafe { CURRENT.load(Acquire).as_ref() })
-}
-
 syscall_entry! {
     #[no_mangle]
     syscall_callback(call) {
-        with_current(|trace| {
-            let orig = ORIGINAL.load(Acquire);
-            let original = || unsafe { linux::invoke(orig, &call) };
-            trace.map_or_else(original, |t| t.dispatch(&call, original))
-        })
+        let original = || unsafe { linux::invoke(ORIGINAL.load(Acquire), &call) };
+        let trace = unsafe { CURRENT.load(Acquire).as_ref() };
+        trace.map_or_else(original, |t| t.dispatch(&call, original))
     }
 }
 
@@ -214,8 +204,7 @@ pub fn bpftime_trace_end() {
 
 // The preload hook may be installed before a session publishes its trace.
 pub fn install_syscall_hook(hook: &mut Hook) {
-    let orig = hook.map_or(null_mut(), |f| f as *mut ());
-    ORIGINAL.store(orig, Release);
+    ORIGINAL.store(hook.map_or(null_mut(), |f| f as *mut ()), Release);
     *hook = Some(syscall_callback);
 }
 

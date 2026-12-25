@@ -20,8 +20,7 @@ std::thread_local! {
 pub(super) unsafe fn mprotect(p: Ptr, len: usize, prot: i32) -> i32 {
     let (start, end, fault) = WATCH.get();
     if (start..end).contains(&(p as usize)) {
-        let write = prot & PROT_WRITE != 0;
-        let next = match (fault, write) {
+        let next = match (fault, prot & PROT_WRITE != 0) {
             (Fault::Write, true) | (Fault::RestoreAlways, false) => return -1,
             (Fault::Rwx, true) if prot & PROT_EXEC != 0 => return -1,
             (Fault::RestoreOnce, false) => Some(Fault::None),
@@ -55,7 +54,8 @@ fn target(cross: bool) -> usize {
         assert_eq!(os::mprotect(p, 2 * page, PROT_READ | PROT_WRITE), 0);
         let addr = p as usize + if cross { page - 2 } else { 0 };
         core::ptr::copy_nonoverlapping(ORIGINAL.as_ptr(), addr as *mut u8, ORIGINAL.len());
-        flush(addr, ORIGINAL.len());
+        // SAFETY: `[addr, addr + ORIGINAL.len())` lies inside the fresh test mapping.
+        os::flush_icache(addr, ORIGINAL.len());
         assert_eq!(os::mprotect(p, 2 * page, RX), 0);
         if cross {
             assert_eq!(os::mprotect(p.add(page), page, RWX), 0);
@@ -72,16 +72,17 @@ fn deny(fault: Fault) {
 
 fn check(addr: usize, hits: u64) {
     let call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(addr) };
-    assert_eq!(call(41), 42);
-    assert_eq!(probes::HITS.load(Relaxed), hits);
+    assert_eq!((call(41), probes::HITS.load(Relaxed)), (42, hits));
 }
 
-fn restored(addr: usize, prot: i32) {
-    assert_eq!(
-        unsafe { core::slice::from_raw_parts(addr as *const u8, ORIGINAL.len()) },
-        ORIGINAL
-    );
-    assert_eq!(maps::readable(addr, 1, maps::reader()).unwrap().0[0], prot);
+fn prot(addr: usize) -> i32 {
+    maps::readable(addr, 1, maps::reader()).unwrap().0[0]
+}
+
+fn restored(addr: usize, expected: i32) {
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, ORIGINAL.len()) };
+    assert_eq!(bytes, ORIGINAL);
+    assert_eq!(prot(addr), expected);
 }
 
 #[test]
@@ -105,7 +106,7 @@ fn failed_arm_and_rollback() {
         }
         deny(Fault::None);
         let id = arm(addr, ENTRY, count);
-        assert_eq!(maps::readable(addr, 1, maps::reader()).unwrap().0[0], RX);
+        assert_eq!(prot(addr), RX);
         check(addr, 1);
         detach(id);
         restored(addr, RX);
@@ -127,9 +128,9 @@ fn failed_disarm() {
     }
     deny(Fault::None);
     // The failed removal still owns its ID for retry, but the site is disarmed.
-    for kind in [ENTRY, RETURN] {
-        assert_eq!(probes::try_attach(addr, kind, count), -os::EIO);
-    }
+    assert!([ENTRY, RETURN]
+        .into_iter()
+        .all(|k| probes::try_attach(addr, k, count) == -os::EIO));
     detach(id);
     let ret = arm(addr, RETURN, count);
     check(addr, 2);
@@ -149,8 +150,5 @@ fn cross_page_permissions() {
     check(addr, 1);
     detach(id);
     restored(addr, RX);
-    assert_eq!(
-        maps::readable(addr + 2, 1, maps::reader()).unwrap().0[0],
-        RWX
-    );
+    assert_eq!(prot(addr + 2), RWX);
 }

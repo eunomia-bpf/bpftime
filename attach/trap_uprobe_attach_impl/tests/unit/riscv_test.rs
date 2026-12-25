@@ -62,9 +62,9 @@ fn emulation() {
     probe(bge, &[(5, 5, 2), (4, 5, 1), (u64::MAX, 5, 1)]);
     probe(cj, &[(1, 0, 8)]);
     probe(cbnez, &[(0, 0, 1), (3, 0, 2)]);
-    let to = helper as *const () as u64;
-    ids.push(arm(cjr as *const () as usize, ENTRY, count));
-    ids.push(arm(cjr as *const () as usize, RETURN, |r| {
+    let to = helper as Ptr as u64;
+    ids.push(arm(cjr as Ptr as usize, ENTRY, count));
+    ids.push(arm(cjr as Ptr as usize, RETURN, |r| {
         if arch::retval(r) == 1005 {
             count(r)
         } else {
@@ -73,19 +73,14 @@ fn emulation() {
     }));
     assert_eq!(cjr(5, to), 1005);
     assert_eq!(HITS.load(Relaxed), 12);
-    ids.push(arm(jalr as *const () as usize, ENTRY, count));
+    ids.push(arm(jalr as Ptr as usize, ENTRY, count));
     assert_eq!(jalr(6, to), 1006);
     assert_eq!(HITS.load(Relaxed), 13);
-    for id in ids {
-        detach(id);
-    }
-    for p in [
-        0,
-        ebreak as *const () as usize,
-        cebreak as *const () as usize,
-    ] {
-        assert!(unsafe { patch::decode(p) }.is_err());
-    }
+    ids.into_iter().for_each(detach);
+    let bad = [0, ebreak as Ptr as usize, cebreak as Ptr as usize];
+    assert!(bad
+        .into_iter()
+        .all(|p| unsafe { patch::decode(p) }.is_err()));
     assert!(unsafe { patch::decode(to as usize) }.is_ok());
 }
 
@@ -93,32 +88,30 @@ pub(crate) fn split(addr: usize) -> usize {
     let p = addr + 2;
     assert_eq!(p % 4, 2);
     let (insn, _) = unsafe { patch::decode(p) }.unwrap();
-    assert_eq!(insn.orig & 3, 3);
-    assert_eq!(insn.len, 4);
+    assert_eq!((insn.orig & 3, insn.len), (3, 4));
     p
 }
 
 #[test]
 fn split_branch() {
     let _guard = REGISTRY.lock().unwrap();
-    let p = split(branch as *const () as usize);
+    let p = split(branch as Ptr as usize);
     let before = SPLITS.load(Relaxed);
     HITS.store(0, Relaxed);
     let id = arm(p, ENTRY, count);
     assert_eq!(SPLITS.load(Relaxed), before + 1);
-    assert_eq!(branch(0, 0), 2);
-    assert_eq!(branch(5, 0), 1);
-    assert_eq!(HITS.load(Relaxed), 2);
+    assert_eq!((branch(0, 0), branch(5, 0), HITS.load(Relaxed)), (2, 1, 2));
     detach(id);
-    assert_eq!(SPLITS.load(Relaxed), before + 2);
-    assert_eq!(branch(0, 0), 2);
-    assert_eq!(HITS.load(Relaxed), 2);
+    assert_eq!(
+        (SPLITS.load(Relaxed), branch(0, 0), HITS.load(Relaxed)),
+        (before + 2, 2, 2)
+    );
 }
 
 #[test]
 fn concurrent_three_phase_patch() {
     let _guard = REGISTRY.lock().unwrap();
-    let p = split(inc as *const () as usize);
+    let p = split(inc as Ptr as usize);
     let before = SPLITS.load(Relaxed);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {
@@ -137,7 +130,8 @@ fn concurrent_three_phase_patch() {
         |i, _| assert_eq!(inc(42 + i, 0), 43 + i),
         || cycles(p, record, false),
     );
-    assert_eq!(SPLITS.load(Relaxed), before + 400);
-    assert_eq!(SEEN.load(Relaxed), 15);
-    assert_eq!(inc(99, 0), 100);
+    assert_eq!(
+        (SPLITS.load(Relaxed), SEEN.load(Relaxed), inc(99, 0)),
+        (before + 400, 15, 100)
+    );
 }

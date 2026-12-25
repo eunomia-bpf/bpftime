@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![deny(unsafe_code)]
 //! Linux kernel-user map hooks. Only fixed headers and inline values live in SHM.
 #![no_std]
 #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 pub type Regs = [u64; 34];
 pub const ALIGN: usize = 4;
 pub(crate) const BREAK: u32 = 0xd4200000;

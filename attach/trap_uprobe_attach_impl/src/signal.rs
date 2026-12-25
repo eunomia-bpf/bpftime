@@ -2,12 +2,50 @@
 #![allow(unsafe_code)]
 use super::*;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, enter_callback, return_if, Override};
-use core::cell::Cell;
+use bpftime_runtime::{bpftime_callback_state, enter_callback, Override};
+use core::{cell::Cell, ptr::NonNull};
 use os::*;
-use state::Slot;
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
+type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
+
+#[derive(Clone, Copy)]
+struct Frame {
+    // Code records outlive detach. A null site denotes an unused, zeroed frame.
+    site: Option<&'static Code>,
+    ret: u64,
+    sp: u64,
+}
+
+// Shared only with nested traps on the owning thread. Helpers may run while a
+// callback is live, so updates never borrow the whole state mutably.
+struct Slot {
+    owned: AtomicBool,
+    stack: [Cell<Frame>; 128],
+    pending: Cell<usize>,
+    regs: Cell<Option<NonNull<(arch::Regs, bool)>>>,
+}
+
+impl Slot {
+    fn watch(&self, code: &'static Code, sp: u64, ra: &mut u64) {
+        if let Some(slot) = self.stack.get(self.pending.get()) {
+            slot.set(Frame {
+                site: Some(code),
+                ret: *ra,
+                sp,
+            });
+            self.pending.set(self.pending.get() + 1);
+            *ra = trampoline as Ptr as u64;
+        }
+    }
+
+    fn pop(&self, sp: u64) -> Option<Frame> {
+        let stack = self.stack.get(..self.pending.get())?;
+        let index = stack.iter().rposition(|f| f.get().sp.wrapping_add(8) >= sp);
+        self.pending.set(index.unwrap_or(0));
+        Some(stack[index?].get())
+    }
+}
 
 // A return probe always lands on the same breakpoint in executable text.
 #[unsafe(naked)]
@@ -18,32 +56,36 @@ pub(super) extern "C" fn trampoline() {
 // Only a host disposition needs saving. None means our handler is installed.
 fn disposition() -> Result<Option<SigAction>, i32> {
     let mut old = SigAction::default();
-    let rc = unsafe { sigaction(SIGTRAP, null(), &mut old) };
-    return_if!(rc != 0, Err(-EIO));
-    Ok((old.sa_sigaction != on_trap as *const () as usize).then_some(old))
+    return_if!(
+        unsafe { sigaction(SIGTRAP, null(), (&raw mut old).cast()) } != 0,
+        Err(-EIO)
+    );
+    Ok((old.sa_sigaction != on_trap as Ptr as usize).then_some(old))
 }
 
 pub(super) fn install() -> Result<(), i32> {
     let old = some_or_return!(disposition()?, Ok(()));
     unsafe { bpftime_runtime::signal_fork_reset(reset_slots) }?;
     let mut action = SigAction::default();
-    action.sa_sigaction = on_trap as *const () as usize;
+    action.sa_sigaction = on_trap as Ptr as usize;
     action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
     PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
-    let rc = unsafe { sigaction(SIGTRAP, &action, null_mut()) };
-    (rc == 0).then_some(()).ok_or(-EIO)
+    return_if!(
+        unsafe { sigaction(SIGTRAP, (&raw const action).cast(), null_mut()) } != 0,
+        Err(-EIO)
+    );
+    Ok(())
 }
 
 #[cfg(not(test))]
 #[used]
 #[link_section = ".fini_array"]
 static UNINSTALL: extern "C" fn() = uninstall;
-
 #[cfg(not(test))]
 extern "C" fn uninstall() {
     let prev = PREVIOUS.load(Acquire);
     if !prev.is_null() && matches!(disposition(), Ok(None)) {
-        unsafe { sigaction(SIGTRAP, prev, null_mut()) };
+        unsafe { sigaction(SIGTRAP, prev.cast(), null_mut()) };
     }
 }
 
@@ -53,16 +95,28 @@ unsafe impl Sync for Slots {}
 // Zero means unclaimed, no live register snapshot and no pending frames.
 static SLOTS: Slots = unsafe { core::mem::zeroed() };
 
+fn reset_slots() {
+    let current = tls().get();
+    // The owner vanished at fork. Reinitialize before allowing reuse.
+    for slot in &SLOTS.0 {
+        if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
+            slot.pending.set(0);
+            slot.regs.set(None);
+            slot.owned.store(false, Release);
+        }
+    }
+}
+
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
     ".balign 8",
     "trap_slot: .zero 8",
     ".popsection"
 );
-// The initial-exec slot is one nullable pointer. Nested signals may
-// access it too, so never borrow its contents exclusively.
-type Tls = Cell<Option<&'static Slot>>;
 
+// The initial-exec slot is one nullable pointer. Nested signals may access
+// it too, so never borrow its contents exclusively.
+type Tls = Cell<Option<&'static Slot>>;
 fn tls() -> &'static Tls {
     unsafe { &*tls!("trap_slot", Tls) }
 }
@@ -70,8 +124,9 @@ fn tls() -> &'static Tls {
 fn claim(tls: &Tls) -> Option<&'static Slot> {
     return_if!(tls.get().is_some(), tls.get());
     let slot = SLOTS.0.iter().find(|s| {
-        let claim = s.owned.compare_exchange(false, true, Acquire, Relaxed);
-        claim.is_ok()
+        s.owned
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_ok()
     });
     #[cfg(test)]
     if slot.is_none() {
@@ -84,21 +139,9 @@ fn claim(tls: &Tls) -> Option<&'static Slot> {
 fn release(tls: &Tls) {
     #[cfg(test)]
     assert_eq!(unsafe { (*bpftime_callback_state()).signal_depth }, 1);
-    if let Some(slot) = tls.get().filter(|s| s.pending.get() == 0) {
+    if let Some(s) = tls.get().filter(|s| s.pending.get() == 0) {
         tls.set(None);
-        slot.owned.store(false, Release);
-    }
-}
-
-fn reset_slots() {
-    let current = tls().get();
-    // The owner vanished at fork. Reinitialize before allowing reuse.
-    for slot in &SLOTS.0 {
-        if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
-            slot.pending.set(0);
-            slot.regs.set(None);
-            slot.owned.store(false, Release);
-        }
+        s.owned.store(false, Release);
     }
 }
 
@@ -117,15 +160,13 @@ pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i3
 
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
 pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    let v = some_or_return!(value(Some(n as u32)), -EINVAL as u64);
-    unsafe { (out as *mut u64).write(v) };
+    unsafe { (out as *mut u64).write(some_or_return!(value(Some(n as u32)), -EINVAL as u64)) };
     0
 }
 
 #[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
 unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
-    let v = some_or_return!(value(None), -EOPNOTSUPP as u64);
-    unsafe { (out as *mut u64).write(v) };
+    unsafe { (out as *mut u64).write(some_or_return!(value(None), -EOPNOTSUPP as u64)) };
     0
 }
 
@@ -188,7 +229,7 @@ unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
     let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
     unsafe {
         if info.as_ref().is_none_or(|i| i.si_code > 0) {
-            if pc == trampoline as *const () as usize {
+            if pc == trampoline as Ptr as usize {
                 let slot = some_or_return!(tls().get());
                 let frame = some_or_return!(slot.pop(r[arch::SP]));
                 r[arch::PC] = frame.ret;
@@ -221,11 +262,10 @@ unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
 
         // Forward the original signal frame for host and non-breakpoint traps.
         let old = some_or_return!(PREVIOUS.load(Acquire).as_ref());
-        type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
         match old.sa_sigaction {
             SIG_IGN => (),
             SIG_DFL => {
-                sigaction(sig, old, null_mut());
+                sigaction(sig, (&raw const *old).cast(), null_mut());
                 raise(sig);
             }
             p if old.sa_flags & SA_SIGINFO != 0 => {
@@ -238,38 +278,26 @@ unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
 
 #[test]
 fn fork_reclaims_sibling_slots() {
-    use super::tests::{_exit, fork, wait_for_child};
     let _registry = REGISTRY.lock().unwrap();
-    let addr = address(probes::add_one);
-    let id = probes::arm(addr, ENTRY, probes::count);
+    let id = probes::arm(probes::add_one as Ptr as usize, ENTRY, probes::count);
     // Hold the whole pool on the parent thread without spawning 1024 threads.
     let held = [const { Tls::new(None) }; SLOTS.0.len()];
-    for tls in &held {
-        assert!(claim(tls).is_some());
-    }
-    std::thread::spawn(|| unsafe {
-        let pid = fork();
-        if pid == 0 {
-            let hits = probes::HITS.load(Relaxed);
-            let exhausted = EXHAUSTED.load(Relaxed);
-            let value = probes::add_one(41);
-            let exhaustion_delta = EXHAUSTED.load(Relaxed) - exhausted;
-            let ok = value == 42
-                && probes::HITS.load(Relaxed) == hits + 1
-                && exhaustion_delta == 0
-                && SLOTS.0.iter().all(|slot| !slot.owned.load(Relaxed));
-            _exit(i32::from(!ok));
-        }
-        wait_for_child(pid);
-    })
-    .join()
-    .unwrap();
+    assert!(held.iter().all(|tls| claim(tls).is_some()));
+    tests::in_forked_child(|| {
+        let (hits, exhausted) = (probes::HITS.load(Relaxed), EXHAUSTED.load(Relaxed));
+        probes::add_one(41) == 42
+            && probes::HITS.load(Relaxed) == hits + 1
+            && EXHAUSTED.load(Relaxed) == exhausted
+            && SLOTS.0.iter().all(|slot| !slot.owned.load(Relaxed))
+    });
     for tls in &held {
         assert!(tls.get().unwrap().owned.load(Relaxed));
         // release() runs while the outermost handler still counts its depth.
-        unsafe { (*bpftime_callback_state()).signal_depth = 1 };
-        release(tls);
-        unsafe { (*bpftime_callback_state()).signal_depth = 0 };
+        unsafe {
+            bpftime_callback_state().as_mut().unwrap().signal_depth = 1;
+            release(tls);
+            bpftime_callback_state().as_mut().unwrap().signal_depth = 0;
+        }
     }
     probes::detach(id);
 }
