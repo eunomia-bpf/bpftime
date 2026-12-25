@@ -16,12 +16,8 @@ pub(super) fn initialize(pid: i32) -> Option<()> {
     message(2, b"Initialize syscall server");
 
     // Startup owns the bootstrap configuration until the session is published.
-    // The lifecycle guard covers both membership and the initial epoch.
     // Rejoining an active session must preserve its live handlers.
-    let cfg = unsafe { &mut *agent_config().cast_mut() };
-    bootstrap(cfg);
-    let name = unsafe { CStr::from_ptr(cfg.global_shm_name.as_ptr()) };
-    let _lock = lifecycle_lock(name.to_bytes(), false)?;
+    bootstrap(unsafe { &mut *agent_config().cast_mut() });
     let external_btf = with_kernel() || env(c"BPFTIME_BTF_PATH", |path| path.is_some());
     let reset = unsafe { open_server_shm(pid, external_btf) }.ok()?;
     #[cfg(feature = "cuda")]

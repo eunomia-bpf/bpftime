@@ -108,7 +108,15 @@ pub(crate) fn detach_all(slots: &[AtomicI32]) -> i32 {
 }
 
 pub fn follow(pid: i32, agent: &Path, mut child: Child, shm: &Path, data: &str) -> Exit {
-    let ready = |name: &OsStr| lifecycle_lock(name.as_bytes(), true).is_some();
+    // Header.magic (offset 0) is stored last with Release when startup finishes.
+    let ready = || {
+        use std::io::Read;
+        let mut magic = [0u8; 8];
+        fs::File::open(shm)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && u64::from_ne_bytes(magic) != 0
+    };
     let mut running = || {
         return_if!(matches!(child.try_wait(), Ok(None)), true);
         clear_forwarding();
@@ -118,7 +126,7 @@ pub fn follow(pid: i32, agent: &Path, mut child: Child, shm: &Path, data: &str) 
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
     handle(&[INT, TERM], Some(interrupt));
     for _ in 0..60 {
-        if !running() || shm.exists() && shm.file_name().is_some_and(ready) {
+        if !running() || ready() {
             break;
         }
         sleep(50);

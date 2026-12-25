@@ -8,10 +8,10 @@ use core::sync::atomic::Ordering::Acquire;
 export!(unsafe fn bpftime_rs_config_defaults(vm: Name, log: Name) -> RuntimeConfig =>
     crate::config::defaults(unsafe { name_bytes(vm) }, unsafe { name_bytes(log) }));
 export!(unsafe fn bpftime_rs_shm_remove(name: Name) -> bool =>
-    session::path(&mut [0; 265], unsafe { name_bytes(name) }, false).is_ok_and(|p| sys::shm::unlink(p) == 0));
+    session::path(&mut [0; 265], unsafe { name_bytes(name) }).is_ok_and(|p| sys::shm::unlink(p) == 0));
 export!(unsafe fn bpftime_rs_shm_status(name: Name) -> i32 => {
     let mut buf = [0; 265];
-    let path = status!(session::path(&mut buf, unsafe { name_bytes(name) }, false));
+    let path = status!(session::path(&mut buf, unsafe { name_bytes(name) }));
     let fd = sys::shm::segment(path, false, true);
     return_if!(fd < 0, fd);
     sys::shm::close(fd)

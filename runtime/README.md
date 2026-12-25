@@ -119,7 +119,7 @@ and payload. Keep the descriptor live or retain the allocation through use.
 Per-CPU scratch may require a vCPU lease across execution and nested tail
 calls. Perf output has its own writer lock, distinct from array access.
 Segment allocation and release share the header lock. Keep these cases
-separate from lifecycle file locks and process-local attach synchronization.
+separate from process-local attach synchronization.
 
 **Every SHM mutex acquisition uses `pthread_mutex_trylock`** since
 [#1798](https://github.com/eunomia-bpf/bpftime/pull/1798).
