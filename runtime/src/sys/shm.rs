@@ -79,7 +79,7 @@ pub fn created() -> bool {
 #[cfg(target_os = "linux")]
 pub fn unlink_current(m: &Mapped, name: &[u8]) -> bool {
     let mut buf = [0; 265];
-    let path = some_or_return!(session::path(&mut buf, name, false).ok(), false);
+    let path = some_or_return!(session::path(&mut buf, name).ok(), false);
     let fd = Fd(segment(path, false, true));
     fd.0 >= 0 && fd.info().is_some_and(|(_, id)| m.region.identity == id) && unlink(path) == 0
 }
@@ -121,7 +121,7 @@ pub unsafe fn close_session() {
 pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<(), i32> {
     return_if!(mode == 2, Ok(()));
     let mut buf = [0; 265];
-    let path = session::path(&mut buf, name, false)?;
+    let path = session::path(&mut buf, name)?;
     if mode == 0 {
         unlink(path);
     }
@@ -334,7 +334,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
     let id = std::format!("/bpftime-{}", std::process::id());
     let name = std::ffi::CString::new(id).map_err(|_| crate::INVALID)?;
     let mut buf = [0; 265];
-    let path = session::path(&mut buf, name.to_bytes(), false)?;
+    let path = session::path(&mut buf, name.to_bytes())?;
     unsafe {
         let fd = segment(path, true, false);
         assert!(fd >= 0);
@@ -372,17 +372,16 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
 }
 #[cfg(target_os = "linux")]
 mod posix {
-    use super::{linux, session, CStr, Data, Fd};
-    // O_NOFOLLOW matches shm_open and also protects both lock open attempts.
-    fn open(path: &CStr, flags: i32, mode: u32) -> i32 {
-        let arm = cfg!(target_arch = "aarch64");
-        let nofollow = if arm { 0o100000 } else { 0o400000 };
-        let flags = flags | linux::O_CLOEXEC | nofollow;
-        unsafe { linux!(257, 56, -100isize, path.as_ptr(), flags, mode, 0, 0) as i32 }
-    }
-
+    use super::{linux, CStr, Data};
+    // Decision: runtime only opens/closes /dev/shm/<name>; no /tmp lock files.
     pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-        open(path, if create { 0o302 } else { 2 * i32::from(!ro) }, 0o600)
+        let nofollow = if cfg!(target_arch = "aarch64") {
+            0o100000
+        } else {
+            0o400000
+        };
+        let flags = (if create { 0o302 } else { 2 * i32::from(!ro) }) | linux::O_CLOEXEC | nofollow;
+        unsafe { linux!(257, 56, -100isize, path.as_ptr(), flags, 0o600, 0, 0) as i32 }
     }
     pub fn unlink(path: &CStr) -> i32 {
         unsafe { linux!(263, 35, -100isize, path.as_ptr(), 0, 0, 0, 0) as i32 }
@@ -396,74 +395,6 @@ mod posix {
     // EPERM still denotes a live PID. Only ESRCH permits reclamation.
     pub fn dead(pid: i32) -> bool {
         unsafe { linux!(62, 129, pid, 0, 0, 0, 0, 0) == -3 }
-    }
-    pub struct FileLock(Fd);
-    impl Drop for FileLock {
-        fn drop(&mut self) {
-            let Fd(fd) = self.0;
-            unsafe { linux!(73, 32, fd, 8, 0, 0, 0, 0) };
-        }
-    }
-    pub fn lock(name: &[u8], reader: bool) -> Option<FileLock> {
-        flock(name, if reader { 1 | 4 } else { 2 })
-    }
-    pub(crate) fn flock(name: &[u8], op: usize) -> Option<FileLock> {
-        const NONBLOCK: i32 = 0o4000;
-        let mut buf = [0; 265];
-        let path = session::path(&mut buf, name, true).ok()?;
-        // fs.protected_regular can reject O_CREAT on a foreign-owned file.
-        // Linux flock also works on a read-only descriptor.
-        let first = open(path, 0o102 | NONBLOCK, 0o666);
-        let file = Fd(match first {
-            -13 => open(path, NONBLOCK, 0),
-            fd => fd,
-        });
-        let fd = file.0;
-        return_if!(fd < 0, None);
-        let mode = linux::stat(fd, c"")?[if crate::sys::os::X86 { 3 } else { 2 }];
-        return_if!(mode & 0o170000 != 0o100000, None);
-        if first >= 0 {
-            unsafe { linux!(91, 52, fd, 0o666, 0, 0, 0, 0) };
-        }
-        loop {
-            match unsafe { linux!(73, 32, fd, op, 0, 0, 0, 0) } {
-                -4 if op == 2 => continue,
-                rc => return (rc == 0).then(|| FileLock(file)),
-            }
-        }
-    }
-    #[test]
-    fn flock_handles_foreign_owner_and_rejects_symlink() -> Result<(), i32> {
-        extern crate std;
-        use std::os::unix::fs::*;
-        struct Cleanup<'a>(&'a CStr);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                unlink(self.0);
-            }
-        }
-        let name = &std::format!("lock-{}", std::process::id()).into_bytes();
-        let mut buf = [0; 265];
-        let raw = session::path(&mut buf, name, true)?;
-        let path = raw.to_str().map_err(|_| crate::INVALID)?;
-        assert!(Fd(open(raw, 0o302, 0o666)).0 >= 0);
-        let _cleanup = Cleanup(raw);
-        let root = crate::sys::os::getuid() == 0;
-        let mode = if root { 0o666 } else { 0o444 };
-        assert!(std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).is_ok());
-        assert!(!root || chown(path, Some(65534), None).is_ok());
-        assert!(Fd(open(raw, 0o102, 0o666)).0 == -13 || root);
-        let shared = lock(name, true);
-        assert!(shared.is_some() && flock(name, 2 | 4).is_none());
-        drop(shared);
-        assert!(lock(name, false).is_some() && flock(name, 2 | 4).is_some());
-        assert_eq!(unlink(raw), 0);
-        assert!(symlink("/dev/null", path).is_ok());
-        assert!(lock(name, true).is_none() && unlink(raw) == 0);
-        let fifo = unsafe { linux!(259, 33, -100isize, raw.as_ptr(), 0o10444, 0, 0, 0) };
-        assert_eq!(fifo, 0);
-        assert!(lock(name, true).is_none());
-        Ok(())
     }
 }
 #[cfg(target_os = "linux")]

@@ -199,9 +199,11 @@ the tracking entry and the regression coverage in the same pull request.
    it must treat probes as trusted (issue #699).
 8. **Restore global host state and release resources.** CPU affinity,
    signal masks, page permissions, and dynamic linker state touched by
-   bpftime are restored on every exit path. Shared-memory ownership must
-   leave no `/dev/shm` residue across process exit orders; tracked under
-   issue #701. A forked child must stay inert until `execve`: stale
+   bpftime are restored on every exit path. Neither `agent` nor `syscall-server` unlinks `/dev/shm/<name>` on exit,
+   and `runtime/` creates no `/tmp/bpftime-shm-*.lock` or other non-SHM
+   files; SHM is reset at the next idle `open_server_shm` startup or removed
+   explicitly via `bpftime remove` (supersedes #701, #597, #639, #935, #1950;
+   see `DECISIONS.md`, 2026-12-25). A forked child must stay inert until `execve`: stale
    Frida/shared-memory state in a single-threaded child can crash after a
    multi-threaded fork; the fork-guard behavior is covered by the bpftrace
    TRACE/INFO matrix in #802.

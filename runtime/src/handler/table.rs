@@ -127,7 +127,7 @@ impl segment::Header {
     }
 }
 
-// The server holds the exclusive lifecycle guard through configuration.
+// Decision: open/reset /dev/shm/<name> directly via O_CREAT|O_EXCL; no /tmp lock files.
 #[cfg(target_os = "linux")]
 pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32> {
     let open = |mode| {
@@ -148,36 +148,17 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
     Ok(reset)
 }
 
+// Decision: neither agent nor syscall-server unlinks /dev/shm on exit;
+// open_server_shm (when idle) or bpftime remove owns cleanup.
 pub fn leave_shm(pid: i32, server: bool) {
-    let Some(h) = mapped() else { return };
-    let slots = if server { &h.servers } else { &h.clients };
-    return_if!(!pid_set::remove(slots, pid));
-    #[cfg(target_os = "linux")]
-    {
-        return_if!((!server && bpftime_mode() != 1) || !h.managed.load(Acquire));
-        // Simultaneous departures must not both observe the other PID.
-        core::sync::atomic::fence(SeqCst);
-        return_if!(!h.idle());
-        // Recheck membership and inode under the nonblocking startup guard.
-        let name = unsafe { name_bytes(shm_name()) };
-        if let Some(_guard) = sys::shm::flock(name, 2 | 4).filter(|_| h.idle()) {
-            sys::shm::unlink_current(h, name);
-        }
+    if let Some(h) = mapped() {
+        pid_set::remove(if server { &h.servers } else { &h.clients }, pid);
     }
 }
 pub unsafe fn open_shm() -> Result<Name, i32> {
     unsafe { initialize_global_shm(1, false) }?;
     let config = mapped().ok_or(INVALID)?.config();
     Ok(config.logger_output_path.as_ptr())
-}
-pub fn with_shm_lock(apply: impl FnOnce() -> i32) -> i32 {
-    #[cfg(target_os = "linux")]
-    // SAFETY: config::copy zeroes the buffer and rejects oversized names.
-    let _guard = some_or_return!(
-        lifecycle_lock(unsafe { name_bytes(shm_name()) }, true),
-        -sys::EAGAIN as i32
-    );
-    apply()
 }
 #[inline]
 pub fn bpftime_next_live(start: i32) -> i32 {

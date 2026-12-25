@@ -8,7 +8,6 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/socket.h>
-#include <sys/file.h>
 #include <sys/un.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -235,20 +234,8 @@ static int check_agent_policy(void)
 	REQUIRE(connected >= 0, 5);
 	if (!enabled || !connected)
 		return connected != enabled;
-	// A refresh fails open while a server holds the lifecycle lock,
-	// then succeeds on release.
-	char lock_path[PATH_MAX];
-	snprintf(lock_path, sizeof(lock_path), "/tmp/bpftime-shm-%s.lock",
-		 getenv("BPFTIME_GLOBAL_SHM_NAME"));
-	int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-	int locked = lock_fd >= 0 && !flock(lock_fd, LOCK_EX);
-	int rejected = ipc("refresh ", "err refresh", 11);
-	if (lock_fd >= 0)
-		close(lock_fd);
 	int refreshed = ipc_ok("refresh ");
 	int detached = ipc_ok("detach");
-	REQUIRE(locked, 9);
-	REQUIRE(rejected, 10);
 	REQUIRE_IO(refreshed, "open", 11);
 	return detached ? 0 : 7;
 }
