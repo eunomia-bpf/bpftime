@@ -221,6 +221,85 @@ pub(super) fn registers(r: Regs, period: u64) -> [u64; REGS + 3] {
         out
     }
 }
+
+// A saved LR belongs to the frame at SP. Decode its incoming BL and
+// look for the direct BL to the sampled glibc leaf in that function.
+// Only the address following this second BL can be the leaf's live LR.
+#[cfg(target_arch = "aarch64")]
+fn leaf_lr(pc: u64, saved: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> Option<u64> {
+    fn branch(at: u64, insn: u32) -> Option<u64> {
+        return_if!(insn >> 26 != 0b100101, None);
+        at.checked_add_signed(((insn << 6) as i32 >> 4) as i64)
+    }
+
+    // __syscall_cancel_arch ends its argument shuffle with mov x5,x7,
+    // syscall with mov x6,x7. PC is just past svc #0, 40 or 36 bytes
+    // from entry, plus 4 for an optional leading BTI c.
+    let mut end = [0; 8];
+    return_if!(!read(pc.checked_sub(8)?, &mut end), None);
+    let size = match u64::from_le_bytes(end) {
+        0xd4000001_aa0703e5 => 40,
+        0xd4000001_aa0703e6 => 36,
+        _ => return None,
+    };
+    let (incoming, mut call) = (saved.checked_sub(4)?, [0; 4]);
+    return_if!(!read(incoming, &mut call), None);
+    let (caller, mut body) = (branch(incoming, u32::from_le_bytes(call))?, [[0; 4]; 64]);
+    return_if!(!read(caller, body.as_flattened_mut()), None);
+    for (i, insn) in body.into_iter().map(u32::from_le_bytes).enumerate() {
+        let at = caller + 4 * i as u64;
+        return_if!(insn == 0xd65f03c0, None); // ret
+        if let Some(target) = branch(at, insn) {
+            let distance = pc.wrapping_sub(target);
+            return_if!(distance == size || distance == size + 4, Some(at + 4));
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+fn strip_pac(mut ip: u64) -> u64 {
+    // XPACLRI uses the CPU's instruction address mask. It is a NOP on
+    // pre-PAC CPUs. It needs no signing key and leaves the snapshot intact.
+    unsafe { core::arch::asm!("xpaclri", inout("x30") ip, options(nostack, nomem)) };
+    ip
+}
+
+fn wall_registers(sp: u64, pc: u64, stack: &[u8], _read: impl Fn(u64, &mut [u8]) -> bool) -> Regs {
+    const X86: bool = cfg!(target_arch = "x86_64");
+    let mut regs = [0; REGS];
+    (regs[SP], regs[PC]) = (sp, pc);
+    let end = sp.saturating_add(stack.len() as u64);
+    // Exclude lengths up to 64 KiB and pointers into the snapshot.
+    let code = |ip| ip > 64 * 1024 && ip < 1 << 56 && !(sp..=end).contains(&ip);
+    let words = stack.as_chunks::<8>().0;
+    // x86 callers can have locals before the first saved rbp. AArch64
+    // only recovers a frame record at SP, never a deeper caller's FP.
+    let (alignment, fp) = if X86 { (8, 6) } else { (16, 29) };
+    let limit = if X86 { words.len() } else { 1 };
+    let records = words.array_windows::<2>().take(limit);
+    let found = records.enumerate().find_map(|(i, record)| {
+        let [next, ret] = record.map(u64::from_ne_bytes);
+        let frame = sp.saturating_add(8 * i as u64);
+        return_if!(!(frame | next).is_multiple_of(alignment), None);
+        return_if!(next.saturating_sub(frame) < 16, None);
+        let caller = u64::from_ne_bytes(*words.get((next - sp) as usize / 8 + 1)?);
+        #[cfg(target_arch = "aarch64")]
+        let [ret, caller] = [ret, caller].map(strip_pac);
+        (code(ret) && code(caller) && (X86 || (ret | caller) & 3 == 0)).then_some((frame, ret))
+    });
+    if let Some((frame, _ret)) = found {
+        regs[fp] = frame;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Inline svc uses the frame's own FDE. Only a proven leaf
+            // call needs a live LR to reach that frame with SP unchanged.
+            regs[30] = leaf_lr(pc, _ret, _read).unwrap_or(0);
+        }
+    }
+    regs
+}
+
 impl Task {
     fn wall<'a>(&self, now: u64, buf: &'a mut [u8]) -> Option<Frame<'a>> {
         let (pid, tid) = (self.pid, self.tid);
@@ -234,9 +313,7 @@ impl Task {
             let (s, base) = v.strip_prefix(b"0x").map_or((v, 10), |h| (h, 16));
             number(s, base).filter(|&v| v != 0)
         };
-        let mut regs = [0; REGS];
-        let sp = next()?;
-        (regs[SP], regs[PC]) = (sp, next()?);
+        let (sp, pc) = (next()?, next()?);
         let fallback = buf.len().min(4096 - (sp as usize & 4095));
         let n = if copy(pid, sp, buf) {
             buf.len()
@@ -245,7 +322,9 @@ impl Task {
         } else {
             0
         };
-        Some((*self, regs, now, &buf[..n]))
+        let stack = &buf[..n];
+        let regs = wall_registers(sp, pc, stack, |addr, buf| copy(pid, addr, buf));
+        Some((*self, regs, now, stack))
     }
 }
 impl Entry {
@@ -367,4 +446,58 @@ impl State {
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn wall_sample_uses_linked_frame_records() {
+    let (sp, pc) = (0x7fff_0000u64, 0x401004);
+    // Leaf return, a misleading (pointer, length), then two 8-aligned frames.
+    let (leaf, ret, outer) = (0x401008, 0x402008, 0x40300c);
+    let words = [leaf, sp + 56, 8192, sp + 56, ret, 0, 0, 0, outer];
+    let mut stack = words.map(u64::to_ne_bytes);
+    let sample = |data: &[u8]| registers(wall_registers(sp, pc, data, |_, _| false), 17);
+    let regs = sample(stack.as_flattened());
+    assert_eq!((regs[16], regs[19], regs[4]), (pc, sp, sp + 24));
+    // Unwind the syscall at rsp+8, then the frame-pointer caller at rbp+16.
+    let load = |addr| words[((addr - sp) / 8) as usize];
+    let bp = regs[4];
+    assert_eq!(load(regs[19]), leaf);
+    assert_eq!((load(bp + 8), load(load(bp) + 8)), (ret, outer));
+    assert_eq!(sample(stack[..8].as_flattened())[4], 0);
+    stack[8] = sp.to_ne_bytes();
+    assert_eq!(sample(stack.as_flattened())[4], 0);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn wall_sample_preserves_cancel_frames() {
+    // Debian glibc 2.41 text offsets and BL encodings. The internal
+    // wrapper has a 32-byte frame and the outer wrapper a 16-byte frame.
+    let (sp, pc) = (0x7fff_0000u64, 0x8f2ac);
+    let sign = |mut ip: u64| {
+        unsafe { core::arch::asm!("paciasp", inout("x30") ip, options(nostack, nomem)) };
+        ip
+    };
+    let stack = [sp + 32, sign(0x8297c), 0, 0, sp + 64, sign(0x40300c)].map(u64::to_ne_bytes);
+    let read = |addr, buf: &mut [u8]| {
+        match addr {
+            0x8f2a4 => buf.copy_from_slice(&0xd4000001_aa0703e5u64.to_le_bytes()),
+            0x82954 => buf.copy_from_slice(&0xd4000001_97ffffcbu64.to_le_bytes()),
+            0x82978 => buf.copy_from_slice(&0x97ffffdau32.to_le_bytes()),
+            0x828e0 => buf[84..88].copy_from_slice(&0x94003253u32.to_le_bytes()),
+            _ => return false,
+        }
+        true
+    };
+    let sample = |pc| registers(wall_registers(sp, pc, stack.as_flattened(), read), 17);
+    let regs = sample(pc);
+    assert_eq!(&regs[29..33], &[sp, 0x82938, sp, pc]);
+    // The leaf keeps SP, then CFA=sp+32 restores FP and LR at CFA-32/-24.
+    let cfa = regs[31] + 32;
+    let load = |addr| u64::from_ne_bytes(stack[((addr - sp) / 8) as usize]);
+    assert_eq!((load(cfa - 32), strip_pac(load(cfa - 24))), (cfa, 0x8297c));
+    assert_eq!(strip_pac(load(cfa + 8)), 0x40300c);
+    // Inline svc in the same non-leaf uses its own FDE and no live LR.
+    assert_eq!(&sample(0x8295c)[29..33], &[sp, 0, sp, 0x8295c]);
 }
