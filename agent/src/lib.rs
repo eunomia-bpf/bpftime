@@ -3,7 +3,7 @@
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-use bpftime_attach_common::{raw::getpid, Addr as Ptr, Str as Args};
+use bpftime_attach_common::{Addr as Ptr, Str as Args};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
 use core::ffi::{c_void, CStr};
 use core::ptr::null_mut;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+#[cfg(target_os = "macos")]
+use bpftime_attach_common::process_attach_callbacks_suppressed;
 
 unsafe extern "C" {
     pub(super) safe fn getpid() -> i32;
