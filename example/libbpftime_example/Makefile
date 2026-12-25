@@ -1,7 +1,6 @@
 CXX = g++
 
 CXXFLAGS = -I../../runtime/include -I../../target/release/include \
-           -I../../vm/compat/include \
 		   -I../../third_party/spdlog/include \
 		   -I../../vm/vm-core/include
 

@@ -1426,3 +1426,11 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Supersedes the 100 ms `pthread_mutex_timedlock` / Darwin `sched_yield` deadline in #1589.
   - Every SHM mutex acquisition in `runtime/src/sys/lock.rs` uses `pthread_mutex_trylock` on `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST` with `EOWNERDEAD` recovery via `pthread_mutex_consistent` and zero poisoning.
   - `runtime/src/shm/lock.rs` (`#![forbid(unsafe_code)]`) enforces bounded retries via `u8` (1–255 attempts, default 16); missed acquisitions skip and increment `SHM_TRYLOCK_SKIPS` without blocking.
+
+- **2026-12-25: fold `tools/object/`, `attach/simple_attach_impl/`, and `vm/compat/` into their callers and owning headers (#1956)**.
+
+  > 把 bug 和压缩拆分开
+
+  - Supersedes the 2026-12-19 `#1405` placement entry keeping `tools/object/` and the `bpftime-object` crate: its sole callers (`example/attach_implementation/controller/controller.cpp` and `example/attach_implementation/benchmark/ebpf_controller/controller.cpp`) now call libbpf (`bpf_object__open`, `bpf_object__next_program`, `bpf_program__insns`, `bpf_program__insn_cnt`, `bpf_object__close`) directly, removing the `bpftime-object` workspace member, `Cargo.lock` entry, and `cargo rustc --emit=obj` step.
+  - Folds `attach/simple_attach_impl/include/simple_attach.h` into `runtime/include/bpftime_attach_ops.h` and `vm/compat/include/ebpf_inst.h` into `vm/vm-core/include/ebpf-vm.h`.
+  - `attach/rocm_attach_impl/{CMakeLists.txt,rocm_probe.hpp}` updates only the include directory and header name (`<ebpf_inst.h>` to `<ebpf-vm.h>`), keeping ROCm behavior and targets functionally intact.

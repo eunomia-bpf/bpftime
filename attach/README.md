@@ -21,7 +21,6 @@ registration and target resolution. Native callers use
 | `perf_event_attach_impl` | Software sampling and raw system calls for the syscall server |
 | `kernel_user_map_impl` | Kernel map access for builds with libbpf |
 | `nv_attach_impl` and `rocm_attach_impl` | Device instrumentation with the matching GPU and SDK |
-| `simple_attach_impl` | Header-only helper for a single string-configured callback |
 
 On Linux, Frida, Trap and inline hooks share the `/proc/self/maps` resolver in `common/`.
 The `inline-hook` feature also enables ELF symbol lookup for named targets.
