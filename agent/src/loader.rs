@@ -329,8 +329,8 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
 #[test]
 fn exit_during_update() {
     extern crate std;
-    // Shutdown permanently closes the listener. Isolate it from the concurrent
-    // bind/retry test and the test runner's process-wide runtime state.
+    // Shutdown permanently closes the listener. Run the bind/retry and shutdown
+    // checks in an isolated child away from process-wide runtime state.
     if std::env::var_os("BPFTIME_TEST_EXIT").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "loader::exit_during_update"])
@@ -367,7 +367,15 @@ fn exit_during_update() {
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
-            std::thread::spawn(fini).join().unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let occupied = socket(true).unwrap();
+                assert!(!start_agent_ipc());
+                assert_eq!(LISTENER.load(Acquire), AVAILABLE);
+                drop(occupied);
+                assert!(start_agent_ipc());
+            }
+            std::thread::spawn(|| -> () { fini() }).join().unwrap();
             assert!(!registered());
             let ctx = CTX.load(Acquire);
             assert_eq!(unsafe { arm(ctx) }, INVALID);
@@ -375,7 +383,11 @@ fn exit_during_update() {
             assert!(bpftime_agent_pid(pid, true));
             assert!(registered());
             #[cfg(target_os = "linux")]
-            assert!(!start_agent_ipc());
+            {
+                assert!(!start_agent_ipc());
+                assert_eq!(LISTENER.load(Acquire), STOPPED);
+                assert!(socket(false).is_none());
+            }
             rc
         }),
         0
