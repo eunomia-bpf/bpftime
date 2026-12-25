@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering::*};
@@ -107,9 +108,7 @@ pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32
 
         // Close can cancel the claim but cannot free it while we write data.
         let retired = next(old, EMPTY);
-        if !replace(&e.source, claim, retired) {
-            replace(&e.source, pair(EMPTY, pid), retired);
-        }
+        let _ = replace(&e.source, claim, retired) || replace(&e.source, pair(EMPTY, pid), retired);
         return -EBADF;
     }
     -ENOSPC
@@ -136,9 +135,8 @@ pub fn on_replace(fd: i32, mut ring: Ptr) {
             }
         }
         let other = alias.get_or_insert_with(|| {
-            if ring.is_null() {
-                ring = bpftime_map_storage(fd).cast();
-            }
+            ring.is_null()
+                .then(|| ring = bpftime_map_storage(fd).cast());
             return_if!(ring.is_null(), EMPTY);
             live_fds()
                 .find(|&i| i != fd && source(i, true) == ring)

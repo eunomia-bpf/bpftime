@@ -9,7 +9,7 @@ use core::sync::atomic::Ordering::*;
 const TGKILL: i64 = if X86 { 234 } else { 131 };
 const PRCTL: i64 = if X86 { 157 } else { 167 };
 const SECCOMP: i64 = if X86 { 317 } else { 277 };
-pub(super) const STARTING: u32 = (-3i32).cast_unsigned();
+pub(super) const STARTING: u32 = 2;
 const NEW_LISTENER: i64 = 8;
 const TSYNC: i64 = 1;
 const TSYNC_ESRCH: i64 = 16;
@@ -38,8 +38,10 @@ fn spawn() -> Option<()> {
         fn pthread_detach(tid: usize) -> i32;
     }
     let mut tid = 0;
-    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
-    return_if!(rc != 0, None);
+    return_if!(
+        unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0,
+        None
+    );
     unsafe { pthread_detach(tid) };
     Some(())
 }
@@ -49,8 +51,9 @@ core::arch::global_asm!(".hidden __ehdr_start", ".hidden etext");
 
 extern "C" fn worker(_: Ptr) -> Ptr {
     let owner = i64::from(getpid());
-    let fd = i64::from(wait_while(&LISTENER, STARTING).cast_signed());
-    return_if!(fd < 0, null_mut());
+    let raw_fd = wait_while(&LISTENER, STARTING);
+    return_if!(raw_fd < 3, null_mut());
+    let fd = i64::from(raw_fd - 3);
     loop {
         let mut req = Request::default();
         match unsafe { raw(IOCTL, fd, RECV, &raw mut req as i64, 0, 0, 0) } {
@@ -80,9 +83,7 @@ extern "C" fn worker(_: Ptr) -> Ptr {
             (resp.flags, resp.error) = (0, -38);
             rc = send(&mut resp);
         }
-        if !matches!(rc, 0 | -2) {
-            message(4, b"seccomp response SEND failed");
-        }
+        (!matches!(rc, 0 | -2)).then(|| message(4, b"seccomp response SEND failed"));
     }
 }
 
@@ -104,11 +105,8 @@ macro_rules! filter {
     };
 }
 fn listen() -> Option<i32> {
-    for _ in 0..4 {
-        spawn()?;
-    }
-    let start = &raw const __ehdr_start as u64;
-    let end = &raw const etext as u64;
+    (0..4).try_for_each(|_| spawn())?;
+    let (start, end) = (&raw const __ehdr_start as u64, &raw const etext as u64);
     let mut code = filter! {
         BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
         CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
@@ -117,7 +115,8 @@ fn listen() -> Option<i32> {
         // ioctl: only the perf '$' family.
         eq(IOCTL, 0, 4), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, CHECK, 0), ALLOW,
         // mmap: anonymous mappings and fd -1 stay native.
-        eq(MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, 0x20), load(48), eq(-1, 0, CHECK), ALLOW,
+        eq(MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, 0x20),
+        load(48), eq(-1, 0, CHECK), ALLOW,
         eq(FCNTL, 0, 4), load(24), eq(0, CHECK, 0), eq(1030, CHECK, 0), ALLOW,
         // Only MEMLOCK compatibility requires notification.
         eq(PRLIMIT64, 0, 3), load(24), eq(8, CHECK, 0), ALLOW,
@@ -148,7 +147,7 @@ fn listen() -> Option<i32> {
 }
 pub(super) fn install() -> bool {
     let fd = listen();
-    LISTENER.store(fd.unwrap_or(-2).cast_unsigned(), Release);
+    LISTENER.store(fd.map_or(1, |n| n as u32 + 3), Release);
     wake(&LISTENER, true);
     return_if!(fd.is_none(), false);
     log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
