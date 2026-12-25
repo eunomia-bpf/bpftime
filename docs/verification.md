@@ -4,7 +4,7 @@ Lean 4.36 checks both instruction sets and two complementary extractions.
 
 * [Runtime](../verification/InlineHookCore/Runtime.lean) contains Charon control
   flow for the entire Rust library on Linux and macOS, x86-64 and AArch64.
-  All 20 Rust source files contribute. Each of the 592 distinct bodies carries
+  All 20 Rust source files contribute. Each of the 615 distinct bodies carries
   a kernel-checked proof that its entry exists and all successor indices are
   in bounds. Identical bodies share a definition across targets.
   [Flow](../verification/InlineHookCore/Verification/Flow.lean) permits every
@@ -34,19 +34,19 @@ The fuzz driver is compiled directly with rustc, so it needs its own format chec
 
 | Tracked production files | Physical lines | SLOC |
 | --- | ---: | ---: |
-| Safe core (`src/engine/*.rs`) | 2,841 | 2,467 |
-| ABI Rust (`src/*.rs`) | 1,809 | 1,567 |
+| Safe core (`src/engine/*.rs`) | 2,858 | 2,482 |
+| ABI Rust (`src/*.rs`) | 1,792 | 1,552 |
 | Assembly and macros (`src/*.S`, `src/dispatch.h`) | 658 | 598 |
-| Build script (`build.rs`) | 37 | 35 |
+| Build script (`build.rs`) | 36 | 34 |
 | Public header (`bindings/c/inline_hook.h`) | 86 | 33 |
-| Total | 5,431 | 4,700 |
-| Safe core share | 52.31% | 52.49% |
+| Total | 5,430 | 4,699 |
+| Safe core share | 52.63% | 52.82% |
 
 CI caps production at **4,700 SLOC** and the FFI at 2,250 SLOC including
 assembly, macros and the build script. The safe core must contribute at least
 51% of production SLOC including the public header in the denominator.
-The Linux signal handshake contributes 263 FFI SLOC. The theorem audit
-checks direct references to all 160 extracted value functions.
+The Linux signal handshake contributes 289 FFI SLOC. The theorem audit
+checks direct references to all 162 extracted value functions.
 The strength and hypotheses of each theorem vary.
 Physical lines include blank lines and comments. SLOC excludes blank and
 comment-only lines (`//` and `/* ... */`). A line with code and a comment counts
@@ -779,8 +779,8 @@ Linux uses RAX or X8 for the syscall number and RAX or X0 for the result.
 The object checks reject imports of heap allocation and errno accessors.
 The raw syscall proof assumes kernel writes stay within supplied ranges
 disjoint from host allocator state and errno. Linux procfs reads use
-O_CLOEXEC and temporary mappings of 1 MiB for maps and 32 MiB for smaps
-on BTI-capable Linux AArch64. Kernel behavior, loader pointer validity and
+O_CLOEXEC and bounded 1 KiB stack buffers (a 512-byte read chunk and a
+512-byte line prefix) without temporary mappings. Kernel behavior, loader pointer validity and
 system-library internals remain trusted.
 Quiescent text writes and fresh code use RW then RX. Live installation and
 its restoration explicitly require transient RWX. On x86-64, aligned 5–8 byte single-instruction

@@ -308,3 +308,54 @@ fn stack_frame_mode_and_ownership() {
     assert!(frames.save(0, 7, 0x3000, 0x401000, 0, 0));
     assert_eq!(frames.peek_top(1), Some((7, 0x3000)));
 }
+
+#[test]
+fn maps_parse_line_and_push_line_boundaries() {
+    use verihook::engine::maps::{cover, parse_line, push_line};
+
+    assert_eq!(
+        parse_line(b"1000-2000 r-xp 00000000 00:00 0 /bin/app"),
+        Some((0x1000, 0x2000, 5))
+    );
+    assert_eq!(
+        parse_line(b"deadbeef-deadc000 rw-p 0"),
+        Some((0xdeadbeef, 0xdeadc000, 3))
+    );
+    assert_eq!(parse_line(b"VmFlags: rd ex bt"), None);
+    assert_eq!(parse_line(b"1000-2000 r-"), None);
+
+    let (mut line, mut used, mut trunc) = ([0u8; 512], 0, false);
+    assert!(!push_line(&mut line, &mut used, &mut trunc, b""));
+    assert_eq!((used, trunc), (0, false));
+    assert!(!push_line(&mut line, &mut used, &mut trunc, b"hello "));
+    assert!(push_line(&mut line, &mut used, &mut trunc, b"world\n"));
+    assert_eq!((&line[..used], trunc), (&b"hello world"[..], false));
+
+    let (mut used, mut trunc) = (0, false);
+    assert!(!push_line(&mut line, &mut used, &mut trunc, &[b'a'; 512]));
+    assert_eq!((used, trunc), (512, false));
+    assert!(push_line(&mut line, &mut used, &mut trunc, b"x\n"));
+    assert_eq!((used, trunc), (512, true));
+
+    // Contiguous split RX VMAs advance coverage to end; gaps and permission mismatches stop.
+    let (target, end) = (0x1ff8, 0x2018);
+    let mut cov = target;
+    for (a, z, p) in [(0x1000, 0x2000, 5), (0x2000, 0x3000, 5)] {
+        cov = cover(cov, end, a, z, p, 5);
+    }
+    assert_eq!(cov, end);
+    // Unmapped gap between VMAs fails closed.
+    let mut gap = target;
+    for (a, z, p) in [(0x1000, 0x2000, 5), (0x3000, 0x4000, 5)] {
+        gap = cover(gap, end, a, z, p, 5);
+    }
+    assert_eq!(gap, 0x2000);
+    // Permission mismatch on second VMA (RO or RWX) fails closed.
+    for bad in [1, 7] {
+        let mut c = target;
+        for (a, z, p) in [(0x1000, 0x2000, 5), (0x2000, 0x3000, bad)] {
+            c = cover(c, end, a, z, p, 5);
+        }
+        assert_eq!(c, 0x2000);
+    }
+}

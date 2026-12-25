@@ -434,13 +434,13 @@ theorem abi_constants_sound :
     abi.EM_X86_64 = 62#u16 ∧ abi.EM_AARCH64 = 183#u16 ∧
     abi.PT_LOAD = 1#u32 ∧ abi.PT_DYNAMIC = 2#u32 ∧ abi.PT_GNU_RELRO = 0x6474e552#u32 ∧
     abi.AT_PAGESZ = 6#usize ∧ abi.AT_HWCAP = 16#usize ∧
-    abi.STDIO_FD_END = 3#isize ∧ abi.SITE_ORIGINAL_OFFSET = 40#usize ∧
+    abi.STDIO_FD_END = 3#isize ∧ abi.EINTR = (-4)#isize ∧ abi.SITE_ORIGINAL_OFFSET = 40#usize ∧
     abi.DARWIN_MAP_PRIVATE_ANON = 4098#i32 ∧
     abi.SYS_MMAP = 0#usize ∧ abi.SYS_MPROTECT = 1#usize ∧ abi.SYS_MUNMAP = 2#usize ∧
     abi.SYS_OPENAT = 3#usize ∧ abi.SYS_READ = 4#usize ∧ abi.SYS_CLOSE = 5#usize := by
   unfold abi.EBADF abi.ENOMEM abi.EACCES abi.EBUSY abi.EEXIST abi.EINVAL abi.ENOSPC abi.ERANGE
     abi.ENOSYS abi.EOPNOTSUPP abi.EM_X86_64 abi.EM_AARCH64 abi.PT_LOAD abi.PT_DYNAMIC
-    abi.PT_GNU_RELRO abi.AT_PAGESZ abi.AT_HWCAP abi.STDIO_FD_END abi.SITE_ORIGINAL_OFFSET
+    abi.PT_GNU_RELRO abi.AT_PAGESZ abi.AT_HWCAP abi.STDIO_FD_END abi.EINTR abi.SITE_ORIGINAL_OFFSET
     abi.DARWIN_MAP_PRIVATE_ANON abi.SYS_MMAP abi.SYS_MPROTECT abi.SYS_MUNMAP abi.SYS_OPENAT
     abi.SYS_READ abi.SYS_CLOSE
   simp

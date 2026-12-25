@@ -14,7 +14,15 @@ pub use quiesce::with_quiesced_threads;
 const NR: [usize; 6] = if ARM { abi::ARM_NR } else { abi::INTEL_NR };
 type Args = [usize; 6];
 #[repr(usize)]
-enum ThreadCall {
+enum Sys {
+    Map = NR[abi::SYS_MMAP],
+    Unmap = NR[abi::SYS_MUNMAP],
+    Open = NR[abi::SYS_OPENAT],
+    Read = NR[abi::SYS_READ],
+    Close = NR[abi::SYS_CLOSE],
+    Mask = abi::sigprocmask(ARM),
+    #[cfg(target_arch = "x86_64")]
+    Shadow = abi::ARCH_PRCTL,
     Action = abi::RT_SIGACTION[ARM as usize],
     Pid = abi::GETPID[ARM as usize],
     Tid = abi::GETTID[ARM as usize],
@@ -26,35 +34,19 @@ enum ThreadCall {
 }
 
 enum Call {
-    Map(Args),
-    Unmap(Args),
+    Sys(Sys, Args),
     Protect(abi::VerifiedProtect, bool),
-    Open(Args),
-    Read(Args),
-    Close(usize),
-    Mask(Args),
-    Thread(ThreadCall, Args),
-    #[cfg(target_arch = "x86_64")]
-    Shadow(usize),
 }
 
 // No caller supplies a raw syscall number. Only Protect carries permissions.
 #[inline(always)]
 unsafe fn syscall(call: Call) -> isize {
     let (nr, args) = match call {
-        Call::Map(a) => (NR[abi::SYS_MMAP], a),
-        Call::Unmap(a) => (NR[abi::SYS_MUNMAP], a),
+        Call::Sys(sys, a) => (sys as usize, a),
         Call::Protect(p, guarded) => {
             let flags = abi::linux_flags(p.flags(), guarded);
             (NR[abi::SYS_MPROTECT], [p.addr(), p.size(), flags, 0, 0, 0])
         }
-        Call::Open(a) => (NR[abi::SYS_OPENAT], a),
-        Call::Read(a) => (NR[abi::SYS_READ], a),
-        Call::Close(fd) => (NR[abi::SYS_CLOSE], [fd, 0, 0, 0, 0, 0]),
-        Call::Mask(a) => (abi::sigprocmask(ARM), a),
-        Call::Thread(call, a) => (call as usize, a),
-        #[cfg(target_arch = "x86_64")]
-        Call::Shadow(ptr) => (abi::ARCH_PRCTL, [abi::SHSTK_STATUS, ptr, 0, 0, 0, 0]),
     };
     let ret: isize;
     unsafe {
@@ -71,19 +63,23 @@ unsafe fn syscall(call: Call) -> isize {
     ret
 }
 
+#[inline(always)]
+unsafe fn sys(s: Sys, a: Args) -> isize {
+    unsafe { syscall(Call::Sys(s, a)) }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub fn check_leave() -> Result<()> {
     let mut status = 0usize;
-    let rc = unsafe { syscall(Call::Shadow(&raw mut status as usize)) };
-    abi::check_leave(rc, status)
+    let args = [abi::SHSTK_STATUS, &raw mut status as usize, 0, 0, 0, 0];
+    abi::check_leave(unsafe { sys(Sys::Shadow, args) }, status)
 }
 
 /// Allocate a private anonymous RW mapping; roll back immediately if the kernel
 /// ignores `MAP_FIXED_NOREPLACE` and returns an unexpected address.
 pub unsafe fn map(hint: usize, size: usize, fixed: bool) -> Result<usize> {
-    let flags = abi::map_flags(fixed);
-    let args = [hint, size, abi::RW, flags, usize::MAX, 0];
-    let ret = unsafe { syscall(Call::Map(args)) };
+    let args = [hint, size, abi::RW, abi::map_flags(fixed), usize::MAX, 0];
+    let ret = unsafe { sys(Sys::Map, args) };
     ensure!(ret >= 0, ret as i32);
     // Older kernels may ignore MAP_FIXED_NOREPLACE and honor only the hint.
     if !abi::accepted_address(ret as usize, hint, fixed) {
@@ -94,7 +90,7 @@ pub unsafe fn map(hint: usize, size: usize, fixed: bool) -> Result<usize> {
 }
 
 pub unsafe fn unmap(addr: usize, size: usize) {
-    unsafe { syscall(Call::Unmap([addr, size, 0, 0, 0, 0])) };
+    unsafe { sys(Sys::Unmap, [addr, size, 0, 0, 0, 0]) };
 }
 
 pub struct Vm(pub bool);
@@ -107,94 +103,7 @@ impl Vm {
     pub unsafe fn protect(&self, p: abi::VerifiedProtect) -> i32 {
         unsafe { syscall(Call::Protect(p, self.0)) as i32 }
     }
-}
 
-/// Read a `/proc/self/*` pseudo-file with `O_CLOEXEC`, refusing stdio descriptors
-/// (`fd < 3`) and closing the descriptor unconditionally on every exit path.
-unsafe fn read_proc(path: &CStr, buf: *mut u8, len: usize, read_all: bool) -> Result<usize> {
-    with_proc(path, |fd| unsafe { read_fd(fd, buf, len, read_all) })
-}
-
-fn with_proc<T>(path: &CStr, read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
-    let name = path.as_ptr() as usize;
-    let fd = unsafe { syscall(Call::Open(abi::open_args(name))) };
-    ensure!(fd >= 0, fd as i32);
-    let result = if fd < abi::STDIO_FD_END {
-        Err(abi::EBADF)
-    } else {
-        read(fd as usize)
-    };
-    unsafe { syscall(Call::Close(fd as usize)) };
-    result
-}
-
-unsafe fn read_fd(fd: usize, buf: *mut u8, len: usize, read_all: bool) -> Result<usize> {
-    let mut offset = 0;
-    loop {
-        let addr = unsafe { buf.add(offset) } as usize;
-        let count = unsafe { syscall(Call::Read([fd, addr, len - offset, 0, 0, 0])) };
-        match abi::read_step(offset, len, count, read_all) {
-            abi::Read::Done(end) => return Ok(end),
-            abi::Read::Failed(err) => return Err(err),
-            abi::Read::More => offset += count as usize,
-        }
-    }
-}
-
-/// Read a complete mapping list without using the host heap.
-unsafe fn with_maps<T>(
-    path: &CStr,
-    capacity: usize,
-    parse: impl FnOnce(&[u8]) -> Result<T>,
-) -> Result<T> {
-    let buf = unsafe { map(0, capacity, false)? } as *mut u8;
-    let result = unsafe { read_proc(path, buf, capacity, true) }
-        .and_then(|n| parse(unsafe { core::slice::from_raw_parts(buf, n) }));
-    unsafe { unmap(buf as usize, capacity) };
-    result
-}
-
-// VmFlags belongs to the preceding VMA, including when two adjacent RX
-// mappings differ only in BTI. Missing metadata must fail before the write.
-#[cfg(any(target_arch = "aarch64", test))]
-fn guarded(lines: &[u8], at: usize) -> Result<bool> {
-    let mut target = false;
-    for line in lines.split(|&c| c == b'\n') {
-        if let Some(flags) = line.strip_prefix(b"VmFlags:") {
-            if target {
-                return Ok(flags.split(u8::is_ascii_whitespace).any(maps::bti_token));
-            }
-        } else if line.first().is_some_and(u8::is_ascii_hexdigit) && line.contains(&b'-') {
-            target = maps::next_vma(target, maps::lookup(line, at, 1).is_ok())?;
-        }
-    }
-    Err(abi::EOPNOTSUPP)
-}
-
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn bti(at: usize) -> Result<bool> {
-    if unsafe { aux_value(abi::AT_HWCAP2)? } & abi::HWCAP2_BTI == 0 {
-        return Ok(false);
-    }
-    unsafe { with_maps(c"/proc/self/smaps", 1 << 25, |lines| guarded(lines, at)) }
-}
-
-pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
-    let lookup = |lines: &[u8]| maps::lookup(lines, addr, len).map_err(|_| abi::EOPNOTSUPP);
-    unsafe { with_maps(c"/proc/self/maps", 1 << 20, lookup) }
-}
-
-pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
-    unsafe {
-        with_maps(c"/proc/self/maps", 1 << 20, |lines| {
-            let flags = maps::lookup(lines, target, len);
-            ensure!(flags == Ok(abi::RX), abi::EOPNOTSUPP);
-            Ok(maps::candidates(lines, target, page, ARM))
-        })
-    }
-}
-
-impl Vm {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub unsafe fn flush(&self, _start: usize, _end: usize) {
@@ -224,12 +133,133 @@ impl Vm {
     }
 }
 
+/// Open a `/proc/*` pseudo-file with `O_CLOEXEC`, refusing stdio descriptors
+/// (`fd < 3`) and closing the descriptor unconditionally on every exit path.
+fn with_proc<T>(path: &CStr, read: impl FnOnce(usize) -> Result<T>) -> Result<T> {
+    let fd = unsafe { sys(Sys::Open, abi::open_args(path.as_ptr() as usize)) };
+    ensure!(fd >= 0, fd as i32);
+    let res = if fd < abi::STDIO_FD_END {
+        Err(abi::EBADF)
+    } else {
+        read(fd as usize)
+    };
+    unsafe { sys(Sys::Close, [fd as usize, 0, 0, 0, 0, 0]) };
+    res
+}
+
+/// Stream `/proc/*` lines through bounded 512B+512B stack buffers,
+/// retrying `EINTR` and skipping overlong path tails past the prefix buffer.
+fn each_line(path: &CStr, visit: impl FnMut(&[u8], bool) -> Result<bool>) -> Result<()> {
+    with_proc(path, |fd| {
+        let step = |b: &mut [u8; 512]| unsafe {
+            sys(Sys::Read, [fd, b.as_mut_ptr() as usize, 512, 0, 0, 0])
+        };
+        each_line_read(step, visit)
+    })
+}
+
+fn each_line_read(
+    mut read: impl FnMut(&mut [u8; 512]) -> isize,
+    mut visit: impl FnMut(&[u8], bool) -> Result<bool>,
+) -> Result<()> {
+    let (mut chunk, mut line, mut used, mut trunc) = ([0u8; 512], [0u8; 512], 0, false);
+    loop {
+        let n = read(&mut chunk);
+        if n == abi::EINTR {
+            continue;
+        }
+        ensure!(n >= 0, n as i32);
+        if n == 0 {
+            if used != 0 || trunc {
+                visit(line.get(..used).ok_or(abi::ENOSPC)?, trunc)?;
+            }
+            return Ok(());
+        }
+        let mut rest = chunk.get(..n as usize).ok_or(abi::ENOSPC)?;
+        while !rest.is_empty() {
+            let nl = rest.iter().position(|&c| c == b'\n');
+            let at = nl.map_or(rest.len(), |i| i + 1);
+            let (part, tail) = rest.split_at_checked(at).ok_or(abi::ENOSPC)?;
+            rest = tail;
+            if maps::push_line(&mut line, &mut used, &mut trunc, part) {
+                let done = visit(line.get(..used).ok_or(abi::ENOSPC)?, trunc)?;
+                (used, trunc) = (0, false);
+                if done {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+// VmFlags belongs to the preceding VMA, including when two adjacent RX
+// mappings differ only in BTI. Missing or truncated metadata fails closed.
+#[cfg(any(target_arch = "aarch64", test))]
+fn guarded(line: &[u8], at: usize, target: &mut bool, trunc: bool) -> Result<Option<bool>> {
+    if let Some(flags) = line.strip_prefix(b"VmFlags:") {
+        if *target {
+            ensure!(!trunc, abi::ENOSPC);
+            return Ok(Some(
+                flags.split(u8::is_ascii_whitespace).any(maps::bti_token),
+            ));
+        }
+    } else if maps::parse_line(line).is_some() {
+        *target = maps::next_vma(*target, maps::lookup(line, at, 1).is_ok())?;
+    }
+    Ok(None)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn bti(at: usize) -> Result<bool> {
+    if unsafe { aux_value(abi::AT_HWCAP2)? } & abi::HWCAP2_BTI == 0 {
+        return Ok(false);
+    }
+    let (mut target, mut found) = (false, None);
+    each_line(c"/proc/self/smaps", |l, t| {
+        found = guarded(l, at, &mut target, t)?;
+        Ok(found.is_some())
+    })?;
+    found.ok_or(abi::EOPNOTSUPP)
+}
+
+pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
+    let mut found = None;
+    each_line(c"/proc/self/maps", |l, _| {
+        found = maps::lookup(l, addr, len).ok();
+        Ok(found.is_some())
+    })?;
+    found.ok_or(abi::EOPNOTSUPP)
+}
+
+pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
+    let (mut out, mut n, mut low, mut cov) = ([0; 64], 0, 0, target);
+    let end = target.checked_add(len).ok_or(abi::EOPNOTSUPP)?;
+    each_line(c"/proc/self/maps", |line, _| {
+        if let Some((a, z, p)) = maps::parse_line(line) {
+            cov = maps::cover(cov, end, a, z, p, abi::RX);
+            n = layout::candidate(&mut out, n, target, page, ARM, low, a);
+            low = layout::larger(low, z);
+        }
+        Ok(false)
+    })?;
+    ensure!(target < end && cov == end, abi::EOPNOTSUPP);
+    Ok((out, n))
+}
+
 unsafe fn aux_value(key: usize) -> Result<usize> {
     let mut data = [0usize; 128];
     let bytes = core::mem::size_of_val(&data);
-    let n = unsafe { read_proc(c"/proc/self/auxv", data.as_mut_ptr().cast(), bytes, false)? };
-    let words = data.get(..n / size_of::<usize>()).ok_or(abi::ENOSPC)?;
-    layout::aux(words, key).map_err(errno)
+    let n = with_proc(c"/proc/self/auxv", |fd| loop {
+        let rc = unsafe { sys(Sys::Read, [fd, data.as_mut_ptr() as usize, bytes, 0, 0, 0]) };
+        if rc != abi::EINTR {
+            return match abi::read_step(0, bytes, rc, false) {
+                abi::Read::Done(end) => Ok(end),
+                abi::Read::Failed(err) => Err(err),
+                abi::Read::More => Err(abi::ENOSPC),
+            };
+        }
+    })?;
+    layout::aux(data.get(..n / size_of::<usize>()).ok_or(abi::ENOSPC)?, key).map_err(errno)
 }
 
 pub unsafe fn page_size() -> Result<usize> {
@@ -242,20 +272,26 @@ pub unsafe fn pac() -> Result<bool> {
 }
 
 pub unsafe fn single_threaded() -> bool {
-    let mut buf = [0u8; 8192];
-    unsafe { read_proc(c"/proc/self/status", buf.as_mut_ptr(), buf.len(), true) }
-        .is_ok_and(|bytes_read| buf.get(..bytes_read).is_some_and(maps::single_threaded))
+    let (mut found, mut ok) = (false, true);
+    let res = each_line(c"/proc/self/status", |line, trunc| {
+        if line.starts_with(b"Threads:") {
+            ok &= !found && !trunc && maps::single_threaded(line);
+            found = true;
+        }
+        Ok(!ok)
+    });
+    res.is_ok() && found && ok
 }
 
 pub unsafe fn mask_signals(old_mask: &mut u64) -> Result<()> {
     let all = &abi::ALL_SIGNALS as *const u64 as usize;
     let args = abi::signal_args(abi::SIG_BLOCK, all, old_mask as *mut u64 as usize);
-    super::checked(unsafe { syscall(Call::Mask(args)) } as i32)
+    super::checked(unsafe { sys(Sys::Mask, args) } as i32)
 }
 
 pub unsafe fn restore_signals(old_mask: u64) {
     let args = abi::signal_args(abi::SIG_SETMASK, &old_mask as *const u64 as usize, 0);
-    unsafe { syscall(Call::Mask(args)) };
+    unsafe { sys(Sys::Mask, args) };
 }
 
 #[cfg(test)]

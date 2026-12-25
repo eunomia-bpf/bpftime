@@ -53,9 +53,7 @@ pub unsafe fn pac() -> Result<bool> {
 }
 
 pub unsafe fn unmap(addr: usize, size: usize) {
-    unsafe {
-        munmap(addr, size);
-    }
+    unsafe { munmap(addr, size) };
 }
 
 pub unsafe fn map(hint: usize, size: usize, exact: bool) -> Result<usize> {
@@ -64,9 +62,7 @@ pub unsafe fn map(hint: usize, size: usize, exact: bool) -> Result<usize> {
     let addr = unsafe { mmap(hint, size, abi::RW as i32, flags, -1, 0) };
     ensure!(addr != usize::MAX, abi::ENOMEM);
     if !abi::accepted_address(addr, hint, exact) {
-        unsafe {
-            unmap(addr, size);
-        }
+        unsafe { unmap(addr, size) };
         return Err(abi::ENOMEM);
     }
     Ok(addr)
@@ -92,10 +88,14 @@ impl Vm {
     }
 
     fn perms(&self, addr: usize, len: usize) -> Result<usize> {
-        let (lo, hi, flags) = self.region(addr)?;
-        let end = addr.checked_add(len).ok_or(abi::ERANGE)?;
-        ensure!(lo <= addr && end <= hi, abi::EOPNOTSUPP);
-        Ok(flags)
+        let (end, mut at, mut want) = (addr.checked_add(len).ok_or(abi::ERANGE)?, addr, None);
+        while at < end {
+            let (lo, hi, f) = self.region(at)?;
+            let next = engine::maps::cover(at, end, lo, hi, f, *want.get_or_insert(f));
+            ensure!(next > at, abi::EOPNOTSUPP);
+            at = next;
+        }
+        want.ok_or(abi::EOPNOTSUPP)
     }
 
     fn apply(&self, p: &abi::VerifiedProtect, copy: bool) -> i32 {

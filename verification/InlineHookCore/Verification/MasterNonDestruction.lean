@@ -460,7 +460,21 @@ def BoundaryGuarantees : Prop :=
   (∀ (f g : return_stack.Frames) i d site sp pc carrier bias,
     return_stack.reserve_step i = ok (.Some d) →
     f.save i site sp pc carrier bias = ok (true, g) →
-    g.peek_top d = ok (.Some (site, sp)))
+    g.peek_top d = ok (.Some (site, sp))) ∧
+  (∀ b lo hi perms, maps.parse_line b = ok (.Some (lo, hi, perms)) ↔
+    ∃ next, maps.region b 0#usize = ok (.Some (lo, hi, perms), next)) ∧
+  (∀ line line1 used used1 trunc trunc1 nl part, used.val ≤ 512 →
+    maps.push_line line used trunc part = ok (nl, line1, used1, trunc1) →
+    used1.val = Nat.min 512 (used.val + (part.length - if nl then 1 else 0)) ∧
+      used1.val ≤ 512 ∧ used.val ≤ used1.val ∧ (trunc = true → trunc1 = true) ∧
+      (used.val + (part.length - if nl then 1 else 0) > 512 → trunc1 = true) ∧
+      (nl = true ↔ ∃ k : Usize, k.val + 1 = part.length ∧ Slice.index_usize part k = ok 10#u8)) ∧
+  (∀ cov stop a z perms want r,
+    maps.cover cov stop a z perms want = ok r →
+    cov.val ≤ r.val ∧
+      (cov.val ≤ stop.val → r.val ≤ stop.val) ∧
+      (cov.val < r.val ↔ cov.val < stop.val ∧ perms = want ∧ a.val ≤ cov.val ∧ cov.val < z.val) ∧
+      (cov.val < r.val → r.val = Nat.min z.val stop.val))
 
 theorem boundary_guarantees : BoundaryGuarantees := by
   refine ⟨OS.resource_abi, @OS.exchange_disjoint, @OS.boundary_trace, @OS.verified_protect, @OS.relro_restored, @OS.read_safe,
@@ -478,7 +492,9 @@ theorem boundary_guarantees : BoundaryGuarantees := by
     fun p intOnly => AArch64Dispatcher.stack_return_modifier p intOnly,
     fun sp tls_owns => (Retention.owns_frame_spec sp sp tls_owns).2.2.1,
     fun f g i d site sp pc carrier bias push save =>
-      (Retention.peek_top_saved f g i d site sp pc carrier bias false push save).2.1⟩
+      (Retention.peek_top_saved f g i d site sp pc carrier bias false push save).2.1,
+    parse_line_spec,
+    push_line_spec, cover_spec⟩
 
 def NonDestruction (sys : SystemAssumptions) (xs : WeakMemory.History) (s : World) :=
   Pinned s ∧ Visible s.log ∧ RC11 (graph s.log) ∧ ArmOrder (graph s.log) ∧

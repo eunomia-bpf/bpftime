@@ -169,14 +169,174 @@ theorem rank_capacity (out result : Array Usize 64#usize) (n pc v count : Usize)
   · simp [small] at h
     scalar_tac
 
-theorem no_candidates (b : Slice U8) (pc page i : Usize) (arm : Bool)
-    (h : maps.region b 0#usize = ok (.None,i)) :
-    maps.candidates b pc page arm = (do
-      let a ← core.array.repeat 64#usize core.Usize.Insts.CoreCloneClone 0#usize
-      ok (a,0#usize)) := by
-  unfold maps.candidates maps.candidates_loop
-  unfold loop
-  simp [maps.candidates_loop.body,h]
+theorem parse_line_spec (b : Slice U8) (lo hi perms : Usize) :
+    maps.parse_line b = ok (.Some (lo, hi, perms)) ↔
+      ∃ next : Usize, maps.region b 0#usize = ok (.Some (lo, hi, perms), next) := by
+  constructor
+  · intro h
+    unfold maps.parse_line at h
+    obtain ⟨⟨o, next⟩, hr, h⟩ := unbind h
+    simp at h
+    subst o
+    exact ⟨next, hr⟩
+  · rintro ⟨next, hr⟩
+    simp [maps.parse_line, hr]
+
+theorem cover_spec (cov stop a z perms want r : Usize)
+    (h : maps.cover cov stop a z perms want = ok r) :
+    cov.val ≤ r.val ∧
+      (cov.val ≤ stop.val → r.val ≤ stop.val) ∧
+      (cov.val < r.val ↔ cov.val < stop.val ∧ perms = want ∧ a.val ≤ cov.val ∧ cov.val < z.val) ∧
+      (cov.val < r.val → r.val = Nat.min z.val stop.val) := by
+  unfold maps.cover at h
+  split at h
+  · split at h
+    · split at h
+      · split at h
+        · unfold layout.smaller at h
+          split at h <;> simp at h <;> subst h
+          · refine ⟨by scalar_tac, fun _ => by scalar_tac,
+              ⟨fun _ => ⟨by scalar_tac, ‹_›, by scalar_tac, by scalar_tac⟩, fun _ => by scalar_tac⟩,
+              fun _ => by simp only [Nat.min_def]; split <;> scalar_tac⟩
+          · refine ⟨by scalar_tac, fun _ => by scalar_tac,
+              ⟨fun _ => ⟨by scalar_tac, ‹_›, by scalar_tac, by scalar_tac⟩, fun _ => by scalar_tac⟩,
+              fun _ => by simp only [Nat.min_def]; split <;> scalar_tac⟩
+        · simp at h; subst h
+          exact ⟨le_refl _, id, ⟨by omega, fun ⟨_, _, _, hlt⟩ => by scalar_tac⟩, by omega⟩
+      · simp at h; subst h
+        exact ⟨le_refl _, id, ⟨by omega, fun ⟨_, _, hle, _⟩ => by scalar_tac⟩, by omega⟩
+    · simp at h; subst h
+      exact ⟨le_refl _, id, ⟨by omega, fun ⟨_, heq, _, _⟩ => absurd heq ‹_›⟩, by omega⟩
+  · simp at h; subst h
+    exact ⟨le_refl _, id, ⟨by omega, fun ⟨hlt, _, _, _⟩ => by scalar_tac⟩, by omega⟩
+
+theorem push_line_loop_spec (line line1 : Array U8 512#usize) (used used1 : Usize)
+    (trunc trunc1 nl : Bool) (part : Slice U8) (i : Usize)
+    (hused : used.val ≤ 512) (hi : i.val ≤ part.length)
+    (h : maps.push_line_loop line used trunc part i = ok (nl, line1, used1, trunc1)) :
+    used1.val = Nat.min 512 (used.val + (part.length - i.val - if nl then 1 else 0)) ∧
+      used1.val ≤ 512 ∧ used.val ≤ used1.val ∧ (trunc = true → trunc1 = true) ∧
+      (used.val + (part.length - i.val - if nl then 1 else 0) > 512 → trunc1 = true) ∧
+      (nl = true → ∃ k : Usize, k.val + 1 = part.length ∧ Slice.index_usize part k = ok 10#u8) ∧
+      (i.val < part.length →
+        (∃ k : Usize, k.val + 1 = part.length ∧ Slice.index_usize part k = ok 10#u8) → nl = true) := by
+  unfold maps.push_line_loop at h
+  unfold loop at h
+  obtain ⟨step, hs, h⟩ := unbind h
+  simp only [maps.push_line_loop.body, core.slice.Slice.len,
+    rust_primitives.slice.slice_length, bind_ok] at hs
+  split at hs
+  · rename_i hlt
+    obtain ⟨b, hb, hs⟩ := unbind hs
+    obtain ⟨i2, hi2, hs⟩ := unbind hs
+    have hi2v := value Usize.add_spec hi2
+    split at hs
+    · rename_i heq
+      split at hs
+      · rename_i hnl
+        simp at hs
+        subst step
+        simp at h
+        obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+        have hlen : part.length = i.val + 1 := by scalar_tac
+        refine ⟨by simp [hlen]; omega, hused, le_refl _, id, ?_,
+          fun _ => ⟨i, by scalar_tac, by simpa [hnl] using hb⟩, fun _ _ => rfl⟩
+        intro hgt
+        simp [hlen] at hgt
+        omega
+      · rename_i hne
+        obtain ⟨⟨l', u', t'⟩, hstep, hs⟩ := unbind hs
+        simp at hs
+        subst step
+        have hcon : ¬ (∃ k : Usize, k.val + 1 = part.length ∧ Slice.index_usize part k = ok 10#u8) := by
+          rintro ⟨k, hk, hkb⟩
+          have hki : k = i := by scalar_tac
+          subst hki
+          rw [hb] at hkb
+          simp at hkb
+          exact hne hkb
+        split at hstep
+        · obtain ⟨_, _, hstep⟩ := unbind hstep
+          obtain ⟨u2, hu2, hstep⟩ := unbind hstep
+          have hu2v := value Usize.add_spec hu2
+          simp at hstep
+          obtain ⟨rfl, rfl, rfl⟩ := hstep
+          have ih := push_line_loop_spec _ line1 u2 used1 trunc trunc1 nl part i2
+            (by scalar_tac) (by scalar_tac) h
+          have hnlf : nl = false := by
+            cases hnlv : nl
+            · rfl
+            · exact absurd (ih.2.2.2.2.2.1 hnlv) hcon
+          subst hnlf
+          refine ⟨by rw [ih.1]; simp only [Nat.min_def, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero]; split <;> split <;> scalar_tac, ih.2.1, by scalar_tac, ih.2.2.2.1, ?_,
+            by simp, fun _ hx => absurd hx hcon⟩
+          intro hgt
+          exact ih.2.2.2.2.1 (by scalar_tac)
+        · simp at hstep
+          obtain ⟨rfl, rfl, rfl⟩ := hstep
+          have ih := push_line_loop_spec line line1 used used1 true trunc1 nl part i2
+            hused (by scalar_tac) h
+          have hnlf : nl = false := by
+            cases hnlv : nl
+            · rfl
+            · exact absurd (ih.2.2.2.2.2.1 hnlv) hcon
+          subst hnlf
+          refine ⟨by rw [ih.1]; simp only [Nat.min_def, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero]; split <;> split <;> scalar_tac, ih.2.1, ih.2.2.1,
+            fun _ => ih.2.2.2.1 rfl, fun _ => ih.2.2.2.1 rfl,
+            by simp, fun _ hx => absurd hx hcon⟩
+    · rename_i hnei
+      obtain ⟨⟨l', u', t'⟩, hstep, hs⟩ := unbind hs
+      simp at hs
+      subst step
+      split at hstep
+      · obtain ⟨_, _, hstep⟩ := unbind hstep
+        obtain ⟨u2, hu2, hstep⟩ := unbind hstep
+        have hu2v := value Usize.add_spec hu2
+        simp at hstep
+        obtain ⟨rfl, rfl, rfl⟩ := hstep
+        have ih := push_line_loop_spec _ line1 u2 used1 trunc trunc1 nl part i2
+          (by scalar_tac) (by scalar_tac) h
+        refine ⟨?_, ih.2.1, by scalar_tac, ih.2.2.2.1, ?_, ih.2.2.2.2.2.1,
+          fun _ hx => ih.2.2.2.2.2.2 (by scalar_tac) hx⟩
+        · rw [ih.1]; cases nl <;> simp only [Nat.min_def, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero] <;> split <;> split <;> scalar_tac
+        · intro hgt; exact ih.2.2.2.2.1 (by cases nl <;> scalar_tac)
+      · simp at hstep
+        obtain ⟨rfl, rfl, rfl⟩ := hstep
+        have ih := push_line_loop_spec line line1 used used1 true trunc1 nl part i2
+          hused (by scalar_tac) h
+        refine ⟨?_, ih.2.1, ih.2.2.1, fun _ => ih.2.2.2.1 rfl, fun _ => ih.2.2.2.1 rfl,
+          ih.2.2.2.2.2.1, fun _ hx => ih.2.2.2.2.2.2 (by scalar_tac) hx⟩
+        rw [ih.1]; cases nl <;> simp only [Nat.min_def, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero] <;> split <;> split <;> scalar_tac
+  · rename_i hge
+    simp at hs
+    subst step
+    simp at h
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+    have hlen : part.length = i.val := by scalar_tac
+    refine ⟨by simp [hlen]; omega, hused, le_refl _, id, ?_, by simp, fun hlt _ => by omega⟩
+    intro hgt
+    simp [hlen] at hgt
+    omega
+termination_by Usize.max - i.val
+decreasing_by
+  all_goals
+    have := i2.hmax
+    scalar_tac
+
+theorem push_line_spec (line line1 : Array U8 512#usize) (used used1 : Usize)
+    (trunc trunc1 nl : Bool) (part : Slice U8)
+    (hused : used.val ≤ 512)
+    (h : maps.push_line line used trunc part = ok (nl, line1, used1, trunc1)) :
+    used1.val = Nat.min 512 (used.val + (part.length - if nl then 1 else 0)) ∧
+      used1.val ≤ 512 ∧ used.val ≤ used1.val ∧ (trunc = true → trunc1 = true) ∧
+      (used.val + (part.length - if nl then 1 else 0) > 512 → trunc1 = true) ∧
+      (nl = true ↔ ∃ k : Usize, k.val + 1 = part.length ∧ Slice.index_usize part k = ok 10#u8) := by
+  have hr := push_line_loop_spec line line1 used used1 trunc trunc1 nl part 0#usize hused (by scalar_tac) h
+  refine ⟨by simpa using hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, ?_, ⟨hr.2.2.2.2.2.1, ?_⟩⟩
+  · intro hgt
+    exact hr.2.2.2.2.1 (by simpa using hgt)
+  · rintro ⟨k, hk, hkb⟩
+    exact hr.2.2.2.2.2.2 (by scalar_tac) ⟨k, hk, hkb⟩
 
 theorem indirect_extent (code out : Slice U8) (target : U64)
     (h : patch.indirect code target = ok (.Ok (), out)) : 14 ≤ out.length := by

@@ -118,10 +118,10 @@ impl Drop for StopOnDrop<'_> {
 
 #[test]
 fn live_probes_under_load() {
-    for call in [
-        vh_sled as unsafe extern "C" fn(u64) -> u64,
-        vh_frame,
-        vh_short,
+    for (name, call) in [
+        ("vh_sled", vh_sled as unsafe extern "C" fn(u64) -> u64),
+        ("vh_frame", vh_frame),
+        ("vh_short", vh_short),
     ] {
         let opts = Options {
             flags: IH_LIVE,
@@ -154,7 +154,7 @@ fn live_probes_under_load() {
             let entries = ENTRIES.load(Relaxed);
             let leaves = LEAVES.load(Relaxed);
             let rc = unsafe { ih_attach(call as *mut c_void, &opts, &raw mut site) };
-            assert_eq!(rc, 0);
+            assert_eq!(rc, 0, "ih_attach({name}) failed");
             wait_until(|| ENTRIES.load(Relaxed) > entries && LEAVES.load(Relaxed) > leaves);
             unsafe {
                 let returns = CONTROL_RETURNS.load(Relaxed);

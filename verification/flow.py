@@ -32,6 +32,8 @@ def symbol(meta):
             name, index = part["Builtin"]
         else:
             continue
+        if not isinstance(name, str):
+            continue
         parts.append(name + (str(index) if index else ""))
     return "::".join(parts)
 

@@ -32,8 +32,18 @@ fn exercise(data: &[u8]) {
     let _ = image.find(data, b"foo");
     let _ = image.read(bits, n);
     let _ = maps::lookup(data, bits as usize, n);
-    let (_, count) = maps::candidates(data, pc as usize, 4096, bits & 1 != 0);
-    assert!(count <= 64);
+    let (mut line, mut used, mut trunc) = ([0u8; 512], 0, false);
+    for part in data.split_inclusive(|&b| b == b'\n') {
+        let nl = maps::push_line(&mut line, &mut used, &mut trunc, part);
+        assert!(used <= line.len());
+        if nl {
+            let _ = maps::parse_line(&line[..used]);
+            (used, trunc) = (0, false);
+        }
+    }
+    if used != 0 {
+        let _ = maps::parse_line(&line[..used]);
+    }
 }
 
 #[cfg(fuzzer)]

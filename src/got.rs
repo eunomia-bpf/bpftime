@@ -9,8 +9,7 @@ unsafe extern "C" {
 }
 
 unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
-    let mut segments = [elf::EMPTY_SEGMENT; PHDR_LIMIT];
-    let mut dynamic = &[][..];
+    let (mut segments, mut dynamic) = ([elf::EMPTY_SEGMENT; PHDR_LIMIT], &[][..]);
     for (phdr, segment) in headers.iter().zip(&mut segments) {
         let address = phdr.address(base)?;
         if phdr.metadata() {

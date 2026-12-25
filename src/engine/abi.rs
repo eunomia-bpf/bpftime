@@ -68,18 +68,11 @@ pub const RX: usize = 5;
 pub const RWX: usize = 7;
 pub const VM_PROT_COPY: usize = 16;
 
-/// Linux `MAP_PRIVATE | MAP_ANONYMOUS` (0x22) and `+ MAP_FIXED_NOREPLACE` (0x100022).
-pub const MAP_PRIVATE_ANON: usize = 0x22;
-pub const MAP_PRIVATE_ANON_FIXED_NOREPLACE: usize = 0x100022;
 /// Darwin `MAP_PRIVATE | MAP_ANON` (0x0002 | 0x1000).
 pub const DARWIN_MAP_PRIVATE_ANON: i32 = 0x1002;
 
 /// Byte offset of `Site.original` read by `x86_64.S` on the nested-save bypass path.
 pub const SITE_ORIGINAL_OFFSET: usize = 40;
-
-/// CPUID.01H:ECX bit 27 (`OSXSAVE`) and XCR0 mask for x87|SSE|AVX|AVX-512.
-pub const CPUID_OSXSAVE_BIT: u32 = 0x08000000;
-pub const XCR0_VECTOR_MASK: u32 = 0xe7;
 
 pub fn map_flags(fixed: bool) -> usize {
     if fixed {
@@ -382,6 +375,7 @@ pub const SA_RESTORER: usize = 0x04000000;
 pub const FUTEX_WAIT_PRIVATE: usize = 128;
 pub const FUTEX_WAKE_PRIVATE: usize = 129;
 pub const ESRCH: isize = -3;
+pub const EINTR: isize = -4;
 pub const AT_HWCAP2: usize = 26;
 pub const HWCAP2_BTI: usize = 1 << 17;
 pub const PROT_BTI: usize = 0x10;

@@ -27,8 +27,7 @@ fn main() {
     let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap());
     let sysroot = rustc.args(["--print", "sysroot"]).output().unwrap();
     let root = String::from_utf8(sysroot.stdout).unwrap();
-    let root = root.trim();
-    let host = var("HOST");
+    let (root, host) = (root.trim(), var("HOST"));
     println!("cargo:rustc-cdylib-link-arg=-B{root}/lib/rustlib/{host}/bin/gcc-ld");
     println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
     println!("cargo:rustc-cdylib-link-arg=-Wl,--no-undefined");

@@ -33,6 +33,39 @@ fn region(b: &[u8], i: &mut usize) -> Option<(usize, usize, usize)> {
     Some((start, end, flags))
 }
 
+/// Parse a single `/proc/self/maps` VMA line into `(start, end, perms)`.
+pub fn parse_line(b: &[u8]) -> Option<(usize, usize, usize)> {
+    region(b, &mut 0)
+}
+
+/// Advance contiguous coverage across adjacent regions with `perms == want`.
+pub fn cover(cov: usize, end: usize, a: usize, z: usize, perms: usize, want: usize) -> usize {
+    if cov < end && perms == want && a <= cov && cov < z {
+        layout::smaller(z, end)
+    } else {
+        cov
+    }
+}
+
+/// Accumulate a slice with at most a trailing `\n` into a 512-byte line prefix; return true on `\n`.
+pub fn push_line(line: &mut [u8; 512], used: &mut usize, trunc: &mut bool, part: &[u8]) -> bool {
+    let mut i = 0;
+    while i < part.len() {
+        let b = part[i];
+        if i + 1 == part.len() && b == b'\n' {
+            return true;
+        }
+        if *used < 512 {
+            line[*used] = b;
+            *used += 1;
+        } else {
+            *trunc = true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn lookup(b: &[u8], addr: usize, len: usize) -> Result<usize> {
     let end = addr.checked_add(len).ok_or(Error::Range)?;
     let mut i = 0;
@@ -42,16 +75,6 @@ pub fn lookup(b: &[u8], addr: usize, len: usize) -> Result<usize> {
         }
     }
     Err(Error::Unsupported)
-}
-
-pub fn candidates(b: &[u8], pc: usize, page: usize, arm: bool) -> ([usize; 64], usize) {
-    let mut out = [0usize; 64];
-    let (mut i, mut n, mut low) = (0, 0, 0);
-    while let Some((a, z, _)) = region(b, &mut i) {
-        n = layout::candidate(&mut out, n, pc, page, arm, low, a);
-        low = layout::larger(low, z);
-    }
-    (out, n)
 }
 
 /// Keep the nearest 64 candidate pages in ascending distance order.

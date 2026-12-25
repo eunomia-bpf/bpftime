@@ -39,10 +39,23 @@ static void occupied(int sig) {
     _exit(99);
 }
 
-static void *blocked(void *arg) {
+static void *blocked_one(void *arg) {
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGRTMAX);
+    assert(!pthread_sigmask(SIG_BLOCK, &set, NULL));
+    atomic_int *state = arg;
+    atomic_store(state, 1);
+    while (atomic_load(state) == 1) sched_yield();
+    assert(!pthread_sigmask(SIG_UNBLOCK, &set, NULL));
+    return NULL;
+}
+
+static void *blocked_all(void *arg) {
+    sigset_t set;
+    sigemptyset(&set);
+    for (int sig = 37; sig <= SIGRTMAX; ++sig)
+        sigaddset(&set, sig);
     assert(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     atomic_int *state = arg;
     atomic_store(state, 1);
@@ -55,11 +68,23 @@ static void *blocked(void *arg) {
 static void signal_cases(unsigned char *code) {
     pthread_t t;
     atomic_int state = 0;
-    assert(!pthread_create(&t, NULL, blocked, &state));
+    struct sigaction old[NSIG], current, handler = {.sa_handler = occupied};
+    /* Masking only SIGRTMAX falls back cleanly to a lower SIG_DFL RT signal. */
+    assert(!pthread_create(&t, NULL, blocked_one, &state));
+    while (!atomic_load(&state)) sched_yield();
+    exercise(code, 0, 1);
+    assert(!sigaction(SIGRTMAX, NULL, &current) && current.sa_handler == SIG_DFL);
+    assert(!sigaction(SIGRTMAX - 1, NULL, &current) && current.sa_handler == SIG_DFL);
+    atomic_store(&state, 2);
+    assert(!pthread_join(t, NULL));
+
+    /* Masking all candidate RT signals returns -EBUSY with zero queued signals. */
+    state = 0;
+    assert(!pthread_create(&t, NULL, blocked_all, &state));
     while (!atomic_load(&state)) sched_yield();
     exercise(code, -16, 0);
-    struct sigaction old[NSIG], current, handler = {.sa_handler = occupied};
-    assert(!sigaction(SIGRTMAX, NULL, &current) && current.sa_handler == SIG_DFL);
+    for (int sig = 37; sig <= SIGRTMAX; ++sig)
+        assert(!sigaction(sig, NULL, &current) && current.sa_handler == SIG_DFL);
     atomic_store(&state, 2);
     assert(!pthread_join(t, NULL));
 
