@@ -266,6 +266,23 @@ std::arch::global_asm!(
     ".fill 7,1,0x90",
     "tiny:",
     "lea rax,[rdi+1]",
+    "ret",
+    ".balign 16",
+    "cet_with_nop:",
+    "endbr64",
+    "nop",
+    "ret",
+    ".byte 0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0",
+    "cet_without_nop:",
+    "endbr64",
+    "ret",
+    ".byte 0x66,0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0",
+    "cet_tight:",
+    "endbr64",
+    "ret",
+    "cet_neighbor:",
+    "endbr64",
+    "mov eax,42",
     "ret"
 );
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -283,12 +300,59 @@ fn short_target(m: &mut Manager) {
             fn empty_marker();
         }
         #[cfg(target_arch = "x86_64")]
+        {
+            use bpftime_frida::padded_ret;
+            assert!(padded_ret(&[
+                0xf3, 0x0f, 0x1e, 0xfa, 0x90, 0xc3, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0
+            ])
+            .is_some());
+            assert!(padded_ret(&[
+                0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0
+            ])
+            .is_some());
+            assert!(padded_ret(&[
+                0xf3, 0x0f, 0x1e, 0xfa, 0x8d, 0x47, 0x01, 0xc3, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0
+            ])
+            .is_some());
+            assert!(padded_ret(&[0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc]).is_some());
+            assert!(padded_ret(&[0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]).is_none());
+            assert!(padded_ret(&[0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0xf3, 0x0f, 0x1e, 0xfa]).is_none());
+            assert!(padded_ret(&[0xf3, 0x0f, 0x1e, 0xfa, 0xc3, 0x90, 0x90, 0x55, 0x48]).is_none());
+            assert!(padded_ret(&[0xf3, 0x0f, 0x1e, 0xfa, 0xc3]).is_none());
+            assert!(padded_ret(&[0xf3, 0x0f, 0x1e, 0xfa, 0xeb, 0x00, 0x90, 0x90, 0x90]).is_none());
+        }
+        #[cfg(target_arch = "x86_64")]
         unsafe {
-            let addr = empty_marker as Ptr;
-            let orig = addr.cast::<u64>().read_volatile();
-            assert_eq!(attach(m, addr, 6, capture, (&raw mut hit).cast()), Err(-22));
-            assert_eq!(addr.cast::<u64>().read_volatile(), orig);
+            extern "C" {
+                fn cet_with_nop();
+                fn cet_without_nop();
+                fn cet_tight();
+                fn cet_neighbor() -> u32;
+            }
+            for addr in [empty_marker as Ptr, cet_tight as Ptr] {
+                let orig = addr.cast::<u64>().read_volatile();
+                assert_eq!(attach(m, addr, 6, capture, (&raw mut hit).cast()), Err(-22));
+                assert_eq!(addr.cast::<u64>().read_volatile(), orig);
+            }
             empty_marker();
+            cet_tight();
+            assert_eq!(cet_neighbor(), 42);
+            for (target, call_fn) in [
+                (cet_with_nop as Ptr, cet_with_nop as unsafe extern "C" fn()),
+                (
+                    cet_without_nop as Ptr,
+                    cet_without_nop as unsafe extern "C" fn(),
+                ),
+            ] {
+                let [mut enter, mut leave] = [Capture::default(), Capture::default()];
+                let e = attach(m, target, 6, capture, (&raw mut enter).cast()).unwrap();
+                let r = attach(m, target, 7, capture, (&raw mut leave).cast()).unwrap();
+                call_fn();
+                assert_eq!((enter.hits, leave.hits), (1, 1));
+                m.detach(r).unwrap();
+                m.detach(e).unwrap();
+            }
+            assert_eq!(cet_neighbor(), 42);
         }
         match attach(m, tiny as Ptr, 6, capture, (&raw mut hit).cast()) {
             Ok(other) => m.detach(other).unwrap(),
