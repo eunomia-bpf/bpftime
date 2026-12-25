@@ -69,10 +69,15 @@ fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && a.kernel_bpf_map_id as i32 <= 0 {
         return (a.value_size as usize * a.max_ents as usize, 0, 1);
     }
-    let cpus = match (a.ty == PERCPU).then(libbpf_num_possible_cpus) {
-        None => 1,
-        Some(n) if n > 0 => n,
-        _ => bpftime_possible_cpus().max(1),
+    let n = if a.ty == PERCPU {
+        libbpf_num_possible_cpus()
+    } else {
+        1
+    };
+    let cpus = if n > 0 {
+        n
+    } else {
+        bpftime_possible_cpus().max(1)
     };
     let width = stride(a.value_size).saturating_mul(cpus as usize);
     (width, (262144 / width.max(1)).clamp(16, 256), cpus)
