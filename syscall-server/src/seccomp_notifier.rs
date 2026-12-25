@@ -10,9 +10,6 @@ const TGKILL: i64 = if X86 { 234 } else { 131 };
 const PRCTL: i64 = if X86 { 157 } else { 167 };
 const SECCOMP: i64 = if X86 { 317 } else { 277 };
 pub(super) const STARTING: u32 = (-3i32).cast_unsigned();
-const NEW_LISTENER: i64 = 8;
-const TSYNC: i64 = 1;
-const TSYNC_ESRCH: i64 = 16;
 const CONTINUE: u32 = 1;
 const RECV: i64 = 0xc0502100;
 const SEND: i64 = 0xc0182101;
@@ -29,18 +26,19 @@ use tests::{raw, spawn};
 unsafe extern "C" {
     static __ehdr_start: u8;
     static etext: u8;
+    #[cfg(not(test))]
+    fn pthread_create(tid: &mut usize, attr: Ptr, f: extern "C" fn(Ptr) -> Ptr, arg: Ptr) -> i32;
+    #[cfg(not(test))]
+    fn pthread_detach(tid: usize) -> i32;
 }
 #[cfg(not(test))]
 fn spawn() -> Option<()> {
-    type Worker = extern "C" fn(Ptr) -> Ptr;
-    unsafe extern "C" {
-        fn pthread_create(tid: &mut usize, attr: Ptr, entry: Worker, arg: Ptr) -> i32;
-        fn pthread_detach(tid: usize) -> i32;
-    }
     let mut tid = 0;
-    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
-    return_if!(rc != 0, None);
-    unsafe { pthread_detach(tid) };
+    unsafe {
+        let rc = pthread_create(&mut tid, null_mut(), worker, null_mut());
+        return_if!(rc != 0, None);
+        pthread_detach(tid);
+    }
     Some(())
 }
 
@@ -107,8 +105,7 @@ fn listen() -> Option<i32> {
     for _ in 0..4 {
         spawn()?;
     }
-    let start = &raw const __ehdr_start as u64;
-    let end = &raw const etext as u64;
+    let (start, end) = (&raw const __ehdr_start as u64, &raw const etext as u64);
     let mut code = filter! {
         BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
         CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
@@ -137,12 +134,15 @@ fn listen() -> Option<i32> {
     }
     let (len, filter) = (code.len() as u16, code.as_ptr());
     let program = Program { len, filter };
-    return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
-    let set = |flags| unsafe { raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0) };
-    // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
-    let fd = match set(NEW_LISTENER | TSYNC | TSYNC_ESRCH) {
-        -22 | -3 => set(NEW_LISTENER), // old kernel or divergent sibling
-        rc => rc,
+    let fd = unsafe {
+        return_if!(raw(PRCTL, 38, 1, 0, 0, 0, 0) < 0, None);
+        let set = |flags| raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0);
+        // Flags: NEW_LISTENER (8) | TSYNC (1) | TSYNC_ESRCH (16).
+        // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
+        match set(8 | 1 | 16) {
+            -22 | -3 => set(8), // old kernel or divergent sibling
+            rc => rc,
+        }
     };
     (fd >= 0).then_some(fd as i32)
 }
@@ -153,4 +153,43 @@ pub(super) fn install() -> bool {
     return_if!(fd.is_none(), false);
     log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
     true
+}
+
+// Preload-only entry points. Neither the constructor nor the libc
+// interposer belongs in executables that only use the log consumer.
+#[cfg(all(feature = "preload", not(test)))]
+mod preload {
+    use super::*;
+    fn arm(refresh: bool) {
+        return_if!(!bpftime_runtime::env(c"BPFTIME_GO_SECCOMP", |v| v.is_some()));
+        // A single install claim protects both the config refresh and startup.
+        let busy = LISTENER
+            .compare_exchange(u32::MAX, STARTING, AcqRel, Acquire)
+            .is_err();
+        return_if!(busy);
+        if refresh {
+            unsafe { bootstrap(&mut *agent_config().cast_mut()) };
+        }
+        if !context::active() {
+            LISTENER.store((-2i32).cast_unsigned(), Release);
+            let msg = b"rootless: syscall server prewarm failed; skipping seccomp";
+            return message(4, msg);
+        }
+        // Complete SHM startup before any worker can re-enter dispatch.
+        install();
+    }
+    #[used]
+    #[link_section = ".init_array"]
+    static INIT: extern "C" fn() = constructor;
+    extern "C" fn constructor() {
+        arm(false)
+    }
+    #[no_mangle]
+    unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
+        if let Some(flag) = unsafe { resident.as_mut() } {
+            *flag = 1
+        }
+        arm(true)
+    }
+    bpftime_attach_common::preload_main!(context::dlsym, before = constructor());
 }

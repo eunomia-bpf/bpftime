@@ -53,13 +53,13 @@ pub fn live(owner: u64) -> bool {
 }
 
 pub fn create(fd: i32) -> i32 {
-    let session = bpftime_generation();
+    let session = bpftime_generation() as u32;
     let slot = some_or_return!(INSTANCES.get(fd as usize), -EINVAL);
     return_if!(session == 0 || fd as usize >= bpftime_capacity(), -EINVAL);
     let old = slot.load(Acquire);
-    let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
-    return_if!(old & 1 != 0 && high(old) == session as u32, -17);
-    return_if!(has_handler(fd, 0) || !replace(slot, old, new), -17);
+    let new = pair((old as i32).wrapping_add(2) | 1, session);
+    let busy = (old & 1 != 0 && high(old) == session) || has_handler(fd, 0);
+    return_if!(busy || !replace(slot, old, new), -17);
     fd
 }
 

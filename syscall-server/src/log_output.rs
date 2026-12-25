@@ -63,18 +63,18 @@ impl<const N: usize> Output<N> {
         let path = cstr(base)?;
         if required > 0 {
             let old = cstr(first)?;
-            return_if!(!matches!(io(Io::Rename(old, cstr(second)?)), 0 | -2), None);
-            return_if!(io(Io::Rename(path, old)) != 0, None);
+            let busy = !matches!(io(Io::Rename(old, cstr(second)?)), 0 | -2);
+            return_if!(busy || io(Io::Rename(path, old)) != 0, None);
             self.file = None;
         }
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
         return_if!(io(Io::Lock(fd.0)) != 0, None);
         let st = Stat::fd(fd.0).filter(|s| s.kind() == REG)?;
-        return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
-        self.remaining = CAP.saturating_sub(st.size());
-        return_if!(self.remaining < required, None);
-        self.file = Some(fd);
+        let rem = CAP.saturating_sub(st.size());
+        let same = st.same(&Stat::path(path, 0x100).ok()?);
+        return_if!(!same || rem < required, None);
+        (self.remaining, self.file) = (rem, Some(fd));
         Some(())
     }
 
@@ -90,9 +90,7 @@ impl<const N: usize> Output<N> {
         self.file = None;
         let [path, first, second] = &mut self.paths;
         let n = match target {
-            [b'~', tail @ ..] if tail.starts_with(b"/") => {
-                env(c"HOME", |h| join(path, &[h?, tail]))?
-            }
+            [b'~', b'/', tail @ ..] => env(c"HOME", |h| join(path, &[h?, b"/", tail]))?,
             [b'~', ..] => return None,
             _ => append(path, 0, target)?,
         };
@@ -110,7 +108,7 @@ impl<const N: usize> Output<N> {
 
     // The launcher writes full lines directly and observes changes since open.
     pub fn write_file(&mut self, bytes: &[u8]) -> Option<()> {
-        let fd = self.file.as_ref()?.0;
+        let mut fd = self.file.as_ref()?.0;
         let n = bytes.len();
         return_if!(n > CAP, None);
         if N == 0 {
@@ -118,9 +116,9 @@ impl<const N: usize> Output<N> {
         }
         if n > self.remaining {
             self.open_log(n)?;
+            fd = self.file.as_ref()?.0;
         }
-        let fd = self.file.as_ref()?.0;
-        (io(Io::Write(fd, bytes)) == n as i64).then_some(())?;
+        return_if!(io(Io::Write(fd, bytes)) != n as i64, None);
         self.remaining -= n;
         Some(())
     }
@@ -142,6 +140,7 @@ impl<const N: usize> Output<N> {
         let need = matches!(self.kind, PIPE | TTY | REG);
         let private = need.then(|| self.private_fd()).flatten();
         return_if!(need && private.is_none());
+        let fd = private.as_ref().map_or(2, |f| f.0);
         let mut line = [0; 1040];
         for i in 0..count {
             let r = self.batch[i];
@@ -163,7 +162,6 @@ impl<const N: usize> Output<N> {
                 return_if!(self.write_file(bytes).is_none(), self.disable());
                 continue;
             }
-            let fd = private.as_ref().map_or(2, |f| f.0);
             let written = match self.kind {
                 SOCKET => io(Io::Send(fd, bytes)),
                 PIPE | TTY if !writable(fd) => return,
@@ -188,11 +186,10 @@ pub fn message(level: i32, bytes: &[u8]) {
         return unsafe { log_emit(level, bytes) };
     }
     with_output(|out| {
-        return_if!(out.staged >= out.batch.len());
-        let record = &mut out.batch[out.staged];
-        let data = &bytes[..bytes.len().min(record.data.len())];
-        (record.level, record.len) = (level, data.len() as u32);
-        record.data[..data.len()].copy_from_slice(data);
+        let record = some_or_return!(out.batch.get_mut(out.staged));
+        let n = bytes.len().min(record.data.len());
+        (record.level, record.len) = (level, n as u32);
+        record.data[..n].copy_from_slice(&bytes[..n]);
         return_if!(out.standalone, out.flush(1, 0));
         out.staged += 1;
     });
