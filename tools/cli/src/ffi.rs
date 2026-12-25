@@ -196,10 +196,6 @@ pub fn exec_prog(
     ensure!(ok, "Failed to execute eBPF program");
     Ok(val)
 }
-#[cfg(feature = "cuda")]
-pub fn cuda_run(name: &CStr, dims: &[i32; 7]) -> i32 {
-    unsafe { bpftime_nv_attach_impl::bpftime_cuda_run(name.as_ptr(), dims) }
-}
 
 // C ABI JSON snapshot entrypoints exported in `libbpftimetool.a`.
 fn c_json(p: Text, f: impl FnOnce(&OsStr) -> Result<()>) -> i32 {

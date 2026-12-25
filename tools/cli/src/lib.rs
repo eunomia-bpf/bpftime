@@ -9,8 +9,6 @@ macro_rules! ensure {
 use bpftime_frida as _;
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
-#[cfg(feature = "cuda")]
-use bpftime_nv_attach_impl as _;
 #[cfg(feature = "bpftime_trap")]
 use bpftime_trap as _;
 
@@ -166,7 +164,12 @@ pub mod cli {
         }
     }
 
-    fn run_cmd(prog: &str, args: &[&OsStr], lvl: i32) -> Result<i32> {
+    fn run_cmd(
+        prog: &str,
+        args: &[&OsStr],
+        lvl: i32,
+        #[cfg(feature = "cuda")] cuda: fn(&std::ffi::CStr, &[i32; 7]) -> i32,
+    ) -> Result<i32> {
         let Some((first, tail)) = args.split_first() else {
             return Err("a command is required".into());
         };
@@ -272,16 +275,28 @@ pub mod cli {
                     dims[i] = range(v, 1, "dimension")?;
                 }
                 open_shm(false)?;
-                Ok(ffi::cuda_run(&std::ffi::CString::new(p.as_bytes())?, &dims))
+                Ok(cuda(&std::ffi::CString::new(p.as_bytes())?, &dims))
             }
             _ => Err("Too few or extra arguments".into()),
         }
     }
 
-    pub fn main(prog: &OsStr, args: &[impl AsRef<OsStr>], lvl: i32) -> i32 {
+    pub fn main(
+        prog: &OsStr,
+        args: &[impl AsRef<OsStr>],
+        lvl: i32,
+        #[cfg(feature = "cuda")] cuda: fn(&std::ffi::CStr, &[i32; 7]) -> i32,
+    ) -> i32 {
         let p = prog.to_string_lossy();
         let list: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
-        run_cmd(&p, &list, lvl).unwrap_or_else(|e| {
+        run_cmd(
+            &p,
+            &list,
+            lvl,
+            #[cfg(feature = "cuda")]
+            cuda,
+        )
+        .unwrap_or_else(|e| {
             eprint!("Error: {e}\n{}", usage(&p, ""));
             1
         })
