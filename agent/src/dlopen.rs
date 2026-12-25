@@ -44,7 +44,6 @@ fn expand(mut rest: &[u8], origin: &[u8], mut out: &mut [u8]) -> Option<()> {
 }
 
 #[repr(C)]
-#[derive(Default)]
 struct Dirs {
     size: usize,
     count: u32,
@@ -74,7 +73,7 @@ unsafe fn open_by_name(open: Open, name: Args, flags: i32, caller: Ptr) -> Optio
     return_if!(map.is_null(), None);
 
     // RTLD_DI_SERINFOSIZE supplies both the storage size and entry count.
-    let mut dirs = Dirs::default();
+    let mut dirs = Dirs { size: 0, count: 0 };
     if !origin {
         (unsafe { dlinfo(map, 5, (&raw mut dirs).cast()) } == 0).then_some(())?;
     }

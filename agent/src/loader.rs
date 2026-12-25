@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::process_attach_callbacks_suppressed;
 
 unsafe extern "C" {
     pub(super) safe fn getpid() -> i32;
@@ -364,6 +363,10 @@ fn exit_during_update() {
             assert!(logs[..n].iter().any(|log| log.level == 3
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
+            #[cfg(target_os = "linux")]
+            let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            #[cfg(target_os = "linux")]
+            let raw;
 
             #[cfg(target_os = "linux")]
             {
@@ -372,8 +375,22 @@ fn exit_during_update() {
                 assert_eq!(LISTENER.load(Acquire), AVAILABLE);
                 drop(occupied);
                 assert!(start_agent_ipc());
+                use std::os::unix::io::AsRawFd;
+                extern "C" {
+                    fn dup2(from: i32, to: i32) -> i32;
+                }
+                raw = LISTENER.load(Acquire);
+                assert_eq!(unsafe { dup2(host.as_raw_fd(), raw) }, raw);
             }
             std::thread::spawn(|| -> () { fini() }).join().unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::{Read, Write};
+                use std::os::unix::io::FromRawFd;
+                assert_eq!(host.write(b"x").unwrap(), 1);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 1);
+                drop(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw) });
+            }
             assert!(!registered());
             let ctx = CTX.load(Acquire);
             assert_eq!(unsafe { arm(ctx) }, INVALID);
