@@ -12,7 +12,6 @@ pub(crate) use std::{env, thread, time::Duration};
 pub type Ptr = *mut u8;
 pub use bpftime_attach_common::Str as Name;
 extern "C" {
-    pub fn __errno_location() -> *mut i32;
     fn fork() -> i32;
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
@@ -22,13 +21,11 @@ extern "C" {
 }
 
 pub fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
-    unsafe {
-        let e = __errno_location();
-        *e = 33;
-        let result = run();
-        assert_eq!(*e, 33);
-        result
-    }
+    let e = bpftime_attach_common::linux::errno_slot();
+    e.set(33);
+    let result = run();
+    assert_eq!(e.get(), 33);
+    result
 }
 
 // Owns a kernel BPF map created with four-byte keys and values.
@@ -43,11 +40,9 @@ pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result
     // The extensible options prefix ends with map_flags at offset 28.
     let opts = [32u64, 0, 0, u64::from(flags) << 32];
     let ptr = if flags == 0 { null() } else { opts.as_ptr() };
-    unsafe {
-        let fd = bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr);
-        return_if!(fd < 0, Err(std::io::Error::last_os_error()));
-        Ok(KernelMap(OwnedFd::from_raw_fd(fd), kind))
-    }
+    let fd = unsafe { bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr) };
+    return_if!(fd < 0, Err(std::io::Error::last_os_error()));
+    Ok(KernelMap(unsafe { OwnedFd::from_raw_fd(fd) }, kind))
 }
 
 pub fn kernel_value(map: &KernelMap, key: u32) -> u32 {
@@ -151,10 +146,8 @@ pub fn get(fd: i32, key: i32) -> u64 {
     unsafe { *element(fd, key).cast::<u64>().as_ref().unwrap() }
 }
 pub fn delete(fd: i32, key: i32) {
-    assert_eq!(
-        unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) },
-        0
-    );
+    let rc = unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) };
+    assert_eq!(rc, 0);
 }
 pub fn returning_zero(name: &CStr, kind: i32, mut code: Vec<u64>) -> i32 {
     code.extend([mov(0, 0), EXIT]);
@@ -262,7 +255,5 @@ pub fn with_sample(sample: Option<&PerfSample>, f: impl FnOnce()) {
     let prev = unsafe { slot.replace(sample.map_or(null(), core::ptr::from_ref)) };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     unsafe { slot.write(prev) };
-    if let Err(e) = res {
-        std::panic::resume_unwind(e);
-    }
+    res.unwrap_or_else(|e| std::panic::resume_unwind(e));
 }
