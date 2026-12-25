@@ -4,7 +4,8 @@ fn main() {
         println!("cargo:rerun-if-env-changed=BPFTIME_TEST_RSP");
         if let Ok(rsp) = std::env::var("BPFTIME_TEST_RSP") {
             println!("cargo:rerun-if-changed={rsp}");
-            println!("cargo:rustc-link-arg-tests=@{rsp}");
+            // The perf suite runs in the library test harness to access private sampler state.
+            println!("cargo:rustc-link-arg=@{rsp}");
         }
     }
 }
