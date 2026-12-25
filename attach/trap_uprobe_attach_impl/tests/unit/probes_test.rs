@@ -12,24 +12,24 @@ pub(super) type Callback = fn(&Regs) -> i32;
 
 pub(super) fn try_attach(addr: usize, kind: i32, cb: Callback) -> i32 {
     unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
-        return_if!(data.is_null() || regs.is_null(), -os::EINVAL);
+        return_if!(data.is_null() || regs.is_null(), -EINVAL);
         set_result(123);
         unsafe { core::mem::transmute::<Ptr, Callback>(data)(&*regs.cast()) }
     }
     with_attach_writer(|| unsafe {
         bpftime_trap_arm(null_mut(), run, cb as Ptr, addr as Ptr, kind)
     })
-    .unwrap_or(-os::EBUSY)
+    .unwrap_or(-EBUSY)
 }
 pub(super) fn remove(id: i32) -> i32 {
-    with_attach_writer(|| bpftime_trap_remove(null_mut(), id)).unwrap_or(-os::EBUSY)
+    with_attach_writer(|| bpftime_trap_remove(null_mut(), id)).unwrap_or(-EBUSY)
 }
 
 fn retry(mut op: impl FnMut() -> i32) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let rc = op();
-        if rc != -os::EBUSY {
+        if rc != -EBUSY {
             return rc;
         }
         assert!(Instant::now() < deadline);
@@ -279,14 +279,15 @@ fn reentry() {
 fn chain_sigtrap() {
     let _guard = REGISTRY.lock().unwrap();
     static HOST: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
+    extern "C" fn host(_: i32, _: *mut signal::SigInfo, _: Ptr) {
         HOST.fetch_add(1, Relaxed);
     }
     unsafe {
-        let (mut action, mut saved) = (os::SigAction::default(), os::SigAction::default());
+        let (mut action, mut saved) = (signal::SigAction::default(), signal::SigAction::default());
         action.sa_sigaction = host as Ptr as usize;
-        action.sa_flags = os::SA_SIGINFO;
-        let sa = |a: &os::SigAction, old| os::sigaction(os::SIGTRAP, (&raw const *a).cast(), old);
+        action.sa_flags = signal::SA_SIGINFO;
+        let sa =
+            |a: &signal::SigAction, old| sigaction(signal::SIGTRAP, (&raw const *a).cast(), old);
         assert_eq!(sa(&action, (&raw mut saved).cast()), 0);
         HITS.store(0, Relaxed);
         let entry_id = arm(add_one as Ptr as usize, ENTRY, count);
@@ -294,14 +295,14 @@ fn chain_sigtrap() {
             (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
             (2, 1, 0)
         );
-        os::raise(os::SIGTRAP);
+        raise(signal::SIGTRAP);
         assert_eq!(
             (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
             (1, 3, 2)
         );
         detach(entry_id);
         assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
-        os::raise(os::SIGTRAP);
+        raise(signal::SIGTRAP);
         assert_eq!(HOST.load(Relaxed), 2);
         assert_eq!(sa(&saved, null_mut()), 0);
     }

@@ -22,10 +22,10 @@ struct Probe {
 // callback alive even if it drops the last manager reference during dispatch.
 unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
     unsafe {
-        let state = some_or_return!(bpftime_callback_state().as_mut(), -os::EINVAL);
-        let probe = some_or_return!(data.cast::<Probe>().as_ref(), -os::EINVAL);
-        let regs = some_or_return!(regs.cast::<arch::Regs>().as_ref(), -os::EINVAL);
-        let hook = some_or_return!(probe.hook.borrow().clone(), -os::ENOENT);
+        let state = some_or_return!(bpftime_callback_state().as_mut(), -EINVAL);
+        let probe = some_or_return!(data.cast::<Probe>().as_ref(), -EINVAL);
+        let regs = some_or_return!(regs.cast::<arch::Regs>().as_ref(), -EINVAL);
+        let hook = some_or_return!(probe.hook.borrow().clone(), -ENOENT);
         state.signal = data;
         let arg = |i| arch::arg(regs, i).unwrap();
         let rc = hook(arg(0), arg(1), arch::retval(regs), n, out.as_mut());
@@ -47,7 +47,7 @@ impl Drop for Manager {
             let rc = probes::remove(p.id.get());
             if !active().is_null() {
                 // Native data stays live until the caller retries after dispatch.
-                assert_eq!(rc, -os::EBUSY);
+                assert_eq!(rc, -EBUSY);
                 p.hook.borrow_mut().take();
             }
         }
@@ -55,8 +55,8 @@ impl Drop for Manager {
 }
 impl Manager {
     fn detach(&self, matches: impl Fn(&Probe) -> bool) -> i32 {
-        return_if!(!active().is_null(), -os::EOPNOTSUPP);
-        let mut rc = -os::ENOENT;
+        return_if!(!active().is_null(), -EOPNOTSUPP);
+        let mut rc = -ENOENT;
         self.probes.borrow_mut().retain(|p| {
             if !matches(p) {
                 return true;
@@ -76,13 +76,13 @@ impl Manager {
         spec: Option<&CStr>,
         hook: impl Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32 + 'static,
     ) -> i32 {
-        return_if!(!active().is_null(), -os::EOPNOTSUPP);
+        return_if!(!active().is_null(), -EOPNOTSUPP);
         if let Some(s) = spec.filter(|_| addr.is_null()) {
             let (pc, _) = match parse(s) {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
-            return_if!(!UPROBE_TYPES.contains(&kind), -os::EOPNOTSUPP);
+            return_if!(!UPROBE_TYPES.contains(&kind), -EOPNOTSUPP);
             addr = pc as Ptr;
         }
         let p = Rc::new(Probe {

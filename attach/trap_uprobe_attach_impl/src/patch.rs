@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
-#![allow(unsafe_code)]
 use super::*;
+#[cfg(not(test))]
+use bpftime_attach_common::linux::mprotect;
 use bpftime_attach_common::maps;
-use os::{EIO, EOPNOTSUPP, PROT_EXEC, PROT_READ, PROT_WRITE};
-
 #[cfg(test)]
 use faults::mprotect;
-#[cfg(not(test))]
-use os::mprotect;
+
 #[cfg(test)]
 #[path = "../tests/unit/faults_test.rs"]
 mod faults;
@@ -34,6 +32,11 @@ fn mapping_ignores_pathname_continuations() {
     );
 }
 
+// Displaced instructions can still be executing after detach. Only the code
+// and its continuation survive forever. Publish the dispatch pointer once
+// arming succeeds, so a failed first install never pins an empty target.
+static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
+
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
 fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
@@ -44,17 +47,12 @@ fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
         p.cast::<u32>().write(insn.orig);
         p.add(insn.len).cast::<u32>().write_unaligned(arch::BREAK);
         // SAFETY: `p` points to the 8-byte mapped continuation page.
-        os::flush_icache(p as usize, 8);
+        flush_icache(p as usize, 8);
         (mprotect(p.cast(), 8, PROT_READ | PROT_EXEC) == 0)
             .then_some(page)
             .ok_or(-EIO)
     }
 }
-
-// Displaced instructions can still be executing after detach. Only the code
-// and its continuation survive forever. Publish the dispatch pointer once
-// arming succeeds, so a failed first install never pins an empty target.
-static CODE: AtomicPtr<Code> = AtomicPtr::new(null_mut());
 
 pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
     core::iter::successors(unsafe { CODE.load(Acquire).as_ref() }, |c| c.older).find(|c| {
@@ -91,14 +89,17 @@ impl Code {
         if let Some(code) = old.filter(|code| code.insn == insn) {
             return Ok(code);
         }
-        let size = usize::try_from(os::getpagesize()).map_err(|_| -EIO)?;
-        return_if!(size < 4, Err(-EIO));
+        let size = usize::try_from(getpagesize())
+            .ok()
+            .filter(|&s| s >= 4)
+            .ok_or(-EIO)?;
+        let slot = (!insn.emulate).then(|| slot(insn)).transpose()?;
         let code = retain(Self {
             older: unsafe { CODE.load(Acquire).as_ref() },
             calls: AtomicPtr::default(),
             addr,
             insn,
-            slot: (!insn.emulate).then(|| slot(insn)).transpose()?,
+            slot,
             size,
             prot,
             armed: Default::default(),
@@ -171,7 +172,7 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
         let half = |p, v| unsafe {
             AtomicU16::from_ptr(p as *mut u16).store(v, Release);
             // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
-            os::flush_icache(addr, len);
+            flush_icache(addr, len);
         };
         if len == 4 {
             // Every intermediate fetch must see a complete compressed trap.
@@ -187,14 +188,14 @@ unsafe fn patch(addr: usize, data: u32, len: usize) {
     unsafe {
         arch::Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
         // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
-        os::flush_icache(addr, len);
+        flush_icache(addr, len);
     }
 }
 
 #[test]
 fn decode_at_unreadable_boundary() {
     unsafe {
-        let size = os::getpagesize() as usize;
+        let size = getpagesize() as usize;
         let pages = MappedRegion::writable(2 * size).unwrap();
         let ptr = pages.as_ptr().cast::<core::ffi::c_void>();
         let end = ptr.add(size);

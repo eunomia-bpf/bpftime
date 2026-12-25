@@ -1,13 +1,46 @@
 // SPDX-License-Identifier: MIT
-#![allow(unsafe_code)]
 use super::*;
 use bpftime_attach_common::tls;
 use bpftime_runtime::{bpftime_callback_state, enter_callback, Override};
-use core::{cell::Cell, ptr::NonNull};
-use os::*;
+use core::{cell::Cell, mem::transmute, ptr::NonNull};
+
+// Linux LP64 signal constants and ABI prefixes used by the trap backend.
+pub(crate) const SIGTRAP: i32 = 5;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+pub(crate) const SA_SIGINFO: i32 = 4;
+const SA_RESTART: i32 = 0x10000000;
+const SA_NODEFER: i32 = 0x40000000;
+
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct SigAction {
+    pub sa_sigaction: usize,
+    _mask: [u64; 16],
+    pub sa_flags: i32,
+    _restorer: usize,
+}
+
+// Only the prefixes through si_code and the general registers are accessed.
+// x86 stores the signal mask after mcontext. On arm64 and riscv64 the mask
+// precedes mcontext, which is aligned to 16 bytes for the vector registers.
+#[repr(C)]
+pub(crate) struct SigInfo {
+    _head: [i32; 2],
+    pub si_code: i32,
+}
+
+#[repr(C)]
+struct UContext {
+    _head: [usize; 5],
+    #[cfg(not(target_arch = "x86_64"))]
+    _mask_and_padding: [u64; 17],
+    #[cfg(target_arch = "aarch64")]
+    _fault_address: u64,
+    pub regs: arch::Gprs,
+}
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
-type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -29,11 +62,8 @@ struct Slot {
 impl Slot {
     fn watch(&self, code: &'static Code, sp: u64, ra: &mut u64) {
         if let Some(slot) = self.stack.get(self.pending.get()) {
-            slot.set(Frame {
-                site: Some(code),
-                ret: *ra,
-                sp,
-            });
+            let (site, ret) = (Some(code), *ra);
+            slot.set(Frame { site, ret, sp });
             self.pending.set(self.pending.get() + 1);
             *ra = trampoline as Ptr as u64;
         }
@@ -65,15 +95,19 @@ fn disposition() -> Result<Option<SigAction>, i32> {
 
 pub(super) fn install() -> Result<(), i32> {
     let old = some_or_return!(disposition()?, Ok(()));
-    unsafe { bpftime_runtime::signal_fork_reset(reset_slots) }?;
-    let mut action = SigAction::default();
-    action.sa_sigaction = on_trap as Ptr as usize;
-    action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
-    PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
-    return_if!(
-        unsafe { sigaction(SIGTRAP, (&raw const action).cast(), null_mut()) } != 0,
-        Err(-EIO)
-    );
+    let action = SigAction {
+        sa_sigaction: on_trap as Ptr as usize,
+        sa_flags: SA_SIGINFO | SA_NODEFER | SA_RESTART,
+        ..SigAction::default()
+    };
+    unsafe {
+        bpftime_runtime::signal_fork_reset(reset_slots)?;
+        PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
+        return_if!(
+            sigaction(SIGTRAP, (&raw const action).cast(), null_mut()) != 0,
+            Err(-EIO)
+        );
+    }
     Ok(())
 }
 
@@ -224,10 +258,10 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
 }
 
 unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
-    let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
-    // INT3 reports the following byte. Other architectures report the trap.
-    let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
     unsafe {
+        let r = &mut (*ctx.cast::<UContext>()).regs;
+        // INT3 reports the following byte. Other architectures report the trap.
+        let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
         if info.as_ref().is_none_or(|i| i.si_code > 0) {
             if pc == trampoline as Ptr as usize {
                 let slot = some_or_return!(tls().get());
@@ -269,9 +303,9 @@ unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
                 raise(sig);
             }
             p if old.sa_flags & SA_SIGINFO != 0 => {
-                core::mem::transmute::<usize, SigHandler>(p)(sig, info, ctx)
+                transmute::<usize, extern "C" fn(i32, *mut SigInfo, Ptr)>(p)(sig, info, ctx)
             }
-            p => core::mem::transmute::<usize, extern "C" fn(i32)>(p)(sig),
+            p => transmute::<usize, extern "C" fn(i32)>(p)(sig),
         }
     }
 }

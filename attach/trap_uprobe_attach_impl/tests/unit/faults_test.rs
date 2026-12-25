@@ -32,7 +32,7 @@ pub(super) unsafe fn mprotect(p: Ptr, len: usize, prot: i32) -> i32 {
             return -1;
         }
     }
-    unsafe { os::mprotect(p, len, prot) }
+    unsafe { bpftime_attach_common::linux::mprotect(p, len, prot) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -47,18 +47,24 @@ const RWX: i32 = RX | PROT_WRITE;
 // Decoded sites survive detach, so keep each target mapped for the process lifetime.
 fn target(cross: bool) -> usize {
     unsafe {
-        let page = os::getpagesize() as usize;
+        let page = getpagesize() as usize;
         let base = MappedRegion::map(0, 3 * page, 0, 0x22, -1).unwrap().leak();
         // Keep the RX page distinct from any preceding read-only mapping.
         let p = (base + page) as Ptr;
-        assert_eq!(os::mprotect(p, 2 * page, PROT_READ | PROT_WRITE), 0);
+        assert_eq!(
+            bpftime_attach_common::linux::mprotect(p, 2 * page, PROT_READ | PROT_WRITE),
+            0
+        );
         let addr = p as usize + if cross { page - 2 } else { 0 };
         core::ptr::copy_nonoverlapping(ORIGINAL.as_ptr(), addr as *mut u8, ORIGINAL.len());
         // SAFETY: `[addr, addr + ORIGINAL.len())` lies inside the fresh test mapping.
-        os::flush_icache(addr, ORIGINAL.len());
-        assert_eq!(os::mprotect(p, 2 * page, RX), 0);
+        flush_icache(addr, ORIGINAL.len());
+        assert_eq!(bpftime_attach_common::linux::mprotect(p, 2 * page, RX), 0);
         if cross {
-            assert_eq!(os::mprotect(p.add(page), page, RWX), 0);
+            assert_eq!(
+                bpftime_attach_common::linux::mprotect(p.add(page), page, RWX),
+                0
+            );
         }
         WATCH.set((p as usize, p as usize + 2 * page, Fault::None));
         addr
@@ -97,7 +103,7 @@ fn failed_arm_and_rollback() {
     ] {
         let addr = target(false);
         deny(fault);
-        assert_eq!(probes::try_attach(addr, ENTRY, count), -os::EIO);
+        assert_eq!(probes::try_attach(addr, ENTRY, count), -EIO);
         check(addr, 0);
         match fault {
             Fault::Rollback => {}
@@ -122,7 +128,7 @@ fn failed_disarm() {
     let id = arm(addr, ENTRY, count);
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
-        assert_eq!(probes::remove(id), -os::EIO);
+        assert_eq!(probes::remove(id), -EIO);
         assert_eq!(!code_for(addr).unwrap().armed.get(), expected);
         check(addr, 1);
     }
@@ -130,7 +136,7 @@ fn failed_disarm() {
     // The failed removal still owns its ID for retry, but the site is disarmed.
     assert!([ENTRY, RETURN]
         .into_iter()
-        .all(|k| probes::try_attach(addr, k, count) == -os::EIO));
+        .all(|k| probes::try_attach(addr, k, count) == -EIO));
     detach(id);
     let ret = arm(addr, RETURN, count);
     check(addr, 2);

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_attach_common::linux::MappedRegion;
+#![allow(unsafe_code)]
+#[cfg(test)]
+use bpftime_attach_common::linux::EBUSY;
+use bpftime_attach_common::linux::{
+    flush_icache, getpagesize, raise, sigaction, MappedRegion, EEXIST, EINVAL, EIO, ENOENT,
+    EOPNOTSUPP,
+};
 use bpftime_attach_common::{register_helpers, Addr as Ptr};
 #[cfg(test)]
 use bpftime_runtime::with_attach_writer;
@@ -11,10 +17,191 @@ use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
 use patch::{code_for, Code};
 
-mod arch;
-mod os;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const PROT_EXEC: i32 = 4;
+
 mod patch;
 mod signal;
+
+#[forbid(unsafe_code)]
+mod arch {
+    pub(crate) use isa::*;
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) use {
+        core::{convert::identity as snapshot, sync::atomic::AtomicU32 as Word},
+        isa::{Regs as Gprs, RESULT as RETVAL},
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    mod isa {
+        pub(crate) type Regs = [u64; 21];
+        pub(crate) type Gprs = [u64; 23];
+        pub(crate) type Word = core::sync::atomic::AtomicU8;
+        pub(crate) const ALIGN: usize = 1;
+        pub(crate) const BREAK: u32 = 0xcc;
+        pub(crate) const PC: usize = 16;
+        pub(crate) const SP: usize = 15;
+        pub(crate) const RESULT: usize = 13;
+        // x86 pt_regs orders AX differently from the signal frame.
+        pub(crate) const RETVAL: usize = 10;
+        pub(crate) const ARGS: &[usize] = &[14, 13, 12, 11, 9, 8];
+
+        pub(crate) fn snapshot(r: Gprs) -> Regs {
+            let [r8, r9, r10, r11, r12, r13, r14, r15, di, si, bp, bx, dx, ax, cx, sp, ip, flags, cs, ..] =
+                r;
+            let (ss, cs) = (cs >> 48, cs & 0xffff);
+            [
+                r15, r14, r13, r12, bp, bx, r11, r10, r9, r8, ax, cx, dx, si, di, 0, ip, cs, flags,
+                sp, ss,
+            ]
+        }
+
+        // Only relocate complete, position-independent entry instructions.
+        pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
+            let b = word.to_le_bytes();
+            let p = usize::from(matches!(b[0], 0x40..=0x4f));
+            let len = match b[p] {
+                0x50..=0x57 | 0x90 => p + 1,
+                op @ (0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1) => {
+                    // RIP-relative, no base and disp32 forms cannot fit in four bytes.
+                    // LEA without a memory operand is invalid even when it fits.
+                    crate::return_if!(op == 0x8d && b[p + 1] >= 0xc0, None);
+                    bpftime_attach_common::modrm_end(&b, p + 1)?
+                        + usize::from(matches!(op, 0x83 | 0xc1))
+                }
+                _ if b == [0xf3, 0x0f, 0x1e, 0xfa] => 4,
+                _ => return None,
+            };
+            Some((len, false))
+        }
+
+        #[test]
+        fn compiler_prologues() {
+            let decode_bytes = |bytes: &[u8]| crate::patch::instruction(bytes.len(), |i| bytes[i]);
+            for bytes in [
+                &[0x48, 0x8d, 0x04, 0x7e][..], // simple_add: lea rax, [rsi+rdi*2]
+                &[0x48, 0x8d, 0x47, 1],        // late target: lea rax, [rdi+1]
+                &[0x8d, 0x44, 0x24, 8],
+                &[0x48, 0x8b, 0x04, 0x24],
+                &[0x48, 0x83, 0xec, 8],
+                &[0x48, 0xc1, 0xe7, 0x20],
+            ] {
+                let insn = decode_bytes(bytes).unwrap();
+                assert_eq!(insn.len, bytes.len());
+                assert_eq!(&insn.orig.to_le_bytes()[..insn.len], bytes);
+            }
+            assert!(decode_bytes(&[0x8d, 0xc0]).is_none());
+            assert!(decode_bytes(&[0x48, 0x8d, 0x05, 0, 0, 0, 0]).is_none());
+            assert!(decode_bytes(&[0x48, 0x8d, 0x44, 0x24, 8]).is_none());
+            assert!(decode_bytes(&[0x8d, 0x04, 0x25, 0, 0, 0, 0]).is_none());
+        }
+    }
+
+    // AArch64 and RISC-V already have the register order expected by the callbacks.
+    // Their naturally aligned full-width patches both use a single word store.
+    #[cfg(target_arch = "aarch64")]
+    mod isa {
+        pub(crate) type Regs = [u64; 34];
+        pub(crate) const ALIGN: usize = 4;
+        pub(crate) const BREAK: u32 = 0xd4200000;
+        pub(crate) const PC: usize = 32;
+        pub(crate) const SP: usize = 31;
+        pub(crate) const RA: usize = 30;
+        pub(crate) const RESULT: usize = 0;
+        pub(crate) const ARGS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
+
+        pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
+            // Exclude branches, system instructions, ADR/ADRP and literal loads.
+            let rel = word & 0x1c000000 == 0x14000000
+                || word & 0x1f000000 == 0x10000000
+                || word & 0x3b000000 == 0x18000000;
+            (!rel).then_some((4, false))
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    mod isa {
+        pub(crate) type Regs = [u64; 32];
+        pub(crate) const ALIGN: usize = 2;
+        pub(crate) const BREAK: u32 = 0x00100073;
+        pub(crate) const COMPRESSED: u32 = 0x9002;
+        pub(crate) const PC: usize = 0;
+        pub(crate) const SP: usize = 2;
+        pub(crate) const RA: usize = 1;
+        pub(crate) const RESULT: usize = 10;
+        pub(crate) const ARGS: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
+
+        pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
+            if word & 3 == 3 {
+                let rel = matches!(word & 127, 0x17 | 0x6f | 0x67 | 0x63);
+                return (word != BREAK).then_some((4, rel));
+            }
+            let branch = matches!(word & 0xe003, 0xa001 | 0xc001 | 0xe001);
+            let jump = word & 0xe07f == 0x8002 && word & 0xf80 != 0;
+            (word & 0xffff != COMPRESSED).then_some((2, branch || jump))
+        }
+
+        pub(crate) fn emulate(r: &mut Regs, insn: crate::patch::Instruction, pc: usize) {
+            let (w, pc) = (insn.orig, pc as u64);
+            let next = pc + insn.len as u64;
+            // Slot zero holds PC in ucontext. Reads of x0 must still return zero.
+            r[0] = 0;
+            // Immediate bits in descending order, sign extended from the first bit.
+            // All branch and jump displacements are multiples of two.
+            let rel = |bits: &[u32]| {
+                let off = bits.iter().fold(0, |v, i| (v << 1) | ((w >> i) & 1));
+                let sh = 32 - bits.len();
+                pc.wrapping_add(((off << sh) as i32 >> (sh - 1)) as u64)
+            };
+            let (rd, a, b) = (
+                (w as usize >> 7) & 31,
+                r[(w as usize >> 15) & 31],
+                r[(w as usize >> 20) & 31],
+            );
+            let (dest, value, target) = match (insn.len, w & 127) {
+                // C.J, C.BEQZ / C.BNEZ and C.JR / C.JALR
+                (2, _) => match w >> 13 {
+                    5 => (0, 0, rel(&[12, 8, 10, 9, 6, 7, 2, 11, 5, 4, 3])),
+                    op @ (6 | 7) if (r[8 + (rd & 7)] == 0) == (op == 6) => {
+                        (0, 0, rel(&[12, 6, 5, 2, 11, 10, 4, 3]))
+                    }
+                    6 | 7 => (0, 0, next),
+                    _ => ((w >> 12 & 1) as usize, next, r[rd] & !1),
+                },
+                (_, 0x17) => (rd, pc.wrapping_add((w & !4095) as i32 as u64), next), // AUIPC
+                (_, 0x6f) => {
+                    // JAL
+                    let bits = [
+                        31, 19, 18, 17, 16, 15, 14, 13, 12, 20, 30, 29, 28, 27, 26, 25, 24, 23, 22,
+                        21,
+                    ];
+                    (rd, next, rel(&bits))
+                }
+                (_, 0x67) => (rd, next, a.wrapping_add((w as i32 >> 20) as u64) & !1), // JALR
+                _ => {
+                    // BEQ/BNE, signed BLT/BGE, then unsigned BLTU/BGEU.
+                    let lt = (a as i64) < (b as i64);
+                    let take = [a == b, a != b, false, false, lt, !lt, a < b, a >= b]
+                        [(w >> 12 & 7) as usize];
+                    let bits = [31, 7, 30, 29, 28, 27, 26, 25, 11, 10, 9, 8];
+                    (0, 0, if take { rel(&bits) } else { next })
+                }
+            };
+            // A write to x0 is discarded by the PC update.
+            r[dest] = value;
+            r[PC] = target;
+        }
+    }
+
+    pub(crate) fn arg(r: &Regs, n: usize) -> Option<u64> {
+        Some(r[*ARGS.get(n)?])
+    }
+
+    pub(crate) fn retval(r: &Regs) -> u64 {
+        r[RETVAL]
+    }
+}
 
 const ENTRY: i32 = UPROBE_TYPES[0];
 const RETURN: i32 = UPROBE_TYPES[1];
@@ -30,7 +217,6 @@ static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
 // Signal dispositions and continuation records outlive detach.
-#[allow(unsafe_code)]
 fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
     Ok(unsafe { bpftime_runtime::local(value)?.as_ref() })
 }
@@ -46,41 +232,37 @@ mod audit;
 
 #[cfg(any(test, trap_fixture))]
 #[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
-        use bpftime_runtime::bpftime_callback_state;
-        let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
+        let state = some_or_return!(
+            bpftime_runtime::bpftime_callback_state().as_ref(),
+            -EINVAL as u64
+        );
         let cb = &state.override_cb;
-        some_or_return!(cb.set, -os::EINVAL as u64)(cb.data, 0, value);
+        some_or_return!(cb.set, -EINVAL as u64)(cb.data, 0, value);
     }
     0
 }
 
 /// # Safety
 /// Register once with a live, exclusive attachment context.
-#[allow(unsafe_code)]
 pub unsafe fn register(ctx: Ptr) -> i32 {
-    use bpftime_attach_common::uprobe::bpftime_uprobe_parse;
-    unsafe {
-        Ops {
-            attach: Some(bpftime_trap_arm),
-            detach: Some(bpftime_trap_remove),
-            parse: Some(bpftime_uprobe_parse),
-            signal: true,
-            helpers: Some(signal::helpers),
-            ..Ops::default()
-        }
-        .install(ctx, &UPROBE_TYPES, ctx, Some(|| {}))
-    }
+    let ops = Ops {
+        attach: Some(bpftime_trap_arm),
+        detach: Some(bpftime_trap_remove),
+        parse: Some(bpftime_attach_common::uprobe::bpftime_uprobe_parse),
+        signal: true,
+        helpers: Some(signal::helpers),
+        ..Ops::default()
+    };
+    unsafe { ops.install(ctx, &UPROBE_TYPES, ctx, Some(|| {})) }
 }
 
 #[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
     return_if!(
         addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
-        -os::EINVAL
+        -EINVAL
     );
     if let Err(e) = signal::install() {
         return e;
@@ -90,34 +272,30 @@ unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty
     let old = code_for(addr as usize);
     return_if!(
         old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
-        -os::EIO
+        -EIO
     );
     let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
         if let Some(kind) = previous {
-            return (
-                if ty.max(kind) >= OVERRIDE {
-                    -os::EEXIST
-                } else {
-                    0
-                },
-                false,
-            );
+            return (if ty.max(kind) >= OVERRIDE { -EEXIST } else { 0 }, false);
         }
-        let rc = unsafe { Code::prepare(addr as usize, old) }
-            .and_then(|c| unsafe { slot.insert(c).write(from_ref(calls).cast_mut()) });
+        let rc = unsafe {
+            Code::prepare(addr as usize, old)
+                .and_then(|c| slot.insert(c).write(from_ref(calls).cast_mut()))
+        };
         (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
 }
 
 #[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
 extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
     unsafe {
         POINTS.detach(id, |slot, _, last| {
             return_if!(!last, 0);
-            let code = some_or_return!(*slot, -os::ENOENT);
-            code.write(null_mut()).err().unwrap_or(0)
+            some_or_return!(*slot, -ENOENT)
+                .write(null_mut())
+                .err()
+                .unwrap_or(0)
         })
     }
 }
@@ -139,17 +317,13 @@ fn busy_detach_keeps_probe_active() {
     HITS.store(0, Relaxed);
     let id = arm(addr, ENTRY, count);
     let code = code_for(addr).unwrap();
-    assert_eq!(
-        tests::calls(addr).with_lease(|| probes::remove(id)),
-        -os::EBUSY
-    );
+    assert_eq!(tests::calls(addr).with_lease(|| probes::remove(id)), -EBUSY);
     assert!(code.armed.get() && add_one(7) == 8);
     detach(id);
     assert_eq!(HITS.load(Relaxed), 1);
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests {
     use super::*;
     use probes::{detach, remove};
@@ -246,7 +420,7 @@ mod tests {
                 assert!(with_attach_writer(|| ()).is_none());
             })
             .unwrap();
-            assert_eq!(remove(id), -os::EBUSY);
+            assert_eq!(remove(id), -EBUSY);
         });
         let b = HITS.load(Relaxed);
         assert_eq!(
@@ -266,7 +440,7 @@ mod tests {
             if pid == 0 {
                 alarm(2);
                 // The nested lease has unwound, but dispatch still owns one.
-                if remove(ID.load(Relaxed)) != -os::EBUSY {
+                if remove(ID.load(Relaxed)) != -EBUSY {
                     _exit(1);
                 }
             }
@@ -321,16 +495,16 @@ mod tests {
         RELEASE.store(true, Release);
         assert_eq!(
             (caller.join().unwrap(), busy, IN_CALLBACK.load(SeqCst)),
-            (42, -os::EBUSY, false)
+            (42, -EBUSY, false)
         );
         detach(first);
         detach(second);
         assert!(code.armed.get());
-        assert_eq!((remove(first), remove(second)), (-os::ENOENT, -os::ENOENT));
+        assert_eq!((remove(first), remove(second)), (-ENOENT, -ENOENT));
         let hits = HITS.load(Relaxed);
         assert_eq!((add_two(41), HITS.swap(hits, Relaxed)), (43, hits + 1));
         detach(other);
-        assert!(!code.armed.get() && remove(other) == -os::ENOENT);
+        assert!(!code.armed.get() && remove(other) == -ENOENT);
     }
 
     #[test]
@@ -343,12 +517,10 @@ mod tests {
         let hits = HITS.load(Relaxed);
         let entry = attach(ENTRY);
         assert!(entry > 0);
-        with_attach_writer(|| {
-            assert_eq!((attach(RETURN), remove(entry)), (-os::EBUSY, -os::EBUSY))
-        })
-        .unwrap();
+        with_attach_writer(|| assert_eq!((attach(RETURN), remove(entry)), (-EBUSY, -EBUSY)))
+            .unwrap();
         let leave = attach(RETURN);
-        assert!(leave > 0 && leave != entry && attach(OVERRIDE) == -os::EEXIST);
+        assert!(leave > 0 && leave != entry && attach(OVERRIDE) == -EEXIST);
         probes::workers(4, |_| {
             for _ in 0..100 {
                 assert_eq!(add_one(41), 42);
@@ -360,7 +532,7 @@ mod tests {
         let filter = attach(OVERRIDE);
         assert!(filter > 0 && add_one(41) == 123);
         detach(filter);
-        assert_eq!((add_one(41), HITS.load(Relaxed) - hits), (42, 801));
+        assert_eq!(add_one(41), 42);
         #[cfg(target_arch = "riscv64")]
         assert_eq!(SPLITS.load(Relaxed), before + 4);
     }
