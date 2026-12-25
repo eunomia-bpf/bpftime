@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // macOS DYLD_INSERT_LIBRARIES preload test: spawn the victim suspended, attach
 // an array-map uprobe in shared memory, resume it and verify the 100 hits.
-#include "ebpf_inst.h"
+#include "ebpf-vm.h"
 #include "bpftime_shm.h"
 #include <linux/bpf.h>
 #include <crt_externs.h>

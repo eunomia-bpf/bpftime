@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "bpftime_shm.h"
 #include <bpftime_attach_ops.h>
-#include <ebpf_inst.h>
+#include <ebpf-vm.h>
 #include <linux/bpf.h>
-#include <simple_attach.h>
 #include <cstdlib>
 #include <charconv>
 #include <cerrno>

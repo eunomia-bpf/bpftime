@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <errno.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -82,6 +83,53 @@ int bpftime_attach_ctx_detach_all(bpftime_attach_ctx *ctx)
 	BPFTIME_ATTACH_NOEXCEPT;
 int bpftime_attach_ctx_destroy_all(bpftime_attach_ctx *ctx)
 	BPFTIME_ATTACH_NOEXCEPT;
+
+// One cooperative link. The caller supplies storage through context destruction
+// and serializes triggers with attach and detach. Event data belongs to the context.
+struct bpftime_simple {
+	int type;
+	int id;
+	bpftime_attach_run_fn run;
+	void *ctx;
+	const void *argument;
+};
+
+static inline bool bpftime_simple_attached(int id)
+{
+	return id != -1;
+}
+
+static inline int bpftime_simple_attach(void *self, bpftime_attach_run_fn run,
+					void *ctx, const void *data, int type)
+{
+	struct bpftime_simple *s = (struct bpftime_simple *)self;
+	if (s->id != -1 || type != s->type)
+		return -1;
+	if (!run || !data)
+		return -EINVAL;
+	s->run = run;
+	s->ctx = ctx;
+	s->argument = data;
+	return s->id = 1;
+}
+
+static inline int bpftime_simple_remove(void *self, int id)
+{
+	struct bpftime_simple *s = (struct bpftime_simple *)self;
+	if (id == -1 || s->id != id)
+		return -1;
+	s->id = -1;
+	s->run = NULL;
+	s->ctx = NULL;
+	s->argument = NULL;
+	return 0;
+}
+
+static inline void bpftime_simple_destroy(void *self)
+{
+	struct bpftime_simple *s = (struct bpftime_simple *)self;
+	bpftime_simple_remove(s, s->id);
+}
 
 #ifdef __cplusplus
 }

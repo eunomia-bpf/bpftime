@@ -32,7 +32,7 @@ test: test.c
 embed: uprobe test
 	mkdir -p $(OUT)
 	+cargo build --release --locked --offline --target-dir $(TARGET) -p bpftime_vm --features std
-	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -I../vm/vm-core/include -I../vm/compat/include test_embed.c $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -I../vm/vm-core/include test_embed.c $(LDFLAGS) \
 		$(TARGET)/release/libbpftime_vm.a $(LDLIBS) \
 		-o $(OUT)/simple-benchmark-with-embed-ebpf-calling
 

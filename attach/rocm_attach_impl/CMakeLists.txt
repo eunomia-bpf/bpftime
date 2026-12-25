@@ -106,7 +106,7 @@ target_compile_definitions(bpftime_rocm_attach_impl PRIVATE
     BPFTIME_ROCM_HELPER_ARCH="${BPFTIME_LUTHIER_ARCH}")
 
 target_include_directories(bpftime_rocm_attach_impl
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${repo}/vm/compat/include"
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${repo}/vm/vm-core/include"
     PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${repo}/runtime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/luthier/include" "${BPFTIME_LUTHIER_BUILD_DIR}/include")
 target_include_directories(bpftime_rocm_attach_impl SYSTEM PRIVATE

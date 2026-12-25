@@ -11,17 +11,37 @@ any example fails.
 Environment: PRIVILEGED ("true" in the privileged configuration); the
 prebuilt runtime is in ~/.bpftime and BPFTIME_VM_NAME is already set.
 """
+
+import asyncio
+import contextlib
 import glob
 import http.server
 import os
+import pty
+import signal
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import typing
 
-# The examples and expected output of the former matrix (which listed
+SERVER_TIMEOUT = 30
+AGENT_TIMEOUT = 30
+EXAMPLE_TIMEOUT = 600
+SERVER_START_SIGNAL = "bpftime-syscall-server started"
+# How long to wait for a child that printed the expected output to exit on its
+# own before deciding it is the usual long-lived victim.
+EXIT_GRACE = 5
+CLEANUP_TIMEOUT = 10
+# The bashreadline example probes readline() in an interactive bash, which
+# only calls readline() when its stdin is a terminal: the test runs the
+# victim on a pseudo-terminal and types this line into it.
+READLINE_INPUT = b": bpftime-readline-test\n"
+READLINE_RETYPE = 3
+
+# The 20 entries carried over out of the former matrix (which listed
 # opensnoop twice under two names; it runs once here). Examples that
 # trace syscalls, and the tail-call and malloc examples, need the privileged
 # container (tracefs, BPF), as before.
@@ -92,6 +112,133 @@ def local_https_server():
     return server, tmp
 
 
+async def _pump(stream, stop, title, callbacks=(), errors=None):
+    stop_task = asyncio.create_task(stop.wait())
+    try:
+        while not stop.is_set() and not stream.at_eof():
+            read_task = asyncio.create_task(stream.readline())
+            done, pending = await asyncio.wait((stop_task, read_task), return_when=asyncio.FIRST_COMPLETED)
+            if read_task not in done:
+                read_task.cancel()
+                break
+            line = read_task.result().decode(errors="replace")
+            print(f"{title}:", line, end="")
+            for evt, sig in callbacks:
+                if sig in line:
+                    evt.set()
+                    print("Callback triggered")
+            if errors is not None and "[error]" in line:
+                errors.append(f"{title}: printed an error line: {line.strip()}")
+    finally:
+        stop_task.cancel()
+
+
+async def _wait_exit(proc, grace):
+    if proc is None:
+        return None
+    try:
+        return await asyncio.wait_for(proc.wait(), grace)
+    except asyncio.TimeoutError:
+        return None
+
+
+async def _terminate(proc, name):
+    if proc is None or proc.returncode is not None:
+        return
+    for sig, msg in ((signal.SIGINT, "did not exit after SIGINT; sending SIGKILL"),
+                     (signal.SIGKILL, "still did not exit after SIGKILL")):
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), CLEANUP_TIMEOUT)
+            return
+        except asyncio.TimeoutError:
+            print(f"{name}: {msg}")
+
+
+async def _run_example(executable, victim, expected, cli, syscall_trace, cwd, env, server_only=False) -> bool:
+    server = agent = server_out = agent_out = tty_master = None
+    early_errors: typing.List[str] = []
+    should_exit = asyncio.Event()
+    failed = None
+    bashreadline = "readline" in executable
+    spawn_env = dict(env, SPDLOG_LEVEL="debug")
+
+    async def body():
+        nonlocal server, agent, server_out, agent_out, tty_master
+        server = await asyncio.create_subprocess_exec(
+            *f"{cli} load {executable}".split(),
+            cwd=cwd, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        started, matched = asyncio.Event(), asyncio.Event()
+        server_out = asyncio.create_task(
+            _pump(server.stdout, should_exit, "SERVER", ((started, SERVER_START_SIGNAL), (matched, expected))))
+        await asyncio.wait_for(started.wait(), SERVER_TIMEOUT)
+        await asyncio.sleep(10)
+        print("Server started!")
+
+        agent_stdin = None
+        if bashreadline:
+            tty_master, agent_stdin = pty.openpty()
+        agent_cmd = f"{cli} start " + (f"-s {victim}" if syscall_trace else victim)
+        try:
+            agent = await asyncio.create_subprocess_exec(
+                *agent_cmd.split(), cwd=cwd, stdin=agent_stdin, env=spawn_env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        finally:
+            if agent_stdin is not None:
+                os.close(agent_stdin)
+        # bash echoes the typed line on its own output, so for bashreadline
+        # (and --server-only callers) only the probe's report on the server side counts.
+        agent_out = asyncio.create_task(
+            _pump(agent.stdout, should_exit, "AGENT",
+                  () if (bashreadline or server_only) else ((matched, expected),), early_errors))
+        if bashreadline:
+            async def type_lines():
+                while not matched.is_set():
+                    os.write(tty_master, READLINE_INPUT)
+                    await asyncio.sleep(READLINE_RETYPE)
+            await asyncio.wait_for(type_lines(), AGENT_TIMEOUT)
+        else:
+            await asyncio.wait_for(matched.wait(), AGENT_TIMEOUT)
+
+    try:
+        await asyncio.wait_for(body(), EXAMPLE_TIMEOUT)
+    except Exception as ex:
+        failed = repr(ex)
+    finally:
+        should_exit.set()
+        if tty_master is not None:
+            # Hanging up the terminal ends the interactive bash, which ignores SIGINT.
+            os.close(tty_master)
+        try:
+            tasks = [t for t in (server_out, agent_out) if t is not None]
+            for task, outcome in zip(tasks, await asyncio.gather(*tasks, return_exceptions=True)):
+                if isinstance(outcome, BaseException) and failed is None:
+                    failed = f"{task.get_name()}: {outcome!r}"
+            if early_errors and failed is None:
+                failed = early_errors[0]
+            # Wait a bounded moment so a child dying right after printing the expected
+            # output (see #342) has its returncode populated before we reap it.
+            procs = (("SERVER", server), ("AGENT", agent))
+            for (name, _), code in zip(procs, await asyncio.gather(*(_wait_exit(p, EXIT_GRACE) for _, p in procs))):
+                if code not in (None, 0):
+                    if failed is None:
+                        failed = f"{name} exited with {code} before the expected output"
+                    print(f"{name}: exited with {code}")
+            await _terminate(agent, "AGENT")
+            await _terminate(server, "SERVER")
+        except Exception as ex:
+            if failed is None:
+                failed = repr(ex)
+    if failed is not None:
+        print(f"FAILED: {failed}")
+        return False
+    print("Test successfully")
+    return True
+
+
 def main() -> int:
     root = os.getcwd()
     privileged = os.environ.get("PRIVILEGED") == "true"
@@ -103,9 +250,7 @@ def main() -> int:
 
     built, results = set(), []
     for ex in EXAMPLES:
-        if ex.get("privileged") and not privileged:
-            continue
-        if ex["syscall_trace"] and not privileged:
+        if (ex.get("privileged") or ex["syscall_trace"]) and not privileged:
             continue
         name, path = ex["name"], ex["path"]
         print(f"::group::{name}", flush=True)
@@ -120,30 +265,20 @@ def main() -> int:
             # may race on the same segment, so a file that is already gone
             # is not a failure.
             for leftover in glob.glob("/dev/shm/bpftime*"):
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(leftover)
-                except OSError:
-                    pass
             tls_server = tls_tmp = None
+            victim = ex["victim"]
             if name == "sslsniff":
                 tls_server, tls_tmp = local_https_server()
-                ex["victim"] = (
+                victim = (
                     "/bin/wget --no-proxy --no-check-certificate -q -O /dev/null "
                     f"https://127.0.0.1:{tls_server.server_port}/")
-            cmd = [
-                "timeout", "-k", "30s", "10m", "python3",
-                os.path.join(root, ".github/script/run_example.py"),
-            ]
-            if ex.get("server_only"):
-                cmd.append("--server-only")
-            cmd += [
-                ex["executable"], ex["victim"], ex["expected"], cli,
-                "1" if ex["syscall_trace"] else "0",
-            ]
             try:
-                ok = subprocess.run(
-                    cmd, cwd=os.path.join(root, "example", path),
-                    env={**env, **ex.get("env", {})}).returncode == 0
+                ok = asyncio.run(_run_example(
+                    ex["executable"], victim, ex["expected"], cli, ex["syscall_trace"],
+                    os.path.join(root, "example", path), {**env, **ex.get("env", {})},
+                    server_only=ex.get("server_only", False)))
             finally:
                 if tls_server is not None:
                     tls_server.shutdown()
@@ -158,8 +293,7 @@ def main() -> int:
     failed = [name for name, ok, _ in results if not ok]
     lines = ["| Example | Result | Seconds |", "| --- | --- | --- |"]
     lines += [f"| {n} | {'pass' if ok else 'FAIL'} | {s:.0f} |" for n, ok, s in results]
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as f:
             f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
