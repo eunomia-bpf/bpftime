@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![cfg_attr(not(feature = "cuda"), forbid(unsafe_code))]
+#![cfg_attr(feature = "cuda", allow(unsafe_code))]
 
 fn main() {
     let mut args = std::env::args_os();
