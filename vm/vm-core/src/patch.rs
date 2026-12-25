@@ -92,13 +92,7 @@ impl Helpers {
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
-        let Lddw {
-            fd,
-            idx,
-            val: map_val,
-            var,
-            code: code_addr,
-        } = self.lddw;
+        let lddw = &self.lddw;
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
             let (src, id, invalid) = (insn.src(), insn.imm as u32, |msg| Invalid(pc, msg));
@@ -108,17 +102,17 @@ impl Helpers {
                 (0x85, 0) => insn.imm = self.slot(id).ok_or(MissingHelper(pc, id))? as i32 + 1,
                 (0x18, _) => {
                     let (_, hi) = words.next().ok_or(invalid("truncated lddw"))?;
-                    let map = if src <= 2 { fd } else { idx };
+                    let map = if src <= 2 { lddw.fd } else { lddw.idx };
                     let (resolve, msg) = match src {
                         0 => continue, // Both immediate halves are already in place.
                         1 | 2 | 5 | 6 => (map, "missing lddw map resolver"),
-                        3 => (var, "missing lddw var_addr"),
-                        4 => (code_addr, "missing lddw code_addr"),
+                        3 => (lddw.var, "missing lddw var_addr"),
+                        4 => (lddw.code, "missing lddw code_addr"),
                         _ => return Err(invalid("unsupported lddw src_reg")),
                     };
                     let mut value = resolve.ok_or(invalid(msg))?(id);
                     if matches!(src, 2 | 6) {
-                        let val = map_val.ok_or(invalid("missing lddw map_val"))?;
+                        let val = lddw.val.ok_or(invalid("missing lddw map_val"))?;
                         value = val(value).wrapping_add_signed(hi.imm as i64);
                     }
                     insn.regs &= !(15 << SRC_SHIFT);

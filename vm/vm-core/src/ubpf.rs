@@ -95,37 +95,36 @@ fn fail(out: ErrorOut, reason: Result<&str, PatchError>, rc: i32) -> i32 {
     rc
 }
 
-fn load_checked<'a>(
-    vm: Option<&mut Vm>,
-    code_null: bool,
-    len: u32,
-    err: ErrorOut,
-    code: impl FnOnce(usize) -> &'a [[u8; 8]],
-) -> i32 {
-    let msg = match (vm, code_null, len as usize) {
-        (None, _, _) => "VM instance is null",
-        (_, true, _) => "Null bytecode",
-        (_, _, 0) => return fail(err, Ok("Empty program"), -22),
-        (_, _, count) if !count.is_multiple_of(8) => "Length of code must be a multiple of 8",
-        (_, _, count) if count / 8 > MAX_INSNS => "Too many instructions (max 65535)",
-        (Some(vm), _, count) => return vm.load(code(count / 8), err),
-    };
-    fail(err, Ok(msg), -1)
+fn load_error(no_code: bool, len: usize) -> Option<(&'static str, i32)> {
+    Some(match (no_code, len) {
+        (true, _) => ("Null bytecode", -1),
+        (_, 0) => ("Empty program", -22),
+        (_, n) if !n.is_multiple_of(8) => ("Length of code must be a multiple of 8", -1),
+        (_, n) if n / 8 > MAX_INSNS => ("Too many instructions (max 65535)", -1),
+        _ => return None,
+    })
 }
 
 /// # Safety: If non-null, `vm` is exclusively owned and `code` is readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, err: ErrorOut) -> i32 {
-    let slice = |count| unsafe { insns(code.cast(), count) };
-    load_checked(unsafe { vm.as_mut() }, code.is_null(), len, err, slice)
+    let Some(vm) = (unsafe { vm.as_mut() }) else {
+        return fail(err, Ok("VM instance is null"), -1);
+    };
+    if let Some((msg, rc)) = load_error(code.is_null(), len as usize) {
+        return fail(err, Ok(msg), rc);
+    }
+    vm.load(unsafe { insns(code.cast(), len as usize / 8) }, err)
 }
 
 /// # Safety: If non-null, `vm` must be valid, `out` writable, and `mem` valid for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
     let (vm, out) = some_or_return!(unsafe { vm.as_ref() }.zip(NonNull::new(out)), -1);
-    let aot = |entry: aot::Entry| unsafe { out.write(entry(mem, len)) };
-    vm.dispatch(aot, |raw| unsafe { ubpf_exec(raw, mem, len, out) })
+    match vm.image {
+        Some((_, entry)) => (unsafe { out.write(entry(mem, len)) }, 0).1,
+        None => unsafe { ubpf_exec(vm.raw, mem, len, out) },
+    }
 }
 
 #[no_mangle]
@@ -133,27 +132,15 @@ pub extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) ->
     vm.is_some_and(|v| unsafe { ubpf_toggle_bounds_check(v.raw, enable) })
 }
 
-fn add(vm: &mut Vm, id: u32, tail: bool, ptr: usize, reg: impl FnOnce(Backend, u32) -> i32) -> i32 {
-    let (slot, target) = some_or_return!(vm.helpers.register(id), -1);
-    let rc = reg(vm.raw, slot);
-    return_if!(rc != 0, rc);
-    *target = ptr;
-    return_if!(!tail, 0);
-    unsafe { ubpf_set_unwind_function_index(vm.raw, slot) }
-}
-
 impl Vm {
-    fn dispatch(&self, aot: impl FnOnce(aot::Entry), interp: impl FnOnce(Backend) -> i32) -> i32 {
-        match &self.image {
-            Some((_, entry)) => (aot(*entry), 0).1,
-            None => interp(self.raw),
-        }
-    }
-
     /// # Safety: `func` must follow the eBPF helper ABI and remain valid until VM destruction.
     pub unsafe fn register(&mut self, id: u32, name: &CStr, func: Ptr) -> i32 {
-        let reg = |raw, slot| unsafe { ubpf_register(raw, slot, name.as_ptr(), func) };
-        add(self, id, name == c"bpf_tail_call", func as usize, reg)
+        let (slot, target) = some_or_return!(self.helpers.register(id), -1);
+        let rc = unsafe { ubpf_register(self.raw, slot, name.as_ptr(), func) };
+        return_if!(rc != 0, rc);
+        *target = func as usize;
+        return_if!(name != c"bpf_tail_call", 0);
+        unsafe { ubpf_set_unwind_function_index(self.raw, slot) }
     }
 
     pub fn unload(&mut self) {
@@ -175,9 +162,10 @@ impl Vm {
         };
         let words = some_or_return!(buf.get_mut(..code.len()), -22);
         // The caller's bytecode need not be aligned for Insn; decode each 8-byte word safely.
-        for (dst, &raw) in words.iter_mut().zip(code) {
-            *dst = Insn::from_bytes(raw);
-        }
+        words
+            .iter_mut()
+            .zip(code)
+            .for_each(|(dst, &raw)| *dst = Insn::from_bytes(raw));
         if let Err(reason) = self.helpers.patch(words) {
             return fail(error, Err(reason), -22);
         }
