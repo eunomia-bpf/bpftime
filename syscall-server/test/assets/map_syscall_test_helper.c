@@ -8,13 +8,10 @@
  * BPF_MAP_LOOKUP_AND_DELETE_ELEM from a real caller. Check errno before any logging.
  */
 #define _GNU_SOURCE
-#include <fcntl.h>
 #include "map_test.h"
 #include <pthread.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
-#include <stdio.h>
 
 #define CHECK(expr) REQUIRE(expr, 1, \
 	fprintf(stderr, "%s:%d: %s (errno %d)\n", __func__, __LINE__, #expr, errno))
@@ -58,8 +55,7 @@ static int check_gpu_maps(void)
 	CHECK(bpftime_syscall_server__poll_gpu_ringbuf_map(fd, &seen, count_record) == 0);
 	CHECK(seen == 0);
 	CHECK(close(fd) == 0);
-	CHECK(bpftime_syscall_server__poll_gpu_ringbuf_map(fd, &seen, count_record) == -1);
-	CHECK(errno == EBADF);
+	CHECK_ERRNO(bpftime_syscall_server__poll_gpu_ringbuf_map(fd, &seen, count_record), EBADF);
 	return 0;
 }
 
@@ -378,12 +374,11 @@ static int check_array_mmap(void)
 		int fd = map_create(types[i], 4, 4, 1, 0);
 		REQUIRE(fd >= 0, 2);
 		void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (types[i] == BPF_MAP_TYPE_ARRAY) {
+		if (types[i] == BPF_MAP_TYPE_ARRAY)
 			REQUIRE(p != MAP_FAILED && !munmap(p, 4096), 3);
-		} else {
+		else
 			REQUIRE(p == MAP_FAILED && errno == EACCES, 4,
 				printf("unexpected_type=%d\n", types[i]));
-		}
 		close(fd);
 	}
 	return 0;
