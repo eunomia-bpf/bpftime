@@ -49,30 +49,34 @@ record! { PerfData {
 /// Keep the event and its shared segment live through the returned mapping.
 #[allow(unsafe_code)]
 pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i64> {
-    let p = unsafe { event.as_ref() }.ok_or(-EINVAL)?;
-    let page = p.pagesize;
-    return_if!(page < 1056, Err(-EINVAL));
-    let m = &p.mapping;
-    if m.len.load(Acquire) == 0 {
-        let _guard = p.write_lock.acquire().map_err(|_| -EBUSY)?;
-        if m.len.load(Acquire) == 0 {
-            let capacity = bytes.saturating_sub(page);
-            return_if!(bytes > isize::MAX as usize, Err(-EINVAL));
-            return_if!(!capacity.is_power_of_two(), Err(-EINVAL));
-            let h = mapped().ok_or(-ENOMEM)?;
-            let off = h.allocate(bytes, page).ok_or(-ENOMEM)?;
-            // Publish the relative offset only after both metadata words are initialized.
-            for (i, v) in [(1040, page), (1048, capacity)] {
-                h.word(off + i).ok_or(-EINVAL)?.store(v as u64, Relaxed);
-            }
-            m.offset.store(off, Relaxed);
-            m.len.store(bytes, Release);
-        }
-    }
-    let (b, len) = p.buffer().ok_or(-EINVAL)?;
-    (bytes <= len).then_some(b).ok_or(-EINVAL)
+    unsafe { event.as_ref() }
+        .ok_or(-EINVAL)?
+        .ensure_mapping(bytes)
 }
 impl PerfData {
+    fn ensure_mapping(&self, bytes: usize) -> Result<Data, i64> {
+        let page = self.pagesize;
+        let m = &self.mapping;
+        return_if!(page < 1056, Err(-EINVAL));
+        if m.len.load(Acquire) == 0 {
+            let _guard = self.write_lock.acquire().map_err(|_| -EBUSY)?;
+            if m.len.load(Acquire) == 0 {
+                let cap = bytes.saturating_sub(page);
+                return_if!(bytes > isize::MAX as usize, Err(-EINVAL));
+                return_if!(!cap.is_power_of_two(), Err(-EINVAL));
+                let h = mapped().ok_or(-ENOMEM)?;
+                let off = h.allocate(bytes, page).ok_or(-ENOMEM)?;
+                // Publish the relative offset only after both metadata words are initialized.
+                for (i, v) in [(1040, page), (1048, cap)] {
+                    h.word(off + i).ok_or(-EINVAL)?.store(v as u64, Relaxed);
+                }
+                m.offset.store(off, Relaxed);
+                m.len.store(bytes, Release);
+            }
+        }
+        let (b, len) = self.buffer().ok_or(-EINVAL)?;
+        (bytes <= len).then_some(b).ok_or(-EINVAL)
+    }
     // The nonzero length release-publishes the mapping and both metadata words.
     pub(crate) fn buffer(&self) -> Option<(Data, usize)> {
         let len = self.mapping.len.load(Acquire);
@@ -105,19 +109,18 @@ pub(crate) struct PerfRing<'a> {
 impl PerfRing<'_> {
     #[allow(unsafe_code)]
     pub(crate) unsafe fn append<T>(&self, make: impl FnOnce(u16) -> T, buf: Key, n: usize) -> i32 {
-        let (base, head, tail) = (self.base, self.head, self.tail);
         let ring = some_or_return!(Ring::new(self.capacity), INVALID);
         return_if!(n > 0 && buf.is_null(), INVALID);
         let len = some_or_return!(record_size::<T>(n), -E2BIG as i32);
-        let pos = head.load(Acquire);
+        let pos = self.head.load(Acquire);
         return_if!(len as usize > self.capacity, -crate::sys::ENOSPC as i32);
-        let end = status!(ring.end(pos, tail.load(Acquire), len.into(), 1));
+        let end = status!(ring.end(pos, self.tail.load(Acquire), len.into(), 1));
         let header = make(len);
         unsafe {
-            ring.write(base, pos, (&raw const header).cast(), size_of::<T>());
-            ring.write(base, pos + size_of::<T>() as u64, buf, n);
+            ring.write(self.base, pos, (&raw const header).cast(), size_of::<T>());
+            ring.write(self.base, pos + size_of::<T>() as u64, buf, n);
         }
-        head.store(end, Release);
+        self.head.store(end, Release);
         0
     }
     #[allow(unsafe_code)]
@@ -125,8 +128,7 @@ impl PerfRing<'_> {
         // Contending producers can still report losses under our write lock.
         // Subtract only the losses we successfully published.
         let pending = lost.load(Acquire);
-        let report = |len| perf::lost(len, pending);
-        if pending != 0 && unsafe { self.append(report, buf, 0) } == 0 {
+        if pending != 0 && unsafe { self.append(|l| perf::lost(l, pending), buf, 0) } == 0 {
             lost.fetch_sub(pending, AcqRel);
         }
         // Oversize is a caller error. Other failures count as dropped samples.

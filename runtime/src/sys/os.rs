@@ -9,6 +9,8 @@ unsafe extern "C" {
     pub(crate) safe fn getpid() -> i32;
     pub(crate) safe fn getuid() -> u32;
     pub(crate) safe fn getgid() -> u32;
+    #[cfg(target_os = "linux")]
+    safe fn getauxval(key: usize) -> usize;
 }
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -53,8 +55,7 @@ pub(crate) fn single_threaded() -> bool {
 #[cfg(target_os = "linux")]
 pub fn directory_inode(path: &CStr) -> Option<u64> {
     let st = linux::stat(-100, path)?;
-    let mode = st[if X86 { 3 } else { 2 }];
-    (mode & 0o170000 == 0o040000).then_some(st[1])
+    (st[if X86 { 3 } else { 2 }] & 0o170000 == 0o040000).then_some(st[1])
 }
 
 #[cfg(target_os = "linux")]
@@ -106,11 +107,8 @@ mod vdso {
     pub(super) static CLOCK: AtomicUsize = AtomicUsize::new(0);
     pub(super) static CPU: AtomicUsize = AtomicUsize::new(0);
 
-    pub(crate) unsafe fn init() {
+    pub(crate) fn init() {
         use bpftime_attach_common::elf;
-        unsafe extern "C" {
-            safe fn getauxval(key: usize) -> usize;
-        }
         let base = getauxval(33) as *const u8; // AT_SYSINFO_EHDR
         return_if!(base.is_null());
         // The kernel supplies the native ELF header and its program table.
@@ -165,8 +163,8 @@ pub fn cpu() -> (i32, u32) {
     let (mut cpu, mut node) = (0u32, 0u32);
     type GetCpu = unsafe extern "C" fn(&mut u32, &mut u32, usize) -> i32;
     // Like a nullable C function pointer, zero selects the raw syscall.
-    let f: Option<GetCpu> = unsafe { core::mem::transmute(vdso::CPU.load(Relaxed)) };
-    let rc = match f {
+    let rc = match unsafe { core::mem::transmute::<usize, Option<GetCpu>>(vdso::CPU.load(Relaxed)) }
+    {
         Some(f) => unsafe { f(&mut cpu, &mut node, 0) },
         None => unsafe { linux!(309, 168, &raw mut cpu, &raw mut node, 0, 0, 0, 0) as i32 },
     };
@@ -179,8 +177,7 @@ pub fn clock(id: i32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     let rc = {
         type Clock = unsafe extern "C" fn(i32, &mut [u64; 2]) -> i32;
-        let f: Option<Clock> = unsafe { core::mem::transmute(vdso::CLOCK.load(Relaxed)) };
-        match f {
+        match unsafe { core::mem::transmute::<usize, Option<Clock>>(vdso::CLOCK.load(Relaxed)) } {
             Some(f) => unsafe { f(id, &mut ts) },
             None => unsafe { linux!(228, 113, id, &raw mut ts, 0, 0, 0, 0) as i32 },
         }
@@ -228,8 +225,7 @@ pub(crate) mod procfs {
         // Avoid libc cancellation points while holding an async slot.
         let file = linux::OwnedFd::open(path, 0o4000)?; // O_NONBLOCK
         Some(move |buf: &mut [u8]| loop {
-            let fd = file.as_raw();
-            match unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) } {
+            match unsafe { linux!(0, 63, file.as_raw(), buf.as_mut_ptr(), buf.len(), 0, 0, 0) } {
                 n if n > 0 => return n as usize,
                 -4 => continue, // EINTR
                 _ => return 0,
