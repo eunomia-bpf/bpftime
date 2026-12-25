@@ -55,7 +55,7 @@ fn inherited_launch_state() {
             c"BPFTIME_TEST_DUP=second",
             c"BPFTIME_DISABLE_JIT=older",
         ];
-        child_env(&mut cmd, entries.map(CStr::to_owned).into(), &[]);
+        child_env(&mut cmd, false, entries.map(CStr::to_owned).into(), &[]);
         assert!(cmd.status().unwrap().success());
         return;
     }
@@ -72,13 +72,18 @@ fn inherited_launch_state() {
     let parent = fs::read_to_string("/proc/thread-self/status").unwrap();
     let blocked = parent.lines().find(|s| s.starts_with("SigBlk:")).unwrap();
     for disposition in [SIG_IGN, 0] {
-        assert_ne!(unsafe { signal(PIPE, disposition) }, usize::MAX);
-        let mut cmd = child_command("/bin/cat".as_ref()).unwrap();
+        set_signal(PIPE, disposition).unwrap();
+        let (mut cmd, keep_pipe) = child_command("/bin/cat".as_ref()).unwrap();
         cmd.args(["/proc/self/status", "/proc/self/environ"]);
         // Coverage startup can append its own variables after exec.
         let mut entries = inherited();
         entries.retain(|entry| entry.as_bytes().starts_with(b"BPFTIME_"));
-        child_env(&mut cmd, entries, &[("BPFTIME_DISABLE_JIT", "true".into())]);
+        child_env(
+            &mut cmd,
+            keep_pipe,
+            entries,
+            &[("BPFTIME_DISABLE_JIT", "true".into())],
+        );
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();

@@ -4,8 +4,19 @@ version = "1.0.0"
 edition.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+[lib]
+name = "bpftimetool"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "bpftime"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "bpftimetool"
+path = "src/bin/bpftimetool.rs"
+required-features = ["cli"]
 
 [[test]]
 name = "cli"
@@ -13,15 +24,28 @@ path = "tests/cli_test.rs"
 harness = false
 
 [features]
-cuda = ["dep:bpftime_host"]
+default = ["cli", "libbpf"]
+cli = []
+libbpf = []
+cuda = ["bpftime_kernel_user_map", "dep:bpftime-nv-attach-impl"]
+rocm = []
+verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
-bpftime_standalone = { path = "../../syscall-server/standalone" }
-bpftime_host = { path = "../../attach/common/host", optional = true }
+bpftime_host = { path = "../../attach/common/host" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_standalone = { path = "../../syscall-server/standalone" }
+bpftime-nv-attach-impl = { path = "../../attach/nv_attach_impl", optional = true }
+bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
+bpftime_kernel_user_map = { path = "../../attach/kernel_user_map_impl", optional = true }
+bpftime_trap = { path = "../../attach/trap_uprobe_attach_impl", optional = true }
+bpftime_frida = { path = "../../attach/frida_uprobe_attach_impl", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 bpftime_attach_common = { path = "../../attach/common" }
 
 [build-dependencies]
 bpftime_build = { path = "../build" }
+
+[lints]
+workspace = true
