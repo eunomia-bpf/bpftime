@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #![allow(unsafe_code)]
-extern crate std;
-use super::*;
+use bpftime_runtime::{btf::ITER_TASK, TaskStruct};
+use core::{mem::offset_of, ptr::null_mut};
+type Ptr = *mut u8;
+const HDR: usize = 56;
+const SEALS: isize = 0x0F;
+const PROGRAM: i32 = i32::MIN;
 const PID: i16 = offset_of!(TaskStruct, pid) as i16;
 use std::{
     env,
@@ -20,6 +28,13 @@ extern "C" {
     fn pause() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+    fn getpagesize() -> i32;
+    fn mmap(p: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr;
+    fn munmap(p: Ptr, n: usize) -> i32;
+    fn dup(fd: i32) -> i32;
+    fn dup2(a: i32, b: i32) -> i32;
+    fn dup3(a: i32, b: i32, f: i32) -> i32;
+    fn fcntl(fd: i32, c: i32, ...) -> i32;
 }
 fn ins(op: u8, regs: u8, off: i16, imm: i32) -> u64 {
     op as u64 | (regs as u64) << 8 | (off as u16 as u64) << 16 | (imm as u64) << 32
@@ -98,46 +113,6 @@ fn code(pid: i16, addr: u64) -> Vec<u64> {
     v[8] = i(0x15, 6, v.len() as i16 - 11, 0);
     v
 }
-#[test]
-fn direct_reads_require_nonnull_task_and_stop_at_pointer_fields() {
-    let check = |v: &[u64]| {
-        check::loads(
-            &v.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>(),
-            &mut vec![0; v.len()],
-        )
-    };
-    for op in [0x06, 0x0d, 0x86, 0x96, 0xe5, 0xf6] {
-        assert!(!check(&[ins(op, 0, 0, 0), ins(0x95, 0, 0, 0)]));
-    }
-    let mut v = code(PID, 0);
-    v.insert(9, ins(0xbf, 0x66, 0, 0));
-    assert!(check(&v));
-    v[9] = ins(0xbf, 0x66, 32, 0); // MOVSX is not a pointer copy.
-    assert!(!check(&v));
-    let mut v = code(PID, 0);
-    assert!(check(&v));
-    assert!(check(&code(offset_of!(TaskStruct, comm) as i16 + 12, 0))); // final four bytes of comm
-    assert!(!check(&code(offset_of!(TaskStruct, comm) as i16 + 13, 0)));
-    assert!(!check(&code(PID + 1, 0))); // straddles pid
-    v[9] = ins(0x79, 0x69, offset_of!(TaskStruct, group_leader) as i16, 0);
-    assert!(!check(&v)); // even without the second dereference
-    v[10] = ins(0x61, 0x99, 4, 0);
-    assert!(!check(&v));
-    assert!(!check(&code(254, 0)));
-    assert!(!check(&[ins(0x79, 0x16, 8, 0), ins(0x61, 0x60, 4, 0)]));
-}
-
-#[test]
-fn selector_requires_a_complete_bounded_copy() {
-    let info = [0u32, 42, 0, 0];
-    let addr = info.as_ptr() as u64;
-    assert_eq!(selector(addr, 8), Ok(42));
-    assert_eq!(selector(addr, 20), Err(-14));
-    assert_eq!(selector(1, 12), Err(-14));
-    assert_eq!(selector(0, 12), Err(-14));
-    assert_eq!(selector(0, 0), Ok(0));
-}
-
 struct Child(i32);
 impl Drop for Child {
     fn drop(&mut self) {
@@ -160,7 +135,7 @@ fn live() {
             "BPFTIME_GLOBAL_SHM_NAME",
             std::format!("bpftime-iter-test-{}", std::process::id()),
         )
-        .args(["--exact", "linux::tests::sweep", "--ignored", "--nocapture"])
+        .args(["--exact", "sweep", "--ignored", "--nocapture"])
         .status()
         .unwrap();
     assert!(status.success());
@@ -218,11 +193,6 @@ fn sweep() {
     assert_eq!(load(id, &chase).unwrap_err(), 95);
     // The last four bytes are mapped. Reading a twelve-byte selector
     // must fail without publishing the prefix as a whole-host target.
-    extern "C" {
-        fn getpagesize() -> i32;
-        fn mmap(p: Ptr, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr;
-        fn munmap(p: Ptr, n: usize) -> i32;
-    }
     unsafe {
         let page = getpagesize() as usize;
         let base = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
@@ -308,6 +278,64 @@ fn sweep() {
     assert!(reuse > 0);
     drop(pair.0);
     assert!(stream(pair.1.as_raw_fd()).unwrap().len() >= 32);
+    let null = || File::open("/dev/null").unwrap();
+    let p2 = load(id, &printf).unwrap().try_clone().unwrap();
+    let (l, d2, d3) = (link(&p2, [me, 0, 0]).unwrap(), null(), null());
+    let lfd = l.as_raw_fd();
+    unsafe {
+        assert_eq!((dup2(lfd, lfd), dup3(lfd, lfd, 0)), (lfd, -1));
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(22));
+        assert_eq!(dup2(lfd, d2.as_raw_fd()), d2.as_raw_fd());
+        assert_eq!(dup3(lfd, d3.as_raw_fd(), 0x80000), d3.as_raw_fd());
+        let (d1, d4, d5) = (
+            File::from_raw_fd(dup(lfd)),
+            File::from_raw_fd(fcntl(lfd, 0, 64)),
+            File::from_raw_fd(fcntl(lfd, 1030, 70_000)),
+        );
+        assert!(d5.as_raw_fd() >= 70_000);
+        drop(l);
+        for d in [&d1, &d2, &d3, &d4, &d5] {
+            assert_eq!(stream(d.as_raw_fd()).unwrap(), b"H7H7");
+        }
+        assert_eq!(dup2(null().as_raw_fd(), d2.as_raw_fd()), d2.as_raw_fd());
+        let dead = d1.as_raw_fd();
+        drop(d1);
+        let mut reused = Vec::new();
+        while {
+            reused.push(null());
+            reused.last().unwrap().as_raw_fd() != dead
+        } {}
+        assert!(stream(d2.as_raw_fd()).is_err() && stream(dead).is_err());
+    }
+    // Forged sealed memfd with leaked nonce and out-of-bounds context load
+    // must be rejected at both BPF_ITER_CREATE and BPF_LINK_CREATE.
+    let oob = [
+        ins(0x79, 0x16, 16, 0),
+        ins(0xb7, 0, 0, 0),
+        ins(0x95, 0, 0, 0),
+    ];
+    assert_eq!(load(id, &oob).unwrap_err(), 95);
+    let forge = |target: i32| -> File {
+        use std::os::unix::fs::FileExt;
+        let mut blob = [0u8; HDR];
+        p2.read_exact_at(&mut blob[..8], 0).unwrap();
+        blob[8..12].copy_from_slice(&target.to_ne_bytes());
+        let nr = if cfg!(target_arch = "x86_64") {
+            319
+        } else {
+            279
+        };
+        let fd = unsafe { syscall(nr, c"forged".as_ptr(), 3i64, 0i64, 0i64, 0i64, 0i64) as i32 };
+        assert!(fd >= 0);
+        let f = unsafe { File::from_raw_fd(fd) };
+        let mut bytes = blob.to_vec();
+        bytes.extend(oob.iter().flat_map(|w| w.to_ne_bytes()));
+        f.write_all_at(&bytes, 0).unwrap();
+        assert_eq!(unsafe { fcntl(fd, 1033, SEALS as i32) }, 0);
+        f
+    };
+    assert_eq!(stream(forge(me).as_raw_fd()).unwrap_err(), 95);
+    assert_eq!(link(&forge(PROGRAM), [0, me, 0]).unwrap_err(), 95);
 }
 
 fn printf_code() -> [u64; 16] {

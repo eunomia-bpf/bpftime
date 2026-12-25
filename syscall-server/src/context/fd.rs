@@ -21,13 +21,18 @@ pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     release(fd);
     to
 }
-pub(super) fn reserve(min: i32) -> i32 {
-    let path = c"/dev/null".as_ptr() as i64;
-    let fd = unsafe { original(OPENAT, [AT_FDCWD, path, CLOEXEC.into(), 0, 0, 0]) as i32 };
+fn bounded(fd: i32, min: i32) -> i32 {
     create(relocate(fd, min, true), |fd| {
         return_if!(fd as usize >= bpftime_capacity(), -ENOSPC);
         fd
     })
+}
+pub(super) fn reserve(min: i32) -> i32 {
+    let path = c"/dev/null".as_ptr() as i64;
+    bounded(
+        unsafe { original(OPENAT, [AT_FDCWD, path, CLOEXEC.into(), 0, 0, 0]) as i32 },
+        min,
+    )
 }
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
@@ -38,6 +43,11 @@ pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
 }
 pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
     create(reserve(3), make)
+}
+#[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+pub(super) fn with_iter_fd(make: impl FnOnce(i32) -> i32) -> i32 {
+    let fd = unsafe { original(MEMFD, [c"bpf_iter".as_ptr() as i64, 3, 0, 0, 0, 0]) as i32 };
+    create(bounded(fd, 3), make)
 }
 
 fn dispose(fd: i32) {
@@ -120,8 +130,6 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
         native(unsafe { close::call(fd) })
     };
     return_if!(!worker && (fd < 0 || pass_through()), host());
-    #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
-    bpftime_bpf_iter::close(fd);
     return_if!(local_epoll::close(fd) || !has_handler(fd, 0), host());
     if let Some(word) = DEFERRED.get(fd as usize >> 6) {
         let bit = 1u64 << (fd & 63);

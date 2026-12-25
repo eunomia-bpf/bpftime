@@ -80,7 +80,7 @@ pub(super) unsafe fn load(arg: *mut Load, original: Ptr, n: usize, size: usize) 
     }
     #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
     if a.ty == 26 && a.attach == 28 && a.attach_btf_id != 0 && a.attach_btf_obj_fd == 0 {
-        let rc = fd::with_fd(|fd| unsafe {
+        let rc = fd::with_iter_fd(|fd| {
             bpftime_bpf_iter::load(fd, a.attach_btf_id, a.code as u64, a.count, name)
         });
         return_if!(rc != -ENOSYS, rc);

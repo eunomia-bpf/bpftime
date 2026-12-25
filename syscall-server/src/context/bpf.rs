@@ -269,7 +269,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             if cmd == 33 {
                 // BPF_ITER_CREATE
                 let word = storage[0];
-                let rc = unsafe { bpftime_bpf_iter::create(word as i32, (word >> 32) as u32) };
+                let rc = bpftime_bpf_iter::create(word as i32, (word >> 32) as u32);
                 return if rc == -ENOSYS { host() } else { rc };
             }
         }
@@ -318,8 +318,9 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
             #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
             if !mirror && l.kind == 28 {
                 return_if!(l.flags != 0 || l.target != 0, -EINVAL);
-                let rc =
-                    fd::with_fd(|fd| bpftime_bpf_iter::link(fd, l.prog, l.cookie, l.iter_info_len));
+                let rc = fd::with_iter_fd(|fd| {
+                    bpftime_bpf_iter::link(fd, l.prog, l.cookie, l.iter_info_len)
+                });
                 return_if!(rc != -ENOSYS, rc);
             }
             // The runtime validates both fds and reads the perf cookie.
