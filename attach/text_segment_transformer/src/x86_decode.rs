@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-//! Allocation-free x86-64 scan. Length and safety are independent: knowing
-//! where an instruction ends does not imply it preserves the syscall number.
+//! Allocation-free x86-64 scan and executable-mapping filter. Length and
+//! safety are independent: knowing where an instruction ends does not imply
+//! it preserves the syscall number.
 
-use crate::trampoline::COUNT;
+use bpftime_attach_common::maps;
+use core::ops::Range;
 
+pub(super) const COUNT: usize = 512;
 pub(super) const SLOT: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,11 +19,32 @@ enum Effect {
 }
 use Effect::*;
 
+pub(super) fn mappings<'a>(
+    excluded: &'a [u8],
+    mut visit: impl FnMut(Range<usize>, i32) + 'a,
+) -> impl FnMut(&mut [u8]) -> bool + 'a {
+    // Only the first window contains the header. Compare the pathname
+    // incrementally so even a very long excluded path needs no allocation.
+    let mut rest = None;
+    maps::records(move |v, offset, chunk| {
+        let line = chunk.strip_suffix(b"\n");
+        let bytes = line.unwrap_or(chunk);
+        rest = if offset == 0 { Some(excluded) } else { rest }.and_then(|p| p.strip_prefix(bytes));
+        if line.is_some()
+            && rest != Some(&[][..])
+            && v.lo != 0
+            && v.perms[2] == b'x'
+            && !(offset == 0 && matches!(bytes, b"" | b"[stack]" | b"[vsyscall]"))
+        {
+            visit(v.lo as usize..v.hi as usize, maps::prot(v.perms));
+        }
+        false
+    })
+}
+
 fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     let code = &code[..code.len().min(15)];
-    let mut i = 0;
-    let (mut word, mut addr32, mut f2) = (false, false, false);
-    let mut rex = 0;
+    let (mut i, mut word, mut addr32, mut f2, mut rex) = (0, false, false, false, 0);
     // Only the last REX immediately before the opcode takes effect.
     let lead = loop {
         let b = *code.get(i)?;
@@ -56,8 +80,7 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     };
     i += extra;
     let op = *code.get(i - 1)?;
-    let mut effect = Invalidate;
-    let wide = rex & 8 != 0;
+    let (wide, mut effect) = (rex & 8 != 0, Invalidate);
     let immz = if word && !wide { 2 } else { 4 };
     // VEX/EVEX and XOP may use GPRs via vvvv or implicit operands.
     // Consume the entire encoding but never carry a candidate across one.
@@ -134,8 +157,7 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
 // Offsets are relative to this window. End the read borrow before either store.
 type Patch = (usize, Option<(usize, u32)>);
 pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Patch> {
-    let mut candidate = None;
-    let mut offset = 0;
+    let (mut candidate, mut offset) = (None, 0);
     while offset < code.len() {
         let rest = &code[offset..];
         // Resynchronize on an overlong encoding, never on a truncated tail.
@@ -147,11 +169,10 @@ pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Pa
             }
             MovImm32 if base != 0 => {
                 let n = u32::from_le_bytes(*rest[..size].last_chunk()?) as usize;
-                let imm = offset + size - 4;
-                (n < COUNT)
+                let slot = (n < COUNT)
                     .then(|| base + n * SLOT)
-                    .and_then(|addr| u32::try_from(addr).ok())
-                    .map(|slot| (imm, slot))
+                    .and_then(|a| u32::try_from(a).ok());
+                slot.map(|s| (offset + size - 4, s))
             }
             Preserve => candidate,
             _ => None,
@@ -168,6 +189,37 @@ mod tests {
     const STUB: [u8; 7] = [0xb8, 39, 0, 0, 0, 0x0f, 5];
     fn scan(bytes: &[u8]) -> Option<Patch> {
         next_patch(bytes, 0x10000, core::ptr::null())
+    }
+
+    #[test]
+    fn executable_mapping_across_windows() {
+        const NEXT: &[u8] = b"5000-6000 --xp 0 08:01 3 /next\n";
+        let mut input = [b'x'; 9752 + NEXT.len()];
+        let first = b"1000-2000 r-xp 0 08:01 1 /";
+        input[..first.len()].copy_from_slice(first);
+        // A pathname continuation can itself look like a valid mapping.
+        let fake = b"3000-4000 rwxp 0 08:01 2 /";
+        input[8192..8192 + fake.len()].copy_from_slice(fake);
+        input[9751] = b'\n';
+        input[9752..].copy_from_slice(NEXT);
+        let expected = [(0x1000..0x2000, 5), (0x5000..0x6000, 4)];
+        let path = &input[first.len() - 1..9751];
+        for (excluded, records) in [(&b"/other"[..], &expected[..]), (path, &expected[1..])] {
+            let mut remaining = &input[..];
+            let mut expected = records.iter().cloned();
+            bpftime_attach_common::lines::<8192>(
+                |buf| {
+                    let n = buf.len().min(remaining.len()).min(317);
+                    buf[..n].copy_from_slice(&remaining[..n]);
+                    remaining = &remaining[n..];
+                    n
+                },
+                mappings(excluded, |range, perm| {
+                    assert_eq!(expected.next(), Some((range, perm)))
+                }),
+            );
+            assert_eq!(expected.next(), None);
+        }
     }
 
     #[test]
