@@ -44,9 +44,14 @@ type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
 type Jit = Option<aot::Entry>;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
-// Resolvers for [map_fd, map_idx, var_addr, code_addr] plus map_val.
 #[derive(Default)]
-struct Lddw([Resolve; 4], Resolve<u64>);
+struct Lddw {
+    fd: Resolve,
+    idx: Resolve,
+    val: Resolve<u64>,
+    var: Resolve,
+    code: Resolve,
+}
 
 fn check(valid: bool) -> Option<()> {
     valid.then_some(())
@@ -112,7 +117,13 @@ impl Vm {
         var: Resolve,
         code: Resolve,
     ) {
-        self.helpers.lddw = Lddw([fd, idx, var, code], val);
+        self.helpers.lddw = Lddw {
+            fd,
+            idx,
+            val,
+            var,
+            code,
+        };
     }
 
     // Slots are never reused. Replacing a helper invalidates its old slot.

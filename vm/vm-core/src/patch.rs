@@ -85,14 +85,20 @@ impl Helpers {
 
     pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
-            return Some((63, self.lddw.1? as usize));
+            return Some((63, self.lddw.val? as usize));
         };
         let slot = self.slot(id)?;
         Some((slot, self.slots.get(slot)?.1)).filter(|&(_, addr)| addr != 0)
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
-        let Lddw([fd, idx, var, code_addr], map_val) = self.lddw;
+        let Lddw {
+            fd,
+            idx,
+            val: map_val,
+            var,
+            code: code_addr,
+        } = self.lddw;
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
             let (src, id, invalid) = (insn.src(), insn.imm as u32, |msg| Invalid(pc, msg));
@@ -153,7 +159,13 @@ mod tests {
     #[test]
     fn lddw_forms() {
         let mut h = Helpers::new();
-        h.lddw = Lddw([Some(addr), Some(idx), Some(idx), Some(addr)], Some(value));
+        h.lddw = Lddw {
+            fd: Some(addr),
+            idx: Some(idx),
+            val: Some(value),
+            var: Some(idx),
+            code: Some(addr),
+        };
         let a = addr(7);
         for (src, expected) in [0xffff_fffe_0000_0007, a, a + 8, 2 * a, a, 2 * a, 2 * a + 8]
             .into_iter()
