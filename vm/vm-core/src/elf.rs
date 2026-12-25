@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The ELF64 subset emitted for a single native program. Both ends check it:
 //! the producer can decline unsupported output, the consumer rejects bad input.
+#![forbid(unsafe_code)]
 
 use super::check;
 use bpftime_attach_common::elf::{name, word, MAGIC};
@@ -40,8 +41,7 @@ impl<'a> Object<'a> {
 
         let (mut code, mut sym, mut rela) = (None, None, None);
         for (i, s) in sections.iter().enumerate() {
-            let kind = word(s, 4, 4);
-            let flags = word(s, 8, 8);
+            let (kind, flags, info) = (word(s, 4, 4), word(s, 8, 8), word(s, 44, 4));
             let linked = sections.get(word(s, 40, 4))?;
             let label = name(names, s)?.to_bytes();
             check(!matches!(kind, 9 | 19))?;
@@ -59,7 +59,6 @@ impl<'a> Object<'a> {
                     check(word(s, 24, 8) >= 64 && code.replace((i, bytes)).is_none())?;
                 }
             } else if matches!(kind, 2 | 4) {
-                let info = word(s, 44, 4);
                 let (items, tail) = bytes.as_chunks::<24>();
                 check(tail.is_empty() && word(s, 56, 8) == 24)?;
                 if kind == 2 {
@@ -86,8 +85,7 @@ impl<'a> Object<'a> {
             // Absolute symbols (SHN_ABS) have no section, e.g. STT_FILE.
             check(section == 0xfff1 || section < sections.len())?;
             if name(strings, s)? == c"bpf_main" {
-                let offset = word(s, 8, 8);
-                let size = word(s, 16, 8);
+                let (offset, size) = (word(s, 8, 8), word(s, 16, 8));
                 check(s[4] == 0x12 && section == code && entry.replace(offset).is_none())?;
                 check(size != 0 && (offset | size).is_multiple_of(alignment))?;
                 text.get(offset..)?.get(..size)?;
@@ -118,11 +116,10 @@ impl<'a> Object<'a> {
     ) -> Option<usize> {
         let mut end = 0;
         for r in self.relocs {
-            let off = word(r, 0, 8);
+            let (off, kind) = (word(r, 0, 8), word(r, 8, 4));
             let sym = self.symbols.get(word(r, 12, 4))?;
             check(word(r, 16, 8) == 0 && word(sym, 6, 2) == 0 && off >= end)?;
             // Reading the complete operand also bounds the relocation in .text.
-            let kind = word(r, 8, 4);
             let operand = self.text.get(off..)?;
             let (width, branch) = match kind {
                 1 if cfg!(target_arch = "x86_64") && operand.starts_with(&[0; 8]) => (8, false),

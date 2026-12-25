@@ -2,16 +2,15 @@
 //! Opaque VM handles. Callers own the handle until destruction,
 //! serialize mutations and keep callback targets alive while in use.
 #![no_std]
-#![allow(
-    clippy::missing_safety_doc,
-    reason = "The opaque handle contract applies to the complete native interface."
-)]
+// The opaque handle contract applies to the complete native interface.
+#![allow(clippy::missing_safety_doc)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+use bpftime_attach_common::{Addr as Ptr, Str};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
-use core::ptr::{copy_nonoverlapping, null_mut, NonNull};
+use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 #[cfg(any(feature = "std", panic = "unwind"))]
@@ -37,28 +36,17 @@ use patch::Helpers;
 pub use patch::{insn, Insn};
 pub use ubpf::*;
 
-type Ptr = *mut c_void;
-
 type Backend = NonNull<c_void>;
 type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
-
 type Diagnostic = Option<NonNull<c_char>>;
-
 // A C caller need not initialize the diagnostic slot before passing it in.
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
-
 type Jit = Option<aot::Entry>;
-
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
+// Resolvers for [map_fd, map_idx, var_addr, code_addr] plus map_val.
 #[derive(Default)]
-struct Lddw {
-    fd: Resolve,
-    idx: Resolve,
-    val: Resolve<u64>,
-    var: Resolve,
-    code: Resolve,
-}
+struct Lddw([Resolve; 4], Resolve<u64>);
 
 fn check(valid: bool) -> Option<()> {
     valid.then_some(())
@@ -79,12 +67,11 @@ const fn slot<T>(value: T) -> Slot<T> {
 
 // Skip busy slots with a relaxed read. Only the successful exchange
 // needs to acquire the previous owner's writes.
-fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, *mut T)> {
+fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, NonNull<T>)> {
     pool.iter().find_map(|Slot(taken, storage)| {
         check(!taken.load(Relaxed))?;
         taken.compare_exchange(false, true, Acquire, Relaxed).ok()?;
-
-        Some((Claim(taken), storage.get()))
+        Some((Claim(taken), NonNull::new(storage.get())?))
     })
 }
 
@@ -100,7 +87,6 @@ static VMS: [Slot<MaybeUninit<Vm>>; 1024] = [const { slot(MaybeUninit::uninit())
 
 // uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
 const MAX_INSNS: usize = 65_535;
-
 const EMPTY: Insn = insn(0, 0, 0, 0);
 static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { slot([EMPTY; MAX_INSNS]) }; 4];
 
@@ -126,13 +112,7 @@ impl Vm {
         var: Resolve,
         code: Resolve,
     ) {
-        self.helpers.lddw = Lddw {
-            fd,
-            idx,
-            val,
-            var,
-            code,
-        };
+        self.helpers.lddw = Lddw([fd, idx, var, code], val);
     }
 
     // Slots are never reused. Replacing a helper invalidates its old slot.
@@ -141,8 +121,8 @@ impl Vm {
             // The bit above the slots marks the map-value callback, unsafe in a signal handler.
             let slots = &self.helpers.slots;
             slots.iter().enumerate().all(|(i, &(id, addr))| {
-                image.1 & (1 << i) == 0 || id.is_some_and(|n| check(n, addr as Ptr))
-            }) && image.1 >> slots.len() == 0
+                image.0 & (1 << i) == 0 || id.is_some_and(|n| check(n, addr as Ptr))
+            }) && image.0 >> slots.len() == 0
         })
     }
 }

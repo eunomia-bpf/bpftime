@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 
 use super::Lddw;
 use PatchError::*;
@@ -20,7 +21,7 @@ pub struct Insn {
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
-// The caller's bytecode can be unaligned. Copy its bytes into this native layout.
+// The caller's bytecode can be unaligned. Decode its bytes into this native layout.
 const _: () = assert!(size_of::<Insn>() == 8 && align_of::<Insn>() == 4);
 
 pub const fn insn(code: u8, regs: u8, off: i16, imm: i32) -> Insn {
@@ -38,6 +39,11 @@ impl Insn {
     pub const fn classic(op: u16, jt: u8, jf: u8, k: u32) -> Self {
         let [code, regs] = op.to_ne_bytes();
         insn(code, regs, i16::from_ne_bytes([jt, jf]), k as i32)
+    }
+
+    pub(crate) const fn from_bytes([code, regs, o0, o1, i0, i1, i2, i3]: [u8; 8]) -> Self {
+        let off = i16::from_ne_bytes([o0, o1]);
+        insn(code, regs, off, i32::from_ne_bytes([i0, i1, i2, i3]))
     }
 
     pub fn src(&self) -> u8 {
@@ -79,46 +85,38 @@ impl Helpers {
 
     pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
-            return Some((63, self.lddw.val? as usize));
+            return Some((63, self.lddw.1? as usize));
         };
         let slot = self.slot(id)?;
-        let addr = self.slots.get(slot)?.1;
-        (addr != 0).then_some((slot, addr))
+        Some((slot, self.slots.get(slot)?.1)).filter(|&(_, addr)| addr != 0)
     }
 
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
-        let lddw = &self.lddw;
+        let Lddw([fd, idx, var, code_addr], map_val) = self.lddw;
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
-            let src = insn.src();
-            let id = insn.imm as u32;
-            let invalid = |msg| Invalid(pc, msg);
+            let (src, id, invalid) = (insn.src(), insn.imm as u32, |msg| Invalid(pc, msg));
             match (insn.code, src) {
                 // Local calls contain signed relative offsets, not helper IDs.
                 (0x85, 0) if insn.imm < 0 => return Err(invalid("invalid call immediate")),
-                (0x85, 0) => {
-                    let slot = self.slot(id).ok_or(MissingHelper(pc, id))?;
-                    insn.imm = slot as i32 + 1;
-                }
+                (0x85, 0) => insn.imm = self.slot(id).ok_or(MissingHelper(pc, id))? as i32 + 1,
                 (0x18, _) => {
                     let (_, hi) = words.next().ok_or(invalid("truncated lddw"))?;
-                    let map = if src <= 2 { lddw.fd } else { lddw.idx };
-                    let resolve = match src {
+                    let map = if src <= 2 { fd } else { idx };
+                    let (resolve, msg) = match src {
                         0 => continue, // Both immediate halves are already in place.
-                        1 | 2 | 5 | 6 => map.ok_or(invalid("missing lddw map resolver"))?,
-                        3 => lddw.var.ok_or(invalid("missing lddw var_addr"))?,
-                        4 => lddw.code.ok_or(invalid("missing lddw code_addr"))?,
+                        1 | 2 | 5 | 6 => (map, "missing lddw map resolver"),
+                        3 => (var, "missing lddw var_addr"),
+                        4 => (code_addr, "missing lddw code_addr"),
                         _ => return Err(invalid("unsupported lddw src_reg")),
                     };
-                    let value = if matches!(src, 2 | 6) {
-                        let val = lddw.val.ok_or(invalid("missing lddw map_val"))?;
-                        val(resolve(id)).wrapping_add_signed(hi.imm as i64)
-                    } else {
-                        resolve(id)
-                    };
+                    let mut value = resolve.ok_or(invalid(msg))?(id);
+                    if matches!(src, 2 | 6) {
+                        let val = map_val.ok_or(invalid("missing lddw map_val"))?;
+                        value = val(value).wrapping_add_signed(hi.imm as i64);
+                    }
                     insn.regs &= !(15 << SRC_SHIFT);
-                    insn.imm = value as i32;
-                    hi.imm = (value >> 32) as i32;
+                    (insn.imm, hi.imm) = (value as i32, (value >> 32) as i32);
                 }
                 _ => {}
             }
@@ -155,13 +153,7 @@ mod tests {
     #[test]
     fn lddw_forms() {
         let mut h = Helpers::new();
-        h.lddw = Lddw {
-            fd: Some(addr),
-            idx: Some(idx),
-            val: Some(value),
-            var: Some(idx),
-            code: Some(addr),
-        };
+        h.lddw = Lddw([Some(addr), Some(idx), Some(idx), Some(addr)], Some(value));
         let a = addr(7);
         for (src, expected) in [0xffff_fffe_0000_0007, a, a + 8, 2 * a, a, 2 * a, 2 * a + 8]
             .into_iter()
