@@ -85,18 +85,19 @@ fn returns(body: &str, name: &str) -> String {
     let mut last = 0;
     for (end, _) in body.match_indices(';') {
         let inst = &body[..end];
-        let op = inst
+        let Some(prefix) = inst
             .strip_suffix("ret")
-            .or_else(|| inst.strip_suffix("exit"));
-        let Some(prefix) = op else { continue };
+            .or_else(|| inst.strip_suffix("exit"))
+        else {
+            continue;
+        };
         if prefix.ends_with(ident) || prefix.ends_with(['%', '@']) || in_comment(prefix) {
             continue;
         }
         // Keep the label on the new call, and repeat its indentation and
         // predicate on the original instruction.
         let trimmed = prefix.trim_end();
-        let mut tokens = trimmed.rsplit([' ', '\t', '\n', '\r', ':']);
-        let before = match tokens.next() {
+        let before = match trimmed.rsplit([' ', '\t', '\n', '\r', ':']).next() {
             Some(pred) if pred.starts_with('@') => &trimmed[..trimmed.len() - pred.len()],
             _ => prefix,
         };
@@ -129,8 +130,7 @@ pub fn compile(words: &[u64], sm: &CStr, name: &CStr, sites: &str) -> Option<Str
     use llvmbpf_compiler::{emit_llvm_ir_with_options, Options};
 
     // Device helpers take map fds. Other pseudo loads need device addresses.
-    let unsupported = |word: &u64| word & 0xff == 0x18 && (word >> 12) & 15 > 1;
-    if words.iter().any(unsupported) {
+    if words.iter().any(|w| w & 0xff == 0x18 && (w >> 12) & 15 > 1) {
         return None;
     }
     extern "C" fn map_fd(_: u8, id: u32) -> u64 {
@@ -147,13 +147,9 @@ pub fn compile(words: &[u64], sm: &CStr, name: &CStr, sites: &str) -> Option<Str
 }
 
 pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(String, bool)> {
-    let spec = crate::PASSES.get(id)?;
-    if !crate::validate(input, &spec.rules) {
-        return None;
-    }
     let mut ptx = input.to_owned();
     let mut sites = String::new();
-    let name = match spec.id {
+    let name = match id {
         0 if words.is_empty() => return Some((ptx, false)),
         0 => format!("__probe_func__{target}"),
         1 => format!("__retprobe_func__{target}"),
@@ -161,9 +157,9 @@ pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(S
         _ => return None,
     };
     let mut patched = false;
-    if let Some(stub) = spec.stub {
+    if id == 0 {
         for op in ["call", "call.uni"] {
-            let pattern = format!("{op} {stub}");
+            let pattern = format!("{op} __bpftime_cuda__kernel_trace");
             if ptx.contains(&pattern) {
                 ptx = ptx.replace(&pattern, &format!("{op} {name}"));
                 patched = true;
@@ -200,7 +196,6 @@ pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(S
             ptx.replace_range(range, &body);
         }
     }
-    let name = CString::new(name).ok()?;
-    let func = compile(words, c"sm_61", &name, &sites)?;
+    let func = compile(words, c"sm_61", &CString::new(name).ok()?, &sites)?;
     Some((format!("{func}\n{ptx}"), true))
 }

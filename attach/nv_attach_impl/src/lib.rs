@@ -36,7 +36,6 @@ mod runtime;
 
 pub use maps::bpftime_gpu_poll_ringbuf;
 pub use ptx::set_late_ptx;
-pub use runtime::{bpftime_cuda_factory, bpftime_cuda_run};
 
 use bpftime_runtime::{install_device_hooks, DeviceHooks, MapOps};
 
@@ -100,4 +99,38 @@ fn temp() -> Option<PathBuf> {
     let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";
     bpftime_runtime::return_if!(unsafe { mkdtemp(template.as_mut_ptr()) }.is_null(), None);
     Some(OsStr::from_bytes(&template[..template.len() - 1]).into())
+}
+
+/// # Safety
+/// Pass a live attach context that owns the registered backend until teardown.
+#[allow(unsafe_code)]
+pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
+    runtime::factory(ctx)
+}
+
+#[allow(unsafe_code)]
+pub fn bpftime_cuda_run(name: &std::ffi::CStr, dims: &[i32; 7]) -> i32 {
+    use bpftime_runtime::*;
+    let ctx = bpftime_attach_ctx_create();
+    return_if!(ctx.is_null(), 1);
+    let _owner = OnDrop(|| bpftime_ctx_destroy(ctx));
+    // The context owns both the registered backend and its handlers.
+    return_if!(runtime::factory(ctx).is_null(), 1);
+    let rc = unsafe { bpftime_attach_ctx_init_from_handlers(ctx, std::ptr::null_mut()) };
+    return_if!(rc != 0, 1);
+    let ran = runtime::read_symbol(0, |r, _| {
+        let probe = r
+            .pipeline
+            .probes
+            .values()
+            .find(|p| p.program.as_c_str() == name)?;
+        return_if!(dims[0] <= 0, None);
+        let arch = ptx::arch();
+        let elf = passes::compile_cubin(&passes::direct(&probe.words, &arch)?, &arch, false)?;
+        device::ensure_context();
+        module::Module::load(&elf, r.mailbox, &r.maps)?
+            .launch_direct(c"bpf_main", dims)
+            .then_some(())
+    });
+    i32::from(ran.is_none())
 }
