@@ -213,8 +213,9 @@ extern "C" fn leave(ic: usize, kind: usize) {
     // readable mapping containing the wrapper's data.
     runtime::write(|r| {
         let fatbin = |addr| {
-            elf::mapped(addr, elf::MAX_FATBIN)
-                .map_or_else(ptx::Sources::new, |b| ptx::extract(elf::fatbin(b)))
+            // SAFETY: CUDA keeps the fatbin image mapped and immutable until the hook returns.
+            unsafe { elf::with_mapped(addr, elf::MAX_FATBIN, |b| ptx::extract(elf::fatbin(b))) }
+                .unwrap_or_default()
         };
         let ptr = out as *const usize;
         if kind == 0 {

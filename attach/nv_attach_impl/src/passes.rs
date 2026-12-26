@@ -8,7 +8,7 @@ use std::ffi::{c_void, CString};
 use std::sync::{Mutex, Once};
 
 // Copy emitted UTF-8 PTX bytes synchronously into the caller-owned `String`.
-extern "C" fn receive_string(out: *mut c_void, data: *const u8, len: usize) {
+unsafe extern "C" fn receive_string(out: *mut c_void, data: *const u8, len: usize) {
     if let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(data, len) }) {
         unsafe { *out.cast::<String>() = text.to_owned() };
     }

@@ -134,10 +134,12 @@ impl Map {
             _ => Err(-EINVAL),
         }
     }
-    fn access(
+    /// # Safety
+    /// Caller must keep the map live and supply a readable `key` (when non-null).
+    unsafe fn access<'a>(
         id: i32,
         key: Key,
-        build: impl FnOnce(&Map) -> Result<Op<'_>, i32>,
+        build: impl FnOnce(&Map) -> Result<Op<'a>, i32>,
     ) -> Result<Data, i32> {
         let (map, data) = live(id, None).ok_or(EBADF)?;
         let len = map.bytes().ok_or(EBADF)?;
@@ -313,33 +315,33 @@ pub(crate) unsafe fn destroy(data: Data) {
 /// # Safety
 /// Keep the map live and pass a readable key; copy the result before reuse.
 pub unsafe extern "C" fn lookup(id: i32, key: Key, _sys: bool) -> Data {
-    Map::access(id, key, |_| Ok(Lookup)).unwrap_or(null_mut())
+    unsafe { Map::access(id, key, |_| Ok(Lookup)) }.unwrap_or(null_mut())
 }
 
 /// # Safety
 /// Keep the map live and pass a readable key and full value buffer.
 pub unsafe extern "C" fn update(id: i32, key: Key, val: Key, flags: u64, _sys: bool) -> i64 {
-    Map::access(id, key, |m| {
+    let op = |m: &Map| {
         return_if!(val.is_null() || flags as u32 > 2, Err(-EINVAL));
         Ok(Update(unsafe { from_raw_parts(val, m.stride) }, flags))
-    })
-    .map_or_else(i64::from, |_| 0)
+    };
+    unsafe { Map::access(id, key, op) }.map_or_else(i64::from, |_| 0)
 }
 
 /// # Safety
 /// Keep the map live and pass a readable key of the map's key size.
 pub unsafe extern "C" fn delete(id: i32, key: Key, _sys: bool) -> i64 {
-    Map::access(id, key, |_| Ok(Delete)).map_or_else(i64::from, |_| 0)
+    unsafe { Map::access(id, key, |_| Ok(Delete)) }.map_or_else(i64::from, |_| 0)
 }
 
 /// # Safety
 /// Keep the map live; `key` may be null, `out` must be writable for one key.
 pub unsafe extern "C" fn next_key(id: i32, key: Key, out: Data, _sys: bool) -> i32 {
-    Map::access(id, key, |m| {
+    let op = |m: &Map| {
         return_if!(out.is_null(), Err(-EINVAL));
         Ok(Next(unsafe { from_raw_parts_mut(out, m.key_size.min(4)) }))
-    })
-    .map_or_else(|e| e, |_| 0)
+    };
+    unsafe { Map::access(id, key, op) }.map_or_else(|e| e, |_| 0)
 }
 
 // Return effective thread count stored in the slab; kernel arrays always report 0.
