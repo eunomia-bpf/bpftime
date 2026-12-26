@@ -4,10 +4,10 @@
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
 // Preserve negative kernel error codes at the raw dispatch boundary.
-#[cfg(all(test, native_tests))]
-use bpftime_attach_common::linux::ENOMEM;
-use bpftime_attach_common::linux::{dlsym, getenv, MappedRegion, EEXIST, ENOENT};
 use bpftime_runtime::status as or_return;
+#[cfg(all(test, native_tests))]
+use bpftime_runtime::sys::raw::ENOMEM;
+use bpftime_runtime::sys::raw::{dlsym, getenv, MappedRegion, EEXIST, ENOENT};
 use bpftime_vm::Insn;
 use core::{
     mem::zeroed,

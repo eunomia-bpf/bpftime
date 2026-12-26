@@ -100,8 +100,9 @@ jobs:
           if [ "${{ matrix.build_type }}" = Release ]; then flags+=(--release); fi
           cargo build "${flags[@]}" -p bpftime_agent -p bpftime_syscall_server_rs --no-default-features --features bpftime_trap,preload
           # qemu-user lacks process_vm_readv/writev and robust futexes, and
-          # isolated runtime tests re-exec the guest binary. Run those on the
-          # native runners and exercise the self-contained suites here.
-          cargo test "${flags[@]}" -p bpftime_runtime --lib -- config:: prog:: map::dispatch:: shm:: sys:: logger::
+          # isolated runtime tests re-exec the guest binary. Serialize the
+          # runtime suite because qemu-user 8.2.2 hits an internal SIGSEGV in
+          # open_self_maps on concurrent /proc/self/maps and mmap activity.
+          cargo test "${flags[@]}" -p bpftime_runtime --lib -- --test-threads=1 config:: prog:: map::dispatch:: shm:: sys:: logger::
           cargo test "${flags[@]}" -p bpftime_trap --lib -- --test-threads=1
           cargo test "${flags[@]}" -p bpftime_vm

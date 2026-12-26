@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_attach_common::sys::raw;
+use bpftime_runtime::sys::raw::raw;
 
 // Only the Linux x86_64 and arm64 backends provide a software sampler.
 #[cfg(not(linux_sampler))]
@@ -33,7 +33,7 @@ pub(super) fn poll(only_async: bool) {
 
 fn resolve(name: &CStr, out: &mut [Path; 2]) -> Name {
     let bytes = name.to_bytes();
-    let link = maps::parse(bytes);
+    let link = maps::parse_map_file(bytes, getpid());
     let path = name.as_ptr();
     return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), path);
     match io(Io::Link(name, &mut out[0][..4095])) {

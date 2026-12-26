@@ -1,3 +1,4 @@
+pub mod elf;
 // SPDX-License-Identifier: MIT
 pub(crate) mod audit;
 pub(crate) mod tail;

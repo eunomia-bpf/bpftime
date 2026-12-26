@@ -270,7 +270,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
     let mirror = kernel();
     (!mirror).then(|| enter(cmd, p, n, tid));
     // A failed feature probe must not leave its errno on the next BPF request.
-    unsafe { *__errno_location() = 0 };
+    bpftime_runtime::sys::raw::errno_slot().set(0);
     return_if!(p.is_null() && n != 0, -EFAULT);
     // Reject or forward without inspecting the caller's memory.
     return_if!(cmd == TOKEN, -EINVAL);
@@ -319,7 +319,7 @@ pub(crate) unsafe fn handle(cmd: i32, p: Ptr, n: usize, tid: u32) -> i32 {
         LOAD => {
             let fd = unsafe { program::load(arg.cast(), p, n, size) };
             // Loading the compiler can change errno on a successful request.
-            (fd >= 0).then(|| unsafe { *__errno_location() = 0 });
+            (fd >= 0).then(|| bpftime_runtime::sys::raw::errno_slot().set(0));
             fd
         }
         INFO => unsafe { info(&*arg.cast()) },

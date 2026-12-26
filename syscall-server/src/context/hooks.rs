@@ -5,7 +5,7 @@ const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 // Delay inspecting the caller's path until emulation or a permission failure.
 fn denied<'a>(failed: bool, file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
     return_if!(!failed || !matches!(host_errno(), 1 | 13), None);
-    maps::parse(file()?.to_bytes())
+    maps::parse_map_file(file()?.to_bytes(), getpid())
 }
 /// # Safety
 /// `file` must be a valid C string when non-null and emulated or denied.
@@ -86,7 +86,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
         let write = n == OPENAT && utils::writable(c as i32);
         let name = unsafe { optional_cstr(b as Name) };
         let path = name.filter(|_| map_file);
-        if let Some(link) = path.and_then(|p| maps::parse(p.to_bytes())) {
+        if let Some(link) = path.and_then(|p| maps::parse_map_file(p.to_bytes(), getpid())) {
             let (name, path) = some_or_return!(rootless_map_files::resolve(link, &mut out), -1);
             if n == READLINKAT {
                 let len = name.count_bytes().min(d as usize);

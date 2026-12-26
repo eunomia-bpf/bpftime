@@ -4,10 +4,8 @@ use super::CStr;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
-#[cfg(target_os = "macos")]
-use bpftime_perf_event as _;
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
-pub(super) use bpftime_perf_event::raw;
+pub(super) use bpftime_runtime::sys::raw::syscall as raw;
 
 pub(super) const DARWIN: bool = cfg!(target_os = "macos");
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");
@@ -184,7 +182,6 @@ pub(super) fn io(op: Io<'_>) -> i64 {
     type Name = *const core::ffi::c_char;
     unsafe extern "C" {
         fn open(path: Name, flags: i32, ...) -> i32;
-        safe fn close(fd: i32) -> i32;
         fn write(fd: i32, buf: *const core::ffi::c_void, len: usize) -> isize;
         fn mkdir(path: Name, mode: u16) -> i32;
         fn rename(from: Name, to: Name) -> i32;
@@ -200,7 +197,7 @@ pub(super) fn io(op: Io<'_>) -> i64 {
         Io::Open(p, f, m) if f & 0o2000 != 0 => {
             unsafe { open(p.as_ptr(), LOG_FLAGS, m as i32) }.into()
         }
-        Io::Close(fd) => close(fd as i32).into(),
+        Io::Close(fd) => bpftime_runtime::sys::raw::close(fd as i32).into(),
         Io::Write(fd, s) => (unsafe { write(fd as i32, s.as_ptr().cast(), s.len()) }) as i64,
         Io::Mkdir(p, m) => unsafe { mkdir(p.as_ptr(), m as u16) }.into(),
         Io::Rename(p, q) => unsafe { rename(p.as_ptr(), q.as_ptr()) }.into(),

@@ -52,7 +52,7 @@ impl ProgState {
 // The nonmoving owner retains the name and private instruction copy until destruction.
 pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
     let name = unsafe { name_bytes(p.name) };
-    (p.cuda, p.rocm) = bpftime_attach_common::device_program(name, p.cuda, p.rocm);
+    (p.cuda, p.rocm) = crate::device_program(name, p.cuda, p.rocm);
     (p.fd, p.ticket) = (-1, 0);
     if p.count != 0 {
         return_if!(p.code_len().is_none());
@@ -163,7 +163,7 @@ pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
 pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
     p.reset(true);
     let vm = p.vm.cast::<Vm>();
-    let entry = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
+    let entry = unsafe { vm.as_mut().and_then(|v| sys::load_aot_object(v, data, len)) };
     p.set_native(entry);
     p.loaded = entry.is_some();
     return_if!(p.loaded, 0);

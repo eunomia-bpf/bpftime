@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{Addr, Str};
+use crate::{Addr, Str};
 use core::ffi::CStr;
 
 pub const MAGIC: &[u8; 4] = b"\x7fELF";
@@ -22,13 +22,12 @@ pub fn wrong_arch(h: &[u8]) -> bool {
 /// Read a 2-, 4- or 8-byte little-endian field from a record whose size
 /// has already been checked. Section and symbol tables need not be aligned.
 #[inline(always)]
-pub fn word(b: &[u8], off: usize, width: usize) -> usize {
-    let b = &b[off..];
-    match width {
-        2 => u16::from_le_bytes(*b.first_chunk().unwrap()) as usize,
-        4 => u32::from_le_bytes(*b.first_chunk().unwrap()) as usize,
-        _ => u64::from_le_bytes(*b.first_chunk().unwrap()) as usize,
+pub fn word(bytes: &[u8], off: usize, n: usize) -> usize {
+    let mut buf = [0u8; 8];
+    if let Some(s) = bytes.get(off..off + n) {
+        buf[..n.min(8)].copy_from_slice(&s[..n.min(8)]);
     }
+    usize::from_le_bytes(buf)
 }
 
 /// Section and symbol records both start with a string table offset.
@@ -57,7 +56,7 @@ pub struct DlInfo {
     pub addr: Addr,
 }
 #[cfg(target_os = "linux")]
-pub use crate::raw::{dl_iterate_phdr, dladdr};
+pub use super::raw::{dl_iterate_phdr, dladdr};
 
 pub struct Program {
     pub kind: usize,
@@ -141,8 +140,7 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
         let w = self.width;
         let names = table(&mut self.read, sections.clone().nth(self.names)?, w)?;
         for s in sections {
-            let tail = names.as_ref().get(word(s, 0, 4)..).unwrap_or_default();
-            if let Ok(n) = CStr::from_bytes_until_nul(tail) {
+            if let Some(n) = name(names.as_ref(), s) {
                 visit(n, word(s, 8 + w, w), word(s, 8 + 3 * w, w))
             }
         }

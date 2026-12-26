@@ -6,8 +6,9 @@ use bpftime_attach_common::process_attach_callbacks_suppressed;
 #[cfg(all(target_os = "linux", not(test)))]
 bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
 
+pub(super) use bpftime_runtime::sys::raw::getpid;
+
 unsafe extern "C" {
-    pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     safe fn usleep(us: u32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
@@ -33,10 +34,7 @@ unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
 
 #[cfg(target_os = "linux")]
 fn read_exe(buf: &mut [u8]) -> &[u8] {
-    let path = c"/proc/self/exe".as_ptr();
-    let n = unsafe {
-        bpftime_attach_common::linux!(267, 78, -100isize, path, buf.as_mut_ptr(), buf.len(), 0, 0)
-    };
+    let n = bpftime_runtime::sys::raw::readlink(c"/proc/self/exe", buf);
     buf.get(..n as usize).unwrap_or_default()
 }
 

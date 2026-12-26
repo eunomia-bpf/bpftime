@@ -97,17 +97,8 @@ pub fn local<T>(value: T) -> Result<NonNull<T>, i32> {
     Ok(ptr)
 }
 fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
-    extern "C" {
-        fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    }
-    const FLAGS: i32 = if cfg!(target_os = "linux") {
-        0x22
-    } else {
-        0x1002
-    };
-    let ptr = unsafe { mmap(null_mut(), bytes, 3, FLAGS, -1, 0) };
-    return_if!(ptr as isize == -1, Err(NOMEM));
-    NonNull::new(ptr.cast()).ok_or(NOMEM)
+    let ptr = sys::raw::MappedRegion::writable(bytes)?.leak() as *mut T;
+    NonNull::new(ptr).ok_or(NOMEM)
 }
 pub(super) fn context() -> Ptr {
     return_if!(CTX.users.load(SeqCst) == 0, null_mut());

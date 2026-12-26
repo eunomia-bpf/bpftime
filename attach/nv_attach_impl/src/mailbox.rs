@@ -138,7 +138,7 @@ fn serve(mailbox: &mut Mailbox) {
             let arg = |index: usize| u64::from_ne_bytes(args[index]);
             unsafe { trace_printk(key as u64, len.min(1000).into(), arg(0), arg(1), arg(2)) }
         }
-        14 => ((std::process::id() as u64) << 32) | gettid() as u32 as u64,
+        14 => ((std::process::id() as u64) << 32) | bpftime_runtime::sys::raw::tid() as u32 as u64,
         501 => {
             if let Ok(text) = CStr::from_bytes_until_nul(&mailbox.key[..10000]) {
                 log(2, &text.to_string_lossy());

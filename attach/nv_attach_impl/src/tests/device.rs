@@ -35,13 +35,12 @@ fn mapped_external_kernel_lookup_returns_region_pointer() {
         .unwrap();
     file.write_all(&[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18])
         .unwrap();
-    let base = unsafe { mmap(null_mut(), 4096, 3, 1, file.as_raw_fd(), 0) } as usize;
+    let region = unsafe { MappedRegion::map(0, 4096, 3, 1, file.as_raw_fd()) }.unwrap();
+    let base = region.as_ptr() as usize;
     let _ = std::fs::remove_file("/tmp/bpftime_kv_test");
-    assert_ne!(base, usize::MAX);
     let view = KernelView {
         fd: file.into(),
-        base,
-        bytes: 4096,
+        region: Some(region),
         registered: AtomicU8::new(0),
     };
     let mut scratch = [0xAAu8; 8];

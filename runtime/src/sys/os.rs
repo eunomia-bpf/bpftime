@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: MIT
 use super::{task::PROCESS, EFAULT};
+pub(crate) use crate::sys::raw::{getgid, getpid, getuid, sysconf};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "linux")]
-use {bpftime_attach_common::linux, core::ffi::CStr};
-
-unsafe extern "C" {
-    pub(super) safe fn sysconf(name: i32) -> isize;
-    pub(crate) safe fn getpid() -> i32;
-    pub(crate) safe fn getuid() -> u32;
-    pub(crate) safe fn getgid() -> u32;
-    #[cfg(target_os = "linux")]
-    safe fn getauxval(key: usize) -> usize;
-}
+use {
+    crate::sys::raw::{self as linux, getauxval},
+    core::ffi::CStr,
+};
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     pub(crate) safe fn getprogname() -> crate::Name;
@@ -45,7 +40,7 @@ pub fn local_pid() -> i32 {
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 #[cfg(target_os = "linux")]
 pub(super) fn thread_dead(tid: u32) -> bool {
-    unsafe { linux!(234, 131, local_pid(), tid, 0, 0, 0, 0) == -3 }
+    linux::tgkill(local_pid(), tid, 0) == -3
 }
 
 #[cfg(target_os = "linux")]
@@ -59,7 +54,7 @@ pub(crate) fn single_threaded() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn tid() -> u32 {
-    bpftime_attach_common::sys::tid() as u32
+    crate::sys::raw::tid() as u32
 }
 #[cfg(target_os = "macos")]
 pub fn tid() -> u32 {
@@ -71,12 +66,16 @@ pub fn tid() -> u32 {
 #[cfg(target_os = "linux")]
 pub unsafe fn transfer(pid: i32, local: &[[usize; 2]], remote: [usize; 2], write: bool) -> usize {
     // LP64 iovec pairs. Raw process_vm_readv/writev keep faults out of host errno.
-    let readv = if X86 { 310 } else { 270 };
-    let local_ptr = local.as_ptr() as usize;
-    let remote_ptr = remote.as_ptr() as usize;
-    let args = [pid as usize, local_ptr, local.len(), remote_ptr, 1, 0];
-    let rc = unsafe { super::raw(readv + write as usize, args) };
-    rc.max(0) as usize
+    let nr = (if X86 { 310 } else { 270 }) + usize::from(write);
+    let args = [
+        pid as usize,
+        local.as_ptr() as usize,
+        local.len(),
+        remote.as_ptr() as usize,
+        1,
+        0,
+    ];
+    unsafe { super::raw::raw(nr, args) }.max(0) as usize
 }
 #[inline(always)]
 pub unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, write: bool) -> i64 {
@@ -107,7 +106,7 @@ mod vdso {
     pub(super) static CPU: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn init() {
-        use bpftime_attach_common::elf;
+        use crate::sys::elf;
         let base = getauxval(33) as *const u8; // AT_SYSINFO_EHDR
         return_if!(base.is_null());
         // The kernel supplies the native ELF header and its program table.
@@ -165,7 +164,7 @@ pub fn cpu() -> (i32, u32) {
     let rc = match unsafe { core::mem::transmute::<usize, Option<GetCpu>>(vdso::CPU.load(Relaxed)) }
     {
         Some(f) => unsafe { f(&mut cpu, &mut node, 0) },
-        None => unsafe { linux!(309, 168, &raw mut cpu, &raw mut node, 0, 0, 0, 0) as i32 },
+        None => linux::getcpu(&mut cpu, &mut node),
     };
     return_if!(rc != 0, (-1, 0));
     (cpu as i32, node)
@@ -178,7 +177,7 @@ pub fn clock(id: i32) -> Option<u64> {
         type Clock = unsafe extern "C" fn(i32, &mut [u64; 2]) -> i32;
         match unsafe { core::mem::transmute::<usize, Option<Clock>>(vdso::CLOCK.load(Relaxed)) } {
             Some(f) => unsafe { f(id, &mut ts) },
-            None => unsafe { linux!(228, 113, id, &raw mut ts, 0, 0, 0, 0) as i32 },
+            None => linux::clock_gettime(id, &mut ts),
         }
     };
     #[cfg(target_os = "macos")]
@@ -211,9 +210,8 @@ pub(crate) mod procfs {
     // readlinkat leaves the terminator to the caller. Reject a possibly
     // truncated basename and let a later call retry the lookup.
     pub fn basename(path: &mut [core::ffi::c_char; 4097]) -> Option<usize> {
-        let exe = c"/proc/self/exe".as_ptr();
-        let p = path.as_mut_ptr();
-        let n = unsafe { linux!(267, 78, -100isize, exe, p, 4096, 0, 0) } as usize;
+        let buf = unsafe { core::slice::from_raw_parts_mut(path.as_mut_ptr().cast(), 4096) };
+        let n = linux::readlink(c"/proc/self/exe", buf) as usize;
         return_if!(n >= 4096, None);
         path[n] = 0;
         let slash = path[..n].iter().rposition(|&b| b == b'/' as _);
@@ -223,13 +221,7 @@ pub(crate) mod procfs {
     pub(crate) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
         // Avoid libc cancellation points while holding an async slot.
         let file = linux::OwnedFd::open(path, 0o4000)?; // O_NONBLOCK
-        Some(move |buf: &mut [u8]| loop {
-            match unsafe { linux!(0, 63, file.as_raw(), buf.as_mut_ptr(), buf.len(), 0, 0, 0) } {
-                n if n > 0 => return n as usize,
-                -4 => continue, // EINTR
-                _ => return 0,
-            }
-        })
+        Some(move |buf: &mut [u8]| file.read(buf))
     }
 
     pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
@@ -267,9 +259,9 @@ pub(crate) mod procfs {
 
     #[test]
     fn failed_proc_open_preserves_errno() {
-        let before = unsafe { *crate::sys::errno() };
+        let before = crate::sys::raw::errno();
         let missing = proc_bytes::<16>(c"/proc/self/status/missing");
-        let after = unsafe { *crate::sys::errno() };
+        let after = crate::sys::raw::errno();
         assert!(missing.is_none());
         assert_eq!(before, after);
     }

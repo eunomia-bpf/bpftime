@@ -23,7 +23,7 @@ fn native() -> u64 {
         id as u32
     };
     #[cfg(target_os = "linux")]
-    let tid = bpftime_attach_common::sys::tid() as u32;
+    let tid = crate::sys::raw::tid() as u32;
     (getpid() as u64) << 32 | tid as u64
 }
 
