@@ -47,8 +47,8 @@ static CURRENT: AtomicPtr<Trace> = AtomicPtr::new(null_mut());
 static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(null_mut());
 
 // A delayed syscall may still hold a dispatch head. Keep these bounded
-// targets for the life of the process, just as for delayed trap returns.
-static INSTANCE: Trace = unsafe { core::mem::zeroed() };
+// targets in .bss for the life of the process, just as for delayed trap returns.
+static INSTANCE: Trace = Trace::new();
 /// # Safety
 /// Serialize initialization and teardown of the process-wide trace.
 pub unsafe fn bpftime_trace_start() {
@@ -130,6 +130,12 @@ pub(super) fn with_override(run: impl FnOnce()) -> Option<i64> {
     value.map(|v| v as i64)
 }
 impl Trace {
+    pub(crate) const fn new() -> Self {
+        Self {
+            points: Points::new(),
+            events: [const { AtomicPtr::new(null_mut()) }; EXIT_EVENT + 3],
+        }
+    }
     fn route(&self, key: usize, abi: i32, ptr: *mut Dispatch, primary: bool) {
         if primary {
             self.events[key].store(ptr, Release);

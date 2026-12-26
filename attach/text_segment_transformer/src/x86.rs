@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-use super::{log, variable, Addr};
+use super::{log, Addr};
 use crate::trampoline::COUNT;
 use crate::x86_decode::{next_patch, SLOT};
-use bpftime_attach_common::linux::{mprotect, realpath, write_page, MappedRegion};
+use bpftime_attach_common::linux::{getenv, id, mprotect, write_page, MappedRegion};
 use bpftime_runtime::{return_if, some_or_return};
 use core::{ffi::CStr, slice};
 
@@ -32,7 +32,6 @@ fn fill_slots(page: &mut [u8; LOW_SIZE], jump: &[u8; 13]) {
 // The loader must keep the mappings stable and quiescent during patching.
 #[export_name = "_ZN7bpftime20setup_syscall_tracerEv"]
 pub(super) unsafe extern "C" fn setup_syscall_tracer() -> bool {
-    let path = variable(c"AGENT_SO");
     // push %rax; movabs $handler, %rax; jmp *%rax
     let mut jump = [0x50u8, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
     jump[3..11].copy_from_slice(&(syscall_hooker_asm as Addr as usize).to_le_bytes());
@@ -57,16 +56,14 @@ pub(super) unsafe extern "C" fn setup_syscall_tracer() -> bool {
     log(2, message);
     let base = map.leak(); // Rewritten calls need the trampoline for process lifetime.
 
-    let mut buf = [0; 4096];
-    let excluded = if !path.is_null() && unsafe { realpath(path, &mut buf) }.is_null() {
-        path
-    } else {
-        buf.as_ptr().cast()
-    };
-    let excluded = unsafe { CStr::from_ptr(excluded) };
+    // Match AGENT_SO by inode/device id (handles symlinks without realpath) and path.
+    let path = unsafe { getenv(c"AGENT_SO".as_ptr()) };
+    let excluded = (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) });
+    let excluded_bytes = excluded.map_or(&b""[..], CStr::to_bytes);
+    let excluded_id = excluded.filter(|p| !p.is_empty()).and_then(id);
     let own = setup_syscall_tracer as Addr as usize;
     let skip = syscall_addr as *const u8;
-    let visit = crate::executable::mappings(excluded.to_bytes(), |range, perm| {
+    let visit = crate::executable::mappings(excluded_bytes, excluded_id, |range, perm| {
         let overlaps = range.start < base + LOW_SIZE && range.end > base;
         return_if!(range.contains(&own) || (base != 0 && overlaps));
         let p = range.start as *mut u8;

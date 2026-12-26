@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use crate::{Addr, Str};
+use bpftime_attach_common::linux::{dlmopen, dlopen, dlsym, getenv};
 use bpftime_runtime::*;
 use core::ffi::{c_void, CStr};
 use core::mem::transmute;
@@ -9,8 +10,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 #[cfg(target_arch = "x86_64")]
 #[path = "x86.rs"]
 mod x86;
-
-use bpftime_attach_common::linux::{dlmopen, dlopen, dlsym, getenv};
 
 // Keep the two exported TLS slots even on architectures without a trampoline.
 core::arch::global_asm!(
@@ -39,15 +38,16 @@ bpftime_attach_common::syscall_entry! {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-static HOOK: AtomicPtr<c_void> = AtomicPtr::new(call_orig_syscall as Addr);
-#[cfg(not(target_arch = "x86_64"))]
+// Zero-initialized in .bss; null resolves lazily to call_orig_syscall on x86_64.
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 // Retain the existing LP64 exports for consumers of the original header.
 #[export_name = "_ZN7bpftime13get_call_hookEv"]
 extern "C" fn get_call_hook() -> Addr {
-    HOOK.load(Acquire)
+    let hook = HOOK.load(Acquire);
+    #[cfg(target_arch = "x86_64")]
+    return_if!(hook.is_null(), call_orig_syscall as Addr);
+    hook
 }
 
 #[export_name = "_ZN7bpftime13set_call_hookEPFlllllllllllE"]
@@ -72,31 +72,28 @@ bpftime_attach_common::preload_main!(dlsym, main = MAIN, |_| false, unsafe {
     bpftime_agent_main(c"".as_ptr(), &mut 0)
 });
 
-// The environment is stable during loader setup. Never retain its storage.
-fn variable(name: &CStr) -> Str {
-    unsafe { getenv(name.as_ptr()) }
-}
-
 fn log(level: i32, message: &[u8]) {
-    let output = variable(c"BPFTIME_LOG_OUTPUT");
-    if !output.is_null() && unsafe { *output } != 0 {
+    if env(c"BPFTIME_LOG_OUTPUT", |v| v.is_some_and(|b| !b.is_empty())) {
         unsafe { log_emit(level, message) };
     }
 }
 
+/// # Safety
+/// If non-null, `data` must point to a valid NUL-terminated library path string and
+/// `resident` must be writable.
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
     if !resident.is_null() {
         unsafe { resident.write(1) };
     }
-    let path = match variable(c"AGENT_SO") {
+    let path = match unsafe { getenv(c"AGENT_SO".as_ptr()) } {
         p if !p.is_null() => p,
         _ if !data.is_null() && unsafe { *data } != 0 => data,
         _ => return log(4, b"Missing AGENT_SO"),
     };
     // Preload must share libc with the host to preserve its pthread key slots.
     let injected = MAIN.load(Acquire).is_null();
-    let handle = if injected && variable(c"BPFTIME_AGENT_USE_DLOPEN").is_null() {
+    let handle = if injected && env(c"BPFTIME_AGENT_USE_DLOPEN", |v| v.is_none()) {
         unsafe { dlmopen(-1, path, 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
     } else {
         unsafe { dlopen(path, 2) }
@@ -116,7 +113,7 @@ unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
         unsafe { transmute::<Addr, unsafe extern "C" fn(&mut Addr)>(setup)(&mut hook) };
     }
     set_call_hook(hook);
-    if !variable(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER").is_null() {
+    if env(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER", |v| v.is_some()) {
         log(2, b"Rootless opt-out: skipping text-segment syscall tracer");
     } else {
         #[cfg(target_arch = "x86_64")]
