@@ -106,7 +106,8 @@ pub use handler::{ring::*, storage::*, table::*};
 pub use helper::adapters::*;
 #[cfg(target_os = "linux")]
 pub use helper::iter::{Seq, CAP};
-pub use logger::{level as log_threshold, LogRecord, LogRing, LOG_LEVELS};
+pub(crate) use logger::log_named;
+pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{
     is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
 };
@@ -117,7 +118,7 @@ pub use shm::{
     async_ring::*,
     lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
     segment::{created as bpftime_created, state_mapping},
-    session::rules as async_rules,
+    session::{rules as async_rules, *},
 };
 pub use sys::lock::{init_once, lock, try_with, wait_while, wake};
 pub use sys::platform::{

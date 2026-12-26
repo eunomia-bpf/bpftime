@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
+use super::{pid_set, segment};
 use crate::AsyncRule;
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire};
 pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
 // Decision: runtime only names /dev/shm/<name>; no /tmp lock files.
@@ -64,4 +65,41 @@ impl AsyncRule {
         }
         true
     }
+}
+
+pub fn bpftime_generation() -> u64 {
+    GENERATION.load(Acquire)
+}
+pub fn read_agent_epoch() -> Option<u64> {
+    segment::mapped().map(|h| h.epoch.load(Acquire))
+}
+pub fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
+    segment::mapped().is_none_or(|h| {
+        return_if!(add, pid_set::add(&h.clients, pid));
+        pid_set::remove(&h.clients, pid);
+        true
+    })
+}
+#[cfg(target_os = "linux")]
+impl segment::Header {
+    pub(crate) fn idle(&self) -> bool {
+        !self.servers.iter().chain(&self.clients).any(|slot| {
+            let pid = slot.load(Acquire);
+            pid > 0 && !crate::sys::shm::dead(pid)
+        })
+    }
+}
+// Decision: neither agent nor syscall-server unlinks /dev/shm on exit;
+// open_server_shm (when idle) or bpftime remove owns cleanup.
+pub fn leave_shm(pid: i32, server: bool) {
+    if let Some(h) = segment::mapped() {
+        pid_set::remove(if server { &h.servers } else { &h.clients }, pid);
+    }
+}
+pub fn bpftime_capacity() -> usize {
+    segment::table().len()
+}
+pub fn in_shm(p: *const core::ffi::c_void) -> bool {
+    crate::state_mapping()
+        .is_some_and(|(base, n)| (1..n).contains(&p.addr().wrapping_sub(base.addr())))
 }

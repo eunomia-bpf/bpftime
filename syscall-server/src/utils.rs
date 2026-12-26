@@ -23,7 +23,7 @@ pub(super) fn initialize(pid: i32) -> Option<()> {
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, None);
     if reset {
-        unsafe { bpftime_epoch(true) };
+        bpftime_epoch(true);
     } else {
         message(
             1,
