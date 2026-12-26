@@ -126,6 +126,10 @@ fn log_rotation_locks_the_new_generation() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn configured(v: Option<OsString>, d: impl Into<OsString>) -> OsString {
+    v.filter(|t| !t.is_empty()).unwrap_or_else(|| d.into())
+}
+
 #[test]
 fn default_log_output() {
     let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
