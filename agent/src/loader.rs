@@ -21,7 +21,6 @@ unsafe extern "C" {
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn prctl(opt: i32, ...) -> i32;
-    fn readlink(path: Args, buf: *mut u8, len: usize) -> isize;
     static program_invocation_short_name: Args;
 }
 
@@ -35,7 +34,10 @@ unsafe fn cstr<'a>(p: Args) -> Option<&'a CStr> {
 
 #[cfg(target_os = "linux")]
 fn read_exe(buf: &mut [u8]) -> &[u8] {
-    let n = unsafe { readlink(c"/proc/self/exe".as_ptr(), buf.as_mut_ptr(), buf.len()) };
+    let path = c"/proc/self/exe".as_ptr();
+    let n = unsafe {
+        bpftime_attach_common::linux!(267, 78, -100isize, path, buf.as_mut_ptr(), buf.len(), 0, 0)
+    };
     buf.get(..n as usize).unwrap_or_default()
 }
 
@@ -61,13 +63,28 @@ static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
 fn dlopen_hook(ctx: Ptr, arm: bool) {
     // Zero-initialized in .bss: 0 means no hook installed, `id + 1` stores the active hook id.
+    const SHIFT: u32 = usize::BITS / 2;
+    const MASK: usize = (1usize << SHIFT) - 1;
     static HOOKS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+    static EPOCH: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn on_dlopen(phase: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
         let phase = phase as usize;
-        let state = some_or_return!(unsafe { helper_tls().as_mut() }, 0);
-        let st = state.dlopen_state;
-        state.dlopen_state = [st | 1, st << 1, (st >> 1) & !1, 0][phase.min(3)];
-        let fire = phase == 3 || (phase == 2 && (st & 2) != 0 && state.dlopen_state == 0);
+        let fire = if phase == 4 {
+            true
+        } else {
+            let state = some_or_return!(unsafe { helper_tls().as_mut() }, 0);
+            let epoch = EPOCH.load(Acquire) & MASK;
+            let raw = state.dlopen_state;
+            let st = if raw >> SHIFT == epoch { raw & MASK } else { 0 };
+            let next = match phase {
+                1 => st | 1,
+                2 => (st << 1) & MASK,
+                3 => (st >> 1) & !1,
+                _ => return 0,
+            };
+            state.dlopen_state = (epoch << SHIFT) | next;
+            phase == 3 && (st & 2) != 0 && next == 0
+        };
         if fire && ACTIVE.load(Acquire) == getpid() {
             // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
             run(UPDATING, || {
@@ -78,8 +95,10 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
         0
     }
     return_if!(!cfg!(target_os = "linux") || ctx.is_null());
+    return_if!(!arm && HOOKS[0].load(Acquire) == 0);
     with_backend_ops(ctx, 7, |ops, obj| {
         let disarm = || {
+            EPOCH.fetch_add(1, Release);
             let Some(detach) = ops.detach else { return };
             for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
                 _ = unsafe { detach(obj, raw - 1) };
@@ -97,11 +116,12 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
         // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
         let catch = find(c"_dl_catch_exception");
         let specs: &[_] = if catch.is_null() {
-            &[(open, 7, 3)]
+            &[(open, 7, 4)]
         } else {
-            &[(open, 6, 0), (catch, 6, 1), (catch, 7, 2)]
+            &[(open, 6, 1), (catch, 6, 2), (catch, 7, 3)]
         };
         let attach = some_or_return!(ops.attach);
+        EPOCH.fetch_add(1, Release);
         for (i, &(target, ty, phase)) in specs.iter().enumerate() {
             let id = unsafe { attach(obj, on_dlopen, phase as Ptr, target, ty) };
             return_if!(id < 0, disarm());
