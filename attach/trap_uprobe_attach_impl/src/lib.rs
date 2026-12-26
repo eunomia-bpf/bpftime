@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_attach_common::linux::MappedRegion;
-use bpftime_attach_common::{register_helpers, Addr as Ptr};
+use bpftime_attach_common::{linux::MappedRegion, register_helpers, Addr as Ptr};
 #[cfg(test)]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
@@ -15,6 +14,7 @@ mod arch;
 mod os;
 mod patch;
 mod signal;
+mod state;
 
 const ENTRY: i32 = UPROBE_TYPES[0];
 const RETURN: i32 = UPROBE_TYPES[1];
@@ -29,7 +29,6 @@ static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
-// Signal dispositions and continuation records outlive detach.
 #[allow(unsafe_code)]
 fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
     Ok(unsafe { bpftime_runtime::local(value)?.as_ref() })
@@ -49,9 +48,8 @@ mod audit;
 #[allow(unsafe_code)]
 extern "C" fn set_result(value: u64) -> u64 {
     unsafe {
-        use bpftime_runtime::bpftime_callback_state;
-        let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
-        let cb = &state.override_cb;
+        let s = bpftime_runtime::bpftime_callback_state();
+        let cb = &some_or_return!(s.as_ref(), -os::EINVAL as u64).override_cb;
         some_or_return!(cb.set, -os::EINVAL as u64)(cb.data, 0, value);
     }
     0
@@ -61,50 +59,43 @@ extern "C" fn set_result(value: u64) -> u64 {
 /// Register once with a live, exclusive attachment context.
 #[allow(unsafe_code)]
 pub unsafe fn register(ctx: Ptr) -> i32 {
-    use bpftime_attach_common::uprobe::bpftime_uprobe_parse;
-    unsafe {
-        Ops {
-            attach: Some(bpftime_trap_arm),
-            detach: Some(bpftime_trap_remove),
-            parse: Some(bpftime_uprobe_parse),
-            signal: true,
-            helpers: Some(signal::helpers),
-            ..Ops::default()
-        }
-        .install(ctx, &UPROBE_TYPES, ctx, Some(|| {}))
-    }
+    let ops = Ops {
+        attach: Some(bpftime_trap_arm),
+        detach: Some(bpftime_trap_remove),
+        parse: Some(bpftime_attach_common::uprobe::bpftime_uprobe_parse),
+        signal: true,
+        helpers: Some(signal::helpers),
+        ..Ops::default()
+    };
+    unsafe { ops.install(ctx, &UPROBE_TYPES, ctx, Some(|| {})) }
 }
 
 #[cfg_attr(trap_fixture, no_mangle)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    return_if!(
-        addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
-        -os::EINVAL
-    );
+    let bad = addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty);
+    return_if!(bad, -os::EINVAL);
     if let Err(e) = signal::install() {
         return e;
     }
-    // A failed permission restore can leave only a retryable removal.
-    // Check before Points can share the site, even for the same probe type.
     let old = code_for(addr as usize);
-    return_if!(
-        old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
-        -os::EIO
-    );
-    let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
-        if let Some(kind) = previous {
-            return (
-                if ty.max(kind) >= OVERRIDE {
-                    -os::EEXIST
-                } else {
-                    0
-                },
-                false,
-            );
+    let retry = old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null());
+    return_if!(retry, -os::EIO);
+    let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, prev: Option<i32>| {
+        if let Some(k) = prev {
+            return (-os::EEXIST * i32::from(ty.max(k) >= OVERRIDE), false);
         }
-        let rc = unsafe { Code::prepare(addr as usize, old) }
-            .and_then(|c| unsafe { slot.insert(c).write(from_ref(calls).cast_mut()) });
+        let rc = (|| unsafe {
+            let c = if let Some(c) = old.filter(|c| c.armed.get()) {
+                c
+            } else {
+                if let Some(c) = old.filter(|c| c.dirty.get()) {
+                    c.write(null_mut())?;
+                }
+                Code::install(addr as usize, old, patch::decode(addr as usize)?)?
+            };
+            slot.insert(c).write(from_ref(calls).cast_mut())
+        })();
         (rc.err().unwrap_or(0), false)
     };
     unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)

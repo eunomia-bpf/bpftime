@@ -5,7 +5,6 @@ pub(crate) type Gprs = [u64; 23];
 pub(crate) type Word = core::sync::atomic::AtomicU8;
 pub(crate) const ALIGN: usize = 1;
 pub(crate) const BREAK: u32 = 0xcc;
-
 pub(crate) const PC: usize = 16;
 pub(crate) const SP: usize = 15;
 pub(crate) const RESULT: usize = 13;
@@ -24,18 +23,16 @@ pub(crate) fn snapshot(r: Gprs) -> Regs {
 
 // Only relocate complete, position-independent entry instructions.
 pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
-    let bytes = word.to_le_bytes();
-    let prefix = usize::from(matches!(bytes[0], 0x40..=0x4f));
-    let len = match bytes[prefix] {
-        0x50..=0x57 | 0x90 => prefix + 1,
+    let b = word.to_le_bytes();
+    let p = usize::from(matches!(b[0], 0x40..=0x4f));
+    let len = match b[p] {
+        0x50..=0x57 | 0x90 => p + 1,
         op @ (0x31 | 0x33 | 0x83 | 0x85 | 0x89 | 0x8b | 0x8d | 0xc1) => {
-            // RIP-relative, no base and disp32 forms cannot fit in four bytes.
-            // LEA without a memory operand is invalid even when it fits.
-            crate::return_if!(op == 0x8d && bytes[prefix + 1] >= 0xc0, None);
-            let end = bpftime_attach_common::modrm_end(&bytes, prefix + 1)?;
-            end + usize::from(matches!(op, 0x83 | 0xc1))
+            // RIP-relative, no base and disp32 forms cannot fit in four bytes; LEA needs memory.
+            crate::return_if!(op == 0x8d && b[p + 1] >= 0xc0, None);
+            bpftime_attach_common::modrm_end(&b, p + 1)? + usize::from(matches!(op, 0x83 | 0xc1))
         }
-        _ if bytes == [0xf3, 0x0f, 0x1e, 0xfa] => 4,
+        _ if b == [0xf3, 0x0f, 0x1e, 0xfa] => 4,
         _ => return None,
     };
     Some((len, false))
@@ -43,7 +40,7 @@ pub(crate) fn decode(word: u32) -> Option<(usize, bool)> {
 
 #[test]
 fn compiler_prologues() {
-    let decode_bytes = |bytes: &[u8]| crate::patch::instruction(bytes.len(), |i| bytes[i]);
+    let decode_bytes = |bytes: &[u8]| super::instruction(bytes.len(), |i| bytes[i]);
     for bytes in [
         &[0x48, 0x8d, 0x04, 0x7e][..], // simple_add: lea rax, [rsi+rdi*2]
         &[0x48, 0x8d, 0x47, 1],        // late target: lea rax, [rdi+1]
