@@ -151,6 +151,14 @@ impl Backend {
     }
 }
 
+pub fn with_backend_ops<T>(ctx: Ptr, ty: i32, f: impl FnOnce(Ops, Ptr) -> T) -> Option<T> {
+    with_attach_writer(|| {
+        let b = backend(ty).filter(|_| live(ctx))?;
+        Some(f(b.ops, b.object))
+    })
+    .flatten()
+}
+
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
     CTX.readers.with_lease(|| {
