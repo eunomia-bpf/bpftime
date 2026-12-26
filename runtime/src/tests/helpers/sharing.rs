@@ -114,7 +114,7 @@ fixture!(
         p.name = c"tail".as_ptr();
         let exec = execution_tls().unwrap();
         assert!(exec.enter(true));
-        let enqueue = || crate::prog::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
+        let enqueue = || crate::prog::tail::offload(&p, b"tail", &code.to_ne_bytes(), Some(1), 4);
         assert!(enqueue());
         let frame = &ring_slot(bpftime_async_ring(), exec.slot.get())
             .as_ref()
