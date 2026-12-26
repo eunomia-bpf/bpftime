@@ -48,17 +48,14 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
     }
 
     let manager = Manager::new(unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer });
+    // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
     #[cfg(target_os = "linux")]
     unsafe {
-        // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
-        extern "C" {
-            fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
-            #[cfg(target_arch = "aarch64")]
-            fn gum_module_registry_obtain() -> Ptr;
-        }
-        gum_memory_query_protection(ctx, &mut 0);
-        #[cfg(target_arch = "aarch64")]
-        gum_module_registry_obtain();
+        entry::gum_memory_query_protection(ctx, &mut 0);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    unsafe {
+        entry::gum_module_registry_obtain();
     }
 
     let m = MANAGER.0.get().cast::<Manager>();
@@ -109,11 +106,9 @@ impl Manager {
 #[allow(unsafe_code)]
 impl Drop for Manager {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.points.clear(None, |h| h.disarm(self.gum.0, None));
-            if entry::gum_interceptor_flush(self.gum.0) != 0 {
-                self.points.reclaim(|_| 0);
-            }
+        let _ = unsafe { self.points.clear(None, |h| h.disarm(self.gum.0, None)) };
+        if unsafe { entry::gum_interceptor_flush(self.gum.0) } != 0 {
+            unsafe { self.points.reclaim(|_| 0) };
         }
     }
 }
