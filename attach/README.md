@@ -95,7 +95,12 @@ excluding all target-page execution, parked calls, signal handlers and
 pending returns. Otherwise leave disabled patches resident.
 
 Entry-only calls reserve no return frame. Adding a leave probe enables
-return tracking without repatching. Nonlocal unwinding through a pending
-return probe is unsupported. On x86, active shadow stacks prevent installing
-return probes.
+return tracking without repatching. The target sees its original stack pointer
+and stack arguments. The return trampoline uses a zero-size frame. DWARF
+walkers recover the caller through the saved `r15` (x86-64) or `x28` (AArch64).
+Walkers that track only SP, FP and PC cannot evaluate that rule. The inline
+stack helpers resolve pending returns from thread-local storage.
+
+Nonlocal unwinding through a pending return probe is unsupported. On x86,
+active shadow stacks prevent installing return probes.
 See the [integration limits](../third_party/bpftime-inline-hook/docs/bpftime-integration.md).
