@@ -1,11 +1,6 @@
 #![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
-use crate::{
-    device,
-    mailbox::*,
-    maps,
-    passes::{self, Compiler},
-};
+use crate::{device, mailbox::*, maps, passes};
 use bpftime_attach_common::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
@@ -65,24 +60,14 @@ const SIMPLE: &CStr =
     c".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry probe() { ret; }\n";
 #[test]
 fn compiler_recovers_from_invalid_input() {
-    unsafe {
-        let api = Compiler::load().unwrap();
-        let h = (api.create)();
-        assert_ne!(h, 0);
-        let _compiler = crate::OnDrop(|| (api.destroy)(h));
-        for src in [SIMPLE, c"invalid", SIMPLE] {
-            let ok = src == SIMPLE;
-            let rc = (api.compile)(h, src.as_ptr(), [c"--gpu-name=sm_75".as_ptr()].as_ptr(), 1);
-            let (mut p, mut n) = (null(), 0);
-            assert_eq!((api.program)(h, &mut p, &mut n), 0);
-            assert_eq!(rc == 0, ok);
-            assert_eq!(CStr::from_ptr((api.error)(h)).is_empty(), ok);
-            if ok {
-                assert!(n >= MAGIC.len());
-                assert_eq!(std::slice::from_raw_parts(p, MAGIC.len()), MAGIC)
-            } else {
-                assert_eq!(n, 0)
-            }
+    for src in [SIMPLE, c"invalid", SIMPLE] {
+        let elf = passes::compile_cubin(src.to_bytes(), "sm_75", false);
+        if src == SIMPLE {
+            let bytes = elf.unwrap();
+            assert!(bytes.len() >= MAGIC.len());
+            assert_eq!(&bytes[..MAGIC.len()], MAGIC);
+        } else {
+            assert!(elf.is_none());
         }
     }
 }
@@ -110,8 +95,7 @@ fn compile_map_lookup_program() {
     let ptx = std::str::from_utf8(&code).unwrap();
     assert!(ptx.contains(".visible .entry bpf_main"));
     assert!(!ptx.contains(".visible .func bpf_main"));
-    let compiler = Compiler::load().unwrap();
-    assert!(compiler.build(&code, "sm_75", false).is_some());
+    assert!(passes::compile_cubin(&code, "sm_75", false).is_some());
 }
 
 fn create(fd: i32, attr: MapAttr) -> i32 {
@@ -172,7 +156,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert!(pid >= 0);
         if pid == 0 {
             bpftime_destroy_global_shm();
-            if crate::kernel::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+            if crate::device::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
                 _exit(1)
             }
             bpftime_initialize_global_shm(1);
@@ -353,8 +337,8 @@ unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
 #[test]
 fn bundled_passes_select_and_patch_only_matching_kernels() {
     use passes::{Pipeline, Probe};
-    let mut pipeline = Pipeline::new(Compiler::load().unwrap());
-    let select = |ty, name| pipeline.select(ty, name).unwrap();
+    let mut pipeline = Pipeline::default();
+    let select = |ty, name| passes::select(ty, name).unwrap();
     let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
     assert_ne!(entry, capture);
     assert_ne!(entry, ret);

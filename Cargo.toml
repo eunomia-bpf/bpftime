@@ -16,7 +16,6 @@ members = [
     "syscall-server",
     "vm/vm-core",
     "tools/build",
-    "attach/common/host",
     "tools/cli",
     "attach/common",
     "attach/frida_uprobe_attach_impl",

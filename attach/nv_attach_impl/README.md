@@ -130,10 +130,7 @@ These variables are read at process startup (no rebuild required).
 
 #### PTX Pass Pipeline
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BPFTIME_PTXPASS_LIBRARIES` | _(bundled default paths)_ | Colon-separated list of PTX-pass shared library (`.so`) paths. When set, overrides the default pass libraries. Example: `BPFTIME_PTXPASS_LIBRARIES=/path/to/libptxpass_kprobe_entry.so:/path/to/libptxpass_kretprobe.so`. |
-| `BPFTIME_PTX_COMPILER_LIB` | _(bundled default path)_ | Path to the PTX compiler shared library (`libnv_attach_impl_ptx_compiler.so`). When set to a non-empty value, it fully overrides the default bundled path; unset or empty keeps the default. Use it together with `BPFTIME_PTXPASS_LIBRARIES` when the build-time absolute paths are not valid at runtime (for example, relocated or containerized deployments). |
+Built-in PTX passes (`pass/src/lib.rs`) and `libnvptxcompiler_static` are linked directly in-process (no external `.so` pass or compiler libraries are loaded at runtime; see `README-passes.md`).
 
 #### GDRCopy Tuning (host-side GPU map reads)
 
