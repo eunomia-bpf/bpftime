@@ -64,14 +64,10 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
         return 0;
     }
     // Nested calls share the thread state. Keep only the program borrowed.
-    let mut cur = unsafe { cache.as_ref() }.map_or(core::ptr::null(), |h| h.cast::<ProgState>());
-    while let Some(cached) = unsafe { cur.as_ref() } {
-        if cached.fd == fd && cached.ticket == fd_ticket(fd) {
-            break;
-        }
-        cur = cached.next.cast();
-    }
-    let mut target = (!cur.is_null()).then_some(cur.cast_mut()).ok_or(fd);
+    let head = unsafe { cache.as_ref() }.and_then(|h| unsafe { h.cast::<ProgState>().as_ref() });
+    let cached = core::iter::successors(head, |p| unsafe { p.next.cast::<ProgState>().as_ref() })
+        .find(|p| p.fd == fd && p.ticket == fd_ticket(fd));
+    let mut target = cached.map(|p| core::ptr::from_ref(p).cast_mut()).ok_or(fd);
     if target.is_err() && (!cache.is_null() || attached_program(fd, |_| ()).is_none()) {
         return_if!(sys::task::active(), -1);
         let next = some_or_return!(unsafe { create_program(fd).as_mut() }, -1);
@@ -86,19 +82,18 @@ pub unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     0
 }
 
-/// # Safety
-/// `ctx` must be readable for `n` bytes when `n != 0`, and `p.name` must be valid.
-pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, flags: u8) -> bool {
+/// Enqueue a validated context slice onto the async tail-call ring.
+/// Caller slices keep context and program name bounds safe outside `unsafe`.
+pub(crate) fn offload(p: &ProgState, name: &[u8], ctx: &[u8], idx: Option<i32>, flags: u8) -> bool {
     return_if!(!sys::task::SUPPORTED || flags & 4 == 0, false);
-    return_if!(p.fd < 0 || n > 320 || (ctx.is_null() && n != 0), false);
+    return_if!(p.fd < 0 || ctx.len() > 320, false);
     let cpu = some_or_return!(platform::tls(), false);
     // Replay owns the original sample and stack until the nested chain returns.
     let state = some_or_return!(unsafe { tls().as_ref() }, false);
     return_if!(!state.sample.is_null() || state.pushing, false);
     let depth = state.depth;
     let ring = some_or_return!(sys::shm::ring(), false);
-    if let Some(idx) = index {
-        let name = unsafe { name_bytes(p.name) };
+    if let Some(idx) = idx {
         let rules = ring.rules.iter().take(ring.rule_count as usize);
         // Count every matching rule, even after a previous rule fired.
         let mut triggered = false;
@@ -124,36 +119,35 @@ pub unsafe fn offload(p: &ProgState, ctx: Ptr, n: usize, index: Option<i32>, fla
         .filter(|(_, (_, ready, _))| ready.load(Acquire) == 0);
     if let Some((slot, (_, ready, executing))) = slot {
         let (id, cookie, fsbase) = (local_identity(), callback(false), sys::task::tp());
+        let (mut stack_rsp, mut stack_len) = (0, 0);
+        #[cfg(target_os = "linux")]
+        if let Some(word) = (flags & 8 != 0 && ring.max_stack_bytes != 0)
+            .then(|| ctx.get(SP_INDEX * 8..SP_INDEX * 8 + size_of::<usize>()))
+            .flatten()
+        {
+            // The saved SP fits in ctx. Only the kernel reads the user stack.
+            stack_rsp = usize::from_ne_bytes(word.try_into().unwrap_or_default());
+            let max = ring.max_stack_bytes as usize;
+            let cache = PROCESS.fork_ready.load(Relaxed);
+            let len = unsafe { tls().as_mut() }
+                .map_or(0, |t| t.stack.bytes(stack_rsp, fsbase as usize, max, cache));
+            let dst = ring_stack(ring.offset(0).cast(), i) as usize;
+            if len > 0 && unsafe { sys::os::probe_copy(0, dst, stack_rsp, len, false) } == 0 {
+                stack_len = len as u32;
+            }
+        }
         let s = unsafe { &raw mut (*slot).frame };
         unsafe {
-            if n != 0 {
-                copy_nonoverlapping(ctx.cast(), (*s).ctx_buf.as_mut_ptr(), n);
-            }
-            (*s).ctx_len = n as u32;
+            copy_nonoverlapping(ctx.as_ptr(), (*s).ctx_buf.as_mut_ptr(), ctx.len());
+            (*s).ctx_len = ctx.len() as u32;
             ((*s).target_prog_fd, (*s).target_ticket) = (p.fd, p.ticket);
             ((*s).pid, (*s).tid) = ((id >> 32) as i32, id as i32);
-            (*s).tail_call_depth = if index.is_some() { depth as u8 } else { 0 };
+            (*s).tail_call_depth = if idx.is_some() { depth as u8 } else { 0 };
             (*s).ktime_ns = clock(sys::os::MONOTONIC);
             comm((*s).comm.as_mut_ptr(), 16);
             ((*s).attach_cookie, (*s).has_cookie) = (cookie.unwrap_or(0), cookie.is_some() as u8);
             ((*s).func_ip, (*s).fsbase) = (callback(true).unwrap_or(0), fsbase);
-            ((*s).stack_len, (*s).stack_rsp) = (0, 0);
-        }
-        #[cfg(target_os = "linux")]
-        if flags & 8 != 0 && ring.max_stack_bytes != 0 && n >= (SP_INDEX + 1) * 8 {
-            // The saved SP fits in ctx. Only the kernel reads the user stack.
-            let sp = unsafe { ctx.cast::<usize>().add(SP_INDEX).read_unaligned() };
-            unsafe { (*s).stack_rsp = sp };
-            let (cache, max) = (
-                PROCESS.fork_ready.load(Relaxed),
-                ring.max_stack_bytes as usize,
-            );
-            let len = unsafe { tls().as_mut() }
-                .map_or(0, |t| t.stack.bytes(sp, fsbase as usize, max, cache));
-            let stack = ring_stack(ring.offset(0).cast(), i);
-            if len > 0 && unsafe { sys::os::probe_copy(0, stack as usize, sp, len, false) } == 0 {
-                unsafe { (*s).stack_len = len as u32 };
-            }
+            ((*s).stack_len, (*s).stack_rsp) = (stack_len, stack_rsp);
         }
         executing.store(0, Relaxed);
         ready.swap(1, AcqRel);
