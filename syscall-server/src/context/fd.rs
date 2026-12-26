@@ -187,7 +187,7 @@ pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     if !kernel() && is_map(fd) {
         return_if!(fd == to || flags & !CLOEXEC != 0, -EINVAL);
         return_if!(to < 0, -EBADF);
-        return unsafe { bpftime_map_dup3(fd, to, flags, host_dup3) };
+        return bpftime_map_dup3(fd, to, flags, host_dup3);
     }
     host_dup3(fd, to, flags, null_mut())
 }

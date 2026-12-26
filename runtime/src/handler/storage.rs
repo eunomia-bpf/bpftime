@@ -36,20 +36,25 @@ pub struct DeviceHooks {
     pub release: unsafe fn(crate::Ptr),
 }
 
-// Registration copies the callbacks before use. Never retain a caller's table.
-static mut OPS: [Option<MapOps>; MAP_TYPE_MAX as usize] = [None; MAP_TYPE_MAX as usize];
+#[cfg(test)]
+struct OpsTable(core::cell::UnsafeCell<[Option<MapOps>; MAP_TYPE_MAX as usize]>);
+#[cfg(test)]
+unsafe impl Sync for OpsTable {}
+#[cfg(test)]
+static OPS: OpsTable = OpsTable(core::cell::UnsafeCell::new([None; MAP_TYPE_MAX as usize]));
 #[cfg(test)]
 pub(crate) unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
-    return_if!(!(0..MAP_TYPE_MAX).contains(&ty), -1);
-    unsafe { OPS[ty as usize] = Some(ops) };
+    let slot = some_or_return!(unsafe { (*OPS.0.get()).get_mut(ty as usize) }, -1);
+    *slot = Some(ops);
     0
 }
 fn ops(p: &MapPlan) -> Option<MapOps> {
     return_if!(p.backend == DEVICE_MAP, device().map(|d| d.maps));
-    return_if!(p.backend != EXTENSION, None);
-    return_if!(!(0..MAP_TYPE_MAX).contains(&p.ty), None);
-    // SAFETY: registration excludes dispatch. Copy only a checked slot.
-    unsafe { OPS[p.ty as usize] }
+    #[cfg(test)]
+    if p.backend == EXTENSION {
+        return unsafe { (*OPS.0.get()).get(p.ty as usize).copied().flatten() };
+    }
+    None
 }
 pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Result<(), i32> {
     if h.id < 0 {
@@ -142,16 +147,16 @@ fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
         destroy()
     }
 }
-pub(crate) unsafe fn release_map(m: View<'_, Slab>) {
+pub(crate) fn release_map(m: View<'_, Slab>) {
     // The final reference exclusively owns the backend allocation and its locks.
-    release_ref(&m.refs, || unsafe {
+    release_ref(&m.refs, || {
         if m.plan.backend == KERNEL_USER_ARRAY {
-            kernel().map_or((), |k| (k.drop)(m.plan.ty, m.data().cast()))
+            kernel().map_or((), |k| unsafe { (k.drop)(m.plan.ty, m.data().cast()) })
         } else if m.plan.backend == DEVICE_MAP && m.plan.bytes != 0 {
             // Descriptors and links share the same view until the last release.
-            device().map_or((), |d| (d.destroy)(m.data()))
+            device().map_or((), |d| unsafe { (d.destroy)(m.data()) })
         } else if let Some(free) = ops(&m.plan).and_then(|o| o.free) {
-            free(m.plan.id)
+            unsafe { free(m.plan.id) }
         }
         m.discard();
     });
@@ -380,11 +385,10 @@ static DEVICE: AtomicPtr<DeviceHooks> = AtomicPtr::new(null_mut());
 /// must be consumed only by its matching destroy or release callback.
 pub unsafe fn install_device_hooks(hooks: &'static DeviceHooks) -> bool {
     let ptr = core::ptr::from_ref(hooks).cast_mut();
-    // Repeated polls only need a load once the backend is registered.
-    let current = DEVICE.load(Acquire);
-    return_if!(!current.is_null(), current == ptr);
-    let installed = DEVICE.compare_exchange(current, ptr, Release, Acquire);
-    installed.err().is_none_or(|p| p == ptr)
+    DEVICE
+        .compare_exchange(null_mut(), ptr, Release, Acquire)
+        .err()
+        .is_none_or(|p| p == ptr)
 }
 pub(crate) fn device() -> Option<&'static DeviceHooks> {
     // The first static table stays installed through context teardown.
