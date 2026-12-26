@@ -10,13 +10,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
-#include <fcntl.h>
 #include "preload_test.h"
+#ifdef __x86_64__
+#include "raw_syscall.h"
+#endif
 #include <limits.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
 
 enum fd_kind { SYNTHETIC, EVENTFD };
 
@@ -105,22 +104,30 @@ static int trigger_synthetic_file_caching(void)
 	REQUIRE_IO(fgets(buf, sizeof(buf), fp) || !ferror(fp), "fgets", 18);
 	fclose(fp);
 	// LFS callers such as libbpf use the 64-bit names.
-	fd = open64(type, flags);
-	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 19);
-	close(fd);
-	fd = openat64(AT_FDCWD, type, flags);
-	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 20);
-	close(fd);
+	int fds[] = { open64(type, flags), openat64(AT_FDCWD, type, flags) };
+	for (int i = 0; i < 2; i++) {
+		REQUIRE(fds[i] >= 0 && fd_matches(fds[i], SYNTHETIC), 19 + i);
+		close(fds[i]);
+	}
 	return 0;
 }
 
 static int check_perf_dummy_passthrough(void)
 {
 	int fd = software_event(.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1);
-	if (fd >= 0) {
-		REQUIRE(!fd_matches(fd, EVENTFD), 21, close(fd));
-		close(fd);
-	}
+	REQUIRE(fd >= 0, 21);
+#ifdef __x86_64__
+	struct perf_event_attr dummy = {
+		.type = PERF_TYPE_SOFTWARE, .size = sizeof(dummy),
+		.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1,
+	};
+	long host = kernel_call(__NR_perf_event_open, (long)&dummy, -1, 0, -1, 0, 0);
+	if (host >= 0)
+		close((int)host);
+	REQUIRE(host >= 0 || host == -EPERM || host == -EACCES, 24, close(fd));
+	REQUIRE(fd_matches(fd, EVENTFD) == (host < 0), 21, close(fd));
+#endif
+	close(fd);
 
 	fd = software_event(.config = PERF_COUNT_SW_BPF_OUTPUT, .sample_type = PERF_SAMPLE_RAW);
 	REQUIRE(fd >= 0, 22);
@@ -131,14 +138,12 @@ static int check_perf_dummy_passthrough(void)
 
 static int trigger_perf_mmap(void)
 {
-	int fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK,
-				    .sample_type = PERF_SAMPLE_RAW);
+	int fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK, .sample_type = PERF_SAMPLE_RAW);
 	REQUIRE_IO(fd >= 0, "perf_event_open", 2);
 	size_t length = (size_t)getpagesize() + 8 * 1024 * 1024;
 	/* The interposer must not leak the caller's stale errno on failure. */
 	errno = E2BIG;
-	void *buffer =
-		mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	void *buffer = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	REQUIRE(buffer == MAP_FAILED && errno == ENOMEM, 3,
 		fprintf(stderr, "mmap=%p errno=%d\n", buffer, errno));
 	return 0;
@@ -157,10 +162,7 @@ static int check_agent_dlopen(void)
 	REQUIRE(path, 107);
 	/* Resolve every dependency now, as a profiler loading a tool would. */
 	void *agent = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	if (agent == NULL) {
-		fprintf(stderr, "dlopen agent: %s\n", dlerror());
-		return 108;
-	}
+	REQUIRE(agent, 108, fprintf(stderr, "dlopen agent: %s\n", dlerror()));
 	REQUIRE(dlsym(agent, "bpftime_agent_main"), 109);
 	REQUIRE(check_sigusr1_default() == 100, 110);
 	REQUIRE(!dlclose(agent), 111);

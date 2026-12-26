@@ -92,10 +92,7 @@ const PMUS: [&Pmu; 4] = [&UPROBE, &URET, &KPROBE, &KRET];
 const TRACE: &[u8] = b"/sys/kernel/tracing/";
 const DEBUG: &[u8] = b"/sys/kernel/debug/tracing/";
 const BASE: u32 = 0x40000000;
-const fn syscall_entry(nr: u32) -> u32 {
-    BASE + 2 * (nr + 1)
-}
-pub(super) const BPF_ENTRY: u32 = syscall_entry(BPF as u32);
+pub(super) const BPF_ENTRY: u32 = BASE + 2 * (BPF as u32 + 1);
 
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
@@ -121,9 +118,8 @@ fn syscall_id(event: &[u8]) -> Option<u32> {
         let mut rows = table.lines().filter_map(|line| line.split_once(' '));
         number(rows.find(|(n, _)| n.as_bytes() == key)?.1.as_bytes())
     };
-    let alias = (name == b"umount").then_some(b"umount2".as_slice());
-    let nr = lookup(name).or_else(|| alias.and_then(lookup))?;
-    (nr < (i32::MAX as u32 - BASE) / 2 - 1).then(|| syscall_entry(nr) + exit)
+    let nr = lookup(name).or_else(|| (name == b"umount").then(|| lookup(b"umount2")).flatten())?;
+    (nr < (i32::MAX as u32 - BASE) / 2 - 1).then(|| BASE + 2 * (nr + 1) + exit)
 }
 pub(super) fn content(path: &CStr, writable: bool, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
@@ -227,8 +223,7 @@ fn write(fd: &Fd, mut bytes: &[u8]) -> Option<()> {
 // Rewrite complete lines in bounded chunks. A partial read must never
 // publish a truncated symbol table.
 fn symbols(src: &Fd, prefix: &[u8], dst: &Fd) -> Option<()> {
-    let mut next = 0xffffffff81010000;
-    let mut buf = [0; 8192];
+    let (mut next, mut buf) = (0xffffffff81010000, [0; 8192]);
     buf.get_mut(..prefix.len())?.copy_from_slice(prefix);
     let mut left = prefix.len();
     while left < buf.len() {

@@ -17,11 +17,8 @@
 #include <stdio.h>
 #if defined(__linux__) && defined(__x86_64__)
 #include <errno.h>
-#include <fcntl.h>
 #include "raw_syscall.h"
-#include <stdlib.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -95,14 +92,14 @@ int main(int argc, char **argv)
 				int native_error = errno;
 				int redirected = trace_open(syscall, paths[i], flags[j]);
 				ok &= (native >= 0) == (redirected >= 0);
-				if (native < 0) ok &= native_error == errno;
-				else raw_close(native);
+				ok &= native >= 0 || native_error == errno;
+				if (native >= 0) raw_close(native);
 				if (redirected >= 0) close(redirected);
 			}
 		}
 		CHECK(tracefs_syscall_native_write, ok);
 		printf("SUMMARY failures=%d\n", failures);
-		return failures == 0 ? 0 : 1;
+		return failures != 0;
 	}
 	/* Query the active mode directly, including inherited filters. */
 	long mode = raw_syscall(__NR_prctl, PR_GET_SECCOMP, 0, 0, 0, 0, 0);
