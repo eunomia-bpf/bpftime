@@ -138,7 +138,7 @@ Per-call latency (ns) across three uprobe backends.  Lower is better.
 | `src/lib.rs`, `src/patch.rs` | Probe registration, code patches and page permissions |
 | `../common/src/target.rs` | Target parsing (`addr` or `module:offset`) |
 | `../common/src/uprobe.rs` | Symbol and module resolution |
-| `src/signal.rs` | SIGTRAP dispatch, return stack and helpers |
+| `src/signal.rs`, `src/state.rs` | SIGTRAP dispatch, helpers and `#![forbid(unsafe_code)]` return-stack pool |
 | `src/arch.rs` | Shared register access and architecture selection |
 | `src/{riscv64,aarch64,x86_64}.rs` | Instruction decoding and register access |
 | `tests/unit/` | Native API, probe dispatch and patch failure tests |
