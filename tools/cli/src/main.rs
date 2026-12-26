@@ -172,7 +172,7 @@ fn child_command(program: &OsStr) -> io::Result<(Command, bool)> {
 }
 
 fn child_env(cmd: &mut Command, keep_pipe: bool, entries: Vec<CString>, vars: &[(&str, OsString)]) {
-    spawn_setup(cmd, keep_pipe, merge_env(entries, vars), false);
+    spawn_setup(cmd, keep_pipe, merge_env(entries, vars), false, false);
 }
 
 struct Forwarding;
@@ -373,7 +373,13 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
         o.vars.push(("LD_PRELOAD", path.into()));
         o.vars.push(("AGENT_SO", arg.into()));
     }
-    child_env(&mut cmd, keep, inherited(), &o.vars);
+    spawn_setup(
+        &mut cmd,
+        keep,
+        merge_env(inherited(), &o.vars),
+        false,
+        sub == "start",
+    );
     let st = match spawn(&mut cmd) {
         Ok((mut child, _g)) => child.wait().map_err(|e| format!("wait: {e}"))?,
         Err(err) => return Ok(spawn_error(&cmd, err)),
