@@ -19,6 +19,7 @@ members = [
     "tools/cli",
     "attach/common",
     "attach/frida_uprobe_attach_impl",
+    "attach/inline_hook_attach_impl",
     "attach/trap_uprobe_attach_impl",
     "attach/syscall_trace_attach_impl",
     "attach/text_segment_transformer",
@@ -30,7 +31,7 @@ members = [
 # Cargo resolves optional path dependencies even when their feature is off.
 exclude = [
     "third_party", "example", "benchmark", "vm/llvm-jit",
-    "attach/inline_hook_attach_impl", "syscall-server/aot", "attach/nv_attach_impl/pass",
+    "syscall-server/aot", "attach/nv_attach_impl/pass",
 ]
 
 [workspace.metadata]
@@ -49,7 +50,7 @@ missing_abi = "warn"
 non_ascii_idents = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(frida)", "cfg(rocm)", "cfg(native)", "cfg(native_tests)",
-    'cfg(feature, values("bpftime_inline_hook", "notifier", "context"))',
+    'cfg(feature, values("notifier", "context"))',
 ] }
 
 [profile.dev]

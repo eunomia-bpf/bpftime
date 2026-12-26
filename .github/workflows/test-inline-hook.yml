@@ -16,20 +16,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libelf-dev libncurses-dev zlib1g-dev
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf third_party/bpftime-inline-hook
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
-      - name: Build the runtime without optional backends
+      - name: Build the runtime and default workspace
         run: |
           cargo build --locked --offline -p bpftime_runtime
           make build
       - name: Build and run inline probes
         run: |
-          git submodule update --init --depth 1 third_party/bpftime-inline-hook
           make inline-hook
           make inline-hook PROFILE=release
           for file in target/inline-hook/{debug,release}/libbpftime-agent*.so; do
             readelf -d "$file" >link.log
             if grep -F '[libgcc_s.so.1]' link.log; then echo "Unexpected dependency in $file"; exit 1; fi
           done
-          cargo test --locked --offline --manifest-path attach/inline_hook_attach_impl/Cargo.toml --features native-tests --lib -- --test-threads=1
+          cargo test --locked --offline -p bpftime_inline_hook --features native-tests --lib -- --test-threads=1

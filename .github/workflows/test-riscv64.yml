@@ -98,7 +98,8 @@ jobs:
         run: |
           flags=(--target riscv64gc-unknown-linux-gnu --locked --offline)
           if [ "${{ matrix.build_type }}" = Release ]; then flags+=(--release); fi
-          cargo build "${flags[@]}" -p bpftime_agent -p bpftime_syscall_server_rs --no-default-features --features bpftime_trap,preload
+          cargo build "${flags[@]}" -p bpftime_agent
+          cargo build "${flags[@]}" -p bpftime_syscall_server_rs --no-default-features --features preload
           # qemu-user lacks process_vm_readv/writev and robust futexes, and
           # isolated runtime tests re-exec the guest binary. Run those on the
           # native runners and exercise the self-contained suites here.

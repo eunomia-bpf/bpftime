@@ -96,5 +96,6 @@ jobs:
             if grep -F '[libgcc_s.so.1]' link.log; then echo "Unexpected dependency in $file"; exit 1; fi
           done
           cargo test --locked --offline --exclude bpftime-verifier --workspace
-          cargo test --locked --offline -p bpftime_agent --features preload --test preload -- --test-threads=1
+          cargo test --locked --offline -p bpftime_inline_hook --features native-tests --lib -- --test-threads=1
+          cargo test --locked --offline -p bpftime_agent --features uprobes --test preload -- --test-threads=1
           LD_PRELOAD="$PWD/target/debug/libbpftime-agent-transformer.so" /bin/true

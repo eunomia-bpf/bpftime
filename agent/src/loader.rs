@@ -75,14 +75,15 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
     }
     return_if!(!cfg!(target_os = "linux") || ctx.is_null());
     let raw = if arm { 0 } else { HOOK.swap(0, AcqRel) };
-    return_if!(arm && HOOK.load(Acquire) != 0);
-    return_if!(!arm && raw <= 0);
+    return_if!(arm && HOOK.load(Acquire) != 0 || !arm && raw <= 0);
     let mut target = null_mut();
     if arm {
-        target = sym(null_mut(), c"dlopen");
-        if target.is_null() {
-            target = sym(usize::MAX as Ptr, c"dlopen");
-        }
+        // Hook _dl_catch_exception so dlopen still sees its real caller for $ORIGIN/RUNPATH.
+        target = [c"_dl_catch_exception", c"dlopen"]
+            .into_iter()
+            .map(|s| sym(null_mut(), s))
+            .find(|p| !p.is_null())
+            .unwrap_or_else(|| sym(usize::MAX as Ptr, c"dlopen"));
         return_if!(target.is_null());
     }
     with_backend_ops(ctx, 7, |ops, obj| match (arm, ops.attach, ops.detach) {
@@ -106,8 +107,7 @@ static FINI: extern "C" fn() = fini;
 pub(super) extern "C" fn fini() {
     return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
-    let pid = getpid();
-    let active = ACTIVE.swap(0, AcqRel);
+    let (pid, active) = (getpid(), ACTIVE.swap(0, AcqRel));
 
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
@@ -186,11 +186,11 @@ fn initialize(ctx: Ptr) -> bool {
     // Registration and initial arming share exclusive access to the new context.
     #[allow(unused_unsafe)]
     unsafe {
-        #[cfg(feature = "bpftime_frida")]
+        #[cfg(uprobe = "frida")]
         return_if!(bpftime_frida::register(ctx) < 0, false);
-        #[cfg(feature = "bpftime_inline_hook")]
+        #[cfg(uprobe = "inline")]
         return_if!(bpftime_inline_hook::register(ctx) < 0, false);
-        #[cfg(feature = "bpftime_trap")]
+        #[cfg(uprobe = "trap")]
         return_if!(bpftime_trap::register(ctx) < 0, false);
         #[cfg(feature = "cuda")]
         return_if!(bpftime_cuda_factory(ctx).is_null(), false);
@@ -256,19 +256,15 @@ fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
         return false;
     }
     bpftime_agent_injected.store(true, Release);
-    if main || STATE.load(Acquire) == IDLE {
-        return start_agent(data);
-    }
+    return_if!(main || STATE.load(Acquire) == IDLE, start_agent(data));
     update_session(Some(data.map_or(&[][..], CStr::to_bytes)), true);
     true
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_control(data: Args) {
-    dispatch_control(
-        (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) }),
-        false,
-    );
+    let data = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
+    dispatch_control(data, false);
 }
 
 #[no_mangle]

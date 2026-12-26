@@ -6,6 +6,8 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 use std::{ffi::CString, format, thread, vec::Vec};
+const FILTER: i32 = TYPES[2];
+const REPLACE: i32 = TYPES[3];
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
@@ -180,22 +182,24 @@ struct Probe {
 impl Probe {
     fn link(&self, pc: Addr, kind: i32) -> i32 {
         unsafe extern "C" fn run(ctx: Addr, mem: Addr, len: usize, out: *mut u64) -> i32 {
-            let p = &*ctx.cast::<Probe>();
             let words = if cfg!(target_arch = "x86_64") { 21 } else { 34 };
             return_if!(len != words * 8, -22);
-            if p.remove != 0 {
-                assert_eq!(detach(null_mut(), p.remove), -16);
+            unsafe {
+                let p = &*ctx.cast::<Probe>();
+                if p.remove != 0 {
+                    assert_eq!(detach(null_mut(), p.remove), -16);
+                }
+                *p.regs.lock().unwrap() = core::slice::from_raw_parts(mem.cast(), len / 8).to_vec();
+                p.calls.fetch_add(1, Release);
+                while p.hold.load(Acquire) {
+                    thread::yield_now();
+                }
+                if p.zero.load(Relaxed) {
+                    let cb = &(*bpftime_callback_state()).override_cb;
+                    cb.set.unwrap()(cb.data, 0, 0);
+                }
+                *out = 42;
             }
-            *p.regs.lock().unwrap() = core::slice::from_raw_parts(mem.cast(), len / 8).to_vec();
-            p.calls.fetch_add(1, Release);
-            while p.hold.load(Acquire) {
-                thread::yield_now();
-            }
-            if p.zero.load(Relaxed) {
-                let cb = &(*bpftime_callback_state()).override_cb;
-                cb.set.unwrap()(cb.data, 0, 0);
-            }
-            *out = 42;
             0
         }
         let data = core::ptr::from_ref(self).cast_mut().cast();
@@ -444,9 +448,11 @@ fn stack_helpers_follow_the_probed_callers() {
     unsafe extern "C" fn run(data: Addr, regs: Addr, _: usize, _: *mut u64) -> i32 {
         let mut frames = Frames::default();
         let dst = frames.as_mut_ptr() as u64;
-        let bytes = bpftime_get_stack(regs as u64, dst, size_of::<Frames>(), USER, 0);
-        let id = get_stackid(regs as u64, FD as u64, USER, 0, 0);
-        (*data.cast::<Vec<Capture>>()).push((frames, bytes, id));
+        unsafe {
+            let bytes = bpftime_get_stack(regs as u64, dst, size_of::<Frames>(), USER, 0);
+            let id = get_stackid(regs as u64, FD as u64, USER, 0, 0);
+            (*data.cast::<Vec<Capture>>()).push((frames, bytes, id));
+        }
         0
     }
     let name = format!("inline-stack-{}", std::process::id());
