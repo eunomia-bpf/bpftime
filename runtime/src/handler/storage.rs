@@ -6,7 +6,7 @@ use crate::map::dispatch::{self, *};
 use crate::{
     map::{array, hash, stack_trace, Data, Key},
     shm::{lock::ShmLock, segment},
-    sys::{self, fail, Input, View, EFAULT, EINVAL, EOPNOTSUPP},
+    sys::{self, fail, Input, ShmSlice, View, EFAULT, EINVAL, EOPNOTSUPP},
     *,
 };
 use core::sync::atomic::{Ordering::*, *};
@@ -80,8 +80,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
     let offset =
         sys::align_up(size_of::<Slab>() + locks * size_of::<ShmLock>(), align).ok_or(INVALID)?;
     let mut slab = None;
-    let oom = -ENOMEM as i32;
-    let unsupported = -EOPNOTSUPP as i32;
+    let (oom, unsupported) = (-ENOMEM as i32, -EOPNOTSUPP as i32);
     let mut reserve = |bytes| {
         return_if!(slab.is_some(), Err(oom));
         let len = offset.checked_add(bytes).ok_or(oom)?;
@@ -280,15 +279,16 @@ pub(crate) fn array_data(fd: i32) -> Data {
 }
 #[inline(always)]
 pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
-    let cpu = if sys { -1 } else { i32::MIN };
     let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
-    unsafe { m.lookup(fd, k, cpu, &mut 0) }
+    unsafe { m.lookup(fd, k, if sys { -1 } else { i32::MIN }, &mut 0) }
 }
 #[inline(always)]
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
     let m = some_or_return!(unsafe { map_slab(id) }, -ENOENT);
     let p = &m.plan;
     let d = m.data();
+    let input = |ptr: Key, n| (!ptr.is_null()).then(|| unsafe { Input::new(ptr, n) });
+    let slice = |ptr: Data, n| (!ptr.is_null()).then(|| unsafe { ShmSlice::new(ptr, n) });
     match status!(p.route(op, sys, !v.is_null())) {
         ARRAY | STACK_TRACE if op == 4 => unsafe { array::next_key(&m, k, v) },
         ARRAY if matches!(p.ty, PERF_EVENT_ARRAY | PROG_ARRAY) => unsafe {
@@ -296,10 +296,27 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
         },
         ARRAY if op == 1 => unsafe { p.update(m.bytes(), k, v, f, sys) },
         ARRAY => -EINVAL,
-        HASH => unsafe {
-            return_if!(op == 4, hash::next_key(&m, k, v) as i64);
-            hash::mutate(&m, k, v, (op == 1).then_some(f), sys)
-        },
+        HASH => {
+            let this = some_or_return!(unsafe { m.payload::<hash::Map>() }, -EINVAL);
+            return_if!(!this.slots_valid(), -EINVAL);
+            let kn = this.key_size as usize;
+            if op == 4 {
+                return this.next_key(input(k, kn), some_or_return!(slice(v, kn), -EINVAL)) as i64;
+            }
+            let all = sys || op != 1;
+            let fl = if p.slots != 0 { f as u32 as u64 } else { f };
+            // Private vCPU slots never cross the syscall boundary.
+            let off = status!(p.slot_offset(0, if all { -1 } else { i32::MIN }));
+            let sz = p.width(if all { p.ncpu } else { 0 });
+            let key = some_or_return!(input(k, kn), if op == 1 { -EINVAL } else { -ENOENT });
+            let bad = op == 1 && fl > 2 || off + sz > this.value_size as usize;
+            return_if!(bad, -EINVAL);
+            let change = match op == 1 {
+                true => Ok((some_or_return!(input(v, sz), -EINVAL), fl)),
+                false => Err(slice(v, sz)),
+            };
+            this.mutate(m.locks(), key, change, (off, sz), sys)
+        }
         LPM_TRIE => unsafe {
             let trie = some_or_return!(Trie::at(&m), -EINVAL);
             if op == 4 {
@@ -310,20 +327,19 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
             let _guard = status!(m.writer());
             trie.change(k, v, (op == 1).then_some(f))
         },
-        STACK_TRACE => unsafe {
+        STACK_TRACE => {
             return_if!(k.is_null(), -EINVAL);
-            stack_trace::remove(&m, sys::read_key(k), v.cast())
-        },
+            stack_trace::remove(&m, unsafe { sys::read_key(k) }, slice(v, p.size as usize))
+        }
         QUEUE => unsafe { m.queue(v, op, f) }.err().unwrap_or(0),
         BLOOM_FILTER => {
-            return_if!(v.is_null(), -EINVAL);
+            let value = some_or_return!(input(v, p.size as usize), -EINVAL);
             let filter = BloomFilter {
                 bits: m.bytes(),
                 nr_hashes: p.hashes.into(),
                 seed: m.seed,
                 algo: 1,
             };
-            let value = unsafe { Input::new(v, p.size as usize) };
             filter.apply(value, (op != 6).then_some(f))
         }
         KERNEL_USER_ARRAY => unsafe {
@@ -348,10 +364,6 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
 }
 pub fn bpftime_map_refs(fd: i32) -> u32 {
     slab_fields(fd, |m| m.refs.load(Acquire))
-}
-pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: &mut i32) -> Key {
-    let m = some_or_return!(unsafe { map_slab(fd) }, fail(err, -sys::ENOENT));
-    unsafe { m.lookup(fd, k, -1, err) }
 }
 
 /// Copy a syscall result while matching the shared slot's atomic widths.
