@@ -46,26 +46,26 @@ extern "C" fn visit(&&[base, size]: &&Range, [target, lo, hi]: &mut [usize; 3]) 
 // Resolve and validate against the same retained image. Looking it up again
 // by basename could select a different image with the same file name.
 fn scan(target: Option<(&CStr, usize)>) -> Option<(usize, usize)> {
-    unsafe {
-        let main = gum_process_get_main_module()?;
-        let mut owned = None;
-        if let Some((name, _)) = target.filter(|(n, _)| !n.is_empty()) {
-            if !same_file(name, nonempty(gum_module_get_path(main))?) {
-                let p = name.as_ptr();
-                owned = Some(gum_module_load(p, null_mut()).or_else(|| find_module(p))?);
-            }
+    let main = unsafe { gum_process_get_main_module() }?;
+    let mut owned = None;
+    if let Some((name, _)) = target.filter(|(n, _)| !n.is_empty()) {
+        if !same_file(name, unsafe { nonempty(gum_module_get_path(main)) }?) {
+            let p = name.as_ptr();
+            owned = Some(
+                unsafe { gum_module_load(p, null_mut()) }.or_else(|| unsafe { find_module(p) })?,
+            );
         }
-        let m = owned.as_ref().map_or(main, |o| o.0);
-        let base = gum_module_get_range(m)?.as_ref()[0];
-        return_if!(base == 0, None);
-        let mut q = match target {
-            Some((_, off)) => [base.checked_add(off)?, 0, 0],
-            None => [0, usize::MAX, 0],
-        };
-        gum_module_enumerate_ranges(m, 1, visit, &mut q);
-        let [pc, lo, hi] = q;
-        (hi > lo).then_some((if pc != 0 { pc } else { base }, hi - lo))
     }
+    let m = owned.as_ref().map_or(main, |o| o.0);
+    let base = unsafe { gum_module_get_range(m)?.as_ref() }[0];
+    return_if!(base == 0, None);
+    let mut q = match target {
+        Some((_, off)) => [base.checked_add(off)?, 0, 0],
+        None => [0, usize::MAX, 0],
+    };
+    unsafe { gum_module_enumerate_ranges(m, 1, visit, &mut q) };
+    let [pc, lo, hi] = q;
+    (hi > lo).then_some((if pc != 0 { pc } else { base }, hi - lo))
 }
 
 impl Manager {
@@ -75,12 +75,11 @@ impl Manager {
 }
 
 pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
-    unsafe {
-        nonempty(name).is_none_or(|name| {
-            (0.._dyld_image_count())
-                .any(|i| nonempty(_dyld_get_image_name(i)).is_some_and(|p| same_file(name, p)))
+    unsafe { nonempty(name) }.is_none_or(|name| {
+        (0..unsafe { _dyld_image_count() }).any(|i| {
+            unsafe { nonempty(_dyld_get_image_name(i)) }.is_some_and(|p| same_file(name, p))
         })
-    }
+    })
 }
 
 /// # Safety
