@@ -77,18 +77,6 @@ pub(super) fn install() -> Result<(), i32> {
     Ok(())
 }
 
-#[cfg(not(test))]
-#[used]
-#[link_section = ".fini_array"]
-static UNINSTALL: extern "C" fn() = uninstall;
-#[cfg(not(test))]
-extern "C" fn uninstall() {
-    let prev = PREVIOUS.load(Acquire);
-    if !prev.is_null() && matches!(disposition(), Ok(None)) {
-        unsafe { sigaction(SIGTRAP, prev.cast(), null_mut()) };
-    }
-}
-
 // Only the outermost handler can claim or release a return stack.
 struct Slots([Slot; 1024]);
 unsafe impl Sync for Slots {}
