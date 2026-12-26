@@ -47,10 +47,3 @@ dependencies = [
 [[package]]
 name = "verihook"
 version = "0.1.0"
-dependencies = [
- "verihook-core",
-]
-
-[[package]]
-name = "verihook-core"
-version = "0.1.0"
