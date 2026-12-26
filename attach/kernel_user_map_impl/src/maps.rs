@@ -64,10 +64,15 @@ fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && a.kernel_bpf_map_id as i32 <= 0 {
         return (a.value_size as usize * a.max_ents as usize, 0, 1);
     }
-    let cpus = match (a.ty == PERCPU).then(libbpf_num_possible_cpus) {
-        Some(n @ 1..) => n,
-        Some(_) => bpftime_possible_cpus().max(1),
-        None => 1,
+    let cpus = if a.ty != PERCPU {
+        1
+    } else {
+        libbpf_num_possible_cpus()
+    };
+    let cpus = if cpus > 0 {
+        cpus
+    } else {
+        bpftime_possible_cpus().max(1)
     };
     let width = stride(a.value_size).saturating_mul(cpus as usize);
     (width, (262144 / width.max(1)).clamp(16, 256), cpus)
@@ -137,8 +142,8 @@ fn local_slot(slot: u32) -> Option<&'static Local> {
 struct Pin(&'static Local);
 impl Drop for Pin {
     fn drop(&mut self) {
-        let Pin(slot) = *self;
-        slot.reset_if(slot.users.fetch_sub(1, AcqRel) == RETIRED + 1);
+        self.0
+            .reset_if(self.0.users.fetch_sub(1, AcqRel) == RETIRED + 1);
     }
 }
 impl Local {
@@ -281,58 +286,59 @@ fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
         _ => Ok(0),
     }
 }
+fn err<T>(r: Result<T, i32>) -> i64 {
+    r.err().map_or(0, i64::from)
+}
 // Runtime supplies live storage and buffers for each callback.
-pub(super) static HOOKS: KernelHooks = unsafe {
-    KernelHooks {
-        size,
-        init: |slot, a, p| match a.ty {
-            PERF => p.cast::<Perf>().write(perf::new(slot as u32, a)),
-            _ => p.cast::<Map>().write(map(slot as u32, a)),
-        },
-        drop: |ty, p| {
-            return_if!(ty == PERF, perf::destroy(&*p.cast()));
-            if let Some(l) = local_slot((*p.cast::<Map>()).slot) {
-                l.retire();
+pub(super) static HOOKS: KernelHooks = KernelHooks {
+    size,
+    init: |slot, a, p| match a.ty {
+        PERF => unsafe { p.cast::<Perf>().write(perf::new(slot as u32, a)) },
+        _ => unsafe { p.cast::<Map>().write(map(slot as u32, a)) },
+    },
+    drop: |ty, p| {
+        return_if!(ty == PERF, perf::destroy(unsafe { &*p.cast() }));
+        if let Some(l) = local_slot(unsafe { (*p.cast::<Map>()).slot }) {
+            l.retire();
+        }
+    },
+    lookup: |t, p, k| unsafe { access(t, p, k, Lookup) }.unwrap_or(null_mut()),
+    update: |t, p, k, v, f| err(unsafe { access(t, p, k, Update(v, f)) }),
+    delete: |t, p, k| err(unsafe { access(t, p, k, Delete) }),
+    next: |ty, p, k, out| {
+        let count = match ty {
+            PERF => unsafe { (*p.cast::<Perf>()).cpu_count },
+            ARRAY => unsafe { (*p.cast::<Map>()).max_entries },
+            _ => {
+                let f = unsafe { &*p.cast::<Map>() }.local();
+                return f.map_or_else(|e| e, |(_, fd)| unsafe { bpf_map_get_next_key(fd, k, out) });
             }
-        },
-        lookup: |t, p, k| access(t, p, k, Lookup).unwrap_or(null_mut()),
-        update: |t, p, k, v, f| access(t, p, k, Update(v, f)).err().map_or(0, i64::from),
-        delete: |t, p, k| access(t, p, k, Delete).err().map_or(0, i64::from),
-        next: |ty, p, k, out| {
-            let count = match ty {
-                PERF => (*p.cast::<Perf>()).cpu_count,
-                ARRAY => (*p.cast::<Map>()).max_entries,
-                _ => {
-                    let local = (*p.cast::<Map>()).local();
-                    return local.map_or_else(|e| e, |(_pin, fd)| bpf_map_get_next_key(fd, k, out));
-                }
-            };
-            return_if!(out.is_null(), -EINVAL);
-            let key = (!k.is_null()).then(|| k.cast::<u32>().read_unaligned());
-            let write = |i| out.cast::<u32>().write_unaligned(i);
-            next_index(ty, count, key).map(write).err().unwrap_or(0)
-        },
-        output: |p, b, n| perf::output(p, b, n).err().map_or(0, i64::from),
-        run: |fd, ctx, len, out| {
-            let sz = size_of::<RunOpts>();
-            let mut opts = RunOpts(sz, [0; 3], ctx, null_mut(), len as u32, 0, 0, [0; 5]);
-            let rc = bpf_prog_test_run_opts(fd, &mut opts);
-            return_if!(rc < 0, rc.into());
-            *out = opts.6.into();
-            0
-        },
-        after_fork: || {
-            // No other thread survives. Forget interrupted writes without dropping them.
-            let used = LOCAL.iter().take(LOCAL_END.load(Relaxed));
-            for local in used.filter(|l| l.users.load(Relaxed) != 0) {
-                if matches!(local.handle.load(Relaxed), 0 | BUSY) {
-                    local.array.get().write(EMPTY);
-                    local.handle.store(0, Relaxed);
-                }
-                local.users.store(0, Relaxed);
+        };
+        return_if!(out.is_null(), -EINVAL);
+        let key = (!k.is_null()).then(|| unsafe { k.cast::<u32>().read_unaligned() });
+        let write = |i| unsafe { out.cast::<u32>().write_unaligned(i) };
+        next_index(ty, count, key).map(write).err().unwrap_or(0)
+    },
+    output: |p, b, n| err(unsafe { perf::output(p, b, n) }),
+    run: |fd, ctx, len, out| {
+        let sz = size_of::<RunOpts>();
+        let mut opts = RunOpts(sz, [0; 3], ctx, null_mut(), len as u32, 0, 0, [0; 5]);
+        let rc = unsafe { bpf_prog_test_run_opts(fd, &mut opts) };
+        return_if!(rc < 0, rc.into());
+        unsafe { *out = opts.6.into() };
+        0
+    },
+    after_fork: || {
+        // No other thread survives. Forget interrupted writes without dropping them.
+        let used = LOCAL.iter().take(LOCAL_END.load(Relaxed));
+        for local in used.filter(|l| l.users.load(Relaxed) != 0) {
+            if matches!(local.handle.load(Relaxed), 0 | BUSY) {
+                unsafe { local.array.get().write(EMPTY) };
+                local.handle.store(0, Relaxed);
             }
-        },
-    }
+            local.users.store(0, Relaxed);
+        }
+    },
 };
 
 #[cfg(test)]
