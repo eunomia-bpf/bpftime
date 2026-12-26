@@ -15,6 +15,7 @@ pub struct Ops {
     pub destroy: Option<unsafe extern "C" fn(Ptr)>,
     pub signal: bool,
     pub helpers: Option<unsafe extern "C" fn(Ptr, Register, Ptr) -> i32>,
+    pub allow_helper: Option<unsafe extern "C" fn(Ptr, u32, Ptr) -> bool>,
     pub stack: Option<unsafe extern "C" fn(Ptr, *mut u64, usize) -> i32>,
 }
 
@@ -26,53 +27,46 @@ pub(super) struct Backend {
 }
 
 impl Ops {
+    fn add(&self, c: Ptr, ids: &[i32], p: Ptr, init: Option<impl FnOnce()>) -> i32 {
+        let miss = self.attach.is_none() || self.detach.is_none() || self.parse.is_none();
+        return_if!(miss, INVALID);
+        self.publish(c, ids, p, init)
+    }
     /// # Safety
     /// Keep `ctx`, `obj`, and callbacks in `self` live through detach.
     pub unsafe fn register(&self, ctx: Ptr, types: &[i32], obj: Ptr) -> i32 {
-        unsafe { self.install(ctx, types, obj, None::<fn()>) }
+        self.add(ctx, types, obj, None::<fn()>)
     }
     /// Adapters supplying an initializer manage their own grouped Points.
     /// # Safety
     /// Keep `c`, `p`, and callbacks in `self` live through detach.
     pub unsafe fn install<F: FnOnce()>(&self, c: Ptr, ids: &[i32], p: Ptr, init: Option<F>) -> i32 {
-        let miss = self.attach.is_none() || self.detach.is_none() || self.parse.is_none();
-        return_if!(miss, INVALID);
-        self.publish(c, ids, p, init)
+        self.add(c, ids, p, init)
     }
-    pub(super) fn publish(
-        &self,
-        ctx: Ptr,
-        types: &[i32],
-        obj: Ptr,
-        init: Option<impl FnOnce()>,
-    ) -> i32 {
+    pub(super) fn publish(&self, c: Ptr, ids: &[i32], p: Ptr, init: Option<impl FnOnce()>) -> i32 {
         with_attach_writer(|| {
-            return_if!(!live(ctx) || types.is_empty(), INVALID);
-            return_if!(
-                !obj.is_null() && CTX.backends().any(|b| b.object == obj),
-                EXIST
-            );
+            return_if!(!live(c) || ids.is_empty(), INVALID);
+            return_if!(!p.is_null() && CTX.backends().any(|b| b.object == p), EXIST);
             let start = CTX.backends().last().map_or(0, |b| b.types.end);
-            for (idx, &ty) in types.iter().enumerate() {
-                return_if!(backend(ty).is_some() || types[..idx].contains(&ty), EXIST);
+            for (idx, &ty) in ids.iter().enumerate() {
+                return_if!(backend(ty).is_some() || ids[..idx].contains(&ty), EXIST);
                 some_or_return!(CTX.types.get(start + idx), NOMEM).store(ty, Relaxed);
             }
             let len = CTX.len.load(Relaxed);
             let slot = some_or_return!(CTX.backends.get(len), NOMEM);
-            let points = if init.is_none() {
-                Some(Points::new())
-            } else {
+            let points = if let Some(f) = init {
+                f();
                 None
+            } else {
+                Some(Points::new())
             };
+            let types = start..start + ids.len();
             let entry = Backend {
                 ops: *self,
-                object: obj,
-                types: start..start + types.len(),
+                object: p,
+                types,
                 points,
             };
-            if let Some(f) = init {
-                f();
-            }
             // WRITER initializes one unpublished slot. A single release publishes all aliases.
             unsafe { (*slot.get()).write(entry) };
             CTX.len.store(len + 1, Release);
@@ -86,32 +80,27 @@ pub(super) struct Message<'a>(pub(super) &'a mut [u8], pub(super) usize);
 impl Write for Message<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         let end = self.1 + text.len();
-        self.0
-            .get_mut(self.1..end)
-            .ok_or(core::fmt::Error)?
-            .copy_from_slice(text.as_bytes());
+        let dst = self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(text.as_bytes());
         self.1 = end;
         Ok(())
     }
 }
 
+unsafe extern "C" fn dispatch(p: Ptr, mem: Ptr, len: usize, o: *mut u64) -> i32 {
+    let pair = unsafe { p.cast::<Dispatch>().as_ref().zip(o.as_mut()) };
+    let ((c, o), mut rc) = (some_or_return!(pair, INVALID), MISSING);
+    c.visit(|_, f, ctx| {
+        let mut val = 0;
+        if let st @ 0.. = unsafe { f(ctx, mem, len, &mut val) } {
+            (rc, *o) = (st, val);
+        }
+    });
+    rc
+}
+
 impl Backend {
     pub(super) fn attach(&self, target: Ptr, ty: i32, data: Ptr) -> i32 {
-        /// # Safety
-        /// `ptr` must point to a live `Dispatch` and `out` must be writable.
-        unsafe extern "C" fn dispatch(ptr: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-            let (calls, out) = unsafe { (ptr.cast::<Dispatch>().as_ref(), out.as_mut()) };
-            let (calls, out) = some_or_return!(calls.zip(out), INVALID);
-            let mut rc = MISSING;
-            calls.visit(|_, func, ctx| {
-                let mut val = 0;
-                let st = unsafe { func(ctx, mem, len, &mut val) };
-                if st >= 0 {
-                    (rc, *out) = (st, val);
-                }
-            });
-            rc
-        }
         let arm = some_or_return!(self.ops.attach, MISSING);
         let call = |cb, ctx| unsafe { arm(self.object, cb, ctx, target, ty) };
         let points = some_or_return!(&self.points, call(run, data));
@@ -159,6 +148,28 @@ pub fn with_backend_ops<T>(ctx: Ptr, ty: i32, f: impl FnOnce(Ops, Ptr) -> T) -> 
     .flatten()
 }
 
+pub(crate) fn signal_helper(id: u32, addr: Ptr) -> Option<bool> {
+    extern "C" fn check(ctx: Ptr, got: u32, _: Name, f: Ptr) -> i32 {
+        let p = some_or_return!(unsafe { ctx.cast::<(u32, Ptr, bool)>().as_mut() }, 0);
+        p.2 |= got == p.0 && f == p.1;
+        i32::from(p.2)
+    }
+    return_if!(addr.is_null(), Some(false));
+    CTX.readers.with_lease(|| {
+        let mut decided = None;
+        for b in CTX.backends().filter(|b| b.ops.signal) {
+            if let Some(allow) = b.ops.allow_helper {
+                return_if!(unsafe { allow(b.object, id, addr) }, Some(true));
+                decided = Some(false);
+            } else if let Some(helpers) = b.ops.helpers {
+                let mut state = (id, addr, false);
+                unsafe { helpers(b.object, check, (&raw mut state).cast()) };
+                return_if!(state.2, Some(true));
+            }
+        }
+        decided
+    })
+}
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let stack = |b: &Backend| b.ops.stack.map(|walk| (walk, b.object));
     CTX.readers.with_lease(|| {
