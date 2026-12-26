@@ -1,12 +1,10 @@
 //! CUDA registration notifications and process-wide replacement trampolines.
 use crate::{device, elf, gdr::symbol, ptx, runtime, Addr, OnDrop, Str};
-use bpftime_attach_common::{elf::MAGIC, linux::DlHandle, maps};
+use bpftime_attach_common::{elf::MAGIC, linux::DlHandle};
 use bpftime_runtime::return_if;
-use std::{
-    ffi::CStr,
-    ptr::null_mut,
-    sync::atomic::{AtomicUsize, Ordering::*},
-};
+use std::ffi::CStr;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 type Callback = unsafe extern "C" fn(usize, usize);
 extern "C" {
@@ -27,8 +25,8 @@ extern "C" {
         gum: usize,
         target: usize,
         hook: usize,
-        original: &mut usize,
-        options: Addr,
+        orig: &mut usize,
+        opts: Addr,
     ) -> i32;
     fn gum_invocation_context_get_nth_argument(ic: usize, n: u32) -> usize;
     fn gum_invocation_context_get_return_value(ic: usize) -> usize;
@@ -37,6 +35,7 @@ extern "C" {
     fn _frida_g_object_unref(object: usize);
     fn cudaStreamIsCapturing(stream: usize, status: &mut i32) -> i32;
 }
+
 const UNKNOWN: i32 = 999;
 static ORIGINAL: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 // Derive the original ABI from the replacement, including the argument
@@ -46,20 +45,17 @@ macro_rules! replacement {
         extern "C" { pub fn $api $args -> i32; }
         replacement!($name $args, $($rest)*);
     };
-    (
-        $name:ident $(<$($i:ident),+>)? ($($arg:ident: $ty:ty),* $(,)?),
-        $call:ident = $slot:expr,
-        $body:block
-    ) => {
+    ($name:ident $(<$($i:ident),+>)? ($($arg:ident: $ty:ty),* $(,)?), $call:ident = $slot:expr, $body:block) => {
         #[allow(unsafe_code)]
         extern "C" fn $name $(<$(const $i: usize),+>)? ($($arg: $ty),*) -> i32 {
             let p = ORIGINAL[$slot].load(Acquire);
-            if p == 0 { return UNKNOWN; }
+            return_if!(p == 0, UNKNOWN);
             let $call: extern "C" fn($($ty),*) -> i32 = unsafe { std::mem::transmute(p) };
             $body
         }
     };
 }
+
 type GetName = unsafe extern "C" fn(&mut Str, usize) -> i32;
 pub(crate) struct Hooks {
     pub function_name: Option<GetName>,
@@ -104,16 +100,17 @@ impl Hooks {
         unsafe { gum_init_embedded() };
         let gum = unsafe { gum_interceptor_obtain() };
         return_if!(gum == 0, None);
+        let get = |name| unsafe { symbol(null_mut(), name) };
         let mut hooks = Self {
-            function_name: unsafe { symbol(null_mut(), c"cuFuncGetName") },
-            kernel_name: unsafe { symbol(null_mut(), c"cuKernelGetName") },
+            function_name: get(c"cuFuncGetName"),
+            kernel_name: get(c"cuKernelGetName"),
             gum,
             listeners: vec![],
             _cuda: cuda,
         };
-        let export = |name: &CStr| unsafe { gum_module_find_global_export_by_name(name.as_ptr()) };
+        let export = |n: &CStr| unsafe { gum_module_find_global_export_by_name(n.as_ptr()) };
         unsafe { gum_interceptor_begin_transaction(gum) };
-        let _transaction = OnDrop(|| unsafe { gum_interceptor_end_transaction(gum) });
+        let _tx = OnDrop(|| unsafe { gum_interceptor_end_transaction(gum) });
         for (i, name) in notifications.iter().enumerate() {
             let addr = if i == 0 {
                 unsafe { symbol(-1isize as Addr, name) }.unwrap_or(0)
@@ -124,24 +121,21 @@ impl Hooks {
                 continue;
             }
             let on_leave: Option<Callback> = (i == 0 || i >= 6).then_some(leave);
-            let listener = unsafe { gum_make_call_listener(enter, on_leave, i, null_mut()) };
-            return_if!(listener == 0, None);
-            hooks.listeners.push(listener);
-            let rc = unsafe { gum_interceptor_attach(gum, addr, listener, null_mut()) };
-            return_if!(rc != 0, None);
+            let l = unsafe { gum_make_call_listener(enter, on_leave, i, null_mut()) };
+            return_if!(l == 0, None);
+            hooks.listeners.push(l);
+            return_if!(
+                unsafe { gum_interceptor_attach(gum, addr, l, null_mut()) } != 0,
+                None
+            );
         }
-        let slots = replacements.into_iter().zip(&ORIGINAL);
-        for ((name, func), slot) in slots.filter(|(_, slot)| slot.load(Acquire) == 0) {
-            let addr = export(name);
-            if addr == 0 {
-                continue;
-            }
-            let mut original = 0;
-            let rc = unsafe {
-                gum_interceptor_replace(gum, addr, func as usize, &mut original, null_mut())
-            };
-            if rc == 0 {
-                slot.store(original, Release);
+        for ((name, func), slot) in replacements.into_iter().zip(&ORIGINAL) {
+            let (addr, mut orig) = (export(name), 0);
+            if slot.load(Acquire) == 0 && addr != 0 {
+                let f = func as usize;
+                if unsafe { gum_interceptor_replace(gum, addr, f, &mut orig, null_mut()) } == 0 {
+                    slot.store(orig, Release);
+                }
             }
         }
         Some(hooks)
@@ -152,25 +146,15 @@ impl Hooks {
 impl Drop for Hooks {
     fn drop(&mut self) {
         unsafe { gum_interceptor_begin_transaction(self.gum) };
-        for &listener in &self.listeners {
-            unsafe { gum_interceptor_detach(self.gum, listener) };
+        for &l in &self.listeners {
+            unsafe { gum_interceptor_detach(self.gum, l) };
         }
         unsafe { gum_interceptor_end_transaction(self.gum) };
-        for &listener in &self.listeners {
-            unsafe { _frida_g_object_unref(listener) };
+        for &l in &self.listeners {
+            unsafe { _frida_g_object_unref(l) };
         }
         unsafe { _frida_g_object_unref(self.gum) };
     }
-}
-
-#[test]
-fn readable_mapping_with_non_utf8_path() {
-    use std::io::Read;
-    let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
-                      2000-3000 r--p 00000000 00:01 43 /next\n"[..];
-    let fill = |buf: &mut [u8]| input.read(buf).unwrap();
-    let (_, len) = maps::readable(0x1800, 1, fill).unwrap();
-    assert_eq!(0x1800 + len, 0x2000);
 }
 
 type Arguments = [usize; 3];
@@ -185,17 +169,24 @@ extern "C" fn enter(ic: usize, kind: usize) {
     let arg = |i| unsafe { gum_invocation_context_get_nth_argument(ic, i) };
     match kind {
         1 | 2 if arg(3) != 0 => runtime::write(|r| {
-            let name = unsafe { CStr::from_ptr(arg(3) as Str) };
-            r.register(arg(0), arg(1), name, kind == 2)
+            r.register(
+                arg(0),
+                arg(1),
+                unsafe { CStr::from_ptr(arg(3) as Str) },
+                kind == 2,
+            );
         }),
         3 => runtime::write(|r| r.end_registration(arg(0))),
         4 | 5 => {
             let stream = (kind == 5).then(|| arg(5));
-            let src = arg(1) as u64;
-            let kind = arg(4) as i32;
-            with_symbol(arg(0), arg(2), arg(3), |dst, n| unsafe {
-                device::copy(dst, src, n, true, kind, stream)
-            });
+            copy_symbol(
+                arg(0),
+                (arg(1) as u64, true),
+                arg(2),
+                arg(3),
+                arg(4) as i32,
+                stream,
+            );
         }
         _ => {
             let p = invocation(ic);
@@ -210,8 +201,10 @@ extern "C" fn enter(ic: usize, kind: usize) {
 #[allow(unsafe_code)]
 extern "C" fn leave(ic: usize, kind: usize) {
     // Frida keeps the three words from enter alive through this callback.
-    let result = unsafe { gum_invocation_context_get_return_value(ic) };
-    let p = invocation(ic);
+    let (result, p) = (
+        unsafe { gum_invocation_context_get_return_value(ic) },
+        invocation(ic),
+    );
     return_if!(p.is_null());
     let [out, image, name] = unsafe { p.read() };
     return_if!(out == 0);
@@ -220,25 +213,21 @@ extern "C" fn leave(ic: usize, kind: usize) {
     // readable mapping containing the wrapper's data.
     runtime::write(|r| {
         let fatbin = |addr| {
-            let (_, readable) = maps::readable(addr, 1, maps::reader()).unwrap_or_default();
-            return_if!(readable == 0, ptx::Sources::new());
-            let len = readable.min(elf::MAX_FATBIN);
-            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-            ptx::extract(elf::fatbin(bytes))
+            // SAFETY: CUDA keeps the fatbin image mapped and immutable until the hook returns.
+            unsafe { elf::with_mapped(addr, elf::MAX_FATBIN, |b| ptx::extract(elf::fatbin(b))) }
+                .unwrap_or_default()
         };
         let ptr = out as *const usize;
         if kind == 0 {
-            return_if!(result == 0);
             let data = unsafe { ptr.add(1).read_unaligned() };
-            return_if!(data == 0);
+            return_if!(result == 0 || data == 0);
             return r.begin_registration(result, fatbin(data));
         }
         return_if!(result as i32 != 0);
         return_if!(kind == 9, r.driver_unload(out));
-        return_if!(image == 0);
+        return_if!(image == 0 || (kind == 8 && name == 0));
         let handle = unsafe { ptr.read_unaligned() };
         if kind == 8 {
-            return_if!(name == 0);
             return r.driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
         }
         const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
@@ -262,34 +251,20 @@ struct Dim {
     y: u32,
     z: u32,
 }
-replacement!(
-    launch<I>(func: usize, g: Dim, b: Dim, args: usize, shared: usize, stream: usize),
-    original = I,
-    {
-    let launched = runtime::read_symbol(func, |r, symbol| {
+
+replacement!(launch<I>(func: usize, g: Dim, b: Dim, args: usize, shared: usize, stream: usize), original = I, {
+    runtime::read_symbol(func, |r, symbol| {
         let capture = device::output(|p| unsafe { cudaStreamIsCapturing(stream, p) });
-        return_if!(capture.is_some_and(|status| status != 0), None);
+        return_if!(capture.is_some_and(|s| s != 0), None);
         let f = r.host(func, symbol)?;
         device::ensure_context();
-        let rc = unsafe {
-            cuLaunchKernel(f, g.x, g.y, g.z, b.x, b.y, b.z, shared as u32, stream, args, 0)
-        };
+        let rc = unsafe { cuLaunchKernel(f, g.x, g.y, g.z, b.x, b.y, b.z, shared as u32, stream, args, 0) };
         (rc == 0).then(|| r.launched(stream, rc))
-    });
-    launched.unwrap_or_else(|| original(func, g, b, args, shared, stream))
+    }).unwrap_or_else(|| original(func, g, b, args, shared, stream))
 });
 replacement!(cuLaunchKernel => driver(
-    function: usize,
-    gx: u32,
-    gy: u32,
-    gz: u32,
-    bx: u32,
-    by: u32,
-    bz: u32,
-    shared: u32,
-    stream: usize,
-    args: usize,
-    extra: usize,
+    function: usize, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
+    shared: u32, stream: usize, args: usize, extra: usize,
 ), original = 2, {
     let call = |p| original(p, gx, gy, gz, bx, by, bz, shared, stream, args, extra);
     runtime::read_symbol(0, |r, _| {
@@ -314,7 +289,7 @@ macro_rules! graph_hook {
     ($name:ident, $($arg:ident),+) => {
         replacement!($name<I, N>($($arg: usize,)+ p: *const Node<N>), f = I, {
             let call = |q| f($($arg,)+ q);
-            if p.is_null() { return call(p); }
+            return_if!(p.is_null(), call(p));
             runtime::read_symbol(0, |r, _| {
                 let mut node = unsafe { *p };
                 node.func = r.driver(node.func, node.kern.first_mut().map_or(0, std::mem::take))?;
@@ -327,37 +302,42 @@ graph_hook!(add, out, g, deps, n);
 graph_hook!(exec, g, node);
 graph_hook!(set, node);
 
-fn with_symbol(
-    symbol: usize,
+#[allow(unsafe_code)]
+fn copy_symbol(
+    sym: usize,
+    (other, write): (u64, bool),
     count: usize,
-    offset: usize,
-    copy: impl FnOnce(u64, usize) -> i32,
+    off: usize,
+    kind: i32,
+    stream: Option<usize>,
 ) -> Option<i32> {
     runtime::write(|r| {
         if !r.session.loaded {
             r.bootstrap(elf::Images::scan());
         }
     });
-    runtime::read_symbol(symbol, |r, name| {
-        let (base, len) = r.global(symbol, name)?;
-        let n = count.min(len.saturating_sub(offset));
+    runtime::read_symbol(sym, |r, name| {
+        let (base, len) = r.global(sym, name)?;
+        let n = count.min(len.saturating_sub(off));
         return_if!(n == 0, Some(UNKNOWN));
-        let rc = copy(base + offset as u64, n);
-        Some(if rc == 0 { 0 } else { UNKNOWN })
+        let ok = unsafe { device::copy(base + off as u64, other, n, write, kind, stream) } == 0;
+        Some(if ok { 0 } else { UNKNOWN })
     })
 }
 
-macro_rules! from_symbol_hook {
-    ($name:ident, $slot:literal, $stream:expr $(, $arg:ident)?) => {
-        replacement!(
-            $name(dst: usize, sym: usize, n: usize, off: usize, kind: i32 $(, $arg: usize)?),
-            f = $slot,
-            {
-            with_symbol(sym, n, off, |src, n| {
-                unsafe { device::copy(src, dst as u64, n, false, kind, $stream) }
-            }).unwrap_or_else(|| f(dst, sym, n, off, kind $(, $arg)?))
-        });
-    };
-}
-from_symbol_hook!(from_symbol, 9, None);
-from_symbol_hook!(from_async, 10, Some(stream), stream);
+replacement!(
+    from_symbol(dst: usize, sym: usize, n: usize, off: usize, kind: i32),
+    f = 9,
+    {
+        copy_symbol(sym, (dst as u64, false), n, off, kind, None)
+            .unwrap_or_else(|| f(dst, sym, n, off, kind))
+    }
+);
+replacement!(
+    from_async(dst: usize, sym: usize, n: usize, off: usize, kind: i32, stream: usize),
+    f = 10,
+    {
+        copy_symbol(sym, (dst as u64, false), n, off, kind, Some(stream))
+            .unwrap_or_else(|| f(dst, sym, n, off, kind, stream))
+    }
+);

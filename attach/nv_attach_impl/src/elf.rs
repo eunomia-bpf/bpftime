@@ -49,6 +49,20 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     Some(Symbol { start, end, name })
 }
 
+/// # Safety
+/// The readable extent at `addr` (up to `size` bytes) must stay live and immutable during `f`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn with_mapped<R>(
+    addr: usize,
+    size: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    return_if!(addr == 0 || size == 0 || size > isize::MAX as usize, None);
+    let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
+    let len = size.min(available);
+    (len > 0).then(|| f(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }))
+}
+
 pub(crate) const FATBIN_MAGIC: u32 = 0xba55ed50;
 pub(crate) const MAX_FATBIN: usize = 512 << 20;
 pub(crate) fn fatbin(bytes: &[u8]) -> &[u8] {
@@ -109,13 +123,6 @@ extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     let mut elf = some_or_return!(File::open(path).ok().and_then(open), 0);
     elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
     return_if!(m.count == 0, 0);
-    // Inspect only readable extents, including wrapper targets.
-    let mapped = |addr: usize, size: usize| {
-        return_if!(addr == 0 || size > isize::MAX as usize, None);
-        let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
-        let len = size.min(available);
-        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
-    };
     let mut send = |bytes: &[u8]| {
         let bin = fatbin(bytes);
         if !bin.is_empty() {
@@ -124,20 +131,22 @@ extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     };
     elf.named(|name, offset, len| {
         return_if!(offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment"));
-        let section = m
-            .bias
-            .checked_add(offset)
-            .and_then(|addr| mapped(addr, len));
-        let Some(bytes) = section else { return };
-        return_if!(bytes.len() != len);
-        return_if!(name == c".nv_fatbin", send(bytes));
-        let wrappers = bytes
-            .windows(24)
-            .step_by(8)
-            .filter(|w| word(w, 0, 4) == 0x466243b1);
-        wrappers
-            .filter_map(|w| mapped(word(w, 8, 8), MAX_FATBIN))
-            .for_each(&mut send);
+        let Some(addr) = m.bias.checked_add(offset) else {
+            return;
+        };
+        let inspect = |bytes: &[u8]| {
+            return_if!(bytes.len() != len);
+            return_if!(name == c".nv_fatbin", send(bytes));
+            for w in bytes.windows(24).step_by(8) {
+                if word(w, 0, 4) == 0x466243b1 {
+                    let target = word(w, 8, 8);
+                    // SAFETY: loader lock keeps the wrapper target mapped and immutable.
+                    unsafe { with_mapped(target, MAX_FATBIN, &mut send) };
+                }
+            }
+        };
+        // SAFETY: loader lock keeps the module section mapped and immutable during `inspect`.
+        unsafe { with_mapped(addr, len, inspect) };
     });
     0
 }
@@ -196,5 +205,12 @@ mod tests {
         data[24..].fill(255);
         assert_eq!(fatbin(&data).len(), 0);
         assert_eq!(fatbin(&data[..15]).len(), 0);
+    }
+    #[test]
+    fn readable_mapping_with_non_utf8_path() {
+        let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
+                          2000-3000 r--p 00000000 00:01 43 /next\n"[..];
+        let (_, len) = maps::readable(0x1800, 1, |b| input.read(b).unwrap()).unwrap();
+        assert_eq!(0x1800 + len, 0x2000);
     }
 }

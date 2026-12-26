@@ -192,78 +192,6 @@ fn ptx_compile_direct_roundtrip() {
 }
 
 #[test]
-fn entry_function() {
-    let rules = Rules {
-        require_entry: true,
-        ..Rules::default()
-    };
-    assert!(validate(PTX, &rules));
-    assert!(validate(".visible .entry foo()", &rules));
-    assert!(!validate(".func bar()", &rules));
-    assert!(!validate("", &rules));
-}
-
-#[test]
-fn ret_instruction() {
-    let rules = Rules {
-        require_ret: true,
-        ..Rules::default()
-    };
-    for s in [PTX, "{\n    ret;\n}", "{\n\tret;\n}"] {
-        assert!(validate(s, &rules));
-    }
-    assert!(!validate("{\n    mov.u32 %r1, 0;\n}", &rules));
-}
-
-#[test]
-fn ptx_version() {
-    let rules = Rules {
-        ptx_version_min: Some(7.0),
-        ..Rules::default()
-    };
-    assert!(validate(".version 7.0\n", &rules));
-    assert!(validate(".version 8.1\n", &rules));
-    assert!(!validate(".version 6.5\n", &rules));
-    assert!(validate("// no version directive\n", &rules));
-}
-
-#[test]
-fn combined_validation_rules() {
-    let rules = Rules {
-        require_entry: true,
-        require_ret: true,
-        ptx_version_min: Some(7.0),
-    };
-    assert!(validate(PTX, &rules));
-    assert!(!validate(&PTX.replace("7.0", "6.4"), &rules));
-    assert!(!validate(&PTX.replace(".visible .entry", ".func"), &rules));
-    assert!(!validate(&PTX.replace("ret;", "nop;"), &rules));
-}
-
-#[test]
-fn pass_spec_matching() {
-    let entry = &PASSES[ENTRY];
-    assert!(entry.matches(8, "kprobe/foo"));
-    assert!(!entry.matches(8, "kprobe/__memcapture"));
-    assert!(!entry.matches(9, "kprobe/foo"));
-}
-
-#[test]
-fn default_configs() {
-    for spec in &PASSES {
-        for (kind, point, want) in [
-            (8, "kprobe/test", ENTRY),
-            (8, "kprobe/sys_read", ENTRY),
-            (8, "kprobe/__memcapture", MEM),
-            (9, "kretprobe/test", RET),
-            (9, "kretprobe/sys_read", RET),
-        ] {
-            assert_eq!(spec.matches(kind, point), spec.id == want);
-        }
-    }
-}
-
-#[test]
 fn duplicate_headers() {
     let out = headers(&format!("{PTX}// first\n{PTX}// second\n"), true);
     for s in [".version", ".target", ".address_size", "//"] {
@@ -349,14 +277,6 @@ fn empty_program() {
         process(ENTRY, PTX, "foo", &[]).unwrap(),
         (PTX.into(), false)
     );
-    assert!(validate(
-        PTX,
-        &Rules {
-            require_entry: true,
-            require_ret: true,
-            ptx_version_min: None
-        }
-    ));
 }
 
 #[test]

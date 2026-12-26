@@ -8,10 +8,12 @@ use crate::ffi::*;
 pub(crate) use crate::ffi::{
     cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain, cuInit, mmap,
 };
-use crate::gdr::Mapping;
-use crate::maps::{Data, Map, Op, PER_THREAD};
-use crate::OnDrop;
-use bpftime_runtime::{config_ptr, return_if, some_or_return};
+use crate::{
+    gdr::Mapping,
+    maps::{Data, Map, Op, PER_THREAD},
+    OnDrop,
+};
+use bpftime_runtime::{return_if, some_or_return};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
@@ -36,27 +38,15 @@ impl Default for Handle {
 /// # Safety
 /// Both endpoints must remain live for `len` bytes through completion.
 // Host copies fix direction; only DtoD swaps endpoints on read. `Some(0)` uses the default stream.
-pub(crate) unsafe fn copy(
-    device: u64,
-    other: u64,
-    len: usize,
-    write: bool,
-    kind: i32,
-    stream: Option<usize>,
-) -> i32 {
-    let host = other as *mut u8;
-    let (dst, src) = if write {
-        (device, other)
-    } else {
-        (other, device)
-    };
-    match (kind, write, stream) {
-        (1 | 4, true, Some(stream)) => unsafe { cuMemcpyHtoDAsync_v2(device, host, len, stream) },
-        (1 | 4, true, None) => unsafe { cuMemcpyHtoD_v2(device, host, len) },
-        (2 | 4, false, Some(stream)) => unsafe { cuMemcpyDtoHAsync_v2(host, device, len, stream) },
-        (2 | 4, false, None) => unsafe { cuMemcpyDtoH_v2(host, device, len) },
-        (3, _, Some(stream)) => unsafe { cuMemcpyDtoDAsync_v2(dst, src, len, stream) },
-        (3, _, None) => unsafe { cuMemcpyDtoD_v2(dst, src, len) },
+pub(crate) unsafe fn copy(dev: u64, h: u64, n: usize, w: bool, k: i32, s: Option<usize>) -> i32 {
+    let (host, (dst, src)) = (h as *mut u8, if w { (dev, h) } else { (h, dev) });
+    match (k, w, s) {
+        (1 | 4, true, Some(s)) => unsafe { cuMemcpyHtoDAsync_v2(dev, host, n, s) },
+        (1 | 4, true, None) => unsafe { cuMemcpyHtoD_v2(dev, host, n) },
+        (2 | 4, false, Some(s)) => unsafe { cuMemcpyDtoHAsync_v2(host, dev, n, s) },
+        (2 | 4, false, None) => unsafe { cuMemcpyDtoH_v2(host, dev, n) },
+        (3, _, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(dst, src, n, s) },
+        (3, _, None) => unsafe { cuMemcpyDtoD_v2(dst, src, n) },
         _ => 999,
     }
 }
@@ -81,11 +71,12 @@ impl Drop for View {
             unsafe { cuStreamDestroy_v2(self.stream) };
         }
         if self.base != 0 {
-            if self.imported {
-                unsafe { cuIpcCloseMemHandle(self.base) };
+            let f = if self.imported {
+                cuIpcCloseMemHandle
             } else {
-                unsafe { cuMemFree_v2(self.base) };
-            }
+                cuMemFree_v2
+            };
+            unsafe { f(self.base) };
         }
         drop(ctx);
         if self.retained != 0 {
@@ -114,13 +105,12 @@ impl View {
         let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
-        let prev = output(cuCtxGetCurrent).unwrap_or_default();
+        let prev = output(cuCtxGetCurrent).unwrap_or(0);
         let _restore = OnDrop(|| {
             unsafe { cuCtxSetCurrent(prev) };
         });
-        let open = || {
-            output(|ptr| unsafe { cuIpcOpenMemHandle_v2(ptr, map.handle, 1) }).filter(|&p| p != 0)
-        };
+        let open =
+            || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, map.handle, 1) }).filter(|&p| p != 0);
         self.ctx = prev;
         if per_thread || prev != 0 {
             self.base = open().unwrap_or(0);
@@ -128,47 +118,37 @@ impl View {
         }
         if self.base == 0 {
             self.ctx = 0;
-            let preferred = preferred_device();
-            let count = output(cuDeviceGetCount).unwrap_or(0).max(1);
-            let devices = preferred
-                .into_iter()
-                .chain((0..count).filter(|&i| Some(i) != preferred));
-            for (device, ctx) in devices.filter_map(primary) {
-                if let Some(ptr) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
-                    (self.base, self.ctx, self.retained) = (ptr, ctx, device + 1);
+            let pref = preferred_device();
+            let n = output(cuDeviceGetCount).unwrap_or(0).max(1);
+            let devs = pref.into_iter().chain((0..n).filter(|&i| Some(i) != pref));
+            for (dev, ctx) in devs.filter_map(primary) {
+                if let Some(p) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
+                    (self.base, self.ctx, self.retained) = (p, ctx, dev + 1);
                     break;
                 }
                 unsafe { cuCtxSetCurrent(prev) };
-                unsafe { cuDevicePrimaryCtxRelease_v2(device) };
+                unsafe { cuDevicePrimaryCtxRelease_v2(dev) };
             }
         }
         // A blocking default-stream copy can deadlock with an active kernel.
         if self.base != 0 {
-            self.stream = output(|stream| cuStreamCreate(stream, 1)).unwrap_or_default();
+            self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or(0);
         }
         self.stream != 0
     }
 
     // Copy one entry between GPU memory and a validated host slice, using GDRCopy when enabled.
     pub(crate) fn transfer(&self, map: &Map, offset: usize, buf: Buf<'_>) -> bool {
-        let (host_addr, len, write) = match buf {
+        let (host, len, write) = match buf {
             Buf::Read(dst) => {
-                if option_env!("NV_GDRCOPY") == Some("1") {
-                    let cfg = unsafe { &*config_ptr() };
-                    let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
-                    let allowed =
-                        cfg.enable_gpu_gdrcopy && (limit == 0 || dst.len() as u64 <= limit);
-                    if allowed
-                        && self.mapping.lock().unwrap().copy(
-                            self.base,
-                            map.stride * map.entries,
-                            offset,
-                            dst,
-                        )
-                    {
-                        return true;
-                    }
-                }
+                let total = map.stride * map.entries;
+                let gdr = option_env!("NV_GDRCOPY") == Some("1")
+                    && self
+                        .mapping
+                        .lock()
+                        .unwrap()
+                        .copy(self.base, total, offset, dst);
+                return_if!(gdr, true);
                 (dst.as_mut_ptr() as u64, dst.len(), false)
             }
             Buf::Write(src) => (src.as_ptr() as u64, src.len(), true),
@@ -177,9 +157,8 @@ impl View {
         let stream = (self.stream != 0).then_some(self.stream);
         let _ctx = self.push();
         return_if!(self.ctx != 0 && _ctx.is_none(), false);
-        let copied = unsafe { copy(addr, host_addr, len, write, 4, stream) };
-        let synchronized = stream.is_none_or(|stream| unsafe { cuStreamSynchronize(stream) == 0 });
-        let ok = copied == 0 && synchronized;
+        let ok = unsafe { copy(addr, host, len, write, 4, stream) } == 0
+            && stream.is_none_or(|s| unsafe { cuStreamSynchronize(s) } == 0);
         fence(if write { Release } else { Acquire });
         ok
     }
@@ -298,7 +277,7 @@ impl SlotState {
     fn token(&self) -> u64 {
         match *self {
             Self::Empty => 0,
-            Self::Busy(token) | Self::Device(token, _) | Self::Kernel(token, _) => token,
+            Self::Busy(t) | Self::Device(t, _) | Self::Kernel(t, _) => t,
         }
     }
 }
@@ -313,12 +292,11 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
     let (token, size) = (map.token, map.stride * map.entries);
     return_if!(token == 0, false);
     let mut view = View::default();
-    view.ctx = output(cuCtxGetCurrent).unwrap_or_default();
-    view.base = some_or_return!(output(|ptr| cuMemAlloc_v2(ptr, size)), false);
-    let failed = unsafe {
-        cuMemsetD8_v2(view.base, 0, size) != 0 || cuIpcGetMemHandle(&mut map.handle, view.base) != 0
-    };
-    return_if!(failed, false);
+    view.ctx = output(cuCtxGetCurrent).unwrap_or(0);
+    view.base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
+    let fail = unsafe { cuMemsetD8_v2(view.base, 0, size) } != 0
+        || unsafe { cuIpcGetMemHandle(&mut map.handle, view.base) } != 0;
+    return_if!(fail, false);
     for step in 0..SLOTS {
         let slot = (map.slot + step) % SLOTS;
         let mut entry = VIEWS[slot].lock().unwrap();
@@ -335,40 +313,33 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
 // Insert `Busy` before releasing the slot lock so racing importers never open the same IPC handle
 // twice. Never resurrect a view after concurrent retirement removes its token.
 pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -> T) -> Option<T> {
-    let token = map.token;
+    let (token, slot) = (map.token, VIEWS.get(map.slot)?);
     return_if!(token == 0, None);
-    let slot = VIEWS.get(map.slot)?;
-    let existing = {
+    let existing = match &mut *slot.lock().unwrap() {
+        SlotState::Device(t, v) if *t == token => Some(Arc::clone(v)),
+        SlotState::Busy(t) if *t == token => return None,
+        _ if !import => return None,
+        entry => {
+            HIGH_SLOT.fetch_max(map.slot + 1, Release);
+            *entry = SlotState::Busy(token);
+            None
+        }
+    };
+    let view = existing.or_else(|| {
+        let mut v = View::default();
+        let ok = v.import(map);
         let mut entry = slot.lock().unwrap();
-        match &*entry {
-            SlotState::Device(t, view) if *t == token => Some(Arc::clone(view)),
-            SlotState::Busy(t) if *t == token => return None,
-            _ if !import => return None,
-            _ => {
-                HIGH_SLOT.fetch_max(map.slot + 1, Release);
-                *entry = SlotState::Busy(token);
-                None
+        let ours = matches!(*entry, SlotState::Busy(t) if t == token);
+        if !ok || !ours {
+            if ours {
+                *entry = SlotState::Empty;
             }
+            return None;
         }
-    };
-    let view = match existing {
-        Some(view) => view,
-        None => {
-            let mut view = View::default();
-            let ok = view.import(map);
-            let mut entry = slot.lock().unwrap();
-            let ours = matches!(*entry, SlotState::Busy(t) if t == token);
-            if !ok || !ours {
-                if ours {
-                    *entry = SlotState::Empty;
-                }
-                return None;
-            }
-            let arc = Arc::new(view);
-            *entry = SlotState::Device(token, Arc::clone(&arc));
-            arc
-        }
-    };
+        let arc = Arc::new(v);
+        *entry = SlotState::Device(token, Arc::clone(&arc));
+        Some(arc)
+    })?;
     let result = action(&view);
     matches!(*slot.lock().unwrap(), SlotState::Device(t, _) if t == token).then_some(result)
 }
@@ -376,36 +347,32 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
 // Reuse an open kernel-map view for this generation or open a new fd/mmap handle.
 pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelView) -> T) -> Result<T, i32> {
     let (token, slot) = (map.token, VIEWS.get(map.slot).ok_or(-9)?);
-    let mut entry = slot.lock().unwrap();
-    let view = match &*entry {
-        SlotState::Kernel(t, view) if *t == token => Arc::clone(view),
-        _ => {
-            let view = Arc::new(KernelView::open(map.id, map.stride, map.entries)?);
+    let view = match &mut *slot.lock().unwrap() {
+        SlotState::Kernel(t, v) if *t == token => Arc::clone(v),
+        entry => {
+            let v = Arc::new(KernelView::open(map.id, map.stride, map.entries)?);
             HIGH_SLOT.fetch_max(map.slot + 1, Release);
-            *entry = SlotState::Kernel(token, Arc::clone(&view));
-            view
+            *entry = SlotState::Kernel(token, Arc::clone(&v));
+            v
         }
     };
-    drop(entry);
     Ok(action(&view))
 }
 
 // Remove a slot entry only when its generation token matches; drop the view outside the lock.
 pub(crate) fn release(slot: usize, token: u64) {
     let slot = some_or_return!(VIEWS.get(slot));
-    let mut entry = slot.lock().unwrap();
-    let old = (entry.token() == token && token != 0)
-        .then(|| std::mem::replace(&mut *entry, SlotState::Empty));
-    drop((entry, old));
+    let old = {
+        let mut e = slot.lock().unwrap();
+        (e.token() == token && token != 0).then(|| std::mem::replace(&mut *e, SlotState::Empty))
+    };
+    drop(old);
 }
 
 // Drain populated slots on SHM teardown before unmapping host memory without faulting unused pages.
 pub(crate) fn release_views() {
-    for slot in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
-        drop(std::mem::replace(
-            &mut *slot.lock().unwrap(),
-            SlotState::Empty,
-        ));
+    for s in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
+        drop(std::mem::replace(&mut *s.lock().unwrap(), SlotState::Empty));
     }
 }
 
@@ -418,13 +385,13 @@ fn preferred_device() -> Option<i32> {
 }
 
 fn primary(index: i32) -> Option<(i32, usize)> {
-    let device = output(|out| cuDeviceGet(out, index))?;
-    output(|ctx| cuDevicePrimaryCtxRetain(ctx, device)).map(|ctx| (device, ctx))
+    let dev = output(|o| cuDeviceGet(o, index))?;
+    output(|c| cuDevicePrimaryCtxRetain(c, dev)).map(|c| (dev, c))
 }
 
 fn default_device() -> Option<i32> {
     (cuInit(0) == 0)
-        .then(|| output(|out| cuDeviceGet(out, 0)))
+        .then(|| output(|o| cuDeviceGet(o, 0)))
         .flatten()
 }
 
@@ -442,25 +409,28 @@ pub(crate) fn map_context() {
     static CTX: Mutex<usize> = Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
-        *ctx = default_device()
-            .and_then(|dev| output(|out| cuCtxCreate_v2(out, 0, dev)).filter(|&c| c != 0))
+        let dev = default_device();
+        *ctx = dev
+            .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)).filter(|&c| c != 0))
             .unwrap_or(0);
-    } else if output(cuCtxGetCurrent).is_some_and(|current| current != *ctx) {
+    } else if output(cuCtxGetCurrent).is_some_and(|c| c != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
 }
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let device = output(cuCtxGetDevice).or_else(default_device)?;
-    let major = output(|out| cuDeviceGetAttribute(out, 75, device))?;
-    let minor = output(|out| cuDeviceGetAttribute(out, 76, device))?;
-    Some(10 * major + minor)
+    let dev = output(cuCtxGetDevice).or_else(default_device)?;
+    let (maj, min) = (
+        output(|o| cuDeviceGetAttribute(o, 75, dev))?,
+        output(|o| cuDeviceGetAttribute(o, 76, dev))?,
+    );
+    Some(10 * maj + min)
 }
 
 // Address translation only; does not read or write host bytes.
 pub(crate) fn device_pointer(host: Data) -> u64 {
-    output(|out| cuMemHostGetDevicePointer_v2(out, host, 0)).unwrap_or(0)
+    output(|o| cuMemHostGetDevicePointer_v2(o, host, 0)).unwrap_or(0)
 }
 
 #[cfg(all(test, not(native)))]

@@ -3,7 +3,7 @@
 //! needing no separate slot table, reader lock, or teardown sequence.
 use crate::{device::output, maps::Data, Addr};
 use bpftime_attach_common::linux::{dlsym, DlHandle};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{config_ptr, return_if, some_or_return};
 use std::{ffi::CStr, sync::OnceLock};
 
 // SAFETY: caller ensures exported symbol matches ABI `T` and keeps `lib` loaded.
@@ -71,15 +71,13 @@ struct Region {
 // Unmap BAR, unpin device memory, then close the GDRCopy context in reverse order.
 impl Drop for Region {
     fn drop(&mut self) {
-        unsafe {
-            if self.bar != 0 {
-                (self.api.unmap)(self.ctx, self.handle, self.bar, self.len);
-            }
-            if self.handle != 0 {
-                (self.api.unpin)(self.ctx, self.handle);
-            }
-            (self.api.close)(self.ctx);
+        if self.bar != 0 {
+            unsafe { (self.api.unmap)(self.ctx, self.handle, self.bar, self.len) };
         }
+        if self.handle != 0 {
+            unsafe { (self.api.unpin)(self.ctx, self.handle) };
+        }
+        unsafe { (self.api.close)(self.ctx) };
     }
 }
 
@@ -88,12 +86,18 @@ pub(crate) struct Mapping(Option<Option<Region>>);
 impl Mapping {
     // Lazily pin and map `base..base+total`, then copy `dst.len()` bytes from `offset` into `dst`.
     pub(crate) fn copy(&mut self, base: u64, total: usize, offset: usize, dst: &mut [u8]) -> bool {
-        let region = some_or_return!(
+        let cfg = unsafe { &*config_ptr() };
+        let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
+        return_if!(
+            !cfg.enable_gpu_gdrcopy || (limit != 0 && dst.len() as u64 > limit),
+            false
+        );
+        let r = some_or_return!(
             self.0.get_or_insert_with(|| {
                 let api = api()?;
                 let ctx = (api.open)();
                 return_if!(ctx == 0, None);
-                let mut region = Region {
+                let mut r = Region {
                     api,
                     ctx,
                     handle: 0,
@@ -101,27 +105,24 @@ impl Mapping {
                     len: total,
                     offset: 0,
                 };
-                region.handle = api
+                let v2 = api
                     .pin_v2
-                    .and_then(|pin| output(|out| unsafe { pin(ctx, base, total, 0, out) }))
-                    .or_else(|| output(|out| unsafe { (api.pin)(ctx, base, total, 0, 0, out) }))?;
-                let mapped = unsafe { (api.map)(ctx, region.handle, &mut region.bar, total) };
-                return_if!(mapped != 0 || region.bar == 0, None);
-                let info = output(|info| unsafe { (api.info)(ctx, region.handle, info) })?;
-                region.offset = base.checked_sub(info.0[0])? as usize;
-                (region.offset.checked_add(total)? <= info.0[1] as usize).then_some(region)
+                    .and_then(|p| output(|o| unsafe { p(ctx, base, total, 0, o) }));
+                r.handle =
+                    v2.or_else(|| output(|o| unsafe { (api.pin)(ctx, base, total, 0, 0, o) }))?;
+                return_if!(
+                    unsafe { (api.map)(ctx, r.handle, &mut r.bar, total) } != 0 || r.bar == 0,
+                    None
+                );
+                let info = output(|i| unsafe { (api.info)(ctx, r.handle, i) })?;
+                r.offset = base.checked_sub(info.0[0])? as usize;
+                (r.offset.checked_add(total)? <= info.0[1] as usize).then_some(r)
             }),
             false
         );
-        offset <= region.len
-            && dst.len() <= region.len - offset
-            && unsafe {
-                (region.api.copy)(
-                    region.handle,
-                    dst.as_mut_ptr(),
-                    region.bar + region.offset + offset,
-                    dst.len(),
-                ) == 0
-            }
+        let va = r.bar + r.offset + offset;
+        offset <= r.len
+            && dst.len() <= r.len - offset
+            && unsafe { (r.api.copy)(r.handle, dst.as_mut_ptr(), va, dst.len()) } == 0
     }
 }

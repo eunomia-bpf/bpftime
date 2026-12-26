@@ -39,6 +39,7 @@ pub(crate) struct Context {
     host: Pinned,
     pub device: usize,
 }
+#[cfg(all(test, native))]
 impl Context {
     pub(crate) fn host(&self) -> *mut Mailbox {
         self.host.raw
@@ -109,8 +110,9 @@ fn serve(mailbox: &mut Mailbox) {
     mailbox.result = match op {
         1 => {
             let ptr = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as u64;
-            let mem_type = output(|val: &mut u32| unsafe {
-                cuPointerGetAttribute((&raw mut *val).cast(), 2, ptr)
+            let mem_type = output(|val: &mut u32| {
+                let dst = (&raw mut *val).cast();
+                unsafe { cuPointerGetAttribute(dst, 2, ptr) }
             });
             if ptr == 0 || matches!(mem_type, Some(2 | 4)) {
                 ptr
@@ -122,15 +124,10 @@ fn serve(mailbox: &mut Mailbox) {
                     .unwrap_or(0)
             }
         }
-        2 if map_value_size(fd).is_ok_and(|size| size > 0 && size as usize <= MAX) => unsafe {
-            bpftime_map_update_elem_with_origin(
-                fd,
-                key,
-                mailbox.value.as_ptr(),
-                mailbox.flags,
-                false,
-            ) as u64
-        },
+        2 if map_value_size(fd).is_ok_and(|size| size > 0 && size as usize <= MAX) => {
+            let (v, f) = (mailbox.value.as_ptr(), mailbox.flags);
+            (unsafe { bpftime_map_update_elem_with_origin(fd, key, v, f, false) }) as u64
+        }
         3 => unsafe { bpftime_map_delete_elem_with_origin(fd, key, false) as u64 },
         6 => {
             let len = u32::from_ne_bytes(*mailbox.key[1000..].first_chunk().unwrap());
@@ -165,7 +162,7 @@ pub(crate) fn create() -> Option<Box<Context>> {
     let mut watcher = WATCHER.lock().unwrap();
     return_if!(watcher.is_some(), Some(ctx));
     // Only this watcher services this mailbox until `Context::drop` joins it.
-    let mailbox_addr = ctx.host() as usize;
+    let mailbox_addr = ctx.host.raw as usize;
     STOP.store(false, Release);
     *watcher = thread::Builder::new()
         .spawn(move || {
