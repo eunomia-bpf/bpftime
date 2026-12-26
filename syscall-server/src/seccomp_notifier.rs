@@ -38,10 +38,8 @@ fn spawn() -> Option<()> {
         fn pthread_detach(tid: usize) -> i32;
     }
     let mut tid = 0;
-    return_if!(
-        unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0,
-        None
-    );
+    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
+    return_if!(rc != 0, None);
     unsafe { pthread_detach(tid) };
     Some(())
 }
