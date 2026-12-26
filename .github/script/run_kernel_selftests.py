@@ -6,7 +6,7 @@ Makefile. test_progs (with upstream test_loader.c) and bench execute unmodified;
 test_maps links a minimal per-subtest dispatcher against Makefile-built
 map_tests/*.test.o because upstream test_maps.c aborts on the first failure.
 """
-import argparse, collections, contextlib, json, os, signal, socket, subprocess, sys, tempfile, time
+import argparse, collections, contextlib, ctypes, json, os, signal, subprocess, sys, tempfile, time
 
 def _group(specs):
     return {n: val for val, names in specs for n in names.split()}
@@ -206,21 +206,24 @@ def parse_bench_hits(out):
     return None
 
 
-def refresh_agent(pid, deadline):
-    while time.monotonic() < deadline:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(5.0)
-            try:
-                s.connect(f"\0bpftime-agent-{pid}")
-                s.sendall(b"refresh \n")
-                # The agent reads the request until EOF; without SHUT_WR it waits
-                # for its 1 s receive timeout before attaching.
-                s.shutdown(socket.SHUT_WR)
-                if s.recv(128).decode(errors="replace").strip().startswith("ok"):
-                    return True
-            except OSError:
-                time.sleep(0.1)
-    return False
+def allow_ptrace():
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
+
+
+def attach_agent(pid, agent_path, syscall_server, shm, deadline):
+    agent_dir = os.path.dirname(os.path.abspath(agent_path))
+    server_dir = os.path.dirname(os.path.abspath(syscall_server))
+    cli = next((p for d in (agent_dir, server_dir)
+                if os.path.isfile(p := os.path.join(d, "bpftime"))), "bpftime")
+    env = dict(os.environ, BPFTIME_GLOBAL_SHM_NAME=shm,
+               BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
+    while not os.path.exists("/dev/shm/" + shm) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.6)
+    rc, out, err = run_cmd([cli, "-i", agent_dir, "attach", str(pid)], env=env,
+                           timeout=max(deadline - time.monotonic(), 2.0))
+    return rc == 0, (out + "\n" + err).strip()
 
 
 def run_bench_one(bench, name, mode, a, kernel=False):
@@ -232,18 +235,16 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     env = dict(os.environ)
     if not kernel:
         env.update(btf_env())
-        preload = os.path.abspath(a.syscall_server) + (":" + os.path.abspath(a.agent) if mode == "uprobe" else "")
-        if mode == "uprobe":
-            env["BPFTIME_ENABLE_AGENT_IPC"] = "1"
-        env.update(LD_PRELOAD=preload, BPFTIME_GLOBAL_SHM_NAME=shm,
+        env.update(LD_PRELOAD=os.path.abspath(a.syscall_server), BPFTIME_GLOBAL_SHM_NAME=shm,
                    BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
     rm_quiet("/dev/shm/" + shm)
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    refreshed = None
+    preexec = allow_ptrace if not kernel and mode == "uprobe" else None
+    proc = subprocess.Popen(cmd, env=env, preexec_fn=preexec, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    refreshed, attach_log = None, ""
     try:
         if not kernel and mode == "uprobe":
-            time.sleep(0.6)
-            refreshed = refresh_agent(proc.pid, time.monotonic() + max(a.warmup + a.duration, 5))
+            refreshed, attach_log = attach_agent(
+                proc.pid, a.agent, a.syscall_server, shm, time.monotonic() + max(a.warmup + a.duration, 5))
         out, err = proc.communicate(timeout=a.warmup + a.duration + 30)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
@@ -256,7 +257,8 @@ def run_bench_one(bench, name, mode, a, kernel=False):
         result["refresh_ok"] = refreshed
         result["ok"] &= refreshed
     if not result["ok"]:
-        result["stderr_tail"] = "\n".join(err.splitlines()[-20:])
+        tail = err.splitlines()[-20:] + (["[attach] " + attach_log[-1000:]] if attach_log else [])
+        result["stderr_tail"] = "\n".join(tail)
     return result
 
 

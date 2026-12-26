@@ -76,7 +76,12 @@ jobs:
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
       - uses: dtolnay/rust-toolchain@stable
       - name: Build bpftime
-        run: make release
+        run: |
+          make release
+          # Unmodified Linux bench uprobe targets are 5-6 bytes (endbr64 + [nop] + ret),
+          # shorter than Frida Gum's inline detour; use the trap uprobe agent for selftests.
+          cargo build --release --locked --offline -p bpftime_agent \
+            --no-default-features --features bpftime_trap --target-dir target/trap
       - name: Download Linux v6.6 selftests
         id: download
         run: |
@@ -107,7 +112,7 @@ jobs:
           python3 .github/script/run_kernel_selftests.py "${flags[@]}" \
             --kernel-src "$RUNNER_TEMP/linux" \
             --syscall-server target/release/libbpftime-syscall-server.so \
-            --agent target/release/libbpftime-agent.so \
+            --agent target/trap/release/libbpftime-agent.so \
             --output "$RUNNER_TEMP/kernel-selftests.json"
       - if: always()
         uses: actions/upload-artifact@v4
