@@ -72,7 +72,6 @@ void _start(void)
 
 #include <dlfcn.h>
 #include <linux/seccomp.h>
-#include <stdlib.h>
 #include <pthread.h>
 #include "map_test.h"
 
