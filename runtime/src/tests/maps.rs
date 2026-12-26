@@ -843,7 +843,7 @@ fixture! { in_shm, perf_link_ignores_lddw_payload, || unsafe {
     // The LDDW payload looks like another map reference.
     let code = [(3u64 << 32) | 0x2018, (4u64 << 32) | 0x1018];
     assert_eq!(bpftime_progs_create(5, ptr(&code), 2, c"read".as_ptr(), 2), 5);
-    assert_eq!([3, 4].map(|fd| bpftime_is_map_referenced_by_prog(fd)), [1, 0]);
+    assert_eq!([3, 4].map(bpftime_is_map_referenced_by_prog), [1, 0]);
     let link = |target| bpftime_link_create(6, out(&mut [5u32, target, 41, 0, 0, 0]).cast());
     assert_eq!(preserves_errno(|| link(4)), -EBADF);
     assert_eq!(probe_event(7, 0, null(), 1, 2, 0), 7);

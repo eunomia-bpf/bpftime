@@ -4,74 +4,55 @@ use core::borrow::Borrow;
 
 // The second LDDW word is payload even when it resembles an instruction.
 // Enumerate before skipping it so rejections retain their original PC.
-fn opcodes<T: Borrow<Insn>>(
-    words: impl Iterator<Item = T>,
-    select: impl Fn(u8) -> bool,
-) -> impl Iterator<Item = (usize, T)> {
-    let mut words = words.enumerate();
-    core::iter::from_fn(move || loop {
-        let (pc, insn) = words.next()?;
-        let code = insn.borrow().code;
-        if code == 0x18 {
-            words.next();
-        }
-        return_if!(select(code), Some((pc, insn)));
+fn opcodes<T: Borrow<Insn>>(words: impl Iterator<Item = T>) -> impl Iterator<Item = (usize, T)> {
+    let mut payload = false;
+    words.enumerate().filter(move |(_, i)| {
+        let next = !payload && i.borrow().code == 0x18;
+        !core::mem::replace(&mut payload, next)
     })
 }
 
 // LDDW pseudo map fd (1) and map value (2) both retain the map.
 pub fn map_fds(words: impl Iterator<Item = Insn>, values: bool) -> impl Iterator<Item = i32> {
-    opcodes(words, |code| code == 0x18)
-        .filter_map(move |(_, i)| (i.src() == 1 || values && i.src() == 2).then_some(i.imm))
+    opcodes(words).filter_map(move |(_, i)| {
+        (i.code == 0x18 && (i.src() == 1 || values && i.src() == 2)).then_some(i.imm)
+    })
 }
 
 // Only the program's private instruction copy is rewritten, before any audit.
 pub fn neutralize(code: &mut [Insn]) {
-    for (_, i) in opcodes(code.iter_mut(), |code| code == 0x85) {
-        if (i.src(), i.imm) == (0, 0xbad2310) {
+    for (_, i) in opcodes(code.iter_mut()) {
+        if (i.code, i.src(), i.imm) == (0x85, 0, 0xbad2310) {
             *i = bpftime_vm::insn(0x95, 0, 0, 0);
         }
     }
-}
-const REGISTERED: u8 = 1;
-const SIGNAL_SAFE: u8 = 2;
-pub(crate) fn registered(safe: bool) -> u8 {
-    REGISTERED | (u8::from(safe) * SIGNAL_SAFE)
 }
 
 // Return the first rejected PC (or the instruction count) and async eligibility.
 pub(crate) fn inspect(
     insns: impl ExactSizeIterator<Item = Insn>,
-    flags: &[u8],
     signal: bool,
+    admitted: impl Fn(u32) -> bool,
 ) -> (usize, u8) {
-    const ELIGIBLE: u8 = 1;
-    const TAIL_CALL: u8 = 2;
-    const NEEDS_STACK: u8 = 4;
-    let required = if signal { SIGNAL_SAFE } else { REGISTERED };
+    // Bits: 1 = async-eligible, 2 = tail-call, 4 = needs-stack.
     let mut rejected = insns.len();
-    let mut bits = if rejected == 0 { 0 } else { ELIGIBLE };
-    for (pc, call) in opcodes(insns, |code| matches!(code, 0x85 | 0x8d)) {
+    let mut bits = u8::from(rejected != 0);
+    for (pc, call) in opcodes(insns) {
         // CALLX ends the ordinary audit but cannot enter a signal callback.
-        if call.code == 0x8d {
-            return (if signal { rejected.min(pc) } else { rejected }, 0);
+        match (call.code, call.src()) {
+            (0x8d, _) => return (if signal { rejected.min(pc) } else { rejected }, 0),
+            (0x85, 0) => {}
+            (0x85, _) if signal => return (rejected.min(pc), bits),
+            _ => continue,
         }
-        if call.src() != 0 {
-            if signal {
-                rejected = rejected.min(pc);
-            }
-            continue;
-        }
-        if flags.get(call.imm as usize).copied().unwrap_or(0) & required == 0 {
-            rejected = rejected.min(pc);
+        if pc < rejected && !admitted(call.imm as u32) {
+            rejected = pc;
         }
         match call.imm {
-            12 => bits |= TAIL_CALL | NEEDS_STACK,
-            4 | 112..=115 => bits |= NEEDS_STACK,
+            12 => bits |= 6,
+            4 | 112..=115 => bits |= 4,
             // Target mutation, stack walks and unforwarded identity or TLS.
-            15 | 27 | 36 | 58 | 67 | 80 | 109 | 117 | 125 | 183 | 184 | 186 | 187 => {
-                bits &= !ELIGIBLE
-            }
+            15 | 27 | 36 | 58 | 67 | 80 | 109 | 117 | 125 | 183 | 184 | 186 | 187 => bits &= !1,
             _ => {}
         }
     }
@@ -103,20 +84,18 @@ fn word(code: u8, imm: i32) -> Insn {
 
 #[test]
 fn call_admission() {
-    let mut flags = [0; 110];
-    flags[7] = registered(false);
     for (id, pc) in [(109, 1), (7, 3)] {
         let code = [word(0xb7, 0), word(0x85, id), word(0x95, 0)];
-        assert_eq!(inspect(code.into_iter(), &flags, false).0, pc);
+        assert_eq!(inspect(code.into_iter(), false, |id| id == 7).0, pc);
     }
     let program = || [word(0x18, 0), word(0x8d, 0), word(0x85, 12)].into_iter();
-    assert_eq!(inspect(program(), &[1; 13], false), (3, 7));
-    assert_eq!(inspect(program(), &[1; 13], true), (2, 7));
+    assert_eq!(inspect(program(), false, |_| true), (3, 7));
+    assert_eq!(inspect(program(), true, |_| false), (2, 7));
     let indirect = || [word(0x8d, 0), word(0x85, -1)].into_iter();
-    assert_eq!(inspect(indirect(), &[], false), (2, 0));
-    assert_eq!(inspect(indirect(), &[], true), (0, 0));
+    assert_eq!(inspect(indirect(), false, |_| true), (2, 0));
+    assert_eq!(inspect(indirect(), true, |_| true), (0, 0));
 
-    let audit = |op| inspect([op, word(0x95, 0)].into_iter(), &[], false).1;
+    let audit = |op| inspect([op, word(0x95, 0)].into_iter(), false, |_| true).1;
     assert_eq!(audit(word(0x85, 12)) & 7, 7);
     assert_eq!(audit(word(0xb7, 42)), 1);
     assert_eq!(audit(word(0x8d, 0)), 0);
