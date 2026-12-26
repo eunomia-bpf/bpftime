@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Per-thread platform data for verifying raw eBPF instructions.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, TryReserveError};
 use std::ffi::{c_char, c_void, CStr, CString};
