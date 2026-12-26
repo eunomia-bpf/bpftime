@@ -350,33 +350,33 @@ pub fn identity() -> u64 {
 }
 
 fn pid_tgid(translate: bool) -> u64 {
+    use sys::os::{cached_id, tid};
+    let fallback = || pair(local_pid() as u32, tid());
+    let (local, _owner) = some_or_return!(sys::task::slot(), fallback());
+    let t = local.helpers.get();
     // The calling thread owns these fields. Keep no borrow across a TID lookup.
-    let t = tls();
-    return_if!(t.is_null(), pair(local_pid() as u32, sys::os::tid()));
-    if let Some(s) = unsafe { (*t).sample.as_ref() }.filter(|s| translate && s.pid > 0) {
+    let (sample, caller, host) = unsafe { ((*t).sample.as_ref(), (*t).caller, &(*t).host_tid) };
+    if let Some(s) = sample.filter(|s| translate && s.pid > 0) {
         return pair(s.pid as u32, s.tid as u32);
     }
     let pid = local_pid() as u32;
-    let caller = unsafe { (*t).caller };
     return_if!(caller != 0, pair(pid, caller));
-    let cache = PROCESS.fork_ready.load(Relaxed);
-    let mut tid = unsafe { (*t).tid };
-    if tid == 0 || !cache {
-        tid = sys::os::tid();
-        unsafe { (*t).tid = tid };
-    }
-    let id = pair(pid, tid);
+    #[cfg(target_os = "macos")]
+    return pair(pid, cached_id(host, tid));
     #[cfg(target_os = "linux")]
-    if translate {
-        let tid = unsafe { (*t).host_tid };
-        return_if!(tid != 0 && cache, pair(PROCESS.host_pid.load(Acquire), tid));
+    {
+        // The slot owner already carries the local TID, including after fork.
+        let native = || {
+            return_if!(!PROCESS.fork_ready.load(Relaxed), tid());
+            _owner.load(Relaxed) as u32
+        };
+        return_if!(!translate, pair(pid, native()));
         let root = unsafe { &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>() };
-        let id = helper::identity::translate(root, id, cache);
-        return_if!(!cache, id);
-        unsafe { (*t).host_tid = id as u32 };
-        return id;
+        let read = |suffix| helper::identity::nspid(root, suffix);
+        let pid = cached_id(&PROCESS.host_pid, || read(b"/self/status").unwrap_or(pid));
+        let tid = cached_id(host, || read(b"/thread-self/status").unwrap_or_else(native));
+        pair(pid, tid)
     }
-    id
 }
 
 pub use sys::task::current as current_task;

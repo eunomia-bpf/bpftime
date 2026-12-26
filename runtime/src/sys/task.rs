@@ -5,7 +5,7 @@ use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_void},
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
 };
 pub(crate) const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
@@ -54,7 +54,7 @@ pub struct Callbacks {
 }
 
 pub(crate) struct Process {
-    pub pid: AtomicI32,
+    pub pid: AtomicU32,
     pub host_pid: AtomicU32,
     pub comm: AtomicPtr<c_char>,
     #[cfg(any(test, target_os = "linux"))]
@@ -89,9 +89,7 @@ pub struct ThreadState {
     pub caller: u32,
     pub depth: u32,
     pub cache: *mut *const u8,
-    pub(crate) tid: u32,
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) host_tid: u32,
+    pub(crate) host_tid: AtomicU32,
     pub(crate) random: u64,
     pub(crate) pushing: bool,
     pub(crate) window: *mut ProbeWindow,
@@ -99,16 +97,16 @@ pub struct ThreadState {
     pub(crate) stack: StackBounds,
     pub(crate) iter: *mut u8,
 }
-struct Local {
-    helpers: UnsafeCell<ThreadState>,
+pub(crate) struct Local {
+    pub(crate) helpers: UnsafeCell<ThreadState>,
     scratch: UnsafeCell<i32>,
     execution: platform::Tls,
     callbacks: UnsafeCell<Callbacks>,
-    leases: AtomicPtr<c_void>,
-    fork_locked: core::cell::Cell<bool>,
+    pub(crate) leases: AtomicPtr<c_void>,
+    pub(crate) fork: core::cell::Cell<(bool, bool)>,
 }
 pub(crate) struct ThreadSlot {
-    owner: AtomicU64,
+    pub(crate) owner: AtomicU64,
     state: UnsafeCell<Local>,
 }
 // Only the winning thread may access state until it exits. Zero is unowned.
@@ -140,14 +138,19 @@ core::arch::global_asm!(
     ".text"
 );
 #[inline]
-fn local() -> Option<&'static Local> {
+pub(crate) fn slot() -> Option<(&'static Local, &'static AtomicU64)> {
     // Only this thread and its signal handlers see the aligned TLS word.
-    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
     let p = guard.load(Acquire);
     let p = if p.is_null() { claim(guard) } else { p };
     // Only a claimed slot can be dereferenced, including after a lost claim.
     return_if!(p == core::ptr::dangling_mut(), None);
-    unsafe { p.as_ref() }
+    let slot = unsafe { p.as_ref()? };
+    Some((unsafe { &*slot.state.get() }, &slot.owner))
+}
+
+pub(crate) fn local() -> Option<&'static Local> {
+    Some(slot()?.0)
 }
 #[cfg(target_os = "linux")]
 fn next_owner(old: u64, tid: u32) -> u64 {
@@ -157,7 +160,7 @@ fn next_owner(old: u64, tid: u32) -> u64 {
 // The guard is private to this thread and can only contain a slot it owns,
 // null, or the in-progress/disabled sentinel.
 #[cold]
-fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
+fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
     if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
     {
         return p;
@@ -197,10 +200,10 @@ fn claim(guard: &AtomicPtr<Local>) -> *mut Local {
         unsafe {
             p.write_bytes(0, 1);
             (*p).execution.init();
-            (*(*p).helpers.get()).tid = tid;
         }
-        guard.store(p, Release);
-        return p;
+        let slot_ptr = core::ptr::from_ref(slot).cast_mut();
+        guard.store(slot_ptr, Release);
+        return slot_ptr;
     }
     // At live capacity, keep this guard disabled to avoid scanning on every event.
     null_mut()
@@ -215,7 +218,7 @@ pub(crate) fn fill_slots() {
     for guard in &guards {
         let p = claim(guard);
         assert!(!p.is_null(), "early slot exhaustion");
-        unsafe { (*(*p).callbacks.get()).depth = 1 };
+        unsafe { (*(*(*p).state.get()).callbacks.get()).depth = 1 };
     }
     let exhausted = AtomicPtr::new(null_mut());
     assert!(claim(&exhausted).is_null());
@@ -248,19 +251,15 @@ pub fn current() -> u64 {
 pub fn execution() -> Option<&'static platform::Tls> {
     Some(&local()?.execution)
 }
-pub(crate) fn fork_locked() -> Option<&'static core::cell::Cell<bool>> {
-    Some(&local()?.fork_locked)
-}
-pub(crate) fn leases() -> Option<&'static AtomicPtr<c_void>> {
-    Some(&local()?.leases)
-}
 pub(crate) fn scratch() -> *mut i32 {
     local().map_or(null_mut(), |t| t.scratch.get())
 }
 pub(crate) fn active() -> bool {
     local().is_some_and(|t| unsafe { (*t.callbacks.get()).depth != 0 })
 }
-pub fn bpftime_callback_state() -> *mut Callbacks {
+// Only the native fixture calls bpftime_enter_callback().
+#[cfg_attr(all(test, map_fixtures), no_mangle)]
+pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
     local().map_or(null_mut(), |t| t.callbacks.get())
 }
 /// The outermost callback resets depth when it returns.
@@ -282,13 +281,9 @@ pub fn enter_callback() -> Option<*mut Callbacks> {
 pub fn suppress_callbacks(value: bool) -> bool {
     local().is_none_or(|t| unsafe { (&raw mut (*t.callbacks.get()).suppressed).replace(value) })
 }
-// Only the native fixture calls bpftime_enter_callback().
-#[cfg(all(test, map_fixtures))]
-#[export_name = "bpftime_callback_state"]
-extern "C" fn fixture_state() -> *mut Callbacks {
-    bpftime_callback_state()
-}
 // Called only by the child fork handler.
+/// # Safety
+/// Called only by the child fork handler while the child is single-threaded.
 pub(crate) unsafe fn reset_identity() {
     // The survivor keeps its active callback, execution scope and pinned frames.
     PROCESS.pid.store(0, Relaxed);
@@ -299,11 +294,11 @@ pub(crate) unsafe fn reset_identity() {
     PROCESS.dev.store(0, Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.
-    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<Local>) };
+    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
     let survivor = guard.load(Acquire);
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
-        if slot.state.get() == survivor {
+        if core::ptr::eq(slot, survivor) {
             unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
