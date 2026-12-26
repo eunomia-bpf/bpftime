@@ -377,24 +377,6 @@ pub unsafe fn rs_exec(
     cpu.entry.set(saved);
     rc
 }
-#[cfg(target_os = "linux")]
-pub unsafe fn iter_release(p: Program) {
-    unsafe { destroy_program(p.cast()) }
-}
-
-#[cfg(target_os = "linux")]
-pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
-    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
-    let t = some_or_return!(unsafe { tls().as_mut() }, -sys::ENOSPC as i32);
-    // An iterator runs in the collector. Only copy_from_user_task reads the target.
-    let saved = (t.sample, t.iter);
-    (t.sample, t.iter) = (core::ptr::null(), seq.cast());
-    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
-    if let Some(t) = unsafe { tls().as_mut() } {
-        (t.sample, t.iter) = saved;
-    }
-    rc
-}
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     return_if!(!is_map(fd as i32), u64::MAX);
     fd.into()

@@ -23,13 +23,11 @@ pub(crate) use bpftime_attach_common::sys::raw;
 // Keep raw syscall numbers and registers out of other Linux targets.
 #[cfg(target_os = "linux")]
 pub(crate) fn bloom_seed() -> u32 {
-    let mut seed = 0u32;
-    const GRND_NONBLOCK: usize = 1;
-    let addr = &raw mut seed as usize;
-    let rc = unsafe { bpftime_attach_common::linux!(318, 278, addr, 4, GRND_NONBLOCK, 0, 0, 0) };
-    return_if!(rc == 4, seed);
+    let mut seed = [0u8; 4];
+    let rc = bpftime_attach_common::memfd::getrandom(&mut seed, 1); // GRND_NONBLOCK
+    return_if!(rc == 4, u32::from_ne_bytes(seed));
     // Reuse the clock, sequence and stack mix when nonblocking entropy is unavailable.
-    os::seed(seed.into(), addr as u64) as u32
+    os::seed(u32::from_ne_bytes(seed).into(), seed.as_ptr() as u64) as u32
 }
 
 // Linux UAPI errno values returned through the C ABI, never host errno.

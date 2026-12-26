@@ -105,7 +105,7 @@ pub use ffi::*;
 pub use handler::{ring::*, storage::*, table::*};
 pub use helper::adapters::*;
 #[cfg(target_os = "linux")]
-pub use helper::iter::{Seq, CAP};
+pub use helper::iter::{publish_prog, visit_clients, IterProg, Seq, CAP};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{
