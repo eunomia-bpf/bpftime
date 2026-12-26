@@ -281,7 +281,7 @@ impl ExecutionCount {
     }
     // Publish only after the frame reaches its final stack address.
     fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
-        let head = leases();
+        let head = thread().map(|t| &t.leases);
         let prev = head.map_or(null_mut(), |h| h.load(Acquire));
         let frame = LeaseFrame(self, prev, head);
         if let Some(h) = head {
@@ -290,7 +290,7 @@ impl ExecutionCount {
         f()
     }
 }
-use sys::task::{fork_locked, leases};
+use sys::task::local as thread;
 struct LeaseFrame<'a>(&'a ExecutionCount, Ptr, Option<&'static AtomicPtr<c_void>>);
 impl Drop for LeaseFrame<'_> {
     fn drop(&mut self) {
@@ -305,8 +305,6 @@ impl Drop for LeaseFrame<'_> {
 // and the loader share this PID so neither can revive a detached session.
 pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
 
-static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
-
 // The signal backend owns the return stacks. Reset only that pool in the
 // existing child callback, even when the context could not be acquired.
 static RESET_STACKS: AtomicPtr<()> = AtomicPtr::new(null_mut());
@@ -318,21 +316,23 @@ pub unsafe fn signal_fork_reset(reset: fn()) -> Result<(), i32> {
 pub(super) static FROZEN: AtomicBool = AtomicBool::new(false);
 // Multiple threads can prepare a fork concurrently. Only the winner may unlock.
 pub(crate) extern "C" fn before_fork() {
-    let Some(locked) = fork_locked() else { return };
-    locked.set((0..128).any(|_| WRITER.acquire(true)));
+    let Some(t) = thread() else { return };
+    let locked = (0..128).any(|_| WRITER.acquire(true));
     #[cfg(target_os = "linux")]
-    if locked.get() {
-        let active = ACTIVE_PRELOAD_PID.load(Acquire) != 0;
-        SINGLE_THREADED.store(active && sys::os::single_threaded(), Relaxed);
-    }
+    let single = locked && ACTIVE_PRELOAD_PID.load(Acquire) != 0 && sys::os::single_threaded();
+    #[cfg(target_os = "macos")]
+    let single = false;
+    t.fork.set((locked, single));
 }
 pub(crate) extern "C" fn parent_fork() {
-    if fork_locked().is_some_and(|locked| locked.replace(false)) {
+    if thread().is_some_and(|t| t.fork.take().0) {
         WRITER.0.store(0, Release);
     }
 }
+/// # Safety
+/// Called only by `pthread_atfork` in the post-fork single-threaded child.
 pub(crate) unsafe extern "C" fn after_fork() {
-    let locked = fork_locked().is_some_and(Cell::get);
+    let (locked, single) = thread().map(|t| t.fork.get()).unwrap_or_default();
     parent_fork();
     unsafe { sys::task::reset_identity() };
     let reset = RESET_STACKS.load(Acquire);
@@ -344,7 +344,7 @@ pub(crate) unsafe extern "C" fn after_fork() {
         let active = ACTIVE_PRELOAD_PID.swap(0, AcqRel);
         if locked
             && active != 0
-            && SINGLE_THREADED.load(Relaxed)
+            && single
             && bpftime_global_shm_is_initialized()
             && bpftime_agent_pid(local_pid(), true)
         {
@@ -361,7 +361,7 @@ pub(crate) unsafe extern "C" fn after_fork() {
         }
     }
     // Re-pin each surviving frame, including nested leases on the same count.
-    let mut p = leases().map_or(null_mut(), |h| h.load(Acquire));
+    let mut p = thread().map_or(null_mut(), |t| t.leases.load(Acquire));
     while let Some(LeaseFrame(count, prev, _)) = unsafe { p.cast::<LeaseFrame>().as_ref() } {
         count.pin();
         p = *prev;

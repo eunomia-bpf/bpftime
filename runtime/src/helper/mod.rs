@@ -20,7 +20,7 @@ pub(crate) mod algorithms {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::sys::os::{directory_inode, procfs};
+    use crate::sys::os::procfs;
     use crate::PROCESS;
     use core::ffi::CStr;
     use core::sync::atomic::Ordering::*;
@@ -79,11 +79,13 @@ pub(crate) mod identity {
         bytes.for_each(drop);
         let name = CStr::from_bytes_until_nul(&path).ok()?;
         return_if!(left == 0, None);
-        directory_inode(name)
+        let st = bpftime_attach_common::linux::stat(-100, name)?;
+        let mode = st[if crate::sys::os::X86 { 3 } else { 2 }];
+        (mode & 0o170000 == 0o040000).then_some(st[1])
     }
 
-    fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
-        return_if!(root.is_empty(), None);
+    pub(crate) fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
+        let root = CStr::from_bytes_until_nul(root).ok()?.to_bytes();
         let mut path = [0; 1024 + b"/thread-self/status".len()];
         for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
             *dst = b;
@@ -96,19 +98,6 @@ pub(crate) mod identity {
         let pid = super::decimal(&mut line, i32::MAX as usize).ok()?;
         return_if!(!matches!(line.next(), None | Some(0 | b' ' | b'\t')), None);
         (pid > 0).then_some(pid as u32)
-    }
-
-    pub(crate) fn translate(root: &[u8], local: u64, cache: bool) -> u64 {
-        let root = CStr::from_bytes_until_nul(root).unwrap_or(c"").to_bytes();
-        let mut pid = PROCESS.host_pid.load(Relaxed);
-        if pid == 0 {
-            pid = nspid(root, b"/self/status").unwrap_or((local >> 32) as u32);
-            if cache {
-                PROCESS.host_pid.store(pid, Relaxed);
-            }
-        }
-        let tid = nspid(root, b"/thread-self/status").unwrap_or(local as u32);
-        super::pair(pid, tid)
     }
 }
 
