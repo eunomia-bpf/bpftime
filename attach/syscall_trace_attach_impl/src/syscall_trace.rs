@@ -3,7 +3,7 @@
 
 use super::syscall_ffi::{self as ffi, Link, Trace};
 use super::syscall_table::*;
-use bpftime_attach_common::linux::{EINVAL, EOPNOTSUPP};
+use bpftime_attach_common::linux::{errno_slot, EINVAL, EOPNOTSUPP};
 use bpftime_runtime::{return_if, some_or_return};
 
 const SYSCALLS: usize = 512;
@@ -18,6 +18,14 @@ const TRACEPOINT: i32 = 2;
 const KPROBE: i32 = 8;
 const KRETPROBE: i32 = 9;
 const TRACE: u8 = 5;
+
+pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
+    let slot = errno_slot();
+    let saved = slot.get();
+    let ret = run();
+    slot.set(saved);
+    ret
+}
 
 impl Probe {
     pub(super) fn channel(self, kind: i32) -> Result<(usize, u8), i32> {
@@ -125,7 +133,7 @@ impl Trace {
         let active_call = enter || exit || fork || exiting && active(EXIT_EVENT);
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
         let _guard = some_or_return!(ffi::begin(active_call), original());
-        ffi::preserve_errno(|| {
+        preserve_errno(|| {
             if exiting {
                 if active(EXIT_EVENT) {
                     self.process(EXIT_EVENT, 0);
