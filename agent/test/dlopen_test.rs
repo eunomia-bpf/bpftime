@@ -2,11 +2,9 @@
 // Copyright (c) 2026, eunomia-bpf org
 use super::*;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering::Acquire;
 use std::time::Duration;
@@ -106,10 +104,8 @@ fn reply(socket: &mut BufReader<UnixStream>) -> String {
 struct Helper(process::Child, BufReader<UnixStream>);
 
 impl Helper {
-    fn launch(ipc: Option<&str>) -> Self {
-        let mut cmd = preloaded(HELPER, PRELOAD);
-        cmd.envs(ipc.map(|enabled| (IPC, enabled)));
-        Self::start(cmd, TARGET)
+    fn launch() -> Self {
+        Self::start(preloaded(HELPER, PRELOAD), TARGET)
     }
 
     fn start(mut cmd: Command, path: impl AsRef<OsStr>) -> Self {
@@ -141,18 +137,6 @@ impl Helper {
         assert!(self.command(b'q').is_empty());
         self.wait();
     }
-
-    fn connect(&self) -> io::Result<UnixStream> {
-        let name = format!("bpftime-agent-{}", self.0.id());
-        UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
-    }
-
-    fn request(&self, command: &[u8]) {
-        let mut stream = self.connect().unwrap();
-        stream.write_all(command).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(reply(&mut reader(stream, 2)), "ok\n");
-    }
 }
 
 impl Drop for Helper {
@@ -165,15 +149,16 @@ impl Drop for Helper {
 #[test]
 fn refresh_after_missing_segment() {
     drop(session());
-    let mut child = Helper::launch(Some("1"));
+    let mut child = Helper::launch();
     child.step(b'l');
-    child.request(b"detach");
+    child.step(b'd');
     assert_eq!(child.command(b'u'), "unset\n");
 
     let _session = session();
     A.target();
-    child.request(b"refresh ");
-    assert_eq!(child.command(b'u'), "1\n");
+    child.step(b'r');
+    // Post-startup control refresh must not mutate process env via setenv.
+    assert_eq!(child.command(b'u'), "unset\n");
     assert_eq!(A.hits(), 0);
     child.step(b'c');
     assert_eq!(A.hits(), 1);
@@ -181,45 +166,29 @@ fn refresh_after_missing_segment() {
 }
 
 #[test]
-fn truncated_segment_has_no_listener() {
-    let path = session();
-    unsafe { bpftime_destroy_global_shm() };
-    let shm = fs::File::options().write(true).open(&*path).unwrap();
-    shm.set_len(1).unwrap();
-    drop(shm);
-    let child = Helper::launch(Some("1"));
-    let error = child.connect().unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-    child.finish();
-}
-
-#[test]
 fn forked_probes() {
     let pid = process::id() as i32;
-    for (ipc, active) in [("0", true), ("1", false)] {
-        let path = named_session("fork");
-        assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
-        A.attach("libc.so.6", c"getpgid");
-        B.target();
-        let mut child = Helper::launch(Some(ipc));
-        assert_eq!((A.hits(), B.hits()), (1, 0));
+    let path = named_session("fork");
+    assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
+    A.attach("libc.so.6", c"getpgid");
+    B.target();
+    let mut child = Helper::launch();
+    assert_eq!((A.hits(), B.hits()), (1, 0));
 
-        child.step(b'f');
-        child.wait();
-        assert!(child.connect().is_err(), "inherited IPC listener");
-        leave_shm(pid, true);
+    child.step(b'f');
+    child.wait();
+    leave_shm(pid, true);
 
-        let clients = unsafe { pid_slots(false) }.unwrap();
-        let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
-        assert_eq!(peers(), usize::from(active));
-        assert!(path.exists());
-        assert_eq!(A.hits(), if active { 2 } else { 1 });
-        child.step(b'n');
-        assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
-        child.finish();
-        assert_eq!(peers(), 0);
-        assert!(path.exists());
-    }
+    let clients = unsafe { pid_slots(false) }.unwrap();
+    let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
+    assert_eq!(peers(), 1);
+    assert!(path.exists());
+    assert_eq!(A.hits(), 2);
+    child.step(b'n');
+    assert_eq!((A.hits(), B.hits()), (3, 1));
+    child.finish();
+    assert_eq!(peers(), 0);
+    assert!(path.exists());
 }
 
 #[test]
@@ -227,7 +196,7 @@ fn unmapped_probe_preserves_active_links() {
     let _session = session();
     A.attach("libc.so.6", c"getpgid");
     B.target();
-    let mut child = Helper::launch(None);
+    let mut child = Helper::launch();
     assert_eq!((A.hits(), B.hits()), (1, 0));
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
@@ -240,9 +209,10 @@ fn unmapped_probe_preserves_active_links() {
 fn link_registered_after_startup() {
     let _session = session();
     A.attach("libc.so.6", c"getpgid");
-    let mut child = Helper::launch(None);
+    let mut child = Helper::launch();
     assert_eq!(A.hits(), 1);
     B.target();
+    child.step(b'r');
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
     child.finish();

@@ -3,29 +3,44 @@
 use super::*;
 use bpftime_attach_common::process_attach_callbacks_suppressed;
 
+#[cfg(all(target_os = "linux", not(test)))]
+bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
+
 unsafe extern "C" {
     pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
+    safe fn usleep(us: u32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
+    #[cfg(target_os = "linux")]
+    fn prctl(opt: i32, ...) -> i32;
     #[cfg(target_os = "linux")]
     static program_invocation_short_name: Args;
     #[cfg(target_os = "macos")]
     fn getprogname() -> Args;
 }
 
-pub(super) fn next(symbol: &CStr) -> Ptr {
+fn next(symbol: &CStr) -> Ptr {
     unsafe { dlsym(usize::MAX as Ptr, symbol.as_ptr()) }
 }
 
-pub(super) unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
+unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
     unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 
-pub(super) fn skip_agent(argv: Option<&CStr>) -> bool {
+#[cfg(target_os = "linux")]
+fn read_exe(buf: &mut [u8]) -> &[u8] {
+    let path = c"/proc/self/exe".as_ptr();
+    let n = unsafe {
+        bpftime_attach_common::linux!(267, 78, -100isize, path, buf.as_mut_ptr(), buf.len(), 0, 0)
+    };
+    buf.get(..n as usize).unwrap_or_default()
+}
+
+fn skip_agent(argv: Option<&CStr>) -> bool {
     let cfg = unsafe { &*agent_config() };
     return_if!(cfg.invalid_process_filter, true);
     let [allow, deny] =
@@ -68,11 +83,62 @@ fn process_filter() {
     assert!(skip(b"", b"ash"));
 }
 
-pub(super) const CONTROL: &CStr = c"bpftime_agent_control";
+const CONTROL: &CStr = c"bpftime_agent_control";
 type Control = unsafe extern "C" fn(Args);
 
 #[no_mangle]
-pub(super) static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
+static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
+
+// Zero-initialized in .bss: 0 means no hook installed, `id + 1` stores the active hook id.
+#[cfg(all(target_os = "linux", feature = "bpftime_frida"))]
+static DLOPEN_HOOK: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(all(target_os = "linux", feature = "bpftime_frida"))]
+unsafe extern "C" fn on_dlopen_return(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+    let active = || matches!(ACTIVE.load(Acquire), pid if pid != 0 && pid == getpid());
+    return_if!(!active(), 0);
+    // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
+    run(UPDATING, || {
+        return_if!(!active(), 0);
+        bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))
+    });
+    0
+}
+
+#[cfg(all(target_os = "linux", feature = "bpftime_frida"))]
+fn arm_dlopen_hook(ctx: Ptr) {
+    return_if!(DLOPEN_HOOK.load(Acquire) != 0);
+    let mut target = unsafe { dlsym(null_mut(), c"dlopen".as_ptr()) };
+    if target.is_null() {
+        target = next(c"dlopen");
+    }
+    return_if!(target.is_null());
+    with_attach_writer(|| {
+        let mgr = bpftime_backend(ctx, 7).cast::<bpftime_frida::Manager>();
+        return_if!(mgr.is_null());
+        if let Ok(id) = unsafe { (*mgr).attach(target, 7, on_dlopen_return, null_mut()) } {
+            DLOPEN_HOOK.store(id + 1, Release);
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", feature = "bpftime_frida")))]
+fn arm_dlopen_hook(_: Ptr) {}
+
+#[cfg(all(target_os = "linux", feature = "bpftime_frida"))]
+fn disarm_dlopen_hook(ctx: Ptr) {
+    let raw = DLOPEN_HOOK.swap(0, AcqRel);
+    return_if!(raw <= 0 || ctx.is_null());
+    with_attach_writer(|| {
+        let mgr = bpftime_backend(ctx, 7).cast::<bpftime_frida::Manager>();
+        if !mgr.is_null() {
+            let _ = unsafe { (*mgr).detach(raw - 1) };
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", feature = "bpftime_frida")))]
+fn disarm_dlopen_hook(_: Ptr) {}
 
 #[cfg(not(test))]
 #[used]
@@ -83,9 +149,6 @@ static FINI: extern "C" fn() = fini;
 // Trace end takes the published trace and leave_shm removes only our PID.
 // A publisher overtaken by exit repeats this after its last write.
 pub(super) extern "C" fn fini() {
-    // Raw clone children do not run pthread_atfork callbacks.
-    #[cfg(target_os = "linux")]
-    stop_agent_ipc();
     return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
     let pid = getpid();
@@ -107,26 +170,29 @@ fn values<'a>(args: &'a [u8], key: &'static [u8]) -> impl Iterator<Item = &'a [u
         .filter_map(|s| s.strip_prefix(key))
 }
 
-#[cfg(feature = "cuda")]
-#[inline(never)]
-fn set(args: &[u8], key: &'static [u8], name: &CStr) {
-    let mut buf = [0u8; 4096];
-    for v in values(args, key).filter(|v| v.len() < 4096) {
-        buf[..v.len()].copy_from_slice(v);
-        buf[v.len()] = 0;
-        unsafe { setenv(name.as_ptr(), buf.as_ptr().cast(), 1) };
-    }
-}
-
 fn detach(ctx: Ptr) -> i32 {
     ACTIVE.store(0, Release);
+    disarm_dlopen_hook(ctx);
     // Refresh reuses this mapping. Keep its PID registered until exit.
     core::ptr::NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
 }
 
-pub(super) fn update_session(data: Option<&[u8]>) -> i32 {
+fn update_session(data: Option<&[u8]>) -> i32 {
     return_if!(child(getpid()), INVALID);
-    let apply = || data.map_or_else(|| detach(CTX.load(Acquire)), refresh);
+    let apply = || {
+        data.map_or_else(
+            || {
+                let rc = detach(CTX.load(Acquire));
+                #[cfg(target_os = "linux")]
+                if rc == 0 {
+                    // Restore default Yama ptrace_scope after explicit detach.
+                    unsafe { prctl(0x5961_6d61, 0usize, 0usize, 0usize, 0usize) };
+                }
+                rc
+            },
+            refresh,
+        )
+    };
     run(UPDATING, apply)
 }
 
@@ -137,9 +203,13 @@ fn refresh(_data: &[u8]) -> i32 {
     }
     #[cfg(feature = "cuda")]
     {
-        set(_data, b"cuda_late_ptx_dir=", c"BPFTIME_CUDA_LATE_PTX_DIR");
-        let key = b"cuda_disable_cuobjdump=";
-        set(_data, key, c"BPFTIME_CUDA_DISABLE_CUOBJDUMP");
+        let dir = values(_data, b"cuda_late_ptx_dir=").last();
+        let disable = values(_data, b"cuda_disable_cuobjdump=")
+            .last()
+            .is_some_and(|v| v.starts_with(b"1"));
+        if dir.is_some() || disable {
+            bpftime_nv_attach_impl::set_late_ptx(dir, disable);
+        }
     }
     // The last registered backend distinguishes a pinned partial setup.
     if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
@@ -182,7 +252,10 @@ unsafe fn initialize(ctx: Ptr) -> Option<()> {
     unsafe {
         bpftime_trace_start()
     };
-    unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+    // Only mutate process environment during single-threaded preload startup.
+    if !bpftime_agent_injected.load(Acquire) {
+        unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+    }
     Some(())
 }
 
@@ -198,10 +271,11 @@ unsafe fn arm(ctx: Ptr) -> i32 {
     }
 
     ACTIVE.store(pid, Release);
-    // The profiler also needs a completion marker after partial attachment.
+    // Hook native dlopen return only when uninstantiated handlers remain.
     if failed == 0 {
         unsafe { log_emit(2, b"Attach successfully") };
     } else {
+        arm_dlopen_hook(ctx);
         let suffix = " handler(s) not instantiated";
         let mut buf = [0; 64];
         let msg = message(&mut buf, "Attach finished with ", failed, suffix);
@@ -212,19 +286,37 @@ unsafe fn arm(ctx: Ptr) -> i32 {
 
 #[no_mangle]
 pub(super) unsafe extern "C" fn bpftime_agent_control(data: Args) {
-    bpftime_agent_injected.store(true, Release);
     let args = unsafe { bytes(data) };
-    let _rc = update_session(Some(args));
-    #[cfg(target_os = "linux")]
-    if matches!(_rc, 0 | BUSY) {
-        start_agent_ipc();
-        return_if!(_rc == 0);
-        forward_refresh(args);
+    let detach_req = args == b"detach";
+    if !detach_req {
+        bpftime_agent_injected.store(true, Release);
+        if STATE.load(Acquire) == IDLE {
+            let _ = start_agent(|| (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) }));
+            return;
+        }
+    }
+    let req = (!detach_req).then_some(args);
+    let mut rc = update_session(req);
+    let mut retries = 0..100;
+    while rc == BUSY && (detach_req || retries.next().is_some()) {
+        usleep(10000);
+        rc = update_session(req);
     }
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
+    let args = unsafe { bytes(data) };
+    if args == b"detach" {
+        let other = next(CONTROL);
+        if !other.is_null() && other != bpftime_agent_control as Ptr {
+            unsafe { core::mem::transmute::<Ptr, Control>(other)(data) };
+        } else {
+            unsafe { bpftime_agent_control(data) };
+        }
+        *resident = 0;
+        return;
+    }
     bpftime_agent_injected.store(true, Release);
     // Defer reading the loader's optional string until after process admission.
     *resident = start_agent(|| (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) })).into();
@@ -236,11 +328,7 @@ fn start_agent<'a>(args: impl FnOnce() -> Option<&'a CStr>) -> bool {
     let data = args();
     let args = data.map_or(&[][..], CStr::to_bytes);
     let data = data.map_or(core::ptr::null(), CStr::as_ptr);
-    #[cfg(target_os = "linux")]
-    return_if!(forward_refresh(args), false);
     let other = next(CONTROL);
-    #[cfg(target_os = "linux")]
-    let other = if other.is_null() { resident() } else { other };
     // Only the matching control symbol from another loaded object is callable.
     if !other.is_null() && other != bpftime_agent_control as Ptr {
         unsafe { core::mem::transmute::<Ptr, Control>(other)(data) };
@@ -250,16 +338,13 @@ fn start_agent<'a>(args: impl FnOnce() -> Option<&'a CStr>) -> bool {
     let rc = run(STARTING, || {
         let rc = refresh(args);
         // A failed teardown pins the library. A co-preloaded server can create SHM later.
-        let rc = if CTX.load(Acquire).is_null() { rc } else { 0 };
-        #[cfg(target_os = "linux")]
-        if rc == 0 || rc == -linux::ENOENT && !bpftime_agent_injected.load(Acquire) {
-            return_if!(start_agent_ipc(), 0);
+        if CTX.load(Acquire).is_null() {
+            rc
+        } else {
+            0
         }
-        rc
     });
     return_if!(rc != BUSY, rc == 0);
-    #[cfg(target_os = "linux")]
-    start_agent_ipc();
     let force = values(args, b"force_reinit=").next();
     if matches!(force, Some(b"1" | b"true" | b"yes")) {
         unsafe { bpftime_agent_control(data) };
@@ -274,7 +359,7 @@ fn start_agent<'a>(args: impl FnOnce() -> Option<&'a CStr>) -> bool {
 static INIT: extern "C" fn() = start_preload;
 
 #[cfg(not(test))]
-pub(super) extern "C" fn start_preload() {
+extern "C" fn start_preload() {
     // The Darwin initializer can run before the runtime snapshots the environment.
     #[cfg(target_os = "macos")]
     {
@@ -327,8 +412,6 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client
 #[test]
 fn exit_during_update() {
     extern crate std;
-    // Shutdown permanently closes the listener. Run the bind/retry and shutdown
-    // checks in an isolated child away from process-wide runtime state.
     if std::env::var_os("BPFTIME_TEST_EXIT").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "loader::exit_during_update"])
@@ -365,14 +448,6 @@ fn exit_during_update() {
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
-            #[cfg(target_os = "linux")]
-            {
-                let occupied = socket(true).unwrap();
-                assert!(!start_agent_ipc());
-                assert_eq!(LISTENER.load(Acquire), AVAILABLE);
-                drop(occupied);
-                assert!(start_agent_ipc());
-            }
             std::thread::spawn(|| -> () { fini() }).join().unwrap();
             assert!(!registered());
             let ctx = CTX.load(Acquire);
@@ -380,12 +455,6 @@ fn exit_during_update() {
             assert!(!registered());
             assert!(bpftime_agent_pid(pid, true));
             assert!(registered());
-            #[cfg(target_os = "linux")]
-            {
-                assert!(!start_agent_ipc());
-                assert_eq!(LISTENER.load(Acquire), STOPPED);
-                assert!(socket(false).is_none());
-            }
             rc
         }),
         0

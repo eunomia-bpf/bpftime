@@ -145,7 +145,7 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
         entries.push(c"BPFTIME_LOG_OUTPUT=".to_owned());
     }
     vars.push(("BPFTIME_GO_SECCOMP", "1".into()));
-    spawn_setup(&mut cmd, keep, merge_env(entries, &vars), true);
+    spawn_setup(&mut cmd, keep, merge_env(entries, &vars), true, false);
     // The same GLib main thread must own the stopped child and its in-process bootstrap.
     let work = move || -> Result<i32, &'static str> {
         let Ok((mut child, _g)) = spawn(&mut cmd) else {

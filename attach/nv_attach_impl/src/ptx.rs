@@ -64,17 +64,38 @@ fn rewrites_ptx_with_non_utf8_line_info() {
     );
 }
 
-use std::{collections::BTreeMap, env, fs, path::Path};
+use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+};
 pub(crate) type Sources = BTreeMap<String, Vec<u8>>;
+
+static LATE_PTX: Mutex<(Option<PathBuf>, bool)> = Mutex::new((None, false));
+
+pub fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = dir
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(std::ffi::OsStr::from_bytes(d)));
+    if let Ok(mut guard) = LATE_PTX.lock() {
+        *guard = (dir, disable_cuobjdump);
+    }
+}
+
 pub(crate) fn arch() -> String {
     if let Some(sm) = setting("BPFTIME_SM_ARCH") {
         return sm;
     }
-    let sm = crate::device::compute_capability().filter(|&n| n != 0);
-    let sm = some_or_return!(sm, "sm_61".into());
-    let sm = format!("sm_{sm}");
-    env::set_var("BPFTIME_SM_ARCH", &sm);
-    sm
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    if let Some(sm) = DETECTED.get() {
+        return sm.clone();
+    }
+    let Some(sm) = crate::device::compute_capability().filter(|&n| n != 0) else {
+        return "sm_61".into();
+    };
+    DETECTED.get_or_init(|| format!("sm_{sm}")).clone()
 }
 
 pub(crate) fn setting(key: &str) -> Option<String> {
@@ -117,11 +138,14 @@ pub(crate) fn debug() -> bool {
 }
 
 pub(crate) fn extract(bytes: &[u8]) -> Sources {
-    let dir = setting("BPFTIME_CUDA_LATE_PTX_DIR");
-    if let Some(path) = dir.as_deref().map(Path::new).filter(|p| p.is_dir()) {
+    let (in_proc_dir, in_proc_disable) =
+        LATE_PTX.lock().map(|g| g.clone()).unwrap_or((None, false));
+    let dir = in_proc_dir.or_else(|| setting("BPFTIME_CUDA_LATE_PTX_DIR").map(PathBuf::from));
+    if let Some(path) = dir.as_deref().filter(|p| p.is_dir()) {
         return sources(path);
     }
     if bytes.is_empty()
+        || in_proc_disable
         || setting("BPFTIME_CUDA_DISABLE_CUOBJDUMP").is_some_and(|s| s.starts_with('1'))
     {
         return Sources::new();

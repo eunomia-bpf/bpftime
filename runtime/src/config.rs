@@ -3,7 +3,7 @@ use crate::env;
 record! { BootstrapConfig {
     global_shm_name: [c_char; 256], allow_process: [c_char; 1024], deny_process: [c_char; 1024],
     log_output: [c_char; 1024], host_procfs: [c_char; 1024], has_log_output: bool,
-    enable_agent_ipc: bool, go_seccomp: bool, invalid_process_filter: bool,
+    go_seccomp: bool, invalid_process_filter: bool,
 } }
 record!(RuntimeConfig {
     probe_read_window_bytes: u32 = 512,
@@ -58,9 +58,6 @@ pub fn bootstrap(c: &mut BootstrapConfig) {
         v.is_some()
     });
     read(c"BPFTIME_HOST_PROCFS", &mut c.host_procfs);
-    c.enable_agent_ipc = env(c"BPFTIME_ENABLE_AGENT_IPC", |v| {
-        !matches!(v, None | Some(b"" | b"0"))
-    });
     c.go_seccomp = present(c"BPFTIME_GO_SECCOMP");
 }
 pub(crate) fn defaults(vm: &[u8], log: &[u8]) -> RuntimeConfig {

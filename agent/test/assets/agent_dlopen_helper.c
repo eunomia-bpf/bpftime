@@ -3,6 +3,7 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
@@ -41,6 +42,14 @@ int main(int argc, char **argv)
 		if (step == 'u') {
 			const char *used = getenv("BPFTIME_USED");
 			puts(used ? used : "unset");
+			continue;
+		}
+		if (step == 'd' || step == 'r') {
+			void (*ctrl)(const char *) = dlsym(RTLD_DEFAULT, "bpftime_agent_control");
+			if (!ctrl)
+				return 75;
+			ctrl(step == 'd' ? "detach" : "force_reinit=1");
+			puts("done");
 			continue;
 		}
 

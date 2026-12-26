@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! Live process attachment (`trace`), Linux agent IPC, CUDA PTX extraction, and `detach`.
+//! Live process attachment (`trace`), injector-based `detach`, and CUDA PTX extraction.
 
 use super::*;
 use bpftime_runtime::return_if;
-#[cfg(any(target_os = "linux", test))]
-use std::os::unix::net::UnixStream;
 
-pub(crate) fn detach() -> i32 {
+fn detach_one(pid: i32, agent: &Path, ctx: &str) -> i32 {
+    let Err(e) = attach(pid, agent, OsStr::new("detach")) else {
+        return 0;
+    };
+    log!(LOG_WARN, "{ctx} (pid={pid}): {e}");
+    1
+}
+
+pub(crate) fn detach(agent: &Path) -> i32 {
     return_if!(bpftimetool::open_shm(false).is_err(), 0);
     #[cfg(target_os = "linux")]
     match bpftimetool::ffi::shm_pids(false) {
@@ -18,14 +24,15 @@ pub(crate) fn detach() -> i32 {
         Some(xs) => {
             let mut rc = 0;
             for p in xs {
-                rc = rc.max(linux::detach_one(p, "Unable to detach via IPC"));
+                rc = rc.max(detach_one(p, agent, "Unable to detach"));
             }
             rc
         }
     }
     #[cfg(target_os = "macos")]
     {
-        log!(LOG_WARN, "Agent IPC detach is supported on Linux only.");
+        let _ = agent;
+        log!(LOG_WARN, "Agent detach is supported on Linux only.");
         1
     }
 }
@@ -95,52 +102,12 @@ pub(crate) fn run(pid: i32, keep: bool, agent: &Path, server: PathBuf, mut cmd: 
     linux::follow(pid, agent, child, &shm, data)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn send_request(mut socket: &UnixStream, data: &[u8]) -> io::Result<()> {
-    socket.write_all(data)?;
-    socket.shutdown(std::net::Shutdown::Write)
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use std::io::Read;
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::{fs::chown, net::SocketAddr};
+    use std::os::unix::fs::chown;
     use std::{sync::atomic::AtomicBool, time::Duration};
-
-    // Keep IPC requests and replies bounded so a stalled peer cannot hang trace.
-    pub(super) fn configure_socket(socket: &UnixStream) -> io::Result<()> {
-        let t = Some(Duration::from_secs(10));
-        socket.set_write_timeout(t)?;
-        socket.set_read_timeout(t)
-    }
-
-    // Abstract Linux socket name avoids filesystem cleanup and path limits.
-    fn request(pid: i32, msg: &str) -> CliResult<()> {
-        let go = || -> io::Result<Vec<u8>> {
-            let a = SocketAddr::from_abstract_name(format!("bpftime-agent-{pid}"))?;
-            let s = UnixStream::connect_addr(&a)?;
-            configure_socket(&s)?;
-            send_request(&s, msg.as_bytes())?;
-            let mut out = Vec::new();
-            s.take(64).read_to_end(&mut out)?;
-            Ok(out)
-        };
-        match go() {
-            Ok(b) if b.len() < 64 && b.starts_with(b"ok") => Ok(()),
-            Ok(b) if b.len() < 64 => Err(String::from_utf8_lossy(&b).into_owned()),
-            _ => Err(String::new()),
-        }
-    }
-
-    pub(super) fn detach_one(pid: i32, ctx: &str) -> i32 {
-        let Err(e) = request(pid, "detach") else {
-            return 0;
-        };
-        log!(LOG_WARN, "{ctx} (pid={pid}): {e}");
-        1
-    }
 
     // Drop loader privileges to match target uid/gid when trace runs as root.
     pub(super) fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
@@ -202,17 +169,12 @@ mod linux {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let att = if request(pid, &format!("refresh {data}")).is_ok() {
-            log!(LOG_INFO, "trace: refreshed existing agent via IPC");
-            Ok(())
-        } else {
-            attach(pid, agent, OsStr::new(data))
-        };
+        let att = attach(pid, agent, OsStr::new(data));
         // The target must release CUDA IPC buffers before stopping the loader.
         while !INTERRUPTED.load(Relaxed) && up() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let res = att.map(|_| detach_one(pid, "trace: agent IPC detach failed"));
+        let res = att.map(|_| detach_one(pid, agent, "trace: agent detach failed"));
         if INTERRUPTED.load(Relaxed) && up() {
             kill_pid(child.id() as i32, 2);
             _ = child.wait();
@@ -304,8 +266,3 @@ mod cuda {
         None
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-use linux::configure_socket;
-#[cfg(test)]
-mod tests;
