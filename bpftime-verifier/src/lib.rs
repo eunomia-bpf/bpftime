@@ -108,12 +108,6 @@ extern "C" fn bpftime_helper_proto(
 
 #[no_mangle]
 #[allow(unsafe_code)]
-extern "C" fn bpftime_map_supported(ty: u32) -> bool {
-    matches!(ty, 1 | 2 | 27) // hash, array, ring buffer
-}
-
-#[no_mangle]
-#[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verifier_error(out: &mut String, data: *const u8, len: usize) -> bool {
     if data.is_null() || len == 0 {
         out.clear();
@@ -123,26 +117,30 @@ unsafe extern "C" fn bpftime_verifier_error(out: &mut String, data: *const u8, l
     false
 }
 
+type MapLookup = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
+
 extern "C" {
     fn bpftime_prevail(
-        code: *const u64,
+        code: *const u8,
         n: usize,
         section: *const c_char,
         maps: *const MapDescriptor,
         count: usize,
-        options: *const c_void,
+        lookup: Option<MapLookup>,
         error: *mut c_void,
     ) -> bool;
 }
 
 #[allow(unsafe_code)]
 pub fn verify(code: &[u64], section: &CStr) -> Result<(), String> {
-    unsafe { verify_raw(code.as_ptr(), code.len(), section) }
+    let bytes =
+        unsafe { slice::from_raw_parts(code.as_ptr().cast(), core::mem::size_of_val(code)) };
+    verify_with(bytes, section, None)
 }
 
 #[allow(unsafe_code)]
-unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), String> {
-    if n == 0 {
+fn verify_with(code: &[u8], section: &CStr, lookup: Option<MapLookup>) -> Result<(), String> {
+    if code.is_empty() || code.len() % 8 != 0 {
         return Err("Empty program".into());
     }
     let prefixes = ["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"];
@@ -153,11 +151,10 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
     }
     let mut error = String::new();
     let out = ptr::from_mut(&mut error).cast();
-    let section = section.as_ptr();
-    let ok = MAPS.with_borrow(|maps| {
-        let (data, count) = (maps.as_ptr(), maps.len());
-        // Null selects the native bpftime policy.
-        unsafe { bpftime_prevail(code, n, section, data, count, ptr::null(), out) }
+    let (ptr, len, sec) = (code.as_ptr(), code.len() / 8, section.as_ptr());
+    let ok = MAPS.with_borrow(|m| {
+        // Native bpftime policy; `lookup` resolves decoded map fds when supplied.
+        unsafe { bpftime_prevail(ptr, len, sec, m.as_ptr(), m.len(), lookup, out) }
     });
     ok.then_some(()).ok_or(error)
 }
@@ -166,19 +163,17 @@ unsafe fn verify_raw(code: *const u64, n: usize, section: &CStr) -> Result<(), S
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verify_program(
-    code: *const u64,
+    code: *const u8,
     n: usize,
     section: *const c_char,
     helper: unsafe extern "C" fn(u32, usize, *mut i32) -> *const c_char,
-    map: unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool,
+    map: MapLookup,
     report: unsafe extern "C" fn(*const u8, usize),
 ) -> bool {
     use Argument::{Anything, ReadableOrNull, Unused};
-
-    if code.is_null() || section.is_null() {
+    if code.is_null() || section.is_null() || n > isize::MAX as usize / 8 {
         return false;
     }
-
     set_helpers((1..=3).flat_map(|group| {
         (0..).map_while(move |i| {
             let mut id = 0;
@@ -195,22 +190,9 @@ unsafe extern "C" fn bpftime_verify_program(
             Some((id, prototype))
         })
     }));
-
-    let mut maps = BTreeMap::new();
-    for i in 0..n {
-        let insn = unsafe { code.add(i).read_unaligned() };
-        if matches!(insn & 0xf0ff, 0x1018 | 0x2018) {
-            let fd = (insn >> 32) as i32;
-            let mut row = [fd as u32, 0, 0, 0, 0];
-            let [_, attr @ ..] = &mut row;
-            if unsafe { map(fd, attr) } {
-                maps.insert(fd, row.into());
-            }
-        }
-    }
-    set_maps(maps.into_values().collect());
-
-    unsafe { verify_raw(code, n, CStr::from_ptr(section)) }
+    let code = unsafe { slice::from_raw_parts(code, n * 8) };
+    let section = unsafe { CStr::from_ptr(section) };
+    verify_with(code, section, Some(map))
         .inspect_err(|err| unsafe { report(err.as_ptr(), err.len()) })
         .is_ok()
 }
