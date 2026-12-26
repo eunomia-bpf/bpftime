@@ -23,12 +23,11 @@ pub fn wrong_arch(h: &[u8]) -> bool {
 /// has already been checked. Section and symbol tables need not be aligned.
 #[inline(always)]
 pub fn word(b: &[u8], off: usize, width: usize) -> usize {
-    let b = &b[off..];
-    match width {
-        2 => u16::from_le_bytes(*b.first_chunk().unwrap()) as usize,
-        4 => u32::from_le_bytes(*b.first_chunk().unwrap()) as usize,
-        _ => u64::from_le_bytes(*b.first_chunk().unwrap()) as usize,
+    let (mut out, n) = ([0u8; 8], width.min(8));
+    if let Some(src) = b.get(off..off.saturating_add(n)) {
+        out[..n].copy_from_slice(src);
     }
+    usize::from_le_bytes(out)
 }
 
 /// Section and symbol records both start with a string table offset.
