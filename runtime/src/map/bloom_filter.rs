@@ -1,8 +1,12 @@
 //! Bloom filter operations over caller-owned atomic bits.
-use crate::{
-    sys::{Input, EINVAL, ENOENT},
-    BloomFilter,
-};
+use crate::sys::{Input, ShmSlice, EINVAL, ENOENT};
+use core::sync::atomic::Ordering::*;
+pub(crate) struct BloomFilter<'a> {
+    pub bits: ShmSlice<'a>,
+    pub seed: u32,
+    pub nr_hashes: u32,
+    pub algo: u8,
+}
 // Two hash blocks keep successive reads on the same eight-byte alignment.
 pub(crate) const CHUNK: usize = 24;
 
@@ -39,6 +43,14 @@ pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
         .next_power_of_two()
 }
 impl BloomFilter<'_> {
+    pub(crate) fn test_bit(&self, hash: u32, set: bool) -> bool {
+        let byte = some_or_return!(self.bits.0.get((hash >> 3) as usize), false);
+        let bit = 1 << (hash & 7);
+        if set {
+            byte.fetch_or(bit, Release);
+        }
+        set || byte.load(Acquire) & bit != 0
+    }
     pub(crate) fn apply(&self, value: Input, flags: Option<u64>) -> i64 {
         return_if!(flags.unwrap_or(0) != 0 || self.bits.0.is_empty(), -EINVAL);
         let len = value.len() as u32;

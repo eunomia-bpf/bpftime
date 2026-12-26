@@ -6,7 +6,7 @@ use crate::map::dispatch::{self, *};
 use crate::{
     map::{array, hash, stack_trace, Data, Key},
     shm::{lock::ShmLock, segment},
-    sys::{self, fail, Input, View, EFAULT, EINVAL, EOPNOTSUPP},
+    sys::{self, fail, Input, ShmSlice, View, EFAULT, EINVAL, EOPNOTSUPP},
     *,
 };
 use core::sync::atomic::{Ordering::*, *};
@@ -80,8 +80,7 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
     let offset =
         sys::align_up(size_of::<Slab>() + locks * size_of::<ShmLock>(), align).ok_or(INVALID)?;
     let mut slab = None;
-    let oom = -ENOMEM as i32;
-    let unsupported = -EOPNOTSUPP as i32;
+    let (oom, unsupported) = (-ENOMEM as i32, -EOPNOTSUPP as i32);
     let mut reserve = |bytes| {
         return_if!(slab.is_some(), Err(oom));
         let len = offset.checked_add(bytes).ok_or(oom)?;
@@ -244,7 +243,7 @@ pub fn bpftime_map_storage(fd: i32) -> Data {
 pub fn with_map_lock<T>(fd: i32, index: usize, use_lock: impl FnOnce(&ShmLock) -> T) -> Option<T> {
     slab_fields(fd, |m| m.locks().get(index).map(use_lock))
 }
-pub(crate) use hash::StackTraceMap;
+pub(crate) use stack_trace::StackTraceMap;
 pub(crate) unsafe fn stack_map(fd: i32) -> Option<StackTraceMap<'static>> {
     unsafe { map_slab(fd) }.filter(|m| m.plan.ty == STACK_TRACE)
 }
@@ -280,9 +279,8 @@ pub(crate) fn array_data(fd: i32) -> Data {
 }
 #[inline(always)]
 pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
-    let cpu = if sys { -1 } else { i32::MIN };
     let m = some_or_return!(unsafe { map_slab(fd) }, null_mut());
-    unsafe { m.lookup(fd, k, cpu, &mut 0) }
+    unsafe { m.lookup(fd, k, if sys { -1 } else { i32::MIN }, &mut 0) }
 }
 #[inline(always)]
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
@@ -297,8 +295,27 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
         ARRAY if op == 1 => unsafe { p.update(m.bytes(), k, v, f, sys) },
         ARRAY => -EINVAL,
         HASH => unsafe {
-            return_if!(op == 4, hash::next_key(&m, k, v) as i64);
-            hash::mutate(&m, k, v, (op == 1).then_some(f), sys)
+            let this = some_or_return!(m.payload::<hash::Map>(), -EINVAL);
+            return_if!(!this.slots_valid(), -EINVAL);
+            let kn = this.key_size as usize;
+            if op == 4 {
+                return_if!(v.is_null(), -EINVAL);
+                let cur = (!k.is_null()).then(|| Input::new(k, kn));
+                return this.next_key(cur, ShmSlice::new(v, kn)) as i64;
+            }
+            let all = sys || op != 1;
+            let fl = if p.slots != 0 { f as u32 as u64 } else { f };
+            // Private vCPU slots never cross the syscall boundary.
+            let off = status!(p.slot_offset(0, if all { -1 } else { i32::MIN }));
+            let sz = p.width(if all { p.ncpu } else { 0 });
+            return_if!(op == 1 && (fl > 2 || v.is_null()), -EINVAL);
+            return_if!(k.is_null(), if op == 1 { -EINVAL } else { -ENOENT });
+            return_if!(off + sz > this.value_size as usize, -EINVAL);
+            let change = match op == 1 {
+                true => Ok((Input::new(v, sz), fl)),
+                false => Err((!v.is_null()).then(|| ShmSlice::new(v, sz))),
+            };
+            this.mutate(m.locks(), Input::new(k, kn), change, (off, sz), sys)
         },
         LPM_TRIE => unsafe {
             let trie = some_or_return!(Trie::at(&m), -EINVAL);
@@ -312,7 +329,8 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
         },
         STACK_TRACE => unsafe {
             return_if!(k.is_null(), -EINVAL);
-            stack_trace::remove(&m, sys::read_key(k), v.cast())
+            let out = (!v.is_null()).then(|| ShmSlice::new(v, p.size as usize));
+            stack_trace::remove(&m, sys::read_key(k), out)
         },
         QUEUE => unsafe { m.queue(v, op, f) }.err().unwrap_or(0),
         BLOOM_FILTER => {
@@ -348,10 +366,6 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
 }
 pub fn bpftime_map_refs(fd: i32) -> u32 {
     slab_fields(fd, |m| m.refs.load(Acquire))
-}
-pub unsafe fn bpftime_map_lookup(fd: i32, k: Key, err: &mut i32) -> Key {
-    let m = some_or_return!(unsafe { map_slab(fd) }, fail(err, -sys::ENOENT));
-    unsafe { m.lookup(fd, k, -1, err) }
 }
 
 /// Copy a syscall result while matching the shared slot's atomic widths.

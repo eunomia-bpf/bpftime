@@ -483,9 +483,9 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             }
             assert_eq!([fill(&h, &b, 0), fill(&h, a, 1024)], [id as i64; 2]);
         }
-        assert_eq!(remove(&h, id, null_mut()), 0);
+        assert_eq!(remove(&h, id, None), 0);
         assert!(stack_trace::lookup(&h, id).is_null());
-        assert_eq!(remove(&h, id, null_mut()), -ENOENT);
+        assert_eq!(remove(&h, id, None), -ENOENT);
     }
     bpftime_close(FD);
     create(FD, attr(STACK_TRACE, 4, 64, 128));
@@ -503,13 +503,14 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             assert_eq!(fill(&h, a, 1024), id as i64);
             check(&h, id, a);
             let mut buf = [u64::MAX; 8];
-            assert_eq!(remove(&h, id, buf.as_mut_ptr()), 0);
+            let out = Some(crate::sys::ShmSlice::new(buf.as_mut_ptr().cast(), 64));
+            assert_eq!(remove(&h, id, out), 0);
             assert_eq!(&buf[..4], &[a[0], a[1], a[2], 0]);
         }
     });
     let h = stack_map(FD).unwrap();
     assert!((0..=128).all(|i| stack_trace::lookup(&h, i).is_null()));
-    assert_eq!(remove(&h, 128, null_mut()), -ENOENT);
+    assert_eq!(remove(&h, 128, None), -ENOENT);
 }}
 
 #[cfg(map_fixtures)]
