@@ -175,6 +175,53 @@ fn attach(cli: &Path, server: &Path, library: &Path) {
         .arg(&target_out);
     run.check(&mut silent, None, Some(0));
     assert_eq!(fs::read(&target_out).unwrap(), b"");
+    let exe = env::current_exe().unwrap();
+    let rlib = exe
+        .ancestors()
+        .flat_map(|p| [p.join("deps"), p.join("build").join("bpftime_runtime")])
+        .filter_map(|d| fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .flat_map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                fs::read_dir(p.join("out"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|x| x.path())
+                    .collect()
+            } else {
+                vec![p]
+            }
+        })
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("libbpftime_runtime-") && n.ends_with(".rlib"))
+        })
+        .expect("bpftime_runtime rlib");
+    let syms = String::from_utf8_lossy(
+        &process::Command::new("nm")
+            .args(["-u"])
+            .arg(&rlib)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    for banned in [
+        "dprintf", "printf", "fprintf", "puts", "fputs", "fwrite", "putchar",
+    ] {
+        assert!(
+            !syms.lines().any(|l| l
+                .split_whitespace()
+                .last()
+                .is_some_and(|s| s == banned || s.starts_with(&format!("{banned}@")))),
+            "bpftime_runtime must not import {banned}"
+        );
+    }
 
     // #860: keep the main thread allocating while a worker sleeps.
     let launcher = run.root.join("bpftime");
