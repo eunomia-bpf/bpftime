@@ -134,9 +134,9 @@ fn dispatch<const KIND: i32>(c: &mut Context, site: &Dispatch) {
     }
 }
 
-fn current<'a>() -> Option<&'a Context> {
+unsafe fn current<'a>() -> Option<&'a Context> {
     let p = bpftime_callback_state();
-    unsafe { p.as_ref()?.cpu_context.cast::<Context>().as_ref() }
+    p.as_ref()?.cpu_context.cast::<Context>().as_ref()
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
@@ -185,7 +185,7 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     })
 }
 
-extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
+unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
     const INVALID: u64 = -22i64 as u64;
     let c = some_or_return!(current(), INVALID);
     const ARGS: u64 = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
@@ -195,12 +195,12 @@ extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u
         184 if a != 0 => (a, c.retval),
         _ => return INVALID,
     };
-    unsafe { (out as *mut u64).write_unaligned(value) };
+    (out as *mut u64).write_unaligned(value);
     0
 }
 
-extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
-    unsafe { register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>]) }
+unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
+    register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
 }
 
 #[cfg(all(test, feature = "native-tests"))]
