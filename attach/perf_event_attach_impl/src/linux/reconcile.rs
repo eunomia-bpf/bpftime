@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+//! Pure-safe task models, reconciliation, ring-entry throttling, and wall-clock scheduling.
+
+use super::*;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Task {
+    pub(super) event: (i32, i64), // program and software counter
+    pub(super) target: i32,
+    pub(super) pid: i32,
+    pub(super) tid: i32,
+    pub(super) rate: u64,
+    pub(super) freq: bool,
+    pub(super) delta: u64,
+    pub(super) due: u64,
+}
+
+// Per-TID counters are shared by all subscriptions for that thread.
+#[derive(Default)]
+pub(super) struct Activity {
+    tid: i32,
+    generation: u64,
+    ticks: u64,
+    delta: u64,
+    idle: u32,
+}
+
+impl State {
+    pub(super) fn reconcile(&mut self, specs: &[Task], slots: &[AtomicI32], now: u64) {
+        let (mut pids, mut registered) = (Table::EMPTY, 0);
+        if specs.iter().any(|s| s.target <= 0) {
+            let (me, uid) = (sys::pid(), sys::euid());
+            for s in slots {
+                let p = s.load(Acquire);
+                (p > 0 && p != me).then(|| pids.insert(p, |&x| x));
+            }
+            registered = pids.len();
+            ids(0, |p| {
+                (p != me && same_uid(p, uid)).then(|| pids.insert(p, |&x| x).is_some())
+            });
+        }
+        let (mut tasks, act) = (Table::EMPTY, &mut self.activity);
+        let key = |t: &Task| (t.event, t.tid);
+        for &spec in specs {
+            let target = core::slice::from_ref(&spec.target);
+            for &pid in if spec.target > 0 { target } else { &pids[..] } {
+                ids(pid, |tid| {
+                    let i = tasks.len();
+                    let t = tasks.push(Task { pid, tid, ..spec })?;
+                    let fresh = Activity {
+                        tid,
+                        ..Activity::default()
+                    };
+                    let a = act.insert(fresh, |a| a.tid)?;
+                    if a.generation != now {
+                        let n = ticks(read(pid, tid, c"stat", &mut [0; 512])).unwrap_or(a.ticks);
+                        let elapsed = n.saturating_sub(a.ticks);
+                        a.delta = if a.generation == 0 { n.min(1) } else { elapsed };
+                        a.idle = if a.delta == 0 { a.idle + 1 } else { 0 };
+                        (a.generation, a.ticks) = (now, n);
+                    }
+                    let prior = self.wall.iter().find(|w| key(w) == key(t));
+                    (t.delta, t.due) = (a.delta, prior.map_or(0, |w| w.due));
+                    // Stable hot-first ordering without the generic sort's panic path.
+                    // Insert after equally hot tasks to preserve discovery order.
+                    let j = tasks[..i].partition_point(|x| x.delta >= a.delta);
+                    tasks.items_mut()[j..].rotate_right(1);
+                    Some(())
+                });
+            }
+        }
+        act.retain(|a| a.generation == now);
+        let live = |pid| pids.contains(&pid) || specs.iter().any(|s| s.target == pid);
+        let activity = |tid| act.iter().find(|a| a.tid == tid);
+        let Tls(cache, scans) = &mut self.tls;
+        cache.retain(|&(p, t, _)| live(p) && activity(t).is_some());
+        scans.retain(|v| live(v.0));
+        let filter = tasks.len() > 64;
+        self.entries.retain(|e| {
+            tasks.iter().any(|t| key(t) == key(&e.task))
+                && !(filter && activity(e.task.tid).is_some_and(|a| a.idle >= 6))
+        });
+        self.wall.truncate(0);
+        self.times[1] = if specs.is_empty() { 0 } else { now };
+        return_if!(specs.is_empty(), self.cursors = [0; 2]);
+        refresh_samples();
+        let (page, stack) = (page(), stack_bytes());
+        let min = (2 * (stack as usize + 4096)).div_ceil(page);
+        let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |v| os::number(v?, 10));
+        let want = nonzero(raw.unwrap_or(0), 65536usize.div_ceil(page) as u64);
+        let pages = (want as usize).max(min).min(1024).next_power_of_two();
+        let max = sys::nofile_limit()
+            .filter(|&n| n > 256)
+            .map_or(256, |n| (n / 2).min(2048));
+        tasks.iter().any(|&t| {
+            return_if!(self.entries.len() >= max || (filter && t.delta == 0), true);
+            return_if!(self.entries.iter().any(|e| key(&e.task) == key(&t)), false);
+            let opened = open_entry(t, page, pages, stack);
+            matches!(opened.and_then(|e| self.entries.push(e).ok_or(-1)), Err(-1))
+        });
+        let eligible = |t: &&Task| t.target > 0 || pids[..registered].contains(&t.pid);
+        let group = |main| tasks.iter().filter(move |t| (t.pid == t.tid) == main);
+        let wall = group(true).chain(group(false)).filter(eligible).take(2048);
+        wall.for_each(|&t| _ = self.wall.push(t));
+    }
+
+    pub(super) fn sample_wall(&mut self, session: &Session) {
+        let now = clock(1);
+        return_if!(self.wall.is_empty() || now == 0);
+        let stack = &mut self.scratch[..stack_bytes().min(8192) as usize];
+        let main = self.wall.partition_point(|t| t.pid == t.tid);
+        let (leaders, workers) = self.wall.items_mut().split_at_mut(main);
+        let floor = workers.len() as u64 * (SECOND / 500);
+        let due = |t: &&mut Task| t.due <= now;
+        let (mut exec_maps, cursor) = (Table::EMPTY, &mut self.cursors[1]);
+        *cursor %= workers.len().max(1);
+        let (before, after) = workers.split_at_mut(*cursor);
+        let background = after.iter_mut().chain(before).inspect(|_| *cursor += 1);
+        let leaders = leaders.iter_mut().filter(due);
+        for t in leaders.chain(background.filter(due).take(16)).take(256) {
+            let min = if t.pid == t.tid { 0 } else { floor };
+            let rate = nonzero(t.rate, if t.freq { 20 } else { SECOND / 20 });
+            let period = if t.freq { SECOND / rate } else { rate };
+            t.due = now.wrapping_add(period.max(min).max(1_000_000));
+            if let Some(frame) = wall(*t, now, stack, &mut exec_maps) {
+                emit(session, &mut self.tls, frame, &comm(t.pid, t.tid));
+            }
+        }
+    }
+}

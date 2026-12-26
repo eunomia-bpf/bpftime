@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Linux software perf-event sampler, collector tables, and ring draining.
-//! Pure-safe `/proc` helpers, TLS discovery, record decoding, and wall-clock
-//! unwinding live in the `#![forbid(unsafe_code)]` `unwind` submodule.
+//! Pure-safe scheduling/reconciliation and `/proc`/TLS/unwind helpers live in
+//! `#![forbid(unsafe_code)]` submodules.
 
 pub use bpftime_attach_common::{linux, sys, sys::raw};
 use bpftime_runtime::*;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
 use core::{cell::UnsafeCell, ffi::c_char, marker::PhantomData, ptr};
 use linux::{MappedRegion, OwnedFd};
 
+mod reconcile;
 mod unwind;
 
+use reconcile::{Activity, Task};
 use unwind::*;
 
 const SECOND: u64 = 1_000_000_000;
@@ -27,26 +29,29 @@ fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
     value
 }
 
+fn comm_ptr(name: &[c_char]) -> *const c_char {
+    return_if!(name[0] == 0, ptr::null());
+    name.as_ptr()
+}
+
 // Zero-sized witness proving the runtime session is live under Sampler::busy.
 struct Session(());
 
 fn drain_async(_session: &Session) -> usize {
     let raw_ring = bpftime_async_ring();
-    let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0);
+    let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0).as_ptr();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
     let take = |i| {
-        let slot = unsafe { ring_slot(raw_ring, i).as_ref() }?;
-        let guard = slot.lock.take_if(|| slot.frame.ready.load(Acquire) != 0)?;
-        Some((i, slot, guard))
+        let s = unsafe { ring_slot(raw_ring, i).as_ref() }?;
+        Some((i, s, s.lock.take_if(|| s.frame.ready.load(Acquire) != 0)?))
     };
     for (i, slot, _guard) in (0..ring.capacity as i32).filter_map(take) {
         let s = &slot.frame;
-        if s.executing.load(Relaxed) != 0 {
+        if s.executing.swap(1, Relaxed) != 0 {
             ring.dead_skipped.fetch_add(1, Relaxed);
         } else {
-            s.executing.store(1, Relaxed);
             let n = s.ctx_len as usize;
             if s.target_ticket != 0 && n > 0 && n <= s.ctx_buf.len() {
                 let mut data = s.ctx_buf;
@@ -66,10 +71,9 @@ fn drain_async(_session: &Session) -> usize {
                     attach_cookie: s.attach_cookie,
                     func_ip: s.func_ip,
                 };
-                let depth = unsafe { &raw mut (*tls.as_ptr()).depth };
-                let prev = unsafe { depth.replace(s.tail_call_depth.into()) };
+                let prev = unsafe { (&raw mut (*tls).depth).replace(s.tail_call_depth.into()) };
                 unsafe { exec_sample(s.target_prog_fd, s.target_ticket, &sample, &mut data[..n]) };
-                unsafe { depth.write(prev) };
+                unsafe { (&raw mut (*tls).depth).write(prev) };
                 restore_vcpu(saved);
             }
             drained += 1;
@@ -81,32 +85,9 @@ fn drain_async(_session: &Session) -> usize {
     drained
 }
 
-fn comm_ptr(name: &[c_char]) -> *const c_char {
-    return_if!(name[0] == 0, ptr::null());
-    name.as_ptr()
-}
-
-#[derive(Clone, Copy, Default)]
-struct Task {
-    event: (i32, i64), // program and software counter
-    target: i32,
-    pid: i32,
-    tid: i32,
-    rate: u64,
-    freq: bool,
-    delta: u64,
-    due: u64,
-}
-
-// Per-TID counters are shared by all subscriptions for that thread.
-#[derive(Default)]
-struct Activity {
-    tid: i32,
-    generation: u64,
-    ticks: u64,
-    delta: u64,
-    idle: u32,
-}
+// TLS fsbase cache and per-PID scan backoff. The 128 KiB remote-read window
+// and BFS scratch tables are mapped transiently only on a cache miss.
+struct Tls(Table<(i32, i32, u64)>, Table<(i32, u64)>);
 
 // Static scratch holds one perf sample or wall stack; TLS scans allocate
 // their 128 KiB read window transiently so static Sampler stays at ~64 KiB .bss.
@@ -114,65 +95,50 @@ struct State {
     activity: Table<Activity>,
     entries: Table<Entry>,
     wall: Table<Task>,
-    exec_maps: Table<(u64, u64)>,
     tls: Tls,
     scratch: [u8; 65536],
-    last: u64,
-    reconciled: u64,
-    cursor: usize,
-    wall_cursor: usize,
+    times: [u64; 2],     // [last_poll, last_reconcile]
+    cursors: [usize; 2], // [entries, wall]
 }
 
 // The collector starts with empty tables, counters and scratch space.
-pub struct Sampler {
-    busy: AtomicBool,
-    state: UnsafeCell<State>,
-}
+pub struct Sampler(AtomicBool, UnsafeCell<State>);
 // The existing busy flag gives one poller exclusive access to the collector.
 unsafe impl Sync for Sampler {}
 impl Sampler {
     pub const fn empty() -> Self {
-        Self {
-            busy: AtomicBool::new(false),
-            state: UnsafeCell::new(State {
+        Self(
+            AtomicBool::new(false),
+            UnsafeCell::new(State {
                 activity: Table::EMPTY,
                 entries: Table::EMPTY,
                 wall: Table::EMPTY,
-                exec_maps: Table::EMPTY,
-                tls: Tls {
-                    cache: Table::EMPTY,
-                    scans: Table::EMPTY,
-                },
+                tls: Tls(Table::EMPTY, Table::EMPTY),
                 scratch: [0; 65536],
-                last: 0,
-                reconciled: 0,
-                cursor: 0,
-                wall_cursor: 0,
+                times: [0; 2],
+                cursors: [0; 2],
             }),
-        }
+        )
     }
 
     // A busy collector still owns its session. The owner retries on return.
     pub fn finish(&'static self) {
-        return_if!(self.busy.swap(true, AcqRel));
+        return_if!(self.0.swap(true, AcqRel));
         release_samples();
         // No further access is possible once busy stays set.
-        unsafe { self.state.get().drop_in_place() };
+        unsafe { self.1.get().drop_in_place() };
     }
 
     fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         // Only the thread that acquired busy may borrow the state.
-        try_with(&self.busy, || f(unsafe { &mut *self.state.get() }))
+        try_with(&self.0, || f(unsafe { &mut *self.1.get() }))
     }
 
     // Check admission inside the same guard that excludes finish.
     /// # Safety
     /// Keep the runtime session live during dispatch and until finish succeeds.
     pub unsafe fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
-        self.with(|v| {
-            return_if!(!active(), 0);
-            v.poll(&Session(()), only_async)
-        })
+        self.with(|v| v.poll(&Session(()), only_async, active))
     }
 }
 
@@ -201,18 +167,13 @@ fn tid_offset() -> Option<usize> {
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
 // All-zero EMPTY keeps static Sampler in .bss NOBITS (zero .data bytes).
-struct Table<T> {
-    storage: Option<MappedRegion>,
-    len: usize,
-    capacity: usize,
-    _marker: PhantomData<T>,
-}
+struct Table<T>(Option<MappedRegion>, usize, usize, PhantomData<T>);
 // Only push extends the initialized prefix. The private mapping stays
 // exclusively owned by the table until the next growth or drop.
 impl<T> core::ops::Deref for Table<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.ptr(), self.1) }
     }
 }
 impl<T> Drop for Table<T> {
@@ -221,34 +182,27 @@ impl<T> Drop for Table<T> {
     }
 }
 impl<T> Table<T> {
-    const EMPTY: Self = Self {
-        storage: None,
-        len: 0,
-        capacity: 0,
-        _marker: PhantomData,
-    };
+    const EMPTY: Self = Self(None, 0, 0, PhantomData);
     fn ptr(&self) -> *mut T {
-        let Some(map) = &self.storage else {
-            return ptr::dangling_mut();
-        };
-        map.as_ptr().cast()
+        let f = |m: &MappedRegion| m.as_ptr().cast();
+        self.0.as_ref().map_or(ptr::dangling_mut(), f)
     }
     fn items_mut(&mut self) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.1) }
     }
     fn push(&mut self, value: T) -> Option<&mut T> {
-        if self.len == self.capacity {
-            let cap = self.len.checked_mul(2)?.max(64);
+        if self.1 == self.2 {
+            let cap = self.1.checked_mul(2)?.max(64);
             let map = MappedRegion::writable(cap.checked_mul(size_of::<T>())?).ok()?;
-            let ptr = map.as_ptr().cast::<T>();
-            return_if!(!ptr.is_aligned(), None);
+            let dst = map.as_ptr().cast::<T>();
+            return_if!(!dst.is_aligned(), None);
             // Move the initialized prefix before releasing the previous mapping.
-            unsafe { self.ptr().copy_to_nonoverlapping(ptr, self.len) };
-            (self.storage, self.capacity) = (Some(map), cap);
+            unsafe { self.ptr().copy_to_nonoverlapping(dst, self.1) };
+            (self.0, self.2) = (Some(map), cap);
         }
         // The next slot is aligned and within capacity, but still uninitialized.
-        unsafe { self.ptr().add(self.len).write(value) };
-        self.len += 1;
+        unsafe { self.ptr().add(self.1).write(value) };
+        self.1 += 1;
         self.items_mut().last_mut()
     }
     fn insert<K: Eq>(&mut self, value: T, key: impl Fn(&T) -> K) -> Option<&mut T> {
@@ -269,7 +223,7 @@ impl<T> Table<T> {
     fn truncate(&mut self, n: usize) {
         // The suffix holds exactly the removed entries, including owned fds.
         let removed = &raw mut self.items_mut()[n..];
-        self.len = n;
+        self.1 = n;
         unsafe { removed.drop_in_place() };
     }
 }
@@ -287,71 +241,72 @@ struct Entry {
     name: Comm,
     map: MappedRegion,
     _fd: OwnedFd,
-    page: usize,
     size: usize,
     clock: bool,
 }
-impl Entry {
-    fn open(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Self, i32> {
-        task.rate = nonzero(task.rate, if task.freq { 20 } else { SECOND / 20 });
-        let flags = (1 << 5) | (1 << 6) | ((task.freq as u64) << 10);
-        let (config, rate) = (task.event.1 as u64, task.rate);
-        let open = |clock: u64| {
-            let (flags, size) = (flags | (clock << 25), stack as u64 | (clock << 32));
-            open_event(task.tid, [config, rate, 7 | (3 << 12), flags, MASK, size])
-        };
-        let result = open(1);
-        let clock = !matches!(result, Err(-22));
-        let fd = if clock { result } else { open(0) }.map_err(|_| 0)?;
-        // Header, IP, PID/TID, time, ABI, registers, stack size, data and dyn_size.
-        // Leave one byte free so the ring can distinguish full from empty.
-        let min = ((size_of::<[u64; REGS + 7]>() + stack as usize) / page + 1).next_power_of_two();
-        let map = loop {
-            let len = (pages + 1) * page;
-            let mapped = unsafe { MappedRegion::try_map(0, len, 3, 1, fd.as_raw(), 0) };
-            match mapped {
-                Err(-1) if pages > min => pages /= 2,
-                other => break other?,
-            }
-        };
-        return_if!(page < 1040 || map.as_ptr().is_null(), Err(0));
-        let (name, size) = (comm(task.pid, task.tid), pages * page);
-        Ok(Self {
-            task,
-            name,
-            map,
-            _fd: fd,
-            page,
-            size,
-            clock,
-        })
-    }
+fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Entry, i32> {
+    task.rate = nonzero(task.rate, if task.freq { 20 } else { SECOND / 20 });
+    let flags = (1 << 5) | (1 << 6) | ((task.freq as u64) << 10);
+    let (config, rate) = (task.event.1 as u64, task.rate);
+    let open = |clock: u64| {
+        let (flags, size) = (flags | (clock << 25), stack as u64 | (clock << 32));
+        open_event(task.tid, [config, rate, 7 | (3 << 12), flags, MASK, size])
+    };
+    let result = open(1);
+    let clock = !matches!(result, Err(-22));
+    let _fd = if clock { result } else { open(0) }.map_err(|_| 0)?;
+    // Header, IP, PID/TID, time, ABI, registers, stack size, data and dyn_size.
+    // Leave one byte free so the ring can distinguish full from empty.
+    let min = ((size_of::<[u64; REGS + 7]>() + stack as usize) / page + 1).next_power_of_two();
+    let map = loop {
+        match unsafe { MappedRegion::try_map(0, (pages + 1) * page, 3, 1, _fd.as_raw(), 0) } {
+            Err(-1) if pages > min => pages /= 2,
+            other => break other?,
+        }
+    };
+    return_if!(page < 1040 || map.as_ptr().is_null(), Err(0));
+    let (name, size) = (comm(task.pid, task.tid), pages * page);
+    Ok(Entry {
+        task,
+        name,
+        map,
+        _fd,
+        size,
+        clock,
+    })
+}
+
+fn emit(_: &Session, tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
+    let Task { pid, tid, .. } = task;
+    let mut data = registers(regs, if task.freq { 0 } else { task.rate });
+    let sample = PerfSample {
+        pid,
+        tid,
+        fsbase: tls.resolve(pid, tid),
+        stack_rsp: regs[SP] as usize,
+        stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
+        stack_len: stack.len(),
+        comm: comm_ptr(name),
+        ktime_ns,
+        ..PerfSample::default()
+    };
+    unsafe { exec_sample(task.event.0, 0, &sample, &mut data) };
 }
 
 impl State {
-    fn poll(&mut self, session: &Session, only_async: bool) -> usize {
+    fn poll(
+        &mut self,
+        session: &Session,
+        only_async: bool,
+        active: impl FnOnce() -> bool,
+    ) -> usize {
+        return_if!(!active(), 0);
         let count = drain_async(session);
         return_if!(only_async, count);
-        let emit = |tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm| {
-            let Task { pid, tid, .. } = task;
-            let mut data = registers(regs, if task.freq { 0 } else { task.rate });
-            let sample = PerfSample {
-                pid,
-                tid,
-                fsbase: tls.resolve(pid, tid),
-                stack_rsp: regs[SP] as usize,
-                stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
-                stack_len: stack.len(),
-                comm: comm_ptr(name),
-                ktime_ns,
-                ..PerfSample::default()
-            };
-            unsafe { exec_sample(task.event.0, 0, &sample, &mut data) };
-        };
-        self.drain(emit);
+        self.drain(session);
         let now = clock(1);
-        return_if!(now.wrapping_sub(self.last) < 5_000_000, count);
-        self.last = now;
+        return_if!(now.wrapping_sub(self.times[0]) < 5_000_000, count);
+        self.times[0] = now;
         // The poller holds the runtime session for the entire handler scan.
         let link = |fd| {
             let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
@@ -369,110 +324,25 @@ impl State {
         let empty = links.peek().is_none();
         let idle = self.entries.is_empty() && self.wall.is_empty();
         return_if!(empty && idle, count);
-        if empty || self.reconciled == 0 || now.wrapping_sub(self.reconciled) >= SECOND / 2 {
+        if empty || self.times[1] == 0 || now.wrapping_sub(self.times[1]) >= SECOND / 2 {
             let mut specs = Table::EMPTY;
-            for spec in links {
-                specs.insert(spec, |s| (s.event, s.target));
-            }
-            self.reconcile(session, &specs, now);
+            links.for_each(|s| _ = specs.insert(s, |x| (x.event, x.target)));
+            let slots = unsafe { pid_slots(false) }.unwrap_or_default();
+            self.reconcile(&specs, slots, now);
         }
         return_if!(empty, count);
-        self.drain(emit);
-        self.sample_wall(emit);
+        self.drain(session);
+        self.sample_wall(session);
         count
     }
 
-    fn reconcile(&mut self, _session: &Session, specs: &[Task], now: u64) {
-        let mut pids = Table::EMPTY;
-        let mut registered = 0;
-        if specs.iter().any(|s| s.target <= 0) {
-            let (me, uid) = (sys::pid(), sys::euid());
-            let slots = unsafe { pid_slots(false) }.unwrap_or_default();
-            let clients = slots.iter().map(|s| s.load(Acquire));
-            for pid in clients.filter(|&p| p > 0 && p != me) {
-                pids.insert(pid, |&p| p);
-            }
-            registered = pids.len();
-            ids(0, |pid| {
-                return_if!(pid == me || !same_uid(pid, uid));
-                pids.insert(pid, |&p| p);
-            });
-        }
-        let (mut tasks, act) = (Table::EMPTY, &mut self.activity);
-        let key = |t: &Task| (t.event, t.tid);
-        let mut discover = |spec: Task, pid, tid| {
-            let i = tasks.len();
-            let t = tasks.push(Task { pid, tid, ..spec })?;
-            let fresh = Activity {
-                tid,
-                ..Activity::default()
-            };
-            let a = act.insert(fresh, |a| a.tid)?;
-            if a.generation != now {
-                let n = ticks(read(pid, tid, c"stat", &mut [0; 512])).unwrap_or(a.ticks);
-                let elapsed = n.saturating_sub(a.ticks);
-                a.delta = if a.generation == 0 { n.min(1) } else { elapsed };
-                a.idle = if a.delta == 0 { a.idle + 1 } else { 0 };
-                (a.generation, a.ticks) = (now, n);
-            }
-            t.delta = a.delta;
-            let prior = self.wall.iter().find(|w| key(w) == key(t));
-            t.due = prior.map_or(0, |w| w.due);
-            // Stable hot-first ordering without the generic sort's panic path.
-            // Insert after equally hot tasks to preserve discovery order.
-            let j = tasks[..i].partition_point(|x| x.delta >= a.delta);
-            tasks.items_mut()[j..].rotate_right(1);
-            Some(())
-        };
-        for &spec in specs {
-            let target = core::slice::from_ref(&spec.target);
-            for &pid in if spec.target > 0 { target } else { &pids[..] } {
-                ids(pid, |tid| discover(spec, pid, tid));
-            }
-        }
-        act.retain(|a| a.generation == now);
-        let live = |pid| pids.contains(&pid) || specs.iter().any(|s| s.target == pid);
-        let activity = |tid| act.iter().find(|a| a.tid == tid);
-        let cache = &mut self.tls.cache;
-        cache.retain(|&(p, t, _)| live(p) && activity(t).is_some());
-        self.tls.scans.retain(|v| live(v.0));
-        let filter = tasks.len() > 64;
-        self.entries.retain(|e| {
-            tasks.iter().any(|t| key(t) == key(&e.task))
-                && !(filter && activity(e.task.tid).is_some_and(|a| a.idle >= 6))
-        });
-        self.wall.truncate(0);
-        self.reconciled = if specs.is_empty() { 0 } else { now };
-        return_if!(specs.is_empty(), (self.cursor, self.wall_cursor) = (0, 0));
-        refresh_samples();
-        let (page, stack) = (page(), stack_bytes());
-        let min = (2 * (stack as usize + 4096)).div_ceil(page);
-        let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |v| os::number(v?, 10));
-        let want = nonzero(raw.unwrap_or(0), 65536usize.div_ceil(page) as u64);
-        let pages = (want as usize).max(min).min(1024).next_power_of_two();
-        let nofile = sys::nofile_limit().filter(|&n| n > 256);
-        let max = nofile.map_or(256, |n| (n / 2).min(2048));
-        tasks.iter().any(|&t| {
-            return_if!(self.entries.len() >= max || (filter && t.delta == 0), true);
-            return_if!(self.entries.iter().any(|e| key(&e.task) == key(&t)), false);
-            let opened = Entry::open(t, page, pages, stack);
-            matches!(opened.and_then(|e| self.entries.push(e).ok_or(-1)), Err(-1))
-        });
-        let eligible = |t: &&Task| t.target > 0 || pids[..registered].contains(&t.pid);
-        let group = |main| tasks.iter().filter(move |t| (t.pid == t.tid) == main);
-        for &t in group(true).chain(group(false)).filter(eligible).take(2048) {
-            self.wall.push(t);
-        }
-    }
-
-    fn drain(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
+    fn drain(&mut self, session: &Session) {
         let n = self.entries.len();
         return_if!(n == 0);
-        let start = self.cursor % n;
-        self.cursor = (start + 1) % n;
-        let (mut left, budget) = (256usize, (256 / n).max(4));
-        let mut entries = self.entries.iter().cycle().skip(start).take(n);
-        entries.any(|e| {
+        let start = self.cursors[0] % n;
+        self.cursors[0] = (start + 1) % n;
+        let (mut left, budget, page) = (256usize, (256 / n).max(4), page());
+        self.entries.iter().cycle().skip(start).take(n).any(|e| {
             // The collector owns the mapping. Only copy published bytes before releasing tail.
             // perf_event_mmap_page publishes data_head and data_tail at 1024.
             let base = e.map.as_ptr();
@@ -484,9 +354,10 @@ impl State {
                 let pos = at as usize & (e.size - 1);
                 let (a, b) = out.split_at_mut(out.len().min(e.size - pos));
                 // Copy only published ranges. The producer owns the rest.
-                let ring = base.wrapping_add(e.page);
-                unsafe { core::ptr::copy_nonoverlapping(ring.add(pos), a.as_mut_ptr(), a.len()) };
-                unsafe { core::ptr::copy_nonoverlapping(ring, b.as_mut_ptr(), b.len()) };
+                let ring = base.wrapping_add(page);
+                for (src, dst) in [(ring.wrapping_add(pos), a), (ring, b)] {
+                    unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
+                }
             };
             let remaining = left.saturating_sub(budget);
             while tail < head && left > remaining {
@@ -501,7 +372,7 @@ impl State {
                     let rec = &mut self.scratch[..len];
                     read(tail, rec);
                     if let Some(frame) = sample(e.task, e.clock, rec) {
-                        emit(&mut self.tls, frame, &e.name);
+                        emit(session, &mut self.tls, frame, &e.name);
                     }
                     left -= 1;
                 }
@@ -510,30 +381,6 @@ impl State {
             consumed.store(tail, Release);
             left == 0
         });
-    }
-
-    fn sample_wall(&mut self, emit: impl Fn(&mut Tls, Frame, &Comm)) {
-        let now = clock(1);
-        return_if!(self.wall.is_empty() || now == 0);
-        let stack = &mut self.scratch[..stack_bytes().min(8192) as usize];
-        let main = self.wall.partition_point(|t| t.pid == t.tid);
-        let (leaders, workers) = self.wall.items_mut().split_at_mut(main);
-        let floor = workers.len() as u64 * (SECOND / 500);
-        let due = |t: &&mut Task| t.due <= now;
-        let cursor = &mut self.wall_cursor;
-        *cursor %= workers.len().max(1);
-        let (before, after) = workers.split_at_mut(*cursor);
-        let background = after.iter_mut().chain(before).inspect(|_| *cursor += 1);
-        let leaders = leaders.iter_mut().filter(due);
-        for t in leaders.chain(background.filter(due).take(16)).take(256) {
-            let min = if t.pid == t.tid { 0 } else { floor };
-            let rate = nonzero(t.rate, if t.freq { 20 } else { SECOND / 20 });
-            let period = if t.freq { SECOND / rate } else { rate };
-            t.due = now.wrapping_add(period.max(min).max(1_000_000));
-            if let Some(frame) = wall(*t, now, stack, &mut self.exec_maps) {
-                emit(&mut self.tls, frame, &comm(t.pid, t.tid));
-            }
-        }
     }
 }
 
