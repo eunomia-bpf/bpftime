@@ -62,9 +62,9 @@ jobs:
           sudo apt-get install binutils-dev libboost1.74-all-dev libelf-dev zlib1g-dev ninja-build libyaml-cpp-dev -y
       - name: Build the verifier and run the integration tests
         run: |
-          cargo build --locked --offline --features verifier -p bpftime_syscall_server_rs -p bpftimetool
-          cargo build --locked --offline --features verifier --manifest-path syscall-server/aot/Cargo.toml --target-dir target
           make deps
+          cargo build --locked --offline --features verifier -p bpftime_syscall_server_rs -p bpftime
+          cargo build --locked --offline --features verifier --manifest-path syscall-server/aot/Cargo.toml --target-dir target
           cargo build --locked --offline -p bpftime_agent
           PROFILE=debug VERIFIER=1 bash syscall-server/test/runtime.sh map::tests::preload::map_syscall --exact
           cargo test -p bpftime-verifier --locked --offline

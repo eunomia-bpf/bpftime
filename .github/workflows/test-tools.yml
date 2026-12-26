@@ -89,7 +89,7 @@ jobs:
           export BPFTIME_CLI_BINARY="$HOME/.bpftime/bpftime"
           export BPFTIME_SYSCALL_SERVER_LIBRARY="$HOME/.bpftime/libbpftime-syscall-server.so"
           export BPFTIME_AGENT_LIBRARY="$HOME/.bpftime/libbpftime-agent.so"
-          cargo test -p bpftime -p bpftimetool --locked --offline
+          cargo test -p bpftime --locked --offline
           cargo test --locked --offline --manifest-path syscall-server/aot/Cargo.toml --features llvmbpf-compiler --lib
           rustc --edition 2021 syscall-server/test/prog_load_test.rs -o target/release/prog_load
           cc -Iruntime/include -Itarget/release/include syscall-server/test/aot.c target/release/libbpftime_runtime.a -ldl -lpthread -lm -o target/release/aot_host

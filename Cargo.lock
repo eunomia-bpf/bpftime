@@ -6,11 +6,16 @@ version = 4
 name = "bpftime"
 version = "1.0.0"
 dependencies = [
+ "bpftime-nv-attach-impl",
+ "bpftime-verifier",
  "bpftime_attach_common",
  "bpftime_build",
+ "bpftime_frida",
  "bpftime_host",
+ "bpftime_kernel_user_map",
  "bpftime_runtime",
  "bpftime_standalone",
+ "bpftime_trap",
 ]
 
 [[package]]
@@ -158,19 +163,4 @@ version = "0.1.0"
 dependencies = [
  "bpftime_attach_common",
  "bpftime_build",
-]
-
-[[package]]
-name = "bpftimetool"
-version = "0.1.0"
-dependencies = [
- "bpftime-nv-attach-impl",
- "bpftime-verifier",
- "bpftime_build",
- "bpftime_frida",
- "bpftime_host",
- "bpftime_kernel_user_map",
- "bpftime_runtime",
- "bpftime_standalone",
- "bpftime_trap",
 ]
