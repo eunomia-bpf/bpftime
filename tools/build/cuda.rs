@@ -2,11 +2,20 @@
 use std::{env, process::Command};
 
 pub fn link() {
+    link_for("");
+}
+
+// Scope CUDA/frida-gum link flags to one binary so sibling binaries avoid frida-core clashes.
+pub fn link_bin(bin: &str) {
+    link_for(&format!("-bin={bin}"));
+}
+
+fn link_for(scope: &str) {
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
     let release = crate::output::profile().with_file_name("release");
-    let arg = |s: &str| println!("cargo:rustc-link-arg={s}");
+    let arg = |s: &str| println!("cargo:rustc-link-arg{scope}={s}");
     println!("cargo:rerun-if-env-changed=BPFTIME_CUDA_ROOT");
     let cuda = env::var("BPFTIME_CUDA_ROOT").unwrap_or_else(|_| "/usr/local/cuda".to_owned());
     for dir in ["lib64", "lib", "lib64/stubs", "lib/stubs"] {
