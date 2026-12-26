@@ -444,33 +444,78 @@ pub(crate) fn parallel_rounds(n: u32, rounds: u32, work: impl Fn(u32, u32) + Syn
     });
 }
 
+fn isolated_segment(run: impl FnOnce()) {
+    // Isolate process-wide global SHM from concurrent tests under parallel cargo test.
+    if let Some(mut cmd) = reexec() {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (pid, seq) = (std::process::id(), NEXT.fetch_add(1, Relaxed));
+        let name = std::format!("bpf-rt-{pid}-{seq}");
+        let ok = cmd
+            .env("BPFTIME_GLOBAL_SHM_NAME", name)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok);
+        return;
+    }
+    with_segment(true, run);
+}
+
+fn insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+    u64::from(op)
+        | (u64::from(dst) << 8)
+        | (u64::from(src) << 12)
+        | (u64::from(off as u16) << 16)
+        | (u64::from(imm as u32) << 32)
+}
+
+fn prog_array(id: i32, name: &core::ffi::CStr) -> i32 {
+    let attr = MapAttr {
+        ty: PROG_ARRAY,
+        key_size: 4,
+        value_size: 4,
+        max_ents: 4,
+        ..Default::default()
+    };
+    let pa = unsafe { bpftime_maps_create(id, name.as_ptr(), attr) };
+    assert!(pa >= 0, "maps_create: {pa}");
+    pa
+}
+
+unsafe fn load_tail_prog(
+    name: &core::ffi::CStr,
+    code: &mut [u64],
+    fd: i32,
+    jit: bool,
+) -> ProgState {
+    let mut p: ProgState = unsafe { core::mem::zeroed() };
+    (p.name, p.data, p.count) = (name.as_ptr(), code.as_mut_ptr().cast(), code.len());
+    unsafe {
+        let vm = (*config_ptr()).vm_name.as_ptr();
+        bpftime_rs_prog_init(&mut p, vm);
+        (p.fd, p.ticket) = (fd, fd_ticket(fd));
+        for h in helper_entries(1).iter().chain(helper_entries(2)) {
+            register_helper(&mut p, h.id, h.name, h.func as Ptr);
+        }
+        assert_eq!(
+            bpftime_rs_load(&mut p, false, if jit { vm } else { core::ptr::null() }),
+            0
+        );
+    }
+    p
+}
+
 #[test]
 fn iterative_128_hop_tail_call_fits_small_stack() {
     use core::ptr::null;
-    fn insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
-        u64::from(op)
-            | (u64::from(dst) << 8)
-            | (u64::from(src) << 12)
-            | (u64::from(off as u16) << 16)
-            | (u64::from(imm as u32) << 32)
-    }
     let modes: &[bool] = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         &[false, true]
     } else {
         &[false]
     };
-    with_segment(true, || {
+    isolated_segment(|| {
         for (i, &jit) in modes.iter().enumerate() {
             let (pa_id, prog_id) = (100 + i as i32 * 2, 101 + i as i32 * 2);
-            let attr = MapAttr {
-                ty: PROG_ARRAY,
-                key_size: 4,
-                value_size: 4,
-                max_ents: 4,
-                ..Default::default()
-            };
-            let pa = unsafe { bpftime_maps_create(pa_id, c"pa".as_ptr(), attr) };
-            assert!(pa >= 0, "maps_create: {pa}");
+            let pa = prog_array(pa_id, c"pa");
             // Decrement remaining hops (ctx[0]), increment completed (ctx[1]), tail-call self.
             let mut code = [
                 insn(0x79, 6, 1, 0, 0),
@@ -510,23 +555,7 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
                 )
             };
             assert_eq!(rc, 0, "apply update failed: {rc}");
-            let mut p: ProgState = unsafe { core::mem::zeroed() };
-            p.name = c"chain".as_ptr();
-            p.data = code.as_mut_ptr().cast();
-            p.count = code.len();
-            unsafe {
-                let vm = (*config_ptr()).vm_name.as_ptr();
-                bpftime_rs_prog_init(&mut p, vm);
-                p.fd = fd;
-                p.ticket = fd_ticket(fd);
-                for h in helper_entries(1).iter().chain(helper_entries(2)) {
-                    register_helper(&mut p, h.id, h.name, h.func as Ptr);
-                }
-                assert_eq!(
-                    bpftime_rs_load(&mut p, false, if jit { vm } else { null() }),
-                    0
-                );
-            }
+            let mut p = unsafe { load_tail_prog(c"chain", &mut code, fd, jit) };
             let p_addr = (&raw const p) as usize;
             let handle = std::thread::Builder::new()
                 .stack_size(128 * 1024)
@@ -570,23 +599,8 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
 #[test]
 fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
     use core::ptr::null;
-    fn insn(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
-        u64::from(op)
-            | (u64::from(dst) << 8)
-            | (u64::from(src) << 12)
-            | (u64::from(off as u16) << 16)
-            | (u64::from(imm as u32) << 32)
-    }
-    with_segment(true, || {
-        let attr = MapAttr {
-            ty: PROG_ARRAY,
-            key_size: 4,
-            value_size: 4,
-            max_ents: 4,
-            ..Default::default()
-        };
-        let pa = unsafe { bpftime_maps_create(120, c"pa_err".as_ptr(), attr) };
-        assert!(pa >= 0);
+    isolated_segment(|| {
+        let pa = prog_array(120, c"pa_err");
         // Caller tries slot 0 (empty first, then OOB target); falls back to r0 = 42.
         let mut caller_code = [
             insn(0xb7, 2, 0, 0, pa),
@@ -620,25 +634,8 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
             )
         };
         assert!(cfd >= 0 && bfd >= 0);
-        let init =
-            |p: &mut ProgState, name: *const core::ffi::c_char, code: &mut [u64], fd: i32| unsafe {
-                *p = core::mem::zeroed();
-                p.name = name;
-                p.data = code.as_mut_ptr().cast();
-                p.count = code.len();
-                let vm = (*config_ptr()).vm_name.as_ptr();
-                bpftime_rs_prog_init(p, vm);
-                p.fd = fd;
-                p.ticket = fd_ticket(fd);
-                for h in helper_entries(1).iter().chain(helper_entries(2)) {
-                    register_helper(p, h.id, h.name, h.func as Ptr);
-                }
-                assert_eq!(bpftime_rs_load(p, false, null()), 0);
-            };
-        let (mut caller, mut bad): (ProgState, ProgState) =
-            unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
-        init(&mut caller, c"caller".as_ptr(), &mut caller_code, cfd);
-        init(&mut bad, c"bad_target".as_ptr(), &mut bad_code, bfd);
+        let mut caller = unsafe { load_tail_prog(c"caller", &mut caller_code, cfd, false) };
+        let mut bad = unsafe { load_tail_prog(c"bad_target", &mut bad_code, bfd, false) };
         assert!(bpftime_vm::ebpf_toggle_bounds_check(
             unsafe { bad.vm.cast::<bpftime_vm::Vm>().as_mut() },
             true
