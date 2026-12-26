@@ -17,11 +17,8 @@ try {
 	// Worker threads may enter LLVM before initializing locale ctype tables.
 	uselocale(uselocale(nullptr));
 	llvm::LLVMContext context;
-	llvm::SMDiagnostic diagnostic;
-	auto module = llvm::parseAssemblyString(source, diagnostic, context);
-	if (!module)
-		return;
-
+	llvm::SMDiagnostic diag;
+	auto module = llvm::parseAssemblyString(source, diag, context);
 	// Registration mutates the global target registry.
 	static auto *target = [] {
 		LLVMInitializeNVPTXTargetInfo();
@@ -30,35 +27,26 @@ try {
 		LLVMInitializeNVPTXAsmPrinter();
 		return LLVMGetTargetFromName("nvptx64");
 	}();
-	if (!target)
-		return;
-
-	// The C API accepts the same triple and assembly file type across LLVM
-	// versions. Give each compilation its own machine for the requested SM.
-	const char *triple = "nvptx64-nvidia-cuda";
-	auto machine = LLVMCreateTargetMachine(target, triple, sm, "",
-		LLVMCodeGenLevelDefault, LLVMRelocStatic, LLVMCodeModelDefault);
+	constexpr const char *triple = "nvptx64-nvidia-cuda";
+	auto machine = module && target
+		? LLVMCreateTargetMachine(target, triple, sm, "", LLVMCodeGenLevelDefault, LLVMRelocStatic, LLVMCodeModelDefault)
+		: nullptr;
 	if (!machine)
 		return;
 	auto cleanup = llvm::make_scope_exit([&] { LLVMDisposeTargetMachine(machine); });
 
-	// The module copies the layout. Release the temporary before running passes.
+	// The module copies the layout; run the O2 pass pipeline once before cloning sites.
 	auto ir = wrap(module.get());
 	LLVMSetTarget(ir, triple);
 	auto layout = LLVMCreateTargetDataLayout(machine);
 	LLVMSetModuleDataLayout(ir, layout);
 	LLVMDisposeTargetData(layout);
 
-	// Let LLVM register and connect the analysis managers for its O2 pipeline.
 	auto options = LLVMCreatePassBuilderOptions();
 	auto err = LLVMRunPasses(ir, "default<O2>", machine, options);
 	LLVMDisposePassBuilderOptions(options);
-	if (err) {
-		LLVMConsumeError(err);
-		return;
-	}
-	// Optimize the program once. Each capture site gets its own context
-	// and function, but all sites share the same module and target machine.
+	if (err)
+		return LLVMConsumeError(err);
 	using namespace llvm;
 	auto *body = module->getFunction("bpf_main");
 	if (!body)
@@ -70,16 +58,14 @@ try {
 	unsigned index = 0;
 	do {
 		auto [text, rest] = sites.split('\n');
-		auto symbol = length ? name + std::to_string(++index) : std::string(name);
-		auto *probe = Function::Create(type, GlobalValue::ExternalLinkage,
-					       symbol, *module);
-		if (symbol == "bpf_main")
+		auto sym = length ? name + std::to_string(++index) : std::string(name);
+		auto *probe = Function::Create(type, GlobalValue::ExternalLinkage, sym, *module);
+		if (sym == "bpf_main")
 			probe->setCallingConv(CallingConv::PTX_Kernel);
 		b.SetInsertPoint(BasicBlock::Create(context, "", probe));
 		Value *ctx = ConstantPointerNull::get(b.getPtrTy());
 		if (!text.empty()) {
-			// Keep the captured line outside the program's 512-byte frame.
-			// Use individual word stores to preserve st.u64 in the emitted PTX.
+			// Keep the captured line outside the 512-byte frame using word stores for st.u64.
 			auto *word = b.getInt64Ty();
 			ctx = b.CreateAlloca(word, b.getInt64(text.size() / 8 + 1));
 			for (size_t i = 0; i <= text.size(); i += 8) {
@@ -100,14 +86,10 @@ try {
 
 	LLVMMemoryBufferRef ptx = nullptr;
 	char *error = nullptr;
-	if (LLVMTargetMachineEmitToMemoryBuffer(machine, ir, LLVMAssemblyFile,
-					       &error, &ptx)) {
-		LLVMDisposeMessage(error);
-		return;
-	}
+	if (LLVMTargetMachineEmitToMemoryBuffer(machine, ir, LLVMAssemblyFile, &error, &ptx))
+		return LLVMDisposeMessage(error);
 	// The receiver copies the bytes synchronously while the buffer is live.
 	write(result, LLVMGetBufferStart(ptx), LLVMGetBufferSize(ptx));
 	LLVMDisposeMemoryBuffer(ptx);
 } catch (...) {
-	// An empty result reports a failed compilation across the C boundary.
 }

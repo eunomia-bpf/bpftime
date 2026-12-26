@@ -15,49 +15,41 @@ unsafe extern "C" fn receive_string(out: *mut c_void, data: *const u8, len: usiz
 }
 
 // Query a size-prefixed output buffer (compiled cubin or diagnostic log) from `nvPTXCompiler`.
-fn read_compiler_buf(
-    compiler: usize,
+fn read_buf(
+    c: usize,
     size_fn: unsafe extern "C" fn(usize, &mut usize) -> i32,
     read_fn: unsafe extern "C" fn(usize, *mut u8) -> i32,
 ) -> Option<Vec<u8>> {
-    let len = output(|out| unsafe { size_fn(compiler, out) }).filter(|&n| n != 0)?;
+    let len = output(|out| unsafe { size_fn(c, out) }).filter(|&n| n != 0)?;
     let mut buf = vec![0; len];
-    (unsafe { read_fn(compiler, buf.as_mut_ptr()) } == 0).then_some(buf)
+    (unsafe { read_fn(c, buf.as_mut_ptr()) } == 0).then_some(buf)
 }
 
 // Compile PTX directly via `libnvptxcompiler_static` (no separate compiler `.so`).
 pub(crate) fn compile_cubin(source: &[u8], sm: &str, optimize: bool) -> Option<Vec<u8>> {
-    const LC_ALL: i32 = 6; // Linux
     static INIT_LOCALE: Once = Once::new();
     // Early character classification in nvPTXCompiler can fault before locale initialization.
     INIT_LOCALE.call_once(|| {
-        unsafe { setlocale(LC_ALL, c"".as_ptr()) };
+        unsafe { setlocale(6, c"".as_ptr()) };
     });
     let arch = CString::new(format!("--gpu-name={sm}")).ok()?;
     let args = [arch.as_ptr(), c"--verbose".as_ptr(), c"-O3".as_ptr()];
-    let compiler =
-        handle(|out| unsafe { nvPTXCompilerCreate(out, source.len(), source.as_ptr().cast()) })?;
-    let _destroy = OnDrop(|| {
-        let mut handle = compiler;
-        unsafe { nvPTXCompilerDestroy(&mut handle) };
+    let c = handle(|o| unsafe { nvPTXCompilerCreate(o, source.len(), source.as_ptr().cast()) })?;
+    let _drop = OnDrop(|| {
+        let mut h = c;
+        unsafe { nvPTXCompilerDestroy(&mut h) };
     });
-    let argc = 2 + i32::from(optimize);
-    // Return the compiled cubin immediately on success; otherwise emit the compiler error log.
-    if unsafe { nvPTXCompilerCompile(compiler, argc, args.as_ptr()) } == 0 {
-        if let Some(cubin) = read_compiler_buf(
-            compiler,
+    if unsafe { nvPTXCompilerCompile(c, 2 + i32::from(optimize), args.as_ptr()) } == 0 {
+        if let Some(bin) = read_buf(
+            c,
             nvPTXCompilerGetCompiledProgramSize,
             nvPTXCompilerGetCompiledProgram,
         ) {
-            return Some(cubin);
+            return Some(bin);
         }
     }
-    if let Some(mut msg) = read_compiler_buf(
-        compiler,
-        nvPTXCompilerGetErrorLogSize,
-        nvPTXCompilerGetErrorLog,
-    ) {
-        msg.truncate(msg.iter().position(|&byte| byte == 0).unwrap_or(msg.len()));
+    if let Some(mut msg) = read_buf(c, nvPTXCompilerGetErrorLogSize, nvPTXCompilerGetErrorLog) {
+        msg.truncate(msg.iter().position(|&b| b == 0).unwrap_or(msg.len()));
         log(4, &String::from_utf8_lossy(&msg));
     }
     None
@@ -87,17 +79,9 @@ pub(crate) fn select(ty: i32, kernel: &str) -> Option<usize> {
 pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let arch = CString::new(sm).ok()?;
     let mut body = String::new();
-    let (ptr, len, out) = (words.as_ptr(), words.len(), (&raw mut body).cast());
-    let ok = unsafe {
-        ptx_compile(
-            ptr,
-            len,
-            arch.as_ptr(),
-            c"bpf_main".as_ptr(),
-            out,
-            receive_string,
-        )
-    };
+    let (ptr, len, dst) = (words.as_ptr(), words.len(), (&raw mut body).cast());
+    let (ap, np) = (arch.as_ptr(), c"bpf_main".as_ptr());
+    let ok = unsafe { ptx_compile(ptr, len, ap, np, dst, receive_string) };
     return_if!(!ok || body.is_empty(), None);
     let code = ptx::rewrite(ptx::trampoline(&body).into_bytes(), sm.as_bytes());
     if ptx::debug() {
@@ -114,32 +98,18 @@ impl Pipeline {
     // Run every registered probe pass over `input` and prepend the trampoline if modified.
     pub(crate) fn patch(&self, mut input: String) -> Option<(String, HashSet<String>)> {
         let mut changed = HashSet::new();
-        for probe in self.probes.values() {
-            for kernel in &probe.kernels {
+        for p in self.probes.values() {
+            for k in &p.kernels {
                 let mut out = String::new();
-                let (ptx_ptr, ptx_len) = (input.as_ptr(), input.len());
-                let (tgt_ptr, tgt_len) = (kernel.as_ptr(), kernel.len());
-                let (w_ptr, w_len) = (probe.words.as_ptr(), probe.words.len());
-                let dst = (&raw mut out).cast();
-                let rc = unsafe {
-                    ptx_pass(
-                        probe.pass,
-                        ptx_ptr,
-                        ptx_len,
-                        tgt_ptr,
-                        tgt_len,
-                        w_ptr,
-                        w_len,
-                        dst,
-                        receive_string,
-                    )
-                };
+                let (ip, il, kp, kl) = (input.as_ptr(), input.len(), k.as_ptr(), k.len());
+                let (wp, wl, dst) = (p.words.as_ptr(), p.words.len(), (&raw mut out).cast());
+                let rc = unsafe { ptx_pass(p.pass, ip, il, kp, kl, wp, wl, dst, receive_string) };
                 if rc < 0 {
-                    log(4, &format!("PTX pass failed for {kernel}"));
+                    log(4, &format!("PTX pass failed for {k}"));
                     return None;
                 }
                 if rc == 1 {
-                    changed.insert(kernel.clone());
+                    changed.insert(k.clone());
                     input = out;
                 }
             }
@@ -157,8 +127,7 @@ impl Pipeline {
         let arch = ptx::arch();
         let debug_dir = ptx::debug().then(crate::temp).flatten();
         let count = sources.len();
-        let jobs = Mutex::new(sources.into_iter());
-        let results = Mutex::new(BTreeMap::new());
+        let (jobs, results) = (Mutex::new(sources.into_iter()), Mutex::new(BTreeMap::new()));
         let worker = || {
             while let Some((name, bytes)) = jobs.lock().unwrap().next() {
                 let Some((text, kernels)) = ptx::transform(bytes, |src| self.patch(src)) else {
@@ -187,8 +156,8 @@ impl Pipeline {
             .into_inner()
             .unwrap()
             .into_values()
-            .map(|(elf, kernels)| {
-                changed.extend(kernels);
+            .map(|(elf, ks)| {
+                changed.extend(ks);
                 elf
             })
             .collect()
