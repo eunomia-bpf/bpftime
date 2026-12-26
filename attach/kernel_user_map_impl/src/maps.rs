@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 use crate::perf::{self, Perf};
-use bpftime_attach_common::linux::OwnedFd as Fd;
-use bpftime_attach_common::{linux::*, Addr as Ptr};
+use bpftime_runtime::linux::OwnedFd as Fd;
 use bpftime_runtime::{bpftime_possible_cpus, return_if, KernelHooks, MapAttr as Attr};
+use bpftime_runtime::{linux::*, Addr as Ptr};
 use core::sync::atomic::{Ordering::*, *};
 use core::{cell::UnsafeCell, ptr::null_mut};
 type Key = *const u8;

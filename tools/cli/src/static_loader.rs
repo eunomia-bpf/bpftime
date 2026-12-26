@@ -2,7 +2,7 @@
 //! Linux x86-64 startup for the launcher's own static child (no PT_INTERP).
 use super::{bootstrap_bytes, on_main_thread};
 use crate::{exit_code, inherited, merge_env, spawn, spawn_error, Vars, CHILD};
-use bpftime_attach_common::elf;
+use bpftime_runtime::elf;
 use bpftime_runtime::return_if;
 use bpftimetool::ffi::{frida_inject, peek, pt, spawn_setup, wait_raw, ACTIVE_PID};
 use std::os::unix::{ffi::OsStrExt, fs::*, process::ExitStatusExt};
@@ -62,7 +62,6 @@ pub(crate) fn images(cmd: &Command, server: &Path) -> Option<CString> {
     };
     let (file, mut hdr) = (reg(&path)?, [0; 64]);
     file.read_exact_at(&mut hdr, 0).ok()?;
-    return_if!(elf::wrong_arch(&hdr) || !hdr.starts_with(elf::MAGIC), None);
     let (_, phoff, phnum) = elf::executable(&hdr)?;
     let mut phs = vec![[0; size_of::<elf::Phdr>()]; phnum];
     file.read_exact_at(phs.as_flattened_mut(), phoff).ok()?;

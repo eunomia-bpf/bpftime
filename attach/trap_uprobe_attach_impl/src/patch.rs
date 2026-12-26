@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::maps;
+use bpftime_runtime::maps;
 use os::{EIO, EOPNOTSUPP, PROT_EXEC, PROT_READ, PROT_WRITE};
 
 #[cfg(test)]

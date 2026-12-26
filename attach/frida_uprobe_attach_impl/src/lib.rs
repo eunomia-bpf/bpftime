@@ -13,7 +13,7 @@ use bpftime_attach_common::uprobe as platform;
 pub use platform::{is_module_mapped, parse};
 #[allow(unsafe_code)]
 mod entry;
-use bpftime_attach_common::Addr as Ptr;
+use bpftime_runtime::Addr as Ptr;
 #[cfg(target_os = "macos")]
 use core::ffi::CStr;
 use core::ptr::{null_mut, NonNull};

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{entry::Handle, *};
-use bpftime_attach_common::{target, Str};
+use bpftime_runtime::{maps, Str};
 use core::ffi::CStr;
 
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
@@ -82,8 +82,8 @@ pub fn is_module_mapped(name: &CStr) -> bool {
 }
 
 pub fn parse(arg: &CStr) -> Result<usize, i32> {
-    target::parse(arg, &mut [0; 4096], |module, key| {
-        let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
+    maps::parse_target(arg, &mut [0; 4096], |module, key| {
+        let offset = maps::decimal(key.to_bytes()).ok_or(-22)?;
         let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
         scan(Some((name, offset))).map(|(pc, _)| pc).ok_or(-2)
     })

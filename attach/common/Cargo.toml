@@ -15,9 +15,11 @@ name = "tailcall"
 path = "tests/tailcall_test.rs"
 required-features = ["native-tests"]
 
+[dependencies]
+bpftime_runtime = { path = "../../runtime" }
+
 [dev-dependencies]
 bpftime_perf_event = { path = "../perf_event_attach_impl" }
-bpftime_runtime = { path = "../../runtime" }
 
 [lints]
 workspace = true

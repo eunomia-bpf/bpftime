@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+pub(super) use bpftime_runtime::sys::os::getpid;
 
 #[cfg(all(target_os = "linux", not(test)))]
 bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
 
 unsafe extern "C" {
-    pub(super) safe fn getpid() -> i32;
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     safe fn usleep(us: u32) -> i32;
     fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
+    fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
-    fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
     #[cfg(target_os = "linux")]
     fn prctl(opt: i32, ...) -> i32;
     #[cfg(target_os = "linux")]
     static program_invocation_short_name: Args;
-    #[cfg(target_os = "macos")]
-    fn getprogname() -> Args;
 }
 
 unsafe fn cstr<'a>(p: Args) -> Option<&'a CStr> {
@@ -35,12 +33,11 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
     let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
     #[cfg(target_os = "linux")]
     let exe = {
-        let (p, dst) = (c"/proc/self/exe".as_ptr(), buf.as_mut_ptr());
-        let n = unsafe { bpftime_attach_common::linux!(267, 78, -100isize, p, dst, 4096, 0, 0) };
-        buf.get(..n as usize).unwrap_or_default()
+        let n = bpftime_runtime::linux::readlink_exe(&mut buf);
+        &buf[..n]
     };
     #[cfg(target_os = "macos")]
-    let (fallback, exe) = (unsafe { getprogname() }, &[][..]);
+    let (fallback, exe) = (bpftime_runtime::sys::os::getprogname(), &[][..]);
     let name = argv.map_or_else(|| bytes(fallback), CStr::to_bytes);
     filtered(deny, allow, name, exe)
 }

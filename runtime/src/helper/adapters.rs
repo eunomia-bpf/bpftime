@@ -264,17 +264,12 @@ unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
 
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
-#[cold]
-pub fn host_errno() -> i32 {
-    unsafe { *sys::errno() }
-}
-
 #[inline]
 unsafe fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
     // Only legacy backends signal an error via -1 and host errno.
     let rc = unsafe { apply(map_fd(map), op, k as _, v as _, flags, false) };
     return_if!(rc != -1, rc.min(0) as u64);
-    let error = host_errno() as i64;
+    let error = crate::host_errno() as i64;
     return_if!(error == 0, -EINVAL as u64);
     -error as u64
 }

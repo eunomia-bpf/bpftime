@@ -18,8 +18,6 @@ macro_rules! symbol {
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 #[macro_use]
 mod context;
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-mod maps;
 #[cfg(all(linux_sampler, feature = "preload", not(test)))]
 mod rootless_agent;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
@@ -32,4 +30,4 @@ mod utils;
 
 include!("standalone.rs");
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-use bpftime_attach_common::Str as Name;
+use bpftime_runtime::Str as Name;

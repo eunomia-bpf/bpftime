@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::{linux::OwnedFd, number as parse_number};
+use bpftime_runtime::{linux::OwnedFd, maps::number as parse_number};
 use core::fmt::NumBuffer;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 

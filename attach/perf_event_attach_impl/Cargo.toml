@@ -12,8 +12,6 @@ crate-type = ["rlib", "staticlib"]
 [features]
 native-tests = ["dep:bpftime_kernel_user_map", "bpftime_runtime/std"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
-bpftime_attach_common = { path = "../common" }
 
 [dependencies]
 bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
