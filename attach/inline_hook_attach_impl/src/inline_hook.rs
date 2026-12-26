@@ -156,32 +156,30 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
             && bpftime_runtime::probe(dst, size_of_val(words), addr as usize) == 0
     };
     // On leave the callee has already consumed its return address.
-    let saved = verihook::saved_return_pc() as u64;
-    #[cfg(target_arch = "x86_64")]
-    let (mut fp, mut pc) = {
-        let (sp, mut ret) = (c.sp, [saved]);
-        let aligned = sp.is_multiple_of(8);
-        return_if!(saved == 0 && (!aligned || !read(sp, &mut ret)), 1);
-        (c.gpr[6], ret[0])
-    };
-    #[cfg(target_arch = "aarch64")]
-    let (mut fp, mut pc) = (c.gpr[29], if saved == 0 { c.gpr[30] } else { saved });
+    const FP: usize = if cfg!(target_arch = "x86_64") { 6 } else { 29 };
+    let mut record = [c.gpr[FP], saved_return_pc() as u64];
+    if record[1] == 0 {
+        #[cfg(target_arch = "x86_64")]
+        return_if!(!c.sp.is_multiple_of(8) || !read(c.sp, &mut record[1..]), 1);
+        #[cfg(target_arch = "aarch64")]
+        {
+            record[1] = c.gpr[30];
+        }
+    }
     // A tail call can leave another pending return stub even in the saved PC.
-    let (mut cursor, mut min_sp, mut n) = (usize::MAX, c.sp as usize, 1);
+    let (mut cursor, mut min_sp, mut n) = (usize::MAX, c.sp, 1);
     for frame in rest {
-        pc = verihook::resolve_return_pc(pc as usize, min_sp, &mut cursor) as u64;
+        let [fp, mut pc] = record;
+        pc = resolve_return_pc(pc as usize, min_sp as usize, &mut cursor) as u64;
         #[cfg(target_arch = "aarch64")]
         // XPACLRI is a no-op on machines without pointer authentication.
         core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
         return_if!(pc == 0, n as i32);
         *frame = pc;
         n += 1;
-        let mut record = [0; 2];
-        let valid = fp >= c.sp && fp.is_multiple_of(16);
+        let valid = fp >= min_sp && fp.is_multiple_of(16);
         return_if!(n == cap || !valid || !read(fp, &mut record), n as i32);
-        min_sp = (fp as usize).saturating_add(1);
-        pc = record[1];
-        fp = if record[0] > fp { record[0] } else { 0 };
+        min_sp = fp + 1;
     }
     n as i32
 }

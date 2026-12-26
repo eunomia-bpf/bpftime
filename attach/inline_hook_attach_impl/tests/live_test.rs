@@ -15,6 +15,7 @@ core::arch::global_asm!(
     .pushsection .text.inline_sum,"ax"; .balign 65536
     .global inline_sum, inline_nested, inline_invoke, inline_sites, jump_test
     .global stack_entry, stack_caller, stack_recursive, stack_inner, stack_outer
+    .global unwind_outer, unwind_mid, unwind_resume, mid_resume, inner_resume
     .type inline_sum,%function
     "#,
     #[cfg(target_arch = "x86_64")]
@@ -39,9 +40,9 @@ stack_recursive: pop rbp; inc rax; ret
 
     .balign 16
 inline_invoke:   .cfi_startproc; patch_window
-    sub rsp,8; .cfi_adjust_cfa_offset 8
-    call rdi
-    add rsp,8; .cfi_adjust_cfa_offset -8
+    push r15; .cfi_adjust_cfa_offset 8; .cfi_offset r15,-16
+    mov r15,0xdead; call rdi
+inner_resume:    pop r15; .cfi_adjust_cfa_offset -8; .cfi_restore r15
     ret; .cfi_endproc
 stack_entry:     push rbp; mov rbp,0x4000000000000000
     call stack_caller
@@ -51,6 +52,25 @@ stack_caller:    patch_window
     push rbp; mov rbp,rsp
     call inline_nested
 stack_inner:     pop rbp; ret
+
+    // Forward the two sentinels as arguments 7 and 8.
+unwind_outer:    .cfi_startproc
+    push r15; .cfi_adjust_cfa_offset 8; .cfi_offset r15,-16
+    mov r15,0x1122334455667788
+    push qword ptr [rsp+24]; .cfi_adjust_cfa_offset 8
+    push qword ptr [rsp+24]; .cfi_adjust_cfa_offset 8
+    call unwind_mid
+unwind_resume:   add rsp,16; .cfi_adjust_cfa_offset -16
+    pop r15; .cfi_adjust_cfa_offset -8; .cfi_restore r15
+    ret; .cfi_endproc
+
+    .balign 8
+unwind_mid:      .cfi_startproc; patch_window
+    mov rdx,[rsp+8]; mov rcx,[rsp+16]; mov r8,rsp
+    sub rsp,8; .cfi_adjust_cfa_offset 8
+    call inline_invoke
+mid_resume:      add rsp,8; .cfi_adjust_cfa_offset -8
+    ret; .cfi_endproc
     .purgem patch_window
 
 jump_test:       sub rsp,520
@@ -94,11 +114,11 @@ stack_recursive: ldp x29,x30,[sp],#16
 
     .balign 16
 inline_invoke:   .cfi_startproc; nop
-    str x30,[sp,#-16]!
-    .cfi_adjust_cfa_offset 16; .cfi_offset x30,-16
-    blr x0
-    ldr x30,[sp],#16
-    .cfi_adjust_cfa_offset -16; .cfi_restore x30
+    stp x28,x30,[sp,#-16]!
+    .cfi_adjust_cfa_offset 16; .cfi_offset x28,-16; .cfi_offset x30,-8
+    mov x28,#0xdead; blr x0
+inner_resume:    ldp x28,x30,[sp],#16
+    .cfi_adjust_cfa_offset -16; .cfi_restore x28; .cfi_restore x30
     ret; .cfi_endproc
 stack_entry:     stp x29,x30,[sp,#-16]!
     mov x29,#0x4000000000000000
@@ -109,6 +129,23 @@ stack_caller:    nop
     stp x29,x30,[sp,#-16]!; mov x29,sp
     bl inline_nested
 stack_inner:     ldp x29,x30,[sp],#16; ret
+
+    // AArch64 passes arguments 9 and 10 on the stack.
+unwind_outer:    .cfi_startproc
+    stp x28,x30,[sp,#-16]!; .cfi_adjust_cfa_offset 16; .cfi_offset x28,-16; .cfi_offset x30,-8
+    mov x28,#0x1234
+    stp x6,x7,[sp,#-16]!; .cfi_adjust_cfa_offset 16
+    bl unwind_mid
+unwind_resume:   add sp,sp,#16; .cfi_adjust_cfa_offset -16
+    ldp x28,x30,[sp],#16; .cfi_adjust_cfa_offset -16; .cfi_restore x28; .cfi_restore x30
+    ret; .cfi_endproc
+
+unwind_mid:      .cfi_startproc; nop
+    ldp x2,x3,[sp]; mov x4,sp
+    str x30,[sp,#-16]!; .cfi_adjust_cfa_offset 16; .cfi_offset x30,-16
+    bl inline_invoke
+mid_resume:      ldr x30,[sp],#16; .cfi_adjust_cfa_offset -16; .cfi_restore x30
+    ret; .cfi_endproc
 
 jump_test:       str x30,[sp,#-16]!; sub sp,sp,#512
     mov x0,sp; bl _setjmp
@@ -138,6 +175,11 @@ unsafe extern "C" {
     fn stack_recursive();
     fn stack_inner();
     fn stack_outer();
+    safe fn unwind_outer(cb: Walk, out: &mut Trace, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64);
+    fn unwind_resume();
+    fn unwind_mid();
+    fn mid_resume();
+    fn inner_resume();
     safe fn jump_test() -> i32;
     static mut inline_sites: [[u8; 8]; 128];
     fn __errno_location() -> *mut i32;
@@ -145,7 +187,16 @@ unsafe extern "C" {
     fn alarm(seconds: u32);
     fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
     fn _exit(rc: i32) -> !;
+    safe fn _Unwind_Backtrace(visit: Visit, trace: &mut Trace) -> i32;
+    safe fn _Unwind_GetIP(ctx: &unwind::Context) -> usize;
 }
+// Only the unwinder can supply a context, borrowed for one visit.
+mod unwind {
+    #[repr(C)]
+    pub(super) struct Context([u8; 0]);
+}
+type Walk = extern "C" fn(usize, &mut Trace, u64, u64, u64);
+type Visit = extern "C" fn(&unwind::Context, &mut Trace) -> i32;
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     safe fn inline_short();
@@ -431,6 +482,60 @@ fn live_short_prologue() {
         }
         probe.count() == 2
     }));
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Trace {
+    args: [u64; 2],
+    sp: u64,
+    pcs: [usize; 32],
+    len: usize,
+}
+
+// inline_invoke spills the carrier and calls its first argument.
+extern "C" fn unwind_capture(_: usize, trace: &mut Trace, a: u64, b: u64, sp: u64) {
+    extern "C" fn visit(ctx: &unwind::Context, trace: &mut Trace) -> i32 {
+        let Some(pc) = trace.pcs.get_mut(trace.len) else {
+            return 5;
+        };
+        *pc = _Unwind_GetIP(ctx);
+        trace.len += 1;
+        0
+    }
+    (trace.args, trace.sp) = ([a, b], sp);
+    _Unwind_Backtrace(visit, trace);
+}
+
+#[test]
+fn unwind_backtrace_walks_through_active_uretprobe_frame() {
+    let _guard = SERIAL.lock().unwrap();
+    let [entry, leave] = <[Probe; 2]>::default();
+    let pc = unwind_mid as Addr;
+    let (eid, id) = (entry.link(pc, ENTRY), leave.link(pc, LEAVE));
+    let mut trace = Trace::default();
+    let args = [0x123456789abcdef0, 0xfedcba9876543210];
+    unwind_outer(unwind_capture, &mut trace, 3, 4, 5, 6, args[0], args[1]);
+    entry.unlink(eid);
+    leave.unlink(id);
+    reclaim(0);
+
+    assert_eq!((entry.count(), leave.count()), (1, 1));
+    assert_eq!(trace.args, args);
+    #[cfg(target_arch = "x86_64")]
+    let (sp, carrier, expected) = (19, 0, 0x1122334455667788);
+    #[cfg(target_arch = "aarch64")]
+    let (sp, carrier, expected) = (31, 28, 0x1234);
+    let regs = entry.regs.lock().unwrap();
+    assert_eq!(regs[carrier], expected);
+    assert_eq!(regs[sp], trace.sp);
+    let frames = &trace.pcs[..trace.len];
+    assert!(frames.len() > 5, "frames: {frames:x?}");
+    // Signal-frame CFI recovers the call site (return PC minus one).
+    let nested = [inner_resume, mid_resume].map(|pc| pc as Addr as usize);
+    let caller = unwind_resume as Addr as usize;
+    let recovered = |w: &[usize]| w[..2] == nested && (caller - 1..=caller).contains(&w[3]);
+    assert!(frames.windows(4).any(recovered), "frames: {frames:x?}");
 }
 
 #[test]
