@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-//! Allocation-free x86-64 scan. Length and safety are independent: knowing
-//! where an instruction ends does not imply it preserves the syscall number.
+//! Allocation-free x86-64 scan and trampoline slot encoding. Length and safety are
+//! independent: knowing where an instruction ends does not imply it preserves the syscall number.
 
 use crate::trampoline::COUNT;
 
 pub(super) const SLOT: usize = 16;
+pub(super) const PAGE: usize = 4096;
+pub(super) const LOW_SIZE: usize = (COUNT * SLOT + 12).next_multiple_of(PAGE);
+
+pub(super) fn fill_slots(page: &mut [u8; LOW_SIZE], jump: &[u8; 13]) {
+    let (slots, common) = page.split_at_mut(COUNT * SLOT);
+    for (nr, slot) in slots.as_chunks_mut::<SLOT>().0.iter_mut().enumerate() {
+        // mov $nr, %eax; push %rax; jmp common
+        let [a, b, c, d] = (nr as u32).to_le_bytes();
+        let [e, f, g, h] = (((COUNT - nr) * SLOT - 11) as u32).to_le_bytes();
+        *slot = [
+            0xb8, a, b, c, d, 0x50, 0xe9, e, f, g, h, 0x90, 0x90, 0x90, 0x90, 0x90,
+        ];
+    }
+    common[..12].copy_from_slice(&jump[1..]);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
@@ -147,11 +162,8 @@ pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Pa
             }
             MovImm32 if base != 0 => {
                 let n = u32::from_le_bytes(*rest[..size].last_chunk()?) as usize;
-                let imm = offset + size - 4;
-                (n < COUNT)
-                    .then(|| base + n * SLOT)
-                    .and_then(|addr| u32::try_from(addr).ok())
-                    .map(|slot| (imm, slot))
+                let slot = u32::try_from(base + n * SLOT).ok().filter(|_| n < COUNT);
+                slot.map(|s| (offset + size - 4, s))
             }
             Preserve => candidate,
             _ => None,
@@ -168,6 +180,16 @@ mod tests {
     const STUB: [u8; 7] = [0xb8, 39, 0, 0, 0, 0x0f, 5];
     fn scan(bytes: &[u8]) -> Option<Patch> {
         next_patch(bytes, 0x10000, core::ptr::null())
+    }
+
+    #[test]
+    fn encodes_low_trampoline_slots() {
+        let jump = [0x50, 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xe0];
+        let mut page = [0u8; LOW_SIZE];
+        fill_slots(&mut page, &jump);
+        assert_eq!(page[0], 0xb8);
+        assert_eq!(&page[SLOT..SLOT + 5], &[0xb8, 1, 0, 0, 0]);
+        assert_eq!(&page[COUNT * SLOT..COUNT * SLOT + 12], &jump[1..]);
     }
 
     #[test]
