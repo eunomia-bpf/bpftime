@@ -49,6 +49,15 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
     Some(Symbol { start, end, name })
 }
 
+// Inspect only readable extents up to `size` bytes (fatbin wrappers and driver loads).
+#[allow(unsafe_code)]
+pub(crate) fn mapped(addr: usize, size: usize) -> Option<&'static [u8]> {
+    return_if!(addr == 0 || size == 0 || size > isize::MAX as usize, None);
+    let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
+    let len = size.min(available);
+    (len > 0).then(|| unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
+}
+
 pub(crate) const FATBIN_MAGIC: u32 = 0xba55ed50;
 pub(crate) const MAX_FATBIN: usize = 512 << 20;
 pub(crate) fn fatbin(bytes: &[u8]) -> &[u8] {
@@ -109,13 +118,6 @@ extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     let mut elf = some_or_return!(File::open(path).ok().and_then(open), 0);
     elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
     return_if!(m.count == 0, 0);
-    // Inspect only readable extents, including wrapper targets.
-    let mapped = |addr: usize, size: usize| {
-        return_if!(addr == 0 || size > isize::MAX as usize, None);
-        let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
-        let len = size.min(available);
-        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
-    };
     let mut send = |bytes: &[u8]| {
         let bin = fatbin(bytes);
         if !bin.is_empty() {
@@ -196,5 +198,12 @@ mod tests {
         data[24..].fill(255);
         assert_eq!(fatbin(&data).len(), 0);
         assert_eq!(fatbin(&data[..15]).len(), 0);
+    }
+    #[test]
+    fn readable_mapping_with_non_utf8_path() {
+        let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
+                          2000-3000 r--p 00000000 00:01 43 /next\n"[..];
+        let (_, len) = maps::readable(0x1800, 1, |b| input.read(b).unwrap()).unwrap();
+        assert_eq!(0x1800 + len, 0x2000);
     }
 }

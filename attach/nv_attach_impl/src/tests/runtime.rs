@@ -52,7 +52,7 @@ fn backend_can_register_again_after_teardown() {
             let raw = bpftime_attach_ctx_create();
             assert!(!raw.is_null());
             let ctx = OnDrop(move || bpftime_ctx_destroy(raw));
-            let obj = bpftime_cuda_factory(raw);
+            let obj = crate::bpftime_cuda_factory(raw);
             assert!(owns(obj));
             assert!((*obj.cast::<Backend>()).read().unwrap().is_some());
             drop(ctx);
