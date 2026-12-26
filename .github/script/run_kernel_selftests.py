@@ -209,15 +209,14 @@ def parse_bench_hits(out):
 def attach_agent(pid, agent_path, shm, deadline):
     agent_dir = os.path.dirname(os.path.abspath(agent_path))
     cli = os.path.join(agent_dir, "bpftime")
-    env = dict(os.environ, BPFTIME_GLOBAL_SHM_NAME=shm,
-               BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
+    env = dict(os.environ, BPFTIME_GLOBAL_SHM_NAME=shm, BPFTIME_LOG_OUTPUT="console")
     # Wait for syscall-server to publish the session SHM before injecting.
     while not os.path.exists("/dev/shm/" + shm) and time.monotonic() < deadline:
         time.sleep(0.05)
     time.sleep(0.6)
     rem = max(deadline - time.monotonic(), 2.0)
-    rc, _, _ = run_cmd([cli, "-i", agent_dir, "attach", str(pid)], env=env, timeout=rem)
-    return rc == 0
+    rc, out, err = run_cmd([cli, "-i", agent_dir, "attach", str(pid)], env=env, timeout=rem)
+    return rc == 0, (out + "\n" + err).strip()
 
 
 def run_bench_one(bench, name, mode, a, kernel=False):
@@ -229,14 +228,17 @@ def run_bench_one(bench, name, mode, a, kernel=False):
     env = dict(os.environ)
     if not kernel:
         env.update(btf_env())
+        log_path = os.path.join(tempfile.gettempdir(), f"{shm}.log") if mode == "uprobe" else os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null")
+        if mode == "uprobe":
+            rm_quiet(log_path)
         env.update(LD_PRELOAD=os.path.abspath(a.syscall_server), BPFTIME_GLOBAL_SHM_NAME=shm,
-                   BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
+                   BPFTIME_LOG_OUTPUT=log_path)
     rm_quiet("/dev/shm/" + shm)
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    refreshed = None
+    refreshed, attach_log = None, ""
     try:
         if not kernel and mode == "uprobe":
-            refreshed = attach_agent(proc.pid, a.agent, shm, time.monotonic() + max(a.warmup + a.duration, 5))
+            refreshed, attach_log = attach_agent(proc.pid, a.agent, shm, time.monotonic() + max(a.warmup + a.duration, 5))
         out, err = proc.communicate(timeout=a.warmup + a.duration + 30)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
@@ -249,7 +251,15 @@ def run_bench_one(bench, name, mode, a, kernel=False):
         result["refresh_ok"] = refreshed
         result["ok"] &= refreshed
     if not result["ok"]:
-        result["stderr_tail"] = "\n".join(err.splitlines()[-20:])
+        extra = []
+        if attach_log:
+            extra.append("[attach] " + attach_log[-1000:])
+        lp = os.path.join(tempfile.gettempdir(), f"{shm}.log")
+        if mode == "uprobe" and os.path.exists(lp):
+            extra.append("[bpftime.log] " + open(lp, errors="replace").read()[-1500:])
+        result["stderr_tail"] = "\n".join(err.splitlines()[-20:] + extra)
+    if mode == "uprobe":
+        rm_quiet(os.path.join(tempfile.gettempdir(), f"{shm}.log"))
     return result
 
 
