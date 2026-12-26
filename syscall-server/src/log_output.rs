@@ -151,14 +151,13 @@ impl<const N: usize> Output<N> {
                 ..0 => data,
                 level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
                     let label = LOG_LEVELS[level as usize].as_bytes();
-                    let parts = [b"[".as_slice(), label, b"] ", data, b"\n"];
                     // A bounded record plus the longest label fits in line.
-                    let len = join(&mut line, &parts).unwrap_or_default();
+                    let len =
+                        join(&mut line, &[b"[", label, b"] ", data, b"\n"]).unwrap_or_default();
                     &line[..len]
                 }
                 _ => continue,
             };
-            let n = bytes.len();
             if self.file.is_some() {
                 return_if!(self.write_file(bytes).is_none(), self.disable());
                 continue;
@@ -169,7 +168,7 @@ impl<const N: usize> Output<N> {
                 PIPE | TTY if !writable(fd) => return,
                 _ => io(Io::Write(fd, bytes)),
             };
-            if written != n as i64 {
+            if written != bytes.len() as i64 {
                 return_if!(written >= 0 || matches!(written, -11 | -4));
                 return self.disable();
             }
@@ -232,14 +231,10 @@ pub fn bpftime_setup_cli_logging() -> i32 {
 pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         out.disable();
-        (out.staged, out.kind) = (0, 0);
-        out.standalone = standalone;
-        out.minimum = minimum;
+        (out.staged, out.kind, out.standalone, out.minimum) = (0, 0, standalone, minimum);
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
-        if enabled && standalone {
-            atexit(finish);
-        }
+        (enabled && standalone).then(|| atexit(finish));
     });
 }
 #[cfg(all(test, native_tests))]

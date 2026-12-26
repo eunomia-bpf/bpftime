@@ -4,6 +4,9 @@
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
 // Preserve negative kernel error codes at the raw dispatch boundary.
+#[cfg(all(test, native_tests))]
+use bpftime_attach_common::linux::ENOMEM;
+use bpftime_attach_common::linux::{dlsym, getenv, MappedRegion, EEXIST, ENOENT};
 use bpftime_runtime::status as or_return;
 use bpftime_vm::Insn;
 use core::{
@@ -24,26 +27,24 @@ pub(super) mod fd;
 mod perf;
 
 unsafe extern "C" {
-    pub(super) fn dlsym(handle: Ptr, name: Name) -> Ptr;
     fn unsetenv(key: Name) -> i32;
     safe fn pthread_self() -> usize;
 }
-// A non-null argument must remain a valid C string for the borrow.
+/// # Safety
+/// A non-null argument must remain a valid C string for the borrow.
 pub(super) unsafe fn optional_cstr<'a>(p: Name) -> Option<&'a CStr> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
 }
 pub(super) const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;
-#[cfg(all(test, native_tests))]
-use bpftime_attach_common::linux::ENOMEM;
-use bpftime_attach_common::linux::{MappedRegion, EEXIST, ENOENT};
 const ENOSYS: i32 = 38;
 const MAP_FAILED: Ptr = (-1isize) as Ptr;
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
 static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
-// The caller supplies readable ABI bytes and a zeroed, plain-data destination.
-// Short inputs keep their zero tail. The source need not be aligned.
+/// # Safety
+/// The caller supplies readable ABI bytes and a zeroed, plain-data destination.
+/// Short inputs keep their zero tail. The source need not be aligned.
 unsafe fn copy_attr<T>(p: Ptr, n: usize, dst: &mut T) {
     let len = n.min(size_of::<T>());
     return_if!(len == 0);
@@ -59,8 +60,16 @@ fn edge(rc: i64) -> i64 {
     rc
 }
 
-#[cfg(any(feature = "llvm-aot", feature = "verifier"))]
-mod backend;
+fn resolve_next(slot: &AtomicPtr<c_void>, name: &CStr) -> Ptr {
+    let p = slot.load(Acquire);
+    return_if!(!p.is_null(), p);
+    let mut p = unsafe { dlsym(NEXT, name.as_ptr()) };
+    if p.is_null() && name == c"fopen" {
+        p = unsafe { dlsym(NEXT, c"fopen64".as_ptr()) };
+    }
+    slot.store(p, Release);
+    p
+}
 
 // Each libc symbol has one typed call path, whether pre-resolved or lazy.
 macro_rules! original {
@@ -69,17 +78,11 @@ macro_rules! original {
             use super::*;
             pub(in crate::context) fn address() -> Ptr {
                 static SLOT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-                let p = SLOT.load(Acquire);
-                return_if!(!p.is_null(), p);
-                // Each identifier expands to one NUL-terminated name for RTLD_NEXT.
-                let name = concat!(stringify!($name), "\0");
-                let mut p = unsafe { dlsym(NEXT, name.as_ptr().cast()) };
-                if p.is_null() && stringify!($name) == "fopen" {
-                    p = unsafe { dlsym(NEXT, c"fopen64".as_ptr()) };
-                }
-                SLOT.store(p, Release);
-                p
+                let raw = concat!(stringify!($name), "\0").as_bytes();
+                resolve_next(&SLOT, CStr::from_bytes_with_nul(raw).unwrap())
             }
+            /// # Safety
+            /// Arguments must satisfy the native libc ABI of the resolved symbol.
             pub(in crate::context) unsafe fn call($($arg: $ty),*) -> $ret {
                 match unsafe { symbol!(address(), ($($ty),*) -> $ret) } {
                     Some(call) => unsafe { call($($arg),*) },
@@ -91,22 +94,25 @@ macro_rules! original {
 }
 pub(super) mod hooks;
 use hooks::*;
+/// # Safety
+/// Arguments must satisfy the Linux syscall ABI for syscall number `n`.
 unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
     // Keep internal forwards inside the server once its own threads are filtered.
-    return_if!(LISTENER.load(Acquire).cast_signed() >= 0, unsafe {
+    return_if!(LISTENER.load(Acquire) >= 3, unsafe {
         raw(n, a, b, c, d, e, f)
     });
     native(unsafe { syscall::call(n, a, b, c, d, e, f) })
 }
 
-static OWNER: AtomicI32 = AtomicI32::new(-1);
+// Zero means unowned; Linux PIDs are strictly positive.
+static OWNER: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn disable() {
     STATE.store(1, Release);
     #[cfg(linux_sampler)]
-    perf::SAMPLER.finish();
+    perf::sampler(false).inspect(|s| s.finish());
     // Remove the PID even if exit interrupts a poll; SHM persists until next startup.
-    let pid = OWNER.swap(-1, AcqRel);
+    let pid = OWNER.swap(0, AcqRel);
     return_if!(pid != getpid());
     log_output::drain(true);
     leave_shm(pid, true);
@@ -149,9 +155,8 @@ pub(super) fn active() -> bool {
         false
     };
     return_if!(!init() || !start(&SHM, open), false);
-    if log_output::ENABLED.load(Acquire) && getpid() == OWNER.load(Acquire) {
-        log_output::drain(false)
-    }
+    let can_drain = log_output::ENABLED.load(Acquire) && getpid() == OWNER.load(Acquire);
+    can_drain.then(|| log_output::drain(false));
     true
 }
 

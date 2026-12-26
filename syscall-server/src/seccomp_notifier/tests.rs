@@ -160,7 +160,6 @@ fn installation() {
             fs::remove_file(path).unwrap();
             assert!(!log_output::ENABLED.load(Acquire));
         }
-        let fd = LISTENER.load(Acquire).cast_signed();
-        assert_eq!(fd, if case < 2 { -2 } else { 42 });
+        assert_eq!(LISTENER.load(Acquire), if case < 2 { 1 } else { 45 });
     })
 }

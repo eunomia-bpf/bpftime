@@ -9,18 +9,31 @@ pub(super) fn poll(_: bool) {}
 static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(linux_sampler)]
+pub(super) fn sampler(create: bool) -> Option<&'static bpftime_perf_event::Sampler> {
+    use bpftime_perf_event::Sampler;
+    static READY: AtomicU32 = AtomicU32::new(0);
+    static mut SLOT: core::mem::MaybeUninit<Sampler> = core::mem::MaybeUninit::zeroed();
+    #[inline(never)]
+    fn init() -> bool {
+        unsafe { (&raw mut SLOT).cast::<Sampler>().write(Sampler::empty()) };
+        true
+    }
+    let ok = READY.load(Acquire) == 2 || (create && init_once(&READY, || false, init));
+    let ptr = (&raw const SLOT).cast::<Sampler>();
+    ok.then(|| unsafe { &*ptr })
+}
+
+#[cfg(linux_sampler)]
 pub(super) fn poll(only_async: bool) {
     let running = || STATE.load(Acquire) == 2;
     return_if!(!running());
     let only_async = only_async || !CLOCK.load(Acquire);
     return_if!(only_async && bpftime_async_ring().is_null());
-    unsafe { SAMPLER.poll_if(only_async, running) };
+    let s = some_or_return!(sampler(true));
+    unsafe { s.poll_if(only_async, running) };
     // Exit never waits for a poller. A busy poller completes teardown.
-    return_if!(!running(), SAMPLER.finish());
+    return_if!(!running(), s.finish());
 }
-
-#[cfg(linux_sampler)]
-pub(super) static SAMPLER: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
 
 fn resolve(name: &CStr, out: &mut [Path; 2]) -> Name {
     let bytes = name.to_bytes();
@@ -112,6 +125,8 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
         _ => forward(p),
     }
 }
+/// # Safety
+/// `arg` must satisfy the Linux `ioctl` ABI for `request`.
 pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
     if active() {
         let perf = is_perf_event(fd);
