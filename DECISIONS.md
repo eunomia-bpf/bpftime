@@ -1444,3 +1444,17 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - `/tmp/bpftime-shm-*.lock`, `FileLock`, `lifecycle_lock`, `with_shm_lock`, and `rename()` are removed; `runtime/` creates no files other than `/dev/shm/<name>` (open/close SHM only).
   - SHM cleanup happens only at the next `syscall-server` startup (`open_server_shm` resets an idle managed segment via `O_CREAT | O_EXCL`) or via explicit `bpftime remove` (`bpftime_remove_global_shm`).
   - Supersedes the lifecycle file-lock and exit-time `TRY_EXCLUSIVE` unlink decisions in #597, #639, #935, #1950, and the 2026-11-26 L0–L3 lock inventory above (all preserved verbatim).
+
+- **2026-12-26: delete in-process agent IPC socket/thread, `dlopen` symbol interposition, and multithreaded runtime `setenv` (#1967)**.
+
+  > 合并一个个小 PR，每个小 PR 如果真减少了机制，那也不用在于说一定要达到 200 行的净减少，总之这个机制必须删掉。
+  >
+  > 但是如果不要再减少了，PR 必须一定是净减少，可以不是 200 行，但也必须减少。
+  >
+  > 禁止任何中转
+
+  - Supersedes the opt-in `BPFTIME_ENABLE_AGENT_IPC` socket/thread entries (`DECISIONS.md` macOS preload constructor / `refresh_attach_session` agent IPC `refresh`) and the `#970` `dlopen` symbol-interposition retry mechanism (all prior entries preserved verbatim above).
+  - `agent/src/ipc.rs` (`pthread_create` listener thread, abstract Unix socket `bpftime-agent-<pid>`, `pthread_atfork` teardown, and `BPFTIME_ENABLE_AGENT_IPC` / `enable_agent_ipc`) is deleted; external `bpftime detach` and `bpftime trace` refresh/detach invoke `bpftime_agent_control` through the external injector bootstrap (`tools/cli/bootstrap/lib.rs`) with zero background threads in target processes.
+  - `agent/src/dlopen.rs` and the exported `dlopen` symbol in `agent/agent.version` are deleted; deferred-library uprobe attachment hooks native `dlopen` return via the registered uprobe backend only when uninstantiated handlers remain (`failed > 0`), and disarms it on detach.
+  - Multithreaded runtime `setenv` / `env::set_var` mutations are removed: detected CUDA SM architecture caches in `OnceLock<String>`, late-PTX overrides pass directly in-process via `bpftime_nv_attach_impl::set_late_ptx()`, and `setenv("BPFTIME_USED", "1", 0)` runs only during single-threaded `LD_PRELOAD` startup.
+  - When the CLI launches a target via `bpftime start` on Linux (and only `bpftime start`, never bare `LD_PRELOAD` or `bpftime attach` targets), `tools/cli/src/ffi.rs::spawn_setup` calls `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` before `exec` so same-UID `bpftime detach` (including child helpers such as `trap-uprobe-bench`) works under Yama `ptrace_scope = 1` without a background IPC thread; `agent/src/loader.rs::update_session(None)` restores default Yama posture via `prctl(PR_SET_PTRACER, 0)` on explicit detach.

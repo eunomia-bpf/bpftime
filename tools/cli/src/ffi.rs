@@ -19,6 +19,8 @@ extern "C" {
     fn signal(sig: i32, h: usize) -> usize;
     #[cfg(target_os = "linux")]
     fn geteuid() -> u32;
+    #[cfg(target_os = "linux")]
+    fn prctl(opt: i32, ...) -> i32;
     #[cfg_attr(target_os = "macos", link_name = "__error")]
     #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
     fn errno() -> *mut i32;
@@ -79,11 +81,17 @@ pub fn set_signal(sig: i32, h: usize) -> io::Result<usize> {
     }
 }
 
-// Preserve SIGPIPE, swap raw envp, and optionally request PTRACE_TRACEME before exec.
-pub fn spawn_setup(cmd: &mut Command, keep_pipe: bool, env: Vec<CString>, trace: bool) {
+// Preserve SIGPIPE, swap raw envp, and optionally enable trace/detach before exec.
+pub fn spawn_setup(
+    cmd: &mut Command,
+    keep_pipe: bool,
+    env: Vec<CString>,
+    trace: bool,
+    detach: bool,
+) {
     let mut envp: Vec<usize> = env.iter().map(|e| e.as_ptr() as usize).chain([0]).collect();
     let hook = move || {
-        let (_keep, _) = (&env, trace);
+        let (_keep, _, _) = (&env, trace, detach);
         if keep_pipe {
             set_signal(13, 1)?;
         }
@@ -95,13 +103,18 @@ pub fn spawn_setup(cmd: &mut Command, keep_pipe: bool, env: Vec<CString>, trace:
         unsafe {
             *env_slot() = envp.as_mut_ptr().cast()
         };
+        // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
+        #[cfg(target_os = "linux")]
+        if detach {
+            unsafe { prctl(0x5961_6d61, usize::MAX, 0usize, 0usize, 0usize) };
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if trace {
             _ = pt(0, 0, 0, 0);
         }
         Ok(())
     };
-    // SAFETY: signal, environ swap, and ptrace(TRACEME) are async-signal-safe; env stays live.
+    // SAFETY: signal, environ swap, prctl, and ptrace(TRACEME) are async-signal-safe; env stays live.
     unsafe { cmd.pre_exec(hook) };
 }
 

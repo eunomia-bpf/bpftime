@@ -5,16 +5,12 @@ use bpftime_kernel_user_map as _;
 
 use bpftime_attach_common::{Addr as Ptr, Str as Args};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
+#[cfg(target_os = "linux")]
+use bpftime_syscall_trace::*;
 use core::ffi::{c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::{Ordering::*, *};
-#[cfg(target_os = "linux")]
-use {bpftime_attach_common::linux, bpftime_syscall_trace::*, dlopen::*, ipc::*};
 
-#[cfg(target_os = "linux")]
-mod dlopen;
-#[cfg(target_os = "linux")]
-mod ipc;
 mod loader;
 use loader::*;
 

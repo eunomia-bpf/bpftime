@@ -4,6 +4,7 @@
  * All rights reserved.
  */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <dlfcn.h>
 #include <dirent.h>
 #include <stddef.h>
@@ -180,30 +181,14 @@ __attribute__((constructor)) static void install_host_signal(void)
 		signal(SIGUSR1, host_signal);
 }
 
-// A NULL request only probes connectivity. Include the NUL for an exact reply.
-static int ipc(const char *req, const char *expected, size_t length)
+static int agent_control(const char *cmd)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	REQUIRE(fd >= 0, req ? 0 : -1);
-	struct timeval timeout = { 2, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	int len = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
-			   "bpftime-agent-%d", getpid());
-	int connected =
-		connect(fd, (struct sockaddr *)&addr,
-			offsetof(struct sockaddr_un, sun_path) + 1 + len) == 0;
-	char resp[32] = { 0 };
-	if (connected && req &&
-	    (send(fd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req) ||
-	     shutdown(fd, SHUT_WR) != 0 ||
-	     recv(fd, resp, sizeof(resp) - 1, MSG_WAITALL) <= 0))
-		resp[0] = '\0';
-	close(fd);
-	return connected && (!req || !strncmp(resp, expected, length));
+	void (*ctrl)(const char *) = dlsym(RTLD_DEFAULT, "bpftime_agent_control");
+	if (!ctrl)
+		return 0;
+	ctrl(cmd);
+	return 1;
 }
-
-#define ipc_ok(req) ipc(req, "ok\n", sizeof("ok\n"))
 
 static int check_agent_policy(void)
 {
@@ -222,8 +207,6 @@ static int check_agent_policy(void)
 		raise(SIGUSR1);
 		REQUIRE(host_signal_seen == SIGUSR1, 2);
 	}
-	const char *opt = getenv("BPFTIME_ENABLE_AGENT_IPC");
-	int enabled = frida || (opt && *opt && strcmp(opt, "0"));
 	DIR *tasks = opendir("/proc/self/task");
 	REQUIRE(tasks, 3);
 	int threads = 0;
@@ -231,27 +214,32 @@ static int check_agent_policy(void)
 	while ((entry = readdir(tasks)))
 		threads += entry->d_name[0] != '.';
 	closedir(tasks);
-	REQUIRE(threads == 1 + enabled, 4);
-	int connected = ipc(NULL, NULL, 0);
-	REQUIRE(connected >= 0, 5);
-	if (!enabled || !connected)
-		return connected != enabled;
-	int refreshed = ipc_ok("refresh ");
-	int detached = ipc_ok("detach");
-	REQUIRE_IO(refreshed, "open", 11);
-	return detached ? 0 : 7;
+	// Agent must never spawn background threads inside target processes.
+	REQUIRE(threads == 1, 4);
+	REQUIRE(agent_control("force_reinit=1"), 11);
+	return agent_control("detach") ? 0 : 7;
 }
 
 static int detach_wait(void)
 {
 	char byte;
-	REQUIRE(ipc_ok("detach") && write(1, "x", 1) == 1, 1);
+	REQUIRE(agent_control("detach") && write(1, "x", 1) == 1, 1);
 	ssize_t n = read(0, &byte, 1);
-	return n != 0 && (n != 1 || !ipc_ok("refresh "));
+	return n != 0 && (n != 1 || !agent_control("force_reinit=1"));
+}
+
+static void *idle_worker(void *arg)
+{
+	(void)arg;
+	pause();
+	return NULL;
 }
 
 static int fork_wait(void)
 {
+	// Spawn a background worker so fork_wait exercises a multi-threaded parent.
+	pthread_t worker;
+	REQUIRE(!pthread_create(&worker, NULL, idle_worker, NULL), 1);
 	// Only the parent reads stdin until it exits and closes the pipe.
 	int gate[2];
 	char byte;
