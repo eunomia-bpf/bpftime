@@ -103,25 +103,25 @@ const PAYLOAD: i32 = 448;
 pub(super) unsafe fn output(p: Ptr, buf: *const u8, size: usize) -> Result<(), i32> {
     return_if!(size > PAYLOAD as usize, Err(-7));
     return_if!(size != 0 && buf.is_null(), Err(-EINVAL));
+    let &Perf { id, ring_id, .. } = unsafe { &*p.cast::<Perf>() };
+    return_if!(ring_id <= 0, Err(-EPERM));
+    let make = || {
+        let fd = open(ring_id)?;
+        let rb = unsafe { user_ring_buffer__new(fd.as_raw(), null_mut()) };
+        return_if!(!rb.is_null(), Ok(rb));
+        Err(-Some(errno()).filter(|&e| e != 0).unwrap_or(ENOMEM))
+    };
+    let rb = ring(&RINGS, id, make, |p| unsafe { user_ring_buffer__free(p) })?;
+    let dst = unsafe { user_ring_buffer__reserve(rb, (size + 8) as u32) };
+    return_if!(dst.is_null(), Err(-errno()));
     unsafe {
-        let Perf { id, ring_id, .. } = *p.cast::<Perf>();
-        return_if!(ring_id <= 0, Err(-EPERM));
-        let make = || {
-            let fd = open(ring_id)?;
-            let rb = user_ring_buffer__new(fd.as_raw(), null_mut());
-            return_if!(!rb.is_null(), Ok(rb));
-            Err(-Some(errno()).filter(|&e| e != 0).unwrap_or(ENOMEM))
-        };
-        let rb = ring(&RINGS, id, make, |p| user_ring_buffer__free(p))?;
-        let dst = user_ring_buffer__reserve(rb, (size + 8) as u32);
-        return_if!(dst.is_null(), Err(-errno()));
         dst.cast::<u64>().write_unaligned(size as u64);
         if size != 0 {
             dst.add(8).copy_from_nonoverlapping(buf, size);
         }
         user_ring_buffer__submit(rb, dst);
-        Ok(())
     }
+    Ok(())
 }
 // PERF_EVENT_IOC_SET_BPF holds its own program reference until the event closes.
 static DAEMONS: [[AtomicI32; 2]; SLOTS] = [const { [const { AtomicI32::new(0) }; 2] }; SLOTS];
@@ -129,25 +129,15 @@ pub(super) fn destroy(m: &Perf) {
     let [event, owner] = some_or_return!(DAEMONS.get(m.slot as usize));
     let pid = owner.swap(0, AcqRel);
     return_if!(pid == 0);
-    let (fd, same) = (event.load(Relaxed), pid == getpid());
-    unsafe {
-        if same {
-            ioctl_arg(fd, 0x2401, 0);
-        }
-        drop(OwnedFd::from_raw(fd));
+    let fd = event.load(Relaxed);
+    if pid == getpid() {
+        unsafe { ioctl_arg(fd, 0x2401, 0) };
     }
+    drop(unsafe { OwnedFd::from_raw(fd) });
 }
 // bpf_prog_load_opts through func_info_rec_size.
 #[repr(C)]
-#[derive(Default)]
-struct LoadOpts {
-    sz: usize,
-    _meta: [u32; 10],
-    _fd_array: usize,
-    func_info: *const core::ffi::c_void,
-    func_info_cnt: u32,
-    func_info_rec_size: u32,
-}
+struct LoadOpts(usize, [u32; 10], usize, *const core::ffi::c_void, u32, u32);
 const _: () = assert!(size_of::<LoadOpts>() == 72);
 fn setup(slot: u32, id: i32) -> Option<i32> {
     let [event, owner] = DAEMONS.get(slot as usize)?;
@@ -159,28 +149,28 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
     // PERF_COUNT_SW_CPU_CLOCK, period 10,000, raw samples, CLOEXEC.
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
     let info = [[0, 9], [CALLBACK as u32, 7]];
-    let (prog_name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
-    let mut opts = LoadOpts {
-        sz: size_of::<LoadOpts>(),
-        func_info: info.as_ptr().cast(),
-        func_info_cnt: info.len() as u32,
-        func_info_rec_size: size_of::<[u32; 2]>() as u32,
-        ..Default::default()
-    };
-    let (ev, ring_id) = unsafe {
-        let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
-        let rb = OwnedFd::from_raw(fd)?;
-        let ring_id = query(rb.as_raw())?[1] as i32;
-        let ev = OwnedFd::from_raw(perf_event_open(&attr, 0, -1, -1, 8) as i32)?;
-        let btf = OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>(), null_mut()))?;
-        let code = program(rb.as_raw(), perf.as_raw());
-        opts._meta[2] = btf.as_raw() as u32;
-        let fd = bpf_prog_load(7, prog_name, license, code.as_ptr(), code.len(), &mut opts);
-        let prog = OwnedFd::from_raw(fd)?;
-        let e = ev.as_raw();
-        (ioctl_arg(e, 0x40042408, prog.as_raw() as usize) >= 0 && ioctl_arg(e, 0x2400, 0) >= 0)
-            .then_some((ev, ring_id))?
-    };
+    let fd = unsafe { bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut()) };
+    let rb = unsafe { OwnedFd::from_raw(fd) }?;
+    let ring_id = query(rb.as_raw())?[1] as i32;
+    let ev = unsafe { OwnedFd::from_raw(perf_event_open(&attr, 0, -1, -1, 8) as i32) }?;
+    let btf = unsafe { OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>(), null_mut())) }?;
+    let code = program(rb.as_raw(), perf.as_raw());
+    let mut meta = [0u32; 10];
+    meta[2] = btf.as_raw() as u32;
+    let (sz, p, l) = (
+        size_of::<LoadOpts>(),
+        c"transporter".as_ptr(),
+        c"GPL".as_ptr(),
+    );
+    let mut opts = LoadOpts(sz, meta, 0, info.as_ptr().cast(), 2, 8);
+    let fd = unsafe { bpf_prog_load(7, p, l, code.as_ptr(), code.len(), &mut opts) };
+    let prog = unsafe { OwnedFd::from_raw(fd) }?;
+    let e = ev.as_raw();
+    return_if!(
+        unsafe { ioctl_arg(e, 0x40042408, prog.as_raw() as usize) } < 0,
+        None
+    );
+    return_if!(unsafe { ioctl_arg(e, 0x2400, 0) } < 0, None);
     event.store(ev.into_raw(), Relaxed);
     owner.store(getpid(), Release);
     Some(ring_id)
