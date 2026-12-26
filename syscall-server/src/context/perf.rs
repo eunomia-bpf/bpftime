@@ -114,7 +114,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
             let sample = a.sample as i32 as usize;
             let fd = fd::create(fd, |fd| make(fd, cpu, null(), a.config, sample));
             return_if!(fd < 0, fd);
-            unsafe { configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, pid, enabled) };
+            configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, pid, enabled);
             #[cfg(linux_sampler)]
             if a.config <= 1 {
                 CLOCK.store(true, Release)

@@ -47,6 +47,33 @@ pub fn level<const CLI: bool>(spec: &[u8], console: bool) -> i32 {
     global.unwrap_or(2)
 }
 
+pub fn log_level(console: bool) -> i32 {
+    let parse = |s: &[u8]| level::<false>(s, console);
+    [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"]
+        .into_iter()
+        .find_map(|key| crate::env(key, |v| v.filter(|s| !s.is_empty()).map(parse)))
+        .unwrap_or_else(|| parse(b""))
+}
+
+pub(crate) fn log_named(ring: &LogRing, lvl: i32, fmt: &core::ffi::CStr, name: &[u8], val: u64) {
+    let mut buf = [0; MAX];
+    let mut out = buf.iter_mut();
+    let result = crate::helper::render(
+        fmt.to_bytes_with_nul().iter().copied(),
+        [0, val].into_iter(),
+        false,
+        |_, scratch| {
+            scratch.iter_mut().zip(name).for_each(|(d, s)| *d = *s);
+            name.len().min(scratch.len())
+        },
+        |byte, count| out.by_ref().take(count).for_each(|dst| *dst = byte),
+    );
+    let n = MAX - out.len();
+    if let (Ok(()), Some(msg)) = (result, buf.get(..n)) {
+        ring.push(lvl, msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
