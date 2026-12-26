@@ -254,7 +254,14 @@ fn pending_main_program_probe() {
     A.create(2);
     let ctx = bpftime_attach_ctx_create();
     assert!(!ctx.is_null());
-    assert!(unsafe { bpftime_frida::register(ctx) } >= 0);
+    #[cfg(uprobe = "frida")]
+    use bpftime_frida::register as register_uprobe;
+    #[cfg(uprobe = "inline")]
+    use bpftime_inline_hook::register as register_uprobe;
+    #[cfg(uprobe = "trap")]
+    use bpftime_trap::register as register_uprobe;
+    #[cfg(not(uprobe = "none"))]
+    assert!(unsafe { register_uprobe(ctx) } >= 0);
     assert_eq!(ctx_run(ctx, 0, -1), 0);
     A.probe(c"", module(target as Ptr).1);
     assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);

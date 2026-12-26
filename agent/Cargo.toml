@@ -11,19 +11,17 @@ crate-type = ["cdylib"]
 bpftime_attach_common = { path = "../attach/common" }
 bpftime-nv-attach-impl = { path = "../attach/nv_attach_impl", optional = true }
 bpftime_kernel_user_map = { path = "../attach/kernel_user_map_impl", optional = true }
-bpftime_trap = { path = "../attach/trap_uprobe_attach_impl", optional = true }
-bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
 bpftime_runtime = { path = "../runtime", features = ["std"] }
 
 [lints]
 workspace = true
 
 [features]
-default = ["bpftime_frida"]
+default = ["bpftime_inline_hook"]
 cuda = ["bpftime_kernel_user_map", "dep:bpftime-nv-attach-impl"]
 rocm = []
 preload = []
-uprobes = ["preload", "bpftime_frida"]
+uprobes = ["preload"]
 
 [[test]]
 name = "preload"
@@ -32,6 +30,17 @@ required-features = ["preload"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+bpftime_inline_hook = { path = "../attach/inline_hook_attach_impl", optional = true }
+bpftime_trap = { path = "../attach/trap_uprobe_attach_impl", optional = true }
+bpftime_frida = { path = "../attach/frida_uprobe_attach_impl", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bpftime_frida = { path = "../attach/frida_uprobe_attach_impl" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "riscv64"))'.dependencies]
+bpftime_trap = { path = "../attach/trap_uprobe_attach_impl" }
 
 [build-dependencies]
 bpftime_build = { path = "../tools/build" }

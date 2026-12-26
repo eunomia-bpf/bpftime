@@ -109,6 +109,8 @@ jobs:
           cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_common
           cargo test --locked --offline -p bpftime_attach_common --features native-tests --test tailcall -- --test-threads=1
           cargo test --locked --offline -p bpftime_agent --features uprobes --test preload -- --test-threads=1
+          cargo build --locked --offline -p bpftime_agent --no-default-features --features bpftime_frida
+          cargo test --locked --offline -p bpftime_agent --no-default-features --features bpftime_frida,uprobes --test preload -- --test-threads=1
       - name: Generate coverage
         run: bash .github/script/coverage.sh build target/debug
       - uses: actions/upload-artifact@v4

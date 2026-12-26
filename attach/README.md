@@ -38,30 +38,26 @@ CPU-only server requires Frida or Capstone.
 
 Do not add a new shared object under `attach/` without explicit user approval.
 
-## Optional Linux inline probes
+## Linux inline probes
 
-The default build needs neither the inline hook submodule nor the LLVM
-compiler. To build inline probes without Frida on Linux x86-64 or AArch64,
-run these commands from the repository root.
+Linux x86-64 and AArch64 default to verihook, Linux RISC-V to traps and
+macOS to Frida Gum. Initialize `third_party/bpftime-inline-hook` for default
+Linux builds.
 
 ```sh
 git submodule update --init third_party/bpftime-inline-hook
 make inline-hook PROFILE=release
 ```
 
-The preload library is written to `target/inline-hook/release/libbpftime-agent.so`.
-Omit `PROFILE=release` for the debug build in `target/inline-hook/debug`.
-The inline backend links the pinned `no_std` crate directly.
-Inline probes use the same uBPF host VM as the default build.
-For optional server-side compilation, see the [AOT build](../vm/README.md#build).
+`target/inline-hook/release` links to the regular `target/release` libraries.
+Omit `PROFILE=release` for debug. The CLI still uses Frida Core for injection.
+For Frida Gum probes on Linux, run `make deps` followed by
+`cargo build --release --locked --offline -p bpftime_agent --no-default-features --features bpftime_frida`.
 
-Use preload at process startup. This build supports `load`, `start` and
-resident refresh. Remote injection, the static executable loader and the
-syscall transformer require the default build. The inline library can also load
-after startup with the default static TLS reservation. Each thread can track up
-to 22 pending returns. Deeper calls run without a new return callback.
-Each pending return pins its site until the callback finishes. On x86-64
-the extended register save area uses 2688 bytes of aligned call stack.
+Preload and late loading require sufficient static TLS. Each thread tracks
+up to 22 pending returns, pinning each site through its callback. Deeper
+calls skip return callbacks. On x86-64, saving extended registers takes
+2688 bytes of aligned stack.
 
 The `no_std` backend registers all four probe types through
 `bpftime_inline_hook::register`. Targets accept a decimal address,
@@ -74,19 +70,13 @@ A successful replacement supplies its program result. Each callback sees
 a fresh register snapshot. The backend does not save or restore `errno`, so
 changes made by a callback are visible to the caller.
 
-Attachments keep the full register frame because an offset can point inside
-a function. First attachment tries `IH_LIVE`. After landing pads, x86-64 can
-atomically patch a 5- to 8-byte instruction within one aligned eight-byte word.
-On single-threaded Linux x86-64, verihook can also mask signals while patching
-relocatable short instructions. This requires that no other task sharing the
-address space executes there and no suspended signal or fiber context resumes
-inside the patch window. AArch64 needs a NOP or direct branch. Only set
-`BPFTIME_INLINE_HOOK_QUIESCENT=1` when **all** executions of each affected
-page are excluded during patching, including later attachments. This permits
-retrying an unsupported live window with `IH_QUIESCENT`. For example, run
-the existing malloc loader, then start its single-threaded client with
-`BPFTIME_INLINE_HOOK_QUIESCENT=1 LD_PRELOAD=$PWD/target/inline-hook/release/libbpftime-agent.so example/malloc/victim`.
-Never infer quiescence from a failed live patch.
+Offset probes need the full register frame. `IH_LIVE` patches atomically
+when possible and uses verihook's live publication for relocatable x86-64
+and AArch64 prologues. Unsupported sites fail without installing a trap.
+
+`BPFTIME_INLINE_HOOK_QUIESCENT=1` selects `IH_QUIESCENT`, which removes
+execute permission temporarily. Exclude all execution on affected pages
+during every patch, including late attachments.
 
 A child retains only the caller’s leases. Fork preparation timeout disables dispatch until exec.
 Retry `-EBUSY` after active callbacks exit. The last detach disables the
