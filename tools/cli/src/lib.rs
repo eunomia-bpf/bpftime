@@ -13,9 +13,10 @@ use bpftime_kernel_user_map as _;
 use bpftime_trap as _;
 
 pub mod ffi;
+mod json;
 mod shm_json;
 
-use bpftime_host::Result;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub use bpftime_runtime::bpftime_unpublish;
 use bpftime_runtime::{
     attach_link, bpftime_capacity, bpftime_close, bpftime_global_shm_is_initialized, is_program,

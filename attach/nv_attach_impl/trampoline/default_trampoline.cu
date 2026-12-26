@@ -39,7 +39,6 @@ struct CommSharedMem {
 	HelperCallRequest req;
 	// Lookup addresses and PID/TGID both occupy the entire response word.
 	uint64_t resp;
-	uint64_t time_sum[8];
 };
 
 // Every module receives the same constData. Only threads on the same

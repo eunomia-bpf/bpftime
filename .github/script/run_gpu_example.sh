@@ -35,9 +35,6 @@ case "$EXAMPLE_NAME" in
 esac
 export BPFTIME_MAP_GPU_THREAD_COUNT="$GPU_THREAD_COUNT"
 export LD_LIBRARY_PATH="$BUILD_DIR:${LD_LIBRARY_PATH:-}"
-# Resolve the bundled passes relative to this checkout.
-export BPFTIME_PTXPASS_LIBRARIES="$BUILD_DIR/libptxpass_kprobe_entry.so:$BUILD_DIR/libptxpass_kretprobe.so:$BUILD_DIR/libptxpass_kprobe_memcapture.so"
-export BPFTIME_PTX_COMPILER_LIB="$BUILD_DIR/libnv_attach_impl_ptx_compiler.so"
 
 dump_logs() {
   for f in "$@"; do

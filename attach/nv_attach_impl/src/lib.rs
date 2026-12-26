@@ -1,8 +1,8 @@
 //! NVIDIA host runtime. The loader, mailbox and maps share native Rust types.
 // Each handle is constructed only after a successful acquisition.
 macro_rules! release_handle {
-    ($(#[$attr:meta])* $name:ident: $ty:ty, $release:ident) => {
-        struct $name { raw: $ty }
+    ($(#[$attr:meta])* $vis:vis $name:ident: $ty:ty, $release:ident) => {
+        $vis struct $name { $vis raw: $ty }
         $(#[$attr])*
         impl Drop for $name {
             fn drop(&mut self) {
@@ -24,13 +24,13 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 
 mod device;
 mod elf;
+mod ffi;
 mod gdr;
 mod hooks;
-mod kernel;
 mod mailbox;
 mod maps;
+mod module;
 mod passes;
-use bpftime_host::protocol;
 mod ptx;
 mod runtime;
 

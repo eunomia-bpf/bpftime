@@ -1,6 +1,6 @@
 ## NV PTX Passes - How to Run End-to-End
 
-This guide demonstrates how to trigger the `nv_attach_impl` fatbin processing workflow on an existing CUDA example. The process involves extracting PTX, serially executing external passes, adding a trampoline, and repackaging the fatbin with `nvcc`.
+This guide demonstrates how to trigger the `nv_attach_impl` fatbin processing workflow on an existing CUDA example. The process extracts PTX, applies the built-in passes, adds a trampoline, and compiles the patched source in process.
 
 ### Prerequisites
 - CUDA is installed (e.g., in `/usr/local/cuda-12.6`).
@@ -21,7 +21,7 @@ bash example/gpu/cuda-counter/run_nv_ptx_passes.sh
 - Builds the `cuda_probe` and `vec_add` examples located in `example/gpu/cuda-counter`.
 - Starts the server (with syscall-server preloaded).
 - Runs `vec_add` with the agent preloaded, which triggers the CUDA fatbin registration.
-- Inspects the output files `main.ptx` (after serial execution of external passes) and `out.fatbin` (the repackaged result) in the `/tmp/bpftime-recompile-nvcc` directory.
+- Inspects the output files `main.ptx` (after the built-in passes) and `out.fatbin` (when fatbin repackaging is enabled) in the `/tmp/bpftime-recompile-nvcc` directory.
 
 ### Expected Results
 - The `vec_add` program should run and produce its normal output; CUDA events should be observable in the server-side logs.
@@ -34,13 +34,10 @@ bash example/gpu/cuda-counter/run_nv_ptx_passes.sh
 
 ### Troubleshooting
 - If `/tmp/bpftime-recompile-nvcc/main.ptx` is not generated:
-  - Check the shared libraries under `target/release/` for `lib<target>.so`.
-  - The targets are `ptxpass_kprobe_entry`, `ptxpass_kretprobe` and `ptxpass_kprobe_memcapture`. Set `BPFTIME_PTXPASS_LIBRARIES` to a colon-separated list of library paths to override them.
+  - Check the selected pass and its diagnostics in the host log. Pass selection uses the attach type and kernel name, and the bundled implementations live in `pass/src/lib.rs`.
 
 ### Pass interface
 
-The host loads each library and calls `print_config(int length, char *out)` to discover its attach type and inclusion and exclusion patterns. The bundled defaults live in `pass/src/lib.rs`.
+The host selects a built-in pass from the attach type and kernel name. The default pass implementations live in `pass/src/lib.rs`.
 
-`process_input(const char *input, int length, char *out)` accepts a NUL-terminated JSON request. The `input` object carries `full_ptx`, `to_patch_kernel`, `global_ebpf_map_info_symbol` and `ebpf_communication_data_symbol`. The top-level `ebpf_instructions` array stores each instruction as unsigned `upper_32bit` and `lower_32bit` fields.
-
-On success the pass returns zero and writes a JSON object with `output_ptx` and `modified`. The buffer length includes the terminating NUL. The host retries truncated output with a larger buffer.
+`ptx_pass` receives PTX bytes, the target kernel name, and the eBPF instruction words as typed arguments. It writes modified PTX through the supplied output callback and returns `0` for no modification, `1` for a successful modification, or `-1` on failure. No serialized request or response crosses the attach boundary.

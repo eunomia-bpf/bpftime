@@ -8,7 +8,6 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-bpftime_host = { path = "../../common/host" }
 llvmbpf-compiler = { path = "../../../vm/llvm-jit/compiler" }
 
 [workspace]
