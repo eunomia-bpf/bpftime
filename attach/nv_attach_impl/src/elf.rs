@@ -50,16 +50,18 @@ fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
 }
 
 /// # Safety
-/// The readable extent at `addr` (up to `size` bytes) must stay live and immutable during `f`.
+/// The readable extent at `addr` (up to `max` bytes, stopping once `need` bytes are covered)
+/// must stay live and immutable during `f`.
 #[allow(unsafe_code)]
 pub(crate) unsafe fn with_mapped<R>(
     addr: usize,
-    size: usize,
+    need: usize,
+    max: usize,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
-    return_if!(addr == 0 || size == 0 || size > isize::MAX as usize, None);
-    let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
-    let len = size.min(available);
+    return_if!(addr == 0 || max == 0 || max > isize::MAX as usize, None);
+    let (_, available) = maps::readable(addr, need as u64, maps::reader())?;
+    let len = max.min(available);
     (len > 0).then(|| f(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }))
 }
 
@@ -141,12 +143,12 @@ extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
                 if word(w, 0, 4) == 0x466243b1 {
                     let target = word(w, 8, 8);
                     // SAFETY: loader lock keeps the wrapper target mapped and immutable.
-                    unsafe { with_mapped(target, MAX_FATBIN, &mut send) };
+                    unsafe { with_mapped(target, MAX_FATBIN, MAX_FATBIN, &mut send) };
                 }
             }
         };
         // SAFETY: loader lock keeps the module section mapped and immutable during `inspect`.
-        unsafe { with_mapped(addr, len, inspect) };
+        unsafe { with_mapped(addr, len, len, inspect) };
     });
     0
 }
