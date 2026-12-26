@@ -159,9 +159,22 @@ fn attach(cli: &Path, server: &Path, library: &Path) {
         output.contains("bpftime-syscall-server started") && output.contains("Attach successfully"),
         "{output}"
     );
-    assert!(fs::read_to_string(log)
+    assert!(fs::read_to_string(&log)
         .unwrap()
         .contains("Successfully injected"));
+    // Verify injected bootstrap writes zero bytes to target stdout/stderr.
+    let target_out = run.root.join("target_stdio");
+    let mut silent = command("/bin/bash");
+    silent
+        .env("LD_PRELOAD", server)
+        .env("BPFTIME_LOG_OUTPUT", "/dev/null")
+        .arg("-c")
+        .arg(r#"sleep 3 > "$2" 2>&1 & pid=$!; unset LD_PRELOAD; "$0" -i "$1" attach "$pid" >/dev/null 2>&1; rc=$?; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit "$rc""#)
+        .arg(cli)
+        .arg(library.parent().unwrap())
+        .arg(&target_out);
+    run.check(&mut silent, None, Some(0));
+    assert_eq!(fs::read(&target_out).unwrap(), b"");
 
     // #860: keep the main thread allocating while a worker sleeps.
     let launcher = run.root.join("bpftime");

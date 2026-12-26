@@ -34,6 +34,10 @@ fn main() {
     }
     rustc.args(["--edition=2021", "--crate-type=cdylib", "--target", &tgt]);
     run(rustc.args(["-Cpanic=abort", "-O", "bootstrap/lib.rs", "-o", &path]));
+    let raw = std::fs::read(&path).unwrap();
+    for s in [b"\0dprintf\0".as_slice(), b"\0printf\0", b"\0fprintf\0", b"\0puts\0", b"\0fputs\0", b"\0fwrite\0", b"\0putchar\0", b"\0write\0", b"\0writev\0", b"\0dlerror\0"] {
+        assert!(!raw.windows(s.len()).any(|w| w == s), "bootstrap.so must not import {s:?}");
+    }
     println!("cargo:rustc-env=BPFTIME_FRIDA_BOOTSTRAP={path}");
     if arch == "x86_64" {
         // Preserve the injected libc TCB while Frida restores exec-stop registers.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![deny(unsafe_code)]
 // Short-circuit validation without evaluating the error path on success.
 #[doc(hidden)]

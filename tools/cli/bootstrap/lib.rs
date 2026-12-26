@@ -13,9 +13,7 @@ type Entry = unsafe extern "C" fn(Text, *mut i32);
 extern "C" {
     fn dlopen(p: Text, f: i32) -> Handle;
     fn dlclose(h: Handle) -> i32;
-    fn dlerror() -> Text;
     fn dlsym(h: Handle, n: Text) -> Handle;
-    fn dprintf(fd: i32, fmt: Text, ...) -> i32;
     #[cfg(target_arch = "x86_64")]
     static mut __environ: usize;
 }
@@ -39,7 +37,8 @@ fn dec(bs: &[u8]) -> Option<usize> {
 
 // Dispatch dynamic agent injection (`<len>:<path><arg>`) and static ELF server
 // bootstrap (`@<envp>:<slot>:<server_path>`) through one TLS-free entrypoint.
-unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<&'static CStr> {
+// Never write to target stdout/stderr from injected bootstrap code.
+unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<()> {
     *stay = 0;
     let sep = bs.iter().position(|&b| b == b':')?;
     let (head, body) = (&bs[..sep], &bs[sep + 1..]);
@@ -54,10 +53,8 @@ unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<&'static CStr> {
         let (envp, slot) = (dec(ep)?, dec(&body[..i])?);
         __environ = envp;
         let (_, p) = sym(&body[i + 1..], 2, c"bpftime_syscall_server_main");
-        if !p.is_null() && slot != 0 {
-            *(slot as *mut usize) = p as usize;
-        }
-        return p.is_null().then_some(c"bpftime: static loader: %s\n");
+        if !p.is_null() && slot != 0 { *(slot as *mut usize) = p as usize; }
+        return Some(());
     }
     // Leave the terminating NUL in the argument, even when it is empty.
     let len = dec(head).filter(|&n| n > 0 && n < 4096 && n < body.len())?;
@@ -68,28 +65,20 @@ unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<&'static CStr> {
     let existing = dlsym(core::ptr::null_mut(), c"bpftime_agent_control".as_ptr());
     if !existing.is_null() {
         core::mem::transmute::<Handle, Control>(existing)(arg.as_ptr().cast());
-        return None;
+        return Some(());
     }
     if arg.starts_with(b"detach\0") {
         let (h, p) = sym(&path, 1 | 4, c"bpftime_agent_control");
-        if !p.is_null() {
-            core::mem::transmute::<Handle, Control>(p)(arg.as_ptr().cast());
-        }
-        if !h.is_null() {
-            dlclose(h);
-        }
-        return None;
+        if !p.is_null() { core::mem::transmute::<Handle, Control>(p)(arg.as_ptr().cast()); }
+        if !h.is_null() { dlclose(h); }
+        return Some(());
     }
     let (h, p) = sym(&path, 1, c"bpftime_agent_main");
     let mut res = 0;
-    if !p.is_null() {
-        core::mem::transmute::<Handle, Entry>(p)(arg.as_ptr().cast(), &mut res);
-    }
+    if !p.is_null() { core::mem::transmute::<Handle, Entry>(p)(arg.as_ptr().cast(), &mut res); }
     // Release the handle on lookup failure or when the entry declines residency.
-    if !h.is_null() && res == 0 {
-        dlclose(h);
-    }
-    p.is_null().then_some(c"bpftime: %s\n")
+    if !h.is_null() && res == 0 { dlclose(h); }
+    Some(())
 }
 
 /// # Safety
@@ -98,9 +87,5 @@ unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<&'static CStr> {
 unsafe extern "C" fn bpftime_frida_bootstrap(data: Text, stay_resident: *mut i32) {
     let Some(stay) = stay_resident.as_mut() else { return };
     let bs = if data.is_null() { &[] } else { CStr::from_ptr(data).to_bytes_with_nul() };
-    match dispatch(bs, stay) {
-        Some(fmt) => _ = dprintf(2, fmt.as_ptr(), dlerror()),
-        None if *stay == 0 => _ = dprintf(2, c"bpftime: invalid injection request\n".as_ptr()),
-        None => {}
-    }
+    let _ = dispatch(bs, stay);
 }

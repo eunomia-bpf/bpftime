@@ -699,3 +699,57 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         bpftime_close(pa);
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn runtime_has_no_stdio_imports() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = std::vec![root];
+    let banned = [
+        "dprintf(",
+        "printf(",
+        "fprintf(",
+        "vprintf(",
+        "vfprintf(",
+        "vdprintf(",
+        "puts(",
+        "fputs(",
+        "fwrite(",
+        "putchar(",
+        "writev(",
+    ];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            panic!("read_dir failed")
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                panic!("dir entry failed")
+            };
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("tests") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                panic!("read_to_string failed")
+            };
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for sym in banned {
+                assert!(
+                    !prod.contains(&std::format!("fn {sym}")),
+                    "runtime must not import `{sym}`"
+                );
+            }
+            assert!(
+                !prod.contains("fn write(") || prod.contains("pub unsafe fn write(&self"),
+                "runtime must not import libc `write(`"
+            );
+        }
+    }
+}
