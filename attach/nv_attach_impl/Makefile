@@ -5,17 +5,12 @@ BPFTIME_CUDA_ROOT ?= /usr/local/cuda
 LLVM_CONFIG ?= llvm-config
 llvm := $(shell $(LLVM_CONFIG) --ldflags --libs --system-libs)
 cuda := $(addprefix -L$(BPFTIME_CUDA_ROOT)/,lib64 lib lib64/stubs lib/stubs)
-passes := kprobe_entry kretprobe kprobe_memcapture
-plugins := $(passes:%=$(out)/libptxpass_%.so)
-compiler := $(out)/libnv_attach_impl_ptx_compiler.so
 core := $(obj)/ptxpass.o $(obj)/compiler.o
-defaults := NV_PASSES=$(word 1,$(plugins)):$(word 2,$(plugins)):$(word 3,$(plugins)) NV_COMPILER=$(compiler) NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY)
 cargo := cargo build --locked --offline --release
 CXXFLAGS += -O2 -std=c++20 -fPIC
 
-.PHONY: all plugins test
-all: plugins $(compiler) $(obj)/libfrida-gum.a
-plugins: $(plugins)
+.PHONY: all test
+all: $(core) $(obj)/libfrida-gum.a
 $(obj):
 	mkdir -p $@
 $(obj)/libfrida-gum.a: $(wildcard $(root)/third_party/frida/frida-gum-devkit-*-linux-$(shell uname -m | sed s/aarch64/arm64/).tar.xz) | $(obj)
@@ -23,26 +18,20 @@ $(obj)/libfrida-gum.a: $(wildcard $(root)/third_party/frida/frida-gum-devkit-*-l
 
 $(obj)/compiler.o: pass/compiler.cpp | $(obj)
 	$(CXX) $(CXXFLAGS) -I$(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
-$(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(wildcard ../common/host/*.rs) ../common/host/Cargo.toml $(shell find $(root)/vm/llvm-jit/compiler -name '*.rs' -o -name Cargo.toml) | $(obj)
+$(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(shell find $(root)/vm/llvm-jit/compiler -name '*.rs' -o -name Cargo.toml) | $(obj)
 	+$(cargo) --manifest-path pass/Cargo.toml --target-dir $(obj)
-	$(LD) -r -u ptx_process -u ptx_config -u ptx_compile -u ptx_free -o $@ $(obj)/release/libptxpass.a
+	$(LD) -r -u ptx_pass -u ptx_compile -o $@ $(obj)/release/libptxpass.a
 	objcopy -R .llvmbc -R .llvmcmd --wildcard --keep-global-symbol='ptx_*' --keep-global-symbol=DW.ref.rust_eh_personality $@
-$(word 1,$(plugins)): id := 0
-$(word 2,$(plugins)): id := 1
-$(word 3,$(plugins)): id := 2
-$(plugins): pass/compiler.cpp $(core)
-	$(CXX) $(CXXFLAGS) -DPASS_ID=$(id) -shared $^ $(llvm) -Wl,-z,defs -o $@
 
 .PHONY: host
 host: all
-	+cd $(root) && $(defaults) CARGO_PROFILE_RELEASE_LTO=thin cargo build $(HOST_FLAGS)
+	+cd $(root) && NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-C linker-features=-lld" cargo build $(HOST_FLAGS)
 
-# CUDA 12.1's static PTX compiler crashes when linked with the bundled LLD.
-$(compiler): src/compiler.rs Makefile | $(obj)
-	rustc --edition=2021 --crate-type cdylib -O -C panic=abort -C linker-features=-lld -C link-arg=-Wl,-z,defs $< $(cuda) -lstatic=nvptxcompiler_static -o $@
+.PHONY: test-pass
+test-pass: $(obj)/compiler.o
+	+RUSTFLAGS="$(foreach flag,$(obj)/compiler.o $(llvm) -lstdc++,-C link-arg=$(flag))" cargo test --locked --offline --manifest-path pass/Cargo.toml
 
-test: all
-	+PTXPASS_DIR=$(out) cargo test --locked --offline --manifest-path pass/Cargo.toml
+test: all test-pass
 	+cargo test --locked --offline -p bpftime-nv-attach-impl
 
 .PHONY: native-test native-build
@@ -50,7 +39,8 @@ native-test: native-build
 	LD_LIBRARY_PATH=$(BPFTIME_CUDA_ROOT)/lib64:$(BPFTIME_CUDA_ROOT)/lib:$$LD_LIBRARY_PATH $(obj)/nv_tests
 native-build: all
 	+$(cargo) -p bpftime_kernel_user_map
-	+$(defaults) cargo rustc --locked --offline -p bpftime-nv-attach-impl --profile test --lib -- \
-		--cfg native --emit=link=$(obj)/nv_tests \
+	# CUDA 12.1's static PTX compiler crashes when linked with the bundled LLD.
+	+NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) cargo rustc --locked --offline -p bpftime-nv-attach-impl --profile test --lib -- \
+		--cfg native --emit=link=$(obj)/nv_tests -C linker-features=-lld \
 		$(foreach file,$(core) $(obj)/libfrida-gum.a $(out)/libbpftime_kernel_user_map.a,-C link-arg=$(file)) \
-		$(foreach flag,$(llvm) $(cuda) -lcuda -lcudart -lstdc++ -lelf -lz,-C link-arg=$(flag))
+		$(foreach flag,$(llvm) $(cuda) -l:libnvptxcompiler_static.a -lcuda -lcudart -lstdc++ -lelf -lz -lm -lrt -lgcc_s -lgcc -lc,-C link-arg=$(flag))

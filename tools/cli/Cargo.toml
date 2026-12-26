@@ -32,7 +32,6 @@ rocm = []
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
-bpftime_host = { path = "../../attach/common/host" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
 bpftime_standalone = { path = "../../syscall-server/standalone" }
 bpftime-nv-attach-impl = { path = "../../attach/nv_attach_impl", optional = true }

@@ -37,8 +37,11 @@ fn link_for(scope: &str) {
     for flag in String::from_utf8(llvm.stdout).unwrap().split_whitespace() {
         arg(flag);
     }
+    // Link static nvPTXCompiler directly (no separate compiler `.so`).
+    arg("-l:libnvptxcompiler_static.a");
     for lib in [
-        "cuda", "cudart", "stdc++", "crypto", "elf", "z", "dl", "pthread",
+        "cuda", "cudart", "stdc++", "crypto", "elf", "z", "m", "dl", "pthread", "rt", "gcc_s",
+        "gcc", "c",
     ] {
         arg(&format!("-l{lib}"));
     }

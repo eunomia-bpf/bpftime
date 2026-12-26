@@ -1,23 +1,19 @@
 #![allow(unsafe_code)]
-//! One pinned mailbox per process. Its two flags transfer ownership between
-//! the device and the watcher. Stop the watcher before releasing either mapping.
-use crate::{device::output, log, Addr};
-use bpftime_runtime::{
-    bpftime_global_shm_is_initialized, bpftime_map_delete_elem_with_origin as delete,
-    bpftime_map_lookup_elem_with_origin as lookup, bpftime_map_update_elem_with_origin as update,
-    state_mapping, trace_printk,
-};
-use bpftime_runtime::{return_if, some_or_return};
-use std::{
-    sync::{
-        atomic::{fence, AtomicBool, AtomicI32, Ordering::*},
-        Mutex, Once,
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
-};
+//! One pinned host-device mailbox per process. Two atomic flags hand ownership
+//! between GPU kernels and the host watcher; stop the watcher before unmapping.
+#[cfg(all(test, native))]
+pub(crate) use crate::ffi::cuPointerGetAttribute;
+use crate::{device::output, ffi::*, log, Addr};
+use bpftime_runtime::*;
+use std::ffi::CStr;
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, Once};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 const MAX: usize = 1 << 20;
+
+// Shared ABI with the device trampoline (`default_trampoline.cu`).
 #[repr(C)]
 pub(crate) struct Mailbox {
     pub request: AtomicI32,
@@ -29,7 +25,6 @@ pub(crate) struct Mailbox {
     value: [u8; MAX],
     flags: u64,
     result: u64,
-    time: [u64; 8],
 }
 const _: () = assert!(
     std::mem::offset_of!(Mailbox, comm_lock) == 8
@@ -37,193 +32,176 @@ const _: () = assert!(
         && std::mem::offset_of!(Mailbox, value) == 1048600
         && std::mem::offset_of!(Mailbox, result) == 2097184
 );
+
 release_handle!(Pinned: *mut Mailbox, cudaFreeHost);
+
 pub(crate) struct Context {
     host: Pinned,
     pub device: usize,
 }
-
 impl Context {
     pub(crate) fn host(&self) -> *mut Mailbox {
         self.host.raw
     }
 }
-
+// Join the watcher thread before dropping the pinned mailbox allocation.
 impl Drop for Context {
     fn drop(&mut self) {
-        stop(); // Join before the pinned allocation is released.
+        stop();
     }
 }
 
-unsafe extern "C" {
-    safe fn cudaHostAlloc(host: &mut *mut Mailbox, bytes: usize, flags: u32) -> i32;
-    safe fn cudaHostGetDevicePointer(out: &mut usize, base: Addr, flags: u32) -> i32;
-    safe fn cudaSetDeviceFlags(flags: u32) -> i32;
-    safe fn cudaGetLastError() -> i32;
-    fn cudaHostRegister(p: Addr, bytes: usize, flags: u32) -> i32;
-    fn cudaHostUnregister(base: Addr) -> i32;
-    pub fn cuPointerGetAttribute(out: Addr, attr: i32, ptr: u64) -> i32;
-    safe fn gettid() -> i32;
-    fn atexit(f: extern "C" fn()) -> i32;
-}
-#[derive(Clone, Copy)]
-struct Segment {
-    host: usize,
-    device: usize,
-    len: usize,
+// Host mapping extents come from the runtime; only its device address is backend-local.
+static DEVICE_BASE: AtomicUsize = AtomicUsize::new(0);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+fn translate(addr: usize, host: usize, len: usize, device: usize) -> Option<u64> {
+    let offset = addr.checked_sub(host)?;
+    (device != 0 && offset < len).then_some((device + offset) as u64)
 }
 
-impl Segment {
-    fn translate(self, p: usize) -> Option<usize> {
-        let offset = p.checked_sub(self.host)?;
-        return_if!(self.device == 0 || offset >= self.len, None);
-        self.device.checked_add(offset)
-    }
-}
-
-fn device_address(base: Addr) -> Option<usize> {
-    output(|p| cudaHostGetDevicePointer(p, base, 0))
-}
-static SEGMENT: Mutex<Option<Segment>> = Mutex::new(None);
-pub(crate) unsafe fn register() -> bool {
-    let mut segment = SEGMENT.lock().unwrap();
-    return_if!(segment.is_some(), true);
+static REGISTER_LOCK: Mutex<()> = Mutex::new(());
+// Fault and pin the SHM segment once so GPU kernels can dereference host-backed maps.
+pub(crate) fn register() -> bool {
+    let _guard = REGISTER_LOCK.lock().unwrap();
+    return_if!(REGISTERED.load(Acquire), true);
     let (base, len) = some_or_return!(state_mapping(), false);
     if cudaSetDeviceFlags(8) == 708 {
         cudaGetLastError();
     }
-    for i in (0..len).step_by(4096) {
-        unsafe { base.add(i).read_volatile() };
+    for offset in (0..len).step_by(4096) {
+        unsafe { base.add(offset).read_volatile() };
     }
     return_if!(unsafe { cudaHostRegister(base.cast(), len, 3) } != 0, false);
-    let device = device_address(base.cast()).unwrap_or_else(|| {
+    let device = output(|out| cudaHostGetDevicePointer(out, base.cast(), 0)).unwrap_or_else(|| {
         cudaGetLastError();
         0
     });
-    *segment = Some(Segment {
-        host: base as usize,
-        device,
-        len,
-    });
+    DEVICE_BASE.store(device, Release);
+    REGISTERED.store(true, Release);
     true
 }
 
+// Reclaim the boxed mailbox context owned by the runtime slot.
 pub(crate) unsafe fn release(state: Addr) {
     drop(unsafe { Box::from_raw(state.cast::<Context>()) });
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static WATCHER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
 extern "C" fn stop() {
     let mut watcher = WATCHER.lock().unwrap();
     STOP.store(true, Release);
-    let Some(handle) = watcher.take() else { return };
-    if handle.thread().id() != thread::current().id() {
+    if let Some(handle) = watcher
+        .take()
+        .filter(|h| h.thread().id() != thread::current().id())
+    {
         let _ = handle.join();
     }
 }
-// The context owns the pinned mailbox until all patched kernels have drained.
-pub(crate) unsafe fn create() -> Option<Box<Context>> {
-    let host = output(|p| cudaHostAlloc(p, size_of::<Mailbox>(), 2))?;
-    return_if!(host.is_null(), None);
-    let host = Pinned { raw: host };
+
+// Service one device helper request; payload belongs to the watcher until response publish.
+fn serve(mailbox: &mut Mailbox) {
+    return_if!(mailbox.request.load(Acquire) != 1);
+    mailbox.request.store(0, Release);
+    let (op, fd, key) = (mailbox.op, mailbox.map as i32, mailbox.key.as_ptr());
+    mailbox.result = match op {
+        1 => {
+            let ptr = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as u64;
+            let mem_type = output(|val: &mut u32| unsafe {
+                cuPointerGetAttribute((&raw mut *val).cast(), 2, ptr)
+            });
+            if ptr == 0 || matches!(mem_type, Some(2 | 4)) {
+                ptr
+            } else {
+                state_mapping()
+                    .and_then(|(base, len)| {
+                        translate(ptr as usize, base as usize, len, DEVICE_BASE.load(Acquire))
+                    })
+                    .unwrap_or(0)
+            }
+        }
+        2 if map_value_size(fd).is_ok_and(|size| size > 0 && size as usize <= MAX) => unsafe {
+            bpftime_map_update_elem_with_origin(
+                fd,
+                key,
+                mailbox.value.as_ptr(),
+                mailbox.flags,
+                false,
+            ) as u64
+        },
+        3 => unsafe { bpftime_map_delete_elem_with_origin(fd, key, false) as u64 },
+        6 => {
+            let len = u32::from_ne_bytes(*mailbox.key[1000..].first_chunk().unwrap());
+            let args = mailbox.key[1008..].as_chunks::<8>().0;
+            let arg = |index: usize| u64::from_ne_bytes(args[index]);
+            unsafe { trace_printk(key as u64, len.min(1000).into(), arg(0), arg(1), arg(2)) }
+        }
+        14 => ((std::process::id() as u64) << 32) | gettid() as u32 as u64,
+        501 => {
+            if let Ok(text) = CStr::from_bytes_until_nul(&mailbox.key[..10000]) {
+                log(2, &text.to_string_lossy());
+            }
+            0
+        }
+        _ => 0,
+    };
+    fence(SeqCst);
+    mailbox.response.store(1, SeqCst);
+    fence(SeqCst);
+}
+
+// Allocate the pinned mailbox, register SHM if live, and spawn the single watcher thread.
+pub(crate) fn create() -> Option<Box<Context>> {
+    let raw = output(|ptr| cudaHostAlloc(ptr, size_of::<Mailbox>(), 2)).filter(|p| !p.is_null())?;
+    let host = Pinned { raw };
     unsafe { host.raw.write_bytes(0, 1) };
-    let device = device_address(host.raw.cast())?;
+    let device = output(|ptr| cudaHostGetDevicePointer(ptr, host.raw.cast(), 0))?;
     if bpftime_global_shm_is_initialized() {
-        unsafe { register() };
+        register();
     }
     let ctx = Box::new(Context { host, device });
     let mut watcher = WATCHER.lock().unwrap();
     return_if!(watcher.is_some(), Some(ctx));
-    let host = ctx.host() as usize;
-    // Only this watcher may service this mailbox. Keep the raw pointer
-    // inside the callback, scoped to the lifetime promised by the caller.
-    let serve = move || {
-        let m = host as *mut Mailbox;
-        let request = unsafe { &(*m).request };
-        return_if!(request.load(Acquire) != 1);
-        request.store(0, Release);
-        // Only the payload belongs to the watcher until response publication.
-        let (op, fd, bytes) = unsafe { ((*m).op, (*m).map as i32, &(*m).key) };
-        let key = bytes.as_ptr();
-        let result = match op {
-            1 => {
-                let p = unsafe { lookup(fd, key, false) } as u64;
-                let kind = || {
-                    output(|v: &mut i32| unsafe {
-                        cuPointerGetAttribute((&raw mut *v).cast(), 2, p)
-                    })
-                };
-                if p == 0 || matches!(kind(), Some(2 | 4)) {
-                    p
-                } else {
-                    let segment = SEGMENT.lock().unwrap();
-                    segment.and_then(|s| s.translate(p as usize)).unwrap_or(0) as u64
-                }
-            }
-            2 => unsafe { update(fd, key, (*m).value.as_ptr(), (*m).flags, false) as u64 },
-            3 => unsafe { delete(fd, key, false) as u64 },
-            6 => {
-                let len = u32::from_ne_bytes(*bytes[1000..].first_chunk().unwrap());
-                let args = bytes[1008..].as_chunks::<8>().0;
-                let arg = |i: usize| u64::from_ne_bytes(args[i]);
-                unsafe { trace_printk(key as u64, len.into(), arg(0), arg(1), arg(2)) }
-            }
-            14 => ((std::process::id() as u64) << 32) | gettid() as u64,
-            501 => {
-                if let Ok(text) = std::ffi::CStr::from_bytes_until_nul(&bytes[..10000]) {
-                    log(2, &text.to_string_lossy());
-                }
-                0
-            }
-            _ => 0,
-        };
-        unsafe {
-            (*m).result = result;
-            fence(SeqCst);
-            (*m).response.store(1, SeqCst);
-        }
-        fence(SeqCst);
-    };
+    // Only this watcher services this mailbox until `Context::drop` joins it.
+    let mailbox_addr = ctx.host() as usize;
     STOP.store(false, Release);
-    let watch = move || {
-        while !STOP.load(Acquire) {
-            serve();
-            thread::sleep(Duration::from_millis(1));
-        }
-    };
-    *watcher = thread::Builder::new().spawn(watch).ok();
+    *watcher = thread::Builder::new()
+        .spawn(move || {
+            while !STOP.load(Acquire) {
+                serve(unsafe { &mut *(mailbox_addr as *mut Mailbox) });
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .ok();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        unsafe { atexit(stop) };
+        atexit(stop);
     });
     Some(ctx)
 }
 
+// Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
 pub(crate) unsafe fn before_unmap(base: *mut u8) {
     stop();
     crate::device::release_views();
-    if SEGMENT.lock().unwrap().take().is_some() {
+    let _guard = REGISTER_LOCK.lock().unwrap();
+    if REGISTERED.swap(false, AcqRel) {
         unsafe { cudaHostUnregister(base.cast()) };
     }
+    DEVICE_BASE.store(0, Release);
 }
 
-#[test]
-fn lookup_rebases_only_the_registered_segment() {
-    let segment = Segment {
-        host: 0x2000,
-        device: 0x6000,
-        len: 4096,
-    };
-    assert_eq!(segment.translate(0x2010), Some(0x6010));
-    assert_eq!(segment.translate(0x1fff), None);
-    assert_eq!(segment.translate(0x3000), None);
-    assert_eq!(
-        Segment {
-            device: 0,
-            ..segment
-        }
-        .translate(0x2000),
-        None
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_rebases_only_the_registered_segment() {
+        assert_eq!(translate(0x2010, 0x2000, 4096, 0x6000), Some(0x6010));
+        assert_eq!(translate(0x1fff, 0x2000, 4096, 0x6000), None);
+        assert_eq!(translate(0x3000, 0x2000, 4096, 0x6000), None);
+        assert_eq!(translate(0x2000, 0x2000, 4096, 0), None);
+    }
 }

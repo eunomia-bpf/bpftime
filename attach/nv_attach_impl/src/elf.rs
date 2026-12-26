@@ -1,6 +1,6 @@
 //! Read section tables on demand. Debug sections and embedded device images
 //! can dwarf the host symbol table, so never read the entire executable.
-use bpftime_attach_common::elf as host;
+use bpftime_attach_common::{elf as host, maps};
 use bpftime_runtime::{return_if, some_or_return};
 use host::word;
 use std::borrow::Cow;
@@ -81,11 +81,10 @@ impl Images {
         let addr = addr as crate::Addr;
         let mut info = host::DlInfo::default();
         // dladdr fills info and owns the returned NUL-terminated name.
-        let name = unsafe {
-            return_if!(addr.is_null() || host::dladdr(addr, &mut info) == 0, None);
-            return_if!(info.addr != addr || info.name.is_null(), None);
-            CStr::from_ptr(info.name)
-        };
+        let rc = unsafe { host::dladdr(addr, &mut info) };
+        return_if!(addr.is_null() || rc == 0, None);
+        return_if!(info.addr != addr || info.name.is_null(), None);
+        let name = unsafe { CStr::from_ptr(info.name) };
         (!name.is_empty()).then(|| name.to_owned())
     }
     pub fn resolve<'a>(&'a self, addr: usize, symbol: Option<&'a CStr>) -> Option<Cow<'a, [u8]>> {
@@ -101,7 +100,7 @@ impl Images {
 // Copy the live images before the loader releases their mappings. Never run
 // transformation passes or call the driver under the loader lock.
 #[allow(unsafe_code)]
-unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
+extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i32 {
     let images = unsafe { &mut *data.cast::<Images>() };
     // The loader supplies a NUL-terminated name or a null/empty main image.
     let path = unsafe { m.name.as_ref().map(|_| CStr::from_ptr(m.name)) };
@@ -110,18 +109,11 @@ unsafe extern "C" fn collect(m: &host::Module, _: usize, data: crate::Addr) -> i
     let mut elf = some_or_return!(File::open(path).ok().and_then(open), 0);
     elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
     return_if!(m.count == 0, 0);
-    // Inspect only readable PT_LOAD extents, including wrapper targets.
-    let headers = unsafe { std::slice::from_raw_parts(m.headers, m.count as usize) };
-    // Borrow only the readable part of this image until the callback returns.
+    // Inspect only readable extents, including wrapper targets.
     let mapped = |addr: usize, size: usize| {
-        (addr != 0 && size <= isize::MAX as usize).then_some(())?;
-        let available = headers.iter().map(host::program).find_map(|h| {
-            (h.kind == 1 && h.flags & 4 != 0).then_some(())?;
-            let offset = addr.checked_sub(m.bias.checked_add(h.vaddr)?)?;
-            h.filesz.checked_sub(offset).filter(|&n| n != 0)
-        })?;
+        return_if!(addr == 0 || size > isize::MAX as usize, None);
+        let (_, available) = maps::readable(addr, size as u64, maps::reader())?;
         let len = size.min(available);
-        addr.checked_add(len)?;
         Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
     };
     let mut send = |bytes: &[u8]| {

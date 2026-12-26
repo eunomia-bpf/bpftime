@@ -1,0 +1,120 @@
+use super::*;
+#[cfg(test)]
+fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
+    let (bytes, mut values) = (ring_thread_bytes(stride, entries).unwrap(), vec![]);
+    unsafe {
+        drain(
+            ring.as_mut_ptr().cast(),
+            stride,
+            entries,
+            std::mem::size_of_val(ring) / bytes,
+            |p, n| {
+                assert_eq!(n as usize, stride - 8);
+                values.push(match n {
+                    4 => u64::from(p.cast::<u32>().read_unaligned()),
+                    8 => p.cast::<u64>().read_unaligned(),
+                    _ => unreachable!(),
+                });
+            },
+        );
+    }
+    values
+}
+#[test]
+fn ring_wrap_and_dirty_thread() {
+    let mut ring = [2, 3, 0, 8, 42, 8, 0, 0, 1, 1, 8, 27, 8, 0];
+    assert_eq!(
+        (drain_values(&mut ring, 16, 2), ring[0], ring[7]),
+        (vec![42], 3, 0)
+    );
+}
+#[test]
+fn ring_drains_every_thread_with_one_four_byte_value() {
+    let mut ring = [[0, 1, 0, 4, 11], [0, 1, 0, 4, 22], [0, 1, 0, 4, 33]];
+    assert_eq!(
+        (
+            drain_values(ring.as_flattened_mut(), 12, 1),
+            ring.map(|t| t[0])
+        ),
+        (vec![11, 22, 33], [1, 1, 1])
+    );
+}
+#[cfg(not(native))]
+#[test]
+fn address_during_transfer_and_retirement() {
+    let map = Map {
+        kind: DEVICE,
+        token: 4,
+        slot: 7,
+        entries: 1,
+        threads: 1,
+        stride: 8,
+        key_size: 4,
+        handle: Handle([0; 64]),
+        retired: AtomicBool::new(false),
+        id: 0,
+    };
+    device::publish_test_view(map.slot, map.token, 0x1000);
+    let address = || map.device_address(true);
+    let result = map.view(false, |v| {
+        std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
+        release(&map, true);
+        assert_eq!(address(), 0);
+        assert!(!device::view_released(map.slot));
+        assert_eq!(v.base, 0x1000);
+    });
+    assert_eq!(result, None);
+    assert!(device::view_released(map.slot));
+}
+#[test]
+fn kernel_map_next_key_and_create_validation() {
+    let map = |id, key_size| Map {
+        kind: KERNEL,
+        entries: 3,
+        stride: 8,
+        key_size,
+        id,
+        ..Map::default()
+    };
+    for id in [0, 42] {
+        let (m, mut cur, mut seen) = (map(id, 4), None, Vec::new());
+        while let Ok(next) = m.next_idx(cur) {
+            seen.push(next);
+            cur = Some(next as usize);
+        }
+        assert_eq!(
+            (seen, m.next_idx(Some(2)), m.next_idx(Some(99))),
+            (vec![0, 1, 2], Err(-ENOENT), Ok(0))
+        );
+    }
+    assert_eq!(map(0, 2).next_idx(None), Err(-EINVAL));
+    let short = MapAttr {
+        ty: DEVICE as i32,
+        key_size: 2,
+        value_size: 8,
+        max_ents: 4,
+        ..Default::default()
+    };
+    let overflow = MapAttr {
+        ty: KERNEL as i32,
+        key_size: 4,
+        value_size: u32::MAX,
+        max_ents: u32::MAX,
+        ..Default::default()
+    };
+    assert_eq!(
+        (
+            check_create(1, &short),
+            check_create(1, &overflow),
+            check_create(
+                1,
+                &MapAttr {
+                    ty: HASH as i32,
+                    ..short
+                }
+            ),
+            check_create(-1, &short)
+        ),
+        (Err(-EINVAL), Err(E2BIG), Ok(()), Err(EBADF))
+    );
+}

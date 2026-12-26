@@ -57,8 +57,7 @@ jobs:
           git submodule update --init vm/llvm-jit
           sudo apt-get update
           sudo apt-get install -y llvm-16-dev libzstd-dev
-          cd attach/nv_attach_impl/pass
-          cargo test --locked --offline
+          make -C attach/nv_attach_impl test-pass
 
   test-ptxpass:
     # GPU runners in eunomia-bpf carry self-hosted, linux, x64, gpu, nvidia and

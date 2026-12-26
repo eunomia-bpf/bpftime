@@ -143,28 +143,25 @@ pub fn compile(words: &[u64], sm: &CStr, name: &CStr, sites: &str) -> Option<Str
     };
     let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let ir = CString::new(emit_llvm_ir_with_options(&bytes, &options)?).ok()?;
-    abi::emit(&ir, sm, name, sites)
+    emit(&ir, sm, name, sites)
 }
 
-pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
-    let (mut ptx, target, words) = parse_request(raw).map_err(|_| 64)?;
-    let config = Json::parse(CONFIGS.get(id).ok_or(64)?).map_err(|_| 64)?;
-    if !validate(&ptx, config.field("validation").map_err(|_| 64)?) {
-        return Err(66);
+pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(String, bool)> {
+    let spec = crate::PASSES.get(id)?;
+    if !crate::validate(input, &spec.rules) {
+        return None;
     }
-
+    let mut ptx = input.to_owned();
     let mut sites = String::new();
-    let name = match id {
-        0 if words.is_empty() => return Ok(response(ptx, false)),
+    let name = match spec.id {
+        0 if words.is_empty() => return Some((ptx, false)),
         0 => format!("__probe_func__{target}"),
         1 => format!("__retprobe_func__{target}"),
         2 => "__memcapture__".into(),
-        _ => return Err(64),
+        _ => return None,
     };
     let mut patched = false;
-    if id == 0 {
-        let params = config.field("parameters").map_err(|_| 64)?;
-        let stub = params.text("stub_name").map_err(|_| 64)?;
+    if let Some(stub) = spec.stub {
         for op in ["call", "call.uni"] {
             let pattern = format!("{op} {stub}");
             if ptx.contains(&pattern) {
@@ -174,7 +171,7 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
         }
     }
     if id == 2 {
-        let text = reads(&words, 1);
+        let text = reads(words, 1);
         let mut body = String::with_capacity(ptx.len());
         let mut count = 0;
         for line in ptx.split_terminator('\n') {
@@ -187,15 +184,15 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
             }
         }
         if sites.is_empty() {
-            return Ok(response(ptx, false));
+            return Some((ptx, false));
         }
         ptx = body;
     } else if !patched {
-        let Some(range) = kernel(&ptx, &target) else {
-            return Ok(response(ptx, false));
+        let Some(range) = kernel(&ptx, target) else {
+            return Some((ptx, false));
         };
         if id == 0 {
-            let i = range.start + ptx[range].find('{').ok_or(66)? + 1;
+            let i = range.start + ptx[range].find('{')? + 1;
             let at = i + usize::from(ptx[i..].starts_with('\n'));
             ptx.insert_str(at, &format!("\n    call {name};\n"));
         } else {
@@ -203,7 +200,7 @@ pub fn process(id: usize, raw: &str) -> std::result::Result<String, i32> {
             ptx.replace_range(range, &body);
         }
     }
-    let name = CString::new(name).map_err(|_| 66)?;
-    let func = compile(&words, c"sm_61", &name, &sites).ok_or(66)?;
-    Ok(response(format!("{func}\n{ptx}"), true))
+    let name = CString::new(name).ok()?;
+    let func = compile(words, c"sm_61", &name, &sites)?;
+    Some((format!("{func}\n{ptx}"), true))
 }

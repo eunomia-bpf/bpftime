@@ -2,8 +2,8 @@
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
 
+use crate::json::Json::{self, Array, Bool, Null, Number, Object, Text};
 use crate::{ffi::snapshot, publish, Result};
-use bpftime_host::json::Json::{self, Array, Bool, Null, Number, Object, Text};
 use bpftime_runtime::{bpftime_capacity, bpftime_possible_cpus, has_handler, live_fds, MapAttr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;

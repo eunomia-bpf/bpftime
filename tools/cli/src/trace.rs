@@ -226,8 +226,35 @@ mod linux {
 mod cuda {
     // Extract PTX from a running CUDA process into a private temporary directory for late attach.
     use super::*;
-    use bpftime_host::cuobjdump;
     use std::os::unix::fs::{chown, DirBuilderExt};
+
+    fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+        fs::read_dir(dir).into_iter().flatten().flatten()
+    }
+
+    fn ptx_files(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+        entries(dir).filter(|e| e.file_name().as_bytes().ends_with(b".ptx") && e.path().is_file())
+    }
+
+    fn extractor() -> PathBuf {
+        let get = |k: &str| var_os(k).filter(|v| !v.is_empty());
+        if let Some(s) = get("BPFTIME_CUOBJDUMP") {
+            if !s.as_bytes().contains(&b'/') || Path::new(&s).exists() {
+                return s.into();
+            }
+        }
+        let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
+        let local = entries(Path::new("/usr/local"))
+            .filter(|e| e.file_name() == "cuda" || e.file_name().as_bytes().starts_with(b"cuda-"));
+        roots
+            .split_whitespace()
+            .filter_map(get)
+            .map(PathBuf::from)
+            .chain(local.map(|e| e.path()))
+            .map(|p| p.join("bin/cuobjdump"))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| "cuobjdump".into())
+    }
 
     pub struct Directory(pub PathBuf);
     impl Drop for Directory {
@@ -255,8 +282,8 @@ mod cuda {
         if let Some((u, g)) = ids {
             chown(&dir.0, Some(u), Some(g)).ok()?;
         }
-        let ext = cuobjdump::extractor(|k| var_os(k).filter(|v| !v.is_empty()), Path::exists);
-        let ptx = || cuobjdump::files(&dir.0).filter(|e| e.file_name() != ".ptx");
+        let ext = extractor();
+        let ptx = || ptx_files(&dir.0).filter(|e| e.file_name() != ".ptx");
         for path in &files {
             ptx().for_each(|f| _ = fs::remove_file(f.path()));
             let mut c = Command::new("/bin/sh");

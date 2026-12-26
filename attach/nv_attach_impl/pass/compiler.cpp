@@ -1,19 +1,3 @@
-#ifdef PASS_ID
-extern "C" {
-extern void ptx_config(int, int, char *);
-extern int ptx_process(int, const char *, int, char *);
-
-void print_config(int length, char *out)
-{
-	ptx_config(PASS_ID, length, out);
-}
-
-int process_input(const char *input, int length, char *out)
-{
-	return ptx_process(PASS_ID, input, length, out);
-}
-}
-#else
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/IRBuilder.h>
@@ -25,21 +9,12 @@ int process_input(const char *input, int length, char *out)
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <locale.h>
-#include <regex>
-
-extern "C" bool ptx_regex(const char *pattern, const char *point) noexcept
-try {
-	return std::regex_search(point, std::regex(pattern));
-} catch (...) {
-	return false;
-}
 
 extern "C" void ptx_emit(const char *source, const char *sm, const char *name,
                          const char *lines, size_t length, void *result,
                          void (*write)(void *, const char *, size_t)) noexcept
 try {
-	// dlmopen gives the pass its own libc. Threads created by the host
-	// can enter it without the ctype tables needed by the IR lexer.
+	// Worker threads may enter LLVM before initializing locale ctype tables.
 	uselocale(uselocale(nullptr));
 	llvm::LLVMContext context;
 	llvm::SMDiagnostic diagnostic;
@@ -136,4 +111,3 @@ try {
 } catch (...) {
 	// An empty result reports a failed compilation across the C boundary.
 }
-#endif

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Adapt PTX before computing its cache key. Preserve target modifiers and
 //! leave the version alone on architectures that need no upgrade.
 use crate::temp;
@@ -80,9 +81,33 @@ pub(crate) fn setting(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-use bpftime_host::cuobjdump;
+fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
+}
+
+fn cuobjdump() -> std::path::PathBuf {
+    use std::{os::unix::ffi::OsStrExt, path::PathBuf};
+    if let Some(s) = setting("BPFTIME_CUOBJDUMP") {
+        if !s.contains('/') || Path::new(&s).exists() {
+            return s.into();
+        }
+    }
+    let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
+    let local = dir_entries(Path::new("/usr/local"))
+        .filter(|e| e.file_name() == "cuda" || e.file_name().as_bytes().starts_with(b"cuda-"));
+    roots
+        .split_whitespace()
+        .filter_map(setting)
+        .map(PathBuf::from)
+        .chain(local.map(|e| e.path()))
+        .map(|p| p.join("bin/cuobjdump"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| "cuobjdump".into())
+}
+
 fn sources(dir: &Path) -> Sources {
-    cuobjdump::files(dir)
+    dir_entries(dir)
+        .filter(|e| e.file_name().as_encoded_bytes().ends_with(b".ptx") && e.path().is_file())
         .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))
         .collect()
 }
@@ -102,9 +127,8 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
         return Sources::new();
     }
     let dir = some_or_return!(temp(), Sources::new());
-    let dump = || cuobjdump::extractor(|key| setting(key).map(Into::into), Path::is_file);
     let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
-        && std::process::Command::new(dump())
+        && std::process::Command::new(cuobjdump())
             .args(["--extract-ptx", "all", "temp.fatbin"])
             .current_dir(&dir)
             .env_remove("LD_PRELOAD")
@@ -122,8 +146,8 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
     result
 }
 
-// The pass protocol uses JSON strings. For non-UTF-8 PTX, map each byte to
-// the same code point while in JSON, then recover the bytes before compilation.
+// Pass input stays as in-memory UTF-8 text. Preserve non-UTF-8 PTX bytes
+// through the character mapping, then recover them before compilation.
 pub(crate) fn transform<T>(
     source: Vec<u8>,
     patch: impl FnOnce(String) -> Option<(String, T)>,
@@ -174,11 +198,21 @@ pub(crate) fn trampoline(body: &str) -> String {
     let header = include_str!("../trampoline_ptx.h");
     let (_, body_start) = header.split_once("R\"(").unwrap();
     let (code, _) = body_start.rsplit_once(")\";").unwrap();
-    crate::protocol::headers(
-        code.lines().chain(body.lines()),
-        code.len() + body.len(),
-        true,
-    )
+    let mut out = String::with_capacity(code.len() + body.len());
+    let mut seen = [false; 4];
+    for line in code.lines().chain(body.lines()) {
+        if let Some(i) = [".version", ".target", ".address_size", "//"]
+            .iter()
+            .position(|p| line.starts_with(p))
+        {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 #[test]

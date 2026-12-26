@@ -105,7 +105,8 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
         | KERNEL_USER_ARRAY
         | KERNEL_USER_PERF_EVENT_ARRAY
         | KERNEL_USER_PERCPU_ARRAY => KERNEL_USER_ARRAY,
-        t if is_gpu(t) => DEVICE_MAP,
+        t if is_gpu(t) && t != DEVICE_MAP => DEVICE_MAP,
+        DEVICE_MAP => HASH,
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
