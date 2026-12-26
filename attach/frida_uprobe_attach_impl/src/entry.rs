@@ -45,6 +45,10 @@ unsafe extern "C" {
     fn gum_interceptor_detach(gum: Handle, listener: Handle);
     #[cfg_attr(target_os = "macos", link_name = "g_object_unref")]
     fn _frida_g_object_unref(object: Handle);
+    #[cfg(target_os = "linux")]
+    pub(super) fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn gum_module_registry_obtain() -> Ptr;
 }
 
 unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _: u64) -> u64 {
@@ -53,15 +57,13 @@ unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _
         return if ID == 183 { -22 } else { unsupported } as u64;
     };
     // The caller supplies the output slot.
-    unsafe {
-        let value = if ID == 183 {
-            nth(ctx, arg as u32)
-        } else {
-            gum_invocation_context_get_return_value(ctx)
-        };
-        return_if!(ID == 186, value as u64);
-        ((if ID == 183 { out } else { arg }) as *mut u64).write_unaligned(value as u64);
-    }
+    let value = if ID == 183 {
+        unsafe { nth(ctx, arg as u32) }
+    } else {
+        unsafe { gum_invocation_context_get_return_value(ctx) }
+    };
+    return_if!(ID == 186, value as u64);
+    unsafe { ((if ID == 183 { out } else { arg }) as *mut u64).write_unaligned(value as u64) };
     0
 }
 
@@ -86,12 +88,10 @@ impl Manager {
 
     pub fn stack(&self, frames: &mut [u64]) -> usize {
         let tracer = some_or_return!(&self.tracer, 0);
+        let cpu = some_or_return!(unsafe { bpftime_callback_state().as_ref() }, 0).cpu_context;
+        return_if!(frames.is_empty() || cpu.is_null(), 0);
         let mut out = ReturnAddresses(0, [0; 16]);
-        unsafe {
-            let cpu = some_or_return!(bpftime_callback_state().as_ref(), 0).cpu_context;
-            return_if!(frames.is_empty() || cpu.is_null(), 0);
-            gum_backtracer_generate(tracer.0, cpu, &mut out);
-        }
+        unsafe { gum_backtracer_generate(tracer.0, cpu, &mut out) };
         let n = frames.len().min(out.0 as usize).min(out.1.len());
         frames[..n].copy_from_slice(&out.1[..n]);
         n
@@ -153,26 +153,24 @@ unsafe extern "C" fn override_handler() -> Ptr {
 impl Hooks {
     pub(super) fn arm(&mut self, gum: Handle, d: &Dispatch, pc: Ptr, ty: i32) -> i32 {
         let data = NonNull::from(d).cast();
-        let rc = unsafe {
-            if ty >= OVERRIDE {
-                // GumReplaceOptions has 40 bytes of instrumentation before replacement_data on LP64.
-                let mut opt = [null_mut(); 6];
-                opt[5] = data.as_ptr();
-                let rc = replace(gum, pc, override_handler as Ptr, null_mut(), &opt);
-                self.replacement = NonNull::new(pc).filter(|_| rc == 0);
-                rc
+        let rc = if ty >= OVERRIDE {
+            // GumReplaceOptions has 40 bytes of instrumentation before replacement_data on LP64.
+            let mut opt = [null_mut(); 6];
+            opt[5] = data.as_ptr();
+            let rc = unsafe { replace(gum, pc, override_handler as Ptr, null_mut(), &opt) };
+            self.replacement = NonNull::new(pc).filter(|_| rc == 0);
+            rc
+        } else {
+            let leave = ty == LEAVE;
+            let listener = if leave {
+                unsafe { gum_make_call_listener(null_mut(), dispatch::<LEAVE>, data, null_mut()) }
             } else {
-                let leave = ty == LEAVE;
-                let listener = if leave {
-                    gum_make_call_listener(null_mut(), dispatch::<LEAVE>, data, null_mut())
-                } else {
-                    gum_make_probe_listener(dispatch::<ENTRY>, data, null_mut())
-                };
-                let listener = some_or_return!(listener, ENOMEM);
-                let rc = gum_interceptor_attach(gum, pc, listener.0, null_mut());
-                self.listeners[usize::from(leave)] = (rc == 0).then_some(listener);
-                rc
-            }
+                unsafe { gum_make_probe_listener(dispatch::<ENTRY>, data, null_mut()) }
+            };
+            let listener = some_or_return!(listener, ENOMEM);
+            let rc = unsafe { gum_interceptor_attach(gum, pc, listener.0, null_mut()) };
+            self.listeners[usize::from(leave)] = (rc == 0).then_some(listener);
+            rc
         };
         match rc {
             0 | ENOMEM | -17 => rc,
@@ -181,15 +179,13 @@ impl Hooks {
     }
 
     pub(super) fn disarm(&mut self, gum: Handle, kind: Option<i32>) {
-        unsafe {
-            for (ty, slot) in UPROBE_TYPES.into_iter().zip(&mut self.listeners) {
-                if let Some(listener) = slot.take_if(|_| kind.is_none_or(|k| k == ty)) {
-                    gum_interceptor_detach(gum, listener.0);
-                }
+        for (ty, slot) in UPROBE_TYPES.into_iter().zip(&mut self.listeners) {
+            if let Some(listener) = slot.take_if(|_| kind.is_none_or(|k| k == ty)) {
+                unsafe { gum_interceptor_detach(gum, listener.0) };
             }
-            if let Some(pc) = self.replacement.take_if(|_| kind.is_none()) {
-                gum_interceptor_revert(gum, pc.as_ptr());
-            }
+        }
+        if let Some(pc) = self.replacement.take_if(|_| kind.is_none()) {
+            unsafe { gum_interceptor_revert(gum, pc.as_ptr()) };
         }
     }
 }

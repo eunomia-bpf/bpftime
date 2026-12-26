@@ -516,7 +516,9 @@ fn failures() {
                 assert_eq!(attach_link(2, ev, 0, None, 0), 2);
                 scan(ctx, 2);
                 assert!(!bpftime_program(ctx, 0).is_null() && warnings() == 1);
-                [ev, 2].into_iter().for_each(bpftime_close);
+                for fd in [ev, 2] {
+                    bpftime_close(fd);
+                }
                 assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
                 scan(ctx, 0);
                 assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
