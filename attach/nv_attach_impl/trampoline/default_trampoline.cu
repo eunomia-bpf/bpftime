@@ -166,40 +166,44 @@ __device__ uint64_t getGlobalThreadId()
 	return ((z * gridDim.y * blockDim.y + y) * gridDim.x * blockDim.x) + x;
 }
 
-__device__ void *array_map_offset(uint64_t idx, const MapBasicInfo &info,
-				  uint64_t map)
-{
-	const auto tid = getGlobalThreadId();
-	if (info.max_thread_count <= tid) {
-		printf("WARNING: getGlobalThreadId(%lu) exceeds max_thread_count (%lu) of map %lu, please set BPFTIME_MAP_GPU_THREAD_COUNT at syscall-server side\n",
-		       tid, info.max_thread_count, map);
-	}
-	auto slot = idx * info.max_thread_count + tid;
-	return (char *)info.extra_buffer + slot * info.value_size;
-}
-
-// The array fast path bypasses the shared mailbox for both operations.
-// Per-thread arrays interleave all thread slots for a key.
-static __device__ __forceinline__ void *array_value(uint64_t map, uint64_t key)
+// Return the element address for a GPU array map, or nullptr if out of bounds.
+// Sets is_array when the map uses the device-side array fast path so OOB calls
+// fail closed instead of falling through to the host mailbox.
+static __device__ __forceinline__ void *
+array_value(uint64_t map, uint64_t key, bool &is_array)
 {
 	const auto &info = map_info[map];
-	switch (info.map_type) {
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP:
-	case BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP:
-		return array_map_offset(*(const uint32_t *)key, info, map);
-	case BPF_MAP_TYPE_GPU_ARRAY_MAP:
-	case BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP:
-	case BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP:
-		return (char *)info.extra_buffer +
-		       (uint64_t)*(const uint32_t *)key * info.value_size;
-	default:
+	const bool per_thread =
+		info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP ||
+		info.map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP;
+	is_array = per_thread ||
+		   info.map_type == BPF_MAP_TYPE_GPU_ARRAY_MAP ||
+		   info.map_type == BPF_MAP_TYPE_GPU_KERNEL_SHARED_ARRAY_MAP ||
+		   info.map_type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP;
+	if (!is_array || !info.extra_buffer || info.max_entries <= 0 || !key)
 		return nullptr;
+	const uint32_t idx = *(const uint32_t *)key;
+	if (idx >= (uint32_t)info.max_entries)
+		return nullptr;
+	uint64_t slot = idx;
+	if (per_thread) {
+		const auto tid = getGlobalThreadId();
+		if (tid >= info.max_thread_count)
+			return nullptr;
+		slot = slot * info.max_thread_count + tid;
 	}
+	return (char *)info.extra_buffer + slot * info.value_size;
 }
 
 HELPER(0001, map, key, , , )
 {
-	if (auto *value = array_value(map, key)) {
+	if (map >= 1024)
+		return 0;
+	bool is_array = false;
+	auto *value = array_value(map, key, is_array);
+	if (is_array) {
+		if (!value)
+			return 0;
 		if (map_info[map].map_type == BPF_MAP_TYPE_PERGPUTD_ARRAY_HOST_MAP ||
 		    map_info[map].map_type == BPF_MAP_TYPE_GPU_ARRAY_HOST_MAP)
 			__threadfence_system();
@@ -210,7 +214,13 @@ HELPER(0001, map, key, , , )
 
 HELPER(0002, map, key, value, flags, )
 {
-	if (auto *dst = array_value(map, key)) {
+	if (map >= 1024)
+		return (uint64_t)-7;
+	bool is_array = false;
+	auto *dst = array_value(map, key, is_array);
+	if (is_array) {
+		if (!dst)
+			return (uint64_t)-7;
 		memcpy(dst, (const void *)value, map_info[map].value_size);
 		if (map_info[map].map_type != BPF_MAP_TYPE_PERGPUTD_ARRAY_MAP)
 			__threadfence_system();
@@ -241,18 +251,16 @@ struct ringbuf_header {
 // perf event output
 HELPER(0025, ctx, map, flags, data, data_size)
 {
+	if (map >= 1024)
+		return 1;
 	const auto &map_info = ::map_info[map];
-	if (map_info.map_type != BPF_MAP_TYPE_GPU_RINGBUF_MAP) {
-		printf("Calling bpf_perf_event_output on unsupported map!");
+	if (map_info.map_type != BPF_MAP_TYPE_GPU_RINGBUF_MAP)
 		return 1;
-	}
-
 	auto tid = getGlobalThreadId();
-	if (tid >= map_info.max_thread_count) {
-		// Avoid OOB writes if the map was sized for fewer
-		// threads than the current kernel launch.
+	if (!map_info.extra_buffer || map_info.max_entries <= 0 ||
+	    map_info.value_size <= 0 || tid >= map_info.max_thread_count ||
+	    data_size > (uint64_t)map_info.value_size)
 		return 1;
-	}
 
 	// Each record holds a byte count followed by up to value_size bytes.
 	const auto stride = sizeof(uint64_t) + map_info.value_size;
@@ -263,7 +271,7 @@ HELPER(0025, ctx, map, flags, data, data_size)
 	auto header = (ringbuf_header *)base;
 
 	// Buffer is full
-	if (header->tail - header->head == map_info.max_entries)
+	if (header->tail - header->head >= (uint64_t)map_info.max_entries)
 		return 2;
 
 	// Keep the host reader off this ring while the new tail points at
