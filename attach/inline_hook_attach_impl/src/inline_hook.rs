@@ -11,31 +11,25 @@ use verihook::{AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUI
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
 
-const OPS: Ops = Ops {
-    attach: Some(attach),
-    detach: Some(detach),
-    parse: Some(uprobe::bpftime_uprobe_parse),
-    free: None,
-    mapped: Some(uprobe::bpftime_uprobe_mapped),
-    destroy: None,
-    signal: false,
-    helpers: Some(helpers),
-    stack: Some(stack),
-};
-
 /// # Safety
 /// Register once with a live attachment context.
 pub unsafe fn register(ctx: Addr) -> i32 {
-    OPS.install(ctx, &TYPES, ctx, Some(|| {}))
+    Ops {
+        attach: Some(attach),
+        detach: Some(detach),
+        parse: Some(uprobe::bpftime_uprobe_parse),
+        mapped: Some(uprobe::bpftime_uprobe_mapped),
+        helpers: Some(helpers),
+        stack: Some(stack),
+        ..Ops::default()
+    }
+    .install(ctx, &TYPES, ctx, Some(|| {}))
 }
 
 // Only the context writer updates patches. A disabled patch and its
 // dispatcher remain addressable until the caller proves page quiescence.
 #[derive(Default)]
-struct Patch {
-    hook: Option<Hook<Patch, Dispatch>>,
-    fault: i32,
-}
+struct Patch(Option<Hook<Patch, Dispatch>>, i32);
 impl Handler<Dispatch> for Patch {
     fn on_entry(c: &mut Context, site: &'static Dispatch) {
         dispatch::<ENTRY>(c, site);
@@ -48,8 +42,8 @@ static PATCHES: Points<Patch> = Points::new();
 type Res = AttachResult<Patch, Dispatch>;
 
 fn arm(p: &mut Patch, first: bool, leave: bool, open: impl Fn(HookConfig) -> Res) -> (i32, bool) {
-    return_if!(p.fault < 0, (p.fault, true));
-    if let Some(h) = &p.hook {
+    return_if!(p.1 < 0, (p.1, true));
+    if let Some(h) = &p.0 {
         return_if!(!first && !leave, (0, true));
         let r = h.set_leave(leave);
         let r = if first && r.is_ok() { h.enable() } else { r };
@@ -65,39 +59,38 @@ fn arm(p: &mut Patch, first: bool, leave: bool, open: impl Fn(HookConfig) -> Res
         res = open(cfg);
     }
     // Failed RX restoration leaves a disabled native site for quiescent recovery.
-    (p.hook, p.fault) = res.map_or_else(|(h, rc)| (h, rc), |h| (Some(h), 0));
-    (p.fault, p.hook.is_some())
+    (p.0, p.1) = res.map_or_else(|(h, rc)| (h, rc), |h| (Some(h), 0));
+    (p.1, p.0.is_some())
 }
 unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
     return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
-    let arm = |p: &mut Patch, calls: &Dispatch, prev: Option<i32>| {
-        // `calls` stays pinned in `PATCHES` until `reclaim_quiescent` succeeds.
-        arm(p, prev.is_none(), kind == LEAVE, |cfg| {
-            Hook::attach(pc as usize, &*ptr::from_ref(calls), cfg)
+    PATCHES
+        .attach((pc, 0), kind, (run, ctx), |p, calls, prev| {
+            // `calls` stays pinned in `PATCHES` until `reclaim_quiescent` succeeds.
+            arm(p, prev.is_none(), kind == LEAVE, |cfg| {
+                Hook::attach(pc as usize, &*ptr::from_ref(calls), cfg)
+            })
         })
-    };
-    match PATCHES.attach((pc, 0), kind, (run, ctx), arm) {
-        Ok(id) | Err(id) => id,
-    }
-}
-fn disarm(p: &mut Patch, kind: i32, last: bool) -> i32 {
-    let Some(h) = &p.hook else { return 0 };
-    return_if!(last, h.detach().err().unwrap_or(0));
-    return_if!(kind == LEAVE, h.set_leave(false).err().unwrap_or(0));
-    0
+        .unwrap_or_else(|e| e)
 }
 extern "C" fn detach(_: Addr, id: i32) -> i32 {
-    unsafe { PATCHES.detach(id, disarm) }
+    let off = |p: &mut Patch, kind, last| {
+        let h = some_or_return!(&p.0, 0);
+        return_if!(last, h.detach().err().unwrap_or(0));
+        return_if!(kind == LEAVE, h.set_leave(false).err().unwrap_or(0));
+        0
+    };
+    unsafe { PATCHES.detach(id, off) }
 }
 /// # Safety
 /// Exclude control operations and all affected execution, including pending returns.
 pub unsafe fn reclaim_quiescent() -> i32 {
     PATCHES.reclaim(|p| {
-        let Err((h, rc)) = some_or_return!(p.hook.take(), 0).reclaim_quiescent() else {
-            return 0;
-        };
-        p.hook = Some(h);
-        rc
+        if let Err((h, rc)) = some_or_return!(p.0.take(), 0).reclaim_quiescent() {
+            p.0 = Some(h);
+            return rc;
+        }
+        0
     })
 }
 
@@ -163,10 +156,9 @@ fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) ->
         return_if!(pc == 0, n as i32);
         (*frame, n) = (pc, n + 1);
         let mut record = [0; 2];
-        let valid = fp >= c.sp && fp.is_multiple_of(16);
-        return_if!(n == cap || !valid || !read(fp, &mut record), n as i32);
-        min_sp = (fp as usize).saturating_add(1);
-        pc = record[1];
+        let ok = n < cap && fp >= c.sp && fp & 15 == 0;
+        return_if!(!ok || !read(fp, &mut record), n as i32);
+        (min_sp, pc) = ((fp as usize).saturating_add(1), record[1]);
         fp = if record[0] > fp { record[0] } else { 0 };
     }
     n as i32
@@ -175,14 +167,14 @@ fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) ->
 unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let c = some_or_return!(current(), 0);
     return_if!(frames.is_null() || c.ip == 0, 0);
-    let out = core::slice::from_raw_parts_mut(frames, cap.min(127));
     // In unchecked benchmark builds probe() can be a plain memcpy. Never
     // feed it a host address derived from a potentially omitted frame pointer.
-    walk_stack(c, out, |addr, words| {
-        let dst = words.as_mut_ptr() as usize;
+    let read = |addr: u64, w: &mut [u64]| {
         !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
-            && bpftime_runtime::probe(dst, size_of_val(words), addr as usize) == 0
-    })
+            && bpftime_runtime::probe(w.as_mut_ptr() as usize, size_of_val(w), addr as usize) == 0
+    };
+    let out = core::slice::from_raw_parts_mut(frames, cap.min(127));
+    walk_stack(c, out, read)
 }
 
 unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
