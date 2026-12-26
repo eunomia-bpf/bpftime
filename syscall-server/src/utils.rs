@@ -248,13 +248,12 @@ fn symbols(src: &Fd, prefix: &[u8], dst: &Fd) -> Option<()> {
 }
 
 // Only the owner of LOCK accesses the path and its creator PID.
-static mut DIR: (Path, i32) = ([0; 4096], 0);
+static DIR: Bss<(Path, i32)> = Bss::new(([0; 4096], 0));
 static LOCK: AtomicU32 = AtomicU32::new(0);
 fn directory<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
     let pid = getpid();
     let _guard = lock(&LOCK, pid as u32);
-    let dir = &raw mut DIR;
-    let (path, owner) = unsafe { &mut *dir };
+    let (path, owner) = unsafe { &mut *DIR.0.get() };
     f(path, owner, pid)
 }
 extern "C" fn cleanup() {

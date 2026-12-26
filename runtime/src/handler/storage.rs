@@ -37,11 +37,7 @@ pub struct DeviceHooks {
 }
 
 #[cfg(test)]
-struct OpsTable(core::cell::UnsafeCell<[Option<MapOps>; MAP_TYPE_MAX as usize]>);
-#[cfg(test)]
-unsafe impl Sync for OpsTable {}
-#[cfg(test)]
-static OPS: OpsTable = OpsTable(core::cell::UnsafeCell::new([None; MAP_TYPE_MAX as usize]));
+static OPS: Bss<[Option<MapOps>; MAP_TYPE_MAX as usize]> = Bss::new([None; MAP_TYPE_MAX as usize]);
 #[cfg(test)]
 pub(crate) unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
     let slot = some_or_return!(unsafe { (*OPS.0.get()).get_mut(ty as usize) }, -1);

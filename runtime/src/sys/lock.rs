@@ -165,3 +165,12 @@ pub fn init_once(
     wake(state, true);
     result == 2 && published.is_ok()
 }
+
+/// Caller-synchronized static `.bss` storage.
+pub struct Bss<T>(pub UnsafeCell<T>);
+unsafe impl<T> Sync for Bss<T> {}
+impl<T> Bss<T> {
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+}
