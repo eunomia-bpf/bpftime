@@ -25,9 +25,7 @@ impl AsyncRing {
         size_of::<Self>() + n * (size_of::<AsyncSlot>() + bytes)
     }
     pub(crate) fn init(&mut self, h: &Header, n: u32, rules: impl Iterator<Item = AsyncRule>) {
-        self.real_ncpu = h.cpus;
-        self.capacity = n;
-        self.mask = n - 1;
+        (self.real_ncpu, self.capacity, self.mask) = (h.cpus, n, n - 1);
         self.max_stack_bytes = h.config().async_tail_call_stack_size;
         for (dst, rule) in self.rules.iter_mut().zip(rules) {
             *dst = rule;
