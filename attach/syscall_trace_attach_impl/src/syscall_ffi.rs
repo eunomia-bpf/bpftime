@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 // No Rust reference into a callback survives its invocation.
-pub use super::syscall_table::{parse, synthetic};
+pub use super::syscall_table::{parse, read_id, synthetic, tracefs_available};
 use super::syscall_table::{Probe, DEFAULT};
+pub use super::syscall_trace::preserve_errno;
 use super::syscall_trace::{EXEC_EVENT, EXIT_EVENT};
-use super::{Addr, Str};
-pub use bpftime_attach_common::linux::Hook;
-use bpftime_attach_common::linux::{self, OwnedFd};
-use bpftime_attach_common::syscall_entry;
-use bpftime_runtime::{
-    bpftime_backend, bpftime_callback_state, enter_callback, return_if, Dispatch, Ops, Override,
-    Points, Run,
-};
+pub use bpftime_attach_common::linux::{tid, Hook};
+use bpftime_attach_common::{linux, syscall_entry, Addr, Str};
+use bpftime_runtime::*;
 use core::sync::atomic::{AtomicPtr, Ordering::*};
 use core::{cell::Cell, ffi::CStr, ptr::null_mut};
 
@@ -56,19 +52,22 @@ pub unsafe fn bpftime_trace_start() {
     INSTANCE.lifecycle(EXEC_EVENT);
 }
 
-/// # Safety
-/// The context must be live and exclusively owned during registration.
-pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
-    let t = (&raw const INSTANCE).cast_mut().cast();
-    let ops = Ops {
+fn trace_ops() -> Ops {
+    Ops {
         attach: Some(bpftime_trace_arm),
         detach: Some(bpftime_trace_detach),
         parse: Some(bpftime_trace_event),
         ..Ops::default()
-    };
+    }
+}
+
+/// # Safety
+/// The context must be live and exclusively owned during registration.
+pub unsafe fn bpftime_trace_register(ctx: Addr) -> i32 {
     // A linked device factory can already own kprobe and kretprobe.
     let free = bpftime_backend(ctx, 8).is_null();
-    unsafe { ops.install(ctx, if free { &[2, 8, 9] } else { &[2] }, t, Some(|| {})) }
+    let t = (&raw const INSTANCE).cast_mut().cast();
+    unsafe { trace_ops().install(ctx, if free { &[2, 8, 9] } else { &[2] }, t, Some(|| {})) }
 }
 
 // The private event is an opaque word, never dereferenced as a pointer.
@@ -83,40 +82,6 @@ unsafe extern "C" fn bpftime_trace_arm(_: Addr, f: Run, p: Addr, e: Addr, k: i32
 }
 extern "C" fn bpftime_trace_detach(_: Addr, id: i32) -> i32 {
     INSTANCE.remove(id)
-}
-
-// On Linux ARM, 0x10000 is O_DIRECT.
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_DIRECTORY: i32 = 0x4000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-const O_DIRECTORY: i32 = 0x10000;
-
-pub fn tracefs_available() -> bool {
-    OwnedFd::open(c"/sys/kernel/tracing/events/syscalls", O_DIRECTORY).is_some()
-}
-
-pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
-    if !real {
-        // lookup() always builds the canonical /sys/kernel/tracing path.
-        let hash = path.to_bytes().iter().fold(2166136261u32, |h, &byte| {
-            (h ^ u32::from(byte)).wrapping_mul(16777619)
-        });
-        return Some(1024 + (hash % 100_000_000) as i32);
-    }
-    let mut buf = [0; 16];
-    let n = OwnedFd::open(path, 0)?.read(&mut buf);
-    let text = core::str::from_utf8(buf.get(..n)?).ok()?;
-    text.trim_ascii().parse().ok().filter(|&id| id >= 0)
-}
-
-pub use bpftime_attach_common::sys::tid;
-
-pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
-    let slot = linux::errno_slot();
-    let saved = slot.get();
-    let ret = run();
-    slot.set(saved);
-    ret
 }
 
 pub(super) fn with_override(run: impl FnOnce()) -> Option<i64> {
@@ -147,10 +112,7 @@ impl Trace {
     /// # Safety
     /// Serialize updates with the owner and keep callback data live through detach.
     pub unsafe fn attach(&self, kind: i32, probe: Probe, link: (Run, Addr)) -> i32 {
-        let (key, abi) = match probe.channel(kind) {
-            Ok(channel) => channel,
-            Err(rc) => return rc,
-        };
+        let (key, abi) = status!(probe.channel(kind));
         let full = unsafe { self.points.link_count() } >= CAPACITY;
         return_if!(full, -linux::ENOSPC);
         let arm = |slot: &mut usize, d: &Dispatch, _: Option<i32>| {
@@ -162,7 +124,7 @@ impl Trace {
         unsafe { self.points.attach(target, abi.into(), link, arm) }.unwrap_or_else(|e| e)
     }
     pub fn detach(&self, id: i32) -> i32 {
-        bpftime_runtime::with_attach_writer(|| self.remove(id)).unwrap_or(-linux::EBUSY)
+        with_attach_writer(|| self.remove(id)).unwrap_or(-linux::EBUSY)
     }
     fn remove(&self, id: i32) -> i32 {
         let disarm = |key: &mut usize, abi, last| {
@@ -193,13 +155,6 @@ syscall_entry! {
         let trace = unsafe { CURRENT.load(Acquire).as_ref() };
         trace.map_or_else(original, |t| t.dispatch(&call, original))
     }
-}
-
-#[test]
-fn linux_open_flags() {
-    assert_eq!(linux::O_CLOEXEC, 0x80000);
-    let arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
-    assert_eq!(O_DIRECTORY, if arm { 0x4000 } else { 0x10000 });
 }
 
 pub fn bpftime_trace_end() {
