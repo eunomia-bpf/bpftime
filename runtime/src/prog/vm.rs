@@ -191,54 +191,69 @@ pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
 /// Initial loading requires exclusive access to `p`; signal loading serializes
 /// against other signal loads while allowing concurrent program execution.
 pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
-    return_if!(!p.is_aligned(), INVALID);
-    let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
-    let len = some_or_return!(state.code_len(), INVALID);
-    let vm = state.vm.cast::<Vm>();
+    return_if!(p.is_null() || !p.is_aligned(), INVALID);
+    let (len, vm) = {
+        let state = unsafe { &*p };
+        (
+            some_or_return!(state.code_len(), INVALID),
+            state.vm.cast::<Vm>(),
+        )
+    };
     let msg = c"Program %s JIT failed, trap rejected";
-    let reject_signal = || program_error(state, msg, UNSUPPORTED, false);
     if signal {
+        let state = unsafe { &*p };
         return_if!(state.signal_ready.load(Acquire), 0);
         return_if!(!state.loaded, INVALID);
-        return_if!(state.is_device(), reject_signal());
+        return_if!(
+            state.is_device(),
+            program_error(state, msg, UNSUPPORTED, false)
+        );
     } else {
-        let p = some_or_return!(unsafe { p.as_mut() }, INVALID);
-        p.reset(false);
+        let state = unsafe { &mut *p };
+        state.reset(false);
         // Device backends consume the original instructions and resolve their own helpers.
-        if p.is_device() {
-            p.set_native(None);
-            p.loaded = true;
+        if state.is_device() {
+            state.set_native(None);
+            state.loaded = true;
             return 0;
         }
-        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
+        let rc = unsafe { ebpf_load(vm, state.data, len, None) };
         let err = c"Program %s load failed (%d)";
-        return_if!(rc < 0, program_error(p, err, rc, false));
+        return_if!(rc < 0, program_error(state, err, rc, false));
     }
     // Both paths audit the same private bytecode. Only the initial load may
     // mutate ordinary fields. Signal promotion publishes through atomics.
     let vm = some_or_return!(unsafe { vm.as_ref() }, UNSUPPORTED);
-    // AOT also needs an audit of the relocated helper implementations.
-    let bad_aot = signal && state.aot && !vm.aot_signal_safe(signal_safe);
-    return_if!(bad_aot, reject_signal());
-    let words = unsafe { instructions(state.data, state.count) };
-    let (pc, bits) = audit::inspect(words.clone(), signal, |id| {
-        vm.helper(id).is_some_and(|f| !signal || signal_safe(id, f))
-    });
-    if pc < state.count {
-        unsafe { log_emit(4, name_bytes(state.name)) };
-        return if signal { UNSUPPORTED } else { INVALID };
-    }
-    let safe = !state.aot && (signal || !backend.is_null()) && audit::ubpf_jit_safe(words);
-    if !signal || state.native().is_none() {
-        let entry = safe.then_some(vm).and_then(Vm::compile);
-        return_if!(signal && entry.is_none(), reject_signal());
-        state.set_native(entry);
-    }
-    if signal {
-        state.signal_ready.store(true, Release);
-    } else if let Some(p) = unsafe { p.as_mut() } {
-        (p.async_bits, p.loaded) = (bits, true);
-    }
+    let bits = {
+        let state = unsafe { &*p };
+        // AOT also needs an audit of the relocated helper implementations.
+        let bad_aot = signal && state.aot && !vm.aot_signal_safe(signal_safe);
+        return_if!(bad_aot, program_error(state, msg, UNSUPPORTED, false));
+        let words = unsafe { instructions(state.data, state.count) };
+        let (pc, bits) = audit::inspect(words.clone(), signal, |id| {
+            vm.helper(id).is_some_and(|f| !signal || signal_safe(id, f))
+        });
+        if pc < state.count {
+            unsafe { log_emit(4, name_bytes(state.name)) };
+            return if signal { UNSUPPORTED } else { INVALID };
+        }
+        let safe = !state.aot && (signal || !backend.is_null()) && audit::ubpf_jit_safe(words);
+        if !signal || state.native().is_none() {
+            let entry = safe.then_some(vm).and_then(Vm::compile);
+            return_if!(
+                signal && entry.is_none(),
+                program_error(state, msg, UNSUPPORTED, false)
+            );
+            state.set_native(entry);
+        }
+        if signal {
+            state.signal_ready.store(true, Release);
+            return 0;
+        }
+        bits
+    };
+    let state = unsafe { &mut *p };
+    (state.async_bits, state.loaded) = (bits, true);
     0
 }
 
