@@ -1,68 +1,63 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::{check, elf::Object, Jit, Ptr, Vm};
-use core::ptr::{self, NonNull};
-
-unsafe extern "C" {
-    fn mmap(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
-        -> Option<NonNull<u8>>;
-    fn mprotect(addr: NonNull<u8>, len: usize, prot: i32) -> i32;
-    fn munmap(addr: NonNull<u8>, len: usize) -> i32;
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    fn __clear_cache(start: NonNull<u8>, end: NonNull<u8>);
-}
-
-pub struct Image(NonNull<[u8]>, pub u64);
-const RISCV: bool = cfg!(target_arch = "riscv64");
-const VENEER: usize = if RISCV { 24 } else { 16 };
-
-fn writable(len: usize) -> Option<Image> {
-    check(cfg!(target_os = "linux") && (1..=isize::MAX as usize).contains(&len))?;
-    let p = unsafe { mmap(ptr::null_mut(), len, 3, 0x22, -1, 0) }?; // RW, private anonymous
-    check(p.as_ptr() as isize != -1)?;
-    Some(Image(NonNull::slice_from_raw_parts(p, len), 0))
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        unsafe { munmap(self.0.cast(), self.0.len()) };
-    }
-}
+use super::{Jit, Ptr, Vm};
+#[cfg(target_os = "linux")]
+use bpftime_attach_common::linux::{flush_icache, mprotect, MappedRegion as Map};
+use core::ptr::copy_nonoverlapping as copy;
 
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 
-fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
-    bytes.get_mut(offset..)?.first_chunk_mut()
-}
+#[cfg(target_os = "linux")]
+pub struct Image(pub u64, #[allow(dead_code)] Map);
+#[cfg(not(target_os = "linux"))]
+pub struct Image(pub u64);
 
 impl Vm {
-    /// The input may be shared. It must remain readable through the private copy.
-    pub unsafe fn load_aot_object(&mut self, src: *const u8, len: usize) -> Jit {
+    #[cfg(not(target_os = "linux"))]
+    fn load_aot(&mut self, _: bool, _: usize, _: impl FnOnce(&mut [u8])) -> Jit {
+        self.image = None;
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_aot(&mut self, non_null: bool, len: usize, fill: impl FnOnce(&mut [u8])) -> Jit {
+        use super::{check, elf::Object};
+        use core::{mem::transmute, slice};
+        const RISCV: bool = cfg!(target_arch = "riscv64");
+        const VENEER: usize = if RISCV { 24 } else { 16 };
+        fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
+            bytes.get_mut(offset..)?.first_chunk_mut()
+        }
+        let slice = |map: &mut Map, len| unsafe { slice::from_raw_parts_mut(map.as_ptr(), len) };
+
         // Invalidate the entry on failure, but keep the old mapping alive through the copy.
         let _previous = self.image.take();
-        check(!src.is_null() && len >= 64)?;
+        check(non_null && (64..=isize::MAX as usize).contains(&len))?;
         // Never re-read shared bytes after checking their structure.
-        let copy = writable(len)?;
-        unsafe { ptr::copy_nonoverlapping(src, copy.0.cast().as_ptr(), len) };
-        let obj = Object::parse(unsafe { copy.0.as_ref() })?;
+        let mut copy_map = Map::writable(len).ok()?;
+        let input = slice(&mut copy_map, len);
+        fill(input);
+        let obj = Object::parse(input)?;
 
         let mut next = obj.text.len().checked_next_multiple_of(8)?;
         // Validate and apply each relocation just once, including on branch targets.
         let size = next.checked_add(obj.veneers().checked_mul(VENEER)?)?;
-        let mut image = writable(size)?;
+        check(size <= isize::MAX as usize)?;
+        let mut region = Map::writable(size).ok()?;
         // Only this private mapping is writable, and only until publication.
-        let bytes = unsafe { image.0.as_mut() };
+        let bytes = slice(&mut region, size);
         bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
+        let mut mask = 0;
         let offset = obj.relocate(|off, id, branch| {
             let (slot, addr) = self.helpers.target(id)?;
-            image.1 |= 1 << slot;
-            let dest = if branch {
+            mask |= 1 << slot;
+            let mut dest = off;
+            if branch {
                 let delta = next.checked_sub(off)?;
                 if RISCV {
                     check(delta < 0x7fff_f800)?;
                     // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
-                    *at(bytes, next)? = 0x0102_b283_0000_0297u64.to_le_bytes();
-                    *at(bytes, next + 8)? = 0x0000_0013_0002_8067u64.to_le_bytes();
+                    *at(bytes, next)? = 0x0000_0013_0002_8067_0102_b283_0000_0297u128.to_le_bytes();
                     let pair = at(bytes, off)?;
                     let imm = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64) << 52);
                     *pair = (u64::from_le_bytes(*pair) | imm).to_le_bytes();
@@ -74,29 +69,30 @@ impl Vm {
                     *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
                 }
                 next += VENEER;
-                next - 8
-            } else {
-                off
-            };
+                dest = next - 8;
+            }
             *at(bytes, dest)? = (addr as u64).to_le_bytes();
             Some(())
         })?;
-        let start = image.0.cast::<u8>();
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        unsafe {
-            __clear_cache(start, start.add(size))
-        };
-        // Publish the entry only after removing write access (PROT_READ | PROT_EXEC).
-        check(unsafe { mprotect(start, size, 5) } == 0)?;
-        let entry = unsafe { core::mem::transmute::<NonNull<u8>, Entry>(start.add(offset)) };
-        self.image = Some((image, entry));
-        Some(entry)
+        let start = region.as_ptr();
+        // Flush icache and drop write access (PROT_READ | PROT_EXEC) before publication.
+        unsafe { flush_icache(start as usize, size) };
+        check(unsafe { mprotect(start.cast(), size, 5) } == 0)?;
+        let entry = unsafe { transmute::<*mut u8, Entry>(start.add(offset)) };
+        Some(self.image.insert((Image(mask, region), entry)).1)
+    }
+
+    /// # Safety: If non-null, `src` must stay readable for `len` bytes through the private copy.
+    pub unsafe fn load_aot_object(&mut self, src: *const u8, len: usize) -> Jit {
+        let fill = |buf: &mut [u8]| unsafe { copy(src, buf.as_mut_ptr(), len) };
+        self.load_aot(!src.is_null(), len, fill)
     }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn load_text_and_large_text() {
+    use super::elf::Object;
     // ELF64 with one string table shared by sections and symbols.
     let mut elf = [0u8; 240 + 6 * 64];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -138,7 +134,7 @@ fn load_text_and_large_text() {
         super::with_vm(|vm| unsafe {
             assert_eq!(vm.register(14, c"helper", helper as Ptr), 0);
             let entry = vm.load_aot_object(bytes.as_ptr(), bytes.len());
-            assert_eq!(entry.map(|f| f(ptr::null_mut(), 41)), Some(42));
+            assert_eq!(entry.map(|f| f(core::ptr::null_mut(), 41)), Some(42));
             assert!(vm.load_aot_object(bytes.as_ptr(), 1).is_none());
             assert!(vm.image.is_none());
         });
