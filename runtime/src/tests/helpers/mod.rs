@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     map::dispatch,
     shm::{handler_manager, lock::ShmLock},
-    sys::{os::getpid, task::active as callback_active},
+    sys::{os::getpid, task::active as callback_active, EBUSY},
 };
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::{env, process, thread};
