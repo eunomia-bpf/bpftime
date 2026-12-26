@@ -144,7 +144,7 @@ use sys::{
 };
 type Ptr = *mut c_void;
 type Name = *const c_char;
-const INVALID: i32 = -sys::EINVAL as i32;
+pub const INVALID: i32 = -sys::EINVAL as i32;
 const MISSING: i32 = -sys::ENOENT as i32;
 // Consume each value before the next getenv. As in C, callers must keep
 // the environment stable during startup/reload.

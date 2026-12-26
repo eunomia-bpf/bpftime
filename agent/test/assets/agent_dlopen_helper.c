@@ -53,6 +53,17 @@ int main(int argc, char **argv)
 			continue;
 		}
 
+		if (step == 'o') {
+			/* Call dlopen from a shared library using caller $ORIGIN/sub RUNPATH. */
+			void *caller = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+			if (!caller)
+				return 76;
+			int (*open_rel)(void) = (int (*)(void))dlsym(caller, "bpftime_open_relative_target");
+			if (!open_rel || open_rel() != 11)
+				return 77;
+			puts("done");
+			continue;
+		}
 		if (step == 'n' || step == 'l') {
 			/* By bare name: found through this program's RUNPATH. */
 			const char *slash = strrchr(lib_path, '/');
