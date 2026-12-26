@@ -11,17 +11,12 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(linux_sampler)]
 pub(super) fn sampler(create: bool) -> Option<&'static bpftime_perf_event::Sampler> {
-    use bpftime_perf_event::Sampler;
-    static READY: AtomicU32 = AtomicU32::new(0);
-    static mut SLOT: core::mem::MaybeUninit<Sampler> = core::mem::MaybeUninit::zeroed();
-    #[inline(never)]
-    fn init() -> bool {
-        unsafe { (&raw mut SLOT).cast::<Sampler>().write(Sampler::empty()) };
-        true
+    static USED: AtomicBool = AtomicBool::new(false);
+    static SLOT: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
+    if create && !USED.load(Relaxed) {
+        USED.store(true, Release);
     }
-    let ok = READY.load(Acquire) == 2 || (create && init_once(&READY, || false, init));
-    let ptr = (&raw const SLOT).cast::<Sampler>();
-    ok.then(|| unsafe { &*ptr })
+    USED.load(Acquire).then_some(&SLOT)
 }
 
 #[cfg(linux_sampler)]
@@ -63,8 +58,7 @@ pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -
     return_if!(!active() || p.is_null(), forward(p));
     let mut a = Attr::default();
     let size = (unsafe { p.cast::<u32>().add(1).read_unaligned() }) as usize;
-    let len = if size == 0 { BASE } else { size };
-    unsafe { copy_attr(p, len, &mut a) };
+    unsafe { copy_attr(p, if size == 0 { BASE } else { size }, &mut a) };
     let counter = (a.config >> 32) as usize;
     let uprobe = a.ty == utils::UPROBE.read();
     return_if!(uprobe && kernel(), forward(p));

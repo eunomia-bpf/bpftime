@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_runtime::{bpftime_config, return_if, Dispatch, Ops, Points, Run, UPROBE_TYPES};
+use bpftime_runtime::{bpftime_config, return_if, Bss, Dispatch, Ops, Points, Run, UPROBE_TYPES};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 #[path = "darwin.rs"]
@@ -30,7 +30,7 @@ pub struct Manager {
 // Decision: single uninitialized ELF .bss slot for the process-wide Frida
 // manager; initialized once in register() and torn down by Ops::destroy so no
 // static constructor or heap wrapper is emitted.
-static mut MANAGER: MaybeUninit<Manager> = MaybeUninit::uninit();
+static MANAGER: Bss<MaybeUninit<Manager>> = Bss::new(MaybeUninit::uninit());
 
 /// # Safety
 /// Register once with a live attachment context.
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
         gum_module_registry_obtain();
     }
 
-    let m = (&raw mut MANAGER).cast::<Manager>();
+    let m = MANAGER.0.get().cast::<Manager>();
     let ops = Ops {
         attach: Some(arm),
         detach: Some(detach),

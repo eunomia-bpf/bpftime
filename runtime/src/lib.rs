@@ -120,7 +120,7 @@ pub use shm::{
     segment::{created as bpftime_created, state_mapping},
     session::{rules as async_rules, *},
 };
-pub use sys::lock::{init_once, lock, try_with, wait_while, wake};
+pub use sys::lock::{init_once, lock, try_with, wait_while, wake, Bss};
 pub use sys::platform::{
     bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
 };

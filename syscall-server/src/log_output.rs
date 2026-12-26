@@ -10,7 +10,6 @@ const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-use bpftime_runtime::LogRecord as Record;
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -22,14 +21,13 @@ pub struct Output<const N: usize> {
     standalone: bool,
     minimum: i32,
     staged: usize,
-    batch: [Record; N],
+    batch: [LogRecord; N],
 }
-static mut OUTPUT: Output<64> = Output::EMPTY;
+static OUTPUT: Bss<Output<64>> = Bss::new(Output::EMPTY);
 #[allow(unsafe_code)]
 fn with_output(f: impl FnOnce(&mut Output<64>)) {
     // Nested writes skip the batch. Only the winner borrows the buffer.
-    let output = &raw mut OUTPUT;
-    try_with(&BUSY, || f(unsafe { &mut *output }))
+    try_with(&BUSY, || f(unsafe { &mut *OUTPUT.0.get() }))
 }
 
 // The compiled logger probes stdout before accepting the configured sink.
@@ -55,7 +53,7 @@ impl<const N: usize> Output<N> {
         standalone: false,
         minimum: 0,
         staged: 0,
-        batch: [Record::EMPTY; N],
+        batch: [LogRecord::EMPTY; N],
     };
 
     fn open_log(&mut self, required: usize) -> Option<()> {
