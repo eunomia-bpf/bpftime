@@ -96,6 +96,7 @@ pub struct ThreadState {
     #[cfg(target_os = "linux")]
     pub(crate) stack: StackBounds,
     pub(crate) iter: *mut u8,
+    pub dlopen_state: usize,
 }
 pub(crate) struct Local {
     pub(crate) helpers: UnsafeCell<ThreadState>,

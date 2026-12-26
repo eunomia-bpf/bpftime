@@ -342,3 +342,51 @@ mod transformer {
         child.finish();
     }
 }
+
+#[test]
+fn dso_origin_runpath_dlopen() {
+    let _session = session();
+    let dir = env::temp_dir().join(format!("bpftime-origin-{}", process::id()));
+    let sub = dir.join("sub");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&sub).unwrap();
+    let _cleanup = DropGuard::new(dir.clone(), |d| {
+        let _ = fs::remove_dir_all(d);
+    });
+    let leaf = sub.join("libbpftime_origin_leaf.so");
+    fs::copy(TARGET, &leaf).unwrap();
+    let caller_c = dir.join("caller.c");
+    let caller_so = dir.join("libbpftime_origin_caller.so");
+    fs::write(
+        &caller_c,
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+__attribute__((constructor)) static void init_caller(void) {
+    (void)dlsym(RTLD_DEFAULT, "malloc");
+    (void)dlopen("libbpftime_nonexistent_origin_probe.so", RTLD_NOW | RTLD_LOCAL);
+}
+int bpftime_open_relative_target(void) {
+    void *h = dlopen("libbpftime_origin_leaf.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return -1;
+    int (*fn)(int) = (int (*)(int))dlsym(h, "bpftime_dlopen_target_func");
+    return fn ? fn(10) : -2;
+}
+"#,
+    )
+    .unwrap();
+    let status = process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wl,-rpath,$ORIGIN/sub", "-o"])
+        .arg(&caller_so)
+        .arg(&caller_c)
+        .arg("-ldl")
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed building $ORIGIN caller DSO");
+
+    A.attach(leaf.to_str().unwrap(), c"bpftime_dlopen_target_func");
+    let mut child = Helper::start(preloaded(HELPER, PRELOAD), &caller_so);
+    assert_eq!(A.hits(), 0);
+    child.step(b'o');
+    assert_eq!(A.hits(), 1);
+    child.finish();
+}
