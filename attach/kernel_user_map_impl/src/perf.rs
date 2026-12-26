@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::maps::*;
 use bpftime_attach_common::{linux::*, Addr as Ptr, Str};
-use bpftime_runtime::{return_if, MapAttr};
+use bpftime_runtime::{return_if, some_or_return, MapAttr};
 use bpftime_vm::{insn as I, Insn};
 use core::ptr::null_mut;
 use core::sync::atomic::{Ordering::*, *};
@@ -15,10 +15,7 @@ unsafe extern "C" {
     fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
 }
 type Registry = [(AtomicI32, AtomicPtr<core::ffi::c_void>); 64];
-const fn empty() -> Registry {
-    [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64]
-}
-static RINGS: Registry = empty();
+static RINGS: Registry = [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64];
 // Write-once keys. Failed creations are retryable in place.
 type Ring = Result<Ptr, i32>;
 fn ring(slots: &Registry, key: i32, make: impl FnOnce() -> Ring, free: impl FnOnce(Ptr)) -> Ring {
@@ -49,6 +46,7 @@ fn cold_registry_converges_and_releases_losers() {
     let freed = AtomicUsize::new(0);
     let make = || Ok((made.fetch_add(1, Relaxed) + 1) as Ptr);
     let free = |_| _ = freed.fetch_add(1, Relaxed);
+    let empty = || [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64];
     let registry = empty();
     std::thread::scope(|scope| {
         let workers = [(); 16].map(|_| {
@@ -112,8 +110,7 @@ pub(super) unsafe fn output(p: Ptr, buf: *const u8, size: usize) -> Result<(), i
             let fd = open(ring_id)?;
             let rb = user_ring_buffer__new(fd.as_raw(), null_mut());
             return_if!(!rb.is_null(), Ok(rb));
-            let e = errno();
-            Err(if e == 0 { -ENOMEM } else { -e })
+            Err(-Some(errno()).filter(|&e| e != 0).unwrap_or(ENOMEM))
         };
         let rb = ring(&RINGS, id, make, |p| user_ring_buffer__free(p))?;
         let dst = user_ring_buffer__reserve(rb, (size + 8) as u32);
@@ -129,14 +126,12 @@ pub(super) unsafe fn output(p: Ptr, buf: *const u8, size: usize) -> Result<(), i
 // PERF_EVENT_IOC_SET_BPF holds its own program reference until the event closes.
 static DAEMONS: [[AtomicI32; 2]; SLOTS] = [const { [const { AtomicI32::new(0) }; 2] }; SLOTS];
 pub(super) fn destroy(m: &Perf) {
-    let Some([event, owner]) = DAEMONS.get(m.slot as usize) else {
-        return;
-    };
+    let [event, owner] = some_or_return!(DAEMONS.get(m.slot as usize));
     let pid = owner.swap(0, AcqRel);
     return_if!(pid == 0);
-    let fd = event.load(Relaxed);
+    let (fd, same) = (event.load(Relaxed), pid == getpid());
     unsafe {
-        if pid == getpid() {
+        if same {
             ioctl_arg(fd, 0x2401, 0);
         }
         drop(OwnedFd::from_raw(fd));
@@ -156,8 +151,8 @@ struct LoadOpts {
 const _: () = assert!(size_of::<LoadOpts>() == 72);
 fn setup(slot: u32, id: i32) -> Option<i32> {
     let [event, owner] = DAEMONS.get(slot as usize)?;
-    let mut name = [0u8; 22];
-    name[..11].copy_from_slice(b"ku_perf_id_");
+    let perf = open(id).ok()?;
+    let mut name = *b"ku_perf_id_\0\0\0\0\0\0\0\0\0\0\0";
     let mut buf = core::fmt::NumBuffer::new();
     let digits = id.unsigned_abs().format_into(&mut buf).as_bytes();
     name.get_mut(11..11 + digits.len())?.copy_from_slice(digits);
@@ -165,32 +160,30 @@ fn setup(slot: u32, id: i32) -> Option<i32> {
     let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
     let info = [[0, 9], [CALLBACK as u32, 7]];
     let (prog_name, license) = (c"transporter".as_ptr(), c"GPL".as_ptr());
-    unsafe {
+    let mut opts = LoadOpts {
+        sz: size_of::<LoadOpts>(),
+        func_info: info.as_ptr().cast(),
+        func_info_cnt: info.len() as u32,
+        func_info_rec_size: size_of::<[u32; 2]>() as u32,
+        ..Default::default()
+    };
+    let (ev, ring_id) = unsafe {
         let fd = bpf_map_create(31, name.as_ptr().cast(), 0, 0, 1 << 20, null_mut());
         let rb = OwnedFd::from_raw(fd)?;
         let ring_id = query(rb.as_raw())?[1] as i32;
-        let perf = open(id).ok()?;
-        let fd = perf_event_open(&attr, 0, -1, -1, 8);
-        let ev = OwnedFd::from_raw(fd as i32)?;
+        let ev = OwnedFd::from_raw(perf_event_open(&attr, 0, -1, -1, 8) as i32)?;
         let btf = OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>(), null_mut()))?;
         let code = program(rb.as_raw(), perf.as_raw());
-        let mut opts = LoadOpts {
-            sz: size_of::<LoadOpts>(),
-            _meta: [0, 0, btf.as_raw() as u32, 0, 0, 0, 0, 0, 0, 0],
-            func_info: info.as_ptr().cast(),
-            func_info_cnt: info.len() as u32,
-            func_info_rec_size: size_of::<[u32; 2]>() as u32,
-            ..Default::default()
-        };
+        opts._meta[2] = btf.as_raw() as u32;
         let fd = bpf_prog_load(7, prog_name, license, code.as_ptr(), code.len(), &mut opts);
-        let program = OwnedFd::from_raw(fd)?;
+        let prog = OwnedFd::from_raw(fd)?;
         let e = ev.as_raw();
-        (ioctl_arg(e, 0x40042408, program.as_raw() as usize) >= 0 && ioctl_arg(e, 0x2400, 0) >= 0)
-            .then_some(())?;
-        event.store(ev.into_raw(), Relaxed);
-        owner.store(getpid(), Release);
-        Some(ring_id)
-    }
+        (ioctl_arg(e, 0x40042408, prog.as_raw() as usize) >= 0 && ioctl_arg(e, 0x2400, 0) >= 0)
+            .then_some((ev, ring_id))?
+    };
+    event.store(ev.into_raw(), Relaxed);
+    owner.store(getpid(), Release);
+    Some(ring_id)
 }
 // Fixed transporter BTF, one row per type. IDs 7 and 9 are callback and entry.
 #[repr(C, packed)]
@@ -215,8 +208,7 @@ fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
     // one record. The second byte encodes source:destination registers.
     let zero = I(0, 0, 0, 0);
     let mut code = [zero; CALLBACK + 20];
-    code[0] = I(0xbf, 0x16, 0, 0);
-    code[1] = I(0xb7, 1, 0, 0);
+    code[..2].copy_from_slice(&[I(0xbf, 0x16, 0, 0), I(0xb7, 1, 0, 0)]);
     for (i, insn) in code[2..BODY].iter_mut().enumerate() {
         *insn = I(0x7b, 0x1a, -8 * (i as i16 + 1), 0);
     }
