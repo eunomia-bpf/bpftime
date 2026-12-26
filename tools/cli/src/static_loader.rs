@@ -2,9 +2,8 @@
 //! Linux x86-64 startup for the launcher's own static child (no PT_INTERP).
 use super::{bootstrap_bytes, on_main_thread};
 use crate::{exit_code, inherited, merge_env, spawn, spawn_error, Vars, CHILD};
-use bpftime_runtime::elf;
-use bpftime_runtime::return_if;
-use bpftimetool::ffi::{frida_inject, peek, pt, spawn_setup, wait_raw, ACTIVE_PID};
+use bpftime_runtime::{elf, return_if};
+use bpftimetool::ffi::{frida_inject, peek, pt, spawn_setup, wait_status, ACTIVE_PID};
 use std::os::unix::{ffi::OsStrExt, fs::*, process::ExitStatusExt};
 use std::{env, ffi::CString, fs, io::Read, path::*, process::*, sync::atomic::Ordering};
 
@@ -18,26 +17,15 @@ fn unexpected(pid: i32) -> Option<ExitStatus> {
 }
 
 fn xstate(pid: i32, buf: &mut [u8], set: bool) -> Option<usize> {
-    let (op, mut iov) = (
-        if set { 0x4205 } else { 0x4204 },
-        std::io::IoSliceMut::new(buf),
-    );
+    let (op, mut iov) = (0x4204 + i32::from(set), std::io::IoSliceMut::new(buf));
     pt(pid, op, 0x202, &raw mut iov as usize).then_some(iov.len())
 }
 
 fn wait_child(pid: i32) -> Result<ExitStatus, &'static str> {
-    let mut raw = 0;
-    while wait_raw(pid, &mut raw) != pid {
-        let k = std::io::Error::last_os_error().kind();
-        return_if!(
-            k != std::io::ErrorKind::Interrupted,
-            Err("cannot wait for child")
-        );
+    let st = ExitStatus::from_raw(wait_status(pid).ok_or("cannot wait for child")?);
+    if st.stopped_signal().is_none() {
+        CHILD.store(0, Ordering::Relaxed);
     }
-    let st = ExitStatus::from_raw(raw);
-    st.stopped_signal()
-        .is_none()
-        .then(|| CHILD.store(0, Ordering::Relaxed));
     Ok(st)
 }
 
@@ -47,18 +35,18 @@ pub(crate) fn images(cmd: &Command, server: &Path) -> Option<CString> {
     let mut opt = fs::File::options();
     opt.read(true).custom_flags(0o4400);
     let reg = |p: &Path| {
-        let f = opt.open(p).ok()?;
-        f.metadata().ok()?.is_file().then_some(f)
+        opt.open(p)
+            .ok()
+            .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
     };
     let prog = cmd.get_program();
     let path = if prog.as_bytes().contains(&b'/') {
         PathBuf::from(prog)
     } else {
         let sp = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-        let ok = |c: &PathBuf| {
-            fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        };
-        env::split_paths(&sp).map(|d| d.join(prog)).find(ok)?
+        env::split_paths(&sp)
+            .map(|d| d.join(prog))
+            .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))?
     };
     let (file, mut hdr) = (reg(&path)?, [0; 64]);
     file.read_exact_at(&mut hdr, 0).ok()?;
@@ -71,10 +59,10 @@ pub(crate) fn images(cmd: &Command, server: &Path) -> Option<CString> {
         && raw.starts_with(elf::MAGIC)
         && !elf::wrong_arch(&raw)
         && elf::lookup(&raw, b"bpftime_syscall_server_main\0", true).is_some();
-    return_if!(!ok, {
+    if !ok {
         warn("using ordinary startup");
-        None
-    });
+        return None;
+    }
     CString::new(server.as_os_str().as_bytes()).ok()
 }
 
@@ -90,21 +78,16 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
     xs.truncate(if (512..65536).contains(&xn) { xn } else { 0 });
     let (entry, code) = (orig[16], orig[16] & !7);
     let sp = orig[19].checked_sub(144).map(|s| (s & !15) + 8);
-    if let Some((slot, oc, os)) = sp.and_then(|s| Some((s, peek(pid, code)?, peek(pid, s)?))) {
+    let both = |s| Some((s, peek(pid, 2, code)?, peek(pid, 2, s)?));
+    if let Some((slot, oc, os)) = sp.and_then(both) {
         let pre = format!("@{}:{slot}:", orig[19].saturating_add((argc + 2) * 8));
         let req = CString::new([pre.as_bytes(), server.as_bytes()].concat()).unwrap();
         _ = pt(pid, 5, slot, 0);
         ACTIVE_PID.store(pid, Ordering::Release);
-        let r = frida_inject(
-            true,
-            pid,
-            bootstrap_bytes(),
-            c"bpftime_frida_bootstrap",
-            &req,
-        );
+        let r = frida_inject(pid, bootstrap_bytes(), &req, true);
         ACTIVE_PID.store(0, Ordering::Release);
         r.err().inspect(|e| eprintln!("bpftime: injection: {e}"));
-        let (mut call, start) = ([0usize; 27], peek(pid, slot).unwrap_or(0));
+        let (mut call, start) = ([0usize; 27], peek(pid, 2, slot).unwrap_or(0));
         if start != 0 && pt(pid, 12, 0, call.as_mut_ptr() as usize) && call[21] != 0 {
             let mut trap = oc.to_ne_bytes();
             trap[entry - code] = 0xcc;
@@ -144,7 +127,7 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
         entries.push(c"BPFTIME_LOG_OUTPUT=".to_owned());
     }
     vars.push(("BPFTIME_GO_SECCOMP", "1".into()));
-    spawn_setup(&mut cmd, keep, merge_env(entries, &vars), true, false);
+    spawn_setup(&mut cmd, merge_env(entries, &vars), keep, 2);
     // The same GLib main thread must own the stopped child and its in-process bootstrap.
     let work = move || -> Result<i32, &'static str> {
         let Ok((mut child, _g)) = spawn(&mut cmd) else {
@@ -160,8 +143,7 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
             _ => unexpected(pid),
         };
         let wait = || child.wait().map_err(|_| "cannot wait for application");
-        let st = ex.map_or_else(wait, Ok)?;
-        Ok(exit_code(st))
+        Ok(exit_code(ex.map_or_else(wait, Ok)?))
     };
     on_main_thread(work).unwrap_or_else(|e| {
         warn(e);

@@ -6,7 +6,7 @@ use crate::json::Json::{self, Array, Bool, Null, Number, Object, Text};
 use crate::{ffi::snapshot, publish, Result};
 use bpftime_runtime::{bpftime_capacity, bpftime_possible_cpus, has_handler, live_fds, MapAttr};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{fs, path::Path};
@@ -14,7 +14,7 @@ use Definition::{Event, Link, Map, Program};
 
 pub(crate) enum Definition {
     Map(CString, MapAttr),
-    Program(CString, i32, Vec<u8>),
+    Program(CString, i32, Vec<u64>),
     Event(i32, i32, Option<CString>, u64, usize, bool),
     Link(i32, i32),
 }
@@ -22,13 +22,8 @@ pub type Plan = BTreeMap<i32, Definition>;
 
 // Reject unsupported map types and overflowing dimensions before publishing into SHM.
 fn validate(a: MapAttr) -> Result<MapAttr> {
-    let (k, v, m, lb) = (
-        a.key_size,
-        a.value_size,
-        a.max_ents,
-        cfg!(feature = "libbpf"),
-    );
-    let fits = m.checked_mul(v).is_some();
+    let (k, v, m) = (a.key_size, a.value_size, a.max_ents);
+    let (lb, fits) = (cfg!(feature = "libbpf"), m.checked_mul(v).is_some());
     let pcpu = || (bpftime_possible_cpus() as u32).checked_mul(v);
     let ok = match a.ty {
         1 => {
@@ -47,10 +42,8 @@ fn validate(a: MapAttr) -> Result<MapAttr> {
         _ => false,
     };
     // An empty array of maps can return key zero forever during iteration.
-    ensure!(
-        ok && m != 0 && (a.ty == 27 || v != 0),
-        "invalid map dimensions"
-    );
+    let ok = ok && m != 0 && (a.ty == 27 || v != 0);
+    ensure!(ok, "invalid map dimensions");
     Ok(a)
 }
 
@@ -94,15 +87,14 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
         "bpf_map_handler" => Map(val.cstring("name")?, map_attr(a)?),
         "bpf_prog_handler" => {
             let (ty, hex) = (a.num("type")?, a.text("insns")?);
-            let ok = ty >= 0 && a.num::<usize>("cnt")?.checked_mul(16) == Some(hex.len());
-            ensure!(
-                ok && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-                "bad insns"
-            );
-            let mut code = Vec::with_capacity(hex.len() / 2);
-            for off in (0..hex.len()).step_by(16) {
-                code.extend(u64::from_str_radix(&hex[off..off + 16], 16)?.to_be_bytes());
-            }
+            let ok = ty >= 0
+                && a.num::<usize>("cnt")?.checked_mul(16) == Some(hex.len())
+                && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            ensure!(ok, "bad insns");
+            let code = (0..hex.len())
+                .step_by(16)
+                .map(|o| Ok(u64::from_str_radix(&hex[o..o + 16], 16)?.to_be()))
+                .collect::<Result<_>>()?;
             if let Some(list) = a.get("attach_fds") {
                 let Array(xs) = list else {
                     return Err("attach_fds must be an array".into());
@@ -124,25 +116,26 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
                 return Err("expected enabled".into());
             };
             let name = key.map(|k| a.cstring(k)).transpose()?;
+            let (i, j) = (|k| a.num::<i64>(k), |k| a.num::<i32>(k));
+            let off = || a.optional("ref_ctr_off");
             let (id, v, aux) = match ty {
-                1 => (
-                    a.num("cpu")?,
-                    a.num::<i64>("config")? as u64,
-                    a.num::<i32>("sample_type")? as usize,
-                ),
-                2 => (a.num("pid")?, a.num::<i32>("tracepoint_id")? as u64, 0),
-                8 | 9 => (0, a.num("addr")?, a.optional("ref_ctr_off")?),
-                _ => (
-                    a.num("pid")?,
-                    a.num::<i64>("offset")?.try_into()?,
-                    a.optional("ref_ctr_off")?,
-                ),
+                1 => (a.num("cpu")?, i("config")? as u64, j("sample_type")? as _),
+                2 => (a.num("pid")?, j("tracepoint_id")? as u64, 0),
+                8 | 9 => (0, a.num("addr")?, off()?),
+                _ => (a.num("pid")?, i("offset")?.try_into()?, off()?),
             };
             Event(ty, id, name, v, aux, *en)
         }
         "bpf_link_handler" => Link(a.num("prog_fd")?, a.num("target_fd")?),
         _ => return Err("unsupported handler type".into()),
     })
+}
+
+pub(crate) fn import_file(path: &OsStr) -> Result<()> {
+    import(&fs::read_to_string(Path::new(path))?, None)
+}
+pub(crate) fn import_one(fd: i32, json: &OsStr) -> Result<()> {
+    import(json.to_str().ok_or("invalid JSON")?, Some(fd))
 }
 
 pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
@@ -158,10 +151,8 @@ pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
     let (mut plan, mut links, mut legacy) = (Plan::new(), BTreeSet::new(), BTreeMap::new());
     for (key, val) in items {
         let fd = key.parse::<i32>()?;
-        ensure!(
-            key == fd.to_string() && free(fd),
-            "invalid or occupied fd: {key}"
-        );
+        let ok = key == fd.to_string() && free(fd);
+        ensure!(ok, "invalid or occupied fd: {key}");
         let def = decode(&val, fd, &mut legacy)?;
         if let Link(p, t) = def {
             links.insert((p, t));
@@ -191,24 +182,19 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
             } else {
                 info(format_args!("find prog fd={fd} name={nm}"));
                 let mut a = object!["type" => ty, "cnt" => aux];
-                let hex: String = words
-                    .iter()
-                    .map(|w| format!("{:016x}", w.to_be()))
-                    .collect();
-                a.insert("insns".into(), Text(hex));
+                let hex = words.iter().map(|w| format!("{:016x}", w.to_be()));
+                a.insert("insns".into(), Text(hex.collect()));
                 ("bpf_prog_handler", a)
             };
             rec.insert("name".into(), Text(nm));
             out
         }
         2 => {
+            let a = object!["prog_fd" => ty, "target_fd" => id];
             info(format_args!(
                 "bpf_link_handler found at {fd}, link {ty} -> {id}"
             ));
-            (
-                "bpf_link_handler",
-                object!["prog_fd" => ty, "target_fd" => id],
-            )
+            ("bpf_link_handler", a)
         }
         4 => {
             info(format_args!("bpf_perf_event_handler found at {fd}"));
@@ -237,22 +223,16 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
     Ok(Object(rec))
 }
 
-pub(crate) fn export(path: &Path, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
-    ensure!(
-        bpftime_capacity() as i32 > 0 && !path.as_os_str().is_empty(),
-        "invalid export"
-    );
+pub(crate) fn export(path: &OsStr, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
+    let ok = bpftime_capacity() as i32 > 0 && !path.is_empty();
+    ensure!(ok, "invalid export");
     let mut rec = BTreeMap::new();
     for fd in live_fds() {
         rec.insert(fd.to_string(), encode(fd, &info)?);
     }
     let mut out = String::new();
-    if rec.is_empty() {
-        out.push_str("null");
-    } else {
-        Object(rec).write(&mut out, 0);
-    }
-    Ok(write_snapshot(path, out.as_bytes())?)
+    if rec.is_empty() { Null } else { Object(rec) }.write(&mut out, 0);
+    Ok(write_snapshot(Path::new(path), out.as_bytes())?)
 }
 
 fn write_snapshot(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -267,8 +247,8 @@ fn write_snapshot(path: &Path, data: &[u8]) -> io::Result<()> {
     }
     // Replace regular files atomically without replacing the symlink itself.
     let mut opts = fs::File::options();
-    let mode = if meta.is_some() { 0o600 } else { 0o666 };
-    opts.write(true).create_new(true).mode(mode);
+    let m = if meta.is_some() { 0o600 } else { 0o666 };
+    opts.write(true).create_new(true).mode(m);
     let mode = meta.map(|m| fs::Permissions::from_mode(m.permissions().mode() & 0o777));
     for i in 0..64 {
         let tmp = tgt.with_file_name(format!(".bpftime-export-{}-{i}", std::process::id()));
@@ -277,8 +257,8 @@ fn write_snapshot(path: &Path, data: &[u8]) -> io::Result<()> {
             r => r?,
         };
         let go = || -> io::Result<()> {
-            if let Some(p) = &mode {
-                f.set_permissions(p.clone())?;
+            if let Some(p) = mode {
+                f.set_permissions(p)?;
             }
             f.write_all(data)?;
             drop(f);

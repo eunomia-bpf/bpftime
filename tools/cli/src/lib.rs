@@ -13,21 +13,19 @@ use bpftime_kernel_user_map as _;
 use bpftime_trap as _;
 
 pub mod ffi;
+#[forbid(unsafe_code)]
 mod json;
+#[forbid(unsafe_code)]
 mod shm_json;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub use bpftime_runtime::bpftime_unpublish;
-use bpftime_runtime::{
-    attach_link, bpftime_capacity, bpftime_close, bpftime_global_shm_is_initialized, is_program,
-    return_if, set_event_enabled,
-};
+use bpftime_runtime::*;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 pub const LOG_INFO: i32 = 2;
 pub const LOG_WARN: i32 = 3;
@@ -50,13 +48,15 @@ pub fn is_option(arg: &OsStr) -> bool {
     }
 }
 
-pub fn is_help(b: &[u8]) -> bool {
+#[cfg(feature = "cli")]
+fn is_help(b: &[u8]) -> bool {
     b == b"-h" || b == b"--help" || b.starts_with(b"--help=")
 }
 
 // Split `--flag=value`, pushing `value` back onto the front of `args`.
 pub fn split_long<'a>(raw: &'a OsStr, args: &mut VecDeque<&'a OsStr>) -> &'a OsStr {
     let b = raw.as_bytes();
+    return_if!(!b.starts_with(b"--"), raw);
     let Some(i) = b.iter().position(|&c| c == b'=') else {
         return raw;
     };
@@ -73,9 +73,9 @@ pub fn parse_int(v: &OsStr) -> std::result::Result<i32, String> {
         [b'0', ..] => (8, &*s),
         _ => (10, &*s),
     };
-    let head = d.strip_prefix('-').unwrap_or(d);
-    let ok = head.chars().next().is_some_and(|c| c.is_digit(r));
-    let n = ok.then(|| i32::from_str_radix(d, r).ok()).flatten();
+    let n = i32::from_str_radix(d, r)
+        .ok()
+        .filter(|_| !d.starts_with('+'));
     n.ok_or_else(|| format!("invalid '{s}'"))
 }
 
@@ -111,25 +111,17 @@ pub(crate) fn publish(plan: &shm_json::Plan) -> Result<()> {
     };
     // Publish links last so endpoint handlers exist first; stable fd order lets rollback replay.
     let link = |(_, d): &(_, &shm_json::Definition)| matches!(d, Link(..));
-    let ord = plan
-        .iter()
-        .filter(|r| !link(r))
-        .chain(plan.iter().filter(link));
+    let (a, b) = (plan.iter().filter(|r| !link(r)), plan.iter().filter(link));
+    let ord = a.chain(b);
     for (i, (&fd, def)) in ord.clone().enumerate() {
-        let rc = match def {
-            Link(p, t) if *p >= 3 && *t >= 3 => attach_link(fd, *t, *p, None, 0),
-            Link(..) => -22,
-            _ => ffi::publish_raw(fd, def),
-        };
-        if let Event(.., en) = def {
-            if rc == fd {
-                set_event_enabled(fd, *en);
-            }
-        }
+        let rc = ffi::publish_raw(fd, def);
         if rc != fd {
             // Undo only earlier publications from this import batch.
             ord.take(i).for_each(|(&id, _)| bpftime_unpublish(id));
             return Err(io::Error::from_raw_os_error(-rc).into());
+        }
+        if let Event(.., en) = def {
+            set_event_enabled(fd, *en);
         }
     }
     #[cfg(feature = "verifier")]
@@ -140,168 +132,125 @@ pub(crate) fn publish(plan: &shm_json::Plan) -> Result<()> {
 }
 
 #[cfg(feature = "cli")]
-pub mod cli {
-    //! Slim command dispatch for `bpftimetool`, unified with `bpftime` error/help style.
-    use super::*;
-
-    fn range(v: &OsStr, min: u32, name: &str) -> Result<i32> {
-        let s = v.to_string_lossy();
-        let n = s.trim_ascii_start().parse::<u32>().ok();
-        let ok = n.filter(|n| (min..=i32::MAX as u32).contains(n));
-        ok.map(|n| n as i32)
-            .ok_or_else(|| format!("invalid {name} '{s}'").into())
+fn range(v: &OsStr, min: u32, name: &str) -> Result<i32> {
+    let s = v.to_string_lossy();
+    match s.trim_ascii_start().parse::<u32>() {
+        Ok(n) if n >= min && n <= i32::MAX as u32 => Ok(n as i32),
+        _ => Err(format!("invalid {name} '{s}'").into()),
     }
+}
 
-    fn usage(p: &str, sub: &str) -> String {
-        let c = if cfg!(feature = "cuda") {
-            ",run-on-cuda"
-        } else {
-            ""
-        };
-        match sub {
-            "run" => "Usage: run [--repeat N] [--type JIT|AOT|INTERPRET] ID DATA\n".into(),
-            "remove" => "Usage: remove [--prog ID]\n".into(),
-            _ => format!("Usage: {p} [-h|--help] {{export,import,load,remove,run{c}}} [ARGS...]\n"),
-        }
+#[cfg(feature = "cli")]
+fn tool_usage(p: &str, sub: &str) -> String {
+    match sub {
+        "run" => "Usage: run [--repeat N] [--type JIT|AOT|INTERPRET] ID DATA\n".into(),
+        "remove" => "Usage: remove [--prog ID]\n".into(),
+        _ if cfg!(feature = "cuda") => format!(
+            "Usage: {p} [-h|--help] {{export,import,load,remove,run,run-on-cuda}} [ARGS...]\n"
+        ),
+        _ => format!("Usage: {p} [-h|--help] {{export,import,load,remove,run}} [ARGS...]\n"),
     }
+}
 
-    fn run_cmd(
-        prog: &str,
-        args: &[&OsStr],
-        lvl: i32,
-        #[cfg(feature = "cuda")] cuda: fn(&std::ffi::CStr, &[i32; 7]) -> i32,
-    ) -> Result<i32> {
-        let Some((first, tail)) = args.split_first() else {
-            return Err("a command is required".into());
-        };
-        if is_help(first.as_bytes()) {
-            print!("{}", usage(prog, ""));
+// Slim command dispatch for `bpftimetool`, unified with `bpftime` error/help style.
+#[cfg(feature = "cli")]
+fn tool_cmd(p: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
+    use std::io::Write;
+    let lvl = bpftime_standalone::bpftime_setup_cli_logging();
+    let mut q: VecDeque<_> = args.iter().map(AsRef::as_ref).collect();
+    let first = q.pop_front().ok_or("a command is required")?;
+    if is_help(first.as_bytes()) {
+        print!("{}", tool_usage(p, ""));
+        return Ok(0);
+    }
+    let cmd = first.to_str().unwrap_or_default();
+    let ok = matches!(cmd, "export" | "import" | "load" | "remove" | "run")
+        || (cfg!(feature = "cuda") && cmd == "run-on-cuda");
+    ensure!(ok, "Unknown command: {cmd}");
+    let (mut pos, mut fd, mut n, mut mode) = (Vec::new(), None, None, None);
+    while let Some(raw) = q.pop_front() {
+        if is_help(raw.as_bytes()) {
+            print!("{}", tool_usage(p, cmd));
             return Ok(0);
         }
-        let cmd = first.to_str().unwrap_or_default();
-        let known = matches!(cmd, "export" | "import" | "load" | "remove" | "run")
-            || (cfg!(feature = "cuda") && cmd == "run-on-cuda");
-        ensure!(known, "Unknown command: {cmd}");
-        let (mut pos, mut prog_fd, mut rep, mut mode) = (Vec::new(), None, None, None);
-        let mut q = VecDeque::from(tail.to_vec());
-        while let Some(raw) = q.pop_front() {
-            if is_help(raw.as_bytes()) {
-                print!("{}", usage(prog, cmd));
+        if !is_option(raw) && (cmd != "run" || pos.len() < 2) {
+            pos.push(raw);
+            continue;
+        }
+        let k = split_long(raw, &mut q);
+        let mut val = || q.pop_front_if(|a| !is_option(a)).ok_or("Too few arguments");
+        match (cmd, k.to_str().unwrap_or_default()) {
+            ("remove", "--prog") if fd.is_none() => fd = Some(range(val()?, 0, "prog")?),
+            ("run", "--repeat" | "repeat") if n.is_none() => n = Some(range(val()?, 1, "repeat")?),
+            ("run", "--type" | "type") if mode.is_none() => mode = Some(val()?.to_string_lossy()),
+            _ => return Err(format!("Unknown argument: {}", raw.to_string_lossy()).into()),
+        }
+    }
+    let shm = |cr, f: &dyn Fn() -> Result<()>| -> Result<i32> {
+        open_shm(cr)?;
+        let Err(e) = f() else { return Ok(0) };
+        log(lvl, LOG_ERR, format_args!("{cmd}: {e}"));
+        Ok(255)
+    };
+    match (cmd, pos.as_slice()) {
+        ("export", [f]) => shm(false, &|| shm_json::export(f, |m| log(lvl, LOG_INFO, m))),
+        ("import", [f]) => shm(true, &|| shm_json::import_file(f)),
+        ("load", [fd, j]) => {
+            let fd = range(fd, 0, "id")?;
+            shm(true, &|| shm_json::import_one(fd, j))
+        }
+        ("remove", []) => {
+            let Some(fd) = fd else {
+                ffi::shm_ctl(-1);
                 return Ok(0);
-            }
-            let opt = is_option(raw);
-            if !opt && (cmd != "run" || pos.len() < 2) {
-                pos.push(raw);
-                continue;
-            }
-            let long = raw.as_bytes().starts_with(b"--");
-            let k = if long { split_long(raw, &mut q) } else { raw };
-            let mut val = || q.pop_front_if(|a| !is_option(a)).ok_or("Too few arguments");
-            match (cmd, opt, k.to_str().unwrap_or_default()) {
-                ("remove", true, "--prog") if prog_fd.is_none() => {
-                    prog_fd = Some(range(val()?, 0, "prog")?);
-                }
-                ("run", true, "--repeat") | ("run", false, "repeat") if rep.is_none() => {
-                    rep = Some(range(val()?, 1, "repeat")?);
-                }
-                ("run", true, "--type") | ("run", false, "type") if mode.is_none() => {
-                    mode = Some(val()?.to_string_lossy());
-                }
-                _ => return Err(format!("Unknown argument: {}", raw.to_string_lossy()).into()),
-            }
+            };
+            open_shm(false)?;
+            let up = |p| ffi::kill_pid(p, 0) == 0 || host_errno() != 3;
+            let busy = ffi::shm_pids(true).into_iter().flatten().any(up);
+            ensure!(!busy, "loader running");
+            ensure!(is_program(fd), "{fd} is not a program id");
+            bpftime_close(fd);
+            Ok(0)
         }
-        let shm = |cr, f: &dyn Fn() -> Result<()>| -> Result<i32> {
-            open_shm(cr)?;
-            let Err(e) = f() else { return Ok(0) };
-            log(lvl, LOG_ERR, format_args!("{cmd}: {e}"));
-            Ok(255)
-        };
-        match (cmd, pos.as_slice()) {
-            ("export", [f]) => shm(false, &|| {
-                shm_json::export(Path::new(*f), |m| log(lvl, LOG_INFO, m))
-            }),
-            ("import", [f]) => shm(true, &|| {
-                shm_json::import(&fs::read_to_string(Path::new(*f))?, None)
-            }),
-            ("load", [fd, j]) => {
-                let fd = range(fd, 0, "id")?;
-                shm(true, &|| {
-                    shm_json::import(j.to_str().ok_or("invalid JSON")?, Some(fd))
-                })
-            }
-            ("remove", []) => {
-                let Some(fd) = prog_fd else {
-                    ffi::shm_ctl(-1);
-                    return Ok(0);
-                };
-                open_shm(false)?;
-                let up = |p| {
-                    ffi::kill_pid(p, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(3)
-                };
-                let pids = ffi::shm_pids(true).unwrap_or_default();
-                ensure!(!pids.into_iter().any(up), "loader running");
-                ensure!(is_program(fd), "{fd} is not a program id");
-                bpftime_close(fd);
-                Ok(0)
-            }
-            ("run", [id, data]) => {
-                let (id, path, n) = (range(id, 0, "id")?, Path::new(*data), rep.unwrap_or(1));
-                let mode = match mode.as_deref() {
-                    None | Some("JIT") => "JIT",
-                    Some("AOT") => "AOT",
-                    Some("INTERPRET") => "INTERPRET",
-                    Some(v) => return Err(format!("invalid run type '{v}'").into()),
-                };
-                let mut out = io::stdout().lock();
-                write!(out, "Running eBPF program with id {id} and data in file ")?;
-                out.write_all(path.as_os_str().as_bytes())?;
-                writeln!(out, "\nRepeat N: {n} with run type {mode}")?;
-                drop(out);
-                ensure!(!path.is_dir(), "Data in file is a directory");
-                let mut buf = fs::read(path).map_err(|_| "Unable to open data in file")?;
-                open_shm(false)?;
-                ensure!(id < bpftime_capacity() as i32, "Invalid id {id} not exist");
-                let miss = format!("Invalid id {id} not a bpf program");
-                let (h, mut w, _) = ffi::snapshot(id, 3, &miss)?;
-                let t0 = std::time::Instant::now();
-                let val = ffi::exec_prog(id, &h, &mut w, &mut buf, n, mode)?;
-                let ns = t0.elapsed().as_nanos() / n as u128;
-                println!("Time taken: {ns} ns\nReturn value: {val}");
-                Ok(0)
-            }
-            #[cfg(feature = "cuda")]
-            ("run-on-cuda", [p, vals @ ..]) if matches!(vals.len(), 0 | 1 | 7) => {
-                let mut dims = [1; 7];
-                for (i, v) in vals.iter().enumerate() {
-                    dims[i] = range(v, 1, "dimension")?;
-                }
-                open_shm(false)?;
-                Ok(cuda(&std::ffi::CString::new(p.as_bytes())?, &dims))
-            }
-            _ => Err("Too few or extra arguments".into()),
+        ("run", [id, data]) => {
+            let (id, path, n) = (range(id, 0, "id")?, Path::new(*data), n.unwrap_or(1));
+            let mode = mode.as_deref().unwrap_or("JIT");
+            let ok = matches!(mode, "JIT" | "AOT" | "INTERPRET");
+            ensure!(ok, "invalid run type '{mode}'");
+            let mut out = io::stdout().lock();
+            write!(out, "Running eBPF program with id {id} and data in file ")?;
+            out.write_all(path.as_os_str().as_bytes())?;
+            writeln!(out, "\nRepeat N: {n} with run type {mode}")?;
+            drop(out);
+            ensure!(!path.is_dir(), "Data in file is a directory");
+            let mut buf = std::fs::read(path).map_err(|_| "Unable to open data in file")?;
+            open_shm(false)?;
+            ensure!(id < bpftime_capacity() as i32, "Invalid id {id} not exist");
+            let (val, ns) = ffi::exec(id, &mut buf, n, mode)?;
+            println!("Time taken: {ns} ns\nReturn value: {val}");
+            Ok(0)
         }
+        #[cfg(feature = "cuda")]
+        ("run-on-cuda", [p, vals @ ..]) if matches!(vals.len(), 0 | 1 | 7) => {
+            let mut dims = [1; 7];
+            for (d, v) in dims.iter_mut().zip(vals) {
+                *d = range(v, 1, "dimension")?;
+            }
+            open_shm(false)?;
+            let name = std::ffi::CString::new(p.as_bytes())?;
+            Ok(bpftime_nv_attach_impl::bpftime_cuda_run(&name, &dims))
+        }
+        _ => Err("Too few or extra arguments".into()),
     }
+}
 
-    pub fn main(
-        prog: &OsStr,
-        args: &[impl AsRef<OsStr>],
-        lvl: i32,
-        #[cfg(feature = "cuda")] cuda: fn(&std::ffi::CStr, &[i32; 7]) -> i32,
-    ) -> i32 {
-        let p = prog.to_string_lossy();
-        let list: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
-        run_cmd(
-            &p,
-            &list,
-            lvl,
-            #[cfg(feature = "cuda")]
-            cuda,
-        )
-        .unwrap_or_else(|e| {
-            eprint!("Error: {e}\n{}", usage(&p, ""));
-            1
-        })
-    }
+#[cfg(feature = "cli")]
+pub fn run_tool(prog: &OsStr, args: &[impl AsRef<OsStr>]) -> i32 {
+    let p = prog.to_string_lossy();
+    tool_cmd(&p, args).unwrap_or_else(|e| {
+        eprint!("Error: {e}\n{}", tool_usage(&p, ""));
+        1
+    })
 }
 
 #[cfg(all(test, feature = "verifier"))]
