@@ -13,7 +13,7 @@ use shm::segment;
 use sys::{platform, EFAULT, EINVAL, ENOTSUP};
 #[path = "ops.rs"]
 mod ops;
-pub(crate) use ops::walk_stack;
+pub(crate) use ops::{signal_helper, walk_stack};
 pub use ops::{with_backend_ops, Ops, Register, Run};
 use ops::{Backend, Message};
 const EXIST: i32 = -sys::EEXIST as i32;

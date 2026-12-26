@@ -126,8 +126,13 @@ impl Vm {
         };
     }
 
+    /// Resolve the same registered target used during relocation.
+    pub fn helper(&self, id: u32) -> Option<Ptr> {
+        self.helpers.target(Some(id)).map(|(_, addr)| addr as Ptr)
+    }
+
     // Slots are never reused. Replacing a helper invalidates its old slot.
-    pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
+    pub fn aot_signal_safe(&self, check: fn(u32, *const c_void) -> bool) -> bool {
         self.image.as_ref().is_some_and(|(image, _)| {
             // The bit above the slots marks the map-value callback, unsafe in a signal handler.
             let slots = &self.helpers.slots;
