@@ -336,9 +336,14 @@ pub unsafe fn rs_exec(
         pending.ret = None;
         let run_one = |prog: &ProgState| {
             let flags = hop_index.map_or(flags, |_| async_flags(prog));
-            if may_offload && unsafe { tail::offload(prog, hop_ctx, hop_len, hop_index, flags) } {
-                val = 0;
-                return 0;
+            if may_offload && hop_len <= 320 && (!hop_ctx.is_null() || hop_len == 0) {
+                let s = (hop_len > 0)
+                    .then(|| unsafe { core::slice::from_raw_parts(hop_ctx.cast(), hop_len) });
+                let n = hop_index.map(|_| unsafe { name_bytes(prog.name) });
+                if tail::offload(prog, n.unwrap_or(&[]), s.unwrap_or(&[]), hop_index, flags) {
+                    val = 0;
+                    return 0;
+                }
             }
             let (mut step_rc, mut ret) = (0, 0);
             if let Some(f) = prog.native() {
