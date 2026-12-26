@@ -14,42 +14,41 @@ unsafe extern "C" {
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
     fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
-    #[cfg(target_os = "linux")]
-    fn prctl(opt: i32, ...) -> i32;
-    #[cfg(target_os = "linux")]
-    static program_invocation_short_name: Args;
     #[cfg(target_os = "macos")]
     fn getprogname() -> Args;
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn prctl(opt: i32, ...) -> i32;
+    fn readlink(path: Args, buf: *mut u8, len: usize) -> isize;
+    static program_invocation_short_name: Args;
 }
 
 fn sym(handle: Ptr, symbol: &CStr) -> Ptr {
     unsafe { dlsym(handle, symbol.as_ptr()) }
 }
 
-unsafe fn bytes<'a>(p: Args) -> &'a [u8] {
-    return_if!(p.is_null(), &[]);
-    unsafe { CStr::from_ptr(p) }.to_bytes()
+unsafe fn cstr<'a>(p: Args) -> Option<&'a CStr> {
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
 }
 
 #[cfg(target_os = "linux")]
 fn read_exe(buf: &mut [u8]) -> &[u8] {
-    let path = c"/proc/self/exe".as_ptr();
-    let n = unsafe {
-        bpftime_attach_common::linux!(267, 78, -100isize, path, buf.as_mut_ptr(), buf.len(), 0, 0)
-    };
+    let n = unsafe { readlink(c"/proc/self/exe".as_ptr(), buf.as_mut_ptr(), buf.len()) };
     buf.get(..n as usize).unwrap_or_default()
 }
 
 fn skip_agent(argv: Option<&CStr>) -> bool {
+    let bytes = |p: Args| unsafe { cstr(p) }.map_or(&[][..], CStr::to_bytes);
     let cfg = unsafe { &*agent_config() };
     return_if!(cfg.invalid_process_filter, true);
-    let [allow, deny] =
-        [&cfg.allow_process, &cfg.deny_process].map(|s| unsafe { bytes(s.as_ptr()) });
+    let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|s| bytes(s.as_ptr()));
     return_if!(allow.is_empty() && deny.is_empty(), false);
     #[cfg(target_os = "linux")]
-    let fallback = || unsafe { bytes(program_invocation_short_name) };
+    let fallback = || bytes(unsafe { program_invocation_short_name });
     #[cfg(target_os = "macos")]
-    let fallback = || unsafe { bytes(getprogname()) };
+    let fallback = || bytes(unsafe { getprogname() });
     let name = argv.map_or_else(fallback, CStr::to_bytes);
     #[cfg(target_os = "linux")]
     return filtered(deny, allow, name, read_exe(&mut [0; 4096]));
@@ -62,36 +61,52 @@ static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
 fn dlopen_hook(ctx: Ptr, arm: bool) {
     // Zero-initialized in .bss: 0 means no hook installed, `id + 1` stores the active hook id.
-    static HOOK: AtomicI32 = AtomicI32::new(0);
-    unsafe extern "C" fn on_return(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let active = || matches!(ACTIVE.load(Acquire), pid if pid != 0 && pid == getpid());
-        return_if!(!active(), 0);
-        // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
-        run(UPDATING, || {
-            return_if!(!active(), 0);
-            bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))
-        });
+    static HOOKS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+    extern "C" fn on_dlopen(phase: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+        let phase = phase as usize;
+        let state = some_or_return!(unsafe { helper_tls().as_mut() }, 0);
+        let st = state.dlopen_state;
+        state.dlopen_state = [st | 1, st << 1, (st >> 1) & !1, 0][phase.min(3)];
+        let fire = phase == 3 || (phase == 2 && (st & 2) != 0 && state.dlopen_state == 0);
+        if fire && ACTIVE.load(Acquire) == getpid() {
+            // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
+            run(UPDATING, || {
+                return_if!(ACTIVE.load(Acquire) != getpid(), 0);
+                bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))
+            });
+        }
         0
     }
     return_if!(!cfg!(target_os = "linux") || ctx.is_null());
-    let raw = if arm { 0 } else { HOOK.swap(0, AcqRel) };
-    return_if!(arm && HOOK.load(Acquire) != 0);
-    return_if!(!arm && raw <= 0);
-    let mut target = null_mut();
-    if arm {
-        target = sym(null_mut(), c"dlopen");
-        if target.is_null() {
-            target = sym(usize::MAX as Ptr, c"dlopen");
+    with_backend_ops(ctx, 7, |ops, obj| {
+        let disarm = || {
+            let Some(detach) = ops.detach else { return };
+            for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
+                _ = unsafe { detach(obj, raw - 1) };
+            }
+        };
+        return_if!(!arm, disarm());
+        return_if!(HOOKS[0].load(Acquire) != 0);
+        let find = |s| {
+            core::ptr::NonNull::new(sym(null_mut(), s))
+                .map_or_else(|| sym(usize::MAX as Ptr, s), core::ptr::NonNull::as_ptr)
+        };
+        let open = find(c"dlopen");
+        return_if!(open.is_null());
+        // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
+        // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
+        let catch = find(c"_dl_catch_exception");
+        let specs: &[_] = if catch.is_null() {
+            &[(open, 7, 3)]
+        } else {
+            &[(open, 6, 0), (catch, 6, 1), (catch, 7, 2)]
+        };
+        let attach = some_or_return!(ops.attach);
+        for (i, &(target, ty, phase)) in specs.iter().enumerate() {
+            let id = unsafe { attach(obj, on_dlopen, phase as Ptr, target, ty) };
+            return_if!(id < 0, disarm());
+            HOOKS[i].store(id + 1, Release);
         }
-        return_if!(target.is_null());
-    }
-    with_backend_ops(ctx, 7, |ops, obj| match (arm, ops.attach, ops.detach) {
-        (false, _, Some(detach)) => _ = unsafe { detach(obj, raw - 1) },
-        (true, Some(attach), _) => match unsafe { attach(obj, on_return, ctx, target, 7) } {
-            id if id >= 0 => HOOK.store(id + 1, Release),
-            _ => {}
-        },
-        _ => {}
     });
 }
 
@@ -184,29 +199,26 @@ fn refresh(_data: &[u8]) -> i32 {
 fn initialize(ctx: Ptr) -> bool {
     return_if!(ctx.is_null(), false);
     // Registration and initial arming share exclusive access to the new context.
-    #[allow(unused_unsafe)]
-    unsafe {
-        #[cfg(feature = "bpftime_frida")]
-        return_if!(bpftime_frida::register(ctx) < 0, false);
-        #[cfg(feature = "bpftime_inline_hook")]
-        return_if!(bpftime_inline_hook::register(ctx) < 0, false);
-        #[cfg(feature = "bpftime_trap")]
-        return_if!(bpftime_trap::register(ctx) < 0, false);
-        #[cfg(feature = "cuda")]
-        return_if!(bpftime_cuda_factory(ctx).is_null(), false);
-        #[cfg(feature = "rocm")]
-        return_if!(bpftime_rocm_register(ctx) < 0, false);
-        #[cfg(target_os = "linux")]
-        return_if!(bpftime_trace_register(ctx) < 0, false);
-    }
+    #[cfg(feature = "bpftime_frida")]
+    return_if!(unsafe { bpftime_frida::register(ctx) } < 0, false);
+    #[cfg(feature = "bpftime_inline_hook")]
+    return_if!(unsafe { bpftime_inline_hook::register(ctx) } < 0, false);
+    #[cfg(feature = "bpftime_trap")]
+    return_if!(unsafe { bpftime_trap::register(ctx) } < 0, false);
+    #[cfg(feature = "cuda")]
+    return_if!(unsafe { bpftime_cuda_factory(ctx) }.is_null(), false);
+    #[cfg(feature = "rocm")]
+    return_if!(unsafe { bpftime_rocm_register(ctx) } < 0, false);
+    #[cfg(target_os = "linux")]
+    return_if!(unsafe { bpftime_trace_register(ctx) } < 0, false);
     return_if!(arm(ctx) != 0, false);
 
     // A shared PID slot can survive execve. Start the trace once per new context,
     // including a first attach deferred until a refresh finds shared memory.
     #[cfg(target_os = "linux")]
     unsafe {
-        bpftime_trace_start();
-    }
+        bpftime_trace_start()
+    };
     // Only mutate process environment during single-threaded preload startup.
     if !bpftime_agent_injected.load(Acquire) {
         unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
@@ -265,16 +277,12 @@ fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_control(data: Args) {
-    dispatch_control(
-        (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) }),
-        false,
-    );
+    dispatch_control(unsafe { cstr(data) }, false);
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
-    let data = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
-    *resident = dispatch_control(data, true).into();
+    *resident = dispatch_control(unsafe { cstr(data) }, true).into();
 }
 
 // Only the winning initializer may publish a context.
@@ -323,14 +331,6 @@ extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_f
         install_syscall_hook(hook);
         start_agent(Some(c""));
     }
-}
-
-#[cfg(feature = "cuda")]
-#[no_mangle]
-unsafe extern "C" fn __cudaRegisterFatBinary(fatbin: Ptr) -> Ptr {
-    let orig = sym(usize::MAX as Ptr, c"__cudaRegisterFatBinary");
-    return_if!(orig.is_null(), null_mut());
-    unsafe { core::mem::transmute::<Ptr, unsafe extern "C" fn(Ptr) -> Ptr>(orig)(fatbin) }
 }
 
 #[cfg(all(feature = "rocm", not(test)))]

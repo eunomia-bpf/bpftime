@@ -66,7 +66,6 @@ const READY: u8 = 2;
 const UPDATING: u8 = 3;
 const EXITING: u8 = 4;
 const BUSY: i32 = 1;
-const INVALID: i32 = -22;
 
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicI32 = AtomicI32::new(0);
