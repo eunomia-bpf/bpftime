@@ -14,18 +14,20 @@ static SLOTS: [Slot; 1024] = [const { Slot(AtomicUsize::new(0), AtomicUsize::new
 fn futex(op: usize, value: usize) {
     // A short relative wait also covers a denied/lost wake. Always recheck
     // the release flag on return (including EINTR, EAGAIN and timeout).
-    let ts = [0usize, 5_000_000];
-    let addr = WAKE.as_ptr() as usize;
-    let args = [addr, op, value, ts.as_ptr() as usize, 0, 0];
-    unsafe { sys(Futex, args) };
+    let (ts, addr) = ([0usize, 5_000_000], WAKE.as_ptr() as usize);
+    unsafe { sys(Futex, [addr, op, value, ts.as_ptr() as usize, 0, 0]) };
 }
 
 unsafe extern "C" fn park(_: i32, _: usize, context: *const u8) {
     let tid = unsafe { sys(Tid, [0; 6]) } as usize;
     if let Some(slot) = SLOTS.iter().find(|s| s.0.load(Acquire) == tid) {
         // SAFETY: SA_SIGINFO supplies the aligned kernel ucontext_t.
-        let offset = abi::SIGNAL_PC[ARM as usize];
-        let pc = unsafe { context.add(offset).cast::<usize>().read() };
+        let pc = unsafe {
+            context
+                .add(abi::SIGNAL_PC[ARM as usize])
+                .cast::<usize>()
+                .read()
+        };
         slot.1.store(pc, Release);
         while WAKE.load(Acquire) == 0 {
             futex(abi::FUTEX_WAIT_PRIVATE, 0);
@@ -45,12 +47,10 @@ type SigAction = [usize; 4];
 fn action(sig: usize, new: Option<&SigAction>) -> Result<SigAction> {
     let (mut old, set) = ([0; 4], new.map_or(0, |a| a.as_ptr() as usize));
     let args = [sig, set, old.as_mut_ptr() as usize, abi::SIGSET_SIZE, 0, 0];
-    for _ in 0..3 {
-        if unsafe { sys(Action, args) } == 0 {
-            return Ok(old);
-        }
-    }
-    Err(abi::EOPNOTSUPP)
+    (0..3)
+        .any(|_| unsafe { sys(Action, args) } == 0)
+        .then_some(old)
+        .ok_or(abi::EOPNOTSUPP)
 }
 
 fn install(top: usize) -> Result<(usize, SigAction)> {
@@ -77,8 +77,10 @@ fn install(top: usize) -> Result<(usize, SigAction)> {
 
 fn now() -> Result<usize> {
     let mut ts = [0usize; 2];
-    let args = [1, ts.as_mut_ptr() as usize, 0, 0, 0, 0];
-    ensure!(unsafe { sys(Clock, args) } == 0, abi::EOPNOTSUPP);
+    ensure!(
+        unsafe { sys(Clock, [1, ts.as_mut_ptr() as usize, 0, 0, 0, 0]) } == 0,
+        abi::EOPNOTSUPP
+    );
     Ok(ts[0].wrapping_mul(1_000_000_000).wrapping_add(ts[1]))
 }
 
@@ -115,10 +117,8 @@ fn status(path: &CStr, field: &[u8], radix: u32) -> Result<usize> {
         Ok(dup)
     };
     super::each_line(path, scan).map_err(|_| abi::EBUSY)?;
-    number(
-        maps::unique_field(len.and_then(|n| raw.get(..n)), dup)?,
-        radix,
-    )
+    let slice = maps::unique_field(len.and_then(|n| raw.get(..n)), dup)?;
+    number(slice, radix)
 }
 
 // /proc/<tid>/status reports the individual task's signal mask.
@@ -133,6 +133,7 @@ fn blocked(mut tid: usize, sig: usize) -> Result<bool> {
     Ok(status(name, b"SigBlk:", 16)? & (1 << (sig - 1)) != 0)
 }
 
+#[derive(Default)]
 struct Round {
     pid: usize,
     me: usize,
@@ -148,23 +149,27 @@ impl Round {
     }
 
     fn invite(&mut self, tid: usize) -> Result<()> {
-        let mut slots = SLOTS.iter().take(self.used);
-        if slots.any(|s| s.0.load(Relaxed) == tid) {
+        if SLOTS
+            .get(..self.used)
+            .ok_or(abi::EOPNOTSUPP)?
+            .iter()
+            .any(|s| s.0.load(Relaxed) == tid)
+        {
             return Ok(());
         }
         let slot = SLOTS.get(self.used).ok_or(abi::EOPNOTSUPP)?;
         // Never queue a signal already known to be blocked. A racing mask
         // change after this check is covered by the same drain as late entry.
-        if blocked(tid, self.sig).map_err(|_| abi::EBUSY)? {
+        ensure!(!blocked(tid, self.sig).map_err(|_| abi::EBUSY)?, {
             self.masked = true;
-            return Err(abi::EBUSY);
-        }
+            abi::EBUSY
+        });
         slot.1.store(0, Relaxed);
         slot.0.store(tid, Release);
-        if self.signal(tid, self.sig) != 0 {
+        ensure!(self.signal(tid, self.sig) == 0, {
             slot.0.store(0, Relaxed);
-            return Err(abi::EBUSY);
-        }
+            abi::EBUSY
+        });
         self.used += 1;
         Ok(())
     }
@@ -173,8 +178,7 @@ impl Round {
         let (mut seen, mut found_self, mut buf) = (0, false, [0u8; 2048]);
         loop {
             ensure!(now()? < self.deadline, abi::EBUSY);
-            let args = [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0];
-            let n = unsafe { sys(Tasks, args) };
+            let n = unsafe { sys(Tasks, [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]) };
             if n == 0 {
                 ensure!(found_self, abi::EOPNOTSUPP);
                 return Ok(seen);
@@ -231,16 +235,16 @@ impl Round {
         // Every successful send owns its slot until thread death or kernel
         // signal return. LEAVING alone still permits execution in our DSO.
         for slot in SLOTS.iter().take(self.used) {
-            let tid = slot.0.load(Acquire) & !LEAVING;
-            if tid == 0 {
-                continue;
-            }
-            loop {
-                let dead = self.signal(tid, 0) == abi::ESRCH;
-                let leaving = slot.0.load(Acquire) & LEAVING != 0;
-                let clear = !dead && leaving && blocked(tid, self.sig) == Ok(false);
-                if lifecycle::drained(dead, leaving, clear) {
-                    break;
+            let mut tid = slot.0.load(Acquire) & !LEAVING;
+            while tid != 0 {
+                let (dead, lv) = (
+                    self.signal(tid, 0) == abi::ESRCH,
+                    slot.0.load(Acquire) & LEAVING != 0,
+                );
+                if lifecycle::drained(dead, lv, !dead && lv && blocked(tid, self.sig) == Ok(false))
+                {
+                    tid = 0;
+                    continue;
                 }
                 pause(drain_by)?;
             }
@@ -259,10 +263,13 @@ impl Round {
         for _ in 0..16 {
             (self.masked, _) = (false, WAKE.store(0, Release));
             let ready = self.park_all(lo, hi);
-            let lower = |s| action(s, None).is_ok_and(|a| a[0] == 0);
-            if self.masked && (37..self.sig).rev().any(lower) {
-                return Err(abi::EBUSY);
-            }
+            ensure!(
+                !(self.masked
+                    && (37..self.sig)
+                        .rev()
+                        .any(|s| action(s, None).is_ok_and(|a| a[0] == 0))),
+                abi::EBUSY
+            );
             if !matches!(ready, Ok(false) | Err(abi::EBUSY)) {
                 return ready.and_then(|_| (f.take().ok_or(abi::EBUSY)?)());
             }
@@ -299,22 +306,19 @@ pub fn with_quiesced_threads(
     let mut round = Round {
         pid: pid as usize,
         me: me as usize,
-        sig: 0,
         deadline,
-        used: 0,
-        masked: false,
+        ..Default::default()
     };
     loop {
-        let err = |e| {
-            if top < 64 && e != abi::EIO {
-                abi::EBUSY
-            } else {
-                e
-            }
-        };
         let (sig, old) = install(top)
             .inspect_err(|&e| QUIESCE_LOCK.store(e == abi::EIO, Release))
-            .map_err(err)?;
+            .map_err(|e| {
+                if top < 64 && e != abi::EIO {
+                    abi::EBUSY
+                } else {
+                    e
+                }
+            })?;
         (round.sig, round.masked) = (sig, false);
         let res = round.settle(start, end, &mut commit);
         let retry = round.masked && res.is_err() && sig > 37 && now().is_ok_and(|t| t < deadline);

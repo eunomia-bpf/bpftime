@@ -61,10 +61,10 @@ pub unsafe fn map(hint: usize, size: usize, exact: bool) -> Result<usize> {
     let flags = abi::DARWIN_MAP_PRIVATE_ANON;
     let addr = unsafe { mmap(hint, size, abi::RW as i32, flags, -1, 0) };
     ensure!(addr != usize::MAX, abi::ENOMEM);
-    if !abi::accepted_address(addr, hint, exact) {
+    ensure!(abi::accepted_address(addr, hint, exact), {
         unsafe { unmap(addr, size) };
-        return Err(abi::ENOMEM);
-    }
+        abi::ENOMEM
+    });
     Ok(addr)
 }
 
@@ -76,15 +76,11 @@ impl Vm {
     fn region(&self, mut addr: usize) -> Result<(usize, usize, usize)> {
         let (mut size, mut depth, mut count) = (0, u32::MAX, 32);
         let mut info = [MaybeUninit::<u32>::uninit(); 32];
-        let data = info.as_mut_ptr().cast();
-        let task = unsafe { mach_task_self_ };
-        let query = self.query;
-        let rc = unsafe { query(task, &mut addr, &mut size, &mut depth, data, &mut count) };
+        let (data, task) = (info.as_mut_ptr().cast(), unsafe { mach_task_self_ });
+        let rc = unsafe { (self.query)(task, &mut addr, &mut size, &mut depth, data, &mut count) };
         ensure!(rc == 0 && count > 0 && size != 0, abi::EOPNOTSUPP);
-        // The first returned natural_t is the current protection mask.
-        let flags = unsafe { info[0].assume_init() };
         let end = addr.checked_add(size).ok_or(abi::ERANGE)?;
-        Ok((addr, end, flags as usize))
+        Ok((addr, end, unsafe { info[0].assume_init() } as usize))
     }
 
     fn perms(&self, addr: usize, len: usize) -> Result<usize> {
@@ -106,31 +102,23 @@ impl Vm {
     // A target in the shared cache must also spare the complete VM regions
     // containing the resolved callees, even under symbol interposition.
     fn spares_callees(&self, p: &abi::VerifiedProtect) -> bool {
-        let code = [
-            self.protect_fn as *const (),
-            self.query as *const (),
-            self.invalidate as *const (),
-        ];
-        code.into_iter().all(|pc| {
-            self.region(pc as usize).is_ok_and(|(lo, hi, _)| {
-                lo <= pc as usize && abi::page_disjoint(p.addr(), p.size(), lo, hi, self.page)
+        let ok = |pc| {
+            self.region(pc).is_ok_and(|(lo, hi, _)| {
+                lo <= pc && abi::page_disjoint(p.addr(), p.size(), lo, hi, self.page)
             })
-        })
+        };
+        ok(self.protect_fn as usize) && ok(self.query as usize) && ok(self.invalidate as usize)
     }
 
     pub unsafe fn protect(&self, p: abi::VerifiedProtect) -> i32 {
         let (addr, size, flags) = (p.addr(), p.size(), p.flags());
-        if flags & 4 == 0 && !self.spares_callees(&p) {
+        if (flags & 4 == 0 && !self.spares_callees(&p))
+            || (self.apply(&p, false) != 0 && (flags & 2 == 0 || self.apply(&p, true) != 0))
+        {
             return abi::EACCES;
         }
-        if self.apply(&p, false) != 0 && (flags & 2 == 0 || self.apply(&p, true) != 0) {
-            return abi::EACCES;
-        }
-        let observed = self.perms(addr, size).unwrap_or(0);
-        if let Some(mask) = abi::revert(flags, observed) {
-            if let Ok(back) = protection(addr, size, mask, self.page) {
-                self.apply(&back, false);
-            }
+        if let Some(mask) = abi::revert(flags, self.perms(addr, size).unwrap_or(0)) {
+            let _ = protection(addr, size, mask, self.page).map(|b| self.apply(&b, false));
             return abi::EACCES;
         }
         0
@@ -141,9 +129,10 @@ pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
     vm()?.perms(addr, len)
 }
 
-pub unsafe fn candidates(pc: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
+pub unsafe fn candidates(pc: usize, len: usize, page: usize) -> Result<super::Cands> {
     let vm = vm()?;
     ensure!(vm.perms(pc, len)? == abi::RX, abi::EOPNOTSUPP);
+    let rx = vm.region(pc).map_or((pc, pc + len), |(lo, hi, _)| (lo, hi));
     let (mut low, end) = layout::search(pc, ARM);
     let (mut out, mut count) = ([0; 64], 0);
     while low < end {
@@ -152,15 +141,13 @@ pub unsafe fn candidates(pc: usize, len: usize, page: usize) -> Result<([usize; 
         ensure!(next > low, abi::EOPNOTSUPP);
         low = next;
     }
-    Ok((out, count))
+    Ok((out, count, rx))
 }
 
 pub unsafe fn single_threaded() -> bool {
     false
 }
 
-pub unsafe fn mask_signals(_: &mut u64) -> Result<()> {
-    Err(abi::EOPNOTSUPP)
+pub unsafe fn sigmask(_: usize, _: &u64, _: usize) -> i32 {
+    abi::EOPNOTSUPP
 }
-
-pub unsafe fn restore_signals(_: u64) {}

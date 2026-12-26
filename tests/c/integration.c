@@ -51,11 +51,12 @@ static void saved_return_pc_test(void) {
 }
 
 __attribute__((noinline, optimize("no-omit-frame-pointer")))
-static uint64_t resolve_target(uint64_t depth) {
-    uint64_t out = depth;
-    __asm__ volatile("" : "+r"(out) : : "memory");
+static uint64_t resolve_target(uint64_t depth, uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t s8) {
+    uint64_t out = depth + (s8 & 0);
+    __asm__ volatile("" : "+r"(out) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7), "r"(s8) : "memory");
     if (out > 0) {
-        uint64_t child = resolve_target(out - 1);
+        uint64_t child = resolve_target(out - 1, a1, a2, a3, a4, a5, a6, a7, s8);
         __asm__ volatile("" : "+r"(child) : : "memory");
         return child + 1;
     }
@@ -145,7 +146,7 @@ static pthread_t res_main_tid;
 
 __attribute__((noinline))
 static uint64_t call_resolve_target_2(void) {
-    uint64_t r = resolve_target(2);
+    uint64_t r = resolve_target(2, 1, 2, 3, 4, 5, 6, 7, 8);
     __asm__ volatile("" : "+r"(r) : : "memory");
     return r;
 }
@@ -216,7 +217,7 @@ static void resolve_return_pc_test(void) {
         res_entered = res_left = 0;
         res_stub = 0;
         assert(ih_attach((void *)resolve_target, &opts, &site) == 0);
-        assert(resolve_target(2) == 2);
+        assert(resolve_target(2, 1, 2, 3, 4, 5, 6, 7, 8) == 2);
         assert(res_entered == 3 && res_left == 3 && res_stub != 0);
         assert(ih_resolve_return_pc(res_stub, 0, &cur) == res_stub && cur == SIZE_MAX);
         assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);

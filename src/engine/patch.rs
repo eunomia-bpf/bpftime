@@ -1,4 +1,11 @@
 //! Emission into bounded slots. Only the OS layer writes executable memory.
+macro_rules! check {
+    ($ok:expr, $e:expr) => {
+        if !$ok {
+            return Err($e);
+        }
+    };
+}
 use super::{aarch64 as arm, delta, hotpatch, layout, thunk, window, write, x86, Error, Result};
 
 /// A validated write plan. The original bytes in `saved[..len]` start
@@ -15,12 +22,11 @@ pub struct Patch {
 
 /// The decoder supplies a complete boundary. Atomic windows must match exactly.
 pub fn length(decoded: usize, needed: usize, padding: usize) -> Result<usize> {
-    if decoded < needed || needed == 0 || decoded > 32 || padding > 32 - decoded {
-        return Err(Error::Unsupported);
-    }
-    if needed != 5 && decoded != needed {
-        return Err(Error::Unsupported);
-    }
+    check!(
+        decoded >= needed && needed != 0 && decoded <= 32 && padding <= 32 - decoded,
+        Error::Unsupported
+    );
+    check!(needed == 5 || decoded == needed, Error::Unsupported);
     Ok(decoded + padding)
 }
 
@@ -29,9 +35,7 @@ pub fn length(decoded: usize, needed: usize, padding: usize) -> Result<usize> {
 pub fn continuation(code: &mut [u8]) -> Result<()> {
     let prefix = [0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x8d, 0xa4, 0x24, 136, 0, 0, 0];
     write(code, 116, &prefix)?;
-    if window(code, 116, 12)? != prefix {
-        return Err(Error::Validation);
-    }
+    check!(window(code, 116, 12)? == prefix, Error::Validation);
     Ok(())
 }
 
@@ -56,9 +60,10 @@ pub fn indirect(code: &mut [u8], target: u64) -> Result<()> {
     let jmp = [0xff, 0x25, 0, 0, 0, 0];
     write(code, 0, &jmp)?;
     write(code, 6, &target.to_le_bytes())?;
-    if window(code, 0, 6)? != jmp || window(code, 6, 8)? != target.to_le_bytes() {
-        return Err(Error::Validation);
-    }
+    check!(
+        window(code, 0, 6)? == jmp && window(code, 6, 8)? == target.to_le_bytes(),
+        Error::Validation
+    );
     Ok(())
 }
 
@@ -66,18 +71,14 @@ fn minimum(input: &[u8], before: &[u8], pc: usize, skip: usize, live: bool) -> R
     let pad = before.len();
     Ok(if pad != 0 {
         hotpatch::validate(before, input, pc as u64)?;
-        if skip != 0 {
-            return Err(Error::Unsupported);
-        }
+        check!(skip == 0, Error::Unsupported);
         2
     } else if live {
         let len = x86::decode(input)?.len;
-        if len < 5 {
-            return Err(Error::Unsupported);
-        }
-        if len > 8 || (pc & 7) + len > 8 {
-            return Err(Error::Unsupported);
-        }
+        check!(
+            (5..=8).contains(&len) && (pc & 7) + len <= 8,
+            Error::Unsupported
+        );
         len
     } else {
         5
@@ -85,10 +86,7 @@ fn minimum(input: &[u8], before: &[u8], pc: usize, skip: usize, live: bool) -> R
 }
 
 fn landing(src: &[u8]) -> Result<usize> {
-    if window(src, 0, 4)? == [0xf3, 0x0f, 0x1e, 0xfa] {
-        return Ok(4);
-    }
-    Ok(0)
+    Ok(usize::from(window(src, 0, 4)? == [0xf3, 0x0f, 0x1e, 0xfa]) * 4)
 }
 
 /// Plan an Intel patch from a 32-byte entry window. Pass an empty
@@ -115,13 +113,12 @@ pub fn intel(
     write(&mut saved, 0, before)?;
     write(&mut saved, pad, window(input, 0, b.consumed)?)?;
     emit(input, pc, dst, &mut b, body)?;
-    if !layout::reachable(at as u64, base as u64, false) {
-        return Err(Error::Range);
-    }
+    check!(
+        layout::reachable(at as u64, base as u64, false),
+        Error::Range
+    );
     let word = delta(base as u64, (at + 5) as u64, 32)? as u32;
-    if live && pad == 0 && len != needed {
-        return Err(Error::Unsupported);
-    }
+    check!(!(live && pad == 0 && len != needed), Error::Unsupported);
     Ok(Patch {
         at,
         len,
@@ -143,10 +140,13 @@ pub fn arm64(
     let (skip, pac) = arm::landing(words)?;
     let at = target.checked_add(4 * skip).ok_or(Error::Range)?;
     let old = *words.get(skip).ok_or(Error::Invalid)?;
-    if live && old != 0xd503201f && old & 0x7c000000 != 0x14000000 && old & 0xffe0001f != 0xd4200000
-    {
-        return Err(Error::Unsupported);
-    }
+    check!(
+        !live
+            || old == 0xd503201f
+            || old & 0x7c000000 == 0x14000000
+            || old & 0xffe0001f == 0xd4200000,
+        Error::Unsupported
+    );
     let pc = at as u64;
     let next = pc.checked_add(4).ok_or(Error::Range)?;
     let dst = base.checked_add(128).ok_or(Error::Range)? as u64;
@@ -195,9 +195,10 @@ fn finish(
     x86::validate(input, pc as u64, dst, b)?;
     let jump = window(body, 4 + b.len, 5)?;
     let i = x86::decode(jump)?;
-    if i.len != 5 || x86::target(jump, tail, i)? != resume {
-        return Err(Error::Validation);
-    }
+    check!(
+        i.len == 5 && x86::target(jump, tail, i)? == resume,
+        Error::Validation
+    );
     Ok(())
 }
 
@@ -206,9 +207,10 @@ fn arm_body(old: u32, pc: u64, next: u64, dst: u64, body: &mut [u8]) -> Result<(
     let internal = (t == Some(pc)) & branch_class(old);
     if old & 0x3b000000 == 0x18000000 {
         let addr = t.ok_or(Error::Unsupported)?;
-        if addr.saturating_add(16) > pc && addr < next {
-            return Err(Error::Unsupported);
-        }
+        check!(
+            !(addr.saturating_add(16) > pc && addr < next),
+            Error::Unsupported
+        );
     }
     let new = if internal {
         old
@@ -226,16 +228,11 @@ fn emit_word(new: u32, dst: u64, next: u64, body: &mut [u8]) -> Result<()> {
     let tail = dst.checked_add(4).ok_or(Error::Range)?;
     write(body, 0, &new.to_le_bytes())?;
     write(body, 4, &arm::branch(tail, next)?.to_le_bytes())?;
-    let read = |off| -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            window(body, off, 4)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?,
-        ))
-    };
-    if arm::target(read(4)?, tail) != Some(next) || read(0)? != new {
-        return Err(Error::Validation);
-    }
+    let read = |off| word_at(body, off);
+    check!(
+        arm::target(read(4)?, tail) == Some(next) && read(0)? == new,
+        Error::Validation
+    );
     Ok(())
 }
 
@@ -261,18 +258,14 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
     } else {
         page.base.checked_add(c).ok_or(Error::Range)?
     } as u64;
-    let Some(front) = bytes.get_mut(a..b) else {
-        return Err(Error::Capacity);
-    };
+    let front = bytes.get_mut(a..b).ok_or(Error::Capacity)?;
     if page.plan.mode == 0 {
         entry(front, pc, page.site, page.entry, page.machine, dest)?;
     } else {
         let stub = thunk::fast(page.machine, pc, page.site, page.entry, dest)?;
         write(front, 0, &stub)?;
     }
-    let Some(body) = bytes.get_mut(c..d) else {
-        return Err(Error::Capacity);
-    };
+    let body = bytes.get_mut(c..d).ok_or(Error::Capacity)?;
     if page.got {
         if page.machine == 62 {
             indirect(body, dest)?;
@@ -285,25 +278,11 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
         let input = window(source, pad, 32)?;
         intel(input, before, page.target, concurrent, page.base, body)?
     } else {
-        if page.target & 3 != 0 {
-            return Err(Error::Invalid);
-        }
+        check!(page.target & 3 == 0, Error::Invalid);
         let words = [
-            u32::from_le_bytes(
-                window(source, 0, 4)?
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            ),
-            u32::from_le_bytes(
-                window(source, 4, 4)?
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            ),
-            u32::from_le_bytes(
-                window(source, 8, 4)?
-                    .try_into()
-                    .map_err(|_| Error::Invalid)?,
-            ),
+            word_at(source, 0)?,
+            word_at(source, 4)?,
+            word_at(source, 8)?,
         ];
         arm64(words, page.target, concurrent, page.base, body)?
     };
@@ -311,12 +290,10 @@ pub fn synthesize(page: &Page, bytes: &mut [u8], source: &[u8]) -> Result<Option
 }
 
 fn mask_qword(orig: u64, jump: u64, shift: usize, len: usize) -> Result<u64> {
-    if len < 5 {
-        return Err(Error::Unsupported);
-    }
-    if shift > 3 || len > 8 || shift + len > 8 {
-        return Err(Error::Unsupported);
-    }
+    check!(
+        (5..=8).contains(&len) && shift <= 3 && shift + len <= 8,
+        Error::Unsupported
+    );
     let mask = u64::MAX >> (8 * (8 - len));
     Ok((orig & !(mask << (8 * shift))) | ((jump & mask) << (8 * shift)))
 }
@@ -343,14 +320,16 @@ pub fn replacement(p: &Patch, restore: bool, arm: bool) -> [u8; 32] {
         return p.saved;
     }
     let mut bytes = [0x90; 32];
-    let off = if arm { 0 } else { 1 };
-    let word = p.word.to_le_bytes();
+    let off = usize::from(!arm);
     if !arm {
         bytes[0] = 0xe9;
     }
-    bytes[off] = word[0];
-    bytes[off + 1] = word[1];
-    bytes[off + 2] = word[2];
-    bytes[off + 3] = word[3];
+    bytes[off..off + 4].copy_from_slice(&p.word.to_le_bytes());
     bytes
+}
+
+fn word_at(b: &[u8], off: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(
+        window(b, off, 4)?.try_into().map_err(|_| Error::Invalid)?,
+    ))
 }

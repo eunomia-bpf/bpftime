@@ -1,4 +1,11 @@
 //! ELF64 little-endian loaded-image parsing; all reads stay in supplied segments.
+macro_rules! check {
+    ($ok:expr, $e:expr) => {
+        if !$ok {
+            return Err($e);
+        }
+    };
+}
 use super::{window, Error, Result};
 
 #[derive(Clone, Copy)]
@@ -43,16 +50,9 @@ mod loaded {
             segment(s.bytes, s.address, address, len)
         }
         pub fn read(self, address: u64, len: usize) -> Result<&'a [u8]> {
-            let mut i = 0;
-            loop {
-                if i >= N {
-                    return Err(Error::Invalid);
-                }
-                if let Ok(bytes) = self.part(i, address, len) {
-                    return Ok(bytes);
-                }
-                i += 1;
-            }
+            (0..N)
+                .find_map(|i| self.part(i, address, len).ok())
+                .ok_or(Error::Invalid)
         }
         fn pointer(self, p: u64) -> Result<u64> {
             if self.read(p, 1).is_ok() {
@@ -68,9 +68,7 @@ mod loaded {
             let (mut hash, mut gnu, mut pltrel) = (0, 0, 7);
             let mut pos = 0;
             loop {
-                if pos >= 4096 * 16 {
-                    return Err(Error::Invalid);
-                }
+                check!(pos < 4096 * 16, Error::Invalid);
                 let d = window(dynamic, pos, 16)?;
                 let v = u64at(d, 8)?;
                 match u64at(d, 0)? {
@@ -103,9 +101,10 @@ mod loaded {
             (jmp, jmpsz, rela, relasz): (u64, usize, u64, usize),
             name: &[u8],
         ) -> Result<u64> {
-            if sym == 0 || strtab == 0 || strsz == 0 || pltrel != 7 {
-                return Err(Error::Invalid);
-            }
+            check!(
+                sym != 0 && strtab != 0 && strsz != 0 && pltrel == 7,
+                Error::Invalid
+            );
             let limit = if hash != 0 {
                 u32at(self.read(hash, 8)?, 4)? as u64
             } else {
@@ -113,9 +112,7 @@ mod loaded {
             };
             if gnu != 0 {
                 let h = self.read(gnu, 16)?;
-                if u32at(h, 0)? == 0 || u32at(h, 8)? == 0 {
-                    return Err(Error::Invalid);
-                }
+                check!(u32at(h, 0)? != 0 && u32at(h, 8)? != 0, Error::Invalid);
             }
             let query = (sym, limit, self.read(strtab, strsz)?, name);
             if let Some(slot) = self.search(jmp, jmpsz, query)? {
@@ -132,9 +129,7 @@ mod loaded {
             if size == 0 {
                 return Ok(None);
             }
-            if !table_size(size) {
-                return Err(Error::Capacity);
-            }
+            check!(table_size(size), Error::Capacity);
             let (sym, limit, strings, name) = query;
             let table = self.read(address, size)?;
             let mut i = 0;
@@ -160,14 +155,16 @@ mod loaded {
 
 /// ELF64 program-header descriptor; the loader owns the referenced memory.
 pub fn headers(h: &[u8]) -> Result<(usize, u16)> {
-    if h.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1]) || window(h, 54, 2)? != [56, 0] {
-        return Err(Error::Unsupported);
-    }
+    check!(
+        h.get(..6) == Some(&[0x7f, b'E', b'L', b'F', 2, 1]) && window(h, 54, 2)? == [56, 0],
+        Error::Unsupported
+    );
     let count = u16::from_le_bytes(window(h, 56, 2)?.try_into().map_err(|_| Error::Invalid)?);
     let offset = usize::try_from(u64at(h, 32)?).map_err(|_| Error::Range)?;
-    if count > 32 || count == 0 || offset & 7 != 0 || offset > 1048576 {
-        return Err(Error::Capacity);
-    }
+    check!(
+        count <= 32 && count != 0 && offset & 7 == 0 && offset <= 1048576,
+        Error::Capacity
+    );
     Ok((offset, count))
 }
 
@@ -196,13 +193,11 @@ impl Phdr {
     }
 
     pub fn readable_slot(&self, base: usize, slot: u64) -> bool {
-        if self.kind != 1 || self.flags & 4 == 0 {
-            return false;
-        }
-        match (base as u64).checked_add(self.vaddr) {
-            Some(at) => super::got::contains(at, self.memsz, slot),
-            None => false,
-        }
+        self.kind == 1
+            && self.flags & 4 != 0
+            && (base as u64)
+                .checked_add(self.vaddr)
+                .is_some_and(|at| super::got::contains(at, self.memsz, slot))
     }
 }
 

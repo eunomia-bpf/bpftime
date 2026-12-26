@@ -54,20 +54,20 @@ pub fn validate(
     b: &[u8],
 ) -> Result<()> {
     if machine == 62 {
-        if window(b, 0, 16)? != X86
-            || window(b, 16, 8)? != site.to_le_bytes()
-            || window(b, 24, 6)? != [0xff, 0x25, 0, 0, 0, 0]
-            || window(b, 30, 8)? != dispatch.to_le_bytes()
-        {
+        let ok = window(b, 0, 16)? == X86
+            && window(b, 16, 8)? == site.to_le_bytes()
+            && window(b, 24, 6)? == [0xff, 0x25, 0, 0, 0, 0]
+            && window(b, 30, 8)? == dispatch.to_le_bytes();
+        if !ok {
             return Err(Error::Validation);
         }
         instructions(b)?;
     } else if machine == 183 {
-        if window(b, 0, 32)? != ARM
-            || window(b, 32, 8)? != site.to_le_bytes()
-            || window(b, 40, 8)? != dispatch.to_le_bytes()
-            || window(b, 64, 12)? != TAIL
-        {
+        let ok = window(b, 0, 32)? == ARM
+            && window(b, 32, 8)? == site.to_le_bytes()
+            && window(b, 40, 8)? == dispatch.to_le_bytes()
+            && window(b, 64, 12)? == TAIL;
+        if !ok {
             return Err(Error::Validation);
         }
         let branch = u32::from_le_bytes(window(b, 76, 4)?.try_into().map_err(|_| Error::Invalid)?);

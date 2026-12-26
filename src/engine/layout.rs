@@ -4,14 +4,9 @@ use super::{Error, Result};
 
 /// Return the half-open byte range within the trampoline page.
 pub fn slot(page: usize, index: usize) -> Result<(usize, usize)> {
-    if index >= 2 || page < 4096 {
-        return Err(Error::Capacity);
-    }
-    if index == 0 {
-        Ok((0, 128))
-    } else {
-        Ok((128, 512))
-    }
+    (index < 2 && page >= 4096)
+        .then_some([(0, 128), (128, 512)][index.min(1)])
+        .ok_or(Error::Capacity)
 }
 
 /// Return the page-aligned start and byte length covering the write.
@@ -49,15 +44,8 @@ pub fn hole(low: usize, high: usize, pc: usize, page: usize, arm: bool) -> Optio
     let mask = page - 1;
     let first = larger(low, page).checked_add(mask)? & !mask;
     let last = high.checked_sub(page)? & !mask;
-    if first > last {
-        return None;
-    }
     let at = smaller(larger(pc & !mask, first), last);
-    if reachable(pc as u64, at as u64, arm) {
-        Some(at)
-    } else {
-        None
-    }
+    (first <= last && reachable(pc as u64, at as u64, arm)).then_some(at)
 }
 
 /// Read the kernel-provided key/value pairs without trusting the final pair.
@@ -84,7 +72,6 @@ pub(crate) fn larger(a: usize, b: usize) -> usize {
         b
     }
 }
-
 pub(crate) fn smaller(a: usize, b: usize) -> usize {
     if a < b {
         a
@@ -108,8 +95,5 @@ pub fn candidate(
     low: usize,
     high: usize,
 ) -> usize {
-    match hole(low, high, pc, page, arm) {
-        Some(at) => super::maps::rank(out, n, pc, at),
-        None => n,
-    }
+    hole(low, high, pc, page, arm).map_or(n, |at| super::maps::rank(out, n, pc, at))
 }

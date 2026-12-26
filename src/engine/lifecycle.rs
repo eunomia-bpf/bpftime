@@ -52,7 +52,7 @@ pub const IH_INT_ONLY: u64 = 16;
 pub const IH_STACK_FRAME: u64 = 32;
 
 /// Immutable decisions made before reserving any resources.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Plan {
     pub live: bool,
     pub hotpatch: bool,
@@ -102,13 +102,11 @@ pub fn plan(target: usize, flags: u64, got: bool, arm: bool) -> Result<Plan> {
 /// A failed permission restore can follow a visible store. Keep ownership
 /// through the handle until a quiescent restore succeeds.
 pub fn published(written: bool, restored: bool) -> Option<State> {
-    if !written {
-        None
-    } else if restored {
-        Some(State::Enabled)
+    written.then_some(if restored {
+        State::Enabled
     } else {
-        Some(State::Disabled)
-    }
+        State::Disabled
+    })
 }
 
 pub fn toggle(
@@ -116,24 +114,19 @@ pub fn toggle(
     request: Option<Event>,
     active: usize,
 ) -> core::result::Result<State, i32> {
-    let event = match request {
-        Some(e) => e,
-        None => Event::Reclaim {
-            quiescent: true,
-            active,
-        },
-    };
-    let next = match decode(value) {
-        Ok(current) => transition(current, event),
-        Err(e) => Err(e),
-    };
-    match next {
-        Ok(state) => Ok(state),
-        Err(_) => match event {
-            Event::Reclaim { .. } => Err(-16),
-            _ => Err(-22),
-        },
-    }
+    let event = request.unwrap_or(Event::Reclaim {
+        quiescent: true,
+        active,
+    });
+    decode(value)
+        .and_then(|c| transition(c, event))
+        .map_err(|_| {
+            if matches!(event, Event::Reclaim { .. }) {
+                -16
+            } else {
+                -22
+            }
+        })
 }
 
 /// Exclusive means a single thread or all siblings parked outside the window.
@@ -165,10 +158,12 @@ pub fn finish(
     result: core::result::Result<i32, i32>,
 ) -> (bool, core::result::Result<i32, i32>) {
     use super::abi::EIO;
-    let status = match (clean, result) {
-        (false, Ok(0)) => Ok(EIO),
-        (false, Err(_)) => Err(EIO),
-        _ => result,
-    };
-    (!clean, status)
+    (
+        !clean,
+        match (clean, result) {
+            (false, Ok(0)) => Ok(EIO),
+            (false, Err(_)) => Err(EIO),
+            _ => result,
+        },
+    )
 }

@@ -2,8 +2,6 @@
 
 use core::{
     arch::global_asm,
-    ffi::c_void,
-    ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 use std::{
@@ -85,19 +83,19 @@ static ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static LEAVES: AtomicUsize = AtomicUsize::new(0);
 static CONTROL_RETURNS: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "C" fn entry(_: *mut Context, _: *mut c_void) {
+extern "C" fn entry(_: &mut Context, _: usize) {
     ENTRIES.fetch_add(1, Relaxed);
 }
-unsafe extern "C" fn leave(ctx: *mut Context, _: *mut c_void) {
-    if (*ctx).retval == 101 {
+extern "C" fn leave(ctx: &mut Context, _: usize) {
+    if ctx.retval == 101 {
         CONTROL_RETURNS.fetch_add(1, Relaxed);
     }
     LEAVES.fetch_add(1, Relaxed);
 }
-unsafe extern "C" fn replace(ctx: *mut Context, _: *mut c_void) {
-    if (*ctx).args[0] == 200 {
-        (*ctx).override_value = 999;
-        (*ctx).overridden = 1;
+extern "C" fn replace(ctx: &mut Context, _: usize) {
+    if ctx.args[0] == 200 {
+        ctx.override_value = 999;
+        ctx.overridden = 1;
     }
 }
 
@@ -128,9 +126,9 @@ fn live_probes_under_load() {
             entry: Some(entry),
             leave: Some(leave),
             replace: Some(replace),
-            user: ptr::null_mut(),
+            user: 0,
         };
-        let mut site = ptr::null_mut();
+        let mut site = SiteHandle::NONE;
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicUsize::new(0));
         let before = unsafe { (call as *const [u8; 12]).read() };
@@ -153,30 +151,30 @@ fn live_probes_under_load() {
             wait_until(|| ready.load(Acquire) == 4);
             let entries = ENTRIES.load(Relaxed);
             let leaves = LEAVES.load(Relaxed);
-            let rc = unsafe { ih_attach(call as *mut c_void, &opts, &raw mut site) };
+            let rc = attach_site(call as usize, &opts, &mut site);
             assert_eq!(rc, 0, "ih_attach({name}) failed");
             wait_until(|| ENTRIES.load(Relaxed) > entries && LEAVES.load(Relaxed) > leaves);
             unsafe {
                 let returns = CONTROL_RETURNS.load(Relaxed);
                 assert_eq!(call(200), 999);
-                assert_eq!(ih_set_leave(site, None), 0);
+                assert_eq!(set_leave_site(site, None), 0);
                 assert_eq!(call(100), 101);
                 assert_eq!(CONTROL_RETURNS.load(Relaxed), returns);
-                assert_eq!(ih_detach(site), 0);
+                assert_eq!(detach_site(site), 0);
                 assert_eq!(call(200), 201);
-                assert_eq!(ih_set_leave(site, Some(leave)), 0);
-                assert_eq!(ih_enable(site), 0);
+                assert_eq!(set_leave_site(site, Some(leave)), 0);
+                assert_eq!(enable_site(site), 0);
                 assert_eq!(call(200), 999);
                 assert_eq!(call(100), 101);
                 assert_eq!(CONTROL_RETURNS.load(Relaxed), returns + 1);
-                assert_eq!(ih_detach(site), 0);
+                assert_eq!(detach_site(site), 0);
             }
         }
         for w in workers {
             w.join().unwrap();
         }
         unsafe {
-            assert_eq!(ih_reclaim_quiescent(site), 0);
+            assert_eq!(reclaim_quiescent_site(site), 0);
             assert_eq!((call as *const [u8; 12]).read(), before);
             assert_eq!(call(200), 201);
         }

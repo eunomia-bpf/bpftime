@@ -82,10 +82,10 @@ pub unsafe fn map(hint: usize, size: usize, fixed: bool) -> Result<usize> {
     let ret = unsafe { sys(Sys::Map, args) };
     ensure!(ret >= 0, ret as i32);
     // Older kernels may ignore MAP_FIXED_NOREPLACE and honor only the hint.
-    if !abi::accepted_address(ret as usize, hint, fixed) {
+    ensure!(abi::accepted_address(ret as usize, hint, fixed), {
         unsafe { unmap(ret as usize, size) };
-        return Err(abi::ENOMEM);
-    }
+        abi::ENOMEM
+    });
     Ok(ret as usize)
 }
 
@@ -151,10 +151,10 @@ fn with_proc<T>(path: &CStr, read: impl FnOnce(usize) -> Result<T>) -> Result<T>
 /// retrying `EINTR` and skipping overlong path tails past the prefix buffer.
 fn each_line(path: &CStr, visit: impl FnMut(&[u8], bool) -> Result<bool>) -> Result<()> {
     with_proc(path, |fd| {
-        let step = |b: &mut [u8; 512]| unsafe {
-            sys(Sys::Read, [fd, b.as_mut_ptr() as usize, 512, 0, 0, 0])
-        };
-        each_line_read(step, visit)
+        each_line_read(
+            |b| unsafe { sys(Sys::Read, [fd, b.as_mut_ptr() as usize, 512, 0, 0, 0]) },
+            visit,
+        )
     })
 }
 
@@ -170,15 +170,18 @@ fn each_line_read(
         }
         ensure!(n >= 0, n as i32);
         if n == 0 {
-            if used != 0 || trunc {
-                visit(line.get(..used).ok_or(abi::ENOSPC)?, trunc)?;
-            }
-            return Ok(());
+            return if used != 0 || trunc {
+                visit(line.get(..used).ok_or(abi::ENOSPC)?, trunc).map(|_| ())
+            } else {
+                Ok(())
+            };
         }
         let mut rest = chunk.get(..n as usize).ok_or(abi::ENOSPC)?;
         while !rest.is_empty() {
-            let nl = rest.iter().position(|&c| c == b'\n');
-            let at = nl.map_or(rest.len(), |i| i + 1);
+            let at = rest
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(rest.len(), |i| i + 1);
             let (part, tail) = rest.split_at_checked(at).ok_or(abi::ENOSPC)?;
             rest = tail;
             if maps::push_line(&mut line, &mut used, &mut trunc, part) {
@@ -196,13 +199,11 @@ fn each_line_read(
 // mappings differ only in BTI. Missing or truncated metadata fails closed.
 #[cfg(any(target_arch = "aarch64", test))]
 fn guarded(line: &[u8], at: usize, target: &mut bool, trunc: bool) -> Result<Option<bool>> {
-    if let Some(flags) = line.strip_prefix(b"VmFlags:") {
-        if *target {
-            ensure!(!trunc, abi::ENOSPC);
-            return Ok(Some(
-                flags.split(u8::is_ascii_whitespace).any(maps::bti_token),
-            ));
-        }
+    if let Some(flags) = line.strip_prefix(b"VmFlags:").filter(|_| *target) {
+        ensure!(!trunc, abi::ENOSPC);
+        return Ok(Some(
+            flags.split(u8::is_ascii_whitespace).any(maps::bti_token),
+        ));
     } else if maps::parse_line(line).is_some() {
         *target = maps::next_vma(*target, maps::lookup(line, at, 1).is_ok())?;
     }
@@ -231,24 +232,26 @@ pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
     found.ok_or(abi::EOPNOTSUPP)
 }
 
-pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
-    let (mut out, mut n, mut low, mut cov) = ([0; 64], 0, 0, target);
+pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<super::Cands> {
+    let (mut out, mut n, mut low, mut cov, mut rx) = ([0; 64], 0, 0, target, (target, target));
     let end = target.checked_add(len).ok_or(abi::EOPNOTSUPP)?;
     each_line(c"/proc/self/maps", |line, _| {
         if let Some((a, z, p)) = maps::parse_line(line) {
             cov = maps::cover(cov, end, a, z, p, abi::RX);
+            if p == abi::RX && a <= target && target < z {
+                rx = (a, z);
+            }
             n = layout::candidate(&mut out, n, target, page, ARM, low, a);
             low = layout::larger(low, z);
         }
         Ok(false)
     })?;
     ensure!(target < end && cov == end, abi::EOPNOTSUPP);
-    Ok((out, n))
+    Ok((out, n, rx))
 }
 
 unsafe fn aux_value(key: usize) -> Result<usize> {
-    let mut data = [0usize; 128];
-    let bytes = core::mem::size_of_val(&data);
+    let (mut data, bytes) = ([0usize; 128], 128 * size_of::<usize>());
     let n = with_proc(c"/proc/self/auxv", |fd| loop {
         let rc = unsafe { sys(Sys::Read, [fd, data.as_mut_ptr() as usize, bytes, 0, 0, 0]) };
         if rc != abi::EINTR {
@@ -283,15 +286,9 @@ pub unsafe fn single_threaded() -> bool {
     res.is_ok() && found && ok
 }
 
-pub unsafe fn mask_signals(old_mask: &mut u64) -> Result<()> {
-    let all = &abi::ALL_SIGNALS as *const u64 as usize;
-    let args = abi::signal_args(abi::SIG_BLOCK, all, old_mask as *mut u64 as usize);
-    super::checked(unsafe { sys(Sys::Mask, args) } as i32)
-}
-
-pub unsafe fn restore_signals(old_mask: u64) {
-    let args = abi::signal_args(abi::SIG_SETMASK, &old_mask as *const u64 as usize, 0);
-    unsafe { sys(Sys::Mask, args) };
+pub unsafe fn sigmask(how: usize, set: &u64, old: usize) -> i32 {
+    let args = abi::signal_args(how, set as *const u64 as usize, old);
+    unsafe { sys(Sys::Mask, args) as i32 }
 }
 
 #[cfg(test)]

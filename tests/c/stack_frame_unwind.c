@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include "inline_hook.h"
 
@@ -452,6 +454,24 @@ static uint64_t read_carrier_reg(void) {
     return v;
 }
 
+
+__attribute__((noinline)) static int64_t stack_arg_target(
+    int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5,
+    int64_t a6, int64_t a7, int64_t a8, int64_t a9) {
+    int64_t s = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+    __asm__ volatile("" : "+r"(s) : : "memory");
+    return s;
+}
+
+__attribute__((noinline)) static int64_t variadic_target(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) sum += va_arg(ap, int64_t);
+    va_end(ap);
+    return sum;
+}
+
 int main(void) {
     const uint64_t modes[] = {0, IH_FAST_ABI, IH_INT_ONLY};
 
@@ -569,6 +589,49 @@ int main(void) {
         assert(g_entry_hits == 2 && g_leave_hits == 2);
         assert(ih_detach(s_in) == 0 && ih_reclaim_quiescent(s_in) == 0);
         assert(ih_detach(s_out) == 0 && ih_reclaim_quiescent(s_out) == 0);
+    }
+
+    /* 5. Auto IH_STACK_FRAME (flags has NO IH_STACK_FRAME!):
+     *    - register-only hooked_target & glibc malloc auto-upgrade to plain CFA/FP/RA
+     *    - 9-arg stack_arg_target & variadic_target stay in 0-byte SP shift with intact args. */
+    for (size_t m = 0; m < 3; ++m) {
+        ih_site *site = NULL;
+        ih_options opts = { .entry = on_entry, .leave = on_leave, .flags = IH_QUIESCENT | modes[m] };
+        g_entry_hits = g_leave_hits = g_plain_stub_hits = 0;
+        g_unwind_count = 0;
+        assert(ih_attach((void *)(uintptr_t)hooked_target, &opts, &site) == 0);
+        assert(outer_caller(1) == 72);
+        assert(g_entry_hits == 1 && g_leave_hits == 1);
+        assert(g_plain_stub_hits >= 1);
+        assert(pc_in_fn(g_unwind_pcs, g_unwind_count, (const void *)(uintptr_t)outer_caller, 256));
+        assert(pc_in_fn(g_unwind_pcs, g_unwind_count, (const void *)(uintptr_t)main, 4096));
+        assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+
+        site = NULL;
+        g_entry_hits = g_leave_hits = 0;
+        assert(ih_attach((void *)(uintptr_t)stack_arg_target, &opts, &site) == 0);
+        assert(stack_arg_target(1, 2, 3, 4, 5, 6, 7, 8, 9) == 45);
+        assert(g_entry_hits == 1 && g_leave_hits == 1);
+        assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+
+        site = NULL;
+        g_entry_hits = g_leave_hits = 0;
+        assert(ih_attach((void *)(uintptr_t)variadic_target, &opts, &site) == 0);
+        assert(variadic_target(10, (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)4, (int64_t)5,
+                               (int64_t)6, (int64_t)7, (int64_t)8, (int64_t)9, (int64_t)10) == 55);
+        assert(g_entry_hits == 1 && g_leave_hits == 1);
+        assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
+    }
+    {
+        ih_site *site = NULL;
+        ih_options opts = { .entry = on_entry, .leave = on_leave, .flags = IH_QUIESCENT | IH_FAST_ABI };
+        g_entry_hits = g_leave_hits = 0;
+        assert(ih_attach((void *)(uintptr_t)malloc, &opts, &site) == 0);
+        void *volatile ptr = malloc(64);
+        assert(ptr != NULL);
+        free(ptr);
+        assert(g_entry_hits >= 1 && g_leave_hits >= 1);
+        assert(ih_detach(site) == 0 && ih_reclaim_quiescent(site) == 0);
     }
 
     printf("IH_STACK_FRAME eBPF DWARF unwind, recursion, longjmp, and mixed-mode tests passed\n");

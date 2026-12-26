@@ -10,7 +10,7 @@ fn late_delivery_and_masked_exit() {
     let _guard = SIGNAL_TEST.lock().unwrap();
     // Force an accepted send to remain pending past the release deadline.
     let mut mask = 0;
-    unsafe { super::super::mask_signals(&mut mask).unwrap() };
+    unsafe { mask_signals(&mut mask).unwrap() };
     let (sig, old) = install(64).unwrap();
     let me = unsafe { sys(Tid, [0; 6]) } as usize;
     let pid = unsafe { sys(Pid, [0; 6]) } as usize;
@@ -27,13 +27,13 @@ fn late_delivery_and_masked_exit() {
     assert_eq!(round.signal(me, sig), 0);
     assert_eq!(round.release(), Err(abi::EBUSY));
     assert_eq!(slot.0.load(Acquire), me);
-    unsafe { super::super::restore_signals(mask) };
+    unsafe { restore_signals(mask) };
     assert_eq!(slot.0.load(Acquire), me | LEAVING);
 
     // Even a completed acknowledgement cannot retire a masked signal frame.
-    unsafe { super::super::mask_signals(&mut mask).unwrap() };
+    unsafe { mask_signals(&mut mask).unwrap() };
     assert_eq!(round.release(), Err(abi::EBUSY));
-    unsafe { super::super::restore_signals(mask) };
+    unsafe { restore_signals(mask) };
     round.release().unwrap();
     action(sig, Some(&old)).unwrap();
 }
@@ -141,10 +141,10 @@ fn masked_signal_falls_back_to_lower_rt_signal() {
         assert_eq!(unsafe { sys(Mask, args) }, 0);
         ready_tx.send(()).unwrap();
         let _ = stop_rx.recv();
-        unsafe { super::super::restore_signals(old) };
+        unsafe { restore_signals(old) };
     });
     ready_rx.recv().unwrap();
-    let res = unsafe { crate::with_signal_guard(true, || with_quiesced_threads(0, 1, || Ok(7))) };
+    let res = crate::with_signal_guard(true, || with_quiesced_threads(0, 1, || Ok(7)));
     let _ = stop_tx.send(());
     h.join().unwrap();
     assert_eq!(res, Ok(7));
@@ -190,30 +190,38 @@ fn release_is_idempotent_on_retired_slots_and_transient_mask_retries() {
         while WAKE.load(Acquire) == 0 && now().unwrap() < wait_until {
             thread::yield_now();
         }
-        unsafe { super::super::restore_signals(old) };
+        unsafe { restore_signals(old) };
         let _ = stop_rx.recv();
     });
     ready_rx.recv().unwrap();
-    let res = unsafe {
-        crate::with_signal_guard(true, || {
-            let (sig, old) = install(37)?;
-            assert_eq!(sig, 37);
-            QUIESCE_LOCK.store(true, Release);
-            let mut r = Round {
-                pid,
-                me,
-                sig,
-                deadline: now()?.saturating_add(90_000_000),
-                used: 0,
-                masked: false,
-            };
-            let mut commit = Some(|| Ok(9));
-            let out = r.settle(0, 1, &mut commit);
-            r.finish(old, out, false)
-        })
-    };
+    let res = crate::with_signal_guard(true, || {
+        let (sig, old) = install(37)?;
+        assert_eq!(sig, 37);
+        QUIESCE_LOCK.store(true, Release);
+        let mut r = Round {
+            pid,
+            me,
+            sig,
+            deadline: now()?.saturating_add(90_000_000),
+            used: 0,
+            masked: false,
+        };
+        let mut commit = Some(|| Ok(9));
+        let out = r.settle(0, 1, &mut commit);
+        r.finish(old, out, false)
+    });
     let _ = stop_tx.send(());
     worker.join().unwrap();
     assert_eq!(res, Ok(9));
     assert!(!QUIESCE_LOCK.load(Acquire));
+}
+
+unsafe fn mask_signals(old: &mut u64) -> crate::Result<()> {
+    let rc =
+        unsafe { crate::os::sigmask(abi::SIG_BLOCK, &abi::ALL_SIGNALS, old as *mut u64 as usize) };
+    (rc >= 0).then_some(()).ok_or(rc)
+}
+
+unsafe fn restore_signals(old: u64) {
+    let _ = unsafe { crate::os::sigmask(abi::SIG_SETMASK, &old, 0) };
 }

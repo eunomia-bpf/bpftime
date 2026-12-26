@@ -65,8 +65,7 @@ fn each_line_handles_eintr_splits_and_long_paths() {
 #[test]
 fn retain_bti_on_attach_and_reclaim() {
     extern crate std;
-    use crate::{abi, os, Options, IH_LIVE, IH_QUIESCENT};
-    use core::ptr;
+    use crate::{abi, os, Options, SiteHandle, IH_LIVE, IH_QUIESCENT};
     unsafe {
         if os::aux_value(abi::AT_HWCAP2).unwrap() & abi::HWCAP2_BTI == 0 {
             std::eprintln!("BTI unavailable");
@@ -84,14 +83,14 @@ fn retain_bti_on_attach_and_reclaim() {
                 entry: None,
                 leave: None,
                 replace: None,
-                user: ptr::null_mut(),
+                user: 0,
                 flags,
             };
-            let mut site = ptr::null_mut();
-            assert_eq!(crate::ih_attach(at as _, &opts, &mut site), 0);
+            let mut site = SiteHandle::NONE;
+            assert_eq!(crate::attach_site(at, &opts, &mut site), 0);
             assert!(os::bti(at).unwrap());
-            assert_eq!(crate::ih_detach(site), 0);
-            assert_eq!(crate::ih_reclaim_quiescent(site), 0);
+            assert_eq!(crate::detach_site(site), 0);
+            assert_eq!(crate::reclaim_quiescent_site(site), 0);
             assert!(os::bti(at).unwrap());
         }
         os::unmap(at, page);
@@ -102,8 +101,7 @@ fn retain_bti_on_attach_and_reclaim() {
 #[test]
 fn attach_across_cow_split_rx_vmas() {
     extern crate std;
-    use crate::{abi, os, Options, IH_QUIESCENT};
-    use core::ptr;
+    use crate::{abi, os, Options, SiteHandle, IH_QUIESCENT};
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
@@ -176,15 +174,15 @@ fn attach_across_cow_split_rx_vmas() {
             entry: None,
             leave: None,
             replace: None,
-            user: ptr::null_mut(),
+            user: 0,
             flags: IH_QUIESCENT,
         };
-        let mut site = ptr::null_mut();
-        assert_eq!(crate::ih_attach(target as _, &opts, &mut site), 0);
+        let mut site = SiteHandle::NONE;
+        assert_eq!(crate::attach_site(target, &opts, &mut site), 0);
         let call: extern "C" fn(u64) -> u64 = core::mem::transmute(target);
         assert_eq!(call(41), 42);
-        assert_eq!(crate::ih_detach(site), 0);
-        assert_eq!(crate::ih_reclaim_quiescent(site), 0);
+        assert_eq!(crate::detach_site(site), 0);
+        assert_eq!(crate::reclaim_quiescent_site(site), 0);
         assert_eq!(call(41), 42);
 
         // Downgrading page 1 to RO must still fail closed with -EOPNOTSUPP.

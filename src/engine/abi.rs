@@ -34,8 +34,6 @@ pub const INTEL_NR: [usize; 6] = [9, 10, 11, 257, 0, 3];
 /// `[mmap, mprotect, munmap, openat, read, close]` on Linux AArch64.
 pub const ARM_NR: [usize; 6] = [222, 226, 215, 56, 63, 57];
 
-pub const INTEL_SIGPROCMASK: usize = 14;
-pub const ARM_SIGPROCMASK: usize = 135;
 pub const SIG_BLOCK: usize = 0;
 pub const SIG_SETMASK: usize = 2;
 pub const SIGSET_SIZE: usize = 8;
@@ -75,11 +73,7 @@ pub const DARWIN_MAP_PRIVATE_ANON: i32 = 0x1002;
 pub const SITE_ORIGINAL_OFFSET: usize = 40;
 
 pub fn map_flags(fixed: bool) -> usize {
-    if fixed {
-        0x100022
-    } else {
-        0x22
-    }
+    [0x22, 0x100022][fixed as usize]
 }
 
 pub fn accepted_address(result: usize, hint: usize, exact: bool) -> bool {
@@ -89,11 +83,7 @@ pub fn accepted_address(result: usize, hint: usize, exact: bool) -> bool {
 /// Live text stays executable through write and restore; quiescent text
 /// changes use non-executable RW.
 pub fn text_write(live: bool, _restore: bool) -> usize {
-    if live {
-        RWX
-    } else {
-        RW
-    }
+    [RW, RWX][live as usize]
 }
 
 pub fn slot_write(permissions: usize) -> Result<bool> {
@@ -105,21 +95,15 @@ pub fn slot_write(permissions: usize) -> Result<bool> {
 }
 
 pub fn mach_protection(flags: usize, copy: bool) -> usize {
-    if copy && flags & 2 != 0 {
-        flags | VM_PROT_COPY
-    } else {
-        flags
-    }
+    flags | (usize::from(copy && flags & 2 != 0) * VM_PROT_COPY)
 }
 
 pub fn revert(flags: usize, observed: usize) -> Option<usize> {
-    if flags == observed {
-        None
-    } else if flags == RWX || flags == RX {
-        Some(RX)
+    (flags != observed).then_some(if flags == RWX || flags == RX {
+        RX
     } else {
-        Some(READ)
-    }
+        READ
+    })
 }
 
 pub fn check_leave(rc: isize, status: usize) -> core::result::Result<(), i32> {
@@ -137,11 +121,7 @@ pub fn osxsave(ecx: u32) -> bool {
 }
 
 pub fn xsave_mask(ecx: u32, xcr0: u32) -> u32 {
-    if osxsave(ecx) {
-        xcr0 & 0xe7
-    } else {
-        0
-    }
+    u32::from(osxsave(ecx)) * (xcr0 & 0xe7)
 }
 
 /// Portable callback view. Only `override_value` and `overridden` are writable.
@@ -176,11 +156,7 @@ pub fn is_stack_return(site: usize) -> bool {
 #[inline(always)]
 pub fn fast_sp_offset(arm: bool, entry: bool, vector: bool, stack_return: bool) -> usize {
     if stack_return {
-        if arm {
-            80
-        } else {
-            24
-        }
+        [24, 80][arm as usize]
     } else {
         fast_frame(arm, entry, vector).2
     }
@@ -193,30 +169,15 @@ pub const X86_RESULT: usize = 13;
 
 #[inline(always)]
 pub fn fast_frame(arm: bool, entry: bool, vector: bool) -> (usize, usize, usize) {
-    let args = if !entry {
-        0
-    } else if arm {
-        8
-    } else {
-        6
+    let args = usize::from(entry) * [6, 8][arm as usize];
+    let sp = match (arm, entry, vector) {
+        (true, true, true) => 208,
+        (true, true, false) => 80,
+        (true, false, _) => 64,
+        (false, true, _) => 72,
+        (false, false, _) => 16,
     };
-    let result = if arm || !entry { 0 } else { 6 };
-    let sp = if arm {
-        if entry {
-            if vector {
-                208
-            } else {
-                80
-            }
-        } else {
-            64
-        }
-    } else if entry {
-        72
-    } else {
-        16
-    };
-    (args, result, sp)
+    (args, usize::from(!arm && entry) * 6, sp)
 }
 
 #[inline(always)]
@@ -250,9 +211,7 @@ pub fn open_args(name: usize) -> [usize; 6] {
 }
 
 pub fn cache_lines(ctr: usize) -> (usize, usize) {
-    let data = (ctr >> 16) & 15;
-    let instruction = ctr & 15;
-    (4 << data, 4 << instruction)
+    (4 << ((ctr >> 16) & 15), 4 << (ctr & 15))
 }
 
 #[repr(C)]
@@ -279,15 +238,15 @@ pub fn read_step(at: usize, capacity: usize, result: isize, all: bool) -> Read {
     if result < 0 {
         return Read::Failed(result as i32);
     }
-    let Some(end) = at.checked_add(result as usize) else {
-        return Read::Failed(-28);
-    };
-    if end > capacity || all && end == capacity && result != 0 {
-        Read::Failed(-28)
-    } else if result == 0 || !all {
-        Read::Done(end)
-    } else {
-        Read::More
+    match at.checked_add(result as usize) {
+        Some(end) if end <= capacity && !(all && end == capacity && result != 0) => {
+            if result == 0 || !all {
+                Read::Done(end)
+            } else {
+                Read::More
+            }
+        }
+        _ => Read::Failed(-28),
     }
 }
 
@@ -298,19 +257,11 @@ pub fn signal_args(how: usize, set: usize, old: usize) -> [usize; 6] {
 
 /// Observational register indices shared by both fast ABI modes.
 pub fn fast_gpr(arm: bool) -> (usize, usize) {
-    if arm {
-        (29, 31)
-    } else {
-        (6, 7)
-    }
+    [(6, 7), (29, 31)][arm as usize]
 }
 
 pub const fn sigprocmask(arm: bool) -> usize {
-    if arm {
-        ARM_SIGPROCMASK
-    } else {
-        INTEL_SIGPROCMASK
-    }
+    [14, 135][arm as usize]
 }
 
 /// A nonempty, page-rounded OS request. Only the constructor can mint one.
@@ -330,18 +281,12 @@ impl VerifiedProtect {
         hi: usize,
         page: usize,
     ) -> Option<Self> {
-        let Ok((addr, size)) = super::layout::pages(at, len, page) else {
-            return None;
-        };
-        if lo >= hi || !matches!(flags, READ | RW | RX | RWX) {
-            return None;
-        }
-        if flags & 4 == 0 && addr < hi && lo < addr + size {
-            return None;
-        }
-        Some(Self { addr, size, flags })
+        let (addr, size) = super::layout::pages(at, len, page).ok()?;
+        let ok = lo < hi
+            && matches!(flags, READ | RW | RX | RWX)
+            && (flags & 4 != 0 || addr >= hi || lo >= addr + size);
+        ok.then_some(Self { addr, size, flags })
     }
-
     pub const fn addr(&self) -> usize {
         self.addr
     }
@@ -384,9 +329,5 @@ pub const EIO: i32 = -5;
 /// The BTI modifier is meaningful only on executable mappings.
 #[inline(always)]
 pub fn linux_flags(flags: usize, guarded: bool) -> usize {
-    if guarded && matches!(flags, RX | RWX) {
-        flags | PROT_BTI
-    } else {
-        flags
-    }
+    flags | (usize::from(guarded && matches!(flags, RX | RWX)) * PROT_BTI)
 }

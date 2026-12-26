@@ -12,17 +12,16 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     let (mut segments, mut dynamic) = ([elf::EMPTY_SEGMENT; PHDR_LIMIT], &[][..]);
     for (phdr, segment) in headers.iter().zip(&mut segments) {
         let address = phdr.address(base)?;
+        // SAFETY: Loaded ELF program header maps readable segment bytes at `address..address+memsz`.
+        let slice = || unsafe { from_raw_parts(address as *const u8, phdr.memsz as usize) };
         if phdr.metadata() {
-            // SAFETY: Loaded ELF program header maps readable metadata at `address..address+memsz`.
-            let bytes = unsafe { from_raw_parts(address as *const u8, phdr.memsz as usize) };
             *segment = Segment {
                 address: address as u64,
-                bytes,
+                bytes: slice(),
             };
         }
         if phdr.kind == abi::PT_DYNAMIC {
-            // SAFETY: PT_DYNAMIC segment lies within the mapped image.
-            dynamic = unsafe { from_raw_parts(address as *const u8, phdr.memsz as usize) };
+            dynamic = slice();
         }
     }
     let image = Image {
@@ -34,14 +33,12 @@ unsafe fn visit(base: usize, headers: &[Phdr], symbol: &[u8]) -> Option<usize> {
     elf::loaded_slot(headers, base, slot)
 }
 
-pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot) -> i32 {
-    // SAFETY: Caller guarantees non-null NUL-terminated `module` and `symbol` strings.
-    let module = unsafe { CStr::from_ptr(module) }.to_bytes();
-    let symbol = unsafe { CStr::from_ptr(symbol) }.to_bytes();
+pub fn find(module: &[u8], symbol: &[u8]) -> Result<usize> {
     // Caller serializes dlopen/dlclose. A stable loader list needs no loader lock.
-    if unsafe { ptr::read_volatile(&_r_debug.state) != 0 } {
-        return abi::EBUSY;
-    }
+    ensure!(
+        unsafe { ptr::read_volatile(&_r_debug.state) == 0 },
+        abi::EBUSY
+    );
     let mut link = unsafe { _r_debug.map } as *const Link;
     for _ in 0..WALK_LIMIT {
         // SAFETY: Link-map nodes remain valid while loader state is quiescent.
@@ -54,19 +51,15 @@ pub unsafe fn find(module: *const c_char, symbol: *const c_char, out: *mut Slot)
         }
         let path = unsafe { CStr::from_ptr(image.name as *const _) };
         if module_matches(image.base, path.to_bytes(), module) {
-            let header_bytes = unsafe { from_raw_parts(image.base as *const u8, HEADER_SIZE) };
-            if let Ok((offset, count)) = elf::headers(header_bytes) {
-                let Some(phdr_addr) = header_address(image.base, offset, count) else {
-                    return abi::ERANGE;
-                };
-                let headers = unsafe { from_raw_parts(phdr_addr as *const Phdr, count as usize) };
+            let hdr = unsafe { from_raw_parts(image.base as *const u8, HEADER_SIZE) };
+            if let Ok((off, count)) = elf::headers(hdr) {
+                let addr = header_address(image.base, off, count).ok_or(abi::ERANGE)?;
+                let headers = unsafe { from_raw_parts(addr as *const Phdr, count as usize) };
                 if let Some(slot) = unsafe { visit(image.base, headers, symbol) } {
-                    // SAFETY: Caller supplies a valid writable `out` slot pointer.
-                    unsafe { *out = slot as *mut _ };
-                    return 0;
+                    return Ok(slot);
                 }
             }
         }
     }
-    abi::EOPNOTSUPP
+    Err(abi::EOPNOTSUPP)
 }

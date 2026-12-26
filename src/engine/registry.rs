@@ -100,22 +100,17 @@ impl Registry {
         if id == 0 {
             return Err(Error::Invalid);
         }
-        let mut i = 0;
-        while i < CAPACITY {
-            if self.slots[i].generation == id {
-                break;
-            }
-            i += 1
-        }
-        let e = *self.slots.get(i).ok_or(Error::Invalid)?;
-        Ok((i, e))
+        self.slots
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, e)| e.generation == id)
+            .ok_or(Error::Invalid)
     }
     // Used after restoration or to roll back an unpublished reservation.
     pub fn take(&mut self, id: usize) -> Result<usize> {
         let (i, e) = self.find(id)?;
-        let Some(slot) = self.slots.get_mut(i) else {
-            return Err(Error::Invalid);
-        };
+        let slot = self.slots.get_mut(i).ok_or(Error::Invalid)?;
         *slot = EMPTY;
         Ok(e.site)
     }
