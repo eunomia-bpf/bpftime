@@ -13,7 +13,7 @@ bpftime_runtime = { path = "../../runtime", features = ["std"] }
 bpftime_attach_common = { path = "../common", features = ["inline-hook"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-verihook = { path = "../../third_party/bpftime-inline-hook/ffi/rust" }
+verihook = { path = "../../third_party/bpftime-inline-hook" }
 
 [features]
 native-tests = []
