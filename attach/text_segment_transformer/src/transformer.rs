@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use crate::{Addr, Str};
-use bpftime_attach_common::linux::{dlmopen, dlopen, dlsym, getenv};
+use bpftime_attach_common::linux::{self, dlmopen, dlopen, dlsym, getenv};
+use bpftime_attach_common::{preload_main, syscall_entry, Addr, Str};
 use bpftime_runtime::*;
-use core::ffi::{c_void, CStr};
-use core::mem::transmute;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::{ffi::*, mem::transmute};
 
 #[cfg(target_arch = "x86_64")]
 #[path = "x86.rs"]
@@ -29,12 +28,11 @@ core::arch::global_asm!(
 
 // Ordinary calls can use the same kernel ABI as the other Linux backends.
 #[cfg(target_arch = "x86_64")]
-bpftime_attach_common::syscall_entry! {
+syscall_entry! {
     #[no_mangle]
     call_orig_syscall(call) {
         let [nr, a, b, c, d, e, f, ..] = call;
-        let args = [a, b, c, d, e, f].map(|v| v as usize);
-        unsafe { bpftime_attach_common::sys::raw(nr as usize, args) as i64 }
+        unsafe { linux::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64 }
     }
 }
 
@@ -61,14 +59,14 @@ extern "C" fn setup_syscall_tracer() -> bool {
     false
 }
 
-bpftime_attach_common::syscall_entry! {
+syscall_entry! {
     #[no_mangle]
     syscall_hooker_cxx(call) {
-        unsafe { bpftime_attach_common::linux::invoke(get_call_hook().cast(), &call) }
+        unsafe { linux::invoke(get_call_hook().cast(), &call) }
     }
 }
 
-bpftime_attach_common::preload_main!(dlsym, main = MAIN, |_| false, unsafe {
+preload_main!(dlsym, main = MAIN, |_| false, unsafe {
     bpftime_agent_main(c"".as_ptr(), &mut 0)
 });
 
@@ -78,25 +76,19 @@ fn log(level: i32, message: &[u8]) {
     }
 }
 
-/// # Safety
-/// If non-null, `data` must point to a valid NUL-terminated library path string and
-/// `resident` must be writable.
-#[no_mangle]
-unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
-    if !resident.is_null() {
-        unsafe { resident.write(1) };
-    }
-    let path = match unsafe { getenv(c"AGENT_SO".as_ptr()) } {
-        p if !p.is_null() => p,
-        _ if !data.is_null() && unsafe { *data } != 0 => data,
-        _ => return log(4, b"Missing AGENT_SO"),
-    };
+fn agent_so() -> Option<&'static CStr> {
+    let path = unsafe { getenv(c"AGENT_SO".as_ptr()) };
+    (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) })
+}
+
+fn init_agent(fallback: Option<&CStr>) {
+    let path = some_or_return!(agent_so().or(fallback), log(4, b"Missing AGENT_SO"));
     // Preload must share libc with the host to preserve its pthread key slots.
     let injected = MAIN.load(Acquire).is_null();
     let handle = if injected && env(c"BPFTIME_AGENT_USE_DLOPEN", |v| v.is_none()) {
-        unsafe { dlmopen(-1, path, 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
+        unsafe { dlmopen(-1, path.as_ptr(), 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
     } else {
-        unsafe { dlopen(path, 2) }
+        unsafe { dlopen(path.as_ptr(), 2) }
     };
     return_if!(handle.is_null(), log(4, b"Failed to open agent"));
     let symbol = |name: &CStr| unsafe { dlsym(handle, name.as_ptr()) };
@@ -120,4 +112,16 @@ unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
         return_if!(unsafe { x86::setup_syscall_tracer() });
         log(4, b"Syscall tracing unavailable");
     }
+}
+
+/// # Safety
+/// If non-null, `data` must point to a valid NUL-terminated library path string and
+/// `resident` must be writable.
+#[no_mangle]
+unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
+    if !resident.is_null() {
+        unsafe { resident.write(1) };
+    }
+    let fallback = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
+    init_agent(fallback.filter(|s| !s.is_empty()));
 }

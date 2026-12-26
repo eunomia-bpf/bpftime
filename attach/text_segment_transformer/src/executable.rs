@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use bpftime_attach_common::maps;
+use bpftime_attach_common::{lines, maps};
 use core::ops::Range;
 
 pub fn mappings<'a>(
@@ -25,6 +25,16 @@ pub fn mappings<'a>(
     })
 }
 
+#[cfg(not(test))]
+pub fn scan(excluded: Option<&core::ffi::CStr>, visit: impl FnMut(Range<usize>, i32)) {
+    // Match AGENT_SO by inode/device id (handles symlinks without realpath) and path.
+    let bytes = excluded.map_or(&b""[..], core::ffi::CStr::to_bytes);
+    let id = excluded
+        .filter(|p| !p.is_empty())
+        .and_then(bpftime_attach_common::linux::id);
+    lines::<8192>(maps::reader(), mappings(bytes, id, visit));
+}
+
 #[test]
 fn executable_mapping_across_windows() {
     const NEXT: &[u8] = b"5000-6000 --xp 0 08:01 3 /next\n";
@@ -41,7 +51,7 @@ fn executable_mapping_across_windows() {
     for (excluded, records) in [(&b"/other"[..], &expected[..]), (path, &expected[1..])] {
         let mut remaining = &input[..];
         let mut expected = records.iter().cloned();
-        bpftime_attach_common::lines::<8192>(
+        lines::<8192>(
             |buf| {
                 let n = buf.len().min(remaining.len()).min(317);
                 buf[..n].copy_from_slice(&remaining[..n]);
