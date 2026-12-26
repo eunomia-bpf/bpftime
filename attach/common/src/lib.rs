@@ -34,6 +34,8 @@ pub mod elf;
 #[cfg(target_os = "linux")]
 pub use raw as linux;
 pub mod maps;
+#[cfg(target_os = "linux")]
+pub mod memfd;
 pub mod target;
 #[cfg(all(target_os = "linux", feature = "uprobe"))]
 pub mod uprobe;

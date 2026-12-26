@@ -262,10 +262,8 @@ fn load_handler(fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
     load(fd, Some(*ticket), &name, code)
 }
 /// Compile the iterator's validated private copy before publishing the descriptor.
-/// # Safety
-/// `code` must contain valid 8-byte aligned eBPF instructions.
 #[cfg(target_os = "linux")]
-pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
+pub(crate) fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
     return_if!(!code.len().is_multiple_of(8), Err(INVALID));
     let name = name.to_bytes();
     load(fd, None, &name[..name.len().min(39)], code)
