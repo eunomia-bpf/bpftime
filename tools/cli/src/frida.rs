@@ -57,12 +57,8 @@ pub(crate) fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
         {
             let h = format!("{}:", b.len());
             let req = CString::new([h.as_bytes(), b, arg.as_bytes()].concat()).unwrap();
-            let (tid, bs, ent) = (
-                wait_thread(pid),
-                bootstrap_bytes(),
-                c"bpftime_frida_bootstrap",
-            );
-            let go = |id| frida_inject(false, id, bs, ent, &req);
+            let (tid, bs) = (wait_thread(pid), bootstrap_bytes());
+            let go = |id| frida_inject(id, bs, &req, false);
             match go(tid) {
                 Err(_) if tid != pid && kill_pid(pid, 0) == 0 => go(pid),
                 r => r,
@@ -74,7 +70,7 @@ pub(crate) fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
                 CString::new(arg.as_bytes()).unwrap(),
                 CString::new(b).unwrap(),
             );
-            frida_inject(false, pid, l.to_bytes_with_nul(), c"bpftime_agent_main", &d)
+            frida_inject(pid, l.to_bytes_with_nul(), &d, false)
         }
     });
     let id = res.map_err(|e| format!("Failed to inject: {e}"))?;

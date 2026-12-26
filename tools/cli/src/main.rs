@@ -36,11 +36,6 @@ use frida::attach;
 #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
 use frida::static_loader;
 
-#[cfg(test)]
-fn configured(v: Option<OsString>, d: impl Into<OsString>) -> OsString {
-    v.filter(|t| !t.is_empty()).unwrap_or_else(|| d.into())
-}
-
 type CliResult<T> = Result<T, String>;
 type Exit = CliResult<i32>;
 type Vars = Vec<(&'static str, OsString)>;
@@ -128,11 +123,7 @@ fn spawn_error(cmd: &Command, err: io::Error) -> i32 {
     }
     let p = cmd.get_program().to_string_lossy();
     log!(LOG_ERR, "exec failed for {p}: {err}");
-    if k == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
-    }
+    126 + i32::from(k == io::ErrorKind::NotFound)
 }
 
 // Snapshot raw inherited envp on Linux so duplicate keys and non-`=` entries survive.
@@ -172,7 +163,7 @@ fn child_command(program: &OsStr) -> io::Result<(Command, bool)> {
 }
 
 fn child_env(cmd: &mut Command, keep_pipe: bool, entries: Vec<CString>, vars: &[(&str, OsString)]) {
-    spawn_setup(cmd, keep_pipe, merge_env(entries, vars), false, false);
+    spawn_setup(cmd, merge_env(entries, vars), keep_pipe, 0);
 }
 
 struct Forwarding;
@@ -199,10 +190,7 @@ fn usage(sub: &str) -> &'static str {
         "detach" => "Usage: detach\n",
         "trace" => "Usage: trace [--pid PID | --pidof COMM] COMMAND...\n",
         "start" => "Usage: start [-s] [--rocm] COMMAND...\n",
-        "load" => concat!(
-            "Usage: load [--no-jit] [--spdlog-level L] ",
-            "[--bpftime-log-output O] [--memory-size MB] COMMAND...\n",
-        ),
+        "load" => "Usage: load [--no-jit] [--spdlog-level L] [--bpftime-log-output O] [--memory-size MB] COMMAND...\n",
         _ => "Usage: bpftime [-i DIR] [-v] [-h] {attach,detach,load,start,trace} [ARGS...]\n",
     }
 }
@@ -320,8 +308,10 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
         sub == "detach" && !o.args.is_empty(),
         Err("Extra arguments".into())
     );
-    let home = var_os("HOME").map(default_install);
-    let install = o.install.or(home).ok_or("-i: required")?;
+    let install = o
+        .install
+        .or_else(|| var_os("HOME").map(default_install))
+        .ok_or("-i: required")?;
     let lib = |n| resolve_lib(&install, n);
     let mut pid = o.pid.unwrap_or(-1);
     let (path, arg) = match sub {
@@ -340,8 +330,10 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
         _ if o.syscall => (lib("agent-transformer")?, lib("agent")?),
         _ => (lib("agent")?, PathBuf::new()),
     };
-    let a = arg.as_os_str();
-    return_if!(sub == "attach", attach(pid, &path, a).map(|_| 0));
+    return_if!(
+        sub == "attach",
+        attach(pid, &path, arg.as_os_str()).map(|_| 0)
+    );
     let Some(prog) = o.args.pop_front() else {
         _ = io::stderr().write_all(usage(sub).as_bytes());
         return Ok(1);
@@ -367,18 +359,19 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
             libs.push(abs);
             libs.push(":");
         }
-        o.vars.push(("ROCP_TOOL_LIBRARIES", libs));
-        o.vars.push(("BPFTIME_ROCM_ATTACH", "1".into()));
+        o.vars.extend([
+            ("ROCP_TOOL_LIBRARIES", libs),
+            ("BPFTIME_ROCM_ATTACH", "1".into()),
+        ]);
     } else {
-        o.vars.push(("LD_PRELOAD", path.into()));
-        o.vars.push(("AGENT_SO", arg.into()));
+        o.vars
+            .extend([("LD_PRELOAD", path.into()), ("AGENT_SO", arg.into())]);
     }
     spawn_setup(
         &mut cmd,
-        keep,
         merge_env(inherited(), &o.vars),
-        false,
-        sub == "start",
+        keep,
+        u8::from(sub == "start"),
     );
     let st = match spawn(&mut cmd) {
         Ok((mut child, _g)) => child.wait().map_err(|e| format!("wait: {e}"))?,

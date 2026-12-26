@@ -21,13 +21,9 @@ pub(crate) fn detach(agent: &Path) -> i32 {
             log!(LOG_INFO, "No attached process found.");
             0
         }
-        Some(xs) => {
-            let mut rc = 0;
-            for p in xs {
-                rc = rc.max(detach_one(p, agent, "Unable to detach"));
-            }
-            rc
-        }
+        Some(xs) => xs
+            .into_iter()
+            .fold(0, |r, p| r.max(detach_one(p, agent, "Unable to detach"))),
     }
     #[cfg(target_os = "macos")]
     {
@@ -111,14 +107,18 @@ mod linux {
 
     // Drop loader privileges to match target uid/gid when trace runs as root.
     pub(super) fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
-        return_if!(bpftimetool::ffi::euid() != 0, None);
-        let st = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let col = |k| -> Option<u32> {
-            let l = st.lines().find_map(|l| l.strip_prefix(k))?;
-            let w = l.split_whitespace().next()?;
-            w.parse().ok().filter(|&v| v != u32::MAX)
+        let col = |s: &str, k, i| -> Option<u32> {
+            let l = s.lines().find_map(|l| l.strip_prefix(k))?;
+            l.split_whitespace()
+                .nth(i)?
+                .parse()
+                .ok()
+                .filter(|&v| v != u32::MAX)
         };
-        let (Some(u), Some(g)) = (col("Uid:"), col("Gid:")) else {
+        let me = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        return_if!(col(&me, "Uid:", 1) != Some(0), None);
+        let st = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let (Some(u), Some(g)) = (col(&st, "Uid:", 0), col(&st, "Gid:", 0)) else {
             log!(
                 LOG_WARN,
                 "trace: unable to resolve target uid/gid; running as root"
@@ -153,9 +153,8 @@ mod linux {
                 .is_ok();
             ok && u64::from_ne_bytes(m) != 0
         };
-        let mut up = || match child.try_wait() {
-            Ok(None) => true,
-            _ => {
+        let mut up = || {
+            matches!(child.try_wait(), Ok(None)) || {
                 CHILD.store(0, Relaxed);
                 false
             }
@@ -192,10 +191,6 @@ mod cuda {
 
     fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
         fs::read_dir(dir).into_iter().flatten().flatten()
-    }
-
-    fn ptx_files(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
-        entries(dir).filter(|e| e.file_name().as_bytes().ends_with(b".ptx") && e.path().is_file())
     }
 
     fn extractor() -> PathBuf {
@@ -235,32 +230,36 @@ mod cuda {
                 files.push(p.to_path_buf());
             }
         }
-        let mut b = fs::DirBuilder::new();
-        b.mode(0o700);
         let dir = (0..64u32).find_map(|i| {
             let p = PathBuf::from(format!("/tmp/bpftime-late-ptx.{}-{i}", std::process::id()));
-            b.create(&p).ok().map(|()| Directory(p))
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&p)
+                .ok()
+                .map(|()| Directory(p))
         })?;
         if let Some((u, g)) = ids {
             chown(&dir.0, Some(u), Some(g)).ok()?;
         }
         let ext = extractor();
-        let ptx = || ptx_files(&dir.0).filter(|e| e.file_name() != ".ptx");
+        let ok = |e: &fs::DirEntry| {
+            let n = e.file_name();
+            n != ".ptx" && n.as_bytes().ends_with(b".ptx") && e.path().is_file()
+        };
+        let ptx = || entries(&dir.0).filter(ok);
         for path in &files {
             ptx().for_each(|f| _ = fs::remove_file(f.path()));
             let mut c = Command::new("/bin/sh");
             c.args(["-c", r#"umask 077 && exec "$@""#, "sh"]).arg(&ext);
             c.args(["--extract-ptx", "all"]).arg(path);
             c.current_dir(&dir.0).env("LD_PRELOAD", "");
-            let n = if c.status().is_ok_and(|s| s.success()) {
-                ptx().count()
-            } else {
-                0
-            };
-            if n > 0 {
-                let d = dir.0.display();
-                log!(LOG_INFO, "trace: extracted {n} PTX file(s) to {d}");
-                return Some(dir);
+            if c.status().is_ok_and(|s| s.success()) {
+                let n = ptx().count();
+                if n > 0 {
+                    let d = dir.0.display();
+                    log!(LOG_INFO, "trace: extracted {n} PTX file(s) to {d}");
+                    return Some(dir);
+                }
             }
         }
         None

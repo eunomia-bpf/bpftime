@@ -5,10 +5,12 @@ use crate::{shm_json, Result};
 use bpftime_runtime::*;
 use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
-use std::{fs, io, path::Path, process::Command, ptr::*, sync::atomic::*};
+use std::{io, process::Command, ptr::*, sync::atomic::*};
 
 pub type Ptr = *mut c_void;
 pub type Text = *const c_char;
+#[cfg(feature = "cli")]
+pub(crate) type ExecOut = (Option<i32>, bool, u64);
 #[repr(C)]
 struct GErr(u32, i32, Text);
 pub static ACTIVE_PID: AtomicI32 = AtomicI32::new(0);
@@ -17,8 +19,6 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, st: *mut i32, f: i32) -> i32;
     fn signal(sig: i32, h: usize) -> usize;
-    #[cfg(target_os = "linux")]
-    fn geteuid() -> u32;
     #[cfg(target_os = "linux")]
     fn prctl(opt: i32, ...) -> i32;
     #[cfg_attr(target_os = "macos", link_name = "__error")]
@@ -41,18 +41,11 @@ extern "C" {
     fn frida_unref(o: Ptr);
     #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
     fn g_error_free(e: *mut GErr);
-    #[cfg_attr(
-        target_os = "linux",
-        link_name = "frida_injector_inject_library_blob_sync"
-    )]
-    #[cfg_attr(
-        target_os = "macos",
-        link_name = "frida_injector_inject_library_file_sync"
-    )]
-    fn f_inj(i: Ptr, p: i32, l: Ptr, en: Text, d: Text, c: Ptr, e: *mut *mut GErr) -> u32;
 }
 #[cfg(all(frida, target_os = "linux"))]
 extern "C" {
+    #[link_name = "frida_injector_inject_library_blob_sync"]
+    fn f_inj(i: Ptr, p: i32, l: Ptr, en: Text, d: Text, c: Ptr, e: *mut *mut GErr) -> u32;
     fn _frida_g_bytes_new_static(d: *const u8, n: usize) -> Ptr;
     fn _frida_g_bytes_unref(b: Ptr);
     #[cfg(target_arch = "x86_64")]
@@ -62,12 +55,13 @@ extern "C" {
     #[cfg(target_arch = "x86_64")]
     fn _frida_g_main_context_invoke(c: Ptr, f: extern "C" fn(Ptr) -> i32, d: Ptr);
 }
-
-// Process, signal, uid, and async-signal-safe pre_exec hooks.
-#[cfg(target_os = "linux")]
-pub fn euid() -> u32 {
-    unsafe { geteuid() }
+#[cfg(all(frida, target_os = "macos"))]
+extern "C" {
+    #[link_name = "frida_injector_inject_library_file_sync"]
+    fn f_inj(i: Ptr, p: i32, l: Ptr, en: Text, d: Text, c: Ptr, e: *mut *mut GErr) -> u32;
 }
+
+// Process, signal, and async-signal-safe pre_exec hooks.
 pub fn kill_pid(pid: i32, sig: i32) -> i32 {
     unsafe { kill(pid, sig) }
 }
@@ -81,36 +75,30 @@ pub fn set_signal(sig: i32, h: usize) -> io::Result<usize> {
     }
 }
 
-// Preserve SIGPIPE, swap raw envp, and optionally enable trace/detach before exec.
-pub fn spawn_setup(
-    cmd: &mut Command,
-    keep_pipe: bool,
-    env: Vec<CString>,
-    trace: bool,
-    detach: bool,
-) {
-    let mut envp: Vec<usize> = env.iter().map(|e| e.as_ptr() as usize).chain([0]).collect();
+// Preserve SIGPIPE, swap raw envp, and optionally enable trace (mode=2) or detach (mode=1) before exec.
+pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep: bool, mode: u8) {
+    let mut ep: Vec<usize> = env.iter().map(|e| e.as_ptr() as usize).chain([0]).collect();
     let hook = move || {
-        let (_keep, _, _) = (&env, trace, detach);
-        if keep_pipe {
+        let _ = (&env, mode);
+        if keep {
             set_signal(13, 1)?;
         }
         #[cfg(target_os = "linux")]
-        unsafe {
-            environ = envp.as_mut_ptr().cast()
-        };
-        #[cfg(target_os = "macos")]
-        unsafe {
-            *env_slot() = envp.as_mut_ptr().cast()
-        };
-        // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
-        #[cfg(target_os = "linux")]
-        if detach {
-            unsafe { prctl(0x5961_6d61, usize::MAX, 0usize, 0usize, 0usize) };
+        {
+            let p = ep.as_mut_ptr().cast();
+            unsafe { environ = p };
+            match mode {
+                // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
+                1 => _ = unsafe { prctl(0x5961_6d61, usize::MAX, 0usize, 0usize, 0usize) },
+                #[cfg(target_arch = "x86_64")]
+                2 => _ = pt(0, 0, 0, 0),
+                _ => {}
+            }
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if trace {
-            _ = pt(0, 0, 0, 0);
+        #[cfg(target_os = "macos")]
+        {
+            let p = ep.as_mut_ptr().cast();
+            unsafe { *env_slot() = p };
         }
         Ok(())
     };
@@ -119,17 +107,17 @@ pub fn spawn_setup(
 }
 
 // Shared-memory lifecycle, handler snapshot, publication, and standalone VM execution FFI.
-pub fn shm_ctl(mode: i32) {
-    match mode {
+pub fn shm_ctl(m: i32) {
+    match m {
         -1 => unsafe { bpftime_remove_global_shm() },
         -2 => unsafe { bpftime_destroy_global_shm() },
-        m => unsafe { bpftime_initialize_global_shm(m) },
+        _ => unsafe { bpftime_initialize_global_shm(m) },
     }
 }
 pub fn shm_name() -> Vec<u8> {
     // Startup populates the NUL-terminated SHM name before main.
-    let p = unsafe { (*agent_config()).global_shm_name.as_ptr() };
-    unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
+    let s = unsafe { CStr::from_ptr((*agent_config()).global_shm_name.as_ptr()) };
+    s.to_bytes().to_vec()
 }
 pub fn shm_pids(srv: bool) -> Option<Vec<i32>> {
     let s = unsafe { pid_slots(srv) }?;
@@ -149,10 +137,7 @@ pub(crate) fn snapshot(fd: i32, k: i32, miss: &str) -> Result<(Handler, Vec<u64>
         ensure!(ok, "bad insns");
         w.resize(h.aux, 0);
         // The validated instruction byte span in SHM may be unaligned.
-        unsafe {
-            h.data()
-                .copy_to_nonoverlapping(w.as_mut_ptr().cast(), h.len)
-        };
+        unsafe { copy_nonoverlapping(h.data(), w.as_mut_ptr().cast(), h.len) };
     }
     let p = bpftime_handler_name(fd);
     let nm = (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_str().map(str::to_owned));
@@ -162,31 +147,23 @@ pub(crate) fn publish_raw(fd: i32, def: &shm_json::Definition) -> i32 {
     use shm_json::Definition::*;
     match def {
         Map(n, a) => unsafe { bpftime_maps_create(fd, n.as_ptr(), *a) },
-        Program(n, t, c) => unsafe {
-            bpftime_progs_create(fd, c.as_ptr(), c.len() / 8, n.as_ptr(), *t)
-        },
-        Event(t, id, n, v, aux, _) => {
-            let np = n.as_ref().map_or(null(), |s| s.as_ptr());
-            unsafe { probe_event(fd, *id, np, *v, *t, *aux) }
+        Program(n, t, c) => {
+            let (cp, cn, np) = (c.as_ptr(), c.len() / 8, n.as_ptr());
+            unsafe { bpftime_progs_create(fd, cp, cn, np, *t) }
+        }
+        Event(t, id, n, v, a, _) => {
+            let np = n.as_deref().map_or(null(), CStr::as_ptr);
+            unsafe { probe_event(fd, *id, np, *v, *t, *a) }
         }
         Link(..) => -22,
     }
 }
-pub fn exec_prog(
-    id: i32,
-    h: &Handler,
-    w: &mut [u64],
-    d: &mut [u8],
-    n: i32,
-    m: &str,
-) -> Result<u64> {
+#[cfg(feature = "cli")]
+pub(crate) fn exec(h: &Handler, w: &mut [u64], d: &mut [u8], id: i32, n: i32, m: &str) -> ExecOut {
     let (mut val, mut st) = (0u64, std::mem::MaybeUninit::<ProgState>::zeroed());
     let p = unsafe { st.assume_init_mut() };
-    (p.owner, p.name, p.data) = (
-        (&raw const *p).cast(),
-        h.name.as_ptr(),
-        w.as_mut_ptr().cast(),
-    );
+    let (o, dp, dl) = ((&raw const *p).cast(), d.as_mut_ptr().cast(), d.len());
+    (p.owner, p.name, p.data) = (o, h.name.as_ptr(), w.as_mut_ptr().cast());
     (p.count, p.cuda, p.rocm) = (w.len(), cfg!(feature = "cuda"), cfg!(feature = "rocm"));
     // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
     let vm = unsafe { bpftime_init_standalone(p) };
@@ -197,26 +174,18 @@ pub fn exec_prog(
         }
         _ => Some(unsafe { rs_load(p, false, if m == "JIT" { vm } else { null() }) }),
     };
-    let (dp, dl) = (d.as_mut_ptr().cast(), d.len());
     let mut run = || unsafe { rs_exec(p, dp, dl, &mut val, false, null()) } >= 0;
     let ok = matches!(ld, Some(0..)) && (0..n).all(|_| run());
     unsafe { rs_prog_unload(p, true) };
-    ensure!(ld.is_some(), "AOT instructions not found");
-    ensure!(
-        matches!(ld, Some(0..)),
-        "Failed to load eBPF program in {m} mode"
-    );
-    ensure!(ok, "Failed to execute eBPF program");
-    Ok(val)
+    (ld, ok, val)
 }
 
 // C ABI JSON snapshot entrypoints exported in `libbpftimetool.a`.
 fn c_json(p: Text, f: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
-    let r = (!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() });
-    let res = r
-        .ok_or_else(|| "null input".into())
-        .and_then(|b| f(OsStr::from_bytes(b)));
-    let Err(e) = res else { return 0 };
+    let s = (!p.is_null()).then(|| OsStr::from_bytes(unsafe { CStr::from_ptr(p) }.to_bytes()));
+    let Err(e) = s.ok_or_else(|| "null input".into()).and_then(f) else {
+        return 0;
+    };
     let c = e
         .downcast_ref::<io::Error>()
         .and_then(io::Error::raw_os_error)
@@ -228,23 +197,19 @@ fn c_json(p: Text, f: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
 /// Pass a valid NUL-terminated path while the registry is quiescent.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn bpftime_import_global_shm_from_json(file: Text) -> i32 {
-    c_json(file, |s| {
-        shm_json::import(&fs::read_to_string(Path::new(s))?, None)
-    })
+    c_json(file, shm_json::import_file)
 }
 /// # Safety
 /// Pass a valid NUL-terminated path while handlers remain live.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn bpftime_export_global_shm_to_json(file: Text) -> i32 {
-    c_json(file, |s| shm_json::export(Path::new(s), |_| {}))
+    c_json(file, |s| shm_json::export(std::path::Path::new(s), |_| {}))
 }
 /// # Safety
 /// Pass a valid NUL-terminated JSON string while the registry is quiescent.
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn bpftime_import_shm_handler_from_json(fd: i32, json: Text) -> i32 {
-    c_json(json, |s| {
-        shm_json::import(s.to_str().ok_or("invalid JSON")?, Some(fd))
-    })
+    c_json(json, |s| shm_json::import_one(fd, s))
 }
 
 // Frida injector and GLib main-context FFI.
@@ -260,14 +225,8 @@ pub fn frida_invoke(cb: extern "C" fn(Ptr) -> i32) {
     unsafe { _frida_g_main_context_invoke(frida_get_main_context(), cb, null_mut()) };
 }
 #[cfg(frida)]
-pub fn frida_inject(
-    inproc: bool,
-    pid: i32,
-    blob: &[u8],
-    ent: &CStr,
-    dat: &CStr,
-) -> std::result::Result<u32, String> {
-    let (e, d, mut err) = (ent.as_ptr(), dat.as_ptr(), null_mut());
+pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u32> {
+    let (mut err, dp) = (null_mut(), dat.as_ptr());
     let inj = match inproc {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         true => unsafe { frida_injector_new_inprocess() },
@@ -277,7 +236,11 @@ pub fn frida_inject(
     let lib = unsafe { _frida_g_bytes_new_static(blob.as_ptr(), blob.len()) };
     #[cfg(target_os = "macos")]
     let lib = blob.as_ptr().cast_mut().cast();
-    let id = unsafe { f_inj(inj, pid, lib, e, d, null_mut(), &mut err) };
+    #[cfg(target_os = "linux")]
+    let ep = c"bpftime_frida_bootstrap".as_ptr();
+    #[cfg(target_os = "macos")]
+    let ep = c"bpftime_agent_main".as_ptr();
+    let id = unsafe { f_inj(inj, pid, lib, ep, dp, null_mut(), &mut err) };
     #[cfg(target_os = "linux")]
     unsafe {
         _frida_g_bytes_unref(lib)
@@ -287,10 +250,10 @@ pub fn frida_inject(
     if err.is_null() {
         return Ok(id);
     }
-    let mp = unsafe { (*err).2 };
-    let m = (!mp.is_null()).then(|| unsafe { CStr::from_ptr(mp) }.to_string_lossy().into());
+    let p = unsafe { (*err).2 };
+    let m = (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
     unsafe { g_error_free(err) };
-    Err(m.unwrap_or_else(|| "Frida injection failed".into()))
+    Err(m.unwrap_or_else(|| "Frida injection failed".into()).into())
 }
 
 // Linux x86-64 ptrace syscall and linker `--wrap=ptrace` TCB guard.
@@ -298,21 +261,17 @@ pub fn frida_inject(
 pub fn pt(pid: i32, op: i32, a: usize, d: usize) -> bool {
     unsafe { syscall(101, op as i64, pid as i64, a, d) == 0 }
 }
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn peek(pid: i32, addr: usize) -> Option<usize> {
-    let mut w = 0usize;
-    pt(pid, 2, addr, &raw mut w as usize).then_some(w)
-}
 /// Preserve injected libc `FS_BASE` while Frida restores exec-stop registers.
 /// # Safety
 /// Invoked by linker `--wrap=ptrace` with valid `ptrace(2)` arguments.
 #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, a: Ptr, d: Ptr) -> i64 {
+    let (au, du) = (a as usize, d as usize);
     if pid == ACTIVE_PID.load(Ordering::Acquire) && !d.is_null() {
         let regs = match req {
             13 => unsafe { d.cast::<[usize; 27]>().as_mut() },
-            0x4205 if a as usize == 1 => {
+            0x4205 if au == 1 => {
                 let (p, n) = unsafe { *d.cast::<(*mut [usize; 27], usize)>() };
                 if n >= size_of::<[usize; 27]>() {
                     unsafe { p.as_mut() }
@@ -322,20 +281,10 @@ pub unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, a: Ptr, d: Ptr) -> i6
             }
             _ => None,
         };
-        let mut cur = [0usize; 27];
-        if let Some(t) = regs.filter(|r| r[21] == 0) {
-            if pt(pid, 12, 0, cur.as_mut_ptr() as usize) && cur[21] != 0 {
-                t[21] = cur[21];
-            }
-        }
+        crate::preserve_fs_base(pid, regs);
     }
     if matches!(req, 1..=3) {
-        let mut w = 0i64;
-        return if pt(pid, req, a as usize, &raw mut w as usize) {
-            w
-        } else {
-            -1
-        };
+        return crate::ptrace_peek_req(req, pid, au);
     }
-    unsafe { syscall(101, req as i64, pid as i64, a as usize, d as usize) }
+    unsafe { syscall(101, req as i64, pid as i64, au, du) }
 }
