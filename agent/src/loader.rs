@@ -60,7 +60,6 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
 #[no_mangle]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
-#[cfg(all(target_os = "linux", feature = "bpftime_frida"))]
 fn dlopen_hook(ctx: Ptr, arm: bool) {
     // Zero-initialized in .bss: 0 means no hook installed, `id + 1` stores the active hook id.
     static HOOK: AtomicI32 = AtomicI32::new(0);
@@ -74,7 +73,7 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
         });
         0
     }
-    return_if!(ctx.is_null());
+    return_if!(!cfg!(target_os = "linux") || ctx.is_null());
     let raw = if arm { 0 } else { HOOK.swap(0, AcqRel) };
     return_if!(arm && HOOK.load(Acquire) != 0);
     return_if!(!arm && raw <= 0);
@@ -86,21 +85,15 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
         }
         return_if!(target.is_null());
     }
-    with_attach_writer(|| {
-        let mgr = bpftime_backend(ctx, 7).cast::<bpftime_frida::Manager>();
-        return_if!(mgr.is_null());
-        unsafe {
-            if !arm {
-                let _ = (*mgr).detach(raw - 1);
-            } else if let Ok(id) = (*mgr).attach(target, 7, on_return, null_mut()) {
-                HOOK.store(id + 1, Release);
-            }
-        }
+    with_backend_ops(ctx, 7, |ops, obj| match (arm, ops.attach, ops.detach) {
+        (false, _, Some(detach)) => _ = unsafe { detach(obj, raw - 1) },
+        (true, Some(attach), _) => match unsafe { attach(obj, on_return, ctx, target, 7) } {
+            id if id >= 0 => HOOK.store(id + 1, Release),
+            _ => {}
+        },
+        _ => {}
     });
 }
-
-#[cfg(not(all(target_os = "linux", feature = "bpftime_frida")))]
-fn dlopen_hook(_: Ptr, _: bool) {}
 
 #[cfg(not(test))]
 #[used]
@@ -149,9 +142,8 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             }
             rc
         });
-        if !retry || rc != BUSY || (data.is_some() && retries.next().is_none()) {
-            return rc;
-        }
+        return_if!(!retry || rc != BUSY, rc);
+        return_if!(data.is_some() && retries.next().is_none(), rc);
         usleep(10000);
     }
 }
@@ -209,15 +201,15 @@ fn initialize(ctx: Ptr) -> bool {
     }
     return_if!(arm(ctx) != 0, false);
 
+    // A shared PID slot can survive execve. Start the trace once per new context,
+    // including a first attach deferred until a refresh finds shared memory.
+    #[cfg(target_os = "linux")]
     unsafe {
-        // A shared PID slot can survive execve. Start the trace once per new context,
-        // including a first attach deferred until a refresh finds shared memory.
-        #[cfg(target_os = "linux")]
         bpftime_trace_start();
-        // Only mutate process environment during single-threaded preload startup.
-        if !bpftime_agent_injected.load(Acquire) {
-            setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0);
-        }
+    }
+    // Only mutate process environment during single-threaded preload startup.
+    if !bpftime_agent_injected.load(Acquire) {
+        unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     }
     true
 }
@@ -256,33 +248,33 @@ fn forward(data: Option<&CStr>) -> bool {
     true
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_agent_control(data: Args) {
-    let data = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
+fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
     if data == Some(c"detach") {
-        update_session(None, true);
-        return;
+        if !main || !forward(data) {
+            update_session(None, true);
+        }
+        return false;
     }
     bpftime_agent_injected.store(true, Release);
-    if STATE.load(Acquire) == IDLE {
-        start_agent(data);
-    } else {
-        update_session(Some(data.map_or(&[][..], CStr::to_bytes)), true);
+    if main || STATE.load(Acquire) == IDLE {
+        return start_agent(data);
     }
+    update_session(Some(data.map_or(&[][..], CStr::to_bytes)), true);
+    true
+}
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_agent_control(data: Args) {
+    dispatch_control(
+        (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) }),
+        false,
+    );
 }
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
     let data = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
-    if data == Some(c"detach") {
-        if !forward(data) {
-            update_session(None, true);
-        }
-        *resident = 0;
-        return;
-    }
-    bpftime_agent_injected.store(true, Release);
-    *resident = start_agent(data).into();
+    *resident = dispatch_control(data, true).into();
 }
 
 // Only the winning initializer may publish a context.
