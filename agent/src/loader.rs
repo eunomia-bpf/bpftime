@@ -15,6 +15,8 @@ unsafe extern "C" {
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
     pub(super) fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
     #[cfg(target_os = "linux")]
+    fn prctl(opt: i32, ...) -> i32;
+    #[cfg(target_os = "linux")]
     static program_invocation_short_name: Args;
     #[cfg(target_os = "macos")]
     fn getprogname() -> Args;
@@ -177,7 +179,20 @@ fn detach(ctx: Ptr) -> i32 {
 
 fn update_session(data: Option<&[u8]>) -> i32 {
     return_if!(child(getpid()), INVALID);
-    let apply = || data.map_or_else(|| detach(CTX.load(Acquire)), refresh);
+    let apply = || {
+        data.map_or_else(
+            || {
+                let rc = detach(CTX.load(Acquire));
+                #[cfg(target_os = "linux")]
+                if rc == 0 {
+                    // Restore default Yama ptrace_scope after explicit detach.
+                    unsafe { prctl(0x5961_6d61, 0usize, 0usize, 0usize, 0usize) };
+                }
+                rc
+            },
+            refresh,
+        )
+    };
     run(UPDATING, apply)
 }
 
