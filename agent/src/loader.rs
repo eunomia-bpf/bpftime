@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::process_attach_callbacks_suppressed;
 
 #[cfg(all(target_os = "linux", not(test)))]
 bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
@@ -14,31 +13,16 @@ unsafe extern "C" {
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Ptr) -> i32;
     fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
+    #[cfg(target_os = "linux")]
+    fn prctl(opt: i32, ...) -> i32;
+    #[cfg(target_os = "linux")]
+    static program_invocation_short_name: Args;
     #[cfg(target_os = "macos")]
     fn getprogname() -> Args;
 }
 
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn prctl(opt: i32, ...) -> i32;
-    static program_invocation_short_name: Args;
-}
-
-fn sym(handle: Ptr, symbol: &CStr) -> Ptr {
-    unsafe { dlsym(handle, symbol.as_ptr()) }
-}
-
 unsafe fn cstr<'a>(p: Args) -> Option<&'a CStr> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
-}
-
-#[cfg(target_os = "linux")]
-fn read_exe(buf: &mut [u8]) -> &[u8] {
-    let path = c"/proc/self/exe".as_ptr();
-    let n = unsafe {
-        bpftime_attach_common::linux!(267, 78, -100isize, path, buf.as_mut_ptr(), buf.len(), 0, 0)
-    };
-    buf.get(..n as usize).unwrap_or_default()
 }
 
 fn skip_agent(argv: Option<&CStr>) -> bool {
@@ -48,14 +32,17 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
     let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|s| bytes(s.as_ptr()));
     return_if!(allow.is_empty() && deny.is_empty(), false);
     #[cfg(target_os = "linux")]
-    let fallback = || bytes(unsafe { program_invocation_short_name });
-    #[cfg(target_os = "macos")]
-    let fallback = || bytes(unsafe { getprogname() });
-    let name = argv.map_or_else(fallback, CStr::to_bytes);
+    let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
     #[cfg(target_os = "linux")]
-    return filtered(deny, allow, name, read_exe(&mut [0; 4096]));
+    let exe = {
+        let (p, dst) = (c"/proc/self/exe".as_ptr(), buf.as_mut_ptr());
+        let n = unsafe { bpftime_attach_common::linux!(267, 78, -100isize, p, dst, 4096, 0, 0) };
+        buf.get(..n as usize).unwrap_or_default()
+    };
     #[cfg(target_os = "macos")]
-    filtered(deny, allow, name, &[])
+    let (fallback, exe) = (unsafe { getprogname() }, &[][..]);
+    let name = argv.map_or_else(|| bytes(fallback), CStr::to_bytes);
+    filtered(deny, allow, name, exe)
 }
 
 #[no_mangle]
@@ -69,20 +56,13 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
     static EPOCH: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn on_dlopen(phase: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
         let phase = phase as usize;
-        let fire = if phase == 4 {
-            true
-        } else {
+        let fire = phase == 4 || {
             let state = some_or_return!(unsafe { helper_tls().as_mut() }, 0);
-            let epoch = EPOCH.load(Acquire) & MASK;
-            let raw = state.dlopen_state;
-            let st = if raw >> SHIFT == epoch { raw & MASK } else { 0 };
-            let next = match phase {
-                1 => st | 1,
-                2 => (st << 1) & MASK,
-                3 => (st >> 1) & !1,
-                _ => return 0,
-            };
-            state.dlopen_state = (epoch << SHIFT) | next;
+            let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state);
+            let st = if raw >> SHIFT == ep { raw & MASK } else { 0 };
+            let steps = [st | 1, (st << 1) & MASK, (st >> 1) & !1];
+            let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), 0);
+            state.dlopen_state = (ep << SHIFT) | next;
             phase == 3 && (st & 2) != 0 && next == 0
         };
         if fire && ACTIVE.load(Acquire) == getpid() {
@@ -94,34 +74,27 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
         }
         0
     }
-    return_if!(!cfg!(target_os = "linux") || ctx.is_null());
-    return_if!(!arm && HOOKS[0].load(Acquire) == 0);
+    return_if!(!cfg!(target_os = "linux") || ctx.is_null() || !arm && HOOKS[0].load(Acquire) == 0);
     with_backend_ops(ctx, 7, |ops, obj| {
         let disarm = || {
-            EPOCH.fetch_add(1, Release);
             let Some(detach) = ops.detach else { return };
             for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
                 _ = unsafe { detach(obj, raw - 1) };
             }
         };
+        return_if!(arm && HOOKS[0].load(Acquire) != 0);
+        EPOCH.fetch_add(1, Release);
         return_if!(!arm, disarm());
-        return_if!(HOOKS[0].load(Acquire) != 0);
-        let find = |s| {
-            core::ptr::NonNull::new(sym(null_mut(), s))
-                .map_or_else(|| sym(usize::MAX as Ptr, s), core::ptr::NonNull::as_ptr)
-        };
-        let open = find(c"dlopen");
-        return_if!(open.is_null());
+        let sym = |h, s: &CStr| NonNull::new(unsafe { dlsym(h, s.as_ptr()) }).map(NonNull::as_ptr);
+        let find = |s| sym(null_mut(), s).or_else(|| sym(usize::MAX as Ptr, s));
+        let open = some_or_return!(find(c"dlopen"));
         // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
         // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
-        let catch = find(c"_dl_catch_exception");
-        let specs: &[_] = if catch.is_null() {
-            &[(open, 7, 4)]
-        } else {
-            &[(open, 6, 1), (catch, 6, 2), (catch, 7, 3)]
+        let specs: &[_] = match find(c"_dl_catch_exception") {
+            Some(c) => &[(open, 6, 1), (c, 6, 2), (c, 7, 3)],
+            None => &[(open, 7, 4)],
         };
         let attach = some_or_return!(ops.attach);
-        EPOCH.fetch_add(1, Release);
         for (i, &(target, ty, phase)) in specs.iter().enumerate() {
             let id = unsafe { attach(obj, on_dlopen, phase as Ptr, target, ty) };
             return_if!(id < 0, disarm());
@@ -141,9 +114,7 @@ static FINI: extern "C" fn() = fini;
 pub(super) extern "C" fn fini() {
     return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
     unsafe { process_attach_callbacks_suppressed.store(true, Release) };
-    let pid = getpid();
-    let active = ACTIVE.swap(0, AcqRel);
-
+    let (pid, active) = (getpid(), ACTIVE.swap(0, AcqRel));
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
     return_if!(!owner && active != pid);
@@ -158,7 +129,7 @@ fn detach(ctx: Ptr) -> i32 {
     ACTIVE.store(0, Release);
     dlopen_hook(ctx, false);
     // Refresh reuses this mapping. Keep its PID registered until exit.
-    core::ptr::NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
+    NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
 }
 
 fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
@@ -201,7 +172,8 @@ fn refresh(_data: &[u8]) -> i32 {
     // The last registered backend distinguishes a pinned partial setup.
     if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
         let rc = detach(ctx);
-        return if rc != 0 { rc } else { arm(ctx) };
+        return_if!(rc < 0, rc);
+        return arm(ctx);
     }
     let rc = bpftime_attach_ctx_destroy(ctx);
     return_if!(rc < 0, rc);
@@ -271,7 +243,7 @@ fn arm(ctx: Ptr) -> i32 {
 }
 
 fn forward(data: Option<&CStr>) -> bool {
-    let other = sym(usize::MAX as Ptr, c"bpftime_agent_control");
+    let other = unsafe { dlsym(usize::MAX as Ptr, c"bpftime_agent_control".as_ptr()) };
     let same = other == bpftime_agent_control as Ptr;
     return_if!(other.is_null() || same, false);
     let ptr = data.map_or(core::ptr::null(), CStr::as_ptr);
@@ -307,8 +279,7 @@ unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
 
 // Only the winning initializer may publish a context.
 fn start_agent(data: Option<&CStr>) -> bool {
-    return_if!(child() || skip_agent(None), false);
-    return_if!(forward(data), false);
+    return_if!(child() || skip_agent(None) || forward(data), false);
     let args = data.map_or(&[][..], CStr::to_bytes);
     let rc = run(STARTING, || {
         let rc = refresh(args);

@@ -4,14 +4,14 @@
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-use bpftime_attach_common::{Addr as Ptr, Str as Args};
+use bpftime_attach_common::{process_attach_callbacks_suppressed, Addr as Ptr, Str as Args};
 #[cfg(feature = "cuda")]
 use bpftime_nv_attach_impl::{bpftime_cuda_factory, set_late_ptx};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
 #[cfg(target_os = "linux")]
 use bpftime_syscall_trace::*;
 use core::ffi::{c_void, CStr};
-use core::ptr::null_mut;
+use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{Ordering::*, *};
 
 mod loader;
