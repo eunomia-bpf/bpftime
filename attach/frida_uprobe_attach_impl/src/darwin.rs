@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
-use super::{entry::Handle, null_mut, Manager, Object, Ptr};
+use super::{entry::Handle, *};
 use bpftime_attach_common::{target, Str};
-use bpftime_runtime::{return_if, some_or_return};
-use core::{ffi::CStr, ptr::NonNull};
+use core::ffi::CStr;
 
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
-type Visit = extern "C" fn(&&Range, &mut Query) -> i32;
+type Visit = extern "C" fn(&&Range, &mut [usize; 3]) -> i32;
 extern "C" {
     #[cfg_attr(target_arch = "x86_64", link_name = "stat$INODE64")]
     fn stat(path: Str, st: &mut [u64; 18]) -> i32;
@@ -14,96 +13,73 @@ extern "C" {
     fn gum_process_get_main_module() -> Option<Handle>;
     fn gum_module_get_path(module: Handle) -> Str;
     fn gum_module_load(name: Str, error: Ptr) -> Option<Object>;
-    fn gum_process_find_module_by_name(name: Str) -> Option<Object>;
+    #[link_name = "gum_process_find_module_by_name"]
+    fn find_module(name: Str) -> Option<Object>;
     fn gum_module_get_range(module: Handle) -> Option<NonNull<Range>>;
-    fn gum_module_enumerate_ranges(m: Handle, prot: u32, visit: Visit, data: &mut Query);
+    fn gum_module_enumerate_ranges(m: Handle, prot: u32, visit: Visit, data: &mut [usize; 3]);
 }
 
 // A non-null p must point to an immutable C string valid for 'a.
 unsafe fn nonempty<'a>(p: Str) -> Option<&'a CStr> {
-    return_if!(p.is_null(), None);
-    let s = unsafe { CStr::from_ptr(p) };
-    (!s.is_empty()).then_some(s)
+    unsafe { p.as_ref().map(|_| CStr::from_ptr(p)) }.filter(|s| !s.is_empty())
 }
 
 fn same_file(a: &CStr, b: &CStr) -> bool {
     // Both Darwin LP64 stat layouts have dev_t at byte 0 and ino64_t at 8.
-    let (mut x, mut y) = ([0; 18], [0; 18]);
-    a == b
-        || unsafe { stat(a.as_ptr(), &mut x) == 0 && stat(b.as_ptr(), &mut y) == 0 }
-            && x[0] as u32 == y[0] as u32
-            && x[1] == y[1]
+    let id = |p: &CStr| {
+        let mut st = [0; 18];
+        (unsafe { stat(p.as_ptr(), &mut st) } == 0).then_some((st[0] as u32, st[1]))
+    };
+    a == b || id(a).is_some_and(|x| id(b) == Some(x))
 }
 
-#[repr(C)]
-enum Query {
-    Extent(usize, usize),
-    Contains(usize, bool),
+// target == 0 accumulates [lo, hi); target != 0 checks containment in hi.
+extern "C" fn visit(&&[base, size]: &&Range, [target, lo, hi]: &mut [usize; 3]) -> i32 {
+    if *target == 0 {
+        (*lo, *hi) = ((*lo).min(base), (*hi).max(base.saturating_add(size)));
+        return 1;
+    }
+    *hi = usize::from(*target >= base && *target - base < size);
+    i32::from(*hi == 0)
 }
 
-extern "C" fn visit(&&[base, size]: &&Range, query: &mut Query) -> i32 {
-    match query {
-        Query::Contains(addr, found) => {
-            *found = *addr >= base && *addr - base < size;
-            i32::from(!*found)
+// Resolve and validate against the same retained image. Looking it up again
+// by basename could select a different image with the same file name.
+fn scan(target: Option<(&CStr, usize)>) -> Option<(usize, usize)> {
+    unsafe {
+        let main = gum_process_get_main_module()?;
+        let mut owned = None;
+        if let Some((name, _)) = target.filter(|(n, _)| !n.is_empty()) {
+            if !same_file(name, nonempty(gum_module_get_path(main))?) {
+                let p = name.as_ptr();
+                owned = Some(gum_module_load(p, null_mut()).or_else(|| find_module(p))?);
+            }
         }
-        Query::Extent(lo, hi) => {
-            *lo = (*lo).min(base);
-            *hi = (*hi).max(base.saturating_add(size));
-            1
-        }
+        let m = owned.as_ref().map_or(main, |o| o.0);
+        let base = gum_module_get_range(m)?.as_ref()[0];
+        return_if!(base == 0, None);
+        let mut q = match target {
+            Some((_, off)) => [base.checked_add(off)?, 0, 0],
+            None => [0, usize::MAX, 0],
+        };
+        gum_module_enumerate_ranges(m, 1, visit, &mut q);
+        let [pc, lo, hi] = q;
+        (hi > lo).then_some((if pc != 0 { pc } else { base }, hi - lo))
     }
 }
 
 impl Manager {
     pub fn main_range(&self) -> Option<(usize, usize)> {
-        // The main module is borrowed from Gum for the process lifetime.
-        unsafe {
-            let m = gum_process_get_main_module()?;
-            let base = gum_module_get_range(m)?.as_ref()[0];
-            let mut r = Query::Extent(usize::MAX, 0);
-            gum_module_enumerate_ranges(m, 1, visit, &mut r);
-            match r {
-                Query::Extent(lo, hi) if base != 0 && hi > lo => Some((base, hi - lo)),
-                _ => None,
-            }
-        }
-    }
-}
-
-// Resolve and validate against the same retained image. Looking it up again
-// by basename could select a different image with the same file name.
-fn resolve(module: &mut [u8], key: &CStr) -> Result<usize, i32> {
-    let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
-    let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
-    unsafe {
-        let main = gum_process_get_main_module().ok_or(-2)?;
-        let exe = nonempty(gum_module_get_path(main)).ok_or(-2)?;
-        let path = if name.is_empty() || same_file(name, exe) {
-            exe
-        } else {
-            name
-        }
-        .as_ptr();
-        let m = gum_module_load(path, null_mut())
-            .or_else(|| gum_process_find_module_by_name(path))
-            .ok_or(-2)?;
-        let base = gum_module_get_range(m.0).ok_or(-2)?.as_ref()[0];
-        return_if!(base == 0, Err(-2));
-        let pc = base.checked_add(offset).ok_or(-2)?;
-        let mut query = Query::Contains(pc, false);
-        gum_module_enumerate_ranges(m.0, 1, visit, &mut query);
-        return_if!(matches!(query, Query::Contains(_, true)), Ok(pc));
-        Err(-2)
+        scan(None)
     }
 }
 
 pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
     unsafe {
-        let name = some_or_return!(nonempty(name), true);
-        (0.._dyld_image_count())
-            .filter_map(|i| nonempty(_dyld_get_image_name(i)))
-            .any(|path| same_file(name, path))
+        nonempty(name).is_none_or(|name| {
+            (0.._dyld_image_count())
+                .any(|i| nonempty(_dyld_get_image_name(i)).is_some_and(|p| same_file(name, p)))
+        })
     }
 }
 
@@ -111,7 +87,12 @@ pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool
 /// Supply a valid C string and writable address slot.
 pub unsafe extern "C" fn bpftime_uprobe_parse(_: Ptr, arg: Str, out: *mut Ptr) -> i32 {
     return_if!(arg.is_null() || out.is_null(), -22);
-    let result = target::parse(unsafe { CStr::from_ptr(arg) }, &mut [0; 4096], resolve);
-    unsafe { *out = result.unwrap_or(0) as Ptr };
+    let (arg, out) = unsafe { (CStr::from_ptr(arg), &mut *out) };
+    let result = target::parse(arg, &mut [0; 4096], |module, key| {
+        let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
+        let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
+        scan(Some((name, offset))).map(|(pc, _)| pc).ok_or(-2)
+    });
+    *out = result.unwrap_or(0) as Ptr;
     result.err().unwrap_or(0)
 }
