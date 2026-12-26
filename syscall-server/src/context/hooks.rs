@@ -7,6 +7,8 @@ fn denied<'a>(failed: bool, file: impl FnOnce() -> Option<&'a CStr>) -> Option<m
     return_if!(!failed || !matches!(host_errno(), 1 | 13), None);
     maps::parse(file()?.to_bytes())
 }
+/// # Safety
+/// `file` must be a valid C string when non-null and emulated or denied.
 pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u32) -> i32 {
     let at = dir.unwrap_or(AT_FDCWD as i32);
     let mut path = [0; 4096];
@@ -23,6 +25,8 @@ pub(super) unsafe fn open_file(dir: Option<i32>, file: Name, flags: i32, mode: u
     not(any(all(feature = "preload", not(test)), all(test, native_tests))),
     allow(dead_code, reason = "fopen needs preload or linked tests")
 )]
+/// # Safety
+/// `file` and `flags` must be valid C strings when non-null.
 pub(super) unsafe fn bpftime_fopen(file: Name, flags: Name) -> Ptr {
     let mut buf = [[0; 4096]; 2];
     let name = || unsafe { optional_cstr(file) };
@@ -134,7 +138,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
         EPOLL_WAIT | EPOLL_PWAIT if n >= 0 && (n == EPOLL_WAIT || e == 0) => {
             let (ev, max, timeout) = (b as *mut Event, c as i32, d as i32);
             let wait = |t| {
-                let raw_wait = worker || LISTENER.load(Acquire).cast_signed() >= 0;
+                let raw_wait = worker || LISTENER.load(Acquire) >= 3;
                 return_if!(raw_wait, unsafe { raw(n, a, b, c, t as i64, e, f) as i32 });
                 native(unsafe { epoll_wait::call(fd, ev, max, t) })
             };
@@ -148,11 +152,8 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
         }
         MMAP => {
             let (addr, len, prot, flags, fd) = (a as Ptr, b as usize, c as i32, d as i32, e as i32);
-            if let Some(ptr) = mapping(fd, prot, len) {
-                return ptr;
-            }
-            return_if!(worker, host());
-            return native(unsafe { mmap::call(addr, len, prot, flags, fd, f) } as i64);
+            let call = || native(unsafe { mmap::call(addr, len, prot, flags, fd, f) } as i64);
+            return mapping(fd, prot, len).unwrap_or_else(|| if worker { host() } else { call() });
         }
         MUNMAP if b != 0 && in_shm(a as Ptr) => 0,
         MUNMAP if !worker => native(unsafe { munmap::call(a as Ptr, b as usize) }),

@@ -9,16 +9,14 @@ fn arm(refresh: bool) {
     let enabled = || bpftime_runtime::env(c"BPFTIME_GO_SECCOMP", |v| v.is_some());
     return_if!(!enabled());
     // A single install claim protects both the config refresh and startup.
-    let claim = LISTENER.compare_exchange(u32::MAX, seccomp_notifier::STARTING, AcqRel, Acquire);
+    let claim = LISTENER.compare_exchange(0, seccomp_notifier::STARTING, AcqRel, Acquire);
     return_if!(claim.is_err());
-    if refresh {
-        unsafe { bootstrap(&mut *agent_config().cast_mut()) };
-    }
+    refresh.then(|| unsafe { bootstrap(&mut *agent_config().cast_mut()) });
     if context::active() {
         // Complete SHM startup before any worker can re-enter dispatch.
         seccomp_notifier::install();
     } else {
-        LISTENER.store((-2i32).cast_unsigned(), Release);
+        LISTENER.store(1, Release);
         message(
             4,
             b"rootless: syscall server prewarm failed; skipping seccomp",
@@ -33,6 +31,8 @@ extern "C" fn constructor() {
     arm(false)
 }
 
+/// # Safety
+/// `resident`, when non-null, must be writable as an `i32`.
 #[no_mangle]
 unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
     if let Some(flag) = unsafe { resident.as_mut() } {
@@ -41,4 +41,4 @@ unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
     arm(true)
 }
 
-bpftime_attach_common::preload_main!(context::dlsym, before = constructor());
+bpftime_attach_common::preload_main!(bpftime_attach_common::linux::dlsym, before = constructor());

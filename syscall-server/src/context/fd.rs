@@ -37,8 +37,7 @@ pub(super) fn reserve(min: i32) -> i32 {
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
     let rc = make(fd);
-    return_if!(rc >= 0, rc);
-    release(fd);
+    (rc < 0).then(|| release(fd));
     rc
 }
 pub(super) fn with_fd(make: impl FnOnce(i32) -> i32) -> i32 {
@@ -62,6 +61,8 @@ static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 fn outer(fd: i32) -> Option<MapAttr> {
     handler_fields(fd, 1, |h| h.attr).filter(|a| matches!(a.ty, 12 | 13))
 }
+/// # Safety
+/// `key` and any non-null `value` must satisfy the map element ABI for `fd`.
 pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, flags: u64) -> i32 {
     let op = if value.is_some() { 1 } else { 2 };
     let apply = |v: *mut u8| unsafe { bpftime_map_apply(fd, op, key, v, flags, true) as i32 };
@@ -81,20 +82,18 @@ pub(super) unsafe fn change(fd: i32, key: *const u8, value: Option<*mut u8>, fla
     let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
     let rc = apply(replacement);
     drop(guard);
-    dispose_inner(if rc < 0 { new } else { old });
+    let stale = if rc < 0 { new } else { old };
+    (stale > 0).then(|| dispose(stale));
     rc
-}
-fn dispose_inner(fd: i32) {
-    return_if!(fd <= 0);
-    dispose(fd)
 }
 fn release_inner(fd: i32) {
     let Some(attr) = outer(fd) else { return };
     return_if!(bpftime_map_refs(fd) != 1);
     let mut stack = [0u8; 512];
     let size = attr.key_size as usize;
-    let len = if size > stack.len() { size } else { 0 };
-    let Ok(buf) = buffer(len) else { return };
+    let Ok(buf) = buffer(if size > stack.len() { size } else { 0 }) else {
+        return;
+    };
     let key = buf.as_ref().map_or(stack.as_mut_ptr(), |m| m.as_ptr());
     let mut prev = null_mut();
     // Both cursors use the key-sized storage above.
@@ -104,7 +103,7 @@ fn release_inner(fd: i32) {
         let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
         drop(guard);
         prev = key;
-        dispose_inner(old);
+        (old > 0).then(|| dispose(old));
     }
 }
 // Direct hooks and notifications both finish bookkeeping locally. A fork
@@ -113,7 +112,7 @@ pub(super) fn pass_through() -> bool {
     // A plain close or dup must never wait for startup or drain the log.
     STATE.load(Acquire) != 2
         || !bpftime_global_shm_is_initialized()
-        || (LISTENER.load(Acquire).cast_signed() >= 0 && getpid() != OWNER.load(Acquire))
+        || (LISTENER.load(Acquire) >= 3 && getpid() != OWNER.load(Acquire))
 }
 #[cfg(any(native_tests, feature = "context"))]
 pub(crate) fn deferred(fd: i32) -> bool {
@@ -148,9 +147,7 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
     dispose(fd);
     return_if!(!detach && !program, 0);
     fence(SeqCst);
-    if detach {
-        reap(true);
-    }
+    detach.then(|| reap(true));
     reap(false);
     0
 }
@@ -179,9 +176,7 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     return_if!(rc < 0, rc);
     // A runtime dup already hid its destination. Only a host dup leaves a live map.
     local_epoll::on_replace(to, ring);
-    if !kernel() && is_map(to) {
-        bpftime_unpublish(to);
-    }
+    (!kernel() && is_map(to)).then(|| bpftime_unpublish(to));
     rc
 }
 fn replace(fd: i32, to: i32, flags: i32) -> i32 {

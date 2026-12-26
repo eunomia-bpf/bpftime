@@ -46,8 +46,9 @@ fn concurrent_init_waits_for_setup() {
 
 #[cfg(any(test, all(target_os = "linux", feature = "context")))]
 use core::sync::atomic::AtomicU32;
+// 0 = idle, 1 = disabled, 2 = starting, fd + 3 = active listener descriptor.
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub(super) static LISTENER: AtomicU32 = AtomicU32::new(u32::MAX);
+pub(super) static LISTENER: AtomicU32 = AtomicU32::new(0);
 
 // Linux syscall numbers for x86-64 and the generic ABI, respectively.
 macro_rules! numbers {
