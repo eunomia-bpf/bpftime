@@ -1,0 +1,67 @@
+name: Verification
+on:
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'hax.toml'
+      - '.github/workflows/verification.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'verification/**'
+      - 'hax.toml'
+      - '.github/workflows/verification.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: 2
+      LEAN_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 verification/check_proofs.py
+      - name: Prepare Rust extraction
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libelf-dev libboost-dev zlib1g-dev
+          git submodule update --init --depth 1 third_party/ubpf third_party/bpftool bpftime-verifier/ebpf-verifier
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C bpftime-verifier/ebpf-verifier submodule update --init --depth 1 external/ELFIO external/libbtf external/radix_tree
+          make deps
+          rustup toolchain install nightly-2026-11-25 --profile minimal --component rustc-dev,rust-src,llvm-tools-preview,miri
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/pereq-dev/hax/releases/download/cargo-hax-v0.5.1/cargo-hax-x86_64-unknown-linux-gnu.tar.zst -o hax.tar.zst
+          echo '5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9  hax.tar.zst' | sha256sum -c -
+          tar -xf hax.tar.zst -C "$HOME/.cargo/bin"
+      - name: Reproduce the checked-in extraction
+        run: |
+          ./verification/extract.sh
+          python3 verification/check_proofs.py
+          git diff --exit-code -- verification hax.toml
+          test -z "$(git ls-files --others --exclude-standard verification)"
+      - name: Install Lean and pinned libraries
+        working-directory: verification
+        run: |
+          version=$(sed 's/.*:v//' lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/lean-$version-linux/bin:$PATH"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+          python3 lean-deps.py
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("../hax.toml", "rb"))["tools"]["aeneas"])')
+          backend="${XDG_CACHE_HOME:-$HOME/.cache}/hax/tools/aeneas/$rev/backends/lean"
+          modules=$(grep -rhE '^(public )?import (all )?Mathlib' "$backend"/Aeneas* .lake/packages/hax/CoreModels* | grep -oE 'Mathlib[.a-zA-Z0-9_]*' | sort -u)
+          lake build cache
+          lake env bash -c 'cd .lake/packages/mathlib && .lake/build/bin/cache get "$@"' -- $modules
+      - name: Check proofs and audit axioms
+        working-directory: verification
+        run: lake build
+      - name: Extract workspace libraries and binaries including C ABI bodies
+        run: python3 verification/workspace.py

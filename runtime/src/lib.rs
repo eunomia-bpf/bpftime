@@ -109,7 +109,8 @@ pub use helper::iter::{Seq, CAP};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{
-    is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
+    is_gpu as map_is_gpu, stride as percpu_stride, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP,
+    PROG_ARRAY, RINGBUF,
 };
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
 pub use map::MapAttr;

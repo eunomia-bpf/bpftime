@@ -36,14 +36,14 @@ export!(unsafe fn bpftime_uprobe_create(fd: i32, pid: i32, name: Name, value: u6
     ret: bool, aux: usize) -> i32 =>
     unsafe { probe_event(fd, pid, name, value, 6 + ret as i32, aux) });
 export!(unsafe fn bpftime_add_custom_perf_event(ty: i32, name: Name) -> i32 => event(-1, ty, unsafe { name_bytes(name) }, None));
-export!(unsafe fn bpftime_map_lookup_elem(fd: i32, k: *const u8) -> *const u8 => unsafe { lookup(fd, k, true) });
-export!(unsafe fn bpftime_map_update_elem(fd: i32, k: *const u8, v: *const u8, flags: u64) -> i64 =>
+export!(unsafe fn bpftime_map_lookup_elem(fd: i32, k: Key) -> Key => unsafe { lookup(fd, k, true) });
+export!(unsafe fn bpftime_map_update_elem(fd: i32, k: Key, v: Key, flags: u64) -> i64 =>
     unsafe { bpftime_map_update_elem_with_origin(fd, k, v, flags, true) });
 export!(fn bpftime_config() -> *mut RuntimeConfig => config_ptr());
 export!(unsafe fn bpftime_shm_open() -> Name => unsafe { open_shm() }.unwrap_or(core::ptr::null()));
-export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => handler_fields(fd, kind, core::ptr::from_ref).unwrap_or(core::ptr::null()));
-export!(fn bpftime_handler_name(fd: i32) -> Name => handler_fields(fd, 0, Handler::label).unwrap_or(core::ptr::null()));
-export!(fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => handler_fields(fd, kind, Handler::data).unwrap_or(null_mut()));
+export!(fn bpftime_handler(fd: i32, kind: i32) -> *const Handler => core::ptr::from_ref(some_or_return!(get(fd, kind), core::ptr::null())));
+export!(fn bpftime_handler_name(fd: i32) -> Name => some_or_return!(get(fd, 0), core::ptr::null()).label());
+export!(fn bpftime_handler_data(fd: i32, kind: i32) -> *mut u8 => some_or_return!(get(fd, kind), null_mut()).data());
 export!(unsafe fn bpftime_aot(fd: i32, src: Key, len: usize) -> *mut u8 => unsafe { aot(fd, src, len) });
 export!(fn bpftime_close(fd: i32) => unpublish(fd, true, None));
 export!(unsafe fn bpftime_poll_from_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 => unsafe { poll_ringbuf(fd, ctx, cb) });

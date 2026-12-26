@@ -46,7 +46,7 @@ pub fn is_gpu(t: i32) -> bool {
     matches!(t, DEVICE_MAP..=GPU_KERNEL_SHARED_ARRAY_MAP | PERGPUTD_ARRAY_HOST_MAP..=GPU_ARRAY_HOST_MAP | GPU_RINGBUF_MAP)
 }
 /// Per-CPU values are 8-byte aligned, matching the bpf syscall layout.
-pub(crate) fn stride(size: u32) -> usize {
+pub fn stride(size: u32) -> usize {
     (size as usize).next_multiple_of(8)
 }
 pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
@@ -110,19 +110,28 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
         STACK_TRACE | RINGBUF | LPM_TRIE => t,
         _ => EXTENSION,
     };
-    let entries = n as usize;
-    plan.bytes = match plan.backend {
-        ARRAY | QUEUE => entries
-            .checked_mul(plan.width(plan.slots))
-            .ok_or(-E2BIG as i32)?,
-        STACK_TRACE => entries.checked_mul(size as usize + 8).ok_or(invalid)?,
-        RINGBUF => 2 * (page + entries),
-        BLOOM_FILTER => (super::bloom_filter::bits_needed(n, plan.hashes.into()) / 8) as usize,
-        _ => 0,
-    };
-    Ok(plan)
+    plan.finish(page)
 }
 impl MapPlan {
+    // Size the selected backend once, after family and access checks.
+    fn finish(mut self, page: usize) -> Result<Self, i32> {
+        let entries = self.entries as usize;
+        self.bytes = match self.backend {
+            ARRAY | QUEUE => entries
+                .checked_mul(self.width(self.slots))
+                .ok_or(-E2BIG as i32)?,
+            STACK_TRACE => entries
+                .checked_mul(self.size as usize + 8)
+                .ok_or(-EINVAL as i32)?,
+            RINGBUF => 2 * (page + entries),
+            BLOOM_FILTER => {
+                (super::bloom_filter::bits_needed(self.entries, self.hashes.into()) / 8) as usize
+            }
+            _ => 0,
+        };
+        Ok(self)
+    }
+
     // -1 requests the whole syscall value. Only helpers can select a private vCPU.
     #[inline(always)]
     pub(crate) fn slot_offset(&self, row: u32, cpu: i32) -> Result<usize, i64> {
