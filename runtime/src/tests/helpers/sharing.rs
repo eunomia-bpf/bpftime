@@ -335,6 +335,67 @@ fixture!(shared, fork_excludes_writers, || unsafe {
     assert!(!CTX.writer.busy());
 });
 
+fixture!(shared, signal_backend_helper_admission, || {
+    use bpftime_attach_common::{register_helpers, Helper};
+    const FUNCTIONS: [Helper; 3] = [get_func_ip, get_attach_cookie, get_current_pid_tgid];
+    unsafe extern "C" fn helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
+        let rc = unsafe { register_helpers(reg, ctx, FUNCTIONS) };
+        return_if!(rc != 0, rc);
+        unsafe { reg(ctx, 205, c"custom".as_ptr(), get_func_ip as Ptr) }
+    }
+    let ops = Ops {
+        signal: true,
+        helpers: Some(helpers),
+        ..Ops::default()
+    };
+    let ctx = create_context();
+    assert_eq!(ops.publish(ctx, &[42], null_mut(), Some(|| {})), 0);
+    for (id, f) in [
+        (183, FUNCTIONS[0]),
+        (184, FUNCTIONS[1]),
+        (186, FUNCTIONS[2]),
+        (205, get_func_ip),
+    ] {
+        let mut code = [u64::from(id) << 32 | 0x85, 0x95];
+        let mut p: ProgState = unsafe { core::mem::zeroed() };
+        (p.name, p.data, p.count) = (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
+        let name = p.name;
+        unsafe {
+            rs_prog_init(&mut p, (*config_ptr()).vm_name.as_ptr());
+            assert_eq!(register_helper(&mut p, id, name, trace_printk as Ptr), 0);
+            assert_eq!(rs_load(&mut p, false, null_mut()), 0);
+            assert_eq!(rs_load(&mut p, true, null_mut()), -ENOTSUP as i32);
+            // A replacement invalidates the previous load before readmission.
+            assert_eq!(register_helper(&mut p, id, name, f as Ptr), 0);
+            assert_eq!(rs_load(&mut p, true, null_mut()), INVALID);
+            rs_prog_unload(&mut p, true);
+        }
+        assert!(signal_safe(id, f as _));
+        assert!(!signal_safe(id, trace_printk as _));
+    }
+    assert!(!signal_safe(183, get_attach_cookie as _));
+    assert!(signal_safe(173, get_func_ip as _));
+    assert_eq!(close_context(ctx), 0);
+    assert!(!signal_safe(183, get_func_ip as _));
+    assert!(!signal_safe(205, get_func_ip as _));
+
+    // A signal backend with allow_helper controls admission directly.
+    unsafe extern "C" fn allow(_: Ptr, id: u32, p: Ptr) -> bool {
+        id == 300 && p == get_current_pid_tgid as Ptr
+    }
+    let ctx = create_context();
+    let custom = Ops {
+        signal: true,
+        allow_helper: Some(allow),
+        ..Ops::default()
+    };
+    assert_eq!(custom.publish(ctx, &[43], null_mut(), Some(|| {})), 0);
+    assert!(signal_safe(300, get_current_pid_tgid as _));
+    assert!(!signal_safe(300, trace_printk as _));
+    assert!(!signal_safe(173, get_func_ip as _));
+    assert_eq!(close_context(ctx), 0);
+});
+
 fixture!(isolated, concurrent_registration, || unsafe {
     let ops: Ops = core::mem::zeroed();
     let ctx = create_context();

@@ -6,16 +6,14 @@ pub(crate) mod iter;
 use crate::sys::{EINVAL, ENOSPC};
 use core::iter::Peekable;
 
-pub(crate) mod algorithms {
-    // The rootless symbol table reserves 128 bytes at each function.
-    pub const FSBASE: usize = 0xffff_ffff_8120_0700;
-    pub(crate) const TLS_SET: usize = 0xffff_ffff_8120_0800;
-    pub(crate) const STUB_SIZE: usize = 128;
+// The rootless symbol table reserves 128 bytes at each function.
+pub const FSBASE: usize = 0xffff_ffff_8120_0700;
+pub(crate) const TLS_SET: usize = 0xffff_ffff_8120_0800;
+pub(crate) const STUB_SIZE: usize = 128;
 
-    // Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
-    pub(crate) fn map_fd(raw: u64) -> i32 {
-        i32::try_from(raw).unwrap_or(-1)
-    }
+// Clamp out-of-range scalars to -1 so truncation cannot alias a live map fd.
+pub(crate) fn map_fd(raw: u64) -> i32 {
+    i32::try_from(raw).unwrap_or(-1)
 }
 
 #[cfg(target_os = "linux")]

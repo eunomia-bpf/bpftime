@@ -120,7 +120,7 @@ pub(crate) fn deferred(fd: i32) -> bool {
     word.load(Acquire) & (1 << (fd & 63)) != 0
 }
 fn referenced(fd: i32) -> bool {
-    (unsafe { bpftime_is_map_referenced_by_prog(fd) } != 0)
+    (bpftime_is_map_referenced_by_prog(fd) != 0)
         || (is_program(fd) && bpf::entries().any(|(prog, _)| prog == fd))
 }
 pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {

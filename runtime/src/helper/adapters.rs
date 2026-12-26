@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-use super::{algorithms, pair, valid_buffer};
+use super::{map_fd, pair, valid_buffer, FSBASE, STUB_SIZE, TLS_SET};
 use crate::*;
-use algorithms::{map_fd, STUB_SIZE};
 use core::ptr::copy;
 use core::sync::atomic::Ordering::*;
 use map::{ringbuf::HEADER, stack_trace, Data, Key};
@@ -463,9 +462,9 @@ unsafe fn synthetic_read(dst: usize, n: usize, src: usize, checked: bool) -> i64
     let offset = src % STUB_SIZE;
     let instruction = match src - offset {
         // mov %rsi, disp32(%rdi)
-        algorithms::FSBASE => 0xb78948 | ((crate::btf::FSBASE as u64) << 24),
+        FSBASE => 0xb78948 | ((crate::btf::FSBASE as u64) << 24),
         // ldr x0, [x0, #imm12 * 8]
-        algorithms::TLS_SET => 0xf940_0000 | ((crate::btf::TP_VALUE as u64 / 8) << 10),
+        TLS_SET => 0xf940_0000 | ((crate::btf::TP_VALUE as u64 / 8) << 10),
         _ => return -EFAULT,
     };
     return_if!(n > STUB_SIZE - offset, -EFAULT);
@@ -608,17 +607,6 @@ unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
     0
 }
 
-// Backends own 183/184/186. Shared IDs also require a matching address.
-pub(crate) extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
-    match id {
-        183 | 184 | 186 => true,
-        173 => p == get_func_ip as _,
-        174 => p == get_attach_cookie as _,
-        58 => p == override_value as _,
-        187 => p == set_retval as _,
-        _ => false,
-    }
-}
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
 #[cold]
@@ -729,7 +717,7 @@ pub fn restore_vcpu((cpu, leased): (i32, bool)) {
 ))]
 mod synthetic_tests {
     use super::*;
-    use algorithms::{FSBASE, TLS_SET};
+    use super::{FSBASE, TLS_SET};
 
     #[test]
     fn stub_reads_are_bounded_and_leave_errno_unchanged() {
