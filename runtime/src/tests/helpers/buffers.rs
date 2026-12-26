@@ -95,7 +95,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     unsafe extern "C" fn walk(obj: Ptr, out: *mut u64, cap: usize) -> i32 {
         let frames = unsafe { &*obj.cast::<std::vec::Vec<u64>>() };
         let n = frames.len().min(cap);
-        unsafe { copy_nonoverlapping(frames.as_ptr(), out, n) };
+        unsafe { core::ptr::copy_nonoverlapping(frames.as_ptr(), out, n) };
         n as i32
     }
     // Install only a stack provider. No program or VM is needed for a walk.

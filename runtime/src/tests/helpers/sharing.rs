@@ -321,16 +321,18 @@ mod linux {
 }
 
 fixture!(shared, fork_excludes_writers, || unsafe {
-    child(|| !WRITER.busy() && bpftime_global_shm_is_initialized());
+    child(|| !CTX.writer.busy() && bpftime_global_shm_is_initialized());
     before_fork();
     assert!(create_context().is_null());
     let inert = || {
-        FROZEN.load(Acquire) && !bpftime_global_shm_is_initialized() && create_context().is_null()
+        CTX.frozen.load(Acquire)
+            && !bpftime_global_shm_is_initialized()
+            && create_context().is_null()
     };
     thread::spawn(move || child(inert)).join().unwrap();
-    assert!(WRITER.busy());
+    assert!(CTX.writer.busy());
     parent_fork();
-    assert!(!WRITER.busy());
+    assert!(!CTX.writer.busy());
 });
 
 fixture!(isolated, concurrent_registration, || unsafe {
@@ -353,13 +355,13 @@ fixture!(isolated, concurrent_registration, || unsafe {
 #[cfg(map_fixtures)]
 fixture!(isolated, destroy_excludes_attached_program, || unsafe {
     extern "C" fn destroy(_: Ptr) {
-        READERS.with_lease(|| assert!(context().is_null()));
+        CTX.readers.with_lease(|| assert!(context().is_null()));
     }
     let ctx = create_context();
     let mut ops: Ops = core::mem::zeroed();
     ops.destroy = Some(destroy);
     assert_eq!(ops.publish(ctx, &[2], null_mut(), None::<fn()>), 0);
-    READERS.with_lease(|| {
+    CTX.readers.with_lease(|| {
         let close = || bpftime_attach_ctx_destroy(context());
         assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
         bpftime_ctx_destroy(ctx);
