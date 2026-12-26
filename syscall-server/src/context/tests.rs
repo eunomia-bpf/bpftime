@@ -145,10 +145,17 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
         return if fd < 0 {
             -2
         } else {
-            unsafe { bpftime_perf_event::raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0) }
+            unsafe {
+                bpftime_runtime::sys::raw::raw(
+                    if X86 { 32 } else { 23 },
+                    [fd as usize, 0, 0, 0, 0, 0],
+                ) as i64
+            }
         };
     }
-    unsafe { bpftime_perf_event::raw(n, a, b, c, d, e, f) }
+    unsafe {
+        bpftime_runtime::sys::raw::raw(n as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64
+    }
 }
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 static MAP_FD: AtomicI32 = AtomicI32::new(-1);

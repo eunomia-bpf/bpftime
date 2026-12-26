@@ -18,7 +18,7 @@ macro_rules! symbol {
 #[macro_use]
 mod context;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-mod maps;
+use bpftime_runtime::sys::maps;
 #[cfg(all(linux_sampler, feature = "preload", not(test)))]
 mod rootless_agent;
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]

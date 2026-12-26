@@ -7,7 +7,8 @@ use bpftime_runtime::{
     bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,
     bpftime_map_lookup_elem_with_origin as lookup_elem, bpftime_map_storage,
     bpftime_map_update_elem_with_origin as update_elem, bpftime_map_value_size_from_syscall,
-    bpftime_maps_create, bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
+    bpftime_maps_create, bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping,
+    sys::raw::MappedRegion, MapAttr,
 };
 use std::{
     ffi::{CStr, CString},
@@ -156,7 +157,8 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert!(pid >= 0);
         if pid == 0 {
             bpftime_destroy_global_shm();
-            if crate::device::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+            let mapped = MappedRegion::map(base as usize, 1, 0, 0x22, -1);
+            if mapped.map_or(0, MappedRegion::leak) != base as usize {
                 _exit(1)
             }
             bpftime_initialize_global_shm(1);

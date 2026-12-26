@@ -5,6 +5,7 @@
 #[cfg(any(not(test), native))]
 use crate::maps::{Data, Key};
 use crate::{device::Handle, Addr, Str};
+pub use bpftime_runtime::sys::raw::atexit;
 use std::ffi::{c_char, c_void};
 
 pub type EmitFn = unsafe extern "C" fn(*mut c_void, *const u8, usize);
@@ -41,9 +42,6 @@ unsafe extern "C" {
     pub safe fn cudaGetLastError() -> i32;
     pub safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
     pub safe fn bpf_obj_get_info_by_fd(fd: i32, info: &mut [u32; 6], len: &mut u32) -> i32;
-    pub safe fn getpagesize() -> i32;
-    pub safe fn gettid() -> i32;
-    pub safe fn atexit(func: extern "C" fn()) -> i32;
 }
 
 // Handle- and pointer-consuming FFI calls remain `unsafe` outside `unsafe extern`.
@@ -77,8 +75,6 @@ extern "C" {
     pub fn bpf_map_update_elem(fd: i32, key: &u32, value: Key, flags: u64) -> i32;
     #[cfg(any(not(test), native))]
     pub fn bpf_map_delete_elem(fd: i32, key: &u32) -> i32;
-    pub fn mmap(addr: Addr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Addr;
-    pub fn munmap(addr: Addr, len: usize) -> i32;
     pub fn cuModuleLoadData(module: &mut usize, image: *const u8) -> i32;
     pub fn cuModuleGetGlobal_v2(ptr: &mut u64, len: &mut usize, module: usize, name: Str) -> i32;
     pub fn cuModuleGetFunction(out: &mut usize, module: usize, name: Str) -> i32;

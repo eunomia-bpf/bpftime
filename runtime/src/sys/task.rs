@@ -267,7 +267,7 @@ pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
 pub fn enter_callback() -> Option<*mut Callbacks> {
     unsafe {
         return_if!(
-            bpftime_attach_common::process_attach_callbacks_suppressed.load(Acquire),
+            crate::sys::raw::process_attach_callbacks_suppressed.load(Acquire),
             None
         );
         let state = local()?.callbacks.get();

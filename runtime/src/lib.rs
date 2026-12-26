@@ -23,10 +23,23 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
-#[macro_use(return_if, some_or_return)]
-extern crate bpftime_attach_common;
 #[doc(hidden)]
-pub use bpftime_attach_common::{return_if, some_or_return};
+#[macro_export]
+macro_rules! return_if { ($c:expr $(, $v:expr)? $(,)?) => { if $c { return $($v)?; } }; }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! some_or_return { ($v:expr $(, $m:expr)? $(,)?) => { match $v { Some(v) => v, None => return $($m)? } }; }
+pub type Addr = Ptr;
+pub type Str = Name;
+pub type Path = [u8; 4096];
+#[cfg(target_os = "linux")]
+pub(crate) type Id = [u64; 3];
+pub fn device_program(name: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
+    (
+        cuda && name.starts_with(b"cuda__"),
+        rocm && name.ends_with(b"__rocm"),
+    )
+}
 
 // Preserve the negative status when a fallible operation reaches an ABI callback.
 #[macro_export]
@@ -79,7 +92,6 @@ macro_rules! fixture {
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod attach;
 pub mod btf;
-use bpftime_attach_common::tls;
 pub use btf::TaskStruct;
 mod config;
 #[allow(
@@ -97,7 +109,8 @@ mod map;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod prog;
 mod shm;
-mod sys;
+#[macro_use]
+pub mod sys;
 
 pub use attach::owner::*;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
@@ -113,7 +126,7 @@ pub use map::dispatch::{
 };
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
 pub use map::MapAttr;
-pub use prog::{tail::drop_targets, vm::*};
+pub use prog::{elf as aot_elf, tail::*, vm::*};
 pub use shm::{
     async_ring::*,
     lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
@@ -129,6 +142,7 @@ pub use sys::task::{
     bpftime_callback_state, enter_callback, suppress_callbacks, Callbacks, Override, PerfSample,
     ThreadState, ZERO_STACK,
 };
+pub use sys::{load_aot_object, raw::errno as host_errno};
 
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
@@ -150,10 +164,7 @@ const MISSING: i32 = -sys::ENOENT as i32;
 // the environment stable during startup/reload.
 #[allow(unsafe_code)]
 pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
-    extern "C" {
-        fn getenv(name: Name) -> Name;
-    }
-    let p = unsafe { getenv(key.as_ptr()) };
+    let p = unsafe { sys::raw::getenv(key.as_ptr()) };
     read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
 }
 #[allow(unsafe_code)]

@@ -6,14 +6,14 @@ pub(crate) use crate::ffi::Buf;
 use crate::ffi::*;
 #[cfg(all(test, native))]
 pub(crate) use crate::ffi::{
-    cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain, cuInit, mmap,
+    cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain, cuInit,
 };
 use crate::gdr::Mapping;
 use crate::maps::{Data, Map, Op, PER_THREAD};
 use crate::OnDrop;
+use bpftime_runtime::sys::raw::{getpagesize, MappedRegion};
 use bpftime_runtime::{config_ptr, return_if, some_or_return};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::ptr::null_mut;
 use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
@@ -188,20 +188,18 @@ impl View {
 pub(crate) struct KernelView {
     #[cfg_attr(all(test, not(native)), expect(dead_code))]
     fd: OwnedFd,
-    base: usize,
-    bytes: usize,
+    region: Option<MappedRegion>,
     registered: AtomicU8,
 }
 
-// Unregister host mapping from CUDA before munmap so no stale device pointer survives.
+// Unregister host mapping from CUDA before MappedRegion::drop calls munmap.
 impl Drop for KernelView {
     fn drop(&mut self) {
         #[cfg(any(not(test), native))]
         if *self.registered.get_mut() == 2 {
-            unsafe { cuMemHostUnregister(self.base) };
-        }
-        if self.base != 0 {
-            unsafe { munmap(self.base as _, self.bytes) };
+            if let Some(r) = &self.region {
+                unsafe { cuMemHostUnregister(r.as_ptr() as usize) };
+            }
         }
     }
 }
@@ -226,35 +224,34 @@ impl KernelView {
             .checked_mul(count)
             .and_then(|n| n.checked_next_multiple_of(page))
             .ok_or(-7)?;
-        let addr = unsafe { mmap(null_mut(), bytes, 3, 1, fd.as_raw_fd(), 0) } as usize;
+        let region = unsafe { MappedRegion::map(0, bytes, 3, 1, fd.as_raw_fd()) };
         Ok(Self {
             fd,
-            base: if addr == usize::MAX { 0 } else { addr },
-            bytes,
+            region,
             registered: AtomicU8::new(0),
         })
     }
 
     // Register the mapping once; failed registrations stop retrying without spinning.
     pub(crate) fn device_address(&self) -> u64 {
-        return_if!(self.base == 0, 0);
+        let r = some_or_return!(&self.region, 0);
         if self
             .registered
             .compare_exchange(0, 1, AcqRel, Acquire)
             .is_ok()
         {
-            let ok = unsafe { cuMemHostRegister_v2(self.base, self.bytes, 3) == 0 };
+            let ok = unsafe { cuMemHostRegister_v2(r.as_ptr() as usize, r.len(), 3) == 0 };
             self.registered.store(if ok { 2 } else { 3 }, Release);
         }
         return_if!(self.registered.load(Acquire) != 2, 0);
-        device_pointer(self.base as Data)
+        device_pointer(r.as_ptr())
     }
 
     // Read or mutate one external kernel-map entry via mmap when mapped, or via bpf() syscalls.
     pub(crate) fn access(&self, data: &mut [u8], index: u32, op: Op<'_>) -> Result<Data, i32> {
         let size = data.len();
-        if self.base != 0 {
-            let ptr = (self.base as Data).wrapping_add(index as usize * size);
+        if let Some(r) = &self.region {
+            let ptr = r.as_ptr().wrapping_add(index as usize * size);
             let slot = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
             match op {
                 Op::Update(src, _) => slot.copy_from_slice(src),

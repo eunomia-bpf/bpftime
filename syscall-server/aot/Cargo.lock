@@ -15,23 +15,26 @@ version = "0.1.0"
 dependencies = [
  "bpftime-verifier",
  "bpftime_build",
+ "bpftime_runtime",
  "bpftime_vm",
  "llvmbpf-compiler",
 ]
-
-[[package]]
-name = "bpftime_attach_common"
-version = "0.1.0"
 
 [[package]]
 name = "bpftime_build"
 version = "0.1.0"
 
 [[package]]
+name = "bpftime_runtime"
+version = "0.1.0"
+dependencies = [
+ "bpftime_vm",
+]
+
+[[package]]
 name = "bpftime_vm"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_build",
 ]
 

@@ -3,8 +3,10 @@
 //! the producer can decline unsupported output, the consumer rejects bad input.
 #![forbid(unsafe_code)]
 
-use super::check;
-use bpftime_attach_common::elf::{name, word, MAGIC};
+use crate::sys::elf::{name, word, MAGIC};
+fn check(valid: bool) -> Option<()> {
+    valid.then_some(())
+}
 
 pub struct Object<'a> {
     pub text: &'a [u8],
@@ -102,7 +104,8 @@ impl<'a> Object<'a> {
 
     // Each supported branch needs one veneer. Only AArch64 mixes absolute
     // operands and branches. Sizing never needs to resolve a symbol or read text.
-    pub(super) fn veneers(&self) -> usize {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn veneers(&self) -> usize {
         let branch = |r: &&[u8; 24]| {
             cfg!(target_arch = "riscv64")
                 || (cfg!(target_arch = "aarch64") && word(*r, 8, 4) != 257)
@@ -146,10 +149,57 @@ impl<'a> Object<'a> {
                 let digits = symbol.strip_prefix(b"_bpf_helper_ext_")?;
                 // The ABI requires exactly four decimal digits, with no leading sign.
                 check(digits.len() == 4)?;
-                Some(bpftime_attach_common::number(digits, 10)? as u32)
+                Some(crate::sys::number(digits, 10)? as u32)
             };
             apply(off, id, branch)?;
         }
         Some(self.entry)
     }
+}
+
+#[cfg(target_os = "linux")]
+const RISCV: bool = cfg!(target_arch = "riscv64");
+#[cfg(target_os = "linux")]
+pub(crate) const VENEER: usize = if RISCV { 24 } else { 16 };
+
+#[cfg(target_os = "linux")]
+pub(crate) fn emit(
+    obj: &Object<'_>,
+    mut next: usize,
+    bytes: &mut [u8],
+    mut lookup: impl FnMut(Option<u32>) -> Option<(usize, usize)>,
+) -> Option<(usize, u64)> {
+    fn at<const N: usize>(bytes: &mut [u8], offset: usize) -> Option<&mut [u8; N]> {
+        bytes.get_mut(offset..)?.first_chunk_mut()
+    }
+    bytes[..obj.text.len()].copy_from_slice(obj.text);
+    let mut mask = 0;
+    let offset = obj.relocate(|off, id, branch| {
+        let (slot, addr) = lookup(id)?;
+        mask |= 1u64 << slot;
+        let dest = if branch {
+            let delta = next.checked_sub(off)?;
+            if RISCV {
+                return_if!(delta >= 0x7fff_f800, None);
+                *at(bytes, next)? = 0x0000_0013_0002_8067_0102_b283_0000_0297u128.to_le_bytes();
+                let pair = at(bytes, off)?;
+                let imm = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64) << 52);
+                *pair = (u64::from_le_bytes(*pair) | imm).to_le_bytes();
+            } else {
+                return_if!(delta >= 1 << 27, None);
+                *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
+                let insn = at(bytes, off)?;
+                *insn =
+                    ((u32::from_le_bytes(*insn) & 0xfc00_0000) | (delta as u32 >> 2)).to_le_bytes();
+            }
+            let literal = next + VENEER - 8;
+            next += VENEER;
+            literal
+        } else {
+            off
+        };
+        *at(bytes, dest)? = (addr as u64).to_le_bytes();
+        Some(())
+    })?;
+    Some((offset, mask))
 }

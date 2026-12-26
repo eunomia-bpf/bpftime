@@ -621,11 +621,6 @@ pub(crate) extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
 }
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
-#[cold]
-pub fn host_errno() -> i32 {
-    unsafe { *sys::errno() }
-}
-
 #[inline]
 unsafe fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
     // Only legacy backends signal an error via -1 and host errno.
@@ -735,7 +730,7 @@ mod synthetic_tests {
     fn stub_reads_are_bounded_and_leave_errno_unchanged() {
         unsafe {
             let off = crate::btf::FSBASE as u32;
-            let err = sys::errno();
+            let err = sys::raw::errno_slot().as_ptr().cast_const();
             let before = err.read();
             let mut buf = [0xab_u8; 129];
             let dst = buf.as_mut_ptr() as usize;

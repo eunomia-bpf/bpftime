@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 use super::*;
-use maps::File;
+type File = [u64; 3];
 
 const EPERM: i32 = -1;
 pub(super) const EACCES: i32 = -13;
@@ -29,7 +29,7 @@ pub(super) fn resolve(
     append(path, base, b"/maps")?;
     let file = {
         let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan(range, logical, |buf| fd.read(buf).unwrap_or(0))?
+        maps::scan_range(range, logical, |buf| fd.read(buf).unwrap_or(0))?
     };
     let name = cstr(logical)?;
     join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
@@ -49,10 +49,10 @@ pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
 #[test]
 fn exact_links_and_file_identity() {
     assert_eq!(
-        maps::parse(b"/proc/1234/map_files/7f0000-7f1000"),
+        maps::parse_map_file(b"/proc/1234/map_files/7f0000-7f1000", getpid()),
         Some((1234, (0x7f0000, 0x7f1000)))
     );
-    assert!(maps::parse(b"/proc/1/map_files/0-1").is_some());
+    assert!(maps::parse_map_file(b"/proc/1/map_files/0-1", getpid()).is_some());
     for s in [
         "",
         "/proc/0/map_files/1-2",
@@ -62,7 +62,7 @@ fn exact_links_and_file_identity() {
         "/proc/abc/map_files/1-2",
         "/proc/1/maps/1-2",
     ] {
-        assert!(maps::parse(s.as_bytes()).is_none());
+        assert!(maps::parse_map_file(s.as_bytes(), getpid()).is_none());
     }
     let choose = |rc, dev, ino, want| {
         let st = [ino, dev, 0];

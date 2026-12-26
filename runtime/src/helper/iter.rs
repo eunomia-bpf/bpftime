@@ -13,8 +13,8 @@ pub struct Seq {
 
 use super::adapters::{clear_fault, snprintf, valid_args};
 use super::valid_buffer;
+use crate::sys::raw::MappedRegion;
 use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL};
-use bpftime_attach_common::linux::MappedRegion;
 pub(crate) const EOVERFLOW: i64 = 75;
 
 fn active_seq() -> Result<*mut Seq, i64> {

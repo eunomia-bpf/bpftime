@@ -5,7 +5,7 @@
 use llvmbpf_compiler::{compile_aot_object, Options};
 use std::ffi::c_char;
 
-use bpftime_vm::elf;
+use bpftime_runtime::aot_elf as elf;
 
 pub fn compile(code: &[u8]) -> Option<Vec<u8>> {
     let arch = match std::env::consts::ARCH {

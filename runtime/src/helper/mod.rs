@@ -32,7 +32,7 @@ pub(crate) mod identity {
     pub(crate) fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
         let read = procfs::proc_reader(c"/proc/self/maps")?;
         let mut range = None;
-        bpftime_attach_common::headers::<4096>(read, |lo, hi, perms, line| {
+        crate::sys::headers::<4096>(read, |lo, hi, perms, line| {
             let (lo, hi) = (lo as usize, hi as usize);
             return_if!(!(lo..hi).contains(&sp) || perms[0] != b'r', false);
             let worker = tp > sp && tp <= hi && tp - sp <= 64 << 20;
@@ -79,7 +79,7 @@ pub(crate) mod identity {
         bytes.for_each(drop);
         let name = CStr::from_bytes_until_nul(&path).ok()?;
         return_if!(left == 0, None);
-        let st = bpftime_attach_common::linux::stat(-100, name)?;
+        let st = crate::sys::raw::stat(-100, name)?;
         let mode = st[if crate::sys::os::X86 { 3 } else { 2 }];
         (mode & 0o170000 == 0o040000).then_some(st[1])
     }

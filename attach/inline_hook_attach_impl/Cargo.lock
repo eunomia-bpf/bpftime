@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "bpftime_attach_common"
 version = "0.1.0"
+dependencies = [
+ "bpftime_runtime",
+]
 
 [[package]]
 name = "bpftime_build"
@@ -24,7 +27,6 @@ dependencies = [
 name = "bpftime_runtime"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_vm",
 ]
 
@@ -40,7 +42,6 @@ dependencies = [
 name = "bpftime_vm"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_build",
 ]
 

@@ -47,6 +47,7 @@ extern "C" {
     pub(crate) fn raise(sig: i32) -> i32;
     pub(crate) fn _exit(status: i32) -> !;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn getpagesize() -> i32;
     pub(crate) fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     pub(crate) fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
@@ -91,7 +92,7 @@ pub(crate) fn wait(pid: i32) -> i32 {
 }
 
 pub(crate) unsafe fn preserves_errno<T>(value: i32, f: impl FnOnce() -> T) -> T {
-    let p = unsafe { sys::errno() }.cast_mut();
+    let p = sys::raw::errno_slot().as_ptr().cast_const().cast_mut();
     unsafe { *p = value };
     let result = f();
     assert_eq!(unsafe { *p }, value);
@@ -698,4 +699,88 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         bpftime_close(cfd);
         bpftime_close(pa);
     });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn getpagesize() -> i32 {
+    crate::sys::raw::getpagesize()
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn load_text_and_large_text() {
+    use crate::aot_elf::Object;
+    // ELF64 with one string table shared by sections and symbols.
+    let mut elf = [0u8; 240 + 6 * 64];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..21].copy_from_slice(&[1, 0, 62, 0, 1]);
+    (elf[40], elf[52]) = (240, 64);
+    elf[58..64].copy_from_slice(&[64, 0, 6, 0, 1, 0]);
+    let names = b"\0.rela.text\0.rela.ltext\0bpf_main\0_bpf_helper_ext_0014\0";
+    elf[176..176 + names.len()].copy_from_slice(names);
+    // Section 0 is null. All fields except flags fit in their low byte.
+    let sections = [
+        // name, type, flags, offset, size, link, info, entry size
+        (0, 3, 0u32, 176, names.len() as u8, 0, 0, 0),
+        (6, 1, 6, 64, 0, 0, 0, 0),             // .text
+        (17, 1, 0x1000_0006, 64, 12, 0, 0, 0), // .ltext
+        (0, 2, 0, 80, 72, 1, 1, 24),           // symbols
+        (12, 4, 0x40, 152, 24, 4, 3, 24),      // .rela.ltext
+    ];
+    for (s, (name, kind, flags, off, size, link, info, stride)) in elf[240 + 64..]
+        .as_chunks_mut::<64>()
+        .0
+        .iter_mut()
+        .zip(sections)
+    {
+        s[8..12].copy_from_slice(&flags.to_le_bytes());
+        (s[0], s[4], s[24], s[32], s[40], s[44], s[56]) =
+            (name, kind, off, size, link, info, stride);
+    }
+    // bpf_main, helper 14, and R_X86_64_64 for the movabs immediate.
+    (elf[104], elf[108], elf[110], elf[120]) = (24, 0x12, 3, 12);
+    (elf[128], elf[132]) = (33, 0x10);
+    (elf[152], elf[160], elf[164]) = (2, 1, 2);
+    elf[64..66].copy_from_slice(&[0x48, 0xb8]); // movabs $helper, %rax
+    elf[74..76].copy_from_slice(&[0xff, 0xe0]); // jmp *%rax
+
+    extern "C" fn helper(_: Ptr, n: usize) -> u64 {
+        n as u64 + 1
+    }
+    let run = |bytes: &[u8]| {
+        let Some(vm) = (unsafe { bpftime_vm::ebpf_create(c"ubpf".as_ptr()).as_mut() }) else {
+            panic!("failed to create vm");
+        };
+        unsafe {
+            assert_eq!(vm.register(14, c"helper", helper as Ptr), 0);
+            let entry = crate::load_aot_object(vm, bytes.as_ptr(), bytes.len());
+            assert_eq!(entry.map(|f| f(core::ptr::null_mut(), 41)), Some(42));
+            assert!(crate::load_aot_object(vm, bytes.as_ptr(), 1).is_none());
+            bpftime_vm::ebpf_destroy(vm);
+        }
+    };
+    run(&elf);
+    const TEXT_SIZE: usize = 240 + 2 * 64 + 32;
+    const RELA: usize = 240 + 5 * 64;
+    // Truncated table, bad stride, duplicate text, and out-of-range section indices.
+    assert!(Object::parse(&elf[..elf.len() - 1]).is_none());
+    for (field, value) in [
+        (TEXT_SIZE, 12),
+        (RELA, 1),
+        (RELA + 44, 2),
+        (110, 2),
+        (58, 8),
+        (RELA + 44, 6),
+        (RELA + 40, 6),
+        (134, 6),
+    ] {
+        let mut bad = elf;
+        bad[field] = value;
+        assert!(Object::parse(&bad).is_none(), "field {field}");
+    }
+    // Even a correctly named .rela.text must not target the empty section.
+    (elf[RELA], elf[RELA + 44]) = (1, 2);
+    assert!(Object::parse(&elf).is_none());
+    (elf[TEXT_SIZE], elf[TEXT_SIZE + 64], elf[110]) = (12, 0, 2);
+    run(&elf);
 }

@@ -18,12 +18,7 @@ extern "C" {
     fn waitpid(pid: i32, st: *mut i32, f: i32) -> i32;
     fn signal(sig: i32, h: usize) -> usize;
     #[cfg(target_os = "linux")]
-    fn geteuid() -> u32;
-    #[cfg(target_os = "linux")]
     fn prctl(opt: i32, ...) -> i32;
-    #[cfg_attr(target_os = "macos", link_name = "__error")]
-    #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
-    fn errno() -> *mut i32;
     #[cfg(target_os = "linux")]
     static mut environ: *mut *mut c_char;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -65,9 +60,7 @@ extern "C" {
 
 // Process, signal, uid, and async-signal-safe pre_exec hooks.
 #[cfg(target_os = "linux")]
-pub fn euid() -> u32 {
-    unsafe { geteuid() }
-}
+pub use bpftime_runtime::sys::raw::euid;
 pub fn kill_pid(pid: i32, sig: i32) -> i32 {
     unsafe { kill(pid, sig) }
 }
@@ -221,7 +214,7 @@ fn c_json(p: Text, f: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
         .downcast_ref::<io::Error>()
         .and_then(io::Error::raw_os_error)
         .unwrap_or(22);
-    unsafe { *errno() = c };
+    bpftime_runtime::sys::raw::errno_slot().set(c);
     -1
 }
 /// # Safety

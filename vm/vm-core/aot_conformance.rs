@@ -26,7 +26,7 @@ fn run() -> Option<u64> {
     unsafe {
         let vm = ebpf_create(c"ubpf".as_ptr()).as_mut()?;
         let result = if vm.register(5, c"ktime_get_ns", noop as *mut _) == 0 {
-            vm.load_aot_object(object.as_ptr(), object.len())
+            bpftime_runtime::load_aot_object(vm, object.as_ptr(), object.len())
                 .map(|entry| entry(memory.as_mut_ptr().cast(), memory.len()))
         } else {
             None

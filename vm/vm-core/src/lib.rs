@@ -6,7 +6,10 @@
 #![allow(clippy::missing_safety_doc)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use bpftime_attach_common::{Addr as Ptr, Str};
+type Ptr = *mut c_void;
+type Str = *const c_char;
+macro_rules! return_if { ($c:expr $(, $v:expr)? $(,)?) => { if $c { return $($v)?; } }; }
+macro_rules! some_or_return { ($v:expr $(, $m:expr)? $(,)?) => { match $v { Some(x) => x, None => return $($m)? } }; }
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
@@ -27,11 +30,18 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-mod aot;
-pub mod elf;
 mod patch;
 mod ubpf;
 
+pub type AotEntry = unsafe extern "C" fn(Ptr, usize) -> u64;
+pub type Unmap = unsafe fn(*mut u8, usize);
+pub struct AotImage(pub u64, pub *mut u8, pub usize, pub Unmap);
+#[allow(unsafe_code)]
+impl Drop for AotImage {
+    fn drop(&mut self) {
+        unsafe { (self.3)(self.1, self.2) };
+    }
+}
 use patch::Helpers;
 pub use patch::{insn, Insn};
 pub use ubpf::*;
@@ -41,7 +51,7 @@ type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
 type Diagnostic = Option<NonNull<c_char>>;
 // A C caller need not initialize the diagnostic slot before passing it in.
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
-type Jit = Option<aot::Entry>;
+type Jit = Option<AotEntry>;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
 #[derive(Default)]
@@ -100,7 +110,7 @@ static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { slot([EMPTY; MAX_INSNS]) }
 pub struct Vm {
     raw: Backend,
     helpers: Helpers,
-    image: Option<(aot::Image, aot::Entry)>,
+    image: Option<(AotImage, AotEntry)>,
     slot: Claim,
 }
 
@@ -126,6 +136,15 @@ impl Vm {
         };
     }
 
+    #[allow(unsafe_code)]
+    pub unsafe fn set_aot(&mut self, image: Option<(AotImage, AotEntry)>) {
+        self.image = image;
+    }
+
+    pub fn helper_target(&self, id: Option<u32>) -> Option<(usize, usize)> {
+        self.helpers.target(id)
+    }
+
     // Slots are never reused. Replacing a helper invalidates its old slot.
     pub fn aot_signal_safe(&self, check: extern "C" fn(u32, *const c_void) -> bool) -> bool {
         self.image.as_ref().is_some_and(|(image, _)| {
@@ -138,13 +157,7 @@ impl Vm {
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "native-tests",
-        all(target_os = "linux", target_arch = "x86_64")
-    )
-))]
+#[cfg(all(test, feature = "native-tests"))]
 #[allow(unsafe_code)]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
     unsafe {
@@ -229,18 +242,16 @@ mod tests {
         for jump in [insn(0x05, 0, -2, 0), insn(0x06, 0, 0, -2)] {
             let (mut reader, writer) = io::pipe()?;
             let saved = io::stderr().as_fd().try_clone_to_owned()?;
-            unsafe {
-                assert_eq!(dup2(writer.as_raw_fd(), 2), 2);
-                let outcome = std::panic::catch_unwind(|| {
-                    with_vm(|vm| {
-                        assert_eq!(vm.load(&[insn(0x07, 0, 0, 1), jump, EXIT], None), 0);
-                        assert_ne!(ebpf_exec(vm, null_mut(), 0, &mut 0), 0);
-                    })
-                });
-                assert_eq!(dup2(saved.as_raw_fd(), 2), 2);
-                if let Err(err) = outcome {
-                    std::panic::resume_unwind(err)
-                }
+            assert_eq!(unsafe { dup2(writer.as_raw_fd(), 2) }, 2);
+            let outcome = std::panic::catch_unwind(|| {
+                with_vm(|vm| {
+                    assert_eq!(vm.load(&[insn(0x07, 0, 0, 1), jump, EXIT], None), 0);
+                    assert_ne!(unsafe { ebpf_exec(vm, null_mut(), 0, &mut 0) }, 0);
+                })
+            });
+            assert_eq!(unsafe { dup2(saved.as_raw_fd(), 2) }, 2);
+            if let Err(err) = outcome {
+                std::panic::resume_unwind(err)
             }
             drop(writer);
             assert_eq!(reader.read(&mut [0])?, 0);

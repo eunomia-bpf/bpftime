@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use bpftime_runtime::sys::raw::{atexit, getpid};
 use bpftime_runtime::*;
 use core::ffi::CStr;
 use core::{ffi::c_void, mem::MaybeUninit, ptr::null_mut};
@@ -7,7 +8,7 @@ mod local_epoll;
 #[cfg_attr(test, allow(dead_code, unused_imports))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod sys;
-use sys::*;
+use self::sys::*;
 #[cfg_attr(test, allow(dead_code, reason = "preload-only test helpers"))]
 mod log_output;
 pub use log_output::{bpftime_setup_cli_logging, message};
@@ -22,10 +23,6 @@ const ENOSPC: i32 = 28;
 // serve only as opaque identities, never as Rust references.
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    safe fn getpid() -> i32;
-    safe fn atexit(f: extern "C" fn()) -> i32;
-    #[cfg_attr(target_os = "macos", link_name = "__error")]
-    fn __errno_location() -> *mut i32;
     #[cfg(target_os = "linux")]
     safe fn pthread_sigmask(how: i32, set: Option<&Mask>, old: Option<&mut Mask>) -> i32;
     #[cfg(target_os = "linux")]
@@ -37,10 +34,9 @@ fn native<T: From<i32> + PartialEq>(rc: T) -> T {
     return_if!(rc == (-1).into(), (-host_errno().max(1)).into());
     rc
 }
-#[allow(unsafe_code)]
 fn posix(rc: i32) -> i32 {
     return_if!(rc >= 0, rc);
-    unsafe { *__errno_location() = rc.wrapping_neg() };
+    bpftime_runtime::sys::raw::errno_slot().set(rc.wrapping_neg());
     -1
 }
 

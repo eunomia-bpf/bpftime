@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::{patch::PatchError, patch::PatchError::*, *};
-use bpftime_attach_common::{return_if, some_or_return};
 use core::slice::from_raw_parts as insns;
 
 // uBPF returns malloc-owned strings. Only an explicit char ** transfers ownership.
