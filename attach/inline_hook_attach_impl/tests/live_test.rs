@@ -426,6 +426,29 @@ fn live_mid_function_preserves_flags() {
 #[test]
 fn live_short_prologue() {
     let _guard = SERIAL.lock().unwrap();
+    // Multi-threaded non-atomic prologues must fail -EOPNOTSUPP instead of RT-signal parking.
+    let state = core::sync::atomic::AtomicU8::new(0);
+    thread::scope(|s| {
+        s.spawn(|| {
+            state.store(1, Release);
+            while state.load(Acquire) == 1 {
+                thread::yield_now();
+            }
+        });
+        while state.load(Acquire) == 0 {
+            thread::yield_now();
+        }
+        let rc = with_attach_writer(|g| {
+            BACKEND.attach(
+                g,
+                Callback::Fn(|_, _| Ok(0), 0),
+                inline_short as *const () as usize,
+                ENTRY,
+            )
+        });
+        state.store(2, Release);
+        assert_eq!(rc, Some(Err(-95)));
+    });
     // Only the calling thread survives fork, so IH_LIVE can mask signals to patch.
     assert!(child_ok(|| {
         let probe = Probe::default();
@@ -501,7 +524,10 @@ fn stack_helpers_follow_the_probed_callers() {
                 expected[level + 1] = stack_inner as Addr as u64;
                 expected[level + 2] = stack_outer as Addr as u64;
                 for &(frames, bytes, id) in [entry, leave] {
-                    if bytes != ((level + 3) * 8) as i64 { std::eprintln!("FAIL depth={depth} probe_outer={probe_outer} level={level} bytes={bytes} frames={frames:#x?} expected={expected:#x?}"); } assert_eq!(bytes, ((level + 3) * 8) as i64);
+                    if bytes != ((level + 3) * 8) as i64 {
+                        std::eprintln!("FAIL depth={depth} probe_outer={probe_outer} level={level} bytes={bytes} frames={frames:#x?} expected={expected:#x?}");
+                    }
+                    assert_eq!(bytes, ((level + 3) * 8) as i64);
                     assert_eq!(frames, expected);
                     assert!(id >= 0, "stack ID {id}");
                     let id = id as u32;

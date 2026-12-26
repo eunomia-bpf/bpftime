@@ -45,6 +45,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Formal verification follows the source-bound Rust-to-Lean 4 unbounded proof approach consistently across all code, including FFI and platform adapter layers, rather than leaving an unverified FFI split.
 
+- **2026-12-23: default to inline hooks on Linux x86-64 and AArch64 (#1419 Phase 3)**
+  > inline hook 默认也要做
+  >
+  > 然后以后目录布局也不允许大改。
+
+  The agent defaults to `bpftime_inline_hook` (`verihook@c810276f`, with AArch64 `IH_LIVE` fixed by #1960 / #1900 and safe Rust API adopted in #1992) for entry, return, override and replacement probes on Linux x86-64 and AArch64. Default `IH_LIVE` only attaches to atomic prologues or single-threaded processes and returns `-EOPNOTSUPP` on multi-threaded non-atomic prologues so it never installs RT signal handlers or parks sibling threads, preserving the 2026-11-26 `Signals:` rule; `BPFTIME_INLINE_HOOK_QUIESCENT=1` remains fallback-only. Frida Gum stays opt-in on Linux (`--no-default-features --features bpftime_frida`) and remains the macOS default; Linux RISC-V defaults to trap probes. Both backend directories stay in place, and the CLI still uses Frida Core for injection.
+
 - **2026-12-23: keep directory layout stable, keep ROCm, keep lock-free LPM trie, and keep single-purpose PRs**
   > 然后以后目录布局也不允许大改。
   > 我觉得不改目录布局但是每一个文件夹里面的都得清晰啊

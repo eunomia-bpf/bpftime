@@ -250,19 +250,38 @@ fn pending_main_program_probe() {
         std::hint::black_box(value) + 1
     }
 
+    extern "C" {
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
+        fn _exit(rc: i32) -> !;
+    }
+
     let _session = session();
     A.create(2);
-    let ctx = bpftime_attach_ctx_create();
-    assert!(!ctx.is_null());
-    assert!(bpftime_frida::register(ctx) >= 0);
-    assert_eq!(ctx_run(ctx, 0, -1), 0);
-    A.probe(c"", module(target as Ptr).1);
-    assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
-    assert_eq!(target(1), 2);
+    let off = module(target as Ptr).1;
+    // Fork a single-threaded child so default inline hooks patch without RT-signal quiesce.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let ctx = bpftime_attach_ctx_create();
+        assert!(!ctx.is_null());
+        #[cfg(uprobe = "frida")]
+        assert!(bpftime_frida::register(ctx) >= 0);
+        #[cfg(uprobe = "inline")]
+        assert!(bpftime_inline_hook::register(ctx) >= 0);
+        #[cfg(uprobe = "trap")]
+        assert!(bpftime_trap::register(ctx) >= 0);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        A.probe(c"", off);
+        assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
+        assert_eq!(target(1), 2);
+        assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
+        assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
+        close_context(ctx);
+        unsafe { _exit(0) };
+    }
+    let mut status = 0;
+    assert!(pid > 0 && unsafe { waitpid(pid, &mut status, 0) } == pid && status == 0);
     assert_eq!(A.hits(), 1);
-    assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
-    assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
-    close_context(ctx);
 }
 
 #[test]
