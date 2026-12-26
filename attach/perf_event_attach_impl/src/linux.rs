@@ -39,7 +39,7 @@ struct Session(());
 
 fn drain_async(_session: &Session) -> usize {
     let raw_ring = bpftime_async_ring();
-    let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0);
+    let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0).as_ptr();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
@@ -71,12 +71,9 @@ fn drain_async(_session: &Session) -> usize {
                     attach_cookie: s.attach_cookie,
                     func_ip: s.func_ip,
                 };
-                unsafe {
-                    let depth = &raw mut (*tls.as_ptr()).depth;
-                    let prev = depth.replace(s.tail_call_depth.into());
-                    exec_sample(s.target_prog_fd, s.target_ticket, &sample, &mut data[..n]);
-                    depth.write(prev);
-                }
+                let prev = unsafe { (&raw mut (*tls).depth).replace(s.tail_call_depth.into()) };
+                unsafe { exec_sample(s.target_prog_fd, s.target_ticket, &sample, &mut data[..n]) };
+                unsafe { (&raw mut (*tls).depth).write(prev) };
                 restore_vcpu(saved);
             }
             drained += 1;
@@ -141,10 +138,7 @@ impl Sampler {
     /// # Safety
     /// Keep the runtime session live during dispatch and until finish succeeds.
     pub unsafe fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
-        self.with(|v| {
-            return_if!(!active(), 0);
-            v.poll(&Session(()), only_async)
-        })
+        self.with(|v| v.poll(&Session(()), only_async, active))
     }
 }
 
@@ -157,14 +151,14 @@ pub mod os {
 // this thread and validate every candidate against the target task list.
 fn tid_offset() -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
-    unsafe {
+    {
         let base: *const u8;
-        core::arch::asm!("mov {}, fs:[0]", out(reg) base);
-        let ok = !base.is_null() && base.add(16).cast::<*const u8>().read() == base;
+        unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) base) };
+        let ok = !base.is_null() && unsafe { base.add(16).cast::<*const u8>().read() } == base;
         return_if!(!ok, None);
         let id = sys::tid();
         let mut offsets = core::iter::once(0x2d0).chain((0x100..=0x600).step_by(4));
-        offsets.find(|&i| base.add(i).cast::<i32>().read() == id)
+        offsets.find(|&i| unsafe { base.add(i).cast::<i32>().read() } == id)
     }
     #[cfg(not(target_arch = "x86_64"))]
     None
@@ -197,19 +191,17 @@ impl<T> Table<T> {
         unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.1) }
     }
     fn push(&mut self, value: T) -> Option<&mut T> {
-        unsafe {
-            if self.1 == self.2 {
-                let cap = self.1.checked_mul(2)?.max(64);
-                let map = MappedRegion::writable(cap.checked_mul(size_of::<T>())?).ok()?;
-                let dst = map.as_ptr().cast::<T>();
-                return_if!(!dst.is_aligned(), None);
-                // Move the initialized prefix before releasing the previous mapping.
-                self.ptr().copy_to_nonoverlapping(dst, self.1);
-                (self.0, self.2) = (Some(map), cap);
-            }
-            // The next slot is aligned and within capacity, but still uninitialized.
-            self.ptr().add(self.1).write(value);
+        if self.1 == self.2 {
+            let cap = self.1.checked_mul(2)?.max(64);
+            let map = MappedRegion::writable(cap.checked_mul(size_of::<T>())?).ok()?;
+            let dst = map.as_ptr().cast::<T>();
+            return_if!(!dst.is_aligned(), None);
+            // Move the initialized prefix before releasing the previous mapping.
+            unsafe { self.ptr().copy_to_nonoverlapping(dst, self.1) };
+            (self.0, self.2) = (Some(map), cap);
         }
+        // The next slot is aligned and within capacity, but still uninitialized.
+        unsafe { self.ptr().add(self.1).write(value) };
         self.1 += 1;
         self.items_mut().last_mut()
     }
@@ -239,10 +231,8 @@ impl<T> Table<T> {
 // perf_event_attr v3 through clockid. IP, TID, TIME, REGS_USER, STACK_USER.
 fn open_event(tid: i32, [a, b, c, d, e, f]: [u64; 6]) -> Result<OwnedFd, i32> {
     let attr = [1 | (96 << 32), a, b, c, 0, d, 0, 0, 0, 0, e, f];
-    unsafe {
-        let fd = sys::perf_event_open(&attr, tid, -1, -1, 8) as i32;
-        OwnedFd::from_raw(fd).ok_or(fd)
-    }
+    let fd = unsafe { sys::perf_event_open(&attr, tid, -1, -1, 8) } as i32;
+    unsafe { OwnedFd::from_raw(fd) }.ok_or(fd)
 }
 
 // A ring owns its mapping and fd together. Its data follows the metadata page.
@@ -304,7 +294,13 @@ fn emit(_: &Session, tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: 
 }
 
 impl State {
-    fn poll(&mut self, session: &Session, only_async: bool) -> usize {
+    fn poll(
+        &mut self,
+        session: &Session,
+        only_async: bool,
+        active: impl FnOnce() -> bool,
+    ) -> usize {
+        return_if!(!active(), 0);
         let count = drain_async(session);
         return_if!(only_async, count);
         self.drain(session);
