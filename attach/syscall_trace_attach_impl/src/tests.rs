@@ -74,7 +74,7 @@ impl<F> Drop for Fixture<'_, F> {
 }
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
     Fixture {
-        trace: unsafe { core::mem::zeroed() },
+        trace: Trace::new(),
         next: Cell::new(0),
         links: (0..=CAPACITY).map(|i| (i, callback)).collect(),
     }
