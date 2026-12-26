@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{task::PROCESS, EFAULT};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "linux")]
 use {bpftime_attach_common::linux, core::ffi::CStr};
 
@@ -28,14 +28,18 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// Only cache identities when the child handler can invalidate them.
+pub(crate) fn cached_id(slot: &AtomicU32, read: impl FnOnce() -> u32) -> u32 {
+    return_if!(!PROCESS.fork_ready.load(Relaxed), read());
+    let id = slot.load(Relaxed);
+    return_if!(id != 0, id);
+    let id = read();
+    slot.store(id, Relaxed);
+    id
+}
+
 pub fn local_pid() -> i32 {
-    let p = PROCESS.pid.load(Relaxed);
-    return_if!(p != 0, p);
-    let p = getpid();
-    if PROCESS.fork_ready.load(Relaxed) {
-        PROCESS.pid.store(p, Relaxed);
-    }
-    p
+    cached_id(&PROCESS.pid, || getpid() as u32) as i32
 }
 #[cfg(target_os = "linux")]
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
@@ -51,11 +55,6 @@ pub(crate) fn single_threaded() -> bool {
         let links = if X86 { st[2] } else { st[2] >> 32 };
         links == 3
     })
-}
-#[cfg(target_os = "linux")]
-pub fn directory_inode(path: &CStr) -> Option<u64> {
-    let st = linux::stat(-100, path)?;
-    (st[if X86 { 3 } else { 2 }] & 0o170000 == 0o040000).then_some(st[1])
 }
 
 #[cfg(target_os = "linux")]
