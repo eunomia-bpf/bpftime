@@ -173,9 +173,7 @@ unsafe extern "C" fn startup() {
             -> i32;
     }
     #[cfg(target_os = "linux")]
-    unsafe {
-        sys::os::init_vdso()
-    };
+    sys::os::init_vdso();
     unsafe { defaults() };
     let rc = unsafe { pthread_atfork(before_fork, parent_fork, after_fork) };
     PROCESS.fork_ready.store(rc == 0, Release);

@@ -52,7 +52,9 @@ impl<T> core::ops::Deref for View<'_, T> {
 }
 // One process-local owner. BASE publishes all validated views together.
 // Only unsafe, quiescent teardown may end these session-long borrows.
-static mut LIVE: core::mem::MaybeUninit<Mapped> = core::mem::MaybeUninit::uninit();
+struct Live(core::cell::UnsafeCell<core::mem::MaybeUninit<Mapped>>);
+unsafe impl Sync for Live {}
+static LIVE: Live = Live(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 static BASE: AtomicPtr<Mapped> = AtomicPtr::new(ptr::null_mut());
 pub(crate) struct Mapped {
     region: Mapping,
@@ -117,9 +119,7 @@ pub unsafe fn close_session() {
     return_if!(p.is_null());
     unsafe { p.drop_in_place() };
 }
-/// Keep session users quiescent until startup completes.
-pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<(), i32> {
-    return_if!(mode == 2, Ok(()));
+fn open_segment(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<Mapped, i32> {
     let mut buf = [0; 265];
     let path = session::path(&mut buf, name)?;
     if mode == 0 {
@@ -138,11 +138,11 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         let size = if created { mb << 20 } else { 0 };
         let region = map(Fd(fd), size, size_of::<Header>() + 8).ok()?;
         let Mapping { ptr: p, len, .. } = region;
-        extern "C" {
-            fn getpagesize() -> i32;
-        }
-        let page = unsafe { getpagesize() } as usize;
         let raw = p.cast::<Header>();
+        #[cfg(target_os = "linux")]
+        let page = linux::getpagesize() as usize;
+        #[cfg(target_os = "macos")]
+        let page = super::os::sysconf(29) as usize;
         // Openers may already read magic. Never borrow the whole header mutably.
         let h = unsafe {
             if created {
@@ -174,9 +174,7 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
             table,
             created,
         };
-        if created {
-            unsafe { create(&m) }?;
-        }
+        return_if!(created && create(&m).is_none(), None);
         let off = h.ring.load(Acquire);
         if off != 0 {
             return_if!(off < first + 16, None);
@@ -192,20 +190,25 @@ pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result
         }
         Some(m)
     };
-    let m = open().ok_or_else(|| {
+    open().ok_or_else(|| {
         if created {
             unlink(path);
         }
         crate::INVALID
-    })?;
-    let h = m.header;
-    let local = (&raw mut LIVE).cast::<Mapped>();
+    })
+}
+/// Keep session users quiescent until startup completes.
+pub(crate) unsafe fn start(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<(), i32> {
+    return_if!(mode == 2, Ok(()));
+    let m = open_segment(mode, name, cfg)?;
+    let local = LIVE.0.get().cast::<Mapped>();
+    let log = (&raw const m.header.log).cast_mut();
     unsafe { local.write(m) };
     BASE.store(local, Release);
-    crate::bind_log_ring((&raw const h.log).cast_mut());
+    crate::bind_log_ring(log);
     Ok(())
 }
-unsafe fn create(h: &Mapped) -> Option<()> {
+fn create(h: &Mapped) -> Option<()> {
     let ready = unsafe { h.lock.init() && h.vcpus().iter().all(|v| v.init()) };
     return_if!(!ready, None);
     h.word(h.arena.start)?
