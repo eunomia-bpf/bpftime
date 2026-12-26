@@ -35,6 +35,7 @@ mod ptx;
 mod runtime;
 
 pub use maps::bpftime_gpu_poll_ringbuf;
+pub use ptx::set_late_ptx;
 pub use runtime::{bpftime_cuda_factory, bpftime_cuda_run};
 
 use bpftime_runtime::{install_device_hooks, DeviceHooks, MapOps};

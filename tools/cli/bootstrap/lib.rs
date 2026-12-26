@@ -63,10 +63,27 @@ unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<&'static CStr> {
     let len = dec(head).filter(|&n| n > 0 && n < 4096 && n < body.len())?;
     let mut path = [0u8; 4096];
     path[..len].copy_from_slice(&body[..len]);
+    let arg = &body[len..];
+    type Control = unsafe extern "C" fn(Text);
+    let existing = dlsym(core::ptr::null_mut(), c"bpftime_agent_control".as_ptr());
+    if !existing.is_null() {
+        core::mem::transmute::<Handle, Control>(existing)(arg.as_ptr().cast());
+        return None;
+    }
+    if arg.starts_with(b"detach\0") {
+        let (h, p) = sym(&path, 1 | 4, c"bpftime_agent_control");
+        if !p.is_null() {
+            core::mem::transmute::<Handle, Control>(p)(arg.as_ptr().cast());
+        }
+        if !h.is_null() {
+            dlclose(h);
+        }
+        return None;
+    }
     let (h, p) = sym(&path, 1, c"bpftime_agent_main");
     let mut res = 0;
     if !p.is_null() {
-        core::mem::transmute::<Handle, Entry>(p)(body[len..].as_ptr().cast(), &mut res);
+        core::mem::transmute::<Handle, Entry>(p)(arg.as_ptr().cast(), &mut res);
     }
     // Release the handle on lookup failure or when the entry declines residency.
     if !h.is_null() && res == 0 {

@@ -15,7 +15,6 @@ mod dlopen;
 const PRELOAD: &str = env!("PRELOAD");
 const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
-const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
 
 extern "C" {
     fn dlopen(path: Str, flags: i32) -> Ptr;
@@ -52,7 +51,7 @@ fn session() -> impl Deref<Target = PathBuf> {
 fn preloaded(exe: &str, library: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("LD_PRELOAD", library);
-    for key in [DENY, ALLOW, "BPFTIME_USED", IPC] {
+    for key in [DENY, ALLOW, "BPFTIME_USED"] {
         cmd.env_remove(key);
     }
     cmd

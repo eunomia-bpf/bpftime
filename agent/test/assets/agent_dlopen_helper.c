@@ -43,6 +43,14 @@ int main(int argc, char **argv)
 			puts(used ? used : "unset");
 			continue;
 		}
+		if (step == 'd' || step == 'r') {
+			void (*ctrl)(const char *) = dlsym(RTLD_DEFAULT, "bpftime_agent_control");
+			if (!ctrl)
+				return 75;
+			ctrl(step == 'd' ? "detach" : "force_reinit=1");
+			puts("done");
+			continue;
+		}
 
 		if (step == 'n' || step == 'l') {
 			/* By bare name: found through this program's RUNPATH. */

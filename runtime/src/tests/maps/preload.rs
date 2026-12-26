@@ -211,18 +211,11 @@ fixture!(session, unpublished_and_borrowed_segments, || unsafe {
 });
 
 fixture!(session, agent_signals_and_ipc, || {
-    let ipc = "BPFTIME_ENABLE_AGENT_IPC";
     let frida = "BPFTIME_TEST_FRIDA";
     let signal = "BPFTIME_TEST_HOST_SIGNAL";
-    for option in [
-        None,
-        Some((ipc, "")),
-        Some((ipc, "0")),
-        Some((ipc, "1")),
-        Some((frida, "1")),
-    ] {
+    for option in [None, Some((frida, "1"))] {
         let mut cmd = helper(env!("SHM_HELPER"), "agent-policy", AGENT);
-        cmd.env_remove(ipc).env_remove(frida).env_remove(signal);
+        cmd.env_remove(frida).env_remove(signal);
         run(cmd.envs(option), 0);
         run(cmd.env(signal, "1"), 0);
     }
@@ -311,8 +304,6 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
     let echo = mode == "-";
     let path = if echo { "/bin/cat" } else { env!("SHM_HELPER") };
     let mut cmd = helper(path, mode, AGENT);
-    // The IPC worker makes fork-wait a multi-threaded parent.
-    cmd.envs((!echo).then_some(("BPFTIME_ENABLE_AGENT_IPC", "1")));
     let mut peer = cmd.stdin(Stdio::piped()).spawn().unwrap();
     if echo {
         peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
