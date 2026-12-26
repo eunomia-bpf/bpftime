@@ -17,7 +17,7 @@ fn encode(k: u32, phase: u32) -> u64 {
 }
 
 fixture!(in_shm, fixed_capacity_flags_and_large_keys, || unsafe {
-    let n = crate::map::hash::next_pow2(10) as u64;
+    let n = (10usize.saturating_add(1).next_power_of_two()) as u64;
     assert!(n > 10);
     create(FD, attr(HASH, 4, 8, 10));
     let k = (0..).find(|&k| hash(k) % n == n - 1).unwrap();
