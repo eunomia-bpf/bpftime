@@ -12,12 +12,11 @@ const UNSUPPORTED: i32 = -sys::ENOTSUP as i32;
 record!(ProgState {
     owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: AtomicNative,
     loaded: bool, signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
-    exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64, helpers: [u8; 1024],
+    exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64,
 });
 pub(crate) type Program = *mut ProgState;
 type AtomicNative = AtomicPtr<c_void>;
 type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-
 impl ProgState {
     fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
         let groups = GROUPS.into_iter().zip(enabled).filter(|&(_, on)| on);
@@ -133,15 +132,21 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     GROUPS.get(index).copied().unwrap_or_default()
 }
 
+pub(crate) fn signal_safe(id: u32, p: *const c_void) -> bool {
+    let shared = matches!(id, 58 | 173 | 174 | 187)
+        && GROUPS[0].iter().any(|h| h.id == id && h.func.cast() == p);
+    shared || signal_helper(id, p.cast_mut())
+}
+
 pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
-    let slot = some_or_return!(p.helpers.get_mut(id as usize), INVALID);
+    return_if!(id >= 1024, INVALID);
     // The live VM retains the supplied label and function until destruction.
     let vm = some_or_return!(unsafe { p.vm.cast::<Vm>().as_mut() }, -1);
     let name = if name.is_null() { c"".as_ptr() } else { name };
     let rc = unsafe { vm.register(id, CStr::from_ptr(name), func) };
     if rc == 0 {
+        p.loaded = false;
         p.signal_ready.store(false, Release);
-        *slot = audit::registered(signal_safe(id, func.cast()));
     }
     rc
 }
@@ -186,57 +191,69 @@ pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
 /// Initial loading requires exclusive access to `p`; signal loading serializes
 /// against other signal loads while allowing concurrent program execution.
 pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
-    return_if!(!p.is_aligned(), INVALID);
-    let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
-    let len = some_or_return!(state.code_len(), INVALID);
-    let vm = state.vm.cast::<Vm>();
+    return_if!(p.is_null() || !p.is_aligned(), INVALID);
+    let (len, vm) = {
+        let state = unsafe { &*p };
+        (
+            some_or_return!(state.code_len(), INVALID),
+            state.vm.cast::<Vm>(),
+        )
+    };
     let msg = c"Program %s JIT failed, trap rejected";
-    let reject_trap = |state: &ProgState| program_error(state, msg, UNSUPPORTED, false);
-
     if signal {
+        let state = unsafe { &*p };
         return_if!(state.signal_ready.load(Acquire), 0);
         return_if!(!state.loaded, INVALID);
-        let vm = some_or_return!(unsafe { vm.as_ref() }, UNSUPPORTED);
-        // AOT also needs an audit of the relocated helper implementations.
-        let external = state.is_device() || (state.aot && !vm.aot_signal_safe(signal_safe));
-        return_if!(external, reject_trap(state));
+        return_if!(
+            state.is_device(),
+            program_error(state, msg, UNSUPPORTED, false)
+        );
     } else {
-        let p = some_or_return!(unsafe { p.as_mut() }, INVALID);
-        p.reset(false);
+        let state = unsafe { &mut *p };
+        state.reset(false);
         // Device backends consume the original instructions and resolve their own helpers.
-        if p.is_device() {
-            p.set_native(None);
-            p.loaded = true;
+        if state.is_device() {
+            state.set_native(None);
+            state.loaded = true;
             return 0;
         }
-        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
-        return_if!(
-            rc < 0,
-            program_error(p, c"Program %s load failed (%d)", rc, false)
-        );
+        let rc = unsafe { ebpf_load(vm, state.data, len, None) };
+        let err = c"Program %s load failed (%d)";
+        return_if!(rc < 0, program_error(state, err, rc, false));
     }
-
     // Both paths audit the same private bytecode. Only the initial load may
     // mutate ordinary fields. Signal promotion publishes through atomics.
-    let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
-    let words = unsafe { instructions(state.data, state.count) };
-    let (pc, bits) = audit::inspect(words.clone(), &state.helpers, signal);
-    if pc < state.count {
-        unsafe { log_emit(4, name_bytes(state.name)) };
-        return if signal { UNSUPPORTED } else { INVALID };
-    }
-    let safe = !state.aot && (signal || !backend.is_null()) && audit::ubpf_jit_safe(words);
-    if !signal || state.native().is_none() {
-        let vm = unsafe { vm.as_ref() };
-        let entry = if safe { vm.and_then(Vm::compile) } else { None };
-        return_if!(signal && entry.is_none(), reject_trap(state));
-        state.set_native(entry);
-    }
-    if signal {
-        state.signal_ready.store(true, Release);
-    } else if let Some(p) = unsafe { p.as_mut() } {
-        (p.async_bits, p.loaded) = (bits, true);
-    }
+    let vm = some_or_return!(unsafe { vm.as_ref() }, UNSUPPORTED);
+    let bits = {
+        let state = unsafe { &*p };
+        // AOT also needs an audit of the relocated helper implementations.
+        let bad_aot = signal && state.aot && !vm.aot_signal_safe(signal_safe);
+        return_if!(bad_aot, program_error(state, msg, UNSUPPORTED, false));
+        let words = unsafe { instructions(state.data, state.count) };
+        let (pc, bits) = audit::inspect(words.clone(), signal, |id| {
+            vm.helper(id).is_some_and(|f| !signal || signal_safe(id, f))
+        });
+        if pc < state.count {
+            unsafe { log_emit(4, name_bytes(state.name)) };
+            return if signal { UNSUPPORTED } else { INVALID };
+        }
+        let safe = !state.aot && (signal || !backend.is_null()) && audit::ubpf_jit_safe(words);
+        if !signal || state.native().is_none() {
+            let entry = safe.then_some(vm).and_then(Vm::compile);
+            return_if!(
+                signal && entry.is_none(),
+                program_error(state, msg, UNSUPPORTED, false)
+            );
+            state.set_native(entry);
+        }
+        if signal {
+            state.signal_ready.store(true, Release);
+            return 0;
+        }
+        bits
+    };
+    let state = unsafe { &mut *p };
+    (state.async_bits, state.loaded) = (bits, true);
     0
 }
 
@@ -285,11 +302,9 @@ fn chain_flags(p: &ProgState) -> u8 {
         for (i, item) in slots.filter(|&(_, fd)| fd != -1) {
             let target = some_or_return!(get((-2i32).wrapping_sub(item), 3), device);
             let next = some_or_return!(program(target), device);
-            let flags = audit::inspect(next.clone(), &[], false).1;
-            return_if!(
-                flags & 1 == 0 || (flags & 2 != 0 && !enqueue(next, &mut work)),
-                device
-            );
+            let flags = audit::inspect(next.clone(), false, |_| true).1;
+            let bad = flags & 1 == 0 || (flags & 2 != 0 && !enqueue(next, &mut work));
+            return_if!(bad, device);
             matched |= matches(unsafe { name_bytes(target.name.as_ptr()) }, i as i32);
         }
     }
@@ -427,7 +442,7 @@ fn program(h: &Handler) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
     return_if!(instruction_bytes(code, h.aux)? > h.len, None);
     Some(unsafe { instructions(code, h.aux) })
 }
-pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
+pub fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
     return_if!(!is_map(fd), 0);
     let references = |h| program(h).is_some_and(|code| audit::map_fds(code, true).any(|m| m == fd));
     live_fds().filter_map(|i| get(i, 3)).any(references).into()

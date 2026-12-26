@@ -99,7 +99,9 @@ impl Helpers {
             match (insn.code, src) {
                 // Local calls contain signed relative offsets, not helper IDs.
                 (0x85, 0) if insn.imm < 0 => return Err(invalid("invalid call immediate")),
-                (0x85, 0) => insn.imm = self.slot(id).ok_or(MissingHelper(pc, id))? as i32 + 1,
+                (0x85, 0) => {
+                    insn.imm = self.target(Some(id)).ok_or(MissingHelper(pc, id))?.0 as i32 + 1
+                }
                 (0x18, _) => {
                     let (_, hi) = words.next().ok_or(invalid("truncated lddw"))?;
                     let map = if src <= 2 { lddw.fd } else { lddw.idx };
@@ -148,6 +150,10 @@ mod tests {
             h.patch(&mut call),
             Err(Invalid(0, "invalid call immediate"))
         );
+        // A reserved slot has no callable target until registration succeeds.
+        assert!(h.register(7).is_some());
+        call[0].imm = 7;
+        assert_eq!(h.patch(&mut call), Err(MissingHelper(0, 7)));
     }
 
     #[test]

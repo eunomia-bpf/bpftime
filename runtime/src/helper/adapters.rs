@@ -260,17 +260,6 @@ unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
     0
 }
 
-// Backends own 183/184/186. Shared IDs also require a matching address.
-pub(crate) extern "C" fn signal_safe(id: u32, p: *const c_void) -> bool {
-    match id {
-        183 | 184 | 186 => true,
-        173 => p == get_func_ip as _,
-        174 => p == get_attach_cookie as _,
-        58 => p == override_value as _,
-        187 => p == set_retval as _,
-        _ => false,
-    }
-}
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
 #[cold]
