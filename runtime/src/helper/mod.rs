@@ -2,6 +2,7 @@
 pub(crate) mod adapters;
 #[cfg(target_os = "linux")]
 pub(crate) mod iter;
+pub(crate) mod probe;
 
 use crate::sys::{EINVAL, ENOSPC};
 use core::iter::Peekable;
