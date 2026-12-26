@@ -4,97 +4,101 @@
 use bpftime_attach_common::{register_helpers, uprobe, Addr};
 use bpftime_runtime::{
     bpftime_callback_state, enter_callback, return_if, some_or_return, Dispatch, Ops, Override,
-    Points, Register, Run,
+    Points, Register, Run, UPROBE_TYPES as TYPES,
 };
-use core::mem::{replace, size_of_val};
-use core::ptr;
-use verihook::*;
+use core::{mem::replace, mem::size_of_val, ptr};
+use verihook::{AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUIESCENT};
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
-#[cfg(all(test, feature = "native-tests"))]
-const FILTER: i32 = 1008;
-#[cfg(all(test, feature = "native-tests"))]
-const REPLACE: i32 = 1009;
-use bpftime_runtime::UPROBE_TYPES as TYPES;
+
+const OPS: Ops = Ops {
+    attach: Some(attach),
+    detach: Some(detach),
+    parse: Some(uprobe::bpftime_uprobe_parse),
+    free: None,
+    mapped: Some(uprobe::bpftime_uprobe_mapped),
+    destroy: None,
+    signal: false,
+    helpers: Some(helpers),
+    stack: Some(stack),
+};
 
 /// # Safety
 /// Register once with a live attachment context.
 pub unsafe fn register(ctx: Addr) -> i32 {
-    Ops {
-        attach: Some(attach),
-        detach: Some(detach),
-        parse: Some(uprobe::bpftime_uprobe_parse),
-        mapped: Some(uprobe::bpftime_uprobe_mapped),
-        helpers: Some(helpers),
-        stack: Some(stack),
-        ..Ops::default()
-    }
-    .install(ctx, &TYPES, ctx, Some(|| {}))
+    OPS.install(ctx, &TYPES, ctx, Some(|| {}))
 }
 
 // Only the context writer updates patches. A disabled patch and its
 // dispatcher remain addressable until the caller proves page quiescence.
 #[derive(Default)]
 struct Patch {
-    handle: *mut Site,
+    hook: Option<Hook<Patch, Dispatch>>,
     fault: i32,
 }
+impl Handler<Dispatch> for Patch {
+    fn on_entry(c: &mut Context, site: &'static Dispatch) {
+        dispatch::<ENTRY>(c, site);
+    }
+    fn on_leave(c: &mut Context, site: &'static Dispatch) {
+        dispatch::<LEAVE>(c, site);
+    }
+}
 static PATCHES: Points<Patch> = Points::new();
+type Res = AttachResult<Patch, Dispatch>;
 
+fn arm(p: &mut Patch, first: bool, leave: bool, open: impl Fn(HookConfig) -> Res) -> (i32, bool) {
+    return_if!(p.fault < 0, (p.fault, true));
+    if let Some(h) = &p.hook {
+        return_if!(!first && !leave, (0, true));
+        let r = h.set_leave(leave);
+        let r = if first && r.is_ok() { h.enable() } else { r };
+        return (r.err().unwrap_or(0), true);
+    }
+    let mut cfg = HookConfig::default();
+    (cfg.entry, cfg.leave, cfg.flags) = (true, leave, IH_LIVE);
+    let mut res = open(cfg);
+    if matches!(res, Err((None, -95)))
+        && bpftime_runtime::env(c"BPFTIME_INLINE_HOOK_QUIESCENT", |v| v == Some(b"1"))
+    {
+        cfg.flags = IH_QUIESCENT;
+        res = open(cfg);
+    }
+    // Failed RX restoration leaves a disabled native site for quiescent recovery.
+    (p.hook, p.fault) = res.map_or_else(|(h, rc)| (h, rc), |h| (Some(h), 0));
+    (p.fault, p.hook.is_some())
+}
 unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
     return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
-    let leave = (kind == LEAVE).then_some(dispatch::<LEAVE> as Callback);
-    let arm = |patch: &mut Patch, calls: &Dispatch, previous: Option<i32>| {
-        let first = previous.is_none();
-        return_if!(patch.fault < 0, (patch.fault, true));
-        let h = patch.handle;
-        if !h.is_null() {
-            return_if!(!first && leave.is_none(), (0, true));
-            let rc = ih_set_leave(h, leave);
-            return (if first && rc == 0 { ih_enable(h) } else { rc }, true);
-        }
-        let mut opts = Options {
-            entry: Some(dispatch::<ENTRY>),
-            leave,
-            replace: None,
-            user: ptr::from_ref(calls).cast_mut().cast(),
-            flags: IH_LIVE,
-        };
-        let out = &mut patch.handle;
-        let mut rc = ih_attach(pc, &opts, out);
-        if rc == -95
-            && out.is_null()
-            && bpftime_runtime::env(c"BPFTIME_INLINE_HOOK_QUIESCENT", |v| v == Some(b"1"))
-        {
-            opts.flags = IH_QUIESCENT;
-            rc = ih_attach(pc, &opts, out);
-        }
-        // Failed RX restoration leaves a disabled native site for quiescent recovery.
-        patch.fault = rc;
-        (rc, !out.is_null())
+    let arm = |p: &mut Patch, calls: &Dispatch, prev: Option<i32>| {
+        // `calls` stays pinned in `PATCHES` until `reclaim_quiescent` succeeds.
+        arm(p, prev.is_none(), kind == LEAVE, |cfg| {
+            Hook::attach(pc as usize, &*ptr::from_ref(calls), cfg)
+        })
     };
-    PATCHES
-        .attach((pc, 0), kind, (run, ctx), arm)
-        .unwrap_or_else(|e| e)
+    match PATCHES.attach((pc, 0), kind, (run, ctx), arm) {
+        Ok(id) | Err(id) => id,
+    }
+}
+fn disarm(p: &mut Patch, kind: i32, last: bool) -> i32 {
+    let Some(h) = &p.hook else { return 0 };
+    return_if!(last, h.detach().err().unwrap_or(0));
+    return_if!(kind == LEAVE, h.set_leave(false).err().unwrap_or(0));
+    0
 }
 extern "C" fn detach(_: Addr, id: i32) -> i32 {
-    unsafe {
-        PATCHES.detach(id, |p, kind, last| {
-            return_if!(last, ih_detach(p.handle));
-            return_if!(kind == LEAVE, ih_set_leave(p.handle, None));
-            0
-        })
-    }
+    unsafe { PATCHES.detach(id, disarm) }
 }
 /// # Safety
 /// Exclude control operations and all affected execution, including pending returns.
 pub unsafe fn reclaim_quiescent() -> i32 {
-    PATCHES.reclaim(|p| ih_reclaim_quiescent(p.handle))
-}
-unsafe extern "C" fn set_result(data: Addr, _: u64, value: u64) {
-    let c = &mut *data.cast::<Context>();
-    c.override_value = value;
-    c.overridden = 1;
+    PATCHES.reclaim(|p| {
+        let Err((h, rc)) = some_or_return!(p.hook.take(), 0).reclaim_quiescent() else {
+            return 0;
+        };
+        p.hook = Some(h);
+        rc
+    })
 }
 
 // bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
@@ -116,52 +120,37 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
     r
 }
 
-unsafe extern "C" fn dispatch<const KIND: i32>(c: *mut Context, site: Addr) {
-    let Some(state) = enter_callback() else {
-        return;
-    };
-    let saved = replace(&mut (*state).cpu_context, c.cast());
-    let cb = Override {
-        set: Some(set_result),
-        data: c.cast(),
-    };
-    let regs = || registers(&*c, KIND == LEAVE);
-    (*site.cast::<Dispatch>()).invoke(state, regs, KIND, (*c).ip as usize, cb);
-    (*state).cpu_context = saved;
-    (*state).depth = 0;
+fn dispatch<const KIND: i32>(c: &mut Context, site: &Dispatch) {
+    let state = some_or_return!(enter_callback());
+    let (ip, ctx, mut result) = (c.ip as usize, ptr::from_ref(c).cast(), None);
+    let cb = Override::capture(&mut result);
+    unsafe {
+        let saved = replace(&mut (*state).cpu_context, ctx);
+        site.invoke(state, || registers(c, KIND == LEAVE), KIND, ip, cb);
+        ((*state).cpu_context, (*state).depth) = (saved, 0);
+    }
+    if let Some(value) = result {
+        c.set_override(value);
+    }
 }
 
 unsafe fn current<'a>() -> Option<&'a Context> {
-    let state = bpftime_callback_state().as_ref()?;
-    let context = state.cpu_context;
-    return_if!(context != state.override_cb.data.cast(), None);
-    context.cast::<Context>().as_ref()
+    let p = bpftime_callback_state();
+    p.as_ref()?.cpu_context.cast::<Context>().as_ref()
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
-unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
-    let c = some_or_return!(current(), 0);
-    return_if!(frames.is_null() || c.ip == 0, 0);
-    let cap = cap.min(127);
-    let frames = core::slice::from_raw_parts_mut(frames, cap);
+fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) -> bool) -> i32 {
+    let cap = frames.len();
     let [ip, rest @ ..] = frames else { return 0 };
     *ip = c.ip;
     return_if!(rest.is_empty() || c.sp == 0, 1);
-
-    // In unchecked benchmark builds probe() can be a plain memcpy. Never
-    // feed it a host address derived from a potentially omitted frame pointer.
-    let read = |addr: u64, words: &mut [u64]| {
-        let dst = words.as_mut_ptr() as usize;
-        !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
-            && bpftime_runtime::probe(dst, size_of_val(words), addr as usize) == 0
-    };
     // On leave the callee has already consumed its return address.
     let saved = verihook::saved_return_pc() as u64;
     #[cfg(target_arch = "x86_64")]
     let (mut fp, mut pc) = {
         let (sp, mut ret) = (c.sp, [saved]);
-        let aligned = sp.is_multiple_of(8);
-        return_if!(saved == 0 && (!aligned || !read(sp, &mut ret)), 1);
+        return_if!(saved == 0 && (sp & 7 != 0 || !read(sp, &mut ret)), 1);
         (c.gpr[6], ret[0])
     };
     #[cfg(target_arch = "aarch64")]
@@ -170,12 +159,9 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
     let (mut cursor, mut min_sp, mut n) = (usize::MAX, c.sp as usize, 1);
     for frame in rest {
         pc = verihook::resolve_return_pc(pc as usize, min_sp, &mut cursor) as u64;
-        #[cfg(target_arch = "aarch64")]
-        // XPACLRI is a no-op on machines without pointer authentication.
-        core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
+        pc = verihook::strip_pac(pc);
         return_if!(pc == 0, n as i32);
-        *frame = pc;
-        n += 1;
+        (*frame, n) = (pc, n + 1);
         let mut record = [0; 2];
         let valid = fp >= c.sp && fp.is_multiple_of(16);
         return_if!(n == cap || !valid || !read(fp, &mut record), n as i32);
@@ -184,6 +170,19 @@ unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
         fp = if record[0] > fp { record[0] } else { 0 };
     }
     n as i32
+}
+
+unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
+    let c = some_or_return!(current(), 0);
+    return_if!(frames.is_null() || c.ip == 0, 0);
+    let out = core::slice::from_raw_parts_mut(frames, cap.min(127));
+    // In unchecked benchmark builds probe() can be a plain memcpy. Never
+    // feed it a host address derived from a potentially omitted frame pointer.
+    walk_stack(c, out, |addr, words| {
+        let dst = words.as_mut_ptr() as usize;
+        !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
+            && bpftime_runtime::probe(dst, size_of_val(words), addr as usize) == 0
+    })
 }
 
 unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
