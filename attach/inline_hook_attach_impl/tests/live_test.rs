@@ -6,6 +6,8 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 use std::{ffi::CString, format, thread, vec::Vec};
+const FILTER: i32 = 1008;
+const REPLACE: i32 = 1009;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
