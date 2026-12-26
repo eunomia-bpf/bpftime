@@ -3,12 +3,9 @@
 //! Pure-safe `/proc` helpers, glibc TLS discovery, perf sample record decoding,
 //! register conversion, and blocked-thread wall-clock frame recovery.
 
-#[cfg(target_arch = "aarch64")]
-use super::strip_pac;
-use super::{linux, nonzero, tid_offset, Comm, Table, Task, SECOND, X86};
-use bpftime_attach_common::{linux::OwnedFd, maps, number, sys::vm_read as copy};
-use bpftime_runtime::{clock, return_if, some_or_return};
-use core::ffi::{c_char, CStr};
+use super::*;
+use bpftime_attach_common::{maps, number, sys::vm_read as copy};
+use core::ffi::CStr;
 
 pub(super) const MASK: u64 = if X86 { 0xff0fff } else { (1 << 33) - 1 };
 pub(super) const REGS: usize = MASK.count_ones() as usize;
@@ -30,8 +27,7 @@ pub(super) fn ticks(s: &[u8]) -> Option<u64> {
 }
 
 fn path<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
-    use core::fmt::NumBuffer;
-    let (mut p, mut t) = (NumBuffer::new(), NumBuffer::new());
+    let (mut p, mut t) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
     let pid = pid.format_into(&mut p).as_bytes();
     let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut t).as_bytes()]);
     let (mut out, [dir, tid]) = (buf.as_mut_slice(), task.unwrap_or_default());
@@ -59,8 +55,7 @@ pub(super) fn comm(pid: i32, tid: i32) -> Comm {
 }
 
 pub fn ids<R>(pid: i32, mut visit: impl FnMut(i32) -> R) {
-    let dir = some_or_return!(proc_file(pid, 0, c"task"));
-    dir.entries(|name| {
+    some_or_return!(proc_file(pid, 0, c"task")).entries(|name| {
         let id = some_or_return!(number(name.to_bytes(), 10).filter(|&id| id > 0));
         visit(id as i32);
     });
@@ -72,45 +67,34 @@ pub fn same_uid(pid: i32, uid: u32) -> bool {
 }
 
 fn region(start: u64, end: u64, perms: [u8; 4], line: &[u8]) -> Option<(u64, usize)> {
-    let size = end.checked_sub(start)?;
+    let (size, line) = (end.checked_sub(start)?, line.strip_suffix(b"\n")?);
     let private = matches!(perms, [b'r', b'w', _, b'p']);
     let special = |s: &[u8]| matches!(s, b"[heap]" | b"[stack]" | b"[vvar]" | b"[vdso]");
-    let line = line.strip_suffix(b"\n")?;
     return_if!(!private || size < 4096 || line.contains(&b'/'), None);
     return_if!(line.split(u8::is_ascii_whitespace).any(special), None);
     let n = if size > 131072 { 65536 } else { size };
     Some((end - n, n as usize))
 }
 
-// TLS fsbase cache and per-PID scan backoff. The 128 KiB remote-read window
-// and BFS scratch tables are mapped transiently only on a cache miss.
-pub(super) struct Tls {
-    pub(super) cache: Table<(i32, i32, u64)>,
-    pub(super) scans: Table<(i32, u64)>,
-}
-
 impl Tls {
     pub(crate) fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
         return_if!(pid <= 0 || tid <= 0, 0);
         let key = |v: &&(i32, i32, u64)| (v.0, v.1) == (pid, tid);
-        if let Some(v) = self.cache.iter().find(key) {
+        if let Some(v) = self.0.iter().find(key) {
             return v.2;
         }
         let now = clock(1);
-        return_if!(self.scans.iter().any(|&(p, t)| p == pid && now < t), 0);
-        let empty = self.scan(pid).unwrap_or(true);
-        let delay = if empty { 30 } else { 1 };
-        let found = self.cache.iter().find(key).map_or(0, |v| v.2);
-        some_or_return!(self.scans.insert((pid, 0), |v| v.0), found).1 = now + delay * SECOND;
+        return_if!(self.1.iter().any(|&(p, t)| p == pid && now < t), 0);
+        let delay = if self.scan(pid) == Some(false) { 1 } else { 30 };
+        let found = self.0.iter().find(key).map_or(0, |v| v.2);
+        some_or_return!(self.1.insert((pid, 0), |v| v.0), found).1 = now + delay * SECOND;
         found
     }
 
     fn scan(&mut self, pid: i32) -> Option<bool> {
         let off = tid_offset()?;
         let (mut pages, mut tids, mut queue) = (Table::EMPTY, Table::EMPTY, Table::EMPTY);
-        for _ in 0..64 {
-            pages.push([0u8; 2048])?;
-        }
+        (0..64).try_for_each(|_| pages.push([0u8; 2048]).map(|_| ()))?;
         let buf = pages.items_mut().as_flattened_mut();
         ids(pid, |t| tids.push(t).is_some());
         let mut record = |queue: &mut Table<u64>, addr: u64, tcb: &[u8]| {
@@ -119,7 +103,7 @@ impl Tls {
             let tid = i32::from_ne_bytes(*tcb.get(off..)?.first_chunk()?);
             return_if!(!tids.contains(&tid) || queue.contains(&addr), None);
             queue.push(addr);
-            self.cache.insert((pid, tid, addr), |v| (v.0, v.1))?.2 = addr;
+            self.0.insert((pid, tid, addr), |v| (v.0, v.1))?.2 = addr;
             Some(())
         };
         let file = proc_file(pid, 0, c"maps")?;
@@ -141,8 +125,7 @@ impl Tls {
                 return_if!(link <= list || link & 7 != 0 || queue.contains(&next));
                 hops += 1;
                 let tcb = &mut buf[..off + 4];
-                return_if!(!copy(pid, next, tcb));
-                record(&mut queue, next, tcb);
+                copy(pid, next, tcb).then(|| record(&mut queue, next, tcb));
             };
             if copy(pid, addr.wrapping_add(list), links.as_flattened_mut()) {
                 links.map(u64::from_ne_bytes).into_iter().for_each(follow);
@@ -233,9 +216,7 @@ fn leaf_lr(pc: u64, saved: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) ->
 fn exec_ranges(fill: impl FnMut(&mut [u8]) -> usize, out: &mut Table<(u64, u64)>) {
     out.truncate(0);
     maps::headers::<512>(fill, |lo, hi, perms, _| {
-        if maps::prot(perms) & 7 == 5 {
-            out.push((lo, hi));
-        }
+        (maps::prot(perms) & 7 == 5).then(|| out.push((lo, hi)));
         false
     });
 }
@@ -288,14 +269,13 @@ pub(super) fn wall_registers(
 }
 
 pub(super) fn wall<'a>(
-    task: Task,
+    t: Task,
     now: u64,
     buf: &'a mut [u8],
     maps: &mut Table<(u64, u64)>,
 ) -> Option<Frame<'a>> {
-    let Task { pid, tid, .. } = task;
     let mut line = [0; 256];
-    let text = core::str::from_utf8(read(pid, tid, c"syscall", &mut line)).ok()?;
+    let text = core::str::from_utf8(read(t.pid, t.tid, c"syscall", &mut line)).ok()?;
     let mut args = text.split_ascii_whitespace().skip(7);
     let mut next = || {
         let raw = args.next()?.as_bytes();
@@ -304,20 +284,19 @@ pub(super) fn wall<'a>(
     };
     let (sp, pc) = (next()?, next()?);
     let sizes = [buf.len(), buf.len().min(4096 - (sp as usize & 4095))];
-    let read_stack = |&n: &usize| n >= 16 && copy(pid, sp, &mut buf[..n]);
+    let read_stack = |&n: &usize| n >= 16 && copy(t.pid, sp, &mut buf[..n]);
     let n = sizes.into_iter().find(read_stack).unwrap_or(0);
-    let stack = &buf[..n];
     let mut loaded = false;
-    let regs = wall_registers(sp, pc, stack, |addr, out| {
-        return_if!(!copy(pid, addr, out), false);
+    let regs = wall_registers(sp, pc, &buf[..n], |addr, out| {
+        return_if!(!copy(t.pid, addr, out), false);
         return_if!(!X86, true);
         if !core::mem::replace(&mut loaded, true) {
-            let file = proc_file(pid, 0, c"maps");
+            let file = proc_file(t.pid, 0, c"maps");
             exec_ranges(|chunk| file.as_ref().map_or(0, |f| f.read(chunk)), maps);
         }
         in_exec_ranges(maps, addr)
     });
-    Some((task, regs, now, stack))
+    Some((t, regs, now, &buf[..n]))
 }
 
 #[test]
