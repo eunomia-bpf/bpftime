@@ -28,7 +28,7 @@ static constexpr ebpf_platform_t platform{
 	},
 };
 
-extern "C" bool bpftime_prevail(const uint64_t *code, size_t n, const char *section,
+extern "C" bool bpftime_prevail(const uint8_t *code, size_t n, const char *section,
 				const EbpfMapDescriptor *maps, size_t count,
 				bool (*lookup)(int, uint32_t (*)[4]), void *error) noexcept
 try {

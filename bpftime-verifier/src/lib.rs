@@ -121,7 +121,7 @@ type MapLookup = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
 
 extern "C" {
     fn bpftime_prevail(
-        code: *const u64,
+        code: *const u8,
         n: usize,
         section: *const c_char,
         maps: *const MapDescriptor,
@@ -131,13 +131,16 @@ extern "C" {
     ) -> bool;
 }
 
+#[allow(unsafe_code)]
 pub fn verify(code: &[u64], section: &CStr) -> Result<(), String> {
-    verify_with(code, section, None)
+    let bytes =
+        unsafe { slice::from_raw_parts(code.as_ptr().cast(), core::mem::size_of_val(code)) };
+    verify_with(bytes, section, None)
 }
 
 #[allow(unsafe_code)]
-fn verify_with(code: &[u64], section: &CStr, lookup: Option<MapLookup>) -> Result<(), String> {
-    if code.is_empty() {
+fn verify_with(code: &[u8], section: &CStr, lookup: Option<MapLookup>) -> Result<(), String> {
+    if code.is_empty() || code.len() % 8 != 0 {
         return Err("Empty program".into());
     }
     let prefixes = ["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"];
@@ -148,7 +151,7 @@ fn verify_with(code: &[u64], section: &CStr, lookup: Option<MapLookup>) -> Resul
     }
     let mut error = String::new();
     let out = ptr::from_mut(&mut error).cast();
-    let (ptr, len, sec) = (code.as_ptr(), code.len(), section.as_ptr());
+    let (ptr, len, sec) = (code.as_ptr(), code.len() / 8, section.as_ptr());
     let ok = MAPS.with_borrow(|m| {
         // Native bpftime policy; `lookup` resolves decoded map fds when supplied.
         unsafe { bpftime_prevail(ptr, len, sec, m.as_ptr(), m.len(), lookup, out) }
@@ -160,7 +163,7 @@ fn verify_with(code: &[u64], section: &CStr, lookup: Option<MapLookup>) -> Resul
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verify_program(
-    code: *const u64,
+    code: *const u8,
     n: usize,
     section: *const c_char,
     helper: unsafe extern "C" fn(u32, usize, *mut i32) -> *const c_char,
@@ -187,7 +190,7 @@ unsafe extern "C" fn bpftime_verify_program(
             Some((id, prototype))
         })
     }));
-    let code = unsafe { slice::from_raw_parts(code, n) };
+    let code = unsafe { slice::from_raw_parts(code, n * 8) };
     let section = unsafe { CStr::from_ptr(section) };
     verify_with(code, section, Some(map))
         .inspect_err(|err| unsafe { report(err.as_ptr(), err.len()) })
