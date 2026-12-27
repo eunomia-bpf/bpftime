@@ -7,6 +7,7 @@ pub const ATTACH_SIGNAL: u8 = 1;
 pub const ATTACH_UPROBE: u8 = 2;
 pub const ATTACH_DEVICE: u8 = 4;
 pub const ATTACH_UPROBE_SYM: u8 = 8;
+pub type HelperList = &'static [(u32, &'static CStr, Helper)];
 
 /// Single attach interface for all backends.
 pub trait Attach: Sync {
@@ -30,7 +31,9 @@ pub trait Attach: Sync {
     ) -> Result<i32, i32> {
         Err(INVALID)
     }
-    fn detach(&self, g: &mut AttachGuard, id: i32) -> i32;
+    fn detach(&self, _guard: &mut AttachGuard, _id: i32) -> i32 {
+        INVALID
+    }
     fn free_event(&self, _: usize) {}
     fn is_mapped(&self, _module: &CStr) -> bool {
         #[cfg(target_os = "linux")]
@@ -43,15 +46,13 @@ pub trait Attach: Sync {
     fn flags(&self) -> u8 {
         0
     }
-    fn uprobe(&self, _arg: Option<u32>) -> Option<u64> {
+    fn helpers(&self) -> HelperList {
+        &[]
+    }
+    fn stack(&self, _frames: &mut [u64]) -> Option<i32> {
         None
     }
-    fn stack(&self, _: &mut [u64]) -> Option<i32> {
-        None
-    }
-    fn signal_helper(&self, _id: u32, _addr: usize) -> bool {
-        false
-    }
+    fn notify(&self, _args: Option<&[u8]>, _start: bool) {}
 }
 
 pub(super) struct Backend {
@@ -64,7 +65,7 @@ pub fn register_attach(ctx: Ptr, types: &[i32], backend_impl: &'static dyn Attac
     with_attach_writer(|g| register_attach_locked(g, ctx, types, backend_impl)).unwrap_or(BUSY)
 }
 
-pub(crate) fn register_attach_locked(
+pub fn register_attach_locked(
     _: &mut AttachGuard,
     ctx: Ptr,
     types: &[i32],
@@ -97,121 +98,99 @@ pub fn has_backend(ctx: Ptr, ty: i32) -> bool {
 }
 
 pub fn attach_callback(ctx: Ptr, ty: i32, event: usize, cb: Callback) -> i32 {
-    let run = |g: &mut AttachGuard| {
-        backend(ty).filter(|_| live(ctx)).map_or(MISSING, |b| {
-            b.impl_.attach(g, cb, event, ty).unwrap_or_else(|e| e)
+    let run = |guard: &mut AttachGuard| {
+        backend(ty).filter(|_| live(ctx)).map_or(MISSING, |entry| {
+            entry
+                .impl_
+                .attach(guard, cb, event, ty)
+                .unwrap_or_else(|err| err)
         })
     };
     with_attach_writer(run).unwrap_or(BUSY)
 }
 
 pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
-    with_attach_writer(|g| {
+    with_attach_writer(|guard| {
         backend(ty)
             .filter(|_| live(ctx))
-            .map_or(MISSING, |b| b.impl_.detach(g, id))
+            .map_or(MISSING, |entry| entry.impl_.detach(guard, id))
     })
     .unwrap_or(BUSY)
 }
 
-pub(super) struct Message<'a>(pub(super) &'a mut [u8], pub(super) usize);
-impl Write for Message<'_> {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let end = self.1 + text.len();
-        let dst = self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?;
-        dst.copy_from_slice(text.as_bytes());
-        self.1 = end;
-        Ok(())
-    }
-}
-
 impl Backend {
-    pub(super) fn parse(&self, h: &Handler, late: bool) -> Result<usize, i32> {
-        let (raw, mut buf) = (h.label(), [0u8; 2070]);
-        let arg = if h.custom || matches!(h.ty, 8 | 9) {
-            return_if!(raw.is_null(), Err(INVALID));
-            unsafe { CStr::from_ptr(raw) }
-        } else {
-            let mut msg = Message(&mut buf[..2069], 0);
-            if h.ty != 2 {
-                let name = if raw.is_null() {
-                    c""
-                } else {
-                    unsafe { CStr::from_ptr(raw) }
-                };
-                return_if!(late && !self.impl_.is_mapped(name), Err(MISSING));
-                let label = name.to_bytes();
-                return_if!(label.len() >= 2048, Err(MISSING));
-                msg.0.iter_mut().zip(label).for_each(|(d, &b)| *d = b);
-                msg.1 = label.len();
-                let _ = msg.write_str(":");
-            }
-            let _ = write!(msg, "{}", h.value);
-            CStr::from_bytes_until_nul(&buf).map_err(|_| INVALID)?
-        };
-        self.impl_.parse(arg)
+    pub(super) fn parse(&self, handler: &Handler, late: bool) -> Result<usize, i32> {
+        let raw = handler.label();
+        let label = (!raw.is_null()).then(|| unsafe { CStr::from_ptr(raw) });
+        if handler.custom || matches!(handler.ty, 8 | 9) {
+            return self.impl_.parse(label.ok_or(INVALID)?);
+        }
+        let (mut buf, mut num) = ([0u8; 2070], core::fmt::NumBuffer::new());
+        let mut parts: [&[u8]; 3] = [&[], &[], handler.value.format_into(&mut num).as_bytes()];
+        if handler.ty != 2 {
+            let name = label.unwrap_or(c"");
+            let skip = name.to_bytes().len() >= 2048 || (late && !self.impl_.is_mapped(name));
+            return_if!(skip, Err(MISSING));
+            (parts[0], parts[1]) = (name.to_bytes(), b":");
+        }
+        maps::join(&mut buf, &parts).ok_or(INVALID)?;
+        self.impl_
+            .parse(CStr::from_bytes_until_nul(&buf).map_err(|_| INVALID)?)
     }
 }
 
-fn active_backend<R>(mut f: impl FnMut(&'static dyn Attach) -> Option<R>) -> Option<R> {
-    CTX.readers.with_lease(|| {
-        link(|l| f(l.backend.impl_))
-            .flatten()
-            .or_else(|| CTX.backends().find_map(|b| f(b.impl_)))
-    })
+pub fn iter_slot() -> *mut u8 {
+    unsafe { tls().as_ref() }.map_or(null_mut(), |state| state.iter)
 }
 
-// One shared uprobe helper set for inline_hook, frida, and trap.
-unsafe extern "C" fn uprobe_helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
-    let (req, out) = (
-        (ID == 183).then_some(a as u32),
-        if ID == 183 { b } else { a },
-    );
-    let miss = if ID == 183 || (ID == 184 && out == 0) {
-        -EINVAL
-    } else {
-        -ENOTSUP
-    } as u64;
-    let v = some_or_return!(active_backend(|b| b.uprobe(req)), miss);
-    return_if!(ID == 186, v);
-    return_if!(out == 0, -EINVAL as u64);
-    unsafe { (out as *mut u64).write_unaligned(v) };
-    0
+/// # Safety
+/// `ptr` must remain valid for the active iterator consumer's expected state type during `run`.
+pub unsafe fn with_iter_slot<R>(ptr: *mut u8, run: impl FnOnce() -> R) -> Option<R> {
+    let state = unsafe { tls().as_mut() }?;
+    let prev = (state.sample, state.iter);
+    (state.sample, state.iter) = (core::ptr::null(), ptr);
+    let out = run();
+    if let Some(live) = unsafe { tls().as_mut() } {
+        (live.sample, live.iter) = prev;
+    }
+    Some(out)
 }
 
-const UPROBE_HELPERS: [(u32, &CStr, Ptr); 3] = [
-    (183, c"bpf_get_func_arg", uprobe_helper::<183> as Ptr),
-    (184, c"bpf_get_func_ret_id", uprobe_helper::<184> as Ptr),
-    (186, c"bpf_get_retval", uprobe_helper::<186> as Ptr),
-];
+pub fn notify_backends(args: Option<&[u8]>, start: bool) {
+    let notify = |entry: &Backend| entry.impl_.notify(args, start);
+    CTX.readers.with_lease(|| CTX.backends().for_each(notify));
+}
 
-pub(super) fn register_uprobe_helpers(prog: &mut ProgState) -> i32 {
-    for (id, name, f) in UPROBE_HELPERS {
-        let rc = unsafe { register_helper(prog, id, name.as_ptr(), f) };
+pub(super) fn register_helpers(prog: &mut ProgState, extra: Option<&dyn Attach>) -> i32 {
+    let one = extra.map_or(&[][..], Attach::helpers);
+    let list = CTX.backends().filter(|_| extra.is_none());
+    for &(id, name, func) in one
+        .iter()
+        .chain(list.flat_map(|entry| entry.impl_.helpers()))
+    {
+        let rc = unsafe { register_helper(prog, id, name.as_ptr(), func as Ptr) };
         return_if!(rc != 0, rc);
     }
     0
 }
 
-pub(crate) fn signal_helper(id: u32, addr: Ptr) -> bool {
-    return_if!(addr.is_null(), false);
-    CTX.readers.with_lease(|| {
-        CTX.backends().any(|b| {
-            let f = b.impl_.flags();
-            f & ATTACH_SIGNAL != 0
-                && (b.impl_.signal_helper(id, addr as usize)
-                    || (f & ATTACH_UPROBE != 0
-                        && UPROBE_HELPERS.iter().any(|&(h, _, p)| h == id && p == addr)))
-        })
-    })
+pub(crate) fn allow_helper(id: u32, addr: Ptr) -> bool {
+    let allows = |entry: &Backend| {
+        let imp = entry.impl_;
+        let has = |&(hid, _, func): &(u32, &CStr, Helper)| hid == id && func as Ptr == addr;
+        imp.flags() & ATTACH_SIGNAL != 0 && imp.helpers().iter().any(has)
+    };
+    !addr.is_null() && CTX.readers.with_lease(|| CTX.backends().any(allows))
 }
+
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
-    let n = some_or_return!(active_backend(|b| b.stack(out)), -ENOTSUP as i32);
-    if n > out.len() as i32 {
-        -EFAULT as i32
-    } else {
-        n
-    }
+    let frames = CTX.readers.with_lease(|| {
+        let active = link(|item| item.backend.impl_.stack(out)).flatten();
+        active.or_else(|| CTX.backends().find_map(|entry| entry.impl_.stack(out)))
+    });
+    let count = some_or_return!(frames, -ENOTSUP as i32);
+    return_if!(count > out.len() as i32, -EFAULT as i32);
+    count
 }
 
 #[test]

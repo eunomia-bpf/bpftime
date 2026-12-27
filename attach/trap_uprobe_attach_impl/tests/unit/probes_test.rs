@@ -11,7 +11,7 @@ type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 pub(super) type CallbackFn = fn(&Regs) -> i32;
 
 pub(super) fn attach_cb(addr: usize, kind: i32, cb: Callback) -> i32 {
-    with_attach_writer(|g| BACKEND.attach(g, cb, addr, kind).unwrap_or_else(|e| e))
+    with_attach_writer(|g| Trap.attach(g, cb, addr, kind).unwrap_or_else(|e| e))
         .unwrap_or(-os::EBUSY)
 }
 pub(super) fn try_attach(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
@@ -24,7 +24,7 @@ pub(super) fn try_attach(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
     attach_cb(addr, kind, Callback::Fn(run, cb as usize))
 }
 pub(super) fn remove(id: i32) -> i32 {
-    with_attach_writer(|g| BACKEND.detach(g, id)).unwrap_or(-os::EBUSY)
+    with_attach_writer(|g| Trap.detach(g, id)).unwrap_or(-os::EBUSY)
 }
 
 fn retry(mut op: impl FnMut() -> i32) -> i32 {

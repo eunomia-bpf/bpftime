@@ -7,17 +7,18 @@ pub use super::{signal_fork_reset, AttachGuard, Callback, Dispatch, Plain, Point
 use crate::*;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{Ordering::*, *};
-use core::{fmt::Write, mem::MaybeUninit, ptr::NonNull, slice};
+use core::{mem::MaybeUninit, ptr::NonNull, slice};
 use shm::segment;
-use sys::{platform, EFAULT, EINVAL, ENOTSUP};
+use sys::{platform, EFAULT, ENOTSUP};
 #[path = "ops.rs"]
 mod ops;
+pub(crate) use ops::{allow_helper, walk_stack};
 pub use ops::{
-    attach_callback, detach_callback, has_backend, register_attach, Attach, ATTACH_DEVICE,
-    ATTACH_SIGNAL, ATTACH_UPROBE, ATTACH_UPROBE_SYM,
+    attach_callback, detach_callback, has_backend, iter_slot, notify_backends, register_attach,
+    register_attach_locked, with_iter_slot, Attach, HelperList, ATTACH_DEVICE, ATTACH_SIGNAL,
+    ATTACH_UPROBE, ATTACH_UPROBE_SYM,
 };
-pub(crate) use ops::{register_attach_locked, signal_helper, walk_stack};
-use ops::{register_uprobe_helpers, Backend, Message};
+use ops::{register_helpers, Backend};
 const EXIST: i32 = -sys::EEXIST as i32;
 
 // All process-wide attach state lives in one zero-initialized .bss context.
@@ -103,11 +104,8 @@ fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
         .ok_or(NOMEM)
 }
 pub(super) fn context() -> Ptr {
-    if CTX.users.load(SeqCst) == 0 {
-        null_mut()
-    } else {
-        (&raw const CTX).cast_mut().cast()
-    }
+    return_if!(CTX.users.load(SeqCst) == 0, null_mut());
+    (&raw const CTX).cast_mut().cast()
 }
 pub fn with_attach_writer<T>(f: impl FnOnce(&mut AttachGuard) -> T) -> Option<T> {
     let run = || f(&mut AttachGuard(core::marker::PhantomData));
@@ -162,10 +160,9 @@ impl Context {
     }
     fn backends(&'static self) -> impl ExactSizeIterator<Item = &'static Backend> {
         let len = self.len.load(SeqCst).min(self.backends.len());
-        self.backends
+        self.backends[..len]
             .iter()
-            .take(len)
-            .map(|b| unsafe { (*b.get()).assume_init_ref() })
+            .map(|slot| unsafe { (*slot.get()).assume_init_ref() })
     }
     fn attach(
         &self,
@@ -264,39 +261,53 @@ fn load_handler(fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
     return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
     let bytes = prog::instruction_bytes(h.data(), h.aux).ok_or(INVALID)?;
     let code = unsafe { slice::from_raw_parts(h.data(), bytes) };
-    load(fd, Some(*ticket), &h.name.map(|c| c as u8), code)
+    load(fd, Ok(*ticket), &h.name.map(|ch| ch as u8), code)
 }
-/// Compile the iterator's validated private copy before publishing the descriptor.
-/// # Safety
-/// `code` must contain valid 8-byte aligned eBPF instructions.
-#[cfg(target_os = "linux")]
-pub unsafe fn iter_prepare(fd: i32, name: &CStr, code: &[u8]) -> Result<Program, i32> {
-    return_if!(!code.len().is_multiple_of(8), Err(INVALID));
-    let name = name.to_bytes();
-    load(fd, None, &name[..name.len().min(39)], code)
+/// Standalone compiled program registered with one backend's `Attach::helpers()`.
+pub struct StandaloneProg(Program);
+impl Drop for StandaloneProg {
+    fn drop(&mut self) {
+        unsafe { destroy_program(self.0.cast()) };
+    }
 }
-fn load(fd: i32, ticket: Option<u64>, name: &[u8], code: &[u8]) -> Result<Program, i32> {
+impl StandaloneProg {
+    /// Compile a private bytecode copy with `attach`'s helpers before publishing.
+    pub fn prepare(fd: i32, name: &CStr, code: &[u8], attach: &dyn Attach) -> Result<Self, i32> {
+        let bytes = name.to_bytes();
+        load(fd, Err(attach), &bytes[..bytes.len().min(39)], code).map(Self)
+    }
+    /// # Safety
+    /// `ctx` must be valid for `size_of::<T>()` and match the program's expected context.
+    pub unsafe fn exec<T>(&self, ctx: &mut T) -> i32 {
+        let prog = some_or_return!(unsafe { self.0.as_ref() }, INVALID);
+        let (ptr, len) = ((&raw mut *ctx).cast(), size_of::<T>());
+        unsafe { rs_exec(prog, ptr, len, &mut 0, false, null_mut()) }
+    }
+}
+fn load(fd: i32, mode: Result<u64, &dyn Attach>, name: &[u8], code: &[u8]) -> Result<Program, i32> {
     let bytes = code.len();
-    return_if!(bytes == 0 || bytes > u32::MAX as usize, Err(INVALID));
+    let bad = bytes == 0 || !bytes.is_multiple_of(8) || bytes > u32::MAX as usize;
+    return_if!(bad, Err(INVALID));
     let ptr = local_bytes::<ProgState>(size_of::<ProgState>() + 40 + bytes)?.as_ptr();
     let label = ptr.wrapping_add(1).cast::<u8>();
     // Both sources cover the copy. Only this fresh private mapping is writable.
     let (prog, tail) = unsafe { (&mut *ptr, slice::from_raw_parts_mut(label, 40 + bytes)) };
     let (name_buf, code_buf) = tail.split_at_mut_checked(40).ok_or(INVALID)?;
-    name_buf.iter_mut().zip(name).for_each(|(d, &s)| *d = s);
-    code_buf.iter_mut().zip(code).for_each(|(d, &s)| *d = s);
+    let name_len = name.len().min(40);
+    name_buf[..name_len].copy_from_slice(&name[..name_len]);
+    code_buf.copy_from_slice(code);
     (prog.name, prog.owner, prog.count) = (label.cast(), ptr.cast(), bytes / 8);
     prog.data = code_buf.as_mut_ptr();
-    let has = |f| ticket.is_some() && CTX.backends().any(|b| b.impl_.flags() & f != 0);
-    prog.cuda = has(ATTACH_DEVICE);
+    let has_dev = |entry: &Backend| entry.impl_.flags() & ATTACH_DEVICE != 0;
+    prog.cuda = mode.is_ok() && CTX.backends().any(has_dev);
     unsafe { rs_prog_init(prog, (*config_ptr()).vm_name.as_ptr()) };
     prog.fd = fd;
     // Helpers borrow the unpublished VM synchronously.
-    let err = has(ATTACH_UPROBE)
-        .then(|| register_uprobe_helpers(prog))
-        .filter(|&rc| rc < 0);
-    let rc = err.unwrap_or_else(|| unsafe { load_program(prog) });
-    let fresh = ticket.is_none_or(|v| v == fd_ticket(fd));
+    let mut rc = register_helpers(prog, mode.err());
+    if rc == 0 {
+        rc = unsafe { load_program(prog) };
+    }
+    let fresh = mode.ok().is_none_or(|ticket| ticket == fd_ticket(fd));
     return_if!(rc >= 0 && fresh, Ok(ptr));
     unsafe { destroy_program(ptr.cast()) };
     Err(if rc < 0 { rc } else { MISSING })
@@ -455,16 +466,21 @@ fn initialize(g: &mut AttachGuard, action: i32) -> i32 {
     let errors = CTX.slots().iter().take(n).enumerate().filter_map(err);
     let failures = errors.clone().count() as i32;
     return_if!(failures == 0, 0);
-    let mut bytes = [0u8; logger::MAX];
-    let mut w = Message(&mut bytes, 0);
-    let _ = write!(
-        w,
-        "bpftime: {failures} handler(s) could not be instantiated: "
-    );
-    for (idx, (i, rc)) in errors.enumerate() {
-        let _ = write!(w, "{}{i} ({rc})", if idx == 0 { "" } else { ", " });
+    let mut buf = [0u8; logger::MAX + 1];
+    let (mut slot_num, mut err_num) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
+    let total = failures.format_into(&mut slot_num).as_bytes();
+    let msg = b" handler(s) could not be instantiated: ";
+    let mut len = maps::join(&mut buf, &[b"bpftime: ", total, msg]).unwrap_or(0);
+    for (idx, (slot_id, err_code)) in errors.enumerate() {
+        let sep: &[u8] = if idx == 0 { b"" } else { b", " };
+        let slot_text = (slot_id as i32).format_into(&mut slot_num).as_bytes();
+        let err_text = err_code.format_into(&mut err_num).as_bytes();
+        match maps::join(&mut buf[len..], &[sep, slot_text, b" (", err_text, b")"]) {
+            Some(written) => len += written,
+            None => break,
+        }
     }
-    unsafe { log_emit(3, &w.0[..w.1]) };
+    unsafe { log_emit(3, &buf[..len]) };
     failures
 }
 pub fn refresh_samples() {

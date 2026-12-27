@@ -100,11 +100,7 @@ const GROUPS: [&[HelperEntry]; 3] = [
         get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
         probe_read_kernel => probe_read, probe_read_user => probe_read,
         ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
-        #[cfg(target_os = "linux")]
-        seq_printf,
-        #[cfg(target_os = "linux")]
-        copy_from_user_task,
-        seq_write, snprintf, trace_printk, trace_vprintk,
+        snprintf, trace_printk, trace_vprintk,
         get_prandom_u32, get_current_pid_tgid,
         #[cfg(target_os = "linux")]
         get_current_cgroup_id => helper::identity::cgroup_id,
@@ -132,22 +128,23 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     GROUPS.get(index).copied().unwrap_or_default()
 }
 
-pub(crate) fn signal_safe(id: u32, p: *const c_void) -> bool {
-    let shared = matches!(id, 58 | 173 | 174 | 187)
-        && GROUPS[0].iter().any(|h| h.id == id && h.func.cast() == p);
-    shared || signal_helper(id, p.cast_mut())
+pub(crate) fn signal_safe(id: u32, addr: *const c_void) -> bool {
+    let in_base = GROUPS[0]
+        .iter()
+        .any(|entry| entry.id == id && entry.func.cast() == addr);
+    (matches!(id, 58 | 173 | 174 | 187) && in_base) || allow_helper(id, addr.cast_mut())
 }
 
-pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
+pub unsafe fn register_helper(prog: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
     return_if!(id >= 1024 || func.is_null(), INVALID);
     // The live VM retains the supplied label and function until destruction.
-    let vm = some_or_return!(p.vm.as_deref_mut(), -1);
-    let name = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) });
-    let func = unsafe { core::mem::transmute::<Ptr, Helper>(func) };
-    let rc = vm.register(id, name.unwrap_or(c""), func);
+    let vm = some_or_return!(prog.vm.as_deref_mut(), -1);
+    let label = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) });
+    let helper_fn = unsafe { core::mem::transmute::<Ptr, Helper>(func) };
+    let rc = vm.register(id, label.unwrap_or(c""), helper_fn);
     if rc == 0 {
-        p.loaded = false;
-        p.signal_ready.store(false, Release);
+        prog.loaded = false;
+        prog.signal_ready.store(false, Release);
     }
     rc
 }

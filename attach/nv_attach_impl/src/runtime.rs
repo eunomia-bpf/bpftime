@@ -81,14 +81,16 @@ pub fn write(f: impl FnOnce(&mut Runtime)) {
     f(r);
 }
 fn missing<'a>(
-    p: &'a ptx::Probes,
+    probes: &'a ptx::Probes,
     changed: &'a HashSet<String>,
 ) -> impl Iterator<Item = (&'a CStr, &'a str)> {
-    p.values().flat_map(move |p| {
-        p.kernels
+    probes.values().flat_map(move |probe| {
+        let prog = probe.program.as_c_str();
+        probe
+            .kernels
             .iter()
-            .filter(|k| !changed.contains(*k))
-            .map(|k| (p.program.as_c_str(), k.as_str()))
+            .filter(|kern| !changed.contains(*kern))
+            .map(move |kern| (prog, kern.as_str()))
     })
 }
 
@@ -113,34 +115,31 @@ impl Runtime {
         self.session = Session::default();
     }
     fn load_modules(&mut self, sources: ptx::Sources) -> Option<Vec<Module>> {
-        let mb = self.mailbox.as_ref().map_or(0, |c| c.device);
-        ptx::compile(&self.probes, sources, &mut self.session.changed)?
-            .into_iter()
-            .map(|b| Module::load(&b, mb, &self.maps))
+        let mb = self.mailbox.as_ref().map_or(0, |ctx| ctx.device);
+        let compiled = ptx::compile(&self.probes, sources, &mut self.session.changed)?;
+        compiled
+            .iter()
+            .map(|bin| Module::load(bin, mb, &self.maps))
             .collect()
     }
     fn ingest(&mut self, sources: ptx::Sources) -> Option<Vec<usize>> {
         return_if!(sources.is_empty(), Some(Vec::new()));
-        let pks = self
-            .probes
-            .values()
-            .flat_map(|p| &p.kernels)
-            .map(String::as_str);
+        let probe_kernels = self.probes.values().flat_map(|probe| &probe.kernels);
         let kernels: HashSet<_> = sources
             .values()
-            .flat_map(|s| ptx::entries(s))
-            .chain(pks)
-            .filter_map(|k| CString::new(k).ok())
+            .flat_map(|src| ptx::entries(src))
+            .chain(probe_kernels.map(String::as_str))
+            .filter_map(|name| CString::new(name).ok())
             .collect();
         let mods = self.load_modules(sources)?;
-        let s = &mut self.session;
-        let range = s.modules.len()..s.modules.len() + mods.len();
-        s.functions.extend(mods.iter().flat_map(|m| {
+        let sess = &mut self.session;
+        let range = sess.modules.len()..sess.modules.len() + mods.len();
+        sess.functions.extend(mods.iter().flat_map(|module| {
             kernels
                 .iter()
-                .filter_map(|n| Some((n.to_bytes().to_vec(), m.function(n)?)))
+                .filter_map(|name| Some((name.to_bytes().to_vec(), module.function(name)?)))
         }));
-        s.modules.extend(mods);
+        sess.modules.extend(mods);
         Some(range.collect())
     }
     // Bootstrap rebuilds static images only; dynamic handles keep their load lifetime.
@@ -151,13 +150,13 @@ impl Runtime {
         let mut avail = images
             .bins
             .drain(..)
-            .map(|b| ptx::extract(&b))
-            .filter(|s| !s.is_empty());
+            .map(|bin| ptx::extract(&bin))
+            .filter(|src| !src.is_empty());
         let first = avail.next().unwrap_or_else(|| ptx::extract(&[]));
         let ingested = !first.is_empty();
         // Visit every image even after a failed load.
         let all = std::iter::once(first).chain(avail);
-        self.session.loaded = all.fold(true, |ok, b| ok & self.ingest(b).is_some());
+        self.session.loaded = all.fold(true, |ok, bin| ok & self.ingest(bin).is_some());
         self.session.images = images;
         return_if!(!ingested);
         for (prog, kern) in missing(&self.probes, &self.session.changed) {
@@ -231,23 +230,22 @@ impl Runtime {
 }
 
 struct CudaAttach;
-static BACKEND: CudaAttach = CudaAttach;
 
 impl Attach for CudaAttach {
     fn flags(&self) -> u8 {
         ATTACH_DEVICE
     }
     fn parse(&self, arg: &CStr) -> Result<usize, i32> {
-        let s = arg.to_str().map_err(|_| -22)?;
-        let names = s
+        let raw = arg.to_str().map_err(|_| -22)?;
+        let names = raw
             .split(',')
-            .filter(|s| !s.is_empty())
+            .filter(|part| !part.is_empty())
             .map(str::to_owned)
             .collect();
-        with_rt(|r| {
-            let id = r.next_id as usize;
-            r.next_id += 1;
-            r.parsed.insert(id, names);
+        with_rt(|rt| {
+            let id = rt.next_id as usize;
+            rt.next_id += 1;
+            rt.parsed.insert(id, names);
             Ok(id)
         })
     }
@@ -302,22 +300,33 @@ impl Attach for CudaAttach {
         .unwrap_or_else(|e| e)
     }
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
-        let owner = {
-            let mut g = ACTIVE.lock().unwrap();
-            if close {
-                HAS_PROBES.store(false, Ordering::Release);
-                g.take()
-            } else {
-                g.clone()
-            }
+        let mut active = ACTIVE.lock().unwrap();
+        let owner = if close {
+            HAS_PROBES.store(false, Ordering::Release);
+            active.take()
+        } else {
+            active.clone()
         };
-        let owner = some_or_return!(owner);
-        if let Some(r) = owner.write().unwrap().as_mut() {
+        drop(active);
+        if let Some(rt) = some_or_return!(owner).write().unwrap().as_mut() {
             if close {
-                r.clear();
+                rt.clear();
             }
-            r.mailbox = None;
-        };
+            rt.mailbox = None;
+        }
+    }
+    fn notify(&self, args: Option<&[u8]>, _start: bool) {
+        let (mut late_dir, mut disable_cuobjdump) = (None, false);
+        for token in some_or_return!(args).split(|byte| matches!(byte, b';' | b' ' | b'\t')) {
+            if let Some(val) = token.strip_prefix(b"cuda_late_ptx_dir=") {
+                late_dir = Some(val);
+            } else if let Some(val) = token.strip_prefix(b"cuda_disable_cuobjdump=") {
+                disable_cuobjdump = val.starts_with(b"1");
+            }
+        }
+        if late_dir.is_some() || disable_cuobjdump {
+            ptx::set_late_ptx(late_dir, disable_cuobjdump);
+        }
     }
 }
 
@@ -336,7 +345,7 @@ pub fn factory(ctx: Addr) -> i32 {
         ffi::log(4, "CUDA backend unavailable");
     }
     let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
-    let rc = register_attach(ctx, ffi::HOOKS.types, &BACKEND);
+    let rc = register_attach(ctx, ffi::HOOKS.types, &CudaAttach);
     if rc < 0 {
         *ACTIVE.lock().unwrap() = prev;
         return rc;

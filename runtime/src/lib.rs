@@ -156,12 +156,11 @@ mod shm;
 pub mod sys;
 
 pub use attach::owner::*;
+pub use bpftime_vm::Helper;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
 pub use handler::{ring::*, storage::*, table::*};
-pub use helper::adapters::*;
-#[cfg(target_os = "linux")]
-pub use helper::iter::{publish_prog, verify_iter, visit_clients, IterProg, Seq, CAP};
+pub use helper::{adapters::*, valid_buffer};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{
