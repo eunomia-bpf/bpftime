@@ -2,12 +2,10 @@
 #![deny(unsafe_code)]
 //! Linux userspace probes. Zero `pub unsafe` exports; only two upstream verihook calls need `unsafe`.
 use bpftime_attach_common::Addr;
-use bpftime_runtime::{
-    probe_read_words, register_attach, return_if, some_or_return, with_attach_writer,
-    with_callback_context, Attach, AttachGuard, Callback, Dispatch, Points, ATTACH_UPROBE, ATTACH_UPROBE_SYM,
-    UPROBE_TYPES as TYPES,
+use bpftime_runtime::{UPROBE_TYPES as TYPES, *};
+use verihook::{
+    engine::patch, AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUIESCENT,
 };
-use verihook::{AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUIESCENT};
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
 
@@ -29,6 +27,23 @@ impl Handler<Dispatch> for Patch {
 }
 static PATCHES: Points<Patch> = Points::new();
 type Res = AttachResult<Patch, Dispatch>;
+
+// Gate multi-threaded non-atomic prologues so default IH_LIVE never enters RT-signal quiesce.
+fn can_live(pc: usize) -> bool {
+    let one = linux::stat(sys::abi::AT_FDCWD as i32, c"/proc/self/task").is_some_and(|s| s[2] == 3);
+    let mut w = [0u64; 4];
+    return_if!(one || !probe_read_words(pc as u64, &mut w), one);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let b = core::array::from_fn::<_, 32, _>(|i| (w[i / 8] >> ((i & 7) * 8)) as u8);
+        patch::intel(&b, &[], pc, true, pc, &mut [0; 64]).is_ok()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ins = [w[0] as u32, (w[0] >> 32) as u32, w[1] as u32];
+        pc & 3 == 0 && patch::arm64(ins, pc, true, pc, &mut [0; 16]).is_ok()
+    }
+}
 
 fn arm(p: &mut Patch, first: bool, leave: bool, open: impl Fn(HookConfig) -> Res) -> (i32, bool) {
     return_if!(p.1 < 0, (p.1, true));
@@ -60,9 +75,10 @@ impl Attach for InlineHook {
     fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, kind: i32) -> Result<i32, i32> {
         return_if!(pc == 0 || !TYPES.contains(&kind), Err(-22));
         PATCHES.attach(g, (pc, 0), kind, cb, |p, calls, prev| {
-            arm(p, prev.is_none(), kind == LEAVE, |cfg| unsafe {
+            arm(p, prev.is_none(), kind == LEAVE, |cfg| {
+                return_if!(cfg.flags == IH_LIVE && !can_live(pc), Err((None, -95)));
                 // SAFETY: `PATCHES` keeps `calls` pinned in a private mapping until process exit.
-                Hook::attach(pc, &*core::ptr::from_ref(calls), cfg)
+                unsafe { Hook::attach(pc, &*core::ptr::from_ref(calls), cfg) }
             })
         })
     }
@@ -78,15 +94,11 @@ impl Attach for InlineHook {
         ATTACH_UPROBE | ATTACH_UPROBE_SYM
     }
     fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
-        with_callback_context::<Context, _>(|c| match arg {
-            Some(n) => c.args.get(n as usize).copied(),
-            None => Some(c.retval),
-        })
-        .flatten()
+        let get = |c: &Context| arg.map_or(Some(c.retval), |n| c.args.get(n as usize).copied());
+        with_callback_context(get).flatten()
     }
     fn stack(&self, frames: &mut [u64]) -> Option<i32> {
-        let f = |c: &Context| if c.ip == 0 { 0 } else { walk_stack(c, frames, probe_read_words) };
-        Some(with_callback_context(f).unwrap_or(0))
+        Some(with_callback_context(|c| walk_stack(c, frames, probe_read_words)).unwrap_or(0))
     }
 }
 
@@ -134,8 +146,8 @@ fn dispatch<const KIND: i32>(c: &mut Context, site: &Dispatch) {
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
 fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) -> bool) -> i32 {
-    let cap = frames.len();
     let [ip, rest @ ..] = frames else { return 0 };
+    return_if!(c.ip == 0, 0);
     *ip = c.ip;
     return_if!(rest.is_empty() || c.sp == 0, 1);
     // On leave the callee has already consumed its return address.
@@ -149,7 +161,7 @@ fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) ->
     #[cfg(target_arch = "aarch64")]
     let (mut fp, mut pc) = (c.gpr[29], if saved == 0 { c.gpr[30] } else { saved });
     // A tail call can leave another pending return stub even in the saved PC.
-    let (mut cursor, mut min_sp, mut n) = (usize::MAX, c.sp as usize, 1);
+    let (mut cursor, mut min_sp, mut n, cap) = (usize::MAX, c.sp as usize, 1, rest.len() + 1);
     for frame in rest {
         pc = verihook::resolve_return_pc(pc as usize, min_sp, &mut cursor) as u64;
         pc = verihook::strip_pac(pc);

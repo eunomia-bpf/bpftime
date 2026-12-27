@@ -40,6 +40,7 @@ dependencies = [
  "bpftime_attach_common",
  "bpftime_build",
  "bpftime_frida",
+ "bpftime_inline_hook",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
  "bpftime_syscall_trace",
@@ -73,6 +74,15 @@ dependencies = [
  "bpftime_attach_common",
  "bpftime_build",
  "bpftime_runtime",
+]
+
+[[package]]
+name = "bpftime_inline_hook"
+version = "0.1.0"
+dependencies = [
+ "bpftime_attach_common",
+ "bpftime_runtime",
+ "verihook",
 ]
 
 [[package]]
