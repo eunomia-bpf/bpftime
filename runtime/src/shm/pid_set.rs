@@ -3,11 +3,10 @@ use core::sync::atomic::{AtomicI32, Ordering::*};
 
 // Racing inserts and removals can transiently leave more than one match.
 pub fn remove(slots: &[AtomicI32], pid: i32) -> bool {
-    slots.iter().fold(false, |removed, slot| {
-        let hit =
-            slot.load(Acquire) == pid && slot.compare_exchange(pid, 0, AcqRel, Acquire).is_ok();
-        removed | hit
-    })
+    let clear = |s: &AtomicI32| {
+        s.load(Acquire) == pid && s.compare_exchange(pid, 0, AcqRel, Acquire).is_ok()
+    };
+    slots.iter().fold(false, |r, s| r | clear(s))
 }
 
 // A full table lets the caller reclaim dead processes and retry.

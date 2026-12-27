@@ -84,8 +84,10 @@ pub(crate) fn plan(a: MapAttr, page: usize, id: i32) -> Result<MapPlan, i32> {
         STACK_TRACE => count.checked_mul(size as usize + 8).ok_or(invalid)?,
         RINGBUF => 2 * (page + count),
         BLOOM_FILTER => {
-            let h = a.map_extra as u8;
-            plan.hashes = if h == 0 { 5 } else { h };
+            plan.hashes = match a.map_extra as u8 {
+                0 => 5,
+                h => h,
+            };
             (super::bloom_filter::bits_needed(n, plan.hashes.into()) / 8) as usize
         }
         _ => 0,

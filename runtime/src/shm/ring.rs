@@ -15,7 +15,6 @@ use crate::sys::{
 use crate::{logger::MAX, LogRecord, Ptr, INVALID};
 use core::ops::Range;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
-
 pub const BUSY: u32 = 1 << 31;
 pub(crate) const DISCARD: u32 = 1 << 30;
 pub(crate) const HEADER: usize = 8;
@@ -27,9 +26,7 @@ fn record_size(size: usize) -> Result<usize, i64> {
 pub(crate) fn scan(start: usize, cap: usize) -> impl Iterator<Item = (usize, bool)> {
     (0..2 * cap).map(move |i| ((start + i) & (cap - 1), i >= cap))
 }
-
 pub(crate) struct Ring(usize);
-
 impl Ring {
     pub fn new(cap: usize) -> Option<Self> {
         cap.is_power_of_two().then_some(Self(cap))
@@ -72,7 +69,6 @@ pub fn query(tail: &AtomicU64, head: &AtomicU64, capacity: u32, flags: u64) -> u
         _ => 0,
     }
 }
-
 // The private cursor and in-flight claims fit in the producer page after
 // the mapped head. Only the interval from reserve to BUSY needs a slot.
 const SLOTS: usize = 128;
@@ -107,7 +103,6 @@ impl Claims {
         cursor
     }
 }
-
 pub(crate) type RingbufFetchCb = extern "C" fn(Ptr, Ptr, usize) -> i32;
 record! { RingView { data:Data, tail:*mut u64, head:*mut u64, cap:u32 }, Default }
 type Parts<'a> = (Ring, &'a AtomicU64, &'a AtomicU64, &'a Claims);
@@ -125,11 +120,9 @@ impl RingView {
     #[inline(always)]
     fn slot_ptr(&self, off: usize, shadow: bool) -> Option<Data> {
         let cap = self.cap as usize;
-        let ok = !self.data.is_null()
-            && self.data.addr() & 7 == 0
-            && off & 7 == 0
-            && cap.checked_sub(off)? >= HEADER;
-        ok.then(|| self.data.wrapping_add(if shadow { cap + off } else { off }))
+        let aligned = !self.data.is_null() && (self.data.addr() | off) & 7 == 0;
+        (aligned && cap.checked_sub(off)? >= HEADER)
+            .then(|| self.data.wrapping_add(if shadow { cap + off } else { off }))
     }
     // Padded records leave the second half for ready ends and odd owner tags.
     #[allow(unsafe_code)]
@@ -162,9 +155,8 @@ impl RingView {
         let parts = self.parts().ok_or(-EINVAL)?;
         let (ref ring, tail, _, claims) = parts;
         #[cfg(target_os = "linux")]
-        let owner = (crate::sys::os::procfs::pid_namespace() << 32)
-            | ((crate::local_identity() as u32 as u64) << 1)
-            | 1;
+        let ns = crate::sys::os::procfs::pid_namespace() << 32;
+        let owner = ns | ((crate::local_identity() as u32 as u64) << 1) | 1;
         #[cfg(not(target_os = "linux"))]
         let owner = 1;
         let n = record_size(size)?;
@@ -221,27 +213,21 @@ impl RingView {
         };
         let start = claim.start.load(Relaxed);
         let (first, remaining) = ring.span(start);
-        if start < slot.start {
-            publish(first, (remaining - HEADER) as u32 | DISCARD);
-        }
+        (start < slot.start).then(|| publish(first, (remaining - HEADER) as u32 | DISCARD));
         let off = ring.span(slot.start).0;
         #[cfg(target_os = "linux")]
-        if size != 0 {
-            if let Some(tag) = self.tag(off + HEADER) {
-                tag.store(claim.owner.load(Acquire), Release);
-            }
-        }
+        let _ = (size != 0).then(|| {
+            self.tag(off + HEADER)
+                .map(|t| t.store(claim.owner.load(Acquire), Release))
+        });
         publish(off, size as u32 | BUSY);
         // Publish directly when there is no gap. Otherwise leave a ready end tag.
         let direct = head.load(Acquire) == start;
-        if let Some(dst) = if direct { Some(head) } else { self.tag(first) } {
-            dst.store(slot.end, Release);
-        }
+        _ = (if direct { Some(head) } else { self.tag(first) }).map(|d| d.store(slot.end, Release));
         claim.owner.store(0, Release);
         self.advance(&ring, head, claims);
         Ok(self.data.wrapping_add(off + HEADER))
     }
-
     // Readiness observes the same BUSY and recovery decisions without advancing either cursor.
     #[inline(always)]
     pub(crate) fn consume(&self, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
@@ -302,7 +288,6 @@ impl RingView {
         count
     }
 }
-
 // BPF queue and stack operations differ only at the removal end.
 // The existing map lock covers both the data and the packed head/count.
 // Queue capacity need not be a power of two.
@@ -342,13 +327,10 @@ impl crate::sys::View<'_, crate::Slab> {
         } else if !value.is_null() {
             unsafe { atomic_load_bytes(row, value, size) };
         }
-        if let Some(state) = next {
-            self.state.store(state, Release);
-        }
+        _ = next.map(|state| self.state.store(state, Release));
         Ok(row)
     }
 }
-
 // Fixed-size log records on the shared byte ring. Producers never retry.
 // The position tag distinguishes committed records from earlier laps.
 record! { LogRing { head: AtomicU64, tail: AtomicU64, data: [AtomicU64; 8192] } }
@@ -396,12 +378,13 @@ impl LogRing {
                 break;
             }
             let next = pos.wrapping_add(STRIDE as u64);
-            let cas = self.tail.compare_exchange(pos, next, AcqRel, Relaxed);
-            return_if!(cas.is_err(), count);
-            if len <= MAX as u64 {
-                *record = copy;
-                count += 1;
-            }
+            return_if!(
+                self.tail
+                    .compare_exchange(pos, next, AcqRel, Relaxed)
+                    .is_err(),
+                count
+            );
+            (len <= MAX as u64).then(|| (*record, count) = (copy, count + 1));
         }
         count
     }

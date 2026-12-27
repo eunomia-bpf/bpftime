@@ -13,7 +13,6 @@ pub(crate) type Pids = [AtomicI32; 1024];
 record! { Slab {
     refs: AtomicU32, seed: u32, state: AtomicU64, offset: usize, locks: usize, plan: MapPlan,
 }, Default }
-
 impl Slab {
     #[inline(always)]
     fn valid(&self, len: usize) -> Option<()> {
@@ -23,7 +22,6 @@ impl Slab {
         (self.offset >= hdr && self.plan.bytes <= len.checked_sub(self.offset)?).then_some(())
     }
 }
-
 impl Mapped {
     #[inline(always)]
     #[allow(unsafe_code)]
@@ -77,7 +75,6 @@ impl Mapped {
         None
     }
 }
-
 impl<'a> View<'a, Slab> {
     pub(crate) fn writer(&self) -> Result<super::lock::ShmLockGuard<'_>, i64> {
         Ok(self.locks().first().ok_or(-EINVAL)?.acquire()?)
@@ -106,22 +103,21 @@ impl<'a> View<'a, Slab> {
         unsafe { View::from_region(self.data(), self.plan.bytes, 0) }
     }
 }
-
 // The table geometry alone cannot detect incompatible out-of-line payloads.
 // Bump the seed for format changes that preserve sizes and alignments.
 pub(crate) const MAGIC: u64 = {
-    use core::alloc::Layout;
-    let mut rest: &[Layout] = &[
-        Layout::new::<Header>(),
-        Layout::new::<Handler>(),
-        Layout::new::<Slab>(),
-        Layout::new::<MapPlan>(),
-        Layout::new::<super::hash::Map>(),
-        Layout::new::<Trie>(),
-        Layout::new::<super::ring::Claims>(),
-        Layout::new::<PerfData>(),
-        Layout::new::<AsyncRing>(),
-        Layout::new::<AsyncSlot>(),
+    use core::alloc::Layout as L;
+    let mut rest: &[L] = &[
+        L::new::<Header>(),
+        L::new::<Handler>(),
+        L::new::<Slab>(),
+        L::new::<MapPlan>(),
+        L::new::<super::hash::Map>(),
+        L::new::<Trie>(),
+        L::new::<super::ring::Claims>(),
+        L::new::<PerfData>(),
+        L::new::<AsyncRing>(),
+        L::new::<AsyncSlot>(),
     ];
     let mut tag = 0x42504654494d4508_u64;
     while let [l, tail @ ..] = rest {
@@ -168,17 +164,15 @@ pub fn deallocate(p: *mut u8) {
     return_if!(off < h.arena.start + 16 || off >= h.arena.end);
     let _guard = some_or_return!(h.lock.acquire_with_retries(255).ok());
     let owner = some_or_return!(h.word(off - 8)).load(Relaxed) as usize;
-    if let Some(w) = h.word(owner) {
-        w.store(w.load(Acquire) & !1, Release);
-    }
+    _ = h
+        .word(owner)
+        .map(|w| w.store(w.load(Acquire) & !1, Release));
 }
 // Prefer vacant slots. Only a locked slot marked executing by a dead
 // collector may be reclaimed on the second pass. Queued work stays live.
 pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
     let s = crate::sys::shm::ring()?;
-    if hint.get() == 0 {
-        hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));
-    }
+    (hint.get() == 0).then(|| hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1)));
     let start = hint.replace(hint.get().wrapping_add(1));
     super::ring::scan(start as usize, s.capacity as usize).find_map(|(idx, reclaim)| {
         let idx = idx as u32;
@@ -194,7 +188,6 @@ pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
         Some((idx as i32, s.real_ncpu.wrapping_add(idx) as i32))
     })
 }
-
 #[test]
 fn slab_rejects_corrupt_lock_count_without_overflow() {
     let base = size_of::<Slab>().next_multiple_of(8);
@@ -202,18 +195,15 @@ fn slab_rejects_corrupt_lock_count_without_overflow() {
         offset: base,
         ..Default::default()
     };
-    assert!(s.valid(base).is_some());
-    assert!(s.valid(base - 1).is_none());
+    assert!(s.valid(base).is_some() && s.valid(base - 1).is_none());
     for locks in [super::hash::STRIPES + 1, usize::MAX] {
         s.locks = locks;
         assert!(s.valid(usize::MAX).is_none());
     }
     s.locks = 1;
     assert!(s.valid(base + size_of::<ShmLock>()).is_none());
-    s.offset = (base + size_of::<ShmLock>()).next_multiple_of(8);
-    s.plan.bytes = 16;
-    assert!(s.valid(s.offset + 15).is_none());
-    assert!(s.valid(s.offset + 16).is_some());
+    (s.offset, s.plan.bytes) = ((base + size_of::<ShmLock>()).next_multiple_of(8), 16);
+    assert!(s.valid(s.offset + 15).is_none() && s.valid(s.offset + 16).is_some());
     s.offset += 1;
     assert!(s.valid(s.offset + 16).is_none());
 }

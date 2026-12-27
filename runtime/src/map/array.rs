@@ -50,8 +50,11 @@ impl MapPlan {
         return_if!(kind == PERF_EVENT_ARRAY, slot.as_ptr().cast());
         let entry = slot.load(Acquire);
         if kind == ARRAY_OF_MAPS {
-            return_if!(cpu != -1 || entry == 0, entry as isize as Data);
-            return descriptor(entry, err);
+            return if cpu != -1 || entry == 0 {
+                entry as isize as Data
+            } else {
+                descriptor(entry, err)
+            };
         }
         let fd = match entry {
             -1 => -1,
@@ -99,25 +102,20 @@ impl MapPlan {
         self.copy_parts(self.ty == PERCPU_ARRAY && sys, store);
         0
     }
-    fn fd_write(&self, d: ShmSlice, key: u32, value: Option<i32>) -> i64 {
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn fd_store(&self, d: ShmSlice, k: Key, value: Option<Key>) -> i64 {
+        return_if!(value.is_some_and(Key::is_null), -EINVAL);
+        let (key, val) = unsafe { (read_key(k), value.map(|p| read_key(p) as i32)) };
         let slot = some_or_return!(self.fd_slot(d, key), -EINVAL);
-        let entry = match value {
+        let entry = match val {
             None => -1,
             Some(fd) if self.ty == PERF_EVENT_ARRAY => fd,
             Some(fd) if crate::is_program(fd) => prog_entry(fd),
             Some(fd) => status!(prog_id(fd)),
         };
         slot.store(entry, Release);
-        if self.ty == PROG_ARRAY {
-            bump_generation();
-        }
+        (self.ty == PROG_ARRAY).then(bump_generation);
         0
-    }
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn fd_store(&self, d: ShmSlice, k: Key, value: Option<Key>) -> i64 {
-        return_if!(value.is_some_and(Key::is_null), -EINVAL);
-        let (key, val) = unsafe { (read_key(k), value.map(|p| read_key(p) as i32)) };
-        self.fd_write(d, key, val)
     }
 }
 fn next_index(m: &crate::sys::View<'_, crate::Slab>, index: u32, null: bool) -> Result<u32, i64> {

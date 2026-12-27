@@ -6,11 +6,9 @@
 
 //! Software perf ring over caller-owned preallocated shared memory,
 //! shared perf event state, and sample admission.
-use super::lock::ShmLock;
-use super::ring::Ring;
+use super::{lock::ShmLock, ring::Ring};
 use crate::map::{Data, Key};
-use crate::sys::shm::mapped;
-use crate::sys::{E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM};
+use crate::sys::{shm::mapped, E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM};
 use crate::INVALID;
 use core::sync::atomic::{Ordering::*, *};
 
@@ -24,7 +22,6 @@ pub(crate) fn sample(size: u16) -> PerfSampleRaw {
     let payload = u32::from(size).saturating_sub(size_of::<PerfSampleRaw>() as u32);
     PerfSampleRaw(PERF_RECORD_SAMPLE, 0, size, payload)
 }
-
 /// Include the raw prefix and alignment slack in the 16-bit perf header size.
 pub(crate) fn record_size<T>(payload: usize) -> Option<u16> {
     u16::try_from(Ring::record_size(size_of::<T>(), payload)?).ok()
@@ -37,9 +34,7 @@ pub(crate) fn finish(idx: i32, rc: i32, release: impl FnOnce(i32)) -> i32 {
     // After installation, reset owns the spill cell and may already
     // have handed it to another event. Only undo a private reservation.
     return_if!(rc == -ECANCELED, -EBUSY as i32);
-    if rc < 0 && idx >= 0 {
-        release(idx);
-    }
+    (rc < 0 && idx >= 0).then(|| release(idx));
     rc
 }
 #[test]
@@ -49,15 +44,11 @@ fn spill_cleanup_depends_on_ownership_transfer() {
         (-ECANCELED, -EBUSY as i32, false),
         (-EBUSY as i32, -EBUSY as i32, true),
     ] {
-        let mut released = false;
-        let rc = finish(3, status, |idx| {
-            assert_eq!(idx, 3);
-            released = true;
-        });
-        assert_eq!((rc, released), (expected, cleanup));
+        let mut hit = None;
+        assert_eq!(finish(3, status, |idx| hit = Some(idx)), expected);
+        assert_eq!(hit, cleanup.then_some(3));
     }
 }
-
 record! { PerfData {
     cpu: i32, config: i64, sample_type: i32, sample_period_or_freq: AtomicU64,
     is_freq: AtomicBool, target_pid: AtomicI32, pagesize: usize, mapping: PerfMapping,

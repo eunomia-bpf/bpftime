@@ -39,10 +39,8 @@ const FLAG_IM: u32 = 1; // Intermediate node: no value.
 const LOOKUP_ATTEMPTS: u32 = 8;
 record! { NodeHdr { child: [AtomicU32; 2], prefixlen: AtomicU32, flags: AtomicU32 } }
 const _: () = assert!(size_of::<NodeHdr>() == 16);
-impl NodeHdr {
-    fn intermediate(&self) -> bool {
-        self.flags.load(Acquire) & FLAG_IM != 0
-    }
+fn is_im(n: &NodeHdr) -> bool {
+    n.flags.load(Acquire) & FLAG_IM != 0
 }
 type Node<'a> = (u32, &'a NodeHdr, &'a [AtomicU8]);
 
@@ -54,7 +52,6 @@ record! { Trie {
     data_size: u32, max_prefixlen: u32, pool_size: u32, nodes_off: usize,
     val_off: usize, stride: usize, ring_off: usize,
 }, Default }
-
 impl Trie {
     #[inline(always)]
     fn layout(p: &MapPlan) -> Option<(Self, usize)> {
@@ -74,20 +71,27 @@ impl Trie {
     }
     #[inline(always)]
     fn valid(&self, p: &MapPlan) -> bool {
-        let a = |t: &Self| (t.value_size, t.max_entries, t.pool_size, t.data_size);
-        let b = |t: &Self| (t.max_prefixlen, t.nodes_off, t.val_off);
-        let c = |t: &Self| (t.stride, t.ring_off);
-        let ok = |(e, n)| p.bytes == n && a(self) == a(&e) && b(self) == b(&e) && c(self) == c(&e);
+        let a = |t: &Self| {
+            (
+                t.value_size,
+                t.max_entries,
+                t.pool_size,
+                t.data_size,
+                t.max_prefixlen,
+            )
+        };
+        let b = |t: &Self| (t.nodes_off, t.val_off, t.stride, t.ring_off);
+        let ok = |(e, n)| p.bytes == n && a(self) == a(&e) && b(self) == b(&e);
         self.magic == TRIE_MAGIC && Self::layout(p).is_some_and(ok)
     }
     /// As for the hash table, reserve returns private zeroed storage of the requested size.
     #[allow(unsafe_code)]
     pub(crate) unsafe fn create(
         p: &MapPlan,
-        reserve: impl FnOnce(usize) -> Result<Data, i32>,
+        f: impl FnOnce(usize) -> Result<Data, i32>,
     ) -> Result<(), i32> {
         let (hdr, len) = Self::layout(p).ok_or(crate::INVALID)?;
-        unsafe { reserve(len)?.cast::<Self>().write(hdr) };
+        unsafe { f(len)?.cast::<Self>().write(hdr) };
         Ok(())
     }
     /// # Safety
@@ -107,13 +111,11 @@ impl Trie {
         (n <= self.max_prefixlen).then_some((data, n))
     }
 }
-
 #[inline(always)]
 fn bit(data: &[u8], i: usize) -> usize {
     data.get(i / 8)
         .map_or(0, |b| ((b >> (7 - i % 8)) & 1) as usize)
 }
-
 // Node publication uses the same atomic widths as the comparison.
 impl View<'_, Trie> {
     #[allow(unsafe_code)]
@@ -157,10 +159,9 @@ impl View<'_, Trie> {
     /// Queue an already-unlinked node in the FIFO ring.
     fn free(&self, idx: u32) {
         let tail = self.ring_tail.load(Relaxed);
-        if let Some(slot) = self.ring_slot(tail) {
-            slot.set(idx);
-            self.ring_tail.store(tail + 1, Release);
-        }
+        let slot = some_or_return!(self.ring_slot(tail));
+        slot.set(idx);
+        self.ring_tail.store(tail + 1, Release);
     }
     // Both lock-free walks must finish reading (including any key copy)
     // before checking whether a node was recycled during the walk.
@@ -180,7 +181,6 @@ impl View<'_, Trie> {
         }
         Err(-EBUSY)
     }
-
     fn longest(&self, input: Input, err: &mut i32) -> Data {
         let mut buf = [0; MAX_DATA + 4];
         let (key, prefix) = some_or_return!(self.decode(input, &mut buf), fail(err, -EINVAL));
@@ -199,35 +199,31 @@ impl View<'_, Trie> {
                 return_if!(atomic_prefix(data, key, plen) < plen as usize, NIL);
                 bit(key, plen as usize)
             };
-            if !n.intermediate() {
-                *found = idx;
-            }
+            (!is_im(n)).then(|| *found = idx);
             return_if!(plen == prefix, NIL);
             n.child[child].load(Acquire)
         });
-        if result == Err(-EBUSY) {
-            super::lock::skipped();
-        }
-        result
-            .and_then(|i| self.value(i).ok_or(-EINVAL))
-            .map_or_else(|rc| fail(err, rc), ShmSlice::ptr)
+        (result == Err(-EBUSY)).then(super::lock::skipped);
+        let val = result.and_then(|i| self.value(i).ok_or(-EINVAL));
+        val.map_or_else(|r| fail(err, r), ShmSlice::ptr)
     }
-
     #[allow(unsafe_code)]
     pub(crate) unsafe fn lookup(&self, key: Key, err: &mut i32) -> Data {
         return_if!(key.is_null(), fail(err, -EINVAL));
         self.longest(unsafe { Input::new(key, self.data_size as usize + 4) }, err)
     }
-
     fn write_first(&self, out: ShmSlice<'_>) -> i32 {
         let mut buf = [0u8; MAX_DATA + 4];
         let dst = some_or_return!(buf.get_mut(..4 + self.data_size as usize), crate::INVALID);
         let (hdr, body) = some_or_return!(dst.split_first_chunk_mut::<4>(), crate::INVALID);
         status!(self.walk(|(idx, n, data), found| {
-            if n.intermediate() {
-                let left = n.child[0].load(Acquire);
-                return_if!(left != NIL, left);
-                return n.child[1].load(Acquire);
+            if is_im(n) {
+                let l = n.child[0].load(Acquire);
+                return if l != NIL {
+                    l
+                } else {
+                    n.child[1].load(Acquire)
+                };
             }
             *found = idx;
             *hdr = n.prefixlen.load(Acquire).to_ne_bytes();
@@ -237,13 +233,11 @@ impl View<'_, Trie> {
         out.store(dst);
         0
     }
-
     #[allow(unsafe_code)]
     pub(crate) unsafe fn first_key(&self, out: Data) -> i32 {
         return_if!(out.is_null(), crate::INVALID);
         self.write_first(unsafe { ShmSlice::new(out, 4 + self.data_size as usize) })
     }
-
     // Writers hold the trie lock. Keep the incoming link and its parent
     // during the single descent so deletion can promote a leaf's sibling.
     fn modify(&self, key: Input, update: Option<(Input, u64)>) -> i64 {
@@ -265,7 +259,7 @@ impl View<'_, Trie> {
             link = &n.child[side];
         };
         let count = self.n_entries.load(Relaxed);
-        if let Some((idx, n)) = hit.filter(|(_, n)| !n.intermediate()) {
+        if let Some((idx, n)) = hit.filter(|(_, n)| !is_im(n)) {
             if let Some((value, flags)) = update {
                 return_if!(flags == BPF_NOEXIST, -EEXIST);
                 some_or_return!(self.value(idx), -EINVAL).copy(value);
@@ -273,7 +267,7 @@ impl View<'_, Trie> {
             }
             let [left, right] = n.child.each_ref().map(|c| c.load(Relaxed));
             let (branching, child) = (left.max(right) != NIL, left.min(right)); // NIL sorts last.
-            let parent = parent.filter(|(_, _, n, _)| child == NIL && n.intermediate());
+            let parent = parent.filter(|(_, _, n, _)| child == NIL && is_im(n));
             // Keep a branching prefix, or promote the remaining child or sibling.
             match parent {
                 Some((incoming, _, _, sibling)) => incoming.store(sibling.load(Relaxed), Release),
@@ -282,10 +276,8 @@ impl View<'_, Trie> {
             }
             // Restore capacity before a dying writer can publish either node for reuse.
             self.n_entries.store(count - 1, Release);
-            let retired = [parent.map(|p| p.1), (!branching).then_some(idx)];
-            for i in retired.into_iter().flatten() {
-                self.free(i);
-            }
+            _ = parent.map(|p| self.free(p.1));
+            (!branching).then(|| self.free(idx));
             return 0;
         }
         let (value, _) = some_or_return!(update.filter(|&(_, f)| f != BPF_EXIST), -ENOENT);
@@ -324,14 +316,12 @@ impl View<'_, Trie> {
             (leaf, top)
         };
         some_or_return!(self.value(leaf), -EINVAL).copy(value);
-
         // The caller serializes writers. Count before publishing so an
         // interrupted insertion can only overcount, never exceed capacity.
         self.n_entries.store(count + 1, Relaxed);
         link.store(top, Release);
         0
     }
-
     #[allow(unsafe_code)]
     pub(crate) unsafe fn change(&self, key: Key, value: Key, update: Option<u64>) -> i64 {
         let bad = key.is_null() || update.is_some() && value.is_null();
@@ -344,31 +334,25 @@ impl View<'_, Trie> {
 
 #[test]
 fn valid_rejects_corrupt_trie_geometry() {
-    let mut plan = MapPlan {
+    let mut p = MapPlan {
         key: 8,
         size: 16,
         entries: 4,
         ..Default::default()
     };
-    let Some((mut h, len)) = Trie::layout(&plan) else {
-        panic!("valid LPM trie plan must produce a layout");
-    };
-    plan.bytes = len;
-    assert!(h.valid(&plan));
-    h.data_size = MAX_DATA as u32 + 1;
-    assert!(!h.valid(&plan));
-    h.data_size = u32::MAX;
-    assert!(!h.valid(&plan));
-    h.data_size = 4;
-    h.max_prefixlen = 64;
-    assert!(!h.valid(&plan));
-    h.max_prefixlen = 32;
-    h.value_size = 32;
-    assert!(!h.valid(&plan));
-    h.value_size = 16;
-    h.ring_off += 8;
-    assert!(!h.valid(&plan));
-    h.ring_off -= 8;
-    plan.bytes -= 8;
-    assert!(!h.valid(&plan));
+    let (mut h, len) = Trie::layout(&p).unwrap_or_else(|| panic!("layout"));
+    p.bytes = len;
+    assert!(h.valid(&p));
+    for d in [MAX_DATA as u32 + 1, u32::MAX] {
+        h.data_size = d;
+        assert!(!h.valid(&p));
+    }
+    (h.data_size, h.max_prefixlen) = (4, 64);
+    assert!(!h.valid(&p));
+    (h.max_prefixlen, h.value_size) = (32, 32);
+    assert!(!h.valid(&p));
+    (h.value_size, h.ring_off) = (16, h.ring_off + 8);
+    assert!(!h.valid(&p));
+    (h.ring_off, p.bytes) = (h.ring_off - 8, p.bytes - 8);
+    assert!(!h.valid(&p));
 }
