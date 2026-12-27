@@ -42,14 +42,7 @@ pub fn name<'a>(strings: &'a [u8], record: &[u8]) -> Option<&'a CStr> {
 
 pub type Phdr = [u8; 56];
 
-pub struct Program {
-    pub kind: usize,
-    pub flags: usize,
-    pub offset: usize,
-    pub vaddr: usize,
-    pub filesz: usize,
-    pub memsz: usize,
-}
+record! { Program { kind: usize, flags: usize, offset: usize, vaddr: usize, filesz: usize, memsz: usize } }
 
 #[inline]
 pub fn program(p: &Phdr) -> Program {

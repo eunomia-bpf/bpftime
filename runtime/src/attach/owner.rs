@@ -92,7 +92,12 @@ fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
     #[cfg(target_os = "linux")]
     let ptr = crate::linux::MappedRegion::writable(bytes)?.leak() as *mut T;
     #[cfg(target_os = "macos")]
-    let ptr = unsafe { sys::shm::mmap(null_mut(), bytes, 3, 0x1002, -1, 0) }.cast::<T>();
+    let (p, f) = (
+        sys::abi::PROT_READ | sys::abi::PROT_WRITE,
+        sys::abi::MAP_PRIVATE | sys::abi::MAP_ANONYMOUS,
+    );
+    #[cfg(target_os = "macos")]
+    let ptr = unsafe { sys::shm::mmap(null_mut(), bytes, p, f, -1, 0) }.cast::<T>();
     NonNull::new(ptr)
         .filter(|p| p.as_ptr() as isize != -1)
         .ok_or(NOMEM)

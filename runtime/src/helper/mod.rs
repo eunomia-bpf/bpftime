@@ -80,9 +80,9 @@ pub(crate) mod identity {
         bytes.for_each(drop);
         let name = CStr::from_bytes_until_nul(&path).ok()?;
         return_if!(left == 0, None);
-        let st = crate::sys::linux::stat(-100, name)?;
-        let mode = st[if crate::sys::os::X86 { 3 } else { 2 }];
-        (mode & 0o170000 == 0o040000).then_some(st[1])
+        use crate::sys::abi::{AT_FDCWD, S_IFDIR, S_IFMT};
+        let [_, ino, _, mode, ..] = crate::sys::linux::stat(AT_FDCWD as i32, name)?;
+        (mode & S_IFMT == S_IFDIR).then_some(ino)
     }
 
     pub(crate) fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {

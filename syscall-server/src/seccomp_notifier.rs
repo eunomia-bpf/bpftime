@@ -2,13 +2,11 @@
 #![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
+use bpftime_runtime::sys::abi::F_DUPFD_CLOEXEC;
 use bpftime_vm::Insn;
 use context::hooks::dispatch;
 use core::sync::atomic::Ordering::*;
 
-const TGKILL: i64 = if X86 { 234 } else { 131 };
-const PRCTL: i64 = if X86 { 157 } else { 167 };
-const SECCOMP: i64 = if X86 { 317 } else { 277 };
 pub(super) const STARTING: u32 = 2;
 const NEW_LISTENER: i64 = 8;
 const TSYNC: i64 = 1;
@@ -38,10 +36,8 @@ fn spawn() -> Option<()> {
         fn pthread_detach(tid: usize) -> i32;
     }
     let mut tid = 0;
-    return_if!(
-        unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) } != 0,
-        None
-    );
+    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
+    return_if!(rc != 0, None);
     unsafe { pthread_detach(tid) };
     Some(())
 }
@@ -110,14 +106,14 @@ fn listen() -> Option<i32> {
     let mut code = filter! {
         BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
         CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
-        #[cfg(target_arch = "x86_64")] eq(33, CHECK, 0), // dup2
-        #[cfg(target_arch = "x86_64")] eq(232, CHECK, 0), // epoll_wait
+        #[cfg(target_arch = "x86_64")] eq(DUP2, CHECK, 0),
+        #[cfg(target_arch = "x86_64")] eq(EPOLL_WAIT, CHECK, 0),
         // ioctl: only the perf '$' family.
         eq(IOCTL, 0, 4), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, CHECK, 0), ALLOW,
         // mmap: anonymous mappings and fd -1 stay native.
         eq(MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, 0x20),
         load(48), eq(-1, 0, CHECK), ALLOW,
-        eq(FCNTL, 0, 4), load(24), eq(0, CHECK, 0), eq(1030, CHECK, 0), ALLOW,
+        eq(FCNTL, 0, 4), load(24), eq(0, CHECK, 0), eq(F_DUPFD_CLOEXEC as i64, CHECK, 0), ALLOW,
         // Only MEMLOCK compatibility requires notification.
         eq(PRLIMIT64, 0, 3), load(24), eq(8, CHECK, 0), ALLOW,
         eq(SETRLIMIT, 0, 2), load(16), eq(8, CHECK, 0), ALLOW,
@@ -134,8 +130,10 @@ fn listen() -> Option<i32> {
         let target = |j| if j == CHECK { (guard - i - 1) as u8 } else { j };
         rule.off = i16::from_ne_bytes(rule.off.to_ne_bytes().map(target));
     }
-    let (len, filter) = (code.len() as u16, code.as_ptr());
-    let program = Program { len, filter };
+    let program = Program {
+        len: code.len() as u16,
+        filter: code.as_ptr(),
+    };
     return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
     let set = |flags| unsafe { raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0) };
     // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.

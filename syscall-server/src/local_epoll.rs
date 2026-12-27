@@ -9,11 +9,6 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 // Instance = session:incarnation. Owner = incarnation:fd. Source = generation:fd.
 static INSTANCES: [AtomicU64; 1 << 20] = [const { AtomicU64::new(0) }; 1 << 20];
 
-struct Entry {
-    source: AtomicU64,
-    owner: AtomicU64,
-    data: AtomicU64,
-}
 // Zero marks the first untouched slot. ADD always claims the first free
 // entry, and neither close nor cancellation restores the zero sentinel.
 const EMPTY: i32 = -1;
@@ -24,13 +19,8 @@ const fn pair(low: i32, high: u32) -> u64 {
 fn high(id: u64) -> u32 {
     (id >> 32) as u32
 }
-static ENTRIES: [Entry; 1024] = [const {
-    Entry {
-        source: AtomicU64::new(0),
-        owner: AtomicU64::new(0),
-        data: AtomicU64::new(0),
-    }
-}; 1024];
+// [source, owner, data] per slot.
+static ENTRIES: [[AtomicU64; 3]; 1024] = [const { [const { AtomicU64::new(0) }; 3] }; 1024];
 
 fn replace(slot: &AtomicU64, old: u64, new: u64) -> bool {
     slot.compare_exchange(old, new, AcqRel, Acquire).is_ok()
@@ -59,8 +49,8 @@ pub fn create(fd: i32) -> i32 {
     return_if!(session == 0 || fd as usize >= bpftime_capacity(), -EINVAL);
     let old = slot.load(Acquire);
     let new = pair((old as i32).wrapping_add(2) | 1, session as u32);
-    return_if!(old & 1 != 0 && high(old) == session as u32, -17);
-    return_if!(has_handler(fd, 0) || !replace(slot, old, new), -17);
+    let taken = old & 1 != 0 && high(old) == session as u32;
+    return_if!(taken || has_handler(fd, 0) || !replace(slot, old, new), -17);
     fd
 }
 
@@ -90,25 +80,25 @@ pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32
     return_if!(original.is_null(), -EINVAL);
     let pid = PUBLISHING | getpid() as u32;
     let claim = pair(fd, pid);
-    for e in &ENTRIES {
-        let old = e.source.load(Acquire);
+    for [src, own, dat] in &ENTRIES {
+        let old = src.load(Acquire);
         // Only a fork child can reclaim an interrupted publisher's slot.
         let busy = match high(old) {
             0 => false,
             tag if tag & PUBLISHING != 0 => tag == pid,
-            _ => old as i32 != EMPTY && live(e.owner.load(Acquire)),
+            _ => old as i32 != EMPTY && live(own.load(Acquire)),
         };
-        if busy || !replace(&e.source, old, claim) {
+        if busy || !replace(src, old, claim) {
             continue;
         }
-        e.owner.store(owner, Release);
-        e.data.store(data(), Release);
+        own.store(owner, Release);
+        dat.store(data(), Release);
         let valid = live(owner) && source(fd, ring_only) == original;
-        return_if!(valid && replace(&e.source, claim, next(old, fd)), 0);
+        return_if!(valid && replace(src, claim, next(old, fd)), 0);
 
         // Close can cancel the claim but cannot free it while we write data.
         let retired = next(old, EMPTY);
-        let _ = replace(&e.source, claim, retired) || replace(&e.source, pair(EMPTY, pid), retired);
+        let _ = replace(src, claim, retired) || replace(src, pair(EMPTY, pid), retired);
         return -EBADF;
     }
     -ENOSPC
@@ -120,8 +110,8 @@ pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32
 pub fn on_replace(fd: i32, mut ring: Ptr) {
     return_if!(fd < 0 || close(fd));
     let mut alias = None;
-    for e in &ENTRIES {
-        let mut old = e.source.load(Acquire);
+    for [src, ..] in &ENTRIES {
+        let mut old = src.load(Acquire);
         return_if!(old == 0);
         if old as i32 != fd {
             continue;
@@ -129,20 +119,21 @@ pub fn on_replace(fd: i32, mut ring: Ptr) {
         // Only a failed cancellation may follow a publisher into its live state.
         if high(old) & PUBLISHING != 0 {
             let cancelled = pair(EMPTY, high(old));
-            match e.source.compare_exchange(old, cancelled, AcqRel, Acquire) {
+            match src.compare_exchange(old, cancelled, AcqRel, Acquire) {
                 Err(live) if live as i32 == fd && high(live) & PUBLISHING == 0 => old = live,
                 _ => continue,
             }
         }
         let other = alias.get_or_insert_with(|| {
-            ring.is_null()
-                .then(|| ring = bpftime_map_storage(fd).cast());
+            if ring.is_null() {
+                ring = bpftime_map_storage(fd).cast();
+            }
             return_if!(ring.is_null(), EMPTY);
             live_fds()
                 .find(|&i| i != fd && source(i, true) == ring)
                 .unwrap_or(EMPTY)
         });
-        replace(&e.source, old, next(old, *other));
+        replace(src, old, next(old, *other));
     }
 }
 
@@ -150,15 +141,15 @@ pub fn on_replace(fd: i32, mut ring: Ptr) {
 pub fn poll(owner: u64, max: i32, mut emit: impl FnMut(usize, u64)) -> i32 {
     return_if!(!live(owner), -EBADF);
     let mut n = 0;
-    for e in &ENTRIES {
-        let src = e.source.load(Acquire);
+    for [s, own, dat] in &ENTRIES {
+        let src = s.load(Acquire);
         return_if!(src == 0, n);
         let fd = src as i32;
-        if fd < 0 || high(src) & PUBLISHING != 0 || e.owner.load(Acquire) != owner {
+        if fd < 0 || high(src) & PUBLISHING != 0 || own.load(Acquire) != owner {
             continue;
         }
-        let data = e.data.load(Acquire);
-        if bpftime_ready(fd) && e.source.load(Acquire) == src && live(owner) {
+        let data = dat.load(Acquire);
+        if bpftime_ready(fd) && s.load(Acquire) == src && live(owner) {
             emit(n as usize, data);
             n += 1;
             return_if!(n == max, n);

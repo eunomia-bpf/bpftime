@@ -4,6 +4,7 @@
 //! Pure-safe scheduling/reconciliation and `/proc`/TLS/unwind helpers live in
 //! `#![forbid(unsafe_code)]` submodules.
 
+use bpftime_runtime::sys::abi::{MAP_SHARED, PROT_READ, PROT_WRITE};
 use bpftime_runtime::*;
 pub use bpftime_runtime::{linux, linux as sys, sys::raw};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
@@ -26,10 +27,8 @@ fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
 }
 
 fn cstr_ptr(c: &Comm) -> *const c_char {
-    match c[0] {
-        0 => ptr::null(),
-        _ => c.as_ptr(),
-    }
+    return_if!(c[0] == 0, ptr::null());
+    c.as_ptr()
 }
 
 fn drain_async() -> usize {
@@ -102,18 +101,16 @@ pub struct Sampler(AtomicBool, UnsafeCell<State>);
 unsafe impl Sync for Sampler {}
 impl Sampler {
     pub const fn empty() -> Self {
-        Self(
-            AtomicBool::new(false),
-            UnsafeCell::new(State {
-                activity: Table::EMPTY,
-                entries: Table::EMPTY,
-                wall: Table::EMPTY,
-                tls: Tls(Table::EMPTY, Table::EMPTY),
-                scratch: [0; 65536],
-                times: [0; 2],
-                cursors: [0; 2],
-            }),
-        )
+        let s = State {
+            activity: Table::EMPTY,
+            entries: Table::EMPTY,
+            wall: Table::EMPTY,
+            tls: Tls(Table::EMPTY, Table::EMPTY),
+            scratch: [0; 65536],
+            times: [0; 2],
+            cursors: [0; 2],
+        };
+        Self(AtomicBool::new(false), UnsafeCell::new(s))
     }
 
     // A busy collector still owns its session. The owner retries on return.
@@ -148,8 +145,7 @@ pub mod os {
 fn tid_offset() -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
-        let base: *const u8;
-        unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) base) };
+        let base = sys::tp() as *const u8;
         let ok = !base.is_null() && unsafe { base.add(16).cast::<*const u8>().read() } == base;
         return_if!(!ok, None);
         let id = sys::tid();
@@ -180,8 +176,9 @@ impl<T> Drop for Table<T> {
 impl<T> Table<T> {
     const EMPTY: Self = Self(None, 0, 0, PhantomData);
     fn ptr(&self) -> *mut T {
-        let f = |m: &MappedRegion| m.as_ptr().cast();
-        self.0.as_ref().map_or(ptr::dangling_mut(), f)
+        self.0
+            .as_ref()
+            .map_or(ptr::dangling_mut(), |m| m.as_ptr().cast())
     }
     fn items_mut(&mut self) -> &mut [T] {
         unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.1) }
@@ -254,8 +251,11 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
     // Header, IP, PID/TID, time, ABI, registers, stack size, data and dyn_size.
     // Leave one byte free so the ring can distinguish full from empty.
     let min = ((size_of::<[u64; REGS + 7]>() + stack as usize) / page + 1).next_power_of_two();
+    let prot = PROT_READ | PROT_WRITE;
     let map = loop {
-        match unsafe { MappedRegion::try_map(0, (pages + 1) * page, 3, 1, _fd.as_raw(), 0) } {
+        match unsafe {
+            MappedRegion::try_map(0, (pages + 1) * page, prot, MAP_SHARED, _fd.as_raw(), 0)
+        } {
             Err(-1) if pages > min => pages /= 2,
             other => break other?,
         }

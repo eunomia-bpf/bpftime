@@ -145,7 +145,7 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
         return if fd < 0 {
             -2
         } else {
-            unsafe { crate::sys::raw_syscall(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0) }
+            unsafe { crate::sys::raw_syscall(DUP, fd.into(), 0, 0, 0, 0, 0) }
         };
     }
     unsafe { crate::sys::raw_syscall(n, a, b, c, d, e, f) }

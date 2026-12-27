@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use bpftime_runtime::linux::{OwnedFd, EEXIST, EINVAL, ENOENT};
-use bpftime_runtime::return_if;
+use bpftime_runtime::{maps, return_if, sys::abi::O_DIRECTORY};
 use core::ffi::CStr;
 
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
@@ -15,12 +15,6 @@ const EVENTS: [&str; 5] = [
     "sched/sched_process_exec",
     "sched/sched_process_exit",
 ];
-
-// On Linux ARM, 0x10000 is O_DIRECT.
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_DIRECTORY: i32 = 0x4000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-const O_DIRECTORY: i32 = 0x10000;
 
 pub fn tracefs_available() -> bool {
     OwnedFd::open(c"/sys/kernel/tracing/events/syscalls", O_DIRECTORY).is_some()
@@ -89,11 +83,13 @@ fn lookup(id: i32) -> Option<Probe> {
     let real = tracefs_available();
     let matches = |prefix: &str, name: &str| -> Option<bool> {
         let mut path = [0; 128];
-        let mut rest = path.as_mut_slice();
-        for part in ["/sys/kernel/tracing/events/", prefix, name, "/id"] {
-            rest.split_off_mut(..part.len())?
-                .copy_from_slice(part.as_bytes());
-        }
+        let p = [
+            b"/sys/kernel/tracing/events/".as_slice(),
+            prefix.as_bytes(),
+            name.as_bytes(),
+            b"/id",
+        ];
+        maps::join(&mut path, &p)?;
         Some(read_id(CStr::from_bytes_until_nul(&path).ok()?, real) == Some(id))
     };
     let mut probe = DEFAULT;
@@ -131,8 +127,10 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
     let id = s.parse::<i32>().map_err(|_| -EINVAL)?;
     return_if!(id < BASE, lookup(id).ok_or(-EEXIST));
     probe.nr = (id - BASE) / 2 - 1;
-    let valid = probe.nr < 0 || CALLS.iter().any(|p| p.1 == probe.nr);
-    return_if!(!valid, Err(-EINVAL));
+    return_if!(
+        probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr),
+        Err(-EINVAL)
+    );
     probe.enter = id & 1 == 0;
     Ok(probe)
 }

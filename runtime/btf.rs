@@ -2,8 +2,7 @@
 //! Emit little-endian LP64 BTF at build time. Type IDs are one-based.
 
 pub(crate) fn vmlinux(arch: &str) -> Vec<u8> {
-    let mut strings = vec![0];
-    let mut words = vec![0x1eb9f, 24, 0, 0, 0, 0];
+    let (mut strings, mut words) = (vec![0], vec![0x1eb9f, 24, 0, 0, 0, 0]);
     let mut record = |name: &str, info: u32, value: u32, extra: &[u32]| {
         let off = if name.is_empty() {
             0
@@ -26,9 +25,7 @@ pub(crate) fn vmlinux(arch: &str) -> Vec<u8> {
         ($name:literal, $size:expr, $($member:ident: $ty:literal @ $offset:literal),* $(,)?) => {{
             let fields: &[(&str,u32,u32)] = &[$((stringify!($member), $ty, $offset)),*];
             record($name, 4 << 24 | fields.len() as u32, $size, &[]);
-            for &(field, ty, offset) in fields {
-                record(field, ty, offset * 8, &[]);
-            }
+            for &(field, ty, offset) in fields { record(field, ty, offset * 8, &[]); }
         }}
     }
     structure!("thread_uw", 8, tp_value: 2 @ 0);
@@ -73,12 +70,12 @@ pub(crate) fn vmlinux(arch: &str) -> Vec<u8> {
             record(name, 2, i as u32 * 64, &[]);
         }
     }
-    words[3] = (words.len() as u32 - 6) * 4;
-    words[4] = words[3];
-    words[5] = strings.len() as u32;
-    words
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .chain(strings)
-        .collect()
+    (words[3], words[4], words[5]) = (
+        (words.len() as u32 - 6) * 4,
+        (words.len() as u32 - 6) * 4,
+        strings.len() as u32,
+    );
+    let mut out: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    out.extend_from_slice(&strings);
+    out
 }
