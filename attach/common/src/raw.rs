@@ -155,6 +155,32 @@ mod linux_raw {
         let [l, r] = [buf.as_mut_ptr() as usize, addr as usize].map(|b| [b, n]);
         unsafe { linux!(310, 270, pid, l.as_ptr(), 1, r.as_ptr(), 1, 0) == n as isize }
     }
+    pub fn getrandom(buf: &mut [u8]) -> isize {
+        unsafe { linux!(318, 278, buf.as_mut_ptr(), buf.len(), 0, 0, 0, 0) }
+    }
+    pub fn fcntl(fd: i32, cmd: usize, arg: isize) -> isize {
+        // Restrict to scalar commands so callers cannot pass pointer-taking fcntl ops safely.
+        return_if!(!matches!(cmd, 1030 | 1033 | 1034), -22);
+        unsafe { linux!(72, 25, fd, cmd, arg, 0, 0, 0) }
+    }
+    pub fn pwrite(fd: i32, data: &[u8], off: usize) -> isize {
+        unsafe { linux!(18, 68, fd, data.as_ptr(), data.len(), off, 0, 0) }
+    }
+    pub fn pidfd_send_signal(fd: i32, sig: i32) -> isize {
+        unsafe { linux!(424, 424, fd, sig, 0, 0, 0, 0) }
+    }
+    pub fn ppoll(fd: i32, events: i16) -> isize {
+        let mut p = [fd, i32::from(events)]; // struct pollfd { fd, events, revents: 0 }
+        unsafe { linux!(271, 73, &raw mut p, 1, [0i64; 2].as_ptr(), 0, 0, 0) }
+    }
+    pub fn memfd_create(name: &CStr, flags: usize) -> Result<OwnedFd, i32> {
+        let d = unsafe { linux!(319, 279, name.as_ptr(), flags, 0, 0, 0, 0) } as i32;
+        unsafe { OwnedFd::from_raw(d) }.ok_or(d)
+    }
+    pub fn dup_cloexec(fd: i32) -> Result<OwnedFd, i32> {
+        let d = fcntl(fd, 1030, 0) as i32; // F_DUPFD_CLOEXEC
+        unsafe { OwnedFd::from_raw(d) }.ok_or(d)
+    }
 
     /// Change protections without writing the host thread's errno.
     /// # Safety
@@ -358,6 +384,27 @@ mod linux_raw {
     }
     pub fn read(fd: i32, buf: &mut [u8]) -> usize {
         unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
+    }
+    /// Allocate a private zero-filled anonymous page-aligned buffer for the scope of `f`.
+    pub fn with_anon<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, i32> {
+        let mem = MappedRegion::writable(len)?;
+        // SAFETY: anonymous mmap is page-aligned, zero-filled, and exclusively owned here.
+        Ok(f(unsafe {
+            core::slice::from_raw_parts_mut(mem.as_ptr(), len)
+        }))
+    }
+    /// Check shrink/grow/write seals before stat and map a sealed memfd read-only for `f`.
+    pub fn with_sealed_map<R>(
+        fd: &OwnedFd,
+        max: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, i32> {
+        return_if!((fcntl(fd.as_raw(), 1034, 0) & 0x0f) != 0x0f, Err(-38)); // F_GET_SEALS
+        let len = stat(fd.as_raw(), c"").ok_or(-38)?[6] as usize;
+        return_if!(len == 0 || len > max, Err(-38));
+        let mem = unsafe { MappedRegion::map(0, len, 1, 2, fd.as_raw()) }.ok_or(-12)?;
+        // SAFETY: `fd` is sealed against shrink/grow/write before stat, so [0..len) is immutable.
+        Ok(f(unsafe { core::slice::from_raw_parts(mem.as_ptr(), len) }))
     }
     // Most maps records fit in the stack window. Only long paths and map_files
     // resolution need a separate mapping.
