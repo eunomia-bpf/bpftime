@@ -42,14 +42,8 @@ type ErrorOut<'a> = Option<&'a mut MaybeUninit<Option<NonNull<c_char>>>>;
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
-#[derive(Default)]
-struct Lddw {
-    fd: Resolve,
-    idx: Resolve,
-    val: Resolve<u64>,
-    var: Resolve,
-    code: Resolve,
-}
+pub type Helper = extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+pub type Lddw = (Resolve, Resolve, Resolve<u64>, Resolve, Resolve);
 
 // A slot stays reserved from before initialization until its last use.
 // The C owner publishes the handle and serializes destruction with all users.
@@ -97,49 +91,12 @@ pub struct Vm {
     slot: Claim,
 }
 
-impl Vm {
-    pub const NAME: &'static CStr = c"ubpf";
-
-    /// Map-value loads resolve the descriptor or index before adding
-    /// the signed offset from the second word of the instruction.
-    pub fn set_lddw_helpers(
-        &mut self,
-        fd: Resolve,
-        idx: Resolve,
-        val: Resolve<u64>,
-        var: Resolve,
-        code: Resolve,
-    ) {
-        self.helpers.lddw = Lddw {
-            fd,
-            idx,
-            val,
-            var,
-            code,
-        };
-    }
-
-    /// Resolve the same registered slot and target used during relocation.
-    pub fn helper(&self, id: Option<u32>) -> Option<(usize, usize)> {
-        self.helpers.target(id)
-    }
-
-    // Slots are never reused. Replacing a helper invalidates its old slot.
-    pub fn helper_slots(&self) -> &[(Option<u32>, usize)] {
-        &self.helpers.slots
-    }
-}
-
 #[cfg(all(test, feature = "native-tests"))]
-#[allow(unsafe_code)]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
-    unsafe {
-        let Some(vm) = ebpf_create(c"ubpf".as_ptr()).as_mut() else {
-            panic!("failed to create uBPF VM");
-        };
-        run(vm);
-        ebpf_destroy(vm);
-    }
+    let Some(mut vm) = VmHandle::create(Vm::NAME) else {
+        panic!("failed to create uBPF VM");
+    };
+    run(&mut vm);
 }
 
 #[cfg(all(test, feature = "native-tests"))]
@@ -154,26 +111,23 @@ mod tests {
         fn dup2(old: i32, new: i32) -> i32;
     }
 
-    const EXIT: [u8; 8] = [0x95, 0, 0, 0, 0, 0, 0, 0];
-    fn insn(op: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    const EXIT: Insn = super::insn(0x95, 0, 0, 0);
+    fn insn(op: u8, src: u8, off: i16, imm: i32) -> Insn {
         let shift = if cfg!(target_endian = "little") { 4 } else { 0 };
-        let mut bytes = [op, src << shift, 0, 0, 0, 0, 0, 0];
-        bytes[2..4].copy_from_slice(&off.to_ne_bytes());
-        bytes[4..].copy_from_slice(&imm.to_ne_bytes());
-        bytes
+        super::insn(op, src << shift, off, imm)
     }
 
-    fn check_interpreter(vm: &mut Vm, code: &[[u8; 8]]) {
-        assert_eq!(vm.load(code, None), 0);
-        let mut result = 0;
-        assert_eq!(unsafe { ebpf_exec(vm, null_mut(), 0, &mut result) }, 0);
-        assert_eq!(result, 42);
+    fn check_interpreter(vm: &mut Vm, code: &[Insn]) {
+        assert_eq!(vm.load_insns(code), 0);
+        assert_eq!(vm.exec(&mut []), Ok(42));
     }
 
     fn check_jit(vm: &mut Vm, expected: u64) {
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            let result = unsafe { vm.compile().map(|run| run(null_mut(), 0)) };
-            assert_eq!(result, Some(expected));
+            let Some(entry) = (unsafe { vm.compile() }) else {
+                panic!("JIT compilation failed");
+            };
+            assert_eq!(unsafe { entry(null_mut(), 0) }, expected);
         }
     }
 
@@ -186,7 +140,7 @@ mod tests {
             let mut code: std::vec::Vec<_> = range.map(|n| insn(0xb7, 0, 0, n)).collect();
             code.push(EXIT);
             with_vm(|vm| {
-                assert_eq!(vm.load(&code, None), 0);
+                assert_eq!(vm.load_insns(&code), 0);
                 check_jit(vm, expected as u64);
             });
         }
@@ -195,7 +149,7 @@ mod tests {
     #[test]
     fn lifetime() {
         with_vm(|_| {});
-        with_vm(|vm| assert!(vm.load(&[insn(0xff, 0, 0, 0)], None) < 0));
+        with_vm(|vm| assert!(vm.load_insns(&[insn(0xff, 0, 0, 0)]) < 0));
         let loaded = |vm: &mut Vm| check_interpreter(vm, &[insn(0xb7, 0, 0, 42), EXIT]);
         with_vm(loaded);
         with_vm(|vm| {
@@ -219,8 +173,8 @@ mod tests {
                 assert_eq!(dup2(writer.as_raw_fd(), 2), 2);
                 let outcome = std::panic::catch_unwind(|| {
                     with_vm(|vm| {
-                        assert_eq!(vm.load(&[insn(0x07, 0, 0, 1), jump, EXIT], None), 0);
-                        assert_ne!(ebpf_exec(vm, null_mut(), 0, &mut 0), 0);
+                        assert_eq!(vm.load_insns(&[insn(0x07, 0, 0, 1), jump, EXIT]), 0);
+                        assert!(vm.exec(&mut []).is_err());
                     })
                 });
                 assert_eq!(dup2(saved.as_raw_fd(), 2), 2);
@@ -239,8 +193,7 @@ mod tests {
     }
 
     fn register_helper(vm: &mut Vm, id: u32) {
-        let rc = unsafe { vm.register(id, c"helper", helper as Ptr) };
-        assert_eq!(rc, 0);
+        assert_eq!(vm.register(id, c"helper", helper), 0);
     }
 
     #[test]
@@ -266,7 +219,7 @@ mod tests {
             });
         }
         for src in [1, 2] {
-            with_vm(|vm| assert!(vm.load(&[call(src, 99), EXIT], None) < 0));
+            with_vm(|vm| assert!(vm.load_insns(&[call(src, 99), EXIT]) < 0));
         }
     }
 
@@ -275,11 +228,11 @@ mod tests {
         let [mut first, mut second] = [MaybeUninit::new(None); 2];
         with_vm(|vm| {
             let code = [insn(0x85, 0, 0, 64), EXIT];
-            assert!(vm.load(&code, Some(&mut first)) < 0);
+            assert!(vm.load(code.iter().copied(), Some(&mut first)) < 0);
             assert!(unsafe { ebpf_load(vm, core::ptr::null(), 0, Some(&mut second)) } < 0);
             register_helper(vm, 64);
-            assert_eq!(vm.load(&code, None), 0);
-            assert_eq!(code[0], insn(0x85, 0, 0, 64));
+            assert_eq!(vm.load_insns(&code), 0);
+            assert_eq!(code[0].imm, 64);
         });
         unsafe {
             let (Some(first), Some(second)) = (first.assume_init(), second.assume_init()) else {
@@ -293,5 +246,30 @@ mod tests {
             free(first.as_ptr().cast());
             free(second.as_ptr().cast());
         }
+    }
+
+    #[test]
+    fn safe_exec_enforces_bounds_even_after_jit_compile() {
+        use core::sync::atomic::AtomicUsize;
+        static LOGGED: AtomicUsize = AtomicUsize::new(0);
+        set_error_log(|msg| {
+            if !msg.is_empty() {
+                LOGGED.fetch_add(1, Relaxed);
+            }
+        });
+        // r1 = 0x41414141; r0 = *(u64 *)r1; exit
+        let mut oob = [insn(0xb7, 0, 0, 0x4141_4141), insn(0x79, 1, 0, 0), EXIT];
+        oob[0].regs = 1;
+        with_vm(|vm| {
+            assert_eq!(vm.load_insns(&oob), 0);
+            assert!(vm.exec(&mut []).is_err());
+            assert!(LOGGED.load(Relaxed) > 0);
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                assert!(unsafe { vm.compile() }.is_some());
+                // Safe exec must stay on the bounds-checked interpreter, never unchecked JIT.
+                assert!(vm.exec(&mut []).is_err());
+            }
+        });
+        set_error_log(|_| {});
     }
 }

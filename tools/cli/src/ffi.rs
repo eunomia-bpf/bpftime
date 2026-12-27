@@ -172,7 +172,7 @@ pub(crate) fn exec(id: i32, d: &mut [u8], n: i32, m: &str) -> Result<(u64, u128)
     let (dp, dl) = (d.as_mut_ptr().cast(), d.len());
     let mut run = || unsafe { rs_exec(p, dp, dl, &mut val, false, null()) } >= 0;
     let ok = matches!(ld, Some(0..)) && (0..n).all(|_| run());
-    unsafe { rs_prog_unload(p, true) };
+    rs_prog_unload(p, true);
     let ld = ld.ok_or("AOT instructions not found")?;
     ensure!(ld >= 0, "Failed to load eBPF program in {m} mode");
     ensure!(ok, "Failed to execute eBPF program");

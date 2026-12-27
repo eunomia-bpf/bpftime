@@ -25,7 +25,7 @@ fn ctype(t: &str) -> String {
         return t.into();
     }
     // Option<RingbufFetchCb> hides inner commas from proto()'s naive argument split.
-    let m = "*mut u8=void *|Ptr=void *|*const u8=const void *|Key=const void *|MapAttr=bpftime_map_attr|c_void=void|c_char=char|u8=uint8_t|Program=ProgState *|Name=const char *|AtomicNative=bpftime_native_fn|u64=uint64_t|AtomicU64=uint64_t|u32=uint32_t|AtomicU32=uint32_t|i32=int32_t|i64=int64_t|usize=size_t|bool=bool|AtomicBool=bool|Option<RingbufFetchCb>=int32_t (*)(void *, void *, size_t)";
+    let m = "*mut u8=void *|Ptr=void *|Option<VmHandle>=void *|*const u8=const void *|Key=const void *|MapAttr=bpftime_map_attr|c_void=void|c_char=char|u8=uint8_t|Program=ProgState *|Name=const char *|AtomicNative=bpftime_native_fn|AotMap=bpftime_aot_map|u64=uint64_t|AtomicU64=uint64_t|u32=uint32_t|AtomicU32=uint32_t|i32=int32_t|i64=int64_t|usize=size_t|bool=bool|AtomicBool=bool|Option<RingbufFetchCb>=int32_t (*)(void *, void *, size_t)";
     let hit = m
         .split('|')
         .filter_map(|p| p.split_once('='))
@@ -195,8 +195,7 @@ fn main() {
         btf::vmlinux(&var("CARGO_CFG_TARGET_ARCH")),
     )
     .unwrap();
-
-    let mut out = format!("typedef uint64_t (*bpftime_native_fn)(void *, size_t);\ntypedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n");
+    let mut out = format!("typedef uint64_t (*bpftime_native_fn)(void *, size_t);\ntypedef struct {{ void *ptr; size_t len; }} bpftime_aot_map;\ntypedef struct {{ uint64_t mutex[{words}]; uint32_t state; }} bpftime_shm_lock_t;\n");
     for spec in "RuntimeConfig:config ProgState:prog/vm Handler:handler/table".split(' ') {
         let (name, m) = spec.split_once(':').unwrap();
         let src = fs::read_to_string(format!("src/{m}.rs")).unwrap();

@@ -893,7 +893,7 @@ fixture! { in_shm, map_free_local_program_runs_without_shared_memory, || unsafe 
     assert_eq!((*bpftime_config()).vm_name, vm_name);
     program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |p| {
         let vm = bpftime_init_standalone(p);
-        assert!(!p.vm.is_null());
+        assert!(p.vm.is_some());
         assert_eq!(bpftime_rs_load(p, false, vm), 0);
         let mut result = 0;
         assert_eq!(bpftime_rs_exec(p, null_mut(), 0, &mut result, false, null()), 0);

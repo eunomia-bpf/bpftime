@@ -119,7 +119,7 @@ export!(unsafe fn bpftime_rs_prog_init(p: Program, backend: Name) => {
 });
 export!(unsafe fn bpftime_rs_load(p: Program, signal: bool, backend: Name) -> i32 => unsafe { rs_load(p, signal, backend) });
 export!(unsafe fn bpftime_rs_prog_unload(p: Program, destroy: bool) -> i32 =>
-    unsafe { p.as_mut().map_or(INVALID, |p| rs_prog_unload(p, destroy)) });
+    unsafe { p.as_mut() }.map_or(INVALID, |p| rs_prog_unload(p, destroy)));
 export!(unsafe fn bpftime_load_program(p: Program) -> i32 =>
     unsafe { p.as_mut().map_or(INVALID, |p| load_program(p)) });
 export!(unsafe fn bpftime_rs_exec(p: *const ProgState, ctx: Ptr, len: usize, out: *mut u64, signal: bool, link: *const c_void) -> i32 => {
