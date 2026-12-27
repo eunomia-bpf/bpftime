@@ -10,13 +10,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 llvm-aot = ["llvmbpf-compiler"]
-llvmbpf-compiler = ["dep:llvmbpf-compiler", "dep:bpftime_vm"]
+llvmbpf-compiler = ["dep:llvmbpf-compiler", "dep:bpftime_attach_common"]
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
 bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
 llvmbpf-compiler = { path = "../../vm/llvm-jit/compiler", optional = true }
-bpftime_vm = { path = "../../vm/vm-core", features = ["std"], optional = true }
+bpftime_attach_common = { path = "../../attach/common", optional = true }
+
+[dev-dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
 
 [[example]]
 name = "aot_conformance"
