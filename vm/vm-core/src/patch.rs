@@ -70,7 +70,7 @@ impl Helpers {
 
     pub fn register(&mut self, id: u32) -> Option<(u32, &mut usize)> {
         // A failed re-registration at capacity must not reuse the old slot.
-        if let Some(old) = self.slot(id) {
+        if let Some(old) = self.slots.iter().position(|&(key, _)| key == Some(id)) {
             self.slots.get_mut(old)?.0 = None;
         }
         let (key, target) = self.slots.get_mut(self.count)?;
@@ -79,15 +79,11 @@ impl Helpers {
         Some((self.count as u32, target))
     }
 
-    fn slot(&self, id: u32) -> Option<usize> {
-        self.slots.iter().position(|&(key, _)| key == Some(id))
-    }
-
     pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
             return Some((63, self.lddw.val? as usize));
         };
-        let slot = self.slot(id)?;
+        let slot = self.slots.iter().position(|&(key, _)| key == Some(id))?;
         Some((slot, self.slots.get(slot)?.1)).filter(|&(_, addr)| addr != 0)
     }
 
