@@ -14,10 +14,8 @@ pub enum Json {
 use Json::*;
 impl Json {
     pub fn get(&self, key: &str) -> Option<&Self> {
-        match self {
-            Object(map) => map.get(key),
-            _ => None,
-        }
+        let Object(map) = self else { return None };
+        map.get(key)
     }
     pub fn field(&self, key: &str) -> Result<&Self> {
         self.get(key)
@@ -50,6 +48,7 @@ impl Json {
         ensure!(p.rest().is_empty(), "trailing JSON input");
         Ok(v)
     }
+
     // Snapshots contain only objects with fixed ASCII keys and scalar values.
     pub fn write(&self, out: &mut String, depth: usize) {
         match self {
@@ -57,36 +56,30 @@ impl Json {
                 out.push('{');
                 for (i, (key, v)) in m.iter().enumerate() {
                     let sep = if i == 0 { "" } else { "," };
-                    write!(out, "{sep}\n{:width$}\"{key}\": ", "", width = depth + 4).unwrap();
+                    _ = write!(out, "{sep}\n{:w$}\"{key}\": ", "", w = depth + 4);
                     v.write(out, depth + 4);
                 }
-                write!(out, "\n{:depth$}}}", "").unwrap();
+                _ = write!(out, "\n{:depth$}}}", "");
             }
             Array(_) => unreachable!("legacy attachments are exported as links"),
-            Text(s) => quote(out, s),
+            Text(s) => {
+                out.push('"');
+                for c in s.chars() {
+                    if let Some(i) = "\"\\\n\r\t\x08\x0c".find(c) {
+                        out.extend(['\\', b"\"\\nrtbf"[i] as char]);
+                    } else if c < ' ' {
+                        _ = write!(out, "\\u{:04x}", c as u32);
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out.push('"');
+            }
             Number(n) => out.push_str(n),
             Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Null => out.push_str("null"),
         }
     }
-}
-
-fn quote(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\0'..='\x1f' => write!(out, "\\u{:04x}", ch as u32).unwrap(),
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
 }
 
 struct Parser<'a>(&'a str);
@@ -96,10 +89,7 @@ impl<'a> Parser<'a> {
         self.0
     }
     fn take(&mut self, s: &str) -> bool {
-        self.0.strip_prefix(s).is_some_and(|tail| {
-            self.0 = tail;
-            true
-        })
+        self.0.strip_prefix(s).map(|t| self.0 = t).is_some()
     }
     fn next(&mut self) -> Result<char> {
         let ch = self.0.chars().next().ok_or("unexpected end of JSON")?;
@@ -120,21 +110,14 @@ impl<'a> Parser<'a> {
                 '"' => return Ok(s),
                 '\0'..='\x1f' => return Err("control character in string".into()),
                 '\\' => match self.next()? {
-                    c @ ('"' | '/' | '\\') => c,
                     'u' => {
-                        let hi = self.hex()?;
-                        let mut units = [hi, 0];
-                        if (0xd800..=0xdbff).contains(&hi) && self.take("\\u") {
-                            units[1] = self.hex()?;
+                        let mut u = [self.hex()?, 0];
+                        if (0xd800..=0xdbff).contains(&u[0]) && self.take("\\u") {
+                            u[1] = self.hex()?;
                         }
-                        char::decode_utf16(units).next().unwrap()?
+                        char::decode_utf16(u).next().unwrap()?
                     }
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    'f' => '\x0c',
-                    'b' => '\x08',
-                    _ => return Err("bad escape".into()),
+                    c => b"\"/\\\n\t\r\x0c\x08"["\"/\\ntrfb".find(c).ok_or("bad escape")?] as char,
                 },
                 c => c,
             });
@@ -151,9 +134,8 @@ impl<'a> Parser<'a> {
         let input = self.rest();
         let object = self.take("{");
         if object || self.take("[") {
-            let end = if object { "}" } else { "]" };
-            let mut map = BTreeMap::new();
-            let mut items = Vec::new();
+            let (end, mut map, mut items) =
+                (if object { "}" } else { "]" }, BTreeMap::new(), Vec::new());
             self.rest();
             while !self.take(end) {
                 if !map.is_empty() || !items.is_empty() {
@@ -164,8 +146,8 @@ impl<'a> Parser<'a> {
                     let key = self.string()?;
                     self.rest();
                     ensure!(self.take(":"), "expected colon");
-                    let old = map.insert(key, self.value(depth + 1)?);
-                    ensure!(old.is_none(), "duplicate JSON object key");
+                    let v = self.value(depth + 1)?;
+                    ensure!(map.insert(key, v).is_none(), "duplicate JSON object key");
                 } else {
                     items.push(self.value(depth + 1)?);
                 }
@@ -182,15 +164,13 @@ impl<'a> Parser<'a> {
         }
         self.take("-");
         if !self.take("0") {
-            self.digits()?
+            self.digits()?;
         }
         if self.take(".") {
-            self.digits()?
+            self.digits()?;
         }
         if self.take("e") || self.take("E") {
-            if !self.take("+") {
-                self.take("-");
-            }
+            _ = self.take("+") || self.take("-");
             self.digits()?;
         }
         let n = &input[..input.len() - self.0.len()];
