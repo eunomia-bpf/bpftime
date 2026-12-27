@@ -27,21 +27,6 @@ unsafe extern "C" {
     fn malloc(n: usize) -> Ptr;
     #[cfg(target_os = "linux")]
     fn free(p: Ptr);
-    #[cfg(target_os = "linux")]
-    fn pthread_attr_init(attr: *mut [usize; 8]) -> i32;
-    #[cfg(target_os = "linux")]
-    fn pthread_attr_destroy(attr: *mut [usize; 8]) -> i32;
-    #[cfg(target_os = "linux")]
-    fn pthread_attr_setstacksize(attr: *mut [usize; 8], size: usize) -> i32;
-    #[cfg(target_os = "linux")]
-    fn pthread_create(
-        thread: *mut usize,
-        attr: *const [usize; 8],
-        start: extern "C" fn(Ptr) -> Ptr,
-        arg: Ptr,
-    ) -> i32;
-    #[cfg(target_os = "linux")]
-    fn pthread_join(thread: usize, ret: *mut Ptr) -> i32;
     fn gum_symbol_name_from_address(address: Ptr) -> Str;
     #[cfg_attr(target_os = "macos", link_name = "g_free")]
     fn _frida_g_free(p: Str);
@@ -387,7 +372,7 @@ fn small_stack() {
         Ok(0)
     }
     #[inline(never)]
-    extern "C" fn worker(_: Ptr) -> Ptr {
+    fn worker() {
         let mut pad = [0u8; 2048];
         std::hint::black_box(&mut pad[0]);
         for _ in 0..16 {
@@ -395,25 +380,13 @@ fn small_stack() {
             assert!(!p.is_null());
             unsafe { free(p) };
         }
-        null_mut()
     }
     let mut m = Manager::new(false);
     let ids = [6, 7].map(|k| attach(&mut m, malloc as Ptr, k, count, null_mut()).unwrap());
     // _SC_THREAD_STACK_MIN (75) is 16 KiB on x86_64 and 128 KiB on aarch64 glibc.
-    let stack = usize::try_from(sys::os::sysconf(75))
-        .unwrap_or(0)
-        .max(16 * 1024);
-    let mut attr = [0usize; 8];
-    assert_eq!(unsafe { pthread_attr_init(&mut attr) }, 0);
-    assert_eq!(unsafe { pthread_attr_setstacksize(&mut attr, stack) }, 0);
-    let mut threads = [0usize; 8];
-    for t in &mut threads {
-        assert_eq!(unsafe { pthread_create(t, &attr, worker, null_mut()) }, 0);
-    }
-    assert_eq!(unsafe { pthread_attr_destroy(&mut attr) }, 0);
-    for t in threads {
-        assert_eq!(unsafe { pthread_join(t, null_mut()) }, 0);
-    }
+    let spawn = || thread::Builder::new().stack_size(16 * 1024);
+    let threads = [(); 8].map(|()| spawn().spawn(worker).unwrap());
+    threads.into_iter().for_each(|t| t.join().unwrap());
     ids.into_iter().for_each(|id| m.detach(id).unwrap());
     assert!(HITS.load(Relaxed) >= 8 * 16 * 2);
 }
@@ -583,14 +556,29 @@ fn failures() {
                 assert_eq!(attach_link(2, ev, 0, None, 0), 2);
                 scan(ctx, 2);
                 assert!(!bpftime_program(ctx, 0).is_null() && warnings() == 1);
-                for fd in [ev, 2] {
-                    bpftime_close(fd);
-                }
+                let _ = [ev, 2].map(bpftime_close);
                 assert_eq!(ctx_run(ctx, 5, -1), 0);
                 scan(ctx, 0);
                 assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
                 assert_eq!(warnings(), 0);
                 bpftime_close(0);
+                assert_eq!(bpftime_frida::register(ctx), 0);
+                let off = (TARGET as usize - uprobe::module_base(c"")) as u64;
+                // r2 = 999999 (OOB), r3 = r10 - 8, call bpf_get_func_arg(183), exit.
+                let insns = [
+                    0x000f_423f_0000_02b7u64,
+                    0xa3bf,
+                    0xffff_fff8_0000_0307,
+                    0xb7_0000_0085,
+                    0x95,
+                ];
+                let p = bpftime_progs_create(0, insns.as_ptr().cast(), 5, c"oob".as_ptr(), 0);
+                let e = bpftime_uprobe_create(1, -1, c"".as_ptr(), off, false, 0);
+                assert_eq!((p, e, set_event_enabled(e, true)), (0, 1, 0));
+                assert_eq!(attach_link(2, e, p, None, 0), 2);
+                scan(ctx, 0);
+                assert_eq!(call(1, 2), 4);
+                let _ = [2, e, p].map(bpftime_close);
             }
             close_context(ctx);
             bpftime_destroy_global_shm();
