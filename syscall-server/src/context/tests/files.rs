@@ -53,10 +53,7 @@ fn dup3_equal_fd() {
 fn memfd() {
     session(|| unsafe {
         let make = |flags| {
-            let fd = check(call(
-                fd::MEMFD,
-                [c"data".as_ptr() as i64, flags, 0, 0, 0, 0],
-            ));
+            let fd = check(call(MEMFD, [c"data".as_ptr() as i64, flags, 0, 0, 0, 0]));
             assert!(backing(fd).contains("memfd:"));
             let f = File::from_raw_fd(fd);
             f.set_len(4096).unwrap();

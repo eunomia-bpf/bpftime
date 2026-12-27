@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::CStr;
+//! Direct kernel calls used without going through libc interception.
+use super::*;
 pub(super) use bpftime_runtime::maps::join;
-pub(super) use bpftime_runtime::sys::{abi, os::stat};
+pub(super) use bpftime_runtime::sys::{abi, os::getpid, os::stat};
+#[cfg(target_os = "linux")]
+use core::mem::MaybeUninit;
+use core::sync::atomic::AtomicBool;
+#[cfg(any(test, target_os = "linux"))]
+use core::sync::atomic::AtomicU32;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
@@ -11,13 +17,113 @@ pub(super) unsafe fn raw_syscall(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64
     unsafe { bpftime_runtime::sys::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64 }
 }
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
-pub(super) use raw_syscall as raw;
+pub(super) use self::raw_syscall as raw;
 
-#[cfg(any(test, all(target_os = "linux", feature = "context")))]
-pub(super) const X86: bool = cfg!(target_arch = "x86_64");
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
 // 0 = idle, 1 = disabled, 2 = starting, fd + 3 = active listener descriptor.
-pub(super) static LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
+pub(super) static LISTENER: AtomicU32 = AtomicU32::new(0);
+
+// Nested writes skip the batch. Only the winner borrows the buffer.
+pub(super) fn with_output(f: impl FnOnce(&mut log_output::Output<64>)) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static OUTPUT: Bss<log_output::Output<64>> = Bss::new(log_output::Output::EMPTY);
+    try_with(&BUSY, || f(unsafe { &mut *OUTPUT.0.get() }))
+}
+
+// Only the owner of LOCK accesses the path and its creator PID.
+#[cfg(target_os = "linux")]
+pub(super) fn synth_dir<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
+    static LOCK: AtomicU32 = AtomicU32::new(0);
+    static DIR: Bss<(Path, i32)> = Bss::new(([0; 4096], 0));
+    let pid = getpid();
+    let _guard = lock(&LOCK, pid as u32);
+    let (path, owner) = unsafe { &mut *DIR.0.get() };
+    f(path, owner, pid)
+}
+
+// The runtime accepts arbitrary descriptor numbers. Returned addresses
+// serve only as opaque identities, never as Rust references.
+#[cfg(target_os = "linux")]
+pub(super) type Mask = [u64; 16];
+unsafe extern "C" {
+    pub(super) safe fn atexit(f: extern "C" fn()) -> i32;
+    #[cfg(target_os = "linux")]
+    pub(super) safe fn pthread_sigmask(how: i32, s: Option<&Mask>, o: Option<&mut Mask>) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pselect(n: i32, r: Ptr, w: Ptr, e: Ptr, t: &[i64; 2], mask: Option<&Mask>) -> i32;
+}
+
+pub(super) fn posix(rc: i32) -> i32 {
+    return_if!(rc >= 0, rc);
+    bpftime_runtime::errno_slot().set(rc.wrapping_neg());
+    -1
+}
+pub(super) fn emit_log(level: i32, bytes: &[u8]) {
+    unsafe { log_emit(level, bytes) }
+}
+// The compiled logger probes stdout before accepting the configured sink.
+// Only references within the preload library bind here. The host keeps its
+// own isatty, including normal errno reporting.
+#[export_name = "__wrap_isatty"]
+pub(super) extern "C" fn terminal(fd: i32) -> i32 {
+    i32::from(io(Io::Terminal(fd, &mut [0; 8])) == 0)
+}
+#[no_mangle]
+pub(super) extern "C" fn bpftime_epoll_create() -> i32 {
+    // The allocator must see the local epoll slots before choosing a descriptor.
+    unsafe { bpftime_epoll_hook(Some(local_epoll::is_epoll)) };
+    let fd = bpftime_reserve_fd();
+    return_if!(fd < 0, posix(if fd == -ENOSPC { fd } else { -EINVAL }));
+    return_if!(local_epoll::create(fd) >= 0, fd);
+    unsafe { bpftime_release_fd(fd) };
+    posix(-ENOSPC)
+}
+#[no_mangle]
+pub(super) extern "C" fn bpftime_add_ringbuf_fd_to_epoll(fd: i32, ep: i32, data: u64) -> i32 {
+    posix(local_epoll::add(fd, ep, || data, true))
+}
+#[cfg(target_os = "linux")]
+fn wait_events(ep: u64, out: &mut [MaybeUninit<Event>], ms: i32, host: impl Fn() -> i32) -> i32 {
+    let deadline = (ms > 0).then(|| clock(1) + ms as u64 * 1_000_000);
+    // Block SIGINT and SIGTERM between scans. pselect temporarily restores
+    // the original signal mask and reports a pending stop as EINTR.
+    let (mut stop, mut old) = ([0; 16], [0; 16]);
+    stop[0] = (1 << 1) | (1 << 14);
+    let mask = (ms != 0 && pthread_sigmask(0, Some(&stop), Some(&mut old)) == 0).then_some(&old);
+    let rc = (|| loop {
+        return_if!(!local_epoll::live(ep), -EBADF);
+        let rc = host();
+        return_if!(!local_epoll::live(ep), -EBADF);
+        return_if!(rc != 0, rc);
+        let n = local_epoll::poll(ep, out.len() as i32, |i, data| {
+            out[i].write(Event { events: 1, data });
+        });
+        let expired = deadline.is_some_and(|end| clock(1) >= end);
+        return_if!(n != 0 || ms == 0 || expired, n);
+        let rc = unsafe { pselect(0, null_mut(), null_mut(), null_mut(), &[0, 1_000_000], mask) };
+        return_if!(rc < 0, native(rc));
+    })();
+    let _ = mask.map(|m| pthread_sigmask(2, Some(m), None));
+    rc
+}
+/// # Safety
+/// `out` must be writable for `max` `Event` elements for the duration of the wait.
+#[cfg(target_os = "linux")]
+pub unsafe fn wait_local(e: u64, out: *mut Event, max: i32, t: i32, f: impl Fn() -> i32) -> i32 {
+    return_if!(max <= 0, -EINVAL);
+    return_if!(out.is_null(), -14);
+    let dst = unsafe { core::slice::from_raw_parts_mut(out.cast(), max as usize) };
+    wait_events(e, dst, t, f)
+}
+/// # Safety
+/// `out` must be writable for `max` `Event` elements when `max > 0`.
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub unsafe extern "C" fn bpftime_epoll_wait(fd: i32, out: *mut Event, max: i32, t: i32) -> i32 {
+    return_if!(t < -1 || max <= 0, posix(-EINVAL));
+    let ep = some_or_return!(local_epoll::owner(fd), posix(-EBADF));
+    posix(unsafe { wait_local(ep, out, max, t, || 0) })
+}
 
 pub(super) const AT_FDCWD: i64 = abi::AT_FDCWD as i64;
 pub(super) use abi::O_CLOEXEC as CLOEXEC;
@@ -52,11 +158,14 @@ file_ops! {
     Unlink(fd: i64, p: &'a CStr, f: i64) => SYS_UNLINKAT [fd, p.as_ptr() as i64, f, 0];
     Rename(p: &'a CStr, q: &'a CStr) => SYS_RENAMEAT [AT_FDCWD, p.as_ptr() as i64, AT_FDCWD, q.as_ptr() as i64];
     Lock(fd: i64) => SYS_FLOCK [fd, 6, 0, 0];
-    Dup(fd: i64) => SYS_FCNTL [fd, abi::F_DUPFD_CLOEXEC as i64, 3, 0];
+    GetFd(fd: i32) => SYS_FCNTL [fd.into(), 1, 0, 0];
+    DupFd(fd: i32, c: bool, a: i64) => SYS_FCNTL [fd.into(), if c { abi::F_DUPFD_CLOEXEC as i64 } else { 0 }, a, 0];
     Rewind(fd: i64) => SYS_LSEEK [fd, 0, 0, 0];
     ReadOnly(fd: i64) => SYS_FCHMOD [fd, 0o400, 0, 0];
     Terminal(fd: i32, buf: &'a mut [u64; 8]) => SYS_IOCTL [fd.into(), 0x5401, buf.as_mut_ptr() as i64, 0];
     Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => SYS_PPOLL [&raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
+    Dup1(fd: i32) => SYS_DUP [fd.into(), 0, 0, 0];
+    Dup3(fd: i32, to: i32, f: i32) => SYS_DUP3 [fd.into(), to.into(), f.into(), 0];
 }
 #[repr(C)]
 pub(super) struct PollFd(pub i32, pub i16, pub i16);
@@ -79,7 +188,7 @@ impl Drop for Fd {
 pub(super) fn retry(mut op: impl FnMut() -> i64) -> i64 {
     loop {
         let n = op();
-        bpftime_runtime::return_if!(n != -(abi::EINTR as i64), n);
+        return_if!(n != -(abi::EINTR as i64), n);
     }
 }
 pub(super) fn cstr(bytes: &[u8]) -> Option<&CStr> {
@@ -93,12 +202,11 @@ pub(super) fn open_cstr(path: &CStr, flags: i64, mode: i64) -> Result<Fd, i64> {
 #[cfg(target_os = "macos")]
 pub(super) fn io(op: Io<'_>) -> i64 {
     use abi::*;
-    type Name = *const core::ffi::c_char;
     unsafe extern "C" {
-        fn open(path: Name, flags: i32, ...) -> i32;
-        fn write(fd: i32, buf: *const core::ffi::c_void, len: usize) -> isize;
-        fn mkdir(path: Name, mode: u16) -> i32;
-        fn rename(from: Name, to: Name) -> i32;
+        fn open(path: Str, flags: i32, ...) -> i32;
+        fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
+        fn mkdir(path: Str, mode: u16) -> i32;
+        fn rename(from: Str, to: Str) -> i32;
         safe fn flock(fd: i32, flags: i32) -> i32;
     }
     const LOG: i32 = O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
@@ -110,7 +218,7 @@ pub(super) fn io(op: Io<'_>) -> i64 {
         Io::Lock(fd) => flock(fd as i32, 6).into(),
         _ => return -78,
     };
-    bpftime_runtime::return_if!(rc < 0, -i64::from(super::host_errno()));
+    return_if!(rc < 0, -i64::from(host_errno()));
     rc
 }
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
@@ -120,15 +228,13 @@ pub(crate) use abi::{
     SYS_EPOLL_WAIT as EPOLL_WAIT, SYS_EVENTFD2 as EVENTFD2, SYS_FACCESSAT as ACCESS,
     SYS_FACCESSAT2 as ACCESS2, SYS_FCNTL as FCNTL, SYS_IOCTL as IOCTL, SYS_MEMFD_CREATE as MEMFD,
     SYS_MMAP as MMAP, SYS_MUNMAP as MUNMAP, SYS_NEWFSTATAT as FSTATAT, SYS_OPENAT as OPENAT,
-    SYS_PERF_EVENT_OPEN as PERF_EVENT_OPEN, SYS_PRCTL as PRCTL, SYS_PRLIMIT64 as PRLIMIT64,
-    SYS_READLINKAT as READLINKAT, SYS_SECCOMP as SECCOMP, SYS_SETRLIMIT as SETRLIMIT,
-    SYS_STATFS as STATFS, SYS_STATX as STATX, SYS_TGKILL as TGKILL,
+    SYS_PERF_EVENT_OPEN as PERF_EVENT_OPEN, SYS_PRLIMIT64 as PRLIMIT64,
+    SYS_READLINKAT as READLINKAT, SYS_SETRLIMIT as SETRLIMIT, SYS_STATFS as STATFS,
+    SYS_STATX as STATX,
 };
 
 #[test]
 fn concurrent_init_waits_for_setup() {
-    use bpftime_runtime::init_once;
-    use core::sync::atomic::AtomicU32;
     use std::{sync::mpsc, thread, time::Duration};
     for ready in [true, false] {
         let state = AtomicU32::new(0);

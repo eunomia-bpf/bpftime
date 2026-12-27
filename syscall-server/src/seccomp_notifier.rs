@@ -2,15 +2,14 @@
 #![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
-use bpftime_runtime::sys::abi::F_DUPFD_CLOEXEC;
+use abi::{F_DUPFD_CLOEXEC, SYS_PRCTL as PRCTL, SYS_SECCOMP as SECCOMP, SYS_TGKILL as TGKILL};
 use bpftime_vm::Insn;
 use context::hooks::dispatch;
 use core::sync::atomic::Ordering::*;
 
 pub(super) const STARTING: u32 = 2;
 const NEW_LISTENER: i64 = 8;
-const TSYNC: i64 = 1;
-const TSYNC_ESRCH: i64 = 16;
+const TSYNC_ESRCH: i64 = 1 | 16;
 const CONTINUE: u32 = 1;
 const RECV: i64 = 0xc0502100;
 const SEND: i64 = 0xc0182101;
@@ -30,9 +29,8 @@ unsafe extern "C" {
 }
 #[cfg(not(test))]
 fn spawn() -> Option<()> {
-    type Worker = extern "C" fn(Ptr) -> Ptr;
     unsafe extern "C" {
-        fn pthread_create(tid: &mut usize, attr: Ptr, entry: Worker, arg: Ptr) -> i32;
+        fn pthread_create(tid: &mut usize, attr: Ptr, f: extern "C" fn(Ptr) -> Ptr, a: Ptr) -> i32;
         fn pthread_detach(tid: usize) -> i32;
     }
     let mut tid = 0;
@@ -92,6 +90,7 @@ const fn eq(value: i64, yes: u8, no: u8) -> Insn {
 const CHECK: u8 = u8::MAX;
 const NOTIFY: Insn = Insn::classic(6, 0, 0, 0x7fc00000);
 const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
+const X86: bool = cfg!(target_arch = "x86_64");
 const ARCH: i64 = if X86 { 0xc000003e } else { 0xc00000b7 };
 // Only notification candidates need the instruction pointer check. Other
 // syscalls keep the kernel's unconditional-allow fast path.
@@ -130,14 +129,12 @@ fn listen() -> Option<i32> {
         let target = |j| if j == CHECK { (guard - i - 1) as u8 } else { j };
         rule.off = i16::from_ne_bytes(rule.off.to_ne_bytes().map(target));
     }
-    let program = Program {
-        len: code.len() as u16,
-        filter: code.as_ptr(),
-    };
+    let (len, filter) = (code.len() as u16, code.as_ptr());
+    let program = Program { len, filter };
     return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
     let set = |flags| unsafe { raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0) };
     // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
-    let fd = match set(NEW_LISTENER | TSYNC | TSYNC_ESRCH) {
+    let fd = match set(NEW_LISTENER | TSYNC_ESRCH) {
         -22 | -3 => set(NEW_LISTENER), // old kernel or divergent sibling
         rc => rc,
     };
@@ -147,7 +144,6 @@ pub(super) fn install() -> bool {
     let fd = listen();
     LISTENER.store(fd.map_or(1, |n| n as u32 + 3), Release);
     wake(&LISTENER, true);
-    return_if!(fd.is_none(), false);
-    log_output::message(2, b"Using rootless seccomp notification for Go syscalls");
-    true
+    fd.inspect(|_| message(2, b"Using rootless seccomp notification for Go syscalls"))
+        .is_some()
 }
